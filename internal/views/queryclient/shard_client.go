@@ -1040,7 +1040,7 @@ func isEmptySuccessfulQueryResponse(resp *viewpb.QueryOnViewResponse) bool {
 	if result == nil || !merr.Ok(result.GetStatus()) {
 		return false
 	}
-	return result.GetAllRetrieveCount() == 0 &&
+	return !result.GetHasMoreResult() && result.GetAllRetrieveCount() == 0 &&
 		typeutil.GetSizeOfIDs(result.GetIds()) == 0 &&
 		len(result.GetFieldsData()) == 0 &&
 		len(result.GetComputedResults()) == 0 &&

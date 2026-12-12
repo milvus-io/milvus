@@ -9,9 +9,9 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/agg"
 	"github.com/milvus-io/milvus/internal/featureusage"
-	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frontend"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -44,7 +44,7 @@ func TestAggregatePartialAcrossEmptyShard(t *testing.T) {
 			outputMap, err := agg.NewAggregationFieldMap([]string{tc.op + "(pk)"}, nil, operators)
 			require.NoError(t, err)
 			request := &queryclient.LegacyQueryRequest{Schema: schema, Req: &internalpb.RetrieveRequest{Aggregates: agg.AggregatesToPB(operators)}}
-			pipeline, err := dql.NewQueryPipeline(schema, -1, 0, reduce.IReduceNoOrder, nil, nil, request.Req.Aggregates, outputMap, nil, nil)
+			pipeline, err := frontend.NewQueryPipeline(schema, -1, 0, reduce.IReduceNoOrder, nil, nil, request.Req.Aggregates, outputMap, nil, nil)
 			require.NoError(t, err)
 			plans := []queryclient.ShardPlan{
 				{ShardID: qviews.ShardID{VChannel: "empty_1v0", ReplicaID: 1}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 100}, ExecutionSummary: &viewpb.ExecutionSummary{GlobalOptimizer: &viewpb.GlobalOptimizerExecutionSummary{Flags: 1 << viewpb.GlobalOptimizerExecutionSummary_PrunedByScalarFiltering}}},

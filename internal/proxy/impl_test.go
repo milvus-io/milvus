@@ -32,7 +32,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
-	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
@@ -52,14 +51,14 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/util/dependency"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
-	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/views/queryclient"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frontend"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/proxypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
@@ -679,25 +678,16 @@ func createTestProxy() *Proxy {
 }
 
 func TestProxy_SearchPreservesFunctionFailedStatus(t *testing.T) {
-	mockey.PatchConvey("Search preserves function-pipeline errors from task execution", t, func() {
-		node := createTestProxy()
-		defer node.sched.Close()
-
+	mockey.PatchConvey("Search preserves function-pipeline errors from client execution", t, func() {
+		node := newReadTestProxy()
 		functionErr := merr.WrapErrFunctionFailedMsg("py_udf: injected transform_query failure")
-		var enqueueCalls atomic.Int32
-		mockey.Mock((*scheduler.DqTaskQueue).Enqueue).To(func(_ *scheduler.DqTaskQueue, queued taskmodel.Task) error {
-			enqueueCalls.Add(1)
-			require.NoError(t, queued.OnEnqueue())
-			queued.Notify(functionErr)
-			return nil
-		}).Build()
-
+		read := mockey.Mock((*publicReadTestClient).Search).Return(nil, functionErr).Build()
 		resp, err := node.Search(context.Background(), &milvuspb.SearchRequest{})
 		require.NoError(t, err)
 		require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrFunctionFailed)
 		require.Equal(t, merr.Code(merr.ErrFunctionFailed), resp.GetStatus().GetCode())
 		require.Contains(t, resp.GetStatus().GetReason(), "py_udf")
-		require.Equal(t, int32(1), enqueueCalls.Load())
+		require.Equal(t, 1, read.Times())
 	})
 }
 
@@ -2653,18 +2643,18 @@ func TestHandleIfSearchByPK_BM25Detection(t *testing.T) {
 		}
 
 		// Should find BM25 function when querying with output field ID
-		fn, found := getBM25FunctionOfAnnsField(101, functions)
+		fn, found := frontend.GetBM25FunctionOfAnnsField(101, functions)
 		assert.True(t, found)
 		assert.Equal(t, "bm25_func", fn.Name)
 		assert.Equal(t, schemapb.FunctionType_BM25, fn.Type)
 		assert.Equal(t, "text_field", fn.InputFieldNames[0])
 
 		// Should not find BM25 function when querying with input field ID
-		_, found = getBM25FunctionOfAnnsField(100, functions)
+		_, found = frontend.GetBM25FunctionOfAnnsField(100, functions)
 		assert.False(t, found)
 
 		// Should not find BM25 function when querying with non-existent field ID
-		_, found = getBM25FunctionOfAnnsField(999, functions)
+		_, found = frontend.GetBM25FunctionOfAnnsField(999, functions)
 		assert.False(t, found)
 	})
 
@@ -2681,7 +2671,7 @@ func TestHandleIfSearchByPK_BM25Detection(t *testing.T) {
 		}
 
 		// Should not find BM25 function for non-BM25 function type
-		_, found := getBM25FunctionOfAnnsField(101, functions)
+		_, found := frontend.GetBM25FunctionOfAnnsField(101, functions)
 		assert.False(t, found)
 	})
 
@@ -2706,12 +2696,12 @@ func TestHandleIfSearchByPK_BM25Detection(t *testing.T) {
 		}
 
 		// Should find BM25 function
-		fn, found := getBM25FunctionOfAnnsField(101, functions)
+		fn, found := frontend.GetBM25FunctionOfAnnsField(101, functions)
 		assert.True(t, found)
 		assert.Equal(t, "bm25_func", fn.Name)
 
 		// Should not find BM25 for embedding function output
-		_, found = getBM25FunctionOfAnnsField(102, functions)
+		_, found = frontend.GetBM25FunctionOfAnnsField(102, functions)
 		assert.False(t, found)
 	})
 }
@@ -2724,17 +2714,8 @@ func TestHandleIfSearchByPKRejectsHybridSearch(t *testing.T) {
 		SubReqs: []*milvuspb.SubSearchRequest{{}},
 	}
 
-	_, _, err := handleIfSearchByPKForTest(context.Background(), &Proxy{}, req)
+	_, err := frontend.PlanSearchByPK(req, nil)
 	require.ErrorContains(t, err, "search by IDs is not supported for hybrid search")
-}
-
-func handleIfSearchByPKForTest(ctx context.Context, node *Proxy, request *milvuspb.SearchRequest) ([]bool, *planpb.Expr, error) {
-	preflight, err := node.preflightSearchByPK(ctx, request)
-	if err != nil {
-		return nil, nil, err
-	}
-	validData, err := node.transformSearchByPK(ctx, request, preflight)
-	return validData, nil, err
 }
 
 // searchByPKTestSchema builds a two-field schema: int64 PK "id" and a
@@ -2809,138 +2790,120 @@ func searchByPKRequest(ids []int64) *milvuspb.SearchRequest {
 // treats the Nq dimension positionally: result block N belongs to ids[N]. The
 // rewritten placeholder group must therefore follow the request's ID order.
 func TestHandleIfSearchByPK_PreservesInputIDOrder(t *testing.T) {
-	metacache.MockWriteSchemaForTest(t)
-	mockey.PatchConvey("TestHandleIfSearchByPK_PreservesInputIDOrder", t, func() {
-		paramtable.Init()
+	paramtable.Init()
 
-		cache := NewMockCache(t)
-		cache.EXPECT().
-			GetCollectionInfo(mock.Anything, "default", "test_collection", int64(0)).
-			Return(&collectionInfo{Schema: mustNewSchemaInfo(searchByPKTestSchema(false))}, nil)
-		node := &Proxy{metaCache: cache}
+	meta := &queryclient.CollectionMeta{Schema: mustNewSchemaInfo(searchByPKTestSchema(false))}
 
-		// query returns PK ascending: 1, 2, 3
-		mockey.Mock((*Proxy).query).To(func(_ *Proxy, _ context.Context, _ *queryTask, _ trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
-			return searchByPKQueryResult(
-				[]int64{1, 2, 3},
-				[]float32{1, 1, 2, 2, 3, 3},
-				nil,
-			), segcore.StorageCost{}, nil
-		}).Build()
+	// query returns PK ascending: 1, 2, 3
+	result := searchByPKQueryResult(
+		[]int64{1, 2, 3},
+		[]float32{1, 1, 2, 2, 3, 3},
+		nil,
+	)
 
-		// caller asks in a different order
-		req := searchByPKRequest([]int64{3, 1, 2})
-		_, _, err := handleIfSearchByPKForTest(context.Background(), node, req)
-		require.NoError(t, err)
+	// caller asks in a different order
+	req := searchByPKRequest([]int64{3, 1, 2})
+	plan, err := frontend.PlanSearchByPK(req, meta)
+	require.NoError(t, err)
+	packed, err := plan.Pack(result)
+	require.NoError(t, err)
+	req = packed.Request
 
-		pb := &commonpb.PlaceholderGroup{}
-		require.NoError(t, proto.Unmarshal(req.GetPlaceholderGroup(), pb))
-		require.Len(t, pb.GetPlaceholders(), 1)
-		require.Len(t, pb.GetPlaceholders()[0].GetValues(), 3)
-		assert.Equal(t, int64(3), req.GetNq())
+	pb := &commonpb.PlaceholderGroup{}
+	require.NoError(t, proto.Unmarshal(req.GetPlaceholderGroup(), pb))
+	require.Len(t, pb.GetPlaceholders(), 1)
+	require.Len(t, pb.GetPlaceholders()[0].GetValues(), 3)
+	assert.Equal(t, int64(3), req.GetNq())
 
-		want := [][]float32{{3, 3}, {1, 1}, {2, 2}}
-		for i, w := range want {
-			assert.Equal(t, typeutil.Float32ArrayToBytes(w), pb.GetPlaceholders()[0].GetValues()[i],
-				"placeholder %d must hold the vector of the %d-th requested ID", i, i)
-		}
-	})
+	want := [][]float32{{3, 3}, {1, 1}, {2, 2}}
+	for i, w := range want {
+		assert.Equal(t, typeutil.Float32ArrayToBytes(w), pb.GetPlaceholders()[0].GetValues()[i],
+			"placeholder %d must hold the vector of the %d-th requested ID", i, i)
+	}
 }
 
 // Same as above with a VARCHAR primary key: the PK-to-offset map is keyed by
 // the value the query result's PK column yields, and looked up with the value
 // the request's IDs yield; both must be the same Go type for a string key.
 func TestHandleIfSearchByPK_PreservesInputIDOrderForVarCharPK(t *testing.T) {
-	metacache.MockWriteSchemaForTest(t)
-	mockey.PatchConvey("TestHandleIfSearchByPK_PreservesInputIDOrderForVarCharPK", t, func() {
-		paramtable.Init()
+	paramtable.Init()
 
-		schema := searchByPKTestSchema(false)
-		schema.Fields[0].DataType = schemapb.DataType_VarChar
-		schema.Fields[0].TypeParams = []*commonpb.KeyValuePair{{Key: "max_length", Value: "16"}}
+	schema := searchByPKTestSchema(false)
+	schema.Fields[0].DataType = schemapb.DataType_VarChar
+	schema.Fields[0].TypeParams = []*commonpb.KeyValuePair{{Key: "max_length", Value: "16"}}
 
-		cache := NewMockCache(t)
-		cache.EXPECT().
-			GetCollectionInfo(mock.Anything, "default", "test_collection", int64(0)).
-			Return(&collectionInfo{Schema: mustNewSchemaInfo(schema)}, nil)
-		node := &Proxy{metaCache: cache}
+	meta := &queryclient.CollectionMeta{Schema: mustNewSchemaInfo(schema)}
 
-		// query returns PK ascending: "a", "b", "c"
-		mockey.Mock((*Proxy).query).To(func(_ *Proxy, _ context.Context, _ *queryTask, _ trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
-			result := searchByPKQueryResult(nil, []float32{1, 1, 2, 2, 3, 3}, nil)
-			result.FieldsData[0].Type = schemapb.DataType_VarChar
-			result.FieldsData[0].Field = &schemapb.FieldData_Scalars{
-				Scalars: &schemapb.ScalarField{
-					Data: &schemapb.ScalarField_StringData{
-						StringData: &schemapb.StringArray{Data: []string{"a", "b", "c"}},
-					},
-				},
-			}
-			return result, segcore.StorageCost{}, nil
-		}).Build()
-
-		req := searchByPKRequest(nil)
-		req.SearchInput = &milvuspb.SearchRequest_Ids{
-			Ids: &schemapb.IDs{
-				IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{"c", "a", "b"}}},
+	// query returns PK ascending: "a", "b", "c"
+	result := searchByPKQueryResult(nil, []float32{1, 1, 2, 2, 3, 3}, nil)
+	result.FieldsData[0].Type = schemapb.DataType_VarChar
+	result.FieldsData[0].Field = &schemapb.FieldData_Scalars{
+		Scalars: &schemapb.ScalarField{
+			Data: &schemapb.ScalarField_StringData{
+				StringData: &schemapb.StringArray{Data: []string{"a", "b", "c"}},
 			},
-		}
-		_, _, err := handleIfSearchByPKForTest(context.Background(), node, req)
-		require.NoError(t, err)
+		},
+	}
 
-		pb := &commonpb.PlaceholderGroup{}
-		require.NoError(t, proto.Unmarshal(req.GetPlaceholderGroup(), pb))
-		require.Len(t, pb.GetPlaceholders(), 1)
-		require.Len(t, pb.GetPlaceholders()[0].GetValues(), 3)
-		assert.Equal(t, int64(3), req.GetNq())
+	req := searchByPKRequest(nil)
+	req.SearchInput = &milvuspb.SearchRequest_Ids{
+		Ids: &schemapb.IDs{
+			IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{"c", "a", "b"}}},
+		},
+	}
+	plan, err := frontend.PlanSearchByPK(req, meta)
+	require.NoError(t, err)
+	packed, err := plan.Pack(result)
+	require.NoError(t, err)
+	req = packed.Request
 
-		want := [][]float32{{3, 3}, {1, 1}, {2, 2}}
-		for i, w := range want {
-			assert.Equal(t, typeutil.Float32ArrayToBytes(w), pb.GetPlaceholders()[0].GetValues()[i],
-				"placeholder %d must hold the vector of the %d-th requested ID", i, i)
-		}
-	})
+	pb := &commonpb.PlaceholderGroup{}
+	require.NoError(t, proto.Unmarshal(req.GetPlaceholderGroup(), pb))
+	require.Len(t, pb.GetPlaceholders(), 1)
+	require.Len(t, pb.GetPlaceholders()[0].GetValues(), 3)
+	assert.Equal(t, int64(3), req.GetNq())
+
+	want := [][]float32{{3, 3}, {1, 1}, {2, 2}}
+	for i, w := range want {
+		assert.Equal(t, typeutil.Float32ArrayToBytes(w), pb.GetPlaceholders()[0].GetValues()[i],
+			"placeholder %d must hold the vector of the %d-th requested ID", i, i)
+	}
 }
 
 // validData is consumed positionally by adjustSearchResultsForNullVectors, so
 // it must follow the request's ID order too, not the query result's PK order.
 func TestHandleIfSearchByPK_PreservesInputIDOrderForValidData(t *testing.T) {
-	metacache.MockWriteSchemaForTest(t)
-	mockey.PatchConvey("TestHandleIfSearchByPK_PreservesInputIDOrderForValidData", t, func() {
-		paramtable.Init()
+	paramtable.Init()
 
-		cache := NewMockCache(t)
-		cache.EXPECT().
-			GetCollectionInfo(mock.Anything, "default", "test_collection", int64(0)).
-			Return(&collectionInfo{Schema: mustNewSchemaInfo(searchByPKTestSchema(true))}, nil)
-		node := &Proxy{metaCache: cache}
+	meta := &queryclient.CollectionMeta{Schema: mustNewSchemaInfo(searchByPKTestSchema(true))}
 
-		// PK ascending 1, 2, 3 where row of PK 1 has a null vector, so the
-		// float payload only carries the vectors of PK 2 and PK 3.
-		mockey.Mock((*Proxy).query).To(func(_ *Proxy, _ context.Context, _ *queryTask, _ trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
-			return searchByPKQueryResult(
-				[]int64{1, 2, 3},
-				[]float32{2, 2, 3, 3},
-				[]bool{false, true, true},
-			), segcore.StorageCost{}, nil
-		}).Build()
+	// PK ascending 1, 2, 3 where row of PK 1 has a null vector, so the
+	// float payload only carries the vectors of PK 2 and PK 3.
+	result := searchByPKQueryResult(
+		[]int64{1, 2, 3},
+		[]float32{2, 2, 3, 3},
+		[]bool{false, true, true},
+	)
 
-		req := searchByPKRequest([]int64{3, 1, 2})
-		validData, _, err := handleIfSearchByPKForTest(context.Background(), node, req)
-		require.NoError(t, err)
+	req := searchByPKRequest([]int64{3, 1, 2})
+	plan, err := frontend.PlanSearchByPK(req, meta)
+	require.NoError(t, err)
+	packed, err := plan.Pack(result)
+	require.NoError(t, err)
+	req = packed.Request
+	validData := packed.ValidData
 
-		// ids are 3, 1, 2 and only PK 1 is null
-		assert.Equal(t, []bool{true, false, true}, validData)
+	// ids are 3, 1, 2 and only PK 1 is null
+	assert.Equal(t, []bool{true, false, true}, validData)
 
-		pb := &commonpb.PlaceholderGroup{}
-		require.NoError(t, proto.Unmarshal(req.GetPlaceholderGroup(), pb))
-		require.Len(t, pb.GetPlaceholders(), 1)
-		want := [][]float32{{3, 3}, {2, 2}}
-		require.Len(t, pb.GetPlaceholders()[0].GetValues(), len(want))
-		for i, w := range want {
-			assert.Equal(t, typeutil.Float32ArrayToBytes(w), pb.GetPlaceholders()[0].GetValues()[i])
-		}
-	})
+	pb := &commonpb.PlaceholderGroup{}
+	require.NoError(t, proto.Unmarshal(req.GetPlaceholderGroup(), pb))
+	require.Len(t, pb.GetPlaceholders(), 1)
+	want := [][]float32{{3, 3}, {2, 2}}
+	require.Len(t, pb.GetPlaceholders()[0].GetValues(), len(want))
+	for i, w := range want {
+		assert.Equal(t, typeutil.Float32ArrayToBytes(w), pb.GetPlaceholders()[0].GetValues()[i])
+	}
 }
 
 // A search whose IDs all point at rows with a null vector has no vector to
@@ -2949,38 +2912,33 @@ func TestHandleIfSearchByPK_PreservesInputIDOrderForValidData(t *testing.T) {
 // block per requested ID. Reordering the fetched rows must not lose the
 // typed-but-empty vector payload that carries this case.
 func TestHandleIfSearchByPK_AllNullVectorsYieldEmptySearch(t *testing.T) {
-	metacache.MockWriteSchemaForTest(t)
-	mockey.PatchConvey("TestHandleIfSearchByPK_AllNullVectorsYieldEmptySearch", t, func() {
-		paramtable.Init()
+	paramtable.Init()
 
-		cache := NewMockCache(t)
-		cache.EXPECT().
-			GetCollectionInfo(mock.Anything, "default", "test_collection", int64(0)).
-			Return(&collectionInfo{Schema: mustNewSchemaInfo(searchByPKTestSchema(true))}, nil)
-		node := &Proxy{metaCache: cache}
+	meta := &queryclient.CollectionMeta{Schema: mustNewSchemaInfo(searchByPKTestSchema(true))}
 
-		// Every requested row is null, so the float payload is empty while the
-		// oneof itself is still set -- exactly what the query pipeline returns.
-		mockey.Mock((*Proxy).query).To(func(_ *Proxy, _ context.Context, _ *queryTask, _ trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
-			return searchByPKQueryResult(
-				[]int64{1, 2, 3},
-				[]float32{},
-				[]bool{false, false, false},
-			), segcore.StorageCost{}, nil
-		}).Build()
+	// Every requested row is null, so the float payload is empty while the
+	// oneof itself is still set -- exactly what the query pipeline returns.
+	result := searchByPKQueryResult(
+		[]int64{1, 2, 3},
+		[]float32{},
+		[]bool{false, false, false},
+	)
 
-		req := searchByPKRequest([]int64{3, 1, 2})
-		validData, _, err := handleIfSearchByPKForTest(context.Background(), node, req)
-		require.NoError(t, err)
+	req := searchByPKRequest([]int64{3, 1, 2})
+	plan, err := frontend.PlanSearchByPK(req, meta)
+	require.NoError(t, err)
+	packed, err := plan.Pack(result)
+	require.NoError(t, err)
+	req = packed.Request
+	validData := packed.ValidData
 
-		assert.Equal(t, []bool{false, false, false}, validData)
-		assert.Equal(t, int64(0), req.GetNq())
+	assert.Equal(t, []bool{false, false, false}, validData)
+	assert.Equal(t, int64(0), req.GetNq())
 
-		pb := &commonpb.PlaceholderGroup{}
-		require.NoError(t, proto.Unmarshal(req.GetPlaceholderGroup(), pb))
-		require.Len(t, pb.GetPlaceholders(), 1)
-		assert.Empty(t, pb.GetPlaceholders()[0].GetValues())
-	})
+	pb := &commonpb.PlaceholderGroup{}
+	require.NoError(t, proto.Unmarshal(req.GetPlaceholderGroup(), pb))
+	require.Len(t, pb.GetPlaceholders(), 1)
+	assert.Empty(t, pb.GetPlaceholders()[0].GetValues())
 }
 
 // searchByPKBM25Schema builds a BM25 collection: int64 PK "id", a nullable
@@ -3053,133 +3011,83 @@ func searchByPKBM25QueryResult(pks []int64, texts []string, validData []bool) *m
 // so that Nq equals the number of true entries in validData -- the contract
 // adjustSearchResultsForNullVectors re-expands the result blocks from.
 func TestHandleIfSearchByPK_CompactsNullableBM25Text(t *testing.T) {
-	metacache.MockWriteSchemaForTest(t)
-	mockey.PatchConvey("TestHandleIfSearchByPK_CompactsNullableBM25Text", t, func() {
-		paramtable.Init()
+	paramtable.Init()
 
-		cache := NewMockCache(t)
-		cache.EXPECT().
-			GetCollectionInfo(mock.Anything, "default", "test_collection", int64(0)).
-			Return(&collectionInfo{Schema: mustNewSchemaInfo(searchByPKBM25Schema())}, nil)
-		node := &Proxy{metaCache: cache}
+	meta := &queryclient.CollectionMeta{Schema: mustNewSchemaInfo(searchByPKBM25Schema())}
 
-		// PK ascending 1, 2, 3 where the row of PK 1 has a null text.
-		mockey.Mock((*Proxy).query).To(func(_ *Proxy, _ context.Context, _ *queryTask, _ trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
-			return searchByPKBM25QueryResult(
-				[]int64{1, 2, 3},
-				[]string{"", "text two", "text three"},
-				[]bool{false, true, true},
-			), segcore.StorageCost{}, nil
-		}).Build()
+	// PK ascending 1, 2, 3 where the row of PK 1 has a null text.
+	result := searchByPKBM25QueryResult(
+		[]int64{1, 2, 3},
+		[]string{"", "text two", "text three"},
+		[]bool{false, true, true},
+	)
 
-		req := searchByPKRequest([]int64{3, 1, 2})
-		req.SearchParams = []*commonpb.KeyValuePair{{Key: AnnsFieldKey, Value: "sparse"}}
-		validData, _, err := handleIfSearchByPKForTest(context.Background(), node, req)
-		require.NoError(t, err)
+	req := searchByPKRequest([]int64{3, 1, 2})
+	req.SearchParams = []*commonpb.KeyValuePair{{Key: AnnsFieldKey, Value: "sparse"}}
+	plan, err := frontend.PlanSearchByPK(req, meta)
+	require.NoError(t, err)
+	packed, err := plan.Pack(result)
+	require.NoError(t, err)
+	req = packed.Request
+	validData := packed.ValidData
 
-		// ids are 3, 1, 2 and only PK 1 is null
-		assert.Equal(t, []bool{true, false, true}, validData)
-		assert.Equal(t, int64(2), req.GetNq())
+	// ids are 3, 1, 2 and only PK 1 is null
+	assert.Equal(t, []bool{true, false, true}, validData)
+	assert.Equal(t, int64(2), req.GetNq())
 
-		pb := &commonpb.PlaceholderGroup{}
-		require.NoError(t, proto.Unmarshal(req.GetPlaceholderGroup(), pb))
-		require.Len(t, pb.GetPlaceholders(), 1)
-		assert.Equal(t, commonpb.PlaceholderType_VarChar, pb.GetPlaceholders()[0].GetType())
-		assert.Equal(t, []string{"text three", "text two"}, funcutil.GetVarCharFromPlaceholder(pb.GetPlaceholders()[0]))
-	})
+	pb := &commonpb.PlaceholderGroup{}
+	require.NoError(t, proto.Unmarshal(req.GetPlaceholderGroup(), pb))
+	require.Len(t, pb.GetPlaceholders(), 1)
+	assert.Equal(t, commonpb.PlaceholderType_VarChar, pb.GetPlaceholders()[0].GetType())
+	assert.Equal(t, []string{"text three", "text two"}, funcutil.GetVarCharFromPlaceholder(pb.GetPlaceholders()[0]))
 }
 
 func TestHandleIfSearchByPK_AllNullBM25TextYieldsEmptySearch(t *testing.T) {
-	metacache.MockWriteSchemaForTest(t)
-	mockey.PatchConvey("TestHandleIfSearchByPK_AllNullBM25TextYieldsEmptySearch", t, func() {
-		paramtable.Init()
+	paramtable.Init()
 
-		cache := NewMockCache(t)
-		cache.EXPECT().
-			GetCollectionInfo(mock.Anything, "default", "test_collection", int64(0)).
-			Return(&collectionInfo{Schema: mustNewSchemaInfo(searchByPKBM25Schema())}, nil)
-		node := &Proxy{metaCache: cache}
+	meta := &queryclient.CollectionMeta{Schema: mustNewSchemaInfo(searchByPKBM25Schema())}
 
-		mockey.Mock((*Proxy).query).To(func(_ *Proxy, _ context.Context, _ *queryTask, _ trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
-			return searchByPKBM25QueryResult(
-				[]int64{1, 2},
-				[]string{"", ""},
-				[]bool{false, false},
-			), segcore.StorageCost{}, nil
-		}).Build()
+	result := searchByPKBM25QueryResult(
+		[]int64{1, 2},
+		[]string{"", ""},
+		[]bool{false, false},
+	)
 
-		req := searchByPKRequest([]int64{2, 1})
-		req.SearchParams = []*commonpb.KeyValuePair{{Key: AnnsFieldKey, Value: "sparse"}}
-		validData, _, err := handleIfSearchByPKForTest(context.Background(), node, req)
-		require.NoError(t, err)
-
-		assert.Equal(t, []bool{false, false}, validData)
-		assert.Equal(t, int64(0), req.GetNq())
-
-		pb := &commonpb.PlaceholderGroup{}
-		require.NoError(t, proto.Unmarshal(req.GetPlaceholderGroup(), pb))
-		require.Len(t, pb.GetPlaceholders(), 1)
-		assert.Empty(t, pb.GetPlaceholders()[0].GetValues())
-	})
-}
-
-// Every retry gets an independently mutable Search-by-ID request after the
-// non-mutating preflight succeeds.
-func TestProxy_Search_SearchByPKCopiesRequestPerAttempt(t *testing.T) {
-	mockey.PatchConvey("TestProxy_Search_SearchByPKCopiesRequestPerAttempt", t, func() {
-		node := &Proxy{}
-		preflight := &searchByPKPreflight{}
-		mockey.Mock((*Proxy).preflightSearchByPK).Return(preflight, nil).Build()
-
-		request := searchByPKRequest([]int64{3, 1, 2})
-		first, firstPreflight, err := node.prepareSearchByPKAttempt(context.Background(), request)
-		require.NoError(t, err)
-		second, secondPreflight, err := node.prepareSearchByPKAttempt(context.Background(), request)
-		require.NoError(t, err)
-
-		assert.Same(t, preflight, firstPreflight)
-		assert.Same(t, preflight, secondPreflight)
-		assert.NotSame(t, first, second)
-		assert.NotSame(t, request, first)
-		assert.NotSame(t, request, second)
-		first.GetIds().GetIntId().Data[0] = 99
-		first.SearchInput = &milvuspb.SearchRequest_PlaceholderGroup{PlaceholderGroup: []byte("rewritten")}
-		assert.Equal(t, []int64{3, 1, 2}, request.GetIds().GetIntId().GetData())
-		assert.Equal(t, []int64{3, 1, 2}, second.GetIds().GetIntId().GetData())
-	})
-}
-
-func TestProxy_Search_SearchByPKRejectsBeforeCopy(t *testing.T) {
-	mockey.PatchConvey("TestProxy_Search_SearchByPKRejectsBeforeCopy", t, func() {
-		node := &Proxy{}
-		expected := merr.WrapErrCollectionNotFound("test_collection")
-		mockey.Mock((*Proxy).preflightSearchByPK).Return(nil, expected).Build()
-
-		request := searchByPKRequest([]int64{3, 1, 2})
-		attempt, preflight, err := node.prepareSearchByPKAttempt(context.Background(), request)
-		require.ErrorIs(t, err, expected)
-		assert.Same(t, request, attempt)
-		assert.Nil(t, preflight)
-	})
-}
-
-// An ordinary search is not copied: the request goes to every attempt as-is.
-func TestProxy_Search_PlainRequestNotCopied(t *testing.T) {
-	node := &Proxy{}
-	request := &milvuspb.SearchRequest{
-		DbName:         "default",
-		CollectionName: "test_collection",
-		SearchInput:    &milvuspb.SearchRequest_PlaceholderGroup{PlaceholderGroup: []byte("vectors")},
-	}
-	first, firstPreflight, err := node.prepareSearchByPKAttempt(context.Background(), request)
+	req := searchByPKRequest([]int64{2, 1})
+	req.SearchParams = []*commonpb.KeyValuePair{{Key: AnnsFieldKey, Value: "sparse"}}
+	plan, err := frontend.PlanSearchByPK(req, meta)
 	require.NoError(t, err)
-	second, secondPreflight, err := node.prepareSearchByPKAttempt(context.Background(), request)
+	packed, err := plan.Pack(result)
 	require.NoError(t, err)
+	req = packed.Request
+	validData := packed.ValidData
 
-	assert.Same(t, request, first)
-	assert.Same(t, request, second)
-	assert.Nil(t, firstPreflight)
-	assert.Nil(t, secondPreflight)
+	assert.Equal(t, []bool{false, false}, validData)
+	assert.Equal(t, int64(0), req.GetNq())
+
+	pb := &commonpb.PlaceholderGroup{}
+	require.NoError(t, proto.Unmarshal(req.GetPlaceholderGroup(), pb))
+	require.Len(t, pb.GetPlaceholders(), 1)
+	assert.Empty(t, pb.GetPlaceholders()[0].GetValues())
+}
+
+func TestSearchByPKPacksIndependentRequests(t *testing.T) {
+	req := searchByPKRequest([]int64{1})
+	original := proto.CloneOf(req)
+	meta := &queryclient.CollectionMeta{Schema: mustNewSchemaInfo(searchByPKTestSchema(false))}
+	plan, err := frontend.PlanSearchByPK(req, meta)
+	require.NoError(t, err)
+	result := searchByPKQueryResult([]int64{1}, []float32{1, 2}, nil)
+	first, err := plan.Pack(result)
+	require.NoError(t, err)
+	second, err := plan.Pack(result)
+	require.NoError(t, err)
+	first.Request.GetPlaceholderGroup()[0]++
+	require.False(t, proto.Equal(first.Request, second.Request))
+	require.True(t, proto.Equal(req, original))
+	_, err = plan.Pack(&milvuspb.QueryResults{})
+	require.Error(t, err)
+	require.True(t, proto.Equal(req, original))
 }
 
 func TestProxy_ManualCompaction_ExternalCollection(t *testing.T) {

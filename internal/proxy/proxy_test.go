@@ -58,7 +58,6 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/privilege"
 	"github.com/milvus-io/milvus/internal/proxy/scheduler"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
-	querynodehandler "github.com/milvus-io/milvus/internal/querynodev2/client/handler"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/componentutil"
 	"github.com/milvus-io/milvus/internal/util/dependency"
@@ -68,7 +67,6 @@ import (
 	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	"github.com/milvus-io/milvus/internal/util/testutil"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
-	"github.com/milvus-io/milvus/internal/views/queryclient/resolver"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -1040,12 +1038,9 @@ func TestProxy(t *testing.T) {
 
 	// This test constructs the Proxy component directly, bypassing the gRPC
 	// server bootstrap which normally installs the QueryView client.
-	viewSN := streaming.WAL().QueryViewClient()
-	viewQN := querynodehandler.NewClient(etcdcli)
-	viewResolver := resolver.NewShardResolverImpl(proxy)
-	proxy.SetViewQueryClient(queryclient.NewLegacyViewQueryClient(
-		queryclient.ViewQueryClientConfig{LoadInfoClient: rootCoordClient}, viewSN,
-		queryclient.NewCompositeViewQueryServiceClient(viewSN, viewQN.QueryViewClient()), viewResolver))
+	client, err := queryclient.NewStandaloneClient(queryclient.StandaloneConfig{Config: queryclient.Config{NodeID: paramtable.GetNodeID(), RuntimeConfig: queryclient.CurrentRuntimeConfig, ClusterID: paramtable.Get().CommonCfg.ClusterPrefix.GetValue()}, EtcdClient: etcdcli, MixCoordClient: rootCoordClient, WALAccesser: streaming.WAL()}, proxy.QueryViewOptions()...)
+	require.NoError(t, err)
+	proxy.SetViewQueryClient(client)
 
 	err = proxy.Start()
 	assert.NoError(t, err)
@@ -1057,8 +1052,6 @@ func TestProxy(t *testing.T) {
 	mlog.Info(context.TODO(), "Register proxy done")
 	defer func() {
 		proxy.ViewQueryClient().Close()
-		viewResolver.Close()
-		viewQN.Close()
 		a := []any{mix, qn, dn, sn, proxy}
 		fmt.Println(len(a))
 		// HINT: the order of stopping service refers to the `roles.go` file
@@ -5075,17 +5068,10 @@ func TestProxy_IsDQLQueueFull(t *testing.T) {
 	node := &Proxy{}
 	assert.False(t, node.IsDQLQueueFull())
 
-	sched, err := scheduler.NewTaskScheduler(context.Background(), newMockTsoAllocator())
-	assert.NoError(t, err)
-	node.sched = sched
-	sched.DqQueue.SetMaxTaskNum(1)
-	assert.False(t, node.IsDQLQueueFull())
-	assert.NoError(t, sched.DqQueue.Enqueue(&dqlFullMockTask{
-		BaseTask:      taskmodel.BaseTask{},
-		TaskCondition: taskmodel.NewTaskCondition(context.Background()),
-		name:          "query",
-	}))
+	node.publicReads.Store(node.readCapacity())
 	assert.True(t, node.IsDQLQueueFull())
+	node.publicReads.Dec()
+	assert.False(t, node.IsDQLQueueFull())
 }
 
 func TestProxy_ExplainSearch_NotHealthy(t *testing.T) {

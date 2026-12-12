@@ -43,6 +43,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/privilege"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frontend"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -346,9 +347,9 @@ func TestExplainV2(t *testing.T) {
 
 	t.Run("search by primary key is rejected", func(t *testing.T) {
 		p := newExplainProxy(t, 1)
-		// the real explain; it rejects ids before it touches the node
+		// Apply the same input validation as the standalone ExplainSearch entry point.
 		p.explain = func(ctx context.Context, request *milvuspb.SearchRequest) (*planparserv2.PlanExplanation, error) {
-			return proxy.ExplainSearch(ctx, nil, request)
+			return nil, frontend.ValidateExplain(request)
 		}
 		w, ret := postExplain(t, initHTTPServerV2(p, false), `{"search": {"collectionName": "book", "ids": [1, 2]}}`, nil)
 		assert.Equal(t, http.StatusOK, w.Code)

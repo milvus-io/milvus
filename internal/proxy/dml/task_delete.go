@@ -21,6 +21,7 @@ import (
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/exprutil"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
+	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -124,11 +125,8 @@ type DeleteRunner struct {
 	result          *milvuspb.MutationResult
 	// userPlanIsSimple: the user's filter names primary keys only (delete by ids).
 	userPlanIsSimple bool
-	// readAttempted: a later read attempt runs Init again, which must not count the
-	// request twice.
-	readAttempted bool
-	node          taskmodel.TaskNode
-	metaCache     Cache
+	node             taskmodel.TaskNode
+	metaCache        Cache
 
 	// channel
 	vChannels []vChan
@@ -145,9 +143,7 @@ type DeleteRunner struct {
 	plan         *planpb.PlanNode
 
 	// for query
-	msgID           int64
-	ts              uint64
-	viewQueryClient queryclient.Client
+	viewQueryClient mutationQueryClient
 	queryUsage      *querymeter.ReadUsageAccumulator
 	meterWrite      bool
 
@@ -178,7 +174,7 @@ func NewDeleteRunner(node taskmodel.TaskNode, request *milvuspb.DeleteRequest, m
 
 // SetViewQueryClient selects the QueryView execution path for complex deletes.
 func (dr *DeleteRunner) SetViewQueryClient(client queryclient.Client) {
-	dr.viewQueryClient = client
+	dr.viewQueryClient, _ = client.(mutationQueryClient)
 }
 
 // EnableQueryReadUsage opts in to planned QueryView reads.
@@ -252,11 +248,6 @@ func (dr *DeleteRunner) Init(ctx context.Context) error {
 	if err != nil {
 		return ErrWithLog(log, "Failed to get collection id", err)
 	}
-	// A retry may refresh the read schema, but a replacement collection is a
-	// different mutation target even when it has the same name.
-	if dr.readAttempted && collectionID != dr.collectionID {
-		return merr.WrapErrCollectionNotFound(dr.collectionID)
-	}
 	dr.collectionID = collectionID
 	colInfo, err := dr.GetMetaCache().GetCollectionInfo(ctx, dr.req.GetDbName(), collName, dr.collectionID)
 	if err != nil {
@@ -294,9 +285,7 @@ func (dr *DeleteRunner) Init(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if !dr.readAttempted {
-		dql.RecordExprTemplateFeatures(&exprFeatures, dr.req.GetExprTemplateValues())
-	}
+	dql.RecordExprTemplateFeatures(&exprFeatures, dr.req.GetExprTemplateValues())
 	if planparserv2.IsAlwaysTruePlan(userPlan) {
 		return merr.WrapErrAsInputError(merr.WrapErrParameterInvalidMsg("delete plan can't be empty or always true : %s", dr.req.GetExpr()))
 	}
@@ -413,136 +402,95 @@ func (dr *DeleteRunner) produce(ctx context.Context, primaryKeys *schemapb.IDs, 
 	return dt, nil
 }
 
-// prepareQuery fixes the output fields, serialized plan and snapshot of one read.
-func (dr *DeleteRunner) prepareQuery(ctx context.Context) ([]byte, error) {
-	_, outputFieldIDs := translatePkOutputFields(dr.schema.CollectionSchema)
-	outputFieldIDs = append(outputFieldIDs, common.TimeStampField)
-	dr.plan.OutputFieldIds = outputFieldIDs
-
-	// Budget and marshal once before QueryView fan-out. A roaring plan can be tens of
-	// MiB; marshaling inside each concurrent shard callback would multiply that
-	// transient buffer by shard count and repeat it on retries.
-	serializedPlan, _, err := dql.MarshalPlanWithMembershipFilterSizeLimit(dr.plan, 0)
-	if err != nil {
-		return nil, err
-	}
-	dr.msgID, err = dr.idAllocator.AllocOne()
-	if err != nil {
-		return nil, err
-	}
-
-	dr.ts, err = dr.tsoAllocatorIns.AllocOne(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return serializedPlan, nil
-}
-
-func (dr *DeleteRunner) queryByView(ctx context.Context) (*queryclient.LegacyQueryResult, error) {
-	// A delete must retrieve every match, without the ordinary query limit.
-	dr.plan.GetQuery().Limit = typeutil.Unlimited
-	serializedPlan, err := dr.prepareQuery(ctx)
-	if err != nil {
-		return nil, err
-	}
-	result, err := dr.viewQueryClient.Legacy().Query(ctx, &queryclient.LegacyQueryRequest{
-		Schema:      dr.schema.CollectionSchema,
-		BarrierMVCC: dr.ts,
-		Req: &internalpb.RetrieveRequest{
-			Base: commonpbutil.NewMsgBase(
-				commonpbutil.WithMsgType(commonpb.MsgType_Retrieve),
-				commonpbutil.WithMsgID(dr.msgID),
-				commonpbutil.WithSourceID(paramtable.GetNodeID()),
-			),
-			ReqID:                 paramtable.GetNodeID(),
-			DbID:                  dr.dbID,
-			CollectionID:          dr.collectionID,
-			PartitionIDs:          dr.partitionIDs,
-			SchemaVersion:         dr.schema.GetVersion(),
-			SerializedExprPlan:    serializedPlan,
-			OutputFieldsId:        dr.plan.GetOutputFieldIds(),
-			ConsistencyLevel:      dr.req.GetConsistencyLevel(),
-			GuaranteeTimestamp:    dql.ParseGuaranteeTsFromConsistency(dr.ts, dr.ts, dr.req.GetConsistencyLevel()),
-			Limit:                 typeutil.Unlimited,
-			QueryLabel:            metrics.DeleteQueryLabel,
-			CollectQueryReadUsage: dr.queryUsage != nil,
-		},
-	})
-	if err != nil {
-		return nil, dql.QueryViewLoadError(ctx, dr.node, dr.collectionID, dr.partitionIDs, err)
-	}
-	return result, nil
+// mutationQueryClient is the complete, embedded Query entry used by write callers.
+type mutationQueryClient interface {
+	Query(context.Context, *queryclient.QueryRequest) (*queryclient.QueryResponse, error)
 }
 
 func (dr *DeleteRunner) complexDelete(ctx context.Context) error {
 	if dr.viewQueryClient == nil {
 		return merr.WrapErrServiceInternalMsg("view query client is not initialized")
 	}
-	queryRunner, ok := dr.node.(taskmodel.QueryRunner)
-	if !ok {
-		return merr.WrapErrServiceInternalMsg("host node does not implement QueryRunner")
-	}
-	// The read is one DQL attempt, so an unloaded collection is loaded first.
-	// TODO: use a streaming QueryView interface when available. Materialize the
-	// complete batch before producing any deletes, so query retries have no
-	// write side effects and failed/oversized reads cannot silently delete a prefix.
-	var result *queryclient.LegacyQueryResult
-	err := queryRunner.RetryRead(ctx, dr.req.GetDbName(), dr.req.GetCollectionName(), func(ctx context.Context) error {
-		if dr.readAttempted {
-			// Refresh the read schema and rebuild the plan for this collection.
-			if err := dr.Init(ctx); err != nil {
-				return err
-			}
-		}
-		dr.readAttempted = true
-		var err error
-		result, err = dr.queryByView(ctx)
-		return err
-	})
+	ts, err := dr.tsoAllocatorIns.AllocOne(ctx)
 	if err != nil {
 		return err
 	}
-
-	primaryKeys := &schemapb.IDs{}
-	seen := typeutil.NewSet[any]()
-	var usage *internalpb.QueryReadUsage
+	outFields, _ := translatePkOutputFields(dr.schema.CollectionSchema)
+	request := &queryclient.QueryRequest{
+		Req: &milvuspb.QueryRequest{
+			DbName:             dr.req.GetDbName(),
+			CollectionName:     dr.req.GetCollectionName(),
+			Expr:               dr.req.GetExpr(),
+			ExprTemplateValues: dr.req.GetExprTemplateValues(),
+			OutputFields:       outFields,
+			ConsistencyLevel:   dr.req.GetConsistencyLevel(),
+			QueryParams:        []*commonpb.KeyValuePair{{Key: dql.CollectionID, Value: strconv.FormatInt(dr.collectionID, 10)}},
+		},
+		RequireComplete:    true,
+		BarrierMVCC:        ts,
+		BarrierMVCCOnRetry: dr.tsoAllocatorIns.AllocOne,
+		Options: queryclient.RequestOptions{
+			QueryLabel:       metrics.DeleteQueryLabel,
+			CollectReadUsage: dr.queryUsage != nil,
+			SkipFeatureCount: true,
+		},
+	}
+	if part := dr.req.GetPartitionName(); part != "" {
+		request.Req.PartitionNames = []string{part}
+	}
+	// All shards, including zero-hit shards, must finish before producing a write.
+	response, err := dr.viewQueryClient.Query(ctx, request)
+	if err != nil {
+		return err
+	}
+	if err := merr.CheckRPCCall(response.Results, nil); err != nil {
+		return err
+	}
+	meta := response.Meta
+	if meta.CollectionID != dr.collectionID {
+		return merr.WrapErrCollectionNotFound(dr.collectionID)
+	}
 	if dr.queryUsage != nil {
-		usage = &internalpb.QueryReadUsage{}
-	}
-	for _, batch := range result.Results {
-		if batch.GetHasMoreResult() {
-			return merr.WrapErrServiceInternalMsg("incomplete QueryView batch for complex delete")
-		}
-		if usage != nil {
-			if err := querymeter.AddReadUsage(usage, batch.GetCostAggregation().GetQueryReadUsage()); err != nil {
-				return err
-			}
-		}
-		dr.allQueryCnt.Add(batch.GetAllRetrieveCount())
-		dr.scannedRemoteBytes.Add(batch.GetScannedRemoteBytes())
-		dr.scannedTotalBytes.Add(batch.GetScannedTotalBytes())
-		for i := 0; i < typeutil.GetSizeOfIDs(batch.GetIds()); i++ {
-			pk := typeutil.GetPK(batch.GetIds(), int64(i))
-			if !seen.Contain(pk) {
-				seen.Insert(pk)
-				typeutil.AppendID(primaryKeys, pk)
-			}
-		}
-	}
-	if usage != nil {
-		if err := dr.queryUsage.Add(usage); err != nil {
+		if err := dr.queryUsage.Add(meta.ReadUsage); err != nil {
 			return err
 		}
 	}
-	if seen.Len() == 0 {
+	dr.allQueryCnt.Add(meta.AllCount)
+	dr.scannedRemoteBytes.Add(meta.StorageCost.ScannedRemoteBytes)
+	dr.scannedTotalBytes.Add(meta.StorageCost.ScannedTotalBytes)
+	if len(response.Results.GetFieldsData()) == 0 {
 		return nil
+	}
+	pkSchema, err := typeutil.GetPrimaryFieldSchema(meta.ReadSchema)
+	if err != nil {
+		return err
+	}
+	pk, err := typeutil.GetPrimaryFieldData(response.Results.GetFieldsData(), pkSchema)
+	if err != nil {
+		return err
+	}
+	primaryKeys, err := parsePrimaryFieldData2IDs(pk)
+	if err != nil {
+		return err
+	}
+	numRows := typeutil.GetSizeOfIDs(primaryKeys)
+	if numRows == 0 {
+		return nil
+	}
+	// Use the routing and schema of the final successful attempt for the mutation.
+	dr.partitionIDs, dr.vChannels = meta.PartitionIDs, meta.VChannels
+	if meta.ReadSchema != dr.schema.CollectionSchema {
+		dr.schema, err = schemautil.NewSchemaInfo(meta.ReadSchema)
+		if err != nil {
+			return err
+		}
 	}
 	if dr.limiter != nil {
 		if err := dr.limiter.Alloc(ctx, dr.dbID, map[int64][]int64{dr.collectionID: dr.partitionIDs}, internalpb.RateType_DMLDelete, proto.Size(primaryKeys)); err != nil {
 			return err
 		}
 	}
-	return dr.simpleDelete(ctx, primaryKeys, int64(seen.Len()))
+	return dr.simpleDelete(ctx, primaryKeys, int64(numRows))
 }
 
 func (dr *DeleteRunner) simpleDelete(ctx context.Context, pk *schemapb.IDs, numRow int64) error {

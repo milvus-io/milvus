@@ -27,13 +27,11 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
-	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/ratelimitutil"
@@ -59,23 +57,22 @@ func TestQueryReportsOneUsageValue(t *testing.T) {
 	t.Cleanup(func() { rateCol = previousRateCollector })
 
 	mockey.PatchConvey("only a successful Query emits usage", t, func() {
-		node := &Proxy{viewQueryClient: struct{ queryclient.Client }{}}
+		node := newReadTestProxy()
 		request := &milvuspb.QueryRequest{DbName: t.Name(), CollectionName: "collection"}
 		t.Cleanup(func() { metrics.CleanupProxyDBMetrics(paramtable.GetNodeID(), request.GetDbName()) })
 		reporter := &queryUsageReporter{}
 		oldReporter := extension.RequestUsageReporter()
 		extension.SetRequestUsageReporter(reporter)
 		t.Cleanup(func() { extension.SetRequestUsageReporter(oldReporter) })
-		mockey.Mock((*Proxy).ensureCollectionReady).Return(nil).Build()
 		usageBytes := querymeter.ReadBytes{Queried: 61, Returned: 12}
 		var execErr error
 		var cancel context.CancelFunc
-		mockey.Mock((*Proxy).executeQuery).To(func(_ *Proxy, _ context.Context, _ *milvuspb.QueryRequest, metered bool) (*milvuspb.QueryResults, querymeter.ReadBytes, error) {
-			require.True(t, metered)
+		mockey.Mock((*publicReadTestClient).Query).To(func(_ *publicReadTestClient, _ context.Context, req *queryclient.QueryRequest) (*queryclient.QueryResponse, error) {
+			require.True(t, req.Options.CollectReadUsage)
 			if cancel != nil {
 				cancel()
 			}
-			return &milvuspb.QueryResults{Status: merr.Status(execErr)}, usageBytes, execErr
+			return &queryclient.QueryResponse{Results: &milvuspb.QueryResults{Status: merr.Status(execErr)}, Meta: queryclient.ExecutionMeta{Usage: usageBytes}}, execErr
 		}).Build()
 
 		response, err := node.Query(t.Context(), request)
@@ -125,41 +122,30 @@ func TestQueryReportsOneUsageValue(t *testing.T) {
 func TestSearchReportsOneUsageValue(t *testing.T) {
 	paramtable.Init()
 	mockey.PatchConvey("only a successful Search emits its accumulated usage", t, func() {
-		node := &Proxy{viewQueryClient: struct{ queryclient.Client }{}}
+		node := newReadTestProxy()
 		request := &milvuspb.SearchRequest{DbName: t.Name(), CollectionName: "collection"}
 		t.Cleanup(func() { metrics.CleanupProxyDBMetrics(paramtable.GetNodeID(), request.GetDbName()) })
 		reporter := &queryUsageReporter{}
 		oldReporter := extension.RequestUsageReporter()
 		extension.SetRequestUsageReporter(reporter)
 		t.Cleanup(func() { extension.SetRequestUsageReporter(oldReporter) })
-		mockey.Mock((*Proxy).ensureCollectionReady).Return(nil).Build()
 
 		attempts := 0
 		var cancel context.CancelFunc
 		var fail error
-		mockey.Mock((*Proxy).search).To(func(_ *Proxy, ctx context.Context, _ *milvuspb.SearchRequest, _, _, _ bool) (*milvuspb.SearchResults, bool, bool, bool, error) {
-			meter := querymeter.SearchUsageFromContext(ctx)
-			require.NotNil(t, meter)
+		mockey.Mock((*publicReadTestClient).Search).To(func(_ *publicReadTestClient, _ context.Context, req *queryclient.SearchRequest) (*queryclient.SearchResponse, error) {
 			attempts++
-			require.NoError(t, meter.AddRead(&internalpb.QueryReadUsage{DataBytes: 40}))
-			if attempts == 1 {
-				err := merr.WrapErrInconsistentRequery("retry after receiving the ANN reads")
-				return &milvuspb.SearchResults{Status: merr.Status(err)}, false, false, false, err
-			}
-			require.NoError(t, meter.AddRead(&internalpb.QueryReadUsage{DataBytes: 10}))
+			require.True(t, req.Options.CollectReadUsage)
 			if cancel != nil {
 				cancel()
 			}
-			return &milvuspb.SearchResults{
-				Status:  merr.Status(fail),
-				Results: &schemapb.SearchResultData{Scores: []float32{1, 2, 3}},
-			}, false, false, false, fail
+			return &queryclient.SearchResponse{Results: &milvuspb.SearchResults{Status: merr.Status(fail)}, Meta: queryclient.ExecutionMeta{Usage: querymeter.ReadBytes{Queried: 90, Returned: 12}}}, fail
 		}).Build()
 
 		response, err := node.Search(t.Context(), request)
 		require.NoError(t, err)
 		require.True(t, merr.Ok(response.GetStatus()))
-		require.Equal(t, 2, attempts)
+		require.Equal(t, 1, attempts)
 		require.Len(t, reporter.reports, 1)
 		report := reporter.reports[0].(map[string]any)
 		require.Len(t, report, 4)
@@ -189,24 +175,17 @@ func TestSearchReportsOneUsageValue(t *testing.T) {
 func TestHybridSearchReportsOneUsageValue(t *testing.T) {
 	paramtable.Init()
 	mockey.PatchConvey("HybridSearch bills the final response and shared query stages once", t, func() {
-		node := &Proxy{viewQueryClient: struct{ queryclient.Client }{}}
+		node := newReadTestProxy()
 		request := &milvuspb.HybridSearchRequest{DbName: t.Name(), CollectionName: "collection"}
 		t.Cleanup(func() { metrics.CleanupProxyDBMetrics(paramtable.GetNodeID(), request.GetDbName()) })
 		reporter := &queryUsageReporter{}
 		oldReporter := extension.RequestUsageReporter()
 		extension.SetRequestUsageReporter(reporter)
 		t.Cleanup(func() { extension.SetRequestUsageReporter(oldReporter) })
-		mockey.Mock((*Proxy).ensureCollectionReady).Return(nil).Build()
 		var execErr error
-		mockey.Mock((*Proxy).hybridSearch).To(func(_ *Proxy, ctx context.Context, _ *milvuspb.HybridSearchRequest, _, _ bool) (*milvuspb.SearchResults, bool, bool, error) {
-			meter := querymeter.SearchUsageFromContext(ctx)
-			require.NotNil(t, meter)
-			require.NoError(t, meter.AddRead(&internalpb.QueryReadUsage{DataBytes: 110}))
-			require.NoError(t, meter.AddRead(&internalpb.QueryReadUsage{DataBytes: 16}))
-			return &milvuspb.SearchResults{
-				Status:  merr.Status(execErr),
-				Results: &schemapb.SearchResultData{Scores: []float32{1, 2}},
-			}, false, false, execErr
+		mockey.Mock((*publicReadTestClient).HybridSearch).To(func(_ *publicReadTestClient, _ context.Context, req *queryclient.HybridSearchRequest) (*queryclient.SearchResponse, error) {
+			require.True(t, req.Options.CollectReadUsage)
+			return &queryclient.SearchResponse{Results: &milvuspb.SearchResults{Status: merr.Status(execErr)}, Meta: queryclient.ExecutionMeta{Usage: querymeter.ReadBytes{Queried: 126, Returned: 8}}}, execErr
 		}).Build()
 
 		response, err := node.HybridSearch(t.Context(), request)
@@ -228,13 +207,14 @@ func TestHybridSearchReportsOneUsageValue(t *testing.T) {
 	})
 }
 
-func TestSearchUsageCanceledDuringResponseSizing(t *testing.T) {
+func TestSearchUsageCanceledBeforeReporting(t *testing.T) {
 	paramtable.Init()
 	for _, op := range []string{hookutil.OpTypeSearch, hookutil.OpTypeHybridSearch} {
 		for _, canceler := range []string{"client", "operator"} {
 			t.Run(op+"/"+canceler, func(t *testing.T) {
-				mockey.PatchConvey("cancellation during response sizing emits no usage", t, func() {
-					node := &Proxy{requests: newTestRequests(), viewQueryClient: struct{ queryclient.Client }{}}
+				mockey.PatchConvey("cancellation before reporting emits no usage", t, func() {
+					node := newReadTestProxy()
+					node.requests = newTestRequests()
 					reporter := &queryUsageReporter{value: 7}
 					oldReporter := extension.RequestUsageReporter()
 					extension.SetRequestUsageReporter(reporter)
@@ -251,17 +231,21 @@ func TestSearchUsageCanceledDuringResponseSizing(t *testing.T) {
 						Status:  merr.Success(),
 						Results: &schemapb.SearchResultData{Scores: []float32{1, 2}},
 					}
-					mockey.Mock((*Proxy).search).Return(result, false, false, false, nil).Build()
-					mockey.Mock((*Proxy).hybridSearch).Return(result, false, false, nil).Build()
 					var operatorCanceled bool
-					mockey.Mock(storage.LogicalSearchResultBytes).To(func(*schemapb.SearchResultData, *schemapb.CollectionSchema) (uint64, error) {
+					finish := func() (*queryclient.SearchResponse, error) {
 						if canceler == "operator" {
 							canceled, _ := node.cancelRequests(ctx, []string{testReqID(1)}, "", "root", "late cancel")
 							operatorCanceled = len(canceled) == 1
 						} else {
 							cancel()
 						}
-						return 8, nil
+						return &queryclient.SearchResponse{Results: result, Meta: queryclient.ExecutionMeta{Usage: querymeter.ReadBytes{Returned: 8}}}, nil
+					}
+					mockey.Mock((*publicReadTestClient).Search).To(func(_ *publicReadTestClient, _ context.Context, _ *queryclient.SearchRequest) (*queryclient.SearchResponse, error) {
+						return finish()
+					}).Build()
+					mockey.Mock((*publicReadTestClient).HybridSearch).To(func(_ *publicReadTestClient, _ context.Context, _ *queryclient.HybridSearchRequest) (*queryclient.SearchResponse, error) {
+						return finish()
 					}).Build()
 
 					var response *milvuspb.SearchResults

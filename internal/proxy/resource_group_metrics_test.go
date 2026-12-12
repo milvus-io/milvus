@@ -24,12 +24,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
-	"github.com/milvus-io/milvus/internal/proxy/scheduler"
-	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
+	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // scopingHook is a request hook that pins every request to one resource group
@@ -45,7 +44,7 @@ func (h scopingHook) Before(ctx context.Context, _ interface{}, _ string) (conte
 }
 
 // The context a hook's Before returns is the context the handler runs under,
-// so a resource group the hook pins reaches the search task - and from there
+// so a resource group the hook pins reaches the query client and
 // the shard-leader routing - with no plumbing of its own.
 func TestSearchRunsScopedToTheResourceGroupTheHookNamed(t *testing.T) {
 	hookutil.InitOnceHook()
@@ -54,15 +53,12 @@ func TestSearchRunsScopedToTheResourceGroupTheHookNamed(t *testing.T) {
 
 	var scope string
 	seen := false
-	defer mockey.Mock((*scheduler.DqTaskQueue).Enqueue).To(func(_ *scheduler.DqTaskQueue, t taskmodel.Task) error {
-		scope = extension.QueryResourceGroupFromContext(t.TraceCtx())
+	defer mockey.Mock((*publicReadTestClient).Search).To(func(_ *publicReadTestClient, ctx context.Context, _ *queryclient.SearchRequest) (*queryclient.SearchResponse, error) {
+		scope = extension.QueryResourceGroupFromContext(ctx)
 		seen = true
-		return nil
+		return &queryclient.SearchResponse{Results: &milvuspb.SearchResults{Status: merr.Success()}}, nil
 	}).Build().UnPatch()
-	defer mockey.Mock((*taskmodel.TaskCondition).WaitToFinish).Return(nil).Build().UnPatch()
-
-	node := &Proxy{sched: &scheduler.TaskScheduler{DqQueue: &scheduler.DqTaskQueue{}}}
-	node.UpdateStateCode(commonpb.StateCode_Healthy)
+	node := newReadTestProxy()
 	_, err := HookInterceptor(context.Background(),
 		&milvuspb.SearchRequest{DbName: "db", CollectionName: "coll"}, "user",
 		milvuspb.MilvusService_Search_FullMethodName,
@@ -70,24 +66,22 @@ func TestSearchRunsScopedToTheResourceGroupTheHookNamed(t *testing.T) {
 			return node.Search(ctx, req.(*milvuspb.SearchRequest))
 		})
 	require.NoError(t, err)
-	require.True(t, seen, "the search must have reached the task queue")
+	require.True(t, seen, "the search must have reached the query client")
 	assert.Equal(t, "rg-a", scope,
-		"the task must run scoped to the resource group the hook named, or routing ignores it")
+		"the query client must run scoped to the resource group the hook named, or routing ignores it")
 }
 
-func TestSearchTaskCarriesNoScopeWithTheDefaultHook(t *testing.T) {
+func TestSearchCarriesNoScopeWithTheDefaultHook(t *testing.T) {
 	hookutil.InitOnceHook()
 	hookutil.SetTestHook(hookutil.DefaultHook{})
 
 	scope := "unset"
-	defer mockey.Mock((*scheduler.DqTaskQueue).Enqueue).To(func(_ *scheduler.DqTaskQueue, t taskmodel.Task) error {
-		scope = extension.QueryResourceGroupFromContext(t.TraceCtx())
-		return nil
-	}).Build().UnPatch()
-	defer mockey.Mock((*taskmodel.TaskCondition).WaitToFinish).Return(nil).Build().UnPatch()
+	defer mockey.Mock((*publicReadTestClient).Search).To(func(_ *publicReadTestClient, ctx context.Context, _ *queryclient.SearchRequest) (*queryclient.SearchResponse, error) {
+		scope = extension.QueryResourceGroupFromContext(ctx)
 
-	node := &Proxy{sched: &scheduler.TaskScheduler{DqQueue: &scheduler.DqTaskQueue{}}}
-	node.UpdateStateCode(commonpb.StateCode_Healthy)
+		return &queryclient.SearchResponse{Results: &milvuspb.SearchResults{Status: merr.Success()}}, nil
+	}).Build().UnPatch()
+	node := newReadTestProxy()
 	_, err := HookInterceptor(context.Background(),
 		&milvuspb.SearchRequest{DbName: "db", CollectionName: "coll"}, "user",
 		milvuspb.MilvusService_Search_FullMethodName,

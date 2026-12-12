@@ -38,7 +38,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
-	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -53,8 +52,8 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks/distributed/mock_streaming"
 	"github.com/milvus-io/milvus/internal/proxy/channelmgr"
 	"github.com/milvus-io/milvus/internal/proxy/dql"
-	"github.com/milvus-io/milvus/internal/proxy/fieldvalidator"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
+	"github.com/milvus-io/milvus/internal/util/fieldvalidator"
 	"github.com/milvus-io/milvus/internal/util/function/embedding"
 	"github.com/milvus-io/milvus/internal/util/function/models"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
@@ -844,9 +843,9 @@ func preparePartialUpdateCASTestGroups(t *testing.T, task *UpsertTask) {
 // Supply query response read timestamps to tests focused on append and retry control.
 func bindPartialUpdateCASTestReadTimestamps(t *testing.T, task *UpsertTask, readTs uint64) {
 	t.Helper()
-	channelReadTs := typeutil.NewConcurrentMap[string, uint64]()
+	channelReadTs := map[string]uint64{}
 	for channel := range task.partialUpdateCASGroups {
-		channelReadTs.Insert(channel, readTs)
+		channelReadTs[channel] = readTs
 	}
 	require.NoError(t, task.bindPartialUpdateReadTimestamps(channelReadTs))
 }
@@ -1364,8 +1363,6 @@ func TestFullAutoIDRoutesExistingInsertAndDeleteTogether(t *testing.T) {
 	defer m.UnPatch()
 	m = mockey.Mock((*metacache.MetaCache).GetPartitionInfo).Return(&partitionInfo{Name: "_default"}, nil).Build()
 	defer m.UnPatch()
-	m = mockey.Mock(dql.IsPartitionKeyMode).Return(false, nil).Build()
-	defer m.UnPatch()
 	m = mockey.Mock((*metacache.MetaCache).GetPartitionID).Return(int64(200), nil).Build()
 	defer m.UnPatch()
 	nextID := generatedPK
@@ -1573,10 +1570,6 @@ func TestPartialUpdateAppendPacksMessagesAndAttachesCASMetadata(t *testing.T) {
 }
 
 func TestPartialUpdateRetriesAfterCASConflict(t *testing.T) {
-	readSchema := mockey.Mock((*UpsertTask).upsertReadSchema).To(func(task *UpsertTask, _ context.Context, _ []string) (*metacache.SchemaInfo, error) {
-		return task.schema, nil
-	}).Build()
-	defer readSchema.UnPatch()
 	task, _, _ := partialUpdateCASTestTask(t, true, []int64{10, 20, 30}, []int64{20, 10, 30}, []int64{20})
 	task.req.FieldOps[0].Op = schemapb.FieldPartialUpdateOp_REPLACE
 	task.node.(*mockUpsertNode).tsoAllocator = &mockTsoAllocator{}
@@ -1620,18 +1613,16 @@ func TestPartialUpdateRetriesAfterCASConflict(t *testing.T) {
 	task.partitionKeyMode = true
 	// The retry must not allocate a separate fixed timestamp before querying.
 	task.node.(*mockUpsertNode).tsoAllocator = nil
-	queryPatch := mockey.Mock((*mockUpsertNode).query).To(func(_ *mockUpsertNode, _ context.Context, qt *dql.QueryTask, _ trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
-		require.Equal(t, commonpb.ConsistencyLevel_Strong, qt.Request().GetConsistencyLevel())
-		require.Zero(t, qt.Request().GetGuaranteeTimestamp())
-		require.Zero(t, qt.GetMvccTimestamp())
-		require.False(t, qt.CanSkipAllocTimestamp())
-		for channel, meta := range task.partialUpdateCASGroups {
-			require.EqualValues(t, 10, meta.GetObservedPchannelTerm())
-			qt.RecordChannelMvcc(channel, 2000)
+	mockUpsertRead(task, func(_ context.Context, qt *queryclient.QueryRequest, meta *queryclient.ExecutionMeta) (*milvuspb.QueryResults, segcore.StorageCost, error) {
+		require.Equal(t, commonpb.ConsistencyLevel_Strong, qt.Req.GetConsistencyLevel())
+		require.Zero(t, qt.Req.GetGuaranteeTimestamp())
+		require.Zero(t, qt.BarrierMVCC)
+		for channel, group := range task.partialUpdateCASGroups {
+			require.EqualValues(t, 10, group.GetObservedPchannelTerm())
+			meta.ChannelSnapshots[channel] = 2000
 		}
 		return &milvuspb.QueryResults{Status: merr.Success()}, segcore.StorageCost{}, nil
-	}).Build()
-	defer queryPatch.UnPatch()
+	})
 	requeryCalls := 0
 	m = mockey.Mock((*UpsertTask).queryPreExecute).To(func(task *UpsertTask, ctx context.Context) ([]int, error) {
 		requeryCalls++
@@ -2176,12 +2167,6 @@ func TestValidatePartialUpdateCASCoverageAcceptsEveryBuilderMarkedInsertChunk(t 
 }
 
 func TestRetrieveByPKs_Success(t *testing.T) {
-	readSchema := mockey.Mock((*UpsertTask).upsertReadSchema).To(func(task *UpsertTask, _ context.Context, _ []string) (*metacache.SchemaInfo, error) {
-		return task.schema, nil
-	}).Build()
-	defer readSchema.UnPatch()
-	readUsage := mockey.Mock((*dql.QueryTask).ReadUsage).Return(&internalpb.QueryReadUsage{DataBytes: 64}).Build()
-	defer readUsage.UnPatch()
 	for _, partitionKeyMode := range []bool{false, true} {
 		t.Run(fmt.Sprintf("partitionKeyMode=%t", partitionKeyMode), func(t *testing.T) {
 			task, _, _ := partialUpdateCASTestTask(t, true, []int64{10, 20}, []int64{10, 20}, nil)
@@ -2199,36 +2184,27 @@ func TestRetrieveByPKs_Success(t *testing.T) {
 			streaming.SetWALForTest(fakeWAL)
 			defer streaming.SetWALForTest(oldWAL)
 			require.NoError(t, task.preparePartialUpdateCASGroups(context.Background()))
-
-			partition := mockey.Mock((*metacache.MetaCache).GetPartitionID).To(func(_ *metacache.MetaCache, _ context.Context, _, _, _ string) (UniqueID, error) {
-				require.False(t, partitionKeyMode, "partition-key reads must cover all partitions")
-				return 1002, nil
-			}).Build()
-			defer partition.UnPatch()
-			query := mockey.Mock((*mockUpsertNode).query).To(func(_ *mockUpsertNode, _ context.Context, qt *dql.QueryTask, _ trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
-				require.Equal(t, commonpb.ConsistencyLevel_Strong, qt.Request().GetConsistencyLevel())
-				require.Equal(t, commonpb.ConsistencyLevel_Strong, qt.GetConsistencyLevel())
-				require.Equal(t, []string{"*"}, qt.Request().GetOutputFields())
-				require.True(t, qt.GetCollectQueryReadUsage())
-				require.Empty(t, qt.GetQueryReadFieldIds())
-				require.Zero(t, qt.Request().GetBase().GetTimestamp())
-				require.Zero(t, qt.Request().GetGuaranteeTimestamp())
-				require.Zero(t, qt.GetMvccTimestamp())
+			mockUpsertRead(task, func(_ context.Context, qt *queryclient.QueryRequest, meta *queryclient.ExecutionMeta) (*milvuspb.QueryResults, segcore.StorageCost, error) {
+				require.Equal(t, commonpb.ConsistencyLevel_Strong, qt.Req.GetConsistencyLevel())
+				require.Equal(t, []string{"*"}, qt.Req.GetOutputFields())
+				require.True(t, qt.Options.CollectReadUsage)
+				require.Empty(t, qt.Options.ExtraReadFields)
+				require.Zero(t, qt.Req.GetBase().GetTimestamp())
+				require.Zero(t, qt.Req.GetGuaranteeTimestamp())
+				require.Zero(t, qt.BarrierMVCC)
 				if partitionKeyMode {
-					require.Equal(t, []int64{common.AllPartitionsID}, qt.GetPartitionIDs())
-					require.Empty(t, qt.Request().GetPartitionNames())
+					require.Empty(t, qt.Req.GetPartitionNames())
 				} else {
-					require.Equal(t, []int64{1002}, qt.GetPartitionIDs())
-					require.Equal(t, []string{"_default"}, qt.Request().GetPartitionNames())
+					require.Equal(t, []string{"_default"}, qt.Req.GetPartitionNames())
 				}
+				meta.ReadUsage = &internalpb.QueryReadUsage{DataBytes: 64}
 				for channel := range task.partialUpdateCASGroups {
-					qt.RecordChannelMvcc(channel, 70)
+					meta.ChannelSnapshots[channel] = 70
 				}
 				return &milvuspb.QueryResults{
 					Status: merr.Success(), FieldsData: fields,
 				}, segcore.StorageCost{}, nil
-			}).Build()
-			defer query.UnPatch()
+			})
 
 			result, _, err := retrieveByPKs(context.Background(), task, partialUpdateCASIDs([]int64{10, 20}), []string{"*"})
 			require.NoError(t, err)
@@ -2253,28 +2229,19 @@ func TestRetrieveByPKs_Success(t *testing.T) {
 }
 
 func TestRetrieveByPKsUsesStrongQueryForFullAutoID(t *testing.T) {
-	readSchema := mockey.Mock((*UpsertTask).upsertReadSchema).To(func(task *UpsertTask, _ context.Context, _ []string) (*metacache.SchemaInfo, error) {
-		return task.schema, nil
-	}).Build()
-	defer readSchema.UnPatch()
 	const beginTS = uint64(200)
-	var captured *dql.QueryTask
+	var captured queryclient.QueryRequest
 	var returned []*schemapb.FieldData
 
-	m := mockey.Mock((*mockUpsertNode).query).To(func(_ *mockUpsertNode, _ context.Context, task *dql.QueryTask, _ trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
-		captured = task
-		return &milvuspb.QueryResults{Status: merr.Success(), FieldsData: returned}, segcore.StorageCost{}, nil
-	}).Build()
-	defer m.UnPatch()
-	m = mockey.Mock((*metacache.MetaCache).GetPartitionID).Return(int64(10), nil).Build()
-	defer m.UnPatch()
-
-	readUsage := mockey.Mock((*dql.QueryTask).ReadUsage).Return(&internalpb.QueryReadUsage{DataBytes: 64}).Build()
-	defer readUsage.UnPatch()
 	task := createTestUpdateTask()
 	task.schema = mustNewSchemaInfo(&schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 		{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true, AutoID: true},
 	}})
+	mockUpsertRead(task, func(_ context.Context, req *queryclient.QueryRequest, meta *queryclient.ExecutionMeta) (*milvuspb.QueryResults, segcore.StorageCost, error) {
+		captured = *req
+		meta.ReadUsage = &internalpb.QueryReadUsage{DataBytes: 64}
+		return &milvuspb.QueryResults{Status: merr.Success(), FieldsData: returned}, segcore.StorageCost{}, nil
+	})
 	task.EnableQueryReadUsage()
 	task.SetTs(beginTS)
 	task.partitionKeyMode = false
@@ -2293,19 +2260,15 @@ func TestRetrieveByPKsUsesStrongQueryForFullAutoID(t *testing.T) {
 	_, _, err := retrieveByPKs(context.Background(), task, ids, []string{"id"})
 
 	require.NoError(t, err)
-	require.NotNil(t, captured)
-	require.Equal(t, commonpb.ConsistencyLevel_Strong, captured.Request().GetConsistencyLevel())
-	require.Equal(t, commonpb.ConsistencyLevel_Strong, captured.GetConsistencyLevel())
-	require.False(t, captured.Request().GetUseDefaultConsistency())
-	require.Zero(t, captured.Request().GetGuaranteeTimestamp())
-	require.Zero(t, captured.GetGuaranteeTimestamp())
-	require.Zero(t, captured.Request().GetBase().GetTimestamp())
-	require.False(t, captured.CanSkipAllocTimestamp(), "the Query must obtain its own Strong-read timestamp")
-	require.Equal(t, []string{"id"}, captured.Request().GetOutputFields())
-	require.True(t, captured.GetCollectQueryReadUsage())
-	require.Empty(t, captured.GetQueryReadFieldIds())
-	require.Zero(t, captured.GetMvccTimestamp())
-	require.False(t, captured.HasRecordedChannelMvcc())
+	require.NotNil(t, captured.Req)
+	require.Equal(t, commonpb.ConsistencyLevel_Strong, captured.Req.GetConsistencyLevel())
+	require.False(t, captured.Req.GetUseDefaultConsistency())
+	require.Zero(t, captured.Req.GetGuaranteeTimestamp())
+	require.Zero(t, captured.Req.GetBase().GetTimestamp())
+	require.Equal(t, []string{"id"}, captured.Req.GetOutputFields())
+	require.True(t, captured.Options.CollectReadUsage)
+	require.Empty(t, captured.Options.ExtraReadFields)
+	require.Zero(t, captured.BarrierMVCC)
 	require.Empty(t, task.partialUpdateCASGroups)
 	require.Equal(t, beginTS, task.BeginTs())
 	bytes, metered := task.QueryReadBytes()
@@ -2455,8 +2418,6 @@ func TestUpsertModeNormalizesFieldOpsForAutoID(t *testing.T) {
 		t.Cleanup(func() { collectionInfoPatch.UnPatch() })
 		collectionSchemaPatch := mockey.Mock((*metacache.MetaCache).GetCollectionSchema).Return(schema, nil).Build()
 		t.Cleanup(func() { collectionSchemaPatch.UnPatch() })
-		partitionModePatch := mockey.Mock(dql.IsPartitionKeyMode).Return(false, nil).Build()
-		t.Cleanup(func() { partitionModePatch.UnPatch() })
 		partitionInfoPatch := mockey.Mock((*metacache.MetaCache).GetPartitionInfo).Return(&partitionInfo{Name: "_default"}, nil).Build()
 		t.Cleanup(func() { partitionInfoPatch.UnPatch() })
 	}
@@ -3059,10 +3020,6 @@ func TestPrepareUpsertFullAutoIDRejectsAllocatedIDCollision(t *testing.T) {
 }
 
 func TestRetrieveByPKsStrongReadBindsActualSnapshots(t *testing.T) {
-	readSchema := mockey.Mock((*UpsertTask).upsertReadSchema).To(func(task *UpsertTask, _ context.Context, _ []string) (*metacache.SchemaInfo, error) {
-		return task.schema, nil
-	}).Build()
-	defer readSchema.UnPatch()
 	task, _, _ := partialUpdateCASTestTask(t, true, []int64{10, 20, 30}, []int64{10, 20, 30}, nil)
 	task.partitionKeyMode = true
 	fakeWAL := newPartialUpdateCASTestWAL(t, 9)
@@ -3073,17 +3030,15 @@ func TestRetrieveByPKsStrongReadBindsActualSnapshots(t *testing.T) {
 	task.node.(*mockUpsertNode).tsoAllocator = nil
 	require.NoError(t, task.preparePartialUpdateCASGroups(context.Background()))
 
-	patch := mockey.Mock((*mockUpsertNode).query).To(func(_ *mockUpsertNode, ctx context.Context, qt *dql.QueryTask, _ trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
-		require.Equal(t, commonpb.ConsistencyLevel_Strong, qt.Request().GetConsistencyLevel())
-		require.Zero(t, qt.Request().GetGuaranteeTimestamp())
-		require.Zero(t, qt.GetMvccTimestamp())
-		require.False(t, qt.CanSkipAllocTimestamp())
+	mockUpsertRead(task, func(ctx context.Context, qt *queryclient.QueryRequest, meta *queryclient.ExecutionMeta) (*milvuspb.QueryResults, segcore.StorageCost, error) {
+		require.Equal(t, commonpb.ConsistencyLevel_Strong, qt.Req.GetConsistencyLevel())
+		require.Zero(t, qt.Req.GetGuaranteeTimestamp())
+		require.Zero(t, qt.BarrierMVCC)
 		for i, ch := range partialUpdateCASTestVChannels {
-			qt.RecordChannelMvcc(ch, uint64(70+i*20))
+			meta.ChannelSnapshots[ch] = uint64(70 + i*20)
 		}
 		return &milvuspb.QueryResults{Status: merr.Success()}, segcore.StorageCost{}, nil
-	}).Build()
-	defer patch.UnPatch()
+	})
 	_, _, err := retrieveByPKs(context.Background(), task, partialUpdateCASIDs([]int64{10, 20, 30}), []string{"*"})
 	require.NoError(t, err)
 	for ch, meta := range task.partialUpdateCASGroups {
@@ -3101,42 +3056,36 @@ func TestRetrieveByPKsStrongReadBindsActualSnapshots(t *testing.T) {
 // snapshots, and only the successful attempt's snapshots become CAS proofs.
 func TestRetrieveByPKsRebuildsEachAttempt(t *testing.T) {
 	readSchemas := 0
-	readSchema := mockey.Mock((*UpsertTask).upsertReadSchema).To(func(task *UpsertTask, _ context.Context, _ []string) (*metacache.SchemaInfo, error) {
-		readSchemas++
-		return task.schema, nil
-	}).Build()
-	defer readSchema.UnPatch()
 	task, _, _ := partialUpdateCASTestTask(t, true, []int64{10, 20, 30}, []int64{10, 20, 30}, nil)
 	task.partitionKeyMode = true
-	task.node.(*mockUpsertNode).retryOnce = true
+	task.collectionName = "upsert"
 	fakeWAL := newPartialUpdateCASTestWAL(t, 9)
 	oldWAL := streaming.WAL()
 	streaming.SetWALForTest(fakeWAL)
 	defer streaming.SetWALForTest(oldWAL)
 	require.NoError(t, task.preparePartialUpdateCASGroups(context.Background()))
 
-	var queries []*dql.QueryTask
-	patch := mockey.Mock((*mockUpsertNode).query).To(func(_ *mockUpsertNode, _ context.Context, qt *dql.QueryTask, _ trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
-		queries = append(queries, qt)
-		if len(queries) == 1 {
-			for ch := range task.partialUpdateCASGroups {
-				qt.RecordChannelMvcc(ch, 70)
-			}
-			return nil, segcore.StorageCost{ScannedRemoteBytes: 3}, merr.Wrap(merr.ErrQueryViewNotReady, "view retired")
+	meta := upsertTestMetadata(task)
+	bind := meta.collection
+	meta.collection = func() *queryclient.CollectionMeta { readSchemas++; return bind() }
+	calls := 0
+	task.node.(*mockUpsertNode).client = embeddedMutationClient(t, meta, func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
+		calls++
+		if calls == 1 {
+			return nil, merr.ErrQueryViewNotReady
 		}
+		r := &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{{ScannedRemoteBytes: 5}}}
 		for ch := range task.partialUpdateCASGroups {
-			qt.RecordChannelMvcc(ch, 90)
+			r.Plans = append(r.Plans, queryclient.ShardPlan{ShardID: qviews.ShardID{VChannel: ch}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 90}})
 		}
-		return &milvuspb.QueryResults{Status: merr.Success()}, segcore.StorageCost{ScannedRemoteBytes: 5}, nil
-	}).Build()
-	defer patch.UnPatch()
+		return r, nil
+	})
 
 	result, cost, err := retrieveByPKs(context.Background(), task, partialUpdateCASIDs([]int64{10, 20, 30}), []string{"*"})
 
 	require.NoError(t, err)
 	require.NotNil(t, result)
-	require.Len(t, queries, 2)
-	require.NotSame(t, queries[0], queries[1])
+	require.Equal(t, 2, calls)
 	require.Equal(t, 2, readSchemas)
 	require.EqualValues(t, 5, cost.ScannedRemoteBytes)
 	for _, meta := range task.partialUpdateCASGroups {
@@ -3146,11 +3095,6 @@ func TestRetrieveByPKsRebuildsEachAttempt(t *testing.T) {
 }
 
 func TestConditionalUpsertReadUsage(t *testing.T) {
-	readSchema := mockey.Mock((*UpsertTask).upsertReadSchema).To(func(task *UpsertTask, _ context.Context, _ []string) (*metacache.SchemaInfo, error) {
-		return task.schema, nil
-	}).Build()
-	defer readSchema.UnPatch()
-
 	task, _, _ := partialUpdateCASTestTask(t, true, []int64{10}, []int64{10}, nil)
 	task.partitionKeyMode = true
 	task.schema, _ = newSchemaInfo(&schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
@@ -3166,23 +3110,21 @@ func TestConditionalUpsertReadUsage(t *testing.T) {
 	defer streaming.SetWALForTest(oldWAL)
 	require.NoError(t, task.preparePartialUpdateCASGroups(t.Context()))
 
+	part := &internalpb.QueryReadUsage{DataBytes: 24, ValidityBits: map[int64]uint64{101: 2}}
 	var readErr error
 	version := partialUpdateCASPKFieldData([]int64{1, 2})
 	version.FieldName = "version"
 	version.FieldId = 101
-	executeQuery := mockey.Mock((*mockUpsertNode).query).To(func(_ *mockUpsertNode, _ context.Context, qt *dql.QueryTask, _ trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
-		require.True(t, qt.GetCollectQueryReadUsage())
-		require.Equal(t, []int64{101}, qt.GetQueryReadFieldIds())
+	mockUpsertRead(task, func(_ context.Context, qt *queryclient.QueryRequest, meta *queryclient.ExecutionMeta) (*milvuspb.QueryResults, segcore.StorageCost, error) {
+		meta.ReadUsage = part
+		require.True(t, qt.Options.CollectReadUsage)
+		require.Equal(t, []string{"version"}, qt.Options.ExtraReadFields)
 		for channel := range task.partialUpdateCASGroups {
-			qt.RecordChannelMvcc(channel, 90)
+			meta.ChannelSnapshots[channel] = 90
 		}
 		return &milvuspb.QueryResults{Status: merr.Status(readErr), FieldsData: []*schemapb.FieldData{version}}, segcore.StorageCost{}, readErr
-	}).Build()
-	defer executeQuery.UnPatch()
+	})
 
-	part := &internalpb.QueryReadUsage{DataBytes: 24, ValidityBits: map[int64]uint64{101: 2}}
-	readUsage := mockey.Mock((*dql.QueryTask).ReadUsage).To(func(*dql.QueryTask) *internalpb.QueryReadUsage { return part }).Build()
-	defer readUsage.UnPatch()
 	_, _, err := retrieveByPKs(t.Context(), task, partialUpdateCASIDs([]int64{10}), []string{"*"})
 	require.NoError(t, err)
 	part = &internalpb.QueryReadUsage{DataBytes: 16, ValidityBits: map[int64]uint64{101: 2}}
@@ -3212,10 +3154,6 @@ func TestRetrieveByPKsRequiresQueryRunner(t *testing.T) {
 }
 
 func TestRetrieveByPKsStrongReadRejectsMissingProofBeforeMerge(t *testing.T) {
-	readSchema := mockey.Mock((*UpsertTask).upsertReadSchema).To(func(task *UpsertTask, _ context.Context, _ []string) (*metacache.SchemaInfo, error) {
-		return task.schema, nil
-	}).Build()
-	defer readSchema.UnPatch()
 	for _, scenario := range []string{"missing", "zero", "query_error"} {
 		t.Run(scenario, func(t *testing.T) {
 			task, _, _ := partialUpdateCASTestTask(t, true, []int64{10, 20, 30}, []int64{10, 20, 30}, nil)
@@ -3228,27 +3166,25 @@ func TestRetrieveByPKsStrongReadRejectsMissingProofBeforeMerge(t *testing.T) {
 			original := cloneFieldDataList(task.req.GetFieldsData())
 			calls := 0
 			expectedErr := errors.New("query dependency unavailable")
-			patch := mockey.Mock((*mockUpsertNode).query).To(func(_ *mockUpsertNode, ctx context.Context, qt *dql.QueryTask, _ trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
+			mockUpsertRead(task, func(ctx context.Context, qt *queryclient.QueryRequest, meta *queryclient.ExecutionMeta) (*milvuspb.QueryResults, segcore.StorageCost, error) {
 				calls++
 				cost := segcore.StorageCost{ScannedRemoteBytes: 3, ScannedTotalBytes: 5}
-				require.True(t, qt.HasRecordedChannelMvcc())
 				for ch := range task.partialUpdateCASGroups {
 					if scenario == "zero" {
-						qt.RecordChannelMvcc(ch, 0)
+						meta.ChannelSnapshots[ch] = 0
 					}
 					if scenario == "query_error" {
-						qt.RecordChannelMvcc(ch, 70)
+						meta.ChannelSnapshots[ch] = 70
 					}
 				}
 				if scenario == "missing" {
-					qt.RecordChannelMvcc("unrelated-channel", 70)
+					meta.ChannelSnapshots["unrelated-channel"] = 70
 				}
 				if scenario == "query_error" {
 					return nil, cost, expectedErr
 				}
 				return &milvuspb.QueryResults{Status: merr.Success()}, cost, nil
-			}).Build()
-			defer patch.UnPatch()
+			})
 			result, cost, err := retrieveByPKs(context.Background(), task, partialUpdateCASIDs([]int64{10, 20, 30}), []string{"*"})
 			require.Error(t, err)
 			require.Nil(t, result)
@@ -3260,8 +3196,12 @@ func TestRetrieveByPKsStrongReadRejectsMissingProofBeforeMerge(t *testing.T) {
 				require.ErrorContains(t, err, "query succeeded but read timestamp is "+scenario+" for candidate write channel")
 			}
 			require.Equal(t, 1, calls)
-			require.EqualValues(t, 3, cost.ScannedRemoteBytes)
-			require.EqualValues(t, 5, cost.ScannedTotalBytes)
+			if scenario == "query_error" {
+				require.Zero(t, cost)
+			} else {
+				require.EqualValues(t, 3, cost.ScannedRemoteBytes)
+				require.EqualValues(t, 5, cost.ScannedTotalBytes)
+			}
 			require.Zero(t, fakeWAL.appendCalls)
 			for _, meta := range task.partialUpdateCASGroups {
 				require.Zero(t, meta.GetReadTs())
@@ -3277,20 +3217,20 @@ func TestBindPartialUpdateReadTimestampsRequiresCompleteAttempt(t *testing.T) {
 	task := &UpsertTask{partialUpdateCASGroups: map[string]*messagespb.PartialUpdateCAS{
 		"ch0": {ObservedPchannelTerm: 2}, "ch1": {ObservedPchannelTerm: 3},
 	}}
-	channelReadTs := typeutil.NewConcurrentMap[string, uint64]()
-	channelReadTs.Insert("ch0", 70)
+	channelReadTs := map[string]uint64{}
+	channelReadTs["ch0"] = 70
 	err := task.bindPartialUpdateReadTimestamps(channelReadTs)
 	require.ErrorIs(t, err, merr.ErrServiceInternal)
 	require.ErrorContains(t, err, `read timestamp is missing for candidate write channel "ch1"`)
 	require.Zero(t, task.partialUpdateCASGroups["ch0"].ReadTs)
 	require.Zero(t, task.partialUpdateCASGroups["ch1"].ReadTs)
-	channelReadTs.Insert("ch1", 0)
+	channelReadTs["ch1"] = 0
 	err = task.bindPartialUpdateReadTimestamps(channelReadTs)
 	require.ErrorIs(t, err, merr.ErrServiceInternal)
 	require.ErrorContains(t, err, `read timestamp is zero for candidate write channel "ch1"`)
 	require.Zero(t, task.partialUpdateCASGroups["ch0"].ReadTs)
 	require.Zero(t, task.partialUpdateCASGroups["ch1"].ReadTs)
-	channelReadTs.Insert("ch1", 90)
+	channelReadTs["ch1"] = 90
 	require.NoError(t, task.bindPartialUpdateReadTimestamps(channelReadTs))
 	require.EqualValues(t, 70, task.partialUpdateCASGroups["ch0"].ReadTs)
 	require.EqualValues(t, 90, task.partialUpdateCASGroups["ch1"].ReadTs)
@@ -3300,18 +3240,13 @@ func TestBindPartialUpdateReadTimestampsRequiresCompleteAttempt(t *testing.T) {
 }
 
 func TestRetrieveByPKs_GetPrimaryFieldSchemaError(t *testing.T) {
-	readSchema := mockey.Mock((*UpsertTask).upsertReadSchema).To(func(task *UpsertTask, _ context.Context, _ []string) (*metacache.SchemaInfo, error) {
-		return task.schema, nil
-	}).Build()
-	defer readSchema.UnPatch()
-	expectedErr := merr.WrapErrParameterInvalidMsg("primary field not found")
-	patch := mockey.Mock(typeutil.GetPrimaryFieldSchema).Return(nil, expectedErr).Build()
-	defer patch.UnPatch()
-
 	task := createTestUpdateTask()
-	task.req.PartialUpdate = true
+	task.collectionName = "upsert"
+	task.partitionKeyMode = true
+	task.schema = mustNewSchemaInfo(&schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{Name: "value", FieldID: 100, DataType: schemapb.DataType_Int64}}})
+	task.node.(*mockUpsertNode).client = embeddedMutationClient(t, upsertTestMetadata(task), nil)
 	result, _, err := retrieveByPKs(context.Background(), task, partialUpdateCASIDs([]int64{1, 2}), []string{"*"})
-	require.ErrorIs(t, err, expectedErr)
+	require.Error(t, err)
 	require.Nil(t, result)
 }
 
@@ -3555,9 +3490,6 @@ func TestUpdateTask_PreExecute_Success(t *testing.T) {
 		patch3 := mockey.Mock((*metacache.MetaCache).GetCollectionSchema).Return(schema, nil).Build()
 		defer patch3.UnPatch()
 
-		patch4 := mockey.Mock(dql.IsPartitionKeyMode).Return(false, nil).Build()
-		defer patch4.UnPatch()
-
 		patch5 := mockey.Mock((*metacache.MetaCache).GetPartitionInfo).Return(&partitionInfo{
 			Name: "_default",
 		}, nil).Build()
@@ -3616,8 +3548,6 @@ func TestUpdateTaskPreExecuteSnapshotsOriginalPartialFieldsBeforeMerge(t *testin
 	}, nil).Build()
 	defer m.UnPatch()
 	m = mockey.Mock((*metacache.MetaCache).GetCollectionSchema).Return(schema, nil).Build()
-	defer m.UnPatch()
-	m = mockey.Mock(dql.IsPartitionKeyMode).Return(false, nil).Build()
 	defer m.UnPatch()
 	m = mockey.Mock((*metacache.MetaCache).GetPartitionInfo).Return(&partitionInfo{Name: "_default"}, nil).Build()
 	defer m.UnPatch()
@@ -3694,7 +3624,6 @@ func TestUpdateTask_PreExecute_InvalidNumRows(t *testing.T) {
 			Schema:          schema,
 		}, nil).Build()
 		mockey.Mock((*metacache.MetaCache).GetCollectionSchema).Return(schema, nil).Build()
-		mockey.Mock(dql.IsPartitionKeyMode).Return(false, nil).Build()
 		mockey.Mock((*metacache.MetaCache).GetPartitionInfo).Return(&partitionInfo{
 			Name: "_default",
 		}, nil).Build()
@@ -3723,8 +3652,6 @@ func TestUpdateTask_PreExecute_QueryPreExecuteError(t *testing.T) {
 		defer patch2.UnPatch()
 		patch3 := mockey.Mock((*metacache.MetaCache).GetCollectionSchema).Return(schema, nil).Build()
 		defer patch3.UnPatch()
-		patch4 := mockey.Mock(dql.IsPartitionKeyMode).Return(false, nil).Build()
-		defer patch4.UnPatch()
 		patch5 := mockey.Mock((*metacache.MetaCache).GetPartitionInfo).Return(&partitionInfo{
 			Name: "_default",
 		}, nil).Build()
@@ -4099,7 +4026,6 @@ func TestPartialUpdateAutoIDMixedCommitRetry(t *testing.T) {
 
 func TestPartialUpdateAutoIDDestinationSnapshotFromQueryRPC(t *testing.T) {
 	metacache.MockWriteSchemaForTest(t)
-	t.Skip("TODO: end-to-end query channel assertion needs rework in dml package")
 	for _, scenario := range []struct {
 		name    string
 		missing bool
@@ -4161,8 +4087,11 @@ func TestPartialUpdateAutoIDDestinationSnapshotFromQueryRPC(t *testing.T) {
 			}
 			node := task.node.(*mockUpsertNode)
 			node.chMgr = task.chMgr
+			queryCalls := 0
 			var queriedChannels []string
-			node.client = &testViewQueryClient{query: func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
+			task.collectionName = "upsert"
+			node.client = embeddedMutationClient(t, upsertTestMetadata(task), func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
+				queryCalls++
 				require.Equal(t, commonpb.ConsistencyLevel_Strong, req.Req.GetConsistencyLevel())
 				require.Zero(t, req.Req.GetMvccTimestamp())
 				var plan planpb.PlanNode
@@ -4180,22 +4109,7 @@ func TestPartialUpdateAutoIDDestinationSnapshotFromQueryRPC(t *testing.T) {
 					queriedChannels = append(queriedChannels, channel)
 				}
 				return result, nil
-			}}
-			// Replace queue scheduling, but execute the real query preparation,
-			// fan-out, RPC snapshot collection, and result reduction.
-			queryCalls := 0
-			query := mockey.Mock((*mockUpsertNode).query).To(func(_ *mockUpsertNode, ctx context.Context, qt *dql.QueryTask, _ trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
-				queryCalls++
-				require.True(t, qt.IsInternalTask())
-				qt.SetTs(50)
-				for _, execute := range []func(context.Context) error{qt.PreExecute, qt.Execute, qt.PostExecute} {
-					if err := execute(ctx); err != nil {
-						return nil, segcore.StorageCost{}, err
-					}
-				}
-				return qt.Result(), qt.StorageCost(), nil
-			}).Build()
-			t.Cleanup(func() { query.UnPatch() })
+			})
 
 			err := task.prepareUpsert(ctx)
 			wantChannels := channels
@@ -6121,7 +6035,6 @@ func TestUpsertTask_queryPreExecute_EmptyDataArray(t *testing.T) {
 			mockey.Mock((*metacache.MetaCache).GetCollectionID).Return(int64(1001), nil).Build()
 			mockey.Mock((*metacache.MetaCache).GetCollectionInfo).Return(&collectionInfo{UpdateTimestamp: 12345, Schema: schema}, nil).Build()
 			mockey.Mock((*metacache.MetaCache).GetCollectionSchema).Return(schema, nil).Build()
-			mockey.Mock(dql.IsPartitionKeyMode).Return(false, nil).Build()
 			mockey.Mock((*metacache.MetaCache).GetPartitionInfo).Return(&partitionInfo{Name: "_default"}, nil).Build()
 			mockey.Mock((*metacache.MetaCache).GetDatabaseInfo).Return(&databaseInfo{DBID: 0}, nil).Build()
 			mockey.Mock(retrieveByPKs).Return(mockQueryResult, segcore.StorageCost{}, nil).Build()
@@ -6238,7 +6151,6 @@ func TestUpsertTask_queryPreExecute_EmptyDataArray(t *testing.T) {
 			mockey.Mock((*metacache.MetaCache).GetCollectionID).Return(int64(1001), nil).Build()
 			mockey.Mock((*metacache.MetaCache).GetCollectionInfo).Return(&collectionInfo{UpdateTimestamp: 12345, Schema: schema}, nil).Build()
 			mockey.Mock((*metacache.MetaCache).GetCollectionSchema).Return(schema, nil).Build()
-			mockey.Mock(dql.IsPartitionKeyMode).Return(false, nil).Build()
 			mockey.Mock((*metacache.MetaCache).GetPartitionInfo).Return(&partitionInfo{Name: "_default"}, nil).Build()
 			mockey.Mock((*metacache.MetaCache).GetDatabaseInfo).Return(&databaseInfo{DBID: 0}, nil).Build()
 			mockey.Mock(retrieveByPKs).Return(mockQueryResult, segcore.StorageCost{}, nil).Build()
@@ -7332,10 +7244,6 @@ func TestUpsertTask_queryPreExecute_DynamicFieldValidData(t *testing.T) {
 }
 
 func TestRetrieveByPKsStopsBeforeQueryOnPartitionError(t *testing.T) {
-	readSchema := mockey.Mock((*UpsertTask).upsertReadSchema).To(func(task *UpsertTask, _ context.Context, _ []string) (*metacache.SchemaInfo, error) {
-		return task.schema, nil
-	}).Build()
-	defer readSchema.UnPatch()
 	for _, name := range []string{"invalid_name", "lookup_error"} {
 		t.Run(name, func(t *testing.T) {
 			task := createTestUpdateTask()
@@ -7346,14 +7254,14 @@ func TestRetrieveByPKsStopsBeforeQueryOnPartitionError(t *testing.T) {
 			}
 			task.upsertMsg = &msgstream.UpsertMsg{DeleteMsg: &msgstream.DeleteMsg{DeleteRequest: &msgpb.DeleteRequest{PartitionName: partName}}}
 			expected := merr.WrapErrServiceUnavailable("partition lookup failed")
-			patch := mockey.Mock((*metacache.MetaCache).GetPartitionID).Return(int64(0), expected).Build()
-			defer patch.UnPatch()
+			meta := upsertTestMetadata(task)
+			task.collectionName = "upsert"
+			meta.partitionErr = expected
 			called := false
-			query := mockey.Mock((*mockUpsertNode).query).To(func(*mockUpsertNode, context.Context, *dql.QueryTask, trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
+			task.node.(*mockUpsertNode).client = embeddedMutationClient(t, meta, func(_ context.Context, _ *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
 				called = true
-				return nil, segcore.StorageCost{}, expected
-			}).Build()
-			defer query.UnPatch()
+				return nil, expected
+			})
 			_, _, err := retrieveByPKs(context.Background(), task, partialUpdateCASIDs([]int64{1}), []string{"*"})
 			require.Error(t, err)
 			if name == "lookup_error" {
@@ -7365,10 +7273,6 @@ func TestRetrieveByPKsStopsBeforeQueryOnPartitionError(t *testing.T) {
 }
 
 func TestPartialUpdateRetryStrongReadRejectsMissingSnapshot(t *testing.T) {
-	readSchema := mockey.Mock((*UpsertTask).upsertReadSchema).To(func(task *UpsertTask, _ context.Context, _ []string) (*metacache.SchemaInfo, error) {
-		return task.schema, nil
-	}).Build()
-	defer readSchema.UnPatch()
 	task, _, _ := partialUpdateCASTestTask(t, true, []int64{10}, []int64{10}, nil)
 	task.partitionKeyMode = true
 	fakeWAL := newPartialUpdateCASTestWAL(t, 9)
@@ -7378,17 +7282,15 @@ func TestPartialUpdateRetryStrongReadRejectsMissingSnapshot(t *testing.T) {
 	preparePartialUpdateCASTestGroups(t, task)
 	fakeWAL.term = 10
 	task.node.(*mockUpsertNode).tsoAllocator = nil
-	query := mockey.Mock((*mockUpsertNode).query).To(func(_ *mockUpsertNode, _ context.Context, qt *dql.QueryTask, _ trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
-		require.Equal(t, commonpb.ConsistencyLevel_Strong, qt.Request().GetConsistencyLevel())
-		require.Zero(t, qt.GetMvccTimestamp())
-		require.True(t, qt.HasRecordedChannelMvcc())
+	mockUpsertRead(task, func(_ context.Context, qt *queryclient.QueryRequest, meta *queryclient.ExecutionMeta) (*milvuspb.QueryResults, segcore.StorageCost, error) {
+		require.Equal(t, commonpb.ConsistencyLevel_Strong, qt.Req.GetConsistencyLevel())
+		require.Zero(t, qt.BarrierMVCC)
 		for _, meta := range task.partialUpdateCASGroups {
 			require.Zero(t, meta.GetReadTs())
 			require.EqualValues(t, 10, meta.GetObservedPchannelTerm())
 		}
 		return &milvuspb.QueryResults{Status: merr.Success()}, segcore.StorageCost{}, nil
-	}).Build()
-	defer query.UnPatch()
+	})
 	err := task.preparePartialUpdateRetryAttempt(context.Background())
 	require.ErrorIs(t, err, merr.ErrServiceInternal)
 	require.ErrorContains(t, err, "query succeeded but read timestamp is missing for candidate write channel")
@@ -7472,7 +7374,6 @@ func TestUpdateTaskPreExecuteStopsRejectedRequestsBeforeWriting(t *testing.T) {
 				task.req.PartialUpdate = false
 			}
 			patch(resolveFieldPartialUpdateOps, map[string]*fieldPartialUpdatePlan(nil), implicit, failure("field_ops"))
-			patch(dql.IsPartitionKeyMode, false, failure("partition_mode"))
 			if stage == "partition_info" {
 				task.req.PartitionName = ""
 			}

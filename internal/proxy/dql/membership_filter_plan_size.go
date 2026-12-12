@@ -17,15 +17,9 @@
 package dql
 
 import (
-	"fmt"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frontend"
 
-	"github.com/cockroachdb/errors"
-	"google.golang.org/protobuf/proto"
-
-	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 // WrapPlanCreationError adds request context to a plan-creation failure and
@@ -43,12 +37,7 @@ import (
 // own PR: REST, Go SDK and Delete expectations updated together, plus a
 // release note.
 func WrapPlanCreationError(err error, context string) error {
-	// Membership-filter size checks are a new, more specific public error. Do
-	// not collapse them into the legacy ParameterInvalid projection below.
-	if errors.Is(err, merr.ErrParameterTooLarge) {
-		return merr.Wrap(err, context)
-	}
-	return merr.Combine(merr.Wrap(err, context), merr.ErrParameterInvalid)
+	return frontend.WrapPlanCreationError(err, context)
 }
 
 // MarshalPlanWithMembershipFilterSizeLimit serializes a plan after accounting
@@ -68,21 +57,5 @@ func WrapPlanCreationError(err error, context string) error {
 // one client blob create independent blob fields in the compiled plan, and
 // rejecting here avoids allocating the amplified serialized buffer.
 func MarshalPlanWithMembershipFilterSizeLimit(plan *planpb.PlanNode, accumulatedSize int64) ([]byte, int64, error) {
-	nextSize := accumulatedSize
-	if planparserv2.PlanContainsMembershipFilter(plan) {
-		planSize := int64(proto.Size(plan))
-		maxSize := paramtable.Get().ProxyCfg.MaxMembershipFilterPlanSize.GetAsInt64()
-		if accumulatedSize > maxSize || planSize > maxSize-accumulatedSize {
-			return nil, accumulatedSize, merr.WrapErrParameterTooLarge(fmt.Sprintf(
-				"aggregate filter plan size exceeds proxy.maxMembershipFilterPlanSize: %d + %d > %d bytes",
-				accumulatedSize, planSize, maxSize))
-		}
-		nextSize += planSize
-	}
-
-	serialized, err := proto.Marshal(plan)
-	if err != nil {
-		return nil, accumulatedSize, err
-	}
-	return serialized, nextSize, nil
+	return frontend.MarshalPlanWithMembershipFilterSizeLimit(plan, accumulatedSize)
 }

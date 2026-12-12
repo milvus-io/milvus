@@ -81,7 +81,8 @@ type Proxy struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	stateCode atomic.Int32
+	stateCode   atomic.Int32
+	publicReads atomic.Int64
 
 	address  string
 	mixCoord types.MixCoordClient
@@ -122,6 +123,7 @@ type Proxy struct {
 	// delete rate limiter
 	enableComplexDeleteLimit bool
 
+	slowQueryID atomic.Uint64
 	slowQueries *expirable.LRU[Timestamp, *metricsinfo.SlowQuery]
 
 	// requests holds the DQL requests this proxy is currently serving, for
@@ -132,8 +134,7 @@ type Proxy struct {
 // Compile-time assertions that *Proxy satisfies the task-model contracts the
 // extracted task packages consume through the composition root.
 var (
-	_ taskmodel.TaskNode    = (*Proxy)(nil)
-	_ taskmodel.QueryRunner = (*Proxy)(nil)
+	_ taskmodel.TaskNode = (*Proxy)(nil)
 )
 
 // NewProxy returns a Proxy struct.
@@ -212,17 +213,19 @@ func (node *Proxy) CheckClusterPrivilege(ctx context.Context, req interface{}, f
 // IsDQLQueueFull reports whether the main queue would reject a Search or Query
 // with TooManyRequests. REST probes it before decoding the request body.
 func (node *Proxy) IsDQLQueueFull() bool {
-	return node.sched != nil && node.sched.DqQueue.IsFull()
+	return node.publicReads.Load() >= node.readCapacity()
 }
 
 // ExplainSearch describes the plan a search request would send to the query
 // nodes, without executing it. Go-only, like IsDQLQueueFull: there is no
 // such RPC, the REST layer reaches it through an interface assertion.
 func (node *Proxy) ExplainSearch(ctx context.Context, request *milvuspb.SearchRequest) (*planparserv2.PlanExplanation, error) {
-	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
+	client, err := node.admitRead(ctx)
+	if err != nil {
 		return nil, err
 	}
-	return ExplainSearch(ctx, node, request)
+	defer node.publicReads.Dec()
+	return client.ExplainSearch(ctx, request)
 }
 
 // Register registers proxy at etcd

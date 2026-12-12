@@ -472,7 +472,7 @@ func TestTaskScheduler_DQLAdmissionTracking(t *testing.T) {
 				err := sched.DqQueue.Enqueue(task)
 				require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
 				require.True(t, IsAdmissionQueueFull(err))
-				require.Equal(t, !subTask && msgType != commonpb.MsgType_Undefined, rejected.Load())
+				require.False(t, rejected.Load(), "only direct public read admission triggers a batch retry")
 			})
 		}
 	}

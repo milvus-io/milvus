@@ -1,0 +1,381 @@
+package queryclient
+
+import (
+	"context"
+	"math"
+	"testing"
+
+	"github.com/bytedance/mockey"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/schemautil"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frontend"
+	"github.com/milvus-io/milvus/internal/views/viewerror"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+)
+
+func searchFixture(t *testing.T) (*viewQueryClientImpl, *milvuspb.SearchRequest) {
+	t.Helper()
+	c, m, _, _, _ := queryFixture(t, false)
+	s := proto.CloneOf(m.meta.Schema.CollectionSchema)
+	s.Fields = append(s.Fields, &schemapb.FieldSchema{FieldID: 102, Name: "embedding", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: "dim", Value: "2"}}})
+	var err error
+	m.meta.Schema, err = schemautil.NewSchemaInfo(s)
+	require.NoError(t, err)
+	c.cfg.RuntimeConfig = func() RuntimeConfig {
+		return RuntimeConfig{TopKLimit: 1024, LargeTopKLimit: 2048, MaxOutputSize: 1 << 20, EnableResultLimitCheck: true}
+	}
+	ph, err := proto.Marshal(&commonpb.PlaceholderGroup{Placeholders: []*commonpb.PlaceholderValue{{Tag: "$0", Type: commonpb.PlaceholderType_FloatVector, Values: [][]byte{make([]byte, 8)}}}})
+	require.NoError(t, err)
+	return c, &milvuspb.SearchRequest{DbName: "library", CollectionName: "books", Nq: 1, DslType: commonpb.DslType_BoolExprV1, SearchParams: []*commonpb.KeyValuePair{{Key: "anns_field", Value: "embedding"}, {Key: "metric_type", Value: "IP"}, {Key: "topk", Value: "2"}, {Key: "params", Value: "{}"}}, SearchInput: &milvuspb.SearchRequest_PlaceholderGroup{PlaceholderGroup: ph}}
+}
+
+func TestStandaloneSearchRecallAfterFallback(t *testing.T) {
+	for _, sampled := range []bool{false, true} {
+		t.Run(map[bool]string{true: "sampled", false: "unsampled"}[sampled], func(t *testing.T) {
+			c, req := searchFixture(t)
+			original := proto.CloneOf(req)
+			calls := 0
+			patch := mockey.Mock((*legacyClient).Search).To(func(_ *legacyClient, ctx context.Context, q *LegacySearchRequest) (*LegacySearchResult, error) {
+				calls++
+				chunk := newTestSearchChunk(2, []int64{1, 2}, []float32{0.9, 0.8})
+				switch calls {
+				case 1:
+					require.True(t, q.Req.GetIsTopkReduce())
+					chunk = newTestSearchChunk(2, []int64{1}, []float32{0.9})
+					chunk.IsTopkReduce = true
+					chunk.IsRecallEvaluation = !sampled
+				case 2:
+					require.False(t, q.Req.GetIsTopkReduce())
+					require.False(t, q.Req.GetIsRecallEvaluation())
+					chunk.IsRecallEvaluation = sampled
+				case 3:
+					require.True(t, q.Req.GetIsRecallEvaluation())
+					chunk.ResultData.Ids.GetIntId().Data = []int64{1, 3}
+				default:
+					t.Fatalf("unexpected scan %d", calls)
+				}
+				chunk.SearchReadUsage = &internalpb.QueryReadUsage{DataBytes: 40}
+				return &LegacySearchResult{Results: []*internalpb.SearchResults{chunk}}, nil
+			}).Build()
+			defer patch.UnPatch()
+			plan, err := c.ExplainSearch(t.Context(), req)
+			require.NoError(t, err)
+			require.NotNil(t, plan)
+			require.Zero(t, calls)
+			out, err := c.Search(t.Context(), &SearchRequest{Req: req, Options: RequestOptions{CollectReadUsage: true}})
+			require.NoError(t, err)
+			require.EqualValues(t, 1, out.Meta.FallbackSearchCount)
+			require.Equal(t, []int64{1, 2}, out.Results.GetResults().GetIds().GetIntId().Data)
+			require.True(t, proto.Equal(original, req))
+			if sampled {
+				require.Equal(t, 3, calls)
+				require.Equal(t, []float32{0.5}, out.Results.Results.Recalls)
+				require.EqualValues(t, 1, out.Meta.RecallSearchCount)
+			} else {
+				require.Equal(t, 2, calls)
+				require.Empty(t, out.Results.Results.Recalls)
+			}
+			require.EqualValues(t, 40*calls, out.Meta.Usage.Queried)
+		})
+	}
+}
+
+func TestStandaloneSearchBillsCompletedReadAfterRetainedRetry(t *testing.T) {
+	c, req := searchFixture(t)
+	req.SearchParams = append(req.SearchParams, &commonpb.KeyValuePair{Key: frontend.PipelineTraceKey, Value: "true"})
+	req.OutputFields = []string{"embedding"}
+	scans := 0
+	patch := mockey.Mock((*legacyClient).Search).To(func(_ *legacyClient, ctx context.Context, q *LegacySearchRequest) (*LegacySearchResult, error) {
+		scans++
+		chunk := newTestSearchChunk(2, []int64{2}, []float32{1})
+		chunk.SearchReadUsage = &internalpb.QueryReadUsage{DataBytes: 40}
+		chunk.ScannedTotalBytes = int64(scans)
+		return &LegacySearchResult{Results: []*internalpb.SearchResults{chunk}, Plans: []ShardPlan{{}}}, nil
+	}).Build()
+	defer patch.UnPatch()
+	reads := 0
+	patch2 := mockey.Mock((*viewQueryClientImpl).queryRetained).To(func(_ *viewQueryClientImpl, ctx context.Context, q *QueryRequest, m *CollectionMeta, plans []ShardPlan, p *planpb.PlanNode, _ uint64, _ []int64) (*QueryResponse, error) {
+		reads++
+		require.Len(t, plans, 1)
+		require.NotNil(t, p)
+		if reads == 1 {
+			return nil, merr.WrapErrInconsistentRequery("snapshot invalidated")
+		}
+		return &QueryResponse{Results: &milvuspb.QueryResults{FieldsData: []*schemapb.FieldData{
+			{FieldId: 101, FieldName: "pk", Type: schemapb.DataType_Int64, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{2}}}}}},
+			{FieldId: 102, FieldName: "embedding", Type: schemapb.DataType_FloatVector, Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{Dim: 2, Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: []float32{1, 2}}}}}},
+		}}, Meta: ExecutionMeta{ReadUsage: &internalpb.QueryReadUsage{DataBytes: 10}}}, nil
+	}).Build()
+	defer patch2.UnPatch()
+	r, err := c.Search(t.Context(), &SearchRequest{Req: req, Options: RequestOptions{CollectReadUsage: true}})
+	require.NoError(t, err)
+	require.Equal(t, 2, scans)
+	require.Equal(t, 2, reads)
+	require.EqualValues(t, 90, r.Meta.Usage.Queried)
+	require.EqualValues(t, 50, r.Meta.ReadUsage.GetDataBytes())
+	require.EqualValues(t, 2, r.Meta.StorageCost.ScannedTotalBytes)
+}
+
+func TestStandaloneHybridSearchFusion(t *testing.T) {
+	c, req := searchFixture(t)
+	hybrid := &milvuspb.HybridSearchRequest{DbName: req.DbName, CollectionName: req.CollectionName, Requests: []*milvuspb.SearchRequest{req, proto.CloneOf(req)}, RankParams: []*commonpb.KeyValuePair{{Key: "limit", Value: "2"}, {Key: "strategy", Value: "rrf"}, {Key: "params", Value: `{"k":60}`}}}
+	hybrid.RankParams = append(hybrid.RankParams, &commonpb.KeyValuePair{Key: frontend.PipelineTraceKey, Value: "true"})
+	original := proto.CloneOf(hybrid)
+	calls := 0
+	patch := mockey.Mock((*legacyClient).Search).To(func(_ *legacyClient, ctx context.Context, q *LegacySearchRequest) (*LegacySearchResult, error) {
+		calls++
+		require.True(t, q.Req.GetIsAdvanced())
+		require.Len(t, q.Req.GetSubReqs(), 2)
+		chunk := &internalpb.SearchResults{IsAdvanced: true, IsRecallEvaluation: true, SearchReadUsage: &internalpb.QueryReadUsage{DataBytes: 64}}
+		for i, ids := range [][]int64{{1, 2}, {2, 3}} {
+			r := newTestSearchChunk(2, ids, []float32{1, 0.5})
+			chunk.SubResults = append(chunk.SubResults, &internalpb.SubSearchResults{ReqIndex: int64(i), MetricType: r.MetricType, NumQueries: r.NumQueries, TopK: r.TopK, ResultData: r.ResultData})
+		}
+		return &LegacySearchResult{Results: []*internalpb.SearchResults{chunk}}, nil
+	}).Build()
+	defer patch.UnPatch()
+	response, err := c.HybridSearch(t.Context(), &HybridSearchRequest{Req: hybrid, Options: RequestOptions{CollectReadUsage: true}})
+	require.NoError(t, err)
+	require.Equal(t, 1, calls)
+	require.EqualValues(t, 64, response.Meta.Usage.Queried)
+	require.Equal(t, []int64{2}, response.Results.Results.Topks)
+	require.EqualValues(t, 2, response.Results.Results.Ids.GetIntId().Data[0])
+	require.Empty(t, response.Results.Results.Recalls)
+	require.True(t, proto.Equal(original, hybrid))
+}
+
+func TestStandaloneSearchInputErrors(t *testing.T) {
+	c, req := searchFixture(t)
+	_, err := c.Search(t.Context(), nil)
+	require.ErrorIs(t, err, merr.ErrParameterMissing)
+	_, err = c.HybridSearch(t.Context(), nil)
+	require.ErrorIs(t, err, merr.ErrParameterMissing)
+	_, err = c.ExplainSearch(t.Context(), nil)
+	require.ErrorIs(t, err, merr.ErrParameterMissing)
+	for _, id := range [][]int64{{1, 1}, {1}} {
+		request := proto.CloneOf(req)
+		request.SearchInput = &milvuspb.SearchRequest_Ids{Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: id}}}}
+		_, err = c.ExplainSearch(t.Context(), request)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		if len(id) > 1 {
+			_, err = c.Search(t.Context(), &SearchRequest{Req: request})
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		}
+	}
+	runtime := c.cfg.RuntimeConfig()
+	runtime.TopKLimit = 1
+	c.cfg.RuntimeConfig = func() RuntimeConfig { return runtime }
+	_, err = c.Search(t.Context(), &SearchRequest{Req: req})
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+}
+
+func TestStandaloneSearchByPK(t *testing.T) {
+	for _, nulls := range []bool{false, true} {
+		t.Run(map[bool]string{true: "all_null", false: "partial_null"}[nulls], func(t *testing.T) {
+			c, req := searchFixture(t)
+			schema := proto.CloneOf(c.deps.Metadata.(*staticQueryMeta).meta.Schema.CollectionSchema)
+			schema.Fields[1].Nullable = true
+			si, err := schemautil.NewSchemaInfo(schema)
+			require.NoError(t, err)
+			c.deps.Metadata.(*staticQueryMeta).meta.Schema = si
+			req.SearchInput = &milvuspb.SearchRequest_Ids{Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{2, 1}}}}}
+			req.Nq = 2
+			reads, scans := 0, 0
+			pq := mockey.Mock((*legacyClient).Query).To(func(_ *legacyClient, ctx context.Context, q *LegacyQueryRequest) (*LegacyQueryResult, error) {
+				reads++
+				r := newTestQueryChunk([]int64{1, 2})
+				r.FieldsData[0].FieldName = "pk"
+				r.FieldsData[0].FieldId = 101
+				r.FieldsData[0].GetScalars().GetLongData().Data = []int64{1, 2}
+				data := []float32{1, 2}
+				if nulls {
+					data = nil
+				}
+				field := &schemapb.FieldData{FieldId: 102, FieldName: "embedding", Type: schemapb.DataType_FloatVector, ValidData: []bool{!nulls, false}, Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{Dim: 2, Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: data}}}}}
+				r.FieldsData = append(r.FieldsData, field)
+				r.CostAggregation = &internalpb.CostAggregation{QueryReadUsage: &internalpb.QueryReadUsage{DataBytes: 11}}
+				return &LegacyQueryResult{Results: []*internalpb.RetrieveResults{r}}, nil
+			}).Build()
+			defer pq.UnPatch()
+			ps := mockey.Mock((*legacyClient).Search).To(func(_ *legacyClient, ctx context.Context, q *LegacySearchRequest) (*LegacySearchResult, error) {
+				scans++
+				require.EqualValues(t, 1, q.Req.Nq)
+				r := newTestSearchChunk(2, []int64{1}, []float32{1})
+				r.SearchReadUsage = &internalpb.QueryReadUsage{DataBytes: 13}
+				return &LegacySearchResult{Results: []*internalpb.SearchResults{r}}, nil
+			}).Build()
+			defer ps.UnPatch()
+			original := proto.CloneOf(req)
+			r, err := c.Search(t.Context(), &SearchRequest{Req: req, Options: RequestOptions{CollectReadUsage: true}})
+			require.NoError(t, err)
+			require.Equal(t, 1, reads)
+			require.EqualValues(t, 2, r.Meta.NumQueries)
+			if nulls {
+				require.Zero(t, scans)
+				require.Equal(t, []int64{0, 0}, r.Results.Results.Topks)
+				require.EqualValues(t, 11, r.Meta.Usage.Queried)
+			} else {
+				require.Equal(t, 1, scans)
+				require.Equal(t, []int64{0, 1}, r.Results.Results.Topks)
+				require.EqualValues(t, 24, r.Meta.Usage.Queried)
+			}
+			require.True(t, proto.Equal(original, req))
+		})
+	}
+}
+
+func TestStandaloneSearchRetriesOnlyFailedBranch(t *testing.T) {
+	for _, gt := range []bool{false, true} {
+		t.Run(map[bool]string{false: "fallback", true: "ground_truth"}[gt], func(t *testing.T) {
+			c, req := searchFixture(t)
+			patchLoadCheck(t, func(context.Context, *querypb.GetQueryViewLoadInfoRequest) (*querypb.GetQueryViewLoadInfoResponse, error) {
+				return &querypb.GetQueryViewLoadInfoResponse{}, nil
+			})
+			calls := 0
+			patch := mockey.Mock((*legacyClient).Search).To(func(_ *legacyClient, ctx context.Context, q *LegacySearchRequest) (*LegacySearchResult, error) {
+				calls++
+				chunk := newTestSearchChunk(2, []int64{1}, []float32{0.9})
+				chunk.SearchReadUsage = &internalpb.QueryReadUsage{DataBytes: 5}
+				if calls == 1 {
+					require.True(t, q.Req.IsTopkReduce)
+					require.False(t, q.Req.IsRecallEvaluation)
+					chunk.IsTopkReduce = !gt
+					chunk.IsRecallEvaluation = gt
+				} else {
+					require.False(t, q.Req.IsTopkReduce)
+					require.Equal(t, gt, q.Req.IsRecallEvaluation)
+					if calls == 2 {
+						return nil, merr.ErrQueryViewNotReady
+					}
+				}
+				return &LegacySearchResult{Results: []*internalpb.SearchResults{chunk}}, nil
+			}).Build()
+			defer patch.UnPatch()
+			out, err := c.Search(t.Context(), &SearchRequest{Req: req, Options: RequestOptions{CollectReadUsage: true}})
+			require.NoError(t, err)
+			require.Equal(t, 3, calls)
+			require.EqualValues(t, 10, out.Meta.Usage.Queried)
+			require.Equal(t, 1, c.deps.Metadata.(*staticQueryMeta).invalidate)
+			if gt {
+				require.Equal(t, 1, out.Meta.RecallSearchCount)
+				require.Equal(t, []float32{1}, out.Results.Results.Recalls)
+			} else {
+				require.Equal(t, 1, out.Meta.FallbackSearchCount)
+				require.True(t, out.Meta.FallbackStillInsufficient)
+			}
+		})
+	}
+}
+
+func TestStandaloneSearchScanStreamFailures(t *testing.T) {
+	patchLoadCheck(t, func(context.Context, *querypb.GetQueryViewLoadInfoRequest) (*querypb.GetQueryViewLoadInfoResponse, error) {
+		return &querypb.GetQueryViewLoadInfoResponse{Status: merr.Success()}, nil
+	})
+
+	for _, scenario := range []string{"open retry", "canceled open", "bad chunk", "close error", "receive canceled", "exhaust receive retries", "invalid usage"} {
+		t.Run(scenario, func(t *testing.T) {
+			c, req := searchFixture(t)
+			cfg := c.cfg.RuntimeConfig()
+			cfg.EnableReduceStream = true
+			info, err := c.deps.Metadata.GetCollectionMeta(t.Context(), req.DbName, req.CollectionName, 0)
+			require.NoError(t, err)
+			p, err := frontend.CompileSearch(t.Context(), req, nil, frontend.SearchConfig{Meta: info, Metadata: c.deps.Metadata, Runtime: cfg})
+			require.NoError(t, err)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			stream := &fakeSearchStream{}
+			calls := 0
+			patch := mockey.Mock((*legacyClient).Search).To(func(_ *legacyClient, ctx context.Context, q *LegacySearchRequest) (*LegacySearchResult, error) {
+				calls++
+				if scenario == "invalid usage" {
+					require.False(t, q.AllowStreaming)
+					return &LegacySearchResult{Results: []*internalpb.SearchResults{{SearchReadUsage: &internalpb.QueryReadUsage{DataBytes: math.MaxUint64}}, {SearchReadUsage: &internalpb.QueryReadUsage{DataBytes: 1}}}}, nil
+				}
+				require.True(t, q.AllowStreaming)
+				switch scenario {
+				case "open retry":
+					return nil, viewerror.NewNotPrimaryError("changed")
+				case "canceled open":
+					cancel()
+					return nil, context.Canceled
+				case "bad chunk":
+					stream.recv = []fakeSearchStreamRecv{{}}
+					stream.closeErr = merr.ErrParameterInvalid
+				case "close error":
+					stream.closeErr = merr.ErrParameterInvalid
+				case "receive canceled":
+					cancel()
+					stream.ctx = ctx
+				case "exhaust receive retries":
+					stream.recv = []fakeSearchStreamRecv{{err: status.Error(codes.Unavailable, "lost")}}
+				}
+				return &LegacySearchResult{Stream: stream}, nil
+			}).Build()
+			defer patch.UnPatch()
+			p.CollectSearchReadUsage = scenario == "invalid usage"
+			r, err := c.scanSearch(ctx, p, p.SearchRequest)
+			require.Error(t, err)
+			require.Nil(t, r.Value)
+			switch scenario {
+			case "open retry", "canceled open", "invalid usage":
+				require.Zero(t, stream.closeCount())
+			default:
+				require.Equal(t, calls, stream.closeCount())
+			}
+			switch scenario {
+			case "canceled open", "receive canceled":
+				require.ErrorIs(t, err, context.Canceled)
+			case "close error":
+				require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			case "invalid usage":
+				require.ErrorContains(t, err, "counter")
+			}
+		})
+	}
+}
+
+func TestStandaloneSearchPreflightDependencies(t *testing.T) {
+	c, req := searchFixture(t)
+	_, err := c.HybridSearch(t.Context(), &HybridSearchRequest{Req: &milvuspb.HybridSearchRequest{CollectionName: req.CollectionName}})
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	bad := proto.CloneOf(req)
+	bad.OutputFields = []string{"missing"}
+	_, err = c.ExplainSearch(t.Context(), bad)
+	require.Error(t, err)
+	patch := mockey.Mock((*staticQueryMeta).GetCollectionMeta).Return(nil, merr.ErrCollectionNotFound).Build()
+	_, err = c.ExplainSearch(t.Context(), req)
+	patch.UnPatch()
+	require.ErrorIs(t, err, merr.ErrCollectionNotFound)
+	clock := mockey.Mock((*queryClock).AllocOne).Return(uint64(0), merr.ErrServiceUnavailable).Build()
+	defer clock.UnPatch()
+	for _, pk := range []bool{false, true} {
+		q := proto.CloneOf(req)
+		q.ConsistencyLevel = commonpb.ConsistencyLevel_Strong
+		if pk {
+			q.SearchInput = &milvuspb.SearchRequest_Ids{Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{3}}}}}
+		}
+		_, err = c.Search(t.Context(), &SearchRequest{Req: q})
+		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	}
+}
+
+func TestSearchUsageOverflowPreservesSuccessfulMetadata(t *testing.T) {
+	prior := &internalpb.QueryReadUsage{DataBytes: math.MaxUint64}
+	r := &SearchResponse{Results: &milvuspb.SearchResults{Results: &schemapb.SearchResultData{}}, Meta: ExecutionMeta{ReadUsage: prior}}
+	require.Error(t, addSearchRead(r, &internalpb.QueryReadUsage{DataBytes: 1}))
+	require.Same(t, prior, r.Meta.ReadUsage)
+	require.Error(t, applySearchUsage(r, RequestOptions{CollectReadUsage: true}, prior))
+	r.Meta.ReadUsage = nil
+	require.NoError(t, addSearchRead(r, &internalpb.QueryReadUsage{DataBytes: 9}))
+	require.EqualValues(t, 9, r.Meta.ReadUsage.DataBytes)
+}

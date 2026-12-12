@@ -80,7 +80,9 @@ func (r *LegacySearchResult) GetPlans() []ShardPlan {
 }
 
 type LegacyQueryRequest struct {
-	Req *internalpb.RetrieveRequest
+	// RequireComplete guards mutation reads before shard-local reduction can discard truncation information.
+	RequireComplete bool
+	Req             *internalpb.RetrieveRequest
 	// Schema is the immutable read schema used to build Req.
 	Schema *schemapb.CollectionSchema
 	// MVCC fixes the read boundary across replanning; nil samples by consistency.
@@ -357,6 +359,7 @@ func (c *legacyClient) Query(ctx context.Context, req *LegacyQueryRequest) (resu
 	}
 
 	collector := newLegacyQueryCollector()
+	collector.requireComplete = req.RequireComplete
 	shardPlans := make([]ShardPlan, len(vchannels))
 	g, gCtx := errgroup.WithContext(ctx)
 	for i := range vchannels {
@@ -468,8 +471,9 @@ func (c *legacySearchCollector) Finish() (*internalpb.SearchResults, error) {
 }
 
 type legacyQueryCollector struct {
-	mu      sync.Mutex
-	results map[string][]*internalpb.RetrieveResults
+	requireComplete bool
+	mu              sync.Mutex
+	results         map[string][]*internalpb.RetrieveResults
 }
 
 func newLegacyQueryCollector() *legacyQueryCollector {
@@ -487,6 +491,9 @@ func (c *legacyQueryCollector) Add(shardID qviews.ShardID, resp *viewpb.QueryOnV
 		return merr.Error(result.GetStatus())
 	}
 
+	if c.requireComplete && result.GetHasMoreResult() {
+		return merr.WrapErrServiceInternalMsg("incomplete QueryView batch for complex delete")
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.results[shardID.String()] = append(c.results[shardID.String()], result)

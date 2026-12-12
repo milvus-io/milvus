@@ -200,7 +200,7 @@ func (e *Entry) AddTask(taskID int64) {
 func (e *Entry) MarkRunning(queued time.Duration) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.info.State == StateRunning {
+	if e.info.State != StateQueued {
 		return
 	}
 	e.info.State = StateRunning

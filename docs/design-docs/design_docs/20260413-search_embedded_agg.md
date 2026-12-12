@@ -250,7 +250,7 @@ The reduce contract at this layer is the same for both modes: dedup PK, enforce 
 
 ### 5.4 Proxy — `SearchAggregationContext` and `SearchAggregationComputer`
 
-A new Go package `internal/proxy/search_agg/` owns the aggregation model.
+A new Go package `internal/util/searchagg/` owns the aggregation model.
 
 #### 5.4.1 Context building (`context_builder.go`)
 
@@ -454,7 +454,7 @@ All proto additions are optional / new-message fields; older binaries that don't
    - `group_size` / `topK` enforcement for both modes.
    - Cross-segment merge — same composite key from different segments merged.
    - `InitSearchReducer` routing on `GroupByFieldId > 0` vs `AggInfo != nil`.
-3. **Proxy unit tests** (`internal/proxy/search_agg/*_test.go`).
+3. **Proxy unit tests** (`internal/util/searchagg/*_test.go`).
    - `BuildSearchAggregationContext` field-id resolution (including JSON paths).
    - `SearchAggregationComputer.Compute()` — flat / 2-level / 3-level fixtures with known ground truth.
    - `order` by `_count`, `_key`, metric alias; multi-criterion tiebreaker priority.

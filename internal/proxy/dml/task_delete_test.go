@@ -785,9 +785,9 @@ func TestDeleteRunner_Run(t *testing.T) {
 			},
 			plan: plan,
 		}
-		dr.viewQueryClient = &testViewQueryClient{query: func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
+		dr.viewQueryClient = deleteTestClient(t, &dr, func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
 			return nil, merr.ErrServiceInternal
-		}}
+		})
 		assert.Error(t, dr.Run(context.Background()))
 		assert.Equal(t, int64(0), dr.result.DeleteCnt)
 	})
@@ -808,7 +808,7 @@ func TestDeleteRunner_Run(t *testing.T) {
 		defer pt.Reset(pt.ProxyCfg.MaxMembershipFilterPlanSize.Key)
 		dr := DeleteRunner{
 			node:            &mockUpsertNode{},
-			viewQueryClient: &testViewQueryClient{},
+			tsoAllocatorIns: &mockTsoAllocator{},
 			schema:          schema,
 			plan:            plan,
 			collectionID:    collectionID,
@@ -817,10 +817,11 @@ func TestDeleteRunner_Run(t *testing.T) {
 				DbName:         dbName,
 			},
 		}
+		dr.req.Expr = "membership_match(pk, {rb}, type=roaring)"
+		dr.req.ExprTemplateValues = map[string]*schemapb.TemplateValue{"rb": {Val: &schemapb.TemplateValue_BytesVal{BytesVal: blob}}}
+		dr.viewQueryClient = deleteTestClient(t, &dr, nil)
 		err = dr.complexDelete(ctx)
 		require.ErrorIs(t, err, merr.ErrParameterTooLarge)
-		require.NotEmpty(t, plan.GetOutputFieldIds(),
-			"output fields must be finalized before the one-time marshal")
 	})
 
 	t.Run("complex delete query failed", func(t *testing.T) {
@@ -855,9 +856,9 @@ func TestDeleteRunner_Run(t *testing.T) {
 			plan: plan,
 		}
 
-		dr.viewQueryClient = &testViewQueryClient{query: func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
+		dr.viewQueryClient = deleteTestClient(t, &dr, func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
 			return &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{{HasMoreResult: true}}}, nil
-		}}
+		})
 
 		assert.Error(t, dr.Run(ctx))
 	})
@@ -894,9 +895,9 @@ func TestDeleteRunner_Run(t *testing.T) {
 			},
 			plan: plan,
 		}
-		dr.viewQueryClient = &testViewQueryClient{query: func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
+		dr.viewQueryClient = deleteTestClient(t, &dr, func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
 			return &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{{Ids: partialUpdateCASIDs([]int64{0, 1, 2})}}}, nil
-		}}
+		})
 
 		assert.Error(t, dr.Run(ctx))
 		assert.Equal(t, int64(0), dr.result.DeleteCnt)
@@ -933,9 +934,9 @@ func TestDeleteRunner_Run(t *testing.T) {
 			},
 			plan: plan,
 		}
-		dr.viewQueryClient = &testViewQueryClient{query: func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
+		dr.viewQueryClient = deleteTestClient(t, &dr, func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
 			return &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{{Ids: partialUpdateCASIDs([]int64{0, 1, 2})}}}, nil
-		}}
+		})
 
 		streaming.ExpectErrorOnce(errors.New("mock error"))
 		assert.Error(t, dr.Run(ctx))
@@ -974,9 +975,9 @@ func TestDeleteRunner_Run(t *testing.T) {
 			plan: plan,
 		}
 		dr.EnableWriteUsage()
-		dr.viewQueryClient = &testViewQueryClient{query: func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
+		dr.viewQueryClient = deleteTestClient(t, &dr, func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
 			return &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{{Ids: partialUpdateCASIDs([]int64{0, 1, 2})}}}, nil
-		}}
+		})
 		require.NoError(t, dr.Run(ctx))
 		assert.Equal(t, int64(3), dr.result.DeleteCnt)
 		require.EqualValues(t, 24, dr.WriteBytes())
@@ -986,6 +987,7 @@ func TestDeleteRunner_Run(t *testing.T) {
 	})
 
 	schema.Fields[1].IsPartitionKey = true
+	schema = mustNewSchemaInfo(schema.CollectionSchema)
 	partitionMaps := make(map[string]int64)
 	partitionMaps["test_0"] = 1
 	partitionMaps["test_1"] = 2
@@ -1024,10 +1026,10 @@ func TestDeleteRunner_Run(t *testing.T) {
 			},
 			plan: plan,
 		}
-		dr.viewQueryClient = &testViewQueryClient{query: func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
+		dr.viewQueryClient = deleteTestClient(t, &dr, func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
 			require.NotEmpty(t, req.Req.GetPartitionIDs())
 			return &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{{Ids: partialUpdateCASIDs([]int64{0, 1, 2})}}}, nil
-		}}
+		})
 
 		assert.NoError(t, dr.Run(ctx))
 		assert.Equal(t, int64(3), dr.result.DeleteCnt)

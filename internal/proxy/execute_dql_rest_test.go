@@ -49,18 +49,16 @@ import (
 	mhttp "github.com/milvus-io/milvus/internal/http"
 	"github.com/milvus-io/milvus/internal/proxy"
 	"github.com/milvus-io/milvus/internal/proxy/accesslog"
-	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
-	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frontend"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -338,18 +336,18 @@ func TestExecuteDQLRESTWritesSearchAccessLogs(t *testing.T) {
 		},
 	})
 	t.Cleanup(func() { hookutil.SetTestHook(hookutil.DefaultHook{}) })
+	var metadata queryclient.MetadataProvider
 	var p *executeDQLHTTPProxy
 	p = newExecuteDQLHTTPProxy(t, nil, func(ctx context.Context, req *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
-		// Exercise the actual consistency selection and access-log update in
-		// SearchTask without starting QueryCoord or executing a shard search.
-		task := dql.NewSearchTask(ctx, p.Proxy, nil, req, false, false, timerecord.NewTimeRecorder("access-log-test"))
-		if err := task.OnEnqueue(); err != nil {
+		info, err := metadata.GetCollectionMeta(ctx, req.GetDbName(), req.GetCollectionName(), 0)
+		if err != nil {
 			return nil, err
 		}
-		task.SetTs(tsoutil.ComposeTSByTime(time.Now()))
-		if err := task.PreExecute(ctx); err != nil {
+		plan, err := frontend.CompileSearch(ctx, req, nil, frontend.SearchConfig{Timestamp: tsoutil.ComposeTSByTime(time.Now()), Runtime: queryclient.CurrentRuntimeConfig(), Meta: info, Metadata: metadata})
+		if err != nil {
 			return nil, err
 		}
+		accesslog.SetActualConsistencyLevel(ctx, plan.ConsistencyLevel)
 		return successfulSearchResult(), nil
 	})
 	cache := proxy.InitEmptyMetaCacheForTest()
@@ -367,8 +365,9 @@ func TestExecuteDQLRESTWritesSearchAccessLogs(t *testing.T) {
 		collection.Schema, err = metacache.NewSchemaInfo(schema)
 		require.NoError(t, err)
 		collection.ConsistencyLevel = target.consistency
+		cache.SeedPartitionCacheForTest(collection.CollID, []*metacache.PartitionInfo{{Name: "_default", PartitionID: int64(100 + i)}}, false)
 	}
-	proxy.SetExecuteDQLSearchDependenciesForTest(p.Proxy, cache, nil)
+	metadata = proxy.SetExecuteDQLSearchDependenciesForTest(p.Proxy, cache, nil)
 	handler := newExecuteDQLRESTHandler(p, accesslog.AccessLogMiddleware, httpserver.LoggerHandlerFunc())
 	payload := `{"requests":[
 		{"search":{"dbName":"catalog","collectionName":"papers","limit":1,"data":[[1,0]]}},
@@ -379,7 +378,7 @@ func TestExecuteDQLRESTWritesSearchAccessLogs(t *testing.T) {
 	require.Equal(t, http.StatusOK, status)
 	require.Zero(t, body.Code)
 	require.Len(t, body.Data, 3)
-	require.Zero(t, body.Data[0].Code)
+	require.Zero(t, body.Data[0].Code, body.Data[0].Message)
 	require.NotNil(t, body.Data[0].Search)
 	require.Zero(t, body.Data[0].Search.Code)
 	require.Zero(t, body.Data[1].Code)
@@ -1226,53 +1225,30 @@ func TestExecuteDQLRESTRequestMetricsRecordRefusals(t *testing.T) {
 }
 
 type executeDQLTestViewClient struct {
-	queryclient.LegacyClient
-	searched chan *internalpb.SearchRequest
+	queryclient.ViewQueryClient
+	searched chan *milvuspb.SearchRequest
+	started  chan struct{}
+	release  chan struct{}
 }
 
-func (executeDQLTestViewClient) Close() {}
-
-func (c executeDQLTestViewClient) Legacy() queryclient.LegacyClient { return c }
-
-func (executeDQLTestViewClient) MaxRetries() int { return 1 }
-
-func (c executeDQLTestViewClient) Search(_ context.Context, req *queryclient.LegacySearchRequest) (*queryclient.LegacySearchResult, error) {
-	c.searched <- req.Req
-	return &queryclient.LegacySearchResult{Results: []*internalpb.SearchResults{{
-		Status:     merr.Success(),
-		MetricType: "L2",
-		ResultData: &schemapb.SearchResultData{
-			NumQueries: 2, TopK: 1, Topks: []int64{1, 1}, Scores: []float32{-0.5, -0.6},
-			Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{17, 18}}}},
-		},
-	}}}, nil
-}
-
-type pendingExecuteDQLTestQuery struct {
-	taskmodel.BaseTask
-	*taskmodel.TaskCondition
-	id  int64
-	ts  uint64
-	run func(context.Context) error
-}
-
-func (t *pendingExecuteDQLTestQuery) TraceCtx() context.Context      { return t.Ctx() }
-func (*pendingExecuteDQLTestQuery) Name() string                     { return taskmodel.QueryTaskName }
-func (*pendingExecuteDQLTestQuery) Type() commonpb.MsgType           { return commonpb.MsgType_Retrieve }
-func (t *pendingExecuteDQLTestQuery) ID() int64                      { return t.id }
-func (t *pendingExecuteDQLTestQuery) SetID(id int64)                 { t.id = id }
-func (t *pendingExecuteDQLTestQuery) BeginTs() uint64                { return t.ts }
-func (t *pendingExecuteDQLTestQuery) EndTs() uint64                  { return t.ts }
-func (t *pendingExecuteDQLTestQuery) SetTs(ts uint64)                { t.ts = ts }
-func (*pendingExecuteDQLTestQuery) OnEnqueue() error                 { return nil }
-func (*pendingExecuteDQLTestQuery) PreExecute(context.Context) error { return nil }
-func (t *pendingExecuteDQLTestQuery) Execute(ctx context.Context) error {
-	if t.run != nil {
-		return t.run(ctx)
+func (c executeDQLTestViewClient) Search(ctx context.Context, req *queryclient.SearchRequest) (*queryclient.SearchResponse, error) {
+	if req.Req.CollectionName == "hold_slot" {
+		close(c.started)
+		select {
+		case <-c.release:
+		case <-ctx.Done():
+			return nil, context.Cause(ctx)
+		}
+	} else {
+		c.searched <- req.Req
 	}
-	return nil
+	return &queryclient.SearchResponse{
+		Results: &milvuspb.SearchResults{
+			Status:  merr.Success(),
+			Results: &schemapb.SearchResultData{NumQueries: 2, TopK: 1, Topks: []int64{1, 1}, Scores: []float32{0.5, 0.6}, Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{17, 18}}}}},
+		},
+	}, nil
 }
-func (*pendingExecuteDQLTestQuery) PostExecute(context.Context) error { return nil }
 
 func TestExecuteDQLRESTRetriesFullDQLQueue(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -1307,31 +1283,17 @@ func TestExecuteDQLRESTRetriesFullDQLQueue(t *testing.T) {
 		cache.SeedPartitionCacheForTest(11, []*metacache.PartitionInfo{{Name: "east", PartitionID: 12}}, false)
 
 		p := proxy.NewExecuteDQLTestProxy(t, 1, 1)
-		searched := make(chan *internalpb.SearchRequest, 2)
-		sched := proxy.SetExecuteDQLSearchDependenciesForTest(p, cache, executeDQLTestViewClient{searched: searched})
-		started := make(chan struct{})
-		release := make(chan struct{})
-		releaseQueries := sync.OnceFunc(func() { close(release) })
+		searched := make(chan *milvuspb.SearchRequest, 2)
+		client := executeDQLTestViewClient{searched: searched, started: make(chan struct{}), release: make(chan struct{})}
+		proxy.SetExecuteDQLSearchDependenciesForTest(p, cache, client)
+		releaseQueries := sync.OnceFunc(func() { close(client.release) })
 		defer releaseQueries()
-		running := &pendingExecuteDQLTestQuery{
-			TaskCondition: taskmodel.NewTaskCondition(t.Context()),
-			run: func(ctx context.Context) error {
-				close(started)
-				select {
-				case <-release:
-					return nil
-				case <-ctx.Done():
-					return ctx.Err()
-				}
-			},
-		}
-		require.NoError(t, sched.DqQueue.Enqueue(running))
-		<-started
-		dispatching := &pendingExecuteDQLTestQuery{TaskCondition: taskmodel.NewTaskCondition(t.Context())}
-		require.NoError(t, sched.DqQueue.Enqueue(dispatching))
-		synctest.Wait() // The DQL dispatcher is now waiting for its occupied worker.
-		queued := &pendingExecuteDQLTestQuery{TaskCondition: taskmodel.NewTaskCondition(t.Context())}
-		require.NoError(t, sched.DqQueue.Enqueue(queued))
+		completed := make(chan struct{})
+		go func() {
+			defer close(completed)
+			_, _ = p.Search(t.Context(), &milvuspb.SearchRequest{DbName: db, CollectionName: "hold_slot"})
+		}()
+		<-client.started
 		require.True(t, p.IsDQLQueueFull())
 		require.NoError(t, p.CheckExecuteDQLAdmission())
 
@@ -1348,7 +1310,7 @@ func TestExecuteDQLRESTRetriesFullDQLQueue(t *testing.T) {
 		}()
 
 		// Before the retry timer can advance, the first attempt has tried to
-		// enqueue in the full queue and reached its backoff.
+		// acquire the occupied public slot and reached its backoff.
 		synctest.Wait()
 		charge := executeDQLQuotaCall{10, map[int64][]int64{11: {12}}, internalpb.RateType_DQLSearch, 2}
 		require.Equal(t, []executeDQLQuotaCall{charge}, limiter.snapshot())
@@ -1359,15 +1321,13 @@ func TestExecuteDQLRESTRetriesFullDQLQueue(t *testing.T) {
 		synctest.Wait()
 		require.False(t, p.IsDQLQueueFull())
 		<-done
-		for _, task := range []*pendingExecuteDQLTestQuery{running, dispatching, queued} {
-			require.NoError(t, task.WaitToFinish())
-		}
+		<-completed
 		require.Equal(t, 200*time.Millisecond, time.Since(start))
 		require.Equal(t, []executeDQLQuotaCall{charge, charge}, limiter.snapshot())
 		require.Len(t, searched, 1)
 		search := <-searched
-		require.Equal(t, int64(11), search.GetCollectionID())
-		require.Equal(t, []int64{12}, search.GetPartitionIDs())
+		require.Equal(t, collection, search.GetCollectionName())
+		require.Equal(t, []string{"east"}, search.GetPartitionNames())
 		require.Equal(t, int64(2), search.GetNq())
 
 		require.Equal(t, http.StatusOK, response.Code)
