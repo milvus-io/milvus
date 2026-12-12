@@ -853,19 +853,17 @@ class Checker:
     def insert_data(self, nb=constants.DELTA_PER_INS, partition_name=None):
         partition_name = self.p_name if partition_name is None else partition_name
         data = cf.gen_row_data_by_schema(nb=nb, schema=self.get_schema())
-        ts_data = []
-        for i in range(nb):
-            time.sleep(0.001)
-            offset_ts = int(time.time() * self.scale)
-            ts_data.append(offset_ts)
-        for i in range(nb):
-            data[i][self.int64_field_name] = ts_data[i]
-        df = pd.DataFrame(data)
-        for text_field in self.text_match_field_name_list:
-            if text_field in df.columns:
-                texts = df[text_field].tolist()
-                wf = cf.analyze_documents(texts)
-                self.word_freq.update(wf)
+        base_ts = int(time.time() * self.scale)
+        start_ts = max(base_ts, getattr(self, "_last_insert_ts", 0) + 1)
+        for i, row in enumerate(data):
+            row[self.int64_field_name] = start_ts + i
+        if data:
+            self._last_insert_ts = start_ts + len(data) - 1
+            for text_field in self.text_match_field_name_list:
+                texts = [row[text_field] for row in data if text_field in row]
+                if texts:
+                    wf = cf.analyze_documents(texts)
+                    self.word_freq.update(wf)
 
         # Debug: Check if struct array fields are present in generated data before insert
         if data and len(data) > 0:
@@ -914,6 +912,14 @@ class Checker:
     def terminate(self):
         self._keep_running = False
         self.reset()
+
+    def _sleep_while_running(self, duration):
+        deadline = time.monotonic() + duration
+        while self._keep_running:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            sleep(min(1.0, remaining))
 
     def pause(self):
         self._keep_running = False
@@ -2208,6 +2214,8 @@ class UpsertChecker(Checker):
         rows = len(self.data)
         pk_old = [d[self.int64_field_name] for d in self.data[: rows // 2]]
         self.data = cf.gen_row_data_by_schema(nb=constants.DELTA_PER_INS, schema=self.get_schema())
+        if not self._keep_running:
+            return None, True
         pk_new = [d[self.int64_field_name] for d in self.data[rows // 2 :]]
         pk_update = pk_old + pk_new
         for i in range(rows):
@@ -2218,7 +2226,7 @@ class UpsertChecker(Checker):
     def keep_running(self):
         while self._keep_running:
             self.run_task()
-            sleep(constants.WAIT_PER_OP * 6)
+            self._sleep_while_running(constants.WAIT_PER_OP * 6)
 
 
 class UpsertFreshnessChecker(Checker):
@@ -3024,22 +3032,34 @@ class DeleteChecker(Checker):
         delete_ids = self.ids[: len(self.ids) // 2]  # delete half of ids
         self.delete_expr = f"{self.int64_field_name} in {delete_ids}"
 
+    def _refill_for_delete(self, total_nb=10000, chunk_size=2000):
+        remaining = total_nb
+        while remaining > 0 and self._keep_running:
+            batch_nb = min(chunk_size, remaining)
+            self.insert_data(nb=batch_nb)
+            remaining -= batch_nb
+
     def update_delete_expr(self):
         res = self.milvus_client.query(
             collection_name=self.c_name,
             filter=self.query_expr,
             output_fields=[self.int64_field_name],
             partition_name=self.p_name,
+            timeout=timeout,
         )
         all_ids = [r[self.int64_field_name] for r in res]
         if len(all_ids) < 100:
-            # insert data to make sure there are enough ids to delete
-            self.insert_data(nb=10000)
+            # insert data in bounded chunks so stop requests do not block on a full 10k refill
+            self._refill_for_delete(total_nb=10000)
+            if not self._keep_running:
+                self.delete_expr = f"{self.int64_field_name} in []"
+                return
             res = self.milvus_client.query(
                 collection_name=self.c_name,
                 filter=self.query_expr,
                 output_fields=[self.int64_field_name],
                 partition_name=self.p_name,
+                timeout=timeout,
             )
             all_ids = [r[self.int64_field_name] for r in res]
         delete_ids = all_ids[:3000]  # delete 3000 ids
@@ -3059,13 +3079,15 @@ class DeleteChecker(Checker):
     @exception_handler()
     def run_task(self):
         self.update_delete_expr()
+        if not self._keep_running:
+            return None, True
         res, result = self.delete_entities()
         return res, result
 
     def keep_running(self):
         while self._keep_running:
             self.run_task()
-            sleep(constants.WAIT_PER_OP)
+            self._sleep_while_running(constants.WAIT_PER_OP)
 
 
 class DeleteFreshnessChecker(Checker):
