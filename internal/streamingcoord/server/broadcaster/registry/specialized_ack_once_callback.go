@@ -27,11 +27,14 @@ var RegisterTruncateCollectionV2AckOnceCallback = registerMessageAckOnceCallback
 // Import completion registers its replay fence before the SN checkpoint can pass it.
 var RegisterCommitImportV2AckOnceCallback = registerMessageAckOnceCallback[*message.CommitImportMessageHeader, *message.CommitImportMessageBody]
 
+var RegisterCreateMaterializedViewV1AckOnceCallback = registerMessageAckOnceMetaCallback[*message.CreateMaterializedViewMessageHeader, *message.CreateMaterializedViewMessageBody]
+
 func resetMessageAckOnceCallbacks() {
 	messageAckOnceCallbacksMu.Lock()
 	defer messageAckOnceCallbacksMu.Unlock()
 	messageAckOnceCallbacks = map[message.MessageTypeWithVersion]*syncutil.Future[messageInnerAckOnceCallback]{
-		message.MessageTypeTruncateCollectionV2: syncutil.NewFuture[messageInnerAckOnceCallback](),
-		message.MessageTypeCommitImportV2:       syncutil.NewFuture[messageInnerAckOnceCallback](),
+		message.MessageTypeCreateMaterializedViewV1: syncutil.NewFuture[messageInnerAckOnceCallback](),
+		message.MessageTypeTruncateCollectionV2:     syncutil.NewFuture[messageInnerAckOnceCallback](),
+		message.MessageTypeCommitImportV2:           syncutil.NewFuture[messageInnerAckOnceCallback](),
 	}
 }

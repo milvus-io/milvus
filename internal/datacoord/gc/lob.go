@@ -19,6 +19,7 @@ package gc
 import (
 	"context"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -122,9 +123,11 @@ func (c *lobManifestCache) Size() int {
 
 // lobGCContext holds context for LOB garbage collection
 type lobGCContext struct {
-	gc            *GarbageCollector
-	cache         *lobManifestCache
-	storageConfig *indexpb.StorageConfig
+	gc             *GarbageCollector
+	cache          *lobManifestCache
+	storageConfig  *indexpb.StorageConfig
+	pendingTargets map[string]bool
+	startedAt      time.Time
 }
 
 // newLOBGCContext creates a new LOB GC context
@@ -155,6 +158,11 @@ func (gc *GarbageCollector) recycleUnusedLOBFiles(ctx context.Context) {
 	}()
 
 	lobCtx := newLOBGCContext(gc)
+	lobCtx.startedAt = start
+	lobCtx.pendingTargets = make(map[string]bool)
+	for _, id := range gc.Meta.MaterializedViews.PendingTargets() {
+		lobCtx.pendingTargets[strconv.FormatInt(id, 10)] = true
+	}
 	// Same builder as every other primary-storage caller: under local storage
 	// the key prefix is localStorage.path, not minio.rootPath.
 	lobCtx.storageConfig = meta.CreateStorageConfig()
@@ -272,6 +280,13 @@ func (lobCtx *lobGCContext) scanOrphanLOBFiles(ctx context.Context, usedFiles ty
 		}
 
 		if !isLOBFile(info.FilePath) {
+			return true
+		}
+
+		// A new job can start after the manifest snapshot. Leave files
+		// created during this pass for the next scan.
+		target, _, _ := strings.Cut(strings.TrimPrefix(info.FilePath, lobBasePath+"/"), "/")
+		if lobCtx.pendingTargets[target] || (!lobCtx.startedAt.IsZero() && !info.ModifyTime.Before(lobCtx.startedAt)) {
 			return true
 		}
 
