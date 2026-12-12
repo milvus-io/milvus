@@ -290,6 +290,13 @@ func (s *Server) abortOrReconcilePromotedSplit(ctx context.Context, t *datapb.Sh
 	return s.probeSplitFenceBeforeAbort(ctx, t, guard)
 }
 
+// probeSplitFenceBeforeAbort appends an exclusive local ManualFlush probe on
+// the source WAL and waits for VChannelMeta.TransformMaterializedTimeTick to
+// reach the probe tick before deciding whether a FenceSplit occurred.
+// Invariant: VChannelView.SetTransformMaterializedTimeTick caps pending-drop
+// snapshots strictly below drop.timeTick (and CheckShardSplitOperation keeps
+// DropPartition blocked during a split), so TransformMaterializedTimeTick can
+// never advance to or past FenceProbeTimeTick while withholding a FenceSplit.
 func (s *Server) probeSplitFenceBeforeAbort(ctx context.Context, t *datapb.ShardSplitTaskInfo, guard broadcaster.BroadcastAPI) error {
 	source := t.GetSourceVchannel()
 	if t.GetFenceProbeTimeTick() == 0 {

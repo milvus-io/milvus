@@ -249,6 +249,18 @@ func TestSplitPeerProbeRequiresAnAuthenticatedSuccessfulMetricsRPC(t *testing.T)
 	require.NoError(t, err)
 	require.True(t, ready)
 
+	// Admission reachability probe (task_id=0) succeeds when peer returns Ready=true
+	// and rejects when peer returns Ready=false.
+	probeRaw, err := json.Marshal(shardSplitPeerProof{Cluster: "peer", Topology: v, Ready: true})
+	require.NoError(t, err)
+	response.Store(&milvuspb.GetMetricsResponse{Status: merr.Success(), Response: string(probeRaw)})
+	require.NoError(t, s.CheckShardSplitPeersReachable(t.Context(), v))
+
+	notReadyRaw, err := json.Marshal(shardSplitPeerProof{Cluster: "peer", Topology: v, Ready: false})
+	require.NoError(t, err)
+	response.Store(&milvuspb.GetMetricsResponse{Status: merr.Success(), Response: string(notReadyRaw)})
+	require.ErrorIs(t, s.CheckShardSplitPeersReachable(t.Context(), v), merr.ErrServiceNotReady)
+
 	response.Store(&milvuspb.GetMetricsResponse{Status: merr.Status(merr.ErrServiceNotReady), Response: string(raw)})
 	ready, err = s.CheckShardSplitSecondaries(t.Context(), task)
 	require.ErrorIs(t, err, merr.ErrServiceNotReady)
@@ -276,4 +288,68 @@ func TestSplitPeerProbeRequiresAnAuthenticatedSuccessfulMetricsRPC(t *testing.T)
 	ready, err = s.CheckShardSplitSecondaries(ctx, task)
 	require.Error(t, err)
 	require.False(t, ready)
+}
+
+func TestCheckShardSplitPeersReachableAndAbortCooldown(t *testing.T) {
+	ctx := t.Context()
+	local := Params.CommonCfg.ClusterPrefix.GetValue()
+	cfg := &commonpb.ReplicateConfiguration{
+		Clusters: []*commonpb.MilvusCluster{
+			{ClusterId: "primary", Pchannels: []string{"p"}},
+			{ClusterId: local, Pchannels: []string{"q"}},
+		},
+		CrossClusterTopology: []*commonpb.CrossClusterTopology{
+			{SourceClusterId: "primary", TargetClusterId: local},
+		},
+	}
+	topoPatch := mockey.Mock(ddl.GetReplicationTopology).Return(cfg, uint64(5), nil).Build()
+	defer topoPatch.UnPatch()
+
+	s, task, _, _ := splitFixture(t)
+	v, err := shardSplitTopologyVersion(cfg, 5)
+	require.NoError(t, err)
+	mapping, err := shardSplitTopologyVersion(cfg, 0)
+	require.NoError(t, err)
+
+	// Admission probe (task_id == 0) succeeds on a secondary with matching channel mapping.
+	rawReq, err := json.Marshal(map[string]any{"topology": v, "channel_mapping": mapping})
+	require.NoError(t, err)
+	out, err := s.shardSplitPeerReadiness(ctx, nil, gjson.ParseBytes(rawReq))
+	require.NoError(t, err)
+	var proof shardSplitPeerProof
+	require.NoError(t, json.Unmarshal([]byte(out), &proof))
+	require.True(t, proof.Ready)
+	require.Equal(t, local, proof.Cluster)
+	require.Equal(t, v, proof.Topology)
+
+	// Mismatched channel mapping reports Ready=false.
+	badReq, err := json.Marshal(map[string]any{"topology": v, "channel_mapping": mapping + 1})
+	require.NoError(t, err)
+	out, err = s.shardSplitPeerReadiness(ctx, nil, gjson.ParseBytes(badReq))
+	require.NoError(t, err)
+	proof = shardSplitPeerProof{}
+	require.NoError(t, json.Unmarshal([]byte(out), &proof))
+	require.False(t, proof.Ready)
+
+	// Per-collection abort cooldown activates on ShardSplitAborted and clears on ShardSplitDone.
+	origBase, origMax := splitAbortCooldownBase, splitAbortCooldownMax
+	splitAbortCooldownBase = time.Minute
+	splitAbortCooldownMax = 15 * time.Minute
+	t.Cleanup(func() { splitAbortCooldownBase, splitAbortCooldownMax = origBase, origMax })
+
+	require.False(t, s.splitAbortCoolingDown(task.CollectionId))
+	require.NoError(t, s.meta.SaveShardSplitTask(ctx, nil, task))
+	require.NoError(t, s.saveSplitState(ctx, task, datapb.ShardSplitTaskState_ShardSplitAborted))
+	require.True(t, s.splitAbortCoolingDown(task.CollectionId))
+
+	doneTask := proto.CloneOf(task)
+	doneTask.TaskId++
+	require.NoError(t, s.meta.SaveShardSplitTask(ctx, nil, doneTask))
+	require.NoError(t, s.saveSplitState(ctx, doneTask, datapb.ShardSplitTaskState_ShardSplitDone))
+	require.False(t, s.splitAbortCoolingDown(task.CollectionId))
+
+	require.Equal(t, "pchannel_exhausted", classifySplitDeferredReason(merr.Wrapf(merr.ErrServiceResourceInsufficient, "not enough available pchannels")))
+	require.Equal(t, "peer_unreachable", classifySplitDeferredReason(merr.WrapErrServiceNotReadyMsg("standby peer is unreachable")))
+	require.Equal(t, "ineligible", classifySplitDeferredReason(merr.WrapErrParameterInvalidMsg("collection 1 is ineligible")))
+	require.Equal(t, "other", classifySplitDeferredReason(merr.WrapErrServiceNotReadyMsg("already splitting")))
 }

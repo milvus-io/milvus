@@ -67,14 +67,19 @@ func activeSplitTask(t *testing.T, s *Server, collectionID int64) *datapb.ShardS
 }
 
 type schedulerPeers struct {
-	version     uint64
-	topologyErr error
-	ready       bool
-	checkErr    error
+	version      uint64
+	topologyErr  error
+	reachableErr error
+	ready        bool
+	checkErr     error
 }
 
 func (p *schedulerPeers) ShardSplitTopology(context.Context) (uint64, error) {
 	return p.version, p.topologyErr
+}
+
+func (p *schedulerPeers) CheckShardSplitPeersReachable(context.Context, uint64) error {
+	return p.reachableErr
 }
 
 func (p *schedulerPeers) CheckShardSplitSecondaries(context.Context, *datapb.ShardSplitTaskInfo) (bool, error) {

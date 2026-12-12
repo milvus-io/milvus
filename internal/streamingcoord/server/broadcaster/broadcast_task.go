@@ -245,6 +245,9 @@ func (b *broadcastTask) pendingBroadcastMessages() []message.MutableMessage {
 	// filter out the vchannel that has been acked.
 	pendingMessages := make([]message.MutableMessage, 0, len(msgs))
 	for i, msg := range msgs {
+		// proto.Clone in copyAndSetAckedCheckpoints materializes nil elements
+		// in AckedCheckpoints as zero-valued structs, so TimeTick != 0 is the
+		// authoritative ack check (required for force-promote recovery).
 		if b.task.AckedVchannelBitmap[i] != 0 || (b.task.AckedCheckpoints != nil && b.task.AckedCheckpoints[i].GetTimeTick() != 0) {
 			continue
 		}
@@ -465,6 +468,8 @@ func (b *broadcastTask) isControlChannelAcked() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for idx, vc := range b.header().VChannels {
+		// Check TimeTick != 0 rather than != nil because proto.Clone replaces
+		// nil repeated-message entries with zero-valued AckedCheckpoint structs.
 		if funcutil.IsControlChannel(vc) && b.task.AckedCheckpoints[idx].GetTimeTick() != 0 {
 			return true
 		}

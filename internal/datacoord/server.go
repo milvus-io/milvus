@@ -206,6 +206,8 @@ type Server struct {
 	splitRetirePublisher   func(context.Context, *datapb.ShardSplitTaskInfo) error
 	splitSecondaries       SplitSecondaries
 	splitWALAppendCooldown sync.Map
+	splitAbortCooldown     sync.Map
+	splitDeferredLog       sync.Map
 
 	getImportLoadDemandRecorder func(context.Context, int64) func([]int64)
 

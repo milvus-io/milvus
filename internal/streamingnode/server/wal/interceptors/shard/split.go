@@ -7,6 +7,7 @@ import (
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
@@ -15,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
@@ -120,5 +122,31 @@ func checkOriginalSplitFence(ctx context.Context, store kv.MetaKv, collection, t
 	if task.GetTaskId() != taskID || task.GetCollectionId() != collection || task.GetSourceVchannel() != source || !slices.Equal(targets, task.GetTargetVchannels()) || task.GetState() != datapb.ShardSplitTaskState_ShardSplitFencing || task.GetCollectionDropping() || task.GetFenceAttempt() != datapb.ShardSplitFenceAttempt_ShardSplitFenceIssued {
 		return status.NewUnrecoverableError("source fence for shard split %d is not armed", taskID)
 	}
+	// Verify the current persisted replication topology revision matches the
+	// version that armed this task. A delayed FenceSplit from before a double
+	// role change (c1 -> c2 -> c1) sees a higher LocalRevision and is rejected
+	// even if the task record in etcd has not yet moved out of Fencing/Issued.
+	currentVersion, err := loadLocalSplitTopologyVersion(ctx, store)
+	if err != nil {
+		return err
+	}
+	if currentVersion != task.GetReplicateTopologyVersion() {
+		return status.NewUnrecoverableError("source fence for shard split %d rejected: replication topology changed", taskID)
+	}
 	return nil
+}
+
+func loadLocalSplitTopologyVersion(ctx context.Context, store kv.MetaKv) (uint64, error) {
+	raw, err := store.Load(ctx, streamingcoord.ReplicateConfigurationKey)
+	if errors.Is(err, merr.ErrIoKeyNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	var cfgMeta streamingpb.ReplicateConfigurationMeta
+	if err := proto.Unmarshal([]byte(raw), &cfgMeta); err != nil {
+		return 0, err
+	}
+	return metautil.ShardSplitTopologyVersion(cfgMeta.GetReplicateConfiguration(), cfgMeta.GetLocalRevision())
 }

@@ -18,16 +18,11 @@ package datacoord
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/binary"
 	"encoding/json"
-	"slices"
-	"strings"
 	"time"
 
 	"github.com/tidwall/gjson"
 	"golang.org/x/sync/errgroup"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -36,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -44,26 +40,7 @@ import (
 // Peer versions exclude connection credentials and keep channel order, since
 // CDC matches channels by position across sites.
 func shardSplitTopologyVersion(cfg *commonpb.ReplicateConfiguration, localRevision uint64) (uint64, error) {
-	if len(cfg.GetClusters()) < 2 && len(cfg.GetCrossClusterTopology()) == 0 {
-		return 0, nil
-	}
-	copied := proto.CloneOf(cfg)
-	for _, m := range copied.Clusters {
-		m.ConnectionParam = nil
-	}
-	slices.SortFunc(copied.Clusters, func(a, b *commonpb.MilvusCluster) int { return strings.Compare(a.GetClusterId(), b.GetClusterId()) })
-	slices.SortFunc(copied.CrossClusterTopology, func(a, b *commonpb.CrossClusterTopology) int {
-		if c := strings.Compare(a.GetSourceClusterId(), b.GetSourceClusterId()); c != 0 {
-			return c
-		}
-		return strings.Compare(a.GetTargetClusterId(), b.GetTargetClusterId())
-	})
-	raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(copied)
-	if err != nil {
-		return 0, err
-	}
-	digest := sha256.Sum256(binary.BigEndian.AppendUint64(raw, localRevision))
-	return binary.BigEndian.Uint64(digest[:8]), nil
+	return metautil.ShardSplitTopologyVersion(cfg, localRevision)
 }
 
 type shardSplitPeerProof struct {
@@ -103,6 +80,15 @@ func (s *Server) shardSplitPeerReadiness(ctx context.Context, _ *milvuspb.GetMet
 		return "", err
 	}
 	proof := shardSplitPeerProof{Cluster: local, Topology: q.Get("topology").Uint(), Collection: q.Get("collection_id").Int(), Task: q.Get("task_id").Int(), Source: q.Get("source_vchannel").String()}
+	if proof.Task == 0 {
+		// Admission-time reachability probe before PrepareSplit creates the task
+		// on secondaries: verify secondary role and matching channel mapping.
+		if helper.GetCurrentCluster().Role() == replicateutil.RoleSecondary && mapping == q.Get("channel_mapping").Uint() {
+			proof.Ready = true
+		}
+		raw, err := json.Marshal(proof)
+		return string(raw), err
+	}
 	task, err := s.meta.ActiveShardSplit(ctx, proof.Collection)
 	if err != nil {
 		return "", err
@@ -189,4 +175,75 @@ func (s *Server) CheckShardSplitSecondaries(ctx context.Context, task *datapb.Sh
 	}
 	err = g.Wait()
 	return err == nil, err
+}
+
+// CheckShardSplitPeersReachable verifies every configured standby peer is
+// reachable in RoleSecondary with a matching channel mapping before admitting
+// a new split task on the primary, avoiding repeated Prepare -> timeout -> Abort
+// churn while a secondary is down or partitioned.
+func (s *Server) CheckShardSplitPeersReachable(ctx context.Context, expectedVersion uint64) error {
+	cfg, revision, err := ddl.GetReplicationTopology(ctx)
+	if err != nil {
+		return err
+	}
+	version, err := shardSplitTopologyVersion(cfg, revision)
+	if err != nil {
+		return err
+	}
+	if version != expectedVersion {
+		return merr.WrapErrServiceNotReadyMsg("replication topology changed during shard split admission")
+	}
+	if version == 0 {
+		return nil
+	}
+	mapping, err := shardSplitTopologyVersion(cfg, 0)
+	if err != nil {
+		return err
+	}
+	local := Params.CommonCfg.ClusterPrefix.GetValue()
+	helper, err := replicateutil.NewConfigHelper(local, cfg)
+	if err != nil {
+		return err
+	}
+	if helper.GetCurrentCluster().Role() != replicateutil.RolePrimary {
+		return merr.WrapErrServiceNotReadyMsg("only a primary can admit a replicated shard split")
+	}
+	probe, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	g, ctx := errgroup.WithContext(probe)
+	for _, member := range cfg.GetClusters() {
+		if member.GetClusterId() == local {
+			continue
+		}
+		g.Go(func() error {
+			want := shardSplitPeerProof{Cluster: member.GetClusterId(), Topology: version, Ready: true}
+			client, err := cluster.NewPeerClient(ctx, member)
+			if err != nil {
+				return merr.WrapErrServiceNotReadyMsg("standby %s is unreachable for split admission: %v", want.Cluster, err)
+			}
+			defer client.Close(ctx)
+			req, err := metricsinfo.ConstructGetMetricsRequest(map[string]any{
+				metricsinfo.MetricTypeKey:                 metricsinfo.ShardSplitPrecondition,
+				metricsinfo.MetricRequestProcessInRoleKey: typeutil.DataCoordRole,
+				"topology":        version,
+				"channel_mapping": mapping,
+			})
+			if err != nil {
+				return err
+			}
+			res, err := client.GetService().GetMetrics(ctx, req)
+			if err = merr.CheckRPCCall(res, err); err != nil {
+				return merr.WrapErrServiceNotReadyMsg("standby %s rejected split admission probe: %v", want.Cluster, err)
+			}
+			var got shardSplitPeerProof
+			if err := json.Unmarshal([]byte(res.GetResponse()), &got); err != nil {
+				return err
+			}
+			if got != want {
+				return merr.WrapErrServiceNotReadyMsg("standby %s is not ready in the current topology for split admission", want.Cluster)
+			}
+			return nil
+		})
+	}
+	return g.Wait()
 }

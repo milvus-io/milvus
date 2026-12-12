@@ -17,9 +17,15 @@
 package metautil
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"slices"
+	"strings"
 
+	"google.golang.org/protobuf/proto"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -91,4 +97,31 @@ func CanCommitSplitL0(active *datapb.ShardSplitTaskInfo, job *datapb.CompactionT
 		return tick == active.GetFenceTimeTick() && tick == job.GetSplitFenceTimeTick()
 	}
 	return false
+}
+
+// ShardSplitTopologyVersion fingerprints the replication cluster topology and
+// local configuration revision for shard split admission and FenceSplit fencing.
+// Connection credentials are excluded while channel order is preserved because
+// CDC matches channels by position across sites.
+func ShardSplitTopologyVersion(cfg *commonpb.ReplicateConfiguration, localRevision uint64) (uint64, error) {
+	if len(cfg.GetClusters()) < 2 && len(cfg.GetCrossClusterTopology()) == 0 {
+		return 0, nil
+	}
+	copied := proto.CloneOf(cfg)
+	for _, m := range copied.Clusters {
+		m.ConnectionParam = nil
+	}
+	slices.SortFunc(copied.Clusters, func(a, b *commonpb.MilvusCluster) int { return strings.Compare(a.GetClusterId(), b.GetClusterId()) })
+	slices.SortFunc(copied.CrossClusterTopology, func(a, b *commonpb.CrossClusterTopology) int {
+		if c := strings.Compare(a.GetSourceClusterId(), b.GetSourceClusterId()); c != 0 {
+			return c
+		}
+		return strings.Compare(a.GetTargetClusterId(), b.GetTargetClusterId())
+	})
+	raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(copied)
+	if err != nil {
+		return 0, err
+	}
+	digest := sha256.Sum256(binary.BigEndian.AppendUint64(raw, localRevision))
+	return binary.BigEndian.Uint64(digest[:8]), nil
 }
