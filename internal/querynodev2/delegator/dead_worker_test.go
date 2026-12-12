@@ -44,7 +44,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/lifetime"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
 
 func TestDistribution_MarkOfflineNode(t *testing.T) {
@@ -458,7 +457,6 @@ func TestUpdateSchema_SkipsGoneWorkerOnErrNodeNotFound(t *testing.T) {
 			distribution:               dist,
 			workerManager:              mgr,
 			deleteBuffer:               deletebuffer.NewListDeleteBuffer[*deletebuffer.Item](0, 0, []string{"75", "ch-update-schema"}),
-			tsCond:                     syncutil.NewContextCond(&sync.Mutex{}),
 			latestRequiredMVCCTimeTick: ubatomic.NewUint64(0),
 		}
 		t.Cleanup(sd.Close)
