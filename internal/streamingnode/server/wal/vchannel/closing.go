@@ -36,6 +36,12 @@ func (info *VChannelView) IsClosing() bool {
 	return info.closingLocked(0)
 }
 
+// stableMetaLocked returns the snapshot safe to publish to etcd. While any
+// drop is pending, publication stays pinned to pendingDrops[0].before so later
+// metadata transitions (including split observations) wait for CompleteDrop,
+// and SetTransformMaterializedTimeTick caps drop.before strictly below
+// drop.timeTick so probeSplitFenceBeforeAbort can never observe a post-drop
+// materialization watermark paired with a pre-drop Split.FenceTimeTick == 0.
 func (info *VChannelView) stableMetaLocked() *streamingpb.VChannelMeta {
 	if len(info.pendingDrops) > 0 {
 		return info.pendingDrops[0].before
