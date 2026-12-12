@@ -45,6 +45,10 @@ struct SegmentResourceUsage {
     operator==(const SegmentResourceUsage&) const = default;
 };
 
+// Node-wide allowance for concurrent streamed reads.
+CLoadResourceUsage
+SharedLoadOverheadLimit();
+
 // Metadata-only profile for one execution. Replacements count new allocations
 // without deducting old resources. resources.final_* are not part of this API.
 struct LoadDiffResourceEstimate {

@@ -22,52 +22,32 @@ package loadresource
 */
 import "C"
 
-// LoadResourceEstimate is an immutable snapshot of native allocation and scratch
-// demands. All sizes/budgets are bytes; task and worker counts are unitless.
-// It contains no plan pointers and remains valid after plan.Close().
-type LoadResourceEstimate struct {
-	// Fixed allocations include new resources and private temporary peaks.
-	MemoryBase         uint64
-	DiskBase           uint64
-	ReadBytes          uint64
-	ReadTaskBytes      uint64
-	OffsetBytes        uint64
-	OffsetTaskBytes    uint64
-	SyncWriterTasks    uint64
-	AsyncWriterTasks   uint64
-	Workers            uint64
-	Budget             uint64
-	ChunkWorkers       uint64
-	SyncWorkers        uint64
-	AsyncWriterWorkers uint64
-	WriterBuffer       uint64
+// LoadResource counts memory and disk in bytes.
+type LoadResource struct {
+	MemorySize uint64
+	DiskSize   uint64
 }
 
-// AggregateLoadResources pools only worker-owned scratch; fixed allocations are
-// additive. The native calculation performs no I/O and reads no global state.
-func AggregateLoadResources(profiles []LoadResourceEstimate) SegmentResourceUsage {
-	if len(profiles) == 0 {
-		return SegmentResourceUsage{}
+func (r *LoadResource) Add(resource LoadResource) {
+	r.MemorySize += resource.MemorySize
+	r.DiskSize += resource.DiskSize
+}
+
+func (r *LoadResource) Sub(resource LoadResource) {
+	r.MemorySize -= resource.MemorySize
+	r.DiskSize -= resource.DiskSize
+}
+
+func (r *LoadResource) IsZero() bool {
+	return r.MemorySize == 0 && r.DiskSize == 0
+}
+
+// GetSharedLoadOverheadLimit reads node-wide limits once per shared admission.
+func GetSharedLoadOverheadLimit() (LoadResource, error) {
+	var limit C.CLoadResourceUsage
+	status := C.GetSharedLoadOverheadLimit(&limit)
+	if err := consumeCStatus(&status); err != nil {
+		return LoadResource{}, err
 	}
-	native := make([]C.CLoadResourceProfile, len(profiles))
-	for i, p := range profiles {
-		native[i] = C.CLoadResourceProfile{
-			memory_base:          C.uint64_t(p.MemoryBase),
-			disk_base:            C.uint64_t(p.DiskBase),
-			read_bytes:           C.uint64_t(p.ReadBytes),
-			read_task_bytes:      C.uint64_t(p.ReadTaskBytes),
-			offset_bytes:         C.uint64_t(p.OffsetBytes),
-			offset_task_bytes:    C.uint64_t(p.OffsetTaskBytes),
-			sync_writer_tasks:    C.uint64_t(p.SyncWriterTasks),
-			async_writer_tasks:   C.uint64_t(p.AsyncWriterTasks),
-			workers:              C.uint64_t(p.Workers),
-			budget:               C.uint64_t(p.Budget),
-			chunk_workers:        C.uint64_t(p.ChunkWorkers),
-			sync_workers:         C.uint64_t(p.SyncWorkers),
-			async_writer_workers: C.uint64_t(p.AsyncWriterWorkers),
-			writer_buffer:        C.uint64_t(p.WriterBuffer),
-		}
-	}
-	peak := C.AggregateSegmentLoadResources(&native[0], C.uint64_t(len(native)))
-	return SegmentResourceUsage{MemoryBytes: uint64(peak.memory_bytes), DiskBytes: uint64(peak.disk_bytes)}
+	return LoadResource{MemorySize: uint64(limit.memory_bytes), DiskSize: uint64(limit.disk_bytes)}, nil
 }

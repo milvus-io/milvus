@@ -25,33 +25,19 @@
 extern "C" {
 #endif
 
-// Copyable metadata only; never borrows the executable plan or payload buffers.
-typedef struct {
-    uint64_t memory_base;
-    uint64_t disk_base;
-    uint64_t read_bytes;
-    uint64_t read_task_bytes;
-    uint64_t offset_bytes;
-    uint64_t offset_task_bytes;
-    uint64_t sync_writer_tasks;
-    uint64_t async_writer_tasks;
-    uint64_t workers;
-    uint64_t budget;
-    uint64_t chunk_workers;
-    uint64_t sync_workers;
-    uint64_t async_writer_workers;
-    uint64_t writer_buffer;
-} CLoadResourceProfile;
-
 typedef struct {
     uint64_t memory_bytes;
     uint64_t disk_bytes;
-} CLoadResourcePeak;
+} CLoadResourceUsage;
 
-// Pure arithmetic. profiles points to count immutable summaries (or null for 0).
-CLoadResourcePeak
-AggregateSegmentLoadResources(const CLoadResourceProfile* profiles,
-                              uint64_t count);
+// Byte counts only. Shared demand is uncapped so releases are reversible.
+typedef struct {
+    CLoadResourceUsage private_usage;
+    CLoadResourceUsage shared_overhead;
+} CLoadResourceProfile;
+
+CStatus
+GetSharedLoadOverheadLimit(CLoadResourceUsage* output);
 
 // output must be an empty layout allocated by CreateProtoLayout.
 CStatus

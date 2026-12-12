@@ -435,9 +435,7 @@ EstimatePreparedSegmentLoad(CSegmentLoadPlan handle,
                                                        text_index_expansion,
                                                        json_stats_expansion);
         const auto& result = profile.resources;
-        *output = {result.max_memory_bytes,
-                   result.max_disk_bytes,
-                   result.timestamp_memory_bytes,
+        *output = {result.timestamp_memory_bytes,
                    result.interim_index_bytes,
                    result.mmap_field_count,
                    profile.local_text_build_memory_bytes,

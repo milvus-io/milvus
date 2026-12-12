@@ -108,19 +108,39 @@ func TestPreparedPlanNativeResourceProfile(t *testing.T) {
 		plan, err := PrepareSegmentLoadPlan(context.Background(), segment, schema, 0, info, true)
 		require.NoError(t, err)
 		require.False(t, plan.HasIndexLoads)
-		require.Equal(t, tiered == "false", plan.NativeCostsReserved)
-		require.EqualValues(t, 160, plan.ResourceEstimate.MemoryBase)
+		require.Zero(t, plan.SharedOverhead)
 		if tiered == "false" {
 			require.EqualValues(t, 160, plan.EstimateLoadingResource(schema, info).MemoryBytes)
 		} else {
 			require.Zero(t, plan.EstimateLoadingResource(schema, info).MemoryBytes)
 		}
-		estimate := plan.ResourceEstimate
 		plan.Close()
-		peak := loadresource.AggregateLoadResources([]loadresource.LoadResourceEstimate{estimate})
-		require.EqualValues(t, 160, peak.MemoryBytes)
-		require.Zero(t, peak.DiskBytes)
 	}
+	t.Run("V2 separates streamed reads from private memory", func(t *testing.T) {
+		v2 := proto.Clone(info).(*querypb.SegmentLoadInfo)
+		v2.StorageVersion = 2
+		v2.BinlogPaths[0].ChildFields = []int64{100}
+		v2Segment, err := CreateCSegment(&CreateCSegmentRequest{Collection: collection, SegmentID: 100, SegmentType: SegmentTypeSealed, LoadInfo: v2})
+		require.NoError(t, err)
+		defer v2Segment.Release()
+		for _, tiered := range []string{"false", "true"} {
+			require.NoError(t, params.Save(key, tiered))
+			plan, err := PrepareSegmentLoadPlan(t.Context(), v2Segment, schema, 0, v2, true)
+			require.NoError(t, err)
+			plan.Close()
+			if tiered == "false" {
+				require.EqualValues(t, 80, plan.NativeLoading.MemoryBytes)
+				require.Equal(t, loadresource.LoadResource{MemorySize: 80}, plan.SharedOverhead)
+				limit, err := loadresource.GetSharedLoadOverheadLimit()
+				require.NoError(t, err)
+				require.Positive(t, limit.MemorySize)
+				require.Zero(t, limit.DiskSize)
+			} else {
+				require.Zero(t, plan.SharedOverhead)
+				require.Zero(t, plan.NativeLoading.MemoryBytes)
+			}
+		}
+	})
 	t.Run("companion costs are deferred and use captured options", func(t *testing.T) {
 		calls := 0
 		patch := mockey.Mock(loadresource.PreparedLoadingResource).To(func(_ *schemapb.CollectionSchema, _ *querypb.SegmentLoadInfo, native loadresource.SegmentResourceUsage, options loadresource.SegmentLoadingEstimateOptions) loadresource.SegmentResourceUsage {
@@ -149,6 +169,7 @@ func TestPreparedPlanNativeResourceProfile(t *testing.T) {
 	require.True(t, indexed.HasIndexLoads)
 
 	t.Run("JSON stats expansion reaches native plan", func(t *testing.T) {
+		require.NoError(t, params.Save(key, "false"))
 		jsonSchema := proto.Clone(schema).(*schemapb.CollectionSchema)
 		jsonSchema.Fields = append(jsonSchema.Fields, &schemapb.FieldSchema{FieldID: 101, Name: "json", DataType: schemapb.DataType_JSON})
 		jsonCollection, err := CreateCCollection(&CreateCCollectionRequest{CollectionID: 100, Schema: jsonSchema})
@@ -169,7 +190,7 @@ func TestPreparedPlanNativeResourceProfile(t *testing.T) {
 		plan, err := PrepareSegmentLoadPlan(context.Background(), jsonSegment, jsonSchema, 0, jsonInfo, false)
 		require.NoError(t, err)
 		defer plan.Close()
-		require.EqualValues(t, 1500, plan.ResourceEstimate.MemoryBase+plan.ResourceEstimate.DiskBase-baseline.ResourceEstimate.MemoryBase-baseline.ResourceEstimate.DiskBase)
+		require.EqualValues(t, 1500, plan.NativeLoading.MemoryBytes+plan.NativeLoading.DiskBytes-baseline.NativeLoading.MemoryBytes-baseline.NativeLoading.DiskBytes)
 	})
 }
 
@@ -184,6 +205,8 @@ func TestPreparedReadStatePlanUsesCollectionScope(t *testing.T) {
 	require.NoError(t, initcore.InitLocalChunkManager(dir))
 	require.NoError(t, initcore.InitMmapManager(params, 1))
 	require.NoError(t, initcore.InitTieredStorage(params))
+	oldTiered := params.QueryNodeCfg.TieredEvictionEnabled.SwapTempValue("false")
+	defer params.QueryNodeCfg.TieredEvictionEnabled.SwapTempValue(oldTiered)
 	schema := &schemapb.CollectionSchema{Name: "scope", Fields: []*schemapb.FieldSchema{
 		{FieldID: 100, Name: "pk", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
 		{FieldID: 101, Name: "included", DataType: schemapb.DataType_Int64},
@@ -206,7 +229,7 @@ func TestPreparedReadStatePlanUsesCollectionScope(t *testing.T) {
 	plan, err := PrepareReadStateLoadPlan(context.Background(), segment, &ReopenRequest{Collection: collection, LoadInfo: info, LoadFields: []int64{100, 101}, FieldHints: []int64{100, 101}})
 	require.NoError(t, err)
 	defer plan.Close()
-	require.EqualValues(t, 320, plan.ResourceEstimate.MemoryBase, "the plan must exclude field 102 even though its binlogs are supplied")
+	require.EqualValues(t, 320, plan.NativeLoading.MemoryBytes, "the plan must exclude field 102 even though its binlogs are supplied")
 }
 
 func TestPreparedIndexEncryptionConversion(t *testing.T) {

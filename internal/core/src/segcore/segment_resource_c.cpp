@@ -47,3 +47,13 @@ EstimateSegmentResourcesFromSerializedInfo(const uint8_t* serialized_request,
     }
     CGO_CATCH_AND_RETURN_CSTATUS
 }
+
+CStatus
+GetSharedLoadOverheadLimit(CLoadResourceUsage* output) {
+    try {
+        AssertInfo(output != nullptr, "shared load limit output is null");
+        *output = milvus::segcore::SharedLoadOverheadLimit();
+        return milvus::SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}

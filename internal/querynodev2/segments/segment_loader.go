@@ -123,24 +123,7 @@ type LoadResourceReservation interface {
 	Release()
 }
 
-type LoadResource struct {
-	MemorySize uint64
-	DiskSize   uint64
-}
-
-func (r *LoadResource) Add(resource LoadResource) {
-	r.MemorySize += resource.MemorySize
-	r.DiskSize += resource.DiskSize
-}
-
-func (r *LoadResource) Sub(resource LoadResource) {
-	r.MemorySize -= resource.MemorySize
-	r.DiskSize -= resource.DiskSize
-}
-
-func (r *LoadResource) IsZero() bool {
-	return r.MemorySize == 0 && r.DiskSize == 0
-}
+type LoadResource = loadresource.LoadResource
 
 type resourceEstimateFactor struct {
 	EnableInterminSegmentIndex      bool
@@ -338,9 +321,7 @@ func (loader *segmentLoader) Load(ctx context.Context,
 				return nil, prepareErr
 			}
 			plans[info.GetSegmentID()] = plan
-			if plan.NativeCostsReserved {
-				usage.NativeProfiles = append(usage.NativeProfiles, plan.ResourceEstimate)
-			}
+			usage.SharedOverhead = addLoadResources(usage.SharedOverhead, plan.SharedOverhead)
 			gpu, gpuErr := estimatePlanGPUResources(ctx, schema, info, plan.HasIndexLoads)
 			if gpuErr != nil {
 				return nil, gpuErr
@@ -2232,9 +2213,7 @@ func (loader *segmentLoader) reopenWithPreparedPlan(ctx context.Context, local *
 	}
 	loading := plan.EstimateLoadingResource(schema, info)
 	usage := &ResourceUsage{MemorySize: loading.MemoryBytes, DiskSize: loading.DiskBytes, MmapFieldCount: loading.MmapFieldCount, FieldGpuMemorySize: gpu}
-	if plan.NativeCostsReserved {
-		usage.NativeProfiles = []loadresource.LoadResourceEstimate{plan.ResourceEstimate}
-	}
+	usage.SharedOverhead = plan.SharedOverhead
 	reservation, err := loader.admitEstimatedLoad(ctx, usage, usage.MemorySize, info)
 	if err != nil {
 		return err
@@ -2254,9 +2233,7 @@ func (loader *segmentLoader) admitNativePlan(ctx context.Context, schema *schema
 		return requestResourceResult{}, err
 	}
 	usage := &ResourceUsage{MemorySize: plan.NativeLoading.MemoryBytes, DiskSize: plan.NativeLoading.DiskBytes, MmapFieldCount: plan.NativeLoading.MmapFieldCount, FieldGpuMemorySize: gpu}
-	if plan.NativeCostsReserved {
-		usage.NativeProfiles = []loadresource.LoadResourceEstimate{plan.ResourceEstimate}
-	}
+	usage.SharedOverhead = plan.SharedOverhead
 	return loader.admitEstimatedLoad(ctx, usage, usage.MemorySize, info)
 }
 

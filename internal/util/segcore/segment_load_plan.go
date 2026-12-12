@@ -45,11 +45,9 @@ type SegmentLoadPlan struct {
 	estimateOptions loadresource.SegmentLoadingEstimateOptions
 	// HasIndexLoads includes new and replacement indexes, not retained indexes.
 	HasIndexLoads bool
-	// NativeCostsReserved captures whether NativeLoading includes the native profile.
-	NativeCostsReserved bool
-	// ResourceEstimate describes native costs for cross-plan aggregation.
-	ResourceEstimate loadresource.LoadResourceEstimate
-	// NativeLoading applies tiered policy without Go ancillary costs.
+	// SharedOverhead is uncapped demand, excluded from NativeLoading.
+	SharedOverhead loadresource.LoadResource
+	// NativeLoading contains private native costs after applying tiered policy.
 	NativeLoading loadresource.SegmentResourceUsage
 }
 
@@ -136,33 +134,21 @@ func prepareSegmentLoadPlan(ctx context.Context, segment CSegment, schema *schem
 		plan.Close()
 		return nil, err
 	}
-	plan.ResourceEstimate = loadresource.LoadResourceEstimate{
-		MemoryBase:         uint64(estimate.profile.memory_base),
-		DiskBase:           uint64(estimate.profile.disk_base),
-		ReadBytes:          uint64(estimate.profile.read_bytes),
-		ReadTaskBytes:      uint64(estimate.profile.read_task_bytes),
-		OffsetBytes:        uint64(estimate.profile.offset_bytes),
-		OffsetTaskBytes:    uint64(estimate.profile.offset_task_bytes),
-		SyncWriterTasks:    uint64(estimate.profile.sync_writer_tasks),
-		AsyncWriterTasks:   uint64(estimate.profile.async_writer_tasks),
-		Workers:            uint64(estimate.profile.workers),
-		Budget:             uint64(estimate.profile.budget),
-		ChunkWorkers:       uint64(estimate.profile.chunk_workers),
-		SyncWorkers:        uint64(estimate.profile.sync_workers),
-		AsyncWriterWorkers: uint64(estimate.profile.async_writer_workers),
-		WriterBuffer:       uint64(estimate.profile.writer_buffer),
-	}
 	plan.HasIndexLoads = bool(estimate.has_index_loads)
-	plan.NativeCostsReserved = !options.TieredEvictionEnabled
+	if !options.TieredEvictionEnabled {
+		shared := estimate.profile.shared_overhead
+		plan.SharedOverhead = loadresource.LoadResource{MemorySize: uint64(shared.memory_bytes), DiskSize: uint64(shared.disk_bytes)}
+	}
+	private := estimate.profile.private_usage
 	plan.NativeLoading = loadresource.PreparedNativeLoadingResource(
-		loadresource.SegmentResourceUsage{MemoryBytes: uint64(estimate.memory_bytes), DiskBytes: uint64(estimate.disk_bytes)},
+		loadresource.SegmentResourceUsage{MemoryBytes: uint64(private.memory_bytes), DiskBytes: uint64(private.disk_bytes)},
 		uint64(estimate.timestamp_memory_bytes), uint64(estimate.interim_index_bytes),
 		uint64(estimate.local_text_build_memory_bytes), int(estimate.mmap_field_count), options)
 	plan.estimateOptions = options
 	return plan, nil
 }
 
-// EstimateLoadingResource adds Go companion costs only for callers that reserve them
+// EstimateLoadingResource adds Go companion costs to private native costs for callers that reserve them
 // together with the native plan, using the configuration captured during preparation.
 func (p *SegmentLoadPlan) EstimateLoadingResource(schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) loadresource.SegmentResourceUsage {
 	return loadresource.PreparedLoadingResource(schema, info, p.NativeLoading, p.estimateOptions)

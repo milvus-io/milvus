@@ -32,11 +32,11 @@ Preparation and estimation form one logical operation. The Go wrapper may implem
 ## Resource Semantics
 
 - `loading`: The additional peak resources that executing the plan may require beyond resources already present, including new resources and temporary buffers. When replacing an index, its old resources cannot be deducted before they are released.
-- Native estimation returns the execution peak directly, excluding timestamp/interim allowances and Go ancillary estimates. It includes replacement allocations and deferred-column metadata without subtracting old resources. Private allocations remain additive; worker-owned scratch uses the existing byte/slot/worker limits. `NativeLoading` applies Go admission policy to that peak.
+- Native estimation returns four byte counts for private and shared memory and disk. Private costs include replacement allocations and deferred-column metadata. Go applies admission policy and adds timestamp, interim and ancillary allowances separately.
 - Plans do not calculate the whole target segment's final footprint. Callers that need that estimate use the separate stateless estimation API.
 - These values are estimates derived from current metadata and runtime configuration, not measured RSS. They do not guarantee coverage of unknown allocations inside plugins.
 - Go may apply an admission ratio using existing policy; this phase adds no configuration. A ratio below 1 represents overcommit and cannot be described as a hard upper bound.
-- C++ estimates field/index concurrency, mmap usage, and streaming scratch budgets within a segment. Pacer tracks running demand totals across active admissions, applying those shared scratch limits once while retaining additive private costs.
+- C++ estimates field/index concurrency, mmap usage, and streaming scratch budgets within a segment. Pacer tracks running demand totals across active admissions, applying the shared read limit once while retaining additive private costs.
 - GPU memory checks remain in Go. A native `HasIndexLoads` flag skips this check when the plan neither loads nor replaces indexes. Otherwise the existing whole-target GPU estimate remains conservative, including retained indexes; restricting those estimates to changed indexes is follow-up work. The check reads per-device usage and simulates placement; it is not a GPU reservation shared across requests. This phase adds no `gpu` / `gpu_count` arrays to the C ABI.
 
 Prepare separates physical default fills from schema-evolution markers. A field already supplied by a column or raw-capable persisted index keeps its marker without allocating or charging another column. Both sets contribute to struct-offset bookkeeping and are marked only during finalization.
@@ -64,9 +64,8 @@ for prepared loads; stateless estimates retain their existing JSON policy.
 ## SegmentLoadPacer admission
 
 The loader owns preparation, execution, publication and failure cleanup. Its
-pacer owns capacity checks and a map from admission handles to immutable
-resource summaries. A batch may contain multiple prepared-plan summaries under
-one admission. Handles are per admission, not per SegmentID, and release once.
+pacer checks capacity. Each admission handle owns an immutable summary for
+the whole batch. Handles are per admission and release once.
 They do not retain the C++ plan or segment. The loader calls `Admit` and releases
 the returned admission after cleanup; resource reservations are internal to the
 pacer. There is no Go admission queue or capacity-wait retry loop. Capacity
@@ -79,25 +78,28 @@ owns load eligibility and its accounting, not a second scheduling queue. The
 caller retains retry policy. This phase does not change QueryView retry wiring
 or translate admission errors into scheduler errors.
 
-Pacer folds the incoming batch into one immutable demand summary before taking
-the accounting lock. It uses the native peak of each plan to separate shared
-scratch from additive costs. Each handle retains its uncapped demand and the
-independent peak needed for cache release.
+The loader sums private costs and uncapped shared demand separately. For
+batches with shared demand, the pacer reads the node limit from C++ once
+before taking the accounting lock. Each handle retains the original demand
+and the independent reservation needed for cache release.
 
 ```text
-node reservations = sum(Go ancillary / unprofiled costs)
-                  + sum(native new allocations + private temporary costs)
-                  + read scratch + offset scratch + writer buffers
-read scratch = min(sum(read demand), workers * 32 MiB, nonzero byte budget)
+node memory = sum(private memory) + min(sum(shared memory), shared read limit)
+node disk = sum(private disk)
+shared read limit = min(workers * per-worker estimate, nonzero byte budget)
 ```
 
-Zero byte budget disables the budget bound. The 32 MiB estimate per worker
-avoids tracking the largest active read. Oversized cells can exceed this
+Only V2/V3 streamed reads currently contribute shared demand. All disk costs,
+including temporary files, remain private. C++ bounds offset scratch and writer
+buffers by the workers available to one plan. Overlapping plans each pay that
+allowance, which can overestimate usage when they compete for the same workers.
+
+A zero byte budget disables the budget bound. Synchronous reads use the batch
+target (default 32 MiB). With async reads enabled, V2 still uses synchronous
+batches, so the per-worker estimate is the larger of that target and twice the
+V3 read window (default 16 MiB) to cover ARRAY expansion. Oversized cells can exceed this
 estimate and the controller can allow an exclusive read above the byte budget.
-Offset scratch uses the largest observed per-task offset size and the smaller
-of the worker and chunk limits. Writer buffers use sync and async writer slots
-subject to the overall worker limit. The largest captured limits and offset
-size persist until the ledger is idle.
+The largest observed shared limit persists until the ledger is idle.
 
 Under the lock, Pacer adds the summary to a candidate copy, applies the caps
 and checks RSS and disk usage plus the resulting reservation. Failure leaves
@@ -131,9 +133,9 @@ before the corresponding Go admission and retains it for execution.
 No PhysicalLoadScheduler, asynchronous handoff, priority queue, or preparation
 window is introduced. The manifest remains owned by synchronous preparation.
 
-Tiered mode retains its existing non-evictable cache reservation policy. Native
-profiles remain available on prepared plans, but are not added to that filtered
-reservation. The handle's record remembers the actual cache reservation and
+Tiered mode retains its existing non-evictable cache reservation policy.
+Go excludes cache-managed native costs and shared reads from this reservation.
+The handle's record remembers the actual cache reservation and
 acquisition-time policy; release does not consult the current tiered switch.
 Cache reservation/rollback/release occurs outside the accounting mutex.
 
