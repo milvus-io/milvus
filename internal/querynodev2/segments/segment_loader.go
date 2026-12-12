@@ -49,6 +49,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
+	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/internal/util/vecindexmgr"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -145,17 +146,15 @@ func NewLoader(
 	manager *Manager,
 	cm storage.ChunkManager,
 ) *segmentLoader {
-	duf := NewDiskUsageFetcher(ctx)
-	go duf.Start()
-
 	loader := &segmentLoader{
 		manager:                   manager,
 		cm:                        cm,
 		loadingSegments:           typeutil.NewConcurrentMap[int64, *loadResult](),
 		committedResourceNotifier: syncutil.NewVersionedNotifier(),
-		duf:                       duf,
+		duf:                       NewDiskUsageFetcher(ctx),
 	}
 
+	go loader.startDiskUsageFetcher()
 	return loader
 }
 
@@ -193,10 +192,11 @@ type segmentLoader struct {
 	// The channel will be closed as the segment loaded
 	loadingSegments *typeutil.ConcurrentMap[int64, *loadResult]
 
-	mut                       sync.Mutex // guards committedResource
-	committedResource         LoadResource
-	committedLogicalResource  LoadResource
-	committedResourceNotifier *syncutil.VersionedNotifier
+	mut                         sync.Mutex // guards committedResource and pendingDiskReservationBytes
+	pendingDiskReservationBytes uint64     // released reservations awaiting a covering disk scan
+	committedResource           LoadResource
+	committedLogicalResource    LoadResource
+	committedResourceNotifier   *syncutil.VersionedNotifier
 
 	duf *diskUsageFetcher
 }
@@ -212,7 +212,7 @@ func (loader *segmentLoader) Load(ctx context.Context,
 	segmentType SegmentType,
 	version int64,
 	segments ...*querypb.SegmentLoadInfo,
-) ([]Segment, error) {
+) (_ []Segment, err error) {
 	if len(segments) == 0 {
 		mlog.Info(context.TODO(), "no segment to load")
 		return nil, nil
@@ -238,17 +238,14 @@ func (loader *segmentLoader) Load(ctx context.Context,
 	// continue to wait other task done
 	mlog.Info(context.TODO(), "start loading...", mlog.Int("segmentNum", len(segments)), mlog.Int("afterFilter", len(infos)))
 
-	var err error
-	var requestResourceResult requestResourceResult
-
 	// Check memory & storage limit
 	// no need to check resource for lazy load here
-	requestResourceResult, err = loader.requestResource(ctx, infos...)
+	requestResourceResult, err := loader.requestResource(ctx, infos...)
 	if err != nil {
 		mlog.Warn(context.TODO(), "request resource failed", mlog.Err(err))
 		return nil, err
 	}
-	defer loader.freeRequestResource(requestResourceResult)
+	defer func() { loader.freeRequestResource(requestResourceResult, err) }()
 
 	newSegments := typeutil.NewConcurrentMap[int64, Segment]()
 	loaded := typeutil.NewConcurrentMap[int64, Segment]()
@@ -505,6 +502,7 @@ func (loader *segmentLoader) requestResource(ctx context.Context, infos ...*quer
 	if err != nil {
 		return requestResourceResult{}, merr.Wrap(err, "get local used size failed")
 	}
+	diskUsage := uint64(physicalDiskUsage) + loader.committedResource.DiskSize + loader.pendingDiskReservationBytes
 	diskCap := paramtable.Get().QueryNodeCfg.DiskCapacityLimit.GetAsUint64()
 
 	result := requestResourceResult{
@@ -513,15 +511,14 @@ func (loader *segmentLoader) requestResource(ctx context.Context, infos ...*quer
 
 	if loader.committedResource.MemorySize+physicalMemoryUsage >= totalMemory {
 		return result, merr.WrapErrServiceMemoryLimitExceeded(float32(loader.committedResource.MemorySize+physicalMemoryUsage), float32(totalMemory))
-	} else if loader.committedResource.DiskSize+uint64(physicalDiskUsage) >= diskCap {
-		return result, merr.WrapErrServiceDiskLimitExceeded(float32(loader.committedResource.DiskSize+uint64(physicalDiskUsage)), float32(diskCap))
+	} else if diskUsage >= diskCap {
+		return result, merr.WrapErrServiceDiskLimitExceeded(float32(diskUsage), float32(diskCap))
 	}
 
 	result.ConcurrencyLevel = funcutil.Min(hardware.GetCPUNum(), len(infos))
 
 	if tieredEvictionEnabled && !reservedLoadingResource {
 		memUsage := physicalMemoryUsage + loader.committedResource.MemorySize
-		diskUsage := uint64(physicalDiskUsage) + loader.committedResource.DiskSize
 		return result, merr.WrapErrSegmentRequestResourceFailed("memory/disk",
 			fmt.Sprintf("failed to reserve loading resource from caching layer, predictMemUsage = %v MB, predictDiskUsage = %v MB, memUsage = %v MB, diskUsage = %v MB, memoryThresholdFactor = %f, diskThresholdFactor = %f",
 				logutil.ToMB(float64(memUsage+loadingUsage.MemorySize)),
@@ -540,7 +537,7 @@ func (loader *segmentLoader) requestResource(ctx context.Context, infos ...*quer
 	// 	return result, err
 	// }
 
-	if err := loader.checkLoadingResource(ctx, logger, loadingUsage, maxSegmentSize, totalMemory, physicalMemoryUsage, physicalDiskUsage); err != nil {
+	if err := loader.checkLoadingResource(ctx, logger, loadingUsage, maxSegmentSize, totalMemory, physicalMemoryUsage, diskUsage); err != nil {
 		return result, err
 	}
 
@@ -562,10 +559,18 @@ func (loader *segmentLoader) requestResource(ctx context.Context, infos ...*quer
 }
 
 // freeRequestResource returns request memory & storage usage request.
-func (loader *segmentLoader) freeRequestResource(requestResourceResult requestResourceResult) {
+func (loader *segmentLoader) freeRequestResource(requestResourceResult requestResourceResult, loadErr error) {
 	resource := requestResourceResult.Resource
+	if loadErr != nil && resource.DiskSize > 0 {
+		// Keep the reservation in flight until the scan accounts for any files left
+		// behind. A scan error blocks admission until a later scan succeeds.
+		loader.refreshDiskUsage(segcore.GetLocalUsedSize)
+	}
 	loader.mut.Lock()
 	loader.committedResource.Sub(resource)
+	if loadErr == nil {
+		loader.pendingDiskReservationBytes += resource.DiskSize
+	}
 	loader.mut.Unlock()
 
 	if paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool() {
@@ -1224,7 +1229,6 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 	defer sp.End()
 	mlog.Debug(ctx, "loading delta...")
 
-	var rowNums int64
 	valid := func(binlog *datapb.Binlog, _ int) bool {
 		// the segment has applied the delta logs, skip it
 		if binlog.GetTimestampTo() > 0 && // this field may be missed in legacy versions
@@ -1233,16 +1237,29 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 		}
 		return true
 	}
-	for _, deltaLog := range deltaLogs {
-		rowNums += lo.SumBy(lo.Filter(deltaLog.GetBinlogs(), valid), func(binlog *datapb.Binlog) int64 {
-			return binlog.GetEntriesNum()
-		})
-	}
 
 	collection := loader.manager.Collection.Get(segment.Collection())
 
-	helper, _ := typeutil.CreateSchemaHelper(collection.Schema())
+	schema := collection.Schema()
+	helper, _ := typeutil.CreateSchemaHelper(schema)
 	pkField, _ := helper.GetPrimaryKeyField()
+	resolver := typeutil.NewStorageColumnResolver(schema)
+	isMilvusTableRealPK := resolver.IsMilvusTable() && HasExternalPrimaryKey(schema)
+	readExplicitDeltalogs := loadInfo.GetManifestPath() == "" || (isMilvusTableRealPK && len(deltaLogs) > 0)
+	var paths []string
+	var rowNums int64
+	if readExplicitDeltalogs {
+		// Only preallocate for the logs this replay will read. A manifest request
+		// can also carry forwarded L0 logs belonging to a different segment.
+		for _, field := range deltaLogs {
+			for _, binlog := range lo.Filter(field.GetBinlogs(), valid) {
+				if path := binlog.GetLogPath(); path != "" {
+					paths = append(paths, path)
+					rowNums += binlog.GetEntriesNum()
+				}
+			}
+		}
+	}
 	deltaData, err := storage.NewDeltaDataWithPkType(rowNums, pkField.DataType)
 	if err != nil {
 		return err
@@ -1277,15 +1294,10 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 		return nil
 	}
 
-	schema := collection.Schema()
-	isExternalCollection := typeutil.IsExternalCollection(schema)
-	resolver := typeutil.NewStorageColumnResolver(schema)
-	if isExternalCollection && !resolver.IsMilvusTable() {
+	if typeutil.IsExternalCollection(schema) && !resolver.IsMilvusTable() {
 		mlog.Info(context.TODO(), "skip loading delta logs for non-milvus-table external collection")
 		return nil
 	}
-	isMilvusTableRealPK := resolver.IsMilvusTable() && HasExternalPrimaryKey(schema)
-	useExplicitDeltalogs := isMilvusTableRealPK && len(deltaLogs) > 0
 	readPaths := func(paths []string, opts ...storage.RwOption) error {
 		if len(paths) == 0 {
 			return nil
@@ -1382,20 +1394,7 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 		return nil
 	}
 
-	if manifestPath := loadInfo.GetManifestPath(); manifestPath != "" && !useExplicitDeltalogs {
-		if err := readManifestDeltas(manifestPath); err != nil {
-			return err
-		}
-	} else {
-		// V1: delta data referenced by Deltalogs entries
-		paths := make([]string, 0)
-		for _, deltalog := range deltaLogs {
-			for _, binlog := range lo.Filter(deltalog.Binlogs, valid) {
-				if p := binlog.GetLogPath(); p != "" {
-					paths = append(paths, p)
-				}
-			}
-		}
+	if readExplicitDeltalogs {
 		if err := readPaths(paths,
 			storage.WithDownloader(func(ctx context.Context, paths []string) ([][]byte, error) {
 				return loader.cm.MultiRead(ctx, paths)
@@ -1403,6 +1402,8 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 		); err != nil {
 			return err
 		}
+	} else if err := readManifestDeltas(loadInfo.GetManifestPath()); err != nil {
+		return err
 	}
 
 	// Child manifests are loaded after the parent delete source so all delete
@@ -1482,14 +1483,25 @@ func readExternalFiles(
 
 // LoadDeltaLogs load deltalog and write delta data into provided segment.
 // it also executes resource protection logic in case of OOM.
-func (loader *segmentLoader) LoadDeltaLogs(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo) error {
-	// Check memory & storage limit
-	requestResourceResult, err := loader.requestResource(ctx, loadInfo)
+func (loader *segmentLoader) LoadDeltaLogs(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo) (err error) {
+	collection := loader.manager.Collection.Get(segment.Collection())
+	if collection == nil {
+		return merr.WrapErrCollectionNotFound(segment.Collection())
+	}
+	schema := collection.Schema()
+	// The target's fields and indexes are already loaded. Reserve only for replaying deletes.
+	_, deltaLogs := loadresource.ResolveSegmentEstimateLogs(schema, loadInfo)
+	deltaEstimate := &querypb.SegmentLoadInfo{
+		SegmentID:    segment.ID(),
+		CollectionID: segment.Collection(),
+		Deltalogs:    deltaLogs,
+	}
+	requestResourceResult, err := loader.requestResource(ctx, deltaEstimate)
 	if err != nil {
 		mlog.Warn(context.TODO(), "request resource failed", mlog.Err(err))
 		return err
 	}
-	defer loader.freeRequestResource(requestResourceResult)
+	defer func() { loader.freeRequestResource(requestResourceResult, err) }()
 	return loader.loadDeltalogs(ctx, segment, loadInfo)
 }
 
@@ -1759,14 +1771,13 @@ func (loader *segmentLoader) checkLoadingResource(
 	maxSegmentSize uint64,
 	totalMem uint64,
 	memUsage uint64,
-	localDiskUsage int64,
+	diskUsage uint64,
 ) error {
 	memUsage += loader.committedResource.MemorySize
 	if memUsage == 0 || totalMem == 0 {
 		return merr.WrapErrServiceInternalMsg("get memory failed when checkLoadingResource")
 	}
 
-	diskUsage := uint64(localDiskUsage) + loader.committedResource.DiskSize
 	predictMemUsage := memUsage + loadingUsage.MemorySize
 	predictDiskUsage := diskUsage + loadingUsage.DiskSize
 
@@ -1915,7 +1926,7 @@ func prepareIndexLoadParams(indexInfos []*querypb.FieldIndexInfo) error {
 
 func (loader *segmentLoader) ReopenSegments(ctx context.Context,
 	loadInfos []*querypb.SegmentLoadInfo,
-) error {
+) (err error) {
 	schemas := make(map[int64]*schemapb.CollectionSchema)
 	loadInfos = lo.Map(loadInfos, func(info *querypb.SegmentLoadInfo, _ int) *querypb.SegmentLoadInfo {
 		schema, ok := schemas[info.GetCollectionID()]
@@ -1942,7 +1953,7 @@ func (loader *segmentLoader) ReopenSegments(ctx context.Context,
 		mlog.Warn(context.TODO(), "reopen segment request resource failed", mlog.Err(err))
 		return err
 	}
-	defer loader.freeRequestResource(requestResourceResult)
+	defer func() { loader.freeRequestResource(requestResourceResult, err) }()
 
 	for _, info := range infos {
 		segment := loader.manager.Segment.GetSealed(info.GetSegmentID())
