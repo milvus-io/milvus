@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math/rand"
 	"testing"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
@@ -30,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/mocks"
+	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -647,6 +649,102 @@ func TestBrokerSuite(t *testing.T) {
 }
 
 // --- Tests using mockey for DropCollection, CreateCollection, CreatePartition ---
+
+type stubDDLMixCoord struct {
+	types.MixCoord
+	onCall func(method string, ctx context.Context) (*commonpb.Status, error)
+}
+
+func (s *stubDDLMixCoord) CreateCollection(ctx context.Context, _ *milvuspb.CreateCollectionRequest) (*commonpb.Status, error) {
+	return s.onCall("CreateCollection", ctx)
+}
+
+func (s *stubDDLMixCoord) CreatePartition(ctx context.Context, _ *milvuspb.CreatePartitionRequest) (*commonpb.Status, error) {
+	return s.onCall("CreatePartition", ctx)
+}
+
+func (s *stubDDLMixCoord) DropCollection(ctx context.Context, _ *milvuspb.DropCollectionRequest) (*commonpb.Status, error) {
+	return s.onCall("DropCollection", ctx)
+}
+
+func TestSnapshotDDLDeadlineBehavior(t *testing.T) {
+	paramtable.Init()
+	timeout := &paramtable.Get().QueryCoordCfg.BrokerTimeout
+	old := timeout.SwapTempValue("10")
+	defer timeout.SwapTempValue(old)
+
+	for _, tc := range []struct {
+		name   string
+		offset time.Duration
+	}{
+		{name: "preserves_short_caller_deadline", offset: 10 * time.Second},
+		{name: "preserves_long_caller_deadline", offset: 120 * time.Second},
+		{name: "preserves_expired_caller_deadline", offset: -time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deadline := time.Now().Add(tc.offset)
+			ctx, cancel := context.WithDeadline(context.Background(), deadline)
+			defer cancel()
+
+			calls := map[string]int{}
+			b := NewCoordinatorBroker(&stubDDLMixCoord{
+				onCall: func(method string, received context.Context) (*commonpb.Status, error) {
+					calls[method]++
+					got, ok := received.Deadline()
+					assert.True(t, ok, method)
+					assert.Equal(t, deadline, got, method)
+					return merr.Success(), nil
+				},
+			})
+
+			assert.NoError(t, b.CreateCollection(ctx, &milvuspb.CreateCollectionRequest{}))
+			assert.NoError(t, b.CreatePartition(ctx, &milvuspb.CreatePartitionRequest{}))
+			assert.NoError(t, b.DropCollection(ctx, "db", "collection"))
+			assert.Equal(t, map[string]int{
+				"CreateCollection": 1,
+				"CreatePartition":  1,
+				"DropCollection":   1,
+			}, calls)
+		})
+	}
+
+	t.Run("applies_default_deadline_when_caller_has_none", func(t *testing.T) {
+		var receivedDeadline time.Time
+		var hasDeadline bool
+		calls := map[string]int{}
+		b := NewCoordinatorBroker(&stubDDLMixCoord{
+			onCall: func(method string, received context.Context) (*commonpb.Status, error) {
+				calls[method]++
+				receivedDeadline, hasDeadline = received.Deadline()
+				return merr.Success(), nil
+			},
+		})
+
+		checkFallback := func(method string, invoke func() error) {
+			before := time.Now()
+			assert.NoError(t, invoke(), method)
+			after := time.Now()
+			assert.True(t, hasDeadline, method)
+			assert.False(t, receivedDeadline.Before(before.Add(60*time.Second)), method)
+			assert.False(t, receivedDeadline.After(after.Add(60*time.Second)), method)
+		}
+
+		checkFallback("CreateCollection", func() error {
+			return b.CreateCollection(context.Background(), &milvuspb.CreateCollectionRequest{})
+		})
+		checkFallback("CreatePartition", func() error {
+			return b.CreatePartition(context.Background(), &milvuspb.CreatePartitionRequest{})
+		})
+		checkFallback("DropCollection", func() error {
+			return b.DropCollection(context.Background(), "db", "collection")
+		})
+		assert.Equal(t, map[string]int{
+			"CreateCollection": 1,
+			"CreatePartition":  1,
+			"DropCollection":   1,
+		}, calls)
+	})
+}
 
 func TestDropCollection_Success(t *testing.T) {
 	paramtable.Init()

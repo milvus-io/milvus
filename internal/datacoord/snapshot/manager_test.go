@@ -1743,6 +1743,68 @@ func TestRestoreSnapshot_PostPhase2FailurePathsUnpinAndRollback(t *testing.T) {
 	}
 }
 
+func TestRestoreSnapshot_UnpinsWithDetachedContextWhenRequestExpires(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	const pinID int64 = 9001
+	mPin := mockey.Mock((*SnapshotMeta).PinSnapshot).Return(pinID, 1, nil).Build()
+	defer mPin.UnPatch()
+
+	unpinCalled := 0
+	mUnpin := mockey.Mock((*SnapshotMeta).UnpinSnapshot).To(
+		func(_ *SnapshotMeta, unpinCtx context.Context, p int64) (int64, string, int, error) {
+			unpinCalled++
+			assert.Equal(t, pinID, p)
+			assert.NoError(t, unpinCtx.Err())
+			deadline, ok := unpinCtx.Deadline()
+			assert.True(t, ok)
+			remaining := time.Until(deadline)
+			assert.Positive(t, remaining)
+			assert.LessOrEqual(t, remaining, 30*time.Second)
+			return 100, "s", 0, nil
+		}).Build()
+	defer mUnpin.UnPatch()
+
+	mRead := mockey.Mock((*SnapshotMeta).ReadSnapshotData).Return(&snapshotstorage.SnapshotData{
+		SnapshotInfo: &datapb.SnapshotInfo{Name: "s"},
+	}, nil).Build()
+	defer mRead.UnPatch()
+
+	mCMEK := mockey.Mock((*Manager).validateCMEKCompatibility).Return(nil).Build()
+	defer mCMEK.UnPatch()
+
+	mRestoreColl := mockey.Mock((*Manager).RestoreCollection).To(
+		func(_ *Manager, _ context.Context, _ *snapshotstorage.SnapshotData, _, _ string) (int64, error) {
+			cancel()
+			return 0, context.Canceled
+		}).Build()
+	defer mRestoreColl.UnPatch()
+
+	sm := &Manager{
+		broker:          NewRestoreAbsentTargetBroker(t),
+		allocator:       &restoreAllocatorTarget{},
+		snapshotMeta:    &SnapshotMeta{},
+		copySegmentMeta: &copysegment.Meta{},
+	}
+	startRestoreLock := func(_ context.Context, _ int64, _, _, _ string) (broadcaster.BroadcastAPI, error) {
+		return &mockBroadcastAPI{closeFn: func() {}}, nil
+	}
+	startBroadcaster := func(_ context.Context, _ int64, _ string) (broadcaster.BroadcastAPI, error) {
+		return &mockBroadcastAPI{closeFn: func() {}}, nil
+	}
+	rollback := func(_ context.Context, _, _ string) error {
+		t.Fatal("rollback should not be called when RestoreCollection fails")
+		return nil
+	}
+	validate := func(_ context.Context, _ int64, _ *snapshotstorage.SnapshotData) error { return nil }
+
+	_, err := sm.RestoreSnapshot(ctx, int64(100), "s", "target", "default",
+		startRestoreLock, startBroadcaster, rollback, validate)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, 1, unpinCalled)
+}
+
 // TestRestoreSnapshot_AllocIDFailureUnpinsAndRollsBack verifies that if jobID
 // allocation fails AFTER indexes are restored, the deferred Unpin fires and the
 // target collection is rolled back.
