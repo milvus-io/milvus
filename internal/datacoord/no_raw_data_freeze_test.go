@@ -928,6 +928,7 @@ func TestFrozenRefreshExternalSourceResolverWiring(t *testing.T) {
 	require.False(t, ok)
 	src, spec, ok = s.meta.ResolveExternalSourceForBuild(kept, coll.Schema)
 	require.True(t, ok)
+	require.Equal(t, "s3://bucket/v1", src)
 	require.Equal(t, `{"format":"parquet","version":"1"}`, spec)
 	require.Equal(t, `{"format":"parquet","version":"1"}`, coll.Schema.GetExternalSpec())
 }
