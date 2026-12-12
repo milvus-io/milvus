@@ -1054,7 +1054,7 @@ func partialUpdateCASRealPackTestTask(
 func TestInsertTaskExecuteSelectsPartitionRouting(t *testing.T) {
 	for _, partitionKey := range []bool{false, true} {
 		t.Run(map[bool]string{false: "primary key", true: "partition key"}[partitionKey], func(t *testing.T) {
-			packPatch := mockey.Mock(repackInsertMessages).Return([]streamingmessage.MutableMessage{}, nil).Build()
+			packPatch := mockey.Mock(packInsertOrUpsertMessages).Return([]streamingmessage.MutableMessage{}, nil).Build()
 			defer packPatch.UnPatch()
 
 			fakeWAL := newPartialUpdateCASTestWAL(t, 1)
@@ -1098,8 +1098,8 @@ func TestPackInsertMessageUsesPartitionKeyRouting(t *testing.T) {
 	task.partialState.writeChannels = nil
 	collectionPatch := mockey.Mock((*metacache.MetaCache).GetCollectionID).Return(task.collectionID, nil).Build()
 	defer collectionPatch.UnPatch()
-	partitionPatch := mockey.Mock(repackUpsertMessages).To(
-		func(_ context.Context, _ Cache, channels []string, insert *msgstream.InsertMsg, ids *schemapb.IDs, partitionKeys *schemapb.FieldData, _ *schemapb.CollectionSchema, _ int32, _ *streamingmessage.CipherConfig, _ map[string]*messagespb.PartialUpdateCAS, _ streamingmessage.IdempotencyKey, _ *msgpb.DeleteRequest, _ uint64) ([]streamingmessage.MutableMessage, error) {
+	partitionPatch := mockey.Mock(packInsertOrUpsertMessages).To(
+		func(_ context.Context, _ Cache, channels []string, insert *msgstream.InsertMsg, ids *schemapb.IDs, partitionKeys *schemapb.FieldData, _ *schemapb.CollectionSchema, _ int32, _ *streamingmessage.CipherConfig, _ map[string]*messagespb.PartialUpdateCAS, _ streamingmessage.IdempotencyKey, _ *msgpb.DeleteRequest, _ uint64, _ streamingmessage.MessageType, _ *routing.WriteRoute, _ *splitWriteRows) ([]streamingmessage.MutableMessage, error) {
 			require.Same(t, task.result.IDs, ids)
 			require.Same(t, task.partitionKeys, partitionKeys)
 			require.Equal(t, []int64{20, 10}, ids.GetIntId().Data)
@@ -1126,8 +1126,8 @@ func TestPackInsertMessageUsesFinalInsertIDsForRouting(t *testing.T) {
 	task.upsertMsg.InsertMsg.CollectionID = task.collectionID + 1
 
 	var routingIDs *schemapb.IDs
-	repackPatch := mockey.Mock(repackUpsertMessages).To(
-		func(_ context.Context, _ Cache, _ []string, insertMsg *msgstream.InsertMsg, ids *schemapb.IDs, _ *schemapb.FieldData, _ *schemapb.CollectionSchema, _ int32, _ *streamingmessage.CipherConfig, _ map[string]*messagespb.PartialUpdateCAS, _ streamingmessage.IdempotencyKey, _ *msgpb.DeleteRequest, _ uint64) ([]streamingmessage.MutableMessage, error) {
+	repackPatch := mockey.Mock(packInsertOrUpsertMessages).To(
+		func(_ context.Context, _ Cache, _ []string, insertMsg *msgstream.InsertMsg, ids *schemapb.IDs, _ *schemapb.FieldData, _ *schemapb.CollectionSchema, _ int32, _ *streamingmessage.CipherConfig, _ map[string]*messagespb.PartialUpdateCAS, _ streamingmessage.IdempotencyKey, _ *msgpb.DeleteRequest, _ uint64, _ streamingmessage.MessageType, _ *routing.WriteRoute, _ *splitWriteRows) ([]streamingmessage.MutableMessage, error) {
 			require.Equal(t, task.collectionID, insertMsg.GetCollectionID())
 			routingIDs = ids
 			primaryData, err := typeutil.GetPrimaryFieldData(insertMsg.GetFieldsData(), task.schema.GetFields()[0])
@@ -8397,7 +8397,7 @@ func TestPartialUpsertPackingRejectsMisalignedRouting(t *testing.T) {
 			case "channel_index":
 				task.upsertMsg.InsertMsg.HashValues[0] = 1
 			}
-			repack := mockey.Mock(repackUpsertMessages).Return(nil, nil).Build()
+			repack := mockey.Mock(packInsertOrUpsertMessages).Return(nil, nil).Build()
 			defer repack.UnPatch()
 			wal := newPartialUpdateCASTestWAL(t, 9)
 			old := streaming.WAL()
