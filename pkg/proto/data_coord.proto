@@ -13,6 +13,7 @@ import "index_coord.proto";
 import "plan.proto";
 import "view.proto";
 import "import_v3.proto";
+import "etcd_meta.proto";
 
 // TODO: import google/protobuf/empty.proto
 message Empty {}
@@ -840,6 +841,7 @@ enum CompactionType {
   BumpSchemaVersionCompaction = 12;
   // Coordinator restore task; workers execute the ordinary L0 delete plan.
   RestoreLevel0DeleteCompaction = 13;
+  MaterializedViewBackfillCompaction = 14;
 }
 
 message CompactionStateRequest {
@@ -944,6 +946,7 @@ message CompactionPlan {
   bool enable_manifest_delta = 32;
   // Streaming buffer basis before admission floors. max_size still controls segment rollover.
   int64 read_basis_bytes = 33;
+  MaterializedViewBackfillPlan materialized_view_backfill = 34;
 }
 
 // ManifestColumnGroupFile is one loon/parquet file belonging to a column
@@ -1045,6 +1048,8 @@ message CompactionPlanResult {
   // classifies the original error (merr.Status), so DataCoord can persist the
   // code/reason and decide retryability instead of seeing a bare `failed`.
   common.Status fail_status = 6;
+  // Target partition of a materialized view backfill, including an empty result.
+  int64 partition_id = 7;
 }
 
 message CompactionStateResponse {
@@ -2658,4 +2663,14 @@ message SnapshotExportCopyResponse {
   repeated int64 resolved_build_ids = 8;
   // BuildIDs excluded from exported segment artifacts (e.g. retired JSON flat indexes).
   repeated int64 retired_build_ids = 9;
+}
+
+// A backfill plan reads one frozen source base followed by its applicable L0s
+// in segmentBinlogs. schema and total_rows describe the source. channel and
+// both ID ranges belong to the target.
+message MaterializedViewBackfillPlan {
+  // The original binding supplies the target schema, partition map and shard cuts.
+  etcd.MaterializedViewInfo materialized_view = 1;
+  // Only L0 deletes strictly after this base cursor need replay.
+  uint64 transform_start_after_timetick = 2;
 }

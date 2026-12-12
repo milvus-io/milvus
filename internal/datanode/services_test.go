@@ -47,6 +47,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datanode/importv2"
 	"github.com/milvus-io/milvus/internal/datanode/importv3"
 	"github.com/milvus-io/milvus/internal/datanode/index"
+	"github.com/milvus-io/milvus/internal/json"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
@@ -289,6 +290,86 @@ func (s *DataNodeServicesSuite) TestGetCompactionState() {
 		resp, _ := node.GetCompactionState(s.ctx, nil)
 		s.Assert().Equal(merr.Code(merr.ErrServiceNotReady), resp.GetStatus().GetCode())
 	})
+}
+
+func TestMaterializedViewBackfillDispatch(t *testing.T) {
+	paramtable.Init()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	node := NewDataNode(ctx)
+	defer node.cancel()
+	node.UpdateStateCode(commonpb.StateCode_Healthy)
+	params, err := json.Marshal(compaction.Params{StorageConfig: &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}})
+	require.NoError(t, err)
+	plan := &datapb.CompactionPlan{
+		PlanID: 73, Channel: "q_22v1", Type: datapb.CompactionType_MaterializedViewBackfillCompaction,
+		BeginLogID: 100, PreAllocatedLogIDs: &datapb.IDRange{Begin: 100, End: 200}, JsonParams: string(params),
+	}
+	status, err := node.CompactionV2(ctx, plan)
+	require.NoError(t, err)
+	require.ErrorContains(t, merr.Error(status), "requires a source base")
+
+	// A worker must surface a malformed unit through the usual task result.
+	plan.SegmentBinlogs = []*datapb.CompactionSegmentBinlogs{{SegmentID: 1}}
+	payload, err := proto.Marshal(plan)
+	require.NoError(t, err)
+	properties := map[string]string{taskcommon.ClusterIDKey: "test", taskcommon.TypeKey: taskcommon.Compaction, taskcommon.TaskIDKey: "73"}
+	status, err = node.CreateTask(ctx, &workerpb.CreateTaskRequest{Properties: properties, Payload: payload})
+	require.NoError(t, merr.CheckRPCCall(status, err))
+	require.Positive(t, node.compactionExecutor.Slots())
+	status, err = node.CompactionV2(ctx, plan)
+	require.NoError(t, err)
+	require.ErrorIs(t, merr.Error(status), merr.ErrDuplicatedCompactionTask)
+
+	go node.compactionExecutor.Start(ctx)
+	require.Eventually(t, func() bool { return node.compactionExecutor.Slots() == 0 }, 5*time.Second, 10*time.Millisecond)
+	resp, err := node.QueryTask(ctx, &workerpb.QueryTaskRequest{Properties: properties})
+	require.NoError(t, merr.CheckRPCCall(resp.GetStatus(), err))
+	state := &datapb.CompactionStateResponse{}
+	require.NoError(t, proto.Unmarshal(resp.GetPayload(), state))
+	require.Len(t, state.Results, 1)
+	require.Equal(t, plan.Type, state.Results[0].Type)
+	require.Equal(t, datapb.CompactionTaskState_failed, state.Results[0].State)
+	require.ErrorContains(t, merr.Error(state.Results[0].FailStatus), "incomplete materialized view backfill plan")
+}
+
+func TestCompactionDispatchWithoutMaterializedView(t *testing.T) {
+	paramtable.Init()
+	node := NewDataNode(t.Context())
+	defer node.cancel()
+	node.UpdateStateCode(commonpb.StateCode_Healthy)
+	params, err := json.Marshal(compaction.Params{StorageConfig: &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}})
+	require.NoError(t, err)
+	for _, kind := range []datapb.CompactionType{
+		datapb.CompactionType_Level0DeleteCompaction,
+		datapb.CompactionType_MixCompaction,
+		datapb.CompactionType_SortCompaction,
+	} {
+		t.Run(kind.String(), func(t *testing.T) {
+			plan := &datapb.CompactionPlan{
+				PlanID: int64(kind), Type: kind, BeginLogID: 100, JsonParams: string(params),
+				PreAllocatedLogIDs: &datapb.IDRange{Begin: 100, End: 200}, SlotUsage: 1,
+			}
+			// Empty legacy requests still succeed without entering the queue.
+			before := node.compactionExecutor.Slots()
+			status, err := node.CompactionV2(t.Context(), plan)
+			require.NoError(t, merr.CheckRPCCall(status, err))
+			require.Equal(t, before, node.compactionExecutor.Slots())
+			plan.SegmentBinlogs = []*datapb.CompactionSegmentBinlogs{{SegmentID: 1}}
+			if kind != datapb.CompactionType_Level0DeleteCompaction {
+				status, err = node.CompactionV2(t.Context(), plan)
+				require.Error(t, merr.CheckRPCCall(status, err))
+				plan.PreAllocatedSegmentIDs = &datapb.IDRange{Begin: 2, End: 3}
+				plan.Schema = &schemapb.CollectionSchema{}
+				status, err = node.CompactionV2(t.Context(), plan)
+				require.Error(t, merr.CheckRPCCall(status, err))
+				plan.Schema.Fields = []*schemapb.FieldSchema{{FieldID: 100, DataType: schemapb.DataType_Int64, IsPrimaryKey: true}}
+			}
+			status, err = node.CompactionV2(t.Context(), plan)
+			require.NoError(t, merr.CheckRPCCall(status, err))
+			require.Equal(t, before+1, node.compactionExecutor.Slots())
+		})
+	}
 }
 
 func (s *DataNodeServicesSuite) TestCompaction() {
