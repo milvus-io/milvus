@@ -376,17 +376,26 @@ VectorDiskBuildMaterializer::Add(const FieldDataPtr& batch) {
             WriteEmbeddingList(*batch, physical_rows);
         } else if (value_type_ == DataType::VECTOR_SPARSE_U32_F32) {
             WriteSparse(*batch, physical_rows);
-        } else if (!input_spec_.use_memory) {
+        } else if (!input_spec_.use_memory ||
+                   (nullable_ && segment_size_ <= 0)) {
             raw_file_->Write(batch->Data(),
                              static_cast<size_t>(batch->DataSize()));
         } else {
-            if (!input_) {
-                AllocateInput();
+            if (!input_.Data()) {
+                if (nullable_) {
+                    input_.Reserve(size_t(segment_size_));
+                } else {
+                    AllocateInput();
+                }
             }
             const auto offset =
                 physical_rows_ * vector_bytes_per_element(value_type_, dim_);
-            if (batch->DataSize() != 0) {
-                std::memcpy(input_.get() + offset,
+            const auto bytes = static_cast<size_t>(batch->DataSize());
+            AssertInfo(bytes <= std::numeric_limits<size_t>::max() - offset,
+                       "vector input size overflows size_t");
+            input_.Reserve(offset + bytes, offset);
+            if (bytes != 0) {
+                std::memcpy(input_.Data() + offset,
                             batch->Data(),
                             static_cast<size_t>(batch->DataSize()));
             }
@@ -424,7 +433,7 @@ VectorDiskBuildMaterializer::FinishPrimary() {
         const uint32_t header[2] = {static_cast<uint32_t>(physical_rows_),
                                     static_cast<uint32_t>(raw_dim_)};
         if (physical_rows_ == 0) {
-            input_.reset();
+            input_.Take(0);
         }
         raw_file_->WriteAt(header, sizeof(header), 0);
         raw_file_->Close();
@@ -497,7 +506,7 @@ VectorDiskBuildMaterializer::TryReserveBuild() {
 uint8_t*
 VectorDiskBuildMaterializer::AllocateInput() {
     AssertState(State::Feeding, "allocate input for");
-    AssertInfo(input_spec_.use_memory && !vector_array_ &&
+    AssertInfo(input_spec_.use_memory && !vector_array_ && !nullable_ &&
                    value_type_ != DataType::VECTOR_SPARSE_U32_F32 &&
                    logical_rows_ == 0,
                "resident disk input requires an opted-in empty dense vector "
@@ -507,17 +516,13 @@ VectorDiskBuildMaterializer::AllocateInput() {
         row_bytes > 0 && uint64_t(expected_rows_) <=
                              std::numeric_limits<size_t>::max() / row_bytes,
         "vector tensor size overflows size_t");
-    if (!input_) {
-        input_ = std::make_unique_for_overwrite<uint8_t[]>(
-            size_t(expected_rows_) * row_bytes);
-    }
-    return input_.get();
+    return input_.Reserve(size_t(expected_rows_) * row_bytes);
 }
 
 void
 VectorDiskBuildMaterializer::FinishInput(size_t rows) {
     AssertState(State::Feeding, "finish resident input on");
-    AssertInfo(input_ && rows == size_t(expected_rows_) &&
+    AssertInfo(input_.Data() && rows == size_t(expected_rows_) &&
                    rows <= std::numeric_limits<uint32_t>::max(),
                "resident vector input has unexpected row count {}",
                rows);
@@ -824,8 +829,24 @@ void
 VectorDiskBuildMaterializer::WriteEmbeddingList(FieldDataBase& batch,
                                                 size_t physical_parents) {
     const auto* values = static_cast<const VectorArray*>(batch.Data());
+    auto offset = physical_rows_ * vector_bytes_per_element(value_type_, dim_);
     for (size_t row = 0; row < physical_parents; ++row) {
-        raw_file_->Write(values[row].data(), values[row].byte_size());
+        const auto bytes = values[row].byte_size();
+        if (input_spec_.use_memory && segment_size_ > 0) {
+            AssertInfo(bytes <= std::numeric_limits<size_t>::max() - offset,
+                       "VECTOR_ARRAY input size overflows size_t");
+            if (bytes != 0) {
+                if (!input_.Data()) {
+                    input_.Reserve(size_t(segment_size_));
+                }
+                auto* data = input_.Reserve(offset + bytes, offset);
+                std::memcpy(data + offset, values[row].data(), bytes);
+            }
+            offset += bytes;
+        } else {
+            // Legacy requests and file-only builders keep streaming to disk.
+            raw_file_->Write(values[row].data(), bytes);
+        }
         if (embedding_list_) {
             offsets_.push_back(
                 CheckedAdd(offsets_.back(),
@@ -901,8 +922,9 @@ VectorDiskBuildMaterializer::VectorDiskBuildMaterializer(
     int64_t expected_rows,
     const index::IndexFamily& family,
     const index::BuildParams& params,
-    milvus::OpContext* op_context)
-    : op_context_(op_context) {
+    milvus::OpContext* op_context,
+    int64_t segment_size)
+    : segment_size_(segment_size), op_context_(op_context) {
     auto create_builder = [&]<typename T>() {
         auto builder = index::BuilderRegistry<
                            index::PreparedVectorBuildFiles<T>>::Instance()
@@ -957,6 +979,7 @@ VectorDiskBuildMaterializer::Swap(VectorDiskBuildMaterializer& other) noexcept {
     swap(raw_dim_, other.raw_dim_);
     swap(nullable_, other.nullable_);
     swap(expected_rows_, other.expected_rows_);
+    swap(segment_size_, other.segment_size_);
     swap(side_input_declared_, other.side_input_declared_);
     swap(vector_array_, other.vector_array_);
     swap(embedding_list_, other.embedding_list_);
@@ -1007,14 +1030,23 @@ VectorDiskBuildMaterializer::Build() && {
                           "disk vector builder variant is empty");
             } else {
                 using T = typename DiskBuilderValueType<BuilderType>::type;
+                const bool raw_file_complete = !input_.Data();
+                auto tensor =
+                    input_.Data()
+                        ? input_.Take(physical_rows_ * vector_bytes_per_element(
+                                                           value_type_, dim_))
+                        : index::OwnedVectorTensor{};
                 index::PreparedVectorBuildFiles<T> input{
                     .raw_path = inputs.raw_path,
                     .validity_path = inputs.valid_path,
                     .embedding_offsets_path = inputs.offsets_path,
                     .scalar_info_path = inputs.scalar_info_path,
                     .op_context = op_context_,
-                    .tensor = input_.get(),
-                    .raw_file_complete = !input_,
+                    .dataset =
+                        tensor ? knowhere::GenDataSet(
+                                     physical_rows_, dim_, std::move(tensor))
+                               : nullptr,
+                    .raw_file_complete = raw_file_complete,
                 };
                 auto builder = std::move(typed_builder);
                 AssertInfo(builder != nullptr,

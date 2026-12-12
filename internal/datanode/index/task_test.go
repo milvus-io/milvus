@@ -373,6 +373,40 @@ func (suite *IndexBuildTaskSuite) TestPostExecuteAcceptsEmptyIndexStats() {
 	suite.Equal(currentScalarIndexVersion, info.CurrentScalarIndexVersion)
 }
 
+func (suite *IndexBuildTaskSuite) TestSegmentSizeReachesCreateIndex() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	params := &paramtable.ComponentParam{}
+	base := paramtable.NewBaseTable(paramtable.SkipRemote(true), paramtable.SkipEnv(true), paramtable.Files(nil))
+	suite.Require().NoError(base.Save("localStorage.path", suite.T().TempDir()))
+	params.Init(base)
+	defer mockey.Mock(paramtable.Get).Return(params).Build().UnPatch()
+	var captured *indexcgopb.BuildIndexInfo
+	patch := mockey.Mock(indexcgowrapper.CreateIndexBuilder).To(
+		func(_ context.Context, info *indexcgopb.BuildIndexInfo) (indexcgowrapper.PreparedIndex, error) {
+			captured = info
+			return &emptyIndex{}, nil
+		}).Build()
+	defer patch.UnPatch()
+
+	for _, size := range []int64{0, 6 << 30} {
+		req := &workerpb.CreateJobRequest{
+			BuildID: 1, NumRows: int64(suite.numRows), SegmentSize: size,
+			Dim:           int64(suite.dim),
+			Field:         &schemapb.FieldSchema{FieldID: 102, Name: "vec", DataType: schemapb.DataType_FloatVector},
+			StorageConfig: &indexpb.StorageConfig{StorageType: "minio"},
+		}
+		task := NewIndexBuildTask(ctx, cancel, req, nil, NewTaskManager(ctx), nil, nil, taskcommon.Resource{})
+		task.newIndexParams = map[string]string{common.IndexTypeKey: "FLAT"}
+		task.newTypeParams = map[string]string{"dim": "128"}
+		task.tr = timerecord.NewTimeRecorder("test-segment-size")
+		suite.Require().NoError(task.createBuilder(ctx))
+		suite.Require().NotNil(captured)
+		suite.Equal(size, captured.GetSegmentSize())
+		suite.Equal(req.GetNumRows(), captured.GetNumRows())
+	}
+}
+
 func (suite *IndexBuildTaskSuite) TestMaxConnectionsReachesCreateIndex() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

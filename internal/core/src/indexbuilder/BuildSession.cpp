@@ -1063,7 +1063,8 @@ BuildSession::Materialize() {
                     req_.expected_rows,
                     req_.family,
                     req_.params,
-                    &build_context_);
+                    &build_context_,
+                    req_.segment_size);
             };
             auto materializer = make_materializer();
             const auto spec = materializer->InputSpec();
@@ -1098,7 +1099,8 @@ BuildSession::Materialize() {
                     req_.expected_rows,
                     req_.family,
                     req_.params,
-                    &build_context_);
+                    &build_context_,
+                    req_.segment_size);
             };
             auto materializer = make_materializer();
             const auto spec = materializer->InputSpec();

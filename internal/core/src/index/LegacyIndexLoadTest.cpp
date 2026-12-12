@@ -1731,14 +1731,14 @@ TEST_F(LegacyIndexLoadTest, VectorHeapAndMmapPreserveNullableAndAllNullRows) {
                 all_null
                     ? std::vector<float>{}
                     : std::vector<float>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
-            const VectorBuildInput<float> input{
+            VectorBuildInput<float> input{
                 .physical_values = values,
                 .logical_rows = 4,
                 .physical_rows = all_null ? 0 : 3,
                 .dim = 4,
                 .parent_validity = ValidityView::FromExpanded(validity.data()),
             };
-            Persist(*std::move(*builder).Build(input));
+            Persist(*std::move(*builder).Build(std::move(input)));
             auto options = Options(adapted.params, mmap);
             LoadResourceRequest base{};
             base.final_memory_cost = 128;
@@ -1800,7 +1800,7 @@ TEST_F(LegacyIndexLoadTest, EmptyEmbeddingListsKeepValidParentRows) {
     ASSERT_NE(builder, nullptr);
     const std::array<bool, 3> validity{true, false, true};
     const std::array<size_t, 3> offsets{0, 0, 0};
-    const VectorBuildInput<float> input{
+    VectorBuildInput<float> input{
         .physical_values = {},
         .logical_rows = 3,
         .physical_rows = 0,
@@ -1808,7 +1808,7 @@ TEST_F(LegacyIndexLoadTest, EmptyEmbeddingListsKeepValidParentRows) {
         .parent_validity = ValidityView::FromExpanded(validity.data()),
         .embedding_offsets = std::span<const size_t>(offsets),
     };
-    Persist(*std::move(*builder).Build(input));
+    Persist(*std::move(*builder).Build(std::move(input)));
     // Check the writer separately: the loader also accepts the 3.0 sentinel.
     auto persisted = Run(storage::V1RemoteSource::OpenAsync(
         context_, paths_, Options(adapted.params, false)));
@@ -2040,7 +2040,7 @@ TEST_F(LegacyIndexLoadTest,
     // knowhere build itself still runs under the element-level metric from
     // the build params, as it did then.
     auto build_legacy = [&](const Config& params,
-                            const VectorBuildInput<float>& input) {
+                            VectorBuildInput<float>&& input) {
         VectorMemBuilder<float> builder(
             DataType::VECTOR_FLOAT,
             params.at(INDEX_TYPE).get<std::string>(),
@@ -2048,7 +2048,7 @@ TEST_F(LegacyIndexLoadTest,
             knowhere::Version::GetCurrentVersion().VersionNumber(),
             dim,
             params);
-        Persist(*std::move(builder).Build(input));
+        Persist(*std::move(builder).Build(std::move(input)));
     };
     auto load =
         [&](const Config& params, bool mmap, const std::string& family) {
@@ -2116,7 +2116,7 @@ TEST_F(LegacyIndexLoadTest,
                     } else {
                         offsets = {0, 2, 2, 2, 3};
                     }
-                    const VectorBuildInput<float> input{
+                    VectorBuildInput<float> input{
                         .physical_values = values,
                         .logical_rows = 4,
                         .physical_rows = empty ? 0 : 3,
@@ -2127,7 +2127,7 @@ TEST_F(LegacyIndexLoadTest,
                                 : ValidityView{},
                         .embedding_offsets = std::span<const size_t>(offsets),
                     };
-                    build_legacy(adapted.params, input);
+                    build_legacy(adapted.params, std::move(input));
 
                     auto reader = load(adapted.params, mmap, adapted.family);
                     const auto* vectors =

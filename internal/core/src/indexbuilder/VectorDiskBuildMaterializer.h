@@ -60,7 +60,8 @@ class VectorDiskBuildMaterializer final : public BuildInputMaterializer {
                                 int64_t expected_rows,
                                 const index::IndexFamily& family,
                                 const index::BuildParams& params,
-                                milvus::OpContext* op_context = nullptr);
+                                milvus::OpContext* op_context = nullptr,
+                                int64_t segment_size = 0);
     ~VectorDiskBuildMaterializer() override;
 
     VectorDiskBuildMaterializer(VectorDiskBuildMaterializer&&) noexcept;
@@ -185,6 +186,7 @@ class VectorDiskBuildMaterializer final : public BuildInputMaterializer {
     int64_t raw_dim_{0};
     bool nullable_{false};
     int64_t expected_rows_{0};
+    int64_t segment_size_{0};
     bool side_input_declared_{false};
     // VECTOR_ARRAY builds embedding lists only under an embedding-list
     // metric; otherwise its elements form an ordinary vector input whose
@@ -211,7 +213,7 @@ class VectorDiskBuildMaterializer final : public BuildInputMaterializer {
     index::BuilderInputSpec input_spec_;
     Builder builder_;
     milvus::OpContext* op_context_{nullptr};
-    std::unique_ptr<uint8_t[]> input_;
+    VectorBuildBuffer input_;
 };
 
 }  // namespace milvus::indexbuilder

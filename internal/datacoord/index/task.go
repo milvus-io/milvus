@@ -918,6 +918,7 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 		IndexParams:               params,
 		TypeParams:                typeParams,
 		NumRows:                   segIndex.NumRows,
+		SegmentSize:               segment.GetSegmentSize(),
 		CurrentIndexVersion:       currentVecIndexVersion,
 		CurrentScalarIndexVersion: currentScalarIndexVersion,
 		CollectionID:              segment.GetCollectionID(),

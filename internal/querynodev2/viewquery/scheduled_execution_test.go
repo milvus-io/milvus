@@ -4,6 +4,7 @@ package viewquery
 
 import (
 	"context"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -215,6 +216,9 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 			release := make(chan struct{})
 			unblock := sync.OnceFunc(func() { close(release) })
 			defer mockey.Mock(segments.SearchSelectedSegments).To(func(ctx context.Context, _ *segments.SearchRequest, selected []segments.Segment) ([]*segments.SearchResult, error) {
+				// Mockey calls through reflection, which can grow the caller stack.
+				// Own the selection across blocking and Origin calls.
+				selected = slices.Clone(selected)
 				entered <- selected[0].ID()
 				<-ctx.Done()
 				<-release
@@ -583,6 +587,7 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 		resume := make(chan struct{})
 		resumeScans := sync.OnceFunc(func() { close(resume) })
 		scan := mockey.Mock(segments.SearchSelectedSegments).To(func(ctx context.Context, req *segments.SearchRequest, selected []segments.Segment) ([]*segments.SearchResult, error) {
+			selected = slices.Clone(selected)
 			entered <- req
 			<-resume
 			result, err := selected[0].Search(ctx, req)
@@ -618,6 +623,7 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 		var origin func(context.Context, *segments.SearchRequest, []segments.Segment) ([]*segments.SearchResult, error)
 		var scans atomic.Int64
 		scan := mockey.Mock(segments.SearchSelectedSegments).Origin(&origin).To(func(ctx context.Context, req *segments.SearchRequest, selected []segments.Segment) ([]*segments.SearchResult, error) {
+			selected = slices.Clone(selected)
 			if req.GetNumOfQuery() == 2 && len(selected) == 1 {
 				scans.Add(1)
 			}
@@ -746,6 +752,7 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 		type physical struct{ segment, nq int64 }
 		var scans []physical // fixture has one execution slot
 		patch := mockey.Mock(segments.SearchSelectedSegments).Origin(&origin).To(func(ctx context.Context, req *segments.SearchRequest, segs []segments.Segment) ([]*segments.SearchResult, error) {
+			segs = slices.Clone(segs)
 			scans = append(scans, physical{segs[0].ID(), req.GetNumOfQuery()})
 			return origin(ctx, req, segs)
 		}).Build()
@@ -809,6 +816,7 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 		receive(t, started)
 		var origin func(context.Context, *segments.SearchRequest, []segments.Segment) ([]*segments.SearchResult, error)
 		scan := mockey.Mock(segments.SearchSelectedSegments).Origin(&origin).To(func(ctx context.Context, req *segments.SearchRequest, selected []segments.Segment) ([]*segments.SearchResult, error) {
+			selected = slices.Clone(selected)
 			select {
 			case started <- 1:
 			default:
@@ -873,6 +881,7 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 		var origin func(context.Context, *segments.SearchRequest, []segments.Segment) ([]*segments.SearchResult, error)
 		cause := viewerror.NewViewInvalidated("view replaced after first segment")
 		scan := mockey.Mock(segments.SearchSelectedSegments).Origin(&origin).To(func(ctx context.Context, req *segments.SearchRequest, selected []segments.Segment) ([]*segments.SearchResult, error) {
+			selected = slices.Clone(selected)
 			if selected[0].ID() == 2 {
 				return nil, cause
 			}

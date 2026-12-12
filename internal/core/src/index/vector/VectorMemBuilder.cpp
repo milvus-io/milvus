@@ -236,6 +236,7 @@ ValidatePhysicalValues(const VectorBuildInput<T>& input, DataType type) {
     const auto physical_rows =
         vector_builder::CheckedSize(input.physical_rows, "physical row");
     if constexpr (std::is_same_v<T, sparse_u32_f32>) {
+        AssertInfo(!input.owned_tensor, "sparse vector rows must be borrowed");
         AssertInfo(input.physical_values.size() == physical_rows,
                    "sparse vector input has {} rows, expected {}",
                    input.physical_values.size(),
@@ -243,6 +244,10 @@ ValidatePhysicalValues(const VectorBuildInput<T>& input, DataType type) {
         return;
     }
 
+    AssertInfo(!input.owned_tensor ||
+                   static_cast<const void*>(input.physical_values.data()) ==
+                       input.owned_tensor.get(),
+               "owned tensor does not back physical values");
     const auto row_bytes = vector_bytes_per_element(type, input.dim);
     const auto expected_bytes =
         CheckedBytes(physical_rows, row_bytes, "memory vector input");
@@ -432,7 +437,7 @@ VectorMemBuilder<T>::TryReserveBuild(const BuildInputShape& shape) {
 
 template <typename T>
 storage::ArtifactPtr
-VectorMemBuilder<T>::Build(const VectorBuildInput<T>& input) && {
+VectorMemBuilder<T>::Build(VectorBuildInput<T>&& input) && {
     EnsureOpen("build");
     sealed_ = true;
     // Keep the engine in this call's stack frame. It is transferred only to a
@@ -480,8 +485,15 @@ VectorMemBuilder<T>::Build(const VectorBuildInput<T>& input) && {
         AssertInfo(input.physical_rows > 0,
                    "non-empty memory vector input has no physical vectors");
         auto scalar_info = CopyScalarInfo(input);
-        auto dataset = knowhere::GenDataSet(
-            input.physical_rows, engine.Dim(), input.physical_values.data());
+        knowhere::DataSetPtr dataset;
+        if (auto tensor = std::move(input).TakeOwnedTensor()) {
+            dataset = knowhere::GenDataSet(
+                input.physical_rows, engine.Dim(), std::move(tensor));
+        } else {
+            dataset = knowhere::GenDataSet(input.physical_rows,
+                                           engine.Dim(),
+                                           input.physical_values.data());
+        }
         if constexpr (std::is_same_v<T, sparse_u32_f32>) {
             dataset->SetIsSparse(true);
         }

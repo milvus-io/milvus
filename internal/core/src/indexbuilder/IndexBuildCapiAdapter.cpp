@@ -419,6 +419,7 @@ AdaptBuildIndexInfo(const proto::indexcgo::BuildIndexInfo& info,
         // job does not set it. The session derives the missing prefix from the
         // rows it decodes.
         .expected_rows = info.num_rows(),
+        .segment_size = info.segment_size(),
         .staging_parent = staging_parent,
         .output = std::move(output),
         .json_path = json_path,

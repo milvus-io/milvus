@@ -867,6 +867,7 @@ func (s *indexTaskSuite) TestPrepareJobRequestUsesNullableStructArrayParentForSu
 			CollectionID:   s.collID,
 			PartitionID:    s.partID,
 			NumOfRows:      4,
+			Binlogs:        []*datapb.FieldBinlog{{FieldID: s.fieldID, Binlogs: []*datapb.Binlog{{MemorySize: 4096, LogSize: 128}}}},
 			StorageVersion: storage.StorageV3,
 			ManifestPath:   packed.MarshalManifestPath(base, 7),
 		}},
@@ -879,6 +880,7 @@ func (s *indexTaskSuite) TestPrepareJobRequestUsesNullableStructArrayParentForSu
 	)
 
 	s.Require().NoError(err)
+	s.Equal(int64(4096), req.GetSegmentSize())
 	s.Equal(fmt.Sprintf("%s/_index/%d/%d", base, s.taskID, segIndex.IndexVersion+1), req.GetIndexFilePrefix())
 	s.Equal(segIndex.IndexStorePathVersion, req.GetIndexStorePathVersion())
 	s.True(req.GetField().GetNullable())

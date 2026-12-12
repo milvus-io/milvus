@@ -372,7 +372,10 @@ BuildDisk(const std::string& raw_path,
         .embedding_offsets_path = build.offsets_path.empty()
                                       ? std::nullopt
                                       : std::make_optional(build.offsets_path),
-        .tensor = build.tensor,
+        .dataset = build.tensor
+                       ? knowhere::GenDataSet(
+                             build.logical_rows, build.dim, build.tensor)
+                       : nullptr,
         .raw_file_complete = build.tensor == nullptr,
     };
     auto artifact = std::move(*builder).Build(input);
@@ -1047,7 +1050,10 @@ TEST(VectorDiskFamilyTest, MmapCapabilityAndSearch) {
 }
 
 void
-RunNullableDiskBuild(bool resident, bool embedding_list = false) {
+RunNullableDiskBuild(bool resident,
+                     bool embedding_list = false,
+                     bool owned = false,
+                     bool fail_build = false) {
     const int64_t valid_rows = embedding_list ? kRows / 2 : kRows;
     const int64_t logical_rows = valid_rows + 5;
     const std::array<int64_t, 5> null_rows{
@@ -1132,6 +1138,9 @@ RunNullableDiskBuild(bool resident, bool embedding_list = false) {
                   {DISK_ANN_PQ_CODE_BUDGET, 0.001},
                   {DISK_ANN_BUILD_DRAM_BUDGET, 2},
                   {DISK_ANN_THREADS_NUM, 2}};
+    if (fail_build) {
+        params[DISK_ANN_MAX_DEGREE] = -1;
+    }
     VectorDiskBuilder<float> builder(
         embedding_list ? DataType::VECTOR_FLOAT : DataType::NONE,
         index_type,
@@ -1140,12 +1149,32 @@ RunNullableDiskBuild(bool resident, bool embedding_list = false) {
         kDim,
         params,
         files->Path());
-    auto artifact =
-        std::move(builder).Build({.raw_path = raw_path,
-                                  .validity_path = validity_path,
-                                  .embedding_offsets_path = offsets_path,
-                                  .tensor = resident ? values.data() : nullptr,
-                                  .raw_file_complete = !resident});
+    auto dataset =
+        resident ? knowhere::GenDataSet(kRows, kDim, values.data()) : nullptr;
+    if (owned) {
+        auto tensor =
+            knowhere::DataSet::AllocateTensor(values.size() * sizeof(float));
+        std::memcpy(tensor.get(), values.data(), values.size() * sizeof(float));
+        dataset = knowhere::GenDataSet(kRows, kDim, std::move(tensor));
+    }
+    PreparedVectorBuildFiles<float> input{
+        .raw_path = raw_path,
+        .validity_path = validity_path,
+        .embedding_offsets_path = offsets_path,
+        .dataset = dataset,
+        .raw_file_complete = !resident};
+    if (fail_build) {
+        EXPECT_ANY_THROW(std::move(builder).Build(input));
+        ASSERT_NE(dataset, nullptr);
+        EXPECT_FALSE(dataset->HasIdMapData());
+        EXPECT_EQ(dataset->GetTensor(), owned ? nullptr : values.data());
+        return;
+    }
+    auto artifact = std::move(builder).Build(input);
+    if (dataset) {
+        EXPECT_FALSE(dataset->HasIdMapData());
+        EXPECT_EQ(dataset->GetTensor(), owned ? nullptr : values.data());
+    }
     ASSERT_NE(artifact, nullptr);
     ASSERT_NE(native_index->Node(), nullptr);
     const auto& id_map = native_index->Node()->GetIdMap();
@@ -1174,6 +1203,18 @@ RunNullableDiskBuild(bool resident, bool embedding_list = false) {
             EXPECT_EQ(id_map.MapOutToIn(row), -1);
         }
     }
+}
+
+TEST(VectorDiskFamilyTest, OwnedNullableTensorPreservesRowMapping) {
+    RunNullableDiskBuild(true, false, true);
+}
+
+TEST(VectorDiskFamilyTest, OwnedEmbeddingListTensorPreservesParentMapping) {
+    RunNullableDiskBuild(true, true, true);
+}
+
+TEST(VectorDiskFamilyTest, FailedBuildLeavesCallerDatasetWithoutValidity) {
+    RunNullableDiskBuild(true, false, false, true);
 }
 
 TEST(VectorDiskFamilyTest, NullableBuildPreservesRowMapping) {

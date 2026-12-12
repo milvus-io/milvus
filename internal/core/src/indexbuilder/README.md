@@ -84,6 +84,20 @@ Loader, as described below.
 
 ## Input boundary
 
+Dense non-nullable input is allocated from its row count and vector width. Nullable dense
+input and vector-array payloads use the request's uncompressed segment size as their initial
+capacity. Reading appends only physical vectors. Once their byte count is known, the materializer
+copies the used prefix into an exact-sized allocation, releases the original, and transfers the
+result to the builder; an already exact allocation transfers directly. Vector-array offsets and
+validity retain their logical row domains. Sparse rows keep their existing representation.
+
+The segment size is a capacity hint, not an admission limit. Older requests can omit it: non-nullable dense
+input retains row-count allocation, nullable dense and vector-array resident inputs accumulate actual
+values, and their disk builds retain file staging. The resident legacy buffer is copied into an owned
+tensor before Build. Borrowed validity and offsets stay alive throughout the synchronous Build;
+a disk builder attaches temporary validity to its own DataSet. It may consume an owned input tensor,
+but never attaches borrowed metadata to the caller's DataSet.
+
 A materializer's per-batch `Add` only collects caller-held input and does not call the sealed
 Builder per batch. Once the complete data is ready, the materializer calls the typed
 `IArtifactBuilder<Input>::Build(input)` once. Hybrid may probe and re-traverse the same batches
@@ -128,8 +142,8 @@ rejects incomplete direct input.
   empty array is not a null field. A nested ARRAY outputs element coordinates and is not aggregated
   into parent rows inside the index.
 - The in-memory vector materializer assembles source batches into a complete physical tensor.
-  Logical parent validity and physical vector row numbers are passed separately, and the Builder
-  borrows the materializer-held input during the synchronous build.
+  It transfers an owned dense tensor to the builder and passes logical parent validity and
+  physical vector row counts separately. Sparse rows and side inputs remain borrowed.
 - A disk vector's input generation is separate from the index output staging. Input borrows end
   before the synchronous Build finishes, and output files are retained by the actual backing owner
   of the Artifact/Reader.

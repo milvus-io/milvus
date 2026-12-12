@@ -21,13 +21,18 @@
 #include <span>
 #include <string>
 #include <type_traits>
+#include <utility>
 
 #include "common/Types.h"
 #include "common/OpContext.h"
 #include "common/ValidityView.h"
+#include "index/contracts/build/IArtifactBuilder.h"
+#include "knowhere/dataset.h"
 #include "knowhere/sparse_utils.h"
 
 namespace milvus::index {
+
+using OwnedVectorTensor = knowhere::DataSet::TensorPtr;
 
 // One optional-field category in physical vector coordinates. Category values
 // are deliberately absent: the engine only consumes the grouping of physical
@@ -41,9 +46,9 @@ struct VectorScalarFieldGroups {
     std::span<const VectorScalarCategoryGroup> categories;
 };
 
-// Complete resident vector input for one engine Build call. The caller owns one
-// stable, compact physical tensor instead of retaining source batches while the
-// builder creates a second full copy.
+// Complete resident vector input for one engine Build call. physical_values
+// borrows caller storage unless owned_tensor backs it. Build clears the view
+// before handing that tensor to Knowhere. Side inputs are always borrowed.
 //
 // For an ordinary vector column, physical_rows is the number of valid logical
 // rows and embedding_offsets is absent. For an embedding-list column,
@@ -84,11 +89,26 @@ struct VectorBuildInput {
     std::optional<std::span<const size_t>> embedding_offsets;
     std::span<const VectorScalarFieldGroups> scalar_fields;
     milvus::OpContext* op_context{nullptr};
+    OwnedVectorTensor owned_tensor{};
+
+    // Transferring ownership also invalidates the view into the allocation.
+    OwnedVectorTensor
+    TakeOwnedTensor() && {
+        if (owned_tensor) {
+            physical_values = {};
+        }
+        return std::move(owned_tensor);
+    }
+};
+
+template <typename T>
+struct BuildArgument<VectorBuildInput<T>> {
+    using type = VectorBuildInput<T>&&;
 };
 
 // Input for a disk vector builder. T tags the physical vector type. The raw
 // file contains its header and, when raw_file_complete is true, its payload.
-// Otherwise tensor supplies the payload; file-only engines materialize it on demand.
+// Otherwise dataset supplies the payload; file-only engines materialize it on demand.
 // The caller keeps the local generation alive and does not modify it throughout
 // Build.
 // Neither the builder nor its returned Artifact may retain these input paths or
@@ -107,7 +127,9 @@ struct PreparedVectorBuildFiles {
     milvus::OpContext* op_context{nullptr};
     // A resident tensor replaces only the raw-file payload. Sidecar files and
     // the raw header keep the same row, dimension and optional-field contract.
-    const void* tensor{nullptr};
+    // Build may consume an owned tensor, but never attaches its temporary
+    // validity or other borrowed metadata to this caller-owned DataSet.
+    knowhere::DataSetPtr dataset;
     bool raw_file_complete{true};
 };
 
