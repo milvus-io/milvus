@@ -687,11 +687,11 @@ func TestRewrite_Direct_ValueExprTrue_InAND(t *testing.T) {
 	result := rewriter.RewriteExprWithConfig(input, false)
 	binary := result.GetBinaryExpr()
 	require.NotNil(t, binary, "optimize=false should keep AND expression unchanged")
-	require.NotNil(t, binary.GetRight().GetValueExpr(), "optimize=false should keep ValueExpr child unchanged")
+	require.True(t, rewriter.IsAlwaysTrueExpr(binary.GetRight()), "ValueExpr(true) should normalize to AlwaysTrueExpr")
 }
 
 // Test rewriter directly with ValueExpr(bool=false) in AND.
-// With optimize=false, the binary shape and ValueExpr should be preserved.
+// With optimize=false, the binary shape is preserved while ValueExpr(bool) normalizes to AlwaysFalseExpr.
 func TestRewrite_Direct_ValueExprFalse_InAND(t *testing.T) {
 	left := &planpb.Expr{
 		Expr: &planpb.Expr_UnaryRangeExpr{
@@ -721,11 +721,11 @@ func TestRewrite_Direct_ValueExprFalse_InAND(t *testing.T) {
 	result := rewriter.RewriteExprWithConfig(input, false)
 	binary := result.GetBinaryExpr()
 	require.NotNil(t, binary, "optimize=false should keep AND expression unchanged")
-	require.NotNil(t, binary.GetRight().GetValueExpr(), "optimize=false should keep ValueExpr child unchanged")
+	require.True(t, rewriter.IsAlwaysFalseExpr(binary.GetRight()), "ValueExpr(false) should normalize to AlwaysFalseExpr")
 }
 
 // Test rewriter directly with ValueExpr(bool=true) in OR.
-// With optimize=false, the binary shape and ValueExpr should be preserved.
+// With optimize=false, the binary shape is preserved while ValueExpr(bool) normalizes to AlwaysTrueExpr.
 func TestRewrite_Direct_ValueExprTrue_InOR(t *testing.T) {
 	left := &planpb.Expr{
 		Expr: &planpb.Expr_UnaryRangeExpr{
@@ -755,11 +755,11 @@ func TestRewrite_Direct_ValueExprTrue_InOR(t *testing.T) {
 	result := rewriter.RewriteExprWithConfig(input, false)
 	binary := result.GetBinaryExpr()
 	require.NotNil(t, binary, "optimize=false should keep OR expression unchanged")
-	require.NotNil(t, binary.GetRight().GetValueExpr(), "optimize=false should keep ValueExpr child unchanged")
+	require.True(t, rewriter.IsAlwaysTrueExpr(binary.GetRight()), "ValueExpr(true) should normalize to AlwaysTrueExpr")
 }
 
 // Test rewriter directly with ValueExpr(bool=false) in OR.
-// With optimize=false, the binary shape and ValueExpr should be preserved.
+// With optimize=false, the binary shape is preserved while ValueExpr(bool) normalizes to AlwaysFalseExpr.
 func TestRewrite_Direct_ValueExprFalse_InOR(t *testing.T) {
 	left := &planpb.Expr{
 		Expr: &planpb.Expr_UnaryRangeExpr{
@@ -789,5 +789,5 @@ func TestRewrite_Direct_ValueExprFalse_InOR(t *testing.T) {
 	result := rewriter.RewriteExprWithConfig(input, false)
 	binary := result.GetBinaryExpr()
 	require.NotNil(t, binary, "optimize=false should keep OR expression unchanged")
-	require.NotNil(t, binary.GetRight().GetValueExpr(), "optimize=false should keep ValueExpr child unchanged")
+	require.True(t, rewriter.IsAlwaysFalseExpr(binary.GetRight()), "ValueExpr(false) should normalize to AlwaysFalseExpr")
 }
