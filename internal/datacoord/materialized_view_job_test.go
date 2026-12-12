@@ -2,6 +2,7 @@ package datacoord
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -245,6 +246,64 @@ func TestMaterializedViewBackfillRecovery(t *testing.T) {
 	page, err := s.catalog.List(ctx, metastore.MaterializedViewBackfillUnitType, nil, metastore.ListOptions{})
 	require.NoError(t, err)
 	require.Empty(t, page.Values)
+}
+
+func TestMaterializedViewBackfillResumePrepared(t *testing.T) {
+	ctx := t.Context()
+	s, original := prepareBackfill(t, 0)
+	// Crash after adoption and target creation, before AckAll marks the job Running.
+	original.releaseRefs()
+	s.meta.MaterializedViews.Release(22)
+	jobs, err := recoverMaterializedViewJobs(ctx, s.meta)
+	require.NoError(t, err)
+	require.NoError(t, jobs.restoreRefs(ctx, s.dataViewManager))
+	j := jobs[22]
+	s.materializedViewJobs.Insert(22, j)
+	j.start(s)
+	require.False(t, j.started)
+	require.True(t, s.MaterializedViewPending(22))
+	require.NoError(t, s.PrepareMaterializedViewBackfill(ctx, original.record.MaterializedView, nil))
+	require.NoError(t, s.StartMaterializedViewBackfill(ctx, 22))
+	wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	// Both the original Create and an immediate retry may proceed to Load.
+	for range 2 {
+		require.NoError(t, s.WaitMaterializedViewBackfill(wait, 22))
+		require.False(t, s.MaterializedViewPending(22))
+	}
+	marker, _, err := s.catalog.Get(ctx, metastore.MaterializedViewBackfillJobType, []string{"22"})
+	require.NoError(t, err)
+	require.Equal(t, datapb.MaterializedViewBackfillJob_Published, marker.(*datapb.MaterializedViewBackfillJob).State)
+}
+
+func TestMaterializedViewBackfillCancelInterruptedStage(t *testing.T) {
+	ctx := t.Context()
+	s, j := prepareBackfill(t, 1)
+	j.record.State = datapb.MaterializedViewBackfillJob_Running
+	require.NoError(t, s.saveMaterializedViewRecord(ctx, j.record))
+	require.NoError(t, j.step(ctx, s))
+	x := j.work.active[501]
+	x.CreateTaskOnWorker(7, s.cluster2, x.resource)
+	s.globalScheduler.RemoveTask(x.GetTaskID())
+	// A chunked stage can persist a binlog key before the SegmentInfo and
+	// completion record. After restart there is no in-memory worker result.
+	kv := s.catalog.(*catalogkv.Catalog).MetaKv
+	key := fmt.Sprintf("%s/22/222/%d/100", catalogkv.SegmentBinlogPathPrefix, x.unit.SegmentId)
+	data, err := proto.Marshal(backfillOutput(x, 2).Segments[0].InsertLogs[0])
+	require.NoError(t, err)
+	require.NoError(t, kv.Save(ctx, key, string(data)))
+	j.releaseRefs()
+	s.meta.MaterializedViews.Release(22)
+	jobs, err := recoverMaterializedViewJobs(ctx, s.meta)
+	require.NoError(t, err)
+	require.NoError(t, jobs.restoreRefs(ctx, s.dataViewManager))
+	s.materializedViewJobs.Insert(22, jobs[22])
+	require.True(t, s.meta.MaterializedViews.RetainsFile(x.unit.SegmentId))
+	require.NoError(t, s.CancelMaterializedViewBackfill(ctx, 22))
+	found, err := kv.Has(ctx, key)
+	require.NoError(t, err)
+	require.False(t, found)
+	require.True(t, s.MaterializedViewPending(22))
 }
 
 func TestMaterializedViewBackfillCancellation(t *testing.T) {
