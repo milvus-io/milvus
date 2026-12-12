@@ -28,6 +28,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	objectstore "github.com/milvus-io/milvus/pkg/v3/objectstorage/store"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -337,6 +338,10 @@ func (t *CopySegmentTask) copySegments() error {
 			(source.GetStorageVersion() < storage.StorageV3 || source.GetManifestPath() == "") {
 			return merr.WrapErrParameterInvalidMsg("no insert/delete binlogs for segment")
 		}
+		pluginContext, err := hookutil.GetCPluginContext(t.req.GetPluginContext(), targets[i].GetCollectionId())
+		if err != nil {
+			return err
+		}
 		plan, err := prepareSegmentCopy(ctx, t.sourceCM, t.sourceStorageConfig, source, targets[i])
 		if err != nil {
 			return err
@@ -345,11 +350,15 @@ func (t *CopySegmentTask) copySegments() error {
 		if err != nil {
 			return err
 		}
-		copied, err := copySegmentFiles(ctx, t.copyPermits, items, t.targetStore, t.sourceBucket, t.targetBucket, WrapLogFields(t))
+		copied, copiedSizes, err := copySegmentFilesWithSizes(ctx, t.copyPermits, items, t.targetStore, t.sourceBucket, t.targetBucket, WrapLogFields(t))
 		createdFiles[i] = copied // Retain confirmed writes, including cancellation races.
 		if err != nil {
 			return err
 		}
+		plan.copiedSizes = copiedSizes
+		plan.schema = t.req.GetSchema()
+		plan.pluginContext = pluginContext
+		plan.targetStorageConfig = t.req.GetStorageConfig()
 		result, err := completeSegmentCopy(ctx, source, targets[i], plan)
 		if err == nil {
 			results[i] = result
