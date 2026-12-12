@@ -44,13 +44,31 @@ func RateLimitInterceptor(limiter types.Limiter) grpc.UnaryServerInterceptor {
 // request rate limiting. GetMetaCache is resolved per request so the interceptor observes
 // the meta cache initialized by the proxy after startup instead of a construction-time snapshot.
 func RateLimitInterceptorWithMetaCache(GetMetaCache func() Cache, limiter types.Limiter) grpc.UnaryServerInterceptor {
+	return rateLimitInterceptor(GetMetaCache, limiter, false, GetRequestInfo)
+}
+
+// ExecuteDQLRateLimitInterceptor requires a quota scope for every Search
+// attempt when quota is enabled.
+func ExecuteDQLRateLimitInterceptor(getMetaCache func() Cache, limiter types.Limiter) grpc.UnaryServerInterceptor {
+	return rateLimitInterceptor(getMetaCache, limiter, true, func(ctx context.Context, cache Cache, request proto.Message) (int64, map[int64][]int64, internalpb.RateType, int, error) {
+		return GetExecuteDQLQuotaInfo(ctx, cache, request.(*milvuspb.SearchRequest))
+	})
+}
+
+func rateLimitInterceptor(
+	getMetaCache func() Cache, limiter types.Limiter, requireQuotaScope bool,
+	getQuotaInfo func(context.Context, Cache, proto.Message) (int64, map[int64][]int64, internalpb.RateType, int, error),
+) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
 		request, ok := req.(proto.Message)
 		if !ok {
 			return nil, merr.WrapErrParameterInvalidMsg("wrong req format when check limiter")
 		}
-		dbID, collectionIDToPartIDs, rt, n, err := GetRequestInfo(ctx, GetMetaCache(), request)
+		dbID, collectionIDToPartIDs, rt, n, err := getQuotaInfo(ctx, getMetaCache(), request)
 		if err != nil {
+			if requireQuotaScope && paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.GetAsBool() {
+				return GetFailedResponse(req, NormalizeExecuteDQLError(err)), nil
+			}
 			mlog.Warn(context.TODO(), "failed to get request info", mlog.Err(err))
 			return handler(ctx, req)
 		}
@@ -69,6 +87,9 @@ func RateLimitInterceptorWithMetaCache(GetMetaCache func() Cache, limiter types.
 		metrics.ProxyRateLimitReqCount.WithLabelValues(nodeID, rt.String(), metrics.TotalLabel).Inc()
 		if err != nil {
 			metrics.ProxyRateLimitReqCount.WithLabelValues(nodeID, rt.String(), metrics.FailLabel).Inc()
+			if requireQuotaScope {
+				err = NormalizeExecuteDQLError(err)
+			}
 			rsp := GetFailedResponse(req, err)
 			if rsp != nil {
 				return rsp, nil
@@ -162,6 +183,15 @@ func getCollectionAndPartitionID(ctx context.Context, metaCache Cache, r reqPart
 		return 0, nil, err
 	}
 	return db.DBID, map[int64][]int64{collectionID: {part.PartitionID}}, nil
+}
+
+// GetExecuteDQLQuotaInfo resolves the scope and quota cost of a prepared Search item.
+func GetExecuteDQLQuotaInfo(ctx context.Context, metaCache Cache, request *milvuspb.SearchRequest) (int64, map[int64][]int64, internalpb.RateType, int, error) {
+	if metaCache == nil {
+		return GetRequestInfo(ctx, metaCache, request)
+	}
+	dbID, parts, err := getCollectionAndPartitionIDs(ctx, metaCache, request)
+	return dbID, parts, internalpb.RateType_DQLSearch, int(searchRequestNq(request)), err
 }
 
 func getCollectionAndPartitionIDs(ctx context.Context, metaCache Cache, r reqPartNames) (int64, map[int64][]int64, error) {

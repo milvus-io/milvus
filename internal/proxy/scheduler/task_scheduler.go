@@ -23,6 +23,7 @@ import (
 	"math"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -97,25 +98,52 @@ func (queue *BaseTaskQueue) IsFull() bool {
 	return queue.utFull()
 }
 
-func (queue *BaseTaskQueue) addUnissuedTask(t taskmodel.Task) error {
+// Queue saturation is also reported by downstream components. Keep the local
+// admission source available to callers that decide whether to retry a task.
+var errAdmissionQueueFull = errors.New("proxy task admission queue full")
+
+// IsAdmissionQueueFull reports an error from the local Proxy task queue.
+func IsAdmissionQueueFull(err error) bool {
+	return errors.Is(err, errAdmissionQueueFull)
+}
+
+func (queue *BaseTaskQueue) admissionQueueFull() error {
+	return merr.Mark(merr.WrapErrTooManyRequests(int32(queue.GetMaxTaskNum())), errAdmissionQueueFull)
+}
+
+func (queue *BaseTaskQueue) addUnissuedTask(t taskmodel.Task) (*list.Element, error) {
 	queue.utLock.Lock()
 	defer queue.utLock.Unlock()
 
 	if queue.utFull() {
-		return merr.WrapErrTooManyRequests(int32(queue.GetMaxTaskNum()))
+		return nil, queue.admissionQueueFull()
 	}
 	if observeDQLTask(t) {
 		extension.ObserveDQLPhase(t.TraceCtx(), "queue")
 	}
-	queue.unissuedTasks.PushBack(t)
-	// utBufChan is an edge-triggered, capacity-1 notifier: a pending token
-	// means "the unissued list is non-empty, wake the scheduler". Concurrent
-	// sends coalesce; the scheduler drains the list on each wake.
+	element := queue.unissuedTasks.PushBack(t)
+	queue.notify()
+	return element, nil
+}
+
+// notify coalesces wakeups; consumers drain the list or wake the next worker.
+func (queue *BaseTaskQueue) notify() {
 	select {
 	case queue.utBufChan <- 1:
 	default:
 	}
-	return nil
+}
+
+// removeUnissuedTask removes element only if it is still waiting in this queue.
+// list.Remove is a no-op if the scheduler has already popped the element.
+func (queue *BaseTaskQueue) removeUnissuedTask(element *list.Element) {
+	if element == nil {
+		return
+	}
+
+	queue.utLock.Lock()
+	defer queue.utLock.Unlock()
+	queue.unissuedTasks.Remove(element)
 }
 
 func (queue *BaseTaskQueue) FrontUnissuedTask() taskmodel.Task {
@@ -205,9 +233,14 @@ func (queue *BaseTaskQueue) getTaskByReqID(reqID taskmodel.UniqueID) taskmodel.T
 }
 
 func (queue *BaseTaskQueue) Enqueue(t taskmodel.Task) error {
+	_, err := queue.enqueue(t)
+	return err
+}
+
+func (queue *BaseTaskQueue) enqueue(t taskmodel.Task) (*list.Element, error) {
 	err := t.OnEnqueue()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	// Fast-fail when the queue is already full, before any potentially-blocking
@@ -218,7 +251,14 @@ func (queue *BaseTaskQueue) Enqueue(t taskmodel.Task) error {
 	full := queue.utFull()
 	queue.utLock.RUnlock()
 	if full {
-		return merr.WrapErrTooManyRequests(int32(queue.GetMaxTaskNum()))
+		return nil, queue.admissionQueueFull()
+	}
+
+	// A task whose request is already canceled or timed out must not take a
+	// queue slot or a timestamp: return its ctx error now, the same way the
+	// QueryNode scheduler rejects a canceled task before enqueue.
+	if err := t.TraceCtx().Err(); err != nil {
+		return nil, err
 	}
 
 	var ts taskmodel.Timestamp
@@ -227,12 +267,12 @@ func (queue *BaseTaskQueue) Enqueue(t taskmodel.Task) error {
 		ts = tsoutil.ComposeTS(time.Now().UnixMilli(), 0)
 		id, err = t.GetMetaCache().AllocID(t.TraceCtx())
 		if err != nil {
-			return err
+			return nil, err
 		}
 	} else {
 		ts, err = queue.tsoAllocatorIns.AllocOne(t.TraceCtx())
 		if err != nil {
-			return err
+			return nil, err
 		}
 		// we always use same msg id and ts for now.
 		id = taskmodel.UniqueID(ts)
@@ -436,12 +476,40 @@ type DqTaskQueue struct {
 	metricsMu sync.Mutex
 }
 
+type dqlAdmissionKey struct{}
+
+// WithDQLAdmissionTracking tracks main-queue saturation for a single Search attempt.
+func WithDQLAdmissionTracking(ctx context.Context) (context.Context, *atomic.Bool) {
+	rejected := new(atomic.Bool)
+	return context.WithValue(ctx, dqlAdmissionKey{}, rejected), rejected
+}
+
+func isDQLAdmissionTask(t taskmodel.Task) bool {
+	msgType := t.Type()
+	return !t.IsSubTask() && (msgType == commonpb.MsgType_Search || msgType == commonpb.MsgType_Retrieve)
+}
+
 func (queue *DqTaskQueue) Enqueue(t taskmodel.Task) error {
 	lane := queue.BaseTaskQueue
 	if t.IsSubTask() {
 		lane = queue.subTasks
 	}
-	return lane.Enqueue(t)
+	element, err := lane.enqueue(t)
+	if err != nil {
+		if lane == queue.BaseTaskQueue && isDQLAdmissionTask(t) && IsAdmissionQueueFull(err) {
+			if rejected, ok := t.TraceCtx().Value(dqlAdmissionKey{}).(*atomic.Bool); ok {
+				rejected.Store(true)
+			}
+		}
+		return err
+	}
+
+	if remover, ok := t.(interface{ SetOnContextDone(func()) }); ok {
+		remover.SetOnContextDone(func() {
+			lane.removeUnissuedTask(element)
+		})
+	}
+	return nil
 }
 
 func (queue *DqTaskQueue) getTaskByReqID(reqID taskmodel.UniqueID) taskmodel.Task {
@@ -536,9 +604,10 @@ func newDqTaskQueue(tsoAllocatorIns taskmodel.TsoAllocator) *DqTaskQueue {
 
 // TaskScheduler schedules the gRPC tasks.
 type TaskScheduler struct {
-	DdQueue *DdTaskQueue
-	DmQueue *DmTaskQueue
-	DqQueue *DqTaskQueue
+	DdQueue         *DdTaskQueue
+	DmQueue         *DmTaskQueue
+	DqQueue         *DqTaskQueue
+	ExecuteDQLQueue *ExecuteDQLQueue
 
 	// data control queue, use for such as flush operation, which control the data status
 	DcQueue *DdTaskQueue
@@ -562,6 +631,14 @@ func NewTaskScheduler(ctx context.Context,
 	s.DdQueue = newDdTaskQueue(tsoAllocatorIns)
 	s.DmQueue = newDmTaskQueue(tsoAllocatorIns)
 	s.DqQueue = newDqTaskQueue(tsoAllocatorIns)
+	executeDQLMaxTaskNum := max(int64(1), paramtable.Get().ProxyCfg.ExecuteDQLMaxTaskNum.GetAsInt64())
+	s.ExecuteDQLQueue = &ExecuteDQLQueue{
+		BaseTaskQueue: newBaseTaskQueue(tsoAllocatorIns),
+		ctx:           ctx1,
+		workers:       int(executeDQLMaxTaskNum),
+		maxTaskLimit:  executeDQLMaxTaskNum,
+	}
+	s.ExecuteDQLQueue.SetMaxTaskNum(executeDQLMaxTaskNum)
 
 	s.DcQueue = newDdTaskQueue(tsoAllocatorIns)
 
@@ -732,6 +809,13 @@ func (sched *TaskScheduler) Start() error {
 	sched.wg.Add(1)
 	go sched.definitionLoop()
 
+	// Fixed workers pop only when free: all waiting batches remain in the
+	// bounded queue, including while canceled execution is still unwinding.
+	sched.wg.Add(sched.ExecuteDQLQueue.workers)
+	for range sched.ExecuteDQLQueue.workers {
+		go sched.executeDQLLoop()
+	}
+
 	sched.wg.Add(1)
 	go sched.controlLoop()
 
@@ -746,6 +830,10 @@ func (sched *TaskScheduler) Start() error {
 
 	return nil
 }
+
+// Context bounds orchestration tasks by the scheduler's lifetime as well as
+// their caller's context. Close cancels it before waiting for workers.
+func (sched *TaskScheduler) Context() context.Context { return sched.ctx }
 
 func (sched *TaskScheduler) Close() {
 	sched.cancel()
@@ -859,11 +947,13 @@ func (sched *TaskScheduler) GetMetrics() []metricsinfo.TaskQueueMetrics {
 	ddlQueueMetrics := sched.getTaskQueueMetrics("ddl", sched.DdQueue.BaseTaskQueue)
 	dqlQueueMetrics := sched.getTaskQueueMetrics("dql", sched.DqQueue.BaseTaskQueue, sched.DqQueue.subTasks)
 	dcQueueMetrics := sched.getTaskQueueMetrics("dc", sched.DcQueue.BaseTaskQueue)
+	executeDQLQueueMetrics := sched.getTaskQueueMetrics("execute_dql", sched.ExecuteDQLQueue.BaseTaskQueue)
 	return []metricsinfo.TaskQueueMetrics{
 		dmlQueueMetrics,
 		ddlQueueMetrics,
 		dqlQueueMetrics,
 		dcQueueMetrics,
+		executeDQLQueueMetrics,
 	}
 }
 

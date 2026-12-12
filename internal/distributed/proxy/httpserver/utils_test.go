@@ -3606,6 +3606,23 @@ func TestVector(t *testing.T) {
 	assertError(sparseFloatVector, map[uint32]float32{0: -0.1, 1: 0.11, 2: 0.12})
 }
 
+func TestBuildQueryRespRejectsShortColumns(t *testing.T) {
+	for _, kind := range []schemapb.DataType{schemapb.DataType_Int64, schemapb.DataType_VarChar} {
+		_, err := buildQueryResp(2, nil, nil, generateIDs(kind, 1), nil, true, nil)
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+		require.Contains(t, err.Error(), "expected at least 2 primary keys, got 1")
+	}
+	field := &schemapb.FieldData{
+		Type: schemapb.DataType_Int64, FieldName: "count",
+		Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+			Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{1}}},
+		}},
+	}
+	_, err := buildQueryResp(2, nil, []*schemapb.FieldData{field}, nil, nil, true, nil)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+	require.Contains(t, err.Error(), "expected at least 2 rows, got 1")
+}
+
 func TestBuildQueryResps(t *testing.T) {
 	outputFields := []string{"XXX", "YYY"}
 	outputFieldsList := [][]string{outputFields, {"$meta"}, {"$meta", FieldBookID, FieldBookIntro, "YYY"}}
@@ -6095,23 +6112,23 @@ func TestStructArrayFieldDataValueCount(t *testing.T) {
 	require.NoError(t, err)
 	fd, err := buildStructArrayFieldData(schema, []structArrayRow{row})
 	require.NoError(t, err)
-	count, err := fieldDataValueCount(fd)
+	count, err := fieldDataValueCount(fd, 0)
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), count)
 
 	subs := fd.GetStructArrays().GetFields()
 	fd.GetStructArrays().Fields = []*schemapb.FieldData{subs[1], subs[0]}
-	count, err = fieldDataValueCount(fd)
+	count, err = fieldDataValueCount(fd, 0)
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), count)
 
 	fd.GetStructArrays().Fields = nil
-	count, err = fieldDataValueCount(fd)
+	count, err = fieldDataValueCount(fd, 0)
 	require.NoError(t, err)
 	assert.Equal(t, int64(0), count)
 
 	fd.GetStructArrays().Fields = []*schemapb.FieldData{{Type: schemapb.DataType_Bool}}
-	_, err = fieldDataValueCount(fd)
+	_, err = fieldDataValueCount(fd, 0)
 	assert.Error(t, err)
 }
 
@@ -9411,7 +9428,7 @@ func topLevelShapeErrorFields() map[string]func() []*schemapb.FieldData {
 				ValidData: []bool{true, true},
 			}}
 		},
-		"row index 2 out of range for field vec valid data length 2": func() []*schemapb.FieldData {
+		"expected at least 3 rows, got 2": func() []*schemapb.FieldData {
 			return []*schemapb.FieldData{
 				{
 					Type: schemapb.DataType_Int64, FieldName: "id",
