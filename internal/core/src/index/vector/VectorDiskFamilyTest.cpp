@@ -335,6 +335,7 @@ struct DiskBuildCase {
     std::optional<IndexCacheConfig> cache_config;
     bool check_validity_io = false;
     bool use_async_load = false;
+    std::optional<uint32_t> beamwidth;
 };
 
 template <typename T>
@@ -449,6 +450,9 @@ BuildDisk(const std::string& raw_path,
         options.params[ENABLE_MMAP_O2I_MAP] = build.mmap_id_map;
     }
     options.params[DISK_ANN_LOAD_THREAD_NUM] = 2;
+    if (build.beamwidth.has_value()) {
+        options.params[DISK_ANN_QUERY_BEAMWIDTH] = *build.beamwidth;
+    }
     options.enable_mmap = build.mmap;
     options.mmap_dir_path = staging_dir;
     auto fs = std::make_shared<ValidityCountingFileSystem>();
@@ -1533,6 +1537,86 @@ RunElementNullableDiskSearch(bool mmap_id_map) {
 TEST(VectorDiskFamilyTest, ElementNullableElementLevelKeepsElementValidity) {
     RunElementNullableDiskSearch(false);
     RunElementNullableDiskSearch(true);
+}
+
+TEST(VectorDiskFamilyTest, PrepareSearchParamsTranslatesDiskAnnIteratorParams) {
+    for (bool defer_load : {false, true}) {
+        auto files = storage::LocalDirectory::CreateOwned(
+            "/tmp", "vector_disk_iter_params_XXXXXX", "disk iterator params");
+        const auto raw_path = files->Path() + "/raw";
+        auto values = MakeRows<float>();
+        WriteRaw(raw_path, values, kRows, kDim);
+        OpenedDiskIndex<float> opened;
+        BuildDisk(raw_path,
+                  files->Path(),
+                  opened,
+                  {.defer_load = defer_load, .beamwidth = 16});
+        ASSERT_NE(opened.base, nullptr);
+        const auto* reader =
+            dynamic_cast<const IVectorReader*>(opened.base.get());
+        ASSERT_NE(reader, nullptr);
+
+        VectorSearchParams params{
+            .search_params_ = {{DISK_ANN_QUERY_LIST, 64}},
+            .metric_type_ = "L2",
+            .topk_ = 4,
+        };
+        const auto prepared = reader->PrepareSearchParams(params);
+        ASSERT_TRUE(prepared.contains(DISK_ANN_SEARCH_LIST_SIZE));
+        EXPECT_EQ(prepared.at(DISK_ANN_SEARCH_LIST_SIZE), 64);
+        ASSERT_TRUE(prepared.contains(DISK_ANN_QUERY_BEAMWIDTH));
+        EXPECT_EQ(prepared.at(DISK_ANN_QUERY_BEAMWIDTH), 16);
+
+        auto query = GenDataset(1, kDim, values.data() + 100 * kDim);
+        auto iterators = reader->Iterators(query, prepared, BitsetView{});
+        ASSERT_TRUE(iterators.has_value()) << iterators.what();
+        ASSERT_EQ(iterators.value().size(), 1);
+        auto has_next = iterators.value()[0]->HasNext();
+        ASSERT_TRUE(has_next.has_value()) << has_next.what();
+        ASSERT_TRUE(has_next.value());
+        auto next = iterators.value()[0]->Next();
+        ASSERT_TRUE(next.has_value()) << next.what();
+        EXPECT_GE(next.value().first, 0);
+        EXPECT_LT(next.value().first, kRows);
+
+        // An out-of-range search_list must reach Knowhere as search_list_size
+        // instead of being silently ignored.
+        VectorSearchParams invalid_params{
+            .search_params_ = {{DISK_ANN_QUERY_LIST, 0}},
+            .metric_type_ = "L2",
+            .topk_ = 4,
+        };
+        const auto invalid_prepared =
+            reader->PrepareSearchParams(invalid_params);
+        ASSERT_TRUE(invalid_prepared.contains(DISK_ANN_SEARCH_LIST_SIZE));
+        EXPECT_EQ(invalid_prepared.at(DISK_ANN_SEARCH_LIST_SIZE), 0);
+        auto invalid_iterators =
+            reader->Iterators(query, invalid_prepared, BitsetView{});
+        ASSERT_FALSE(invalid_iterators.has_value());
+        EXPECT_EQ(invalid_iterators.error(),
+                  knowhere::Status::out_of_range_in_json);
+
+        // When search_list is absent, beamwidth is still populated and any
+        // explicit search_list_size is preserved.
+        VectorSearchParams direct_params{
+            .search_params_ = {{DISK_ANN_SEARCH_LIST_SIZE, 48}},
+            .metric_type_ = "L2",
+            .topk_ = 4,
+        };
+        const auto direct_prepared = reader->PrepareSearchParams(direct_params);
+        EXPECT_EQ(direct_prepared.at(DISK_ANN_SEARCH_LIST_SIZE), 48);
+        EXPECT_EQ(direct_prepared.at(DISK_ANN_QUERY_BEAMWIDTH), 16);
+
+        VectorSearchParams default_params{
+            .search_params_ = {},
+            .metric_type_ = "L2",
+            .topk_ = 4,
+        };
+        const auto default_prepared =
+            reader->PrepareSearchParams(default_params);
+        EXPECT_FALSE(default_prepared.contains(DISK_ANN_SEARCH_LIST_SIZE));
+        EXPECT_EQ(default_prepared.at(DISK_ANN_QUERY_BEAMWIDTH), 16);
+    }
 }
 
 }  // namespace
