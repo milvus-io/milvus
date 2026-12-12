@@ -68,7 +68,9 @@ func (c *viewQueryClientImpl) ExplainSearch(ctx context.Context, req *milvuspb.S
 	if err != nil {
 		return nil, ToMilvusError(err)
 	}
-	p, err := frontend.CompileSearch(ctx, req, nil, frontend.SearchConfig{Meta: m, Metadata: c.deps.Metadata, Runtime: c.cfg.RuntimeConfig(), Options: RequestOptions{SkipFeatureCount: true}, NodeID: c.cfg.NodeID, Timestamp: tsoutil.ComposeTSByTime(time.Now()), ClusterID: c.cfg.ClusterID})
+	cfg := c.cfg.RuntimeConfig()
+	opts := RequestOptions{SkipFeatureCount: true, MustUsePartitionKey: cfg.MustUsePartitionKey}
+	p, err := frontend.CompileSearch(ctx, req, nil, frontend.SearchConfig{Meta: m, Metadata: c.deps.Metadata, Runtime: cfg, Options: opts, NodeID: c.cfg.NodeID, Timestamp: tsoutil.ComposeTSByTime(time.Now()), ClusterID: c.cfg.ClusterID})
 	if err != nil {
 		return nil, ToMilvusError(err)
 	}
@@ -77,6 +79,7 @@ func (c *viewQueryClientImpl) ExplainSearch(ctx context.Context, req *milvuspb.S
 
 func (c *viewQueryClientImpl) executeSearch(ctx context.Context, req *milvuspb.SearchRequest, hybrid *milvuspb.HybridSearchRequest, opts RequestOptions) (*SearchResponse, error) {
 	cfg := c.cfg.RuntimeConfig()
+	opts.MustUsePartitionKey = opts.MustUsePartitionKey || cfg.MustUsePartitionKey
 	var mask []bool
 	var pkUsage *internalpb.QueryReadUsage
 	var pkCold bool
@@ -107,8 +110,8 @@ func (c *viewQueryClientImpl) executeSearch(ctx context.Context, req *milvuspb.S
 	}
 	var frozenTS uint64
 	cold := pkCold
-	run := func(ctx context.Context, optimized, gt, count bool) (*searchAttempt, error) {
-		attempt, loaded, err := readScope(ctx, c, req.GetDbName(), req.GetCollectionName(), req.SearchParams, opts, func(ctx context.Context, m *CollectionMeta, first bool) (*searchAttempt, error) {
+	run := func(ctx context.Context, optimized, count bool, groundTruthFor int64) (*searchAttempt, error) {
+		attempt, loaded, err := readScope(ctx, c, req.GetDbName(), req.GetCollectionName(), groundTruthFor, req.SearchParams, opts, func(ctx context.Context, m *CollectionMeta, first bool) (*searchAttempt, error) {
 			ts := frozenTS
 			if ts == 0 {
 				var e error
@@ -119,7 +122,7 @@ func (c *viewQueryClientImpl) executeSearch(ctx context.Context, req *milvuspb.S
 			}
 			params := opts
 			params.SkipFeatureCount = opts.SkipFeatureCount || !count || !first
-			plan, e := frontend.CompileSearch(ctx, req, hybrid, frontend.SearchConfig{Meta: m, Metadata: c.deps.Metadata, Analyzer: c.deps.AnalyzerClient, Runtime: cfg, Options: params, Timestamp: ts, NodeID: c.cfg.NodeID, ClusterID: c.cfg.ClusterID, Optimized: optimized, GroundTruth: gt})
+			plan, e := frontend.CompileSearch(ctx, req, hybrid, frontend.SearchConfig{Meta: m, Metadata: c.deps.Metadata, Analyzer: c.deps.AnalyzerClient, Runtime: cfg, Options: params, Timestamp: ts, NodeID: c.cfg.NodeID, ClusterID: c.cfg.ClusterID, Optimized: optimized, GroundTruth: groundTruthFor != 0})
 			if e != nil {
 				return nil, e
 			}
@@ -144,12 +147,12 @@ func (c *viewQueryClientImpl) executeSearch(ctx context.Context, req *milvuspb.S
 	final := dag.Port[*SearchResponse]("RecallEvaluation")
 	graph, e := dag.Compile([]dag.Node{
 		dag.Source(approx, func(ctx context.Context) (dag.Artifact[*searchAttempt], error) {
-			a, e := run(ctx, true, false, true)
+			a, e := run(ctx, true, true, 0)
 			return dag.Artifact[*searchAttempt]{Value: a}, e
 		}),
 		dag.Map(fallback, approx, func(ctx context.Context, a *searchAttempt) (dag.Artifact[*searchAttempt], error) {
 			if cfg.EnableResultLimitCheck && a.insufficient && a.topkReduce {
-				b, e := run(ctx, false, false, false)
+				b, e := run(ctx, false, false, 0)
 				if e != nil {
 					return dag.Artifact[*searchAttempt]{}, e
 				}
@@ -165,7 +168,7 @@ func (c *viewQueryClientImpl) executeSearch(ctx context.Context, req *milvuspb.S
 		dag.Map(final, fallback, func(ctx context.Context, a *searchAttempt) (dag.Artifact[*SearchResponse], error) {
 			r := a.response
 			if a.recall && hybrid == nil {
-				gt, e := run(ctx, false, true, false)
+				gt, e := run(ctx, false, false, r.Meta.CollectionID)
 				if e != nil {
 					return dag.Artifact[*SearchResponse]{}, e
 				}
@@ -213,7 +216,7 @@ type pkInput struct {
 }
 
 func (c *viewQueryClientImpl) readSearchInput(ctx context.Context, req *milvuspb.SearchRequest, opts RequestOptions, cfg RuntimeConfig) (pkInput, bool, error) {
-	return readScope(ctx, c, req.GetDbName(), req.GetCollectionName(), req.SearchParams, opts, func(ctx context.Context, m *CollectionMeta, _ bool) (pkInput, error) {
+	return readScope(ctx, c, req.GetDbName(), req.GetCollectionName(), 0, req.SearchParams, opts, func(ctx context.Context, m *CollectionMeta, _ bool) (pkInput, error) {
 		input, err := frontend.PlanSearchByPK(req, m)
 		if err != nil {
 			return pkInput{}, err
@@ -282,11 +285,14 @@ func applySearchUsage(r *SearchResponse, opts RequestOptions, billable *internal
 }
 
 func (c *viewQueryClientImpl) runSearch(ctx context.Context, req *milvuspb.SearchRequest, p *frontend.SearchPlan, m *CollectionMeta, opts RequestOptions, billable *internalpb.QueryReadUsage) (*searchAttempt, error) {
+	var reduceStart time.Time
 	out, err := frontend.RunSearch(ctx, p, func(ctx context.Context, request *internalpb.SearchRequest) (dag.Artifact[*frontend.SearchScan[searchSnapshot]], error) {
 		scan, err := c.scanSearch(ctx, p, request)
 		if err == nil && scan.Delta.ReadUsage != nil {
 			err = querymeter.AddReadUsage(billable, scan.Delta.ReadUsage)
 		}
+		// Streaming pre-reduction is part of the scan, before result processing.
+		reduceStart = time.Now()
 		return scan, err
 	}, func(ctx context.Context, s searchSnapshot, ids *schemapb.IDs, fields []string) (dag.Artifact[[]*schemapb.FieldData], error) {
 		var empty dag.Artifact[[]*schemapb.FieldData]
@@ -312,6 +318,7 @@ func (c *viewQueryClientImpl) runSearch(ctx context.Context, req *milvuspb.Searc
 	if err != nil {
 		return nil, err
 	}
+	c.observeReduceLatency(metrics.SearchLabel, reduceStart)
 	delta := out.Delta
 	p.RecordExecution(out.Snapshot.features, delta.ScannedRemoteBytes)
 	r := &SearchResponse{Results: out.Result, Meta: ExecutionMeta{CollectionID: m.CollectionID, DBName: m.DBName, ReadSchema: m.Schema.CollectionSchema, BarrierMVCC: p.GetMvccTimestamp(), PartitionIDs: p.GetPartitionIDs(), VChannels: m.VChannels, ActualConsistencyLevel: p.ConsistencyLevel, GuaranteeTimestamp: p.GuaranteeTimestamp, SessionTs: out.Result.GetSessionTs(), Plans: out.Snapshot.plans, ChannelSnapshots: delta.ChannelSnapshots, NumQueries: p.Nq, ReadUsage: delta.ReadUsage, RelatedDataSize: delta.RelatedDataSize, AllCount: out.Result.GetResults().GetAllSearchCount(), StorageCost: segcore.StorageCost{ScannedRemoteBytes: delta.ScannedRemoteBytes, ScannedTotalBytes: delta.ScannedTotalBytes}}}

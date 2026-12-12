@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -1827,10 +1828,11 @@ func TestSearchPlan_FunctionChainRerankMeta(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name                  string
-		boost, order, iterate bool
+		name                             string
+		boost, order, iterate, highlight bool
 	}{
 		{name: "empty_function_score"},
+		{name: "empty_function_score_highlight", highlight: true},
 		{name: "empty_function_score_order_by", order: true},
 		{name: "empty_function_score_iterator_v1", iterate: true},
 		{name: "boost_order_by", boost: true, order: true},
@@ -1839,6 +1841,7 @@ func TestSearchPlan_FunctionChainRerankMeta(t *testing.T) {
 		t.Run(tc.name+"_batch_stream_parity", func(t *testing.T) {
 			request := newRequest()
 			request.Nq = 1
+			request.SearchParams = append(request.SearchParams, &commonpb.KeyValuePair{Key: PipelineTraceKey, Value: "true"})
 			request.FunctionScore = &schemapb.FunctionScore{}
 			if tc.boost {
 				request.FunctionScore.Functions = []*schemapb.FunctionSchema{{
@@ -1868,6 +1871,13 @@ func TestSearchPlan_FunctionChainRerankMeta(t *testing.T) {
 				require.Nil(t, task.rerankMeta)
 			}
 			require.Equal(t, batch.SerializedExprPlan, streamed.SerializedExprPlan)
+			if tc.highlight {
+				batch.highlighter, streamed.highlighter = &mockHighlighter{}, &mockHighlighter{}
+				defer mockey.Mock((*mockHighlighter).Apply).To(func(_ context.Context, _ *SearchPlan, r *milvuspb.SearchResults) (*milvuspb.SearchResults, error) {
+					r.Results.HighlightResults = []*commonpb.HighlightResult{{FieldName: "ts"}}
+					return r, nil
+				}).Build().UnPatch()
+			}
 
 			// Exercise both transport modes with identical worker candidates.
 			out := map[*SearchPlan]*milvuspb.SearchResults{}
@@ -1882,6 +1892,7 @@ func TestSearchPlan_FunctionChainRerankMeta(t *testing.T) {
 					input.ResultData.TopK = task.GetTopk()
 				}
 				scan := &SearchScan[int]{Rows: inputs}
+				var original *milvuspb.SearchResults
 				if enable {
 					children := make([]searchreducestream.ReduceStream, 0, len(inputs))
 					for _, input := range inputs {
@@ -1895,6 +1906,7 @@ func TestSearchPlan_FunctionChainRerankMeta(t *testing.T) {
 					scan.Candidates, err, closeErr = task.ConsumeSearchStreams(task.SearchRequest, stream, nil, func(*internalpb.SearchResults) {})
 					require.NoError(t, err)
 					require.NoError(t, closeErr)
+					original = proto.CloneOf(scan.Candidates.Results[0])
 				}
 				r, err := RunSearch(ctx, task, func(context.Context, *internalpb.SearchRequest) (dag.Artifact[*SearchScan[int]], error) {
 					return dag.Artifact[*SearchScan[int]]{Value: scan}, nil
@@ -1902,11 +1914,18 @@ func TestSearchPlan_FunctionChainRerankMeta(t *testing.T) {
 					return dag.Artifact[[]*schemapb.FieldData]{Value: []*schemapb.FieldData{makeTestInt64Field(100, "pk", []int64{1, 2, 3}), makeTestInt64Field(101, "ts", []int64{30, 10, 20})}}, nil
 				})
 				require.NoError(t, err)
+				if enable {
+					require.True(t, proto.Equal(original, scan.Candidates.Results[0]))
+					require.NotSame(t, scan.Candidates.Results[0].Results, r.Result.Results)
+				}
 				out[task] = r.Result
 			}
 			require.True(t, proto.Equal(out[batch].GetResults(), out[streamed].GetResults()),
 				"Batch=%s, ReduceStream=%s", out[batch].GetResults(), out[streamed].GetResults())
 			require.Equal(t, out[batch].GetSessionTs(), out[streamed].GetSessionTs())
+			if tc.highlight {
+				require.Len(t, out[streamed].Results.HighlightResults, 1)
+			}
 			if tc.order {
 				require.Equal(t, []int64{3, 1}, out[streamed].GetResults().GetIds().GetIntId().GetData())
 			}

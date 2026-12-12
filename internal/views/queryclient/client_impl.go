@@ -89,6 +89,7 @@ func CurrentRuntimeConfig() RuntimeConfig {
 		ReduceStreamChunkBytes: p.ProxyCfg.ReduceStreamChunkBytes.GetAsInt(),
 		EnableResultLimitCheck: p.AutoIndexConfig.EnableResultLimitCheck.GetAsBool(),
 		PartitionNameRegexp:    p.ProxyCfg.PartitionNameRegexp.GetAsBool(),
+		MustUsePartitionKey:    p.ProxyCfg.MustUsePartitionKey.GetAsBool(),
 		UseLoonFFI:             p.CommonCfg.UseLoonFFI.GetAsBool(),
 		TopKLimit:              p.QuotaConfig.TopKLimit.GetAsInt64(),
 		LargeTopKLimit:         p.QuotaConfig.LargeTopKLimit.GetAsInt64(),

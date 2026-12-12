@@ -4,7 +4,9 @@
 
 `internal/views/queryclient.ViewQueryClient` exposes Search, HybridSearch, Query, ExplainSearch and Statistics. Search and Query accept the Milvus requests and return public result messages plus `ExecutionMeta`. Standalone callers supply etcd, MixCoord and WAL handles to `NewStandaloneClient`. The client uses MixCoord for metadata, timestamps and readiness, and WAL for the published read schema, analyzers and QueryView planning. It owns the QueryNode session client, replica subscriptions, the default metadata cache and any query-hook watcher it creates. Call `Close` before closing the shared cluster handles. `NewViewQueryClient` accepts injected services for hosts with their own transport or metadata lifecycle.
 
-Proxy supplies adapters for its MetaCache, timestamp allocator, readiness policy and request observers. Its public reads take one concurrent slot capped by `ProxyCfg.MaxTaskNum` for the lifetime of the RPC. Admission at capacity returns immediately. ExecuteDQL can retry that local rejection independently of errors from a downstream service. Request cancellation follows the original context through readiness, retries and shard execution.
+Proxy supplies adapters for its MetaCache, timestamp allocator, readiness policy and request observers. All collections on a Proxy share its `ProxyCfg.MaxTaskNum` public read slots. Each admitted RPC holds one slot throughout AutoLoad waits, retries and nested reads. The handler releases the slot when it returns on success, error or cancellation. Cold reads can occupy every slot, so the same Proxy immediately rejects new reads even for other collections that are already loaded.
+
+ExecuteDQL can retry that local rejection independently of errors from a downstream service. Request cancellation follows the original context through readiness, retries and shard execution.
 
 ## Planning a public request
 
@@ -153,8 +155,8 @@ protocol errors and remote protocol errors use the same mapping:
   InvalidArgument is not assumed to be invalid user input.
 
 Expression deletes, partial upserts and full AutoID upserts use
-`QueryRunner.RetryRead` for their read stage. A primary-key delete or a plain
-upsert can proceed without loading the collection.
+`ViewQueryClient.Query` with `taskmodel.RunDMLReadRetry` for their read stage.
+A primary-key delete or a plain upsert can proceed without loading the collection.
 
 The read finishes before the first write. On retry, Delete fetches the schema
 for the original collection ID, rebuilds its plan and reads at a new BarrierMVCC.

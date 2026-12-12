@@ -142,7 +142,8 @@ func RunSearch[S any](ctx context.Context, p *SearchPlan, scan func(context.Cont
 			}
 			return op.run(ctx, c.Results, c.Scores)
 		}
-		return proto.CloneOf(c.Results[0]), nil
+		// Identity rank borrows the result. Mutating stages clone their input.
+		return c.Results[0], nil
 	}))
 	if needFields || p.rerankMeta != nil {
 		filled := dag.Port[*milvuspb.SearchResults]("Organize")

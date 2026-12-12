@@ -286,7 +286,7 @@ func (t *SearchPlan) prepare(ctx context.Context) (retErr error) {
 
 	if !t.partitionKeyMode && len(t.request.GetPartitionNames()) > 0 {
 		// translate partition name to partition ids. Use regex-pattern to match partition name.
-		t.PartitionIDs, err = GetPartitionIDs(ctx, t.metadata, t.request.GetDbName(), collectionName, t.request.GetPartitionNames(), t.Runtime.PartitionNameRegexp)
+		t.PartitionIDs, err = GetPartitionIDs(ctx, t.metadata, t.request.GetDbName(), t.partitionCollectionName(), t.request.GetPartitionNames(), t.Runtime.PartitionNameRegexp)
 		if err != nil {
 			log.Warn(ctx, "failed to get partition ids", mlog.Err(err))
 			return err
@@ -1344,6 +1344,15 @@ func (t *SearchPlan) tryGeneratePlan(
 	return plan, searchInfo.planInfo, searchInfo.offset, searchInfo.isIterator, searchInfo.orderByFields, searchType, nil
 }
 
+func (t *SearchPlan) partitionCollectionName() string {
+	if t.GetIsRecallEvaluation() {
+		// A ground truth scan must resolve partitions on the verified collection
+		// even if the caller's alias changes after binding.
+		return t.resolvedCollectionName
+	}
+	return t.collectionName
+}
+
 func (t *SearchPlan) tryParsePartitionIDsFromPlan(plan *planpb.PlanNode) ([]int64, error) {
 	expr, err := exprutil.ParseExprFromPlan(plan)
 	if err != nil {
@@ -1351,7 +1360,8 @@ func (t *SearchPlan) tryParsePartitionIDsFromPlan(plan *planpb.PlanNode) ([]int6
 		return nil, err
 	}
 	partitionKeys := exprutil.ParseKeys(expr, exprutil.PartitionKey)
-	hashedPartitionNames, err := AssignPartitionKeys(t.ctx, t.metadata, t.request.GetDbName(), t.collectionName, t.schema.CollectionSchema, partitionKeys)
+	collectionName := t.partitionCollectionName()
+	hashedPartitionNames, err := AssignPartitionKeys(t.ctx, t.metadata, t.request.GetDbName(), collectionName, t.schema.CollectionSchema, partitionKeys)
 	if err != nil {
 		mlog.Warn(t.ctx, "failed to assign partition keys", mlog.Err(err))
 		return nil, err
@@ -1359,7 +1369,7 @@ func (t *SearchPlan) tryParsePartitionIDsFromPlan(plan *planpb.PlanNode) ([]int6
 
 	if len(hashedPartitionNames) > 0 {
 		// translate partition name to partition ids. Use regex-pattern to match partition name.
-		PartitionIDs, err2 := GetPartitionIDs(t.ctx, t.metadata, t.request.GetDbName(), t.collectionName, hashedPartitionNames, t.Runtime.PartitionNameRegexp)
+		PartitionIDs, err2 := GetPartitionIDs(t.ctx, t.metadata, t.request.GetDbName(), collectionName, hashedPartitionNames, t.Runtime.PartitionNameRegexp)
 		if err2 != nil {
 			mlog.Warn(t.ctx, "failed to get partition ids", mlog.Err(err2))
 			return nil, err2

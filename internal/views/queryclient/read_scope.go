@@ -25,7 +25,8 @@ func (c *viewQueryClientImpl) observer(opts RequestOptions) QueryObserver {
 
 // readScope binds metadata, readiness and observation to one logical operation.
 // A refresh discards the whole operation, including any retained requery.
-func readScope[T any](ctx context.Context, c *viewQueryClientImpl, db, name string, params []*commonpb.KeyValuePair, opts RequestOptions, run func(context.Context, *CollectionMeta, bool) (T, error)) (T, bool, error) {
+// If expectedID is set, recheck the caller's name on every bind before loading or reading.
+func readScope[T any](ctx context.Context, c *viewQueryClientImpl, db, name string, expectedID int64, params []*commonpb.KeyValuePair, opts RequestOptions, run func(context.Context, *CollectionMeta, bool) (T, error)) (T, bool, error) {
 	var zero T
 	if err := frontend.ValidateCollectionName(name); err != nil {
 		return zero, false, err
@@ -44,9 +45,15 @@ func readScope[T any](ctx context.Context, c *viewQueryClientImpl, db, name stri
 		if bound != nil {
 			return nil
 		}
-		var err error
-		bound, err = c.deps.Metadata.GetCollectionMeta(ctx, db, name, 0)
-		return err
+		meta, err := c.deps.Metadata.GetCollectionMeta(ctx, db, name, 0)
+		if err != nil {
+			return err
+		}
+		if expectedID != 0 && meta.CollectionID != expectedID {
+			return merr.WrapErrCollectionNotFound(expectedID)
+		}
+		bound = meta
+		return nil
 	}
 	policy := dag.RetryScope{
 		Iterator: iterator, MaxViewRefreshes: c.cfg.MaxViewRefreshes, WrapReadRetry: opts.WrapReadRetry, WrapRetry: opts.WrapRetry,

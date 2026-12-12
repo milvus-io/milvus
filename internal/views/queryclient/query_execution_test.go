@@ -3,11 +3,14 @@ package queryclient
 import (
 	"context"
 	"io"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/bytedance/mockey"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -20,6 +23,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frontend"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -90,10 +94,19 @@ func queryFixture(t *testing.T, stream bool) (*viewQueryClientImpl, *staticQuery
 	return any(c).(*viewQueryClientImpl), m, clock, plans, service
 }
 
+func reduceSampleCount(t *testing.T, c *viewQueryClientImpl, label string) uint64 {
+	t.Helper()
+	m := &dto.Metric{}
+	h := metrics.ProxyReduceResultLatency.WithLabelValues(strconv.FormatInt(c.cfg.NodeID, 10), label)
+	require.NoError(t, h.(prometheus.Metric).Write(m))
+	return m.GetHistogram().GetSampleCount()
+}
+
 func TestStandaloneQueryAttempts(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		t.Run(map[bool]string{false: "batch", true: "stream"}[stream], func(t *testing.T) {
 			c, m, clock, _, _ := queryFixture(t, stream)
+			before := reduceSampleCount(t, c, metrics.QueryLabel)
 			request := &QueryRequest{Req: &milvuspb.QueryRequest{DbName: "library", CollectionName: "books", OutputFields: []string{"pk"}, QueryParams: []*commonpb.KeyValuePair{{Key: "limit", Value: "1"}, {Key: "offset", Value: "1"}, {Key: "iterator", Value: "true"}}}, IDs: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2}}}}, ValidateReadSchema: func(s *schemautil.SchemaInfo) error { require.Same(t, m.meta.Schema, s); return nil }}
 			orig := proto.CloneOf(request.Req)
 			res, err := c.Query(t.Context(), request)
@@ -119,6 +132,7 @@ func TestStandaloneQueryAttempts(t *testing.T) {
 			request.ValidateReadSchema = func(*schemautil.SchemaInfo) error { return merr.ErrCollectionSchemaMismatch }
 			_, err = c.Query(t.Context(), request)
 			require.ErrorIs(t, err, merr.ErrCollectionSchemaMismatch)
+			require.Equal(t, before+1, reduceSampleCount(t, c, metrics.QueryLabel))
 		})
 	}
 }
@@ -130,8 +144,11 @@ func TestStandaloneQueryRetained(t *testing.T) {
 	require.NoError(t, err)
 	p := planparserv2.CreateRequeryPlan(m.meta.Schema.PkField, &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2}}}})
 	before := proto.CloneOf(p)
+	q.Options.QueryLabel = metrics.ReQueryLabel
+	samples := reduceSampleCount(t, c, metrics.ReQueryLabel)
 	retained, err := c.queryRetained(t.Context(), q, m.meta, out.Meta.Plans, p, clock.ts, []int64{77})
 	require.NoError(t, err)
+	require.Equal(t, samples+1, reduceSampleCount(t, c, metrics.ReQueryLabel))
 	require.True(t, proto.Equal(before, p))
 	require.Equal(t, out.Meta.ChannelSnapshots, retained.Meta.ChannelSnapshots)
 	_, err = c.queryRetained(t.Context(), q, m.meta, nil, p, clock.ts, nil)
@@ -157,6 +174,9 @@ func TestStandaloneQueryReadUsage(t *testing.T) {
 
 func TestStandaloneQueryRejectsIncompleteDelete(t *testing.T) {
 	c, m, _, _, s := queryFixture(t, true)
+	cfg := c.cfg.RuntimeConfig()
+	cfg.MustUsePartitionKey = true // Search policy must not constrain internal DML reads.
+	c.cfg.RuntimeConfig = func() RuntimeConfig { return cfg }
 	m.meta.VChannels = m.meta.VChannels[:1]
 	var incomplete bool
 	s.queryOnView = func(ctx context.Context, _ qviews.WorkNode, _ *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
@@ -167,7 +187,8 @@ func TestStandaloneQueryRejectsIncompleteDelete(t *testing.T) {
 		}
 		return &viewpb.QueryOnViewResponse{LegacyResults: r}, nil
 	}
-	req := &QueryRequest{Req: &milvuspb.QueryRequest{CollectionName: "books", Expr: "pk > 0", OutputFields: []string{"pk"}}, Options: RequestOptions{QueryLabel: "delete"}, RequireComplete: true, BarrierMVCC: 100}
+	req := &QueryRequest{Req: &milvuspb.QueryRequest{CollectionName: "books", Expr: "pk > 0", OutputFields: []string{"pk"}}, Options: RequestOptions{QueryLabel: metrics.DeleteQueryLabel}, RequireComplete: true, BarrierMVCC: 100}
+	before := reduceSampleCount(t, c, req.Options.QueryLabel)
 	out, err := c.Query(t.Context(), req)
 	require.NoError(t, err)
 	require.Equal(t, []int64{5, 8}, out.Results.FieldsData[0].GetScalars().GetLongData().Data)
@@ -175,6 +196,7 @@ func TestStandaloneQueryRejectsIncompleteDelete(t *testing.T) {
 	out, err = c.Query(t.Context(), req)
 	require.Nil(t, out)
 	require.ErrorIs(t, err, merr.ErrServiceInternal)
+	require.Equal(t, before+1, reduceSampleCount(t, c, req.Options.QueryLabel))
 	req.Req.Expr = ""
 	_, err = c.Query(t.Context(), req)
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
@@ -215,7 +237,7 @@ func TestReadScopeColdRefreshAndCancel(t *testing.T) {
 	count := 0
 	wrapped := 0
 	opts := RequestOptions{WrapRetry: func(ctx context.Context, run func(context.Context) error) error { wrapped++; return run(ctx) }}
-	actual, cold, err := readScope(t.Context(), c, "library", "books", nil, opts, func(ctx context.Context, meta *CollectionMeta, first bool) (int, error) {
+	actual, cold, err := readScope(t.Context(), c, "library", "books", 0, nil, opts, func(ctx context.Context, meta *CollectionMeta, first bool) (int, error) {
 		count++
 		if first {
 			return 0, merr.ErrQueryViewNotReady
@@ -232,7 +254,7 @@ func TestReadScopeColdRefreshAndCancel(t *testing.T) {
 	require.Equal(t, obs.began, obs.ended)
 	ctx, cancel := context.WithCancelCause(t.Context())
 	cancel(io.ErrClosedPipe)
-	_, _, err = readScope(ctx, c, "library", "books", nil, opts, func(context.Context, *CollectionMeta, bool) (int, error) { panic("unreachable") })
+	_, _, err = readScope(ctx, c, "library", "books", 0, nil, opts, func(context.Context, *CollectionMeta, bool) (int, error) { panic("unreachable") })
 	require.ErrorIs(t, err, io.ErrClosedPipe)
 }
 

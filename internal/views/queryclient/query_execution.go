@@ -2,6 +2,8 @@ package queryclient
 
 import (
 	"context"
+	"strconv"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -36,7 +38,7 @@ func (c *viewQueryClientImpl) Query(ctx context.Context, req *QueryRequest) (*Qu
 	}
 	cfg := c.cfg.RuntimeConfig()
 	var iteratorTimestamp uint64
-	resp, cold, err := readScope(ctx, c, req.Req.GetDbName(), req.Req.GetCollectionName(), req.Req.GetQueryParams(), req.Options, func(ctx context.Context, m *CollectionMeta, first bool) (*QueryResponse, error) {
+	resp, cold, err := readScope(ctx, c, req.Req.GetDbName(), req.Req.GetCollectionName(), 0, req.Req.GetQueryParams(), req.Options, func(ctx context.Context, m *CollectionMeta, first bool) (*QueryResponse, error) {
 		attempt := *req
 		if !first && attempt.BarrierMVCCOnRetry != nil {
 			var err error
@@ -86,7 +88,12 @@ func (c *viewQueryClientImpl) queryRetained(ctx context.Context, req *QueryReque
 	return c.runQuery(ctx, req, m, plan, plans, cfg)
 }
 
+func (c *viewQueryClientImpl) observeReduceLatency(label string, started time.Time) {
+	metrics.ProxyReduceResultLatency.WithLabelValues(strconv.FormatInt(c.cfg.NodeID, 10), label).Observe(float64(time.Since(started).Microseconds()) / 1000.0)
+}
+
 func (c *viewQueryClientImpl) runQuery(ctx context.Context, req *QueryRequest, m *CollectionMeta, plan *frontend.QueryPlan, retained []ShardPlan, cfg RuntimeConfig) (*QueryResponse, error) {
+	var reduceStart time.Time
 	scan := dag.Port[queryScan]("QueryScan")
 	reduced := dag.Port[*milvuspb.QueryResults]("QueryReduce")
 	final := dag.Port[*milvuspb.QueryResults]("Finalize")
@@ -95,6 +102,7 @@ func (c *viewQueryClientImpl) runQuery(ctx context.Context, req *QueryRequest, m
 			return c.scanQuery(ctx, plan, m.Schema.CollectionSchema, retained, cfg, req.RequireComplete)
 		}),
 		dag.Map(reduced, scan, func(ctx context.Context, s queryScan) (dag.Artifact[*milvuspb.QueryResults], error) {
+			reduceStart = time.Now()
 			var output dag.Artifact[*milvuspb.QueryResults]
 			var err error
 			if req.RequireComplete {
@@ -126,6 +134,7 @@ func (c *viewQueryClientImpl) runQuery(ctx context.Context, req *QueryRequest, m
 	if err != nil {
 		return nil, err
 	}
+	c.observeReduceLatency(plan.GetQueryLabel(), reduceStart)
 	delta := outcome.Delta
 	meta := ExecutionMeta{
 		BarrierMVCC:            plan.GetMvccTimestamp(),
