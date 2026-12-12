@@ -2,8 +2,10 @@ package sqscheduler
 
 import (
 	"container/list"
+	"math"
 	"time"
 
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -50,8 +52,6 @@ type pendingQueue interface {
 	batch(*stageTask, int, func(*stageRequest)) ([]*stageTask, int, int64)
 	len() int
 }
-
-const startedBurst = 4
 
 type resourceQueue struct {
 	waiting, started typeutil.IndexedHeap[*handleLane]
@@ -119,6 +119,7 @@ func (q *handlePendingQueue) push(r *stageRequest) {
 }
 
 func (q *handlePendingQueue) peek(gpuAvailable bool) *stageTask {
+	startedBurst := paramtable.Get().QueryViewCfg.SchedulerStartedBurst.GetAsInt()
 	var waiting, started *handleLane
 	waitingDue := false
 	for i := 0; i <= resourceClass(gpuAvailable); i++ {
@@ -152,8 +153,8 @@ func (q *handlePendingQueue) peek(gpuAvailable bool) *stageTask {
 	return r.entries[r.first]
 }
 
-// Account once per physical reservation. CPU dispatch while the GPU is full
-// can accumulate GPU waiting credit, but cannot spend it.
+// Count physical reservations independently of the current burst threshold.
+// CPU dispatch while the GPU is full earns GPU waiting credit without spending it.
 func (q *handlePendingQueue) charge(head *stageTask) {
 	q.turn++
 	primary := head.request.owner
@@ -163,8 +164,8 @@ func (q *handlePendingQueue) charge(head *stageTask) {
 			res.bypasses = 0
 		} else if !primary.started && i == resourceClass(head.request.gpu) {
 			res.bypasses = 0
-		} else {
-			res.bypasses = min(startedBurst, res.bypasses+1)
+		} else if res.bypasses < math.MaxInt {
+			res.bypasses++
 		}
 	}
 }

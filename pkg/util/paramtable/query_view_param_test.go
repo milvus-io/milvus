@@ -17,6 +17,9 @@
 package paramtable
 
 import (
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -30,6 +33,8 @@ func TestQueryViewConfiguration(t *testing.T) {
 	params := &ComponentParam{}
 	params.Init(bt)
 	p := &params.QueryViewCfg
+	require.Equal(t, 4, p.SchedulerStartedBurst.GetAsInt())
+	require.Zero(t, p.SchedulerMaxExecutionSlots.GetAsInt())
 	require.Equal(t, HandoffPolicyLinear, p.GetHandoffPolicy())
 	require.Equal(t, 30*time.Second, p.LinearHandoffDuration.GetAsDurationByParse())
 	require.Equal(t, .1, p.LinearHandoffInitialRatio.GetAsFloat())
@@ -41,6 +46,8 @@ func TestQueryViewConfiguration(t *testing.T) {
 	require.Equal(t, int64(64*1024), p.LogicalSizeBytesPerUnit.GetAsSize())
 	require.Equal(t, int64(100000), p.BalancerTargetLogicalSizePerNode.GetAsInt64())
 	defaults := map[string]string{
+		"scheduler.startedBurst":                           "4",
+		"scheduler.maxExecutionSlots":                      "0",
 		"handoffPolicy.type":                               "linear",
 		"handoffPolicy.linear.duration":                    "30s",
 		"handoffPolicy.linear.initialRatio":                "0.1",
@@ -77,6 +84,38 @@ func TestQueryViewConfiguration(t *testing.T) {
 	require.NoError(t, params.Save(p.BalancerReconcileInterval.Key, "250ms"))
 	require.Equal(t, 250*time.Millisecond, p.BalancerReconcileInterval.GetAsDurationByParse())
 	require.Equal(t, "250ms", params.GetComponentConfigurations("querycoord", "queryviewbalancerreconcileinterval")["queryviewbalancerreconcileinterval"])
+}
+
+func TestQueryViewSchedulerFileRefresh(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("MILVUSCONF", dir)
+	path := filepath.Join(dir, "milvus.yaml")
+	write := func(burst, slots string) {
+		body := "queryView:\n  scheduler:\n    startedBurst: " + burst + "\n    maxExecutionSlots: " + slots + "\n"
+		require.NoError(t, os.WriteFile(path+".tmp", []byte(body), 0o600))
+		require.NoError(t, os.Rename(path+".tmp", path))
+	}
+	write("2", "3")
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files([]string{"milvus.yaml"}), Interval(10*time.Millisecond))
+	t.Cleanup(base.mgr.Close)
+	var cfg queryViewConfig
+	cfg.init(base)
+	for _, name := range []string{"SchedulerStartedBurst", "SchedulerMaxExecutionSlots"} {
+		field, ok := reflect.TypeOf(&cfg).Elem().FieldByName(name)
+		require.True(t, ok)
+		require.Equal(t, "true", field.Tag.Get("refreshable"))
+	}
+	require.True(t, cfg.SchedulerStartedBurst.Export && cfg.SchedulerMaxExecutionSlots.Export)
+	require.Equal(t, 2, cfg.SchedulerStartedBurst.GetAsInt())
+	require.Equal(t, 3, cfg.SchedulerMaxExecutionSlots.GetAsInt())
+	write("invalid", "invalid")
+	require.Eventually(t, func() bool {
+		return cfg.SchedulerStartedBurst.GetAsInt() == 4 && cfg.SchedulerMaxExecutionSlots.GetAsInt() == 0
+	}, 5*time.Second, 10*time.Millisecond)
+	for _, v := range []string{"0", "-1"} {
+		require.NoError(t, base.Save(cfg.SchedulerStartedBurst.Key, v))
+		require.Equal(t, 4, cfg.SchedulerStartedBurst.GetAsInt())
+	}
 }
 
 func TestQueryViewHandoffPolicy(t *testing.T) {

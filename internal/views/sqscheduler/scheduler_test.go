@@ -86,6 +86,48 @@ func TestSQSchedulerExecutionCapacity(t *testing.T) {
 	}
 }
 
+func TestSQSchedulerExecutionSlotLimit(t *testing.T) {
+	setExecutionSlots(t, "2")
+	pt := paramtable.Get()
+	key := pt.QueryViewCfg.SchedulerMaxExecutionSlots.Key
+	t.Cleanup(func() { require.NoError(t, pt.Reset(key)) })
+	temporaryConfig(t, &pt.QueryNodeCfg.MaxGpuReadConcurrency, "1")
+	pool := executionSlots{active: 1, gpuActive: 1}
+	for _, value := range []string{"-1", "invalid", "3"} {
+		require.NoError(t, pt.Save(key, value))
+		require.False(t, pool.available(true))
+		require.True(t, pool.available(false))
+		pool.acquire(false)
+		require.False(t, pool.available(false))
+		pool.release(false)
+	}
+
+	require.NoError(t, pt.Save(key, "1"))
+	require.False(t, pool.available(false))
+	s := NewSQScheduler(0, metrics.QueryNodeSQScheduler)
+	defer s.Close()
+	release := make(chan struct{}, 3)
+	started := make(chan int, 3)
+	work := launchRead(s, blockingRead(t.Context(), "query", 3, started, release))
+	require.Zero(t, receive(t, started))
+	awaitDepth(t, s, 2)
+	require.NoError(t, pt.Save(key, "2"))
+	require.Equal(t, 1, receive(t, started)) // Only the configuration event wakes dispatch.
+	require.NoError(t, pt.Save(key, "1"))
+	release <- struct{}{}
+	require.Eventually(t, func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.slots.active == 1 && s.queue.len() == 1
+	}, time.Second, time.Millisecond)
+	require.NoError(t, pt.Reset(key))
+	require.Equal(t, 2, receive(t, started))
+	close(release)
+	require.NoError(t, receive(t, work))
+	s.Close()
+	require.NotContains(t, paramtable.GetBaseTable().Manager().Dispatcher.Get(key), s.resizeWatcher)
+}
+
 func TestSQSchedulerResizeWhileRunning(t *testing.T) {
 	pt := paramtable.Get()
 	key := pt.QueryNodeCfg.CGOPoolSizeRatio.Key
