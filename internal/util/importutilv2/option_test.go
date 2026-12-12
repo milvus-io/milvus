@@ -262,6 +262,20 @@ func TestOption_GetCSVSep(t *testing.T) {
 	}
 }
 
+func TestOption_GetLanceVersion(t *testing.T) {
+	_, err := GetLanceVersion(Options{})
+	assert.ErrorIs(t, err, merr.ErrImportFailed)
+	_, err = GetLanceVersion(Options{{Key: LanceVersion, Value: ""}})
+	assert.ErrorIs(t, err, merr.ErrImportFailed)
+	for _, bad := range []string{"0", "abc", "-1", "1.5", "9223372036854775808"} {
+		_, err = GetLanceVersion(Options{{Key: LanceVersion, Value: bad}})
+		assert.ErrorIs(t, err, merr.ErrImportFailed, bad)
+	}
+	v, err := GetLanceVersion(Options{{Key: LanceVersion, Value: "3"}})
+	assert.NoError(t, err)
+	assert.Equal(t, uint64(3), v)
+}
+
 func TestOption_GetCSVNullKey(t *testing.T) {
 	options := []*commonpb.KeyValuePair{}
 	nullKey, err := GetCSVNullKey(options)

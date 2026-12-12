@@ -19,6 +19,7 @@ package importutilv2
 import (
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/samber/lo"
 
@@ -33,6 +34,7 @@ const (
 	NumpyFileExt   = ".npy"
 	ParquetFileExt = ".parquet"
 	CSVFileExt     = ".csv"
+	LanceFileExt   = ".lance"
 )
 
 // FileType is the reader format of an import file, derived from its path suffix
@@ -48,6 +50,7 @@ const (
 	FileTypeParquet
 	FileTypeCsv
 	FileTypeBackupBinlog
+	FileTypeLance
 )
 
 func (t FileType) String() string {
@@ -62,6 +65,8 @@ func (t FileType) String() string {
 		return "Parquet"
 	case FileTypeCsv:
 		return "Csv"
+	case FileTypeLance:
+		return "Lance"
 	case FileTypeBackupBinlog:
 		return "BackupBinlog"
 	default:
@@ -73,12 +78,23 @@ func isJSONLinesType(ft string) bool {
 	return ft == JSONLFileExt || ft == NDJSONFileExt
 }
 
+// importFileExt returns the extension that decides the reader of an import path.
+// A Lance source is a dataset directory, not a file, so its path is the dataset
+// directory and must end with ".lance"; a trailing "/" is allowed. Other formats
+// keep using the plain file extension.
+func importFileExt(path string) string {
+	if ext := filepath.Ext(strings.TrimRight(path, "/")); ext == LanceFileExt {
+		return ext
+	}
+	return filepath.Ext(path)
+}
+
 func GetFileType(file *internalpb.ImportFile) (FileType, error) {
 	if len(file.GetPaths()) == 0 {
 		return FileTypeUnspecified, merr.WrapErrImportFailed("no file to import")
 	}
 	exts := lo.Map(file.GetPaths(), func(path string, _ int) string {
-		return filepath.Ext(path)
+		return importFileExt(path)
 	})
 
 	ext := exts[0]
@@ -116,6 +132,11 @@ func GetFileType(file *internalpb.ImportFile) (FileType, error) {
 			return FileTypeUnspecified, merr.WrapErrImportFailed("for CSV import, accepts only one file")
 		}
 		return FileTypeCsv, nil
+	case LanceFileExt:
+		if len(file.GetPaths()) != 1 {
+			return FileTypeUnspecified, merr.WrapErrImportFailed("for Lance import, accepts only one dataset directory")
+		}
+		return FileTypeLance, nil
 	}
 	return FileTypeUnspecified, merr.WrapErrImportFailedMsg("unexpected file type, files=%v", file.GetPaths())
 }

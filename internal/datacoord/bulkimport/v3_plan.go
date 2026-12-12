@@ -152,7 +152,11 @@ func reshardPlan(job ImportJob, p *datapb.ReshardTask, cfg importV3Config) (*imp
 	// the path; only the validation result matters here.
 	if !importutilv2.IsBackup(job.GetOptions()) {
 		for _, file := range files {
-			if _, err := importutilv2.GetFileType(file); err != nil {
+			fileType, err := importutilv2.GetFileType(file)
+			if err != nil {
+				return nil, err
+			}
+			if err = importutilv2.ValidateFileTypeOptions(fileType, job.GetOptions()); err != nil {
 				return nil, err
 			}
 		}

@@ -47,6 +47,10 @@ const (
 
 	// CSVNullKey specifies the null key used when importing CSV files.
 	CSVNullKey = "nullkey"
+
+	// LanceVersion specifies the fixed Lance dataset version (snapshot) to import.
+	// Lance versions are 1-based; the option is required and has no "latest" default.
+	LanceVersion = "lance_version"
 )
 
 // AutoCommitKey is the option key for enabling/disabling auto-commit of import jobs.
@@ -569,6 +573,35 @@ func GetCSVSep(options Options) (rune, error) {
 		return 0, merr.WrapErrImportFailedMsg("unsupported csv separator: %s", sep)
 	}
 	return []rune(sep)[0], nil
+}
+
+func GetLanceVersion(options Options) (uint64, error) {
+	v, err := funcutil.GetAttrByKeyFromRepeatedKV(LanceVersion, options)
+	if err != nil || len(v) == 0 {
+		return 0, merr.WrapErrImportFailedMsg("lance import requires an explicit dataset version")
+	}
+	ver, err := strconv.ParseUint(v, 10, 64)
+	if err != nil || ver == 0 || ver > math.MaxInt64 {
+		return 0, merr.WrapErrImportFailedMsg("invalid lance version: %s, it must be a positive integer", v)
+	}
+	return ver, nil
+}
+
+// ValidateFileTypeOptions checks the options a file type requires, so Proxy and
+// DataCoord reject a bad request synchronously instead of persisting a job that
+// can only fail on DataNode.
+func ValidateFileTypeOptions(fileType FileType, options Options) error {
+	if fileType == FileTypeLance {
+		// The Lance reader reads through the cluster's storage config, not the
+		// task's source ChunkManager, so an external source would be read from
+		// the wrong bucket.
+		if HasSourceStorageOptions(options) {
+			return merr.WrapErrImportFailedMsg("lance import does not support external storage.* source options yet")
+		}
+		_, err := GetLanceVersion(options)
+		return err
+	}
+	return nil
 }
 
 func GetCSVNullKey(options Options) (string, error) {
