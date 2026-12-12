@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"math/rand"
 	"path/filepath"
 	"strconv"
@@ -27,9 +28,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/apache/arrow/go/v17/arrow"
-	"github.com/apache/arrow/go/v17/arrow/array"
-	"github.com/apache/arrow/go/v17/arrow/memory"
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
@@ -42,7 +40,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
 	"github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
-	"github.com/milvus-io/milvus/internal/querynodev2/segments/state"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/bloomfilter"
@@ -56,10 +53,10 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
+	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -113,7 +110,7 @@ func TestGetLocalDiskUsage(t *testing.T) {
 	assert.Zero(t, usage)
 
 	duf.usage.Store(100)
-	loader.committedResource.DiskSize = 20
+	loader.pacer.reserved.DiskSize = 20
 	usage, err = loader.GetLocalDiskUsage()
 	assert.NoError(t, err)
 	assert.Equal(t, int64(100), usage)
@@ -181,291 +178,6 @@ func (eofRecordReader) Next() (storage.Record, error) {
 
 func (eofRecordReader) Close() error {
 	return nil
-}
-
-type reopenTestCore struct{ segcore.CSegment }
-
-type reopenDeltaReader struct {
-	record storage.Record
-	read   bool
-}
-
-func (r *reopenDeltaReader) Next() (storage.Record, error) {
-	if r.read {
-		return nil, io.EOF
-	}
-	r.read = true
-	return r.record, nil
-}
-
-func (r *reopenDeltaReader) Close() error {
-	r.record.Release()
-	return nil
-}
-
-func newReopenTestSegment(schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) *LocalSegment {
-	return &LocalSegment{
-		baseSegment: baseSegment{
-			collection: NewCollectionWithoutSegcoreForTest(info.GetCollectionID(), schema),
-			loadInfo:   atomic.NewPointer(info),
-		},
-		ptrLock:            state.NewLoadStateLock(state.LoadStateDataLoaded),
-		csegment:           &reopenTestCore{},
-		lastDeltaTimestamp: atomic.NewUint64(0),
-		fieldIndexes:       typeutil.NewConcurrentMap[int64, *IndexedFieldInfo](),
-	}
-}
-
-func TestReopenSegmentsExternalDeltalogs(t *testing.T) {
-	paramtable.Init()
-	params := paramtable.Get()
-	statsKey := params.CommonCfg.EnabledJSONKeyStats.Key
-	statsValue := params.CommonCfg.EnabledJSONKeyStats.GetValue()
-	require.NoError(t, params.Save(statsKey, "false"))
-	t.Cleanup(func() { require.NoError(t, params.Save(statsKey, statsValue)) })
-	for _, scenario := range []struct {
-		name      string
-		virtualPK bool
-		failure   string
-		permanent bool
-	}{
-		{name: "real_pk_success", failure: "none"},
-		{name: "virtual_pk_success", virtualPK: true, failure: "none"},
-		{name: "reopen_failure", failure: "reopen"},
-		{name: "read_failure", failure: "read"},
-		{name: "apply_failure", failure: "apply"},
-		{name: "permanent_read_failure", failure: "read", permanent: true},
-		{name: "permanent_apply_failure", failure: "apply", permanent: true},
-		{name: "virtual_pk_read_failure", virtualPK: true, failure: "read"},
-	} {
-		t.Run(scenario.name, func(t *testing.T) {
-			failure := scenario.failure
-			ctx := context.Background()
-			manager := NewManager()
-			schema := milvusTableCollectionSchema(scenario.virtualPK)
-			schema.ExternalSource = "s3://source-bucket/snapshots/100/metadata/200.json"
-			manager.Collection.(*collectionManager).collections[1000] = NewCollectionWithoutSegcoreForTest(1000, schema)
-			oldInfo := &querypb.SegmentLoadInfo{
-				CollectionID: 1000, SegmentID: 3000,
-				ManifestPath: packed.MarshalManifestPath("files/insert_log/1000/2000/3000", 1),
-			}
-			newInfo := &querypb.SegmentLoadInfo{
-				CollectionID: 1000, SegmentID: 3000,
-				ManifestPath: packed.MarshalManifestPath("files/insert_log/1000/2000/3000", 2),
-			}
-			segment := newReopenTestSegment(schema, oldInfo)
-			// Deletes from the old manifest were already applied; replay only
-			// reads the newly added deltalog.
-			segment.lastDeltaTimestamp.Store(50)
-			manager.Segment.(*segmentManager).globalSegments.Put(ctx, SegmentTypeSealed, segment)
-			loader := &segmentLoader{manager: manager, loadingSegments: typeutil.NewConcurrentMap[int64, *loadResult]()}
-			resourcePatch := mockey.Mock((*segmentLoader).requestResource).Return(requestResourceResult{}, nil).Build()
-			defer resourcePatch.UnPatch()
-			freePatch := mockey.Mock((*segmentLoader).freeRequestResource).Return().Build()
-			defer freePatch.UnPatch()
-
-			injected := merr.Wrap(merr.ErrIoTooManyRequests, "injected reopen failure")
-			if scenario.permanent {
-				injected = merr.Wrap(merr.ErrParameterInvalid, "injected permanent failure")
-			}
-			var calls []string
-			failed := false
-			expectedInfo := oldInfo
-			failOnce := func(stage string) error {
-				calls = append(calls, stage)
-				assert.Same(t, expectedInfo, segment.LoadInfo(), "load info must not be published before replay completes")
-				if failure == stage && !failed {
-					failed = true
-					return injected
-				}
-				return nil
-			}
-			corePatch := mockey.Mock((*reopenTestCore).Reopen).To(
-				func(_ *reopenTestCore, _ context.Context, req *segcore.ReopenRequest) error {
-					assert.Same(t, newInfo, req.LoadInfo)
-					return failOnce("reopen")
-				}).Build()
-			defer corePatch.UnPatch()
-			sourcePath := "s3://source-bucket/files/insert_log/1/_delta/100"
-			manifestPatch := mockey.Mock(packed.GetDeltaLogsFromManifestWithExtfs).To(
-				func(path string, _ *indexpb.StorageConfig, _ packed.ExternalSpecContext, _ ...uint32) ([]*datapb.FieldBinlog, error) {
-					assert.Equal(t, newInfo.ManifestPath, path)
-					return []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{
-						{LogPath: "s3://source-bucket/files/insert_log/1/_delta/40", TimestampTo: 40, EntriesNum: 1},
-						{LogPath: sourcePath, TimestampTo: 100, EntriesNum: 1},
-					}}}, nil
-				}).Build()
-			defer manifestPatch.UnPatch()
-			pathsPatch := mockey.Mock(packed.GetDeltaLogPathsFromManifest).To(
-				func(path string, _ *indexpb.StorageConfig, _ ...uint32) ([]string, error) {
-					assert.Equal(t, newInfo.ManifestPath, path)
-					return []string{sourcePath}, nil
-				}).Build()
-			defer pathsPatch.UnPatch()
-			readerPatch := mockey.Mock(storage.NewDeltalogReader).To(
-				func(_ context.Context, _ schemapb.DataType, paths []string, _ ...storage.RwOption) (storage.RecordReader, error) {
-					assert.Equal(t, []string{sourcePath}, paths, "applied deltalogs are skipped")
-					if err := failOnce("read"); err != nil {
-						return nil, err
-					}
-					builder := array.NewRecordBuilder(memory.DefaultAllocator, arrow.NewSchema([]arrow.Field{
-						{Name: "pk", Type: arrow.PrimitiveTypes.Int64},
-						{Name: "ts", Type: arrow.PrimitiveTypes.Int64},
-					}, nil))
-					defer builder.Release()
-					builder.Field(0).(*array.Int64Builder).Append(42)
-					builder.Field(1).(*array.Int64Builder).Append(100)
-					return &reopenDeltaReader{record: storage.NewSimpleArrowRecord(builder.NewRecord(), map[storage.FieldID]int{0: 0, 1: 1})}, nil
-				}).Build()
-			defer readerPatch.UnPatch()
-			var applied bool
-			applyPatch := mockey.Mock((*LocalSegment).LoadDeltaData).To(
-				func(_ *LocalSegment, _ context.Context, data *storage.DeltaData) error {
-					require.EqualValues(t, 1, data.DeleteRowCount())
-					assert.Equal(t, storage.NewInt64PrimaryKey(42), data.DeletePks().Get(0))
-					assert.Equal(t, []uint64{100}, data.DeleteTimestamps())
-					if err := failOnce("apply"); err != nil {
-						return err
-					}
-					applied = true
-					return nil
-				}).Build()
-			defer applyPatch.UnPatch()
-
-			err := loader.ReopenSegments(ctx, []*querypb.SegmentLoadInfo{newInfo})
-			if failure != "none" {
-				require.ErrorIs(t, err, injected)
-				assert.Equal(t, merr.Code(injected), merr.Code(err))
-				assert.Equal(t, !scenario.permanent, merr.Status(err).GetRetriable())
-				// The old load info stays reported, so QueryCoord retries the reopen.
-				require.Same(t, oldInfo, segment.LoadInfo())
-				require.False(t, applied)
-				switch failure {
-				case "reopen":
-					assert.Equal(t, []string{"reopen"}, calls)
-				case "read":
-					assert.Equal(t, []string{"reopen", "read"}, calls)
-				case "apply":
-					assert.Equal(t, []string{"reopen", "read", "apply"}, calls)
-				}
-				calls = nil
-				err = loader.ReopenSegments(ctx, []*querypb.SegmentLoadInfo{newInfo})
-			}
-			require.NoError(t, err)
-			assert.True(t, applied)
-			assert.Equal(t, []string{"reopen", "read", "apply"}, calls)
-			assert.Same(t, newInfo, segment.LoadInfo())
-		})
-	}
-}
-
-func TestReopenSegmentsNonMilvusTableSkipsReplay(t *testing.T) {
-	paramtable.Init()
-	ctx := context.Background()
-	manager := NewManager()
-	schema := mock_segcore.GenTestCollectionSchema("test", schemapb.DataType_Int64, false)
-	schema.ExternalSource = "s3://bucket/data"
-	schema.ExternalSpec = `{"format":"parquet"}`
-	schema.Fields[0].ExternalField = "id"
-	manager.Collection.(*collectionManager).collections[1000] = NewCollectionWithoutSegcoreForTest(1000, schema)
-	loader := &segmentLoader{manager: manager, loadingSegments: typeutil.NewConcurrentMap[int64, *loadResult]()}
-	resourcePatch := mockey.Mock((*segmentLoader).requestResource).Return(requestResourceResult{}, nil).Build()
-	defer resourcePatch.UnPatch()
-	freePatch := mockey.Mock((*segmentLoader).freeRequestResource).Return().Build()
-	defer freePatch.UnPatch()
-	coreCalls := 0
-	corePatch := mockey.Mock((*reopenTestCore).Reopen).To(
-		func(_ *reopenTestCore, _ context.Context, _ *segcore.ReopenRequest) error {
-			coreCalls++
-			return nil
-		}).Build()
-	defer corePatch.UnPatch()
-	statsPatch := mockey.Mock((*LocalSegment).syncFieldJSONStatsFromLoadInfo).Return().Build()
-	defer statsPatch.UnPatch()
-	replayPatch := mockey.Mock((*segmentLoader).loadDeltalogs).To(
-		func(_ *segmentLoader, _ context.Context, _ Segment, _ *querypb.SegmentLoadInfo) error {
-			t.Fatal("non-milvus-table reopen must not load deltalogs")
-			return nil
-		}).Build()
-	defer replayPatch.UnPatch()
-	info := &querypb.SegmentLoadInfo{CollectionID: 1000, SegmentID: 1}
-	segment := newReopenTestSegment(schema, info)
-	manager.Segment.(*segmentManager).globalSegments.Put(ctx, SegmentTypeSealed, segment)
-	newInfo := &querypb.SegmentLoadInfo{CollectionID: 1000, SegmentID: 1}
-	require.NoError(t, loader.ReopenSegments(ctx, []*querypb.SegmentLoadInfo{newInfo}))
-	assert.Equal(t, 1, coreCalls)
-	assert.Same(t, newInfo, segment.LoadInfo())
-}
-
-func TestReopenSegmentsSkipsReplayForUnchangedDeltaSource(t *testing.T) {
-	paramtable.Init()
-	ctx := context.Background()
-	manager := NewManager()
-	schema := milvusTableCollectionSchema(false)
-	schema.ExternalSource = "s3://source-bucket/snapshot"
-	manager.Collection.(*collectionManager).collections[1000] = NewCollectionWithoutSegcoreForTest(1000, schema)
-	loader := &segmentLoader{manager: manager, loadingSegments: typeutil.NewConcurrentMap[int64, *loadResult]()}
-	resourcePatch := mockey.Mock((*segmentLoader).requestResource).Return(requestResourceResult{}, nil).Build()
-	defer resourcePatch.UnPatch()
-	freePatch := mockey.Mock((*segmentLoader).freeRequestResource).Return().Build()
-	defer freePatch.UnPatch()
-	coreCalls := 0
-	corePatch := mockey.Mock((*reopenTestCore).Reopen).To(
-		func(_ *reopenTestCore, _ context.Context, _ *segcore.ReopenRequest) error {
-			coreCalls++
-			return nil
-		}).Build()
-	defer corePatch.UnPatch()
-	statsPatch := mockey.Mock((*LocalSegment).syncFieldJSONStatsFromLoadInfo).Return().Build()
-	defer statsPatch.UnPatch()
-	replays := 0
-	replayPatch := mockey.Mock((*segmentLoader).loadDeltalogs).To(
-		func(_ *segmentLoader, _ context.Context, _ Segment, _ *querypb.SegmentLoadInfo) error {
-			replays++
-			return nil
-		}).Build()
-	defer replayPatch.UnPatch()
-
-	manifest := packed.MarshalManifestPath("files/insert_log/1000/2000/3000", 2)
-	deltalogs := func(path string) []*datapb.FieldBinlog {
-		return []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogPath: path, TimestampTo: 100}}}}
-	}
-	current := &querypb.SegmentLoadInfo{CollectionID: 1000, SegmentID: 3000, ManifestPath: manifest, Deltalogs: deltalogs("delta/1")}
-	segment := newReopenTestSegment(schema, current)
-	manager.Segment.(*segmentManager).globalSegments.Put(ctx, SegmentTypeSealed, segment)
-
-	for _, test := range []struct {
-		name     string
-		mutate   func(*querypb.SegmentLoadInfo)
-		replayed bool
-	}{
-		{name: "index_only", mutate: func(i *querypb.SegmentLoadInfo) {
-			i.IndexInfos = []*querypb.FieldIndexInfo{{FieldID: 101, IndexID: 10}}
-		}},
-		{name: "manifest_changed", replayed: true, mutate: func(i *querypb.SegmentLoadInfo) {
-			i.ManifestPath = packed.MarshalManifestPath("files/insert_log/1000/2000/3000", 3)
-		}},
-		{name: "deltalogs_changed", replayed: true, mutate: func(i *querypb.SegmentLoadInfo) {
-			i.Deltalogs = deltalogs("delta/2")
-		}},
-		{name: "child_manifests", replayed: true, mutate: func(i *querypb.SegmentLoadInfo) {
-			i.ChildManifestPaths = []string{"child"}
-		}},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			segment.loadInfo.Store(current)
-			coreCalls, replays = 0, 0
-			incoming := &querypb.SegmentLoadInfo{CollectionID: 1000, SegmentID: 3000, ManifestPath: manifest, Deltalogs: deltalogs("delta/1")}
-			test.mutate(incoming)
-			require.NoError(t, loader.ReopenSegments(ctx, []*querypb.SegmentLoadInfo{incoming}))
-			assert.Equal(t, 1, coreCalls)
-			if test.replayed {
-				assert.Equal(t, 1, replays)
-			} else {
-				assert.Zero(t, replays)
-			}
-		})
-	}
 }
 
 type deltaLoadTestSegment struct {
@@ -740,6 +452,13 @@ func (suite *SegmentLoaderSuite) TestLoadFail() {
 	suite.Error(err)
 }
 
+func TestLoadSealedSegmentRequiresPlan(t *testing.T) {
+	info := &querypb.SegmentLoadInfo{SegmentID: 20}
+	local := &LocalSegment{baseSegment: baseSegment{loadInfo: atomic.NewPointer(info)}}
+	err := (&segmentLoader{}).loadSealedSegment(t.Context(), info, local, nil)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+}
+
 func (suite *SegmentLoaderSuite) TestLoadSealedNilCandidateFailureCleanup() {
 	for _, stage := range []string{"data", "delta"} {
 		suite.Run(stage, func() {
@@ -747,8 +466,8 @@ func (suite *SegmentLoaderSuite) TestLoadSealedNilCandidateFailureCleanup() {
 			loader := suite.loader.(*segmentLoader)
 			loadErr := errors.New("injected load failure")
 			var captured *LocalSegment
-			loadData := mockey.Mock((*segmentLoader).LoadSegment).To(
-				func(_ *segmentLoader, _ context.Context, segment Segment, _ *querypb.SegmentLoadInfo) error {
+			loadData := mockey.Mock((*segmentLoader).loadSegment).To(
+				func(_ *segmentLoader, _ context.Context, segment Segment, _ *querypb.SegmentLoadInfo, _ *segcore.SegmentLoadPlan) error {
 					captured = segment.(*LocalSegment)
 					suite.Nil(captured.pkCandidate)
 					if stage == "data" {
@@ -757,6 +476,8 @@ func (suite *SegmentLoaderSuite) TestLoadSealedNilCandidateFailureCleanup() {
 					return nil
 				}).Build()
 			defer loadData.UnPatch()
+			preparePlan := mockey.Mock(segcore.PrepareSegmentLoadPlan).Return(&segcore.SegmentLoadPlan{HasIndexLoads: true}, nil).Build()
+			defer preparePlan.UnPatch()
 			loadDeltas := mockey.Mock((*segmentLoader).loadDeltalogs).Return(loadErr).Build()
 			defer loadDeltas.UnPatch()
 
@@ -771,7 +492,7 @@ func (suite *SegmentLoaderSuite) TestLoadSealedNilCandidateFailureCleanup() {
 			suite.NotPanics(func() { captured.Release(ctx) })
 			suite.Nil(loader.manager.Segment.GetWithType(suite.segmentID, SegmentTypeSealed))
 			suite.False(loader.loadingSegments.Contain(suite.segmentID))
-			suite.True(loader.committedResource.IsZero())
+			suite.True(loader.pacer.reserved.IsZero())
 		})
 	}
 }
@@ -1349,8 +1070,9 @@ func TestLoadGrowingStatsPreservesBloomFilterBehavior(t *testing.T) {
 				relatedDataSize: atomic.NewInt64(0), binlogSize: atomic.NewInt64(0),
 			}
 			defer segment.Refund()
-			loadData := mockey.Mock((*LocalSegment).Load).Return(nil).Build()
-			defer loadData.UnPatch()
+			native := mock_segcore.NewMockCSegment(t)
+			native.EXPECT().Load(ctx).Return(nil).Once()
+			segment.csegment = native
 			cm := &statsChunkManager{}
 			var reads []string
 			read := mockey.Mock((*statsChunkManager).MultiRead).To(
@@ -1379,7 +1101,11 @@ func TestLoadGrowingStatsPreservesBloomFilterBehavior(t *testing.T) {
 				defer paths.UnPatch()
 			}
 			loader := &segmentLoader{cm: cm}
-			err = loader.LoadSegment(ctx, segment, info)
+			reservation, loadErr := loader.LoadSegment(ctx, segment, info)
+			err = loadErr
+			if reservation != nil {
+				defer reservation.Release()
+			}
 			wantReads := []string{"bf/100"}
 			if tc.failStage != "bf" && tc.failStage != "paths" {
 				wantReads = append(wantReads, "bm25/100")
@@ -1564,8 +1290,10 @@ func (suite *SegmentLoaderSuite) TestLoadSealedExternalRealPKSkipsBloomFilter() 
 
 	loader := suite.loader.(*segmentLoader)
 	// Isolate candidate loading from segcore and delta-file I/O.
-	loadData := mockey.Mock((*segmentLoader).LoadSegment).Return(nil).Build()
+	loadData := mockey.Mock((*segmentLoader).loadSegment).Return(nil).Build()
 	defer loadData.UnPatch()
+	preparePlan := mockey.Mock(segcore.PrepareSegmentLoadPlan).Return(&segcore.SegmentLoadPlan{HasIndexLoads: true}, nil).Build()
+	defer preparePlan.UnPatch()
 	loadDeltas := mockey.Mock((*segmentLoader).loadDeltalogs).Return(nil).Build()
 	defer loadDeltas.UnPatch()
 	readBF := mockey.Mock(packed.ReadFileWithExternalSpec).
@@ -1657,8 +1385,10 @@ func (suite *SegmentLoaderSuite) TestLoadVirtualPKCollisionWarnings() {
 				defer suite.manager.Segment.Remove(ctx, id, querypb.DataScope_All)
 			}
 			// Exercise Load with real segment creation while isolating data-file I/O.
-			loadData := mockey.Mock((*segmentLoader).LoadSegment).Return(nil).Build()
+			loadData := mockey.Mock((*segmentLoader).loadSegment).Return(nil).Build()
 			defer loadData.UnPatch()
+			preparePlan := mockey.Mock(segcore.PrepareSegmentLoadPlan).Return(&segcore.SegmentLoadPlan{HasIndexLoads: true}, nil).Build()
+			defer preparePlan.UnPatch()
 			loadDeltas := mockey.Mock((*segmentLoader).loadDeltalogs).Return(nil).Build()
 			defer loadDeltas.UnPatch()
 			readBF := mockey.Mock(packed.ReadFileWithExternalSpec).
@@ -2683,10 +2413,10 @@ func (suite *SegmentLoaderDetailSuite) TestRequestResource() {
 		defer patchCPU.UnPatch()
 
 		suite.loader.duf.usage.Store(200)
-		suite.loader.committedResource = LoadResource{
+		seedPacerReservation(&suite.loader.pacer, LoadResource{
 			MemorySize: 10,
 			DiskSize:   20,
-		}
+		})
 
 		resource, err := suite.loader.requestResource(context.Background(), loadInfo)
 
@@ -2695,8 +2425,8 @@ func (suite *SegmentLoaderDetailSuite) TestRequestResource() {
 		suite.EqualValues(10, resource.CommittedResource.MemorySize)
 		suite.EqualValues(20, resource.CommittedResource.DiskSize)
 		suite.Equal(1, resource.ConcurrencyLevel)
-		suite.EqualValues(44010, suite.loader.committedResource.MemorySize)
-		suite.EqualValues(20, suite.loader.committedResource.DiskSize)
+		suite.EqualValues(44010, suite.loader.pacer.reserved.MemorySize)
+		suite.EqualValues(20, suite.loader.pacer.reserved.DiskSize)
 	})
 
 	suite.Run("estimate_failed", func() {
@@ -2783,10 +2513,10 @@ func (suite *SegmentLoaderDetailSuite) TestCheckLoadingResourceWithGpuLimit() {
 	}).Build()
 	defer patchGpu.UnPatch()
 
-	err := suite.loader.checkLoadingResource(ctx, mlog.With(), &ResourceUsage{
+	err := suite.loader.pacer.checkLoadingResource(ctx, mlog.With(), &ResourceUsage{
 		MemorySize:         10,
 		FieldGpuMemorySize: []uint64{100},
-	}, 10, 1000, 100, 0)
+	}, 10, 1000, 100, 0, paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool(), LoadResource{MemorySize: 10})
 
 	suite.Error(err)
 	suite.True(errors.Is(err, merr.ErrSegmentRequestResourceFailed))
@@ -2802,11 +2532,11 @@ func (suite *SegmentLoaderDetailSuite) TestCheckLoadingResourceWithTieredGpuLimi
 	}).Build()
 	defer patchGpu.UnPatch()
 
-	err := suite.loader.checkLoadingResource(ctx, mlog.With(), &ResourceUsage{
+	err := suite.loader.pacer.checkLoadingResource(ctx, mlog.With(), &ResourceUsage{
 		MemorySize:         10,
 		DiskSize:           10,
 		FieldGpuMemorySize: []uint64{100},
-	}, 10, 1000, 100, 0)
+	}, 10, 1000, 100, 0, paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool(), LoadResource{MemorySize: 10, DiskSize: 10})
 
 	suite.Error(err)
 	suite.True(errors.Is(err, merr.ErrSegmentRequestResourceFailed))
@@ -2864,7 +2594,7 @@ func (suite *SegmentLoaderDetailSuite) TestCheckLoadingResourceWithDiskLimit() {
 	loadingUsage, maxSegmentSize, err := suite.loader.estimateSegmentLoadingResourceUsage(ctx, loadInfo)
 	suite.NoError(err)
 
-	err = suite.loader.checkLoadingResource(ctx, mlog.With(), loadingUsage, maxSegmentSize, totalMem, memUsage, localDiskUsage)
+	err = suite.loader.pacer.checkLoadingResource(ctx, mlog.With(), loadingUsage, maxSegmentSize, totalMem, memUsage, localDiskUsage, paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool(), addLoadResources(suite.loader.pacer.reserved, LoadResource{MemorySize: loadingUsage.MemorySize, DiskSize: loadingUsage.DiskSize}))
 	suite.Error(err)
 	suite.True(errors.Is(err, merr.ErrSegmentRequestResourceFailed))
 }
@@ -2903,7 +2633,7 @@ func (suite *SegmentLoaderDetailSuite) TestCheckLoadingResourceWithMemoryLimit()
 	loadingUsage, maxSegmentSize, err := suite.loader.estimateSegmentLoadingResourceUsage(ctx, loadInfo)
 	suite.NoError(err)
 
-	err = suite.loader.checkLoadingResource(ctx, mlog.With(), loadingUsage, maxSegmentSize, totalMem, memUsage, localDiskUsage)
+	err = suite.loader.pacer.checkLoadingResource(ctx, mlog.With(), loadingUsage, maxSegmentSize, totalMem, memUsage, localDiskUsage, paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool(), addLoadResources(suite.loader.pacer.reserved, LoadResource{MemorySize: loadingUsage.MemorySize, DiskSize: loadingUsage.DiskSize}))
 	suite.Error(err)
 	suite.True(errors.Is(err, merr.ErrSegmentRequestResourceFailed))
 }
@@ -3442,14 +3172,14 @@ func (suite *ExternalSegmentEstimateSuite) externalLoadInfo(numRows int64, memor
 	}
 }
 
-func (suite *ExternalSegmentEstimateSuite) TestEstimatedBytesPerRow() {
+func (suite *ExternalSegmentEstimateSuite) TestResourceEstimateDoesNotMutateRowSize() {
 	loadInfo := suite.externalLoadInfo(1000, 576000) // 576 bytes/row
 	factor := resourceEstimateFactor{externalRawDataFactor: 1.0}
 
 	usage, err := estimateLoadingResourceUsageOfSegment(suite.schema, loadInfo, factor)
 	suite.NoError(err)
 	suite.NotNil(usage)
-	suite.Equal(int64(576), loadInfo.EstimatedBytesPerRow)
+	suite.Zero(loadInfo.EstimatedBytesPerRow)
 }
 
 func (suite *ExternalSegmentEstimateSuite) TestExternalRawDataFactor() {
@@ -3458,9 +3188,11 @@ func (suite *ExternalSegmentEstimateSuite) TestExternalRawDataFactor() {
 
 	usage, err := estimateLoadingResourceUsageOfSegment(suite.schema, loadInfo, factor)
 	suite.NoError(err)
-	// PART 2 adds binlogSize (100000) to memory
-	// PART 2.5 adds extra = 100000 * (1.5 - 1.0) = 50000
-	suite.True(usage.MemorySize >= 150000, "should include raw data factor: got %d", usage.MemorySize)
+	baseline, err := estimateLoadingResourceUsageOfSegment(suite.schema, suite.externalLoadInfo(1000, 100000), resourceEstimateFactor{externalRawDataFactor: 1})
+	suite.NoError(err)
+	// The read margin stays in memory even when the mixed column group uses mmap.
+	suite.Equal(baseline.MemorySize+50000, usage.MemorySize)
+	suite.Equal(baseline.DiskSize, usage.DiskSize)
 }
 
 func (suite *ExternalSegmentEstimateSuite) TestExternalRawDataFactorSkippedWithTieredEviction() {
@@ -3472,7 +3204,7 @@ func (suite *ExternalSegmentEstimateSuite) TestExternalRawDataFactorSkippedWithT
 
 	usage, err := estimateLoadingResourceUsageOfSegment(suite.schema, loadInfo, factor)
 	suite.NoError(err)
-	suite.Equal(int64(100), loadInfo.EstimatedBytesPerRow)
+	suite.Zero(loadInfo.EstimatedBytesPerRow)
 
 	baselineLoadInfo := suite.externalLoadInfo(1000, 100000)
 	baselineFactor := resourceEstimateFactor{
@@ -3491,8 +3223,10 @@ func (suite *ExternalSegmentEstimateSuite) TestExternalRawDataFactor_NoExtraWhen
 
 	usage, err := estimateLoadingResourceUsageOfSegment(suite.schema, loadInfo, factor)
 	suite.NoError(err)
-	// factor <= 1.0, no extra memory added by PART 2.5
-	suite.True(usage.MemorySize >= 100000, "should include base binlog size")
+	baseline, err := estimateLoadingResourceUsageOfSegment(suite.schema, suite.externalLoadInfo(1000, 100000), resourceEstimateFactor{externalRawDataFactor: 1})
+	suite.NoError(err)
+	suite.Equal(baseline.MemorySize, usage.MemorySize)
+	suite.Equal(baseline.DiskSize, usage.DiskSize)
 }
 
 func (suite *ExternalSegmentEstimateSuite) TestLazyLoadSubtractsRawData() {
@@ -3857,78 +3591,20 @@ func TestResolveSegmentEstimateLogs(t *testing.T) {
 	})
 }
 
-func TestDeltaSourceUnchangedOrderIndependent(t *testing.T) {
-	logs := func(ids ...int64) []*datapb.Binlog {
-		result := make([]*datapb.Binlog, 0, len(ids))
-		for _, id := range ids {
-			result = append(result, &datapb.Binlog{LogID: id})
-		}
-		return result
-	}
-	current := &querypb.SegmentLoadInfo{ManifestPath: "manifest", Deltalogs: []*datapb.FieldBinlog{
-		{FieldID: 1, Binlogs: logs(1, 2)}, {FieldID: 2, Binlogs: logs(3)},
-	}}
-	incoming := proto.Clone(current).(*querypb.SegmentLoadInfo)
-	incoming.Deltalogs = []*datapb.FieldBinlog{
-		{FieldID: 2, Binlogs: logs(3, 3)}, {FieldID: 1, Binlogs: logs(2, 1)},
-	}
-	require.True(t, deltaSourceUnchanged(current, incoming))
-	require.EqualValues(t, 1, current.Deltalogs[0].Binlogs[0].LogID, "comparison must not mutate input")
-	incoming.Deltalogs[1].Binlogs[0].LogID = 4
-	require.False(t, deltaSourceUnchanged(current, incoming))
-	incoming = proto.Clone(current).(*querypb.SegmentLoadInfo)
-	incoming.Deltalogs[0].Binlogs[0].LogPath = "another/path"
-	require.False(t, deltaSourceUnchanged(current, incoming))
-	incoming = proto.Clone(current).(*querypb.SegmentLoadInfo)
-	incoming.Deltalogs[0].FieldID = 3
-	require.False(t, deltaSourceUnchanged(current, incoming))
-	require.True(t, deltaSourceUnchanged(nil, &querypb.SegmentLoadInfo{}))
-}
-
-func TestLocalSegmentReopenPreparationFailure(t *testing.T) {
-	oldInfo := &querypb.SegmentLoadInfo{CollectionID: 1000, SegmentID: 3000, ManifestPath: "old"}
-	segment := newReopenTestSegment(milvusTableCollectionSchema(false), oldInfo)
-	injected := merr.WrapErrParameterInvalidMsg("invalid index load parameters")
-	patch := mockey.Mock(prepareIndexLoadParams).Return(injected).Build()
-	defer patch.UnPatch()
-	err := segment.reopen(context.Background(), &querypb.SegmentLoadInfo{ManifestPath: "new"}, func() error {
-		t.Fatal("delete replay must not run when index preparation fails")
-		return nil
-	})
-	require.ErrorIs(t, err, injected)
-	require.Same(t, oldInfo, segment.LoadInfo())
-}
-
-func TestReopenSegmentsResourceAndMissingSegment(t *testing.T) {
+func TestPrepareSegmentLoadInfoInjectsDiskIndexParams(t *testing.T) {
 	paramtable.Init()
-	for _, failResource := range []bool{true, false} {
-		name := "missing_segment"
-		if failResource {
-			name = "resource_failure"
-		}
-		t.Run(name, func(t *testing.T) {
-			loader := &segmentLoader{manager: NewManager(), loadingSegments: typeutil.NewConcurrentMap[int64, *loadResult]()}
-			var resourceErr error
-			if failResource {
-				resourceErr = merr.Wrap(merr.ErrServiceNotReady, "resource reservation unavailable")
-			}
-			request := mockey.Mock((*segmentLoader).requestResource).Return(requestResourceResult{}, resourceErr).Build()
-			defer request.UnPatch()
-			freed := 0
-			free := mockey.Mock((*segmentLoader).freeRequestResource).To(func(_ *segmentLoader, _ requestResourceResult) {
-				freed++
-			}).Build()
-			defer free.UnPatch()
-			err := loader.ReopenSegments(context.Background(), []*querypb.SegmentLoadInfo{{CollectionID: 1000, SegmentID: 3000}})
-			if failResource {
-				require.ErrorIs(t, err, resourceErr)
-				require.Zero(t, freed)
-			} else {
-				require.NoError(t, err)
-				require.Equal(t, 1, freed)
-			}
-		})
-	}
+	input := &querypb.SegmentLoadInfo{IndexInfos: []*querypb.FieldIndexInfo{{
+		FieldID: 100, IndexID: 1000, NumRows: 5000,
+		IndexParams: []*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: "DISKANN"},
+			{Key: common.DimKey, Value: "128"},
+		},
+	}}}
+	schema := mock_segcore.GenTestCollectionSchema("collection", schemapb.DataType_Int64, false)
+	prepared, err := PrepareSegmentLoadInfo(input, schema)
+	require.NoError(t, err)
+	require.NotEmpty(t, funcutil.KeyValuePair2Map(prepared.IndexInfos[0].IndexParams)[indexparams.NumLoadThreadKey])
+	require.NotContains(t, funcutil.KeyValuePair2Map(input.IndexInfos[0].IndexParams), indexparams.NumLoadThreadKey)
 }
 
 func TestPrepareSegmentLoadInfoExcludesJSONFlat(t *testing.T) {
@@ -3955,8 +3631,7 @@ func TestLoadingResourceJSONFlatReservation(t *testing.T) {
 			require.NoError(t, params.Save(key, "true"))
 			t.Cleanup(func() { require.NoError(t, params.Save(key, previous)) })
 			loader := &segmentLoader{
-				duf:                       &diskUsageFetcher{usage: atomic.NewInt64(0), err: atomic.NewError(nil)},
-				committedResourceNotifier: syncutil.NewVersionedNotifier(),
+				duf: &diskUsageFetcher{usage: atomic.NewInt64(0), err: atomic.NewError(nil)},
 			}
 			schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 101, DataType: schemapb.DataType_JSON}}}
 			input := &querypb.SegmentLoadInfo{SegmentID: 1, IndexInfos: []*querypb.FieldIndexInfo{
@@ -3988,8 +3663,8 @@ func TestLoadingResourceJSONFlatReservation(t *testing.T) {
 				mockey.Mock(releaseLoadingResource).To(func(got LoadResource) {
 					released++
 					require.Equal(t, resource, got)
-					require.True(t, loader.mut.TryLock(), "native release must run outside the accounting lock")
-					loader.mut.Unlock()
+					require.True(t, loader.pacer.mu.TryLock(), "native release must run outside the accounting lock")
+					loader.pacer.mu.Unlock()
 				}).Build(),
 			} {
 				t.Cleanup(func() { patch.UnPatch() })
@@ -4004,10 +3679,10 @@ func TestLoadingResourceJSONFlatReservation(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, resource, result.Resource)
 				require.Zero(t, released)
-				loader.freeRequestResource(result)
+				loader.releaseAdmission(result)
 			}
 			require.Equal(t, 1, released)
-			require.Zero(t, loader.committedResource)
+			require.Zero(t, loader.pacer.reserved)
 		})
 	}
 }
@@ -4045,15 +3720,15 @@ func newResourceTestLoader(t *testing.T, tiered bool, usage *ResourceUsage) *seg
 		t.Cleanup(func() { patch.UnPatch() })
 	}
 	return &segmentLoader{
-		duf:                       &diskUsageFetcher{usage: atomic.NewInt64(0), err: atomic.NewError(nil)},
-		committedResourceNotifier: syncutil.NewVersionedNotifier(),
+		duf: &diskUsageFetcher{usage: atomic.NewInt64(0), err: atomic.NewError(nil)},
 	}
 }
 
 func TestLoadingResourceReturnUnlocksAccounting(t *testing.T) {
 	loader := newResourceTestLoader(t, true, &ResourceUsage{MemorySize: 10})
 	previous := LoadResource{MemorySize: 20}
-	loader.committedResource = previous
+	reservation := &loadAdmission{pacer: &loader.pacer, record: loadResourceRecord{resource: previous, demand: loadDemand{fixed: previous}, cacheReserved: true}}
+	seedPacerReservation(&loader.pacer, previous)
 	entered := make(chan LoadResource, 1)
 	resume := make(chan struct{})
 	releasePatch := mockey.Mock(releaseLoadingResource).To(func(resource LoadResource) {
@@ -4067,16 +3742,16 @@ func TestLoadingResourceReturnUnlocksAccounting(t *testing.T) {
 	workers.Add(1)
 	go func() {
 		defer workers.Done()
-		loader.freeRequestResource(requestResourceResult{Resource: previous})
+		reservation.Release()
 	}()
 	require.Equal(t, previous, <-entered)
 	workers.Add(1)
 	done := make(chan LoadResource, 1)
 	go func() {
 		defer workers.Done()
-		loader.mut.Lock()
-		committed := loader.committedResource
-		loader.mut.Unlock()
+		loader.pacer.mu.Lock()
+		committed := loader.pacer.reserved
+		loader.pacer.mu.Unlock()
 		done <- committed
 	}()
 	select {
@@ -4101,11 +3776,11 @@ func TestLoadingResourceValidationDoesNotCommit(t *testing.T) {
 			case "gpu_limit":
 				usage.FieldGpuMemorySize = []uint64{100}
 			}
-			loader.committedResource = initial
+			seedPacerReservation(&loader.pacer, initial)
 			result, err := loader.requestResourceWithSchema(context.Background(), nil, &querypb.SegmentLoadInfo{SegmentID: 1})
 			require.Error(t, err)
 			require.Zero(t, result.Resource)
-			require.Equal(t, initial, loader.committedResource)
+			require.Equal(t, initial, loader.pacer.reserved)
 			switch reason {
 			case "memory_limit":
 				require.ErrorIs(t, err, merr.ErrServiceMemoryLimitExceeded)
@@ -4135,7 +3810,7 @@ func TestLoadingResourceTieredReservationRollback(t *testing.T) {
 			case "disk_usage_error":
 				loader.duf.err.Store(diskErr)
 			}
-			loader.committedResource = initial
+			seedPacerReservation(&loader.pacer, initial)
 
 			reserveCalls := 0
 			reservePatch := mockey.Mock(tryReserveLoadingResource).To(func(resource LoadResource) bool {
@@ -4148,9 +3823,9 @@ func TestLoadingResourceTieredReservationRollback(t *testing.T) {
 			unlocked := false
 			releasePatch := mockey.Mock(releaseLoadingResource).To(func(resource LoadResource) {
 				released = append(released, resource)
-				unlocked = loader.mut.TryLock()
+				unlocked = loader.pacer.mu.TryLock()
 				if unlocked {
-					loader.mut.Unlock()
+					loader.pacer.mu.Unlock()
 				}
 			}).Build()
 			defer releasePatch.UnPatch()
@@ -4158,7 +3833,7 @@ func TestLoadingResourceTieredReservationRollback(t *testing.T) {
 			result, err := loader.requestResourceWithSchema(context.Background(), nil, &querypb.SegmentLoadInfo{SegmentID: 1})
 			require.Error(t, err)
 			require.Zero(t, result.Resource)
-			require.Equal(t, initial, loader.committedResource)
+			require.Equal(t, initial, loader.pacer.reserved)
 			require.Equal(t, 1, reserveCalls)
 			require.Equal(t, []LoadResource{{MemorySize: 10, DiskSize: 2}}, released)
 			require.True(t, unlocked)
@@ -4179,7 +3854,7 @@ func TestLoadingResourceTieredReservationRollback(t *testing.T) {
 func TestLoadingResourceTieredReservationFailure(t *testing.T) {
 	loader := newResourceTestLoader(t, true, &ResourceUsage{MemorySize: 10, DiskSize: 2})
 	initial := LoadResource{MemorySize: 20, DiskSize: 4}
-	loader.committedResource = initial
+	seedPacerReservation(&loader.pacer, initial)
 	reservePatch := mockey.Mock(tryReserveLoadingResource).Return(false).Build()
 	defer reservePatch.UnPatch()
 	releaseCalls := 0
@@ -4189,7 +3864,7 @@ func TestLoadingResourceTieredReservationFailure(t *testing.T) {
 	result, err := loader.requestResourceWithSchema(context.Background(), nil, &querypb.SegmentLoadInfo{SegmentID: 1})
 	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
 	require.Zero(t, result.Resource)
-	require.Equal(t, initial, loader.committedResource)
+	require.Equal(t, initial, loader.pacer.reserved)
 	require.Zero(t, releaseCalls)
 }
 
@@ -4218,16 +3893,101 @@ func TestLoadingResourceConcurrentCommit(t *testing.T) {
 	close(errs)
 	require.Len(t, results, 2)
 	require.Len(t, errs, 6)
-	require.Equal(t, uint64(800), loader.committedResource.MemorySize)
+	require.Equal(t, uint64(800), loader.pacer.reserved.MemorySize)
 	for err := range errs {
 		require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
 	}
 	for result := range results {
-		reservation := &loadResourceReservation{loader: loader, result: result}
+		reservation := result.admission
 		reservation.Release()
 		reservation.Release()
 	}
-	require.Zero(t, loader.committedResource)
+	require.Zero(t, loader.pacer.reserved)
+}
+
+func TestSegmentLoadPacerIndependentPeakReleaseOrder(t *testing.T) {
+	for _, first := range []int{0, 1} {
+		t.Run(strconv.Itoa(first), func(t *testing.T) {
+			usage := &ResourceUsage{MemorySize: 350, DiskSize: 30}
+			loader := newResourceTestLoader(t, false, usage)
+			var reservations []*loadAdmission
+			for i := 0; i < 2; i++ {
+				result, err := loader.requestResource(context.Background(), &querypb.SegmentLoadInfo{SegmentID: 1})
+				require.NoError(t, err)
+				reservations = append(reservations, result.admission)
+			}
+			require.Equal(t, LoadResource{MemorySize: 700, DiskSize: 60}, loader.pacer.reserved)
+			_, err := loader.requestResource(context.Background(), &querypb.SegmentLoadInfo{SegmentID: 1})
+			require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+			// The caller's plan/summary can be discarded or changed after admission.
+			usage.MemorySize = 0
+			reservations[first].Release()
+			reservations[first].Release()
+			require.Equal(t, LoadResource{MemorySize: 350, DiskSize: 30}, loader.pacer.reserved)
+			reservations[1-first].Release()
+			require.Zero(t, loader.pacer.reserved)
+		})
+	}
+}
+
+func TestSegmentLoadPacerReleaseUsesCapturedTieredPolicy(t *testing.T) {
+	loader := newResourceTestLoader(t, true, &ResourceUsage{MemorySize: 10})
+	reservePatch := mockey.Mock(tryReserveLoadingResource).Return(true).Build()
+	defer reservePatch.UnPatch()
+	released := 0
+	releasePatch := mockey.Mock(releaseLoadingResource).To(func(resource LoadResource) {
+		require.EqualValues(t, 10, resource.MemorySize)
+		released++
+	}).Build()
+	defer releasePatch.UnPatch()
+	result, err := loader.requestResource(context.Background(), &querypb.SegmentLoadInfo{SegmentID: 1})
+	require.NoError(t, err)
+	require.NoError(t, paramtable.Get().Save(paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.Key, "false"))
+	var workers sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			result.admission.Release()
+		}()
+	}
+	workers.Wait()
+	require.Equal(t, 1, released)
+	require.Zero(t, loader.pacer.reserved)
+}
+
+func TestSegmentLoadPacerRejectsOverflow(t *testing.T) {
+	usage := &ResourceUsage{MemorySize: ^uint64(0)}
+	loader := newResourceTestLoader(t, false, usage)
+	_, err := loader.requestResource(context.Background(), &querypb.SegmentLoadInfo{SegmentID: 1})
+	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+	require.Zero(t, loader.pacer.reserved)
+}
+
+func TestSegmentLoadPacerRejectsUnsignedOverflowBeforeCache(t *testing.T) {
+	for _, resource := range []LoadResource{{MemorySize: math.MaxUint64}, {DiskSize: math.MaxInt64 + 1}} {
+		loader := &segmentLoader{}
+		reserve := mockey.Mock(tryReserveLoadingResource).To(func(LoadResource) bool { t.Fatal("must reject before CGo"); return true }).Build()
+		_, err := loader.pacer.Admit(context.Background(), loader.duf, &ResourceUsage{MemorySize: resource.MemorySize, DiskSize: resource.DiskSize}, 0, &querypb.SegmentLoadInfo{SegmentID: 1})
+		reserve.UnPatch()
+		require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+		require.Zero(t, loader.pacer.reserved)
+	}
+}
+
+func TestPlanGPUCheckSkipsEmptyIndexDiff(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, DataType: schemapb.DataType_FloatVector}}}
+	info := &querypb.SegmentLoadInfo{IndexInfos: []*querypb.FieldIndexInfo{{FieldID: 100, IndexFilePaths: []string{"index"}, IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "GPU_CAGRA"}}}}}
+	estimate := mockey.Mock(loadresource.EstimateIndexLoadResource).Return(loadresource.IndexResourceUsage{MaxMemoryBytes: 80}, nil).Build()
+	defer estimate.UnPatch()
+	sizes, err := estimatePlanGPUResources(context.Background(), schema, info, false)
+	require.NoError(t, err)
+	require.Empty(t, sizes)
+	require.Zero(t, estimate.Times())
+	sizes, err = estimatePlanGPUResources(context.Background(), schema, info, true)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{80}, sizes)
+	require.Equal(t, 1, estimate.Times())
 }
 
 func TestLoadBloomFilterSetVarCharBounds(t *testing.T) {
@@ -4255,4 +4015,9 @@ func TestLoadBloomFilterSetVarCharBounds(t *testing.T) {
 	assert.Nil(t, bfs.GetMaxPk())
 	assert.True(t, bfs.MayPkExist(storage.NewLocationsCache(alice)))
 	assert.Equal(t, []bool{true}, bfs.BatchPkExist(storage.NewBatchLocationsCache([]storage.PrimaryKey{alice})))
+}
+
+func seedPacerReservation(p *segmentLoadPacer, resource LoadResource) {
+	p.ledger = loadLedger{active: 1, total: loadDemand{fixed: resource}}
+	p.reserved = resource
 }

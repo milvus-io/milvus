@@ -1,0 +1,191 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package segcore
+
+/*
+#cgo pkg-config: milvus_core
+#include "segcore/segment_c.h"
+*/
+import "C"
+
+import (
+	"context"
+	"runtime"
+	"unsafe"
+
+	"google.golang.org/protobuf/proto"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/cgo"
+	"github.com/milvus-io/milvus/internal/util/schemautil"
+	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+)
+
+// SegmentLoadPlan owns native planning metadata. The caller must keep the
+// segment pinned through Execute and Close; these methods are not concurrent.
+type SegmentLoadPlan struct {
+	handle          C.CSegmentLoadPlan
+	estimateOptions loadresource.SegmentLoadingEstimateOptions
+	// HasIndexLoads includes new and replacement indexes, not retained indexes.
+	HasIndexLoads bool
+	// AddedUsage is the unfiltered size of new native allocations before retiring old
+	// resources. Timestamp and interim index estimates are accounted separately.
+	AddedUsage loadresource.LoadResource
+	// SharedOverhead is uncapped demand, excluded from NativeLoading.
+	SharedOverhead loadresource.LoadResource
+	// NativeLoading contains private native costs after applying tiered policy.
+	NativeLoading loadresource.SegmentResourceUsage
+}
+
+// PrepareSegmentLoadPlan performs cancellable metadata I/O before admission.
+// initial selects initial Load rather than Reopen; schemaVersion is the native
+// collection schema version associated with schema.
+func PrepareSegmentLoadPlan(ctx context.Context, segment CSegment, schema *schemapb.CollectionSchema, schemaVersion uint64, info *querypb.SegmentLoadInfo, initial bool) (*SegmentLoadPlan, error) {
+	return prepareSegmentLoadPlan(ctx, segment, schema, schemaVersion, info, initial, nil)
+}
+
+// PrepareReadStateLoadPlan captures the same immutable collection scope as Reopen.
+// The caller keeps the collection and private segment alive through execution.
+func PrepareReadStateLoadPlan(ctx context.Context, segment CSegment, req *ReopenRequest) (*SegmentLoadPlan, error) {
+	return prepareSegmentLoadPlan(ctx, segment, req.Collection.Schema(), 0, req.LoadInfo, false, req)
+}
+
+func prepareSegmentLoadPlan(ctx context.Context, segment CSegment, schema *schemapb.CollectionSchema, schemaVersion uint64, info *querypb.SegmentLoadInfo, initial bool, scope *ReopenRequest) (*SegmentLoadPlan, error) {
+	var loadBlob, schemaBlob []byte
+	var loadPtr *C.uint8_t
+	var schemaPtr unsafe.Pointer
+	var manifest *packed.LoadManifest
+	var collection C.CCollection
+	var loadFields *C.int64_t
+	var fieldCount C.int64_t
+	if scope != nil {
+		collection = scope.Collection.rawPointer()
+		fieldCount = C.int64_t(len(scope.LoadFields))
+		if len(scope.LoadFields) > 0 {
+			loadFields = (*C.int64_t)(unsafe.Pointer(&scope.LoadFields[0]))
+		}
+		defer runtime.KeepAlive(scope)
+	}
+	if !initial {
+		if info != nil {
+			info.EstimatedBytesPerRow = loadresource.EstimateBytesPerRow(schema, info)
+			manifest = packed.LoadManifestFromContext(ctx, info.GetManifestPath())
+		}
+		converted, err := convertToSegcoreSegmentLoadInfo(info, manifest, packed.ManifestReadReopen)
+		if err != nil {
+			return nil, err
+		}
+		if scope != nil {
+			converted.FieldHints = scope.FieldHints
+		}
+		loadBlob, err = proto.Marshal(converted)
+		if err != nil {
+			return nil, err
+		}
+		if scope == nil {
+			schemaBlob, err = schemautil.MarshalCollectionSchemaForNative(schema)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if len(loadBlob) == 0 || (scope == nil && len(schemaBlob) == 0) {
+			return nil, merr.WrapErrServiceInternalMsg("empty load plan metadata")
+		}
+		loadPtr = (*C.uint8_t)(unsafe.Pointer(&loadBlob[0]))
+		if len(schemaBlob) > 0 {
+			schemaPtr = unsafe.Pointer(&schemaBlob[0])
+		}
+	}
+	defer runtime.KeepAlive(loadBlob)
+	defer runtime.KeepAlive(schemaBlob)
+	defer runtime.KeepAlive(manifest)
+	future := cgo.Async(ctx, func() cgo.CFuturePtr {
+		return cgo.CFuturePtr(C.AsyncPrepareSegmentLoadPlan(C.CSegmentInterface(segment.RawPointer()), loadPtr, C.int64_t(len(loadBlob)), schemaPtr, C.int64_t(len(schemaBlob)), C.uint64_t(schemaVersion), manifest.Native(), collection, loadFields, fieldCount))
+	}, cgo.WithName("prepare-segment-load-plan"))
+	defer future.Release()
+	ptr, err := future.BlockAndLeakyGet()
+	if err != nil {
+		return nil, err
+	}
+	plan := &SegmentLoadPlan{handle: C.CSegmentLoadPlan(ptr)}
+	options := loadresource.DefaultSegmentLoadingEstimateOptions()
+	request, err := loadresource.MarshalPreparedResourceEstimateRequest(ctx, schema, info, options)
+	if err != nil {
+		plan.Close()
+		return nil, err
+	}
+	var estimate C.CSegmentLoadEstimate
+	status := C.EstimatePreparedSegmentLoad(plan.handle, (*C.uint8_t)(unsafe.Pointer(&request[0])), C.uint64_t(len(request)), C.double(options.TextIndexExpansionFactor), C.double(options.JSONKeyStatsExpansionFactor), &estimate)
+	if err := ConsumeCStatusIntoError(&status); err != nil {
+		plan.Close()
+		return nil, err
+	}
+	plan.HasIndexLoads = bool(estimate.has_index_loads)
+	plan.AddedUsage = nativeLoadResource(estimate.profile.added_usage)
+	if !options.TieredEvictionEnabled {
+		plan.SharedOverhead = nativeLoadResource(estimate.profile.shared_overhead)
+	}
+	plan.NativeLoading = loadresource.PreparedNativeLoadingResource(
+		plan.AddedUsage, nativeLoadResource(estimate.profile.private_overhead),
+		uint64(estimate.timestamp_memory_bytes), uint64(estimate.interim_index_bytes),
+		uint64(estimate.local_text_build_memory_bytes), int(estimate.mmap_field_count), options)
+	plan.estimateOptions = options
+	return plan, nil
+}
+
+func nativeLoadResource(usage C.CLoadResourceUsage) loadresource.LoadResource {
+	return loadresource.LoadResource{MemorySize: uint64(usage.memory_bytes), DiskSize: uint64(usage.disk_bytes)}
+}
+
+// EstimateLoadingResource adds Go companion costs to private native costs for callers that reserve them
+// together with the native plan, using the configuration captured during preparation.
+func (p *SegmentLoadPlan) EstimateLoadingResource(schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) loadresource.SegmentResourceUsage {
+	return loadresource.PreparedLoadingResource(schema, info, p.NativeLoading, p.estimateOptions)
+}
+
+// Execute returns a retriable error if another update invalidated this plan.
+// Waiting for the future joins native work before the caller releases its reservation.
+func (p *SegmentLoadPlan) Execute(ctx context.Context) error {
+	if p.handle == nil {
+		return merr.WrapErrServiceInternalMsg("load plan is closed")
+	}
+	future := cgo.Async(ctx, func() cgo.CFuturePtr {
+		return cgo.CFuturePtr(C.AsyncExecuteSegmentLoadPlan(p.handle))
+	}, cgo.WithName("execute-segment-load-plan"))
+	defer future.Release()
+	result, err := future.BlockAndLeakyGet()
+	if err != nil {
+		return err
+	}
+	defer C.ReleaseSegmentLoadPlanResult(result)
+	if !bool(*(*C.bool)(result)) {
+		return merr.WrapErrServiceNotReadyMsg("segment load plan became stale; prepare and reserve again")
+	}
+	return nil
+}
+
+// Close releases metadata only, after execution has stopped. It never drops
+// resources already published by the segment.
+func (p *SegmentLoadPlan) Close() {
+	if p.handle != nil {
+		C.ReleaseSegmentLoadPlan(p.handle)
+		p.handle = nil
+	}
+}

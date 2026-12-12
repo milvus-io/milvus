@@ -41,6 +41,12 @@ func (l *queryViewPhysicalSegmentLoader) Load(ctx context.Context, info *querypb
 	if err != nil {
 		return nil, err
 	}
+	var admission segments.LoadResourceReservation
+	defer func() {
+		if admission != nil {
+			admission.Release()
+		}
+	}()
 	releaseOnFailure := true
 	defer func() {
 		if releaseOnFailure {
@@ -61,7 +67,8 @@ func (l *queryViewPhysicalSegmentLoader) Load(ctx context.Context, info *querypb
 	})
 	g.Go(func() error {
 		startedAt := time.Now()
-		err := l.loader.LoadSegment(gctx, loaded, info)
+		var err error
+		admission, err = l.loader.LoadSegment(gctx, loaded, info)
 		physicalloadsegmentStage.Observe(time.Since(startedAt), stage.Outcome(err))
 		if timing != nil {
 			timing.LoadSegment = time.Since(startedAt)
@@ -121,18 +128,19 @@ func (l realQVSegmentLoader) NewSegment(ctx context.Context, collection qnview.C
 	}, nil
 }
 
-func (l realQVSegmentLoader) LoadSegment(ctx context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo) error {
+func (l realQVSegmentLoader) LoadSegment(ctx context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo) (segments.LoadResourceReservation, error) {
 	if info.GetLevel() == datapb.SegmentLevel_L0 {
-		return nil
+		return nil, nil
 	}
 	local, err := asQVLocalSegment(segment)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if err := l.loader.LoadSegment(ctx, local.segment, info); err != nil {
-		return err
+	admission, err := l.loader.LoadSegment(ctx, local.segment, info)
+	if err != nil {
+		return admission, err
 	}
-	return local.segment.(*segments.LocalSegment).ValidateQueryViewFields(local.collection)
+	return admission, local.segment.(*segments.LocalSegment).ValidateQueryViewFields(local.collection)
 }
 
 func (l realQVSegmentLoader) LoadDeltaLogs(ctx context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo) error {
@@ -255,7 +263,7 @@ func (l *queryViewPhysicalSegmentLoader) PrepareReadState(ctx context.Context, s
 	if err := l.loader.LoadDeltaLogs(ctx, transform.segment, info); err != nil {
 		return nil, err
 	}
-	return transform.QuerySegment().(*segments.LocalSegment).PrepareReadState(ctx, reuse, info, collection.Collection())
+	return l.loader.PrepareReadState(ctx, transform.QuerySegment().(*segments.LocalSegment), reuse, info, collection.Collection())
 }
 
 func (l *queryViewPhysicalSegmentLoader) AdoptReadState(segment qnview.TransformSegment, read segments.ReadState) error {
@@ -269,3 +277,7 @@ var (
 	physicaldeltaStage       = stage.New("queryNode", "physical_load", "delta")
 	physicalpkStage          = stage.New("queryNode", "physical_load", "pk")
 )
+
+func (l realQVSegmentLoader) PrepareReadState(ctx context.Context, segment *segments.LocalSegment, reuse segments.ReadState, info *querypb.SegmentLoadInfo, collection *segments.Collection) (segments.ReadState, error) {
+	return l.loader.PrepareReadState(ctx, segment, reuse, info, collection)
+}

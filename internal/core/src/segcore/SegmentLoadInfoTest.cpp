@@ -26,6 +26,8 @@
 
 #include "NamedType/underlying_functionalities.hpp"
 #include "common/Common.h"
+#include "cachinglayer/TieredStorageConfig.h"
+#include "storage/MmapManager.h"
 #include "common/Consts.h"
 #include "common/Schema.h"
 #include "common/Types.h"
@@ -93,6 +95,23 @@ LoadFieldsFor(const SchemaPtr& schema) {
     return std::make_shared<const SealedFieldLayout>(
         schema, LoadScope::FromLegacySchema(*schema));
 }
+// These tests plan real interim builds, so provide collection index definitions
+// independently of the per-segment persisted index artifacts.
+SealedFieldLayoutPtr
+WithInterimIndexDefinitions(const SealedFieldLayoutPtr& fields) {
+    std::map<FieldId, FieldIndexMeta> definitions;
+    for (const auto id : fields->get_field_ids()) {
+        if (IsVectorDataType((*fields)[id].get_data_type())) {
+            definitions.emplace(
+                id,
+                FieldIndexMeta(
+                    id, {{"index_type", "HNSW"}, {"metric_type", "L2"}}, {}));
+        }
+    }
+    return fields->WithIndexMeta(
+        std::make_shared<CollectionIndexMeta>(1024, std::move(definitions)));
+}
+
 std::shared_ptr<const PublishedSegmentState>
 ExistingSnapshot(const SealedFieldLayoutPtr& fields,
                  std::initializer_list<FieldId> raw_fields = {},
@@ -280,6 +299,38 @@ TEST_F(SegmentLoadInfoTest, MoveConstructor) {
     EXPECT_EQ(info2.GetNumOfRows(), 10000);
 }
 
+TEST_F(SegmentLoadInfoTest, IndexMmapAcceptsGoBooleanAliases) {
+    for (const auto field_id : {100, 101}) {
+        auto* index = proto_.add_index_infos();
+        index->set_fieldid(field_id);
+        auto* type = index->add_index_params();
+        type->set_key("index_type");
+        type->set_value(field_id == 100 ? "STL_SORT" : "IVF_SQ8");
+        auto* setting = index->add_index_params();
+        setting->set_key("mmap.enabled");
+        for (const auto value : {"1",
+                                 "t",
+                                 "T",
+                                 "true",
+                                 "TRUE",
+                                 "True",
+                                 "0",
+                                 "f",
+                                 "F",
+                                 "false",
+                                 "FALSE",
+                                 "False"}) {
+            SCOPED_TRACE(value);
+            setting->set_value(value);
+            SegmentLoadInfo info(proto_, schema_);
+            const auto load = info.ConvertFieldIndexInfoToLoadIndexInfo(
+                index, proto_.segmentid(), LoadFieldsFor(schema_));
+            EXPECT_EQ(load.enable_mmap,
+                      value[0] == '1' || value[0] == 't' || value[0] == 'T');
+        }
+    }
+}
+
 TEST_F(SegmentLoadInfoTest, CopyAssignment) {
     SegmentLoadInfo info1(proto_, schema_);
     proto::segcore::SegmentLoadInfo empty_proto;
@@ -372,6 +423,30 @@ TEST_F(SegmentLoadInfoTest,
     EXPECT_EQ(load_index_info.index_store_path_version,
               proto::index::IndexStorePathVersion::
                   INDEX_STORE_PATH_VERSION_COLLECTION_ROOTED);
+}
+
+TEST_F(SegmentLoadInfoTest, IndexEncryptionSurvivesConversionAndCopies) {
+    SegmentLoadInfo info(proto_, schema_);
+    auto metadata = proto_.index_infos(0);
+    for (const auto state : {proto::index::INDEX_ENCRYPTION_UNKNOWN,
+                             proto::index::INDEX_ENCRYPTION_PLAIN,
+                             proto::index::INDEX_ENCRYPTION_ENCRYPTED}) {
+        metadata.set_encryption_state(state);
+        const auto converted = info.ConvertFieldIndexInfoToLoadIndexInfo(
+            &metadata, proto_.segmentid(), LoadFieldsFor(schema_));
+        const std::optional<bool> expected =
+            state == proto::index::INDEX_ENCRYPTION_UNKNOWN
+                ? std::nullopt
+                : std::optional<bool>(state ==
+                                      proto::index::INDEX_ENCRYPTION_ENCRYPTED);
+        EXPECT_EQ(converted.encrypted, expected);
+        LoadIndexInfo copied(converted);
+        EXPECT_EQ(copied.encrypted, expected);
+        LoadIndexInfo assigned{};
+        assigned.encrypted = true;
+        assigned = converted;
+        EXPECT_EQ(assigned.encrypted, expected);
+    }
 }
 
 TEST_F(SegmentLoadInfoTest, BuildCacheDefersFileAwareResourceEstimate) {
@@ -506,8 +581,7 @@ TEST_F(SegmentLoadInfoTest,
     ASSERT_TRUE(diff.indexes_to_replace.count(FieldId(101)) > 0);
     ASSERT_EQ(diff.indexes_to_replace[FieldId(101)].size(), 1);
     EXPECT_EQ(diff.indexes_to_replace[FieldId(101)][0].index_id, 2001);
-    EXPECT_EQ(diff.indexes_to_drop.size(), 1);
-    EXPECT_TRUE(diff.indexes_to_drop.count(FieldId(101)) > 0);
+    EXPECT_TRUE(diff.indexes_to_drop.empty());
 }
 
 TEST_F(SegmentLoadInfoTest,
@@ -1659,6 +1733,102 @@ CreateSchemaWithTextMatchField() {
     return schema;
 }
 
+TEST_F(SegmentLoadInfoTest, IndexLoadPoliciesStayCaptured) {
+    proto_.clear_manifest_path();
+    auto& config = SegcoreConfig::default_config();
+    auto& cache = cachinglayer::TieredStorageConfig::GetInstance();
+    const auto saved_lazy = config.get_lazy_index_slot_enabled();
+    const auto saved_warmup = cache.warmup_policies();
+    auto restore = folly::makeGuard([&] {
+        config.set_lazy_index_slot_enabled(saved_lazy);
+        cache.SetWarmupPolicies(saved_warmup);
+    });
+    config.set_lazy_index_slot_enabled(true);
+    auto policies = saved_warmup;
+    policies.vectorIndexCacheWarmupPolicy = CacheWarmupPolicy_Disable;
+    cache.SetWarmupPolicies(policies);
+    const auto fields = LoadFieldsFor(schema_);
+    SegmentLoadInfo info(proto_, fields);
+    const auto diff = info.GetLoadDiff(fields);
+    const auto& action = diff.indexes_to_load.at(FieldId(101)).front();
+    EXPECT_TRUE(action.use_lazy_slot);
+    EXPECT_EQ(action.warmup_policy, "disable");
+    auto copy = action;
+    LoadIndexInfo assigned;
+    assigned = action;
+    EXPECT_TRUE(copy.use_lazy_slot);
+    EXPECT_TRUE(assigned.use_lazy_slot);
+
+    config.set_lazy_index_slot_enabled(false);
+    policies.vectorIndexCacheWarmupPolicy = CacheWarmupPolicy_Sync;
+    cache.SetWarmupPolicies(policies);
+    EXPECT_TRUE(action.use_lazy_slot);
+    EXPECT_EQ(action.warmup_policy, "disable");
+    const auto next = info.GetLoadDiff(fields);
+    const auto& next_action = next.indexes_to_load.at(FieldId(101)).front();
+    EXPECT_FALSE(next_action.use_lazy_slot);
+    EXPECT_EQ(next_action.warmup_policy, "sync");
+}
+
+TEST_F(SegmentLoadInfoTest, TextIndexPoliciesStayCaptured) {
+    auto schema = CreateSchemaWithTextMatchField();
+    const auto fields = LoadFieldsFor(schema);
+    auto& mmap = storage::MmapManager::GetInstance().GetMmapConfig();
+    auto& config = SegcoreConfig::default_config();
+    auto& cache = cachinglayer::TieredStorageConfig::GetInstance();
+    const auto saved_mmap = mmap.scalar_index_enable_mmap;
+    const auto saved_path = mmap.mmap_path;
+    const auto saved_lazy = config.get_lazy_index_slot_enabled();
+    const auto saved_warmup = cache.warmup_policies();
+    auto restore = folly::makeGuard([&] {
+        mmap.scalar_index_enable_mmap = saved_mmap;
+        mmap.mmap_path = saved_path;
+        config.set_lazy_index_slot_enabled(saved_lazy);
+        cache.SetWarmupPolicies(saved_warmup);
+    });
+    mmap.scalar_index_enable_mmap = true;
+    mmap.mmap_path = "/tmp/planned-text-index";
+    config.set_lazy_index_slot_enabled(true);
+    auto warmup = saved_warmup;
+    warmup.scalarIndexCacheWarmupPolicy = CacheWarmupPolicy_Disable;
+    cache.SetWarmupPolicies(warmup);
+
+    proto::segcore::SegmentLoadInfo proto;
+    proto.set_segmentid(100);
+    proto.set_num_of_rows(100);
+    proto.add_binlog_paths()->set_fieldid(100);
+    SegmentLoadInfo info(proto, fields);
+    const auto builds = info.GetLoadDiff(fields);
+    const auto& build = builds.text_indexes_to_create.at(FieldId(102));
+    EXPECT_TRUE(build.enable_mmap);
+    EXPECT_EQ(build.mmap_dir_path, mmap.mmap_path);
+
+    (*proto.mutable_textstatslogs())[102].set_fieldid(102);
+    SegmentLoadInfo indexed(proto, fields);
+    const auto loads = indexed.GetLoadDiff(fields);
+    const auto& load = loads.text_indexes_to_load.at(FieldId(102));
+    EXPECT_TRUE(load.lazy);
+    EXPECT_EQ(load.info->warmup_policy(), "disable");
+
+    mmap.scalar_index_enable_mmap = false;
+    mmap.mmap_path = "/tmp/changed-text-index";
+    config.set_lazy_index_slot_enabled(false);
+    warmup.scalarIndexCacheWarmupPolicy = CacheWarmupPolicy_Sync;
+    cache.SetWarmupPolicies(warmup);
+    EXPECT_TRUE(build.enable_mmap);
+    EXPECT_EQ(build.mmap_dir_path, "/tmp/planned-text-index");
+    EXPECT_TRUE(load.lazy);
+    EXPECT_EQ(load.info->warmup_policy(), "disable");
+    const auto new_builds = info.GetLoadDiff(fields);
+    EXPECT_FALSE(
+        new_builds.text_indexes_to_create.at(FieldId(102)).enable_mmap);
+    const auto new_loads = indexed.GetLoadDiff(fields);
+    EXPECT_FALSE(new_loads.text_indexes_to_load.at(FieldId(102)).lazy);
+    EXPECT_EQ(
+        new_loads.text_indexes_to_load.at(FieldId(102)).info->warmup_policy(),
+        "sync");
+}
+
 TEST_F(SegmentLoadInfoTest, SetTextIndexCreatedAndHas) {
     // Test SetTextIndexCreated/HasTextIndexCreated tracking
     proto::segcore::SegmentLoadInfo proto;
@@ -1772,7 +1942,7 @@ TEST_F(SegmentLoadInfoTest, GetLoadDiffTextIndexesFromStats) {
     EXPECT_TRUE(diff.text_indexes_to_load.count(FieldId(101)) > 0);
 
     // Verify the converted LoadTextIndexInfo
-    auto& load_info = diff.text_indexes_to_load[FieldId(101)];
+    auto& load_info = diff.text_indexes_to_load[FieldId(101)].info;
     EXPECT_NE(load_info, nullptr);
     EXPECT_EQ(load_info->fieldid(), 101);
     EXPECT_EQ(load_info->version(), 1);
@@ -1957,7 +2127,7 @@ TEST_F(SegmentLoadInfoTest, ComputeDiffTextIndexReplacesLocalReader) {
     const auto diff = current.ComputeDiff(target, LoadFieldsFor(schema));
 
     ASSERT_EQ(diff.text_indexes_to_load.count(field_id), 1);
-    EXPECT_EQ(diff.text_indexes_to_load.at(field_id)->buildid(), 5001);
+    EXPECT_EQ(diff.text_indexes_to_load.at(field_id).info->buildid(), 5001);
     EXPECT_TRUE(diff.text_indexes_to_create.empty());
 }
 
@@ -2090,8 +2260,8 @@ TEST_F(SegmentLoadInfoTest, LoadDiffHasChangesWithTextIndexesToLoad) {
     LoadDiff diff;
     EXPECT_FALSE(diff.HasChanges());
 
-    diff.text_indexes_to_load[FieldId(101)] =
-        std::make_shared<proto::indexcgo::LoadTextIndexInfo>();
+    diff.text_indexes_to_load[FieldId(101)] = PreparedTextIndexLoad::Prepare(
+        std::make_shared<proto::indexcgo::LoadTextIndexInfo>());
     EXPECT_TRUE(diff.HasChanges());
 }
 
@@ -2100,16 +2270,16 @@ TEST_F(SegmentLoadInfoTest, LoadDiffHasChangesWithTextIndexesToCreate) {
     LoadDiff diff;
     EXPECT_FALSE(diff.HasChanges());
 
-    diff.text_indexes_to_create.insert(FieldId(102));
+    diff.text_indexes_to_create.emplace(FieldId(102), TextIndexBuildInfo{});
     EXPECT_TRUE(diff.HasChanges());
 }
 
 TEST_F(SegmentLoadInfoTest, LoadDiffToStringIncludesTextIndexes) {
     // Test that ToString includes text index fields
     LoadDiff diff;
-    diff.text_indexes_to_load[FieldId(101)] =
-        std::make_shared<proto::indexcgo::LoadTextIndexInfo>();
-    diff.text_indexes_to_create.insert(FieldId(102));
+    diff.text_indexes_to_load[FieldId(101)] = PreparedTextIndexLoad::Prepare(
+        std::make_shared<proto::indexcgo::LoadTextIndexInfo>());
+    diff.text_indexes_to_create.emplace(FieldId(102), TextIndexBuildInfo{});
 
     std::string str = diff.ToString();
     EXPECT_TRUE(str.find("text_indexes_to_load") != std::string::npos);
@@ -2262,6 +2432,7 @@ TEST_F(SegmentLoadInfoTest, ComputeDiffJsonStatsNewSameReplaceDropAndSkip) {
     auto new_diff = current_info.ComputeDiff(new_info, LoadFieldsFor(schema_));
     EXPECT_EQ(new_diff.json_stats_to_load.size(), 1);
     EXPECT_TRUE(new_diff.json_stats_to_load.count(FieldId(103)) > 0);
+    EXPECT_TRUE(new_diff.json_stats_to_drop.empty());
 
     (*new_proto.mutable_jsonkeystatslogs())[102].set_version(2);
     SegmentLoadInfo replace_info(new_proto, schema_);
@@ -2269,6 +2440,7 @@ TEST_F(SegmentLoadInfoTest, ComputeDiffJsonStatsNewSameReplaceDropAndSkip) {
         current_info.ComputeDiff(replace_info, LoadFieldsFor(schema_));
     EXPECT_EQ(replace_diff.json_stats_to_replace.size(), 1);
     EXPECT_TRUE(replace_diff.json_stats_to_replace.count(FieldId(102)) > 0);
+    EXPECT_TRUE(replace_diff.json_stats_to_drop.empty());
 
     proto::segcore::SegmentLoadInfo drop_proto;
     drop_proto.set_segmentid(100);
@@ -2411,9 +2583,8 @@ TEST_F(SegmentLoadInfoTest, ComputeDiffIndexReplace) {
 
     // Not in indexes_to_load
     EXPECT_TRUE(diff.indexes_to_load.empty());
-    // Old index should be dropped
-    EXPECT_EQ(diff.indexes_to_drop.size(), 1);
-    EXPECT_TRUE(diff.indexes_to_drop.count(FieldId(101)) > 0);
+    // Replacement retires the old index without a separate field drop.
+    EXPECT_TRUE(diff.indexes_to_drop.empty());
 }
 
 TEST_F(SegmentLoadInfoTest, ComputeDiffIndexReplaceMixed) {
@@ -2488,16 +2659,12 @@ TEST_F(SegmentLoadInfoTest, ComputeDiffIndexReplaceMixed) {
     EXPECT_TRUE(diff.indexes_to_load.count(FieldId(102)) == 0);
     EXPECT_TRUE(diff.indexes_to_replace.count(FieldId(102)) == 0);
 
-    // Old index_id=1001 for field 101 should be dropped
-    EXPECT_EQ(diff.indexes_to_drop.size(), 1);
-    EXPECT_TRUE(diff.indexes_to_drop.count(FieldId(101)) > 0);
+    // Replacement retires the old index without a separate field drop.
+    EXPECT_TRUE(diff.indexes_to_drop.empty());
 }
 
 TEST_F(SegmentLoadInfoTest, ComputeDiffIndexReplaceDropConflict) {
-    // Verify that when a field has both indexes_to_replace and indexes_to_drop,
-    // the drop should be skipped during ApplyLoadDiff to avoid dropping the
-    // just-loaded replacement index. ComputeDiff correctly produces both entries;
-    // ApplyLoadDiff filters the drop.
+    // Planning must exclude the drop of a replacement before Execute runs.
 
     // Current: field 101 has index 1001
     proto::segcore::SegmentLoadInfo current_proto;
@@ -2527,25 +2694,11 @@ TEST_F(SegmentLoadInfoTest, ComputeDiffIndexReplaceDropConflict) {
     SegmentLoadInfo new_info(new_proto, schema_);
     auto diff = current_info.ComputeDiff(new_info, LoadFieldsFor(schema_));
 
-    // ComputeDiff should produce BOTH replace and drop for field 101
     EXPECT_TRUE(diff.indexes_to_replace.count(FieldId(101)) > 0);
-    EXPECT_TRUE(diff.indexes_to_drop.count(FieldId(101)) > 0);
+    EXPECT_TRUE(diff.indexes_to_drop.empty());
 
     // Verify the replacement has the correct new index_id
     EXPECT_EQ(diff.indexes_to_replace[FieldId(101)][0].index_id, 2001);
-
-    // Simulate the ApplyLoadDiff filter: fields with replace should be skipped
-    // in the drop loop
-    std::vector<FieldId> actually_dropped;
-    for (auto field_id : diff.indexes_to_drop) {
-        if (diff.indexes_to_replace.count(field_id) > 0 ||
-            diff.indexes_to_load.count(field_id) > 0) {
-            continue;
-        }
-        actually_dropped.push_back(field_id);
-    }
-    // Field 101 has a replacement, so it should NOT be dropped
-    EXPECT_TRUE(actually_dropped.empty());
 }
 
 TEST_F(SegmentLoadInfoTest, ComputeDiffDropsJsonIndexByNestedPath) {
@@ -4398,6 +4551,20 @@ TEST_F(SegmentLoadInfoTest, SparseColumnRequiresRawDataUntilBM25IndexExists) {
     EXPECT_TRUE(ColumnGroupFieldPresent(with_index.column_groups_to_load,
                                         ordinary.get()));
 
+    // Prepared diffs must keep the source function identity across schema changes.
+    auto ordinary_schema = collection;
+    ordinary_schema.clear_functions();
+    const auto ordinary_fields =
+        LoadFieldsFor(Schema::ParseFrom(ordinary_schema));
+    SegmentLoadInfo ordinary_target(proto, ordinary_fields);
+    ordinary_target.SetColumnGroupsForTesting(group);
+    const auto snapshot = ExistingSnapshot(fields);
+    const auto captured = LoadDiffInputState::Capture(snapshot.get());
+    const auto schema_restore = indexed.ComputeDiffFromState(
+        ordinary_target, ordinary_fields, captured);
+    EXPECT_TRUE(ColumnGroupFieldPresent(schema_restore.column_groups_to_replace,
+                                        sparse.get()));
+
     index->clear_index_file_paths();
     SegmentLoadInfo without_index(proto, fields);
     without_index.SetColumnGroupsForTesting(group);
@@ -4788,9 +4955,39 @@ TEST(SealedFieldLayoutTest, OrdinaryStructProjectionRespectsLoadScope) {
               (std::vector<FieldId>{FieldId(201), FieldId(202)}));
 }
 
+TEST_F(SegmentLoadInfoTest,
+       InterimPlanRequiresUsableCollectionIndexDefinition) {
+    proto_.clear_manifest_path();
+    proto_.clear_index_infos();
+    const auto original = LoadFieldsFor(schema_);
+    const auto vector = FieldId(101);
+    auto expect_plan = [&](const SealedFieldLayoutPtr& fields, bool expected) {
+        SegmentLoadInfo target(proto_, fields);
+        const auto diff = target.GetLoadDiff(fields);
+        ASSERT_FALSE(diff.binlogs_to_load.empty());
+        EXPECT_EQ(!diff.interim_indexes_to_build.empty(), expected);
+    };
+    expect_plan(original, false);
+    expect_plan(original->WithIndexMeta(empty_index_meta), false);
+    for (const std::string type : {"", "FLAT", "HNSW"}) {
+        SCOPED_TRACE(type);
+        std::map<std::string, std::string> params{{"metric_type", "L2"}};
+        if (!type.empty()) {
+            params.emplace("index_type", type);
+        }
+        std::map<FieldId, FieldIndexMeta> definitions;
+        definitions.emplace(vector,
+                            FieldIndexMeta(vector, std::move(params), {}));
+        auto fields =
+            original->WithIndexMeta(std::make_shared<CollectionIndexMeta>(
+                1024, std::move(definitions)));
+        expect_plan(fields, type == "HNSW");
+    }
+}
+
 TEST_F(SegmentLoadInfoTest, InterimPlanUsesTargetIndexBeforeLoading) {
     proto_.clear_manifest_path();
-    auto fields = LoadFieldsFor(schema_);
+    auto fields = WithInterimIndexDefinitions(LoadFieldsFor(schema_));
     SegmentLoadInfo indexed(proto_, fields);
     auto with_index = indexed.GetLoadDiff(fields);
     ASSERT_TRUE(with_index.indexes_to_load.contains(FieldId(101)));
@@ -4811,7 +5008,7 @@ TEST_F(SegmentLoadInfoTest, InterimPlanUsesTargetIndexBeforeLoading) {
 
 TEST_F(SegmentLoadInfoTest, InterimPlanExcludesRetainedAndReplacedIndexes) {
     proto_.clear_manifest_path();
-    auto fields = LoadFieldsFor(schema_);
+    auto fields = WithInterimIndexDefinitions(LoadFieldsFor(schema_));
     SegmentLoadInfo current(proto_, fields);
     proto_.mutable_binlog_paths(0)->mutable_binlogs(0)->set_log_path(
         "/path/to/new_binlog");
@@ -4840,7 +5037,7 @@ TEST_F(SegmentLoadInfoTest, InterimPlanDeduplicatesRawReloadActions) {
     proto_.clear_manifest_path();
     proto_.mutable_index_infos(0)->mutable_index_params(0)->set_value(
         knowhere::IndexEnum::INDEX_FAISS_IVFFLAT);
-    auto fields = LoadFieldsFor(schema_);
+    auto fields = WithInterimIndexDefinitions(LoadFieldsFor(schema_));
     SegmentLoadInfo current(proto_, fields);
     proto_.clear_index_infos();
     proto_.mutable_binlog_paths(0)->mutable_binlogs(0)->set_log_path(
@@ -4865,13 +5062,14 @@ TEST_F(SegmentLoadInfoTest, InterimPlanDeduplicatesRawReloadActions) {
 TEST_F(SegmentLoadInfoTest, InterimPlanRebuildsRetainedIndexOnlyOnReplace) {
     proto_.clear_manifest_path();
     proto_.clear_index_infos();
-    auto fields = LoadFieldsFor(schema_);
+    auto fields = WithInterimIndexDefinitions(LoadFieldsFor(schema_));
     SegmentLoadInfo current(proto_, fields);
     const auto snapshot = ExistingSnapshot(fields, {}, {FieldId(101)});
     // Unchanged binlogs keep the retained interim index; no rebuild planned.
     auto unchanged = current.ComputeDiff(current, fields, snapshot);
     EXPECT_TRUE(unchanged.binlogs_to_replace.empty());
     EXPECT_TRUE(unchanged.interim_indexes_to_build.empty());
+    EXPECT_TRUE(unchanged.interim_indexes_to_retire.empty());
     // Changed binlogs replace the column, so the retained interim index is
     // re-planned and rebuilt from the new column.
     proto_.mutable_binlog_paths(0)->mutable_binlogs(0)->set_log_path(
@@ -4879,12 +5077,14 @@ TEST_F(SegmentLoadInfoTest, InterimPlanRebuildsRetainedIndexOnlyOnReplace) {
     SegmentLoadInfo target(proto_, fields);
     auto replaced = current.ComputeDiff(target, fields, snapshot);
     ASSERT_EQ(replaced.binlogs_to_replace.size(), 1);
+    EXPECT_EQ(replaced.interim_indexes_to_retire,
+              (std::unordered_set<FieldId>{FieldId(101)}));
     EXPECT_EQ(replaced.interim_indexes_to_build,
               (std::vector<std::vector<FieldId>>{{FieldId(101)}}));
 }
 
 TEST_F(SegmentLoadInfoTest, InterimPlanKeepsCompactedManifestIndexIdentity) {
-    auto fields = LoadFieldsFor(schema_);
+    auto fields = WithInterimIndexDefinitions(LoadFieldsFor(schema_));
     auto groups = MakeExternalColumnGroups({{{"101"}, {"old.parquet"}}});
     SegmentLoadInfo current(proto_, fields);
     current.SetColumnGroupsForTesting(groups);
@@ -4904,7 +5104,7 @@ TEST_F(SegmentLoadInfoTest, InterimPlanKeepsCompactedManifestIndexIdentity) {
 TEST_F(SegmentLoadInfoTest, InterimPlanRetainsUnchangedExternalRawFields) {
     schema_->set_external_source("s3://external-bucket/table");
     proto_.clear_index_infos();
-    auto fields = LoadFieldsFor(schema_);
+    auto fields = WithInterimIndexDefinitions(LoadFieldsFor(schema_));
     SegmentLoadInfo initial(proto_, fields);
     auto groups = MakeExternalColumnGroups({{{"101"}, {"vec.parquet"}}});
     initial.SetColumnGroupsForTesting(groups);
@@ -5110,16 +5310,19 @@ TEST_F(SegmentLoadInfoTest, InterimPlanPreservesGroupBuildConcurrency) {
     proto_.clear_index_infos();
     const auto groups = MakeExternalColumnGroups(
         {{{"101", std::to_string(other_vec.get())}, {"vectors.parquet"}}});
-    const auto eager = std::make_shared<const SealedFieldLayout>(
-        schema_,
-        LoadScope({vec.get(), other_vec.get()}, {vec.get(), other_vec.get()}));
+    const auto eager =
+        WithInterimIndexDefinitions(std::make_shared<const SealedFieldLayout>(
+            schema_,
+            LoadScope({vec.get(), other_vec.get()},
+                      {vec.get(), other_vec.get()})));
     SegmentLoadInfo together(proto_, eager);
     together.SetColumnGroupsForTesting(groups);
     EXPECT_EQ(together.GetLoadDiff(eager).interim_indexes_to_build,
               (std::vector<std::vector<FieldId>>{{vec, other_vec}}));
 
-    const auto mixed = std::make_shared<const SealedFieldLayout>(
-        schema_, LoadScope({vec.get(), other_vec.get()}, {vec.get()}));
+    const auto mixed =
+        WithInterimIndexDefinitions(std::make_shared<const SealedFieldLayout>(
+            schema_, LoadScope({vec.get(), other_vec.get()}, {vec.get()})));
     SegmentLoadInfo separate(proto_, mixed);
     separate.SetColumnGroupsForTesting(groups);
     const auto split_plan = separate.GetLoadDiff(mixed);
@@ -5155,8 +5358,9 @@ TEST_F(SegmentLoadInfoTest, ExternalInterimGroupsFollowVectorIndexWarmup) {
         warmup->set_value(policy);
         auto schema = Schema::ParseFrom(schema_proto);
         schema->set_external_source("s3://bucket/table");
-        const auto fields = std::make_shared<const SealedFieldLayout>(
-            schema, LoadScope({101, 111}, {101, 111}));
+        const auto fields = WithInterimIndexDefinitions(
+            std::make_shared<const SealedFieldLayout>(
+                schema, LoadScope({101, 111}, {101, 111})));
         SegmentLoadInfo info(proto_, fields);
         info.SetColumnGroupsForTesting(groups);
         const auto plan = info.GetLoadDiff(fields);
@@ -5170,8 +5374,9 @@ TEST_F(SegmentLoadInfoTest, ExternalInterimGroupsFollowVectorIndexWarmup) {
                 EXPECT_EQ(group.size(), 1);
             }
         }
-        const auto mixed = std::make_shared<const SealedFieldLayout>(
-            schema, LoadScope({101, 111}, {101}));
+        const auto mixed = WithInterimIndexDefinitions(
+            std::make_shared<const SealedFieldLayout>(
+                schema, LoadScope({101, 111}, {101})));
         SegmentLoadInfo separate(proto_, mixed);
         separate.SetColumnGroupsForTesting(groups);
         const auto split_plan = separate.GetLoadDiff(mixed);
@@ -5180,4 +5385,36 @@ TEST_F(SegmentLoadInfoTest, ExternalInterimGroupsFollowVectorIndexWarmup) {
             EXPECT_EQ(group.size(), 1);
         }
     }
+}
+
+TEST_F(SegmentLoadInfoTest, PlansInventoryOnlySchemaRemovals) {
+    proto_.clear_manifest_path();
+    const auto fields = LoadFieldsFor(schema_);
+    SegmentLoadInfo current(proto_, fields);
+    LoadDiffInputState existing;
+    existing.fields = fields;
+    existing.stored_fields = {FieldId(101), FieldId(999)};
+    const IndexKey retained{FieldId(101), IndexIdentity::SegmentLocal(1)};
+    const IndexKey removed{FieldId(999), IndexIdentity::SegmentLocal(2)};
+    existing.text_indexes = {retained, removed};
+    const auto diff = current.ComputeDiffFromState(current, fields, existing);
+    EXPECT_EQ(diff.schema_fields_to_drop, (std::vector<FieldId>{FieldId(999)}));
+    EXPECT_EQ(diff.schema_text_indexes_to_drop,
+              (std::vector<IndexKey>{removed}));
+    EXPECT_TRUE(diff.HasChanges());
+    existing.stored_fields.clear();
+    existing.text_indexes.clear();
+    EXPECT_EQ(diff.schema_text_indexes_to_drop,
+              (std::vector<IndexKey>{removed}));
+}
+
+TEST_F(SegmentLoadInfoTest, PreparedTextIndexRetainsConvertedMetadata) {
+    auto info = std::make_shared<proto::indexcgo::LoadTextIndexInfo>();
+    info->set_warmup_policy("disable");
+    info->add_files("text-index-file");
+    const auto* original = info.get();
+    const auto prepared = PreparedTextIndexLoad::Prepare(std::move(info));
+    EXPECT_EQ(prepared.info.get(), original);
+    EXPECT_EQ(prepared.info->warmup_policy(), "disable");
+    EXPECT_EQ(prepared.info->files(0), "text-index-file");
 }

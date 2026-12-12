@@ -25,6 +25,7 @@
 #include "milvus-storage/manifest.h"
 #include "pb/schema.pb.h"
 #include "segcore/SegcoreConfig.h"
+#include "segcore/IndexConfigGenerator.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/SegmentLoadInfo.h"
 #include "segcore/Utils.h"
@@ -39,22 +40,50 @@
 
 namespace milvus::segcore {
 
-namespace {
-
-bool
-HasExistingRawField(
-    const std::shared_ptr<const PublishedSegmentState>& existing_snapshot,
-    FieldId field_id) {
-    if (!existing_snapshot || !existing_snapshot->fields ||
-        !existing_snapshot->fields->has_field(field_id)) {
-        return false;
+LoadDiffInputState
+LoadDiffInputState::Capture(const PublishedSegmentState* snapshot) {
+    LoadDiffInputState input;
+    if (snapshot == nullptr) {
+        return input;
     }
-    const auto pos = field_id.get() - START_USER_FIELDID;
-    const auto& ready = existing_snapshot->field_data_ready_bitset;
-    return pos >= 0 && static_cast<size_t>(pos) < ready.size() && ready[pos];
+    input.fields = snapshot->fields;
+    if (snapshot->fields) {
+        const auto& ready = snapshot->field_data_ready_bitset;
+        for (const auto field : snapshot->fields->get_field_ids()) {
+            const auto pos = field.get() - START_USER_FIELDID;
+            auto ready_in = [pos](const auto& bits) {
+                return pos >= 0 && static_cast<size_t>(pos) < bits.size() &&
+                       bits[pos];
+            };
+            if (ready_in(ready)) {
+                input.raw_ready_fields.insert(field);
+            }
+            const auto raw = snapshot->index_has_raw_data.find(field);
+            const bool has_raw =
+                raw != snapshot->index_has_raw_data.end() && raw->second;
+            if (ready_in(snapshot->index_ready_bitset)) {
+                input.ready_index_raw_data.emplace(field, has_raw);
+            } else if (has_raw && ready_in(snapshot->binlog_index_bitset)) {
+                input.interim_raw_fields.insert(field);
+            }
+        }
+    }
+    if (snapshot->runtime) {
+        for (const auto& [field, column] : snapshot->runtime->fields) {
+            input.stored_fields.insert(field);
+        }
+        for (const auto& entry : snapshot->runtime->indexes.Entries()) {
+            if (entry.kind == IndexKind::Text) {
+                input.text_indexes.push_back(entry.key);
+            }
+        }
+        for (const auto& [field, config] :
+             snapshot->runtime->vec_binlog_config) {
+            input.interim_index_fields.insert(field);
+        }
+    }
+    return input;
 }
-
-}  // namespace
 
 std::pair<SegmentLoadInfo, SealedFieldLayoutPtr>
 SegmentLoadInfo::PrepareForLoad(const ProtoType& info,
@@ -77,7 +106,7 @@ SegmentLoadInfo::PrepareForLoad(const ProtoType& info,
 }
 
 std::shared_ptr<milvus_storage::api::ColumnGroups>
-SegmentLoadInfo::GetColumnGroups() const {
+SegmentLoadInfo::LoadPlanningMetadata() const {
     auto manifest_path = GetManifestPath();
     if (manifest_path.empty()) {
         return nullptr;
@@ -98,12 +127,19 @@ SegmentLoadInfo::GetColumnGroups() const {
     return manifest_metadata_.groups;
 }
 
+std::shared_ptr<milvus_storage::api::ColumnGroups>
+SegmentLoadInfo::GetColumnGroups() const {
+    AssertInfo(!HasManifestPath() || manifest_metadata_.groups != nullptr,
+               "manifest metadata must be prepared before accessing groups");
+    return manifest_metadata_.groups;
+}
+
 SealedFieldLayoutPtr
 SegmentLoadInfo::BindManifestFields(const SealedFieldLayoutPtr& fields) const {
     if (!fields->is_external_collection() || !HasManifestPath()) {
         return fields;
     }
-    auto groups = GetColumnGroups();
+    auto groups = LoadPlanningMetadata();
     auto mapping = IsMilvusTableExternalSpec(fields->get_external_spec())
                        ? ResolveMilvusTableFieldIdMapping(*groups)
                        : ReadMilvusTableFieldIdMapping(*groups);
@@ -170,6 +206,16 @@ SegmentLoadInfo::ConvertFieldIndexInfoToLoadIndexInfo(
     load_index_info.index_size = field_index_info->index_size();
     load_index_info.num_rows = field_index_info->num_rows();
     load_index_info.schema = field_meta.ToProto();
+    switch (field_index_info->encryption_state()) {
+        case proto::index::INDEX_ENCRYPTION_PLAIN:
+            load_index_info.encrypted = false;
+            break;
+        case proto::index::INDEX_ENCRYPTION_ENCRYPTED:
+            load_index_info.encrypted = true;
+            break;
+        default:
+            load_index_info.encrypted.reset();
+    }
 
     // Copy index file paths, excluding indexParams file
     for (const auto& file_path : field_index_info->index_file_paths()) {
@@ -196,7 +242,8 @@ SegmentLoadInfo::ConvertFieldIndexInfoToLoadIndexInfo(
                            kv_pair.value().end(),
                            std::back_inserter(lower),
                            ::tolower);
-            use_mmap = (lower == "true");
+            // Accept the boolean aliases allowed by Go index validation.
+            use_mmap = lower == "true" || lower == "1" || lower == "t";
         }
         // Extract warmup policy from index params
         if (kv_pair.key() == "warmup") {
@@ -365,14 +412,15 @@ SegmentLoadInfo::ComputeDiffIndexes(LoadDiff& diff, SegmentLoadInfo& new_info) {
         for (const auto& load_index_info : load_index_infos) {
             if (current_index_ids.find(load_index_info.index_id) ==
                 current_index_ids.end()) {
-                // New index_id: check if field already has an index loaded
-                if (current_indexed_fields.find(field_id) !=
-                    current_indexed_fields.end()) {
-                    diff.indexes_to_replace[field_id].push_back(
-                        load_index_info);
-                } else {
-                    diff.indexes_to_load[field_id].push_back(load_index_info);
-                }
+                auto& actions = current_indexed_fields.contains(field_id)
+                                    ? diff.indexes_to_replace[field_id]
+                                    : diff.indexes_to_load[field_id];
+                auto& action = actions.emplace_back(load_index_info);
+                action.warmup_policy = WarmupPolicyToString(
+                    getCacheWarmupPolicy(action.warmup_policy,
+                                         IsVectorDataType(action.field_type),
+                                         true));
+                action.use_lazy_slot = CanLazyCreateSealedIndexSlot(action);
             }
         }
     }
@@ -394,7 +442,11 @@ SegmentLoadInfo::ComputeDiffIndexes(LoadDiff& diff, SegmentLoadInfo& new_info) {
                         continue;
                     }
                 }
-                diff.indexes_to_drop.insert(field_id);
+                // Replacement retires the old index; do not drop its new value.
+                if (!diff.indexes_to_replace.contains(field_id) &&
+                    !diff.indexes_to_load.contains(field_id)) {
+                    diff.indexes_to_drop.insert(field_id);
+                }
             }
         }
     }
@@ -551,8 +603,8 @@ SegmentLoadInfo::ComputeDiffColumnGroups(LoadDiff& diff,
     auto prefer_field_data =
         SegcoreConfig::default_config()
             .get_prefer_field_data_when_index_has_raw_data();
-    auto cur_column_group = GetColumnGroups();
-    auto new_column_group = new_info.GetColumnGroups();
+    auto cur_column_group = LoadPlanningMetadata();
+    auto new_column_group = new_info.LoadPlanningMetadata();
 
     AssertInfo(cur_column_group, "current column groups shall not be null");
     AssertInfo(new_column_group, "new column groups shall not be null");
@@ -798,7 +850,7 @@ SegmentLoadInfo::CollectRowColumnFields() const {
     }
 
     if (HasManifestPath()) {
-        auto column_groups = GetColumnGroups();
+        auto column_groups = LoadPlanningMetadata();
         if (column_groups) {
             for (size_t i = 0; i < column_groups->size(); i++) {
                 auto cg = column_groups->at(i);
@@ -833,11 +885,10 @@ SegmentLoadInfo::GetDefaultFilledFieldsForNewInfo(
 }
 
 void
-SegmentLoadInfo::ComputeDiffDefaultFields(
-    LoadDiff& diff,
-    SegmentLoadInfo& new_info,
-    const SealedFieldLayoutPtr& fields,
-    const std::shared_ptr<const PublishedSegmentState>& existing_snapshot) {
+SegmentLoadInfo::ComputeDiffDefaultFields(LoadDiff& diff,
+                                          SegmentLoadInfo& new_info,
+                                          const SealedFieldLayoutPtr& fields,
+                                          const LoadDiffInputState& existing) {
     std::set<FieldId> new_info_fields = new_info.CollectDataFields();
     std::set<FieldId> current_fields = CollectDataFields();
 
@@ -860,7 +911,7 @@ SegmentLoadInfo::ComputeDiffDefaultFields(
         }
 
         if (current_handled.count(field_id) ||
-            HasExistingRawField(existing_snapshot, field_id)) {
+            existing.raw_ready_fields.contains(field_id)) {
             continue;
         }
 
@@ -921,6 +972,26 @@ JsonStatsLoadIdentityEqual(const proto::segcore::JsonKeyStats& lhs,
 
 }  // namespace
 
+TextIndexBuildInfo
+TextIndexBuildInfo::Prepare(const SealedFieldLayout& fields, FieldId field_id) {
+    auto& config = storage::MmapManager::GetInstance().GetMmapConfig();
+    const auto [has_setting, enabled] = fields.MmapEnabled(field_id);
+    const bool use_mmap =
+        has_setting ? enabled : config.GetScalarIndexEnableMmap();
+    return {use_mmap, use_mmap ? config.GetMmapPath() : std::string{}};
+}
+
+PreparedTextIndexLoad
+PreparedTextIndexLoad::Prepare(
+    std::shared_ptr<proto::indexcgo::LoadTextIndexInfo> info) {
+    const auto warmup =
+        getCacheWarmupPolicy(info->warmup_policy(), false, true);
+    info->set_warmup_policy(WarmupPolicyToString(warmup));
+    return {std::move(info),
+            SegcoreConfig::default_config().get_lazy_index_slot_enabled() &&
+                warmup == CacheWarmupPolicy::CacheWarmupPolicy_Disable};
+}
+
 void
 SegmentLoadInfo::ComputeDiffTextIndexes(LoadDiff& diff,
                                         SegmentLoadInfo& new_info,
@@ -938,9 +1009,9 @@ SegmentLoadInfo::ComputeDiffTextIndexes(LoadDiff& diff,
             HasFieldInSchema(fid) ? GetTextStatsLog(field_id) : nullptr;
         if (current == nullptr || HasTextIndexCreated(fid) ||
             !TextStatsLoadIdentityEqual(*current, stats)) {
-            diff.text_indexes_to_load[fid] =
+            diff.text_indexes_to_load[fid] = PreparedTextIndexLoad::Prepare(
                 new_info.ConvertTextIndexStatsToLoadTextIndexInfo(
-                    stats, fid, fields);
+                    stats, fid, fields));
         }
     }
 
@@ -960,7 +1031,8 @@ SegmentLoadInfo::ComputeDiffTextIndexes(LoadDiff& diff,
             created_text_indexes_.end()) {
             continue;
         }
-        diff.text_indexes_to_create.insert(field_id);
+        diff.text_indexes_to_create.emplace(
+            field_id, TextIndexBuildInfo::Prepare(*fields, field_id));
     }
 }
 
@@ -1061,13 +1133,47 @@ SegmentLoadInfo::ComputeDiffJsonKeyStats(LoadDiff& diff,
 
 // std::unique_ptr<typename Tp>
 
+// Preserve logical replacement scope even when execution expands a Vortex group.
+void
+SegmentLoadInfo::ComputeRetirements(LoadDiff& diff,
+                                    const LoadDiffInputState& existing) const {
+    auto retire = [&](const auto& ids) {
+        for (const auto field : ids) {
+            if (existing.interim_index_fields.contains(field)) {
+                diff.interim_indexes_to_retire.insert(field);
+            }
+        }
+    };
+    for (const auto& [ids, binlog] : diff.binlogs_to_replace) {
+        retire(ids);
+    }
+    for (const auto* groups :
+         {&diff.column_groups_to_replace, &diff.column_groups_to_lazyreplace}) {
+        for (const auto& [group, ids] : *groups) {
+            retire(ids);
+        }
+    }
+    if (diff.load_external_manifest && diff.manifest_updated) {
+        retire(existing.interim_index_fields);
+    }
+    for (const auto field : existing.stored_fields) {
+        if (!HasFieldInSchema(field)) {
+            diff.schema_fields_to_drop.push_back(field);
+        }
+    }
+    for (const auto& key : existing.text_indexes) {
+        if (!HasFieldInSchema(key.field_id)) {
+            diff.schema_text_indexes_to_drop.push_back(key);
+        }
+    }
+}
+
 // Select from the target state, never from the progress of in-flight index loads.
 void
 SegmentLoadInfo::ComputeInterimIndexes(
     LoadDiff& diff,
     const SealedFieldLayoutPtr& fields,
-    const std::shared_ptr<const PublishedSegmentState>& existing_snapshot)
-    const {
+    const LoadDiffInputState& existing) const {
     auto eligible = [&](FieldId field_id, bool column_replaced) {
         if (!HasFieldInSchema(field_id) || !fields->has_field(field_id) ||
             field_index_id_cache_.contains(field_id) ||
@@ -1078,16 +1184,15 @@ SegmentLoadInfo::ComputeInterimIndexes(
         // replaced column invalidates that binding, so the build must be
         // re-planned instead of skipped; the rebuild retires the stale
         // registration.
-        if (!column_replaced && existing_snapshot &&
-            existing_snapshot->runtime &&
-            existing_snapshot->runtime->vec_binlog_config.contains(field_id)) {
+        if (!column_replaced &&
+            existing.interim_index_fields.contains(field_id)) {
             return false;
         }
-        const auto type = (*fields)[field_id].get_data_type();
-        return type == DataType::VECTOR_FLOAT ||
-               type == DataType::VECTOR_FLOAT16 ||
-               type == DataType::VECTOR_BFLOAT16 ||
-               type == DataType::VECTOR_SPARSE_U32_F32;
+        const auto& index_meta = fields->index_meta();
+        return index_meta && index_meta->HasField(field_id) &&
+               VecIndexConfig::SupportsInterimIndex(
+                   (*fields)[field_id].get_data_type(),
+                   index_meta->GetFieldIndexMeta(field_id));
     };
     std::unordered_set<FieldId> planned_fields;
     auto add_group = [&](const std::vector<FieldId>& field_ids,
@@ -1127,7 +1232,7 @@ SegmentLoadInfo::ComputeInterimIndexes(
         for (const auto field_id : fields->get_field_ids()) {
             if (eligible(field_id, diff.manifest_updated) &&
                 (diff.manifest_updated ||
-                 !HasExistingRawField(existing_snapshot, field_id))) {
+                 !existing.raw_ready_fields.contains(field_id))) {
                 candidates[fields->get_storage_column_name(field_id)].push_back(
                     field_id);
             }
@@ -1171,9 +1276,15 @@ SegmentLoadInfo::ComputeDiff(
     SegmentLoadInfo& new_info,
     const SealedFieldLayoutPtr& fields,
     const std::shared_ptr<const PublishedSegmentState>& existing_snapshot) {
-    const auto& old_fields = existing_snapshot && existing_snapshot->fields
-                                 ? existing_snapshot->fields
-                                 : fields;
+    return ComputeDiffFromState(
+        new_info, fields, LoadDiffInputState::Capture(existing_snapshot.get()));
+}
+
+LoadDiff
+SegmentLoadInfo::ComputeDiffFromState(SegmentLoadInfo& new_info,
+                                      const SealedFieldLayoutPtr& fields,
+                                      const LoadDiffInputState& existing) {
+    const auto& old_fields = existing.fields ? existing.fields : fields;
     LoadDiff diff;
 
     // Handle index changes
@@ -1222,7 +1333,7 @@ SegmentLoadInfo::ComputeDiff(
 
     // Compute fields that need default value filling (schema evolution)
     if (!external_) {
-        ComputeDiffDefaultFields(diff, new_info, fields, existing_snapshot);
+        ComputeDiffDefaultFields(diff, new_info, fields, existing);
     }
 
     for (auto field_id : fields_filled_with_default_) {
@@ -1232,7 +1343,8 @@ SegmentLoadInfo::ComputeDiff(
     }
 
     ComputeDiffTextIndexes(diff, new_info, fields);
-    new_info.ComputeInterimIndexes(diff, fields, existing_snapshot);
+    new_info.ComputeInterimIndexes(diff, fields, existing);
+    new_info.ComputeRetirements(diff, existing);
     return diff;
 }
 
@@ -1240,6 +1352,13 @@ LoadDiff
 SegmentLoadInfo::GetLoadDiff(
     const SealedFieldLayoutPtr& fields,
     const std::shared_ptr<const PublishedSegmentState>& existing_snapshot) {
+    return GetLoadDiffFromState(
+        fields, LoadDiffInputState::Capture(existing_snapshot.get()));
+}
+
+LoadDiff
+SegmentLoadInfo::GetLoadDiffFromState(const SealedFieldLayoutPtr& fields,
+                                      const LoadDiffInputState& existing) {
     // GetLoadDiff requires non-empty load info (must have data sources)
     AssertInfo(GetBinlogPathCount() > 0 || GetIndexInfoCount() > 0 ||
                    HasManifestPath(),
@@ -1285,12 +1404,12 @@ SegmentLoadInfo::GetLoadDiff(
     // on column group names, and external collections don't need default fills
     // (all fields are either external or virtual PK).
     if (!external_) {
-        empty_info.ComputeDiffDefaultFields(
-            diff, *this, fields, existing_snapshot);
+        empty_info.ComputeDiffDefaultFields(diff, *this, fields, existing);
     }
 
     empty_info.ComputeDiffTextIndexes(diff, *this, fields);
-    ComputeInterimIndexes(diff, fields, existing_snapshot);
+    ComputeInterimIndexes(diff, fields, existing);
+    ComputeRetirements(diff, existing);
     return diff;
 }
 

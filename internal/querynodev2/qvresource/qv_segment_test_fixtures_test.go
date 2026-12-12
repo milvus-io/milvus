@@ -87,6 +87,7 @@ type fakeQVLoader struct {
 	finalized    bool
 	err          error
 	// Optional hooks that replace err for their call; invoked without mu held.
+	admission       segments.LoadResourceReservation
 	loadSegmentHook func(context.Context) error
 	pkCandidateHook func(context.Context) error
 }
@@ -97,7 +98,7 @@ type fakeQVResourceLoader struct {
 	err         error
 }
 
-func (l *fakeQVResourceLoader) ReserveLoadResourceWithSchema(_ context.Context, _ *schemapb.CollectionSchema, infos ...*querypb.SegmentLoadInfo) (segments.LoadResourceReservation, error) {
+func (l *fakeQVResourceLoader) ReserveAncillaryLoadResourceWithSchema(_ context.Context, _ *schemapb.CollectionSchema, infos ...*querypb.SegmentLoadInfo) (segments.LoadResourceReservation, error) {
 	if len(infos) > 0 {
 		l.info = infos[0]
 	}
@@ -144,16 +145,16 @@ func (l *fakeQVLoader) NewSegment(_ context.Context, _ qnview.CollectionRuntime,
 	return l.segment, l.err
 }
 
-func (l *fakeQVLoader) LoadSegment(ctx context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo) error {
+func (l *fakeQVLoader) LoadSegment(ctx context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo) (segments.LoadResourceReservation, error) {
 	l.mu.Lock()
 	l.loadCalled = true
 	l.infos = append(l.infos, info)
 	hook, err := l.loadSegmentHook, l.err
 	l.mu.Unlock()
 	if hook != nil {
-		return hook(ctx)
+		return l.admission, hook(ctx)
 	}
-	return err
+	return l.admission, err
 }
 
 func (l *fakeQVLoader) LoadDeltaLogs(_ context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo) error {
@@ -267,3 +268,7 @@ func (s *fakeQVSegment) BatchPkExist(*storage.BatchLocationsCache) []bool {
 }
 
 func (r fakeQVCollectionRuntime) IndexInfos() []*indexpb.IndexInfo { return nil }
+
+func (l *fakeQVLoader) PrepareReadState(ctx context.Context, segment *segments.LocalSegment, reuse segments.ReadState, info *querypb.SegmentLoadInfo, collection *segments.Collection) (segments.ReadState, error) {
+	return nil, l.err
+}

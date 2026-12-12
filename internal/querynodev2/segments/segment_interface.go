@@ -38,6 +38,8 @@ type ResourceUsage struct {
 	DiskSize           uint64
 	MmapFieldCount     int
 	FieldGpuMemorySize []uint64
+	// SharedOverhead is uncapped and excluded from MemorySize and DiskSize.
+	SharedOverhead LoadResource
 }
 
 // Segment is the interface of a segment implementation.
@@ -86,9 +88,7 @@ type Segment interface {
 	Delete(ctx context.Context, primaryKeys storage.PrimaryKeys, timestamps []typeutil.Timestamp) error
 	LoadDeltaData(ctx context.Context, deltaData *storage.DeltaData) error
 	LastDeltaTimestamp() uint64
-	Load(ctx context.Context) error
 	Release(ctx context.Context, opts ...releaseOption)
-	Reopen(ctx context.Context, newLoadInfo *querypb.SegmentLoadInfo) error
 
 	// PK candidate related (BloomFilterSet for regular segments, ExternalSegmentCandidate for external)
 	// Segment implements pkoracle.Candidate: MayPkExist, BatchPkExist, ID, Partition, Type,

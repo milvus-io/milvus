@@ -87,7 +87,13 @@ func TestQueryViewPhysicalLoadFailureReleasesSegment(t *testing.T) {
 		{"finalize", (*fakeQVLoader).FinalizeLoad},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			patch := mockey.Mock(tc.method).Return(assert.AnError).Build()
+			builder := mockey.Mock(tc.method)
+			if tc.name == "data" {
+				builder.Return(nil, assert.AnError)
+			} else {
+				builder.Return(assert.AnError)
+			}
+			patch := builder.Build()
 			t.Cleanup(func() { patch.UnPatch() })
 			segment := &fakeQVSegment{id: 10}
 			physical := newQueryViewPhysicalSegmentLoader(nil, &fakeQVLoader{segment: segment})
@@ -109,7 +115,7 @@ func TestQueryViewReadPreparationOwnsMetadataAndAppliesHistoricalDeletes(t *test
 		base := newQueryViewTransformSegment(&qvLocalSegment{segment: &segments.LocalSegment{}}, "v1", 50)
 		wrapper := &testTransformSegmentWrapper{TransformSegment: base}
 		var calls int
-		mockey.Mock((*segments.LocalSegment).PrepareReadState).To(func(_ *segments.LocalSegment, _ context.Context, _ segments.ReadState, prepared *querypb.SegmentLoadInfo, _ *segments.Collection) (segments.ReadState, error) {
+		mockey.Mock((*fakeQVLoader).PrepareReadState).To(func(_ *fakeQVLoader, _ context.Context, _ *segments.LocalSegment, _ segments.ReadState, prepared *querypb.SegmentLoadInfo, _ *segments.Collection) (segments.ReadState, error) {
 			calls++
 			require.True(t, loader.deltaCalled)
 			require.NotSame(t, info, prepared)

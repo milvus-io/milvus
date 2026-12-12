@@ -52,6 +52,9 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include "milvus-storage/ffi_internal/bridge.h"
+#include "futures/future_c.h"
+#include "segcore/segment_c.h"
 #include "segcore/default_fs.h"
 #include "segcore/external_utils_c.h"
 #include "segcore/retrieve_result_export_c.h"
@@ -1053,10 +1056,22 @@ TEST_P(TestLazyManifest, StructOffsetsBuiltBeforePublicationAndDoNotReloadRaw) {
         TestLocalPath,
         path,
         PerFieldManifestTestGroupPattern(schema));
-    auto segment =
-        CreateV3ManifestSegment(data, 3192 + (GetParam() ? 100 : 0), 0, schema);
+    auto info = MakeV3ManifestLoadInfo(data, 3192 + (GetParam() ? 100 : 0));
+    auto segment = CreateSealedSegment(schema,
+                                       nullptr,
+                                       info.segmentid(),
+                                       SegcoreConfig::default_config(),
+                                       false);
     auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
     ASSERT_NE(sealed, nullptr);
+    sealed->SetLoadInfo(info);
+    milvus::OpContext ctx;
+    auto plan = sealed->PrepareLoadPlan(&ctx);
+    for (const auto& [group, ids] : plan->diff.deferred_column_groups) {
+        EXPECT_EQ(std::find(ids.begin(), ids.end(), label), ids.end());
+        EXPECT_EQ(std::find(ids.begin(), ids.end(), score), ids.end());
+    }
+    ASSERT_TRUE(sealed->ExecuteLoadPlan(&ctx, *plan));
     auto state = sealed->TestGetPublishedStateSnapshot();
     auto proxy = std::dynamic_pointer_cast<ProxyChunkColumn>(
         state->runtime->fields.at(label));
@@ -1646,6 +1661,103 @@ TEST_P(TestLazyManifest,
     ASSERT_NE(take, nullptr);
     EXPECT_TRUE(take->Get<int64_t>(0).is_valid);
     EXPECT_TRUE(column->CellsLoaded(&first_offset, 1));
+}
+
+TEST_P(TestLazyManifest, PreparedPlanKeepsDisabledWarmupBeforeExecution) {
+    LazyColumnGroupGuard lazy_guard(true);
+    auto policies =
+        cachinglayer::TieredStorageConfig::GetInstance().warmup_policies();
+    policies.scalarFieldCacheWarmupPolicy = CacheWarmupPolicy_Disable;
+    CacheWarmupPolicyGuard warmup_guard(policies);
+    const auto path = UniqueManifestTestPath(
+        std::string("prepared_lazy_") + (GetParam() ? "varchar" : "int64"));
+    auto fs = GetDefaultArrowFileSystem();
+    StorageV2TempDirGuard dir_guard(fs, path);
+    milvus::test::V3SegmentTestData data(schema_,
+                                         1,
+                                         64,
+                                         128,
+                                         TestLocalPath,
+                                         path,
+                                         LazyManifestTestGroupPattern(schema_));
+    auto info = MakeV3ManifestLoadInfo(data, 3290 + (GetParam() ? 100 : 0));
+    auto segment = CreateSealedSegment(schema_,
+                                       nullptr,
+                                       info.segmentid(),
+                                       SegcoreConfig::default_config(),
+                                       false);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    sealed->SetLoadInfo(info);
+    milvus::OpContext ctx;
+    auto plan = sealed->PrepareLoadPlan(&ctx);
+    ASSERT_FALSE(plan->diff.deferred_column_groups.empty());
+    for (const auto& [group, ids] : plan->diff.deferred_column_groups) {
+        for (const auto id : ids) {
+            EXPECT_NE(id, schema_->get_primary_field_id().value());
+            EXPECT_FALSE(SystemProperty::Instance().IsSystem(id));
+        }
+    }
+    for (const auto policy :
+         {CacheWarmupPolicy_Sync, CacheWarmupPolicy_Async}) {
+        policies.scalarFieldCacheWarmupPolicy = policy;
+        CacheWarmupPolicyGuard enabled_guard(policies);
+        auto enabled_plan = sealed->PrepareLoadPlan(&ctx);
+        for (const auto& [group, ids] :
+             enabled_plan->diff.deferred_column_groups) {
+            EXPECT_EQ(std::find(ids.begin(), ids.end(), fields.at("int64")),
+                      ids.end());
+        }
+    }
+    policies.scalarFieldCacheWarmupPolicy = CacheWarmupPolicy_Sync;
+    CacheWarmupPolicyGuard sync_guard(policies);
+    LazyColumnGroupGuard disable_lazy_guard(false);
+    auto new_plan = sealed->PrepareLoadPlan(&ctx);
+    EXPECT_TRUE(new_plan->diff.deferred_column_groups.empty());
+    ASSERT_TRUE(sealed->ExecuteLoadPlan(&ctx, *plan));
+    auto column = sealed->TestGetPublishedStateSnapshot()->runtime->fields.at(
+        fields.at("int64"));
+    auto proxy = std::dynamic_pointer_cast<ProxyChunkColumn>(column);
+    ASSERT_NE(proxy, nullptr);
+    EXPECT_TRUE(proxy->IsLazy());
+    EXPECT_FALSE(proxy->IsMaterialized());
+    const int64_t offset = 0;
+    auto take = column->Take(nullptr,
+                             ColumnInterface::TakeOptions{
+                                 ColumnInterface::OffsetView::From(&offset, 1),
+                                 ColumnInterface::TargetType::Int64,
+                                 nullptr,
+                                 TakePinPolicy::Batch});
+    ASSERT_NE(take, nullptr);
+    EXPECT_TRUE(take->Get<int64_t>(0).is_valid);
+    EXPECT_TRUE(proxy->IsMaterialized());
+
+    milvus::test::V3SegmentTestData replacement_data(
+        schema_,
+        1,
+        64,
+        128,
+        TestLocalPath,
+        path + "/replacement",
+        LazyManifestTestGroupPattern(schema_));
+    auto replacement =
+        MakeV3ManifestLoadInfo(replacement_data, info.segmentid());
+    auto replacement_plan = [&] {
+        auto disabled = policies;
+        disabled.scalarFieldCacheWarmupPolicy = CacheWarmupPolicy_Disable;
+        CacheWarmupPolicyGuard disabled_guard(disabled);
+        LazyColumnGroupGuard enabled_lazy_guard(true);
+        return sealed->PrepareLoadPlan(&ctx, &replacement);
+    }();
+    ASSERT_FALSE(replacement_plan->diff.deferred_column_groups.empty());
+    ASSERT_FALSE(replacement_plan->diff.column_groups_to_replace.empty());
+    ASSERT_TRUE(sealed->ExecuteLoadPlan(&ctx, *replacement_plan));
+    auto replaced = std::dynamic_pointer_cast<ProxyChunkColumn>(
+        sealed->TestGetPublishedStateSnapshot()->runtime->fields.at(
+            fields.at("int64")));
+    ASSERT_NE(replaced, nullptr);
+    EXPECT_TRUE(replaced->IsLazy());
+    EXPECT_FALSE(replaced->IsMaterialized());
 }
 
 TEST_P(TestLazyManifest, LazyManifestRetrieveSizeAndValuesAreCorrect) {
@@ -5832,6 +5944,44 @@ TEST(LazyManifest, OrdinaryStructAddedChildRequiresRefreshedManifest) {
     ASSERT_EQ(next, initial + 1);
     info.set_manifest_path(manifest_path(next));
     OpContext ctx;
+    // Exercise the prepared C boundary with the already opened manifest: both
+    // column groups and child bindings must survive the asynchronous handoff.
+    const auto manifest = GetLoonManifest(info.manifest_path(), props);
+    LoonManifest* c_manifest = nullptr;
+    ASSERT_TRUE(milvus_storage::manifest_export(manifest, &c_manifest).ok());
+    auto manifest_guard =
+        folly::makeGuard([&] { loon_manifest_destroy(c_manifest); });
+    const auto load_blob = info.SerializeAsString();
+    const auto schema_blob = source.SerializeAsString();
+    auto* future = AsyncPrepareSegmentLoadPlan(
+        &segment,
+        reinterpret_cast<const uint8_t*>(load_blob.data()),
+        load_blob.size(),
+        schema_blob.data(),
+        schema_blob.size(),
+        source.version(),
+        c_manifest,
+        nullptr,
+        nullptr,
+        0);
+    auto future_guard = folly::makeGuard([&] { future_destroy(future); });
+    while (!future_is_ready(future)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    void* result = nullptr;
+    auto status = future_leak_and_get(future, &result);
+    auto status_guard = folly::makeGuard([&] {
+        if (status.error_code != 0) {
+            free(const_cast<char*>(status.error_msg));
+        }
+    });
+    ASSERT_EQ(status.error_code, 0) << status.error_msg;
+    auto plan = std::unique_ptr<ChunkedSegmentSealedImpl::PreparedLoadPlan>(
+        static_cast<ChunkedSegmentSealedImpl::PreparedLoadPlan*>(result));
+    ASSERT_TRUE(plan->load_info.GetCachedManifestMetadata().struct_bindings);
+    EXPECT_TRUE(plan->fields->HasManifestBinding(FieldId(202)));
+    EXPECT_TRUE(plan->fields->HasManifestBinding(FieldId(203)));
+    ASSERT_TRUE(segment.ExecuteLoadPlan(&ctx, *plan));
     segment.Reopen(&ctx, info);
     EXPECT_TRUE(segment.HasFieldInLoadedManifest(FieldId(202)));
     EXPECT_TRUE(segment.HasFieldInLoadedManifest(FieldId(203)));

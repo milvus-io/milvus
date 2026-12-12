@@ -52,7 +52,7 @@ func TestLocalSegmentLoadRecordsEnteredPhases(t *testing.T) {
 				csegment:    native,
 			}
 			timing := &PhysicalLoadTiming{}
-			err := segment.Load(WithPhysicalLoadTiming(context.Background(), timing))
+			err := segment.load(WithPhysicalLoadTiming(context.Background(), timing), segment.LoadInfo(), native.Load)
 			require.ErrorIs(t, err, tc.err)
 			require.Positive(t, timing.CSegmentLoad)
 			if tc.err == nil {

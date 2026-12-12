@@ -502,20 +502,15 @@ func NewSegment(ctx context.Context,
 		mlog.String("level", loadInfo.GetLevel().String()),
 	)
 
-	var csegment segcore.CSegment
-	submitTime := time.Now()
-	if _, err := GetDynamicPool().Submit(func() (any, error) {
-		createPoolWait.Observe(time.Since(submitTime), stage.Success)
-		var err error
-		csegment, err = collection.CreateCSegment(ctx, &segcore.CreateCSegmentRequest{
-			SegmentID:    loadInfo.GetSegmentID(),
-			SegmentType:  segmentType,
-			IsSorted:     loadInfo.GetIsSorted(),
-			LoadInfo:     loadInfo,
-			LoadManifest: packed.LoadManifestFromContext(ctx, loadInfo.GetManifestPath()),
-		})
-		return nil, err
-	}).Await(); err != nil {
+	// Creation is synchronous; the caller owns preparation concurrency.
+	csegment, err := collection.CreateCSegment(ctx, &segcore.CreateCSegmentRequest{
+		SegmentID:    loadInfo.GetSegmentID(),
+		SegmentType:  segmentType,
+		IsSorted:     loadInfo.GetIsSorted(),
+		LoadInfo:     loadInfo,
+		LoadManifest: packed.LoadManifestFromContext(ctx, loadInfo.GetManifestPath()),
+	})
+	if err != nil {
 		logger.Warn(ctx, "create segment failed", mlog.Err(err))
 		return nil, err
 	}
@@ -751,40 +746,6 @@ func (s *LocalSegment) ResetIndexesLazyLoad(lazyState bool) {
 	for _, indexInfo := range s.Indexes() {
 		indexInfo.IsLoaded = lazyState
 	}
-}
-
-func (s *LocalSegment) syncFieldIndexes(indexInfos []*querypb.FieldIndexInfo) {
-	isLoadedByIndexID := make(map[int64]bool)
-	loadedForNewIndex := !s.IsLazyLoad()
-	for _, index := range s.Indexes() {
-		isLoadedByIndexID[index.IndexInfo.GetIndexID()] = index.IsLoaded
-	}
-
-	indexIDs := typeutil.NewSet[int64]()
-	for _, indexInfo := range indexInfos {
-		indexID := indexInfo.GetIndexID()
-		indexIDs.Insert(indexID)
-		isLoaded, ok := isLoadedByIndexID[indexID]
-		if !ok {
-			isLoaded = loadedForNewIndex
-		}
-		s.fieldIndexes.Insert(indexID, &IndexedFieldInfo{
-			FieldBinlog: &datapb.FieldBinlog{
-				FieldID: indexInfo.GetFieldID(),
-			},
-			IndexInfo: indexInfo,
-			IsLoaded:  isLoaded,
-		})
-	}
-
-	// QueryCoord builds reopen LoadInfo from DataCoord's full finished-index list for this segment.
-	// Treat absent index IDs as stale local metadata.
-	s.fieldIndexes.Range(func(indexID int64, _ *IndexedFieldInfo) bool {
-		if !indexIDs.Contain(indexID) {
-			s.fieldIndexes.Remove(indexID)
-		}
-		return true
-	})
 }
 
 // Search executes a search on the segment.
@@ -1302,10 +1263,10 @@ func (s *LocalSegment) syncFieldJSONStatsFromLoadInfo(ctx context.Context, loadI
 	s.fieldJSONStatsMu.Unlock()
 }
 
-func (s *LocalSegment) Load(ctx context.Context) error {
+func (s *LocalSegment) load(ctx context.Context, info *querypb.SegmentLoadInfo, execute func(context.Context) error) error {
 	physicalLoadTiming := PhysicalLoadTimingFromContext(ctx)
 	startedAt := time.Now()
-	err := s.csegment.Load(ctx)
+	err := execute(ctx)
 	if physicalLoadTiming != nil {
 		physicalLoadTiming.CSegmentLoad = time.Since(startedAt)
 	}
@@ -1313,57 +1274,10 @@ func (s *LocalSegment) Load(ctx context.Context) error {
 		return err
 	}
 	startedAt = time.Now()
-	s.syncFieldJSONStatsFromLoadInfo(ctx, s.LoadInfo())
+	s.syncFieldJSONStatsFromLoadInfo(ctx, info)
 	if physicalLoadTiming != nil {
 		physicalLoadTiming.SyncJSONStats = time.Since(startedAt)
 	}
-	return nil
-}
-
-func (s *LocalSegment) Reopen(ctx context.Context, newLoadInfo *querypb.SegmentLoadInfo) error {
-	return s.reopen(ctx, newLoadInfo, nil)
-}
-
-// reopen runs the optional delete replay before publishing newLoadInfo. If the
-// replay fails, the old load info stays reported so the QueryCoord checker can
-// schedule another reopen, independently of the RPC error retry classification.
-// Segcore has already switched views; rows pending deletion can remain visible
-// until a later replay succeeds (permanent source errors require repair).
-func (s *LocalSegment) reopen(ctx context.Context, newLoadInfo *querypb.SegmentLoadInfo, replayDeletes func() error) error {
-	newLoadInfo = withoutJSONFlatIndexes(newLoadInfo, s.collection.Schema())
-	if !s.ptrLock.PinIfNotReleased() {
-		return merr.WrapErrSegmentNotLoaded(s.ID(), "segment released during reopen")
-	}
-	defer s.ptrLock.Unpin()
-
-	// Reopen forwards the SegmentLoadInfo straight to segcore, so it must inject
-	// the QueryNode-local index load params (e.g. DISKANN num_load_thread) that
-	// the full-load path injects; otherwise segcore asserts on load. See #51249.
-	if err := prepareIndexLoadParams(newLoadInfo.GetIndexInfos()); err != nil {
-		return err
-	}
-
-	schema, schemaVersion := s.collection.SchemaAndSegcoreVersion()
-	err := s.csegment.Reopen(ctx, &segcore.ReopenRequest{
-		LoadInfo:      newLoadInfo,
-		Schema:        schema,
-		SchemaVersion: schemaVersion,
-	})
-	if err != nil {
-		return err
-	}
-	if replayDeletes != nil {
-		if err := replayDeletes(); err != nil {
-			return merr.Wrap(err, "replay deltalogs after reopen")
-		}
-	}
-	s.syncFieldIndexes(newLoadInfo.GetIndexInfos())
-	if s.relatedDataSize != nil {
-		s.relatedDataSize.Store(calculateSegmentLogSize(newLoadInfo))
-	}
-	s.loadInfo.Store(newLoadInfo)
-	s.syncFieldJSONStatsFromLoadInfo(ctx, newLoadInfo)
-	s.compactLoadInfoForRuntime()
 	return nil
 }
 

@@ -87,6 +87,10 @@
 #include "storage/MmapChunkManager.h"
 #include "segcore/TextColumnCache.h"
 
+namespace milvus::storage {
+struct MmapConfig;
+}
+
 namespace milvus::monitor {
 class SegmentLoadTiming;
 }
@@ -109,12 +113,6 @@ using namespace milvus::cachinglayer;
 // published in runtime alongside an overwritten timestamp index). Defined in
 // internal/core/unittest/test_commit_timestamp.cpp.
 class CommitTimestampV2TestAccess;
-
-enum class VortexColumnGroupLocalFormat {
-    Vortex,
-    Default,
-    Raw,
-};
 
 // Rejects building struct offsets for a segment that stores none of the
 // struct's current sub-fields but does store fields written after the struct
@@ -413,6 +411,38 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
 
     using RuntimeResourceState = milvus::segcore::RuntimeResourceState;
     using PublishedSegmentState = milvus::segcore::PublishedSegmentState;
+
+    /**
+     * @brief Single-use load plan owning metadata, never loaded resources.
+     * The segment must outlive the plan and all executing native tasks.
+     */
+    struct PreparedLoadPlan {
+        ChunkedSegmentSealedImpl* owner;
+        std::weak_ptr<const PublishedSegmentState> base;
+        SegmentLoadInfo load_info;
+        SealedFieldLayoutPtr fields;
+        LoadDiff diff;
+        bool consumed{false};  // Protected by the owner's reopen_mutex_.
+    };
+
+    /**
+     * @brief Prepare metadata and the exact diff without loading payload.
+     * @param target Null for initial Load; otherwise the Reopen target.
+     * @return Plan with no update lock or runtime snapshot retained.
+     */
+    std::unique_ptr<PreparedLoadPlan>
+    PrepareLoadPlan(milvus::OpContext* op_ctx,
+                    const proto::segcore::SegmentLoadInfo* target = nullptr,
+                    SealedFieldLayoutPtr fields = nullptr,
+                    ManifestFieldMetadata metadata = {},
+                    bool inherit_index_meta = false);
+
+    /**
+     * @brief Execute once under the segment update lock.
+     * @return False if the plan became stale; no load is started in that case.
+     */
+    bool
+    ExecuteLoadPlan(milvus::OpContext* op_ctx, PreparedLoadPlan& plan);
 
     struct StateDelta {
         std::optional<SealedFieldLayoutPtr> fields;
@@ -1574,11 +1604,15 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
               PublishedSegmentState* staged_state = nullptr,
               StagedStateCommitter* committer = nullptr);
 
+    // Resolve the segment-local policy before payload execution.
+    bool
+    ShouldBuildInterimIndexes() const;
+
     // Only legacy direct/test entry points need a snapshot-based plan.
-    static std::vector<std::vector<FieldId>>
+    std::vector<std::vector<FieldId>>
     PlanDirectInterimIndexes(const PublishedSegmentState& current,
                              const SealedFieldLayoutPtr& layout,
-                             const std::unordered_set<FieldId>& fields);
+                             const std::unordered_set<FieldId>& fields) const;
 
     // Builds serially within each planned group after field loading and retirement.
     void
@@ -1607,8 +1641,16 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const SegmentLoadInfo& segment_load_info,
         const SealedFieldLayoutPtr& schema_snapshot) const;
 
+    // Resolve whether this projection can attach proxies without opening data.
+    bool
+    ShouldDeferManifestColumnGroup(
+        const std::vector<FieldId>& field_ids,
+        bool eager_load,
+        const SegmentLoadInfo& segment_load_info,
+        const SealedFieldLayoutPtr& schema_snapshot) const;
+
     [[nodiscard]] std::vector<ManifestLoadTask>
-    PrepareManifestLoadTasks(
+    StageManifestLoadTasks(
         const std::shared_ptr<milvus_storage::api::Reader>& reader,
         const SealedFieldLayoutPtr& schema_snapshot,
         const SegmentLoadInfo& segment_load_info,
@@ -1617,7 +1659,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         std::vector<ManifestLoadTask> tasks);
 
     void
-    LoadLazyColumnGroup(
+    AttachLazyColumnGroup(
         const std::shared_ptr<milvus_storage::api::Reader>& reader,
         int64_t index,
         const std::shared_ptr<const std::vector<std::string>>&
@@ -1627,11 +1669,10 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const SegmentLoadInfo& segment_load_info,
         const SealedFieldLayoutPtr& schema_snapshot,
         bool enable_async_load,
-        bool use_mmap,
         bool is_replace,
-        milvus::OpContext* op_ctx,
         StagedStateCommitter& committer,
-        const std::shared_ptr<ColumnSizeEstimateState>& size_estimate_state);
+        const std::shared_ptr<ColumnSizeEstimateState>& size_estimate_state,
+        const FieldLoadPolicy& policy);
 
     bool
     IsIndexRefineEnabledLocked(
@@ -1646,7 +1687,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     fill_empty_field(const FieldMeta& field_meta,
                      const SealedFieldLayoutPtr& schema_snapshot,
                      const SegmentLoadInfo& segment_load_info,
-                     RuntimeResourceState& runtime);
+                     RuntimeResourceState& runtime,
+                     const FieldLoadPolicy& policy);
 
     std::string
     resolve_field_data_warmup_policy(
@@ -2105,7 +2147,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     FillDefaultValueFields(const std::vector<FieldId>& field_ids,
                            const SegmentLoadInfo& segment_load_info,
                            const SealedFieldLayoutPtr& schema_snapshot,
-                           StagedStateCommitter& committer);
+                           StagedStateCommitter& committer,
+                           const DefaultFieldLoadPolicies& policies);
 
     void
     FillDefaultValueFields(const std::vector<FieldId>& field_ids);
@@ -2172,7 +2215,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                        milvus::OpContext* op_ctx,
                        bool is_replace,
                        StagedStateCommitter& committer,
-                       const std::unordered_set<FieldId>& skip_raw_fields);
+                       const BinlogLoadPolicies& policies);
 
     void
     InitTextLobPaths(const std::string& manifest_path,
@@ -2207,7 +2250,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const SealedFieldLayoutPtr& schema_snapshot,
         milvus::OpContext* op_ctx,
         bool is_replace,
-        StagedStateCommitter& committer);
+        StagedStateCommitter& committer,
+        const ColumnGroupLoadPolicies* policies = nullptr);
 
     // Load external collection column groups from staged segment load info.
     void
@@ -2215,7 +2259,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                      const SealedFieldLayoutPtr& schema_snapshot,
                      milvus::OpContext* op_ctx,
                      bool is_replace,
-                     StagedStateCommitter& committer);
+                     StagedStateCommitter& committer,
+                     const LoadDiff& diff);
 
     void
     LoadColumnGroup(
@@ -2235,7 +2280,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
             preopened_chunk_reader,
         bool enable_async_load,
         bool lazy_materialization,
-        bool use_vortex);
+        bool use_vortex,
+        const FieldLoadPolicy& policy);
 
     void
     LoadVortexColumnGroup(
@@ -2248,11 +2294,10 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const SegmentLoadInfo& segment_load_info,
         const SealedFieldLayoutPtr& schema_snapshot,
         bool eager_load,
-        const std::string& aggregated_warmup_policy,
-        bool use_mmap,
         milvus::OpContext* op_ctx,
         bool is_replace,
-        StagedStateCommitter& committer);
+        StagedStateCommitter& committer,
+        const FieldLoadPolicy& policy);
 
     std::vector<VortexColumnGroupLocalFormat>
     ResolveVortexColumnGroupLocalFormats(
@@ -2260,18 +2305,17 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const SealedFieldLayoutPtr& schema_snapshot) const;
 
     void
-    LoadBatchTextIndexes(
-        milvus::OpContext* op_ctx,
-        std::unordered_map<FieldId,
-                           std::shared_ptr<proto::indexcgo::LoadTextIndexInfo>>&
-            text_indexes_to_load,
-        const SealedFieldLayoutPtr& schema_snapshot,
-        const SegmentLoadInfo& segment_load_info,
-        StagedStateCommitter& committer);
+    LoadBatchTextIndexes(milvus::OpContext* op_ctx,
+                         std::unordered_map<FieldId, PreparedTextIndexLoad>&
+                             text_indexes_to_load,
+                         const SealedFieldLayoutPtr& schema_snapshot,
+                         const SegmentLoadInfo& segment_load_info,
+                         StagedStateCommitter& committer);
 
     void
     CreateTextIndexWithSchema(FieldId field_id,
                               const SealedFieldLayoutPtr& schema_snapshot,
+                              const TextIndexBuildInfo& build,
                               milvus::OpContext* op_ctx = nullptr,
                               bool publish_marker = true,
                               RuntimeResourceState* runtime = nullptr);
@@ -2279,6 +2323,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     void
     CreateTextIndexWithSchema(FieldId field_id,
                               const SealedFieldLayoutPtr& schema_snapshot,
+                              const TextIndexBuildInfo& build,
                               milvus::OpContext* op_ctx,
                               StagedStateCommitter& committer);
 
@@ -2305,30 +2350,28 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     };
 
     std::shared_ptr<IndexInventory::Entry>
-    BuildTextIndexFromFiles(
-        milvus::OpContext* op_ctx,
-        const std::shared_ptr<proto::indexcgo::LoadTextIndexInfo>& info_proto,
-        const SegmentLoadInfo& segment_load_info);
+    BuildTextIndexFromFiles(milvus::OpContext* op_ctx,
+                            const PreparedTextIndexLoad& action,
+                            const SegmentLoadInfo& segment_load_info);
 
     void
     RecordTextIndexCreated(SegmentLoadInfo& segment_load_info,
                            FieldId field_id);
 
     void
-    PrepareLoadDiffForReopen(
-        milvus::OpContext* op_ctx,
-        SegmentLoadInfo& segment_load_info,
-        LoadDiff& load_diff,
-        const SealedFieldLayoutPtr& schema_snapshot,
-        StagedStateCommitter& committer,
-        milvus::monitor::SegmentLoadTiming* timing = nullptr);
+    StageLoadDiff(milvus::OpContext* op_ctx,
+                  SegmentLoadInfo& segment_load_info,
+                  LoadDiff& load_diff,
+                  const SealedFieldLayoutPtr& schema_snapshot,
+                  StagedStateCommitter& committer,
+                  milvus::monitor::SegmentLoadTiming* timing = nullptr);
 
     void
-    FinalizeLoadDiffForReopen(milvus::OpContext* op_ctx,
-                              SegmentLoadInfo& segment_load_info,
-                              LoadDiff& load_diff,
-                              const SealedFieldLayoutPtr& schema_snapshot,
-                              StagedStateCommitter& committer);
+    FinalizeLoadDiff(milvus::OpContext* op_ctx,
+                     SegmentLoadInfo& segment_load_info,
+                     LoadDiff& load_diff,
+                     const SealedFieldLayoutPtr& schema_snapshot,
+                     StagedStateCommitter& committer);
 
     void
     ApplyLoadDiff(milvus::OpContext* op_ctx,
@@ -2338,9 +2381,33 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                   milvus::monitor::SegmentLoadTiming* timing = nullptr);
 
     void
-    ApplyLoadDiff(milvus::OpContext* op_ctx,
-                  SegmentLoadInfo& segment_load_info,
-                  LoadDiff& load_diff);
+    PrepareExternalColumnGroups(const SegmentLoadInfo& info,
+                                const SealedFieldLayoutPtr& fields,
+                                const LoadDiffInputState& existing,
+                                LoadDiff& diff) const;
+
+    // Resolve one action without reading payload; the result owns its settings.
+    FieldLoadPolicy
+    PrepareFieldLoadPolicy(const std::vector<FieldId>& ids,
+                           const SegmentLoadInfo& info,
+                           const SealedFieldLayoutPtr& fields,
+                           const storage::MmapConfig& config,
+                           bool eager,
+                           bool vortex = false,
+                           const std::string& warmup_override = {}) const;
+
+    void
+    PrepareLoadActions(const SegmentLoadInfo& info,
+                       LoadDiff& diff,
+                       const SealedFieldLayoutPtr& fields,
+                       const LoadDiffInputState& existing = {}) const;
+
+    void
+    PrepareColumnGroupActions(const SegmentLoadInfo& info,
+                              LoadDiff& diff,
+                              const SealedFieldLayoutPtr& fields,
+                              const LoadDiffInputState& existing,
+                              const storage::MmapConfig& config) const;
 
     void
     Reopen(milvus::OpContext* op_ctx, SealedFieldLayoutPtr sch);
@@ -2526,18 +2593,16 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     }
 
     void
-    TestLoadTextIndexFromFiles(
-        const std::shared_ptr<proto::indexcgo::LoadTextIndexInfo>& info,
-        milvus::OpContext* op_ctx = nullptr) {
+    TestLoadTextIndexFromFiles(const PreparedTextIndexLoad& action,
+                               milvus::OpContext* op_ctx = nullptr) {
         std::lock_guard<std::mutex> guard(reopen_mutex_);
         auto current = CapturePublishedState();
         auto runtime = CloneRuntimeResourceState(current->runtime);
         auto staged = ClonePublishedState(current);
         staged->runtime = runtime;
         StagedStateCommitter committer(*this, runtime.get(), staged.get());
-        std::unordered_map<FieldId,
-                           std::shared_ptr<proto::indexcgo::LoadTextIndexInfo>>
-            indexes{{FieldId(info->fieldid()), info}};
+        std::unordered_map<FieldId, PreparedTextIndexLoad> indexes{
+            {FieldId(action.info->fieldid()), action}};
         LoadBatchTextIndexes(
             op_ctx, indexes, current->fields, *current->load_info, committer);
         auto delta = MakeStateDelta(current->fields,
@@ -2726,6 +2791,15 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
             .front();
     }
 
+    LoadDiff
+    TestPrepareLoadActions(const SegmentLoadInfo& info,
+                           LoadDiff& diff,
+                           const TestFieldLayout& fields) const {
+        auto prepared = diff;
+        PrepareLoadActions(info, prepared, fields);
+        return prepared;
+    }
+
     std::vector<VortexColumnGroupLocalFormat>
     TestResolveVortexColumnGroupLocalFormats(
         const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
@@ -2898,8 +2972,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                              milvus::OpContext* op_ctx = nullptr) {
         auto current = CapturePublishedState();
         auto layout = current->fields;
-        if (!layout->has_field(field_id) ||
-            RuntimeVectorIndexReady(current->runtime.get(), field_id)) {
+        if (RuntimeVectorIndexReady(current->runtime.get(), field_id) ||
+            PlanDirectInterimIndexes(*current, layout, {field_id}).empty()) {
             return false;
         }
         return generate_interim_index((*layout)[field_id],
@@ -3012,7 +3086,12 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                                   bool publish_marker = true,
                                   RuntimeResourceState* runtime = nullptr) {
         CreateTextIndexWithSchema(
-            field_id, schema_snapshot, op_ctx, publish_marker, runtime);
+            field_id,
+            schema_snapshot,
+            TextIndexBuildInfo::Prepare(*schema_snapshot, field_id),
+            op_ctx,
+            publish_marker,
+            runtime);
     }
 
     void
