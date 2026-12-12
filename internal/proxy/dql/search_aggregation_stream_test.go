@@ -191,6 +191,7 @@ func TestSearchAggregationStreamingMatchesBatch(t *testing.T) {
 						require.True(t, proto.Equal(candidates.GetResults(), task.reducedResult.GetResults()),
 							"Batch=%s\nStreaming=%s", candidates.GetResults(), task.reducedResult.GetResults())
 					}
+					task.pipelineDef = selectPipelineDef(task, false)
 					pipeline, err := newSearchPipeline(task)
 					require.NoError(t, err)
 					expected, _, err := pipeline.Run(ctx, span, batchShards, segcore.StorageCost{})
@@ -255,6 +256,7 @@ func TestSearchAggregationStreamingFailures(t *testing.T) {
 				require.Nil(t, task.reducedResult)
 			} else {
 				require.NoError(t, task.executeByQueryView(ctx))
+				task.pipelineDef = selectPipelineDef(task, false)
 				err := task.PostExecute(ctx)
 				require.ErrorIs(t, err, merr.ErrServiceInternal)
 				require.ErrorContains(t, err, "field 105 missing")

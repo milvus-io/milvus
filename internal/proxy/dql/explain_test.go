@@ -289,7 +289,7 @@ func TestExplainPreparedPlanFieldOrder(t *testing.T) {
 	assert.Equal(t, []planparserv2.FieldRef{{ID: 101}, {ID: 102}}, out.OutputFields)
 	assert.Equal(t, []string{"author", "year"}, out.DynamicFields)
 
-	task.needRequery = true
+	task.pipelineDef = searchWithRequeryPipe
 	out, err = task.explainPreparedPlan()
 	require.NoError(t, err)
 	assert.Equal(t, []planparserv2.FieldRef{{ID: 102}, {ID: 101}}, out.OutputFields)
