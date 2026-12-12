@@ -27,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/allocator"
+	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/mocks/rootcoord/mock_tombstone"
@@ -57,6 +58,7 @@ var _ IMetaTable = &mockMetaTable{}
 
 // TODO: remove mockMetaTable, use mockery instead
 type mockMetaTable struct {
+	ApplySplitRoutingFunc func(ctx context.Context, collectionID int64, source string, image *pb.SplitRoutingImage, ts uint64) (*metacache.CollectionInfo, error)
 	IMetaTable
 	ListDatabasesFunc                func(ctx context.Context, ts Timestamp) ([]*model.Database, error)
 	ListCollectionsFunc              func(ctx context.Context, ts Timestamp) ([]*model.Collection, error)
@@ -941,4 +943,8 @@ func withStorage(s storage.ChunkManager) Opt {
 	return func(c *Core) {
 		c.storage = s
 	}
+}
+
+func (m mockMetaTable) ApplySplitRouting(ctx context.Context, collectionID int64, source string, image *pb.SplitRoutingImage, ts uint64) (*metacache.CollectionInfo, error) {
+	return m.ApplySplitRoutingFunc(ctx, collectionID, source, image, ts)
 }

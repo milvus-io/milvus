@@ -49,6 +49,10 @@ var (
 	RegisterAlterIndexV2AckCallback  = registerMessageAckCallback[*message.AlterIndexMessageHeader, *message.AlterIndexMessageBody]
 	RegisterDropIndexV2AckCallback   = registerMessageAckCallback[*message.DropIndexMessageHeader, *message.DropIndexMessageBody]
 
+	RegisterPrepareSplitV2AckCallback  = registerMessageAckCallback[*message.PrepareSplitMessageHeader, *message.PrepareSplitMessageBody]
+	RegisterAbortSplitV2AckCallback    = registerMessageAckCallback[*message.AbortSplitMessageHeader, *message.AbortSplitMessageBody]
+	RegisterActivateSplitV2AckCallback = registerMessageAckCallback[*message.ActivateSplitMessageHeader, *message.ActivateSplitMessageBody]
+
 	// RBAC
 	RegisterAlterUserV2AckCallback           = registerMessageAckCallback[*message.AlterUserMessageHeader, *message.AlterUserMessageBody]
 	RegisterDropUserV2AckCallback            = registerMessageAckCallback[*message.DropUserMessageHeader, *message.DropUserMessageBody]
@@ -105,8 +109,12 @@ func resetMessageAckCallbacks() {
 		message.MessageTypeCreateCollectionV1:   syncutil.NewFuture[messageInnerAckCallback](),
 		message.MessageTypeDropCollectionV1:     syncutil.NewFuture[messageInnerAckCallback](),
 		message.MessageTypeTruncateCollectionV2: syncutil.NewFuture[messageInnerAckCallback](),
-		message.MessageTypeAlterLoadConfigV2:    syncutil.NewFuture[messageInnerAckCallback](),
-		message.MessageTypeDropLoadConfigV2:     syncutil.NewFuture[messageInnerAckCallback](),
+		message.MessageTypePrepareSplitV2:       syncutil.NewFuture[messageInnerAckCallback](),
+		message.MessageTypeAbortSplitV2:         syncutil.NewFuture[messageInnerAckCallback](),
+		message.MessageTypeActivateSplitV2:      syncutil.NewFuture[messageInnerAckCallback](),
+
+		message.MessageTypeAlterLoadConfigV2: syncutil.NewFuture[messageInnerAckCallback](),
+		message.MessageTypeDropLoadConfigV2:  syncutil.NewFuture[messageInnerAckCallback](),
 
 		// Partition
 		message.MessageTypeCreatePartitionV1: syncutil.NewFuture[messageInnerAckCallback](),

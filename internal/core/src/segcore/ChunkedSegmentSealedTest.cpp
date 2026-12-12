@@ -4046,3 +4046,53 @@ TEST(test_chunk_segment, SearchIteratorV2TiePkOpContextPropagation) {
         EXPECT_EQ(e.get_error_code(), ErrorCode::FollyCancel);
     }
 }
+
+TEST(test_chunk_segment, SplitViewsShareColumnsAndIsolateOldRowDeletes) {
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto vector = schema->AddDebugField(
+        "vector", DataType::VECTOR_FLOAT, 4, knowhere::metric::L2);
+    schema->set_primary_field_id(pk);
+    auto source = CreateColdVectorOutputSegment(schema, vector, 16);
+    auto* physical =
+        dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(source.get());
+    {
+        auto values = physical->chunk_data<int64_t>(nullptr, pk, 0);
+        auto column = values.get();
+        auto index = test::consumer::BuildScalarReader<int64_t>(
+            pk, DataType::INT64, index::INVERTED_INDEX_TYPE, 16, column.data());
+        auto load_index = test::consumer::MakeLoadIndexInfo(
+            std::move(index), DataType::INT64, pk.get());
+        physical->LoadIndex(load_index);
+    }
+    auto old = physical->PinReadState();
+    ASSERT_TRUE(old->HasIndex(pk));
+    segcore::ChunkedSegmentSealedImpl target(
+        schema,
+        nullptr,
+        segcore::SegcoreConfig::default_config(),
+        physical->get_segment_id());
+    target.AdoptReadState(*old);
+    auto moved = target.PinReadState();
+    EXPECT_EQ(old->TestGetPublishedStateSnapshot()->runtime,
+              moved->TestGetPublishedStateSnapshot()->runtime);
+    EXPECT_EQ(old->TestGetLoadInfoSnapshot(), moved->TestGetLoadInfoSnapshot());
+    EXPECT_TRUE(moved->HasIndex(pk));
+    query::Plan plan(schema);
+    plan.target_entries_ = {pk};
+    auto result = MakeSearchResult({0});
+    moved->TestFillTargetEntry(&plan, result);
+    proto::schema::IDs ids;
+    ids.mutable_int_id()->add_data(
+        result.output_fields_data_.at(pk)->scalars().long_data().data(0));
+    auto ts = physical->get_max_timestamp() + 100;
+    target.Delete(1, &ids, &ts);
+    EXPECT_EQ(moved->get_real_count(), 15);
+    EXPECT_EQ(old->get_real_count(), 16);
+
+    old.reset();
+    source.reset();
+    EXPECT_EQ(moved->get_real_count(), 15);
+    auto retained = MakeSearchResult({1});
+    moved->TestFillTargetEntry(&plan, retained);
+}

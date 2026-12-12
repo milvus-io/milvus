@@ -250,7 +250,17 @@ func (t *mixCompactionTask) mergeSplit(
 
 	lineage := newTextSizeLineage(writerSchema, t.lobContext, t.plan.GetSegmentBinlogs())
 	for i, seg := range t.plan.GetSegmentBinlogs() {
-		del, exp, err := t.writeSegment(ctx, seg, mWriter, pkField, writerSchema, lineage, i)
+		write := mWriter.Write
+		if lineage != nil {
+			write = func(r storage.Record) error {
+				if err := mWriter.Write(r); err != nil {
+					return err
+				}
+				lineage.recordRange(mWriter.currentSegmentID, i, r, 0, r.Len())
+				return nil
+			}
+		}
+		del, exp, err := t.writeSegment(ctx, seg, write, pkField, writerSchema, lineage, i)
 		if err != nil {
 			mWriter.Close()
 			return nil, err
@@ -292,7 +302,7 @@ func (t *mixCompactionTask) mergeSplit(
 
 func (t *mixCompactionTask) writeSegment(ctx context.Context,
 	seg *datapb.CompactionSegmentBinlogs,
-	mWriter *MultiSegmentWriter, pkField *schemapb.FieldSchema,
+	write func(storage.Record) error, pkField *schemapb.FieldSchema,
 	writerSchema *schemapb.CollectionSchema, lineage *textSizeLineage, source int,
 ) (deletedRowCount, expiredRowCount int64, err error) {
 	delta, err := compaction.ComposeDeleteFromDeltalogs(ctx, pkField.DataType, seg,
@@ -304,9 +314,12 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 	}
 	entityFilter := compaction.NewEntityFilter(delta, t.plan.GetCollectionTtl(), t.currentTime, seg.GetCommitTimestamp())
 
-	textDecodeConfigs, err := t.lobContext.GetSourceTextColumnConfigs(seg.GetManifest())
-	if err != nil {
-		return 0, 0, err
+	var textDecodeConfigs []packed.TextColumnConfig
+	if seg.GetManifest() != "" {
+		textDecodeConfigs, err = t.lobContext.GetSourceTextColumnConfigs(seg.GetManifest())
+		if err != nil {
+			return 0, 0, err
+		}
 	}
 	reader, existingFields, err := newTextDecodedCompactionSegmentRecordReader(ctx, seg, t.plan.GetSchema(), t.compactionParams.StorageConfig, textDecodeConfigs,
 		storage.WithCollectionID(t.collectionID),
@@ -327,16 +340,8 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 	}
 	defer materializer.Close()
 
-	write := mWriter.Write
 	if lineage != nil {
 		lineage.sources[source].present = existingFields
-		write = func(r storage.Record) error {
-			if err := mWriter.Write(r); err != nil {
-				return err
-			}
-			lineage.recordRange(mWriter.currentSegmentID, source, r, 0, r.Len())
-			return nil
-		}
 	}
 	hasTTLField := t.ttlFieldID >= common.StartOfUserFieldID
 	var totalRowsRead int64
@@ -503,15 +508,17 @@ func (t *mixCompactionTask) Compact() (*datapb.CompactionPlanResult, error) {
 		mlog.Warn(context.TODO(), "compact wrong, fail to decompress compaction binlogs", mlog.Err(err))
 		return nil, err
 	}
-	if err := t.ensureLOBCompactionContext(ctx); err != nil {
-		return nil, err
-	}
-
-	useMergeSort := compaction.CanMergeSort(t.plan, t.compactionParams)
-
 	var res []*datapb.CompactionSegment
 	var err error
-	if useMergeSort {
+	if t.plan.GetType() == datapb.CompactionType_HashSplitCompaction {
+		res, err = t.hashSplit(ctxTimeout)
+		if err != nil {
+			return nil, err
+		}
+	} else if compaction.CanMergeSort(t.plan, t.compactionParams) {
+		if err := t.ensureLOBCompactionContext(ctx); err != nil {
+			return nil, err
+		}
 		mlog.Info(context.TODO(), "compact by merge sort")
 		writerOpts := t.buildWriterOptions(ctx)
 		res, err = mergeSortMultipleSegments(ctxTimeout, t.plan, t.collectionID, t.partitionID, t.maxRows, t.binlogIO,

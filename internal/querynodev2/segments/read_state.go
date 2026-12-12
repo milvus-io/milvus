@@ -135,3 +135,16 @@ func (s *LocalSegment) AdoptReadState(state ReadState) error {
 	}
 	return segcore.AdoptSealedReadState(s.csegment, read.native)
 }
+
+// LoadReadState initializes a newly constructed sealed segment from a compatible
+// segment in another vchannel. Native columns and indexes stay shared. The new
+// segment starts with its own empty delete record for delta and stream replay.
+func (s *LocalSegment) LoadReadState(state ReadState) error {
+	guard, err := s.StartLoadData()
+	if err != nil {
+		return err
+	}
+	err = segcore.AdoptSealedReadState(s.csegment, state.(*sealedReadState).native)
+	guard.Done(err)
+	return err
+}

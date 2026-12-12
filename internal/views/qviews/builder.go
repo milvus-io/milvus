@@ -18,6 +18,7 @@ func NewQueryViewAtCoordBuilderFromView(view *viewpb.QueryViewOfShard) *QueryVie
 		dataVersion: FromProtoDataVersion(m.GetVersion().GetDataVersion()), queryVersion: m.GetVersion().GetQueryVersion(),
 		minimumHandoffDataVersion:   FromProtoDataVersion(m.GetMinimumHandoffDataVersion()),
 		requiredStreamingVersion:    m.GetRequiredStreamingVersion(),
+		splitPrewarm:                m.GetSplitPrewarm(),
 		transformStartAfterTimetick: m.GetTransformStartAfterTimetick(),
 		loadInfoVersion:             m.GetLoadInfoVersion(), schemaVersion: m.GetSchemaVersion(),
 		assignments: make(map[int64]map[int64][]int64), segmentManifestVersions: make(map[int64]int64),
@@ -57,6 +58,7 @@ type QueryViewAtCoordBuilder struct {
 	minimumHandoffDataVersion   DataVersion
 	queryVersion                int64
 	requiredStreamingVersion    int64
+	splitPrewarm                bool
 	transformStartAfterTimetick uint64
 	loadInfoVersion             uint64
 	schemaVersion               int32
@@ -95,6 +97,7 @@ func NewQueryViewAtCoordBuilder(replicaID int64, dataView *viewpb.DataViewOfColl
 		dataVersion:                 FromProtoDataVersion(dataView.DataVersion),
 		minimumHandoffDataVersion:   FromProtoDataVersion(dataView.GetMinimumHandoffDataVersion()),
 		requiredStreamingVersion:    shardView.GetRequiredStreamingVersion(),
+		splitPrewarm:                shardView.GetSplitPrewarm(),
 		transformStartAfterTimetick: min(shardView.GetGrowingTransformStartAfterTimetick(), shardView.GetCompactedTransformStartAfterTimetick()),
 		queryVersion:                1,
 		assignments:                 make(map[int64]map[int64][]int64),
@@ -112,6 +115,7 @@ type QueryViewBuilderMetadata struct {
 	MinimumHandoffDataVersion   DataVersion
 	SchemaVersion               int32
 	RequiredStreamingVersion    int64
+	SplitPrewarm                bool
 	TransformStartAfterTimetick uint64
 	SegmentManifestVersions     map[int64]int64
 	PartitionStatsVersions      map[int64]int64
@@ -125,6 +129,7 @@ func NewQueryViewAtCoordBuilderFromMetadata(id ShardID, metadata QueryViewBuilde
 		dataVersion: metadata.DataVersion, queryVersion: 1, schemaVersion: metadata.SchemaVersion,
 		minimumHandoffDataVersion:   metadata.MinimumHandoffDataVersion,
 		requiredStreamingVersion:    metadata.RequiredStreamingVersion,
+		splitPrewarm:                metadata.SplitPrewarm,
 		transformStartAfterTimetick: metadata.TransformStartAfterTimetick,
 		segmentManifestVersions:     metadata.SegmentManifestVersions,
 		partitionStatsVersions:      metadata.PartitionStatsVersions,
@@ -183,6 +188,7 @@ func (b *QueryViewAtCoordBuilder) Build() *viewpb.QueryViewOfShard {
 		},
 		State:                       viewpb.QueryViewState_QueryViewStatePreparing,
 		RequiredStreamingVersion:    b.requiredStreamingVersion,
+		SplitPrewarm:                b.splitPrewarm,
 		TransformStartAfterTimetick: b.transformStartAfterTimetick,
 		LoadInfoVersion:             b.loadInfoVersion,
 		SchemaVersion:               b.schemaVersion,

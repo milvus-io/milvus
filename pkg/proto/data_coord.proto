@@ -5,6 +5,7 @@ package milvus.proto.data;
 option go_package = "github.com/milvus-io/milvus/pkg/v3/proto/datapb";
 
 import "common.proto";
+import "etcd_meta.proto";
 import "internal.proto";
 import "milvus.proto";
 import "schema.proto";
@@ -256,6 +257,7 @@ message AllocSegmentRequest {
   int64 storage_version = 5;
   bool is_created_by_streaming = 6;
   int32 schema_version = 7;
+  string split_target_vchannel = 8;
 }
 
 message AllocSegmentResponse {
@@ -512,6 +514,8 @@ message SegmentInfo {
   // Persisted atomically with manifest_path so crash recovery recognizes an applied
   // refresh patch even if a subsequent index or stats commit advances manifest_path.
   int64 last_external_refresh_job_id = 45;
+  // Target-pure segment still physically owned by the source until adoption.
+  string split_target_vchannel = 46;
 }
 
 // Completed index inventory. File ownership remains in the pinned manifest.
@@ -642,6 +646,7 @@ message SaveBinlogPathsRequest {
   // L1 Flush committing. Other unpublished L1 segments cannot require an
   // earlier TransformLog start. Zero means no new proof (older writers).
   uint64 growing_transform_start_after_timetick = 20;
+  string split_target_vchannel = 21;
 }
 
 message CheckPoint {
@@ -823,6 +828,96 @@ message ChannelWatchInfo {
     repeated common.KeyValuePair dbProperties = 8;
 }
 
+
+// Fencing is persisted before the source fence append. The point of no return
+// is FenceSplit becoming durable in the source WAL; Fencing without a durable
+// WAL fence can still reconcile to Aborting via a source WAL probe.
+enum ShardSplitTaskState {
+  ShardSplitPlanning = 0;
+  ShardSplitPreparing = 1;
+  ShardSplitPreSplitCompacting = 2;
+  ShardSplitPrewarming = 3;
+  ShardSplitSyncingSecondary = 4;
+  ShardSplitFencing = 5;
+  ShardSplitActivating = 6;
+  ShardSplitCleaning = 7;
+  ShardSplitRetiringSource = 8;
+  ShardSplitDone = 9;
+  ShardSplitAborting = 10;
+  ShardSplitAborted = 11;
+}
+
+message Uint32List {
+  repeated uint32 values = 1;
+}
+
+message Int64List {
+  repeated int64 values = 1;
+}
+
+enum ShardSplitFenceAttempt {
+  ShardSplitFenceNotIssued = 0;
+  ShardSplitFenceIssued = 1;
+  ShardSplitFenceReconciling = 2;
+}
+
+message ShardSplitTaskInfo {
+  int64 task_id = 1;
+  int64 collection_id = 2;
+  string source_vchannel = 3;
+  repeated string target_vchannels = 4; // Ordinal order, immutable for the task.
+  repeated string target_pchannels = 5;
+  uint32 new_shard_modulus = 6;
+  map<string, Uint32List> target_residues = 7;
+  ShardSplitTaskState state = 8;
+  uint64 prepare_time_tick = 9;
+  uint64 fence_time_tick = 10;
+  uint64 activate_time_tick = 11;
+  uint32 adopt_chunk_count = 12;
+  string adopt_manifest_checksum = 13;
+  view.DataVersion target_dataview_version = 14;
+  uint64 replicate_topology_version = 15;
+  // Retain the published source view through all outstanding g0 reads and recovery.
+  view.DataVersion source_dataview_version = 16;
+  int64 secondary_wait_deadline_unix_millis = 17;
+  // Immutable pre-Prepare routing projection.
+  etcd.SplitRoutingImage base_routing_image = 18;
+  bool collection_dropping = 19;
+  uint32 preflush_count = 20;
+  // Original Fence appends require Issued under the source WAL exclusive lock.
+  ShardSplitFenceAttempt fence_attempt = 21;
+  // Source consuming-acked barrier issued after disallowing delayed Fence appends.
+  uint64 fence_probe_time_tick = 22;
+  uint64 local_replication_revision = 23; // Configuration revision pinned independently at replicated Prepare.
+  uint64 preflush_time_tick = 24; // Local ManualFlush receipt for preflush_count.
+  view.DataVersion preflush_dataview_version = 25; // Frozen target prewarm version for this batch.
+}
+
+// Immutable chunks are written before publishing their count and checksum in
+// the task root. Keep ownership changes conditional on the source revision.
+message ShardSplitAdoptChunk {
+  uint32 chunk_index = 1;
+  map<string, Int64List> adopted_segment_ids = 2;
+  repeated int64 dropped_l0_segment_ids = 3;
+  map<int64, ShardSplitSegmentBase> segment_bases = 4;
+}
+
+message ShardSplitSegmentBase {
+  int32 data_version = 1;
+  string manifest_path = 2;
+}
+
+// Immutable per-plan routing projection for HashSplitCompaction workers and
+// persisted CompactionTask records. Keeps compaction metadata decoupled from
+// mutable coordinator ShardSplitTaskInfo state.
+message HashSplitRouting {
+  int64 task_id = 1;
+  string source_vchannel = 2;
+  uint32 new_shard_modulus = 3;
+  repeated string target_vchannels = 4; // Ordinal order.
+  map<string, Uint32List> target_residues = 5;
+}
+
 enum CompactionType {
   UndefinedCompaction = 0;
   reserved 1;
@@ -840,6 +935,7 @@ enum CompactionType {
   BumpSchemaVersionCompaction = 12;
   // Coordinator restore task; workers execute the ordinary L0 delete plan.
   RestoreLevel0DeleteCompaction = 13;
+  HashSplitCompaction = 14;
 }
 
 message CompactionStateRequest {
@@ -895,6 +991,7 @@ message CompactionSegmentBinlogs {
   uint64 commit_timestamp = 14;
   // A full input-column total can follow the rows into one output on TEXT reuse.
   FieldLogicalSizes field_logical_sizes = 15;
+  string split_target_vchannel = 16;
 }
 
 message CompactionPlan {
@@ -929,6 +1026,7 @@ message CompactionPlan {
   // The requesting DataCoord can commit schema-bump manifest deltas. Absent
   // or false preserves the legacy worker-produced complete manifest response.
   bool enable_manifest_delta = 32;
+  HashSplitRouting shard_split = 33; // Immutable routing used by HashSplitCompaction.
 }
 
 // ManifestColumnGroupFile is one loon/parquet file belonging to a column
@@ -1018,6 +1116,7 @@ message CompactionSegment {
   SegmentManifestDelta manifest_delta = 17;
   // All fields materialized in place. Clear the old size for each ID without a new entry.
   repeated int64 field_logical_size_update_ids = 18;
+  string split_target_vchannel = 19;
 }
 
 message CompactionPlanResult {
@@ -1098,6 +1197,8 @@ message UpdateChannelCheckpointRequest {
   string vChannel = 2; // deprecated, keep it for compatibility
   msg.MsgPosition position = 3; // deprecated, keep it for compatibility
   repeated msg.MsgPosition channel_checkpoints = 4;
+  // A source Fence completion with durable L0 and L1 publication through position.
+  int64 split_task_id = 5;
 }
 
 message ResendSegmentStatsRequest {
@@ -1190,6 +1291,7 @@ message PreImportRequest {
   int64 task_slot = 11;
   repeated common.KeyValuePair plugin_context = 12;
   internal.SnapshotImportL0Source snapshot_l0_source = 13;
+  internal.ImportShardRouting shard_routing = 14;
 }
 
 message IDRange {
@@ -1223,6 +1325,7 @@ message ImportRequest {
   bool use_loon_ffi = 17;
   plan.Expr rls_check_predicate = 18;
   internal.SnapshotImportL0Source snapshot_l0_source = 19;
+  internal.ImportShardRouting shard_routing = 20;
 }
 
 message QueryPreImportRequest {
@@ -1609,6 +1712,7 @@ message ImportJob {
   // Persisted immediately before attempting the CommitImport broadcast.
   // A timeout or rollback must not reclaim a job whose WAL append may have begun.
   bool commit_broadcast_started = 26;
+  internal.ImportShardRouting shard_routing = 27;
 }
 
 enum ImportTaskStateV2 {
@@ -1939,6 +2043,11 @@ message CompactionTask{
   // Preserve the task outcome after state advances to cleaned. Older cleaned
   // tasks leave this as unknown and are treated as successfully completed.
   CompactionTaskState terminal_state = 31;
+  HashSplitRouting shard_split = 32; // Retain HashSplitCompaction routing across rescheduling.
+  string split_target_vchannel = 33; // Pure target of this group's L0 inputs; empty applies to every base.
+  uint32 split_preflush_count = 34; // Authorizing preflush round for preflush L0 bakes.
+  uint64 split_preflush_time_tick = 35; // Authorizing preflush receipt for preflush L0 bakes.
+  uint64 split_fence_time_tick = 36; // Authorizing fence receipt for post-fence L0 bakes.
 }
 
 message PartitionStatsInfo {
@@ -2176,6 +2285,13 @@ message SegmentDescription {
   Statistics stats = 21;
 }
 
+// Snapshot routing uses stable segment channel names to retain residue ownership
+// when the restore allocates new virtual and physical channels.
+message SnapshotShardRouting {
+  uint32 shard_modulus = 1;
+  map<string, Uint32List> channel_residues = 2;
+}
+
 message CollectionDescription {
   schema.CollectionSchema schema = 1; // collection schema
   int64 num_partitions = 2; // num of default physical partitions, only used in partition key mode and changes are not supported
@@ -2184,6 +2300,7 @@ message CollectionDescription {
   repeated common.KeyValuePair properties = 5; // properties
   map<string, int64> partitions = 6; // partition name to id mapping
   repeated string virtual_channel_names = 7; // virtual channel names for restore to preserve pchannel mapping
+  SnapshotShardRouting shard_routing = 8;
 }
 
 message SnapshotInfo {

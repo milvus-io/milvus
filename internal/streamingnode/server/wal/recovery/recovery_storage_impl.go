@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"sync"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/messageack"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitseed"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/idf"
@@ -27,12 +29,14 @@ import (
 	"github.com/milvus-io/milvus/internal/util/idalloc"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
@@ -255,6 +259,7 @@ func newRecoveryStorage(channel types.PChannelInfo, cp *utility.WALCheckpoint, o
 		Notifier:     rs,
 		FlushBarrier: rs.flushBarrier,
 	})
+	rs.broadcastAck.prepareFence = rs.prepareFenceSeed
 	rs.setPersistenceAdmission(rs.persistence)
 	return rs
 }
@@ -267,6 +272,59 @@ func (rs *recoveryStorageImpl) setStaging(staging bool) {
 func (rs *recoveryStorageImpl) setPersistenceAdmission(admission *replica.PersistenceAdmission) {
 	rs.taskScheduler.admission = admission
 	rs.broadcastAck.setAdmission(admission)
+}
+
+// The resource-ordered broadcast acknowledgement retries this work on local
+// recovery as well as on the first delivery. The VChannel snapshot can persist
+// independently of the global checkpoint held by this acknowledgement.
+func (r *recoveryStorageImpl) prepareFenceSeed(ctx context.Context, msg message.ImmutableMessage) error {
+	h := message.MustAsImmutableFenceSplitMessageV2(msg).Header()
+	meta, err := r.writerCatalog.GetVChannelBase(ctx, r.channel.Name, msg.VChannel())
+	if err != nil {
+		return err
+	}
+	// Drop can finish the local source while this asynchronous ACK is queued.
+	// Its durable tombstone makes every source fence for this VChannel obsolete.
+	if metautil.IsRetiredSplitSource(meta) || meta.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_TOMBSTONED || meta.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_DROPPED {
+		return nil
+	}
+	module := r.vchannelManager.Module(msg.VChannel())
+	if module == nil && meta == nil {
+		// The global checkpoint retaining this message outlives the source's
+		// final tombstone. This unique VChannel no longer has any local state.
+		return nil
+	}
+	split := meta.GetSplit()
+	if split.GetSplitTaskId() != h.SplitTaskId || split.GetFenceTimeTick() == 0 {
+		r.notifyPersist()
+		return nodescheduler.ErrDelay
+	}
+	if split.FenceTimeTick < msg.TimeTick() {
+		// An idempotent re-append gets its own WAL position. The retained
+		// first record owns the seed and the exact fence cursor.
+		return nil
+	}
+	if split.FenceTimeTick != msg.TimeTick() || meta.GetTransformMaterializedTimeTick() < msg.TimeTick() || module == nil || module.GrowingTransformStartAfterTimeTick(0) < msg.TimeTick() {
+		r.notifyPersist()
+		return nodescheduler.ErrDelay
+	}
+	if err := splitseed.Export(ctx, resource.Resource().ChunkManager(), r.summaryManager, h.CollectionId, h.SplitTaskId, msg.VChannel(), split.FenceTimeTick, idempotencyview.LoadRetentionConfig().TTL, meta.GetIdempotencySeedRef()); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	client, err := resource.Resource().MixCoordClient().GetWithContext(ctx)
+	if err != nil {
+		return err
+	}
+	// The single-channel RPC rejects ownership changes. Batch checkpoint
+	// reports can silently skip channels whose WAL has moved to another node.
+	return merr.CheckRPCCall(client.UpdateChannelCheckpoint(ctx, &datapb.UpdateChannelCheckpointRequest{
+		Base:        &commonpb.MsgBase{SourceID: paramtable.GetNodeID()},
+		VChannel:    msg.VChannel(),
+		Position:    utility.NewMessagePosition(msg, msg.VChannel()),
+		SplitTaskId: h.SplitTaskId,
+	}))
 }
 
 // recoveryStorageImpl is a component that manages the recovery info for the streaming service.
@@ -436,8 +494,9 @@ func (r *recoveryStorageImpl) newSummaryManager(runtime moduleapi.Runtime) (*wal
 		return nil, err
 	}
 	return walsummary.NewManager(walsummary.ManagerConfig{
-		PChannel: r.channel.Name,
-		Term:     r.channel.Term,
+		EnsureFutureTransformCursor: r.ensureQuietTargetTransformCursor,
+		PChannel:                    r.channel.Name,
+		Term:                        r.channel.Term,
 		Store: walsummary.NewStore(
 			resource.Resource().ChunkManager(),
 			r.channel.Name,

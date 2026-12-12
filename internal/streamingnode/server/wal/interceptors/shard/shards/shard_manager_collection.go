@@ -7,8 +7,10 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/policy"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/splitstate"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
@@ -124,6 +126,11 @@ func (m *shardManagerImpl) DropCollection(msg message.ImmutableDropCollectionMes
 		return
 	}
 
+	delete(m.splits, msg.VChannel())
+	m.removeCollectionLocked(collectionID, logger)
+}
+
+func (m *shardManagerImpl) removeCollectionLocked(collectionID int64, logger *mlog.Logger) {
 	collectionInfo := m.collections[collectionID]
 	delete(m.collections, collectionID)
 	// remove all partition and segment
@@ -209,6 +216,10 @@ func (m *shardManagerImpl) checkIfCollectionSchemaVersionMatch(header *message.I
 		m.Logger().Warn(context.TODO(), "collection not found", mlog.Int64("collectionID", collectionID))
 		return -1, ErrCollectionNotFound
 	}
+	if _, err := splitstate.Target(collectionInfo.Split, collectionInfo.VChannel, header.SplitTargetOrdinal, header.SplitTargetVchannel, false); err != nil {
+		return -1, err
+	}
+
 	// Missing schemaVersion means the proxy did not set it (old proxy or old SDK).
 	// Skip the schema presence and version checks for backward compatibility during
 	// rolling upgrades. A collection without a schema is unreachable on supported
@@ -271,6 +282,9 @@ func (m *shardManagerImpl) GetCollectionSchema(collectionID int64, schemaVersion
 func (m *shardManagerImpl) GetWriteSchema(collectionID int64, vchannel string) (*schemapb.CollectionSchema, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	if m.splits[vchannel].GetState() == etcdpb.ShardState_ShardRetired {
+		return nil, status.NewShardFenced("shard %s is retired", vchannel)
+	}
 	collection, ok := m.collections[collectionID]
 	if !ok || collection.VChannel != vchannel {
 		return nil, status.NewUnrecoverableError("collection %d is not present on vchannel %s", collectionID, vchannel)
@@ -321,4 +335,26 @@ func (m *shardManagerImpl) GetAllCollectionSchemaInfos() map[int64]CollectionSch
 		}
 	}
 	return infos
+}
+
+// SplitState returns a snapshot that stays immutable across subsequent transitions.
+func (m *shardManagerImpl) SplitState(vchannel string) *streamingpb.VChannelSplitState {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.splits[vchannel]
+}
+
+func (m *shardManagerImpl) SetSplitState(collectionID int64, state *streamingpb.VChannelSplitState) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	info := m.collections[collectionID]
+	m.splits[info.VChannel] = state
+	info.Split = state
+	if state.GetState() == etcdpb.ShardState_ShardRetired {
+		m.removeCollectionLocked(collectionID, m.Logger())
+		return
+	}
+	for partitionID := range info.PartitionIDs {
+		m.partitionManagers[PartitionUniqueKey{CollectionID: collectionID, PartitionID: partitionID}].cancelPendingAllocations()
+	}
 }

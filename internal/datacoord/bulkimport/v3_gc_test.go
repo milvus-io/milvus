@@ -29,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -97,7 +98,7 @@ func TestImportCheckerV3PrepareDropsFailedTaskSegments(t *testing.T) {
 	ctx := context.Background()
 	mt, err := meta.NewMemoryMeta(t)
 	require.NoError(t, err)
-	segment, err := addImportSegment(ctx, mt, 100, 1, 10, 2, 3, "v0", datapb.SegmentLevel_L1, 1, 4)
+	segment, err := addImportSegment(ctx, mt, 100, 1, 10, 2, 3, routing.RouteTarget{LogicalVChannel: "v0", PhysicalWriteVChannel: "v0"}, datapb.SegmentLevel_L1, 1, 4)
 	require.NoError(t, err)
 	require.Equal(t, commonpb.SegmentState_Importing, segment.GetState())
 	importMeta := NewMockImportMeta(t)

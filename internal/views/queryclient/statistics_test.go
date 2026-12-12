@@ -2,6 +2,7 @@ package queryclient
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -122,4 +123,102 @@ func TestStatisticsCollectionAggregatesAndPropagatesFailure(t *testing.T) {
 		_, err = client.Statistics(t.Context(), 1, req, 99)
 		require.True(t, errors.Is(err, context.Canceled))
 	})
+}
+
+type splitReadResolver struct {
+	legacyResolver
+	fresh []string
+}
+
+func (s *splitReadResolver) RefreshVChannels(context.Context, int64) ([]string, error) {
+	return s.fresh, nil
+}
+
+func TestStatisticsReplansCollectionAfterRetiredSource(t *testing.T) {
+	setupTestReplicaRouting(t)
+	firstU := make(chan struct{})
+	var unchangedReads atomic.Int32
+	planClient := &legacyPlanClient{getQueryPlan: func(ctx context.Context, id qviews.ShardID, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+		var n int64
+		switch id.VChannel {
+		case "p_1v0":
+			if unchangedReads.Add(1) == 1 {
+				close(firstU)
+				n = 100
+			} else {
+				n = 10
+			}
+		case "p_1v1":
+			<-firstU
+			return nil, viewerror.NewViewInvalidated("source retired")
+		case "p_1v2":
+			n = 20
+		case "p_1v3":
+			n = 30
+		}
+		response := statisticsResponse(1, n)
+		response.Plan.ShardId = id.IntoProto()
+		return response, nil
+	}}
+	directory := &splitReadResolver{legacyResolver: legacyResolver{vchannels: []string{"p_1v0", "p_1v1"}}, fresh: []string{"p_1v0", "p_1v2", "p_1v3"}}
+	client := &legacyClient{shardResolver: directory, shardClient: newShardViewQueryClient(1, planClient, nil)}
+	n, err := client.Statistics(t.Context(), 1, &viewpb.StatisticsRequest{}, 0)
+	require.NoError(t, err)
+	require.EqualValues(t, 60, n)
+	require.EqualValues(t, 2, unchangedReads.Load())
+}
+
+type refreshCallbackResolver struct {
+	legacyResolver
+	refresh func(context.Context, int64) ([]string, error)
+}
+
+func (s *refreshCallbackResolver) RefreshVChannels(ctx context.Context, id int64) ([]string, error) {
+	return s.refresh(ctx, id)
+}
+
+func TestStatisticsDiscardsPartialCountWhenTopologyRefreshCannotFinish(t *testing.T) {
+	setupTestReplicaRouting(t)
+	for _, cancelOnRefresh := range []bool{false, true} {
+		name := "Describe failed"
+		if cancelOnRefresh {
+			name = "caller canceled after Describe"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancelCause(t.Context())
+			defer cancel(nil)
+			failure := errors.New("read topology unavailable")
+			directory := &refreshCallbackResolver{legacyResolver: legacyResolver{vchannels: []string{"p_1v0", "p_1v1"}}, refresh: func(context.Context, int64) ([]string, error) {
+				if cancelOnRefresh {
+					cancel(failure)
+					return []string{"p_1v0", "p_1v2", "p_1v3"}, nil
+				}
+				return nil, failure
+			}}
+			unchanged := make(chan struct{})
+			plan := &legacyPlanClient{getQueryPlan: func(ctx context.Context, id qviews.ShardID, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+				switch id.VChannel {
+				case "p_1v0":
+					close(unchanged)
+					response := statisticsResponse(1, 100)
+					response.Plan.ShardId = id.IntoProto()
+					return response, nil
+				case "p_1v1":
+					select {
+					case <-unchanged:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+					return nil, viewerror.NewViewInvalidated("source retired")
+				default:
+					t.Errorf("unexpected post-failure plan for %s", id.VChannel)
+					return nil, failure
+				}
+			}}
+			client := &legacyClient{shardResolver: directory, shardClient: newShardViewQueryClient(1, plan, nil)}
+			n, err := client.Statistics(ctx, 1, &viewpb.StatisticsRequest{}, 0)
+			require.ErrorIs(t, err, failure)
+			require.Zero(t, n)
+		})
+	}
 }

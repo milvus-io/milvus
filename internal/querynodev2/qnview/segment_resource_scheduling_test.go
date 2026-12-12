@@ -77,6 +77,13 @@ func setupResourceSchedulingTest(t *testing.T) *resourceSchedulingFixture {
 			f.onRelease()
 		}
 	}).Build()
+	mockey.Mock((*segmentResource).startCatchupLocked).To(func(r *segmentResource, b *segmentBinding, read *preparedSegmentRead) {
+		done := make(chan struct{})
+		close(done)
+		b.transform = &bindingTransform{done: done, caughtUp: f.caughtUp, registration: instantTransformRegistration{}}
+		read.base.operationRefs++
+		r.operations.Add(1)
+	}).Build()
 	mockey.Mock((*segmentResource).prepare).To(func(r *segmentResource, _ context.Context, b *segmentBinding, _ CollectionRuntime, snapshot SegmentLoadInfoSnapshot) (*preparedSegmentRead, error) {
 		f.prepares++
 		if f.onPrepare != nil {
@@ -84,7 +91,7 @@ func setupResourceSchedulingTest(t *testing.T) *resourceSchedulingFixture {
 				return nil, err
 			}
 		}
-		base := &segmentBase{segment: &fakeTransformSegment{id: r.id}, caughtUp: f.caughtUp, registration: instantTransformRegistration{}}
+		base := &segmentBase{segment: &fakeTransformSegment{id: r.id}, vchannel: b.view.req.Meta.GetVchannel()}
 		return &preparedSegmentRead{schema: b.view.req.Meta.SchemaVersion, load: b.view.req.Meta.LoadInfoVersion, manifest: snapshotManifestVersion(snapshot), base: base, read: &resourceTestRead{}}, nil
 	}).Build()
 	m := NewSegmentResourceManager(t.Context(), &resourceSchedulingTestScheduler{}, &resourceTestLoader{}, nil, &resourceTestMetadata{}, nil, nil, nil)
@@ -171,7 +178,7 @@ func TestSegmentResourceCatchupWakeWithoutPolling(t *testing.T) {
 		require.Empty(t, f.queue)
 		require.Empty(t, f.timers)
 		f.r.manager.mu.Lock()
-		f.r.reads[0].base.caughtUp = true
+		f.r.bindings[0].transform.caughtUp = true
 		f.r.wakeLocked()
 		f.r.manager.mu.Unlock()
 		f.runNext()
@@ -198,12 +205,8 @@ func TestSegmentResourceCatchupWaitsForEachBaseFailureCallback(t *testing.T) {
 		firstBase, secondBase := f.r.reads[0].base, f.r.reads[1].base
 		require.NotSame(t, firstBase, secondBase)
 		f.r.bases = []*segmentBase{firstBase, secondBase}
-		for _, base := range f.r.bases {
-			ctx, cancel := context.WithCancel(f.r.ctx)
-			t.Cleanup(cancel)
-			base.ctx, base.cancel = ctx, cancel
-			base.catchupRunning = true
-		}
+		first.transform = &bindingTransform{done: make(chan struct{}), catchupRunning: true}
+		second.transform = &bindingTransform{done: make(chan struct{}), catchupRunning: true}
 
 		firstRegistration := newFakeTransformRegistration()
 		close(firstRegistration.waitCh)
@@ -215,8 +218,8 @@ func TestSegmentResourceCatchupWaitsForEachBaseFailureCallback(t *testing.T) {
 			<-installed
 			callback(merr.ErrServiceInternal)
 		}).Build()
-		mockey.Mock((*fakeTransformLogBuffer).RegisterSegment).To(func(_ *fakeTransformLogBuffer, _ context.Context, segment TransformSegment) (TransformRegistration, error) {
-			if segment == firstBase.segment {
+		mockey.Mock((*fakeTransformLogBuffer).RegisterSegment).To(func(_ *fakeTransformLogBuffer, _ context.Context, _ string, segment TransformSegment) (TransformRegistration, error) {
+			if UnwrapTransformSegment(segment) == firstBase.segment {
 				return firstRegistration, nil
 			}
 			return instantTransformRegistration{}, nil
@@ -224,9 +227,9 @@ func TestSegmentResourceCatchupWaitsForEachBaseFailureCallback(t *testing.T) {
 		f.r.manager.buffer = &fakeTransformLogBuffer{}
 		f.r.operations.Add(2)
 
-		go f.r.catchup(firstBase)
+		go f.r.catchupBinding(first, first.prepared, first.transform)
 		<-installing
-		f.r.catchup(secondBase)
+		f.r.catchupBinding(second, second.prepared, second.transform)
 		synctest.Wait()
 		require.Len(t, secondReady, 1, "the second base should report Ready")
 		require.Empty(t, firstReady, "another base must not publish Ready while the failure callback is being installed")
@@ -235,7 +238,7 @@ func TestSegmentResourceCatchupWaitsForEachBaseFailureCallback(t *testing.T) {
 		synctest.Wait()
 		f.runNext()
 		synctest.Wait()
-		require.ErrorIs(t, firstBase.catchupErr, merr.ErrServiceInternal)
+		require.ErrorIs(t, first.transform.err, merr.ErrServiceInternal)
 		require.Len(t, firstFailed, 1)
 		require.Empty(t, firstReady)
 	})
@@ -396,7 +399,7 @@ func TestSegmentResourceReleaseDuringPreparation(t *testing.T) {
 
 func TestSegmentResourceGetDoesNotLoseRetiredReads(t *testing.T) {
 	runResourceSchedulingTest(t, "metadata acquisition cannot discard deferred read releases", func(t *testing.T, f *resourceSchedulingFixture) {
-		base := &segmentBase{segment: &fakeTransformSegment{id: f.r.id}, caughtUp: true}
+		base := &segmentBase{segment: &fakeTransformSegment{id: f.r.id}, vchannel: testVChannel}
 		// Two old scopes share a base. The latest can anchor pending work, but the
 		// older read must be released even when this pass first needs a metadata Get.
 		f.r.reads = []*preparedSegmentRead{

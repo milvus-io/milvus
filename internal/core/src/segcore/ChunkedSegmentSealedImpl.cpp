@@ -5685,7 +5685,17 @@ ChunkedSegmentSealedImpl::AdoptReadState(const ChunkedSegmentSealedImpl& read) {
     std::lock_guard<std::mutex> reopen_guard(reopen_mutex_);
     AssertInfo(id_ == read.id_ && read.read_state_fork_,
                "adopting a read state requires a fork of the same segment");
-    PublishStateOnline(ClonePublishedState(read.CapturePublishedState()));
+    auto state = ClonePublishedState(read.CapturePublishedState());
+    if (deleted_record_ != read.deleted_record_) {
+        // A split target starts with an empty delete history, but takes
+        // references to exactly the same immutable columns and reader.
+        AssertInfo(!read_state_fork_ && get_row_count() == 0,
+                   "only a fresh segment may import another delete domain");
+        deleted_record_->set_sealed_row_count(state->runtime->row_count);
+        commit_ts_ = state->commit_ts;
+        reader_mutex_ = read.reader_mutex_;
+    }
+    PublishStateOnline(std::move(state));
 }
 
 ChunkedSegmentSealedImpl::~ChunkedSegmentSealedImpl() {

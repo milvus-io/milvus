@@ -49,6 +49,7 @@ import (
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/proxy/accesslog"
 	"github.com/milvus-io/milvus/internal/proxy/connection"
+	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/proxy/privilege"
 	"github.com/milvus-io/milvus/internal/proxy/replicate"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
@@ -6669,6 +6670,27 @@ func (node *Proxy) RunAnalyzer(ctx context.Context, req *milvuspb.RunAnalyzerReq
 			Tokenize: &streamingpb.TokenizeOptions{WithDetail: req.GetWithDetail(), WithHash: req.GetWithHash()},
 		},
 	}
+	var cache Cache
+	var collectionID int64
+	bindFieldAnalyzer := func() error {
+		// Resolve by ID so drop/recreate cannot redirect this request to a new collection.
+		info, err := cache.GetCollectionInfo(ctx, req.GetDbName(), "", collectionID)
+		if err != nil {
+			return err
+		}
+		fieldID, exists := info.Schema.MapFieldID(req.GetFieldName())
+		if !exists {
+			return merr.WrapErrAsInputError(merr.WrapErrFieldNotFound(req.GetFieldName()))
+		}
+		if len(info.VChannels) == 0 {
+			return merr.WrapErrServiceNotReadyMsg("collection has no analyzer channel")
+		}
+		request.Source = &streamingpb.StreamingNodeRunAnalyzerRequest_FieldAnalyzer{FieldAnalyzer: &streamingpb.StreamingFieldAnalyzer{
+			CollectionId: collectionID, Vchannel: info.VChannels[0], FieldId: fieldID, AnalyzerNames: req.GetAnalyzerNames(),
+		}}
+		return nil
+	}
+
 	if req.GetCollectionName() == "" {
 		request.Source = &streamingpb.StreamingNodeRunAnalyzerRequest_InlineAnalyzer{
 			InlineAnalyzer: &streamingpb.StreamingInlineAnalyzer{AnalyzerParams: req.GetAnalyzerParams()},
@@ -6677,29 +6699,25 @@ func (node *Proxy) RunAnalyzer(ctx context.Context, req *milvuspb.RunAnalyzerReq
 		if err := validateRunAnalyzer(req); err != nil {
 			return &milvuspb.RunAnalyzerResponse{Status: merr.Status(merr.WrapErrAsInputError(err))}, nil
 		}
-		cache := node.GetMetaCache()
-		id, err := cache.GetCollectionID(ctx, req.GetDbName(), req.GetCollectionName())
+		cache = node.GetMetaCache()
+		var err error
+		collectionID, err = cache.GetCollectionID(ctx, req.GetDbName(), req.GetCollectionName())
 		if err != nil {
 			return &milvuspb.RunAnalyzerResponse{Status: merr.Status(err)}, nil
 		}
-		// Resolve by ID so drop/recreate cannot redirect this request to a new collection.
-		info, err := cache.GetCollectionInfo(ctx, req.GetDbName(), "", id)
-		if err != nil {
+		if err := bindFieldAnalyzer(); err != nil {
 			return &milvuspb.RunAnalyzerResponse{Status: merr.Status(err)}, nil
 		}
-		fieldID, exists := info.Schema.MapFieldID(req.GetFieldName())
-		if !exists {
-			return &milvuspb.RunAnalyzerResponse{Status: merr.Status(merr.WrapErrAsInputError(merr.WrapErrFieldNotFound(req.GetFieldName())))}, nil
-		}
-		if len(info.VChannels) == 0 {
-			return &milvuspb.RunAnalyzerResponse{Status: merr.Status(merr.WrapErrServiceNotReadyMsg("collection has no analyzer channel"))}, nil
-		}
-		request.Source = &streamingpb.StreamingNodeRunAnalyzerRequest_FieldAnalyzer{FieldAnalyzer: &streamingpb.StreamingFieldAnalyzer{
-			CollectionId: id, Vchannel: info.VChannels[0], FieldId: fieldID, AnalyzerNames: req.GetAnalyzerNames(),
-		}}
 	}
 
 	response, err := streaming.WAL().AnalyzerClient().RunAnalyzer(ctx, request)
+	if cache != nil && metacache.IsSplitRefusalError(err) {
+		cache.RemoveCollectionsByID(ctx, collectionID)
+		if refreshErr := bindFieldAnalyzer(); refreshErr != nil {
+			return &milvuspb.RunAnalyzerResponse{Status: merr.Status(refreshErr)}, nil
+		}
+		response, err = streaming.WAL().AnalyzerClient().RunAnalyzer(ctx, request)
+	}
 	if err != nil {
 		err = analyzerTransportError(err)
 		return &milvuspb.RunAnalyzerResponse{Status: merr.Status(err)}, nil

@@ -88,7 +88,7 @@ func TestSegmentResourceClosingPreservesQueryMVCCWait(t *testing.T) {
 		awaitShutdown(t, entered)
 		dropped := f.beginDrop(req)
 		f.manager.mu.Lock()
-		preparationCtx := f.manager.resources[1000].bases[0].ctx
+		preparationCtx := f.manager.resources[1000].ctx
 		f.manager.mu.Unlock()
 		require.ErrorIs(t, preparationCtx.Err(), context.Canceled)
 		requireDropPending(t, unregistered)

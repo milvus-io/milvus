@@ -202,6 +202,9 @@ func (s *mixCoordImpl) initInternal() error {
 	s.datacoordServer = datacoord.CreateServer(s.ctx, s.factory, datacoord.WithMetaStore(s.metaStore), datacoord.WithCatalog(catalog),
 		datacoord.WithPKIndexService(s.pkindexService), datacoord.WithImportLoadDemandRecorder(s.queryCoordServer.GetImportLoadDemandRecorder))
 	s.datacoordServer.SetRestoreCollectionManager(s.rootcoordServer)
+	s.datacoordServer.SetSplitQueryViews(s.queryCoordServer)
+	s.rootcoordServer.SetSplitCoordinator(s.datacoordServer)
+	s.datacoordServer.SetSplitRetirePublisher(s.rootcoordServer.PublishRetiredSplitShard)
 	s.datacoordServer.SetDataViewCollectionRecoveryValidator(s.rootcoordServer.ValidateDataViewCollectionForRecovery)
 	s.datacoordServer.SetCollectionDroppedChecker(s.rootcoordServer.IsCollectionDropped)
 	s.datacoordServer.SetSession(s.session)
@@ -613,6 +616,10 @@ func (s *mixCoordImpl) HasCollection(ctx context.Context, req *milvuspb.HasColle
 
 func (s *mixCoordImpl) DescribeCollection(ctx context.Context, req *milvuspb.DescribeCollectionRequest) (*milvuspb.DescribeCollectionResponse, error) {
 	return s.rootcoordServer.DescribeCollection(ctx, req)
+}
+
+func (s *mixCoordImpl) DescribeCollectionForRouting(ctx context.Context, req *milvuspb.DescribeCollectionRequest) (*rootcoordpb.DescribeCollectionForRoutingResponse, error) {
+	return s.rootcoordServer.DescribeCollectionForRouting(ctx, req)
 }
 
 func (s *mixCoordImpl) GetCollectionProperties(ctx context.Context, collectionID int64) ([]*commonpb.KeyValuePair, error) {
