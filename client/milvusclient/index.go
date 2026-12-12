@@ -30,6 +30,8 @@ import (
 	"github.com/milvus-io/milvus/client/v3/internal/merr"
 )
 
+// CreateIndexTask tracks an asynchronous [Client.CreateIndex] operation.
+// Call [CreateIndexTask.Await] to block until the index finishes building.
 type CreateIndexTask struct {
 	client         *Client
 	collectionName string
@@ -38,6 +40,8 @@ type CreateIndexTask struct {
 	interval       time.Duration
 }
 
+// Await polls the server until the index reaches the Finished state, fails, or
+// ctx is canceled.
 func (t *CreateIndexTask) Await(ctx context.Context) error {
 	timer := time.NewTimer(t.interval)
 	defer timer.Stop()
@@ -88,6 +92,9 @@ func (t *CreateIndexTask) Await(ctx context.Context) error {
 	}
 }
 
+// CreateIndex starts building an index on a collection field configured via
+// [NewCreateIndexOption]. Call Await on the returned [CreateIndexTask] to wait
+// for index creation to complete.
 func (c *Client) CreateIndex(ctx context.Context, option CreateIndexOption, callOptions ...grpc.CallOption) (*CreateIndexTask, error) {
 	req := option.Request()
 	var task *CreateIndexTask
@@ -112,6 +119,8 @@ func (c *Client) CreateIndex(ctx context.Context, option CreateIndexOption, call
 	return task, err
 }
 
+// ListIndexes returns the names of indexes defined on a collection, optionally
+// filtered by field name via [NewListIndexOption].
 func (c *Client) ListIndexes(ctx context.Context, opt ListIndexOption, callOptions ...grpc.CallOption) ([]string, error) {
 	req := opt.Request()
 
@@ -132,6 +141,7 @@ func (c *Client) ListIndexes(ctx context.Context, opt ListIndexOption, callOptio
 	return indexes, err
 }
 
+// IndexDescription describes an index's parameters, build state, and row progress.
 type IndexDescription struct {
 	index.Index
 	State            index.IndexState
@@ -140,6 +150,8 @@ type IndexDescription struct {
 	IndexedRows      int64
 }
 
+// DescribeIndex returns metadata and build progress for the index specified by
+// [NewDescribeIndexOption].
 func (c *Client) DescribeIndex(ctx context.Context, opt DescribeIndexOption, callOptions ...grpc.CallOption) (IndexDescription, error) {
 	req := opt.Request()
 	var idx IndexDescription
@@ -170,6 +182,7 @@ func (c *Client) DescribeIndex(ctx context.Context, opt DescribeIndexOption, cal
 	return idx, err
 }
 
+// DropIndex deletes an index from a collection using [NewDropIndexOption].
 func (c *Client) DropIndex(ctx context.Context, opt DropIndexOption, callOptions ...grpc.CallOption) error {
 	req := opt.Request()
 
@@ -179,6 +192,7 @@ func (c *Client) DropIndex(ctx context.Context, opt DropIndexOption, callOptions
 	})
 }
 
+// AlterIndexProperties updates mutable properties on an existing index.
 func (c *Client) AlterIndexProperties(ctx context.Context, opt AlterIndexPropertiesOption, callOptions ...grpc.CallOption) error {
 	req := opt.Request()
 	return c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
@@ -187,6 +201,7 @@ func (c *Client) AlterIndexProperties(ctx context.Context, opt AlterIndexPropert
 	})
 }
 
+// DropIndexProperties removes the specified property keys from an existing index.
 func (c *Client) DropIndexProperties(ctx context.Context, opt DropIndexPropertiesOption, callOptions ...grpc.CallOption) error {
 	req := opt.Request()
 	return c.callService(func(milvusService milvuspb.MilvusServiceClient) error {

@@ -40,6 +40,10 @@ import (
 	"github.com/milvus-io/milvus/client/v3/internal/merr"
 )
 
+// Client is the gRPC client for interacting with a Milvus server.
+// A Client manages the underlying gRPC connection, database selection,
+// collection schema cache, and optional client-side telemetry.
+// Create a Client with [New] and close it with [Client.Close] when finished.
 type Client struct {
 	conn             *grpc.ClientConn
 	service          milvuspb.MilvusServiceClient
@@ -59,6 +63,16 @@ type Client struct {
 	telemetry *ClientTelemetryManager
 }
 
+// New dials a Milvus server using the provided [ClientConfig] and returns a
+// connected [Client].
+//
+// Authentication can be configured via ClientConfig.APIKey (which takes
+// precedence) or ClientConfig.Username and ClientConfig.Password. Using an
+// "https://" scheme in ClientConfig.Address or calling ClientConfig.WithTLSConfig
+// enables TLS transport security.
+//
+// Call [Client.Close] when the client is no longer needed to stop background
+// telemetry and close the gRPC connection.
 func New(ctx context.Context, config *ClientConfig) (*Client, error) {
 	if err := config.parse(); err != nil {
 		return nil, err
@@ -140,6 +154,7 @@ func (c *Client) parseAuthentication() {
 	}
 }
 
+// Close stops background client telemetry and closes the underlying gRPC connection.
 func (c *Client) Close(ctx context.Context) error {
 	// Stop telemetry manager first
 	if c.telemetry != nil {
@@ -259,6 +274,8 @@ func (c *Client) callService(fn func(milvusService milvuspb.MilvusServiceClient)
 	return fn(c.service)
 }
 
+// GetService returns the underlying generated gRPC MilvusServiceClient for
+// advanced or low-level RPC calls not wrapped by [Client].
 func (c *Client) GetService() milvuspb.MilvusServiceClient {
 	return c.service
 }
