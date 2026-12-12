@@ -153,8 +153,10 @@ func (c *Client) DescribeIndex(ctx context.Context, opt DescribeIndexOption, cal
 		if len(resp.GetIndexDescriptions()) == 0 {
 			return merr.WrapErrIndexNotFound(req.GetIndexName())
 		}
+		found := false
 		for _, idxDef := range resp.GetIndexDescriptions() {
 			if idxDef.GetIndexName() == req.GetIndexName() {
+				found = true
 				idx = IndexDescription{
 					Index:            index.NewGenericIndex(idxDef.GetIndexName(), entity.KvPairsMap(idxDef.GetParams())),
 					State:            index.IndexState(idxDef.GetState()),
@@ -163,6 +165,13 @@ func (c *Client) DescribeIndex(ctx context.Context, opt DescribeIndexOption, cal
 					TotalRows:        idxDef.GetTotalRows(),
 				}
 			}
+		}
+		// When IndexName is empty the server returns all indexes; if none matches
+		// (or the requested name is absent), avoid returning a zero-value
+		// description with a nil error, whose embedded Index interface is nil and
+		// panics on use.
+		if !found {
+			return merr.WrapErrIndexNotFound(req.GetIndexName())
 		}
 		return nil
 	})
