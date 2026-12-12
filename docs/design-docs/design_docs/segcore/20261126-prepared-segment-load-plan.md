@@ -39,6 +39,8 @@ Preparation and estimation form one logical operation. The Go wrapper may implem
 - C++ estimates field/index concurrency, mmap usage, and streaming scratch budgets within a segment. Pacer tracks running demand totals across active admissions, applying those shared scratch limits once while retaining additive private costs.
 - GPU memory checks remain in Go. A native `HasIndexLoads` flag skips this check when the plan neither loads nor replaces indexes. Otherwise the existing whole-target GPU estimate remains conservative, including retained indexes; restricting those estimates to changed indexes is follow-up work. The check reads per-device usage and simulates placement; it is not a GPU reservation shared across requests. This phase adds no `gpu` / `gpu_count` arrays to the C ABI.
 
+Prepare separates physical default fills from schema-evolution markers. A field already supplied by a column or raw-capable persisted index keeps its marker without allocating or charging another column. Both sets contribute to struct-offset bookkeeping and are marked only during finalization.
+
 Default filling uses the stored representation rather than a generic field width
 where its shape is known. An all-null vector array has row offsets, lengths and
 a validity bitmap, but no vector payload. Struct sub-fields with existing element

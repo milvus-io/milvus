@@ -5254,6 +5254,54 @@ TEST(SealedSegmentLoad, LoadPublishesDefaultFilledStateAfterCompact) {
         sealed->TestGetSegmentLoadInfo()->IsFieldFilledWithDefault(new_field));
 }
 
+TEST(SealedSegmentLoad, RetainedIndexPreservesDefaultMarkerWithoutColumn) {
+    LazyIndexSlotConfigGuard enabled(true);
+    auto [schema, scalar] = MakeLazyScalarSchema();
+    const auto pk = schema->get_primary_field_id().value();
+    auto segment = CreateSealedSegment(schema, nullptr, kSegmentID);
+    auto* sealed = static_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    proto::segcore::SegmentLoadInfo target;
+    target.set_segmentid(kSegmentID);
+    target.set_num_of_rows(3);
+    target.set_storageversion(1);
+    auto* group = target.add_binlog_paths();
+    group->set_fieldid(pk.get());
+    group->add_binlogs()->set_log_path("/unchanged/pk");
+    sealed->SetLoadInfo(target);
+
+    // The independently installed index supplies a schema-evolution field
+    // that has no source in either load-info snapshot.
+    LoadIndexInfo info{};
+    info.field_id = scalar.get();
+    info.field_type = DataType::INT64;
+    info.schema = (*schema)[scalar].ToProto();
+    info.index_id = 7002;
+    info.num_rows = 3;
+    info.warmup_policy = "disable";
+    info.index_params = {{index::INDEX_TYPE, index::ASCENDING_SORT},
+                         {LOAD_PRIORITY, "HIGH"}};
+    PrepareLazySealedIndexSlot(info);
+    sealed->LoadIndex(info);
+    ASSERT_TRUE(sealed->IndexHasRawData(scalar));
+    auto plan = sealed->PrepareLoadPlan(nullptr, &target);
+    EXPECT_TRUE(plan->diff.fields_to_fill_default.empty());
+    EXPECT_TRUE(plan->diff.default_field_policies.empty());
+    EXPECT_EQ(plan->diff.default_fields_to_mark_only,
+              std::vector<FieldId>{scalar});
+    EXPECT_TRUE(plan->diff.HasChanges());
+    ASSERT_TRUE(sealed->ExecuteLoadPlan(nullptr, *plan));
+    // HasFieldData includes the logical marker. Inspect storage separately.
+    EXPECT_TRUE(sealed->HasFieldData(scalar));
+    EXPECT_FALSE(
+        sealed->TestGetPublishedStateSnapshot()->runtime->fields.contains(
+            scalar));
+    EXPECT_TRUE(
+        sealed->TestGetSegmentLoadInfo()->IsFieldFilledWithDefault(scalar));
+    auto again = sealed->PrepareLoadPlan(nullptr, &target);
+    EXPECT_TRUE(again->diff.fields_to_fill_default.empty());
+    EXPECT_TRUE(again->diff.default_fields_to_mark_only.empty());
+}
+
 TEST(SealedSegmentLoad, PreparedRawGroupMatchesEstimate) {
     auto& config = SegcoreConfig::default_config();
     const auto prefer = config.get_prefer_field_data_when_index_has_raw_data();
@@ -7025,12 +7073,18 @@ TEST(SealedSegmentCowState, ResolvesCompleteVortexGroupsPerSchemaSnapshot) {
     LoadDiff policy_diff;
     policy_diff.column_groups_to_load = {{2, {FieldId(101)}}};
     policy_diff.binlogs_to_load = {{{FieldId(101)}, {}}};
-    policy_diff.fields_to_fill_default = {FieldId(102)};
+    policy_diff.fields_to_fill_default = {FieldId(102), FieldId(104)};
     const auto captured =
         sealed->TestPrepareLoadActions(load_info, policy_diff, schema);
     mmap_config.scalar_field_enable_mmap = false;
     mmap_config.mmap_populate = false;
     mmap_config.mmap_writeback = false;
+    // Whole-group expansion supplies 102. Only 104 needs a default column.
+    EXPECT_EQ(captured.fields_to_fill_default,
+              std::vector<FieldId>{FieldId(104)});
+    EXPECT_EQ(captured.default_fields_to_mark_only,
+              std::vector<FieldId>{FieldId(102)});
+    EXPECT_FALSE(captured.default_field_policies.contains(FieldId(102)));
     const auto& group_policy =
         captured.column_group_policies
             .at(std::make_tuple(
@@ -7039,18 +7093,18 @@ TEST(SealedSegmentCowState, ResolvesCompleteVortexGroupsPerSchemaSnapshot) {
     for (const auto* policy :
          {&group_policy,
           &captured.binlog_policies.at({FieldId(101)}),
-          &captured.default_field_policies.at(FieldId(102))}) {
+          &captured.default_field_policies.at(FieldId(104))}) {
         EXPECT_TRUE(policy->enable_mmap);
         EXPECT_TRUE(policy->mmap_populate);
         EXPECT_TRUE(policy->mmap_writeback);
         EXPECT_FALSE(policy->warmup_policy.empty());
     }
-    EXPECT_EQ(captured.default_field_policies.at(FieldId(102)).warmup_policy,
+    EXPECT_EQ(captured.default_field_policies.at(FieldId(104)).warmup_policy,
               "disable");
     const auto next_policy =
         sealed->TestPrepareLoadActions(load_info, policy_diff, schema);
     EXPECT_FALSE(
-        next_policy.default_field_policies.at(FieldId(102)).enable_mmap);
+        next_policy.default_field_policies.at(FieldId(104)).enable_mmap);
 
     auto& cache_config = cachinglayer::TieredStorageConfig::GetInstance();
     const auto saved_warmup = cache_config.warmup_policies();

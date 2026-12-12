@@ -186,6 +186,8 @@ struct LoadDiff {
     // Fields that need to be filled with default values (schema evolution scenario)
     // These fields exist in schema but have no data source (binlog/index/column_group)
     std::vector<FieldId> fields_to_fill_default;
+    // Preserve schema-evolution markers even when the value is already available.
+    std::vector<FieldId> default_fields_to_mark_only;
 
     // Text indexes that need to be loaded from pre-built files
     // (field_id -> converted LoadTextIndexInfo)
@@ -233,6 +235,7 @@ struct LoadDiff {
                !schema_text_indexes_to_drop.empty() ||
                !indexes_to_drop.empty() || !json_indexes_to_drop.empty() ||
                !field_data_to_drop.empty() || !fields_to_fill_default.empty() ||
+               !default_fields_to_mark_only.empty() ||
                !text_indexes_to_load.empty() || !json_stats_to_load.empty() ||
                !json_stats_to_replace.empty() || !json_stats_to_drop.empty() ||
                !text_indexes_to_create.empty() || manifest_updated ||

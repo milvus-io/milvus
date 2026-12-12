@@ -2358,6 +2358,13 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                        const LoadDiffInputState& existing = {}) const;
 
     void
+    PrepareColumnGroupActions(const SegmentLoadInfo& info,
+                              LoadDiff& diff,
+                              const SealedFieldLayoutPtr& fields,
+                              const LoadDiffInputState& existing,
+                              const storage::MmapConfig& config) const;
+
+    void
     Reopen(milvus::OpContext* op_ctx, SealedFieldLayoutPtr sch);
 
     void

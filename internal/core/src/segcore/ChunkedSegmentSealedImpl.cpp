@@ -8743,15 +8743,44 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
     };
     prepare_binlogs(diff.binlogs_to_load, false);
     prepare_binlogs(diff.binlogs_to_replace, true);
-    for (const auto field : diff.fields_to_fill_default) {
+    if (!ShouldBuildInterimIndexes()) {
+        diff.interim_indexes_to_build.clear();
+    }
+    PrepareColumnGroupActions(
+        segment_load_info, diff, schema_snapshot, existing, config);
+
+    if (diff.fields_to_fill_default.empty()) {
+        return;
+    }
+    // Whole-group expansion may supply more fields than the logical projection.
+    // Binlog members are already excluded by ComputeDiffDefaultFields.
+    std::unordered_set<FieldId> projected;
+    for (const auto& [key, policy] : diff.column_group_policies) {
+        const auto& ids = std::get<1>(key);
+        projected.insert(ids.begin(), ids.end());
+    }
+    std::erase_if(diff.fields_to_fill_default, [&](FieldId field) {
+        if (existing.raw_ready_fields.contains(field) ||
+            projected.contains(field) || target_index(field).has_raw ||
+            schema_snapshot->is_function_output(field)) {
+            diff.default_fields_to_mark_only.push_back(field);
+            return true;
+        }
         diff.default_field_policies.emplace(
             field,
             PrepareFieldLoadPolicy(
                 {field}, segment_load_info, schema_snapshot, config, false));
-    }
-    if (!ShouldBuildInterimIndexes()) {
-        diff.interim_indexes_to_build.clear();
-    }
+        return false;
+    });
+}
+
+void
+ChunkedSegmentSealedImpl::PrepareColumnGroupActions(
+    const SegmentLoadInfo& segment_load_info,
+    LoadDiff& diff,
+    const SealedFieldLayoutPtr& schema_snapshot,
+    const LoadDiffInputState& existing,
+    const storage::MmapConfig& config) const {
     if (diff.load_external_manifest) {
         PrepareExternalColumnGroups(
             segment_load_info, schema_snapshot, existing, diff);
@@ -9066,10 +9095,11 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
     auto loaded_fields = diff.loaded_column_fields;
     affected_fields.insert(diff.field_data_to_drop.begin(),
                            diff.field_data_to_drop.end());
-    affected_fields.insert(diff.fields_to_fill_default.begin(),
-                           diff.fields_to_fill_default.end());
     std::unordered_set<FieldId> excluded_fields(
         diff.fields_to_fill_default.begin(), diff.fields_to_fill_default.end());
+    excluded_fields.insert(diff.default_fields_to_mark_only.begin(),
+                           diff.default_fields_to_mark_only.end());
+    affected_fields.insert(excluded_fields.begin(), excluded_fields.end());
     committer.Commit(
         [&](RuntimeResourceState& runtime, PublishedSegmentState&) {
             BuildStructElementOffsets(
@@ -9213,9 +9243,10 @@ ChunkedSegmentSealedImpl::FinalizeLoadDiff(
     }
 
     CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
-    if (!diff.fields_to_fill_default.empty()) {
-        for (auto field_id : diff.fields_to_fill_default) {
-            segment_load_info.SetFieldFilledWithDefault(field_id);
+    for (const auto* fields :
+         {&diff.fields_to_fill_default, &diff.default_fields_to_mark_only}) {
+        for (const auto field : *fields) {
+            segment_load_info.SetFieldFilledWithDefault(field);
         }
     }
 
@@ -9838,24 +9869,10 @@ ChunkedSegmentSealedImpl::FillDefaultValueFields(
     const SealedFieldLayoutPtr& schema_snapshot,
     StagedStateCommitter& committer,
     const DefaultFieldLoadPolicies& policies) {
-    const auto* staged_state = committer.staged_state();
-
-    // TODO(plan): Finalize default-fill eligibility from target index readiness.
     std::vector<std::pair<FieldMeta, std::shared_ptr<ChunkStorage>>>
         fields_to_commit;
-    for (const auto& field_id : field_ids) {
-        if (get_bit_if_present(staged_state->field_data_ready_bitset,
-                               field_id)) {
-            continue;
-        }
-        if (get_bit_if_present(staged_state->index_ready_bitset, field_id) &&
-            HasIndexRawDataFromState(*staged_state, field_id)) {
-            continue;
-        }
-        if (schema_snapshot->is_function_output(field_id)) {
-            continue;
-        }
-
+    fields_to_commit.reserve(field_ids.size());
+    for (const auto field_id : field_ids) {
         const auto& field_meta = schema_snapshot->operator[](field_id);
         auto data_type = field_meta.get_data_type();
         LOG_INFO(
