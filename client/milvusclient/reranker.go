@@ -45,7 +45,7 @@ func (r *rrfReranker) WithWeights(weights []float64) *rrfReranker {
 
 func (r *rrfReranker) GetParams() []*commonpb.KeyValuePair {
 	params := struct {
-		K       float64    `json:"k,omitempty"`
+		K       float64    `json:"k"`
 		Weights *[]float64 `json:"weights,omitempty"`
 	}{
 		K:       r.K,
