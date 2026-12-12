@@ -79,6 +79,11 @@ type scheduler struct {
 	// goroutine.
 	head *queuedTask
 
+	// waitWindow tracks the trailing minimum queue wait so admission sheds
+	// sustained queues without rejecting healthy traffic during transient
+	// burst drains. Owned by the schedule goroutine.
+	waitWindow queueWaitWindow
+
 	regularCounter schedulerCounter
 
 	requeryPolicy   schedulePolicy
@@ -167,11 +172,13 @@ func (s *scheduler) schedule() {
 
 		var execChan chan *queuedTask
 		var execTask *queuedTask
+		var execEnqueueTime time.Time
 		nq := int64(0)
 		now := time.Now()
 		task, nq, execChan = s.setupExecListener(task, now, s.policy, &s.regularCounter, &s.head, s.execChan)
 		if task.valid() {
 			execTask = task
+			execEnqueueTime = task.enqueueTime
 		}
 		var requeryChan chan *queuedTask
 		var requeryNQ int64
@@ -201,15 +208,20 @@ func (s *scheduler) schedule() {
 			// And consume recv chan as much as possible.
 			s.consumeRecvChan(req, maxReceiveChanBatchConsumeNum, now)
 		case execChan <- execTask:
-			// Task sent, drop the ownership of sent task.
+			// Task sent, drop ownership before touching anything else: exec()
+			// may now mutate execTask concurrently. Use the enqueueTime
+			// captured before send to record how long it waited in the queue.
+			s.head = nil
+			dispatchNow := time.Now()
+			s.waitWindow.record(dispatchNow, queueDurationSince(execEnqueueTime, dispatchNow))
 			// Update waiting task counter.
 			s.regularCounter.updateWaitingTaskCounter(-1, -nq)
-			// And produce new task into execChan as much as possible. The
-			// select may have blocked for long: take the time again.
-			task = s.produceExecChan(time.Now(), s.policy, &s.regularCounter, &s.head, s.execChan)
+			// And produce new task into execChan as much as possible.
+			task = s.produceExecChan(s.policy, &s.regularCounter, &s.head, s.execChan)
 		case requeryChan <- requeryTask:
+			s.requeryHead = nil
 			s.requeryCounter.updateWaitingTaskCounter(-1, -requeryNQ)
-			requeryTask = s.produceExecChan(time.Now(), s.requeryPolicy, &s.requeryCounter, &s.requeryHead, s.requeryExecChan)
+			requeryTask = s.produceExecChan(s.requeryPolicy, &s.requeryCounter, &s.requeryHead, s.requeryExecChan)
 		}
 	}
 }
@@ -247,16 +259,17 @@ func (s *scheduler) admitTask(req addTaskReq, regularLimit int64, now time.Time)
 }
 
 func (s *scheduler) handleAddRegularTaskRequest(req addTaskReq, maxWaitTaskNum int64, now time.Time) bool {
-	return s.handleAddTaskRequest(req, maxWaitTaskNum, now, s.policy, &s.regularCounter, s.head)
+	return s.handleAddTaskRequest(req, maxWaitTaskNum, now, s.policy, &s.regularCounter, s.head, &s.waitWindow)
 }
 
 func (s *scheduler) handleAddRequeryTaskRequest(req addTaskReq, maxWaitTaskNum int64, now time.Time) bool {
-	return s.handleAddTaskRequest(req, maxWaitTaskNum, now, s.requeryPolicy, &s.requeryCounter, s.requeryHead)
+	// ReQuery tasks are exempt from maxQueueWaitRatio, so the requery queue does not track a wait window.
+	return s.handleAddTaskRequest(req, maxWaitTaskNum, now, s.requeryPolicy, &s.requeryCounter, s.requeryHead, nil)
 }
 
 // HandleAddTaskRequest handle a add task request.
 // Return true if the process can be continued.
-func (s *scheduler) handleAddTaskRequest(req addTaskReq, maxWaitTaskNum int64, now time.Time, policy schedulePolicy, counter *schedulerCounter, head *queuedTask) bool {
+func (s *scheduler) handleAddTaskRequest(req addTaskReq, maxWaitTaskNum int64, now time.Time, policy schedulePolicy, counter *schedulerCounter, head *queuedTask, waitWindow *queueWaitWindow) bool {
 	if maxWaitTaskNum > 0 && counter.GetWaitingTaskTotal() >= maxWaitTaskNum {
 		s.cleanupExpiredTasks(now, policy, counter)
 	}
@@ -275,14 +288,16 @@ func (s *scheduler) handleAddTaskRequest(req addTaskReq, maxWaitTaskNum int64, n
 		// out of time, not refused for the load on this node.
 		s.recordReadTaskQueueDuration(queued, now, readTaskQueueOutcomeExpired)
 		req.err <- cleanupTaskError(queued)
-	} else if queued.mustWaitTooLong(head, now) {
-		// The task that leaves the queue next has waited so long that this
-		// one would wait for longer than it may. Refuse it now, while the
-		// request has all its time left, rather than when it has waited for
-		// nothing.
+	} else if sustained, window := sustainedQueueWait(head, waitWindow, now); queued.mustWaitTooLong(sustained) {
+		// Queue wait has stayed above this task's admission share across the
+		// trailing observation window. Refuse it now, while the request still
+		// has its time left, rather than when it has waited for nothing.
 		s.recordReadTaskQueueDuration(queued, now, readTaskQueueOutcomeOverloaded)
-		req.err <- overloadedError(queued, head.queueDuration(now))
+		req.err <- refusedError(queued, sustained, window, head.queueDuration(now))
 	} else {
+		if waitWindow != nil && !head.valid() {
+			waitWindow.record(now, 0)
+		}
 		// Push the task into the policy to schedule and update the counter of the ready queue.
 		nq := queued.NQ()
 		newTaskAdded, err := policy.Push(queued)
@@ -297,22 +312,31 @@ func (s *scheduler) handleAddTaskRequest(req addTaskReq, maxWaitTaskNum int64, n
 }
 
 // produceExecChan produce task from scheduler into exec chan as much as possible
-func (s *scheduler) produceExecChan(now time.Time, policy schedulePolicy, counter *schedulerCounter, head **queuedTask, readyChan chan *queuedTask) *queuedTask {
+func (s *scheduler) produceExecChan(policy schedulePolicy, counter *schedulerCounter, head **queuedTask, readyChan chan *queuedTask) *queuedTask {
 	var task *queuedTask
 	for {
 		var execChan chan *queuedTask
 		var execTask *queuedTask
+		var execEnqueueTime time.Time
 		nq := int64(0)
+		now := time.Now()
 		task, nq, execChan = s.setupExecListener(task, now, policy, counter, head, readyChan)
 		if task.valid() {
 			execTask = task
+			execEnqueueTime = task.enqueueTime
 		}
 
 		select {
 		case execChan <- execTask:
+			// Task sent, drop ownership before recording: exec() now owns
+			// execTask and may mutate it concurrently.
+			*head = nil
+			if head == &s.head {
+				dispatchNow := time.Now()
+				s.waitWindow.record(dispatchNow, queueDurationSince(execEnqueueTime, dispatchNow))
+			}
 			// Update waiting task counter.
 			counter.updateWaitingTaskCounter(-1, -nq)
-			// Task sent, drop the ownership of sent task.
 			task = nil
 		default:
 			return task
@@ -493,9 +517,19 @@ func (s *scheduler) setupExecListener(lastWaitingTask *queuedTask, now time.Time
 		execChan = readyChan
 		nq = lastWaitingTask.countedNQ()
 		*head = lastWaitingTask
+	} else if head == &s.head {
+		s.waitWindow.record(now, 0)
 	}
 
 	return lastWaitingTask, nq, execChan
+}
+
+func sustainedQueueWait(head *queuedTask, waitWindow *queueWaitWindow, now time.Time) (sustained, window time.Duration) {
+	if waitWindow == nil || !head.valid() {
+		return 0, 0
+	}
+	window = queueWaitSustainWindow()
+	return waitWindow.sustainedWaitFor(now, head.queueDuration(now), window), window
 }
 
 func prunedQueueOutcome(cause error) string {
@@ -521,11 +555,25 @@ func finishUnrunTask(task *queuedTask, err error) {
 	task.Done(err)
 }
 
-// overloadedError is what a task fails with that would wait, or has waited,
-// for longer than it may. waited is how long the task that leaves the queue
-// next has waited: the refused task itself, or the one it would queue behind.
-func overloadedError(task *queuedTask, waited time.Duration) error {
-	return queueOverloadedError(task.maxWait, waited)
+// refusedError is what a task fails with that is refused when it is queued.
+// It reports sustained, the queue wait admission judged by over window (see
+// queueWaitSustainWindow), together with headWait, how long the task it would
+// queue behind has waited, so that a refusal can be explained from the log
+// when the two differ.
+func refusedError(task *queuedTask, sustained, window, headWait time.Duration) error {
+	cfg := &paramtable.Get().QueryNodeCfg
+	return merr.WrapErrTooManyRequests(
+		int32(task.maxWait.Milliseconds()),
+		fmt.Sprintf("read tasks have waited at least %s in the queue over the last %s (head task waited %s), more than %g of the %s queue wait limit, limit by %s, %s and %s",
+			sustained,
+			window,
+			headWait,
+			queueWaitAdmitShare,
+			task.maxWait,
+			cfg.MaxQueueWaitRatio.Key,
+			cfg.MaxQueueWait.Key,
+			cfg.QueueWaitSustainWindow.Key),
+	)
 }
 
 // droppedError is what an admitted task fails with that has waited in the

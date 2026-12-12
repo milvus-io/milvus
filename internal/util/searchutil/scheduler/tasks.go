@@ -121,12 +121,17 @@ func newQueuedTask(task Task, enqueueTime time.Time) *queuedTask {
 // maxQueueWait returns how long task may wait in the queue: maxQueueWaitRatio
 // of the time it has left when it is queued, at most maxQueueWait. A task
 // without a deadline gets maxQueueWait. Zero means no limit, which is the case
-// for delete-by-expression and when maxQueueWaitRatio is not positive.
+// for tasks labeled DeleteQueryLabel or ReQueryLabel and when maxQueueWaitRatio
+// is not positive.
 func maxQueueWait(task Task, now time.Time) time.Duration {
 	// Delete-by-expression publishes writes while receiving QueryStream results.
 	// Another worker may already have produced deletes before this task is
 	// refused, so preserve its existing queue wait and deadline semantics.
-	if contextutil.GetQueryLabel(task.Context()) == metrics.DeleteQueryLabel {
+	// Stage-2 ReQuery retrieves output fields for searches that already passed
+	// Stage-1 admission and consumed vector search compute; its volume is
+	// bounded by admitted searches, so shedding it wastes completed work.
+	switch contextutil.GetQueryLabel(task.Context()) {
+	case metrics.DeleteQueryLabel, metrics.ReQueryLabel:
 		return 0
 	}
 	cfg := &paramtable.Get().QueryNodeCfg
@@ -154,14 +159,12 @@ func maxQueueWait(task Task, now time.Time) time.Duration {
 // leaves the queue, having waited for nothing.
 const queueWaitAdmitShare = 0.5
 
-// mustWaitTooLong reports whether a task queued at now behind head, the task
-// that leaves the queue next, would wait for longer than it may. It is judged
-// by how long head has waited so far: a measured time, where an estimate from
-// the queue length and the pace of the workers would multiply the errors of
-// both.
-func (t *queuedTask) mustWaitTooLong(head *queuedTask, now time.Time) bool {
-	return t.valid() && t.maxWait > 0 && head.valid() &&
-		head.queueDuration(now) > time.Duration(float64(t.maxWait)*queueWaitAdmitShare)
+// mustWaitTooLong reports whether sustainedWait, the minimum queue wait across
+// the trailing observation window (see queueWaitSustainWindow), exceeds the
+// share of t's queue wait limit allowed at admission.
+func (t *queuedTask) mustWaitTooLong(sustainedWait time.Duration) bool {
+	return t.valid() && t.maxWait > 0 &&
+		sustainedWait > time.Duration(float64(t.maxWait)*queueWaitAdmitShare)
 }
 
 // admittedWaitFactor is how many times its queue wait limit an admitted task
@@ -188,10 +191,17 @@ func (t *queuedTask) overloaded(now time.Time) bool {
 }
 
 func (t *queuedTask) queueDuration(now time.Time) time.Duration {
-	if !t.valid() || t.enqueueTime.IsZero() {
+	if !t.valid() {
 		return 0
 	}
-	return now.Sub(t.enqueueTime)
+	return queueDurationSince(t.enqueueTime, now)
+}
+
+func queueDurationSince(enqueueTime, now time.Time) time.Duration {
+	if enqueueTime.IsZero() {
+		return 0
+	}
+	return now.Sub(enqueueTime)
 }
 
 func (t *queuedTask) valid() bool {
