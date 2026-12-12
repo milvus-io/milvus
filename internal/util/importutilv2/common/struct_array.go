@@ -79,7 +79,9 @@ func ParseStructArrayRow(structSchema *schemapb.StructArrayFieldSchema, elements
 			values[i] = value
 		}
 		dim := 0
-		if field.GetDataType() == schemapb.DataType_ArrayOfVector {
+		// Sparse vectors have no fixed dimension, so there is no dim to read.
+		if field.GetDataType() == schemapb.DataType_ArrayOfVector &&
+			!typeutil.IsSparseFloatVectorType(field.GetElementType()) {
 			value, err := typeutil.GetDim(field)
 			if err != nil {
 				return nil, merr.Wrapf(err, "struct sub-field '%s'", field.GetName())

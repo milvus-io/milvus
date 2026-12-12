@@ -268,13 +268,16 @@ func wrapStructFieldReader(columnIndex int, columnReader *pqarrow.ColumnReader, 
 	field *schemapb.FieldSchema, shape *structShapeReader,
 ) (*FieldReader, error) {
 	dim := 0
-	if typeutil.IsVectorType(field.GetDataType()) && !typeutil.IsSparseFloatVectorType(field.GetDataType()) {
+	// Sparse vectors have no fixed dimension, so dim stays 0 for a sparse
+	// ArrayOfVector field (IsVectorType is true for ArrayOfVector).
+	if typeutil.IsVectorType(field.GetDataType()) && !typeutil.IsSparseFloatVectorType(field.GetDataType()) &&
+		!isSparseVectorArrayField(field) {
 		d, err := typeutil.GetDim(field)
 		if err != nil {
 			return nil, err
 		}
 		dim = int(d)
-	} else if field.GetDataType() == schemapb.DataType_ArrayOfVector {
+	} else if field.GetDataType() == schemapb.DataType_ArrayOfVector && !isSparseVectorArrayField(field) {
 		// For ArrayOfVector, get the dimension from the element type
 		d, err := typeutil.GetDim(field)
 		if err != nil {
@@ -870,8 +873,11 @@ func (r *StructFieldReader) readArrayOfVectorField(chunked *arrow.Chunked) (any,
 	if r.field.GetNullable() {
 		validData = make([]bool, 0)
 	}
-	if _, err := vectorArrayBytesPerVector(r.field.GetElementType(), int64(r.dim)); err != nil {
-		return nil, nil, err
+	isSparse := isSparseVectorArrayField(r.field)
+	if !isSparse {
+		if _, err := vectorArrayBytesPerVector(r.field.GetElementType(), int64(r.dim)); err != nil {
+			return nil, nil, err
+		}
 	}
 	maxCapacity, err := parameterutil.GetMaxCapacity(r.field)
 	if err != nil {
@@ -905,8 +911,10 @@ func (r *StructFieldReader) readArrayOfVectorField(chunked *arrow.Chunked) (any,
 			if allNull && !r.field.GetElementNullable() {
 				return nil, nil, WrapNullElementErr(r.field)
 			}
+			// A sparse vector is a JSON string or an indices/values struct;
+			// other element types are a list of primitives per vector.
 			vectorList, isList := fieldArray.(*array.List)
-			if !isList && !allNull {
+			if !isSparse && !isList && !allNull {
 				return nil, nil, merr.WrapErrImportFailed("expected list array for vector field")
 			}
 
@@ -928,6 +936,11 @@ func (r *StructFieldReader) readArrayOfVectorField(chunked *arrow.Chunked) (any,
 				if allNull {
 					rowData = emptyVectorArrayRow(int64(r.dim), r.field.GetElementType())
 					typeutil.SetVectorArrayElementValidData(rowData, make([]bool, endIdx-startIdx))
+				} else if isSparse {
+					rowData, err = buildSparseVectorArrayField(r.field, fieldArray, startIdx, endIdx)
+					if err != nil {
+						return nil, nil, err
+					}
 				} else {
 					rowData, err = buildVectorArrayFieldFromList(r.field, int64(r.dim), vectorList, startIdx, endIdx)
 					if err != nil {

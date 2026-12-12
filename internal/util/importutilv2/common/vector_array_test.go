@@ -139,7 +139,7 @@ func TestArrayOfVectorToFieldData_RejectsUnsupportedOrInvalidInput(t *testing.T)
 		2,
 	)
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "SparseFloatVector")
+	require.Contains(t, err.Error(), "expected JSON object as sparse vector")
 
 	_, err = ArrayOfVectorToFieldData(
 		[]any{numbers("1", "2", "3")},
@@ -275,4 +275,121 @@ func TestArrayOfVectorToFieldData_NotElementNullable(t *testing.T) {
 	require.ErrorIs(t, err, merr.ErrImportFailed)
 	_, err = ArrayOfVectorToFieldData([]any{numbers("1", "1e40")}, field, 2)
 	require.ErrorIs(t, err, merr.ErrImportFailed)
+}
+
+func sparseVectorArrayField() *schemapb.FieldSchema {
+	return &schemapb.FieldSchema{
+		FieldID:     100,
+		Name:        "items[sparse]",
+		DataType:    schemapb.DataType_ArrayOfVector,
+		ElementType: schemapb.DataType_SparseFloatVector,
+		TypeParams: []*commonpb.KeyValuePair{
+			{Key: pkgcommon.MaxCapacityKey, Value: "8"},
+		},
+	}
+}
+
+func TestArrayOfVectorToFieldData_SparseFloatVector(t *testing.T) {
+	vectors := []any{
+		// indices/values format, unsorted on input
+		map[string]any{
+			"indices": []any{json.Number("7"), json.Number("2")},
+			"values":  []any{json.Number("0.5"), json.Number("0.25")},
+		},
+		// index:value format
+		map[string]any{"10": json.Number("1.5")},
+		// empty sparse vector
+		map[string]any{},
+	}
+
+	field, err := ArrayOfVectorToFieldData(vectors, sparseVectorArrayField(), 0)
+	require.NoError(t, err)
+	// Dim is the largest index plus one across all sparse vectors in the row.
+	require.Equal(t, int64(11), field.GetDim())
+	sparse := field.GetSparseFloatVector()
+	require.NotNil(t, sparse)
+	require.Equal(t, int64(11), sparse.GetDim())
+	require.Equal(t, [][]byte{
+		typeutil.CreateSparseFloatRow([]uint32{2, 7}, []float32{0.25, 0.5}),
+		typeutil.CreateSparseFloatRow([]uint32{10}, []float32{1.5}),
+		typeutil.CreateSparseFloatRow(nil, nil),
+	}, sparse.GetContents())
+}
+
+func TestArrayOfVectorToFieldData_SparseFloatVectorEmptyArray(t *testing.T) {
+	field, err := ArrayOfVectorToFieldData([]any{}, sparseVectorArrayField(), 0)
+	require.NoError(t, err)
+	require.Equal(t, int64(0), field.GetDim())
+	require.NotNil(t, field.GetSparseFloatVector())
+	require.Empty(t, field.GetSparseFloatVector().GetContents())
+}
+
+func TestArrayOfVectorToFieldData_SparseFloatVectorInvalidInput(t *testing.T) {
+	tests := []struct {
+		name    string
+		vectors []any
+		errMsg  string
+	}{
+		{
+			name:    "not a JSON object",
+			vectors: []any{"{\"1\": 0.5}"},
+			errMsg:  "expected JSON object as sparse vector",
+		},
+		{
+			name: "indices and values length mismatch",
+			vectors: []any{map[string]any{
+				"indices": []any{json.Number("1"), json.Number("2")},
+				"values":  []any{json.Number("0.5")},
+			}},
+			errMsg: "position=0",
+		},
+		{
+			name: "duplicate index",
+			vectors: []any{
+				map[string]any{"1": json.Number("0.5")},
+				map[string]any{
+					"indices": []any{json.Number("3"), json.Number("3")},
+					"values":  []any{json.Number("0.5"), json.Number("0.25")},
+				},
+			},
+			errMsg: "position=1",
+		},
+		{
+			name:    "invalid index key",
+			vectors: []any{map[string]any{"abc": json.Number("0.5")}},
+			errMsg:  "invalid sparse vector for field 'items[sparse]'",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := ArrayOfVectorToFieldData(tt.vectors, sparseVectorArrayField(), 0)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), tt.errMsg)
+		})
+	}
+}
+
+func TestArrayOfVectorToFieldData_SparseFloatVectorElementNullable(t *testing.T) {
+	field := sparseVectorArrayField()
+	field.ElementNullable = true
+	vectors := []any{
+		map[string]any{"1": json.Number("0.5")},
+		nil,
+		map[string]any{"4": json.Number("2")},
+	}
+
+	row, err := ArrayOfVectorToFieldData(vectors, field, 0)
+	require.NoError(t, err)
+	// The payload holds only the non-null vectors; valid_data covers every element.
+	require.Equal(t, [][]byte{
+		typeutil.CreateSparseFloatRow([]uint32{1}, []float32{0.5}),
+		typeutil.CreateSparseFloatRow([]uint32{4}, []float32{2}),
+	}, row.GetSparseFloatVector().GetContents())
+	require.Equal(t, []bool{true, false, true}, typeutil.GetVectorArrayElementValidData(row))
+	require.Equal(t, int64(5), row.GetDim())
+
+	// A null vector is rejected when the field is not element-nullable.
+	_, err = ArrayOfVectorToFieldData(vectors, sparseVectorArrayField(), 0)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "not element-nullable")
 }

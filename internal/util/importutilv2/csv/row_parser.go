@@ -86,7 +86,9 @@ func NewRowParser(schema *schemapb.CollectionSchema, header []string, nullkey st
 
 	name2Dim := make(map[string]int)
 	for name, field := range name2Field {
-		if typeutil.IsVectorType(field.GetDataType()) && !typeutil.IsSparseFloatVectorType(field.GetDataType()) {
+		// Sparse vectors have no fixed dimension, including as ArrayOfVector elements.
+		if typeutil.IsVectorType(field.GetDataType()) && !typeutil.IsSparseFloatVectorType(field.GetDataType()) &&
+			!typeutil.IsSparseFloatVectorType(field.GetElementType()) {
 			dim, err := typeutil.GetDim(field)
 			if err != nil {
 				return nil, err
