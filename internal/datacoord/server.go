@@ -646,6 +646,7 @@ func (s *Server) initGarbageCollection(cli storage.ChunkManager) {
 		MissingTolerance:     Params.DataCoordCfg.GCMissingTolerance.GetAsDuration(time.Second),
 		DropTolerance:        Params.DataCoordCfg.GCDropTolerance.GetAsDuration(time.Second),
 		DataViewGC:           s.dataViewManager,
+		CollectionDropped:    s.collectionDropped,
 		IndexMeta:            s.indexMeta,
 		AnalyzeMeta:          s.analyzeMeta,
 		SnapshotMeta:         s.snapshotMeta,
