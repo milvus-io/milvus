@@ -76,6 +76,7 @@ var (
 	PropertyWriterFormat             = C.GoString(C.loon_properties_writer_format)
 	PropertyWriterSchemaBasedPattern = C.GoString(C.loon_properties_writer_schema_base_patterns)
 	PropertyWriterSchemaBasedFormats = "writer.split.schema_based.formats"
+	PropertyParquetBackend           = "parquet.backend"
 
 	// CMEK (Customer Managed Encryption Keys) writer properties
 	PropertyWriterEncEnable = C.GoString(C.loon_properties_writer_enc_enable)    // Enable encryption for written data
@@ -254,6 +255,19 @@ func MakePropertiesFromStorageConfig(storageConfig *indexpb.StorageConfig, extra
 	keys = append(keys, PropertyWriterFormat)
 	values = append(values, paramtable.Get().DataNodeCfg.StorageFormat.GetValue())
 
+	parquetBackend := strings.ToLower(strings.TrimSpace(paramtable.Get().CommonCfg.StorageParquetBackend.GetValue()))
+	if override, ok := extraKVs[PropertyParquetBackend]; ok {
+		parquetBackend = strings.ToLower(strings.TrimSpace(override))
+	}
+	if parquetBackend != "cpp" && parquetBackend != "rust" {
+		return nil, merr.WrapErrParameterInvalidMsg(
+			"%s must be one of [cpp, rust], got %q",
+			paramtable.Get().CommonCfg.StorageParquetBackend.Key,
+			parquetBackend)
+	}
+	keys = append(keys, PropertyParquetBackend)
+	values = append(values, parquetBackend)
+
 	// Store the External Table mode in the same properties map; it is consumed
 	// by InjectExternalSpecProperties once the collection is known.
 	// Unscoped callers only enable Talon under the unrestricted policy.
@@ -308,6 +322,9 @@ func MakePropertiesFromStorageConfig(storageConfig *indexpb.StorageConfig, extra
 
 	// Add extra kvs (override existing keys if present)
 	for k, v := range extraKVs {
+		if k == PropertyParquetBackend {
+			continue
+		}
 		found := false
 		for i, existingKey := range keys {
 			if existingKey == k {

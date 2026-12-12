@@ -60,6 +60,12 @@ InitStorageRuntime(int cpu_threads, int io_threads);
 CStatus
 InitArrowReaderConfig(CArrowReaderConfig c_arrow_reader_config);
 
+CStatus
+InitParquetBackend(const char* backend);
+
+const char*
+GetParquetBackend();
+
 void
 SetExternalVectorPartialNullAsRowNull(bool enabled);
 

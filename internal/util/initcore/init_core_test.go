@@ -545,6 +545,33 @@ func TestInitExternalVectorNullPolicy(t *testing.T) {
 	assert.ErrorIs(t, err, merr.ErrParameterInvalid)
 }
 
+func TestInitParquetBackend(t *testing.T) {
+	paramtable.Init()
+	pt := paramtable.Get()
+	key := pt.CommonCfg.StorageParquetBackend.Key
+	original := pt.CommonCfg.StorageParquetBackend.GetValue()
+	t.Cleanup(func() {
+		assert.NoError(t, pt.Save(key, original))
+		assert.NoError(t, InitParquetBackend(pt))
+	})
+
+	assert.NoError(t, pt.Save(key, "cpp"))
+	assert.NoError(t, InitParquetBackend(pt))
+	assert.Equal(t, "cpp", parquetBackend())
+
+	assert.NoError(t, pt.Save(key, " RUST "))
+	assert.NoError(t, InitParquetBackend(pt))
+	assert.Equal(t, "rust", parquetBackend())
+
+	for _, invalid := range []string{"", "arrow", "invalid"} {
+		assert.NoError(t, pt.Save(key, invalid))
+		err := InitParquetBackend(pt)
+		assert.Error(t, err)
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Equal(t, "rust", parquetBackend())
+	}
+}
+
 func TestInitExternalSparseConversionConfig(t *testing.T) {
 	paramtable.Init()
 	pt := paramtable.Get()

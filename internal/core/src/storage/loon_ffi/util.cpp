@@ -541,6 +541,8 @@ MakeStorageProperties(CStorageConfig config) {
         std::to_string(config.talon_enable_for_external_table ? data_mode : 0);
     milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
         .ApplyArrowReaderConfig(*properties);
+    milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+        .ApplyParquetBackend(*properties);
     return properties;
 }
 
@@ -600,6 +602,10 @@ MakeInternalProperties(
         (*result)[PROPERTY_FS_S3_CRT_QUEUE_SIZES] =
             milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
                 .GetS3CrtQueueSizes();
+    }
+    if (!result->contains(PROPERTY_PARQUET_BACKEND)) {
+        milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+            .ApplyParquetBackend(*result);
     }
     return result;
 }
