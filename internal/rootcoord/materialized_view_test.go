@@ -21,6 +21,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/materializedviewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/crypto"
@@ -149,7 +150,15 @@ func TestMaterializedViewPersistedProjection(t *testing.T) {
 	require.Error(t, err)
 }
 
-type materializedViewTestBroadcast struct{ broadcaster.BroadcastAPI }
+type materializedViewTestBroadcast struct {
+	broadcaster.BroadcastAPI
+	sent message.BroadcastMutableMessage
+}
+
+func (b *materializedViewTestBroadcast) Broadcast(_ context.Context, msg message.BroadcastMutableMessage) (*types.BroadcastAppendResult, error) {
+	b.sent = msg
+	return nil, nil
+}
 
 func (*materializedViewTestBroadcast) Close() {}
 
@@ -176,7 +185,8 @@ func TestMaterializedViewDDLFailures(t *testing.T) {
 	_, err := c.createMaterializedView(ctx, req)
 	require.ErrorIs(t, err, failure)
 	require.ErrorIs(t, c.dropMaterializedView(ctx, drop), failure)
-	lock.Return(&materializedViewTestBroadcast{}, nil)
+	sender := &materializedViewTestBroadcast{}
+	lock.Return(sender, nil)
 	targetErr = failure
 	_, err = c.createMaterializedView(ctx, req)
 	require.ErrorIs(t, err, failure)
@@ -206,6 +216,11 @@ func TestMaterializedViewDDLFailures(t *testing.T) {
 		require.ErrorIs(t, err, failure)
 	}
 	alloc.AllocOneF = func() (UniqueID, error) { return 300, nil }
+	id, err := c.createMaterializedView(ctx, req)
+	require.NoError(t, err)
+	require.EqualValues(t, 300, id)
+	require.Equal(t, message.BroadcastAckModeSyncUp, sender.sent.BroadcastHeader().AckMode)
+	require.Equal(t, source.VirtualChannelNames, sender.sent.BroadcastHeader().VChannels)
 	source.VirtualChannelNames = []string{"invalid"}
 	_, err = c.createMaterializedView(ctx, req)
 	require.Error(t, err)

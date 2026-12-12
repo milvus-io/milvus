@@ -101,7 +101,7 @@ func (c *Core) createMaterializedView(ctx context.Context, r *milvuspb.CreateMat
 	msg := message.NewCreateMaterializedViewMessageBuilderV1().
 		WithHeader(&message.CreateMaterializedViewMessageHeader{DbId: source.DBID, MaterializedViewId: id}).
 		WithBody(&message.CreateMaterializedViewMessageBody{MaterializedViewInfo: info}).
-		WithBroadcast(source.VirtualChannelNames).
+		WithBroadcast(source.VirtualChannelNames, message.OptBuildBroadcastAckSyncUp()).
 		MustBuildBroadcast()
 	_, err = b.Broadcast(ctx, msg)
 	return id, err
