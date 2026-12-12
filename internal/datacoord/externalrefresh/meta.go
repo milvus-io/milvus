@@ -585,7 +585,7 @@ func (m *ExternalCollectionRefreshMeta) UpdateJobState(jobID int64, state indexp
 			return true, nil
 		}
 
-		if job.GetFrozenRefreshPhase() != frozenNone && !(job.GetFrozenRefreshPhase() == frozenCommitting && state == indexpb.JobState_JobStateFinished) {
+		if job.GetFrozenRefreshPhase() != frozenNone && (job.GetFrozenRefreshPhase() != frozenCommitting || state != indexpb.JobState_JobStateFinished) {
 			return true, nil
 		}
 		job.State = state
