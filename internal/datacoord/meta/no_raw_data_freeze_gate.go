@@ -49,12 +49,35 @@ func (g *NoRawDataFreezeGate) AcquireFreezeFence(collectionID int64) (release fu
 
 // IsFrozenCollectionBuildAllowed reports whether index and stats workers may
 // build artifacts for collectionID. Non-frozen collections are always allowed;
-// frozen collections require an active index wait and its source/spec in schema.
+// frozen collections build only during an active refresh readiness wait.
 func (m *Meta) IsFrozenCollectionBuildAllowed(collectionID int64, schema *schemapb.CollectionSchema) bool {
 	if !typeutil.IsExternalCollectionNoRawDataFrozen(schema) {
 		return true
 	}
 	return m != nil && m.FrozenRefreshBuildReady != nil && m.FrozenRefreshBuildReady(collectionID, schema)
+}
+
+// ResolveExternalSourceForBuild returns the external source and spec to build
+// artifacts for seg. Staged frozen refresh candidates (and kept segments of an
+// active Waiting frozen refresh generation needing backfill) resolve the job's
+// target source/spec directly so collection schema stays on the serving
+// generation until the refresh commits.
+func (m *Meta) ResolveExternalSourceForBuild(seg *SegmentInfo, schema *schemapb.CollectionSchema) (string, string, bool) {
+	if IsFrozenRefreshCandidate(seg) {
+		if m == nil || m.FrozenRefreshExternalSource == nil {
+			return "", "", false
+		}
+		return m.FrozenRefreshExternalSource(seg)
+	}
+	if typeutil.IsExternalCollectionNoRawDataFrozen(schema) && m != nil && m.FrozenRefreshExternalSource != nil {
+		if src, spec, ok := m.FrozenRefreshExternalSource(seg); ok {
+			return src, spec, true
+		}
+	}
+	if schema == nil {
+		return "", "", false
+	}
+	return schema.GetExternalSource(), schema.GetExternalSpec(), true
 }
 
 // IsFrozenRefreshCandidate identifies staged segments independently of job metadata.

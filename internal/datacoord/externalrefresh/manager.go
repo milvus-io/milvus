@@ -234,6 +234,7 @@ func NewExternalCollectionRefreshManager(
 	// a job, preventing unbounded growth.
 	m.inspector = newRefreshInspector(ctx, refreshMeta, scheduler, closeChan)
 	m.checker = NewRefreshChecker(ctx, mt, indexMeta, refreshMeta, closeChan, m.handleJobFinished, m.applyFinishedJobSegments, m.handleJobFailed, m.forgetJob, m.ensureTasksForInitJob)
+	m.checker.publishSchema = m.publishExternalSchema
 	m.checker.canGCJob = m.canGCJob
 	m.checker.collectionGetter = m.collectionGetter
 	m.inspector.wrapTask = m.wrapTask
@@ -568,15 +569,22 @@ func (m *Manager) Stop() {
 // transient RootCoord or WAL failure retries on the next checker tick instead
 // of reading as published for the rest of this DataCoord lifetime.
 func (m *Manager) handleJobFinished(ctx context.Context, job *datapb.ExternalCollectionRefreshJob) {
+	_ = m.publishExternalSchema(ctx, job)
+}
+
+func (m *Manager) publishExternalSchema(ctx context.Context, job *datapb.ExternalCollectionRefreshJob) error {
 	if m.schemaUpdater == nil {
-		return
+		return nil
 	}
 
 	// Exactly-once dedup across concurrent eager + periodic paths.
 	m.notifiedMu.Lock()
-	if _, already := m.notifiedJobs[job.GetJobId()]; already {
+	if done, already := m.notifiedJobs[job.GetJobId()]; already {
 		m.notifiedMu.Unlock()
-		return
+		if done {
+			return nil
+		}
+		return merr.WrapErrServiceNotReadyMsg("external schema publish in flight for job %d", job.GetJobId())
 	}
 	m.notifiedJobs[job.GetJobId()] = false
 	mapSize := len(m.notifiedJobs)
@@ -586,21 +594,6 @@ func (m *Manager) handleJobFinished(ctx context.Context, job *datapb.ExternalCol
 			mlog.Int("size", mapSize))
 	}
 
-	// The key is an in-flight lock first and a delivered marker second. It is
-	// claimed above so a concurrent caller cannot broadcast the same schema
-	// twice, and released below unless this call actually delivered - a
-	// transient RootCoord or WAL failure must not read as "published" for the
-	// rest of this DataCoord lifetime, since the only other removal is
-	// forgetJob at GC.
-	//
-	// Releasing on failure cannot reopen the duplicate-broadcast window it
-	// guards: the release happens after this call is done, so no other caller
-	// is ever in flight at the same time. What it buys is a retry on the next
-	// checker tick - and with the index wait that retry is load-bearing, not
-	// cosmetic. nudgeIndexBuilds holds the build acceleration until the
-	// refreshed source/spec are visible in collection meta, so a publish that
-	// failed once and never retried would suppress the nudge for the whole
-	// wait and leave the refresh to run out its timeout.
 	published := false
 	defer func() {
 		m.notifiedMu.Lock()
@@ -625,23 +618,28 @@ func (m *Manager) handleJobFinished(ctx context.Context, job *datapb.ExternalCol
 			mlog.FieldCollectionID(job.GetCollectionId()), mlog.FieldJobID(job.GetJobId()),
 			mlog.Int64("latestAppliedJobID", latest.GetJobId()))
 		published = true
-		return
+		return nil
 	}
+
+	allowNotFound := job.GetState() == indexpb.JobState_JobStateFinished || job.GetFrozenRefreshPhase() == frozenCommitting
 
 	// Get current collection info
 	collection, err := m.collectionGetter(ctx, job.GetCollectionId())
-	if job.GetState() == indexpb.JobState_JobStateFinished && errors.Is(err, merr.ErrCollectionNotFound) {
-		// Completed jobs survive collection deletion and coordinator restart.
+	if allowNotFound && errors.Is(err, merr.ErrCollectionNotFound) {
+		// Completed or committing jobs survive collection deletion and coordinator restart.
 		// There is no schema left to publish; retain dedup until job GC.
 		published = true
-		return
+		return nil
 	}
 	if err != nil || collection == nil {
 		mlog.Warn(ctx, "failed to get collection for schema update after refresh, will retry on the next check",
 			mlog.FieldJobID(job.GetJobId()),
 			mlog.FieldCollectionID(job.GetCollectionId()),
 			mlog.Err(err))
-		return
+		if err != nil {
+			return err
+		}
+		return merr.WrapErrServiceNotReadyMsg("collection %d unavailable for schema update", job.GetCollectionId())
 	}
 
 	// Check if external_source or external_spec changed
@@ -654,7 +652,7 @@ func (m *Manager) handleJobFinished(ctx context.Context, job *datapb.ExternalCol
 		// Nothing to deliver - the collection already describes this refresh.
 		// That is a delivered publish, so keep the key.
 		published = true
-		return
+		return nil
 	}
 
 	mlog.Info(ctx, "updating collection schema after refresh",
@@ -666,13 +664,18 @@ func (m *Manager) handleJobFinished(ctx context.Context, job *datapb.ExternalCol
 		mlog.String("newSpec", externalspec.RedactExternalSpecForLog(newSpec)))
 
 	if err := m.schemaUpdater(ctx, job.GetCollectionId(), newSource, newSpec); err != nil {
+		if allowNotFound && errors.Is(err, merr.ErrCollectionNotFound) {
+			published = true
+			return nil
+		}
 		mlog.Warn(ctx, "failed to update external schema after refresh, will retry on the next check",
 			mlog.FieldJobID(job.GetJobId()),
 			mlog.FieldCollectionID(job.GetCollectionId()),
 			mlog.Err(err))
-		return
+		return err
 	}
 	published = true
+	return nil
 }
 
 // SubmitRefreshJobWithID creates a refresh job with a pre-allocated job ID (from WAL).
@@ -1191,7 +1194,7 @@ func (m *Manager) canGCJob(job *datapb.ExternalCollectionRefreshJob) bool {
 // an update to the collection's external source or spec.
 func (m *Manager) HasPendingSchemaPublish(collectionID int64, currentSource, currentSpec string) (int64, bool) {
 	job, _ := m.refreshMeta.latestApplied(collectionID)
-	if job == nil || job.GetFrozenRefreshPhase() == frozenAborting || (job.GetExternalSource() == currentSource && job.GetExternalSpec() == currentSpec) {
+	if job == nil || (job.GetExternalSource() == currentSource && job.GetExternalSpec() == currentSpec) {
 		return 0, false
 	}
 	m.notifiedMu.Lock()

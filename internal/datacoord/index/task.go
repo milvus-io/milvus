@@ -920,6 +920,11 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 		return nil, err
 	}
 
+	externalSource, externalSpec, ok := it.meta.ResolveExternalSourceForBuild(segment, schema)
+	if !ok {
+		return nil, merr.WrapErrServiceNotReadyMsg("frozen refresh external source not ready for segment %d", segment.GetID())
+	}
+
 	// Create the job request. The path layout (v0/v1) is propagated via
 	// IndexStorePathVersion; C++ indexbuilder assembles the remote prefix locally.
 	// external_source is passed raw (AWS-form or Milvus-form). C++ indexbuilder
@@ -955,8 +960,8 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 		InsertLogs:                segment.GetBinlogs(),
 		ReadBasisBytes:            readBasis,
 		Manifest:                  segment.GetManifestPath(),
-		ExternalSource:            schema.GetExternalSource(),
-		ExternalSpec:              schema.GetExternalSpec(),
+		ExternalSource:            externalSource,
+		ExternalSpec:              externalSpec,
 	}
 
 	if err := meta.WrapPluginContext(segment.GetCollectionID(), schema.GetProperties(), req); err != nil {

@@ -73,7 +73,8 @@ type externalCollectionRefreshChecker struct {
 	// applyJobInfo is invoked exactly before a job is persisted as Finished.
 	// It performs the collection-global segment update from all finished task
 	// results so progress polls cannot observe Finished before segments are visible.
-	applyJobInfo func(ctx context.Context, job *datapb.ExternalCollectionRefreshJob) error
+	applyJobInfo  func(ctx context.Context, job *datapb.ExternalCollectionRefreshJob) error
+	publishSchema func(ctx context.Context, job *datapb.ExternalCollectionRefreshJob) error
 	// onJobFailed is the manager-side callback invoked when a job first
 	// transitions into Failed state (via aggregateJobState or tryTimeoutJob).
 	// Used to reclaim per-job resources (e.g. the explore temp directory)
@@ -386,7 +387,7 @@ func (c *externalCollectionRefreshChecker) indexWaitDone(job *datapb.ExternalCol
 // feature and is out of scope here - what this guarantees is that the wait does
 // not actively dispatch into it.
 func (c *externalCollectionRefreshChecker) nudgeIndexBuilds(job *datapb.ExternalCollectionRefreshJob, unindexed []int64) {
-	if !c.refreshedSchemaVisible(job) {
+	if job.GetFrozenRefreshPhase() != frozenWaiting && !c.refreshedSchemaVisible(job) {
 		mlog.Debug(c.ctx, "refreshed external schema not visible yet, holding the index build nudge",
 			mlog.FieldJobID(job.GetJobId()),
 			mlog.FieldCollectionID(job.GetCollectionId()))
@@ -756,7 +757,7 @@ func (c *externalCollectionRefreshChecker) ensureJobFinishedNotified(job *datapb
 	// schema must describe them - Failed only says the wait did not finish in
 	// budget. That is why the Failed path may not claim the publish dedup key;
 	// see handleJobFailed.
-	if latestJob.GetFrozenRefreshPhase() == frozenPreparing || latestJob.GetFrozenRefreshPhase() == frozenAborting || !refreshJobApplied(latestJob) {
+	if !refreshJobApplied(latestJob) || (latestJob.GetFrozenRefreshPhase() != frozenNone && latestJob.GetState() != indexpb.JobState_JobStateFinished) {
 		return
 	}
 	c.onJobFinished(c.ctx, latestJob)
