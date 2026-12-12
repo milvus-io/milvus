@@ -25,12 +25,17 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 	"github.com/milvus-io/milvus/tests/integration"
+	"github.com/milvus-io/milvus/tests/integration/cluster"
 	"github.com/milvus-io/milvus/tests/integration/cluster/process"
 )
 
 type WriteSuite struct{ integration.MiniClusterSuite }
 
-func TestMaterializedViewWrites(t *testing.T) { suite.Run(t, new(WriteSuite)) }
+func TestMaterializedViewWrites(t *testing.T) {
+	s := new(WriteSuite)
+	s.WithClusterOptions(cluster.WithMetricsPorts())
+	suite.Run(t, s)
+}
 
 // Public DDL and user writes go through Proxy. Check the durable DataCoord output after target Flush.
 func (s *WriteSuite) TestOnlineFlushAfterRestart() {
@@ -170,6 +175,8 @@ func (s *WriteSuite) TestOnlineFlushAfterRestart() {
 			return count == n
 		}, time.Minute, 200*time.Millisecond)
 	}
+	assertRows(ids[0], 1)
+	assertRows(ids[1], 0)
 	// Reissue public DDL after rebuilding the name and dependency indexes from the catalog.
 	c.DefaultMixCoord().Stop()
 	mixCoord = c.AddMixCoord().MustGetClient(ctx)
@@ -182,14 +189,14 @@ func (s *WriteSuite) TestOnlineFlushAfterRestart() {
 	write(0, 10)
 	flush(ids[0])
 	flush(ids[1])
-	assertRows(ids[0], 5)
+	assertRows(ids[0], 6)
 	for _, sn := range c.GetAllStreamingNodes() {
 		sn.Stop()
 	}
 	c.AddStreamingNode()
 	write(10, 2)
 	flush(ids[0])
-	assertRows(ids[0], 7)
+	assertRows(ids[0], 8)
 	assertRows(ids[1], 0)
 
 	// Exercise all four membership transitions on existing source keys.
@@ -206,7 +213,7 @@ func (s *WriteSuite) TestOnlineFlushAfterRestart() {
 	deleted, err := c.MilvusClient.Delete(ctx, &milvuspb.DeleteRequest{CollectionName: name, Expr: integration.Int64Field + " in [11]"})
 	s.Require().NoError(merr.CheckRPCCall(deleted, err))
 	flush(ids[0])
-	assertRows(ids[0], 9)
+	assertRows(ids[0], 10)
 	s.Require().Eventually(func() bool {
 		fs, err := mixCoord.GetFlushedSegments(ctx, &datapb.GetFlushedSegmentsRequest{CollectionID: ids[0], PartitionID: -1})
 		if merr.CheckRPCCall(fs, err) != nil || len(fs.Segments) == 0 {
