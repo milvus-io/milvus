@@ -231,9 +231,13 @@ func (j *materializedViewJob) finish(s *Server, err error) {
 	j.releaseRefs()
 	s.meta.MaterializedViews.Release(j.target)
 	j.err = err
-	close(j.done)
+	// A successful Create may immediately issue Load. Clear its admission
+	// gate before waking waiters. A canceled target stays gated until Drop.
 	if err == nil {
 		s.materializedViewJobs.Remove(j.target)
+	}
+	close(j.done)
+	if err == nil {
 		s.meta.RecomputeDataView(s.ctx, j.target)
 	}
 }
@@ -243,22 +247,23 @@ func (j *materializedViewJob) finish(s *Server, err error) {
 // source protected and is retried against the same plan.
 func (j *materializedViewJob) drain(ctx context.Context, s *Server, u *datapb.MaterializedViewBackfillUnit) error {
 	s.globalScheduler.RemoveTask(u.PlanId)
-	if u.Completed {
+	if u.Completed || u.NodeId == 0 {
 		return nil
 	}
 	if err := dropMaterializedViewTask(s.cluster2, u); err != nil {
 		return err
 	}
-	if j.work == nil {
+	if s.meta.GetSegment(ctx, u.SegmentId) != nil {
 		return nil
 	}
-	// An interrupted stage can have written some of the segment keys
-	// without installing its private SegmentInfo in memory.
-	t := j.work.active[u.BaseId]
-	if t == nil || len(t.pendingOutput.GetSegments()) == 0 || s.meta.GetSegment(ctx, u.SegmentId) != nil {
-		return nil
+	// A chunked stage may have written just the binlog keys. After a restart
+	// we can drain before loading work, so resolve the partition from the
+	// pinned base and the original binding.
+	base := s.meta.GetSegment(ctx, u.BaseId)
+	if base == nil || base.GetCollectionID() != j.source || j.partitions[base.GetPartitionID()] == 0 {
+		return merr.WrapErrDataIntegrityMsg("missing partition for materialized view input %d", u.BaseId)
 	}
-	return s.catalog.DropSegment(ctx, &datapb.SegmentInfo{CollectionID: j.target, PartitionID: t.partition, ID: u.SegmentId})
+	return s.catalog.DropSegment(ctx, &datapb.SegmentInfo{CollectionID: j.target, PartitionID: j.partitions[base.GetPartitionID()], ID: u.SegmentId})
 }
 
 func (j *materializedViewJob) discard(ctx context.Context, s *Server, units []*datapb.MaterializedViewBackfillUnit) error {
