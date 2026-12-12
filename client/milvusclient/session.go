@@ -55,7 +55,8 @@ type Session struct {
 }
 
 // Session creates a lightweight DQL session pinned to clusterID. All DQL
-// operations (Search, HybridSearch, Query, Get, QueryIterator, SearchIterator)
+// operations (Search, SearchWithExplain, HybridSearch, HybridSearchWithExplain,
+// Query, QueryWithExplain, Get, GetWithExplain, QueryIterator, SearchIterator)
 // issued through the returned session carry the cluster id on the wire.
 func (c *Client) Session(clusterID string) *Session {
 	return &Session{parent: c, clusterID: clusterID}
@@ -91,6 +92,18 @@ func (s *Session) Search(ctx context.Context, option SearchOption, callOptions .
 	return s.parent.Search(ctx, &searchOptionWithClusterID{base: option, clusterID: s.clusterID}, callOptions...)
 }
 
+// SearchWithExplain searches the pinned cluster with execution explain enabled,
+// delegating to the parent client with the cluster id injected into the search params.
+func (s *Session) SearchWithExplain(ctx context.Context, option SearchOption, explain ExplainOption, callOptions ...grpc.CallOption) ([]ResultSet, *ExplainResult, error) {
+	if err := s.ensureOpen(); err != nil {
+		return nil, nil, err
+	}
+	if option == nil {
+		return nil, nil, errors.New("session search: option must not be nil")
+	}
+	return s.parent.SearchWithExplain(ctx, &searchOptionWithClusterID{base: option, clusterID: s.clusterID}, explain, callOptions...)
+}
+
 // HybridSearch performs a hybrid search on the pinned cluster, delegating to
 // the parent client with the cluster id injected into the rank params.
 func (s *Session) HybridSearch(ctx context.Context, option HybridSearchOption, callOptions ...grpc.CallOption) ([]ResultSet, error) {
@@ -101,6 +114,19 @@ func (s *Session) HybridSearch(ctx context.Context, option HybridSearchOption, c
 		return nil, errors.New("session hybrid search: option must not be nil")
 	}
 	return s.parent.HybridSearch(ctx, &hybridSearchOptionWithClusterID{base: option, clusterID: s.clusterID}, callOptions...)
+}
+
+// HybridSearchWithExplain performs a hybrid search on the pinned cluster with
+// execution explain enabled, delegating to the parent client with the cluster
+// id injected into the rank params.
+func (s *Session) HybridSearchWithExplain(ctx context.Context, option HybridSearchOption, explain ExplainOption, callOptions ...grpc.CallOption) ([]ResultSet, *ExplainResult, error) {
+	if err := s.ensureOpen(); err != nil {
+		return nil, nil, err
+	}
+	if option == nil {
+		return nil, nil, errors.New("session hybrid search: option must not be nil")
+	}
+	return s.parent.HybridSearchWithExplain(ctx, &hybridSearchOptionWithClusterID{base: option, clusterID: s.clusterID}, explain, callOptions...)
 }
 
 // Query queries the pinned cluster, delegating to the parent client with the
@@ -115,6 +141,18 @@ func (s *Session) Query(ctx context.Context, option QueryOption, callOptions ...
 	return s.parent.Query(ctx, &queryOptionWithClusterID{base: option, clusterID: s.clusterID}, callOptions...)
 }
 
+// QueryWithExplain queries the pinned cluster with execution explain enabled,
+// delegating to the parent client with the cluster id injected into the query params.
+func (s *Session) QueryWithExplain(ctx context.Context, option QueryOption, explain ExplainOption, callOptions ...grpc.CallOption) (ResultSet, *ExplainResult, error) {
+	if err := s.ensureOpen(); err != nil {
+		return ResultSet{}, nil, err
+	}
+	if option == nil {
+		return ResultSet{}, nil, errors.New("session query: option must not be nil")
+	}
+	return s.parent.QueryWithExplain(ctx, &queryOptionWithClusterID{base: option, clusterID: s.clusterID}, explain, callOptions...)
+}
+
 // Get fetches rows by primary key on the pinned cluster, delegating to the
 // parent client with the cluster id injected into the query params.
 func (s *Session) Get(ctx context.Context, option QueryOption, callOptions ...grpc.CallOption) (ResultSet, error) {
@@ -125,6 +163,19 @@ func (s *Session) Get(ctx context.Context, option QueryOption, callOptions ...gr
 		return ResultSet{}, errors.New("session get: option must not be nil")
 	}
 	return s.parent.Get(ctx, &queryOptionWithClusterID{base: option, clusterID: s.clusterID}, callOptions...)
+}
+
+// GetWithExplain fetches rows by primary key on the pinned cluster with
+// execution explain enabled, delegating to the parent client with the cluster
+// id injected into the query params.
+func (s *Session) GetWithExplain(ctx context.Context, option QueryOption, explain ExplainOption, callOptions ...grpc.CallOption) (ResultSet, *ExplainResult, error) {
+	if err := s.ensureOpen(); err != nil {
+		return ResultSet{}, nil, err
+	}
+	if option == nil {
+		return ResultSet{}, nil, errors.New("session get: option must not be nil")
+	}
+	return s.parent.GetWithExplain(ctx, &queryOptionWithClusterID{base: option, clusterID: s.clusterID}, explain, callOptions...)
 }
 
 // QueryIterator iterates query results on the pinned cluster. Every page

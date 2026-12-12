@@ -403,6 +403,251 @@ func (s *SearchOptionSuite) TestNewDQLParams() {
 	})
 }
 
+func (s *SearchOptionSuite) TestIndexHints() {
+	collName := "index_hints_read_option"
+	vec := entity.FloatVector([]float32{0.1, 0.2})
+
+	s.Run("search_default_omitted", func() {
+		req, err := NewSearchOption(collName, 10, []entity.Vector{vec}).Request()
+		s.Require().NoError(err)
+		params := entity.KvPairsMap(req.GetSearchParams())
+		_, hasHints := params[spIndexHints]
+		_, hasStrict := params[spIndexHintStrict]
+		s.False(hasHints)
+		s.False(hasStrict)
+	})
+
+	s.Run("search_hints_and_strict", func() {
+		names := []string{"idx_a", "idx_b"}
+		opt := NewSearchOption(collName, 10, []entity.Vector{vec}).
+			WithFilter("age > 18").
+			WithIndexHints(names...)
+		// Mutating caller slice after WithIndexHints must not affect the built request.
+		names[0] = "mutated"
+
+		req, err := opt.Request()
+		s.Require().NoError(err)
+		params := entity.KvPairsMap(req.GetSearchParams())
+		s.Equal(`["idx_a","idx_b"]`, params[spIndexHints])
+		_, hasStrict := params[spIndexHintStrict]
+		s.False(hasStrict)
+
+		reqStrictTrue, err := opt.WithIndexHintStrict(true).Request()
+		s.Require().NoError(err)
+		paramsTrue := entity.KvPairsMap(reqStrictTrue.GetSearchParams())
+		s.Equal(`["idx_a","idx_b"]`, paramsTrue[spIndexHints])
+		s.Equal("true", paramsTrue[spIndexHintStrict])
+
+		reqStrictFalse, err := opt.WithIndexHintStrict(false).Request()
+		s.Require().NoError(err)
+		paramsFalse := entity.KvPairsMap(reqStrictFalse.GetSearchParams())
+		s.Equal("false", paramsFalse[spIndexHintStrict])
+	})
+
+	s.Run("search_empty_hints_and_custom_search_param_override", func() {
+		emptyReq, err := NewSearchOption(collName, 10, []entity.Vector{vec}).
+			WithIndexHints().
+			Request()
+		s.Require().NoError(err)
+		s.Equal("[]", entity.KvPairsMap(emptyReq.GetSearchParams())[spIndexHints])
+
+		// WithSearchParam wins regardless of whether it was called before or after WithIndexHints.
+		overrideReq, err := NewSearchOption(collName, 10, []entity.Vector{vec}).
+			WithSearchParam(spIndexHints, `["custom_idx"]`).
+			WithSearchParam(spIndexHintStrict, "true").
+			WithIndexHints("idx_ignored").
+			WithIndexHintStrict(false).
+			Request()
+		s.Require().NoError(err)
+		overrideParams := entity.KvPairsMap(overrideReq.GetSearchParams())
+		s.Equal(`["custom_idx"]`, overrideParams[spIndexHints])
+		s.Equal("true", overrideParams[spIndexHintStrict])
+	})
+
+	s.Run("ann_request", func() {
+		ann := NewAnnRequest("vec", 5, vec).
+			WithFilter("tag == 'hot'").
+			WithIndexHints("idx_1", "idx_2").
+			WithIndexHintStrict(true)
+		req, err := ann.searchRequest()
+		s.Require().NoError(err)
+		params := entity.KvPairsMap(req.GetSearchParams())
+		s.Equal(`["idx_1","idx_2"]`, params[spIndexHints])
+		s.Equal("true", params[spIndexHintStrict])
+
+		var nilSlice []string
+		optOutReq, err := NewAnnRequest("vec", 5, vec).WithIndexHints(nilSlice...).searchRequest()
+		s.Require().NoError(err)
+		optOutParams := entity.KvPairsMap(optOutReq.GetSearchParams())
+		s.Equal("[]", optOutParams[spIndexHints])
+		_, hasStrict := optOutParams[spIndexHintStrict]
+		s.False(hasStrict)
+	})
+
+	s.Run("hybrid_search_outer_and_sub_overrides", func() {
+		defaultHybrid, err := NewHybridSearchOption(collName, 10, NewAnnRequest("vec", 5, vec)).HybridRequest()
+		s.Require().NoError(err)
+		defaultRankParams := entity.KvPairsMap(defaultHybrid.GetRankParams())
+		_, hasOuterHints := defaultRankParams[spIndexHints]
+		_, hasOuterStrict := defaultRankParams[spIndexHintStrict]
+		s.False(hasOuterHints)
+		s.False(hasOuterStrict)
+
+		// Sub 0: inherits outer hints & strict (no hint KVs emitted on sub-request).
+		subInherit := NewAnnRequest("vec1", 5, vec).WithFilter("a == 1")
+		// Sub 1: overrides both hints and strict.
+		subOverride := NewAnnRequest("vec2", 5, vec).
+			WithFilter("b == 2").
+			WithIndexHints("idx_sub_b").
+			WithIndexHintStrict(false)
+		// Sub 2: explicitly opts out of outer hints via empty WithIndexHints().
+		subOptOut := NewAnnRequest("vec3", 5, vec).
+			WithFilter("c == 3").
+			WithIndexHints()
+
+		outerSlice := []string{"idx_first"}
+		hybridOpt := NewHybridSearchOption(collName, 10, subInherit, subOverride, subOptOut).
+			WithReranker(NewRRFReranker()).
+			WithOffset(2).
+			WithIndexHints(outerSlice...).
+			WithIndexHints("idx_outer_1", "idx_outer_2").
+			WithIndexHintStrict(true)
+		outerSlice[0] = "mutated"
+
+		hybridReq, err := hybridOpt.HybridRequest()
+		s.Require().NoError(err)
+
+		// Verify RankParams has no duplicate index_hints keys and preserves reranker/limit/offset.
+		hintKeyCount := 0
+		strictKeyCount := 0
+		for _, kv := range hybridReq.GetRankParams() {
+			switch kv.GetKey() {
+			case spIndexHints:
+				hintKeyCount++
+			case spIndexHintStrict:
+				strictKeyCount++
+			}
+		}
+		s.Equal(1, hintKeyCount)
+		s.Equal(1, strictKeyCount)
+
+		rankParams := entity.KvPairsMap(hybridReq.GetRankParams())
+		s.Equal(`["idx_outer_1","idx_outer_2"]`, rankParams[spIndexHints])
+		s.Equal("true", rankParams[spIndexHintStrict])
+		s.Equal("10", rankParams[spLimit])
+		s.Equal("2", rankParams[spOffset])
+		s.Equal(rrfRerankType, rankParams[rerankType])
+
+		s.Require().Len(hybridReq.GetRequests(), 3)
+
+		sub0Params := entity.KvPairsMap(hybridReq.GetRequests()[0].GetSearchParams())
+		_, sub0HasHints := sub0Params[spIndexHints]
+		_, sub0HasStrict := sub0Params[spIndexHintStrict]
+		s.False(sub0HasHints)
+		s.False(sub0HasStrict)
+
+		sub1Params := entity.KvPairsMap(hybridReq.GetRequests()[1].GetSearchParams())
+		s.Equal(`["idx_sub_b"]`, sub1Params[spIndexHints])
+		s.Equal("false", sub1Params[spIndexHintStrict])
+
+		sub2Params := entity.KvPairsMap(hybridReq.GetRequests()[2].GetSearchParams())
+		s.Equal("[]", sub2Params[spIndexHints])
+		_, sub2HasStrict := sub2Params[spIndexHintStrict]
+		s.False(sub2HasStrict)
+	})
+
+	s.Run("query_hints_and_strict", func() {
+		defaultQuery, err := NewQueryOption(collName).WithFilter("id > 0").Request()
+		s.Require().NoError(err)
+		defaultParams := entity.KvPairsMap(defaultQuery.GetQueryParams())
+		_, hasHints := defaultParams[spIndexHints]
+		_, hasStrict := defaultParams[spIndexHintStrict]
+		s.False(hasHints)
+		s.False(hasStrict)
+
+		hintsOnly, err := NewQueryOption(collName).
+			WithFilter("id > 0").
+			WithIndexHints("idx_q1", "idx_q2").
+			Request()
+		s.Require().NoError(err)
+		hintsOnlyParams := entity.KvPairsMap(hintsOnly.GetQueryParams())
+		s.Equal(`["idx_q1","idx_q2"]`, hintsOnlyParams[spIndexHints])
+		_, hasStrict = hintsOnlyParams[spIndexHintStrict]
+		s.False(hasStrict)
+
+		strictQuery, err := NewQueryOption(collName).
+			WithFilter("id > 0").
+			WithLimit(20).
+			WithIndexHints("idx_q1").
+			WithIndexHintStrict(true).
+			Request()
+		s.Require().NoError(err)
+		strictParams := entity.KvPairsMap(strictQuery.GetQueryParams())
+		s.Equal(`["idx_q1"]`, strictParams[spIndexHints])
+		s.Equal("true", strictParams[spIndexHintStrict])
+		s.Equal("20", strictParams[spLimit])
+
+		nonStrictQuery, err := NewQueryOption(collName).
+			WithIndexHints().
+			WithIndexHintStrict(false).
+			Request()
+		s.Require().NoError(err)
+		nonStrictParams := entity.KvPairsMap(nonStrictQuery.GetQueryParams())
+		s.Equal("[]", nonStrictParams[spIndexHints])
+		s.Equal("false", nonStrictParams[spIndexHintStrict])
+	})
+}
+
+func (s *SearchOptionSuite) TestWithExplainParams() {
+	s.Run("default_level_and_omitted_format", func() {
+		base := []*commonpb.KeyValuePair{
+			{Key: spLimit, Value: "10"},
+		}
+		got := withExplainParams(base, ExplainOption{})
+		s.Len(base, 1) // input slice is not mutated
+		params := entity.KvPairsMap(got)
+		s.Equal("10", params[spLimit])
+		s.Equal("summary", params[spExplain])
+		_, hasFormat := params[spExplainFormat]
+		s.False(hasFormat)
+	})
+
+	s.Run("replaces_existing_without_mutating_input", func() {
+		existingExplain := &commonpb.KeyValuePair{Key: spExplain, Value: "summary"}
+		existingFormat := &commonpb.KeyValuePair{Key: spExplainFormat, Value: "text"}
+		base := []*commonpb.KeyValuePair{
+			{Key: spLimit, Value: "5"},
+			existingExplain,
+			existingFormat,
+		}
+		got := withExplainParams(base, ExplainOption{
+			Level:  ExplainDetail,
+			Format: ExplainFormatJSON,
+		})
+
+		// Input entries are untouched.
+		s.Equal("summary", existingExplain.GetValue())
+		s.Equal("text", existingFormat.GetValue())
+
+		explainCount := 0
+		formatCount := 0
+		for _, kv := range got {
+			switch kv.GetKey() {
+			case spExplain:
+				explainCount++
+			case spExplainFormat:
+				formatCount++
+			}
+		}
+		s.Equal(1, explainCount)
+		s.Equal(1, formatCount)
+
+		params := entity.KvPairsMap(got)
+		s.Equal("detail", params[spExplain])
+		s.Equal("json", params[spExplainFormat])
+	})
+}
+
 func (s *SearchOptionSuite) TestPlaceHolder() {
 	type testCase struct {
 		tag         string

@@ -24,4 +24,5 @@ const (
 	JSONPathKey            = "json_path"
 	CollectionTTLConfigKey = "collection.ttl.seconds"
 	MmapEnabledKey         = "mmap.enabled"
+	IndexVisibleKey        = "visible"
 )

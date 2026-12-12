@@ -169,6 +169,16 @@ func (opt *searchIteratorOption) WithSearchParam(key, value string) *searchItera
 	return opt
 }
 
+func (opt *searchIteratorOption) WithIndexHints(indexNames ...string) *searchIteratorOption {
+	opt.annRequest.WithIndexHints(indexNames...)
+	return opt
+}
+
+func (opt *searchIteratorOption) WithIndexHintStrict(strict bool) *searchIteratorOption {
+	opt.annRequest.WithIndexHintStrict(strict)
+	return opt
+}
+
 // WithIteratorLimit sets the limit of entries to iterate
 // if limit < 0, then it will be set to Unlimited
 func (opt *searchIteratorOption) WithIteratorLimit(limit int64) *searchIteratorOption {
@@ -213,9 +223,15 @@ type queryIteratorOption struct {
 	iteratorLimit              int64
 	consistencyLevel           entity.ConsistencyLevel
 	useDefaultConsistencyLevel bool
+	indexHints                 indexHintParams
 }
 
 func (opt *queryIteratorOption) Request() (*milvuspb.QueryRequest, error) {
+	params := map[string]string{
+		IteratorKey:            "true",
+		"reduce_stop_for_best": "true",
+	}
+	opt.indexHints.applyToMap(params)
 	return &milvuspb.QueryRequest{
 		CollectionName:        opt.collectionName,
 		PartitionNames:        opt.partitionNames,
@@ -226,7 +242,7 @@ func (opt *queryIteratorOption) Request() (*milvuspb.QueryRequest, error) {
 		Expr:                  opt.expr,
 		ConsistencyLevel:      opt.consistencyLevel.CommonConsistencyLevel(),
 		UseDefaultConsistency: opt.useDefaultConsistencyLevel,
-		QueryParams:           entity.MapKvPairs(map[string]string{IteratorKey: "true", "reduce_stop_for_best": "true"}),
+		QueryParams:           entity.MapKvPairs(params),
 	}, nil
 }
 
@@ -286,6 +302,16 @@ func (opt *queryIteratorOption) WithOutputFields(fieldNames ...string) *queryIte
 func (opt *queryIteratorOption) WithConsistencyLevel(consistencyLevel entity.ConsistencyLevel) *queryIteratorOption {
 	opt.consistencyLevel = consistencyLevel
 	opt.useDefaultConsistencyLevel = false
+	return opt
+}
+
+func (opt *queryIteratorOption) WithIndexHints(indexNames ...string) *queryIteratorOption {
+	opt.indexHints.setHints(indexNames)
+	return opt
+}
+
+func (opt *queryIteratorOption) WithIndexHintStrict(strict bool) *queryIteratorOption {
+	opt.indexHints.setStrict(strict)
 	return opt
 }
 
