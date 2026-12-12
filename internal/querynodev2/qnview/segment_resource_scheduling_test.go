@@ -205,12 +205,8 @@ func TestSegmentResourceCatchupWaitsForEachBaseFailureCallback(t *testing.T) {
 		firstBase, secondBase := f.r.reads[0].base, f.r.reads[1].base
 		require.NotSame(t, firstBase, secondBase)
 		f.r.bases = []*segmentBase{firstBase, secondBase}
-		for _, base := range f.r.bases {
-			ctx, cancel := context.WithCancel(f.r.ctx)
-			t.Cleanup(cancel)
-			base.ctx, base.cancel = ctx, cancel
-			base.catchupRunning = true
-		}
+		first.transform = &bindingTransform{done: make(chan struct{}), catchupRunning: true}
+		second.transform = &bindingTransform{done: make(chan struct{}), catchupRunning: true}
 
 		firstRegistration := newFakeTransformRegistration()
 		close(firstRegistration.waitCh)
@@ -222,8 +218,8 @@ func TestSegmentResourceCatchupWaitsForEachBaseFailureCallback(t *testing.T) {
 			<-installed
 			callback(merr.ErrServiceInternal)
 		}).Build()
-		mockey.Mock((*fakeTransformLogBuffer).RegisterSegment).To(func(_ *fakeTransformLogBuffer, _ context.Context, segment TransformSegment) (TransformRegistration, error) {
-			if segment == firstBase.segment {
+		mockey.Mock((*fakeTransformLogBuffer).RegisterSegment).To(func(_ *fakeTransformLogBuffer, _ context.Context, _ string, segment TransformSegment) (TransformRegistration, error) {
+			if UnwrapTransformSegment(segment) == firstBase.segment {
 				return firstRegistration, nil
 			}
 			return instantTransformRegistration{}, nil
@@ -231,9 +227,9 @@ func TestSegmentResourceCatchupWaitsForEachBaseFailureCallback(t *testing.T) {
 		f.r.manager.buffer = &fakeTransformLogBuffer{}
 		f.r.operations.Add(2)
 
-		go f.r.catchup(firstBase)
+		go f.r.catchupBinding(first, first.prepared, first.transform)
 		<-installing
-		f.r.catchup(secondBase)
+		f.r.catchupBinding(second, second.prepared, second.transform)
 		synctest.Wait()
 		require.Len(t, secondReady, 1, "the second base should report Ready")
 		require.Empty(t, firstReady, "another base must not publish Ready while the failure callback is being installed")
@@ -242,7 +238,7 @@ func TestSegmentResourceCatchupWaitsForEachBaseFailureCallback(t *testing.T) {
 		synctest.Wait()
 		f.runNext()
 		synctest.Wait()
-		require.ErrorIs(t, firstBase.catchupErr, merr.ErrServiceInternal)
+		require.ErrorIs(t, first.transform.err, merr.ErrServiceInternal)
 		require.Len(t, firstFailed, 1)
 		require.Empty(t, firstReady)
 	})

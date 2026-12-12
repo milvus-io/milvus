@@ -87,10 +87,11 @@ type segmentBinding struct {
 // A binding retains its subscription through every outstanding query. The
 // prepared read's native delete record is shared only within its own vchannel.
 type bindingTransform struct {
-	done         chan struct{}
-	registration TransformRegistration
-	caughtUp     bool
-	err          error
+	done           chan struct{}
+	registration   TransformRegistration
+	catchupRunning bool
+	caughtUp       bool
+	err            error
 }
 
 type preparedSegmentRead struct {
@@ -725,39 +726,46 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 // were installed. Prewarming can therefore reuse columns prepared far before
 // the target channel's first retained tick without replaying the source stream.
 func (r *segmentResource) startCatchupLocked(b *segmentBinding, read *preparedSegmentRead) {
-	t := &bindingTransform{done: make(chan struct{})}
+	t := &bindingTransform{done: make(chan struct{}), catchupRunning: true}
 	b.transform = t
 	read.base.operationRefs++
 	r.operations.Add(1) // released after Unregister joins native application
-	go func() {
-		defer close(t.done)
-		segment := &transformStartSegment{TransformSegment: read.base.segment, startAfter: read.cursor}
-		reg, err := r.manager.buffer.RegisterSegment(b.view.ctx, b.view.req.Meta.GetVchannel(), segment)
-		if err == nil {
-			err = reg.WaitCatchup(b.view.ctx)
-		}
-		if err == nil {
-			reg.OnFailure(func(err error) {
-				r.manager.mu.Lock()
-				if !b.view.released {
-					t.err = err
+	go r.catchupBinding(b, read, t)
+}
+
+func (r *segmentResource) catchupBinding(b *segmentBinding, read *preparedSegmentRead, t *bindingTransform) {
+	defer close(t.done)
+	segment := &transformStartSegment{TransformSegment: read.base.segment, startAfter: read.cursor}
+	reg, err := r.manager.buffer.RegisterSegment(b.view.ctx, b.view.req.Meta.GetVchannel(), segment)
+	if err == nil {
+		err = reg.WaitCatchup(b.view.ctx)
+	}
+	if err == nil {
+		// OnFailure can replay a terminal error before returning.
+		reg.OnFailure(func(err error) {
+			r.manager.mu.Lock()
+			if !b.view.released && b.view.ctx.Err() == nil {
+				t.err = err
+				if !t.catchupRunning {
 					r.wakeLocked()
 				}
-				r.manager.mu.Unlock()
-			})
-		}
-		r.manager.mu.Lock()
-		t.registration = reg
-		if err != nil {
-			t.err = err
-		}
-		t.caughtUp = t.err == nil
-		if t.caughtUp {
-			r.publishReadyLocked()
-		}
-		r.wakeLocked()
-		r.manager.mu.Unlock()
-	}()
+			}
+			r.manager.mu.Unlock()
+		})
+	}
+	r.manager.mu.Lock()
+	t.registration = reg
+	if err != nil {
+		t.err = err
+	}
+	t.caughtUp = t.err == nil && !b.view.released && b.view.ctx.Err() == nil
+	t.catchupRunning = false
+	if t.caughtUp {
+		// Catch-up can publish an already prepared read without waiting for a worker.
+		r.publishReadyLocked()
+	}
+	r.wakeLocked()
+	r.manager.mu.Unlock()
 }
 
 // closeLocked closes a resource nothing binds or queries any more. It does not
