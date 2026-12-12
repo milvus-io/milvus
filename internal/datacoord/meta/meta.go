@@ -185,6 +185,11 @@ func (m *Meta) CloseManifestCommitExecutor() {
 
 // NewMeta creates meta from provided `kv.TxnKV`
 func NewMeta(ctx context.Context, catalog metastore.DataCoordCatalog, chunkManager storage.ChunkManager, metaStore metacache.MetaStore, broker broker.Broker, loadDomainMetas DomainMetaLoader) (*Meta, error) {
+	return NewMetaWithPrefetch(ctx, catalog, chunkManager, metaStore, broker, loadDomainMetas, nil)
+}
+
+// NewMetaWithPrefetch accepts catalog records read before DataCoord initialization.
+func NewMetaWithPrefetch(ctx context.Context, catalog metastore.DataCoordCatalog, chunkManager storage.ChunkManager, metaStore metacache.MetaStore, broker broker.Broker, loadDomainMetas DomainMetaLoader, prefetched *metacache.RecoveryRead) (*Meta, error) {
 	// RootCoord has loaded the collection view before DataCoord starts, so
 	// its IDs (Dropping included) drive per-collection loading in both
 	// MetaStore.LoadFromCatalog and indexMeta.
@@ -237,6 +242,9 @@ func NewMeta(ctx context.Context, catalog metastore.DataCoordCatalog, chunkManag
 
 	// MetaStore.LoadFromCatalog loads segments + channel checkpoints in parallel with domain meta loading.
 	g.Go(func() error {
+		if prefetched != nil {
+			return metaStore.LoadFromRecovery(ctx, mt.segmentLoadNormalizer(), prefetched)
+		}
 		return metaStore.LoadFromCatalog(ctx, collectionIDs, mt.segmentLoadNormalizer())
 	})
 
