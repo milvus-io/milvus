@@ -198,6 +198,10 @@ func (c *externalCollectionRefreshChecker) advanceFrozenRefresh(jobID int64) err
 		case frozenNone:
 			changed, err = jobs.BeginFrozenRefreshPrepare(jobID)
 		case frozenPreparing:
+			if locked, reason := jobs.LockedFrozenRefreshDecision(jobID); locked == frozenAborting {
+				changed, err = jobs.BeginFrozenRefreshAbort(jobID, reason)
+				break
+			}
 			// Collection metadata reloads asynchronously after restart. Refill
 			// the cache used by normalization before replaying segment writes.
 			if c.mt.GetCollection(job.GetCollectionId()) == nil && c.collectionGetter != nil {
@@ -230,7 +234,14 @@ func (c *externalCollectionRefreshChecker) advanceFrozenRefresh(jobID int64) err
 				}
 			}
 		case frozenWaiting:
-			if !c.refreshedSchemaVisible(job) || c.mt.ValidateNoRawDataRefreshReady == nil {
+			if locked, reason := jobs.LockedFrozenRefreshDecision(jobID); locked == frozenCommitting {
+				changed, err = jobs.BeginFrozenRefreshCommit(jobID)
+				break
+			} else if locked == frozenAborting {
+				changed, err = jobs.BeginFrozenRefreshAbort(jobID, reason)
+				break
+			}
+			if c.mt == nil || c.mt.ValidateNoRawDataRefreshReady == nil {
 				return nil
 			}
 			readyErr := c.mt.ValidateNoRawDataRefreshReady(c.ctx, job.GetCollectionId(), jobID)
@@ -248,6 +259,11 @@ func (c *externalCollectionRefreshChecker) advanceFrozenRefresh(jobID int64) err
 		case frozenCommitting:
 			if err := commitFrozenRefreshSegments(c.ctx, c.mt, job.GetCollectionId(), jobID); err != nil {
 				return err
+			}
+			if c.publishSchema != nil {
+				if err := c.publishSchema(c.ctx, job); err != nil {
+					return err
+				}
 			}
 			c.finishAfterIndexWait(job)
 			return nil

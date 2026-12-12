@@ -6549,12 +6549,14 @@ class TestExternalNoRawData(ExternalTableTestBase):
         assert progress.state == "RefreshFailed", progress
         assert 90 <= progress.progress < 100, progress
         assert re.search(r"index.*build.*failed", progress.reason, re.I), progress.reason
+        assert self.describe_collection(client, coll)[0].get("external_source") == v1["url"]
         client.release_collection(coll)
         client.load_collection(coll)
         self._assert_frozen_generation(client, coll, v1["url"], old)
 
         v3, new = self._write_frozen_generation(minio_env, external_prefix, "v3", 1, 100)
         self.refresh_and_wait(client, coll, external_source=v3["url"], external_spec=spec)
+        assert self.describe_collection(client, coll)[0].get("external_source") == v3["url"]
         self._remove_source_and_cold_reload(client, coll, minio_env, v3, new)
         self._assert_frozen_generation(client, coll, v3["url"], new)
 

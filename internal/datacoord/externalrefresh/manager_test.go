@@ -3092,9 +3092,10 @@ func TestChecker_FrozenRefreshWaitFlow(t *testing.T) {
 		return checker, refreshMeta, mt, &applyCalls, &failCalls
 	}
 
-	t.Run("waits_until_schema_visible_and_freeze_ready", func(t *testing.T) {
+	t.Run("waits_until_freeze_ready_before_publishing_schema", func(t *testing.T) {
 		checker, refreshMeta, mt, applyCalls, failCalls := newEnv("s3://bucket/old/")
 		validateCalls := 0
+		schemaPublishes := 0
 		mt.ValidateNoRawDataRefreshReady = func(context.Context, int64, int64) error {
 			validateCalls++
 			if validateCalls == 1 {
@@ -3102,24 +3103,27 @@ func TestChecker_FrozenRefreshWaitFlow(t *testing.T) {
 			}
 			return nil
 		}
+		checker.publishSchema = func(_ context.Context, _ *datapb.ExternalCollectionRefreshJob) error {
+			schemaPublishes++
+			mt.AddCollection(&meta.CollectionInfo{ID: collID, Schema: proto.Clone(frozenSchema).(*schemapb.CollectionSchema)})
+			return nil
+		}
 
-		// First tick applies segments and holds while schema still has old source.
+		// First tick prepares candidates, enters Waiting, and checks readiness while schema stays on old source.
 		checker.AggregateJobState(refreshMeta.GetJob(jobID))
 		assert.Equal(t, 1, *applyCalls)
-		assert.Zero(t, validateCalls)
+		assert.Equal(t, 1, validateCalls)
+		assert.Zero(t, schemaPublishes)
+		assert.Equal(t, "s3://bucket/old/", mt.GetCollection(collID).Schema.GetExternalSource())
 		assert.Equal(t, indexpb.JobState_JobStateInProgress, refreshMeta.GetJob(jobID).GetState())
 		assert.NotZero(t, refreshMeta.GetJob(jobID).GetIndexWaitStartedTime())
 
-		// Schema catches up; first validation reports pending.
-		mt.AddCollection(&meta.CollectionInfo{ID: collID, Schema: proto.Clone(frozenSchema).(*schemapb.CollectionSchema)})
-		checker.AggregateJobState(refreshMeta.GetJob(jobID))
-		assert.Equal(t, 1, validateCalls)
-		assert.Equal(t, indexpb.JobState_JobStateInProgress, refreshMeta.GetJob(jobID).GetState())
-
-		// Next validation succeeds; job transitions to Finished without re-applying.
+		// Next validation succeeds; Committing publishes v2 schema and finishes without re-applying.
 		checker.AggregateJobState(refreshMeta.GetJob(jobID))
 		assert.Equal(t, 1, *applyCalls)
 		assert.Equal(t, 2, validateCalls)
+		assert.Equal(t, 1, schemaPublishes)
+		assert.Equal(t, frozenSchema.GetExternalSource(), mt.GetCollection(collID).Schema.GetExternalSource())
 		assert.Zero(t, *failCalls)
 		assert.Equal(t, indexpb.JobState_JobStateFinished, refreshMeta.GetJob(jobID).GetState())
 	})
