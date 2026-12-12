@@ -1880,6 +1880,168 @@ class TestMilvusClientExternalTableNullableScenarios(ExternalTableTestBase):
         )[0]
         assert len(null_rows) == nb, f"is-null filter only matched {len(null_rows)}/{nb}"
 
+    @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.parametrize(
+        "include_opt_emb",
+        [
+            pytest.param(True, id="with_nullable_vector_child"),
+            pytest.param(False, id="omit_nullable_vector_child"),
+        ],
+    )
+    def test_milvus_client_external_table_parquet_struct_nullable_fixed_size_list_vector(
+        self, include_opt_emb, minio_env, external_prefix
+    ):
+        """
+        target: test Parquet external table refresh and readback when List<Struct> has a nullable FixedSizeList vector child
+        method: write a Parquet file containing List<Struct<label, emb, opt_emb>> where opt_emb is a nullable
+                FixedSizeList[16] with None entries; map either all struct children or omit opt_emb; refresh,
+                build indexes, load, query, and run element-level vector search on opt_emb when mapped
+        expected: refresh completes cleanly in both schema modes, null and non-null opt_emb entries round-trip
+                  accurately, and COSINE search on items[opt_emb] returns the matching non-null element
+        """
+        minio_client, cfg = minio_env
+        client = self._client()
+        coll = cf.gen_collection_name_by_testcase_name()
+        ext_url, ext_key = external_prefix["url"], external_prefix["key"]
+
+        dim = 16
+        basis = np.eye(dim, dtype=np.float32)
+        vec_0 = basis[0].tolist()
+        vec_1 = basis[1].tolist()
+        vec_2 = basis[2].tolist()
+        vec_3 = basis[3].tolist()
+        vec_4 = basis[4].tolist()
+
+        expected_items = {
+            0: [
+                {"label": "e0", "emb": vec_0, "opt_emb": vec_0},
+                {"label": "e1", "emb": vec_1, "opt_emb": vec_1},
+                {"label": None, "emb": vec_2, "opt_emb": None},
+            ],
+            1: [
+                {"label": "e2", "emb": vec_3, "opt_emb": vec_3},
+                {"label": "e3", "emb": vec_4, "opt_emb": None},
+            ],
+            2: [
+                {"label": "e4", "emb": vec_2, "opt_emb": vec_2},
+            ],
+        }
+        null_opt_keys = {(0, 2), (1, 1)}
+
+        struct_type = pa.struct(
+            [
+                pa.field("label", pa.string(), nullable=True),
+                pa.field("emb", pa.list_(pa.float32(), dim), nullable=False),
+                pa.field("opt_emb", pa.list_(pa.float32(), dim), nullable=True),
+            ]
+        )
+        table = pa.table(
+            {
+                "id": pa.array([0, 1, 2], type=pa.int64()),
+                "main_vec": pa.array([vec_0, vec_1, vec_2], type=pa.list_(pa.float32(), dim)),
+                "items": pa.array(
+                    [expected_items[0], expected_items[1], expected_items[2]],
+                    type=pa.list_(struct_type),
+                ),
+            }
+        )
+        buf = io.BytesIO()
+        pq.write_table(table, buf)
+        upload_parquet(minio_client, cfg["bucket"], f"{ext_key}/data.parquet", buf.getvalue())
+
+        schema = self.create_schema(
+            client,
+            enable_dynamic_field=False,
+            external_source=ext_url,
+            external_spec=build_external_spec(cfg),
+        )[0]
+        self.add_field(schema, "id", DataType.INT64, external_field="id")
+        self.add_field(schema, "main_vec", DataType.FLOAT_VECTOR, dim=dim, external_field="main_vec")
+
+        struct_schema = self.create_struct_field_schema(client)[0]
+        struct_schema.add_field("label", DataType.VARCHAR, max_length=64, nullable=True, external_field="items[label]")
+        struct_schema.add_field("emb", DataType.FLOAT_VECTOR, dim=dim, external_field="items[emb]")
+        if include_opt_emb:
+            struct_schema.add_field(
+                "opt_emb", DataType.FLOAT_VECTOR, dim=dim, nullable=True, external_field="items[opt_emb]"
+            )
+        self.add_field(
+            schema,
+            "items",
+            DataType.ARRAY,
+            element_type=DataType.STRUCT,
+            struct_schema=struct_schema,
+            max_capacity=16,
+            nullable=True,
+            external_field="items",
+        )
+
+        self.create_collection(client, collection_name=coll, schema=schema)
+        self.refresh_and_wait(client, coll)
+
+        index_params = self.prepare_index_params(client)[0]
+        index_params.add_index(
+            field_name="main_vec",
+            index_type="HNSW",
+            metric_type="COSINE",
+            params={"M": 8, "efConstruction": 64},
+        )
+        index_params.add_index(
+            field_name="items[emb]",
+            index_type="HNSW",
+            metric_type="MAX_SIM_COSINE",
+            params={"M": 8, "efConstruction": 64},
+        )
+        if include_opt_emb:
+            index_params.add_index(
+                field_name="items[opt_emb]",
+                index_type="HNSW",
+                metric_type="COSINE",
+                params={"M": 8, "efConstruction": 64},
+            )
+        self.create_index(client, coll, index_params)
+        self.load_collection(client, coll)
+
+        assert self.query_count(client, coll) == len(expected_items)
+        rows = self.query(
+            client,
+            coll,
+            filter="id in [0, 1, 2]",
+            output_fields=["id", "items"],
+        )[0]
+        rows_by_id = {row["id"]: row["items"] for row in rows}
+        assert set(rows_by_id.keys()) == set(expected_items.keys())
+
+        for row_id, exp_list in expected_items.items():
+            got_list = rows_by_id[row_id]
+            assert len(got_list) == len(exp_list), f"row {row_id} struct length mismatch: {got_list}"
+            for idx, (got, exp) in enumerate(zip(got_list, exp_list)):
+                assert got["label"] == exp["label"], f"row {row_id}[{idx}] label mismatch"
+                assert np.allclose(got["emb"], exp["emb"]), f"row {row_id}[{idx}] emb mismatch"
+                if include_opt_emb:
+                    if exp["opt_emb"] is None:
+                        assert got.get("opt_emb") is None, f"row {row_id}[{idx}] expected None opt_emb, got {got}"
+                    else:
+                        assert got.get("opt_emb") is not None, f"row {row_id}[{idx}] unexpected None opt_emb"
+                        assert np.allclose(got["opt_emb"], exp["opt_emb"]), f"row {row_id}[{idx}] opt_emb mismatch"
+
+        if include_opt_emb:
+            search_res = self.search(
+                client,
+                coll,
+                data=[vec_3],
+                anns_field="items[opt_emb]",
+                search_params={"metric_type": "COSINE", "params": {"ef": 32}},
+                output_fields=["id"],
+                limit=4,
+            )[0]
+            hits = search_res[0]
+            assert len(hits) == 4, f"expected 4 non-null opt_emb hits, got {hits}"
+            top_hit = hits[0]
+            assert (top_hit["entity"]["id"], top_hit["offset"]) == (1, 0), f"unexpected top hit: {top_hit}"
+            hit_keys = {(h["entity"]["id"], h["offset"]) for h in hits}
+            assert hit_keys.isdisjoint(null_opt_keys), f"null opt_emb element returned in search: {hits}"
+
 
 class TestMilvusClientExternalTableLargeFile(ExternalTableTestBase):
     """Large single-file scenarios — multi-row-group parquet and large row
