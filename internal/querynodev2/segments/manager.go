@@ -63,7 +63,7 @@ func IncreaseVersion(version int64) SegmentAction {
 			zap.Int64("segmentVersion", segment.Version()),
 			zap.Int64("updateVersion", version),
 		)
-		for oldVersion := segment.Version(); oldVersion < version; {
+		for oldVersion := segment.Version(); oldVersion < version; oldVersion = segment.Version() {
 			if segment.CASVersion(oldVersion, version) {
 				return true
 			}

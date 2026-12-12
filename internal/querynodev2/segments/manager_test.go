@@ -7,6 +7,7 @@ import (
 
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/suite"
+	"go.uber.org/atomic"
 
 	"github.com/milvus-io/milvus-proto/go-api/v2/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v2/schemapb"
@@ -198,22 +199,83 @@ func (s *ManagerSuite) TestCountBy() {
 func (s *ManagerSuite) TestIncreaseVersion() {
 	action := IncreaseVersion(1)
 
-	segment := NewMockSegment(s.T())
-	segment.EXPECT().ID().Return(100)
-	segment.EXPECT().Type().Return(commonpb.SegmentState_Sealed)
-	segment.EXPECT().Version().Return(1)
+	alreadyGTE := &versionCASStubSegment{
+		t:           s.T(),
+		id:          100,
+		segType:     commonpb.SegmentState_Sealed,
+		version:     atomic.NewInt64(1),
+		maxCASCalls: 0,
+	}
+	s.False(action(alreadyGTE), "version already gte version")
+	s.EqualValues(0, alreadyGTE.casCalls.Load())
 
-	s.False(action(segment), "version already gte version")
-	segment.AssertExpectations(s.T())
+	uncontended := &versionCASStubSegment{
+		t:           s.T(),
+		id:          100,
+		segType:     commonpb.SegmentState_Sealed,
+		version:     atomic.NewInt64(0),
+		maxCASCalls: 1,
+	}
+	s.True(action(uncontended), "version lt execute CAS")
+	s.EqualValues(1, uncontended.casCalls.Load())
+	s.EqualValues(1, uncontended.Version())
 
-	segment = NewMockSegment(s.T())
-	segment.EXPECT().ID().Return(100)
-	segment.EXPECT().Type().Return(commonpb.SegmentState_Sealed)
-	segment.EXPECT().Version().Return(0)
-	segment.EXPECT().CASVersion(int64(0), int64(1)).Return(true)
+	// Another updater moves the version past the target between the first
+	// read and the CAS. The action must reload the version and stop instead
+	// of retrying the stale CAS forever.
+	stub := &versionCASStubSegment{
+		t:           s.T(),
+		id:          100,
+		segType:     commonpb.SegmentState_Sealed,
+		version:     atomic.NewInt64(0),
+		hasAdvance:  true,
+		advanceTo:   2,
+		maxCASCalls: 1,
+	}
+	s.False(action(stub), "version advanced concurrently, skip update")
+	s.EqualValues(1, stub.casCalls.Load())
+	s.EqualValues(2, stub.Version())
 
-	s.True(action(segment), "version lt execute CAS")
-	segment.AssertExpectations(s.T())
+	// Another updater moves the version to an intermediate value still below
+	// the target; the action must reload the new version and succeed on retry.
+	retryStub := &versionCASStubSegment{
+		t:           s.T(),
+		id:          100,
+		segType:     commonpb.SegmentState_Sealed,
+		version:     atomic.NewInt64(0),
+		hasAdvance:  true,
+		advanceTo:   1,
+		maxCASCalls: 2,
+	}
+	s.True(IncreaseVersion(2)(retryStub), "version advanced below target, retry and succeed")
+	s.EqualValues(2, retryStub.casCalls.Load())
+	s.EqualValues(2, retryStub.Version())
+}
+
+type versionCASStubSegment struct {
+	Segment
+	t           *testing.T
+	id          int64
+	segType     SegmentType
+	version     *atomic.Int64
+	hasAdvance  bool
+	advanceTo   int64
+	maxCASCalls int32
+	casCalls    atomic.Int32
+}
+
+func (s *versionCASStubSegment) ID() int64         { return s.id }
+func (s *versionCASStubSegment) Type() SegmentType { return s.segType }
+func (s *versionCASStubSegment) Version() int64    { return s.version.Load() }
+func (s *versionCASStubSegment) CASVersion(oldVersion, newVersion int64) bool {
+	calls := s.casCalls.Inc()
+	if calls > s.maxCASCalls {
+		s.t.Fatalf("CASVersion called %d times (limit %d): possible infinite CAS retry loop", calls, s.maxCASCalls)
+	}
+	if s.hasAdvance && calls == 1 {
+		s.version.Store(s.advanceTo)
+	}
+	return s.version.CompareAndSwap(oldVersion, newVersion)
 }
 
 func TestManager(t *testing.T) {
