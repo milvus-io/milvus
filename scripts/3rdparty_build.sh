@@ -80,6 +80,13 @@ if [[ -n "${CONAN_HOST_PROFILE:-}" ]]; then
   CONAN_PROFILE_ARGS=(-pr:h "${CONAN_HOST_PROFILE}")
 fi
 
+# Extra -s/-o/-c args appended to every conan install. The manual try-build
+# workflow uses this to select the requested compiler toolchain, e.g.
+# CONAN_EXTRA="-s compiler=gcc -s compiler.version=16 -s compiler.libcxx=libstdc++11".
+# Command-line -s overrides profile/default settings, so this takes precedence
+# over the hardcoded settings below.
+CONAN_EXTRA="${CONAN_EXTRA:-}"
+
 if [[ ! -d ${BUILD_OUTPUT_DIR} ]]; then
   mkdir ${BUILD_OUTPUT_DIR}
 fi
@@ -99,7 +106,9 @@ fi
 
 # Ensure conan version matches the required version (2.25.1)
 # CI Docker images may have an older version pre-installed
-REQUIRED_CONAN_VERSION="2.25.1"
+# CONAN_REQUIRED_VERSION overrides it; the manual try-build workflow sets it
+# to 2.33.0 so gcc-16/clang-23 settings can be expressed.
+REQUIRED_CONAN_VERSION="${CONAN_REQUIRED_VERSION:-2.25.1}"
 CURRENT_CONAN_VERSION=$("$CONAN" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || echo "0.0.0")
 if [[ "${CURRENT_CONAN_VERSION}" != "${REQUIRED_CONAN_VERSION}" ]]; then
     # When the user explicitly points at a Conan binary, don't silently
@@ -293,7 +302,7 @@ def post_package(conanfile, **kwargs):
         conanfile.output.info("Fixed macOS rpaths for: %s" % ", ".join(fixed))
 HOOK_EOF
 
-    "$CONAN" install ${CPP_SRC_DIR} ${CONAN_ARGS} "${CONAN_PROFILE_ARGS[@]}" || { echo 'conan install failed'; exit 1; }
+    "$CONAN" install ${CPP_SRC_DIR} ${CONAN_ARGS} "${CONAN_PROFILE_ARGS[@]}" ${CONAN_EXTRA} || { echo 'conan install failed'; exit 1; }
     ;;
   Linux*)
     if [ -f /etc/os-release ]; then
@@ -312,11 +321,11 @@ HOOK_EOF
     fi
     if [[ -n "${CONAN_HOST_PROFILE:-}" ]]; then
       # An explicit profile owns compiler/ABI selection (including Clang).
-      "${CONAN_ENV[@]}" "$CONAN" install ${CPP_SRC_DIR} --output-folder conan --build=missing -s build_type=${BUILD_TYPE} -s compiler.cppstd=20 -s:b compiler.cppstd=20 "${CONAN_PROFILE_ARGS[@]}" || { echo 'conan install failed'; exit 1; }
+      "${CONAN_ENV[@]}" "$CONAN" install ${CPP_SRC_DIR} --output-folder conan --build=missing -s build_type=${BUILD_TYPE} -s compiler.cppstd=20 -s:b compiler.cppstd=20 "${CONAN_PROFILE_ARGS[@]}" ${CONAN_EXTRA} || { echo 'conan install failed'; exit 1; }
     elif [[ `gcc -v 2>&1 | sed -n 's/.*\(--with-default-libstdcxx-abi\)=\(\w*\).*/\2/p'` == "gcc4" ]]; then
-      "${CONAN_ENV[@]}" "$CONAN" install ${CPP_SRC_DIR} --output-folder conan --build=missing -s build_type=${BUILD_TYPE} -s compiler.version=${GCC_VERSION} -s compiler.cppstd=20 -s:b compiler.cppstd=20 "${CONAN_PROFILE_ARGS[@]}" || { echo 'conan install failed'; exit 1; }
+      "${CONAN_ENV[@]}" "$CONAN" install ${CPP_SRC_DIR} --output-folder conan --build=missing -s build_type=${BUILD_TYPE} -s compiler.version=${GCC_VERSION} -s compiler.cppstd=20 -s:b compiler.cppstd=20 "${CONAN_PROFILE_ARGS[@]}" ${CONAN_EXTRA} || { echo 'conan install failed'; exit 1; }
     else
-      "${CONAN_ENV[@]}" "$CONAN" install ${CPP_SRC_DIR} --output-folder conan --build=missing -s build_type=${BUILD_TYPE} -s compiler.version=${GCC_VERSION} -s compiler.libcxx=libstdc++11 -s compiler.cppstd=20 -s:b compiler.cppstd=20 "${CONAN_PROFILE_ARGS[@]}" || { echo 'conan install failed'; exit 1; }
+      "${CONAN_ENV[@]}" "$CONAN" install ${CPP_SRC_DIR} --output-folder conan --build=missing -s build_type=${BUILD_TYPE} -s compiler.version=${GCC_VERSION} -s compiler.libcxx=libstdc++11 -s compiler.cppstd=20 -s:b compiler.cppstd=20 "${CONAN_PROFILE_ARGS[@]}" ${CONAN_EXTRA} || { echo 'conan install failed'; exit 1; }
     fi
     ;;
   *)
