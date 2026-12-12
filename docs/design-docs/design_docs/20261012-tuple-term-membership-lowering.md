@@ -3,7 +3,7 @@
 - **Issue**: [#52832](https://github.com/milvus-io/milvus/issues/52832)
 - **Status**: Draft
 - **Date**: 2026-10-12
-- **Supersedes, for v1 only**: [20260901-tuple-term-membership-expression.md](./20260901-tuple-term-membership-expression.md),
+- **Supersedes, for v1 only**: `20260901-tuple-term-membership-expression.md`,
   which designed a dedicated `TupleTermExpr` plan node and segcore execution
   operator. That design is not wrong -- it is scoped as the natural follow-up
   once a workload exists that needs it (see Non-goals / Future work below) --
