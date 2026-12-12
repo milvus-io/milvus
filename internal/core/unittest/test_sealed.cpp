@@ -100,6 +100,7 @@
 #include "segcore/SegmentGrowing.h"
 #include "segcore/SegmentGrowingImpl.h"
 #include "segcore/SegmentLoadInfo.h"
+#include "segcore/SegmentResourceEstimator.h"
 #include "segcore/SegmentSealed.h"
 #include "segcore/Types.h"
 #include "segcore/Utils.h"
@@ -5253,6 +5254,76 @@ TEST(SealedSegmentLoad, LoadPublishesDefaultFilledStateAfterCompact) {
         sealed->TestGetSegmentLoadInfo()->IsFieldFilledWithDefault(new_field));
 }
 
+TEST(SealedSegmentLoad, PreparedRawGroupMatchesEstimate) {
+    auto& config = SegcoreConfig::default_config();
+    const auto prefer = config.get_prefer_field_data_when_index_has_raw_data();
+    auto restore = folly::makeGuard(
+        [&] { config.set_prefer_field_data_when_index_has_raw_data(prefer); });
+    auto [schema, vec] = MakeLazyVectorSchema(128);
+    const auto pk = schema->get_primary_field_id().value();
+    auto segment =
+        CreateSealedSegment(schema, nullptr, kSegmentID, config, true);
+    auto* sealed = static_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    proto::segcore::SegmentLoadInfo target;
+    target.set_segmentid(kSegmentID);
+    target.set_storageversion(1);
+    target.set_num_of_rows(1024);
+    for (const auto field : {vec, pk}) {
+        auto* index = target.add_index_infos();
+        index->set_fieldid(field.get());
+        index->set_indexid(field.get());
+        index->add_index_file_paths("/unused/index");
+        auto* param = index->add_index_params();
+        param->set_key("index_type");
+        param->set_value(field == vec ? "IVF_FLAT" : "STL_SORT");
+        if (field == vec) {
+            param = index->add_index_params();
+            param->set_key("metric_type");
+            param->set_value("L2");
+        }
+        auto* group = target.add_binlog_paths();
+        group->set_fieldid(field.get());
+        auto* log = group->add_binlogs();
+        log->set_log_path("/unused/raw");
+        log->set_entries_num(1024);
+        log->set_memory_size(field == vec ? 1LL << 30 : 8192);
+    }
+    sealed->SetLoadInfo(target);
+    config.set_prefer_field_data_when_index_has_raw_data(false);
+    auto skipped = sealed->PrepareLoadPlan(nullptr);
+    ASSERT_TRUE(skipped->load_info.FieldIndexHasRawData(vec));
+    ASSERT_TRUE(skipped->load_info.FieldIndexHasRawData(pk));
+    ASSERT_EQ(skipped->diff.binlogs_to_load.size(), 1);
+    EXPECT_EQ(skipped->diff.binlogs_to_load.front().first,
+              std::vector<FieldId>{pk});
+    config.set_prefer_field_data_when_index_has_raw_data(true);
+    auto retained = sealed->PrepareLoadPlan(nullptr);
+    ASSERT_EQ(retained->diff.binlogs_to_load.size(), 2);
+    proto::cgo::BatchLoadResourceRequest request;
+    request.add_segments()->set_storage_version(1);
+    auto estimate = [&](const auto& plan) {
+        return EstimateLoadDiffResources(
+                   request, plan.load_info, plan.diff, plan.fields)
+            .resources;
+    };
+    const auto without_raw = estimate(*skipped);
+    const auto with_raw = estimate(*retained);
+    EXPECT_GT(with_raw.max_memory_bytes + with_raw.max_disk_bytes,
+              without_raw.max_memory_bytes + without_raw.max_disk_bytes);
+
+    // A grouped projection containing the sorted PK must still be read.
+    config.set_prefer_field_data_when_index_has_raw_data(false);
+    target.set_storageversion(2);
+    target.mutable_binlog_paths()->RemoveLast();
+    auto* group = target.mutable_binlog_paths(0);
+    group->add_child_fields(vec.get());
+    group->add_child_fields(pk.get());
+    sealed->SetLoadInfo(target);
+    auto mixed = sealed->PrepareLoadPlan(nullptr);
+    ASSERT_EQ(mixed->diff.binlogs_to_load.size(), 1);
+    EXPECT_EQ(mixed->diff.binlogs_to_load.front().first.size(), 2);
+}
+
 TEST(SealedSegmentLoad, StagedIndexCapabilitySkipsUnavailableRawBinlog) {
     LazyIndexSlotConfigGuard enabled(true);
     auto& config = SegcoreConfig::default_config();
@@ -5314,9 +5385,11 @@ TEST(SealedSegmentLoad, StagedIndexCapabilitySkipsUnavailableRawBinlog) {
     auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
     ASSERT_NE(sealed, nullptr);
     sealed->SetLoadInfo(target);
-    milvus::tracer::TraceContext trace_ctx{};
     OpContext context;
-    ASSERT_NO_THROW(sealed->Load(trace_ctx, &context));
+    auto plan = sealed->PrepareLoadPlan(&context);
+    config.set_prefer_field_data_when_index_has_raw_data(true);
+    ASSERT_TRUE(sealed->ExecuteLoadPlan(&context, *plan));
+    config.set_prefer_field_data_when_index_has_raw_data(false);
     EXPECT_TRUE(sealed->HasIndex(scalar));
     EXPECT_FALSE(sealed->HasFieldData(scalar));
 

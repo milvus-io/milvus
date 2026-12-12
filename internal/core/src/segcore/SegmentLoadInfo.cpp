@@ -51,9 +51,20 @@ LoadDiffInputState::Capture(const PublishedSegmentState* snapshot) {
         const auto& ready = snapshot->field_data_ready_bitset;
         for (const auto field : snapshot->fields->get_field_ids()) {
             const auto pos = field.get() - START_USER_FIELDID;
-            if (pos >= 0 && static_cast<size_t>(pos) < ready.size() &&
-                ready[pos]) {
+            auto ready_in = [pos](const auto& bits) {
+                return pos >= 0 && static_cast<size_t>(pos) < bits.size() &&
+                       bits[pos];
+            };
+            if (ready_in(ready)) {
                 input.raw_ready_fields.insert(field);
+            }
+            const auto raw = snapshot->index_has_raw_data.find(field);
+            const bool has_raw =
+                raw != snapshot->index_has_raw_data.end() && raw->second;
+            if (ready_in(snapshot->index_ready_bitset)) {
+                input.ready_index_raw_data.emplace(field, has_raw);
+            } else if (has_raw && ready_in(snapshot->binlog_index_bitset)) {
+                input.interim_raw_fields.insert(field);
             }
         }
     }

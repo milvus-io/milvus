@@ -163,6 +163,8 @@ struct PreparedLoadPlan {
 
 Preparation holds the update lock briefly to capture state, including raw-field readiness and retained interim index IDs from the same generation. It does not hold that lock, a query read lease, or a cache-cell pin while reading the manifest or waiting for Go admission.
 
+For V1/V2 binlogs, Prepare removes a projection only when every requested field can skip its raw column and the captured preference permits it. It uses target index metadata for new or replaced indexes and the captured readiness of retained indexes. A pending drop or an interim index tied to a column being replaced cannot justify a skip. The estimator and loader consume the same remaining projections.
+
 Execution checks state identity under the segment update lock. If the state has changed, the plan becomes invalid and returns a retriable error. It must not recompute a larger diff under the old reservation. The caller must release the old plan, prepare a new one, and repeat admission. Successfully published resources belong to the segment and are not destroyed by ReleasePlan.
 
 Cancellation uses the existing CFuture/OpContext mechanism. The native operation must finish before releasing the plan, segment pin, or load reservation. Update locks are independent across segments.

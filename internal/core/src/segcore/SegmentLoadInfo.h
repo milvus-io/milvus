@@ -80,6 +80,9 @@ struct ManifestFieldMetadata {
 struct LoadDiffInputState {
     SealedFieldLayoutPtr fields;
     std::unordered_set<FieldId> raw_ready_fields;
+    // Presence means a persisted index is ready, even without raw values.
+    std::unordered_map<FieldId, bool> ready_index_raw_data;
+    std::unordered_set<FieldId> interim_raw_fields;
     std::unordered_set<FieldId> interim_index_fields;
     std::unordered_set<FieldId> stored_fields;
     std::vector<IndexKey> text_indexes;
