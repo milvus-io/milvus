@@ -252,6 +252,165 @@ class TestBulkInsert(TestcaseBaseBulkInsert):
         )
         assert_text_lob_bulk_rows(reloaded_rows, rows)
 
+    @pytest.mark.tags(CaseLabel.L2)
+    @pytest.mark.parametrize(
+        "file_type",
+        [BulkFileType.JSON, BulkFileType.PARQUET],
+        ids=["json", "parquet"],
+    )
+    def test_struct_array_text_match_bulk_import_json_parquet(self, file_type):
+        """
+        target: verify StructArray VarChar (enable_analyzer + enable_match) bulk import from JSON and Parquet
+        method: upload deterministic JSON/Parquet rows (exact phrase, cross-element split, slop=1, fuzzy,
+                element NULL, empty array, row NULL) to MinIO, bulk import, build indexes, load, validate
+                MATCH_ANY / PHRASE_MATCH / TEXT_MATCH_FUZZY / ELEMENT_FILTER, and verify release+reload
+        expected: import succeeds and exact PK sets survive load and release/load
+        """
+        from pymilvus import MilvusClient
+
+        dim = 8
+        c_name = cf.gen_unique_str("bulk_insert_struct_txt")
+
+        def _vec(seed):
+            return [float((seed + i) % 7 + 1) * 0.1 for i in range(dim)]
+
+        schema = MilvusClient.create_schema(auto_id=False, enable_dynamic_field=False)
+        schema.add_field("pk", DataType.INT64, is_primary=True)
+        schema.add_field("embedding", DataType.FLOAT_VECTOR, dim=dim)
+        struct_schema = MilvusClient.create_struct_field_schema()
+        struct_schema.add_field(
+            "body",
+            DataType.VARCHAR,
+            max_length=256,
+            nullable=True,
+            enable_analyzer=True,
+            enable_match=True,
+            analyzer_params={"type": "standard"},
+        )
+        struct_schema.add_field("lang", DataType.VARCHAR, max_length=16, nullable=False)
+        struct_schema.add_field("vec", DataType.FLOAT_VECTOR, dim=dim)
+        schema.add_field(
+            "reviews",
+            datatype=DataType.ARRAY,
+            element_type=DataType.STRUCT,
+            struct_schema=struct_schema,
+            max_capacity=8,
+            nullable=True,
+        )
+        self.collection_wrap.init_collection(c_name, schema=schema)
+
+        rows = [
+            {
+                "pk": 1,
+                "embedding": _vec(1),
+                "reviews": [
+                    {"body": "visiting new york harbor", "lang": "en", "vec": _vec(11)},
+                    {"body": "sunny paris cafe", "lang": "fr", "vec": _vec(12)},
+                ],
+            },
+            {
+                "pk": 2,
+                "embedding": _vec(2),
+                "reviews": [
+                    {"body": "brand new release", "lang": "en", "vec": _vec(21)},
+                    {"body": "old york tower", "lang": "en", "vec": _vec(22)},
+                ],
+            },
+            {
+                "pk": 3,
+                "embedding": _vec(3),
+                "reviews": [
+                    {"body": None, "lang": "en", "vec": _vec(31)},
+                    {"body": "new big york skyline", "lang": "en", "vec": _vec(32)},
+                ],
+            },
+            {
+                "pk": 4,
+                "embedding": _vec(4),
+                "reviews": [
+                    {"body": "milvus tantivy vector engine", "lang": "en", "vec": _vec(41)},
+                ],
+            },
+            {"pk": 5, "embedding": _vec(5), "reviews": []},
+            {"pk": 6, "embedding": _vec(6), "reviews": None},
+        ]
+
+        ext = "json" if file_type == BulkFileType.JSON else "parquet"
+        rel_file = f"{c_name}.{ext}"
+        local_file = Path(base_dir) / rel_file
+        if file_type == BulkFileType.JSON:
+            local_file.write_text(json.dumps({"rows": rows}), encoding="utf-8")
+        else:
+            import pyarrow as pa
+            import pyarrow.parquet as pq
+
+            struct_type = pa.struct(
+                [
+                    pa.field("body", pa.string(), nullable=True),
+                    pa.field("lang", pa.string(), nullable=False),
+                    pa.field("vec", pa.list_(pa.float32()), nullable=False),
+                ]
+            )
+            table = pa.table(
+                {
+                    "pk": pa.array([r["pk"] for r in rows], type=pa.int64()),
+                    "embedding": pa.array([r["embedding"] for r in rows], type=pa.list_(pa.float32())),
+                    "reviews": pa.array([r["reviews"] for r in rows], type=pa.list_(struct_type)),
+                }
+            )
+            pq.write_table(table, local_file)
+
+        copy_files_to_minio(
+            host=self.minio_endpoint,
+            r_source=base_dir,
+            files=[rel_file],
+            bucket_name=self.bucket_name,
+            force=True,
+        )
+
+        task_id, _ = self.utility_wrap.do_bulk_insert(collection_name=c_name, files=[rel_file])
+        success, states = self.utility_wrap.wait_for_bulk_insert_tasks_completed(task_ids=[task_id], timeout=300)
+        log.info(f"struct array text match bulk insert ({ext}) task {task_id} state:{success} states:{states}")
+        assert success
+
+        assert self.collection_wrap.num_entities == len(rows)
+        self.collection_wrap.create_index(
+            field_name="embedding",
+            index_params={"index_type": "HNSW", "metric_type": "COSINE", "params": {"M": 8, "efConstruction": 64}},
+            index_name="idx_embedding",
+        )
+        self.collection_wrap.create_index(
+            field_name="reviews[vec]",
+            index_params={"index_type": "HNSW", "metric_type": "COSINE", "params": {"M": 8, "efConstruction": 64}},
+            index_name="idx_reviews_vec",
+        )
+        for index_name in ["idx_embedding", "idx_reviews_vec"]:
+            _, idx_ok = self.utility_wrap.wait_for_index_building_complete(c_name, index_name=index_name, timeout=300)
+            assert idx_ok
+
+        self.collection_wrap.load()
+        self.utility_wrap.wait_for_loading_complete(c_name, timeout=300)
+
+        def _assert_queries():
+            expected_cases = [
+                ('MATCH_ANY(reviews, TEXT_MATCH($[body], "york"))', [1, 2, 3]),
+                ('MATCH_ANY(reviews, PHRASE_MATCH($[body], "new york"))', [1]),
+                ('MATCH_ANY(reviews, PHRASE_MATCH($[body], "new york", 1))', [1, 3]),
+                ('MATCH_ANY(reviews, TEXT_MATCH_FUZZY($[body], "mlivus", max_edit_distance=1))', [4]),
+                ("MATCH_ANY(reviews, $[body] IS NULL)", [3]),
+                ('ELEMENT_FILTER(reviews, PHRASE_MATCH($[body], "new york", 1) && $[lang] == "en")', [1, 3]),
+            ]
+            for expr, exp_pks in expected_cases:
+                res, _ = self.collection_wrap.query(expr=expr, output_fields=["pk"], consistency_level="Strong")
+                got_pks = sorted({r["pk"] for r in res})
+                assert got_pks == exp_pks, f"expr={expr} ({ext}): got={got_pks}, expected={exp_pks}"
+
+        _assert_queries()
+        self.collection_wrap.release()
+        self.collection_wrap.load()
+        self.utility_wrap.wait_for_loading_complete(c_name, timeout=300)
+        _assert_queries()
+
     @pytest.mark.tags(CaseLabel.L3)
     @pytest.mark.parametrize("is_row_based", [True])
     @pytest.mark.parametrize("auto_id", [True, False])
