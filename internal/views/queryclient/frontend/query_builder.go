@@ -37,6 +37,7 @@ type QueryPlan struct {
 	schema                 *schemaInfo
 	plan                   *planpb.PlanNode
 	queryParams            *queryParams
+	maxOutputSize          int64
 	translatedOutputFields []string
 	userOutputFields       []string
 	userDynamicFields      []string
@@ -686,7 +687,13 @@ func (t *QueryPlan) bind(ctx context.Context, req *model.QueryRequest, colInfo *
 	if schema.IsPartitionKeyCollection() && len(t.request.GetPartitionNames()) != 0 {
 		return merr.WrapErrParameterInvalidMsg("not support manually specifying the partition names if partition key mode is used")
 	}
-	if req.Options.MustUsePartitionKey && !schema.IsPartitionKeyCollection() {
+	mustUsePartitionKey := req.Options.MustUsePartitionKey
+	// Retained lookups and DML reads produce inputs for another operation.
+	if !t.retained && !req.RequireComplete && t.QueryLabel != metrics.UpsertQueryLabel {
+		mustUsePartitionKey = mustUsePartitionKey || runtime.MustUsePartitionKey
+		t.maxOutputSize = runtime.MaxOutputSize
+	}
+	if mustUsePartitionKey && !schema.IsPartitionKeyCollection() {
 		return merr.WrapErrParameterInvalidMsg("must use partition key in the query request " +
 			"because the mustUsePartitionKey config is true")
 	}

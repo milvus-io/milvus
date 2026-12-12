@@ -2147,6 +2147,54 @@ func TestSearchPlan_FunctionChainRerankMeta(t *testing.T) {
 		assert.True(t, proto.Equal(l1Chain, plan.GetQuerynodeFunctionChains()[1]))
 	})
 
+	t.Run("aggregation only returns buckets", func(t *testing.T) {
+		placeholder, err := proto.Marshal(&commonpb.PlaceholderGroup{Placeholders: []*commonpb.PlaceholderValue{{
+			Tag: "$0", Type: commonpb.PlaceholderType_FloatVector, Values: [][]byte{make([]byte, 128*4)},
+		}}})
+		require.NoError(t, err)
+		ordered := newRequest()
+		ordered.SearchParams = append(ordered.SearchParams, &commonpb.KeyValuePair{Key: OrderByFieldsKey, Value: "ts:asc"})
+		for name, req := range map[string]*milvuspb.SearchRequest{
+			"function_score": newFunctionScoreRequest(), "l2": newFunctionChainRequest(), "order_by": ordered,
+		} {
+			t.Run(name, func(t *testing.T) {
+				req.Nq, req.DslType = 1, commonpb.DslType_BoolExprV1
+				req.SearchInput = &milvuspb.SearchRequest_PlaceholderGroup{PlaceholderGroup: placeholder}
+				req.OutputFields = []string{"ts"}
+				req.SearchAggregation = &commonpb.SearchAggregationSpec{
+					Fields: []string{"pk"}, Size: 1, TopHits: &commonpb.TopHitsSpec{Size: 1},
+				}
+				p, err := CompileSearch(ctx, req, nil, SearchConfig{
+					Meta: &model.CollectionMeta{CollectionID: 1, Schema: schemaInfo}, Metadata: explainMetadata{}, Runtime: testSearchRuntime(), Timestamp: 10,
+				})
+				require.NoError(t, err)
+				require.NotNil(t, p.aggCtx)
+				require.True(t, p.rerankMeta != nil || len(p.orderByFields) > 0)
+				plan := &planpb.PlanNode{}
+				require.NoError(t, proto.Unmarshal(p.SerializedExprPlan, plan))
+				require.ElementsMatch(t, []int64{100, 101}, plan.OutputFieldIds)
+				order := mockey.Mock(newOrderByOperator).Build()
+				defer order.UnPatch()
+				data := &schemapb.SearchResultData{
+					NumQueries: 1, TopK: p.Topk, Topks: []int64{1}, Ids: testSearchResultIDs(7), Scores: []float32{-0.5},
+					GroupByFieldValues: []*schemapb.FieldData{makeTestInt64Field(100, "pk", []int64{7})},
+					FieldsData:         []*schemapb.FieldData{makeTestInt64Field(100, "pk", []int64{7}), makeTestInt64Field(101, "ts", []int64{42})},
+				}
+				out, err := runFixtureGraph(ctx, p, []*internalpb.SearchResults{{MetricType: metric.L2, ResultData: data}}, nil, nil)
+				require.NoError(t, err)
+				require.Equal(t, []int64{1}, out.Results.AggTopks)
+				require.Len(t, out.Results.AggBuckets, 1)
+				require.Len(t, out.Results.AggBuckets[0].Hits, 1)
+				hit := out.Results.AggBuckets[0].Hits[0]
+				require.EqualValues(t, 7, hit.GetIntPk())
+				require.Len(t, hit.Fields, 1)
+				require.EqualValues(t, 42, hit.Fields[0].GetIntVal())
+				require.Empty(t, out.Results.FieldsData)
+				require.Zero(t, order.Times())
+			})
+		}
+	})
+
 	t.Run("ordinary search rejects l1 with search aggregation", func(t *testing.T) {
 		request, _ := newL1FunctionChainRequest(mapOp("$score", "expr", columnArg("$score")))
 		task := newTask(request)
@@ -4027,6 +4075,63 @@ func TestParseElementScope(t *testing.T) {
 	assert.Equal(t, 0, cfg.TopK)
 	assert.NotContains(t, sanitized, elementScopeKey)
 	assert.Contains(t, sanitized, "nprobe")
+}
+
+func TestSearchWinningIDs(t *testing.T) {
+	paramtable.Init()
+	for _, tc := range []struct {
+		name                 string
+		hits, lookup, result *schemapb.IDs
+		pk                   *schemapb.FieldData
+		orderBy              bool
+		wantValues           []int64
+	}{
+		{
+			name: "int64", hits: testSearchResultIDs(3, 1, 3, 2), lookup: testSearchResultIDs(3, 1, 2),
+			pk:     makeTestInt64Field(100, "pk", []int64{1, 2, 3}),
+			result: testSearchResultIDs(3, 1, 3, 2), wantValues: []int64{30, 10, 30, 20},
+		},
+		{
+			name: "varchar_order_by", hits: testSearchResultStringIDs("c", "a", "c", "b"), lookup: testSearchResultStringIDs("c", "a", "b"),
+			pk: multiGroupByTestStringField(100, []string{"a", "b", "c"}), orderBy: true,
+			result: testSearchResultStringIDs("a", "c", "b", "c"), wantValues: []int64{10, 30, 20, 30},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			schema := testSchema()
+			schema.Fields[0].DataType = tc.pk.Type
+			p := streamTestPlan(2)
+			p.Nq, p.schema = 2, mustNewSchemaInfo(schema)
+			p.queryInfos = []*planpb.QueryInfo{{GroupByFieldId: -1, RoundDecimal: -1}}
+			p.translatedOutputFields, p.userOutputFields = []string{"val"}, []string{"val"}
+			p.needRequery = !tc.orderBy
+			if tc.orderBy {
+				p.orderByFields = []OrderByField{{FieldName: "val", OutputFieldName: "val", Ascending: true}}
+			}
+			rows := []*internalpb.SearchResults{{
+				Status: merr.Success(), NumQueries: 2, TopK: 2, MetricType: metric.IP,
+				ResultData: &schemapb.SearchResultData{
+					NumQueries: 2, TopK: 2, Topks: []int64{2, 2}, Ids: tc.hits, Scores: []float32{4, 3, 2, 1},
+				},
+			}}
+			var lookups []*schemapb.IDs
+			out, err := RunSearch(t.Context(), p, func(context.Context, *internalpb.SearchRequest) (dag.Artifact[*SearchScan[int]], error) {
+				return dag.Artifact[*SearchScan[int]]{Value: &SearchScan[int]{Rows: rows}}, nil
+			}, func(_ context.Context, _ int, ids *schemapb.IDs, fields []string) (dag.Artifact[[]*schemapb.FieldData], error) {
+				lookups = append(lookups, proto.CloneOf(ids))
+				assert.Equal(t, []string{"val"}, fields)
+				return dag.Artifact[[]*schemapb.FieldData]{Value: []*schemapb.FieldData{tc.pk, makeTestInt64Field(101, "val", []int64{10, 20, 30})}}, nil
+			})
+			require.NoError(t, err)
+			require.Len(t, lookups, 1)
+			assert.True(t, proto.Equal(tc.lookup, lookups[0]), "lookup %v, want %v", lookups[0], tc.lookup)
+			got := out.Result.Results
+			require.Equal(t, []int64{2, 2}, got.Topks)
+			require.True(t, proto.Equal(tc.result, got.Ids), "hits %v, want %v", got.Ids, tc.result)
+			require.Len(t, got.FieldsData, 1)
+			require.Equal(t, tc.wantValues, got.FieldsData[0].GetScalars().GetLongData().Data)
+		})
+	}
 }
 
 func TestSearchPlan_SearchRequeryPolicy(t *testing.T) {

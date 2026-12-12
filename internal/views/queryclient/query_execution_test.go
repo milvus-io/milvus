@@ -102,11 +102,20 @@ func reduceSampleCount(t *testing.T, c *viewQueryClientImpl, label string) uint6
 	return m.GetHistogram().GetSampleCount()
 }
 
+func executeSampleCount(t *testing.T, c *viewQueryClientImpl, label string) uint64 {
+	t.Helper()
+	m := &dto.Metric{}
+	h := metrics.ProxyQueryExecuteLatency.WithLabelValues(strconv.FormatInt(c.cfg.NodeID, 10), label, "query")
+	require.NoError(t, h.(prometheus.Metric).Write(m))
+	return m.GetHistogram().GetSampleCount()
+}
+
 func TestStandaloneQueryAttempts(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		t.Run(map[bool]string{false: "batch", true: "stream"}[stream], func(t *testing.T) {
 			c, m, clock, _, _ := queryFixture(t, stream)
 			before := reduceSampleCount(t, c, metrics.QueryLabel)
+			executions := executeSampleCount(t, c, metrics.QueryLabel)
 			request := &QueryRequest{Req: &milvuspb.QueryRequest{DbName: "library", CollectionName: "books", OutputFields: []string{"pk"}, QueryParams: []*commonpb.KeyValuePair{{Key: "limit", Value: "1"}, {Key: "offset", Value: "1"}, {Key: "iterator", Value: "true"}}}, IDs: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2}}}}, ValidateReadSchema: func(s *schemautil.SchemaInfo) error { require.Same(t, m.meta.Schema, s); return nil }}
 			orig := proto.CloneOf(request.Req)
 			res, err := c.Query(t.Context(), request)
@@ -133,6 +142,7 @@ func TestStandaloneQueryAttempts(t *testing.T) {
 			_, err = c.Query(t.Context(), request)
 			require.ErrorIs(t, err, merr.ErrCollectionSchemaMismatch)
 			require.Equal(t, before+1, reduceSampleCount(t, c, metrics.QueryLabel))
+			require.Equal(t, executions+1, executeSampleCount(t, c, metrics.QueryLabel))
 		})
 	}
 }
@@ -145,10 +155,16 @@ func TestStandaloneQueryRetained(t *testing.T) {
 	p := planparserv2.CreateRequeryPlan(m.meta.Schema.PkField, &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2}}}})
 	before := proto.CloneOf(p)
 	q.Options.QueryLabel = metrics.ReQueryLabel
+	cfg := c.cfg.RuntimeConfig()
+	cfg.MustUsePartitionKey = true
+	cfg.MaxOutputSize = 1
+	c.cfg.RuntimeConfig = func() RuntimeConfig { return cfg }
 	samples := reduceSampleCount(t, c, metrics.ReQueryLabel)
+	executions := executeSampleCount(t, c, metrics.ReQueryLabel)
 	retained, err := c.queryRetained(t.Context(), q, m.meta, out.Meta.Plans, p, clock.ts, []int64{77})
 	require.NoError(t, err)
 	require.Equal(t, samples+1, reduceSampleCount(t, c, metrics.ReQueryLabel))
+	require.Equal(t, executions+1, executeSampleCount(t, c, metrics.ReQueryLabel))
 	require.True(t, proto.Equal(before, p))
 	require.Equal(t, out.Meta.ChannelSnapshots, retained.Meta.ChannelSnapshots)
 	_, err = c.queryRetained(t.Context(), q, m.meta, nil, p, clock.ts, nil)
@@ -170,12 +186,123 @@ func TestStandaloneQueryReadUsage(t *testing.T) {
 	query.Options.ExtraReadFields = []string{"missing"}
 	_, err = c.Query(t.Context(), query)
 	require.ErrorIs(t, err, merr.ErrServiceInternal)
+
+	cfg := c.cfg.RuntimeConfig()
+	cfg.MustUsePartitionKey = true
+	cfg.MaxOutputSize = 1
+	c.cfg.RuntimeConfig = func() RuntimeConfig { return cfg }
+	query.Options.ExtraReadFields = nil
+	query.Options.QueryLabel = metrics.UpsertQueryLabel
+	query.ValidateReadSchema = func(*schemautil.SchemaInfo) error { return nil }
+	_, err = c.Query(t.Context(), query)
+	require.NoError(t, err)
+}
+
+func TestStandaloneQueryPartitionKeyPolicy(t *testing.T) {
+	c, _, _, _, service := queryFixture(t, false)
+	cfg := c.cfg.RuntimeConfig()
+	c.cfg.RuntimeConfig = func() RuntimeConfig { return cfg }
+	query := &QueryRequest{Req: &milvuspb.QueryRequest{CollectionName: "books", Expr: "pk > 0", OutputFields: []string{"pk"}}}
+	original := proto.CloneOf(query.Req)
+	for _, tc := range []struct{ runtime, explicit bool }{{true, false}, {false, false}, {false, true}, {true, true}} {
+		cfg.MustUsePartitionKey = tc.runtime
+		query.Options.MustUsePartitionKey = tc.explicit
+		before := service.queryCallCount
+		_, err := c.Query(t.Context(), query)
+		if tc.runtime || tc.explicit {
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.ErrorContains(t, err, "mustUsePartitionKey")
+			require.Equal(t, before, service.queryCallCount)
+		} else {
+			require.NoError(t, err)
+			require.Equal(t, before+1, service.queryCallCount)
+		}
+		require.Equal(t, tc.explicit, query.Options.MustUsePartitionKey)
+		require.True(t, proto.Equal(original, query.Req))
+	}
+}
+
+func TestStandaloneQueryOutputLimit(t *testing.T) {
+	for _, path := range []struct {
+		name          string
+		stream, meter bool
+	}{
+		{"batch", false, false},
+		{"stream", true, false},
+		{"metered_batch", true, true},
+	} {
+		t.Run(path.name, func(t *testing.T) {
+			c, m, _, _, service := queryFixture(t, path.stream)
+			m.meta.VChannels = m.meta.VChannels[:1]
+			// Both transports return the same two rows. Metering forces batch even with streaming enabled.
+			service.queryOnView = nil
+			cfg := c.cfg.RuntimeConfig()
+			c.cfg.RuntimeConfig = func() RuntimeConfig { return cfg }
+			for _, tc := range []struct {
+				name           string
+				maxBytes       int64
+				page, computed bool
+				reject         bool
+			}{
+				{"exact", 16, false, false, false},
+				{"over", 15, false, false, true},
+				{"zero", 0, false, false, false},
+				{"negative", -1, false, false, false},
+				{"page_exact", 8, true, false, false},
+				{"page_over", 7, true, false, true},
+				{"computed_exact", 16, true, true, false},
+				{"computed_over", 15, true, true, true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					cfg.MaxOutputSize = tc.maxBytes
+					rows := newTestQueryChunk([]int64{1, 2})
+					rows.FieldsData[0].GetScalars().GetLongData().Data = []int64{1, 2}
+					rows.CostAggregation = &internalpb.CostAggregation{QueryReadUsage: &internalpb.QueryReadUsage{DataBytes: 16}}
+					if tc.computed {
+						col := shardTestField(0, 10, 20)
+						col.FieldName = "matches"
+						rows.ComputedResults = []*schemapb.FieldData{col}
+					}
+					service.queryResults[m.meta.VChannels[0]] = rows
+					req := &milvuspb.QueryRequest{CollectionName: "books", Expr: "pk > 0", OutputFields: []string{"pk"}}
+					want := []int64{1, 2}
+					if tc.page {
+						req.QueryParams = []*commonpb.KeyValuePair{{Key: "offset", Value: "1"}, {Key: "limit", Value: "1"}}
+						want = []int64{2}
+					}
+					query := &QueryRequest{Req: req, Options: RequestOptions{CollectReadUsage: path.meter}}
+					if path.meter {
+						// An embedded caller can validate the schema without performing an upsert.
+						query.ValidateReadSchema = func(*schemautil.SchemaInfo) error { return nil }
+					}
+					before := service.queryCallCount
+					executions := executeSampleCount(t, c, metrics.QueryLabel)
+					out, err := c.Query(t.Context(), query)
+					require.Equal(t, !path.stream || path.meter, service.queryCallCount > before)
+					if tc.reject {
+						require.ErrorIs(t, err, merr.ErrParameterInvalid)
+						require.ErrorContains(t, err, "maxOutputSize Limit "+strconv.FormatInt(tc.maxBytes, 10))
+						require.Equal(t, executions, executeSampleCount(t, c, metrics.QueryLabel))
+						require.Nil(t, out)
+						return
+					}
+					require.NoError(t, err)
+					require.Equal(t, want, out.Results.FieldsData[0].GetScalars().GetLongData().Data)
+					if tc.computed {
+						require.Len(t, out.Results.FieldsData, 2)
+						require.Equal(t, []int64{20}, out.Results.FieldsData[1].GetScalars().GetLongData().Data)
+					}
+				})
+			}
+		})
+	}
 }
 
 func TestStandaloneQueryRejectsIncompleteDelete(t *testing.T) {
 	c, m, _, _, s := queryFixture(t, true)
 	cfg := c.cfg.RuntimeConfig()
-	cfg.MustUsePartitionKey = true // Search policy must not constrain internal DML reads.
+	cfg.MustUsePartitionKey = true // Public read policy must not constrain internal DML reads.
+	cfg.MaxOutputSize = 1          // A complete delete must collect every matching PK.
 	c.cfg.RuntimeConfig = func() RuntimeConfig { return cfg }
 	m.meta.VChannels = m.meta.VChannels[:1]
 	var incomplete bool
@@ -491,9 +618,27 @@ func TestStandaloneDeleteBarriersAcrossRebind(t *testing.T) {
 }
 
 func TestPercentileReadUsageIncludesRescan(t *testing.T) {
-	for _, meter := range []bool{false, true} {
-		t.Run(map[bool]string{true: "metered", false: "stream_enabled"}[meter], func(t *testing.T) {
-			c, m, clock, _, service := queryFixture(t, true)
+	for _, tc := range []struct {
+		name         string
+		meter, retry bool
+	}{
+		{"stream_enabled", false, true},
+		{"metered", true, false},
+		{"metered_retry", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, m, clock, plans, service := queryFixture(t, true)
+			cfg := c.cfg.RuntimeConfig()
+			cfg.MaxOutputSize = 8 // The final median fits even though its partial summaries are larger.
+			c.cfg.RuntimeConfig = func() RuntimeConfig { return cfg }
+			getPlan := plans.getQueryPlan
+			plans.getQueryPlan = func(ctx context.Context, id qviews.ShardID, in *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+				resp, err := getPlan(ctx, id, in)
+				if tc.retry && m.invalidate == 0 {
+					resp.Plan.Mvcc.GrowingTimetick = 500
+				}
+				return resp, err
+			}
 			schema, err := schemautil.NewSchemaInfo(&schemapb.CollectionSchema{Name: "books", Version: 9, Fields: []*schemapb.FieldSchema{
 				{FieldID: 100, Name: "pk", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
 				{FieldID: 101, Name: "val", DataType: schemapb.DataType_Int64},
@@ -510,8 +655,11 @@ func TestPercentileReadUsageIncludesRescan(t *testing.T) {
 				// One bucket for [1, 4, 10] leaves the median unresolved.
 				words := []int64{3, 1, 1, 10, 3}
 				usage := &internalpb.QueryReadUsage{DataBytes: 48, ValidityBits: map[int64]uint64{101: 3}}
+				if tc.retry && len(passes) == 1 {
+					usage.DataBytes = 1234 // Completed summary from the failed attempt.
+				}
 				if rescan {
-					if !meter && len(passes) == 2 {
+					if tc.retry && len(passes) == 2 {
 						return nil, merr.ErrQueryViewNotReady
 					}
 					// One value equal to each endpoint and 4 inside the interval.
@@ -523,26 +671,36 @@ func TestPercentileReadUsageIncludesRescan(t *testing.T) {
 					ScannedRemoteBytes: 7, ScannedTotalBytes: 13, CostAggregation: &internalpb.CostAggregation{QueryReadUsage: usage, TotalRelatedDataSize: 17},
 				}}, nil
 			}
+			executions := executeSampleCount(t, c, metrics.QueryLabel)
 			resp, err := c.Query(t.Context(), &QueryRequest{Req: &milvuspb.QueryRequest{
 				CollectionName: "books", Expr: "pk > 0", OutputFields: []string{"percentile_cont(val, 0.5)"},
 				QueryParams: []*commonpb.KeyValuePair{{Key: frontend.GroupByFieldsKey, Value: "pk"}},
-			}, Options: RequestOptions{CollectReadUsage: meter}})
+			}, Options: RequestOptions{CollectReadUsage: tc.meter}})
 			require.NoError(t, err)
+			require.Equal(t, executions+1, executeSampleCount(t, c, metrics.QueryLabel))
 			require.Equal(t, []float64{4}, resp.Results.GetFieldsData()[0].GetScalars().GetDoubleData().GetData())
 			require.EqualValues(t, 14, resp.Meta.StorageCost.ScannedRemoteBytes)
 			require.EqualValues(t, 26, resp.Meta.StorageCost.ScannedTotalBytes)
 			require.EqualValues(t, 34, resp.Meta.RelatedDataSize)
 			require.Len(t, resp.Meta.Plans, 2)
-			if meter {
-				require.Equal(t, []bool{false, true}, passes)
-				require.Equal(t, []bool{true, true}, metering)
-				require.EqualValues(t, 80, resp.Meta.ReadUsage.GetDataBytes())
-				require.EqualValues(t, 8, resp.Meta.ReadUsage.GetValidityBits()[101])
-				require.EqualValues(t, 89, resp.Meta.UsageBytes)
-			} else {
+			require.Equal(t, map[string]uint64{m.meta.VChannels[0]: 100, m.meta.VChannels[1]: 120}, resp.Meta.ChannelSnapshots)
+			if tc.retry {
 				require.Equal(t, []bool{false, true, false, true}, passes)
 				require.Equal(t, 1, m.invalidate)
 				require.Equal(t, 2, clock.calls)
+			} else {
+				require.Equal(t, []bool{false, true}, passes)
+			}
+			for _, collected := range metering {
+				require.Equal(t, tc.meter, collected)
+			}
+			if tc.meter {
+				require.EqualValues(t, 80, resp.Meta.ReadUsage.GetDataBytes())
+				require.EqualValues(t, 8, resp.Meta.ReadUsage.GetValidityBits()[101])
+				require.EqualValues(t, 81, resp.Meta.Usage.Queried)
+				require.EqualValues(t, 8, resp.Meta.Usage.Returned)
+				require.EqualValues(t, 89, resp.Meta.UsageBytes)
+			} else {
 				require.Nil(t, resp.Meta.ReadUsage)
 			}
 		})

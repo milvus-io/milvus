@@ -23,15 +23,19 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/proxy/reqregistry"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
+	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/ratelimitutil"
@@ -46,6 +50,173 @@ type queryUsageReporter struct {
 func (r *queryUsageReporter) Report(report any) int {
 	r.reports = append(r.reports, report)
 	return r.value
+}
+
+func TestLegacySearchPassReports(t *testing.T) {
+	node, client := newDQLRetryProxy(t, "hot")
+	previous := extension.RequestUsageReporter()
+	defer extension.SetRequestUsageReporter(previous)
+	extension.SetRequestUsageReporter(nil)
+	t.Run("single passes and internal lookups", func(t *testing.T) {
+		legacy := &queryUsageReporter{value: 9}
+		defer mockey.Mock(hookutil.GetExtension).Return(legacy).Build().UnPatch()
+		req := retrySearchRequest(t)
+		req.SearchInput = &milvuspb.SearchRequest_Ids{Ids: retryIDs(1)}
+		req.OutputFields = []string{"vector"}
+		out, err := node.Search(node.ctx, req)
+		require.NoError(t, err)
+		require.NoError(t, merr.Error(out.GetStatus()))
+		require.EqualValues(t, 2, client.server.queries.Load())
+		require.Equal(t, 9, GetCostValue(out.Status))
+		require.Len(t, legacy.reports, 1)
+		require.Equal(t, hookutil.OpTypeSearch, legacy.reports[0].(map[string]any)[hookutil.OpTypeKey])
+		query, err := node.Query(node.ctx, retryQueryRequest())
+		require.NoError(t, err)
+		require.NoError(t, merr.Error(query.GetStatus()))
+		require.Equal(t, 9, GetCostValue(query.Status))
+		require.Len(t, legacy.reports, 2)
+		require.Equal(t, hookutil.OpTypeQuery, legacy.reports[1].(map[string]any)[hookutil.OpTypeKey])
+		hybrid, err := node.HybridSearch(node.ctx, retryHybridRequest(t))
+		require.NoError(t, err)
+		require.NoError(t, merr.Error(hybrid.GetStatus()))
+		require.Equal(t, 9, GetCostValue(hybrid.Status))
+		require.Len(t, legacy.reports, 3)
+		require.Equal(t, hookutil.OpTypeHybridSearch, legacy.reports[2].(map[string]any)[hookutil.OpTypeKey])
+	})
+	for _, setting := range []*paramtable.ParamItem{&Params.AutoIndexConfig.EnableResultLimitCheck, &Params.QueryNodeCfg.StorageUsageTrackingEnabled} {
+		old := setting.GetValue()
+		require.NoError(t, Params.Save(setting.Key, "true"))
+		t.Cleanup(func() { require.NoError(t, Params.Save(setting.Key, old)) })
+	}
+	for _, tc := range []struct {
+		name                                       string
+		recall, fail, cancel, metered, nonpositive bool
+	}{
+		{name: "fallback"},
+		{name: "fallback_and_gt", recall: true},
+		{name: "nonpositive_fallback_value", recall: true, nonpositive: true},
+		{name: "failed_gt", recall: true, fail: true},
+		{name: "late_cancel", recall: true, cancel: true},
+		{name: "usage_reporter", recall: true, metered: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node.requests = newTestRequests()
+			legacy, usage := &queryUsageReporter{}, &queryUsageReporter{value: 7}
+			if tc.metered {
+				extension.SetRequestUsageReporter(usage)
+				defer extension.SetRequestUsageReporter(nil)
+			}
+			defer mockey.Mock(hookutil.GetExtension).Return(legacy).Build().UnPatch()
+			defer mockey.Mock((*queryUsageReporter).Report).To(func(r *queryUsageReporter, report any) int {
+				require.Empty(t, node.listRunningRequests(reqregistry.Filter{}))
+				r.reports = append(r.reports, report)
+				if r == legacy {
+					if tc.nonpositive && len(r.reports) == 2 {
+						return -1
+					}
+					return 11 * len(r.reports)
+				}
+				return r.value
+			}).Build().UnPatch()
+			if tc.cancel {
+				var finish func(context.Context, *reqregistry.Entry, *commonpb.Status) *commonpb.Status
+				defer mockey.Mock(finishRequest).Origin(&finish).To(func(ctx context.Context, entry *reqregistry.Entry, status *commonpb.Status) *commonpb.Status {
+					canceled, _ := node.cancelRequests(ctx, []string{testReqID(1)}, "", "root", "late cancel")
+					require.Len(t, canceled, 1)
+					return finish(ctx, entry, status)
+				}).Build().UnPatch()
+			}
+
+			req := retrySearchRequest(t)
+			for _, param := range req.SearchParams {
+				if param.Key == "topk" {
+					param.Value = "2"
+				}
+			}
+			op, user := hookutil.OpTypeSearch, GetCurUserFromContextOrDefault(node.ctx)
+			counter := metrics.ProxyReportValue.WithLabelValues(paramtable.GetStringNodeID(), op, req.DbName, user)
+			before := testutil.ToFloat64(counter)
+			var expected []any
+			calls := 0
+			defer mockey.Mock(mockey.GetMethod(client.Legacy(), "Search")).To(func(_ context.Context, in *queryclient.LegacySearchRequest) (*queryclient.LegacySearchResult, error) {
+				calls++
+				require.Equal(t, calls == 1, in.Req.GetIsTopkReduce())
+				require.Equal(t, calls == 4, in.Req.GetIsRecallEvaluation())
+				if calls == 2 {
+					return nil, merr.ErrQueryViewNotReady // retry the fallback
+				}
+				pass := int64(len(expected) + 1)
+				ids := []int64{1, 2}
+				switch pass {
+				case 1:
+					ids = ids[:1]
+				case 3:
+					if tc.fail {
+						return nil, merr.ErrParameterInvalid
+					}
+					ids[1] = 123456
+				}
+				r := retrySearchChunk(2, ids)
+				r.IsTopkReduce, r.IsRecallEvaluation = pass == 1, pass == 2 && tc.recall
+				r.ResultData.AllSearchCount = 10 * pass
+				r.CostAggregation = &internalpb.CostAggregation{TotalRelatedDataSize: 100 * pass}
+				r.ScannedRemoteBytes, r.ScannedTotalBytes = pass, 4*pass
+				r.SearchReadUsage = &internalpb.QueryReadUsage{DataBytes: uint64(10 * pass)}
+				// The legacy hook sizes each completed pass before adding recalls.
+				out := &milvuspb.SearchResults{CollectionName: req.CollectionName, Status: merr.Success(), Results: proto.CloneOf(r.ResultData)}
+				out.Results.PrimaryFieldName = "id"
+				out.Results.TopK = int64(len(ids))
+				SetStorageCost(out.Status, segcore.StorageCost{ScannedRemoteBytes: pass, ScannedTotalBytes: 4 * pass})
+				expected = append(expected, map[string]any{
+					hookutil.OpTypeKey: op, hookutil.DatabaseKey: req.DbName, hookutil.UsernameKey: user,
+					hookutil.RelatedCntKey: 10 * pass, hookutil.RelatedDataSizeKey: 100 * pass, hookutil.ResultDataSizeKey: proto.Size(out),
+				})
+				return &queryclient.LegacySearchResult{Results: []*internalpb.SearchResults{r}}, nil
+			}).Build().UnPatch()
+
+			out, err := node.Search(node.ctx, req)
+			require.NoError(t, err)
+			if tc.recall {
+				require.Equal(t, 4, calls)
+			} else {
+				require.Equal(t, 3, calls)
+			}
+			if tc.fail || tc.cancel {
+				if tc.cancel {
+					require.ErrorIs(t, merr.Error(out.GetStatus()), merr.ErrRequestCanceled)
+				} else {
+					require.ErrorIs(t, merr.Error(out.GetStatus()), merr.ErrParameterInvalid)
+				}
+				require.Empty(t, legacy.reports)
+				require.Empty(t, usage.reports)
+				require.Equal(t, before, testutil.ToFloat64(counter))
+				return
+			}
+			require.NoError(t, merr.Error(out.GetStatus()))
+			require.Equal(t, "8", out.Status.ExtraInfo["scanned_total_bytes"])
+			if tc.metered {
+				require.Empty(t, legacy.reports)
+				require.Len(t, usage.reports, 1)
+				require.EqualValues(t, 60+24+4, usage.reports[0].(map[string]any)[hookutil.BytesKey])
+				require.Equal(t, 7, GetCostValue(out.Status))
+				require.Equal(t, before+7, testutil.ToFloat64(counter))
+				return
+			}
+			require.Empty(t, usage.reports)
+			require.Equal(t, expected, legacy.reports)
+			if tc.nonpositive {
+				require.Zero(t, GetCostValue(out.Status))
+				require.Equal(t, before+44, testutil.ToFloat64(counter))
+				return
+			}
+			require.Equal(t, 22, GetCostValue(out.Status))
+			if tc.recall {
+				require.Equal(t, before+66, testutil.ToFloat64(counter))
+			} else {
+				require.Equal(t, before+33, testutil.ToFloat64(counter))
+			}
+		})
+	}
 }
 
 func TestQueryReportsOneUsageValue(t *testing.T) {

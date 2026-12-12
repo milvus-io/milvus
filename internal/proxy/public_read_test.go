@@ -34,6 +34,8 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/scheduler"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frontend"
+	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
@@ -103,6 +105,7 @@ func TestDirectAdmissionTracksOnlyLocalSaturation(t *testing.T) {
 
 func TestPublicReadMetrics(t *testing.T) {
 	node, client := newDQLRetryProxy(t, "hot")
+	vectors := metrics.ProxySearchVectors.WithLabelValues(paramtable.GetStringNodeID(), "db", "collection", extension.QueryResourceGroupFromContext(node.ctx))
 	for _, tc := range []struct {
 		name, label string
 		nq          []int64
@@ -122,6 +125,7 @@ func TestPublicReadMetrics(t *testing.T) {
 			received := metrics.ProxyReceivedNQ.WithLabelValues(id, tc.label, "db", "collection")
 			wait := metrics.ProxyWaitForSearchResultLatency.WithLabelValues(id, tc.label)
 			before, samples := testutil.ToFloat64(received), proxyHistogramSampleCount(t, wait)
+			wantVectors := testutil.ToFloat64(vectors)
 			var status *commonpb.Status
 			require.NotPanics(t, func() {
 				switch tc.label {
@@ -144,6 +148,9 @@ func TestPublicReadMetrics(t *testing.T) {
 					out, err := node.HybridSearch(node.ctx, req)
 					require.NoError(t, err)
 					require.True(t, proto.Equal(original, req))
+					if tc.want > 0 {
+						require.EqualValues(t, 1, out.GetResults().GetNumQueries())
+					}
 					status = out.GetStatus()
 				case metrics.QueryLabel:
 					out, err := node.Query(node.ctx, retryQueryRequest())
@@ -156,11 +163,24 @@ func TestPublicReadMetrics(t *testing.T) {
 			} else {
 				require.NoError(t, merr.Error(status))
 				samples++
+				if tc.label != metrics.QueryLabel {
+					wantVectors += tc.want
+				}
 			}
+			require.Equal(t, wantVectors, testutil.ToFloat64(vectors))
 			require.Equal(t, before+tc.want, testutil.ToFloat64(received))
 			require.Equal(t, samples, proxyHistogramSampleCount(t, wait))
 		})
 	}
+	t.Run("advanced Search counts each query once", func(t *testing.T) {
+		req := retryHybridRequest(t)
+		req.Requests = append(req.Requests, retrySearchRequest(t))
+		before := testutil.ToFloat64(vectors)
+		out, err := node.Search(node.ctx, frontend.ConvertHybridSearchToSearch(req))
+		require.NoError(t, err)
+		require.NoError(t, merr.Error(out.GetStatus()))
+		require.Equal(t, before+1, testutil.ToFloat64(vectors))
+	})
 	t.Run("search by PK does not report a public query", func(t *testing.T) {
 		wait := metrics.ProxyWaitForSearchResultLatency.WithLabelValues(paramtable.GetStringNodeID(), metrics.QueryLabel)
 		samples, reads := proxyHistogramSampleCount(t, wait), client.server.queries.Load()
@@ -182,24 +202,32 @@ func TestExplainSearchUsesLivePartitionKeyPolicy(t *testing.T) {
 	for _, value := range []string{"true", "false", "true"} {
 		require.NoError(t, Params.Save(key, value))
 		plans := client.server.plans.Load()
+		searches, queries := client.server.searches.Load(), client.server.queries.Load()
 		plan, explainErr := node.ExplainSearch(node.ctx, req)
 		require.Equal(t, plans, client.server.plans.Load())
 		result, err := node.Search(node.ctx, req)
+		require.NoError(t, err)
+		query, err := node.Query(node.ctx, retryQueryRequest())
 		require.NoError(t, err)
 		if value == "true" {
 			require.Nil(t, plan)
 			require.ErrorIs(t, explainErr, merr.ErrParameterInvalid)
 			require.ErrorContains(t, explainErr, "mustUsePartitionKey")
 			require.ErrorIs(t, merr.Error(result.GetStatus()), merr.ErrParameterInvalid)
+			require.ErrorIs(t, merr.Error(query.GetStatus()), merr.ErrParameterInvalid)
+			require.ErrorContains(t, merr.Error(query.GetStatus()), "mustUsePartitionKey")
 		} else {
 			require.NoError(t, explainErr)
 			require.NotNil(t, plan)
 			require.NoError(t, merr.Error(result.GetStatus()))
-			plans++
+			require.NoError(t, merr.Error(query.GetStatus()))
+			plans += 2
+			searches++
+			queries++
 		}
 		require.Equal(t, plans, client.server.plans.Load())
-		require.Equal(t, plans, client.server.searches.Load())
-		require.Zero(t, client.server.queries.Load())
+		require.Equal(t, searches, client.server.searches.Load())
+		require.Equal(t, queries, client.server.queries.Load())
 	}
 }
 

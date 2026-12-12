@@ -82,7 +82,10 @@ func RunSearch[S any](ctx context.Context, p *SearchPlan, scan func(context.Cont
 	ranked := result
 	var fields dag.Ref[[]*schemapb.FieldData]
 	var names []string
-	needFields := p.needRequery || len(p.orderByFields) > 0
+	// Aggregation produces buckets without flat hits to rerank, refill or sort.
+	rerank := p.aggCtx == nil && p.rerankMeta != nil
+	orderBy := p.aggCtx == nil && len(p.orderByFields) > 0
+	needFields := p.needRequery || orderBy
 	if needFields {
 		var err error
 		names, err = p.requeryOutputFields()
@@ -98,7 +101,7 @@ func RunSearch[S any](ctx context.Context, p *SearchPlan, scan func(context.Cont
 			return refill(ctx, s.Snapshot, ids, names)
 		})
 	}
-	rerankFields := p.IsAdvanced && p.rerankMeta != nil && len(p.rerankMeta.GetInputFieldIDs()) > 0
+	rerankFields := p.IsAdvanced && rerank && len(p.rerankMeta.GetInputFieldIDs()) > 0
 	if rerankFields {
 		ids := dag.Port[*schemapb.IDs]("CandidateIDs")
 		fields = dag.Port[[]*schemapb.FieldData]("RetainedCandidateFields")
@@ -135,7 +138,7 @@ func RunSearch[S any](ctx context.Context, p *SearchPlan, scan func(context.Cont
 			}
 			return op.run(ctx, c.Results, c.Scores)
 		}
-		if p.rerankMeta != nil {
+		if rerank {
 			op, err := newRerankOperator(p)
 			if err != nil {
 				return nil, err
@@ -145,7 +148,7 @@ func RunSearch[S any](ctx context.Context, p *SearchPlan, scan func(context.Cont
 		// Identity rank borrows the result. Mutating stages clone their input.
 		return c.Results[0], nil
 	}))
-	if needFields || p.rerankMeta != nil {
+	if needFields || rerank {
 		filled := dag.Port[*milvuspb.SearchResults]("Organize")
 		if p.IsAdvanced && !needFields {
 			nodes = append(nodes, dag.Join(filled, result, candidates, func(ctx context.Context, r *milvuspb.SearchResults, c *Candidates) (dag.Artifact[*milvuspb.SearchResults], error) {
@@ -162,7 +165,7 @@ func RunSearch[S any](ctx context.Context, p *SearchPlan, scan func(context.Cont
 				if needFields {
 					ids := dag.Port[*schemapb.IDs]("WinningIDs")
 					nodes = append(nodes, mapSearch(ids, result, func(_ context.Context, r *milvuspb.SearchResults) (*schemapb.IDs, error) {
-						return r.GetResults().GetIds(), nil
+						return mergeIDs([]*milvuspb.SearchResults{r})
 					}), retained(fields, ids))
 				} else {
 					nodes = append(nodes, mapSearch(fields, reduced, func(_ context.Context, c *Candidates) ([]*schemapb.FieldData, error) {
@@ -187,7 +190,7 @@ func RunSearch[S any](ctx context.Context, p *SearchPlan, scan func(context.Cont
 		}
 		result = filled
 	}
-	if len(p.orderByFields) > 0 {
+	if orderBy {
 		sorted := dag.Port[*milvuspb.SearchResults]("OrderBy")
 		nodes = append(nodes, mapSearch(sorted, result, func(ctx context.Context, r *milvuspb.SearchResults) (*milvuspb.SearchResults, error) {
 			op, err := newOrderByOperator(p)
@@ -259,7 +262,7 @@ func RunSearch[S any](ctx context.Context, p *SearchPlan, scan func(context.Cont
 		for i, r := range c.Results {
 			trace.result(fmt.Sprintf("%s[%d]", name, i), r, false)
 		}
-		if p.rerankMeta != nil {
+		if rerank {
 			r, _ := dag.Get(outcome, ranked)
 			trace.result("rerank", r, true)
 		}

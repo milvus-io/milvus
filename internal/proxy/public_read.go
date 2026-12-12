@@ -106,8 +106,11 @@ func runPublicRead[T readResult](ctx context.Context, node *Proxy, op readOperat
 	reporter := extension.RequestUsageReporter()
 	username, _ := GetCurUserFromContext(ctx)
 	options := queryclient.RequestOptions{QueryLabel: op.label, Username: username, CollectReadUsage: reporter != nil}
+	var reports legacyReadReports
 	if op.label == metrics.QueryLabel {
 		options.MustUsePartitionKey = Params.ProxyCfg.MustUsePartitionKey.GetAsBool()
+	} else if reporter == nil {
+		options.OnSearchPass = reports.collectSearch
 	}
 	started := time.Now()
 	result, meta, err := run(ctx, client, options)
@@ -132,10 +135,10 @@ func runPublicRead[T readResult](ctx context.Context, node *Proxy, op readOperat
 	if reporter != nil {
 		reportReadUsage(ctx, status, reporter, op.op, op.info.DBName, meta.Usage)
 	} else {
-		user := GetCurUserFromContextOrDefault(ctx)
-		v := hookutil.GetExtension().Report(map[string]any{hookutil.OpTypeKey: op.op, hookutil.DatabaseKey: op.info.DBName, hookutil.UsernameKey: user, hookutil.ResultDataSizeKey: proto.Size(result), hookutil.RelatedDataSizeKey: meta.RelatedDataSize, hookutil.RelatedCntKey: meta.AllCount})
-		SetReportValue(status, v)
-		metrics.ProxyReportValue.WithLabelValues(paramtable.GetStringNodeID(), op.op, op.info.DBName, user).Add(float64(v))
+		if op.label == metrics.QueryLabel {
+			reports = append(reports, legacyReadPass{resultSize: proto.Size(result), relatedDataSize: meta.RelatedDataSize, allCount: meta.AllCount})
+		}
+		reports.report(ctx, status, op.op, op.info.DBName)
 	}
 	return result, status
 }
@@ -145,7 +148,11 @@ func (node *Proxy) observeRead(ctx context.Context, op readOperation, meta query
 	rg := extension.QueryResourceGroupFromContext(ctx)
 	metrics.ProxySQLatency.WithLabelValues(id, op.label, db, collection, rg).Observe(float64(elapsed.Milliseconds()))
 	if op.label != metrics.QueryLabel {
-		metrics.ProxySearchVectors.WithLabelValues(id, db, collection, rg).Add(float64(meta.NumQueries))
+		vectors := float64(meta.NumQueries)
+		if hybrid, ok := op.request.(*milvuspb.HybridSearchRequest); ok {
+			vectors *= float64(len(hybrid.GetRequests()))
+		}
+		metrics.ProxySearchVectors.WithLabelValues(id, db, collection, rg).Add(vectors)
 	}
 	if meta.FallbackSearchCount > 0 {
 		metrics.ProxyRetrySearchCount.WithLabelValues(id, op.label, db, collection).Add(float64(meta.FallbackSearchCount))
