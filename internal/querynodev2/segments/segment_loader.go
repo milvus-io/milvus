@@ -27,7 +27,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"maps"
 	"math"
 	"strconv"
 	"strings"
@@ -105,11 +104,6 @@ type Loader interface {
 
 	// GetLocalDiskUsage returns the cached size of the local storage directory.
 	GetLocalDiskUsage() (int64, error)
-
-	// ReopenSegments update segment data according to new load info.
-	ReopenSegments(ctx context.Context,
-		loadInfos []*querypb.SegmentLoadInfo,
-	) error
 }
 
 type requestResourceResult struct {
@@ -1963,9 +1957,7 @@ func estimateLoadingResourceUsageOfSegment(schema *schemapb.CollectionSchema, lo
 // index's IndexParams in place. These params (e.g. DISKANN num_load_thread) are
 // derived from local QueryNode resources/config and are never persisted in the
 // index metadata, so they must be re-injected on every load path before the load
-// info reaches segcore. Both full-load (Load) and Reopen call this; skipping it
-// on Reopen was the root cause of issue #51249 (segcore asserts
-// "param num_load_thread is empty" while loading a DISKANN index).
+// info reaches segcore, including QueryView read-state preparation (#51249).
 func prepareIndexLoadParams(indexInfos []*querypb.FieldIndexInfo) error {
 	for _, indexInfo := range indexInfos {
 		if indexInfo == nil {
@@ -1992,60 +1984,6 @@ func prepareIndexLoadParams(indexInfos []*querypb.FieldIndexInfo) error {
 		indexInfo.IndexParams = funcutil.Map2KeyValuePair(indexParams)
 	}
 	return nil
-}
-
-func (loader *segmentLoader) ReopenSegments(ctx context.Context,
-	loadInfos []*querypb.SegmentLoadInfo,
-) error {
-	// Filter out LOADING segments only
-	// use None to avoid loaded check
-	infos := loader.prepare(ctx, commonpb.SegmentState_SegmentStateNone, loadInfos...)
-	defer loader.unregister(infos...)
-
-	for _, info := range infos {
-		segment := loader.manager.Segment.GetSealed(info.GetSegmentID())
-		if segment == nil {
-			mlog.Warn(context.TODO(), "failed to reopen segment, segment not loaded", mlog.Int64("segmentID", info.GetSegmentID()))
-			continue
-		}
-		local, ok := segment.(*LocalSegment)
-		if !ok {
-			return merr.WrapErrServiceInternalMsg("cannot reopen segment %d of type %T", info.GetSegmentID(), segment)
-		}
-		if err := loader.reopen(ctx, local, info); err != nil {
-			mlog.Warn(context.TODO(), "failed to reopen segment", mlog.Int64("segmentID", info.GetSegmentID()), mlog.Err(err))
-			return err
-		}
-	}
-
-	return nil
-}
-
-// deltaSourceUnchanged reports whether incoming references the same delete
-// sources as the published load info. Reopen publishes load info only after a
-// successful replay, so an unchanged source (e.g. index-only reopen) has
-// already been applied. Child manifests are not kept in the runtime load info,
-// so their presence always forces a replay.
-func deltaSourceUnchanged(current, incoming *querypb.SegmentLoadInfo) bool {
-	if len(incoming.GetChildManifestPaths()) != 0 || current.GetManifestPath() != incoming.GetManifestPath() {
-		return false
-	}
-	// Files are immutable; ordering and repeated references do not change their contents.
-	type identity struct {
-		fieldID int64
-		logID   int64
-		path    string
-	}
-	sources := func(info *querypb.SegmentLoadInfo) map[identity]struct{} {
-		result := make(map[identity]struct{})
-		for _, field := range info.GetDeltalogs() {
-			for _, log := range field.GetBinlogs() {
-				result[identity{field.GetFieldID(), log.GetLogID(), log.GetLogPath()}] = struct{}{}
-			}
-		}
-		return result
-	}
-	return maps.Equal(sources(current), sources(incoming))
 }
 
 func getBinlogDataMemorySize(fieldBinlog *datapb.FieldBinlog) int64 {
@@ -2155,53 +2093,6 @@ func estimatePlanGPUResources(ctx context.Context, schema *schemapb.CollectionSc
 		sizes = append(sizes, usage.MaxMemoryBytes)
 	}
 	return sizes, nil
-}
-
-// reopen keeps the segment pinned while metadata is prepared,
-// admitted and executed. Stale plans return to the existing request retry path.
-func (loader *segmentLoader) reopen(ctx context.Context, local *LocalSegment, info *querypb.SegmentLoadInfo) error {
-	if !local.ptrLock.PinIfNotReleased() {
-		return merr.WrapErrSegmentNotLoaded(local.ID())
-	}
-	defer local.ptrLock.Unpin()
-
-	schema, schemaVersion := local.collection.SchemaAndSegcoreVersion()
-	info = withoutJSONFlatIndexes(info, schema)
-	configureUseTakeForOutput(info, schema)
-	// Capture node-local index parameters (including DISKANN num_load_thread)
-	// before preparing the plan. See #51249.
-	if err := prepareIndexLoadParams(info.GetIndexInfos()); err != nil {
-		return err
-	}
-	plan, err := segcore.PrepareSegmentLoadPlan(ctx, local.csegment, schema, schemaVersion, info, false)
-	if err != nil {
-		return err
-	}
-	defer plan.Close()
-	gpu, err := estimatePlanGPUResources(ctx, schema, info, plan.HasIndexLoads)
-	if err != nil {
-		return err
-	}
-	loading := plan.EstimateLoadingResource(schema, info)
-	usage := &ResourceUsage{MemorySize: loading.MemoryBytes, DiskSize: loading.DiskBytes, MmapFieldCount: loading.MmapFieldCount, FieldGpuMemorySize: gpu}
-	usage.SharedOverhead = plan.SharedOverhead
-	reservation, err := loader.admitEstimatedLoad(ctx, usage, usage.MemorySize, info)
-	if err != nil {
-		return err
-	}
-	defer loader.releaseAdmission(reservation)
-	if err := plan.Execute(ctx); err != nil {
-		return err
-	}
-	// Segcore has already switched views. Keep reporting the old load info
-	// until delete replay succeeds so a later reopen retries the replay.
-	if typeutil.IsExternalCollection(schema) && typeutil.NewStorageColumnResolver(schema).IsMilvusTable() && !deltaSourceUnchanged(local.LoadInfo(), info) {
-		if err := loader.loadDeltalogs(ctx, local, info); err != nil {
-			return merr.Wrap(err, "replay deltalogs after reopen")
-		}
-	}
-	local.publishReopen(ctx, info)
-	return nil
 }
 
 // admitNativePlan excludes companion resources already reserved by the QV owner.

@@ -121,7 +121,8 @@ estimate, and executes that same plan through the existing LoadPool path. The
 physical loader retains the admission until parallel work has joined; failure
 cleanup destroys the unpublished segment before releasing the admission.
 
-`PrepareReadState` still pins a private successor and applies the target
+The QueryView physical loader applies snapshot delta logs before calling the
+segment loader. `PrepareReadState` pins a private successor and applies the target
 collection's exact load fields and hints. It prepares, admits and executes a
 plan against that successor, then validates the resulting fields. On failure,
 it releases the private read state before the admission. This PR preserves the
@@ -203,8 +204,6 @@ Missing field sizes or encrypted-slice information retain conservative estimates
 | Manager registration and distribution visibility | Go |
 
 Workers and delegators may run on different nodes. Their bloom/BM25Stats costs must not all be folded into the worker's native resource estimate.
-
-External collection reopen currently publishes the native view first, replays deletes in Go, and updates Go load info after replay succeeds. This phase preserves that behavior and does not provide an atomic commit across Go and C++. A failure after native publication must not be treated as if publication never happened.
 
 ## Stateless Callers
 

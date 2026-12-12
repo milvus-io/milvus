@@ -55,7 +55,7 @@ func TestQueryViewRequiresMaterializedFunctionOutputs(t *testing.T) {
 
 			// Legacy catalog-backed empty completions still enter the Go index map.
 			index := &querypb.FieldIndexInfo{IndexID: 5, BuildID: 30, FieldID: 101, EnableIndex: true}
-			physical.syncFieldIndexes([]*querypb.FieldIndexInfo{index})
+			physical.fieldIndexes.Insert(index.IndexID, &IndexedFieldInfo{IndexInfo: index, IsLoaded: true})
 			check(merr.ErrServiceNotReady)
 			index.IndexFilePaths = []string{"index.bin"}
 			check(nil)
