@@ -1,66 +1,85 @@
 # Historical backfill for a materialized view
 
-Each source VChannel `i` has one cut, the TimeTick `B_i` of its CreateMaterializedView WAL record. Backfill would reconstruct matching rows from inserts and deletes with effective timestamps below `B_i`. Online maintenance handles writes above `B_i`. Transactions use their commit TimeTick.
+The TimeTick `B_i` of the CreateMaterializedView WAL record on source VChannel `i` separates history from online writes. Backfill processes inserts and deletes with effective timestamps below `B_i`. Online maintenance handles writes above it. Transactions use their commit TimeTick. The ControlChannel TimeTick orders the final callback and dates the catalog entry.
 
-## Current behavior
+## Capture at the consuming ACK
 
-Create uses SyncUp. Each shard installs the binding, seals earlier segments and waits for final L1 publication and the complete L0 delete prefix. Replay and IDF respect the same segment boundary. Later flushes can proceed. Create starts online maintenance without pinning a DataView or running backfill.
+RootCoord uses `OptBuildBroadcastAckBarrier()` and `OptBuildBroadcastDataViewAnchor(sourceID)` on the Create broadcast. Each source copy acts as a [two-sided Barrier](../wal/broadcast_ack_mode.md). Capture requires no second WAL marker or snapshot object.
 
-The [historical projector](../../../../internal/streamingnode/server/wal/materializedview/history.go) processes decoded batches offline.
+1. **Close the prefix.** RecoveryStorage installs the flush fence before dispatch. StreamingNode installs the online binding and seals earlier source segments. The consuming ACK waits for final L1 publication or retirement and for the preceding deletes to reach durable L0 output. Create ends a physical [L0 batch](../wal/l0_materializer.md) even when queued.
+2. **Hold later flushes.** L1 pack writes, final commits and L0 output past the cut wait for this shard's durable ACK. Append and scanning continue. Replay restores unfinished fences. Each shard can resume flushing independently of the other ACKs and the offline job.
+3. **Pin the source.** Consuming ACKs follow WAL order within a shard. Capture waits for earlier import, partition drop and truncate publications and for a restored collection to become ready. DataCoord reconciles the [loadable projection](../qviews/data_view.md#compaction-admission-and-recovery-frontier) and takes a reference under the collection DataView lock. The resulting collection DataVersion is `D_i`.
+4. **Commit the selection.** The Create `AckOnce` callback validates the shard inputs and computes a digest. The Broadcaster saves the local checkpoint, `B_i`, `D_i` and callback metadata in one BroadcastTask update. A failed capture can retry under the fence. An uncertain write retains the original pin and checkpoint for retry. Duplicate ACKs reuse the committed selection. The control copy takes no pin.
 
-1. `NewHistoryProjector` binds the definition to the source schema, looks up `B_i` by source VChannel and maps the source partition ID to its target ID. The caller supplies complete decoded delete batches, including all-partition deletes. The projector keeps the latest delete `d < B_i` per primary key.
-2. `ProjectRecord` takes a borrowed `storage.Record`, a segment commit timestamp and an allocated target segment ID. A nonzero import commit timestamp overrides stored row times. A delete hides a historical row at effective time `t` exactly when `t < d < B_i`. An upsert replacement at `d` survives.
+Read **only shard `i` from `D_i`**. Two shards can pin different versions of one collection. Two MVs over the same source own independent references, even if some versions coincide.
 
-The projector reads system columns and resolves bound fields by ID, including renamed and predicate-only fields. It applies the online predicate and ordered projection to surviving rows with `t < B_i`, preserving row IDs, primary keys and effective timestamps. It returns owned columns, possibly empty, without appending to the WAL.
+### Immutable base identity
 
-## Proposed backfill
+Each base is identified by partition ID, segment ID, manifest revision and Transform cursor `C(s)`. Every transform through that tick is reflected in the base or cannot affect its rows. Capture validates the identity and positive row count against SegmentInfo. A change of revision or cursor during capture requires another attempt.
 
-RootCoord selects `OptBuildBroadcastAckBarrier()` and `OptBuildBroadcastDataViewAnchor(sourceID)` on the existing Create broadcast. Participants must support the [two-sided Barrier](../wal/broadcast_ack_mode.md) and the shared `DataViewAnchor` contract proposed for snapshots. No new public API, WAL marker or Snapshot object is needed. Drop keeps SyncUp.
+- **StorageV3.** The DataView supplies the exact positive manifest revision. The reader uses that revision for both rows and attached deltas. A later manifest at the same root can coexist with the pinned revision.
+- **Unversioned storage.** A zero manifest revision requires a separate descriptor keyed by target ID and source segment ID. Capture installs a file hold under the segment lock, then saves the frozen binlogs, deltalogs, commit metadata and row count before the ACK. GC checks the hold around metadata lookup.
 
-### Capture each shard at its own ACK
+A shard digest covers the ordered cursors and deterministic input descriptors. DataCoord recomputes it when opening the job and checks each base again when building its plan. This keeps file lists out of the broadcast and job records. Missing versions, changed inputs, incomplete manifests and unreadable files prevent successful publication.
 
-1. **Close the prefix.** RecoveryStorage fences the source VChannel before dispatch. The ACK waits for final publication or retirement of every earlier L1 segment and registration of all preceding delete groups. Create ends a physical [L0 batch](../wal/l0_materializer.md) even when queued, so no L0 spans the cut.
-2. **Fence later flushes.** L1 pack writes, final commits and L0 output past `B_i` yield until the shard's consuming ACK is durable. DML append and scanning continue. Replay restores unfinished fences. Each shard resumes independently of the global checkpoint, final callback and backfill.
-3. **Pin the bases.** `AckOnce` runs in VChannel order after earlier DDL takes effect, including publication of imports and asynchronous restores. DataCoord synchronously publishes the [reconciled loadable projection](../qviews/data_view.md#compaction-admission-and-recovery-frontier) and pins its collection DataVersion `D_i` under the same lock. Parents can remain loadable while a replacement awaits indexing. If compaction changes the selected bases during validation, retry under the fence.
-4. **Commit the cut.** The Broadcaster saves `B_i`, `D_i` and any frozen file references atomically with the local ACK in the existing `BroadcastTask`. Keep tentative pins across uncertain writes. Duplicate ACKs reuse the committed pair. The ControlChannel only orders the final callback.
+## Transfer ownership and start work
 
-Read **only shard `i` from `D_i`**. Shards can pin different versions of the same collection. Each selection must be complete and free of overlap.
+At `AckAll`, DataCoord acquires its own exact references, sharing a reference per distinct source DataVersion within the job. It persists a `Prepared` job keyed by target ID with the original definition, partition pairs, source schema and properties, shard cuts, versions and digests. It installs the target delete bounds before the first target DataView.
 
-For StorageV3, take the segment ID, exact manifest revision and cursor `C(s)` together. Each relevant transform through `C(s)` is reflected in that base or cannot affect its rows. For legacy unversioned bases, freeze the matching binlogs, deltalogs, commit metadata and cursor at ACK. Protect the exact revisions and files durably before acknowledging. GC sweeps already in flight must honor that protection.
+RootCoord registers the target channels, creates the initial DataView and adds the catalog entry. The callback changes the job to `Running` and starts scheduling. The Broadcaster then persists the task tombstone before releasing its pins and DDL locks. The callback requires neither a DataNode nor a serving QueryView. The caller waits for publication outside the locks.
 
-### Transfer the pins to DataCoord
+## Retain and replay source deletes
 
-After all ACKs, the final callback creates a durable DataCoord job keyed by target ID. It stores the source ID, bound definition, partition ID pairs, per-channel `(B_i, D_i)` and frozen file references. The job acquires its own exact DataView and file references before the Broadcaster can tombstone the task or release its pins. Shards can share a DataView reference per `(sourceID, D_i)`.
+An L0 is absent from DataView membership. A compacted child may have absorbed a delete while a pinned view still selects its parent. The job therefore needs both active L0s and compacted `Dropped` L0s, including their metadata and delta files.
 
-Recovery re-pins the original versions and files of unfinished broadcasts and jobs before GC starts. Never substitute the latest version. Keep the job's pins throughout offline work and retries. Release them only after publication or durable cancellation, once workers and readers have drained.
+For each live collection and VChannel, compute the [Transform frontier](../qviews/transform_start_after_timetick.md) separately.
 
-### Retain and replay source deletes
+- `W` is the WAL frontier certified at final L1 publication. `A` is the minimum `C(s)` over all selected bases and partitions. An empty shard uses `A = W`.
+- Each version has `F(D) = min(W, A)`. The GC floor is the minimum `F` across all retained versions. This includes acquirable versions with no current readers and temporary tombstones whose catalog deletion might fail. Since `F` never decreases, the oldest retained version suffices.
+- A retired L0 with effective last delete time `E` is eligible only when `E <= floor`. An import commit timestamp overrides the DML position. Expiry, physical WAL checkpoint, GC pause, import, restore, snapshot, reader, index and lineage checks still apply. An unknown end or floor blocks collection. A delete-only shard can retain L0s while `W` stalls. Terminal cleanup requires a confirmed collection drop and drained readers.
 
-Standalone L0s are absent from DataView membership. A replacement can absorb a delete and retire its L0 while the pinned view still selects the old parent. Scanning only active L0s would miss that delete. Keep the metadata and delta files of committed L0s discoverable across restarts, even after compaction marks them `Dropped`.
+For a pinned base, `floor <= F(D_i) <= C(s)`. Every required delete `d > C(s)` has `E >= d > floor`. This protects the necessary L0s without recording their IDs per job, provided coverage has held since the base stopped receiving deltas.
 
-Compute a GC floor per live `(collectionID, VChannel)` using the [Transform frontier](../qviews/transform_start_after_timetick.md).
+A live base must match its current revision at capture. A retired fallback parent also needs `retained_l0_on_compaction`, set when compaction first retires it under this retention rule. Replaying an older retirement preserves its original proof. Without proof, capture waits for a covered replacement. Previously collected deletes cannot be reconstructed from the floor alone.
 
-- For each DataVersion `D`, the shard's `transform_start_after_timetick` is `F(D) = min(W, A)`. `W` is the WAL frontier certified at final L1 publication. `A` is the minimum `C(s)` across all selected bases and partitions, or `W` for an empty shard.
-- The floor is `min_D F(D)` over all retained versions. Count the latest version, pinned versions, unreferenced versions readers can still acquire and temporary tombstones pending catalog deletion. Since `F` never decreases, the oldest retained version suffices.
+## Execute a historical unit
 
-For a retired L0, let `E` be its last effective delete time. Reclaim it only if `E <= floor` and the existing expiry, physical WAL checkpoint, pause, import, restore, snapshot, reader, index and lineage checks pass. Keep the L0 until recovery completes and both bounds are trustworthy. On an idle shard with only deletes, `W` can stall and delay GC. Terminal cleanup requires a confirmed drop and drained readers.
+DataCoord groups committed L0s by source channel and partition, excluding unpublished and aborted inputs. It submits one [compaction plan](protocol.md#historical-worker-plan-and-result) per pinned base through the global scheduler, with at most 16 active units per target. Each attempt reserves a plan ID, one target segment ID and a log range. DataCoord protects the output files and records the worker assignment before dispatch. LOB garbage collection skips pending targets and files created during the sweep.
 
-For each pinned base, `floor <= F(D_i) <= C(s)`. Any required delete `d > C(s)` implies `E >= d > floor`. Jobs can omit L0 IDs only with proof that retention covered the entire required interval from the start. Enabling this rule cannot restore previously collected files. An unverified prefix, unknown cursor, missing version or unreadable file blocks publication.
+1. DataNode reads the base's own deltas below `B_i`. It also reads deletes with `C(s) < d < B_i` from matching L0s, including all-partition deletes. An L0's own commit timestamp overrides its stored delete times.
+2. The [historical projector](../../../../internal/streamingnode/server/wal/materializedview/history.go) keeps the latest applicable delete per primary key for this input. It streams base records and applies the base commit timestamp when present. A delete hides a row at time `t` exactly when `t < d`. An upsert replacement at the same tick survives.
+3. The projector resolves fields by ID, evaluates the online predicate and emits matching rows in projection order. It preserves row IDs, primary keys and effective timestamps. The ordinary writer creates target-owned data and statistics. The worker checks physical input counts before filtering.
+4. DataCoord validates the attempt and destination. It records an empty result directly or stages a private L1 with its logs before recording completion. Empty shards require no units. Backfill writes no WAL DML and retires no source segments.
 
-Combine each base's own deltalogs with individual deletes `C(s) < d < B_i` from active and compacted L0s. Match the source collection, VChannel and partition ID, including all-partition deletes. Exclude unpublished and aborted inputs. Pass the decoded batches to the projector. Queries continue to use [TransformLog only](../qviews/pure_transform_subscription.md).
+## Protect post-cut deletes on the target
 
-### Protect post-cut deletes on the target
+Suppose key 7 has score 90 at tick 40 and the predicate is `score >= 80`. After `B_i = 50`, an upsert at tick 60 changes the score to 10. The target receives a delete and no replacement. Losing that delete would resurrect key 7 when its historical row arrives.
 
-For `score >= 80`, key 7 qualifies with score 90 at tick 40. After `B_i = 50`, an upsert at tick 60 changes its score to 10. The target receives a delete and no insert. Losing that delete would resurrect key 7 during backfill.
+Each target shard starts with `W = A = B_i`. While history is pending, `pendingTransformBounds` clips incoming WAL certificates at `B_i`. This keeps the shared source TransformLog available without regressing the frontier. Online ingestion, checkpoints, flush and L0 materialization continue. Target L0 compaction is deferred, including manual scheduling and the fast finish when there are no eligible segments.
 
-The target needs its own durable bound from creation, before the first target DataView publication. Start each empty shard at `W = A = B_i`. As in `pendingTransformBounds`, cap incoming WAL certificates at `B_i` to keep `F <= B_i` without regression. Restore the bound before recomputation. This keeps post-cut deletes in the shared source TransformLog while online ingestion, flush and L0 materialization continue.
+After prefix validation each historical L1 carries `C = B_i` and a zero segment commit timestamp. Its effective row times remain intact. Target L0 retirement resumes after complete publication, including all-empty jobs. Queries consume [TransformLog](../qviews/pure_transform_subscription.md) through the ordinary read path.
 
-Defer target L0 retirement on this shard, including the fast finish when compaction finds no eligible segments. Once the prefix is validated, historical bases carry `C = B_i` and preserve effective row timestamps. Resume retirement and release the bound only when all historical bases can participate in compaction or the shard has durably completed with no output.
+## Publish and recover
 
-### Publish and serve the complete view
+The job serializes publication with cancellation and partition exclusion. It rechecks collection and partition IDs and requires a completed unit for every remaining base. Under the target DataView lock, `PublishChange` adds historical segments to the current online membership. Segment records can span several writes. The final transaction saves the DataView and the `Published` marker together. An empty result can reuse the existing version. An uncertain final write retries the same membership under the lock.
 
-Stage files outside the serving set. Persist the chosen target segment IDs or explicit empty completion per shard, partition and input range. Once every shard completes, revalidate target and partition IDs. Atomically publish the historical segments and coverage marker alongside current online data and delete coverage, even for an empty result. Recovery reuses completed ranges and any committed publication.
+After publication DataCoord releases the source references and target bounds, opens [load admission](flush-and-query-handoff.md) and wakes Create waiters. The marker remains until Drop so replay of the final callback cannot start another job.
 
-RootCoord releases DDL locks after the final callback, before waiting for backfill. Synchronous Create succeeds at publication for an unloaded target. Block reads from creation until every required shard and replica serves an Up QueryView covering the publication. For a loaded target, Create also waits for this [QueryView handoff](flush-and-query-handoff.md). Equivalent retries join the same job. A client timeout leaves it running.
+| Interruption or operation | Effect |
+| --- | --- |
+| Restart during capture | Recover legacy file holds even for ACKs without an adopted job. Reattach outstanding broadcast pins by exact version before GC and RPC admission. Replay outstanding shard ACKs under their fences. |
+| Restart during execution | Restore bounds, file holds and private segments before projection. Re-pin the original versions before reconciliation. A missing version blocks recovery. A `Prepared` job waits for the final callback. A `Running` job reuses completed units and queries outstanding assignments. |
+| Worker failure | Retry an uncertain stage with the original result. Drain a failed attempt and remove partial output keys, even if only binlog keys survived a crash. Allocate new IDs for the next attempt. |
+| Interrupted publication | Without the marker, recovery hides staged outputs and retries publication. With the marker, leftover input and unit records need only cleanup. |
+| Source partition drop | Persist the excluded source partition ID, drain its assignments and discard its private outputs. Other partitions continue. A recreated partition has a new identity. |
+| Drop or source cascade | Persist `Canceling`, drain scheduler callbacks and remote workers, then discard private outputs and release references. An uncertain drain keeps the references. Load stays blocked through catalog removal. The Drop broadcast recovers the source lock on restart. Source teardown follows dependent cleanup. |
 
-Drop fences stale publishers by ID and cancels the job. Drain workers and readers before reclaiming staged files and releasing pins. A cascading drop completes this sequence before tearing down source DataViews. Recreated targets and partitions have new IDs. Legacy online-only MVs require explicit recreation or migration to gain historical coverage.
+## Compatibility and rollback
+
+Deploy Barrier and anchor support, the retention rule and capable DataNodes before issuing anchored Creates. A legacy SyncUp consumer cannot enforce the suffix fence. Older DataNodes cannot execute the backfill plan. Unanchored Create replay preserves online-only behavior. An equivalent retry of a legacy MV keeps its existing ID and coverage.
+
+An unversioned file format can be frozen when its cursor is trustworthy. Ordinary legacy inputs can derive a cursor from their start position and committed imports from their commit tick. A compacted input with unknown coverage cannot use the timestamp of its first surviving row as proof.
+
+An interrupted Create resumes at its original cuts. Missing inputs require repair to continue the same job. Recreating a dropped view allocates a new ID and new cuts.
+
+Before rolling back to components that lack the pins or load gate, stop issuing Creates and let unfinished broadcasts complete. Finish pending jobs or cancel them with DropMaterializedView.
