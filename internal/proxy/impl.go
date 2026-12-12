@@ -90,6 +90,27 @@ import (
 
 const moduleName = "Proxy"
 
+// checkNumRowsAgainstFieldsData rejects a request whose client-supplied num_rows
+// is larger than the number of rows actually present in fields_data. The
+// insert and upsert paths size per-row buffers (such as err_index) from
+// num_rows, so it must be bounded by the data before anything is allocated.
+func checkNumRowsAgainstFieldsData(numRows uint32, fieldsData []*schemapb.FieldData) error {
+	var dataRows uint64
+	for _, fieldData := range fieldsData {
+		n, err := funcutil.GetNumRowOfFieldData(fieldData)
+		if err != nil {
+			continue
+		}
+		if n > dataRows {
+			dataRows = n
+		}
+	}
+	if uint64(numRows) > dataRows {
+		return merr.WrapErrParameterInvalidMsg("num_rows (%d) exceeds the number of rows in fields_data (%d)", numRows, dataRows)
+	}
+	return nil
+}
+
 // checkExternalCollectionBlockedForWrite checks if the collection is external and returns error if so.
 // External collections do not support write operations (insert, delete, upsert, flush, etc).
 func checkExternalCollectionBlockedForWrite(ctx context.Context, metaCache Cache, dbName, collName, operation string) error {
@@ -2315,6 +2336,12 @@ func (node *Proxy) Insert(ctx context.Context, request *milvuspb.InsertRequest) 
 		}, nil
 	}
 
+	if err := checkNumRowsAgainstFieldsData(request.GetNumRows(), request.GetFieldsData()); err != nil {
+		return &milvuspb.MutationResult{
+			Status: merr.Status(err),
+		}, nil
+	}
+
 	method := "Insert"
 	tr := timerecord.NewTimeRecorder(method)
 	metrics.GetStats(ctx).
@@ -2508,6 +2535,12 @@ func (node *Proxy) Upsert(ctx context.Context, request *milvuspb.UpsertRequest) 
 
 	// Check for external collection - upsert is not supported
 	if err := checkExternalCollectionBlockedForWrite(ctx, node.GetMetaCache(), request.GetDbName(), request.GetCollectionName(), "upsert"); err != nil {
+		return &milvuspb.MutationResult{
+			Status: merr.Status(err),
+		}, nil
+	}
+
+	if err := checkNumRowsAgainstFieldsData(request.GetNumRows(), request.GetFieldsData()); err != nil {
 		return &milvuspb.MutationResult{
 			Status: merr.Status(err),
 		}, nil

@@ -28,6 +28,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/proxy/scheduler"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
@@ -131,6 +132,12 @@ func TestProxy_Upsert_ReportValue(t *testing.T) {
 				previous := testutil.ToFloat64(counter)
 				result, err := node.Upsert(ctx, &milvuspb.UpsertRequest{
 					DbName: dbName, CollectionName: "collection", NumRows: 1,
+					FieldsData: []*schemapb.FieldData{{
+						Type: schemapb.DataType_Int64,
+						Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+							Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{1}}},
+						}},
+					}},
 				})
 				require.NoError(t, err)
 				require.Equal(t, tc.wantSuccess, merr.Ok(result.GetStatus()))
