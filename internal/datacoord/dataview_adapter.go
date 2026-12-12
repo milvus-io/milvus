@@ -65,5 +65,8 @@ func (s *Server) DropCollectionDataView(ctx context.Context, collectionID int64)
 		return merr.WrapErrServiceInternalMsg("DataView manager is not initialized")
 	}
 	_, err := s.dataViewManager.OnDropCollection(ctx, collectionID)
+	if err == nil {
+		s.materializedViewJobs.Remove(collectionID)
+	}
 	return err
 }

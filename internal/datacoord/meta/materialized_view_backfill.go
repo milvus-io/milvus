@@ -65,14 +65,27 @@ func (b *MaterializedViewBackfills) RetainsFile(segment int64) bool {
 	return b.holds[segment] != 0
 }
 
+func (b *MaterializedViewBackfills) Forget(target, segment int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, ok := b.files[target][segment]; ok {
+		b.forget(target, segment)
+	}
+}
+
+func (b *MaterializedViewBackfills) forget(target, segment int64) {
+	delete(b.files[target], segment)
+	b.holds[segment]--
+	if b.holds[segment] == 0 {
+		delete(b.holds, segment)
+	}
+}
+
 func (b *MaterializedViewBackfills) Release(target int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for segment := range b.files[target] {
-		b.holds[segment]--
-		if b.holds[segment] == 0 {
-			delete(b.holds, segment)
-		}
+		b.forget(target, segment)
 	}
 	delete(b.files, target)
 	delete(b.bounds, target)

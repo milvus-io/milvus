@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/internal/compaction"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
@@ -273,7 +274,7 @@ func TestCompactionExecutor(t *testing.T) {
 		}
 
 		executingTask := &taskState{
-			compactor: NewMockCompactor(t),
+			compactor: &mixCompactionTask{plan: &datapb.CompactionPlan{Type: datapb.CompactionType_MixCompaction}},
 			state:     datapb.CompactionTaskState_executing,
 			result:    nil,
 		}
@@ -285,7 +286,6 @@ func TestCompactionExecutor(t *testing.T) {
 		}
 
 		completedTask.compactor.(*MockCompactor).EXPECT().GetChannelName().Return("ch1").Maybe()
-		executingTask.compactor.(*MockCompactor).EXPECT().GetChannelName().Return("ch2").Maybe()
 		failedTask.compactor.(*MockCompactor).EXPECT().GetChannelName().Return("ch3").Maybe()
 
 		ex.tasks[1] = completedTask
@@ -681,4 +681,39 @@ func TestCompactionAttemptLatency(t *testing.T) {
 	require.EqualValues(t, 1, compactionHistogramCount(t, q.WithLabelValues(node, kind.String(), metrics.CancelLabel)))
 	require.Zero(t, compactionHistogramCount(t, run.WithLabelValues(node, kind.String(), metrics.CancelLabel)))
 	require.Zero(t, e.Slots())
+}
+
+func TestMaterializedViewBackfillExecutorDrop(t *testing.T) {
+	paramtable.Init()
+	for _, queued := range []bool{true, false} {
+		ex := NewExecutor()
+		task := NewMaterializedViewBackfillTask(t.Context(), nil, &datapb.CompactionPlan{PlanID: 12, SlotUsage: 1}, compaction.Params{})
+		accepted, err := ex.Enqueue(task, taskcommon.Resource{CPU: 1, Memory: 10})
+		require.NoError(t, err)
+		require.True(t, accepted)
+		if queued {
+			ex.RemoveTask(12)
+			ex.executeTask(<-ex.taskCh)
+		} else {
+			ex.tasks[12].queuedAt = time.Time{}
+			done := make(chan struct{})
+			go func() { ex.RemoveTask(12); close(done) }()
+			select {
+			case <-task.ctx.Done():
+			case <-time.After(time.Second):
+				t.Fatal("worker did not receive cancellation")
+			}
+			select {
+			case <-done:
+				t.Fatal("remove returned before worker completion")
+			default:
+			}
+			ex.completeTask(12, nil)
+			<-done
+		}
+		require.ErrorIs(t, task.ctx.Err(), context.Canceled)
+		require.Empty(t, ex.tasks)
+		require.Zero(t, ex.Slots())
+		require.Zero(t, ex.Resource())
+	}
 }

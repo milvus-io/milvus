@@ -10,6 +10,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -24,6 +25,7 @@ type materializedViewBase struct {
 	id, partition, version int64
 	channel                string
 	cursor                 uint64
+	digest                 [sha256.Size]byte
 }
 
 // The Broadcaster already owns the pin when this callback starts. The compact
@@ -47,7 +49,11 @@ func (s *Server) captureMaterializedViewShard(ctx context.Context, ack message.A
 		return nil, merr.WrapErrDataIntegrityMsg("missing anchored DataView for %d", source)
 	}
 	defer ref.Deref()
-	digest, err := s.walkMaterializedViewShard(ctx, target, ref.DataView(), msg.VChannel(), true, nil)
+	selected, err := dataview.CloneShard(ref, msg.VChannel())
+	if err != nil {
+		return nil, err
+	}
+	digest, err := s.walkMaterializedViewShard(ctx, source, target, selected, true, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -56,27 +62,20 @@ func (s *Server) captureMaterializedViewShard(ctx context.Context, ack message.A
 
 // Walk exactly the requested channel, even when another shard of this
 // collection was cut at a different version.
-func (s *Server) walkMaterializedViewShard(ctx context.Context, target int64, view *viewpb.DataViewOfCollection, channel string, capture bool, visit func(materializedViewBase)) ([]byte, error) {
-	var selected *viewpb.DataViewOfShard
-	for _, shard := range view.GetShards() {
-		if shard.GetVchannel() == channel {
-			if selected != nil {
-				return nil, merr.WrapErrDataIntegrityMsg("duplicate materialized view source shard %s", channel)
-			}
-			selected = shard
-		}
-	}
-	if selected == nil {
-		return nil, merr.WrapErrDataIntegrityMsg("missing shard %s in pinned DataView", channel)
-	}
+func (s *Server) walkMaterializedViewShard(ctx context.Context, source, target int64, selected *viewpb.DataViewOfShard, capture bool, visit func(materializedViewBase)) ([]byte, error) {
+	channel := selected.Vchannel
 	h := sha256.New()
 	for _, p := range selected.Partitions {
 		if len(p.SegmentIds) != len(p.SegmentManifestVersions) || len(p.SegmentIds) != len(p.SegmentTransformStartAfterTimeticks) {
 			return nil, merr.WrapErrDataIntegrityMsg("incomplete pinned input on %s", channel)
 		}
 		for i, id := range p.SegmentIds {
-			b := materializedViewBase{id: id, partition: p.PartitionId, channel: channel, version: p.SegmentManifestVersions[i], cursor: p.SegmentTransformStartAfterTimeticks[i]}
-			input, err := s.materializedViewInput(ctx, view.CollectionId, target, b, capture)
+			b := materializedViewBase{
+				id: id, partition: p.PartitionId, channel: channel,
+				version: p.SegmentManifestVersions[i],
+				cursor:  p.SegmentTransformStartAfterTimeticks[i],
+			}
+			input, err := s.materializedViewInput(ctx, source, target, b, capture)
 			if err != nil {
 				return nil, err
 			}
@@ -88,6 +87,7 @@ func (s *Server) walkMaterializedViewShard(ctx context.Context, target int64, vi
 			h.Write(binary.LittleEndian.AppendUint64(nil, uint64(len(data))))
 			h.Write(data)
 			if visit != nil {
+				b.digest = sha256.Sum256(data)
 				visit(b)
 			}
 		}
@@ -117,7 +117,8 @@ func (s *Server) materializedViewInput(ctx context.Context, source, target int64
 	} else {
 		seg = s.meta.GetSegment(ctx, base.id)
 	}
-	if seg == nil || seg.GetCollectionID() != source || seg.GetPartitionID() != base.partition || seg.GetInsertChannel() != base.channel || seg.GetNumOfRows() <= 0 || seg.GetLevel() == datapb.SegmentLevel_L0 {
+	if seg == nil || seg.GetCollectionID() != source || seg.GetPartitionID() != base.partition ||
+		seg.GetInsertChannel() != base.channel || seg.GetNumOfRows() <= 0 || seg.GetLevel() == datapb.SegmentLevel_L0 {
 		return nil, merr.WrapErrDataIntegrityMsg("missing or mismatched materialized view base %d", base.id)
 	}
 	// A live base includes the deltas applied before the retention rule was
@@ -136,6 +137,11 @@ func (s *Server) materializedViewInput(ctx context.Context, source, target int64
 		if seg.GetStorageVersion() != storage.StorageV3 || current < base.version || (capture && current != base.version) {
 			return nil, merr.WrapErrServiceNotReadyMsg("manifest changed for materialized view input %d", base.id)
 		}
+		// Clustering can demote an L2 in place without changing this
+		// revision. Both levels have the same base reader contract.
+		if desc.Level == datapb.SegmentLevel_L2 {
+			desc.Level = datapb.SegmentLevel_L1
+		}
 		desc.Manifest = packed.MarshalManifestPath(path, base.version)
 		return input, nil
 	}
@@ -149,7 +155,16 @@ func (s *Server) materializedViewInput(ctx context.Context, source, target int64
 }
 
 func materializedViewDescriptor(seg *meta.SegmentInfo) *datapb.CompactionSegmentBinlogs {
-	desc := &datapb.CompactionSegmentBinlogs{SegmentID: seg.GetID(), CollectionID: seg.GetCollectionID(), PartitionID: seg.GetPartitionID(), InsertChannel: seg.GetInsertChannel(), Level: seg.GetLevel(), StorageVersion: seg.GetStorageVersion(), CommitTimestamp: seg.GetCommitTimestamp(), Manifest: seg.GetManifestPath()}
+	desc := &datapb.CompactionSegmentBinlogs{
+		SegmentID:       seg.GetID(),
+		CollectionID:    seg.GetCollectionID(),
+		PartitionID:     seg.GetPartitionID(),
+		InsertChannel:   seg.GetInsertChannel(),
+		Level:           seg.GetLevel(),
+		StorageVersion:  seg.GetStorageVersion(),
+		CommitTimestamp: seg.GetCommitTimestamp(),
+		Manifest:        seg.GetManifestPath(),
+	}
 	if desc.Manifest == "" {
 		desc.FieldBinlogs = seg.GetBinlogs()
 		desc.Deltalogs = seg.GetDeltalogs()
@@ -157,9 +172,13 @@ func materializedViewDescriptor(seg *meta.SegmentInfo) *datapb.CompactionSegment
 	return desc
 }
 
-func (s *Server) pinnedMaterializedViewBases(ctx context.Context, target int64, view *viewpb.DataViewOfCollection, shard *datapb.MaterializedViewBackfillShard) ([]materializedViewBase, error) {
+func (s *Server) pinnedMaterializedViewBases(ctx context.Context, source, target int64, ref dataview.DataViewRef, shard *datapb.MaterializedViewBackfillShard) ([]materializedViewBase, error) {
+	selected, err := dataview.CloneShard(ref, shard.SourceChannel)
+	if err != nil {
+		return nil, err
+	}
 	var bases []materializedViewBase
-	digest, err := s.walkMaterializedViewShard(ctx, target, view, shard.GetSourceChannel(), false, func(b materializedViewBase) { bases = append(bases, b) })
+	digest, err := s.walkMaterializedViewShard(ctx, source, target, selected, false, func(b materializedViewBase) { bases = append(bases, b) })
 	if err != nil {
 		return nil, err
 	}

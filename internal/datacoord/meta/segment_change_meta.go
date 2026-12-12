@@ -501,6 +501,13 @@ func (m *Meta) SnapshotCandidateSegments(collectionID int64) []*SegmentInfo {
 // older DataView can still need the original deltalogs. Hold that view while
 // selecting and reading the files.
 func (m *Meta) CommittedL0Segments(collectionID int64, channel string, partitionID int64) []*SegmentInfo {
+	return lo.Filter(m.CommittedL0ByChannel(collectionID, channel), func(s *SegmentInfo, _ int) bool {
+		return s.GetPartitionID() == partitionID || s.GetPartitionID() == common.AllPartitionsID
+	})
+}
+
+// CommittedL0ByChannel lets a reader group deletes once for all its bases.
+func (m *Meta) CommittedL0ByChannel(collectionID int64, channel string) []*SegmentInfo {
 	if channel == "" {
 		return nil
 	}
@@ -512,9 +519,6 @@ func (m *Meta) CommittedL0Segments(collectionID int64, channel string, partition
 	return m.Segments.GetSegmentsBySelector(WithChannel(channel), SegmentFilterFunc(func(s *SegmentInfo) bool {
 		if s.GetCollectionID() != collectionID || s.GetLevel() != datapb.SegmentLevel_L0 ||
 			s.GetIsImporting() || s.GetIsInvisible() || s.GetIsFake() || unpublished.Contain(s.GetID()) {
-			return false
-		}
-		if s.GetPartitionID() != partitionID && s.GetPartitionID() != common.AllPartitionsID {
 			return false
 		}
 		return IsFlush(s) || (s.GetState() == commonpb.SegmentState_Dropped && s.GetCompacted())

@@ -2223,6 +2223,9 @@ func (s *Server) NotifyDropPartition(ctx context.Context, channel string, collec
 		mlog.String("channelname", channel),
 		mlog.FieldCollectionID(collectionID),
 		mlog.Any("partitionID", partitionIDs))
+	if err := s.excludeMaterializedViewPartitions(ctx, collectionID, partitionIDs); err != nil {
+		return err
+	}
 	// release all segments of the partition.
 	if err := s.meta.DropSegmentsOfPartition(ctx, partitionIDs); err != nil {
 		return err

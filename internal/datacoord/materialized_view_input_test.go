@@ -25,7 +25,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-func backfillServer(t *testing.T) (*Server, *etcdpb.MaterializedViewInfo) {
+func backfillServer(t *testing.T, extraChannels ...string) (*Server, *etcdpb.MaterializedViewInfo) {
 	t.Helper()
 	paramtable.Init()
 	ctx := t.Context()
@@ -34,12 +34,19 @@ func backfillServer(t *testing.T) (*Server, *etcdpb.MaterializedViewInfo) {
 	m.Ctx, m.Catalog = ctx, catalog
 	info := materializedview.NewTestDefinition(11, 22, 111, 222)
 	info.Meta.Shards = []*etcdpb.MaterializedViewShard{{PhysicalChannel: "p", CreateTimetick: 70}}
-	m.MetaStore.PutCollection(&meta.CollectionInfo{ID: 11, State: etcdpb.CollectionState_CollectionCreated, Schema: info.Schema, VChannelNames: []string{"p_11v0"}, Partitions: []int64{111}})
+	channels := append([]string{"p_11v0"}, extraChannels...)
+	starts := map[string]uint64{}
+	for _, ch := range channels {
+		starts[ch] = 10
+	}
+	m.MetaStore.PutCollection(&meta.CollectionInfo{
+		ID: 11, State: etcdpb.CollectionState_CollectionCreated, Schema: info.Schema, VChannelNames: channels, Partitions: []int64{111},
+	})
 	manager := dataview.NewManager(catalog, m.LoadableProjection, dataview.WithPendingTransformProjector(func(ctx context.Context, v *viewpb.DataViewOfCollection) (map[string]uint64, error) {
 		return pendingTransformBounds(ctx, m, nil, v)
 	}))
 	m.DataViewManager = manager
-	_, err := manager.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{CollectionID: 11, VChannels: []string{"p_11v0"}, TransformStarts: map[string]uint64{"p_11v0": 10}})
+	_, err := manager.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{CollectionID: 11, VChannels: channels, TransformStarts: starts})
 	require.NoError(t, err)
 	s := &Server{ctx: ctx, meta: m, catalog: catalog, dataViewManager: manager}
 	s.UpdateStateCode(commonpb.StateCode_Healthy)
@@ -59,15 +66,23 @@ func addBackfillSource(s *Server, id, revision int64) {
 }
 
 func captureBackfill(t *testing.T, s *Server, info *etcdpb.MaterializedViewInfo) (*message.AppendResult, func()) {
+	return captureBackfillShard(t, s, info, "p_11v0", 70)
+}
+
+func captureBackfillShard(t *testing.T, s *Server, info *etcdpb.MaterializedViewInfo, ch string, tick uint64) (*message.AppendResult, func()) {
 	t.Helper()
 	v, release, err := s.PinLatest(t.Context(), 11)
 	require.NoError(t, err)
-	msg := message.NewCreateMaterializedViewMessageBuilderV1().WithHeader(&message.CreateMaterializedViewMessageHeader{MaterializedViewId: 22}).WithBody(&message.CreateMaterializedViewMessageBody{MaterializedViewInfo: info}).WithBroadcast([]string{"p_11v0"}, message.OptBuildBroadcastAckBarrier(), message.OptBuildBroadcastDataViewAnchor(11)).MustBuildBroadcast().WithBroadcastID(10)
+	msg := message.NewCreateMaterializedViewMessageBuilderV1().
+		WithHeader(&message.CreateMaterializedViewMessageHeader{MaterializedViewId: 22}).
+		WithBody(&message.CreateMaterializedViewMessageBody{MaterializedViewInfo: info}).
+		WithBroadcast([]string{ch}, message.OptBuildBroadcastAckBarrier(), message.OptBuildBroadcastDataViewAnchor(11)).
+		MustBuildBroadcast().WithBroadcastID(10)
 	var result *message.AppendResult
 	for _, part := range msg.SplitIntoMutableMessage() {
-		copy := message.MustAsImmutableCreateMaterializedViewMessageV1(part.WithTimeTick(70).WithLastConfirmed(walimplstest.NewTestMessageID(1)).IntoImmutableMessage(walimplstest.NewTestMessageID(2)))
+		copy := message.MustAsImmutableCreateMaterializedViewMessageV1(part.WithTimeTick(tick).WithLastConfirmed(walimplstest.NewTestMessageID(1)).IntoImmutableMessage(walimplstest.NewTestMessageID(2)))
 		ack := message.AckResult[*message.CreateMaterializedViewMessageHeader, *message.CreateMaterializedViewMessageBody]{Message: copy}
-		if part.VChannel() == "p_11v0" {
+		if part.VChannel() == ch {
 			ack.AckDataVersion = v
 		}
 		data, err := s.captureMaterializedViewShard(t.Context(), ack)
@@ -78,7 +93,7 @@ func captureBackfill(t *testing.T, s *Server, info *etcdpb.MaterializedViewInfo)
 		}
 		stored, err := anypb.New(data)
 		require.NoError(t, err)
-		result = &message.AppendResult{TimeTick: 70, AckDataVersion: v, AckOnceMeta: stored}
+		result = &message.AppendResult{TimeTick: tick, AckDataVersion: v, AckOnceMeta: stored}
 	}
 	require.NotNil(t, result)
 	return result, release
@@ -97,12 +112,13 @@ func TestMaterializedViewBackfillFrozenInput(t *testing.T) {
 	require.NoError(t, err)
 	defer ref.Deref()
 	v3 := s.meta.GetSegment(ctx, 501).Clone()
+	v3.Level = datapb.SegmentLevel_L2
 	v3.ManifestPath = packed.MarshalManifestPath("insert_log/11/111/501", 4)
 	s.meta.Segments.SetSegment(501, v3)
 	old := s.meta.GetSegment(ctx, 502).Clone()
 	old.Deltalogs = nil
 	s.meta.Segments.SetSegment(502, old)
-	bases, err := s.pinnedMaterializedViewBases(ctx, 22, ref.DataView(), shard)
+	bases, err := s.pinnedMaterializedViewBases(ctx, 11, 22, ref, shard)
 	require.NoError(t, err)
 	require.Len(t, bases, 2)
 	for _, base := range bases {
@@ -118,11 +134,11 @@ func TestMaterializedViewBackfillFrozenInput(t *testing.T) {
 	}
 	invalid := proto.CloneOf(shard)
 	invalid.InputDigest = nil
-	_, err = s.pinnedMaterializedViewBases(ctx, 22, ref.DataView(), invalid)
+	_, err = s.pinnedMaterializedViewBases(ctx, 11, 22, ref, invalid)
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 	require.True(t, s.meta.MaterializedViews.RetainsFile(502))
 	require.NoError(t, s.catalog.Update(ctx, metastore.DropMaterializedViewBackfillRecords(22)...))
-	_, err = s.pinnedMaterializedViewBases(ctx, 22, ref.DataView(), shard)
+	_, err = s.pinnedMaterializedViewBases(ctx, 11, 22, ref, shard)
 	require.Error(t, err)
 }
 
@@ -155,12 +171,46 @@ func TestMaterializedViewBackfillCoverageProof(t *testing.T) {
 		_, err = s.materializedViewInput(ctx, 11, 22, invalid, true)
 		require.Error(t, err)
 	}
-	view := &viewpb.DataViewOfCollection{CollectionId: 11, Shards: []*viewpb.DataViewOfShard{{Vchannel: b.channel, Partitions: []*viewpb.DataViewOfPartition{{PartitionId: 111, SegmentIds: []int64{501}}}}}}
-	for _, channel := range []string{b.channel, "other"} {
-		_, err = s.walkMaterializedViewShard(ctx, 22, view, channel, true, nil)
-		require.Error(t, err)
-	}
-	view.Shards = append(view.Shards, view.Shards[0])
-	_, err = s.walkMaterializedViewShard(ctx, 22, view, b.channel, true, nil)
+	shard := &viewpb.DataViewOfShard{Vchannel: b.channel, Partitions: []*viewpb.DataViewOfPartition{{PartitionId: 111, SegmentIds: []int64{501}}}}
+	_, err = s.walkMaterializedViewShard(ctx, 11, 22, shard, true, nil)
 	require.Error(t, err)
+}
+
+func TestMaterializedViewBackfillCaptureAdmission(t *testing.T) {
+	s, info := backfillServer(t)
+	ctx := t.Context()
+	v, release, err := s.PinLatest(ctx, 11)
+	require.NoError(t, err)
+	defer release()
+	for _, tc := range []struct {
+		name    string
+		source  int64
+		channel string
+		version *viewpb.DataVersion
+		want    error
+	}{
+		{"unanchored replay", 0, "p_11v0", nil, nil},
+		{"foreign binding", 12, "p_11v0", v, merr.ErrDataIntegrity},
+		{"missing version", 11, "p_11v0", nil, merr.ErrDataIntegrity},
+		{"lost version", 11, "p_11v0", &viewpb.DataVersion{StreamingVersion: 999}, merr.ErrDataIntegrity},
+		{"missing shard", 11, "q_11v1", v, merr.ErrDataIntegrity},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			builder := message.NewCreateMaterializedViewMessageBuilderV1().
+				WithHeader(&message.CreateMaterializedViewMessageHeader{MaterializedViewId: 22}).
+				WithBody(&message.CreateMaterializedViewMessageBody{MaterializedViewInfo: info})
+			if tc.source == 0 {
+				builder.WithBroadcast([]string{tc.channel}, message.OptBuildBroadcastAckSyncUp())
+			} else {
+				builder.WithBroadcast([]string{tc.channel}, message.OptBuildBroadcastAckBarrier(), message.OptBuildBroadcastDataViewAnchor(tc.source))
+			}
+			part := builder.MustBuildBroadcast().WithBroadcastID(10).SplitIntoMutableMessage()[0]
+			immutable := part.WithTimeTick(70).WithLastConfirmed(walimplstest.NewTestMessageID(1)).IntoImmutableMessage(walimplstest.NewTestMessageID(2))
+			value, err := s.captureMaterializedViewShard(ctx, message.AckResult[*message.CreateMaterializedViewMessageHeader, *message.CreateMaterializedViewMessageBody]{
+				Message: message.MustAsImmutableCreateMaterializedViewMessageV1(immutable), AckDataVersion: tc.version,
+			})
+			require.ErrorIs(t, err, tc.want)
+			require.Nil(t, value)
+		})
+	}
 }
