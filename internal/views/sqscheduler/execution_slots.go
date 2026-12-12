@@ -13,9 +13,13 @@ type executionSlots struct {
 }
 
 func (p *executionSlots) available(gpu bool) bool {
-	cfg := &paramtable.Get().QueryNodeCfg
+	pt := paramtable.Get()
+	cfg := &pt.QueryNodeCfg
 	// Match the native search executor's capacity, including fractional ratios.
 	size := int(math.Ceil(cfg.MaxReadConcurrency.GetAsFloat() * cfg.CGOPoolSizeRatio.GetAsFloat()))
+	if limit := pt.QueryViewCfg.SchedulerMaxExecutionSlots.GetAsInt(); limit > 0 {
+		size = min(size, limit)
+	}
 	return p.active < max(1, size) && (!gpu || p.gpuAvailable())
 }
 

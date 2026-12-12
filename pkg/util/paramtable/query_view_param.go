@@ -29,6 +29,8 @@ type queryViewConfig struct {
 	HandoffPolicy                          ParamItem `refreshable:"true"`
 	LinearHandoffDuration                  ParamItem `refreshable:"true"`
 	LinearHandoffInitialRatio              ParamItem `refreshable:"true"`
+	SchedulerStartedBurst                  ParamItem `refreshable:"true"`
+	SchedulerMaxExecutionSlots             ParamItem `refreshable:"true"`
 	IDFLazyLoadSealedStats                 ParamItem `refreshable:"true"`
 	IDFSealedStatsLoadConcurrencyRatio     ParamItem `refreshable:"true"`
 	LeaseDuration                          ParamItem `refreshable:"false"`
@@ -68,6 +70,23 @@ func (p *queryViewConfig) init(base *BaseTable) {
 		Doc: "Initial fraction of new plans routed to the target View, in [0,1). Sampled at transition; out-of-range values use immediate handoff for that transition.",
 	}
 	p.LinearHandoffInitialRatio.Init(base.mgr)
+
+	p.SchedulerStartedBurst = ParamItem{
+		Key: "queryView.scheduler.startedBurst", Version: "3.1.0", DefaultValue: "4", Export: true,
+		Doc: "Phase 2 reservations for started requests before serving a waiting request. Lower values shorten the wait. Invalid or nonpositive values use 4.",
+		Formatter: func(v string) string {
+			if getAsInt(v) <= 0 {
+				return p.SchedulerStartedBurst.DefaultValue
+			}
+			return v
+		},
+	}
+	p.SchedulerStartedBurst.Init(base.mgr)
+	p.SchedulerMaxExecutionSlots = ParamItem{
+		Key: "queryView.scheduler.maxExecutionSlots", Version: "3.1.0", DefaultValue: "0", Export: true,
+		Doc: "Caps shared Phase 2 execution slots per QN or SN scheduler. Invalid or nonpositive values keep the pool capacity. GPU limits still apply.",
+	}
+	p.SchedulerMaxExecutionSlots.Init(base.mgr)
 
 	p.IDFLazyLoadSealedStats = ParamItem{
 		Key:          "queryView.idfOracle.lazyLoadSealedStats",

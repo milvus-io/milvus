@@ -99,6 +99,7 @@ func newSQScheduler(serverID int64, queue pendingQueue, observers *metrics.SQSch
 	pt.Watch(pt.QueryNodeCfg.MaxReadConcurrency.Key, s.resizeWatcher)
 	pt.Watch(pt.QueryNodeCfg.CGOPoolSizeRatio.Key, s.resizeWatcher)
 	pt.Watch(pt.QueryNodeCfg.MaxGpuReadConcurrency.Key, s.resizeWatcher)
+	pt.Watch(pt.QueryViewCfg.SchedulerMaxExecutionSlots.Key, s.resizeWatcher)
 	s.wg.Add(2)
 	go s.cancelLoop()
 	go s.dispatchLoop()
@@ -462,6 +463,7 @@ func (s *SQScheduler) Close() {
 	pt.Unwatch(pt.QueryNodeCfg.MaxReadConcurrency.Key, s.resizeWatcher)
 	pt.Unwatch(pt.QueryNodeCfg.CGOPoolSizeRatio.Key, s.resizeWatcher)
 	pt.Unwatch(pt.QueryNodeCfg.MaxGpuReadConcurrency.Key, s.resizeWatcher)
+	pt.Unwatch(pt.QueryViewCfg.SchedulerMaxExecutionSlots.Key, s.resizeWatcher)
 	s.mu.Lock()
 	if !s.closed {
 		s.closed = true

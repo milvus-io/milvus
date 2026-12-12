@@ -70,8 +70,46 @@ func TestFairDispatchSingleSlot(t *testing.T) {
 	}
 }
 
+func TestFairDispatchStartedBurstRefresh(t *testing.T) {
+	setExecutionSlots(t, "1")
+	pt := paramtable.Get()
+	temporaryConfig(t, &pt.QueryNodeCfg.MaxQueueWaitRatio, "0")
+	key := pt.QueryViewCfg.SchedulerStartedBurst.Key
+	t.Cleanup(func() { require.NoError(t, pt.Reset(key)) })
+	for _, tc := range []struct {
+		before, after string
+		want          []string
+	}{
+		{"4", "1", []string{"B"}},
+		{"1", "2", []string{"A", "B"}},
+	} {
+		t.Run(tc.before+"->"+tc.after, func(t *testing.T) {
+			require.NoError(t, pt.Save(key, tc.before))
+			s := NewSQScheduler(727, metrics.StreamingNodeSQScheduler)
+			defer s.Close()
+			events := make(chan dispatchEvent)
+			a := submitGated(t, s, "A", 5, false, events)
+			defer a.Close()
+			first := receive(t, events)
+			b := submitGated(t, s, "B", 1, false, events)
+			defer b.Close()
+			close(first.release)
+			event := receive(t, events)
+			require.Equal(t, "A", event.name) // B has already been bypassed once.
+			require.NoError(t, pt.Save(key, tc.after))
+			for _, want := range tc.want {
+				close(event.release)
+				event = receive(t, events)
+				require.Equal(t, want, event.name)
+			}
+		})
+	}
+}
+
 func TestFairDispatchGPUOpportunity(t *testing.T) {
 	setExecutionSlots(t, "2")
+	burst := &paramtable.Get().QueryViewCfg.SchedulerStartedBurst
+	temporaryConfig(t, burst, "2")
 	temporaryConfig(t, &paramtable.Get().QueryNodeCfg.MaxGpuReadConcurrency, "1")
 	temporaryConfig(t, &paramtable.Get().QueryNodeCfg.MaxQueueWaitRatio, "0")
 	s := NewSQScheduler(724, metrics.QueryNodeSQScheduler)
@@ -87,7 +125,7 @@ func TestFairDispatchGPUOpportunity(t *testing.T) {
 	defer waitGPU.Close()
 	waitCPU := submitGated(t, s, "waiting CPU", 1, false, events)
 	defer waitCPU.Close()
-	for range startedBurst {
+	for range 2 {
 		close(event.release)
 		event = receive(t, events)
 		require.Equal(t, "running CPU", event.name)
@@ -95,6 +133,8 @@ func TestFairDispatchGPUOpportunity(t *testing.T) {
 	close(event.release)
 	event = receive(t, events)
 	require.Equal(t, "waiting CPU", event.name)
+	// The CPU reservation also bypassed the blocked GPU, bringing its count to three.
+	temporaryConfig(t, burst, "3")
 	close(held.release)
 	require.Equal(t, "waiting GPU", receive(t, events).name)
 }
