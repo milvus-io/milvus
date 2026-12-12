@@ -20,6 +20,7 @@ import (
 	"context"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
@@ -402,4 +403,105 @@ func TestResolveWriteSchemaRefreshesAfterRetiredShard(t *testing.T) {
 	require.Same(t, fresh, gotInfo)
 	require.Same(t, wantSchema, gotSchema)
 	require.Equal(t, []string{"s", "a"}, channels)
+}
+
+func TestSplitRouteRetryBoundsStalledAndTotalAttempts(t *testing.T) {
+	origBase, origMax := splitWriteRetryBaseDelay, splitWriteRetryMaxDelay
+	origStalled, origTotal := splitWriteRetryMaxStalledAttempts, splitWriteRetryMaxTotalAttempts
+	splitWriteRetryBaseDelay = time.Microsecond
+	splitWriteRetryMaxDelay = time.Microsecond
+	splitWriteRetryMaxStalledAttempts = 3
+	splitWriteRetryMaxTotalAttempts = 5
+	t.Cleanup(func() {
+		splitWriteRetryBaseDelay, splitWriteRetryMaxDelay = origBase, origMax
+		splitWriteRetryMaxStalledAttempts, splitWriteRetryMaxTotalAttempts = origStalled, origTotal
+	})
+
+	t.Run("stops after stalled update timestamp cap", func(t *testing.T) {
+		cache := NewMockCache(t)
+		stalled := &collectionInfo{CollID: 21, UpdateTimestamp: 100}
+		cache.EXPECT().RemoveCollectionsByID(mock.Anything, int64(21)).Return(nil).Times(4)
+		cache.EXPECT().GetCollectionInfo(mock.Anything, "", "", int64(21)).Return(stalled, nil).Times(4)
+
+		var retry splitRouteRetry
+		for i := 0; i < 3; i++ {
+			got, err := retry.refresh(t.Context(), cache, 21)
+			require.NoError(t, err)
+			require.Same(t, stalled, got)
+		}
+		_, err := retry.refresh(t.Context(), cache, 21)
+		require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	})
+
+	t.Run("resets stalled count on advance and stops at total cap", func(t *testing.T) {
+		cache := NewMockCache(t)
+		var ts uint64 = 100
+		cache.EXPECT().RemoveCollectionsByID(mock.Anything, int64(22)).Return(nil).Times(5)
+		cache.EXPECT().GetCollectionInfo(mock.Anything, "", "", int64(22)).RunAndReturn(func(context.Context, string, string, int64) (*collectionInfo, error) {
+			ts++
+			return &collectionInfo{CollID: 22, UpdateTimestamp: ts}, nil
+		}).Times(5)
+
+		var retry splitRouteRetry
+		for i := 0; i < 5; i++ {
+			_, err := retry.refresh(t.Context(), cache, 22)
+			require.NoError(t, err)
+		}
+		_, err := retry.refresh(t.Context(), cache, 22)
+		require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	})
+
+	t.Run("insert delete and upsert fail fast when routing stalls", func(t *testing.T) {
+		names := []string{"s", "u", "a", "b"}
+		table, err := routing.Compile(names, []*etcdpb.CollectionShardInfo{
+			{State: etcdpb.ShardState_ShardPreparingSplit},
+			{Residues: []uint32{1, 3}},
+			{State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: "s", Residues: []uint32{0}},
+			{State: etcdpb.ShardState_ShardPreparingTarget, PhysicalWriteVchannel: "s", Residues: []uint32{2}},
+		}, 4)
+		require.NoError(t, err)
+		preparing := routing.NewWriteRoute(table)
+		ids := []int64{100, 101, 102, 103}
+		stalled := &collectionInfo{CollID: 1, VChannels: names, WriteRoute: preparing, UpdateTimestamp: 55}
+		wal := &splitRefusalWAL{append: func(msgs []message.MutableMessage) types.AppendResponses {
+			resp := types.NewAppendResponseN(len(msgs))
+			for i := range msgs {
+				resp.Responses[i].Error = status.NewShardFenced("stalled fence")
+			}
+			return resp
+		}}
+		patch := mockey.Mock(streaming.WAL).Return(wal).Build()
+		defer patch.UnPatch()
+
+		for _, op := range []string{"insert", "delete", "upsert"} {
+			t.Run(op, func(t *testing.T) {
+				ut := partialUpdateCASRealPackTestTask(t, ids, ids, ids)
+				stalledInfo := *stalled
+				stalledInfo.CollID = ut.collectionID
+				cache := NewMockCache(t)
+				cache.EXPECT().GetPartitionID(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(int64(12), nil).Maybe()
+				cache.EXPECT().RemoveCollectionsByID(mock.Anything, ut.collectionID).Return(nil).Times(4)
+				cache.EXPECT().GetCollectionInfo(mock.Anything, "", "", ut.collectionID).Return(&stalledInfo, nil).Times(4)
+
+				switch op {
+				case "insert":
+					it := &InsertTask{baseTask: baseTask{MetaCache: cache}, ctx: t.Context(), collectionID: ut.collectionID, vChannels: names, writeRoute: preparing, schema: ut.schema.CollectionSchema, insertMsg: ut.upsertMsg.InsertMsg, result: ut.result}
+					err := it.Execute(t.Context())
+					require.ErrorIs(t, err, merr.ErrServiceNotReady)
+					require.ErrorIs(t, merr.Error(it.result.Status), merr.ErrServiceNotReady)
+				case "delete":
+					dt := &DeleteTask{baseTask: baseTask{MetaCache: cache}, ctx: t.Context(), ts: 123, collectionID: ut.collectionID, req: &milvuspb.DeleteRequest{CollectionName: "c", Expr: "pk >= 100"}, vChannels: preparing.Channels, writeRoute: preparing, primaryKeys: partialUpdateCASIDs(ids), idAllocator: &mockIDAllocatorInterface{}}
+					require.ErrorIs(t, dt.Execute(t.Context()), merr.ErrServiceNotReady)
+				case "upsert":
+					ut.MetaCache = cache
+					ut.vChannels = names
+					ut.writeRoute = preparing
+					ut.req.PartialUpdate = false
+					ut.partialState = nil
+					ut.partialUpdateCASGroups = nil
+					require.ErrorIs(t, ut.Execute(t.Context()), merr.ErrServiceNotReady)
+				}
+			})
+		}
+	})
 }
