@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <functional>
 #include <future>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -31,6 +32,7 @@
 
 #include "arrow/api.h"
 #include "arrow/filesystem/localfs.h"
+#include "common/ChunkWriter.h"
 #include "common/Common.h"
 #include "common/FieldMeta.h"
 #include "common/Geometry.h"
@@ -41,6 +43,7 @@
 #include "mmap/SparseVortexFileSystem.h"
 #include "milvus-storage/column_groups.h"
 #include "milvus-storage/filesystem/fs.h"
+#include "milvus-storage/format/column_group_writer.h"
 #include "milvus-storage/format/vortex/vortex_types.h"
 #include "milvus-storage/format/vortex/vortex_writer.h"
 #include "milvus-storage/properties.h"
@@ -226,6 +229,15 @@ CheckSparseVortexFileBacking(SparseVortexFileBacking backing) {
 }
 
 VortexColumn::FileInfo
+ManifestFileInfo(const milvus_storage::api::ColumnGroupFile& file) {
+    return {file.path,
+            file.start_index,
+            file.end_index,
+            file.Get<uint64_t>(milvus_storage::api::kPropertyFileSize, 0),
+            file.Get<uint64_t>(milvus_storage::api::kPropertyFooterSize, 0)};
+}
+
+VortexColumn::FileInfo
 WriteVortexFile(const std::string& path,
                 const std::shared_ptr<arrow::Schema>& schema,
                 const milvus_storage::api::Properties& properties,
@@ -246,17 +258,7 @@ WriteVortexFile(const std::string& path,
     EXPECT_TRUE(writer->Flush().ok());
     auto close_result = writer->Close();
     EXPECT_TRUE(close_result.ok());
-    auto cg_file = close_result.ValueOrDie();
-
-    VortexColumn::FileInfo info;
-    info.path = path;
-    info.start_index = begin;
-    info.end_index = begin + 16;
-    info.file_size =
-        cg_file.Get<uint64_t>(milvus_storage::api::kPropertyFileSize, 0);
-    info.footer_size =
-        cg_file.Get<uint64_t>(milvus_storage::api::kPropertyFooterSize, 0);
-    return info;
+    return ManifestFileInfo(close_result.ValueOrDie());
 }
 
 VortexColumn::FileInfo
@@ -276,10 +278,8 @@ WriteVortexBatches(
         return {};
     }
     auto writer = std::move(writer_result).ValueOrDie();
-    int64_t rows = 0;
     for (const auto& batch : batches) {
         EXPECT_TRUE(writer->Write(batch).ok());
-        rows += batch->num_rows();
     }
     EXPECT_TRUE(writer->Flush().ok());
     auto close_result = writer->Close();
@@ -287,17 +287,7 @@ WriteVortexBatches(
     if (!close_result.ok()) {
         return {};
     }
-    auto cg_file = close_result.ValueOrDie();
-
-    VortexColumn::FileInfo info;
-    info.path = path;
-    info.start_index = 0;
-    info.end_index = rows;
-    info.file_size =
-        cg_file.Get<uint64_t>(milvus_storage::api::kPropertyFileSize, 0);
-    info.footer_size =
-        cg_file.Get<uint64_t>(milvus_storage::api::kPropertyFooterSize, 0);
-    return info;
+    return ManifestFileInfo(close_result.ValueOrDie());
 }
 
 std::vector<int32_t>
@@ -735,17 +725,7 @@ WriteNullableVortexFile(const std::string& path,
     EXPECT_TRUE(writer->Flush().ok());
     auto close_result = writer->Close();
     EXPECT_TRUE(close_result.ok());
-    auto cg_file = close_result.ValueOrDie();
-
-    VortexColumn::FileInfo info;
-    info.path = path;
-    info.start_index = begin;
-    info.end_index = begin + kNullableRows;
-    info.file_size =
-        cg_file.Get<uint64_t>(milvus_storage::api::kPropertyFileSize, 0);
-    info.footer_size =
-        cg_file.Get<uint64_t>(milvus_storage::api::kPropertyFooterSize, 0);
-    return info;
+    return ManifestFileInfo(close_result.ValueOrDie());
 }
 
 ColumnInterface::TargetType
@@ -1735,10 +1715,21 @@ TEST(VortexColumnTest, MultiFileTakeAndScan) {
          "_" + std::to_string(reinterpret_cast<uintptr_t>(properties.get())));
     std::filesystem::create_directories(dir);
 
-    auto file0 =
-        WriteVortexFile((dir / "cg0.vx").string(), schema, *properties, 0);
-    auto file1 =
-        WriteVortexFile((dir / "cg1.vx").string(), schema, *properties, 16);
+    (*properties)[PROPERTY_WRITER_FILE_ROLLING_SIZE] = uint64_t{1};
+    auto group = std::make_shared<milvus_storage::api::ColumnGroup>();
+    group->columns = schema->field_names();
+    group->format = "vortex";
+    auto writer = milvus_storage::api::ColumnGroupWriter::create(
+        dir.string(), 0, group, schema, properties);
+    ASSERT_TRUE(writer.ok()) << writer.status();
+    ASSERT_TRUE((*writer)->Write(MakeRecordBatch(0, 16)).ok());
+    ASSERT_TRUE((*writer)->Flush().ok());  // roll the first file
+    ASSERT_TRUE((*writer)->Write(MakeRecordBatch(16, 16)).ok());
+    auto closed = (*writer)->Close();
+    ASSERT_TRUE(closed.ok()) << closed.status();
+    ASSERT_EQ(closed->size(), 2);
+    const auto file0 = ManifestFileInfo((*closed)[0]);
+    const auto file1 = ManifestFileInfo((*closed)[1]);
     auto column_group = MakeColumnGroup(
         {file0, file1}, properties, {std::to_string(kIntFieldId)});
 
@@ -1912,18 +1903,100 @@ TEST(VortexColumnTest, MultiFileTakeAndScan) {
     std::filesystem::remove_all(dir);
 }
 
-TEST(VortexColumnTest, RejectsNonContiguousFileRanges) {
+TEST(VortexColumnTest, ManifestSlicesUsePhysicalFileRows) {
     auto properties =
         std::make_shared<milvus_storage::api::Properties>(MakeProperties());
-    std::vector<VortexColumn::FileInfo> files{
-        VortexColumn::FileInfo{"unused0.vx", 0, 16, 0, 0},
-        VortexColumn::FileInfo{"unused1.vx", 17, 33, 0, 0},
-    };
+    const auto dir =
+        std::filesystem::temp_directory_path() /
+        ("milvus_vortex_manifest_slices_" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    const FieldId id(kStringFieldId);
+    const auto name = std::to_string(id.get());
+    const auto schema =
+        arrow::schema({arrow::field(name, arrow::utf8(), true)});
+    const auto type = DataType::VARCHAR;
+    const auto array = BuildNullableArray(type, 0, 16);
+    auto first =
+        WriteVortexBatches((dir / "source.vx").string(),
+                           schema,
+                           *properties,
+                           {arrow::RecordBatch::Make(schema, 16, {array})});
+    auto second = first;
+    // Two slices of one physical file, intentionally in reverse physical order.
+    first.start_index = 8;
+    first.end_index = 12;
+    second.start_index = 2;
+    second.end_index = 6;
+    auto group = MakeColumnGroup({first, second}, properties, {name});
+    VortexColumn column(
+        id, MakeNullableFieldMeta(id, type), name, properties, group);
+    const std::vector<int64_t> physical{8, 9, 10, 11, 2, 3, 4, 5};
+    ASSERT_EQ(column.NumRows(), physical.size());
+    auto scan = column.Scan(nullptr,
+                            ColumnInterface::ScanOptions::ForData(
+                                0,
+                                ColumnInterface::TargetType::StringView,
+                                ScanPinPolicy::AllCells));
+    scan->Seek(1);
+    for (int64_t pos = 1; pos < static_cast<int64_t>(physical.size());) {
+        ColumnInterface::ScanBatch batch;
+        ASSERT_TRUE(scan->Next(
+            32, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        ASSERT_EQ(batch.row_id_start, pos);
+        ASSERT_GT(batch.size, 0);
+        ASSERT_LE(pos + batch.size, physical.size());
+        for (int64_t i = 0; i < batch.size; ++i) {
+            const auto row = physical[pos + i];
+            EXPECT_EQ(IsScanRowValid(batch, i), ExpectedValid(row));
+            if (ExpectedValid(row)) {
+                EXPECT_EQ(batch.values.data_as<std::string_view>()[i],
+                          ExpectedString(type, row));
+            }
+        }
+        pos += batch.size;
+    }
+    const std::vector<int64_t> offsets{7, 0, 4, 1, 4};
+    for (auto policy : {TakePinPolicy::CurrentCell, TakePinPolicy::Batch}) {
+        auto result = column.Take(
+            nullptr,
+            {ColumnInterface::OffsetView::From(offsets.data(), offsets.size()),
+             ColumnInterface::TargetType::StringView,
+             nullptr,
+             policy});
+        for (size_t i = 0; i < offsets.size(); ++i) {
+            const auto row = physical[offsets[i]];
+            const auto item = result->Get<std::string_view>(i);
+            EXPECT_EQ(item.is_valid, ExpectedValid(row));
+            if (item.is_valid) {
+                ASSERT_TRUE(item.value.has_value());
+                EXPECT_EQ(*item.value, ExpectedString(type, row));
+            }
+        }
+    }
+    column.BulkIsValid(
+        nullptr,
+        [&](bool valid, size_t i) {
+            EXPECT_EQ(valid, ExpectedValid(physical[offsets[i]]));
+        },
+        offsets.data(),
+        offsets.size());
+    const auto options = ColumnInterface::ScanOptions::ForUnary(
+        1, proto::plan::OpType::Equal, StringValue(ExpectedString(type, 3)));
+    EXPECT_EQ(CollectFilteredRowIdPayload(column, options, 7),
+              (std::vector<int64_t>{1, 5, 7}));  // two NULLs, one match
 
-    EXPECT_THROW(
-        MakeColumnGroup(
-            std::move(files), properties, {std::to_string(kIntFieldId)}),
-        std::exception);
+    for (const auto& [start, end] :
+         {std::pair{-1, 2}, {2, 2}, {3, 2}, {0, 17}}) {
+        second.start_index = start;
+        second.end_index = end;
+        EXPECT_THROW(MakeColumnGroup({second}, properties, {name}),
+                     SegcoreError);
+    }
+    second.start_index = 0;
+    second.end_index = std::numeric_limits<int64_t>::max();
+    EXPECT_THROW(MakeColumnGroup({first, second}, properties, {name}),
+                 SegcoreError);
+    std::filesystem::remove_all(dir);
 }
 
 TEST(VortexColumnTest, TakePinPoliciesControlSourceLifetime) {
@@ -1950,8 +2023,6 @@ TEST(VortexColumnTest, TakePinPoliciesControlSourceLifetime) {
             schema,
             *properties,
             {arrow::RecordBatch::Make(schema, 2, {std::move(array)})});
-        file.start_index += 2 * file_id;
-        file.end_index += 2 * file_id;
         files.push_back(std::move(file));
     }
     auto group = MakeColumnGroup(files, properties, {field_name});
@@ -2679,6 +2750,134 @@ CheckArrayValueViewReads(const VortexColumn& column,
 
 }  // namespace
 
+TEST(VortexColumnTest, OrdinaryStructChildUsesRawProjection) {
+    auto properties =
+        std::make_shared<milvus_storage::api::Properties>(MakeProperties());
+    const auto dir = MakeVortexTestDir("vortex_struct_projection", properties);
+    const FieldId id(301);
+    const FieldMeta meta(FieldName("items[score]"),
+                         id,
+                         DataType::ARRAY,
+                         DataType::INT64,
+                         true,
+                         true,
+                         std::nullopt,
+                         "events[score]");
+    arrow::Int64Builder builder;
+    ASSERT_TRUE(builder.Append(7).ok());
+    ASSERT_TRUE(builder.AppendNull().ok());
+    ASSERT_TRUE(builder.AppendValues({23, 41}).ok());
+    auto scores = builder.Finish().ValueOrDie();
+    ASSERT_TRUE(builder.AppendValues({1, 2, 3, 4}).ok());
+    auto unused = builder.Finish().ValueOrDie();
+    const std::vector<std::string> children{"unused", "score"};
+    const auto null_last = arrow::Buffer::FromString(std::string(1, '\x07'));
+    auto singletons =
+        arrow::StructArray::Make({unused, scores}, children, null_last, 1)
+            .ValueOrDie();
+    auto objects =
+        arrow::StructArray::Make({unused, scores}, children).ValueOrDie();
+    arrow::Int32Builder offsets;
+    ASSERT_TRUE(offsets.AppendValues({0, 2, 2, 4, 4}).ok());
+    auto lists = arrow::ListArray::FromArrays(*offsets.Finish().ValueOrDie(),
+                                              *objects,
+                                              arrow::default_memory_pool(),
+                                              null_last,
+                                              1)
+                     .ValueOrDie();
+    for (const auto& source : arrow::ArrayVector{singletons, lists}) {
+        SCOPED_TRACE(source->type()->ToString());
+        auto schema = arrow::schema({arrow::field("events", source->type())});
+        auto file = WriteVortexBatches(
+            (dir / (source == lists ? "list.vx" : "struct.vx")).string(),
+            schema,
+            *properties,
+            {arrow::RecordBatch::Make(schema, 4, {source})});
+        auto group = MakeColumnGroup({file}, properties, {"events"});
+        VortexColumn column(
+            id, meta, "events", properties, group, std::nullopt, true);
+        auto raw = std::static_pointer_cast<arrow::ListArray>(
+            storage::NormalizeArrowForChunkWriter({source}, meta, "events")
+                .front());
+        auto values =
+            std::static_pointer_cast<arrow::Int64Array>(raw->values());
+        const std::vector<int64_t> order{3, 1, 0, 2, 0};
+        CheckArrayValueViewReads(
+            column,
+            order,
+            [&](int64_t row) { return raw->IsValid(row); },
+            [&](const ArrayValueView& view, int64_t row) {
+                ASSERT_EQ(view.size(), raw->value_length(row));
+                for (int64_t i = 0; i < view.size(); ++i) {
+                    const auto flat = raw->value_offset(row) + i;
+                    ASSERT_EQ(view.is_valid(i), values->IsValid(flat));
+                    if (view.is_valid(i)) {
+                        EXPECT_EQ(view.get_data_unchecked<int64_t>(i),
+                                  values->Value(flat));
+                    }
+                }
+            });
+        auto validity = column.Take(
+            nullptr,
+            {OffsetView::From(order.data(), order.size()), TargetType::None});
+        ASSERT_NE(validity, nullptr);
+        for (size_t i = 0; i < order.size(); ++i) {
+            EXPECT_EQ(validity->IsValid(i), raw->IsValid(order[i]));
+            EXPECT_EQ(column.IsValid(nullptr, order[i]),
+                      raw->IsValid(order[i]));
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
+TEST(VortexColumnTest, OrdinaryStructRejectsInvalidFooterBinding) {
+    auto properties =
+        std::make_shared<milvus_storage::api::Properties>(MakeProperties());
+    const auto dir = MakeVortexTestDir("vortex_invalid_struct", properties);
+    const FieldId id(301);
+    const FieldMeta meta(FieldName("items[score]"),
+                         id,
+                         DataType::ARRAY,
+                         DataType::INT64,
+                         true,
+                         true,
+                         std::nullopt,
+                         "events[score]");
+    arrow::Int64Builder ints;
+    ASSERT_TRUE(ints.Append(7).ok());
+    auto number = ints.Finish().ValueOrDie();
+    arrow::StringBuilder strings;
+    ASSERT_TRUE(strings.Append("seven").ok());
+    auto word = strings.Finish().ValueOrDie();
+    const arrow::ArrayVector invalid{
+        BuildInt64ListArray({std::vector<std::optional<int64_t>>{7}}),
+        arrow::StructArray::Make({number}, std::vector<std::string>{"other"})
+            .ValueOrDie(),
+        arrow::StructArray::Make({word}, std::vector<std::string>{"score"})
+            .ValueOrDie()};
+    for (size_t i = 0; i < invalid.size(); ++i) {
+        SCOPED_TRACE(invalid[i]->type()->ToString());
+        auto schema =
+            arrow::schema({arrow::field("events", invalid[i]->type())});
+        auto file = WriteVortexBatches(
+            (dir / (std::to_string(i) + ".vx")).string(),
+            schema,
+            *properties,
+            {arrow::RecordBatch::Make(schema, 1, {invalid[i]})});
+        auto group = MakeColumnGroup({file}, properties, {"events"});
+        try {
+            VortexColumn column(
+                id, meta, "events", properties, group, std::nullopt, true);
+            FAIL() << "invalid Struct binding was accepted";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), ErrorCode::DataFormatBroken);
+            EXPECT_NE(std::string(error.what()).find("score"),
+                      std::string::npos);
+        }
+    }
+    std::filesystem::remove_all(dir);
+}
+
 // Single-level element-nullable Array<Int64> stored as a native Arrow list,
 // split over two Vortex files.
 //   0 [10, NULL, 30]   1 [NULL]   2 NULL row
@@ -2706,8 +2905,6 @@ TEST(VortexColumnTest, ElementNullableArrayScanAndTake) {
              std::vector<std::optional<int64_t>>{},
              std::vector<std::optional<int64_t>>{60}}),
         *properties);
-    second.start_index = 3;
-    second.end_index = 6;
 
     auto column_group = MakeColumnGroup(
         {first, second}, properties, {std::to_string(field_id)});
@@ -2813,14 +3010,13 @@ TEST(VortexColumnTest, NestedArrayValidityAtEveryLevel) {
         MakeVortexTestDir("milvus_vortex_nested_validity_test", properties);
     using Leaf = std::vector<std::optional<int64_t>>;
     using Row = std::vector<std::optional<Leaf>>;
-    auto file = WriteSingleColumnVortexFile(
-        dir / "nested.vx",
-        field_id,
+    auto nested = std::static_pointer_cast<arrow::ListArray>(
         BuildInt64NestedArray({Row{Leaf{1, std::nullopt}, std::nullopt, Leaf{}},
                                std::nullopt,
                                Row{},
-                               Row{Leaf{std::nullopt}, Leaf{4, 5}}}),
-        *properties);
+                               Row{Leaf{std::nullopt}, Leaf{4, 5}}}));
+    auto file = WriteSingleColumnVortexFile(
+        dir / "nested.vx", field_id, nested, *properties);
     auto column_group =
         MakeColumnGroup({file}, properties, {std::to_string(field_id)});
 
@@ -2900,6 +3096,36 @@ TEST(VortexColumnTest, NestedArrayValidityAtEveryLevel) {
         },
         "ArrayView scan");
 
+    // The same rows stored under a physical Struct parent keep all three
+    // validity levels, not just the outer row bitmap.
+    auto objects = arrow::StructArray::Make({nested->values()},
+                                            std::vector<std::string>{"tags"})
+                       .ValueOrDie();
+    auto parent = arrow::ListArray::FromArrays(*nested->offsets(),
+                                               *objects,
+                                               arrow::default_memory_pool(),
+                                               nested->null_bitmap(),
+                                               nested->null_count())
+                      .ValueOrDie();
+    auto schema = arrow::schema({arrow::field("events", parent->type())});
+    auto parent_file = WriteVortexBatches(
+        (dir / "struct.vx").string(),
+        schema,
+        *properties,
+        {arrow::RecordBatch::Make(schema, parent->length(), {parent})});
+    field_schema.set_name("items[tags]");
+    field_schema.set_external_field("events[tags]");
+    VortexColumn projected(
+        FieldId(field_id),
+        FieldMeta::ParseFrom(field_schema),
+        "events",
+        properties,
+        MakeColumnGroup({parent_file}, properties, {"events"}),
+        std::nullopt,
+        true);
+    CheckArrayValueViewReads(
+        projected, offsets, [](int64_t row) { return row != 1; }, check_row);
+
     std::filesystem::remove_all(dir);
 }
 
@@ -2923,8 +3149,6 @@ TEST(VortexColumnTest, NativeListStructElementOffsets) {
         field_id,
         BuildInt64NestedArray({Row{Leaf{}, Leaf{4}, Leaf{5}}}),
         *properties);
-    second.start_index = 3;
-    second.end_index = 4;
     auto column_group = MakeColumnGroup(
         {first, second}, properties, {std::to_string(field_id)});
 
@@ -3086,6 +3310,35 @@ TEST(VortexColumnTest, RecursiveArrayUsesExactTargetType) {
                         std::to_string(field_id),
                         properties,
                         column_group);
+
+    // Even an all-NULL file must match the declared LIST depth and leaf type.
+    const std::vector<std::shared_ptr<arrow::DataType>> invalid_types{
+        arrow::binary(),
+        arrow::list(arrow::int64()),
+        arrow::list(arrow::list(arrow::list(arrow::int64()))),
+        arrow::list(arrow::list(arrow::int32()))};
+    for (size_t i = 0; i < invalid_types.size(); ++i) {
+        SCOPED_TRACE(invalid_types[i]->ToString());
+        auto invalid = arrow::MakeArrayOfNull(invalid_types[i], 1).ValueOrDie();
+        EXPECT_THROW(create_chunk(field_meta,
+                                  storage::NormalizeArrowForChunkWriter(
+                                      {invalid}, field_meta)),
+                     SegcoreError);
+        auto file = WriteSingleColumnVortexFile(
+            dir / (std::to_string(i) + ".vx"), field_id, invalid, *properties);
+        auto group =
+            MakeColumnGroup({file}, properties, {std::to_string(field_id)});
+        try {
+            VortexColumn bad(FieldId(field_id),
+                             field_meta,
+                             std::to_string(field_id),
+                             properties,
+                             group);
+            ADD_FAILURE() << "invalid ARRAY footer was accepted";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), ErrorCode::DataFormatBroken);
+        }
+    }
 
     auto check_row = [](ArrayValueView value, int64_t row) {
         ASSERT_TRUE(value.is_nested_array());
@@ -3273,9 +3526,6 @@ TEST(VortexColumnTest, MixedFileRepresentationsNormalizePerFile) {
                                               normalized_schema,
                                               *properties,
                                               {normalized_batch});
-    normalized_file.start_index = direct_file.end_index;
-    normalized_file.end_index =
-        normalized_file.start_index + normalized_batch->num_rows();
     auto column_group = MakeColumnGroup({direct_file, normalized_file},
                                         properties,
                                         {std::to_string(timestamp_field_id),

@@ -127,8 +127,8 @@ class SealedJsonTakeTest
                 const auto file = std::move(closed).ValueOrDie();
                 VortexColumn::FileInfo info;
                 info.path = path;
-                info.start_index = start;
-                info.end_index = start + 4;
+                info.start_index = file.start_index;
+                info.end_index = file.end_index;
                 info.file_size = file.Get<uint64_t>(
                     milvus_storage::api::kPropertyFileSize, 0);
                 info.footer_size = file.Get<uint64_t>(

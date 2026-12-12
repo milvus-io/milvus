@@ -61,7 +61,8 @@ class VortexColumn final : public ChunkStorage {
         std::string field_name,
         std::shared_ptr<const milvus_storage::api::Properties> properties,
         std::shared_ptr<VortexColumnGroup> column_group,
-        std::optional<size_t> data_byte_size = std::nullopt);
+        std::optional<size_t> data_byte_size = std::nullopt,
+        bool from_struct_parent = false);
 
     ~VortexColumn() override;
 
@@ -275,6 +276,14 @@ class VortexColumn final : public ChunkStorage {
     FileState
     BuildFileState(const VortexColumnGroup::FileState& group_file) const;
 
+    void
+    ValidateSourceArray(const std::shared_ptr<arrow::Array>& array) const;
+
+    std::string_view
+    StructParentName() const {
+        return struct_child_.empty() ? std::string_view{} : field_name_;
+    }
+
     bool
     SupportsDirectDataScan(int64_t file_id) const;
 
@@ -338,7 +347,7 @@ class VortexColumn final : public ChunkStorage {
     TakeArrowFromFile(
         milvus::OpContext* op_ctx,
         int64_t chunk_id,
-        const std::vector<int64_t>& offsets,
+        const std::vector<int64_t>& file_offsets,
         std::shared_ptr<cachinglayer::CellAccessor<
             milvus_storage::vortex::VortexCellGuard>> pin = nullptr) const;
 
@@ -354,6 +363,8 @@ class VortexColumn final : public ChunkStorage {
     FieldMeta field_meta_;
     DataType data_type_;
     std::string field_name_;
+    // Only registered ordinary external Struct children read a physical parent.
+    std::string struct_child_;
     std::shared_ptr<const milvus_storage::api::Properties>
         local_format_properties_;
     std::shared_ptr<VortexColumnGroup> column_group_;

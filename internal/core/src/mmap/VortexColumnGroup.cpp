@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <atomic>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <string_view>
 #include <utility>
@@ -110,24 +111,6 @@ VortexColumnGroup::VortexColumnGroup(
     AssertInfo(!field_names.empty(), "vortex column group has no fields");
     AssertInfo(logical_field_count > 0,
                "vortex column group has no logical fields");
-    int64_t expected_start = 0;
-    for (const auto& file : files) {
-        if (file.start_index != expected_start) {
-            ThrowInfo(ErrorCode::DataFormatBroken,
-                      "vortex file {} starts at {}, expected {}",
-                      file.path,
-                      file.start_index,
-                      expected_start);
-        }
-        if (file.end_index <= file.start_index) {
-            ThrowInfo(ErrorCode::DataFormatBroken,
-                      "vortex file {} has invalid row range [{}, {})",
-                      file.path,
-                      file.start_index,
-                      file.end_index);
-        }
-        expected_start = file.end_index;
-    }
     files_.reserve(files.size());
     num_rows_until_chunk_.reserve(files.size() + 1);
     num_rows_until_chunk_.push_back(0);
@@ -135,6 +118,19 @@ VortexColumnGroup::VortexColumnGroup(
 
     for (size_t file_index = 0; file_index < files.size(); ++file_index) {
         const auto& file = files[file_index];
+        if (file.start_index < 0 || file.end_index <= file.start_index) {
+            ThrowInfo(ErrorCode::DataFormatBroken,
+                      "vortex file {} has invalid row range [{}, {})",
+                      file.path,
+                      file.start_index,
+                      file.end_index);
+        }
+        const auto rows = file.end_index - file.start_index;
+        if (rows > std::numeric_limits<int64_t>::max() - row_prefix) {
+            ThrowInfo(ErrorCode::DataFormatBroken,
+                      "vortex manifest row count overflows at file {}",
+                      file.path);
+        }
         auto fs_result = milvus_storage::FilesystemCache::getInstance().get(
             properties, file.path);
         if (!fs_result.ok()) {
@@ -154,8 +150,7 @@ VortexColumnGroup::VortexColumnGroup(
 
         FileState state;
         state.path = file.path;
-        state.start_index = file.start_index;
-        state.end_index = file.end_index;
+        state.file_row_start = file.start_index;
         const auto resolved_path = uri_result.ValueOrDie().key;
         auto source_fs = fs_result.ValueOrDie();
         state.sparse_path = MakeSparseVortexPath(resolved_path);
@@ -216,6 +211,14 @@ VortexColumnGroup::VortexColumnGroup(
                             file.path));
         }
         auto planner = std::move(planner_result).ValueOrDie();
+        if (static_cast<uint64_t>(file.end_index) > planner->rows()) {
+            ThrowInfo(ErrorCode::DataFormatBroken,
+                      "vortex file {} row range [{}, {}) exceeds {} file rows",
+                      file.path,
+                      file.start_index,
+                      file.end_index,
+                      planner->rows());
+        }
 
         state.field_planners.reserve(field_names.size());
         for (const auto& field_name : field_names) {
@@ -314,19 +317,8 @@ VortexColumnGroup::VortexColumnGroup(
             translater = std::move(translater_result).ValueOrDie();
         state.slot = cachinglayer::Manager::GetInstance().CreateCacheSlot(
             std::move(translater), op_ctx);
-        const auto rows = static_cast<int64_t>(planner->rows());
-
-        if (file.end_index - file.start_index != rows) {
-            ThrowInfo(ErrorCode::DataFormatBroken,
-                      "vortex file {} row range [{}, {}) does not match "
-                      "reader rows {}",
-                      state.path,
-                      file.start_index,
-                      file.end_index,
-                      rows);
-        }
-
-        row_prefix = file.end_index;
+        // Segment rows concatenate manifest slices in order, not whole files.
+        row_prefix += rows;
         num_rows_until_chunk_.push_back(row_prefix);
         files_.emplace_back(std::move(state));
     }
