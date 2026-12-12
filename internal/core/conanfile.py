@@ -1,5 +1,6 @@
 import json
 import os
+import tempfile
 
 from conan import ConanFile
 from conan.errors import ConanInvalidConfiguration
@@ -120,6 +121,13 @@ class MilvusConan(ConanFile):
             self.options["libcurl"].with_ssl = "openssl"
         self.options["arrow"].with_azure = True
 
+    @property
+    def _system_openssl_ref(self):
+        version = self.conf.get("user.milvus:system_openssl_version")
+        # Conan's default shared-library package IDs discard the patch number.
+        # Keep it in the channel so a consumer cannot reuse newer ELF symbols.
+        return f"openssl/{version}@milvus/system-{version}" if version else None
+
     def requirements(self):
         # Public necessary-literal API; Arrow and gRPC must use the same RE2.
         self.requires(
@@ -130,7 +138,11 @@ class MilvusConan(ConanFile):
         # In Conan 1.x, the consumer's requires implicitly override transitive versions.
         # In Conan 2.x, force=True must be explicit.
         self.requires("boost/1.83.0#4e8a94ac1b88312af95eded83cd81ca8", force=True)
-        self.requires("openssl/3.3.2#9f9f130d58e7c13e76bb8a559f0a6a8b", force=True)
+        self.requires(
+            self._system_openssl_ref
+            or "openssl/3.3.2#9f9f130d58e7c13e76bb8a559f0a6a8b",
+            force=True,
+        )
         self.requires(
             "protobuf/5.27.0@milvus/dev#42f031a96d21c230a6e05bcac4bdd633", force=True
         )
@@ -193,6 +205,12 @@ class MilvusConan(ConanFile):
     def validate(self):
         # Profiles and command-line options can override default_options.
         # Reject a partially static runtime before generating linker inputs.
+        system_openssl = self._system_openssl_ref
+        ref = self.dependencies["openssl"].ref
+        if system_openssl and str(ref) != system_openssl:
+            raise ConanInvalidConfiguration(
+                f"WITH_SSL=system requires {system_openssl}, got {ref}"
+            )
         for dep in self.dependencies.host.values():
             if dep.ref.name.startswith("aws-") and not dep.options.get_safe("shared"):
                 raise ConanInvalidConfiguration(
@@ -209,6 +227,14 @@ class MilvusConan(ConanFile):
         deps.set_property("libavrocpp", "cmake_target_name", "libavrocpp::libavrocpp")
         deps.generate()
         tc = CMakeToolchain(self)
+        openssl = self.dependencies["openssl"]
+        system_openssl = self._system_openssl_ref
+        if system_openssl:
+            # cgo uses this same prefix for its compiler and linker flags.
+            with tempfile.TemporaryDirectory(dir=self.generators_folder) as tmp:
+                link = os.path.join(tmp, "system-openssl")
+                os.symlink(openssl.package_folder, link)
+                os.replace(link, os.path.join(self.generators_folder, "system-openssl"))
         tc.variables["MILVUS_CONAN_SANITIZER"] = self.conf.get(
             "user.milvus:sanitizer", default="none"
         )
@@ -218,6 +244,9 @@ class MilvusConan(ConanFile):
         # In Conan 2, we use generators_folder (cmake_build/conan/) parent to get cmake_build/lib.
         build_dir = os.path.join(self.generators_folder, "..")
         for dep in self.dependencies.values():
+            if system_openssl and dep.ref.name == "openssl":
+                # The runtime image supplies these libraries.
+                continue
             if dep.package_folder:
                 copy(
                     self,

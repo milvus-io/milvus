@@ -47,7 +47,7 @@ fi
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo"
-unset GOFIPS140 MILVUS_FIPS_ENABLED MAKEFLAGS MFLAGS USE_ASAN USE_TSAN WITH_GPU
+unset GOFIPS140 MILVUS_FIPS_ENABLED MAKEFLAGS MFLAGS USE_ASAN USE_TSAN WITH_GPU WITH_SSL
 
 # Inspect the tags actually passed to the Go compiler with caller-supplied tags.
 plan=$(make -n build-go MILVUS_FIPS_ENABLED=ON 'MILVUS_GO_BUILD_TAGS=dynamic custom')
@@ -81,8 +81,9 @@ printf '%s\n' conan >"$conan/fips.so"
 printf '%s\n' legacy >"$conan/legacy.so"
 printf '%s\n' validated >"$provider/fips.so"
 printf '%s\n' pedantic >"$provider/$module_config"
-printf '#!/bin/sh\nexit 0\n' >fake-bin/ldd
-printf '#!/bin/sh\necho "$1" >> "$OPENSSL_TEST_LOG"\n' >fake-bin/openssl
+touch "$conan/../libssl.so.3" "$conan/../libcrypto.so.3"
+printf '#!/bin/sh\necho "libssl.so.3 => /lib/libssl.so.3"\necho "libcrypto.so.3 => /lib/libcrypto.so.3"\necho "$MOCK_OPENSSL_ERROR"\n' >fake-bin/ldd
+printf '#!/bin/sh\necho "$1" >> "$OPENSSL_TEST_LOG"\n[ "$1" != info ] || echo "/usr/lib/ossl-modules"\n' >fake-bin/openssl
 chmod +x fake-bin/{ldd,openssl}
 export PATH="$scratch/fake-bin:$PATH" OPENSSL_TEST_LOG="$scratch/openssl.log"
 export GOPATH="$scratch/gopath" LIBRARY_PATH="$scratch/lib"
@@ -97,6 +98,7 @@ test_image_install() {
             if (index(cmd, "openssl fipsinstall")) print cmd
         }' "$repo/build/docker/milvus/$image/Dockerfile")
         [[ -n "$command" ]] || { echo "Missing provider install in $image" >&2; exit 1; }
+        [[ ! -L lib/ossl-modules ]] || rm lib/ossl-modules
         : >"$OPENSSL_TEST_LOG"
         status=0
         sh -ec "${command//\/milvus\//.\/}" || status=$?
@@ -130,6 +132,20 @@ cmp "$conan/fips.so" lib/ossl-modules/fips.so
 cmp "$conan/legacy.so" lib/ossl-modules/legacy.so
 test ! -e "configs/ssl/$module_config"
 test_image_install fipsinstall
+
+WITH_SSL=system MILVUS_FIPS_ENABLED=ON bash "$repo/scripts/install_milvus.sh"
+cmp "$provider/fips.so" lib/ossl-modules/fips.so
+test_image_install ""
+for lib in libssl libcrypto; do
+    touch "lib/$lib.so.3"
+    test_image_install "" 1
+    rm "lib/$lib.so.3"
+done
+WITH_SSL=system bash "$repo/scripts/install_milvus.sh"
+[[ ! -e lib/libssl.so.3 && ! -e lib/libcrypto.so.3 && ! -e lib/ossl-modules ]]
+test_image_install info
+[[ $(readlink lib/ossl-modules) == /usr/lib/ossl-modules ]]
+MOCK_OPENSSL_ERROR="libssl.so.3: version 'OPENSSL_3.2.0' not found" test_image_install "" 1
 
 MILVUS_FIPS_ENABLED=ON bash "$repo/scripts/install_milvus.sh"
 rm -rf -- "$conan"

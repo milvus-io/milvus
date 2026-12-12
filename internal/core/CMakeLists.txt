@@ -144,6 +144,11 @@ set( CMAKE_BUILD_RPATH "${CMAKE_BINARY_DIR}/lib" )
 # CMakeDeps generates <pkg>-config.cmake files for find_package()
 list( APPEND CMAKE_MODULE_PATH ${CMAKE_BINARY_DIR}/conan )
 
+# Conan resolves every native OpenSSL consumer before this configure step.
+if(WITH_SSL AND (NOT WITH_SSL STREQUAL "system" OR NOT EXISTS "${CMAKE_BINARY_DIR}/conan/system-openssl"))
+    message(FATAL_ERROR "Prepare the dependency graph with make WITH_SSL=system")
+endif()
+
 find_package(Protobuf REQUIRED)
 find_package(Boost REQUIRED)
 find_package(glog REQUIRED)

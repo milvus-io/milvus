@@ -40,6 +40,18 @@ unameOut="$(uname -s)"
 
 case "${unameOut}" in
     Linux*)
+      # The loader searches these directories before the system installation.
+      if [[ "${WITH_SSL:-}" == system ]]; then
+        for libdir in "$ROOT_DIR"/{lib,cmake_build/lib,internal/core/output/lib,internal/core/output/lib64}; do
+          if [[ -e "$libdir/libssl.so.3" || -e "$libdir/libcrypto.so.3" ]]; then
+            echo "Bundled OpenSSL in $libdir. Use a fresh tree for WITH_SSL=system." >&2
+            return 1
+          fi
+        done
+      elif [[ -L "$ROOT_DIR/cmake_build/conan/system-openssl" ]]; then
+        echo "Use a fresh tree to switch from system to bundled OpenSSL." >&2
+        return 1
+      fi
       # check if use asan.
       MILVUS_ENABLE_ASAN_LIB=$(ldd $ROOT_DIR/internal/core/output/lib/libmilvus_core.so | grep asan | awk '{print $3}')
       if [ -n "$MILVUS_ENABLE_ASAN_LIB" ]; then
