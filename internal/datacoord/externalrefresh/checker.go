@@ -79,6 +79,7 @@ type externalCollectionRefreshChecker struct {
 	// results so progress polls cannot observe Finished before segments are visible.
 	applyJobInfo   func(ctx context.Context, job *datapb.ExternalCollectionRefreshJob) error
 	publishJobInfo func(ctx context.Context, job *datapb.ExternalCollectionRefreshJob) error
+	publishSchema  func(ctx context.Context, job *datapb.ExternalCollectionRefreshJob) error
 	// onJobFailed is the manager-side callback invoked when a job first
 	// transitions into Failed state (via aggregateJobState or tryTimeoutJob).
 	// Used to reclaim per-job resources (e.g. the explore temp directory)
@@ -452,7 +453,7 @@ func (c *externalCollectionRefreshChecker) indexWaitDone(job *datapb.ExternalCol
 // predates this feature and is out of scope here - what this guarantees is that
 // the wait does not actively dispatch into it.
 func (c *externalCollectionRefreshChecker) nudgeIndexBuilds(job *datapb.ExternalCollectionRefreshJob, unindexed []int64) {
-	if !c.refreshedSchemaVisible(job) {
+	if job.GetFrozenRefreshPhase() != phaseWaiting && !c.refreshedSchemaVisible(job) {
 		mlog.Debug(c.ctx, "refreshed external schema not visible yet, holding the index build nudge",
 			mlog.FieldJobID(job.GetJobId()),
 			mlog.FieldCollectionID(job.GetCollectionId()))
@@ -573,7 +574,7 @@ func (c *externalCollectionRefreshChecker) failAppliedJob(job *datapb.ExternalCo
 func (c *externalCollectionRefreshChecker) waitForFrozenRefresh(job *datapb.ExternalCollectionRefreshJob) (bool, error) {
 	var err error
 	if job.GetFrozenRefreshPhase() == phaseWaiting {
-		if !c.refreshedSchemaVisible(job) || c.mt.ValidateNoRawDataRefreshReady == nil {
+		if c.mt == nil || c.mt.ValidateNoRawDataRefreshReady == nil {
 			return false, nil
 		}
 		err = c.mt.ValidateNoRawDataRefreshReady(c.ctx, job.GetCollectionId(), job.GetJobId())
@@ -597,7 +598,7 @@ func (c *externalCollectionRefreshChecker) waitForFrozenRefresh(job *datapb.Exte
 	if c.indexMeta != nil {
 		c.indexWaitDone(job)
 	}
-	if c.mt.NotifyFrozenStatsBuild != nil && c.refreshedSchemaVisible(job) {
+	if c.mt.NotifyFrozenStatsBuild != nil && (job.GetFrozenRefreshPhase() == phaseWaiting || c.refreshedSchemaVisible(job)) {
 		c.mt.NotifyFrozenStatsBuild(job.GetCollectionId())
 	}
 	return false, nil
@@ -922,7 +923,7 @@ func (c *externalCollectionRefreshChecker) ensureJobFinishedNotified(job *datapb
 	// schema must describe them - Failed only says the wait did not finish in
 	// budget. That is why the Failed path may not claim the publish dedup key;
 	// see handleJobFailed.
-	if latestJob.GetFrozenRefreshPhase() == phasePreparing || latestJob.GetFrozenRefreshPhase() == phaseAborting || !refreshJobApplied(latestJob) {
+	if !refreshJobApplied(latestJob) || (latestJob.GetFrozenRefreshPhase() != phaseNone && latestJob.GetState() != indexpb.JobState_JobStateFinished) {
 		return
 	}
 	c.onJobFinished(c.ctx, latestJob)
@@ -1123,6 +1124,10 @@ func (c *externalCollectionRefreshChecker) driveFrozenRefresh(job *datapb.Extern
 		case phaseNone:
 			applied, err = c.refreshMeta.BeginFrozenRefreshPrepare(id)
 		case phasePreparing:
+			if locked, reason := c.refreshMeta.LockedFrozenRefreshDecision(id); locked == phaseAborting {
+				applied, err = c.refreshMeta.BeginFrozenRefreshAbort(id, reason)
+				break
+			}
 			if err = c.applyJobInfo(c.ctx, job); err != nil {
 				var partial *frozenPrepareWriteError
 				if errors.As(err, &partial) {
@@ -1145,6 +1150,13 @@ func (c *externalCollectionRefreshChecker) driveFrozenRefresh(job *datapb.Extern
 				}
 			}
 		case phaseWaiting:
+			if locked, reason := c.refreshMeta.LockedFrozenRefreshDecision(id); locked == phaseCommitting {
+				applied, err = c.refreshMeta.BeginFrozenRefreshCommit(id)
+				break
+			} else if locked == phaseAborting {
+				applied, err = c.refreshMeta.BeginFrozenRefreshAbort(id, reason)
+				break
+			}
 			var ready bool
 			ready, err = c.waitForFrozenRefresh(job)
 			if err != nil {
@@ -1160,12 +1172,13 @@ func (c *externalCollectionRefreshChecker) driveFrozenRefresh(job *datapb.Extern
 				break
 			}
 			if c.mt.RecomputeFrozenDataView != nil {
-				if err = c.mt.RecomputeFrozenDataView(c.ctx, collectionID); err != nil {
-					if errors.Is(err, merr.ErrCollectionNotFound) {
-						err = nil
-						c.finishAppliedJob(job)
-						return
-					}
+				if err = c.mt.RecomputeFrozenDataView(c.ctx, collectionID); err != nil && !errors.Is(err, merr.ErrCollectionNotFound) {
+					break
+				}
+				err = nil
+			}
+			if c.publishSchema != nil {
+				if err = c.publishSchema(c.ctx, job); err != nil {
 					break
 				}
 			}

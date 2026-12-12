@@ -142,6 +142,11 @@ func (m *ExternalCollectionRefreshMeta) reloadFromKV() error {
 
 // ==================== Internal Helper Methods ====================
 
+type frozenRefreshDecision struct {
+	phase  datapb.FrozenRefreshPhase
+	reason string
+}
+
 // Each collection's job lock guards the job map and its applied-job index.
 type collectionRefreshJobs struct {
 	jobs         map[int64]*datapb.ExternalCollectionRefreshJob
@@ -149,10 +154,16 @@ type collectionRefreshJobs struct {
 	appliedCount int
 	// decisions locks the first attempted Committing/Aborting write per jobID so
 	// an ambiguous catalog write error cannot be overturned by the opposite phase.
-	decisions map[int64]datapb.FrozenRefreshPhase
+	decisions map[int64]frozenRefreshDecision
 }
 
 func refreshJobApplied(job *datapb.ExternalCollectionRefreshJob) bool {
+	if job == nil {
+		return false
+	}
+	if phase := job.GetFrozenRefreshPhase(); phase != phaseNone {
+		return phase == phaseCommitting || job.GetState() == indexpb.JobState_JobStateFinished
+	}
 	return job.GetState() == indexpb.JobState_JobStateFinished || job.GetSegmentsApplied() || job.GetIndexWaitStartedTime() > 0
 }
 
@@ -408,7 +419,7 @@ func (m *ExternalCollectionRefreshMeta) mutateJob(
 		return false, nil
 	}
 	if group, ok := m.collectionJobs.Get(job.GetCollectionId()); ok {
-		if locked := group.decisions[jobID]; locked != phaseNone && cloneJob.GetFrozenRefreshPhase() != locked {
+		if locked := group.decisions[jobID]; locked.phase != phaseNone && cloneJob.GetFrozenRefreshPhase() != locked.phase {
 			return false, nil
 		}
 	}
@@ -438,26 +449,52 @@ func terminalRefreshJob(job *datapb.ExternalCollectionRefreshJob) bool {
 	return job.GetState() == indexpb.JobState_JobStateFinished || job.GetState() == indexpb.JobState_JobStateFailed
 }
 
+func (m *ExternalCollectionRefreshMeta) LockedFrozenRefreshDecision(jobID int64) (datapb.FrozenRefreshPhase, string) {
+	job, ok := m.jobs.Get(jobID)
+	if !ok {
+		return phaseNone, ""
+	}
+	m.jobLock.RLock(job.GetCollectionId())
+	defer m.jobLock.RUnlock(job.GetCollectionId())
+	group, ok := m.collectionJobs.Get(job.GetCollectionId())
+	if !ok {
+		return phaseNone, ""
+	}
+	locked := group.decisions[jobID]
+	return locked.phase, locked.reason
+}
+
 func (m *ExternalCollectionRefreshMeta) transitionFrozenRefresh(jobID int64, to datapb.FrozenRefreshPhase, update func(*datapb.ExternalCollectionRefreshJob), from ...datapb.FrozenRefreshPhase) (bool, error) {
 	return m.mutateJob(jobID, "transition frozen refresh", func(job *datapb.ExternalCollectionRefreshJob) (bool, error) {
 		if terminalRefreshJob(job) || !slices.Contains(from, job.GetFrozenRefreshPhase()) {
 			return true, nil
 		}
 		if group, ok := m.collectionJobs.Get(job.GetCollectionId()); ok {
-			if locked := group.decisions[jobID]; locked != phaseNone && locked != to {
+			if locked := group.decisions[jobID]; locked.phase != phaseNone && locked.phase != to {
 				return true, nil
 			}
 			if to == phaseCommitting || to == phaseAborting {
 				if group.decisions == nil {
-					group.decisions = make(map[int64]datapb.FrozenRefreshPhase)
+					group.decisions = make(map[int64]frozenRefreshDecision)
 				}
-				group.decisions[jobID] = to
+				if group.decisions[jobID].phase == phaseNone {
+					group.decisions[jobID] = frozenRefreshDecision{phase: to}
+				}
 			}
 		}
 		job.FrozenRefreshPhase = to
 		job.State = indexpb.JobState_JobStateInProgress
 		if update != nil {
 			update(job)
+		}
+		if to == phaseAborting && job.GetFailReason() != "" {
+			if group, ok := m.collectionJobs.Get(job.GetCollectionId()); ok {
+				d := group.decisions[jobID]
+				if d.phase == phaseAborting && d.reason == "" {
+					d.reason = job.GetFailReason()
+					group.decisions[jobID] = d
+				}
+			}
 		}
 		return false, nil
 	})

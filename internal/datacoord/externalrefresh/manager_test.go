@@ -3762,11 +3762,12 @@ func TestChecker_FrozenRefreshWaitFlow(t *testing.T) {
 		return checker, refreshMeta, mt, &applyCalls, &publishCalls, &failCalls
 	}
 
-	t.Run("waits_until_schema_visible_and_freeze_ready", func(t *testing.T) {
+	t.Run("waits_until_freeze_ready_before_publishing_schema", func(t *testing.T) {
 		for _, withTimeticks := range []bool{false, true} {
 			checker, refreshMeta, mt, applyCalls, publishCalls, failCalls := newEnv("s3://bucket/old/", withTimeticks)
 			validateCalls := 0
 			statsNudges := 0
+			schemaPublishes := 0
 			mt.NotifyFrozenStatsBuild = func(int64) { statsNudges++ }
 			mt.ValidateNoRawDataRefreshReady = func(context.Context, int64, int64) error {
 				validateCalls++
@@ -3775,27 +3776,29 @@ func TestChecker_FrozenRefreshWaitFlow(t *testing.T) {
 				}
 				return nil
 			}
+			checker.publishSchema = func(_ context.Context, job *datapb.ExternalCollectionRefreshJob) error {
+				schemaPublishes++
+				mt.AddCollection(&meta.CollectionInfo{ID: collID, Schema: proto.Clone(frozenSchema).(*schemapb.CollectionSchema)})
+				return nil
+			}
 
-			// First tick applies segments and holds while schema still has old source.
+			// First tick prepares candidates, enters Waiting, checks readiness while schema stays on old source, and nudges stats.
 			checker.AggregateJobState(refreshMeta.GetJob(jobID))
 			assert.Equal(t, 1, *applyCalls)
-			assert.Zero(t, validateCalls)
+			assert.Equal(t, 1, validateCalls)
+			assert.Equal(t, 1, statsNudges)
+			assert.Zero(t, schemaPublishes)
 			assert.Zero(t, *publishCalls)
+			assert.Equal(t, "s3://bucket/old/", mt.GetCollection(collID).Schema.GetExternalSource())
 			assert.Equal(t, indexpb.JobState_JobStateInProgress, refreshMeta.GetJob(jobID).GetState())
 			assert.NotZero(t, refreshMeta.GetJob(jobID).GetIndexWaitStartedTime())
 
-			// Schema catches up; first validation reports pending and nudges stats.
-			mt.AddCollection(&meta.CollectionInfo{ID: collID, Schema: proto.Clone(frozenSchema).(*schemapb.CollectionSchema)})
-			checker.AggregateJobState(refreshMeta.GetJob(jobID))
-			assert.Equal(t, 1, validateCalls)
-			assert.Equal(t, 1, statsNudges)
-			assert.Zero(t, *publishCalls)
-			assert.Equal(t, indexpb.JobState_JobStateInProgress, refreshMeta.GetJob(jobID).GetState())
-
-			// Next validation succeeds; job transitions to Finished without re-applying.
+			// Next validation succeeds; Committing publishes v2 schema and finishes without re-applying.
 			checker.AggregateJobState(refreshMeta.GetJob(jobID))
 			assert.Equal(t, 1, *applyCalls)
 			assert.Equal(t, 2, validateCalls)
+			assert.Equal(t, 1, schemaPublishes)
+			assert.Equal(t, frozenSchema.GetExternalSource(), mt.GetCollection(collID).Schema.GetExternalSource())
 			if withTimeticks {
 				assert.Equal(t, 1, *publishCalls)
 			}

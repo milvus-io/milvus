@@ -73,6 +73,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
@@ -1121,12 +1122,40 @@ func (s *Server) initExternalCollectionInspector(storageCli storage.ChunkManager
 				return false
 			}
 			active := s.externalCollectionRefreshMeta.GetActiveJobByCollectionID(collectionID)
+			if active == nil {
+				return false
+			}
+			if active.GetFrozenRefreshPhase() == datapb.FrozenRefreshPhase_FrozenRefreshPhaseWaiting {
+				return true
+			}
 			legacyWait := active.GetFrozenRefreshPhase() == datapb.FrozenRefreshPhase_FrozenRefreshPhaseNone && (active.GetSegmentsApplied() || active.GetIndexWaitStartedTime() != 0)
-			if active == nil || (active.GetFrozenRefreshPhase() != datapb.FrozenRefreshPhase_FrozenRefreshPhaseWaiting && !legacyWait) {
+			if !legacyWait {
 				return false
 			}
 			return schema.GetExternalSource() == active.GetExternalSource() &&
 				schema.GetExternalSpec() == active.GetExternalSpec()
+		}
+		s.meta.FrozenRefreshExternalSource = func(seg *meta.SegmentInfo) (string, string, bool) {
+			if s.externalCollectionRefreshMeta == nil || seg == nil {
+				return "", "", false
+			}
+			if meta.IsFrozenRefreshCandidate(seg) {
+				job := s.externalCollectionRefreshMeta.GetJob(seg.GetPendingFrozenRefreshJobId())
+				if job == nil ||
+					job.GetState() == indexpb.JobState_JobStateFinished ||
+					job.GetState() == indexpb.JobState_JobStateFailed ||
+					job.GetFrozenRefreshPhase() != datapb.FrozenRefreshPhase_FrozenRefreshPhaseWaiting {
+					return "", "", false
+				}
+				return job.GetExternalSource(), job.GetExternalSpec(), true
+			}
+			active := s.externalCollectionRefreshMeta.GetActiveJobByCollectionID(seg.GetCollectionID())
+			if active != nil &&
+				active.GetFrozenRefreshPhase() == datapb.FrozenRefreshPhase_FrozenRefreshPhaseWaiting &&
+				meta.InFrozenRefreshGeneration(seg, active.GetJobId()) {
+				return active.GetExternalSource(), active.GetExternalSpec(), true
+			}
+			return "", "", false
 		}
 		s.meta.HasActiveExternalRefresh = func(collectionID int64) bool {
 			return s.externalCollectionRefreshMeta != nil &&
