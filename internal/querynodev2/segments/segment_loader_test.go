@@ -51,6 +51,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -100,6 +101,174 @@ func TestCreateStorageConfigTalonStages(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDeltaReplayAdmission(t *testing.T) {
+	ctx := context.Background()
+	paramtable.Init()
+	cfg := &paramtable.Get().QueryNodeCfg
+	oldTiered := cfg.TieredEvictionEnabled.SwapTempValue("false")
+	defer cfg.TieredEvictionEnabled.SwapTempValue(oldTiered)
+	oldMmap := cfg.MmapScalarField.SwapTempValue("true")
+	defer cfg.MmapScalarField.SwapTempValue(oldMmap)
+	oldCapacity := cfg.DiskCapacityLimit.SwapTempValue("1073741824") // 1 GiB
+	defer cfg.DiskCapacityLimit.SwapTempValue(oldCapacity)
+
+	const mib = 1 << 20
+	defer mockey.Mock(hardware.GetUsedMemoryCount).Return(uint64(100 * mib)).Build().UnPatch()
+	defer mockey.Mock(hardware.GetMemoryCount).Return(uint64(1024 * mib)).Build().UnPatch()
+
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+	}}
+	collections := NewMockCollectionManager(t)
+	collections.EXPECT().Get(int64(1)).Return(NewCollectionWithoutSegcoreForTest(1, schema))
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	loader := &segmentLoader{
+		manager:                     &Manager{Collection: collections},
+		cm:                          cm,
+		duf:                         NewDiskUsageFetcher(ctx),
+		committedResourceNotifier:   syncutil.NewVersionedNotifier(),
+		pendingDiskReservationBytes: mib,
+	}
+	// The previous full load has consumed the last of the disk admission budget.
+	limit := uint64(float64(cfg.DiskCapacityLimit.GetAsUint64()) * cfg.MaxDiskUsagePercentage.GetAsFloat())
+	loader.duf.usage.Store(int64(limit - loader.pendingDiskReservationBytes))
+
+	deltas, err := mock_segcore.SaveDeltaLog(1, 2, 3, cm)
+	require.NoError(t, err)
+	deltas[0].Binlogs[0].MemorySize = mib
+	info := &querypb.SegmentLoadInfo{
+		CollectionID: 1,
+		SegmentID:    3,
+		Deltalogs:    deltas,
+		BinlogPaths:  []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{MemorySize: mib}}}},
+	}
+	seg := &deltaLoadTestSegment{id: 3, collectionID: 1}
+	require.NoError(t, loader.LoadDeltaLogs(ctx, seg, info))
+	require.EqualValues(t, 2, seg.deltaData.DeleteRowCount())
+	require.EqualValues(t, mib, loader.pendingDiskReservationBytes)
+
+	deltas[0].Binlogs[0].MemorySize = 1024 * mib
+	require.ErrorIs(t, loader.LoadDeltaLogs(ctx, seg, info), merr.ErrSegmentRequestResourceFailed)
+
+	// Internal V3 can carry the delta size only in its manifest statistics.
+	info.BinlogPaths = nil
+	info.Deltalogs = nil
+	info.StorageVersion = storage.StorageV3
+	info.ManifestPath = packed.MarshalManifestPath("files/insert_log/1/2/3", 1)
+	info.Stats = &datapb.Statistics{
+		DeltaBinlogSize: 1024 * mib,
+		LoadResource:    &datapb.LoadResourceStatistics{},
+	}
+	require.ErrorIs(t, loader.LoadDeltaLogs(ctx, seg, info), merr.ErrSegmentRequestResourceFailed)
+}
+
+func TestDiskReservationUntilSample(t *testing.T) {
+	ctx := context.Background()
+	const chunk = 128 << 20
+	usage := &ResourceUsage{DiskSize: chunk}
+	loader := newResourceTestLoader(t, false, usage)
+	loader.duf.ctx = ctx
+	request := func(segmentID int64, size uint64) (requestResourceResult, error) {
+		usage.DiskSize = size
+		return loader.requestResource(ctx, &querypb.SegmentLoadInfo{SegmentID: segmentID})
+	}
+
+	cfg := &paramtable.Get().QueryNodeCfg
+	limit := int64(float64(cfg.DiskCapacityLimit.GetAsUint64()) * cfg.MaxDiskUsagePercentage.GetAsFloat())
+	sampled := limit - 3*chunk
+	loader.duf.usage.Store(sampled)
+
+	first, err := request(1, chunk)
+	require.NoError(t, err)
+	second, err := request(2, chunk)
+	require.NoError(t, err)
+	_, err = request(3, 2*chunk)
+	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+
+	loader.freeRequestResource(first, nil)
+	_, err = request(3, 2*chunk)
+	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed, "releasing a reservation must not create free space")
+	raw, err := loader.GetLocalDiskUsage()
+	require.NoError(t, err)
+	require.Equal(t, sampled, raw)
+
+	scanErr := errors.New("disk scan failed")
+	loader.refreshDiskUsage(func(string) (int64, error) { return 0, scanErr })
+	_, err = request(3, 2*chunk)
+	require.ErrorIs(t, err, scanErr)
+	require.EqualValues(t, chunk, loader.pendingDiskReservationBytes)
+
+	// The scan covers the first load but has already visited the second load's directory.
+	loader.refreshDiskUsage(func(string) (int64, error) {
+		loader.freeRequestResource(second, nil)
+		return sampled + chunk, nil
+	})
+	_, err = request(3, 2*chunk)
+	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+
+	// A subsequent scan can now replace the second reservation with measured usage.
+	loader.refreshDiskUsage(func(string) (int64, error) { return sampled + chunk, nil })
+	retry, err := request(3, 2*chunk)
+	require.NoError(t, err)
+	require.EqualValues(t, 2*chunk, retry.Resource.DiskSize)
+}
+
+func TestFailedLoadRefreshesDiskUsage(t *testing.T) {
+	ctx := context.Background()
+	const chunk = 128 << 20
+	loader := newResourceTestLoader(t, false, &ResourceUsage{DiskSize: chunk})
+	loader.duf.ctx = ctx
+	loader.manager = NewManager()
+	loader.manager.Collection.(*collectionManager).collections[1] = NewCollectionWithoutSegcoreForTest(1, &schemapb.CollectionSchema{})
+	loader.loadingSegments = typeutil.NewConcurrentMap[int64, *loadResult]()
+
+	cfg := &paramtable.Get().QueryNodeCfg
+	limit := int64(float64(cfg.DiskCapacityLimit.GetAsUint64()) * cfg.MaxDiskUsagePercentage.GetAsFloat())
+	sampled := limit - 2*chunk
+	loader.duf.usage.Store(sampled - chunk) // One chunk of new files will be found by the forced scan.
+	loadErr := errors.New("physical load failed")
+	defer mockey.Mock(NewSegment).Return(nil, loadErr).Build().UnPatch()
+	var scanErr error
+	scans := 0
+	defer mockey.Mock(segcore.GetLocalUsedSize).To(func(string) (int64, error) {
+		scans++
+		require.EqualValues(t, chunk, loader.committedResource.DiskSize)
+		return sampled, scanErr
+	}).Build().UnPatch()
+
+	failLoad := func() error {
+		_, err := loader.Load(ctx, 1, SegmentTypeSealed, 1, &querypb.SegmentLoadInfo{CollectionID: 1, SegmentID: 1})
+		return err
+	}
+	for range 2 {
+		require.ErrorIs(t, failLoad(), loadErr)
+		require.Zero(t, loader.committedResource)
+		require.Zero(t, loader.pendingDiskReservationBytes)
+	}
+	raw, err := loader.GetLocalDiskUsage()
+	require.NoError(t, err)
+	require.Equal(t, sampled, raw)
+	other := &querypb.SegmentLoadInfo{CollectionID: 1, SegmentID: 2}
+	result, err := loader.requestResource(ctx, other)
+	require.NoError(t, err)
+	loader.freeRequestResource(result, nil)
+	require.Equal(t, 2, scans)
+
+	// A failed scan keeps the successful load pending and blocks new admission.
+	scanErr = errors.New("disk scan failed")
+	require.ErrorIs(t, failLoad(), loadErr)
+	require.Zero(t, loader.committedResource)
+	require.EqualValues(t, chunk, loader.pendingDiskReservationBytes)
+	require.ErrorIs(t, failLoad(), scanErr)
+	require.Equal(t, 3, scans)
+
+	// The next successful sample includes any files the failed load left behind.
+	loader.refreshDiskUsage(func(string) (int64, error) { return limit - chunk/2, nil })
+	require.Zero(t, loader.pendingDiskReservationBytes)
+	_, err = loader.requestResource(ctx, other)
+	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
 }
 
 func TestGetLocalDiskUsage(t *testing.T) {
@@ -2199,15 +2368,23 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsV3ParentLoadsChildManifestDelt
 	).Build()
 	defer patchManifest.UnPatch()
 
-	err := suite.loader.(*segmentLoader).loadDeltalogs(ctx, segment, &querypb.SegmentLoadInfo{
+	err := suite.loader.LoadDeltaLogs(ctx, segment, &querypb.SegmentLoadInfo{
 		SegmentID:          suite.segmentID,
 		PartitionID:        suite.partitionID,
 		CollectionID:       suite.collectionID,
 		ManifestPath:       parentManifest,
 		ChildManifestPaths: []string{childManifest},
+		StorageVersion:     storage.StorageV3,
+		Stats:              &datapb.Statistics{LoadResource: &datapb.LoadResourceStatistics{}},
+		// RemoteLoad can attach L0 logs even though the parent reads its manifest.
+		Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{
+			LogPath: "forwarded-l0", EntriesNum: 4096, MemorySize: 4096 * 16,
+		}}}},
 	})
-	suite.NoError(err)
+	suite.Require().NoError(err)
 	suite.Equal([]string{parentManifest, childManifest}, calledManifests)
+	suite.Require().NotNil(segment.deltaData)
+	suite.Zero(cap(segment.deltaData.DeleteTimestamps()), "empty manifests should not allocate for forwarded L0 rows")
 }
 
 func (suite *SegmentLoaderSuite) TestLoadDeltaLogsLegacyParentLoadsChildManifestDeltas() {
@@ -2859,7 +3036,7 @@ func (suite *SegmentLoaderDetailSuite) TestCheckLoadingResourceWithDiskLimit() {
 
 	memUsage := uint64(100 * 1024 * 1024)  // 100MB
 	totalMem := uint64(1024 * 1024 * 1024) // 1GB
-	localDiskUsage := int64(100 * 1024)    // 100KB
+	localDiskUsage := uint64(100 * 1024)   // 100KB
 
 	loadingUsage, maxSegmentSize, err := suite.loader.estimateSegmentLoadingResourceUsage(ctx, loadInfo)
 	suite.NoError(err)
@@ -2894,7 +3071,7 @@ func (suite *SegmentLoaderDetailSuite) TestCheckLoadingResourceWithMemoryLimit()
 
 	memUsage := uint64(100 * 1024 * 1024)  // 100MB
 	totalMem := uint64(1024 * 1024 * 1024) // 1GB
-	localDiskUsage := int64(100 * 1024)    // 100KB
+	localDiskUsage := uint64(100 * 1024)   // 100KB
 
 	// Set memory threshold to 80%
 	paramtable.Get().Save("queryNode.overloadedMemoryThresholdPercentage", "0.8")
@@ -3915,7 +4092,7 @@ func TestReopenSegmentsResourceAndMissingSegment(t *testing.T) {
 			request := mockey.Mock((*segmentLoader).requestResource).Return(requestResourceResult{}, resourceErr).Build()
 			defer request.UnPatch()
 			freed := 0
-			free := mockey.Mock((*segmentLoader).freeRequestResource).To(func(_ *segmentLoader, _ requestResourceResult) {
+			free := mockey.Mock((*segmentLoader).freeRequestResource).To(func(_ *segmentLoader, _ requestResourceResult, _ error) {
 				freed++
 			}).Build()
 			defer free.UnPatch()
@@ -4004,7 +4181,7 @@ func TestLoadingResourceJSONFlatReservation(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, resource, result.Resource)
 				require.Zero(t, released)
-				loader.freeRequestResource(result)
+				loader.freeRequestResource(result, nil)
 			}
 			require.Equal(t, 1, released)
 			require.Zero(t, loader.committedResource)
@@ -4067,7 +4244,7 @@ func TestLoadingResourceReturnUnlocksAccounting(t *testing.T) {
 	workers.Add(1)
 	go func() {
 		defer workers.Done()
-		loader.freeRequestResource(requestResourceResult{Resource: previous})
+		loader.freeRequestResource(requestResourceResult{Resource: previous}, nil)
 	}()
 	require.Equal(t, previous, <-entered)
 	workers.Add(1)
@@ -4224,8 +4401,8 @@ func TestLoadingResourceConcurrentCommit(t *testing.T) {
 	}
 	for result := range results {
 		reservation := &loadResourceReservation{loader: loader, result: result}
-		reservation.Release()
-		reservation.Release()
+		reservation.Release(nil)
+		reservation.Release(nil)
 	}
 	require.Zero(t, loader.committedResource)
 }

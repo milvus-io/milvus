@@ -81,10 +81,12 @@ func TestSegmentResourceRetriesLoadAndReleasesReservation(t *testing.T) {
 	mockey.PatchConvey("a transient load failure converges without another coordinator event", t, func() {
 		f := setupResourceTest(t, nil)
 		f.loadMock.UnPatch()
-		var attempts, reserved, released atomic.Int32
+		var attempts, reserved atomic.Int32
+		loadErr := merr.WrapErrServiceNotReadyMsg("temporary storage failure")
+		released := make(chan error, 2)
 		mockey.Mock((*resourceTestLoader).Load).To(func(_ *resourceTestLoader, _ context.Context, info *querypb.SegmentLoadInfo, _ CollectionRuntime) (TransformSegment, error) {
 			if attempts.Add(1) == 1 {
-				return nil, merr.WrapErrServiceNotReadyMsg("temporary storage failure")
+				return nil, loadErr
 			}
 			return &fakeTransformSegment{id: info.SegmentID, partitionID: info.PartitionID}, nil
 		}).Build()
@@ -93,11 +95,14 @@ func TestSegmentResourceRetriesLoadAndReleasesReservation(t *testing.T) {
 			reserved.Add(1)
 			return &resourceTestReservation{}, nil
 		}).Build()
-		mockey.Mock((*resourceTestReservation).Release).To(func(*resourceTestReservation) { released.Add(1) }).Build()
+		mockey.Mock((*resourceTestReservation).Release).To(func(_ *resourceTestReservation, err error) { released <- err }).Build()
 		req := f.acquire(1, 1, 1)
 		f.await(t, 1)
 		require.EqualValues(t, 2, attempts.Load())
-		require.Equal(t, reserved.Load(), released.Load())
+		require.EqualValues(t, 2, reserved.Load())
+		require.Len(t, released, 2)
+		require.ErrorIs(t, <-released, loadErr)
+		require.NoError(t, <-released)
 		f.drop(t, req)
 	})
 }
@@ -110,7 +115,7 @@ func (*resourceTestEstimator) Reserve(context.Context, *querypb.SegmentLoadInfo,
 
 type resourceTestReservation struct{}
 
-func (*resourceTestReservation) Release() { panic("unpatched") }
+func (*resourceTestReservation) Release(error) { panic("unpatched") }
 
 func TestSegmentResourceMetadataFailureLeavesReadyViewsQueryable(t *testing.T) {
 	mockey.PatchConvey("terminal Get failure affects only the new unmet demand", t, func() {

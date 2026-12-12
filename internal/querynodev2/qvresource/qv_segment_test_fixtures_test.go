@@ -108,7 +108,7 @@ type fakeQVResourceReservation struct {
 	released bool
 }
 
-func (r *fakeQVResourceReservation) Release() {
+func (r *fakeQVResourceReservation) Release(error) {
 	r.released = true
 }
 
