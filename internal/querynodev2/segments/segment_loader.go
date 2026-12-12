@@ -46,6 +46,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
+	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/internal/util/vecindexmgr"
 	"github.com/milvus-io/milvus/pkg/v2/common"
@@ -171,17 +172,15 @@ func NewLoader(
 	}
 
 	log.Info("SegmentLoader created", zap.Int("ioPoolSize", ioPoolSize))
-	duf := NewDiskUsageFetcher(ctx)
-	go duf.Start()
-
 	loader := &segmentLoader{
 		manager:                   manager,
 		cm:                        cm,
 		loadingSegments:           typeutil.NewConcurrentMap[int64, *loadResult](),
 		committedResourceNotifier: syncutil.NewVersionedNotifier(),
-		duf:                       duf,
+		duf:                       NewDiskUsageFetcher(ctx),
 	}
 
+	go loader.startDiskUsageFetcher()
 	return loader
 }
 
@@ -219,10 +218,11 @@ type segmentLoader struct {
 	// The channel will be closed as the segment loaded
 	loadingSegments *typeutil.ConcurrentMap[int64, *loadResult]
 
-	mut                       sync.Mutex // guards committedResource
-	committedResource         LoadResource
-	committedLogicalResource  LoadResource
-	committedResourceNotifier *syncutil.VersionedNotifier
+	mut                         sync.Mutex // guards committedResource and pendingDiskReservationBytes
+	pendingDiskReservationBytes uint64     // released reservations awaiting a covering disk scan
+	committedResource           LoadResource
+	committedLogicalResource    LoadResource
+	committedResourceNotifier   *syncutil.VersionedNotifier
 
 	duf *diskUsageFetcher
 }
@@ -249,7 +249,7 @@ func (loader *segmentLoader) Load(ctx context.Context,
 	segmentType SegmentType,
 	version int64,
 	segments ...*querypb.SegmentLoadInfo,
-) ([]Segment, error) {
+) (_ []Segment, err error) {
 	log := log.Ctx(ctx).With(
 		zap.Int64("collectionID", collectionID),
 		zap.String("segmentType", segmentType.String()),
@@ -276,7 +276,6 @@ func (loader *segmentLoader) Load(ctx context.Context,
 	// continue to wait other task done
 	log.Info("start loading...", zap.Int("segmentNum", len(segments)), zap.Int("afterFilter", len(infos)))
 
-	var err error
 	var requestResourceResult requestResourceResult
 
 	if !isLazyLoad(collection, segmentType) {
@@ -287,7 +286,7 @@ func (loader *segmentLoader) Load(ctx context.Context,
 			log.Warn("request resource failed", zap.Error(err))
 			return nil, err
 		}
-		defer loader.freeRequestResource(requestResourceResult)
+		defer func() { loader.freeRequestResource(requestResourceResult, err) }()
 	}
 	newSegments := typeutil.NewConcurrentMap[int64, Segment]()
 	loaded := typeutil.NewConcurrentMap[int64, Segment]()
@@ -495,14 +494,15 @@ func (loader *segmentLoader) requestResource(ctx context.Context, infos ...*quer
 	physicalMemoryUsage := hardware.GetUsedMemoryCount()
 	totalMemory := hardware.GetMemoryCount()
 
+	loader.mut.Lock()
+	defer loader.mut.Unlock()
+
 	physicalDiskUsage, err := loader.duf.GetDiskUsage()
 	if err != nil {
 		return requestResourceResult{}, merr.Wrap(err, "get local used size failed")
 	}
+	diskUsage := uint64(physicalDiskUsage) + loader.committedResource.DiskSize + loader.pendingDiskReservationBytes
 	diskCap := paramtable.Get().QueryNodeCfg.DiskCapacityLimit.GetAsUint64()
-
-	loader.mut.Lock()
-	defer loader.mut.Unlock()
 
 	result := requestResourceResult{
 		CommittedResource: loader.committedResource,
@@ -510,8 +510,8 @@ func (loader *segmentLoader) requestResource(ctx context.Context, infos ...*quer
 
 	if loader.committedResource.MemorySize+physicalMemoryUsage >= totalMemory {
 		return result, merr.WrapErrServiceMemoryLimitExceeded(float32(loader.committedResource.MemorySize+physicalMemoryUsage), float32(totalMemory))
-	} else if loader.committedResource.DiskSize+uint64(physicalDiskUsage) >= diskCap {
-		return result, merr.WrapErrServiceDiskLimitExceeded(float32(loader.committedResource.DiskSize+uint64(physicalDiskUsage)), float32(diskCap))
+	} else if diskUsage >= diskCap {
+		return result, merr.WrapErrServiceDiskLimitExceeded(float32(diskUsage), float32(diskCap))
 	}
 
 	result.ConcurrencyLevel = funcutil.Min(hardware.GetCPUNum(), len(infos))
@@ -524,7 +524,7 @@ func (loader *segmentLoader) requestResource(ctx context.Context, infos ...*quer
 	// }
 
 	// then get physical resource usage for loading segments
-	mu, du, err := loader.checkSegmentSize(ctx, infos, totalMemory, physicalMemoryUsage, physicalDiskUsage)
+	mu, du, err := loader.checkSegmentSize(ctx, infos, totalMemory, physicalMemoryUsage, diskUsage)
 	if err != nil {
 		log.Warn("no sufficient physical resource to load segments", zap.Error(err))
 		return result, err
@@ -548,11 +548,16 @@ func (loader *segmentLoader) requestResource(ctx context.Context, infos ...*quer
 }
 
 // freeRequestResource returns request memory & storage usage request.
-func (loader *segmentLoader) freeRequestResource(requestResourceResult requestResourceResult) {
+func (loader *segmentLoader) freeRequestResource(requestResourceResult requestResourceResult, loadErr error) {
+	resource := requestResourceResult.Resource
+	if loadErr != nil && resource.DiskSize > 0 {
+		// Keep the reservation in flight until the scan accounts for any files left
+		// behind. A scan error blocks admission until a later scan succeeds.
+		loader.refreshDiskUsage(segcore.GetLocalUsedSize)
+	}
 	loader.mut.Lock()
 	defer loader.mut.Unlock()
 
-	resource := requestResourceResult.Resource
 	// logicalResource := requestResourceResult.LogicalResource
 
 	if paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool() {
@@ -563,6 +568,9 @@ func (loader *segmentLoader) freeRequestResource(requestResourceResult requestRe
 	}
 
 	loader.committedResource.Sub(resource)
+	if loadErr == nil {
+		loader.pendingDiskReservationBytes += resource.DiskSize
+	}
 	// loader.committedLogicalResource.Sub(logicalResource)
 	loader.committedResourceNotifier.NotifyAll()
 }
@@ -1053,7 +1061,7 @@ func (loader *segmentLoader) LoadLazySegment(ctx context.Context,
 		return err
 	}
 	// NOTE: logical resource is not used for lazy load, so set it to zero
-	defer loader.freeRequestResource(result)
+	defer func() { loader.freeRequestResource(result, err) }()
 
 	return loader.LoadSegment(ctx, segment, loadInfo)
 }
@@ -1410,7 +1418,7 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 
 // LoadDeltaLogs load deltalog and write delta data into provided segment.
 // it also executes resource protection logic in case of OOM.
-func (loader *segmentLoader) LoadDeltaLogs(ctx context.Context, segment Segment, deltaLogs []*datapb.FieldBinlog) error {
+func (loader *segmentLoader) LoadDeltaLogs(ctx context.Context, segment Segment, deltaLogs []*datapb.FieldBinlog) (err error) {
 	loadInfo := &querypb.SegmentLoadInfo{
 		SegmentID:    segment.ID(),
 		CollectionID: segment.Collection(),
@@ -1422,7 +1430,7 @@ func (loader *segmentLoader) LoadDeltaLogs(ctx context.Context, segment Segment,
 		log.Warn("request resource failed", zap.Error(err))
 		return err
 	}
-	defer loader.freeRequestResource(requestResourceResult)
+	defer func() { loader.freeRequestResource(requestResourceResult, err) }()
 	return loader.loadDeltalogs(ctx, segment, deltaLogs)
 }
 
@@ -1593,7 +1601,7 @@ func (loader *segmentLoader) checkLogicalSegmentSize(ctx context.Context, segmen
 // checkSegmentSize checks whether the memory & disk is sufficient to load the segments
 // returns the memory & disk usage while loading if possible to load,
 // otherwise, returns error
-func (loader *segmentLoader) checkSegmentSize(ctx context.Context, segmentLoadInfos []*querypb.SegmentLoadInfo, totalMem, memUsage uint64, localDiskUsage int64) (uint64, uint64, error) {
+func (loader *segmentLoader) checkSegmentSize(ctx context.Context, segmentLoadInfos []*querypb.SegmentLoadInfo, totalMem, memUsage, diskUsage uint64) (uint64, uint64, error) {
 	if len(segmentLoadInfos) == 0 {
 		return 0, 0, nil
 	}
@@ -1606,8 +1614,6 @@ func (loader *segmentLoader) checkSegmentSize(ctx context.Context, segmentLoadIn
 	if memUsage == 0 || totalMem == 0 {
 		return 0, 0, merr.WrapErrServiceInternalMsg("get memory failed when checkSegmentSize")
 	}
-
-	diskUsage := uint64(localDiskUsage) + loader.committedResource.DiskSize
 
 	maxFactor := resourceEstimateFactor{
 		memoryUsageFactor:           paramtable.Get().QueryNodeCfg.LoadMemoryUsageFactor.GetAsFloat(),
@@ -1809,7 +1815,7 @@ func (loader *segmentLoader) LoadIndex(ctx context.Context,
 	seg Segment,
 	loadInfo *querypb.SegmentLoadInfo,
 	version int64,
-) error {
+) (err error) {
 	segment, ok := seg.(*LocalSegment)
 	if !ok {
 		return merr.WrapErrParameterInvalid("LocalSegment", fmt.Sprintf("%T", seg))
@@ -1841,6 +1847,8 @@ func (loader *segmentLoader) LoadIndex(ctx context.Context,
 		info.BinlogPaths = binlogPaths
 		info.Deltalogs = nil
 		info.Statslogs = nil
+		info.TextStatsLogs = nil
+		info.JsonKeyStatsLogs = nil
 		return info
 	})
 	resourceInfo := lo.Filter(indexInfo, func(info *querypb.SegmentLoadInfo, _ int) bool { return len(info.GetIndexInfos()) > 0 })
@@ -1848,7 +1856,7 @@ func (loader *segmentLoader) LoadIndex(ctx context.Context,
 	if err != nil {
 		return err
 	}
-	defer loader.freeRequestResource(requestResourceResult)
+	defer func() { loader.freeRequestResource(requestResourceResult, err) }()
 
 	log.Info("segment loader start to load index", zap.Int("segmentNumAfterFilter", len(infos)))
 	metrics.QueryNodeLoadSegmentConcurrency.WithLabelValues(fmt.Sprint(paramtable.GetNodeID()), "LoadIndex").Inc()
@@ -1877,7 +1885,7 @@ func (loader *segmentLoader) LoadIndex(ctx context.Context,
 
 func (loader *segmentLoader) ReopenSegments(ctx context.Context,
 	loadInfos []*querypb.SegmentLoadInfo,
-) error {
+) (err error) {
 	// Reopen hands binlog paths to segcore the same way Load does, so storage
 	// v2 paths need the bucket name prefix here as well. Without it the
 	// column group reader resolves "<rootPath>/insert_log/..." with rootPath
@@ -1898,7 +1906,7 @@ func (loader *segmentLoader) ReopenSegments(ctx context.Context,
 		log.Warn("reopen segment request resource failed", zap.Error(err))
 		return err
 	}
-	defer loader.freeRequestResource(requestResourceResult)
+	defer func() { loader.freeRequestResource(requestResourceResult, err) }()
 
 	for _, info := range infos {
 		segment := loader.manager.Segment.GetSealed(info.GetSegmentID())
