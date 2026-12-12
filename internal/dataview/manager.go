@@ -67,6 +67,7 @@ type managerOptions struct {
 	listedViews               []*viewpb.DataViewOfCollection
 	hasListedViews            bool
 	recoveryConcurrency       int
+	restoreRefs               func(context.Context, qviews.DataViewRefProvider) error
 }
 
 func collectOptions(options []Option) managerOptions {
@@ -96,6 +97,13 @@ func WithListedDataViews(views []*viewpb.DataViewOfCollection) Option {
 		o.listedViews = views
 		o.hasListedViews = true
 	}
+}
+
+// WithRecoveryRefs restores durable readers against the persisted versions
+// before reconciliation can publish a newer one. A failed recovery discards
+// the manager and its references together.
+func WithRecoveryRefs(restore func(context.Context, qviews.DataViewRefProvider) error) Option {
+	return func(o *managerOptions) { o.restoreRefs = restore }
 }
 
 // WithRecoveryConcurrency bounds the goroutines of RecoverManager's
@@ -495,6 +503,12 @@ func RecoverManager(
 	// completes, so a discovered Collection keeps its answer from above.
 	if err := validate(liveOnly); err != nil {
 		return nil, err
+	}
+
+	if opts.restoreRefs != nil {
+		if err := opts.restoreRefs(ctx, manager); err != nil {
+			return nil, err
+		}
 	}
 
 	// Recovery reconciliation: SegmentMeta is the source of truth. Rebuild
@@ -1245,6 +1259,31 @@ func (r *dataViewRef) DataView() *viewpb.DataViewOfCollection {
 		return nil
 	}
 	return canonicalDataViewClone(r.entry.view)
+}
+
+// CloneShard copies just one channel of a pinned version. Readers at different
+// cuts can share a version without cloning every segment for each channel.
+func CloneShard(ref DataViewRef, channel string) (*viewpb.DataViewOfShard, error) {
+	var view *viewpb.DataViewOfCollection
+	if r, ok := ref.(*dataViewRef); ok {
+		view = r.entry.view
+	} else {
+		view = ref.DataView()
+	}
+	var selected *viewpb.DataViewOfShard
+	for _, shard := range view.GetShards() {
+		if shard.GetVchannel() != channel {
+			continue
+		}
+		if selected != nil {
+			return nil, merr.WrapErrDataIntegrityMsg("duplicate shard %s in pinned DataView", channel)
+		}
+		selected = shard
+	}
+	if selected == nil {
+		return nil, merr.WrapErrDataIntegrityMsg("missing shard %s in pinned DataView", channel)
+	}
+	return proto.CloneOf(selected), nil
 }
 
 func (r *dataViewRef) Version() *viewpb.DataVersion {

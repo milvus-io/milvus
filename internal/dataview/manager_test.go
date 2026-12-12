@@ -1661,3 +1661,20 @@ func TestShardPublicationVersionsSurviveReplayAndRecovery(t *testing.T) {
 	check(ref.DataView(), 2, 3)
 	require.Positive(t, ref.Version().CompactVersion)
 }
+
+func TestCloneShardIsolatedFromPinnedView(t *testing.T) {
+	shard := &viewpb.DataViewOfShard{Vchannel: "p", Partitions: []*viewpb.DataViewOfPartition{
+		{PartitionId: 11, SegmentIds: []int64{20}, SegmentManifestVersions: []int64{2}, SegmentTransformStartAfterTimeticks: []uint64{30}},
+	}}
+	view := &viewpb.DataViewOfCollection{Shards: []*viewpb.DataViewOfShard{shard, {Vchannel: "q"}}}
+	ref := &dataViewRef{entry: &versionEntry{view: view}}
+	selected, err := CloneShard(ref, "p")
+	require.NoError(t, err)
+	selected.Partitions[0].SegmentIds[0] = 42
+	require.EqualValues(t, 20, shard.Partitions[0].SegmentIds[0])
+	_, err = CloneShard(ref, "missing")
+	require.Error(t, err)
+	view.Shards = append(view.Shards, shard)
+	_, err = CloneShard(ref, "p")
+	require.Error(t, err)
+}

@@ -211,7 +211,23 @@ func (e *executor) RemoveTask(planID int64) {
 	defer e.mu.Unlock()
 
 	if task, exists := e.tasks[planID]; exists {
-		// Only remove completed/failed tasks, not executing ones
+		// A backfill borrows a pinned source DataView. Drop is the drain
+		// acknowledgement that lets DataCoord release it. Claim queued work
+		// under the same lock as executeTask and wait outside the lock.
+		if task.state == datapb.CompactionTaskState_executing && task.compactor.GetCompactionType() == datapb.CompactionType_MaterializedViewBackfillCompaction {
+			queued := !task.queuedAt.IsZero()
+			task.queuedAt = time.Time{}
+			e.mu.Unlock()
+			if queued {
+				e.completeTask(planID, nil)
+			} else {
+				task.compactor.Stop()
+			}
+			e.mu.Lock()
+			if e.tasks[planID] != task {
+				return
+			}
+		}
 		if task.state != datapb.CompactionTaskState_executing {
 			mlog.Info(context.TODO(), "Compaction task removed",
 				mlog.Int64("planID", planID),
