@@ -169,6 +169,21 @@ func normalizeFieldDataRange(fieldName string, start, end, logicalLen int) (int,
 	return start, end, nil
 }
 
+// vectorRows computes the logical row count of a flat vector slice given the
+// per-row byte/element size. An empty payload yields 0 rows; a non-empty
+// payload with a non-positive row size (e.g. Dim == 0 carried by a malformed
+// server response) is an error, because silently returning an empty column
+// would discard data the caller cannot distinguish from a valid empty result.
+func vectorRows(fieldName string, dataLen, rowSize int) (int, error) {
+	if dataLen == 0 {
+		return 0, nil
+	}
+	if rowSize <= 0 {
+		return 0, fmt.Errorf("field %q has non-empty vector payload of length %d with non-positive row size %d", fieldName, dataLen, rowSize)
+	}
+	return dataLen / rowSize, nil
+}
+
 func parseArrayData(fieldName string, elementType schemapb.DataType, fieldDataList []*schemapb.ScalarField, validData []bool, begin, end int) (Column, error) {
 	if elementType == schemapb.DataType_Array {
 		return parseNestedArrayData(fieldName, fieldDataList, validData, begin, end)
@@ -856,8 +871,15 @@ func FieldDataColumn(fd *schemapb.FieldData, begin, end int) (Column, error) {
 			return col, nil
 		}
 
+		logicalLen, err := vectorRows(fd.GetFieldName(), len(data), dim)
+		if err != nil {
+			return nil, err
+		}
 		if end < 0 {
-			end = len(data) / dim
+			begin, end, err = normalizeFieldDataRange(fd.GetFieldName(), begin, end, logicalLen)
+			if err != nil {
+				return nil, err
+			}
 		}
 		vector := make([][]float32, 0, end-begin)
 		for i := begin; i < end; i++ {
@@ -908,8 +930,15 @@ func FieldDataColumn(fd *schemapb.FieldData, begin, end int) (Column, error) {
 			return col, nil
 		}
 
+		logicalLen, err := vectorRows(fd.GetFieldName(), len(data), blen)
+		if err != nil {
+			return nil, err
+		}
 		if end < 0 {
-			end = len(data) / blen
+			begin, end, err = normalizeFieldDataRange(fd.GetFieldName(), begin, end, logicalLen)
+			if err != nil {
+				return nil, err
+			}
 		}
 		vector := make([][]byte, 0, end-begin)
 		for i := begin; i < end; i++ {
@@ -957,8 +986,15 @@ func FieldDataColumn(fd *schemapb.FieldData, begin, end int) (Column, error) {
 			return col, nil
 		}
 
+		logicalLen, err := vectorRows(fd.GetFieldName(), len(data), bytePerRow)
+		if err != nil {
+			return nil, err
+		}
 		if end < 0 {
-			end = len(data) / bytePerRow
+			begin, end, err = normalizeFieldDataRange(fd.GetFieldName(), begin, end, logicalLen)
+			if err != nil {
+				return nil, err
+			}
 		}
 		vector := make([][]byte, 0, end-begin)
 		for i := begin; i < end; i++ {
@@ -1006,8 +1042,15 @@ func FieldDataColumn(fd *schemapb.FieldData, begin, end int) (Column, error) {
 			return col, nil
 		}
 
+		logicalLen, err := vectorRows(fd.GetFieldName(), len(data), bytePerRow)
+		if err != nil {
+			return nil, err
+		}
 		if end < 0 {
-			end = len(data) / bytePerRow
+			begin, end, err = normalizeFieldDataRange(fd.GetFieldName(), begin, end, logicalLen)
+			if err != nil {
+				return nil, err
+			}
 		}
 		vector := make([][]byte, 0, end-begin)
 		for i := begin; i < end; i++ {
@@ -1107,8 +1150,15 @@ func FieldDataColumn(fd *schemapb.FieldData, begin, end int) (Column, error) {
 			return col, nil
 		}
 
+		logicalLen, err := vectorRows(fd.GetFieldName(), len(data), dim)
+		if err != nil {
+			return nil, err
+		}
 		if end < 0 {
-			end = len(data) / dim
+			begin, end, err = normalizeFieldDataRange(fd.GetFieldName(), begin, end, logicalLen)
+			if err != nil {
+				return nil, err
+			}
 		}
 		vector := make([][]int8, 0, end-begin)
 		for i := begin; i < end; i++ {
