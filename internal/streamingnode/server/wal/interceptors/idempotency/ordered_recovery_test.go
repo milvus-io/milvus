@@ -68,8 +68,7 @@ func TestOrderedWindowRestoreMatchesLegacy(t *testing.T) {
 		left, right := ordered.order.Front(), legacy.order.Front()
 		for left != nil {
 			a, b := left.Value.(*cachedRecord), right.Value.(*cachedRecord)
-			require.Same(t, b.Record, a.Record)
-			require.Equal(t, b.at, a.at)
+			require.Equal(t, b.Record, a.Record)
 			left, right = left.Next(), right.Next()
 		}
 		for vc, w := range windows {
@@ -87,7 +86,7 @@ func TestOrderedWindowRestorePreservesAge(t *testing.T) {
 	manager := newWindowManager(WindowConfig{TTL: time.Hour, Now: func() time.Time { return now }})
 	windows := manager.restoreOrdered(&idempotencyview.RecoverySnapshot{Chunks: [][]*idempotencyview.Snapshot{{section}}})
 	require.NotContains(t, windows["v1"].entries, IdempotencyKey("old"))
-	require.Equal(t, now, windows["v1"].entries["future"].at)
+	require.Equal(t, section.Records[1].SourceTimeTick, windows["v1"].entries["future"].SourceTimeTick)
 }
 
 func BenchmarkWindowRestoreOrdering(b *testing.B) {

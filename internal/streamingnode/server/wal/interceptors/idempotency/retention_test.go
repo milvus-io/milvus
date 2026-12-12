@@ -33,22 +33,22 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
-func TestPChannelRetentionRefreshesTTLAndLRU(t *testing.T) {
+func TestPChannelAccessRefreshesLRUButExpiresAtCommitTTL(t *testing.T) {
 	now := time.Now()
 	m := newWindowManager(WindowConfig{TTL: time.Hour, MaxSize: 18, Now: func() time.Time { return now }})
 	a, b := m.newWindow("a"), m.newWindow("b")
-	completeKey(t, a, "a", 1) // Each fact costs 1 byte of key + 8 bytes of TT.
+	completeKey(t, a, "a", tsoutil.ComposeTSByTime(now)) // Each fact costs 1 byte of key + 8 bytes of TT.
 	now = now.Add(10 * time.Minute)
-	completeKey(t, b, "b", 2)
+	completeKey(t, b, "b", tsoutil.ComposeTSByTime(now))
 	now = now.Add(40 * time.Minute)
 	require.Equal(t, BeginDecisionDuplicate, a.Begin("a", nil).Decision)
-	completeKey(t, b, "c", 3)
+	completeKey(t, b, "c", tsoutil.ComposeTSByTime(now))
 	require.Contains(t, a.entries, IdempotencyKey("a"))
 	require.NotContains(t, b.entries, IdempotencyKey("b"), "access refresh must move a behind b in global LRU")
-	now = now.Add(59 * time.Minute)
+	now = now.Add(9 * time.Minute)
 	require.Equal(t, BeginDecisionDuplicate, a.Begin("a", nil).Decision)
-	now = now.Add(time.Hour)
-	require.Equal(t, BeginDecisionOwner, a.Begin("a", nil).Decision, "TTL expires at the exact idle boundary")
+	now = now.Add(time.Minute)
+	require.Equal(t, BeginDecisionOwner, a.Begin("a", nil).Decision, "TTL expires at the exact commit-time boundary")
 	// Expiring committed records must not discard the new pending owner.
 	owner := a.inflight["a"]
 	now = now.Add(2 * time.Hour)
@@ -103,7 +103,7 @@ func TestPChannelRestoreDoesNotPersistAccessRefresh(t *testing.T) {
 	windows := m.restore(snapshots)
 	require.Equal(t, BeginDecisionDuplicate, windows["a"].Begin("a", nil).Decision)
 	now = now.Add(40 * time.Minute)
-	require.Equal(t, BeginDecisionDuplicate, windows["a"].Begin("a", nil).Decision)
+	require.Equal(t, BeginDecisionOwner, windows["a"].Begin("a", nil).Decision)
 	recovered := newWindowManager(config).restore(snapshots)
 	require.Zero(t, recovered["a"].Len(), "reopen must use original commit age, not the process-local last access")
 	require.Equal(t, 1, recovered["b"].Len())
@@ -128,7 +128,7 @@ func TestPChannelRetentionIdleCleanupAndShutdown(t *testing.T) {
 	defer interceptor.Close()
 	w := interceptor.cache.acquireWindow("idle")
 	for i := 0; i < 600; i++ {
-		completeKey(t, w, IdempotencyKey(fmt.Sprint(i)), uint64(i+1))
+		completeKey(t, w, IdempotencyKey(fmt.Sprint(i)), tsoutil.ComposeTSByTime(time.Unix(0, clock.Load()))+uint64(i))
 	}
 	require.Equal(t, 600, w.Len())
 	w.release()
@@ -192,7 +192,7 @@ func TestPChannelRetentionConcurrentWindows(t *testing.T) {
 				key := IdempotencyKey(fmt.Sprintf("%04d", j))
 				begin := w.Begin(key, nil)
 				if begin.Decision == BeginDecisionOwner {
-					w.Complete(begin.Pending, CommitResult{CommitTimeTick: uint64(j)}, nil)
+					w.Complete(begin.Pending, CommitResult{CommitTimeTick: tsoutil.ComposeTSByTime(time.Now())}, nil)
 				}
 			}
 		}()

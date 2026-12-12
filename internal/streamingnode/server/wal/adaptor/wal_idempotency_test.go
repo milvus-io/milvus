@@ -161,6 +161,13 @@ func TestRecoveryStartsWALSummary(t *testing.T) {
 }
 
 func initIdempotencyResourceForTest(t *testing.T) storage.ChunkManager {
+	params := paramtable.Get()
+	path := &params.LocalStorageCfg.Path
+	budget := &params.StreamingCfg.IdempotencyMaxSizePerPChannel
+	oldPath := path.SwapTempValue(t.TempDir())
+	// Force even one committed result to disk, on both sides of the handoff.
+	oldBudget := budget.SwapTempValue("1")
+	t.Cleanup(func() { path.SwapTempValue(oldPath); budget.SwapTempValue(oldBudget) })
 	var consumeCheckpoint *streamingpb.WALCheckpoint
 	segmentAssignments := make(map[int64]*streamingpb.SegmentAssignmentMeta)
 	vchannels := make(map[string]*streamingpb.VChannelMeta)

@@ -126,6 +126,11 @@ func (rs *recoveryStorageImpl) activate(ctx context.Context, recoveryStreamBuild
 
 type RecoveryStorageOption func(*recoveryStorageImpl)
 
+// WithIdempotencyRestore rebuilds the active WAL's window as Summary records are read.
+func WithIdempotencyRestore(restore func(string, *idempotencyview.Record) error) RecoveryStorageOption {
+	return func(r *recoveryStorageImpl) { r.restoreIdempotency = restore }
+}
+
 // WithQueryRetention lets a replica writer reclaim metadata against the query
 // references owned by its read side. The writer never closes those resources.
 func WithQueryRetention(retention vchannel.QueryRetention) RecoveryStorageOption {
@@ -299,6 +304,7 @@ type recoveryStorageImpl struct {
 	recoverQueryViews       func(*vchannel.PChannelRecoveryManager) func()
 	vchannelManager         *vchannel.PChannelRecoveryManager
 	summaryManager          *walsummary.Manager
+	restoreIdempotency      func(string, *idempotencyview.Record) error
 	nodeScheduler           nodescheduler.Scheduler
 	taskScheduler           *scopedTaskScheduler
 	dirtyCounter            int // records the message count since last persist snapshot.
@@ -450,7 +456,7 @@ func (r *recoveryStorageImpl) newSummaryManager(runtime moduleapi.Runtime) (*wal
 		MaxRetentionDuration:   max(0, paramtable.Get().StreamingCfg.SummaryMaxRetentionDuration.GetAsDurationByParse()),
 		GCInterval:             paramtable.Get().StreamingCfg.SummaryGCIntervalDuration.GetAsDurationByParse(),
 		OrphanGCInterval:       paramtable.Get().StreamingCfg.SummaryOrphanGCIntervalDuration.GetAsDurationByParse(),
-		IdempotencyRetention:   idempotencyview.LoadRetentionConfig(),
+		IdempotencyTTL:         idempotencyview.CurrentTTL,
 		FetchDataViewRetention: r.fetchDataViewRetention,
 		Logger:                 r.Logger(),
 		OnFatal: func(err error) {

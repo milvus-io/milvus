@@ -14,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/idempotencyview"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/idempotency/spill"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 )
 
@@ -335,10 +336,12 @@ func TestIdempotencyWindowRestoreDeduplicatesRepeatedKey(t *testing.T) {
 	window.mu.Lock()
 	defer window.mu.Unlock()
 	require.Equal(t, 1, window.order.Len(), "a repeated key must occupy one access-order slot")
-	assert.Equal(t, newer.Size(), window.bytes, "the repeated key's bytes must be counted once")
+	assert.Equal(t, spill.Pack(newer).Size(), window.bytes, "the repeated key's bytes must be counted once")
 	entry, ok := window.entries["key-1"]
 	require.True(t, ok)
-	assert.Equal(t, int64(20), entry.InsertResult.GetIds().GetIntId().GetData()[0],
+	expanded, err := entry.Expand()
+	require.NoError(t, err)
+	assert.Equal(t, int64(20), expanded.InsertResult.GetIds().GetIntId().GetData()[0],
 		"the newest record must win")
 }
 
@@ -360,7 +363,7 @@ func TestIdempotencyWindowRestoreEnforcesByteCap(t *testing.T) {
 		})
 	}
 	// A cap that fits roughly half of them.
-	cap := records[0].Size() * 4
+	cap := spill.Pack(records[0]).Size() * 4
 	window := NewWindowFromSnapshot(WindowConfig{MaxSize: cap}, &idempotencyview.Snapshot{Records: records})
 
 	window.mu.Lock()

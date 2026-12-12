@@ -10421,7 +10421,7 @@ type streamingConfig struct {
 	WALRecoveryFlushIdleTimeout          ParamItem `refreshable:"false"`
 
 	// idempotent write configuration.
-	IdempotencyTTLPerPChannel                ParamItem `refreshable:"false"`
+	IdempotencyTTLPerPChannel                ParamItem `refreshable:"true"`
 	IdempotencyMaxSizePerPChannel            ParamItem `refreshable:"false"`
 	IdempotencyBestEffortMinCountPerVChannel ParamItem `refreshable:"false"`
 
@@ -11017,16 +11017,16 @@ If the schema is older than (the channel checkpoint - tolerance), it will be rem
 	p.IdempotencyTTLPerPChannel = ParamItem{
 		Key:          "streaming.idempotency.ttlPerPChannel",
 		Version:      "3.1.0",
-		DefaultValue: "1h",
-		Doc:          "Idle lifetime of committed Insert idempotency records per PChannel. Duplicate access refreshes the in-memory lifetime; recovery uses the original WAL commit time. Applied when the WAL opens.",
+		DefaultValue: "1m",
+		Doc:          "Retry lifetime from the original WAL commit TimeTick. Changes apply to retained records across memory and disk.",
 		Export:       true,
 	}
 	p.IdempotencyTTLPerPChannel.Init(base.mgr)
 	p.IdempotencyMaxSizePerPChannel = ParamItem{
 		Key:          "streaming.idempotency.maxSizePerPChannel",
 		Version:      "3.1.0",
-		DefaultValue: "256MB",
-		Doc:          "PChannel-wide estimated byte budget for committed Insert idempotency records. Eviction follows last access order. Recovery preselects a newest chunk suffix using encoded Insert and Idempotency section lengths and ttl, including one whole boundary chunk. This is not a process RSS limit. Applied when the WAL opens.",
+		DefaultValue: "64MB",
+		Doc:          "Estimated hot idempotency record bytes per PChannel. Unexpired records exceeding this budget or 64 records per VChannel spill to local storage. Applied when the WAL opens.",
 		Export:       true,
 	}
 	p.IdempotencyMaxSizePerPChannel.Init(base.mgr)

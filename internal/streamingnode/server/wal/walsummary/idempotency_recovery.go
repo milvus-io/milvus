@@ -18,6 +18,7 @@ package walsummary
 
 import (
 	"context"
+	"math"
 	"slices"
 	"time"
 
@@ -27,7 +28,6 @@ import (
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/idempotencyview"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
 type idempotencyCandidate struct {
@@ -69,7 +69,7 @@ func (m *Manager) ReadIdempotencyRecovery(ctx context.Context, config idempotenc
 	if config.MaxSize <= 0 {
 		return nil, nil
 	}
-	from := idempotencyCutoff(now, config.TTL)
+	from := idempotencyview.Cutoff(now, config.TTL)
 	defer m.pinRead()()
 	hot, chunks := m.planIdempotencyRecovery(from, uint64(config.MaxSize))
 
@@ -109,46 +109,17 @@ func (m *Manager) ReadIdempotencyRecovery(ctx context.Context, config idempotenc
 		section.Records = append(section.Records, idempotencyview.RecordFromSections(key, insert))
 	}
 
-	// At most one bounded batch of encoded objects is held outside the cache.
-	// Join every load (also on errors) before releasing the snapshot's GC pin.
-	for start := 0; start < len(chunks); start += chunkReadConcurrency {
-		batch := chunks[start:min(start+chunkReadConcurrency, len(chunks))]
-		payloads := make([]*chunkPayload, len(batch))
-		group, readCtx := errgroup.WithContext(ctx)
-		for i, selected := range batch {
-			group.Go(func() error {
-				payload, err := m.chunkIndex.cache.read(readCtx, m.cfg.Store, selected.chunk)
-				payloads[i] = payload
-				return err
-			})
-		}
-		if err := group.Wait(); err != nil {
-			return nil, err
-		}
-		for i, selected := range batch {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			payload := payloads[i]
-			// Loads may finish newest first. Re-admit/promote in generation
-			// order using the acquired bytes, never a second storage read.
-			m.chunkIndex.cache.retain(selected.chunk, payload)
-			beginChunk()
-			for _, index := range selected.indexes {
-				sections, err := unmarshalIdempotencySections(payload.bytes, payload.footerStart, index)
-				if err != nil {
-					return nil, err
-				}
-				if len(sections.Idempotency) == 0 {
-					continue
-				}
-				for j, insert := range sections.Inserts {
-					add(index.GetVchannel(), sections.Idempotency[j], insert)
-				}
-			}
-			out.Chunks = append(out.Chunks, sections)
-			payloads[i] = nil
-		}
+	err := m.readIdempotencyChunks(ctx, chunks, func(chunk idempotencyChunk, payload *chunkPayload) error {
+		beginChunk()
+		err := chunk.rangeRecords(payload, func(vc string, key *streamingpb.VChannelSummaryIdempotencyRecord, insert *streamingpb.VChannelSummaryInsertRecord) error {
+			add(vc, key, insert)
+			return nil
+		})
+		out.Chunks = append(out.Chunks, sections)
+		return err
+	})
+	if err != nil {
+		return nil, err
 	}
 	for _, candidates := range hot {
 		beginChunk()
@@ -190,6 +161,113 @@ func (m *Manager) ReadIdempotencyRecovery(ctx context.Context, config idempotenc
 		return nil, terminalErr
 	}
 	return out, nil
+}
+
+// RangeIdempotencyRecovery streams the full commit-time TTL window. Pending records
+// are append-only until sealed and sealed chunks are immutable. Capture their
+// slice headers with the durable plan so a concurrent seal/upload cannot create a gap.
+func (m *Manager) RangeIdempotencyRecovery(ctx context.Context, now time.Time, ttl time.Duration, yield func(string, *idempotencyview.Record) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	defer m.pinRead()()
+	from := idempotencyview.Cutoff(now, ttl)
+	m.mu.Lock()
+	pending, sealed := m.pending, slices.Clone(m.pendingSealed)
+	chunks := m.planDurableIdempotencyRecoveryLocked(from, math.MaxUint64)
+	err := m.terminalErr
+	m.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	add := func(vc string, key *streamingpb.VChannelSummaryIdempotencyRecord, insert *streamingpb.VChannelSummaryInsertRecord) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if key.GetKey() == "" || insert.GetSourceTimetick() <= from {
+			return nil
+		}
+		return yield(vc, idempotencyview.RecordFromSections(key, insert))
+	}
+	if err := m.readIdempotencyChunks(ctx, chunks, func(chunk idempotencyChunk, payload *chunkPayload) error { return chunk.rangeRecords(payload, add) }); err != nil {
+		return err
+	}
+	for _, chunk := range sealed {
+		if chunk.MaxTimeTick <= from {
+			continue
+		}
+		for vc, records := range chunk.RecordsByVChannel {
+			for _, r := range records {
+				if err := add(vc, r.idempotency, r.insert); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	for i := range pending {
+		r := &pending[i]
+		if err := add(r.vchannel, r.idempotency, r.insert); err != nil {
+			return err
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.terminalErr != nil {
+		return m.terminalErr
+	}
+	return ctx.Err()
+}
+
+func (m *Manager) readIdempotencyChunks(ctx context.Context, chunks []idempotencyChunk, visit func(idempotencyChunk, *chunkPayload) error) error {
+	// At most one bounded batch of encoded objects is held outside the cache.
+	// Join every load (also on errors) before releasing the snapshot's GC pin.
+	for start := 0; start < len(chunks); start += chunkReadConcurrency {
+		batch := chunks[start:min(start+chunkReadConcurrency, len(chunks))]
+		payloads := make([]*chunkPayload, len(batch))
+		group, readCtx := errgroup.WithContext(ctx)
+		for i, selected := range batch {
+			group.Go(func() error {
+				payload, err := m.chunkIndex.cache.read(readCtx, m.cfg.Store, selected.chunk)
+				payloads[i] = payload
+				return err
+			})
+		}
+		if err := group.Wait(); err != nil {
+			return err
+		}
+		for i, selected := range batch {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			payload := payloads[i]
+			// Loads may finish newest first. Re-admit/promote in generation
+			// order using the acquired bytes, never a second storage read.
+			m.chunkIndex.cache.retain(selected.chunk, payload)
+			if err := visit(selected, payload); err != nil {
+				return err
+			}
+			payloads[i] = nil
+		}
+	}
+	return nil
+}
+
+func (c idempotencyChunk) rangeRecords(payload *chunkPayload, add func(string, *streamingpb.VChannelSummaryIdempotencyRecord, *streamingpb.VChannelSummaryInsertRecord) error) error {
+	for _, index := range c.indexes {
+		sections, err := unmarshalIdempotencySections(payload.bytes, payload.footerStart, index)
+		if err != nil {
+			return err
+		}
+		if len(sections.Idempotency) == 0 {
+			continue
+		}
+		for j, insert := range sections.Inserts {
+			if err := add(index.GetVchannel(), sections.Idempotency[j], insert); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // planIdempotencyRecovery captures the atomic hot/sealed/durable boundary.
@@ -252,18 +330,7 @@ func (m *Manager) planIdempotencyRecovery(from, remaining uint64) ([][]idempoten
 	return hot, m.planDurableIdempotencyRecoveryLocked(from, remaining)
 }
 
-// idempotencyCutoff preserves recovery's physical-millisecond TTL boundary.
-func idempotencyCutoff(now time.Time, ttl time.Duration) uint64 {
-	if ttl > 0 {
-		cutoff := now.Add(-ttl)
-		if cutoff.UnixMilli() >= 0 {
-			return tsoutil.ComposeTSByTime(cutoff.Truncate(time.Millisecond).Add(time.Millisecond)) - 1
-		}
-	}
-	return 0
-}
-
-// planDurableIdempotencyRecoveryLocked is shared by recovery and GC protection.
+// planDurableIdempotencyRecoveryLocked selects ordered chunks with eligible keyed sections.
 // Manager.mu must be held; the whole capacity-boundary chunk remains selected.
 func (m *Manager) planDurableIdempotencyRecoveryLocked(from, remaining uint64) []idempotencyChunk {
 	var chunks []idempotencyChunk

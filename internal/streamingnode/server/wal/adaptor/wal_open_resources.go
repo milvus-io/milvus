@@ -10,6 +10,7 @@ import (
 
 type walOpenResources struct {
 	once             sync.Once
+	idempotency      func()
 	released         bool // Release and Close are called by the writer open goroutine.
 	coldReader       *roWALAdaptorImpl
 	cursor           *replica.RecoveryCursor
@@ -26,6 +27,9 @@ func (r *walOpenResources) Close() {
 		// Release callbacks require the recovery scheduler to remain running.
 		if r.queryViewHandler != nil {
 			r.queryViewHandler.CloseForHandoff()
+		}
+		if r.idempotency != nil {
+			r.idempotency()
 		}
 		if r.param != nil {
 			r.param.Clear()
