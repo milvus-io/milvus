@@ -2170,7 +2170,6 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                        milvus::OpContext* op_ctx,
                        bool is_replace,
                        StagedStateCommitter& committer,
-                       const std::unordered_set<FieldId>& skip_raw_fields,
                        const BinlogLoadPolicies& policies);
 
     void

@@ -8685,9 +8685,52 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
     const auto config = storage::MmapManager::GetInstance().GetMmapConfig();
     diff.field_mmap_defaults = {config.GetScalarFieldEnableMmap(),
                                 config.GetVectorFieldEnableMmap()};
-    for (const auto* binlogs :
-         {&diff.binlogs_to_load, &diff.binlogs_to_replace}) {
-        for (const auto& [ids, binlog] : *binlogs) {
+    // New indexes use the capability computed from their load metadata.
+    // Retained indexes must reflect the captured generation, not just the target.
+    struct IndexState {
+        bool ready;
+        bool has_raw;
+    };
+    const auto target_index = [&](FieldId field) -> IndexState {
+        // LoadScalarIndex ignores user indexes on a sorted primary key.
+        if (!(is_sorted_by_pk_ &&
+              schema_snapshot->get_primary_field_id() == field) &&
+            (diff.indexes_to_load.contains(field) ||
+             diff.indexes_to_replace.contains(field))) {
+            // Legacy nested scalar indexes can be skipped after inspection.
+            // Their ARRAY fields cannot supply raw values through the index.
+            return {true, segment_load_info.FieldIndexHasRawData(field)};
+        }
+        const auto it = existing.ready_index_raw_data.find(field);
+        return {it != existing.ready_index_raw_data.end(),
+                it != existing.ready_index_raw_data.end() && it->second};
+    };
+    const bool prefer_field_data =
+        SegcoreConfig::default_config()
+            .get_prefer_field_data_when_index_has_raw_data();
+    auto prepare_binlogs = [&](auto& binlogs, bool replace) {
+        std::erase_if(binlogs, [&](const auto& entry) {
+            const auto& ids = entry.first;
+            AssertInfo(!ids.empty(), "load field data with empty field list");
+            // Preserve the logical projection for struct-offset bookkeeping.
+            diff.loaded_column_fields.insert(ids.begin(), ids.end());
+            const auto can_skip = [&](FieldId field) {
+                if (SystemProperty::Instance().IsSystem(field) ||
+                    diff.indexes_to_drop.contains(field)) {
+                    return false;
+                }
+                // An interim index cannot supply a replacement for its own column.
+                const auto index = target_index(field);
+                if (index.ready) {
+                    return index.has_raw ||
+                           schema_snapshot->IsBM25FunctionOutput(field);
+                }
+                return !replace && existing.interim_raw_fields.contains(field);
+            };
+            if (!prefer_field_data &&
+                std::all_of(ids.begin(), ids.end(), can_skip)) {
+                return true;
+            }
             const bool eager =
                 segment_load_info.GetStorageVersion() == STORAGE_V2 ||
                 schema_snapshot->ShouldLoadField(ids.front());
@@ -8695,8 +8738,11 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
                 ids,
                 PrepareFieldLoadPolicy(
                     ids, segment_load_info, schema_snapshot, config, eager));
-        }
-    }
+            return false;
+        });
+    };
+    prepare_binlogs(diff.binlogs_to_load, false);
+    prepare_binlogs(diff.binlogs_to_replace, true);
     for (const auto field : diff.fields_to_fill_default) {
         diff.default_field_policies.emplace(
             field,
@@ -8884,35 +8930,6 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
                          committer);
     }
 
-    // TODO(plan): Resolve target index raw-data capabilities in Prepare and finalize raw-field load actions.
-    // Index batches have resolved capabilities, including prepared requests.
-    std::unordered_set<FieldId> skip_raw_fields;
-    if (!diff.binlogs_to_load.empty() || !diff.binlogs_to_replace.empty()) {
-        std::unordered_set<FieldId> binlogs_replaced_fields;
-        for (const auto& [field_ids, _] : diff.binlogs_to_replace) {
-            binlogs_replaced_fields.insert(field_ids.begin(), field_ids.end());
-        }
-        const auto& staged = *committer.staged_state();
-        skip_raw_fields.reserve(schema_snapshot->get_field_ids().size());
-        for (const auto field : schema_snapshot->get_field_ids()) {
-            const bool pending_drop = diff.indexes_to_drop.contains(field);
-            const bool has_bm25_index =
-                get_bit_if_present(staged.index_ready_bitset, field) &&
-                schema_snapshot->IsBM25FunctionOutput(field);
-            if (SystemProperty::Instance().IsSystem(field) || pending_drop ||
-                !(HasIndexRawDataFromState(staged, field) || has_bm25_index)) {
-                continue;
-            }
-            // An interim index bound to the old column cannot skip its replacement.
-            if (binlogs_replaced_fields.contains(field) &&
-                get_bit_if_present(staged.binlog_index_bitset, field) &&
-                !get_bit_if_present(staged.index_ready_bitset, field)) {
-                continue;
-            }
-            skip_raw_fields.insert(field);
-        }
-    }
-
     milvus::monitor::SegmentLoadTiming::SwitchTo(
         timing, milvus::monitor::SegmentLoadPhase::ColumnGroups);
     CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::ApplyLoadDiff()");
@@ -9030,7 +9047,6 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
                            op_ctx,
                            false,
                            committer,
-                           skip_raw_fields,
                            diff.binlog_policies);
     }
 
@@ -9043,20 +9059,11 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
                            op_ctx,
                            true,
                            committer,
-                           skip_raw_fields,
                            diff.binlog_policies);
     }
 
     auto affected_fields = diff.loaded_column_fields;
     auto loaded_fields = diff.loaded_column_fields;
-    for (const auto& [field_ids, _] : diff.binlogs_to_load) {
-        affected_fields.insert(field_ids.begin(), field_ids.end());
-        loaded_fields.insert(field_ids.begin(), field_ids.end());
-    }
-    for (const auto& [field_ids, _] : diff.binlogs_to_replace) {
-        affected_fields.insert(field_ids.begin(), field_ids.end());
-        loaded_fields.insert(field_ids.begin(), field_ids.end());
-    }
     affected_fields.insert(diff.field_data_to_drop.begin(),
                            diff.field_data_to_drop.end());
     affected_fields.insert(diff.fields_to_fill_default.begin(),
@@ -10851,17 +10858,10 @@ ChunkedSegmentSealedImpl::LoadBatchFieldData(
     milvus::OpContext* op_ctx,
     bool is_replace,
     StagedStateCommitter& committer,
-    const std::unordered_set<FieldId>& skip_raw_fields,
     const BinlogLoadPolicies& policies) {
     LOG_INFO("Loading field binlog for {} fields in segment {}",
              field_binlog_to_load.size(),
              id_);
-
-    // When the flag is on, the loader must keep the column resident alongside
-    // the index so bulk_subscript can serve retrieve from field data.
-    auto prefer_field_data =
-        SegcoreConfig::default_config()
-            .get_prefer_field_data_when_index_has_raw_data();
 
     std::vector<std::pair<FieldId, LoadFieldDataInfo>> field_data_to_load;
     field_data_to_load.reserve(field_binlog_to_load.size());
@@ -10871,30 +10871,14 @@ ChunkedSegmentSealedImpl::LoadBatchFieldData(
             segment_load_info.GetStorageVersion();
         load_field_data_info.load_priority = segment_load_info.GetPriority();
         load_field_data_info.shard = segment_load_info.GetInsertChannel();
-        auto fields_to_load = field_ids;
-        AssertInfo(!fields_to_load.empty(),
-                   "load field data with empty field list");
-        for (const auto& field_id : fields_to_load) {
+        for (const auto& field_id : field_ids) {
             AssertInfo(field_exists_in_schema(schema_snapshot, field_id),
                        "field {} not found in schema when loading field data",
                        field_id.get());
         }
 
-        // TODO(plan): Finalize raw-field skipping from target index capabilities.
-        const bool skip_group_raw_data = std::all_of(
-            fields_to_load.begin(), fields_to_load.end(), [&](FieldId field) {
-                return skip_raw_fields.contains(field);
-            });
         const auto& policy = policies.at(field_ids);
-
-        auto group_id = field_binlog.fieldid();
-        if (skip_group_raw_data && !prefer_field_data) {
-            LOG_INFO(
-                "Indexes allow skipping raw field data for segment {} group {}",
-                id_,
-                group_id);
-            continue;
-        }
+        const auto group_id = field_binlog.fieldid();
 
         // Build FieldBinlogInfo
         FieldBinlogInfo field_binlog_info;
