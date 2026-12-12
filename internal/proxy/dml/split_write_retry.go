@@ -125,8 +125,44 @@ func splitRejections(msgs []message.MutableMessage, resp types.AppendResponses) 
 	return refused, nil
 }
 
+var (
+	splitWriteRetryBaseDelay          = 50 * time.Millisecond
+	splitWriteRetryMaxDelay           = 500 * time.Millisecond
+	splitWriteRetryMaxStalledAttempts = 60
+	splitWriteRetryMaxTotalAttempts   = 120
+)
+
+type splitRouteRetry struct {
+	attempts        int
+	stalledAttempts int
+	hasLastTS       bool
+	lastUpdateTS    uint64
+}
+
+func (r *splitRouteRetry) refresh(ctx context.Context, cache Cache, collectionID int64) (*collectionInfo, error) {
+	if r.attempts >= splitWriteRetryMaxTotalAttempts {
+		return nil, merr.WrapErrServiceNotReadyMsg("collection %d shard split routing retry limit (%d) exceeded", collectionID, r.attempts)
+	}
+	info, err := refreshSplitRoute(ctx, cache, collectionID, r.attempts)
+	if err != nil {
+		return nil, err
+	}
+	r.attempts++
+	if r.hasLastTS && info.UpdateTimestamp == r.lastUpdateTS {
+		r.stalledAttempts++
+		if r.stalledAttempts >= splitWriteRetryMaxStalledAttempts {
+			return nil, merr.WrapErrServiceNotReadyMsg("collection %d shard split routing did not advance after %d retries", collectionID, r.stalledAttempts)
+		}
+	} else {
+		r.hasLastTS = true
+		r.lastUpdateTS = info.UpdateTimestamp
+		r.stalledAttempts = 0
+	}
+	return info, nil
+}
+
 func refreshSplitRoute(ctx context.Context, cache Cache, collectionID int64, attempt int) (*collectionInfo, error) {
-	delay := min(500*time.Millisecond, 50*time.Millisecond<<min(attempt, 4))
+	delay := min(splitWriteRetryMaxDelay, splitWriteRetryBaseDelay<<min(attempt, 4))
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {

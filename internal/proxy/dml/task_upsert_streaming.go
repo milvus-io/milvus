@@ -168,7 +168,8 @@ func (ut *UpsertTask) appendUpsertAttempt(ctx context.Context, ez *message.Ciphe
 	if ut.partialState == nil {
 		ut.splitRows = &splitWriteRows{}
 	}
-	for attempt := 0; ; attempt++ {
+	var routeRetry splitRouteRetry
+	for {
 		messages, err := ut.packUpsertMessages(ctx, ez)
 		if err != nil {
 			logger.Warn(ctx, "failed to prepare Upsert WAL messages", mlog.Err(err))
@@ -204,7 +205,7 @@ func (ut *UpsertTask) appendUpsertAttempt(ctx context.Context, ez *message.Ciphe
 		refused, appendErr := splitRejections(messages, resp)
 		if len(refused) > 0 {
 			ut.result.Timestamp = max(ut.result.Timestamp, resp.MaxTimeTick())
-			info, err := refreshSplitRoute(ctx, ut.GetMetaCache(), ut.collectionID, attempt)
+			info, err := routeRetry.refresh(ctx, ut.GetMetaCache(), ut.collectionID)
 			if err != nil {
 				return err
 			}

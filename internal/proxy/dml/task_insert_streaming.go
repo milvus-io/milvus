@@ -39,7 +39,8 @@ func (it *InsertTask) Execute(ctx context.Context) error {
 	}
 
 	rows := &splitWriteRows{}
-	for attempt := 0; ; attempt++ {
+	var routeRetry splitRouteRetry
+	for {
 		channelNames = it.writeRoute.ChannelNames(channelNames)
 		mlog.Debug(ctx, "send insert request to virtual channels",
 			mlog.String("partition", it.insertMsg.GetPartitionName()),
@@ -73,8 +74,9 @@ func (it *InsertTask) Execute(ctx context.Context) error {
 			return nil
 		}
 		if len(refused) > 0 {
-			info, err := refreshSplitRoute(ctx, it.GetMetaCache(), collID, attempt)
+			info, err := routeRetry.refresh(ctx, it.GetMetaCache(), collID)
 			if err != nil {
+				it.result.Status = merr.Status(err)
 				return err
 			}
 			it.writeRoute = info.WriteRoute
