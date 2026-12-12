@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -141,6 +142,33 @@ func (s *admissionTestStream) Send(*viewpb.SearchOnViewStreamResponse) error {
 	close(s.sending)
 	<-s.ctx.Done()
 	return s.ctx.Err()
+}
+
+func TestFrameworkAdmissionRejections(t *testing.T) {
+	cfg := &paramtable.Get().QueryNodeCfg.MaxUnsolvedQueueSize
+	old := cfg.SwapTempValue("1")
+	defer cfg.SwapTempValue(old)
+
+	// Statistics can be served without an execution scheduler.
+	withoutScheduler := NewFramework(nil, nil, nil)
+	require.NoError(t, withoutScheduler.enterRPC())
+	_, err := withoutScheduler.StatisticsOnView(t.Context(), nil)
+	require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
+
+	for _, m := range []*metrics.SQSchedulerMetrics{metrics.QueryNodeSQScheduler, metrics.StreamingNodeSQScheduler} {
+		s := sqscheduler.NewSQScheduler(730, m)
+		defer s.Close()
+		server := NewFramework(nil, nil, s)
+		rejected := m.Rejections.WithLabelValues("730", "admission_limit")
+		before := testutil.ToFloat64(rejected)
+		require.NoError(t, server.enterRPC())
+		_, err := server.SearchOnView(t.Context(), nil)
+		require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
+		require.ErrorIs(t, server.QueryOnViewStream(nil), merr.ErrServiceTooManyRequests)
+		_, err = server.StatisticsOnView(t.Context(), nil)
+		require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
+		require.Equal(t, before+3, testutil.ToFloat64(rejected))
+	}
 }
 
 func TestFrameworkRPCAdmission(t *testing.T) {

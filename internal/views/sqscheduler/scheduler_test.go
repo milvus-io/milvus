@@ -292,13 +292,14 @@ func TestSQSchedulerQueueOutcome(t *testing.T) {
 				wait = "50ms"
 			}
 			temporaryConfig(t, &cfg.MaxQueueWait, wait)
-			count := func() uint64 {
+			count := func(hist prometheus.Observer) uint64 {
 				var sample dto.Metric
-				hist := s.metrics.TaskQueueWait.WithLabelValues(s.nodeLabel(), "search", tc.outcome)
 				require.NoError(t, hist.(prometheus.Metric).Write(&sample))
 				return sample.GetHistogram().GetSampleCount()
 			}
-			before := count()
+			task := s.metrics.TaskQueueWait.WithLabelValues(s.nodeLabel(), "search", tc.outcome)
+			handle := s.metrics.FirstDispatch.WithLabelValues(s.nodeLabel(), tc.outcome)
+			before, beforeHandle := count(task), count(handle)
 			begin, err := s.BeginSQ(t.Context(), SQInput[SQMeta]{})
 			require.NoError(t, err)
 			h := begin.Payload
@@ -322,7 +323,8 @@ func TestSQSchedulerQueueOutcome(t *testing.T) {
 				receive(t, stage.done)
 				require.ErrorIs(t, stage.err, want)
 			}
-			require.Equal(t, before+3, count())
+			require.Equal(t, before+3, count(task))
+			require.Equal(t, beforeHandle+1, count(handle))
 		})
 	}
 	s.Close()

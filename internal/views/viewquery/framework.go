@@ -24,7 +24,11 @@ type coordinator struct {
 }
 
 func NewFramework(provider SegmentHandleProvider, optimizer optimizer.LocalOptimizer, scheduler *sq.SQScheduler) *Framework {
-	return &Framework{execution: &coordinator{provider, optimizer, scheduler}}
+	f := &Framework{execution: &coordinator{provider, optimizer, scheduler}}
+	if scheduler != nil {
+		f.onReject = scheduler.ObserveAdmissionRejection
+	}
+	return f
 }
 
 func (f *coordinator) statistics(ctx context.Context, req *viewpb.StatisticsOnViewRequest) (int64, error) {

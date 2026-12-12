@@ -60,6 +60,13 @@ type SQHandle struct {
 	initialPending int
 	lanes          [2]handleLane
 	initialReqs    []*stageRequest
+
+	// Handle metrics under scheduler.mu, from first enqueue to logical completion.
+	enqueued        time.Time
+	budgetExhausted bool
+	inFlight        int // All physical task memberships, including NQ followers.
+	stallSince      time.Time
+	stall           time.Duration
 }
 
 func (h *SQHandle) startQueueBudget(requests []*stageRequest, now time.Time) {
