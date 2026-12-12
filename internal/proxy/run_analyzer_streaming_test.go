@@ -29,7 +29,7 @@ func (*analyzerTestClient) RunAnalyzer(context.Context, *streamingpb.StreamingNo
 
 func TestFieldAnalyzerRouting(t *testing.T) {
 	paramtable.Init()
-	for _, scenario := range []string{"success", "analyzer failure", "transport failure", "drop recreate", "resource group", "collection missing", "field missing", "no channel"} {
+	for _, scenario := range []string{"success", "retired shard", "analyzer failure", "transport failure", "drop recreate", "resource group", "collection missing", "field missing", "no channel"} {
 		mockey.PatchConvey(scenario, t, func() {
 			// No scheduler, TSO allocator, Coordinator or load configuration is needed.
 			node := &Proxy{metaCache: &MetaCache{}}
@@ -44,6 +44,12 @@ func TestFieldAnalyzerRouting(t *testing.T) {
 				}
 				return id, nil
 			}).Build()
+			removedByID := 0
+			mockey.Mock((*MetaCache).RemoveCollectionsByID).To(func(_ *MetaCache, _ context.Context, collectionID int64) []string {
+				require.Equal(t, int64(7), collectionID)
+				removedByID++
+				return nil
+			}).Build()
 			mockey.Mock((*MetaCache).GetCollectionInfo).To(func(_ *MetaCache, _ context.Context, _, name string, collectionID int64) (*collectionInfo, error) {
 				require.Empty(t, name)
 				require.Equal(t, int64(7), collectionID)
@@ -53,7 +59,11 @@ func TestFieldAnalyzerRouting(t *testing.T) {
 					id = 8
 					return nil, merr.WrapErrCollectionNotFound(collectionID)
 				}
-				info := &collectionInfo{CollID: 7, VChannels: []string{"test_7v0"}, Schema: mustNewSchemaInfo(&schemapb.CollectionSchema{Version: 1, Fields: []*schemapb.FieldSchema{{Name: "text", FieldID: 101}}})}
+				vchannels := []string{"test_7v0"}
+				if scenario == "retired shard" && removedByID > 0 {
+					vchannels = []string{"test_7v1"}
+				}
+				info := &collectionInfo{CollID: 7, VChannels: vchannels, Schema: mustNewSchemaInfo(&schemapb.CollectionSchema{Version: 1, Fields: []*schemapb.FieldSchema{{Name: "text", FieldID: 101}}})}
 				if scenario == "field missing" {
 					info.Schema = mustNewSchemaInfo(&schemapb.CollectionSchema{})
 				}
@@ -72,7 +82,15 @@ func TestFieldAnalyzerRouting(t *testing.T) {
 				require.True(t, req.GetTokenize().GetWithHash())
 				require.Equal(t, request.GetAnalyzerNames(), req.GetFieldAnalyzer().GetAnalyzerNames())
 				require.Equal(t, int64(7), req.GetFieldAnalyzer().GetCollectionId())
-				require.Equal(t, "test_7v0", req.GetFieldAnalyzer().GetVchannel())
+				if scenario == "retired shard" && calls == 1 {
+					require.Equal(t, "test_7v0", req.GetFieldAnalyzer().GetVchannel())
+					return nil, status.NewShardFenced("retired source shard")
+				}
+				if scenario == "retired shard" {
+					require.Equal(t, "test_7v1", req.GetFieldAnalyzer().GetVchannel())
+				} else {
+					require.Equal(t, "test_7v0", req.GetFieldAnalyzer().GetVchannel())
+				}
 				require.Equal(t, int64(101), req.GetFieldAnalyzer().GetFieldId())
 				if scenario == "transport failure" {
 					return nil, status.NewOnShutdownError("closing")
@@ -107,6 +125,12 @@ func TestFieldAnalyzerRouting(t *testing.T) {
 			case "transport failure":
 				require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrServiceUnavailable)
 				require.Equal(t, 1, calls, "Proxy must not wrap AnalyzerClient in another retry loop")
+				require.Zero(t, removedByID)
+			case "retired shard":
+				require.NoError(t, merr.Error(resp.GetStatus()))
+				require.Equal(t, 2, calls)
+				require.Equal(t, 1, removedByID)
+				require.Len(t, resp.GetResults(), 1)
 			default:
 				require.NoError(t, err)
 				require.Len(t, resp.GetResults(), 1)

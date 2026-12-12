@@ -653,6 +653,14 @@ func (coord *MixCoordMock) DescribeCollectionInternal(ctx context.Context, req *
 	return coord.DescribeCollection(ctx, req)
 }
 
+func (coord *MixCoordMock) DescribeCollectionForRouting(ctx context.Context, req *milvuspb.DescribeCollectionRequest, opts ...grpc.CallOption) (*rootcoordpb.DescribeCollectionForRoutingResponse, error) {
+	coll, err := coord.DescribeCollection(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return &rootcoordpb.DescribeCollectionForRoutingResponse{Collection: coll}, nil
+}
+
 func (coord *MixCoordMock) ShowCollections(ctx context.Context, req *milvuspb.ShowCollectionsRequest, opts ...grpc.CallOption) (*milvuspb.ShowCollectionsResponse, error) {
 	code := coord.state.Load().(commonpb.StateCode)
 	if code != commonpb.StateCode_Healthy {

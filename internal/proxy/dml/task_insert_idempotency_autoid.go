@@ -4,13 +4,14 @@ import (
 	"math"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/routing"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func (it *InsertTask) reassignAutoIDForStableIdempotency(primaryFieldSchema *schemapb.FieldSchema, channelNames []vChan) error {
+	channelNames = it.writeRoute.ChannelNames(channelNames)
 	if len(channelNames) <= 1 || len(it.insertMsg.GetRowIDs()) == 0 {
 		return nil
 	}
@@ -33,7 +34,7 @@ func (it *InsertTask) reassignAutoIDForStableIdempotency(primaryFieldSchema *sch
 		primaryFieldSchema.GetDataType(),
 		channelNames,
 		clusterID,
-		it.idAllocator.Alloc,
+		it.idAllocator.Alloc, it.writeRoute,
 	); err != nil {
 		return err
 	}
@@ -69,7 +70,9 @@ func reassignAutoIDByOffsetChannels(
 	channelNames []vChan,
 	clusterID uint64,
 	allocFunc func(uint32) (int64, int64, error),
+	route *routing.WriteRoute,
 ) error {
+	channelNames = route.ChannelNames(channelNames)
 	numChannels := len(channelNames)
 	if len(rowIDs) == 0 || numChannels <= 1 {
 		return nil
@@ -85,11 +88,11 @@ func reassignAutoIDByOffsetChannels(
 	// reassignAutoIDForStableIdempotency.
 	required := make([]int, numChannels)
 	for offset := range rowIDs {
-		required[offset%numChannels]++
+		required[autoIDOffsetBucket(route, offset, numChannels)]++
 	}
 
 	buckets := make([][]int64, numChannels)
-	if err := appendAutoIDCandidatesByChannels(buckets, rowIDs, primaryDataType, channelNames); err != nil {
+	if err := appendAutoIDCandidatesByChannels(buckets, rowIDs, primaryDataType, channelNames, route); err != nil {
 		return err
 	}
 	// Each round allocates ids and routes them to buckets by PK hash, which
@@ -121,7 +124,7 @@ func reassignAutoIDByOffsetChannels(
 		if round >= maxAutoIDStabilizeRounds {
 			return merr.WrapErrServiceInternalMsg("failed to stabilize idempotent autoID assignment: still short %d candidate(s) across %d channels after %d allocation rounds", missing, numChannels, maxAutoIDStabilizeRounds)
 		}
-		allocCount := uint64(missing) * uint64(numChannels)
+		allocCount := uint64(missing) * uint64(route.MinBucketEstimate(required, buckets, numChannels))
 		if allocCount < uint64(numChannels) {
 			allocCount = uint64(numChannels)
 		}
@@ -132,38 +135,38 @@ func reassignAutoIDByOffsetChannels(
 		if err != nil {
 			return err
 		}
-		if err := appendAutoIDRangeCandidates(buckets, begin, end, primaryDataType, channelNames); err != nil {
+		if err := appendAutoIDRangeCandidates(buckets, begin, end, primaryDataType, channelNames, route); err != nil {
 			return err
 		}
 	}
 
 	cursor := make([]int, numChannels)
 	for offset := range rowIDs {
-		bucket := offset % numChannels
+		bucket := autoIDOffsetBucket(route, offset, numChannels)
 		rowIDs[offset] = buckets[bucket][cursor[bucket]]
 		cursor[bucket]++
 	}
 	return nil
 }
 
-func appendAutoIDRangeCandidates(buckets [][]int64, begin, end int64, primaryDataType schemapb.DataType, channelNames []vChan) error {
+func appendAutoIDRangeCandidates(buckets [][]int64, begin, end int64, primaryDataType schemapb.DataType, channelNames []vChan, route *routing.WriteRoute) error {
 	rowIDs := make([]int64, 0, end-begin)
 	for id := begin; id < end; id++ {
 		rowIDs = append(rowIDs, id)
 	}
-	return appendAutoIDCandidatesByChannels(buckets, rowIDs, primaryDataType, channelNames)
+	return appendAutoIDCandidatesByChannels(buckets, rowIDs, primaryDataType, channelNames, route)
 }
 
-func appendAutoIDCandidatesByChannels(buckets [][]int64, rowIDs []int64, primaryDataType schemapb.DataType, channelNames []vChan) error {
+func appendAutoIDCandidatesByChannels(buckets [][]int64, rowIDs []int64, primaryDataType schemapb.DataType, channelNames []vChan, route *routing.WriteRoute) error {
 	ids, err := autoIDCandidatesToPrimaryIDs(rowIDs, primaryDataType)
 	if err != nil {
 		return err
 	}
-	hashes, err := typeutil.HashPK2Channels(ids, channelNames)
+	indexes, err := route.HashIndexes(ids, channelNames)
 	if err != nil {
 		return err
 	}
-	for channel, selected := range groupRowsByChannel(hashes, len(channelNames)) {
+	for channel, selected := range groupRowsByChannel(indexes, len(channelNames)) {
 		for _, row := range selected {
 			buckets[channel] = append(buckets[channel], rowIDs[row])
 		}
@@ -198,4 +201,11 @@ func autoIDCandidatesToPrimaryIDs(rowIDs []int64, primaryDataType schemapb.DataT
 	default:
 		return nil, merr.WrapErrServiceInternalMsg("unsupported auto id primary field type: %s", primaryDataType.String())
 	}
+}
+
+func autoIDOffsetBucket(route *routing.WriteRoute, offset, count int) int {
+	if route == nil {
+		return offset % count
+	}
+	return int(route.OffsetIndex(uint64(offset)))
 }
