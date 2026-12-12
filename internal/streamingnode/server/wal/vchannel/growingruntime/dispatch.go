@@ -195,6 +195,9 @@ func (r *Runtime) applyLiveDeleteMessage(ctx context.Context, msg message.Immuta
 		// Validation can fail after visiting effects. Borrow their keys, but
 		// apply nothing from this body until all its effects are validated.
 		err := messageutil.RangeDeleteEffects(ctx, inner, func(partitionID int64, keys *schemapb.IDs) {
+			if primaryKeyCount(keys) == 0 {
+				return
+			}
 			effects = append(effects, deleteEffect{partitionID: partitionID, keys: keys})
 		})
 		if err != nil {

@@ -7,12 +7,15 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	mv "github.com/milvus-io/milvus/pkg/v3/proto/materializedviewpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
+	upsertfixture "github.com/milvus-io/milvus/pkg/v3/streaming/util/message/testutils"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 )
 
@@ -27,7 +30,7 @@ func TestMaterializedViewCommittedInput(t *testing.T) {
 	}
 	score := col(101, "score", []int64{8, 3, 0})
 	score.ValidData = []bool{true, true, false}
-	data := &message.InsertRequest{NumRows: 3, RowIDs: []int64{91, 92, 93}, Timestamps: []uint64{1, 1, 1}, FieldsData: []*schemapb.FieldData{col(100, "id", []int64{20, 21, 22}), score}}
+	data := &message.InsertRequest{Version: msgpb.InsertDataVersion_ColumnBased, NumRows: 3, RowIDs: []int64{91, 92, 93}, Timestamps: []uint64{1, 1, 1}, FieldsData: []*schemapb.FieldData{col(100, "id", []int64{20, 21, 22}), score}}
 	header := &message.InsertMessageHeader{CollectionId: 11, Partitions: []*message.PartitionSegmentAssignment{{PartitionId: 12, Rows: 3, BinarySize: 200, SegmentAssignment: &message.SegmentAssignment{SegmentId: 13}, MaterializedViewAssignments: []*messagespb.MaterializedViewInsertAssignment{{MaterializedViewId: 42, PartitionId: 43, SegmentAssignment: &message.SegmentAssignment{SegmentId: 44}}}}}}
 	immutable := func(m message.MutableMessage) message.ImmutableMessage {
 		return m.WithTimeTick(90).WithLastConfirmed(walimplstest.NewTestMessageID(8)).IntoImmutableMessage(walimplstest.NewTestMessageID(9))
@@ -47,7 +50,7 @@ func TestMaterializedViewCommittedInput(t *testing.T) {
 			require.NoError(t, proto.Unmarshal(bytes, recovered))
 			in, err := NewInput("p_42v0", 42, recovered, target)
 			require.NoError(t, err)
-			result, keys, err := in.Derive(insert)
+			result, keys, err := in.Derive(t.Context(), insert)
 			require.NoError(t, err)
 			require.Equal(t, tc.ids, keys.GetIntId().GetData())
 			derived := message.MustAsImmutableInsertMessageV1(result)
@@ -71,8 +74,74 @@ func TestMaterializedViewCommittedInput(t *testing.T) {
 				require.Equal(t, int64(110), body.FieldsData[0].FieldId)
 				require.Equal(t, tc.ids, body.FieldsData[0].GetScalars().GetLongData().Data)
 			}
+			// V2 carries the PK separately from the ordinary columns. A
+			// rejected replacement must still delete the old version.
+			oldKeys := &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{20, 21, 99}}}}
+			unified := upsertfixture.Body(data, &message.DeleteRequest{PrimaryKeys: oldKeys, PartitionID: 12})
+			v2 := immutable(message.NewInsertMessageBuilderV2().WithVChannel("p_11v0").
+				WithHeader(&message.InsertMessageHeaderV2{CollectionId: 11, Partitions: header.Partitions}).
+				WithBody(&message.InsertMessageBody{Rows: unified.Rows}).MustBuildMutable())
+			projected, v2Keys, err := in.Derive(t.Context(), v2)
+			require.NoError(t, err)
+			require.True(t, proto.Equal(keys, v2Keys))
+			require.Equal(t, body.RowIDs, message.MustAsImmutableInsertMessageV1(projected).MustBody().RowIDs)
+			// V2 row placements are independent of the order of the partition headers.
+			split := proto.CloneOf(unified.Rows)
+			split.PartitionIndexes = []uint32{1, 0, 1}
+			first, second := proto.CloneOf(header.Partitions[0]), proto.CloneOf(header.Partitions[0])
+			first.Rows, second.Rows, second.PartitionId = 1, 2, 14
+			second.MaterializedViewAssignments[0].PartitionId = 45
+			multi := immutable(message.NewInsertMessageBuilderV2().WithVChannel("p_11v0").
+				WithHeader(&message.InsertMessageHeaderV2{CollectionId: 11, Partitions: []*message.PartitionSegmentAssignment{first, second}}).
+				WithBody(&message.InsertMessageBody{Rows: split}).MustBuildMutable())
+			routed, routedKeys, err := in.Derive(t.Context(), multi)
+			require.NoError(t, err)
+			require.ElementsMatch(t, tc.ids, routedKeys.GetIntId().GetData())
+			require.NoError(t, message.AsImmutableTxnMessage(routed).RangeOver(func(child message.ImmutableMessage) error {
+				batch := message.MustAsImmutableInsertMessageV1(child).MustBody()
+				for _, row := range batch.RowIDs {
+					require.Equal(t, row == 92, batch.PartitionID == 43)
+				}
+				return nil
+			}))
+			upsert := immutable(message.NewUpsertMessageBuilderV2().WithVChannel("p_11v0").
+				WithHeader(&message.UpsertMessageHeader{CollectionId: 11, Partitions: header.Partitions, DeleteRows: 3}).
+				WithBody(unified).MustBuildMutable())
+			effects, upsertKeys, err := in.Derive(t.Context(), upsert)
+			require.NoError(t, err)
+			require.True(t, proto.Equal(keys, upsertKeys))
+			require.Equal(t, message.MessageTypeTxn, effects.MessageType())
+			require.Equal(t, upsert.TimeTick(), effects.TimeTick())
+			require.Equal(t, upsert.MessageID(), effects.MessageID())
+			require.Equal(t, upsert.LastConfirmedMessageID(), effects.LastConfirmedMessageID())
+			projectedTxn := message.AsImmutableTxnMessage(effects)
+			require.Equal(t, 2, projectedTxn.Size())
+			require.Equal(t, in.Channel, projectedTxn.Begin().VChannel())
+			require.Equal(t, in.Channel, projectedTxn.Commit().VChannel())
+			require.Positive(t, projectedTxn.EstimateSize())
+			require.Equal(t, messageutil.TransformLogKindDelete, messageutil.ClassifyTransformLogMessage(effects))
+			require.NoError(t, projectedTxn.RangeOver(func(child message.ImmutableMessage) error {
+				require.Equal(t, in.Channel, child.VChannel())
+				require.Equal(t, upsert.TimeTick(), child.TimeTick())
+				if child.MessageType() == message.MessageTypeInsert {
+					projectedBody := message.MustAsImmutableInsertMessageV1(child).MustBody()
+					require.True(t, proto.Equal(body, projectedBody))
+				} else {
+					deleted := message.MustAsImmutableDeleteMessageV1(child).MustBody()
+					require.EqualValues(t, 43, deleted.PartitionID)
+					require.True(t, proto.Equal(oldKeys, deleted.PrimaryKeys))
+					require.Equal(t, []uint64{90, 90, 90}, deleted.Timestamps)
+				}
+				return nil
+			}))
+			in.DurableDeleteThrough = 90
+			replayed, _, err := in.Derive(t.Context(), upsert)
+			require.NoError(t, err)
+			require.Equal(t, message.MessageTypeInsert, replayed.MessageType())
+			in.DurableDeleteThrough = 0
+
 			deletion := immutable(message.NewDeleteMessageBuilderV1().WithVChannel("p_11v0").WithHeader(&message.DeleteMessageHeader{CollectionId: 11, Rows: 1}).WithBody(&message.DeleteRequest{CollectionID: 11, PartitionID: 12, PrimaryKeys: keys}).MustBuildMutable())
-			out, _, err := in.Derive(deletion)
+			out, _, err := in.Derive(t.Context(), deletion)
 			require.NoError(t, err)
 			del := message.MustAsImmutableDeleteMessageV1(out).MustBody()
 			require.Equal(t, int64(43), del.PartitionID)
@@ -81,23 +150,28 @@ func TestMaterializedViewCommittedInput(t *testing.T) {
 			session := message.TxnContext{TxnID: 71, Keepalive: time.Second}
 			begin := immutable(message.NewBeginTxnMessageBuilderV2().WithVChannel("p_11v0").WithHeader(&message.BeginTxnMessageHeader{}).WithBody(&message.BeginTxnMessageBody{}).MustBuildMutable().WithTxnContext(session))
 			commit := message.NewCommitTxnMessageBuilderV2().WithVChannel("p_11v0").WithHeader(&message.CommitTxnMessageHeader{}).WithBody(&message.CommitTxnMessageBody{}).MustBuildMutable().WithTxnContext(session).WithTimeTick(100).WithLastConfirmed(walimplstest.NewTestMessageID(9)).IntoImmutableMessage(walimplstest.NewTestMessageID(10))
-			txn, err := message.NewImmutableTxnMessageBuilder(message.MustAsImmutableBeginTxnMessageV2(begin)).Add(deletion).Add(insert).Build(message.MustAsImmutableCommitTxnMessageV2(commit))
+			txn, err := message.NewImmutableTxnMessageBuilder(message.MustAsImmutableBeginTxnMessageV2(begin)).Add(deletion).Add(upsert).Build(message.MustAsImmutableCommitTxnMessageV2(commit))
 			require.NoError(t, err)
-			result, keys, err = in.Derive(txn)
+			result, keys, err = in.Derive(t.Context(), txn)
 			require.NoError(t, err)
 			require.Equal(t, tc.ids, keys.GetIntId().GetData())
 			targetTxn := message.AsImmutableTxnMessage(result)
 			require.Equal(t, txn.MessageID(), targetTxn.MessageID())
 			require.Equal(t, in.Channel, targetTxn.VChannel())
-			require.Equal(t, 2, targetTxn.Size())
+			require.Equal(t, 3, targetTxn.Size())
 			var operations []message.MessageType
 			require.NoError(t, targetTxn.RangeOver(func(m message.ImmutableMessage) error {
 				operations = append(operations, m.MessageType())
+				if m.MessageType() == message.MessageTypeDelete {
+					for _, ts := range message.MustAsImmutableDeleteMessageV1(m).MustBody().Timestamps {
+						require.EqualValues(t, 100, ts)
+					}
+				}
 				require.Equal(t, uint64(100), m.TimeTick())
 				require.Equal(t, in.Channel, m.VChannel())
 				return nil
 			}))
-			require.Equal(t, []message.MessageType{message.MessageTypeDelete, message.MessageTypeInsert}, operations)
+			require.Equal(t, []message.MessageType{message.MessageTypeDelete, message.MessageTypeInsert, message.MessageTypeDelete}, operations)
 		})
 	}
 }
@@ -117,7 +191,7 @@ func TestMaterializedInputRoutingAfterRecovery(t *testing.T) {
 	}
 	del := func(part int64, plan []byte, tick uint64) (message.ImmutableMessage, error) {
 		d := message.NewDeleteMessageBuilderV1().WithVChannel("p_1v0").WithHeader(&message.DeleteMessageHeader{CollectionId: 1}).WithBody(&message.DeleteRequest{PartitionID: part, SerializedExprPlan: plan}).MustBuildMutable()
-		out, _, err := in.Derive(immutable(d, tick))
+		out, _, err := in.Derive(t.Context(), immutable(d, tick))
 		return out, err
 	}
 	out, err := del(99, nil, 15)
@@ -136,7 +210,7 @@ func TestMaterializedInputRoutingAfterRecovery(t *testing.T) {
 	h := &message.InsertMessageHeader{CollectionId: 1}
 	derive := func() (message.ImmutableMessage, *schemapb.IDs, error) {
 		raw := message.NewInsertMessageBuilderV1().WithVChannel("p_1v0").WithHeader(h).WithBody(batch).MustBuildMutable()
-		return in.Derive(immutable(raw, 16))
+		return in.Derive(t.Context(), immutable(raw, 16))
 	}
 	_, _, err = derive()
 	require.ErrorContains(t, err, "one source partition")

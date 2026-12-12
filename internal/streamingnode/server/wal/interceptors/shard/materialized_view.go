@@ -7,7 +7,6 @@ import (
 	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
-	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/redo"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/shards"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/materializedview"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
@@ -120,27 +119,54 @@ func (impl *shardInterceptor) handleDropMaterializedView(ctx context.Context, ms
 	return id, nil
 }
 
-func (impl *shardInterceptor) assignTarget(t materializedViewTarget, source *shards.AssignSegmentRequest) (*shards.AssignSegmentResult, *messagespb.MaterializedViewInsertAssignment, error) {
-	req := *source
-	partition, ok := t.partitions[req.PartitionID]
-	if !ok {
-		return nil, nil, status.NewUnrecoverableError("source partition %d missing from materialized view %d", req.PartitionID, t.id)
-	}
-	req.CollectionID = t.id
-	req.PartitionID = partition
-	result, err := impl.shardManager.AssignSegment(&req)
-	if errors.Is(err, shards.ErrWaitForNewSegment) {
-		ready, waitErr := impl.shardManager.WaitUntilGrowingSegmentReady(shards.PartitionUniqueKey{CollectionID: t.id, PartitionID: partition})
-		if waitErr != nil {
-			return nil, nil, waitErr
+// assignRowSegments reserves the source and all projections in one accounting
+// batch. A retry or a replicated write must use only the current local bindings.
+func (impl *shardInterceptor) assignRowSegments(channel string, partitions []*message.PartitionSegmentAssignment, requests []*shards.AssignSegmentRequest) ([]*shards.AssignSegmentResult, error) {
+	targets := impl.targets(channel)
+	for i, part := range partitions {
+		part.MaterializedViewAssignments = nil
+		for _, target := range targets {
+			partition, ok := target.partitions[part.PartitionId]
+			if !ok {
+				return nil, status.NewUnrecoverableError("source partition %d missing from materialized view %d", part.PartitionId, target.id)
+			}
+			req := *requests[i]
+			req.CollectionID = target.id
+			req.PartitionID = partition
+			requests = append(requests, &req)
 		}
-		return nil, nil, &interceptors.WaitForWALResource{Ready: ready}
 	}
-	if errors.IsAny(err, shards.ErrTimeTickTooOld, shards.ErrFencedAssign) {
-		return nil, nil, redo.ErrRedo
+	assignments, err := impl.shardManager.AssignSegments(requests)
+	if errors.Is(err, shards.ErrWaitForNewSegment) {
+		// Redo already waits for source partitions. Target IDs are local to
+		// this attempt and are not in the incoming message.
+		for _, req := range requests[len(partitions):] {
+			ready, waitErr := impl.shardManager.WaitUntilGrowingSegmentReady(shards.PartitionUniqueKey{CollectionID: req.CollectionID, PartitionID: req.PartitionID})
+			if waitErr != nil {
+				return nil, waitErr
+			}
+			select {
+			case <-ready:
+			default:
+				return nil, &interceptors.WaitForWALResource{Ready: ready}
+			}
+		}
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	return result, &messagespb.MaterializedViewInsertAssignment{MaterializedViewId: t.id, PartitionId: partition, SegmentAssignment: &messagespb.SegmentAssignment{SegmentId: result.SegmentID}}, nil
+	next := len(partitions)
+	for i, part := range partitions {
+		part.SegmentAssignment = &message.SegmentAssignment{SegmentId: assignments[i].SegmentID}
+		for range targets {
+			req := requests[next]
+			part.MaterializedViewAssignments = append(part.MaterializedViewAssignments, &messagespb.MaterializedViewInsertAssignment{
+				MaterializedViewId: req.CollectionID,
+				PartitionId:        req.PartitionID,
+				SegmentAssignment:  &message.SegmentAssignment{SegmentId: assignments[next].SegmentID},
+			})
+			next++
+		}
+	}
+	return assignments, nil
 }

@@ -2,17 +2,19 @@ package materializedview
 
 import (
 	"context"
+	"path"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/suite"
-	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/streamingnode/client/handler/producer"
+	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/discoverer"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -21,6 +23,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 	"github.com/milvus-io/milvus/tests/integration"
 	"github.com/milvus-io/milvus/tests/integration/cluster/process"
 )
@@ -58,25 +61,28 @@ func (s *WriteSuite) TestOnlineFlushAfterRestart() {
 		return funcutil.GetVirtualChannel(p, targetID, n)
 	}
 	appendWAL := func(msg message.MutableMessage) *types.AppendResult {
-		var ch *streamingpb.PChannelMeta
+		session := sessionutil.NewSessionWithEtcd(ctx, path.Join(c.RootPath(), "meta"), c.EtcdCli)
+		var assigned types.PChannelInfoAssigned
 		s.Require().Eventually(func() bool {
-			res, err := c.EtcdCli.Get(ctx, c.RootPath()+"/meta/streamingcoord-meta/pchannel/", clientv3.WithPrefix())
+			nodes, _, err := session.GetSessions(ctx, typeutil.StreamingNodeRole)
 			if err != nil {
 				return false
 			}
-			for _, kv := range res.Kvs {
-				var p streamingpb.PChannelMeta
-				if proto.Unmarshal(kv.Value, &p) == nil && p.GetChannel().GetName() == funcutil.ToPhysicalChannel(vc) && p.State == streamingpb.PChannelMetaState_PCHANNEL_META_STATE_ASSIGNED {
-					ch = &p
-					return true
-				}
+			writers := make(discoverer.WALWriters)
+			for _, node := range nodes {
+				writers.Observe(&node.SessionRaw)
 			}
-			return false
+			writer, ok := writers[funcutil.ToPhysicalChannel(vc)]
+			if !ok || writer.Session == nil || writer.Session.Address == "" {
+				return false
+			}
+			assigned = writer.Assignment()
+			return true
 		}, time.Minute, 100*time.Millisecond)
-		conn, err := process.DailGRPClient(ctx, ch.Node.Address, c.RootPath(), ch.Node.ServerId)
+		conn, err := process.DailGRPClient(ctx, assigned.Node.Address, c.RootPath(), assigned.Node.ServerID)
 		s.Require().NoError(err)
 		defer conn.Close()
-		prod, err := producer.CreateProducer(ctx, &producer.ProducerOptions{Assignment: &types.PChannelInfoAssigned{Channel: types.NewPChannelInfoFromProto(ch.Channel), Node: types.StreamingNodeInfo{ServerID: ch.Node.ServerId, Address: ch.Node.Address}}}, streamingpb.NewStreamingNodeHandlerServiceClient(conn))
+		prod, err := producer.CreateProducer(ctx, &producer.ProducerOptions{Assignment: &assigned}, streamingpb.NewStreamingNodeHandlerServiceClient(conn))
 		s.Require().NoError(err)
 		defer prod.Close()
 		result, err := prod.Append(ctx, msg)

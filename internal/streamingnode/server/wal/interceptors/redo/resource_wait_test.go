@@ -16,7 +16,8 @@ func TestTargetResourceWait(t *testing.T) {
 		t.Run(outcome, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			impl := &redoAppendInterceptor{gracefulStop: make(chan struct{})}
+			writerDone := make(chan struct{})
+			impl := &redoAppendInterceptor{writerDone: writerDone}
 			msg := message.NewDeleteMessageBuilderV1().WithVChannel("p_1v0").WithHeader(&message.DeleteMessageHeader{}).WithBody(&message.DeleteRequest{}).MustBuildMutable()
 			ready := make(chan struct{})
 			attempts := 0
@@ -29,7 +30,7 @@ func TestTargetResourceWait(t *testing.T) {
 					case "cancel":
 						cancel()
 					case "shutdown":
-						impl.GracefulClose()
+						close(writerDone)
 					}
 					return nil, &interceptors.WaitForWALResource{Ready: ready}
 				}

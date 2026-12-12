@@ -815,14 +815,16 @@ func (r *recoveryStorageImpl) observeModulesMessage(
 	inserts, deliver, err := r.vchannelManager.PrepareMaterializedInputs(ctx, retained)
 	if err != nil {
 		retained.IntoPoisoned()
-		mlog.Error(ctx, "cannot derive materialized view input", mlog.Err(err))
-		return nil, err
+		return nil, merr.Wrap(err, "derive materialized view input")
 	}
 	if r.summaryManager != nil {
 		r.summaryManager.ObserveMessageWithTargets(ctx, msg, inserts)
 	}
 	if deliver != nil {
-		deliver()
+		if err := deliver(); err != nil {
+			retained.IntoPoisoned()
+			return nil, merr.Wrap(err, "deliver materialized view input")
+		}
 	}
 	// Ordinary confirmations are PChannel recovery progress, not VChannel
 	// resource events. Keep Tracker/Summary/PKIndex coverage without a

@@ -13,15 +13,21 @@ import (
 // blocks. Projection changes only the channel and inherited partition identities.
 type materializedTransformStream struct {
 	wal.TransformLogStream
-	manager *PChannelRecoveryManager
+	manager  *PChannelRecoveryManager
+	snapshot *boundInput // Immutable mapping for a replica capture.
 }
 
 func (s *materializedTransformStream) Subscribe(ctx context.Context, opt wal.TransformLogSubscriptionOption) (wal.TransformLogSubscription, error) {
 	m := s.manager
-	m.bindingMu.RLock()
-	b, ok := m.inputSources[opt.VChannel]
-	m.bindingMu.RUnlock()
-	if !ok {
+	var b boundInput
+	if s.snapshot != nil {
+		b = *s.snapshot
+	} else {
+		m.bindingMu.RLock()
+		b = m.inputSources[opt.VChannel]
+		m.bindingMu.RUnlock()
+	}
+	if b.input == nil || b.input.Channel != opt.VChannel {
 		return s.TransformLogStream.Subscribe(ctx, opt)
 	}
 	target := opt.VChannel
@@ -58,7 +64,9 @@ func (h *materializedTransformHandler) Handle(event wal.TransformLogStreamEvent)
 	event.VChannel = h.binding.input.Channel
 	if d := event.Entry.GetDelete(); d != nil {
 		var blocks []*streamingpb.TransformDeleteBlock
-		h.manager.bindingMu.RLock()
+		if h.manager != nil {
+			h.manager.bindingMu.RLock()
+		}
 		for _, block := range d.Blocks {
 			part := block.PartitionId
 			if messageutil.PrimaryKeyCount(block.PrimaryKeys) == 0 {
@@ -73,7 +81,9 @@ func (h *materializedTransformHandler) Handle(event wal.TransformLogStreamEvent)
 			}
 			blocks = append(blocks, &streamingpb.TransformDeleteBlock{PartitionId: part, PrimaryKeys: block.PrimaryKeys})
 		}
-		h.manager.bindingMu.RUnlock()
+		if h.manager != nil {
+			h.manager.bindingMu.RUnlock()
+		}
 		event.Entry = &streamingpb.TransformLogEntry{TimeTick: event.Entry.TimeTick, Entry: &streamingpb.TransformLogEntry_Delete{Delete: &streamingpb.TransformDeleteEntry{Blocks: blocks}}}
 	}
 	h.TransformLogEventHandler.Handle(event)

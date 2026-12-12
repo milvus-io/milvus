@@ -52,7 +52,7 @@ var (
 // scannerConfig supplies an already available WAB and an optional startup boundary.
 // Without an injected WAB, RW scanners resolve it through the TimeTick inspector.
 type scannerConfig struct {
-	replicaObserve func([]message.ImmutableMessage, uint64)
+	replicaObserve func([]message.ImmutableMessage, uint64) error
 	replicaBuffer  *replica.Buffer
 	// RecoveryStorage observes control records; public subscriptions receive confirmations.
 	deliverWALControl   bool
@@ -119,7 +119,7 @@ func newScannerAdaptor(
 
 // scannerAdaptorImpl is a wrapper of ScannerImpls to extend it into a Scanner interface.
 type scannerAdaptorImpl struct {
-	replicaObserve      func([]message.ImmutableMessage, uint64)
+	replicaObserve      func([]message.ImmutableMessage, uint64) error
 	replicaTombstones   *utility.TxnTombstones
 	replicaPending      []message.ImmutableMessage // assembled messages awaiting a physical confirmation
 	replicaBuffer       *replica.Buffer
@@ -389,7 +389,9 @@ func (s *scannerAdaptorImpl) handleUpstream(msg message.ImmutableMessage) error 
 			}
 			s.replicaBuffer.Observe(s.replicaPending, msg.TimeTick())
 			if s.replicaObserve != nil {
-				s.replicaObserve(s.replicaPending, msg.TimeTick())
+				if err := s.replicaObserve(s.replicaPending, msg.TimeTick()); err != nil {
+					return err
+				}
 			}
 			s.replicaPending = nil
 		}

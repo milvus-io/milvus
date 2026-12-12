@@ -225,9 +225,6 @@ func (impl *shardInterceptor) handleDropPartition(ctx context.Context, msg messa
 
 // handleInsertMessage handles the insert message.
 func (impl *shardInterceptor) handleInsertMessage(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
-	if _, derived := impl.sourceChannels.Load(msg.VChannel()); derived {
-		return nil, status.NewUnrecoverableError("direct writes to materialized view %s are not supported", msg.VChannel())
-	}
 	switch msg.Version() {
 	case message.VersionOld, message.VersionV1:
 		return impl.handleLegacyInsert(ctx, msg, appendOp)
@@ -239,6 +236,9 @@ func (impl *shardInterceptor) handleInsertMessage(ctx context.Context, msg messa
 }
 
 func (impl *shardInterceptor) handleLegacyInsert(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
+	if _, derived := impl.sourceChannels.Load(msg.VChannel()); derived {
+		return nil, status.NewUnrecoverableError("direct writes to materialized view %s are not supported", msg.VChannel())
+	}
 	insertMsg := message.MustAsMutableInsertMessageV1(msg)
 	// Assign segment for insert message.
 	// Legacy Insert messages carry one partition.
@@ -320,6 +320,20 @@ func (impl *shardInterceptor) handleLegacyInsert(ctx context.Context, msg messag
 			// so we need to check nil before the assignment.
 			req.TxnSession = session
 		}
+		if len(impl.targets(msg.VChannel())) != 0 {
+			assignments, err := impl.assignRowSegments(msg.VChannel(), []*message.PartitionSegmentAssignment{partition}, []*shards.AssignSegmentRequest{req})
+			if errors.IsAny(err, shards.ErrTimeTickTooOld, shards.ErrWaitForNewSegment, shards.ErrFencedAssign) {
+				return nil, redo.ErrRedo
+			}
+			if err != nil {
+				return nil, insertOrUpsertMetadataError(err)
+			}
+			for _, assignment := range assignments {
+				defer assignment.Ack()
+			}
+			continue
+		}
+		partition.MaterializedViewAssignments = nil
 		result, err := impl.shardManager.AssignSegment(req)
 		if errors.IsAny(err, shards.ErrTimeTickTooOld, shards.ErrWaitForNewSegment, shards.ErrFencedAssign) {
 			// 1. time tick is too old for segment assignment.
@@ -340,16 +354,6 @@ func (impl *shardInterceptor) handleLegacyInsert(ctx context.Context, msg messag
 		// if other partitions failed to assign segment or wal write failure,
 		// the segment assignment will not rolled back for simple implementation.
 		defer result.Ack()
-
-		partition.MaterializedViewAssignments = nil
-		for _, target := range impl.targets(msg.VChannel()) {
-			reservation, assignment, err := impl.assignTarget(target, req)
-			if err != nil {
-				return nil, err
-			}
-			defer reservation.Ack()
-			partition.MaterializedViewAssignments = append(partition.MaterializedViewAssignments, assignment)
-		}
 		// Attach segment assignment to message.
 		partition.SegmentAssignment = &message.SegmentAssignment{
 			SegmentId: result.SegmentID,
@@ -588,6 +592,9 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 		}
 	}()
 
+	if _, derived := impl.sourceChannels.Load(msg.VChannel()); derived {
+		return nil, status.NewUnrecoverableError("direct writes to materialized view %s are not supported", msg.VChannel())
+	}
 	// Hold one specialized wrapper through validation, materialization and assignment.
 	mutable := mutableInsertOrUpsert{ctx: ctx}
 	switch msg.MessageType() {
@@ -783,16 +790,15 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 			requests[index].TxnSession = session
 		}
 	}
-	assignments, err := impl.shardManager.AssignSegments(requests)
+	assignments, err := impl.assignRowSegments(msg.VChannel(), header.Partitions, requests)
 	if errors.IsAny(err, shards.ErrTimeTickTooOld, shards.ErrWaitForNewSegment, shards.ErrFencedAssign) {
 		return nil, redo.ErrRedo
 	}
 	if err != nil {
 		return nil, insertOrUpsertMetadataError(err)
 	}
-	for index, assignment := range assignments {
+	for _, assignment := range assignments {
 		defer assignment.Ack()
-		header.Partitions[index].SegmentAssignment = &message.SegmentAssignment{SegmentId: assignment.SegmentID}
 	}
 	mutable.overwriteHeader()
 	if header.GetDeleteRows() > 0 {
