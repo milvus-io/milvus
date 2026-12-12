@@ -88,12 +88,18 @@ func TestMaterializedViewBackfillPublish(t *testing.T) {
 		start, end uint64
 		dropped    bool
 	}{
-		{601, 111, 10, 30, false}, {602, 111, 20, 40, true}, {603, common.AllPartitionsID, 40, 50, false},
-		{604, 112, 40, 50, false}, {605, 111, 70, 80, false}, {606, 111, 0, 0, false},
+		{601, 111, 10, 30, false},
+		{602, 111, 20, 40, true},
+		{603, common.AllPartitionsID, 40, 50, false},
+		{604, 112, 40, 50, false},
+		{605, 111, 70, 80, false},
+		{606, 111, 0, 0, false},
 	} {
-		seg := &datapb.SegmentInfo{ID: d.id, CollectionID: 11, PartitionID: d.part, InsertChannel: "p_11v0", Level: datapb.SegmentLevel_L0, State: commonpb.SegmentState_Flushed,
+		seg := &datapb.SegmentInfo{
+			ID: d.id, CollectionID: 11, PartitionID: d.part, InsertChannel: "p_11v0", Level: datapb.SegmentLevel_L0, State: commonpb.SegmentState_Flushed,
 			StartPosition: &msgpb.MsgPosition{Timestamp: d.start}, DmlPosition: &msgpb.MsgPosition{Timestamp: d.end},
-			Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogID: d.id + 10, EntriesNum: 1}}}}}
+			Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogID: d.id + 10, EntriesNum: 1}}}},
+		}
 		if d.dropped {
 			seg.State = commonpb.SegmentState_Dropped
 			seg.Compacted = true
@@ -475,7 +481,7 @@ func TestMaterializedViewBackfillResumeCancellation(t *testing.T) {
 	j.releaseRefs()
 	require.NoError(t, jobs.restoreRefs(ctx, s.dataViewManager))
 	recovered := jobs[22]
-	require.Equal(t, datapb.MaterializedViewBackfillJob_Cancelling, recovered.record.State)
+	require.Equal(t, datapb.MaterializedViewBackfillJob_Canceling, recovered.record.State)
 	s.materializedViewJobs.Insert(22, recovered)
 	drop.Return(nil)
 	require.NoError(t, recovered.step(ctx, s))

@@ -26,8 +26,10 @@ func TestMaterializedViewDefersL0Compaction(t *testing.T) {
 	policy := NewL0CompactionPolicy(m, alloc)
 	for id := int64(1); id <= 5; id++ {
 		coll := &meta.CollectionInfo{ID: id, State: etcdpb.CollectionState_CollectionCreated}
-		seg := &datapb.SegmentInfo{ID: 100 + id, CollectionID: id, PartitionID: 10, InsertChannel: "p",
-			Level: datapb.SegmentLevel_L0, State: commonpb.SegmentState_Flushed, DmlPosition: &msgpb.MsgPosition{Timestamp: 80}}
+		seg := &datapb.SegmentInfo{
+			ID: 100 + id, CollectionID: id, PartitionID: 10, InsertChannel: "p",
+			Level: datapb.SegmentLevel_L0, State: commonpb.SegmentState_Flushed, DmlPosition: &msgpb.MsgPosition{Timestamp: 80},
+		}
 		switch id {
 		case 3:
 			seg.Level = datapb.SegmentLevel_L1
@@ -60,9 +62,9 @@ func TestMaterializedViewDefersL0Compaction(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 42, id)
 	require.Len(t, views, 1)
-	cancelled, cancel := context.WithCancel(ctx)
+	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	_, err = policy.Trigger(cancelled)
+	_, err = policy.Trigger(canceled)
 	require.ErrorIs(t, err, context.Canceled)
 	ids.Return(int64(0), merr.ErrServiceUnavailable)
 	_, err = policy.Trigger(ctx)

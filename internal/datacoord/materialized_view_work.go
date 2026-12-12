@@ -125,7 +125,7 @@ func (j *materializedViewJob) step(ctx context.Context, s *Server) error {
 		return nil
 	default:
 	}
-	if j.record.State == datapb.MaterializedViewBackfillJob_Cancelling {
+	if j.record.State == datapb.MaterializedViewBackfillJob_Canceling {
 		return j.cancel(ctx, s)
 	}
 	if j.drainPending {
@@ -280,7 +280,7 @@ func (j *materializedViewJob) discard(ctx context.Context, s *Server, units []*d
 				ops = append(ops, meta.UpdateIsImporting(u.SegmentId, false),
 					meta.UpdateStatusOperator(u.SegmentId, commonpb.SegmentState_Dropped))
 			}
-			if j.record.State != datapb.MaterializedViewBackfillJob_Cancelling {
+			if j.record.State != datapb.MaterializedViewBackfillJob_Canceling {
 				deletes = append(deletes, metastore.UpdateAction{Type: metastore.ActionDelete, Entry: u})
 			}
 		}
@@ -308,7 +308,7 @@ func (j *materializedViewJob) discard(ctx context.Context, s *Server, units []*d
 func (j *materializedViewJob) drainExcluded(ctx context.Context, s *Server) error {
 	var units []*datapb.MaterializedViewBackfillUnit
 	// This also works before the first descriptor scan, including a restart
-	// between recording the exclusion and cancelling assigned units.
+	// between recording the exclusion and canceling assigned units.
 	for _, shard := range j.record.Shards {
 		ref := j.refs[qviews.FromProtoDataVersion(shard.DataVersion)]
 		ch, err := dataview.CloneShard(ref, shard.SourceChannel)
@@ -397,9 +397,9 @@ func (s *Server) removeMaterializedViewJob(ctx context.Context, target int64) er
 }
 
 func (j *materializedViewJob) cancel(ctx context.Context, s *Server) error {
-	if j.record.State != datapb.MaterializedViewBackfillJob_Cancelling {
+	if j.record.State != datapb.MaterializedViewBackfillJob_Canceling {
 		next := proto.CloneOf(j.record)
-		next.State = datapb.MaterializedViewBackfillJob_Cancelling
+		next.State = datapb.MaterializedViewBackfillJob_Canceling
 		if err := s.saveMaterializedViewRecord(ctx, next); err != nil {
 			return err
 		}
