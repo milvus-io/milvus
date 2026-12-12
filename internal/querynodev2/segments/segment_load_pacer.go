@@ -26,6 +26,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"math/bits"
 	"sync"
 
 	"github.com/samber/lo"
@@ -44,16 +45,25 @@ import (
 type segmentLoadPacer struct {
 	mu       sync.Mutex
 	reserved LoadResource
-	active   map[*loadAdmission]struct{}
-	// Keep the largest admitted limits until idle, including when their originating task finishes.
+	ledger   loadLedger
+}
+
+type loadLedger struct {
+	active    int
+	total     loadDemand
 	limits    loadresource.LoadResourceEstimate
 	hasLimits bool
 }
 
+// Keep demand uncapped so a release can undo the addition in any order.
+type loadDemand struct {
+	fixed                                   LoadResource // Native bases, Go extras and unprofiled costs.
+	read, offset, syncWriters, asyncWriters uint64
+}
+
 type loadResourceRecord struct {
-	resource      LoadResource // Original independent peak, also used for caching-layer release.
-	fixed         LoadResource // Costs not represented by native profiles (Go extras/legacy loads).
-	profiles      []loadresource.LoadResourceEstimate
+	resource      LoadResource // Independent peak for caching-layer release.
+	demand        loadDemand
 	cacheReserved bool
 }
 
@@ -84,36 +94,64 @@ func addLoadResources(a, b LoadResource) LoadResource {
 	return LoadResource{MemorySize: add(a.MemorySize, b.MemorySize), DiskSize: add(a.DiskSize, b.DiskSize)}
 }
 
-// aggregate uses copied profiles only; the native helper performs arithmetic without I/O.
-// The caller holds p.mu. A candidate is not registered until all checks succeed.
-func (p *segmentLoadPacer) aggregate(candidate *loadResourceRecord) LoadResource {
-	profiles := make([]loadresource.LoadResourceEstimate, 0, len(p.active)+2)
-	var fixed LoadResource
-	if p.hasLimits {
-		profiles = append(profiles, p.limits)
+// Only update disposable candidates. A saturated counter cannot be undone.
+func (d *loadDemand) add(other loadDemand) bool {
+	add := func(dst *uint64, n uint64) bool {
+		if n > math.MaxUint64-*dst {
+			return false
+		}
+		*dst += n
+		return true
 	}
-	add := func(record *loadResourceRecord) {
-		fixed = addLoadResources(fixed, record.fixed)
-		profiles = append(profiles, record.profiles...)
+	return add(&d.fixed.MemorySize, other.fixed.MemorySize) &&
+		add(&d.fixed.DiskSize, other.fixed.DiskSize) &&
+		add(&d.read, other.read) && add(&d.offset, other.offset) &&
+		add(&d.syncWriters, other.syncWriters) && add(&d.asyncWriters, other.asyncWriters)
+}
+
+func (d *loadDemand) sub(other loadDemand) {
+	d.fixed.Sub(other.fixed)
+	d.read -= other.read
+	d.offset -= other.offset
+	d.syncWriters -= other.syncWriters
+	d.asyncWriters -= other.asyncWriters
+}
+
+// A per-worker estimate for streamed reads. A single oversized cell can exceed it.
+const estimatedReadBytesPerWorker = 32 << 20
+
+func (l *loadLedger) peak() LoadResource {
+	mul := func(a, b uint64) uint64 {
+		hi, lo := bits.Mul64(a, b)
+		if hi != 0 {
+			return math.MaxUint64
+		}
+		return lo
 	}
-	for admission := range p.active {
-		add(&admission.record)
+	d, limits := l.total, l.limits
+	read := min(d.read, mul(limits.Workers, estimatedReadBytesPerWorker))
+	if limits.Budget != 0 {
+		read = min(read, limits.Budget)
 	}
-	if candidate != nil {
-		add(candidate)
+	offset := min(d.offset, mul(min(limits.Workers, limits.ChunkWorkers), limits.OffsetTaskBytes))
+	syncWriters := min(limits.Workers, limits.SyncWorkers, d.syncWriters)
+	writers := syncWriters + min(limits.Workers-syncWriters, limits.AsyncWriterWorkers, d.asyncWriters)
+	peak := d.fixed
+	for _, scratch := range [...]uint64{read, offset, mul(writers, limits.WriterBuffer)} {
+		peak = addLoadResources(peak, LoadResource{MemorySize: scratch})
 	}
-	peak := loadresource.AggregateLoadResources(profiles)
-	return addLoadResources(fixed, LoadResource{MemorySize: peak.MemoryBytes, DiskSize: peak.DiskBytes})
+	return peak
 }
 
 // Retiring the task that observed larger runtime limits must not lower the
 // allowance of older tasks still executing in those same global pools.
-func (p *segmentLoadPacer) retainLimits(profile loadresource.LoadResourceEstimate) {
-	limits := &p.limits
+func (l *loadLedger) retainLimits(profile loadresource.LoadResourceEstimate) {
+	limits := &l.limits
+	limits.OffsetTaskBytes = max(limits.OffsetTaskBytes, profile.OffsetTaskBytes)
 	asyncChunkWorkers := max(limits.ChunkWorkers-min(limits.ChunkWorkers, limits.SyncWorkers),
 		profile.ChunkWorkers-min(profile.ChunkWorkers, profile.SyncWorkers))
 	limits.Workers = max(limits.Workers, profile.Workers)
-	if !p.hasLimits {
+	if !l.hasLimits {
 		limits.Budget = profile.Budget
 	} else if limits.Budget == 0 || profile.Budget == 0 {
 		limits.Budget = 0
@@ -128,19 +166,19 @@ func (p *segmentLoadPacer) retainLimits(profile loadresource.LoadResourceEstimat
 		limits.ChunkWorkers = limits.SyncWorkers + asyncChunkWorkers
 	}
 	limits.WriterBuffer = max(limits.WriterBuffer, profile.WriterBuffer)
-	p.hasLimits = true
+	l.hasLimits = true
 }
 
-// Release recomputes shared scratch from the remaining immutable records.
 func (p *segmentLoadPacer) release(r *loadAdmission) {
 	p.mu.Lock()
 	record := r.record
-	delete(p.active, r)
-	if len(p.active) == 0 {
-		p.limits = loadresource.LoadResourceEstimate{}
-		p.hasLimits = false
+	p.ledger.active--
+	if p.ledger.active == 0 {
+		p.ledger = loadLedger{}
+	} else {
+		p.ledger.total.sub(record.demand)
 	}
-	p.reserved = p.aggregate(nil)
+	p.reserved = p.ledger.peak()
 	p.mu.Unlock()
 	if record.cacheReserved {
 		releaseLoadingResource(record.resource)
@@ -161,19 +199,28 @@ func (p *segmentLoadPacer) Admit(ctx context.Context, duf *diskUsageFetcher, loa
 		return requestResourceResult{}, merr.WrapErrSegmentRequestResourceFailed("memory/disk", "load estimate exceeds signed cache resource range")
 	}
 	tieredEvictionEnabled := paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool()
-	record := loadResourceRecord{
-		resource: resource, fixed: resource,
-		profiles: append([]loadresource.LoadResourceEstimate(nil), loadingUsage.NativeProfiles...),
-	}
+	var batch loadLedger
 	var native LoadResource
-	for _, profile := range record.profiles {
+	for _, profile := range loadingUsage.NativeProfiles {
+		// Strip only the independent scratch already charged by each plan.
 		peak := loadresource.AggregateLoadResources([]loadresource.LoadResourceEstimate{profile})
 		native = addLoadResources(native, LoadResource{MemorySize: peak.MemoryBytes, DiskSize: peak.DiskBytes})
+		batch.retainLimits(profile)
+		if !batch.total.add(loadDemand{
+			fixed: LoadResource{MemorySize: profile.MemoryBase, DiskSize: profile.DiskBase},
+			read:  profile.ReadBytes, offset: profile.OffsetBytes,
+			syncWriters: profile.SyncWriterTasks, asyncWriters: profile.AsyncWriterTasks,
+		}) {
+			return requestResourceResult{}, merr.WrapErrSegmentRequestResourceFailed("memory/disk", "batch load demand overflow")
+		}
 	}
 	if native.MemorySize > resource.MemorySize || native.DiskSize > resource.DiskSize {
 		return requestResourceResult{}, merr.WrapErrServiceInternalMsg("native profile exceeds loading resource summary")
 	}
-	record.fixed.Sub(native)
+	extra := resource
+	extra.Sub(native)
+	batch.total.fixed.Add(extra)
+	record := loadResourceRecord{resource: resource, demand: batch.total}
 	reservedLoadingResource := false
 	if tieredEvictionEnabled {
 		reservedLoadingResource = tryReserveLoadingResource(resource)
@@ -222,7 +269,15 @@ func (p *segmentLoadPacer) Admit(ctx context.Context, duf *diskUsageFetcher, loa
 			))
 	}
 
-	total := p.aggregate(&record)
+	next := p.ledger
+	if !next.total.add(record.demand) {
+		return result, merr.WrapErrSegmentRequestResourceFailed("memory/disk", "in-flight load demand overflow")
+	}
+	if batch.hasLimits {
+		next.retainLimits(batch.limits)
+	}
+	next.active++
+	total := next.peak()
 	if err := p.checkLoadingResource(ctx, logger, loadingUsage, maxSegmentSize, totalMemory, physicalMemoryUsage, physicalDiskUsage, tieredEvictionEnabled, total); err != nil {
 		return result, err
 	}
@@ -230,13 +285,7 @@ func (p *segmentLoadPacer) Admit(ctx context.Context, duf *diskUsageFetcher, loa
 	result.Resource.MemorySize = loadingUsage.MemorySize
 	result.Resource.DiskSize = loadingUsage.DiskSize
 	reservation := &loadAdmission{pacer: p, record: record}
-	if p.active == nil {
-		p.active = make(map[*loadAdmission]struct{})
-	}
-	p.active[reservation] = struct{}{}
-	for _, profile := range record.profiles {
-		p.retainLimits(profile)
-	}
+	p.ledger = next
 	p.reserved = total
 	result.admission = reservation
 	mlog.Debug(ctx, "request resource for loading segments (unit in MiB)",

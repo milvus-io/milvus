@@ -36,7 +36,7 @@ Preparation and estimation form one logical operation. The Go wrapper may implem
 - Plans do not calculate the whole target segment's final footprint. Callers that need that estimate use the separate stateless estimation API.
 - These values are estimates derived from current metadata and runtime configuration, not measured RSS. They do not guarantee coverage of unknown allocations inside plugins.
 - Go may apply an admission ratio using existing policy; this phase adds no configuration. A ratio below 1 represents overcommit and cannot be described as a hard upper bound.
-- C++ estimates field/index concurrency, mmap usage, and streaming scratch budgets within a segment. Pacer aggregates copied native profiles across active admissions, applying those shared scratch limits once while retaining additive private costs.
+- C++ estimates field/index concurrency, mmap usage, and streaming scratch budgets within a segment. Pacer tracks running demand totals across active admissions, applying those shared scratch limits once while retaining additive private costs.
 - GPU memory checks remain in Go. A native `HasIndexLoads` flag skips this check when the plan neither loads nor replaces indexes. Otherwise the existing whole-target GPU estimate remains conservative, including retained indexes; restricting those estimates to changed indexes is follow-up work. The check reads per-device usage and simulates placement; it is not a GPU reservation shared across requests. This phase adds no `gpu` / `gpu_count` arrays to the C ABI.
 
 Default filling uses the stored representation rather than a generic field width
@@ -77,38 +77,32 @@ owns load eligibility and its accounting, not a second scheduling queue. The
 caller retains retry policy. This phase does not change QueryView retry wiring
 or translate admission errors into scheduler errors.
 
-Each admission copies its independent memory/disk peak and the native profiles
-included in that estimate. Go ancillary costs and unprofiled legacy requests
-remain additive. Native profile bases contain new resources and private temporary
-allocations; only worker-owned scratch is pooled across active admissions:
+Pacer folds the incoming batch into one immutable demand summary before taking
+the accounting lock. It uses the native peak of each plan to separate shared
+scratch from additive costs. Each handle retains its uncapped demand and the
+independent peak needed for cache release.
 
 ```text
 node reservations = sum(Go ancillary / unprofiled costs)
                   + sum(native new allocations + private temporary costs)
-                  + aggregate(read scratch, offset scratch, writer buffers)
-read scratch = min(sum(read demand), workers * largest read task,
-                   max(byte budget, largest read task))
+                  + read scratch + offset scratch + writer buffers
+read scratch = min(sum(read demand), workers * 32 MiB, nonzero byte budget)
 ```
 
-Zero byte budget disables that bound. An oversized read may exceed the byte
-budget only while it holds the global controller's exclusive byte allowance.
-Offset and writer peaks also use their respective worker limits. Pacer invokes
-`AggregateLoadResources` with copied metadata; the C++ helper performs arithmetic
-only, with no plan access, I/O or global configuration reads.
+Zero byte budget disables the budget bound. The 32 MiB estimate per worker
+avoids tracking the largest active read. Oversized cells can exceed this
+estimate and the controller can allow an exclusive read above the byte budget.
+Offset scratch uses the largest observed per-task offset size and the smaller
+of the worker and chunk limits. Writer buffers use sync and async writer slots
+subject to the overall worker limit. The largest captured limits and offset
+size persist until the ledger is idle.
 
-Under the accounting lock, Pacer computes a candidate aggregate and checks RSS /
-disk usage plus that aggregate. Failed candidates leave active records and totals
-unchanged. Successful admissions register their immutable summaries. Release
-removes the handle and recomputes from remaining records; it never subtracts the
-admission-time marginal shared peak. `sync.Once` protects concurrent/repeated
-release. The largest captured runtime limits are retained until the ledger is
-idle, so finishing the task that observed a larger limit cannot shrink the
-allowance for older tasks. Maximum task demands are recomputed from active tasks.
-Runtime configuration is still sampled during preparation; this change introduces
-no configuration watcher or asynchronous readmission of already-running plans.
-
-Growing and delta-only requests use the same ledger with additive summaries.
-Batch sealed loads attach all included native profiles to one admission.
+Under the lock, Pacer adds the summary to a candidate copy, applies the caps
+and checks RSS and disk usage plus the resulting reservation. Failure leaves
+the ledger unchanged. Release subtracts the original uncapped demand once
+and reapplies the caps. Both operations take constant work under the lock
+with respect to active admission count. Growing and delta-only requests use
+the same ledger with additive summaries.
 
 ## QueryView integration
 
@@ -142,7 +136,7 @@ acquisition-time policy; release does not consult the current tiered switch.
 Cache reservation/rollback/release occurs outside the accounting mutex.
 
 Synchronous execution and cleanup must finish before releasing the reservation.
-The copied reservation and profiles do not require the plan to remain alive.
+The admission owns its demand summary independently of the plan.
 On initial-load failure, plans close before unpublished segments are destroyed,
 and the reservation is released after destruction. A copied summary remains
 usable after plan.Close(), so these paths have no dangling native references.
