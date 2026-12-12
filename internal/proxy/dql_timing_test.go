@@ -21,14 +21,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bytedance/mockey"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
-	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus/internal/mocks"
+	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/stage"
@@ -89,72 +87,35 @@ func TestDQLPathKeepsColdestKnownObservation(t *testing.T) {
 	timer.finish(time.Now(), stage.Success)
 }
 
-func TestDQLRetryRecordsCoordPathAndReadiness(t *testing.T) {
-	enableAutoLoad(t)
-	cold := mockey.Mock((*Proxy).shouldLoadCollection).Return(true, nil).Build()
-	defer cold.UnPatch()
-	coord := mocks.NewMockMixCoordClient(t)
-	coord.EXPECT().EnsureCollectionReady(mock.Anything, mock.Anything).Return(
-		&commonpb.Status{ExtraInfo: map[string]string{stage.ReadinessPathKey: stage.PathUnloaded}}, nil).Once()
-	coord.EXPECT().EnsureCollectionReady(mock.Anything, mock.Anything).Return(
-		&commonpb.Status{ExtraInfo: map[string]string{stage.ReadinessPathKey: stage.PathReady}}, nil).Once()
-	node := &Proxy{metaCache: mockSearchCollectionMeta(t, 100, []string{"v0"}), mixCoord: coord}
-	node.UpdateStateCode(commonpb.StateCode_Healthy)
-	ctx, timer := startDQL(context.Background(), "Search")
-	calls := 0
-	err := node.retryDQL(ctx, "db", "collection", nil, func(context.Context) (bool, error) {
-		calls++
-		if calls == 1 {
-			return false, merr.Wrap(merr.ErrQueryViewNotReady, "view replaced by balance")
-		}
-		return false, nil
-	})
-	require.NoError(t, err)
-	require.Equal(t, 2, calls)
-	// The retry found the collection loaded, but this request waited for the load.
-	require.Equal(t, stage.PathUnloaded, timer.path)
-	require.True(t, timer.executionStarted)
-	require.Equal(t, dqlStageNone, timer.currentStage)
-	timer.End(merr.Success(), nil)
-}
-
 func TestDQLAutoLoadRetryAccumulatesAttemptTiming(t *testing.T) {
-	enableAutoLoad(t)
-	cold := mockey.Mock((*Proxy).shouldLoadCollection).Return(true, nil).Build()
-	defer cold.UnPatch()
-	node := &Proxy{metaCache: mockSearchCollectionMeta(t, 100, []string{"v0"})}
-	node.UpdateStateCode(commonpb.StateCode_Healthy)
-	readinessCalls := 0
-	ready := mockey.Mock((*Proxy).ensureCollectionReady).To(
-		func(*Proxy, context.Context, string, string) error {
-			readinessCalls++
-			if readinessCalls == 1 {
-				time.Sleep(5 * time.Millisecond)
-			} else {
-				time.Sleep(10 * time.Millisecond)
-			}
-			return nil
-		}).Build()
-	defer ready.UnPatch()
-
-	ctx, timing := startDQL(context.Background(), "Query")
-	defer timing.End(merr.Success(), nil)
-	executeCalls := 0
-	err := node.retryDQL(ctx, "db", "collection", nil, func(context.Context) (bool, error) {
-		executeCalls++
-		if executeCalls == 1 {
-			time.Sleep(20 * time.Millisecond)
-			return false, merr.Wrap(merr.ErrQueryViewNotReady, "collection released")
+	node, client := newDQLRetryProxy(t, "unloaded")
+	mockRetryReadiness(t, 2, func(checks int) (*commonpb.Status, error) {
+		time.Sleep(5 * time.Millisecond)
+		client.publishReplica()
+		path := stage.PathUnloaded
+		if checks > 1 {
+			path = stage.PathReady
 		}
-		time.Sleep(30 * time.Millisecond)
-		return false, nil
+		return &commonpb.Status{ExtraInfo: map[string]string{stage.ReadinessPathKey: path}}, nil
 	})
+	var calls int
+	mockRetryQuery(t, client, func(context.Context, *queryclient.LegacyQueryRequest) error {
+		calls++
+		time.Sleep(10 * time.Millisecond)
+		if calls == 1 {
+			return merr.ErrCollectionNotLoaded
+		}
+		return nil
+	})
+	sum := func(name string) float64 {
+		return requestStageSum(t, "Query", stage.PathUnloaded, "le1s", name, "success") + requestStageSum(t, "Query", stage.PathUnloaded, "gt1s", name, "success")
+	}
+	readiness, execution, retryWait := sum("readiness"), sum("execution"), sum("retry_wait")
+	out, err := node.Query(node.ctx, retryQueryRequest())
 	require.NoError(t, err)
-	require.Equal(t, 2, readinessCalls)
-	require.Equal(t, 2, executeCalls)
-	require.Equal(t, dqlStageNone, timing.currentStage)
-	require.GreaterOrEqual(t, timing.stageDurations[dqlStageReadiness], 15*time.Millisecond)
-	require.GreaterOrEqual(t, timing.stageDurations[dqlStageExecution], 50*time.Millisecond)
-	// retry.Handle sleeps at least its default 200ms before the second attempt.
-	require.GreaterOrEqual(t, timing.stageDurations[dqlStageRetryWait], 200*time.Millisecond)
+	require.NoError(t, merr.Error(out.GetStatus()))
+	require.Equal(t, 2, calls)
+	require.GreaterOrEqual(t, sum("readiness")-readiness, 0.01)
+	require.GreaterOrEqual(t, sum("execution")-execution, 0.02)
+	require.GreaterOrEqual(t, sum("retry_wait")-retryWait, 0.2)
 }

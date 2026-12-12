@@ -136,7 +136,7 @@ func (t *dqlTiming) finish(ended time.Time, result stage.Result) {
 	readiness := t.stageDurations[dqlStageReadiness]
 	execution := t.stageDurations[dqlStageExecution]
 	retryWait := t.stageDurations[dqlStageRetryWait]
-	// Attribute the small amount of request-local work outside retryDQL to the
+	// Attribute the small amount of request-local work outside client execution to the
 	// phase the request reached, preserving an exact partition for the cohort.
 	if remainder := total - readiness - execution - retryWait; remainder > 0 {
 		if t.executionStarted {

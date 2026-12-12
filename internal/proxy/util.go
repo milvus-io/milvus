@@ -24,7 +24,6 @@ import (
 	"strings"
 
 	"github.com/cockroachdb/errors"
-	"github.com/samber/lo"
 	"golang.org/x/time/rate"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
@@ -669,86 +668,6 @@ func passwordVerify(ctx context.Context, username, rawPwd string, privilegeCache
 	mlog.Debug(ctx, "credential cache populated")
 	privilegeCache.UpdateCredential(credInfo)
 	return true
-}
-
-func recallCal[T string | int64](results []T, gts []T) float32 {
-	if len(results) == 0 {
-		return 0
-	}
-
-	gtSet := make(map[T]struct{}, len(gts))
-	for _, gt := range gts {
-		gtSet[gt] = struct{}{}
-	}
-
-	hit := 0
-	for _, r := range results {
-		if _, ok := gtSet[r]; ok {
-			hit++
-		}
-	}
-	return float32(hit) / float32(len(results))
-}
-
-func computeRecall(results *schemapb.SearchResultData, gts *schemapb.SearchResultData) error {
-	if results.GetNumQueries() != gts.GetNumQueries() {
-		return merr.WrapErrParameterInvalidMsg("num of queries is inconsistent between search results(%d) and ground truth(%d)", results.GetNumQueries(), gts.GetNumQueries())
-	}
-
-	// When search returns no results, IDs field is nil. Set recalls to 0 for all queries.
-	if results.GetIds() == nil || results.GetIds().GetIdField() == nil ||
-		gts.GetIds() == nil || gts.GetIds().GetIdField() == nil {
-		results.Recalls = make([]float32, results.GetNumQueries())
-		return nil
-	}
-
-	switch results.GetIds().GetIdField().(type) {
-	case *schemapb.IDs_IntId:
-		switch gts.GetIds().GetIdField().(type) {
-		case *schemapb.IDs_IntId:
-			currentResultIndex := int64(0)
-			currentGTIndex := int64(0)
-			recalls := make([]float32, 0, results.GetNumQueries())
-			for i := 0; i < int(results.GetNumQueries()); i++ {
-				currentResultTopk := results.GetTopks()[i]
-				currentGTTopk := gts.GetTopks()[i]
-				recalls = append(recalls, recallCal(results.GetIds().GetIntId().GetData()[currentResultIndex:currentResultIndex+currentResultTopk],
-					gts.GetIds().GetIntId().GetData()[currentGTIndex:currentGTIndex+currentGTTopk]))
-				currentResultIndex += currentResultTopk
-				currentGTIndex += currentGTTopk
-			}
-			results.Recalls = recalls
-			return nil
-		case *schemapb.IDs_StrId:
-			return merr.WrapErrParameterInvalidMsg("pk type is inconsistent between search results(int64) and ground truth(string)")
-		default:
-			return merr.WrapErrParameterInvalidMsg("unsupported pk type")
-		}
-
-	case *schemapb.IDs_StrId:
-		switch gts.GetIds().GetIdField().(type) {
-		case *schemapb.IDs_StrId:
-			currentResultIndex := int64(0)
-			currentGTIndex := int64(0)
-			recalls := make([]float32, 0, results.GetNumQueries())
-			for i := 0; i < int(results.GetNumQueries()); i++ {
-				currentResultTopk := results.GetTopks()[i]
-				currentGTTopk := gts.GetTopks()[i]
-				recalls = append(recalls, recallCal(results.GetIds().GetStrId().GetData()[currentResultIndex:currentResultIndex+currentResultTopk],
-					gts.GetIds().GetStrId().GetData()[currentGTIndex:currentGTIndex+currentGTTopk]))
-				currentResultIndex += currentResultTopk
-				currentGTIndex += currentGTTopk
-			}
-			results.Recalls = recalls
-			return nil
-		case *schemapb.IDs_IntId:
-			return merr.WrapErrParameterInvalidMsg("pk type is inconsistent between search results(string) and ground truth(int64)")
-		default:
-			return merr.WrapErrParameterInvalidMsg("unsupported pk type")
-		}
-	default:
-		return merr.WrapErrParameterInvalidMsg("unsupported pk type")
-	}
 }
 
 func checkFieldsDataBySchema(ctx context.Context, allFields []*schemapb.FieldSchema, schema *schemapb.CollectionSchema, insertMsg *msgstream.InsertMsg, inInsert bool) error {
@@ -1723,10 +1642,4 @@ func getCollectionTTL(pairs []*commonpb.KeyValuePair) uint64 {
 		return 0
 	}
 	return uint64(ttl)
-}
-
-func getBM25FunctionOfAnnsField(fieldID int64, functions []*schemapb.FunctionSchema) (*schemapb.FunctionSchema, bool) {
-	return lo.Find(functions, func(function *schemapb.FunctionSchema) bool {
-		return function.GetType() == schemapb.FunctionType_BM25 && function.OutputFieldIds[0] == fieldID
-	})
 }

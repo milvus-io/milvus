@@ -17,15 +17,8 @@
 package grpcproxy
 
 import (
-	"context"
-
-	clientv3 "go.etcd.io/etcd/client/v3"
-
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
-	querynodehandler "github.com/milvus-io/milvus/internal/querynodev2/client/handler"
-	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
-	"github.com/milvus-io/milvus/internal/views/queryclient/resolver"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -33,89 +26,30 @@ import (
 type viewQueryClientSetter interface {
 	SetViewQueryClient(queryclient.Client)
 }
-
-var newProxyViewQueryClient = newDefaultProxyViewQueryClient
+type queryViewHost interface {
+	QueryViewOptions() []queryclient.StandaloneOption
+}
 
 func (s *Server) initViewQueryClient(setter viewQueryClientSetter) error {
-	// The vchannel provider is the proxy's GetCollection flow (metacache);
-	// the setter is the proxy component itself.
-	provider, ok := s.proxy.(resolver.CollectionVChannelProvider)
+	host, ok := s.proxy.(queryViewHost)
 	if !ok {
-		return merr.WrapErrServiceInternalMsg("proxy does not implement collection vchannel provider")
+		return merr.WrapErrServiceInternalMsg("proxy does not supply query client dependencies")
 	}
-	client, closeFunc, err := newProxyViewQueryClient(s.etcdCli, provider, s.mixCoordClient)
+	client, err := queryclient.NewStandaloneClient(queryclient.StandaloneConfig{
+		Config:     queryclient.Config{NodeID: paramtable.GetNodeID(), ClusterID: paramtable.Get().CommonCfg.ClusterPrefix.GetValue(), RuntimeConfig: queryclient.CurrentRuntimeConfig},
+		EtcdClient: s.etcdCli, MixCoordClient: s.mixCoordClient, WALAccesser: streaming.WAL(),
+	}, host.QueryViewOptions()...)
 	if err != nil {
 		return err
 	}
 	setter.SetViewQueryClient(client)
-	s.viewQueryClientClose = closeFunc
+	s.viewQueryClientClose = client.Close
 	return nil
 }
 
 func (s *Server) closeViewQueryClient() {
-	if s.viewQueryClientClose == nil {
-		return
-	}
-	s.viewQueryClientClose()
-	s.viewQueryClientClose = nil
-}
-
-func newDefaultProxyViewQueryClient(etcdCli *clientv3.Client, vchannelProvider resolver.CollectionVChannelProvider, loadInfoClient queryclient.LoadInfoClient) (queryclient.Client, func(), error) {
-	hook, err := optimizers.LoadQueryHook()
-	if err != nil && paramtable.Get().AutoIndexConfig.Enable.GetAsBool() {
-		return nil, nil, err
-	}
-	closeHook := func() {}
-	if hook != nil {
-		if err := optimizers.InitQueryHook(hook); err != nil {
-			if paramtable.Get().AutoIndexConfig.Enable.GetAsBool() {
-				return nil, nil, err
-			}
-			// Match QueryNode: a disabled AutoIndex does not require a usable hook.
-			hook = nil
-		} else {
-			closeHook = optimizers.WatchQueryHook(context.TODO(), hook, "queryViewClientHook")
-		}
-	}
-	shardResolver := resolver.NewShardResolverImpl(vchannelProvider)
-	queryNodeClient := querynodehandler.NewClient(etcdCli)
-
-	queryPlanClient := streaming.WAL().QueryViewClient()
-	queryServiceClient := queryclient.NewCompositeViewQueryServiceClient(
-		queryPlanClient,
-		queryNodeClient.QueryViewClient(),
-	)
-	client := queryclient.NewLegacyViewQueryClient(
-		queryclient.ViewQueryClientConfig{
-			LoadInfoClient:   loadInfoClient,
-			QueryHook:        hook,
-			ReplicaSelection: proxyReplicaSelectionConfig(),
-		},
-		queryPlanClient,
-		queryServiceClient,
-		shardResolver,
-	)
-	closeFunc := func() {
-		client.Close()
-		closeHook()
-		shardResolver.Close()
-		queryNodeClient.Close()
-	}
-	return client, closeFunc, nil
-}
-
-// proxyReplicaSelectionConfig samples live replica-selection and hedging
-// settings once per shard request, keeping outstanding attempts on their
-// captured mode.
-func proxyReplicaSelectionConfig() func() queryclient.ReplicaSelectionConfig {
-	p := &paramtable.Get().ProxyCfg
-	return func() queryclient.ReplicaSelectionConfig {
-		return queryclient.ReplicaSelectionConfig{
-			LatencyWeighted: p.ReplicaSelectionPolicy.GetValue() == "latency_weighted",
-			Decay:           p.LatencyWeightedDecay.GetAsDurationByParse(),
-			MinShare:        p.LatencyWeightedMinShare.GetAsFloat(),
-			HedgeEnabled:    p.HedgingEnabled.GetAsBool(),
-			HedgeMinDelay:   p.HedgingMinDelay.GetAsDurationByParse(),
-		}
+	if s.viewQueryClientClose != nil {
+		s.viewQueryClientClose()
+		s.viewQueryClientClose = nil
 	}
 }

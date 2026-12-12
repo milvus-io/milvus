@@ -326,11 +326,14 @@ func TestGenericAndLegacyShareReplicaRouter(t *testing.T) {
 	}).Build()
 	defer patch.UnPatch()
 	source := &replicaTestSource{}
-	client := NewViewQueryClient(ViewQueryClientConfig{}, source, nil, nil, nil, nil, nil, nil, nil, nil).(*viewQueryClientImpl)
-	defer client.Close()
-	staged, err := client.shardClient.replicas.route("p_1v0")
+	deps := testDependencies()
+	deps.QueryPlanClient = source
+	client, err := newViewQueryClient(Config{}, deps)
 	require.NoError(t, err)
-	legacy, err := client.legacyClient.shardClient.replicas.route("p_1v0")
+	defer client.Close()
+	staged, err := client.legacyClient.shardClient.replicas.route("p_1v0")
+	require.NoError(t, err)
+	legacy, err := client.Legacy().(*legacyClient).shardClient.replicas.route("p_1v0")
 	require.NoError(t, err)
 	require.Same(t, staged, legacy)
 	require.Len(t, subscriptions, 1)

@@ -18,6 +18,7 @@ package proxy
 
 import (
 	"context"
+	"math"
 	"strconv"
 	"time"
 
@@ -175,15 +176,24 @@ func searchRequestInfo(request *milvuspb.SearchRequest) reqregistry.Info {
 
 func hybridSearchRequestInfo(request *milvuspb.HybridSearchRequest) reqregistry.Info {
 	var nq, topk int64
+	var invalidNQ bool
 	expr := ""
 	for _, sub := range request.GetRequests() {
-		nq += searchRequestNq(sub)
+		// Request accounting precedes validation. Do not report a partial or wrapped sum.
+		if n := searchRequestNq(sub); n < 0 || n > math.MaxInt64-nq {
+			invalidNQ = true
+		} else {
+			nq += n
+		}
 		if k := kvInt64(sub.GetSearchParams(), common.TopKKey, LimitKey); k > topk {
 			topk = k
 		}
 		if expr == "" {
 			expr = sub.GetDsl()
 		}
+	}
+	if invalidNQ {
+		nq = 0
 	}
 	if k := kvInt64(request.GetRankParams(), LimitKey, common.TopKKey); k > 0 {
 		topk = k

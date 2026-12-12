@@ -42,6 +42,9 @@ type statsClient struct {
 	err error
 }
 
+func (*statsClient) Close()                             {}
+func (c *statsClient) Legacy() queryclient.LegacyClient { return c }
+
 func (c *statsClient) Statistics(context.Context, int64, *viewpb.StatisticsRequest, uint64) (int64, error) {
 	return 17, c.err
 }
@@ -81,20 +84,11 @@ func (s *StatisticTaskSuite) SetupTest() {
 }
 
 func (s *StatisticTaskSuite) loadCollection() {
-	fieldName2Types := map[string]schemapb.DataType{
-		testBoolField:     schemapb.DataType_Bool,
-		testInt32Field:    schemapb.DataType_Int32,
-		testInt64Field:    schemapb.DataType_Int64,
-		testFloatField:    schemapb.DataType_Float,
-		testDoubleField:   schemapb.DataType_Double,
-		testFloatVecField: schemapb.DataType_FloatVector,
-	}
-	if enableMultipleVectorFields {
-		fieldName2Types[testBinaryVecField] = schemapb.DataType_BinaryVector
-	}
-
-	schema := constructCollectionSchemaByDataType(s.collectionName, fieldName2Types, testInt64Field, false)
-	schemaInfo := mustNewSchemaInfo(schema)
+	schemaInfo, err := metacache.NewSchemaInfo(&schemapb.CollectionSchema{
+		Name:   s.collectionName,
+		Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}},
+	})
+	s.Require().NoError(err)
 
 	collectionID := int64(1000)
 	mockTest(s.T(), (*metacache.MetaCache).GetCollectionID, collectionID, nil)
@@ -142,7 +136,7 @@ func (s *StatisticTaskSuite) GetStatisticsTask(ctx context.Context) *GetStatisti
 			CollectionName: s.collectionName,
 		},
 		mixc:            s.mixc,
-		viewQueryClient: &fakeLegacyViewQueryClient{legacy: s.legacy},
+		viewQueryClient: s.legacy,
 	}
 }
 

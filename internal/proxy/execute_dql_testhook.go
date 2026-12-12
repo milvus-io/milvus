@@ -1,4 +1,4 @@
-//go:build test
+//go:build test && dynamic
 
 // Licensed to the LF AI & Data foundation under one
 // or more contributor license agreements. See the NOTICE file
@@ -64,9 +64,9 @@ func (a *executeDQLTestTSO) AllocOne(context.Context) (taskmodel.Timestamp, erro
 }
 
 // SetExecuteDQLSearchDependenciesForTest supplies metadata and a QueryView client
-// to ordinary Search on the same scheduler as the outer batch.
-func SetExecuteDQLSearchDependenciesForTest(p *Proxy, cache Cache, client queryclient.Client) *scheduler.TaskScheduler {
+// to direct Search calls made by the outer batch.
+func SetExecuteDQLSearchDependenciesForTest(p *Proxy, cache Cache, client queryclient.Client) queryclient.MetadataProvider {
 	p.setMetaCache(&executeDQLTestCache{Cache: cache})
 	p.SetViewQueryClient(client)
-	return p.sched
+	return proxyQueryDependencies{p}
 }

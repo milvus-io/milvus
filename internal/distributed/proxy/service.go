@@ -671,21 +671,6 @@ func (s *Server) init() error {
 	s.proxy.SetMixCoordClient(s.mixCoordClient)
 	mlog.Debug(context.TODO(), "set MixCoord client for Proxy done")
 
-	viewQueryClientReady := false
-	if setter, ok := s.proxy.(viewQueryClientSetter); ok {
-		mlog.Debug(context.TODO(), "init view query client for Proxy")
-		if err := s.initViewQueryClient(setter); err != nil {
-			mlog.Warn(context.TODO(), "failed to init view query client for Proxy", mlog.Err(err))
-			return err
-		}
-		defer func() {
-			if !viewQueryClientReady {
-				s.closeViewQueryClient()
-			}
-		}()
-		mlog.Debug(context.TODO(), "init view query client for Proxy done")
-	}
-
 	if HTTPParams.Enabled.GetAsBool() {
 		registerHTTPHandlerOnce.Do(func() {
 			mlog.Info(context.TODO(), "register Proxy http server")
@@ -701,12 +686,16 @@ func (s *Server) init() error {
 		mlog.Warn(context.TODO(), "failed to init Proxy", mlog.Err(err))
 		return err
 	}
+	if setter, ok := s.proxy.(viewQueryClientSetter); ok {
+		if err := s.initViewQueryClient(setter); err != nil {
+			return err
+		}
+	}
 	mlog.Debug(context.TODO(), "init Proxy done")
 	// nolint
 	// Intentionally print to stdout, which is usually a sign that Milvus is ready to serve.
 	fmt.Println("---Milvus Proxy successfully initialized and ready to serve!---")
 
-	viewQueryClientReady = true
 	return nil
 }
 

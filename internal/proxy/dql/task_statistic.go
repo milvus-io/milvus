@@ -59,8 +59,12 @@ type GetStatisticsTask struct {
 // NewGetStatisticsTask constructs a statistics task. Host-node dependencies are
 // derived from the taskmodel.TaskNode contract.
 func NewGetStatisticsTask(ctx context.Context, node taskmodel.TaskNode, request *milvuspb.GetStatisticsRequest, tr *timerecord.TimeRecorder) *GetStatisticsTask {
+	var client queryclient.Client
+	if provider, ok := node.(interface{ ViewQueryClient() queryclient.Client }); ok {
+		client = provider.ViewQueryClient()
+	}
 	return &GetStatisticsTask{
-		viewQueryClient: viewQueryClientFromNode(node),
+		viewQueryClient: client,
 		request:         request,
 		baseTask:        baseTask{MetaCache: node.GetMetaCache()},
 		Condition:       NewTaskCondition(ctx),

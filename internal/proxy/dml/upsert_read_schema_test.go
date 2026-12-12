@@ -1,15 +1,12 @@
 package dml
 
 import (
-	"context"
 	"testing"
 
-	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -52,15 +49,11 @@ func TestUpsertReadSchemaDuringPublication(t *testing.T) {
 			task.schema = mustNewSchemaInfo(write)
 			task.req.PartialUpdate = test.partial
 			published := mustNewSchemaInfo(base)
-			lookup := mockey.Mock((*metacache.MetaCache).GetCollectionInfo).Return(&metacache.CollectionInfo{CollID: task.collectionID, Schema: published}, nil).Build()
-			defer lookup.UnPatch()
-			read, err := task.upsertReadSchema(context.Background(), []string{"id"})
+			err := task.validateUpsertReadSchema(published, []string{"id"})
 			if test.blocked {
 				require.ErrorIs(t, err, merr.ErrServiceUnavailable)
-				require.Nil(t, read)
 			} else {
 				require.NoError(t, err)
-				require.Same(t, published, read)
 			}
 			require.EqualValues(t, 2, task.schema.GetVersion(), "write encoding must stay on the admitted schema")
 		})
@@ -68,41 +61,10 @@ func TestUpsertReadSchemaDuringPublication(t *testing.T) {
 }
 
 func TestUpsertReadSchemaResolution(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		version int32
-		wrongID bool
-		output  []string
-		err     error
-		want    error
-	}{
-		{name: "same version", version: 1},
-		{name: "lookup error", err: merr.ErrServiceUnavailable, want: merr.ErrServiceUnavailable},
-		{name: "collection replaced", wrongID: true, want: merr.ErrCollectionNotFound},
-		{name: "missing lookup dependency", output: []string{"missing"}, want: merr.ErrParameterInvalid},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			task := createTestUpdateTask()
-			task.req.PartialUpdate = false
-			task.schema = mustNewSchemaInfo(&schemapb.CollectionSchema{Name: "test", Version: 1, Fields: []*schemapb.FieldSchema{
-				{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
-			}})
-			read := proto.Clone(task.schema.CollectionSchema).(*schemapb.CollectionSchema)
-			read.Version = tc.version
-			info := &metacache.CollectionInfo{CollID: task.collectionID, Schema: mustNewSchemaInfo(read)}
-			if tc.wrongID {
-				info.CollID++
-			}
-			patch := mockey.Mock((*metacache.MetaCache).GetCollectionInfo).Return(info, tc.err).Build()
-			defer patch.UnPatch()
-			got, err := task.upsertReadSchema(t.Context(), tc.output)
-			if tc.want != nil {
-				require.ErrorIs(t, err, tc.want)
-				require.Nil(t, got)
-			} else {
-				require.NoError(t, err)
-				require.Same(t, info.Schema, got)
-			}
-		})
-	}
+	task := createTestUpdateTask()
+	task.schema = mustNewSchemaInfo(&schemapb.CollectionSchema{Version: 1, Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}}})
+	require.NoError(t, task.validateUpsertReadSchema(task.schema, []string{"id"}))
+	older := proto.Clone(task.schema.CollectionSchema).(*schemapb.CollectionSchema)
+	older.Version = 0
+	require.ErrorIs(t, task.validateUpsertReadSchema(mustNewSchemaInfo(older), []string{"unknown"}), merr.ErrParameterInvalid)
 }

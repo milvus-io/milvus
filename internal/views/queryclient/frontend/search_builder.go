@@ -1,0 +1,1453 @@
+package frontend
+
+import (
+	"context"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/samber/lo"
+	"github.com/tidwall/gjson"
+	"go.opentelemetry.io/otel"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/agg"
+	"github.com/milvus-io/milvus/internal/featureusage"
+	"github.com/milvus-io/milvus/internal/parser/planparserv2"
+	"github.com/milvus-io/milvus/internal/util/exprutil"
+	"github.com/milvus-io/milvus/internal/util/function/embedding"
+	"github.com/milvus-io/milvus/internal/util/function/models"
+	"github.com/milvus-io/milvus/internal/util/function/rerank"
+	"github.com/milvus-io/milvus/internal/util/searchagg"
+	"github.com/milvus-io/milvus/internal/views/queryclient/model"
+	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metric"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
+)
+
+const (
+	SearchLevelKey = "level"
+
+	// requeryThreshold is the estimated threshold for the size of the search results.
+	// If the number of estimated search results exceeds this threshold,
+	// a second query request will be initiated to retrieve output fields data.
+	// In this case, the first search will not return any output field from QueryNodes.
+	requeryThreshold = 0.5 * 1024 * 1024
+	radiusKey        = "radius"
+	rangeFilterKey   = "range_filter"
+)
+
+// SearchPlan owns the immutable planning inputs of one logical search attempt.
+type SearchPlan struct {
+	*internalpb.SearchRequest
+	request                        *milvuspb.SearchRequest
+	meta                           *model.CollectionMeta
+	schema                         *schemaInfo
+	metadata                       model.MetadataProvider
+	Analyzer                       model.AnalyzerClient
+	Runtime                        model.RuntimeConfig
+	ClusterID                      string
+	ctx                            context.Context
+	collectionName                 string
+	resolvedDBName                 string
+	resolvedCollectionName         string
+	features                       featureusage.FeatureSet
+	units                          featureusage.Tally
+	collectFeatures                bool
+	countFeatures                  bool
+	needRequery                    bool
+	partitionKeyMode               bool
+	partitionKeyIsolation          bool
+	largeTopKEnabled               bool
+	enableMaterializedView         bool
+	mustUsePartitionKey            bool
+	translatedOutputFields         []string
+	userOutputFields               []string
+	userDynamicFields              []string
+	highlighter                    Highlighter
+	partitionIDsSet                *typeutil.ConcurrentSet[UniqueID]
+	queryInfos                     []*planpb.QueryInfo
+	rerankMeta                     rerankMeta
+	rankParams                     *rankParams
+	orderByFields                  []OrderByField
+	resolvedTimezoneStr            string
+	isIterator                     bool
+	userRequestedPkFieldExplicitly bool
+	legacyGroupByWire              bool
+	aggCtx                         *searchagg.SearchAggregationContext
+	hybridSubSearchInfos           []hybridSubSearchInfo
+	hybridElementLevel             bool
+	hybridSubSearches              []hybridSubSearch
+	needsEmbedding                 bool
+}
+
+type SearchConfig struct {
+	Meta        *model.CollectionMeta
+	Metadata    model.MetadataProvider
+	Analyzer    model.AnalyzerClient
+	Runtime     model.RuntimeConfig
+	Options     model.RequestOptions
+	Timestamp   uint64
+	NodeID      int64
+	ClusterID   string
+	Optimized   bool
+	GroundTruth bool
+}
+
+func CompileSearch(ctx context.Context, search *milvuspb.SearchRequest, hybrid *milvuspb.HybridSearchRequest, cfg SearchConfig) (*SearchPlan, error) {
+	var subs []hybridSubSearch
+	if hybrid != nil {
+		search, subs = convertHybridSearch(proto.CloneOf(hybrid))
+	} else {
+		search = proto.CloneOf(search)
+	}
+	t := &SearchPlan{
+		SearchRequest: &internalpb.SearchRequest{Base: commonpbutil.NewMsgBase(commonpbutil.WithMsgType(commonpb.MsgType_Search), commonpbutil.WithSourceID(cfg.NodeID), commonpbutil.WithTimeStamp(cfg.Timestamp)), ReqID: cfg.NodeID, IsTopkReduce: cfg.Optimized, IsRecallEvaluation: cfg.GroundTruth, CollectSearchReadUsage: cfg.Options.CollectReadUsage, Username: cfg.Options.Username},
+		request:       search, hybridSubSearches: subs, meta: cfg.Meta, schema: cfg.Meta.Schema, metadata: cfg.Metadata, Analyzer: cfg.Analyzer,
+		Runtime: cfg.Runtime, ClusterID: cfg.ClusterID, ctx: ctx, countFeatures: !cfg.Options.SkipFeatureCount,
+		enableMaterializedView: paramtable.Get().CommonCfg.EnableMaterializedView.GetAsBool(), mustUsePartitionKey: cfg.Options.MustUsePartitionKey,
+	}
+	if err := t.prepare(ctx); err != nil {
+		return nil, err
+	}
+	return t, nil
+}
+
+// Embed converts the prepared placeholders without modifying the compiled plan.
+func (t *SearchPlan) Embed(ctx context.Context) (*internalpb.SearchRequest, error) {
+	if !t.needsEmbedding {
+		return t.SearchRequest, nil
+	}
+	req := proto.CloneOf(t.SearchRequest)
+	exec, err := embedding.NewFunctionExecutor(t.schema.CollectionSchema, nil, &models.ModelExtraInfo{ClusterID: t.ClusterID, DBName: t.request.GetDbName()})
+	if err != nil {
+		return nil, err
+	}
+	if err := exec.ProcessSearch(ctx, req); err != nil {
+		return nil, err
+	}
+	return req, nil
+}
+
+func (t *SearchPlan) featureSink() *featureusage.FeatureSet {
+	if !t.collectFeatures {
+		return nil
+	}
+	return &t.features
+}
+
+// unitSink is featureSink for the per-subrequest counters.
+func (t *SearchPlan) unitSink() *featureusage.Tally {
+	if !t.collectFeatures {
+		return nil
+	}
+	return &t.units
+}
+
+func (t *SearchPlan) hybridSubFunctionScore(index int, subReq *milvuspb.SubSearchRequest) (*schemapb.FunctionScore, error) {
+	if t.hybridSubSearches == nil {
+		return nil, nil
+	}
+	if len(t.hybridSubSearches) != len(t.request.GetSubReqs()) || t.hybridSubSearches[index].request != subReq {
+		// Both come from one pass over HybridSearchRequest.requests; a mismatch
+		// means something rebuilt SubReqs after conversion.
+		return nil, merr.WrapErrServiceInternalMsg(
+			"sub-search[%d] is not paired with its hybrid search sub-request", index)
+	}
+	functionScore := t.hybridSubSearches[index].functionScore
+	if len(functionScore.GetFunctions()) == 0 {
+		// An empty function_score was a no-op before sub-request boost was
+		// supported. Keep it a no-op so clients that send an empty message
+		// instead of omitting the field keep working.
+		return nil, nil
+	}
+	return functionScore, nil
+}
+
+// validateHybridSubFunctionScore checks the function_score set on one
+// HybridSearch sub-request. Only boost is supported there: it is applied to the
+// sub-search hits on the QueryNode before fusion. Other rerankers would be
+// dropped, because the proxy reranks with the top-level ranker only.
+func validateHybridSubFunctionScore(index int, functionScore *schemapb.FunctionScore, subReq *milvuspb.SubSearchRequest, topLevel *schemapb.FunctionScore) error {
+	for i, function := range functionScore.GetFunctions() {
+		if function == nil {
+			return merr.WrapErrParameterInvalidMsg(
+				"sub-search[%d] function_score function[%d] is nil", index, i)
+		}
+		if name := rerank.GetRerankName(function); name != rerank.BoostName {
+			return merr.WrapErrParameterInvalidMsg(
+				"sub-search[%d] function_score only supports the boost reranker, got %q; set fusion and other rerankers in the top-level function_score", index, name)
+		}
+	}
+	// QueryNode requires boost scorers and querynode_function_chains to be
+	// mutually exclusive within one plan.
+	if len(subReq.GetFunctionChains()) > 0 {
+		return merr.WrapErrParameterInvalidMsg(
+			"sub-search[%d] function_score cannot be used with function_chains", index)
+	}
+	// A boost in the top-level function_score is applied to every sub-search.
+	// There is no defined order for applying it together with a sub-request's
+	// own boost, so reject the combination.
+	for _, function := range topLevel.GetFunctions() {
+		if function != nil && rerank.GetRerankName(function) == rerank.BoostName {
+			return merr.WrapErrParameterInvalidMsg(
+				"sub-search[%d] function_score cannot be used when the top-level function_score contains a boost function", index)
+		}
+	}
+	return nil
+}
+
+func (t *SearchPlan) prepare(ctx context.Context) (retErr error) {
+	// Flushed however PreExecute ends: a request the Proxy rejects still asked
+	// for the feature, which is what the counters record, and the parse that
+	// marks a feature can be the very step that fails. countFeatures is what
+	// keeps a repeat run of the same user request from counting again.
+	t.collectFeatures = t.countFeatures && featureusage.Enabled()
+	if t.collectFeatures {
+		defer t.features.HitAll()
+		// The shape units (ef, nprobe, limit, nq, retrieval) are recorded at
+		// different steps of the parse, so a rejected request would leave
+		// them disagreeing with each other; they are flushed only for a
+		// request that went through.
+		defer func() {
+			if retErr == nil {
+				t.units.HitAll()
+			}
+		}()
+	}
+	t.IsAdvanced = len(t.request.GetSubReqs()) > 0
+	CollectSearchRequestFeatures(t.request, t.featureSink())
+	// The request-level key scan, once. On the hybrid path this list is the
+	// rank_params, where group_size, strict_group_size and rank_group_scorer
+	// live; on the plain path it is the search params themselves.
+	scope := scopeSearch
+	if t.IsAdvanced {
+		scope = scopeHybridRequest
+	}
+	CollectSearchParamKeyFeatures(t.request.GetSearchParams(), scope, t.featureSink())
+	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-Search-PreExecute")
+	defer sp.End()
+
+	t.Base.MsgType = commonpb.MsgType_Search
+
+	collectionName := t.request.CollectionName
+	t.collectionName = collectionName
+	collectionInfo := t.meta
+	var err error
+	t.CollectionID = collectionInfo.CollectionID
+	t.DbID = collectionInfo.DBID
+	log := mlog.With(mlog.Int64("collID", t.CollectionID), mlog.String("collName", collectionName))
+	t.schema = collectionInfo.Schema
+	t.SchemaVersion = t.schema.GetVersion()
+	if !typeutil.HasVectorField(t.schema.CollectionSchema) {
+		return merr.WrapErrParameterInvalidMsg("collection %s has no vector field, search is not supported", collectionName)
+	}
+	if err := typeutil.ValidateTextRequiresStorageV3(t.schema.CollectionSchema, t.Runtime.UseLoonFFI); err != nil {
+		return merr.WrapErrParameterInvalidMsg("%s", err.Error())
+	}
+	if err := ValidateNoBlobField(t.schema.CollectionSchema); err != nil {
+		return err
+	}
+	t.largeTopKEnabled = collectionInfo.QueryMode == common.QueryModeLargeTopK
+	t.partitionKeyIsolation = collectionInfo.PartitionKeyIsolation
+	t.resolvedDBName = collectionInfo.DBName
+	t.resolvedCollectionName = collectionInfo.Schema.GetName()
+
+	t.partitionKeyMode = t.schema.IsPartitionKeyCollection()
+	if err := common.CheckNamespaceUnsupported(t.request.Namespace); err != nil {
+		return err
+	}
+	for _, subReq := range t.request.GetSubReqs() {
+		if subReq != nil {
+			if err := common.CheckNamespaceUnsupported(subReq.Namespace); err != nil {
+				return err
+			}
+		}
+	}
+	if t.partitionKeyMode && len(t.request.GetPartitionNames()) != 0 {
+		return merr.WrapErrParameterInvalidMsg("not support manually specifying the partition names if partition key mode is used")
+	}
+	if t.mustUsePartitionKey && !t.partitionKeyMode {
+		return merr.WrapErrAsInputError(merr.WrapErrParameterInvalidMsg("must use partition key in the search request " +
+			"because the mustUsePartitionKey config is true"))
+	}
+
+	if !t.partitionKeyMode && len(t.request.GetPartitionNames()) > 0 {
+		// translate partition name to partition ids. Use regex-pattern to match partition name.
+		t.PartitionIDs, err = GetPartitionIDs(ctx, t.metadata, t.request.GetDbName(), t.partitionCollectionName(), t.request.GetPartitionNames(), t.Runtime.PartitionNameRegexp)
+		if err != nil {
+			log.Warn(ctx, "failed to get partition ids", mlog.Err(err))
+			return err
+		}
+	}
+
+	var aggs []agg.AggregateBase
+	t.translatedOutputFields, t.userOutputFields, t.userDynamicFields, aggs, t.userRequestedPkFieldExplicitly, err = TranslateOutputFields(t.request.OutputFields, t.schema, true)
+	CollectOutputFieldFeatures(t.userDynamicFields, t.translatedOutputFields, t.schema, t.featureSink())
+	if err != nil {
+		log.Warn(ctx, "translate output fields failed", mlog.Err(err), mlog.FieldSchema(t.schema.CollectionSchema))
+		return err
+	}
+	if len(aggs) > 0 {
+		log.Warn(ctx, "aggregates are not supported in search request", mlog.Strings("aggregates", lo.Map(aggs, func(agg agg.AggregateBase, _ int) string { return agg.OriginalName() })))
+		return merr.WrapErrParameterInvalidMsg("aggregates are not supported in search request")
+	}
+	log.Debug(ctx, "translate output fields",
+		mlog.Strings("output fields", t.translatedOutputFields))
+
+	if t.GetIsAdvanced() {
+		if len(t.request.GetSubReqs()) > defaultMaxSearchRequest {
+			return merr.WrapErrParameterInvalidMsg("maximum of ann search requests is %d", defaultMaxSearchRequest)
+		}
+	}
+
+	nq, err := t.checkNq(ctx)
+	if err != nil {
+		log.Info(ctx, "failed to check nq", mlog.Err(err))
+		return err
+	}
+	t.Nq = nq
+
+	if t.IgnoreGrowing, err = IgnoreGrowing(t.request.SearchParams); err != nil {
+		return err
+	}
+
+	outputFieldIDs, err := getOutputFieldIDs(t.schema, t.translatedOutputFields)
+	if err != nil {
+		log.Info(ctx, "fail to get output field ids", mlog.Err(err))
+		return err
+	}
+	t.OutputFieldsId = outputFieldIDs
+
+	// Currently, we get vectors by requery. Once we support getting vectors from search,
+	// searches with small result size could no longer need requery.
+	timezone, err := ResolveTimezone(ctx, t.request.GetSearchParams(), collectionInfo)
+	if err != nil {
+		return err
+	}
+	t.resolvedTimezoneStr = timezone
+	// initSearchAggregation must run before init{,Advanced}SearchRequest so
+	// that t.SearchRequest.GroupByFieldIds and t.aggCtx are populated before
+	// queryInfo is built and captured — otherwise queryInfo.GroupByFieldIds
+	// stays empty at reduce stage and DerivedTopK/DerivedGroupSize overrides
+	// are skipped.
+	if err = t.initSearchAggregation(); err != nil {
+		log.Debug(ctx, "init search aggregation failed", mlog.Err(err))
+		return err
+	}
+
+	if t.GetIsAdvanced() {
+		err = t.initAdvancedSearchRequest(ctx)
+	} else {
+		err = t.initSearchRequest(ctx)
+	}
+	if err != nil {
+		log.Debug(ctx, "init search request failed", mlog.Err(err))
+		return err
+	}
+
+	guaranteeTs := t.request.GetGuaranteeTimestamp()
+	var consistencyLevel commonpb.ConsistencyLevel
+	useDefaultConsistency := t.request.GetUseDefaultConsistency()
+	if useDefaultConsistency {
+		consistencyLevel = collectionInfo.ConsistencyLevel
+		guaranteeTs = ParseGuaranteeTsFromConsistency(guaranteeTs, t.Base.GetTimestamp(), consistencyLevel)
+	} else {
+		consistencyLevel = t.request.GetConsistencyLevel()
+		// Compatibility logic, parse guarantee timestamp
+		if consistencyLevel == 0 && guaranteeTs > 0 {
+			guaranteeTs = ParseGuaranteeTs(guaranteeTs, t.Base.GetTimestamp())
+		} else {
+			// parse from guarantee timestamp and user input consistency level
+			guaranteeTs = ParseGuaranteeTsFromConsistency(guaranteeTs, t.Base.GetTimestamp(), consistencyLevel)
+		}
+	}
+
+	// update actual consistency level
+
+	// use collection schema updated timestamp if it's greater than calculate guarantee timestamp
+	// this make query view updated happens before new read request happens
+	// see also schema change design
+	if collectionInfo.UpdateTimestamp > guaranteeTs {
+		guaranteeTs = collectionInfo.UpdateTimestamp
+	}
+
+	t.GuaranteeTimestamp = guaranteeTs
+	// Extract physical time for entity-level TTL (issue #47413)
+	physicalTimeMs, _ := tsoutil.ParseHybridTs(guaranteeTs)
+	t.EntityTtlPhysicalTime = uint64(physicalTimeMs * 1000)
+	t.ConsistencyLevel = consistencyLevel
+	if t.isIterator {
+		if t.request.GetGuaranteeTimestamp() > 0 {
+			t.MvccTimestamp = t.request.GetGuaranteeTimestamp()
+		} else {
+			// Choose one snapshot before any shard executes, including the
+			// first page. Every retry and subsequent page retains this value.
+			t.MvccTimestamp = t.Base.GetTimestamp()
+		}
+		if t.MvccTimestamp != 0 {
+			t.GuaranteeTimestamp = t.MvccTimestamp
+			physicalTimeMs, _ = tsoutil.ParseHybridTs(t.MvccTimestamp)
+			t.EntityTtlPhysicalTime = uint64(physicalTimeMs * 1000)
+		}
+	}
+	t.IsIterator = t.isIterator
+
+	if deadline, ok := t.ctx.Deadline(); ok {
+		t.TimeoutTimestamp = tsoutil.ComposeTSByTime(deadline)
+	}
+
+	// Set username of this search request for feature like task scheduling.
+
+	if collectionInfo.CollectionTTL != 0 {
+		ttlTimestamp := t.GetBase().GetTimestamp()
+		if t.isIterator && t.MvccTimestamp != 0 {
+			ttlTimestamp = t.MvccTimestamp
+		}
+		physicalTime := tsoutil.PhysicalTime(ttlTimestamp)
+		expireTime := physicalTime.Add(-time.Duration(collectionInfo.CollectionTTL))
+		t.CollectionTtlTimestamps = tsoutil.ComposeTSByTime(expireTime)
+		// preventing overflow, abort
+		if t.CollectionTtlTimestamps > ttlTimestamp {
+			return merr.WrapErrServiceInternalMsg("ttl timestamp overflow, base timestamp: %d, ttl duration %v", t.GetBase().GetTimestamp(), collectionInfo.CollectionTTL)
+		}
+	}
+
+	if t.GetCollectSearchReadUsage() {
+		if t.aggCtx != nil {
+			t.SearchReadFieldIds = append(t.SearchReadFieldIds, t.aggCtx.ReadFieldIDs()...)
+		}
+		for _, order := range t.orderByFields {
+			t.SearchReadFieldIds = append(t.SearchReadFieldIds, order.FieldID)
+		}
+	}
+
+	if err = t.validateResultEntries(); err != nil {
+		return err
+	}
+
+	log.Debug(ctx, "search PreExecute done.",
+		mlog.Uint64("guarantee_ts", guaranteeTs),
+		mlog.Bool("use_default_consistency", useDefaultConsistency),
+		mlog.Any("consistency level", consistencyLevel),
+		mlog.Uint64("timeout_ts", t.GetTimeoutTimestamp()),
+		mlog.Uint64("collection_ttl_timestamps", t.CollectionTtlTimestamps))
+	return nil
+}
+
+func (t *SearchPlan) checkNq(ctx context.Context) (int64, error) {
+	var nq int64
+	if t.GetIsAdvanced() {
+		// In the context of Advanced Search, it is essential to verify that the number of vectors
+		// for each individual search, denoted as nq, remains consistent.
+		nq = t.request.GetNq()
+		for _, req := range t.request.GetSubReqs() {
+			subNq, err := getNqFromSubSearch(req)
+			if err != nil {
+				return 0, err
+			}
+			req.Nq = subNq
+			if nq == 0 {
+				nq = subNq
+				continue
+			}
+			if subNq != nq {
+				err = merr.WrapErrParameterInvalid(nq, subNq, "sub search request nq should be the same")
+				return 0, err
+			}
+		}
+		t.request.Nq = nq
+	} else {
+		var err error
+		nq, err = getNq(t.request)
+		if err != nil {
+			return 0, err
+		}
+		t.request.Nq = nq
+	}
+
+	// Check if nq is valid:
+	// https://milvus.io/docs/limitations.md
+	if err := ValidateNQLimit(nq); err != nil {
+		return 0, merr.WrapErrParameterInvalidMsg("%s [%d] is invalid, %v", NQKey, nq, err)
+	}
+	return nq, nil
+}
+
+func (t *SearchPlan) initSearchAggregation() error {
+	spec := t.request.GetSearchAggregation()
+	if spec == nil {
+		t.aggCtx = nil
+		t.GroupByFieldIds = nil
+		return nil
+	}
+
+	if t.GetIsAdvanced() {
+		return merr.WrapErrParameterInvalidMsg("search aggregation is not supported for hybrid search")
+	}
+
+	if t.request.GetHighlighter() != nil {
+		return merr.WrapErrParameterInvalidMsg("highlighter and search_aggregation cannot be used simultaneously")
+	}
+
+	groupByField, err := funcutil.GetAttrByKeyFromRepeatedKV(GroupByFieldKey, t.request.GetSearchParams())
+	if err == nil && strings.TrimSpace(groupByField) != "" {
+		return merr.WrapErrParameterInvalidMsg("group_by_field and search_aggregation cannot be used simultaneously")
+	}
+	groupByFields, err := funcutil.GetAttrByKeyFromRepeatedKV(GroupByFieldsKey, t.request.GetSearchParams())
+	if err == nil && strings.TrimSpace(groupByFields) != "" {
+		return merr.WrapErrParameterInvalidMsg("group_by_fields and search_aggregation cannot be used simultaneously")
+	}
+
+	aggCtx, err := searchagg.BuildSearchAggregationContext(spec, t.schema.CollectionSchema, t.GetNq())
+	if err != nil {
+		return err
+	}
+
+	t.GroupByFieldIds = aggCtx.AllGroupByFieldIDs()
+	for _, fieldID := range t.GetOutputFieldsId() {
+		aggCtx.UserOutputFieldIDs[fieldID] = struct{}{}
+	}
+
+	// Append metric source / top_hits sort fields to OutputFieldsId so segcore
+	// writes them into fields_data. Group-by fields are delivered separately
+	// via SearchResultData.group_by_field_values and must NOT be appended here.
+	if extra := aggCtx.ExtraOutputFieldIDs(); len(extra) > 0 {
+		outputSet := typeutil.NewSet[int64](t.GetOutputFieldsId()...)
+		outputSet.Insert(extra...)
+		t.OutputFieldsId = outputSet.Collect()
+	}
+
+	t.aggCtx = aggCtx
+	return nil
+}
+
+func (t *SearchPlan) validatePartitionKeyIsolation(plan *planpb.PlanNode) error {
+	if !t.partitionKeyIsolation {
+		return nil
+	}
+	expr, err := exprutil.ParseExprFromPlan(plan)
+	if err != nil {
+		mlog.Warn(t.ctx, "failed to parse expr from plan when validating partition key isolation", mlog.Err(err))
+		return err
+	}
+	return exprutil.ValidatePartitionKeyIsolation(expr)
+}
+
+func setQueryInfoIfMvEnable(queryInfo *planpb.QueryInfo, t *SearchPlan) error {
+	if t.enableMaterializedView {
+		partitionKeyFieldSchema, err := typeutil.GetPartitionKeyFieldSchema(t.schema.CollectionSchema)
+		if err != nil {
+			mlog.Warn(t.ctx, "failed to get partition key field schema", mlog.Err(err))
+			return err
+		}
+		if typeutil.IsFieldDataTypeSupportMaterializedView(partitionKeyFieldSchema) {
+			if t.partitionKeyIsolation {
+				queryInfo.Hints = "disable"
+			}
+			queryInfo.MaterializedViewInvolved = true
+		} else {
+			return merr.WrapErrParameterInvalidMsg("partition key field data type is not supported in materialized view")
+		}
+	}
+	return nil
+}
+
+func (t *SearchPlan) initAdvancedSearchRequest(ctx context.Context) error {
+	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "init advanced search request")
+	defer sp.End()
+	t.partitionIDsSet = typeutil.NewConcurrentSet[UniqueID]()
+	log := mlog.With(mlog.Int64("collID", t.GetCollectionID()), mlog.String("collName", t.collectionName))
+
+	// Old SDK hybrid callers pass only singular group_by_field; output must
+	// downgrade plural→singular the same way the non-advanced path does.
+	_, errGroupByField := funcutil.GetAttrByKeyFromRepeatedKV(GroupByFieldKey, t.request.GetSearchParams())
+	_, errGroupByFields := funcutil.GetAttrByKeyFromRepeatedKV(GroupByFieldsKey, t.request.GetSearchParams())
+	t.legacyGroupByWire = errGroupByField == nil && errGroupByFields != nil && t.request.GetSearchAggregation() == nil
+
+	var err error
+	var filterPlanSize int64
+	// Every hybrid sub-request is part of one client request. Share the parser's
+	// pre-materialization occurrence/decoded-memory budget across all of them;
+	// the serialized-plan gate below also shares one filterPlanSize budget.
+	membershipPreflightBudget := planparserv2.NewMembershipPreflightBudget()
+	t.rerankMeta, err = selectHybridRerankMeta(t.request, t.schema)
+	if err != nil {
+		return err
+	}
+	// Only the legacy branch carries a rank_params strategy; function_chains and
+	// function_score return earlier in selectHybridRerankMeta.
+	if len(t.request.GetFunctionChains()) == 0 && t.request.GetFunctionScore() == nil {
+		CollectLegacyRankStrategy(t.request.GetSearchParams(), t.featureSink())
+	}
+
+	allFields := typeutil.GetAllFieldSchemas(t.schema.CollectionSchema)
+	vectorOutputFields := lo.Filter(allFields, func(field *schemapb.FieldSchema, _ int) bool {
+		return lo.Contains(t.translatedOutputFields, field.GetName()) && typeutil.IsVectorType(field.GetDataType())
+	})
+	// TEXT type output fields need requery since TEXT data is stored as LOB references
+	textOutputFields := lo.Filter(allFields, func(field *schemapb.FieldSchema, _ int) bool {
+		return lo.Contains(t.translatedOutputFields, field.GetName()) && typeutil.IsTextType(field.GetDataType())
+	})
+
+	if t.rankParams, err = parseRankParams(t.request.GetSearchParams(), t.schema.CollectionSchema, t.largeTopKEnabled); err != nil {
+		log.Error(ctx, "parseRankParams failed", mlog.Err(err))
+		return err
+	}
+
+	// Parse order_by_fields from main search params
+	if t.orderByFields, err = parseOrderByFields(t.request.GetSearchParams(), t.schema.CollectionSchema); err != nil {
+		log.Error(ctx, "parseOrderByFields failed", mlog.Err(err))
+		return err
+	}
+
+	// order_by is not supported for hybrid search
+	if len(t.orderByFields) > 0 {
+		return merr.WrapErrParameterInvalidMsg("order_by is not supported for hybrid search")
+	}
+
+	switch strings.ToLower(paramtable.Get().CommonCfg.HybridSearchRequeryPolicy.GetValue()) {
+	case "always":
+		t.needRequery = true
+	case "outputvector":
+		// hybrid group by not support non-requery due to pk-group by field binding not guaranteed
+		// TEXT fields also need requery since data is stored as LOB references
+		t.needRequery = len(vectorOutputFields) > 0 || len(textOutputFields) > 0 || t.rankParams.GetGroupByFieldId() >= 0
+	case "outputfields":
+		fallthrough
+	default:
+		t.needRequery = len(t.request.GetOutputFields()) > 0
+	}
+	t.needRequery = t.needRequery || (t.rerankMeta != nil && len(t.rerankMeta.GetInputFieldNames()) > 0)
+
+	t.SubReqs = make([]*internalpb.SubSearchRequest, len(t.request.GetSubReqs()))
+	t.queryInfos = make([]*planpb.QueryInfo, len(t.request.GetSubReqs()))
+	t.hybridSubSearchInfos = make([]hybridSubSearchInfo, len(t.request.GetSubReqs()))
+	t.hybridElementLevel = false
+	queryFieldIDs := []int64{}
+	// families collects the retrieval families of the subrequests; the
+	// combination is marked once the loop has seen them all.
+	families := 0
+	for index, subReq := range t.request.GetSubReqs() {
+		// A subrequest's own chains (L0/L1 stages) are the one place a chain
+		// is not on the top-level request, which CollectSearchRequestFeatures
+		// already covered.
+		CollectFunctionChainFeatures(subReq.GetFunctionChains(), t.featureSink())
+		l2Chains, querynodeFunctionChains, err := splitFunctionChainsByStage(subReq.GetFunctionChains())
+		if err != nil {
+			return merr.Wrapf(err, "sub-search[%d] function chains", index)
+		}
+		if len(l2Chains) > 0 {
+			return merr.WrapErrParameterInvalidMsg(
+				"sub-search[%d] function chains only support L0 and L1 stages", index)
+		}
+		// The sub-search plan takes its boost scorers from the sub-request's
+		// own function_score when set, otherwise from the top-level one.
+		planFunctionScore := t.request.GetFunctionScore()
+		subFunctionScore, err := t.hybridSubFunctionScore(index, subReq)
+		if err != nil {
+			return err
+		}
+		if subFunctionScore != nil {
+			if err := validateHybridSubFunctionScore(index, subFunctionScore, subReq, t.request.GetFunctionScore()); err != nil {
+				return err
+			}
+			CollectFunctionScoreFeatures(subFunctionScore, t.featureSink())
+			planFunctionScore = subFunctionScore
+		}
+		// For hybrid search, order_by_fields comes from main search params, not sub-search params
+		plan, queryInfo, offset, subIsIterator, _, searchType, err := t.tryGeneratePlan(
+			subReq.GetSearchParams(),
+			subReq.GetDsl(),
+			subReq.GetExprTemplateValues(),
+			membershipPreflightBudget,
+			planFunctionScore,
+			planFunctionScore != nil || len(querynodeFunctionChains) > 0,
+		)
+		if err != nil {
+			return err
+		}
+		if queryInfo.GetSearchIteratorV2Info() != nil {
+			return merr.WrapErrParameterInvalid("", "",
+				"search iterator v2 is not supported for hybrid search")
+		}
+
+		convertedPlaceholder, placeholderType, err := t.convertPlaceholderIfNeeded(subReq.GetPlaceholderGroup(), queryInfo.GetQueryFieldId())
+		if err != nil {
+			return err
+		}
+		families |= CollectSubSearchUnits(t.schema.CollectionSchema, queryInfo.GetQueryFieldId(), placeholderType, subReq.GetNq(), t.unitSink())
+		if err := validateElementFilterVectorSearch(plan, t.schema.CollectionSchema, queryInfo.GetQueryFieldId(), placeholderType); err != nil {
+			return err
+		}
+
+		subSearchInfo := classifyHybridSubSearch(t.schema.CollectionSchema, queryInfo.GetQueryFieldId(), placeholderType)
+		annsField := typeutil.GetField(t.schema.CollectionSchema, queryInfo.GetQueryFieldId())
+		if err := validateElementNullableVectorArraySearch(annsField, placeholderType); err != nil {
+			return err
+		}
+		collapseConfig, elementScopeProvided, sanitizedSearchParams, err := parseAndRemoveElementScope(queryInfo.GetSearchParams())
+		if err != nil {
+			return err
+		}
+		if elementScopeProvided {
+			if subSearchInfo.Kind != hybridSubSearchStructElement {
+				return merr.WrapErrParameterInvalidMsg("%s is only supported for element-level search on struct array vector sub-fields", elementScopeKey)
+			}
+			if err := validateElementCollapseMetricType(collapseConfig, resolveElementCollapseMetricType(queryInfo.GetMetricType(), annsField)); err != nil {
+				return err
+			}
+			queryInfo.SearchParams = sanitizedSearchParams
+			subSearchInfo.ElementScopeProvided = true
+			subSearchInfo.Collapse = collapseConfig
+		}
+
+		// ArrayOfVector hybrid validation is kind-specific: embedding-list
+		// rejects range/iterator here, element-level rejects legacy iterator
+		// here, and group-by is validated after same-struct inference below.
+
+		// Hybrid search only supports plain top-K on ArrayOfVector fields. Both
+		// element-level and embedding-list searches reject advanced controls here.
+		if annsField != nil && annsField.GetDataType() == schemapb.DataType_ArrayOfVector {
+			isStructElementSubSearch := subSearchInfo.Kind == hybridSubSearchStructElement
+			isStructEmbListSubSearch := subSearchInfo.Kind == hybridSubSearchStructEmbList
+			if isStructElementSubSearch || isStructEmbListSubSearch {
+				searchKind := "element-level"
+				if isStructEmbListSubSearch {
+					searchKind = "embedding-list"
+				}
+				if isStructEmbListSubSearch && gjson.Get(queryInfo.GetSearchParams(), radiusKey).Exists() {
+					return merr.WrapErrParameterInvalid("", "",
+						"range search is not supported for vector array ("+searchKind+") fields in hybrid search, fieldName:"+annsField.GetName())
+				}
+				if subIsIterator {
+					return merr.WrapErrParameterInvalid("", "",
+						"search iterator is not supported for vector array ("+searchKind+") fields in hybrid search, fieldName:"+annsField.GetName())
+				}
+			}
+		}
+		t.hybridSubSearchInfos[index] = subSearchInfo
+
+		ignoreGrowing := t.IgnoreGrowing
+		if !ignoreGrowing {
+			// fetch ignore_growing from sub search param if not set in search request
+			if ignoreGrowing, err = IgnoreGrowing(subReq.GetSearchParams()); err != nil {
+				return err
+			}
+		}
+
+		internalSubReq := &internalpb.SubSearchRequest{
+			Dsl:                subReq.GetDsl(),
+			PlaceholderGroup:   subReq.GetPlaceholderGroup(),
+			DslType:            subReq.GetDslType(),
+			SerializedExprPlan: nil,
+			Nq:                 subReq.GetNq(),
+			PartitionIDs:       nil,
+			Topk:               queryInfo.GetTopk(),
+			Offset:             offset,
+			MetricType:         queryInfo.GetMetricType(),
+			GroupByFieldId:     t.rankParams.GetGroupByFieldId(),
+			GroupSize:          max(queryInfo.GetGroupSize(), queryInfo.GetMaxGroupSize()),
+			IgnoreGrowing:      ignoreGrowing,
+			SearchType:         searchType,
+		}
+
+		// set analyzer name for sub search
+		analyzer, err := funcutil.GetAttrByKeyFromRepeatedKV(AnalyzerKey, subReq.GetSearchParams())
+		if err == nil {
+			internalSubReq.AnalyzerName = analyzer
+		}
+
+		internalSubReq.FieldId = queryInfo.GetQueryFieldId()
+
+		queryFieldIDs = append(queryFieldIDs, internalSubReq.FieldId)
+		// set PartitionIDs for sub search
+		if t.partitionKeyMode {
+			// isolation has tighter constraint, check first
+			if err := t.validatePartitionKeyIsolation(plan); err != nil {
+				return err
+			}
+			mvErr := setQueryInfoIfMvEnable(queryInfo, t)
+			if mvErr != nil {
+				return mvErr
+			}
+			partitionIDs, err2 := t.tryParsePartitionIDsFromPlan(plan)
+			if err2 != nil {
+				return err2
+			}
+			if len(partitionIDs) > 0 {
+				internalSubReq.PartitionIDs = partitionIDs
+				t.partitionIDsSet.Upsert(partitionIDs...)
+			}
+		} else {
+			internalSubReq.PartitionIDs = t.GetPartitionIDs()
+		}
+
+		var rerankInputFieldIDs []int64
+		if t.rerankMeta != nil {
+			rerankInputFieldIDs = t.rerankMeta.GetInputFieldIDs()
+		}
+		if t.needRequery {
+			plan.OutputFieldIds = rerankInputFieldIDs
+		} else {
+			primaryFieldSchema, err := t.schema.GetPkField()
+			if err != nil {
+				return err
+			}
+			allFieldIDs := typeutil.NewSet(t.OutputFieldsId...)
+			allFieldIDs.Insert(rerankInputFieldIDs...)
+			allFieldIDs.Insert(primaryFieldSchema.FieldID)
+			plan.OutputFieldIds = allFieldIDs.Collect()
+			plan.DynamicFields = t.userDynamicFields
+		}
+		t.retainRerankDynamicFields(plan)
+		plan.QuerynodeFunctionChains = querynodeFunctionChains
+
+		internalSubReq.SerializedExprPlan, filterPlanSize, err = MarshalPlanWithMembershipFilterSizeLimit(plan, filterPlanSize)
+		if err != nil {
+			return err
+		}
+		if typeutil.IsFieldSparseFloatVector(t.schema.CollectionSchema, internalSubReq.FieldId) {
+			metrics.ProxySearchSparseNumNonZeros.WithLabelValues(strconv.FormatInt(t.GetReqID(), 10), t.request.GetDbName(), t.collectionName, metrics.HybridSearchLabel, strconv.FormatInt(internalSubReq.FieldId, 10)).Observe(float64(typeutil.EstimateSparseVectorNNZFromPlaceholderGroup(internalSubReq.PlaceholderGroup, int(internalSubReq.GetNq()))))
+		}
+		internalSubReq.PlaceholderGroup = convertedPlaceholder
+		t.SubReqs[index] = internalSubReq
+		t.queryInfos[index] = queryInfo
+		log.Debug(ctx, "proxy init search request",
+			mlog.Int64s("plan.OutputFieldIds", plan.GetOutputFieldIds()),
+			mlog.Stringer("plan", planparserv2.RedactPlanForLog(plan))) // may be very large if a large term is passed; membership blobs are redacted.
+	}
+	CollectHybridShape(len(t.request.GetSubReqs()), families, t.featureSink())
+
+	t.hybridElementLevel = inferElementLevelHybrid(t.hybridSubSearchInfos)
+	if err := t.validateHybridArrayOfVectorGroupBy(); err != nil {
+		return err
+	}
+	for index, info := range t.hybridSubSearchInfos {
+		if t.hybridElementLevel && info.ElementScopeProvided {
+			return merr.WrapErrParameterInvalidMsg("%s is not allowed for same-struct element-level hybrid search", elementScopeKey)
+		}
+		if !t.hybridElementLevel && info.Kind == hybridSubSearchStructElement && !info.ElementScopeProvided {
+			t.hybridSubSearchInfos[index].Collapse = defaultElementCollapseConfig()
+		}
+	}
+
+	t.needsEmbedding = embedding.HasNonBM25AndMinHashFunctions(t.schema.Functions, queryFieldIDs)
+
+	t.GroupByFieldId = t.rankParams.GetGroupByFieldId()
+	t.GroupByFieldIds = t.rankParams.GetGroupByFieldIds()
+	t.GroupSize = t.rankParams.GetGroupSize()
+
+	if t.partitionKeyMode {
+		t.PartitionIDs = t.partitionIDsSet.Collect()
+	}
+
+	logSearchPlaceholders(ctx, log, t.request, t.queryInfos)
+
+	return nil
+}
+
+func (t *SearchPlan) validateHybridArrayOfVectorGroupBy() error {
+	groupByFieldIDs := t.rankParams.GetGroupByFieldIds()
+	if len(groupByFieldIDs) == 0 {
+		return nil
+	}
+
+	fieldName := func(index int) string {
+		if index >= 0 && index < len(t.queryInfos) {
+			if field := typeutil.GetField(t.schema.CollectionSchema, t.queryInfos[index].GetQueryFieldId()); field != nil {
+				return field.GetName()
+			}
+		}
+		return ""
+	}
+
+	hasStructElementSubSearch := false
+	for index, info := range t.hybridSubSearchInfos {
+		switch info.Kind {
+		case hybridSubSearchStructEmbList:
+			return merr.WrapErrParameterInvalid("", "",
+				"group by search is not supported for vector array (embedding-list) fields in hybrid search, fieldName:"+fieldName(index))
+		case hybridSubSearchStructElement:
+			hasStructElementSubSearch = true
+			if !t.hybridElementLevel {
+				return merr.WrapErrParameterInvalid("", "",
+					"group by search is only supported for same-struct element-level vector array fields in hybrid search, fieldName:"+fieldName(index))
+			}
+		}
+	}
+	if !hasStructElementSubSearch {
+		return nil
+	}
+
+	pkField, err := t.schema.GetPkField()
+	if err != nil {
+		return err
+	}
+	if len(groupByFieldIDs) != 1 || pkField == nil || groupByFieldIDs[0] != pkField.GetFieldID() {
+		return merr.WrapErrParameterInvalid("", "",
+			"only group by primary key is supported for same-struct element-level vector array fields in hybrid search")
+	}
+	return nil
+}
+
+func (t *SearchPlan) getBM25SearchTexts(placeholder []byte) ([]string, error) {
+	pb := &commonpb.PlaceholderGroup{}
+	if err := proto.Unmarshal(placeholder, pb); err != nil {
+		return nil, merr.WrapErrParameterInvalidMsg("failed to unmarshal BM25 search placeholder group: %v", err)
+	}
+
+	if len(pb.Placeholders) != 1 || len(pb.Placeholders[0].Values) == 0 {
+		return nil, merr.WrapErrParameterInvalidMsg("please provide varchar/text for BM25 Function based search")
+	}
+
+	holder := pb.Placeholders[0]
+	if holder.Type != commonpb.PlaceholderType_VarChar {
+		return nil, merr.WrapErrParameterInvalidMsg("please provide varchar/text for BM25 Function based search, got %s", holder.Type.String())
+	}
+
+	texts := funcutil.GetVarCharFromPlaceholder(holder)
+	return texts, nil
+}
+
+func (t *SearchPlan) createLexicalHighlighter(highlighter *commonpb.Highlighter, metricType string, annsField int64, placeholder []byte, analyzerName string) error {
+	h, err := NewLexicalHighlighter(highlighter)
+	if err != nil {
+		return err
+	}
+	t.highlighter = h
+	if h.highlightSearch {
+		if metricType != metric.BM25 {
+			return merr.WrapErrParameterInvalidMsg(`Search highlight only support with metric type "BM25" but was: %s`, t.GetMetricType())
+		}
+		function, ok := GetBM25FunctionOfAnnsField(annsField, t.schema.GetFunctions())
+		if !ok {
+			return merr.WrapErrServiceInternal(`Search with highlight failed, input field of BM25 annsField not found`)
+		}
+		fieldId := function.InputFieldIds[0]
+		fieldName := function.InputFieldNames[0]
+		// set bm25 search text as highlight search texts
+		texts, err := t.getBM25SearchTexts(placeholder)
+		if err != nil {
+			return err
+		}
+		err = h.addTaskWithSearchText(t.schema, fieldId, fieldName, analyzerName, texts)
+		if err != nil {
+			return err
+		}
+	}
+	return h.initHighlightQueries(t, analyzerName)
+}
+
+func (t *SearchPlan) addHighlightTask(highlighter *commonpb.Highlighter, metricType string, annsField int64, placeholder []byte, analyzerName string) error {
+	if highlighter == nil {
+		return nil
+	}
+
+	switch highlighter.GetType() {
+	case commonpb.HighlightType_Lexical:
+		return t.createLexicalHighlighter(highlighter, metricType, annsField, placeholder, analyzerName)
+	case commonpb.HighlightType_Semantic:
+		h, err := newSemanticHighlighter(t, &models.ModelExtraInfo{ClusterID: t.ClusterID, DBName: t.request.GetDbName()})
+		if err != nil {
+			return merr.WrapErrParameterInvalidMsg("Create SemanticHighlight failed: %v ", err)
+		}
+		t.highlighter = h
+		return nil
+	default:
+		return merr.WrapErrParameterInvalidMsg("unsupported highlight type: %v", highlighter.GetType())
+	}
+}
+
+func (t *SearchPlan) initSearchRequest(ctx context.Context) error {
+	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "init search request")
+	defer sp.End()
+
+	log := mlog.With(mlog.Int64("collID", t.GetCollectionID()), mlog.String("collName", t.collectionName))
+
+	// Old SDK: group_by_field only, no group_by_fields, no agg → output as singular.
+	_, errGroupByField := funcutil.GetAttrByKeyFromRepeatedKV(GroupByFieldKey, t.request.GetSearchParams())
+	_, errGroupByFields := funcutil.GetAttrByKeyFromRepeatedKV(GroupByFieldsKey, t.request.GetSearchParams())
+	t.legacyGroupByWire = errGroupByField == nil && errGroupByFields != nil && t.request.GetSearchAggregation() == nil
+
+	plan, queryInfo, offset, isIterator, orderByFields, searchType, err := t.tryGeneratePlan(
+		t.request.GetSearchParams(),
+		t.request.GetDsl(),
+		t.request.GetExprTemplateValues(),
+		nil,
+		t.request.GetFunctionScore(),
+		hasFunctionRerank(t.request),
+	)
+	if err != nil {
+		return err
+	}
+	t.orderByFields = orderByFields
+
+	t.SearchType = searchType
+
+	if err := validateFunctionChainSearchRequest(t.request, false); err != nil {
+		return err
+	}
+	var querynodeFunctionChains []*schemapb.FunctionChain
+	if len(t.request.GetFunctionChains()) > 0 {
+		l2Chains, qnChains, err := splitFunctionChainsByStage(t.request.GetFunctionChains())
+		if err != nil {
+			return err
+		}
+		if len(l2Chains) > 0 {
+			meta, err := newFunctionChainRerankMeta(l2Chains, t.schema)
+			if err != nil {
+				return err
+			}
+			t.rerankMeta = meta
+		}
+		querynodeFunctionChains = qnChains
+
+		if hasFunctionChainStage(qnChains, schemapb.FunctionChainStage_FunctionChainStageL1Rerank) && t.aggCtx != nil {
+			return merr.WrapErrParameterInvalidMsg("L1 function chain is not supported with search_aggregation")
+		}
+	} else if t.request.FunctionScore != nil {
+		t.rerankMeta, err = newRerankMeta(t.schema.CollectionSchema, t.request.FunctionScore)
+		if err != nil {
+			return err
+		}
+	}
+
+	// Search iterators use the final result score to derive the ANN continuation
+	// bound. Function rerank rewrites that score, so the next iterator request
+	// would interpret a rerank score in the ANN metric domain.
+	if isIterator && (t.rerankMeta != nil || len(querynodeFunctionChains) > 0) {
+		return merr.WrapErrParameterInvalidMsg("function rerank is not supported with search iterator")
+	}
+
+	// order_by and function rerank cannot be used together
+	if len(t.orderByFields) > 0 && (t.rerankMeta != nil || len(querynodeFunctionChains) > 0) {
+		return merr.WrapErrParameterInvalidMsg("order_by and function rerank cannot be used together: they specify conflicting sort criteria")
+	}
+
+	analyzer, err := funcutil.GetAttrByKeyFromRepeatedKV(AnalyzerKey, t.request.GetSearchParams())
+	if err == nil {
+		t.AnalyzerName = analyzer
+	}
+
+	t.isIterator = isIterator
+	t.Offset = offset
+	if t.aggCtx != nil {
+		if t.isIterator {
+			return merr.WrapErrParameterInvalidMsg("search iterator is not supported with search_aggregation")
+		}
+		if t.Offset > 0 {
+			return merr.WrapErrParameterInvalidMsg("offset is not supported with search_aggregation")
+		}
+	}
+	t.FieldId = queryInfo.GetQueryFieldId()
+
+	if err := t.addHighlightTask(t.request.GetHighlighter(), queryInfo.GetMetricType(), queryInfo.GetQueryFieldId(), t.request.GetPlaceholderGroup(), t.GetAnalyzerName()); err != nil {
+		return err
+	}
+
+	// add highlight field ids to output fields id
+	if t.highlighter != nil {
+		t.OutputFieldsId = append(t.OutputFieldsId, t.highlighter.RequiredFieldIDs()...)
+	}
+
+	if t.partitionKeyMode {
+		// isolation has tighter constraint, check first
+		if err := t.validatePartitionKeyIsolation(plan); err != nil {
+			return err
+		}
+		mvErr := setQueryInfoIfMvEnable(queryInfo, t)
+		if mvErr != nil {
+			return mvErr
+		}
+		partitionIDs, err2 := t.tryParsePartitionIDsFromPlan(plan)
+		if err2 != nil {
+			return err2
+		}
+		if len(partitionIDs) > 0 {
+			t.PartitionIDs = partitionIDs
+		}
+	}
+
+	if t.aggCtx != nil {
+		t.needRequery = false
+	} else {
+		allFields := typeutil.GetAllFieldSchemas(t.schema.CollectionSchema)
+		vectorOutputFields := lo.Filter(allFields, func(field *schemapb.FieldSchema, _ int) bool {
+			return lo.Contains(t.translatedOutputFields, field.GetName()) && typeutil.IsVectorType(field.GetDataType())
+		})
+		// TEXT type output fields need requery since TEXT data is stored as LOB references
+		textOutputFields := lo.Filter(allFields, func(field *schemapb.FieldSchema, _ int) bool {
+			return lo.Contains(t.translatedOutputFields, field.GetName()) && typeutil.IsTextType(field.GetDataType())
+		})
+		switch strings.ToLower(paramtable.Get().CommonCfg.SearchRequeryPolicy.GetValue()) {
+		case "always":
+			t.needRequery = true
+		case "outputfields":
+			t.needRequery = len(t.request.GetOutputFields()) > 0
+		case "outputvector":
+			fallthrough
+		default:
+			t.needRequery = len(vectorOutputFields) > 0 || len(textOutputFields) > 0
+		}
+	}
+	var rerankInputFieldIDs []int64
+	if t.rerankMeta != nil {
+		rerankInputFieldIDs = t.rerankMeta.GetInputFieldIDs()
+	}
+	if t.needRequery {
+		plan.OutputFieldIds = rerankInputFieldIDs
+	} else {
+		primaryFieldSchema, err := t.schema.GetPkField()
+		if err != nil {
+			return err
+		}
+		allFieldIDs := typeutil.NewSet[int64](t.OutputFieldsId...)
+		allFieldIDs.Insert(rerankInputFieldIDs...)
+		allFieldIDs.Insert(primaryFieldSchema.FieldID)
+		plan.OutputFieldIds = allFieldIDs.Collect()
+		plan.DynamicFields = t.userDynamicFields
+		// Merge highlight dynamic fields into plan.DynamicFields
+		if t.highlighter != nil {
+			highlightDynFields := t.highlighter.DynamicFieldNames()
+			if len(highlightDynFields) > 0 {
+				dynFieldSet := typeutil.NewSet[string](plan.DynamicFields...)
+				dynFieldSet.Insert(highlightDynFields...)
+				plan.DynamicFields = dynFieldSet.Collect()
+			}
+		}
+	}
+	t.retainRerankDynamicFields(plan)
+	plan.QuerynodeFunctionChains = querynodeFunctionChains
+
+	// Propagate agg-path overrides into queryInfo BEFORE plan serialization so
+	// segcore sees the derived topK / groupSize and plural GroupByFieldIds.
+	// strict_group_size is forced true: aggregation metrics need each top-K
+	// group filled to groupSize for meaningful sample sizes.
+	// Non-destructive: only overwrite queryInfo.GroupByFieldIds when aggCtx
+	// populated t.SearchRequest.GroupByFieldIds. Non-agg plural group_by path
+	// relies on parseSearchInfo having stamped it from the search_params
+	// keyword; blind copy of an empty slice would clobber that.
+	if ids := t.GetGroupByFieldIds(); len(ids) > 0 {
+		queryInfo.GroupByFieldIds = ids
+	}
+	if t.aggCtx != nil {
+		t.Topk = t.aggCtx.DerivedTopK
+		t.GroupSize = t.aggCtx.DerivedGroupSize
+		queryInfo.Topk = t.aggCtx.DerivedTopK
+		queryInfo.GroupSize = t.aggCtx.DerivedGroupSize
+		queryInfo.StrictGroupSize = true
+	}
+
+	t.SerializedExprPlan, _, err = MarshalPlanWithMembershipFilterSizeLimit(plan, 0)
+	if err != nil {
+		return err
+	}
+	t.PkFilter = CheckSegmentFilter(plan)
+	if typeutil.IsFieldSparseFloatVector(t.schema.CollectionSchema, t.FieldId) {
+		metrics.ProxySearchSparseNumNonZeros.WithLabelValues(strconv.FormatInt(t.GetReqID(), 10), t.request.GetDbName(), t.collectionName, metrics.SearchLabel, strconv.FormatInt(t.FieldId, 10)).Observe(float64(typeutil.EstimateSparseVectorNNZFromPlaceholderGroup(t.request.GetPlaceholderGroup(), int(t.request.GetNq()))))
+	}
+	// Convert placeholder group vector type if needed (e.g., fp32 -> fp16/bf16)
+	var placeholderType commonpb.PlaceholderType
+	t.PlaceholderGroup, placeholderType, err = t.convertPlaceholderIfNeeded(t.request.GetPlaceholderGroup(), t.FieldId)
+	if err != nil {
+		return err
+	}
+	CollectSubSearchUnits(t.schema.CollectionSchema, t.FieldId, placeholderType, t.request.GetNq(), t.unitSink())
+	if err := validateElementFilterVectorSearch(plan, t.schema.CollectionSchema, t.FieldId, placeholderType); err != nil {
+		return err
+	}
+
+	// For ArrayOfVector fields, the placeholder type decides the search semantics:
+	// - Element-level (plain vector placeholder): behaves like a normal single-vector
+	//   search; supports range search, search iterator v2, and group by primary key.
+	// - Embedding-list-level (multi-search-multi): does not support range search,
+	//   iterator, or group by (other than the PK case above).
+	annsField := typeutil.GetField(t.schema.CollectionSchema, t.FieldId)
+	if annsField != nil && annsField.GetDataType() == schemapb.DataType_ArrayOfVector {
+		if err := validateElementNullableVectorArraySearch(annsField, placeholderType); err != nil {
+			return err
+		}
+		isEmbList := isEmbeddingListPlaceholderType(placeholderType)
+
+		if isEmbList {
+			if gjson.Get(queryInfo.GetSearchParams(), radiusKey).Exists() {
+				return merr.WrapErrParameterInvalid("", "",
+					"range search is not supported for multi-search-multi on embedding list fields")
+			}
+			if t.isIterator {
+				return merr.WrapErrParameterInvalid("", "",
+					"search iterator is not supported for multi-search-multi on embedding list fields")
+			}
+		} else if t.isIterator && queryInfo.GetSearchIteratorV2Info() == nil {
+			return merr.WrapErrParameterInvalid("", "",
+				"legacy search iterator is not supported for element-level search; use search iterator v2")
+		}
+
+		groupByFieldIDs := queryInfo.GetGroupByFieldIds()
+		if len(groupByFieldIDs) == 0 && queryInfo.GetGroupByFieldId() > 0 {
+			groupByFieldIDs = []int64{queryInfo.GetGroupByFieldId()}
+		}
+		if len(groupByFieldIDs) > 0 {
+			if isEmbList {
+				return merr.WrapErrParameterInvalid("", "",
+					"group by is not supported for multi-search-multi on embedding list fields")
+			}
+			pkField, _ := t.schema.GetPkField()
+			for _, groupByFieldID := range groupByFieldIDs {
+				if pkField == nil || groupByFieldID != pkField.GetFieldID() {
+					return merr.WrapErrParameterInvalid("", "",
+						"only group by primary key is supported for element-level search")
+				}
+			}
+		}
+	}
+
+	t.Topk = queryInfo.GetTopk()
+	t.MetricType = queryInfo.GetMetricType()
+
+	t.queryInfos = append(t.queryInfos, queryInfo)
+	t.DslType = commonpb.DslType_BoolExprV1
+	t.GroupByFieldId = queryInfo.GroupByFieldId
+	t.GroupByFieldIds = queryInfo.GroupByFieldIds
+	t.GroupSize = queryInfo.GroupSize
+	t.needsEmbedding = embedding.HasNonBM25AndMinHashFunctions(t.schema.Functions, []int64{queryInfo.GetQueryFieldId()})
+
+	logSearchPlaceholders(ctx, log, t.request, t.queryInfos)
+	log.Debug(ctx, "proxy init search request",
+		mlog.Int64s("plan.OutputFieldIds", plan.GetOutputFieldIds()),
+		mlog.Stringer("plan", planparserv2.RedactPlanForLog(plan))) // may be very large if a large term is passed; membership blobs are redacted.
+
+	return nil
+}
+
+// retainRerankDynamicFields keeps hidden L2 inputs in the materialized dynamic
+// root for ordinary Search and each Hybrid sub-search. Empty DynamicFields
+// already fetches the whole root; userOutputFields still owns client projection.
+func (t *SearchPlan) retainRerankDynamicFields(plan *planpb.PlanNode) {
+	if len(plan.DynamicFields) == 0 || t.rerankMeta == nil {
+		return
+	}
+	inputPlan := t.rerankMeta.GetInputPlan()
+	if inputPlan == nil {
+		return
+	}
+	fields := typeutil.NewSet[string](plan.DynamicFields...)
+	for _, input := range inputPlan.Inputs {
+		if input.FieldName == common.MetaFieldName && len(input.NestedPath) > 0 {
+			fields.Insert(input.NestedPath[0])
+		}
+	}
+	plan.DynamicFields = fields.Collect()
+}
+
+// convertPlaceholderIfNeeded converts fp32 vectors to fp16/bf16 if the target field uses lower precision.
+// Returns converted bytes and the original placeholder type (before any conversion).
+func (t *SearchPlan) convertPlaceholderIfNeeded(phgBytes []byte, fieldID int64) ([]byte, commonpb.PlaceholderType, error) {
+	field := typeutil.GetFieldByID(t.schema.CollectionSchema, fieldID)
+	if field == nil {
+		return phgBytes, 0, nil
+	}
+	return ConvertPlaceholderGroup(phgBytes, field)
+}
+
+func (t *SearchPlan) tryGeneratePlan(
+	params []*commonpb.KeyValuePair,
+	dsl string,
+	exprTemplateValues map[string]*schemapb.TemplateValue,
+	membershipBudget *planparserv2.MembershipPreflightBudget,
+	functionScore *schemapb.FunctionScore,
+	functionRerank bool,
+) (*planpb.PlanNode, *planpb.QueryInfo, int64, bool, []OrderByField, internalpb.SearchType, error) {
+	annsFieldName, err := funcutil.GetAttrByKeyFromRepeatedKV(AnnsFieldKey, params)
+	if err != nil || len(annsFieldName) == 0 {
+		vecFields := typeutil.GetVectorFieldSchemas(t.schema.CollectionSchema)
+		if len(vecFields) == 0 {
+			return nil, nil, 0, false, nil, internalpb.SearchType_DEFAULT, merr.WrapErrParameterInvalidMsg(AnnsFieldKey + " not found in schema")
+		}
+
+		if enableMultipleVectorFields && len(vecFields) > 1 {
+			return nil, nil, 0, false, nil, internalpb.SearchType_DEFAULT, merr.WrapErrParameterInvalidMsg("multiple anns_fields exist, please specify a anns_field in search_params")
+		}
+		annsFieldName = vecFields[0].Name
+	}
+	topKLimit := t.Runtime.TopKLimit
+	if t.largeTopKEnabled {
+		topKLimit = t.Runtime.LargeTopKLimit
+	}
+	searchInfo, err := parseSearchInfo(params, t.schema.CollectionSchema, t.rankParams, topKLimit)
+	if err != nil {
+		return nil, nil, 0, false, nil, internalpb.SearchType_DEFAULT, err
+	}
+	CollectSearchInfoFeatures(searchInfo.isIterator, searchInfo.isRangeSearch,
+		searchInfo.planInfo.GetGroupByFieldId(), searchInfo.planInfo.GetSearchIteratorV2Info() != nil,
+		searchInfo.iterativeFilter, t.featureSink())
+	CollectSearchParamUnits(searchInfo.planInfo.GetSearchParams(), searchInfo.requestedLimit, t.unitSink())
+	// Only the sub-request's own keys here; PreExecute already scanned the
+	// request-level list. On the plain path params is that same list, so this
+	// would be a second scan of it for nothing.
+	if t.IsAdvanced {
+		CollectSearchParamKeyFeatures(params, scopeHybridSub, t.featureSink())
+	}
+	if searchInfo.collectionID > 0 && searchInfo.collectionID != t.GetCollectionID() {
+		return nil, nil, 0, false, nil, internalpb.SearchType_DEFAULT, merr.WrapErrParameterInvalidMsg("collection id:%d in the request is not consistent to that in the search context,"+
+			"alias or database may have been changed: %d", searchInfo.collectionID, t.GetCollectionID())
+	}
+
+	annField := typeutil.GetFieldByName(t.schema.CollectionSchema, annsFieldName)
+	if searchInfo.planInfo.GetGroupByFieldId() != -1 && annField.GetDataType() == schemapb.DataType_BinaryVector {
+		return nil, nil, 0, false, nil, internalpb.SearchType_DEFAULT, merr.WrapErrParameterInvalidMsg("not support search_group_by operation based on binary vector column")
+	}
+
+	searchInfo.planInfo.QueryFieldId = annField.GetFieldID()
+
+	visitorArgs := &planparserv2.ParserVisitorArgs{
+		Timezone:         t.resolvedTimezoneStr,
+		MembershipBudget: membershipBudget,
+		OnParsedExpr:     ExprFeatureObserver(t.featureSink()),
+	}
+
+	hasFilter := dsl != "" || len(exprTemplateValues) > 0
+	searchType := internalpb.SearchType_DEFAULT
+	// if function rerank is set, keep searchType DEFAULT; optimizations will be disabled in queryhook
+	if !functionRerank {
+		searchType = searchInfo.DetermineSearchType(hasFilter)
+	}
+
+	start := time.Now()
+	plan, planErr := planparserv2.CreateSearchPlanArgs(t.schema.SchemaHelper, dsl, annsFieldName, searchInfo.planInfo, exprTemplateValues, functionScore, visitorArgs)
+	if planErr != nil {
+		mlog.Warn(t.ctx, "failed to create query plan", mlog.Err(planErr),
+			mlog.Int("dsl_bytes", len(dsl)),
+			mlog.String("anns field", annsFieldName), mlog.Any("query info", searchInfo.planInfo))
+		metrics.ProxyParseExpressionLatency.WithLabelValues(strconv.FormatInt(t.GetReqID(), 10), "search", metrics.FailLabel).Observe(float64(time.Since(start).Microseconds()) / 1000.0)
+		return nil, nil, 0, false, nil, internalpb.SearchType_DEFAULT, WrapPlanCreationError(planErr, "failed to create query plan")
+	}
+	CollectExprTemplateFeatures(exprTemplateValues, t.featureSink())
+	CollectExecFeatureBits(plan, t.collectFeatures)
+	metrics.ProxyParseExpressionLatency.WithLabelValues(strconv.FormatInt(t.GetReqID(), 10), "search", metrics.SuccessLabel).Observe(float64(time.Since(start).Microseconds()) / 1000.0)
+	mlog.Debug(t.ctx, "create query plan",
+		mlog.Int("dsl_bytes", len(dsl)),
+		mlog.String("anns field", annsFieldName), mlog.Any("query info", searchInfo.planInfo))
+	return plan, searchInfo.planInfo, searchInfo.offset, searchInfo.isIterator, searchInfo.orderByFields, searchType, nil
+}
+
+func (t *SearchPlan) partitionCollectionName() string {
+	if t.GetIsRecallEvaluation() {
+		// A ground truth scan must resolve partitions on the verified collection
+		// even if the caller's alias changes after binding.
+		return t.resolvedCollectionName
+	}
+	return t.collectionName
+}
+
+func (t *SearchPlan) tryParsePartitionIDsFromPlan(plan *planpb.PlanNode) ([]int64, error) {
+	expr, err := exprutil.ParseExprFromPlan(plan)
+	if err != nil {
+		mlog.Warn(t.ctx, "failed to parse expr", mlog.Err(err))
+		return nil, err
+	}
+	partitionKeys := exprutil.ParseKeys(expr, exprutil.PartitionKey)
+	collectionName := t.partitionCollectionName()
+	hashedPartitionNames, err := AssignPartitionKeys(t.ctx, t.metadata, t.request.GetDbName(), collectionName, t.schema.CollectionSchema, partitionKeys)
+	if err != nil {
+		mlog.Warn(t.ctx, "failed to assign partition keys", mlog.Err(err))
+		return nil, err
+	}
+
+	if len(hashedPartitionNames) > 0 {
+		// translate partition name to partition ids. Use regex-pattern to match partition name.
+		PartitionIDs, err2 := GetPartitionIDs(t.ctx, t.metadata, t.request.GetDbName(), collectionName, hashedPartitionNames, t.Runtime.PartitionNameRegexp)
+		if err2 != nil {
+			mlog.Warn(t.ctx, "failed to get partition ids", mlog.Err(err2))
+			return nil, err2
+		}
+		return PartitionIDs, nil
+	}
+	return nil, nil
+}
+
+func validateElementNullableVectorArraySearch(field *schemapb.FieldSchema, placeholderType commonpb.PlaceholderType) error {
+	if field == nil || field.GetDataType() != schemapb.DataType_ArrayOfVector || !field.GetElementNullable() {
+		return nil
+	}
+	if isEmbeddingListPlaceholderType(placeholderType) {
+		return merr.WrapErrParameterInvalidMsg("embedding-list search is not supported for element-nullable vector array field %s", field.GetName())
+	}
+	return nil
+}
+
+func validateElementFilterVectorSearch(plan *planpb.PlanNode, schema *schemapb.CollectionSchema, fieldID int64, placeholderType commonpb.PlaceholderType) error {
+	anns := plan.GetVectorAnns()
+	if anns == nil {
+		return nil
+	}
+	elementFilter := anns.GetPredicates().GetElementFilterExpr()
+	if elementFilter == nil {
+		return nil
+	}
+
+	field := typeutil.GetField(schema, fieldID)
+	parentStructName, isStructSubField := getStructParentFieldName(schema, fieldID)
+	isPlainVectorPlaceholderType := IsPlainVectorPlaceholder(placeholderType)
+	if field != nil &&
+		field.GetDataType() == schemapb.DataType_ArrayOfVector &&
+		isStructSubField &&
+		parentStructName == elementFilter.GetStructName() &&
+		isPlainVectorPlaceholderType {
+		return nil
+	}
+
+	return merr.WrapErrParameterInvalidMsg(
+		"element_filter is only supported for element-level search on vector sub-fields of the same struct array; use MATCH_ANY/MATCH_* for row-level vector search")
+}
+
+func (t *SearchPlan) validateResultEntries() error {
+	limit := paramtable.Get().ProxyCfg.MaxResultEntries.GetAsInt64()
+	if limit <= 0 {
+		return nil
+	}
+	if t.IsAdvanced {
+		for _, sub := range t.SubReqs {
+			groupSize := sub.GetGroupSize()
+			if t.rankParams != nil {
+				groupSize = t.rankParams.GetGroupSize()
+			}
+			if sub.Nq*sub.Topk*max(int64(1), groupSize) > limit {
+				return merr.WrapErrParameterInvalidMsg("number of result entries is too large")
+			}
+		}
+	} else if t.Nq*t.Topk*max(int64(1), t.GroupSize) > limit {
+		return merr.WrapErrParameterInvalidMsg("number of result entries is too large")
+	}
+	return nil
+}
+
+func (p *SearchPlan) RecordExecution(bits uint64, remoteBytes int64) {
+	RecordExecFeatures(p.collectFeatures, bits, remoteBytes)
+}
+
+func ValidateExplain(req *milvuspb.SearchRequest) error {
+	if len(req.GetSubReqs()) > 0 {
+		return merr.WrapErrParameterInvalidMsg("explain does not support hybrid search")
+	}
+	if req.GetIds() != nil && typeutil.GetSizeOfIDs(req.GetIds()) > 0 {
+		return merr.WrapErrParameterInvalidMsg("explain does not support search by primary key, pass query vectors instead")
+	}
+	if req.GetHighlighter().GetType() == commonpb.HighlightType_Semantic {
+		return merr.WrapErrParameterInvalidMsg("explain does not support semantic highlighting")
+	}
+	return nil
+}

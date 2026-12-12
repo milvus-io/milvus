@@ -134,7 +134,7 @@ that rejects unknown types.
 
 ### Insert validation
 
-`ValidateUtil.Validate` (`internal/proxy/fieldvalidator`) gets a BLOB case.
+`ValidateUtil.Validate` (`internal/util/fieldvalidator`) gets a BLOB case.
 It rejects:
 
 - a missing `bytes_data` in a field that is not nullable;
@@ -215,7 +215,7 @@ not add one. Segcore support belongs with persistence and load in B02.
 
 ## Test Plan
 
-Unit tests in `pkg/util/typeutil`, `internal/proxy/fieldvalidator`,
+Unit tests in `pkg/util/typeutil`, `internal/util/fieldvalidator`,
 `internal/proxy/ddl`, `internal/proxy/dml` and `internal/proxy/dql`:
 
 - **Encoding:** one value with all 256 byte values; values with embedded

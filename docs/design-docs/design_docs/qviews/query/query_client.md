@@ -1,35 +1,26 @@
 # QueryView query client
 
-## Component and integration boundary
+## Public reads and resource ownership
 
-`internal/views/queryclient` provides injectable two-phase execution. Its
-`QueryPlanClient`, `ViewQueryServiceClient` and `ShardResolver` dependencies do
-not depend on the QueryCoord balancer or load manager. `NewLegacyViewQueryClient`
-accepts already planned internal requests and returns per-shard reduced results
-and retained `ShardPlan`s. The surrounding Proxy pipeline owns API rendering. A generic ViewQueryClient
-and its Legacy facade share one shard client and replica router; the owning client
-closes that router once. Independently constructed Legacy clients own independent
-routers.
+`internal/views/queryclient.ViewQueryClient` exposes Search, HybridSearch, Query, ExplainSearch and Statistics. Search and Query accept the Milvus requests and return public result messages plus `ExecutionMeta`. Standalone callers supply etcd, MixCoord and WAL handles to `NewStandaloneClient`. The client uses MixCoord for metadata, timestamps and readiness, and WAL for the published read schema, analyzers and QueryView planning. It owns the QueryNode session client, replica subscriptions, the default metadata cache and any query-hook watcher it creates. Call `Close` before closing the shared cluster handles. `NewViewQueryClient` accepts injected services for hosts with their own transport or metadata lifecycle.
 
-Proxy Search, Query, Delete, Upsert and Iterator use the legacy QueryView
-client. Coordinator publication and the SN/QN resources are wired in this
-branch. The generic staged client API is not the production entry.
+Proxy supplies adapters for its MetaCache, timestamp allocator, readiness policy and request observers. All collections on a Proxy share its `ProxyCfg.MaxTaskNum` public read slots. Each admitted RPC holds one slot throughout AutoLoad waits, retries and nested reads. The handler releases the slot when it returns on success, error or cancellation. Cold reads can occupy every slot, so the same Proxy immediately rejects new reads even for other collections that are already loaded.
 
-The injected QN transport must opt into `contextutil.WithFailFastPick`, disable
-hidden same-node gRPC retries, and wrap a missing session with
-`viewerror.NodeSessionUnavailable`. Capture its `Changed` channel before dispatch
-so a racing resolver update cannot be lost. The QN session observer/transport
-implementation and Proxy ownership wiring remain in the parent integration;
-this branch supplies their contracts and verifies retry behavior through injection.
-Inject `streaming.WAL().QueryViewClient()` as QueryPlanClient: it combines
-owner-routed query RPCs with the streaming-owned resuming replica client.
-`HandlerClient.QueryViewClient()` provides only query RPCs and no longer satisfies
-the discovery contract by itself. The parent Proxy must adapt this injection
-when absorbing the extraction. Query clients close their logical subscriptions
-before the shared WALAccesser shuts down; they do not close that shared owner.
-Both client constructors also require `ViewQueryClientConfig.LoadInfoClient`
-to be supplied by the Coordinator client. This is a separate dependency from
-the streaming transport; parent Proxy wiring must inject its MixCoord client.
+ExecuteDQL can retry that local rejection independently of errors from a downstream service. Request cancellation follows the original context through readiness, retries and shard execution.
+
+## Planning a public request
+
+The frontend binds the request against the published collection schema. The DAG compiler checks artifact types and dependencies before execution, then retains the nodes reachable from its declared outputs. Each execution owns its values and per-node metadata. A shared ancestor runs once. Query can stream the reduction or consume per-shard batches. A complete primary-key read checks truncation before mutation code can emit writes.
+
+Search uses the same planner for ordinary Search, HybridSearch and ExplainSearch. The execution graph reduces candidates, fetches retained fields when required by ranking or output projection, applies ranking and highlighting, and assembles the public result. Search-by-PK resolves stored vectors internally. Approximate search may rerun with the limit optimization disabled. The sampling flag on the successful approximate result selects recall evaluation, including when fallback provided that result. Ground truth uses the existing retry and billing rules.
+
+Read recovery can refresh a retired view and rebind a collection. Iterator requests keep their fixed snapshot. Retained requery uses the selected plans, schema and MVCC from the candidate-producing read. Result metadata and storage cost describe the successful attempt.
+
+With `RequestUsageReporter` installed, Proxy reports usage once per successful RPC. Query counts only reads completed in the final successful attempt, including the percentile summary and any successful candidate rescan. Search and HybridSearch accumulate billable reads across attempts. Each successful request counts returned bytes once.
+
+Without that reporter, Proxy calls the legacy `Report` hook once for Query and once per completed search pass in execution order. The initial search, fallback and sampled ground truth each contribute their own result size, related bytes and search count. Internal lookups and failed attempts have no separate report. Proxy buffers only these measurements until `finishRequest` confirms success. The response carries the report value of the approximate result returned to the caller, including when fallback supplied it. Neither reporting path emits usage for failed or canceled RPCs.
+
+Delete-by-expression reads the full primary-key set before writing. Partial updates validate their read schema and receive a timestamp for each successful shard, including empty shards. The scheduler releases the mutation's execution slot during readiness and backoff and reacquires it before continuing. These reads use the same high-level Query client as standalone callers.
 
 ## Planning, dispatch and retries
 
@@ -99,7 +90,7 @@ QN transport Unavailable and retryable View errors trigger shard replanning.
 Every current candidate is tried before repeating a temporarily failed one.
 The existing attempt budget defaults to three, extended to cover all untried
 current candidates; exhausting it converts the final failure to a business error
-for Proxy's outer recovery (including AutoLoad). Waiting for an empty/uninitialized directory does
+for the client's outer recovery (including AutoLoad). Waiting for an empty/uninitialized directory does
 not consume attempts. After all temporary candidates fail, wait 100 ms or a
 route change before retrying. Request cancellation bounds all waits.
 
@@ -113,7 +104,7 @@ keep the candidate eligible for bounded planning retries: an old handoff source
 or exact-schema View cannot certify failure of the newer advertised View, and
 ending a handoff need not change the directory. These retries retain the existing
 100 ms backoff and attempt budget. On shard retries and from the first attempt
-of a whole-Proxy retry,
+of a whole-request retry,
 `GetQueryPlanRequest.bypass_handoff` selects the newest eligible View, preserving
 exact schema, greatest already-Up LoadInfoVersion and MVCC constraints.
 Statistics and sealed-only requests also bypass linear handoff, including hybrid searches with
@@ -157,7 +148,7 @@ classification and retryability. Existing business errors are preserved. LocalWA
 protocol errors and remote protocol errors use the same mapping:
 
 - ViewNotFound/ViewInvalidated become retriable `merr.ErrQueryViewNotReady`.
-  Proxy uses that sentinel for whole-request replanning, retaining its existing
+  The query client uses that sentinel for whole-request replanning, retaining its existing
   retry budget, AutoLoad and Iterator restrictions.
 - Shutdown, ownership changes and unavailable transports become retriable
   `merr.ErrServiceUnavailable`. These do not establish that a collection is unloaded.
@@ -168,8 +159,8 @@ protocol errors and remote protocol errors use the same mapping:
   InvalidArgument is not assumed to be invalid user input.
 
 Expression deletes, partial upserts and full AutoID upserts use
-`QueryRunner.RetryRead` for their read stage. A primary-key delete or a plain
-upsert can proceed without loading the collection.
+`ViewQueryClient.Query` with `taskmodel.RunDMLReadRetry` for their read stage.
+A primary-key delete or a plain upsert can proceed without loading the collection.
 
 The read finishes before the first write. On retry, Delete fetches the schema
 for the original collection ID, rebuilds its plan and reads at a new BarrierMVCC.
@@ -241,8 +232,7 @@ Both SN and QN use the actual selected NodeID. This applies to ordinary queries,
 retained requery, filter-only search and statistics below orchestration. Local
 planning/reduction errors are not attributed to a remote worker.
 Proxy's QueryView Search/Query entry points propagate the result directly without
-adding `failed to search/query`. The legacy delegator path retains its own error
-handling. Context details are not retained in the normalized public error, so a
+adding `failed to search/query`. Context details are not retained in the normalized public error, so a
 second normalization cannot duplicate the prefix.
 
 Proxy's load-state error translation consumes the business sentinels and still
@@ -360,7 +350,7 @@ counts and completeness against the planned sealed count. Missing statistics
 fall back to ordinary ANN. Invalid statistics fail the attempt. Complete counts
 feed CalculateEffectiveSegmentNum and OptimizeSearchParams with second-stage
 semantics. The hosting process supplies an initialized QueryHook through
-ViewQueryClientConfig.QueryHook. Proxy initializes the hook and owns its configuration watchers; QN propagates
+Dependencies.QueryHook. The standalone constructor initializes its default hook and owns its configuration watcher; QN propagates
 execution options to its native search adapter. Without a hook, existing non-hook parameter handling remains.
 
 Only then does ANN fan out to every planned QN and SN. Filter results never enter

@@ -35,7 +35,6 @@ import (
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/proxy/channelmgr"
-	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -43,7 +42,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/testutils"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // dmlAutoLoadWAL records writes in place of the streaming WAL.
@@ -82,9 +80,8 @@ type dmlAutoLoadEnv struct {
 }
 
 // Use the real public Proxy entries, DeleteRunner, scheduler, DeleteTask, upsert
-// PreExecute, legacy query client, shard retries, gRPC error transport and full DQL
-// retries. The SN and QN servers, coordinator and WAL are test doubles. So are the
-// query task's planning and rendering, and the upsert's append.
+// PreExecute, client planning and reduction, shard retries and gRPC error transport.
+// The SN and QN servers, coordinator, WAL and upsert append are test doubles.
 func newDMLAutoLoadEnv(t *testing.T, phase string, autoID bool) *dmlAutoLoadEnv {
 	t.Helper()
 	metacache.MockWriteSchemaForTest(t)
@@ -117,19 +114,6 @@ func newDMLAutoLoadEnv(t *testing.T, phase string, autoID bool) *dmlAutoLoadEnv 
 	streaming.SetWALForTest(fakeWAL)
 	t.Cleanup(func() { streaming.SetWALForTest(oldWAL) })
 
-	queryPre := mockey.Mock((*queryTask).PreExecute).To(func(qt *queryTask, _ context.Context) error {
-		dql.SetQueryReadSchemaForTest(qt, schema)
-		qt.Limit = typeutil.Unlimited
-		qt.CollectionID = 100
-		return nil
-	}).Build()
-	t.Cleanup(func() { queryPre.UnPatch() })
-	queryPost := mockey.Mock((*queryTask).PostExecute).Return(nil).Build()
-	t.Cleanup(func() { queryPost.UnPatch() })
-	queryResult := mockey.Mock((*queryTask).Result).To(func(*queryTask) *milvuspb.QueryResults {
-		return &milvuspb.QueryResults{Status: merr.Success(), FieldsData: autoLoadTestRow()}
-	}).Build()
-	t.Cleanup(func() { queryResult.UnPatch() })
 	upsertWrite := mockey.Mock((*upsertTask).Execute).To(func(*upsertTask, context.Context) error {
 		fakeWAL.calls++
 		return fakeWAL.err
@@ -218,6 +202,41 @@ func TestDMLReadRetriesAfterRelease(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestExpressionDeleteReadinessRetry(t *testing.T) {
+	for _, cause := range []error{merr.ErrCollectionNotLoaded, merr.ErrQueryViewNotReady} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			env := newDMLAutoLoadEnv(t, "unloaded", false)
+			mockRetryReadiness(t, 2, func(attempt int) (*commonpb.Status, error) {
+				if attempt == 1 {
+					return merr.Status(cause), nil
+				}
+				env.client.server.loaded.Store(true)
+				env.client.publishReplica()
+				return merr.Success(), nil
+			})
+			out := env.delete(t, "id > 0")
+			require.NoError(t, merr.Error(out.GetStatus()))
+			require.EqualValues(t, 1, env.client.server.queries.Load())
+			require.Equal(t, 1, env.wal.calls)
+			require.Equal(t, []int64{1, 2, 3}, env.wal.deleted)
+		})
+	}
+	t.Run("cancel during readiness", func(t *testing.T) {
+		env := newDMLAutoLoadEnv(t, "unloaded", false)
+		ctx, cancel := context.WithCancelCause(env.node.ctx)
+		defer cancel(nil)
+		mockRetryReadiness(t, 1, func(int) (*commonpb.Status, error) {
+			cancel(merr.ErrRequestCanceled)
+			return merr.Status(merr.ErrCollectionNotLoaded), nil
+		})
+		out, err := env.node.Delete(ctx, &milvuspb.DeleteRequest{DbName: "db", CollectionName: "collection", Expr: "id > 0"})
+		require.NoError(t, err)
+		require.ErrorIs(t, merr.Error(out.GetStatus()), merr.ErrRequestCanceled)
+		require.Zero(t, env.client.server.plans.Load())
+		require.Zero(t, env.wal.calls)
+	})
 }
 
 // Writes that read nothing must not load the tenant.
