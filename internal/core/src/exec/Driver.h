@@ -234,6 +234,8 @@ class Driver : public std::enable_shared_from_this<Driver> {
 
     std::atomic_bool closed_{false};
 
+    folly::CancellationSource prefetch_cancellation_{
+        folly::CancellationSource::invalid()};
     std::vector<std::shared_ptr<Operator>> operators_;
 
     size_t current_operator_index_{0};

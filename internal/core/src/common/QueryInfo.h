@@ -108,6 +108,7 @@ struct SearchInfo {
     // -1 means "not supplied" (sealed searches and direct callers). Growing
     // kernels fall back to computing it themselves for direct calls.
     int64_t active_count_{-1};
+    std::optional<uint64_t> prefetch_group_;
 
     bool
     element_level() const {

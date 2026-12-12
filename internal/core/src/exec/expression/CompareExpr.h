@@ -174,12 +174,14 @@ class PhyCompareFilterExpr : public Expr {
         milvus::OpContext* op_ctx,
         const segcore::SegmentInternalInterface* segment,
         int64_t active_count,
-        int64_t batch_size)
+        int64_t batch_size,
+        std::optional<uint64_t> prefetch_group = std::nullopt)
         : Expr(DataType::BOOL, std::move(input), name, op_ctx),
           left_field_(expr->left_field_id_),
           right_field_(expr->right_field_id_),
           segment_(segment),
           active_count_(active_count),
+          prefetch_group_(prefetch_group),
           batch_size_(batch_size),
           expr_(expr),
           left_value_lookup_(segment,
@@ -286,12 +288,14 @@ class PhyCompareFilterExpr : public Expr {
 
         const auto offset_view = ColumnInterface::OffsetView::From(
             input->data(), static_cast<int64_t>(input->size()));
-        auto left_take = left_column->Take(
-            op_ctx_,
-            ColumnInterface::TakeOptions{offset_view, DataTargetType<T>()});
-        auto right_take = right_column->Take(
-            op_ctx_,
-            ColumnInterface::TakeOptions{offset_view, DataTargetType<U>()});
+        auto take = [&](const std::shared_ptr<ColumnInterface>& column,
+                        ColumnInterface::TargetType target) {
+            ColumnInterface::TakeOptions options{offset_view, target};
+            options.prefetch_group = prefetch_group_;
+            return column->Take(op_ctx_, options);
+        };
+        auto left_take = take(left_column, DataTargetType<T>());
+        auto right_take = take(right_column, DataTargetType<U>());
         if (left_take == nullptr || right_take == nullptr) {
             return -1;
         }
@@ -311,8 +315,8 @@ class PhyCompareFilterExpr : public Expr {
                            !left_owned.values.empty() &&
                            !right_owned.values.empty(),
                        "invalid owned compare take results");
-            const auto left_data = left_owned.values.data_as<T>();
-            const auto right_data = right_owned.values.data_as<U>();
+            const auto left_data = left_owned.values.template data_as<T>();
+            const auto right_data = right_owned.values.template data_as<U>();
             if (!left_owned.validity && !right_owned.validity) {
                 func.template operator()<FilterType::sequential>(
                     left_data, right_data, nullptr, size, res, values...);
@@ -374,14 +378,17 @@ class PhyCompareFilterExpr : public Expr {
 
         const auto window_start = GetCurrentRows();
         if (left_data_scan_cursor_ == nullptr) {
-            auto left_cursor =
-                left_data_column_->Scan(op_ctx_,
-                                        ColumnInterface::ScanOptions::ForData(
-                                            window_start, DataTargetType<T>()));
-            auto right_cursor = right_data_column_->Scan(
-                op_ctx_,
-                ColumnInterface::ScanOptions::ForData(window_start,
-                                                      DataTargetType<U>()));
+            const auto scan =
+                [&](const std::shared_ptr<ColumnInterface>& column,
+                    ColumnInterface::TargetType target) {
+                    auto options = ColumnInterface::ScanOptions::ForData(
+                        window_start, target);
+                    options.prefetch = prefetch_group_.has_value();
+                    options.prefetch_group = prefetch_group_.value_or(0);
+                    return column->Scan(op_ctx_, options);
+                };
+            auto left_cursor = scan(left_data_column_, DataTargetType<T>());
+            auto right_cursor = scan(right_data_column_, DataTargetType<U>());
             if (left_cursor == nullptr || right_cursor == nullptr) {
                 left_data_column_.reset();
                 right_data_column_.reset();
@@ -550,6 +557,7 @@ class PhyCompareFilterExpr : public Expr {
 
     const segcore::SegmentInternalInterface* segment_;
     const int64_t active_count_;
+    const std::optional<uint64_t> prefetch_group_;
     const segcore::SegmentReadSnapshot* snapshot_{nullptr};
     int64_t batch_size_;
     std::shared_ptr<const milvus::expr::CompareExpr> expr_;

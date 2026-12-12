@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "arrow/api.h"
+#include "cachinglayer/StreamingTranslator.h"
 #include "common/Channel.h"
 #include "common/Common.h"
 #include "common/EasyAssert.h"
@@ -416,7 +417,8 @@ ReadCellBatch(OpContext* op_ctx,
               const CellLoadBatch& batch,
               const BatchReaderFactory& reader_factory,
               int64_t reader_memory_limit,
-              const CellFinalizeFunc& finalize_cell) {
+              const CellFinalizeFunc& finalize_cell,
+              const CellPublishFunc& publish) {
     CheckCancellation(op_ctx, -1, "LoadCellBatchesAsync");
 
     auto tables_result = reader_factory(
@@ -438,7 +440,9 @@ ReadCellBatch(OpContext* op_ctx,
 
     int64_t table_offset = 0;
     LoadedCellBatch loaded_cells;
-    loaded_cells.reserve(batch.cells.size());
+    if (!publish) {
+        loaded_cells.reserve(batch.cells.size());
+    }
     for (const auto& cell : batch.cells) {
         CheckCancellation(op_ctx, -1, "LoadCellBatchesAsync");
         std::vector<std::shared_ptr<arrow::Table>> cell_tables;
@@ -450,7 +454,11 @@ ReadCellBatch(OpContext* op_ctx,
         auto chunk = finalize_cell(cell_tables, cell.cid);
         cell_tables.clear();
         CheckCancellation(op_ctx, -1, "LoadCellBatchesAsync");
-        loaded_cells.push_back({cell.cid, std::move(chunk)});
+        if (publish) {
+            publish(cell.cid, std::move(chunk));
+        } else {
+            loaded_cells.push_back({cell.cid, std::move(chunk)});
+        }
     }
     return loaded_cells;
 }
@@ -463,7 +471,9 @@ LoadCellBatchesAsync(OpContext* op_ctx,
                      BatchReaderFactory reader_factory,
                      int64_t memory_limit,
                      proto::common::LoadPriority priority,
-                     CellFinalizeFunc finalize_cell) {
+                     CellFinalizeFunc finalize_cell,
+                     CellPublishFunc publish,
+                     bool speculative) {
     const auto cell_count = cell_specs.size();
     auto batches = PlanCellLoadBatches(std::move(cell_specs), memory_limit);
     if (batches.empty()) {
@@ -499,11 +509,22 @@ LoadCellBatchesAsync(OpContext* op_ctx,
         for (auto& batch : batches) {
             milvus::monitor::QueryStageTimer budget_timer(
                 milvus::monitor::QueryStage::LoadBatchBudgetWait);
-            auto lease = co_await budget.AcquireAsync(
-                {batch.batch_loading_overhead_bytes, 1},
-                budget_priority,
-                token);
-            budget_timer.End();
+            const storage::LoadAdmissionRequest request{
+                batch.batch_loading_overhead_bytes, 1};
+            storage::LoadAdmissionLease lease;
+            if (speculative) {
+                auto admitted =
+                    budget.TryAcquireLease(request, budget_priority);
+                budget_timer.End(!admitted);
+                if (!admitted) {
+                    throw cachinglayer::PrefetchDeferred{};
+                }
+                lease = std::move(*admitted);
+            } else {
+                lease = co_await budget.AcquireAsync(
+                    request, budget_priority, token);
+                budget_timer.End();
+            }
             const auto reader_memory_limit = BatchReaderMemoryLimit(
                 batch.batch_loaded_memory_bytes, memory_limit);
             const auto submitted = milvus::monitor::QueryStageClock::now();
@@ -514,6 +535,7 @@ LoadCellBatchesAsync(OpContext* op_ctx,
                      submitted,
                      &reader_factory,
                      &finalize_cell,
+                     &publish,
                      reader_memory_limit,
                      token,
                      lease = std::move(lease)]() mutable {
@@ -530,7 +552,8 @@ LoadCellBatchesAsync(OpContext* op_ctx,
                                              batch,
                                              reader_factory,
                                              reader_memory_limit,
-                                             finalize_cell);
+                                             finalize_cell,
+                                             publish);
                     })
                     .semi());
         }

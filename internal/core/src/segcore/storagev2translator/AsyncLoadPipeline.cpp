@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "segcore/storagev2translator/AsyncLoadPipeline.h"
+#include "cachinglayer/StreamingTranslator.h"
 
 #include <algorithm>
 #include <chrono>
@@ -240,7 +241,8 @@ ReadCellsAsyncImpl(
         finalization_executor_provider,
     const milvus::proto::common::LoadPriority load_priority,
     const storage::LoadSchedulingPriority admission_priority,
-    folly::CancellationToken context_cancellation_token) {
+    folly::CancellationToken context_cancellation_token,
+    bool speculative) {
     const auto caller_cancellation_token =
         co_await folly::coro::co_current_cancellation_token;
     const auto cancellation_token = folly::cancellation_token_merge(
@@ -290,6 +292,7 @@ ReadCellsAsyncImpl(
     const auto window_failure_state = std::make_shared<WindowFailureState>();
     const auto window_cancellation_token = folly::cancellation_token_merge(
         cancellation_token, window_failure_state->GetCancellationToken());
+    bool deferred = false;
     folly::coro::AsyncScope scope;
     const bool debug_logging_enabled = VLOG_IS_ON(GLOG_DEBUG);
     try {
@@ -305,11 +308,23 @@ ReadCellsAsyncImpl(
                     windows[i].budget_bytes,
                     priority_name);
             }
-            auto lease = co_await admission.AcquireAsync(
-                {windows[i].budget_bytes, 1},
-                admission_priority,
-                window_cancellation_token,
-                storage::GetLoadSequence(work_executor.get()));
+            storage::LoadAdmissionRequest request{windows[i].budget_bytes, 1};
+            storage::LoadAdmissionLease lease;
+            if (speculative) {
+                auto granted =
+                    admission.TryAcquireLease(request, admission_priority);
+                if (!granted) {
+                    deferred = true;
+                    break;
+                }
+                lease = std::move(*granted);
+            } else {
+                lease = co_await admission.AcquireAsync(
+                    request,
+                    admission_priority,
+                    window_cancellation_token,
+                    storage::GetLoadSequence(work_executor.get()));
+            }
             if (debug_logging_enabled) {
                 const auto admission_wait_us =
                     std::chrono::duration_cast<std::chrono::microseconds>(
@@ -348,6 +363,9 @@ ReadCellsAsyncImpl(
         cancellation_token, segment_id, "AsyncLoadPipeline::complete");
     if (const auto failure = window_failure_state->FirstFailure()) {
         std::rethrow_exception(failure);
+    }
+    if (deferred) {
+        throw cachinglayer::PrefetchDeferred();
     }
     co_return;
 }
@@ -465,7 +483,8 @@ ReadCellsAsync(const milvus::OpContext* ctx,
                                std::move(finalization_executor_provider),
                                options.load_priority,
                                admission_priority,
-                               context_cancellation_token));
+                               context_cancellation_token,
+                               options.speculative));
     } catch (...) {
         detail::RethrowAsyncLoadException();
     }
@@ -486,14 +505,17 @@ LoadCellsAsync(const milvus::OpContext* ctx,
                std::vector<CellSpec> cells,
                std::shared_ptr<milvus_storage::api::ChunkReader> chunk_reader,
                CellFinalizeFunc finalize_cell,
-               AsyncLoadPipelineOptions options) {
+               AsyncLoadPipelineOptions options,
+               CellPublishFunc publish) {
     try {
         AssertInfo(static_cast<bool>(finalize_cell),
                    "[StorageV3] async load requires a cell finalizer");
-        auto results =
-            std::make_shared<std::vector<AsyncCellResult>>(cells.size());
+        auto results = std::make_shared<std::vector<AsyncCellResult>>(
+            publish ? 0 : cells.size());
         auto consume =
-            [results, finalize_cell = std::move(finalize_cell)](
+            [results,
+             finalize_cell = std::move(finalize_cell),
+             publish = std::move(publish)](
                 std::span<std::shared_ptr<arrow::RecordBatch>> batches,
                 const CellSpec& cell,
                 size_t request_index) {
@@ -512,6 +534,10 @@ LoadCellsAsync(const milvus::OpContext* ctx,
                     chunk != nullptr,
                     "[StorageV3] async finalizer returned null for cell {}",
                     cell.cid);
+                if (publish) {
+                    publish(cell.cid, std::move(chunk));
+                    return;
+                }
                 (*results)[request_index] = {
                     static_cast<milvus::cachinglayer::cid_t>(cell.cid),
                     std::move(chunk)};

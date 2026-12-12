@@ -172,6 +172,23 @@ folly::coro::Task<std::vector<
 ChunkTranslator::get_cells_async(
     milvus::OpContext* ctx,
     const std::vector<milvus::cachinglayer::cid_t>& cids) {
+    std::vector<std::pair<cachinglayer::cid_t, std::unique_ptr<Chunk>>> cells;
+    cells.reserve(cids.size());
+    co_await load_cells(
+        ctx,
+        cids,
+        [&](auto cid, auto chunk) {
+            cells.emplace_back(cid, std::move(chunk));
+        },
+        false);
+    co_return cells;
+}
+
+folly::coro::Task<void>
+ChunkTranslator::load_cells(OpContext* ctx,
+                            const std::vector<cachinglayer::cid_t>& cids,
+                            Publish publish,
+                            bool) {
     const auto caller_token =
         co_await folly::coro::co_current_cancellation_token;
     milvus::OpContext context(folly::cancellation_token_merge(
@@ -180,10 +197,6 @@ ChunkTranslator::get_cells_async(
     const auto priority = ResolveLoadPriority(ctx, load_priority_);
     CheckCancellation(
         &context, segment_id_, field_id_, "ChunkTranslator::get_cells()");
-    std::vector<
-        std::pair<milvus::cachinglayer::cid_t, std::unique_ptr<milvus::Chunk>>>
-        cells;
-    cells.reserve(cids.size());
     std::vector<std::string> remote_files;
     remote_files.reserve(cids.size());
     for (const auto cid : cids) {
@@ -232,7 +245,7 @@ ChunkTranslator::get_cells_async(
                                      priority,
                                      writeback_mode_);
             }
-            cells.emplace_back(cid, std::move(chunk));
+            publish(cid, std::move(chunk));
         } catch (...) {
             if (!first_error) {
                 first_error = std::current_exception();
@@ -244,7 +257,7 @@ ChunkTranslator::get_cells_async(
     }
     CheckCancellation(
         &context, segment_id_, field_id_, "ChunkTranslator::get_cells()");
-    co_return cells;
+    co_return;
 }
 
 }  // namespace milvus::segcore::storagev1translator

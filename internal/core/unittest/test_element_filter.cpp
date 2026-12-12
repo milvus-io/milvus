@@ -2841,7 +2841,7 @@ TEST_P(ElementFilterZeroElementBatch, FullModeAdvancesPastZeroElementBatches) {
 
      private:
         void
-        PrefetchRawData() override {
+        PrefetchRawData(OpContext*) override {
             prefetch_start_row_ = raw_data_prefetch_start_;
             ++prefetch_count_;
         }

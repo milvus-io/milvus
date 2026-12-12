@@ -23,6 +23,7 @@
 #include <chrono>
 #include <cmath>
 #include <exception>
+#include <folly/ScopeGuard.h>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -43,6 +44,8 @@
 #include "exec/expression/ValueLookupSource.h"
 #include "exec/expression/ExprCacheHelper.h"
 #include "exec/QueryContext.h"
+#include "exec/PrefetchTask.h"
+#include "common/PrefetchContext.h"
 #include "expr/ITypeExpr.h"
 #include "index/Families.h"
 #include "index/contracts/query/IJsonIndexReader.h"
@@ -54,6 +57,7 @@
 #include "index/contracts/query/ISpatialReader.h"
 #include "index/contracts/query/ITextMatchReader.h"
 #include "log/Log.h"
+#include "mmap/ChunkStorage.h"
 #include "mmap/ChunkedColumnFilter.h"
 #include "query/PlanProto.h"
 #include "segcore/SegmentSealed.h"
@@ -554,16 +558,30 @@ class Expr : public std::enable_shared_from_this<Expr> {
     }
 
     virtual void
-    PrefetchAsync(
-        const std::shared_ptr<folly::CPUThreadPoolExecutor> prefetch_pool) {
+    PrefetchAsync(const PrefetchExecutor& prefetch_pool,
+                  const folly::CancellationToken& token = {}) {
         for (const auto& input : inputs_) {
-            input->PrefetchAsync(prefetch_pool);
+            input->PrefetchAsync(prefetch_pool, token);
         }
     }
 
     virtual void
     WaitPrefetch() {
         WaitForPrefetches(inputs_);
+    }
+
+    virtual void
+    CancelPrefetch() {
+        for (const auto& input : inputs_) {
+            input->CancelPrefetch();
+        }
+    }
+
+    virtual void
+    DrainPrefetch() {
+        for (const auto& input : inputs_) {
+            input->DrainPrefetch();
+        }
     }
 
     static void
@@ -590,10 +608,18 @@ class Expr : public std::enable_shared_from_this<Expr> {
     }
 
  protected:
-    void
-    JoinPrefetch(std::optional<folly::Future<folly::Unit>>& pending);
-
     mutable double prefetch_wait_us_{0};
+    void
+    JoinPrefetch(BestEffortPrefetchTask& task) {
+        if (task.IsActive()) {
+            const auto start = std::chrono::steady_clock::now();
+            task.Wait();
+            prefetch_wait_us_ += std::chrono::duration<double, std::micro>(
+                                     std::chrono::steady_clock::now() - start)
+                                     .count();
+        }
+    }
+
     DataType type_;
     std::vector<std::shared_ptr<Expr>> inputs_;
     std::string name_;
@@ -737,8 +763,8 @@ class SegmentExpr : public Expr {
     }
 
     ExprExecPath
-    GetExecPath(bool on_prefetch_thread = false) const {
-        EnsureExecPathDetermined(on_prefetch_thread);
+    GetExecPath() const {
+        EnsureExecPathDetermined();
         return exec_path_;
     }
 
@@ -909,17 +935,21 @@ class SegmentExpr : public Expr {
 
         const auto cursor_prefetch =
             prefetch && target_type != ColumnInterface::TargetType::None &&
-            !prefetched_;
+            !raw_prefetch_attempted_;
 
         auto options = ColumnInterface::ScanOptions::ForData(
             current_data_global_pos_, target_type);
-        options.prefetch = cursor_prefetch;
+        const auto prefetch_group = PrefetchGroup();
+        options.prefetch_group = prefetch_group.value_or(0);
+        options.prefetch = cursor_prefetch ||
+                           (prefetch_group &&
+                            target_type != ColumnInterface::TargetType::None);
         options.filter = data_scan_filter_;
         data_scan_cursor_ = data_scan_column_->Scan(op_ctx_, options);
         if (!data_scan_cursor_)
             return nullptr;
         if (cursor_prefetch) {
-            prefetched_ = true;
+            raw_prefetch_attempted_ = true;
             raw_data_prefetch_deferred_ = false;
         }
         return data_scan_cursor_.get();
@@ -929,6 +959,16 @@ class SegmentExpr : public Expr {
     UsesRawPrefetch(const ColumnInterface* column) {
         return column == nullptr ||
                column->GetLocalFormat() == ColumnInterface::LocalFormat::Raw;
+    }
+
+    std::optional<uint64_t>
+    PrefetchGroup() const {
+        if (plan_options_.prefetch_group != 0 &&
+            ENABLE_DRIVER_PREFETCH.load(std::memory_order_relaxed) &&
+            segment_->type() == SegmentType::Sealed) {
+            return plan_options_.prefetch_group;
+        }
+        return std::nullopt;
     }
 
     static void
@@ -1515,7 +1555,8 @@ class SegmentExpr : public Expr {
                 DataTargetType<T>(),
                 data_take_filter_,
                 TakePinPolicy::CurrentCell,
-                has_candidate_mask ? candidate_mask : nullptr});
+                has_candidate_mask ? candidate_mask : nullptr,
+                PrefetchGroup()});
         if (take == nullptr) {
             ThrowInfo(Unsupported,
                       "field {} does not support Take target {}",
@@ -1768,7 +1809,7 @@ class SegmentExpr : public Expr {
         FixedVector<bool> valid_buffer;
         const bool use_skip = CanSkipElements(skip_func);
 
-        if (!prefetched_ &&
+        if (!raw_prefetch_attempted_ &&
             UsesRawPrefetch(CaptureDataScanResources().first.get())) {
             EnsureRawDataPrefetched();
         }
@@ -2103,11 +2144,12 @@ class SegmentExpr : public Expr {
                                        std::move(resources.second),
                                        false);
         const auto consume = [&]<typename Row>() {
-            auto take =
-                column->Take(op_ctx_,
-                             {OffsetView::From(offsets.data(), offsets.size()),
-                              DataTargetType<Row>(),
-                              std::move(filter)});
+            TakeOptions options{
+                OffsetView::From(offsets.data(), offsets.size()),
+                DataTargetType<Row>(),
+                std::move(filter)};
+            options.prefetch_group = PrefetchGroup();
+            auto take = column->Take(op_ctx_, options);
             AssertInfo(take != nullptr && take->Size() == offsets.size(),
                        "incomplete ARRAY element Take");
             TakeBatch batch;
@@ -2891,8 +2933,8 @@ class SegmentExpr : public Expr {
 
     bool
     SelectAndCreateIndexReader(const ExprIndexRequirement& req) {
-        auto capabilities =
-            segment_->ResolveIndexCapability(op_ctx_, field_id_);
+        auto capabilities = segment_->ResolveIndexCapability(
+            path_resolution_ctx_ ? path_resolution_ctx_ : op_ctx_, field_id_);
         auto decision = exec::DetermineExecPath(req, capabilities);
         exec_path_ = decision.path;
         if (!decision.key.has_value()) {
@@ -3212,36 +3254,39 @@ class SegmentExpr : public Expr {
     }
 
     void
-    EnsureExecPathDetermined(bool on_prefetch_thread = false) const {
+    EnsureExecPathDetermined(OpContext* speculative = nullptr) const {
         if (!exec_path_ready_.load(std::memory_order_acquire)) {
-            using Clock = std::chrono::steady_clock;
-            const auto start =
-                on_prefetch_thread ? Clock::time_point{} : Clock::now();
-            bool selected_here = false;
-            std::call_once(determine_exec_path_once_, [&]() {
-                selected_here = true;
-                exec_path_selected_by_prefetch_ = on_prefetch_thread;
-                // Publish a terminal failure as well as a successful path. Letting
-                // an exception escape can leave pthread_once active on this runtime,
-                // so cleanup's second call would wait forever after prefetch fails.
+            std::unique_lock lock(determine_exec_path_mutex_, std::defer_lock);
+            if (!lock.try_lock()) {
+                const auto start = std::chrono::steady_clock::now();
+                lock.lock();
+                if (!speculative && path_resolution_was_speculative_) {
+                    prefetch_wait_us_ +=
+                        std::chrono::duration<double, std::micro>(
+                            std::chrono::steady_clock::now() - start)
+                            .count();
+                }
+            }
+            if (!exec_path_ready_.load(std::memory_order_relaxed)) {
+                auto* self = const_cast<SegmentExpr*>(this);
+                path_resolution_was_speculative_ = speculative != nullptr;
+                self->path_resolution_ctx_ =
+                    speculative ? speculative : op_ctx_;
+                auto clear_context = folly::makeGuard(
+                    [self] { self->path_resolution_ctx_ = nullptr; });
                 try {
-                    auto self = const_cast<SegmentExpr*>(this);
                     self->DetermineExecPath();
                     self->FallbackToJsonStatsIfEligible();
                     self->RecordExecPath();
                 } catch (...) {
+                    if (speculative) {
+                        self->ClearSelectedIndex();
+                        self->exec_path_ = ExprExecPath::RawData;
+                        throw;
+                    }
                     determine_exec_path_error_ = std::current_exception();
                 }
                 exec_path_ready_.store(true, std::memory_order_release);
-            });
-            // Only the foreground time spent waiting for path selection by
-            // prefetch contributes to this metric. A later future join measures
-            // only the remaining wait.
-            if (!on_prefetch_thread && !selected_here &&
-                exec_path_selected_by_prefetch_) {
-                prefetch_wait_us_ += std::chrono::duration<double, std::micro>(
-                                         Clock::now() - start)
-                                         .count();
             }
         }
         if (determine_exec_path_error_) {
@@ -3453,31 +3498,49 @@ class SegmentExpr : public Expr {
     }
 
     void
-    PrefetchAsync(const std::shared_ptr<folly::CPUThreadPoolExecutor>
-                      prefetch_pool) override {
+    PrefetchAsync(const PrefetchExecutor& pool,
+                  const folly::CancellationToken& token = {}) override {
+        if (active_count_ <= 0) {
+            return;
+        }
         auto self = std::static_pointer_cast<SegmentExpr>(shared_from_this());
-        prefetch_future_.emplace(folly::via(prefetch_pool.get(), [self]() {
-            self->PrefetchOnCurrentThread();
-        }));
+        prefetch_task_.Start(pool, token, [self](const auto& cancellation) {
+            ScopedPrefetchOpContext prefetch(self->op_ctx_, cancellation);
+            self->PrefetchOnCurrentThread(prefetch);
+        });
+    }
+
+    void
+    CancelPrefetch() override {
+        prefetch_task_.Cancel();
+    }
+
+    void
+    DrainPrefetch() override {
+        prefetch_task_.CancelAndJoin();
     }
 
     // Execute the prefetch body without scheduling another task. This keeps
     // composition wrappers that already run on the prefetch pool from adding
     // a second queueing hop.
     void
-    PrefetchOnCurrentThread() {
-        if (op_ctx_ != nullptr &&
-            op_ctx_->cancellation_token.isCancellationRequested()) {
+    PrefetchOnCurrentThread(ScopedPrefetchOpContext& prefetch) {
+        auto* ctx = prefetch.get();
+        if (ctx->cancellation_token.isCancellationRequested()) {
             return;
         }
-        EnsureExecPathDetermined(/*on_prefetch_thread=*/true);
+        EnsureExecPathDetermined(ctx);
+        if (ctx->cancellation_token.isCancellationRequested()) {
+            return;
+        }
         if (exec_path_ == ExprExecPath::JsonStats) {
-            PrefetchJsonStats();
+            PrefetchJsonStats(ctx);
             return;
         }
         if (exec_path_ != ExprExecPath::RawData &&
             selected_reader_ != nullptr) {
-            selected_reader_->Prefetch();
+            selected_reader_->Prefetch(ctx);
+            prefetch.AccountRetainedPin();
         }
         if (exec_path_ == ExprExecPath::RawData) {
             auto column = CaptureDataScanResources().first;
@@ -3487,9 +3550,17 @@ class SegmentExpr : public Expr {
                 // and defeat their cache policy.
                 return;
             }
+            if (const auto* chunks =
+                    dynamic_cast<const ChunkStorage*>(column.get());
+                chunks && PrefetchGroup()) {
+                chunks->Prepare(ctx);
+                if (chunks->num_chunks() > 1) {
+                    return;
+                }
+            }
             if (ShouldPrefetchRawDataEagerly()) {
-                PrefetchRawData();
-                prefetched_ = true;
+                raw_prefetch_attempted_ = true;
+                PrefetchRawData(prefetch.get());
             } else {
                 raw_data_prefetch_deferred_ = true;
             }
@@ -3497,10 +3568,11 @@ class SegmentExpr : public Expr {
     }
 
     void
-    PrefetchJsonStats();
+    PrefetchJsonStats(OpContext* ctx);
 
     virtual void
-    PrefetchJsonStatsPath(index::JsonKeyStats& stats,
+    PrefetchJsonStatsPath(OpContext* ctx,
+                          index::JsonKeyStats& stats,
                           const std::string& pointer) const;
 
     bool
@@ -3533,13 +3605,13 @@ class SegmentExpr : public Expr {
     }
 
     virtual void
-    PrefetchRawData() {
-        PrefetchRawData(SkipPredicate{});
+    PrefetchRawData(OpContext* ctx) {
+        PrefetchRawData(ctx, SkipPredicate{});
     }
 
     void
     EnsureRawDataPrefetched() {
-        if (prefetched_) {
+        if (raw_prefetch_attempted_ || PrefetchGroup()) {
             return;
         }
 
@@ -3547,21 +3619,23 @@ class SegmentExpr : public Expr {
         // A deferred element-level prefetch can therefore snapshot the cursor
         // after any leading zero-element batches and keep SkipIndex pruning in
         // the expression-specific PrefetchRawData() implementation.
-        raw_data_prefetch_start_ = current_data_global_pos_;
-        PrefetchRawData();
-        prefetched_ = true;
         raw_data_prefetch_deferred_ = false;
+        TryPrefetch([&] {
+            raw_data_prefetch_start_ = current_data_global_pos_;
+            PrefetchRawData(op_ctx_);
+        });
+        raw_prefetch_attempted_ = true;
     }
 
     void
-    PrefetchRawData(const SkipPredicate& skip) {
+    PrefetchRawData(OpContext* ctx, const SkipPredicate& skip) {
         if (raw_data_prefetch_start_ >= active_count_) {
             return;
         }
         auto [column, view] = CaptureDataScanResources();
         if (column) {
             column->PrefetchFrom(
-                op_ctx_,
+                ctx,
                 raw_data_prefetch_start_,
                 BindColumnFilter(skip, std::move(view), false));
         }
@@ -3569,17 +3643,14 @@ class SegmentExpr : public Expr {
 
     void
     WaitPrefetch() override {
-        if (prefetch_future_.has_value()) {
-            JoinPrefetch(prefetch_future_);
-            return;
-        }
+        JoinPrefetch(prefetch_task_);
         EnsureExecPathDetermined();
     }
 
  protected:
     // Non-reentrant nested-index check for callers already inside
     // DetermineExecPath(). Do not call CanUseNestedIndex() from there because
-    // it re-enters EnsureExecPathDetermined()'s std::call_once.
+    // it re-enters the path-selection mutex.
     bool
     SelectedIndexIsNested() const {
         return exec_path_ == ExprExecPath::ScalarIndex &&
@@ -3622,15 +3693,17 @@ class SegmentExpr : public Expr {
     // Execution path determined once, preferably by PrefetchAsync() on the
     // prefetch pool. Direct callers that do not prefetch determine it lazily.
     ExprExecPath exec_path_{ExprExecPath::RawData};
-    mutable std::once_flag determine_exec_path_once_;
+    mutable std::mutex determine_exec_path_mutex_;
+    // Protected by determine_exec_path_mutex_.
+    mutable bool path_resolution_was_speculative_{false};
+    OpContext* path_resolution_ctx_{
+        nullptr};  // Borrowed while selecting a path under the mutex.
     mutable std::atomic<bool> exec_path_ready_{false};
-    // Written by the once callback and read after std::call_once returns.
-    mutable bool exec_path_selected_by_prefetch_{false};
     // Flag set by SetExecuteAllAtOnce() to enable move-based fast paths,
     // avoiding bitmap copies in ProcessIndexChunks/SliceCachedResult.
     bool execute_all_at_once_{false};
     // used for reducing cache miss latency in tiered storage
-    bool prefetched_{false};
+    bool raw_prefetch_attempted_{false};
     // True only when PrefetchAsync() was requested but deliberately deferred
     // for a leading zero-element batch. A by-offset reader may resume this
     // request; iterative readers that never requested prefetch stay lazy.
@@ -3713,7 +3786,7 @@ class SegmentExpr : public Expr {
     double json_filter_stats_latency_us_{0.0};
     double json_stats_shredding_latency_us_{0.0};
     double json_stats_shared_latency_us_{0.0};
-    std::optional<folly::Future<folly::Unit>> prefetch_future_;
+    BestEffortPrefetchTask prefetch_task_;
     mutable std::exception_ptr determine_exec_path_error_;
 
     // ==== BEGIN cross-group block owned by P1b (membership filters) ========
@@ -3913,11 +3986,37 @@ class ExprSet {
     }
 
     void
-    PrefetchAsync(
-        const std::shared_ptr<folly::CPUThreadPoolExecutor> prefetch_pool) {
+    PrefetchAsync(const PrefetchExecutor& prefetch_pool,
+                  const folly::CancellationToken& token = {}) {
         for (const auto& expr : exprs_) {
-            expr->PrefetchAsync(prefetch_pool);
+            expr->PrefetchAsync(prefetch_pool, token);
         }
+    }
+
+    void
+    CancelPrefetch() {
+        for (const auto& expr : exprs_) {
+            expr->CancelPrefetch();
+        }
+    }
+
+    void
+    DrainPrefetch() {
+        for (const auto& expr : exprs_) {
+            expr->DrainPrefetch();
+        }
+    }
+
+    bool
+    HasParallelPrefetch() const {
+        if (exprs_.size() != 1) {
+            return exprs_.size() > 1;
+        }
+        auto* expr = exprs_.front().get();
+        while (expr->GetInputsRef().size() == 1) {
+            expr = expr->GetInputsRef().front().get();
+        }
+        return expr->GetInputsRef().size() > 1;
     }
 
     void

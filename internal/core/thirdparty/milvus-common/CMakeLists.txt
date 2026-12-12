@@ -26,6 +26,8 @@ FetchContent_Declare(
         milvus-common
         GIT_REPOSITORY  ${GIT_REPOSITORY}
         GIT_TAG         ${MILVUS-COMMON-VERSION}
+        PATCH_COMMAND   ${CMAKE_COMMAND} -P
+                        ${CMAKE_CURRENT_SOURCE_DIR}/apply-cache-slot-prefetch.cmake
         SOURCE_DIR      ${CMAKE_CURRENT_BINARY_DIR}/milvus-common-src
         BINARY_DIR      ${CMAKE_CURRENT_BINARY_DIR}/milvus-common-build
         DOWNLOAD_DIR    ${THIRDPARTY_DOWNLOAD_PATH} )

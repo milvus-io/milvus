@@ -689,6 +689,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsByStats() {
                     arg_set_);
 
                 index->ExecutorForShreddingData<std::string_view>(
+                    PrefetchGroup(),
                     op_ctx_,
                     target_field,
                     executor,
@@ -935,6 +936,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsArrayByStats() {
                 TargetBitmapView target_valid_view(target_valid);
                 ShreddingArrayBsonContainsArrayExecutor executor(elements);
                 index->ExecutorForShreddingData<std::string_view>(
+                    PrefetchGroup(),
                     op_ctx_,
                     target_field,
                     executor,
@@ -1420,6 +1422,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAllByStats() {
                     *elements);
 
                 index->ExecutorForShreddingData<std::string_view>(
+                    PrefetchGroup(),
                     op_ctx_,
                     target_field,
                     executor,
@@ -1759,6 +1762,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAllWithDiffTypeByStats() {
                 ShreddingArrayBsonContainsAllWithDiffTypeExecutor executor(
                     elements, elements_index);
                 index->ExecutorForShreddingData<std::string_view>(
+                    PrefetchGroup(),
                     op_ctx_,
                     target_field,
                     executor,
@@ -2061,6 +2065,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsAllArrayByStats() {
                 TargetBitmapView target_valid_view(target_valid);
                 ShreddingArrayBsonContainsAllArrayExecutor executor(elements);
                 index->ExecutorForShreddingData<std::string_view>(
+                    PrefetchGroup(),
                     op_ctx_,
                     target_field,
                     executor,
@@ -2345,6 +2350,7 @@ PhyJsonContainsFilterExpr::ExecJsonContainsWithDiffTypeByStats() {
                 ShreddingArrayBsonContainsAnyWithDiffTypeExecutor executor(
                     elements);
                 index->ExecutorForShreddingData<std::string_view>(
+                    PrefetchGroup(),
                     op_ctx_,
                     target_field,
                     executor,

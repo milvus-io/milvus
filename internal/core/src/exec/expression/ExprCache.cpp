@@ -467,6 +467,14 @@ ExprResCacheManager::TryAcquireMaterialization(int64_t active_count) {
 }
 
 bool
+ExprResCacheManager::HasCachedResult(const Key& key, int64_t active_count) {
+    const auto handle = AcquireReadHandle(key, active_count);
+    return handle.memory ||
+           (handle.disk &&
+            handle.disk->Contains(handle.signature, active_count));
+}
+
+bool
 ExprResCacheManager::Get(const Key& key, Value& out_value) noexcept {
     bool hit = false;
     if (!RunExprCacheBestEffort([&]() {

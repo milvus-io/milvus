@@ -136,6 +136,9 @@ class MarisaIndex final : public IIndex,
     void
     CancelWarmup() const override;
 
+    bool
+    IsCached() const override;
+
  private:
     friend class MarisaIndexReader;
     friend class JsonPathIndex;
@@ -165,8 +168,8 @@ class MarisaIndexReader final : public IIndexReaderBase,
     ~MarisaIndexReader() override;
 
     void
-    Prefetch() const override {
-        (void)GetStorage();
+    Prefetch(milvus::OpContext* ctx = nullptr) const override {
+        (void)GetStorage(ctx);
     }
 
     ReaderCaps
@@ -224,9 +227,10 @@ class MarisaIndexReader final : public IIndexReaderBase,
                       milvus::OpContext* op_ctx);
 
     const std::shared_ptr<const MarisaIndexStorage>&
-    GetStorage() const {
-        std::call_once(storage_once_,
-                       [this] { storage_ = index_->PinStorage(op_ctx_); });
+    GetStorage(milvus::OpContext* ctx = nullptr) const {
+        std::call_once(storage_once_, [this, ctx] {
+            storage_ = index_->PinStorage(ctx ? ctx : op_ctx_);
+        });
         return storage_;
     }
 

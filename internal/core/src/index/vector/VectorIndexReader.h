@@ -63,6 +63,8 @@ class VectorIndex final : public IIndex,
     CreateReader(milvus::OpContext* op_ctx) const override;
     void
     CancelWarmup() const override;
+    bool
+    IsCached() const override;
 
  private:
     friend class VectorIndexReader;
@@ -124,7 +126,7 @@ class VectorIndexReader final : public IIndexReaderBase, public IVectorReader {
     ValueType() const override;
 
     void
-    Prefetch() const override;
+    Prefetch(milvus::OpContext* ctx = nullptr) const override;
 
     void
     Search(const DatasetPtr& dataset,
@@ -258,9 +260,10 @@ class VectorIndexReader final : public IIndexReaderBase, public IVectorReader {
     IsEmptyEngine(const KnowhereEngine& engine) const;
 
     const std::shared_ptr<const KnowhereEngine>&
-    GetEngine() const {
-        std::call_once(engine_once_,
-                       [this] { engine_ = index_->PinEngine(op_ctx_); });
+    GetEngine(milvus::OpContext* ctx = nullptr) const {
+        std::call_once(engine_once_, [this, ctx] {
+            engine_ = index_->PinEngine(ctx ? ctx : op_ctx_);
+        });
         return engine_;
     }
 

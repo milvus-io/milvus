@@ -853,7 +853,8 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForJsonStats(
                         }
                     }
                 };
-                index->ExecutorForShreddingData<ColType>(op_ctx_,
+                index->ExecutorForShreddingData<ColType>(PrefetchGroup(),
+                                                         op_ctx_,
                                                          target_field,
                                                          shredding_executor,
                                                          nullptr,
@@ -1214,7 +1215,7 @@ PhyBinaryRangeFilterExpr::DetermineExecPath() {
 }
 
 void
-PhyBinaryRangeFilterExpr::PrefetchRawData() {
+PhyBinaryRangeFilterExpr::PrefetchRawData(OpContext* ctx) {
     auto datatype = expr_->column_.data_type_;
     if (expr_->column_.element_level_) {
         datatype = expr_->column_.element_type_;
@@ -1222,43 +1223,43 @@ PhyBinaryRangeFilterExpr::PrefetchRawData() {
 
     switch (datatype) {
         case DataType::BOOL:
-            PrefetchRawData<bool>();
+            PrefetchRawData<bool>(ctx);
             break;
         case DataType::INT8:
-            PrefetchRawData<int8_t>();
+            PrefetchRawData<int8_t>(ctx);
             break;
         case DataType::INT16:
-            PrefetchRawData<int16_t>();
+            PrefetchRawData<int16_t>(ctx);
             break;
         case DataType::INT32:
-            PrefetchRawData<int32_t>();
+            PrefetchRawData<int32_t>(ctx);
             break;
         case DataType::INT64:
-            PrefetchRawData<int64_t>();
+            PrefetchRawData<int64_t>(ctx);
             break;
         case DataType::TIMESTAMPTZ:
-            PrefetchRawData<int64_t>();
+            PrefetchRawData<int64_t>(ctx);
             break;
         case DataType::FLOAT:
-            PrefetchRawData<float>();
+            PrefetchRawData<float>(ctx);
             break;
         case DataType::DOUBLE:
-            PrefetchRawData<double>();
+            PrefetchRawData<double>(ctx);
             break;
         case DataType::VARCHAR:
-            PrefetchRawData<std::string_view>();
+            PrefetchRawData<std::string_view>(ctx);
             break;
         default:
-            SegmentExpr::PrefetchRawData();
+            SegmentExpr::PrefetchRawData(ctx);
             break;
     }
 }
 
 template <typename T>
 void
-PhyBinaryRangeFilterExpr::PrefetchRawData() {
+PhyBinaryRangeFilterExpr::PrefetchRawData(OpContext* ctx) {
     if (!CanUseSkipFilter(is_nullable_, null_rejecting_)) {
-        SegmentExpr::PrefetchRawData();
+        SegmentExpr::PrefetchRawData(ctx);
         return;
     }
     using U =
@@ -1274,6 +1275,7 @@ PhyBinaryRangeFilterExpr::PrefetchRawData() {
                         bool upper_inclusive) {
         using ValueType = std::decay_t<decltype(lower_val)>;
         SegmentExpr::PrefetchRawData(
+            ctx,
             FieldSkipMetricsView::BinaryRange<ValueType>(
                 lower_val, upper_val, lower_inclusive, upper_inclusive));
     };
@@ -1297,7 +1299,7 @@ PhyBinaryRangeFilterExpr::PrefetchRawData() {
             // ApplyFieldValidData skips for a non-nullable field and the
             // element-level branch fills in without any read.
             if (is_nullable_ && !expr_->column_.element_level_) {
-                SegmentExpr::PrefetchRawData();
+                SegmentExpr::PrefetchRawData(ctx);
             }
             return;
         }

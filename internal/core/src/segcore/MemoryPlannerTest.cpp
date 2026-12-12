@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <future>
+#include <stdexcept>
 #include <folly/executors/InlineExecutor.h>
 #include <memory>
 #include <mutex>
@@ -41,6 +42,7 @@
 #include "gtest/gtest.h"
 #include "milvus-storage/common/metadata.h"
 #include "segcore/memory_planner.h"
+#include "cachinglayer/StreamingTranslator.h"
 #include "storage/EntryStreamUtils.h"
 #include "storage/LoadOverheadController.h"
 #include "storage/ThreadPools.h"
@@ -358,6 +360,35 @@ TEST(LoadCellBatchesAsync, FinalizesCellsBeforeCompletion) {
     EXPECT_EQ(finalized.load(), 2);
 }
 
+TEST(LoadCellBatchesAsync, PublishesEarlierCellBeforeLaterFailure) {
+    std::vector<CellSpec> specs{{0, 0, 0, 1, 1}, {1, 0, 1, 1, 1}};
+    std::atomic<int> published{0};
+
+    EXPECT_THROW(
+        folly::coro::blockingWait(LoadCellBatchesAsync(
+            nullptr,
+            std::move(specs),
+            MakeMockReaderFactory(),
+            8,
+            milvus::proto::common::LoadPriority::HIGH,
+            [&published](const std::vector<std::shared_ptr<arrow::Table>>&,
+                         int64_t cid) {
+                if (cid == 1) {
+                    EXPECT_EQ(published.load(), 1);
+                    throw std::runtime_error("second cell failed");
+                }
+                return std::make_unique<milvus::GroupChunk>();
+            },
+            [&published](int64_t cid,
+                         std::unique_ptr<milvus::GroupChunk> cell) {
+                EXPECT_EQ(cid, 0);
+                EXPECT_NE(cell, nullptr);
+                ++published;
+            })),
+        std::runtime_error);
+    EXPECT_EQ(published.load(), 1);
+}
+
 TEST(LoadCellBatchesAsync, ReleasesBatchBudgetBeforeResultConsumption) {
     auto& budget = milvus::storage::LoadAdmissionController::GetInstance();
     auto old_capacity = budget.CapacityBytes();
@@ -627,6 +658,38 @@ TEST(LoadCellBatchesAsync, CancellationStopsMidBatchFinalize) {
         EXPECT_EQ(e.get_error_code(), milvus::ErrorCode::FollyCancel);
     }
     EXPECT_LT(finalized.load(), specs.size());
+}
+
+TEST(LoadCellBatchesAsync, SpeculationDeclinesAnOccupiedSlot) {
+    auto& budget = milvus::storage::LoadAdmissionController::GetInstance();
+    auto old_slots = budget.CapacitySlots();
+    budget.SetCapacitySlots(1);
+    auto restore =
+        folly::makeGuard([&] { budget.SetCapacitySlots(old_slots); });
+    auto lease = budget.TryAcquireLease(
+        {1, 1}, milvus::storage::LoadSchedulingPriority::High);
+    ASSERT_TRUE(lease);
+    std::vector<CellSpec> cells{{0, 0, 0, 1, 1}};
+    EXPECT_THROW(folly::coro::blockingWait(LoadCellBatchesAsync(
+                     nullptr,
+                     cells,
+                     MakeMockReaderFactory(),
+                     8,
+                     milvus::proto::common::LoadPriority::HIGH,
+                     MakeMockCellFinalizer(),
+                     {},
+                     true)),
+                 milvus::cachinglayer::PrefetchDeferred);
+    lease.reset();
+    auto demand = folly::coro::blockingWait(
+        LoadCellBatchesAsync(nullptr,
+                             cells,
+                             MakeMockReaderFactory(),
+                             8,
+                             milvus::proto::common::LoadPriority::HIGH,
+                             MakeMockCellFinalizer()));
+    ASSERT_EQ(demand.size(), 1);
+    EXPECT_EQ(demand.front().size(), 1);
 }
 
 TEST(LoadCellBatchesAsync, CancellationWhileWaitingForBudgetSkipsRead) {
