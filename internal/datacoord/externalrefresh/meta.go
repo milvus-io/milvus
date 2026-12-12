@@ -148,6 +148,11 @@ func (m *ExternalCollectionRefreshMeta) ReloadFromKV() error {
 
 // ==================== Internal Helper Methods ====================
 
+type frozenRefreshDecision struct {
+	phase  datapb.FrozenRefreshPhase
+	reason string
+}
+
 // Each collection's job lock guards the job map and its applied-job index.
 type collectionRefreshJobs struct {
 	jobs         map[int64]*datapb.ExternalCollectionRefreshJob
@@ -155,7 +160,7 @@ type collectionRefreshJobs struct {
 	appliedCount int
 	// decisions locks the first attempted Committing/Aborting write per jobID so
 	// an ambiguous catalog write error cannot be overturned by the opposite phase.
-	decisions map[int64]datapb.FrozenRefreshPhase
+	decisions map[int64]frozenRefreshDecision
 }
 
 const (
@@ -171,6 +176,12 @@ func frozenJobTerminal(job *datapb.ExternalCollectionRefreshJob) bool {
 }
 
 func refreshJobApplied(job *datapb.ExternalCollectionRefreshJob) bool {
+	if job == nil {
+		return false
+	}
+	if phase := job.GetFrozenRefreshPhase(); phase != frozenNone {
+		return phase == frozenCommitting || job.GetState() == indexpb.JobState_JobStateFinished
+	}
 	return job.GetState() == indexpb.JobState_JobStateFinished || job.GetIndexWaitStartedTime() > 0
 }
 
@@ -433,7 +444,7 @@ func (m *ExternalCollectionRefreshMeta) mutateJob(
 		return false, nil
 	}
 	if group, ok := m.collectionJobs.Get(job.GetCollectionId()); ok {
-		if locked := group.decisions[jobID]; locked != frozenNone && cloneJob.GetFrozenRefreshPhase() != locked {
+		if locked := group.decisions[jobID]; locked.phase != frozenNone && cloneJob.GetFrozenRefreshPhase() != locked.phase {
 			return false, nil
 		}
 	}
@@ -451,6 +462,21 @@ func (m *ExternalCollectionRefreshMeta) mutateJob(
 	return true, nil
 }
 
+func (m *ExternalCollectionRefreshMeta) LockedFrozenRefreshDecision(jobID int64) (datapb.FrozenRefreshPhase, string) {
+	job, ok := m.jobs.Get(jobID)
+	if !ok {
+		return frozenNone, ""
+	}
+	m.jobLock.RLock(job.GetCollectionId())
+	defer m.jobLock.RUnlock(job.GetCollectionId())
+	group, ok := m.collectionJobs.Get(job.GetCollectionId())
+	if !ok {
+		return frozenNone, ""
+	}
+	locked := group.decisions[jobID]
+	return locked.phase, locked.reason
+}
+
 func (m *ExternalCollectionRefreshMeta) transitionFrozenRefresh(jobID int64, target datapb.FrozenRefreshPhase, reason string) (bool, error) {
 	return m.mutateJob(jobID, "transition frozen refresh", func(job *datapb.ExternalCollectionRefreshJob) (bool, error) {
 		if frozenJobTerminal(job) {
@@ -458,7 +484,7 @@ func (m *ExternalCollectionRefreshMeta) transitionFrozenRefresh(jobID int64, tar
 		}
 		phase := job.GetFrozenRefreshPhase()
 		if group, ok := m.collectionJobs.Get(job.GetCollectionId()); ok {
-			if locked := group.decisions[jobID]; locked != frozenNone && locked != target {
+			if locked := group.decisions[jobID]; locked.phase != frozenNone && locked.phase != target {
 				return true, nil
 			}
 		}
@@ -484,9 +510,11 @@ func (m *ExternalCollectionRefreshMeta) transitionFrozenRefresh(jobID int64, tar
 			}
 			if group, ok := m.collectionJobs.Get(job.GetCollectionId()); ok {
 				if group.decisions == nil {
-					group.decisions = make(map[int64]datapb.FrozenRefreshPhase)
+					group.decisions = make(map[int64]frozenRefreshDecision)
 				}
-				group.decisions[jobID] = frozenCommitting
+				if group.decisions[jobID].phase == frozenNone {
+					group.decisions[jobID] = frozenRefreshDecision{phase: frozenCommitting}
+				}
 			}
 		case frozenAborting:
 			if phase != frozenPreparing && phase != frozenWaiting {
@@ -494,9 +522,11 @@ func (m *ExternalCollectionRefreshMeta) transitionFrozenRefresh(jobID int64, tar
 			}
 			if group, ok := m.collectionJobs.Get(job.GetCollectionId()); ok {
 				if group.decisions == nil {
-					group.decisions = make(map[int64]datapb.FrozenRefreshPhase)
+					group.decisions = make(map[int64]frozenRefreshDecision)
 				}
-				group.decisions[jobID] = frozenAborting
+				if group.decisions[jobID].phase == frozenNone {
+					group.decisions[jobID] = frozenRefreshDecision{phase: frozenAborting, reason: reason}
+				}
 			}
 			job.FailReason = reason
 		}

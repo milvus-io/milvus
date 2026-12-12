@@ -893,3 +893,83 @@ func TestFrozenRefreshReadinessChecksCandidateGeneration(t *testing.T) {
 	s.meta.Segments.SetSegment(conflicting.GetID(), conflicting)
 	require.ErrorIs(t, s.ValidateNoRawDataRefreshReady(ctx, 1, jobID), merr.ErrDataIntegrity)
 }
+
+func TestFrozenRefreshExternalSourceResolverWiring(t *testing.T) {
+	s, _ := noRawDataFreezeFixture(t)
+	coll := s.meta.GetCollection(1)
+	coll.Schema.ExternalSource = "s3://bucket/v1"
+	coll.Schema.ExternalSpec = `{"format":"parquet","version":"1"}`
+	coll.Schema.Properties = append(coll.Schema.Properties, &commonpb.KeyValuePair{
+		Key: common.ExternalCollectionNoRawDataFrozenKey, Value: "true",
+	})
+	s.meta.AddCollection(coll)
+
+	refreshMeta, err := externalrefresh.NewExternalCollectionRefreshMeta(t.Context(), s.meta.Catalog)
+	require.NoError(t, err)
+	s.externalCollectionRefreshMeta = refreshMeta
+	s.initExternalCollectionInspector(nil)
+
+	const jobID int64 = 55
+	rotatedSpec := `{"format":"parquet","version":"rotated"}`
+	require.NoError(t, refreshMeta.AddJob(&datapb.ExternalCollectionRefreshJob{
+		JobId:          jobID,
+		CollectionId:   1,
+		ExternalSource: "s3://bucket/v1",
+		ExternalSpec:   rotatedSpec,
+		State:          indexpb.JobState_JobStateInProgress,
+		StartTime:      time.Now().UnixMilli(),
+	}))
+	applied, err := refreshMeta.BeginFrozenRefreshPrepare(jobID)
+	require.NoError(t, err)
+	require.True(t, applied)
+
+	kept := noRawDataSegment(1)
+	removed := noRawDataSegment(2)
+	removed.PendingFrozenRefreshJobId = jobID
+	candidate := noRawDataSegment(3)
+	candidate.IsInvisible = true
+	candidate.PendingFrozenRefreshJobId = jobID
+
+	// Preparing: builds are blocked and kept segments stay on published v1 schema.
+	require.False(t, s.meta.FrozenRefreshBuildReady(1, coll.Schema))
+	_, _, ok := s.meta.ResolveExternalSourceForBuild(candidate, coll.Schema)
+	require.False(t, ok)
+	src, spec, ok := s.meta.ResolveExternalSourceForBuild(kept, coll.Schema)
+	require.True(t, ok)
+	require.Equal(t, "s3://bucket/v1", src)
+	require.Equal(t, `{"format":"parquet","version":"1"}`, spec)
+
+	// Waiting: candidate and kept segments resolve rotated spec while schema remains v1;
+	// superseded segments (R) are outside K+N and stay on v1.
+	applied, err = refreshMeta.MarkFrozenRefreshWaiting(jobID)
+	require.NoError(t, err)
+	require.True(t, applied)
+	require.True(t, s.meta.FrozenRefreshBuildReady(1, coll.Schema))
+
+	src, spec, ok = s.meta.ResolveExternalSourceForBuild(candidate, coll.Schema)
+	require.True(t, ok)
+	require.Equal(t, "s3://bucket/v1", src)
+	require.Equal(t, rotatedSpec, spec)
+
+	src, spec, ok = s.meta.ResolveExternalSourceForBuild(kept, coll.Schema)
+	require.True(t, ok)
+	require.Equal(t, "s3://bucket/v1", src)
+	require.Equal(t, rotatedSpec, spec)
+
+	src, spec, ok = s.meta.ResolveExternalSourceForBuild(removed, coll.Schema)
+	require.True(t, ok)
+	require.Equal(t, "s3://bucket/v1", src)
+	require.Equal(t, `{"format":"parquet","version":"1"}`, spec)
+
+	// Aborting: builds stop immediately and collection schema is still v1.
+	applied, err = refreshMeta.BeginFrozenRefreshAbort(jobID, "build failed")
+	require.NoError(t, err)
+	require.True(t, applied)
+	require.False(t, s.meta.FrozenRefreshBuildReady(1, coll.Schema))
+	_, _, ok = s.meta.ResolveExternalSourceForBuild(candidate, coll.Schema)
+	require.False(t, ok)
+	src, spec, ok = s.meta.ResolveExternalSourceForBuild(kept, coll.Schema)
+	require.True(t, ok)
+	require.Equal(t, `{"format":"parquet","version":"1"}`, spec)
+	require.Equal(t, `{"format":"parquet","version":"1"}`, coll.Schema.GetExternalSpec())
+}

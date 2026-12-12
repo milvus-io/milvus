@@ -211,6 +211,11 @@ func (i *IndexInspector) CanCreateIndexForSegment(ctx context.Context, segment *
 	if !i.meta.IsFrozenCollectionBuildAllowed(collection.ID, collection.Schema) {
 		return nil, false
 	}
+	if meta.IsFrozenRefreshCandidate(segment) {
+		if _, _, ok := i.meta.ResolveExternalSourceForBuild(segment, collection.Schema); !ok {
+			return nil, false
+		}
+	}
 	field := typeutil.GetFieldByID(collection.Schema, index.FieldID)
 	if field == nil {
 		mlog.Warn(ctx, "indexed field not found in cached collection schema, defer index build",
