@@ -39,8 +39,10 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datanode/compactor"
 	"github.com/milvus-io/milvus/internal/dataview"
+	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/flushcommon/io"
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
+	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
 	dckv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -541,4 +543,90 @@ func TestShardSplitCertifiedCheckpointOnIdleSource(t *testing.T) {
 	require.NoError(t, report())
 	require.NoError(t, s.meta.AdoptShardSplit(ctx, task))
 	require.NoError(t, report()) // A replay after adoption never recreates the source.
+}
+
+func TestHotShardIgnoresZeroThresholds(t *testing.T) {
+	ctx := t.Context()
+	s, _, _, _ := splitFixture(t)
+	coll := &metacache.CollectionInfo{
+		ID:            99,
+		VChannelNames: []string{"p0_99v0"},
+		ShardInfos:    []*etcdpb.CollectionShardInfo{{State: etcdpb.ShardState_ShardNormal}},
+	}
+	origRows := Params.DataCoordCfg.ShardSplitMaxShardRows.SwapTempValue("0")
+	origSize := Params.DataCoordCfg.ShardSplitMaxShardSize.SwapTempValue("0")
+	t.Cleanup(func() {
+		Params.DataCoordCfg.ShardSplitMaxShardRows.SwapTempValue(origRows)
+		Params.DataCoordCfg.ShardSplitMaxShardSize.SwapTempValue(origSize)
+	})
+	// Empty shard must never trigger when both thresholds are 0.
+	require.Empty(t, s.hotShard(ctx, coll))
+
+	require.NoError(t, s.meta.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 500, CollectionID: 99, InsertChannel: "p0_99v0",
+		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
+		NumOfRows: 100,
+		Binlogs:   []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogID: 1, MemorySize: 2048}}}},
+	})))
+	require.Empty(t, s.hotShard(ctx, coll))
+
+	// Enabling only byte threshold triggers only when bytes >= maxSize.
+	Params.DataCoordCfg.ShardSplitMaxShardSize.SwapTempValue("4096")
+	require.Empty(t, s.hotShard(ctx, coll))
+	Params.DataCoordCfg.ShardSplitMaxShardSize.SwapTempValue("2048")
+	require.Equal(t, "p0_99v0", s.hotShard(ctx, coll))
+
+	// Enabling only row threshold triggers only when rows >= maxRows.
+	Params.DataCoordCfg.ShardSplitMaxShardSize.SwapTempValue("0")
+	Params.DataCoordCfg.ShardSplitMaxShardRows.SwapTempValue("101")
+	require.Empty(t, s.hotShard(ctx, coll))
+	Params.DataCoordCfg.ShardSplitMaxShardRows.SwapTempValue("100")
+	require.Equal(t, "p0_99v0", s.hotShard(ctx, coll))
+}
+
+func TestSplitWALAppendCooldownSuppressesReappendChurn(t *testing.T) {
+	ctx := t.Context()
+	s, task, _, _ := splitFixture(t)
+	origCooldown := splitWALAppendCooldownInterval
+	splitWALAppendCooldownInterval = time.Minute
+	t.Cleanup(func() { splitWALAppendCooldownInterval = origCooldown })
+
+	var rawAppends int
+	walMock := &splitMockWAL{rawAppend: func(context.Context, message.MutableMessage) (*streamtypes.AppendResult, error) {
+		rawAppends++
+		return &streamtypes.AppendResult{TimeTick: 50}, nil
+	}}
+	walPatch := mockey.Mock(streaming.WAL).To(func() streaming.WALAccesser { return walMock }).Build()
+	defer walPatch.UnPatch()
+
+	// Exercise retireSplitSource cooldown: first call appends once, repeated
+	// 250ms ticks poll GetVChannelBase without re-appending until ShardRetired.
+	retireTask := proto.CloneOf(task)
+	retireTask.State = datapb.ShardSplitTaskState_ShardSplitRetiringSource
+	require.NoError(t, s.meta.SaveShardSplitTask(ctx, nil, retireTask))
+	var published bool
+	s.SetSplitRetirePublisher(func(context.Context, *datapb.ShardSplitTaskInfo) error {
+		published = true
+		return nil
+	})
+	require.NoError(t, s.retireSplitSource(ctx, retireTask))
+	require.Equal(t, 1, rawAppends)
+	require.NoError(t, s.retireSplitSource(ctx, retireTask))
+	require.NoError(t, s.retireSplitSource(ctx, retireTask))
+	require.Equal(t, 1, rawAppends, "cooldown must suppress repeated RetireSplitShard appends")
+
+	walBase := s.meta.StreamingNodeCatalog.(*splitTestWAL).base
+	walBase.Split = &streamingpb.VChannelSplitState{SplitTaskId: retireTask.TaskId, State: etcdpb.ShardState_ShardRetired}
+	require.NoError(t, s.retireSplitSource(ctx, retireTask))
+	require.True(t, published)
+	require.Equal(t, 1, rawAppends)
+}
+
+type splitMockWAL struct {
+	streaming.WALAccesser
+	rawAppend func(context.Context, message.MutableMessage) (*streamtypes.AppendResult, error)
+}
+
+func (w *splitMockWAL) RawAppend(ctx context.Context, msg message.MutableMessage, _ ...streaming.AppendOption) (*streamtypes.AppendResult, error) {
+	return w.rawAppend(ctx, msg)
 }

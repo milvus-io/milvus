@@ -201,10 +201,11 @@ type Server struct {
 	// manage ways that data coord access other coord
 	broker broker.Broker
 
-	ddl                  *ddl.Callbacks
-	splitQueryViews      SplitQueryViews
-	splitRetirePublisher func(context.Context, *datapb.ShardSplitTaskInfo) error
-	splitSecondaries     SplitSecondaries
+	ddl                    *ddl.Callbacks
+	splitQueryViews        SplitQueryViews
+	splitRetirePublisher   func(context.Context, *datapb.ShardSplitTaskInfo) error
+	splitSecondaries       SplitSecondaries
+	splitWALAppendCooldown sync.Map
 
 	getImportLoadDemandRecorder func(context.Context, int64) func([]int64)
 

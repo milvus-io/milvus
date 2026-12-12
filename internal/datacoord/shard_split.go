@@ -155,12 +155,17 @@ func (s *Server) hotShard(ctx context.Context, c *metacache.CollectionInfo) stri
 		st.bytes += seg.GetSegmentSize()
 		sums[seg.GetInsertChannel()] = st
 	}
+	maxRows := Params.DataCoordCfg.ShardSplitMaxShardRows.GetAsInt64()
+	maxSize := Params.DataCoordCfg.ShardSplitMaxShardSize.GetAsInt64()
+	if maxRows <= 0 && maxSize <= 0 {
+		return ""
+	}
 	for i, ch := range c.VChannelNames {
 		if len(c.ShardInfos) > 0 && c.ShardInfos[i].GetState() != etcdpb.ShardState_ShardNormal {
 			continue
 		}
 		st := sums[ch]
-		if st.rows >= Params.DataCoordCfg.ShardSplitMaxShardRows.GetAsInt64() || st.bytes >= Params.DataCoordCfg.ShardSplitMaxShardSize.GetAsInt64() {
+		if (maxRows > 0 && st.rows >= maxRows) || (maxSize > 0 && st.bytes >= maxSize) {
 			return ch
 		}
 	}
@@ -267,6 +272,10 @@ func (s *Server) CompleteDroppedShardSplit(ctx context.Context, collection int64
 	return s.meta.CompleteDroppedShardSplit(ctx, collection, dropTicks)
 }
 
+// AbortSplitShard manually cancels an active split before it enters Fencing.
+// Once a task enters Fencing, a source FenceSplit append may be in flight or
+// already durable in WAL; reconciliation of unconfirmed Fencing tasks is owned
+// exclusively by reconcileSplitFence under the collection broadcast lock.
 func (s *Server) AbortSplitShard(ctx context.Context, collection int64) error {
 	t, err := s.meta.ActiveShardSplit(ctx, collection)
 	if err != nil || t == nil {

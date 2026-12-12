@@ -7427,13 +7427,13 @@ exceeds this threshold, the earliest growing segments will be sealed.`,
 	}
 	p.DVForceAllIndexReady.Init(base.mgr)
 
-	p.ShardSplitEnable = ParamItem{Key: "dataCoord.shardSplit.enable", Version: "3.0.0", DefaultValue: "false", Doc: "Enable automatic online shard splitting.", Export: true}
+	p.ShardSplitEnable = ParamItem{Key: "dataCoord.shardSplit.enable", Version: "3.0.0", DefaultValue: "false", Doc: "Enable automatic online shard splitting. All cluster components (Proxy, RootCoord, DataCoord, DataNode, QueryCoord, QueryNode, StreamingCoord, StreamingNode) must be upgraded before enabling. Each split consumes 2 distinct unused PChannels (at most floor((dmlChannelNum - initialShards) / 2) splits per collection until retired PChannel reuse is implemented).", Export: true}
 	p.ShardSplitEnable.Init(base.mgr)
 	p.ShardSplitCheckInterval = ParamItem{Key: "dataCoord.shardSplit.checkInterval", Version: "3.0.0", DefaultValue: "10", Doc: "Seconds between checks for new shard splits.", Export: true}
 	p.ShardSplitCheckInterval.Init(base.mgr)
-	p.ShardSplitMaxShardSize = ParamItem{Key: "dataCoord.shardSplit.maxShardSize", Version: "3.0.0", DefaultValue: "107374182400", Doc: "Source shard byte threshold for starting an automatic split.", Export: true}
+	p.ShardSplitMaxShardSize = ParamItem{Key: "dataCoord.shardSplit.maxShardSize", Version: "3.0.0", DefaultValue: "107374182400", Doc: "Source shard byte threshold for starting an automatic split (<= 0 disables byte-based triggering).", Export: true}
 	p.ShardSplitMaxShardSize.Init(base.mgr)
-	p.ShardSplitMaxShardRows = ParamItem{Key: "dataCoord.shardSplit.maxShardRows", Version: "3.0.0", DefaultValue: "1000000000", Doc: "Source shard row threshold for starting an automatic split.", Export: true}
+	p.ShardSplitMaxShardRows = ParamItem{Key: "dataCoord.shardSplit.maxShardRows", Version: "3.0.0", DefaultValue: "1000000000", Doc: "Source shard row threshold for starting an automatic split (<= 0 disables row-based triggering).", Export: true}
 	p.ShardSplitMaxShardRows.Init(base.mgr)
 	p.ShardSplitMaxPartitions = ParamItem{Key: "dataCoord.shardSplit.maxPartitions", Version: "3.0.0", DefaultValue: "1024", Doc: "Maximum collection partitions admitted to a shard split.", Export: true}
 	p.ShardSplitMaxPartitions.Init(base.mgr)

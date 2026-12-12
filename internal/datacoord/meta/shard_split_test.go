@@ -31,6 +31,8 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore"
 	catalogkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/mocks/mock_metastore"
+	"github.com/milvus-io/milvus/pkg/v3/kv"
+	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -285,4 +287,136 @@ func TestShardSplitPreflushRequiresPublishedCursorAndIgnoresLaterWrites(t *testi
 	newer.StartPosition = nil
 	require.False(t, InSplitPreflush(newer, 60, sealed))
 	require.True(t, InSplitPreflush(newer, 60, typeutil.NewSet[int64](1001)))
+}
+
+type faultInjectMetaKV struct {
+	kv.MetaKv
+	failCommitAfterWrite bool
+	failCommitBefore     bool
+	failLoadsRemaining   int
+}
+
+func (f *faultInjectMetaKV) MultiSaveAndRemove(ctx context.Context, saves map[string]string, removals []string, preds ...predicates.Predicate) error {
+	if f.failCommitBefore {
+		f.failCommitBefore = false
+		return context.DeadlineExceeded
+	}
+	err := f.MetaKv.MultiSaveAndRemove(ctx, saves, removals, preds...)
+	if err != nil {
+		return err
+	}
+	if f.failCommitAfterWrite {
+		f.failCommitAfterWrite = false
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func (f *faultInjectMetaKV) Load(ctx context.Context, key string) (string, error) {
+	if f.failLoadsRemaining > 0 {
+		f.failLoadsRemaining--
+		return "", context.DeadlineExceeded
+	}
+	return f.MetaKv.Load(ctx, key)
+}
+
+func TestAmbiguousAdoptionQuarantinesFlushAndReconciles(t *testing.T) {
+	setupFence := func(t *testing.T) (*Meta, *catalogkv.Catalog, *faultInjectMetaKV, *datapb.ShardSplitTaskInfo) {
+		ctx := t.Context()
+		m, task := splitFixture(t)
+		fence := proto.CloneOf(task)
+		fence.State = datapb.ShardSplitTaskState_ShardSplitFencing
+		fence.FenceTimeTick = 60
+		require.NoError(t, m.SaveShardSplitTask(ctx, task, fence))
+		require.NoError(t, m.UpdateChannelCheckpoint(ctx, "s", &msgpb.MsgPosition{ChannelName: "s", MsgID: []byte{1}, Timestamp: 60}))
+		wal := mock_metastore.NewMockStreamingNodeCataLog(t)
+		m.StreamingNodeCatalog = wal
+		wal.EXPECT().GetVChannelBase(ctx, "s", "s").Return(&streamingpb.VChannelMeta{
+			Split:                         &streamingpb.VChannelSplitState{SplitTaskId: fence.TaskId, FenceTimeTick: 60},
+			TransformMaterializedTimeTick: 60,
+		}, nil).Maybe()
+		cat := m.Catalog.(*catalogkv.Catalog)
+		faulty := &faultInjectMetaKV{MetaKv: cat.MetaKv}
+		cat.MetaKv = faulty
+		return m, cat, faulty, fence
+	}
+
+	t.Run("committed_ambiguously_quarantines_sibling_flush_then_reconciles", func(t *testing.T) {
+		ctx := t.Context()
+		m, cat, faulty, fence := setupFence(t)
+		// Commit succeeds in etcd, then both the txn response and the
+		// catalog's verification Load fail with a transport timeout.
+		faulty.failCommitAfterWrite = true
+		faulty.failLoadsRemaining = 1
+
+		err := m.AdoptShardSplit(ctx, fence)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+
+		// Concurrent flush on unaffected sibling shard u MUST be quarantined
+		// so it cannot publish a diverging DataView lineage over stale memory.
+		_, _, _, err = m.DataViewManager.PrepareFlush(ctx, dataview.FlushDataViewEvent{
+			CollectionID: 19,
+			Segments:     []dataview.LoadableSegment{{SegmentID: 99, PartitionID: 7, VChannel: "u", ManifestVersion: 1, TransformStartAfterTimetick: 60}},
+		})
+		require.ErrorIs(t, err, merr.ErrServiceNotReady)
+
+		// Retry AdoptShardSplit with the stale Fencing task copy reconciles
+		// memory to the committed Activating state, adopted view, and segments.
+		require.NoError(t, m.AdoptShardSplit(ctx, fence))
+		active, err := m.ActiveShardSplit(ctx, 19)
+		require.NoError(t, err)
+		require.Equal(t, datapb.ShardSplitTaskState_ShardSplitActivating, active.GetState())
+		require.Equal(t, "a", m.Segments.GetSegment(31).GetInsertChannel())
+		require.Equal(t, "b", m.Segments.GetSegment(32).GetInsertChannel())
+
+		// After reconciliation, sibling shard u flush succeeds on top of the
+		// adopted DataView, and restart recovers the unified view with a, b, u.
+		uView, commitU, abortU, err := m.DataViewManager.PrepareFlush(ctx, dataview.FlushDataViewEvent{
+			CollectionID: 19,
+			Segments:     []dataview.LoadableSegment{{SegmentID: 99, PartitionID: 7, VChannel: "u", ManifestVersion: 1, TransformStartAfterTimetick: 60}},
+		})
+		require.NoError(t, err)
+		defer abortU()
+		require.NoError(t, cat.SaveDataView(ctx, uView))
+		commitU()
+
+		recovered, err := dataview.RecoverManager(ctx, cat, func(context.Context, int64) (bool, error) { return true, nil }, nil, nil, nil)
+		require.NoError(t, err)
+		ref, err := recovered.Latest(ctx, 19)
+		require.NoError(t, err)
+		defer ref.Deref()
+		var shards []string
+		for _, sh := range ref.DataView().GetShards() {
+			shards = append(shards, sh.GetVchannel())
+		}
+		require.ElementsMatch(t, []string{"a", "b", "u"}, shards)
+	})
+
+	t.Run("uncommitted_error_clears_quarantine_and_completes_on_retry", func(t *testing.T) {
+		ctx := t.Context()
+		m, _, faulty, fence := setupFence(t)
+		faulty.failCommitBefore = true
+		faulty.failLoadsRemaining = 1
+
+		err := m.AdoptShardSplit(ctx, fence)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+
+		_, _, _, err = m.DataViewManager.PrepareFlush(ctx, dataview.FlushDataViewEvent{
+			CollectionID: 19,
+			Segments:     []dataview.LoadableSegment{{SegmentID: 100, PartitionID: 7, VChannel: "u", ManifestVersion: 1, TransformStartAfterTimetick: 60}},
+		})
+		require.ErrorIs(t, err, merr.ErrServiceNotReady)
+
+		// Retry sees etcd is still Fencing, clears pending quarantine, and commits.
+		require.NoError(t, m.AdoptShardSplit(ctx, fence))
+		active, err := m.ActiveShardSplit(ctx, 19)
+		require.NoError(t, err)
+		require.Equal(t, datapb.ShardSplitTaskState_ShardSplitActivating, active.GetState())
+		_, _, abortU, err := m.DataViewManager.PrepareFlush(ctx, dataview.FlushDataViewEvent{
+			CollectionID: 19,
+			Segments:     []dataview.LoadableSegment{{SegmentID: 100, PartitionID: 7, VChannel: "u", ManifestVersion: 1, TransformStartAfterTimetick: 60}},
+		})
+		require.NoError(t, err)
+		abortU()
+	})
 }

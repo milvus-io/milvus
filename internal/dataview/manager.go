@@ -119,6 +119,7 @@ func WithRecoveryConcurrency(workers int) Option {
 
 type Manager interface {
 	PrepareShardSplit(collectionID int64) (base, next *viewpb.DataViewOfCollection, commit func() error, abort func(), err error)
+	PrepareShardSplitAdoption(collectionID int64) (*ShardSplitAdoptionTx, error)
 	api.DataViewPublisher
 	OnCreateCollection(ctx context.Context, event CreateCollectionDataViewEvent) (*viewpb.DataVersion, error)
 	OnBootstrapCollection(ctx context.Context, event BootstrapCollectionDataViewEvent) (*viewpb.DataVersion, error)
@@ -240,11 +241,12 @@ type versionRefCounter struct {
 }
 
 type collectionState struct {
-	mu       sync.Mutex
-	changed  *syncutil.VersionedNotifier
-	id       int64
-	latest   *versionEntry
-	versions map[qviews.DataVersion]*versionEntry
+	mu              sync.Mutex
+	changed         *syncutil.VersionedNotifier
+	id              int64
+	latest          *versionEntry
+	versions        map[qviews.DataVersion]*versionEntry
+	adoptionPending bool
 	// Retain only the latest native projection, not one for every historical version.
 	publishedEntry *versionEntry
 	native         *api.CollectionDataView
@@ -723,6 +725,9 @@ func (m *dataViewManager) recompute(ctx context.Context, collectionID int64, pro
 		return nil, nil, nil
 	}
 	defer unlock()
+	if state.adoptionPending {
+		return nil, nil, merr.WrapErrServiceNotReadyMsg("collection %d split adoption outcome is pending reconciliation", collectionID)
+	}
 
 	defer state.changed.NotifyAll()
 	base := latestView(state)
@@ -1120,6 +1125,10 @@ func (m *dataViewManager) PrepareFlush(ctx context.Context, event FlushDataViewE
 		var once sync.Once
 		noop := func() { once.Do(func() {}) }
 		return nil, noop, noop, nil
+	}
+	if state.adoptionPending {
+		unlock()
+		return nil, nil, nil, merr.WrapErrServiceNotReadyMsg("collection %d split adoption outcome is pending reconciliation", event.CollectionID)
 	}
 
 	base := latestView(state)

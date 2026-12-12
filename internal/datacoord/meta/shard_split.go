@@ -309,8 +309,70 @@ func (m *Meta) ShardSplitFenceReady(ctx context.Context, t *datapb.ShardSplitTas
 	return fence.GetSplitTaskId() == t.GetTaskId() && fence.GetFenceTimeTick() == tick && base.GetTransformMaterializedTimeTick() >= tick, nil
 }
 
+func (m *Meta) reconcilePendingShardSplitAdoption(ctx context.Context, t *datapb.ShardSplitTaskInfo, tx *dataview.ShardSplitAdoptionTx) (bool, error) {
+	if !tx.Pending {
+		return false, nil
+	}
+	persisted, err := m.Catalog.ActiveShardSplit(ctx, t.GetCollectionId())
+	if err != nil {
+		return false, err
+	}
+	if persisted == nil || persisted.GetTaskId() != t.GetTaskId() || persisted.GetState() < datapb.ShardSplitTaskState_ShardSplitActivating {
+		tx.ClearPending()
+		return false, nil
+	}
+	chunks, err := m.Catalog.ReadAdoption(ctx, persisted)
+	if err != nil {
+		return false, err
+	}
+	targetBySegment := make(map[int64]string)
+	var ids []int64
+	for _, chunk := range chunks {
+		for target, list := range chunk.GetAdoptedSegmentIds() {
+			for _, id := range list.GetValues() {
+				targetBySegment[id] = target
+				ids = append(ids, id)
+			}
+		}
+	}
+	slices.Sort(ids)
+	locks := newSegmentLockSet(m.GetSegmentLocks())
+	defer locks.release()
+	lockSelection(locks, func() []int64 { return ids })
+	var updates []*SegmentInfo
+	for _, id := range ids {
+		s := m.Segments.GetSegment(id)
+		if s == nil {
+			continue
+		}
+		target := targetBySegment[id]
+		if s.GetInsertChannel() == target && s.GetSplitTargetVchannel() == "" {
+			continue
+		}
+		updated := s.Clone()
+		updated.InsertChannel = target
+		updated.SplitTargetVchannel = ""
+		updates = append(updates, updated)
+	}
+	err = tx.ReconcileView(ctx, persisted.GetTargetDataviewVersion(), func() {
+		m.activeShardSplits.Store(persisted.GetCollectionId(), proto.CloneOf(persisted))
+		if len(updates) > 0 {
+			m.Segments.PublishSegments(updates)
+		}
+	})
+	return err == nil, err
+}
+
 func (m *Meta) AdoptShardSplit(ctx context.Context, t *datapb.ShardSplitTaskInfo) error {
 	defer m.LockShardSplit(t.GetCollectionId())()
+	tx, err := m.DataViewManager.PrepareShardSplitAdoption(t.GetCollectionId())
+	if err != nil {
+		return err
+	}
+	defer tx.Abort()
+	if reconciled, err := m.reconcilePendingShardSplitAdoption(ctx, t, tx); err != nil || reconciled {
+		return err
+	}
 	ready, err := m.ShardSplitFenceReady(ctx, t)
 	if err != nil {
 		return err
@@ -318,11 +380,7 @@ func (m *Meta) AdoptShardSplit(ctx context.Context, t *datapb.ShardSplitTaskInfo
 	if t.GetState() != datapb.ShardSplitTaskState_ShardSplitFencing || !ready {
 		return merr.WrapErrServiceNotReadyMsg("source checkpoint has not covered split %d", t.GetTaskId())
 	}
-	base, next, commit, abort, err := m.DataViewManager.PrepareShardSplit(t.GetCollectionId())
-	if err != nil {
-		return err
-	}
-	defer abort()
+	base, next := tx.Base, tx.Next
 	locks := newSegmentLockSet(m.GetSegmentLocks())
 	defer locks.release()
 	var segments map[int64]*SegmentInfo
@@ -363,11 +421,15 @@ func (m *Meta) AdoptShardSplit(ctx context.Context, t *datapb.ShardSplitTaskInfo
 	activating.SourceDataviewVersion = base.GetDataVersion()
 	activating.TargetDataviewVersion = next.GetDataVersion()
 	if err := m.Catalog.SaveShardSplitTask(ctx, t, activating, next); err != nil {
+		// The catalog transaction may have committed before its response and
+		// verification read failed. Quarantine concurrent DataView mutations
+		// until a retry reloads etcd and reconciles memory with the true state.
+		tx.MarkPending()
 		return err
 	}
 	m.activeShardSplits.Store(activating.GetCollectionId(), activating)
 	m.Segments.PublishSegments(updates)
-	return commit()
+	return tx.Commit()
 }
 
 // Both limits apply to each immutable page. The encoded manifest locator can

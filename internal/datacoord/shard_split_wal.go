@@ -135,9 +135,48 @@ func (s *Server) observeSplitFence(ctx context.Context, t *datapb.ShardSplitTask
 	return true, s.meta.SaveShardSplitTask(ctx, t, n)
 }
 
+var splitWALAppendCooldownInterval = 5 * time.Second
+
+type splitWALAppendKey struct {
+	taskID int64
+	kind   string
+}
+
+func (s *Server) splitWALAppendCoolingDown(taskID int64, kind string) bool {
+	if splitWALAppendCooldownInterval <= 0 {
+		return false
+	}
+	v, ok := s.splitWALAppendCooldown.Load(splitWALAppendKey{taskID: taskID, kind: kind})
+	if !ok {
+		return false
+	}
+	return time.Since(v.(time.Time)) < splitWALAppendCooldownInterval
+}
+
+func (s *Server) recordSplitWALAppend(taskID int64, kind string) {
+	s.splitWALAppendCooldown.Store(splitWALAppendKey{taskID: taskID, kind: kind}, time.Now())
+}
+
+func (s *Server) clearSplitWALAppend(taskID int64, kind string) {
+	s.splitWALAppendCooldown.Delete(splitWALAppendKey{taskID: taskID, kind: kind})
+}
+
 func (s *Server) appendSplitFence(ctx context.Context, t *datapb.ShardSplitTaskInfo) error {
 	if ok, err := s.observeSplitFence(ctx, t); err != nil || ok {
+		if ok {
+			s.clearSplitWALAppend(t.GetTaskId(), "fence")
+		}
 		return err
+	}
+	if t.GetFenceAttempt() == datapb.ShardSplitFenceAttempt_ShardSplitFenceIssued && s.splitWALAppendCoolingDown(t.GetTaskId(), "fence") {
+		role, repl, err := ddl.GetReplicationRole(ctx)
+		if err == nil && role == replicateutil.RolePrimary {
+			v, topoErr := s.splitTopology(ctx, repl)
+			expired := t.GetReplicateTopologyVersion() != 0 && time.Now().UnixMilli() >= t.GetSecondaryWaitDeadlineUnixMillis()
+			if topoErr == nil && v == t.GetReplicateTopologyVersion() && !expired {
+				return nil
+			}
+		}
 	}
 	// The ordinary Drop retains this collection key through its durable ACK.
 	// The broadcaster also takes the shared cluster key to fence topology changes.
@@ -196,7 +235,11 @@ func (s *Server) appendSplitFence(ctx context.Context, t *datapb.ShardSplitTaskI
 	if err != nil {
 		return err
 	}
-	_, err = s.observeSplitFence(ctx, t)
+	s.recordSplitWALAppend(t.GetTaskId(), "fence")
+	ok, err := s.observeSplitFence(ctx, t)
+	if ok {
+		s.clearSplitWALAppend(t.GetTaskId(), "fence")
+	}
 	return err
 }
 
@@ -205,6 +248,7 @@ func (s *Server) appendSplitFence(ctx context.Context, t *datapb.ShardSplitTaskI
 // flush. A VChannelMeta containing the materialized flush watermark also
 // includes every preceding split state transition from this source WAL.
 func (s *Server) reconcileSplitFence(ctx context.Context, t *datapb.ShardSplitTaskInfo, guard broadcaster.BroadcastAPI) error {
+	s.clearSplitWALAppend(t.GetTaskId(), "fence")
 	switch t.GetFenceAttempt() {
 	case datapb.ShardSplitFenceAttempt_ShardSplitFenceNotIssued:
 		return s.saveSplitState(ctx, t, datapb.ShardSplitTaskState_ShardSplitAborting)
@@ -256,13 +300,20 @@ func (s *Server) retireSplitSource(ctx context.Context, t *datapb.ShardSplitTask
 		return err
 	}
 	if base.GetSplit().GetSplitTaskId() == t.GetTaskId() && base.GetSplit().GetState() == etcdpb.ShardState_ShardRetired {
+		s.clearSplitWALAppend(t.GetTaskId(), "retire")
 		if err := s.splitRetirePublisher(ctx, t); err != nil {
 			return err
 		}
 		return s.saveSplitState(ctx, t, datapb.ShardSplitTaskState_ShardSplitDone)
 	}
+	if s.splitWALAppendCoolingDown(t.GetTaskId(), "retire") {
+		return nil
+	}
 	_, err = streaming.WAL().RawAppend(ctx, message.NewRetireSplitShardMessageBuilderV2().WithVChannel(src).
 		WithHeader(&message.RetireSplitShardMessageHeader{CollectionId: t.GetCollectionId(), SourceVchannel: src, SplitTaskId: t.GetTaskId()}).WithBody(&message.RetireSplitShardMessageBody{}).MustBuildMutable())
+	if err == nil {
+		s.recordSplitWALAppend(t.GetTaskId(), "retire")
+	}
 	return err
 }
 
