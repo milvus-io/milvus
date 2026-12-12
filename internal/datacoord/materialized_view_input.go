@@ -124,8 +124,11 @@ func (s *Server) materializedViewInput(ctx context.Context, source, target int64
 	// A live base includes the deltas applied before the retention rule was
 	// installed. For a fallback parent we also need proof of retention since
 	// retirement. Without it, retry under the barrier until the child is ready.
-	if capture && ((!meta.IsFlush(seg) && !(seg.GetCompacted() && seg.GetRetainedL0OnCompaction())) || meta.SegmentTransformStart(seg) != base.cursor) {
-		return nil, merr.WrapErrServiceNotReadyMsg("waiting for a covered replacement of segment %d", base.id)
+	if capture {
+		covered := meta.IsFlush(seg) || (seg.GetCompacted() && seg.GetRetainedL0OnCompaction())
+		if !covered || meta.SegmentTransformStart(seg) != base.cursor {
+			return nil, merr.WrapErrServiceNotReadyMsg("waiting for a covered replacement of segment %d", base.id)
+		}
 	}
 	desc := materializedViewDescriptor(seg)
 	input := &datapb.MaterializedViewBackfillInput{TargetId: target, Base: desc, Rows: seg.GetNumOfRows()}

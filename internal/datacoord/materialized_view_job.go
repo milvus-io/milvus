@@ -3,10 +3,10 @@ package datacoord
 import (
 	"context"
 	"crypto/sha256"
-	"errors"
 	"strconv"
 	"sync"
 
+	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
@@ -54,7 +54,7 @@ func newMaterializedViewJob(record *datapb.MaterializedViewBackfillJob) (*materi
 		return nil, merr.WrapErrDataIntegrityMsg("incomplete materialized view job %d", target)
 	}
 	switch record.State {
-	case datapb.MaterializedViewBackfillJob_Prepared, datapb.MaterializedViewBackfillJob_Running, datapb.MaterializedViewBackfillJob_Cancelling:
+	case datapb.MaterializedViewBackfillJob_Prepared, datapb.MaterializedViewBackfillJob_Running, datapb.MaterializedViewBackfillJob_Canceling:
 	default:
 		return nil, merr.WrapErrDataIntegrityMsg("unknown materialized view backfill state %d", record.State)
 	}
@@ -220,7 +220,7 @@ func (s *Server) StartMaterializedViewBackfill(ctx context.Context, target int64
 }
 
 func (s *Server) MaterializedViewPending(target int64) bool {
-	// A cancelled job continues to reject loads until the catalog drop.
+	// A canceled job continues to reject loads until the catalog drop.
 	return s.materializedViewJobs.Contain(target) || s.meta.MaterializedViews.Pending(target)
 }
 

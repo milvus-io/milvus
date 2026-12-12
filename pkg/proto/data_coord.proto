@@ -2630,7 +2630,7 @@ message MaterializedViewBackfillJob {
   enum State {
     Prepared = 0;
     Running = 1;
-    Cancelling = 2;
+    Canceling = 2;
     Published = 3;
   }
   int64 target_id = 1;
