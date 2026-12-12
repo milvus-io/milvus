@@ -596,8 +596,18 @@ func TestRunBounded(t *testing.T) {
 		require.ErrorIs(t, RunBounded(ctx, []int{1}, permits, func(context.Context, int) error { t.Fatal("ran after cancellation"); return nil }), context.Canceled)
 		require.Empty(t, permits)
 	}
-	require.ErrorIs(t, RunBounded(context.Background(), []int{1}, permits, func(context.Context, int) error { return context.DeadlineExceeded }), context.DeadlineExceeded)
-	require.Empty(t, permits)
+	serial := make(chan struct{}, 1)
+	var attempted []int
+	err := RunBounded(context.Background(), []int{1, 2, 3}, serial, func(_ context.Context, item int) error {
+		attempted = append(attempted, item)
+		if item == 2 {
+			return context.DeadlineExceeded
+		}
+		return nil
+	})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Equal(t, []int{1, 2}, attempted)
+	require.Empty(t, serial)
 }
 
 func TestS3StoreOptions(t *testing.T) {
