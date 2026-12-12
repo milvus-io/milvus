@@ -13,10 +13,17 @@ export MILVUS_WORK_DIR="$PWD"
 export MILVUS_CMEK_FIXTURE_DIR="$PWD/bin/cmek-fixtures"
 
 go test -race -tags dynamic,test -gcflags="all=-N -l" -count=1 -v \
-  ./tests/integration/cmek -run '^TestKeyPropagation' -timeout 90m
+  ./tests/integration/cmek/... -run '^TestKeyPropagation' -timeout 90m
 ```
 
-Use an entry point from the tables below to narrow `-run`, for example `'^TestKeyPropagationImport$'`. The build tags and compiler flags also apply to focused runs. `make integration-test-cmek` builds the fixtures and runs the entire CMEK package through the integration-test runner.
+Use a package path and an entry point from the tables below for a focused run. For example:
+
+```bash
+go test -race -tags dynamic,test -gcflags="all=-N -l" -count=1 -v \
+  ./tests/integration/cmek/propagation_import -run '^TestKeyPropagationImport$' -timeout 90m
+```
+
+`make integration-test-cmek` builds the fixtures and runs `./cmek/...` from `tests/integration`. The root package runs the raw-data, scalar-index, vector-index and flush suites. CI can shard the import, compaction and index propagation packages independently. All four packages default `AWS_EC2_METADATA_DISABLED` to `true` for their MiniCluster processes and preserve an explicitly set value.
 
 ## IT entry points
 
@@ -36,7 +43,7 @@ Segment Storage Version, index engine version and index artifact format are sepa
 
 Key propagation tests cover two behaviors: each business path receives the key/context needed for its actual reads and writes, and an encrypted target cannot write when its writer key is unavailable.
 
-Each case uses an isolated database/EZ. Background-task scenarios replace the DataNode after preparing their inputs, so encrypted requests must register their keys in a fresh process. Fixture observations check both Go key receipt and C++ context registration there. Task IDs and segment/build metadata identify the resulting objects; object inspection and release/load query or search results verify those same outputs. Import replaces the DataNode between independently dispatched stages as well.
+Each case uses an isolated database/EZ. Background-task scenarios replace the DataNode after preparing their inputs. Fixture observations record Go key receipt and C++ cipher operations on the worker. Task IDs and segment/build metadata identify the resulting objects; object inspection and release/load query or search results verify those same outputs. Import attempts replacement between independently dispatched stages. If the next stage has already started, it keeps the worker and reports the missed cold-node window instead of failing. A dispatch racing shutdown may complete on the old worker or retry on the replacement. Encrypted backup reads check C++ `read_keyset` during V2 PreImport, V2 Import and V3 reshard. Encrypted target writes check Go key receipt and native `write_keyset`, plus native `read_keyset` for encrypted reshard fragments during V3 Import. Positive task NodeIDs select the workers for these checks. When cleanup has cleared every NodeID, the test checks the operation on an eligible process and reports cold coverage as unconfirmed. This fallback does not prove fresh key delivery for that stage. Missing-key scenarios retain strict no-dispatch, no-output and cold-worker recovery checks.
 
 Failure scenarios inject an empty key at the Go plugin lookup selected by role, EZ, collection and adapter. They compare the storage object set and content hashes while blocked, including unpublished objects. Background requests must be rejected before DataNode dispatch; ordinary flush rejects the key in its StreamingNode writer. Recovery follows each path's existing task policy, as shown below.
 
@@ -56,14 +63,17 @@ The entry-point tables generate **49 cases**, including successful paths and fau
 
 Import protocol version is independent of Segment Storage Version: both protocols use **Storage V2 backup objects and target segments** here. Import V3 additionally checks every Parquet fragment against the exact completed reshard manifest. Its backup PreImport is size-only; reshard establishes the source row count.
 
+`TestKeyPropagationImportEarlyDispatch` adds two timing regressions (V2/V3) outside the 49-case business matrix. They deliberately let the next stage complete and clear its NodeID before deciding whether to replace the worker, then retain the stage-specific cipher, encrypted-object and query checks on the warmed process.
+
 ### Code map
 
 | File | Responsibility |
 | --- | --- |
-| [`key_propagation_test.go`](key_propagation_test.go) | All seven entry points and case matrices; fault controls, registration observations, cold-node replacement, storage snapshots and helpers shared across business groups. |
-| [`key_propagation_write_test.go`](key_propagation_write_test.go) | Flush and Import flows, including source/target EZ setup, stage metadata and reshard-fragment checks. |
-| [`key_propagation_index_test.go`](key_propagation_index_test.go) | Ordinary index builds and independent JSON Stats. Independent Text Stats is exercised after schema backfill. |
-| [`key_propagation_compaction_test.go`](key_propagation_compaction_test.go) | Sort/Mix, schema append/rewrite and Analyze-to-clustering flows; their task-specific output checks. |
+| [`key_propagation_flush_test.go`](key_propagation_flush_test.go) | Ordinary flush and writer-key recovery. |
+| [`propagation_import`](propagation_import/key_propagation_import_test.go) | Import and early-dispatch cases, source/target EZ setup, stage metadata and reshard-fragment checks. |
+| [`propagation_compaction`](propagation_compaction/key_propagation_compaction_test.go) | Sort/Mix, schema append/rewrite, independent Text Stats and Analyze-to-clustering flows. |
+| [`propagation_index`](propagation_index/key_propagation_index_test.go) | Ordinary index builds and independent JSON Stats. |
+| [`propagation_harness.go`](propagation_harness.go) | Fault controls, registration observations, cold-node replacement, storage snapshots and shared task checks. |
 
 The fixture protocol and physical-format inspectors are shared with the other CMEK suites, as described below. External KMS availability, key revocation and WAL message encryption are outside this suite. Analyze intermediates and JSON shredding BSON values remain outside the supported CMEK object formats; Vortex and TEXT/LOB encryption are also outside current coverage.
 
@@ -71,15 +81,52 @@ The fixture protocol and physical-format inspectors are shared with the other CM
 
 | File | Responsibility |
 | --- | --- |
-| `raw_data_suite_test.go` | Shared V2/V3 MiniCluster setup, flushed-segment metadata, loaded fields and absence of physical vector indexes. |
-| `raw_data_campaign_test.go` | Shared scalar/vector/StructArray schemas, deterministic data, collection preparation, server-assigned field IDs, flush and exact query/search assertions. Its vector-data helper is also used by the vector-index suite. |
-| `scalar_index_fixture_test.go` | Shared scalar-index cluster lifecycle and `runCell` flow: create, insert, flush, build/locate/inspect index objects, release/reload and query. It also currently owns package-wide `TestMain`, temporary cipher configuration and fixture plugin-path resolution used by all CMEK suites. |
+| `raw_data_suite.go`, `raw_data_suite_test.go` | Shared V2/V3 MiniCluster setup, flushed-segment metadata, loaded fields and absence of physical vector indexes. |
+| `raw_data_collection.go`, `raw_data_campaign_test.go` | Shared scalar/vector/StructArray schemas, deterministic data, collection preparation, server-assigned field IDs, flush and exact query/search assertions. Its vector-data helper is also used by the vector-index suite. |
+| `scalar_index_fixture_test.go` | Shared scalar-index cluster lifecycle and `runCell` flow: create, insert, flush, build/locate/inspect index objects, release/reload and query. |
 | `scalar_index_oracle_test.go` | Scalar-index test inputs, index parameters, query predicates and expected IDs/counts for each family. `assertOracle` compares Milvus query results with those expectations. |
+| `fixture_main.go` | Resolves the checkout and fixture paths and prepares a temporary cipher configuration for each test package. |
+| `consumer_fixture.go` | Consumer collection schema, data, flush, query and HNSW checks used by propagation cases and the V3 consumer suite. |
 | `fixture_keys_test.go` | Independently authenticate fixture EDEKs and derive object DEKs for the real Parquet object's three key modes. |
 
 Raw-data format campaigns disable compaction before starting the cluster; propagation scenarios enable the required task explicitly. On master, ordinary flush persists WAL SegmentView data through PackWriter and chooses BulkPackWriterV2 or BulkPackWriterV3 using the Segment Storage Version. Each campaign inspects every object reported by its completed flush, releases/reloads the collection, and verifies the loaded Segment identities. The old QueryNode growing-source writer and its dedicated batch/recovery tests are excluded from this PR.
 
 The V3 scalar scenario uses one nonempty Parquet object for the format's key baseline. An independent Arrow Go reader fully reads its known payload with the correct fixture-derived key, rejects missing decryption configuration and rejects a legal-length wrong key. All three modes use the same bytes and a fresh reader.
+
+QueryView checks use the shared IT-only `MiniClusterSuite.GetQueryViewDistribution`
+helper. It reads the collection's persisted Coordinator Views from etcd in one
+linearizable prefix read, retains all states for release checks, and selects the
+highest Up version per shard/replica for confirmed placements. Preparing is only
+intent; `ready_segment_ids` are not persisted. These records expose minimum
+Manifest requirements, not a direct sample of a worker's native read revision.
+
+Physical segment IDs and HNSW build identities are checked through existing QN
+segment metrics. Serving checks independently compare the persisted Up QueryView
+with the StreamingNode's actual QueryPlan, and require its Growing Statistics to
+be zero before claiming a sealed-only cold read. Release waits for QN collection
+cache ownership and every persisted collection QueryView to disappear before
+reloading. The inspected DataCoord Manifest identities must remain exact across
+the cold load and queries, and the Up View must require those revisions. Together
+these checks establish cold source identity without adding production distribution
+reporting or Manifest reads to resource preparation.
+
+For V2 JSON Stats, each new binding fetches fresh loading metadata. The test
+checks cold QV Up confirmation, exact inspected Stats BuildID/version/files
+remaining unchanged across reload, physical segment presence, and the original
+JSON queries with shredding enabled and synchronous warmup.
+
+StorageV3 index publication advances the segment manifest and retires the
+Finished catalog row. Index propagation checks join DataCoord's actual task
+statistics (including the cold worker and BuildID) with `GetIndexInfos` artifact
+identities. The V3 consumer verifies the old manifest bytes and exact raw-data
+objects remain unchanged, the same segment lineage advances, and the cold read
+uses the new manifest containing the HNSW build.
+
+Collection cipher contexts are shared by `(EZ, collection)` across native
+collection shells, including StreamingNode growing/recovery resources and
+versioned read bindings. Releasing an older binding must not remove the context
+while another shell still needs it. The first shell acquires the required key;
+the last shell releases the context.
 
 ## Object discovery and encryption checks
 
@@ -111,7 +158,7 @@ Tool and fixture checks verify the reliability of the IT's supporting code; they
 
 Deterministic binary-key regressions live in the existing unit tests: `internal/core/unittest/CipherPluginContextTest.cpp` checks `GetEncParams` for imported writer contexts, and `internal/storagev2/packed/packed_writer_ffi_test.go` verifies Parquet readback with Arrow Go. Both use 32-byte keys whose first NUL is at byte 0, 16, 24, or 31, including the two truncation lengths that remain valid AES keys.
 
-The Go DataNode fixture starts with an empty EZ-key cache and only uses keys received through registration. Other roles obtain their own deterministic fixture keys. The C++ fixture requires a registered context for both encryption and decryption and rejects access after unref. Import source readers may use a registered source EZ with collection ID 0; writers require their actual target collection ID.
+The Go DataNode fixture starts with an empty EZ-key cache and only uses keys received through registration. Other roles obtain their own deterministic fixture keys. The packed Parquet readers and writers used in compaction pass the keyset directly to the C++ fixture, which records `read_keyset` and `write_keyset`. Analyze and index builds, including Text and JSON Stats, register a native context. Sort and Mix exercise both packed I/O and inline Text Stats. The schema append case checks Text Stats on a separate worker. For operations using a registered context, the fixture also accepts an EZ registered with collection ID 0 for reads. Writes require the target collection ID.
 
 `MILVUS_CMEK_FIXTURE_CONTROL` points to a test-owned directory containing optional `fault.json` and per-process observation files. Faults affect only the selected unsafe-key lookup; source decryption and other adapters remain available. Observation files contain role, process/node identity, EZ, collection and operation, never key bytes. The control and observations live entirely in the fixture plugins.
 

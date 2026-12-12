@@ -2412,6 +2412,76 @@ func TestBuildIndexTaskStatsJSON(t *testing.T) {
 	assert.Equal(t, 1, len(im.SegmentBuildInfo.List()))
 }
 
+func TestSegmentSummaryRetirementUpdatesTaskStats(t *testing.T) {
+	newSummaryMeta := func(t *testing.T) *IndexMeta {
+		t.Helper()
+		_, dm, err := NewMemoryMetaWithIndex(t)
+		require.NoError(t, err)
+		require.True(t, dm.IndexMeta.UsesSegmentSummaries())
+		return dm.IndexMeta
+	}
+	retire := func(t *testing.T, im *IndexMeta, build *model.SegmentIndex, mut meta.SegmentIndexMutation) {
+		t.Helper()
+		im.KeyLock.Lock(build.BuildID)
+		defer im.KeyLock.Unlock(build.BuildID)
+		before := im.SegmentBuildInfo.GetTaskStats()
+		staged, err := im.stageSegmentIndexMutation(mut)
+		require.NoError(t, err)
+		require.Equal(t, before, im.SegmentBuildInfo.GetTaskStats())
+		_, ok := im.SegmentBuildInfo.Get(build.BuildID)
+		require.True(t, ok)
+		slots, ok := im.SegmentIndexes.Get(build.SegmentID)
+		require.True(t, ok)
+		require.True(t, slots.Contain(build.IndexID))
+
+		observe := staged.Install()
+		observe()
+		_, ok = im.SegmentBuildInfo.Get(build.BuildID)
+		require.False(t, ok)
+		require.False(t, im.SegmentIndexes.Contain(build.SegmentID))
+	}
+
+	t.Run("upsert", func(t *testing.T) {
+		im := newSummaryMeta(t)
+		build := &model.SegmentIndex{CollectionID: 1, SegmentID: 2, IndexID: 3, BuildID: 4, NodeID: 5, IndexState: commonpb.IndexState_InProgress}
+		im.updateSegmentIndex(build)
+		stats := im.SegmentBuildInfo.GetTaskStats()
+		require.Len(t, stats, 1)
+		require.Equal(t, commonpb.IndexState_InProgress.String(), stats[0].IndexState)
+		retire(t, im, build, meta.SegmentIndexMutation{
+			Type: meta.SegmentIndexUpsert, SegmentID: build.SegmentID, BuildID: build.BuildID,
+			FinishedTask: &workerpb.IndexTaskInfo{BuildID: build.BuildID, State: commonpb.IndexState_Finished},
+		})
+		var tasks []metricsinfo.IndexTaskStats
+		require.NoError(t, json.Unmarshal([]byte(im.TaskStatsJSON()), &tasks))
+		require.Len(t, tasks, 1)
+		require.Equal(t, build.BuildID, tasks[0].BuildID)
+		require.Equal(t, build.NodeID, tasks[0].NodeID)
+		require.Equal(t, commonpb.IndexState_Finished.String(), tasks[0].IndexState)
+	})
+	t.Run("backfill", func(t *testing.T) {
+		im := newSummaryMeta(t)
+		build := &model.SegmentIndex{CollectionID: 1, SegmentID: 2, IndexID: 3, BuildID: 4, IndexState: commonpb.IndexState_Finished}
+		require.NoError(t, im.CreateIndex(t.Context(), &model.Index{CollectionID: build.CollectionID, IndexID: build.IndexID}))
+		im.updateSegmentIndex(build)
+		// Newer tasks have already evicted the historical build from the LRU.
+		for i := range taskStatsLRUCapacity {
+			im.SegmentBuildInfo.RecordTaskStats(&model.SegmentIndex{BuildID: build.BuildID + 1 + int64(i), IndexState: commonpb.IndexState_InProgress})
+		}
+		before := im.SegmentBuildInfo.GetTaskStats()
+		require.Len(t, before, taskStatsLRUCapacity)
+		mut := meta.SegmentIndexMutation{Type: meta.SegmentIndexBackfill, SegmentID: build.SegmentID, BuildID: build.BuildID}
+		retire(t, im, build, mut)
+		require.Equal(t, before, im.SegmentBuildInfo.GetTaskStats(), "migration must preserve all recent task statistics")
+
+		im.KeyLock.Lock(build.BuildID)
+		defer im.KeyLock.Unlock(build.BuildID)
+		_, err := im.stageSegmentIndexMutation(mut)
+		require.ErrorIs(t, err, meta.ErrSegmentIndexBackfillSkipped)
+		require.Equal(t, before, im.SegmentBuildInfo.GetTaskStats(), "repeated backfill must also leave the LRU untouched")
+	})
+}
+
 func TestSegmentBuildInfo_AddForRecovery(t *testing.T) {
 	t.Run("lru not full, all states inserted", func(t *testing.T) {
 		info := NewSegmentIndexBuildInfo()
