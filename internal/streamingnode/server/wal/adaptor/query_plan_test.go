@@ -687,15 +687,27 @@ func TestMirroredPlannedQuery(t *testing.T) {
 		return &viewpb.SearchOptimizationInfo{SealedSegmentCount: count}, nil
 	}).Build()
 	defer hints.UnPatch()
-	for _, op := range []string{"search", "hybrid", "retrieve", "sealed", "failed mirror", "incompatible schema", "incompatible collection"} {
+	for _, op := range []string{"search", "hybrid", "retrieve", "sealed", "failed mirror", "writer sealed", "caller canceled", "incompatible schema", "incompatible collection"} {
 		t.Run(op, func(t *testing.T) {
 			leaseFor := func(version int64, renewed *bool) *snview.QueryViewLease {
 				meta := &viewpb.QueryViewMeta{CollectionId: 1, Vchannel: "p_1v0", ReplicaId: 1, Version: &viewpb.QueryViewVersion{QueryVersion: version}}
 				view := &viewpb.QueryViewOfShard{Meta: meta, QueryNode: []*viewpb.QueryViewOfQueryNode{{NodeId: version, Partitions: []*viewpb.QueryViewOfPartition{{PartitionId: 10, SegmentIds: []int64{100}}}}}}
 				return &snview.QueryViewLease{Meta: meta, View: view, Version: qviews.FromProtoQueryViewVersion(meta.Version), Renew: func() { *renewed = true }, Release: func() {}}
 			}
+			caller, cancelCaller := context.WithCancel(t.Context())
+			defer cancelCaller()
+			writer, seal := context.WithCancel(t.Context())
+			defer seal()
 			var renewedA, renewedB bool
 			a, b := leaseFor(1, &renewedA), leaseFor(2, &renewedB)
+			refs := 1
+			b.Release = func() { refs-- }
+			a.Release = func() {
+				refs--
+				if a.Mirror != nil {
+					a.Mirror.Release()
+				}
+			}
 			b.View.QueryNode[0].Partitions[0].SegmentIds = []int64{200, 201}
 			switch op {
 			case "incompatible schema":
@@ -706,18 +718,29 @@ func TestMirroredPlannedQuery(t *testing.T) {
 			patch := mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForPlanning).To(func(_ *snview.SNQueryViewHandler, _ context.Context, _ qviews.ShardID, _ *int32, bypass bool) (*snview.QueryViewLease, error) {
 				require.Equal(t, op == "sealed", bypass)
 				if !bypass {
+					refs++
 					a.Mirror = b
 				}
 				return a, nil
 			}).Build()
 			defer patch.UnPatch()
 			calls := 0
-			visibility := mockey.Mock((*queryresource.QueryRuntime).WaitMVCCVisible).To(func(_ *queryresource.QueryRuntime, _ context.Context, growing, transforming uint64) error {
+			visibility := mockey.Mock((*queryresource.QueryRuntime).WaitMVCCVisible).To(func(_ *queryresource.QueryRuntime, planCtx context.Context, growing, transforming uint64) error {
 				calls++
 				require.EqualValues(t, 42, growing)
 				require.EqualValues(t, 41, transforming)
-				if calls == 2 && op == "failed mirror" {
-					return context.DeadlineExceeded
+				if calls == 2 {
+					switch op {
+					case "failed mirror":
+						return context.DeadlineExceeded
+					case "writer sealed":
+						seal()
+						<-planCtx.Done()
+						return planCtx.Err()
+					case "caller canceled":
+						cancelCaller()
+						return planCtx.Err()
+					}
 				}
 				return nil
 			}).Build()
@@ -751,8 +774,21 @@ func TestMirroredPlannedQuery(t *testing.T) {
 			} else {
 				req.Request = &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: &internalpb.RetrieveRequest{IgnoreGrowing: op == "sealed", SerializedExprPlan: []byte("expr")}}
 			}
-			w := &walAdaptorImpl{roWALAdaptorImpl: &roWALAdaptorImpl{availableCtx: t.Context(), lifetime: typeutil.NewLifetime()}, queryViewHandler: &snview.SNQueryViewHandler{}, viewResourceManager: &vchannel.PChannelRecoveryManager{}}
-			resp, err := w.GetQueryPlan(t.Context(), req)
+			w := &walAdaptorImpl{writerCtx: writer, roWALAdaptorImpl: &roWALAdaptorImpl{availableCtx: t.Context(), lifetime: typeutil.NewLifetime()}, queryViewHandler: &snview.SNQueryViewHandler{}, viewResourceManager: &vchannel.PChannelRecoveryManager{}}
+			resp, err := w.GetQueryPlan(caller, req)
+			require.Zero(t, refs)
+			if op == "writer sealed" || op == "caller canceled" {
+				require.Nil(t, resp)
+				require.False(t, renewedA || renewedB)
+				require.Equal(t, 2, calls)
+				if op == "writer sealed" {
+					require.NoError(t, caller.Err())
+					require.True(t, viewerror.AsViewError(err).IsOnShutdown())
+				} else {
+					require.ErrorIs(t, err, context.Canceled)
+				}
+				return
+			}
 			require.NoError(t, err)
 			require.True(t, renewedA)
 			require.EqualValues(t, 1, resp.Primary.Plan.GetVersion().GetQueryVersion())

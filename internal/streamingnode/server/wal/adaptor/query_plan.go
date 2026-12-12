@@ -195,6 +195,10 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 	response = &viewpb.GetQueryPlanResponse{Primary: primary}
 	if mirror := lease.Mirror; mirror != nil && mirror.Meta.GetSchemaVersion() == schemaVersion && mirror.Meta.GetCollectionId() == lease.Meta.GetCollectionId() {
 		target, err := w.buildPlannedQueryForLease(ctx, req, mirror, viewShardID, mvcc, primary.Plan, &skipSearch)
+		// Only a failure local to the mirror may fall back to the source.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		if err != nil {
 			mlog.Debug(ctx, "could not build mirror query plan", mlog.Err(err))
 		} else {

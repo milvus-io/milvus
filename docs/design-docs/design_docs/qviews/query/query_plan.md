@@ -19,6 +19,12 @@ fixes one MVCC and waits for the runtime's Growing and Transform data visibility
 It resolves the View's loaded partitions and optimizes against its exact read
 runtime. The lease is renewed just before a successful plan return.
 
+A mirrored plan shares the source's planning context and MVCC. If the target
+alone fails, SN can return the source. If the writer is sealed while building
+the target, a live caller receives a retriable `OnShutdown`. Caller cancellation
+or deadline expiry propagates to the caller. These cancellations discard both
+plans and release both references without renewing either lease on return.
+
 The selected QueryView determines read-schema identity and resource lifetime.
 A later write-schema change does not independently revoke fields in a retained
 serving View. Search, Query and requery share this rule; a missing or unavailable

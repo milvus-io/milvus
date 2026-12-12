@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -721,26 +722,28 @@ type shardRetryState struct {
 }
 
 func (r *shardRetryState) prepareStreamRetry(err error) error {
-	if isOverloadErr(err) {
+	overload := isOverloadErr(err)
+	if overload {
 		if r.overloadExtraUsed {
 			return err
 		}
 		r.overloadExtraUsed = true
 		r.pendingOverload = err
-		// Keep the refusing version excluded when a later ViewError starts
-		// another retry round, just as setup-phase overload refusals do.
+	}
+	r.lastErr = err
+	// Keep a refusal excluded across restarts. Missing sessions only block
+	// the replica when the opened stream used its advertised maximum.
+	if r.recordMissingNode(err) && r.lastPlannedMaximum || overload {
 		for candidate := range r.tried {
 			if candidate.ReplicaID == r.lastReplica {
 				r.tried[candidate] = true
 			}
 		}
 	}
-	r.recordFailure(err, r.lastPlannedMaximum)
 	return nil
 }
 
-func (r *shardRetryState) recordFailure(err error, plannedMaximum bool) {
-	r.lastErr = err
+func (r *shardRetryState) recordMissingNode(err error) bool {
 	var failed *workNodeFailure
 	var sessionError *viewerror.NodeSessionUnavailable
 	missingSession := errors.As(err, &sessionError)
@@ -750,11 +753,24 @@ func (r *shardRetryState) recordFailure(err error, plannedMaximum bool) {
 			if missingSession && r.sessionChanged == nil {
 				r.sessionChanged = sessionError.Changed
 			}
-			for candidate := range r.tried {
-				if candidate.ReplicaID == failed.shardID.ReplicaID {
-					r.tried[candidate] = r.tried[candidate] || plannedMaximum
-				}
-			}
+			return true
+		}
+	}
+	return false
+}
+
+// The error returned to the caller and the evidence for excluding a replica
+// are independent. A missing QN can also occur in the sibling's topology.
+func (r *shardRetryState) recordBranchFailure(candidate qviews.Replica, result branchResult) {
+	r.lastErr = result.err
+	r.recordMissingNode(result.err)
+	if result.otherFailure != nil {
+		r.recordMissingNode(result.otherFailure.err)
+	}
+	for branch := &result; branch != nil; branch = branch.otherFailure {
+		plan := branch.plan
+		if plan != nil && qviews.FromProtoQueryViewVersion(plan.Version) == candidate.MaxUpViewVersion && hasDeadWorker(plan.Selections, r.deadNodes) {
+			r.tried[candidate] = true
 		}
 	}
 }
@@ -802,7 +818,8 @@ func (s *shardViewQueryClient) executeShard(
 				continue
 			}
 			retry.previousReplicas[failed.shardID.ReplicaID] = struct{}{}
-			retry.recordFailure(retryErr, true)
+			retry.lastErr = retryErr
+			retry.recordMissingNode(retryErr)
 		}
 	}
 	overloadErr := retry.pendingOverload
@@ -888,7 +905,7 @@ func (s *shardViewQueryClient) executeShard(
 		}
 		// A newer advertised version does not certify removal of a dead QN.
 		// Recheck the actual exact-schema plan before accepting inline results.
-		if hasDeadWorker(plan, retry.deadNodes) {
+		if hasDeadWorker(plan.GetWorkNodes(), retry.deadNodes) {
 			retry.tried[candidate] = retry.tried[candidate] || plannedMaximum
 			continue
 		}
@@ -900,9 +917,6 @@ func (s *shardViewQueryClient) executeShard(
 		result := s.executeDualPlan(ctx, source, response, retry.deadNodes, params)
 		shardID := result.plan.ShardID
 		err = result.err
-		if result.mirrorVersion != nil && qviews.FromProtoQueryViewVersion(result.mirrorVersion) == candidate.MaxUpViewVersion {
-			plannedMaximum = true
-		}
 		retry.lastPlannedMaximum = plannedMaximum
 		if err != nil {
 			if isOverloadErr(err) {
@@ -916,7 +930,7 @@ func (s *shardViewQueryClient) executeShard(
 				return nil, err
 			}
 			if retryableQueryError(err) {
-				retry.recordFailure(err, plannedMaximum)
+				retry.recordBranchFailure(candidate, result)
 				params.resetShard(shardID)
 				continue
 			}
@@ -970,7 +984,7 @@ func (s *shardViewQueryClient) executeReplica(ctx context.Context, targetShardID
 	if err := qviews.RestoreQueryPlanPayloads(response, planReq); err != nil {
 		return branchResult{err: err}, false
 	}
-	if hasDeadWorker(plan, deadNodes) {
+	if hasDeadWorker(plan.GetWorkNodes(), deadNodes) {
 		return branchResult{plan: &ShardPlan{ShardID: targetShardID, Version: plan.Version}}, true
 	}
 	return s.executeDualPlan(ctx, source, response, deadNodes, params), false
@@ -1004,15 +1018,14 @@ func (b *branchResponses[T]) commit(shard qviews.ShardID, add func(qviews.ShardI
 }
 
 type branchResult struct {
-	plan    *ShardPlan
-	attempt *shardBranchAttempt
-	err     error
-	// Both dispatched versions count toward the directory maximum on failure.
-	mirrorVersion *viewpb.QueryViewVersion
+	plan         *ShardPlan
+	attempt      *shardBranchAttempt
+	err          error
+	otherFailure *branchResult // Only set when both plans failed.
 }
 
-func hasDeadWorker(plan *viewpb.QueryPlan, deadNodes map[int64]struct{}) bool {
-	for _, worker := range plan.GetWorkNodes() {
+func hasDeadWorker(workers []*viewpb.QueryPlanWorkNode, deadNodes map[int64]struct{}) bool {
+	for _, worker := range workers {
 		if qn := worker.GetQueryNode(); qn != nil {
 			if _, dead := deadNodes[qn.GetNodeId()]; dead {
 				return true
@@ -1056,13 +1069,15 @@ func (s *shardViewQueryClient) executeBranch(ctx context.Context, source *types.
 	return branchResult{attempt: attempt, err: err, plan: retainShardPlan(response, shardID, workNodes, source)}
 }
 
+type mirrorDeadlineKey struct{}
+
 func (s *shardViewQueryClient) executeDualPlan(ctx context.Context, source *types.PChannelInfoAssigned, response *viewpb.GetQueryPlanResponse, deadNodes map[int64]struct{}, params *shardExecParams) (winner branchResult) {
 	timer := clientFanout.Begin()
 	defer func() { timer.End(winner.err) }()
 	executionCtx := contextutil.WithQueryWALReplica(ctx, source)
 	mirror := response.GetMirror()
 	target := mirror.GetTarget()
-	if mirror.GetMode() != viewpb.MirrorExecution_RACE_FIRST_WIN || target.GetPlan() == nil || params.newAttempt == nil || hasDeadWorker(target.Plan, deadNodes) || (params.tryClaimExtra != nil && !params.tryClaimExtra()) {
+	if mirror.GetMode() != viewpb.MirrorExecution_RACE_FIRST_WIN || target.GetPlan() == nil || params.newAttempt == nil || hasDeadWorker(target.Plan.GetWorkNodes(), deadNodes) || (params.tryClaimExtra != nil && !params.tryClaimExtra()) {
 		attempt := &shardBranchAttempt{beforeDispatch: params.beforeDispatch, dispatchNode: params.dispatchNode}
 		if attempt.dispatchNode == nil && params.newAttempt != nil {
 			attempt = params.newAttempt()
@@ -1073,6 +1088,13 @@ func (s *shardViewQueryClient) executeDualPlan(ctx context.Context, source *type
 	aCtx, cancelA := context.WithCancel(executionCtx)
 	defer cancelA()
 	bCtx, cancelB := context.WithCancel(context.WithoutCancel(executionCtx))
+	// A filter RPC can still be in flight when the source wins. Subsequent
+	// fanouts then run as background work without the old admission budget.
+	var foreground atomic.Pointer[time.Time]
+	if deadline, ok := ctx.Deadline(); ok {
+		foreground.Store(&deadline)
+		bCtx = context.WithValue(bCtx, mirrorDeadlineKey{}, &foreground)
+	}
 	// Buffered results let a canceled loser exit independently after the winner returns.
 	type completion struct {
 		result branchResult
@@ -1107,6 +1129,7 @@ func (s *shardViewQueryClient) executeDualPlan(ctx context.Context, source *type
 				continue
 			}
 			if !completed.mirror && remaining == 2 && timeout > 0 {
+				foreground.Store(nil)
 				deadline := time.AfterFunc(timeout, cancelB)
 				go func() {
 					<-done
@@ -1121,10 +1144,10 @@ func (s *shardViewQueryClient) executeDualPlan(ctx context.Context, source *type
 	}
 	cancelB()
 	if isOverloadErr(primary.err) && !isOverloadErr(mirrorRes.err) && retryableQueryError(mirrorRes.err) {
-		mirrorRes.mirrorVersion = target.Plan.Version
+		mirrorRes.otherFailure = &primary
 		return mirrorRes
 	}
-	primary.mirrorVersion = target.Plan.Version
+	primary.otherFailure = &mirrorRes
 	return primary
 }
 
@@ -1170,6 +1193,11 @@ func (s *shardViewQueryClient) fanOutToWorkNodes(
 	shardID qviews.ShardID,
 	dispatchNode func(ctx context.Context, node qviews.WorkNode, plan *viewpb.QueryPlan, shardID qviews.ShardID) error,
 ) error {
+	if foreground, ok := ctx.Value(mirrorDeadlineKey{}).(*atomic.Pointer[time.Time]); ok {
+		if deadline := foreground.Load(); deadline != nil {
+			ctx = contextutil.WithQueryQueueDeadline(ctx, *deadline)
+		}
+	}
 	g, gCtx := errgroup.WithContext(ctx)
 	for _, node := range workNodes {
 		node := node

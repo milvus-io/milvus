@@ -23,9 +23,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 
-	"github.com/milvus-io/milvus/internal/util/streamingutil/service/balancer/picker"
 	"github.com/milvus-io/milvus/internal/views/qviews"
-	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -82,13 +80,11 @@ func (s *observedViewQueryService) QueryOnView(ctx context.Context, node qviews.
 }
 
 type adaptiveReplicaResult struct {
-	mirrorVersion *viewpb.QueryViewVersion
-	candidate     qviews.Replica
-	attempt       *adaptiveShardAttempt
-	plan          *ShardPlan
-	latency       time.Duration
-	blocked       bool
-	err           error
+	branchResult
+	candidate qviews.Replica
+	attempt   *adaptiveShardAttempt
+	latency   time.Duration
+	blocked   bool
 }
 
 func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key replicaPolicyKey, collectionID int64, cfg ReplicaSelectionConfig, retryRound bool, newAttempt func(*replicaObservation) *adaptiveShardAttempt) (*ShardPlan, error) {
@@ -118,11 +114,10 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 	}
 	tried := make(map[qviews.Replica]bool)
 	deadNodes := make(map[int64]struct{})
-	var sessionChanged <-chan struct{}
-	var lastErr error
+	retry := shardRetryState{tried: tried, deadNodes: deadNodes}
 	var overloadErr error
-	// Mirror execution, cross-replica hedging and overload failover share one
-	// extra attempt. A slow planner can lose the slot to the hedge timer.
+	// Mirror and hedge compete for one concurrent slot. Only a sent hedge
+	// also consumes the sequential overload failover.
 	var extraUsed atomic.Bool
 	tryClaimExtra := func() bool { return extraUsed.CompareAndSwap(false, true) }
 	retryOverload := false
@@ -131,25 +126,25 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 			return nil, err
 		}
 		if !retryOverload && s.maxRetries > 0 && attempts >= s.maxRetries && !route.hasUntried(tried) {
-			return nil, lastErr
+			return nil, retry.lastErr
 		}
 		var primary qviews.Replica
 		var sessionsUpdated bool
 		var err error
 		if retryOverload {
 			var found bool
-			primary, found = route.alternative(0, tried, choose)
+			primary, found = route.alternative(retry.lastReplica, tried, choose)
 			if !found {
 				return nil, overloadErr
 			}
 			retryOverload = false
 		} else {
-			primary, sessionsUpdated, err = route.nextReplicaWithSelector(ctx, tried, sessionChanged, checkLoad, choose)
+			primary, sessionsUpdated, err = route.nextReplicaWithSelector(ctx, tried, retry.sessionChanged, checkLoad, choose)
 		}
 		if sessionsUpdated {
 			clear(tried)
 			clear(deadNodes)
-			sessionChanged = nil
+			retry.sessionChanged = nil
 			continue
 		}
 		if err != nil {
@@ -178,7 +173,7 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 				var failure *workNodeFailure
 				qnFailure := errors.As(err, &failure) && failure.node.NodeType() == qviews.NodeTypeQueryNode
 				observation.finish(ctx, err, qnFailure, err == nil && !blocked)
-				results <- adaptiveReplicaResult{candidate: candidate, attempt: attempt, plan: branch.plan, mirrorVersion: branch.mirrorVersion, latency: time.Since(attemptStarted), blocked: blocked, err: err}
+				results <- adaptiveReplicaResult{candidate: candidate, attempt: attempt, branchResult: branch, latency: time.Since(attemptStarted), blocked: blocked}
 			}()
 			return observation
 		}
@@ -225,17 +220,15 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 					launch(candidate, retryRound)
 					pending++
 					hedgeSent = true
+					retry.overloadExtraUsed = true
 					metrics.ProxyReplicaHedgeCount.WithLabelValues(paramtable.GetStringNodeID(), "sent").Inc()
 				} else {
 					metrics.ProxyReplicaHedgeCount.WithLabelValues(paramtable.GetStringNodeID(), "skipped_no_replica").Inc()
 				}
 			case result := <-results:
 				pending--
-				plannedMaximum := result.plan == nil || qviews.FromProtoQueryViewVersion(result.plan.Version) == result.candidate.MaxUpViewVersion
-				if result.mirrorVersion != nil && qviews.FromProtoQueryViewVersion(result.mirrorVersion) == result.candidate.MaxUpViewVersion {
-					plannedMaximum = true
-				}
 				if result.blocked {
+					plannedMaximum := qviews.FromProtoQueryViewVersion(result.plan.Version) == result.candidate.MaxUpViewVersion
 					tried[result.candidate] = tried[result.candidate] || plannedMaximum
 					continue
 				}
@@ -253,10 +246,11 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 					recordCompleted(result.latency, true, hedgeWon)
 					return result.plan, nil
 				}
-				lastErr = result.err
+				retry.lastErr = result.err
 				if isOverloadErr(result.err) {
 					tried[result.candidate] = true
 					overloadErr = result.err
+					retry.lastReplica = result.candidate.ReplicaID
 					roundRefused = true
 					continue
 				}
@@ -274,18 +268,7 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 					}
 					continue
 				}
-				var failure *workNodeFailure
-				var missing *viewerror.NodeSessionUnavailable
-				missingSession := errors.As(result.err, &missing)
-				if errors.As(result.err, &failure) && (missingSession || picker.IsErrSubConnNoExist(failure.err)) {
-					if node, ok := failure.node.(qviews.QueryNode); ok {
-						deadNodes[node.ID] = struct{}{}
-						tried[result.candidate] = tried[result.candidate] || plannedMaximum
-						if missingSession && sessionChanged == nil {
-							sessionChanged = missing.Changed
-						}
-					}
-				}
+				retry.recordBranchFailure(result.candidate, result.branchResult)
 			}
 		}
 		stopTimer()
@@ -295,7 +278,9 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 			return nil, terminalErr
 		}
 		if roundRefused {
-			if tryClaimExtra() {
+			if !retry.overloadExtraUsed {
+				retry.overloadExtraUsed = true
+				extraUsed.Store(true)
 				retryOverload = true
 				continue
 			}
