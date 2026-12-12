@@ -11,6 +11,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	parser "github.com/milvus-io/milvus/internal/parser/planparserv2/generated"
+	"github.com/milvus-io/milvus/internal/parser/planparserv2/rewriter"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/timestamptz"
@@ -23,6 +24,9 @@ type ParserVisitorArgs struct {
 	// hybrid sub-request and every scorer filter share one preflight budget and
 	// one validation cache. Nil means single-expression scope.
 	MembershipBudget *MembershipPreflightBudget
+	// DisallowApproximateMembership rejects approximate membership filters
+	// (such as MBF1 bloom blobs) before constant folding can erase them.
+	DisallowApproximateMembership bool
 }
 
 // int64OverflowError is a special error type used to handle the case where
@@ -2127,7 +2131,8 @@ func (v *ParserVisitor) foldOr2(left, right interface{}) interface{} {
 		if boolLiteral.GetBoolVal() {
 			// Keep the discarded operand until its template and element scope
 			// have been validated. The rewriter can then fold the constant.
-			if otherExpr.expr.GetIsTemplate() || v.currentStructArrayField != "" {
+			if otherExpr.expr.GetIsTemplate() || v.currentStructArrayField != "" ||
+				hasDeleteUnsafeMembershipFilterExpr(otherExpr.expr) {
 				return newLogicalBinaryExpr(getExpr(left), getExpr(right), planpb.BinaryExpr_LogicalOr)
 			}
 			// true or expr → always true
@@ -2213,9 +2218,11 @@ func (v *ParserVisitor) foldAnd2(left, right interface{}) interface{} {
 			otherExpr = getExpr(left)
 		}
 		if !boolLiteral.GetBoolVal() {
-			// Keep the discarded operand until its template and element scope
-			// have been validated. The rewriter can then fold the constant.
-			if otherExpr.expr.GetIsTemplate() || v.currentStructArrayField != "" {
+			// Keep the discarded operand until its template, element scope,
+			// partition key, and delete-safety guards have been validated.
+			if otherExpr.expr.GetIsTemplate() || v.currentStructArrayField != "" ||
+				rewriter.ExprContainsPartitionKey(otherExpr.expr) ||
+				hasDeleteUnsafeMembershipFilterExpr(otherExpr.expr) {
 				return newLogicalBinaryExpr(getExpr(left), getExpr(right), planpb.BinaryExpr_LogicalAnd)
 			}
 			// false and expr → always false

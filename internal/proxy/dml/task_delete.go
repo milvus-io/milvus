@@ -374,7 +374,10 @@ func (dr *DeleteRunner) Init(ctx context.Context) error {
 	}
 
 	colTimezone := dql.GetColTimezone(colInfo)
-	visitorArgs := &planparserv2.ParserVisitorArgs{Timezone: colTimezone}
+	visitorArgs := &planparserv2.ParserVisitorArgs{
+		Timezone:                      colTimezone,
+		DisallowApproximateMembership: true,
+	}
 
 	parseDeletePlan := func(expr string) (*planpb.PlanNode, error) {
 		start := time.Now()

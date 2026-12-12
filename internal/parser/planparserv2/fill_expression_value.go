@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/parser/planparserv2/rewriter"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -87,6 +88,16 @@ func fillExpressionValueWithBudgetAndSchema(
 	budget *MembershipPreflightBudget,
 	schema *typeutil.SchemaHelper,
 ) error {
+	return fillExpressionValueWithOptions(expr, templateValues, budget, schema, false)
+}
+
+func fillExpressionValueWithOptions(
+	expr *planpb.Expr,
+	templateValues map[string]*planpb.GenericValue,
+	budget *MembershipPreflightBudget,
+	schema *typeutil.SchemaHelper,
+	disallowApproximateMembership bool,
+) error {
 	if budget == nil {
 		budget = NewMembershipPreflightBudget()
 	}
@@ -95,12 +106,14 @@ func fillExpressionValueWithBudgetAndSchema(
 		return err
 	}
 	ctx.schema = schema
+	ctx.disallowApproximateMembership = disallowApproximateMembership
 	return fillExpressionValue(expr, templateValues, ctx)
 }
 
 type fillExpressionContext struct {
-	validatedRoaringBlobs map[string]validatedRoaringBitmapBlob
-	schema                *typeutil.SchemaHelper
+	validatedRoaringBlobs         map[string]validatedRoaringBitmapBlob
+	schema                        *typeutil.SchemaHelper
+	disallowApproximateMembership bool
 }
 
 type roaringTemplateBlob struct {
@@ -298,7 +311,10 @@ func fillExpressionValue(
 			}
 		case planpb.BinaryExpr_LogicalAnd:
 			if hasBoolValue(e.BinaryExpr.GetLeft(), false) || hasBoolValue(e.BinaryExpr.GetRight(), false) {
-				*expr = *alwaysFalseExpr()
+				if !rewriter.ExprContainsPartitionKey(e.BinaryExpr.GetLeft()) &&
+					!rewriter.ExprContainsPartitionKey(e.BinaryExpr.GetRight()) {
+					*expr = *alwaysFalseExpr()
+				}
 			}
 		}
 		return nil
@@ -336,7 +352,14 @@ func fillExpressionValue(
 		// BloomFilterExpr for the bloom kind, RoaringFilterExpr for roaring,
 		// selected by blob magic (with an optional explicit type consistency pin).
 		if isMembershipFunctionName(e.CallExpr.GetFunctionName()) {
-			return fillMembershipMatchExpressionValue(expr, e.CallExpr, templateValues, ctx)
+			if err := fillMembershipMatchExpressionValue(expr, e.CallExpr, templateValues, ctx); err != nil {
+				return err
+			}
+			if ctx != nil && ctx.disallowApproximateMembership && hasDeleteUnsafeMembershipFilterExpr(expr) {
+				return merr.WrapErrParameterInvalidMsg(
+					"membership_match with an approximate bloom filter blob cannot be used in delete expressions")
+			}
+			return nil
 		}
 		return merr.WrapErrQueryPlanMsg("this expression no need to fill placeholder with expr type: %T", e)
 	default:

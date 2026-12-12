@@ -641,6 +641,39 @@ func (s *DeleteRunnerSuite) TestInitFailure() {
 		s.ErrorContains(err, "cannot be used in delete expressions")
 	})
 
+	s.Run("delete with bloom_match under contradiction still rejected", func() {
+		builder, err := sbbf.NewBuilder(3, 0.001)
+		s.Require().NoError(err)
+		builder.AddInt64(1)
+		builder.AddInt64(2)
+		builder.AddInt64(3)
+		blob := builder.Marshal()
+
+		for _, exprStr := range []string{
+			"(pk > 10 && pk < 5) && membership_match(pk, {bf}, type=bloom)",
+			"(1 == 2) && membership_match(pk, {bf}, type=bloom)",
+		} {
+			dr := DeleteRunner{
+				req: &milvuspb.DeleteRequest{
+					CollectionName: s.collectionName,
+					Expr:           exprStr,
+					ExprTemplateValues: map[string]*schemapb.TemplateValue{
+						"bf": {Val: &schemapb.TemplateValue_BytesVal{BytesVal: blob}},
+					},
+				},
+			}
+			s.mockCache.EXPECT().GetDatabaseInfo(mock.Anything, mock.Anything).Return(&databaseInfo{DBID: 0}, nil).Once()
+			s.mockCache.EXPECT().GetCollectionID(mock.Anything, mock.Anything, mock.Anything).Return(s.collectionID, nil).Once()
+			s.mockCache.EXPECT().GetCollectionInfo(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(&collectionInfo{Schema: s.schema}, nil).Once()
+
+			dr.metaCache = s.mockCache
+			err = dr.Init(context.Background())
+			s.Error(err, exprStr)
+			s.ErrorContains(err, "approximate bloom filter blob", exprStr)
+			s.ErrorContains(err, "cannot be used in delete expressions", exprStr)
+		}
+	})
+
 	s.Run("partition key mode but delete with partition name", func() {
 		dr := DeleteRunner{req: &milvuspb.DeleteRequest{
 			CollectionName: s.collectionName,
