@@ -16,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
+	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frontend"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -289,9 +290,16 @@ func TestStandaloneSearchByPK(t *testing.T) {
 			require.Zero(t, reads)
 			require.Zero(t, scans)
 			cfg.MustUsePartitionKey = false
-			r, err := c.Search(t.Context(), &SearchRequest{Req: req, Options: RequestOptions{CollectReadUsage: true}})
+			passes := 0
+			opts := RequestOptions{CollectReadUsage: true, OnSearchPass: func(result *milvuspb.SearchResults, _ int64, _ segcore.StorageCost, gt bool) {
+				passes++
+				require.False(t, gt)
+				require.EqualValues(t, 1, result.GetResults().GetNumQueries())
+			}}
+			r, err := c.Search(t.Context(), &SearchRequest{Req: req, Options: opts})
 			require.NoError(t, err)
 			require.Equal(t, 1, reads)
+			require.Equal(t, scans, passes)
 			require.EqualValues(t, 2, r.Meta.NumQueries)
 			if nulls {
 				require.Zero(t, scans)

@@ -19,10 +19,14 @@ package proxy
 import (
 	"context"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/hook"
+	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
+	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -47,6 +51,56 @@ func reportReadUsage(ctx context.Context, status *commonpb.Status, reporter hook
 	metrics.ProxyReportValue.WithLabelValues(nodeID, op, db, user).Add(float64(value))
 	metrics.ProxyReadUsageBytes.WithLabelValues(nodeID, op, db, readUsageQuery).Add(float64(usage.Queried))
 	metrics.ProxyReadUsageBytes.WithLabelValues(nodeID, op, db, readUsageReturn).Add(float64(usage.Returned))
+}
+
+// Keep only the numbers until finishRequest confirms the entire RPC succeeded.
+type legacyReadPass struct {
+	resultSize      int
+	relatedDataSize int64
+	allCount        int64
+	groundTruth     bool
+}
+
+type legacyReadReports []legacyReadPass
+
+func (reports *legacyReadReports) collectSearch(result *milvuspb.SearchResults, related int64, cost segcore.StorageCost, groundTruth bool) {
+	// Size the pass with its own storage cost without mutating or copying the hits.
+	size := proto.Size(result)
+	if cost.ScannedTotalBytes > 0 {
+		header := &milvuspb.SearchResults{Status: result.GetStatus()}
+		size -= proto.Size(header)
+		header.Status = proto.CloneOf(header.Status)
+		SetStorageCost(header.Status, cost)
+		size += proto.Size(header)
+	}
+	*reports = append(*reports, legacyReadPass{
+		resultSize:      size,
+		relatedDataSize: related,
+		allCount:        result.GetResults().GetAllSearchCount(),
+		groundTruth:     groundTruth,
+	})
+}
+
+func (reports legacyReadReports) report(ctx context.Context, status *commonpb.Status, op, db string) {
+	user := GetCurUserFromContextOrDefault(ctx)
+	var value int
+	for _, pass := range reports {
+		v := hookutil.GetExtension().Report(map[string]any{
+			hookutil.OpTypeKey:          op,
+			hookutil.DatabaseKey:        db,
+			hookutil.UsernameKey:        user,
+			hookutil.ResultDataSizeKey:  pass.resultSize,
+			hookutil.RelatedDataSizeKey: pass.relatedDataSize,
+			hookutil.RelatedCntKey:      pass.allCount,
+		})
+		if v > 0 {
+			metrics.ProxyReportValue.WithLabelValues(paramtable.GetStringNodeID(), op, db, user).Add(float64(v))
+		}
+		if !pass.groundTruth {
+			value = v
+		}
+	}
+	SetReportValue(status, value)
 }
 
 type mutationUsage struct {

@@ -72,6 +72,7 @@ type QueryPipeline struct {
 	pipeline       *queryutil.Pipeline
 	schema         *schemapb.CollectionSchema
 	outputFieldIDs []int64
+	maxOutputSize  int64
 }
 
 // NewQueryPipeline dispatches to the appropriate pipeline builder based on
@@ -228,6 +229,10 @@ func (p *QueryPipeline) Execute(ctx context.Context, results []*internalpb.Retri
 	}
 
 	output := finalMsg[chanOutput].(*internalpb.RetrieveResults)
+	// The pipeline has applied pagination, projection and aggregate finalization.
+	if err := checkQueryOutputSize(output, p.maxOutputSize); err != nil {
+		return nil, err
+	}
 	result := &milvuspb.QueryResults{
 		Status:     merr.Success(),
 		FieldsData: output.GetFieldsData(),

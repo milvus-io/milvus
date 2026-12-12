@@ -221,6 +221,34 @@ func TestConsumeQueryStreamComputedValidationAndQuota(t *testing.T) {
 	require.ErrorContains(t, err, "maxOutputSize")
 }
 
+func TestConsumeQueryStreamStopsAtOutputLimit(t *testing.T) {
+	chunk := func(id int64, value string) streamQueryChunk {
+		r := newFinalQueryChunk([]int64{id}, 100)
+		r.FieldsData = []*schemapb.FieldData{
+			multiGroupByTestStringField(101, []string{value}),
+			makeTestInt64Field(1, "timestamp", []int64{100}),
+		}
+		return streamQueryChunk{chunk: r}
+	}
+	for _, limit := range []int64{typeutil.Unlimited, 2} {
+		stream := &sliceQueryStream{recv: []streamQueryChunk{
+			chunk(1, strings.Repeat("a", 64)), chunk(2, "b"), {err: io.ErrUnexpectedEOF},
+		}}
+		task := streamQueryPlan(limit)
+		task.OutputFieldsId = []int64{101, 1}
+		if limit > 0 {
+			task.OrderByFields = []*planpb.OrderByField{{FieldId: 102, Ascending: true}}
+			for _, c := range stream.recv[:2] {
+				c.chunk.FieldsData = append(c.chunk.FieldsData, makeTestInt64Field(102, "sort_key", []int64{1}))
+			}
+		}
+		_, err := task.ConsumeStream(stream, 64)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "maxOutputSize Limit 64")
+		require.Equal(t, 2, stream.next)
+	}
+}
+
 func TestQueryGlobalAggregationBatchParity(t *testing.T) {
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
@@ -408,7 +436,11 @@ func TestQueryGroupedOrderByBatchParity(t *testing.T) {
 						task := streamQueryPlan(request.Limit)
 						task.GroupByFieldIds, task.Aggregates, task.OrderByFields = request.GroupByFieldIds, request.Aggregates, request.OrderByFields
 						task.schema.CollectionSchema = schema
-						chunk, err := task.ConsumeStream(stream, 1<<20)
+						task.queryParams = &queryParams{limit: 2, offset: offset}
+						task.aggregationFieldMap = outputMap
+						// Only two final rows fit. Four groups and AVG's intermediate states must reach the sorter.
+						task.maxOutputSize = int64(2 * len(names) * 8)
+						chunk, err := task.ConsumeStream(stream, task.maxOutputSize)
 						require.NoError(t, err)
 						require.NoError(t, stream.Close())
 
@@ -427,9 +459,14 @@ func TestQueryGroupedOrderByBatchParity(t *testing.T) {
 						require.NoError(t, err)
 						want, err := pipeline.Execute(t.Context(), batches)
 						require.NoError(t, err)
-						got, err := pipeline.Execute(t.Context(), output)
+						got, err := task.Reduce(t.Context(), output, nil)
 						require.NoError(t, err)
 						require.True(t, proto.Equal(want, got), "batch=%v streaming=%v", want, got)
+						if offset == 0 {
+							task.maxOutputSize--
+							_, err = task.Reduce(t.Context(), output, nil)
+							require.ErrorIs(t, err, merr.ErrParameterInvalid)
+						}
 					})
 				}
 			}
@@ -459,6 +496,41 @@ func TestQueryGroupedOrderByEmptyStream(t *testing.T) {
 	require.Empty(t, result.GetFieldsData()[0].GetScalars().GetLongData().GetData())
 }
 
+func TestQueryStreamCountsRowsWithEmptyElementIndices(t *testing.T) {
+	// An empty index list advances no element offset, but the page still
+	// contains the document and its projected fields.
+	row := newFinalQueryChunk([]int64{1}, 10)
+	row.ElementLevel = true
+	row.ElementIndices = []*internalpb.ElementIndices{{}}
+	task := streamQueryPlan(typeutil.Unlimited)
+	task.queryParams = &queryParams{limit: typeutil.Unlimited}
+	task.maxOutputSize = 7
+	_, err := task.Reduce(t.Context(), []*internalpb.RetrieveResults{proto.CloneOf(row)}, nil)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	stream := &sliceQueryStream{recv: []streamQueryChunk{{chunk: row}, {err: io.ErrUnexpectedEOF}}}
+	_, err = task.ConsumeStream(stream, task.maxOutputSize)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.Equal(t, 1, stream.next)
+
+	// The first empty row precedes the offset. The second starts the page.
+	rows := newFinalQueryChunk([]int64{1, 2, 3, 4}, 10)
+	rows.ElementLevel = true
+	rows.ElementIndices = []*internalpb.ElementIndices{{}, {Indices: []int32{1}}, {}, {Indices: []int32{2}}}
+	task = streamQueryPlan(2)
+	task.queryParams = &queryParams{limit: 1, offset: 1}
+	task.maxOutputSize = 16 + 3 // Two int64 rows and one encoded index.
+	consume := func(limit int64) (*internalpb.RetrieveResults, error) {
+		return task.ConsumeStream(&sliceQueryStream{recv: []streamQueryChunk{{chunk: rows}}}, limit)
+	}
+	output, err := consume(task.maxOutputSize)
+	require.NoError(t, err)
+	page, err := task.Reduce(t.Context(), []*internalpb.RetrieveResults{output}, nil)
+	require.NoError(t, err)
+	require.Equal(t, []int64{3, 4}, page.FieldsData[0].GetScalars().GetLongData().GetData())
+	_, err = consume(task.maxOutputSize - 1)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+}
+
 func TestQueryConsumesElementChunks(t *testing.T) {
 	first := newFinalQueryChunk([]int64{1}, 10)
 	first.ElementLevel = true
@@ -467,16 +539,28 @@ func TestQueryConsumesElementChunks(t *testing.T) {
 	second.ElementLevel = true
 	second.ElementIndices = []*internalpb.ElementIndices{{Indices: []int32{1, 3}}}
 	task := streamQueryPlan(4)
+	task.queryParams = &queryParams{limit: 3, offset: 1}
+	// Two int64 rows and only the returned indices [2,4] and [1].
+	task.maxOutputSize = 16 + 4 + 3
 	output, err := task.ConsumeStream(&sliceQueryStream{recv: []streamQueryChunk{
 		{chunk: &internalpb.RetrieveResults{Status: merr.Success(), ElementLevel: true}},
 		{chunk: first},
 		{chunk: second},
 		{err: io.ErrUnexpectedEOF},
-	}}, 1<<20)
+	}}, task.maxOutputSize)
 	require.NoError(t, err)
 	require.True(t, output.GetElementLevel())
 	require.Equal(t, []int64{1, 2}, output.GetIds().GetIntId().GetData())
 	require.Equal(t, []*internalpb.ElementIndices{first.ElementIndices[0], second.ElementIndices[0]}, output.ElementIndices)
+	// Slice trims the ElementIndices slice in place. Each reduction owns its input.
+	page, err := task.Reduce(t.Context(), []*internalpb.RetrieveResults{proto.CloneOf(output)}, nil)
+	require.NoError(t, err)
+	require.Len(t, page.ElementIndices, 2)
+	require.Equal(t, []int64{2, 4}, page.ElementIndices[0].GetIndices().Data)
+	require.Equal(t, []int64{1}, page.ElementIndices[1].GetIndices().Data)
+	task.maxOutputSize--
+	_, err = task.Reduce(t.Context(), []*internalpb.RetrieveResults{proto.CloneOf(output)}, nil)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 	for _, page := range [][2]int64{{4, 0}, {4, 4}, {3, 1}, {1, 3}, {1, 6}} {
 		op := queryutil.NewSortAndCheckPKPageOperator(0, nil, page[0], page[1])
 		got, err := op.Run(context.Background(), nil, []*internalpb.RetrieveResults{proto.Clone(output).(*internalpb.RetrieveResults)})

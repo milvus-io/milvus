@@ -93,12 +93,13 @@ func (c *viewQueryClientImpl) observeReduceLatency(label string, started time.Ti
 }
 
 func (c *viewQueryClientImpl) runQuery(ctx context.Context, req *QueryRequest, m *CollectionMeta, plan *frontend.QueryPlan, retained []ShardPlan, cfg RuntimeConfig) (*QueryResponse, error) {
-	var reduceStart time.Time
+	var executeStart, reduceStart time.Time
 	scan := dag.Port[queryScan]("QueryScan")
 	reduced := dag.Port[*milvuspb.QueryResults]("QueryReduce")
 	final := dag.Port[*milvuspb.QueryResults]("Finalize")
 	graph, err := dag.Compile([]dag.Node{
 		dag.Source(scan, func(ctx context.Context) (dag.Artifact[queryScan], error) {
+			executeStart = time.Now()
 			return c.scanQuery(ctx, plan, m.Schema.CollectionSchema, retained, cfg, req.RequireComplete)
 		}),
 		dag.Map(reduced, scan, func(ctx context.Context, s queryScan) (dag.Artifact[*milvuspb.QueryResults], error) {
@@ -167,6 +168,8 @@ func (c *viewQueryClientImpl) runQuery(ctx context.Context, req *QueryRequest, m
 		}
 		meta.UsageBytes = meta.Usage.Total()
 	}
+	metrics.ProxyQueryExecuteLatency.WithLabelValues(strconv.FormatInt(c.cfg.NodeID, 10), plan.GetQueryLabel(), "query").
+		Observe(float64(time.Since(executeStart).Microseconds()) / 1000.0)
 	plan.RecordExecution(s.flags, delta.ScannedRemoteBytes)
 	return &QueryResponse{Results: result, Meta: meta}, nil
 }

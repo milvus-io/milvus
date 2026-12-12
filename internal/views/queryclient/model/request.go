@@ -9,6 +9,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
+	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 )
 
@@ -75,6 +76,11 @@ type RequestOptions struct {
 	MustUsePartitionKey bool
 	SkipFeatureCount    bool
 	Observer            QueryObserver
+
+	// OnSearchPass observes each successful pass before null vectors or recalls
+	// are added. The result is read-only and valid only during the callback.
+	// Later passes or the enclosing request may still fail.
+	OnSearchPass func(result *milvuspb.SearchResults, relatedDataSize int64, cost segcore.StorageCost, groundTruth bool)
 
 	// WrapReadRetry lets scheduled DML release its slot during readiness and retry waits.
 	WrapReadRetry func(context.Context, func(context.Context, func(context.Context) error) error, func(context.Context) error) error

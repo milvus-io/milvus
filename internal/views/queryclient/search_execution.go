@@ -132,15 +132,21 @@ func (c *viewQueryClientImpl) executeSearch(ctx context.Context, req *milvuspb.S
 			if obs := c.observer(opts); obs != nil {
 				obs.OnConsistencyResolved(ctx, plan.ConsistencyLevel)
 			}
-			result, e := c.runSearch(ctx, req, plan, m, opts, billable)
-			if e == nil && len(mask) > 0 {
-				frontend.RestoreNullVectors(result.response.Results, mask)
-				result.response.Meta.NumQueries = int64(len(mask))
-			}
-			return result, e
+			return c.runSearch(ctx, req, plan, m, opts, billable)
 		})
 		cold = cold || loaded
-		return attempt, err
+		if err != nil {
+			return nil, err
+		}
+		r := attempt.response
+		if opts.OnSearchPass != nil {
+			opts.OnSearchPass(r.Results, r.Meta.RelatedDataSize, r.Meta.StorageCost, groundTruthFor != 0)
+		}
+		if len(mask) > 0 {
+			frontend.RestoreNullVectors(r.Results, mask)
+			r.Meta.NumQueries = int64(len(mask))
+		}
+		return attempt, nil
 	}
 	approx := dag.Port[*searchAttempt]("ApproximateSearch")
 	fallback := dag.Port[*searchAttempt]("ResultLimitCheck")
