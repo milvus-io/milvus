@@ -252,6 +252,7 @@ func (h *SNQueryViewHandler) makeOnEmpty(shardID qviews.ShardID) func(*snShardVi
 }
 
 type QueryViewLease struct {
+	Mirror  *QueryViewLease
 	Version qviews.QueryViewVersion
 	Meta    *viewpb.QueryViewMeta
 	View    *viewpb.QueryViewOfShard

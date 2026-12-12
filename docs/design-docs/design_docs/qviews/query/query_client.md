@@ -81,10 +81,55 @@ The request is cloned for each worker. Empty successful retrieve responses do
 not enter reduction, but the successful shard plan is retained even for an empty
 worker set or an empty result. CAS consumers use the retained Strong snapshot too.
 
+With `queryView.handoffPolicy.type=mirroringLinear`, the SN starts the
+mirror phase at the local Ready-to-Up transition. For `mirrorDuration`
+(default 30s) it plans on the source View. A fraction `mirrorRatio` (default
+0.01) also receives a target View plan. The Phase 1 response is
+`GetQueryPlanResponse { PlannedQuery primary; MirrorExecution mirror; }`.
+StreamingNode and Proxy must use the same protocol version during deployment.
+SN resolves MVCC and optimizes the request once. Both plans use that snapshot
+and independent copies of the optimized request. Each View supplies its own
+worker topology, execution summary, client hints and payload reuse flags.
+A target-local planning failure leaves the source usable. Cancellation of
+the shared planning context aborts both plans.
+
+Batch Search and Query race both plans with separate response buffers and
+two-stage Search state. Only the first successful branch publishes and retains
+its plan for requery. A target win cancels the source. A source win lets the
+target finish in the background for the `mirror.warmup_timeout_ms` supplied by
+SN from `mirroringLinear.timeout` (default 5s, measured from the win). A non-positive timeout cancels the target at once.
+Caller cancellation during the race cancels both. A failed branch waits for
+its sibling, and existing shard retry rules apply when both fail. Retry
+planning sets `bypass_handoff`. Proxy executes only primary for unknown mirror modes or known missing target workers.
+
+On dual failure the source error takes precedence, except when the source
+is overloaded and the target has a retryable non-overload error. Both
+branches contribute missing QN sessions to the exclusion set. A missing
+session blocks the advertised maximum until a directory or session change
+only if that View uses the missing worker. A transient failure on a disjoint
+target can retry on the normal timer even if the source lost a worker.
+
+Adaptive execution shares one speculative slot between a mirror and a
+cross-replica hedge. The first to claim it runs. A hedge can claim the slot
+while the initial planner is pending, in which case each replica runs its
+primary plan. Sending a hedge spends the one sequential overload failover.
+If both Views of one replica refuse admission, the client can still try one
+unvisited replica with handoff bypassed after both branches finish.
+Streaming Search, streaming Query and Statistics use only the primary plan.
+
+After mirroring, the linear shift moves single-plan traffic toward
+the target over `mirroringLinear.linearDuration`, starting at `mirroringLinear.linearInitialRatio`. A zero
+mirror ratio or non-positive mirror duration starts the linear phase immediately.
+A non-positive linear duration ends the transition at the end of mirroring.
+A compatible replacement target inherits the original start time while the
+source remains eligible. Switching to immediate ends the window. Switching
+to linear drops mirroring and evaluates the linear duration from the original
+start. An existing linear window continues through a switch to mirroringLinear.
+
 A retryable View error restarts the shard from Phase 1. The client first cancels
 and joins all workers in that attempt, then clears the shard's partial results.
 A response completing after cancellation therefore cannot leak into the next
-attempt. Other shards retain their results. The caller context bounds all
+attempt. Other shards retain their results. The caller context bounds foreground
 attempts; non-retryable errors are returned to the caller.
 
 `handler.QueryViewClient` owns SN assignment lookup and RPC readiness handling.
@@ -119,9 +164,7 @@ exact schema, greatest already-Up LoadInfoVersion and MVCC constraints.
 Statistics and sealed-only requests also bypass linear handoff, including hybrid searches with
 a non-skipped sealed-only subrequest. During recovery a serving View may still
 be selected while a newer one recovers if it meets the generation’s handoff
-lower bound. The handoff window remains active for other queries. Older SNs
-ignore the additive flag; the existing retry budget still bounds repeated old
-plans, but deterministic target selection requires an upgraded SN.
+lower bound. The handoff window remains active for other queries. Proxy and SN use the same GetQueryPlan protocol version.
 A newly planned
 View still containing a known missing QN is rejected before accepting inline SN
 results or dispatching workers. The parent QN client uses a single shared session observer to broadcast
@@ -293,7 +336,7 @@ Strong sampling path. `StatisticsRequest` contains only the partition scope.
 SN selects the latest serving Up View (physical statistics do not select a
 logical read schema), waits for the requested consumption lower bound, resolves
 the View's partition scope, and counts its retained growing resources in the
-same call. `GetQueryPlanResponse.growing_inline_response.statistics_response`
+same call. `GetQueryPlanResponse.primary.growing_inline_response.statistics_response`
 contains the growing row count, including an explicit response for zero rows.
 The separate `plan` contains the selected View/version, MVCC frontiers, resolved
 partitions and QN workers only. There is no follow-up SN execution RPC and no
@@ -335,7 +378,7 @@ described above. Discovery itself does not choose or pin a query View.
 QueryViewClient owns the optional `autoIndex.twoStageSearch` execution. For a
 non-hybrid PURE_ANN_SEARCH_WITH_FILTER request meeting the configured TopK and
 sealed-segment thresholds, SN includes compact `SearchOptimizationInfo` in
-`GetQueryPlanResponse.client_optimize_info` after
+`GetQueryPlanResponse.primary.client_optimize_info` after
 partition/segment pruning: selected sealed count, vector dimension and index
 type. Other requests carry no such metadata. The admission threshold uses the
 selected segment count; actual filtered cardinalities drive the tuning hook.

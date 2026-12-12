@@ -16,12 +16,15 @@
 
 package paramtable
 
+import "strconv"
+
 // HandoffPolicy selects how new query plans move to a replacement QueryView.
 type HandoffPolicy string
 
 const (
-	HandoffPolicyImmediate HandoffPolicy = "immediate"
-	HandoffPolicyLinear    HandoffPolicy = "linear"
+	HandoffPolicyImmediate       HandoffPolicy = "immediate"
+	HandoffPolicyLinear          HandoffPolicy = "linear"
+	HandoffPolicyMirroringLinear HandoffPolicy = "mirroringLinear"
 )
 
 // queryViewConfig owns QueryView execution and placement configuration.
@@ -29,6 +32,11 @@ type queryViewConfig struct {
 	HandoffPolicy                          ParamItem `refreshable:"true"`
 	LinearHandoffDuration                  ParamItem `refreshable:"true"`
 	LinearHandoffInitialRatio              ParamItem `refreshable:"true"`
+	MirroringLinearMirrorDuration          ParamItem `refreshable:"true"`
+	MirroringLinearMirrorRatio             ParamItem `refreshable:"true"`
+	MirroringLinearLinearDuration          ParamItem `refreshable:"true"`
+	MirroringLinearLinearInitialRatio      ParamItem `refreshable:"true"`
+	MirroringLinearTimeout                 ParamItem `refreshable:"true"`
 	IDFLazyLoadSealedStats                 ParamItem `refreshable:"true"`
 	IDFSealedStatsLoadConcurrencyRatio     ParamItem `refreshable:"true"`
 	LeaseDuration                          ParamItem `refreshable:"false"`
@@ -55,7 +63,7 @@ type queryViewConfig struct {
 func (p *queryViewConfig) init(base *BaseTable) {
 	p.HandoffPolicy = ParamItem{
 		Key: "queryView.handoffPolicy.type", Version: "3.1.0", DefaultValue: string(HandoffPolicyLinear), Export: true,
-		Doc: "New query plan handoff policy: linear or immediate. Unknown values use immediate. Linear shifts traffic between Up Views with the same schema and greatest LoadInfoVersion when the source DataVersion meets the target's minimum_handoff_data_version. Legacy targets require the same DataVersion.",
+		Doc: "New query plan handoff policy: linear, mirroringLinear or immediate. Unknown values use immediate. Linear shifts traffic between Up Views with the same schema and greatest LoadInfoVersion when the source DataVersion meets the target's minimum_handoff_data_version. Legacy targets require the same DataVersion.",
 	}
 	p.HandoffPolicy.Init(base.mgr)
 	p.LinearHandoffDuration = ParamItem{
@@ -65,9 +73,34 @@ func (p *queryViewConfig) init(base *BaseTable) {
 	p.LinearHandoffDuration.Init(base.mgr)
 	p.LinearHandoffInitialRatio = ParamItem{
 		Key: "queryView.handoffPolicy.linear.initialRatio", Version: "3.1.0", DefaultValue: "0.1", Export: true,
-		Doc: "Initial fraction of new plans routed to the target View, in [0,1). Sampled at transition; out-of-range values use immediate handoff for that transition.",
+		Doc: "Initial fraction of new plans routed to the target View, in [0,1). Sampled at transition; invalid values use immediate handoff for that transition.",
 	}
 	p.LinearHandoffInitialRatio.Init(base.mgr)
+	p.MirroringLinearMirrorDuration = ParamItem{
+		Key: "queryView.handoffPolicy.mirroringLinear.mirrorDuration", Version: "3.1.0", DefaultValue: "30s", Export: true,
+		Doc: "Duration of the initial mirror phase from local Ready-to-Up. Non-positive values skip mirroring.",
+	}
+	p.MirroringLinearMirrorDuration.Init(base.mgr)
+	p.MirroringLinearMirrorRatio = ParamItem{
+		Key: "queryView.handoffPolicy.mirroringLinear.mirrorRatio", Version: "3.1.0", DefaultValue: "0.01", Export: true,
+		Doc: "Fraction of plans sampled for background target warmup and a race with the source. Zero skips mirroring. Invalid values or values outside [0,1] use immediate handoff.",
+	}
+	p.MirroringLinearMirrorRatio.Init(base.mgr)
+	p.MirroringLinearLinearDuration = ParamItem{
+		Key: "queryView.handoffPolicy.mirroringLinear.linearDuration", Version: "3.1.0", DefaultValue: "30s", Export: true,
+		Doc: "Duration of the linear shift after mirroring in mirroringLinear policy. Non-positive values skip the linear shift.",
+	}
+	p.MirroringLinearLinearDuration.Init(base.mgr)
+	p.MirroringLinearLinearInitialRatio = ParamItem{
+		Key: "queryView.handoffPolicy.mirroringLinear.linearInitialRatio", Version: "3.1.0", DefaultValue: "0.1", Export: true,
+		Doc: "Initial fraction of new plans routed to the target View when mirroringLinear enters its linear shift, in [0,1). Invalid values use immediate handoff.",
+	}
+	p.MirroringLinearLinearInitialRatio.Init(base.mgr)
+	p.MirroringLinearTimeout = ParamItem{
+		Key: "queryView.handoffPolicy.mirroringLinear.timeout", Version: "3.1.0", DefaultValue: "5s", Export: true,
+		Doc: "Time allowed for the target to finish warming after the source wins. Non-positive values cancel it immediately.",
+	}
+	p.MirroringLinearTimeout.Init(base.mgr)
 
 	p.IDFLazyLoadSealedStats = ParamItem{
 		Key:          "queryView.idfOracle.lazyLoadSealedStats",
@@ -270,9 +303,29 @@ func (p *queryViewConfig) init(base *BaseTable) {
 // the immediate fallback instead of admitting an unsupported strategy.
 func (p *queryViewConfig) GetHandoffPolicy() HandoffPolicy {
 	switch policy := HandoffPolicy(p.HandoffPolicy.GetValue()); policy {
-	case HandoffPolicyImmediate, HandoffPolicyLinear:
+	case HandoffPolicyMirroringLinear, HandoffPolicyLinear:
 		return policy
 	default:
 		return HandoffPolicyImmediate
 	}
+}
+
+// GetHandoffRatios validates the configuration sampled at Ready-to-Up.
+// A malformed ratio disables handoff for this transition.
+func (p *queryViewConfig) GetHandoffRatios(policy HandoffPolicy) (initial, mirror float64, valid bool) {
+	initialItem := &p.LinearHandoffInitialRatio
+	if policy == HandoffPolicyMirroringLinear {
+		initialItem = &p.MirroringLinearLinearInitialRatio
+	}
+	initial, err := strconv.ParseFloat(initialItem.GetValue(), 64)
+	if err != nil || !(initial >= 0 && initial < 1) {
+		return 0, 0, false
+	}
+	if policy == HandoffPolicyMirroringLinear {
+		mirror, err = strconv.ParseFloat(p.MirroringLinearMirrorRatio.GetValue(), 64)
+		if err != nil || !(mirror >= 0 && mirror <= 1) {
+			return 0, 0, false
+		}
+	}
+	return initial, mirror, true
 }

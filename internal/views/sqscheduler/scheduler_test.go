@@ -292,10 +292,8 @@ func TestSQSchedulerBudgetAndGpuSlots(t *testing.T) {
 	temporaryConfig(t, &cfg.MaxQueueWaitRatio, "0.5")
 	temporaryConfig(t, &cfg.MaxQueueWait, "0s")
 	now := time.Now()
-	ctx, cancel := context.WithDeadline(t.Context(), now.Add(time.Second))
-	defer cancel()
-	require.Equal(t, now.Add(500*time.Millisecond), queueDeadline(ctx, now))
-	require.True(t, queueDeadline(context.Background(), now).IsZero())
+	require.Equal(t, now.Add(500*time.Millisecond), queueDeadline(now.Add(time.Second), now))
+	require.True(t, queueDeadline(time.Time{}, now).IsZero())
 	temporaryConfig(t, &cfg.MaxGpuReadConcurrency, "1")
 	setExecutionSlots(t, "2")
 	var pool executionSlots

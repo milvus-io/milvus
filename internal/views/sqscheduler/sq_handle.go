@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 )
 
@@ -53,15 +54,16 @@ type SQHandle struct {
 	closed    bool
 	releases  []func()
 	// Initial admission and dispatch state, guarded by scheduler.mu.
-	stageReady   chan struct{}
-	queueExpires time.Time
-	queueTimer   *time.Timer
-	dispatched   bool
-	initialReqs  []*stageRequest
+	stageReady        chan struct{}
+	admissionDeadline time.Time
+	queueExpires      time.Time
+	queueTimer        *time.Timer
+	dispatched        bool
+	initialReqs       []*stageRequest
 }
 
 func (h *SQHandle) startQueueBudget(requests []*stageRequest, now time.Time) {
-	expires := queueDeadline(h.ctx, now)
+	expires := queueDeadline(h.admissionDeadline, now)
 	if expires.IsZero() {
 		return
 	}
@@ -103,6 +105,7 @@ func (h *SQHandle) markDispatched() {
 }
 
 func (s *SQScheduler) BeginSQ(ctx context.Context, in SQInput[SQMeta]) (SQOutput[*SQHandle], error) {
+	deadline := contextutil.QueryQueueDeadline(ctx)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -112,7 +115,7 @@ func (s *SQScheduler) BeginSQ(ctx context.Context, in SQInput[SQMeta]) (SQOutput
 		return SQOutput[*SQHandle]{}, err
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
-	h := &SQHandle{scheduler: s, ctx: ctx, cancel: cancel, meta: in.Payload}
+	h := &SQHandle{scheduler: s, ctx: ctx, cancel: cancel, meta: in.Payload, admissionDeadline: deadline}
 	s.handles[h] = struct{}{}
 	s.observeHandles()
 	s.wg.Add(1)

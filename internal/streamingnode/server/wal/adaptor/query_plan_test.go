@@ -16,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/queryresource"
+	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
 	"github.com/milvus-io/milvus/internal/views/optimizer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/sqscheduler"
@@ -25,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -107,9 +109,10 @@ func TestStatisticsPlanCountsSNAndReturnsOnlySelectedQNs(t *testing.T) {
 		require.Len(t, feedback, 1)
 		require.EqualValues(t, 1, feedback[qviews.NewShardIDFromQVMeta(view.Meta)].RequestCount)
 		require.EqualValues(t, 3, feedback[qviews.NewShardIDFromQVMeta(view.Meta)].ShardID.ReplicaID)
-		require.EqualValues(t, 23, plan.GetGrowingInlineResponse().GetStatisticsResponse().GetRowCount())
-		require.Len(t, plan.GetPlan().GetWorkNodes(), 1)
-		require.EqualValues(t, 11, plan.GetPlan().GetWorkNodes()[0].GetQueryNode().GetNodeId())
+		require.Nil(t, plan.Mirror)
+		require.EqualValues(t, 23, plan.GetPrimary().GetGrowingInlineResponse().GetStatisticsResponse().GetRowCount())
+		require.Len(t, plan.GetPrimary().GetPlan().GetWorkNodes(), 1)
+		require.EqualValues(t, 11, plan.GetPrimary().GetPlan().GetWorkNodes()[0].GetQueryNode().GetNodeId())
 	})
 }
 
@@ -145,7 +148,7 @@ func TestQueryPlanRenewsLeaseOnlyOnSuccessfulReturn(t *testing.T) {
 		patch.UnPatch()
 		if valid {
 			require.NoError(t, err)
-			require.Empty(t, plan.GetPlan().GetWorkNodes())
+			require.Empty(t, plan.GetPrimary().GetPlan().GetWorkNodes())
 		} else {
 			require.Error(t, err)
 		}
@@ -308,11 +311,11 @@ func TestQueryPlanReturnsOptimizerSummarySeparately(t *testing.T) {
 			Request: &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: &internalpb.RetrieveRequest{CollectionID: 1, PartitionIDs: ids}},
 		})
 		require.NoError(t, err)
-		require.Len(t, response.GetPlan().GetWorkNodes(), len(ids))
+		require.Len(t, response.GetPrimary().GetPlan().GetWorkNodes(), len(ids))
 		if len(ids) == 1 {
-			require.Equal(t, uint32(1<<viewpb.GlobalOptimizerExecutionSummary_PrunedByPartitionFiltering), response.GetExecutionSummary().GetGlobalOptimizer().GetFlags())
+			require.Equal(t, uint32(1<<viewpb.GlobalOptimizerExecutionSummary_PrunedByPartitionFiltering), response.GetPrimary().GetExecutionSummary().GetGlobalOptimizer().GetFlags())
 		} else {
-			require.Nil(t, response.GetExecutionSummary())
+			require.Nil(t, response.GetPrimary().GetExecutionSummary())
 		}
 	}
 }
@@ -415,10 +418,10 @@ func TestQueryPlanMergesOptimizerAndPartitionSummary(t *testing.T) {
 					}
 					response, err := w.GetQueryPlan(t.Context(), req)
 					require.NoError(t, err)
-					require.Equal(t, flags|1<<viewpb.GlobalOptimizerExecutionSummary_PrunedByPartitionFiltering, response.GetExecutionSummary().GetGlobalOptimizer().GetFlags())
-					require.Len(t, response.Plan.WorkNodes, 1)
-					require.EqualValues(t, 11, response.Plan.WorkNodes[0].GetQueryNode().GetNodeId())
-					require.True(t, proto.Equal(req.GetQueryPlanMvcc(), response.Plan.Mvcc))
+					require.Equal(t, flags|1<<viewpb.GlobalOptimizerExecutionSummary_PrunedByPartitionFiltering, response.GetPrimary().GetExecutionSummary().GetGlobalOptimizer().GetFlags())
+					require.Len(t, response.Primary.Plan.WorkNodes, 1)
+					require.EqualValues(t, 11, response.Primary.Plan.WorkNodes[0].GetQueryNode().GetNodeId())
+					require.True(t, proto.Equal(req.GetQueryPlanMvcc(), response.Primary.Plan.Mvcc))
 				}
 			})
 		})
@@ -435,6 +438,9 @@ func TestQueryPlanAllSubqueriesSkipped(t *testing.T) {
 		}
 		renewed, released := false, false
 		lease := &snview.QueryViewLease{Meta: view.Meta, View: view, Version: qviews.FromProtoQueryViewVersion(view.Meta.Version), Renew: func() { require.False(t, released); renewed = true }, Release: func() { released = true }}
+		mirrorView := proto.CloneOf(view)
+		mirrorView.Meta.Version.QueryVersion++
+		lease.Mirror = &snview.QueryViewLease{Meta: mirrorView.Meta, View: mirrorView, Version: qviews.FromProtoQueryViewVersion(mirrorView.Meta.Version), Renew: func() {}}
 		mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForPlanning).Return(lease, nil).Build()
 		mockey.Mock((*queryresource.QueryRuntime).ResolvePartitions).Return([]int64{10}, nil).Build()
 		mockey.Mock(mockey.GetMethod(optimizer.NewNoopGlobalOptimizer(), "OptimizeSearch")).To(func(_ context.Context, req *internalpb.SearchRequest) (optimizer.SearchOptimization, error) {
@@ -454,13 +460,15 @@ func TestQueryPlanAllSubqueriesSkipped(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, renewed)
 		require.True(t, released)
-		require.Empty(t, response.Plan.WorkNodes)
-		require.True(t, proto.Equal(req.GetQueryPlanMvcc(), response.Plan.Mvcc))
-		require.True(t, proto.Equal(view.Meta.Version, response.Plan.Version))
-		require.True(t, proto.Equal(req.ShardId, response.Plan.ShardId))
-		require.Nil(t, response.ExecutionSummary, "skipping is not evidence of partition/statistics pruning")
+		require.Empty(t, response.Primary.Plan.WorkNodes)
+		require.NotNil(t, response.GetMirror().GetTarget().GetPlan())
+		require.Empty(t, response.Mirror.Target.Plan.WorkNodes)
+		require.True(t, proto.Equal(req.GetQueryPlanMvcc(), response.Primary.Plan.Mvcc))
+		require.True(t, proto.Equal(view.Meta.Version, response.Primary.Plan.Version))
+		require.True(t, proto.Equal(req.ShardId, response.Primary.Plan.ShardId))
+		require.Nil(t, response.Primary.ExecutionSummary, "skipping is not evidence of partition/statistics pruning")
 		require.NoError(t, qviews.RestoreQueryPlanPayloads(response, req))
-		subs := response.Plan.GetLegacySearchRequest().GetSubReqs()
+		subs := response.Primary.Plan.GetLegacySearchRequest().GetSubReqs()
 		require.Len(t, subs, 2)
 		for i, sub := range subs {
 			require.True(t, sub.Skip)
@@ -665,6 +673,153 @@ func TestQueryPlanBypassesHandoffForSealedOnlyRequests(t *testing.T) {
 			_, err := w.GetQueryPlan(t.Context(), req)
 			require.ErrorIs(t, err, context.Canceled)
 			require.Equal(t, 1, patch.Times())
+		})
+	}
+}
+
+func TestMirroredPlannedQuery(t *testing.T) {
+	wait := patchQueryReadRuntime(t)
+	wait.UnPatch()
+	paramtable.Init()
+	eligible := mockey.Mock(optimizers.ShouldUseTwoStageSearch).Return(true).Build()
+	defer eligible.UnPatch()
+	hints := mockey.Mock((*queryresource.ReadRuntime).SearchOptimizationInfo).To(func(_ *queryresource.ReadRuntime, _ int64, count uint32) (*viewpb.SearchOptimizationInfo, error) {
+		return &viewpb.SearchOptimizationInfo{SealedSegmentCount: count}, nil
+	}).Build()
+	defer hints.UnPatch()
+	for _, op := range []string{"search", "hybrid", "retrieve", "sealed", "failed mirror", "writer sealed", "caller canceled", "incompatible schema", "incompatible collection"} {
+		t.Run(op, func(t *testing.T) {
+			leaseFor := func(version int64, renewed *bool) *snview.QueryViewLease {
+				meta := &viewpb.QueryViewMeta{CollectionId: 1, Vchannel: "p_1v0", ReplicaId: 1, Version: &viewpb.QueryViewVersion{QueryVersion: version}}
+				view := &viewpb.QueryViewOfShard{Meta: meta, QueryNode: []*viewpb.QueryViewOfQueryNode{{NodeId: version, Partitions: []*viewpb.QueryViewOfPartition{{PartitionId: 10, SegmentIds: []int64{100}}}}}}
+				return &snview.QueryViewLease{Meta: meta, View: view, Version: qviews.FromProtoQueryViewVersion(meta.Version), Renew: func() { *renewed = true }, Release: func() {}}
+			}
+			caller, cancelCaller := context.WithCancel(t.Context())
+			defer cancelCaller()
+			writer, seal := context.WithCancel(t.Context())
+			defer seal()
+			var renewedA, renewedB bool
+			a, b := leaseFor(1, &renewedA), leaseFor(2, &renewedB)
+			refs := 1
+			b.Release = func() { refs-- }
+			a.Release = func() {
+				refs--
+				if a.Mirror != nil {
+					a.Mirror.Release()
+				}
+			}
+			b.View.QueryNode[0].Partitions[0].SegmentIds = []int64{200, 201}
+			switch op {
+			case "incompatible schema":
+				b.Meta.SchemaVersion = 7
+			case "incompatible collection":
+				b.Meta.CollectionId = 2
+			}
+			patch := mockey.Mock((*snview.SNQueryViewHandler).AcquireUpViewForPlanning).To(func(_ *snview.SNQueryViewHandler, _ context.Context, _ qviews.ShardID, _ *int32, bypass bool) (*snview.QueryViewLease, error) {
+				require.Equal(t, op == "sealed", bypass)
+				if !bypass {
+					refs++
+					a.Mirror = b
+				}
+				return a, nil
+			}).Build()
+			defer patch.UnPatch()
+			calls := 0
+			visibility := mockey.Mock((*queryresource.QueryRuntime).WaitMVCCVisible).To(func(_ *queryresource.QueryRuntime, planCtx context.Context, growing, transforming uint64) error {
+				calls++
+				require.EqualValues(t, 42, growing)
+				require.EqualValues(t, 41, transforming)
+				if calls == 2 {
+					switch op {
+					case "failed mirror":
+						return context.DeadlineExceeded
+					case "writer sealed":
+						seal()
+						<-planCtx.Done()
+						return planCtx.Err()
+					case "caller canceled":
+						cancelCaller()
+						return planCtx.Err()
+					}
+				}
+				return nil
+			}).Build()
+			defer visibility.UnPatch()
+			parts := mockey.Mock((*queryresource.QueryRuntime).ResolvePartitions).Return([]int64{10}, nil).Build()
+			defer parts.UnPatch()
+			optimize := mockey.Mock(mockey.GetMethod(optimizer.NewNoopGlobalOptimizer(), "OptimizeSearch")).Return(optimizer.SearchOptimization{}, nil).Build()
+			defer optimize.UnPatch()
+			timeout := "173ms"
+			var wantTimeout int64 = 173
+			if op == "hybrid" {
+				timeout = "250us"
+				wantTimeout = 1
+			}
+			if op == "retrieve" {
+				timeout = "0s"
+				wantTimeout = 0
+			}
+			key := paramtable.Get().QueryViewCfg.MirroringLinearTimeout.Key
+			require.NoError(t, paramtable.Get().Save(key, timeout))
+			t.Cleanup(func() { paramtable.Get().Reset(key) })
+			mvcc := &viewpb.QueryPlanMVCC{GrowingTimetick: 42, TransformingTimetick: 41}
+			req := &viewpb.GetQueryPlanRequest{CollectionId: 1, ShardId: qviews.NewShardIDFromQVMeta(a.Meta).IntoProto(), Mvcc: &viewpb.GetQueryPlanRequest_QueryPlanMvcc{QueryPlanMvcc: mvcc}}
+			if op == "search" || op == "hybrid" {
+				search := &internalpb.SearchRequest{SerializedExprPlan: []byte("expr")}
+				if op == "hybrid" {
+					search.IsAdvanced = true
+					search.SubReqs = []*internalpb.SubSearchRequest{{PlaceholderGroup: []byte("vector")}}
+				}
+				req.Request = &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: search}
+			} else {
+				req.Request = &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{LegacyRetrieveRequest: &internalpb.RetrieveRequest{IgnoreGrowing: op == "sealed", SerializedExprPlan: []byte("expr")}}
+			}
+			w := &walAdaptorImpl{writerCtx: writer, roWALAdaptorImpl: &roWALAdaptorImpl{availableCtx: t.Context(), lifetime: typeutil.NewLifetime()}, queryViewHandler: &snview.SNQueryViewHandler{}, viewResourceManager: &vchannel.PChannelRecoveryManager{}}
+			resp, err := w.GetQueryPlan(caller, req)
+			require.Zero(t, refs)
+			if op == "writer sealed" || op == "caller canceled" {
+				require.Nil(t, resp)
+				require.False(t, renewedA || renewedB)
+				require.Equal(t, 2, calls)
+				if op == "writer sealed" {
+					require.NoError(t, caller.Err())
+					require.True(t, viewerror.AsViewError(err).IsOnShutdown())
+				} else {
+					require.ErrorIs(t, err, context.Canceled)
+				}
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, renewedA)
+			require.EqualValues(t, 1, resp.Primary.Plan.GetVersion().GetQueryVersion())
+			require.EqualValues(t, 1, resp.Primary.Plan.GetWorkNodes()[0].GetQueryNode().GetNodeId())
+			dual := op == "search" || op == "hybrid" || op == "retrieve"
+			require.Equal(t, dual, renewedB)
+			require.Equal(t, dual, resp.Mirror != nil)
+			if dual {
+				require.Equal(t, 2, calls)
+				require.Equal(t, viewpb.MirrorExecution_RACE_FIRST_WIN, resp.Mirror.Mode)
+				require.Equal(t, wantTimeout, resp.Mirror.WarmupTimeoutMs)
+				if op != "retrieve" {
+					require.Equal(t, 1, optimize.Times())
+					require.NotSame(t, resp.Primary.Plan.GetLegacySearchRequest(), resp.Mirror.Target.Plan.GetLegacySearchRequest())
+				} else {
+					require.NotSame(t, resp.Primary.Plan.GetLegacyRetrieveRequest(), resp.Mirror.Target.Plan.GetLegacyRetrieveRequest())
+				}
+				mirror := resp.Mirror.Target
+				require.True(t, proto.Equal(mvcc, mirror.Plan.Mvcc))
+				require.True(t, proto.Equal(resp.Primary.Plan.Mvcc, mirror.Plan.Mvcc))
+				require.EqualValues(t, 2, mirror.Plan.GetWorkNodes()[0].GetQueryNode().GetNodeId())
+				require.EqualValues(t, 2, mirror.Plan.Version.QueryVersion)
+				require.NotSame(t, resp.Primary.ClientOptimizeInfo, mirror.ClientOptimizeInfo)
+				if op == "search" {
+					require.EqualValues(t, 1, resp.Primary.ClientOptimizeInfo.SearchOptimization.SealedSegmentCount)
+					require.EqualValues(t, 2, mirror.ClientOptimizeInfo.SearchOptimization.SealedSegmentCount)
+				}
+				require.NoError(t, qviews.RestoreQueryPlanPayloads(resp, req))
+				require.True(t, proto.Equal(resp.Primary.Plan.GetLegacySearchRequest(), mirror.Plan.GetLegacySearchRequest()))
+				require.True(t, proto.Equal(resp.Primary.Plan.GetLegacyRetrieveRequest(), mirror.Plan.GetLegacyRetrieveRequest()))
+			}
 		})
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	grpcstatus "google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
@@ -29,9 +30,17 @@ import (
 // than creating an already-encoded routing error in the client test.
 func TestQueryViewNodeNotMatchWire(t *testing.T) {
 	serverCalls := atomic.Int32{}
+	mvcc := &viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 99}
+	response := &viewpb.GetQueryPlanResponse{
+		Primary: &viewpb.PlannedQuery{Plan: &viewpb.QueryPlan{Version: &viewpb.QueryViewVersion{QueryVersion: 1}, Mvcc: mvcc}},
+		Mirror: &viewpb.MirrorExecution{
+			Target:          &viewpb.PlannedQuery{Plan: &viewpb.QueryPlan{Version: &viewpb.QueryViewVersion{QueryVersion: 2}, Mvcc: mvcc}},
+			WarmupTimeoutMs: 125,
+		},
+	}
 	conn := newQueryViewTestConn(t, func(ctx context.Context, req any) (any, error) {
 		serverCalls.Add(1)
-		return &viewpb.GetQueryPlanResponse{}, nil
+		return response, nil
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -54,8 +63,9 @@ func TestQueryViewNodeNotMatchWire(t *testing.T) {
 	require.Zero(t, serverCalls.Load(), "validation must reject before executing a query")
 
 	matchingCtx := metadata.AppendToOutgoingContext(ctx, pkginterceptor.ServerIDKey, "1683")
-	_, err := viewpb.NewQueryPlanServiceClient(conn).GetQueryPlan(matchingCtx, &viewpb.GetQueryPlanRequest{})
+	got, err := viewpb.NewQueryPlanServiceClient(conn).GetQueryPlan(matchingCtx, &viewpb.GetQueryPlanRequest{})
 	require.NoError(t, err)
+	require.True(t, proto.Equal(response, got))
 	require.EqualValues(t, 1, serverCalls.Load())
 
 	// Streaming RPCs retain their existing StreamingError dialect.
