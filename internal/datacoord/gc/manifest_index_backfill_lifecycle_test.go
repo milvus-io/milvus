@@ -30,18 +30,32 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	metastorekv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
+
+func newGCBackfillMeta(t *testing.T) *meta.Meta {
+	t.Helper()
+	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
+	m := index.BootMigrationMeta(t, catalog, meta.RestartCollID)
+	// Keep migration aliases and the old local manifest under the same root.
+	root := t.TempDir()
+	m.ChunkManager = meta.MetadataOnlyCopyManager{ChunkManager: storage.NewLocalChunkManager(objectstorage.RootPath(root))}
+	index.SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
+	base := path.Join(root, "files/insert_log", metautil.JoinIDPath(meta.RestartCollID, index.RestartPartID, meta.RestartSegID))
+	require.NoError(t, m.UpdateSegmentsInfo(t.Context(), meta.UpdateManifest(meta.RestartSegID, packed.MarshalManifestPath(base, 1))))
+	return m
+}
 
 func TestManifestIndexBackfillGCRechecksLegacyObservation(t *testing.T) {
 	meta.WithSegmentIndexManifestWrites(t, false)
 	store := meta.NewFakeManifestStore(t)
 	ctx := context.TODO()
-	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
-	m := index.BootMigrationMeta(t, catalog, meta.RestartCollID)
-	index.SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
+	m := newGCBackfillMeta(t)
 	observed := m.GetSegment(ctx, meta.RestartSegID)
 	record, _ := m.IndexCatalog.(*index.IndexMeta).GetIndexJob(meta.RestartBuildID)
 	gc := NewGarbageCollector(m, nil, GcOption{Cli: m.ChunkManager, IndexMeta: m.IndexCatalog.(*index.IndexMeta)})

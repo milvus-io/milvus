@@ -57,6 +57,15 @@ the Guard rather than recursively acquiring it. No Guard encloses an entire
 GC round or collection-wide object scan. Slow IO can still extend a unit's
 hold time; further splitting requires a durable retirement protocol.
 
+Nested deletes inherit collection scope only for verified children. For a
+legacy local V3 segment this includes its validated manifest base and
+segment-rooted index files under that exact base. A build-rooted V0 key
+without IndexMeta can use the segment record when its partition and segment
+match. Unknown owners still require cluster admission. Each delete rechecks
+Snapshot references, including when the collection is dropping or gone.
+Skipped deletes retain the metadata needed to retry. Only successful removal
+or confirmed absence allows the corresponding record to be discarded.
+
 Index GC tries its Broadcaster guard once before local snapshot admission.
 A conflict at either guard defers the index deletion immediately. The
 V0 orphan sweep uses the exclusive cluster key when it only knows the BuildID.

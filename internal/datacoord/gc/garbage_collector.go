@@ -1589,8 +1589,7 @@ func (gc *GarbageCollector) RemoveDroppedSegmentFiles(ctx context.Context, clone
 			log.Warn(ctx, "GC V3 segment remove index files failed", mlog.Err(err))
 			return err
 		}
-		prefix := strings.TrimSuffix(basePath, "/") + "/"
-		if err := gc.removeResourcePrefix(ctx, prefix); err != nil && !copysegment.IsAbsentLocalPrefix(gc.Option.Cli, prefix, err) {
+		if err := gc.removeResourcePrefix(ctx, basePath, cloned.GetCollectionID(), cloned.GetID()); err != nil && !copysegment.IsAbsentLocalPrefix(gc.Option.Cli, basePath, err) {
 			log.Warn(ctx, "GC V3 segment remove basePath failed",
 				mlog.String("basePath", basePath),
 				mlog.Err(err))
@@ -1888,23 +1887,21 @@ func getJSONKeyLogs(sinfo *meta.SegmentInfo, gc *GarbageCollector) map[string]st
 	return jsonkeyLogs
 }
 
-// removeObjectFiles remove file from oss storage, return error if any log failed to remove.
+// RemoveObjectFiles precedes metadata retirement. Only a successful delete or
+// a confirmed missing key lets the caller discard its retry record.
 func (gc *GarbageCollector) RemoveObjectFiles(ctx context.Context, filePaths map[string]struct{}) error {
 	futures := make([]*conc.Future[struct{}], 0)
 	for filePath := range filePaths {
 		filePath := filePath
 		future := gc.Option.RemoveObjectPool.Submit(func() (struct{}, error) {
-			_, err := gc.removeResourceFile(ctx, filePath)
-			// ignore the error Key Not Found
-			if err != nil {
-				if !errors.Is(err, merr.ErrIoKeyNotFound) {
-					return struct{}{}, err
-				}
-				mlog.Info(ctx, "remove log failed, key not found, may be removed at previous GC, ignore the error",
-					mlog.String("path", filePath),
-					mlog.Err(err))
+			removed, err := gc.removeResourceFile(ctx, filePath)
+			if errors.Is(err, merr.ErrIoKeyNotFound) {
+				return struct{}{}, nil
 			}
-			return struct{}{}, nil
+			if err == nil && !removed {
+				return struct{}{}, merr.WrapErrServiceNotReadyMsg("GC deferred removal of a protected file")
+			}
+			return struct{}{}, err
 		})
 		futures = append(futures, future)
 	}

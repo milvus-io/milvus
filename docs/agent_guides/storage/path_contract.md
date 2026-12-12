@@ -163,7 +163,13 @@ GC checks the current manifest after a task lookup misses. A new snapshot
 blocks index reclamation from revision selection through pin publication.
 Queued deletes check pins again before removing files. Dropped-segment GC
 clears index readiness before removing files and keeps the manifest and task
-rows for retry.
+rows for retry. If deletion is deferred by a resource lock or a snapshot pin,
+retain those records until removal succeeds or the object is confirmed absent.
+For recorded deletes, the owning segment can identify a V0 file after its
+index record is gone. Verify its segment and partition under the storage root.
+For an empty root or `.`, use the relative object key without a leading slash.
+Legacy V2 files must also match the exact segment base in the manifest.
+Unresolved owners cannot inherit a collection's deletion permit.
 
 V0 orphan GC freezes its listed directories before reading Copy ownership once.
 It then checks installed rows and scans published summaries once. A live

@@ -24,16 +24,13 @@ import (
 
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
-	metastorekv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 )
 
 func TestManifestIndexMigrationRetainsLayoutAliases(t *testing.T) {
 	meta.NewFakeManifestStore(t)
-	catalog := metastorekv.NewCatalog(meta.NewMetaMemoryKV(), "", "")
-	m := index.BootMigrationMeta(t, catalog, meta.RestartCollID)
-	index.SeedLegacyBackfillRecord(t, m, meta.RestartSegID, meta.RestartBuildID)
+	m := newGCBackfillMeta(t)
 	ctx := context.Background()
 	segment := m.GetSegment(ctx, meta.RestartSegID)
 	record, _ := m.IndexCatalog.(*index.IndexMeta).GetIndexJob(meta.RestartBuildID)
