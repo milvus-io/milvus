@@ -42,6 +42,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments/state"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -477,6 +478,11 @@ func NewSegment(ctx context.Context,
 	*/
 	if loadInfo.GetLevel() == datapb.SegmentLevel_L0 {
 		return NewL0Segment(collection, segmentType, version, loadInfo)
+	}
+	if segmentType == SegmentTypeSealed {
+		if err := checkMilvusTableColumnGroups(collection.Schema(), loadInfo); err != nil {
+			return nil, err
+		}
 	}
 
 	base, err := newBaseSegment(collection, segmentType, version, loadInfo)
@@ -1320,6 +1326,21 @@ func (s *LocalSegment) Load(ctx context.Context) error {
 	return nil
 }
 
+// checkMilvusTableColumnGroups rejects a milvus-table segment whose column
+// groups segcore would read through this cluster's own storage. A target
+// imported before the import checked source paths may name such files. Run it
+// before load info reaches segcore.
+func checkMilvusTableColumnGroups(schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) error {
+	if !typeutil.NewStorageColumnResolver(schema).IsMilvusTable() {
+		return nil
+	}
+	return packed.CheckMilvusTableColumnGroupPaths(info.GetManifestPath(), createStorageConfig(), packed.ExternalSpecContext{
+		CollectionID: info.GetCollectionID(),
+		Source:       schema.GetExternalSource(),
+		Spec:         schema.GetExternalSpec(),
+	})
+}
+
 func (s *LocalSegment) Reopen(ctx context.Context, newLoadInfo *querypb.SegmentLoadInfo) error {
 	return s.reopen(ctx, newLoadInfo, nil)
 }
@@ -1344,6 +1365,9 @@ func (s *LocalSegment) reopen(ctx context.Context, newLoadInfo *querypb.SegmentL
 	}
 
 	schema, schemaVersion := s.collection.SchemaAndSegcoreVersion()
+	if err := checkMilvusTableColumnGroups(schema, newLoadInfo); err != nil {
+		return err
+	}
 	err := s.csegment.Reopen(ctx, &segcore.ReopenRequest{
 		LoadInfo:      newLoadInfo,
 		Schema:        schema,

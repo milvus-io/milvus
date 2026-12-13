@@ -263,6 +263,9 @@ func TestReopenSegmentsExternalDeltalogs(t *testing.T) {
 			defer resourcePatch.UnPatch()
 			freePatch := mockey.Mock((*segmentLoader).freeRequestResource).Return().Build()
 			defer freePatch.UnPatch()
+			// The target manifest is not written; its column groups are not under test.
+			columnGroupPatch := mockey.Mock(packed.CheckMilvusTableColumnGroupPaths).Return(nil).Build()
+			defer columnGroupPatch.UnPatch()
 
 			injected := merr.Wrap(merr.ErrIoTooManyRequests, "injected reopen failure")
 			if scenario.permanent {
@@ -409,6 +412,9 @@ func TestReopenSegmentsSkipsReplayForUnchangedDeltaSource(t *testing.T) {
 	defer resourcePatch.UnPatch()
 	freePatch := mockey.Mock((*segmentLoader).freeRequestResource).Return().Build()
 	defer freePatch.UnPatch()
+	// The target manifest is not written; its column groups are not under test.
+	columnGroupPatch := mockey.Mock(packed.CheckMilvusTableColumnGroupPaths).Return(nil).Build()
+	defer columnGroupPatch.UnPatch()
 	coreCalls := 0
 	corePatch := mockey.Mock((*reopenTestCore).Reopen).To(
 		func(_ *reopenTestCore, _ context.Context, _ *segcore.ReopenRequest) error {
@@ -604,6 +610,73 @@ func TestLoadDeltalogsExternalRealPKManifestRejectsTargetDeltas(t *testing.T) {
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "real-PK manifest must not contain target-owned deltalog")
 	assert.EqualValues(t, 0, readerCalled.Load())
+}
+
+// Source deltalogs that a reader would open through this cluster's own storage
+// fail the load, including in a target manifest written before the import
+// checked them.
+func TestLoadDeltalogsExternalRealPKManifestRejectsSourceDeltasInClusterStorage(t *testing.T) {
+	paramtable.Init()
+	initcore.InitExecExpressionFunctionFactory()
+	ctx := context.Background()
+
+	collectionID := int64(1000)
+	schema := milvusTableCollectionSchema(false)
+	schema.ExternalSource = "s3://source-bucket/snapshots/100/metadata/200.json"
+
+	manager := NewManager()
+	err := manager.Collection.PutOrRef(collectionID, schema, nil, &querypb.LoadMetaInfo{
+		LoadType:     querypb.LoadType_LoadCollection,
+		CollectionID: collectionID,
+	})
+	if !assert.NoError(t, err) {
+		return
+	}
+	defer manager.Collection.Unref(collectionID, 1)
+
+	loader := &segmentLoader{manager: manager}
+	manifestPath := packed.MarshalManifestPath("files/insert_log/100/200/300", 1)
+
+	for _, deltaPath := range []string{
+		// A URI of the extfs bucket whose key starts with '/', as the manifest
+		// reader returns it after stripping the bucket.
+		"/files/insert_log/1/_delta/100",
+		// A URI that milvus-storage cannot parse.
+		"s3://source-bucket//files/insert_log/1/_delta/100",
+		// The same two forms of a legacy L0 deltalog.
+		"/files/delta_log/1/2/3/100",
+		"s3://source-bucket//files/delta_log/1/2/3/100",
+	} {
+		t.Run(deltaPath, func(t *testing.T) {
+			segment := &deltaLoadTestSegment{id: 3000, collectionID: collectionID}
+			patchSourceDeltalogs := mockey.Mock(packed.GetDeltaLogsFromManifestWithExtfs).
+				Return([]*datapb.FieldBinlog{{
+					Binlogs: []*datapb.Binlog{{LogPath: deltaPath, EntriesNum: 1}},
+				}}, nil).
+				Build()
+			defer patchSourceDeltalogs.UnPatch()
+
+			readerCalled := atomic.NewInt32(0)
+			patchReader := mockey.Mock(storage.NewDeltalogReader).To(
+				func(_ context.Context, pkType schemapb.DataType, paths []string, option ...storage.RwOption) (storage.RecordReader, error) {
+					readerCalled.Inc()
+					return eofRecordReader{}, nil
+				},
+			).Build()
+			defer patchReader.UnPatch()
+
+			err := loader.loadDeltalogs(ctx, segment, &querypb.SegmentLoadInfo{
+				SegmentID:    segment.id,
+				CollectionID: collectionID,
+				ManifestPath: manifestPath,
+			})
+
+			assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+			assert.ErrorContains(t, err, "external source storage: "+deltaPath)
+			assert.EqualValues(t, 0, readerCalled.Load())
+			assert.Nil(t, segment.deltaData)
+		})
+	}
 }
 
 func (suite *SegmentLoaderSuite) SetupSuite() {
@@ -2128,6 +2201,32 @@ func (suite *SegmentLoaderSuite) TestLoadBloomFilterSetExternalRealPKIgnoresBloo
 	suite.Equal(externalStatsPaths, gotPaths)
 	suite.True(bfs[0].PkCandidateExist())
 	suite.True(bfs[0].MayPkExist(storage.NewLocationsCache(storage.NewInt64PrimaryKey(1))))
+}
+
+// A target imported before the import checked source paths may name stats in
+// this cluster's own storage. No stats file is read once one of them does.
+func (suite *SegmentLoaderSuite) TestLoadBloomFilterSetExternalRealPKRejectsStatsInClusterStorage() {
+	ctx := context.Background()
+	pkFieldID := GetPkField(suite.schema).GetFieldID()
+	for _, statsPath := range []string{
+		fmt.Sprintf("/files/stats_log/1/2/3/%d/1002", pkFieldID),
+		fmt.Sprintf("s3://bucket//source/_stats/bloom_filter.%d/1002", pkFieldID),
+		"",
+	} {
+		suite.Run(statsPath, func() {
+			loadInfo, _, _ := suite.makeExternalRealPKBFLoadInfo(ctx)
+			loadInfo.GetStatslogs()[0].GetBinlogs()[1].LogPath = statsPath
+			readBF := mockey.Mock(packed.ReadFileWithExternalSpec).
+				Return(nil, errors.New("stats must not be read")).Build()
+			defer readBF.UnPatch()
+
+			bfs, err := suite.loader.LoadBloomFilterSetWithSchema(ctx, suite.schema, loadInfo)
+
+			suite.ErrorIs(err, merr.ErrParameterInvalid)
+			suite.Nil(bfs)
+			suite.Zero(readBF.Times())
+		})
+	}
 }
 
 // TestLoadDeltaLogsV1StillUsesPathRead ensures the skip logic does not break
