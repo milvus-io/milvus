@@ -19,7 +19,7 @@ The ordinary broadcast entrance rejects non-primary clusters with `ErrNotPrimary
 1. **Lock**: Acquire ResourceKey locks in sorted order (Domain, then Key). SharedCluster is added automatically.
 2. **Persist**: Stamp BroadcastID, ResourceKeys and the CChannel into the broadcast header, create task in PENDING state, persist to catalog. Once persisted, the broadcast is guaranteed to eventually complete even across crashes.
 3. **Append**: `broadcastScheduler` dispatches the task to a worker that calls `AppendMessages()` to write to all target PChannels. Local Flush aborts incomplete receiving transactions instead of waiting for their source Commit, so ForcePromote uses the existing worker pool.
-4. **FastAck**: If `AckSyncUp` is not set, the broadcaster immediately self-acks all VChannels using the append results (no need to wait for consumer-side ACK). Otherwise, waits for StreamingNode consumers to ACK each VChannel.
+4. **FastAck**: With `AckMode == BroadcastAckModeNone`, the broadcaster self-acks all VChannels using the append results. With SYNC_UP or BARRIER, it waits for the StreamingNode consumer ACK on each VChannel.
 5. **AckCallback**: CChannel ACK enqueues the task into `ackCallbackScheduler`; a broadcast without CChannel is enqueued when all target VChannels have ACKed. The callback executes only after all VChannels are ACKed. For tasks with conflicting ResourceKeys, callbacks execute in CChannel TimeTick order. Callbacks retry with exponential backoff until success.
 6. **Tombstone & GC**: After callbacks complete, task transitions to TOMBSTONE. `tombstoneScheduler` removes checkpoint-eligible tasks when their TTL expires or their count exceeds `maxCount`, evicting smaller BroadcastIDs first for count pressure (see below).
 
@@ -97,6 +97,8 @@ WAL checkpoints cannot make their missing positions known. They continue to
 participate in periodic GC checks, with the associated catalog-read cost.
 
 GC runs on `checkInternal` ticks, rather than on each newly enqueued tombstone.
+The ACK scheduler releases its resource keys after persisting TOMBSTONE and
+before acquiring the tombstone queue mutex.
 Completed callbacks enqueue into an unbounded `typeutil.MultipartQueue` protected
 by a short mutex. Enqueue records the age timestamp while holding that mutex,
 preserving FIFO age order across concurrent callbacks. At each GC tick, the
@@ -156,11 +158,11 @@ prevents the overlapping completed prefix from generating new broadcast ACKs
 after tombstone GC. RecoveryBarrier recognition and the retained live scanner
 remain unchanged; ordinary readers are unaffected.
 
-When migrating legacy recovery metadata, the inclusive DataCoord seek timestamp
-must not be treated as a completed WAL prefix. The final migrated V2 checkpoint
-keeps the safe physical start but sets its global TimeTick to zero; replay then
-establishes the actual completed prefix. Until the persisted checkpoint advances,
-this GC gate retains tombstones. Component and control frontiers are preserved.
+GC uses only published V2 checkpoints. A V1 checkpoint can still rewind to
+an earlier inclusive DataCoord seek, even before migration saves its replay
+anchor. GC retains every tombstone involving that PChannel throughout migration.
+The first V2 checkpoint has a zero TimeTick. The tombstone becomes eligible
+when replay publishes a completed TimeTick past its ACK on every channel.
 
 The checkpoint proves completion of the consuming ACK needed to advance that
 prefix. It does not drain all historical RPC attempts. Retaining eligible
@@ -233,7 +235,7 @@ PENDING → TOMBSTONE → DONE (removed from catalog)
 REPLICATED → TOMBSTONE → DONE (removed from catalog)
 ```
 
-- **PENDING**: Created, awaiting WAL append and ACK. After append, FastAck self-acks all VChannels immediately (unless `AckSyncUp` is set, in which case waits for consumer-side ACK).
+- **PENDING**: Created, awaiting WAL append and ACK. After append, FastAck self-acks all VChannels immediately in NONE mode. SYNC_UP and BARRIER wait for consuming-side ACK.
 - **REPLICATED**: Task created on secondary cluster from replicated ImmutableMessage (no resource lock held). Execution order guaranteed by CChannel TimeTick ordering in `ackCallbackScheduler`.
 - **TOMBSTONE**: All ACK callbacks complete, resource locks released. Awaiting GC.
 - **DONE**: Removed from catalog.
@@ -250,3 +252,11 @@ automatically includes CChannel; its copy has no data to flush. The business-cha
 waits for both L1 and L0 completion, without waiting for global recovery checkpoint
 publication. Flush returns an empty pending segment list and preserves the existing
 flushed-segment listing. See [Flush API completion](../../../design-docs/design_docs/wal/broadcast_ack_module.md#flush-api-completion).
+
+## Consuming ACK order
+
+StreamingNode preserves FIFO order within each VChannel and the CChannel.
+A PChannel-level copy orders every lane on its PChannel. BARRIER also fences
+later L1/L0 output in the copy's scope until its local ACK succeeds. Ordinary
+control copies have no data fence. Coordinator resource keys continue to order
+callback execution. See [Broadcast ACK ordering modes](../../../design-docs/design_docs/wal/broadcast_ack_mode.md).

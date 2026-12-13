@@ -25,7 +25,7 @@ import (
 // schema-derived index / sort / stats / schema requirements, then evaluates a
 // candidate member against the same sources of truth the async pipeline uses:
 //
-//   - data: the segment is Flushed/Flushing with a data footprint (binlogs or a
+//   - data: the segment has rows and is Flushed/Flushing with a footprint (binlogs or a
 //     V3 manifest);
 //   - index: every target index on the collection is Finished for the segment,
 //     unless the collection has no index requirement or the small sorted-leaf
@@ -33,7 +33,7 @@ import (
 //   - sort: the segment carries the sorted flag when sort compaction is enabled
 //     and the collection is not external;
 //   - stats: text / JSON-key stats have been written back (the same needDo*
-//     predicates the statsInspector uses to schedule tasks);
+//     artifact checks also used by statsInspector, without scheduling gates);
 //   - schema: the segment's SchemaVersion is not behind the collection's.
 //
 // A segment is "ready" when every term passes. Ready never reads IsInvisible:
@@ -90,13 +90,12 @@ func (m *Meta) PrepareReadiness(collection *CollectionInfo) *segmentReadiness {
 	for _, field := range vectorFields {
 		vectorFieldIDs = append(vectorFieldIDs, field.GetFieldID())
 	}
-	// Text and JSON key stats are only built on top-level fields.
-	for _, field := range collection.Schema.GetFields() {
-		h := typeutil.CreateFieldSchemaHelper(field)
-		if h.EnableMatch() {
+	// Include match-enabled VarChar struct sub-fields in text readiness.
+	for _, field := range typeutil.GetAllFieldSchemas(collection.Schema) {
+		if typeutil.IsTextMatchEnabled(field) {
 			r.textStatsFieldIDs = append(r.textStatsFieldIDs, field.GetFieldID())
 		}
-		if h.EnableJSONKeyStatsIndex() && Params.CommonCfg.EnabledJSONKeyStats.GetAsBool() {
+		if typeutil.IsJSONType(field.GetDataType()) && Params.CommonCfg.EnabledJSONKeyStats.GetAsBool() {
 			r.jsonKeyStatsFieldIDs = append(r.jsonKeyStatsFieldIDs, field.GetFieldID())
 		}
 	}
@@ -113,6 +112,8 @@ func (m *Meta) PrepareReadiness(collection *CollectionInfo) *segmentReadiness {
 		r.HasIndex = true
 		r.TargetFieldIDs = append(r.TargetFieldIDs, vectorFieldIDs...)
 		if len(vectorFieldIDs) == 0 || Params.DataCoordCfg.DVForceAllIndexReady.GetAsBool() {
+			// Keep unresolved definitions in this prepared target set. Their
+			// classification may become physical after the schema cache warms.
 			for _, index := range m.IndexCatalog.GetIndexesForCollection(collection.ID, "") {
 				r.TargetFieldIDs = append(r.TargetFieldIDs, index.FieldID)
 			}
@@ -141,11 +142,11 @@ func (r *segmentReadiness) Predicate() func(*SegmentInfo) bool {
 	return r.Ready
 }
 
-// dataReady requires the segment to be in a flush state with a data footprint.
+// dataReady requires a nonempty segment in a flush state with a data footprint.
 // It deliberately does NOT require !IsInvisible: staged members are still
 // invisible through STAGED→READY and the flip happens at publish.
 func (r *segmentReadiness) DataReady(segment *SegmentInfo) bool {
-	if !IsFlushState(segment.GetState()) {
+	if !IsFlushState(segment.GetState()) || segment.GetNumOfRows() <= 0 {
 		return false
 	}
 	return len(segment.GetBinlogs()) > 0 || segment.GetManifestPath() != ""
@@ -177,7 +178,7 @@ func (r *segmentReadiness) segmentIndexed(segment *SegmentInfo) bool {
 // MinSegmentNumRowsToEnableIndex threshold may serve queries without an index
 // (mirrors retrieveQuerySegments, handler.go).
 func (r *segmentReadiness) smallExempt(segment *SegmentInfo) bool {
-	return (segment.GetIsSorted() || segment.GetIsSortedByNamespace()) &&
+	return segment.GetIsSorted() &&
 		segment.GetNumOfRows() < r.minRowsToEnableIndex
 }
 
@@ -187,22 +188,21 @@ func (r *segmentReadiness) SortReady(segment *SegmentInfo) bool {
 	if !r.RequireSorted {
 		return true
 	}
-	return segment.GetIsSorted() || segment.GetIsSortedByNamespace()
+	return segment.GetIsSorted()
 }
 
-// statsReady requires text / JSON-key stats to have converged when the
-// collection declares the corresponding requirement. Convergence uses the same
-// needDo* predicates the statsInspector uses to schedule tasks, so write-time
-// readiness can never drift from what the pipeline actually produces.
+// statsReady checks produced artifacts independently of scheduling eligibility.
+// An unsorted segment that the stats scheduler skips is still missing stats.
 func (r *segmentReadiness) StatsReady(segment *SegmentInfo) bool {
 	if !r.RequireTextStats && !r.RequireJSONKeyStats {
 		return true
 	}
-	allowUnsorted := r.collection.IsExternal()
-	if r.RequireTextStats && NeedDoTextIndex(segment, r.textStatsFieldIDs, allowUnsorted) {
-		return false
+	if r.RequireTextStats {
+		if !hasRequiredTextStats(segment, r.textStatsFieldIDs) {
+			return false
+		}
 	}
-	if r.RequireJSONKeyStats && !r.jsonKeyStatsConverged(segment, allowUnsorted) {
+	if r.RequireJSONKeyStats && !r.jsonKeyStatsConverged(segment) {
 		return false
 	}
 	return true
@@ -212,11 +212,11 @@ func (r *segmentReadiness) StatsReady(segment *SegmentInfo) bool {
 // satisfied for the segment. External collections only build JSON-key stats on
 // V3 manifest segments; a non-buildable segment never gets a task (mirroring
 // statsInspector's capability gate) and is therefore exempt.
-func (r *segmentReadiness) jsonKeyStatsConverged(segment *SegmentInfo, allowUnsorted bool) bool {
+func (r *segmentReadiness) jsonKeyStatsConverged(segment *SegmentInfo) bool {
 	if r.collection.IsExternal() && !CanBuildExternalJSONKeyIndex(segment) {
 		return true
 	}
-	return !NeedDoJSONKeyIndex(segment, r.jsonKeyStatsFieldIDs, allowUnsorted)
+	return hasRequiredJSONKeyStats(segment, r.jsonKeyStatsFieldIDs)
 }
 
 // schemaReady requires the segment to carry the collection's current schema

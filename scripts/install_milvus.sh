@@ -18,13 +18,67 @@
 
 set -e
 
+fips_provider_dir="$PWD/cmake_build/fips_provider/artifacts"
+fips_module_config=fipsmodule-validated.cnf
+fips_provider_config="$PWD/configs/ssl/$fips_module_config"
+if [[ "${MILVUS_FIPS_ENABLED:-OFF}" == "ON" ]]; then
+    if [[ ! -s "$fips_provider_dir/fips.so" || ! -s "$fips_provider_dir/$fips_module_config" ]]; then
+        echo "FIPS install requires the staged OpenSSL provider and integrity configuration" >&2
+        exit 1
+    fi
+fi
+
 mkdir -p "$GOPATH/bin" && cp -f "$PWD/bin/milvus" "$GOPATH/bin/milvus"
 mkdir -p "$LIBRARY_PATH"
 # Preserve linker and SONAME aliases instead of duplicating their library payloads.
 cp -a "$PWD"/internal/core/output/lib/*.dylib* "$LIBRARY_PATH" 2>/dev/null || true
-cp -a "$PWD"/internal/core/output/lib/*.so* "$LIBRARY_PATH" || true
-cp -a "$PWD"/internal/core/output/lib64/*.so* "$LIBRARY_PATH" 2>/dev/null || true
-cp -r "$PWD/internal/core/output/lib/ossl-modules" "$LIBRARY_PATH" 2>/dev/null || true
+shopt -s nullglob
+svs_files=()
+for lib_dir in "$PWD/internal/core/output/lib" "$PWD/internal/core/output/lib64"; do
+    libraries=()
+    for library in "$lib_dir"/*.so*; do
+        if [[ ${library##*/} != libsvs_runtime.so* ]]; then
+            libraries+=("$library")
+        fi
+    done
+    if (( ${#libraries[@]} )); then
+        cp -a "${libraries[@]}" "$LIBRARY_PATH/"
+    fi
+    # A cached native installation may be staged without its CMake build tree.
+    if [[ -f "$lib_dir/libsvs_runtime.so" ]]; then
+        svs_files=("$lib_dir"/libsvs_runtime.so*)
+    fi
+done
+# In reused build trees, the install prefix may still contain a disabled or older SVS.
+manifest="$PWD/cmake_build/install_manifest.txt"
+if [[ -f "$manifest" ]]; then
+    svs_files=()
+    while IFS= read -r path || [[ -n "$path" ]]; do
+        case "${path##*/}" in
+            libsvs_runtime.so*) svs_files+=("$path") ;;
+        esac
+    done < "$manifest"
+fi
+rm -f -- "$LIBRARY_PATH"/libsvs_runtime.so*
+if (( ${#svs_files[@]} )); then
+    cp -a "${svs_files[@]}" "$LIBRARY_PATH/"
+fi
+shopt -u nullglob
+# The plan parser libraries exist for the C++ unit tests, which link them from
+# internal/core/output/lib. Nothing at runtime loads them, so keep them out of
+# the runtime directory, including copies left there by an older installer.
+rm -f "$LIBRARY_PATH"/libmilvus-planparser*
+if [[ "${MILVUS_FIPS_ENABLED:-OFF}" == "ON" ]]; then
+    install -d "$LIBRARY_PATH/ossl-modules"
+    install -m 0644 "$fips_provider_dir/fips.so" "$LIBRARY_PATH/ossl-modules/fips.so"
+    install -m 0644 "$fips_provider_dir/$fips_module_config" "$fips_provider_config"
+    rm -f -- "$LIBRARY_PATH/ossl-modules/legacy.so"
+else
+    if [[ -e "$fips_provider_config" ]]; then
+        rm -f -- "$LIBRARY_PATH/ossl-modules/fips.so" "$fips_provider_config"
+    fi
+    cp -r "$PWD/internal/core/output/lib/ossl-modules" "$LIBRARY_PATH" 2>/dev/null || true
+fi
 for marker in "$PWD/internal/core/output/lib/milvus-sanitizer" "$PWD/internal/core/output/lib64/milvus-sanitizer"; do
     if [[ -f "$marker" ]]; then
         cp "$marker" "$LIBRARY_PATH/"

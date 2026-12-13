@@ -39,6 +39,7 @@ import "C"
 import (
 	"context"
 	"io"
+	"time"
 	"unsafe"
 
 	"github.com/apache/arrow/go/v17/arrow"
@@ -47,8 +48,12 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	sharedsnapshot "github.com/milvus-io/milvus/pkg/v3/snapshotio"
+	snapshotformat "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec/specutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 )
 
 // ExternalReaderContext carries per-collection context needed by the FFI
@@ -286,8 +291,10 @@ func newCStorageConfig(storageConfig *indexpb.StorageConfig) (C.CStorageConfig, 
 		tls_min_version:                 C.CString(tlsMinVersionForStorage(storageConfig.GetSslTlsMinVersion())),
 		use_crc32c_checksum:             C.bool(storageConfig.GetUseCrc32CChecksum()),
 		talon_mode:                      C.uint32_t(storageConfig.GetTalonMode()),
+		talon_enabled_stages:            C.uint32_t(storageConfig.GetTalonEnabledStages()),
 		talon_small_read_threshold:      C.uint32_t(storageConfig.GetTalonSmallReadThreshold()),
 		talon_coordinator:               C.CString(storageConfig.GetTalonCoordinator()),
+		talon_namespace:                 C.CString(storageConfig.GetTalonNamespace()),
 		talon_block_size:                C.uint32_t(storageConfig.GetTalonBlockSize()),
 		talon_max_idle_per_addr:         C.uint32_t(storageConfig.GetTalonMaxIdlePerAddr()),
 		talon_enable_for_external_table: C.bool(storageConfig.GetTalonEnableForExternalTable()),
@@ -307,6 +314,7 @@ func newCStorageConfig(storageConfig *indexpb.StorageConfig) (C.CStorageConfig, 
 		C.free(unsafe.Pointer(cStorageConfig.gcp_credential_json))
 		C.free(unsafe.Pointer(cStorageConfig.tls_min_version))
 		C.free(unsafe.Pointer(cStorageConfig.talon_coordinator))
+		C.free(unsafe.Pointer(cStorageConfig.talon_namespace))
 	}
 }
 
@@ -425,8 +433,8 @@ func (r *FFIPackedReader) Release() {
 	r.Close()
 }
 
-func GetManifestHandle(manifestPath string, storageConfig *indexpb.StorageConfig) (loonManifestHandle *C.LoonManifest, err error) {
-	return GetManifestHandleWithExtfs(manifestPath, storageConfig, ExternalSpecContext{})
+func GetManifestHandle(manifestPath string, storageConfig *indexpb.StorageConfig, talonStages ...uint32) (loonManifestHandle *C.LoonManifest, err error) {
+	return GetManifestHandleWithExtfs(manifestPath, storageConfig, ExternalSpecContext{}, talonStages...)
 }
 
 // GetManifestHandleWithExtfs opens a StorageV3 manifest with optional extfs
@@ -436,14 +444,34 @@ func GetManifestHandleWithExtfs(
 	manifestPath string,
 	storageConfig *indexpb.StorageConfig,
 	extfs ExternalSpecContext,
+	talonStages ...uint32,
 ) (loonManifestHandle *C.LoonManifest, err error) {
+	return getManifestHandle(context.Background(), manifestPath, storageConfig, extfs, nil, talonStages...)
+}
+
+func getManifestHandle(
+	ctx context.Context,
+	manifestPath string,
+	storageConfig *indexpb.StorageConfig,
+	extfs ExternalSpecContext,
+	timing *manifestReadTiming,
+	talonStages ...uint32,
+) (loonManifestHandle *C.LoonManifest, err error) {
+	totalTimer := manifestTotal.Begin()
+	defer totalTimer.EndError(&err)
 	manifest, err := ParseManifestPath(manifestPath)
 	if err != nil {
 		return nil, merr.Wrap(err, "failed to parse manifest path")
 	}
-	mlog.Debug(context.TODO(), "GetManifest", mlog.String("manifestPath", manifestPath), mlog.String("basePath", manifest.BasePath), mlog.Int64("version", manifest.ManifestVersion))
+	mlog.Debug(ctx, "GetManifest", mlog.String("manifestPath", manifestPath), mlog.String("basePath", manifest.BasePath), mlog.Int64("version", manifest.ManifestVersion))
 
-	cProperties, err := MakePropertiesFromStorageConfig(storageConfig, nil)
+	propertiesTimer := manifestProperties.Begin()
+	propertiesStartedAt := time.Now()
+	cProperties, err := MakePropertiesFromStorageConfig(storageConfig, nil, talonStages...)
+	if timing != nil {
+		timing.durations[manifestReadProperties] = time.Since(propertiesStartedAt)
+	}
+	propertiesTimer.End(err)
 	if err != nil {
 		return nil, err
 	}
@@ -451,8 +479,49 @@ func GetManifestHandleWithExtfs(
 	if err := injectExternalSpecProperties(cProperties, extfs.CollectionID, extfs.Source, extfs.Spec); err != nil {
 		return nil, merr.Wrap(err, "inject extfs")
 	}
-	return openManifest(manifest, cProperties)
+	return openManifest(ctx, manifest, cProperties, timing)
+}
+
+// ReadManifestFiles opens the pinned StorageV3 manifest revision through the
+// server transaction path (retaining process-wide manifestFFI CGO limits,
+// stage-aware Talon properties, recorded manifest size, and read metrics) and
+// projects its paths into Go-owned inventory before freeing the native handle.
+func ReadManifestFiles(ctx context.Context, manifestPath string, config *indexpb.StorageConfig) (*snapshotformat.NativeManifestFiles, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	base, version, err := UnmarshalManifestPath(manifestPath)
+	if err != nil {
+		return nil, merr.WrapErrDataIntegrity(err, "invalid manifest descriptor")
+	}
+	if base == "" || version < 0 {
+		return nil, merr.WrapErrDataIntegrityMsg("manifest inventory requires a base and pinned revision")
+	}
+	if version == ManifestEarliest {
+		return &snapshotformat.NativeManifestFiles{}, nil
+	}
+	manifest, err := getManifestHandle(ctx, manifestPath, config, ExternalSpecContext{}, nil)
+	if err != nil {
+		return nil, err
+	}
+	if manifest == nil {
+		return nil, merr.WrapErrDataIntegrityMsg("manifest inventory returned nil handle")
+	}
+	defer C.loon_manifest_destroy(manifest)
+	files, err := sharedsnapshot.ProjectNativeManifestFiles(unsafe.Pointer(manifest), manifestPath)
+	if err != nil {
+		return nil, err
+	}
+	files.ManifestFile = storagev2.ManifestObjectPath(base, version)
+	return files, nil
 }
 
 // Ensure FFIPackedReader implements array.RecordReader interface
 // var _ array.RecordReader = (*FFIPackedReader)(nil)
+
+var (
+	manifestTotal      = stage.New("storage", "manifest", "total")
+	manifestProperties = stage.New("storage", "manifest", "properties")
+	manifestBegin      = stage.New("storage", "manifest", "transaction_begin")
+	manifestGet        = stage.New("storage", "manifest", "get_manifest")
+)

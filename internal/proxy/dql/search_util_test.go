@@ -20,6 +20,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -30,6 +31,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestSearchTaskCheckNqMalformedPlaceholder(t *testing.T) {
@@ -99,6 +102,142 @@ func TestSearchTaskCheckNqCompatibility(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, int64(2), nq)
 			assert.Equal(t, nq, task.request.GetNq())
+		})
+	}
+}
+
+// A declared nq that disagrees with the placeholder group is refused by the
+// Proxy; it used to be forwarded and fail on a query node.
+func TestSearchTaskCheckNqMismatch(t *testing.T) {
+	placeholder, err := proto.Marshal(&commonpb.PlaceholderGroup{
+		Placeholders: []*commonpb.PlaceholderValue{
+			{Tag: "$0", Type: commonpb.PlaceholderType_FloatVector, Values: [][]byte{{0, 0, 0, 0}, {0, 0, 0, 0}}},
+		},
+	})
+	require.NoError(t, err)
+	for _, advanced := range []bool{false, true} {
+		for _, nq := range []int64{1, 3} {
+			request := &milvuspb.SearchRequest{
+				Nq:          nq,
+				SearchInput: &milvuspb.SearchRequest_PlaceholderGroup{PlaceholderGroup: placeholder},
+			}
+			if advanced {
+				request = ConvertHybridSearchToSearch(&milvuspb.HybridSearchRequest{
+					Requests: []*milvuspb.SearchRequest{request},
+				})
+			}
+			task := &SearchTask{
+				SearchRequest: &internalpb.SearchRequest{IsAdvanced: advanced},
+				request:       request,
+			}
+			_, err := task.checkNq(context.Background())
+			require.ErrorIs(t, err, merr.ErrParameterInvalid, "advanced=%v nq=%d", advanced, nq)
+			assert.Contains(t, err.Error(), "does not match the 2 query rows")
+		}
+	}
+
+	// A group the row counter refuses is judged by proto.Unmarshal, with its
+	// error: the counter alone never turns a request away.
+	invalidTag := []byte{0x0a, 0x03, 0x0a, 0x01, 0xff}
+	_, err = resolveNq(1, invalidTag, "failed to unmarshal placeholder group")
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorIs(t, err, proto.Error)
+	_, _, convertErr := ConvertPlaceholderGroup(invalidTag, &schemapb.FieldSchema{DataType: schemapb.DataType_FloatVector})
+	require.Error(t, convertErr, "the pre-existing decode refuses the same bytes")
+
+	// Nothing to compare a declared nq with: left to the query nodes, as before.
+	nq, err := resolveNq(4, nil, "unused")
+	require.NoError(t, err)
+	assert.Equal(t, int64(4), nq)
+}
+
+func TestNormalizeExecuteDQLNQ(t *testing.T) {
+	limit := &paramtable.Get().QuotaConfig.NQLimit
+	previous := limit.SwapTempValue("2")
+	t.Cleanup(func() { limit.SwapTempValue(previous) })
+
+	placeholderInput := func(values ...[]byte) *milvuspb.SearchRequest_PlaceholderGroup {
+		group, err := proto.Marshal(&commonpb.PlaceholderGroup{
+			Placeholders: []*commonpb.PlaceholderValue{
+				{Tag: "$0", Type: commonpb.PlaceholderType_FloatVector, Values: values},
+			},
+		})
+		require.NoError(t, err)
+		return &milvuspb.SearchRequest_PlaceholderGroup{PlaceholderGroup: group}
+	}
+	idInput := func(ids ...int64) *milvuspb.SearchRequest_Ids {
+		return &milvuspb.SearchRequest_Ids{Ids: &schemapb.IDs{
+			IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: ids}},
+		}}
+	}
+
+	row := []byte{0, 0, 0, 0}
+	twoRows := placeholderInput(row, row)
+	malformed := &milvuspb.SearchRequest_PlaceholderGroup{PlaceholderGroup: []byte{0xff}}
+	for _, tc := range []struct {
+		name      string
+		request   *milvuspb.SearchRequest
+		wantNq    int64
+		wantError string
+		wantCause error
+	}{
+		{name: "infer nq", request: &milvuspb.SearchRequest{SearchInput: twoRows}, wantNq: 2},
+		{name: "matching nq", request: &milvuspb.SearchRequest{Nq: 2, SearchInput: twoRows}, wantNq: 2},
+		{
+			name: "mismatched nq", request: &milvuspb.SearchRequest{Nq: 1, SearchInput: twoRows},
+			wantError: "nq 1 does not match the 2 query rows in the placeholder group",
+		},
+		{name: "negative nq", request: &milvuspb.SearchRequest{Nq: -1, SearchInput: twoRows}, wantError: "nq must be nonnegative"},
+		{name: "hybrid", request: &milvuspb.SearchRequest{
+			SearchInput: twoRows, SubReqs: []*milvuspb.SubSearchRequest{{PlaceholderGroup: twoRows.PlaceholderGroup}},
+		}, wantError: "ExecuteDQL supports only ordinary Search requests"},
+		{name: "empty input", request: &milvuspb.SearchRequest{}, wantError: "should be in range [1, 2], but got 0"},
+		{name: "empty group with declared nq", request: &milvuspb.SearchRequest{
+			Nq: 1, SearchInput: &milvuspb.SearchRequest_PlaceholderGroup{},
+		}, wantError: "should be in range [1, 2], but got 0"},
+		{
+			name: "placeholder without rows", request: &milvuspb.SearchRequest{Nq: 1, SearchInput: placeholderInput()},
+			wantError: "should be in range [1, 2], but got 0",
+		},
+		{
+			name: "malformed group", request: &milvuspb.SearchRequest{SearchInput: malformed},
+			wantError: "failed to unmarshal placeholder group", wantCause: proto.Error,
+		},
+		{
+			name: "malformed group with declared nq", request: &milvuspb.SearchRequest{Nq: 1, SearchInput: malformed},
+			wantError: "failed to unmarshal placeholder group", wantCause: proto.Error,
+		},
+		{
+			name: "too many rows", request: &milvuspb.SearchRequest{SearchInput: placeholderInput(row, row, row)},
+			wantError: "should be in range [1, 2], but got 3",
+		},
+		{name: "charge by integer ID count", request: &milvuspb.SearchRequest{Nq: 1, SearchInput: idInput(10, 20)}, wantNq: 2},
+		{name: "charge by string ID count", request: &milvuspb.SearchRequest{SearchInput: &milvuspb.SearchRequest_Ids{
+			Ids: &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{"a", "b"}}}},
+		}}, wantNq: 2},
+		{
+			name: "empty IDs", request: &milvuspb.SearchRequest{Nq: 1, SearchInput: idInput()},
+			wantError: "search by primary key requires at least one ID",
+		},
+		{
+			name: "too many IDs", request: &milvuspb.SearchRequest{Nq: 1, SearchInput: idInput(10, 20, 30)},
+			wantError: "should be in range [1, 2], but got 3",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			declared := tc.request.GetNq()
+			err := NormalizeExecuteDQLNQ(tc.request)
+			if tc.wantError == "" {
+				require.NoError(t, err)
+				require.Equal(t, tc.wantNq, tc.request.GetNq())
+				return
+			}
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.ErrorContains(t, err, tc.wantError)
+			if tc.wantCause != nil {
+				require.ErrorIs(t, err, tc.wantCause)
+			}
+			require.Equal(t, declared, tc.request.GetNq())
 		})
 	}
 }
@@ -300,6 +439,15 @@ func TestSearchInfoDetermineSearchTypeWithPluralGroupByFieldIDs(t *testing.T) {
 	assert.Equal(t, internalpb.SearchType_DEFAULT, info.DetermineSearchType(false))
 }
 
+func TestSearchInfoDetermineSearchTypeWithOrderBy(t *testing.T) {
+	info := &SearchInfo{
+		planInfo:      &planpb.QueryInfo{},
+		orderByFields: []OrderByField{{FieldName: "price"}},
+	}
+
+	assert.Equal(t, internalpb.SearchType_PURE_ANN_SEARCH_NO_FILTER, info.DetermineSearchType(false))
+}
+
 func TestParseGroupByInfoLegacyFieldPrecedence(t *testing.T) {
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 		{FieldID: 101, Name: "brand", DataType: schemapb.DataType_VarChar},
@@ -321,4 +469,189 @@ func TestParseGroupByInfoLegacyFieldPrecedence(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, []int64{101, 102}, info.groupByFieldIds)
 	assert.Equal(t, []string{"brand", "category"}, info.groupByFieldNames)
+}
+
+func TestRankParamsGetSubSearchGroupSize(t *testing.T) {
+	paramtable.Init()
+	key := paramtable.Get().ProxyCfg.HybridSearchGroupSizeFactor.Key
+	defer paramtable.Get().Reset(key)
+
+	var nilParams *rankParams
+	assert.Equal(t, int64(1), nilParams.GetSubSearchGroupSize())
+
+	params := &rankParams{groupByFieldIds: []int64{102}, groupSize: 3}
+	assert.Equal(t, int64(9), params.GetSubSearchGroupSize())
+	assert.Equal(t, int64(3), params.GetGroupSize())
+
+	// strict_group_size still fills groups to group_size; only the number of
+	// entities kept per group grows.
+	strict := &rankParams{groupByFieldIds: []int64{102}, groupSize: 3, strictGroupSize: true}
+	assert.Equal(t, int64(9), strict.GetSubSearchGroupSize())
+
+	paramtable.Get().Save(key, "4")
+	assert.Equal(t, int64(12), params.GetSubSearchGroupSize())
+
+	for _, factor := range []string{"1", "0", "-5"} {
+		paramtable.Get().Save(key, factor)
+		assert.Equal(t, int64(3), params.GetSubSearchGroupSize(), "factor %s", factor)
+	}
+}
+
+func TestSearchIteratorV2CursorRoundTrip(t *testing.T) {
+	iterID := uuid.NewString()
+
+	t.Run("int64 row cursor", func(t *testing.T) {
+		res := &schemapb.SearchResultData{
+			Ids: &schemapb.IDs{
+				IdField: &schemapb.IDs_IntId{
+					IntId: &schemapb.LongArray{Data: []int64{10, 42}},
+				},
+			},
+		}
+		hasPK, pkBytes, elemIdx := lastPageCursorState(res)
+		require.True(t, hasPK)
+		assert.Nil(t, elemIdx)
+		cursor := encodeSearchIterCursor(1.25, schemapb.DataType_Int64, hasPK, pkBytes, elemIdx)
+
+		var topK int64
+		info, err := parseSearchIteratorV2Info([]*commonpb.KeyValuePair{
+			{Key: SearchIterV2Key, Value: "true"},
+			{Key: SearchIterIdKey, Value: iterID},
+			{Key: SearchIterCursorKey, Value: cursor},
+			{Key: SearchIterBatchSizeKey, Value: "4"},
+		}, 0, true, 0, &topK, false)
+		require.NoError(t, err)
+		assert.Equal(t, iterID, info.GetToken())
+		assert.Equal(t, float32(1.25), info.GetLastBound())
+		assert.Equal(t, int64ToBigEndianBytes(42), info.GetLastPrimaryKey())
+		assert.Equal(t, int32(schemapb.DataType_Int64), info.GetPrimaryKeyType())
+		assert.Nil(t, info.LastElementIndex)
+	})
+
+	t.Run("empty string varchar pk preserves hasPK", func(t *testing.T) {
+		res := &schemapb.SearchResultData{
+			Ids: &schemapb.IDs{
+				IdField: &schemapb.IDs_StrId{
+					StrId: &schemapb.StringArray{Data: []string{""}},
+				},
+			},
+		}
+		hasPK, pkBytes, elemIdx := lastPageCursorState(res)
+		require.True(t, hasPK)
+		assert.Empty(t, pkBytes)
+		assert.Nil(t, elemIdx)
+		cursor := encodeSearchIterCursor(0.5, schemapb.DataType_VarChar, hasPK, pkBytes, elemIdx)
+
+		var topK int64
+		info, err := parseSearchIteratorV2Info([]*commonpb.KeyValuePair{
+			{Key: SearchIterV2Key, Value: "true"},
+			{Key: SearchIterIdKey, Value: iterID},
+			{Key: SearchIterCursorKey, Value: cursor},
+			{Key: SearchIterBatchSizeKey, Value: "2"},
+		}, 0, true, 0, &topK, false)
+		require.NoError(t, err)
+		assert.Equal(t, iterID, info.GetToken())
+		assert.NotNil(t, info.LastPrimaryKey)
+		assert.Empty(t, info.GetLastPrimaryKey())
+		assert.Equal(t, int32(schemapb.DataType_VarChar), info.GetPrimaryKeyType())
+	})
+
+	t.Run("empty page omits primary key", func(t *testing.T) {
+		hasPK, pkBytes, elemIdx := lastPageCursorState(&schemapb.SearchResultData{})
+		assert.False(t, hasPK)
+		assert.Nil(t, pkBytes)
+		assert.Nil(t, elemIdx)
+		cursor := encodeSearchIterCursor(2.0, schemapb.DataType_VarChar, hasPK, pkBytes, elemIdx)
+
+		var topK int64
+		info, err := parseSearchIteratorV2Info([]*commonpb.KeyValuePair{
+			{Key: SearchIterV2Key, Value: "true"},
+			{Key: SearchIterIdKey, Value: iterID},
+			{Key: SearchIterCursorKey, Value: cursor},
+			{Key: SearchIterBatchSizeKey, Value: "2"},
+		}, 0, true, 0, &topK, false)
+		require.NoError(t, err)
+		assert.Equal(t, iterID, info.GetToken())
+		assert.Equal(t, float32(2.0), info.GetLastBound())
+		assert.Nil(t, info.LastPrimaryKey)
+		assert.Nil(t, info.PrimaryKeyType)
+		assert.Nil(t, info.LastElementIndex)
+	})
+
+	t.Run("element-level cursor carries element index", func(t *testing.T) {
+		res := &schemapb.SearchResultData{
+			Ids: &schemapb.IDs{
+				IdField: &schemapb.IDs_IntId{
+					IntId: &schemapb.LongArray{Data: []int64{5, 5}},
+				},
+			},
+			ElementIndices: &schemapb.LongArray{Data: []int64{0, 2}},
+		}
+		hasPK, pkBytes, elemIdx := lastPageCursorState(res)
+		require.True(t, hasPK)
+		require.NotNil(t, elemIdx)
+		assert.Equal(t, int32(2), *elemIdx)
+		cursor := encodeSearchIterCursor(1.0, schemapb.DataType_Int64, hasPK, pkBytes, elemIdx)
+
+		var topK int64
+		info, err := parseSearchIteratorV2Info([]*commonpb.KeyValuePair{
+			{Key: SearchIterV2Key, Value: "true"},
+			{Key: SearchIterIdKey, Value: iterID},
+			{Key: SearchIterCursorKey, Value: cursor},
+			{Key: SearchIterBatchSizeKey, Value: "2"},
+		}, 0, true, 0, &topK, false)
+		require.NoError(t, err)
+		assert.Equal(t, iterID, info.GetToken())
+		assert.Equal(t, int64ToBigEndianBytes(5), info.GetLastPrimaryKey())
+		require.NotNil(t, info.LastElementIndex)
+		assert.Equal(t, int32(2), info.GetLastElementIndex())
+	})
+
+	t.Run("legacy uuid token fallback without cursor", func(t *testing.T) {
+		var topK int64
+		info, err := parseSearchIteratorV2Info([]*commonpb.KeyValuePair{
+			{Key: SearchIterV2Key, Value: "true"},
+			{Key: SearchIterIdKey, Value: iterID},
+			{Key: SearchIterBatchSizeKey, Value: "3"},
+			{Key: SearchIterLastBoundKey, Value: "1.5"},
+		}, 0, true, 0, &topK, false)
+		require.NoError(t, err)
+		assert.Equal(t, iterID, info.GetToken())
+		assert.Equal(t, float32(1.5), info.GetLastBound())
+		assert.Nil(t, info.LastPrimaryKey)
+		assert.Nil(t, info.LastElementIndex)
+	})
+
+	t.Run("cursor passed as token is rejected and malformed cursor fails", func(t *testing.T) {
+		cursor := encodeSearchIterCursor(1.0, schemapb.DataType_Int64, true, int64ToBigEndianBytes(7), nil)
+		var topK int64
+		_, err := parseSearchIteratorV2Info([]*commonpb.KeyValuePair{
+			{Key: SearchIterV2Key, Value: "true"},
+			{Key: SearchIterIdKey, Value: cursor},
+			{Key: SearchIterBatchSizeKey, Value: "3"},
+		}, 0, true, 0, &topK, false)
+		assert.Error(t, err)
+
+		_, err = parseSearchIteratorV2Info([]*commonpb.KeyValuePair{
+			{Key: SearchIterV2Key, Value: "true"},
+			{Key: SearchIterIdKey, Value: iterID},
+			{Key: SearchIterCursorKey, Value: "bad-cursor"},
+			{Key: SearchIterBatchSizeKey, Value: "3"},
+		}, 0, true, 0, &topK, false)
+		assert.Error(t, err)
+	})
+
+	t.Run("CompareSearchResultTieKey orders by pk then element index", func(t *testing.T) {
+		a := &schemapb.SearchResultData{
+			Ids:            &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{5, 10}}}},
+			ElementIndices: &schemapb.LongArray{Data: []int64{2, 0}},
+		}
+		b := &schemapb.SearchResultData{
+			Ids:            &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{5, 5}}}},
+			ElementIndices: &schemapb.LongArray{Data: []int64{1, 3}},
+		}
+		assert.False(t, typeutil.CompareSearchResultTieKey(a, 0, b, 0)) // (5,2) > (5,1)
+		assert.True(t, typeutil.CompareSearchResultTieKey(a, 0, b, 1))  // (5,2) < (5,3)
+		assert.False(t, typeutil.CompareSearchResultTieKey(a, 1, b, 1)) // (10,0) > (5,3)
+	})
 }

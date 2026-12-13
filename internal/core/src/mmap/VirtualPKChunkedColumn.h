@@ -23,14 +23,14 @@
 
 #include "common/EasyAssert.h"
 #include "common/VirtualPK.h"
-#include "mmap/ChunkedColumnInterface.h"
+#include "mmap/ChunkStorage.h"
 
 namespace milvus {
 
 // VirtualPKChunkedColumn generates virtual primary keys on-the-fly.
 // Virtual PK format: (truncated_segment_id << 32) | offset
 // This is used for external collections that don't have real PK fields.
-class VirtualPKChunkedColumn : public ChunkedColumnInterface {
+class VirtualPKChunkedColumn : public ChunkStorage {
  public:
     explicit VirtualPKChunkedColumn(int64_t segment_id, int64_t num_rows)
         : segment_id_(segment_id),
@@ -291,16 +291,12 @@ class VirtualPKChunkedColumn : public ChunkedColumnInterface {
         return truncated_segment_id_;
     }
 
- protected:
+ private:
     std::optional<DataType>
     GetDefaultScanDataType() const override {
-        // The system-injected __virtual_pk__ field is always INT64. External
-        // collections with a user-defined VARCHAR primary key load that field
-        // through the regular string column implementation instead.
         return DataType::INT64;
     }
 
- private:
     bool
     ShouldSkipData(const detail::ColumnFilterPtr& filter) const;
 

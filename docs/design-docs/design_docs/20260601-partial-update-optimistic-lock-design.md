@@ -1,5 +1,9 @@
 # MEP: Optimistic CAS for Partial Updates
 
+For a single Upsert body, [CAS autocommit Upsert](wal/partial_update_autocommit.md)
+supersedes the transaction wrapper and transport retry behavior below. Legacy
+CAS Insert and multi-message transactions retain their transaction protocol.
+
 - **Created:** 2026-06-01
 - **Feature DRI:** @weiliu1031
 - **Primary Approver:** @chyezh
@@ -1023,9 +1027,10 @@ PK; it cannot accept a read whose conflicting history was lost.
 TimeTick can reclaim idle-channel records without moving the boundary beyond the
 last actual forgotten write. Thus a Strong snapshot at the channel's last change
 remains valid after an arbitrarily long idle period, provided the independent WAL
-lifecycle and collection/transaction fences also permit it. TTL and the shared
-byte budget still bound retained PK memory; the boundary costs one uint64 per
-vchannel and is removed only with that channel's state.
+lifecycle and collection/transaction fences also permit it. When the last record
+expires, the index releases the maps and expiration heap. The next recorded write
+allocates storage on demand. The shared byte budget accounts for live entries, and
+the forgotten-write boundary is retained until the channel's state is removed.
 
 ### Recovery and term changes
 

@@ -264,7 +264,7 @@ func TestEmptyPointer(t *testing.T) {
 
 func TestCorruptPChannelMeta(t *testing.T) {
 	s, p, _ := newService()
-	p.Put(streamingcoord.BuildPChannelInfoPath(pch), "\xff")
+	p.Put(streamingcoord.TopologyKey(pch), "\xff")
 	flush, err := s.CommitFlush(context.Background(), flushReq(vch, 1, 1, 1))
 	require.NoError(t, err)
 	assertCode(t, flush.GetStatus(), merr.Code(merr.ErrDataIntegrity), false)

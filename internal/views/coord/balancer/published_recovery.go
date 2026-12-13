@@ -15,18 +15,20 @@ import (
 // publishedRecoveryBase reuses ordinary placement policy with a retained read
 // obligation instead of the target schema's newer materialized membership.
 type publishedRecoveryBase struct {
-	collectionID    int64
-	shardID         qviews.ShardID
-	dataVersion     qviews.DataVersion
-	schemaVersion   int32
-	loadInfoVersion uint64
-	shard           *ShardDataView
+	collectionID              int64
+	shardID                   qviews.ShardID
+	dataVersion               qviews.DataVersion
+	minimumHandoffDataVersion qviews.DataVersion
+	schemaVersion             int32
+	loadInfoVersion           uint64
+	shard                     *ShardDataView
 }
 
 func newPublishedRecoveryBase(id qviews.ShardID, recovery *coordview.PublishedRecovery) *publishedRecoveryBase {
 	meta := recovery.View.GetMeta()
 	shard := &ShardDataView{
 		VChannel:                             id.VChannel,
+		RequiredStreamingVersion:             meta.GetRequiredStreamingVersion(),
 		GrowingTransformStartAfterTimetick:   meta.GetTransformStartAfterTimetick(),
 		CompactedTransformStartAfterTimetick: meta.GetTransformStartAfterTimetick(),
 	}
@@ -54,10 +56,12 @@ func newPublishedRecoveryBase(id qviews.ShardID, recovery *coordview.PublishedRe
 		}
 	}
 	api.PrepareCollectionDataView(&CollectionDataView{Shards: []*ShardDataView{shard}})
+	dataVersion := qviews.FromProtoDataVersion(meta.GetVersion().GetDataVersion())
 	return &publishedRecoveryBase{
 		collectionID: meta.GetCollectionId(), shardID: id,
-		dataVersion:   qviews.FromProtoDataVersion(meta.GetVersion().GetDataVersion()),
-		schemaVersion: meta.GetSchemaVersion(), loadInfoVersion: meta.GetLoadInfoVersion(), shard: shard,
+		dataVersion:               dataVersion,
+		minimumHandoffDataVersion: qviews.EffectiveHandoffMinimum(dataVersion, qviews.FromProtoDataVersion(meta.GetMinimumHandoffDataVersion())),
+		schemaVersion:             meta.GetSchemaVersion(), loadInfoVersion: meta.GetLoadInfoVersion(), shard: shard,
 	}
 }
 
@@ -80,8 +84,11 @@ func (b *DefaultBalancer) recoverPublishedSchemas(ctx context.Context, p *planni
 		if cfg == nil {
 			continue
 		}
+		if nodes, known := p.TargetNodes(id); known && len(nodes) == 0 {
+			continue
+		}
 		manager := b.viewRegistry.Get(id)
-		if manager == nil {
+		if manager == nil || configForShard(b.cache, id) != cfg {
 			continue
 		}
 		recovery := manager.PublishedRecovery(p.targetSchemaVersion(cfg.CollectionID))
@@ -93,18 +100,18 @@ func (b *DefaultBalancer) recoverPublishedSchemas(ctx context.Context, p *planni
 		}
 		retained := *p
 		retained.recovery = newPublishedRecoveryBase(id, recovery)
-		baseRows := withoutRows(initialProjectedRows(p.NodesMap()), currentShardRows(p, id))
+		baseRows := initialProjectedRows(p.NodesMap())
+		subtractRows(baseRows, currentShardRows(p, id))
 		allocation := allocate(&retained, id, baseRows, false)
 		var err error
 		if allocation == nil {
 			err = merr.WrapErrServiceUnavailableMsg("published schema placement for shard %s is not ready", id.String())
 		} else {
 			source := qviews.FromProtoQueryViewVersion(recovery.View.GetMeta().GetVersion())
-			err = manager.AddPublishedRecovery(ctx, allocation.builder, source)
+			err = manager.AddPublishedRecovery(ctx, allocation.materialize(&retained, id), source)
 		}
 		if err != nil {
 			result = errors.CombineErrors(result, err)
-			b.queue.addRetry(TriggerScope{DirtyShards: []qviews.ShardID{id}})
 		}
 	}
 	return result

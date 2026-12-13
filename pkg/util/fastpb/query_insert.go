@@ -7,6 +7,7 @@ import (
 	milvuspb "github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	schemapb "github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 )
 
 // TryUnmarshal fast-paths the hot read/write message types through the
@@ -15,6 +16,8 @@ import (
 // Only types pinned by the differential + fuzz tests are fast-pathed.
 func TryUnmarshal(v any, b []byte) (bool, error) {
 	switch m := v.(type) {
+	case *streamingpb.ProduceRequest:
+		return true, UnmarshalProduceRequest(b, m)
 	case *internalpb.RetrieveResults:
 		return true, UnmarshalRetrieveResults(b, m)
 	case *milvuspb.InsertRequest:

@@ -141,7 +141,7 @@ type StreamingNodeResourceManager interface {
 
 type QueryRuntimeModule interface {
     Prepare(ctx context.Context, view walview.VChannelWALView) error
-    ApplyLiveEvent(ctx context.Context, event walview.VChannelResourceEvent)
+    ApplyLiveEvent(ctx context.Context, event walview.VChannelResourceEvent) error
     Advance(version qviews.DataVersion)
     Close()
 }
@@ -149,6 +149,14 @@ type QueryRuntimeModule interface {
 
 The `walview.VChannelWALView` type remains an internal preparation DTO for
 runtime modules. It is not exposed by `RecoveryStorage`.
+
+Both initialization catchup and Ready live drain use `ApplyLiveEvent` through
+the same ordered batch application. The first error stops the batch, including
+later modules, events and barrier callbacks. `Initialize` returns that error;
+the manager closes and discards the unpublished runtime before any preparation
+retry creates a fresh instance. Ready live drain uses `context.Background()` and
+panics on an application error, since query-visible resources may already have
+been partially modified. Modules do not decide this policy themselves.
 
 ## Current implementation references
 

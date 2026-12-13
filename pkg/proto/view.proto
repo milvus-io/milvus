@@ -37,6 +37,8 @@ message CollectionLoadConfig {
     repeated LoadReplicaConfig replicas = 7;
     // True for an explicitly chosen replica configuration; false follows cluster defaults.
     bool user_specified_replica_mode = 8;
+    // Loading intent created by AutoLoad. Boost preparation only while the shard lacks a healthy Up view.
+    bool auto_load = 9;
 }
 
 // Field selection owned by immutable QueryView requirements. WAL messages use their own definition.
@@ -74,6 +76,9 @@ message DataViewOfCollection {
     DataVersion data_version = 3;
     // Read schema supported by this exact snapshot; advanced only by schema DDL.
     int32 schema_version = 4;
+    // Earliest DataVersion eligible to share handoff traffic with this snapshot.
+    // Flush and layout-only publications inherit the bound. Absent means data_version.
+    DataVersion minimum_handoff_data_version = 5;
 }
 
 // DataViewOfShard groups loadable segments by partition for one vchannel.
@@ -86,6 +91,8 @@ message DataViewOfShard {
     // A: minimum cursor of the exact Segment bases selected by this view.
     // Recomputed for every membership/base change, including Flush. Empty shards use W.
     uint64 compacted_transform_start_after_timetick = 4;
+    // Collection StreamingVersion of this shard's latest Growing-to-Sealed publication.
+    int64 required_streaming_version = 5;
 }
 
 message DataViewOfPartition {
@@ -136,6 +143,10 @@ message QueryViewMeta {
     uint64 transform_start_after_timetick = 7;
     int32 schema_version = 8; // Required logical collection schema revision.
     QueryViewControl control = 9;
+    // Copied from the shard in the exact DataView used for placement.
+    int64 required_streaming_version = 10;
+    // Copied from the selected DataView. Absent or zero means this View's own DataVersion.
+    DataVersion minimum_handoff_data_version = 11;
 }
 
 // QueryViewOfStreamingNode is the StreamingNode-local part of a QueryView.
@@ -340,6 +351,9 @@ message GetQueryPlanRequest {
         // SN counts growing data during this call; the returned plan targets QNs only.
         StatisticsRequest statistics_request = 9;
     }
+    // Retry planning on the newest eligible View rather than sampling a handoff
+    // source. Exact schema, load configuration and MVCC constraints still apply.
+    bool bypass_handoff = 10;
 }
 
 message GetMVCCTimestampRequest {
@@ -417,8 +431,14 @@ message QueryPlan {
 service ViewQueryService {
     // SearchOnView executes a vector search on segments belonging to the given view version.
     rpc SearchOnView(SearchOnViewRequest) returns (SearchOnViewResponse) {}
+    // SearchOnViewStream executes the same search over a bidirectional stream.
+    // The client sends SearchOnViewRequest first. The server returns result Chunks;
+    // interrupt and metadata are reserved for the stream lifecycle implementation.
+    rpc SearchOnViewStream(stream SearchOnViewStreamRequest) returns (stream SearchOnViewStreamResponse) {}
     // QueryOnView executes a query (retrieve by expression) on segments belonging to the given view version.
     rpc QueryOnView(QueryOnViewRequest) returns (QueryOnViewResponse) {}
+    // QueryOnViewStream executes the same query over a bidirectional stream.
+    rpc QueryOnViewStream(stream QueryOnViewStreamRequest) returns (stream QueryOnViewStreamResponse) {}
     rpc StatisticsOnView(StatisticsOnViewRequest) returns (StatisticsOnViewResponse) {}
 }
 
@@ -448,11 +468,29 @@ message SearchOnViewRequest {
     SegmentSelection segment_selection = 5;
     repeated SegmentSelection sub_selections = 6;
     SearchExecutionOptions execution_options = 7;
+    int64 stream_chunk_bytes = 8;
 }
 
 message SearchOnViewResponse {
     // TODO: replace with native view result types once legacy internal protos are removed.
     internal.SearchResults legacy_results = 1;
+}
+
+message SearchOnViewStreamRequest {
+    oneof payload {
+        SearchOnViewRequest request = 1;
+        SearchOnViewInterrupt interrupt = 2;
+    }
+}
+
+message SearchOnViewInterrupt {
+}
+
+message SearchOnViewStreamResponse {
+    oneof payload {
+        internal.SearchResults chunk = 1;
+        internal.SearchResults metadata = 2;
+    }
 }
 
 message QueryOnViewRequest {
@@ -462,6 +500,7 @@ message QueryOnViewRequest {
     QueryViewVersion version = 3;
     QueryPlanMVCC mvcc = 4;
     SegmentSelection segment_selection = 5;
+    int64 stream_chunk_bytes = 6;
 }
 
 message QueryOnViewResponse {
@@ -530,9 +569,34 @@ message StreamingNodeRequestContext {
     // Node selected for this attempt; does not imply the server received it.
     int64 node_id = 1;
 }
-
-// Monotonic lifecycle controls for one QueryView identity.
+// Lifecycle controls and immutable preparation policy for one QueryView identity.
 message QueryViewControl {
     // Explicit collection teardown skips timed retention, never operation references.
     bool preempt_serving_lease = 1;
+    // Fixed at creation. Larger values prepare first; absent/default is zero.
+    // Only pending work is reordered; running preparation is not preempted.
+    sint32 preparation_priority = 2;
+}
+
+message QueryOnViewStreamRequest {
+    oneof payload {
+        QueryOnViewRequest request = 1;
+        QueryOnViewInterrupt interrupt = 2;
+    }
+}
+
+message QueryOnViewInterrupt {
+}
+
+message QueryOnViewStreamResponse {
+    oneof payload {
+        internal.RetrieveResults chunk = 1;
+        internal.RetrieveResults metadata = 2;
+    }
+}
+
+// Logical identity of a QueryView, independent of its serving WAL replica.
+message QueryViewKey {
+    ShardID shard = 1;
+    QueryViewVersion version = 2;
 }

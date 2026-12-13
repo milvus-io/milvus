@@ -7,6 +7,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -23,8 +24,18 @@ func (c *legacyQueryCollector) Reduce(ctx context.Context, req *LegacyQueryReque
 	results := make([]*internalpb.RetrieveResults, 0, len(plans))
 	for _, plan := range plans {
 		inputs := c.results[plan.ShardID.String()]
+		var readUsage *internalpb.QueryReadUsage
+		if req.Req.GetCollectQueryReadUsage() {
+			readUsage = &internalpb.QueryReadUsage{}
+			for _, input := range inputs {
+				if err := querymeter.AddReadUsage(readUsage, input.GetCostAggregation().GetQueryReadUsage()); err != nil {
+					return nil, err
+				}
+			}
+		}
 		if len(inputs) == 0 {
-			inputs = []*internalpb.RetrieveResults{{Status: merr.Success()}}
+			empty := &internalpb.RetrieveResults{Status: merr.Success()}
+			inputs = []*internalpb.RetrieveResults{empty}
 		}
 		hasAggregation := len(req.Req.GetGroupByFieldIds()) > 0 || len(req.Req.GetAggregates()) > 0
 		var result *internalpb.RetrieveResults
@@ -41,6 +52,12 @@ func (c *legacyQueryCollector) Reduce(ctx context.Context, req *LegacyQueryReque
 				costs = append(costs, input.GetCostAggregation())
 			}
 			result.CostAggregation = mergeLegacyCosts(costs)
+		}
+		if readUsage != nil {
+			if result.CostAggregation == nil {
+				result.CostAggregation = &internalpb.CostAggregation{}
+			}
+			result.CostAggregation.QueryReadUsage = readUsage
 		}
 		result.FeatureBits |= executionSummaryFeatureBits(plan.ExecutionSummary)
 		result.MvccTimestamp = max(plan.Mvcc.GetGrowingTimetick(), plan.Mvcc.GetTransformingTimetick())
@@ -64,6 +81,12 @@ func (c *legacySearchCollector) Reduce(ctx context.Context, req *internalpb.Sear
 		if err != nil {
 			return nil, err
 		}
+		if req.GetCollectSearchReadUsage() {
+			result.SearchReadUsage, err = querymeter.CollectSearchUsage(inputs)
+			if err != nil {
+				return nil, err
+			}
+		}
 		result.FeatureBits |= executionSummaryFeatureBits(plan.ExecutionSummary)
 		result.ChannelsMvcc = map[string]uint64{plan.ShardID.VChannel: max(plan.Mvcc.GetGrowingTimetick(), plan.Mvcc.GetTransformingTimetick())}
 		results = append(results, result)
@@ -77,11 +100,13 @@ func reduceLegacyShardSearch(ctx context.Context, req *internalpb.SearchRequest,
 	}
 	costs := make([]*internalpb.CostAggregation, 0, len(inputs))
 	var scannedRemote, scannedTotal int64
+	var featureBits uint64
 	var topkReduce, recallEvaluation bool
 	for _, input := range inputs {
 		costs = append(costs, input.GetCostAggregation())
 		scannedRemote += input.GetScannedRemoteBytes()
 		scannedTotal += input.GetScannedTotalBytes()
+		featureBits |= input.GetFeatureBits()
 		topkReduce = topkReduce || input.GetIsTopkReduce()
 		recallEvaluation = recallEvaluation || input.GetIsRecallEvaluation()
 	}
@@ -119,6 +144,7 @@ func reduceLegacyShardSearch(ctx context.Context, req *internalpb.SearchRequest,
 	}
 	// Preserve accounting even for empty worker results discarded by reducers.
 	result.ScannedRemoteBytes, result.ScannedTotalBytes = scannedRemote, scannedTotal
+	result.FeatureBits |= featureBits
 	result.IsTopkReduce, result.IsRecallEvaluation = topkReduce, recallEvaluation
 	result.CostAggregation = cost
 	result.Status = merr.Success()

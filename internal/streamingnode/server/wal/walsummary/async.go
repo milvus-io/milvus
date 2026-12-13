@@ -14,12 +14,10 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 )
 
-// Run governs persistence and Delete-consumption backlog independently of
-// source-message acknowledgements. Uploaded Deletes remain consumption backlog
-// until materialized. materializationMaxAge only controls Delete consumption;
-// staged records seal on size or WAL tail pressure, never age. Chunk and manifest
-// I/O and retries use the scheduler.
-func (m *Manager) Run(ctx context.Context, materializationMaxAge time.Duration, underPressure func() bool) {
+// Run polls the completed WAL TimeTick that needs Summary persistence under
+// tail pressure. A zero target means no pressure flush is needed this round.
+// materializationMaxAge only controls Delete consumption.
+func (m *Manager) Run(ctx context.Context, materializationMaxAge time.Duration, pressureTarget func() uint64) {
 	interval := time.Second
 	if materializationMaxAge > 0 && materializationMaxAge < interval {
 		interval = materializationMaxAge
@@ -31,26 +29,43 @@ func (m *Manager) Run(ctx context.Context, materializationMaxAge time.Duration, 
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			force := underPressure != nil && underPressure()
-			m.flushBacklog(force)
+			if pressureTarget != nil {
+				m.flushBacklog(ctx, pressureTarget())
+			}
 			m.requestMaterializationBacklog(ctx, now, materializationMaxAge)
 		}
 	}
 }
 
-func (m *Manager) flushBacklog(underPressure bool) {
-	if !underPressure {
+func (m *Manager) flushBacklog(ctx context.Context, target uint64) {
+	if target == 0 {
 		return
 	}
 	m.mu.Lock()
-	if m.terminalErr != nil {
+	target = min(target, m.lastObserved)
+	if m.terminalErr != nil || target <= m.lastAcked {
 		m.mu.Unlock()
 		return
 	}
-	target := m.lastObserved
 	m.pressureThrough = max(m.pressureThrough, target)
+	// A flush marker observed after a seal extends what the upload and first
+	// manifest can acknowledge without changing the chunk's stored coverage.
+	coveredThrough := max(m.sealedThrough, m.uploadedFlushThrough)
+	if n := len(m.pendingSealed); n > 0 {
+		coveredThrough = max(coveredThrough, m.pendingSealed[n-1].flushThrough)
+	}
+	var err error
+	if target > coveredThrough {
+		_, err = m.sealLocked()
+	}
+	failed := err != nil && m.setTerminalErrorLocked(err)
 	m.mu.Unlock()
-	m.RequestFlushThrough(target)
+	if failed {
+		m.reportTerminalError(ctx, err)
+		return
+	}
+	m.scheduleWrite()
+	m.scheduleManifest()
 }
 
 // InitLastAcked seeds the already published global checkpoint's logical frontier.
@@ -82,7 +97,7 @@ func (m *Manager) advanceLastAckedLocked(timetick uint64) {
 func (m *Manager) refreshLastAckedLocked() {
 	// Current-term data is discoverable only after its first manifest PUT.
 	if m.manifestPublished {
-		m.advanceLastAckedLocked(m.manifest.GetCoverage().GetEndTimeTick())
+		m.advanceLastAckedLocked(max(m.manifest.GetCoverage().GetEndTimeTick(), m.uploadedFlushThrough))
 	}
 	// Non-record messages need no new object. But a first-term unpublished
 	// chunk must still pin confirmation even after leaving pendingSealed.
@@ -117,14 +132,16 @@ func (m *Manager) scheduleWrite() {
 		return
 	}
 	var tasks []*chunkWriteTask
+	coveredThrough := max(m.manifest.GetCoverage().GetEndTimeTick(), m.uploadedFlushThrough)
 	for _, sc := range m.pendingSealed {
 		if sc.task == nil {
 			sc.task = &chunkWriteTask{manager: m, chunk: sc}
 			tasks = append(tasks, sc.task)
 		}
-		if sc.Coverage.Start <= m.pressureThrough {
+		if coveredThrough < m.pressureThrough {
 			sc.task.priority.Promote()
 		}
+		coveredThrough = max(coveredThrough, sc.Coverage.End, sc.flushThrough)
 	}
 	m.mu.Unlock()
 	for _, task := range tasks {
@@ -157,7 +174,7 @@ func (m *Manager) HasPendingWork() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return len(m.pending) > 0 || len(m.pendingSealed) > 0 || m.manifestVersion != m.publishedVersion ||
-		(m.manifestTask != nil && !m.manifestTask.Done()) || (m.gcTask != nil && !m.gcTask.Done())
+		(m.manifestTask != nil && !m.manifestTask.Done()) || (m.gcTask != nil && !m.gcTask.Done()) || (m.orphanGCTask != nil && !m.orphanGCTask.Done())
 }
 
 func (m *Manager) taskError(ctx context.Context, err error) error {
@@ -267,11 +284,6 @@ func (t *manifestWriteTask) Execute(ctx context.Context) (err error) {
 		m.manifestPublished = true
 		m.refreshLastAckedLocked()
 		m.mu.Unlock()
-	}
-	// A complete current-term manifest releases older manifests independently
-	// of the lifetime of the old chunks it still references.
-	if err := m.cfg.Store.DeleteManifestsBelowTerm(ctx, m.cfg.Term); err != nil {
-		return errors.Mark(err, nodescheduler.ErrDelay)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()

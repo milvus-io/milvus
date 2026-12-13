@@ -44,6 +44,7 @@
 #include "futures/Future.h"
 #include "segcore/json_stats/JsonKeyStats.h"
 #include "monitor/Monitor.h"
+#include "monitor/QueryMetrics.h"
 #include "pb/schema.pb.h"
 #include "plan/PlanNode.h"
 #include "plan/PlanNodeIdGenerator.h"
@@ -53,6 +54,7 @@
 #include "query/PlanNode.h"
 #include "segcore/ConcurrentVector.h"
 #include "segcore/OutputFields.h"
+#include "storage/Util.h"
 
 namespace milvus::segcore {
 
@@ -116,6 +118,8 @@ void
 SegmentInternalInterface::FillPrimaryKeys(const query::Plan* plan,
                                           SearchResult& results,
                                           milvus::OpContext* op_ctx) const {
+    milvus::monitor::QueryStageTimer timer(
+        milvus::monitor::QueryStage::FillPrimaryKeys);
     std::shared_lock lck(mutex_);
     AssertInfo(plan, "empty plan");
     auto size = results.distances_.size();
@@ -207,7 +211,8 @@ SegmentInternalInterface::Search(
     int64_t entity_ttl_physical_time_us,
     bool filter_only,
     bool enable_expr_cache,
-    milvus::tracer::SpanPtr trace_span) const {
+    milvus::tracer::SpanPtr trace_span,
+    const tracer::TraceContext* trace_ctx) const {
     std::shared_lock lck(mutex_);
     milvus::tracer::AddEvent("obtained_segment_lock_mutex");
 
@@ -219,7 +224,8 @@ SegmentInternalInterface::Search(
                                        consistency_level,
                                        collection_ttl,
                                        entity_ttl_physical_time_us,
-                                       std::move(trace_span));
+                                       std::move(trace_span),
+                                       trace_ctx);
     visitor.SetReadSchema(plan->schema_);
     visitor.SetFilterOnly(filter_only);
     visitor.SetEnableExprCache(enable_expr_cache);
@@ -279,16 +285,17 @@ SegmentInternalInterface::Retrieve(tracer::TraceContext* trace_ctx,
                "invalid retrieve mode");
     if (candidates) {
         AssertInfo(limit_size > 0, "candidate byte budget must be positive");
-        AssertInfo(plan->max_candidate_rows_ >= 0,
-                   "candidate row cap must be non-negative");
         AssertInfo(plan->plan_node_ && plan->plan_node_->plannodes_,
                    "candidate retrieval requires a plan node");
         if (plan->plan_node_->has_order_by_ ||
             plan->plan_node_->query_iterator_cursor_.has_value() ||
-            dynamic_cast<const plan::MvccNode*>(
-                plan->plan_node_->plannodes_.get()) == nullptr) {
+            (dynamic_cast<const plan::MvccNode*>(
+                 plan->plan_node_->plannodes_.get()) == nullptr &&
+             dynamic_cast<const plan::ElementFilterBitsNode*>(
+                 plan->plan_node_->plannodes_.get()) == nullptr)) {
             ThrowInfo(NotImplemented,
-                      "candidate retrieval supports only plain document Query");
+                      "candidate retrieval supports only plain or "
+                      "element-filter Query");
         }
     }
     auto results = std::make_unique<proto::segcore::RetrieveResults>();
@@ -300,8 +307,7 @@ SegmentInternalInterface::Retrieve(tracer::TraceContext* trace_ctx,
                                        entity_ttl_physical_time_us);
     visitor.SetReadSchema(plan->schema_);
     if (candidates) {
-        visitor.SetRetrieveCandidateBudget(limit_size,
-                                           plan->max_candidate_rows_);
+        visitor.SetRetrieveCandidateBudget(limit_size);
     }
     auto retrieve_results = visitor.get_retrieve_result(*plan->plan_node_);
 
@@ -329,20 +335,6 @@ SegmentInternalInterface::Retrieve(tracer::TraceContext* trace_ctx,
     results->mutable_offset()->Add(retrieve_results.result_offsets_.begin(),
                                    retrieve_results.result_offsets_.end());
 
-    if (candidates) {
-        // Grep only needs segment-local offsets; defer all field reads.
-        milvus::futures::throwIfCancelled(cancel_token);
-        if (results->ByteSizeLong() > static_cast<uint64_t>(limit_size)) {
-            ThrowInfo(InvalidParameter,
-                      "grep candidate result exceeds the retrieve byte budget "
-                      "(limit={} bytes); add a more selective filter or "
-                      "configure function.grep.maxScanRows "
-                      "(a row cap may produce incomplete results)",
-                      limit_size);
-        }
-        return results;
-    }
-
     // Element-level query support: serialize element_level flag and element_indices
     if (retrieve_results.element_level_) {
         results->set_element_level(true);
@@ -352,6 +344,18 @@ SegmentInternalInterface::Retrieve(tracer::TraceContext* trace_ctx,
             elem_indices->mutable_indices()->Add(indices.begin(),
                                                  indices.end());
         }
+    }
+
+    if (candidates) {
+        // Carry offsets and optional element lists; defer all field reads.
+        milvus::futures::throwIfCancelled(cancel_token);
+        if (results->ByteSizeLong() > static_cast<uint64_t>(limit_size)) {
+            ThrowInfo(InvalidParameter,
+                      "grep candidate result exceeds the retrieve byte budget "
+                      "(limit={} bytes); add a more selective filter",
+                      limit_size);
+        }
+        return results;
     }
 
     std::chrono::high_resolution_clock::time_point get_target_entry_start =
@@ -396,6 +400,12 @@ SegmentInternalInterface::Retrieve(tracer::TraceContext* trace_ctx,
         get_entry_cost / 1000);
 
     milvus::futures::throwIfCancelled(cancel_token);
+    if (plan->plan_node_->has_percentile_ && limit_size > 0 &&
+        results->ByteSizeLong() > limit_size) {
+        ThrowInfo(RetrieveError,
+                  "query aggregate results exceed the limit size {}",
+                  limit_size);
+    }
     return results;
 }
 
@@ -1170,9 +1180,10 @@ SegmentInternalInterface::bulk_subscript_not_exist_field(
                 auto data_ptr = result->mutable_scalars()
                                     ->mutable_geometry_data()
                                     ->mutable_data();
-
+                const auto& wkb =
+                    storage::GetGeometryDefaultWkb(*field_meta.default_value());
                 for (int64_t i = 0; i < count; ++i) {
-                    data_ptr->at(i) = field_meta.default_value()->bytes_data();
+                    data_ptr->at(i) = wkb;
                 }
                 break;
             }

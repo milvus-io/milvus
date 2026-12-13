@@ -17,16 +17,35 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/internal/views/sqscheduler"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+type nativeGrowingHandle struct {
+	fakeGrowingSegmentHandle
+	collection *segcore.CCollection
+	segment    segcore.CSegment
+}
+
+func (h nativeGrowingHandle) Collection() *segcore.CCollection { return h.collection }
+func (h nativeGrowingHandle) Segment() segcore.CSegment        { return h.segment }
+
+func testGrowingScheduler(t *testing.T) *Scheduler {
+	pool := sqscheduler.NewSQScheduler(715, metrics.StreamingNodeSQScheduler)
+	t.Cleanup(pool.Close)
+	return NewScheduler(NewSegmentTaskExecutor(pool))
+}
 
 func TestSearchTaskRunnerUsesDirectExecutionPath(t *testing.T) {
 	_, err := searchTaskRunner{}.Search(context.Background(), nil, nil, &querypb.SearchRequest{}, 1)
@@ -36,7 +55,7 @@ func TestSearchTaskRunnerUsesDirectExecutionPath(t *testing.T) {
 	assert.Contains(t, err.Error(), "nil collection")
 }
 
-func TestSearchTaskRunnerAppliesGrowingBoostScorers(t *testing.T) {
+func TestScheduledGrowingSearchAppliesBoostScorers(t *testing.T) {
 	paramtable.Init()
 	initcore.InitExecExpressionFunctionFactory()
 	require.NoError(t, initcore.InitLocalChunkManager(t.TempDir()))
@@ -55,7 +74,16 @@ func TestSearchTaskRunnerAppliesGrowingBoostScorers(t *testing.T) {
 	require.NoError(t, err)
 	req, err := mock_segcore.GenQueryRequest(collection, []int64{1}, 1, 5, 1)
 	require.NoError(t, err)
-	base, err := searchTaskRunner{}.Search(context.Background(), collection, []segcore.CSegment{segment}, req, 1)
+	scheduler := testGrowingScheduler(t)
+	search := func() (*internalpb.SearchResults, error) {
+		tasks := snview.NewSNSearchSegmentTasks([]snview.SNSearchSegmentTask{{
+			Handle:  nativeGrowingHandle{fakeGrowingSegmentHandle: fakeGrowingSegmentHandle{id: 1}, collection: collection, segment: segment},
+			Request: req.Req, MVCC: &viewpb.QueryPlanMVCC{GrowingTimetick: req.Req.MvccTimestamp}, VChannel: "v1",
+		}})
+		defer tasks.Release()
+		return scheduler.Search(t.Context(), tasks)
+	}
+	base, err := search()
 	require.NoError(t, err)
 	plan := &planpb.PlanNode{}
 	require.NoError(t, proto.Unmarshal(req.Req.SerializedExprPlan, plan))
@@ -63,7 +91,7 @@ func TestSearchTaskRunnerAppliesGrowingBoostScorers(t *testing.T) {
 	plan.ScoreOption = &planpb.ScoreOption{BoostMode: planpb.BoostMode_BoostModeSum}
 	req.Req.SerializedExprPlan, err = proto.Marshal(plan)
 	require.NoError(t, err)
-	boosted, err := searchTaskRunner{}.Search(context.Background(), collection, []segcore.CSegment{segment}, req, 1)
+	boosted, err := search()
 	require.NoError(t, err)
 	baseData, boostedData := &schemapb.SearchResultData{}, &schemapb.SearchResultData{}
 	require.NoError(t, proto.Unmarshal(base.GetSlicedBlob(), baseData))
@@ -87,7 +115,15 @@ func TestQueryTaskRunnerUsesDirectExecutionPath(t *testing.T) {
 // Exercise the real SN adapter -> QueryTask -> IgnoreNonPk -> field refill chain.
 // Both segments contribute rows so enabling zero-copy used to panic while
 // asserting an SN adapter to *segments.LocalSegment.
-func TestQueryTaskRunnerMultiSegmentFieldRetrieval(t *testing.T) {
+func TestScheduledGrowingQueryMultiSegmentFieldRetrieval(t *testing.T) {
+	// Force both offset reads through the same slot. Mockey's Origin trampoline
+	// writes its function pointer on entry, so it also requires serialized calls.
+	ratio := &paramtable.Get().QueryNodeCfg.CGOPoolSizeRatio
+	oldRatio := ratio.SwapTempValue("1")
+	defer ratio.SwapTempValue(oldRatio)
+	slots := &paramtable.Get().QueryNodeCfg.MaxReadConcurrency
+	oldSlots := slots.SwapTempValue("1")
+	defer slots.SwapTempValue(oldSlots)
 	paramtable.Init()
 	initcore.InitExecExpressionFunctionFactory()
 	initcore.InitLocalChunkManager(t.TempDir())
@@ -137,25 +173,52 @@ func TestQueryTaskRunnerMultiSegmentFieldRetrieval(t *testing.T) {
 	cfg := &paramtable.Get().CommonCfg.InterfaceZeroCopyEnabled
 	old := cfg.GetValue()
 	defer paramtable.Get().Save(cfg.Key, old)
+	scheduler := testGrowingScheduler(t)
+	var selection []snview.SNQuerySegmentTask
+	for i, segment := range selected {
+		selection = append(selection, snview.SNQuerySegmentTask{
+			Handle:  nativeGrowingHandle{fakeGrowingSegmentHandle: fakeGrowingSegmentHandle{id: int64(i + 1)}, collection: collection, segment: segment},
+			Request: req.Req, MVCC: &viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 1}, VChannel: "v1",
+		})
+	}
 	for _, zeroCopy := range []bool{false, true} {
 		t.Run(strconv.FormatBool(zeroCopy), func(t *testing.T) {
 			require.NoError(t, paramtable.Get().Save(cfg.Key, strconv.FormatBool(zeroCopy)))
 			var original func(context.Context, []segcore.CSegment, *segcore.RetrievePlan, []int32, []int64, int64) (arrow.Record, error)
 			fill := mockey.Mock(segcore.FillRetrieveFieldsOrdered).Origin(&original).To(func(ctx context.Context, segments []segcore.CSegment, plan *segcore.RetrievePlan, indices []int32, offsets []int64, budget int64) (arrow.Record, error) {
+				require.Len(t, segments, 1)
 				return original(ctx, segments, plan, indices, offsets, budget)
 			}).Build()
 			defer fill.UnPatch()
-			result, err := queryTaskRunner{}.Query(ctx, collection, selected, req, 1)
+			selection := snview.NewSNQuerySegmentTasks(selection)
+			defer selection.Release()
+			result, err := scheduler.Query(ctx, selection)
 			require.NoError(t, err)
 			require.Equal(t, []int64{0, 1, 2}, result.GetIds().GetIntId().GetData())
 			require.Len(t, result.GetFieldsData(), 3)
 			require.Equal(t, []int64{0, 10, 20}, result.GetFieldsData()[1].GetScalars().GetLongData().GetData())
 			require.Equal(t, []int64{10, 10, 10}, result.GetFieldsData()[2].GetScalars().GetLongData().GetData())
 			if zeroCopy {
-				require.EqualValues(t, 1, fill.Times(), "SN must use one Arrow batch, not the proto fallback")
+				require.EqualValues(t, 2, fill.Times(), "one Arrow read for each winning segment")
 			} else {
 				require.Zero(t, fill.Times())
 			}
 		})
 	}
+	t.Run("combined Arrow budget rejects before offset IO", func(t *testing.T) {
+		oldArrow := cfg.SwapTempValue("true")
+		defer cfg.SwapTempValue(oldArrow)
+		budget := &paramtable.Get().QuotaConfig.MaxOutputSize
+		// The three INT64 fields need 24 bytes per row. Two rows come
+		// from the first segment, one from the second.
+		oldBudget := budget.SwapTempValue("48")
+		defer budget.SwapTempValue(oldBudget)
+		fill := mockey.Mock(segcore.FillRetrieveFieldsOrdered).Return(nil, context.Canceled).Build()
+		defer fill.UnPatch()
+		pinned := snview.NewSNQuerySegmentTasks(selection)
+		defer pinned.Release()
+		_, err := scheduler.Query(ctx, pinned)
+		require.ErrorContains(t, err, "estimated query output size")
+		require.Zero(t, fill.Times())
+	})
 }

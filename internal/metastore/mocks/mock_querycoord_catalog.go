@@ -5,7 +5,6 @@ package mocks
 import (
 	context "context"
 
-	metastore "github.com/milvus-io/milvus/internal/metastore"
 	querypb "github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	mock "github.com/stretchr/testify/mock"
 )
@@ -21,64 +20,6 @@ type QueryCoordCatalog_Expecter struct {
 
 func (_m *QueryCoordCatalog) EXPECT() *QueryCoordCatalog_Expecter {
 	return &QueryCoordCatalog_Expecter{mock: &_m.Mock}
-}
-
-// GetCollectionTargets provides a mock function with given fields: ctx
-func (_m *QueryCoordCatalog) GetCollectionTargets(ctx context.Context) (map[int64]*querypb.CollectionTarget, error) {
-	ret := _m.Called(ctx)
-
-	if len(ret) == 0 {
-		panic("no return value specified for GetCollectionTargets")
-	}
-
-	var r0 map[int64]*querypb.CollectionTarget
-	var r1 error
-	if rf, ok := ret.Get(0).(func(context.Context) (map[int64]*querypb.CollectionTarget, error)); ok {
-		return rf(ctx)
-	}
-	if rf, ok := ret.Get(0).(func(context.Context) map[int64]*querypb.CollectionTarget); ok {
-		r0 = rf(ctx)
-	} else {
-		if ret.Get(0) != nil {
-			r0 = ret.Get(0).(map[int64]*querypb.CollectionTarget)
-		}
-	}
-
-	if rf, ok := ret.Get(1).(func(context.Context) error); ok {
-		r1 = rf(ctx)
-	} else {
-		r1 = ret.Error(1)
-	}
-
-	return r0, r1
-}
-
-// QueryCoordCatalog_GetCollectionTargets_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetCollectionTargets'
-type QueryCoordCatalog_GetCollectionTargets_Call struct {
-	*mock.Call
-}
-
-// GetCollectionTargets is a helper method to define mock.On call
-//   - ctx context.Context
-func (_e *QueryCoordCatalog_Expecter) GetCollectionTargets(ctx interface{}) *QueryCoordCatalog_GetCollectionTargets_Call {
-	return &QueryCoordCatalog_GetCollectionTargets_Call{Call: _e.mock.On("GetCollectionTargets", ctx)}
-}
-
-func (_c *QueryCoordCatalog_GetCollectionTargets_Call) Run(run func(ctx context.Context)) *QueryCoordCatalog_GetCollectionTargets_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context))
-	})
-	return _c
-}
-
-func (_c *QueryCoordCatalog_GetCollectionTargets_Call) Return(_a0 map[int64]*querypb.CollectionTarget, _a1 error) *QueryCoordCatalog_GetCollectionTargets_Call {
-	_c.Call.Return(_a0, _a1)
-	return _c
-}
-
-func (_c *QueryCoordCatalog_GetCollectionTargets_Call) RunAndReturn(run func(context.Context) (map[int64]*querypb.CollectionTarget, error)) *QueryCoordCatalog_GetCollectionTargets_Call {
-	_c.Call.Return(run)
-	return _c
 }
 
 // GetCollections provides a mock function with given fields: ctx
@@ -532,99 +473,6 @@ func (_c *QueryCoordCatalog_ReleaseReplicas_Call) RunAndReturn(run func(context.
 	return _c
 }
 
-// RemoveCollectionTarget provides a mock function with given fields: ctx, collectionID
-func (_m *QueryCoordCatalog) RemoveCollectionTarget(ctx context.Context, collectionID int64) error {
-	ret := _m.Called(ctx, collectionID)
-
-	if len(ret) == 0 {
-		panic("no return value specified for RemoveCollectionTarget")
-	}
-
-	var r0 error
-	if rf, ok := ret.Get(0).(func(context.Context, int64) error); ok {
-		r0 = rf(ctx, collectionID)
-	} else {
-		r0 = ret.Error(0)
-	}
-
-	return r0
-}
-
-// QueryCoordCatalog_RemoveCollectionTarget_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'RemoveCollectionTarget'
-type QueryCoordCatalog_RemoveCollectionTarget_Call struct {
-	*mock.Call
-}
-
-// RemoveCollectionTarget is a helper method to define mock.On call
-//   - ctx context.Context
-//   - collectionID int64
-func (_e *QueryCoordCatalog_Expecter) RemoveCollectionTarget(ctx interface{}, collectionID interface{}) *QueryCoordCatalog_RemoveCollectionTarget_Call {
-	return &QueryCoordCatalog_RemoveCollectionTarget_Call{Call: _e.mock.On("RemoveCollectionTarget", ctx, collectionID)}
-}
-
-func (_c *QueryCoordCatalog_RemoveCollectionTarget_Call) Run(run func(ctx context.Context, collectionID int64)) *QueryCoordCatalog_RemoveCollectionTarget_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context), args[1].(int64))
-	})
-	return _c
-}
-
-func (_c *QueryCoordCatalog_RemoveCollectionTarget_Call) Return(_a0 error) *QueryCoordCatalog_RemoveCollectionTarget_Call {
-	_c.Call.Return(_a0)
-	return _c
-}
-
-func (_c *QueryCoordCatalog_RemoveCollectionTarget_Call) RunAndReturn(run func(context.Context, int64) error) *QueryCoordCatalog_RemoveCollectionTarget_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
-// RemoveCollectionTargets provides a mock function with given fields: ctx
-func (_m *QueryCoordCatalog) RemoveCollectionTargets(ctx context.Context) error {
-	ret := _m.Called(ctx)
-
-	if len(ret) == 0 {
-		panic("no return value specified for RemoveCollectionTargets")
-	}
-
-	var r0 error
-	if rf, ok := ret.Get(0).(func(context.Context) error); ok {
-		r0 = rf(ctx)
-	} else {
-		r0 = ret.Error(0)
-	}
-
-	return r0
-}
-
-// QueryCoordCatalog_RemoveCollectionTargets_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'RemoveCollectionTargets'
-type QueryCoordCatalog_RemoveCollectionTargets_Call struct {
-	*mock.Call
-}
-
-// RemoveCollectionTargets is a helper method to define mock.On call
-//   - ctx context.Context
-func (_e *QueryCoordCatalog_Expecter) RemoveCollectionTargets(ctx interface{}) *QueryCoordCatalog_RemoveCollectionTargets_Call {
-	return &QueryCoordCatalog_RemoveCollectionTargets_Call{Call: _e.mock.On("RemoveCollectionTargets", ctx)}
-}
-
-func (_c *QueryCoordCatalog_RemoveCollectionTargets_Call) Run(run func(ctx context.Context)) *QueryCoordCatalog_RemoveCollectionTargets_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context))
-	})
-	return _c
-}
-
-func (_c *QueryCoordCatalog_RemoveCollectionTargets_Call) Return(_a0 error) *QueryCoordCatalog_RemoveCollectionTargets_Call {
-	_c.Call.Return(_a0)
-	return _c
-}
-
-func (_c *QueryCoordCatalog_RemoveCollectionTargets_Call) RunAndReturn(run func(context.Context) error) *QueryCoordCatalog_RemoveCollectionTargets_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
 // RemoveResourceGroup provides a mock function with given fields: ctx, rgName
 func (_m *QueryCoordCatalog) RemoveResourceGroup(ctx context.Context, rgName string) error {
 	ret := _m.Called(ctx, rgName)
@@ -730,67 +578,6 @@ func (_c *QueryCoordCatalog_SaveCollection_Call) Return(_a0 error) *QueryCoordCa
 }
 
 func (_c *QueryCoordCatalog_SaveCollection_Call) RunAndReturn(run func(context.Context, *querypb.CollectionLoadInfo, ...*querypb.PartitionLoadInfo) error) *QueryCoordCatalog_SaveCollection_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
-// SaveCollectionTargets provides a mock function with given fields: ctx, target
-func (_m *QueryCoordCatalog) SaveCollectionTargets(ctx context.Context, target ...*querypb.CollectionTarget) error {
-	_va := make([]interface{}, len(target))
-	for _i := range target {
-		_va[_i] = target[_i]
-	}
-	var _ca []interface{}
-	_ca = append(_ca, ctx)
-	_ca = append(_ca, _va...)
-	ret := _m.Called(_ca...)
-
-	if len(ret) == 0 {
-		panic("no return value specified for SaveCollectionTargets")
-	}
-
-	var r0 error
-	if rf, ok := ret.Get(0).(func(context.Context, ...*querypb.CollectionTarget) error); ok {
-		r0 = rf(ctx, target...)
-	} else {
-		r0 = ret.Error(0)
-	}
-
-	return r0
-}
-
-// QueryCoordCatalog_SaveCollectionTargets_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'SaveCollectionTargets'
-type QueryCoordCatalog_SaveCollectionTargets_Call struct {
-	*mock.Call
-}
-
-// SaveCollectionTargets is a helper method to define mock.On call
-//   - ctx context.Context
-//   - target ...*querypb.CollectionTarget
-func (_e *QueryCoordCatalog_Expecter) SaveCollectionTargets(ctx interface{}, target ...interface{}) *QueryCoordCatalog_SaveCollectionTargets_Call {
-	return &QueryCoordCatalog_SaveCollectionTargets_Call{Call: _e.mock.On("SaveCollectionTargets",
-		append([]interface{}{ctx}, target...)...)}
-}
-
-func (_c *QueryCoordCatalog_SaveCollectionTargets_Call) Run(run func(ctx context.Context, target ...*querypb.CollectionTarget)) *QueryCoordCatalog_SaveCollectionTargets_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		variadicArgs := make([]*querypb.CollectionTarget, len(args)-1)
-		for i, a := range args[1:] {
-			if a != nil {
-				variadicArgs[i] = a.(*querypb.CollectionTarget)
-			}
-		}
-		run(args[0].(context.Context), variadicArgs...)
-	})
-	return _c
-}
-
-func (_c *QueryCoordCatalog_SaveCollectionTargets_Call) Return(_a0 error) *QueryCoordCatalog_SaveCollectionTargets_Call {
-	_c.Call.Return(_a0)
-	return _c
-}
-
-func (_c *QueryCoordCatalog_SaveCollectionTargets_Call) RunAndReturn(run func(context.Context, ...*querypb.CollectionTarget) error) *QueryCoordCatalog_SaveCollectionTargets_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -974,67 +761,6 @@ func (_c *QueryCoordCatalog_SaveResourceGroup_Call) Return(_a0 error) *QueryCoor
 }
 
 func (_c *QueryCoordCatalog_SaveResourceGroup_Call) RunAndReturn(run func(context.Context, ...*querypb.ResourceGroup) error) *QueryCoordCatalog_SaveResourceGroup_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
-// Update provides a mock function with given fields: ctx, actions
-func (_m *QueryCoordCatalog) Update(ctx context.Context, actions ...metastore.UpdateAction) error {
-	_va := make([]interface{}, len(actions))
-	for _i := range actions {
-		_va[_i] = actions[_i]
-	}
-	var _ca []interface{}
-	_ca = append(_ca, ctx)
-	_ca = append(_ca, _va...)
-	ret := _m.Called(_ca...)
-
-	if len(ret) == 0 {
-		panic("no return value specified for Update")
-	}
-
-	var r0 error
-	if rf, ok := ret.Get(0).(func(context.Context, ...metastore.UpdateAction) error); ok {
-		r0 = rf(ctx, actions...)
-	} else {
-		r0 = ret.Error(0)
-	}
-
-	return r0
-}
-
-// QueryCoordCatalog_Update_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'Update'
-type QueryCoordCatalog_Update_Call struct {
-	*mock.Call
-}
-
-// Update is a helper method to define mock.On call
-//   - ctx context.Context
-//   - actions ...metastore.UpdateAction
-func (_e *QueryCoordCatalog_Expecter) Update(ctx interface{}, actions ...interface{}) *QueryCoordCatalog_Update_Call {
-	return &QueryCoordCatalog_Update_Call{Call: _e.mock.On("Update",
-		append([]interface{}{ctx}, actions...)...)}
-}
-
-func (_c *QueryCoordCatalog_Update_Call) Run(run func(ctx context.Context, actions ...metastore.UpdateAction)) *QueryCoordCatalog_Update_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		variadicArgs := make([]metastore.UpdateAction, len(args)-1)
-		for i, a := range args[1:] {
-			if a != nil {
-				variadicArgs[i] = a.(metastore.UpdateAction)
-			}
-		}
-		run(args[0].(context.Context), variadicArgs...)
-	})
-	return _c
-}
-
-func (_c *QueryCoordCatalog_Update_Call) Return(_a0 error) *QueryCoordCatalog_Update_Call {
-	_c.Call.Return(_a0)
-	return _c
-}
-
-func (_c *QueryCoordCatalog_Update_Call) RunAndReturn(run func(context.Context, ...metastore.UpdateAction) error) *QueryCoordCatalog_Update_Call {
 	_c.Call.Return(run)
 	return _c
 }

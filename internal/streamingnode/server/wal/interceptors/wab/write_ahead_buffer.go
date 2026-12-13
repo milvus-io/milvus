@@ -61,6 +61,16 @@ type WriteAheadBuffer struct {
 	pressureState                ratelimit.RateLimitState
 }
 
+// PersistedTimeTick returns the latest confirmation visible in the physical WAL.
+func (w *WriteAheadBuffer) PersistedTimeTick() (uint64, error) {
+	w.cond.L.Lock()
+	defer w.cond.L.Unlock()
+	if w.closed {
+		return 0, io.EOF
+	}
+	return w.lastPersistedTimeTickMessage.TimeTick(), nil
+}
+
 // Append appends a message to the buffer.
 func (w *WriteAheadBuffer) Append(msgs []message.ImmutableMessage, tsMsg message.ImmutableMessage) {
 	w.cond.LockAndBroadcast()
@@ -72,7 +82,7 @@ func (w *WriteAheadBuffer) Append(msgs []message.ImmutableMessage, tsMsg message
 		return
 	}
 
-	if tsMsg.MessageType() != message.MessageTypeTimeTick && tsMsg.MessageType() != message.MessageTypeMVCCBarrier {
+	if !message.IsTimeTickConfirmBarrier(tsMsg) {
 		panic("the message is not a time tick message")
 	}
 	if tsMsg.TimeTick() <= w.lastTimeTickMessage.TimeTick() {

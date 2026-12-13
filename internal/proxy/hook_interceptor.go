@@ -29,7 +29,8 @@ func UnaryServerHookInterceptor() grpc.UnaryServerInterceptor {
 }
 
 // HookInterceptor does not count the request in ProxyFunctionCall: on gRPC
-// UnaryRequestStatsInterceptor, and on REST v2 wrapperPost, wrap it and count
+// UnaryRequestStatsInterceptor, and on REST v2 wrapperPost or the ExecuteDQL
+// attempt callback, wrap it and count
 // every request once from the result the client gets, so counting here as well
 // would double the total and, for a successful Mock answer, record a fail next
 // to the success they record. CreateReplicateStream and DumpMessages, the
@@ -59,15 +60,14 @@ func HookInterceptor(ctx context.Context, req any, userName, fullMethod string, 
 		metrics.ProxyHookFunc.WithLabelValues(metrics.HookBefore, fullMethod).Inc()
 		return nil, hookError(err)
 	}
+	setRequestResourceGroup(ctx, newCtx)
 	realResp, realErr = handler(newCtx, req)
 	if err = hoo.After(newCtx, realResp, realErr, fullMethod); err != nil {
 		mlog.Warn(ctx, "hook after error", mlog.String("user", userName), mlog.String("full method", fullMethod),
 			GetRequestFieldWithoutSensitiveInfo(req), mlog.Err(err))
 		metrics.ProxyHookFunc.WithLabelValues(metrics.HookAfter, fullMethod).Inc()
-		observeResourceGroupRequest(newCtx, fullMethod, req, nil, hookError(err))
 		return nil, hookError(err)
 	}
-	observeResourceGroupRequest(newCtx, fullMethod, req, realResp, realErr)
 	return realResp, realErr
 }
 

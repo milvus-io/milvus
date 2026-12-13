@@ -26,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 	"github.com/milvus-io/milvus/tests/integration"
@@ -352,6 +353,19 @@ func (s *Suite) TestAggregationAndOrdering() {
 		})
 	})
 
+	s.Run("percentile variants count once per query", func() {
+		before := counters(s.report(ctx), typeutil.ProxyRole)
+		result, err := s.Cluster.MilvusClient.Query(ctx, &milvuspb.QueryRequest{
+			CollectionName:        s.collection,
+			OutputFields:          []string{"percentile_cont(pk, 0.5)", "percentile_disc(pk, 0.9)", "approx_percentile(pk, 0.95)"},
+			UseDefaultConsistency: true,
+		})
+		s.Require().NoError(err)
+		s.Require().NoError(merr.Error(result.GetStatus()))
+		requireOnlyDelta(s.T(), before, counters(s.report(ctx), typeutil.ProxyRole),
+			map[string]int64{"query_aggregation=percentile": 1})
+	})
+
 	s.Run("order_by on query", func() {
 		before := counters(s.report(ctx), typeutil.ProxyRole)
 		s.queryWith(ctx, func(r *milvuspb.QueryRequest) {
@@ -461,6 +475,22 @@ func (s *Suite) TestDeleteAndUpsertModes() {
 		})
 		s.Require().NoError(err, "transport error")
 	}
+	conditionalUpsert := func(op milvuspb.WriteCondition_Op, policy milvuspb.WriteCondition_MissingRowPolicy, version int64) {
+		result, err := s.Cluster.MilvusClient.Upsert(ctx, &milvuspb.UpsertRequest{
+			CollectionName: name,
+			FieldsData: []*schemapb.FieldData{
+				pk(), newInt64Column("f0", []int64{version, version}),
+			},
+			NumRows:       rows,
+			PartialUpdate: true,
+			WriteCondition: &milvuspb.WriteCondition{
+				Field: "f0", Op: op, OnMissing: policy,
+			},
+		})
+		s.Require().NoError(err)
+		s.Require().Equal(commonpb.ErrorCode_Success, result.GetStatus().GetErrorCode(), result.GetStatus().GetReason())
+		s.Equal(int64(rows), result.GetUpsertCnt())
+	}
 	op := func(field string, t schemapb.FieldPartialUpdateOp_OpType, path string) *schemapb.FieldPartialUpdateOp {
 		return &schemapb.FieldPartialUpdateOp{FieldName: field, Op: t, Path: path}
 	}
@@ -521,6 +551,27 @@ func (s *Suite) TestDeleteAndUpsertModes() {
 				upsert(true, []*schemapb.FieldData{pk(), meta()}, op(writesMeta, schemapb.FieldPartialUpdateOp_PATH_REPLACE, `["k"]`))
 			},
 			want: map[string]int64{"upsert_mode=merge": 1, "field_ops=PATH_REPLACE": 1, "upsert_fields|2-4": 1},
+		},
+		{
+			name: "conditional GT with insert policy",
+			run: func() {
+				conditionalUpsert(milvuspb.WriteCondition_GT, milvuspb.WriteCondition_INSERT_IF_MISSING, 1)
+			},
+			want: map[string]int64{"upsert_mode=merge": 1, "upsert_fields|2-4": 1, "upsert_write_condition=gt": 1, "upsert_on_missing=insert": 1},
+		},
+		{
+			name: "conditional GTE with skip policy",
+			run: func() {
+				conditionalUpsert(milvuspb.WriteCondition_GTE, milvuspb.WriteCondition_SKIP_IF_MISSING, 1)
+			},
+			want: map[string]int64{"upsert_mode=merge": 1, "upsert_fields|2-4": 1, "upsert_write_condition=gte": 1, "upsert_on_missing=skip": 1},
+		},
+		{
+			name: "conditional GT with error policy",
+			run: func() {
+				conditionalUpsert(milvuspb.WriteCondition_GT, milvuspb.WriteCondition_ERROR_IF_MISSING, 2)
+			},
+			want: map[string]int64{"upsert_mode=merge": 1, "upsert_fields|2-4": 1, "upsert_write_condition=gt": 1, "upsert_on_missing=error": 1},
 		},
 	}
 	for _, tc := range cases {

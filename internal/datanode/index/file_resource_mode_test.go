@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
+	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -117,8 +118,9 @@ func TestStatsCreateTextIndexUsesActualFileResourceMode(t *testing.T) {
 				},
 			}
 			taskManager := NewTaskManager(ctx)
-			taskManager.LoadOrStoreStatsTask(req.GetClusterID(), req.GetTaskID(), &StatsTaskInfo{})
-			task := NewStatsTask(ctx, cancel, req, taskManager, nil, nil)
+			attempt := &StatsTaskInfo{}
+			taskManager.LoadOrStoreStatsTask(req.GetClusterID(), req.GetTaskID(), attempt)
+			task := NewStatsTask(ctx, cancel, req, taskManager, attempt, nil, nil, taskcommon.Resource{})
 
 			err := task.createTextIndex(ctx, req.GetStorageConfig(), 1, 2, 3, 1, 1, req.GetInsertLogs())
 			require.NoError(t, err)
@@ -126,7 +128,7 @@ func TestStatsCreateTextIndexUsesActualFileResourceMode(t *testing.T) {
 			require.Equal(t, testCase.expectDownloads, manager.downloads)
 			require.Equal(t, testCase.expectDownloads, manager.releases)
 			if testCase.expectExtraInfo {
-				require.JSONEq(t, `{"resource_map":{"dict":7},"storage_name":"storage-root"}`, captured.GetAnalyzerExtraInfo())
+				require.JSONEq(t, `{"resource_map":{"dict":7},"storage_name":"storage-root","check_file_access":false}`, captured.GetAnalyzerExtraInfo())
 			} else {
 				require.Empty(t, captured.GetAnalyzerExtraInfo())
 			}

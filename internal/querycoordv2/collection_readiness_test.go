@@ -54,6 +54,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 )
 
 type readinessCatalog struct {
@@ -94,6 +95,13 @@ func newReadinessTestServerWithConfig(t *testing.T, info *querypb.CollectionLoad
 	catalog.EXPECT().GetReplicas(mock.Anything).Return([]*querypb.Replica{{ID: 1000, CollectionID: 100}}, nil).Once()
 	store, err := loadmgr.RecoverLoadConfigStore(ctx, loadmgrtest.FromLegacyCatalog(t, catalog))
 	require.NoError(t, err)
+	s, syncer := newReadinessTestServerWithStore(t, store, views...)
+	return s, catalog, syncer
+}
+
+func newReadinessTestServerWithStore(t *testing.T, store *loadmgr.LoadConfigStore, views ...*viewpb.QueryViewOfShard) (*Server, *readinessSyncer) {
+	t.Helper()
+	ctx := context.Background()
 	// Seed Up views with the recovered configuration identity; an update below
 	// must still wait for a new matching Up acknowledgement.
 	for _, view := range views {
@@ -105,12 +113,8 @@ func newReadinessTestServerWithConfig(t *testing.T, info *querypb.CollectionLoad
 	runtime := &qviewsRuntime{loadConfigStore: store, shardViewRegistry: registry, readyChanges: newCollectionReadiness(store, registry)}
 	t.Cleanup(func() { runtime.readyChanges.Close(); registry.Close() })
 	s := &Server{ctx: ctx, qviewsRuntime: runtime}
-	usageBroker := meta.NewMockBroker(t)
-	usageBroker.EXPECT().GetCollectionProperties(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
-	s.collectionUsage = newCollectionUsageManager(store, usageBroker, nil)
-	t.Cleanup(s.collectionUsage.close)
 	s.UpdateStateCode(commonpb.StateCode_Healthy)
-	return s, catalog, syncer
+	return s, syncer
 }
 
 func readinessRequest(channels ...string) *querypb.EnsureCollectionReadyRequest {
@@ -160,6 +164,23 @@ func TestEnsureCollectionReadyWakesFromStreamingNodeUp(t *testing.T) {
 	}
 	status, err := s.EnsureCollectionReady(ctx, req)
 	require.NoError(t, merr.CheckRPCCall(status, err), "an already-ready collection needs no new notification")
+}
+
+func TestEnsureCollectionReadyReportsObservedPath(t *testing.T) {
+	first, second := "by-dev-rootcoord-dml_100v0", "by-dev-rootcoord-dml_100v1"
+	s, _, _ := newReadinessTestServer(t, testPersistedQueryView(100, qviews.ShardID{ReplicaID: 1000, VChannel: first}))
+	status, err := s.EnsureCollectionReady(context.Background(), readinessRequest(first))
+	require.NoError(t, merr.CheckRPCCall(status, err))
+	require.Equal(t, stage.PathReady, status.GetExtraInfo()[stage.ReadinessPathKey])
+
+	// A loaded config whose expected shard is not Up yet is observed as loading,
+	// and the path survives the caller's own timeout.
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	status, err = s.EnsureCollectionReady(ctx, readinessRequest(first, second))
+	require.NoError(t, err)
+	require.Error(t, merr.Error(status))
+	require.Equal(t, stage.PathLoading, status.GetExtraInfo()[stage.ReadinessPathKey])
 }
 
 func TestEnsureCollectionReadyWaitsForLoadConfigVersion(t *testing.T) {
@@ -304,6 +325,9 @@ func TestEnsureCollectionReadyEndsOnReleaseCancelAndShutdown(t *testing.T) {
 				require.ErrorIs(t, err, want)
 			case <-time.After(time.Second):
 				t.Fatal("waiter was not released")
+			}
+			if scenario == "cancel" {
+				s.qviewsRuntime.readyChanges.Close()
 			}
 		})
 	}
@@ -473,6 +497,7 @@ func TestEnsureCollectionReadySharesLoadAcrossRPCs(t *testing.T) {
 	require.Eventually(t, func() bool { return s.qviewsRuntime.loadConfigStore.Contains(100) }, 3*time.Second, time.Millisecond)
 	assertReadinessBlocked(t, done)
 	config := s.qviewsRuntime.loadConfigStore.GetConfig(100)
+	require.True(t, config.AutoLoad, "query-triggered load persists its source through the WAL callback")
 	require.Len(t, config.LoadFields, 2)
 	require.Equal(t, []int64{1000}, config.LoadFields[1].GetIndexIds())
 	shardID := qviews.ShardID{ReplicaID: config.Replicas[0].ReplicaID, VChannel: channel}
@@ -495,6 +520,7 @@ func TestEnsureCollectionReadySharesLoadAcrossRPCs(t *testing.T) {
 			t.Fatal("ready collection did not release all callers")
 		}
 	}
+	require.True(t, s.qviewsRuntime.loadConfigStore.GetConfig(100).AutoLoad, "readiness completion does not clear the persisted source")
 	// An already-ready collection submits no additional load.
 	status, err := second.EnsureCollectionReady(ctx, request())
 	require.NoError(t, merr.CheckRPCCall(status, err))
@@ -667,6 +693,52 @@ func TestPrepareAutoLoadRequestFieldsAndIndexErrors(t *testing.T) {
 	}
 }
 
+// A collection without a vector field has no index it must build, so the
+// automatic load proceeds when the collection has no index at all, and keeps
+// rejecting a collection that has a vector field.
+func TestPrepareAutoLoadRequestWithoutVectorField(t *testing.T) {
+	newServer := func(resp *indexpb.DescribeIndexResponse) *Server {
+		mix := mocks.NewMixCoord(t)
+		mix.EXPECT().DescribeIndex(mock.Anything, mock.Anything).Return(resp, nil).Once()
+		return &Server{mixCoord: mix}
+	}
+	scalar := []*schemapb.FieldSchema{
+		{FieldID: 0, Name: "row_id", DataType: schemapb.DataType_Int64},
+		{FieldID: 1, Name: "timestamp", DataType: schemapb.DataType_Int64},
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "age", DataType: schemapb.DataType_Int32},
+	}
+	notFound := func() *indexpb.DescribeIndexResponse {
+		return &indexpb.DescribeIndexResponse{Status: merr.Status(merr.ErrIndexNotFound)}
+	}
+
+	t.Run("no index", func(t *testing.T) {
+		coll := testDescribeCollection(100, nil)
+		coll.Schema.Fields = scalar
+		req, err := newServer(notFound()).prepareAutoLoadRequest(context.Background(), coll)
+		require.NoError(t, err)
+		require.Equal(t, []int64{100, 101}, req.GetLoadFields())
+		require.Empty(t, req.GetFieldIndexID())
+	})
+
+	t.Run("scalar index", func(t *testing.T) {
+		coll := testDescribeCollection(100, nil)
+		coll.Schema.Fields = scalar
+		resp := &indexpb.DescribeIndexResponse{Status: merr.Success(), IndexInfos: []*indexpb.IndexInfo{{FieldID: 101, IndexID: 1000}}}
+		req, err := newServer(resp).prepareAutoLoadRequest(context.Background(), coll)
+		require.NoError(t, err)
+		require.Equal(t, map[int64]int64{101: 1000}, req.GetFieldIndexID())
+	})
+
+	t.Run("vector field and no index", func(t *testing.T) {
+		coll := testDescribeCollection(100, nil)
+		coll.Schema.Fields = append(append([]*schemapb.FieldSchema{}, scalar...),
+			&schemapb.FieldSchema{FieldID: 102, Name: "vector", DataType: schemapb.DataType_FloatVector})
+		_, err := newServer(notFound()).prepareAutoLoadRequest(context.Background(), coll)
+		require.ErrorIs(t, err, merr.ErrIndexNotFound)
+	})
+}
+
 func TestEnsureCollectionReadyLoadFailureCanBeRetried(t *testing.T) {
 	total := testutil.ToFloat64(metrics.QueryCoordLoadCount.WithLabelValues(metrics.TotalLabel))
 	fail := testutil.ToFloat64(metrics.QueryCoordLoadCount.WithLabelValues(metrics.FailLabel))
@@ -676,6 +748,9 @@ func TestEnsureCollectionReadyLoadFailureCanBeRetried(t *testing.T) {
 	t.Cleanup(s.qviewsRuntime.stop)
 	const channel = "by-dev-rootcoord-dml_100v0"
 	coll := testDescribeCollection(100, []string{channel})
+	// A vector field makes "no index" a load failure; a collection without one
+	// loads with no index (TestPrepareAutoLoadRequestWithoutVectorField).
+	coll.Schema.Fields = append(coll.Schema.Fields, &schemapb.FieldSchema{FieldID: 199, Name: "vector", DataType: schemapb.DataType_FloatVector})
 	broker.EXPECT().DescribeCollection(mock.Anything, int64(100)).Return(coll, nil).Times(3)
 	putTestCollection(s, coll, 10)
 	mix := mocks.NewMixCoord(t)
@@ -685,7 +760,7 @@ func TestEnsureCollectionReadyLoadFailureCanBeRetried(t *testing.T) {
 	mix.EXPECT().DescribeIndex(mock.Anything, mock.Anything).Return(
 		&indexpb.DescribeIndexResponse{Status: merr.Status(merr.ErrIndexNotFound)}, nil).Once()
 	mix.EXPECT().DescribeIndex(mock.Anything, mock.Anything).Return(
-		&indexpb.DescribeIndexResponse{Status: merr.Success()}, nil).Once()
+		&indexpb.DescribeIndexResponse{Status: merr.Success(), IndexInfos: []*indexpb.IndexInfo{{FieldID: 199, IndexID: 1999}}}, nil).Once()
 	bapi := mock_broadcaster.NewMockBroadcastAPI(t)
 	bapi.EXPECT().Broadcast(mock.Anything, mock.Anything).Return(nil, merr.ErrServiceUnavailable).Once()
 	bapi.EXPECT().Close().Return().Once()
@@ -709,4 +784,70 @@ func TestEnsureCollectionReadyLoadFailureCanBeRetried(t *testing.T) {
 	}
 	require.Equal(t, total+1, testutil.ToFloat64(metrics.QueryCoordLoadCount.WithLabelValues(metrics.TotalLabel)))
 	require.Equal(t, fail+1, testutil.ToFloat64(metrics.QueryCoordLoadCount.WithLabelValues(metrics.FailLabel)))
+}
+
+func TestEnsureCollectionReadyTelemetryPreservesErrorAttributes(t *testing.T) {
+	for _, cause := range []error{merr.ErrParameterInvalid, merr.ErrServiceUnavailable} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			s, _, broker := newLoadConfigQViewsServer(t)
+			s.ctx = context.Background()
+			s.UpdateStateCode(commonpb.StateCode_Healthy)
+			t.Cleanup(s.qviewsRuntime.stop)
+			broker.EXPECT().DescribeCollection(mock.Anything, int64(100)).Return(nil, cause).Once()
+
+			status, err := s.EnsureCollectionReady(context.Background(), readinessRequest("by-dev-rootcoord-dml_100v0"))
+			require.NoError(t, err)
+			require.Equal(t, stage.PathUnloaded, status.GetExtraInfo()[stage.ReadinessPathKey])
+			require.Equal(t, merr.Status(cause).GetRetriable(), status.GetRetriable())
+			require.Equal(t, merr.Code(cause), status.GetCode())
+			require.Equal(t, merr.GetErrorType(cause), merr.GetErrorType(merr.Error(status)))
+			for key, value := range merr.Status(cause).GetExtraInfo() {
+				require.Equal(t, value, status.GetExtraInfo()[key])
+			}
+		})
+	}
+}
+
+func TestAutoLoadSourceUpdateKeepsPreparingReadinessWaiter(t *testing.T) {
+	const channel = "by-dev-rootcoord-dml_100v0"
+	shardID := qviews.ShardID{ReplicaID: 1000, VChannel: channel}
+	s, _, syncer := newReadinessTestServer(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	store := s.qviewsRuntime.loadConfigStore
+	cfg := store.GetConfig(100).Clone()
+	cfg.AutoLoad = true
+	require.NoError(t, store.Put(ctx, cfg))
+	version := store.GetConfigVersion(100)
+	builder := qviews.NewQueryViewAtCoordBuilder(shardID.ReplicaID, &viewpb.DataViewOfCollection{
+		CollectionId: 100, DataVersion: &viewpb.DataVersion{StreamingVersion: 1},
+		Shards: []*viewpb.DataViewOfShard{{Vchannel: channel}},
+	}, channel).SetLoadInfoVersion(version).SetPreparationPriority(12)
+	require.NoError(t, s.qviewsRuntime.shardViewRegistry.Ensure(shardID).AddPreparing(ctx, builder))
+	preparing := receiveReadinessSync(t, syncer, qviews.QueryViewStatePreparing)
+	client := newEnsureRPCClient(t, s)
+	result := make(chan error, 1)
+	go func() {
+		status, err := client.EnsureCollectionReady(ctx, readinessRequest(channel))
+		result <- merr.CheckRPCCall(status, err)
+	}()
+	assertReadinessBlocked(t, result)
+	cfg.AutoLoad = false
+	require.NoError(t, store.Put(ctx, cfg))
+	require.Equal(t, version, store.GetConfigVersion(100))
+	assertReadinessBlocked(t, result)
+	ready := preparing.View.IntoProto()
+	ready.Meta.State = viewpb.QueryViewState_QueryViewStateReady
+	preparing.OnSyncResponse(qviews.NewQueryViewAtWorkNodeFromProto(ready))
+	up := receiveReadinessSync(t, syncer, qviews.QueryViewStateUp)
+	require.EqualValues(t, 12, up.View.IntoProto().Meta.Control.PreparationPriority)
+	up.OnSyncResponse(up.View)
+	select {
+	case err := <-result:
+		require.NoError(t, err, "the originally admitted view must satisfy the waiter")
+	case <-ctx.Done():
+		t.Fatal("source-only update left the waiter waiting for a successor view")
+	}
+	status, err := client.EnsureCollectionReady(ctx, readinessRequest(channel))
+	require.NoError(t, merr.CheckRPCCall(status, err))
 }

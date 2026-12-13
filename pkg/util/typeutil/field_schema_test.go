@@ -23,8 +23,81 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+func TestIsTextMatchEnabled(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		dataType schemapb.DataType
+		values   []string
+		want     bool
+	}{
+		{name: "missing", dataType: schemapb.DataType_VarChar},
+		{name: "invalid", dataType: schemapb.DataType_VarChar, values: []string{"true", "invalid"}},
+		{name: "last disables", dataType: schemapb.DataType_VarChar, values: []string{"true", "false"}},
+		{name: "last enables", dataType: schemapb.DataType_Text, values: []string{"false", "1"}, want: true},
+		{name: "legacy string", dataType: schemapb.DataType_String, values: []string{"true"}, want: true},
+		{name: "non-string", dataType: schemapb.DataType_JSON, values: []string{"true"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			field := &schemapb.FieldSchema{DataType: tc.dataType}
+			for _, value := range tc.values {
+				field.TypeParams = append(field.TypeParams, &commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: value})
+			}
+			require.Equal(t, tc.want, IsTextMatchEnabled(field))
+		})
+	}
+}
+
+func TestStructTextAnalysisRequiresAdmissionMarker(t *testing.T) {
+	for _, name := range []string{"body", "reviews[body]"} {
+		for _, marker := range []string{"", "false", "invalid", "true"} {
+			t.Run(name+"/"+marker, func(t *testing.T) {
+				field := &schemapb.FieldSchema{
+					Name: name, DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar,
+					TypeParams: []*commonpb.KeyValuePair{
+						{Key: common.EnableAnalyzerKey, Value: "true"},
+						{Key: common.EnableMatchKey, Value: "true"},
+						{Key: common.AnalyzerParamKey, Value: "invalid legacy analyzer"},
+						{Key: "multi_analyzer_params", Value: "invalid legacy multi analyzer"},
+					},
+				}
+				if marker != "" {
+					field.TypeParams = append(field.TypeParams, &commonpb.KeyValuePair{Key: common.ArrayTextMatchKey, Value: marker})
+				}
+				h := CreateFieldSchemaHelper(field)
+				require.Equal(t, marker == "true", h.EnableAnalyzer())
+				require.Equal(t, marker == "true", IsTextMatchEnabled(field))
+				_, multi := h.GetMultiAnalyzerParams()
+				require.Equal(t, marker == "true", multi)
+			})
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		values []string
+		want   bool
+	}{
+		{name: "last marker enables", values: []string{"false", "true"}, want: true},
+		{name: "last marker disables", values: []string{"true", "false"}, want: false},
+	} {
+		t.Run("duplicate/"+tc.name, func(t *testing.T) {
+			field := &schemapb.FieldSchema{
+				Name: "reviews[body]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar,
+				TypeParams: []*commonpb.KeyValuePair{
+					{Key: common.EnableAnalyzerKey, Value: "true"},
+					{Key: common.EnableMatchKey, Value: "true"},
+				},
+			}
+			for _, value := range tc.values {
+				field.TypeParams = append(field.TypeParams, &commonpb.KeyValuePair{Key: common.ArrayTextMatchKey, Value: value})
+			}
+			require.Equal(t, tc.want, IsTextMatchEnabled(field))
+		})
+	}
+}
 
 func TestValidateArrayElementType(t *testing.T) {
 	for _, dataType := range []schemapb.DataType{

@@ -9,11 +9,8 @@ import (
 )
 
 const (
-	RecoveryMagicStreamingInitialized int64 = 1 // the vchannel info is set into the catalog.
-	RecoveryMagicRecoveryStorageV2    int64 = 2 // recovery metadata uses one published global checkpoint.
-	// TODO(#40451): support mixed-version assignment and rollback after schema alignment;
-	// older StreamingNodes reject recovery magic 3.
-	RecoveryMagicSchemaMetadataAligned int64 = 3 // collection schema metadata was aligned with the coordinator.
+	RecoveryMagicStreamingInitialized = streamingpb.RecoveryMagicStreamingInitialized
+	RecoveryMagicRecoveryStorageV2    = streamingpb.RecoveryMagicRecoveryStorageV2
 )
 
 // NewWALCheckpointFromProto creates a new WALCheckpoint from a protobuf message.
@@ -29,7 +26,6 @@ func NewWALCheckpointFromProto(cp *streamingpb.WALCheckpoint) *WALCheckpoint {
 		ControlCheckpointTimeTick: cp.ControlCheckpointTimeTick,
 		ReplicateConfig:           cp.ReplicateConfig,
 		ReplicateCheckpoint:       cp.ReplicateCheckpoint,
-		AlterWalState:             cp.AlterWalState,
 	}
 }
 
@@ -38,11 +34,7 @@ type WALCheckpoint struct {
 	MessageID message.MessageID // should always be not nil.
 	TimeTick  uint64
 	Magic     int64
-	// Term of the publisher that advanced this checkpoint. It fences the
-	// checkpoint advancement across term changes: a publisher whose term is
-	// older than the recorded one must never advance it (its takeover has been
-	// superseded), or WAL truncation would outrun the successor's inherited
-	// manifest coverage.
+	// Term of the writer that published this position.
 	Term int64
 	// ControlCheckpointTimeTick covers the embedded control effects, which may
 	// be ahead of the global replay position. It never authorizes WAL truncation.
@@ -50,7 +42,6 @@ type WALCheckpoint struct {
 	// Latest pchannel-scoped control state, persisted with its applied frontier.
 	ReplicateConfig     *commonpb.ReplicateConfiguration
 	ReplicateCheckpoint *commonpb.ReplicateCheckpoint
-	AlterWalState       *streamingpb.AlterWALState
 }
 
 // IntoProto converts the WALCheckpoint to a protobuf message.
@@ -66,7 +57,6 @@ func (c *WALCheckpoint) IntoProto() *streamingpb.WALCheckpoint {
 		ControlCheckpointTimeTick: c.ControlCheckpointTimeTick,
 		ReplicateConfig:           c.ReplicateConfig,
 		ReplicateCheckpoint:       c.ReplicateCheckpoint,
-		AlterWalState:             c.AlterWalState,
 	}
 }
 
@@ -83,7 +73,6 @@ func (c *WALCheckpoint) Clone() *WALCheckpoint {
 		ControlCheckpointTimeTick: c.ControlCheckpointTimeTick,
 		ReplicateConfig:           proto.Clone(c.ReplicateConfig).(*commonpb.ReplicateConfiguration),
 		ReplicateCheckpoint:       proto.Clone(c.ReplicateCheckpoint).(*commonpb.ReplicateCheckpoint),
-		AlterWalState:             proto.Clone(c.AlterWalState).(*streamingpb.AlterWALState),
 	}
 }
 
@@ -97,7 +86,6 @@ func (c *WALCheckpoint) ApplyControl(control *streamingpb.PChannelRecoveryContro
 	c.ControlCheckpointTimeTick = control.CheckpointTimeTick
 	c.ReplicateConfig = proto.Clone(control.ReplicateConfig).(*commonpb.ReplicateConfiguration)
 	c.ReplicateCheckpoint = proto.Clone(control.ReplicateCheckpoint).(*commonpb.ReplicateCheckpoint)
-	c.AlterWalState = proto.Clone(control.AlterWalState).(*streamingpb.AlterWALState)
 }
 
 // PChannelControlFromCheckpoint decodes the pchannel-scoped control state
@@ -114,7 +102,6 @@ func PChannelControlFromCheckpoint(cp *WALCheckpoint) *streamingpb.PChannelRecov
 	control.CheckpointTimeTick = max(cp.TimeTick, cp.ControlCheckpointTimeTick)
 	control.ReplicateConfig = proto.Clone(cp.ReplicateConfig).(*commonpb.ReplicateConfiguration)
 	control.ReplicateCheckpoint = proto.Clone(cp.ReplicateCheckpoint).(*commonpb.ReplicateCheckpoint)
-	control.AlterWalState = proto.Clone(cp.AlterWalState).(*streamingpb.AlterWALState)
 	return control
 }
 

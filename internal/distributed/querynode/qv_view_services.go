@@ -1,39 +1,38 @@
 package grpcquerynode
 
 import (
-	"google.golang.org/grpc"
-
 	qn "github.com/milvus-io/milvus/internal/querynodev2"
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
+	"github.com/milvus-io/milvus/internal/views/sqscheduler"
+	"github.com/milvus-io/milvus/internal/views/viewquery"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-func registerQueryViewServers(grpcServer *grpc.Server, segMgr qnview.SegmentManager, serverID int64) *qnview.QNQueryViewHandler {
-	queryViewHandler := qnview.NewQNQueryViewHandler(segMgr)
-	registerQueryViewSyncHandler(grpcServer, queryViewHandler)
-	registerQueryViewQueryServer(grpcServer, queryViewHandler, serverID)
-	return queryViewHandler
-}
-
 func (s *Server) registerQueryViewServers() {
-	queryViewHandler := registerQueryViewServers(s.grpcServer, &lazyQNSegmentManager{
+	node, _ := s.querynode.(*qn.QueryNode)
+	handler := qnview.NewQNQueryViewHandler(&lazyQNSegmentManager{
 		scheduler: nodescheduler.Get(),
 		build: func() qnview.SegmentManager {
-			qnImpl, ok := s.querynode.(*qn.QueryNode)
-			if !ok {
+			if node == nil {
 				return nil
 			}
 			metadata := &lazyQueryViewLoadMetadataProvider{ctx: s.ctx, mixCoord: s.mixCoord}
-			return qnImpl.NewQueryViewSegmentManager(
+			return node.NewQueryViewSegmentManager(
 				s.ctx,
 				metadata,
 				queryViewTransformLogStreamManager(),
 				metadata,
 			)
 		},
-	}, paramtable.GetNodeID())
-	if node, ok := s.querynode.(*qn.QueryNode); ok {
-		node.SetQueryViewHandler(queryViewHandler)
+	})
+	var scheduler *sqscheduler.SQScheduler
+	if node != nil {
+		scheduler = sqscheduler.NewSQScheduler(paramtable.GetNodeID(), metrics.QueryNodeSQScheduler)
+		node.SetQueryViewServices(handler, scheduler)
 	}
+	registerQueryViewSyncHandler(s.grpcServer, handler)
+	viewpb.RegisterViewQueryServiceServer(s.grpcServer, viewquery.NewFramework(handler, handler.LocalOptimizer(), scheduler))
 }

@@ -243,13 +243,24 @@ type DescribeCollectionOption interface {
 }
 
 type describeCollectionOption struct {
-	name string
+	name   string
+	dbName string
 }
 
 func (opt *describeCollectionOption) Request() *milvuspb.DescribeCollectionRequest {
 	return &milvuspb.DescribeCollectionRequest{
 		CollectionName: opt.name,
+		DbName:         opt.dbName,
 	}
+}
+
+// withDBName pins the describe request to the given database. It is used by
+// the collection cache to fetch the schema for the database recorded in the
+// cache key instead of the connection's current database, which may have
+// changed by the time the RPC is sent.
+func (opt *describeCollectionOption) withDBName(dbName string) *describeCollectionOption {
+	opt.dbName = dbName
+	return opt
 }
 
 // NewDescribeCollectionOption composes a describeCollectionOption with provided collection name.
@@ -660,6 +671,104 @@ func (opt *dropFunctionFieldOption) Validate() error {
 
 func NewDropFunctionFieldOption(collectionName, functionName string) *dropFunctionFieldOption {
 	return &dropFunctionFieldOption{collectionName: collectionName, functionName: functionName}
+}
+
+// AlterCollectionFunctionOption is the option for Client.AlterCollectionFunction.
+type AlterCollectionFunctionOption interface {
+	Request() *milvuspb.AlterCollectionFunctionRequest
+	// Validate validates the option before sending the request.
+	Validate() error
+}
+
+type alterCollectionFunctionOption struct {
+	collectionName string
+	function       *entity.Function
+}
+
+func (opt *alterCollectionFunctionOption) Validate() error {
+	if opt == nil {
+		return merr.WrapErrParameterMissingMsg("alter collection function option is nil")
+	}
+	if opt.collectionName == "" {
+		return merr.WrapErrParameterMissingMsg("collection name is required")
+	}
+	if opt.function == nil {
+		return merr.WrapErrParameterMissingMsg("function is required")
+	}
+	return nil
+}
+
+func (opt *alterCollectionFunctionOption) Request() *milvuspb.AlterCollectionFunctionRequest {
+	return &milvuspb.AlterCollectionFunctionRequest{
+		CollectionName: opt.collectionName,
+		FunctionName:   opt.function.Name,
+		FunctionSchema: opt.function.ProtoMessage(),
+	}
+}
+
+// NewAlterCollectionFunctionOption returns an AlterCollectionFunctionOption for
+// the given function, matching pymilvus / C++ / Java.
+func NewAlterCollectionFunctionOption(collectionName string, function *entity.Function) *alterCollectionFunctionOption {
+	return &alterCollectionFunctionOption{collectionName: collectionName, function: function}
+}
+
+// DropCollectionFieldPropertiesOption is the option for
+// Client.DropCollectionFieldProperties.
+type DropCollectionFieldPropertiesOption interface {
+	Request() *milvuspb.AlterCollectionFieldRequest
+}
+
+type dropCollectionFieldPropertiesOption struct {
+	collectionName string
+	fieldName      string
+	propertyKeys   []string
+}
+
+func (opt *dropCollectionFieldPropertiesOption) Request() *milvuspb.AlterCollectionFieldRequest {
+	return &milvuspb.AlterCollectionFieldRequest{
+		CollectionName: opt.collectionName,
+		FieldName:      opt.fieldName,
+		DeleteKeys:     opt.propertyKeys,
+	}
+}
+
+// NewDropCollectionFieldPropertiesOption returns a
+// DropCollectionFieldPropertiesOption for the given field properties.
+func NewDropCollectionFieldPropertiesOption(collectionName, fieldName string, propertyKeys ...string) *dropCollectionFieldPropertiesOption {
+	return &dropCollectionFieldPropertiesOption{
+		collectionName: collectionName,
+		fieldName:      fieldName,
+		propertyKeys:   propertyKeys,
+	}
+}
+
+// BatchDescribeCollectionsOption is the option for Client.BatchDescribeCollections.
+type BatchDescribeCollectionsOption interface {
+	Request() *milvuspb.BatchDescribeCollectionRequest
+}
+
+type batchDescribeCollectionsOption struct {
+	collectionNames []string
+	collectionIDs   []int64
+}
+
+func (opt *batchDescribeCollectionsOption) Request() *milvuspb.BatchDescribeCollectionRequest {
+	return &milvuspb.BatchDescribeCollectionRequest{
+		CollectionName: opt.collectionNames,
+		CollectionID:   opt.collectionIDs,
+	}
+}
+
+// NewBatchDescribeCollectionsOption returns a BatchDescribeCollectionsOption
+// for the given collection names.
+func NewBatchDescribeCollectionsOption(collectionNames ...string) *batchDescribeCollectionsOption {
+	return &batchDescribeCollectionsOption{collectionNames: collectionNames}
+}
+
+// WithCollectionIDs sets the collection IDs to describe.
+func (opt *batchDescribeCollectionsOption) WithCollectionIDs(collectionIDs ...int64) *batchDescribeCollectionsOption {
+	opt.collectionIDs = collectionIDs
+	return opt
 }
 
 type AddCollectionFieldOption interface {

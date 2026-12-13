@@ -186,6 +186,10 @@ if [[ "${USE_TSAN:-OFF}" == "ON" ]]; then
     fi
     cp "${CPP_SRC_DIR}/milvus_tsan.py" "$CONAN_HOME_DIR/extensions/hooks/hook_milvus_tsan.py"
 fi
+if [[ "${MILVUS_FIPS_ENABLED:-OFF}" == "ON" ]]; then
+    # Keep Kafka TLS and built-in SASL mechanisms; disable the Cyrus GSSAPI provider.
+    CONAN_PROFILE_ARGS+=(-o:h "librdkafka/*:sasl_cyrus=False")
+fi
 cat > "$CONAN_HOME_DIR/extensions/hooks/hook_fix_shared_lib_env.py" << 'HOOK_EOF'
 import os, platform
 
@@ -343,10 +347,10 @@ pushd ${ROOT_DIR}/cmake_build/thirdparty
 if command -v rustup >/dev/null 2>&1; then
     # Corrosion selects this exact toolchain; an existing cargo from an older
     # builder image does not satisfy the storage bridge's Rust requirement.
-    if ! rustup run 1.94.1 rustc --version >/dev/null 2>&1; then
-        rustup toolchain install 1.94.1 --profile minimal || { echo 'rust 1.94.1 install failed'; exit 1; }
+    if ! rustup run 1.95.0 rustc --version >/dev/null 2>&1; then
+        rustup toolchain install 1.95.0 --profile minimal || { echo 'rust 1.95.0 install failed'; exit 1; }
     fi
 else
-    bash -c "curl https://sh.rustup.rs -sSf | sh -s -- --default-toolchain=1.94.1 -y" || { echo 'rustup install failed'; exit 1;}
+    bash -c "curl https://sh.rustup.rs -sSf | sh -s -- --default-toolchain=1.95.0 -y" || { echo 'rustup install failed'; exit 1;}
     source $HOME/.cargo/env
 fi

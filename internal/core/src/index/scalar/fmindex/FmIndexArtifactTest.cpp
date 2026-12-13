@@ -111,7 +111,7 @@ TEST(FmIndexArtifactTest, CachedStorageBindsRequestAndRetainsReloadSource) {
             if (async) {
                 source.reader = std::shared_ptr<storage::AsyncIndexEntryReader>(
                     folly::coro::blockingWait(folly::coro::co_withExecutor(
-                        storage::ResolveAsyncLoadExecutor(
+                        storage::ResolveLoadExecutor(
                             {}, proto::common::LoadPriority::HIGH),
                         storage::AsyncIndexEntryReader::Open(
                             input, 0, proto::common::LoadPriority::HIGH))));

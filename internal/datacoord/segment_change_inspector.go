@@ -31,7 +31,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 )
 
-// This file implements the segment change groupInspector: the periodic driver
+// This file implements the segment change groupInspector: the notification-driven driver
 // of the group state machine (design §4.1):
 //
 //   - STAGED: re-evaluate readiness per member via the shared segmentReadiness
@@ -44,8 +44,7 @@ import (
 //     contention, monotonicity conflict, catalog retry exhaustion) leaves the
 //     group READY for the next round.
 //
-// Member reclamation for FAILED/ABORTED groups is the reconciler's job (PR-C),
-// not this inspector's.
+// FAILED/ABORTED members are reclaimed here and during startup recovery.
 //
 // The inspector is nil-safe by construction: with no persisted groups the loop
 // is a no-op, and every meta access guards nil (a dataview-less DataCoord runs
@@ -55,21 +54,24 @@ type segmentChangeInspector struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	mt    *meta.Meta
-	alloc allocator.Allocator
+	mt      *meta.Meta
+	alloc   allocator.Allocator
+	cleaner *segmentChangeCleaner
+	pending map[int64]int64 // group -> collection, owned by the loop; only alive groups
 }
 
 func newSegmentChangeInspector(ctx context.Context, mt *meta.Meta, alloc allocator.Allocator) *segmentChangeInspector {
 	ctx, cancel := context.WithCancel(ctx)
 	return &segmentChangeInspector{
-		ctx:    ctx,
-		cancel: cancel,
-		mt:     mt,
-		alloc:  alloc,
+		ctx:     ctx,
+		cancel:  cancel,
+		mt:      mt,
+		alloc:   alloc,
+		pending: make(map[int64]int64),
 	}
 }
 
-// Start launches the periodic group evaluation loop. It is safe to call with a
+// Start launches notifications and periodic reconciliation. It is safe with a
 // nil meta (no groups can exist, the loop no-ops) and on a dataview-less
 // DataCoord (publishGroup branches internally).
 func (i *segmentChangeInspector) Start() {
@@ -88,31 +90,88 @@ func (i *segmentChangeInspector) Stop() {
 
 func (i *segmentChangeInspector) loop() {
 	defer i.wg.Done()
+	retryInterval := Params.DataCoordCfg.SegmentChangeCheckInterval.GetAsDuration(time.Second)
+	reconcileInterval := Params.DataCoordCfg.TaskCheckInterval.GetAsDuration(time.Second)
 	mlog.Info(i.ctx, "start segment change inspector loop",
-		mlog.Int64("intervalSeconds", Params.DataCoordCfg.TaskCheckInterval.GetAsInt64()))
-	ticker := time.NewTicker(Params.DataCoordCfg.TaskCheckInterval.GetAsDuration(time.Second))
-	defer ticker.Stop()
+		mlog.Duration("retryInterval", retryInterval), mlog.Duration("reconcileInterval", reconcileInterval))
+	retryTicker := time.NewTicker(retryInterval)
+	defer retryTicker.Stop()
+	reconcileTicker := time.NewTicker(reconcileInterval)
+	defer reconcileTicker.Stop()
+	wake := i.mt.SegmentChangeNotifications()
+	// Recovery must not wait for the first reconciliation tick. Notifications
+	// already recorded during startup remain queued across this scan.
+	i.checkAllGroups(i.ctx)
 	for {
 		select {
 		case <-i.ctx.Done():
 			return
-		case <-ticker.C:
+		case <-wake:
+			i.checkNotifiedGroups(i.ctx)
+		case <-retryTicker.C:
+			for id := range i.pending {
+				i.checkGroup(i.ctx, id)
+			}
+		case <-reconcileTicker.C:
 			i.checkAllGroups(i.ctx)
 		}
 	}
 }
 
-// checkAllGroups walks every persisted group once per tick. Groups are cloned
-// by GetSegmentChangeGroupsByCollection, so the state transitions applied here
-// never mutate the table under a reader.
-func (i *segmentChangeInspector) checkAllGroups(ctx context.Context) {
-	for _, g := range i.mt.GetSegmentChangeGroupsByCollection(ctx, 0) {
-		switch g.State {
-		case model.SegmentChangeStateStaged:
-			i.evaluateStaged(ctx, g)
-		case model.SegmentChangeStateReady:
-			i.tryPublish(ctx, g)
+// Collection completion notifications inspect only already-pending groups.
+// Registrations carry their own IDs, including groups created during a pass.
+func (i *segmentChangeInspector) checkNotifiedGroups(ctx context.Context) {
+	notice := i.mt.TakeSegmentChangeNotifications()
+	ids := make(map[int64]struct{}, len(notice.GroupIDs))
+	for _, id := range notice.GroupIDs {
+		ids[id] = struct{}{}
+	}
+	if len(notice.CollectionIDs) > 0 {
+		collections := make(map[int64]struct{}, len(notice.CollectionIDs))
+		for _, id := range notice.CollectionIDs {
+			collections[id] = struct{}{}
 		}
+		for id, collectionID := range i.pending {
+			if _, changed := collections[collectionID]; changed {
+				ids[id] = struct{}{}
+			}
+		}
+	}
+	for id := range ids {
+		i.checkGroup(ctx, id)
+	}
+}
+
+// Full reconciliation and terminal cleanup retain the long scan interval.
+func (i *segmentChangeInspector) checkAllGroups(ctx context.Context) {
+	groups := i.mt.GetSegmentChangeGroupsByCollection(ctx, 0)
+	for _, g := range groups {
+		switch g.State {
+		case model.SegmentChangeStateStaged, model.SegmentChangeStateReady:
+			i.checkGroup(ctx, g.GroupID)
+		case model.SegmentChangeStateFailed, model.SegmentChangeStateAborted:
+			i.reclaimGroup(ctx, g)
+		}
+	}
+	i.cleaner.clean(ctx, groups)
+}
+
+func (i *segmentChangeInspector) checkGroup(ctx context.Context, id int64) {
+	g := i.mt.GetSegmentChangeGroup(ctx, 0, id)
+	if g != nil && g.State == model.SegmentChangeStateStaged {
+		i.evaluateStaged(ctx, g)
+		// READY must have been persisted successfully. A failed write or a
+		// concurrent retirement cannot be replaced with our speculative clone.
+		g = i.mt.GetSegmentChangeGroup(ctx, 0, id)
+	}
+	if g != nil && g.State == model.SegmentChangeStateReady {
+		i.tryPublish(ctx, g)
+	}
+	g = i.mt.GetSegmentChangeGroup(ctx, 0, id)
+	if g != nil && !g.IsTerminal() {
+		i.pending[id] = g.CollectionID
+	} else {
+		delete(i.pending, id)
 	}
 }
 
@@ -140,15 +199,24 @@ func (i *segmentChangeInspector) evaluateStaged(ctx context.Context, g *model.Se
 	// First pass: unconvergeable conditions (fail-fast, never a wait).
 	for _, id := range g.NewSegmentIDs {
 		seg := i.mt.GetSegment(ctx, id)
-		if seg == nil || seg.GetState() == commonpb.SegmentState_Dropped {
+		if seg == nil || (seg.GetState() == commonpb.SegmentState_Dropped && !meta.IsEmptySegmentChangeOutput(seg)) {
+			if g.AwaitCommitFence && g.CommitTS == 0 {
+				return // WAL may already be durable; the job owns pre-fence failure.
+			}
 			i.failGroup(ctx, g, fmt.Sprintf("member %d externally dropped", id))
 			return
+		}
+		if meta.IsEmptySegmentChangeOutput(seg) {
+			continue
 		}
 		// C23: a schema bump landing while a group is staged is UNCONVERGEABLE —
 		// the bump materialization only targets visible segments, so nothing can
 		// advance a staged member's SchemaVersion. Fail immediately instead of
 		// waiting out the staging timeout.
 		if !readiness.SchemaReady(seg) {
+			if g.AwaitCommitFence && g.CommitTS == 0 {
+				return
+			}
 			i.failGroup(ctx, g, fmt.Sprintf("member %d schema version behind collection while staged (C23)", id))
 			return
 		}
@@ -162,8 +230,8 @@ func (i *segmentChangeInspector) evaluateStaged(ctx context.Context, g *model.Se
 			// the next round's unconvergeable scan fail-fast (FAILED).
 			return
 		}
-		if !readiness.Ready(seg) {
-			if i.stagingTimedOut(g) {
+		if !meta.IsEmptySegmentChangeOutput(seg) && !readiness.Ready(seg) {
+			if !g.AwaitCommitFence && i.stagingTimedOut(g) {
 				i.abortGroup(ctx, g, "staging timeout")
 				return
 			}
@@ -194,6 +262,9 @@ func (i *segmentChangeInspector) evaluateStaged(ctx context.Context, g *model.Se
 //   - a member gone from meta or Dropped -> FAILED (unconvergeable);
 //   - every other error is transient -> keep READY, retry next round.
 func (i *segmentChangeInspector) tryPublish(ctx context.Context, g *model.SegmentChangeGroup) {
+	if g.AwaitCommitFence && g.CommitTS == 0 {
+		return // Only the WAL ack callback can bind the channel's commit TS.
+	}
 	err := i.mt.PublishGroup(ctx, g, i.alloc)
 	if err == nil {
 		return
@@ -234,7 +305,7 @@ func (i *segmentChangeInspector) groupNoLongerReady(ctx context.Context, g *mode
 	}
 	for _, id := range g.NewSegmentIDs {
 		seg := i.mt.GetSegment(ctx, id)
-		if seg != nil && !readiness.Ready(seg) {
+		if seg != nil && !meta.IsEmptySegmentChangeOutput(seg) && !readiness.Ready(seg) {
 			return true
 		}
 	}
@@ -268,6 +339,9 @@ func (i *segmentChangeInspector) regressToStaged(ctx context.Context, g *model.S
 func (i *segmentChangeInspector) groupUnconvergeable(ctx context.Context, g *model.SegmentChangeGroup) bool {
 	for _, id := range g.NewSegmentIDs {
 		seg := i.mt.GetSegment(ctx, id)
+		if meta.IsEmptySegmentChangeOutput(seg) {
+			continue
+		}
 		if seg == nil || seg.GetState() == commonpb.SegmentState_Dropped {
 			return true
 		}
@@ -286,6 +360,19 @@ func (i *segmentChangeInspector) groupUnconvergeable(ctx context.Context, g *mod
 // stagingTimedOut reports whether the group exceeded SegmentChangeStagingTimeout
 // since CreateTS (Unix seconds). A zero CreateTS (legacy record) never times out.
 func (i *segmentChangeInspector) stagingTimedOut(g *model.SegmentChangeGroup) bool {
+	// The WAL can be durable before the ack callback binds its timetick to
+	// every group. Only the import job's explicit failure path may abandon a
+	// group waiting for that fence.
+	if g.AwaitCommitFence {
+		return false
+	}
+	// These producers already own their job lifecycle. Slow index builds do
+	// not make their outputs invalid and must not introduce a new one-hour
+	// failure where the producer previously waited for completion.
+	switch g.Source {
+	case model.SegmentChangeSourceClustering, model.SegmentChangeSourceCopySegment, model.SegmentChangeSourceExternalRefresh:
+		return false
+	}
 	if g.CreateTS <= 0 {
 		return false
 	}
@@ -316,9 +403,17 @@ func (i *segmentChangeInspector) applyTerminalTransition(ctx context.Context, g 
 			mlog.Err(err))
 		return
 	}
+	i.reclaimGroup(ctx, terminal)
 	mlog.Info(ctx, "segment change group reached terminal state",
 		mlog.Int64("groupID", g.GroupID),
 		mlog.Int64("collectionID", g.CollectionID),
 		mlog.String("state", state.String()),
 		mlog.String("reason", reason))
+}
+
+func (i *segmentChangeInspector) reclaimGroup(ctx context.Context, g *model.SegmentChangeGroup) {
+	if err := i.mt.ReclaimSegmentChangeGroup(ctx, g); err != nil {
+		mlog.Warn(ctx, "segment change member reclamation failed, will retry",
+			mlog.Int64("groupID", g.GroupID), mlog.Err(err))
+	}
 }

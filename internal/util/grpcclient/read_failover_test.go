@@ -318,6 +318,36 @@ func TestCompletedConnectionAttemptDoesNotRedialAfterReset(t *testing.T) {
 	<-done
 }
 
+// PendingDialForTest sets up the interval between a shared dial publishing its
+// connection and its waiters resuming. retire leaves an RPC on the old
+// connection until release closes and publishes a replacement for new calls.
+func PendingDialForTest(conn *grpc.ClientConn) (*ClientBase[GrpcComponent], func(t *testing.T, release <-chan struct{})) {
+	old := &clientConnWrapper[GrpcComponent]{conn: conn}
+	pending := &connectionAttempt[GrpcComponent]{done: make(chan struct{}), wrapper: old}
+	base := &ClientBase[GrpcComponent]{MaxAttempts: 1, connecting: pending}
+	retire := func(t *testing.T, release <-chan struct{}) {
+		base.grpcClientMtx.Lock()
+		base.grpcClient = old
+		base.grpcClientMtx.Unlock()
+		started := make(chan struct{})
+		go func() {
+			_, _ = base.Call(t.Context(), func(GrpcComponent) (any, error) {
+				close(started)
+				<-release
+				return merr.Success(), nil
+			})
+		}()
+		<-started
+		base.resetConnection(old, true)
+		base.grpcClientMtx.Lock()
+		defer base.grpcClientMtx.Unlock()
+		base.grpcClient = &clientConnWrapper[GrpcComponent]{client: &mockClient{}}
+		base.connecting = nil
+		close(pending.done)
+	}
+	return base, retire
+}
+
 func TestClosedClientDoesNotReturnCompletedConnection(t *testing.T) {
 	wrapper := &clientConnWrapper[*mockClient]{client: &mockClient{}}
 	pending := &connectionAttempt[*mockClient]{done: make(chan struct{}), wrapper: wrapper}

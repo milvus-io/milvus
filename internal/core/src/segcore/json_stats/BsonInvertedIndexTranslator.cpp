@@ -37,10 +37,11 @@
 #include "segcore/Utils.h"
 #include "index/IndexLoadContext.h"
 #include "storage/DiskFileManagerImpl.h"
-#include "storage/AsyncLoadExecutor.h"
+#include "storage/LoadScheduling.h"
 #include "storage/LocalFileIOPool.h"
 #include "storage/EntryStreamUtils.h"
-#include "segcore/storagev2translator/StorageV2Config.h"
+#include "storage/LoadConfig.h"
+#include "storage/ThreadPools.h"
 
 namespace milvus::segcore {
 
@@ -66,7 +67,7 @@ BsonInvertedIndexTranslator::BsonInvertedIndexTranslator(
             milvus::segcore::MetricAttributionFromShard(load_info_.shard)) {
     file_manager_context_.use_async_load =
         file_manager_context_.use_async_load.value_or(
-            storagev2translator::StorageV2AsyncLoadEnabled());
+            milvus::storage::LoadAsyncReadEnabled());
     if (*file_manager_context_.use_async_load) {
         index::IndexLoadContext load_ctx(op_ctx, load_info_.load_priority);
         storage::LoadOptions options;
@@ -95,11 +96,8 @@ BsonInvertedIndexTranslator::BsonInvertedIndexTranslator(
                     *prepared_source_);
         };
         folly::coro::blockingWait(folly::coro::co_withExecutor(
-            storage::ResolveAsyncLoadExecutor(
-                {},
-                load_ctx.ctx.runtime_load_priority.value_or(0) != 0
-                    ? proto::common::LoadPriority::LOW
-                    : proto::common::LoadPriority::HIGH),
+            storage::ResolveLoadExecutor(
+                {}, &load_ctx.ctx, milvus::ResolveLoadPriority(&load_ctx.ctx)),
             inspect()));
         if (meta_.cache_warmup_policy ==
             CacheWarmupPolicy::CacheWarmupPolicy_Disable) {
@@ -183,9 +181,7 @@ BsonInvertedIndexTranslator::get_cells_async(
                       load_info_.segment_id,
                       "BsonInvertedIndexTranslator::get_cells()");
 
-    const auto priority = load_ctx.ctx.runtime_load_priority.value_or(0) != 0
-                              ? proto::common::LoadPriority::LOW
-                              : proto::common::LoadPriority::HIGH;
+    const auto priority = milvus::ResolveLoadPriority(&load_ctx.ctx);
     const bool use_async = *file_manager_context_.use_async_load;
     storage::LoadOptions options;
     options.enable_mmap = load_info_.enable_mmap;
@@ -244,7 +240,8 @@ BsonInvertedIndexTranslator::get_cells_async(
         // Files are absolute remote paths (basePath already prepended by caller)
         if (use_async) {
             index = co_await folly::coro::co_withExecutor(
-                storage::ResolveAsyncLoadExecutor({}, priority), load());
+                storage::ResolveLoadExecutor({}, &load_ctx.ctx, priority),
+                load());
         } else {
             index = co_await load();
         }

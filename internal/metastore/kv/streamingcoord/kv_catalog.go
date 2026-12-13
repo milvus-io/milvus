@@ -42,9 +42,16 @@ func NewCataLog(metaKV kv.MetaKv) metastore.StreamingCoordCataLog {
 	}
 }
 
+// NewCChannelReader reads both historical and canonical bindings. Only the
+// coordinator catalog repairs historical keys during initialization.
+func NewCChannelReader(metaKV kv.MetaKv) metastore.CChannelReader {
+	return &catalog{metaKV: metaKV, skipCChannelRepair: true}
+}
+
 // catalog is a kv based catalog.
 type catalog struct {
-	metaKV kv.MetaKv
+	metaKV             kv.MetaKv
+	skipCChannelRepair bool
 }
 
 // GetCChannel returns the control channel
@@ -60,7 +67,7 @@ func (c *catalog) GetCChannel(ctx context.Context) (*streamingpb.CChannelMeta, e
 	if err = proto.Unmarshal([]byte(value), info); err != nil {
 		return nil, errors.Wrapf(err, "unmarshal cchannel meta failed")
 	}
-	if needRepair {
+	if needRepair && !c.skipCChannelRepair {
 		if err = c.saveAndRemoveLegacyMeta(ctx, CChannelMetaKey, value); err != nil {
 			return nil, err
 		}

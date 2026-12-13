@@ -76,7 +76,7 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForTransferReplica(ctx cont
 	replicaNumbers[req.GetTargetResourceGroup()] += int(req.NumReplica)
 
 	alterLoadConfigReq := &job.AlterLoadConfigRequest{
-		Meta:           s.meta,
+		IDAllocator:    s.idAllocator,
 		CollectionInfo: coll,
 		Current:        currentLoadConfig,
 		Expected: job.ExpectedLoadConfig{
@@ -87,6 +87,7 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForTransferReplica(ctx cont
 			ExpectedRequiredFields:           currentLoadConfig.Collection.GetRequiredFields(),
 			ExpectedPriority:                 commonpb.LoadPriority_LOW,
 			ExpectedUserSpecifiedReplicaMode: currentLoadConfig.GetUserSpecifiedReplicaMode(),
+			ExpectedAutoLoad:                 currentLoadConfig.AutoLoad,
 		},
 	}
 	msg, err := job.GenerateAlterLoadConfigMessage(ctx, alterLoadConfigReq)

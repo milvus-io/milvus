@@ -12,12 +12,17 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <map>
+#include <optional>
+#include <numeric>
 #include <set>
+#include <string>
 #include <unordered_map>
 #include <vector>
 #include "common/Utils.h"
 #include "test_utils/DataGen.h"
 #include "segcore/SegmentSealed.h"
+#include "segcore/ChunkedSegmentSealedImpl.h"
+#include "segcore/test_utils/ConsumerIndexTestUtils.h"
 #include "plan/PlanNode.h"
 #include "plan/PlanNodeIdGenerator.h"
 #include "test_utils/storage_test_utils.h"
@@ -143,6 +148,42 @@ SetInt64FieldData(GeneratedData& raw_data,
 }
 
 void
+SetInt32FieldData(GeneratedData& raw_data,
+                  FieldId field_id,
+                  const std::vector<int32_t>& values,
+                  const std::vector<bool>& valid) {
+    AssertInfo(raw_data.raw_->num_rows() == values.size() &&
+                   (valid.empty() || values.size() == valid.size()),
+               "values and validity must match row count");
+    for (auto& field : *raw_data.raw_->mutable_fields_data()) {
+        if (field.field_id() != field_id.get()) {
+            continue;
+        }
+        auto* data =
+            field.mutable_scalars()->mutable_int_data()->mutable_data();
+        data->Clear();
+        data->Add(values.data(), values.data() + values.size());
+        auto* validity = field.mutable_scalars()->mutable_valid_data();
+        validity->Clear();
+        for (bool is_valid : valid) {
+            validity->Add(is_valid);
+        }
+        return;
+    }
+    ThrowInfo(FieldIDInvalid, "field id not found");
+}
+
+std::string
+PercentileInt64GroupKey(int64_t value) {
+    std::string key(1, '\x01');
+    for (unsigned byte = 0; byte < sizeof(value); ++byte) {
+        key.push_back(
+            static_cast<char>(static_cast<uint64_t>(value) >> (byte * 8)));
+    }
+    return key;
+}
+
+void
 SetIntArrayFieldData(GeneratedData& raw_data,
                      FieldId field_id,
                      const std::vector<std::vector<int32_t>>& rows) {
@@ -264,6 +305,74 @@ TEST_P(QueryAggTest, GroupFixedLengthType) {
         }
         EXPECT_EQ(set.size(), result_size);
     }
+}
+
+TEST_P(QueryAggTest, ProjectIndexOnlyGroupBy) {
+    auto field = field_map_[int64_field];
+    auto data = DataGen(schema_, num_rows_, 42, 0, 2, 10, false, false, false);
+    auto values = data.get_col<int64_t>(field);
+    auto validity =
+        GetParam() ? data.get_col_valid(field) : FixedVector<bool>();
+    auto opened = test::consumer::BuildScalarReader(
+        field,
+        DataType::INT64,
+        "STL_SORT",
+        num_rows_,
+        values.data(),
+        GetParam() ? validity.data() : nullptr);
+    auto info = test::consumer::MakeLoadIndexInfo(
+        std::move(opened), DataType::INT64, field.get());
+    info.load_resource_request.reset();
+    segment_->LoadIndex(info);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment_.get());
+    ASSERT_NE(sealed, nullptr);
+    ASSERT_TRUE(sealed->IndexHasRawData(field));
+    segment_->DropFieldData(field);
+    ASSERT_FALSE(segment_->HasFieldData(field));
+
+    auto mvcc = std::make_shared<MvccNode>(GetNextPlanNodeId(),
+                                           std::vector<PlanNodePtr>{});
+    auto project =
+        std::make_shared<ProjectNode>(GetNextPlanNodeId(),
+                                      std::vector<FieldId>{field},
+                                      std::vector<std::string>{int64_field},
+                                      std::vector<DataType>{DataType::INT64},
+                                      std::vector<PlanNodePtr>{mvcc});
+    auto count = std::make_shared<const expr::CallExpr>(
+        "count", std::vector<expr::TypedExprPtr>{}, nullptr);
+    std::vector<AggregationNode::Aggregate> aggregates{{count}};
+    aggregates.back().resultType_ = DataType::INT64;
+    auto aggregate = std::make_shared<AggregationNode>(
+        GetNextPlanNodeId(),
+        std::vector<expr::FieldAccessTypeExprPtr>{
+            std::make_shared<const expr::FieldAccessTypeExpr>(
+                DataType::INT64, int64_field, field)},
+        std::vector<std::string>{"count"},
+        std::move(aggregates),
+        std::vector<PlanNodePtr>{project});
+    auto plan = createRetrievePlan(schema_, aggregate, num_rows_);
+    auto result = segment_->Retrieve(
+        nullptr, plan.get(), MAX_TIMESTAMP, DEFAULT_MAX_OUTPUT_SIZE, false);
+    ASSERT_EQ(result->fields_data_size(), 2);
+    std::map<std::optional<int64_t>, int64_t> expected, actual;
+    for (int64_t i = 0; i < num_rows_; ++i) {
+        auto key = !GetParam() || validity[i]
+                       ? std::optional<int64_t>(values[i])
+                       : std::nullopt;
+        ++expected[key];
+    }
+    const auto& keys = result->fields_data(0);
+    const auto key_validity = GetFieldDataRowValidData(keys);
+    const auto& counts = result->fields_data(1).scalars().long_data();
+    for (int64_t i = 0; i < keys.scalars().long_data().data_size(); ++i) {
+        auto key =
+            !GetParam() || key_validity[i]
+                ? std::optional<int64_t>(keys.scalars().long_data().data(i))
+                : std::nullopt;
+        ASSERT_EQ(actual.count(key), 0);
+        actual[key] = counts.data(i);
+    }
+    EXPECT_EQ(actual, expected);
 }
 
 TEST_P(QueryAggTest, GroupFixedLengthMultipleColumn) {
@@ -804,6 +913,287 @@ TEST_P(QueryAggTest, CountStarOnlyGlobalWithProjectNode) {
     std::cout << "CountStarOnlyGlobalWithProjectNode: count=" << actual_count
               << std::endl;
     EXPECT_EQ(num_rows_, actual_count);
+}
+
+TEST_P(QueryAggTest, PercentileGlobalReturnsArrayColumn) {
+    auto field_id = field_map_[int64_field];
+    auto raw_data =
+        DataGen(schema_, num_rows_, 42, 0, 2, 10, false, false, false);
+    std::vector<int64_t> input_values(num_rows_);
+    std::iota(input_values.begin(), input_values.end(), 0);
+    SetInt64FieldData(raw_data, field_id, input_values);
+    for (auto& field : *raw_data.raw_->mutable_fields_data()) {
+        if (field.field_id() != field_id.get()) {
+            continue;
+        }
+        field.clear_valid_data();
+        auto* validity = field.mutable_scalars()->mutable_valid_data();
+        validity->Clear();
+        for (int row = 0; row < num_rows_; ++row) {
+            validity->Add(!GetParam() || row != num_rows_ - 1);
+        }
+    }
+    auto segment = CreateSealedWithFieldDataLoaded(schema_, raw_data);
+    auto mvcc = std::make_shared<plan::MvccNode>(
+        plan::GetNextPlanNodeId(), std::vector<plan::PlanNodePtr>{});
+    auto project = std::make_shared<plan::ProjectNode>(
+        plan::GetNextPlanNodeId(),
+        std::vector<FieldId>{field_id},
+        std::vector<std::string>{int64_field},
+        std::vector<DataType>{DataType::INT64},
+        std::vector<plan::PlanNodePtr>{mvcc});
+    auto input = std::make_shared<const expr::FieldAccessTypeExpr>(
+        DataType::INT64, int64_field, field_id);
+    auto call = std::make_shared<const expr::CallExpr>(
+        "percentile", std::vector<expr::TypedExprPtr>{input}, nullptr);
+    plan::AggregationNode::Aggregate aggregate(call);
+    aggregate.rawInputTypes_ = {DataType::INT64};
+    aggregate.resultType_ = DataType::ARRAY;
+    aggregate.resultElementType_ = DataType::INT64;
+    auto node = std::make_shared<plan::AggregationNode>(
+        plan::GetNextPlanNodeId(),
+        std::vector<expr::FieldAccessTypeExprPtr>{},
+        std::vector<std::string>{"percentile"},
+        std::vector<plan::AggregationNode::Aggregate>{aggregate},
+        std::vector<plan::PlanNodePtr>{project});
+    auto plan = createRetrievePlan(schema_, node, num_rows_);
+    auto result = segment->Retrieve(
+        nullptr, plan.get(), MAX_TIMESTAMP, DEFAULT_MAX_OUTPUT_SIZE, false);
+    ASSERT_EQ(result->fields_data_size(), 1);
+    const auto& samples = result->fields_data(0);
+    EXPECT_EQ(samples.type(), proto::schema::Array);
+    EXPECT_EQ(samples.scalars().array_data().element_type(),
+              proto::schema::Int64);
+    ASSERT_EQ(samples.scalars().array_data().data_size(), 1);
+    const auto& values = samples.scalars().array_data().data(0).long_data();
+    int expected_count = GetParam() ? num_rows_ - 1 : num_rows_;
+    ASSERT_EQ(values.data_size(), 3 + 2 * expected_count);
+    EXPECT_EQ(values.data(0), expected_count);
+    for (int index = 0; index < expected_count; ++index) {
+        EXPECT_EQ(values.data(3 + 2 * index), index);
+        EXPECT_EQ(values.data(4 + 2 * index), 1);
+    }
+}
+
+TEST_P(QueryAggTest, PercentilePlanMarksPayloadQuotaScope) {
+    auto field_id = field_map_[int64_field];
+    proto::plan::PlanNode percentile_plan_node;
+    auto* percentile_query = percentile_plan_node.mutable_query();
+    percentile_query->set_limit(num_rows_);
+    auto* percentile = percentile_query->add_aggregates();
+    percentile->set_op(proto::plan::percentile);
+    percentile->set_field_id(field_id.get());
+    percentile->set_input_type(proto::schema::Int64);
+    auto percentile_plan =
+        milvus::query::ProtoParser(schema_).CreateRetrievePlan(
+            percentile_plan_node);
+    EXPECT_TRUE(percentile_plan->plan_node_->has_percentile_);
+
+    proto::plan::PlanNode sum_plan_node;
+    auto* sum_query = sum_plan_node.mutable_query();
+    sum_query->set_limit(num_rows_);
+    auto* sum = sum_query->add_aggregates();
+    sum->set_op(proto::plan::sum);
+    sum->set_field_id(field_id.get());
+    auto sum_plan =
+        milvus::query::ProtoParser(schema_).CreateRetrievePlan(sum_plan_node);
+    EXPECT_FALSE(sum_plan->plan_node_->has_percentile_);
+}
+
+TEST_P(QueryAggTest, PercentileCandidateScanDropsEmptyGroups) {
+    const bool nullable = GetParam();
+    auto group_id = field_map_[int64_field];
+    auto value_id = field_map_[int32_field];
+    auto raw_data =
+        DataGen(schema_, num_rows_, 42, 0, 2, 10, false, false, false);
+    SetInt64FieldData(raw_data, group_id, {1, 2, 3, 4, 1, 2, 3, 4, 5, 6});
+    for (auto& field : *raw_data.raw_->mutable_fields_data()) {
+        if (nullable && field.field_id() == group_id.get()) {
+            auto* validity = field.mutable_scalars()->mutable_valid_data();
+            validity->Clear();
+            for (int row = 0; row < num_rows_; ++row) {
+                validity->Add(true);
+            }
+        }
+    }
+    std::vector<bool> validity;
+    if (nullable) {
+        validity = {
+            true, true, false, true, true, true, false, true, true, true};
+    }
+    SetInt32FieldData(
+        raw_data, value_id, {10, 20, 30, 40, 10, 20, 30, 40, 50, 60}, validity);
+    auto segment = CreateSealedWithFieldDataLoaded(schema_, raw_data);
+    auto mvcc = std::make_shared<plan::MvccNode>(
+        plan::GetNextPlanNodeId(), std::vector<plan::PlanNodePtr>{});
+    auto project = std::make_shared<plan::ProjectNode>(
+        plan::GetNextPlanNodeId(),
+        std::vector<FieldId>{value_id, group_id},
+        std::vector<std::string>{int32_field, int64_field},
+        std::vector<DataType>{DataType::INT32, DataType::INT64},
+        std::vector<plan::PlanNodePtr>{mvcc});
+    auto value = std::make_shared<const expr::FieldAccessTypeExpr>(
+        DataType::INT32, int32_field, value_id);
+    auto group = std::make_shared<const expr::FieldAccessTypeExpr>(
+        DataType::INT64, int64_field, group_id);
+
+    auto candidate_aggregate = [&](int64_t target_group, int32_t target_value) {
+        auto scan = std::make_shared<proto::plan::PercentileScan>();
+        auto* target = scan->add_targets();
+        target->set_group_key(PercentileInt64GroupKey(target_group));
+        target->add_edges(target_value);
+        auto call = std::make_shared<const expr::CallExpr>(
+            "percentile",
+            std::vector<expr::TypedExprPtr>{value, group},
+            nullptr);
+        plan::AggregationNode::Aggregate aggregate(call);
+        aggregate.rawInputTypes_ = {DataType::INT32};
+        aggregate.resultType_ = DataType::ARRAY;
+        aggregate.resultElementType_ = DataType::INT64;
+        aggregate.percentile_ = std::move(scan);
+        return aggregate;
+    };
+
+    std::vector<plan::AggregationNode::Aggregate> aggregates;
+    // Group 1 has only endpoint counts in the first slot. Group 2 has them
+    // in the second slot. Group 3 contributes only in the non-nullable case.
+    aggregates.emplace_back(candidate_aggregate(1, 10));
+    aggregates.emplace_back(candidate_aggregate(2, 20));
+    aggregates.emplace_back(candidate_aggregate(3, 30));
+    auto aggregation = std::make_shared<plan::AggregationNode>(
+        plan::GetNextPlanNodeId(),
+        std::vector<expr::FieldAccessTypeExprPtr>{group},
+        std::vector<std::string>{"first", "second", "third"},
+        std::move(aggregates),
+        std::vector<plan::PlanNodePtr>{project});
+    auto plan = createRetrievePlan(schema_, aggregation, num_rows_);
+    auto result = segment->Retrieve(
+        nullptr, plan.get(), MAX_TIMESTAMP, DEFAULT_MAX_OUTPUT_SIZE, false);
+
+    ASSERT_EQ(result->fields_data_size(), 4);
+    const auto& groups = result->fields_data(0).scalars().long_data().data();
+    ASSERT_EQ(groups.size(), nullable ? 2 : 3);
+    std::map<int64_t, int> group_rows;
+    for (int row = 0; row < groups.size(); ++row) {
+        group_rows[groups.Get(row)] = row;
+    }
+    ASSERT_TRUE(group_rows.contains(1));
+    ASSERT_TRUE(group_rows.contains(2));
+    const auto& first = result->fields_data(1).scalars().array_data();
+    const auto& second = result->fields_data(2).scalars().array_data();
+    const auto& third = result->fields_data(3).scalars().array_data();
+    EXPECT_FALSE(first.data(group_rows.at(1)).long_data().data().empty());
+    EXPECT_TRUE(second.data(group_rows.at(1)).long_data().data().empty());
+    EXPECT_FALSE(second.data(group_rows.at(2)).long_data().data().empty());
+    EXPECT_TRUE(first.data(group_rows.at(2)).long_data().data().empty());
+    EXPECT_TRUE(third.data(group_rows.at(1)).long_data().data().empty());
+    EXPECT_TRUE(third.data(group_rows.at(2)).long_data().data().empty());
+    if (!nullable) {
+        ASSERT_TRUE(group_rows.contains(3));
+        const auto& record = third.data(group_rows.at(3)).long_data().data();
+        EXPECT_EQ(std::vector<int64_t>(record.begin(), record.end()),
+                  (std::vector<int64_t>{1, 0, 2, 0}));
+    }
+
+    // A shard without any targeted group must still return a typed zero-row
+    // result. The distributed reducer can then merge it with another shard
+    // that did produce the selected group.
+    std::vector<plan::AggregationNode::Aggregate> no_match_aggregates;
+    no_match_aggregates.emplace_back(candidate_aggregate(99, 99));
+    auto no_match_aggregation = std::make_shared<plan::AggregationNode>(
+        plan::GetNextPlanNodeId(),
+        std::vector<expr::FieldAccessTypeExprPtr>{group},
+        std::vector<std::string>{"no_match"},
+        std::move(no_match_aggregates),
+        std::vector<plan::PlanNodePtr>{project});
+    auto no_match_plan =
+        createRetrievePlan(schema_, no_match_aggregation, num_rows_);
+    auto no_match_result = segment->Retrieve(nullptr,
+                                             no_match_plan.get(),
+                                             MAX_TIMESTAMP,
+                                             DEFAULT_MAX_OUTPUT_SIZE,
+                                             false);
+    ASSERT_EQ(no_match_result->fields_data_size(), 2);
+    EXPECT_TRUE(
+        no_match_result->fields_data(0).scalars().long_data().data().empty());
+    EXPECT_TRUE(
+        no_match_result->fields_data(1).scalars().array_data().data().empty());
+}
+
+TEST_P(QueryAggTest, PercentileGroupedTopKKeepsWholeArrayCell) {
+    auto field_id = field_map_[int64_field];
+    auto raw_data =
+        DataGen(schema_, num_rows_, 42, 0, 2, 10, false, false, false);
+    SetInt64FieldData(raw_data, field_id, {3, 1, 3, 2, 1, 2, 4, 4, 5, 5});
+    if (GetParam()) {
+        for (auto& field : *raw_data.raw_->mutable_fields_data()) {
+            if (field.field_id() != field_id.get()) {
+                continue;
+            }
+            auto* validity = field.mutable_scalars()->mutable_valid_data();
+            validity->Clear();
+            for (int row = 0; row < num_rows_; ++row) {
+                validity->Add(true);
+            }
+        }
+    }
+    auto segment = CreateSealedWithFieldDataLoaded(schema_, raw_data);
+    auto mvcc = std::make_shared<plan::MvccNode>(
+        plan::GetNextPlanNodeId(), std::vector<plan::PlanNodePtr>{});
+    auto project = std::make_shared<plan::ProjectNode>(
+        plan::GetNextPlanNodeId(),
+        std::vector<FieldId>{field_id},
+        std::vector<std::string>{int64_field},
+        std::vector<DataType>{DataType::INT64},
+        std::vector<plan::PlanNodePtr>{mvcc});
+    auto input = std::make_shared<const expr::FieldAccessTypeExpr>(
+        DataType::INT64, int64_field, field_id);
+    std::vector<plan::AggregationNode::Aggregate> aggregates;
+    auto add_aggregate = [&](const std::string& name,
+                             DataType result_type,
+                             DataType element_type) {
+        auto call = std::make_shared<const expr::CallExpr>(
+            name, std::vector<expr::TypedExprPtr>{input}, nullptr);
+        aggregates.emplace_back(call);
+        aggregates.back().rawInputTypes_ = {DataType::INT64};
+        aggregates.back().resultType_ = result_type;
+        aggregates.back().resultElementType_ = element_type;
+    };
+    add_aggregate("sum", DataType::INT64, DataType::NONE);
+    add_aggregate("percentile", DataType::ARRAY, DataType::INT64);
+    auto aggregation = std::make_shared<plan::AggregationNode>(
+        plan::GetNextPlanNodeId(),
+        std::vector<expr::FieldAccessTypeExprPtr>{input},
+        std::vector<std::string>{"sum", "percentile"},
+        std::move(aggregates),
+        std::vector<plan::PlanNodePtr>{project});
+    auto order = std::make_shared<plan::OrderByNode>(
+        plan::GetNextPlanNodeId(),
+        std::vector<expr::FieldAccessTypeExprPtr>{input},
+        std::vector<plan::SortOrder>{plan::SortOrder(true, true)},
+        2,
+        std::vector<plan::PlanNodePtr>{aggregation});
+    auto plan = createRetrievePlan(schema_, order, num_rows_);
+    auto result = segment->Retrieve(
+        nullptr, plan.get(), MAX_TIMESTAMP, DEFAULT_MAX_OUTPUT_SIZE, false);
+
+    ASSERT_EQ(result->fields_data_size(), 3);
+    const auto& groups = result->fields_data(0).scalars().long_data().data();
+    const auto& sums = result->fields_data(1).scalars().long_data().data();
+    const auto& samples = result->fields_data(2).scalars().array_data();
+    ASSERT_EQ(groups.size(), 2);
+    ASSERT_EQ(sums.size(), 2);
+    ASSERT_EQ(samples.data_size(), 2);
+    EXPECT_EQ(samples.element_type(), proto::schema::Int64);
+    for (int row = 0; row < 2; ++row) {
+        EXPECT_EQ(groups.Get(row), row + 1);
+        EXPECT_EQ(sums.Get(row), 2 * (row + 1));
+        const auto& values = samples.data(row).long_data().data();
+        ASSERT_EQ(values.size(), 7);
+        EXPECT_EQ(values.Get(0), 2);
+        EXPECT_EQ(values.Get(3), row + 1);
+        EXPECT_EQ(values.Get(5), row + 1);
+    }
 }
 
 TEST(QueryAggElementLevel, CountStarUsesMatchingElements) {
@@ -1495,6 +1885,97 @@ createAndInsertGroups(int64_t numGroups,
     }
     return table;
 }
+
+std::unique_ptr<milvus::exec::HashTable>
+createVarcharHashTable() {
+    std::vector<milvus::exec::Accumulator> accumulators;
+    std::vector<std::unique_ptr<milvus::exec::VectorHasher>> hashers;
+    hashers.push_back(
+        milvus::exec::VectorHasher::create(milvus::DataType::VARCHAR, 0));
+    return std::make_unique<milvus::exec::HashTable>(std::move(hashers),
+                                                     accumulators);
+}
+
+// A std::nullopt value becomes a NULL key.
+milvus::RowVectorPtr
+makeVarcharInput(const std::vector<std::optional<std::string>>& values) {
+    auto column = std::make_shared<milvus::ColumnVector>(
+        milvus::DataType::VARCHAR,
+        static_cast<milvus::vector_size_t>(values.size()));
+    for (size_t i = 0; i < values.size(); ++i) {
+        if (values[i].has_value()) {
+            column->SetValueAt<std::string>(i, *values[i]);
+        } else {
+            column->nullAt(i);
+        }
+    }
+    std::vector<milvus::VectorPtr> children = {column};
+    return std::make_shared<milvus::RowVector>(children);
+}
+
+void
+probeVarcharValues(milvus::exec::HashTable& table,
+                   const std::vector<std::optional<std::string>>& values,
+                   milvus::exec::HashLookup& lookup) {
+    auto input = makeVarcharInput(values);
+    table.prepareForGroupProbe(lookup, input);
+    table.groupProbe(lookup);
+}
+
+// Reads the key stored in a group row. std::nullopt means a NULL key.
+std::optional<std::string>
+storedVarcharKey(const milvus::exec::HashTable& table, const char* group) {
+    const auto& column = table.rows()->columnAt(0);
+    if (milvus::exec::RowContainer::isNullAt(
+            group, column.nullByte(), column.nullMask())) {
+        return std::nullopt;
+    }
+    return *milvus::exec::RowContainer::strAt(group, column.offset());
+}
+
+// Keys longer than the std::string small-buffer size, so they live on the
+// heap. All keys share a long prefix and differ only at the end.
+std::string
+longVarcharKey(int64_t id) {
+    constexpr size_t kLength = 256;
+    auto key = std::string(kLength, 'p');
+    const auto suffix = std::to_string(id);
+    key.replace(kLength - suffix.size(), suffix.size(), suffix);
+    return key;
+}
+
+// Keys with the same signature land on the same tag in the same bucket.
+uint64_t
+bucketAndTagSignature(const milvus::exec::HashTable& table, uint64_t hash) {
+    return (static_cast<uint64_t>(table.bucketOffset(hash)) << 8) |
+           milvus::exec::HashTable::hashTag(hash);
+}
+
+std::vector<std::string>
+findVarcharKeysWithSameProbeSignature(milvus::exec::HashTable& table,
+                                      size_t count) {
+    constexpr int32_t kCandidateCount = 1 << 16;
+    std::vector<std::optional<std::string>> candidates(kCandidateCount);
+    for (int32_t i = 0; i < kCandidateCount; ++i) {
+        candidates[i] = longVarcharKey(i);
+    }
+
+    auto input = makeVarcharInput(candidates);
+    milvus::exec::HashLookup lookup(table.hashers());
+    table.prepareForGroupProbe(lookup, input);
+
+    std::unordered_map<uint64_t, std::vector<std::string>> keysBySignature;
+    keysBySignature.reserve(kCandidateCount);
+    for (int32_t i = 0; i < kCandidateCount; ++i) {
+        const auto signature = bucketAndTagSignature(table, lookup.hashes_[i]);
+        auto& keys = keysBySignature[signature];
+        keys.push_back(*candidates[i]);
+        if (keys.size() == count) {
+            return keys;
+        }
+    }
+    return {};
+}
 }  // namespace
 
 TEST(HashTableProbePipelineTest, TestDuplicateKeysWithinBatch) {
@@ -1582,6 +2063,135 @@ TEST(HashTableProbePipelineTest, TestRefreshesStaleSameTagCandidate) {
     ASSERT_EQ(reprobe.hits_.size(), 2);
     EXPECT_EQ(reprobe.hits_[0], groupA);
     EXPECT_EQ(reprobe.hits_[1], lookup.hits_[0]);
+}
+
+TEST(HashTableVarcharKeyTest, TestLongKeysNullsAndDuplicates) {
+    auto table = createVarcharHashTable();
+    const auto keyA = longVarcharKey(1);
+    const auto keyB = longVarcharKey(2);
+    const std::vector<std::optional<std::string>> values = {keyA,
+                                                            std::nullopt,
+                                                            keyB,
+                                                            keyA,
+                                                            std::string(),
+                                                            std::nullopt,
+                                                            keyB,
+                                                            std::string()};
+
+    milvus::exec::HashLookup lookup(table->hashers());
+    probeVarcharValues(*table, values, lookup);
+
+    // Groups: keyA, NULL, keyB, empty string.
+    ASSERT_EQ(table->rows()->allRows().size(), 4);
+    EXPECT_EQ(lookup.newGroups_,
+              (std::vector<milvus::vector_size_t>{0, 1, 2, 4}));
+    const auto& hits = lookup.hits_;
+    ASSERT_EQ(hits.size(), values.size());
+    EXPECT_EQ(hits[3], hits[0]);
+    EXPECT_EQ(hits[5], hits[1]);
+    EXPECT_EQ(hits[6], hits[2]);
+    EXPECT_EQ(hits[7], hits[4]);
+    // The empty string is a value, not NULL.
+    EXPECT_NE(hits[4], hits[1]);
+    for (size_t i = 0; i < values.size(); ++i) {
+        EXPECT_EQ(storedVarcharKey(*table, hits[i]), values[i]) << i;
+    }
+
+    milvus::exec::HashLookup reprobe(table->hashers());
+    probeVarcharValues(*table, values, reprobe);
+    EXPECT_TRUE(reprobe.newGroups_.empty());
+    EXPECT_EQ(reprobe.hits_, lookup.hits_);
+}
+
+TEST(HashTableVarcharKeyTest, TestDifferentKeysWithSameBucketAndTag) {
+    auto table = createVarcharHashTable();
+    // groupProbe allocates the table even for empty input, so the key search
+    // uses the real bucket mask, not 0. Without it the recheck below may fail.
+    milvus::exec::HashLookup init(table->hashers());
+    probeVarcharValues(*table, {}, init);
+    const auto keys = findVarcharKeysWithSameProbeSignature(*table, 3);
+    ASSERT_EQ(keys.size(), 3);
+
+    // Every probe lands on the same tag in the same bucket, so only the full
+    // key comparison can tell the groups apart.
+    const std::vector<std::optional<std::string>> values = {
+        keys[0], keys[1], keys[0], keys[2], keys[1], keys[2]};
+    milvus::exec::HashLookup lookup(table->hashers());
+    probeVarcharValues(*table, values, lookup);
+
+    // Recheck with the table the probe used, which groupProbe may have
+    // allocated or resized. If the keys no longer collide, this test stops
+    // covering the full key comparison.
+    for (size_t i = 1; i < values.size(); ++i) {
+        ASSERT_EQ(bucketAndTagSignature(*table, lookup.hashes_[i]),
+                  bucketAndTagSignature(*table, lookup.hashes_[0]))
+            << i;
+    }
+
+    ASSERT_EQ(table->rows()->allRows().size(), 3);
+    EXPECT_EQ(lookup.newGroups_, (std::vector<milvus::vector_size_t>{0, 1, 3}));
+    const auto& hits = lookup.hits_;
+    ASSERT_EQ(hits.size(), values.size());
+    EXPECT_NE(hits[0], hits[1]);
+    EXPECT_NE(hits[0], hits[3]);
+    EXPECT_NE(hits[1], hits[3]);
+    EXPECT_EQ(hits[2], hits[0]);
+    EXPECT_EQ(hits[4], hits[1]);
+    EXPECT_EQ(hits[5], hits[3]);
+    for (size_t i = 0; i < values.size(); ++i) {
+        EXPECT_EQ(storedVarcharKey(*table, hits[i]), values[i]) << i;
+    }
+
+    milvus::exec::HashLookup reprobe(table->hashers());
+    probeVarcharValues(*table, {keys[2], keys[1], keys[0]}, reprobe);
+    EXPECT_TRUE(reprobe.newGroups_.empty());
+    ASSERT_EQ(reprobe.hits_.size(), 3);
+    EXPECT_EQ(reprobe.hits_[0], hits[3]);
+    EXPECT_EQ(reprobe.hits_[1], hits[1]);
+    EXPECT_EQ(reprobe.hits_[2], hits[0]);
+}
+
+TEST(HashTableVarcharKeyTest, TestStoredKeysOutliveInputBatches) {
+    constexpr int32_t kBatchSize = 1000;
+    constexpr int32_t kNumBatches = 5;
+    auto table = createVarcharHashTable();
+    std::vector<char*> groups;
+    for (int32_t batch = 0; batch < kNumBatches; ++batch) {
+        std::vector<std::optional<std::string>> values;
+        for (int32_t i = 0; i < kBatchSize; ++i) {
+            values.push_back(longVarcharKey(batch * kBatchSize + i));
+        }
+        auto input = makeVarcharInput(values);
+        milvus::exec::HashLookup lookup(table->hashers());
+        table->prepareForGroupProbe(lookup, input);
+        table->groupProbe(lookup);
+        ASSERT_EQ(lookup.newGroups_.size(), kBatchSize);
+        groups.insert(groups.end(), lookup.hits_.begin(), lookup.hits_.end());
+
+        // Overwrite the batch before it is released. A stored key that
+        // pointed into the input would change with it.
+        auto column =
+            std::dynamic_pointer_cast<milvus::ColumnVector>(input->child(0));
+        ASSERT_NE(column, nullptr);
+        for (int32_t i = 0; i < kBatchSize; ++i) {
+            column->SetValueAt<std::string>(i, std::string(256, 'x'));
+        }
+    }
+
+    ASSERT_EQ(table->rows()->allRows().size(), kBatchSize * kNumBatches);
+    for (size_t i = 0; i < groups.size(); ++i) {
+        EXPECT_EQ(storedVarcharKey(*table, groups[i]), longVarcharKey(i)) << i;
+    }
+
+    // Probe every key again from one new batch. Each must find its group.
+    std::vector<std::optional<std::string>> all;
+    for (size_t i = 0; i < groups.size(); ++i) {
+        all.push_back(longVarcharKey(i));
+    }
+    milvus::exec::HashLookup reprobe(table->hashers());
+    probeVarcharValues(*table, all, reprobe);
+    EXPECT_TRUE(reprobe.newGroups_.empty());
+    EXPECT_EQ(reprobe.hits_, groups);
 }
 
 TEST(HashTableProbePipelineTest, TestScalarTails) {

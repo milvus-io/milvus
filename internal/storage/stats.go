@@ -55,6 +55,9 @@ type PkStatsConfig struct {
 	Capacity              int64
 	BloomFilterType       string
 	MaxBloomFalsePositive float64
+	// UseDeferredBloomFilter lets PkStatsCollector size a BlockedBloomFilter at serialization.
+	// Capacity then only hints the initial hash cache size. It has no effect on BasicBloomFilter.
+	UseDeferredBloomFilter bool
 }
 
 // UnmarshalJSON unmarshal bytes to PrimaryKeyStats
@@ -65,64 +68,59 @@ func (stats *PrimaryKeyStats) UnmarshalJSON(data []byte) error {
 		return err
 	}
 
-	err = json.Unmarshal(*messageMap["fieldID"], &stats.FieldID)
+	fieldID := messageMap["fieldID"]
+	if fieldID == nil {
+		return merr.WrapErrServiceInternalMsg("missing field ID in PK stats")
+	}
+	var decoded PrimaryKeyStats
+	err = json.Unmarshal(*fieldID, &decoded.FieldID)
 	if err != nil {
 		return err
 	}
 
-	stats.PkType = int64(schemapb.DataType_Int64)
-	if value, ok := messageMap["pkType"]; ok && value != nil {
-		var typeValue int64
-		err = json.Unmarshal(*value, &typeValue)
-		if err != nil {
+	if value := messageMap["pkType"]; value != nil {
+		if err := json.Unmarshal(*value, &decoded.PkType); err != nil {
 			return err
-		}
-		// valid pkType
-		if typeValue > 0 {
-			stats.PkType = typeValue
 		}
 	}
+	if decoded.PkType <= 0 {
+		decoded.PkType = int64(schemapb.DataType_Int64)
+	}
 
-	switch schemapb.DataType(stats.PkType) {
+	minMessage, maxMessage := messageMap["minPk"], messageMap["maxPk"]
+	switch schemapb.DataType(decoded.PkType) {
 	case schemapb.DataType_Int64:
-		stats.MaxPk = &Int64PrimaryKey{}
-		stats.MinPk = &Int64PrimaryKey{}
-
-		// Compatible with versions that only support int64 type primary keys
-		err = json.Unmarshal(*messageMap["max"], &stats.Max)
-		if err != nil {
+		// Compatible with versions that only support int64 type primary keys.
+		minPK, maxPK := messageMap["min"], messageMap["max"]
+		if minPK == nil || maxPK == nil {
+			return merr.WrapErrServiceInternalMsg("missing int64 PK bounds in PK stats")
+		}
+		if err := json.Unmarshal(*maxPK, &decoded.Max); err != nil {
 			return err
 		}
-		err = stats.MaxPk.SetValue(stats.Max)
-		if err != nil {
+		if err := json.Unmarshal(*minPK, &decoded.Min); err != nil {
 			return err
 		}
-
-		err = json.Unmarshal(*messageMap["min"], &stats.Min)
-		if err != nil {
-			return err
-		}
-		err = stats.MinPk.SetValue(stats.Min)
-		if err != nil {
-			return err
-		}
+		decoded.MaxPk = NewInt64PrimaryKey(decoded.Max)
+		decoded.MinPk = NewInt64PrimaryKey(decoded.Min)
 	case schemapb.DataType_VarChar:
-		stats.MaxPk = &VarCharPrimaryKey{}
-		stats.MinPk = &VarCharPrimaryKey{}
+		if minMessage != nil {
+			decoded.MinPk = &VarCharPrimaryKey{}
+		}
+		if maxMessage != nil {
+			decoded.MaxPk = &VarCharPrimaryKey{}
+		}
 	default:
 		return merr.WrapErrServiceInternalMsg("Invalid PK Data Type")
 	}
 
-	if maxPkMessage, ok := messageMap["maxPk"]; ok && maxPkMessage != nil {
-		err = json.Unmarshal(*maxPkMessage, stats.MaxPk)
-		if err != nil {
+	if minMessage != nil {
+		if err := json.Unmarshal(*minMessage, decoded.MinPk); err != nil {
 			return err
 		}
 	}
-
-	if minPkMessage, ok := messageMap["minPk"]; ok && minPkMessage != nil {
-		err = json.Unmarshal(*minPkMessage, stats.MinPk)
-		if err != nil {
+	if maxMessage != nil {
+		if err := json.Unmarshal(*maxMessage, decoded.MaxPk); err != nil {
 			return err
 		}
 	}
@@ -133,7 +131,7 @@ func (stats *PrimaryKeyStats) UnmarshalJSON(data []byte) error {
 		if err != nil {
 			return err
 		}
-		stats.BFType = bfType
+		decoded.BFType = bfType
 	}
 
 	if bfMessage, ok := messageMap["bf"]; ok && bfMessage != nil {
@@ -142,8 +140,10 @@ func (stats *PrimaryKeyStats) UnmarshalJSON(data []byte) error {
 			mlog.Warn(context.TODO(), "Failed to unmarshal bloom filter, use AlwaysTrueBloomFilter instead of return err", mlog.Err(err))
 			bf = bloomfilter.AlwaysTrueBloomFilter
 		}
-		stats.BF = bf
+		decoded.BF = bf
 	}
+
+	*stats = decoded
 
 	return nil
 }
@@ -213,6 +213,11 @@ func (stats *PrimaryKeyStats) UpdateMinMax(pk PrimaryKey) {
 }
 
 func NewPrimaryKeyStats(fieldID, pkType, rowNum int64) (*PrimaryKeyStats, error) {
+	return NewPrimaryKeyStatsWithConfig(fieldID, pkType, DefaultPkStatsConfig(rowNum))
+}
+
+// DefaultPkStatsConfig returns the PkStatsConfig built from paramtable for rowNum rows.
+func DefaultPkStatsConfig(rowNum int64) PkStatsConfig {
 	config := PkStatsConfig{
 		Capacity:              rowNum,
 		BloomFilterType:       paramtable.Get().CommonCfg.BloomFilterType.GetValue(),
@@ -227,10 +232,19 @@ func NewPrimaryKeyStats(fieldID, pkType, rowNum int64) (*PrimaryKeyStats, error)
 			mlog.String("type", config.BloomFilterType))
 		config.BloomFilterType = bloomfilter.BlockBFName
 	}
-	return NewPrimaryKeyStatsWithConfig(fieldID, pkType, config)
+	return config
 }
 
 func NewPrimaryKeyStatsWithConfig(fieldID, pkType int64, config PkStatsConfig) (*PrimaryKeyStats, error) {
+	stats, err := newPrimaryKeyStatsMetadata(fieldID, pkType, config)
+	if err != nil {
+		return nil, err
+	}
+	stats.BF = bloomfilter.NewBloomFilterWithType(uint(config.Capacity), config.MaxBloomFalsePositive, config.BloomFilterType)
+	return stats, nil
+}
+
+func newPrimaryKeyStatsMetadata(fieldID, pkType int64, config PkStatsConfig) (*PrimaryKeyStats, error) {
 	if config.Capacity <= 0 {
 		return nil, merr.WrapErrParameterInvalidMsg("zero or negative row num %d", config.Capacity)
 	}
@@ -245,10 +259,6 @@ func NewPrimaryKeyStatsWithConfig(fieldID, pkType int64, config PkStatsConfig) (
 		FieldID: fieldID,
 		PkType:  pkType,
 		BFType:  bfType,
-		BF: bloomfilter.NewBloomFilterWithType(
-			uint(config.Capacity),
-			config.MaxBloomFalsePositive,
-			config.BloomFilterType),
 	}, nil
 }
 

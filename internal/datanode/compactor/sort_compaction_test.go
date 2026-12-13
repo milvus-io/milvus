@@ -235,7 +235,7 @@ func (s *SortCompactionTaskSuite) prepareSortCompactionTask() {
 	s.mockBinlogIO.EXPECT().Upload(mock.Anything, mock.Anything).Return(nil)
 
 	// Initialize segment buffer with test data
-	s.initSegBuffer(1000, segmentID)
+	s.initSegBuffer(int(s.task.plan.GetTotalRows()), segmentID)
 	kvs, fBinlogs, err := serializeWrite(context.TODO(), alloc, s.segWriter)
 	s.Require().NoError(err)
 
