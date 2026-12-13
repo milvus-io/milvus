@@ -28,7 +28,9 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	globalTask "github.com/milvus-io/milvus/internal/datacoord/task"
+	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/segmentutil"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -49,13 +51,11 @@ type refreshExternalCollectionTask struct {
 	refreshMeta *ExternalCollectionRefreshMeta
 	mt          *meta.Meta
 	allocator   allocator.Allocator
-	// processFinishedJob is the per-job entry point on the refresh checker.
-	// The task calls it synchronously after transitioning to a terminal state
-	// so the finished-callback (schema update + WAL broadcast) fires before
-	// the task method returns and progress polls observe a consistent state.
-	// The checker still runs the same logic on its periodic tick as a safety
-	// net for missed events. Set by the manager during task wrapping; nil in
-	// unit tests.
+	// processFinishedJob tells the refresh checker that a task reached a
+	// terminal state, so the job does not wait for the next periodic tick. It
+	// must not block: the task methods run on the global task scheduler, and
+	// the job processing publishes the schema through DDL. Set by the manager
+	// during task wrapping; nil in unit tests.
 	processFinishedJob func(jobID int64)
 }
 
@@ -87,6 +87,12 @@ func (t *refreshExternalCollectionTask) GetTaskType() taskcommon.Type {
 func (t *refreshExternalCollectionTask) GetTaskState() taskcommon.State {
 	// taskcommon.State is a type alias of indexpb.JobState, so this is type-safe.
 	return t.GetState()
+}
+
+// GetTaskResource prices a refresh at the fixed external-refresh budget; the
+// DataNode books it like any other task.
+func (t *refreshExternalCollectionTask) GetTaskResource() taskcommon.Resource {
+	return taskresource.ExternalRefresh()
 }
 
 func (t *refreshExternalCollectionTask) GetTaskSlot() int64 {
@@ -152,14 +158,11 @@ func (t *refreshExternalCollectionTask) UpdateStateWithMeta(state indexpb.JobSta
 	}
 	t.SetState(state, failReason)
 
-	// When the task reaches a terminal state, synchronously drive per-job
-	// processing on the checker. processJob is the single aggregation point
-	// — it re-reads tasks, transitions job state, and fires the finish
-	// callback + schema update + WAL broadcast before this method returns.
-	// This guarantees that callers polling GetRefreshExternalCollectionProgress
-	// observe a consistent state: when the job appears Finished, the schema
-	// update has already been applied. The checker's periodic tick runs the
-	// same logic as a safety net for missed events (e.g., DataCoord restart).
+	// When the task reaches a terminal state, ask the checker to process the
+	// job. processJob is the single aggregation point — it re-reads tasks,
+	// transitions job state, and fires the finish callback + schema update +
+	// WAL broadcast on the checker goroutine. The checker's periodic tick runs
+	// the same logic as a safety net for missed events (e.g., DataCoord restart).
 	if state == indexpb.JobState_JobStateFinished || state == indexpb.JobState_JobStateFailed {
 		if t.processFinishedJob != nil {
 			t.processFinishedJob(t.GetJobId())
@@ -222,9 +225,32 @@ func applyExternalCollectionSegmentUpdateAtFence(
 	starts map[string]uint64,
 	logFields ...mlog.Field,
 ) error {
+	return applyExternalCollectionSegmentUpdateWithGroupAtFence(ctx, mt, collectionID, 0, baselineSegmentIDs, keptSegmentIDs, updatedSegments, starts, logFields...)
+}
+
+func applyExternalCollectionSegmentUpdateWithGroup(ctx context.Context, mt *meta.Meta, collectionID, jobID int64, baselineSegmentIDs, keptSegmentIDs []int64, updatedSegments []*datapb.SegmentInfo, logFields ...mlog.Field) error {
+	return applyExternalCollectionSegmentUpdateWithGroupAtFence(ctx, mt, collectionID, jobID, baselineSegmentIDs, keptSegmentIDs, updatedSegments, nil, logFields...)
+}
+
+func applyExternalCollectionSegmentUpdateWithGroupAtFence(ctx context.Context, mt *meta.Meta, collectionID, jobID int64, baselineSegmentIDs, keptSegmentIDs []int64, updatedSegments []*datapb.SegmentInfo, starts map[string]uint64, logFields ...mlog.Field) error {
+	return applyExternalCollectionSegmentUpdateWithBaseAtFence(ctx, mt, collectionID, jobID, baselineSegmentIDs, keptSegmentIDs, updatedSegments, nil, starts, logFields...)
+}
+
+func applyExternalCollectionSegmentUpdateWithBaseAtFence(ctx context.Context, mt *meta.Meta, collectionID, jobID int64, baselineSegmentIDs, keptSegmentIDs []int64, updatedSegments []*datapb.SegmentInfo, baseManifests map[int64]string, starts map[string]uint64, logFields ...mlog.Field) error {
 	if mt == nil {
 		return merr.WrapErrServiceInternalMsg("meta is nil, cannot update segments")
 	}
+	if g := mt.ProducerChangeGroup(model.SegmentChangeSourceExternalRefresh, jobID, ""); jobID != 0 && g != nil {
+		if g.State == model.SegmentChangeStateCommitted {
+			mt.RecomputeDataView(ctx, collectionID)
+			return nil
+		}
+		if g.IsTerminal() {
+			return mt.RequirePublishedChange(ctx, g)
+		}
+		return nil // The checker retains the job until this group publishes.
+	}
+	staging := jobID != 0 && Params.DataCoordCfg.SegmentChangeEnabled.GetAsBool()
 	mlog.Info(ctx, "processing external collection update response",
 		append(logFields,
 			mlog.FieldCollectionID(collectionID),
@@ -364,6 +390,18 @@ func applyExternalCollectionSegmentUpdateAtFence(
 		normalizedUpsertSegmentMap[normalized.GetID()] = normalized
 	}
 	upsertSegmentMap = normalizedUpsertSegmentMap
+	// A same-ID patch changes a visible segment's manifest. The current group
+	// record carries only membership, so it cannot roll that patch back if
+	// publication fails. Keep mixed and patch-only refreshes on the legacy
+	// composite update until content patches are part of the group protocol.
+	if staging {
+		for id := range upsertSegmentMap {
+			if _, patch := baselineSegmentMap[id]; patch {
+				staging = false
+				break
+			}
+		}
+	}
 
 	// Build update operators
 	var operators []meta.UpdateOperator
@@ -406,20 +444,25 @@ func applyExternalCollectionSegmentUpdateAtFence(
 				// Dropped is the replay-safe terminal state for an inferred removal.
 				continue
 			}
-			if externalRefreshManifestAlreadyApplied(existing, incoming) {
+			if externalRefreshManifestAlreadyApplied(existing, incoming, jobID) {
 				// Replaying a patch is NOT harmless: replacing placeholders
 				// from the same incoming result could discard text or JSON stats
-				// built since the first apply, orphaning their files. A genuine
-				// patch always installs a strictly newer manifest, so it still
-				// applies.
+				// built since the first apply, orphaning their files. Exact
+				// manifest equality recognizes an idempotent replay without
+				// mistaking a concurrent index commit on the same schema version
+				// for an applied binding patch.
 				alreadyAppliedSegments[segmentID] = struct{}{}
 				mlog.Info(ctx, "external refresh segment patch already applied, skipping replay",
 					mlog.FieldSegmentID(segmentID))
 				continue
 			}
-			if err := validateExternalRefreshPatch(existing, incoming, collectionID); err != nil {
+			expectedBase := baseManifests[segmentID]
+			if err := validateExternalRefreshPatch(existing, incoming, collectionID, expectedBase); err != nil {
 				mlog.Warn(ctx, "invalid external refresh segment patch",
 					mlog.FieldSegmentID(incoming.GetID()),
+					mlog.String("expectedBaseManifest", expectedBase),
+					mlog.String("existingManifest", existing.GetManifestPath()),
+					mlog.String("incomingManifest", incoming.GetManifestPath()),
 					mlog.Err(err))
 				return modPack.Fail(err)
 			}
@@ -451,6 +494,9 @@ func applyExternalCollectionSegmentUpdateAtFence(
 	// Operator 1: Drop only the segment IDs selected during validation. For an
 	// ownership plan this list is limited to its immutable baseline.
 	dropOperator := func(modPack *meta.UpdateSegmentPack) bool {
+		if staging {
+			return true
+		}
 		for _, segmentID := range segmentsToDrop {
 			current := modPack.Peek(segmentID)
 			if current == nil || current.GetState() == commonpb.SegmentState_Dropped {
@@ -478,6 +524,9 @@ func applyExternalCollectionSegmentUpdateAtFence(
 			existing := modPack.Get(incoming.GetID())
 			if existing != nil {
 				patched := applyExternalRefreshPatch(existing, incoming)
+				if jobID != 0 {
+					patched.LastExternalRefreshJobId = jobID
+				}
 				modPack.Segments[incoming.GetID()] = patched
 				modPack.Increments[incoming.GetID()] = metastore.BinlogsIncrement{
 					Segment: patched.SegmentInfo,
@@ -490,6 +539,9 @@ func applyExternalCollectionSegmentUpdateAtFence(
 			}
 
 			segInfo := meta.NewSegmentInfo(incoming)
+			if staging {
+				segInfo.IsInvisible = true
+			}
 			modPack.Segments[incoming.GetID()] = segInfo
 
 			modPack.Increments[incoming.GetID()] = metastore.BinlogsIncrement{
@@ -505,6 +557,25 @@ func applyExternalCollectionSegmentUpdateAtFence(
 	}
 
 	// Execute all operators atomically
+	if staging {
+		var newIDs []int64
+		for _, seg := range normalizedUpdatedSegments {
+			if _, patch := baselineSegmentMap[seg.GetID()]; !patch {
+				newIDs = append(newIDs, seg.GetID())
+			}
+		}
+		_, _, err := mt.StageAdmittedChange(mt.Ctx, &model.SegmentChangeGroup{
+			GroupID: jobID, SourceJobID: jobID,
+			Source: model.SegmentChangeSourceExternalRefresh, CollectionID: collectionID, NewSegmentIDs: newIDs, SupersededSegmentIDs: segmentsToDrop,
+		}, true, operators...)
+		if err != nil {
+			return err
+		}
+		// The checker nudges index builds once this refresh's source/spec is
+		// visible in collection meta. A build dispatched here can use the old
+		// external location and fail permanently.
+		return nil // Registration succeeded; publication is a later job phase.
+	}
 	if err := mt.UpdateSegmentsInfo(ctx, operators...); err != nil {
 		mlog.Warn(ctx, "failed to update segments atomically", mlog.Err(err))
 		return err
@@ -542,6 +613,10 @@ func normalizeExternalRefreshUpdatedSegment(
 	insertChannel string,
 ) *datapb.SegmentInfo {
 	normalized := proto.Clone(incoming).(*datapb.SegmentInfo)
+	// Registration references external files. Fake binlogs and matching row
+	// counts do not prove the values of the registered field IDs.
+	meta.ClearFieldLogicalSizes(normalized)
+	normalized.LastExternalRefreshJobId = 0
 	normalized.CollectionID = collectionID
 	normalized.State = commonpb.SegmentState_Flushed
 	if normalized.InsertChannel == "" {
@@ -577,11 +652,13 @@ func externalRefreshTransformStart(ctx context.Context, mt *meta.Meta, collectio
 	return 0, merr.WrapErrServiceNotReadyMsg("external collection %d CreateCollection Transform origin for %s is not available", collectionID, vchannel)
 }
 
-// externalRefreshManifestAlreadyApplied recognizes an idempotent replay by the
-// manifest a result would install. A manifest base path belongs to one segment,
-// and its versions move forward as that segment gains later manifest updates.
-// An equal or newer existing version therefore means the incoming refresh
-// result has already been applied or superseded and must not be written again.
+// externalRefreshManifestAlreadyApplied recognizes an idempotent replay of a
+// baseline segment patch. Exact manifest equality covers immediate replays;
+// when a subsequent index or stats commit advanced manifest_path after this job
+// already committed its segment mutation (e.g. across a crash before the job
+// state write landed), the atomically persisted LastExternalRefreshJobId proves
+// this job's patch is already live without mistaking an unrelated concurrent
+// index commit from an earlier base for an applied refresh result.
 //
 // Anything it cannot compare - an unparseable path, a different base path -
 // reports false, so an unrecognized shape still takes the normal write path
@@ -595,18 +672,26 @@ func externalRefreshTransformStart(ctx context.Context, mt *meta.Meta, collectio
 // state write that then failed leaves the next tick to run the apply again. It
 // is NOT a defense against a downgrade - an older binary does not carry this
 // short-circuit for baseline patches at all.
-func externalRefreshManifestAlreadyApplied(existing *meta.SegmentInfo, incoming *datapb.SegmentInfo) bool {
+func externalRefreshManifestAlreadyApplied(existing *meta.SegmentInfo, incoming *datapb.SegmentInfo, jobID int64) bool {
 	if existing == nil || incoming == nil {
 		return false
 	}
-	comparison, err := packed.CompareManifestPath(existing.GetManifestPath(), incoming.GetManifestPath())
-	return err == nil && comparison >= 0
+	if packed.SameManifestPath(existing.GetManifestPath(), incoming.GetManifestPath()) {
+		return true
+	}
+	if jobID != 0 && existing.GetLastExternalRefreshJobId() == jobID {
+		comparison, err := packed.CompareManifestPath(existing.GetManifestPath(), incoming.GetManifestPath())
+		return err == nil && comparison >= 0
+	}
+	return false
 }
 
 // externalRefreshNewSegmentAlreadyApplied recognizes an idempotent replay of a
 // new, non-baseline segment: the identity must match as well, because for a new
 // segment a colliding ID that is NOT this result is a hard error rather than a
-// replay.
+// replay. A new segment ID may have gained later index/stats manifest revisions
+// after initial creation, so any equal-or-newer revision on the same base path
+// confirms the new segment was already installed.
 func externalRefreshNewSegmentAlreadyApplied(existing *meta.SegmentInfo, incoming *datapb.SegmentInfo) bool {
 	if existing == nil || incoming == nil {
 		return false
@@ -616,14 +701,15 @@ func externalRefreshNewSegmentAlreadyApplied(existing *meta.SegmentInfo, incomin
 		existing.GetPartitionID() != incoming.GetPartitionID() {
 		return false
 	}
-	return externalRefreshManifestAlreadyApplied(existing, incoming)
+	comparison, err := packed.CompareManifestPath(existing.GetManifestPath(), incoming.GetManifestPath())
+	return err == nil && comparison >= 0
 }
 
 func validateExternalRefreshNewSegment(incoming *datapb.SegmentInfo) error {
 	return validateExternalRefreshBinlogRowCount(incoming, incoming.GetNumOfRows())
 }
 
-func validateExternalRefreshPatch(oldSeg *meta.SegmentInfo, incoming *datapb.SegmentInfo, collectionID int64) error {
+func validateExternalRefreshPatch(oldSeg *meta.SegmentInfo, incoming *datapb.SegmentInfo, collectionID int64, expectedBase string) error {
 	if oldSeg == nil {
 		return merr.WrapErrServiceInternalMsg("existing segment is nil")
 	}
@@ -645,6 +731,21 @@ func validateExternalRefreshPatch(oldSeg *meta.SegmentInfo, incoming *datapb.Seg
 	if incoming.GetStorageVersion() != 0 && incoming.GetStorageVersion() != oldSeg.GetStorageVersion() {
 		return merr.WrapErrServiceInternalMsg("storage version changed for segment %d: got %d, want %d",
 			incoming.GetID(), incoming.GetStorageVersion(), oldSeg.GetStorageVersion())
+	}
+	if expectedBase != "" && !packed.SameManifestPath(oldSeg.GetManifestPath(), expectedBase) {
+		return merr.WrapErrServiceUnavailableMsg(
+			"segment %d was updated concurrently during external refresh (for example by index or stats build); rerunning refresh is safe, retry refresh",
+			oldSeg.GetID(),
+		)
+	}
+	if cmp, err := packed.CompareManifestPath(oldSeg.GetManifestPath(), incoming.GetManifestPath()); err == nil && cmp > 0 {
+		if expectedBase != "" {
+			return merr.WrapErrServiceInternalMsg("manifest version rollback for segment %d", oldSeg.GetID())
+		}
+		return merr.WrapErrServiceUnavailableMsg(
+			"segment %d was updated concurrently during external refresh (for example by index or stats build); rerunning refresh is safe, retry refresh",
+			oldSeg.GetID(),
+		)
 	}
 	if incoming.GetSchemaVersion() < oldSeg.GetSchemaVersion() {
 		return merr.WrapErrServiceInternalMsg("schema version rollback for segment %d: got %d, want >= %d",
@@ -684,6 +785,9 @@ func applyExternalRefreshPatch(oldSeg *meta.SegmentInfo, incoming *datapb.Segmen
 	cloned.ManifestPath = incoming.GetManifestPath()
 	cloned.SchemaVersion = incoming.GetSchemaVersion()
 	cloned.Binlogs = incoming.GetBinlogs()
+	// Same-ID refresh patches carry a whole external manifest, not a list
+	// of unchanged insert columns. The old totals cannot follow that pointer.
+	meta.ClearFieldLogicalSizes(cloned.SegmentInfo)
 	// The incoming placeholders describe the stats carried by the incoming
 	// manifest. Apply both atomically so deltalog-only refreshes do not trigger
 	// redundant text or JSON stats rebuilds.
@@ -709,7 +813,7 @@ func getExternalRefreshSegmentSnapshots(mt *meta.Meta, segmentIDs []int64) []*me
 	return result
 }
 
-func (t *refreshExternalCollectionTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster) {
+func (t *refreshExternalCollectionTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resource taskcommon.Resource) {
 	ctx := context.TODO()
 	log := mlog.With(
 		mlog.FieldJobID(t.GetJobId()),
@@ -746,22 +850,9 @@ func (t *refreshExternalCollectionTask) CreateTaskOnWorker(nodeID int64, cluster
 		return
 	}
 
-	// Persist task version and nodeID before dispatching to worker
-	if err = t.refreshMeta.UpdateTaskVersion(t.GetTaskId(), nodeID); err != nil {
-		log.Warn(ctx, "failed to update task version", mlog.Err(err))
-		return
-	}
-
-	// Re-read task from meta to sync in-memory state (nodeID and version)
-	updatedTask := t.refreshMeta.GetTask(t.GetTaskId())
-	if updatedTask == nil {
-		err = merr.WrapErrServiceInternalMsg("task %d not found after version update", t.GetTaskId())
-		return
-	}
-	t.ExternalCollectionRefreshTask = updatedTask
-
 	ownedSegmentIDs := t.GetOwnedSegmentIds()
 	currentSegments := make([]*datapb.SegmentInfo, 0, len(ownedSegmentIDs))
+	baseManifests := make(map[int64]string, len(ownedSegmentIDs))
 	seenOwnedSegments := make(map[int64]struct{}, len(t.GetOwnedSegmentIds()))
 	for _, segmentID := range ownedSegmentIDs {
 		if _, ok := seenOwnedSegments[segmentID]; ok {
@@ -792,7 +883,26 @@ func (t *refreshExternalCollectionTask) CreateTaskOnWorker(nodeID int64, cluster
 			return
 		}
 		currentSegments = append(currentSegments, segment.SegmentInfo)
+		if segment.GetManifestPath() != "" {
+			baseManifests[segmentID] = segment.GetManifestPath()
+		}
 	}
+
+	// Persist task version, nodeID, and dispatched baseline manifests before
+	// sending work to the worker so job-level apply enforces exact-base CAS
+	// even across a DataCoord restart.
+	if err = t.refreshMeta.UpdateTaskDispatchMeta(t.GetTaskId(), nodeID, baseManifests); err != nil {
+		log.Warn(ctx, "failed to update task version", mlog.Err(err))
+		return
+	}
+
+	// Re-read task from meta to sync in-memory state (nodeID, version, base manifests)
+	updatedTask := t.refreshMeta.GetTask(t.GetTaskId())
+	if updatedTask == nil {
+		err = merr.WrapErrServiceInternalMsg("task %d not found after version update", t.GetTaskId())
+		return
+	}
+	t.ExternalCollectionRefreshTask = updatedTask
 
 	log.Info(ctx, "collected owned current segments", mlog.Int("segmentCount", len(currentSegments)))
 
@@ -856,7 +966,7 @@ func (t *refreshExternalCollectionTask) CreateTaskOnWorker(nodeID int64, cluster
 	}
 
 	// Submit task to worker via unified task system
-	err = cluster.CreateRefreshExternalCollectionTask(nodeID, req)
+	err = cluster.CreateRefreshExternalCollectionTask(nodeID, req, resource)
 	if err != nil {
 		log.Warn(ctx, "failed to create refresh task on worker", mlog.Err(err))
 		return

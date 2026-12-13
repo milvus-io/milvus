@@ -11,7 +11,9 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	memkv "github.com/milvus-io/milvus/internal/kv/mem"
 	"github.com/milvus-io/milvus/internal/kv/mocks"
+	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	pb "github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -25,6 +27,103 @@ import (
 // fail proto.Unmarshal.
 
 func tombstone() string { return string(SuffixSnapshotTombstone) }
+
+type failOnceMigrationKV struct {
+	*memkv.MemoryKV
+	err    error
+	failed bool
+}
+
+func (kv *failOnceMigrationKV) MultiSaveAndRemove(
+	ctx context.Context,
+	saves map[string]string,
+	removals []string,
+	preds ...predicates.Predicate,
+) error {
+	if !kv.failed {
+		kv.failed = true
+		return kv.err
+	}
+	return kv.MemoryKV.MultiSaveAndRemove(ctx, saves, removals, preds...)
+}
+
+func TestCatalog_GetCollectionByID_LegacyMigrationErrorIsReturnedAndRetryable(t *testing.T) {
+	ctx := context.Background()
+	collectionID := int64(42)
+	legacyKey := BuildCollectionKey(util.NonDBID, collectionID)
+	defaultKey := BuildCollectionKey(util.DefaultDBID, collectionID)
+	legacy := &pb.CollectionInfo{
+		ID:                         collectionID,
+		DbId:                       util.NonDBID,
+		PartitionIDs:               []int64{43},
+		PartitionNames:             []string{"_default"},
+		PartitionCreatedTimestamps: []uint64{1},
+		State:                      pb.CollectionState_CollectionCreated,
+		Schema: &schemapb.CollectionSchema{
+			Name:   "legacy-collection",
+			Fields: []*schemapb.FieldSchema{{FieldID: 1, Name: "field"}},
+		},
+	}
+	legacyValue, err := proto.Marshal(legacy)
+	require.NoError(t, err)
+
+	injected := merr.WrapErrIoFailedReason("injected migration failure")
+	store := &failOnceMigrationKV{
+		MemoryKV: memkv.NewMemoryKV(),
+		err:      injected,
+	}
+	require.NoError(t, store.Save(ctx, legacyKey, string(legacyValue)))
+
+	kc := NewCatalog(store)
+	got, err := kc.GetCollectionByID(ctx, util.DefaultDBID, 1, collectionID)
+	require.ErrorIs(t, err, injected)
+	assert.Nil(t, got)
+
+	_, err = store.Load(ctx, defaultKey)
+	assert.ErrorIs(t, err, merr.ErrIoKeyNotFound)
+	_, err = store.Load(ctx, legacyKey)
+	require.NoError(t, err)
+
+	got, err = kc.GetCollectionByID(ctx, util.DefaultDBID, 1, collectionID)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, util.DefaultDBID, got.DBID)
+
+	_, err = store.Load(ctx, defaultKey)
+	require.NoError(t, err)
+	_, err = store.Load(ctx, legacyKey)
+	assert.ErrorIs(t, err, merr.ErrIoKeyNotFound)
+}
+
+func TestCatalog_ListCollections_LegacyMigrationErrorIsReturned(t *testing.T) {
+	ctx := context.Background()
+	collection := &pb.CollectionInfo{
+		ID:                         42,
+		DbId:                       util.NonDBID,
+		PartitionIDs:               []int64{43},
+		PartitionNames:             []string{"_default"},
+		PartitionCreatedTimestamps: []uint64{1},
+		State:                      pb.CollectionState_CollectionCreated,
+		Schema: &schemapb.CollectionSchema{
+			Name:   "legacy-collection",
+			Fields: []*schemapb.FieldSchema{{FieldID: 1, Name: "field"}},
+		},
+	}
+	value, err := proto.Marshal(collection)
+	require.NoError(t, err)
+	injected := merr.WrapErrIoFailedReason("injected migration failure")
+
+	kv := mocks.NewTxnKV(t)
+	kv.EXPECT().LoadWithPrefix(mock.Anything, getDatabasePrefix(util.NonDBID)).
+		Return([]string{BuildCollectionKey(util.NonDBID, collection.ID)}, []string{string(value)}, nil)
+	kv.EXPECT().MultiSaveAndRemove(mock.Anything, mock.Anything, mock.Anything).
+		Return(injected).Once()
+
+	kc := NewCatalog(kv)
+	got, err := kc.ListCollections(ctx, util.NonDBID, 1)
+	require.ErrorIs(t, err, injected)
+	assert.Nil(t, got)
+}
 
 func TestCatalog_ListCollections_SkipsTombstone(t *testing.T) {
 	ctx := context.Background()
@@ -72,11 +171,95 @@ func TestCatalog_ListCollections_SkipsTombstone(t *testing.T) {
 func TestCatalog_GetCollectionByID_TombstoneIsNotFound(t *testing.T) {
 	ctx := context.Background()
 	kv := mocks.NewTxnKV(t)
-	// Both default-db attempt and legacy-path attempt return the tombstone.
-	kv.EXPECT().Load(mock.Anything, mock.Anything).Return(tombstone(), nil)
+	defaultKey := BuildCollectionKey(util.DefaultDBID, 99999)
+	// A tombstone is a logical deletion, not evidence that the modern key is
+	// absent. The legacy key must not be read.
+	kv.EXPECT().Load(mock.Anything, defaultKey).Return(tombstone(), nil).Once()
 
 	kc := NewCatalog(kv)
 	got, err := kc.GetCollectionByID(ctx, util.DefaultDBID, 1, 99999)
+	assert.Error(t, err)
+	assert.True(t, merr.ErrCollectionNotFound.Is(err))
+	assert.Nil(t, got)
+}
+
+func TestCatalog_GetCollectionByID_DefaultLoadErrorDoesNotFallback(t *testing.T) {
+	ctx := context.Background()
+	defaultKey := BuildCollectionKey(util.DefaultDBID, 42)
+	kv := mocks.NewTxnKV(t)
+	kv.EXPECT().Load(mock.Anything, defaultKey).
+		Return("", merr.WrapErrIoFailed(defaultKey, context.DeadlineExceeded)).Once()
+
+	kc := NewCatalog(kv)
+	got, err := kc.GetCollectionByID(ctx, util.DefaultDBID, 1, 42)
+	assert.Error(t, err)
+	assert.True(t, merr.ErrIoFailed.Is(err))
+	assert.False(t, merr.ErrCollectionNotFound.Is(err))
+	assert.Nil(t, got)
+}
+
+func TestCatalog_GetCollectionByID_DefaultLoadContextErrorIsPreserved(t *testing.T) {
+	ctx := context.Background()
+	defaultKey := BuildCollectionKey(util.DefaultDBID, 42)
+	for _, loadErr := range []error{context.DeadlineExceeded, context.Canceled} {
+		kv := mocks.NewTxnKV(t)
+		// The KV layer returns the context error unwrapped. It must reach the
+		// caller unchanged and must not trigger the legacy fallback.
+		kv.EXPECT().Load(mock.Anything, defaultKey).Return("", loadErr).Once()
+
+		kc := NewCatalog(kv)
+		got, err := kc.GetCollectionByID(ctx, util.DefaultDBID, 1, 42)
+		assert.ErrorIs(t, err, loadErr)
+		assert.True(t, merr.IsCanceledOrTimeout(err))
+		assert.False(t, merr.ErrCollectionNotFound.Is(err))
+		assert.Nil(t, got)
+	}
+}
+
+func TestCatalog_GetCollectionByID_DefaultKeyNotFoundFallsBackToLegacy(t *testing.T) {
+	ctx := context.Background()
+	defaultKey := BuildCollectionKey(util.DefaultDBID, 42)
+	legacyKey := BuildCollectionKey(util.NonDBID, 42)
+	legacy := &pb.CollectionInfo{
+		ID:    42,
+		DbId:  util.DefaultDBID,
+		State: pb.CollectionState_CollectionCreated,
+		Schema: &schemapb.CollectionSchema{
+			Name:   "legacy-collection",
+			Fields: []*schemapb.FieldSchema{{FieldID: 1, Name: "field"}},
+		},
+		PartitionIDs:               []int64{43},
+		PartitionNames:             []string{"_default"},
+		PartitionCreatedTimestamps: []uint64{1},
+	}
+	legacyValue, err := proto.Marshal(legacy)
+	require.NoError(t, err)
+
+	kv := mocks.NewTxnKV(t)
+	kv.EXPECT().Load(mock.Anything, defaultKey).
+		Return("", merr.WrapErrIoKeyNotFound(defaultKey)).Once()
+	kv.EXPECT().Load(mock.Anything, legacyKey).
+		Return(string(legacyValue), nil).Once()
+
+	kc := NewCatalog(kv)
+	got, err := kc.GetCollectionByID(ctx, util.DefaultDBID, 1, 42)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, "legacy-collection", got.Name)
+}
+
+func TestCatalog_GetCollectionByID_DefaultAndLegacyKeysNotFound(t *testing.T) {
+	ctx := context.Background()
+	defaultKey := BuildCollectionKey(util.DefaultDBID, 42)
+	legacyKey := BuildCollectionKey(util.NonDBID, 42)
+	kv := mocks.NewTxnKV(t)
+	kv.EXPECT().Load(mock.Anything, defaultKey).
+		Return("", merr.WrapErrIoKeyNotFound(defaultKey)).Once()
+	kv.EXPECT().Load(mock.Anything, legacyKey).
+		Return("", merr.WrapErrIoKeyNotFound(legacyKey)).Once()
+
+	kc := NewCatalog(kv)
+	got, err := kc.GetCollectionByID(ctx, util.DefaultDBID, 1, 42)
 	assert.Error(t, err)
 	assert.True(t, merr.ErrCollectionNotFound.Is(err))
 	assert.Nil(t, got)

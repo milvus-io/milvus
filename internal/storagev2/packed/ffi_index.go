@@ -29,6 +29,8 @@ import (
 	"unsafe"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	sharedstorage "github.com/milvus-io/milvus/pkg/v3/storagev2"
+	storageffi "github.com/milvus-io/milvus/pkg/v3/storagev2/ffi"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -52,7 +54,7 @@ func ManifestIndexRelativePath(basePath, indexPrefix string) (string, error) {
 // ManifestIndexInfo identifies a completed index artifact registered in a
 // StorageV3 manifest. Path is the artifact root, IndexFileKeys are relative to
 // it. Properties preserves optional storage metadata from older manifests;
-// Milvus publishers leave it empty rather than copying collection parameters.
+// Milvus publishers use it for artifact facts, never collection parameters.
 //
 // The index bytes must already exist before this metadata is published. A
 // manifest transaction only makes the metadata visible atomically with a new
@@ -61,23 +63,27 @@ func ManifestIndexRelativePath(basePath, indexPrefix string) (string, error) {
 // On write Path is relative to <basePath>/_index, without parent traversal.
 // On read storage resolves it to a complete artifact key. Existing legacy
 // entries can be read but cannot be added or updated with an external path.
-type ManifestIndexInfo struct {
-	ColumnName                string
-	IndexName                 string
-	IndexType                 string
-	Path                      string
-	FieldID                   int64
-	IndexID                   int64
-	BuildID                   int64
-	IndexVersion              int64
-	NumRows                   int64
-	SerializedSize            int64
-	MemSize                   int64
-	CurrentIndexVersion       int32
-	CurrentScalarIndexVersion int32
-	IndexStorePathVersion     indexpb.IndexStorePathVersion
-	IndexFileKeys             []string
-	Properties                map[string]string
+type ManifestIndexInfo = sharedstorage.ManifestIndexInfo
+
+// ManifestIndexFilePathInfo projects one manifest index entry into the load
+// metadata QueryNode consumes. It returns false for an entry that cannot
+// produce a safe file list, which the caller treats as "no manifest artifact".
+func ManifestIndexFilePathInfo(segmentID int64, manifestIndex ManifestIndexInfo) (*indexpb.IndexFilePathInfo, bool) {
+	return sharedstorage.ManifestIndexFilePathInfo(segmentID, manifestIndex)
+}
+
+// ManifestIndexFilePathInfoForSegment validates resolved reader paths against the
+// owning segment and storage root. Writers use ManifestIndexFilePathInfo for
+// staged relative paths, before milvus-storage resolves them.
+func ManifestIndexFilePathInfoForSegment(rootPath string, manifestPath string, collectionID, partitionID, segmentID int64,
+	entry ManifestIndexInfo,
+) (*indexpb.IndexFilePathInfo, bool) {
+	return sharedstorage.ManifestIndexFilePathInfoForSegment(rootPath, manifestPath, collectionID, partitionID, segmentID, entry)
+}
+
+// IndexEncryptionProperties records facts about this artifact, not collection configuration.
+func IndexEncryptionProperties(state indexpb.IndexEncryptionState) map[string]string {
+	return sharedstorage.IndexEncryptionProperties(state)
 }
 
 // DropIndexEntry removes one index's metadata from a manifest revision.
@@ -109,77 +115,7 @@ func GetManifestIndexInfos(
 // manifestIndexInfos projects the C index section of an already-open manifest
 // handle. The caller owns cManifest.
 func manifestIndexInfos(cManifest *C.LoonManifest, manifestPath string) ([]ManifestIndexInfo, error) {
-	numIndexes := int(cManifest.indexes.num_indexes)
-	if numIndexes == 0 {
-		return nil, nil
-	}
-	if cManifest.indexes.indexes == nil {
-		return nil, merr.WrapErrServiceInternalMsg("manifest %s has malformed index metadata", manifestPath)
-	}
-
-	cIndexes := unsafe.Slice(cManifest.indexes.indexes, numIndexes)
-	indexes := make([]ManifestIndexInfo, 0, numIndexes)
-	for _, cIndex := range cIndexes {
-		if cIndex.column_name == nil || cIndex.index_type == nil || cIndex.path == nil {
-			return nil, merr.WrapErrServiceInternalMsg("manifest %s has malformed index metadata", manifestPath)
-		}
-		numFileKeys := int(cIndex.num_index_file_keys)
-		if numFileKeys > 0 && cIndex.index_file_keys == nil {
-			return nil, merr.WrapErrServiceInternalMsg("manifest %s has malformed index file keys", manifestPath)
-		}
-		numProperties := int(cIndex.num_properties)
-		if numProperties > 0 && (cIndex.property_keys == nil || cIndex.property_values == nil) {
-			return nil, merr.WrapErrServiceInternalMsg("manifest %s has malformed index properties", manifestPath)
-		}
-
-		properties := make(map[string]string, numProperties)
-		if numProperties > 0 {
-			keys := unsafe.Slice(cIndex.property_keys, numProperties)
-			values := unsafe.Slice(cIndex.property_values, numProperties)
-			for i := range keys {
-				if keys[i] == nil || values[i] == nil {
-					return nil, merr.WrapErrServiceInternalMsg("manifest %s has malformed index properties", manifestPath)
-				}
-				properties[C.GoString(keys[i])] = C.GoString(values[i])
-			}
-		}
-
-		fileKeys := make([]string, 0, numFileKeys)
-		if numFileKeys > 0 {
-			keys := unsafe.Slice(cIndex.index_file_keys, numFileKeys)
-			for _, key := range keys {
-				if key == nil {
-					return nil, merr.WrapErrServiceInternalMsg("manifest %s has malformed index file keys", manifestPath)
-				}
-				fileKeys = append(fileKeys, C.GoString(key))
-			}
-		}
-
-		indexName := ""
-		if cIndex.index_name != nil {
-			indexName = C.GoString(cIndex.index_name)
-		}
-
-		indexes = append(indexes, ManifestIndexInfo{
-			ColumnName:                C.GoString(cIndex.column_name),
-			IndexName:                 indexName,
-			IndexType:                 C.GoString(cIndex.index_type),
-			Path:                      C.GoString(cIndex.path),
-			FieldID:                   int64(cIndex.field_id),
-			IndexID:                   int64(cIndex.index_id),
-			BuildID:                   int64(cIndex.build_id),
-			IndexVersion:              int64(cIndex.index_version),
-			NumRows:                   int64(cIndex.num_rows),
-			SerializedSize:            int64(cIndex.serialized_size),
-			MemSize:                   int64(cIndex.mem_size),
-			CurrentIndexVersion:       int32(cIndex.current_index_version),
-			CurrentScalarIndexVersion: int32(cIndex.current_scalar_index_version),
-			IndexStorePathVersion:     indexpb.IndexStorePathVersion(cIndex.index_store_path_version),
-			IndexFileKeys:             fileKeys,
-			Properties:                properties,
-		})
-	}
-	return indexes, nil
+	return storageffi.ManifestIndexInfos(unsafe.Pointer(cManifest), manifestPath)
 }
 
 // stageIndexInfo stages one completed index artifact onto a loon transaction.

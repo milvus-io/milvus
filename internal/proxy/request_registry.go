@@ -27,6 +27,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/proxy/reqregistry"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -49,6 +50,13 @@ import (
 // one request several times.
 func (node *Proxy) registerRequest(ctx context.Context, info reqregistry.Info) (context.Context, *reqregistry.Entry) {
 	if node.requests == nil {
+		return ctx, nil
+	}
+	if parent := reqregistry.FromContext(ctx); parent != nil &&
+		parent.Type() == reqregistry.TypeExecuteDQL && info.Type == reqregistry.TypeSearch {
+		// A batch's Search attempts share its identity and task linkage. Return
+		// no owned entry: finishing or unregistering a child must not end the
+		// batch, including when that child is about to be retried.
 		return ctx, nil
 	}
 	// The registry names the request itself, from the proxy id, the process
@@ -82,6 +90,17 @@ func statusIfCanceled(ctx context.Context, status *commonpb.Status) *commonpb.St
 		return merr.Status(cause)
 	}
 	return status
+}
+
+// finishRequest fixes the answer of a registered request. It must be the last
+// thing the RPC method does before returning, on every path: after it an
+// operator cancel no longer applies to the request and is reported as not
+// found, and a cancel that came before it turns status into
+// merr.ErrRequestCanceled, so the operator and the client never disagree
+// about whether the request was canceled.
+func finishRequest(ctx context.Context, entry *reqregistry.Entry, status *commonpb.Status) *commonpb.Status {
+	entry.Finish()
+	return statusIfCanceled(ctx, status)
 }
 
 // listRunningRequests returns the requests registered on this proxy.
@@ -148,7 +167,7 @@ func searchRequestInfo(request *milvuspb.SearchRequest) reqregistry.Info {
 		Type:           reqregistry.TypeSearch,
 		DBName:         request.GetDbName(),
 		CollectionName: request.GetCollectionName(),
-		NQ:             request.GetNq(),
+		NQ:             searchRequestNq(request),
 		TopK:           kvInt64(request.GetSearchParams(), common.TopKKey, LimitKey),
 		Expr:           request.GetDsl(),
 	}
@@ -158,7 +177,7 @@ func hybridSearchRequestInfo(request *milvuspb.HybridSearchRequest) reqregistry.
 	var nq, topk int64
 	expr := ""
 	for _, sub := range request.GetRequests() {
-		nq += sub.GetNq()
+		nq += searchRequestNq(sub)
 		if k := kvInt64(sub.GetSearchParams(), common.TopKKey, LimitKey); k > topk {
 			topk = k
 		}
@@ -230,6 +249,7 @@ func (node *Proxy) ListRunningRequests(ctx context.Context, request *milvuspb.Li
 	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
 		return &milvuspb.ListRunningRequestsResponse{Status: merr.Status(err)}, nil
 	}
+	featureusage.Hit(featureusage.FeatureRunningRequestsList)
 
 	if ownRequestsOnly(ctx) {
 		user, err := restrictToCaller(ctx, request.GetUser(), commonpb.ObjectPrivilege_PrivilegeListRunningRequests)
@@ -279,6 +299,7 @@ func (node *Proxy) CancelRequests(ctx context.Context, request *milvuspb.CancelR
 	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
 		return &milvuspb.CancelRequestsResponse{Status: merr.Status(err)}, nil
 	}
+	featureusage.Hit(featureusage.FeatureRunningRequestsCancel)
 	if len(request.GetRequestIds()) == 0 {
 		return &milvuspb.CancelRequestsResponse{
 			Status: merr.Status(merr.WrapErrParameterMissingMsg("request_ids cannot be empty")),
@@ -343,7 +364,7 @@ func (node *Proxy) ListLocalRunningRequests(ctx context.Context, request *milvus
 		DBName:         request.GetDbName(),
 		CollectionName: request.GetCollectionName(),
 		User:           request.GetUser(),
-		MinElapsed:     time.Duration(request.GetMinElapsedMs()) * time.Millisecond,
+		MinElapsedMs:   request.GetMinElapsedMs(),
 	})
 	return &milvuspb.ListRunningRequestsResponse{
 		Status:   merr.Success(),

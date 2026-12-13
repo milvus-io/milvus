@@ -16,6 +16,7 @@ import (
 )
 
 func TestBalancerRecoversOnlyLatestView(t *testing.T) {
+	minimum := qviews.DataVersion{StreamingVersion: 1}
 	var latest atomic.Int32
 	patch := mockey.Mock(testLatestSchema).To(func(context.Context, int64) (int32, error) { return latest.Load(), nil }).Build()
 	defer patch.UnPatch()
@@ -26,6 +27,9 @@ func TestBalancerRecoversOnlyLatestView(t *testing.T) {
 				if response.GetMeta().GetSchemaVersion() == 1 {
 					continue // Historical function output is still being materialized.
 				}
+				if got := qviews.FromProtoDataVersion(response.GetMeta().GetMinimumHandoffDataVersion()); got != minimum {
+					t.Errorf("published schema handoff minimum = %v, want %v", got, minimum)
+				}
 				if response.Meta.State == viewpb.QueryViewState_QueryViewStatePreparing {
 					response.Meta.State = viewpb.QueryViewState_QueryViewStateReady
 				}
@@ -35,8 +39,11 @@ func TestBalancerRecoversOnlyLatestView(t *testing.T) {
 		return nil
 	})
 	cache := newTestCache(cfgFor(1, 10, []int64{1}, nil))
+	require.Zero(t, newPlanningContext(cache).MinimumHandoffDataVersionForCollection(999))
 	id := cacheShard(1, 10)
 	data := cacheData(1, id.VChannel, 100)
+	data.DataVersion.CompactVersion = 1
+	data.MinimumHandoffDataVersion = minimum
 	cache.PublishDataView(1, data)
 	cache.PublishNode(1, &NodeInfo{NodeID: 1, Alive: true, ResourceGroup: "rg1"})
 	t.Cleanup(registry.RegisterPublicationListener(cache.PublishShard))
@@ -46,13 +53,26 @@ func TestBalancerRecoversOnlyLatestView(t *testing.T) {
 	require.NoError(t, controller.Reconcile(t.Context()))
 	manager := registry.Get(id)
 	require.Eventually(t, func() bool { return manager.Stats().UpVersion != nil }, 5*time.Second, time.Millisecond)
+	history := cache.GetCollection(1).Planning().Replica(id.ReplicaID)
+	require.Positive(t, history.Fanout(id.VChannel))
 	old := *manager.Stats().UpVersion
 	manager.PublishSchema(0)
 	latest.Store(1)
 	// The target is known, but DataView still certifies schema 0. Losing its
 	// QN must recover the published base despite target admission being gated.
 	cache.PublishNode(1, nil)
+	controller.Trigger()
+	require.NoError(t, controller.Reconcile(t.Context()))
+	require.Equal(t, old, manager.Stats().UpBySchema[0].Version, "waiting for a target must retain the published base")
+	require.Equal(t, 1, history.Fanout(id.VChannel), "waiting for a target preserves the previous allocation")
 	cache.PublishNode(2, &NodeInfo{NodeID: 2, Alive: true, ResourceGroup: "rg1"})
+	// Once a target exists, a failed allocation must surface for retry.
+	mockey.PatchConvey("allocation failure after topology recovery", t, func() {
+		mockey.Mock(allocate).Return(nil).Build()
+		controller.Trigger()
+		require.Error(t, controller.Reconcile(t.Context()))
+		require.Equal(t, old, manager.Stats().UpBySchema[0].Version)
+	})
 	controller.Trigger()
 	require.NoError(t, controller.Reconcile(t.Context()))
 	require.Eventually(t, func() bool {
@@ -61,19 +81,11 @@ func TestBalancerRecoversOnlyLatestView(t *testing.T) {
 	}, 5*time.Second, time.Millisecond)
 	require.Equal(t, old.DataVersion, manager.Stats().UpBySchema[0].Version.DataVersion)
 	require.EqualValues(t, 0, manager.Stats().PreparingSchemaVersion)
+	require.Equal(t, 1, history.Fanout(id.VChannel), "published recovery updated the same replica history")
 	old = manager.Stats().UpBySchema[0].Version
-	// A capacity-degraded layout can ask a suspended replica to drain while
-	// its LoadConfig remains present. That must not erase the only old-schema
-	// base before the pending target is materialized and published.
-	drain := mockey.Mock((*DefaultBalancePolicy).Plan).Return(&BalancePlan{Releases: []qviews.ShardID{id}}).Build()
-	controller.Trigger()
-	require.NoError(t, controller.Reconcile(t.Context()))
-	drain.UnPatch()
-	require.NotNil(t, manager.PublishedRecovery(1))
-	require.Contains(t, manager.Stats().UpBySchema, int32(0))
 	data = cacheData(1, id.VChannel, 100)
 	data.SchemaVersion = 1
-	data.DataVersion.CompactVersion = 1
+	data.DataVersion.CompactVersion = 2
 	cache.PublishDataView(1, data)
 	controller.Trigger()
 	require.NoError(t, controller.Reconcile(t.Context()))
@@ -106,13 +118,15 @@ func TestBalancerRecoversOnlyLatestView(t *testing.T) {
 func TestPublishedRecoveryPreservesPartitionStats(t *testing.T) {
 	id := qviews.ShardID{ReplicaID: 1, VChannel: "p_1v0"}
 	original := &viewpb.QueryViewOfShard{
-		Meta:          &viewpb.QueryViewMeta{CollectionId: 1, Vchannel: id.VChannel, ReplicaId: 1, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: 1}}},
+		Meta:          &viewpb.QueryViewMeta{CollectionId: 1, RequiredStreamingVersion: 7, Vchannel: id.VChannel, ReplicaId: 1, Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: 10}}},
 		StreamingNode: &viewpb.QueryViewOfStreamingNode{PartitionStats: []*viewpb.ClusteredPartitionStats{{PartitionId: 2, Version: 7}}},
 		QueryNode:     []*viewpb.QueryViewOfQueryNode{{NodeId: 10, Partitions: []*viewpb.QueryViewOfPartition{{PartitionId: 2, SegmentIds: []int64{101}, SegmentManifestVersions: []int64{4}}}}},
 	}
 	base := newPublishedRecoveryBase(id, &coordview.PublishedRecovery{View: original})
 	data := &viewpb.DataViewOfCollection{CollectionId: 1, DataVersion: original.Meta.Version.DataVersion, Shards: []*viewpb.DataViewOfShard{shardDataViewToProto(base.shard)}}
 	replacement := qviews.NewQueryViewAtCoordBuilder(1, data, id.VChannel).SetAssignments(map[int64]map[int64][]int64{20: {2: {101}}}).Build()
+	require.EqualValues(t, 7, replacement.Meta.RequiredStreamingVersion)
+	require.EqualValues(t, 7, qviews.NewQueryViewAtCoordBuilderFromView(replacement).Build().Meta.RequiredStreamingVersion)
 	require.Equal(t, original.StreamingNode.PartitionStats, replacement.StreamingNode.PartitionStats)
 	require.Equal(t, []int64{4}, replacement.QueryNode[0].Partitions[0].SegmentManifestVersions)
 }

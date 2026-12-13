@@ -41,6 +41,7 @@ import (
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/util/pathutil"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	"github.com/milvus-io/milvus/internal/util/testutil"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -84,7 +85,7 @@ func TestMixCoordGetCollectionProperties(t *testing.T) {
 	mockey.PatchConvey("collection properties use the in-process metadata reader", t, func() {
 		core := &rootcoord.Core{}
 		ctx := context.Background()
-		properties := []*commonpb.KeyValuePair{{Key: "collection.autorelease.ttl.seconds", Value: "20"}}
+		properties := []*commonpb.KeyValuePair{{Key: "collection.autorelease.tti.seconds", Value: "20"}}
 		mockey.Mock((*rootcoord.Core).GetCollectionProperties).To(func(receiver *rootcoord.Core, actualCtx context.Context, id int64) ([]*commonpb.KeyValuePair, error) {
 			require.Same(t, core, receiver)
 			require.Equal(t, ctx, actualCtx)
@@ -126,6 +127,11 @@ func TestMixcoord_EnableActiveStandby(t *testing.T) {
 		Params.EtcdCfg.EtcdTLSMinVersion.GetValue())
 	assert.NoError(t, err)
 	defer etcdCli.Close()
+	metaKV, closeMetaKV, err := kvfactory.OpenMetaKV()
+	require.NoError(t, err)
+	defer closeMetaKV()
+	stopCChannel := cchannel.Register(ctx, metaKV)
+	defer stopCChannel()
 	core, err := NewMixCoordServer(ctx, coreFactory)
 	core.SetEtcdClient(etcdCli)
 	assert.NoError(t, err)

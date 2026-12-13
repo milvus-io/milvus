@@ -22,21 +22,23 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"slices"
 	"strconv"
-	"sync"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
+	promtest "github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/trace"
-	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -53,26 +55,28 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/proxy/fieldvalidator"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
-	"github.com/milvus-io/milvus/internal/proxy/shardclient"
-	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/function/embedding"
 	"github.com/milvus-io/milvus/internal/util/function/models"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	streamingstatus "github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/internal/views/queryclient"
+	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	streamingmessage "github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	streamingtypes "github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/requestutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/testutils"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -343,33 +347,6 @@ func TestUpsertTask_CheckAligned(t *testing.T) {
 }
 
 func TestUpsertTask(t *testing.T) {
-	t.Run("test GetChannels", func(t *testing.T) {
-		collectionID := UniqueID(0)
-		collectionName := "col-0"
-		channels := []pChan{"mock-chan-0", "mock-chan-1"}
-		cache := NewMockCache(t)
-		cache.On("GetCollectionID",
-			mock.Anything, // context.Context
-			mock.AnythingOfType("string"),
-			mock.AnythingOfType("string"),
-		).Return(collectionID, nil)
-
-		chMgr := channelmgr.NewMockChannelsMgr(t)
-		chMgr.EXPECT().GetChannels(mock.Anything).Return(channels, nil)
-		ut := UpsertTask{
-			baseTask: baseTask{MetaCache: cache},
-			ctx:      context.Background(),
-			req: &milvuspb.UpsertRequest{
-				CollectionName: collectionName,
-			},
-			chMgr: chMgr,
-		}
-		err := ut.SetChannels()
-		assert.NoError(t, err)
-		resChannels := ut.GetChannels()
-		assert.ElementsMatch(t, channels, resChannels)
-		assert.ElementsMatch(t, channels, ut.pChannels)
-	})
 }
 
 func TestUpsertTask_Function(t *testing.T) {
@@ -617,7 +594,6 @@ func createTestUpdateTask() *UpsertTask {
 		collectionID: 1001,
 		node: &mockUpsertNode{
 			mixCoord: mcClient,
-			lbPolicy: shardclient.NewLBPolicyImpl(nil),
 		},
 	}
 
@@ -750,7 +726,7 @@ func requireAppendedPartialUpdateCASGroups(
 		}
 		_, ok := expected[msg.VChannel()]
 		require.True(t, ok, "unexpected partial update CAS for vchannel %s", msg.VChannel())
-		require.Equal(t, streamingmessage.MessageTypeInsert, msg.MessageType())
+		require.Contains(t, []streamingmessage.MessageType{streamingmessage.MessageTypeInsert, streamingmessage.MessageTypeUpsert}, msg.MessageType())
 		require.Equal(t, readTS, meta.GetReadTs())
 		require.EqualValues(t, term, meta.GetObservedPchannelTerm())
 		seen[msg.VChannel()] = struct{}{}
@@ -758,17 +734,25 @@ func requireAppendedPartialUpdateCASGroups(
 	require.Len(t, seen, len(expected))
 }
 
-// partialUpdateCASOf reads the CAS metadata from the body of a marked insert
-// message. It returns nil when the message is not marked.
+// partialUpdateCASOf reads CAS metadata from a marked Insert or Upsert body.
+// It returns nil when the message is not marked.
 func partialUpdateCASOf(t *testing.T, msg streamingmessage.MutableMessage) *messagespb.PartialUpdateCAS {
 	t.Helper()
 	if !streamingmessage.HasPartialUpdateCAS(msg) {
 		return nil
 	}
-	body := streamingmessage.MustAsMutableInsertMessageV1(msg).MustBody()
-	meta, err := streamingmessage.DecodePartialUpdateCASMetadata(body.GetBase().GetProperties()["_puc"])
-	require.NoError(t, err)
-	return meta
+	switch msg.MessageType() {
+	case streamingmessage.MessageTypeInsert:
+		body := streamingmessage.MustAsMutableInsertMessageV1(msg).MustBody()
+		meta, err := streamingmessage.DecodePartialUpdateCASMetadata(body.GetBase().GetProperties()["_puc"])
+		require.NoError(t, err)
+		return meta
+	case streamingmessage.MessageTypeUpsert:
+		return streamingmessage.MustAsMutableUpsertMessageV2(msg).MustBody().GetPartialUpdateCas()
+	default:
+		t.Fatalf("unsupported marked message: %v", msg.MessageType())
+		return nil
+	}
 }
 
 func requireFirstPartialUpdateCAS(t *testing.T, msgs []streamingmessage.MutableMessage) *messagespb.PartialUpdateCAS {
@@ -876,51 +860,24 @@ func buildPartialUpdateCASTestMessages(
 	casGroups map[string]*messagespb.PartialUpdateCAS,
 ) ([]streamingmessage.MutableMessage, []streamingmessage.MutableMessage) {
 	insertGroups := groupPartialUpdateCASIntPKs(t, insertPKs, vchannels)
-	insertMsgs := make([]streamingmessage.MutableMessage, 0, len(insertGroups))
-	for vchannel, pks := range insertGroups {
-		builder := streamingmessage.NewInsertMessageBuilderV1().
-			WithVChannel(vchannel).
-			WithHeader(&streamingmessage.InsertMessageHeader{
-				CollectionId: collectionID,
-				Partitions: []*streamingmessage.PartitionSegmentAssignment{{
-					PartitionId: 100,
-					Rows:        uint64(len(pks)),
-				}},
-			}).
-			WithBody(&msgpb.InsertRequest{
-				CollectionID: collectionID,
-				NumRows:      uint64(len(pks)),
-				FieldsData:   []*schemapb.FieldData{partialUpdateCASPKFieldData(pks)},
-			})
-		if casGroups != nil {
-			meta, ok := casGroups[vchannel]
-			require.True(t, ok)
-			require.NoError(t, builder.AddPartialUpdateCAS(meta))
-		}
-		insertMsg, err := builder.BuildMutable()
-		require.NoError(t, err)
-		insertMsgs = append(insertMsgs, insertMsg)
-	}
-
 	deleteGroups := groupPartialUpdateCASIntPKs(t, deletePKs, vchannels)
-	deleteMsgs := make([]streamingmessage.MutableMessage, 0, len(deleteGroups))
-	for vchannel, pks := range deleteGroups {
-		deleteMsg, err := streamingmessage.NewDeleteMessageBuilderV1().
-			WithVChannel(vchannel).
-			WithHeader(&streamingmessage.DeleteMessageHeader{
-				CollectionId: collectionID,
-				Rows:         uint64(len(pks)),
-			}).
-			WithBody(&msgpb.DeleteRequest{
-				CollectionID: collectionID,
-				NumRows:      int64(len(pks)),
-				PrimaryKeys:  partialUpdateCASIDs(pks),
-			}).
-			BuildMutable()
-		require.NoError(t, err)
-		deleteMsgs = append(deleteMsgs, deleteMsg)
+	var messages []streamingmessage.MutableMessage
+	for channel, keys := range insertGroups {
+		body := &streamingmessage.UpsertMessageBody{Rows: &messagespb.InsertRows{PrimaryKeys: partialUpdateCASIDs(keys), RowIdsEncoding: &messagespb.InsertRows_RowIds{RowIds: &schemapb.LongArray{Data: make([]int64, len(keys))}}}}
+		header := &streamingmessage.UpsertMessageHeader{CollectionId: collectionID, Partitions: []*streamingmessage.PartitionSegmentAssignment{{PartitionId: 100, Rows: uint64(len(keys))}}}
+		if deleted := deleteGroups[channel]; len(deleted) > 0 {
+			body.DeleteEffects = []*messagespb.UpsertDeleteEffect{{KeySource: &messagespb.UpsertDeleteEffect_PrimaryKeys{PrimaryKeys: partialUpdateCASIDs(deleted)}, Scope: &messagespb.UpsertDeleteEffect_AllPartitions{AllPartitions: &messagespb.UpsertAllPartitions{}}}}
+			header.DeleteRows = uint64(len(deleted))
+		}
+		builder := streamingmessage.NewUpsertMessageBuilderV2().WithVChannel(channel).WithHeader(header).WithBody(body)
+		if casGroups != nil {
+			proof, ok := casGroups[channel]
+			require.True(t, ok)
+			require.NoError(t, builder.AddPartialUpdateCAS(proof))
+		}
+		messages = append(messages, builder.MustBuildMutable())
 	}
-	return insertMsgs, deleteMsgs
+	return messages, nil
 }
 
 func buildPartialUpdateCASStringTestMessages(
@@ -932,51 +889,24 @@ func buildPartialUpdateCASStringTestMessages(
 	casGroups map[string]*messagespb.PartialUpdateCAS,
 ) ([]streamingmessage.MutableMessage, []streamingmessage.MutableMessage) {
 	insertGroups := groupPartialUpdateCASStringPKs(t, insertPKs, vchannels)
-	insertMsgs := make([]streamingmessage.MutableMessage, 0, len(insertGroups))
-	for vchannel, pks := range insertGroups {
-		builder := streamingmessage.NewInsertMessageBuilderV1().
-			WithVChannel(vchannel).
-			WithHeader(&streamingmessage.InsertMessageHeader{
-				CollectionId: collectionID,
-				Partitions: []*streamingmessage.PartitionSegmentAssignment{{
-					PartitionId: 100,
-					Rows:        uint64(len(pks)),
-				}},
-			}).
-			WithBody(&msgpb.InsertRequest{
-				CollectionID: collectionID,
-				NumRows:      uint64(len(pks)),
-				FieldsData:   []*schemapb.FieldData{partialUpdateCASStringPKFieldData(pks)},
-			})
-		if casGroups != nil {
-			meta, ok := casGroups[vchannel]
-			require.True(t, ok)
-			require.NoError(t, builder.AddPartialUpdateCAS(meta))
-		}
-		insertMsg, err := builder.BuildMutable()
-		require.NoError(t, err)
-		insertMsgs = append(insertMsgs, insertMsg)
-	}
-
 	deleteGroups := groupPartialUpdateCASStringPKs(t, deletePKs, vchannels)
-	deleteMsgs := make([]streamingmessage.MutableMessage, 0, len(deleteGroups))
-	for vchannel, pks := range deleteGroups {
-		deleteMsg, err := streamingmessage.NewDeleteMessageBuilderV1().
-			WithVChannel(vchannel).
-			WithHeader(&streamingmessage.DeleteMessageHeader{
-				CollectionId: collectionID,
-				Rows:         uint64(len(pks)),
-			}).
-			WithBody(&msgpb.DeleteRequest{
-				CollectionID: collectionID,
-				NumRows:      int64(len(pks)),
-				PrimaryKeys:  partialUpdateCASStringIDs(pks),
-			}).
-			BuildMutable()
-		require.NoError(t, err)
-		deleteMsgs = append(deleteMsgs, deleteMsg)
+	var messages []streamingmessage.MutableMessage
+	for channel, keys := range insertGroups {
+		body := &streamingmessage.UpsertMessageBody{Rows: &messagespb.InsertRows{PrimaryKeys: partialUpdateCASStringIDs(keys), RowIdsEncoding: &messagespb.InsertRows_RowIds{RowIds: &schemapb.LongArray{Data: make([]int64, len(keys))}}}}
+		header := &streamingmessage.UpsertMessageHeader{CollectionId: collectionID, Partitions: []*streamingmessage.PartitionSegmentAssignment{{PartitionId: 100, Rows: uint64(len(keys))}}}
+		if deleted := deleteGroups[channel]; len(deleted) > 0 {
+			body.DeleteEffects = []*messagespb.UpsertDeleteEffect{{KeySource: &messagespb.UpsertDeleteEffect_PrimaryKeys{PrimaryKeys: partialUpdateCASStringIDs(deleted)}, Scope: &messagespb.UpsertDeleteEffect_AllPartitions{AllPartitions: &messagespb.UpsertAllPartitions{}}}}
+			header.DeleteRows = uint64(len(deleted))
+		}
+		builder := streamingmessage.NewUpsertMessageBuilderV2().WithVChannel(channel).WithHeader(header).WithBody(body)
+		if casGroups != nil {
+			proof, ok := casGroups[channel]
+			require.True(t, ok)
+			require.NoError(t, builder.AddPartialUpdateCAS(proof))
+		}
+		messages = append(messages, builder.MustBuildMutable())
 	}
-	return insertMsgs, deleteMsgs
+	return messages, nil
 }
 
 func groupPartialUpdateCASIntPKs(t *testing.T, pks []int64, vchannels []string) map[string][]int64 {
@@ -1036,6 +966,7 @@ func partialUpdateCASTestTask(
 	}
 	setPartialUpdateCASTestChannels(task, partialUpdateCASTestVChannels)
 	insertMsgs, deleteMsgs := buildPartialUpdateCASTestMessages(t, task.collectionID, partialUpdateCASTestVChannels, finalInsertPKs, deletePKs, nil)
+	initPreparedPartialTestState(t, task)
 	return task, insertMsgs, deleteMsgs
 }
 
@@ -1114,377 +1045,15 @@ func partialUpdateCASRealPackTestTask(
 			},
 		},
 	}
+	initPreparedPartialTestState(t, task)
 	return task
-}
-
-func TestRepackInsertDataForStreamingServiceCASMetadata(t *testing.T) {
-	mockCache := &metacache.MetaCache{}
-	partitionPatch := mockey.Mock((*metacache.MetaCache).GetPartitionID).Return(int64(200), nil).Build()
-	defer partitionPatch.UnPatch()
-
-	newInput := func() (*UpsertTask, string, map[string]*messagespb.PartialUpdateCAS) {
-		task := partialUpdateCASRealPackTestTask(t, []int64{10}, []int64{10}, nil)
-		vchannel := partialUpdateCASTestVChannels[0]
-		return task, vchannel, map[string]*messagespb.PartialUpdateCAS{
-			vchannel: {
-				ReadTs:               100,
-				ObservedPchannelTerm: 1,
-			},
-		}
-	}
-
-	task, vchannel, groups := newInput()
-	msgs, err := repackInsertDataForStreamingService(
-		context.Background(),
-		mockCache,
-		[]string{vchannel},
-		task.upsertMsg.InsertMsg,
-		task.result,
-		nil,
-		1,
-		groups,
-		nil,
-	)
-	require.NoError(t, err)
-	require.Len(t, msgs, 1)
-	require.True(t, streamingmessage.HasPartialUpdateCAS(msgs[0]))
-
-	task, vchannel, _ = newInput()
-	_, err = repackInsertDataForStreamingService(
-		context.Background(),
-		mockCache,
-		[]string{vchannel},
-		task.upsertMsg.InsertMsg,
-		task.result,
-		nil,
-		1,
-		map[string]*messagespb.PartialUpdateCAS{},
-		nil,
-	)
-	require.Error(t, err)
-
-	task, vchannel, _ = newInput()
-	_, err = repackInsertDataForStreamingService(
-		context.Background(),
-		mockCache,
-		[]string{vchannel},
-		task.upsertMsg.InsertMsg,
-		task.result,
-		nil,
-		1,
-		map[string]*messagespb.PartialUpdateCAS{vchannel: nil},
-		nil,
-	)
-	require.Error(t, err)
-
-	task, vchannel, groups = newInput()
-	groups[vchannel].ReadTs = 0
-	_, err = repackInsertDataForStreamingService(
-		context.Background(),
-		mockCache,
-		[]string{vchannel},
-		task.upsertMsg.InsertMsg,
-		task.result,
-		nil,
-		1,
-		groups,
-		nil,
-	)
-	require.ErrorIs(t, err, merr.ErrServiceInternal)
-}
-
-func TestRepackInsertDataForStreamingServiceProducesSingleMessageWithCASMetadata(t *testing.T) {
-	oldSplitChunkProxy := paramtable.Get().ProxyCfg.SplitChunkProxy.SwapTempValue("false")
-	t.Cleanup(func() { paramtable.Get().ProxyCfg.SplitChunkProxy.SwapTempValue(oldSplitChunkProxy) })
-	mockCache := &metacache.MetaCache{}
-	partitionPatch := mockey.Mock((*metacache.MetaCache).GetPartitionID).Return(int64(200), nil).Build()
-	defer partitionPatch.UnPatch()
-
-	pks := []int64{10, 20}
-	task := partialUpdateCASRealPackTestTask(t, pks, pks, nil)
-	vchannel := partialUpdateCASTestVChannels[0]
-	groups := map[string]*messagespb.PartialUpdateCAS{
-		vchannel: {
-			ReadTs:               100,
-			ObservedPchannelTerm: 1,
-		},
-	}
-
-	msgs, err := repackInsertDataForStreamingService(
-		context.Background(),
-		mockCache,
-		[]string{vchannel},
-		task.upsertMsg.InsertMsg,
-		task.result,
-		nil,
-		1,
-		groups,
-		nil,
-	)
-	require.NoError(t, err)
-	require.Len(t, msgs, 1)
-	require.True(t, streamingmessage.HasPartialUpdateCAS(msgs[0]))
-	meta := partialUpdateCASOf(t, msgs[0])
-	require.True(t, proto.Equal(groups[vchannel], meta))
-
-	insert := streamingmessage.MustAsMutableInsertMessageV1(msgs[0])
-	require.Equal(t, uint64(len(pks)), insert.Header().GetPartitions()[0].GetRows())
-	require.Equal(t, []int64{101, 102}, insert.MustBody().GetRowIDs())
-}
-
-func TestRepackInsertDataForStreamingServiceSwitchesCASChunkOwner(t *testing.T) {
-	mockCache := &metacache.MetaCache{}
-	partitionPatch := mockey.Mock((*metacache.MetaCache).GetPartitionID).Return(int64(200), nil).Build()
-	defer partitionPatch.UnPatch()
-
-	pks := []int64{10, 20}
-	task := partialUpdateCASRealPackTestTask(t, pks, pks, nil)
-	vchannel := partialUpdateCASTestVChannels[0]
-	groups := map[string]*messagespb.PartialUpdateCAS{
-		vchannel: {
-			ReadTs:               100,
-			ObservedPchannelTerm: 1,
-		},
-	}
-
-	oldSplitChunkProxy := paramtable.Get().ProxyCfg.SplitChunkProxy.SwapTempValue("false")
-	t.Cleanup(func() { paramtable.Get().ProxyCfg.SplitChunkProxy.SwapTempValue(oldSplitChunkProxy) })
-	unsplit, err := repackInsertDataForStreamingService(
-		context.Background(),
-		mockCache,
-		[]string{vchannel},
-		task.upsertMsg.InsertMsg,
-		task.result,
-		nil,
-		1,
-		groups,
-		nil,
-	)
-	require.NoError(t, err)
-	require.Len(t, unsplit, 1)
-
-	oldMaxMessageSize := paramtable.Get().PulsarCfg.MaxMessageSize.SwapTempValue(strconv.Itoa(unsplit[0].EstimateSize() - 1))
-	t.Cleanup(func() { paramtable.Get().PulsarCfg.MaxMessageSize.SwapTempValue(oldMaxMessageSize) })
-
-	paramtable.Get().ProxyCfg.SplitChunkProxy.SwapTempValue("true")
-	proxySplit, err := repackInsertDataForStreamingService(
-		context.Background(),
-		mockCache,
-		[]string{vchannel},
-		task.upsertMsg.InsertMsg,
-		task.result,
-		nil,
-		1,
-		groups,
-		nil,
-	)
-	require.NoError(t, err)
-	require.Len(t, proxySplit, 2)
-	for _, msg := range proxySplit {
-		require.LessOrEqual(t, msg.EstimateSize(), unsplit[0].EstimateSize()-1)
-		require.True(t, streamingmessage.HasPartialUpdateCAS(msg))
-	}
-
-	paramtable.Get().ProxyCfg.SplitChunkProxy.SwapTempValue("false")
-	snSplit, err := repackInsertDataForStreamingService(
-		context.Background(),
-		mockCache,
-		[]string{vchannel},
-		task.upsertMsg.InsertMsg,
-		task.result,
-		nil,
-		1,
-		groups,
-		nil,
-	)
-	require.NoError(t, err)
-	require.Len(t, snSplit, 1)
-}
-
-func TestRepackInsertDataByPartitionForStreamingServiceRejectsMisalignedSource(t *testing.T) {
-	oldSplitChunkProxy := paramtable.Get().ProxyCfg.SplitChunkProxy.SwapTempValue("false")
-	t.Cleanup(func() { paramtable.Get().ProxyCfg.SplitChunkProxy.SwapTempValue(oldSplitChunkProxy) })
-	task := partialUpdateCASRealPackTestTask(t, []int64{10}, []int64{10}, nil)
-	// A source column shorter than NumRows is a proxy-internal contract
-	// violation and must fail before materialization.
-	task.upsertMsg.InsertMsg.FieldsData = []*schemapb.FieldData{
-		{
-			Type: schemapb.DataType_VarChar,
-			Field: &schemapb.FieldData_Scalars{
-				Scalars: &schemapb.ScalarField{
-					Data: &schemapb.ScalarField_StringData{
-						StringData: &schemapb.StringArray{},
-					},
-				},
-			},
-		},
-	}
-
-	_, err := repackInsertDataByPartitionForStreamingService(
-		context.Background(),
-		200,
-		"_default",
-		[]int{0},
-		partialUpdateCASTestVChannels[0],
-		task.upsertMsg.InsertMsg,
-		nil,
-		1,
-		nil,
-		nil,
-	)
-	require.ErrorIs(t, err, merr.ErrDataIntegrity)
-}
-
-func TestRepackInsertDataWithPartitionKeyForStreamingServiceCASMetadata(t *testing.T) {
-	mockCache := NewMockCache(t)
-	mockCache.EXPECT().
-		GetPartitions(mock.Anything, mock.Anything, mock.Anything).
-		Return(map[string]int64{"_default_0": 200}, nil).
-		Maybe()
-	mockCache.EXPECT().
-		GetPartitionID(mock.Anything, mock.Anything, mock.Anything, "_default_0").
-		Return(int64(200), nil).
-		Maybe()
-
-	newInput := func() (*UpsertTask, string, map[string]*messagespb.PartialUpdateCAS) {
-		task := partialUpdateCASRealPackTestTask(t, []int64{10}, []int64{10}, nil)
-		task.partitionKeys = partialUpdateCASPKFieldData([]int64{10})
-		vchannel := partialUpdateCASTestVChannels[0]
-		return task, vchannel, map[string]*messagespb.PartialUpdateCAS{
-			vchannel: {
-				ReadTs:               100,
-				ObservedPchannelTerm: 1,
-			},
-		}
-	}
-
-	task, vchannel, groups := newInput()
-	msgs, err := repackInsertDataWithPartitionKeyForStreamingService(
-		context.Background(),
-		mockCache,
-		[]string{vchannel},
-		task.upsertMsg.InsertMsg,
-		task.result,
-		task.partitionKeys,
-		nil,
-		task.schema.CollectionSchema,
-		1,
-		groups,
-		nil,
-	)
-	require.NoError(t, err)
-	require.Len(t, msgs, 1)
-	require.True(t, streamingmessage.HasPartialUpdateCAS(msgs[0]))
-
-	task, vchannel, _ = newInput()
-	_, err = repackInsertDataWithPartitionKeyForStreamingService(
-		context.Background(),
-		mockCache,
-		[]string{vchannel},
-		task.upsertMsg.InsertMsg,
-		task.result,
-		task.partitionKeys,
-		nil,
-		task.schema.CollectionSchema,
-		1,
-		map[string]*messagespb.PartialUpdateCAS{},
-		nil,
-	)
-	require.Error(t, err)
-
-	task, vchannel, _ = newInput()
-	_, err = repackInsertDataWithPartitionKeyForStreamingService(
-		context.Background(),
-		mockCache,
-		[]string{vchannel},
-		task.upsertMsg.InsertMsg,
-		task.result,
-		task.partitionKeys,
-		nil,
-		task.schema.CollectionSchema,
-		1,
-		map[string]*messagespb.PartialUpdateCAS{vchannel: nil},
-		nil,
-	)
-	require.Error(t, err)
-
-	task, vchannel, groups = newInput()
-	groups[vchannel].ReadTs = 0
-	_, err = repackInsertDataWithPartitionKeyForStreamingService(
-		context.Background(),
-		mockCache,
-		[]string{vchannel},
-		task.upsertMsg.InsertMsg,
-		task.result,
-		task.partitionKeys,
-		nil,
-		task.schema.CollectionSchema,
-		1,
-		groups,
-		nil,
-	)
-	require.ErrorIs(t, err, merr.ErrServiceInternal)
-}
-
-func TestRepackInsertDataWithPartitionKeyForStreamingServiceProducesSingleMessageWithCASMetadata(t *testing.T) {
-	oldSplitChunkProxy := paramtable.Get().ProxyCfg.SplitChunkProxy.SwapTempValue("false")
-	t.Cleanup(func() { paramtable.Get().ProxyCfg.SplitChunkProxy.SwapTempValue(oldSplitChunkProxy) })
-	mockCache := NewMockCache(t)
-	mockCache.EXPECT().
-		GetPartitions(mock.Anything, mock.Anything, mock.Anything).
-		Return(map[string]int64{"_default_0": 200}, nil).
-		Maybe()
-	mockCache.EXPECT().
-		GetPartitionID(mock.Anything, mock.Anything, mock.Anything, "_default_0").
-		Return(int64(200), nil).
-		Maybe()
-
-	pks := []int64{10, 20}
-	task := partialUpdateCASRealPackTestTask(t, pks, pks, nil)
-	task.partitionKeys = partialUpdateCASPKFieldData(pks)
-	vchannel := partialUpdateCASTestVChannels[0]
-	groups := map[string]*messagespb.PartialUpdateCAS{
-		vchannel: {
-			ReadTs:               100,
-			ObservedPchannelTerm: 1,
-		},
-	}
-
-	msgs, err := repackInsertDataWithPartitionKeyForStreamingService(
-		context.Background(),
-		mockCache,
-		[]string{vchannel},
-		task.upsertMsg.InsertMsg,
-		task.result,
-		task.partitionKeys,
-		nil,
-		task.schema.CollectionSchema,
-		1,
-		groups,
-		nil,
-	)
-	require.NoError(t, err)
-	require.Len(t, msgs, 1)
-	require.True(t, streamingmessage.HasPartialUpdateCAS(msgs[0]))
-	meta := partialUpdateCASOf(t, msgs[0])
-	require.True(t, proto.Equal(groups[vchannel], meta))
-
-	insert := streamingmessage.MustAsMutableInsertMessageV1(msgs[0])
-	require.Equal(t, uint64(len(pks)), insert.Header().GetPartitions()[0].GetRows())
-	require.Equal(t, []int64{101, 102}, insert.MustBody().GetRowIDs())
 }
 
 func TestInsertTaskExecuteSelectsPartitionRouting(t *testing.T) {
 	for _, partitionKey := range []bool{false, true} {
 		t.Run(map[bool]string{false: "primary key", true: "partition key"}[partitionKey], func(t *testing.T) {
-			primaryPatch := mockey.Mock(repackInsertDataForStreamingService).
-				Return([]streamingmessage.MutableMessage{}, nil).
-				Build()
-			defer primaryPatch.UnPatch()
-			partitionPatch := mockey.Mock(repackInsertDataWithPartitionKeyForStreamingService).
-				Return([]streamingmessage.MutableMessage{}, nil).
-				Build()
-			defer partitionPatch.UnPatch()
+			packPatch := mockey.Mock(repackInsertMessages).Return([]streamingmessage.MutableMessage{}, nil).Build()
+			defer packPatch.UnPatch()
 
 			fakeWAL := newPartialUpdateCASTestWAL(t, 1)
 			oldWAL := streaming.WAL()
@@ -1524,29 +1093,30 @@ func TestInsertTaskExecuteSelectsPartitionRouting(t *testing.T) {
 func TestPackInsertMessageUsesPartitionKeyRouting(t *testing.T) {
 	task := partialUpdateCASRealPackTestTask(t, []int64{10, 20}, []int64{20, 10}, nil)
 	task.partitionKeys = partialUpdateCASPKFieldData([]int64{20, 10})
+	task.partialState.writeChannels = nil
 	collectionPatch := mockey.Mock((*metacache.MetaCache).GetCollectionID).Return(task.collectionID, nil).Build()
 	defer collectionPatch.UnPatch()
-	partitionPatch := mockey.Mock(repackInsertDataWithPartitionKeyForStreamingService).To(
-		func(_ context.Context, _ Cache, _ []string, _ *msgstream.InsertMsg,
-			result *milvuspb.MutationResult, _ *schemapb.FieldData, _ *streamingmessage.CipherConfig,
-			_ *schemapb.CollectionSchema, _ int32, _ map[string]*messagespb.PartialUpdateCAS,
-			_ *insertIdempotencyDecoration,
-		) ([]streamingmessage.MutableMessage, error) {
-			require.Same(t, task.result, result)
-			require.Equal(t, []int64{20, 10}, result.GetIDs().GetIntId().GetData())
-			return nil, nil
-		},
-	).Build()
+	partitionPatch := mockey.Mock(repackUpsertMessages).To(
+		func(_ context.Context, _ Cache, channels []string, insert *msgstream.InsertMsg, ids *schemapb.IDs, partitionKeys *schemapb.FieldData, _ *schemapb.CollectionSchema, _ int32, _ *streamingmessage.CipherConfig, _ map[string]*messagespb.PartialUpdateCAS, _ streamingmessage.IdempotencyKey, _ *msgpb.DeleteRequest, _ uint64) ([]streamingmessage.MutableMessage, error) {
+			require.Same(t, task.result.IDs, ids)
+			require.Same(t, task.partitionKeys, partitionKeys)
+			require.Equal(t, []int64{20, 10}, ids.GetIntId().Data)
+			hashes, err := typeutil.HashPK2Channels(ids, channels)
+			insert.HashValues = hashes
+			return nil, err
+		}).Build()
 	defer partitionPatch.UnPatch()
 
-	msgs, err := task.packInsertMessage(context.Background(), nil)
+	msgs, err := task.packUpsertMessages(context.Background(), nil)
 	require.NoError(t, err)
 	require.Empty(t, msgs)
+	require.Equal(t, []string{partialUpdateCASTestVChannels[0], partialUpdateCASTestVChannels[0]}, task.partialState.writeChannels)
 }
 
 func TestPackInsertMessageUsesFinalInsertIDsForRouting(t *testing.T) {
 	task := partialUpdateCASRealPackTestTask(t, []int64{10, 20}, []int64{10, 1001}, []int64{10})
 	task.req.PartialUpdate = false
+	task.partialState = nil
 	// Packing must use the collection resolved during PreExecute, not resolve
 	// the mutable request name again.
 	task.MetaCache = NewMockCache(t)
@@ -1554,49 +1124,24 @@ func TestPackInsertMessageUsesFinalInsertIDsForRouting(t *testing.T) {
 	task.upsertMsg.InsertMsg.CollectionID = task.collectionID + 1
 
 	var routingIDs *schemapb.IDs
-	repackPatch := mockey.Mock(repackInsertDataForStreamingService).To(
-		func(
-			_ context.Context,
-			_ Cache,
-			_ []string,
-			insertMsg *msgstream.InsertMsg,
-			result *milvuspb.MutationResult,
-			_ *streamingmessage.CipherConfig,
-			_ int32,
-			_ map[string]*messagespb.PartialUpdateCAS,
-			_ *insertIdempotencyDecoration,
-		) ([]streamingmessage.MutableMessage, error) {
+	repackPatch := mockey.Mock(repackUpsertMessages).To(
+		func(_ context.Context, _ Cache, _ []string, insertMsg *msgstream.InsertMsg, ids *schemapb.IDs, _ *schemapb.FieldData, _ *schemapb.CollectionSchema, _ int32, _ *streamingmessage.CipherConfig, _ map[string]*messagespb.PartialUpdateCAS, _ streamingmessage.IdempotencyKey, _ *msgpb.DeleteRequest, _ uint64) ([]streamingmessage.MutableMessage, error) {
 			require.Equal(t, task.collectionID, insertMsg.GetCollectionID())
-			routingIDs = result.GetIDs()
+			routingIDs = ids
 			primaryData, err := typeutil.GetPrimaryFieldData(insertMsg.GetFieldsData(), task.schema.GetFields()[0])
 			require.NoError(t, err)
 			payloadIDs, err := parsePrimaryFieldData2IDs(primaryData)
 			require.NoError(t, err)
 			require.True(t, proto.Equal(payloadIDs, routingIDs))
 			return nil, nil
-		},
-	).Build()
+		}).Build()
 	defer repackPatch.UnPatch()
 
-	msgs, err := task.packInsertMessage(context.Background(), nil)
+	msgs, err := task.packUpsertMessages(context.Background(), nil)
 	require.NoError(t, err)
 	require.Empty(t, msgs)
 	require.Equal(t, []int64{10, 1001}, routingIDs.GetIntId().GetData())
 	require.True(t, proto.Equal(routingIDs, task.result.GetIDs()))
-}
-
-func TestPackDeleteMessageSkipsEmptyPrimaryKeys(t *testing.T) {
-	task := &UpsertTask{
-		upsertMsg: &msgstream.UpsertMsg{
-			DeleteMsg: &msgstream.DeleteMsg{DeleteRequest: &msgpb.DeleteRequest{
-				PrimaryKeys: &schemapb.IDs{},
-			}},
-		},
-	}
-
-	msgs, err := task.packDeleteMessage(context.Background(), nil)
-	require.NoError(t, err)
-	require.Empty(t, msgs)
 }
 
 // The message cipher is registered once per process. Re-exec this test so the
@@ -1616,8 +1161,6 @@ func TestUpsertDeleteMessageCipher(t *testing.T) {
 	}
 
 	paramtable.Init()
-	oldSplit := paramtable.Get().ProxyCfg.SplitChunkProxy.SwapTempValue("false")
-	t.Cleanup(func() { paramtable.Get().ProxyCfg.SplitChunkProxy.SwapTempValue(oldSplit) })
 	key := make([]byte, 32)
 	_, err := rand.Read(key)
 	require.NoError(t, err)
@@ -1683,7 +1226,7 @@ func TestUpsertDeleteMessageCipher(t *testing.T) {
 						Base: &commonpb.MsgBase{}, DbName: "db", CollectionName: "upsert_cipher", PartitionName: "_default",
 						NumRows: 2, RowIDs: []int64{1, 2}, Timestamps: []uint64{12345, 12345}, FieldsData: []*schemapb.FieldData{field}, Version: msgpb.InsertDataVersion_ColumnBased,
 					}},
-					DeleteMsg: &msgstream.DeleteMsg{DeleteRequest: &msgpb.DeleteRequest{DbName: "db", CollectionName: "upsert_cipher", CollectionID: 10, PartitionID: 20, PartitionName: "_default"}},
+					DeleteMsg: &msgstream.DeleteMsg{DeleteRequest: &msgpb.DeleteRequest{DbName: "db", CollectionName: "upsert_cipher", CollectionID: 10, PartitionID: 20, PartitionName: "_default", PrimaryKeys: ids}},
 				},
 			}
 			task.SetTs(12345)
@@ -1709,19 +1252,15 @@ func TestUpsertDeleteMessageCipher(t *testing.T) {
 			if tc.failGet || tc.failEncrypt {
 				require.ErrorIs(t, err, merr.ErrServiceInternal)
 				wal.AssertNotCalled(t, "AppendMessages", mock.Anything, mock.Anything, mock.Anything)
-				require.Len(t, fixture.encryptorContexts, 2, "insert must succeed before the delete failure")
+				require.Len(t, fixture.encryptorContexts, 1, "compound encryption fails before any append")
 				return
 			}
 			require.NoError(t, err)
-			require.Len(t, persisted, 2)
+			require.Len(t, persisted, 1)
 			encrypted := tc.clusterEnabled && tc.collectionEZ
 			for _, wire := range persisted {
 				restored := streamingmessage.NewMutableMessageBeforeAppend(wire.Payload, wire.Properties)
 				if encrypted {
-					if restored.MessageType() == streamingmessage.MessageTypeDelete {
-						plain := &msgpb.DeleteRequest{}
-						require.False(t, proto.Unmarshal(wire.Payload, plain) == nil && proto.Equal(ids, plain.PrimaryKeys), "WAL raw delete payload exposes primary keys without decryption")
-					}
 					require.NotContains(t, string(wire.Payload), "upsert_cipher")
 					header := &messagespb.CipherHeader{}
 					require.NoError(t, streamingmessage.DecodeProto(wire.Properties["_ch"], header))
@@ -1731,31 +1270,26 @@ func TestUpsertDeleteMessageCipher(t *testing.T) {
 				} else {
 					require.NotContains(t, wire.Properties, "_ch")
 				}
-				switch restored.MessageType() {
-				case streamingmessage.MessageTypeInsert:
-					body, err := streamingmessage.MustAsMutableInsertMessageV1(restored).Body(context.Background())
+				require.Equal(t, streamingmessage.MessageTypeUpsert, restored.MessageType())
+				body, err := streamingmessage.MustAsMutableUpsertMessageV2(restored).Body(context.Background())
+				require.NoError(t, err)
+				require.True(t, proto.Equal(ids, body.Rows.PrimaryKeys))
+				require.Len(t, body.DeleteEffects, 1)
+				require.True(t, proto.Equal(ids, body.DeleteEffects[0].GetPrimaryKeys()))
+				require.Equal(t, int64(20), body.DeleteEffects[0].GetPartitionId())
+				require.Empty(t, body.Rows.Columns, "PK is stored independently")
+				if encrypted {
+					// Read the stored body without invoking the message decryptor.
+					props := maps.Clone(wire.Properties)
+					delete(props, "_ch")
+					cipherBody := streamingmessage.NewMutableMessageBeforeAppend(wire.Payload, props).Payload()
+					plain, err := fixture.Decrypt(cipherBody)
 					require.NoError(t, err)
-					require.True(t, proto.Equal(field, body.FieldsData[0]))
-				case streamingmessage.MessageTypeDelete:
-					body, err := streamingmessage.MustAsMutableDeleteMessageV1(restored).Body(context.Background())
-					require.NoError(t, err)
-					require.True(t, proto.Equal(ids, body.PrimaryKeys))
-					require.Equal(t, []uint64{12345, 12345}, body.Timestamps)
-					require.Equal(t, int64(10), body.CollectionID)
-					require.Equal(t, int64(2), body.NumRows)
-					plain, err := proto.Marshal(body)
-					require.NoError(t, err)
-					if encrypted {
-						require.NotEqual(t, plain, wire.Payload)
-					} else {
-						require.Equal(t, plain, wire.Payload)
-					}
-				default:
-					t.Fatalf("unexpected message type %v", restored.MessageType())
+					require.Equal(t, restored.Payload(), plain)
 				}
 			}
 			if encrypted {
-				require.Equal(t, []streamingmessage.CipherConfig{{EzID: 7, CollectionID: 10}, {EzID: 7, CollectionID: 10}}, fixture.encryptorContexts)
+				require.Equal(t, []streamingmessage.CipherConfig{{EzID: 7, CollectionID: 10}}, fixture.encryptorContexts)
 			} else {
 				require.Empty(t, fixture.encryptorContexts)
 			}
@@ -1768,13 +1302,14 @@ type upsertMessageTestCipher struct {
 	aead              cipher.AEAD
 	encryptorContexts []streamingmessage.CipherConfig
 	encryptCalls      int
+	encryptBytes      int
 	failGet           bool
 	failEncrypt       bool
 }
 
 func (c *upsertMessageTestCipher) GetEncryptor(ezID, collectionID int64) (hook.Encryptor, []byte, error) {
 	c.encryptorContexts = append(c.encryptorContexts, streamingmessage.CipherConfig{EzID: ezID, CollectionID: collectionID})
-	if c.failGet && len(c.encryptorContexts) == 2 {
+	if c.failGet && len(c.encryptorContexts) == 1 {
 		return nil, nil, merr.ErrServiceInternal
 	}
 	return c, []byte("test-edek"), nil
@@ -1789,7 +1324,8 @@ func (c *upsertMessageTestCipher) GetDecryptor(ezID, collectionID int64, safeKey
 
 func (c *upsertMessageTestCipher) Encrypt(plain []byte) ([]byte, error) {
 	c.encryptCalls++
-	if c.failEncrypt && c.encryptCalls == 2 {
+	c.encryptBytes += len(plain)
+	if c.failEncrypt && c.encryptCalls == 1 {
 		return nil, merr.ErrServiceInternal
 	}
 	nonce := make([]byte, c.aead.NonceSize())
@@ -1813,6 +1349,7 @@ func TestFullAutoIDRoutesExistingInsertAndDeleteTogether(t *testing.T) {
 		generatedPK = int64(1001)
 	)
 	task := newFullAutoIDUpsertPreExecuteTask()
+	task.EnableWriteUsage()
 	task.MetaCache = &metacache.MetaCache{}
 	task.collectionID = 1001
 	task.req.Base = commonpbutil.NewMsgBase(commonpbutil.WithMsgType(commonpb.MsgType_Upsert))
@@ -1838,8 +1375,6 @@ func TestFullAutoIDRoutesExistingInsertAndDeleteTogether(t *testing.T) {
 		return begin, nextID, nil
 	}).Build()
 	defer m.UnPatch()
-	m = mockey.Mock(channelmgr.GetActiveWALName).Return(streamingmessage.WALNameRocksmq).Build()
-	defer m.UnPatch()
 	reads := 0
 	m = mockey.Mock(retrieveByPKs).To(func(_ context.Context, _ *UpsertTask, ids *schemapb.IDs, outputFields []string) (*milvuspb.QueryResults, segcore.StorageCost, error) {
 		reads++
@@ -1857,32 +1392,39 @@ func TestFullAutoIDRoutesExistingInsertAndDeleteTogether(t *testing.T) {
 	require.Equal(t, []int64{generatedPK + 1, generatedPK + 2}, task.rowIDs)
 	require.NoError(t, task.Execute(context.Background()))
 	require.NoError(t, task.PostExecute(context.Background()))
+	require.EqualValues(t, 2*(8+4)+8, task.WriteBytes())
 	require.Equal(t, 1, reads)
 	require.Equal(t, 1, fakeWAL.appendCalls)
 	require.Zero(t, fakeWAL.resolveCalls, "Full Upsert must not prepare CAS terms")
-	var insertMsgs, deleteMsgs []streamingmessage.MutableMessage
+	insertChannels := make(map[int64]string)
+	deleteChannels := make(map[int64]string)
 	for _, msg := range fakeWAL.appended {
-		proof := partialUpdateCASOf(t, msg)
-		require.Nil(t, proof)
-		if msg.MessageType() == streamingmessage.MessageTypeInsert {
-			insertMsgs = append(insertMsgs, msg)
-		} else {
-			require.Equal(t, streamingmessage.MessageTypeDelete, msg.MessageType())
-			deleteMsgs = append(deleteMsgs, msg)
+		require.Nil(t, partialUpdateCASOf(t, msg))
+		switch msg.MessageType() {
+		case streamingmessage.MessageTypeUpsert:
+			body := streamingmessage.MustAsMutableUpsertMessageV2(msg).MustBody()
+			for _, id := range body.Rows.PrimaryKeys.GetIntId().Data {
+				insertChannels[id] = msg.VChannel()
+			}
+			for _, effect := range body.DeleteEffects {
+				for _, id := range effect.GetPrimaryKeys().GetIntId().Data {
+					deleteChannels[id] = msg.VChannel()
+				}
+			}
+		case streamingmessage.MessageTypeInsert:
+			body := streamingmessage.MustAsMutableInsertMessageV1(msg).MustBody()
+			pk, err := typeutil.GetPrimaryFieldData(body.FieldsData, task.schema.Fields[0])
+			require.NoError(t, err)
+			for _, id := range pk.GetScalars().GetLongData().Data {
+				insertChannels[id] = msg.VChannel()
+			}
+		case streamingmessage.MessageTypeDelete:
+			for _, id := range streamingmessage.MustAsMutableDeleteMessageV1(msg).MustBody().PrimaryKeys.GetIntId().Data {
+				deleteChannels[id] = msg.VChannel()
+			}
 		}
 	}
 
-	insertChannels := make(map[int64]string)
-	for _, msg := range insertMsgs {
-		body := streamingmessage.MustAsMutableInsertMessageV1(msg).MustBody()
-		primaryData, err := typeutil.GetPrimaryFieldData(body.GetFieldsData(), task.schema.GetFields()[0])
-		require.NoError(t, err)
-		ids, err := parsePrimaryFieldData2IDs(primaryData)
-		require.NoError(t, err)
-		for _, id := range ids.GetIntId().GetData() {
-			insertChannels[id] = msg.VChannel()
-		}
-	}
 	require.Contains(t, insertChannels, existingPK)
 	require.Contains(t, insertChannels, generatedPK)
 	require.Equal(t, []int64{existingPK, generatedPK}, task.result.GetIDs().GetIntId().GetData())
@@ -1893,13 +1435,6 @@ func TestFullAutoIDRoutesExistingInsertAndDeleteTogether(t *testing.T) {
 		}
 	}
 
-	deleteChannels := make(map[int64]string)
-	for _, msg := range deleteMsgs {
-		body := streamingmessage.MustAsMutableDeleteMessageV1(msg).MustBody()
-		for _, id := range body.GetPrimaryKeys().GetIntId().GetData() {
-			deleteChannels[id] = msg.VChannel()
-		}
-	}
 	require.Equal(t, map[int64]string{existingPK: insertChannels[existingPK]}, deleteChannels)
 	require.NotContains(t, deleteChannels, generatedPK)
 }
@@ -1915,16 +1450,14 @@ func TestAppendUpsertAttemptMapsSchemaVersionMismatch(t *testing.T) {
 	oldWAL := streaming.WAL()
 	streaming.SetWALForTest(fakeWAL)
 	t.Cleanup(func() { streaming.SetWALForTest(oldWAL) })
-	insertPatch := mockey.Mock((*UpsertTask).packInsertMessage).Return(insertMsgs, nil).Build()
+	insertPatch := mockey.Mock((*UpsertTask).packUpsertMessages).Return(insertMsgs, nil).Build()
 	defer insertPatch.UnPatch()
-	deletePatch := mockey.Mock((*UpsertTask).packDeleteMessage).Return(nil, nil).Build()
-	defer deletePatch.UnPatch()
 
 	err := task.appendUpsertAttempt(context.Background(), nil)
 	require.ErrorIs(t, err, merr.ErrCollectionSchemaMismatch)
 }
 
-func TestAttachPartialUpdateCASRejectsMissingMarker(t *testing.T) {
+func TestValidatePartialUpdateCASCoverageRejectsMissingMarker(t *testing.T) {
 	task, insertMsgs, _ := partialUpdateCASTestTask(t, true, []int64{10}, []int64{10}, nil)
 	require.NotEmpty(t, insertMsgs)
 	task.partialUpdateCASGroups = map[string]*messagespb.PartialUpdateCAS{
@@ -1933,7 +1466,7 @@ func TestAttachPartialUpdateCASRejectsMissingMarker(t *testing.T) {
 			ObservedPchannelTerm: 1,
 		},
 	}
-	err := task.attachPartialUpdateCAS(insertMsgs[:1])
+	err := task.validatePartialUpdateCASCoverage(insertMsgs[:1])
 	require.ErrorIs(t, err, merr.ErrServiceInternal)
 	require.Contains(t, err.Error(), "missing CAS metadata")
 }
@@ -1965,6 +1498,7 @@ func partialUpdateCASStringTestTask(
 	}
 	setPartialUpdateCASTestChannels(task, partialUpdateCASTestVChannels)
 	insertMsgs, deleteMsgs := buildPartialUpdateCASStringTestMessages(t, task.collectionID, partialUpdateCASTestVChannels, finalInsertPKs, deletePKs, nil)
+	initPreparedPartialTestState(t, task)
 	return task, insertMsgs, deleteMsgs
 }
 
@@ -1975,7 +1509,7 @@ func TestPartialUpdateAppendAcceptsBuilderCASMetadata(t *testing.T) {
 	streaming.SetWALForTest(fakeWAL)
 	defer streaming.SetWALForTest(oldWAL)
 	preparePartialUpdateCASTestGroups(t, task)
-	insertMsgs, deleteMsgs := buildPartialUpdateCASTestMessages(
+	insertMsgs, _ := buildPartialUpdateCASTestMessages(
 		t,
 		task.collectionID,
 		partialUpdateCASTestVChannels,
@@ -1984,9 +1518,7 @@ func TestPartialUpdateAppendAcceptsBuilderCASMetadata(t *testing.T) {
 		task.partialUpdateCASGroups,
 	)
 
-	m := mockey.Mock((*UpsertTask).packInsertMessage).Return(insertMsgs, nil).Build()
-	defer m.UnPatch()
-	m = mockey.Mock((*UpsertTask).packDeleteMessage).Return(deleteMsgs, nil).Build()
+	m := mockey.Mock((*UpsertTask).packUpsertMessages).Return(insertMsgs, nil).Build()
 	defer m.UnPatch()
 
 	err := task.Execute(context.Background())
@@ -1994,7 +1526,7 @@ func TestPartialUpdateAppendAcceptsBuilderCASMetadata(t *testing.T) {
 	expected := expectedPartialUpdateCASGroups(t, partialUpdateCASIDs([]int64{10, 20, 30}), partialUpdateCASTestVChannels)
 	require.Equal(t, len(expected), fakeWAL.resolveCalls)
 	require.Equal(t, 1, fakeWAL.appendCalls)
-	require.Len(t, fakeWAL.appended, len(insertMsgs)+len(deleteMsgs))
+	require.Len(t, fakeWAL.appended, len(insertMsgs))
 	requireAppendedPartialUpdateCASGroups(t, fakeWAL.appended, expected, 1000, 9)
 }
 
@@ -2018,14 +1550,25 @@ func TestPartialUpdateAppendPacksMessagesAndAttachesCASMetadata(t *testing.T) {
 	expected := expectedPartialUpdateCASGroups(t, partialUpdateCASIDs([]int64{10, 20, 30}), partialUpdateCASTestVChannels[:1])
 	require.Equal(t, 1, fakeWAL.resolveCalls)
 	require.Equal(t, 1, fakeWAL.appendCalls)
-	require.Len(t, fakeWAL.appended, 2)
+	{
+		require.Len(t, fakeWAL.appended, 1)
+		require.Equal(t, streamingmessage.MessageTypeUpsert, fakeWAL.appended[0].MessageType())
+	}
+
 	requireAppendedPartialUpdateCASGroups(t, fakeWAL.appended, expected, 1000, 9)
 	require.Equal(t, []int64{20, 10, 30}, task.result.GetIDs().GetIntId().GetData())
-	insert := streamingmessage.MustAsMutableInsertMessageV1(fakeWAL.appended[0])
-	primaryData, err := typeutil.GetPrimaryFieldData(insert.MustBody().GetFieldsData(), task.schema.GetFields()[0])
-	require.NoError(t, err)
-	payloadIDs, err := parsePrimaryFieldData2IDs(primaryData)
-	require.NoError(t, err)
+	var payloadIDs *schemapb.IDs
+	switch fakeWAL.appended[0].MessageType() {
+	case streamingmessage.MessageTypeInsert:
+		body := streamingmessage.MustAsMutableInsertMessageV1(fakeWAL.appended[0]).MustBody()
+		pk, err := typeutil.GetPrimaryFieldData(body.FieldsData, task.schema.Fields[0])
+		require.NoError(t, err)
+		payloadIDs, err = parsePrimaryFieldData2IDs(pk)
+		require.NoError(t, err)
+	case streamingmessage.MessageTypeUpsert:
+		payloadIDs = streamingmessage.MustAsMutableUpsertMessageV2(fakeWAL.appended[0]).MustBody().Rows.PrimaryKeys
+	}
+
 	require.True(t, proto.Equal(payloadIDs, task.result.GetIDs()))
 }
 
@@ -2059,7 +1602,7 @@ func TestPartialUpdateRetriesAfterCASConflict(t *testing.T) {
 	preparePartialUpdateCASTestGroups(t, task)
 	firstAttemptReadTS := uint64(1000)
 
-	m := mockey.Mock((*UpsertTask).packInsertMessage).To(
+	m := mockey.Mock((*UpsertTask).packUpsertMessages).To(
 		func(task *UpsertTask, ctx context.Context, ez *streamingmessage.CipherConfig) ([]streamingmessage.MutableMessage, error) {
 			insertMsgs, _ := buildPartialUpdateCASTestMessages(
 				t,
@@ -2070,20 +1613,6 @@ func TestPartialUpdateRetriesAfterCASConflict(t *testing.T) {
 				task.partialUpdateCASGroups,
 			)
 			return insertMsgs, nil
-		},
-	).Build()
-	defer m.UnPatch()
-	m = mockey.Mock((*UpsertTask).packDeleteMessage).To(
-		func(task *UpsertTask, ctx context.Context, ez *streamingmessage.CipherConfig) ([]streamingmessage.MutableMessage, error) {
-			_, deleteMsgs := buildPartialUpdateCASTestMessages(
-				t,
-				task.collectionID,
-				partialUpdateCASTestVChannels,
-				[]int64{20, 10, 30},
-				[]int64{20},
-				nil,
-			)
-			return deleteMsgs, nil
 		},
 	).Build()
 	defer m.UnPatch()
@@ -2106,6 +1635,7 @@ func TestPartialUpdateRetriesAfterCASConflict(t *testing.T) {
 	requeryCalls := 0
 	m = mockey.Mock((*UpsertTask).queryPreExecute).To(func(task *UpsertTask, ctx context.Context) ([]int, error) {
 		requeryCalls++
+		task.partialState.writeRows = []int{1, 0, 2}
 		require.Equal(t, initialTs, task.BeginTs())
 		require.Equal(t, initialID, task.ID())
 		for _, meta := range task.partialUpdateCASGroups {
@@ -2135,6 +1665,8 @@ func TestPartialUpdateRetriesAfterCASConflict(t *testing.T) {
 	require.Equal(t, initialTs, task.BeginTs())
 	require.Equal(t, initialID, task.ID())
 	require.Equal(t, uint64(200), task.result.GetTimestamp())
+	require.NoError(t, task.PostExecute(context.Background()))
+	require.Equal(t, uint64(2000), task.result.GetTimestamp())
 }
 
 func TestPartialUpdateCASConflictProjection(t *testing.T) {
@@ -2213,20 +1745,20 @@ func TestUnwrapPartialUpdateAppendErrorRejectsMixedOutcome(t *testing.T) {
 	casErr := streamingstatus.NewPartialUpdateRetryable("conflict")
 	unknownErr := context.DeadlineExceeded
 
-	err := unwrapPartialUpdateAppendError(streaming.AppendResponses{
+	err := unwrapStreamingMutationError(streaming.AppendResponses{
 		Responses: []streaming.AppendResponse{
 			{Error: casErr},
 			{Error: unknownErr},
 		},
-	})
+	}, newStreamingErrorTestMessages("v1", "v2"))
 	require.ErrorIs(t, err, unknownErr)
 
-	err = unwrapPartialUpdateAppendError(streaming.AppendResponses{
+	err = unwrapStreamingMutationError(streaming.AppendResponses{
 		Responses: []streaming.AppendResponse{
 			{Error: casErr},
 			{AppendResult: &streamingtypes.AppendResult{TimeTick: 100}},
 		},
-	})
+	}, newStreamingErrorTestMessages("v1", "v2"))
 	require.ErrorIs(t, err, casErr)
 }
 
@@ -2410,7 +1942,7 @@ func TestPartialUpdateAppendAcceptsBuilderCASMetadataForVarCharPK(t *testing.T) 
 	streaming.SetWALForTest(fakeWAL)
 	defer streaming.SetWALForTest(oldWAL)
 	preparePartialUpdateCASTestGroups(t, task)
-	insertMsgs, deleteMsgs := buildPartialUpdateCASStringTestMessages(
+	insertMsgs, _ := buildPartialUpdateCASStringTestMessages(
 		t,
 		task.collectionID,
 		partialUpdateCASTestVChannels,
@@ -2419,9 +1951,7 @@ func TestPartialUpdateAppendAcceptsBuilderCASMetadataForVarCharPK(t *testing.T) 
 		task.partialUpdateCASGroups,
 	)
 
-	m := mockey.Mock((*UpsertTask).packInsertMessage).Return(insertMsgs, nil).Build()
-	defer m.UnPatch()
-	m = mockey.Mock((*UpsertTask).packDeleteMessage).Return(deleteMsgs, nil).Build()
+	m := mockey.Mock((*UpsertTask).packUpsertMessages).Return(insertMsgs, nil).Build()
 	defer m.UnPatch()
 
 	err := task.Execute(context.Background())
@@ -2429,7 +1959,7 @@ func TestPartialUpdateAppendAcceptsBuilderCASMetadataForVarCharPK(t *testing.T) 
 	expected := expectedPartialUpdateCASGroups(t, partialUpdateCASStringIDs([]string{"pk10", "pk20", "pk30"}), partialUpdateCASTestVChannels)
 	require.Equal(t, len(expected), fakeWAL.resolveCalls)
 	require.Equal(t, 1, fakeWAL.appendCalls)
-	require.Len(t, fakeWAL.appended, len(insertMsgs)+len(deleteMsgs))
+	require.Len(t, fakeWAL.appended, len(insertMsgs))
 	requireAppendedPartialUpdateCASGroups(t, fakeWAL.appended, expected, 1000, 9)
 }
 
@@ -2455,22 +1985,20 @@ func TestPartialUpdateAutoIDPreparesAllDestinationChannels(t *testing.T) {
 }
 
 func TestNonPartialUpsertDoesNotAttachCASMetadata(t *testing.T) {
-	task, insertMsgs, deleteMsgs := partialUpdateCASTestTask(t, false, []int64{10, 20, 30}, []int64{20, 10, 30}, []int64{20})
+	task, insertMsgs, _ := partialUpdateCASTestTask(t, false, []int64{10, 20, 30}, []int64{20, 10, 30}, []int64{20})
 	fakeWAL := newPartialUpdateCASTestWAL(t, 9)
 	oldWAL := streaming.WAL()
 	streaming.SetWALForTest(fakeWAL)
 	defer streaming.SetWALForTest(oldWAL)
 
-	m := mockey.Mock((*UpsertTask).packInsertMessage).Return(insertMsgs, nil).Build()
-	defer m.UnPatch()
-	m = mockey.Mock((*UpsertTask).packDeleteMessage).Return(deleteMsgs, nil).Build()
+	m := mockey.Mock((*UpsertTask).packUpsertMessages).Return(insertMsgs, nil).Build()
 	defer m.UnPatch()
 
 	err := task.Execute(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, 0, fakeWAL.resolveCalls)
 	require.Equal(t, 1, fakeWAL.appendCalls)
-	require.Len(t, fakeWAL.appended, len(insertMsgs)+len(deleteMsgs))
+	require.Len(t, fakeWAL.appended, len(insertMsgs))
 	for _, msg := range fakeWAL.appended {
 		meta := partialUpdateCASOf(t, msg)
 		require.Nil(t, meta)
@@ -2505,10 +2033,10 @@ func TestPreparePartialUpdateCASGroupsRejectsInvalidTerm(t *testing.T) {
 	require.Empty(t, task.partialUpdateCASGroups)
 }
 
-func TestAttachPartialUpdateCASRequiresMetadataSnapshot(t *testing.T) {
-	task, insertMsgs, deleteMsgs := partialUpdateCASTestTask(t, true, []int64{10, 20, 30}, []int64{20, 10, 30}, []int64{20})
+func TestValidatePartialUpdateCASCoverageRequiresMetadataSnapshot(t *testing.T) {
+	task, insertMsgs, _ := partialUpdateCASTestTask(t, true, []int64{10, 20, 30}, []int64{20, 10, 30}, []int64{20})
 
-	err := task.attachPartialUpdateCAS(append(insertMsgs, deleteMsgs...))
+	err := task.validatePartialUpdateCASCoverage(insertMsgs)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "metadata snapshot is empty")
 }
@@ -2527,14 +2055,14 @@ func TestPreparePartialUpdateCASGroupsSetsEveryVChannelTerm(t *testing.T) {
 	}
 }
 
-func TestAttachPartialUpdateCASValidatesPreparedGroups(t *testing.T) {
+func TestValidatePartialUpdateCASCoverageValidatesPreparedGroups(t *testing.T) {
 	task, _, _ := partialUpdateCASTestTask(t, true, []int64{10, 20, 30}, []int64{20, 10, 30}, []int64{20})
 	fakeWAL := newPartialUpdateCASTestWAL(t, 9)
 	oldWAL := streaming.WAL()
 	streaming.SetWALForTest(fakeWAL)
 	defer streaming.SetWALForTest(oldWAL)
 	preparePartialUpdateCASTestGroups(t, task)
-	insertMsgs, deleteMsgs := buildPartialUpdateCASTestMessages(
+	insertMsgs, _ := buildPartialUpdateCASTestMessages(
 		t,
 		task.collectionID,
 		partialUpdateCASTestVChannels,
@@ -2546,11 +2074,11 @@ func TestAttachPartialUpdateCASValidatesPreparedGroups(t *testing.T) {
 	// Validation uses the attempt-scoped channel snapshot and does not rebuild
 	// metadata from the request payload after message encryption.
 	task.req.FieldsData = nil
-	err := task.attachPartialUpdateCAS(append(insertMsgs, deleteMsgs...))
+	err := task.validatePartialUpdateCASCoverage(insertMsgs)
 	require.NoError(t, err)
 }
 
-func TestAttachPartialUpdateCASRejectsVChannelMismatch(t *testing.T) {
+func TestValidatePartialUpdateCASCoverageRejectsVChannelMismatch(t *testing.T) {
 	newMeta := func() *messagespb.PartialUpdateCAS {
 		return &messagespb.PartialUpdateCAS{
 			ReadTs:               100,
@@ -2577,7 +2105,7 @@ func TestAttachPartialUpdateCASRejectsVChannelMismatch(t *testing.T) {
 			messageGroups,
 		)
 
-		err := task.attachPartialUpdateCAS(insertMsgs)
+		err := task.validatePartialUpdateCASCoverage(insertMsgs)
 		require.ErrorIs(t, err, merr.ErrServiceInternal)
 		require.Contains(t, err.Error(), "no CAS metadata")
 	})
@@ -2599,7 +2127,7 @@ func TestAttachPartialUpdateCASRejectsVChannelMismatch(t *testing.T) {
 			task.partialUpdateCASGroups,
 		)
 
-		err := task.attachPartialUpdateCAS(insertMsgs)
+		err := task.validatePartialUpdateCASCoverage(insertMsgs)
 		require.ErrorIs(t, err, merr.ErrServiceInternal)
 		require.Contains(t, err.Error(), "no insert message")
 	})
@@ -2627,7 +2155,7 @@ func TestPartialUpdateCASMetadataSizeIsBounded(t *testing.T) {
 	require.Equal(t, len(smallEncoded), len(largeEncoded))
 }
 
-func TestAttachPartialUpdateCASAcceptsEveryBuilderMarkedInsertChunk(t *testing.T) {
+func TestValidatePartialUpdateCASCoverageAcceptsEveryBuilderMarkedInsertChunk(t *testing.T) {
 	task, _, _ := partialUpdateCASTestTask(t, true, []int64{10, 20}, []int64{10, 20}, nil)
 	setPartialUpdateCASTestChannels(task, partialUpdateCASTestVChannels[:1])
 	fakeWAL := newPartialUpdateCASTestWAL(t, 9)
@@ -2639,7 +2167,7 @@ func TestAttachPartialUpdateCASAcceptsEveryBuilderMarkedInsertChunk(t *testing.T
 	first, _ := buildPartialUpdateCASTestMessages(t, task.collectionID, partialUpdateCASTestVChannels[:1], []int64{10}, nil, task.partialUpdateCASGroups)
 	second, _ := buildPartialUpdateCASTestMessages(t, task.collectionID, partialUpdateCASTestVChannels[:1], []int64{20}, nil, task.partialUpdateCASGroups)
 	msgs := []streamingmessage.MutableMessage{first[0], second[0]}
-	require.NoError(t, task.attachPartialUpdateCAS(msgs))
+	require.NoError(t, task.validatePartialUpdateCASCoverage(msgs))
 
 	for _, msg := range msgs {
 		meta := partialUpdateCASOf(t, msg)
@@ -2652,10 +2180,18 @@ func TestRetrieveByPKs_Success(t *testing.T) {
 		return task.schema, nil
 	}).Build()
 	defer readSchema.UnPatch()
+	readUsage := mockey.Mock((*dql.QueryTask).ReadUsage).Return(&internalpb.QueryReadUsage{DataBytes: 64}).Build()
+	defer readUsage.UnPatch()
 	for _, partitionKeyMode := range []bool{false, true} {
 		t.Run(fmt.Sprintf("partitionKeyMode=%t", partitionKeyMode), func(t *testing.T) {
 			task, _, _ := partialUpdateCASTestTask(t, true, []int64{10, 20}, []int64{10, 20}, nil)
 			task.partitionKeyMode = partitionKeyMode
+			task.EnableQueryReadUsage()
+			replacedVector := task.req.GetFieldsData()[2]
+			require.Equal(t, "vector", replacedVector.GetFieldName())
+			oldVector := proto.Clone(replacedVector).(*schemapb.FieldData)
+			oldVector.GetVectors().GetFloatVector().Data = make([]float32, 256)
+			fields := []*schemapb.FieldData{partialUpdateCASPKFieldData([]int64{10, 20}), oldVector}
 			task.upsertMsg.DeleteMsg.PartitionName = "_default"
 			beginTS := task.BeginTs()
 			fakeWAL := newPartialUpdateCASTestWAL(t, 9)
@@ -2673,6 +2209,8 @@ func TestRetrieveByPKs_Success(t *testing.T) {
 				require.Equal(t, commonpb.ConsistencyLevel_Strong, qt.Request().GetConsistencyLevel())
 				require.Equal(t, commonpb.ConsistencyLevel_Strong, qt.GetConsistencyLevel())
 				require.Equal(t, []string{"*"}, qt.Request().GetOutputFields())
+				require.True(t, qt.GetCollectQueryReadUsage())
+				require.Empty(t, qt.GetQueryReadFieldIds())
 				require.Zero(t, qt.Request().GetBase().GetTimestamp())
 				require.Zero(t, qt.Request().GetGuaranteeTimestamp())
 				require.Zero(t, qt.GetMvccTimestamp())
@@ -2687,18 +2225,29 @@ func TestRetrieveByPKs_Success(t *testing.T) {
 					qt.RecordChannelMvcc(channel, 70)
 				}
 				return &milvuspb.QueryResults{
-					Status: merr.Success(), FieldsData: []*schemapb.FieldData{partialUpdateCASPKFieldData([]int64{10, 20})},
+					Status: merr.Success(), FieldsData: fields,
 				}, segcore.StorageCost{}, nil
 			}).Build()
 			defer query.UnPatch()
 
 			result, _, err := retrieveByPKs(context.Background(), task, partialUpdateCASIDs([]int64{10, 20}), []string{"*"})
 			require.NoError(t, err)
-			require.Len(t, result.GetFieldsData(), 1)
+			require.Len(t, result.GetFieldsData(), 2)
+			bytes, metered := task.QueryReadBytes()
+			require.True(t, metered)
+			require.EqualValues(t, 64+2*8+256*4, bytes, "count all returned values including the vector replaced by the request")
 			require.Equal(t, beginTS, task.BeginTs())
 			for _, meta := range task.partialUpdateCASGroups {
 				require.EqualValues(t, 70, meta.GetReadTs())
 			}
+
+			fields = nil
+			result, _, err = retrieveByPKs(t.Context(), task, partialUpdateCASIDs([]int64{30}), []string{"*"})
+			require.NoError(t, err)
+			require.Empty(t, result.GetFieldsData())
+			bytes, metered = task.QueryReadBytes()
+			require.True(t, metered)
+			require.EqualValues(t, 2*64+2*8+256*4, bytes, "a zero-hit lookup only adds the planned read")
 		})
 	}
 }
@@ -2710,16 +2259,23 @@ func TestRetrieveByPKsUsesStrongQueryForFullAutoID(t *testing.T) {
 	defer readSchema.UnPatch()
 	const beginTS = uint64(200)
 	var captured *dql.QueryTask
+	var returned []*schemapb.FieldData
 
 	m := mockey.Mock((*mockUpsertNode).query).To(func(_ *mockUpsertNode, _ context.Context, task *dql.QueryTask, _ trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
 		captured = task
-		return &milvuspb.QueryResults{Status: merr.Success()}, segcore.StorageCost{}, nil
+		return &milvuspb.QueryResults{Status: merr.Success(), FieldsData: returned}, segcore.StorageCost{}, nil
 	}).Build()
 	defer m.UnPatch()
 	m = mockey.Mock((*metacache.MetaCache).GetPartitionID).Return(int64(10), nil).Build()
 	defer m.UnPatch()
 
+	readUsage := mockey.Mock((*dql.QueryTask).ReadUsage).Return(&internalpb.QueryReadUsage{DataBytes: 64}).Build()
+	defer readUsage.UnPatch()
 	task := createTestUpdateTask()
+	task.schema = mustNewSchemaInfo(&schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true, AutoID: true},
+	}})
+	task.EnableQueryReadUsage()
 	task.SetTs(beginTS)
 	task.partitionKeyMode = false
 	task.upsertMsg = &msgstream.UpsertMsg{
@@ -2746,10 +2302,22 @@ func TestRetrieveByPKsUsesStrongQueryForFullAutoID(t *testing.T) {
 	require.Zero(t, captured.Request().GetBase().GetTimestamp())
 	require.False(t, captured.CanSkipAllocTimestamp(), "the Query must obtain its own Strong-read timestamp")
 	require.Equal(t, []string{"id"}, captured.Request().GetOutputFields())
+	require.True(t, captured.GetCollectQueryReadUsage())
+	require.Empty(t, captured.GetQueryReadFieldIds())
 	require.Zero(t, captured.GetMvccTimestamp())
 	require.False(t, captured.HasRecordedChannelMvcc())
 	require.Empty(t, task.partialUpdateCASGroups)
 	require.Equal(t, beginTS, task.BeginTs())
+	bytes, metered := task.QueryReadBytes()
+	require.True(t, metered)
+	require.EqualValues(t, 64, bytes, "an empty lookup still counts its planned primary key column")
+
+	returned = []*schemapb.FieldData{partialUpdateCASPKFieldData([]int64{1})}
+	_, _, err = retrieveByPKs(t.Context(), task, ids, []string{"id"})
+	require.NoError(t, err)
+	bytes, metered = task.QueryReadBytes()
+	require.True(t, metered)
+	require.EqualValues(t, 128, bytes, "the existence lookup has no merge payload")
 }
 
 func TestQueryPreExecuteFullAutoIDPreservesRequestOrder(t *testing.T) {
@@ -3529,6 +3097,120 @@ func TestRetrieveByPKsStrongReadBindsActualSnapshots(t *testing.T) {
 	require.Zero(t, fakeWAL.appendCalls)
 }
 
+// A retried read must not reuse the failed attempt's query task, read schema or
+// snapshots, and only the successful attempt's snapshots become CAS proofs.
+func TestRetrieveByPKsRebuildsEachAttempt(t *testing.T) {
+	readSchemas := 0
+	readSchema := mockey.Mock((*UpsertTask).upsertReadSchema).To(func(task *UpsertTask, _ context.Context, _ []string) (*metacache.SchemaInfo, error) {
+		readSchemas++
+		return task.schema, nil
+	}).Build()
+	defer readSchema.UnPatch()
+	task, _, _ := partialUpdateCASTestTask(t, true, []int64{10, 20, 30}, []int64{10, 20, 30}, nil)
+	task.partitionKeyMode = true
+	task.node.(*mockUpsertNode).retryOnce = true
+	fakeWAL := newPartialUpdateCASTestWAL(t, 9)
+	oldWAL := streaming.WAL()
+	streaming.SetWALForTest(fakeWAL)
+	defer streaming.SetWALForTest(oldWAL)
+	require.NoError(t, task.preparePartialUpdateCASGroups(context.Background()))
+
+	var queries []*dql.QueryTask
+	patch := mockey.Mock((*mockUpsertNode).query).To(func(_ *mockUpsertNode, _ context.Context, qt *dql.QueryTask, _ trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
+		queries = append(queries, qt)
+		if len(queries) == 1 {
+			for ch := range task.partialUpdateCASGroups {
+				qt.RecordChannelMvcc(ch, 70)
+			}
+			return nil, segcore.StorageCost{ScannedRemoteBytes: 3}, merr.Wrap(merr.ErrQueryViewNotReady, "view retired")
+		}
+		for ch := range task.partialUpdateCASGroups {
+			qt.RecordChannelMvcc(ch, 90)
+		}
+		return &milvuspb.QueryResults{Status: merr.Success()}, segcore.StorageCost{ScannedRemoteBytes: 5}, nil
+	}).Build()
+	defer patch.UnPatch()
+
+	result, cost, err := retrieveByPKs(context.Background(), task, partialUpdateCASIDs([]int64{10, 20, 30}), []string{"*"})
+
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Len(t, queries, 2)
+	require.NotSame(t, queries[0], queries[1])
+	require.Equal(t, 2, readSchemas)
+	require.EqualValues(t, 5, cost.ScannedRemoteBytes)
+	for _, meta := range task.partialUpdateCASGroups {
+		require.EqualValues(t, 90, meta.GetReadTs())
+	}
+	require.Zero(t, fakeWAL.appendCalls)
+}
+
+func TestConditionalUpsertReadUsage(t *testing.T) {
+	readSchema := mockey.Mock((*UpsertTask).upsertReadSchema).To(func(task *UpsertTask, _ context.Context, _ []string) (*metacache.SchemaInfo, error) {
+		return task.schema, nil
+	}).Build()
+	defer readSchema.UnPatch()
+
+	task, _, _ := partialUpdateCASTestTask(t, true, []int64{10}, []int64{10}, nil)
+	task.partitionKeyMode = true
+	task.schema, _ = newSchemaInfo(&schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "version", DataType: schemapb.DataType_Int64},
+	}})
+	task.req.WriteCondition = &milvuspb.WriteCondition{Field: "version", Op: milvuspb.WriteCondition_GT}
+	task.EnableQueryReadUsage()
+
+	fakeWAL := newPartialUpdateCASTestWAL(t, 9)
+	oldWAL := streaming.WAL()
+	streaming.SetWALForTest(fakeWAL)
+	defer streaming.SetWALForTest(oldWAL)
+	require.NoError(t, task.preparePartialUpdateCASGroups(t.Context()))
+
+	var readErr error
+	version := partialUpdateCASPKFieldData([]int64{1, 2})
+	version.FieldName = "version"
+	version.FieldId = 101
+	executeQuery := mockey.Mock((*mockUpsertNode).query).To(func(_ *mockUpsertNode, _ context.Context, qt *dql.QueryTask, _ trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
+		require.True(t, qt.GetCollectQueryReadUsage())
+		require.Equal(t, []int64{101}, qt.GetQueryReadFieldIds())
+		for channel := range task.partialUpdateCASGroups {
+			qt.RecordChannelMvcc(channel, 90)
+		}
+		return &milvuspb.QueryResults{Status: merr.Status(readErr), FieldsData: []*schemapb.FieldData{version}}, segcore.StorageCost{}, readErr
+	}).Build()
+	defer executeQuery.UnPatch()
+
+	part := &internalpb.QueryReadUsage{DataBytes: 24, ValidityBits: map[int64]uint64{101: 2}}
+	readUsage := mockey.Mock((*dql.QueryTask).ReadUsage).To(func(*dql.QueryTask) *internalpb.QueryReadUsage { return part }).Build()
+	defer readUsage.UnPatch()
+	_, _, err := retrieveByPKs(t.Context(), task, partialUpdateCASIDs([]int64{10}), []string{"*"})
+	require.NoError(t, err)
+	part = &internalpb.QueryReadUsage{DataBytes: 16, ValidityBits: map[int64]uint64{101: 2}}
+	_, _, err = retrieveByPKs(t.Context(), task, partialUpdateCASIDs([]int64{10}), []string{"*"})
+	require.NoError(t, err)
+	bytes, metered := task.QueryReadBytes()
+	require.True(t, metered)
+	require.EqualValues(t, 41+2*2*8, bytes)
+
+	readErr = merr.ErrServiceUnavailable
+	_, _, err = retrieveByPKs(t.Context(), task, partialUpdateCASIDs([]int64{10}), []string{"*"})
+	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	readErr = nil
+	part = nil
+	_, _, err = retrieveByPKs(t.Context(), task, partialUpdateCASIDs([]int64{10}), []string{"*"})
+	require.ErrorContains(t, err, "did not report read usage")
+	bytes, _ = task.QueryReadBytes()
+	require.EqualValues(t, 41+2*2*8, bytes)
+	require.Zero(t, fakeWAL.appendCalls)
+}
+
+func TestRetrieveByPKsRequiresQueryRunner(t *testing.T) {
+	task := createTestUpdateTask()
+	task.node = &mockTaskNode{}
+	_, _, err := retrieveByPKs(context.Background(), task, partialUpdateCASIDs([]int64{1}), []string{"id"})
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+}
+
 func TestRetrieveByPKsStrongReadRejectsMissingProofBeforeMerge(t *testing.T) {
 	readSchema := mockey.Mock((*UpsertTask).upsertReadSchema).To(func(task *UpsertTask, _ context.Context, _ []string) (*metacache.SchemaInfo, error) {
 		return task.schema, nil
@@ -3956,12 +3638,14 @@ func TestUpdateTaskPreExecuteSnapshotsOriginalPartialFieldsBeforeMerge(t *testin
 	defer m.UnPatch()
 
 	task := createTestUpdateTask()
+	task.EnableWriteUsage()
 	task.req.PartialUpdate = true
 	setPartialUpdateCASTestChannels(task, partialUpdateCASTestVChannels)
 	originalFields := cloneFieldDataList(task.req.GetFieldsData())
 
 	err := task.PreExecute(context.Background())
 	require.NoError(t, err)
+	require.EqualValues(t, 3*(8+5+128*4), task.WriteBytes())
 	require.Equal(t, originalFields, task.partialUpdateOriginalFields)
 	require.NotSame(t, task.req.GetFieldsData()[0], task.partialUpdateOriginalFields[0])
 }
@@ -4365,17 +4049,25 @@ func TestPartialUpdateAutoIDMixedCommitRetry(t *testing.T) {
 	defer read.UnPatch()
 	fakeWAL.appendHook = func(ctx context.Context, msgs ...streamingmessage.MutableMessage) streaming.AppendResponses {
 		responses := streamingtypes.NewAppendResponseN(len(msgs))
+		if fakeWAL.appendCalls > 1 {
+			for _, msg := range msgs {
+				require.NotEqual(t, newChannel, msg.VChannel(), "successful channel must never be replayed")
+			}
+		}
 		for index, msg := range msgs {
 			if fakeWAL.appendCalls == 1 && msg.VChannel() != newChannel {
 				responses.FillResponseAtIdx(streaming.AppendResponse{Error: streamingstatus.NewPartialUpdateRetryable("conflict on existing row")}, index)
 				continue
 			}
-			if msg.MessageType() == streamingmessage.MessageTypeInsert {
-				body := streamingmessage.MustAsMutableInsertMessageV1(msg).MustBody()
-				pks := body.GetFieldsData()[0].GetScalars().GetLongData().GetData()
-				values := body.GetFieldsData()[1].GetScalars().GetIntData().GetData()
+			if msg.MessageType() == streamingmessage.MessageTypeUpsert {
+				body := streamingmessage.MustAsMutableUpsertMessageV2(msg).MustBody()
+				pks := body.Rows.PrimaryKeys.GetIntId().Data
+				values := body.Rows.Columns[0].GetScalars().GetIntData().Data
 				for row, pk := range pks {
 					require.NotEqualValues(t, 2, pk, "missing supplied PK must never reach WAL")
+					offset := slices.Index(task.result.GetIDs().GetIntId().GetData(), pk)
+					require.NotEqual(t, -1, offset)
+					require.Equal(t, msg.VChannel(), task.partialState.writeChannels[offset])
 					stored[pk] = values[row]
 				}
 			}
@@ -4397,11 +4089,10 @@ func TestPartialUpdateAutoIDMixedCommitRetry(t *testing.T) {
 	require.NoError(t, task.Execute(context.Background()))
 	require.Equal(t, 2, fakeWAL.appendCalls)
 	require.Equal(t, 2, reads)
-	require.Equal(t, 5, allocations) // one PK range, two RowID ranges, two Delete message ID ranges
+	require.Equal(t, 3, allocations) // One PK range and two RowID ranges.
 	require.Equal(t, map[int64]int32{1: 200, newID: 100}, stored)
-	// The successful first-channel insert becomes a delete+insert at the same
-	// PK on retry, so it cannot accumulate a second undeleted physical row.
-	require.ElementsMatch(t, []int64{1, newID}, task.deletePKs.GetIntId().GetData())
+	// Only the rejected channel is rebuilt; the successful insert is frozen.
+	require.Equal(t, []int64{1}, task.deletePKs.GetIntId().GetData())
 	require.NoError(t, task.PostExecute(context.Background()))
 	require.Equal(t, []int64{newID, 1}, task.result.IDs.GetIntId().GetData())
 }
@@ -4410,15 +4101,13 @@ func TestPartialUpdateAutoIDDestinationSnapshotFromQueryRPC(t *testing.T) {
 	metacache.MockWriteSchemaForTest(t)
 	t.Skip("TODO: end-to-end query channel assertion needs rework in dml package")
 	for _, scenario := range []struct {
-		name      string
-		namespace bool
-		missing   bool
-		zero      bool
+		name    string
+		missing bool
+		zero    bool
 	}{
 		{name: "empty_destination"},
 		{name: "missing_destination_snapshot", missing: true},
 		{name: "zero_destination_snapshot", zero: true},
-		{name: "fixed_namespace_channel", namespace: true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -4441,29 +4130,6 @@ func TestPartialUpdateAutoIDDestinationSnapshotFromQueryRPC(t *testing.T) {
 			task.upsertMsg.InsertMsg.NumRows = 1
 			task.req.FieldsData[0].GetScalars().GetLongData().Data = []int64{originalID}
 			task.req.FieldsData[1].GetScalars().GetIntData().Data = []int32{100}
-			if scenario.namespace {
-				// Fix routing to the source channel even though the new PK hashes elsewhere.
-				namespace := "tenant"
-				for vchannels[typeutil.HashNamespace2Channels(namespace, vchannels)] != source {
-					namespace += "x"
-				}
-				schema := proto.Clone(task.schema.CollectionSchema).(*schemapb.CollectionSchema)
-				schema.EnableNamespace = true
-				schema.Properties = []*commonpb.KeyValuePair{{Key: common.NamespaceShardingEnabledKey, Value: "true"}}
-				schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
-					FieldID: 102, Name: common.NamespaceFieldName, DataType: schemapb.DataType_VarChar,
-					IsPartitionKey: true, TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "100"}},
-				})
-				task.schema = mustNewSchemaInfo(schema)
-				task.partitionKeyMode = true
-				task.upsertMsg.InsertMsg.PartitionName = ""
-				task.upsertMsg.DeleteMsg.PartitionName = ""
-				task.req.Namespace = &namespace
-				task.upsertMsg.InsertMsg.Namespace = &namespace
-				require.NoError(t, addNamespaceData(schema, task.upsertMsg.InsertMsg))
-				task.req.FieldsData = task.upsertMsg.InsertMsg.FieldsData
-				destination = source
-			}
 			task.partialUpdateOriginalFields = cloneFieldDataList(task.req.FieldsData)
 			patch := func(target any, values ...any) {
 				m := mockey.Mock(target).Return(values...).Build()
@@ -4489,50 +4155,38 @@ func TestPartialUpdateAutoIDDestinationSnapshotFromQueryRPC(t *testing.T) {
 			streaming.SetWALForTest(fakeWAL)
 			t.Cleanup(func() { streaming.SetWALForTest(oldWAL) })
 
-			type queryClient struct{ types.QueryNodeClient }
-			var queriesMu sync.Mutex
-			var queriedChannels []string
-			rpc := mockey.Mock((*queryClient).Query).To(func(_ *queryClient, _ context.Context, req *querypb.QueryRequest, _ ...grpc.CallOption) (*internalpb.RetrieveResults, error) {
-				channel := req.GetDmlChannels()[0]
-				queriesMu.Lock()
-				queriedChannels = append(queriedChannels, channel)
-				queriesMu.Unlock()
-				assert.Equal(t, commonpb.ConsistencyLevel_Strong, req.Req.GetConsistencyLevel())
-				assert.Zero(t, req.Req.GetMvccTimestamp())
-				var plan planpb.PlanNode
-				if err := proto.Unmarshal(req.Req.GetSerializedExprPlan(), &plan); err != nil {
-					return nil, err
-				}
-				values := plan.GetQuery().GetPredicates().GetTermExpr().GetValues()
-				if assert.Len(t, values, 1) {
-					assert.Equal(t, originalID, values[0].GetInt64Val(), "freshly allocated IDs must not be queried again")
-				}
-				ts := channelReadTs[channel]
-				if scenario.zero && channel == destination {
-					ts = 0
-				}
-				// An empty shard still reports its executed snapshot.
-				return &internalpb.RetrieveResults{Status: merr.Success(), Ids: partialUpdateCASIDs(nil), MvccTimestamp: ts}, nil
-			}).Build()
-			t.Cleanup(func() { rpc.UnPatch() })
 			channels := vchannels
 			if scenario.missing {
 				channels = []string{source}
 			}
-			patch((*shardclient.LBPolicyImpl).GetShardLeaderList, channels, nil)
-			patch((*shardclient.LBPolicyImpl).UpdateCostMetrics)
-			dispatch := mockey.Mock((*shardclient.LBPolicyImpl).ExecuteWithRetry).To(func(_ *shardclient.LBPolicyImpl, ctx context.Context, workload shardclient.ChannelWorkload) error {
-				return workload.Exec(ctx, 1, &queryClient{}, workload.Channel)
-			}).Build()
-			t.Cleanup(func() { dispatch.UnPatch() })
 			node := task.node.(*mockUpsertNode)
-			node.lbPolicy = &shardclient.LBPolicyImpl{}
 			node.chMgr = task.chMgr
+			var queriedChannels []string
+			node.client = &testViewQueryClient{query: func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
+				require.Equal(t, commonpb.ConsistencyLevel_Strong, req.Req.GetConsistencyLevel())
+				require.Zero(t, req.Req.GetMvccTimestamp())
+				var plan planpb.PlanNode
+				require.NoError(t, proto.Unmarshal(req.Req.GetSerializedExprPlan(), &plan))
+				values := plan.GetQuery().GetPredicates().GetTermExpr().GetValues()
+				require.Len(t, values, 1)
+				require.Equal(t, originalID, values[0].GetInt64Val())
+				result := &queryclient.LegacyQueryResult{}
+				for _, channel := range channels {
+					ts := channelReadTs[channel]
+					if scenario.zero && channel == destination {
+						ts = 0
+					}
+					result.Plans = append(result.Plans, queryclient.ShardPlan{ShardID: qviews.ShardID{VChannel: channel}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: ts}})
+					queriedChannels = append(queriedChannels, channel)
+				}
+				return result, nil
+			}}
 			// Replace queue scheduling, but execute the real query preparation,
 			// fan-out, RPC snapshot collection, and result reduction.
 			queryCalls := 0
 			query := mockey.Mock((*mockUpsertNode).query).To(func(_ *mockUpsertNode, ctx context.Context, qt *dql.QueryTask, _ trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
 				queryCalls++
+				require.True(t, qt.IsInternalTask())
 				qt.SetTs(50)
 				for _, execute := range []func(context.Context) error{qt.PreExecute, qt.Execute, qt.PostExecute} {
 					if err := execute(ctx); err != nil {
@@ -4545,9 +4199,6 @@ func TestPartialUpdateAutoIDDestinationSnapshotFromQueryRPC(t *testing.T) {
 
 			err := task.prepareUpsert(ctx)
 			wantChannels := channels
-			if scenario.namespace {
-				wantChannels = []string{destination}
-			}
 			require.ElementsMatch(t, wantChannels, queriedChannels)
 			require.Equal(t, 1, queryCalls)
 			if scenario.missing || scenario.zero {
@@ -4574,14 +4225,13 @@ func TestPartialUpdateAutoIDDestinationSnapshotFromQueryRPC(t *testing.T) {
 			require.Len(t, fakeWAL.appended, 1, "a missing PK produces only an insert, with no source-channel delete")
 			msg := fakeWAL.appended[0]
 			require.Equal(t, destination, msg.VChannel())
-			require.Equal(t, streamingmessage.MessageTypeInsert, msg.MessageType())
+			require.Equal(t, streamingmessage.MessageTypeUpsert, msg.MessageType())
 			proof := requireFirstPartialUpdateCAS(t, fakeWAL.appended)
 			require.Equal(t, channelReadTs[destination], proof.GetReadTs())
 			require.Equal(t, terms[destination], proof.GetObservedPchannelTerm())
-			body := streamingmessage.MustAsMutableInsertMessageV1(msg).MustBody()
-			pk, err := typeutil.GetPrimaryFieldData(body.GetFieldsData(), task.schema.Fields[0])
-			require.NoError(t, err)
-			require.Equal(t, []int64{newID}, pk.GetScalars().GetLongData().GetData())
+			body := streamingmessage.MustAsMutableUpsertMessageV2(msg).MustBody()
+			require.Equal(t, []int64{newID}, body.Rows.PrimaryKeys.GetIntId().Data)
+			require.Empty(t, body.DeleteEffects)
 			require.NoError(t, task.PostExecute(ctx))
 			require.Equal(t, []int64{newID}, task.result.IDs.GetIntId().GetData())
 		})
@@ -4653,6 +4303,8 @@ func TestPartialUpdateAutoIDReadPreparation(t *testing.T) {
 				require.EqualValues(t, 1000, nextID)
 				require.Empty(t, task.partialUpdateAllocatedIDs)
 				task.result.IDs = partialUpdateCASIDs([]int64{1, 2})
+				task.partialState.written[0] = int64(1)
+				task.partialState.written[1] = int64(2)
 				require.NoError(t, task.PostExecute(context.Background()))
 				require.Equal(t, []int64{1, 2}, task.result.IDs.GetIntId().GetData())
 			case "all_missing", "term_lookup_unavailable_after_read":
@@ -7769,6 +7421,7 @@ func TestPartialUpdateRetryPreparationErrorsDoNotAppend(t *testing.T) {
 			gen := mockey.Mock(genFunctionFields).Return(failure("functions")).Build()
 			defer gen.UnPatch()
 			query := mockey.Mock((*UpsertTask).queryPreExecute).To(func(task *UpsertTask, ctx context.Context) ([]int, error) {
+				task.partialState.writeRows = []int{0}
 				if err := failure("query"); err != nil {
 					return nil, err
 				}
@@ -7791,7 +7444,7 @@ func TestPartialUpdateRetryPreparationErrorsDoNotAppend(t *testing.T) {
 // Rejected request preparation must not reach the new Strong read or publish DML.
 func TestUpdateTaskPreExecuteStopsRejectedRequestsBeforeWriting(t *testing.T) {
 	metacache.MockWriteSchemaForTest(t)
-	for _, stage := range []string{"valid_data", "collection_info", "text_storage", "field_ops", "namespace", "partition_info", "primary_key", "pk_parse", "duplicate_pk", "insert", "delete", "implicit_partial_namespace"} {
+	for _, stage := range []string{"valid_data", "collection_info", "text_storage", "blob_write", "field_ops", "partition_info", "primary_key", "pk_parse", "duplicate_pk", "insert", "delete", "implicit_partial"} {
 		t.Run(stage, func(t *testing.T) {
 			task := createTestUpdateTask()
 			task.req.PartialUpdate = true
@@ -7813,12 +7466,12 @@ func TestUpdateTaskPreExecuteStopsRejectedRequestsBeforeWriting(t *testing.T) {
 			patch((*metacache.MetaCache).GetCollectionInfo, &collectionInfo{Schema: task.schema}, failure("collection_info"))
 			patch((*metacache.MetaCache).GetCollectionSchema, task.schema, failure("schema"))
 			patch(dql.ValidateTextStorageV3Enabled, failure("text_storage"))
-			implicit := stage == "implicit_partial_namespace"
+			patch(dql.ValidateNoBlobField, failure("blob_write"))
+			implicit := stage == "implicit_partial"
 			if implicit {
 				task.req.PartialUpdate = false
 			}
 			patch(resolveFieldPartialUpdateOps, map[string]*fieldPartialUpdatePlan(nil), implicit, failure("field_ops"))
-			patch(resolveNamespacePartitionName, "namespace_partition", implicit, failure("namespace"))
 			patch(dql.IsPartitionKeyMode, false, failure("partition_mode"))
 			if stage == "partition_info" {
 				task.req.PartitionName = ""
@@ -7836,6 +7489,7 @@ func TestUpdateTaskPreExecuteStopsRejectedRequestsBeforeWriting(t *testing.T) {
 			queryCalls := 0
 			query := mockey.Mock((*UpsertTask).queryPreExecute).To(func(task *UpsertTask, _ context.Context) ([]int, error) {
 				queryCalls++
+				task.partialState.writeRows = append([]int(nil), task.partialState.rows...)
 				task.insertFieldData = task.req.FieldsData
 				return nil, nil
 			}).Build()
@@ -7846,7 +7500,6 @@ func TestUpdateTaskPreExecuteStopsRejectedRequestsBeforeWriting(t *testing.T) {
 			if implicit {
 				require.NoError(t, err)
 				require.True(t, task.req.GetPartialUpdate())
-				require.Equal(t, "namespace_partition", task.req.GetPartitionName())
 			} else {
 				require.Error(t, err)
 			}
@@ -7856,6 +7509,1510 @@ func TestUpdateTaskPreExecuteStopsRejectedRequestsBeforeWriting(t *testing.T) {
 				require.Zero(t, queryCalls)
 			}
 			require.Zero(t, fakeWAL.appendCalls)
+		})
+	}
+}
+
+func TestConditionalUpsertSelectAndReturnOriginalIndexes(t *testing.T) {
+	for _, op := range []milvuspb.WriteCondition_Op{milvuspb.WriteCondition_GT, milvuspb.WriteCondition_GTE} {
+		t.Run(op.String(), func(t *testing.T) {
+			task := createTestUpdateTask()
+			task.result = &milvuspb.MutationResult{}
+			task.schema, _ = newSchemaInfo(&schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}, {FieldID: 101, Name: "version", DataType: schemapb.DataType_Int64}}})
+			version := func(values []int64) *schemapb.FieldData {
+				return &schemapb.FieldData{FieldId: 101, FieldName: "version", Type: schemapb.DataType_Int64, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: values}}}}}
+			}
+			task.req = &milvuspb.UpsertRequest{NumRows: 3, WriteCondition: &milvuspb.WriteCondition{Field: "version", Op: op}}
+			task.initPartialState()
+			task.upsertMsg = &msgstream.UpsertMsg{InsertMsg: &msgstream.InsertMsg{InsertRequest: &msgpb.InsertRequest{FieldsData: []*schemapb.FieldData{version([]int64{12, 20, 1})}}}}
+			updates, inserts, err := task.selectConditionalRows(partialUpdateCASIDs([]int64{42, 43, 44}), partialUpdateCASIDs([]int64{43, 42}), []*schemapb.FieldData{version([]int64{25, 11})}, []int{0, 1}, []int{2})
+			require.NoError(t, err)
+			require.Equal(t, []int{0}, updates)
+			require.Equal(t, []int{2}, inserts)
+			require.Equal(t, []int{0, 2}, task.partialState.writeRows)
+			require.Equal(t, []int64{42}, task.deletePKs.GetIntId().Data)
+			task.partialState.written = map[int]any{2: int64(44), 0: int64(42)}
+			task.partialState.insertCount = 2
+			task.partialState.deleteCount = 1
+			task.partialState.timestamp = 500
+			task.publishPartialResult()
+			require.Equal(t, []uint32{0, 2}, task.result.SuccIndex)
+			require.Equal(t, []int64{42, 44}, task.result.IDs.GetIntId().Data)
+			require.EqualValues(t, 2, task.result.UpsertCnt)
+			require.EqualValues(t, 500, task.result.Timestamp)
+		})
+	}
+}
+
+func TestConditionalUpsertIntegerNullableAndExpanded(t *testing.T) {
+	field := &schemapb.FieldData{Type: schemapb.DataType_Int64, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{-9223372036854775808, 0, 9223372036854775807}}}}}}
+	typeutil.SetFieldDataValidData(field, []bool{true, false, true})
+	value, valid, err := conditionInt(field, 0)
+	require.NoError(t, err)
+	require.True(t, valid)
+	require.EqualValues(t, -9223372036854775808, value)
+	_, valid, err = conditionInt(field, 1)
+	require.NoError(t, err)
+	require.False(t, valid)
+	value, valid, err = conditionInt(field, 2)
+	require.NoError(t, err)
+	require.True(t, valid)
+	require.EqualValues(t, 9223372036854775807, value)
+	_, _, err = conditionInt(nil, 0)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+	field.GetScalars().GetLongData().Data = []int64{1, 3}
+	for _, row := range []int{0, 1, 2} {
+		_, _, err := conditionInt(field, row)
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+	}
+}
+
+func TestConditionalUpsertMissingPolicy(t *testing.T) {
+	for _, policy := range []milvuspb.WriteCondition_MissingRowPolicy{milvuspb.WriteCondition_SKIP_IF_MISSING, milvuspb.WriteCondition_ERROR_IF_MISSING} {
+		task := createTestUpdateTask()
+		task.req = &milvuspb.UpsertRequest{NumRows: 1, WriteCondition: &milvuspb.WriteCondition{Field: "version", Op: milvuspb.WriteCondition_GT, OnMissing: policy}}
+		task.initPartialState()
+		version := &schemapb.FieldData{FieldName: "version", Type: schemapb.DataType_Int64, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{1}}}}}}
+		task.upsertMsg = &msgstream.UpsertMsg{InsertMsg: &msgstream.InsertMsg{InsertRequest: &msgpb.InsertRequest{FieldsData: []*schemapb.FieldData{version}}}}
+		_, inserts, err := task.selectConditionalRows(partialUpdateCASIDs([]int64{42}), partialUpdateCASIDs(nil), nil, nil, []int{0})
+		if policy == milvuspb.WriteCondition_ERROR_IF_MISSING {
+			require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			require.Contains(t, err.Error(), "42")
+		} else {
+			require.NoError(t, err)
+			require.Empty(t, inserts)
+			require.Empty(t, task.partialState.writeRows)
+		}
+	}
+}
+
+func initPreparedPartialTestState(t *testing.T, task *UpsertTask) {
+	t.Helper()
+	if !task.req.GetPartialUpdate() {
+		return
+	}
+	task.initPartialState()
+	pk, _ := typeutil.GetPrimaryFieldSchema(task.schema.CollectionSchema)
+	field, _ := typeutil.GetPrimaryFieldData(task.req.FieldsData, pk)
+	originals, _ := parsePrimaryFieldData2IDs(field)
+	for offset := 0; offset < typeutil.GetSizeOfIDs(task.result.IDs); offset++ {
+		destination := typeutil.GetPK(task.result.IDs, int64(offset))
+		sourceRow := offset
+		for row := 0; row < typeutil.GetSizeOfIDs(originals); row++ {
+			if typeutil.GetPK(originals, int64(row)) == destination {
+				sourceRow = row
+				break
+			}
+		}
+		task.partialState.writeRows = append(task.partialState.writeRows, sourceRow)
+		task.partialState.resultOrder = append(task.partialState.resultOrder, sourceRow)
+	}
+	task.partialState.retryRows = append([]int(nil), task.partialState.rows...)
+	// Tests that mock packing must also supply its row-to-channel snapshot.
+	channels, err := task.chMgr.GetVChannels(task.collectionID)
+	require.NoError(t, err)
+	indexes, err := task.partialUpdateCASChannelIndexes(task.result.IDs, channels)
+	require.NoError(t, err)
+	for _, index := range indexes {
+		task.partialState.writeChannels = append(task.partialState.writeChannels, channels[index])
+	}
+}
+
+func TestConditionalUpsertValidationDoesNotOverrideCASDisable(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	casKey := params.StreamingCfg.PartialUpdateEnableCAS.Key
+	casOld := params.StreamingCfg.PartialUpdateEnableCAS.GetValue()
+	require.NoError(t, params.Save(casKey, "false"))
+	defer params.Save(casKey, casOld)
+	task := createTestUpdateTask()
+	task.schema, _ = newSchemaInfo(&schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}, {FieldID: 101, Name: "version", DataType: schemapb.DataType_Int64}}})
+	task.req = &milvuspb.UpsertRequest{FieldsData: []*schemapb.FieldData{{FieldName: "version"}}, WriteCondition: &milvuspb.WriteCondition{Field: "version", Op: milvuspb.WriteCondition_GT}}
+	require.NoError(t, task.validateWriteCondition())
+	require.True(t, task.req.PartialUpdate)
+	task.req.WriteCondition.Op = milvuspb.WriteCondition_OP_UNSPECIFIED
+	require.ErrorIs(t, task.validateWriteCondition(), merr.ErrParameterInvalid)
+	task.req.WriteCondition.Op = milvuspb.WriteCondition_GTE
+	task.req.FieldOps = []*schemapb.FieldPartialUpdateOp{{FieldName: "tags", Op: schemapb.FieldPartialUpdateOp_ARRAY_APPEND}}
+	require.ErrorIs(t, task.validateWriteCondition(), merr.ErrParameterInvalid)
+}
+
+func TestPartialUpsertFreezesSuccessfulChannels(t *testing.T) {
+	var pks []int64
+	var successful uint32
+	for pk := int64(1); len(pks) < 2; pk++ {
+		channels, err := typeutil.HashPK2Channels(partialUpdateCASIDs([]int64{pk}), partialUpdateCASTestVChannels)
+		require.NoError(t, err)
+		if len(pks) == 0 {
+			pks = append(pks, pk)
+			successful = channels[0]
+		} else if channels[0] != successful {
+			pks = append(pks, pk)
+		}
+	}
+	task, _, _ := partialUpdateCASTestTask(t, true, pks, pks, pks)
+	task.EnableWriteUsage()
+	task.writeBytes = 26
+	firstChannel := partialUpdateCASTestVChannels[successful]
+	var secondChannel string
+	channels, err := typeutil.HashPK2Channels(partialUpdateCASIDs(pks), partialUpdateCASTestVChannels)
+	require.NoError(t, err)
+	secondChannel = partialUpdateCASTestVChannels[channels[1]]
+	var messages []streamingmessage.MutableMessage
+	for _, channel := range []string{firstChannel, secondChannel} {
+		msg, err := streamingmessage.NewInsertMessageBuilderV1().WithVChannel(channel).WithHeader(&messagespb.InsertMessageHeader{}).WithBody(&msgpb.InsertRequest{}).BuildMutable()
+		require.NoError(t, err)
+		messages = append(messages, msg)
+	}
+	resp := streaming.AppendResponses{Responses: []streaming.AppendResponse{{AppendResult: &streamingtypes.AppendResult{TimeTick: 100}}, {Error: streamingstatus.NewPartialUpdateRetryable("conflict")}}}
+	require.NoError(t, task.recordPartialAppend(messages, resp))
+	require.Equal(t, map[int]any{0: pks[0]}, task.partialState.written)
+	require.Equal(t, []int{1}, task.partialState.retryRows)
+	require.EqualValues(t, 1, task.partialState.insertCount)
+	require.EqualValues(t, 26+8, task.WriteBytes())
+	task.partialState.rows = []int{1}
+	task.partialState.writeRows = []int{0}
+	task.partialState.writeChannels = []string{secondChannel}
+	task.result.IDs = partialUpdateCASIDs(pks[1:])
+	require.NoError(t, task.recordPartialAppend(messages[1:], streaming.AppendResponses{Responses: []streaming.AppendResponse{{AppendResult: &streamingtypes.AppendResult{TimeTick: 200}}}}))
+	task.publishPartialResult()
+	require.Equal(t, pks, task.result.IDs.GetIntId().Data)
+	require.EqualValues(t, 2, task.result.UpsertCnt)
+	require.EqualValues(t, 200, task.result.Timestamp)
+	require.EqualValues(t, 26+16, task.WriteBytes())
+}
+
+func TestConditionalUpsertAllMissingWithEmptyQueryColumns(t *testing.T) {
+	task := partialUpdateAutoIDInsertTestTask(t, false)
+	task.schema.Fields[0].AutoID = false
+	task.req.WriteCondition = &milvuspb.WriteCondition{Field: task.schema.Fields[1].GetName(), Op: milvuspb.WriteCondition_GT}
+	for _, field := range task.req.FieldsData {
+		field.FieldId = 0
+	}
+	task.partialUpdateOriginalFields = cloneFieldDataList(task.req.FieldsData)
+	wal := newPartialUpdateCASTestWAL(t, 9)
+	old := streaming.WAL()
+	streaming.SetWALForTest(wal)
+	defer streaming.SetWALForTest(old)
+	read := mockey.Mock(retrieveByPKs).To(func(_ context.Context, task *UpsertTask, _ *schemapb.IDs, _ []string) (*milvuspb.QueryResults, segcore.StorageCost, error) {
+		for _, proof := range task.partialUpdateCASGroups {
+			proof.ReadTs = 1000
+		}
+		result := &milvuspb.QueryResults{Status: merr.Success()}
+		for _, field := range task.schema.Fields {
+			emptyField, err := typeutil.GenEmptyFieldData(field)
+			require.NoError(t, err)
+			result.FieldsData = append(result.FieldsData, emptyField)
+		}
+		return result, segcore.StorageCost{}, nil
+	}).Build()
+	defer read.UnPatch()
+	require.NoError(t, task.prepareUpsert(context.Background()))
+	require.Len(t, task.insertFieldData, 2)
+	for index, field := range task.insertFieldData {
+		require.Equal(t, task.schema.Fields[index].GetFieldID(), field.GetFieldId())
+	}
+	require.EqualValues(t, 2, task.upsertMsg.InsertMsg.NumRows)
+	require.Empty(t, task.deletePKs.GetIntId().GetData())
+}
+
+func TestPartialUpsertPublicErrorsDoNotRecoverCASRetry(t *testing.T) {
+	cas := streamingstatus.NewPartialUpdateRetryable("conflict")
+	require.True(t, isPartialUpdateCASRetry(cas))
+	require.False(t, isPartialUpdateCASRetry(nil))
+	require.False(t, isPartialUpdateCASRetry(streamingstatus.MarkAppendOutcomeUnknown(cas)))
+	for _, projected := range []error{merr.WrapErrCollectionPartialUpdateConflictErr(cas, "relative conflict"), conditionalExecutionError(cas)} {
+		require.False(t, isPartialUpdateCASRetry(projected))
+		require.Equal(t, projected, unwrapStreamingMutationError(streaming.AppendResponses{Responses: []streaming.AppendResponse{{Error: projected}}}, nil))
+	}
+}
+
+func TestConditionalUpsertComparisonSnapshotCases(t *testing.T) {
+	for _, tc := range []struct {
+		name                               string
+		op                                 milvuspb.WriteCondition_Op
+		old, new                           int64
+		oldNull, newNull, written, invalid bool
+	}{
+		{name: "strict equal skip", op: milvuspb.WriteCondition_GT, old: 12, new: 12},
+		{name: "inclusive equal write", op: milvuspb.WriteCondition_GTE, old: 12, new: 12, written: true},
+		{name: "older skip", op: milvuspb.WriteCondition_GT, old: 12, new: 11},
+		{name: "newer write", op: milvuspb.WriteCondition_GT, old: 12, new: 13, written: true},
+		{name: "old null accepts negative", op: milvuspb.WriteCondition_GT, new: -1, oldNull: true, written: true},
+		{name: "new null rejected even if stale", op: milvuspb.WriteCondition_GT, old: 12, newNull: true, invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := createTestUpdateTask()
+			task.req = &milvuspb.UpsertRequest{NumRows: 1, WriteCondition: &milvuspb.WriteCondition{Field: "version", Op: tc.op}}
+			task.initPartialState()
+			makeVersion := func(value int64, valid bool) *schemapb.FieldData {
+				field := &schemapb.FieldData{FieldName: "version", Type: schemapb.DataType_Int64, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{value}}}}}}
+				typeutil.SetFieldDataValidData(field, []bool{valid})
+				return field
+			}
+			task.upsertMsg = &msgstream.UpsertMsg{InsertMsg: &msgstream.InsertMsg{InsertRequest: &msgpb.InsertRequest{FieldsData: []*schemapb.FieldData{makeVersion(tc.new, !tc.newNull)}}}}
+			task.partialUpdateCASGroups = map[string]*messagespb.PartialUpdateCAS{"a": {ReadTs: 500}, "b": {ReadTs: 600}}
+			updates, _, err := task.selectConditionalRows(partialUpdateCASIDs([]int64{42}), partialUpdateCASIDs([]int64{42}), []*schemapb.FieldData{makeVersion(tc.old, !tc.oldNull)}, []int{0}, nil)
+			if tc.invalid {
+				require.ErrorIs(t, err, merr.ErrParameterInvalid)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.written, len(updates) == 1)
+			require.EqualValues(t, 600, task.partialState.timestamp)
+		})
+	}
+}
+
+func TestPartialUpsertGatherPreservesNullableRepresentations(t *testing.T) {
+	schema, err := newSchemaInfo(&schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "version", DataType: schemapb.DataType_Int64, Nullable: true},
+		{FieldID: 102, Name: "vector", DataType: schemapb.DataType_FloatVector, Nullable: true},
+	}})
+	require.NoError(t, err)
+	scalar := &schemapb.FieldData{FieldId: 101, FieldName: "version", Type: schemapb.DataType_Int64, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{5, 9}}}}}}
+	vector := &schemapb.FieldData{FieldId: 102, FieldName: "vector", Type: schemapb.DataType_FloatVector, Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{Dim: 2, Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: []float32{1, 2, 3, 4}}}}}}
+	typeutil.SetFieldDataValidData(scalar, []bool{true, false, true})
+	typeutil.SetFieldDataValidData(vector, []bool{true, false, true})
+	fields := selectPartialFields([]*schemapb.FieldData{scalar, vector}, []int{1, 2})
+	require.Equal(t, []int64{9}, fields[0].GetScalars().GetLongData().GetData())
+	require.Equal(t, []bool{false, true}, typeutil.GetFieldDataValidData(fields[0]))
+	require.Equal(t, []float32{3, 4}, fields[1].GetVectors().GetFloatVector().GetData())
+	require.Equal(t, []bool{false, true}, typeutil.GetFieldDataValidData(fields[1]))
+	require.NoError(t, fieldvalidator.FillWithNullValue(fields[0], schema.Fields[1], 2))
+	require.Equal(t, []int64{0, 9}, fields[0].GetScalars().GetLongData().GetData())
+	require.Equal(t, []int64{5, 9}, scalar.GetScalars().GetLongData().GetData(), "gather must not expand its source")
+}
+
+func TestConditionalUpsertValidationOptions(t *testing.T) {
+	paramtable.Init()
+	for _, tc := range []struct {
+		name         string
+		field        *schemapb.FieldSchema
+		condition    *milvuspb.WriteCondition
+		requestField string
+		ops          []*schemapb.FieldPartialUpdateOp
+		valid        bool
+	}{
+		{name: "absent condition", valid: true},
+		{name: "unknown field", condition: &milvuspb.WriteCondition{Field: "unknown", Op: milvuspb.WriteCondition_GT}},
+		{name: "missing input column", condition: &milvuspb.WriteCondition{Field: "version", Op: milvuspb.WriteCondition_GT}, requestField: "other"},
+		{name: "unknown missing policy", condition: &milvuspb.WriteCondition{Field: "version", Op: milvuspb.WriteCondition_GT, OnMissing: 99}},
+		{name: "float version", field: &schemapb.FieldSchema{FieldID: 101, Name: "version", DataType: schemapb.DataType_Float}, condition: &milvuspb.WriteCondition{Field: "version", Op: milvuspb.WriteCondition_GT}},
+		{name: "primary key version", condition: &milvuspb.WriteCondition{Field: "id", Op: milvuspb.WriteCondition_GT}, requestField: "id"},
+		{name: "partition version", field: &schemapb.FieldSchema{FieldID: 101, Name: "version", DataType: schemapb.DataType_Int64, IsPartitionKey: true}, condition: &milvuspb.WriteCondition{Field: "version", Op: milvuspb.WriteCondition_GT}},
+		{name: "cluster version", field: &schemapb.FieldSchema{FieldID: 101, Name: "version", DataType: schemapb.DataType_Int64, IsClusteringKey: true}, condition: &milvuspb.WriteCondition{Field: "version", Op: milvuspb.WriteCondition_GT}},
+		{name: "replace allowed", condition: &milvuspb.WriteCondition{Field: "version", Op: milvuspb.WriteCondition_GT}, ops: []*schemapb.FieldPartialUpdateOp{{FieldName: "version", Op: schemapb.FieldPartialUpdateOp_REPLACE}}, valid: true},
+		{name: "version cannot be relative", condition: &milvuspb.WriteCondition{Field: "version", Op: milvuspb.WriteCondition_GT}, ops: []*schemapb.FieldPartialUpdateOp{{FieldName: "version", Op: schemapb.FieldPartialUpdateOp_ARRAY_APPEND}}},
+		{name: "gt permits other relative field", condition: &milvuspb.WriteCondition{Field: "version", Op: milvuspb.WriteCondition_GT}, ops: []*schemapb.FieldPartialUpdateOp{{FieldName: "tags", Op: schemapb.FieldPartialUpdateOp_ARRAY_APPEND}}, valid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			field := tc.field
+			if field == nil {
+				field = &schemapb.FieldSchema{FieldID: 101, Name: "version", DataType: schemapb.DataType_Int64}
+			}
+			task := createTestUpdateTask()
+			task.schema, _ = newSchemaInfo(&schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}, field}})
+			requestField := tc.requestField
+			if requestField == "" {
+				requestField = "version"
+			}
+			task.req = &milvuspb.UpsertRequest{WriteCondition: tc.condition, FieldOps: tc.ops, FieldsData: []*schemapb.FieldData{{FieldName: requestField}}}
+			err := task.validateWriteCondition()
+			if tc.valid {
+				require.NoError(t, err)
+				require.Equal(t, tc.condition != nil, task.req.GetPartialUpdate())
+			} else {
+				require.ErrorIs(t, err, merr.ErrParameterInvalid)
+			}
+		})
+	}
+}
+
+func TestPartialUpsertWALErrorProjection(t *testing.T) {
+	for _, conditional := range []bool{false, true} {
+		for _, tc := range []struct {
+			name      string
+			cause     error
+			code      int32
+			retriable bool
+		}{
+			{"schema", streamingstatus.NewSchemaVersionMismatch("schema changed"), 109, false},
+			{"timeout", context.DeadlineExceeded, merr.TimeoutCode, false},
+			{"rate", merr.ErrServiceRateLimit, 8, true},
+			{"unavailable", merr.ErrServiceUnavailable, 2, true},
+		} {
+			t.Run(fmt.Sprintf("conditional=%t/%s", conditional, tc.name), func(t *testing.T) {
+				task, _, _ := partialUpdateCASTestTask(t, true, []int64{10}, []int64{10}, nil)
+				task.req.FieldOps = nil
+				if conditional {
+					task.req.WriteCondition = &milvuspb.WriteCondition{Field: "version", Op: milvuspb.WriteCondition_GT}
+				}
+				wal := newPartialUpdateCASTestWAL(t, 9)
+				old := streaming.WAL()
+				streaming.SetWALForTest(wal)
+				defer streaming.SetWALForTest(old)
+				preparePartialUpdateCASTestGroups(t, task)
+				inserts, _ := buildPartialUpdateCASTestMessages(t, task.collectionID, partialUpdateCASTestVChannels, []int64{10}, nil, task.partialUpdateCASGroups)
+				pack := mockey.Mock((*UpsertTask).packUpsertMessages).Return(inserts, nil).Build()
+				defer pack.UnPatch()
+
+				invalidations := 0
+				if tc.name == "schema" {
+					invalidate := mockey.Mock((*metacache.MetaCache).RemoveCollectionsByID).To(func(_ *metacache.MetaCache, _ context.Context, collectionID int64) []string {
+						require.Equal(t, task.collectionID, collectionID)
+						invalidations++
+						return nil
+					}).Build()
+					defer invalidate.UnPatch()
+					channels := task.chMgr
+					task.chMgr = channelmgr.NewChannelsMgr(func(collectionID typeutil.UniqueID) (channelmgr.ChannelInfo, error) {
+						require.Zero(t, invalidations, "append accounting must precede cache invalidation")
+						vchannels, err := channels.GetVChannels(collectionID)
+						require.NoError(t, err)
+						pchannels := lo.Map(vchannels, func(channel string, _ int) string { return funcutil.ToPhysicalChannel(channel) })
+						return channelmgr.ChannelInfo{VChans: vchannels, PChans: pchannels}, nil
+					})
+				}
+				wal.appendHook = func(_ context.Context, messages ...streamingmessage.MutableMessage) streaming.AppendResponses {
+					require.True(t, task.partialState.appendAttempted, "mark the WAL attempt before calling AppendMessages")
+					responses := streamingtypes.NewAppendResponseN(len(messages))
+					responses.FillAllError(tc.cause)
+					return responses
+				}
+				err := task.Execute(context.Background())
+				require.Error(t, err)
+				if tc.name == "schema" {
+					require.Equal(t, 1, invalidations)
+				}
+				result := merr.Status(err)
+				if conditional {
+					require.ErrorIs(t, err, merr.ErrCollectionConditionalUpsertExecution)
+					require.EqualValues(t, 112, result.GetCode())
+					require.False(t, result.GetRetriable())
+					require.Equal(t, commonpb.ErrorCode_UnexpectedError, result.GetErrorCode())
+					require.Equal(t, merr.SystemError, merr.GetErrorType(err))
+					require.NotEqual(t, "true", result.GetExtraInfo()[merr.InputErrorFlagKey])
+				} else {
+					require.Equal(t, tc.code, result.GetCode())
+					require.Equal(t, tc.retriable, result.GetRetriable())
+					if tc.name == "schema" {
+						require.Equal(t, commonpb.ErrorCode_SchemaMismatch, result.GetErrorCode())
+					}
+					if tc.name == "rate" {
+						require.Equal(t, commonpb.ErrorCode_RateLimit, result.GetErrorCode())
+					}
+				}
+				require.False(t, isPartialUpdateCASRetry(err))
+				require.Equal(t, 1, wal.appendCalls)
+				require.Empty(t, task.partialState.written)
+			})
+		}
+	}
+}
+
+func TestConditionalUpsertMalformedVersionSnapshots(t *testing.T) {
+	version := func(kind schemapb.DataType, values []int32, valid []bool) *schemapb.FieldData {
+		f := &schemapb.FieldData{FieldName: "version", Type: kind, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_IntData{IntData: &schemapb.IntArray{Data: values}}}}}
+		typeutil.SetFieldDataValidData(f, valid)
+		return f
+	}
+	for _, tc := range []struct {
+		f   *schemapb.FieldData
+		row int
+	}{
+		{version(schemapb.DataType_Int32, []int32{1}, []bool{true}), 1},
+		{version(schemapb.DataType_Int64, nil, nil), 0},
+		{version(schemapb.DataType_Int32, nil, nil), 0},
+		{version(schemapb.DataType_Int32, []int32{1, 3}, []bool{true, false, true}), 0},
+		{version(schemapb.DataType_Int32, []int32{1, 3}, []bool{true, false, true}), 1},
+		{version(schemapb.DataType_Int32, []int32{1, 3}, []bool{true, false, true}), 2},
+		{version(schemapb.DataType_Int32, []int32{1, 0, 3, 4}, []bool{true, false, true}), 0},
+	} {
+		_, _, err := conditionInt(tc.f, tc.row)
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+	}
+	for _, kind := range []schemapb.DataType{schemapb.DataType_Int8, schemapb.DataType_Int16, schemapb.DataType_Int32} {
+		f := version(kind, []int32{-7, 0, 9}, []bool{true, false, true})
+		v, valid, err := conditionInt(f, 2)
+		require.NoError(t, err)
+		require.True(t, valid)
+		require.EqualValues(t, 9, v)
+	}
+	for _, kind := range []schemapb.DataType{
+		schemapb.DataType_None, schemapb.DataType_Float, schemapb.DataType_Double,
+		schemapb.DataType_VarChar, schemapb.DataType_Timestamptz, schemapb.DataType(9999),
+	} {
+		_, _, err := conditionInt(version(kind, []int32{1}, nil), 0)
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+		require.ErrorContains(t, err, "unsupported write_condition version field type")
+	}
+	for _, scenario := range []string{"incoming_missing", "duplicate_snapshot", "stored_missing"} {
+		t.Run(scenario, func(t *testing.T) {
+			task := createTestUpdateTask()
+			task.req = &milvuspb.UpsertRequest{NumRows: 1, WriteCondition: &milvuspb.WriteCondition{Field: "version", Op: milvuspb.WriteCondition_GT}}
+			task.initPartialState()
+			fields := []*schemapb.FieldData{version(schemapb.DataType_Int32, []int32{2}, nil)}
+			if scenario == "incoming_missing" {
+				fields = nil
+			}
+			task.upsertMsg = &msgstream.UpsertMsg{InsertMsg: &msgstream.InsertMsg{InsertRequest: &msgpb.InsertRequest{FieldsData: fields}}}
+			oldIDs := partialUpdateCASIDs([]int64{1})
+			stored := []*schemapb.FieldData{version(schemapb.DataType_Int32, []int32{1}, nil)}
+			if scenario == "duplicate_snapshot" {
+				oldIDs = partialUpdateCASIDs([]int64{1, 1})
+			}
+			if scenario == "stored_missing" {
+				stored = nil
+			}
+			_, _, err := task.selectConditionalRows(partialUpdateCASIDs([]int64{1}), oldIDs, stored, []int{0}, nil)
+			require.ErrorIs(t, err, merr.ErrServiceInternal)
+		})
+	}
+	err := conditionalExecutionError(merr.ErrServiceUnavailable)
+	require.Equal(t, err, conditionalExecutionError(err))
+	task := createTestUpdateTask()
+	task.partialUpdateAllocatedIDs = map[int]int64{2: 100}
+	require.Equal(t, task.partialUpdateAllocatedIDs, task.attemptAllocatedIDs())
+}
+
+func TestPartialUpsertAppendRejectsIncompleteEvidence(t *testing.T) {
+	for _, scenario := range []string{"count", "commit_result", "ids", "channels", "missing_channel"} {
+		t.Run(scenario, func(t *testing.T) {
+			task, _, _ := partialUpdateCASTestTask(t, true, []int64{1}, []int64{1}, []int64{1})
+			msg, err := streamingmessage.NewInsertMessageBuilderV1().WithVChannel("unrelated").WithHeader(&messagespb.InsertMessageHeader{}).WithBody(&msgpb.InsertRequest{}).BuildMutable()
+			require.NoError(t, err)
+			responses := streaming.AppendResponses{Responses: []streaming.AppendResponse{{AppendResult: &streamingtypes.AppendResult{TimeTick: 100}}}}
+			switch scenario {
+			case "count":
+				responses.Responses = nil
+			case "commit_result":
+				responses.Responses[0].AppendResult = nil
+			case "ids":
+				task.result.IDs = &schemapb.IDs{}
+			case "channels":
+				task.partialState.writeChannels = nil
+			}
+			err = task.recordPartialAppend([]streamingmessage.MutableMessage{msg}, responses)
+			require.ErrorIs(t, err, merr.ErrServiceInternal)
+			status := merr.Status(err)
+			require.EqualValues(t, 5, status.GetCode())
+			require.False(t, status.GetRetriable())
+			require.Equal(t, commonpb.ErrorCode_UnexpectedError, status.GetErrorCode())
+			require.Equal(t, merr.SystemError, merr.GetErrorType(err))
+			require.False(t, task.partialState.appendAttempted, "accounting must not own the submission phase")
+			require.Empty(t, task.partialState.written)
+		})
+	}
+}
+
+func TestPartialUpsertPublishStringIDs(t *testing.T) {
+	task := createTestUpdateTask()
+	task.result = &milvuspb.MutationResult{}
+	task.schema, _ = newSchemaInfo(&schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "id", DataType: schemapb.DataType_VarChar, IsPrimaryKey: true}}})
+	task.req = &milvuspb.UpsertRequest{NumRows: 2, WriteCondition: &milvuspb.WriteCondition{Op: milvuspb.WriteCondition_GT}}
+	task.initPartialState()
+	task.partialState.written[1] = "accepted"
+	task.publishPartialResult()
+	require.Equal(t, []string{"accepted"}, task.result.IDs.GetStrId().GetData())
+	require.Equal(t, []uint32{1}, task.result.SuccIndex)
+}
+
+func TestPartialUpsertGatherStructRetryRows(t *testing.T) {
+	schema := mustNewSchemaInfo(&schemapb.CollectionSchema{
+		Fields:            []*schemapb.FieldSchema{{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{{FieldID: 200, Name: "profile", Nullable: true, Fields: []*schemapb.FieldSchema{{FieldID: 201, Name: "profile[age]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int32, Nullable: true}}}},
+	})
+	makeField := func(name string) *schemapb.FieldData {
+		sub := &schemapb.FieldData{FieldId: 201, FieldName: name, Type: schemapb.DataType_Array, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_ArrayData{ArrayData: &schemapb.ArrayArray{ElementType: schemapb.DataType_Int32, Data: []*schemapb.ScalarField{{Data: &schemapb.ScalarField_IntData{IntData: &schemapb.IntArray{Data: []int32{42}}}}}}}}}}
+		typeutil.SetFieldDataValidData(sub, []bool{true, false})
+		f := &schemapb.FieldData{FieldId: 200, FieldName: "profile", Type: schemapb.DataType_ArrayOfStruct, Field: &schemapb.FieldData_StructArrays{StructArrays: &schemapb.StructArrayField{Fields: []*schemapb.FieldData{sub}}}}
+		typeutil.SetFieldDataValidData(f, []bool{true, false})
+		return f
+	}
+	fields := selectPartialFields([]*schemapb.FieldData{makeField("age")}, []int{1, 0})
+	require.Empty(t, typeutil.GetFieldDataValidData(fields[0]))
+	require.Equal(t, []bool{false, true}, typeutil.GetFieldDataValidData(fields[0].GetStructArrays().Fields[0]))
+	require.Len(t, fields[0].GetStructArrays().Fields[0].GetScalars().GetArrayData().Data, 1)
+	require.NoError(t, validateWholeStructFieldDataForPartialUpdate(schema.SchemaHelper, schema.StructArrayFields[0], fields[0], 2))
+}
+
+// Exercise real rebuild, merge, validation and packing after one channel commits.
+func TestPartialUpsertSubsetRetryPreservesNullablePayloads(t *testing.T) {
+	for _, conditional := range []bool{false, true} {
+		for _, kind := range []string{"nullable", "nullable_default", "default", "struct_scalar", "struct_vector"} {
+			for _, allNull := range []bool{false, true} {
+				t.Run(fmt.Sprintf("conditional=%t/%s/all_null=%t", conditional, kind, allNull), func(t *testing.T) {
+					ctx := context.Background()
+					task := partialUpdateAutoIDInsertTestTask(t, false)
+					schema := proto.Clone(task.schema.CollectionSchema).(*schemapb.CollectionSchema)
+					schema.AutoID, schema.Fields[0].AutoID = false, false
+					extra := &schemapb.FieldSchema{FieldID: 102, Name: "extra", DataType: schemapb.DataType_Int32, Nullable: kind != "default"}
+					if kind == "default" || kind == "nullable_default" {
+						extra.DefaultValue = &schemapb.ValueField{Data: &schemapb.ValueField_IntData{IntData: 42}}
+					}
+					if kind == "struct_vector" || kind == "struct_scalar" {
+						child := &schemapb.FieldSchema{FieldID: 201, Name: "profile[items]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int32, Nullable: true, TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "32"}}}
+						if kind == "struct_vector" {
+							child.DataType, child.ElementType = schemapb.DataType_ArrayOfVector, schemapb.DataType_FloatVector
+							child.TypeParams = append(child.TypeParams, &commonpb.KeyValuePair{Key: "dim", Value: "2"})
+						}
+						schema.StructArrayFields = []*schemapb.StructArrayFieldSchema{{FieldID: 200, Name: "profile", Nullable: true, Fields: []*schemapb.FieldSchema{child}}}
+					} else {
+						schema.Fields = append(schema.Fields, extra)
+					}
+					task.schema = mustNewSchemaInfo(schema)
+					makeExtra := func(valid []bool, values []int32) *schemapb.FieldData {
+						field := &schemapb.FieldData{
+							FieldId: 102, FieldName: "extra", Type: schemapb.DataType_Int32,
+							Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_IntData{IntData: &schemapb.IntArray{Data: values}}}},
+						}
+						switch kind {
+						case "struct_scalar":
+							arrays := make([]*schemapb.ScalarField, len(values))
+							for i, value := range values {
+								arrays[i] = &schemapb.ScalarField{Data: &schemapb.ScalarField_IntData{IntData: &schemapb.IntArray{Data: []int32{value}}}}
+							}
+							field.Type = schemapb.DataType_Array
+							field.Field = &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_ArrayData{ArrayData: &schemapb.ArrayArray{ElementType: schemapb.DataType_Int32, Data: arrays}}}}
+						case "struct_vector":
+							arrays := make([]*schemapb.VectorField, len(values))
+							for i, value := range values {
+								arrays[i] = &schemapb.VectorField{Dim: 2, Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: []float32{float32(value), float32(value + 1)}}}}
+							}
+							field.Type = schemapb.DataType_ArrayOfVector
+							field.Field = &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{Dim: 2, Data: &schemapb.VectorField_VectorArray{VectorArray: &schemapb.VectorArray{Dim: 2, ElementType: schemapb.DataType_FloatVector, Data: arrays}}}}
+						}
+						typeutil.SetFieldDataValidData(field, valid)
+						if kind == "struct_vector" || kind == "struct_scalar" {
+							field.FieldId, field.FieldName = 201, "items"
+							return &schemapb.FieldData{FieldId: 200, FieldName: "profile", Type: schemapb.DataType_ArrayOfStruct, Field: &schemapb.FieldData_StructArrays{StructArrays: &schemapb.StructArrayField{Fields: []*schemapb.FieldData{field}}}}
+						}
+						return field
+					}
+					// Row zero commits; rows one and two share the other channel.
+					pks := []int64{1}
+					channelFor := func(pk int64) string {
+						indexes, err := typeutil.HashPK2Channels(partialUpdateCASIDs([]int64{pk}), partialUpdateCASTestVChannels)
+						require.NoError(t, err)
+						return partialUpdateCASTestVChannels[indexes[0]]
+					}
+					committedChannel := channelFor(pks[0])
+					for pk := int64(2); len(pks) < 3; pk++ {
+						if channelFor(pk) != committedChannel {
+							pks = append(pks, pk)
+						}
+					}
+					valid, values := []bool{true, false, true}, []int32{7, 9}
+					if allNull {
+						valid, values = []bool{true, false, false}, []int32{7}
+					}
+					task.req.NumRows, task.upsertMsg.InsertMsg.NumRows = 3, 3
+					task.req.FieldsData = []*schemapb.FieldData{partialUpdateCASPKFieldData(pks), proto.Clone(task.req.FieldsData[1]).(*schemapb.FieldData), makeExtra(valid, values)}
+					task.req.FieldsData[1].GetScalars().GetIntData().Data = []int32{100, 200, 300}
+					if conditional {
+						task.req.WriteCondition = &milvuspb.WriteCondition{Field: "value", Op: milvuspb.WriteCondition_GT}
+					}
+					task.upsertMsg.InsertMsg.FieldsData = task.req.FieldsData
+					task.partialUpdateOriginalFields = cloneFieldDataList(task.req.FieldsData)
+					original := cloneFieldDataList(task.partialUpdateOriginalFields)
+					partition := mockey.Mock((*metacache.MetaCache).GetPartitionID).Return(UniqueID(100), nil).Build()
+					defer partition.UnPatch()
+					collection := mockey.Mock((*metacache.MetaCache).GetCollectionID).Return(task.collectionID, nil).Build()
+					defer collection.UnPatch()
+					nextID := int64(1000)
+					alloc := mockey.Mock((*allocator.IDAllocator).Alloc).To(func(_ *allocator.IDAllocator, count uint32) (int64, int64, error) {
+						begin := nextID
+						nextID += int64(count)
+						return begin, nextID, nil
+					}).Build()
+					defer alloc.UnPatch()
+					wal := newPartialUpdateCASTestWAL(t, 9)
+					oldWAL := streaming.WAL()
+					streaming.SetWALForTest(wal)
+					defer streaming.SetWALForTest(oldWAL)
+					reads := 0
+					read := mockey.Mock(retrieveByPKs).To(func(_ context.Context, task *UpsertTask, ids *schemapb.IDs, _ []string) (*milvuspb.QueryResults, segcore.StorageCost, error) {
+						reads++
+						if reads > 1 {
+							require.Equal(t, pks[1:], ids.GetIntId().GetData(), "committed rows must not be reread")
+						}
+						n := typeutil.GetSizeOfIDs(ids)
+						version := proto.Clone(task.req.FieldsData[1]).(*schemapb.FieldData)
+						version.GetScalars().GetIntData().Data = make([]int32, n)
+						present := make([]bool, n)
+						for i := range present {
+							present[i] = true
+						}
+						for _, proof := range task.partialUpdateCASGroups {
+							proof.ReadTs = uint64(1000 + reads)
+						}
+						return &milvuspb.QueryResults{Status: merr.Success(), FieldsData: []*schemapb.FieldData{partialUpdateCASPKFieldData(ids.GetIntId().GetData()), version, makeExtra(present, make([]int32, n))}}, segcore.StorageCost{}, nil
+					}).Build()
+					defer read.UnPatch()
+					insertAttempts, deleteAttempts, commits := map[int64]int{}, map[int64]int{}, map[int64]int{}
+					wal.appendHook = func(_ context.Context, msgs ...streamingmessage.MutableMessage) streaming.AppendResponses {
+						require.EqualValues(t, 3, task.req.NumRows, "retry must not change the shared request row count")
+						require.Len(t, task.partialState.writeChannels, typeutil.GetSizeOfIDs(task.result.GetIDs()))
+						responses := streamingtypes.NewAppendResponseN(len(msgs))
+						for i, msg := range msgs {
+							if wal.appendCalls > 1 {
+								require.NotEqual(t, committedChannel, msg.VChannel(), "successful channel must never be replayed")
+							}
+							rejected := wal.appendCalls == 1 && msg.VChannel() != committedChannel
+							if msg.MessageType() == streamingmessage.MessageTypeUpsert {
+								body := streamingmessage.MustAsMutableUpsertMessageV2(msg).MustBody()
+								ids := partialUpdateCASPKFieldData(body.Rows.PrimaryKeys.GetIntId().GetData())
+								var extraField *schemapb.FieldData
+								for _, f := range body.Rows.Columns {
+									if f.FieldId == 100 {
+										ids = f
+									}
+									if f.FieldId == 102 || f.FieldId == 201 {
+										extraField = f
+									}
+								}
+								require.NotNil(t, ids)
+								require.NotNil(t, extraField)
+								for _, effect := range body.DeleteEffects {
+									for _, pk := range effect.GetPrimaryKeys().GetIntId().GetData() {
+										deleteAttempts[pk]++
+									}
+								}
+								bitmap := typeutil.GetFieldDataValidData(extraField)
+								physical := 0
+								for row, pk := range ids.GetScalars().GetLongData().GetData() {
+									offset := slices.Index(task.result.GetIDs().GetIntId().GetData(), pk)
+									require.NotEqual(t, -1, offset)
+									require.Equal(t, msg.VChannel(), task.partialState.writeChannels[offset])
+									insertAttempts[pk]++
+									if !rejected {
+										commits[pk]++
+									}
+									originalRow := 0
+									for pks[originalRow] != pk {
+										originalRow++
+									}
+									present := valid[originalRow] || extra.GetDefaultValue() != nil
+									if len(bitmap) > 0 {
+										require.Equal(t, present, bitmap[row])
+									} else {
+										require.True(t, present)
+									}
+									if !present {
+										continue
+									}
+									value := int32(9)
+									if originalRow == 0 {
+										value = 7
+									} else if !valid[originalRow] {
+										value = 42
+									}
+									payloadRow := physical
+									payloadRows := len(extraField.GetScalars().GetIntData().GetData())
+									if kind == "struct_vector" {
+										payloadRows = len(extraField.GetVectors().GetVectorArray().GetData())
+									}
+									if kind == "struct_scalar" {
+										payloadRows = len(extraField.GetScalars().GetArrayData().GetData())
+									}
+									if payloadRows == len(bitmap) {
+										payloadRow = row
+									}
+									switch kind {
+									case "struct_vector":
+										require.Equal(t, []float32{float32(value), float32(value + 1)}, extraField.GetVectors().GetVectorArray().Data[payloadRow].GetFloatVector().GetData())
+									case "struct_scalar":
+										require.Equal(t, []int32{value}, extraField.GetScalars().GetArrayData().Data[payloadRow].GetIntData().GetData())
+									default:
+										require.Equal(t, value, extraField.GetScalars().GetIntData().Data[payloadRow])
+									}
+									physical++
+								}
+							} else if msg.MessageType() == streamingmessage.MessageTypeDelete {
+								body := streamingmessage.MustAsMutableDeleteMessageV1(msg).MustBody()
+								for _, pk := range body.GetPrimaryKeys().GetIntId().GetData() {
+									deleteAttempts[pk]++
+								}
+							}
+							if rejected {
+								responses.FillResponseAtIdx(streaming.AppendResponse{Error: streamingstatus.NewPartialUpdateRetryable("injected CAS conflict")}, i)
+							} else {
+								responses.FillResponseAtIdx(streaming.AppendResponse{AppendResult: &streamingtypes.AppendResult{TimeTick: uint64(2000 + wal.appendCalls)}}, i)
+							}
+						}
+						return responses
+					}
+					require.NoError(t, task.prepareUpsert(ctx))
+					require.NoError(t, task.insertPreExecute(ctx))
+					require.NoError(t, task.deletePreExecute(ctx))
+					requestSize := proto.Size(task.req)
+					mutationSize := task.upsertMsg.InsertMsg.Size() + task.upsertMsg.DeleteMsg.Size()
+					readerCtx, stopReader := context.WithCancel(ctx)
+					defer stopReader()
+					rowsUnchanged := make(chan bool, 1)
+					go func() {
+						unchanged := true
+						for {
+							select {
+							case <-readerCtx.Done():
+								rowsUnchanged <- unchanged
+								return
+							default:
+								unchanged = unchanged && task.req.GetNumRows() == 3
+							}
+						}
+					}()
+					require.NoError(t, task.Execute(ctx))
+					stopReader()
+					require.True(t, <-rowsUnchanged)
+					require.NoError(t, task.PostExecute(ctx))
+					gotRequestSize, gotMutationSize := task.AccountingSizes()
+					require.Equal(t, requestSize, gotRequestSize)
+					require.Equal(t, mutationSize, gotMutationSize)
+					require.Less(t, proto.Size(task.req), gotRequestSize, "the final subset must not determine request accounting")
+					require.Less(t, task.upsertMsg.InsertMsg.Size()+task.upsertMsg.DeleteMsg.Size(), gotMutationSize, "earlier successful rows must remain accounted for")
+					require.Equal(t, 2, wal.appendCalls)
+					require.Equal(t, 2, reads)
+					require.Equal(t, map[int64]int{pks[0]: 1, pks[1]: 2, pks[2]: 2}, insertAttempts)
+					require.Equal(t, insertAttempts, deleteAttempts)
+					require.Equal(t, map[int64]int{pks[0]: 1, pks[1]: 1, pks[2]: 1}, commits)
+					require.Equal(t, pks, task.result.IDs.GetIntId().GetData())
+					require.Equal(t, []uint32{0, 1, 2}, task.result.SuccIndex)
+					require.EqualValues(t, 3, task.result.UpsertCnt)
+					for i := range original {
+						require.True(t, proto.Equal(original[i], task.partialUpdateOriginalFields[i]), "original payload must stay immutable")
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestConditionalUpsertWaitToFinishProjection(t *testing.T) {
+	for _, conditional := range []bool{false, true} {
+		for _, submitted := range []bool{false, true} {
+			for _, deadline := range []bool{false, true} {
+				t.Run(fmt.Sprintf("conditional=%t/submitted=%t/deadline=%t", conditional, submitted, deadline), func(t *testing.T) {
+					task := createTestUpdateTask()
+					base := context.Background()
+					state := task.conditionalWriteState()
+					if submitted {
+						require.True(t, state.TryAppend())
+					}
+					ctx, cancel := context.WithCancel(base)
+					cause := context.Canceled
+					if deadline {
+						cancel()
+						ctx, cancel = context.WithDeadline(base, time.Now().Add(-time.Second))
+						cause = context.DeadlineExceeded
+					}
+					cancel()
+					task.ctx, task.Condition = ctx, NewTaskCondition(ctx)
+					require.Nil(t, requestutil.ConditionalWriteStateFromContext(ctx))
+					if conditional {
+						task.req.WriteCondition = &milvuspb.WriteCondition{Field: "version", Op: milvuspb.WriteCondition_GT}
+					}
+					err := task.WaitToFinish()
+					require.ErrorIs(t, err, cause)
+					want := merr.Code(cause)
+					if conditional && submitted {
+						want = 112
+					}
+					require.Equal(t, want, merr.Code(err))
+					if conditional && !submitted {
+						require.False(t, state.TryAppend())
+					}
+				})
+			}
+		}
+	}
+	for _, result := range []error{nil, merr.ErrParameterInvalid, merr.ErrServiceInternal} {
+		for range 64 {
+			ctx, cancel := context.WithCancel(context.Background())
+			task := createTestUpdateTask()
+			task.ctx, task.Condition = ctx, NewTaskCondition(ctx)
+			task.req.WriteCondition = &milvuspb.WriteCondition{Op: milvuspb.WriteCondition_GT}
+			require.True(t, task.conditionalWriteState().TryAppend())
+			task.Notify(result)
+			cancel()
+
+			require.Equal(t, result, task.WaitToFinish())
+		}
+	}
+}
+
+func TestConditionalUpsertCanceledWaitPreventsLateAppend(t *testing.T) {
+	for _, waitFirst := range []bool{false, true} {
+		t.Run(fmt.Sprintf("wait_first=%t", waitFirst), func(t *testing.T) {
+			task, _, _ := partialUpdateCASTestTask(t, true, []int64{10}, []int64{10}, nil)
+			ctx, cancel := context.WithCancel(context.Background())
+			task.ctx, task.Condition = ctx, NewTaskCondition(ctx)
+			task.req.WriteCondition = &milvuspb.WriteCondition{Field: "version", Op: milvuspb.WriteCondition_GT}
+			task.req.FieldOps = nil
+			cancel()
+			if waitFirst {
+				require.ErrorIs(t, task.WaitToFinish(), context.Canceled)
+			}
+			wal := newPartialUpdateCASTestWAL(t, 9)
+			old := streaming.WAL()
+			streaming.SetWALForTest(wal)
+			defer streaming.SetWALForTest(old)
+			preparePartialUpdateCASTestGroups(t, task)
+			inserts, _ := buildPartialUpdateCASTestMessages(t, task.collectionID, partialUpdateCASTestVChannels, []int64{10}, nil, task.partialUpdateCASGroups)
+			pack := mockey.Mock((*UpsertTask).packUpsertMessages).Return(inserts, nil).Build()
+			defer pack.UnPatch()
+
+			executeCtx := ctx
+			if waitFirst {
+				executeCtx = context.Background()
+			}
+			err := task.Execute(executeCtx)
+			require.Equal(t, merr.CanceledCode, merr.Code(err))
+			require.Zero(t, wal.appendCalls)
+			require.False(t, task.partialState.appendAttempted)
+		})
+	}
+}
+
+func TestPartialUpsertPackingRejectsMisalignedRouting(t *testing.T) {
+	for _, scenario := range []string{"rows", "ids", "channel_index"} {
+		t.Run(scenario, func(t *testing.T) {
+			task := partialUpdateCASRealPackTestTask(t, []int64{10}, []int64{10}, nil)
+			task.upsertMsg.InsertMsg.HashValues = []uint32{0}
+			switch scenario {
+			case "rows":
+				task.upsertMsg.InsertMsg.HashValues = nil
+			case "ids":
+				task.result.IDs = &schemapb.IDs{}
+			case "channel_index":
+				task.upsertMsg.InsertMsg.HashValues[0] = 1
+			}
+			repack := mockey.Mock(repackUpsertMessages).Return(nil, nil).Build()
+			defer repack.UnPatch()
+			wal := newPartialUpdateCASTestWAL(t, 9)
+			old := streaming.WAL()
+			streaming.SetWALForTest(wal)
+			defer streaming.SetWALForTest(old)
+
+			err := task.Execute(context.Background())
+			require.ErrorIs(t, err, merr.ErrServiceInternal)
+			require.False(t, merr.Status(err).GetRetriable())
+			require.False(t, task.partialState.appendAttempted)
+			require.Zero(t, wal.appendCalls, "malformed routing must fail before WAL submission")
+		})
+	}
+}
+
+func TestPartialUpsertAppendResultUsesPackedChannels(t *testing.T) {
+	for _, conditional := range []bool{false, true} {
+		for _, tc := range []struct {
+			name  string
+			cause error
+		}{
+			{"unavailable", merr.ErrServiceUnavailable},
+			{"schema", merr.ErrCollectionSchemaMismatch},
+			{"rate", merr.ErrServiceRateLimit},
+			{"cas", streamingstatus.NewPartialUpdateRetryable("CAS diagnostic cause")},
+			{"redirect", merr.Wrap(merr.ErrServiceUnavailable, "STREAMING_CODE_REPLICATE_VIOLATION")},
+		} {
+			t.Run(fmt.Sprintf("conditional=%t/%s", conditional, tc.name), func(t *testing.T) {
+				task := partialUpdateCASRealPackTestTask(t, []int64{10, 20, 30}, []int64{20, 10, 30}, []int64{20})
+				setPartialUpdateCASTestChannels(task, partialUpdateCASTestVChannels)
+				task.partialState.writeChannels = nil
+				task.req.FieldOps = nil
+				if conditional {
+					task.req.WriteCondition = &milvuspb.WriteCondition{Field: "version", Op: milvuspb.WriteCondition_GT}
+				}
+				wal := newPartialUpdateCASTestWAL(t, 9)
+				old := streaming.WAL()
+				streaming.SetWALForTest(wal)
+				defer streaming.SetWALForTest(old)
+				preparePartialUpdateCASTestGroups(t, task)
+				partition := mockey.Mock((*metacache.MetaCache).GetPartitionID).Return(UniqueID(100), nil).Build()
+				defer partition.UnPatch()
+				alloc := mockey.Mock((*allocator.IDAllocator).Alloc).Return(UniqueID(1000), UniqueID(1001), nil).Build()
+				defer alloc.UnPatch()
+				original := task.chMgr
+				postAppendLookups := 0
+				task.chMgr = channelmgr.NewChannelsMgr(func(collectionID typeutil.UniqueID) (channelmgr.ChannelInfo, error) {
+					if wal.appendCalls > 0 {
+						postAppendLookups++
+						return channelmgr.ChannelInfo{}, tc.cause
+					}
+					vchans, err := original.GetVChannels(collectionID)
+					if err != nil {
+						return channelmgr.ChannelInfo{}, err
+					}
+					pchans := lo.Map(vchans, func(channel string, _ int) string { return funcutil.ToPhysicalChannel(channel) })
+					return channelmgr.ChannelInfo{VChans: vchans, PChans: pchans}, nil
+				})
+				wal.appendHook = func(_ context.Context, msgs ...streamingmessage.MutableMessage) streaming.AppendResponses {
+					require.True(t, task.partialState.appendAttempted)
+					ids := task.result.GetIDs().GetIntId().GetData()
+					for _, msg := range msgs {
+						if msg.MessageType() != streamingmessage.MessageTypeUpsert {
+							continue
+						}
+						body := streamingmessage.MustAsMutableUpsertMessageV2(msg).MustBody()
+						for _, pk := range body.Rows.PrimaryKeys.GetIntId().GetData() {
+							offset := slices.Index(ids, pk)
+							require.NotEqual(t, -1, offset)
+							require.Equal(t, msg.VChannel(), task.partialState.writeChannels[offset])
+						}
+					}
+					responses := make([]streaming.AppendResponse, len(msgs))
+					for i := range responses {
+						responses[i].AppendResult = &streamingtypes.AppendResult{TimeTick: 2000}
+					}
+					return streaming.AppendResponses{Responses: responses}
+				}
+				err := task.Execute(context.Background())
+				require.NoError(t, err)
+				require.Zero(t, postAppendLookups, "committed results must not depend on collection metadata")
+				require.Equal(t, 1, wal.appendCalls)
+				require.Equal(t, map[int]any{0: int64(10), 1: int64(20), 2: int64(30)}, task.partialState.written)
+				require.NoError(t, task.PostExecute(context.Background()))
+				expectedIDs := []int64{20, 10, 30}
+				if conditional {
+					expectedIDs = []int64{10, 20, 30}
+				}
+				require.Equal(t, expectedIDs, task.result.GetIDs().GetIntId().GetData())
+				require.EqualValues(t, 3, task.result.GetUpsertCnt())
+				require.EqualValues(t, 1, task.result.GetDeleteCnt())
+				require.EqualValues(t, 2000, task.result.GetTimestamp())
+			})
+		}
+	}
+}
+
+func TestPartialUpsertExecutionErrorUsesAppendBoundary(t *testing.T) {
+	for _, conditional := range []bool{false, true} {
+		for _, afterAppend := range []bool{false, true} {
+			for _, cause := range []error{merr.ErrCollectionSchemaMismatch, merr.ErrServiceRateLimit} {
+				t.Run(fmt.Sprintf("conditional=%t/after_append=%t/cause=%d", conditional, afterAppend, merr.Code(cause)), func(t *testing.T) {
+					task, _, _ := partialUpdateCASTestTask(t, true, []int64{10}, []int64{10}, nil)
+					task.req.FieldOps = nil
+					if conditional {
+						task.req.WriteCondition = &milvuspb.WriteCondition{Field: "version", Op: milvuspb.WriteCondition_GT}
+					}
+					wal := newPartialUpdateCASTestWAL(t, 9)
+					old := streaming.WAL()
+					streaming.SetWALForTest(wal)
+					defer streaming.SetWALForTest(old)
+					preparePartialUpdateCASTestGroups(t, task)
+					inserts, _ := buildPartialUpdateCASTestMessages(t, task.collectionID, partialUpdateCASTestVChannels, []int64{10}, nil, task.partialUpdateCASGroups)
+					var packErr error
+					if !afterAppend {
+						packErr = cause
+					}
+					pack := mockey.Mock((*UpsertTask).packUpsertMessages).Return(inserts, packErr).Build()
+					defer pack.UnPatch()
+
+					read := mockey.Mock(retrieveByPKs).Return((*milvuspb.QueryResults)(nil), segcore.StorageCost{}, cause).Build()
+					defer read.UnPatch()
+					wal.appendHook = func(_ context.Context, msgs ...streamingmessage.MutableMessage) streaming.AppendResponses {
+						responses := streamingtypes.NewAppendResponseN(len(msgs))
+						responses.FillAllError(streamingstatus.NewPartialUpdateRetryable("injected rejection"))
+						return responses
+					}
+					err := task.Execute(context.Background())
+					require.ErrorIs(t, err, cause)
+					expectedCode := merr.Code(cause)
+					if conditional && afterAppend {
+						expectedCode = 112
+					}
+					require.Equal(t, expectedCode, merr.Code(err))
+					require.Equal(t, afterAppend, task.partialState.appendAttempted)
+					if afterAppend {
+						require.Equal(t, 1, wal.appendCalls)
+					} else {
+						require.Zero(t, wal.appendCalls)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestPartialUpsertCASRetryWaitInterrupted(t *testing.T) {
+	for _, conditional := range []bool{false, true} {
+		for _, timeout := range []bool{false, true} {
+			t.Run(fmt.Sprintf("conditional=%t/timeout=%t", conditional, timeout), func(t *testing.T) {
+				pks := []int64{1, 2}
+				channelsFor := func() []uint32 {
+					channels, err := typeutil.HashPK2Channels(partialUpdateCASIDs(pks), partialUpdateCASTestVChannels)
+					require.NoError(t, err)
+					return channels
+				}
+				for channelsFor()[0] == channelsFor()[1] {
+					pks[1]++
+				}
+				committedChannel := partialUpdateCASTestVChannels[channelsFor()[0]]
+				task, _, _ := partialUpdateCASTestTask(t, true, pks, pks, nil)
+				task.req.FieldOps = nil
+				if conditional {
+					task.req.WriteCondition = &milvuspb.WriteCondition{Field: "version", Op: milvuspb.WriteCondition_GT}
+				}
+				wal := newPartialUpdateCASTestWAL(t, 9)
+				old := streaming.WAL()
+				streaming.SetWALForTest(wal)
+				defer streaming.SetWALForTest(old)
+				preparePartialUpdateCASTestGroups(t, task)
+				inserts, _ := buildPartialUpdateCASTestMessages(t, task.collectionID, partialUpdateCASTestVChannels, pks, nil, task.partialUpdateCASGroups)
+				pack := mockey.Mock((*UpsertTask).packUpsertMessages).Return(inserts, nil).Build()
+				defer pack.UnPatch()
+
+				read := mockey.Mock(retrieveByPKs).Return((*milvuspb.QueryResults)(nil), segcore.StorageCost{}, merr.ErrServiceUnavailable).Build()
+				defer read.UnPatch()
+				wal.appendHook = func(_ context.Context, msgs ...streamingmessage.MutableMessage) streaming.AppendResponses {
+					responses := streamingtypes.NewAppendResponseN(len(msgs))
+					for i, msg := range msgs {
+						if msg.VChannel() == committedChannel {
+							responses.Responses[i].AppendResult = &streamingtypes.AppendResult{TimeTick: 2000}
+						} else {
+							responses.Responses[i].Error = streamingstatus.NewPartialUpdateRetryable("injected conflict")
+						}
+					}
+					return responses
+				}
+
+				// Keep the backoff timer pending so cancellation is the only ready
+				// branch, even when the test process is descheduled for a while.
+				timer := time.NewTimer(time.Hour)
+				defer timer.Stop()
+				waiting := make(chan struct{})
+				backoff := mockey.Mock(time.NewTimer).To(func(delay time.Duration) *time.Timer {
+					require.Equal(t, partialUpdateCASRetryBackoff, delay)
+					close(waiting)
+					return timer
+				}).Build()
+				defer backoff.UnPatch()
+				ctx, cancel := context.WithCancel(context.Background())
+				cause := context.Canceled
+				if timeout {
+					cancel()
+					ctx, cancel = context.WithTimeout(context.Background(), time.Second)
+					cause = context.DeadlineExceeded
+				} else {
+					go func() {
+						select {
+						case <-waiting:
+							cancel()
+						case <-ctx.Done():
+						}
+					}()
+				}
+				defer cancel()
+				err := task.Execute(ctx)
+				require.ErrorIs(t, err, cause)
+				require.Contains(t, err.Error(), "while waiting to retry CAS conflict")
+				expectedCode := merr.Code(cause)
+				if conditional {
+					expectedCode = 112
+				}
+				status := merr.Status(err)
+				require.Equal(t, expectedCode, status.GetCode())
+				expectedStatus := merr.Status(cause)
+				if conditional {
+					expectedStatus = merr.Status(merr.ErrCollectionConditionalUpsertExecution)
+				}
+				require.Equal(t, expectedStatus.GetErrorCode(), status.GetErrorCode())
+				require.False(t, status.GetRetriable())
+				require.False(t, isPartialUpdateCASRetry(err))
+				require.Equal(t, 1, backoff.Times())
+				require.Equal(t, 1, wal.appendCalls)
+				require.Equal(t, 1, pack.Times())
+
+				require.Zero(t, read.Times(), "cancellation must stop request rebuilding")
+				require.Equal(t, map[int]any{0: pks[0]}, task.partialState.written)
+				require.Equal(t, []int{1}, task.partialState.retryRows)
+				require.EqualValues(t, len(pks), task.req.GetNumRows())
+			})
+		}
+	}
+}
+
+// Read counts in condition_not_met, missing_skipped, written order. Each test
+// owns distinct collection labels so failures and retries cannot pollute peers.
+func conditionalUpsertMetricReader(t *testing.T, task *UpsertTask) func() [3]float64 {
+	t.Helper()
+	task.req.CollectionName = strings.ReplaceAll(t.Name(), "/", "_")
+	labels := []string{paramtable.GetStringNodeID(), task.req.GetDbName(), task.req.GetCollectionName()}
+	outcomes := []string{"condition_not_met", "missing_skipped", "written"}
+	t.Cleanup(func() {
+		for _, outcome := range outcomes {
+			metrics.ProxyUpsertWriteConditionRows.DeleteLabelValues(labels[0], labels[1], labels[2], outcome)
+		}
+	})
+	return func() [3]float64 {
+		var counts [3]float64
+		for i, outcome := range outcomes {
+			counts[i] = promtest.ToFloat64(metrics.ProxyUpsertWriteConditionRows.WithLabelValues(labels[0], labels[1], labels[2], outcome))
+		}
+		return counts
+	}
+}
+
+func TestConditionalUpsertMetricsSelectionErrorIsAtomic(t *testing.T) {
+	task := partialUpdateAutoIDInsertTestTask(t, false)
+	task.req.WriteCondition = &milvuspb.WriteCondition{Field: "value", Op: milvuspb.WriteCondition_GT}
+	task.initPartialState()
+	counts := conditionalUpsertMetricReader(t, task)
+	task.upsertMsg.InsertMsg.FieldsData[1].GetScalars().GetIntData().Data = []int32{1, 2}
+	// The first row would skip, but the second row's stored version is absent.
+	stored := proto.Clone(task.req.FieldsData[1]).(*schemapb.FieldData)
+	stored.GetScalars().GetIntData().Data = []int32{10}
+	_, _, err := task.selectConditionalRows(partialUpdateCASIDs([]int64{1, 2}), partialUpdateCASIDs([]int64{1, 2}), []*schemapb.FieldData{stored}, []int{0, 1}, nil)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+	require.Equal(t, [3]float64{}, counts(), "an incomplete selection must not publish provisional skips")
+}
+
+func TestConditionalUpsertMetricsAllSkippedAndSeparateRPCs(t *testing.T) {
+	wal := newPartialUpdateCASTestWAL(t, 9)
+	old := streaming.WAL()
+	streaming.SetWALForTest(wal)
+	defer streaming.SetWALForTest(old)
+	for rpc := 1; rpc <= 2; rpc++ {
+		task := partialUpdateAutoIDInsertTestTask(t, false)
+		task.req.NumRows, task.upsertMsg.InsertMsg.NumRows = 4, 4
+		task.req.WriteCondition = &milvuspb.WriteCondition{Field: "value", Op: milvuspb.WriteCondition_GT, OnMissing: milvuspb.WriteCondition_SKIP_IF_MISSING}
+		task.req.FieldsData[0] = partialUpdateCASPKFieldData([]int64{1, 2, 3, 4})
+		task.req.FieldsData[1].GetScalars().GetIntData().Data = []int32{1, 1, 1, 1}
+		task.upsertMsg.InsertMsg.FieldsData = task.req.FieldsData
+		task.partialUpdateOriginalFields = cloneFieldDataList(task.req.FieldsData)
+		task.initPartialState()
+		counts := conditionalUpsertMetricReader(t, task)
+		stored := proto.Clone(task.req.FieldsData[1]).(*schemapb.FieldData)
+		stored.GetScalars().GetIntData().Data = []int32{10, 10}
+		updates, inserts, err := task.selectConditionalRows(partialUpdateCASIDs([]int64{1, 2, 3, 4}), partialUpdateCASIDs([]int64{1, 2}), []*schemapb.FieldData{stored}, []int{0, 1}, []int{2, 3})
+		require.NoError(t, err)
+		require.Empty(t, updates)
+		require.Empty(t, inserts)
+		require.Equal(t, [3]float64{float64(2 * rpc), float64(2 * rpc), 0}, counts(), "separate RPCs count their own decisions")
+		require.NoError(t, task.Execute(context.Background()))
+		require.NoError(t, task.PostExecute(context.Background()))
+		require.Zero(t, task.result.UpsertCnt)
+		require.False(t, task.partialState.appendAttempted)
+		require.Zero(t, wal.appendCalls)
+	}
+}
+
+func TestConditionalUpsertMetricsSurviveLaterPreparationFailure(t *testing.T) {
+	task := partialUpdateAutoIDInsertTestTask(t, false)
+	schema := proto.Clone(task.schema.CollectionSchema).(*schemapb.CollectionSchema)
+	schema.AutoID, schema.Fields[0].AutoID = false, false
+	task.schema = mustNewSchemaInfo(schema)
+	task.req.NumRows, task.upsertMsg.InsertMsg.NumRows = 3, 3
+	task.req.WriteCondition = &milvuspb.WriteCondition{Field: "value", Op: milvuspb.WriteCondition_GT, OnMissing: milvuspb.WriteCondition_SKIP_IF_MISSING}
+	task.req.FieldsData[0] = partialUpdateCASPKFieldData([]int64{1, 2, 3})
+	task.req.FieldsData[1].GetScalars().GetIntData().Data = []int32{100, 200, 300}
+	task.upsertMsg.InsertMsg.FieldsData = task.req.FieldsData
+	task.partialUpdateOriginalFields = cloneFieldDataList(task.req.FieldsData)
+	counts := conditionalUpsertMetricReader(t, task)
+	wal := newPartialUpdateCASTestWAL(t, 9)
+	old := streaming.WAL()
+	streaming.SetWALForTest(wal)
+	defer streaming.SetWALForTest(old)
+	read := mockey.Mock(retrieveByPKs).To(func(_ context.Context, task *UpsertTask, _ *schemapb.IDs, _ []string) (*milvuspb.QueryResults, segcore.StorageCost, error) {
+		for _, proof := range task.partialUpdateCASGroups {
+			proof.ReadTs = 1000
+		}
+		stored := proto.Clone(task.req.FieldsData[1]).(*schemapb.FieldData)
+		stored.GetScalars().GetIntData().Data = []int32{1000, 0}
+		return &milvuspb.QueryResults{Status: merr.Success(), FieldsData: []*schemapb.FieldData{partialUpdateCASPKFieldData([]int64{1, 2}), stored}}, segcore.StorageCost{}, nil
+	}).Build()
+	defer read.UnPatch()
+	alloc := mockey.Mock((*allocator.IDAllocator).Alloc).Return(int64(0), int64(0), merr.ErrServiceUnavailable).Build()
+	defer alloc.UnPatch()
+	require.NoError(t, task.prepareUpsert(context.Background()))
+	require.Equal(t, [3]float64{1, 1, 0}, counts())
+	require.ErrorIs(t, task.insertPreExecute(context.Background()), merr.ErrServiceUnavailable)
+	require.Equal(t, [3]float64{1, 1, 0}, counts(), "later preparation failure does not revoke completed row decisions")
+	require.Zero(t, wal.appendCalls)
+	require.False(t, task.partialState.appendAttempted)
+}
+
+func TestConditionalUpsertMetricsMixedCommitAndRetry(t *testing.T) {
+	for _, scenario := range []string{"cas_then_skip", "unknown_commit"} {
+		t.Run(scenario, func(t *testing.T) {
+			task := partialUpdateAutoIDInsertTestTask(t, false)
+			schema := proto.Clone(task.schema.CollectionSchema).(*schemapb.CollectionSchema)
+			schema.AutoID, schema.Fields[0].AutoID = false, false
+			task.schema = mustNewSchemaInfo(schema)
+			channelFor := func(pk int64) string {
+				indexes, err := typeutil.HashPK2Channels(partialUpdateCASIDs([]int64{pk}), partialUpdateCASTestVChannels)
+				require.NoError(t, err)
+				return partialUpdateCASTestVChannels[indexes[0]]
+			}
+			committedPK, retryPK := int64(1), int64(2)
+			for channelFor(retryPK) == channelFor(committedPK) {
+				retryPK++
+			}
+			skippedPK := retryPK + 1
+			pks := []int64{skippedPK, committedPK, retryPK}
+			committedChannel := channelFor(committedPK)
+			task.req.NumRows, task.upsertMsg.InsertMsg.NumRows = 3, 3
+			task.req.WriteCondition = &milvuspb.WriteCondition{Field: "value", Op: milvuspb.WriteCondition_GT}
+			task.req.FieldsData[0] = partialUpdateCASPKFieldData(pks)
+			task.req.FieldsData[1].GetScalars().GetIntData().Data = []int32{100, 200, 300}
+			task.upsertMsg.InsertMsg.FieldsData = task.req.FieldsData
+			task.partialUpdateOriginalFields = cloneFieldDataList(task.req.FieldsData)
+			counts := conditionalUpsertMetricReader(t, task)
+			partition := mockey.Mock((*metacache.MetaCache).GetPartitionID).Return(UniqueID(100), nil).Build()
+			defer partition.UnPatch()
+			collection := mockey.Mock((*metacache.MetaCache).GetCollectionID).Return(task.collectionID, nil).Build()
+			defer collection.UnPatch()
+			nextID := int64(1000)
+			alloc := mockey.Mock((*allocator.IDAllocator).Alloc).To(func(_ *allocator.IDAllocator, count uint32) (int64, int64, error) {
+				begin := nextID
+				nextID += int64(count)
+				return begin, nextID, nil
+			}).Build()
+			defer alloc.UnPatch()
+			wal := newPartialUpdateCASTestWAL(t, 9)
+			old := streaming.WAL()
+			streaming.SetWALForTest(wal)
+			defer streaming.SetWALForTest(old)
+			reads := 0
+			read := mockey.Mock(retrieveByPKs).To(func(_ context.Context, task *UpsertTask, ids *schemapb.IDs, _ []string) (*milvuspb.QueryResults, segcore.StorageCost, error) {
+				reads++
+				if reads > 1 {
+					require.Equal(t, []int64{retryPK}, ids.GetIntId().GetData(), "terminal rows must not be reread")
+				}
+				values := make([]int32, typeutil.GetSizeOfIDs(ids))
+				for row, pk := range ids.GetIntId().GetData() {
+					if pk == skippedPK || reads == 3 {
+						values[row] = 1000
+					}
+				}
+				stored := proto.Clone(task.req.FieldsData[1]).(*schemapb.FieldData)
+				stored.GetScalars().GetIntData().Data = values
+				for _, proof := range task.partialUpdateCASGroups {
+					proof.ReadTs = uint64(1000 + reads)
+				}
+				return &milvuspb.QueryResults{Status: merr.Success(), FieldsData: []*schemapb.FieldData{partialUpdateCASPKFieldData(ids.GetIntId().GetData()), stored}}, segcore.StorageCost{}, nil
+			}).Build()
+			defer read.UnPatch()
+			attempts := map[int64]int{}
+			wal.appendHook = func(_ context.Context, msgs ...streamingmessage.MutableMessage) streaming.AppendResponses {
+				expectedWritten := float64(0)
+				if wal.appendCalls > 1 {
+					expectedWritten = 1
+				}
+				require.Equal(t, [3]float64{1, 0, expectedWritten}, counts(), "pending CAS attempts are not confirmed writes")
+				responses := make([]streaming.AppendResponse, len(msgs))
+				for i, msg := range msgs {
+					if wal.appendCalls > 1 {
+						require.NotEqual(t, committedChannel, msg.VChannel(), "successful channel must not be replayed")
+					}
+					if msg.MessageType() == streamingmessage.MessageTypeUpsert {
+						for _, pk := range streamingmessage.MustAsMutableUpsertMessageV2(msg).MustBody().Rows.PrimaryKeys.GetIntId().GetData() {
+							require.NotEqual(t, skippedPK, pk)
+							attempts[pk]++
+						}
+					}
+					if msg.VChannel() == committedChannel {
+						responses[i].AppendResult = &streamingtypes.AppendResult{TimeTick: 2000}
+					} else if scenario == "cas_then_skip" {
+						responses[i].Error = streamingstatus.NewPartialUpdateRetryable("injected conflict")
+					} else {
+						responses[i].Error = context.DeadlineExceeded
+					}
+				}
+				return streaming.AppendResponses{Responses: responses}
+			}
+			require.NoError(t, task.prepareUpsert(context.Background()))
+			require.NoError(t, task.insertPreExecute(context.Background()))
+			require.NoError(t, task.deletePreExecute(context.Background()))
+			err := task.Execute(context.Background())
+			if scenario == "cas_then_skip" {
+				require.NoError(t, err)
+				require.NoError(t, task.PostExecute(context.Background()))
+				require.Equal(t, [3]float64{2, 0, 1}, counts())
+				require.Equal(t, 3, reads)
+				require.Equal(t, 2, wal.appendCalls)
+				require.Equal(t, map[int64]int{committedPK: 1, retryPK: 2}, attempts)
+				require.Equal(t, []uint32{1}, task.result.SuccIndex)
+				require.Equal(t, []int64{committedPK}, task.result.IDs.GetIntId().GetData())
+			} else {
+				require.ErrorIs(t, err, merr.ErrCollectionConditionalUpsertExecution)
+				// Scheduler never calls PostExecute on an Execute error. Already
+				// confirmed commits must remain visible in the metric regardless.
+				require.Equal(t, [3]float64{1, 0, 1}, counts())
+				require.Equal(t, 1, reads)
+				require.Equal(t, 1, wal.appendCalls)
+				require.Equal(t, map[int64]int{committedPK: 1, retryPK: 1}, attempts)
+			}
+		})
+	}
+}
+
+func TestUpsertPackingPreservesCASAndExplicitEffects(t *testing.T) {
+	for _, partial := range []bool{false, true} {
+		t.Run(fmt.Sprint(partial), func(t *testing.T) {
+			task := partialUpdateCASRealPackTestTask(t, []int64{10, 20}, []int64{10, 20}, []int64{10})
+			task.req.PartialUpdate = partial
+			if partial {
+				task.partialUpdateCASGroups = map[string]*messagespb.PartialUpdateCAS{partialUpdateCASTestVChannels[0]: {ReadTs: 1, ObservedPchannelTerm: 1}}
+			}
+			partition := mockey.Mock((*metacache.MetaCache).GetPartitionID).Return(int64(200), nil).Build()
+			defer partition.UnPatch()
+			msgs, err := task.packUpsertMessages(t.Context(), nil)
+			require.NoError(t, err)
+			require.Len(t, msgs, 1)
+			upsert := streamingmessage.MustAsMutableUpsertMessageV2(msgs[0])
+			body := upsert.MustBody()
+			require.Len(t, body.Rows.GetRowIds().Data, 2)
+			require.Len(t, body.DeleteEffects, 1)
+			require.Equal(t, []int64{10}, body.DeleteEffects[0].GetPrimaryKeys().GetIntId().Data)
+			require.Equal(t, partial, streamingmessage.HasPartialUpdateCAS(msgs[0]))
+			if partial {
+				require.NoError(t, task.validatePartialUpdateCASCoverage(msgs))
+			}
+		})
+	}
+}
+
+func TestUpsertNamespaceRejectedBeforeConditionalSelection(t *testing.T) {
+	metacache.MockWriteSchemaForTest(t)
+	for _, op := range []milvuspb.WriteCondition_Op{milvuspb.WriteCondition_GT, milvuspb.WriteCondition_GTE} {
+		for _, selection := range []string{"missing", "version", "write"} {
+			for _, namespaceKind := range []string{"request", "none"} {
+				if selection == "write" && namespaceKind == "none" {
+					continue // Ordinary successful writes have separate execution coverage.
+				}
+				t.Run(op.String()+"/"+selection+"/"+namespaceKind, func(t *testing.T) {
+					task := createTestUpdateTask()
+					version := func(values []int64) *schemapb.FieldData {
+						return &schemapb.FieldData{FieldId: 103, FieldName: "version", Type: schemapb.DataType_Int64, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: values}}}}}
+					}
+					schema := proto.Clone(task.schema.CollectionSchema).(*schemapb.CollectionSchema)
+					schema.Fields = append(schema.Fields, &schemapb.FieldSchema{FieldID: 103, Name: "version", DataType: schemapb.DataType_Int64})
+					var err error
+					task.schema, err = newSchemaInfo(schema)
+					require.NoError(t, err)
+					if namespaceKind == "request" {
+						namespace := "tenant"
+						task.req.Namespace = &namespace
+						task.req.PartitionName = "tenant"
+					}
+					task.req.FieldsData = append(task.req.FieldsData, version([]int64{1, 2, 3}))
+					task.req.WriteCondition = &milvuspb.WriteCondition{Field: "version", Op: op, OnMissing: milvuspb.WriteCondition_SKIP_IF_MISSING}
+					collection := mockey.Mock((*metacache.MetaCache).GetCollectionID).Return(int64(1001), nil).Build()
+					defer collection.UnPatch()
+					info := mockey.Mock((*metacache.MetaCache).GetCollectionInfo).Return(&collectionInfo{Schema: task.schema}, nil).Build()
+					defer info.UnPatch()
+					// Supply the query outcome at preparation's boundary, preserving
+					// the real conditional selector and the all-skipped Execute path.
+					prepare := mockey.Mock((*UpsertTask).prepareUpsert).To(func(task *UpsertTask, _ context.Context) error {
+						ids := partialUpdateCASIDs([]int64{1, 2, 3})
+						oldIDs, oldVersions, found, missing := ids, []int64{2, 3, 4}, []int{0, 1, 2}, []int(nil)
+						switch selection {
+						case "missing":
+							oldIDs, oldVersions, found, missing = partialUpdateCASIDs(nil), nil, nil, []int{0, 1, 2}
+						case "write":
+							oldVersions = []int64{0, 1, 2}
+						}
+						_, _, err := task.selectConditionalRows(ids, oldIDs, []*schemapb.FieldData{version(oldVersions)}, found, missing)
+						return err
+					}).Build()
+					defer prepare.UnPatch()
+					fakeWAL := newPartialUpdateCASTestWAL(t, 9)
+					oldWAL := streaming.WAL()
+					streaming.SetWALForTest(fakeWAL)
+					defer streaming.SetWALForTest(oldWAL)
+					err = task.PreExecute(t.Context())
+					if namespaceKind == "none" {
+						require.NoError(t, err)
+						require.Equal(t, 1, prepare.Times())
+						require.Empty(t, task.partialState.writeRows)
+						require.NoError(t, task.Execute(t.Context()))
+					} else {
+						require.ErrorContains(t, err, "namespace")
+						require.ErrorIs(t, err, merr.ErrParameterInvalid)
+						require.Equal(t, merr.InputError, merr.GetErrorType(err))
+						require.Zero(t, prepare.Times(), "reject before querying or filtering rows")
+					}
+					require.Zero(t, fakeWAL.appendCalls)
+				})
+			}
+		}
+	}
+}
+
+func TestDeletePreExecuteOwnsPreparedKeys(t *testing.T) {
+	for _, kind := range []string{"nil", "empty", "subset"} {
+		t.Run("true"+"/"+kind, func(t *testing.T) {
+			task := partialUpdateCASRealPackTestTask(t, []int64{10, 20}, []int64{10, 20}, []int64{10})
+			task.oldIDs = partialUpdateCASIDs([]int64{10, 20})
+			task.partitionKeyMode = true
+			var want []int64
+			switch kind {
+			case "nil":
+				task.upsertMsg.DeleteMsg.PrimaryKeys = nil
+				want = []int64{10, 20}
+			case "empty":
+				task.upsertMsg.DeleteMsg.PrimaryKeys = partialUpdateCASIDs(nil)
+			case "subset":
+				task.upsertMsg.DeleteMsg.PrimaryKeys = partialUpdateCASIDs([]int64{20})
+				want = []int64{20}
+			}
+			require.NoError(t, task.deletePreExecute(t.Context()))
+			prepared := task.upsertMsg.DeleteMsg.GetPrimaryKeys()
+			if kind == "nil" {
+				require.Same(t, task.oldIDs, prepared)
+			}
+			partition := mockey.Mock((*metacache.MetaCache).GetPartitionID).Return(int64(200), nil).Build()
+			defer partition.UnPatch()
+			alloc := mockey.Mock((*allocator.IDAllocator).Alloc).Return(int64(1000), int64(1001), nil).Build()
+			defer alloc.UnPatch()
+			msgs, err := task.packUpsertMessages(t.Context(), nil)
+			require.NoError(t, err)
+			var deleted []int64
+			for _, msg := range msgs {
+				switch msg.MessageType() {
+				case streamingmessage.MessageTypeUpsert:
+					for _, effect := range streamingmessage.MustAsMutableUpsertMessageV2(msg).MustBody().GetDeleteEffects() {
+						deleted = append(deleted, effect.GetPrimaryKeys().GetIntId().GetData()...)
+					}
+				case streamingmessage.MessageTypeDelete:
+					deleted = append(deleted, streamingmessage.MustAsMutableDeleteMessageV1(msg).MustBody().GetPrimaryKeys().GetIntId().GetData()...)
+				}
+			}
+			require.Equal(t, want, deleted)
+			require.Same(t, prepared, task.upsertMsg.DeleteMsg.GetPrimaryKeys())
+		})
+	}
+}
+
+func TestUpsertDeleteQuotaFailureDoesNotAppend(t *testing.T) {
+	paramtable.Init()
+	limit := &paramtable.Get().QuotaConfig.MaxDeleteSize
+	oldLimit := limit.SwapTempValue("1")
+	defer limit.SwapTempValue(oldLimit)
+	for _, partial := range []bool{false, true} {
+		t.Run(fmt.Sprintf("partial_%v", partial), func(t *testing.T) {
+			task := partialUpdateCASRealPackTestTask(t, []int64{10}, []int64{10}, []int64{10})
+			task.req.PartialUpdate = partial
+			fakeWAL := newPartialUpdateCASTestWAL(t, 9)
+			oldWAL := streaming.WAL()
+			streaming.SetWALForTest(fakeWAL)
+			defer streaming.SetWALForTest(oldWAL)
+			if partial {
+				preparePartialUpdateCASTestGroups(t, task)
+			}
+			collection := mockey.Mock((*metacache.MetaCache).GetCollectionID).Return(task.collectionID, nil).Build()
+			defer collection.UnPatch()
+			partition := mockey.Mock((*metacache.MetaCache).GetPartitionID).Return(UniqueID(100), nil).Build()
+			defer partition.UnPatch()
+			err := task.Execute(t.Context())
+			require.ErrorIs(t, err, merr.ErrParameterTooLarge)
+			require.Equal(t, merr.InputError, merr.GetErrorType(err))
+			require.ErrorIs(t, merr.Error(task.result.GetStatus()), merr.ErrParameterTooLarge)
+			require.Zero(t, fakeWAL.appendCalls)
+			require.False(t, task.partialState.appendAttempted)
 		})
 	}
 }

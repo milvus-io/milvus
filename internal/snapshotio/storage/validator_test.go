@@ -22,6 +22,7 @@ import (
 	"path"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -31,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func validateSnapshotForeignStorageForTest(
@@ -108,6 +110,34 @@ func TestValidateSnapshotForeignStorageRestoreGCPServiceAccountJSONAllowed(t *te
 	require.NoError(t, err)
 	assert.Equal(t, credentialJSON, cfg.GcpCredentialJSON)
 	assert.False(t, cfg.UseIAM)
+}
+
+// A spec with snapshot-only extfs keys is re-marshaled before the generic
+// parser sees it, and the re-marshal would merge two spellings of one key, so
+// the caller's keys are checked first.
+func TestParseSnapshotExternalSpecRejectsCollidingKeys(t *testing.T) {
+	const extfs = `{"cloud_provider":"gcpnative","credential_json":"{}"}`
+	for _, spec := range []string{
+		`{"extfs":` + extfs + `}`,
+		`{"FORMAT":"parquet","EXTFS":` + extfs + `}`,
+	} {
+		parsed, err := parseSnapshotExternalSpec(spec)
+		require.NoError(t, err, spec)
+		assert.Equal(t, "parquet", parsed.Format, spec)
+		assert.Equal(t, "{}", parsed.Extfs[snapshotExtfsKeyCredentialJSON], spec)
+	}
+	for _, tc := range []struct{ spec, wantErr string }{
+		{`{"extfs":` + extfs + `,"Extfs":{"use_iam":"true"}}`, `external spec keys "extfs" and "Extfs" differ only in case`},
+		{`{"format":"parquet","Format":"vortex","extfs":` + extfs + `}`, `external spec keys "format" and "Format" differ only in case`},
+		{`{"extfs":` + extfs + `,"extfs":` + extfs + `}`, `external spec key "extfs" appears more than once`},
+		{`{"extfs":{"cloud_provider":"gcpnative","credential_json":"{}","Credential_Json":"{}"}}`, `extfs keys "credential_json" and "Credential_Json" differ only in case`},
+		// Without snapshot-only keys the spec goes straight to the generic parser.
+		{`{"format":"parquet","FORMAT":"vortex"}`, `external spec keys "format" and "FORMAT" differ only in case`},
+	} {
+		_, err := parseSnapshotExternalSpec(tc.spec)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid, tc.spec)
+		require.ErrorContains(t, err, tc.wantErr, tc.spec)
+	}
 }
 
 func TestApplySnapshotExternalSpecUseIAMClearsInheritedCredentials(t *testing.T) {
@@ -391,12 +421,23 @@ func TestParseForeignURIRejectsInvalidInputs(t *testing.T) {
 			name: "fragment",
 			uri:  "s3://bucket/root/object#credential",
 		},
+		{
+			name: "malformed uri with embedded credentials",
+			uri:  "s3://user:supersecret@host/%zz",
+		},
+		{
+			name: "malformed port with secret",
+			uri:  "s3://host:supersecret/bucket/object",
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			_, _, _, err := ParseForeignURI(tt.uri)
 			require.Error(t, err)
+			assert.NotContains(t, err.Error(), "supersecret")
+			assert.NotContains(t, err.Error(), "user:pass")
+			assert.NotContains(t, err.Error(), "user:supersecret")
 		})
 	}
 }
@@ -827,4 +868,26 @@ func TestApplySnapshotExternalSpecAzureSourceSAS(t *testing.T) {
 		assert.Equal(t, "backup-account", cfg.AccessKeyID)
 		assert.Equal(t, "sv=2024-08-04&sig=abc", cfg.AzureSourceSAS)
 	})
+}
+
+func TestSnapshotSegmentVisitorRejectsTopLevelPathOutsideBundle(t *testing.T) {
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	metadata := &datapb.SnapshotMetadata{
+		FormatVersion:         int32(SnapshotFormatVersion),
+		SnapshotInfo:          &datapb.SnapshotInfo{Id: 1, CollectionId: 100, S3Location: "bundle/snapshots/100/metadata/1.json"},
+		Collection:            &datapb.CollectionDescription{},
+		Layout:                datapb.SnapshotLayout_SnapshotLayoutSelfContained,
+		ManifestList:          []string{"bundle/snapshots/100/manifests/1/1.avro"},
+		Storagev2ManifestList: []*datapb.StorageV2SegmentManifest{{SegmentId: 1, Manifest: "outside/native"}},
+	}
+	data, err := protojson.Marshal(metadata)
+	require.NoError(t, err)
+	defer mockey.Mock((*storage.LocalChunkManager).Read).Return(data, nil).Build().UnPatch()
+	_, err = NewSnapshotReader(cm).ReadSnapshot(context.Background(), metadata.SnapshotInfo.S3Location, false)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	require.ErrorContains(t, err, "outside snapshot data root")
+}
+
+func TestSnapshotExportMaxRequestBytesContract(t *testing.T) {
+	require.Equal(t, 1024*1024, SnapshotExportMaxRequestBytes)
 }

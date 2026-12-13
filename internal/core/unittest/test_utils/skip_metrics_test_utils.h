@@ -25,9 +25,9 @@ namespace milvus {
 
 // Synthetic, generation-owned summaries for Scan/Take contract tests. Real
 // Storage V1 columns intentionally expose no metrics; this test column does.
-class TestMetricsColumn : public ChunkedColumnInterface {
+class TestMetricsColumn : public ChunkStorage {
  public:
-    TestMetricsColumn(std::shared_ptr<ChunkedColumnInterface> column,
+    TestMetricsColumn(std::shared_ptr<ChunkStorage> column,
                       SkipMetricsList metrics)
         : column_(std::move(column)), metrics_(std::move(metrics)) {
     }
@@ -96,6 +96,13 @@ class TestMetricsColumn : public ChunkedColumnInterface {
     PrefetchChunks(milvus::OpContext* op_ctx,
                    const std::vector<int64_t>& chunk_ids) const override {
         return column_->PrefetchChunks(op_ctx, chunk_ids);
+    }
+
+    void
+    PrefetchFrom(OpContext* ctx,
+                 int64_t start,
+                 const detail::ColumnFilterPtr& filter) const override {
+        column_->PrefetchFrom(ctx, start, filter);
     }
 
     bool
@@ -222,7 +229,7 @@ class TestMetricsColumn : public ChunkedColumnInterface {
     }
 
  private:
-    std::shared_ptr<ChunkedColumnInterface> column_;
+    std::shared_ptr<ChunkStorage> column_;
     SkipMetricsList metrics_;
 };
 

@@ -91,9 +91,7 @@ func TestServerBroker_GetSegmentInfo(t *testing.T) {
 
 func TestServerBroker_WatchChannels(t *testing.T) {
 	t.Run("failed to execute", func(t *testing.T) {
-		defer cleanTestEnv()
-
-		c := newTestCore(withInvalidMixCoord(), withRocksMqTtSynchronizer())
+		c := newTestCore(withInvalidMixCoord())
 		b := newServerBroker(c)
 		ctx := context.Background()
 		err := b.WatchChannels(ctx, &watchInfo{})
@@ -101,9 +99,7 @@ func TestServerBroker_WatchChannels(t *testing.T) {
 	})
 
 	t.Run("non success error code on execute", func(t *testing.T) {
-		defer cleanTestEnv()
-
-		c := newTestCore(withFailedMixCoord(), withRocksMqTtSynchronizer())
+		c := newTestCore(withFailedMixCoord())
 		b := newServerBroker(c)
 		ctx := context.Background()
 		err := b.WatchChannels(ctx, &watchInfo{})
@@ -111,9 +107,7 @@ func TestServerBroker_WatchChannels(t *testing.T) {
 	})
 
 	t.Run("success", func(t *testing.T) {
-		defer cleanTestEnv()
-
-		c := newTestCore(withValidMixCoord(), withRocksMqTtSynchronizer())
+		c := newTestCore(withValidMixCoord())
 		b := newServerBroker(c)
 		ctx := context.Background()
 		err := b.WatchChannels(ctx, &watchInfo{})

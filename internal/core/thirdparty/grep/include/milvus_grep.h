@@ -32,6 +32,12 @@
 
 #define MG_GREP_BOUNDARY_LINE 2
 
+#define MG_GREP_RESULT_DETAILS 0
+
+#define MG_GREP_RESULT_COUNT 1
+
+#define MG_GREP_RESULT_EXISTS 2
+
 typedef struct MgGrepPlan MgGrepPlan;
 
 typedef struct MgGrepResult MgGrepResult;
@@ -62,6 +68,9 @@ typedef struct {
    */
   uint32_t has_max_count;
   uint64_t max_count;
+  uint64_t before_context;
+  uint64_t after_context;
+  uint32_t result_mode;
 } MgGrepMatchOptions;
 
 /**
@@ -92,7 +101,7 @@ typedef struct {
 
 /**
  * UTF-8 byte interval [start,end) relative to the owning line.content.
- * Empty matches have start == end; endpoints are character boundaries.
+ * Empty matches have start == end; endpoints may lie inside UTF-8 code points.
  */
 typedef struct {
   uint64_t start;
@@ -100,8 +109,10 @@ typedef struct {
 } MgGrepSpan;
 
 /**
- * Complete matching line, minus only its terminal LF. Other bytes remain.
- * Every returned line has at least one span. Empty content is {NULL,0}.
+ * Complete matching or context line, including its original terminal LF.
+ * Context lines have zero spans; matching spans are line-local and include
+ * zero-length matches at the end of the line. Selection is carried separately by MgGrepTextResult.matched.
+ * Empty content is {NULL,0}.
  */
 typedef struct {
   MgGrepBytes content;
@@ -115,15 +126,22 @@ typedef struct {
    * Zero-based UTF-8 byte offset in the original field, including preceding LFs.
    */
   uint64_t line_start_offset;
+  /**
+   * True for matching lines, even when span_count is zero.
+   */
+  bool is_match;
 } MgGrepLine;
 
 /**
- * One entry per input. line_count > 0 means selected; lines are in original
- * order. Empty arrays have NULL pointers. No silently truncated results.
+ * One entry per input. matched means selected, even when no lines are returned.
+ * Count/complete describe summary modes; detail lines are in original order. Empty arrays have NULL pointers. No silently truncated results.
  */
 typedef struct {
   const MgGrepLine *lines;
   size_t line_count;
+  uint64_t count;
+  bool matched;
+  bool complete;
 } MgGrepTextResult;
 
 typedef struct {

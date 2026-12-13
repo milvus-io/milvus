@@ -16,32 +16,59 @@
 
 package paramtable
 
+// HandoffPolicy selects how new query plans move to a replacement QueryView.
+type HandoffPolicy string
+
+const (
+	HandoffPolicyImmediate HandoffPolicy = "immediate"
+	HandoffPolicyLinear    HandoffPolicy = "linear"
+)
+
 // queryViewConfig owns QueryView execution and placement configuration.
 type queryViewConfig struct {
-	IDFLazyLoadSealedStats                  ParamItem `refreshable:"true"`
-	IDFSealedStatsLoadConcurrencyRatio      ParamItem `refreshable:"true"`
-	LeaseDuration                           ParamItem `refreshable:"false"`
-	LogicalSizeSource                       ParamItem `refreshable:"false"`
-	LogicalSizeBytesPerUnit                 ParamItem `refreshable:"false"`
-	LogicalSizeSegmentBaseCost              ParamItem `refreshable:"true"`
-	BalancerReconcileInterval               ParamItem `refreshable:"true"`
-	BalancerOptimizationEnabled             ParamItem `refreshable:"true"`
-	BalancerMinScoreGain                    ParamItem `refreshable:"true"`
-	BalancerMaxCandidateEvaluationsPerShard ParamItem `refreshable:"true"`
-	BalancerTargetLogicalSizePerNode        ParamItem `refreshable:"true"`
-	BalancerResourceGroupWeight             ParamItem `refreshable:"true"`
-	BalancerResourceGroupRelativeTolerance  ParamItem `refreshable:"true"`
-	BalancerResourceGroupAbsoluteTolerance  ParamItem `refreshable:"true"`
-	BalancerShardConcentrationWeight        ParamItem `refreshable:"true"`
-	BalancerCollectionConcentrationWeight   ParamItem `refreshable:"true"`
-	BalancerConcentrationRelativeTolerance  ParamItem `refreshable:"true"`
-	BalancerFanoutWeight                    ParamItem `refreshable:"true"`
-	BalancerFanoutHysteresis                ParamItem `refreshable:"true"`
-	BalancerMoveCostPerUnit                 ParamItem `refreshable:"true"`
-	BalancerLoadCostPerUnit                 ParamItem `refreshable:"true"`
+	HandoffPolicy                          ParamItem `refreshable:"true"`
+	LinearHandoffDuration                  ParamItem `refreshable:"true"`
+	LinearHandoffInitialRatio              ParamItem `refreshable:"true"`
+	IDFLazyLoadSealedStats                 ParamItem `refreshable:"true"`
+	IDFSealedStatsLoadConcurrencyRatio     ParamItem `refreshable:"true"`
+	LeaseDuration                          ParamItem `refreshable:"false"`
+	LogicalSizeSource                      ParamItem `refreshable:"false"`
+	LogicalSizeBytesPerUnit                ParamItem `refreshable:"false"`
+	LogicalSizeSegmentBaseCost             ParamItem `refreshable:"true"`
+	BalancerReconcileInterval              ParamItem `refreshable:"true"`
+	BalancerShardBatchSize                 ParamItem `refreshable:"true"`
+	BalancerOptimizationEnabled            ParamItem `refreshable:"true"`
+	BalancerMinScoreGain                   ParamItem `refreshable:"true"`
+	BalancerTargetLogicalSizePerNode       ParamItem `refreshable:"true"`
+	BalancerResourceGroupWeight            ParamItem `refreshable:"true"`
+	BalancerResourceGroupRelativeTolerance ParamItem `refreshable:"true"`
+	BalancerResourceGroupAbsoluteTolerance ParamItem `refreshable:"true"`
+	BalancerShardConcentrationWeight       ParamItem `refreshable:"true"`
+	BalancerCollectionConcentrationWeight  ParamItem `refreshable:"true"`
+	BalancerConcentrationRelativeTolerance ParamItem `refreshable:"true"`
+	BalancerFanoutWeight                   ParamItem `refreshable:"true"`
+	BalancerFanoutHysteresis               ParamItem `refreshable:"true"`
+	BalancerMoveCostPerUnit                ParamItem `refreshable:"true"`
+	BalancerLoadCostPerUnit                ParamItem `refreshable:"true"`
 }
 
 func (p *queryViewConfig) init(base *BaseTable) {
+	p.HandoffPolicy = ParamItem{
+		Key: "queryView.handoffPolicy.type", Version: "3.1.0", DefaultValue: string(HandoffPolicyLinear), Export: true,
+		Doc: "New query plan handoff policy: linear or immediate. Unknown values use immediate. Linear shifts traffic between Up Views with the same schema and greatest LoadInfoVersion when the source DataVersion meets the target's minimum_handoff_data_version. Legacy targets require the same DataVersion.",
+	}
+	p.HandoffPolicy.Init(base.mgr)
+	p.LinearHandoffDuration = ParamItem{
+		Key: "queryView.handoffPolicy.linear.duration", Version: "3.1.0", DefaultValue: "30s", Export: true,
+		Doc: "Linear handoff window from local Ready-to-Up. Sampled at transition; non-positive durations use immediate handoff for that transition.",
+	}
+	p.LinearHandoffDuration.Init(base.mgr)
+	p.LinearHandoffInitialRatio = ParamItem{
+		Key: "queryView.handoffPolicy.linear.initialRatio", Version: "3.1.0", DefaultValue: "0.1", Export: true,
+		Doc: "Initial fraction of new plans routed to the target View, in [0,1). Sampled at transition; out-of-range values use immediate handoff for that transition.",
+	}
+	p.LinearHandoffInitialRatio.Init(base.mgr)
+
 	p.IDFLazyLoadSealedStats = ParamItem{
 		Key:          "queryView.idfOracle.lazyLoadSealedStats",
 		Version:      "3.1.0",
@@ -111,6 +138,15 @@ func (p *queryViewConfig) init(base *BaseTable) {
 	}
 	p.BalancerReconcileInterval.Init(base.mgr)
 
+	p.BalancerShardBatchSize = ParamItem{
+		Key:          "queryView.balancer.shardBatchSize",
+		Version:      "3.0.0",
+		DefaultValue: "100",
+		Export:       true,
+		Doc:          "Maximum number of queued shards selected for one serial placement and apply pass.",
+	}
+	p.BalancerShardBatchSize.Init(base.mgr)
+
 	p.BalancerOptimizationEnabled = ParamItem{
 		Key:          "queryView.balancer.optimization.enabled",
 		Version:      "3.0.0",
@@ -128,15 +164,6 @@ func (p *queryViewConfig) init(base *BaseTable) {
 		Doc:          "Positive minimum net weighted score gain after movement and loading costs for optional optimization. Increase to reject marginal moves; decrease to accept smaller improvements.",
 	}
 	p.BalancerMinScoreGain.Init(base.mgr)
-
-	p.BalancerMaxCandidateEvaluationsPerShard = ParamItem{
-		Key:          "queryView.balancer.optimization.maxCandidateEvaluationsPerShard",
-		Version:      "3.0.0",
-		DefaultValue: "100000",
-		Export:       true,
-		Doc:          "Positive maximum optional candidate evaluations per shard pass. Increase to search more candidates at higher CPU cost; decrease to yield earlier and continue on a later reconcile. Mandatory placement is not capped.",
-	}
-	p.BalancerMaxCandidateEvaluationsPerShard.Init(base.mgr)
 
 	p.BalancerTargetLogicalSizePerNode = ParamItem{
 		Key:          "queryView.balancer.scoring.targetLogicalSizePerNode",
@@ -236,4 +263,16 @@ func (p *queryViewConfig) init(base *BaseTable) {
 		Doc:          "Additional cost multiplier on logical size units needing a compatible destination load. Increase to favor protected ready-resource reuse; decrease to favor balance despite additional loading.",
 	}
 	p.BalancerLoadCostPerUnit.Init(base.mgr)
+}
+
+// GetHandoffPolicy resolves the current policy on every read so live updates
+// affect both new transitions and active handoff windows. Unknown values retain
+// the immediate fallback instead of admitting an unsupported strategy.
+func (p *queryViewConfig) GetHandoffPolicy() HandoffPolicy {
+	switch policy := HandoffPolicy(p.HandoffPolicy.GetValue()); policy {
+	case HandoffPolicyImmediate, HandoffPolicyLinear:
+		return policy
+	default:
+		return HandoffPolicyImmediate
+	}
 }

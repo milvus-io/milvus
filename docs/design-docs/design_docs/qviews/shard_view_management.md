@@ -281,7 +281,19 @@ No Catalog or ReliableSyncer call is performed while `m.mu` is held.
 The scheduler merges pending events per `ShardID`. Persist effects are latest-win
 per versioned QueryView key; sync effects are latest-win per QueryView key and
 WorkNode key. It packs ready, non-inflight shard lanes according to the configured
-maximum ETCD transaction operation count. For each claimed batch it performs:
+maximum ETCD transaction operation count.
+
+Each ready shard has one indexed heap entry. The highest signed preparation
+priority among its pending Preparing, Ready or Up effects determines its rank.
+Sync-only recovery and promotion count. Terminal persists supersede older syncs
+of the same View for scoring. Cleanup alone uses priority zero. Merging effects
+may raise or lower a shard's rank while each QueryView keeps its original score.
+Equal scores use FIFO by readiness; every eight priority selections, the oldest
+ready shard gets a turn. Delayed, held and inflight shards are ineligible.
+Flush tasks select shards when they start executing. If the next shard will
+not fit in a nonempty batch, it stays ready for the next selection.
+
+For each claimed batch the scheduler performs:
 
 1. Flatten all `persists` and persist them. An oversized single-shard batch is
    sorted by ascending view version and split into transactions bounded by
@@ -520,6 +532,11 @@ Incremental statistics publication remains a separate optimization.
     and emptiness preconditions; the registry only rechecks manager identity
     before deletion.
 
+An explicit collection Release also discards the registry's cached public schema
+version. Managers created during the next Load inherit the public version read
+from RootCoord for that load. Schema publication and Release order their cache
+updates under the registry lock, including when Release finds no resident shards.
+
 ## 8. Package Location
 
 ```text
@@ -556,3 +573,18 @@ Later Down, removal, or a newer Up cannot overwrite that result. Failed recovery
 shutdown also wakes pending observers. Waiting does not hold manager/reconcile
 locks and cancellation does not change the view lifecycle. This is an in-memory
 observation handle, not a persisted management job or a new lifecycle state.
+
+### State snapshot ownership
+
+State-machine construction takes ownership of the complete QueryView definition;
+callers and `View()` readers must treat its placement payload as immutable.
+Metadata-only persistence snapshots allocate a fresh outer protobuf and clone
+Meta (including Version and Control), while sharing the immutable QueryNode and
+StreamingNode payloads. Later state transitions and control upgrades cannot
+change an earlier queued snapshot. Unknown outer wire fields are preserved.
+
+The flush scheduler only retains and reads these snapshots. Catalog
+`marshalForPersistence` clones before removing transport-only fields. Sync view
+constructors and `IntoProto()` retain their independent deep-copy boundaries;
+mutable transport data never aliases the state machine's placement. DataView and
+LoadInfo reference acquisition/release timing is unchanged.

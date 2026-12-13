@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/suite"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/client/v3/column"
@@ -618,6 +619,154 @@ func (s *ReadSuite) TestQuery() {
 		_, err := s.client.Query(ctx, NewQueryOption(collectionName).WithFilter("id > {tmpl_id}").WithTemplateParam("tmpl_id", struct{}{}))
 		s.Error(err)
 	})
+}
+
+func (s *ReadSuite) TestSearchHighlightAndSessionTs() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	collectionName := fmt.Sprintf("coll_%s", s.randString(6))
+	s.setupCache(collectionName, s.schema)
+
+	s.mock.EXPECT().Search(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, sr *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+		// highlighter must ride the request
+		s.NotNil(sr.GetHighlighter())
+		s.Equal(commonpb.HighlightType_Lexical, sr.GetHighlighter().GetType())
+		return &milvuspb.SearchResults{
+			Status:         merr.Success(),
+			CollectionName: collectionName,
+			SessionTs:      10086,
+			Results: &schemapb.SearchResultData{
+				NumQueries: 1,
+				TopK:       3,
+				FieldsData: []*schemapb.FieldData{
+					s.getInt64FieldData("ID", []int64{1, 2, 3}),
+				},
+				Ids: &schemapb.IDs{
+					IdField: &schemapb.IDs_IntId{
+						IntId: &schemapb.LongArray{
+							Data: []int64{1, 2, 3},
+						},
+					},
+				},
+				Scores: make([]float32, 3),
+				Topks:  []int64{3},
+				HighlightResults: []*commonpb.HighlightResult{
+					{
+						FieldName: "text",
+						Datas: []*commonpb.HighlightData{
+							{Fragments: []string{"a<b>b</b>"}, Scores: []float32{0.9}},
+							{Fragments: []string{"c<b>d</b>"}, Scores: []float32{0.8}},
+							{Fragments: []string{"e<b>f</b>"}, Scores: []float32{0.7}},
+						},
+					},
+				},
+			},
+		}, nil
+	}).Once()
+
+	rss, err := s.client.Search(ctx, NewSearchOption(collectionName, 10, []entity.Vector{
+		entity.FloatVector(lo.RepeatBy(128, func(_ int) float32 { return rand.Float32() })),
+	}).WithANNSField("Vector").WithHighlighter(entity.NewLexicalHighlighter()))
+	s.Require().NoError(err)
+	s.Len(rss, 1)
+	rs := rss[0]
+	s.Equal(uint64(10086), rs.SessionTs)
+	s.Len(rs.HighlightResults, 1)
+	hl := rs.HighlightResults[0]
+	s.Equal("text", hl.FieldName)
+	s.Len(hl.Datas, 3)
+	s.Equal([]string{"a<b>b</b>"}, hl.Datas[0].Fragments)
+	s.Equal(float32(0.9), hl.Datas[0].Scores[0])
+	s.Equal([]string{"e<b>f</b>"}, hl.Datas[2].Fragments)
+
+	// slicing carries highlight rows and the session ts
+	sliced := rs.Slice(1, 3)
+	s.Equal(uint64(10086), sliced.SessionTs)
+	s.Len(sliced.HighlightResults, 1)
+	s.Len(sliced.HighlightResults[0].Datas, 2)
+	s.Equal([]string{"c<b>d</b>"}, sliced.HighlightResults[0].Datas[0].Fragments)
+	s.Equal([]string{"e<b>f</b>"}, sliced.HighlightResults[0].Datas[1].Fragments)
+}
+
+func (s *ReadSuite) TestSearchHighlightMultiQuery() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	collectionName := fmt.Sprintf("coll_%s", s.randString(6))
+	s.setupCache(collectionName, s.schema)
+
+	s.mock.EXPECT().Search(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, sr *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+		return &milvuspb.SearchResults{
+			Status:         merr.Success(),
+			CollectionName: collectionName,
+			Results: &schemapb.SearchResultData{
+				NumQueries: 2,
+				TopK:       3,
+				FieldsData: []*schemapb.FieldData{
+					s.getInt64FieldData("ID", []int64{1, 2, 3}),
+				},
+				Ids: &schemapb.IDs{
+					IdField: &schemapb.IDs_IntId{
+						IntId: &schemapb.LongArray{
+							Data: []int64{1, 2, 3},
+						},
+					},
+				},
+				Scores: make([]float32, 3),
+				Topks:  []int64{2, 1},
+				HighlightResults: []*commonpb.HighlightResult{
+					{
+						FieldName: "text",
+						Datas: []*commonpb.HighlightData{
+							{Fragments: []string{"q0h0"}, Scores: []float32{0.9}},
+							{Fragments: []string{"q0h1"}, Scores: []float32{0.8}},
+							{Fragments: []string{"q1h0"}, Scores: []float32{0.7}},
+						},
+					},
+				},
+			},
+		}, nil
+	}).Once()
+
+	rss, err := s.client.Search(ctx, NewSearchOption(collectionName, 10, []entity.Vector{
+		entity.FloatVector(lo.RepeatBy(128, func(_ int) float32 { return rand.Float32() })),
+		entity.FloatVector(lo.RepeatBy(128, func(_ int) float32 { return rand.Float32() })),
+	}).WithANNSField("Vector").WithHighlighter(entity.NewLexicalHighlighter()))
+	s.Require().NoError(err)
+	s.Len(rss, 2)
+
+	// query 0 covers hits 0..2, query 1 covers hit 2
+	s.Len(rss[0].HighlightResults, 1)
+	s.Len(rss[0].HighlightResults[0].Datas, 2)
+	s.Equal([]string{"q0h0"}, rss[0].HighlightResults[0].Datas[0].Fragments)
+	s.Equal([]string{"q0h1"}, rss[0].HighlightResults[0].Datas[1].Fragments)
+
+	s.Len(rss[1].HighlightResults, 1)
+	s.Len(rss[1].HighlightResults[0].Datas, 1)
+	s.Equal([]string{"q1h0"}, rss[1].HighlightResults[0].Datas[0].Fragments)
+}
+
+func (s *ReadSuite) TestQuerySessionTs() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	collectionName := fmt.Sprintf("coll_%s", s.randString(6))
+	s.setupCache(collectionName, s.schema)
+
+	s.mock.EXPECT().Query(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, qr *milvuspb.QueryRequest) (*milvuspb.QueryResults, error) {
+		return &milvuspb.QueryResults{
+			Status:    merr.Success(),
+			SessionTs: 2024,
+			FieldsData: []*schemapb.FieldData{
+				s.getInt64FieldData("ID", []int64{1, 2}),
+			},
+		}, nil
+	}).Once()
+
+	rs, err := s.client.Query(ctx, NewQueryOption(collectionName).WithFilter("ID > 0"))
+	s.Require().NoError(err)
+	s.Equal(uint64(2024), rs.SessionTs)
 }
 
 func TestRead(t *testing.T) {

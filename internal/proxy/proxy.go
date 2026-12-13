@@ -31,11 +31,11 @@ import (
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/featureusage"
 	internalhttp "github.com/milvus-io/milvus/internal/http"
+	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/proxy/channelmgr"
 	"github.com/milvus-io/milvus/internal/proxy/connection"
 	"github.com/milvus-io/milvus/internal/proxy/reqregistry"
 	"github.com/milvus-io/milvus/internal/proxy/scheduler"
-	"github.com/milvus-io/milvus/internal/proxy/shardclient"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/adminauth"
@@ -81,10 +81,6 @@ type Proxy struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	initParams *internalpb.InitParams
-	ip         string
-	port       int
-
 	stateCode atomic.Int32
 
 	address  string
@@ -111,23 +107,14 @@ type Proxy struct {
 
 	metricsCacheManager *metricsinfo.MetricsCacheManager
 
-	session  *sessionutil.Session
-	shardMgr shardclient.ShardClientMgr
-
-	searchResultCh chan *internalpb.SearchResults
+	session *sessionutil.Session
 
 	// Add callback functions at different stages
 	startCallbacks []func()
 	closeCallbacks []func()
 
-	// for load balance in replicas
-	lbPolicy shardclient.LBPolicy
-
 	// resource manager
 	resourceManager resource.Manager
-
-	// materialized view
-	enableMaterializedView bool
 
 	// query view
 	viewQueryClient queryclient.Client
@@ -153,16 +140,12 @@ var (
 func NewProxy(ctx context.Context, factory dependency.Factory) (*Proxy, error) {
 	rand.Seed(time.Now().UnixNano())
 	ctx1, cancel := context.WithCancel(ctx) //nolint:gosec // cancel is stored below and called in Stop
-	n := 1024                               // better to be configurable
 	resourceManager := resource.NewManager(10*time.Second, 20*time.Second, make(map[string]time.Duration))
 	node := &Proxy{
-		ctx:            ctx1,
-		cancel:         cancel,
-		searchResultCh: make(chan *internalpb.SearchResults, n),
-		// shardMgr:        mgr,
-		factory:       factory,
-		simpleLimiter: NewSimpleLimiter(Params.QuotaConfig.AllocWaitInterval.GetAsDuration(time.Millisecond), Params.QuotaConfig.AllocRetryTimes.GetAsUint()),
-		// lbPolicy:        lbPolicy,
+		ctx:             ctx1,
+		cancel:          cancel,
+		factory:         factory,
+		simpleLimiter:   NewSimpleLimiter(Params.QuotaConfig.AllocWaitInterval.GetAsDuration(time.Millisecond), Params.QuotaConfig.AllocRetryTimes.GetAsUint()),
 		resourceManager: resourceManager,
 		slowQueries:     expirable.NewLRU[Timestamp, *metricsinfo.SlowQuery](20, nil, time.Minute*15),
 		requests:        reqregistry.New(),
@@ -208,18 +191,6 @@ func (node *Proxy) MixCoord() types.MixCoordClient {
 	return node.mixCoord
 }
 
-// LBPolicy returns the replica load-balance policy consumed by concrete tasks
-// through the taskmodel.TaskNode contract.
-func (node *Proxy) LBPolicy() shardclient.LBPolicy {
-	return node.lbPolicy
-}
-
-// ShardMgr returns the shard client manager consumed by concrete tasks through
-// the taskmodel.TaskNode contract.
-func (node *Proxy) ShardMgr() shardclient.ShardClientMgr {
-	return node.shardMgr
-}
-
 // ChMgr returns the channel manager consumed by concrete tasks through the
 // taskmodel.TaskNode contract.
 func (node *Proxy) ChMgr() channelmgr.ChannelsMgr {
@@ -238,16 +209,27 @@ func (node *Proxy) CheckClusterPrivilege(ctx context.Context, req interface{}, f
 	return CheckClusterPrivilege(ctx, req, fullMethod, objectPrivilege)
 }
 
-// IsDQLQueueFull reports whether the next DQL enqueue would be rejected with
-// TooManyRequests. The REST layer probes it (via interface assertion, like
-// GetMetaCache) to reject search/query before paying for body decoding.
+// IsDQLQueueFull reports whether the main queue would reject a Search or Query
+// with TooManyRequests. REST probes it before decoding the request body.
 func (node *Proxy) IsDQLQueueFull() bool {
 	return node.sched != nil && node.sched.DqQueue.IsFull()
 }
 
+// ExplainSearch describes the plan a search request would send to the query
+// nodes, without executing it. Go-only, like IsDQLQueueFull: there is no
+// such RPC, the REST layer reaches it through an interface assertion.
+func (node *Proxy) ExplainSearch(ctx context.Context, request *milvuspb.SearchRequest) (*planparserv2.PlanExplanation, error) {
+	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
+		return nil, err
+	}
+	return ExplainSearch(ctx, node, request)
+}
+
 // Register registers proxy at etcd
 func (node *Proxy) Register() error {
-	node.session.Register()
+	if err := node.session.Register(); err != nil {
+		return err
+	}
 	metrics.NumNodes.WithLabelValues(paramtable.GetStringNodeID(), typeutil.ProxyRole).Inc()
 	mlog.Info(node.ctx, "Proxy Register Finished")
 
@@ -262,7 +244,9 @@ func (node *Proxy) initSession() error {
 	if node.session == nil {
 		return merr.WrapErrServiceNotReadyMsg("new session failed, maybe etcd cannot be connected")
 	}
-	node.session.Init(typeutil.ProxyRole, node.address, false)
+	if err := node.session.Init(typeutil.ProxyRole, node.address, false); err != nil {
+		return err
+	}
 	sessionutil.SaveServerInfo(typeutil.ProxyRole, node.session.ServerID)
 	if node.requests != nil {
 		// Running-request ids carry the node id and this process's start, so
@@ -373,11 +357,6 @@ func (node *Proxy) Init() error {
 	node.managementRootVerifier = newManagementRootVerifier(node.mixCoord)
 	internalhttp.RegisterManagementVerifier(internalhttp.VerifierSlotProxy, node.managementRootVerifier.Verify)
 
-	node.shardMgr = shardclient.NewShardClientMgr(node.mixCoord)
-	node.lbPolicy = shardclient.NewLBPolicyImpl(node.shardMgr)
-
-	node.enableMaterializedView = Params.CommonCfg.EnableMaterializedView.GetAsBool()
-
 	// Enable internal rand pool for UUIDv4 generation
 	// This is NOT thread-safe and should only be called before the service starts and
 	// there is no possibility that New or any other UUID V4 generation function will be called concurrently
@@ -395,11 +374,6 @@ func (node *Proxy) Init() error {
 
 // Start starts a proxy node.
 func (node *Proxy) Start() error {
-	node.shardMgr.Start()
-	mlog.Debug(node.ctx, "start shard client manager done", mlog.String("role", typeutil.ProxyRole))
-
-	node.lbPolicy.Start(node.ctx)
-
 	if err := node.sched.Start(); err != nil {
 		mlog.Warn(node.ctx, "failed to start task scheduler", mlog.String("role", typeutil.ProxyRole), mlog.Err(err))
 		return err
@@ -411,6 +385,11 @@ func (node *Proxy) Start() error {
 		return err
 	}
 	mlog.Debug(node.ctx, "start id allocator done", mlog.String("role", typeutil.ProxyRole))
+
+	nodeID := paramtable.GetStringNodeID()
+	metrics.ProxyExecuteDQLAttemptsTotal.WithLabelValues(nodeID)
+	metrics.ProxyExecuteDQLRetriesTotal.WithLabelValues(nodeID, executeDQLRetryRateLimit)
+	metrics.ProxyExecuteDQLRetriesTotal.WithLabelValues(nodeID, executeDQLRetryQueueFull)
 
 	// Start callbacks
 	for _, cb := range node.startCallbacks {
@@ -454,14 +433,14 @@ func (node *Proxy) Stop() error {
 		mlog.Warn(node.ctx, "PyUDF supervisor cleanup failed; continuing Proxy shutdown", mlog.Err(err))
 	}
 
-	if node.rowIDAllocator != nil {
-		node.rowIDAllocator.Close()
-		mlog.Info(node.ctx, "close id allocator", mlog.String("role", typeutil.ProxyRole))
-	}
-
 	if node.sched != nil {
 		node.sched.Close()
 		mlog.Info(node.ctx, "close scheduler", mlog.String("role", typeutil.ProxyRole))
+	}
+
+	if node.rowIDAllocator != nil {
+		node.rowIDAllocator.Close()
+		mlog.Info(node.ctx, "close id allocator", mlog.String("role", typeutil.ProxyRole))
 	}
 
 	if err := pyudf.CloseClients(); err != nil {
@@ -474,14 +453,6 @@ func (node *Proxy) Stop() error {
 
 	if node.session != nil {
 		node.session.Stop()
-	}
-
-	if node.shardMgr != nil {
-		node.shardMgr.Close()
-	}
-
-	if node.lbPolicy != nil {
-		node.lbPolicy.Close()
 	}
 
 	if node.resourceManager != nil {
@@ -523,10 +494,6 @@ func (node *Proxy) GetAddress() string {
 // SetMixCoordClient sets MixCoord client for proxy.
 func (node *Proxy) SetMixCoordClient(cli types.MixCoordClient) {
 	node.mixCoord = cli
-}
-
-func (node *Proxy) SetQueryNodeCreator(f func(ctx context.Context, addr string, nodeID int64) (types.QueryNodeClient, error)) {
-	node.shardMgr.SetClientCreatorFunc(f)
 }
 
 func (node *Proxy) SetViewQueryClient(client queryclient.Client) {

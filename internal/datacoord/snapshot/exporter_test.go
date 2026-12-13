@@ -19,25 +19,30 @@ package snapshot
 import (
 	"context"
 	"fmt"
-	"net/url"
+	"os"
 	"path"
-	"strings"
 	"testing"
-	"time"
 
 	"github.com/bytedance/mockey"
-	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
+	sharedsnapshot "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
+	objectstore "github.com/milvus-io/milvus/pkg/v3/objectstorage/store"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	snapshotformat "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+type snapshotExporterStoreTarget struct{ objectstore.ObjectStore }
 
 func clearSegmentNonInsertFiles(segment *datapb.SegmentDescription) {
 	segment.Statslogs = nil
@@ -59,122 +64,6 @@ func snapshotExportStorageConfig(bucket string) *indexpb.StorageConfig {
 	return cfg
 }
 
-func exportSnapshot(
-	ctx context.Context,
-	sourceCM storage.ChunkManager,
-	targetCM storage.ChunkManager,
-	copier storage.CrossBucketCopier,
-	sourceBucket string,
-	targetBucket string,
-	snapshot *snapshotstorage.SnapshotData,
-	targetPath string,
-) (string, error) {
-	targetStorageConfig := snapshotExportStorageConfig(targetBucket)
-	if strings.HasPrefix(targetPath, "/") {
-		targetStorageConfig = &indexpb.StorageConfig{}
-	}
-	plan, err := buildSnapshotExportPlan(
-		ctx,
-		sourceCM,
-		targetCM,
-		sourceBucket,
-		targetBucket,
-		snapshot,
-		targetPath,
-		targetStorageConfig,
-	)
-	if err != nil {
-		return "", err
-	}
-	if err := copySnapshotExportPlan(
-		ctx,
-		copier,
-		sourceBucket,
-		targetBucket,
-		plan.items,
-		Params.DataCoordCfg.SnapshotExportCopyConcurrency.GetAsInt(),
-	); err != nil {
-		return "", err
-	}
-	_, err = prepareSnapshotExportPlanWithSize(ctx, targetCM, snapshot, plan)
-	if err != nil {
-		return "", err
-	}
-	if err := commitSnapshotExportMetadata(ctx, targetCM, plan.targetRoot, plan.metadataURI); err != nil {
-		return "", err
-	}
-	return plan.metadataURI, nil
-}
-
-func TestSnapshotExporter_ExportCopiesFilesAndWritesSelfContainedMetadata(t *testing.T) {
-	tempDir := t.TempDir()
-	cm := storage.NewLocalChunkManager(objectstorage.RootPath(tempDir))
-	ctx := context.Background()
-
-	sourceBinlog := path.Join(tempDir, "files/insert_log/1/2/1001/field1/1")
-	sourceIndex := path.Join(tempDir, "files/index_files/1001/2001/3001/index")
-	assert.NoError(t, cm.Write(ctx, sourceBinlog, []byte("binlog")))
-	assert.NoError(t, cm.Write(ctx, sourceIndex, []byte("index")))
-
-	snapshotData := createTestSnapshotDataForMeta()
-	snapshotData.SnapshotInfo.S3Location = "s3://source/snapshots/100/metadata/1.json"
-	segment := snapshotData.Segments[0]
-	segment.Binlogs = []*datapb.FieldBinlog{{
-		FieldID: 1,
-		Binlogs: []*datapb.Binlog{{
-			LogID:   1,
-			LogPath: sourceBinlog,
-		}},
-	}}
-	segment.Statslogs = nil
-	segment.Deltalogs = nil
-	segment.Bm25Statslogs = nil
-	segment.TextIndexFiles = nil
-	segment.JsonKeyIndexFiles = nil
-	segment.IndexFiles = []*indexpb.IndexFilePathInfo{{
-		SegmentID:           segment.GetSegmentId(),
-		FieldID:             2,
-		IndexID:             2001,
-		BuildID:             3001,
-		IndexFilePaths:      []string{sourceIndex},
-		SerializedSize:      uint64(len("index")),
-		IndexVersion:        1,
-		NumRows:             segment.GetNumOfRows(),
-		IndexName:           "test_index",
-		CurrentIndexVersion: 1,
-	}}
-	snapshotData.SegmentIDs = []int64{segment.GetSegmentId()}
-	snapshotData.BuildIDs = []int64{3001}
-
-	targetRoot := path.Join(tempDir, "exported")
-	copier := newSnapshotExporterCopierMock(t, func(ctx context.Context, _, srcObject, _, dstObject string) error {
-		data, err := cm.Read(ctx, srcObject)
-		if err != nil {
-			return err
-		}
-		return cm.Write(ctx, dstObject, data)
-	})
-	metadataURI, err := exportSnapshot(ctx, cm, cm, copier, "", "", snapshotData, targetRoot)
-	assert.NoError(t, err)
-	assert.Equal(t, path.Join(targetRoot, snapshotstorage.SnapshotRootPath, "100", snapshotstorage.SnapshotMetadataSubPath, "1.json"), metadataURI)
-
-	copiedBinlog := path.Join(targetRoot, snapshotstorage.ExportedSnapshotFilesPath, "files/insert_log/1/2/1001/field1/1")
-	copiedIndex := path.Join(targetRoot, snapshotstorage.ExportedSnapshotFilesPath, "files/index_files/1001/2001/3001/index")
-	binlogData, err := cm.Read(ctx, copiedBinlog)
-	assert.NoError(t, err)
-	assert.Equal(t, []byte("binlog"), binlogData)
-	indexData, err := cm.Read(ctx, copiedIndex)
-	assert.NoError(t, err)
-	assert.Equal(t, []byte("index"), indexData)
-
-	readSnapshot, err := snapshotstorage.NewSnapshotReader(cm).ReadSnapshot(ctx, metadataURI, true)
-	assert.NoError(t, err)
-	assert.Equal(t, datapb.SnapshotLayout_SnapshotLayoutSelfContained, readSnapshot.Layout)
-	assert.Equal(t, metadataURI, readSnapshot.SnapshotInfo.GetS3Location())
-	assert.Equal(t, copiedBinlog, readSnapshot.Segments[0].GetBinlogs()[0].GetBinlogs()[0].GetLogPath())
-	assert.Equal(t, copiedIndex, readSnapshot.Segments[0].GetIndexFiles()[0].GetIndexFilePaths()[0])
-}
-
 func TestSnapshotExporter_L0CommitTimestamps(t *testing.T) {
 	for _, commit := range []uint64{0, 300} {
 		t.Run(fmt.Sprint(commit), func(t *testing.T) {
@@ -193,16 +82,30 @@ func TestSnapshotExporter_L0CommitTimestamps(t *testing.T) {
 				Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{LogPath: deletePath, EntriesNum: 1}}}},
 			})
 			snapshot.SegmentIDs = []int64{1001, 1002}
-			copier := newSnapshotExporterCopierMock(t, func(ctx context.Context, _, src, _, dst string) error {
+			targetStore := newSnapshotExporterStoreMock(t, func(ctx context.Context, _, src, _, dst string) error {
 				bytes, err := cm.Read(ctx, src)
 				if err != nil {
 					return err
 				}
 				return cm.Write(ctx, dst, bytes)
 			})
-			uri, err := exportSnapshot(ctx, cm, cm, copier, "", "", snapshot, path.Join(cm.RootPath(), "export"))
+			sourceURI, err := sharedsnapshot.NewSnapshotWriter(cm).Save(ctx, snapshot)
 			require.NoError(t, err)
-			result, err := snapshotstorage.NewSnapshotReader(cm).ReadSnapshot(ctx, uri, true)
+			req := &datapb.SnapshotExportCopyRequest{
+				TaskId: 1, SegmentEnd: 2,
+				SnapshotId: snapshot.SnapshotInfo.GetId(), CollectionId: snapshot.SnapshotInfo.GetCollectionId(),
+				SnapshotMetadataPath: sourceURI, TargetUri: path.Join(cm.RootPath(), "export"),
+				SourceStorageConfig: &indexpb.StorageConfig{},
+			}
+			resolved := &sharedsnapshot.ResolvedForeignStorage{ForeignCM: cm, TargetStore: targetStore, ForeignStorageConfig: &indexpb.StorageConfig{}}
+			copied, err := sharedsnapshot.ExecuteSnapshotExport(ctx, req, cm, resolved, make(chan struct{}, 2), nil)
+			require.NoError(t, err)
+			final, err := sharedsnapshot.FinalizeSnapshotExport(ctx, req, []*datapb.SnapshotExportCopyTask{{TaskId: 1, SegmentEnd: 2, Result: copied}}, cm, resolved)
+			require.NoError(t, err)
+			uri := final.MetadataURI
+			err = commitSnapshotExportMetadata(ctx, cm, req.GetTargetUri(), uri)
+			require.NoError(t, err)
+			result, err := sharedsnapshot.NewSnapshotReader(cm).ReadSnapshot(ctx, uri, true)
 			require.NoError(t, err)
 			require.Equal(t, commit, result.Segments[0].GetCommitTimestamp(), "export preserves captured timestamps without inferring omitted values")
 			require.Zero(t, result.Segments[1].GetCommitTimestamp())
@@ -215,793 +118,263 @@ func TestSnapshotExporter_L0CommitTimestamps(t *testing.T) {
 	}
 }
 
-func TestSnapshotExporter_RejectsExternalCollectionBeforeCopy(t *testing.T) {
-	ctx := context.Background()
-	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
-	snapshotData := createTestSnapshotDataForMeta()
-	snapshotData.Collection.Schema.Fields = []*schemapb.FieldSchema{{
-		FieldID:       1,
-		Name:          "id",
-		DataType:      schemapb.DataType_Int64,
-		ExternalField: "source_id",
-	}}
-
-	sourcePath := path.Join(cm.RootPath(), "files/insert_log/100/1/1001/1")
-	require.NoError(t, cm.Write(ctx, sourcePath, []byte("binlog")))
-	segment := snapshotData.Segments[0]
-	clearSegmentNonInsertFiles(segment)
-	segment.Binlogs = []*datapb.FieldBinlog{{
-		FieldID: 1,
-		Binlogs: []*datapb.Binlog{{
-			LogID:   1,
-			LogPath: sourcePath,
-		}},
-	}}
-
-	copyCalled := false
-	copier := newSnapshotExporterCopierMock(t, func(context.Context, string, string, string, string) error {
-		copyCalled = true
-		return nil
-	})
-	_, err := exportSnapshot(
-		ctx,
-		cm,
-		cm,
-		copier,
-		"",
-		"",
-		snapshotData,
-		path.Join(cm.RootPath(), "exported"),
-	)
-	require.ErrorContains(t, err, "exporting external collections is not supported")
-	assert.False(t, copyCalled)
-}
-
-func TestSnapshotExporter_PopulatePlanSizes(t *testing.T) {
-	ctx := context.Background()
-	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
-	sourcePaths := []string{
-		path.Join(cm.RootPath(), "files/data-1"),
-		path.Join(cm.RootPath(), "files/data-2"),
-	}
-	objects := map[string][]byte{
-		sourcePaths[0]: []byte("data"),
-		sourcePaths[1]: []byte("second-data"),
-	}
-	var expected int64
-	for objectPath, data := range objects {
-		require.NoError(t, cm.Write(ctx, objectPath, data))
-		expected += int64(len(data))
-	}
-	items := []snapshotExportPlanItem{
-		{sourcePath: sourcePaths[0]},
-		{sourcePath: sourcePaths[1]},
-	}
-
-	totalBytes, err := populateSnapshotExportPlanSizes(ctx, cm, items, 2)
-	require.NoError(t, err)
-	assert.Equal(t, expected, totalBytes)
-	assert.Equal(t, int64(len(objects[sourcePaths[0]])), items[0].sourceSize)
-	assert.Equal(t, int64(len(objects[sourcePaths[1]])), items[1].sourceSize)
-
-	_, err = populateSnapshotExportPlanSizes(ctx, nil, items, 1)
-	assert.Error(t, err)
-	_, err = populateSnapshotExportPlanSizes(ctx, cm, items, 0)
-	assert.Error(t, err)
-
-	_, err = populateSnapshotExportPlanSizes(
-		ctx,
-		cm,
-		[]snapshotExportPlanItem{{sourcePath: path.Join(cm.RootPath(), "files/missing")}},
-		1,
-	)
-	assert.Error(t, err)
-
-	mockSize := mockey.Mock((*storage.LocalChunkManager).Size).Return(int64(-1), nil).Build()
-	defer mockSize.UnPatch()
-	_, err = populateSnapshotExportPlanSizes(ctx, cm, items, 1)
-	assert.Error(t, err)
-}
-
-type snapshotExporterCopierTarget struct {
-	storage.CrossBucketCopier
-}
-
-type copyCall struct {
-	srcBucket string
-	src       string
-	dstBucket string
-	dst       string
-}
-
-func newSnapshotExporterCopierMock(
+func newSnapshotExporterStoreMock(
 	t *testing.T,
 	copyFn func(context.Context, string, string, string, string) error,
-) storage.CrossBucketCopier {
+) objectstore.ObjectStore {
 	t.Helper()
-	target := &snapshotExporterCopierTarget{}
-	mockCopy := mockey.Mock((*snapshotExporterCopierTarget).CopyCrossBucket).To(copyFn).Build()
+	target := &snapshotExporterStoreTarget{}
+	mockCopy := mockey.Mock((*snapshotExporterStoreTarget).Copy).To(func(ctx context.Context, req objectstore.CopyRequest) (int64, error) {
+		srcBucket := req.Source.Bucket
+		src := req.Source.Key
+		dstBucket := req.Destination.Bucket
+		dst := req.Destination.Key
+		if err := copyFn(ctx, srcBucket, src, dstBucket, dst); err != nil {
+			return 0, err
+		}
+		// Real-file fixtures report their copied bytes; synthetic copy fixtures
+		// only exercise scheduling and use zero-byte results.
+		info, err := os.Stat(dst)
+		if os.IsNotExist(err) {
+			return 0, nil
+		}
+		if err != nil {
+			return 0, err
+		}
+		return info.Size(), nil
+	}).Build()
 	t.Cleanup(func() { mockCopy.UnPatch() })
 	return target
 }
 
-func TestSnapshotExporter_CopiesFilesWithBoundedConcurrency(t *testing.T) {
-	const configuredConcurrency = 2
-	key := Params.DataCoordCfg.SnapshotExportCopyConcurrency.Key
-	Params.Save(key, fmt.Sprint(configuredConcurrency))
-	defer Params.Reset(key)
-
+func TestSnapshotExporter_V3StatsPreservedInExportedOCF(t *testing.T) {
+	ctx := context.Background()
 	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
-	snapshotData := createTestSnapshotDataForMeta()
-	segment := snapshotData.Segments[0]
-	binlogs := make([]*datapb.Binlog, configuredConcurrency+1)
-	for i := range binlogs {
-		sourcePath := path.Join(cm.RootPath(), fmt.Sprintf("files/insert_log/100/1/1001/%d", i+1))
-		require.NoError(t, cm.Write(context.Background(), sourcePath, []byte("binlog")))
-		binlogs[i] = &datapb.Binlog{
-			LogID:   int64(i + 1),
-			LogPath: sourcePath,
-		}
-	}
-	segment.Binlogs = []*datapb.FieldBinlog{{
-		FieldID: 1,
-		Binlogs: binlogs,
-	}}
-	segment.Statslogs = nil
-	segment.Deltalogs = nil
-	segment.Bm25Statslogs = nil
-	segment.IndexFiles = nil
-	segment.TextIndexFiles = nil
-	segment.JsonKeyIndexFiles = nil
 
-	release := make(chan struct{})
-	started := make(chan struct{}, configuredConcurrency+1)
-	copier := newSnapshotExporterCopierMock(t, func(ctx context.Context, _, _, _, _ string) error {
-		started <- struct{}{}
-		select {
-		case <-release:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	})
-	result := make(chan error, 1)
-	targetRoot := path.Join(t.TempDir(), "export-root")
-	go func() {
-		_, err := exportSnapshot(
-			context.Background(),
-			cm,
-			cm,
-			copier,
-			"source-bucket",
-			"target-bucket",
-			snapshotData,
-			targetRoot,
-		)
-		result <- err
-	}()
-
-	for range configuredConcurrency {
-		select {
-		case <-started:
-		case <-time.After(time.Second):
-			close(release)
-			require.FailNow(t, "snapshot file copies did not run concurrently")
-		}
-	}
-	select {
-	case <-started:
-		close(release)
-		require.FailNow(t, "snapshot file copy concurrency exceeded its limit")
-	case <-time.After(100 * time.Millisecond):
-	}
-	close(release)
-	require.NoError(t, <-result)
-}
-
-func TestSnapshotExporter_CopyFailureDoesNotWriteMetadata(t *testing.T) {
-	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
-	snapshotData := createTestSnapshotDataForMeta()
-	segment := snapshotData.Segments[0]
-	sourcePath := path.Join(cm.RootPath(), "files/insert_log/100/1/1001/1")
-	require.NoError(t, cm.Write(context.Background(), sourcePath, []byte("binlog")))
-	segment.Binlogs = []*datapb.FieldBinlog{{
-		FieldID: 1,
-		Binlogs: []*datapb.Binlog{{
-			LogID:   1,
-			LogPath: sourcePath,
-		}},
-	}}
-	segment.Statslogs = nil
-	segment.Deltalogs = nil
-	segment.Bm25Statslogs = nil
-	segment.IndexFiles = nil
-	segment.TextIndexFiles = nil
-	segment.JsonKeyIndexFiles = nil
-
-	targetRoot := path.Join(t.TempDir(), "export-root")
-	metadataPath := path.Join(
-		targetRoot,
-		snapshotstorage.SnapshotRootPath,
-		"100",
-		snapshotstorage.SnapshotMetadataSubPath,
-		"1.json",
-	)
-	_, err := exportSnapshot(
-		context.Background(),
-		cm,
-		cm,
-		newSnapshotExporterCopierMock(t, func(context.Context, string, string, string, string) error {
-			return errors.New("copy permission denied")
-		}),
-		"source-bucket",
-		"target-bucket",
-		snapshotData,
-		targetRoot,
-	)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "copy permission denied")
-	exists, existErr := cm.Exist(context.Background(), metadataPath)
-	require.NoError(t, existErr)
-	assert.False(t, exists)
-}
-
-func TestSnapshotExporter_CopyFailureLeavesObjectsUnpublished(t *testing.T) {
-	key := Params.DataCoordCfg.SnapshotExportCopyConcurrency.Key
-	Params.Save(key, "1")
-	defer Params.Reset(key)
-
-	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
-	snapshotData := createTestSnapshotDataForMeta()
-	segment := snapshotData.Segments[0]
-	firstSource := path.Join(cm.RootPath(), "files/insert_log/100/1/1001/1")
-	secondSource := path.Join(cm.RootPath(), "files/insert_log/100/1/1001/2")
-	require.NoError(t, cm.Write(context.Background(), firstSource, []byte("first")))
-	require.NoError(t, cm.Write(context.Background(), secondSource, []byte("second")))
-	segment.Binlogs = []*datapb.FieldBinlog{{
-		FieldID: 1,
-		Binlogs: []*datapb.Binlog{
-			{LogPath: firstSource},
-			{LogPath: secondSource},
-		},
-	}}
-	clearSegmentNonInsertFiles(segment)
-
-	targetRoot := path.Join(t.TempDir(), "export-root")
-	firstTarget := snapshotstorage.ExportedSnapshotPath(
-		cm,
-		firstSource,
-		targetRoot,
-	)
-	_, metadataPath := snapshotstorage.GetSnapshotPaths(targetRoot, 100, 1)
-	copyCount := 0
-	_, err := exportSnapshot(
-		context.Background(),
-		cm,
-		cm,
-		newSnapshotExporterCopierMock(t, func(ctx context.Context, _, _, _, dst string) error {
-			copyCount++
-			if copyCount == 2 {
-				return errors.New("copy failed")
-			}
-			return cm.Write(ctx, dst, []byte("copied"))
-		}),
-		"source-bucket",
-		"target-bucket",
-		snapshotData,
-		targetRoot,
-	)
-
-	require.Error(t, err)
-	exists, existErr := cm.Exist(context.Background(), firstTarget)
-	require.NoError(t, existErr)
-	assert.True(t, exists)
-	metadataExists, metadataErr := cm.Exist(context.Background(), metadataPath)
-	require.NoError(t, metadataErr)
-	assert.False(t, metadataExists)
-}
-
-func TestSnapshotExporter_AllowsSameBucketWithoutObjectOverlap(t *testing.T) {
-	baseRoot := t.TempDir()
-	sourceRoot := path.Join(baseRoot, "source")
-	targetRoot := path.Join(baseRoot, "backup")
-	cm := storage.NewLocalChunkManager(objectstorage.RootPath(sourceRoot))
-	snapshotData := createTestSnapshotDataForMeta()
-	snapshotData.Segments = nil
-	snapshotData.SegmentIDs = nil
-	snapshotData.Indexes = nil
-
-	metadataURI, err := exportSnapshot(
-		context.Background(),
-		cm,
-		cm,
-		newSnapshotExporterCopierMock(t, func(context.Context, string, string, string, string) error {
-			return nil
-		}),
-		"shared-bucket",
-		"shared-bucket",
-		snapshotData,
-		targetRoot,
-	)
-
-	require.NoError(t, err)
-	assert.Equal(t, path.Join(targetRoot, "snapshots/100/metadata/1.json"), metadataURI)
-}
-
-func TestSnapshotExporter_ObjectKeyWithURLDelimitersReturnsWrittenMetadataPath(t *testing.T) {
-	for _, delimiter := range []string{"?version=1", "#archive"} {
-		t.Run(delimiter, func(t *testing.T) {
-			baseRoot := t.TempDir()
-			sourceRoot := path.Join(baseRoot, "source")
-			targetRoot := path.Join(baseRoot, "backup"+delimiter)
-			cm := storage.NewLocalChunkManager(objectstorage.RootPath(sourceRoot))
-			snapshotData := createTestSnapshotDataForMeta()
-			snapshotData.Segments = nil
-			snapshotData.SegmentIDs = nil
-			snapshotData.Indexes = nil
-
-			metadataPath, err := exportSnapshot(
-				context.Background(),
-				cm,
-				cm,
-				newSnapshotExporterCopierMock(t, func(context.Context, string, string, string, string) error {
-					return nil
-				}),
-				"shared-bucket",
-				"shared-bucket",
-				snapshotData,
-				targetRoot,
-			)
-
-			require.NoError(t, err)
-			expectedPath := path.Join(targetRoot, "snapshots/100/metadata/1.json")
-			assert.Equal(t, expectedPath, metadataPath)
-			exists, err := cm.Exist(context.Background(), metadataPath)
-			require.NoError(t, err)
-			assert.True(t, exists)
-		})
-	}
-}
-
-func TestSnapshotExporter_RejectsMetadataOverlapForObjectKeyWithURLDelimiter(t *testing.T) {
-	baseRoot := t.TempDir()
-	sourceRoot := path.Join(baseRoot, "source")
-	targetRoot := path.Join(baseRoot, "backup?version=1")
-	cm := storage.NewLocalChunkManager(objectstorage.RootPath(sourceRoot))
-	snapshotData := createTestSnapshotDataForMeta()
-	snapshotData.Segments = nil
-	snapshotData.SegmentIDs = nil
-	snapshotData.Indexes = nil
-	snapshotData.MetadataPath = path.Join(targetRoot, "snapshots/100/metadata/1.json")
-
-	_, err := exportSnapshot(
-		context.Background(),
-		cm,
-		cm,
-		newSnapshotExporterCopierMock(t, func(context.Context, string, string, string, string) error {
-			return nil
-		}),
-		"shared-bucket",
-		"shared-bucket",
-		snapshotData,
-		targetRoot,
-	)
-
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "overlaps source snapshot object")
-}
-
-func TestSnapshotExporter_RejectsSameBucketObjectOverlap(t *testing.T) {
-	baseRoot := t.TempDir()
-	tests := []struct {
-		name          string
-		sourceRoot    string
-		targetRoot    string
-		prepareSource func(*snapshotstorage.SnapshotData, string)
-	}{
-		{
-			name:       "target metadata overwrites source metadata",
-			sourceRoot: path.Join(baseRoot, "source"),
-			targetRoot: path.Join(baseRoot, "backup"),
-			prepareSource: func(snapshot *snapshotstorage.SnapshotData, targetRoot string) {
-				snapshot.MetadataPath = path.Join(targetRoot, "snapshots/100/metadata/1.json")
-			},
-		},
-		{
-			name:       "target segment manifest overwrites source manifest",
-			sourceRoot: path.Join(baseRoot, "source"),
-			targetRoot: path.Join(baseRoot, "backup"),
-			prepareSource: func(snapshot *snapshotstorage.SnapshotData, targetRoot string) {
-				snapshot.ManifestPaths = []string{
-					path.Join(targetRoot, "snapshots/100/manifests/1/1001.avro"),
-				}
-			},
-		},
-		{
-			name:       "target data reuses source object",
-			sourceRoot: path.Join(baseRoot, "backup", snapshotstorage.ExportedSnapshotFilesPath),
-			targetRoot: path.Join(baseRoot, "backup"),
-			prepareSource: func(snapshot *snapshotstorage.SnapshotData, _ string) {
-				segment := snapshot.Segments[0]
-				segment.Binlogs = []*datapb.FieldBinlog{{
-					FieldID: 1,
-					Binlogs: []*datapb.Binlog{{
-						LogPath: path.Join(baseRoot, "backup", "files", "insert_log/100/1/1001/1"),
-					}},
-				}}
-				clearSegmentNonInsertFiles(segment)
+	schema := &schemapb.CollectionSchema{
+		Name: "v3_export",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{
+				FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector, Nullable: true,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}},
 			},
 		},
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cm := storage.NewLocalChunkManager(objectstorage.RootPath(tt.sourceRoot))
-			snapshotData := createTestSnapshotDataForMeta()
-			snapshotData.Indexes = nil
-			tt.prepareSource(snapshotData, tt.targetRoot)
-
-			copyCalled := false
-			_, err := exportSnapshot(
-				context.Background(),
-				cm,
-				cm,
-				newSnapshotExporterCopierMock(t, func(context.Context, string, string, string, string) error {
-					copyCalled = true
-					return nil
-				}),
-				"shared-bucket",
-				"shared-bucket",
-				snapshotData,
-				tt.targetRoot,
-			)
-
-			require.Error(t, err)
-			assert.Contains(t, err.Error(), "overlaps source snapshot object")
-			assert.False(t, copyCalled)
-		})
+	manifestFiles := make(map[string]*snapshotformat.NativeManifestFiles, 6)
+	writeV3Manifest := func(segID int64) (string, string) {
+		base := path.Join(cm.RootPath(), fmt.Sprintf("files/insert_log/100/1/%d", segID))
+		manifestFile := path.Join(base, "_metadata/manifest-1.avro")
+		dataFile := path.Join(base, "_data/0.parquet")
+		require.NoError(t, cm.Write(ctx, manifestFile, []byte("manifest")))
+		require.NoError(t, cm.Write(ctx, dataFile, []byte("parquet")))
+		manifestFiles[fmt.Sprint(segID)] = &snapshotformat.NativeManifestFiles{
+			ManifestFile: manifestFile,
+			ColumnFiles:  []string{dataFile},
+		}
+		return packed.MarshalManifestPath(base, 1), dataFile
 	}
-}
+	manifest1, dataFile1 := writeV3Manifest(1001)
+	manifest2, dataFile2 := writeV3Manifest(1002)
+	manifest3, _ := writeV3Manifest(1003)
+	manifest4, dataFile4 := writeV3Manifest(1004)
+	manifest5, dataFile5 := writeV3Manifest(1005)
+	manifest6, dataFile6 := writeV3Manifest(1006)
 
-func TestSnapshotExporter_CrossBucketCopiesMatchingObjectKey(t *testing.T) {
-	baseRoot := t.TempDir()
-	sourceRoot := path.Join(baseRoot, "backup", snapshotstorage.ExportedSnapshotFilesPath)
-	targetRoot := path.Join(baseRoot, "backup")
-	cm := storage.NewLocalChunkManager(objectstorage.RootPath(sourceRoot))
-	snapshotData := createTestSnapshotDataForMeta()
-	segment := snapshotData.Segments[0]
-	sourcePath := path.Join(sourceRoot, "insert_log/100/1/1001/1")
-	segment.Binlogs = []*datapb.FieldBinlog{{
-		FieldID: 1,
-		Binlogs: []*datapb.Binlog{{LogPath: sourcePath}},
-	}}
-	clearSegmentNonInsertFiles(segment)
-	require.NoError(t, cm.Write(context.Background(), sourcePath, []byte("binlog")))
-
-	copyCalled := false
-	_, err := exportSnapshot(
-		context.Background(),
-		cm,
-		cm,
-		newSnapshotExporterCopierMock(t, func(_ context.Context, srcBucket, src, dstBucket, dst string) error {
-			copyCalled = true
-			assert.Equal(t, "source-bucket", srcBucket)
-			assert.Equal(t, "target-bucket", dstBucket)
-			assert.Equal(t, sourcePath, src)
-			assert.Equal(t, sourcePath, dst)
-			return nil
-		}),
-		"source-bucket",
-		"target-bucket",
-		snapshotData,
-		targetRoot,
-	)
-
-	require.NoError(t, err)
-	assert.True(t, copyCalled)
-}
-
-func TestSnapshotExporter_FailedExportKeepsExistingTargetObject(t *testing.T) {
-	ctx := context.Background()
-	sourceRoot := t.TempDir()
-	targetRoot := t.TempDir()
-	sourceCM := storage.NewLocalChunkManager(objectstorage.RootPath(sourceRoot))
-	targetCM := storage.NewLocalChunkManager(objectstorage.RootPath(targetRoot))
-
-	stableSource := path.Join(sourceRoot, "files/insert_log/100/1/1001/1")
-	failingSource := path.Join(sourceRoot, "files/insert_log/100/1/1001/2")
-	require.NoError(t, sourceCM.Write(ctx, stableSource, []byte("stable")))
-	require.NoError(t, sourceCM.Write(ctx, failingSource, []byte("fail")))
-
-	snapshotData := createTestSnapshotDataForMeta()
-	segment := snapshotData.Segments[0]
-	segment.Binlogs = []*datapb.FieldBinlog{{
-		FieldID: 1,
-		Binlogs: []*datapb.Binlog{
-			{LogPath: stableSource},
-			{LogPath: failingSource},
-		},
-	}}
-	clearSegmentNonInsertFiles(segment)
-
-	existingTarget := snapshotstorage.ExportedSnapshotPath(sourceCM, stableSource, targetRoot)
-	require.NoError(t, targetCM.Write(ctx, existingTarget, []byte("stable")))
-	stableCopied := make(chan struct{})
-	copier := newSnapshotExporterCopierMock(t, func(ctx context.Context, _, src, _, dst string) error {
-		if src == failingSource {
-			<-stableCopied
-			return errors.New("copy failed")
-		}
-		data, err := sourceCM.Read(ctx, src)
+	defer mockey.Mock(packed.ReadManifestFiles).To(func(_ context.Context, mp string, _ *indexpb.StorageConfig) (*snapshotformat.NativeManifestFiles, error) {
+		base, _, err := packed.UnmarshalManifestPath(mp)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if err := targetCM.Write(ctx, dst, data); err != nil {
-			return err
+		files, ok := manifestFiles[path.Base(base)]
+		if !ok {
+			return nil, merr.WrapErrDataIntegrityMsg("unexpected manifest path: %s", mp)
 		}
-		close(stableCopied)
-		return nil
-	})
+		return files, nil
+	}).Build().UnPatch()
 
-	_, err := exportSnapshot(
-		ctx,
-		sourceCM,
-		targetCM,
-		copier,
-		"source-bucket",
-		"target-bucket",
-		snapshotData,
-		targetRoot,
-	)
-	require.Error(t, err)
+	expectedStats1 := &datapb.Statistics{
+		InsertBinlogSize:  384 << 20,
+		StatsBinlogSize:   2 << 20,
+		InsertBinlogCount: 4,
+		DeleteNumRows:     7,
+		DeltaBinlogSize:   1024,
+		NullCounts:        map[int64]int64{101: 12},
+	}
+	withFieldSizes := proto.Clone(expectedStats1).(*datapb.Statistics)
+	withFieldSizes.FieldLogicalSizes = &datapb.FieldLogicalSizes{
+		Version:  storage.FieldLogicalSizeVersion,
+		RowCount: 10000,
+		Fields:   map[int64]*datapb.FieldLogicalSize{100: {PayloadBytes: 80000}},
+	}
 
-	data, readErr := targetCM.Read(ctx, existingTarget)
-	require.NoError(t, readErr)
-	assert.Equal(t, []byte("stable"), data)
-}
-
-func TestSnapshotExporter_ExportCrossBucketUsesTargetManagerAndCopier(t *testing.T) {
-	sourceRoot := t.TempDir()
-	targetRoot := t.TempDir()
-	t.Chdir(targetRoot)
-	sourceCM := storage.NewLocalChunkManager(objectstorage.RootPath(sourceRoot))
-	targetCM := storage.NewLocalChunkManager(objectstorage.RootPath(targetRoot))
-	var copyCalls []copyCall
-	copier := newSnapshotExporterCopierMock(t, func(ctx context.Context, srcBucket, srcObject, dstBucket, dstObject string) error {
-		copyCalls = append(copyCalls, copyCall{
-			srcBucket: srcBucket,
-			src:       srcObject,
-			dstBucket: dstBucket,
-			dst:       dstObject,
-		})
-		data, err := sourceCM.Read(ctx, srcObject)
-		if err != nil {
-			return err
-		}
-		return targetCM.Write(ctx, dstObject, data)
-	})
-
-	ctx := context.Background()
-	sourceBinlog := path.Join(sourceRoot, "files/insert_log/100/1/10/1")
-	require.NoError(t, sourceCM.Write(ctx, sourceBinlog, []byte("data")))
-
-	snapshotData := createTestSnapshotDataForMeta()
-	snapshotData.SnapshotInfo.S3Location = "s3://local-bucket/snapshots/100/metadata/1.json"
-	segment := snapshotData.Segments[0]
-	segment.Binlogs = []*datapb.FieldBinlog{{
-		FieldID: 1,
-		Binlogs: []*datapb.Binlog{{
-			LogID:   1,
-			LogPath: sourceBinlog,
-		}},
-	}}
-	segment.Statslogs = nil
-	segment.Deltalogs = nil
-	segment.Bm25Statslogs = nil
-	segment.IndexFiles = nil
-	segment.TextIndexFiles = nil
-	segment.JsonKeyIndexFiles = nil
-	snapshotData.SegmentIDs = []int64{segment.GetSegmentId()}
-	snapshotData.BuildIDs = nil
-
-	targetURI := "s3://foreign-bucket/export-root"
-	expectedMetadataURI, err := url.JoinPath(
-		"https://s3.us-west-2.amazonaws.com/foreign-bucket/export-root",
-		snapshotstorage.SnapshotRootPath,
-		"100",
-		snapshotstorage.SnapshotMetadataSubPath,
-		"1.json",
-	)
-	require.NoError(t, err)
-	expectedCopiedBinlog := path.Join("export-root", snapshotstorage.ExportedSnapshotFilesPath, "files/insert_log/100/1/10/1")
-
-	metadataURI, err := exportSnapshot(ctx, sourceCM, targetCM, copier, "local-bucket", "foreign-bucket", snapshotData, targetURI)
-	require.NoError(t, err)
-	assert.Equal(t, expectedMetadataURI, metadataURI)
-	assert.Equal(t, []copyCall{{
-		srcBucket: "local-bucket",
-		src:       sourceBinlog,
-		dstBucket: "foreign-bucket",
-		dst:       expectedCopiedBinlog,
-	}}, copyCalls)
-
-	readSnapshot, err := snapshotstorage.NewSnapshotReader(targetCM).ReadSnapshot(ctx, metadataURI, true)
-	require.NoError(t, err)
-	assert.Equal(t, metadataURI, readSnapshot.SnapshotInfo.GetS3Location())
-	assert.Equal(t, copyCalls[0].dst, readSnapshot.Segments[0].GetBinlogs()[0].GetBinlogs()[0].GetLogPath())
-	copiedData, err := targetCM.Read(ctx, copyCalls[0].dst)
-	require.NoError(t, err)
-	assert.Equal(t, []byte("data"), copiedData)
-}
-
-func TestSnapshotExporter_ExportUsesSnapshotPrimitivesStrictly(t *testing.T) {
-	tempDir := t.TempDir()
-	cm := storage.NewLocalChunkManager(objectstorage.RootPath(tempDir))
-	ctx := context.Background()
-
-	sourceInsert := path.Join(tempDir, "files/insert_log/100/10/1001/1")
-	sourceStats := path.Join(tempDir, "files/stats_log/100/10/1001/2")
-	require.NoError(t, cm.Write(ctx, sourceInsert, []byte("insert")))
-	require.NoError(t, cm.Write(ctx, sourceStats, []byte("stats")))
-
-	snapshotData := createTestSnapshotDataForMeta()
-	segment := snapshotData.Segments[0]
-	segment.StorageVersion = 0
-	segment.Binlogs = []*datapb.FieldBinlog{{
-		FieldID: 10,
-		Binlogs: []*datapb.Binlog{{
-			LogID:   1,
-			LogPath: sourceInsert,
-		}},
-	}}
-	segment.Statslogs = []*datapb.FieldBinlog{{
-		FieldID: 10,
-		Binlogs: []*datapb.Binlog{{
-			LogID:   2,
-			LogPath: sourceStats,
-		}},
-	}}
-	segment.Deltalogs = nil
-	segment.Bm25Statslogs = nil
-	segment.IndexFiles = nil
-	segment.TextIndexFiles = nil
-	segment.JsonKeyIndexFiles = nil
-
-	targetPath := path.Join(tempDir, "exported")
-	targetRoot := snapshotstorage.NormalizeSnapshotObjectPath(targetPath)
-	metadataURI, err := url.JoinPath(targetPath,
-		snapshotstorage.SnapshotRootPath,
-		fmt.Sprintf("%d", snapshotData.SnapshotInfo.GetCollectionId()),
-		snapshotstorage.SnapshotMetadataSubPath,
-		fmt.Sprintf("%d.json", snapshotData.SnapshotInfo.GetId()))
-	require.NoError(t, err)
-
-	copier := newSnapshotExporterCopierMock(t, func(ctx context.Context, _, srcObject, _, dstObject string) error {
-		data, err := cm.Read(ctx, srcObject)
-		if err != nil {
-			return err
-		}
-		return cm.Write(ctx, dstObject, data)
-	})
-	gotMetadataURI, err := exportSnapshot(ctx, cm, cm, copier, "", "", snapshotData, targetPath)
-	require.NoError(t, err)
-	assert.Equal(t, metadataURI, gotMetadataURI)
-
-	readSnapshot, err := snapshotstorage.NewSnapshotReader(cm).ReadSnapshot(ctx, gotMetadataURI, true)
-	require.NoError(t, err)
-	require.Len(t, readSnapshot.Segments, 1)
-
-	rewrittenInsert := readSnapshot.Segments[0].GetBinlogs()[0].GetBinlogs()[0].GetLogPath()
-	rewrittenStats := readSnapshot.Segments[0].GetStatslogs()[0].GetBinlogs()[0].GetLogPath()
-	assert.Equal(t, snapshotstorage.ExportedSnapshotPath(cm, sourceInsert, targetRoot), rewrittenInsert)
-	assert.Equal(t, snapshotstorage.ExportedSnapshotPath(cm, sourceStats, targetRoot), rewrittenStats)
-
-	insertData, err := cm.Read(ctx, rewrittenInsert)
-	require.NoError(t, err)
-	assert.Equal(t, []byte("insert"), insertData)
-	statsData, err := cm.Read(ctx, rewrittenStats)
-	require.NoError(t, err)
-	assert.Equal(t, []byte("stats"), statsData)
-}
-
-func TestSnapshotExporter_ExportReturnsManifestLobError(t *testing.T) {
-	tempDir := t.TempDir()
-	cm := storage.NewLocalChunkManager(objectstorage.RootPath(tempDir))
-	ctx := context.Background()
-
-	basePath := path.Join(tempDir, "files/insert_log/1/2/1001")
-	assert.NoError(t, cm.Write(ctx, path.Join(basePath, "manifest"), []byte("manifest")))
-
-	snapshotData := createTestSnapshotDataForMeta()
-	segment := snapshotData.Segments[0]
-	segment.StorageVersion = storage.StorageV3
-	segment.ManifestPath = packed.MarshalManifestPath(basePath, 1)
-
-	mockGetLobFiles := mockey.Mock(packed.GetManifestLobFiles).Return(nil, errors.New("lob unavailable")).Build()
-	defer mockGetLobFiles.UnPatch()
-
-	copier := newSnapshotExporterCopierMock(t, func(ctx context.Context, _, srcObject, _, dstObject string) error {
-		data, err := cm.Read(ctx, srcObject)
-		if err != nil {
-			return err
-		}
-		return cm.Write(ctx, dstObject, data)
-	})
-	_, err := exportSnapshot(ctx, cm, cm, copier, "", "", snapshotData, path.Join(tempDir, "exported"))
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to list LOB files for segment 1001")
-	assert.Contains(t, err.Error(), "lob unavailable")
-}
-
-func TestSnapshotExporter_ValidationAndPublicationErrors(t *testing.T) {
-	ctx := context.Background()
-	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
 	snapshot := createTestSnapshotDataForMeta()
+	snapshot.Collection.Schema = schema
+	seg1 := snapshot.Segments[0]
+	clearSegmentNonInsertFiles(seg1)
+	seg1.SegmentId = 1001
+	seg1.StorageVersion = storage.StorageV3
+	seg1.SegmentLevel = datapb.SegmentLevel_L1
+	seg1.NumOfRows = 10000
+	seg1.ManifestPath = manifest1
+	seg1.Binlogs = []*datapb.FieldBinlog{{
+		FieldID: 100,
+		Binlogs: []*datapb.Binlog{{LogID: 1, LogPath: dataFile1, EntriesNum: 10000, MemorySize: 384 << 20}},
+	}}
+	seg1.Stats = withFieldSizes
 
-	t.Run("plan input validation", func(t *testing.T) {
-		_, err := buildSnapshotExportPlan(ctx, cm, cm, "", "", nil, "target", snapshotExportStorageConfig(""))
-		require.Error(t, err)
-		_, err = buildSnapshotExportPlan(ctx, nil, cm, "", "", snapshot, "target", snapshotExportStorageConfig(""))
-		require.Error(t, err)
-		_, err = buildSnapshotExportPlan(ctx, cm, nil, "", "", snapshot, "target", snapshotExportStorageConfig(""))
-		require.Error(t, err)
-		_, err = buildSnapshotExportPlan(ctx, cm, cm, "", "expected-bucket", snapshot, "s3://other-bucket/target", snapshotExportStorageConfig("expected-bucket"))
-		require.Error(t, err)
-		_, err = buildSnapshotExportPlan(ctx, cm, cm, "", "", snapshot, "/", snapshotExportStorageConfig(""))
-		require.Error(t, err)
+	// Legacy referenced V3 segment without persisted Stats but with complete insert binlogs
+	// including a populated nullable vector field.
+	seg2 := &datapb.SegmentDescription{
+		SegmentId:      1002,
+		PartitionId:    seg1.PartitionId,
+		ChannelName:    seg1.ChannelName,
+		SegmentLevel:   datapb.SegmentLevel_L1,
+		StorageVersion: storage.StorageV3,
+		NumOfRows:      2000,
+		ManifestPath:   manifest2,
+		Binlogs: []*datapb.FieldBinlog{
+			{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 2, LogPath: dataFile2, EntriesNum: 2000, TimestampFrom: 100, TimestampTo: 200, MemorySize: 16_000}}},
+			{FieldID: 101, Binlogs: []*datapb.Binlog{{LogID: 3, LogPath: dataFile2, EntriesNum: 2000, TimestampFrom: 100, TimestampTo: 200, MemorySize: 2_000_000}}},
+		},
+	}
+
+	// Legacy manifest-only V3 segment without Stats or Binlogs stays nil in exported bundle.
+	seg3 := &datapb.SegmentDescription{
+		SegmentId:      1003,
+		PartitionId:    seg1.PartitionId,
+		ChannelName:    seg1.ChannelName,
+		SegmentLevel:   datapb.SegmentLevel_L1,
+		StorageVersion: storage.StorageV3,
+		NumOfRows:      500,
+		ManifestPath:   manifest3,
+	}
+
+	// Partial delete-only Stats with complete insert binlogs: export fills insert size
+	// and nullable vector NullCounts while retaining cumulative delete counters.
+	seg4 := &datapb.SegmentDescription{
+		SegmentId:      1004,
+		PartitionId:    seg1.PartitionId,
+		ChannelName:    seg1.ChannelName,
+		SegmentLevel:   datapb.SegmentLevel_L1,
+		StorageVersion: storage.StorageV3,
+		NumOfRows:      2000,
+		ManifestPath:   manifest4,
+		Stats: &datapb.Statistics{
+			DeleteNumRows:    50,
+			DeltaBinlogSize:  1024,
+			DeltaBinlogCount: 2,
+		},
+		Binlogs: []*datapb.FieldBinlog{
+			{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 4, LogPath: dataFile4, EntriesNum: 2000, MemorySize: 16_000}}},
+			{FieldID: 101, Binlogs: []*datapb.Binlog{{LogID: 5, LogPath: dataFile4, EntriesNum: 2000, MemorySize: 2_000_000}}},
+		},
+	}
+
+	// Single backfilled column group covering all rows (missing pk 100): preserves full-row
+	// NullCounts[101] without leaking partial InsertBinlogSize, InsertBinlogCount, or LoadResource.
+	seg5 := &datapb.SegmentDescription{
+		SegmentId:      1005,
+		PartitionId:    seg1.PartitionId,
+		ChannelName:    seg1.ChannelName,
+		SegmentLevel:   datapb.SegmentLevel_L1,
+		StorageVersion: storage.StorageV3,
+		NumOfRows:      2000,
+		ManifestPath:   manifest5,
+		Binlogs: []*datapb.FieldBinlog{
+			{FieldID: 101, Format: "parquet", Binlogs: []*datapb.Binlog{{LogID: 6, LogPath: dataFile5, EntriesNum: 2000, TimestampFrom: 300, TimestampTo: 400, MemorySize: 2_000_000}}},
+		},
+	}
+
+	// Partial-row binlog slice (EntriesNum != NumOfRows): drops all insert stats on export.
+	seg6 := &datapb.SegmentDescription{
+		SegmentId:      1006,
+		PartitionId:    seg1.PartitionId,
+		ChannelName:    seg1.ChannelName,
+		SegmentLevel:   datapb.SegmentLevel_L1,
+		StorageVersion: storage.StorageV3,
+		NumOfRows:      2000,
+		ManifestPath:   manifest6,
+		Binlogs: []*datapb.FieldBinlog{
+			{FieldID: 101, Format: "parquet", Binlogs: []*datapb.Binlog{{LogID: 7, LogPath: dataFile6, EntriesNum: 100, TimestampFrom: 300, TimestampTo: 400, MemorySize: 100_000}}},
+		},
+	}
+
+	snapshot.Segments = []*datapb.SegmentDescription{seg1, seg2, seg3, seg4, seg5, seg6}
+	snapshot.SegmentIDs = []int64{1001, 1002, 1003, 1004, 1005, 1006}
+
+	targetStore := newSnapshotExporterStoreMock(t, func(ctx context.Context, _, src, _, dst string) error {
+		payload, err := cm.Read(ctx, src)
+		if err != nil {
+			return err
+		}
+		return cm.Write(ctx, dst, payload)
 	})
+	sourceURI, err := sharedsnapshot.NewSnapshotWriter(cm).Save(ctx, snapshot)
+	require.NoError(t, err)
 
-	t.Run("snapshot fingerprint failure", func(t *testing.T) {
-		invalid := createTestSnapshotDataForMeta()
-		invalid.Collection = nil
-		_, err := buildSnapshotExportPlan(ctx, cm, cm, "source-bucket", "target-bucket", invalid, "target", snapshotExportStorageConfig("target-bucket"))
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "fingerprint")
-	})
+	req := &datapb.SnapshotExportCopyRequest{
+		TaskId: 1, SegmentEnd: 6,
+		SnapshotId:           snapshot.SnapshotInfo.GetId(),
+		CollectionId:         snapshot.SnapshotInfo.GetCollectionId(),
+		SnapshotMetadataPath: sourceURI,
+		TargetUri:            path.Join(cm.RootPath(), "exported"),
+		SourceStorageConfig:  &indexpb.StorageConfig{},
+	}
+	resolved := &sharedsnapshot.ResolvedForeignStorage{
+		ForeignCM:            cm,
+		TargetStore:          targetStore,
+		ForeignStorageConfig: &indexpb.StorageConfig{},
+	}
+	copied, err := sharedsnapshot.ExecuteSnapshotExport(ctx, req, cm, resolved, make(chan struct{}, 4), nil)
+	require.NoError(t, err)
+	final, err := sharedsnapshot.FinalizeSnapshotExport(ctx, req, []*datapb.SnapshotExportCopyTask{{TaskId: 1, SegmentEnd: 6, Result: copied}}, cm, resolved)
+	require.NoError(t, err)
+	require.NoError(t, commitSnapshotExportMetadata(ctx, cm, req.GetTargetUri(), final.MetadataURI))
 
-	t.Run("copy validation", func(t *testing.T) {
-		require.Error(t, copySnapshotExportPlan(ctx, nil, "source", "target", nil, 1))
-		copier := newSnapshotExporterCopierMock(t, func(context.Context, string, string, string, string) error {
-			return nil
-		})
-		require.Error(t, copySnapshotExportPlan(ctx, copier, "source", "target", nil, 0))
-	})
+	readBack, err := sharedsnapshot.NewSnapshotReader(cm).ReadSnapshot(ctx, final.MetadataURI, true)
+	require.NoError(t, err)
+	require.Len(t, readBack.Segments, 6)
 
-	t.Run("publication validation and write failure", func(t *testing.T) {
-		_, err := prepareSnapshotExportPlanWithSize(ctx, cm, snapshot, nil)
-		require.Error(t, err)
-		_, err = prepareSnapshotExportPlanWithSize(ctx, cm, nil, &snapshotExportPlan{targetRoot: "target"})
-		require.Error(t, err)
+	byID := make(map[int64]*datapb.SegmentDescription, 6)
+	for _, seg := range readBack.Segments {
+		byID[seg.GetSegmentId()] = seg
+	}
 
-		emptySnapshot := createTestSnapshotDataForMeta()
-		emptySnapshot.Segments = nil
-		emptySnapshot.SegmentIDs = nil
-		emptySnapshot.Indexes = nil
-		emptySnapshot.BuildIDs = nil
-		expected := errors.New("write failed")
-		mockSave := mockey.Mock((*snapshotstorage.SnapshotWriter).PrepareToRootWithStaging).
-			Return("", int64(0), expected).
-			Build()
-		defer mockSave.UnPatch()
-		_, err = prepareSnapshotExportPlanWithSize(ctx, cm, emptySnapshot, &snapshotExportPlan{
-			targetRoot:  "target",
-			metadataURI: "target/snapshots/100/metadata/1.json",
-			mappings:    map[string]string{},
-		})
-		require.ErrorIs(t, err, expected)
-	})
+	assert.Empty(t, byID[1001].GetBinlogs(), "exported V3 snapshot strips Binlogs")
+	assert.True(t, proto.Equal(expectedStats1, byID[1001].GetStats()), "exported V3 snapshot preserves Stats without FieldLogicalSizes")
 
-	t.Run("empty destination mapping is ignored by overlap validation", func(t *testing.T) {
-		emptySnapshot := createTestSnapshotDataForMeta()
-		emptySnapshot.Segments = nil
-		emptySnapshot.MetadataPath = "source/snapshots/100/metadata/1.json"
-		err := rejectExportObjectOverlap(
-			emptySnapshot,
-			nil,
-			map[string]string{"source": ""},
-			"target",
-			"target/snapshots/100/metadata/1.json",
-		)
-		require.NoError(t, err)
-	})
+	assert.Empty(t, byID[1002].GetBinlogs(), "exported legacy V3 snapshot strips Binlogs")
+	require.NotNil(t, byID[1002].GetStats())
+	assert.Equal(t, int64(2_016_000), byID[1002].GetStats().GetInsertBinlogSize())
+	assert.Equal(t, int64(2), byID[1002].GetStats().GetInsertBinlogCount())
+	assert.Equal(t, uint64(100), byID[1002].GetStats().GetTimestampFrom())
+	assert.Equal(t, uint64(200), byID[1002].GetStats().GetTimestampTo())
+	nullCount, hasVecNullCount := byID[1002].GetStats().GetNullCounts()[101]
+	assert.True(t, hasVecNullCount, "nullable vector field presence is preserved in derived NullCounts")
+	assert.Zero(t, nullCount)
+
+	assert.Empty(t, byID[1003].GetBinlogs())
+	assert.Nil(t, byID[1003].GetStats(), "manifest-only V3 segment without stats does not bake schema estimates into export")
+
+	assert.Empty(t, byID[1004].GetBinlogs())
+	require.NotNil(t, byID[1004].GetStats())
+	assert.Equal(t, int64(2_016_000), byID[1004].GetStats().GetInsertBinlogSize())
+	assert.Equal(t, int64(50), byID[1004].GetStats().GetDeleteNumRows())
+	assert.Equal(t, int64(1024), byID[1004].GetStats().GetDeltaBinlogSize())
+	_, hasSeg4VecNulls := byID[1004].GetStats().GetNullCounts()[101]
+	assert.True(t, hasSeg4VecNulls, "delete-only Stats with complete Binlogs must preserve nullable vector NullCounts on export")
+
+	assert.Empty(t, byID[1005].GetBinlogs())
+	require.NotNil(t, byID[1005].GetStats())
+	assert.Zero(t, byID[1005].GetStats().GetInsertBinlogSize())
+	assert.Zero(t, byID[1005].GetStats().GetInsertBinlogCount())
+	assert.Nil(t, byID[1005].GetStats().GetLoadResource(), "partial column group must not leak partial LoadResource into export")
+	assert.Empty(t, byID[1005].GetStats().GetFormats())
+	_, hasSeg5VecNulls := byID[1005].GetStats().GetNullCounts()[101]
+	assert.True(t, hasSeg5VecNulls, "full-row backfilled column group keeps NullCounts entry")
+
+	assert.Empty(t, byID[1006].GetBinlogs())
+	assert.Nil(t, byID[1006].GetStats(), "partial-row binlog slice must not pollute exported Stats")
 }

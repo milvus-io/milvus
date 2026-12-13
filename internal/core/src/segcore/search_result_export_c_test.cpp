@@ -9,6 +9,7 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
+#include <folly/futures/Future.h>
 #include <arrow/api.h>
 #include <arrow/c/abi.h>
 #include <arrow/c/bridge.h>
@@ -42,6 +43,7 @@
 #include "common/QueryResult.h"
 #include "common/Schema.h"
 #include "common/Json.h"
+#include "exec/QueryContext.h"
 #include "futures/Executor.h"
 #include "gtest/gtest.h"
 #include "knowhere/comp/index_param.h"
@@ -164,7 +166,7 @@ AttachSealedRequestLease(SearchResult& result,
 class BlockingSearchOutputColumn : public milvus::TestMetricsColumn {
  public:
     BlockingSearchOutputColumn(
-        std::shared_ptr<milvus::ChunkedColumnInterface> column,
+        std::shared_ptr<milvus::ChunkStorage> column,
         std::function<void(milvus::OpContext*)> before_read,
         std::function<void(milvus::OpContext*)> after_read = {})
         : TestMetricsColumn(std::move(column), {}),
@@ -213,6 +215,62 @@ class InstrumentedGrowingSearchSegment
 
     std::function<void(FieldId, milvus::OpContext*)> before_read;
 };
+
+TEST(SearchResultExport, TraceBelongsToTheExecutingQuery) {
+    milvus::SearchInfo shared{};
+    milvus::exec::QueryContext first("a", nullptr, 0, 0);
+    milvus::exec::QueryContext second("b", nullptr, 0, 0);
+    milvus::tracer::TraceContext trace_a{nullptr, nullptr, 1};
+    milvus::tracer::TraceContext trace_b{nullptr, nullptr, 2};
+    first.set_search_info(shared, &trace_a);
+    second.set_search_info(shared, &trace_b);
+    EXPECT_EQ(first.get_search_info().trace_ctx_.traceFlags, 1);
+    EXPECT_EQ(second.get_search_info().trace_ctx_.traceFlags, 2);
+    EXPECT_EQ(shared.trace_ctx_.traceFlags, 0);
+}
+
+TEST(SearchResultExport, SplitRejectsAlreadyReducedOffsets) {
+    milvus::SearchResult result;
+    result.total_nq_ = 1;
+    result.unity_topK_ = 0;
+    result.result_offsets_ = {0};
+    int64_t nq = 1;
+    CSearchResult output{};
+    auto status = SplitSearchResultByNQ(&result, &nq, 1, &output);
+    ASSERT_NE(status.error_code, 0);
+    EXPECT_EQ(output, nullptr);
+    free(const_cast<char*>(status.error_msg));
+    EXPECT_EQ(GetSearchResultFeatureBits(nullptr), 0);
+}
+
+TEST(SearchResultExport, SplitNQPreservesElementRowsAndGroupBoundaries) {
+    milvus::SearchResult raw;
+    raw.total_nq_ = 3;
+    raw.unity_topK_ = 2;
+    raw.element_level_ = true;
+    raw.seg_offsets_ = {10, 20, 20};
+    raw.distances_ = {0.5f, 0.4f, 0.3f};
+    raw.element_indices_ = {2, 4, 7};
+    raw.group_size_ = 2;
+    raw.composite_group_by_values_.emplace(3);
+    raw.topk_per_nq_prefix_sum_ = {0, 1, 1, 3};
+
+    const int64_t nqs[] = {1, 2};
+    CSearchResult outputs[2]{};
+    auto status = SplitSearchResultByNQ(&raw, nqs, 2, outputs);
+    ASSERT_EQ(status.error_code, 0) << status.error_msg;
+    std::unique_ptr<milvus::SearchResult> first(
+        static_cast<milvus::SearchResult*>(outputs[0]));
+    std::unique_ptr<milvus::SearchResult> second(
+        static_cast<milvus::SearchResult*>(outputs[1]));
+    EXPECT_EQ(first->element_indices_, (std::vector<int32_t>{2}));
+    EXPECT_EQ(second->element_indices_, (std::vector<int32_t>{4, 7}));
+    EXPECT_EQ(second->seg_offsets_, (std::vector<int64_t>{20, 20}));
+    EXPECT_EQ(second->topk_per_nq_prefix_sum_, (std::vector<size_t>{0, 0, 2}));
+    ASSERT_TRUE(second->composite_group_by_values_.has_value());
+    EXPECT_EQ(second->composite_group_by_values_->size(), 2);
+    EXPECT_TRUE(second->element_level_);
+}
 
 // ---------------------------------------------------------------------------
 // SortEqualScoresByPks
@@ -3085,28 +3143,28 @@ TEST(SearchResultExport,
         reinterpret_cast<CSearchResult>(&result)};
     int32_t segment_indices[] = {0, 0};
     int64_t segment_offsets[] = {3, 1};
-    auto& middle = ThreadPools::GetThreadPool(ThreadPoolPriority::MIDDLE);
-    const auto original_middle_size = middle.GetMaxThreadNum();
-    middle.Resize(2);
+    auto& middle = ThreadPools::GetExecutor(ThreadPoolPriority::MIDDLE);
+    const auto original_middle_size = middle.numThreads();
+    middle.setNumThreads(2);
     auto restore_middle =
-        folly::makeGuard([&] { middle.Resize(original_middle_size); });
+        folly::makeGuard([&] { middle.setNumThreads(original_middle_size); });
     std::promise<void> release_middle;
     auto middle_released = release_middle.get_future().share();
     std::vector<std::promise<void>> middle_started(2);
-    std::vector<std::future<void>> middle_tasks;
+    std::vector<folly::SemiFuture<folly::Unit>> middle_tasks;
     auto unblock_middle = folly::makeGuard([&] {
         release_middle.set_value();
         for (auto& task : middle_tasks) {
-            task.get();
+            std::move(task).get();
         }
     });
     for (auto& started : middle_started) {
         auto ready = started.get_future();
         middle_tasks.emplace_back(
-            middle.Submit([started = &started, middle_released] {
+            folly::via(&middle, [started = &started, middle_released] {
                 started->set_value();
                 middle_released.wait_for(std::chrono::seconds(10));
-            }));
+            }).semi());
         ASSERT_EQ(ready.wait_for(std::chrono::seconds(5)),
                   std::future_status::ready);
     }
@@ -3133,7 +3191,7 @@ TEST(SearchResultExport,
     release_middle.set_value();
     unblock_middle.dismiss();
     for (auto& task : middle_tasks) {
-        task.get();
+        std::move(task).get();
     }
     auto status = pending.get();
     EXPECT_EQ(completion, std::future_status::ready);
@@ -4208,7 +4266,8 @@ BuildSimpleVectorSearchPlan(milvus::FieldId vec_fid, int topk) {
     return plan_node.SerializeAsString();
 }
 
-TEST(SearchResultExport, PrepareSearchResultsForExport_FillsPrimaryKeys) {
+static void
+CheckPrepareFillsPrimaryKeys(bool split) {
     using namespace milvus;
     using namespace milvus::segcore;
 
@@ -4278,18 +4337,49 @@ TEST(SearchResultExport, PrepareSearchResultsForExport_FillsPrimaryKeys) {
 
     // 6. Run prep.
     int64_t all_search_count = 0;
-    auto status = PrepareSearchResultsForExport(
-        trace,
-        reinterpret_cast<CSearchPlan>(plan.get()),
-        reinterpret_cast<CPlaceholderGroup>(ph_group.get()),
-        c_results.data(),
-        c_results.size(),
-        slice_nqs,
-        /*num_slices=*/1,
-        slice_topks,
-        &all_search_count,
-        nullptr);
-    ASSERT_EQ(status.error_code, 0) << status.error_msg;
+    auto c_plan = reinterpret_cast<CSearchPlan>(plan.get());
+    auto c_group = reinterpret_cast<CPlaceholderGroup>(ph_group.get());
+    if (split) {
+        auto status = PrepareSearchResultsPhase(trace,
+                                                c_plan,
+                                                c_group,
+                                                c_results.data(),
+                                                c_results.size(),
+                                                slice_nqs,
+                                                1,
+                                                slice_topks,
+                                                &all_search_count,
+                                                nullptr,
+                                                SearchSelectRefineCandidates);
+        ASSERT_EQ(status.error_code, 0) << status.error_msg;
+        EXPECT_TRUE(sr_a.primary_keys_.empty());
+        for (auto& result : c_results) {
+            status = PrepareSearchResultsPhase(trace,
+                                               c_plan,
+                                               c_group,
+                                               &result,
+                                               1,
+                                               slice_nqs,
+                                               1,
+                                               slice_topks,
+                                               nullptr,
+                                               nullptr,
+                                               SearchFinishRefineSegment);
+            ASSERT_EQ(status.error_code, 0) << status.error_msg;
+        }
+    } else {
+        auto status = PrepareSearchResultsForExport(trace,
+                                                    c_plan,
+                                                    c_group,
+                                                    c_results.data(),
+                                                    c_results.size(),
+                                                    slice_nqs,
+                                                    1,
+                                                    slice_topks,
+                                                    &all_search_count,
+                                                    nullptr);
+        ASSERT_EQ(status.error_code, 0) << status.error_msg;
+    }
     EXPECT_EQ(all_search_count, sr_a.total_data_cnt_ + sr_b.total_data_cnt_);
 
     // 7. Assertions on the mutated SearchResults:
@@ -4317,6 +4407,14 @@ TEST(SearchResultExport, PrepareSearchResultsForExport_FillsPrimaryKeys) {
     ASSERT_EQ(sr_b.topk_per_nq_prefix_sum_.size(), 2u);
     EXPECT_EQ(sr_b.topk_per_nq_prefix_sum_[0], 0);
     EXPECT_EQ(sr_b.topk_per_nq_prefix_sum_[1], 3);
+}
+
+TEST(SearchResultExport, PrepareSearchResultsForExport_FillsPrimaryKeys) {
+    CheckPrepareFillsPrimaryKeys(false);
+}
+
+TEST(SearchResultExport, SplitPrepare_FillsPrimaryKeysOnEachSegment) {
+    CheckPrepareFillsPrimaryKeys(true);
 }
 
 // ---------------------------------------------------------------------------
@@ -4673,7 +4771,8 @@ TEST(SearchResultExport, GlobalRefine_SkipsDisabledSegmentsDuringRefine) {
 // ReduceHelper::PreReduce() with refine-enabled forced on. This exercises
 // PreReduce → TruncateToRefineTopk → RefineDistances → CalcDistByIDs →
 // ApplyRefinedOrderForOneNQ and verifies the prepared SearchResult shape.
-TEST(SearchResultExport, GlobalRefine_EndToEnd_ForcedSealedRefine) {
+static void
+CheckForcedSealedRefine(bool split) {
     using milvus::segcore::DataGen;
     using milvus::segcore::ScopedSchemaHandle;
     using milvus::segcore::SegcoreConfig;
@@ -4768,7 +4867,12 @@ TEST(SearchResultExport, GlobalRefine_EndToEnd_ForcedSealedRefine) {
                             /*trace_ctx=*/nullptr);
     helper.SetSearchResultRefineEnabledForTest(true);
     EXPECT_TRUE(helper.CanUseGlobalRefineForTest());
-    helper.PreReduce();
+    if (split) {
+        ASSERT_TRUE(helper.SelectRefineCandidates());
+        helper.FinishRefineSegment();
+    } else {
+        helper.PreReduce();
+    }
 
     // --- 8. Sanity-check prepared SearchResult shape/finiteness. ---
     ASSERT_EQ(sr->topk_per_nq_prefix_sum_.size(),
@@ -4785,4 +4889,12 @@ TEST(SearchResultExport, GlobalRefine_EndToEnd_ForcedSealedRefine) {
         EXPECT_FALSE(std::isnan(score));
         EXPECT_FALSE(std::isinf(score));
     }
+}
+
+TEST(SearchResultExport, GlobalRefine_EndToEnd_ForcedSealedRefine) {
+    CheckForcedSealedRefine(false);
+}
+
+TEST(SearchResultExport, SplitPrepare_ForcedSealedRefine) {
+    CheckForcedSealedRefine(true);
 }

@@ -28,6 +28,8 @@
 #include <vector>
 
 #include "common/Types.h"
+#include "common/ExprCacheSignature.h"
+#include "exec/expression/ExprCacheGeneration.h"
 #include "exec/expression/CacheCompressor.h"
 
 namespace prometheus {
@@ -81,23 +83,21 @@ class ExprCacheMemoryBudget {
 class EntryPool {
  public:
     struct Key {
-        int64_t segment_id{0};
-        uint64_t sig_hash{0};
-        std::string signature;
+        ExprCacheSegmentKey segment_id;
+        ExprCacheSignature signature;
 
         bool
         operator==(const Key& other) const {
             return segment_id == other.segment_id &&
-                   sig_hash == other.sig_hash && signature == other.signature;
+                   signature == other.signature;
         }
     };
 
     struct KeyHasher {
         size_t
         operator()(const Key& k) const noexcept {
-            return std::hash<int64_t>()(k.segment_id) * 1315423911u ^
-                   std::hash<uint64_t>()(k.sig_hash) ^
-                   std::hash<std::string>()(k.signature);
+            return ExprCacheSegmentKeyHasher{}(k.segment_id) * 1315423911u ^
+                   ExprCacheSignatureHasher {}(k.signature);
         }
     };
 
@@ -113,12 +113,15 @@ class EntryPool {
                 }
             }
         };
-        // Destroy the byte buffer before returning its reservation.
+        // Destroy the read view and byte buffer before returning their reservation.
         Charge charge_;
 
      public:
         Payload(int64_t rows, uint8_t encoding, std::vector<char> bytes)
-            : active_count(rows), comp_type(encoding), data(std::move(bytes)) {
+            : active_count(rows),
+              comp_type(encoding),
+              data(std::move(bytes)),
+              view_(data.data(), data.size(), encoding, rows) {
         }
         Payload(const Payload&) = delete;
         Payload&
@@ -127,9 +130,21 @@ class EntryPool {
         bool
         Decode(TargetBitmap& result, TargetBitmap& valid) const;
 
+        size_t
+        ReadViewBytes() const {
+            return view_.HeapBytes();
+        }
+        bool
+        IsValid() const {
+            return view_.IsValid();
+        }
+
         const int64_t active_count;
         const uint8_t comp_type;
         const std::vector<char> data;
+
+     private:
+        const CacheCompressor::ReadView view_;
     };
     using Handle = std::shared_ptr<const Payload>;
 
@@ -141,7 +156,24 @@ class EntryPool {
         const Key* key{nullptr};
         Entry* prev{nullptr};
         Entry* next{nullptr};
+        Entry* segment_prev{nullptr};
+        Entry* segment_next{nullptr};
+        std::unique_ptr<Entry> retired_next;
     };
+
+    // An allocation-free detached chain. Destroy outside cache/publication locks.
+    struct RetiredEntries {
+        std::unique_ptr<Entry> head;
+        size_t count{0};
+        RetiredEntries() = default;
+        RetiredEntries(RetiredEntries&&) = default;
+        RetiredEntries&
+        operator=(RetiredEntries&& other) noexcept;
+        ~RetiredEntries();
+    };
+
+    RetiredEntries
+    DetachSegment(ExprCacheSegmentKey segment);
 
     explicit EntryPool(size_t max_bytes,
                        std::shared_ptr<ExprCacheMemoryBudget> budget = {});
@@ -158,8 +190,8 @@ class EntryPool {
     // The returned handle survives erase, clear, replacement, and pool
     // destruction. No iterator, Entry reference, or pool lock escapes Lookup.
     Handle
-    Lookup(int64_t segment_id,
-           const std::string& signature,
+    Lookup(ExprCacheSegmentKey segment_id,
+           ExprCacheSignature signature,
            int64_t active_count);
 
     // Insert a compressed entry. Compression is done internally.
@@ -167,8 +199,8 @@ class EntryPool {
     // Subject to latency admission here; the manager applies frequency
     // admission before calling this method.
     void
-    Put(int64_t segment_id,
-        const std::string& signature,
+    Put(ExprCacheSegmentKey segment_id,
+        ExprCacheSignature signature,
         int64_t active_count,
         const TargetBitmap& result,
         const TargetBitmap& valid,
@@ -176,7 +208,7 @@ class EntryPool {
 
     // Erase all entries belonging to a segment. Returns number erased.
     size_t
-    EraseSegment(int64_t segment_id);
+    EraseSegment(ExprCacheSegmentKey segment_id);
 
     // Clear all entries.
     void
@@ -209,6 +241,12 @@ class EntryPool {
     // but leave its mapping for the caller to replace. Requires unique_lock.
     bool
     EvictForPut(size_t bytes, size_t reclaimable, const Entry* protected_entry);
+
+    void
+    UnlinkSegmentEntry(Entry* entry) noexcept;
+
+    std::unordered_map<ExprCacheSegmentKey, Entry*, ExprCacheSegmentKeyHasher>
+        segment_heads_;
 
     size_t max_bytes_;
     std::shared_ptr<ExprCacheMemoryBudget> budget_;

@@ -44,9 +44,10 @@ native initialization and legacy repeated-version recovery changes remain
 separate prerequisites; these component checks do not establish full dynamic-schema
 integration or legacy repeated-version recovery.
 
-The existing SN scheduler executes `SearchTask` / `QueryTask.ExecuteOnSegments`
-with segment adapters. It does not use the old QueryNode scheduler or delegate
-historical work to SN. The client fans out the sealed portion separately.
+The SN adapter supplies pinned growing segments to the shared QueryView framework.
+SQScheduler dispatches their scan, reduce and result stages using
+`internal/views/execution`. The client fans out the sealed portion separately
+to QN, which uses the same framework and execution stages.
 QN loaders, ReadState management and native preparation are described below.
 
 ## Required interfaces
@@ -510,10 +511,11 @@ Scheduler non-responsibilities:
 - LocalOptimizer or segment pruning;
 - segment handle acquisition.
 
-SN and QN may use different concrete scheduler adapters because their resource
-handles and execution paths are different. The shared contract is that they
-execute ready Search/Query segment tasks and reduce results locally before
-returning to Proxy.
+In production, SN and QN provide their own pinned segment handles to a shared
+Framework. The RPC goroutine coordinates ready stages through one SQHandle.
+Each worker runs a node-local SQScheduler for segment execution and local
+reduction. See the [SQScheduler design](sq_scheduler.md) for the stage APIs,
+admission limits, handle-ordered dispatch, batching and cancellation contracts.
 
 ## 10. Release and Failure Cleanup
 

@@ -45,9 +45,13 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestLoadCallbacksRecordDemandAfterBroadcast(t *testing.T) {
+	defer withStreamingQueryNodes(map[string]typeutil.UniqueSet{
+		meta.DefaultResourceGroupName: typeutil.NewUniqueSet(10001),
+	})()
 	enableAutoscalePrecheckForTest(t)
 	setAutoscaleCapacityRatiosForTest(t, "0.9", "0.5")
 	params := paramtable.Get()
@@ -95,8 +99,8 @@ func TestLoadCallbacksRecordDemandAfterBroadcast(t *testing.T) {
 				bapi.EXPECT().Close().Return().Once()
 				mockey.Mock((*Server).startBroadcastWithCollectionIDLock).Return(bapi, nil).Build()
 
-				memoryCounter := metrics.QueryCoordLoadDemandMemoryBytes.WithLabelValues(meta.DefaultResourceGroupName)
-				diskCounter := metrics.QueryCoordLoadDemandDiskBytes.WithLabelValues(meta.DefaultResourceGroupName)
+				memoryCounter := metrics.QueryCoordLoadDemandMemoryBytes.WithLabelValues(meta.DefaultResourceGroupName, metrics.LoadDemandSourceLoad)
+				diskCounter := metrics.QueryCoordLoadDemandDiskBytes.WithLabelValues(meta.DefaultResourceGroupName, metrics.LoadDemandSourceLoad)
 				memoryBefore := testutil.ToFloat64(memoryCounter)
 				diskBefore := testutil.ToFloat64(diskCounter)
 				broadcastErr := errors.New("broadcast failed")
@@ -119,7 +123,7 @@ func TestLoadCallbacksRecordDemandAfterBroadcast(t *testing.T) {
 						PartitionIDs: []int64{autoscalePrecheckTestPartitionID},
 					})
 				} else {
-					err = server.broadcastAlterLoadConfigCollectionV2ForLoadCollection(ctx, &querypb.LoadCollectionRequest{
+					err = server.broadcastAlterLoadConfigCollectionV2ForLoadCollection(ctx, false, &querypb.LoadCollectionRequest{
 						CollectionID: autoscalePrecheckTestCollectionID, ReplicaNumber: 1,
 					})
 				}
@@ -192,7 +196,6 @@ func TestAlterLoadConfigV2AckCallbackUpdatesQViewsRuntime(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	meta.GlobalFailedLoadCache = meta.NewFailedLoadCache()
 	s := &Server{qviewsRuntime: runtime}
 
 	require.NoError(t, s.alterLoadConfigV2AckCallback(ctx, buildAlterLoadConfigBroadcastResult(100)))

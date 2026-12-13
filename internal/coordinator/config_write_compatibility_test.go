@@ -33,6 +33,7 @@ import (
 
 	pkgconfig "github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -248,4 +249,71 @@ func TestHandleAlterConfigLegacyValidation(t *testing.T) {
 		require.Contains(t, sink.String(), "HandleAlterConfig failed to atomically alter configs in etcd")
 		require.NotContains(t, sink.String(), "canary")
 	})
+}
+
+func TestHandleAlterConfigValidatesPasswordHashAlgorithm(t *testing.T) {
+	manager := configWriteTestBase(t).Manager()
+	const (
+		key       = "common.security.passwordHashAlgorithm"
+		alias     = "COMMON_SECURITY_PASSWORDHASHALGORITHM"
+		otherKey  = "test.alter.other"
+		deleteKey = "test.alter.keep"
+	)
+
+	response := postConfigWrite(t, map[string]string{"key": key, "value": "pbkdf2-sha512"})
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	require.Equal(t, "pbkdf2-sha512", paramtable.Get().CommonCfg.PasswordHashAlgorithm.GetValue())
+	source, ok := manager.GetEtcdSource()
+	require.True(t, ok)
+	require.NoError(t, manager.UpdateConfigInEtcd(source, deleteKey, "keep"))
+
+	for _, value := range []string{"", "bcrypt ", "BCRYPT", "pbkdf2-sha256", "Unrecognized-value-canary"} {
+		t.Run("invalid/"+value, func(t *testing.T) {
+			entry := map[string]string{"key": alias, "value": value}
+			for _, body := range []any{
+				entry,
+				map[string]any{"configs": []map[string]string{
+					{"key": otherKey, "value": "must-not-commit"}, {"key": deleteKey}, entry,
+				}},
+			} {
+				response := postConfigWrite(t, body)
+				require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+				var result map[string]string
+				require.NoError(t, json.Unmarshal(response.Body.Bytes(), &result))
+				require.Contains(t, result["msg"], merr.ErrParameterInvalid.Error())
+				require.Contains(t, result["msg"], key)
+				require.Contains(t, result["msg"], `"bcrypt" or "pbkdf2-sha512"`)
+				if value != "" {
+					require.NotContains(t, result["msg"], value)
+				}
+				require.Equal(t, "pbkdf2-sha512", paramtable.Get().CommonCfg.PasswordHashAlgorithm.GetValue())
+				_, _, err := manager.GetConfig(otherKey)
+				require.ErrorIs(t, err, pkgconfig.ErrKeyNotFound)
+				_, kept, err := manager.GetConfig(deleteKey)
+				require.NoError(t, err)
+				require.Equal(t, "keep", kept)
+			}
+		})
+	}
+
+	// A valid write can correct a value that was persisted before validation.
+	require.NoError(t, manager.UpdateConfigInEtcd(source, key, "legacy-invalid"))
+	require.Equal(t, "legacy-invalid", paramtable.Get().CommonCfg.PasswordHashAlgorithm.GetValue())
+	response = postConfigWrite(t, map[string]any{"configs": []map[string]string{{"key": alias, "value": "bcrypt"}}})
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	require.Equal(t, "bcrypt", paramtable.Get().CommonCfg.PasswordHashAlgorithm.GetValue())
+
+	// A legacy invalid override can still be removed through either reset form.
+	for _, body := range []any{
+		map[string]string{"key": alias},
+		map[string]any{"configs": []map[string]any{{"key": key, "value": nil}}},
+	} {
+		require.NoError(t, manager.UpdateConfigInEtcd(source, key, "legacy-invalid"))
+		require.Equal(t, "legacy-invalid", paramtable.Get().CommonCfg.PasswordHashAlgorithm.GetValue())
+		response := postConfigWrite(t, body)
+		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		_, err := source.GetConfigurationByKey(key)
+		require.ErrorIs(t, err, pkgconfig.ErrKeyNotFound)
+		require.Equal(t, "bcrypt", paramtable.Get().CommonCfg.PasswordHashAlgorithm.GetValue())
+	}
 }

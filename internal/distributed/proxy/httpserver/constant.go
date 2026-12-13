@@ -64,9 +64,11 @@ const (
 	InsertAction         = "insert"
 	UpsertAction         = "upsert"
 	SearchAction         = "search"
+	ExecuteDQLAction     = "execute_dql"
 	AdvancedSearchAction = "advanced_search"
 	CancelAction         = "cancel"
 	HybridSearchAction   = "hybrid_search"
+	ExplainDQLAction     = "explain_dql"
 
 	UpdatePasswordAction            = "update_password"
 	GrantRoleAction                 = "grant_role"
@@ -112,6 +114,7 @@ const (
 	ContextResponse               = "response"
 	ContextUsername               = "username"
 	ContextToken                  = "token"
+	ContextErrorType              = "error_type" // merr classification of a failed call, read by the access log; must match accesslog/info.ContextErrorType
 	VectorCollectionsPath         = "/vector/collections"
 	VectorCollectionsCreatePath   = "/vector/collections/create"
 	VectorCollectionsDescribePath = "/vector/collections/describe"
@@ -143,6 +146,8 @@ const (
 	HTTPAliasName           = "aliasName"
 	HTTPRequestData         = "data"
 	HTTPRequestDefaultValue = "defaultValue"
+	ExplainFormatJSON       = "json"
+	ExplainFormatText       = "text"
 	DefaultDbName           = "default"
 	DefaultIndexName        = "vector_idx"
 	DefaultAliasName        = "the_alias"

@@ -127,39 +127,49 @@ func TestSnapshotBitmapTextAndLocalDeletes(t *testing.T) {
 	require.NoError(t, err)
 	input := &internalpb.SnapshotImportL0Source{ManifestL0Paths: []string{l0, l0}}
 	source := &internalpb.SnapshotImportSource{Version: 1, ManifestPath: manifest}
-	for _, batchBudget := range []int64{int64(len(paths[0])) + 64 + 256, 1 << 20} {
-		opens := make(map[string]int)
-		patch := mockey.Mock((*DeleteMerger).mergeFile).When(func(_ *DeleteMerger, _ context.Context, path string, _, _ uint64, _ int64) bool {
-			opens[path]++
-			return false
-		}).Return(false, nil).Build()
-		masks, err := BuildSnapshotDeleteMasks(ctx, cm, schema, cfg, []*internalpb.SnapshotImportSource{source}, input,
-			0, 300, batchBudget, 1<<20, SourceEncryption{}, nil)
-		patch.UnPatch()
-		require.NoError(t, err)
-		require.Equal(t, map[string]int{paths[0]: 1, paths[1]: 1}, opens)
-		r, err := NewStorageV3ManifestReaderWithSharedL0(ctx, cm, schema, cfg, manifest, 0, 300, 1,
-			SourceEncryption{}, source, batchBudget, masks, nil)
-		require.NoError(t, err)
-		var got []int64
-		for {
-			data, err := r.Read()
-			if err == io.EOF {
-				break
-			}
+	// Both shared and local deletes at ts=200 must be invisible at end=150 and
+	// effective at end=300; rows themselves are at ts=100 and remain readable.
+	for _, end := range []uint64{150, 300} {
+		for _, batchBudget := range []int64{int64(len(paths[0])) + 64 + 256, 1 << 20} {
+			opens := make(map[string]int)
+			patch := mockey.Mock((*DeleteMerger).mergeFile).When(func(_ *DeleteMerger, _ context.Context, path string, _, _ uint64, _ int64) bool {
+				opens[path]++
+				return false
+			}).Return(false, nil).Build()
+			masks, err := BuildSnapshotDeleteMasks(ctx, cm, schema, cfg, []*internalpb.SnapshotImportSource{source}, input,
+				0, end, batchBudget, 1<<20, SourceEncryption{}, nil)
+			patch.UnPatch()
 			require.NoError(t, err)
-			for i := 0; i < data.GetRowNum(); i++ {
-				pk := data.Data[100].GetRow(i).(int64)
-				got = append(got, pk)
-				require.Equal(t, strings.Repeat(fmt.Sprint(pk), 100), data.Data[101].GetRow(i))
+			require.Equal(t, map[string]int{paths[0]: 1, paths[1]: 1}, opens)
+			r, err := NewStorageV3ManifestReaderWithSharedL0(ctx, cm, schema, cfg, manifest, 0, end, 1,
+				SourceEncryption{}, source, batchBudget, masks, nil)
+			require.NoError(t, err)
+			var got []int64
+			for {
+				data, err := r.Read()
+				if err == io.EOF {
+					break
+				}
+				require.NoError(t, err)
+				for i := 0; i < data.GetRowNum(); i++ {
+					pk := data.Data[100].GetRow(i).(int64)
+					got = append(got, pk)
+					require.Equal(t, strings.Repeat(fmt.Sprint(pk), 100), data.Data[101].GetRow(i))
+				}
 			}
+			r.Close()
+			var want []int64
+			if end == 150 {
+				for pk := int64(0); pk < 130; pk++ {
+					want = append(want, pk)
+				}
+			} else {
+				for pk := int64(1); pk < 129; pk += 2 {
+					want = append(want, pk)
+				}
+			}
+			require.Equal(t, want, got)
 		}
-		r.Close()
-		var want []int64
-		for pk := int64(1); pk < 129; pk += 2 {
-			want = append(want, pk)
-		}
-		require.Equal(t, want, got)
 	}
 }
 
@@ -445,7 +455,7 @@ func TestSnapshotBitmapPreparationFailures(t *testing.T) {
 			defer open.UnPatch()
 			load := mockey.Mock(loadSnapshotL0Deletes).To(func(ctx context.Context, _ storage.ChunkManager, _ *schemapb.CollectionSchema,
 				_ *indexpb.StorageConfig, _ *internalpb.SnapshotImportL0Source, _, _ uint64, _ int64,
-				consume func(map[any]uint64) error, _ func(string) error,
+				consume func(map[any]uint64) error, _ func(string) error, _ ...storage.RwOption,
 			) (*DeleteMerger, error) {
 				if mode == "shared" {
 					return nil, merr.ErrIoKeyNotFound
@@ -593,7 +603,7 @@ func TestSnapshotL0DeferredManifest(t *testing.T) {
 			if mode == "canceled_after_manifest" {
 				source.ManifestL0Paths[1] = packed.MarshalManifestPath("root/l0", 8)
 			}
-			resolve := mockey.Mock(packed.GetDeltaLogPathsFromManifest).To(func(got string, _ *indexpb.StorageConfig) ([]string, error) {
+			resolve := mockey.Mock(packed.GetDeltaLogPathsFromManifest).To(func(got string, _ *indexpb.StorageConfig, _ ...uint32) ([]string, error) {
 				require.Equal(t, manifest, got)
 				if mode == "manifest_error" {
 					return nil, merr.ErrIoKeyNotFound
@@ -1453,7 +1463,7 @@ func (suite *ReaderSuite) run(dataType schemapb.DataType, elemType schemapb.Data
 	cm, originalInsertData := suite.createMockChunk(schema, insertBinlogs, true)
 	cm.EXPECT().Size(mock.Anything, mock.Anything).Return(128, nil)
 
-	reader, err := NewReader(context.Background(), cm, schema, &indexpb.StorageConfig{}, storage.StorageV1, []string{insertPrefix, deltaPrefix}, suite.tsStart, suite.tsEnd, 64*1024*1024, "", nil)
+	reader, err := NewReader(context.Background(), cm, schema, &indexpb.StorageConfig{}, storage.StorageV1, []string{insertPrefix, deltaPrefix}, suite.tsStart, suite.tsEnd, 64*1024*1024, SourceEncryption{})
 	suite.NoError(err)
 	insertData, err := reader.Read()
 	suite.NoError(err)
@@ -1665,18 +1675,18 @@ func (suite *ReaderSuite) TestVerify() {
 
 	checkFunc := func() {
 		cm, _ := suite.createMockChunk(schema, insertBinlogs, false)
-		reader, err := NewReader(context.Background(), cm, schema, &indexpb.StorageConfig{}, storage.StorageV1, []string{insertPrefix, deltaPrefix}, suite.tsStart, suite.tsEnd, 64*1024*1024, "", nil)
+		reader, err := NewReader(context.Background(), cm, schema, &indexpb.StorageConfig{}, storage.StorageV1, []string{insertPrefix, deltaPrefix}, suite.tsStart, suite.tsEnd, 64*1024*1024, SourceEncryption{})
 		suite.Error(err)
 		suite.Nil(reader)
 	}
 
 	// no insert binlogs to import
-	reader, err := NewReader(context.Background(), nil, schema, &indexpb.StorageConfig{}, storage.StorageV1, []string{}, suite.tsStart, suite.tsEnd, 64*1024*1024, "", nil)
+	reader, err := NewReader(context.Background(), nil, schema, &indexpb.StorageConfig{}, storage.StorageV1, []string{}, suite.tsStart, suite.tsEnd, 64*1024*1024, SourceEncryption{})
 	suite.Error(err)
 	suite.Nil(reader)
 
 	// too many input paths
-	reader, err = NewReader(context.Background(), nil, schema, &indexpb.StorageConfig{}, storage.StorageV1, []string{insertPrefix, deltaPrefix, "dummy"}, suite.tsStart, suite.tsEnd, 64*1024*1024, "", nil)
+	reader, err = NewReader(context.Background(), nil, schema, &indexpb.StorageConfig{}, storage.StorageV1, []string{insertPrefix, deltaPrefix, "dummy"}, suite.tsStart, suite.tsEnd, 64*1024*1024, SourceEncryption{})
 	suite.Error(err)
 	suite.Nil(reader)
 
@@ -1829,7 +1839,7 @@ func (suite *ReaderSuite) TestZeroDeltaRead() {
 
 	checkFunc := func(targetSchema *schemapb.CollectionSchema, expectReadBinlogs map[int64][]string) {
 		cm := mockChunkFunc(sourceSchema, expectReadBinlogs)
-		reader, err := NewReader(context.Background(), cm, targetSchema, &indexpb.StorageConfig{}, storage.StorageV1, []string{insertPrefix, deltaPrefix}, suite.tsStart, suite.tsEnd, 64*1024*1024, "", nil)
+		reader, err := NewReader(context.Background(), cm, targetSchema, &indexpb.StorageConfig{}, storage.StorageV1, []string{insertPrefix, deltaPrefix}, suite.tsStart, suite.tsEnd, 64*1024*1024, SourceEncryption{})
 		suite.NoError(err)
 		suite.NotNil(reader)
 
@@ -1940,6 +1950,41 @@ func TestSelectImportFields_BackupCompatibility(t *testing.T) {
 				{FieldID: 201, Name: "a"}, {FieldID: 202, Name: "b"},
 			}}}
 		}, want: []int64{0, 1, 100, 101, 201, 202}},
+		// A sub-field added after the segment was written is element-nullable
+		// and has no binlog; the struct is still read and the reader fills it.
+		{name: "added_sub_field_missing", present: []int64{100, 101, 201}, mutate: func(s *schemapb.CollectionSchema) {
+			s.StructArrayFields = []*schemapb.StructArrayFieldSchema{{FieldID: 200, Fields: []*schemapb.FieldSchema{
+				{FieldID: 201, Name: "a"},
+				{FieldID: 202, Name: "b", DataType: schemapb.DataType_ArrayOfVector, ElementNullable: true},
+				{FieldID: 203, Name: "c", DataType: schemapb.DataType_Array, ElementNullable: true},
+			}}}
+		}, want: []int64{0, 1, 100, 101, 201}},
+		{name: "added_sub_field_missing_nullable_struct", present: []int64{100, 101, 201}, mutate: func(s *schemapb.CollectionSchema) {
+			s.StructArrayFields = []*schemapb.StructArrayFieldSchema{{FieldID: 200, Nullable: true, Fields: []*schemapb.FieldSchema{
+				{FieldID: 201, Name: "a"}, {FieldID: 202, Name: "b", ElementNullable: true},
+			}}}
+		}, want: []int64{0, 1, 100, 101, 201}},
+		// The stored column of a dropped sub-field is not in the target schema.
+		{name: "dropped_sub_field_ignored", present: []int64{100, 101, 201, 299}, mutate: func(s *schemapb.CollectionSchema) {
+			s.StructArrayFields = []*schemapb.StructArrayFieldSchema{{FieldID: 200, Fields: []*schemapb.FieldSchema{
+				{FieldID: 201, Name: "a"}, {FieldID: 202, Name: "b", ElementNullable: true},
+			}}}
+		}, want: []int64{0, 1, 100, 101, 201}},
+		{name: "required_sub_field_missing_beside_added", present: []int64{100, 101, 201}, mutate: func(s *schemapb.CollectionSchema) {
+			s.StructArrayFields = []*schemapb.StructArrayFieldSchema{{FieldID: 200, Fields: []*schemapb.FieldSchema{
+				{FieldID: 201, Name: "a"}, {FieldID: 202, Name: "b", ElementNullable: true}, {FieldID: 203, Name: "c"},
+			}}}
+		}, errText: "no binlog for struct field:c"},
+		{name: "nullable_struct_all_element_nullable_absent", present: []int64{100, 101}, mutate: func(s *schemapb.CollectionSchema) {
+			s.StructArrayFields = []*schemapb.StructArrayFieldSchema{{FieldID: 200, Nullable: true, Fields: []*schemapb.FieldSchema{
+				{FieldID: 201, Name: "a", ElementNullable: true}, {FieldID: 202, Name: "b", ElementNullable: true},
+			}}}
+		}, want: []int64{0, 1, 100, 101}},
+		{name: "non_nullable_struct_absent", present: []int64{100, 101}, mutate: func(s *schemapb.CollectionSchema) {
+			s.StructArrayFields = []*schemapb.StructArrayFieldSchema{{FieldID: 200, Fields: []*schemapb.FieldSchema{
+				{FieldID: 201, Name: "a", ElementNullable: true}, {FieldID: 202, Name: "b", ElementNullable: true},
+			}}}
+		}, errText: "no binlog for struct field:a"},
 		{name: "partial_struct_rejected", present: []int64{100, 101, 201}, mutate: func(s *schemapb.CollectionSchema) {
 			s.StructArrayFields = []*schemapb.StructArrayFieldSchema{{FieldID: 200, Nullable: true, Fields: []*schemapb.FieldSchema{
 				{FieldID: 201, Name: "a"}, {FieldID: 202, Name: "b"},
@@ -2043,6 +2088,125 @@ func TestStorageV3Reader_BackupFieldSelection(t *testing.T) {
 	}
 	require.Len(t, target.Fields, 5, "keep the full target schema for downstream filling")
 	require.True(t, target.GetEnableDynamicField())
+}
+
+func TestStorageV3Reader_StoredNullDefaults(t *testing.T) {
+	paramtable.Init()
+	for _, format := range []string{"vortex", "parquet"} {
+		t.Run(format, func(t *testing.T) {
+			ctx := context.Background()
+			root := t.TempDir()
+			cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: root}
+			source := typeutil.AppendSystemFields(&schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				{FieldID: 101, Name: "value", DataType: schemapb.DataType_Int64, Nullable: true},
+			}})
+			group := storagecommon.ColumnGroup{GroupID: 0}
+			for i, field := range source.GetFields() {
+				group.Columns = append(group.Columns, i)
+				group.Fields = append(group.Fields, field.GetFieldID())
+			}
+			segmentPath := storage.SegmentManifestBasePath(root, 1, 2, 3)
+			writer, err := storage.NewPackedRecordBatchWriter(segmentPath, source, 0, 0,
+				[]storagecommon.ColumnGroup{group}, cfg, nil, format, []string{format})
+			require.NoError(t, err)
+			defer writer.Abort()
+			var values []*storage.Value
+			for i, value := range []any{nil, int64(0), int64(5)} {
+				values = append(values, &storage.Value{Value: map[int64]any{
+					0: int64(i), 1: int64(100), 100: int64(i), 101: value,
+				}})
+			}
+			record, err := storage.ValueSerializer(values, source)
+			require.NoError(t, err)
+			defer record.Release()
+			require.NoError(t, writer.Write(record))
+			output, err := writer.Close()
+			require.NoError(t, err)
+			defer output.Destroy()
+			manifest, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(segmentPath, packed.ManifestEarliest),
+				cfg, &packed.ManifestUpdates{NewFiles: output})
+			require.NoError(t, err)
+
+			defaultValue := &schemapb.ValueField{Data: &schemapb.ValueField_LongData{LongData: 42}}
+			for _, tc := range []struct {
+				name         string
+				nullable     bool
+				defaultValue *schemapb.ValueField
+				wantFirst    any
+				wantErr      bool
+			}{
+				{name: "nullable_default", nullable: true, defaultValue: defaultValue, wantFirst: int64(42)},
+				{name: "nullable_no_default", nullable: true},
+				{name: "required_no_default", wantErr: true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					target := typeutil.Clone(source)
+					field := typeutil.GetField(target, 101)
+					field.Nullable = tc.nullable
+					field.DefaultValue = tc.defaultValue
+					before := typeutil.Clone(target)
+					r, err := NewStorageV3ManifestReader(ctx, storage.NewLocalChunkManager(), target, cfg,
+						manifest, 0, math.MaxUint64, 1024, SourceEncryption{}, nil, 0, nil)
+					require.NoError(t, err)
+					defer r.Close()
+					require.Equal(t, before, target, "reader must not mutate the task's target schema")
+					require.Equal(t, field.GetNullable(), typeutil.GetField(r.schema, 101).GetNullable(),
+						"logical conversion must retain target nullability")
+					var got []any
+					for {
+						data, err := r.Read()
+						if tc.wantErr {
+							require.Error(t, err, "stored NULL cannot be read with a non-nullable schema")
+							require.NotErrorIs(t, err, io.EOF)
+							require.Nil(t, data)
+							return
+						}
+						if err == io.EOF {
+							break
+						}
+						require.NoError(t, err)
+						for i := 0; i < data.GetRowNum(); i++ {
+							require.Equal(t, int64(len(got)), data.Data[100].GetRow(i))
+							got = append(got, data.Data[101].GetRow(i))
+						}
+					}
+					require.Equal(t, []any{tc.wantFirst, int64(0), int64(5)}, got)
+				})
+			}
+		})
+	}
+}
+
+func TestStorageV3Reader_DeserializeFailureClosesReader(t *testing.T) {
+	paramtable.Init()
+	source := typeutil.AppendSystemFields(&schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "value", DataType: schemapb.DataType_VarChar},
+	}})
+	record, err := storage.ValueSerializer([]*storage.Value{{Value: map[int64]any{
+		0: int64(1), 1: int64(100), 100: int64(1), 101: "invalid int64",
+	}}}, source)
+	require.NoError(t, err)
+	owner := &storageV3DeltaRecordReader{record: record}
+	defer owner.Close()
+	target := typeutil.Clone(source)
+	typeutil.GetField(target, 101).DataType = schemapb.DataType_Int64
+	r := newReader(context.Background(), nil, target, nil, storage.StorageV3, 1024)
+	r.dr = storage.NewDeserializeReader(owner, func(record storage.Record, values []*storage.Value) error {
+		return storage.ValueDeserializerWithSchema(record, values, target, true)
+	})
+	defer r.Close()
+
+	data, err := r.Read()
+	require.Error(t, err)
+	require.NotErrorIs(t, err, io.EOF)
+	require.Nil(t, data)
+	require.Nil(t, r.dr)
+	require.Nil(t, owner.record, "failed read must release the borrowed Arrow record")
+	next, nextErr := r.Read()
+	require.Nil(t, next)
+	require.Same(t, err, nextErr, "retry must not skip the rejected batch")
 }
 
 func TestStorageV3Reader_ManifestFieldSelectionErrors(t *testing.T) {
@@ -2178,8 +2342,6 @@ func TestStorageV3Reader_CMEKWithoutTextUsesPackedReaderContext(t *testing.T) {
 	// source/target key lookup belongs to a per-segment reader anymore.
 	parsePatch := mockey.Mock(hookutil.GetEzIDByImportEzk).Return(int64(0), merr.ErrServiceInternal).Build()
 	defer parsePatch.UnPatch()
-	contextPatch := mockey.Mock(hookutil.GetCPluginContextByEzID).Return(nil, merr.ErrServiceInternal).Build()
-	defer contextPatch.UnPatch()
 	encryptionPatch := mockey.Mock(hookutil.IsClusterEncryptionEnabled).Return(true).Build()
 	defer encryptionPatch.UnPatch()
 	fieldIDsPatch := mockey.Mock(packed.GetManifestFieldIDs).
@@ -2245,7 +2407,6 @@ func TestStorageV3Reader_CMEKWithoutTextUsesPackedReaderContext(t *testing.T) {
 		})
 	}
 	require.Zero(t, parsePatch.Times())
-	require.Zero(t, contextPatch.Times())
 }
 
 func TestStorageV3Reader_CMEKWithTextIsUnsupported(t *testing.T) {
@@ -2559,6 +2720,7 @@ func TestStorageV3Reader_SourceTimestampInvariant(t *testing.T) {
 				arrowPK := arrow.PrimitiveTypes.Int64
 				if pkType == schemapb.DataType_VarChar {
 					pk, arrowPK = "key", arrow.BinaryTypes.String
+					schema.Fields[0].TypeParams = []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "64"}}
 				}
 				builder := array.NewRecordBuilder(memory.DefaultAllocator, arrow.NewSchema([]arrow.Field{
 					{Name: "row_id", Type: arrow.PrimitiveTypes.Int64},
@@ -2685,7 +2847,7 @@ func TestStorageV3Reader_ReadFailurePaths(t *testing.T) {
 			schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 			}}
-			r := newReader(context.Background(), nil, schema, nil, storage.StorageV3, 1, "")
+			r := newReader(context.Background(), nil, schema, nil, storage.StorageV3, 1)
 			r.snapshotSource = &internalpb.SnapshotImportSource{Version: 1, SourceCommitTimestamp: 200}
 			owner := &timestampValueReader{}
 			r.dr = owner
@@ -2768,7 +2930,7 @@ func TestStorageV3Reader_DeleteFilterRequiresPrimaryKey(t *testing.T) {
 func TestBinlogReader_InitDependencyErrors(t *testing.T) {
 	paramtable.Init()
 	type chunkManager struct{ storage.ChunkManager }
-	for _, name := range []string{"list_insert", "ez_id", "plugin_context", "open_reader", "walk_delta", "read_delta", "delete_filter", "no_delta"} {
+	for _, name := range []string{"list_insert", "open_reader", "walk_delta", "read_delta", "delete_filter", "no_delta"} {
 		t.Run(name, func(t *testing.T) {
 			cause := errors.New("injected dependency failure")
 			r := &reader{
@@ -2786,20 +2948,6 @@ func TestBinlogReader_InitDependencyErrors(t *testing.T) {
 			listPatch := mockey.Mock(listInsertLogs).Return(map[int64][]string{0: {"row_id"}, 1: {"timestamp"}, 100: {"pk"}}, listErr).Build()
 			defer listPatch.UnPatch()
 
-			if name == "ez_id" || name == "plugin_context" || name == "no_delta" {
-				r.importEz = "source-key"
-				var ezErr, pluginErr error
-				if name == "ez_id" {
-					ezErr = cause
-				}
-				if name == "plugin_context" {
-					pluginErr = cause
-				}
-				ezPatch := mockey.Mock(hookutil.GetEzIDByImportEzk).Return(int64(10), ezErr).Build()
-				defer ezPatch.UnPatch()
-				pluginPatch := mockey.Mock(hookutil.GetCPluginContextByEzID).Return(&indexcgopb.StoragePluginContext{}, pluginErr).Build()
-				defer pluginPatch.UnPatch()
-			}
 			if name == "open_reader" {
 				openPatch := mockey.Mock(storage.NewBinlogRecordReader).Return(nil, cause).Build()
 				defer openPatch.UnPatch()
@@ -3030,7 +3178,7 @@ func TestBinlogReaderReadFilterResults(t *testing.T) {
 			defer owner.Close()
 			// A small buffer exercises repeated Read calls, including filtered
 			// prefixes/tails. Do not prescribe batch sizes or empty batches.
-			r := newReader(context.Background(), nil, schema, nil, storage.StorageV1, 1, "")
+			r := newReader(context.Background(), nil, schema, nil, storage.StorageV1, 1)
 			r.dr = storage.NewDeserializeReader(owner, func(rec storage.Record, dst []*storage.Value) error {
 				return storage.ValueDeserializerWithSchema(rec, dst, schema, true)
 			})
@@ -3153,7 +3301,7 @@ func TestSnapshotV2PreparationValidation(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			segment := valid()
 			budget := int64(1 << 20)
-			r := newReader(context.Background(), nil, schema, nil, storage.StorageV2, 1024, "")
+			r := newReader(context.Background(), nil, schema, nil, storage.StorageV2, 1024)
 			switch mode {
 			case "empty":
 				segment.Binlogs = nil
@@ -3200,7 +3348,7 @@ func TestSnapshotV2PreparationValidation(t *testing.T) {
 			}
 		})
 	}
-	r := newReader(context.Background(), nil, schema, nil, storage.StorageV2, 1024, "")
+	r := newReader(context.Background(), nil, schema, nil, storage.StorageV2, 1024)
 	input, err := r.prepareStorageV2Snapshot(valid(), 1<<20)
 	require.NoError(t, err)
 	_, err = r.prepareStorageV2Snapshot(valid(), input.bytes)
@@ -3409,7 +3557,7 @@ func TestSnapshotV2ReaderFailureBoundaries(t *testing.T) {
 					&schemapb.FieldSchema{FieldID: 102, Name: "default", DataType: schemapb.DataType_Int64, DefaultValue: &schemapb.ValueField{Data: &schemapb.ValueField_LongData{LongData: 42}}},
 					&schemapb.FieldSchema{FieldID: 103, Name: "$meta", DataType: schemapb.DataType_JSON, IsDynamic: true})
 				before := proto.Clone(schema)
-				r := newReader(context.Background(), nil, schema, cfg, storage.StorageV2, 1024, "")
+				r := newReader(context.Background(), nil, schema, cfg, storage.StorageV2, 1024)
 				input, err := r.prepareStorageV2Snapshot(segment, budget)
 				require.NoError(t, err)
 				require.Len(t, input.schema.Fields, 3)

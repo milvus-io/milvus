@@ -43,6 +43,7 @@ func deleteGroupCleanup(t *testing.T, m *Meta, collectionID, groupID int64) {
 		aborted := group.Clone()
 		aborted.State = model.SegmentChangeStateAborted
 		require.NoError(t, m.UpdateSegmentChangeGroup(ctx, aborted))
+		require.NoError(t, m.ReclaimSegmentChangeGroup(ctx, aborted))
 	}
 	require.NoError(t, m.DeleteSegmentChangeGroup(ctx, collectionID, groupID))
 }
@@ -71,6 +72,59 @@ func TestMeta_AddGetSegmentChangeGroup(t *testing.T) {
 	groups := m.GetSegmentChangeGroupsByCollection(ctx, 10)
 	require.Len(t, groups, 1)
 	require.Empty(t, m.GetSegmentChangeGroupsByCollection(ctx, 11))
+}
+
+func TestChangeGroupProjectionIsCollectionScoped(t *testing.T) {
+	m, err := NewMemoryMeta(t)
+	require.NoError(t, err)
+	ctx := t.Context()
+	for _, id := range []int64{1, 2, 3} {
+		g := NewTestGroup()
+		g.GroupID, g.SourceJobID = id, id
+		g.CollectionID = id
+		g.NewSegmentIDs, g.SupersededSegmentIDs = []int64{100 + id}, nil
+		require.NoError(t, m.AddSegmentChangeGroup(ctx, g))
+		if id == 2 {
+			g.State = model.SegmentChangeStateAborted
+			require.NoError(t, m.UpdateSegmentChangeGroup(ctx, g))
+		}
+	}
+	_, all := m.SelectSegmentsWithUnpublishedGroups(ctx, 1)
+	require.Len(t, all, 1)
+	require.EqualValues(t, 1, all[0].GroupID)
+	_, all = m.SelectSegmentsWithUnpublishedGroups(ctx, 2)
+	require.Len(t, all, 1)
+	require.EqualValues(t, 2, all[0].GroupID)
+}
+
+func TestMeta_RowStatisticsExcludePrivateProducerOutputs(t *testing.T) {
+	for _, source := range []model.SegmentChangeSource{
+		model.SegmentChangeSourceImportJob, model.SegmentChangeSourceCopySegment,
+		model.SegmentChangeSourceCDCReplicated, model.SegmentChangeSourceExternalRefresh,
+	} {
+		t.Run(source.String(), func(t *testing.T) {
+			m, err := NewMemoryMeta(t)
+			require.NoError(t, err)
+			ctx := t.Context()
+			for _, info := range []*datapb.SegmentInfo{
+				{ID: 1001, CollectionID: 10, PartitionID: 100, State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, NumOfRows: 300, IsInvisible: true},
+				{ID: 2001, CollectionID: 10, PartitionID: 100, State: commonpb.SegmentState_Growing, Level: datapb.SegmentLevel_L1, NumOfRows: 100},
+			} {
+				require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(info)))
+			}
+			group := NewTestGroup()
+			group.Source, group.SupersededSegmentIDs = source, nil
+			require.NoError(t, m.AddSegmentChangeGroup(ctx, group))
+			for _, state := range []model.SegmentChangeState{model.SegmentChangeStateStaged, model.SegmentChangeStateReady, model.SegmentChangeStateAborted} {
+				group.State = state
+				if state != model.SegmentChangeStateStaged {
+					require.NoError(t, m.UpdateSegmentChangeGroup(ctx, group))
+				}
+				require.EqualValues(t, 100, m.GetNumRowsOfCollection(ctx, 10))
+				require.EqualValues(t, 100, m.GetNumRowsOfPartition(ctx, 10, 100))
+			}
+		})
+	}
 }
 
 func TestMeta_AddSegmentChangeGroup_RejectsConflicts(t *testing.T) {
@@ -183,12 +237,14 @@ func TestMeta_UpdateSegmentsInfoAndChangeGroups_Publish(t *testing.T) {
 	// Seeded meta: staged member 1001 (invisible), superseded 2001 (visible).
 	for _, seg := range []*SegmentInfo{
 		NewSegmentInfo(&datapb.SegmentInfo{
-			ID: 1001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+			NumOfRows: 42,
+			ID:        1001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
 			State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, IsInvisible: true,
 			Binlogs: []*datapb.FieldBinlog{{FieldID: 100}},
 		}),
 		NewSegmentInfo(&datapb.SegmentInfo{
-			ID: 2001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+			NumOfRows: 42,
+			ID:        2001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
 			State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
 			Binlogs: []*datapb.FieldBinlog{{FieldID: 100}},
 		}),
@@ -201,6 +257,8 @@ func TestMeta_UpdateSegmentsInfoAndChangeGroups_Publish(t *testing.T) {
 
 	assertProjection := func(wantID int64) {
 		t.Helper()
+		require.EqualValues(t, 42, m.GetNumRowsOfCollection(ctx, group.CollectionID))
+		require.EqualValues(t, 42, m.GetNumRowsOfPartition(ctx, group.CollectionID, group.PartitionID))
 		projection, err := m.LoadableProjection(ctx, group.CollectionID, nil)
 		require.NoError(t, err)
 		require.Len(t, projection, 1)
@@ -265,11 +323,13 @@ func TestMeta_UpdateSegmentsInfoAndChangeGroupsAndDataView_Publish(t *testing.T)
 	// Seeded meta: staged member 1001 (invisible), superseded 2001 (visible).
 	for _, seg := range []*SegmentInfo{
 		NewSegmentInfo(&datapb.SegmentInfo{
-			ID: 1001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+			NumOfRows: 42,
+			ID:        1001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
 			State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, IsInvisible: true,
 		}),
 		NewSegmentInfo(&datapb.SegmentInfo{
-			ID: 2001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+			NumOfRows: 42,
+			ID:        2001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
 			State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
 		}),
 	} {
@@ -294,7 +354,7 @@ func TestMeta_UpdateSegmentsInfoAndChangeGroupsAndDataView_Publish(t *testing.T)
 	require.NotNil(t, view)
 
 	// Publish: member flip + commit_ts + superseded Dropped + group COMMITTED +
-	// the DataView snapshot, all in one catalog txn.
+	// the DataView snapshot, in one composite write.
 	committed := ready.Clone()
 	committed.State = model.SegmentChangeStateCommitted
 	committed.CommitTS = 500
@@ -426,7 +486,8 @@ func TestMeta_UpdateSegmentsInfoAndChangeGroups_OwnershipChecks(t *testing.T) {
 
 	for _, seg := range []*SegmentInfo{
 		NewSegmentInfo(&datapb.SegmentInfo{
-			ID: 2001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+			NumOfRows: 42,
+			ID:        2001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
 			State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
 		}),
 	} {
@@ -514,11 +575,13 @@ func TestMeta_UpdateSegmentsInfoAndChangeGroups_SupersededAlreadyDropped(t *test
 	ctx := context.Background()
 
 	require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
-		ID: 1001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+		NumOfRows: 42,
+		ID:        1001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
 		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, IsInvisible: true,
 	})))
 	require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
-		ID: 2001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+		NumOfRows: 42,
+		ID:        2001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
 		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
 	})))
 
@@ -554,7 +617,8 @@ func TestMeta_LoadSegmentChangeGroups_L0ExemptionPersistedStable(t *testing.T) {
 	ctx := context.Background()
 
 	require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
-		ID: 4001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+		NumOfRows: 42,
+		ID:        4001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
 		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L0,
 	})))
 
@@ -592,11 +656,13 @@ func TestMeta_PublishRequiresVisibleMembers(t *testing.T) {
 		m, err := NewMemoryMeta(t)
 		require.NoError(t, err)
 		require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
-			ID: 1001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+			NumOfRows: 42,
+			ID:        1001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
 			State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, IsInvisible: true,
 		})))
 		require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
-			ID: 2001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+			NumOfRows: 42,
+			ID:        2001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
 			State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
 		})))
 		group := NewTestGroup()
@@ -727,8 +793,10 @@ func TestMeta_UpdateSegmentsInfoAndChangeGroups_SaveBinlogStale(t *testing.T) {
 	})
 
 	t.Run("already-flushed target maps to no-op (C16)", func(t *testing.T) {
+		// Keep the stale target independent of group 1 from the prior subtest.
 		require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
-			ID: 1001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+			NumOfRows: 42,
+			ID:        1004, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
 			State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
 		})))
 		group := NewTestGroup()
@@ -744,7 +812,7 @@ func TestMeta_UpdateSegmentsInfoAndChangeGroups_SaveBinlogStale(t *testing.T) {
 		ready.State = model.SegmentChangeStateReady
 		err := m.UpdateSegmentsInfoAndChangeGroups(ctx,
 			[]metastore.UpdateAction{metastore.SaveSegmentChangeGroup(ready)},
-			UpdateBinlogsFromSaveBinlogPathsOperator(1001, nil, nil, nil, nil),
+			UpdateBinlogsFromSaveBinlogPathsOperator(1004, nil, nil, nil, nil),
 		)
 		require.NoError(t, err)
 		require.Equal(t, model.SegmentChangeStateReady, m.GetSegmentChangeGroup(ctx, 10, 2).State)
@@ -761,7 +829,8 @@ func TestMeta_UpdateSegmentChangeGroup_PreservesL0Exemption(t *testing.T) {
 	ctx := context.Background()
 
 	require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
-		ID: 4001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+		NumOfRows: 42,
+		ID:        4001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
 		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L0,
 	})))
 
@@ -861,11 +930,13 @@ func TestMeta_PublishRequiresSupersededRetired(t *testing.T) {
 	ctx := context.Background()
 
 	require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
-		ID: 1001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+		NumOfRows: 42,
+		ID:        1001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
 		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, IsInvisible: true,
 	})))
 	require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
-		ID: 2001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+		NumOfRows: 42,
+		ID:        2001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
 		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
 	})))
 
@@ -905,11 +976,13 @@ func TestMeta_PublishSupersededParentGcResidue(t *testing.T) {
 	ctx := context.Background()
 
 	require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
-		ID: 1001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+		NumOfRows: 42,
+		ID:        1001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
 		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, IsInvisible: true,
 	})))
 	require.NoError(t, m.AddSegment(ctx, NewSegmentInfo(&datapb.SegmentInfo{
-		ID: 2001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+		NumOfRows: 42,
+		ID:        2001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
 		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
 	})))
 
@@ -973,7 +1046,8 @@ func TestMeta_UpdateSegmentsInfoAndChangeGroups_OneTxnConflictingCreates(t *test
 
 	for _, seg := range []*SegmentInfo{
 		NewSegmentInfo(&datapb.SegmentInfo{
-			ID: 2001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+			NumOfRows: 42,
+			ID:        2001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
 			State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
 		}),
 	} {
@@ -1069,16 +1143,19 @@ func TestMeta_AddSegmentChangeGroup_AntiDuplication(t *testing.T) {
 
 	for _, seg := range []*SegmentInfo{
 		NewSegmentInfo(&datapb.SegmentInfo{
-			ID: 2001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+			NumOfRows: 42,
+			ID:        2001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
 			State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
 		}),
 		NewSegmentInfo(&datapb.SegmentInfo{
-			ID: 3001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+			NumOfRows: 42,
+			ID:        3001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
 			State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
 		}),
 		// L0 superseded parent, used for the L0 exemption below.
 		NewSegmentInfo(&datapb.SegmentInfo{
-			ID: 4001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+			NumOfRows: 42,
+			ID:        4001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
 			State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L0,
 		}),
 	} {
@@ -1171,7 +1248,8 @@ func TestMeta_LoadSegmentChangeGroups_ConflictFailClosed(t *testing.T) {
 
 	for _, seg := range []*SegmentInfo{
 		NewSegmentInfo(&datapb.SegmentInfo{
-			ID: 2001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+			NumOfRows: 42,
+			ID:        2001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
 			State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1,
 		}),
 	} {

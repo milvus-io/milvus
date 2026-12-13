@@ -41,13 +41,17 @@ const (
 
 // quotaConfig is configuration for quota and limitations.
 type quotaConfig struct {
-	QuotaAndLimitsEnabled      ParamItem `refreshable:"false"`
-	QuotaCenterCollectInterval ParamItem `refreshable:"false"`
-	FactorChangeThreshold      ParamItem `refreshable:"true"`
-	ForceDenyAllDDL            ParamItem `refreshable:"true"`
-	AllocRetryTimes            ParamItem `refreshable:"false"`
-	AllocWaitInterval          ParamItem `refreshable:"false"`
-	ComplexDeleteLimitEnable   ParamItem `refreshable:"false"`
+	QuotaAndLimitsEnabled        ParamItem `refreshable:"false"`
+	QuotaCenterCollectInterval   ParamItem `refreshable:"false"`
+	CollectionStatsCacheEnabled  ParamItem `refreshable:"true"`
+	LocalQuotaCalculationEnabled ParamItem `refreshable:"true"`
+	VersionedRatesEnabled        ParamItem `refreshable:"false"`
+	IncrementalRatesEnabled      ParamItem `refreshable:"true"`
+	FactorChangeThreshold        ParamItem `refreshable:"true"`
+	ForceDenyAllDDL              ParamItem `refreshable:"true"`
+	AllocRetryTimes              ParamItem `refreshable:"false"`
+	AllocWaitInterval            ParamItem `refreshable:"false"`
+	ComplexDeleteLimitEnable     ParamItem `refreshable:"false"`
 
 	// ddl
 	DDLLimitEnabled   ParamItem `refreshable:"true"`
@@ -138,10 +142,13 @@ type quotaConfig struct {
 	TtProtectionEnabled                   ParamItem `refreshable:"true"`
 	MaxTimeTickDelay                      ParamItem `refreshable:"true"`
 	MemProtectionEnabled                  ParamItem `refreshable:"true"`
+	MemProtectionDenyAllLoaded            ParamItem `refreshable:"true"`
 	DataNodeMemoryLowWaterLevel           ParamItem `refreshable:"true"`
 	DataNodeMemoryHighWaterLevel          ParamItem `refreshable:"true"`
 	QueryNodeMemoryLowWaterLevel          ParamItem `refreshable:"true"`
 	QueryNodeMemoryHighWaterLevel         ParamItem `refreshable:"true"`
+	QueryNodeMemoryAvgLowWaterLevel       ParamItem `refreshable:"true"`
+	QueryNodeMemoryAvgHighWaterLevel      ParamItem `refreshable:"true"`
 	GrowingSegmentsSizeProtectionEnabled  ParamItem `refreshable:"true"`
 	GrowingSegmentsSizeMinRateRatio       ParamItem `refreshable:"true"`
 	GrowingSegmentsSizeLowWaterLevel      ParamItem `refreshable:"true"`
@@ -175,6 +182,18 @@ func (p *quotaConfig) init(base *BaseTable) {
 		Export:       true,
 	}
 	p.QuotaAndLimitsEnabled.Init(base.mgr)
+
+	p.CollectionStatsCacheEnabled = ParamItem{Key: "quotaAndLimits.collectionStatsCacheEnabled", Version: "3.0.0", DefaultValue: "false", Doc: "DataCoord: cache per-collection quota statistics and recompute only changed collections; disable to use the full-scan reference.", Export: true}
+	p.CollectionStatsCacheEnabled.Init(base.mgr)
+
+	p.LocalQuotaCalculationEnabled = ParamItem{Key: "quotaAndLimits.localQuotaCalculationEnabled", Version: "3.0.0", DefaultValue: "false", Doc: "MixCoord: recompute quota policies from changed local metadata and statistics. Requires collectionStatsCacheEnabled.", Export: true}
+	p.LocalQuotaCalculationEnabled.Init(base.mgr)
+
+	p.VersionedRatesEnabled = ParamItem{Key: "quotaAndLimits.versionedRatesEnabled", Version: "3.0.0", DefaultValue: "false", Doc: "Startup setting on coordinators and proxies: negotiate versioned quota snapshots and enforce their ordering. Enable everywhere before enabling deltas.", Export: true}
+	p.VersionedRatesEnabled.Init(base.mgr)
+
+	p.IncrementalRatesEnabled = ParamItem{Key: "quotaAndLimits.incrementalRatesEnabled", Version: "3.0.0", DefaultValue: "false", Doc: "Send the latest quota delta when a proxy is at its base version, otherwise a full snapshot. Validate full snapshot capacity first.", Export: true}
+	p.IncrementalRatesEnabled.Init(base.mgr)
 
 	const defaultInterval = "3.0"
 	p.QuotaCenterCollectInterval = ParamItem{
@@ -1520,9 +1539,10 @@ broker envelope.`,
 		DefaultValue: "16777216", // 16 MiB, the unit is byte
 		Doc: `maximum protobuf size of each Proxy-side materialized delete message, in bytes,
 for both delete and upsert tombstones; -1 means no limit. The check runs after
-primary keys and timestamps are materialized and routed to a vchannel. It does
-not include later streaming-message properties, encryption expansion, chunk
-markers, or the broker envelope.`,
+primary keys and Proxy timestamps are routed to a vchannel. Upsert splits delete
+effects within one logical message and checks their expanded DeleteRequest size
+before allInsertedKeys compaction. The limit excludes later streaming-message
+properties, encryption expansion, chunk markers, or the broker envelope.`,
 		Export: true,
 	}
 	p.MaxDeleteSize.Init(base.mgr)
@@ -1593,6 +1613,17 @@ When memory usage < memoryLowWaterLevel, no action.`,
 		Export: true,
 	}
 	p.MemProtectionEnabled.Init(base.mgr)
+
+	p.MemProtectionDenyAllLoaded = ParamItem{
+		Key:          "quotaAndLimits.limitWriting.memProtection.denyAllLoadedCollections",
+		Version:      "3.0.3",
+		DefaultValue: "true",
+		Doc: `When a QueryNode or StreamingNode reaches queryNodeMemoryHighWaterLevel:
+true: reject dml requests to all loaded collections;
+false: reject dml requests only to the collections loaded on that node.`,
+		Export: false,
+	}
+	p.MemProtectionDenyAllLoaded.Init(base.mgr)
 
 	lowWaterLevel := fmt.Sprintf("%f", defaultLowWaterLevel)
 	highWaterLevel := fmt.Sprintf("%f", defaultHighWaterLevel)
@@ -1685,6 +1716,54 @@ When memory usage < memoryLowWaterLevel, no action.`,
 		Export: true,
 	}
 	p.QueryNodeMemoryHighWaterLevel.Init(base.mgr)
+
+	avgLowWaterLevel := fmt.Sprintf("%f", defaultLowWaterLevel)
+	avgHighWaterLevel := fmt.Sprintf("%f", defaultHighWaterLevel)
+
+	p.QueryNodeMemoryAvgLowWaterLevel = ParamItem{
+		Key:          "quotaAndLimits.limitWriting.memProtection.queryNodeMemoryAvgLowWaterLevel",
+		Version:      "3.0.6",
+		DefaultValue: avgLowWaterLevel,
+		Formatter: func(v string) string {
+			if !p.MemProtectionEnabled.GetAsBool() {
+				return avgLowWaterLevel
+			}
+			level := getAsFloat(v)
+			// (0, 1]
+			if level <= 0 || level > 1 {
+				return avgLowWaterLevel
+			}
+			return v
+		},
+		Doc: `(0, 1], low water level of the average memory usage over the QueryNodes
+that serve a collection, weighted by node memory.
+queryNodeMemoryLowWaterLevel/HighWaterLevel still apply to each QueryNode.`,
+		Export: true,
+	}
+	p.QueryNodeMemoryAvgLowWaterLevel.Init(base.mgr)
+
+	p.QueryNodeMemoryAvgHighWaterLevel = ParamItem{
+		Key:          "quotaAndLimits.limitWriting.memProtection.queryNodeMemoryAvgHighWaterLevel",
+		Version:      "3.0.6",
+		DefaultValue: avgHighWaterLevel,
+		Formatter: func(v string) string {
+			if !p.MemProtectionEnabled.GetAsBool() {
+				return avgHighWaterLevel
+			}
+			level := getAsFloat(v)
+			// (0, 1]
+			if level <= 0 || level > 1 {
+				return avgHighWaterLevel
+			}
+			if !p.checkMinMaxLegal(p.QueryNodeMemoryAvgLowWaterLevel.GetAsFloat(), getAsFloat(v)) {
+				return avgHighWaterLevel
+			}
+			return v
+		},
+		Doc:    "(0, 1], high water level of the average memory usage over the QueryNodes that serve a collection",
+		Export: true,
+	}
+	p.QueryNodeMemoryAvgHighWaterLevel.Init(base.mgr)
 
 	p.GrowingSegmentsSizeProtectionEnabled = ParamItem{
 		Key:          "quotaAndLimits.limitWriting.growingSegmentsSizeProtection.enabled",

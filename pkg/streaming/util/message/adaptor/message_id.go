@@ -1,15 +1,12 @@
 package adaptor
 
 import (
-	"fmt"
-
 	"github.com/apache/pulsar-client-go/pulsar"
 	rawKafka "github.com/confluentinc/confluent-kafka-go/kafka"
 	rawWP "github.com/zilliztech/woodpecker/woodpecker/log"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/pkg/v3/mq/common"
-	rawRocksmq "github.com/milvus-io/milvus/pkg/v3/mq/mqimpl/rocksmq/client"
 	"github.com/milvus-io/milvus/pkg/v3/mq/mqimpl/rocksmq/server"
 	mqkafka "github.com/milvus-io/milvus/pkg/v3/mq/msgstream/mqwrapper/kafka"
 	mqpulsar "github.com/milvus-io/milvus/pkg/v3/mq/msgstream/mqwrapper/pulsar"
@@ -133,23 +130,4 @@ func MustGetMessageIDFromMQWrapperIDBytesWithWALName(walName message.WALName, ms
 		panic("unsupported now")
 	}
 	return MustGetMessageIDFromMQWrapperID(commonMsgID)
-}
-
-func MustGetEarliestMessageIDFromMQType(walName commonpb.WALName) (common.MessageID, commonpb.WALName) {
-	switch walName {
-	case commonpb.WALName_Pulsar:
-		pulsarID := pulsar.EarliestMessageID()
-		return mqpulsar.NewPulsarID(pulsarID), commonpb.WALName_Pulsar
-	case commonpb.WALName_RocksMQ:
-		rID := rawRocksmq.EarliestMessageID()
-		return &server.RmqID{MessageID: rID}, commonpb.WALName_RocksMQ
-	case commonpb.WALName_Kafka:
-		kID := int64(rawKafka.OffsetBeginning)
-		return mqkafka.NewKafkaID(kID), commonpb.WALName_Kafka
-	case commonpb.WALName_WoodPecker:
-		wID := rawWP.EarliestLogMessageID()
-		return mqwoodpecker.NewWoodpeckerID(&wID), commonpb.WALName_WoodPecker
-	default:
-		panic(fmt.Sprintf("unsupported mq type %s", walName))
-	}
 }

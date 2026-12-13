@@ -272,12 +272,13 @@ func CreateFieldReaders(ctx context.Context, fileReader *pqarrow.FileReader, sch
 	}
 
 	// this loop is for "are there any fields not provided in the parquet file?"
+	topLevel := lo.KeyBy(schema.GetFields(), func(f *schemapb.FieldSchema) int64 { return f.GetFieldID() })
 	for _, field := range nameToField {
 		// auto-id field, function output field already checked
 		// dynamic field, nullable field, default value field, not provided or provided both ok
 		// element-nullable struct sub-field, filled with null elements
 		if typeutil.IsAutoPKField(field) || field.GetIsDynamic() || field.GetIsFunctionOutput() ||
-			field.GetNullable() || field.GetDefaultValue() != nil || field.GetElementNullable() {
+			field.GetNullable() || field.GetDefaultValue() != nil || (field.GetElementNullable() && topLevel[field.GetFieldID()] == nil) {
 			continue
 		}
 		// the other field must be provided
@@ -285,6 +286,14 @@ func CreateFieldReaders(ctx context.Context, fileReader *pqarrow.FileReader, sch
 			return nil, merr.WrapErrImportFailed(
 				fmt.Sprintf("no parquet field for milvus field '%s'", field.GetName()))
 		}
+	}
+
+	// A file that provides no column of the collection cannot produce a row:
+	// with no column reader, Read would never reach EOF and the import task
+	// would loop forever. A vector field used to make this impossible, since
+	// it is never nullable and must be provided.
+	if len(crs) == 0 {
+		return nil, merr.WrapErrImportFailed("the parquet file provides no field of the collection")
 	}
 
 	mlog.Info(ctx, "create parquet column readers", mlog.Any("readFields", readFields))
@@ -334,6 +343,11 @@ func isArrowDataTypeConvertible(src arrow.DataType, dst arrow.DataType, field *s
 	dstType := dst.ID()
 	// arrow.UINT8 is the byte-backed Arrow representation for fp16/bf16 vectors, not INT8_VECTOR.
 	if isFP16BF16VectorField(field) && dstType == arrow.UINT8 && isArrowFloatingType(srcType) {
+		return true
+	}
+	// A list whose child type is null can represent a batch containing only
+	// null elements, including on a required list column.
+	if !allowFixedSizeList && srcType == arrow.NULL && field.GetDataType() == schemapb.DataType_Array && field.GetElementNullable() {
 		return true
 	}
 	switch srcType {

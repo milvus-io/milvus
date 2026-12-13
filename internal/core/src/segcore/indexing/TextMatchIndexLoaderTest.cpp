@@ -38,7 +38,8 @@
 #include "index/contracts/query/INullReader.h"
 #include "index/contracts/query/ITextMatchReader.h"
 #include "segcore/indexing/TextMatchIndexLoader.h"
-#include "segcore/storagev2translator/StorageV2Config.h"
+#include "storage/LoadConfig.h"
+#include "storage/LoadScheduling.h"
 #include "storage/AsyncLoadExecutor.h"
 #include "storage/LocalFileIOPool.h"
 #include "storage/test_utils/TextPublicationTestUtils.h"
@@ -109,25 +110,25 @@ class TextMatchIndexLoaderTest : public ::testing::Test {
  protected:
     void
     SetUp() override {
-        old_enabled_ = storagev2translator::StorageV2AsyncLoadEnabled();
+        old_enabled_ = milvus::storage::LoadAsyncReadEnabled();
         old_workers_ = storage::GetAsyncLoadThreadPoolSize();
         old_slots_ =
             storage::LoadAdmissionController::GetInstance().CapacitySlots();
         storage::SetAsyncLoadThreadPoolSize(1);
         storage::LoadAdmissionController::GetInstance().SetCapacitySlots(1);
-        storagev2translator::SetStorageV2AsyncLoadEnabled(true);
+        milvus::storage::SetLoadAsyncReadEnabled(true);
     }
     void
     TearDown() override {
         auto& admission = storage::LoadAdmissionController::GetInstance();
         const bool available =
-            admission.TryAcquire({0, 1}, storage::LoadAdmissionPriority::High);
+            admission.TryAcquire({0, 1}, storage::LoadSchedulingPriority::High);
         EXPECT_TRUE(available);
         if (available)
             admission.Release({0, 1});
         admission.SetCapacitySlots(old_slots_);
         storage::SetAsyncLoadThreadPoolSize(old_workers_);
-        storagev2translator::SetStorageV2AsyncLoadEnabled(old_enabled_);
+        milvus::storage::SetLoadAsyncReadEnabled(old_enabled_);
     }
     test::ScopedLoadTransientBudget budget_{64 * 1024 * 1024};
     bool old_enabled_{};
@@ -140,7 +141,7 @@ TEST_F(TextMatchIndexLoaderTest, CachedIndexCreatesRequestReaders) {
     for (const bool packed : {false, true}) {
         const auto stats = fixture.Publish(packed);
         for (const bool async : {false, true}) {
-            storagev2translator::SetStorageV2AsyncLoadEnabled(async);
+            milvus::storage::SetLoadAsyncReadEnabled(async);
             for (const bool warmup : {false, true}) {
                 SCOPED_TRACE(::testing::Message() << packed << async << warmup);
                 auto config = fixture.LoadConfig(stats, true);
@@ -168,7 +169,7 @@ TEST_F(TextMatchIndexLoaderTest, CachedIndexCreatesRequestReaders) {
 }
 
 TEST_F(TextMatchIndexLoaderTest, LegacyResourceEstimateIncludesNullableBitmap) {
-    storagev2translator::SetStorageV2AsyncLoadEnabled(false);
+    milvus::storage::SetLoadAsyncReadEnabled(false);
     storage::text_test::TextPublicationFixture fixture;
     const auto stats = fixture.Publish(false);
     ASSERT_GT(stats.MemSize(), 0);
@@ -204,6 +205,40 @@ TEST_F(TextMatchIndexLoaderTest, LegacyResourceEstimateIncludesNullableBitmap) {
     }
 }
 
+TEST_F(TextMatchIndexLoaderTest, ElementValidityBudgetUsesArrayCapacity) {
+    storage::text_test::TextPublicationFixture fixture;
+    constexpr int64_t rows = 64;
+    constexpr int64_t capacity = 64;
+    const auto expected_extra = TargetBitmap(rows * capacity).size_in_bytes() -
+                                TargetBitmap(rows).size_in_bytes();
+    for (const bool packed : {false, true}) {
+        const auto stats = fixture.Publish(packed);
+        auto element_context = fixture.context;
+        auto& schema = element_context.fieldDataMeta.field_schema;
+        schema.set_name("reviews[body]");
+        schema.set_data_type(proto::schema::Array);
+        schema.set_element_type(proto::schema::VarChar);
+        auto* param = schema.add_type_params();
+        param->set_key("max_capacity");
+        param->set_value(std::to_string(capacity));
+        for (const bool async : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << packed << "/" << async);
+            storage::SetLoadAsyncReadEnabled(async);
+            const auto config = fixture.LoadConfig(stats, true);
+            const TextMatchIndexLoadInfo info{
+                true, 3, 101, "{}", stats.MemSize(), rows, "disable", ""};
+            const TextMatchIndexLoader row_loader(
+                info, fixture.context, config);
+            const TextMatchIndexLoader element_loader(
+                info, element_context, config);
+            EXPECT_EQ(
+                element_loader.EstimatedResources().resident.memory_bytes -
+                    row_loader.EstimatedResources().resident.memory_bytes,
+                static_cast<int64_t>(expected_extra));
+        }
+    }
+}
+
 TEST_F(TextMatchIndexLoaderTest, LegacyReloadPinsModeAndRebindsCancellation) {
     storage::text_test::TextPublicationFixture fixture;
     const auto stats = fixture.Publish(false);
@@ -212,7 +247,7 @@ TEST_F(TextMatchIndexLoaderTest, LegacyReloadPinsModeAndRebindsCancellation) {
     for (const bool mmap : {false, true}) {
         for (const bool planned_async : {false, true}) {
             SCOPED_TRACE(::testing::Message() << mmap << "/" << planned_async);
-            storagev2translator::SetStorageV2AsyncLoadEnabled(planned_async);
+            milvus::storage::SetLoadAsyncReadEnabled(planned_async);
             fs->ResetCounts();
             auto config = fixture.LoadConfig(stats, mmap);
             TextMatchIndexLoader translator(
@@ -220,7 +255,7 @@ TEST_F(TextMatchIndexLoaderTest, LegacyReloadPinsModeAndRebindsCancellation) {
                 fixture.context,
                 config);
             const auto estimate = translator.EstimatedResources();
-            storagev2translator::SetStorageV2AsyncLoadEnabled(!planned_async);
+            milvus::storage::SetLoadAsyncReadEnabled(!planned_async);
             auto first = translator.CreateIndex(nullptr)->CreateReader(nullptr);
             CheckTextReader(*first);
             EXPECT_EQ(fs->async_opens.load() > 0, planned_async);
@@ -401,15 +436,14 @@ TEST_F(TextMatchIndexLoaderTest,
     for (const bool mmap : {false, true}) {
         auto config = fixture.LoadConfig(stats, mmap);
         for (const bool planned_async : {false, true}) {
-            storagev2translator::SetStorageV2AsyncLoadEnabled(planned_async);
+            milvus::storage::SetLoadAsyncReadEnabled(planned_async);
             TextMatchIndexLoader translator(
                 {mmap, 3, 101, "{}", stats.MemSize(), 3, "", ""},
                 fixture.context,
                 config);
             const auto estimate = translator.EstimatedResources();
             for (const bool current_async : {true, false}) {
-                storagev2translator::SetStorageV2AsyncLoadEnabled(
-                    current_async);
+                milvus::storage::SetLoadAsyncReadEnabled(current_async);
                 fs->ResetCounts();
                 auto cells =
                     translator.CreateIndex(nullptr)->CreateReader(nullptr);
@@ -515,13 +549,13 @@ TEST_F(TextMatchIndexLoaderTest,
         ASSERT_TRUE(first->WaitForCallCount(4));
         auto probe = std::make_shared<std::promise<void>>();
         auto ready = probe->get_future();
-        storage::ResolveAsyncLoadExecutor({}, proto::common::LoadPriority::LOW)
+        storage::ResolveLoadExecutor({}, proto::common::LoadPriority::LOW)
             ->add([probe] { probe->set_value(); });
         EXPECT_EQ(ready.wait_for(std::chrono::seconds(5)),
                   std::future_status::ready);
         auto& admission = storage::LoadAdmissionController::GetInstance();
         const bool available =
-            admission.TryAcquire({0, 1}, storage::LoadAdmissionPriority::High);
+            admission.TryAcquire({0, 1}, storage::LoadSchedulingPriority::High);
         EXPECT_FALSE(available);
         if (available)
             admission.Release({0, 1});

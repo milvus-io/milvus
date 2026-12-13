@@ -24,7 +24,7 @@ import requests
 from base.client_v2_pyudf_base import PyUDFClientBase
 from common import common_func as cf
 from common.common_type import CaseLabel
-from common.minio_comm import copy_files_to_minio
+from common.minio_comm import copy_files_to_minio, file_resource_path
 from common.pyudf_helpers import assert_pyudf_deadline
 from pymilvus import (
     AnnSearchRequest,
@@ -480,7 +480,7 @@ class TestMilvusClientPyUDFSearchLifecycle(PyUDFClientBase):
         ],
     )
     def test_pyudf_d2_vector_index_matrix(self, tmp_path, minio_host, minio_bucket, kind, metric, record_property):
-        """target: M2/M3; method: real indexed D2 and decoded-vector oracle; expected: metric and scalar alignment through two reloads."""
+        """target: exact metric control; method: indexed binary fractions; expected: raw scores and PyUDF alignment through two reloads."""
         vectors, query, requested_index, dimensions = _vector_data(kind)
         score_tolerance = {"rel": 1e-5, "abs": 1e-6}
         with self._pyudf_test_environment(tmp_path, minio_host, minio_bucket, MODULE) as (client, control, resource):
@@ -498,15 +498,27 @@ class TestMilvusClientPyUDFSearchLifecycle(PyUDFClientBase):
                 self.insert(client, name, rows[5000:])
                 self.flush(client, name)
                 indexes = self.prepare_index_params(client)[0]
+                index_params = {"M": 16, "efConstruction": 128} if requested_index == "HNSW" else {}
+                exact_refinement = kind in (
+                    DataType.FLOAT_VECTOR,
+                    DataType.FLOAT16_VECTOR,
+                    DataType.BFLOAT16_VECTOR,
+                )
+                if exact_refinement:
+                    # The binary-fraction oracle checks raw metric precision;
+                    # default HNSW refinement may quantize these exact inputs.
+                    index_params["refine_quant_type"] = "NONE"
                 indexes.add_index(
                     "vector",
                     index_type=requested_index,
                     metric_type=metric,
-                    params={"M": 16, "efConstruction": 128} if requested_index == "HNSW" else {},
+                    params=index_params,
                 )
                 self.create_index(client, name, indexes)
                 info = client.describe_index(name, "vector")
                 assert info["state"] == "Finished" and info["indexed_rows"] == 10000, info
+                if exact_refinement:
+                    assert info["refine_quant_type"] == "NONE", info
                 metric_failures = []
                 for reload_id in range(3):
                     start = time.time()
@@ -1827,7 +1839,7 @@ class TestMilvusClientPyUDFSearchLifecycle(PyUDFClientBase):
                 # using a distinct package rather than unsupported hot replacement.
                 package = cf.gen_unique_str("pyudf_snapshot_recovery").lower()
                 recovery_wheel = self._build_wheel(tmp_path, package, module=module).read_bytes()
-                recovery_path = f"pyudf/{resource}-recovery.whl"
+                recovery_path = file_resource_path(f"pyudf/{resource}-recovery.whl")
                 store.put_object(minio_bucket, recovery_path, io.BytesIO(recovery_wheel), len(recovery_wheel))
                 cleanup.callback(store.remove_object, minio_bucket, recovery_path)
                 cleanup.callback(self._remove_file_resource, client, resource)

@@ -129,9 +129,11 @@ func (s *catchupScanner) Do(ctx context.Context) (switchableScanner, error) {
 			// Only the cancellation error will be returned, other error will keep backoff.
 			return nil, err
 		}
+		s.chunkAssembler = message.ChunkAssembler{}
+		s.oldVersionLastConfirmedTracker = nil
 		switchedScanner, err := s.consumeWithScanner(ctx, scanner)
 		if err != nil {
-			if errors.Is(err, message.ErrCorruptedChunk) {
+			if errors.IsAny(err, message.ErrCorruptedChunk, message.ErrCorruptedFrame) {
 				return nil, err
 			}
 			s.logger.Warn(ctx, "scanner consuming was interrpurted with error, start a backoff", mlog.Err(err))
@@ -210,21 +212,39 @@ func (s *catchupScanner) consumeWithScanner(ctx context.Context, scanner walimpl
 				return nil, err
 			}
 			if s.startupBarrier != nil {
+				if s.startupBarrier.stopAtWALSwitch && message.IsWALSwitch(msg) &&
+					message.WALName(message.MustAsImmutableAlterWALMessageV2(msg).Header().TargetWalName) != msg.WALName() {
+					// RecoveryStorage observes this boundary before replacing the
+					// physical leg. Never expose the old end's later probe barrier.
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
 				if !s.startupBarrier.matches(msg) {
 					continue
 				}
 				// This WAB was seeded by exactly this barrier. Older barriers and
 				// TimeTicks cannot switch sources before startup state is captured.
 				ready := s.startupBarrier.resume
+				binding := s.startupBarrier.liveSource
 				s.startupBarrier = nil
 				select {
 				case <-ctx.Done():
 					return nil, ctx.Err()
 				case <-ready:
 				}
-			} else if msg.MessageType() != message.MessageTypeTimeTick && msg.MessageType() != message.MessageTypeMVCCBarrier {
-				// Ordinary catchup switches at a sync confirmation shared with WAB.
-				continue
+				if binding != nil {
+					s.innerWAL, s.writeAheadBuffer = binding()
+				}
+			} else {
+				if !message.IsTimeTickConfirmBarrier(msg) {
+					continue
+				}
+				if msg.IsPersisted() {
+					s.advanceReconnectPosition(msg)
+				}
+				if msg.MessageType() == message.MessageTypeRecoveryBarrier {
+					continue // Ordinary catchup switches only at a sync confirmation shared with WAB.
+				}
 			}
 			if s.writeAheadBuffer == nil {
 				continue
@@ -243,6 +263,18 @@ func (s *catchupScanner) consumeWithScanner(ctx context.Context, scanner walimpl
 				}, nil
 			}
 		}
+	}
+}
+
+func (s *catchupScanner) advanceReconnectPosition(barrier message.ImmutableMessage) {
+	// A linked AlterWAL confirms the old leg through the target leg's anchor.
+	start, err := message.WALSwitchStart(barrier)
+	if err != nil || start == nil || start.WALName() == barrier.WALName() {
+		start = barrier.LastConfirmedMessageID()
+	}
+	if start != nil {
+		s.deliverPolicy = options.DeliverPolicyStartFrom(start)
+		s.exclusiveStartTimeTick = barrier.TimeTick()
 	}
 }
 

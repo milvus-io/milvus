@@ -387,7 +387,10 @@ class TestSparseSearchIndependent(TestMilvusClientV2Base):
         # search
         _search_params = cf.get_search_params_params(index)
         search_params = {"metric_type": "IP", "params": _search_params}
-        search_vectors = cf.gen_sparse_vectors(default_nq)
+        search_vectors = cf.gen_sparse_vectors(default_nq, dim=ct.default_dim)
+        for vector in search_vectors:
+            # Every indexed row contains dimension 0. Keep it above the query pruning threshold.
+            vector[0] = 1.0
         self.search(
             client,
             collection_name,

@@ -38,7 +38,7 @@
 
 namespace milvus {
 
-class ChunkedColumnInterface;
+class ColumnInterface;
 
 struct ElementRowInfo {
     int32_t row_id;
@@ -127,6 +127,11 @@ class IStructElementOffsets {
     RowBitsetToElementBitset(const TargetBitmapView& row_bitset,
                              const TargetBitmapView& valid_row_bitset,
                              int64_t row_start) const = 0;
+
+    // Expand a normalized row selection without allocating a validity bitmap.
+    virtual TargetBitmap
+    RowBitsetToElementBitset(const TargetBitmapView& row_bitset,
+                             int64_t row_start) const;
 
     // Convert row-level bitset to element offsets
     // Returns element IDs for all rows where row_bitset[row_id] is true
@@ -257,6 +262,10 @@ class StructElementOffsetsSealed : public IStructElementOffsets {
                              const TargetBitmapView& valid_row_bitset,
                              int64_t row_start) const override;
 
+    TargetBitmap
+    RowBitsetToElementBitset(const TargetBitmapView& row_bitset,
+                             int64_t row_start) const override;
+
     FixedVector<int32_t>
     RowBitsetToElementOffsets(const TargetBitmapView& row_bitset,
                               int64_t row_start) const override;
@@ -277,7 +286,7 @@ class StructElementOffsetsSealed : public IStructElementOffsets {
                                 TargetBitmapView row_result) const override;
 
     static std::shared_ptr<StructElementOffsetsSealed>
-    BuildFromColumn(const ChunkedColumnInterface& column,
+    BuildFromColumn(const ColumnInterface& column,
                     const FieldMeta& field_meta,
                     int64_t row_count,
                     OpContext* op_ctx = nullptr);
@@ -357,6 +366,10 @@ class StructElementOffsetsGrowing : public IStructElementOffsets {
     std::pair<TargetBitmap, TargetBitmap>
     RowBitsetToElementBitset(const TargetBitmapView& row_bitset,
                              const TargetBitmapView& valid_row_bitset,
+                             int64_t row_start) const override;
+
+    TargetBitmap
+    RowBitsetToElementBitset(const TargetBitmapView& row_bitset,
                              int64_t row_start) const override;
 
     FixedVector<int32_t>

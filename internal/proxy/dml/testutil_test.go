@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"math/rand"
+	"os"
 	"strconv"
 	"sync"
 	"testing"
@@ -19,14 +20,15 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/channelmgr"
 	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
-	"github.com/milvus-io/milvus/internal/proxy/shardclient"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/testutils"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/uniquegenerator"
@@ -183,8 +185,6 @@ type mockTaskNode struct {
 
 func (n *mockTaskNode) GetMetaCache() metacache.Cache        { return n.metaCache }
 func (n *mockTaskNode) MixCoord() types.MixCoordClient       { return nil }
-func (n *mockTaskNode) LBPolicy() shardclient.LBPolicy       { return nil }
-func (n *mockTaskNode) ShardMgr() shardclient.ShardClientMgr { return nil }
 func (n *mockTaskNode) ChMgr() channelmgr.ChannelsMgr        { return nil }
 func (n *mockTaskNode) TsoAllocator() taskmodel.TsoAllocator { return nil }
 
@@ -199,13 +199,15 @@ type mockUpsertNode struct {
 	mockTaskNode
 	tsoAllocator taskmodel.TsoAllocator
 	mixCoord     types.MixCoordClient
-	lbPolicy     shardclient.LBPolicy
+	client       queryclient.Client
 	chMgr        channelmgr.ChannelsMgr
+	// retryOnce replays a failed read once, as Proxy does after a retired view.
+	retryOnce bool
 }
 
 func (n *mockUpsertNode) TsoAllocator() taskmodel.TsoAllocator { return n.tsoAllocator }
 func (n *mockUpsertNode) MixCoord() types.MixCoordClient       { return n.mixCoord }
-func (n *mockUpsertNode) LBPolicy() shardclient.LBPolicy       { return n.lbPolicy }
+func (n *mockUpsertNode) ViewQueryClient() queryclient.Client  { return n.client }
 func (n *mockUpsertNode) ChMgr() channelmgr.ChannelsMgr        { return n.chMgr }
 func (n *mockUpsertNode) query(ctx context.Context, qt *dql.QueryTask, sp trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
 	return nil, segcore.StorageCost{}, merr.WrapErrServiceInternalMsg("mock query not patched")
@@ -213,6 +215,14 @@ func (n *mockUpsertNode) query(ctx context.Context, qt *dql.QueryTask, sp trace.
 
 func (n *mockUpsertNode) ExecuteQuery(ctx context.Context, qt taskmodel.Task, sp trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
 	return n.query(ctx, qt.(*dql.QueryTask), sp)
+}
+
+func (n *mockUpsertNode) RetryRead(ctx context.Context, _, _ string, read func(context.Context) error) error {
+	err := read(ctx)
+	if err != nil && n.retryOnce {
+		return read(ctx)
+	}
+	return err
 }
 
 func constructCollectionSchemaByDataType(collectionName string, fieldName2DataType map[string]schemapb.DataType, primaryFieldName string, autoID bool) *schemapb.CollectionSchema {
@@ -310,4 +320,21 @@ func constructPlaceholderGroup(nq, dim int) *commonpb.PlaceholderGroup {
 			},
 		},
 	}
+}
+
+func TestMain(m *testing.M) {
+	paramtable.Init()
+	os.Exit(m.Run())
+}
+
+type testViewQueryClient struct {
+	queryclient.LegacyClient
+	query func(context.Context, *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error)
+}
+
+func (c *testViewQueryClient) Close()                           {}
+func (c *testViewQueryClient) Legacy() queryclient.LegacyClient { return c }
+func (c *testViewQueryClient) MaxRetries() int                  { return 1 }
+func (c *testViewQueryClient) Query(ctx context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
+	return c.query(ctx, req)
 }

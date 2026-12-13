@@ -35,20 +35,32 @@ func TestFlushWaitsForL1BeforeL0Completion(t *testing.T) {
 			lifecycle := segment.NewSegmentLifecycleWriter(nil, 1)
 			commit := mockey.Mock(mockey.GetMethod(lifecycle, "CommitL1SegmentWithTransformStart")).Return(&viewpb.DataVersion{StreamingVersion: 1}, nil).Build()
 			defer commit.UnPatch()
+			writeL0 := mockey.Mock((*l0materializer.SyncMaterializer).Materialize).Return(nil).Build()
+			defer writeL0.UnPatch()
 			meta := newMaterializationBlockerMeta(1, 100, false)
 			meta.State = streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING
 			module, err := NewModule(ModuleConfig{
 				PChannel: "p1", VChannel: "v1", VChannelMeta: &streamingpb.VChannelMeta{Vchannel: "v1"},
 				Segments: map[int64]*streamingpb.SegmentAssignmentMeta{1: meta}, Runtime: moduleapi.Runtime{Scheduler: scheduler}, SegmentLifecycle: lifecycle,
+				L0Materializer: &l0materializer.SyncMaterializer{},
 			})
 			require.NoError(t, err)
-			raw := message.NewManualFlushMessageBuilderV2().WithVChannel("v1").WithHeader(&message.ManualFlushMessageHeader{}).WithBody(&message.ManualFlushMessageBody{}).MustBuildMutable().WithTimeTick(200).WithLastConfirmed(walimplstest.NewTestMessageID(199)).IntoImmutableMessage(walimplstest.NewTestMessageID(200))
+			flush := message.NewManualFlushMessageBuilderV2().WithVChannel("v1").WithHeader(&message.ManualFlushMessageHeader{}).WithBody(&message.ManualFlushMessageBody{}).MustBuildMutable()
+			if l0First {
+				// The upgrade writer must release an idle Delete blocked by a pre-upgrade growing L1.
+				observeVChannelDelete(t, module, "v1", 150)
+				require.Empty(t, tasks)
+				flush = message.NewFlushAllMessageBuilderV2().WithAllVChannel().WithUnreplicable().
+					WithHeader(&message.FlushAllMessageHeader{}).WithBody(&message.FlushAllMessageBody{}).MustBuildMutable()
+			}
+			raw := flush.WithTimeTick(200).WithLastConfirmed(walimplstest.NewTestMessageID(199)).IntoImmutableMessage(walimplstest.NewTestMessageID(200))
 			tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
 			owner := tracker.Track(raw)
 			retained := owner.Clone()
 			module.ObserveMessage(context.Background(), retained)
 			retained.Release()
 			owner.Release()
+			require.Empty(t, module.RecoverySnapshot().GrowingSegments)
 			require.Len(t, tasks, 2)
 			first, second := 0, 1
 			if l0First {
@@ -59,6 +71,7 @@ func TestFlushWaitsForL1BeforeL0Completion(t *testing.T) {
 				require.Zero(t, tracker.CompletedPoint().TimeTick)
 				require.NoError(t, tasks[second].Execute(context.Background()))
 				require.NoError(t, tasks[first].Execute(context.Background()))
+				require.Equal(t, 1, writeL0.Times())
 			} else {
 				require.NoError(t, tasks[first].Execute(context.Background()))
 				require.Zero(t, tracker.CompletedPoint().TimeTick)

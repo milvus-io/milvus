@@ -18,7 +18,7 @@
 #include <atomic>
 #include <cstddef>
 #include <exception>
-#include <future>
+#include <folly/futures/Future.h>
 #include <memory>
 #include <numeric>
 #include <string>
@@ -32,8 +32,11 @@
 #include "common/Utils.h"
 #include "common/protobuf_utils.h"
 #include "folly/ScopeGuard.h"
+#include "folly/OperationCancelled.h"
+#include "folly/coro/WithCancellation.h"
 #include "glog/logging.h"
 #include "log/Log.h"
+#include "monitor/QueryMetrics.h"
 #include "milvus-storage/common/extend_status.h"
 #include "milvus-storage/common/metadata.h"
 #include "milvus-storage/filesystem/fs.h"
@@ -42,7 +45,6 @@
 #include "segcore/memory_planner.h"
 #include "storage/KeyRetriever.h"
 #include "storage/StatusToErrorCode.h"
-#include "storage/ThreadPool.h"
 #include "storage/ThreadPools.h"
 #include "storage/LoadAdmissionController.h"
 #include "storage/Util.h"
@@ -209,7 +211,7 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
                        prepared_files.size() == remote_files.size(),
                    "[StorageV2] Prepared files must match remote files");
         auto& pool =
-            ThreadPools::GetThreadPool(milvus::PriorityForLoad(priority));
+            ThreadPools::GetExecutor(milvus::PriorityForLoad(priority));
 
         for (size_t file_idx = 0; file_idx < remote_files.size(); ++file_idx) {
             const auto& file = remote_files[file_idx];
@@ -246,7 +248,8 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
                      file);
 
             // Create and submit tasks for each block
-            std::vector<std::future<std::shared_ptr<milvus::ArrowDataWrapper>>>
+            std::vector<
+                folly::SemiFuture<std::shared_ptr<milvus::ArrowDataWrapper>>>
                 futures;
             futures.reserve(blocks.size());
             // A failed submit/read/get must not leave sibling readers running
@@ -258,63 +261,73 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
                 memory_limit / blocks.size(), FILE_SLICE_SIZE.load());
 
             for (const auto& block : blocks) {
-                futures.emplace_back(pool.Submit([block,
-                                                  prepared,
-                                                  file,
-                                                  file_idx,
-                                                  schema,
-                                                  reader_memory_limit]() {
-                    auto result = prepared->MakeReader(
-                        schema,
-                        reader_memory_limit,
-                        milvus::storage::GetArrowReaderProperties());
-                    if (!result.ok()) {
-                        ThrowInfo(milvus::storage::ArrowStatusToErrorCode(
-                                      result.status()),
-                                  "[StorageV2] Failed to create row group "
-                                  "reader: {}",
-                                  result.status().ToString());
-                    }
-                    auto row_group_reader = result.ValueOrDie();
-                    auto close_guard = folly::makeGuard([&row_group_reader]() {
-                        (void)row_group_reader->Close();
-                    });
-                    auto status = row_group_reader->SetRowGroupOffsetAndCount(
-                        block.offset, block.count);
-                    if (!status.ok()) {
-                        ThrowInfo(
-                            milvus::storage::ArrowStatusToErrorCode(status),
-                            "[StorageV2] Failed to set row group offset "
-                            "and count {} and {} with error {}",
-                            block.offset,
-                            block.count,
-                            status.ToString());
-                    }
-                    auto ret = std::make_shared<ArrowDataWrapper>();
-                    for (int64_t i = 0; i < block.count; ++i) {
-                        std::shared_ptr<arrow::Table> table;
-                        auto status =
-                            row_group_reader->ReadNextRowGroup(&table);
-                        if (!status.ok()) {
-                            ThrowInfo(
-                                milvus::storage::ArrowStatusToErrorCode(status),
-                                "[StorageV2] Failed to read row group "
-                                "{} from file {} with error {}",
-                                block.offset + i,
-                                file,
-                                status.ToString());
-                        }
-                        ret->arrow_tables.push_back(
-                            {file_idx,
-                             static_cast<size_t>(block.offset + i),
-                             table});
-                    }
-                    return ret;
-                }));
+                futures.emplace_back(
+                    folly::via(
+                        &pool,
+                        [block,
+                         prepared,
+                         file,
+                         file_idx,
+                         schema,
+                         reader_memory_limit]() {
+                            auto result = prepared->MakeReader(
+                                schema,
+                                reader_memory_limit,
+                                milvus::storage::GetArrowReaderProperties());
+                            if (!result.ok()) {
+                                ThrowInfo(
+                                    milvus::storage::ArrowStatusToErrorCode(
+                                        result.status()),
+                                    "[StorageV2] Failed to create row group "
+                                    "reader: {}",
+                                    result.status().ToString());
+                            }
+                            auto row_group_reader = result.ValueOrDie();
+                            auto close_guard =
+                                folly::makeGuard([&row_group_reader]() {
+                                    (void)row_group_reader->Close();
+                                });
+                            auto status =
+                                row_group_reader->SetRowGroupOffsetAndCount(
+                                    block.offset, block.count);
+                            if (!status.ok()) {
+                                ThrowInfo(
+                                    milvus::storage::ArrowStatusToErrorCode(
+                                        status),
+                                    "[StorageV2] Failed to set row group "
+                                    "offset "
+                                    "and count {} and {} with error {}",
+                                    block.offset,
+                                    block.count,
+                                    status.ToString());
+                            }
+                            auto ret = std::make_shared<ArrowDataWrapper>();
+                            for (int64_t i = 0; i < block.count; ++i) {
+                                std::shared_ptr<arrow::Table> table;
+                                auto status =
+                                    row_group_reader->ReadNextRowGroup(&table);
+                                if (!status.ok()) {
+                                    ThrowInfo(
+                                        milvus::storage::ArrowStatusToErrorCode(
+                                            status),
+                                        "[StorageV2] Failed to read row group "
+                                        "{} from file {} with error {}",
+                                        block.offset + i,
+                                        file,
+                                        status.ToString());
+                                }
+                                ret->arrow_tables.push_back(
+                                    {file_idx,
+                                     static_cast<size_t>(block.offset + i),
+                                     table});
+                            }
+                            return ret;
+                        })
+                        .semi());
             }
 
             for (auto& future : futures) {
-                auto field_data = future.get();
+                auto field_data = std::move(future).get();
                 channel->push(field_data);
             }
         }
@@ -328,13 +341,9 @@ LoadWithStrategy(const std::vector<std::string>& remote_files,
     }
 }
 
-std::vector<CellLoadFuture>
-LoadCellBatchAsync(milvus::OpContext* op_ctx,
-                   std::vector<CellSpec> cell_specs,
-                   BatchReaderFactory reader_factory,
-                   const int64_t memory_limit,
-                   const milvus::proto::common::LoadPriority priority,
-                   CellFinalizeFunc finalize_cell) {
+std::vector<CellLoadBatch>
+PlanCellLoadBatches(std::vector<CellSpec> cell_specs,
+                    const int64_t memory_limit) {
     if (cell_specs.empty()) {
         return {};
     }
@@ -357,20 +366,10 @@ LoadCellBatchAsync(milvus::OpContext* op_ctx,
                    spec.memory_size);
     }
 
-    // Group consecutive, same-key cells into batches for IO merging
-    struct CellBatch {
-        size_t file_idx;
-        int64_t rg_offset;
-        int64_t rg_count;
-        int64_t batch_loaded_memory_bytes = 0;
-        size_t batch_loading_overhead_bytes = 0;
-        std::vector<CellSpec> cells;
-    };
-
     const auto batch_limit_bytes =
         static_cast<size_t>(std::max<int64_t>(memory_limit, 1));
-    std::vector<CellBatch> batches;
-    CellBatch current{};
+    std::vector<CellLoadBatch> batches;
+    CellLoadBatch current{};
 
     for (const auto& spec : cell_specs) {
         const auto cell_loading_overhead_bytes = CellLoadingOverheadBytes(spec);
@@ -406,128 +405,166 @@ LoadCellBatchAsync(milvus::OpContext* op_ctx,
         batches.push_back(std::move(current));
     }
 
-    if (batches.empty()) {
-        return {};
-    }
+    return batches;
+}
 
+namespace {
+
+// Destroy temporary Arrow buffers before the caller releases the batch lease.
+LoadedCellBatch
+ReadCellBatch(OpContext* op_ctx,
+              const CellLoadBatch& batch,
+              const BatchReaderFactory& reader_factory,
+              int64_t reader_memory_limit,
+              const CellFinalizeFunc& finalize_cell) {
+    CheckCancellation(op_ctx, -1, "LoadCellBatchesAsync");
+
+    auto tables_result = reader_factory(
+        batch.file_idx, batch.rg_offset, batch.rg_count, reader_memory_limit);
+    if (!tables_result.ok()) {
+        auto error = milvus_storage::ToSegcoreError(tables_result.status());
+        ThrowInfo(error.get_error_code(),
+                  "[StorageV2] Failed to read batch: {}",
+                  error.what());
+    }
+    auto all_tables = std::move(tables_result).ValueOrDie();
+    AssertInfo(all_tables.size() == static_cast<size_t>(batch.rg_count),
+               "reader returns less tables than expected, "
+               "batch rg "
+               "count: {}, result size: {}",
+               batch.rg_count,
+               all_tables.size());
+    CheckCancellation(op_ctx, -1, "LoadCellBatchesAsync");
+
+    int64_t table_offset = 0;
+    LoadedCellBatch loaded_cells;
+    loaded_cells.reserve(batch.cells.size());
+    for (const auto& cell : batch.cells) {
+        CheckCancellation(op_ctx, -1, "LoadCellBatchesAsync");
+        std::vector<std::shared_ptr<arrow::Table>> cell_tables;
+        cell_tables.reserve(cell.rg_count);
+        for (int64_t i = 0; i < cell.rg_count; ++i) {
+            cell_tables.push_back(std::move(all_tables[table_offset + i]));
+        }
+        table_offset += cell.rg_count;
+        auto chunk = finalize_cell(cell_tables, cell.cid);
+        cell_tables.clear();
+        CheckCancellation(op_ctx, -1, "LoadCellBatchesAsync");
+        loaded_cells.push_back({cell.cid, std::move(chunk)});
+    }
+    return loaded_cells;
+}
+
+}  // namespace
+
+folly::coro::Task<std::vector<LoadedCellBatch>>
+LoadCellBatchesAsync(OpContext* op_ctx,
+                     std::vector<CellSpec> cell_specs,
+                     BatchReaderFactory reader_factory,
+                     int64_t memory_limit,
+                     proto::common::LoadPriority priority,
+                     CellFinalizeFunc finalize_cell) {
+    const auto cell_count = cell_specs.size();
+    auto batches = PlanCellLoadBatches(std::move(cell_specs), memory_limit);
+    if (batches.empty()) {
+        co_return std::vector<LoadedCellBatch>{};
+    }
     LOG_DEBUG(
-        "[StorageV2] LoadCellBatchAsync: {} cells -> {} batches "
+        "[StorageV2] LoadCellBatchesAsync: {} cells -> {} batches "
         "(memory_limit={}MB, budget_capacity={}MB, read_window={}MB)",
-        cell_specs.size(),
+        cell_count,
         batches.size(),
         memory_limit >> 20,
-        milvus::storage::LoadAdmissionController::GetInstance()
-                .CapacityBytes() >>
-            20,
+        storage::LoadAdmissionController::GetInstance().CapacityBytes() >> 20,
         FieldDataReadWindowBytes() >> 20);
 
+    AssertInfo(static_cast<bool>(finalize_cell),
+               "[StorageV2] LoadCellBatchesAsync requires a cell finalizer");
+    const auto caller_token =
+        co_await folly::coro::co_current_cancellation_token;
+    const auto token = folly::cancellation_token_merge(
+        op_ctx ? op_ctx->cancellation_token : folly::CancellationToken{},
+        caller_token);
     const auto pool_priority = milvus::PriorityForLoad(priority);
-    auto& pool = ThreadPools::GetThreadPool(pool_priority);
+    auto& pool = ThreadPools::GetExecutor(pool_priority);
+    auto& budget = storage::LoadAdmissionController::GetInstance();
     const auto budget_priority =
-        milvus::storage::LoadAdmissionPriorityForThreadPool(pool_priority);
-    const auto shared_factory =
-        std::make_shared<BatchReaderFactory>(std::move(reader_factory));
-    const auto shared_finalizer =
-        std::make_shared<CellFinalizeFunc>(std::move(finalize_cell));
-    AssertInfo(static_cast<bool>(*shared_finalizer),
-               "[StorageV2] LoadCellBatchAsync requires a cell finalizer");
-
-    std::vector<CellLoadFuture> futures;
+        storage::LoadAdmissionPriorityForThreadPool(pool_priority);
+    std::vector<folly::SemiFuture<LoadedCellBatch>> futures;
+    std::vector<LoadedCellBatch> results;
     futures.reserve(batches.size());
-
-    const auto append_failed_future = [&](std::exception_ptr error) {
-        std::promise<LoadedCellBatch> promise;
-        futures.emplace_back(promise.get_future());
-        promise.set_exception(std::move(error));
-    };
-
-    for (auto& batch : batches) {
-        const auto batch_loading_overhead_bytes =
-            batch.batch_loading_overhead_bytes;
-        const auto reader_memory_limit = BatchReaderMemoryLimit(
-            batch.batch_loaded_memory_bytes, memory_limit);
-        auto& budget = milvus::storage::LoadAdmissionController::GetInstance();
-        const auto cancellation_token =
-            op_ctx ? op_ctx->cancellation_token : folly::CancellationToken();
-        const bool budget_admitted =
-            budget.AcquireUntil({batch_loading_overhead_bytes, 1},
-                                budget_priority,
-                                cancellation_token);
-        if (!budget_admitted) {
-            // AcquireUntil waits for budget and returns false only when the
-            // caller's lifecycle ends before admission.
-            append_failed_future(std::make_exception_ptr(SegcoreError(
-                ErrorCode::FollyCancel, "LoadCellBatchAsync cancelled")));
-            continue;
+    results.reserve(batches.size());
+    std::exception_ptr submission_error;
+    try {
+        for (auto& batch : batches) {
+            milvus::monitor::QueryStageTimer budget_timer(
+                milvus::monitor::QueryStage::LoadBatchBudgetWait);
+            auto lease = co_await budget.AcquireAsync(
+                {batch.batch_loading_overhead_bytes, 1},
+                budget_priority,
+                token);
+            budget_timer.End();
+            const auto reader_memory_limit = BatchReaderMemoryLimit(
+                batch.batch_loaded_memory_bytes, memory_limit);
+            const auto submitted = milvus::monitor::QueryStageClock::now();
+            futures.emplace_back(
+                folly::via(
+                    &pool,
+                    [batch = std::move(batch),
+                     submitted,
+                     &reader_factory,
+                     &finalize_cell,
+                     reader_memory_limit,
+                     token,
+                     lease = std::move(lease)]() mutable {
+                        const auto started =
+                            milvus::monitor::QueryStageClock::now();
+                        // Release before promise completion, after ReadCellBatch's
+                        // Arrow buffers and any failed partial results are destroyed.
+                        auto admitted = std::move(lease);
+                        milvus::monitor::ObserveQueryStage(
+                            milvus::monitor::QueryStage::LoadBatchQueue,
+                            started - submitted);
+                        OpContext context(token);
+                        return ReadCellBatch(&context,
+                                             batch,
+                                             reader_factory,
+                                             reader_memory_limit,
+                                             finalize_cell);
+                    })
+                    .semi());
         }
-
-        try {
-            futures.emplace_back(pool.Submit([batch = std::move(batch),
-                                              shared_factory,
-                                              batch_loading_overhead_bytes,
-                                              reader_memory_limit,
-                                              shared_finalizer,
-                                              op_ctx]() mutable {
-                auto& budget =
-                    milvus::storage::LoadAdmissionController::GetInstance();
-                // This guard is declared before the Arrow table locals below,
-                // so their shared backing buffers are destroyed before the
-                // batch reservation is released.
-                auto release_guard =
-                    folly::makeGuard([&budget, batch_loading_overhead_bytes]() {
-                        budget.Release({batch_loading_overhead_bytes, 1});
-                    });
-                CheckCancellation(op_ctx, -1, "LoadCellBatchAsync");
-
-                auto tables_result = (*shared_factory)(batch.file_idx,
-                                                       batch.rg_offset,
-                                                       batch.rg_count,
-                                                       reader_memory_limit);
-                if (!tables_result.ok()) {
-                    auto error =
-                        milvus_storage::ToSegcoreError(tables_result.status());
-                    ThrowInfo(error.get_error_code(),
-                              "[StorageV2] Failed to read batch: {}",
-                              error.what());
-                }
-                auto all_tables = std::move(tables_result).ValueOrDie();
-                AssertInfo(
-                    all_tables.size() == static_cast<size_t>(batch.rg_count),
-                    "reader returns less tables than expected, batch rg "
-                    "count: {}, result size: {}",
-                    batch.rg_count,
-                    all_tables.size());
-                CheckCancellation(op_ctx, -1, "LoadCellBatchAsync");
-
-                int64_t table_offset = 0;
-                LoadedCellBatch loaded_cells;
-                loaded_cells.reserve(batch.cells.size());
-                for (const auto& cell : batch.cells) {
-                    CheckCancellation(op_ctx, -1, "LoadCellBatchAsync");
-                    std::vector<std::shared_ptr<arrow::Table>> cell_tables;
-                    cell_tables.reserve(cell.rg_count);
-                    for (int64_t i = 0; i < cell.rg_count; ++i) {
-                        cell_tables.push_back(
-                            std::move(all_tables[table_offset + i]));
-                    }
-                    table_offset += cell.rg_count;
-                    auto chunk = (*shared_finalizer)(cell_tables, cell.cid);
-                    cell_tables.clear();
-                    CheckCancellation(op_ctx, -1, "LoadCellBatchAsync");
-                    loaded_cells.push_back({cell.cid, std::move(chunk)});
-                }
-                return loaded_cells;
-            }));
-        } catch (...) {
-            if (budget_admitted) {
-                milvus::storage::LoadAdmissionController::GetInstance().Release(
-                    {batch_loading_overhead_bytes, 1});
+    } catch (...) {
+        submission_error = std::current_exception();
+    }
+    std::exception_ptr error;
+    // Cancellation cannot abandon workers that still borrow the caller's finalizer.
+    for (auto& future : futures) {
+        auto result =
+            co_await folly::coro::co_awaitTry(folly::coro::co_withCancellation(
+                folly::CancellationToken{}, std::move(future)));
+        if (result.hasException()) {
+            if (!error) {
+                error = result.exception().to_exception_ptr();
             }
-            append_failed_future(std::current_exception());
+        } else {
+            results.push_back(std::move(result).value());
         }
     }
-
-    return futures;
+    // Earlier batch failures precede later submission/admission failures.
+    if (!error) {
+        error = std::move(submission_error);
+    }
+    if (error) {
+        try {
+            std::rethrow_exception(error);
+        } catch (const folly::OperationCancelled&) {
+            ThrowInfo(ErrorCode::FollyCancel, "LoadCellBatchesAsync cancelled");
+        }
+    }
+    OpContext completed_context(token);
+    CheckCancellation(&completed_context, -1, "LoadCellBatchesAsync");
+    co_return results;
 }
 
 BatchReaderFactory
@@ -556,9 +593,12 @@ MakeChunkReaderFactory(
                -> arrow::Result<std::vector<std::shared_ptr<arrow::Table>>> {
         std::vector<int64_t> rg_indices(total_rg_count);
         std::iota(rg_indices.begin(), rg_indices.end(), rg_offset);
-        ARROW_ASSIGN_OR_RAISE(
-            auto batches,
-            chunk_reader->get_chunks(rg_indices, /*parallelism=*/1));
+        milvus::monitor::QueryStageTimer read_timer(
+            milvus::monitor::QueryStage::ManifestReadBatch);
+        auto batches_result =
+            chunk_reader->get_chunks(rg_indices, /*parallelism=*/1);
+        read_timer.End(!batches_result.ok());
+        ARROW_ASSIGN_OR_RAISE(auto batches, std::move(batches_result));
         std::vector<std::shared_ptr<arrow::Table>> tables;
         tables.reserve(batches.size());
         for (auto& batch : batches) {

@@ -16,14 +16,18 @@ package packed
 
 import (
 	"context"
+	"maps"
+	"strconv"
 	"time"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
+	"github.com/milvus-io/milvus/pkg/v3/util/externalspec"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -56,7 +60,7 @@ func NewFragmentIDGenerator(start int64) FragmentIDGenerator {
 // SplitFileToFragments splits a large file into multiple fragments based on row count.
 // If totalRows <= rowLimit, returns a single fragment covering the entire file.
 // Otherwise, splits the file into multiple fragments with rowLimit rows each.
-// Every fragment shares the source file's immutable properties.
+// Only a fragment covering the whole file retains its per-column byte totals.
 func SplitFileToFragments(
 	filePath string,
 	totalRows int64,
@@ -75,6 +79,10 @@ func SplitFileToFragments(
 		}}
 	}
 
+	if _, ok := properties[columnUncompressedSizesProperty]; ok {
+		properties = maps.Clone(properties)
+		delete(properties, columnUncompressedSizesProperty)
+	}
 	var fragments []Fragment
 	for start := int64(0); start < totalRows; start += rowLimit {
 		end := start + rowLimit
@@ -228,7 +236,7 @@ func FetchFragmentsFromExternalSourceWithRange(
 		mlog.Duration("readDuration", time.Since(exploreStart)))
 
 	// Slice to assigned range.
-	if format == "paimon-table" && len(fileInfos) == 0 && fileIndexBegin == 0 && fileIndexEnd == 0 {
+	if format == externalspec.FormatPaimonTable && len(fileInfos) == 0 && fileIndexBegin == 0 && fileIndexEnd == 0 {
 		return nil, nil
 	}
 	if fileIndexEnd > int64(len(fileInfos)) {
@@ -277,12 +285,25 @@ func FetchFragmentsFromExternalSourceWithRange(
 			})
 			continue
 		}
+		// Delta readers require the whole pinned file descriptor. Row ranges
+		// within it are handled by the reader after deletion-vector filtering.
+		if format == externalspec.FormatDeltaLakeTable {
+			fragments = append(fragments, Fragment{
+				FragmentID: fragmentIDGenerator(),
+				FilePath:   fi.FilePath,
+				StartRow:   0,
+				EndRow:     rowCounts[i],
+				RowCount:   rowCounts[i],
+				Properties: fi.Properties,
+			})
+			continue
+		}
 		// A Paimon data-split FileInfo is one immutable DataSplit descriptor. Its
 		// logical range cannot be reopened independently, so preserve it as one
 		// atomic fragment even when it exceeds the generic row limit. Bounded
 		// batches inside PaimonFormatReader bound memory use without
 		// changing the snapshot split boundary.
-		if format == "paimon-table" {
+		if format == externalspec.FormatPaimonTable {
 			readPath, _, err := PaimonRoutingMeta(fi.Properties)
 			if err != nil {
 				return nil, err
@@ -314,26 +335,26 @@ func FetchFragmentsFromExternalSourceWithRange(
 	return fragments, nil
 }
 
-func buildCurrentSegmentFragmentsForSegment(
+func readOrVirtualSegmentFragments(
 	ctx context.Context,
 	seg *datapb.SegmentInfo,
 	storageConfig *indexpb.StorageConfig,
-	columns []string,
-) ([]Fragment, error) {
+	readManifest func(manifestPath string) ([]Fragment, error),
+) ([]Fragment, bool, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	if seg.GetManifestPath() != "" && storageConfig != nil {
-		fragments, err := ReadFragmentsFromManifest(seg.GetManifestPath(), storageConfig, columns)
+		fragments, err := readManifest(seg.GetManifestPath())
 		if err != nil {
-			return nil, merr.Wrapf(err, "failed to read manifest for segment %d at %s", seg.GetID(), seg.GetManifestPath())
+			return nil, false, merr.Wrapf(err, "failed to read manifest for segment %d at %s", seg.GetID(), seg.GetManifestPath())
 		}
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if len(fragments) > 0 {
-			return fragments, nil
+			return fragments, true, nil
 		}
 		mlog.Warn(ctx, "manifest returned 0 fragments, using virtual fragment",
 			mlog.FieldSegmentID(seg.GetID()),
@@ -348,7 +369,30 @@ func buildCurrentSegmentFragmentsForSegment(
 			EndRow:     seg.GetNumOfRows(),
 			RowCount:   seg.GetNumOfRows(),
 		},
-	}, nil
+	}, false, nil
+}
+
+func buildCurrentSegmentFragmentsForSegment(
+	ctx context.Context,
+	seg *datapb.SegmentInfo,
+	storageConfig *indexpb.StorageConfig,
+	columns []string,
+	expectedBindings map[string]string,
+) ([]Fragment, []string, error) {
+	var missing []string
+	fragments, _, err := readOrVirtualSegmentFragments(ctx, seg, storageConfig, func(manifestPath string) ([]Fragment, error) {
+		if expectedBindings == nil {
+			return ReadFragmentsFromManifest(manifestPath, storageConfig, columns)
+		}
+		var err error
+		var frags []Fragment
+		frags, missing, err = readMilvusTableRefreshFragments(manifestPath, storageConfig, columns, expectedBindings)
+		return frags, err
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return fragments, missing, nil
 }
 
 func buildCurrentSegmentFragments(
@@ -356,16 +400,24 @@ func buildCurrentSegmentFragments(
 	segments []*datapb.SegmentInfo,
 	storageConfig *indexpb.StorageConfig,
 	columns []string,
-) (SegmentFragments, error) {
+	expectedBindings map[string]string,
+) (SegmentFragments, map[int64][]string, error) {
 	result := make(SegmentFragments)
+	var missingBySegment map[int64][]string
 	for _, seg := range segments {
-		fragments, err := buildCurrentSegmentFragmentsForSegment(ctx, seg, storageConfig, columns)
+		fragments, missing, err := buildCurrentSegmentFragmentsForSegment(ctx, seg, storageConfig, columns, expectedBindings)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		result[seg.GetID()] = fragments
+		if len(missing) > 0 {
+			if missingBySegment == nil {
+				missingBySegment = make(map[int64][]string)
+			}
+			missingBySegment[seg.GetID()] = missing
+		}
 	}
-	return result, nil
+	return result, missingBySegment, nil
 }
 
 // BuildCurrentSegmentFragments builds segment to fragments mapping from current segments.
@@ -378,7 +430,66 @@ func BuildCurrentSegmentFragments(
 	storageConfig *indexpb.StorageConfig,
 	columns []string,
 ) (SegmentFragments, error) {
-	return buildCurrentSegmentFragments(context.TODO(), segments, storageConfig, columns)
+	fragments, _, err := buildCurrentSegmentFragments(context.TODO(), segments, storageConfig, columns, nil)
+	return fragments, err
+}
+
+// BuildCurrentMilvusTableSegmentFragments reads each target manifest once to
+// identify its fragments, validate source IDs, and find missing target bindings.
+func BuildCurrentMilvusTableSegmentFragments(
+	ctx context.Context,
+	segments []*datapb.SegmentInfo,
+	storageConfig *indexpb.StorageConfig,
+	columns []string,
+	expectedBindings map[string]string,
+) (SegmentFragments, map[int64][]string, error) {
+	return buildCurrentSegmentFragments(ctx, segments, storageConfig, columns, expectedBindings)
+}
+
+// OrdinaryStructRefreshPrecheck captures missing physical columns and Struct
+// binding status extracted from the single manifest read per segment.
+type OrdinaryStructRefreshPrecheck struct {
+	MissingColumns  []string
+	MissingBindings bool
+}
+
+// BuildCurrentOrdinaryStructSegmentFragments reads each target manifest once to
+// identify its fragments, missing physical columns, and whether
+// external.struct_bindings needs patching.
+func BuildCurrentOrdinaryStructSegmentFragments(
+	ctx context.Context,
+	segments []*datapb.SegmentInfo,
+	storageConfig *indexpb.StorageConfig,
+	columns []string,
+	expectedBindings map[string]string,
+	hasAddedStructChild bool,
+) (SegmentFragments, map[int64]OrdinaryStructRefreshPrecheck, error) {
+	result := make(SegmentFragments, len(segments))
+	precheckBySegment := make(map[int64]OrdinaryStructRefreshPrecheck, len(segments))
+	for _, seg := range segments {
+		var precheck OrdinaryStructRefreshPrecheck
+		fragments, fromManifest, err := readOrVirtualSegmentFragments(ctx, seg, storageConfig, func(manifestPath string) ([]Fragment, error) {
+			frags, missingCols, missingBindings, err := readOrdinaryExternalRefreshFragments(
+				ctx, manifestPath, storageConfig, columns, expectedBindings, hasAddedStructChild,
+			)
+			if err != nil {
+				return nil, err
+			}
+			precheck = OrdinaryStructRefreshPrecheck{
+				MissingColumns:  missingCols,
+				MissingBindings: missingBindings,
+			}
+			return frags, nil
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		result[seg.GetID()] = fragments
+		if fromManifest {
+			precheckBySegment[seg.GetID()] = precheck
+		}
+	}
+	return result, precheckBySegment, nil
 }
 
 // BuildCurrentSegmentFragmentsConcurrently reads current segment manifests with
@@ -393,7 +504,8 @@ func BuildCurrentSegmentFragmentsConcurrently(
 	concurrency int,
 ) (SegmentFragments, error) {
 	if len(segments) == 0 || concurrency <= 1 {
-		return buildCurrentSegmentFragments(ctx, segments, storageConfig, columns)
+		fragments, _, err := buildCurrentSegmentFragments(ctx, segments, storageConfig, columns, nil)
+		return fragments, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -408,7 +520,7 @@ func BuildCurrentSegmentFragmentsConcurrently(
 	for i, seg := range segments {
 		i, seg := i, seg
 		futures[i] = pool.Submit(func() (struct{}, error) {
-			fragments, err := buildCurrentSegmentFragmentsForSegment(ctx, seg, storageConfig, columns)
+			fragments, _, err := buildCurrentSegmentFragmentsForSegment(ctx, seg, storageConfig, columns, nil)
 			if err != nil {
 				return struct{}{}, err
 			}
@@ -463,18 +575,41 @@ func CreateSegmentManifestWithBasePathAndExtfs(
 		return CreateMilvusTableManifestFromSegmentManifests(basePath, columns, fragments, storageConfig, extfs)
 	}
 
-	manifestPath, err := CreateManifestForSegment(
-		basePath,
-		columns,
-		format,
-		fragments,
-		storageConfig,
-	)
-	if err != nil {
-		return "", err
-	}
+	return createManifestForSegment(ctx, basePath, columns, format, fragments, storageConfig, extfs.StructBindings)
+}
 
-	return manifestPath, nil
+// BuildExternalStructBindings returns the logical children published with an
+// ordinary external segment. Milvus-table uses its own physical ID mapping.
+func BuildExternalStructBindings(schema *schemapb.CollectionSchema) map[string]string {
+	if !typeutil.IsExternalCollection(schema) || typeutil.NewStorageColumnResolver(schema).IsMilvusTable() {
+		return nil
+	}
+	var bindings map[string]string
+	for _, parent := range schema.GetStructArrayFields() {
+		for _, child := range parent.GetFields() {
+			if bindings == nil {
+				bindings = make(map[string]string)
+			}
+			bindings[strconv.FormatInt(child.GetFieldID(), 10)] = child.GetExternalField()
+		}
+	}
+	return bindings
+}
+
+// HasAddedExternalStructSubField reports whether an ordinary external schema
+// contains any Struct sub-field added via AlterCollectionSchema.
+func HasAddedExternalStructSubField(schema *schemapb.CollectionSchema) bool {
+	if !typeutil.IsExternalCollection(schema) || typeutil.NewStorageColumnResolver(schema).IsMilvusTable() {
+		return false
+	}
+	for _, parent := range schema.GetStructArrayFields() {
+		for _, child := range parent.GetFields() {
+			if schemautil.IsAddedStructSubField(child) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // GetColumnNamesFromSchema extracts physical source column names from schema.

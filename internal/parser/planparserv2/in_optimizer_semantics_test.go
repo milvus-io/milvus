@@ -181,7 +181,7 @@ func (e inPlanEvaluator) eval(expr *planpb.Expr, row inSemanticRow) (inTruth, er
 	}
 }
 
-func TestINOptimizerMultipleTermsAndEqual(t *testing.T) {
+func TestOptimizerEqualityConjunctions(t *testing.T) {
 	cases := []struct {
 		name    string
 		filter  string
@@ -193,6 +193,11 @@ func TestINOptimizerMultipleTermsAndEqual(t *testing.T) {
 		{"swapped_sets", "Int64Field IN [1,2] AND (Int64Field IN [-1,0] AND Int64Field == {value})", false},
 		{"three_sets", "Int64Field IN [-1,0] AND (Int64Field IN [0,1,2] AND (Int64Field IN [1,2] AND Int64Field == {value}))", false},
 		{"overlapping", "Int64Field IN [0,1] AND (Int64Field IN [1,2] AND Int64Field == {value})", true},
+		{"equalities_conflict", "Int64Field == {value} AND Int64Field == 2", false},
+		{"equality_satisfies_lower_bound", "Int64Field == {value} AND Int64Field > 0", true},
+		{"equality_violates_lower_bound", "Int64Field == {value} AND Int64Field > 1", false},
+		{"equality_inside_interval", "0 < Int64Field <= 1 AND Int64Field == {value}", true},
+		{"equality_outside_interval", "0 < Int64Field < 1 AND Int64Field == {value}", false},
 	}
 	values := map[string]*schemapb.TemplateValue{"value": {Val: &schemapb.TemplateValue_Int64Val{Int64Val: 1}}}
 	for _, nullable := range []bool{false, true} {
@@ -229,6 +234,49 @@ func TestINOptimizerMultipleTermsAndEqual(t *testing.T) {
 							}
 						})
 					}
+				}
+			})
+		}
+	}
+}
+
+func TestOptimizerIntegerPointAndRangeDisjunctions(t *testing.T) {
+	for _, nullable := range []bool{false, true} {
+		helper := newTestSchemaHelper(t)
+		field, err := helper.GetFieldFromName("Int64Field")
+		require.NoError(t, err)
+		field.Nullable = nullable
+		evaluator := inPlanEvaluator{fieldID: field.GetFieldID(), nullable: nullable}
+		for _, filter := range []string{
+			"Int64Field == 7 OR Int64Field > 3",
+			"Int64Field == 7 OR Int64Field > 7",
+			"Int64Field == 7 OR Int64Field >= 9",
+			"Int64Field == 7 OR 8 <= Int64Field <= 10",
+			"Int64Field == 7 OR 7 < Int64Field < 10",
+			"Int64Field < 7 OR Int64Field == 7 OR Int64Field > 7",
+		} {
+			t.Run(fmt.Sprintf("nullable=%t/%s", nullable, filter), func(t *testing.T) {
+				filter = "NOT (" + filter + ")"
+				opt := &paramtable.Get().CommonCfg.EnabledOptimizeExpr
+				old := opt.SwapTempValue("false")
+				t.Cleanup(func() { opt.SwapTempValue(old) })
+				original, err := ParseExpr(helper, filter, nil)
+				require.NoError(t, err)
+				opt.SwapTempValue("true")
+				rewritten, err := ParseExpr(helper, filter, nil)
+				require.NoError(t, err)
+				for x := int64(0); x <= 12; x++ {
+					row := inSemanticRow{value: x}
+					want, err := evaluator.eval(original, row)
+					require.NoError(t, err)
+					got, err := evaluator.eval(rewritten, row)
+					require.NoError(t, err)
+					require.Equal(t, want, got, "row=%+v plan=%v", row, rewritten)
+				}
+				if nullable {
+					got, err := evaluator.eval(rewritten, inSemanticRow{null: true})
+					require.NoError(t, err)
+					require.Equal(t, inUnknown, got)
 				}
 			})
 		}

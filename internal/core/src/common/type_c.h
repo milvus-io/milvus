@@ -61,6 +61,11 @@ typedef enum CDataType CDataType;
 
 typedef void* CSegmentInterface;
 
+typedef struct CFieldLogicalSize {
+    uint64_t payload_bytes;
+    uint64_t validity_bits;
+} CFieldLogicalSize;
+
 typedef struct CProto {
     const void* proto_blob;
     int64_t proto_size;
@@ -101,6 +106,9 @@ typedef struct CStorageConfig {
     uint32_t talon_max_idle_per_addr;
     bool talon_enable_for_external_table;
     uint32_t crt_queue_sizes;
+    // Milvus-only stage mask; zero from older initializers means all stages.
+    uint32_t talon_enabled_stages;
+    const char* talon_namespace;
 } CStorageConfig;
 
 typedef struct CDiskWriteRateLimiterConfig {

@@ -17,6 +17,7 @@
 #include "mmap/VortexColumn.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <string>
 #include <string_view>
@@ -35,6 +36,7 @@
 #include "cachinglayer/Manager.h"
 #include "cachinglayer/Utils.h"
 #include "common/ChunkWriter.h"
+#include "common/ColumnarArrayChunk.h"
 #include "common/Common.h"
 #include "common/EasyAssert.h"
 #include "mmap/ChunkedColumnFilter.h"
@@ -369,8 +371,8 @@ ValidateVortexArrowArray(FieldId field_id,
 }
 
 void
-ResetScanBatchOutput(ChunkedColumnInterface::ScanBatch* out) {
-    out->values = ChunkedColumnInterface::ValueView{};
+ResetScanBatchOutput(ColumnInterface::ScanBatch* out) {
+    out->values = ColumnInterface::ValueView{};
     out->validity = {};
     out->row_ids.clear();
     out->owner.reset();
@@ -388,7 +390,7 @@ PackedValidityView(const TargetBitmap& bitmap) {
 }
 
 void
-ResetRowIdPayloadOutput(ChunkedColumnInterface::ScanBatch* out) {
+ResetRowIdPayloadOutput(ColumnInterface::ScanBatch* out) {
     ResetScanBatchOutput(out);
 }
 
@@ -424,11 +426,74 @@ MergeCellIds(const std::vector<uint64_t>& left,
     return cell_ids;
 }
 
-class VortexColumnPlanner final : public ColumnPlanner {
+void
+AppendRowIdPayloadEntry(ColumnInterface::ScanBatch* out,
+                        TargetBitmap* validity,
+                        bool* has_invalid,
+                        int64_t row_id,
+                        bool valid) {
+    AssertInfo(validity != nullptr, "row id payload validity owner is null");
+    AssertInfo(has_invalid != nullptr, "row id payload invalid flag is null");
+    if (!out->row_ids.empty()) {
+        AssertInfo(out->row_ids.back() <= row_id,
+                   "row id payload is not ordered: {} before {}",
+                   out->row_ids.back(),
+                   row_id);
+    }
+    out->row_ids.emplace_back(row_id);
+    validity->resize(validity->size() + 1, valid);
+    *has_invalid = *has_invalid || !valid;
+}
+
+void
+FinalizeRowIdPayloadOutput(ColumnInterface::ScanBatch* out,
+                           std::shared_ptr<TargetBitmap> validity,
+                           bool has_invalid) {
+    AssertInfo(validity != nullptr, "row id payload validity owner is null");
+    AssertInfo(validity->size() == out->row_ids.size(),
+               "row id payload validity size {} does not match row ids size {}",
+               validity->size(),
+               out->row_ids.size());
+    out->row_id_start = out->row_ids.empty() ? 0 : out->row_ids.front();
+    out->size = static_cast<int64_t>(out->row_ids.size());
+    if (out->row_ids.empty() || !has_invalid) {
+        return;
+    }
+    out->validity = PackedValidityView(*validity);
+    out->owner = std::move(validity);
+}
+
+void
+FinalizeAllValidRowIdPayloadOutput(ColumnInterface::ScanBatch* out) {
+    out->row_id_start = out->row_ids.empty() ? 0 : out->row_ids.front();
+    out->size = static_cast<int64_t>(out->row_ids.size());
+}
+
+}  // namespace
+
+class VortexColumn::PlannerState final {
  public:
-    VortexColumnPlanner(const std::shared_ptr<VortexColumnGroup>& column_group,
-                        std::string_view field_name)
-        : ColumnPlanner(Boundaries(column_group)), column_group_(column_group) {
+    PlannerState(const std::shared_ptr<VortexColumnGroup>& column_group,
+                 std::string_view field_name)
+        : column_group_(column_group) {
+        AssertInfo(column_group_ != nullptr,
+                   "vortex Column planner has no ColumnGroup");
+        file_boundaries_ = &column_group_->num_rows_until_chunk();
+        const auto& boundaries = FileBoundaries();
+        AssertInfo(boundaries.size() >= 2,
+                   "vortex planner requires at least one file boundary");
+        AssertInfo(boundaries.front() == 0,
+                   "vortex planner first file boundary is {}, expected 0",
+                   boundaries.front());
+        for (size_t i = 1; i < boundaries.size(); ++i) {
+            AssertInfo(
+                boundaries[i] >= boundaries[i - 1],
+                "vortex planner file boundaries are not monotonic at {}: "
+                "{} < {}",
+                i,
+                boundaries[i],
+                boundaries[i - 1]);
+        }
         const auto& files = column_group_->files();
         file_planner_delegates_.reserve(files.size());
         for (size_t file_id = 0; file_id < files.size(); ++file_id) {
@@ -436,11 +501,86 @@ class VortexColumnPlanner final : public ColumnPlanner {
                 column_group_->FieldPlanner(file_id, field_name));
         }
         AssertInfo(
-            static_cast<int64_t>(file_planner_delegates_.size()) == NumCells(),
-            "vortex Column planner files {} do not match logical "
-            "sources {}",
+            static_cast<int64_t>(file_planner_delegates_.size()) == NumFiles(),
+            "vortex Column planner files {} do not match logical sources {}",
             file_planner_delegates_.size(),
-            NumCells());
+            NumFiles());
+    }
+
+    std::pair<int64_t, int64_t>
+    Locate(int64_t segment_offset) const {
+        AssertInfo(segment_offset >= 0 && segment_offset < NumRows(),
+                   "segment offset {} out of planner rows {}",
+                   segment_offset,
+                   NumRows());
+        const auto& boundaries = FileBoundaries();
+        if (boundaries.size() == 2) {
+            return {0, segment_offset};
+        }
+        const auto it = std::upper_bound(
+            boundaries.begin(), boundaries.end(), segment_offset);
+        const auto file_id =
+            static_cast<int64_t>(std::distance(boundaries.begin(), it)) - 1;
+        return {file_id, segment_offset - boundaries[file_id]};
+    }
+
+    int64_t
+    FileStart(int64_t file_id) const {
+        AssertInfo(file_id >= 0 && file_id <= NumFiles(),
+                   "vortex planner file boundary {} out of range {}",
+                   file_id,
+                   NumFiles());
+        return FileBoundaries()[file_id];
+    }
+
+    int64_t
+    FileRows(int64_t file_id) const {
+        return FileStart(file_id + 1) - FileStart(file_id);
+    }
+
+    int64_t
+    NumFiles() const {
+        return static_cast<int64_t>(FileBoundaries().size()) - 1;
+    }
+
+    int64_t
+    NumRows() const {
+        return FileBoundaries().back();
+    }
+
+    const std::vector<int64_t>&
+    FileBoundaries() const {
+        return *file_boundaries_;
+    }
+
+    std::optional<VortexReaderRange>
+    NextReaderRange(int64_t* scan_pos, int64_t scan_end) const {
+        AssertInfo(scan_pos != nullptr, "vortex scan position is null");
+        while (*scan_pos < scan_end) {
+            const auto [file_id, local_offset] = Locate(*scan_pos);
+            const auto file_start = FileStart(file_id);
+            const auto file_end = file_start + FileRows(file_id);
+            const auto local_end =
+                std::min<int64_t>(file_end, scan_end) - file_start;
+            const auto length = local_end - local_offset;
+            if (length == 0) {
+                *scan_pos = file_end;
+                continue;
+            }
+            AssertInfo(length > 0,
+                       "invalid vortex scan file range, file {}, offset {}, "
+                       "end {}",
+                       file_id,
+                       local_offset,
+                       local_end);
+            return VortexReaderRange{file_id,
+                                     local_offset,
+                                     length,
+                                     file_start,
+                                     *scan_pos,
+                                     file_start + local_end};
+        }
+        return std::nullopt;
     }
 
     const milvus_storage::vortex::VortexPlanner&
@@ -486,106 +626,12 @@ class VortexColumnPlanner final : public ColumnPlanner {
     }
 
  private:
-    static const std::vector<int64_t>&
-    Boundaries(const std::shared_ptr<VortexColumnGroup>& column_group) {
-        AssertInfo(column_group != nullptr,
-                   "vortex Column planner has no ColumnGroup");
-        return column_group->num_rows_until_chunk();
-    }
-
-    // The base planner borrows the immutable file-boundary table from this
-    // shared ColumnGroup generation.
+    // Keep the immutable file boundaries and shared Storage planners together.
     std::shared_ptr<VortexColumnGroup> column_group_;
+    const std::vector<int64_t>* file_boundaries_{nullptr};
     std::vector<std::shared_ptr<milvus_storage::vortex::VortexPlanner>>
         file_planner_delegates_;
 };
-
-const VortexColumnPlanner&
-AsVortexPlanner(const ColumnPlanner& planner) {
-    return static_cast<const VortexColumnPlanner&>(planner);
-}
-
-std::optional<VortexReaderRange>
-NextVortexReaderRange(const ColumnPlanner& planner,
-                      int64_t* scan_pos,
-                      int64_t scan_end) {
-    AssertInfo(scan_pos != nullptr, "vortex scan position is null");
-    while (*scan_pos < scan_end) {
-        const auto location = planner.Locate(*scan_pos);
-        const auto chunk_id = location.cell_id;
-        const auto local_offset = location.cell_offset;
-        const auto chunk_start = planner.CellStart(chunk_id);
-        const auto chunk_rows = planner.CellRows(chunk_id);
-        const auto chunk_end = chunk_start + chunk_rows;
-        const auto local_end =
-            std::min<int64_t>(chunk_end, scan_end) - chunk_start;
-        const auto length = local_end - static_cast<int64_t>(local_offset);
-        if (length == 0) {
-            *scan_pos = chunk_end;
-            continue;
-        }
-        AssertInfo(length > 0,
-                   "invalid vortex scan chunk range, chunk {}, offset {}, "
-                   "end {}",
-                   chunk_id,
-                   local_offset,
-                   local_end);
-        return VortexReaderRange{
-            static_cast<int64_t>(chunk_id),
-            static_cast<int64_t>(local_offset),
-            length,
-            chunk_start,
-            *scan_pos,
-            chunk_start + local_end,
-        };
-    }
-    return std::nullopt;
-}
-
-void
-AppendRowIdPayloadEntry(ChunkedColumnInterface::ScanBatch* out,
-                        TargetBitmap* validity,
-                        bool* has_invalid,
-                        int64_t row_id,
-                        bool valid) {
-    AssertInfo(validity != nullptr, "row id payload validity owner is null");
-    AssertInfo(has_invalid != nullptr, "row id payload invalid flag is null");
-    if (!out->row_ids.empty()) {
-        AssertInfo(out->row_ids.back() <= row_id,
-                   "row id payload is not ordered: {} before {}",
-                   out->row_ids.back(),
-                   row_id);
-    }
-    out->row_ids.emplace_back(row_id);
-    validity->resize(validity->size() + 1, valid);
-    *has_invalid = *has_invalid || !valid;
-}
-
-void
-FinalizeRowIdPayloadOutput(ChunkedColumnInterface::ScanBatch* out,
-                           std::shared_ptr<TargetBitmap> validity,
-                           bool has_invalid) {
-    AssertInfo(validity != nullptr, "row id payload validity owner is null");
-    AssertInfo(validity->size() == out->row_ids.size(),
-               "row id payload validity size {} does not match row ids size {}",
-               validity->size(),
-               out->row_ids.size());
-    out->row_id_start = out->row_ids.empty() ? 0 : out->row_ids.front();
-    out->size = static_cast<int64_t>(out->row_ids.size());
-    if (out->row_ids.empty() || !has_invalid) {
-        return;
-    }
-    out->validity = PackedValidityView(*validity);
-    out->owner = std::move(validity);
-}
-
-void
-FinalizeAllValidRowIdPayloadOutput(ChunkedColumnInterface::ScanBatch* out) {
-    out->row_id_start = out->row_ids.empty() ? 0 : out->row_ids.front();
-    out->size = static_cast<int64_t>(out->row_ids.size());
-}
-
-}  // namespace
 
 struct VortexColumn::ArrowStringViewHolder {
     PinWrapper<std::shared_ptr<arrow::RecordBatchReader>> scan;
@@ -617,21 +663,22 @@ struct VortexColumn::OrderedTakeOwner {
 };
 
 template <bool HasCandidateMask>
-class VortexTakeResult final : public ChunkedColumnInterface::TakeResult {
+class VortexTakeResult final : public ColumnInterface::TakeResult {
     struct Selection {
-        const TargetBitmap* mask;
+        const TargetBitmapView* mask;
         std::vector<int64_t> value_indices;
-        mutable std::optional<ChunkedColumnInterface::OwnedTakeData> dense;
+        mutable std::optional<ColumnInterface::OwnedTakeData> dense;
+        std::optional<ColumnInterface::OwnedTakeData> borrowed;
     };
 
  public:
-    VortexTakeResult(ChunkedColumnInterface::ValueView values,
+    VortexTakeResult(ColumnInterface::ValueView values,
                      ValidityView validity,
                      ValidityView data_skipped,
                      std::shared_ptr<void> owner,
                      int64_t size,
                      DataType data_type,
-                     const TargetBitmap* candidate_mask,
+                     const TargetBitmapView* candidate_mask,
                      std::vector<int64_t> value_indices)
         : values_(values),
           validity_(validity),
@@ -647,11 +694,13 @@ class VortexTakeResult final : public ChunkedColumnInterface::TakeResult {
                        size_);
         }
         AssertInfo(size_ >= 0, "vortex take result has invalid size {}", size_);
-        AssertInfo(CanReadAsTargetType(data_type_, values_.target_type),
+        AssertInfo(values_.target_type == TargetType::None ||
+                       CanReadAsTargetType(data_type_, values_.target_type),
                    "vortex take type {} does not match target {}",
                    data_type_,
                    static_cast<int>(values_.target_type));
-        AssertInfo(size_ == 0 || values_.data != nullptr ||
+        AssertInfo(values_.target_type == TargetType::None || size_ == 0 ||
+                       values_.data != nullptr ||
                        (HasCandidateMask && candidate_mask->none()),
                    "non-empty vortex take result has no values");
         AssertInfo(values_.offset >= 0,
@@ -665,7 +714,7 @@ class VortexTakeResult final : public ChunkedColumnInterface::TakeResult {
         return size_;
     }
 
-    ChunkedColumnInterface::TargetType
+    ColumnInterface::TargetType
     GetTargetType() const override {
         return values_.target_type;
     }
@@ -684,11 +733,29 @@ class VortexTakeResult final : public ChunkedColumnInterface::TakeResult {
         return true;
     }
 
-    ChunkedColumnInterface::OwnedTakeData
+    ColumnInterface::OwnedTakeData
     GetOwn() const override {
         if constexpr (HasCandidateMask) {
             if (!selection_.dense) {
                 switch (values_.target_type) {
+                    case TargetType::None: {
+                        auto validity = std::make_shared<TargetBitmap>();
+                        if (validity_) {
+                            validity->resize(size_, true);
+                            for (int64_t i = 0; i < size_; ++i) {
+                                if ((*selection_.mask)[i]) {
+                                    validity->set(i, validity_[ValueIndex(i)]);
+                                }
+                            }
+                        }
+                        selection_.dense =
+                            OwnedTakeData{values_,
+                                          PackedValidityView(*validity),
+                                          validity,
+                                          size_,
+                                          {}};
+                        break;
+                    }
                     case TargetType::Bool:
                         selection_.dense = ExpandOwn<bool>();
                         break;
@@ -730,12 +797,52 @@ class VortexTakeResult final : public ChunkedColumnInterface::TakeResult {
             }
             return *selection_.dense;
         }
-        return ChunkedColumnInterface::OwnedTakeData{
+        return ColumnInterface::OwnedTakeData{
             values_, validity_, owner_, size_, data_skipped_};
     }
 
+    bool
+    NextBatch(TakeBatch* batch) override {
+        AssertInfo(batch != nullptr, "take batch output is null");
+        *batch = {};
+        if (batch_returned_ || size_ == 0) {
+            return false;
+        }
+        if constexpr (HasCandidateMask) {
+            // Expand descriptors, not payloads. GetOwn's owning JSON conversion
+            // is intentionally not used for a borrowed batch.
+            if (!selection_.borrowed) {
+                switch (values_.target_type) {
+                    case TargetType::StringView:
+                        selection_.borrowed =
+                            ExpandOwn<std::string_view, false>();
+                        break;
+                    case TargetType::Json:
+                        selection_.borrowed = ExpandOwn<Json, false>();
+                        break;
+                    case TargetType::ArrayView:
+                        selection_.borrowed = ExpandOwn<ArrayView, false>();
+                        break;
+                    case TargetType::ArrayValueView:
+                        selection_.borrowed =
+                            ExpandOwn<ArrayValueView, false>();
+                        break;
+                    default:
+                        selection_.borrowed = GetOwn();
+                        break;
+                }
+            }
+            const auto& data = *selection_.borrowed;
+            *batch = {data.values, data.validity, data.data_skipped, size_};
+        } else {
+            *batch = {values_, validity_, data_skipped_, size_};
+        }
+        batch_returned_ = true;
+        return true;
+    }
+
  protected:
-    ChunkedColumnInterface::TakeItemState
+    ColumnInterface::TakeItemState
     PrepareItem(int64_t index, bool read_data) const override {
         if constexpr (HasCandidateMask) {
             AssertInfo((*selection_.mask)[index],
@@ -743,7 +850,7 @@ class VortexTakeResult final : public ChunkedColumnInterface::TakeResult {
                        index);
         }
         index = ValueIndex(index);
-        return ChunkedColumnInterface::TakeItemState{
+        return ColumnInterface::TakeItemState{
             !validity_ || validity_[index],
             read_data && data_skipped_ && data_skipped_[index]};
     }
@@ -803,8 +910,8 @@ class VortexTakeResult final : public ChunkedColumnInterface::TakeResult {
         return index;
     }
 
-    template <typename T>
-    ChunkedColumnInterface::OwnedTakeData
+    template <typename T, bool OwnPayload = true>
+    ColumnInterface::OwnedTakeData
     ExpandOwn() const {
         struct DenseOwner {
             std::shared_ptr<void> source;
@@ -816,7 +923,8 @@ class VortexTakeResult final : public ChunkedColumnInterface::TakeResult {
             TargetBitmap skipped;
         };
         auto owner = std::make_shared<DenseOwner>();
-        if constexpr (!std::is_arithmetic_v<T> && !std::is_same_v<T, Json>) {
+        if constexpr (!std::is_arithmetic_v<T> &&
+                      (!std::is_same_v<T, Json> || !OwnPayload)) {
             owner->source = owner_;
         }
         owner->values.resize(size_);
@@ -838,10 +946,12 @@ class VortexTakeResult final : public ChunkedColumnInterface::TakeResult {
             }
             owner->skipped.set(i, skipped);
             if (valid && !skipped) {
-                if constexpr (std::is_same_v<T, Json>) {
+                if constexpr (std::is_same_v<T, Json> && OwnPayload) {
                     // Preserve owning Json copies from an explicit GetOwn.
                     owner->values[i] =
                         Json(MakePaddedJson(source[index].data()));
+                } else if constexpr (std::is_same_v<T, Json>) {
+                    owner->values[i] = Json(source[index].data());
                 } else {
                     owner->values[i] = source[index];
                 }
@@ -861,6 +971,8 @@ class VortexTakeResult final : public ChunkedColumnInterface::TakeResult {
     ValidateValueWidth() const {
         int32_t expected = 0;
         switch (values_.target_type) {
+            case TargetType::None:
+                break;
             case TargetType::Bool:
                 expected = sizeof(bool);
                 break;
@@ -906,12 +1018,13 @@ class VortexTakeResult final : public ChunkedColumnInterface::TakeResult {
                    expected);
     }
 
-    ChunkedColumnInterface::ValueView values_;
+    ColumnInterface::ValueView values_;
     ValidityView validity_;
     ValidityView data_skipped_;
     std::shared_ptr<void> owner_;
     int64_t size_;
     DataType data_type_;
+    bool batch_returned_ = false;
     [[no_unique_address]] std::
         conditional_t<HasCandidateMask, Selection, std::monostate>
             selection_;
@@ -1047,7 +1160,7 @@ class VortexRowIdScanCursor final {
     }
 
     bool
-    NextBatch(int64_t max_rows, ChunkedColumnInterface::ScanBatch* out) {
+    NextBatch(int64_t max_rows, ColumnInterface::ScanBatch* out) {
         AssertInfo(out != nullptr, "vortex row id scan output batch is null");
         AssertInfo(max_rows > 0,
                    "vortex row id scan max rows must be positive, got {}",
@@ -1198,7 +1311,7 @@ class VortexRowIdScanCursor final {
     }
 
     bool
-    AppendNextMatchedEntries(ChunkedColumnInterface::ScanBatch* out,
+    AppendNextMatchedEntries(ColumnInterface::ScanBatch* out,
                              int64_t max_rows) {
         if (!EnsureMatchedEntry()) {
             return false;
@@ -1224,7 +1337,7 @@ class VortexRowIdScanCursor final {
     }
 
     bool
-    AppendNextEntry(ChunkedColumnInterface::ScanBatch* out,
+    AppendNextEntry(ColumnInterface::ScanBatch* out,
                     TargetBitmap* validity,
                     bool* has_invalid) {
         const auto has_matched = EnsureMatchedEntry();
@@ -1365,8 +1478,8 @@ class VortexDataBatchReader final {
     VortexDataBatchReader(
         const VortexColumn* column,
         const VortexReaderRange& range,
-        ChunkedColumnInterface::ScanReadMode mode,
-        ChunkedColumnInterface::TargetType target_type,
+        ColumnInterface::ScanReadMode mode,
+        ColumnInterface::TargetType target_type,
         PinWrapper<std::shared_ptr<arrow::RecordBatchReader>> reader,
         bool result_owns_pin)
         : column_(column),
@@ -1386,7 +1499,7 @@ class VortexDataBatchReader final {
     }
 
     bool
-    Read(ChunkedColumnInterface::ScanBatch* out) {
+    Read(ColumnInterface::ScanBatch* out) {
         AssertInfo(out != nullptr, "vortex data scan output batch is null");
         ResetScanBatchOutput(out);
         while (true) {
@@ -1454,15 +1567,14 @@ class VortexDataBatchReader final {
 
     bool
     IsStringLikeScan() const {
-        return target_type_ == ChunkedColumnInterface::TargetType::StringView ||
-               target_type_ == ChunkedColumnInterface::TargetType::Json;
+        return target_type_ == ColumnInterface::TargetType::StringView ||
+               target_type_ == ColumnInterface::TargetType::Json;
     }
 
     bool
     IsArrayScan() const {
-        return target_type_ == ChunkedColumnInterface::TargetType::ArrayView ||
-               target_type_ ==
-                   ChunkedColumnInterface::TargetType::ArrayValueView;
+        return target_type_ == ColumnInterface::TargetType::ArrayView ||
+               target_type_ == ColumnInterface::TargetType::ArrayValueView;
     }
 
     std::shared_ptr<arrow::Array>
@@ -1472,7 +1584,7 @@ class VortexDataBatchReader final {
                                  column_->IsNullable(),
                                  array,
                                  false);
-        if (mode_ == ChunkedColumnInterface::ScanReadMode::ValidityOnly) {
+        if (mode_ == ColumnInterface::ScanReadMode::ValidityOnly) {
             return array;
         }
         if (column_->SupportsDirectDataScan(file_id_)) {
@@ -1503,7 +1615,7 @@ class VortexDataBatchReader final {
     void
     FillDataPointer(const std::shared_ptr<arrow::Array>& array,
                     const std::shared_ptr<BatchOwner>& owner,
-                    ChunkedColumnInterface::ScanBatch* out) const {
+                    ColumnInterface::ScanBatch* out) const {
         AssertInfo(IsFixedWidthTargetType(target_type_),
                    "vortex primitive scan target {} is not fixed-width",
                    static_cast<int>(target_type_));
@@ -1563,7 +1675,7 @@ class VortexDataBatchReader final {
 
     void
     FillValidityPointer(const std::shared_ptr<arrow::Array>& array,
-                        ChunkedColumnInterface::ScanBatch* out) const {
+                        ColumnInterface::ScanBatch* out) const {
         if (!column_->IsNullable() || array->null_count() == 0) {
             return;
         }
@@ -1577,17 +1689,16 @@ class VortexDataBatchReader final {
     void
     FillStringLikeOutput(const std::shared_ptr<arrow::Array>& array,
                          const std::shared_ptr<BatchOwner>& owner,
-                         ChunkedColumnInterface::ScanBatch* out) const {
+                         ColumnInterface::ScanBatch* out) const {
         VortexColumn::ArrowStringLikeColumn string_column(array);
         auto views = column_->BuildStringViewsFromArrow(
             string_column, std::make_pair(0, out->size));
 
         out->values.offset = 0;
 
-        if (target_type_ == ChunkedColumnInterface::TargetType::StringView) {
+        if (target_type_ == ColumnInterface::TargetType::StringView) {
             owner->string_views = std::move(views);
-            out->values.target_type =
-                ChunkedColumnInterface::TargetType::StringView;
+            out->values.target_type = ColumnInterface::TargetType::StringView;
             out->values.data = owner->string_views.data();
             out->values.byte_width = sizeof(std::string_view);
         } else {
@@ -1600,7 +1711,7 @@ class VortexDataBatchReader final {
                     owner->json_values.emplace_back(MakePaddedJson(value));
                 }
             }
-            out->values.target_type = ChunkedColumnInterface::TargetType::Json;
+            out->values.target_type = ColumnInterface::TargetType::Json;
             out->values.data = owner->json_values.data();
             out->values.byte_width = sizeof(Json);
         }
@@ -1611,20 +1722,18 @@ class VortexDataBatchReader final {
     void
     FillNativeListArrayOutput(const std::shared_ptr<arrow::Array>& array,
                               const std::shared_ptr<BatchOwner>& owner,
-                              ChunkedColumnInterface::ScanBatch* out) const {
-        AssertInfo(
-            target_type_ == ChunkedColumnInterface::TargetType::ArrayValueView,
-            "vortex native-list ARRAY scan field {} requires "
-            "ArrayValueView",
-            column_->field_id_.get());
+                              ColumnInterface::ScanBatch* out) const {
+        AssertInfo(target_type_ == ColumnInterface::TargetType::ArrayValueView,
+                   "vortex native-list ARRAY scan field {} requires "
+                   "ArrayValueView",
+                   column_->field_id_.get());
         auto rows =
             array->length() == out->size ? array : array->Slice(0, out->size);
         owner->native_list_chunk =
             MakeNativeListArrayChunk(column_->field_meta_, {rows}, out->size);
         auto views = owner->native_list_chunk->Views();
         owner->array_value_views = std::move(views.first);
-        out->values.target_type =
-            ChunkedColumnInterface::TargetType::ArrayValueView;
+        out->values.target_type = ColumnInterface::TargetType::ArrayValueView;
         out->values.data = owner->array_value_views.data();
         out->values.byte_width = sizeof(ArrayValueView);
         out->values.offset = 0;
@@ -1634,7 +1743,7 @@ class VortexDataBatchReader final {
     void
     FillArrayOutput(const std::shared_ptr<arrow::Array>& array,
                     const std::shared_ptr<BatchOwner>& owner,
-                    ChunkedColumnInterface::ScanBatch* out) const {
+                    ColumnInterface::ScanBatch* out) const {
         if (column_->field_meta_.is_native_list_array()) {
             FillNativeListArrayOutput(array, owner, out);
             return;
@@ -1655,8 +1764,7 @@ class VortexDataBatchReader final {
         auto views = column_->BuildStringViewsFromArrow(
             serialized, std::make_pair(0, out->size));
 
-        if (target_type_ ==
-            ChunkedColumnInterface::TargetType::ArrayValueView) {
+        if (target_type_ == ColumnInterface::TargetType::ArrayValueView) {
             owner->array_values.resize(out->size);
             owner->array_value_views.resize(out->size);
             for (int64_t i = 0; i < out->size; ++i) {
@@ -1678,7 +1786,7 @@ class VortexDataBatchReader final {
                 owner->array_value_views[i] = owner->array_values[i].View();
             }
             out->values.target_type =
-                ChunkedColumnInterface::TargetType::ArrayValueView;
+                ColumnInterface::TargetType::ArrayValueView;
             out->values.data = owner->array_value_views.data();
             out->values.byte_width = sizeof(ArrayValueView);
         } else {
@@ -1719,8 +1827,7 @@ class VortexDataBatchReader final {
                               value.has_invalid_element());
             }
 
-            out->values.target_type =
-                ChunkedColumnInterface::TargetType::ArrayView;
+            out->values.target_type = ColumnInterface::TargetType::ArrayView;
             out->values.data = owner->array_views.data();
             out->values.byte_width = sizeof(ArrayView);
         }
@@ -1732,7 +1839,7 @@ class VortexDataBatchReader final {
     void
     FillOutput(const std::shared_ptr<arrow::Array>& array,
                int64_t rows_to_return,
-               ChunkedColumnInterface::ScanBatch* out) const {
+               ColumnInterface::ScanBatch* out) const {
         AssertInfo(array != nullptr,
                    "vortex data scan batch has no prepared Arrow array");
         auto owner = std::make_shared<BatchOwner>();
@@ -1742,7 +1849,7 @@ class VortexDataBatchReader final {
         owner->array = array;
         out->row_id_start = row_id_start_;
         out->size = rows_to_return;
-        if (mode_ == ChunkedColumnInterface::ScanReadMode::ValidityOnly) {
+        if (mode_ == ColumnInterface::ScanReadMode::ValidityOnly) {
             FillValidityPointer(array, out);
         } else if (IsStringLikeScan()) {
             FillStringLikeOutput(array, owner, out);
@@ -1757,8 +1864,8 @@ class VortexDataBatchReader final {
     }
 
     const VortexColumn* column_;
-    ChunkedColumnInterface::ScanReadMode mode_;
-    ChunkedColumnInterface::TargetType target_type_;
+    ColumnInterface::ScanReadMode mode_;
+    ColumnInterface::TargetType target_type_;
     int64_t file_id_;
     int64_t row_id_start_;
     int64_t range_end_;
@@ -1766,11 +1873,11 @@ class VortexDataBatchReader final {
     bool result_owns_pin_;
 };
 
-class VortexScanCursor final : public ChunkedColumnInterface::ScanCursor {
+class VortexScanCursor final : public ColumnInterface::ScanCursor {
  public:
     VortexScanCursor(const VortexColumn* column,
                      milvus::OpContext* op_ctx,
-                     const ChunkedColumnInterface::ScanOptions& options)
+                     const ColumnInterface::ScanOptions& options)
         : column_(column),
           op_ctx_(op_ctx),
           output_(options.output),
@@ -1786,17 +1893,17 @@ class VortexScanCursor final : public ChunkedColumnInterface::ScanCursor {
                    "vortex scan start {} out of rows {}",
                    scan_pos_,
                    column_->NumRows());
-        if (output_ == ChunkedColumnInterface::ScanOutput::Data) {
-            AssertInfo(options.predicate ==
-                           ChunkedColumnInterface::ScanPredicate::None,
-                       "vortex data scan does not accept a predicate");
-            AssertInfo(options.target_type ==
-                               ChunkedColumnInterface::TargetType::None ||
-                           CanReadVortexAsTargetType(column_->field_meta_,
-                                                     options.target_type),
-                       "vortex scan target {} does not match column type {}",
-                       static_cast<int>(options.target_type),
-                       column_->data_type_);
+        if (output_ == ColumnInterface::ScanOutput::Data) {
+            AssertInfo(
+                options.predicate == ColumnInterface::ScanPredicate::None,
+                "vortex data scan does not accept a predicate");
+            AssertInfo(
+                options.target_type == ColumnInterface::TargetType::None ||
+                    CanReadVortexAsTargetType(column_->field_meta_,
+                                              options.target_type),
+                "vortex scan target {} does not match column type {}",
+                static_cast<int>(options.target_type),
+                column_->data_type_);
             target_type_ = options.target_type;
             AssertInfo(
                 filter_ == nullptr || filter_->Source() ==
@@ -1816,11 +1923,11 @@ class VortexScanCursor final : public ChunkedColumnInterface::ScanCursor {
                           static_cast<int>(column_->data_type_));
             }
         }
-        if (pin_policy_ == ChunkedColumnInterface::ScanPinPolicy::AllCells) {
+        if (pin_policy_ == ColumnInterface::ScanPinPolicy::AllCells) {
             const auto& planner = column_->Planner();
-            all_cell_pins_.resize(planner.NumCells());
-            for (int64_t file_id = 0; file_id < planner.NumCells(); ++file_id) {
-                const auto rows = planner.CellRows(file_id);
+            all_cell_pins_.resize(planner.NumFiles());
+            for (int64_t file_id = 0; file_id < planner.NumFiles(); ++file_id) {
+                const auto rows = planner.FileRows(file_id);
                 if (rows == 0) {
                     continue;
                 }
@@ -1855,8 +1962,8 @@ class VortexScanCursor final : public ChunkedColumnInterface::ScanCursor {
 
     bool
     Next(int64_t length,
-         ChunkedColumnInterface::ScanReadMode read_mode,
-         ChunkedColumnInterface::ScanBatch* out) override {
+         ColumnInterface::ScanReadMode read_mode,
+         ColumnInterface::ScanBatch* out) override {
         AssertInfo(out != nullptr, "vortex scan output batch is null");
         ResetScanBatchOutput(out);
         AssertInfo(
@@ -1870,10 +1977,9 @@ class VortexScanCursor final : public ChunkedColumnInterface::ScanCursor {
                           static_cast<int64_t>(column_->NumRows()) - scan_pos_);
 
         const auto position = scan_pos_;
-        if (output_ == ChunkedColumnInterface::ScanOutput::RowIds) {
+        if (output_ == ColumnInterface::ScanOutput::RowIds) {
             AssertInfo(
-                read_mode ==
-                    ChunkedColumnInterface::ScanReadMode::DataAndValidity,
+                read_mode == ColumnInterface::ScanReadMode::DataAndValidity,
                 "vortex row id scan does not support validity-only mode");
             ReadRowIds(position, length, out);
             scan_pos_ = position + length;
@@ -1881,17 +1987,16 @@ class VortexScanCursor final : public ChunkedColumnInterface::ScanCursor {
             return true;
         }
 
-        AssertInfo(
-            read_mode != ChunkedColumnInterface::ScanReadMode::ValidityOnly ||
-                column_->IsNullable(),
-            "validity-only scan requested for non-nullable column");
+        AssertInfo(read_mode != ColumnInterface::ScanReadMode::ValidityOnly ||
+                       column_->IsNullable(),
+                   "validity-only scan requested for non-nullable column");
         return ReadData(position, length, read_mode, out);
     }
 
  private:
     VortexCellPin
     PinCells(int64_t chunk_id, const std::vector<uint64_t>& cell_ids) {
-        if (pin_policy_ == ChunkedColumnInterface::ScanPinPolicy::AllCells) {
+        if (pin_policy_ == ColumnInterface::ScanPinPolicy::AllCells) {
             return all_cell_pins_[chunk_id];
         }
         if (cursor_pin_ != nullptr && cursor_chunk_id_ == chunk_id &&
@@ -1907,16 +2012,16 @@ class VortexScanCursor final : public ChunkedColumnInterface::ScanCursor {
     bool
     ReadData(int64_t position,
              int64_t length,
-             ChunkedColumnInterface::ScanReadMode mode,
-             ChunkedColumnInterface::ScanBatch* out) {
+             ColumnInterface::ScanReadMode mode,
+             ColumnInterface::ScanBatch* out) {
         auto range_pos = position;
-        auto range = NextVortexReaderRange(
-            column_->Planner(), &range_pos, position + length);
+        auto range =
+            column_->Planner().NextReaderRange(&range_pos, position + length);
         AssertInfo(range.has_value(),
                    "vortex data scan has no reader range at {}",
                    position);
         const auto data_skipped =
-            mode == ChunkedColumnInterface::ScanReadMode::DataAndValidity &&
+            mode == ColumnInterface::ScanReadMode::DataAndValidity &&
             filter_ != nullptr && ShouldSkipCell(range->chunk_id);
         if (data_skipped &&
             (!column_->IsNullable() || !filter_->SkippedValidityRequired())) {
@@ -1944,11 +2049,10 @@ class VortexScanCursor final : public ChunkedColumnInterface::ScanCursor {
         VortexDataBatchReader data_reader(
             column_,
             *range,
-            data_skipped ? ChunkedColumnInterface::ScanReadMode::ValidityOnly
-                         : mode,
+            data_skipped ? ColumnInterface::ScanReadMode::ValidityOnly : mode,
             target_type_,
             std::move(reader),
-            pin_policy_ == ChunkedColumnInterface::ScanPinPolicy::ResultOwned);
+            pin_policy_ == ColumnInterface::ScanPinPolicy::ResultOwned);
         const auto returned = data_reader.Read(out);
         AssertInfo(returned && out->row_id_start == position && out->size > 0 &&
                        out->size <= length,
@@ -1967,14 +2071,14 @@ class VortexScanCursor final : public ChunkedColumnInterface::ScanCursor {
     void
     ReadRowIds(int64_t position,
                int64_t length,
-               ChunkedColumnInterface::ScanBatch* out) {
+               ColumnInterface::ScanBatch* out) {
         AssertInfo(predicate_.has_value(),
                    "vortex row id scan has no predicate");
         std::vector<VortexRowIdScanSource> sources;
         auto range_pos = position;
         const auto scan_end = position + length;
-        while (auto range = NextVortexReaderRange(
-                   column_->Planner(), &range_pos, scan_end)) {
+        while (auto range =
+                   column_->Planner().NextReaderRange(&range_pos, scan_end)) {
             const auto row_start = static_cast<uint64_t>(range->local_offset);
             const auto row_end =
                 static_cast<uint64_t>(range->local_offset + range->length);
@@ -2006,7 +2110,7 @@ class VortexScanCursor final : public ChunkedColumnInterface::ScanCursor {
             column_, position, length, std::move(sources));
         auto validity = std::make_shared<TargetBitmap>();
         bool has_invalid = false;
-        ChunkedColumnInterface::ScanBatch batch;
+        ColumnInterface::ScanBatch batch;
         while (reader.NextBatch(std::max<int64_t>(length, 1), &batch)) {
             for (int64_t i = 0; i < batch.size; ++i) {
                 AppendRowIdPayloadEntry(out,
@@ -2027,7 +2131,7 @@ class VortexScanCursor final : public ChunkedColumnInterface::ScanCursor {
     RememberCursorPin(int64_t chunk_id,
                       const std::vector<uint64_t>& cell_ids,
                       const VortexCellPin& pin) {
-        if (pin_policy_ != ChunkedColumnInterface::ScanPinPolicy::CursorOwned) {
+        if (pin_policy_ != ColumnInterface::ScanPinPolicy::CursorOwned) {
             ResetCursorPin();
             return;
         }
@@ -2057,10 +2161,9 @@ class VortexScanCursor final : public ChunkedColumnInterface::ScanCursor {
 
     const VortexColumn* column_;
     milvus::OpContext* op_ctx_;
-    ChunkedColumnInterface::ScanOutput output_;
-    ChunkedColumnInterface::TargetType target_type_{
-        ChunkedColumnInterface::TargetType::None};
-    ChunkedColumnInterface::ScanPinPolicy pin_policy_;
+    ColumnInterface::ScanOutput output_;
+    ColumnInterface::TargetType target_type_{ColumnInterface::TargetType::None};
+    ColumnInterface::ScanPinPolicy pin_policy_;
     detail::ColumnFilterPtr filter_;
     std::optional<std::string> predicate_;
     int64_t scan_pos_{0};
@@ -2105,9 +2208,12 @@ VortexColumn::VortexColumn(
 
 VortexColumn::~VortexColumn() = default;
 
-std::unique_ptr<ColumnPlanner>
-VortexColumn::BuildPlanner() const {
-    return std::make_unique<VortexColumnPlanner>(column_group_, field_name_);
+const VortexColumn::PlannerState&
+VortexColumn::Planner() const {
+    std::call_once(planner_once_, [this]() {
+        planner_ = std::make_unique<PlannerState>(column_group_, field_name_);
+    });
+    return *planner_;
 }
 
 void
@@ -2141,7 +2247,7 @@ VortexColumn::NumRows() const {
 
 int64_t
 VortexColumn::num_chunks() const {
-    return Planner().NumCells();
+    return Planner().NumFiles();
 }
 
 size_t
@@ -2157,7 +2263,7 @@ VortexColumn::DataByteSize() const {
 int64_t
 VortexColumn::chunk_row_nums(int64_t chunk_id) const {
     CheckChunkId(chunk_id);
-    return Planner().CellRows(chunk_id);
+    return Planner().FileRows(chunk_id);
 }
 
 PinWrapper<const char*>
@@ -2276,8 +2382,7 @@ VortexColumn::PrefetchChunks(milvus::OpContext* op_ctx,
     for (auto chunk_id : chunk_ids) {
         CheckChunkId(chunk_id);
         std::vector<uint64_t> cell_ids;
-        const auto num_cells =
-            AsVortexPlanner(Planner()).FileDelegate(chunk_id).num_cells();
+        const auto num_cells = Planner().FileDelegate(chunk_id).num_cells();
         cell_ids.reserve(num_cells);
         for (size_t cell_id = 0; cell_id < num_cells; ++cell_id) {
             cell_ids.emplace_back(cell_id);
@@ -2429,8 +2534,8 @@ VortexColumn::StringViewsByOffsets(milvus::OpContext* op_ctx,
     }
 
     std::vector<int64_t> global_offsets(offsets.size());
-    const auto chunk_start = Planner().CellStart(chunk_id);
-    const auto chunk_rows = Planner().CellRows(chunk_id);
+    const auto chunk_start = Planner().FileStart(chunk_id);
+    const auto chunk_rows = Planner().FileRows(chunk_id);
     for (size_t i = 0; i < offsets.size(); ++i) {
         const auto offset = offsets[i];
         AssertInfo(offset >= 0 && offset < chunk_rows,
@@ -2509,8 +2614,8 @@ VortexColumn::ArrayViewsByOffsets(milvus::OpContext* op_ctx,
     }
 
     std::vector<int64_t> global_offsets(offsets.size());
-    const auto chunk_start = Planner().CellStart(chunk_id);
-    const auto chunk_rows = Planner().CellRows(chunk_id);
+    const auto chunk_start = Planner().FileStart(chunk_id);
+    const auto chunk_rows = Planner().FileRows(chunk_id);
     for (size_t i = 0; i < offsets.size(); ++i) {
         const auto offset = offsets[i];
         AssertInfo(offset >= 0 && offset < chunk_rows,
@@ -2565,8 +2670,8 @@ VortexColumn::ArrayValueViewsByOffsets(
     }
 
     std::vector<int64_t> global_offsets(offsets.size());
-    const auto chunk_start = Planner().CellStart(chunk_id);
-    const auto chunk_rows = Planner().CellRows(chunk_id);
+    const auto chunk_start = Planner().FileStart(chunk_id);
+    const auto chunk_rows = Planner().FileRows(chunk_id);
     for (size_t i = 0; i < offsets.size(); ++i) {
         const auto offset = offsets[i];
         AssertInfo(offset >= 0 && offset < chunk_rows,
@@ -2604,9 +2709,8 @@ VortexColumn::ArrayValueViewsByOffsets(
 
 std::pair<size_t, size_t>
 VortexColumn::GetChunkIDByOffset(int64_t offset) const {
-    const auto location = Planner().Locate(offset);
-    return {static_cast<size_t>(location.cell_id),
-            static_cast<size_t>(location.cell_offset)};
+    const auto [file_id, file_offset] = Planner().Locate(offset);
+    return {static_cast<size_t>(file_id), static_cast<size_t>(file_offset)};
 }
 
 std::pair<std::vector<milvus::cachinglayer::cid_t>, std::vector<int64_t>>
@@ -2622,10 +2726,10 @@ VortexColumn::GetChunkIDsByOffsets(const int64_t* offsets,
     cell_offsets.reserve(count);
     const auto& planner = Planner();
     for (int64_t i = 0; i < count; ++i) {
-        const auto location = planner.Locate(offsets[i]);
+        const auto [file_id, file_offset] = planner.Locate(offsets[i]);
         cell_ids.emplace_back(
-            static_cast<milvus::cachinglayer::cid_t>(location.cell_id));
-        cell_offsets.emplace_back(location.cell_offset);
+            static_cast<milvus::cachinglayer::cid_t>(file_id));
+        cell_offsets.emplace_back(file_offset);
     }
     return {std::move(cell_ids), std::move(cell_offsets)};
 }
@@ -2655,14 +2759,14 @@ VortexColumn::ApplyValidDataInChunk(milvus::OpContext* op_ctx,
     }
 
     CheckChunkId(chunk_id);
-    const auto chunk_rows = Planner().CellRows(chunk_id);
+    const auto chunk_rows = Planner().FileRows(chunk_id);
     AssertInfo(offset >= 0 && size >= 0 && offset + size <= chunk_rows,
                "vortex valid-data range [{}, {}) out of chunk rows {}",
                offset,
                offset + size,
                chunk_rows);
 
-    const auto global_start = Planner().CellStart(chunk_id) + offset;
+    const auto global_start = Planner().FileStart(chunk_id) + offset;
     auto cursor =
         Scan(op_ctx, ScanOptions::ForData(global_start, TargetType::None));
     AssertInfo(cursor != nullptr,
@@ -2706,12 +2810,12 @@ VortexColumn::ApplyValidDataInChunk(milvus::OpContext* op_ctx,
 
 int64_t
 VortexColumn::GetNumRowsUntilChunk(int64_t chunk_id) const {
-    return Planner().CellStart(chunk_id);
+    return Planner().FileStart(chunk_id);
 }
 
 const std::vector<int64_t>&
 VortexColumn::GetNumRowsUntilChunk() const {
-    return Planner().CellBoundaries();
+    return Planner().FileBoundaries();
 }
 
 void
@@ -2998,14 +3102,13 @@ VortexColumn::PlanRowRange(int64_t file_id,
                            uint64_t row_start,
                            uint64_t row_end,
                            const std::string& predicate) const {
-    return AsVortexPlanner(Planner()).PlanRowRange(
-        file_id, row_start, row_end, predicate);
+    return Planner().PlanRowRange(file_id, row_start, row_end, predicate);
 }
 
 milvus_storage::vortex::VortexPlan
 VortexColumn::PlanOffsets(int64_t file_id,
                           const std::vector<int64_t>& offsets) const {
-    return AsVortexPlanner(Planner()).PlanOffsets(file_id, offsets);
+    return Planner().PlanOffsets(file_id, offsets);
 }
 
 std::shared_ptr<Chunk>
@@ -3018,7 +3121,7 @@ VortexColumn::MaterializeChunk(
     // those callers move to Scan/Take and the public Column interface no
     // longer exposes Chunk-shaped access.
     CheckChunkId(chunk_id);
-    const auto chunk_rows = Planner().CellRows(chunk_id);
+    const auto chunk_rows = Planner().FileRows(chunk_id);
     int64_t start = 0;
     int64_t length = chunk_rows;
     if (offset_len.has_value()) {
@@ -3087,7 +3190,7 @@ VortexColumn::OpenDataScanForFile(milvus::OpContext* op_ctx,
                                   int64_t start_offset,
                                   int64_t length) const {
     CheckChunkId(chunk_id);
-    const auto file_rows = Planner().CellRows(chunk_id);
+    const auto file_rows = Planner().FileRows(chunk_id);
     AssertInfo(
         start_offset >= 0 && length >= 0 && start_offset + length <= file_rows,
         "vortex data scan range [{}, {}) out of chunk rows {}",
@@ -3180,7 +3283,7 @@ VortexColumn::ScanStringLikeViewsFromFile(
     int64_t chunk_id,
     std::optional<std::pair<int64_t, int64_t>> offset_len) const {
     CheckChunkId(chunk_id);
-    const auto chunk_rows = Planner().CellRows(chunk_id);
+    const auto chunk_rows = Planner().FileRows(chunk_id);
     int64_t start = 0;
     int64_t length = chunk_rows;
     if (offset_len.has_value()) {
@@ -3350,12 +3453,6 @@ VortexColumn::CopyArrowPrimitiveValues(
     }
 }
 
-ChunkedColumnInterface::TakeResultPtr
-VortexColumn::Take(milvus::OpContext* op_ctx, TakeOptions options) const {
-    ValidateArrayViewTarget(options.target_type);
-    return TakeUnchecked(op_ctx, std::move(options));
-}
-
 // ArrayValueView exposes element validity; the legacy ArrayView cannot.
 void
 VortexColumn::ValidateArrayViewTarget(TargetType target_type) const {
@@ -3375,9 +3472,12 @@ VortexColumn::RejectNullableArrayElements() const {
     }
 }
 
-ChunkedColumnInterface::TakeResultPtr
-VortexColumn::TakeUnchecked(milvus::OpContext* op_ctx,
-                            TakeOptions options) const {
+ColumnInterface::TakeResultPtr
+VortexColumn::Take(milvus::OpContext* op_ctx, TakeOptions options) const {
+    ValidateArrayViewTarget(options.target_type);
+    if (options.target_type == TargetType::None) {
+        options.filter.reset();
+    }
     const auto& offsets = options.offsets;
     AssertInfo(offsets.size >= 0,
                "take offset count must be non-negative, got {}",
@@ -3400,9 +3500,8 @@ VortexColumn::TakeUnchecked(milvus::OpContext* op_ctx,
                        detail::ColumnFilter::MetricsSource::PreloadedStatistics,
                "vortex take only supports filters backed by preloaded "
                "statistics");
-    AssertInfo(target_type != TargetType::None,
-               "vortex take target type must be specified");
-    AssertInfo(CanReadVortexAsTargetType(field_meta_, target_type),
+    AssertInfo(target_type == TargetType::None ||
+                   CanReadVortexAsTargetType(field_meta_, target_type),
                "vortex take target {} does not match column type {}",
                static_cast<int>(target_type),
                data_type_);
@@ -3472,7 +3571,7 @@ VortexColumn::TakeUnchecked(milvus::OpContext* op_ctx,
     bool planned_cell_skipped = false;
     for (const auto& entry : entries) {
         if (has_filter) {
-            const auto cell_id = Planner().Locate(entry.segment_offset).cell_id;
+            const auto cell_id = Planner().Locate(entry.segment_offset).first;
             if (cell_id != planned_cell_id) {
                 planned_cell_skipped =
                     options.filter->CanSkipPhysicalCell(cell_id);
@@ -3491,6 +3590,9 @@ VortexColumn::TakeUnchecked(milvus::OpContext* op_ctx,
                    "vortex take offset {} is outside column rows {}",
                    entry.segment_offset,
                    NumRows());
+        if (target_type == TargetType::None && !IsNullable()) {
+            continue;
+        }
         if (planned_cell_skipped &&
             (!IsNullable() || !options.filter->SkippedValidityRequired())) {
             continue;
@@ -3515,6 +3617,9 @@ VortexColumn::TakeUnchecked(milvus::OpContext* op_ctx,
         group.original_position_ends.back() = group.original_positions.size();
     }
 
+    // TODO(local-format): Once a reader can be reused across Cells in one file,
+    // pin and decode the next Cell on demand. Keep file-grouped reads as a
+    // separate CurrentFile policy only if benchmarks still show a benefit.
     if (options.pin_policy == TakePinPolicy::Batch) {
         for (size_t begin = 0; begin < groups.size();) {
             const auto file_id = groups[begin].file_id;
@@ -3610,7 +3715,15 @@ VortexColumn::TakeUnchecked(milvus::OpContext* op_ctx,
     ValueView values;
     values.offset = 0;
 
-    switch (data_type_) {
+    switch (target_type == TargetType::None ? DataType::NONE : data_type_) {
+        case DataType::NONE:
+            for (const auto& group : groups) {
+                copy_validity(
+                    TakeArrowFromFile(
+                        op_ctx, group.file_id, group.unique_offsets, group.pin),
+                    group);
+            }
+            break;
         case DataType::INT8:
             fill_primitive.template operator()<arrow::Int8Array, int8_t>(
                 owner->int8_values, false);
@@ -3835,7 +3948,8 @@ VortexColumn::TakeUnchecked(milvus::OpContext* op_ctx,
                         array_index >= 0 &&
                             array_index < static_cast<int64_t>(
                                               owner->array_values.size()),
-                        "vortex recursive array take mapping {} out of range "
+                        "vortex recursive array take mapping {} out of "
+                        "range "
                         "{}",
                         array_index,
                         owner->array_values.size());
@@ -3880,7 +3994,8 @@ VortexColumn::TakeUnchecked(milvus::OpContext* op_ctx,
             return nullptr;
     }
 
-    if (values.target_type == TargetType::None) {
+    if (values.target_type == TargetType::None &&
+        target_type != TargetType::None) {
         AssertInfo(IsFixedWidthTargetType(target_type),
                    "vortex primitive take target {} is not fixed-width",
                    static_cast<int>(target_type));
@@ -3915,80 +4030,6 @@ VortexColumn::BulkVectorValueAt(
 }
 
 void
-VortexColumn::BulkRawBsonAt(
-    milvus::OpContext* op_ctx,
-    std::function<void(BsonView, uint32_t, uint32_t)> fn,
-    const uint32_t* row_offsets,
-    const uint32_t* value_offsets,
-    int64_t count) const {
-    if (data_type_ != DataType::STRING) {
-        ThrowInfo(ErrorCode::Unsupported,
-                  "VortexColumn::BulkRawBsonAt only supports BSON fields");
-    }
-    if (count == 0) {
-        return;
-    }
-    AssertInfo(row_offsets != nullptr && value_offsets != nullptr,
-               "row_offsets and value_offsets must be provided");
-    std::vector<int64_t> offsets(count);
-    for (int64_t i = 0; i < count; ++i) {
-        offsets[i] = row_offsets[i];
-    }
-    auto take = Take(op_ctx,
-                     TakeOptions{OffsetView::From(offsets.data(), count),
-                                 TargetType::StringView});
-    AssertInfo(take != nullptr, "vortex BSON take is unsupported");
-    AssertInfo(take->Size() == count,
-               "vortex BSON take returned {} rows, expected {}",
-               take->Size(),
-               count);
-    const auto items = take->Access<std::string_view>();
-    for (int64_t i = 0; i < count; ++i) {
-        const auto value = items[i].value.value_or(std::string_view{});
-        fn(BsonView(reinterpret_cast<const uint8_t*>(value.data()),
-                    value.size()),
-           row_offsets[i],
-           value_offsets[i]);
-    }
-}
-
-void
-VortexColumn::BulkArrayValueAt(
-    milvus::OpContext* op_ctx,
-    std::function<void(ScalarFieldProto&&, size_t)> fn,
-    const int64_t* offsets,
-    int64_t count) const {
-    if (!IsChunkedArrayColumnDataType(data_type_) ||
-        !field_meta_.is_native_list_array()) {
-        ThrowInfo(ErrorCode::Unsupported,
-                  "VortexColumn::BulkArrayValueAt only supports native-list "
-                  "ARRAY fields");
-    }
-    if (count == 0) {
-        return;
-    }
-    // Output path: like ChunkedArrayColumn::BulkArrayValueAt, served for
-    // fields with null elements too.
-    auto take = TakeUnchecked(op_ctx,
-                              TakeOptions{OffsetView::From(offsets, count),
-                                          TargetType::ArrayValueView});
-    AssertInfo(take != nullptr, "vortex recursive array take is unsupported");
-    AssertInfo(take->Size() == count,
-               "vortex recursive array take returned {} rows, expected {}",
-               take->Size(),
-               count);
-    const auto items = take->Access<ArrayValueView>();
-    for (int64_t i = 0; i < count; ++i) {
-        const auto item = items[i];
-        if (!item.value.has_value()) {
-            fn(ScalarFieldProto{}, i);
-            continue;
-        }
-        fn(item.value->output_data(), i);
-    }
-}
-
-void
 VortexColumn::BulkVectorArrayAt(milvus::OpContext*,
                                 std::function<void(VectorFieldProto&&, size_t)>,
                                 const int64_t*,
@@ -3997,7 +4038,77 @@ VortexColumn::BulkVectorArrayAt(milvus::OpContext*,
               "VortexColumn does not support vector array fields");
 }
 
-ChunkedColumnInterface::ScanResult
+void
+VortexColumn::ReadArrayLengths(OpContext* ctx,
+                               const ArrayLengthRows& rows,
+                               const ArrayLengthConsumer& consume) const {
+    AssertInfo(data_type_ == DataType::ARRAY, "expected ARRAY column");
+    const bool native = field_meta_.is_native_list_array();
+    const auto target =
+        native ? TargetType::ArrayValueView : TargetType::ArrayView;
+    std::array<int64_t, 1024> lengths;
+    auto emit = [&](const ValueView& values,
+                    ValidityView validity,
+                    int64_t count) {
+        auto fill = [&](auto* views, auto length_at) {
+            for (int64_t start = 0; start < count;) {
+                const auto n = std::min<int64_t>(lengths.size(), count - start);
+                for (int64_t i = 0; i < n; ++i) {
+                    const auto row = start + i;
+                    lengths[i] = !validity || validity[row]
+                                     ? int64_t(length_at(views[row]))
+                                     : -1;
+                }
+                consume({lengths.data(), static_cast<size_t>(n)});
+                start += n;
+            }
+        };
+        if (native)
+            fill(values.data_as<ArrayValueView>(),
+                 [](const auto& v) { return v.size(); });
+        else
+            fill(values.data_as<ArrayView>(),
+                 [](const auto& v) { return v.length(); });
+    };
+    if (const auto* range = std::get_if<RowRange>(&rows)) {
+        const auto total = static_cast<int64_t>(NumRows());
+        AssertInfo(range->start >= 0 && range->start <= total &&
+                       range->count >= 0 &&
+                       range->count <= total - range->start,
+                   "invalid ARRAY length range");
+        auto cursor = Scan(ctx, ScanOptions::ForData(range->start, target));
+        ScanBatch batch;
+        for (int64_t n = 0; n < range->count;) {
+            const auto limit = std::min<int64_t>(8192, range->count - n);
+            AssertInfo(
+                cursor->Next(limit, ScanReadMode::DataAndValidity, &batch) &&
+                    batch.row_id_start == range->start + n && batch.size > 0 &&
+                    batch.size <= limit && !batch.data_skipped,
+                "incomplete ARRAY length scan");
+            emit(batch.values, batch.validity, batch.size);
+            n += batch.size;
+        }
+    } else {
+        const auto offsets = std::get<OffsetView>(rows);
+        AssertInfo(offsets.size >= 0 && (!offsets.size || offsets.data),
+                   "invalid ARRAY length offsets");
+        if (!offsets.size)
+            return;
+        auto take = Take(ctx, {offsets, target, nullptr});
+        TakeBatch batch;
+        int64_t n = 0;
+        while (take->NextBatch(&batch)) {
+            AssertInfo(batch.size > 0 && batch.size <= offsets.size - n &&
+                           !batch.data_skipped,
+                       "invalid ARRAY length batch");
+            emit(batch.values, batch.validity, batch.size);
+            n += batch.size;
+        }
+        AssertInfo(n == offsets.size, "incomplete ARRAY length take");
+    }
+}
+
+ColumnInterface::ScanResult
 VortexColumn::Scan(milvus::OpContext* op_ctx,
                    const ScanOptions& options) const {
     AssertInfo(options.start_offset >= 0 &&

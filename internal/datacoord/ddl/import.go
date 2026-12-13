@@ -30,9 +30,12 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/bulkimport"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/dataview"
+	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	streamingutil "github.com/milvus-io/milvus/internal/util/streamingutil/util"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -44,6 +47,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // importV1AckCallback handles the ack callback for import messages.
@@ -99,7 +103,7 @@ func (c *Callbacks) ValidateImportRequest(ctx context.Context, files []*msgpb.Im
 		return err
 	}
 
-	if err := importutilv2.ValidateSnapshotSourceOptions(options); err != nil {
+	if err := importutilv2.ValidateImportSourceOptions(options); err != nil {
 		return err
 	}
 	// Validate timeout
@@ -159,6 +163,11 @@ func (c *Callbacks) ValidateImportReplication(ctx context.Context, options []*co
 	}
 	if !isReplicatingCluster(assignment.ReplicateConfiguration) {
 		return nil
+	}
+	// External credentials and source lifetime have no supported CDC contract
+	// yet. This is rechecked under the shared-cluster broadcast lock below.
+	if importutilv2.HasSourceStorageOptions(options) {
+		return merr.WrapErrOperationNotSupportedMsg("external source storage import is not supported on a replicating cluster")
 	}
 
 	if !paramtable.Get().DataCoordCfg.ImportInReplicatingCluster.GetAsBool() {
@@ -241,7 +250,7 @@ func (c *Callbacks) BroadcastImport(ctx context.Context,
 	idempotencyKey string,
 	version internalpb.ImportVersion,
 ) (duplicatedJobID int64, duplicated bool, err error) {
-	if err := importutilv2.ValidateSnapshotSourceRequest(options); err != nil {
+	if err := importutilv2.ValidateImportSourceRequest(options); err != nil {
 		return 0, false, err
 	}
 	// Convert files to msgpb format for validation
@@ -301,8 +310,11 @@ func (c *Callbacks) BroadcastImport(ctx context.Context,
 	if err != nil {
 		return 0, false, merr.Wrap(err, "failed to capture snapshot import source")
 	}
-	if err := importutilv2.ValidateSnapshotImportPlan(files, options, nil); err != nil {
+	if err := importutilv2.ValidateImportPlan(files, options, nil); err != nil {
 		return 0, false, err
+	}
+	if ezk, _ := importutilv2.GetEZK(options); ezk != "" && !hookutil.IsClusterEncryptionEnabled() {
+		return 0, false, merr.WrapErrOperationNotSupportedMsg("encrypted backup import requires cipher plugin to be enabled")
 	}
 	// Snapshot preparation is pinned by body options. Empty legacy paths make
 	// old coordinators reject it instead of treating metadata as row data.
@@ -463,7 +475,11 @@ func (c *Callbacks) CommitImportV2AckCallback(ctx context.Context, result messag
 	case internalpb.ImportJobState_Completed:
 		if header.GetCommitByCoordinator() {
 			// Also repair a replay of a job completed by the asynchronous producer.
-			return c.publishImportDataView(ctx, job.GetCollectionID())
+			ref, err := c.publishImportDataView(ctx, job.GetCollectionID())
+			if ref != nil {
+				ref.Deref()
+			}
+			return err
 		}
 		if c.Meta != nil {
 			c.Meta.RecomputeDataView(ctx, job.GetCollectionID())
@@ -487,12 +503,25 @@ func (c *Callbacks) CommitImportV2AckCallback(ctx context.Context, result messag
 		return merr.WrapErrImportSysFailedMsg("job %d is in state %s, waiting for Uncommitted", jobID, job.GetState())
 	}
 
-	// Legacy callbacks only enter Committing. The message consumer still owns
-	// per-channel visibility and the checker observes the committed markers.
-	if !result.Message.Header().GetCommitByCoordinator() {
+	// Without staging, legacy callbacks only enter Committing and consumers
+	// own channel visibility. Opted-in jobs finish here so the collection
+	// resource key remains held through group publication; old SN RPCs safely
+	// join the same groups.
+	stagedCommit := Params.DataCoordCfg.SegmentChangeEnabled.GetAsBool()
+	if c.Meta != nil && !stagedCommit {
+		stagedCommit = len(c.Meta.ProducerChangeGroups(model.SegmentChangeSourceImportJob, jobID, ""))+len(c.Meta.ProducerChangeGroups(model.SegmentChangeSourceCDCReplicated, jobID, "")) > 0
+	}
+	if !result.Message.Header().GetCommitByCoordinator() && !stagedCommit {
 		return nil
 	}
+	if stagedCommit && c.StageImportChange == nil {
+		return merr.WrapErrServiceUnavailableMsg("import segment change publisher is unavailable")
+	}
 
+	source := model.SegmentChangeSourceImportJob
+	if result.Message.ReplicateHeader() != nil && header.GetCommitByCoordinator() {
+		source = model.SegmentChangeSourceCDCReplicated
+	}
 	// Each business vchannel has its own WAL commit fence. Use that channel's
 	// append timetick, not the broadcast maximum (which may come from CChannel).
 	ops := make([]meta.UpdateOperator, 0)
@@ -503,6 +532,14 @@ func (c *Callbacks) CommitImportV2AckCallback(ctx context.Context, result messag
 			continue
 		}
 		segIDs := bulkimport.GetImportSegmentIDsByVchannel(ctx, c.ImportMeta, c.Meta, jobID, vchannel)
+		if c.StageImportChange != nil {
+			if staged, err := c.StageImportChange(ctx, job, vchannel, segIDs, appendResult.TimeTick, source); staged {
+				if err != nil {
+					return err
+				}
+				continue
+			}
+		}
 		if len(segIDs) == 0 {
 			continue
 		}
@@ -524,8 +561,22 @@ func (c *Callbacks) CommitImportV2AckCallback(ctx context.Context, result messag
 	// durable. A subsequent Load/Refresh must not observe a pre-import DataView
 	// after GetImportProgress reports Completed. Do not wait for QueryView Up:
 	// query-node availability is a Load/Refresh obligation, not import commit.
-	if err := c.publishImportDataView(ctx, job.GetCollectionID()); err != nil {
+	collectionID := job.GetCollectionID()
+	ref, err := c.publishImportDataView(ctx, collectionID)
+	if err != nil {
 		return err
+	}
+	if ref != nil {
+		defer ref.Deref()
+	}
+
+	var loadDemandIDs []int64
+	var recordLoadDemand func([]int64)
+	if ref != nil && c.GetImportLoadDemandRecorder != nil && Params.QueryCoordCfg.AutoscalePrecheckEnabled.GetAsBool() {
+		recordLoadDemand = c.GetImportLoadDemandRecorder(ctx, collectionID)
+		if recordLoadDemand != nil {
+			loadDemandIDs = c.publishedImportSegmentIDs(ctx, jobID, ref, stagedCommit, source)
+		}
 	}
 
 	completeTime := time.Now().Format(time.RFC3339)
@@ -540,19 +591,54 @@ func (c *Callbacks) CommitImportV2AckCallback(ctx context.Context, result messag
 	mlog.Info(ctx, "import job committed to Completed",
 		mlog.FieldJobID(jobID),
 		mlog.Duration("jobTimeCost/total", totalDuration))
+	if len(loadDemandIDs) > 0 {
+		recordLoadDemand(loadDemandIDs)
+	}
 	return nil
 }
 
-func (c *Callbacks) publishImportDataView(ctx context.Context, collectionID int64) error {
-	_, err := c.RefreshDataView(ctx, collectionID)
+// publishedImportSegmentIDs intersects the import outputs with the confirmed
+// DataView. Task outputs cover segments made visible before staging was
+// enabled on retry. Committed groups also cover replacements made during staging.
+func (c *Callbacks) publishedImportSegmentIDs(ctx context.Context, jobID int64, ref dataview.DataViewRef, staged bool, source model.SegmentChangeSource) []int64 {
+	candidates := typeutil.NewUniqueSet()
+	for _, task := range c.ImportMeta.GetTaskByJob(ctx, jobID) {
+		candidates.Insert(bulkimport.ImportTaskSegmentIDs(task)...)
+	}
+	if staged {
+		for _, group := range c.Meta.ProducerChangeGroups(source, jobID, "") {
+			if group.State == model.SegmentChangeStateCommitted {
+				candidates.Insert(group.NewSegmentIDs...)
+			}
+		}
+	}
+	if candidates.Len() == 0 {
+		return nil
+	}
+
+	var matches []int64
+	for _, shard := range ref.DataView().GetShards() {
+		for _, partition := range shard.GetPartitions() {
+			for _, id := range partition.GetSegmentIds() {
+				if candidates.Contain(id) {
+					matches = append(matches, id)
+				}
+			}
+		}
+	}
+	return matches
+}
+
+func (c *Callbacks) publishImportDataView(ctx context.Context, collectionID int64) (dataview.DataViewRef, error) {
+	ref, err := c.RefreshImportDataView(ctx, collectionID)
 	if errors.Is(err, merr.ErrCollectionNotFound) {
 		// RootCoord confirmed the collection is gone. Finish the durable commit
 		// without resurrecting its DataView or rolling back committed segments.
 		// Returning a retryable error here would block the broadcaster forever.
 		mlog.Info(ctx, "skip import DataView publication for deleted collection", mlog.FieldCollectionID(collectionID))
-		return nil
+		return nil, nil
 	}
-	return err
+	return ref, err
 }
 
 // rollbackImportV2AckCallback handles the ack callback for RollbackImport WAL message.
@@ -572,10 +658,11 @@ func (c *Callbacks) RollbackImportV2AckCallback(ctx context.Context, result mess
 		return nil
 	}
 	state := job.GetState()
-	if state == internalpb.ImportJobState_Committing ||
+	if job.GetCommitBroadcastStarted() ||
+		state == internalpb.ImportJobState_Committing ||
 		state == internalpb.ImportJobState_Completed ||
 		state == internalpb.ImportJobState_Failed {
-		mlog.Info(ctx, "RollbackImport: job already in terminal/committed state, no-op",
+		mlog.Info(ctx, "RollbackImport: commit may have started or job is terminal, no-op",
 			mlog.FieldJobID(jobID), mlog.String("state", state.String()))
 		return nil
 	}

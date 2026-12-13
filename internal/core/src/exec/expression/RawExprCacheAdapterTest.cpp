@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "test_utils/ExprCacheTestUtils.h"
 #include "exec/expression/RawExprCacheAdapter.h"
 
 #include <gtest/gtest.h>
@@ -24,6 +25,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
+#include <future>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -66,8 +69,7 @@ constexpr int64_t kBatchSize = 1024;
 
 ExprResCacheManager::Key
 RawCacheKey(const SegmentExpr& input) {
-    return {input.GetSegment()->get_segment_id(),
-            input.GetSignatureForRawExprCache()};
+    return input.MakeExprCacheKey(input.GetSignatureForRawExprCache());
 }
 
 class CountingCPUThreadPoolExecutor final
@@ -108,7 +110,9 @@ class CountingRawExpr final : public SegmentExpr {
                       active_count,
                       kBatchSize,
                       0),
-          signature_(std::move(signature)) {
+          signature_(std::move(signature)),
+          owned_snapshot_(segment->CaptureReadSnapshot()) {
+        SetSnapshot(owned_snapshot_.get());
     }
 
     void
@@ -157,6 +161,9 @@ class CountingRawExpr final : public SegmentExpr {
 
     void
     DetermineExecPath() override {
+        if (before_path_selection) {
+            before_path_selection();
+        }
         exec_path_ = ExprExecPath::RawData;
     }
 
@@ -203,9 +210,11 @@ class CountingRawExpr final : public SegmentExpr {
     int prefetch_count{0};
     int throw_on_eval_count{0};
     std::chrono::milliseconds prefetch_delay{0};
+    std::function<void()> before_path_selection;
 
  private:
     std::string signature_;
+    std::shared_ptr<const segcore::SegmentReadSnapshot> owned_snapshot_;
     int64_t cursor_pos_{0};
 };
 
@@ -288,6 +297,8 @@ TEST_F(RawExprCacheAdapterTest,
        SequentialCaptureUsesInternalCursorAndHitBypassesEval) {
     QueryContext query_context(
         "raw_cache_test", segment_.get(), kActiveCount, MAX_TIMESTAMP);
+    query_context.set_read_snapshot(
+        query_context.get_segment()->CaptureReadSnapshot());
     ExecContext exec_context(&query_context);
     EvalCtx eval_context(&exec_context);
 
@@ -347,6 +358,8 @@ TEST_F(RawExprCacheAdapterTest,
 
     QueryContext query_context(
         "raw_cache_test", segment_.get(), kActiveCount, MAX_TIMESTAMP);
+    query_context.set_read_snapshot(
+        query_context.get_segment()->CaptureReadSnapshot());
     ExecContext exec_context(&query_context);
     EvalCtx eval_context(&exec_context);
 
@@ -378,6 +391,8 @@ TEST_F(RawExprCacheAdapterTest, MemoryGaugeTracksCaptureAndHitLifetime) {
     const auto pair_bytes = 2 * ((kActiveCount + 63) / 64) * 8;
     QueryContext query_context(
         "raw_cache_test", segment_.get(), kActiveCount, MAX_TIMESTAMP);
+    query_context.set_read_snapshot(
+        query_context.get_segment()->CaptureReadSnapshot());
     ExecContext exec_context(&query_context);
     EvalCtx eval_context(&exec_context);
     VectorPtr result;
@@ -403,6 +418,7 @@ TEST_F(RawExprCacheAdapterTest, MemoryGaugeTracksCaptureAndHitLifetime) {
     EXPECT_DOUBLE_EQ(gauge.Value(),
                      baseline + manager.GetMemoryBytes() + pair_bytes);
     manager.Clear();
+    EXPECT_EQ(manager.GetMemoryBytes(), 0u);
     EXPECT_DOUBLE_EQ(gauge.Value(), baseline + pair_bytes);
     hit_adapter.reset();
     EXPECT_EQ(manager.GetMaterializationBytes(), 0u);
@@ -412,6 +428,8 @@ TEST_F(RawExprCacheAdapterTest, MemoryGaugeTracksCaptureAndHitLifetime) {
 TEST_F(RawExprCacheAdapterTest, ReadOnlyPolicyStillServesExistingEntry) {
     QueryContext query_context(
         "raw_cache_test", segment_.get(), kActiveCount, MAX_TIMESTAMP);
+    query_context.set_read_snapshot(
+        query_context.get_segment()->CaptureReadSnapshot());
     ExecContext exec_context(&query_context);
     EvalCtx eval_context(&exec_context);
 
@@ -435,6 +453,8 @@ TEST_F(RawExprCacheAdapterTest, ReadOnlyPolicyStillServesExistingEntry) {
 TEST_F(RawExprCacheAdapterTest, JsonNestedPathSignaturesDoNotCollide) {
     QueryContext query_context(
         "raw_cache_test", segment_.get(), kActiveCount, MAX_TIMESTAMP);
+    query_context.set_read_snapshot(
+        query_context.get_segment()->CaptureReadSnapshot());
     ExecContext exec_context(&query_context);
     EvalCtx eval_context(&exec_context);
 
@@ -460,6 +480,8 @@ TEST_F(RawExprCacheAdapterTest, JsonNestedPathSignaturesDoNotCollide) {
 TEST_F(RawExprCacheAdapterTest, ExternalMoveCursorPoisonsFullCoverage) {
     QueryContext query_context(
         "raw_cache_test", segment_.get(), kActiveCount, MAX_TIMESTAMP);
+    query_context.set_read_snapshot(
+        query_context.get_segment()->CaptureReadSnapshot());
     ExecContext exec_context(&query_context);
     EvalCtx eval_context(&exec_context);
 
@@ -495,6 +517,8 @@ TEST_F(RawExprCacheAdapterTest, AdmissionIsObservedOncePerExpression) {
 
     QueryContext query_context(
         "raw_cache_test", segment_.get(), kActiveCount, MAX_TIMESTAMP);
+    query_context.set_read_snapshot(
+        query_context.get_segment()->CaptureReadSnapshot());
     ExecContext exec_context(&query_context);
     EvalCtx eval_context(&exec_context);
     auto [first_input, first_adapter] = MakeAdapter("raw:admission");
@@ -529,6 +553,8 @@ TEST_F(RawExprCacheAdapterTest, ReadOnlyMissDoesNotObserveAdmissionOrWrite) {
 
     QueryContext query_context(
         "raw_cache_test", segment_.get(), kActiveCount, MAX_TIMESTAMP);
+    query_context.set_read_snapshot(
+        query_context.get_segment()->CaptureReadSnapshot());
     ExecContext exec_context(&query_context);
     EvalCtx eval_context(&exec_context);
     auto read_only_input = std::make_shared<CountingRawExpr>(
@@ -576,6 +602,8 @@ TEST_F(RawExprCacheAdapterTest, MoveOnlyExpressionDoesNotCountForAdmission) {
 
     QueryContext query_context(
         "raw_cache_test", segment_.get(), kActiveCount, MAX_TIMESTAMP);
+    query_context.set_read_snapshot(
+        query_context.get_segment()->CaptureReadSnapshot());
     ExecContext exec_context(&query_context);
     EvalCtx eval_context(&exec_context);
     auto [skipped_input, skipped_adapter] =
@@ -602,6 +630,8 @@ TEST_F(RawExprCacheAdapterTest, MoveOnlyExpressionDoesNotCountForAdmission) {
 TEST_F(RawExprCacheAdapterTest, PartialBitmapInputDoesNotPopulateCache) {
     QueryContext query_context(
         "raw_cache_test", segment_.get(), kActiveCount, MAX_TIMESTAMP);
+    query_context.set_read_snapshot(
+        query_context.get_segment()->CaptureReadSnapshot());
     ExecContext exec_context(&query_context);
     EvalCtx eval_context(&exec_context);
 
@@ -634,6 +664,8 @@ TEST_F(RawExprCacheAdapterTest, EvaluationExceptionDoesNotPutPartialResult) {
     const auto pair_bytes = 2 * ((kActiveCount + 63) / 64) * 8;
     QueryContext query_context(
         "raw_cache_test", segment_.get(), kActiveCount, MAX_TIMESTAMP);
+    query_context.set_read_snapshot(
+        query_context.get_segment()->CaptureReadSnapshot());
     ExecContext exec_context(&query_context);
     EvalCtx eval_context(&exec_context);
 
@@ -663,6 +695,8 @@ TEST_F(RawExprCacheAdapterTest, EvaluationExceptionDoesNotPutPartialResult) {
 TEST_F(RawExprCacheAdapterTest, CacheHitGathersOffsetsAndValidity) {
     QueryContext query_context(
         "raw_cache_test", segment_.get(), kActiveCount, MAX_TIMESTAMP);
+    query_context.set_read_snapshot(
+        query_context.get_segment()->CaptureReadSnapshot());
     ExecContext exec_context(&query_context);
     EvalCtx sequential_context(&exec_context);
 
@@ -698,6 +732,8 @@ TEST_F(RawExprCacheAdapterTest, CacheHitGathersOffsetsAndValidity) {
 TEST_F(RawExprCacheAdapterTest, CacheHitPreservesEmptyOffsetExhaustion) {
     QueryContext query_context(
         "raw_cache_test", segment_.get(), kActiveCount, MAX_TIMESTAMP);
+    query_context.set_read_snapshot(
+        query_context.get_segment()->CaptureReadSnapshot());
     ExecContext exec_context(&query_context);
     EvalCtx sequential_context(&exec_context);
 
@@ -721,6 +757,8 @@ TEST_F(RawExprCacheAdapterTest, CacheHitPreservesEmptyOffsetExhaustion) {
 TEST_F(RawExprCacheAdapterTest, CacheHitReturnsLogicalValueDespiteWorkMask) {
     QueryContext query_context(
         "raw_cache_test", segment_.get(), kActiveCount, MAX_TIMESTAMP);
+    query_context.set_read_snapshot(
+        query_context.get_segment()->CaptureReadSnapshot());
     ExecContext exec_context(&query_context);
     EvalCtx fill_context(&exec_context);
 
@@ -748,9 +786,232 @@ TEST_F(RawExprCacheAdapterTest, CacheHitReturnsLogicalValueDespiteWorkMask) {
     EXPECT_EQ(hit_input->eval_count, 0);
 }
 
+TEST_F(RawExprCacheAdapterTest, CompiledTermPermutationsReuseOneLeafEntry) {
+    QueryContext query(
+        "normalized-in", segment_.get(), kActiveCount, MAX_TIMESTAMP);
+    query.set_read_snapshot(segment_->CaptureReadSnapshot());
+    ExecContext exec(&query);
+    EvalCtx context(&exec);
+    proto::plan::GenericValue one, ten;
+    one.set_int64_val(1);
+    ten.set_int64_val(10);
+    std::vector<TargetBitmap> results, validity;
+    for (const auto& values :
+         {std::vector{one, ten, one}, std::vector{ten, one}}) {
+        auto logical = std::make_shared<expr::TermFilterExpr>(
+            expr::ColumnInfo(field_id_, DataType::INT64), values);
+        auto compiled = CompileExpressions({logical}, &exec, {}, false);
+        auto adapter =
+            std::dynamic_pointer_cast<RawExprCacheAdapter>(compiled[0]);
+        ASSERT_NE(adapter, nullptr);
+        results.emplace_back();
+        validity.emplace_back();
+        EvalSequential(adapter, context, &results.back(), &validity.back());
+        EXPECT_EQ(ExprResCacheManager::Instance().GetEntryCount(), 1);
+    }
+    EXPECT_TRUE(results[0] == results[1]);
+    EXPECT_TRUE(validity[0] == validity[1]);
+}
+
+TEST_F(RawExprCacheAdapterTest, WholeHitKeepsLeaseWithMovedOutput) {
+    auto& manager = ExprResCacheManager::Instance();
+    QueryContext query(
+        "whole-hit", segment_.get(), kActiveCount, MAX_TIMESTAMP);
+    query.set_read_snapshot(segment_->CaptureReadSnapshot());
+    ExecContext exec(&query);
+    EvalCtx context(&exec);
+    auto [miss_input, miss] = MakeAdapter("raw:whole-move");
+    EvalSequential(miss, context);
+    auto [input, hit] = MakeAdapter("raw:whole-move");
+    hit->SetExecuteAllAtOnce();
+    VectorPtr output;
+    hit->Eval(context, output);
+    ASSERT_NE(output, nullptr);
+    EXPECT_EQ(output->size(), kActiveCount);
+    EXPECT_EQ(input->eval_count, 0);
+    EXPECT_EQ(input->cursor_pos(), kActiveCount);
+    const auto bytes = 2 * ((kActiveCount + 63) / 64) * 8;
+    EXPECT_EQ(manager.GetMaterializationBytes(), bytes);
+    hit.reset();
+    manager.Clear();
+    EXPECT_EQ(manager.GetMaterializationBytes(), bytes);
+    output.reset();
+    EXPECT_EQ(manager.GetMaterializationBytes(), 0);
+}
+
+TEST_F(RawExprCacheAdapterTest, OffsetRequestAfterWholeMoveFallsBack) {
+    QueryContext query(
+        "whole-then-offset", segment_.get(), kActiveCount, MAX_TIMESTAMP);
+    query.set_read_snapshot(segment_->CaptureReadSnapshot());
+    ExecContext exec(&query);
+    EvalCtx sequential(&exec);
+    auto [miss_input, miss] = MakeAdapter("raw:whole-then-offset");
+    EvalSequential(miss, sequential);
+    auto [input, hit] = MakeAdapter("raw:whole-then-offset");
+    hit->SetExecuteAllAtOnce();
+    VectorPtr whole;
+    hit->Eval(sequential, whole);
+    ASSERT_NE(whole, nullptr);
+    ASSERT_EQ(whole->size(), kActiveCount);
+    ASSERT_EQ(input->eval_count, 0);
+    OffsetVector offsets{17, 0, 17};
+    EvalCtx selected(&exec, &offsets);
+    VectorPtr output;
+    hit->Eval(selected, output);
+    auto column = std::dynamic_pointer_cast<ColumnVector>(output);
+    ASSERT_NE(column, nullptr);
+    ASSERT_EQ(column->size(), offsets.size());
+    EXPECT_EQ(input->eval_count, 1);
+    TargetBitmapView result(column->GetRawData(), column->size());
+    TargetBitmapView valid(column->GetValidRawData(), column->size());
+    for (size_t i = 0; i < offsets.size(); ++i) {
+        EXPECT_EQ(result[i],
+                  CountingRawExpr::IsValid(offsets[i]) &&
+                      CountingRawExpr::Matches(offsets[i]));
+        EXPECT_EQ(valid[i], CountingRawExpr::IsValid(offsets[i]));
+    }
+}
+
+TEST_F(RawExprCacheAdapterTest, OffsetBatchesReuseFullPairAndReleaseBackend) {
+    auto& manager = ExprResCacheManager::Instance();
+    const auto path =
+        std::filesystem::temp_directory_path() /
+        ("raw_full_pair_" + std::to_string(getpid()) + "_" +
+         std::to_string(
+             std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto cleanup = folly::makeGuard([&] {
+        manager.Clear();
+        std::filesystem::remove_all(path);
+    });
+    const auto pair_bytes = 2 * ((kActiveCount + 63) / 64) * 8;
+    for (auto mode : {CacheMode::Memory, CacheMode::Disk}) {
+        SCOPED_TRACE(static_cast<int>(mode));
+        CacheConfig config;
+        config.mode = mode;
+        config.disk_base_path = path.string();
+        config.admission_threshold = 1;
+        config.mem_min_eval_duration_us = config.disk_min_eval_duration_us = 0;
+        config.materialization_max_bytes = pair_bytes;
+        ASSERT_TRUE(manager.SetConfig(config));
+        auto [input, hit] = MakeAdapter("raw:full-offset-hit");
+        ExprResCacheManager::Value value;
+        value.active_count = kActiveCount;
+        value.result = std::make_shared<TargetBitmap>(kActiveCount, false);
+        value.valid_result =
+            std::make_shared<TargetBitmap>(kActiveCount, false);
+        for (int64_t i = 0; i < kActiveCount; ++i) {
+            (*value.result)[i] =
+                CountingRawExpr::IsValid(i) && CountingRawExpr::Matches(i);
+            (*value.valid_result)[i] = CountingRawExpr::IsValid(i);
+        }
+        const auto key = RawCacheKey(*input);
+        manager.Put(key, value);
+        const auto file_path = mode == CacheMode::Disk
+                                   ? test::CacheFile(path, key.segment_id)
+                                   : std::filesystem::path{};
+        auto pool = std::make_shared<folly::CPUThreadPoolExecutor>(1);
+        hit->PrefetchAsync(pool);
+        hit->WaitPrefetch();
+        EXPECT_EQ(input->prefetch_count, 0);
+        EXPECT_EQ(manager.GetMaterializationBytes(), pair_bytes);
+        QueryContext query(
+            "full-offset-hit", segment_.get(), kActiveCount, MAX_TIMESTAMP);
+        query.set_read_snapshot(segment_->CaptureReadSnapshot());
+        ExecContext exec(&query);
+        const std::vector<OffsetVector> batches{{2499, 0, 64, 64},
+                                                {7, 1024, 8, 7}};
+        for (size_t batch = 0; batch < batches.size(); ++batch) {
+            auto offsets = batches[batch];
+            EvalCtx context(&exec, &offsets);
+            VectorPtr output;
+            hit->Eval(context, output);
+            auto column = std::dynamic_pointer_cast<ColumnVector>(output);
+            ASSERT_NE(column, nullptr);
+            ASSERT_EQ(column->size(), offsets.size());
+            TargetBitmapView result(column->GetRawData(), column->size());
+            TargetBitmapView valid(column->GetValidRawData(), column->size());
+            for (size_t i = 0; i < offsets.size(); ++i) {
+                EXPECT_EQ(result[i], (*value.result)[offsets[i]]);
+                EXPECT_EQ(valid[i], (*value.valid_result)[offsets[i]]);
+            }
+            EXPECT_EQ(input->eval_count, 0);
+            EXPECT_EQ(manager.GetMaterializationBytes(), pair_bytes);
+            // The next batch must need neither a backend read nor a second
+            // materialization reservation: the cache and file are gone.
+            manager.Clear();
+            EXPECT_EQ(manager.GetCurrentBytes(), 0);
+            if (mode == CacheMode::Disk) {
+                EXPECT_FALSE(std::filesystem::exists(file_path));
+            }
+        }
+        hit.reset();
+        EXPECT_EQ(manager.GetMaterializationBytes(), 0);
+    }
+}
+
+TEST_F(RawExprCacheAdapterTest,
+       OffsetHitWithSmallBudgetFallsBackWithoutCapture) {
+    auto& manager = ExprResCacheManager::Instance();
+    const auto path =
+        std::filesystem::temp_directory_path() /
+        ("raw_offset_budget_" + std::to_string(getpid()) + "_" +
+         std::to_string(
+             std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto cleanup = folly::makeGuard([&] {
+        manager.Clear();
+        std::filesystem::remove_all(path);
+    });
+    for (auto mode : {CacheMode::Memory, CacheMode::Disk}) {
+        SCOPED_TRACE(static_cast<int>(mode));
+        CacheConfig config;
+        config.mode = mode;
+        config.disk_base_path = path.string();
+        config.admission_threshold = 1;
+        config.mem_min_eval_duration_us = config.disk_min_eval_duration_us = 0;
+        // Enough for the requested offsets, but not the complete cached pair.
+        config.materialization_max_bytes = 16;
+        ASSERT_TRUE(manager.SetConfig(config));
+        auto [input, hit] = MakeAdapter("raw:offset-budget");
+        ExprResCacheManager::Value value;
+        value.active_count = kActiveCount;
+        value.result = std::make_shared<TargetBitmap>(kActiveCount, true);
+        value.valid_result = std::make_shared<TargetBitmap>(kActiveCount, true);
+        manager.Put(RawCacheKey(*input), value);
+        auto pool = std::make_shared<folly::CPUThreadPoolExecutor>(1);
+        hit->PrefetchAsync(pool);
+        hit->WaitPrefetch();
+        EXPECT_EQ(input->prefetch_count, 1);
+        QueryContext query(
+            "offset-budget", segment_.get(), kActiveCount, MAX_TIMESTAMP);
+        query.set_read_snapshot(segment_->CaptureReadSnapshot());
+        ExecContext exec(&query);
+        OffsetVector offsets{2499, 0, 64, 64};
+        EvalCtx context(&exec, &offsets);
+        VectorPtr output;
+        hit->Eval(context, output);
+        auto column = std::dynamic_pointer_cast<ColumnVector>(output);
+        ASSERT_NE(column, nullptr);
+        ASSERT_EQ(column->size(), offsets.size());
+        TargetBitmapView result(column->GetRawData(), column->size());
+        TargetBitmapView valid(column->GetValidRawData(), column->size());
+        for (size_t i = 0; i < offsets.size(); ++i) {
+            EXPECT_EQ(result[i],
+                      CountingRawExpr::IsValid(offsets[i]) &&
+                          CountingRawExpr::Matches(offsets[i]));
+            EXPECT_EQ(valid[i], CountingRawExpr::IsValid(offsets[i]));
+        }
+        EXPECT_EQ(input->eval_count, 1);
+        EXPECT_EQ(manager.GetEntryCount(), 1);
+        EXPECT_EQ(manager.GetMaterializationBytes(), 0);
+        hit.reset();
+    }
+}
+
 TEST_F(RawExprCacheAdapterTest, CacheHitSkipsWrappedRawPrefetch) {
     QueryContext query_context(
         "raw_cache_test", segment_.get(), kActiveCount, MAX_TIMESTAMP);
+    query_context.set_read_snapshot(
+        query_context.get_segment()->CaptureReadSnapshot());
     ExecContext exec_context(&query_context);
     EvalCtx eval_context(&exec_context);
 
@@ -784,6 +1045,57 @@ TEST_F(RawExprCacheAdapterTest, CacheMissPrefetchUsesSinglePoolTask) {
 
     EXPECT_EQ(input->prefetch_count, 1);
     EXPECT_EQ(pool->submitted_tasks(), 1);
+}
+
+TEST_F(RawExprCacheAdapterTest, RecordsPathSelectionWaitBeforePrefetchJoin) {
+    using namespace std::chrono_literals;
+
+    std::promise<void> path_selection_started;
+    auto started = path_selection_started.get_future();
+    std::promise<void> allow_selection;
+    auto allowed = allow_selection.get_future();
+    auto [input, adapter] = MakeAdapter("raw:path-selection-wait");
+    const Expr& expr = *adapter;
+    input->before_path_selection = [&] {
+        path_selection_started.set_value();
+        allowed.wait();
+    };
+
+    auto pool = std::make_shared<folly::CPUThreadPoolExecutor>(1);
+    adapter->PrefetchAsync(pool);
+    auto release_selection =
+        folly::makeGuard([&] { allow_selection.set_value(); });
+    ASSERT_EQ(started.wait_for(5s), std::future_status::ready);
+
+    std::promise<void> checking_batch_size;
+    auto checking = checking_batch_size.get_future();
+    auto can_execute = std::async(std::launch::async, [&] {
+        checking_batch_size.set_value();
+        return expr.CanExecuteAllAtOnce();
+    });
+    checking.wait();
+    EXPECT_EQ(can_execute.wait_for(20ms), std::future_status::timeout);
+    allow_selection.set_value();
+    release_selection.dismiss();
+    EXPECT_FALSE(can_execute.get());
+
+    // The adapter's prefetch future has not been joined yet.
+    const auto wait_us = expr.PrefetchWaitMicros();
+    EXPECT_GT(wait_us, 0.0);
+    EXPECT_FALSE(expr.CanExecuteAllAtOnce());
+    EXPECT_DOUBLE_EQ(expr.PrefetchWaitMicros(), wait_us);
+    adapter->WaitPrefetch();
+}
+
+TEST_F(RawExprCacheAdapterTest, ForegroundPathSelectionIsNotPrefetchWait) {
+    auto [input, adapter] = MakeAdapter("raw:foreground-path-selection");
+    input->before_path_selection = [] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    };
+
+    const Expr& expr = *adapter;
+    EXPECT_FALSE(expr.CanExecuteAllAtOnce());
+    EXPECT_DOUBLE_EQ(expr.PrefetchWaitMicros(), 0.0);
 }
 
 TEST_F(RawExprCacheAdapterTest, ScalarPrefetchLoadsStorageBeforeEvaluation) {
@@ -902,6 +1214,8 @@ TEST_F(RawExprCacheAdapterTest, RawPrefetchContributesToLatencyAdmission) {
 
     QueryContext query_context(
         "raw_cache_test", segment_.get(), kActiveCount, MAX_TIMESTAMP);
+    query_context.set_read_snapshot(
+        query_context.get_segment()->CaptureReadSnapshot());
     ExecContext exec_context(&query_context);
     EvalCtx eval_context(&exec_context);
     auto pool = std::make_shared<folly::CPUThreadPoolExecutor>(1);
@@ -938,6 +1252,8 @@ TEST_F(RawExprCacheAdapterTest, RawPrefetchContributesToLatencyAdmission) {
 TEST_F(RawExprCacheAdapterTest, CacheHitRetainsBitmapsAcrossGlobalClear) {
     QueryContext query_context(
         "raw_cache_test", segment_.get(), kActiveCount, MAX_TIMESTAMP);
+    query_context.set_read_snapshot(
+        query_context.get_segment()->CaptureReadSnapshot());
     ExecContext exec_context(&query_context);
     EvalCtx eval_context(&exec_context);
 
@@ -975,6 +1291,8 @@ TEST_F(RawExprCacheAdapterTest, MemoryModeRejectsGrowingByDefault) {
 
     QueryContext query_context(
         "raw_cache_growing", growing.get(), kActiveCount, MAX_TIMESTAMP);
+    query_context.set_read_snapshot(
+        query_context.get_segment()->CaptureReadSnapshot());
     ExecContext exec_context(&query_context);
     EvalCtx eval_context(&exec_context);
 
@@ -1007,148 +1325,6 @@ TEST_F(RawExprCacheAdapterTest, MemoryModeRejectsGrowingByDefault) {
     EXPECT_FALSE(ExprResCacheManager::Instance().Get(key, cached));
 }
 
-TEST_F(RawExprCacheAdapterTest, MemoryModeCachesGrowingWhenEnabled) {
-    auto& manager = ExprResCacheManager::Instance();
-    CacheConfig config;
-    config.mode = CacheMode::Memory;
-    config.mem_max_bytes = 1U << 20;
-    config.compression_enabled = false;
-    config.mem_enable_growing = true;
-    config.admission_threshold = 1;
-    config.mem_min_eval_duration_us = 0;
-    ASSERT_TRUE(manager.SetConfig(config));
-    manager.Clear();
-
-    auto data = segcore::DataGen(schema_, kActiveCount, 85);
-    auto growing = segcore::CreateGrowingSegment(schema_, empty_index_meta);
-    growing->PreInsert(kActiveCount);
-    growing->Insert(0,
-                    kActiveCount,
-                    data.row_ids_.data(),
-                    data.timestamps_.data(),
-                    std::make_shared<InsertRecordProto>(*data.raw_));
-
-    QueryContext query_context(
-        "raw_cache_growing", growing.get(), kActiveCount, MAX_TIMESTAMP);
-    ExecContext exec_context(&query_context);
-    EvalCtx eval_context(&exec_context);
-
-    auto undecorated = std::make_shared<CountingRawExpr>(
-        growing.get(), field_id_, "raw:memory-growing-decoration-enabled");
-    std::vector<ExprPtr> exprs{undecorated};
-    DecorateRawExprCache(exprs, nullptr, true);
-    ASSERT_EQ(exprs.size(), 1u);
-    EXPECT_NE(std::dynamic_pointer_cast<RawExprCacheAdapter>(exprs[0]),
-              nullptr);
-
-    auto miss_input = std::make_shared<CountingRawExpr>(
-        growing.get(), field_id_, "raw:memory-growing-enabled");
-    auto miss_adapter =
-        std::make_shared<RawExprCacheAdapter>(miss_input, nullptr, true);
-    EXPECT_EQ(EvalSequential(miss_adapter, eval_context),
-              (std::vector<int64_t>{1024, 1024, 452}));
-    EXPECT_EQ(miss_input->eval_count, 3);
-
-    auto hit_input = std::make_shared<CountingRawExpr>(
-        growing.get(), field_id_, "raw:memory-growing-enabled");
-    auto hit_adapter =
-        std::make_shared<RawExprCacheAdapter>(hit_input, nullptr, true);
-    EXPECT_EQ(EvalSequential(hit_adapter, eval_context),
-              (std::vector<int64_t>{1024, 1024, 452}));
-    EXPECT_EQ(hit_input->eval_count, 0);
-}
-
-TEST_F(RawExprCacheAdapterTest, GrowingAdmissionSkipsCaptureForNewSnapshots) {
-    auto& manager = ExprResCacheManager::Instance();
-    CacheConfig config;
-    config.mode = CacheMode::Memory;
-    config.mem_max_bytes = 1U << 20;
-    config.mem_enable_growing = true;
-    config.admission_threshold = 2;
-    config.mem_min_eval_duration_us = 0;
-    ASSERT_TRUE(manager.SetConfig(config));
-
-    auto growing = segcore::CreateGrowingSegment(schema_, empty_index_meta);
-    auto append_rows = [&](int64_t rows) {
-        auto data =
-            segcore::DataGen(schema_, rows, 86, growing->get_row_count());
-        const auto offset = growing->PreInsert(rows);
-        growing->Insert(offset,
-                        rows,
-                        data.row_ids_.data(),
-                        data.timestamps_.data(),
-                        std::make_shared<InsertRecordProto>(*data.raw_));
-    };
-    const std::string signature = "raw:growing-snapshot-admission";
-    auto evaluate = [&](bool expect_capture, bool expect_hit) {
-        const auto active_count = growing->get_row_count();
-        QueryContext query_context("raw_cache_growing_admission",
-                                   growing.get(),
-                                   active_count,
-                                   MAX_TIMESTAMP);
-        ExecContext exec_context(&query_context);
-        EvalCtx eval_context(&exec_context);
-        auto input = std::make_shared<CountingRawExpr>(
-            growing.get(), field_id_, signature, active_count);
-        auto adapter =
-            std::make_shared<RawExprCacheAdapter>(input, nullptr, true);
-
-        int64_t processed = 0;
-        while (processed < active_count) {
-            VectorPtr result;
-            adapter->Eval(eval_context, result);
-            auto column = std::dynamic_pointer_cast<ColumnVector>(result);
-            ASSERT_NE(column, nullptr);
-            ASSERT_GT(column->size(), 0);
-            TargetBitmapView data(column->GetRawData(), column->size());
-            TargetBitmapView valid(column->GetValidRawData(), column->size());
-            for (size_t i = 0; i < column->size(); ++i) {
-                EXPECT_EQ(valid[i], CountingRawExpr::IsValid(processed + i));
-                EXPECT_EQ(data[i],
-                          CountingRawExpr::IsValid(processed + i) &&
-                              CountingRawExpr::Matches(processed + i));
-            }
-            if (processed == 0) {
-                // The first batch leaves any full-segment capture in flight.
-                // A one-off snapshot must never reserve its bitmap pair.
-                const size_t full_bitmap_bytes =
-                    2 * ((active_count + 63) / 64) * sizeof(uint64_t);
-                EXPECT_EQ(manager.GetMaterializationBytes(),
-                          expect_capture || expect_hit ? full_bitmap_bytes : 0);
-            }
-            processed += column->size();
-        }
-        EXPECT_EQ(processed, active_count);
-        EXPECT_EQ(
-            input->eval_count,
-            expect_hit ? 0 : (active_count + kBatchSize - 1) / kBatchSize);
-    };
-
-    append_rows(kActiveCount);
-    evaluate(false, false);
-    EXPECT_EQ(manager.GetEntryCount(), 0);
-    append_rows(64);
-    evaluate(false, false);
-    EXPECT_EQ(manager.GetEntryCount(), 0);
-
-    evaluate(true, false);
-    EXPECT_EQ(manager.GetEntryCount(), 1);
-    evaluate(false, true);
-
-    append_rows(64);
-    evaluate(false, false);
-    evaluate(true, false);
-    evaluate(false, true);
-    EXPECT_EQ(manager.GetEntryCount(), 1);
-    EXPECT_EQ(manager.GetMaterializationBytes(), 0);
-
-    const auto key = RawCacheKey(CountingRawExpr(
-        growing.get(), field_id_, signature, growing->get_row_count()));
-    ExprResCacheManager::Value cached;
-    cached.active_count = kActiveCount + 64;
-    EXPECT_FALSE(manager.Get(key, cached));
-}
-
 TEST_F(RawExprCacheAdapterTest, DiskModeCachesSealedButRejectsGrowing) {
     auto cache_dir = std::filesystem::temp_directory_path() /
                      ("raw_expr_cache_adapter_" + std::to_string(::getpid()) +
@@ -1168,6 +1344,8 @@ TEST_F(RawExprCacheAdapterTest, DiskModeCachesSealedButRejectsGrowing) {
 
     QueryContext sealed_query(
         "raw_cache_disk_sealed", segment_.get(), kActiveCount, MAX_TIMESTAMP);
+    sealed_query.set_read_snapshot(
+        sealed_query.get_segment()->CaptureReadSnapshot());
     ExecContext sealed_exec_context(&sealed_query);
     EvalCtx sealed_eval_context(&sealed_exec_context);
     auto [sealed_miss_input, sealed_miss_adapter] =
@@ -1177,8 +1355,28 @@ TEST_F(RawExprCacheAdapterTest, DiskModeCachesSealedButRejectsGrowing) {
 
     auto [sealed_hit_input, sealed_hit_adapter] =
         MakeAdapter("raw:disk-sealed");
+    auto pool = std::make_shared<folly::CPUThreadPoolExecutor>(1);
+    sealed_hit_adapter->PrefetchAsync(pool);
+    sealed_hit_adapter->WaitPrefetch();
+    EXPECT_EQ(sealed_hit_input->prefetch_count, 0);
+    EXPECT_EQ(manager.GetMaterializationBytes(),
+              2 * ((kActiveCount + 63) / 64) * 8);
     EvalSequential(sealed_hit_adapter, sealed_eval_context);
     EXPECT_EQ(sealed_hit_input->eval_count, 0);
+
+    // A file for this segment exists, but a different expression must still
+    // prefetch its raw data and remain eligible for cache admission.
+    auto [new_input, new_adapter] = MakeAdapter("raw:disk-new-expression");
+    new_adapter->PrefetchAsync(pool);
+    new_adapter->WaitPrefetch();
+    EXPECT_EQ(new_input->prefetch_count, 1);
+    EvalSequential(new_adapter, sealed_eval_context);
+    EXPECT_EQ(new_input->eval_count, 3);
+    EXPECT_EQ(new_input->prefetch_count, 1);
+    ExprResCacheManager::Value new_cached;
+    new_cached.active_count = kActiveCount;
+    EXPECT_TRUE(manager.Get(RawCacheKey(*new_input), new_cached));
+    new_cached = {};
 
     manager.Clear();
     auto data = segcore::DataGen(schema_, kActiveCount, 126);
@@ -1191,6 +1389,8 @@ TEST_F(RawExprCacheAdapterTest, DiskModeCachesSealedButRejectsGrowing) {
                     std::make_shared<InsertRecordProto>(*data.raw_));
     QueryContext growing_query(
         "raw_cache_disk_growing", growing.get(), kActiveCount, MAX_TIMESTAMP);
+    growing_query.set_read_snapshot(
+        growing_query.get_segment()->CaptureReadSnapshot());
     ExecContext growing_exec_context(&growing_query);
     EvalCtx growing_eval_context(&growing_exec_context);
     auto growing_input = std::make_shared<CountingRawExpr>(
@@ -1209,8 +1409,7 @@ TEST_F(RawExprCacheAdapterTest, DiskModeCachesSealedButRejectsGrowing) {
     std::filesystem::remove_all(cache_dir);
 }
 
-TEST_F(RawExprCacheAdapterTest,
-       CompileGateKeepsDisabledTreeUnchangedAndInstallsReadOnlyAdapter) {
+TEST_F(RawExprCacheAdapterTest, CompileGateDecoratesOnlyWhenCacheEnabled) {
     proto::plan::GenericValue value;
     value.set_int64_val(42);
     auto logical = std::make_shared<expr::UnaryRangeFilterExpr>(
@@ -1222,6 +1421,8 @@ TEST_F(RawExprCacheAdapterTest,
     ExprResCacheManager::SetEnabled(false);
     QueryContext disabled_query(
         "raw_cache_disabled", segment_.get(), kActiveCount, MAX_TIMESTAMP);
+    disabled_query.set_read_snapshot(
+        disabled_query.get_segment()->CaptureReadSnapshot());
     ExecContext disabled_context(&disabled_query);
     auto disabled = CompileExpressions({logical}, &disabled_context, {}, false);
     ASSERT_EQ(disabled.size(), 1);
@@ -1233,6 +1434,8 @@ TEST_F(RawExprCacheAdapterTest,
     ExprResCacheManager::SetEnabled(true);
     QueryContext enabled_query(
         "raw_cache_enabled", segment_.get(), kActiveCount, MAX_TIMESTAMP);
+    enabled_query.set_read_snapshot(
+        enabled_query.get_segment()->CaptureReadSnapshot());
     ExecContext enabled_context(&enabled_query);
     auto enabled = CompileExpressions({logical}, &enabled_context, {}, false);
     ASSERT_EQ(enabled.size(), 1);
@@ -1241,7 +1444,8 @@ TEST_F(RawExprCacheAdapterTest,
 
     QueryContext two_stage_query(
         "raw_cache_two_stage", segment_.get(), kActiveCount, MAX_TIMESTAMP);
-    two_stage_query.set_enable_sub_expr_cache_write(false);
+    two_stage_query.set_read_snapshot(
+        two_stage_query.get_segment()->CaptureReadSnapshot());
     ExecContext two_stage_context(&two_stage_query);
     auto two_stage =
         CompileExpressions({logical}, &two_stage_context, {}, false);
@@ -1273,6 +1477,8 @@ TEST_F(RawExprCacheAdapterTest, InitialRawExpressionScopeIsDecorated) {
 
     QueryContext query_context(
         "raw_cache_scope", segment_.get(), kActiveCount, MAX_TIMESTAMP);
+    query_context.set_read_snapshot(
+        query_context.get_segment()->CaptureReadSnapshot());
     ExecContext exec_context(&query_context);
     auto compiled = CompileExpressions(logical_exprs, &exec_context, {}, false);
     ASSERT_EQ(compiled.size(), logical_exprs.size());
@@ -1287,6 +1493,8 @@ TEST_F(RawExprCacheAdapterTest,
     auto& manager = ExprResCacheManager::Instance();
     QueryContext query_context(
         "raw_cache_unscoped", segment_.get(), kActiveCount, MAX_TIMESTAMP);
+    query_context.set_read_snapshot(
+        query_context.get_segment()->CaptureReadSnapshot());
     ExecContext exec_context(&query_context);
     EvalCtx eval_context(&exec_context);
 
@@ -1298,8 +1506,10 @@ TEST_F(RawExprCacheAdapterTest,
         }
         // Other execution paths use plain ToString(). An entry without raw
         // null semantics must not alias either mode's lookup or insertion.
-        ExprResCacheManager::Key unscoped{segment_->get_segment_id(),
-                                          input->ToString()};
+        milvus::test::ExprCacheKey unscoped{
+            segment_->get_segment_id(),
+            input->ToString(),
+            segment_->CaptureReadSnapshot()->GetExprCacheGeneration()};
         ExprResCacheManager::Value value;
         value.active_count = kActiveCount;
         value.result = std::make_shared<TargetBitmap>(kActiveCount, true);
@@ -1331,6 +1541,8 @@ TEST_F(RawExprCacheAdapterTest,
 
     QueryContext query_context(
         "raw_cache_null_modes", segment_.get(), kActiveCount, MAX_TIMESTAMP);
+    query_context.set_read_snapshot(
+        query_context.get_segment()->CaptureReadSnapshot());
     ExecContext exec_context(&query_context);
     EvalCtx eval_context(&exec_context);
     auto pool = std::make_shared<folly::CPUThreadPoolExecutor>(1);
@@ -1421,6 +1633,8 @@ TEST_P(RawExprCacheNullRejectionTest, SkippedNullsRemainUnknownUnderNot) {
         expr::LogicalUnaryExpr::OpType::LogicalNot, predicate);
     QueryContext query_context(
         "raw_cache_nullable_skip", segment.get(), kActiveCount, MAX_TIMESTAMP);
+    query_context.set_read_snapshot(
+        query_context.get_segment()->CaptureReadSnapshot());
     ExecContext exec_context(&query_context);
 
     auto evaluate = [&](bool negate) {
@@ -1506,6 +1720,8 @@ TEST_F(RawExprCacheAdapterTest, CachedLikeChildrenStillUseBatchNgram) {
         expr::LogicalBinaryExpr::OpType::And, like("alpha"), like("beta"));
     QueryContext query_context(
         "cached_like_ngram", segment.get(), rows.size(), MAX_TIMESTAMP);
+    query_context.set_read_snapshot(
+        query_context.get_segment()->CaptureReadSnapshot());
     ExecContext exec_context(&query_context);
     auto compiled = CompileExpressions({logical}, &exec_context, {}, false);
     ASSERT_EQ(compiled.size(), 1);
@@ -1548,6 +1764,8 @@ TEST_F(RawExprCacheAdapterTest, UnaryAllSkipRawResultIsCapturedAndReused) {
 
     QueryContext query_context(
         "raw_cache_real_unary", segment_.get(), kActiveCount, MAX_TIMESTAMP);
+    query_context.set_read_snapshot(
+        query_context.get_segment()->CaptureReadSnapshot());
     ExecContext exec_context(&query_context);
 
     auto evaluate = [&](const ExprPtr& physical_expr) {
@@ -1604,7 +1822,7 @@ TEST(ExprResCacheAdmissionTicketTest,
     ASSERT_TRUE(manager.SetConfig(config));
     manager.Clear();
 
-    ExprResCacheManager::Key key{7001, "ticket:threshold"};
+    milvus::test::ExprCacheKey key{7001, "ticket:threshold"};
     EXPECT_FALSE(manager.ObserveMiss(key, 128, SegmentType::Sealed).admitted);
     auto ticket = manager.ObserveMiss(key, 128, SegmentType::Sealed);
     ASSERT_TRUE(ticket.admitted);
@@ -1642,11 +1860,11 @@ TEST(ExprResCacheAdmissionTicketTest, RejectsMismatchedAndStaleTickets) {
     value.active_count = 64;
     value.eval_duration_us = 1;
 
-    ExprResCacheManager::Key original{7002, "ticket:original"};
+    milvus::test::ExprCacheKey original{7002, "ticket:original"};
     auto mismatch_ticket =
         manager.ObserveMiss(original, 64, SegmentType::Sealed);
     ASSERT_TRUE(mismatch_ticket.admitted);
-    ExprResCacheManager::Key different{7002, "ticket:different"};
+    milvus::test::ExprCacheKey different{7002, "ticket:different"};
     manager.PutAdmitted(different, value, mismatch_ticket);
     ExprResCacheManager::Value cached;
     cached.active_count = 64;
@@ -1680,7 +1898,7 @@ TEST(ExprResCacheAdmissionTicketTest, RejectsMismatchedAndStaleTickets) {
     ExprResCacheManager::SetEnabled(false);
 }
 
-TEST(ExprResCacheAdmissionTicketTest, GrowingEligibilityIsBoundToTicketEpoch) {
+TEST(ExprResCacheAdmissionTicketTest, GrowingIsAlwaysIneligible) {
     auto& manager = ExprResCacheManager::Instance();
     const auto cache_dir =
         std::filesystem::temp_directory_path() /
@@ -1693,8 +1911,8 @@ TEST(ExprResCacheAdmissionTicketTest, GrowingEligibilityIsBoundToTicketEpoch) {
     });
     ExprResCacheManager::SetEnabled(true);
 
-    ExprResCacheManager::Key growing_key{7004, "ticket:growing-refresh"};
-    ExprResCacheManager::Key sealed_key{7005, "ticket:sealed-refresh"};
+    milvus::test::ExprCacheKey growing_key{7004, "ticket:growing-refresh"};
+    milvus::test::ExprCacheKey sealed_key{7005, "ticket:sealed-refresh"};
     ExprResCacheManager::Value value;
     value.result = std::make_shared<TargetBitmap>(64, true);
     value.valid_result = std::make_shared<TargetBitmap>(64, true);
@@ -1702,12 +1920,11 @@ TEST(ExprResCacheAdmissionTicketTest, GrowingEligibilityIsBoundToTicketEpoch) {
     value.eval_duration_us = 1;
 
     for (auto next_mode : {CacheMode::Memory, CacheMode::Disk}) {
-        SCOPED_TRACE(next_mode == CacheMode::Memory ? "disable growing"
+        SCOPED_TRACE(next_mode == CacheMode::Memory ? "memory"
                                                     : "switch to disk");
         CacheConfig config;
         config.mode = CacheMode::Memory;
         config.mem_max_bytes = 1U << 20;
-        config.mem_enable_growing = true;
         config.admission_threshold = 1;
         config.mem_min_eval_duration_us = 0;
         config.disk_base_path = cache_dir.string();
@@ -1716,15 +1933,13 @@ TEST(ExprResCacheAdmissionTicketTest, GrowingEligibilityIsBoundToTicketEpoch) {
         config.disk_min_eval_duration_us = 0;
         ASSERT_TRUE(manager.SetConfig(config));
 
-        ASSERT_TRUE(manager.CanCacheSegment(SegmentType::Growing));
+        ASSERT_FALSE(manager.CanCacheSegment(SegmentType::Growing));
         const auto old_ticket =
             manager.ObserveMiss(growing_key, 64, SegmentType::Growing);
-        ASSERT_TRUE(old_ticket.admitted);
+        ASSERT_FALSE(old_ticket.admitted);
 
-        // Refresh after an eligible precheck. Disk must reject growing even
-        // when the memory-mode growing opt-in remains enabled.
+        // Both backends reject growing before and after a refresh.
         config.mode = next_mode;
-        config.mem_enable_growing = next_mode == CacheMode::Disk;
         ASSERT_TRUE(manager.SetConfig(config));
         const auto new_ticket =
             manager.ObserveMiss(growing_key, 64, SegmentType::Growing);
@@ -1733,7 +1948,7 @@ TEST(ExprResCacheAdmissionTicketTest, GrowingEligibilityIsBoundToTicketEpoch) {
         EXPECT_EQ(manager.GetEntryCount(), 0);
         EXPECT_EQ(manager.GetCurrentBytes(), 0);
 
-        // A ticket issued before the same refresh must also reject the write.
+        // A rejected ticket cannot authorize a write after a refresh.
         manager.PutAdmitted(growing_key, value, old_ticket);
         EXPECT_EQ(manager.GetEntryCount(), 0);
         EXPECT_EQ(manager.GetCurrentBytes(), 0);
@@ -1766,7 +1981,7 @@ TEST(ExprResCacheAdmissionTicketTest,
     ASSERT_TRUE(manager.SetConfig(config));
     manager.Clear();
 
-    ExprResCacheManager::Key key{7003, "ticket:latency"};
+    milvus::test::ExprCacheKey key{7003, "ticket:latency"};
     auto ticket = manager.ObserveMiss(key, 64, SegmentType::Sealed);
     ASSERT_TRUE(ticket.admitted);
 

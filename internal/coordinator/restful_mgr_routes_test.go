@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestMalformedConfigRequestLogsDoNotContainPayload(t *testing.T) {
@@ -639,7 +640,7 @@ func TestNewAlterWALBroadcastMessage(t *testing.T) {
 	// The ack callback writes mq.type into etcd, so it must wait for the streaming
 	// nodes to consume the message instead of being fast-acked at append time.
 	require.NotNil(t, msg.BroadcastHeader())
-	assert.True(t, msg.BroadcastHeader().AckSyncUp)
+	assert.Equal(t, message.BroadcastAckModeSyncUp, msg.BroadcastHeader().AckMode)
 
 	// Both properties must survive the split into per-pchannel messages.
 	msg.WithBroadcastID(1)
@@ -647,7 +648,7 @@ func TestNewAlterWALBroadcastMessage(t *testing.T) {
 	require.Len(t, splitMsgs, 2)
 	for _, splitMsg := range splitMsgs {
 		assert.True(t, splitMsg.IsUnreplicable())
-		assert.True(t, splitMsg.BroadcastHeader().AckSyncUp)
+		assert.Equal(t, message.BroadcastAckModeSyncUp, splitMsg.BroadcastHeader().AckMode)
 	}
 }
 
@@ -706,4 +707,21 @@ func TestHandleAlterConfigRefusesTheAdminAuthGate(t *testing.T) {
 			httptest.NewRequest(http.MethodPost, "/management/config/alter", bytes.NewReader(body)))
 		assert.Equal(t, http.StatusBadRequest, w.Code, spelling)
 	}
+}
+
+func TestHandleAlterWALRejectsRocksmqInClusterMode(t *testing.T) {
+	paramtable.Init()
+	prevRole := paramtable.GetRole()
+	paramtable.SetRole(typeutil.MixCoordRole)
+	t.Cleanup(func() {
+		paramtable.SetRole(prevRole)
+	})
+
+	coord := &mixCoordImpl{}
+	req := httptest.NewRequest(http.MethodPost, "/management/wal/alter", bytes.NewBufferString(`{"target_wal_name":"rocksmq"}`))
+	w := httptest.NewRecorder()
+	coord.HandleAlterWAL(w, req)
+
+	assert.Equal(t, http.StatusBadRequest, w.Code)
+	assert.Contains(t, w.Body.String(), "standalone mode")
 }

@@ -139,11 +139,11 @@ class TestMilvusClientStructArraySchemaValidation(StructArrayTestBase):
 
     @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.parametrize("kind", ["element_nullable", "nested"])
-    def test_add_top_level_native_array_rejected(self, kind):
+    def test_add_top_level_native_array(self, kind):
         """
-        target: reject native-list placement at AddCollectionField as well as Create
+        target: allow single-level nullable elements when adding a top-level array
         method: raw schema alteration with a top-level element-nullable or nested array
-        expected: precise placement rejection, unchanged schema/data, ordinary Array control succeeds
+        expected: historical rows read as null and nested placement is rejected
         """
         client = self._client()
         name, schema = self.create_struct_collection(client, nullable_children())
@@ -167,14 +167,12 @@ class TestMilvusClientStructArraySchemaValidation(StructArrayTestBase):
             field.element_nullable = True
         raw = Prepare.alter_collection_schema_request(name, field_schema=field)
         status = client._get_connection()._stub.AlterCollectionSchema(raw, timeout=30).alter_status
-        assert status.code == 1100, status
-        reason = "element_nullable is only supported" if kind == "element_nullable" else "nested array can only"
-        assert reason in status.reason, status
-        assert client.describe_collection(name) == before
-        self.assert_rows(client, name, model)
-        client.add_collection_field(
-            name, "new_array", DataType.ARRAY, element_type=DataType.INT64, max_capacity=8, nullable=True
-        )
+        if kind == "nested":
+            assert status.code == 1100 and "nested array can only" in status.reason, status
+            assert client.describe_collection(name) == before
+            self.assert_rows(client, name, model)
+            return
+        assert status.code == 0, status
         for row in model.values():
             row["new_array"] = None
         self.reload_collection(client, name)
@@ -223,10 +221,29 @@ class TestMilvusClientStructArraySchemaValidation(StructArrayTestBase):
                 client.drop_collection(name)
 
     @pytest.mark.tags(CaseLabel.L1)
+    def test_create_top_level_array_with_nullable_elements(self):
+        client = self._client()
+        name = cf.gen_unique_str("nullable_array")
+        request, wire = self._nested_wire(client, name)
+        field = wire.fields.add(
+            name="plain_array", data_type=DataType.ARRAY, element_type=DataType.INT64, element_nullable=True
+        )
+        field.type_params.add(key="max_capacity", value="8")
+        request.schema = wire.SerializeToString()
+        stub = client._get_connection()._stub
+        try:
+            check_status(stub.CreateCollection(request, timeout=30))
+            response = stub.DescribeCollection(milvus_pb2.DescribeCollectionRequest(collection_name=name), timeout=30)
+            check_status(response.status)
+            actual = next(f for f in response.schema.fields if f.name == "plain_array")
+            assert actual.element_nullable and not actual.nullable
+        finally:
+            client.drop_collection(name)
+
+    @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.parametrize(
         "violation,reason",
         [
-            ("top_nullable", "element_nullable"),
             ("top_nested", "nested array"),
             ("vector_leaf", "element type floatvector is not supported"),
             ("struct_leaf", "element type struct is not supported"),
@@ -244,12 +261,7 @@ class TestMilvusClientStructArraySchemaValidation(StructArrayTestBase):
         good, wire = self._nested_wire(client, name)
         bad = copy.deepcopy(good)
         field = wire.struct_array_fields[0].fields[0]
-        if violation == "top_nullable":
-            top = wire.fields.add(
-                name="plain_array", data_type=DataType.ARRAY, element_type=DataType.INT64, element_nullable=True
-            )
-            top.type_params.add(key="max_capacity", value="8")
-        elif violation == "top_nested":
+        if violation == "top_nested":
             top = wire.fields.add()
             top.CopyFrom(field)
             top.name = "nested_top"
@@ -397,14 +409,18 @@ class TestMilvusClientStructArraySchemaValidation(StructArrayTestBase):
         self.assert_rows(client, name, model)
 
     @pytest.mark.tags(CaseLabel.L1)
-    @pytest.mark.parametrize("property_name", ["enable_match", "enable_analyzer"])
+    @pytest.mark.parametrize(
+        "analyzer,match,accepted",
+        [(True, True, True), (True, False, True), (False, True, False), (False, False, True)],
+    )
     @pytest.mark.parametrize("entrance", ["create", "add"])
-    def test_struct_text_features_rejected_with_false_control(self, property_name, entrance):
-        """
-        target: reject text-match/analyzer features on struct children at Create and Add
-        method: alter a valid wire schema after SDK serialization and retry with explicit false
-        expected: specific server rejection, unchanged collection state and successful false control
-        """
+    def test_struct_varchar_text_options(self, analyzer, match, accepted, entrance):
+        """Create and Add both require an analyzer when text matching is enabled."""
+
+        def set_options(field):
+            field.type_params.add(key="enable_analyzer", value=str(analyzer).lower())
+            field.type_params.add(key="enable_match", value=str(match).lower())
+
         client = self._client()
         if entrance == "add":
             name, schema = self.create_struct_collection(client, nullable_children())
@@ -419,13 +435,14 @@ class TestMilvusClientStructArraySchemaValidation(StructArrayTestBase):
             )
             request = Prepare.alter_collection_schema_request(name, field_schema=field)
             field = request.action.add_request.field_infos[0].field_schema
-            field.type_params.add(key=property_name, value="true")
+            set_options(field)
             status = client._get_connection()._stub.AlterCollectionSchema(request, timeout=30).alter_status
-            assert status.code == 1100 and property_name in status.reason, status
-            assert client.describe_collection(name) == before
-            self.assert_rows(client, name, model)
-            field.type_params[-1].value = "false"
-            check_status(client._get_connection()._stub.AlterCollectionSchema(request, timeout=30).alter_status)
+            if not accepted:
+                assert status.code == 1100 and "enable_match" in status.reason, status
+                assert client.describe_collection(name) == before
+                self.assert_rows(client, name, model)
+                return
+            check_status(status)
             for row in model.values():
                 for element in row["clips"] or []:
                     element["text"] = None
@@ -449,16 +466,16 @@ class TestMilvusClientStructArraySchemaValidation(StructArrayTestBase):
             request = Prepare.create_collection_request(name, schema)
             wire = schema_pb2.CollectionSchema.FromString(request.schema)
             field = wire.struct_array_fields[0].fields[0]
-            field.type_params.add(key=property_name, value="true")
+            set_options(field)
             request.schema = wire.SerializeToString()
             try:
                 status = client._get_connection()._stub.CreateCollection(request, timeout=30)
-                assert status.code == 1100 and property_name in status.reason, status
-                assert not client.has_collection(name)
-                field.type_params[-1].value = "false"
-                request.schema = wire.SerializeToString()
-                check_status(client._get_connection()._stub.CreateCollection(request, timeout=30))
-                assert client.has_collection(name)
+                if accepted:
+                    check_status(status)
+                    assert client.has_collection(name)
+                else:
+                    assert status.code == 1100 and "enable_match" in status.reason, status
+                    assert not client.has_collection(name)
             finally:
                 client.drop_collection(name)
 
@@ -529,36 +546,18 @@ class TestMilvusClientStructArraySchemaValidation(StructArrayTestBase):
         self.assert_rows(client, name, model)
 
     @pytest.mark.tags(CaseLabel.L1)
-    @pytest.mark.parametrize("guard", ["last_child", "last_original", "last_vector"])
+    @pytest.mark.parametrize("guard", ["last_child", "last_original"])
     def test_drop_protection_reasons_are_independently_reachable(self, guard):
         """
-        target: reach each last-child/original/vector deletion guard independently
+        target: reach each last-child/original deletion guard independently
         method: construct distinct valid schemas and compare complete metadata after rejection
         expected: the intended protection reason and unchanged schema/index inventory
         """
         client = self._client()
-        if guard != "last_vector":
-            name, schema = self.create_struct_collection(client, {"anchor": child_schema(DataType.INT64, False)})
-            if guard == "last_original":
-                self.add_collection_field(client, name, "clips[added]", DataType.INT64, nullable=True)
-            target = "clips[anchor]"
-        else:
-            name = cf.gen_unique_str("struct_last_vector")
-            schema = client.create_schema(auto_id=False)
-            schema.add_field("id", DataType.INT64, is_primary=True)
-            children = client.create_struct_field_schema()
-            children.add_field("anchor", DataType.INT64)
-            children.add_field("emb", DataType.FLOAT_VECTOR, dim=8, nullable=True)
-            schema.add_field(
-                "clips",
-                DataType.ARRAY,
-                element_type=DataType.STRUCT,
-                struct_schema=children,
-                max_capacity=8,
-                nullable=True,
-            )
-            self.create_collection(client, name, schema=schema)
-            target = "clips[emb]"
+        name, schema = self.create_struct_collection(client, {"anchor": child_schema(DataType.INT64, False)})
+        if guard == "last_original":
+            self.add_collection_field(client, name, "clips[added]", DataType.INT64, nullable=True)
+        target = "clips[anchor]"
         before = copy.deepcopy(client.describe_collection(name))
         indexes = set(client.list_indexes(name))
         result, ok = self.drop_collection_field(client, name, field_name=target, check_task=CheckTasks.check_nothing)
@@ -566,11 +565,49 @@ class TestMilvusClientStructArraySchemaValidation(StructArrayTestBase):
         word = {
             "last_child": "last sub-field",
             "last_original": "every remaining sub-field was added after the struct was created",
-            "last_vector": "last vector",
         }[guard]
         assert word in str(result), result
         assert client.describe_collection(name) == before
         assert set(client.list_indexes(name)) == indexes
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_drop_last_vector_sub_field_leaves_collection_without_vector(self):
+        """
+        target: drop the only vector of a collection when it is a struct sub-field
+        method: create a struct with one scalar and one vector sub-field and no other vector, drop the vector sub-field
+        expected: with common.enableCollectionWithoutVector at its default (true) the drop succeeds,
+                  the collection has no vector field left and the scalar sub-field is kept
+        """
+        client = self._client()
+        name = cf.gen_unique_str("struct_last_vector")
+        schema = client.create_schema(auto_id=False)
+        schema.add_field("id", DataType.INT64, is_primary=True)
+        children = client.create_struct_field_schema()
+        children.add_field("anchor", DataType.INT64)
+        children.add_field("emb", DataType.FLOAT_VECTOR, dim=8, nullable=True)
+        schema.add_field(
+            "clips",
+            DataType.ARRAY,
+            element_type=DataType.STRUCT,
+            struct_schema=children,
+            max_capacity=8,
+            nullable=True,
+        )
+        self.create_collection(client, name, schema=schema)
+        self.drop_collection_field(client, name, field_name="clips[emb]")
+        desc = client.describe_collection(name)
+        fields = {f["name"]: f for f in desc["fields"]}
+        assert set(fields) == {"id", "clips"}, desc
+        assert [(f["name"], f["type"]) for f in fields["clips"]["struct_fields"]] == [("anchor", DataType.INT64)], desc
+        self.search(
+            client,
+            name,
+            data=[[0.0] * 8],
+            anns_field="clips[emb]",
+            limit=1,
+            check_task=CheckTasks.err_res,
+            check_items={"err_code": 1100, "err_msg": "has no vector field, search is not supported"},
+        )
 
     @pytest.mark.tags(CaseLabel.L2)
     def test_stale_schema_omits_added_child_and_rejects_dropped_child(self):

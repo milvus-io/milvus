@@ -19,6 +19,7 @@ package segments
 import (
 	"context"
 	"runtime"
+	"time"
 
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
@@ -34,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -46,37 +48,81 @@ import (
 func RunQueryScanPipeline(ctx context.Context, req *querypb.QueryRequest, schema *schemapb.CollectionSchema,
 	prepared *chain.QueryChainPlan, results []RetrieveSegmentResult, plan *segcore.RetrievePlan,
 ) (*segcorepb.RetrieveResults, error) {
-	if prepared == nil || prepared.Chain == nil || prepared.InputPlan == nil ||
-		len(prepared.InputPlan.Inputs) != 1 || prepared.OutputSchema == nil || plan == nil {
+	work, err := PrepareQueryScan(req, schema, prepared, results, plan)
+	if err != nil {
+		return nil, err
+	}
+	defer work.Release()
+	// One observation for all segment chains, matching L0 rerank's task-level
+	// wall time. Includes segment preparation, pool waits and read-gate retries;
+	// excludes the subsequent cross-segment merge and output materialization.
+	start := time.Now()
+	group, runCtx := errgroup.WithContext(ctx)
+	group.SetLimit(runtime.GOMAXPROCS(0))
+	for i := range results {
+		group.Go(func() error { return work.Scan(runCtx, i) })
+	}
+	err = group.Wait()
+	status := metrics.SuccessLabel
+	if err != nil {
+		status = metrics.FailLabel
+	}
+	metrics.QueryNodeFunctionChainLatency.WithLabelValues(
+		paramtable.GetStringNodeID(), metrics.FunctionChainLevelQueryScan, status,
+	).Observe(float64(time.Since(start).Microseconds()) / 1000.0)
+	if err != nil {
+		return nil, err
+	}
+	output, err := work.reduce(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	defer output.Release()
+	return output.Finish(ctx)
+}
+
+type QueryScan struct {
+	req      *querypb.QueryRequest
+	schema   *schemapb.CollectionSchema
+	prepared *chain.QueryChainPlan
+	results  []RetrieveSegmentResult
+	plan     *segcore.RetrievePlan
+	repr     *chain.ChainRepr
+	scanned  []*chain.DataFrame
+}
+
+func PrepareQueryScan(req *querypb.QueryRequest, schema *schemapb.CollectionSchema, prepared *chain.QueryChainPlan, results []RetrieveSegmentResult, plan *segcore.RetrievePlan) (*QueryScan, error) {
+	if prepared == nil || prepared.Chain == nil || prepared.InputPlan == nil || len(prepared.InputPlan.Inputs) != 1 || prepared.OutputSchema == nil || plan == nil {
 		return nil, merr.WrapErrServiceInternalMsg("QueryScan requires a prepared chain with one resolved input and a retrieve plan")
 	}
 	repr, err := chain.ProtoChainToRepr(prepared.Chain)
 	if err != nil {
 		return nil, err
 	}
-	outputSchema := prepared.OutputSchema
-	fieldID := prepared.InputPlan.Inputs[0].SourceFieldID
-	scanned := make([]*chain.DataFrame, len(results))
-	defer func() {
-		for _, r := range scanned {
-			if r != nil {
-				r.Release()
-			}
+	return &QueryScan{req: req, schema: schema, prepared: prepared, results: results, plan: plan, repr: repr, scanned: make([]*chain.DataFrame, len(results))}, nil
+}
+
+func (q *QueryScan) Scan(ctx context.Context, i int) error {
+	frame, err := runQueryScanSegment(ctx, q.prepared.InputPlan.Inputs[0].SourceFieldID, q.req.GetReq().GetLimit(), q.repr, q.results[i], q.plan)
+	q.scanned[i] = frame
+	return err
+}
+
+func (q *QueryScan) Release() {
+	for _, f := range q.scanned {
+		if f != nil {
+			f.Release()
 		}
-	}()
-	group, runCtx := errgroup.WithContext(ctx)
-	group.SetLimit(runtime.GOMAXPROCS(0))
-	for i := range results {
-		i := i
-		group.Go(func() error {
-			var err error
-			scanned[i], err = runQueryScanSegment(runCtx, fieldID, req.GetReq().GetLimit(), repr, results[i], plan)
-			return err
-		})
 	}
-	if err = group.Wait(); err != nil {
-		return nil, err
-	}
+	q.scanned = nil
+}
+
+func (q *QueryScan) Reduce(ctx context.Context) (*QueryOutputPlan, error) {
+	return q.reduce(ctx, true)
+}
+
+func (q *QueryScan) reduce(ctx context.Context, split bool) (*QueryOutputPlan, error) {
+	req, schema, results, scanned := q.req, q.schema, q.results, q.scanned
 	segs := make([]Segment, 0, len(results))
 	valid := make([]*chain.DataFrame, 0, len(results))
 	for i, r := range scanned {
@@ -101,25 +147,62 @@ func RunQueryScanPipeline(ctx context.Context, req *querypb.QueryRequest, schema
 		}
 		outputFields = append(outputFields, field)
 	}
-	var finalFrame *chain.DataFrame
+	elementLevel := len(scanned) > 0 && scanned[0].HasColumn(types.QueryElementIndicesFieldName)
+	empty := &QueryOutputPlan{Finish: func(context.Context) (*segcorepb.RetrieveResults, error) {
+		frame, err := emptyQueryFrame(schema, outputFields, q.prepared.OutputSchema, elementLevel)
+		if err != nil {
+			return nil, err
+		}
+		defer frame.Release()
+		return finishQueryScan(frame, results)
+	}}
 	if len(valid) == 0 {
-		finalFrame, err = emptyQueryFrame(schema, outputFields, outputSchema)
-	} else {
-		selected, mergeErr := mergeQueryScanResults(valid, req.GetReq().GetLimit(), reduce.ToReduceType(req.GetReq().GetReduceType()))
-		if mergeErr != nil {
-			return nil, mergeErr
-		}
-		defer selected.Frame.Release()
-		if selected.Frame.NumRows() == 0 {
-			finalFrame, err = emptyQueryFrame(schema, outputFields, outputSchema)
-		} else {
-			finalFrame, err = materializeQueryFrame(ctx, segs, plan, selected, outputFields)
-		}
+		return empty, nil
 	}
+	selected, err := mergeQueryScanResults(valid, req.GetReq().GetLimit(), reduce.ToReduceType(req.GetReq().GetReduceType()))
 	if err != nil {
 		return nil, err
 	}
-	defer finalFrame.Release()
+	if selected.Frame.NumRows() == 0 {
+		selected.Frame.Release()
+		return empty, nil
+	}
+	if !split {
+		return &QueryOutputPlan{release: selected.Frame.Release, Finish: func(ctx context.Context) (*segcorepb.RetrieveResults, error) {
+			frame, err := materializeQueryFrame(ctx, segs, q.plan, selected, outputFields)
+			if err != nil {
+				return nil, err
+			}
+			defer frame.Release()
+			return finishQueryScan(frame, results)
+		}}, nil
+	}
+	limit, err := queryFrameBudget(selected)
+	if err != nil {
+		selected.Frame.Release()
+		return nil, err
+	}
+	reads, err := newQueryFieldReads(q.plan, segs, &MergedResultWithOffsets{Selections: selected.Selections}, true, limit)
+	if err != nil {
+		selected.Frame.Release()
+		return nil, err
+	}
+	return &QueryOutputPlan{Fields: reads, release: selected.Frame.Release, Finish: func(ctx context.Context) (*segcorepb.RetrieveResults, error) {
+		rec, err := reads.record()
+		if err != nil {
+			return nil, err
+		}
+		defer rec.Release()
+		frame, err := assembleQueryFrame(selected, outputFields, rec)
+		if err != nil {
+			return nil, err
+		}
+		defer frame.Release()
+		return finishQueryScan(frame, results)
+	}}, nil
+}
+
+func finishQueryScan(finalFrame *chain.DataFrame, results []RetrieveSegmentResult) (*segcorepb.RetrieveResults, error) {
 	merged, err := chain.ToRetrieveResults(finalFrame)
 	if err != nil {
 		return nil, err
@@ -147,7 +230,7 @@ func RunQueryScanPipeline(ctx context.Context, req *querypb.QueryRequest, schema
 
 // emptyQueryFrame preserves the complete export schema even when no segment
 // produced rows. It uses the same column names and physical types as a populated DF.
-func emptyQueryFrame(schema *schemapb.CollectionSchema, outputs []*schemapb.FieldSchema, computed *arrow.Schema) (*chain.DataFrame, error) {
+func emptyQueryFrame(schema *schemapb.CollectionSchema, outputs []*schemapb.FieldSchema, computed *arrow.Schema, elementLevel bool) (*chain.DataFrame, error) {
 	var pk *schemapb.FieldSchema
 	for _, field := range schema.GetFields() {
 		if field.IsPrimaryKey {
@@ -160,6 +243,12 @@ func emptyQueryFrame(schema *schemapb.CollectionSchema, outputs []*schemapb.Fiel
 	}
 	builder := chain.NewDataFrameBuilder().SetChunkSizes([]int64{0})
 	defer builder.Release()
+	if elementLevel {
+		col := arrow.NewChunked(arrow.ListOf(arrow.PrimitiveTypes.Int32), nil)
+		if err := builder.AddColumns([]string{types.QueryElementIndicesFieldName}, []*arrow.Chunked{col}); err != nil {
+			return nil, err
+		}
+	}
 	add := func(name string, field *schemapb.FieldSchema) error {
 		dtype, err := arrowconv.NativeColumnType(field)
 		if err != nil {
@@ -198,7 +287,7 @@ type queryScanGrepSegment struct {
 	segmentType SegmentType
 }
 
-func (s *queryScanGrepSegment) ScanGrep(ctx context.Context, offsets *array.Int64, req native.ScanRequest) (*native.ScanResult, error) {
+func (s *queryScanGrepSegment) ScanGrep(ctx context.Context, input arrow.Record, req native.ScanRequest) (*native.ScanResult, error) {
 	return retrySegmentReadGate(ctx, s.segmentType, func() (*native.ScanResult, error) {
 		var result *native.ScanResult
 		_, err := GetChainPool().Submit(func() (any, error) {
@@ -206,7 +295,7 @@ func (s *queryScanGrepSegment) ScanGrep(ctx context.Context, offsets *array.Int6
 				return nil, err
 			}
 			var err error
-			result, err = s.Segment.ScanGrep(ctx, offsets, req)
+			result, err = s.Segment.ScanGrep(ctx, input, req)
 			return nil, err
 		}).Await()
 		if err != nil {
@@ -248,6 +337,32 @@ func queryScanNativeSegment(segment Segment) (segcore.CSegment, SegmentType, err
 	return csegment, segmentType, nil
 }
 
+// importQueryScanCandidates borrows the native record and retains its arrays.
+// Element mode remains explicit even for typed zero-row candidate lists.
+func importQueryScanCandidates(input RetrieveSegmentResult) (*chain.DataFrame, error) {
+	columns := []arrow.Field{{Name: types.SegOffsetFieldName, Type: arrow.PrimitiveTypes.Int64}}
+	if input.Result.GetElementLevel() {
+		columns = append(columns, arrow.Field{Name: types.QueryElementIndicesFieldName, Type: arrow.ListOf(arrow.PrimitiveTypes.Int32)})
+	}
+	builder := chain.NewDataFrameBuilder()
+	defer builder.Release()
+	for _, field := range columns {
+		col, err := queryScanColumn(input.Record, field.Name)
+		if err != nil {
+			return nil, err
+		}
+		if !arrow.TypeEqual(col.DataType(), field.Type) {
+			return nil, merr.WrapErrServiceInternalMsg("candidate column %s must be %s", field.Name, field.Type)
+		}
+		builder.SetChunkSizes([]int64{int64(col.Len())})
+		col.Retain()
+		if err := builder.AddColumnFromChunks(field.Name, []arrow.Array{col}); err != nil {
+			return nil, err
+		}
+	}
+	return builder.Build(), nil
+}
+
 func runQueryScanSegment(ctx context.Context, fieldID, queryLimit int64, repr *chain.ChainRepr,
 	input RetrieveSegmentResult, plan *segcore.RetrievePlan,
 ) (*chain.DataFrame, error) {
@@ -267,17 +382,10 @@ func runQueryScanSegment(ctx context.Context, fieldID, queryLimit int64, repr *c
 	if err != nil {
 		return nil, err
 	}
-	candidateOffsets, err := queryScanColumn(input.Record, types.SegOffsetFieldName)
+	frame, err := importQueryScanCandidates(input)
 	if err != nil {
 		return nil, err
 	}
-	frameBuilder := chain.NewDataFrameBuilder().SetChunkSizes([]int64{int64(candidateOffsets.Len())})
-	defer frameBuilder.Release()
-	candidateOffsets.Retain() // The builder consumes its reference; input.Record still owns one.
-	if err := frameBuilder.AddColumnFromChunks(types.SegOffsetFieldName, []arrow.Array{candidateOffsets}); err != nil {
-		return nil, err
-	}
-	frame := frameBuilder.Build()
 	defer frame.Release()
 	output, err := fc.ExecuteWithOptions(ctx, chain.ExecuteOptions{
 		EnableColumnPruning: true,
@@ -364,9 +472,22 @@ func withQueryIdentities(output *chain.DataFrame, identities arrow.Record) (*cha
 // their Arrow buffers. Source segment indices and offsets are reducer metadata.
 // The caller handles empty results before materialization.
 func materializeQueryFrame(ctx context.Context, segments []Segment, plan *segcore.RetrievePlan, selected *queryScanMergeResult, outputFields []*schemapb.FieldSchema) (*chain.DataFrame, error) {
+	limit, err := queryFrameBudget(selected)
+	if err != nil {
+		return nil, err
+	}
+	record, err := fetchFieldsAsRecord(ctx, segments, plan, &MergedResultWithOffsets{Selections: selected.Selections}, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer record.Release()
+	return assembleQueryFrame(selected, outputFields, record)
+}
+
+func queryFrameBudget(selected *queryScanMergeResult) (int64, error) {
 	maxOutputSize := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
 	if maxOutputSize < 0 {
-		return nil, merr.WrapErrServiceInternalMsg("negative QueryScan output budget")
+		return 0, merr.WrapErrServiceInternalMsg("negative QueryScan output budget")
 	}
 	var computedSize int64
 	for _, name := range selected.Frame.ColumnNames() {
@@ -378,8 +499,12 @@ func materializeQueryFrame(ctx context.Context, segments []Segment, plan *segcor
 		}
 	}
 	if computedSize > maxOutputSize {
-		return nil, merr.WrapErrParameterInvalidMsg("computed query results exceed the maxOutputSize Limit %d", maxOutputSize)
+		return 0, merr.WrapErrParameterInvalidMsg("computed query results exceed the maxOutputSize Limit %d", maxOutputSize)
 	}
+	return maxOutputSize - computedSize, nil
+}
+
+func assembleQueryFrame(selected *queryScanMergeResult, outputFields []*schemapb.FieldSchema, record arrow.Record) (*chain.DataFrame, error) {
 	builder := chain.NewDataFrameBuilder().SetChunkSizes(selected.Frame.ChunkSizes())
 	defer builder.Release()
 	for _, name := range selected.Frame.ColumnNames() {
@@ -388,11 +513,6 @@ func materializeQueryFrame(ctx context.Context, segments []Segment, plan *segcor
 		}
 	}
 	builder.CopyAllMetadata(selected.Frame)
-	record, err := fetchFieldsAsRecord(ctx, segments, plan, &MergedResultWithOffsets{Selections: selected.Selections}, maxOutputSize-computedSize)
-	if err != nil {
-		return nil, err
-	}
-	defer record.Release()
 	if record.NumRows() != selected.Frame.NumRows() {
 		return nil, merr.WrapErrServiceInternalMsg("materialized query fields do not align with selected rows")
 	}

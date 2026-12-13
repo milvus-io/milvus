@@ -18,12 +18,14 @@ package externalrefresh
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -31,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
+	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -38,6 +41,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -68,13 +72,15 @@ func (s *stubAllocator) AllocN(n int64) (typeutil.UniqueID, typeutil.UniqueID, e
 // stubCluster is a simple stub implementation of Cluster for testing
 type stubCluster struct {
 	session.Cluster
-	refreshReq    *datapb.RefreshExternalCollectionTaskRequest
-	droppedNodeID int64
-	droppedTaskID int64
+	refreshReq      *datapb.RefreshExternalCollectionTaskRequest
+	refreshResource taskcommon.Resource
+	droppedNodeID   int64
+	droppedTaskID   int64
 }
 
-func (s *stubCluster) CreateRefreshExternalCollectionTask(nodeID int64, req *datapb.RefreshExternalCollectionTaskRequest) error {
+func (s *stubCluster) CreateRefreshExternalCollectionTask(nodeID int64, req *datapb.RefreshExternalCollectionTaskRequest, resource taskcommon.Resource) error {
 	s.refreshReq = req
+	s.refreshResource = resource
 	return nil
 }
 
@@ -314,11 +320,11 @@ func TestRefreshExternalCollectionTask_UpdateStateWithMeta(t *testing.T) {
 		assert.Error(t, err)
 	})
 
-	// Eager synchronous contract: when the task transitions to a terminal
-	// state, processFinishedJob must fire BEFORE UpdateStateWithMeta returns,
-	// with the correct jobID. This guarantees callers polling progress see a
-	// consistent state (schema update has already been applied).
-	t.Run("terminal_finished_fires_process_finished_job_synchronously", func(t *testing.T) {
+	// When the task transitions to a terminal state, processFinishedJob must
+	// fire with the correct jobID, so the checker processes the job without
+	// waiting for its periodic tick. The callback itself must not block; see
+	// TestRefreshTaskTerminalStateDoesNotWaitForJobProcessing.
+	t.Run("terminal_finished_fires_process_finished_job", func(t *testing.T) {
 		task, refreshMeta := createTestRefreshTaskWithStubs(t, 1001, 42, 100)
 		err := refreshMeta.AddTask(task.ExternalCollectionRefreshTask)
 		assert.NoError(t, err)
@@ -333,7 +339,7 @@ func TestRefreshExternalCollectionTask_UpdateStateWithMeta(t *testing.T) {
 		err = task.UpdateStateWithMeta(indexpb.JobState_JobStateFinished, "")
 		assert.NoError(t, err)
 
-		// Callback fired exactly once, with correct jobID, before return.
+		// Callback fired exactly once, with correct jobID.
 		assert.Equal(t, 1, callbackCount, "processFinishedJob must fire exactly once")
 		assert.Equal(t, int64(42), callbackJobID, "processFinishedJob must receive the task's jobID")
 	})
@@ -467,7 +473,7 @@ func TestRefreshExternalCollectionTask_CreateTaskOnWorker(t *testing.T) {
 		task := newRefreshExternalCollectionTask(protoTask, refreshMeta, nil, alloc) // mt is nil
 
 		cluster := &stubCluster{}
-		task.CreateTaskOnWorker(1, cluster)
+		task.CreateTaskOnWorker(1, cluster, task.GetTaskResource())
 
 		// Task should be marked as failed
 		metaTask := refreshMeta.GetTask(1001)
@@ -505,7 +511,7 @@ func TestRefreshExternalCollectionTask_CreateTaskOnWorker(t *testing.T) {
 		defer mockSave.UnPatch()
 
 		cluster := &stubCluster{}
-		task.CreateTaskOnWorker(1, cluster)
+		task.CreateTaskOnWorker(1, cluster, task.GetTaskResource())
 
 		// Task state should remain Init since version update failed
 	})
@@ -540,7 +546,7 @@ func TestRefreshExternalCollectionTask_CreateTaskOnWorker(t *testing.T) {
 		defer mockAllocN.UnPatch()
 
 		cluster := &stubCluster{}
-		task.CreateTaskOnWorker(1, cluster)
+		task.CreateTaskOnWorker(1, cluster, task.GetTaskResource())
 
 		// Task should be marked as failed
 		metaTask := refreshMeta.GetTask(1001)
@@ -574,7 +580,7 @@ func TestRefreshExternalCollectionTask_CreateTaskOnWorker(t *testing.T) {
 		task := newRefreshExternalCollectionTask(protoTask, refreshMeta, mt, alloc)
 
 		cluster := &stubCluster{}
-		task.CreateTaskOnWorker(1, cluster)
+		task.CreateTaskOnWorker(1, cluster, task.GetTaskResource())
 
 		// Task should be marked as failed since collection is not in meta
 		metaTask := refreshMeta.GetTask(1001)
@@ -618,7 +624,7 @@ func TestRefreshExternalCollectionTask_CreateTaskOnWorker(t *testing.T) {
 		mockCreate := mockey.Mock((*stubCluster).CreateRefreshExternalCollectionTask).Return(errors.New("create task failed")).Build()
 		defer mockCreate.UnPatch()
 
-		task.CreateTaskOnWorker(1, cluster)
+		task.CreateTaskOnWorker(1, cluster, task.GetTaskResource())
 
 		// Task should be marked as failed
 		metaTask := refreshMeta.GetTask(1001)
@@ -636,7 +642,7 @@ func TestRefreshExternalCollectionTask_CreateTaskOnWorker(t *testing.T) {
 			externalRefreshOwnershipPlanVersion,
 			[]int64{1},
 		)
-		task.CreateTaskOnWorker(1, cluster)
+		task.CreateTaskOnWorker(1, cluster, task.GetTaskResource())
 
 		metaTask := refreshMeta.GetTask(1001)
 		assert.Equal(t, indexpb.JobState_JobStateInProgress, metaTask.GetState())
@@ -644,11 +650,37 @@ func TestRefreshExternalCollectionTask_CreateTaskOnWorker(t *testing.T) {
 		assert.Equal(t, paramtable.Get().CommonCfg.ClusterPrefix.GetValue(), cluster.refreshReq.GetClusterID())
 		assert.Equal(t, int64(10), cluster.refreshReq.GetPartitionID())
 		assert.Equal(t, int64(12345), cluster.refreshReq.GetTargetRowsPerSegment())
+		// The request carries the task's price so the worker books it.
+		assert.Equal(t, taskresource.ExternalRefresh(), cluster.refreshResource)
+	})
+
+	t.Run("persists_owned_segment_base_manifests", func(t *testing.T) {
+		task, refreshMeta, cluster := newOwnershipTask(
+			t,
+			externalRefreshOwnershipPlanVersion,
+			[]int64{1, 2},
+		)
+		seg1 := task.mt.Segments.GetSegment(1).Clone()
+		seg1.ManifestPath = `{"base_path":"seg1","ver":3}`
+		task.mt.Segments.SetSegment(1, seg1)
+		seg2 := task.mt.Segments.GetSegment(2).Clone()
+		seg2.ManifestPath = `{"base_path":"seg2","ver":5}`
+		task.mt.Segments.SetSegment(2, seg2)
+
+		task.CreateTaskOnWorker(1, cluster, task.GetTaskResource())
+
+		metaTask := refreshMeta.GetTask(1001)
+		require.Equal(t, indexpb.JobState_JobStateInProgress, metaTask.GetState())
+		require.Equal(t, map[int64]string{
+			1: `{"base_path":"seg1","ver":3}`,
+			2: `{"base_path":"seg2","ver":5}`,
+		}, metaTask.GetOwnedSegmentBaseManifests())
+		require.Equal(t, metaTask.GetOwnedSegmentBaseManifests(), task.GetOwnedSegmentBaseManifests())
 	})
 
 	t.Run("legacy_task", func(t *testing.T) {
 		task, refreshMeta, cluster := newOwnershipTask(t, 0, nil)
-		task.CreateTaskOnWorker(1, cluster)
+		task.CreateTaskOnWorker(1, cluster, task.GetTaskResource())
 
 		metaTask := refreshMeta.GetTask(1001)
 		assert.Equal(t, indexpb.JobState_JobStateFailed, metaTask.GetState())
@@ -692,7 +724,7 @@ func TestRefreshExternalCollectionTask_CreateTaskOnWorker(t *testing.T) {
 			if test.prepare != nil {
 				test.prepare(task)
 			}
-			task.CreateTaskOnWorker(1, cluster)
+			task.CreateTaskOnWorker(1, cluster, task.GetTaskResource())
 
 			metaTask := refreshMeta.GetTask(1001)
 			if test.wantError != "" {
@@ -1374,6 +1406,8 @@ func TestApplyExternalCollectionSegmentUpdateForBaseline_UpsertExistingSegment(t
 			}},
 		}},
 	}
+	oldSeg.Stats = &datapb.Statistics{FieldLogicalSizes: &datapb.FieldLogicalSizes{Version: 1, RowCount: 100, Fields: map[int64]*datapb.FieldLogicalSize{101: {PayloadBytes: 52}}}}
+	oldSeg.FieldLogicalSizesManifest = oldSeg.ManifestPath
 	mt.Segments.SetSegment(segmentID, meta.NewSegmentInfo(oldSeg))
 
 	patched := proto.Clone(oldSeg).(*datapb.SegmentInfo)
@@ -1410,6 +1444,8 @@ func TestApplyExternalCollectionSegmentUpdateForBaseline_UpsertExistingSegment(t
 	assert.True(t, got.GetIsSorted())
 	assert.Equal(t, `{"base_path":"old","ver":2}`, got.GetManifestPath())
 	assert.Equal(t, int32(4), got.GetSchemaVersion())
+	assert.Nil(t, got.GetStats().GetFieldLogicalSizes())
+	assert.Empty(t, got.GetFieldLogicalSizesManifest())
 	assert.ElementsMatch(t, []int64{100, 101, 102, 103}, got.GetBinlogs()[0].GetChildFields())
 }
 
@@ -1427,6 +1463,8 @@ func TestApplyExternalCollectionSegmentUpdateForBaseline_ReplayNewSegment(t *tes
 	}
 	incoming := newTestExternalRefreshSegment(segmentID, collectionID, 100)
 	incoming.ManifestPath = packed.MarshalManifestPath(manifestBasePath, 1)
+	incoming.FieldLogicalSizesManifest = incoming.ManifestPath
+	incoming.Stats = &datapb.Statistics{FieldLogicalSizes: &datapb.FieldLogicalSizes{Version: 1, RowCount: 100, Fields: map[int64]*datapb.FieldLogicalSize{101: {}}}}
 
 	err := applyExternalCollectionSegmentUpdateForBaseline(
 		ctx,
@@ -1437,6 +1475,8 @@ func TestApplyExternalCollectionSegmentUpdateForBaseline_ReplayNewSegment(t *tes
 		[]*datapb.SegmentInfo{incoming},
 	)
 	assert.NoError(t, err)
+	assert.Nil(t, mt.Segments.GetSegment(segmentID).GetStats().GetFieldLogicalSizes())
+	assert.Empty(t, mt.Segments.GetSegment(segmentID).GetFieldLogicalSizesManifest())
 
 	// Match the V3 catalog representation after a DataCoord restart: the
 	// manifest and aggregate stats survive, while fake binlogs do not. Also
@@ -2252,7 +2292,7 @@ func TestRefreshExternalCollectionTask_CreateTaskOnWorker_TaskNotFoundAfterVersi
 	mockGetTask := mockey.Mock((*ExternalCollectionRefreshMeta).GetTask).Return(nil).Build()
 	defer mockGetTask.UnPatch()
 
-	task.CreateTaskOnWorker(1, cluster)
+	task.CreateTaskOnWorker(1, cluster, task.GetTaskResource())
 
 	// Task should be marked as failed
 	// Note: since GetTask is mocked to return nil, we check the in-memory state
@@ -2285,5 +2325,208 @@ func TestRefreshExternalCollectionTask_DropTaskOnWorker(t *testing.T) {
 
 		task.DropTaskOnWorker(cluster)
 		// Error is logged but not returned
+	})
+}
+
+func TestApplyExternalRefreshConcurrentIndex(t *testing.T) {
+	indexUpdates := &packed.ManifestUpdates{Indexes: []packed.ManifestIndexInfo{{
+		ColumnName: "source", IndexName: "idx", IndexType: "HNSW", Path: "_index/500/1", FieldID: 101, IndexID: 10, BuildID: 500,
+		IndexFileKeys: []string{"0"}, IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
+	}}}
+	bindings := map[string]string{"101": "source[a]", "102": "source[b]"}
+
+	newFixture := func(t *testing.T, schemaVersion int32) (*meta.Meta, *datapb.SegmentInfo, string, *indexpb.StorageConfig) {
+		cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}
+		base := filepath.Join(cfg.RootPath, "segment")
+		seg := newTestExternalRefreshSegment(10, 100, 100)
+		seg.SchemaVersion = schemaVersion
+		initial, err := packed.CreateManifestForSegment(base, []string{"source"}, "parquet",
+			[]packed.Fragment{{FilePath: filepath.Join(cfg.RootPath, "input"), EndRow: 100, RowCount: 100}}, cfg)
+		require.NoError(t, err)
+		seg.ManifestPath = initial
+		store := newTestCollections(seg.CollectionID)
+		mt := &meta.Meta{MetaStore: store, Segments: meta.NewSegmentsInfo(store), Catalog: &StubCatalog{}}
+		mt.Segments.SetSegment(seg.ID, meta.NewSegmentInfo(seg))
+		return mt, seg, initial, cfg
+	}
+
+	t.Run("unpublished_orphan_index_does_not_block_refresh", func(t *testing.T) {
+		ctx := t.Context()
+		mt, seg, initial, cfg := newFixture(t, 1)
+		// Index writes r2 to storage, but catalog publication fails (catalog stays on r1).
+		_, err := packed.CommitManifestUpdates(initial, cfg, indexUpdates)
+		require.NoError(t, err)
+
+		incoming := proto.Clone(seg).(*datapb.SegmentInfo)
+		incoming.SchemaVersion = 2
+		incoming.ManifestPath, err = packed.PatchExternalSegmentManifest(ctx, initial, "parquet", nil, nil, bindings, cfg)
+		require.NoError(t, err)
+
+		err = applyExternalCollectionSegmentUpdateWithBaseAtFence(
+			ctx, mt, seg.CollectionID, 0, []int64{seg.ID}, nil, []*datapb.SegmentInfo{incoming},
+			map[int64]string{seg.ID: initial}, nil,
+		)
+		require.NoError(t, err)
+		live := mt.Segments.GetSegment(seg.ID)
+		require.Equal(t, incoming.ManifestPath, live.GetManifestPath())
+		require.EqualValues(t, 2, live.GetSchemaVersion())
+		stats, err := packed.GetManifestStats(live.GetManifestPath(), cfg)
+		require.NoError(t, err)
+		require.Equal(t, bindings, stats[packed.ExternalStructBindingsStatKey].Metadata)
+	})
+
+	t.Run("published_index_before_patch_rejected_by_exact_base_cas", func(t *testing.T) {
+		ctx := t.Context()
+		mt, seg, initial, cfg := newFixture(t, 1)
+		// Index commits r2 and publishes it to catalog before DataNode writes r3 from stale r1.
+		indexed, err := packed.CommitManifestUpdates(initial, cfg, indexUpdates)
+		require.NoError(t, err)
+		segIndexed := proto.Clone(seg).(*datapb.SegmentInfo)
+		segIndexed.ManifestPath = indexed
+		segIndexed.ManifestHasIndex = true
+		mt.Segments.SetSegment(seg.ID, meta.NewSegmentInfo(segIndexed))
+
+		incoming := proto.Clone(seg).(*datapb.SegmentInfo)
+		incoming.SchemaVersion = 2
+		incoming.ManifestPath, err = packed.PatchExternalSegmentManifest(ctx, initial, "parquet", nil, nil, bindings, cfg)
+		require.NoError(t, err)
+
+		// Even though incoming (r3) > existing (r2), exact-base CAS (r2 != r1) rejects it so r2's index is preserved.
+		err = applyExternalCollectionSegmentUpdateWithBaseAtFence(
+			ctx, mt, seg.CollectionID, 0, []int64{seg.ID}, nil, []*datapb.SegmentInfo{incoming},
+			map[int64]string{seg.ID: initial}, nil,
+		)
+		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+		require.ErrorContains(t, err, "rerunning refresh is safe, retry refresh")
+		require.NotContains(t, err.Error(), "base_path")
+		live := mt.Segments.GetSegment(seg.ID)
+		require.Equal(t, indexed, live.GetManifestPath())
+		require.True(t, live.GetManifestHasIndex())
+
+		// Re-running from the fresh catalog base r2 preserves the index and installs bindings.
+		incoming.ManifestPath, err = packed.PatchExternalSegmentManifest(ctx, live.GetManifestPath(), "parquet", nil, nil, bindings, cfg)
+		require.NoError(t, err)
+		err = applyExternalCollectionSegmentUpdateWithBaseAtFence(
+			ctx, mt, seg.CollectionID, 0, []int64{seg.ID}, nil, []*datapb.SegmentInfo{incoming},
+			map[int64]string{seg.ID: live.GetManifestPath()}, nil,
+		)
+		require.NoError(t, err)
+		live = mt.Segments.GetSegment(seg.ID)
+		require.EqualValues(t, 2, live.GetSchemaVersion())
+		require.True(t, live.GetManifestHasIndex())
+		indexes, err := packed.GetManifestIndexInfos(live.GetManifestPath(), cfg)
+		require.NoError(t, err)
+		require.Len(t, indexes, 1)
+		require.EqualValues(t, 500, indexes[0].BuildID)
+		stats, err := packed.GetManifestStats(live.GetManifestPath(), cfg)
+		require.NoError(t, err)
+		require.Equal(t, bindings, stats[packed.ExternalStructBindingsStatKey].Metadata)
+
+		// Exact idempotent replay of the installed manifest succeeds cleanly.
+		err = applyExternalCollectionSegmentUpdateWithBaseAtFence(
+			ctx, mt, seg.CollectionID, 0, []int64{seg.ID}, nil, []*datapb.SegmentInfo{incoming},
+			map[int64]string{seg.ID: indexed}, nil,
+		)
+		require.NoError(t, err)
+
+		rollback := proto.Clone(incoming).(*datapb.SegmentInfo)
+		rollback.ManifestPath = initial
+		t.Run("rollback_below_matched_expected_base_is_internal_error", func(t *testing.T) {
+			err := applyExternalCollectionSegmentUpdateWithBaseAtFence(
+				ctx, mt, seg.CollectionID, 0, []int64{seg.ID}, nil, []*datapb.SegmentInfo{rollback},
+				map[int64]string{seg.ID: live.GetManifestPath()}, nil,
+			)
+			require.ErrorIs(t, err, merr.ErrServiceInternal)
+			require.ErrorContains(t, err, "manifest version rollback")
+			require.Equal(t, live.GetManifestPath(), mt.Segments.GetSegment(seg.ID).GetManifestPath())
+		})
+
+		t.Run("legacy_without_expected_base_treats_older_manifest_as_concurrent_advance", func(t *testing.T) {
+			err := applyExternalCollectionSegmentUpdateWithBaseAtFence(
+				ctx, mt, seg.CollectionID, 0, []int64{seg.ID}, nil, []*datapb.SegmentInfo{rollback},
+				nil, nil,
+			)
+			require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+			require.ErrorContains(t, err, "rerunning refresh is safe, retry refresh")
+			require.NotContains(t, err.Error(), "base_path")
+		})
+	})
+
+	t.Run("same_schema_version_healing_not_skipped_when_index_advances_manifest", func(t *testing.T) {
+		ctx := t.Context()
+		// Mixed-version healing: catalog is at SchemaVersion=2, r1 without bindings.
+		mt, seg, initial, cfg := newFixture(t, 2)
+		incoming := proto.Clone(seg).(*datapb.SegmentInfo)
+		var err error
+		incoming.ManifestPath, err = packed.PatchExternalSegmentManifest(ctx, initial, "parquet", nil, nil, bindings, cfg)
+		require.NoError(t, err)
+
+		// Concurrent index built from r1 writes r3 (still SchemaVersion=2, no bindings) and publishes first.
+		indexed, err := packed.CommitManifestUpdates(initial, cfg, indexUpdates)
+		require.NoError(t, err)
+		segIndexed := proto.Clone(seg).(*datapb.SegmentInfo)
+		segIndexed.ManifestPath = indexed
+		segIndexed.ManifestHasIndex = true
+		mt.Segments.SetSegment(seg.ID, meta.NewSegmentInfo(segIndexed))
+
+		// Exact replay check (r3 != r2) must NOT treat r3 as already applied even though SchemaVersion matches.
+		err = applyExternalCollectionSegmentUpdateWithBaseAtFence(
+			ctx, mt, seg.CollectionID, 0, []int64{seg.ID}, nil, []*datapb.SegmentInfo{incoming},
+			map[int64]string{seg.ID: initial}, nil,
+		)
+		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+		require.Equal(t, indexed, mt.Segments.GetSegment(seg.ID).GetManifestPath())
+	})
+
+	t.Run("crash_replay_after_subsequent_index_advances_manifest_succeeds", func(t *testing.T) {
+		ctx := t.Context()
+		mt, seg, initial, cfg := newFixture(t, 1)
+		const refreshJobID = int64(77)
+
+		incoming := proto.Clone(seg).(*datapb.SegmentInfo)
+		incoming.SchemaVersion = 2
+		// Worker-supplied LastExternalRefreshJobId must never be trusted.
+		incoming.LastExternalRefreshJobId = 999
+		var err error
+		incoming.ManifestPath, err = packed.PatchExternalSegmentManifest(ctx, initial, "parquet", nil, nil, bindings, cfg)
+		require.NoError(t, err)
+
+		// First apply commits r2 and atomically stamps LastExternalRefreshJobId=77.
+		err = applyExternalCollectionSegmentUpdateWithBaseAtFence(
+			ctx, mt, seg.CollectionID, refreshJobID, []int64{seg.ID}, nil, []*datapb.SegmentInfo{incoming},
+			map[int64]string{seg.ID: initial}, nil,
+		)
+		require.NoError(t, err)
+		applied := mt.Segments.GetSegment(seg.ID)
+		require.Equal(t, refreshJobID, applied.GetLastExternalRefreshJobId())
+
+		// Before SaveExternalCollectionRefreshJob persists Finished, an index/stats
+		// build on r2 commits r3 to catalog (preserving LastExternalRefreshJobId=77).
+		indexedOnR2, err := packed.CommitManifestUpdates(applied.GetManifestPath(), cfg, indexUpdates)
+		require.NoError(t, err)
+		segIndexed := applied.Clone()
+		segIndexed.ManifestPath = indexedOnR2
+		segIndexed.ManifestHasIndex = true
+		segIndexed.TextStatsLogs = map[int64]*datapb.TextIndexStats{101: {FieldID: 101}}
+		mt.Segments.SetSegment(seg.ID, segIndexed)
+
+		// Crash recovery replays job 77 with expectedBase=r1 and incoming=r2:
+		// must recognize job 77 already applied and preserve r3 + its index/stats.
+		err = applyExternalCollectionSegmentUpdateWithBaseAtFence(
+			ctx, mt, seg.CollectionID, refreshJobID, []int64{seg.ID}, nil, []*datapb.SegmentInfo{incoming},
+			map[int64]string{seg.ID: initial}, nil,
+		)
+		require.NoError(t, err)
+		live := mt.Segments.GetSegment(seg.ID)
+		require.Equal(t, indexedOnR2, live.GetManifestPath())
+		require.True(t, live.GetManifestHasIndex())
+		require.Contains(t, live.GetTextStatsLogs(), int64(101))
+
+		// A different refresh job (78) racing from stale base r1 is still rejected.
+		err = applyExternalCollectionSegmentUpdateWithBaseAtFence(
+			ctx, mt, seg.CollectionID, refreshJobID+1, []int64{seg.ID}, nil, []*datapb.SegmentInfo{incoming},
+			map[int64]string{seg.ID: initial}, nil,
+		)
+		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
 	})
 }

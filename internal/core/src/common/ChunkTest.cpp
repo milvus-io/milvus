@@ -189,6 +189,37 @@ TEST(chunk, nullable_chunk_bulk_masks_unaligned_range) {
     }
 }
 
+TEST(chunk, validity_view_masks_preserve_selection_and_boundaries) {
+    constexpr int64_t rows = 139;
+    FixedVector<bool> expanded(rows);
+    std::vector<uint8_t> packed((rows + 7) / 8, 0);
+    for (int64_t i = 0; i < rows; ++i) {
+        expanded[i] = i % 5 != 1;
+        if (expanded[i]) {
+            packed[i >> 3] |= uint8_t{1} << (i & 7);
+        }
+    }
+    for (const auto validity : {ValidityView::FromExpanded(expanded.data()),
+                                ValidityView::FromPacked(packed.data()),
+                                ValidityView{}}) {
+        for (int64_t offset = 0; offset < 8; ++offset) {
+            for (const int64_t count : {0, 1, 63, 64, 65, 131}) {
+                TargetBitmap result(count + 11, true);
+                for (size_t i = 0; i < result.size(); i += 3) {
+                    result[i] = false;
+                }
+                const auto before = result.clone();
+                validity.Subview(offset).ApplyMask(result.view(5), count);
+                for (int64_t i = 0; i < result.size(); ++i) {
+                    const bool masked = i >= 5 && i < 5 + count && validity &&
+                                        !expanded[offset + i - 5];
+                    EXPECT_EQ(result[i], before[i] && !masked);
+                }
+            }
+        }
+    }
+}
+
 TEST(chunk, nullable_string_views_reference_packed_validity) {
     const std::vector<std::string> values = {"a", "bb", "ccc", "dddd", "eeeee"};
     constexpr int64_t row_count = 5;
