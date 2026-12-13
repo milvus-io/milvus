@@ -18,6 +18,7 @@
 
 #include <assert.h>
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstring>
 #include <limits>
@@ -27,18 +28,26 @@
 #include "cachinglayer/CacheSlot.h"
 #include "cachinglayer/Utils.h"
 #include "common/Array.h"
-#include "common/ColumnarArrayChunk.h"
+
 #include "common/EasyAssert.h"
 #include "common/FieldMeta.h"
 #include "common/OpContext.h"
 #include "common/VectorArray.h"
 #include "glog/logging.h"
 #include "log/Log.h"
-#include "mmap/ChunkedColumnInterface.h"
+#include "mmap/ColumnInterface.h"
 
 namespace milvus {
 
 namespace {
+
+void
+CheckOffsetsCancellation(OpContext* op_ctx) {
+    if (op_ctx && op_ctx->cancellation_token.isCancellationRequested()) {
+        ThrowInfo(ErrorCode::FollyCancel,
+                  "struct element offsets construction cancelled");
+    }
+}
 
 ElementRowInfo
 LocateElement(const std::vector<int32_t>& row_to_element_start,
@@ -180,6 +189,38 @@ ElementBitsetAnyReduce(const Starts& starts,
     }
 }
 
+// Scan the packed row bitmap by 64-bit words and merge adjacent selected
+// rows. Each run becomes one bulk bit-range fill (packed words plus masked
+// boundary words), so excluded rows never rewrite the zero-initialized output.
+template <typename Starts>
+TargetBitmap
+ExpandRowSelection(const TargetBitmapView& rows,
+                   int64_t row_start,
+                   const Starts& starts) {
+    const auto first_element = starts[row_start];
+    TargetBitmap result(starts[row_start + rows.size()] - first_element, false);
+    // Match ElementBitsetAnyReduce's packed-word traversal. Consume each
+    // input word once, even for heavily interleaved selections.
+    using word_t = TargetBitmapView::policy_type::data_type;
+    constexpr size_t kWordBits = 8 * sizeof(word_t);
+    for (size_t position = 0; position < rows.size(); position += kWordBits) {
+        const auto count = std::min(kWordBits, rows.size() - position);
+        word_t word = rows.read(position, count);
+        while (word != 0) {
+            const size_t first_bit = std::countr_zero(word);
+            const size_t last_bit =
+                first_bit + std::countr_one(word >> first_bit);
+            const auto first =
+                starts[row_start + position + first_bit] - first_element;
+            const auto last =
+                starts[row_start + position + last_bit] - first_element;
+            result.set(first, last - first, true);
+            word = last_bit == kWordBits ? 0 : word & (~word_t(0) << last_bit);
+        }
+    }
+    return result;
+}
+
 }  // namespace
 
 std::pair<int32_t, int32_t>
@@ -238,6 +279,14 @@ StructElementOffsetsSealed::CopyRowElementStarts(int64_t row_start,
                 sizeof(int32_t) * (row_count + 1));
 }
 
+TargetBitmap
+IStructElementOffsets::RowBitsetToElementBitset(const TargetBitmapView& rows,
+                                                int64_t row_start) const {
+    FixedVector<int32_t> starts(rows.size() + 1);
+    CopyRowElementStarts(row_start, rows.size(), starts.data());
+    return ExpandRowSelection(rows, 0, starts);
+}
+
 std::pair<TargetBitmap, TargetBitmap>
 StructElementOffsetsSealed::RowBitsetToElementBitset(
     const TargetBitmapView& row_bitset,
@@ -269,6 +318,20 @@ StructElementOffsetsSealed::RowBitsetToElementBitset(
     }
 
     return {std::move(element_bitset), std::move(valid_element_bitset)};
+}
+
+TargetBitmap
+StructElementOffsetsSealed::RowBitsetToElementBitset(
+    const TargetBitmapView& row_bitset, int64_t row_start) const {
+    int64_t row_count = row_bitset.size();
+    AssertInfo(row_start >= 0 && row_start + row_count <= GetRowCount(),
+               "row range out of bounds: row_start={}, row_count={}, "
+               "total_rows={}",
+               row_start,
+               row_count,
+               GetRowCount());
+
+    return ExpandRowSelection(row_bitset, row_start, row_to_element_start_);
 }
 
 FixedVector<int32_t>
@@ -378,10 +441,11 @@ StructElementOffsetsSealed::ElementBitsetToRowBitsetAny(
 }
 
 std::shared_ptr<StructElementOffsetsSealed>
-StructElementOffsetsSealed::BuildFromColumn(
-    const ChunkedColumnInterface& column,
-    const FieldMeta& field_meta,
-    int64_t row_count) {
+StructElementOffsetsSealed::BuildFromColumn(const ColumnInterface& column,
+                                            const FieldMeta& field_meta,
+                                            int64_t row_count,
+                                            OpContext* op_ctx) {
+    CheckOffsetsCancellation(op_ctx);
     if (row_count == 0) {
         LOG_INFO(
             "StructElementOffsetsSealed::BuildFromColumn: empty segment for "
@@ -389,21 +453,27 @@ StructElementOffsetsSealed::BuildFromColumn(
             "'{}'",
             field_meta.get_name().get());
         return std::make_shared<StructElementOffsetsSealed>(
-            std::vector<int32_t>{0});
+            std::vector<int32_t>{0}, TargetBitmap(0));
     }
 
-    auto data_type = field_meta.get_data_type();
+    const auto data_type = field_meta.get_data_type();
 
     std::vector<int32_t> row_to_element_start(row_count + 1);
+    TargetBitmap row_validity(row_count, true);
 
-    auto temp_op_ctx = std::make_unique<OpContext>();
-    auto op_ctx_ptr = temp_op_ctx.get();
-
-    int64_t num_chunks = column.num_chunks();
+    column.Prepare(op_ctx);
+    AssertInfo(
+        column.NumRows() == row_count,
+        "struct offsets require the full column: expected {} rows, got {}",
+        row_count,
+        column.NumRows());
     int64_t current_row_id = 0;
     int64_t total_elements = 0;
 
-    auto append_array_length = [&](uint64_t array_len) {
+    auto append_array_length = [&](uint64_t array_len, bool valid) {
+        if ((current_row_id & 4095) == 0) {
+            CheckOffsetsCancellation(op_ctx);
+        }
         AssertInfo(current_row_id < row_count,
                    "struct element offsets contain more rows than expected {}",
                    row_count);
@@ -416,57 +486,38 @@ StructElementOffsetsSealed::BuildFromColumn(
             array_len);
         row_to_element_start[current_row_id] =
             static_cast<int32_t>(total_elements);
+        row_validity[current_row_id] = valid;
         total_elements += static_cast<int64_t>(array_len);
         ++current_row_id;
     };
 
-    if (data_type == DataType::VECTOR_ARRAY) {
-        for (int64_t chunk_id = 0; chunk_id < num_chunks; ++chunk_id) {
-            auto pin_wrapper =
-                column.VectorArrayViews(op_ctx_ptr, chunk_id, std::nullopt);
-            const auto& [vector_array_views, valid_flags] = pin_wrapper.get();
-
-            for (size_t i = 0; i < vector_array_views.size(); ++i) {
-                int32_t array_len = 0;
-                if (!valid_flags || valid_flags[i]) {
-                    array_len = vector_array_views[i].physical_length();
-                }
-
-                append_array_length(array_len);
-            }
-        }
-    } else if (field_meta.is_nested_array()) {
-        // TODO(local-format): Recursive ARRAY offset construction still uses
-        // the Raw Chunk contract. Migrate this to ArrayValueViews or Scan/Take
-        // before declaring recursive ARRAY supported by Vortex local format;
-        // the initial integration intentionally leaves this capability gap.
-        for (int64_t chunk_id = 0; chunk_id < num_chunks; ++chunk_id) {
-            auto pinned_chunk = column.GetChunk(op_ctx_ptr, chunk_id);
-            auto* array_chunk =
-                dynamic_cast<ColumnarArrayChunk*>(pinned_chunk.get());
-            AssertInfo(array_chunk != nullptr,
-                       "nested ARRAY field {} must use ColumnarArrayChunk",
-                       field_meta.get_id().get());
-
-            const auto& offsets = array_chunk->offsets();
-            for (size_t i = 0; i < array_chunk->row_count(); ++i) {
-                const auto array_len = offsets[i + 1] - offsets[i];
-                append_array_length(array_len);
-            }
-        }
+    if (data_type == DataType::ARRAY) {
+        column.ReadArrayLengths(
+            op_ctx, ColumnInterface::RowRange{0, row_count}, [&](auto lengths) {
+                for (const auto len : lengths)
+                    append_array_length(len < 0 ? 0 : len, len >= 0);
+            });
     } else {
-        for (int64_t chunk_id = 0; chunk_id < num_chunks; ++chunk_id) {
-            auto pin_wrapper =
-                column.ArrayViews(op_ctx_ptr, chunk_id, std::nullopt);
-            const auto& [array_views, valid_flags] = pin_wrapper.get();
-
-            for (size_t i = 0; i < array_views.size(); ++i) {
-                int32_t array_len = 0;
-                if (!valid_flags || valid_flags[i]) {
-                    array_len = array_views[i].length();
-                }
-
-                append_array_length(array_len);
+        AssertInfo(data_type == DataType::VECTOR_ARRAY,
+                   "expected struct ARRAY field");
+        auto cursor = column.Scan(
+            op_ctx, ScanOptions::ForData(0, TargetType::VectorArrayView));
+        AssertInfo(cursor != nullptr,
+                   "vector array column does not support Scan");
+        ScanBatch batch;
+        while (current_row_id < row_count) {
+            CheckOffsetsCancellation(op_ctx);
+            const auto limit = row_count - current_row_id;
+            AssertInfo(
+                cursor->Next(limit, ScanReadMode::DataAndValidity, &batch) &&
+                    batch.row_id_start == current_row_id && batch.size > 0 &&
+                    batch.size <= limit && !batch.data_skipped,
+                "incomplete vector array scan at row {}",
+                current_row_id);
+            const auto* values = batch.values.data_as<VectorArrayView>();
+            for (int64_t i = 0; i < batch.size; ++i) {
+                const bool valid = !batch.validity || batch.validity[i];
+                append_array_length(valid ? values[i].length() : 0, valid);
             }
         }
     }
@@ -487,8 +538,9 @@ StructElementOffsetsSealed::BuildFromColumn(
         total_elements);
 
     auto result = std::make_shared<StructElementOffsetsSealed>(
-        std::move(row_to_element_start));
-    result->resource_size_ = 4 * (row_count + 1);
+        std::move(row_to_element_start), std::move(row_validity));
+    result->resource_size_ = sizeof(int32_t) * (row_count + 1) +
+                             sizeof(uint64_t) * ((row_count + 63) / 64);
     cachinglayer::Manager::GetInstance().ChargeLoadedResource(
         cachinglayer::ResourceUsage{result->resource_size_, 0});
     return result;
@@ -631,6 +683,24 @@ StructElementOffsetsGrowing::RowBitsetToElementBitset(
     }
 
     return {std::move(element_bitset), std::move(valid_element_bitset)};
+}
+
+TargetBitmap
+StructElementOffsetsGrowing::RowBitsetToElementBitset(
+    const TargetBitmapView& row_bitset, int64_t row_start) const {
+    const int64_t committed =
+        committed_row_count_.load(std::memory_order_acquire);
+
+    int64_t row_count = row_bitset.size();
+    AssertInfo(row_start >= 0 && row_start + row_count <= committed,
+               "row range out of bounds: row_start={}, row_count={}, "
+               "committed_rows={}",
+               row_start,
+               row_count,
+               committed);
+
+    ChunkedReader starts(starts_chunks_);
+    return ExpandRowSelection(row_bitset, row_start, starts);
 }
 
 FixedVector<int32_t>

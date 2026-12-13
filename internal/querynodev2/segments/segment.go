@@ -30,7 +30,6 @@ import "C"
 import (
 	"context"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 	"unsafe"
@@ -43,7 +42,6 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
-	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments/state"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -59,6 +57,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -80,11 +79,12 @@ type IndexedFieldInfo struct {
 }
 
 type baseSegment struct {
-	collection *Collection
-	version    *atomic.Int64
+	collection     *Collection
+	sealedMetadata *sealedRuntimeMetadata
+	version        *atomic.Int64
 
 	segmentType   SegmentType
-	pkCandidate   pkoracle.Candidate // PK candidate: BloomFilterSet for regular collections, ExternalSegmentCandidate for external collections
+	pkCandidate   pkoracle.Candidate // Initialized for growing segments; optional for sealed segments.
 	loadInfo      *atomic.Pointer[querypb.SegmentLoadInfo]
 	skipGrowingBF bool // Skip generating or maintaining BF for growing segments; deletion checks will be handled in segcore.
 	channel       metautil.Channel
@@ -104,12 +104,14 @@ func newBaseSegment(collection *Collection, segmentType SegmentType, version int
 		loadInfo:      atomic.NewPointer[querypb.SegmentLoadInfo](loadInfo),
 		version:       atomic.NewInt64(version),
 		segmentType:   segmentType,
-		pkCandidate:   pkoracle.NewBloomFilterSet(loadInfo.GetSegmentID(), loadInfo.GetPartitionID(), segmentType),
 		channel:       channel,
 		skipGrowingBF: segmentType == SegmentTypeGrowing && paramtable.Get().QueryNodeCfg.SkipGrowingSegmentBF.GetAsBool(),
 
 		resourceUsageCache: atomic.NewPointer[ResourceUsage](nil),
 		needUpdatedVersion: atomic.NewInt64(0),
+	}
+	if segmentType == SegmentTypeGrowing {
+		bs.pkCandidate = pkoracle.NewBloomFilterSet(loadInfo.GetSegmentID(), loadInfo.GetPartitionID(), segmentType)
 	}
 	return bs, nil
 }
@@ -132,10 +134,16 @@ func (s *baseSegment) Partition() int64 {
 }
 
 func (s *baseSegment) DatabaseName() string {
+	if s.sealedMetadata != nil {
+		return s.sealedMetadata.database
+	}
 	return s.collection.GetDBName()
 }
 
 func (s *baseSegment) ResourceGroup() string {
+	if s.sealedMetadata != nil {
+		return s.sealedMetadata.resourceGroup
+	}
 	return s.collection.GetResourceGroup()
 }
 
@@ -208,6 +216,14 @@ func compactSegmentLoadInfoForRuntime(loadInfo *querypb.SegmentLoadInfo) *queryp
 		UseTakeForOutput:     loadInfo.GetUseTakeForOutput(),
 		CommitTimestamp:      loadInfo.GetCommitTimestamp(),
 		EstimatedBytesPerRow: loadInfo.GetEstimatedBytesPerRow(),
+	}
+}
+
+// FinalizeLoad caches resource estimates and discards load-only metadata after
+// all data, index, delta and PK metadata consumers have finished.
+func FinalizeLoad(segment Segment) {
+	if local, ok := segment.(*LocalSegment); ok {
+		local.compactLoadInfoForRuntime()
 	}
 }
 
@@ -348,18 +364,14 @@ func (s *baseSegment) MayPkExist(pk *storage.LocationsCache) bool {
 
 func (s *baseSegment) GetMinPk() *storage.PrimaryKey {
 	if s.pkCandidate != nil {
-		if stats := s.pkCandidate.Stats(); stats != nil {
-			return &stats.MinPK
-		}
+		return s.pkCandidate.GetMinPk()
 	}
 	return nil
 }
 
 func (s *baseSegment) GetMaxPk() *storage.PrimaryKey {
 	if s.pkCandidate != nil {
-		if stats := s.pkCandidate.Stats(); stats != nil {
-			return &stats.MaxPK
-		}
+		return s.pkCandidate.GetMaxPk()
 	}
 	return nil
 }
@@ -458,6 +470,7 @@ func NewSegment(ctx context.Context,
 	version int64,
 	loadInfo *querypb.SegmentLoadInfo,
 ) (Segment, error) {
+	loadInfo = withoutJSONFlatIndexes(loadInfo, collection.Schema())
 	/*
 		CStatus
 		NewSegment(CCollection collection, uint64_t segment_id, SegmentType seg_type, CSegmentInterface* newSegment);
@@ -490,13 +503,16 @@ func NewSegment(ctx context.Context,
 	)
 
 	var csegment segcore.CSegment
+	submitTime := time.Now()
 	if _, err := GetDynamicPool().Submit(func() (any, error) {
+		createPoolWait.Observe(time.Since(submitTime), stage.Success)
 		var err error
-		csegment, err = collection.CreateCSegment(&segcore.CreateCSegmentRequest{
-			SegmentID:   loadInfo.GetSegmentID(),
-			SegmentType: segmentType,
-			IsSorted:    loadInfo.GetIsSorted(),
-			LoadInfo:    loadInfo,
+		csegment, err = collection.CreateCSegment(ctx, &segcore.CreateCSegmentRequest{
+			SegmentID:    loadInfo.GetSegmentID(),
+			SegmentType:  segmentType,
+			IsSorted:     loadInfo.GetIsSorted(),
+			LoadInfo:     loadInfo,
+			LoadManifest: packed.LoadManifestFromContext(ctx, loadInfo.GetManifestPath()),
 		})
 		return nil, err
 	}).Await(); err != nil {
@@ -524,7 +540,10 @@ func NewSegment(ctx context.Context,
 		insertCount:     atomic.NewInt64(0),
 	}
 
-	if err := segment.initializeSegment(); err != nil {
+	initializeSegmentStart := time.Now()
+	initializeErr := segment.initializeSegment()
+	createInitialize.Observe(time.Since(initializeSegmentStart), stage.Outcome(initializeErr))
+	if err := initializeErr; err != nil {
 		csegment.Release()
 		return nil, err
 	}
@@ -655,7 +674,7 @@ func (s *LocalSegment) advanceLastDeltaTimestamp(tss []typeutil.Timestamp) {
 // UpdatePkCandidate updates the PK candidate with provided pks and charges resource.
 // Overrides baseSegment.UpdatePkCandidate to handle resource charging for growing segments.
 func (s *LocalSegment) UpdatePkCandidate(pks []storage.PrimaryKey) {
-	if s.skipGrowingBF {
+	if s.skipGrowingBF || s.pkCandidate == nil {
 		return
 	}
 
@@ -771,15 +790,11 @@ func (s *LocalSegment) syncFieldIndexes(indexInfos []*querypb.FieldIndexInfo) {
 // Search executes a search on the segment.
 // If searchReq.FilterOnly() is true, only executes the filter and returns valid_count (Stage 1 of two-stage search).
 func (s *LocalSegment) Search(ctx context.Context, searchReq *segcore.SearchRequest) (*segcore.SearchResult, error) {
-	filterOnly := searchReq.FilterOnly()
-	log := mlog.WithLazy(
-		mlog.Uint64("mvcc", searchReq.MVCC()),
-		mlog.FieldCollectionID(s.Collection()),
-		mlog.FieldSegmentID(s.ID()),
-		mlog.String("segmentType", s.segmentType.String()),
-		mlog.Bool("filterOnly", filterOnly),
-	)
+	return s.searchWithSegment(ctx, searchReq, s.csegment)
+}
 
+func (s *LocalSegment) searchWithSegment(ctx context.Context, searchReq *segcore.SearchRequest, native segcore.CSegment) (*segcore.SearchResult, error) {
+	filterOnly := searchReq.FilterOnly()
 	if !s.ptrLock.PinIf(state.IsNotReleased) {
 		// TODO: check if the segment is readable but not released. too many related logic need to be refactor.
 		return nil, merr.WrapErrSegmentNotLoaded(s.ID(), "segment released")
@@ -787,11 +802,18 @@ func (s *LocalSegment) Search(ctx context.Context, searchReq *segcore.SearchRequ
 	defer s.ptrLock.Unpin()
 
 	hasIndex := s.ExistIndex(searchReq.SearchFieldID())
-	log = log.With(mlog.Bool("withIndex", hasIndex))
+	log := mlog.WithLazy(
+		mlog.Uint64("mvcc", searchReq.MVCC()),
+		mlog.FieldCollectionID(s.Collection()),
+		mlog.FieldSegmentID(s.ID()),
+		mlog.String("segmentType", s.segmentType.String()),
+		mlog.Bool("filterOnly", filterOnly),
+		mlog.Bool("withIndex", hasIndex),
+	)
 	log.Debug(ctx, "search segment...")
 
 	tr := timerecord.NewTimeRecorder("cgoSearch")
-	result, err := s.csegment.Search(ctx, searchReq)
+	result, err := native.Search(ctx, searchReq)
 	if err != nil {
 		log.Warn(ctx, "Search failed")
 		return nil, err
@@ -806,6 +828,10 @@ func (s *LocalSegment) Search(ctx context.Context, searchReq *segcore.SearchRequ
 }
 
 func (s *LocalSegment) retrieve(ctx context.Context, plan *segcore.RetrievePlan, log *mlog.Logger) (*segcore.RetrieveResult, error) {
+	return s.retrieveNative(ctx, plan, log, s.csegment)
+}
+
+func (s *LocalSegment) retrieveNative(ctx context.Context, plan *segcore.RetrievePlan, log *mlog.Logger, native segcore.CSegment) (*segcore.RetrieveResult, error) {
 	if !s.ptrLock.PinIf(state.IsNotReleased) {
 		// TODO: check if the segment is readable but not released. too many related logic need to be refactor.
 		return nil, merr.WrapErrSegmentNotLoaded(s.ID(), "segment released")
@@ -819,7 +845,7 @@ func (s *LocalSegment) retrieve(ctx context.Context, plan *segcore.RetrievePlan,
 		ctx,
 		s.segmentType,
 		func() (*segcore.RetrieveResult, error) {
-			return s.csegment.Retrieve(ctx, plan)
+			return native.Retrieve(ctx, plan)
 		},
 		waitSegmentReadGateRetry,
 	)
@@ -833,6 +859,10 @@ func (s *LocalSegment) retrieve(ctx context.Context, plan *segcore.RetrievePlan,
 }
 
 func (s *LocalSegment) Retrieve(ctx context.Context, plan *segcore.RetrievePlan) (*segcorepb.RetrieveResults, error) {
+	return s.retrieveWithSegment(ctx, plan, s.csegment)
+}
+
+func (s *LocalSegment) retrieveWithSegment(ctx context.Context, plan *segcore.RetrievePlan, native segcore.CSegment) (*segcorepb.RetrieveResults, error) {
 	log := mlog.WithLazy(
 		mlog.FieldCollectionID(s.Collection()),
 		mlog.FieldPartitionID(s.Partition()),
@@ -841,7 +871,7 @@ func (s *LocalSegment) Retrieve(ctx context.Context, plan *segcore.RetrievePlan)
 		mlog.String("segmentType", s.segmentType.String()),
 	)
 
-	result, err := s.retrieve(ctx, plan, log)
+	result, err := s.retrieveNative(ctx, plan, log, native)
 	if err != nil {
 		return nil, err
 	}
@@ -875,6 +905,10 @@ func (s *LocalSegment) Retrieve(ctx context.Context, plan *segcore.RetrievePlan)
 //
 // common.interface.zeroCopy is the rollback mechanism; bugs here should be loud.
 func (s *LocalSegment) RetrieveArrow(ctx context.Context, plan *segcore.RetrievePlan) (*segcorepb.RetrieveResults, arrow.Record, error) {
+	return s.retrieveArrowWithSegment(ctx, plan, s.csegment)
+}
+
+func (s *LocalSegment) retrieveArrowWithSegment(ctx context.Context, plan *segcore.RetrievePlan, native segcore.CSegment) (*segcorepb.RetrieveResults, arrow.Record, error) {
 	// WithLazy, matching retrieve: this runs once per segment per query and the
 	// only consumer is a Debug line, so the fields should not be encoded at
 	// default log level.
@@ -894,7 +928,7 @@ func (s *LocalSegment) RetrieveArrow(ctx context.Context, plan *segcore.Retrieve
 		ctx,
 		s.segmentType,
 		func() (*segcore.RetrieveArrowResult, error) {
-			return s.csegment.RetrieveAsArrow(ctx, plan)
+			return native.RetrieveAsArrow(ctx, plan)
 		},
 		waitSegmentReadGateRetry,
 	)
@@ -924,6 +958,10 @@ func (s *LocalSegment) RetrieveArrow(ctx context.Context, plan *segcore.Retrieve
 }
 
 func (s *LocalSegment) retrieveByOffsets(ctx context.Context, plan *segcore.RetrievePlanWithOffsets, log *mlog.Logger) (*segcore.RetrieveResult, error) {
+	return s.retrieveByOffsetsNative(ctx, plan, log, s.csegment)
+}
+
+func (s *LocalSegment) retrieveByOffsetsNative(ctx context.Context, plan *segcore.RetrievePlanWithOffsets, log *mlog.Logger, native segcore.CSegment) (*segcore.RetrieveResult, error) {
 	if !s.ptrLock.PinIf(state.IsNotReleased) {
 		// TODO: check if the segment is readable but not released. too many related logic need to be refactor.
 		return nil, merr.WrapErrSegmentNotLoaded(s.ID(), "segment released")
@@ -936,7 +974,7 @@ func (s *LocalSegment) retrieveByOffsets(ctx context.Context, plan *segcore.Retr
 		ctx,
 		s.segmentType,
 		func() (*segcore.RetrieveResult, error) {
-			return s.csegment.RetrieveByOffsets(ctx, plan)
+			return native.RetrieveByOffsets(ctx, plan)
 		},
 		waitSegmentReadGateRetry,
 	)
@@ -950,6 +988,10 @@ func (s *LocalSegment) retrieveByOffsets(ctx context.Context, plan *segcore.Retr
 }
 
 func (s *LocalSegment) RetrieveByOffsets(ctx context.Context, plan *segcore.RetrievePlanWithOffsets) (*segcorepb.RetrieveResults, error) {
+	return s.retrieveByOffsetsWithSegment(ctx, plan, s.csegment)
+}
+
+func (s *LocalSegment) retrieveByOffsetsWithSegment(ctx context.Context, plan *segcore.RetrievePlanWithOffsets, native segcore.CSegment) (*segcorepb.RetrieveResults, error) {
 	log := mlog.WithLazy(mlog.FieldCollectionID(s.Collection()),
 		mlog.FieldPartitionID(s.Partition()),
 		mlog.FieldSegmentID(s.ID()),
@@ -958,7 +1000,7 @@ func (s *LocalSegment) RetrieveByOffsets(ctx context.Context, plan *segcore.Retr
 		mlog.Int("resultNum", len(plan.Offsets)),
 	)
 
-	result, err := s.retrieveByOffsets(ctx, plan, log)
+	result, err := s.retrieveByOffsetsNative(ctx, plan, log, native)
 	if err != nil {
 		return nil, err
 	}
@@ -1221,7 +1263,9 @@ func (s *LocalSegment) syncFieldJSONStatsFromLoadInfo(ctx context.Context, loadI
 		return
 	}
 
-	statsResult := packed.NewStatsResolverFromLoadInfo(loadInfo).TextAndJSONIndexStatsWithBasePaths()
+	statsResult := packed.NewStatsResolverFromLoadInfo(loadInfo).
+		WithLoadManifest(ctx).
+		WithManifestReadOrigin(packed.ManifestReadPostSync).TextAndJSONIndexStatsWithBasePaths()
 	jsonKeyStats := statsResult.JSONKeyStats
 	if statsResult.Err() != nil {
 		mlog.Warn(ctx, "failed to resolve json key stats from manifest",
@@ -1259,14 +1303,34 @@ func (s *LocalSegment) syncFieldJSONStatsFromLoadInfo(ctx context.Context, loadI
 }
 
 func (s *LocalSegment) Load(ctx context.Context) error {
-	if err := s.csegment.Load(ctx); err != nil {
+	physicalLoadTiming := PhysicalLoadTimingFromContext(ctx)
+	startedAt := time.Now()
+	err := s.csegment.Load(ctx)
+	if physicalLoadTiming != nil {
+		physicalLoadTiming.CSegmentLoad = time.Since(startedAt)
+	}
+	if err != nil {
 		return err
 	}
+	startedAt = time.Now()
 	s.syncFieldJSONStatsFromLoadInfo(ctx, s.LoadInfo())
+	if physicalLoadTiming != nil {
+		physicalLoadTiming.SyncJSONStats = time.Since(startedAt)
+	}
 	return nil
 }
 
 func (s *LocalSegment) Reopen(ctx context.Context, newLoadInfo *querypb.SegmentLoadInfo) error {
+	return s.reopen(ctx, newLoadInfo, nil)
+}
+
+// reopen runs the optional delete replay before publishing newLoadInfo. If the
+// replay fails, the old load info stays reported so the QueryCoord checker can
+// schedule another reopen, independently of the RPC error retry classification.
+// Segcore has already switched views; rows pending deletion can remain visible
+// until a later replay succeeds (permanent source errors require repair).
+func (s *LocalSegment) reopen(ctx context.Context, newLoadInfo *querypb.SegmentLoadInfo, replayDeletes func() error) error {
+	newLoadInfo = withoutJSONFlatIndexes(newLoadInfo, s.collection.Schema())
 	if !s.ptrLock.PinIfNotReleased() {
 		return merr.WrapErrSegmentNotLoaded(s.ID(), "segment released during reopen")
 	}
@@ -1287,6 +1351,11 @@ func (s *LocalSegment) Reopen(ctx context.Context, newLoadInfo *querypb.SegmentL
 	})
 	if err != nil {
 		return err
+	}
+	if replayDeletes != nil {
+		if err := replayDeletes(); err != nil {
+			return merr.Wrap(err, "replay deltalogs after reopen")
+		}
 	}
 	s.syncFieldIndexes(newLoadInfo.GetIndexInfos())
 	if s.relatedDataSize != nil {
@@ -1350,11 +1419,6 @@ func (s *LocalSegment) Release(ctx context.Context, opts ...releaseOption) {
 		return
 	}
 
-	if paramtable.Get().QueryNodeCfg.ExprResCacheEnabled.GetAsBool() {
-		// erase expr-cache for this segment before deleting C segment
-		C.ExprResCacheEraseSegment(C.int64_t(s.ID()))
-	}
-
 	GetDynamicPool().Submit(func() (any, error) {
 		C.DeleteSegment(ptr)
 		return nil, nil
@@ -1365,7 +1429,7 @@ func (s *LocalSegment) Release(ctx context.Context, opts ...releaseOption) {
 	// s.manager.SubLogicalResource(usage)
 
 	// Refund PK candidate resource
-	s.pkCandidate.Refund()
+	s.Refund()
 
 	binlogSize := s.binlogSize.Load()
 	if binlogSize > 0 {
@@ -1426,375 +1490,6 @@ func (s *LocalSegment) GetFieldJSONIndexStats() map[int64]*querypb.JsonStatsInfo
 	return stats
 }
 
-// MaterializedFieldIDs returns the field ids with materialized columns in the
-// growing segment's insert record. The flush layout must be trimmed to this
-// set; a non-materialized column is legally absent (a dropped field or a
-// function output backfilled by bump-schema compaction).
-func (s *LocalSegment) MaterializedFieldIDs(ctx context.Context) ([]int64, error) {
-	if s.Type() != SegmentTypeGrowing {
-		return nil, merr.WrapErrServiceInternalMsg("unexpected segmentType for MaterializedFieldIDs, segmentType = %s", s.segmentType.String())
-	}
-	if !s.ptrLock.PinIf(state.IsNotReleased) {
-		return nil, merr.WrapErrSegmentNotLoaded(s.ID(), "segment released")
-	}
-	defer s.ptrLock.Unpin()
+var createPoolWait = stage.New("queryNode", "segment_create", "pool_wait")
 
-	var cIDs *C.int64_t
-	var cCount C.int64_t
-	var status C.CStatus
-	GetDynamicPool().Submit(func() (any, error) {
-		status = C.GetGrowingSegmentMaterializedFieldIDs(s.ptr, &cIDs, &cCount)
-		return nil, nil
-	}).Await()
-	if err := HandleCStatus(ctx, &status, "GetGrowingSegmentMaterializedFieldIDs"); err != nil {
-		return nil, err
-	}
-	if cIDs == nil || cCount == 0 {
-		return nil, nil
-	}
-	defer C.free(unsafe.Pointer(cIDs))
-	ids := make([]int64, 0, int(cCount))
-	for _, id := range unsafe.Slice(cIDs, int(cCount)) {
-		ids = append(ids, int64(id))
-	}
-	return ids, nil
-}
-
-func (s *LocalSegment) PrimaryKeys(ctx context.Context, startOffset, endOffset int64) ([]storage.PrimaryKey, error) {
-	if s.Type() != SegmentTypeGrowing {
-		return nil, merr.WrapErrServiceInternalMsg("unexpected segmentType for PrimaryKeys, segmentType = %s", s.segmentType.String())
-	}
-	if startOffset < 0 || endOffset < startOffset {
-		return nil, merr.WrapErrServiceInternalMsg("invalid primary key offsets: start=%d end=%d", startOffset, endOffset)
-	}
-	if startOffset == endOffset {
-		return nil, nil
-	}
-	if !s.ptrLock.PinIf(state.IsNotReleased) {
-		return nil, merr.WrapErrSegmentNotLoaded(s.ID(), "segment released")
-	}
-	defer s.ptrLock.Unpin()
-
-	var cResult C.CPrimaryKeysResult
-	var status C.CStatus
-	GetDynamicPool().Submit(func() (any, error) {
-		status = C.GetGrowingSegmentPrimaryKeys(
-			s.ptr,
-			C.int64_t(startOffset),
-			C.int64_t(endOffset),
-			&cResult,
-		)
-		return nil, nil
-	}).Await()
-	defer C.FreePrimaryKeysResult(&cResult)
-	if err := HandleCStatus(ctx, &status, "GetGrowingSegmentPrimaryKeys"); err != nil {
-		return nil, err
-	}
-	if int64(cResult.num_primary_keys) != endOffset-startOffset {
-		return nil, merr.WrapErrDataIntegrityMsg(
-			"growing source primary key count mismatch, expected=%d actual=%d",
-			endOffset-startOffset, cResult.num_primary_keys)
-	}
-
-	pks := make([]storage.PrimaryKey, 0, int(cResult.num_primary_keys))
-	switch schemapb.DataType(cResult.pk_data_type) {
-	case schemapb.DataType_Int64:
-		if cResult.int64_primary_keys == nil {
-			return nil, merr.WrapErrDataIntegrityMsg("growing source int64 primary key data is nil")
-		}
-		values := unsafe.Slice(cResult.int64_primary_keys, int(cResult.num_primary_keys))
-		for _, value := range values {
-			pks = append(pks, storage.NewInt64PrimaryKey(int64(value)))
-		}
-	case schemapb.DataType_VarChar:
-		if cResult.varchar_primary_key_offsets == nil {
-			return nil, merr.WrapErrDataIntegrityMsg("growing source varchar primary key offsets are nil")
-		}
-		offsets := unsafe.Slice(cResult.varchar_primary_key_offsets, int(cResult.num_primary_keys)+1)
-		var data []byte
-		if cResult.varchar_primary_keys_size > 0 {
-			if cResult.varchar_primary_keys == nil {
-				return nil, merr.WrapErrDataIntegrityMsg("growing source varchar primary key data is nil")
-			}
-			data = unsafe.Slice((*byte)(unsafe.Pointer(cResult.varchar_primary_keys)), int(cResult.varchar_primary_keys_size))
-		}
-		for i := 0; i < int(cResult.num_primary_keys); i++ {
-			start := int(offsets[i])
-			end := int(offsets[i+1])
-			if start < 0 || end < start || end > len(data) {
-				return nil, merr.WrapErrDataIntegrityMsg(
-					"growing source varchar primary key offset out of range, index=%d start=%d end=%d size=%d",
-					i, start, end, len(data))
-			}
-			pks = append(pks, storage.NewVarCharPrimaryKey(string(data[start:end])))
-		}
-	default:
-		return nil, merr.WrapErrServiceInternalMsg("unsupported growing source primary key data type %s",
-			schemapb.DataType(cResult.pk_data_type).String())
-	}
-	return pks, nil
-}
-
-// FlushData flushes data from the growing segment directly to storage via C++ milvus-storage.
-// This is a unified interface that combines data extraction from segcore and writing to storage.
-// The C++ side handles: extracting raw field data from ConcurrentVector, converting to Arrow,
-// and writing to storage via milvus-storage with TEXT column LOB handling.
-func (s *LocalSegment) FlushData(ctx context.Context, startOffset, endOffset int64, config *FlushConfig) (*FlushResult, error) {
-	// currently only growing segments support FlushData
-	if s.Type() != SegmentTypeGrowing {
-		return nil, merr.WrapErrServiceInternalMsg("FlushData is only supported for growing segments, got %s", s.Type().String())
-	}
-
-	// validate offsets
-	if startOffset < 0 || endOffset < startOffset {
-		return nil, merr.WrapErrServiceInternalMsg("invalid offsets: start=%d, end=%d", startOffset, endOffset)
-	}
-
-	// no data to flush
-	if startOffset == endOffset {
-		return nil, nil
-	}
-	if config == nil {
-		return nil, merr.WrapErrServiceInternalMsg("flush config is nil")
-	}
-	if config.Schema == nil {
-		return nil, merr.WrapErrServiceInternalMsg("flush schema is nil")
-	}
-
-	schemaBlob, err := proto.Marshal(config.Schema)
-	if err != nil {
-		return nil, merr.WrapErrServiceInternalMsg("marshal flush schema failed: %s", err.Error())
-	}
-	if len(schemaBlob) == 0 {
-		return nil, merr.WrapErrServiceInternalMsg("marshal flush schema returned empty blob")
-	}
-
-	// build C flush config
-	var cConfig C.CFlushConfig
-	cSegmentPath := C.CString(config.SegmentBasePath)
-	defer C.free(unsafe.Pointer(cSegmentPath))
-	cConfig.segment_path = cSegmentPath
-	cSchemaBlob := C.CBytes(schemaBlob)
-	defer C.free(cSchemaBlob)
-	cConfig.schema_blob = cSchemaBlob
-	cConfig.schema_length = C.int64_t(len(schemaBlob))
-
-	cConfig.read_version = C.int64_t(config.ReadVersion)
-	cConfig.retry_limit = C.uint32_t(3)
-	writerFormat := config.WriterFormat
-	if writerFormat != "" {
-		cWriterFormat := C.CString(writerFormat)
-		defer C.free(unsafe.Pointer(cWriterFormat))
-		cConfig.writer_format = cWriterFormat
-	}
-	schemaBasedPattern := config.SchemaBasedPattern
-	if schemaBasedPattern != "" {
-		cSchemaBasedPattern := C.CString(schemaBasedPattern)
-		defer C.free(unsafe.Pointer(cSchemaBasedPattern))
-		cConfig.schema_based_pattern = cSchemaBasedPattern
-	}
-	schemaBasedFormats := config.SchemaBasedFormats
-	if schemaBasedFormats != "" {
-		cSchemaBasedFormats := C.CString(schemaBasedFormats)
-		defer C.free(unsafe.Pointer(cSchemaBasedFormats))
-		cConfig.schema_based_formats = cSchemaBasedFormats
-	}
-	numAllowedFields := len(config.AllowedFieldIDs)
-	if numAllowedFields > 0 {
-		cAllowedFieldIDs := (*C.int64_t)(C.malloc(C.size_t(numAllowedFields) * C.size_t(unsafe.Sizeof(C.int64_t(0)))))
-		defer C.free(unsafe.Pointer(cAllowedFieldIDs))
-		allowedFieldIDSlice := unsafe.Slice(cAllowedFieldIDs, numAllowedFields)
-		for i, fieldID := range config.AllowedFieldIDs {
-			allowedFieldIDSlice[i] = C.int64_t(fieldID)
-		}
-		cConfig.allowed_field_ids = cAllowedFieldIDs
-		cConfig.num_allowed_fields = C.size_t(numAllowedFields)
-	}
-	numColumnGroups := len(config.ColumnGroups)
-	if numColumnGroups > 0 {
-		totalFieldCount := 0
-		for _, columnGroup := range config.ColumnGroups {
-			totalFieldCount += len(columnGroup.Fields)
-		}
-		cColumnGroupIDs := (*C.int64_t)(C.malloc(C.size_t(numColumnGroups) * C.size_t(unsafe.Sizeof(C.int64_t(0)))))
-		defer C.free(unsafe.Pointer(cColumnGroupIDs))
-		cColumnGroupFieldCounts := (*C.size_t)(C.malloc(C.size_t(numColumnGroups) * C.size_t(unsafe.Sizeof(C.size_t(0)))))
-		defer C.free(unsafe.Pointer(cColumnGroupFieldCounts))
-		var cColumnGroupFieldIDs *C.int64_t
-		if totalFieldCount > 0 {
-			cColumnGroupFieldIDs = (*C.int64_t)(C.malloc(C.size_t(totalFieldCount) * C.size_t(unsafe.Sizeof(C.int64_t(0)))))
-			defer C.free(unsafe.Pointer(cColumnGroupFieldIDs))
-		}
-		groupIDSlice := unsafe.Slice(cColumnGroupIDs, numColumnGroups)
-		fieldCountSlice := unsafe.Slice(cColumnGroupFieldCounts, numColumnGroups)
-		var fieldIDSlice []C.int64_t
-		if totalFieldCount > 0 {
-			fieldIDSlice = unsafe.Slice(cColumnGroupFieldIDs, totalFieldCount)
-		}
-		fieldOffset := 0
-		for i, columnGroup := range config.ColumnGroups {
-			groupIDSlice[i] = C.int64_t(columnGroup.GroupID)
-			fieldCountSlice[i] = C.size_t(len(columnGroup.Fields))
-			for _, fieldID := range columnGroup.Fields {
-				fieldIDSlice[fieldOffset] = C.int64_t(fieldID)
-				fieldOffset++
-			}
-		}
-		cConfig.column_group_ids = cColumnGroupIDs
-		cConfig.column_group_field_ids = cColumnGroupFieldIDs
-		cConfig.column_group_field_counts = cColumnGroupFieldCounts
-		cConfig.num_column_groups = C.size_t(numColumnGroups)
-	}
-
-	// populate TEXT column configs
-	// All arrays must be C-allocated to avoid "Go pointer to unpinned Go pointer" panic
-	numTextCols := len(config.TextFieldIDs)
-	if numTextCols > 0 {
-		// allocate C arrays via C.malloc (not Go slices) to satisfy CGO pointer rules
-		cFieldIDs := (*C.int64_t)(C.malloc(C.size_t(numTextCols) * C.size_t(unsafe.Sizeof(C.int64_t(0)))))
-		defer C.free(unsafe.Pointer(cFieldIDs))
-
-		cLobPathPtrs := (**C.char)(C.malloc(C.size_t(numTextCols) * C.size_t(unsafe.Sizeof((*C.char)(nil)))))
-		defer C.free(unsafe.Pointer(cLobPathPtrs))
-
-		fieldIDSlice := unsafe.Slice(cFieldIDs, numTextCols)
-		lobPathSlice := unsafe.Slice(cLobPathPtrs, numTextCols)
-		for i := 0; i < numTextCols; i++ {
-			fieldIDSlice[i] = C.int64_t(config.TextFieldIDs[i])
-			lobPathSlice[i] = C.CString(config.TextLobPaths[i])
-			defer C.free(unsafe.Pointer(lobPathSlice[i]))
-		}
-
-		cConfig.text_field_ids = cFieldIDs
-		cConfig.text_lob_paths = cLobPathPtrs
-		cConfig.text_inline_threshold = C.int64_t(config.TextInlineThreshold)
-		cConfig.text_max_lob_file_bytes = C.int64_t(config.TextMaxLobFileBytes)
-		cConfig.text_flush_threshold_bytes = C.int64_t(config.TextFlushThresholdBytes)
-		cConfig.num_text_columns = C.size_t(numTextCols)
-	} else {
-		cConfig.text_field_ids = nil
-		cConfig.text_lob_paths = nil
-		cConfig.num_text_columns = 0
-	}
-	numBM25Fields := len(config.BM25FieldIDs)
-	if numBM25Fields > 0 {
-		if len(config.BM25StatsLogIDs) != numBM25Fields {
-			return nil, merr.WrapErrServiceInternalMsg("BM25 stats log IDs count mismatch, fields=%d logIDs=%d", numBM25Fields, len(config.BM25StatsLogIDs))
-		}
-		cBM25FieldIDs := (*C.int64_t)(C.malloc(C.size_t(numBM25Fields) * C.size_t(unsafe.Sizeof(C.int64_t(0)))))
-		defer C.free(unsafe.Pointer(cBM25FieldIDs))
-		cBM25StatsLogIDs := (*C.int64_t)(C.malloc(C.size_t(numBM25Fields) * C.size_t(unsafe.Sizeof(C.int64_t(0)))))
-		defer C.free(unsafe.Pointer(cBM25StatsLogIDs))
-		bm25FieldIDSlice := unsafe.Slice(cBM25FieldIDs, numBM25Fields)
-		bm25StatsLogIDSlice := unsafe.Slice(cBM25StatsLogIDs, numBM25Fields)
-		for i, fieldID := range config.BM25FieldIDs {
-			bm25FieldIDSlice[i] = C.int64_t(fieldID)
-			bm25StatsLogIDSlice[i] = C.int64_t(config.BM25StatsLogIDs[i])
-		}
-		cConfig.bm25_field_ids = cBM25FieldIDs
-		cConfig.bm25_stats_log_ids = cBM25StatsLogIDs
-		cConfig.num_bm25_fields = C.size_t(numBM25Fields)
-	} else {
-		cConfig.bm25_field_ids = nil
-		cConfig.bm25_stats_log_ids = nil
-		cConfig.num_bm25_fields = 0
-	}
-	cConfig.write_merged_bm25_stats = C.bool(config.WriteMergedBM25Stats)
-	if len(config.PKStatsBlob) > 0 {
-		cPKStatsBlob := C.CBytes(config.PKStatsBlob)
-		defer C.free(cPKStatsBlob)
-		cConfig.pk_stats_field_id = C.int64_t(config.PKStatsFieldID)
-		cConfig.pk_stats_log_id = C.int64_t(config.PKStatsLogID)
-		cConfig.pk_stats_blob = (*C.uint8_t)(cPKStatsBlob)
-		cConfig.pk_stats_blob_size = C.size_t(len(config.PKStatsBlob))
-	}
-	if len(config.MergedPKStatsBlob) > 0 {
-		cMergedPKStatsBlob := C.CBytes(config.MergedPKStatsBlob)
-		defer C.free(cMergedPKStatsBlob)
-		cConfig.merged_pk_stats_blob = (*C.uint8_t)(cMergedPKStatsBlob)
-		cConfig.merged_pk_stats_blob_size = C.size_t(len(config.MergedPKStatsBlob))
-	}
-
-	// call C FFI
-	var cResult C.CFlushResult
-	status := C.FlushGrowingSegmentData(
-		s.ptr,
-		C.int64_t(startOffset),
-		C.int64_t(endOffset),
-		&cConfig,
-		&cResult,
-	)
-	defer C.FreeFlushResult(&cResult)
-
-	if err := HandleCStatus(ctx, &status, "FlushGrowingSegmentData"); err != nil {
-		return nil, err
-	}
-
-	// no data flushed
-	if cResult.manifest_path == nil {
-		return nil, nil
-	}
-
-	// C++ SegmentWriter returns a raw file path like:
-	//   "files/insert_log/{coll}/{part}/{seg}/_metadata/manifest-{ver}.avro"
-	// But GetLoonManifest() expects a JSON-encoded manifest path like:
-	//   {"ver":{ver},"base_path":"files/insert_log/{coll}/{part}/{seg}"}
-	// Convert using the committed_version and base path extraction.
-	rawPath := C.GoString(cResult.manifest_path)
-	committedVersion := int64(cResult.committed_version)
-
-	// Extract base path: strip "/_metadata/manifest-{ver}.avro" suffix
-	basePath := rawPath
-	if idx := strings.Index(rawPath, "/_metadata/"); idx >= 0 {
-		basePath = rawPath[:idx]
-	}
-	manifestPath := packed.MarshalManifestPath(basePath, committedVersion)
-	fieldNullCounts := make(map[int64]int64, int(cResult.num_field_stats))
-	if cResult.num_field_stats > 0 {
-		fieldIDs := unsafe.Slice(cResult.field_ids, int(cResult.num_field_stats))
-		nullCounts := unsafe.Slice(cResult.field_null_counts, int(cResult.num_field_stats))
-		for i := 0; i < int(cResult.num_field_stats); i++ {
-			fieldID := int64(fieldIDs[i])
-			fieldNullCounts[fieldID] = int64(nullCounts[i])
-		}
-	}
-	flushedFieldIDs := make([]int64, 0, int(cResult.num_flushed_fields))
-	if cResult.num_flushed_fields > 0 {
-		ids := unsafe.Slice(cResult.flushed_field_ids, int(cResult.num_flushed_fields))
-		for i := 0; i < int(cResult.num_flushed_fields); i++ {
-			flushedFieldIDs = append(flushedFieldIDs, int64(ids[i]))
-		}
-	}
-	columnGroupMemorySizes := make(map[int64]int64, int(cResult.num_column_groups))
-	if cResult.num_column_groups > 0 {
-		columnGroupIDs := unsafe.Slice(cResult.column_group_ids, int(cResult.num_column_groups))
-		memorySizes := unsafe.Slice(cResult.column_group_memory_sizes, int(cResult.num_column_groups))
-		for i := 0; i < int(cResult.num_column_groups); i++ {
-			columnGroupMemorySizes[int64(columnGroupIDs[i])] = int64(memorySizes[i])
-		}
-	}
-	bm25Stats := make(map[int64]*storage.BM25Stats, int(cResult.num_bm25_stats))
-	if cResult.num_bm25_stats > 0 {
-		fieldIDs := unsafe.Slice(cResult.bm25_field_ids, int(cResult.num_bm25_stats))
-		statsBytes := unsafe.Slice(cResult.bm25_stats, int(cResult.num_bm25_stats))
-		statsSizes := unsafe.Slice(cResult.bm25_stats_sizes, int(cResult.num_bm25_stats))
-		for i := 0; i < int(cResult.num_bm25_stats); i++ {
-			bytes := C.GoBytes(unsafe.Pointer(statsBytes[i]), C.int(statsSizes[i]))
-			stats, err := storage.NewBM25StatsWithBytes(bytes)
-			if err != nil {
-				return nil, err
-			}
-			bm25Stats[int64(fieldIDs[i])] = stats
-		}
-	}
-	return &FlushResult{
-		ManifestPath:           manifestPath,
-		NumRows:                int64(cResult.num_rows),
-		TimestampFrom:          uint64(cResult.timestamp_from),
-		TimestampTo:            uint64(cResult.timestamp_to),
-		FlushedFieldIDs:        flushedFieldIDs,
-		ColumnGroupMemorySizes: columnGroupMemorySizes,
-		FieldNullCounts:        fieldNullCounts,
-		BM25Stats:              bm25Stats,
-	}, nil
-}
+var createInitialize = stage.New("queryNode", "segment_create", "initialize")

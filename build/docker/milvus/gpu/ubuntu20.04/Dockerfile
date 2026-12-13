@@ -27,8 +27,9 @@ RUN apt-get update && \
 
 RUN uv --no-cache python install 3.12.13 && \
     ln -s /usr/local/bin/python3.12 /usr/local/bin/python3 && \
+    rm -rf /opt/uv/python/*/lib/python3.12/site-packages/pip* && \
     uv --no-cache pip install --python python3.12 --system --break-system-packages \
-        --upgrade setuptools msgpack urllib3
+        "setuptools>=78.1.1" "msgpack>=1.2.1" "urllib3>=2.8.0"
 
 RUN groupadd -r milvus && useradd -r -g milvus milvus && \
     install -d -o milvus -g milvus /milvus /milvus/bin /var/lib/milvus
@@ -47,6 +48,8 @@ ENV PATH=/milvus/bin:$PATH
 ENV LD_LIBRARY_PATH=/milvus/lib:$LD_LIBRARY_PATH:/usr/lib
 ENV LD_PRELOAD=/milvus/lib/libjemalloc.so
 ENV MALLOC_CONF=background_thread:true
+# Milvus provides task-level parallelism; keep BLAS calls single-threaded by default.
+ENV OPENBLAS_NUM_THREADS=1
 
 # Run as milvus by default; downstream images may select another user at build time.
 USER ${MILVUS_RUNTIME_USER}

@@ -18,15 +18,28 @@
 
 #include <cstdint>
 #include <cstring>
-#include <limits>
+#include <initializer_list>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 #include "index/contracts/query/IScalarPredicateReader.h"
+#include "index/scalar/sort/SortedIndexArtifact.h"
 #include "index/scalar/sort/SortedIndexFormat.h"
 #include "index/test_utils/ArtifactTestUtils.h"
 #include "index/test_utils/ScalarTestData.h"
+#include <string>
+#include "index/scalar/sort/SortedIndexReader.h"
+#include <filesystem>
+#include <type_traits>
+#include <unistd.h>
+#include <variant>
+#include <limits>
+#include <sys/mman.h>
+#include "index/scalar/sort/SortedIndexLoader.h"
+#include "index/test_utils/LoaderTestAccess.h"
+#include "folly/coro/BlockingWait.h"
+#include "storage/artifact/LocalDirectory.h"
 
 namespace milvus::index::test {
 namespace {
@@ -54,6 +67,112 @@ ExpectLegacyRoundTrip(std::string_view backend_name,
     const auto hits = predicate->In(1, &key);
     ASSERT_EQ(hits.size(), 4);
     EXPECT_EQ(hits.count(), 2);
+}
+
+template <typename T>
+void
+CheckCachedSorted(std::string_view backend_name,
+                  ScalarTestData<T> data,
+                  T key) {
+    const auto& backend = ScalarReaderBackends().Get<T>(backend_name);
+    auto artifact = BuildSorted(backend, std::move(data));
+    for (const bool mmap : {false, true}) {
+        for (const bool packed : {false, true}) {
+            for (const bool async : {false, true}) {
+                SCOPED_TRACE(::testing::Message() << packed << async << mmap);
+                auto staging = storage::LocalDirectory::CreateOwned(
+                    std::filesystem::temp_directory_path().string(),
+                    "sorted-cache-XXXXXX",
+                    "Sorted cache test");
+                const auto persisted =
+                    packed ? SerializeV3(*artifact) : SerializeV1V2(*artifact);
+                auto source = [&]() -> OpenedIndexSource {
+                    if (!packed) {
+                        return LegacyIndexSource{
+                            std::make_shared<TestArtifactSource>(
+                                persisted, storage::Generation::V1V2),
+                            async};
+                    }
+                    auto input = std::make_shared<storage::RemoteInputStream>(
+                        std::make_shared<arrow::io::BufferReader>(
+                            MakePackedArtifactBuffer(persisted)));
+                    if (async) {
+                        return PackedIndexSource{std::shared_ptr<
+                            storage::AsyncIndexEntryReader>(
+                            folly::coro::blockingWait(
+                                folly::coro::co_withExecutor(
+                                    storage::ResolveLoadExecutor(
+                                        {}, proto::common::LoadPriority::HIGH),
+                                    storage::AsyncIndexEntryReader::Open(
+                                        input,
+                                        0,
+                                        proto::common::LoadPriority::HIGH))))};
+                    }
+                    return PackedIndexSource{
+                        std::shared_ptr<storage::IndexEntryReader>(
+                            storage::IndexEntryReader::Open(input,
+                                                            input->Size()))};
+                }();
+                storage::LoadOptions options;
+                options.params = backend.LoadParams({.row_count = 4});
+                options.enable_mmap = mmap;
+                options.mmap_dir_path = staging->Path();
+                IndexCacheConfig cache{
+                    staging->Path(),
+                    cachinglayer::Meta{
+                        mmap ? cachinglayer::StorageType::DISK
+                             : cachinglayer::StorageType::MEMORY,
+                        cachinglayer::CellIdMappingMode::IDENTICAL,
+                        cachinglayer::CellDataType::OTHER,
+                        CacheWarmupPolicy::CacheWarmupPolicy_Disable,
+                        true},
+                    {1024 * 1024, 1024 * 1024},
+                    {},
+                    4096};
+                auto index = LoaderRegistry::Instance()
+                                 .Lookup(backend.Family())
+                                 .Load({std::move(source), options, cache});
+                EXPECT_EQ(index->Metadata().count, 4);
+                folly::CancellationSource cancellation;
+                cancellation.requestCancellation();
+                OpContext cancelled(cancellation.getToken());
+                auto reader = index->CreateReader(&cancelled);
+                EXPECT_EQ(reader->Count(), 4);
+                EXPECT_TRUE(std::filesystem::is_empty(staging->Path()));
+                const auto* nulls =
+                    dynamic_cast<const INullReader*>(reader.get());
+                ASSERT_NE(nulls, nullptr);
+                ExpectSegcoreError(ErrorCode::FollyCancel,
+                                   [&] { (void)nulls->IsNull(); });
+                index->CancelWarmup();
+                OpContext retry;
+                reader = index->CreateReader(&retry);
+                index.reset();
+                nulls = dynamic_cast<const INullReader*>(reader.get());
+                ASSERT_NE(nulls, nullptr);
+                const auto result = nulls->IsNull();
+                EXPECT_EQ(result.count(), 1);
+                EXPECT_TRUE(result[3]);
+                const auto* predicate =
+                    dynamic_cast<const IScalarPredicateReader<T>*>(
+                        reader.get());
+                ASSERT_NE(predicate, nullptr);
+                EXPECT_EQ(predicate->In(1, &key).count(), 2);
+                EXPECT_EQ(predicate->NotIn(1, &key).count(), 1);
+                EXPECT_EQ(predicate->Range(key, CompareOp::Equal).count(), 2);
+            }
+        }
+    }
+}
+
+TEST(SortedIndexArtifactTest, CachedStorageLoadsWithRequestContext) {
+    ScalarTestData<int64_t> numbers({1, 2, 2, 3});
+    numbers.validity.reset(3);
+    CheckCachedSorted<int64_t>("SortedInt64", std::move(numbers), 2);
+    ScalarTestData<std::string_view> strings({"a", "b", "b", "c"});
+    strings.validity.reset(3);
+    CheckCachedSorted<std::string_view>(
+        "SortedVarchar", std::move(strings), "b");
 }
 
 TEST(SortedIndexArtifactTest, LegacyNumericRoundTripRebuildsAuxiliaryState) {
@@ -123,6 +242,36 @@ TEST(SortedIndexArtifactTest, NestedMetadataDisagreementIsRejected) {
                        [&] { static_cast<void>(OpenV3(backend, persisted)); });
 }
 
+TEST(SortedIndexArtifactTest, MissingNestedMetadataDefaultsToRowDomain) {
+    {
+        const auto& backend =
+            ScalarReaderBackends().Get<int64_t>("SortedInt64NonNull");
+        ScalarTestData<int64_t> data({1, 2, 3});
+        data.validity_present = false;
+        auto artifact = BuildSorted(backend, std::move(data));
+        auto persisted = SerializeV3(*artifact);
+        persisted.metadata.erase(std::string(sort_format::kNested));
+
+        auto reader = OpenV3(backend, persisted);
+        ASSERT_NE(reader, nullptr);
+        EXPECT_EQ(reader->CoordDomain(), Domain::Row);
+    }
+    {
+        const auto& backend =
+            ScalarReaderBackends().Get<int64_t>("SortedInt64Nested");
+        ScalarTestData<int64_t> data({1, 2, 3});
+        data.domain = Domain::Element;
+        data.validity_present = false;
+        auto artifact = BuildSorted(backend, std::move(data));
+        auto persisted = SerializeV3(*artifact);
+        persisted.metadata.erase(std::string(sort_format::kNested));
+
+        ExpectSegcoreError(ErrorCode::DataFormatBroken, [&] {
+            static_cast<void>(OpenV3(backend, persisted));
+        });
+    }
+}
+
 TEST(SortedIndexArtifactTest, NumericCountDisagreementIsRejected) {
     const auto& backend =
         ScalarReaderBackends().Get<int64_t>("SortedInt64NonNull");
@@ -149,7 +298,7 @@ TEST(SortedIndexArtifactTest, IncompleteNumericAuxiliaryStateIsRejected) {
                        [&] { static_cast<void>(OpenV3(backend, persisted)); });
 }
 
-TEST(SortedIndexArtifactTest, InvalidNumericReverseOffsetIsRejected) {
+TEST(SortedIndexArtifactTest, NumericReverseOffsetSizeIsChecked) {
     const auto& backend =
         ScalarReaderBackends().Get<int64_t>("SortedInt64NonNull");
     ScalarTestData<int64_t> data({1, 2, 3});
@@ -158,9 +307,8 @@ TEST(SortedIndexArtifactTest, InvalidNumericReverseOffsetIsRejected) {
     auto persisted = SerializeV3(*artifact);
     auto& offsets =
         persisted.entries.at(std::string(sort_format::kIdxToOffsets));
-    ASSERT_GE(offsets.size(), sizeof(int32_t));
-    const auto invalid = std::numeric_limits<int32_t>::max();
-    std::memcpy(offsets.data(), &invalid, sizeof(invalid));
+    ASSERT_FALSE(offsets.empty());
+    offsets.pop_back();
 
     ExpectSegcoreError(ErrorCode::DataFormatBroken,
                        [&] { static_cast<void>(OpenV3(backend, persisted)); });
@@ -174,13 +322,13 @@ TEST(SortedIndexArtifactTest, UnsupportedStringVersionIsRejectedExactly) {
     auto artifact = BuildSorted(backend, std::move(data));
     auto persisted = SerializeV3(*artifact);
     persisted.metadata[std::string(sort_format::kVersion)] =
-        sort_format::kStringVersion + 1;
+        sort_format::kStringWrappedVersion + 1;
 
     ExpectSegcoreError(ErrorCode::Unsupported,
                        [&] { static_cast<void>(OpenV3(backend, persisted)); });
 }
 
-TEST(SortedIndexArtifactTest, InvalidStringReverseOffsetIsRejected) {
+TEST(SortedIndexArtifactTest, StringReverseOffsetSizeIsChecked) {
     const auto& backend =
         ScalarReaderBackends().Get<std::string_view>("SortedVarcharNonNull");
     ScalarTestData<std::string_view> data({"a", "b", "c"});
@@ -189,21 +337,21 @@ TEST(SortedIndexArtifactTest, InvalidStringReverseOffsetIsRejected) {
     auto persisted = SerializeV3(*artifact);
     auto& offsets =
         persisted.entries.at(std::string(sort_format::kIdxToOffsets));
-    ASSERT_GE(offsets.size(), sizeof(int32_t));
-    const auto invalid = std::numeric_limits<int32_t>::max();
-    std::memcpy(offsets.data(), &invalid, sizeof(invalid));
+    ASSERT_FALSE(offsets.empty());
+    offsets.pop_back();
 
     ExpectSegcoreError(ErrorCode::DataFormatBroken,
                        [&] { static_cast<void>(OpenV3(backend, persisted)); });
 }
 
-TEST(SortedIndexArtifactTest, StringPostingRowBeyondCountIsRejected) {
+TEST(SortedIndexArtifactTest, StringOffsetRebuildRejectsPostingRowBeyondCount) {
     const auto& backend =
         ScalarReaderBackends().Get<std::string_view>("SortedVarcharNonNull");
     ScalarTestData<std::string_view> data({"a", "b", "c"});
     data.validity_present = false;
     auto artifact = BuildSorted(backend, std::move(data));
     auto persisted = SerializeV3(*artifact);
+    persisted.entries.erase(std::string(sort_format::kIdxToOffsets));
     auto& payload = persisted.entries.at(std::string(sort_format::kIndexData));
     auto read_u32 = [&](size_t offset) {
         EXPECT_LE(offset + sizeof(uint32_t), payload.size());
@@ -251,6 +399,334 @@ TEST(SortedIndexArtifactTest, TruncatedStringPayloadIsRejected) {
 
     ExpectSegcoreError(ErrorCode::DataFormatBroken,
                        [&] { static_cast<void>(OpenV3(backend, persisted)); });
+}
+
+TEST(SortedIndexArtifactTest, HeapMemoryCountsInlinePostingStorageOnce) {
+    std::vector<std::string> values{"a", "b"};
+    std::vector<SortedStringPostingList> postings{{0, 1, 2, 3}, {4}};
+    const auto expected = values.capacity() * sizeof(std::string) +
+                          postings.capacity() * sizeof(SortedStringPostingList);
+    auto layout =
+        SortedStringLayout::FromHeap(std::move(values), std::move(postings), 5);
+    EXPECT_EQ(layout->MemoryUsage(), expected);
+    EXPECT_EQ(layout->Posting(0).size, 4);
+    EXPECT_EQ(layout->Posting(0).At(3), 3);
+}
+
+TEST(SortedIndexArtifactTest, HeapMemoryIncludesSpilledPostingStorage) {
+    std::vector<std::string> values{"a"};
+    std::vector<SortedStringPostingList> postings{{0, 1, 2, 3, 4, 5, 6, 7}};
+    const auto expected =
+        values.capacity() * sizeof(std::string) +
+        postings.capacity() * sizeof(SortedStringPostingList) +
+        postings.front().capacity() * sizeof(uint32_t);
+    auto layout =
+        SortedStringLayout::FromHeap(std::move(values), std::move(postings), 8);
+    EXPECT_EQ(layout->MemoryUsage(), expected);
+    EXPECT_EQ(layout->Posting(0).At(7), 7);
+}
+
+template <typename T>
+void
+ExpectUntouchedMmapFiles(const char* backend_name) {
+    const auto& backend = ScalarReaderBackends().Get<T>(backend_name);
+    ScalarTestData<T> data = [] {
+        if constexpr (std::is_same_v<T, std::string_view>) {
+            return ScalarTestData<T>({"c", "a", "b"});
+        } else {
+            return ScalarTestData<T>({3, 1, 2});
+        }
+    }();
+    const auto artifact = SerializeV3(*BuildSorted(backend, std::move(data)));
+    auto input = std::make_shared<storage::RemoteInputStream>(
+        std::make_shared<arrow::io::BufferReader>(
+            MakePackedArtifactBuffer(artifact)));
+    auto source = storage::IndexEntryReader::Open(input, input->Size());
+    auto staging = storage::LocalDirectory::CreateOwned(
+        std::filesystem::temp_directory_path().string(),
+        "sorted-aux-unread-XXXXXX",
+        "sorted lazy auxiliary test");
+    storage::LoadOptions options;
+    options.enable_mmap = true;
+    options.mmap_dir_path = staging->Path();
+    options.params = backend.LoadParams({.row_count = 3});
+    auto plan = LoaderTestAccess::Plan<SortedIndexLoader>(
+        source->Directory(), source->IndexMeta(), options);
+    const auto files = storage::CollectIndexFileTargets(plan.entries);
+    for (const auto& file : files) {
+        file->Prepare(storage::io::Priority::HIGH);
+    }
+    for (const auto& entry : plan.entries) {
+        const auto& bytes = artifact.entries.at(entry.name);
+        if (const auto* memory =
+                std::get_if<storage::MemoryEntryTarget>(&entry.target)) {
+            std::memcpy(memory->data, bytes.data(), bytes.size());
+        } else {
+            const auto& file = std::get<storage::FileEntryTarget>(entry.target);
+            file.staging->WriteAt(file.offset, bytes.data(), bytes.size());
+        }
+    }
+    for (const auto& file : files) {
+        file->Finish();
+    }
+    const auto& offsets = std::get<storage::FileEntryTarget>(
+        plan.At(sort_format::kIdxToOffsets).target);
+    ASSERT_EQ(::truncate(offsets.staging->path.c_str(), 0), 0);
+    if constexpr (!std::is_same_v<T, std::string_view>) {
+        const auto& data = std::get<storage::FileEntryTarget>(
+            plan.At(sort_format::kIndexData).target);
+        ASSERT_EQ(::truncate(data.staging->path.c_str(), 0), 0);
+    }
+    // Linux permits these file mappings, but any payload dereference raises
+    // SIGBUS. The child must finish and destroy the reader without touching
+    // numeric data/offsets or string offsets; string header pages remain valid.
+    auto index = std::make_shared<SortedIndex<T>>(folly::coro::blockingWait(
+        LoaderTestAccess::StorageFinisher<SortedIndexLoader, T>()(
+            plan, options, false)));
+    auto reader = index->CreateReader(nullptr);
+    ASSERT_NE(reader, nullptr);
+    EXPECT_EQ(reader->Count(), 3);
+}
+
+TEST(SortedIndexArtifactDeathTest,
+     MmapNumericFinalizationDoesNotTouchPayloads) {
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    EXPECT_EXIT(
+        {
+            ExpectUntouchedMmapFiles<int64_t>("SortedInt64Mmap");
+            ::_exit(::testing::Test::HasFailure() ? 1 : 0);
+        },
+        ::testing::ExitedWithCode(0),
+        "");
+}
+
+TEST(SortedIndexArtifactDeathTest, MmapStringFinalizationDoesNotTouchOffsets) {
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    EXPECT_EXIT(
+        {
+            ExpectUntouchedMmapFiles<std::string_view>("SortedVarcharMmap");
+            ::_exit(::testing::Test::HasFailure() ? 1 : 0);
+        },
+        ::testing::ExitedWithCode(0),
+        "");
+}
+
+TEST(SortedIndexArtifactTest, StringValueBoundsAreCheckedWhenConsumed) {
+    const auto& backend =
+        ScalarReaderBackends().Get<std::string_view>("SortedVarcharNonNull");
+    ScalarTestData<std::string_view> data({"a", "b", "c"});
+    data.validity_present = false;
+    auto persisted = SerializeV3(*BuildSorted(backend, std::move(data)));
+    auto& payload = persisted.entries.at(std::string(sort_format::kIndexData));
+    const uint32_t invalid = std::numeric_limits<uint32_t>::max();
+    // Damage an interior section entry, leaving the terminal boundaries valid.
+    std::memcpy(payload.data() + sizeof(uint32_t), &invalid, sizeof(invalid));
+    auto reader = OpenV3(backend, persisted, {.row_count = 3});
+    const auto* predicate =
+        dynamic_cast<const IScalarPredicateReader<std::string_view>*>(
+            reader.get());
+    ASSERT_NE(predicate, nullptr);
+    const std::string_view key = "a";
+    ExpectSegcoreError(ErrorCode::DataFormatBroken,
+                       [&] { static_cast<void>(predicate->In(1, &key)); });
+}
+
+std::vector<uint8_t>
+PackedBytes(std::initializer_list<uint32_t> words) {
+    std::vector<uint8_t> bytes;
+    for (const auto word : words) {
+        const auto* raw = reinterpret_cast<const uint8_t*>(&word);
+        bytes.insert(bytes.end(), raw, raw + sizeof(word));
+    }
+    return bytes;
+}
+
+TEST(SortedIndexArtifactTest, UnwrappedStringPayloadKeepsVersionOneBytes) {
+    const auto& backend =
+        ScalarReaderBackends().Get<std::string_view>("SortedVarcharNonNull");
+    ScalarTestData<std::string_view> data({"a", "bb", "a"});
+    data.validity_present = false;
+    auto artifact = BuildSorted(backend, std::move(data));
+
+    // [count][string offsets][(len, bytes)...][posting offsets]
+    // [(count, rows)...][magic]
+    auto expected = PackedBytes({2, 0, 5});
+    expected.insert(expected.end(), {1, 0, 0, 0, 'a', 2, 0, 0, 0, 'b', 'b'});
+    const auto postings = PackedBytes({0, 12, 2, 0, 2, 1, 1});
+    expected.insert(expected.end(), postings.begin(), postings.end());
+    const auto magic = sort_format::kStringMagic;
+    const auto* magic_bytes = reinterpret_cast<const uint8_t*>(&magic);
+    expected.insert(expected.end(), magic_bytes, magic_bytes + sizeof(magic));
+
+    const auto v3 = SerializeV3(*artifact);
+    EXPECT_EQ(v3.entries.at(std::string(sort_format::kIndexData)), expected);
+    EXPECT_EQ(v3.metadata.at(std::string(sort_format::kVersion)),
+              sort_format::kStringVersion);
+
+    const auto legacy = SerializeV1V2(*artifact);
+    EXPECT_EQ(legacy.entries.at(std::string(sort_format::kIndexData)),
+              expected);
+    EXPECT_EQ(legacy.entries.at(std::string(sort_format::kVersion)),
+              PackedBytes({sort_format::kStringVersion}));
+}
+
+TEST(SortedIndexArtifactTest, StringLoadersAcceptVersionOneAndTwo) {
+    const auto& backend =
+        ScalarReaderBackends().Get<std::string_view>("SortedVarcharNonNull");
+    for (const auto version :
+         {sort_format::kStringVersion, sort_format::kStringWrappedVersion}) {
+        SCOPED_TRACE(version);
+        ScalarTestData<std::string_view> data({"a", "b", "a"});
+        data.validity_present = false;
+        auto artifact = BuildSorted(backend, std::move(data));
+        const std::string_view key = "a";
+
+        auto v3 = SerializeV3(*artifact);
+        v3.metadata[std::string(sort_format::kVersion)] = version;
+        auto reader = OpenV3(backend, v3, {.row_count = 3});
+        const auto* predicate =
+            dynamic_cast<const IScalarPredicateReader<std::string_view>*>(
+                reader.get());
+        ASSERT_NE(predicate, nullptr);
+        EXPECT_EQ(predicate->In(1, &key).count(), 2);
+
+        auto legacy = SerializeV1V2(*artifact);
+        legacy.entries[std::string(sort_format::kVersion)] =
+            PackedBytes({version});
+        reader = OpenV1V2(backend, legacy, {.row_count = 3});
+        predicate =
+            dynamic_cast<const IScalarPredicateReader<std::string_view>*>(
+                reader.get());
+        ASSERT_NE(predicate, nullptr);
+        EXPECT_EQ(predicate->In(1, &key).count(), 2);
+    }
+}
+
+TEST(SortedIndexArtifactTest, UnsupportedLegacyStringVersionIsRejected) {
+    const auto& backend =
+        ScalarReaderBackends().Get<std::string_view>("SortedVarcharNonNull");
+    ScalarTestData<std::string_view> data({"a", "b", "c"});
+    data.validity_present = false;
+    auto legacy = SerializeV1V2(*BuildSorted(backend, std::move(data)));
+    legacy.entries[std::string(sort_format::kVersion)] =
+        PackedBytes({sort_format::kStringWrappedVersion + 1});
+    ExpectSegcoreError(ErrorCode::Unsupported, [&] {
+        static_cast<void>(OpenV1V2(backend, legacy, {.row_count = 3}));
+    });
+}
+
+// A layout whose values and postings report large sizes without holding data.
+// The views point into a lazily mapped anonymous region that is never read.
+class SizedStringLayout final : public SortedStringLayout {
+ public:
+    SizedStringLayout(const uint8_t* region,
+                      std::vector<size_t> value_sizes,
+                      std::vector<size_t> posting_sizes)
+        : region_(region),
+          value_sizes_(std::move(value_sizes)),
+          posting_sizes_(std::move(posting_sizes)) {
+    }
+
+    size_t
+    UniqueCount() const override {
+        return value_sizes_.size();
+    }
+
+    std::string_view
+    Value(size_t index) const override {
+        return {reinterpret_cast<const char*>(region_), value_sizes_[index]};
+    }
+
+    SortedStringPostingView
+    Posting(size_t index) const override {
+        return {region_, posting_sizes_[index]};
+    }
+
+    int64_t
+    MemoryUsage() const override {
+        return 0;
+    }
+
+    int64_t
+    FileUsage() const override {
+        return 0;
+    }
+
+ private:
+    const uint8_t* region_;
+    std::vector<size_t> value_sizes_;
+    std::vector<size_t> posting_sizes_;
+};
+
+class SortedStringPlanTest : public ::testing::Test {
+ protected:
+    static constexpr size_t kRegionBytes = size_t{5} << 30;
+
+    void
+    SetUp() override {
+        region_ = ::mmap(nullptr,
+                         kRegionBytes,
+                         PROT_READ,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+                         -1,
+                         0);
+        ASSERT_NE(region_, MAP_FAILED);
+    }
+
+    void
+    TearDown() override {
+        if (region_ != MAP_FAILED) {
+            ::munmap(region_, kRegionBytes);
+        }
+    }
+
+    SortedStringPackedPlan
+    Plan(std::vector<size_t> value_sizes, std::vector<size_t> posting_sizes) {
+        const SizedStringLayout layout(static_cast<const uint8_t*>(region_),
+                                       std::move(value_sizes),
+                                       std::move(posting_sizes));
+        return PlanSortedStringPayload(layout);
+    }
+
+    void* region_{MAP_FAILED};
+};
+
+TEST_F(SortedStringPlanTest, VersionOneWhenNoOffsetWraps) {
+    constexpr size_t kMaxValue = std::numeric_limits<uint32_t>::max() - 4;
+    // The second value starts at 2^32 - 1, the largest unwrapped offset.
+    const auto plan = Plan({kMaxValue, 1}, {1, 1});
+    EXPECT_EQ(plan.version, sort_format::kStringVersion);
+    EXPECT_EQ(plan.bytes, 4 + 8 + (4 + kMaxValue) + (4 + 1) + 8 + 2 * 8 + 8);
+}
+
+TEST_F(SortedStringPlanTest, VersionTwoWhenStringOffsetWraps) {
+    constexpr size_t kMaxValue = std::numeric_limits<uint32_t>::max() - 4;
+    // The third value starts at 2^32 + 3.
+    const auto plan = Plan({kMaxValue, 0, 1}, {1, 1, 1});
+    EXPECT_EQ(plan.version, sort_format::kStringWrappedVersion);
+    EXPECT_EQ(plan.bytes,
+              4 + 12 + (4 + kMaxValue) + 4 + (4 + 1) + 12 + 3 * 8 + 8);
+}
+
+TEST_F(SortedStringPlanTest, VersionTwoWhenPostingOffsetWraps) {
+    constexpr size_t kMaxRows = (std::numeric_limits<uint32_t>::max() - 4) / 4;
+    const auto plan = Plan({1, 1}, {kMaxRows, 1});
+    // 4 + 4 * kMaxRows is 2^32 - 4, so the second posting starts below 2^32.
+    EXPECT_EQ(plan.version, sort_format::kStringVersion);
+    const auto wrapped = Plan({1, 1, 1}, {kMaxRows, 1, 1});
+    EXPECT_EQ(wrapped.version, sort_format::kStringWrappedVersion);
+}
+
+TEST_F(SortedStringPlanTest, OversizedValueIsUnsupported) {
+    constexpr size_t kTooLong = std::numeric_limits<uint32_t>::max() - 3;
+    ExpectSegcoreError(ErrorCode::Unsupported,
+                       [&] { static_cast<void>(Plan({kTooLong}, {1})); });
+}
+
+TEST_F(SortedStringPlanTest, OversizedPostingIsUnsupported) {
+    constexpr size_t kTooMany = (size_t{1} << 30) - 1;
+    ExpectSegcoreError(ErrorCode::Unsupported,
+                       [&] { static_cast<void>(Plan({1}, {kTooMany})); });
 }
 
 }  // namespace

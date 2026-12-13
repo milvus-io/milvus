@@ -47,6 +47,7 @@ import (
 // data. Direct proto3 strings are a trusted internal input; the encoder
 // deliberately does not rescan UTF-8 payloads.
 type InsertRequestViewEncoder struct {
+	columnsOnly           bool
 	template              *msgpb.InsertRequest
 	source                *msgpb.InsertRequest
 	rows                  []int
@@ -374,6 +375,10 @@ func (e *InsertRequestViewEncoder) checkCursorOwnership() error {
 }
 
 func (e *InsertRequestViewEncoder) appendRequest(w *insertViewWriter) error {
+	if e.columnsOnly {
+		return e.appendColumns(w, 4)
+	}
+
 	t := e.template
 	if t.GetBase() != nil {
 		if err := w.protoMessage(1, t.GetBase(), "insert base"); err != nil {
@@ -404,22 +409,8 @@ func (e *InsertRequestViewEncoder) appendRequest(w *insertViewWriter) error {
 		return err
 	}
 
-	for i, field := range e.source.GetFieldsData() {
-		if field == nil {
-			return insertViewInternal("source FieldsData[%d] is nil", i)
-		}
-		if field.GetStructArrays() != nil {
-			return insertViewInternal("source field %q (%d) still contains StructArrays; proxy must flatten struct fields before repacking", field.GetFieldName(), field.GetFieldId())
-		}
-		fieldSize, err := w.plannedInt()
-		if err != nil {
-			return err
-		}
-		if err := w.message(13, fieldSize, func() error {
-			return e.appendFieldData(w, i, field)
-		}); err != nil {
-			return err
-		}
+	if err := e.appendColumns(w, 13); err != nil {
+		return err
 	}
 
 	w.proto3Varint(14, uint64(len(e.rows)))
@@ -474,6 +465,7 @@ func (e *InsertRequestViewEncoder) appendFieldData(w *insertViewWriter, fieldInd
 		return err
 	}
 
+	hasNestedValue := false
 	switch value := field.Field.(type) {
 	case nil:
 		// Match AppendFieldData: metadata survives even if the source has no
@@ -491,6 +483,7 @@ func (e *InsertRequestViewEncoder) appendFieldData(w *insertViewWriter, fieldInd
 		}); err != nil {
 			return err
 		}
+		hasNestedValue = true
 	case *schemapb.FieldData_Vectors:
 		if value.Vectors == nil {
 			return insertViewInternal("vector field %q (%d) has a nil VectorField", field.GetFieldName(), field.GetFieldId())
@@ -504,6 +497,7 @@ func (e *InsertRequestViewEncoder) appendFieldData(w *insertViewWriter, fieldInd
 		}); err != nil {
 			return err
 		}
+		hasNestedValue = true
 	case *schemapb.FieldData_StructArrays:
 		return insertViewInternal("source field %q (%d) still contains StructArrays; proxy must flatten struct fields before repacking", field.GetFieldName(), field.GetFieldId())
 	default:
@@ -514,13 +508,22 @@ func (e *InsertRequestViewEncoder) appendFieldData(w *insertViewWriter, fieldInd
 	if field.GetIsDynamic() {
 		w.varintField(6, 1)
 	}
+	if hasNestedValue {
+		// Legacy FieldData.valid_data, kept alongside the nested copy so that
+		// components which only understand the legacy location still see
+		// row validity.
+		if err := e.appendFieldValidData(w, fieldIndex, 7); err != nil {
+			return err
+		}
+	}
 	return w.err
 }
 
-// appendFieldValidData writes the row-selected validity mask into the nested
-// ScalarField (field 17) / VectorField (field 9) message, the field-specific
-// location #52203 moved it to. It must run after every oneof value write so
-// the planned-slot consumption order matches appendPlan.
+// appendFieldValidData writes the row-selected validity mask to fieldNumber:
+// the nested ScalarField (17) / VectorField (9) message, or the legacy
+// FieldData (7). The nested copy must run after every oneof value write, and
+// the legacy copy after the nested message, so the planned-slot consumption
+// order matches appendPlan.
 func (e *InsertRequestViewEncoder) appendFieldValidData(w *insertViewWriter, fieldIndex int, fieldNumber protowire.Number) error {
 	if fieldIndex < 0 || fieldIndex >= len(e.fieldSizeStates) {
 		return insertViewInternal("validity payload field index %d is out of range", fieldIndex)
@@ -1404,4 +1407,26 @@ func (w *insertViewWriter) protoMessage(number protowire.Number, message proto.M
 		}
 		return w.err
 	})
+}
+
+func (e *InsertRequestViewEncoder) appendColumns(w *insertViewWriter, number protowire.Number) error {
+	for i, field := range e.source.GetFieldsData() {
+		if field == nil {
+			return insertViewInternal("source FieldsData[%d] is nil", i)
+		}
+		if field.GetStructArrays() != nil {
+			return insertViewInternal("source field %q (%d) still contains StructArrays; proxy must flatten struct fields before repacking", field.GetFieldName(), field.GetFieldId())
+		}
+		fieldSize, err := w.plannedInt()
+		if err != nil {
+			return err
+		}
+		if err := w.message(number, fieldSize, func() error {
+			return e.appendFieldData(w, i, field)
+		}); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }

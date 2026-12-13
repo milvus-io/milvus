@@ -101,17 +101,20 @@ class QueryConfig : public MemConfig {
         "expression.eval_batch_size";
 
     explicit QueryConfig(
-        const std::unordered_map<std::string, std::string>& values)
-        : MemConfig(values) {
+        const std::unordered_map<std::string, std::string>& values = {})
+        : MemConfig(values),
+          expr_eval_batch_size_(BaseConfig::Get<int64_t>(
+              kExprEvalBatchSize, EXEC_EVAL_EXPR_BATCH_SIZE.load())) {
     }
-
-    QueryConfig() = default;
 
     int64_t
     get_expr_batch_size() const {
-        return BaseConfig::Get<int64_t>(kExprEvalBatchSize,
-                                        EXEC_EVAL_EXPR_BATCH_SIZE.load());
+        return expr_eval_batch_size_;
     }
+
+ private:
+    // Operators and expression leaves must share one parent-row batch size.
+    const int64_t expr_eval_batch_size_;
 };
 
 class Context {
@@ -236,8 +239,12 @@ class QueryContext : public Context {
     }
 
     void
-    set_search_info(const milvus::SearchInfo& search_info) {
+    set_search_info(const milvus::SearchInfo& search_info,
+                    const tracer::TraceContext* trace_ctx = nullptr) {
         search_info_ = search_info;
+        if (trace_ctx != nullptr) {
+            search_info_.trace_ctx_ = *trace_ctx;
+        }
     }
 
     void
@@ -296,6 +303,21 @@ class QueryContext : public Context {
         return struct_element_offsets_;
     }
 
+    std::shared_ptr<const IStructElementOffsets>
+    get_struct_element_offsets(FieldId field_id) const {
+        return read_snapshot_
+                   ? read_snapshot_->GetStructElementOffsets(field_id)
+                   : segment_->GetStructElementOffsets(field_id);
+    }
+
+    SchemaPtr
+    get_schema_snapshot() const {
+        if (segment_->type() == SegmentType::Sealed) {
+            return get_read_schema();
+        }
+        return segment_->get_schema_snapshot();
+    }
+
     void
     set_active_element_count(int64_t count) {
         active_element_count_ = count;
@@ -347,6 +369,20 @@ class QueryContext : public Context {
     bool
     get_enable_sub_expr_cache_write() const {
         return enable_sub_expr_cache_write_;
+    }
+
+    // Logical read semantics belong to the plan's schema, independently of
+    // the schema used to encode/load the shared physical segment.
+    void
+    set_read_schema(SchemaPtr schema) {
+        read_schema_ = std::move(schema);
+    }
+
+    SchemaPtr
+    get_read_schema() const {
+        AssertInfo(read_schema_ || !segment_->RequiresExplicitReadSchema(),
+                   "sealed View query requires an explicit read schema");
+        return read_schema_ ? read_schema_ : segment_->get_schema_snapshot();
     }
 
     void
@@ -403,6 +439,7 @@ class QueryContext : public Context {
     // Expressions borrow the raw pointer at construction; the shared_ptr here
     // is the single owner for the whole ExecuteTask.
     std::shared_ptr<const segcore::SegmentReadSnapshot> read_snapshot_{nullptr};
+    SchemaPtr read_schema_;
 
     // MVCC fast path: set true when sealed + no-filter + no-delete + no-TTL
     bool all_rows_visible_{false};

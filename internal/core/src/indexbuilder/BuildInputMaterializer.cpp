@@ -14,6 +14,7 @@
 // limitations under the License.
 
 #include "indexbuilder/BuildInputMaterializer.h"
+#include "common/StructTextValues.h"
 
 #include <cstdint>
 #include <limits>
@@ -28,12 +29,12 @@
 #include "common/Array.h"
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
-#include "common/Json.h"
 #include "index/Families.h"
 #include "index/ParamUtils.h"
 #include "index/contracts/Registry.h"
 #include "index/contracts/build/ScalarBuildInput.h"
 #include "index/scalar/ScalarIndexUtils.h"
+#include "index/scalar/text/TextIndexBuilder.h"
 #include "indexbuilder/JsonBuildMaterializer.h"
 
 namespace milvus::indexbuilder {
@@ -340,52 +341,6 @@ class StringMaterializer final
     std::vector<std::unique_ptr<Batch>> batches_;
 };
 
-class JsonFlatMaterializer final
-    : public TypedMaterializerBase<std::string_view> {
- public:
-    struct Batch {
-        FieldDataPtr owner;
-        std::vector<std::string_view> views;
-        ValidityView validity;
-    };
-
-    using TypedMaterializerBase<std::string_view>::TypedMaterializerBase;
-
-    void
-    Add(const FieldDataPtr& input) override {
-        AssertInfo(input != nullptr && input->get_data_type() == DataType::JSON,
-                   "flat JSON source has incompatible field data");
-        auto batch = std::make_unique<Batch>();
-        batch->owner = input;
-        batch->validity = BatchValidity(input);
-        const auto* documents = static_cast<const Json*>(input->Data());
-        AssertInfo(documents != nullptr || input->Length() == 0,
-                   "JSON batch has null row data");
-        batch->views.reserve(input->Length());
-        for (size_t row = 0; row < input->Length(); ++row) {
-            batch->views.emplace_back(!batch->validity || batch->validity[row]
-                                          ? documents[row].data()
-                                          : std::string_view{});
-        }
-        this->AddRows(input->Length());
-        batches_.push_back(std::move(batch));
-    }
-
-    storage::ArtifactPtr
-        Build() &&
-        override {
-        std::vector<index::ScalarBuildBatch<std::string_view>> views;
-        views.reserve(batches_.size());
-        for (const auto& batch : batches_) {
-            views.push_back({batch->views, batch->validity});
-        }
-        return BuildBatches(views);
-    }
-
- private:
-    std::vector<std::unique_ptr<Batch>> batches_;
-};
-
 class ArrayViewMaterializer final : public TypedMaterializerBase<ArrayView> {
  public:
     struct Batch {
@@ -575,7 +530,7 @@ class NestedStringMaterializer final
  public:
     struct Batch {
         FieldDataPtr owner;
-        std::vector<std::string_view> values;
+        StructTextValues documents;
     };
 
     NestedStringMaterializer(DataType element_type,
@@ -594,15 +549,21 @@ class NestedStringMaterializer final
         const auto validity = BatchValidity(input);
         auto batch = std::make_unique<Batch>();
         batch->owner = input;
+        const bool native =
+            dynamic_cast<const FieldData<ArrayValue>*>(input.get()) != nullptr;
         for (size_t row = 0; row < input->Length(); ++row) {
-            if (validity && !validity[row])
+            if (validity && !validity[row]) {
                 continue;
-            const auto& array =
-                *static_cast<const Array*>(input->RawValue(row));
-            ValidateArrayRow(array, element_type_, row, false);
-            for (int i = 0; i < array.length(); ++i) {
-                batch->values.push_back(
-                    array.get_data_unchecked<std::string_view>(i));
+            }
+            if (native) {
+                const auto& value =
+                    *static_cast<const ArrayValue*>(input->RawValue(row));
+                batch->documents.Append(value.View());
+            } else {
+                const auto& array =
+                    *static_cast<const Array*>(input->RawValue(row));
+                ValidateArrayRow(array, element_type_, row, false);
+                batch->documents.Append(array);
             }
         }
         this->AddRows(input->Length());
@@ -615,7 +576,9 @@ class NestedStringMaterializer final
         std::vector<index::ScalarBuildBatch<std::string_view>> views;
         views.reserve(batches_.size());
         for (const auto& batch : batches_) {
-            views.push_back({batch->values, {}});
+            views.push_back(
+                {batch->documents.values,
+                 ValidityView::FromExpanded(batch->documents.Validity())});
         }
         return BuildBatches(views);
     }
@@ -623,6 +586,117 @@ class NestedStringMaterializer final
  private:
     DataType element_type_{DataType::NONE};
     std::vector<std::unique_ptr<Batch>> batches_;
+};
+
+class StreamingNestedTextMaterializer final : public BuildInputMaterializer {
+ public:
+    StreamingNestedTextMaterializer(DataType element_type,
+                                    DataType value_type,
+                                    int64_t expected_rows,
+                                    const index::BuildParams& params)
+        : element_type_(element_type), expected_rows_(expected_rows) {
+        auto document_params = params;
+        document_params["nested"] = false;
+        document_params["is_nested"] = false;
+        document_params["field_type"] = static_cast<int>(value_type);
+        builder_ = index::CreateTextIndexBuilder(document_params);
+        AssertInfo(builder_ != nullptr, "text builder must not be null");
+        spec_ = builder_->InputSpec();
+        AssertInfo(spec_.side_inputs.empty(),
+                   "text builder declared unsupported side input");
+    }
+
+    const index::BuilderInputSpec&
+    InputSpec() const override {
+        return spec_;
+    }
+
+    void
+    Add(const FieldDataPtr& input) override {
+        AssertInfo(!consumed_,
+                   "cannot add to consumed streaming text materializer");
+        AssertInfo(
+            input != nullptr && input->get_data_type() == DataType::ARRAY,
+            "nested string ARRAY source has incompatible field data");
+        const auto rows = input->Length();
+        AssertInfo(
+            rows <= static_cast<size_t>(std::numeric_limits<int64_t>::max()) &&
+                rows_seen_ <= expected_rows_ &&
+                static_cast<int64_t>(rows) <= expected_rows_ - rows_seen_,
+            "scalar source exceeds expected row count {}",
+            expected_rows_);
+
+        const auto validity = BatchValidity(input);
+        documents_.Clear();
+        const bool native =
+            dynamic_cast<const FieldData<ArrayValue>*>(input.get()) != nullptr;
+        for (size_t row = 0; row < rows; ++row) {
+            if (validity && !validity[row]) {
+                continue;
+            }
+            if (native) {
+                const auto& value =
+                    *static_cast<const ArrayValue*>(input->RawValue(row));
+                documents_.Append(value.View());
+            } else {
+                const auto& array =
+                    *static_cast<const Array*>(input->RawValue(row));
+                ValidateArrayRow(array, element_type_, row, false);
+                documents_.Append(array);
+            }
+        }
+        if (!documents_.values.empty()) {
+            builder_->AddBatch(
+                {documents_.values,
+                 ValidityView::FromExpanded(documents_.Validity())});
+            document_count_ += documents_.values.size();
+        }
+        rows_seen_ += static_cast<int64_t>(rows);
+    }
+
+    void
+    AddMissingStructRows(int64_t rows, size_t null_documents) override {
+        AssertInfo(!consumed_,
+                   "cannot add to consumed streaming text materializer");
+        AssertInfo(rows >= 0 && rows_seen_ <= expected_rows_ &&
+                       rows <= expected_rows_ - rows_seen_,
+                   "scalar source exceeds expected row count {}",
+                   expected_rows_);
+        if (null_documents > 0) {
+            builder_->AddNullDocuments(null_documents);
+            document_count_ += null_documents;
+        }
+        rows_seen_ += rows;
+    }
+
+    storage::ArtifactPtr
+        Build() &&
+        override {
+        AssertInfo(!consumed_,
+                   "streaming text materializer was already consumed");
+        consumed_ = true;
+        AssertInfo(rows_seen_ == expected_rows_,
+                   "scalar source produced {} rows, expected {}",
+                   rows_seen_,
+                   expected_rows_);
+        auto builder = std::move(builder_);
+        try {
+            return std::move(*builder).Finish(document_count_);
+        } catch (...) {
+            builder.reset();
+            throw;
+        }
+    }
+
+ private:
+    DataType element_type_{DataType::NONE};
+    int64_t expected_rows_{0};
+    int64_t rows_seen_{0};
+    size_t document_count_{0};
+    std::unique_ptr<index::TextIndexBuilder> builder_;
+    index::BuilderInputSpec spec_;
+    StructTextValues documents_;
+    bool consumed_{false};
 };
 
 template <typename T>
@@ -657,20 +731,6 @@ MakeScalarBuildInputMaterializer(DataType source_type,
     if (source_type == DataType::JSON) {
         AssertInfo(!ParseNested(params),
                    "JSON build input supports only the row coordinate domain");
-        if (family == index::families::kJsonFlat &&
-            value_type == DataType::JSON) {
-            const auto configured_value =
-                index::ReadNullableDataTypeParam(params, "value_type");
-            AssertInfo(
-                configured_value.has_value() &&
-                    *configured_value == DataType::JSON &&
-                    params.contains(JSON_CAST_TYPE) &&
-                    params.at(JSON_CAST_TYPE).is_string() &&
-                    params.at(JSON_CAST_TYPE).get<std::string>() == "JSON",
-                "flat JSON build requires JSON value_type and cast");
-            return std::make_unique<JsonFlatMaterializer>(
-                expected_rows, family, params);
-        }
         return MakeJsonBuildMaterializer(
             value_type, expected_rows, family, params);
     }
@@ -722,6 +782,10 @@ MakeScalarBuildInputMaterializer(DataType source_type,
             case DataType::STRING:
             case DataType::VARCHAR:
             case DataType::TEXT:
+                if (family == index::families::kText) {
+                    return std::make_unique<StreamingNestedTextMaterializer>(
+                        element_type, value_type, expected_rows, params);
+                }
                 return std::make_unique<NestedStringMaterializer>(
                     element_type, expected_rows, family, params);
             default:

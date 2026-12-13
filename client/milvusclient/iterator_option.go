@@ -70,8 +70,21 @@ func (opt *searchIteratorOption) WithPartitions(partitionNames ...string) *searc
 	return opt
 }
 
+// WithNamespace sets the collection namespace on the request.
+//
+// Deprecated: Collection namespace has been removed and is no longer supported by Milvus.
 func (opt *searchIteratorOption) WithNamespace(namespace string) *searchIteratorOption {
 	opt.searchOption.WithNamespace(namespace)
+	return opt
+}
+
+func (opt *searchIteratorOption) WithRLSPrincipal(principal string) *searchIteratorOption {
+	opt.searchOption.WithRLSPrincipal(principal)
+	return opt
+}
+
+func (opt *searchIteratorOption) WithSkipRLS(skip bool) *searchIteratorOption {
+	opt.searchOption.WithSkipRLS(skip)
 	return opt
 }
 
@@ -126,6 +139,26 @@ func (opt *searchIteratorOption) WithIgnoreGrowing(ignoreGrowing bool) *searchIt
 	return opt
 }
 
+func (opt *searchIteratorOption) WithRoundDecimal(roundDecimal int) *searchIteratorOption {
+	opt.annRequest.WithRoundDecimal(roundDecimal)
+	return opt
+}
+
+func (opt *searchIteratorOption) WithTimezone(timezone string) *searchIteratorOption {
+	opt.searchOption.timezone = timezone
+	return opt
+}
+
+func (opt *searchIteratorOption) WithOrderByFields(fields ...string) *searchIteratorOption {
+	opt.searchOption.orderByFields = fields
+	return opt
+}
+
+func (opt *searchIteratorOption) WithHighlighter(highlighter entity.Highlighter) *searchIteratorOption {
+	opt.searchOption.highlighter = highlighter
+	return opt
+}
+
 func (opt *searchIteratorOption) WithAnnParam(ap index.AnnParam) *searchIteratorOption {
 	opt.annRequest.WithAnnParam(ap)
 	return opt
@@ -172,6 +205,8 @@ type queryIteratorOption struct {
 	collectionName             string
 	partitionNames             []string
 	namespace                  *string
+	rlsPrincipal               string
+	skipRLS                    bool
 	outputFields               []string
 	expr                       string
 	batchSize                  int
@@ -185,6 +220,8 @@ func (opt *queryIteratorOption) Request() (*milvuspb.QueryRequest, error) {
 		CollectionName:        opt.collectionName,
 		PartitionNames:        opt.partitionNames,
 		Namespace:             opt.namespace,
+		RlsPrincipal:          opt.rlsPrincipal,
+		SkipRls:               opt.skipRLS,
 		OutputFields:          opt.outputFields,
 		Expr:                  opt.expr,
 		ConsistencyLevel:      opt.consistencyLevel.CommonConsistencyLevel(),
@@ -218,8 +255,21 @@ func (opt *queryIteratorOption) WithPartitions(partitionNames ...string) *queryI
 	return opt
 }
 
+// WithNamespace sets the collection namespace on the request.
+//
+// Deprecated: Collection namespace has been removed and is no longer supported by Milvus.
 func (opt *queryIteratorOption) WithNamespace(namespace string) *queryIteratorOption {
 	opt.namespace = &namespace
+	return opt
+}
+
+func (opt *queryIteratorOption) WithRLSPrincipal(principal string) *queryIteratorOption {
+	opt.rlsPrincipal = principal
+	return opt
+}
+
+func (opt *queryIteratorOption) WithSkipRLS(skip bool) *queryIteratorOption {
+	opt.skipRLS = skip
 	return opt
 }
 

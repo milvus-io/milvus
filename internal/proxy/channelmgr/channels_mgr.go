@@ -26,8 +26,6 @@ import (
 
 // ChannelsMgr resolves the DML channels of collections.
 type ChannelsMgr interface {
-	// GetChannels returns the physical channels of a collection.
-	GetChannels(collectionID typeutil.UniqueID) ([]string, error)
 	// GetVChannels returns the virtual channels of a collection.
 	GetVChannels(collectionID typeutil.UniqueID) ([]string, error)
 }
@@ -71,15 +69,6 @@ func (mgr *channelsMgrImpl) resolve(collectionID typeutil.UniqueID) (ChannelInfo
 	// is injected and may not run the len(vchans)==len(pchans) guard itself
 	// (e.g. when it reads the meta cache, which copies the two lists verbatim).
 	return newChannels(channelInfos.VChans, channelInfos.PChans)
-}
-
-// GetChannels returns the physical channels.
-func (mgr *channelsMgrImpl) GetChannels(collectionID typeutil.UniqueID) ([]string, error) {
-	channelInfos, err := mgr.resolve(collectionID)
-	if err != nil {
-		return nil, err
-	}
-	return channelInfos.PChans, nil
 }
 
 // GetVChannels returns the virtual channels.

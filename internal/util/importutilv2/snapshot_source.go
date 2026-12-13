@@ -44,6 +44,14 @@ const SnapshotSourcePlanMaxBytes = 256 * 1024
 // to workers; old consumers reject the version rather than losing semantics.
 const SnapshotPreparationVersion = 9
 
+// SnapshotBoundedVersionStart begins the bounded descriptor family: versions
+// 18-25 (V3) and 26-33 (V2/mixed) mirror the 1-8 and 10-17 contracts with a
+// per-PChannel end bound. A separate family rather than a reuse of 5-8 or
+// 10-17, because a worker that does not know the bound must reject the job
+// instead of importing the bundle past the point replication resumes and
+// duplicating the tail. Workers predating this contract reject versions > 17.
+const SnapshotBoundedVersionStart = 18
+
 func IsSnapshotPreparation(files []*internalpb.ImportFile) bool {
 	return len(files) == 1 && files[0].GetSnapshotSource().GetVersion() == SnapshotPreparationVersion
 }
@@ -56,7 +64,7 @@ func SnapshotPathValidator(options Options, cm storage.ChunkManager) (func(strin
 	if err != nil {
 		return nil, nil // Already-expanded jobs from before deferred validation.
 	}
-	if err := ValidateSnapshotSourceOptions(options); err != nil {
+	if err := ValidateImportSourceOptions(options); err != nil {
 		return nil, err
 	}
 	uri, _ := funcutil.GetAttrByKeyFromRepeatedKV(SnapshotSourceURI, options)
@@ -68,7 +76,7 @@ func SnapshotPathValidator(options Options, cm storage.ChunkManager) (func(strin
 		if err := snapshotstorage.ValidateSnapshotObjectPathForBucket(cm, "snapshot reference", path, ""); err != nil {
 			return err
 		}
-		return snapshotstorage.ValidateExternalSnapshotPaths(uri, snapshot, []snapshotstorage.SnapshotFileRef{{
+		return snapshotstorage.ValidateSnapshotImportPaths(uri, snapshot, []snapshotstorage.SnapshotFileRef{{
 			Path: path, NormalizedPath: snapshotstorage.NormalizeSnapshotObjectPath(path),
 		}})
 	}, nil
@@ -92,6 +100,32 @@ func ResolveSnapshotImportStorage(ctx context.Context, cm storage.ChunkManager,
 	return resolved.ForeignCM, resolved.ForeignStorageConfig, nil
 }
 
+// snapshotReadEnd resolves the inclusive end timestamp that cuts one snapshot
+// source file or delete scope: the lower of the job's single end_ts and the
+// source channel's per-PChannel bound. Data and deletes use the same bound so
+// the imported state ends exactly where replication resumes: post-bound rows
+// are not imported, and post-bound deletes are not applied early. Jobs without
+// the per-PChannel option keep the job's end_ts and never decode JSON; the
+// option is parsed at reader creation, not per row.
+func snapshotReadEnd(options Options, jobEnd uint64, sourceChannel string) (uint64, error) {
+	bounds, err := GetSnapshotPChannelEndTs(options)
+	if err != nil {
+		return 0, err
+	}
+	if len(bounds) == 0 {
+		return jobEnd, nil
+	}
+	if sourceChannel == "" {
+		return 0, merr.WrapErrServiceInternalMsg("snapshot import carries per-PChannel end bounds but the file names no source channel")
+	}
+	end, ok := SnapshotPChannelEnd(bounds, sourceChannel)
+	if !ok {
+		return 0, merr.WrapErrServiceInternalMsg("snapshot import carries no end bound for source channel %s", sourceChannel)
+	}
+
+	return min(jobEnd, end), nil
+}
+
 // ValidateSnapshotImportFiles runs on expanded/persisted input, not on the
 // public metadata URI. Losing the descriptor must fail even on an old ACK path
 // that preserves only the deliberately empty legacy paths.
@@ -103,7 +137,7 @@ func ValidateSnapshotImportFiles(files []*internalpb.ImportFile, options Options
 	if !typed && !IsSnapshotSource(options) {
 		return nil
 	}
-	if err := ValidateSnapshotSourceOptions(options); err != nil {
+	if err := ValidateImportSourceOptions(options); err != nil {
 		return err
 	}
 	if !IsSnapshotSource(options) || len(files) == 0 {
@@ -114,7 +148,7 @@ func ValidateSnapshotImportFiles(files []*internalpb.ImportFile, options Options
 		uri, _ := funcutil.GetAttrByKeyFromRepeatedKV(SnapshotSourceURI, options)
 		layout, _ := funcutil.GetAttrByKeyFromRepeatedKV(SnapshotLayout, options)
 		if uri == "" || layout == "" ||
-			len(files[0].GetPaths()) != 0 || source.GetManifestPath() != "" ||
+			len(files[0].GetPaths()) != 0 || source.GetManifestPath() != "" || source.GetV2Reference() != nil ||
 			source.GetSourceCommitTimestamp() != 0 || source.GetTargetPartitionId() != 0 ||
 			source.GetSourceChannel() != "" || source.GetSourcePartitionId() != 0 ||
 			len(source.GetLegacyL0Deltalogs())+len(source.GetManifestL0Deltalogs()) != 0 {
@@ -123,12 +157,14 @@ func ValidateSnapshotImportFiles(files []*internalpb.ImportFile, options Options
 		return nil
 	}
 	size := 0
-	// The option's JSON contract was validated above; only presence matters
-	// when checking the coordinator-produced descriptor.
+	// The option contracts were validated above; only presence matters when
+	// checking the coordinator-produced descriptors.
 	_, mappingErr := funcutil.GetAttrByKeyFromRepeatedKV(PartitionMapping, options)
+	_, pchannelEndErr := funcutil.GetAttrByKeyFromRepeatedKV(SnapshotPChannelEndTs, options)
 	for _, file := range files {
 		source := file.GetSnapshotSource()
-		if source != nil && (source.GetVersion() < 1 || source.GetVersion() > 8) {
+		capabilities, valid := DecodeSnapshotSourceVersion(source.GetVersion())
+		if source != nil && !valid {
 			return merr.Wrapf(merr.ErrServiceUnimplemented, "unsupported snapshot import source version %d", source.GetVersion())
 		}
 		// Development versions persisted L0 paths in every segment descriptor.
@@ -138,16 +174,20 @@ func ValidateSnapshotImportFiles(files []*internalpb.ImportFile, options Options
 		if len(source.GetLegacyL0Deltalogs())+len(source.GetManifestL0Deltalogs()) != 0 {
 			return merr.Wrapf(merr.ErrServiceUnimplemented, "snapshot import tasks with inline L0 are no longer supported; resubmit the snapshot import")
 		}
-		contractVersion := source.GetVersion()
-		if SnapshotSourceUsesSharedL0(source) {
-			contractVersion -= 4
+		if capabilities.SharedL0 || capabilities.Bounded {
 			if source.GetSourceChannel() == "" || source.GetSourcePartitionId() <= 0 {
-				return merr.WrapErrServiceInternalMsg("invalid task-shared snapshot source descriptor")
+				if capabilities.SharedL0 {
+					return merr.WrapErrServiceInternalMsg("invalid task-shared snapshot source descriptor")
+				}
+				return merr.WrapErrServiceInternalMsg("invalid bounded snapshot source descriptor")
 			}
 		} else if source.GetSourceChannel() != "" || source.GetSourcePartitionId() != 0 {
 			return merr.WrapErrServiceInternalMsg("legacy snapshot descriptor contains shared source scope")
 		}
-		external := contractVersion == 2 || contractVersion == 4
+		if (pchannelEndErr == nil) != capabilities.Bounded {
+			return merr.WrapErrServiceInternalMsg("snapshot import per-PChannel bound and bounded descriptor disagree")
+		}
+		external := capabilities.ExternalStorage
 		if HasExternalSource(options) {
 			uri, err := funcutil.GetAttrByKeyFromRepeatedKV(SnapshotSourceURI, options)
 			if err != nil || strings.TrimSpace(uri) == "" || !external {
@@ -156,7 +196,7 @@ func ValidateSnapshotImportFiles(files []*internalpb.ImportFile, options Options
 		} else if external {
 			return merr.WrapErrServiceInternalMsg("external snapshot descriptor lost its credentials")
 		}
-		mapped := contractVersion == 3 || contractVersion == 4
+		mapped := capabilities.PartitionMapping
 		if (mappingErr == nil) != mapped || (mapped && source.GetTargetPartitionId() <= 0) || (!mapped && source.GetTargetPartitionId() != 0) {
 			return merr.WrapErrServiceInternalMsg("snapshot import lost its partition mapping descriptor")
 		}
@@ -169,9 +209,20 @@ func ValidateSnapshotImportFiles(files []*internalpb.ImportFile, options Options
 		if source == nil || len(file.GetPaths()) != 0 {
 			return merr.WrapErrServiceInternalMsg("mixed snapshot import source representations")
 		}
-		base, version, err := packed.UnmarshalManifestPath(source.GetManifestPath())
-		if err != nil || base == "" || version == packed.ManifestLatest {
-			return merr.WrapErrServiceInternalMsg("snapshot descriptor requires an exact data manifest")
+		if ref := source.GetV2Reference(); ref != nil {
+			if !capabilities.V2Reference || source.GetManifestPath() != "" || ref.GetSegmentId() <= 0 ||
+				strings.TrimSpace(ref.GetSnapshotManifestPath()) == "" || ref.GetSnapshotFormatVersion() < 0 {
+				return merr.WrapErrServiceInternalMsg("invalid snapshot V2 reference")
+			}
+			layout, _ := funcutil.GetAttrByKeyFromRepeatedKV(SnapshotLayout, options)
+			if ref.OriginalKeyPrefix != nil && layout != "self-contained" {
+				return merr.WrapErrServiceInternalMsg("original_key_prefix requires a self-contained snapshot")
+			}
+		} else {
+			base, version, err := packed.UnmarshalManifestPath(source.GetManifestPath())
+			if err != nil || base == "" || version == packed.ManifestLatest {
+				return merr.WrapErrServiceInternalMsg("snapshot descriptor requires an exact data manifest")
+			}
 		}
 		size += proto.Size(file)
 		if size > SnapshotSourcePlanMaxBytes {
@@ -181,11 +232,107 @@ func ValidateSnapshotImportFiles(files []*internalpb.ImportFile, options Options
 	return nil
 }
 
-// Versions 5-8 preserve the local/external and mapped/unmapped contracts of
-// versions 1-4, but require a separate L0 inventory. Older workers reject the
-// version rather than silently ignoring deletes they do not know how to bind.
+// SnapshotSourceCapabilities describes requirements, not the segment's storage
+// format. Mixed jobs require V2Reference even on their V3 descriptors.
+type SnapshotSourceCapabilities struct {
+	ExternalStorage  bool
+	PartitionMapping bool
+	SharedL0         bool
+	V2Reference      bool
+	Bounded          bool
+}
+
+// EncodeSnapshotSourceVersion preserves the persisted 1-8, 10-17, and bounded
+// 18-33 contracts. Version 9 belongs exclusively to Pending preparation.
+func EncodeSnapshotSourceVersion(c SnapshotSourceCapabilities) uint32 {
+	if c.Bounded {
+		version := uint32(SnapshotBoundedVersionStart)
+		if c.ExternalStorage {
+			version++
+		}
+		if c.PartitionMapping {
+			version += 2
+		}
+		if c.SharedL0 {
+			version += 4
+		}
+		if c.V2Reference {
+			version += 8
+		}
+		return version
+	}
+	version := uint32(1)
+	if c.ExternalStorage {
+		version++
+	}
+	if c.PartitionMapping {
+		version += 2
+	}
+	if c.SharedL0 {
+		version += 4
+	}
+	if c.V2Reference {
+		version += 9
+	}
+	return version
+}
+
+// DecodeSnapshotSourceVersion rejects Pending and unknown worker contracts.
+func DecodeSnapshotSourceVersion(version uint32) (SnapshotSourceCapabilities, bool) {
+	c := SnapshotSourceCapabilities{}
+	if version < 1 || version > 33 || version == SnapshotPreparationVersion {
+		return c, false
+	}
+	if version >= SnapshotBoundedVersionStart {
+		c.Bounded = true
+		flags := version - SnapshotBoundedVersionStart
+		c.ExternalStorage = flags&1 != 0
+		c.PartitionMapping = flags&2 != 0
+		c.SharedL0 = flags&4 != 0
+		c.V2Reference = flags&8 != 0
+		return c, true
+	}
+	if version >= 10 {
+		c.V2Reference = true
+		version -= 9
+	}
+	flags := version - 1
+	c.ExternalStorage = flags&1 != 0
+	c.PartitionMapping = flags&2 != 0
+	c.SharedL0 = flags&4 != 0
+	return c, true
+}
+
 func SnapshotSourceUsesSharedL0(source *internalpb.SnapshotImportSource) bool {
-	return source.GetVersion() >= 5 && source.GetVersion() <= 8
+	c, _ := DecodeSnapshotSourceVersion(source.GetVersion())
+	return c.SharedL0
+}
+
+// SnapshotSourceBounded reports whether the descriptor's files are cut at a
+// per-PChannel end bound. The cut itself is applied to the reader's timestamp
+// range; the descriptor only carries the channel that picks the bound.
+func SnapshotSourceBounded(source *internalpb.SnapshotImportSource) bool {
+	c, _ := DecodeSnapshotSourceVersion(source.GetVersion())
+	return c.Bounded
+}
+
+// SnapshotSourceScoped reports whether the descriptor names its file's source
+// channel and partition, either to bind a shared L0 inventory or to resolve a
+// per-PChannel end bound.
+func SnapshotSourceScoped(source *internalpb.SnapshotImportSource) bool {
+	c, _ := DecodeSnapshotSourceVersion(source.GetVersion())
+	return c.SharedL0 || c.Bounded
+}
+
+// SnapshotSourceContractVersion adapts a validated descriptor to the legacy
+// reader contract without changing the durable descriptor.
+func SnapshotSourceContractVersion(source *internalpb.SnapshotImportSource) uint32 {
+	c, valid := DecodeSnapshotSourceVersion(source.GetVersion())
+	if !valid {
+		return source.GetVersion()
+	}
+	c.SharedL0, c.V2Reference, c.Bounded = false, false, false
+	return EncodeSnapshotSourceVersion(c)
 }
 
 type snapshotSourceScope struct {
@@ -193,10 +340,10 @@ type snapshotSourceScope struct {
 	partitionID int64
 }
 
-// ValidateSnapshotImportPlan checks the complete durable representation before
+// ValidateImportPlan checks the complete durable representation before
 // publication and after ACK/recovery. Empty exact-scope entries are intentional:
 // a missing inventory is corruption, not evidence that a segment has no L0.
-func ValidateSnapshotImportPlan(files []*internalpb.ImportFile, options Options, sources []*internalpb.SnapshotImportL0Source) error {
+func ValidateImportPlan(files []*internalpb.ImportFile, options Options, sources []*internalpb.SnapshotImportL0Source) error {
 	if err := ValidateSnapshotImportFiles(files, options); err != nil {
 		return err
 	}
@@ -329,7 +476,7 @@ func ValidateSnapshotImportTask(files []*internalpb.ImportFile, options Options,
 	}
 	// A task has exactly one exact-scope inventory. Plan validation therefore
 	// also rejects any file from a different scope, without copying the lists.
-	return ValidateSnapshotImportPlan(files, options, sources)
+	return ValidateImportPlan(files, options, sources)
 }
 
 // ValidateSnapshotTaskPartitions guards the coordinator-to-worker routing

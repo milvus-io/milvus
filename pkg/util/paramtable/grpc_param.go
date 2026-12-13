@@ -53,7 +53,7 @@ const (
 	// Grpc Timeout related configs
 	DefaultDialTimeout      = 200
 	DefaultKeepAliveTime    = 10000
-	DefaultKeepAliveTimeout = 20000
+	DefaultKeepAliveTimeout = 2000
 
 	// Grpc retry policy
 	DefaultMaxAttempts                = 10
@@ -121,7 +121,7 @@ func (p *grpcConfig) init(domain string, base *BaseTable) {
 		Sensitivity: Sensitive,
 	}
 	p.IPItem.Init(base.mgr)
-	p.IP = funcutil.GetIP(p.IPItem.GetValue())
+	base.mgr.OnStartupSnapshot(func() { p.IP = funcutil.GetIP(p.IPItem.GetValue()) })
 
 	p.Port = ParamItem{
 		Key:          p.Domain + ".port",

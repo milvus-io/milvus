@@ -25,18 +25,19 @@ import (
 	"github.com/cockroachdb/errors"
 	"go.uber.org/atomic"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/wab"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/metricsutil"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/adaptor"
-	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/options"
-	"github.com/milvus-io/milvus/pkg/v3/streaming/util/ratelimit"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/helper"
@@ -51,21 +52,26 @@ var (
 // scannerConfig supplies an already available WAB and an optional startup boundary.
 // Without an injected WAB, RW scanners resolve it through the TimeTick inspector.
 type scannerConfig struct {
-	writeAheadBuffer wab.ROWriteAheadBuffer
-	startupBarrier   *scannerStartupBarrier
+	replicaObserve func([]message.ImmutableMessage, uint64)
+	replicaBuffer  *replica.Buffer
+	// RecoveryStorage observes control records; public subscriptions receive confirmations.
+	deliverWALControl bool
+	writeAheadBuffer  wab.ROWriteAheadBuffer
+	startupBarrier    *scannerStartupBarrier
 }
 
 // scannerStartupBarrier pauses raw input after this exact barrier until the
 // caller finishes initialization. The consumer snapshots unfinished transactions
 // before delivering the barrier. Cancellation also releases the pause.
 type scannerStartupBarrier struct {
-	message message.ImmutableMessage
-	resume  <-chan struct{}
+	message         message.ImmutableMessage
+	resume          <-chan struct{}
+	stopAtWALSwitch bool
+	liveSource      func() (walimpls.ROWALImpls, wab.ROWriteAheadBuffer)
 }
 
 func (b *scannerStartupBarrier) matches(msg message.ImmutableMessage) bool {
-	return msg.MessageType() == message.MessageTypeRecoveryBarrier &&
-		msg.TimeTick() == b.message.TimeTick() && msg.MessageID().EQ(b.message.MessageID())
+	return msg.MessageType() == message.MessageTypeRecoveryBarrier && msg.TimeTick() == b.message.TimeTick()
 }
 
 // newScannerAdaptor creates a new scanner adaptor.
@@ -86,19 +92,24 @@ func newScannerAdaptor(
 		mlog.String("channel", l.Channel().Name),
 	)
 	s := &scannerAdaptorImpl{
-		logger:           logger,
-		writeAheadBuffer: config.writeAheadBuffer,
-		startupBarrier:   config.startupBarrier,
-		innerWAL:         l,
-		readOption:       readOption,
-		filterFunc:       options.GetFilterFunc(readOption.MessageFilter),
-		reorderBuffer:    utility.NewReOrderBuffer(),
-		pendingQueue:     utility.NewPendingQueue(),
-		txnBuffer:        utility.NewTxnBuffer(logger, scanMetrics),
-		cleanup:          cleanup,
-		ScannerHelper:    helper.NewScannerHelper(name),
-		metrics:          scanMetrics,
-		readRateCounter:  utility.NewAverageRateCounter(10 * time.Second), // 10 second sliding window
+		replicaObserve:    config.replicaObserve,
+		replicaBuffer:     config.replicaBuffer,
+		logger:            logger,
+		deliverWALControl: config.deliverWALControl,
+		writeAheadBuffer:  config.writeAheadBuffer,
+		startupBarrier:    config.startupBarrier,
+		innerWAL:          l,
+		readOption:        readOption,
+		filterFunc:        options.GetFilterFunc(readOption.MessageFilter),
+		reorderBuffer:     utility.NewReOrderBuffer(),
+		pendingQueue:      utility.NewPendingQueue(),
+		txnBuffer:         utility.NewTxnBuffer(logger, scanMetrics),
+		cleanup:           cleanup,
+		ScannerHelper:     helper.NewScannerHelper(name),
+		metrics:           scanMetrics,
+	}
+	if s.replicaBuffer != nil {
+		s.replicaTombstones = utility.NewTxnTombstones()
 	}
 	go s.execute()
 	return s
@@ -106,8 +117,13 @@ func newScannerAdaptor(
 
 // scannerAdaptorImpl is a wrapper of ScannerImpls to extend it into a Scanner interface.
 type scannerAdaptorImpl struct {
-	startupBarrier   *scannerStartupBarrier
-	startupTxnBuffer *utility.TxnBuffer // published by delivery of the startup barrier
+	replicaObserve    func([]message.ImmutableMessage, uint64)
+	replicaTombstones *utility.TxnTombstones
+	replicaPending    []message.ImmutableMessage // assembled messages awaiting a physical confirmation
+	replicaBuffer     *replica.Buffer
+	deliverWALControl bool
+	startupBarrier    *scannerStartupBarrier
+	startupTxnBuffer  *utility.TxnBuffer // published by delivery of the startup barrier
 	*helper.ScannerHelper
 	writeAheadBuffer wab.ROWriteAheadBuffer
 	logger           *mlog.Logger
@@ -118,10 +134,9 @@ type scannerAdaptorImpl struct {
 	pendingQueue     *utility.PendingQueue
 	txnBuffer        *utility.TxnBuffer // txn buffer for txn message.
 
-	cleanup         func()
-	clearOnce       sync.Once
-	metrics         *metricsutil.ScannerMetrics
-	readRateCounter *utility.AverageRateCounter // tracks read rate (bytes/sec)
+	cleanup   func()
+	clearOnce sync.Once
+	metrics   *metricsutil.ScannerMetrics
 }
 
 // Channel returns the channel assignment info of the wal.
@@ -202,7 +217,7 @@ func (s *scannerAdaptorImpl) execute() {
 func (s *scannerAdaptorImpl) produceEventLoop(msgChan chan<- message.ImmutableMessage) error {
 	wb := s.writeAheadBuffer
 	var err error
-	if wb == nil && s.Channel().AccessMode == types.AccessModeRW {
+	if wb == nil && s.startupBarrier == nil && s.Channel().AccessMode == types.AccessModeRW {
 		if wb, err = s.waitWriteAheadBuffer(); err != nil {
 			return err
 		}
@@ -211,21 +226,6 @@ func (s *scannerAdaptorImpl) produceEventLoop(msgChan chan<- message.ImmutableMe
 	scanner := newSwithableScanner(s.Name(), s.logger, s.innerWAL, wb, s.readOption.DeliverPolicy, msgChan, s.startupBarrier)
 	s.logger.Info(context.TODO(), "start produce loop of scanner at model", mlog.String("model", getScannerModel(scanner)))
 	for {
-		if s.readOption.RateLimitControl != nil {
-			// if the scanner is working with rate limit control,
-			// 1. when the scanner is working at catchup mode, the write operation is fast than the consume operation,
-			// so we need to enter slowdown mode to protect the wal from being overloaded.
-			// 2. when the scanner is working at tailing mode, the write operation is slow than the consume operation,
-			// so we enter into recovery mode to speed up the rate limit.
-			if _, ok := scanner.(*catchupScanner); ok {
-				// Create a checker that returns false when read rate > append rate.
-				// This indicates the scanner has caught up and slowdown should stop.
-				checker := s.createSlowdownChecker()
-				s.readOption.RateLimitControl.EnterSlowdownMode(checker)
-			} else {
-				s.readOption.RateLimitControl.EnterRecoveryMode()
-			}
-		}
 		if scanner, err = scanner.Do(s.Context()); err != nil {
 			return err
 		}
@@ -320,99 +320,108 @@ func (s *scannerAdaptorImpl) waitUntilStartConsumption() {
 	}
 }
 
-// createSlowdownChecker creates a SlowdownChecker for rate limit control.
-// The checker returns false when read rate > append rate, indicating the scanner has caught up.
-func (s *scannerAdaptorImpl) createSlowdownChecker() ratelimit.SlowdownChecker {
-	appendRateCounter := s.readOption.AppendRateCounter
-	if appendRateCounter == nil {
-		// No append rate counter available, always continue slowdown.
-		return nil
-	}
-	return &slowdownCheckerImpl{
-		readRateCounter:   s.readRateCounter,
-		appendRateCounter: appendRateCounter,
-	}
-}
-
-// slowdownCheckerImpl implements ratelimit.SlowdownChecker interface.
-type slowdownCheckerImpl struct {
-	readRateCounter   *utility.AverageRateCounter
-	appendRateCounter *utility.AverageRateCounter
-}
-
-// Check returns true if slowdown should continue, false if it should exit to recovery.
-// Continue slowdown if read rate <= append rate (still catching up).
-// Stop slowdown if read rate > append rate (caught up).
-func (c *slowdownCheckerImpl) Check() bool {
-	return c.readRateCounter.Rate() < c.appendRateCounter.Rate()*0.9
-}
-
-// SlowdownStartupHWM returns the high watermark to start slowdown from.
-// Uses the current read rate as the startup HWM.
-func (c *slowdownCheckerImpl) SlowdownStartupHWM() int64 {
-	return int64(c.readRateCounter.Rate())
-}
-
 // handleUpstream handles the incoming message from the upstream.
 func (s *scannerAdaptorImpl) handleUpstream(msg message.ImmutableMessage) error {
-	// Filtering the message if needed.
-	// System message should never be filtered.
-	if s.filterFunc != nil && !s.filterFunc(msg) {
+	confirm := message.IsTimeTickConfirmBarrier(msg)
+	// Raw transaction fragments must keep the existing input filter semantics:
+	// the commit decides the transaction's timestamp and bodies are type-filtered.
+	// Confirmations always finish internal processing before delivery filtering.
+	if !confirm && s.filterFunc != nil && !s.filterFunc(msg) {
 		return nil
 	}
-
-	// Track read rate for rate limiting control.
-	s.readRateCounter.Add(int64(msg.EstimateSize()))
-
-	// Observe the message.
 	var isTailing bool
 	msg, isTailing = isTailingScanImmutableMessage(msg)
 	s.metrics.ObserveMessage(isTailing, msg.MessageType(), msg.EstimateSize())
-	if messageutil.IsTimeTickConfirmBarrier(msg.MessageType()) {
-		// If a timetick confirm barrier arrives, the reorder buffer can be
-		// consumed until the latest confirmed timetick.
-		messages := s.reorderBuffer.PopUtilTimeTick(msg.TimeTick())
-		s.metrics.UpdateTimeTickBufSize(s.reorderBuffer.Bytes())
 
-		// There's some txn message need to hold until confirmed, so we need to handle them in txn buffer.
-		msgs := s.txnBuffer.HandleImmutableMessages(messages, msg.TimeTick())
-		s.metrics.UpdateTxnBufSize(s.txnBuffer.Bytes())
-		if s.startupBarrier != nil && s.startupBarrier.matches(msg) && s.startupTxnBuffer == nil {
-			// The producer stops at this barrier until initialization releases the startup barrier.
-			// Publish a detached snapshot before the barrier reaches the consumer.
-			s.startupTxnBuffer = s.txnBuffer.Snapshot()
+	// Ordinary records, including exclusive control operations, share ordering
+	// and deduplication. Pure confirmations need no reorder-buffer entry.
+	ordered := msg.MessageType() != message.MessageTypeTimeTick &&
+		msg.MessageType() != message.MessageTypeMVCCBarrier &&
+		msg.MessageType() != message.MessageTypeRecoveryBarrier
+	if ordered {
+		// Confirmations cover the whole PChannel, including when a broadcast
+		// copy carries its PChannel or control channel as the VChannel.
+		if !confirm && msg.VChannel() != "" && s.readOption.VChannel != "" && s.readOption.VChannel != msg.VChannel() {
+			return nil
 		}
-
-		if len(msgs) > 0 {
-			// Push the confirmed messages into pending queue for consuming.
-			if s.logger.LevelEnabled(mlog.DebugLevel) {
-				for _, m := range msgs {
-					s.logger.Debug(context.TODO(), "push message into pending queue",
-						mlog.Uint64("committedTimeTick", msg.TimeTick()),
-						mlog.FieldMessage(m),
-					)
+		if !s.pushToReorderBuffer(msg, isTailing) {
+			return nil
+		}
+	}
+	if !confirm {
+		return nil
+	}
+	messages := s.reorderBuffer.PopUtilTimeTick(msg.TimeTick())
+	s.metrics.UpdateTimeTickBufSize(s.reorderBuffer.Bytes())
+	msgs := s.txnBuffer.HandleImmutableMessages(messages, msg.TimeTick())
+	s.metrics.UpdateTxnBufSize(s.txnBuffer.Bytes())
+	if !ordered {
+		msgs = append(msgs, msg)
+	}
+	if s.startupBarrier != nil && s.startupBarrier.matches(msg) && s.startupTxnBuffer == nil {
+		s.startupTxnBuffer = s.txnBuffer.Snapshot()
+	}
+	if s.replicaBuffer != nil {
+		if message.IsWALSwitch(msg) {
+			start, err := message.WALSwitchStart(msg)
+			if err != nil {
+				return err
+			}
+			if start.WALName() != msg.WALName() {
+				s.replicaBuffer.ObserveSwitch(msg.TimeTick(), start)
+			}
+		}
+		s.replicaPending = append(s.replicaPending, msgs...)
+		if msg.IsPersisted() {
+			// The buffer may truncate these transactions before a future writer replays them.
+			s.replicaTombstones.Advance(msg.TimeTick())
+			for _, assembled := range s.replicaPending {
+				if transaction, ok := assembled.(message.ImmutableTxnMessage); ok {
+					s.replicaTombstones.Observe(transaction)
 				}
 			}
-			s.pendingQueue.Add(msgs)
+			if msg.MessageType() == message.MessageTypeRecoveryBarrier {
+				s.replicaBuffer.ObserveRecoveryBarrier(msg, s.txnBuffer, s.replicaTombstones)
+			}
+			s.replicaBuffer.Observe(s.replicaPending, msg.TimeTick())
+			if s.replicaObserve != nil {
+				s.replicaObserve(s.replicaPending, msg.TimeTick())
+			}
+			s.replicaPending = nil
 		}
-		if msg.MessageType() != message.MessageTypeTimeTick || msg.IsPersisted() || s.pendingQueue.Len() == 0 {
-			// Keep the legacy scanner contract for TimeTick messages: persisted
-			// TimeTicks and otherwise-empty batches must reach consumers so the
-			// legacy query pipeline can advance tsafe. Other confirmation barriers
-			// are always delivered.
-			s.pendingQueue.Add([]message.ImmutableMessage{msg})
-		}
-		s.metrics.UpdatePendingQueueSize(s.pendingQueue.Bytes())
-		return nil
 	}
+	s.enqueue(msgs)
+	return nil
+}
 
-	// Filtering the vchannel
-	// If the message is not belong to any vchannel, it should be broadcasted to all vchannels.
-	// Otherwise, it should be filtered by vchannel.
-	if msg.VChannel() != "" && s.readOption.VChannel != "" && s.readOption.VChannel != msg.VChannel() {
-		return nil
+// enqueue applies public control-message projection and delivery filters in one
+// place, after ordering and transaction effects have completed.
+func (s *scannerAdaptorImpl) enqueue(msgs []message.ImmutableMessage) {
+	deliver := msgs[:0]
+	for _, msg := range msgs {
+		if !s.deliverWALControl && msg.MessageType() == message.MessageTypeAlterWAL {
+			msg = message.NewTimeTickMessageBuilderV1().
+				WithHeader(&message.TimeTickMessageHeader{}).
+				WithBody(&msgpb.TimeTickMsg{Base: &commonpb.MsgBase{MsgType: commonpb.MsgType_TimeTick, Timestamp: msg.TimeTick()}}).
+				WithAllVChannel().MustBuildMutable().WithTimeTick(msg.TimeTick()).
+				WithLastConfirmed(msg.LastConfirmedMessageID()).IntoImmutableMessage(msg.MessageID())
+		}
+		if s.filterFunc != nil && !s.filterFunc(msg) {
+			continue
+		}
+		// Persisted TimeTicks always reach consumers. Volatile ticks may coalesce
+		// with queued messages, preserving the existing query-pipeline contract.
+		if msg.MessageType() == message.MessageTypeTimeTick && !msg.IsPersisted() && (len(deliver) > 0 || s.pendingQueue.Len() > 0) {
+			continue
+		}
+		deliver = append(deliver, msg)
 	}
-	// otherwise add message into reorder buffer directly.
+	s.pendingQueue.Add(deliver)
+	s.metrics.UpdatePendingQueueSize(s.pendingQueue.Bytes())
+}
+
+// pushToReorderBuffer reports whether the message was accepted for ordering.
+func (s *scannerAdaptorImpl) pushToReorderBuffer(msg message.ImmutableMessage, isTailing bool) bool {
 	pushResult, err := s.reorderBuffer.Push(msg)
 	if err != nil {
 		if errors.Is(err, utility.ErrTimeTickVoilation) {
@@ -437,5 +446,5 @@ func (s *scannerAdaptorImpl) handleUpstream(msg message.ImmutableMessage) error 
 	// Observe the filtered message.
 	s.metrics.UpdateTimeTickBufSize(s.reorderBuffer.Bytes())
 	s.metrics.ObservePassedMessage(isTailing, msg.MessageType(), msg.EstimateSize())
-	return nil
+	return err == nil && !pushResult.Dropped
 }

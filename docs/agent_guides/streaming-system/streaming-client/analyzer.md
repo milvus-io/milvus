@@ -10,6 +10,39 @@ Proxy assembles and forwards requests directly, without a scheduler task or TSO
 allocation. QueryCoord, QueryNode and ManagerClient are not involved in this call
 path. Analyzer calls do not use the DQL task queue or its concurrency limit.
 
+The unpublished request uses two independent oneofs: `source` selects the
+analyzer, and `operation` selects `TokenizeOptions`, `PhraseMatchOptions` or
+`HighlightOptions`.
+`placeholder` is shared input. Tokenization options carry `with_detail` and
+`with_hash`; phrase options carry `query_text`. Responses have a matching
+`result` oneof (`TokenizeResult`, `PhraseMatchResult` or `HighlightResult`) and
+a common business Status. An absent operation is rejected; there is no legacy-field fallback.
+
+Public `ComputePhraseMatchSlop` adapts to this same RunAnalyzer RPC with inline
+parameters. It needs no Coordinator, QueryNode, collection or load state. The
+StreamingNode tokenizes the query once per normalized analyzer name and processes
+data in batches of at most 32 rows and 64 KiB of input. An individually larger
+text is processed alone; this batching introduces no new input limit. Analyzer
+groups are processed sequentially and results retain the original row order, so
+only one group's query tokens and the current data batch are retained. Input and
+output arrays still scale with the request, and a single text's token expansion
+is not capped by the batch budget. Using detailed native positions, execution
+computes the smallest range covering aligned occurrences of all query
+terms. The position calculation matches the legacy Tantivy implementation,
+including repeated terms and stop-word position gaps. A missing term yields
+`is_match=false, slop=-1`; empty query or empty batch yields an empty result.
+Analyzer construction, resource loading and execution failures return business
+Status rather than being treated as non-matches. No new native ABI is needed.
+
+All operations share native tokenization and the same analyzer resource leases.
+Inline resources live until the tokenizer and token streams are destroyed;
+returned token strings and positions are Go-owned, so slop computation retains
+no native pointer. Field operations hold the existing WAL lifetime and runner
+pin through all batches and slop calculations. Each query/data pair uses the same
+named field analyzer, even if the collection schema changes during the request.
+The old QueryCoord/QueryNode ComputePhraseMatchSlop RPCs remain implemented, but
+Proxy no longer calls them.
+
 The request selects one of two sources:
 
 - Inline `analyzer_params`: call the existing handler service without a target
@@ -39,11 +72,15 @@ ready entry. Native code retains parameter and filename validation.
 Inline execution constructs a temporary analyzer and destroys it and each token
 stream on exit. Field execution validates assignment ownership and holds the
 WAL's Working lifetime. FunctionRunnerManager resolves collection ID +
-WAL-vchannel key + field ID using that key's current schema. No Proxy schema
-version is sent or compared. Managed BM25/MinHash analyzers are pinned
-through BatchAnalyze; ordinary analyzer-enabled fields use a copied field schema
-and temporary analyzer. GC before pin returns a transient error; after pin it
-waits for execution. WAL shutdown waits for admitted field analyzer calls through
+WAL-vchannel key + field ID using that key's current schema. Public standalone
+analyzer requests use the current WAL schema. Internal
+rendering supplies optional `read_schema_version`, including zero, to select the
+search schema. The WAL adaptor resolves that exact version and allocates a
+request-scoped function-runner key, released after the operation. Managed
+BM25/MinHash analyzers are pinned
+through the entire operation; ordinary analyzer-enabled fields use one copied
+field schema and temporary analyzer for the operation. GC before pin returns a
+transient error; after pin it waits for execution. WAL shutdown waits for admitted field analyzer calls through
 the existing WAL lifetime. Inline analyzers own their resources, and the existing
 gRPC graceful shutdown waits for their requests to finish; the handler service
 needs no additional shutdown lifecycle. Cancellation is checked before native
@@ -59,7 +96,9 @@ progress.
   reuses `createHandlerAfterStreamingNodeReady` for assignment discovery, error
   reporting and backoff until the caller context ends. Field attempts copy the
   request with the latest assignment. Inline attempts have no PChannel and use
-  the ready-connection picker. Unsupported RPCs return Unimplemented immediately.
+  the ready-connection picker. Unsupported RPCs return Unimplemented immediately. Transport message-size
+  failures also return immediately with their original ResourceExhausted status;
+  transient resource pressure and streaming rate-limit errors retain retries.
 - Analyzer failures (file-resource preparation, parameters, schema admission,
   runner availability and execution) use Milvus Status in the response.
   HandlerClient forwards these responses without retrying or converting them to
@@ -80,7 +119,8 @@ HandlerClient does not interpret business Status or retry business failures.
 Collection identity is pinned before execution: Proxy resolves field/channel
 metadata by the original collection ID, and all streaming recovery attempts retain
 that ID. A same-name drop/recreate cannot redirect a request to the new collection.
-There is no historical schema lookup or schema-version admission check.
+Internal highlighting resolves the exact search schema; an unavailable version
+fails rather than falling back to the latest write schema.
 
 ## Compatibility
 
@@ -107,10 +147,16 @@ a batch of requested `FileResourceInfo` records by IDs or names; it replaces thi
 Metadata is cloned under Coord's metadata lock. Fetching a deleted ID reports a
 system error and cannot silently select a replacement with the same name.
 
-Create/Alter validation forwards `AnalyzerInfo` parameters to StreamingNode;
-there is no resource-ID field in the validation request and no local name
-resolution in Coord. StreamingNode extracts and deduplicates remote names and
-fetches them in one RPC. Inline RunAnalyzer and runtime schemas without IDs use
+When schema DDL recalculates analyzer bindings, RootCoord forwards all effective
+analyzer definitions to StreamingNode.
+An enabled field can run its scalar analyzer directly. Named analyzers become active
+when a BM25 function selects the field. At that point their paths are resolved and
+checked against the current file policy.
+RootCoord marks unchanged definitions from the stored schema and supplies their
+existing resource bindings. StreamingNode pins these resources by ID. For new or
+changed definitions, it extracts and deduplicates remote names and fetches them
+in one RPC. Only IDs actually used during native construction are persisted.
+Inline RunAnalyzer and runtime schemas without IDs use
 the same path. Responses carry complete metadata including IDs, so downloading
 requires no additional ID Fetch. Each call performs its own name query; a delayed
 negative query cannot reject a later request after Add. There is no Resolve RPC.
@@ -212,7 +258,9 @@ stream context; no per-message cancellation protocol is introduced.
 New StreamingNodes require a Coordinator supporting Fetch; the new DDL
 validation path requires StreamingNodes supporting ValidateAnalyzer. Milvus
 upgrades MixCoord before worker nodes. Existing published RPCs remain available;
-an unsupported new RPC surfaces as Unimplemented.
+an unsupported new RPC surfaces as Unimplemented. During a rolling upgrade,
+file admission policy and stored-definition handling follow the selected
+StreamingNode's version until all StreamingNodes have upgraded.
 
 ## Key Packages
 
@@ -222,7 +270,95 @@ an unsupported new RPC surfaces as Unimplemented.
 - `internal/streamingnode/server/wal/adaptor/analyzer.go` — WAL field execution.
 - `internal/util/function/manager.go` — schema selection and runner lifetime.
 - `internal/proxy/impl.go` — SDK adaptation and collection identity.
-- `pkg/proto/streaming.proto` — additive request/response and service method.
+- `pkg/proto/streaming.proto` — analyzer source, operation and result oneofs.
 - `internal/util/fileresource/pull.go` — process-wide analyzer resource manager access.
 - `internal/util/fileresource/analyzer_resource_manager.go` — ID-keyed loading, download flights, resource ownership and idle leases.
 - `internal/rootcoord/file_resource_fetch.go` — Fetch and name resolution.
+
+## Lexical highlighting
+
+After search field retrieval, Proxy sends search/query/corpus texts in the shared
+placeholder, with per-text analyzer names in the field source and layout/fragment
+parameters in `HighlightOptions` (including the extra query-text count).
+Streaming defines its own fragment and row-result messages; the wire protocol
+does not import QueryCoord messages. A Go adapter reuses the existing fragment
+algorithm without changing the legacy GetHighlight API. The source retains the original CollectionID
+and exact search SchemaVersion, including zero. StreamingNode holds one analyzer
+and resource binding through tokenization and `highlight.BuildFragments`, then
+returns only `HighlightResult` fragments. Proxy inserts the display tags. The
+existing DQL highlight task queue remains in use; the legacy QueryNode
+GetHighlight RPC remains available for older callers.
+
+The Highlight operation supports the same inline and field sources as ordinary
+tokenization. It returns no intermediate tokens. The fragment algorithm, corpus
+ordering and byte-to-rune offset conversion are shared with legacy GetHighlight.
+Tokenization still materializes a field task's token working set on SN; this
+change does not impose a token-memory cap. Request texts or unusually large
+fragment outputs can still hit gRPC limits, which fail without size-error retries.
+
+The exact schema binding lasts through each analyzer call. It does not reserve
+schema history between search and highlighting: concurrent DDL/history cleanup
+can make the selected version unavailable. Upgrade SNs to support the Highlight
+operation and exact-schema analysis before activating the new Proxy path. An older
+SN rejects an absent/unknown operation; there is no fallback to detailed tokens.
+
+## Analyzer file security
+
+Directory and byte-limit policies apply at admission: new collection analyzers,
+changed analyzer definitions, inline RunAnalyzer/ComputePhraseMatchSlop, and new
+file-resource registrations. They do not retroactively revoke persisted schemas
+or registered resources when operators change configuration, including on restart,
+index rebuild, WAL recovery, or cache eviction. Unchanged named analyzers retain
+their resource IDs when other schema fields or analyzers change.
+
+Request-selected TLS files use the generic startup-only `tls.allowedPath`,
+defaulting to `<localStorage.path>/tls`. New gRPC tokenizer `ca_cert`, `client_cert`
+and `client_key` reads use this directory and a fixed 1 MiB limit per file.
+The client certificate and key must be supplied together. Custom CA and mTLS
+remain supported; no new HTTPS trust roots are installed.
+
+Local dictionaries use the startup-only `function.analyzer.local_resource_path`,
+defaulting to `<localStorage.path>/analyzer`. New dictionary reads are limited by
+`function.analyzer.max_dict_size` (64 MiB by default). Admission resolves relative
+paths against the appropriate base and requires absolute paths to be descendants.
+Descriptor-relative reads reject traversal, symlinks and non-regular files before
+reading. Text dictionaries stream through a bounded reader; TLS and binary
+Lindera dictionaries use byte snapshots, and Lindera CSV uses a temporary file.
+
+For nodes using prebuilt Lindera system dictionaries, the `lindera/` directory
+is also below `function.analyzer.local_resource_path`. Before upgrading a node
+that used the former default, pin this setting to `/var/lib/milvus/analyzer`
+or provision its `lindera/` directory under the new base, especially on offline nodes.
+
+Create/Alter resolves new relative dictionary and TLS paths to absolute paths in
+the schema before validation and WAL publication. Old definitions remain unchanged,
+including legacy relative paths that use the process working directory. Recovery
+uses the persisted definition, without the current admission directory or limit.
+Only internal schema consumers select this restoration path; client-supplied
+analyzer JSON cannot select it. Native validation enforces admission by default.
+For unchanged definitions RootCoord selects reconstruction with `check_file_access=false`.
+Parser errors remain redacted
+on both paths and must not append dictionary contents or analyzer parameters.
+
+`common.fileResource.allowedPath` bounds new source registrations. Remote sources
+use complete bucket-relative keys, defaulting to `<storage-root>/file_resource`
+(normally `files/file_resource`); they are not rebased or cleaned. Local sources
+use `<localStorage.path>/file_resource` by default, and relative request paths are
+resolved before persisting registration. Registration checks both reported size
+and actual streamed bytes against `common.fileResource.maxFileSize` (256 MiB by
+default). Already registered sources download from their recorded path without
+reapplying the operator directory/size policy. Downloads still bound reads to the
+reported object size and reject size changes without publishing a partial cache.
+The per-node cache remains separate from source directories.
+
+Admission is not a content snapshot or a guarantee that files cannot be replaced.
+Operators must preserve admitted paths and control their contents and permissions;
+TLS credentials should remain outside dictionary/resource trees. Lowering a limit
+or changing a base does not revoke old definitions. Missing or invalid files can
+still fail recovery. CDC carries resolved schema paths and registrations through
+the existing WAL messages; each cluster must provision those paths and contents.
+No new metadata write outside WAL or public protocol field is introduced.
+
+Local stored-snapshot restoration also preserves the admitted analyzer definitions
+and resource bindings. External snapshot imports and client requests carrying
+`preserve_field_ids` remain new admission; neither is proof of local admission.

@@ -32,22 +32,14 @@ namespace {
 
 int64_t
 estimate_timestamp_index_bytes(int64_t num_rows, int64_t num_chunks) {
-    auto num_slices = std::max<int64_t>(1, (num_rows + 4095) / 4096);
+    auto num_slices = std::max<int64_t>(
+        1,
+        (num_rows + (kTimestampIndexSliceRows - 1)) / kTimestampIndexSliceRows);
     return sizeof(TimestampIndex) +
            num_slices *
                static_cast<int64_t>(sizeof(int64_t) * 2 + sizeof(Timestamp)) +
            num_chunks *
                static_cast<int64_t>(sizeof(const Timestamp*) + sizeof(int64_t));
-}
-
-TimestampIndex
-build_timestamp_index(const Timestamp* data, size_t num_rows) {
-    TimestampIndex index;
-    auto min_slice_length = num_rows < 4096 ? 1 : 4096;
-    auto meta = GenerateFakeSlices(data, num_rows, min_slice_length);
-    index.set_length_meta(std::move(meta));
-    index.build_with(data, num_rows);
-    return index;
 }
 
 std::unique_ptr<OffsetMap>
@@ -127,7 +119,7 @@ PkIndexCell::bulk_get_int64_pks_by_offsets(const int64_t* offsets,
 
 TimestampIndexTranslator::TimestampIndexTranslator(
     int64_t segment_id,
-    std::shared_ptr<ChunkedColumnInterface> column,
+    std::shared_ptr<ChunkStorage> column,
     int64_t num_rows,
     const std::string& warmup_policy)
     : segment_id_(segment_id),
@@ -153,10 +145,12 @@ TimestampIndexTranslator::cell_id_of(milvus::cachinglayer::uid_t) const {
     return 0;
 }
 
-std::pair<milvus::cachinglayer::ResourceUsage,
-          milvus::cachinglayer::ResourceUsage>
-TimestampIndexTranslator::estimated_byte_size_of_cell(
-    milvus::cachinglayer::cid_t) const {
+milvus::cachinglayer::LoadingResourceUsage
+TimestampIndexTranslator::estimated_loading_usage(
+    const std::vector<milvus::cachinglayer::cid_t>& cids) const {
+    if (cids.empty()) {
+        return {};
+    }
     return {
         {estimate_timestamp_index_bytes(num_rows_, column_->num_chunks()), 0},
         {0, 0}};
@@ -194,7 +188,7 @@ TimestampIndexTranslator::get_cells(
                       span.row_count(),
                       num_rows_);
         }
-        index = build_timestamp_index(ts_ptr, num_rows_);
+        index = BuildTimestampIndex(ts_ptr, num_rows_);
     } else {
         std::vector<Timestamp> temp(num_rows_);
         size_t offset = 0;
@@ -213,7 +207,7 @@ TimestampIndexTranslator::get_cells(
                       offset,
                       num_rows_);
         }
-        index = build_timestamp_index(temp.data(), num_rows_);
+        index = BuildTimestampIndex(temp.data(), num_rows_);
     }
 
     std::vector<std::pair<milvus::cachinglayer::cid_t,
@@ -229,11 +223,10 @@ TimestampIndexTranslator::meta() {
     return &meta_;
 }
 
-PkIndexTranslator::PkIndexTranslator(
-    int64_t segment_id,
-    std::shared_ptr<ChunkedColumnInterface> column,
-    DataType data_type,
-    bool is_sorted_by_pk)
+PkIndexTranslator::PkIndexTranslator(int64_t segment_id,
+                                     std::shared_ptr<ChunkStorage> column,
+                                     DataType data_type,
+                                     bool is_sorted_by_pk)
     : segment_id_(segment_id),
       column_(std::move(column)),
       data_type_(data_type),
@@ -258,10 +251,12 @@ PkIndexTranslator::cell_id_of(milvus::cachinglayer::uid_t) const {
     return 0;
 }
 
-std::pair<milvus::cachinglayer::ResourceUsage,
-          milvus::cachinglayer::ResourceUsage>
-PkIndexTranslator::estimated_byte_size_of_cell(
-    milvus::cachinglayer::cid_t) const {
+milvus::cachinglayer::LoadingResourceUsage
+PkIndexTranslator::estimated_loading_usage(
+    const std::vector<milvus::cachinglayer::cid_t>& cids) const {
+    if (cids.empty()) {
+        return {};
+    }
     return {{estimate_pk_index_bytes(
                  data_type_, column_->NumRows(), is_sorted_by_pk_),
              0},

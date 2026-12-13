@@ -494,13 +494,19 @@ introduced:
 | Import file type, compaction type (DataCoord) | where DataCoord accepts an import job (`ImportV2` in `datacoord/services.go`, after the duplicate-job check) and where its queue accepts a compaction task (`enqueueCompaction` in `compaction_inspector.go`, after `submitTask`: a full queue makes the trigger plan the same compaction again on its next tick). The import hook counts the job's **distinct** file types once each, not once per file: one job carrying a thousand Parquet files is one use of Parquet |
 | Delegator decisions (`two_stage_search`, `segment_prune`) | execution feature bits the delegator ORs into the results it returns (`delegator.search` after both stages of a two-stage search ran, `PruneSegments` when it removed at least one sealed segment), counted by the Proxy like the segcore bits: once per user request, never on a retry, a recall evaluation or an internal query |
 | `run_analyzer` | `Proxy.RunAnalyzer`, once per client request, whichever QueryNode ends up serving it (a QueryNode-side count repeats on a replica retry) |
+| Operation counters (`snapshot=*`, `file_resource=add`, `running_requests=*`, `truncate_collection`, `schema_change=*`) and `query_function_chains` | the operation counters at the top of the Proxy handler of each RPC (`snapshot_impl.go`, `request_registry.go`, `impl.go`), after the health check where there is one and before any validation; `ListRunningRequests` / `CancelRequests` count on the public handler only, not on the `ListLocalRunningRequests` / `CancelLocalRequests` fan-out MixCoord makes to every Proxy. `query_function_chains` at the start of `queryTask.PreExecute` with the other request fields |
 | QueryNode configuration (`config` group) | read at report time, not counted: `QueryNode.GetFeatureUsage` renders each boolean `queryNode.*` item as `key=true` / `key=false`. A non-refreshable item (`refreshable:"false"` in the paramtable) is reported with the value captured at node init, which is the value the node runs with; a refreshable one with its live value |
 | Loaded state (`loaded` group) | read at report time from QueryCoord's `CollectionManager` and `ReplicaManager`, not counted; collection IDs are resolved against the RootCoord snapshot's `CollectionContext` |
 
 #### Expression counters and the parser cache
 
-`planparserv2` caches parsed expressions by string (`exprCache`, LRU of 1024 entries with a 10-minute
-TTL, `internal/parser/planparserv2/plan_parser_v2.go:30`). A counter placed inside the ANTLR visitor
+`planparserv2` caches expression parse trees and parsing errors by expression string (`exprCache`,
+`internal/parser/planparserv2/expr_cache.go`). Each process using the parser has its own cache,
+controlled by `proxy.exprParseCache.enabled` (default `true`) and
+`proxy.exprParseCache.maxEntries` (default `1024`). These static settings are captured on first use
+and require a restart to change. When enabled, the cache is an LRU with a fixed 10-minute TTL;
+when disabled, no LRU is allocated and expressions are still parsed normally.
+A counter placed inside the ANTLR visitor
 would fire only on cache misses and undercount every repeated expression by orders of magnitude.
 
 Counters therefore hang off the **output** of the parse: one walk over the `planpb.Expr` tree per
@@ -760,6 +766,8 @@ mechanism handles both.
 | `enable_dynamic_field` | `declared` | predicate | schema flag **or** `dynamicfield.enabled` property |
 | `enable_namespace` *(undocumented)* | `declared` | predicate | schema flag **or** namespace property |
 | `nullable` | `declared` | predicate | at least one nullable field |
+| `nullable_vector` | `declared` | predicate | at least one nullable vector field; `nullable` alone does not say which kind of field it is |
+| `element_nullable` | `declared` | predicate | at least one struct array sub-field with `FieldSchema.element_nullable` |
 | `default_value` | `declared` | predicate | at least one field with a default |
 | `auto_id` | `declared` | predicate | primary key is auto-generated |
 | `multi_vector_field` (named) | `declared` | predicate | more than one vector field |
@@ -914,8 +922,8 @@ drift. A plan without the option records nothing, and every recording site is th
 |---|---|---|
 | `filter_exec_path=scalar_index` / `pk_index` / `text_match_index` / `json_shredding` / `brute_force` | `SegmentExpr::EnsureExecPathDetermined`, the one place every expression settles its path | the path a filter expression took on a segment |
 | `filter_exec_path=ngram_index` | the NGRAM phase-one calls, single LIKE and batched LIKE | the NGRAM index served a LIKE; it is chosen outside the path above |
-| `scalar_index_type=BITMAP` / `STL_SORT` / `Trie` / `INVERTED` / `RTREE` / `NGRAM` / `FMINDEX` *(undocumented)* / `json_flat` | the segment's index metadata entry selected for a `scalar_index` path (`IndexCapabilityEntry.family`, the registry key from `index/Families.h`) | which kind of scalar index served it, from the index registry family, never from user input. `HYBRID` has no entry: it is a build-time selector that segcore resolves to a bitmap or inverted reader at load, so a filter it serves reports the reader that ran (the static `index_types` group still counts `HYBRID` index definitions) |
-| `filter_index_declined` | the same place, against the segment's index metadata for the field | the field has a scalar index the expression could have used but it ran on raw data: the operator or literal is one the index does not serve, or a cost guard declined it. On a JSON field only an entry covering the expression's path counts as one it could have used (a flat index routing the path, or a cast index on exactly that path) |
+| `scalar_index_type=BITMAP` / `STL_SORT` / `Trie` / `INVERTED` / `RTREE` / `NGRAM` / `FMINDEX` *(undocumented)* | the segment's index metadata entry selected for a `scalar_index` path (`IndexCapabilityEntry.family`, the registry key from `index/Families.h`) | which kind of scalar index served it, from the index registry family, never from user input. `HYBRID` has no entry: it is a build-time selector that segcore resolves to a bitmap or inverted reader at load, so a filter it serves reports the reader that ran (the static `index_types` group still counts `HYBRID` index definitions). The former JSON flat feature-bit slot remains reserved. |
+| `filter_index_declined` | the same place, against the segment's index metadata for the field | the field has a scalar index the expression could have used but it ran on raw data: the operator or literal is one the index does not serve, or a cost guard declined it. On a JSON field only a typed path index on exactly the expression's path counts as one it could have used. |
 | `expr_cache_hit` | the expression result cache (`TryCacheGet`, `ExprCacheHelper`, and `RawExprCacheAdapter`, which serves a hit without evaluating the wrapped expression and records through its recorder), and the whole-filter cache | a filter result was served from the cache |
 | `interim_index_search` | growing-segment search and the sealed binlog-index branch | the interim index served a vector search |
 | `strict_group_size_effective` | the strict grouping search | its second phase ran: a filtered search per group the first pass left short of `group_size` returned rows |
@@ -1054,6 +1062,34 @@ the two together with `index_types`.
 | `upsert_fields` | fields the upsert carries, buckets `1`, `2-4`, `5-16`, `>16` | yes |
 | `delete_mode=ids` / `delete_mode=filter` | whether the user's delete expression is only a primary-key match, which is how the SDKs send `delete(ids=...)` and which deletes without a query, or a filter the Proxy queries first; classified before any row-level-security predicate is merged in, which would make every delete a filter delete | yes |
 
+#### Operations (counted per call)
+
+| Entry | Signal | Recommend |
+|---|---|---|
+| `query_function_chains` | a Query carrying `function_chains`. A query chain is a scan-stage transform, not a reranker, so it does not count under `reranker=*` | yes |
+| `snapshot=create` / `snapshot=restore` / `snapshot=export` | `CreateSnapshot`; `RestoreSnapshot` and `RestoreExternalSnapshot`; `ExportSnapshot` | yes |
+| `file_resource=add` | `AddFileResource` | yes |
+| `running_requests=list` / `running_requests=cancel` | `ListRunningRequests`, `CancelRequests` | yes |
+| `truncate_collection` | `TruncateCollection` | yes |
+| `schema_change=add_field` / `alter_schema` / `alter_function` | `AddCollectionField` and `AddCollectionStructField`; `AlterCollectionSchema`; `AlterCollectionFunction` | yes |
+
+Every other request counter names an option inside a request. These name a call, and they exist
+because the question asked of them is "has this instance ever used the feature", which the metadata
+cannot answer: a snapshot that was created and dropped leaves nothing to count, and listing running
+requests or truncating a collection leaves nothing at all. An object count would read zero for an
+instance that uses snapshots every night and keeps none. They follow the rule of the other request
+counters: counted when the client asks, whether or not the server then accepts the call.
+
+This is a closed list, not a counter per RPC. An RPC is left out when the metadata already shows the
+result (`CreateIndex`, `CreateAlias`, `AlterCollection`, `AlterCollectionField`), when it is called by
+a Milvus component or the control plane rather than a user (`CreateReplicateStream`,
+`UpdateReplicateConfiguration`; replication also has its own metrics in `pkg/metrics/cdc_metrics.go`),
+when it is an operational or read-only call (`Flush`, `LoadBalance`, the `Describe*` / `List*` /
+`Get*` family), or when this tree does not serve it (the row-level-security RPCs return "RLS is not
+supported"; `Prewarm` has no Proxy handler; `AddCollectionFunction` and `DropCollectionFunction` are
+rejected as no longer supported). Role, grant and privilege-group counts stay out for the reason given
+under `objects`.
+
 `output_fields=vector` and the two `auth_method` entries were added after the first review round, at the
 request of the Cloud side, which wanted "does this client read raw vectors" and "API key or username and
 password" per instance. The report answers both per instance; the daily and weekly shape, and any ratio,
@@ -1116,6 +1152,43 @@ go test ./internal/featureusage/ -run TestReportSurfaceIsStable -update-surface
 
 and the updated file is committed with the change. The set of reported QueryNode
 configuration keys is pinned the same way, in the QueryNode test.
+
+### New request fields are pinned too
+
+The report surface test protects counters that exist; it cannot notice one that
+was never written. Request counters are added by hand, so a feature that adds a
+request field reaches users whether or not anybody counts it.
+`internal/featureusage/testdata/request_surface.golden` lists every field and
+every enum value reachable from the input message of each `MilvusService` RPC
+and from `planpb.PlanNode`, recursing into `milvus.proto.*` messages. It leaves
+out `common.MsgBase`, whose `MsgType` enum grows with internal message types.
+`TestRequestSurfaceIsStable` fails when a milvus-proto bump or a `plan.proto`
+change adds or removes a line, and whoever makes that change decides:
+
+- **A user-facing feature.** Add a counter: an id and a name in
+  `internal/featureusage/counters.go`, a hook where the request is already
+  parsed (see "Where the counting hooks live"), and a request in the
+  integration suite that drives it, which the acceptance gate requires.
+- **Not a feature** (plumbing, a management RPC). Nothing beyond regenerating.
+
+Either way `go test ./internal/featureusage/ -update-surface` rewrites both
+golden files. No per-field record of the decision is kept: the diff of the two
+files is the record. A filter in the root `OWNERS` adds a required reviewer to
+any change of `internal/featureusage/testdata/*.golden`. That filter only
+requests the review (prow's blunderbuss plugin adds the reviewer; approval still
+comes from `maintainers`), so the failing test is the gate and the review
+request is the reminder.
+
+Replayed over the eight milvus-proto bumps on master between 2026-08-12 and
+2026-11-06, seven change the milvus-proto part of the surface, by 1 to 22 lines
+each. Among those lines are `UpsertRequest.write_condition`, which #54697 later
+counted, and `QueryRequest.function_chains`, `CancelRequestsRequest` and
+`ListRunningRequestsRequest`, which nothing counted until the audit that came with this test
+(see "Operations (counted per call)").
+
+It does not catch features passed as `KeyValuePair` strings (index parameters,
+collection properties; D9's allowlist test covers the official ones) or
+behavior changes that touch no proto.
 
 ### Integration suite
 
@@ -1708,7 +1781,7 @@ it is still in use"; `last_used_at` answers that without destroying data or addi
 - `internal/metastore/model/collection.go`, `internal/metastore/model/index.go` — the metadata walked
 - `internal/rootcoord/meta_table.go` — `FeatureUsageSnapshot`, `listCollectionFromCache` (the per-database scan it replaces)
 - `internal/proxy/dql/search_util.go` — `parseSearchInfo`, `parseGroupByInfo`, `parseRankParams`; `internal/proxy/dql/util_dql.go:174` — `translateOutputFields`
-- `internal/parser/planparserv2/plan_parser_v2.go:30` — `exprCache`
+- `internal/parser/planparserv2/expr_cache.go` — `exprCache` and its static enablement/capacity controls
 - `internal/util/function/rerank/function_score.go` — built-in rerank function names; `GetRerankName` returns a lowercased user string
 - `internal/proxy/dql/rerank_meta.go:119` (`newRerankMetaFromLegacy`), reached through `selectHybridRerankMeta` (`internal/proxy/dql/function_chain_validator.go:54`, called at `internal/proxy/dql/task_search.go:685`) — legacy `rank_params` passed through unvalidated
 - `pkg/metrics/proxy_metrics.go` — `proxyCollectionScopedMetrics`, `CleanupProxyCollectionMetrics`, and the leak history recorded above them; `internal/proxy/impl.go:280` — the `DropCollection` cleanup hook

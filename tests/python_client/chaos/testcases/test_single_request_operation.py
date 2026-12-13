@@ -35,10 +35,12 @@ from chaos.checker import (
     TextMatchChecker,
     UpsertChecker,
 )
+from chaos.recovery_continuation import RecoveryContinuationChecker
 from common.common_type import CaseLabel
 from common.milvus_sys import MilvusSys
 from delayed_assert import assert_expectations
 from pymilvus import connections, utility
+from utils.util_common import parse_duration_seconds
 from utils.util_k8s import get_milvus_instance_name, wait_pods_ready
 from utils.util_log import test_log as log
 
@@ -94,6 +96,10 @@ class TestOperations(TestBase):
         self.enable_import = enable_import
         self.minio_endpoint = f"{minio_host}:9000"
         self.bucket_name = minio_bucket
+        yield
+        checker = self.health_checkers.get(Op.recovery_continuation)
+        if checker is not None:
+            checker.close()
 
     def init_health_checkers(self, collection_name=None):
         c_name = collection_name
@@ -126,6 +132,7 @@ class TestOperations(TestBase):
             checkers[Op.bulk_insert] = BulkInsertChecker(
                 collection_name=c_name, bucket_name=self.bucket_name, minio_endpoint=self.minio_endpoint
             )
+        checkers[Op.recovery_continuation] = RecoveryContinuationChecker()
         self.health_checkers = checkers
 
     @pytest.mark.tags(CaseLabel.L3)
@@ -133,24 +140,26 @@ class TestOperations(TestBase):
         # start the monitor threads to check the milvus ops
         log.info("*********************Test Start**********************")
         log.info(connections.get_connection_addr("default"))
+        request_duration_seconds = parse_duration_seconds(request_duration)
         event_records = EventRecords()
         c_name = None
         event_records.insert("init_health_checkers", "start")
         self.init_health_checkers(collection_name=c_name)
+        recovery_checker = self.health_checkers[Op.recovery_continuation]
         event_records.insert("init_health_checkers", "finished")
         tasks = cc.start_monitor_threads(self.health_checkers)
         try:
             log.info("*********************Load Start**********************")
             # wait request_duration
-            request_duration = request_duration.replace("h", "*3600+").replace("m", "*60+").replace("s", "")
-            if request_duration[-1] == "+":
-                request_duration = request_duration[:-1]
-            request_duration = eval(request_duration)
+            step_seconds = int(request_duration_seconds) // 10
             for i in range(10):
-                sleep(request_duration // 10)
+                sleep(step_seconds)
                 # add an event so that the chaos can start to apply
                 if i == 3:
-                    event_records.insert("init_chaos", "ready")
+                    remaining_steps = 10 - (i + 1)
+                    event_records.insert(
+                        "init_chaos", "ready", deadline_ts=time.time() + remaining_steps * step_seconds
+                    )
                 for checker in self.health_checkers.values():
                     checker.check_result()
             if is_check:
@@ -160,7 +169,10 @@ class TestOperations(TestBase):
             wait_pods_ready(self.milvus_ns, f"app.kubernetes.io/instance={self.release_name}")
             time.sleep(60)
         finally:
-            cc.stop_monitor_threads(self.health_checkers, tasks)
+            alive = cc.stop_monitor_threads(self.health_checkers, tasks)
+        assert not alive, f"Checker threads did not stop: {alive}"
+        # Integrity failures are fatal even when availability statistics are disabled.
+        recovery_checker.verify()
         ra = ResultAnalyzer()
         ra.get_stage_success_rate()
         ra.show_result_table()

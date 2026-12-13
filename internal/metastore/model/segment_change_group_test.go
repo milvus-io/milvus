@@ -17,10 +17,34 @@
 package model
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestSegmentChangeGroupSortLineageCodec(t *testing.T) {
+	g := testGroup()
+	g.InitialSegmentIDs = []int64{1001, 1002}
+	g.NewSegmentIDs = []int64{1101, 1002}
+	g.SortJobs = map[int64]SegmentChangeSortJob{5001: {InputSegmentID: 1001, OutputSegmentID: 1101}}
+	encoded, err := MarshalSegmentChangeGroup(g)
+	require.NoError(t, err)
+	decoded, err := UnmarshalSegmentChangeGroup(encoded)
+	require.NoError(t, err)
+	require.Equal(t, g, decoded)
+	cloned := g.Clone()
+	cloned.InitialSegmentIDs[0] = 999
+	cloned.SortJobs[5001] = SegmentChangeSortJob{InputSegmentID: 999, OutputSegmentID: 1101}
+	require.Equal(t, int64(1001), g.InitialSegmentIDs[0])
+	require.Equal(t, int64(1001), g.SortJobs[5001].InputSegmentID)
+	corrupt := bytes.Replace(encoded, []byte(`"inputSegmentID":1001`), []byte(`"inputSegmentID":999`), 1)
+	require.NotEqual(t, encoded, corrupt)
+	_, err = UnmarshalSegmentChangeGroup(corrupt)
+	require.Error(t, err, "an unrooted private sort must fail recovery rather than claim foreign data")
+	g.SortJobs[5002] = SegmentChangeSortJob{InputSegmentID: 1101, OutputSegmentID: 1001}
+	require.Error(t, g.Validate(), "allocated segment IDs cannot form a lineage cycle")
+}
 
 func testGroup() *SegmentChangeGroup {
 	return &SegmentChangeGroup{
@@ -81,7 +105,9 @@ func TestSegmentChangeGroup_CanTransitionTo(t *testing.T) {
 		{"ready to committed", SegmentChangeStateReady, SegmentChangeStateCommitted, true},
 		{"ready to failed", SegmentChangeStateReady, SegmentChangeStateFailed, true},
 		{"ready to ready (idempotent)", SegmentChangeStateReady, SegmentChangeStateReady, true},
-		{"ready back to staged is illegal", SegmentChangeStateReady, SegmentChangeStateStaged, false},
+		// D2 (R5): a READY group whose member readiness regressed before publish
+		// goes back to STAGED for re-evaluation ("abort back to STAGED").
+		{"ready back to staged (R5 regression)", SegmentChangeStateReady, SegmentChangeStateStaged, true},
 		{"committed replay", SegmentChangeStateCommitted, SegmentChangeStateCommitted, true},
 		{"committed to staged is illegal", SegmentChangeStateCommitted, SegmentChangeStateStaged, false},
 		{"failed replay", SegmentChangeStateFailed, SegmentChangeStateFailed, true},
@@ -114,10 +140,12 @@ func TestSegmentChangeGroup_Validate(t *testing.T) {
 		g.CollectionID = 0
 		require.Error(t, g.Validate())
 	})
-	t.Run("no new segments", func(t *testing.T) {
+	t.Run("no outputs", func(t *testing.T) {
 		g := testGroup()
 		g.NewSegmentIDs = nil
-		require.Error(t, g.Validate())
+		require.NoError(t, g.Validate(), "a compaction may retire parents without producing rows")
+		g.SupersededSegmentIDs = nil
+		require.NoError(t, g.Validate(), "an empty import may complete as a no-op")
 	})
 	t.Run("invalid member id", func(t *testing.T) {
 		g := testGroup()
@@ -162,4 +190,13 @@ func TestSegmentChangeGroup_MarshalRoundTrip(t *testing.T) {
 func TestUnmarshalSegmentChangeGroup_Corrupt(t *testing.T) {
 	_, err := UnmarshalSegmentChangeGroup([]byte("not-json"))
 	require.Error(t, err)
+}
+
+func TestSegmentChangeSourcePreservesLogicalData(t *testing.T) {
+	for source, want := range map[SegmentChangeSource]bool{
+		SegmentChangeSourceSortCompaction: true, SegmentChangeSourceMixCompaction: true, SegmentChangeSourceClustering: true, SegmentChangeSourceForceMerge: true, SegmentChangeSourceStorageVersion: true,
+		SegmentChangeSourceImportJob: false, SegmentChangeSourceCopySegment: false, SegmentChangeSourceExternalRefresh: false, SegmentChangeSourceCDCReplicated: false, SegmentChangeSourceBumpSchema: false, 99: false,
+	} {
+		require.Equal(t, want, source.PreservesLogicalData(), source.String())
+	}
 }

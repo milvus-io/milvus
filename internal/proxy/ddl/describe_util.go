@@ -26,6 +26,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -81,11 +82,10 @@ func ProjectDescribeCollectionSchema(source *schemapb.CollectionSchema, sourceSh
 		Version:            source.GetVersion(),
 		ExternalSource:     source.GetExternalSource(),
 		ExternalSpec:       source.GetExternalSpec(),
-		EnableNamespace:    source.GetEnableNamespace(),
 	}
 
 	for _, field := range source.GetFields() {
-		if field.GetIsDynamic() || field.GetName() == common.NamespaceFieldName ||
+		if field.GetIsDynamic() ||
 			field.GetFieldID() < common.StartOfUserFieldID {
 			continue
 		}
@@ -100,8 +100,12 @@ func ProjectDescribeCollectionSchema(source *schemapb.CollectionSchema, sourceSh
 	// Struct field names are restored in place, so these messages must always be
 	// detached from both RootCoord's response and MetaCache's canonical schema.
 	for _, field := range source.GetStructArrayFields() {
-		projected.StructArrayFields = append(projected.StructArrayFields,
-			proto.Clone(field).(*schemapb.StructArrayFieldSchema))
+		cloned := proto.Clone(field).(*schemapb.StructArrayFieldSchema)
+		// Strip internal added-child provenance while keeping ArrayTextMatchKey so backups retain text-match admission.
+		for _, sub := range cloned.GetFields() {
+			sub.TypeParams = schemautil.StripInternalStructSubFieldParams(sub.GetTypeParams())
+		}
+		projected.StructArrayFields = append(projected.StructArrayFields, cloned)
 	}
 
 	if err := restoreStructFieldNames(projected); err != nil {

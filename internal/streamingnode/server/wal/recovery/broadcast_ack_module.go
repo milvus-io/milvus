@@ -9,12 +9,12 @@ import (
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 )
@@ -23,6 +23,8 @@ const broadcastAckRetryInterval = 200 * time.Millisecond
 
 type broadcastAckModule struct {
 	runtime    moduleapi.Runtime
+	staging    atomic.Bool
+	admission  atomic.Pointer[replica.PersistenceAdmission]
 	ctx        context.Context
 	cancel     context.CancelFunc
 	retryDelay time.Duration
@@ -63,7 +65,8 @@ func (m *broadcastAckModule) Accept(
 	task := &broadcastAckTask{
 		module:       m,
 		owner:        owner,
-		resourceKeys: normalizeBroadcastAckResourceKeys(owner.Message().BroadcastHeader().ResourceKeys.Collect()),
+		vchannel:     owner.Message().VChannel(),
+		pchannelWide: owner.Message().IsPChannelLevel(),
 	}
 	m.ackTaskMu.Lock()
 	m.ackTasks = append(m.ackTasks, task)
@@ -71,7 +74,7 @@ func (m *broadcastAckModule) Accept(
 	owner.RegisterExclusiveCallback(func() {
 		task.poisoned = owner.IsPoisoned()
 		if task.poisoned {
-			// Release payload memory, but keep this task as a resource-ordering
+			// Release payload memory, but keep this task as a shard-ordering
 			// blocker. Failed local work must not be acknowledged to the coordinator.
 			owner.Release()
 		}
@@ -99,8 +102,22 @@ func (m *broadcastAckModule) wakeDispatcher() {
 	}
 }
 
+func (m *broadcastAckModule) setStaging(staging bool) {
+	if m.staging.Swap(staging) && !staging {
+		m.wakeDispatcher()
+	}
+}
+
+func (m *broadcastAckModule) setAdmission(admission *replica.PersistenceAdmission) {
+	m.admission.Store(admission)
+}
+
+func (m *broadcastAckModule) beginPersistence(ctx context.Context) (context.Context, func(), bool) {
+	return m.admission.Load().Begin(ctx)
+}
+
 func (m *broadcastAckModule) dispatchReadyTasks() {
-	if m.runtime.Scheduler == nil || m.ctx.Err() != nil {
+	if m.ctx.Err() != nil || m.staging.Load() {
 		return
 	}
 
@@ -120,29 +137,13 @@ func (m *broadcastAckModule) dispatchReadyTasks() {
 	m.ackTaskMu.Unlock()
 
 	for _, task := range readyTasks {
-		m.runtime.Scheduler.Submit(task)
-	}
-}
-
-func (m *broadcastAckModule) retry(task *broadcastAckTask) {
-	if !m.beginWorker() {
-		return
-	}
-	go func() {
-		defer m.workerWG.Done()
-		timer := time.NewTimer(m.retryDelay)
-		defer timer.Stop()
-		select {
-		case <-timer.C:
-			m.ackTaskMu.Lock()
-			if !task.completed {
-				task.inFlight = false
-			}
-			m.ackTaskMu.Unlock()
-			m.wakeDispatcher()
-		case <-m.ctx.Done():
+		if m.beginWorker() {
+			go func() {
+				defer m.workerWG.Done()
+				task.execute(m.ctx)
+			}()
 		}
-	}()
+	}
 }
 
 func (m *broadcastAckModule) Close() {
@@ -187,62 +188,65 @@ func (m *broadcastAckModule) compactCompletedTasksLocked() {
 type broadcastAckTask struct {
 	module       *broadcastAckModule
 	owner        message.OwnedImmutableMessage
-	resourceKeys []message.ResourceKey
+	vchannel     string
+	pchannelWide bool
 	exclusive    atomic.Bool
 	poisoned     bool // Published by exclusive.Store after the last consumer releases.
 	inFlight     bool
 	completed    bool
 }
 
-func (t *broadcastAckTask) Execute(ctx context.Context) error {
-	if err := ackLegacyCommitImport(ctx, t.owner.Message()); err != nil {
-		t.module.retry(t)
-		return nil
-	}
-	if err := t.module.ack(ctx, t.owner.Message()); err != nil {
-		t.module.retry(t)
-		return nil
-	}
-	t.owner.Release()
-	t.module.finishTask(t)
-	return nil
-}
-
-func normalizeBroadcastAckResourceKeys(keys []message.ResourceKey) []message.ResourceKey {
-	if len(keys) == 0 {
-		return []message.ResourceKey{message.NewExclusiveClusterResourceKey()}
-	}
-	for _, key := range keys {
-		if key.Domain == message.NewSharedClusterResourceKey().Domain {
-			return keys
+// execute owns no NodeScheduler slot. The same shard stays queued through retry,
+// while CChannel and other shards can finish the prerequisites this ACK needs.
+func (t *broadcastAckTask) execute(ctx context.Context) {
+	_ = retry.Handle(ctx, func() (bool, error) {
+		runCtx, done, admitted := t.module.beginPersistence(ctx)
+		if !admitted {
+			return false, context.Canceled
 		}
-	}
-	return append(keys, message.NewSharedClusterResourceKey())
+		defer done()
+
+		// Historical business-channel CommitImport must finish its RPC before ACK.
+		msg := t.owner.Message()
+		err := ackLegacyCommitImport(runCtx, msg)
+		if err == nil {
+			err = t.module.ack(runCtx, msg)
+		}
+		if canceled := runCtx.Err(); canceled != nil {
+			return false, canceled
+		}
+		if err != nil {
+			return true, err
+		}
+
+		// Drain must observe the fence and owner release before this attempt leaves admission.
+		if message.IsAckBarrier(msg) {
+			if t.pchannelWide {
+				t.module.runtime.FlushBarrier.ReleasePChannel(msg.TimeTick())
+			} else if !funcutil.IsControlChannel(t.vchannel) {
+				t.module.runtime.FlushBarrier.Release(t.vchannel, msg.TimeTick())
+			}
+		}
+		t.owner.Release()
+		t.module.finishTask(t)
+		return false, nil
+	}, retry.AttemptAlways(), retry.Sleep(t.module.retryDelay))
 }
 
 func hasEarlierBroadcastAckConflict(earlier []*broadcastAckTask, task *broadcastAckTask) bool {
 	for _, candidate := range earlier {
-		if broadcastAckResourceKeysConflict(candidate.resourceKeys, task.resourceKeys) {
+		if candidate.completed {
+			continue
+		}
+		if candidate.pchannelWide || task.pchannelWide {
+			return true
+		}
+		if candidate.vchannel == task.vchannel {
 			return true
 		}
 	}
 	return false
 }
-
-func broadcastAckResourceKeysConflict(left, right []message.ResourceKey) bool {
-	for _, leftKey := range left {
-		for _, rightKey := range right {
-			if leftKey.Domain == rightKey.Domain &&
-				leftKey.Key == rightKey.Key &&
-				(!leftKey.Shared || !rightKey.Shared) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-var _ nodescheduler.Task = (*broadcastAckTask)(nil)
 
 // ackLegacyCommitImport preserves the old flusher's completion owner when a
 // new StreamingNode replays an old CommitImport. Keep the message owner until

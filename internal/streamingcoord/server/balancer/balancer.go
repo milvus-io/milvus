@@ -51,11 +51,11 @@ type Balancer interface {
 	// UpdateBalancePolicy update the balance policy.
 	UpdateBalancePolicy(ctx context.Context, req *streamingpb.UpdateWALBalancePolicyRequest) (*streamingpb.UpdateWALBalancePolicyResponse, error)
 
+	// TransferChannels moves WALs and waits for confirmed target assignments.
+	TransferChannels(ctx context.Context, req TransferChannelsRequest) error
+
 	// ReplicateRole returns the replicate role of the balancer.
 	ReplicateRole() replicateutil.Role
-
-	// WaitUntilWALbasedDDLReady waits until the WAL based DDL is ready.
-	WaitUntilWALbasedDDLReady(ctx context.Context) error
 
 	// WaitUntilSchemaDropReady waits until schema-drop DDL can be accepted.
 	WaitUntilSchemaDropReady(ctx context.Context) error
@@ -85,13 +85,6 @@ type Balancer interface {
 	// Trigger is a hint to trigger a balance.
 	Trigger(ctx context.Context) error
 
-	// SetFileResourceChecker sets the file resource checker.
-	SetFileResourceChecker(checker FileResourceChecker)
-
 	// Close close the balancer.
 	Close()
-}
-
-type FileResourceChecker interface {
-	CheckNodeSynced(nodeID int64) bool
 }

@@ -94,14 +94,7 @@ PhyBinaryRangeFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
             break;
         }
         case DataType::VARCHAR: {
-            if (segment_->type() == SegmentType::Growing &&
-                !storage::MmapManager::GetInstance()
-                     .GetMmapConfig()
-                     .growing_enable_mmap) {
-                result = ExecRangeVisitorImpl<std::string>(context);
-            } else {
-                result = ExecRangeVisitorImpl<std::string_view>(context);
-            }
+            result = ExecRangeVisitorImpl<std::string_view>(context);
             break;
         }
         case DataType::JSON: {
@@ -125,44 +118,32 @@ PhyBinaryRangeFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
                                JsonNumericBoundRequiresPreciseInt64Comparison(
                                    expr_->upper_val_));
 
-            // Keep sparse JsonFlat offset batches candidate-local when raw
-            // JSON is resident.  An index-only segment cannot use the generic
-            // JSON reverse-lookup path, so it must query the typed JsonFlat
-            // executor and gather the requested rows instead.
-            const bool use_json_flat_raw_offsets =
-                exec_path_ == ExprExecPath::ScalarIndex && has_offset_input_ &&
-                PinnedJsonIndexIsFlat() && num_data_chunk_ > 0;
-            if (exec_path_ == ExprExecPath::ScalarIndex &&
-                !use_json_flat_raw_offsets) {
+            if (exec_path_ == ExprExecPath::ScalarIndex) {
                 if (is_numeric) {
-                    if (!use_double && PinnedJsonIndexIsFlat()) {
-                        result = ExecRangeVisitorImplForIndex<int64_t>(input);
+                    proto::plan::GenericValue double_lower_val;
+                    if (lower_type ==
+                        proto::plan::GenericValue::ValCase::kInt64Val) {
+                        double_lower_val.set_float_val(
+                            static_cast<double>(expr_->lower_val_.int64_val()));
                     } else {
-                        proto::plan::GenericValue double_lower_val;
-                        if (lower_type ==
-                            proto::plan::GenericValue::ValCase::kInt64Val) {
-                            double_lower_val.set_float_val(static_cast<double>(
-                                expr_->lower_val_.int64_val()));
-                        } else {
-                            double_lower_val.set_float_val(
-                                expr_->lower_val_.float_val());
-                        }
-                        proto::plan::GenericValue double_upper_val;
-                        if (upper_type ==
-                            proto::plan::GenericValue::ValCase::kInt64Val) {
-                            double_upper_val.set_float_val(static_cast<double>(
-                                expr_->upper_val_.int64_val()));
-                        } else {
-                            double_upper_val.set_float_val(
-                                expr_->upper_val_.float_val());
-                        }
-
-                        lower_arg_.SetValue<double>(double_lower_val);
-                        upper_arg_.SetValue<double>(double_upper_val);
-                        arg_inited_ = true;
-
-                        result = ExecRangeVisitorImplForIndex<double>(input);
+                        double_lower_val.set_float_val(
+                            expr_->lower_val_.float_val());
                     }
+                    proto::plan::GenericValue double_upper_val;
+                    if (upper_type ==
+                        proto::plan::GenericValue::ValCase::kInt64Val) {
+                        double_upper_val.set_float_val(
+                            static_cast<double>(expr_->upper_val_.int64_val()));
+                    } else {
+                        double_upper_val.set_float_val(
+                            expr_->upper_val_.float_val());
+                    }
+
+                    lower_arg_.SetValue<double>(double_lower_val);
+                    upper_arg_.SetValue<double>(double_upper_val);
+                    arg_inited_ = true;
+
+                    result = ExecRangeVisitorImplForIndex<double>(input);
                 } else if (lower_type ==
                            proto::plan::GenericValue::ValCase::kStringVal) {
                     result = ExecRangeVisitorImplForIndex<std::string>(input);
@@ -315,7 +296,7 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForJsonPreciseNumeric(
         processed_size = ProcessDataByOffsets<milvus::Json>(
             execute_sub_batch, std::nullptr_t{}, input, res, valid_res);
     } else {
-        processed_size = ProcessDataChunks<milvus::Json>(
+        processed_size = ProcessDataByScan<milvus::Json>(
             execute_sub_batch, std::nullptr_t{}, res, valid_res);
     }
     AssertInfo(processed_size == real_batch_size,
@@ -366,10 +347,9 @@ PhyBinaryRangeFilterExpr::PreCheckOverflow(HighPrecisionType& val1,
         [this, batch_size](OffsetVector* input) -> ColumnVectorPtr {
         TargetBitmap valid_res;
         if (expr_->column_.element_level_) {
-            valid_res = TargetBitmap(batch_size, true);
-            if (input == nullptr) {
-                MoveCursor();
-            }
+            // A null element stays UNKNOWN. Without input this consumes the
+            // batch.
+            valid_res = ProcessElementValidity(input, batch_size);
         } else if (input != nullptr) {
             valid_res =
                 ProcessChunksForValidByOffsets<T>(UseIndexCursor(), *input);
@@ -444,10 +424,6 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForIndex(OffsetVector* input) {
             return func(reader, val1, val2, lower_inclusive, upper_inclusive);
         };
     if (input != nullptr) {
-        if (PinnedJsonIndexIsFlat()) {
-            return ProcessIndexChunksAndGatherByOffsets<T>(
-                execute_sub_batch, *input, val1, val2);
-        }
         if (cached_result_ == nullptr) {
             const auto* reader = PredicateReader<ReaderType>();
             AssertInfo(reader != nullptr, "invalid scalar predicate type");
@@ -592,14 +568,10 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForData(EvalCtx& context) {
         processed_cursor += size;
     };
 
-    SkipChunkFn skip_index_func;
+    SkipPredicate skip_index_func;
     if (CanUseSkipFilter(is_nullable_, null_rejecting_)) {
-        skip_index_func = [val1, val2, lower_inclusive, upper_inclusive](
-                              const FieldSkipMetricsView& view,
-                              int64_t chunk_id) {
-            return view.CanSkipBinaryRange<T>(
-                chunk_id, val1, val2, lower_inclusive, upper_inclusive);
-        };
+        skip_index_func = FieldSkipMetricsView::BinaryRange<T>(
+            val1, val2, lower_inclusive, upper_inclusive);
     }
     int64_t processed_size;
     if (has_offset_input_) {
@@ -625,10 +597,10 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForData(EvalCtx& context) {
     } else {
         if (expr_->column_.element_level_) {
             // For element-level filtering without offset input (brute force)
-            processed_size = ProcessDataChunksForElementLevel<T>(
+            processed_size = ProcessElementLevelByScan<T>(
                 execute_sub_batch, skip_index_func, res, valid_res, val1, val2);
         } else {
-            processed_size = ProcessDataChunks<T>(
+            processed_size = ProcessDataByScan<T>(
                 execute_sub_batch, skip_index_func, res, valid_res, val1, val2);
         }
     }
@@ -772,7 +744,7 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForJson(EvalCtx& context) {
                                                             val1,
                                                             val2);
     } else {
-        processed_size = ProcessDataChunks<milvus::Json>(
+        processed_size = ProcessDataByScan<milvus::Json>(
             execute_sub_batch, std::nullptr_t{}, res, valid_res, val1, val2);
     }
     AssertInfo(processed_size == real_batch_size,
@@ -1030,16 +1002,23 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForArray(EvalCtx& context) {
     const ValueType& val1 = lower_arg_.GetValue<ValueType>();
     const ValueType& val2 = upper_arg_.GetValue<ValueType>();
 
-    int index = -1;
-    if (expr_->column_.nested_path_.size() > 0) {
-        index = std::stoi(expr_->column_.nested_path_[0]);
-    }
+    int index = ParseArraySubscript(expr_->column_.nested_path_);
 
+    if (is_nested_array_field_) {
+        ThrowInfo(ErrorCode::Unsupported,
+                  "nested ARRAY field {} does not support element range "
+                  "predicates",
+                  field_id_.get());
+    }
     size_t processed_cursor = 0;
-    auto execute_sub_batch =
-        [ lower_inclusive, upper_inclusive, &processed_cursor, &
-          bitmap_input ]<FilterType filter_type = FilterType::sequential>(
-            const milvus::ArrayView* data,
+    auto make_sub_batch = [&]<typename ArrayType>() {
+        return [
+            lower_inclusive,
+            upper_inclusive,
+            &processed_cursor,
+            &bitmap_input
+        ]<FilterType filter_type = FilterType::sequential>(
+            const ArrayType* data,
             ValidityView valid_data,
             const int32_t* offsets,
             const int size,
@@ -1048,96 +1027,95 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForArray(EvalCtx& context) {
             const ValueType& val1,
             const ValueType& val2,
             int index) {
-        AssertInfo(index >= 0,
-                   "array element range predicate requires nested path");
-        // If data is nullptr, this chunk was skipped by SkipIndex.
-        // We only need to update processed_cursor for bitmap_input indexing.
-        if (data == nullptr) {
+            AssertInfo(index >= 0,
+                       "array element range predicate requires nested path");
+            // If data is nullptr, this chunk was skipped by SkipIndex.
+            // We only need to update processed_cursor for bitmap_input indexing.
+            if (data == nullptr) {
+                processed_cursor += size;
+                return;
+            }
+            if (lower_inclusive && upper_inclusive) {
+                BinaryRangeElementFuncForArray<ValueType,
+                                               true,
+                                               true,
+                                               filter_type,
+                                               ArrayType>
+                    func;
+                func(val1,
+                     val2,
+                     index,
+                     data,
+                     valid_data,
+                     size,
+                     res,
+                     valid_res,
+                     bitmap_input,
+                     processed_cursor,
+                     offsets);
+            } else if (lower_inclusive && !upper_inclusive) {
+                BinaryRangeElementFuncForArray<ValueType,
+                                               true,
+                                               false,
+                                               filter_type,
+                                               ArrayType>
+                    func;
+                func(val1,
+                     val2,
+                     index,
+                     data,
+                     valid_data,
+                     size,
+                     res,
+                     valid_res,
+                     bitmap_input,
+                     processed_cursor,
+                     offsets);
+
+            } else if (!lower_inclusive && upper_inclusive) {
+                BinaryRangeElementFuncForArray<ValueType,
+                                               false,
+                                               true,
+                                               filter_type,
+                                               ArrayType>
+                    func;
+                func(val1,
+                     val2,
+                     index,
+                     data,
+                     valid_data,
+                     size,
+                     res,
+                     valid_res,
+                     bitmap_input,
+                     processed_cursor,
+                     offsets);
+
+            } else {
+                BinaryRangeElementFuncForArray<ValueType,
+                                               false,
+                                               false,
+                                               filter_type,
+                                               ArrayType>
+                    func;
+                func(val1,
+                     val2,
+                     index,
+                     data,
+                     valid_data,
+                     size,
+                     res,
+                     valid_res,
+                     bitmap_input,
+                     processed_cursor,
+                     offsets);
+            }
             processed_cursor += size;
-            return;
-        }
-        if (lower_inclusive && upper_inclusive) {
-            BinaryRangeElementFuncForArray<ValueType, true, true, filter_type>
-                func;
-            func(val1,
-                 val2,
-                 index,
-                 data,
-                 valid_data,
-                 size,
-                 res,
-                 valid_res,
-                 bitmap_input,
-                 processed_cursor,
-                 offsets);
-        } else if (lower_inclusive && !upper_inclusive) {
-            BinaryRangeElementFuncForArray<ValueType, true, false, filter_type>
-                func;
-            func(val1,
-                 val2,
-                 index,
-                 data,
-                 valid_data,
-                 size,
-                 res,
-                 valid_res,
-                 bitmap_input,
-                 processed_cursor,
-                 offsets);
-
-        } else if (!lower_inclusive && upper_inclusive) {
-            BinaryRangeElementFuncForArray<ValueType, false, true, filter_type>
-                func;
-            func(val1,
-                 val2,
-                 index,
-                 data,
-                 valid_data,
-                 size,
-                 res,
-                 valid_res,
-                 bitmap_input,
-                 processed_cursor,
-                 offsets);
-
-        } else {
-            BinaryRangeElementFuncForArray<ValueType, false, false, filter_type>
-                func;
-            func(val1,
-                 val2,
-                 index,
-                 data,
-                 valid_data,
-                 size,
-                 res,
-                 valid_res,
-                 bitmap_input,
-                 processed_cursor,
-                 offsets);
-        }
-        processed_cursor += size;
+        };
     };
 
-    int64_t processed_size;
-    if (has_offset_input_) {
-        processed_size =
-            ProcessDataByOffsets<milvus::ArrayView>(execute_sub_batch,
-                                                    std::nullptr_t{},
-                                                    input,
-                                                    res,
-                                                    valid_res,
-                                                    val1,
-                                                    val2,
-                                                    index);
-    } else {
-        processed_size = ProcessDataChunks<milvus::ArrayView>(execute_sub_batch,
-                                                              std::nullptr_t{},
-                                                              res,
-                                                              valid_res,
-                                                              val1,
-                                                              val2,
-                                                              index);
-    }
+    int64_t processed_size = ProcessArrayRows(
+        make_sub_batch, input, res, valid_res, val1, val2, index);
     AssertInfo(processed_size == real_batch_size,
                "internal error: expr processed rows {} not equal "
                "expect batch size {}",
@@ -1193,11 +1171,9 @@ PhyBinaryRangeFilterExpr::DetermineExecPath() {
         return;
     }
 
-    // JsonStats
-    if (CanUseJsonStatsAtInit()) {
-        exec_path_ = ExprExecPath::JsonStats;
-        return;
-    }
+    // JsonStats is the fallback applied by EnsureExecPathDetermined() when no
+    // index below serves this expression; see SegmentExpr::
+    // FallbackToJsonStatsIfEligible().
 
     auto data_type = expr_->column_.data_type_;
     if (expr_->column_.element_level_) {
@@ -1231,7 +1207,7 @@ PhyBinaryRangeFilterExpr::DetermineExecPath() {
 
     auto req = MakeIndexRequirement(RequiredReader::Predicate);
     req.value_type = field_type_ == DataType::JSON ? value_type_ : data_type;
-    SelectAndPinIndex(req);
+    SelectAndCreateIndexReader(req);
     if (exec_path_ != ExprExecPath::ScalarIndex) {
         return;
     }
@@ -1270,17 +1246,10 @@ PhyBinaryRangeFilterExpr::PrefetchRawData() {
             PrefetchRawData<double>();
             break;
         case DataType::VARCHAR:
-            if (segment_->type() == SegmentType::Growing &&
-                !storage::MmapManager::GetInstance()
-                     .GetMmapConfig()
-                     .growing_enable_mmap) {
-                PrefetchRawData<std::string>();
-            } else {
-                PrefetchRawData<std::string_view>();
-            }
+            PrefetchRawData<std::string_view>();
             break;
         default:
-            SegmentExpr::PrefetchRawData(expr_->column_.field_id_);
+            SegmentExpr::PrefetchRawData();
             break;
     }
 }
@@ -1289,7 +1258,7 @@ template <typename T>
 void
 PhyBinaryRangeFilterExpr::PrefetchRawData() {
     if (!CanUseSkipFilter(is_nullable_, null_rejecting_)) {
-        SegmentExpr::PrefetchRawData(field_id_);
+        SegmentExpr::PrefetchRawData();
         return;
     }
     using U =
@@ -1304,16 +1273,9 @@ PhyBinaryRangeFilterExpr::PrefetchRawData() {
                         bool lower_inclusive,
                         bool upper_inclusive) {
         using ValueType = std::decay_t<decltype(lower_val)>;
-        std::vector<int64_t> chunks_may_hit;
-        for (size_t i = RawDataPrefetchStartChunk(); i < num_data_chunk_; ++i) {
-            auto skip = skip_view_.CanSkipBinaryRange<ValueType>(
-                i, lower_val, upper_val, lower_inclusive, upper_inclusive);
-            if (skip) {
-                continue;
-            }
-            chunks_may_hit.push_back(i);
-        }
-        segment_->prefetch_chunks(op_ctx_, field_id_, chunks_may_hit);
+        SegmentExpr::PrefetchRawData(
+            FieldSkipMetricsView::BinaryRange<ValueType>(
+                lower_val, upper_val, lower_inclusive, upper_inclusive));
     };
 
     H lower_val = GetValueWithCastNumber<H>(expr_->lower_val_);
@@ -1335,7 +1297,7 @@ PhyBinaryRangeFilterExpr::PrefetchRawData() {
             // ApplyFieldValidData skips for a non-nullable field and the
             // element-level branch fills in without any read.
             if (is_nullable_ && !expr_->column_.element_level_) {
-                SegmentExpr::PrefetchRawData(field_id_);
+                SegmentExpr::PrefetchRawData();
             }
             return;
         }

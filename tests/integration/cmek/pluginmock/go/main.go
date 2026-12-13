@@ -23,9 +23,11 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/hook"
 )
@@ -48,9 +50,23 @@ const (
 // implement hook.Cipher for the host type assertion to succeed.
 var CipherPlugin = fixtureCipher{}
 
-type fixtureCipher struct{}
+type fixtureCipher struct {
+	mu   sync.Mutex
+	role string
+	keys map[int64][]byte
+}
+
+type fixtureBackup struct {
+	EZID int64  `json:"ez_id"`
+	Key  []byte `json:"key"`
+}
 
 func (c *fixtureCipher) Init(params map[string]string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if role := params["cipher.milvusRoleName"]; role != "" {
+		c.role = role
+	}
 	ezText := params[createEZKey]
 	if ezText == "" {
 		return nil
@@ -60,54 +76,102 @@ func (c *fixtureCipher) Init(params map[string]string) error {
 		return fmt.Errorf("fixture cipher: invalid EZ id %q: %w", ezText, err)
 	}
 
-	key := params[unsafeEZK]
-	if key != "" {
-		if parts := strings.SplitN(key, ":", 2); len(parts) == 2 {
-			contextEZID, parseErr := strconv.ParseInt(parts[0], 10, 64)
-			if parseErr != nil || contextEZID != ezID {
-				return fmt.Errorf("fixture cipher: unexpected EZ key context %q for EZ %d", parts[0], ezID)
-			}
-			key, err = decodeKey(parts[1])
-		} else {
-			key, err = decodeKey(key)
-		}
+	var key []byte
+	if rawKey := params[unsafeEZK]; rawKey != "" {
+		key, err = parseAndValidateEZKey(ezID, rawKey)
 		if err != nil {
-			return fmt.Errorf("fixture cipher: decode EZ key: %w", err)
-		}
-		if !hmac.Equal([]byte(key), deriveEZKey(ezID)) {
-			return fmt.Errorf("fixture cipher: unexpected EZ key for EZ %d", ezID)
+			return err
 		}
 	} else {
-		key = params[kmsKeyARN]
-		if key == "" {
+		rootKey := params[kmsKeyARN]
+		if rootKey == "" {
 			return fmt.Errorf("fixture cipher: missing EZ key for EZ %d", ezID)
 		}
-		if key != expectedFixtureRootKey {
-			return fmt.Errorf("fixture cipher: unexpected root key %q for EZ %d", key, ezID)
+		if rootKey != expectedFixtureRootKey {
+			return fmt.Errorf("fixture cipher: unexpected root key %q for EZ %d", rootKey, ezID)
 		}
+		key = deriveEZKey(ezID)
 	}
+	c.register(ezID, key)
 	return nil
 }
 
+func parseAndValidateEZKey(ezID int64, raw string) ([]byte, error) {
+	var (
+		key string
+		err error
+	)
+	if parts := strings.SplitN(raw, ":", 2); len(parts) == 2 {
+		contextEZID, parseErr := strconv.ParseInt(parts[0], 10, 64)
+		if parseErr != nil || contextEZID != ezID {
+			return nil, fmt.Errorf("fixture cipher: unexpected EZ key context %q for EZ %d", parts[0], ezID)
+		}
+		key, err = decodeKey(parts[1])
+	} else {
+		key, err = decodeKey(raw)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("fixture cipher: decode EZ key: %w", err)
+	}
+	if !hmac.Equal([]byte(key), deriveEZKey(ezID)) {
+		return nil, fmt.Errorf("fixture cipher: unexpected EZ key for EZ %d", ezID)
+	}
+	return []byte(key), nil
+}
+
+func (c *fixtureCipher) ResolveImportEZ(backup string) (int64, []byte, error) {
+	data, err := base64.StdEncoding.DecodeString(backup)
+	if err != nil {
+		return 0, nil, fmt.Errorf("fixture cipher: decode backup: %w", err)
+	}
+	var source fixtureBackup
+	if err := json.Unmarshal(data, &source); err != nil {
+		return 0, nil, fmt.Errorf("fixture cipher: decode source EZ: %w", err)
+	}
+	if source.EZID <= 0 || !hmac.Equal(source.Key, deriveEZKey(source.EZID)) {
+		return 0, nil, fmt.Errorf("fixture cipher: invalid source EZ key")
+	}
+	return source.EZID, source.Key, nil
+}
+
+// register is called only after the received key or root-key identifier has
+// been validated. A fresh DataNode starts with no keys.
+func (c *fixtureCipher) register(ezID int64, key []byte) {
+	if c.keys == nil {
+		c.keys = make(map[int64][]byte)
+	}
+	c.keys[ezID] = append([]byte(nil), key...)
+	c.record(ezID, 0, "register", "available", nil)
+}
+
 func (c *fixtureCipher) GetEncryptor(ezID, collectionID int64) (hook.Encryptor, []byte, error) {
+	ezk := c.key(ezID, collectionID, "encrypt")
+	if len(ezk) == 0 {
+		return nil, nil, fmt.Errorf("fixture cipher: key unavailable for EZ %d and collection %d", ezID, collectionID)
+	}
 	nonce := make([]byte, nonceSize)
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, nil, fmt.Errorf("fixture cipher: generate nonce: %w", err)
 	}
 
-	ezk := deriveEZKey(ezID)
 	tag := deriveEDEKTag(ezk, nonce, ezID, collectionID)
 	edek := []byte(fmt.Sprintf("%s:%s:%s", edekVersion, hex.EncodeToString(nonce), hex.EncodeToString(tag)))
 	return &fixtureEncryptor{key: deriveDataKey(ezk, nonce, ezID, collectionID)}, edek, nil
 }
 
 func (c *fixtureCipher) GetDecryptor(ezID, collectionID int64, safeKey []byte) (hook.Decryptor, error) {
+	ezk := c.key(ezID, collectionID, "decrypt")
+	if len(ezk) == 0 {
+		return nil, fmt.Errorf("fixture cipher: key unavailable for EZ %d and collection %d", ezID, collectionID)
+	}
+	return decryptWithKey(ezk, ezID, collectionID, safeKey)
+}
+
+func decryptWithKey(ezk []byte, ezID, collectionID int64, safeKey []byte) (hook.Decryptor, error) {
 	nonce, tag, err := decodeEDEK(safeKey)
 	if err != nil {
 		return nil, fmt.Errorf("fixture cipher: decode EDEK for EZ %d: %w", ezID, err)
 	}
-
-	ezk := deriveEZKey(ezID)
 	expectedTag := deriveEDEKTag(ezk, nonce, ezID, collectionID)
 	if !hmac.Equal(tag, expectedTag) {
 		return nil, fmt.Errorf("fixture cipher: EDEK authentication failed for EZ %d and collection %d", ezID, collectionID)
@@ -115,8 +179,20 @@ func (c *fixtureCipher) GetDecryptor(ezID, collectionID int64, safeKey []byte) (
 	return &fixtureDecryptor{key: deriveDataKey(ezk, nonce, ezID, collectionID)}, nil
 }
 
-func (c *fixtureCipher) GetUnsafeKey(ezID, _ int64) []byte {
-	return deriveEZKey(ezID)
+func (c *fixtureCipher) GetUnsafeKey(ezID, collectionID int64) []byte {
+	return c.key(ezID, collectionID, "unsafe")
+}
+
+func (c *fixtureCipher) Backup(ezID int64) (string, error) {
+	key := c.key(ezID, 0, "backup")
+	if ezID <= 0 || len(key) == 0 {
+		return "", fmt.Errorf("fixture cipher: cannot back up EZ %d", ezID)
+	}
+	data, err := json.Marshal(fixtureBackup{EZID: ezID, Key: key})
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(data), nil
 }
 
 func deriveEZKey(ezID int64) []byte {

@@ -19,6 +19,7 @@ package rootcoord
 import (
 	"context"
 	"math/rand"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -53,65 +54,109 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-func TestCollectionAvailability(t *testing.T) {
+func TestGetCollectionProperties(t *testing.T) {
+	ctx := context.Background()
+	properties := []*commonpb.KeyValuePair{{Key: common.CollectionAutoReleaseTTIKey, Value: "20"}}
 	mt := &MetaTable{collID2Meta: map[int64]*model.Collection{
-		1: {CollectionID: 1, State: pb.CollectionState_CollectionCreated},
-		2: {CollectionID: 2, State: pb.CollectionState_CollectionCreating},
-		3: {CollectionID: 3, State: pb.CollectionState_CollectionDropping},
+		1: {CollectionID: 1, DBID: 42, State: pb.CollectionState_CollectionCreated, Properties: properties},
+		2: {CollectionID: 2, State: pb.CollectionState_CollectionCreating, Properties: properties},
+		3: {CollectionID: 3, State: pb.CollectionState_CollectionDropping, Properties: properties},
 		4: nil,
+		5: {CollectionID: 5, State: pb.CollectionState_CollectionCreated},
 	}}
-	core := &Core{ctx: context.Background(), meta: mt}
+	core := &Core{ctx: ctx, meta: mt}
 	core.UpdateStateCode(commonpb.StateCode_Healthy)
-	require.True(t, core.IsCollectionAvailable(1))
-	for _, id := range []int64{2, 3, 4, 5} {
-		require.False(t, core.IsCollectionAvailable(id))
+	got, err := core.GetCollectionProperties(ctx, 1)
+	require.NoError(t, err)
+	require.Equal(t, properties, got)
+	// No scheduler, schema conversion, partition filtering or catalog is needed.
+	require.Same(t, properties[0], got[0])
+	for _, id := range []int64{2, 3, 4, 6} {
+		got, err := core.GetCollectionProperties(ctx, id)
+		require.ErrorIs(t, err, merr.ErrCollectionNotFound)
+		require.Nil(t, got)
 	}
-	// No scheduler, catalog or schema is needed on either cache outcome.
+	got, err = core.GetCollectionProperties(ctx, 5)
+	require.NoError(t, err)
+	require.Nil(t, got, "an absent property is distinct from unavailable metadata")
+
+	allocs := testing.AllocsPerRun(100, func() {
+		got, err = core.GetCollectionProperties(ctx, 1)
+	})
+	require.NoError(t, err)
+	require.Equal(t, properties, got)
+	require.Zero(t, allocs)
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	got, err = core.GetCollectionProperties(canceled, 1)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, got)
 	core.UpdateStateCode(commonpb.StateCode_Abnormal)
-	require.False(t, core.IsCollectionAvailable(1))
-	core.UpdateStateCode(commonpb.StateCode_Healthy)
-	mt.ddLock.Lock()
-	mt.collID2Meta[1] = &model.Collection{CollectionID: 1, State: pb.CollectionState_CollectionDropping}
-	mt.ddLock.Unlock()
-	require.False(t, core.IsCollectionAvailable(1))
-	core.meta = nil
-	require.False(t, core.IsCollectionAvailable(1))
-
-	require.Zero(t, testing.AllocsPerRun(100, func() { mt.IsCollectionAvailable(1) }))
+	got, err = core.GetCollectionProperties(ctx, 1)
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	require.Nil(t, got)
 }
 
-func BenchmarkCollectionAvailability(b *testing.B) {
-	mt := &MetaTable{collID2Meta: map[int64]*model.Collection{
-		1: {CollectionID: 1, State: pb.CollectionState_CollectionCreated},
-	}}
-	b.ReportAllocs()
-	for b.Loop() {
-		if !mt.IsCollectionAvailable(1) {
-			b.Fatal("available collection not found")
-		}
-	}
-}
-
-func TestCollectionAvailabilityConcurrent(t *testing.T) {
-	mt := &MetaTable{collID2Meta: make(map[int64]*model.Collection)}
+func TestGetCollectionPropertiesConcurrentUpdates(t *testing.T) {
+	mt := &MetaTable{collID2Meta: map[int64]*model.Collection{}}
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		for i := 0; i < 100; i++ {
 			mt.ddLock.Lock()
-			mt.collID2Meta[1] = &model.Collection{CollectionID: 1, State: pb.CollectionState_CollectionCreated}
-			mt.ddLock.Unlock()
-			mt.ddLock.Lock()
-			delete(mt.collID2Meta, 1)
+			mt.collID2Meta[1] = &model.Collection{
+				CollectionID: 1,
+				State:        pb.CollectionState_CollectionCreated,
+				Properties:   []*commonpb.KeyValuePair{{Key: common.CollectionAutoReleaseTTIKey, Value: "20"}},
+			}
 			mt.ddLock.Unlock()
 		}
 	})
 	wg.Go(func() {
 		for i := 0; i < 100; i++ {
-			mt.IsCollectionAvailable(1)
+			properties, err := mt.GetCollectionProperties(context.Background(), 1)
+			if err != nil {
+				assert.ErrorIs(t, err, merr.ErrCollectionNotFound)
+				continue
+			}
+			assert.Equal(t, "20", properties[0].GetValue())
 		}
 	})
 	wg.Wait()
-	require.False(t, mt.IsCollectionAvailable(1))
+}
+
+func BenchmarkCollectionProperties(b *testing.B) {
+	ctx := context.Background()
+	coll := &model.Collection{
+		CollectionID: 1,
+		State:        pb.CollectionState_CollectionCreated,
+		Properties:   []*commonpb.KeyValuePair{{Key: common.CollectionAutoReleaseTTIKey, Value: "20"}},
+	}
+	for id := int64(100); id < 110; id++ {
+		coll.Fields = append(coll.Fields, &model.Field{FieldID: id, Name: "field", DataType: schemapb.DataType_Int64})
+	}
+	mt := &MetaTable{collID2Meta: map[int64]*model.Collection{1: coll}}
+	b.Run("Properties", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			properties, err := mt.GetCollectionProperties(ctx, 1)
+			if err != nil || len(properties) != 1 {
+				b.Fatal("properties unavailable", err)
+			}
+		}
+	})
+	b.Run("DescribeMaterialization", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			collection, err := mt.GetCollectionByIDWithMaxTs(ctx, 1)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if len(convertModelToDesc(collection, nil, "default").GetSchema().GetFields()) != 10 {
+				b.Fatal("schema unavailable")
+			}
+		}
+	})
 }
 
 func TestMetaTable_DescribeAliasAllowsConcurrentReaders(t *testing.T) {
@@ -2354,11 +2399,11 @@ func TestMetaTable_reload(t *testing.T) {
 
 	t.Run("failed to list collections", func(t *testing.T) {
 		meta := createMetaTableFn(func(catalog *mocks.RootCoordCatalog) {
-			catalog.On("ListCollections",
+			catalog.On("ListCollectionsForRecovery",
 				mock.Anything,
 				mock.Anything,
 				mock.Anything,
-			).Return(nil, errors.New("error mock ListCollections"))
+			).Return(nil, errors.New("error mock ListCollectionsForRecovery"))
 		})
 
 		err := meta.reload()
@@ -2369,12 +2414,12 @@ func TestMetaTable_reload(t *testing.T) {
 	t.Run("failed to list aliases", func(t *testing.T) {
 		meta := createMetaTableFn(
 			func(catalog *mocks.RootCoordCatalog) {
-				catalog.On("ListCollections",
+				catalog.On("ListCollectionsForRecovery",
 					mock.Anything,
 					mock.Anything,
 					mock.Anything,
 				).Return(
-					[]*model.Collection{{CollectionID: 100, Name: "test"}},
+					map[int64][]*model.Collection{util.DefaultDBID: {{CollectionID: 100, Name: "test"}}},
 					nil)
 			},
 			func(catalog *mocks.RootCoordCatalog) {
@@ -2393,11 +2438,11 @@ func TestMetaTable_reload(t *testing.T) {
 	t.Run("no collections and default db doesn't exists", func(t *testing.T) {
 		meta := createMetaTableFn(
 			func(catalog *mocks.RootCoordCatalog) {
-				catalog.On("ListCollections",
+				catalog.On("ListCollectionsForRecovery",
 					mock.Anything,
 					mock.Anything,
 					mock.Anything,
-				).Return(make([]*model.Collection, 0), nil)
+				).Return(map[int64][]*model.Collection{}, nil)
 			},
 			func(catalog *mocks.RootCoordCatalog) {
 				catalog.On("ListAliases",
@@ -2432,12 +2477,14 @@ func TestMetaTable_reload(t *testing.T) {
 			mock.Anything,
 			mock.Anything,
 		).Return([]*model.Database{model.NewDefaultDatabase(nil)}, nil)
-		catalog.On("ListCollections",
+		catalog.On("ListCollectionsForRecovery",
 			mock.Anything,
 			mock.Anything,
 			mock.Anything,
 		).Return(
-			[]*model.Collection{{CollectionID: 100, Name: "test", State: pb.CollectionState_CollectionCreated}},
+			map[int64][]*model.Collection{
+				util.DefaultDBID: {{CollectionID: 100, Name: "test", State: pb.CollectionState_CollectionCreated}},
+			},
 			nil)
 		catalog.On("ListAliases",
 			mock.Anything,
@@ -2466,12 +2513,14 @@ func TestMetaTable_reload(t *testing.T) {
 	t.Run("ok", func(t *testing.T) {
 		meta := createMetaTableFn(
 			func(catalog *mocks.RootCoordCatalog) {
-				catalog.On("ListCollections",
+				catalog.On("ListCollectionsForRecovery",
 					mock.Anything,
 					mock.Anything,
 					mock.Anything,
 				).Return(
-					[]*model.Collection{{CollectionID: 100, Name: "test", State: pb.CollectionState_CollectionCreated}},
+					map[int64][]*model.Collection{
+						util.DefaultDBID: {{CollectionID: 100, Name: "test", State: pb.CollectionState_CollectionCreated}},
+					},
 					nil)
 			},
 			func(catalog *mocks.RootCoordCatalog) {
@@ -2510,6 +2559,49 @@ func TestMetaTable_reload(t *testing.T) {
 		assert.Equal(t, 1, len(colls))
 		assert.Equal(t, int64(100), colls[0])
 	})
+}
+
+func TestMetaTableReloadListsAllDatabasesInOneRecoveryCall(t *testing.T) {
+	catalog := mocks.NewRootCoordCatalog(t)
+	catalog.EXPECT().ListDatabases(mock.Anything, mock.Anything).Return(
+		[]*model.Database{
+			model.NewDefaultDatabase(nil),
+			{ID: 2, Name: "db2"},
+		},
+		nil,
+	)
+	requestedAllDatabases := mock.MatchedBy(func(dbIDs []int64) bool {
+		sorted := slices.Clone(dbIDs)
+		slices.Sort(sorted)
+		return slices.Equal(sorted, []int64{util.NonDBID, util.DefaultDBID, 2})
+	})
+	catalog.EXPECT().ListCollectionsForRecovery(mock.Anything, requestedAllDatabases, typeutil.MaxTimestamp).Return(
+		map[int64][]*model.Collection{
+			util.NonDBID: {
+				{CollectionID: 50, DBID: util.DefaultDBID, Name: "legacy", State: pb.CollectionState_CollectionCreated},
+			},
+			util.DefaultDBID: {
+				{CollectionID: 100, DBID: util.DefaultDBID, Name: "default-coll", State: pb.CollectionState_CollectionCreated},
+			},
+			2: {
+				{CollectionID: 200, DBID: 2, Name: "db2-coll", State: pb.CollectionState_CollectionCreated},
+			},
+		},
+		nil,
+	).Once()
+	catalog.EXPECT().ListAliases(mock.Anything, mock.Anything, mock.Anything).Return([]*model.Alias{}, nil)
+	catalog.EXPECT().ListFileResource(mock.Anything).Return(nil, uint64(0), nil)
+
+	meta := &MetaTable{ctx: context.Background(), catalog: catalog}
+	channel.ResetStaticPChannelStatsManager()
+	require.NoError(t, meta.reload())
+	assert.Len(t, meta.collID2Meta, 3)
+	assert.Empty(t, meta.collID2Meta[50].DBName)
+	assert.Equal(t, util.DefaultDBName, meta.collID2Meta[100].DBName)
+	assert.Equal(t, "db2", meta.collID2Meta[200].DBName)
+	id, ok := meta.names.get(util.DefaultDBName, "legacy")
+	assert.True(t, ok)
+	assert.Equal(t, int64(50), id)
 }
 
 func TestMetaTable_ListAllAvailCollections(t *testing.T) {

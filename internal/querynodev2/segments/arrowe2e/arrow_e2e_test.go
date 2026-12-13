@@ -607,9 +607,8 @@ func (f *fixture) runOnce(t *testing.T, node *planpb.PlanNode) (*internalpb.Retr
 	defer plan.Delete()
 	req := f.request(node)
 
-	results, pinned, err := segments.Retrieve(ctx, f.manager, plan, req)
+	results, err := segments.RetrieveSelectedSegments(ctx, plan, req, f.segs)
 	require.NoError(t, err)
-	defer f.manager.Segment.Unpin(pinned)
 	defer segments.ReleaseRecords(results)
 
 	reduceResults := make([]*segcorepb.RetrieveResults, 0, len(results))

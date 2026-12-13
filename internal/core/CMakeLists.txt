@@ -29,8 +29,8 @@ if ( BUILD_UNIT_TEST STREQUAL "ON" )
     add_definitions(-DWITHOUT_GO_LOGGING)
 endif()
 
-if ( MILVUS_GPU_VERSION )
-    add_definitions(-DMILVUS_GPU_VERSION)
+if ( WITH_GPU AND NOT INDEX_ENGINE STREQUAL "cardinal" )
+    add_definitions(-DMILVUS_WITH_CUVS)
 endif ()
 
 if ( USE_DYNAMIC_SIMD )
@@ -62,6 +62,10 @@ endif ()
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -pipe")
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -pipe")
 
+# Folly's async exception traces walk native frame pointers across coroutine callers.
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-omit-frame-pointer")
+set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fno-omit-frame-pointer")
+
 # Enable hardware popcnt for all compilation units on x86_64.
 # PopCountHelper in bitset/detail/popcount.h is header-only; without this flag,
 # __builtin_popcountll falls back to __popcountdi2 software emulation.
@@ -83,6 +87,8 @@ endif ()
 
 set( CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} "${CMAKE_CURRENT_SOURCE_DIR}/cmake" )
 include( Utils )
+include( DefineOptions )
+include( Sanitizers )
 
 # **************************** Build time, type and code version ****************************
 get_current_time( BUILD_TIME )
@@ -172,7 +178,6 @@ find_package(unordered_dense REQUIRED)
 find_package(absl REQUIRED)
 find_package(bson-1.0 REQUIRED)
 find_package(simde REQUIRED)
-find_package(milvus-common REQUIRED)
 if (LINUX)
     find_package(OpenBLAS CONFIG REQUIRED)
 endif()
@@ -188,12 +193,11 @@ find_package(Azure REQUIRED)
 include( CTest )
 include( BuildUtils )
 include( AwsRuntime )
-include( DefineOptions )
 
 # ---- Split DWARF (Linux only) ----
 # Keep this opt-in: .dwo files stay in the build tree and are not included in
 # installed artifacts or the published debug image by default.
-if (LINUX AND MILVUS_USE_SPLIT_DWARF AND NOT USE_ASAN STREQUAL "ON")
+if (LINUX AND MILVUS_USE_SPLIT_DWARF AND NOT USE_ASAN AND NOT USE_TSAN)
     check_cxx_compiler_flag("-gsplit-dwarf" HAS_SPLIT_DWARF)
     if (HAS_SPLIT_DWARF)
         set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -gsplit-dwarf")
@@ -204,6 +208,20 @@ endif ()
 
 include( ExternalProject )
 include( GNUInstallDirs )
+foreach(_libdir lib lib64)
+    set(_sanitizer_marker "${CMAKE_INSTALL_PREFIX}/${_libdir}/milvus-sanitizer")
+    if(EXISTS "${_sanitizer_marker}")
+        file(READ "${_sanitizer_marker}" _installed_sanitizer)
+        string(STRIP "${_installed_sanitizer}" _installed_sanitizer)
+        if(NOT _installed_sanitizer STREQUAL MILVUS_SANITIZER AND
+           (_installed_sanitizer STREQUAL "thread" OR USE_TSAN))
+            message(FATAL_ERROR "Changing TSan mode requires a fresh install directory")
+        endif()
+    endif()
+endforeach()
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/milvus-sanitizer" "${MILVUS_SANITIZER}\n")
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/milvus-sanitizer"
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}")
 include( FetchContent )
 
 include_directories( thirdparty )
@@ -228,11 +246,6 @@ if (LINUX OR MSYS)
                   "-Wno-error"
                   "-Wno-all"
                   )
-    if (USE_ASAN STREQUAL "ON")
-        message( STATUS "Building Milvus Core Using AddressSanitizer")
-        add_compile_options(-fno-stack-protector -fno-omit-frame-pointer -fno-var-tracking -fsanitize=address)
-        add_link_options(-fno-stack-protector -fno-omit-frame-pointer -fno-var-tracking -fsanitize=address)
-    endif()
     if (CMAKE_BUILD_TYPE STREQUAL "Release")
         append_flags( CMAKE_CXX_FLAGS
                 "-O3"
@@ -399,6 +412,13 @@ ADD_DEFINITIONS(-DBOOST_GEOMETRY_INDEX_DETAIL_EXPERIMENTAL)
 # otherwise cpp code coverage tool will miss src folder
 using_ccache_if_defined(MILVUS_USE_CCACHE)
 add_subdirectory( thirdparty )
+# Fail at configure time rather than silently no-op'ing if the source-built
+# milvus-common include dir was not set (it is defined by the FetchContent
+# wrapper in thirdparty/milvus-common).
+if(NOT MILVUS_COMMON_INCLUDE_DIR)
+    message(FATAL_ERROR "MILVUS_COMMON_INCLUDE_DIR is unset; thirdparty/milvus-common did not configure")
+endif()
+include_directories(SYSTEM ${MILVUS_COMMON_INCLUDE_DIR})
 # Vendored projects may set global launch rules while they configure. Their
 # targets already retain the compiler launcher configured above.
 clear_global_ccache_launchers()
@@ -409,6 +429,15 @@ if ( BUILD_UNIT_TEST STREQUAL "ON" )
     append_flags( CMAKE_CXX_FLAGS FLAGS "-DELPP_DISABLE_LOGS")
     add_subdirectory(unittest)
     add_subdirectory(benchmark)
+endif ()
+
+# Use the same checks in normal, verifier and coverage builds. These operate
+# on first-party targets only; no additional compiler or sanitizer build runs.
+include(CompileChecks)
+milvus_enable_cpp_compile_checks("${CMAKE_CURRENT_SOURCE_DIR}/src")
+if ( BUILD_UNIT_TEST STREQUAL "ON" )
+    milvus_enable_cpp_compile_checks("${CMAKE_CURRENT_SOURCE_DIR}/unittest")
+    milvus_enable_cpp_compile_checks("${CMAKE_CURRENT_SOURCE_DIR}/benchmark")
 endif ()
 
 add_custom_target( Clean-All COMMAND ${CMAKE_BUILD_TOOL} clean )
@@ -451,6 +480,12 @@ install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/common/
         FILES_MATCHING PATTERN "*_c.h"
 )
 
+# Install the independent Grep runner C ABI for Go consumers.
+install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/grep/
+        DESTINATION include/grep
+        FILES_MATCHING PATTERN "*_c.h"
+)
+
 # Install rescores
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/rescores/
         DESTINATION include/rescores
@@ -458,11 +493,9 @@ install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/rescores/
 )
 
 # cgo consumers need milvus-common headers in the core output include path.
-foreach(MILVUS_COMMON_INCLUDE_DIR IN LISTS milvus-common_INCLUDE_DIRS)
-    install(DIRECTORY ${MILVUS_COMMON_INCLUDE_DIR}/
-            DESTINATION include
-    )
-endforeach()
+install(DIRECTORY ${MILVUS_COMMON_INCLUDE_DIR}/
+        DESTINATION include
+)
 
 # Install monitor
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/src/monitor/

@@ -19,6 +19,7 @@ package milvusclient
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/suite"
 
@@ -58,6 +59,40 @@ func (s *ColumnBasedDataOptionSuite) TestWithIdempotencyKey() {
 	s.Equal("key-1", rowOpt.IdempotencyKey())
 
 	s.Empty(NewColumnBasedInsertOption("c", column.NewColumnInt64("id", []int64{1})).IdempotencyKey())
+}
+
+func (s *ColumnBasedDataOptionSuite) TestWithRLSContext() {
+	const principal = "alice"
+	coll := &entity.Collection{
+		Schema: entity.NewSchema().WithField(entity.NewField().WithName("id").WithDataType(entity.FieldTypeInt64)),
+	}
+
+	columnOpt := NewColumnBasedInsertOption("c", column.NewColumnInt64("id", []int64{1})).
+		WithRLSPrincipal(principal).
+		WithSkipRLS(true)
+	insertReq, err := columnOpt.InsertRequest(coll)
+	s.Require().NoError(err)
+	s.Equal(principal, insertReq.GetRlsPrincipal())
+	s.True(insertReq.GetSkipRls())
+
+	upsertReq, err := columnOpt.UpsertRequest(coll)
+	s.Require().NoError(err)
+	s.Equal(principal, upsertReq.GetRlsPrincipal())
+	s.True(upsertReq.GetSkipRls())
+
+	rowOpt := NewRowBasedInsertOption("c", map[string]any{"id": int64(1)}).
+		WithRLSPrincipal(principal).
+		WithSkipRLS(true).
+		WithPartialUpdate(true)
+	insertReq, err = rowOpt.InsertRequest(coll)
+	s.Require().NoError(err)
+	s.Equal(principal, insertReq.GetRlsPrincipal())
+	s.True(insertReq.GetSkipRls())
+
+	upsertReq, err = rowOpt.UpsertRequest(coll)
+	s.Require().NoError(err)
+	s.Equal(principal, upsertReq.GetRlsPrincipal())
+	s.True(upsertReq.GetSkipRls())
 }
 
 func (s *ColumnBasedDataOptionSuite) TestUpsertRejectsIdempotencyKey() {
@@ -312,6 +347,46 @@ func (s *ColumnBasedDataOptionSuite) TestTextColumnInsertAndUpsertRequests() {
 	}
 }
 
+func (s *ColumnBasedDataOptionSuite) TestTimestamptzColumnInsertAndUpsertRequests() {
+	const collectionName = "timestamptz_write_option"
+	values := []time.Time{
+		time.Date(2026, time.November, 16, 12, 30, 0, 0, time.UTC),
+		time.Date(2026, time.November, 16, 20, 30, 0, 123456789, time.FixedZone("UTC+8", 8*60*60)),
+	}
+	expected := []string{"2026-11-16T12:30:00Z", "2026-11-16T12:30:00.123456Z"}
+	coll := &entity.Collection{
+		Schema: entity.NewSchema().WithName(collectionName).
+			WithField(entity.NewField().WithName("id").WithDataType(entity.FieldTypeInt64).WithIsPrimaryKey(true)).
+			WithField(entity.NewField().WithName("created_at").WithDataType(entity.FieldTypeTimestamptz)),
+	}
+
+	opt := NewColumnBasedInsertOption(collectionName).
+		WithTimestamptzColumn("created_at", values).
+		WithInt64Column("id", []int64{1, 2})
+
+	insertReq, err := opt.InsertRequest(coll)
+	s.Require().NoError(err)
+	s.EqualValues(2, insertReq.GetNumRows())
+
+	upsertReq, err := opt.UpsertRequest(coll)
+	s.Require().NoError(err)
+	s.EqualValues(2, upsertReq.GetNumRows())
+
+	for _, fieldsData := range [][]*schemapb.FieldData{insertReq.GetFieldsData(), upsertReq.GetFieldsData()} {
+		s.Require().Len(fieldsData, 2)
+		var timestampData *schemapb.FieldData
+		for _, fd := range fieldsData {
+			if fd.GetFieldName() == "created_at" {
+				timestampData = fd
+				break
+			}
+		}
+		s.Require().NotNil(timestampData)
+		s.Equal(schemapb.DataType_Timestamptz, timestampData.GetType())
+		s.Equal(expected, timestampData.GetScalars().GetStringData().GetData())
+	}
+}
+
 func (s *ColumnBasedDataOptionSuite) TestRowBasedWithNamespaceKeepsRows() {
 	collName := "namespace_row_write_option"
 	namespace := "tenant_a"
@@ -400,6 +475,16 @@ func (s *DeleteOptionSuite) TestWithNamespace() {
 	req, err := NewDeleteOption(collectionName).WithNamespace(namespace).Request()
 	s.Require().NoError(err)
 	s.Equal(namespace, req.GetNamespace())
+}
+
+func (s *DeleteOptionSuite) TestWithRLSContext() {
+	req, err := NewDeleteOption("collection").
+		WithRLSPrincipal("alice").
+		WithSkipRLS(true).
+		Request()
+	s.Require().NoError(err)
+	s.Equal("alice", req.GetRlsPrincipal())
+	s.True(req.GetSkipRls())
 }
 
 func (s *DeleteOptionSuite) TestWithTemplateParam() {

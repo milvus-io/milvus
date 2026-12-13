@@ -39,12 +39,4 @@ func TestWithGrpcAuthority(t *testing.T) {
 
 		assert.Equal(t, originalLen, len(DefaultGrpcOpts))
 	})
-
-	t.Run("successive calls replace previous options", func(t *testing.T) {
-		config := &ClientConfig{}
-		config.WithGrpcAuthority("first.example.com")
-		config.WithGrpcAuthority("second.example.com")
-
-		assert.Equal(t, 1, len(config.DialOptions))
-	})
 }

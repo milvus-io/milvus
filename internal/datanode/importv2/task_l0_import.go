@@ -30,11 +30,13 @@ import (
 	"github.com/milvus-io/milvus/internal/flushcommon/metacache"
 	"github.com/milvus-io/milvus/internal/flushcommon/syncmgr"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/binlog"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -42,22 +44,27 @@ import (
 
 type L0ImportTask struct {
 	*datapb.ImportTaskV2
+	importCipher hookutil.ImportCipherContext
 	ctx          context.Context
 	cancel       context.CancelFunc
 	segmentsInfo map[int64]*datapb.ImportSegmentInfo
 	req          *datapb.ImportRequest
+	resource     taskcommon.Resource
 
 	allocator  allocator.Interface
 	manager    TaskManager
 	syncMgr    syncmgr.SyncManager
 	cm         storage.ChunkManager
 	metaCaches map[string]metacache.MetaCache
+	picker     *SegmentPicker
 }
 
 func NewL0ImportTask(req *datapb.ImportRequest,
 	manager TaskManager,
 	syncMgr syncmgr.SyncManager,
 	cm storage.ChunkManager,
+	resource taskcommon.Resource,
+	cipher ...hookutil.ImportCipherContext,
 ) Task {
 	ctx, cancel := context.WithCancel(context.Background())
 	// Allocator for autoIDs and logIDs.
@@ -69,14 +76,17 @@ func NewL0ImportTask(req *datapb.ImportRequest,
 			CollectionID: req.GetCollectionID(),
 			State:        datapb.ImportTaskStateV2_Pending,
 		},
+		importCipher: lo.FirstOrEmpty(cipher),
 		ctx:          ctx,
 		cancel:       cancel,
 		segmentsInfo: make(map[int64]*datapb.ImportSegmentInfo),
 		req:          req,
+		resource:     resource,
 		allocator:    alloc,
 		manager:      manager,
 		syncMgr:      syncMgr,
 		cm:           cm,
+		picker:       NewSegmentPicker(),
 	}
 	task.metaCaches = NewMetaCache(req)
 	return task
@@ -100,6 +110,10 @@ func (t *L0ImportTask) GetSchema() *schemapb.CollectionSchema {
 
 func (t *L0ImportTask) GetSlots() int64 {
 	return t.req.GetTaskSlot()
+}
+
+func (t *L0ImportTask) GetResource() taskcommon.Resource {
+	return t.resource
 }
 
 // L0 import task buffer size is fixed
@@ -126,15 +140,18 @@ func (t *L0ImportTask) Clone() Task {
 	// that cancellation a no-op on the work actually in flight.
 	return &L0ImportTask{
 		ImportTaskV2: typeutil.Clone(t.ImportTaskV2),
+		importCipher: t.importCipher,
 		ctx:          t.ctx,
 		cancel:       t.cancel,
 		segmentsInfo: infos,
 		req:          t.req,
+		resource:     t.resource,
 		allocator:    t.allocator,
 		manager:      t.manager,
 		syncMgr:      t.syncMgr,
 		cm:           t.cm,
 		metaCaches:   t.metaCaches,
+		picker:       t.picker,
 	}
 }
 
@@ -175,7 +192,8 @@ func (t *L0ImportTask) Execute() []*conc.Future[any] {
 		}
 
 		var reader binlog.L0Reader
-		reader, err = binlog.NewL0Reader(t.ctx, t.cm, t.req.GetStorageConfig(), pkField, file, bufferSize, tsStart, tsEnd)
+		reader, err = binlog.NewL0Reader(t.ctx, t.cm, t.req.GetStorageConfig(), pkField, file, bufferSize, tsStart, tsEnd,
+			storage.WithPluginContext(t.importCipher.Source))
 		if err != nil {
 			return err
 		}
@@ -249,13 +267,13 @@ func (t *L0ImportTask) syncDelete(delData []*storage.DeleteData) ([]*conc.Future
 			continue
 		}
 		partitionID := t.GetPartitionIDs()[0]
-		segmentID, err := PickSegment(t.req.GetRequestSegments(), channel, partitionID)
+		segmentID, err := t.picker.PickSegment(t.req.GetRequestSegments(), channel, partitionID, data.Size())
 		if err != nil {
 			return nil, nil, err
 		}
 		syncTask, err := NewSyncTask(t.ctx, t.allocator, t.metaCaches, t.req.GetTs(),
 			segmentID, partitionID, t.GetCollectionID(), channel, nil, data,
-			nil, storage.StorageV2, false, t.req.GetStorageConfig())
+			nil, storage.StorageV2, false, t.req.GetStorageConfig(), t.importCipher.Target)
 		if err != nil {
 			return nil, nil, err
 		}

@@ -162,14 +162,13 @@ func (t *failingDMLTask) fail(stage string) error {
 	return nil
 }
 
-func (t *failingDMLTask) SetChannels() error                { return t.fail("channels") }
 func (t *failingDMLTask) OnEnqueue() error                  { return t.fail("enqueue") }
 func (t *failingDMLTask) PreExecute(context.Context) error  { return t.fail("pre") }
 func (t *failingDMLTask) Execute(context.Context) error     { return t.fail("execute") }
 func (t *failingDMLTask) PostExecute(context.Context) error { return t.fail("post") }
 
 func TestDmTaskQueue_FailuresDoNotLeakTasks(t *testing.T) {
-	for _, stage := range []string{"channels", "enqueue", "timestamp", "pre", "execute", "post"} {
+	for _, stage := range []string{"enqueue", "timestamp", "pre", "execute", "post"} {
 		t.Run(stage, func(t *testing.T) {
 			failure := context.DeadlineExceeded
 			queue := newDmTaskQueue(dmlQueueAllocatorFunc(func(context.Context) (taskmodel.Timestamp, error) {
@@ -180,7 +179,7 @@ func TestDmTaskQueue_FailuresDoNotLeakTasks(t *testing.T) {
 			}))
 			candidate := &failingDMLTask{mockDmlTask: newDefaultMockDmlTask(), stage: stage, err: failure}
 			switch stage {
-			case "channels", "enqueue", "timestamp":
+			case "enqueue", "timestamp":
 				require.ErrorIs(t, queue.Enqueue(candidate), failure)
 				require.Empty(t, queue.utBufChan)
 			default:

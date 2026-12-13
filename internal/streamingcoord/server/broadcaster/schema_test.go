@@ -149,7 +149,7 @@ func TestSchemaTargetPersistenceBoundary(t *testing.T) {
 		require.Contains(t, bm.tasks, uint64(1), "retirement preserves the tombstone and deduplication")
 		require.NoError(t, task.MarkAckCallbackDone(t.Context()))
 		require.Nil(t, task.schemaForTarget, "completion releases the task's cached schema")
-		require.NoError(t, task.DropTombstone(t.Context()))
+		task.markTombstoneDropped()
 		bm.removeBroadcastTask(1)
 		require.Zero(t, bm.schemaTaskCount(100))
 	})
@@ -252,7 +252,8 @@ func TestSchemaTargetIndexExclusions(t *testing.T) {
 				WithBroadcast([]string{"v1"}).MustBuildBroadcast().WithBroadcastID(1)
 			pb := createNewWaitAckBroadcastTaskFromMessage(msg, tc.state, []byte{1})
 			if tc.name == "tombstone" || tc.name == "done" {
-				pb.Message.Payload = []byte{0xff} // Completed bodies must not be decoded.
+				// Completed bodies must not be decoded. Keep the routing header valid.
+				pb.Message = message.WithTestMessageBody(msg, []byte{0xff}).IntoMessageProto()
 			}
 			index := newSchemaTaskIndex()
 			task := newBroadcastTaskFromProto(pb, newBroadcasterMetrics(), nil)

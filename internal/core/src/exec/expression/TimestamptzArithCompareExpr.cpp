@@ -159,14 +159,14 @@ PhyTimestamptzArithCompareExpr::DetermineExecPath() {
     // cannot be transformed into a scalar-index range query, and keeping the
     // raw-data path also preserves its batch cursor when another raw predicate
     // is evaluated alongside it.
-    if (num_data_chunk_ > 0 || active_count_ == 0) {
+    if (has_data_rows_at_init_ || active_count_ == 0) {
         exec_path_ = ExprExecPath::RawData;
         return;
     }
 
     auto req = MakeIndexRequirement(RequiredReader::ValueLookup);
     req.value_type = DataType::TIMESTAMPTZ;
-    if (SelectAndPinIndex(req)) {
+    if (SelectAndCreateIndexReader(req)) {
         return;
     }
 
@@ -317,7 +317,7 @@ PhyTimestamptzArithCompareExpr::ExecCompareVisitorImplForAll(
                                                  compare_value,
                                                  interval);
     } else {
-        processed_size = ProcessDataChunks<T>(exec_sub_batch,
+        processed_size = ProcessDataByScan<T>(exec_sub_batch,
                                               std::nullptr_t{},
                                               res,
                                               valid_res,

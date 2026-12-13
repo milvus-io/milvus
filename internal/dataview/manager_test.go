@@ -143,7 +143,7 @@ func recoverAllCollections(context.Context, int64) (bool, error) {
 // projectSegments builds a Projector returning a fixed loadable Segment set,
 // mimicking a SegmentMeta loadable projection (as datacoord provides).
 func projectSegments(segments ...LoadableSegment) Projector {
-	return func(_ context.Context, _ int64) ([]LoadableSegment, error) {
+	return func(_ context.Context, _ int64, _ *viewpb.DataViewOfCollection) ([]LoadableSegment, error) {
 		return segments, nil
 	}
 }
@@ -225,6 +225,7 @@ func TestManagerBootstrapCollection(t *testing.T) {
 	require.NoError(t, err)
 	defer ref.Deref()
 	view := ref.DataView()
+	requireVersion(t, view.GetMinimumHandoffDataVersion(), 1, 0)
 	require.Len(t, view.GetShards(), 2)
 	require.Equal(t, []int64{10, 20}, view.GetShards()[0].GetPartitions()[0].GetSegmentIds())
 	require.Equal(t, int64(100), view.GetShards()[0].GetPartitions()[0].GetPartitionId())
@@ -695,8 +696,9 @@ func TestManagerRecoveryAndDrop(t *testing.T) {
 		Shards: []*viewpb.DataViewOfShard{{
 			Vchannel: "ch-1",
 			Partitions: []*viewpb.DataViewOfPartition{{
-				PartitionId: 10,
-				SegmentIds:  []int64{100, 200},
+				PartitionId:             10,
+				SegmentIds:              []int64{100, 200},
+				SegmentManifestVersions: []int64{0, 0},
 			}},
 		}},
 	}))
@@ -958,6 +960,13 @@ func TestManagerRecoveryValidation(t *testing.T) {
 			CollectionId: 1,
 			DataVersion:  version(1, 0),
 			Shards: []*viewpb.DataViewOfShard{{Partitions: []*viewpb.DataViewOfPartition{{
+				SegmentIds: []int64{1},
+			}}}},
+		},
+		{
+			CollectionId: 1,
+			DataVersion:  version(1, 0),
+			Shards: []*viewpb.DataViewOfShard{{Partitions: []*viewpb.DataViewOfPartition{{
 				SegmentIds:              []int64{1, 2},
 				SegmentManifestVersions: []int64{1},
 			}}}},
@@ -1172,7 +1181,7 @@ func TestManagerAsyncRecomputeRequiresProjector(t *testing.T) {
 func TestManagerAsyncRecomputeRetriesFailedProjection(t *testing.T) {
 	ctx := context.Background()
 	calls := 0
-	manager := NewManager(&fakeDataViewCatalog{}, func(_ context.Context, _ int64) ([]LoadableSegment, error) {
+	manager := NewManager(&fakeDataViewCatalog{}, func(_ context.Context, _ int64, _ *viewpb.DataViewOfCollection) ([]LoadableSegment, error) {
 		calls++
 		if calls == 1 {
 			return nil, errors.New("transient projection failure")
@@ -1462,8 +1471,9 @@ func TestManagerRecoveryRestoresRowStats(t *testing.T) {
 		Shards: []*viewpb.DataViewOfShard{{
 			Vchannel: "ch-1",
 			Partitions: []*viewpb.DataViewOfPartition{{
-				PartitionId: 10,
-				SegmentIds:  []int64{100},
+				PartitionId:             10,
+				SegmentIds:              []int64{100},
+				SegmentManifestVersions: []int64{0},
 			}},
 		}},
 	}))
@@ -1533,4 +1543,49 @@ func TestManagerFlushStatsCarryBaseSegments(t *testing.T) {
 	// The DataView itself contains both segments.
 	ids := ref.DataView().GetShards()[0].GetPartitions()[0].GetSegmentIds()
 	require.ElementsMatch(t, []int64{10, 20}, ids)
+}
+
+func TestShardPublicationVersionsSurviveReplayAndRecovery(t *testing.T) {
+	ctx := t.Context()
+	m, catalog := newTestManager()
+	_, err := m.OnCreateCollection(ctx, CreateCollectionDataViewEvent{CollectionID: 1, VChannels: []string{"a", "b"}})
+	require.NoError(t, err)
+	a, b := segment(101, "a", 1), segment(102, "b", 1)
+	flush := func(s LoadableSegment) *viewpb.DataViewOfCollection {
+		v, commit, _, err := m.PrepareFlush(ctx, FlushDataViewEvent{CollectionID: 1, Segments: []LoadableSegment{s}})
+		require.NoError(t, err)
+		require.NoError(t, catalog.SaveDataView(ctx, v))
+		commit()
+		return v
+	}
+	check := func(v *viewpb.DataViewOfCollection, wantA, wantB int64) {
+		require.Len(t, v.Shards, 2)
+		require.Equal(t, wantA, v.Shards[0].RequiredStreamingVersion)
+		require.Equal(t, wantB, v.Shards[1].RequiredStreamingVersion)
+	}
+	first := flush(a)
+	check(first, 2, 0)
+	second := flush(b)
+	check(second, 2, 3)
+	check(flush(a), 2, 3)
+	check(first, 2, 0)
+	// Refreshing an existing segment can advance the collection version.
+	// Neither the manifest change nor a rejected replay is a new first seal.
+	a.ManifestVersion = 7
+	a.TransformStartAfterTimetick = 25
+	refresh := flush(a)
+	require.Greater(t, refresh.DataVersion.StreamingVersion, second.DataVersion.StreamingVersion)
+	check(refresh, 2, 3)
+	a.TransformStartAfterTimetick--
+	_, _, _, err = m.PrepareFlush(ctx, FlushDataViewEvent{CollectionID: 1, Segments: []LoadableSegment{a}})
+	require.Error(t, err)
+	_, err = m.RecomputeNow(ctx, 1, projectSegments(b))
+	require.NoError(t, err)
+	recovered, err := RecoverManager(ctx, catalog, func(context.Context, int64) (bool, error) { return true, nil }, nil, nil, nil)
+	require.NoError(t, err)
+	ref, err := recovered.Latest(ctx, 1)
+	require.NoError(t, err)
+	defer ref.Deref()
+	check(ref.DataView(), 2, 3)
+	require.Positive(t, ref.Version().CompactVersion)
 }

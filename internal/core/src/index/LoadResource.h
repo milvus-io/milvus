@@ -52,7 +52,8 @@ IndexLoadResource(DataType field_type,
                   const std::map<std::string, std::string>& index_params,
                   bool mmap_enable,
                   int64_t num_rows,
-                  int64_t dim);
+                  int64_t dim,
+                  std::optional<bool> encrypted = std::nullopt);
 
 LoadResourceRequest
 ScalarIndexLoadResource(DataType field_type,
@@ -60,11 +61,14 @@ ScalarIndexLoadResource(DataType field_type,
                         uint64_t index_size_in_bytes,
                         const std::map<std::string, std::string>& index_params,
                         bool mmap_enable,
-                        int64_t num_rows);
+                        int64_t num_rows,
+                        std::optional<bool> encrypted = std::nullopt);
 
 struct ScalarIndexLoadResources {
     LoadResourceRequest request;
     std::optional<cachinglayer::LoadingOverheadConfig> overhead;
+    // Admitted scratch included in request.max_*_cost, excluding resident bytes.
+    cachinglayer::ResourceUsage shared_overhead;
 };
 
 // Borrow an opened legacy source so inspection can be reused by its first load.

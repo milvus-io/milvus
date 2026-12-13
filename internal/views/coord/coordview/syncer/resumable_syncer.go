@@ -9,8 +9,11 @@ import (
 	"github.com/cenkalti/backoff/v4"
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 )
 
 // resumableSyncer manages a single gRPC bidirectional stream to a work node.
@@ -21,9 +24,10 @@ import (
 // Close stops the loop but does NOT drain pending views.
 // Use DrainPendingIfNodeLost after Close for node loss scenarios.
 type resumableSyncer struct {
-	node    qviews.WorkNode
-	client  ViewSyncClient
-	pending *pendingSyncQueryViews
+	feedbackHandler ViewFeedbackHandler
+	node            qviews.WorkNode
+	client          ViewSyncClient
+	pending         *pendingSyncQueryViews
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -34,14 +38,16 @@ func newResumableSyncer(
 	ctx context.Context,
 	node qviews.WorkNode,
 	client ViewSyncClient,
+	feedbackHandler ViewFeedbackHandler,
 ) *resumableSyncer {
 	ctx, cancel := context.WithCancel(ctx)
 	rs := &resumableSyncer{
-		node:    node,
-		client:  client,
-		pending: newPendingSyncQueryViews(),
-		ctx:     ctx,
-		cancel:  cancel,
+		feedbackHandler: feedbackHandler,
+		node:            node,
+		client:          client,
+		pending:         newPendingSyncQueryViews(),
+		ctx:             ctx,
+		cancel:          cancel,
 	}
 	rs.wg.Add(1)
 	go rs.loop()
@@ -62,6 +68,7 @@ func (rs *resumableSyncer) Sync(views []SyncView) {
 func (rs *resumableSyncer) Close() {
 	rs.cancel()
 	rs.wg.Wait()
+	rs.pending.closeTiming()
 }
 
 // DrainPendingIfNodeLost drains all remaining pending views.
@@ -200,6 +207,11 @@ func (rs *resumableSyncer) recvLoop(ctx context.Context, stream viewpb.ViewSyncS
 			return receivedResponse
 		}
 
+		if feedback := resp.GetViewFeedback(); feedback != nil {
+			rs.receiveViewFeedback(feedback)
+			receivedResponse = true
+			continue
+		}
 		viewsResp := resp.GetViews()
 		if viewsResp == nil {
 			if resp.GetClose() != nil {
@@ -213,6 +225,24 @@ func (rs *resumableSyncer) recvLoop(ctx context.Context, stream viewpb.ViewSyncS
 			rs.pending.MatchResponse(pb)
 		}
 	}
+}
+
+func (rs *resumableSyncer) receiveViewFeedback(report *viewpb.ViewFeedbackReport) {
+	node, ok := rs.node.(qviews.StreamingNode)
+	if !ok || rs.feedbackHandler == nil {
+		return
+	}
+	window := qviews.ViewFeedbackWindow{StartUnixNanos: report.GetWindowStartUnixNanos(), EndUnixNanos: report.GetWindowEndUnixNanos(), Shards: make(map[qviews.ShardID]qviews.ViewFeedback, len(report.GetShards()))}
+	for _, sample := range report.GetShards() {
+		id := sample.GetShardId()
+		if id == nil || funcutil.ToPhysicalChannel(id.GetVchannel()) != node.PChannel {
+			continue
+		}
+		window.Shards[qviews.FromProtoShardID(id)] = qviews.ViewFeedback{
+			ShardID: qviews.FromProtoShardID(id), RequestCount: sample.GetRequestCount(), LastAccessUnixNanos: sample.GetLastAccessUnixNanos(),
+		}
+	}
+	rs.feedbackHandler.OnViewFeedback(window)
 }
 
 // rePush sends all pending entries for this node through the stream in batches
@@ -240,7 +270,11 @@ func (rs *resumableSyncer) sendBatched(stream viewpb.ViewSyncService_SyncQueryVi
 				},
 			},
 		}
-		if err := stream.Send(req); err != nil {
+		sendTimer := syncSend.Begin()
+		sendErr := stream.Send(req)
+		sendTimer.End(sendErr)
+		metrics.QueryStageItems.WithLabelValues("coord", "sync", "send", "views").Add(float64(len(batch)))
+		if err := sendErr; err != nil {
 			mlog.Warn(rs.ctx, "ResumableSyncer: stream send failed",
 				mlog.String("node", rs.node.String()), mlog.Err(err))
 			return err
@@ -248,3 +282,5 @@ func (rs *resumableSyncer) sendBatched(stream viewpb.ViewSyncService_SyncQueryVi
 	}
 	return nil
 }
+
+var syncSend = stage.New("coord", "sync", "send")

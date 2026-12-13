@@ -56,7 +56,7 @@ class InspectableSegmentExpr : public SegmentExpr {
 
     bool
     DataScanInitialized() const {
-        return data_access_mode_ != DataAccessMode::Uninitialized;
+        return data_scan_cursor_ != nullptr;
     }
 
     bool
@@ -92,6 +92,38 @@ class NoOpPrefetchSegmentExpr final : public InspectableSegmentExpr {
 
  private:
     int prefetch_calls_{0};
+};
+
+// These probes inject their own skip decision. Attach a statistics source to
+// the real column; production columns without statistics must still fail open.
+class SkipProbeSnapshot final : public SegmentReadSnapshot {
+ public:
+    explicit SkipProbeSnapshot(const SegmentInternalInterface& segment)
+        : segment_(segment) {
+    }
+    int64_t
+    get_row_count() const override {
+        return segment_.get_row_count();
+    }
+    std::shared_ptr<const IStructElementOffsets>
+    GetStructElementOffsets(FieldId field) const override {
+        return segment_.GetStructElementOffsets(field);
+    }
+    std::pair<std::shared_ptr<ColumnInterface>, FieldSkipMetricsView>
+    GetDataScanResources(FieldId field) const override {
+        return {segment_.GetColumn(field), metrics_};
+    }
+
+ private:
+    struct Statistics final : FieldChunkMetricsProvider {
+        const index::FieldChunkMetrics*
+        GetSkipMetrics(int64_t) const override {
+            return nullptr;
+        }
+    };
+    const SegmentInternalInterface& segment_;
+    FieldSkipMetricsView metrics_{
+        FieldSkipMetricsView::FromProvider(std::make_shared<Statistics>())};
 };
 
 void
@@ -250,12 +282,11 @@ VerifyElementFullScanSkipCursor(SegmentExpr& segment_expr,
 
     TargetBitmap res(element_count, false);
     TargetBitmap valid(element_count, true);
-    const auto processed =
-        segment_expr.ProcessDataChunksForElementLevel<int64_t>(
-            evaluate_batch,
-            skip_chunk,
-            TargetBitmapView(res),
-            TargetBitmapView(valid));
+    const auto processed = segment_expr.ProcessElementLevelByScan<int64_t>(
+        evaluate_batch,
+        skip_chunk,
+        TargetBitmapView(res),
+        TargetBitmapView(valid));
 
     EXPECT_EQ(processed, element_count);
     EXPECT_EQ(processed_cursor, element_count);
@@ -283,10 +314,10 @@ VerifyNullableElementFullScanLogicalCount(
     ASSERT_EQ(struct_element_offsets->GetTotalElementCount(),
               expected_skipped_elements + expected_live_elements);
 
-    // DataGen keeps a physical payload for nullable ARRAY rows in growing
-    // storage even when the row validity bit is false. Sealed binlog
-    // serialization may discard that payload, but StructElementOffsets maps the NULL
-    // row to zero logical elements in either layout.
+    // DataGen keeps a physical payload for nullable ARRAY rows in the insert
+    // data even when the row validity bit is false. Storage does not keep it,
+    // but StructElementOffsets, which growing builds from the insert data,
+    // must still map the NULL row to zero logical elements.
     if (segment->type() == SegmentType::Sealed) {
         auto pw = segment->get_batch_views<ArrayView>(
             query_context->get_op_context(), array_fid, 0, 0, 2);
@@ -295,13 +326,12 @@ VerifyNullableElementFullScanLogicalCount(
         ASSERT_TRUE(valid);
         EXPECT_FALSE(valid[1]);
     } else {
-        auto pw = segment->chunk_data<Array>(
+        auto pw = segment->chunk_data<ArrayView>(
             query_context->get_op_context(), array_fid, 0);
         auto chunk = pw.get();
         ASSERT_EQ(chunk.row_count(), 2);
         ASSERT_TRUE(chunk.validity());
         EXPECT_FALSE(chunk.is_valid(1));
-        EXPECT_EQ(chunk.data()[1].length(), 2);
     }
     const auto null_row_range = struct_element_offsets->ElementIDRangeOfRow(1);
     EXPECT_EQ(null_row_range.first, null_row_range.second);
@@ -316,6 +346,8 @@ VerifyNullableElementFullScanLogicalCount(
                              row_count,
                              row_count,
                              query_context->get_consistency_level());
+    SkipProbeSnapshot stats(*segment);
+    segment_expr.SetSnapshot(&stats);
 
     auto skip_chunk = [skipped_chunk_id](const milvus::FieldSkipMetricsView&,
                                          int64_t chunk_id) {
@@ -344,12 +376,11 @@ VerifyNullableElementFullScanLogicalCount(
         struct_element_offsets->GetTotalElementCount();
     TargetBitmap res(logical_elements, false);
     TargetBitmap valid(logical_elements, true);
-    const auto processed =
-        segment_expr.ProcessDataChunksForElementLevel<int64_t>(
-            evaluate_batch,
-            skip_chunk,
-            TargetBitmapView(res),
-            TargetBitmapView(valid));
+    const auto processed = segment_expr.ProcessElementLevelByScan<int64_t>(
+        evaluate_batch,
+        skip_chunk,
+        TargetBitmapView(res),
+        TargetBitmapView(valid));
 
     EXPECT_EQ(processed, logical_elements);
     EXPECT_EQ(processed_cursor, logical_elements);
@@ -449,6 +480,8 @@ TEST_F(OffsetsEvalCorrectnessTest, SkipBranchDrivesCallbackPerCandidate) {
         DEAFULT_QUERY_ID, growing_.get(), N, MAX_TIMESTAMP);
     auto seg_expr = MakeDirectSegmentExpr(
         growing_.get(), i64_fid_, DataType::INT64, *query_context);
+    SkipProbeSnapshot stats(*growing_);
+    seg_expr->SetSnapshot(&stats);
 
     // Interleave chunk-0 rows (skipped below) with rows of other chunks.
     OffsetVector input;
@@ -503,6 +536,8 @@ TEST_F(OffsetsEvalCorrectnessTest, SkipBranchKeepsBitmapCursorAligned) {
         DEAFULT_QUERY_ID, growing_.get(), N, MAX_TIMESTAMP);
     auto seg_expr = MakeDirectSegmentExpr(
         growing_.get(), i64_fid_, DataType::INT64, *query_context);
+    SkipProbeSnapshot stats(*growing_);
+    seg_expr->SetSnapshot(&stats);
 
     // First 4 candidates in chunk 0 (skipped), next 4 in chunk 1 (probed).
     OffsetVector input;
@@ -587,6 +622,8 @@ TEST_F(OffsetsEvalCorrectnessTest,
         DEAFULT_QUERY_ID, segment.get(), N, MAX_TIMESTAMP);
     auto seg_expr = MakeDirectSegmentExpr(
         segment.get(), nullable_fid, DataType::INT64, *query_context);
+    SkipProbeSnapshot stats(*segment);
+    seg_expr->SetSnapshot(&stats);
     OffsetVector offsets{0, 1, 8};
     TargetBitmap candidate_mask(offsets.size(), false);
     candidate_mask.set(1);
@@ -613,7 +650,7 @@ TEST_F(OffsetsEvalCorrectnessTest,
                   &offsets,
                   TargetBitmapView(result),
                   TargetBitmapView(valid),
-                  candidate_mask),
+                  candidate_mask.view()),
               static_cast<int64_t>(offsets.size()));
     EXPECT_EQ(processed_cursor, static_cast<int64_t>(offsets.size()));
     EXPECT_TRUE(valid[0])
@@ -631,15 +668,14 @@ TEST_F(OffsetsEvalCorrectnessTest,
         DEAFULT_QUERY_ID, growing_.get(), N, MAX_TIMESTAMP);
     auto seg_expr = MakeDirectSegmentExpr(
         growing_.get(), array_fid_, DataType::INT64, *query_context);
+    SkipProbeSnapshot stats(*growing_);
+    seg_expr->SetSnapshot(&stats);
 
-    // One element per row: element IDs 0..3 are in skipped chunk 0; 8..11
-    // are in chunk 1 and must retain their batch-position bitmap bits.
-    OffsetVector element_ids;
-    for (auto id : std::vector<int32_t>{0, 1, 2, 3, 8, 9, 10, 11}) {
-        element_ids.emplace_back(id);
-    }
+    // Each row has one element. Cross the skipped block repeatedly, with
+    // different input bits for the two occurrences of row 8.
+    OffsetVector element_ids{0, 1, 8, 2, 9, 8, 3, 10};
     TargetBitmap bitmap_input(element_ids.size(), false);
-    for (size_t i = 4; i < element_ids.size(); ++i) {
+    for (size_t i = 0; i < element_ids.size(); i += 2) {
         bitmap_input[i] = true;
     }
 
@@ -680,7 +716,7 @@ TEST_F(OffsetsEvalCorrectnessTest,
     EXPECT_EQ(processed, int64_t(element_ids.size()));
     EXPECT_EQ(null_batches, 4);
     for (size_t i = 0; i < element_ids.size(); ++i) {
-        EXPECT_EQ(bool(res[i]), i >= 4)
+        EXPECT_EQ(bool(res[i]), element_ids[i] >= kChunkRows && bitmap_input[i])
             << "element candidate " << i
             << ": cursor desync shifted the bitmap_input read";
     }
@@ -708,7 +744,7 @@ TEST_F(OffsetsEvalCorrectnessTest, SealedOffsetTakeAppliesColumnOwnedSkip) {
 
         int skip_checks = 0;
         int predicate_copies = 0;
-        SkipChunkFn reject_every_cell =
+        SkipPredicate reject_every_cell =
             [&, counter = CopyCounter(predicate_copies)](
                 const milvus::FieldSkipMetricsView&, int64_t) {
                 ++skip_checks;
@@ -843,7 +879,7 @@ TEST_F(OffsetsEvalCorrectnessTest, SequentialScanAdvancesGlobalPosition) {
     TargetBitmap first_res(4, false);
     TargetBitmap first_valid(4, true);
     EXPECT_EQ(
-        seg_expr.ProcessDataChunks<int64_t>(evaluate_batch,
+        seg_expr.ProcessDataByScan<int64_t>(evaluate_batch,
                                             no_skip,
                                             TargetBitmapView(first_res),
                                             TargetBitmapView(first_valid)),
@@ -855,7 +891,7 @@ TEST_F(OffsetsEvalCorrectnessTest, SequentialScanAdvancesGlobalPosition) {
     TargetBitmap second_res(4, false);
     TargetBitmap second_valid(4, true);
     EXPECT_EQ(
-        seg_expr.ProcessDataChunks<int64_t>(evaluate_batch,
+        seg_expr.ProcessDataByScan<int64_t>(evaluate_batch,
                                             no_skip,
                                             TargetBitmapView(second_res),
                                             TargetBitmapView(second_valid)),
@@ -865,7 +901,7 @@ TEST_F(OffsetsEvalCorrectnessTest, SequentialScanAdvancesGlobalPosition) {
 }
 
 TEST_F(OffsetsEvalCorrectnessTest, DirectScanDelegatesPrefetchToColumn) {
-    auto column = sealed_->GetChunkedColumn(i64_fid_);
+    auto column = sealed_->GetColumn(i64_fid_);
     ASSERT_NE(column, nullptr);
     column->ManualEvictCache();
     const int64_t first_cell[] = {0};
@@ -895,7 +931,7 @@ TEST_F(OffsetsEvalCorrectnessTest, DirectScanDelegatesPrefetchToColumn) {
     std::function<bool(const milvus::FieldSkipMetricsView&, int64_t)> no_skip;
     TargetBitmap res(4, false);
     TargetBitmap valid(4, true);
-    EXPECT_EQ(seg_expr.ProcessDataChunks<int64_t>(evaluate_batch,
+    EXPECT_EQ(seg_expr.ProcessDataByScan<int64_t>(evaluate_batch,
                                                   no_skip,
                                                   TargetBitmapView(res),
                                                   TargetBitmapView(valid)),
@@ -938,7 +974,7 @@ TEST_F(OffsetsEvalCorrectnessTest,
 
     TargetBitmap res(20, false);
     TargetBitmap valid(20, true);
-    EXPECT_EQ(seg_expr.ProcessDataChunks<int64_t>(evaluate_batch,
+    EXPECT_EQ(seg_expr.ProcessDataByScan<int64_t>(evaluate_batch,
                                                   no_skip,
                                                   TargetBitmapView(res),
                                                   TargetBitmapView(valid)),
@@ -979,7 +1015,7 @@ TEST_F(OffsetsEvalCorrectnessTest, SequentialScanAppliesColumnOwnedSkip) {
 
     TargetBitmap res(20, false);
     TargetBitmap valid(20, true);
-    EXPECT_EQ(seg_expr.ProcessDataChunks<int64_t>(evaluate_batch,
+    EXPECT_EQ(seg_expr.ProcessDataByScan<int64_t>(evaluate_batch,
                                                   skip_first_cell,
                                                   TargetBitmapView(res),
                                                   TargetBitmapView(valid)),
@@ -1041,11 +1077,11 @@ TEST_F(OffsetsEvalCorrectnessTest,
     TargetBitmap result(20, false);
     TargetBitmap valid(20, true);
     EXPECT_EQ(
-        seg_expr.ProcessDataChunksWithMask<int64_t>(evaluate_batch,
+        seg_expr.ProcessDataByScanWithMask<int64_t>(evaluate_batch,
                                                     skip_first_cell,
                                                     TargetBitmapView(result),
                                                     TargetBitmapView(valid),
-                                                    candidate_mask),
+                                                    candidate_mask.view()),
         20);
     EXPECT_EQ(processed_cursor, 20);
     EXPECT_TRUE(valid[0])
@@ -1123,7 +1159,7 @@ TEST_F(OffsetsEvalCorrectnessTest,
     std::function<bool(const milvus::FieldSkipMetricsView&, int64_t)> no_skip;
     TargetBitmap res(12, false);
     TargetBitmap valid(12, true);
-    EXPECT_EQ(seg_expr.ProcessDataChunks<int64_t>(evaluate_batch,
+    EXPECT_EQ(seg_expr.ProcessDataByScan<int64_t>(evaluate_batch,
                                                   no_skip,
                                                   TargetBitmapView(res),
                                                   TargetBitmapView(valid)),
@@ -1160,7 +1196,7 @@ TEST_F(OffsetsEvalCorrectnessTest,
     auto process_batch = [&]() {
         TargetBitmap res(4, false);
         TargetBitmap valid(4, true);
-        EXPECT_EQ(seg_expr.ProcessDataChunks<int64_t>(evaluate_batch,
+        EXPECT_EQ(seg_expr.ProcessDataByScan<int64_t>(evaluate_batch,
                                                       no_skip,
                                                       TargetBitmapView(res),
                                                       TargetBitmapView(valid)),
@@ -1179,10 +1215,10 @@ TEST_F(OffsetsEvalCorrectnessTest,
        SequentialScanKeepsColumnAliveAcrossFieldDrop) {
     auto query_context = std::make_shared<QueryContext>(
         DEAFULT_QUERY_ID, sealed_.get(), N, MAX_TIMESTAMP);
-    std::weak_ptr<ChunkedColumnInterface> weak_column;
+    std::weak_ptr<ColumnInterface> weak_column;
 
     {
-        auto column = sealed_->GetChunkedColumn(i64_fid_);
+        auto column = sealed_->GetColumn(i64_fid_);
         ASSERT_NE(column, nullptr);
         weak_column = column;
         column.reset();
@@ -1215,7 +1251,7 @@ TEST_F(OffsetsEvalCorrectnessTest,
         TargetBitmap first_res(4, false);
         TargetBitmap first_valid(4, true);
         EXPECT_EQ(
-            seg_expr.ProcessDataChunks<int64_t>(evaluate_batch,
+            seg_expr.ProcessDataByScan<int64_t>(evaluate_batch,
                                                 no_skip,
                                                 TargetBitmapView(first_res),
                                                 TargetBitmapView(first_valid)),
@@ -1237,7 +1273,7 @@ TEST_F(OffsetsEvalCorrectnessTest,
         TargetBitmap second_res(4, false);
         TargetBitmap second_valid(4, true);
         EXPECT_EQ(
-            seg_expr.ProcessDataChunks<int64_t>(evaluate_batch,
+            seg_expr.ProcessDataByScan<int64_t>(evaluate_batch,
                                                 no_skip,
                                                 TargetBitmapView(second_res),
                                                 TargetBitmapView(second_valid)),
@@ -1406,12 +1442,10 @@ TEST_F(OffsetsEvalCorrectnessTest,
     EXPECT_EQ(result.count(), 0);
 }
 
-// VECTOR_ARRAY has its own chunk_view branch. There is no production
-// SkipIndex predicate for vector-array length today, but the generic helper
-// accepts one; keep its null-batch contract covered so future callers cannot
-// silently reintroduce cursor drift.
+// A skipped VECTOR_ARRAY Take position still advances the bitmap cursor.
 TEST_F(OffsetsEvalCorrectnessTest,
        VectorArrayViewSkipBranchKeepsBitmapCursorAligned) {
+    InstallTestSkipMetrics(sealed_.get(), vector_array_fid_);
     auto query_context = std::make_shared<QueryContext>(
         DEAFULT_QUERY_ID, sealed_.get(), N, MAX_TIMESTAMP);
     auto seg_expr = MakeDirectSegmentExpr(sealed_.get(),
@@ -1452,7 +1486,7 @@ TEST_F(OffsetsEvalCorrectnessTest,
     auto process_batch = [&]() {
         TargetBitmap res(4, false);
         TargetBitmap valid(4, true);
-        EXPECT_EQ(seg_expr.ProcessDataChunks<VectorArrayView>(
+        EXPECT_EQ(seg_expr.ProcessDataByScan<VectorArrayView>(
                       evaluate_batch,
                       no_skip,
                       TargetBitmapView(res),
@@ -1484,62 +1518,109 @@ TEST_F(OffsetsEvalCorrectnessTest,
 
 TEST_F(OffsetsEvalCorrectnessTest,
        SealedElementLevelSkipBranchKeepsBitmapCursorAligned) {
-    auto query_context = std::make_shared<QueryContext>(
-        DEAFULT_QUERY_ID, sealed_.get(), N, MAX_TIMESTAMP);
-    auto seg_expr = MakeDirectSegmentExpr(
-        sealed_.get(), array_fid_, DataType::INT64, *query_context);
+    struct ProbeColumn : TestMetricsColumn {
+        using TestMetricsColumn::TestMetricsColumn;
+        mutable int take_calls = 0;
+        mutable int chunk_lookups = 0;
 
-    // Each array row contains one element, so element IDs map directly to
-    // row offsets. The two groups therefore live in sealed chunks 0 and 1.
-    OffsetVector element_ids;
-    for (auto id : std::vector<int32_t>{0, 1, 2, 3, 16, 17, 18, 19}) {
-        element_ids.emplace_back(id);
-    }
-    TargetBitmap bitmap_input(element_ids.size(), false);
-    for (size_t i = element_ids.size() / 2; i < element_ids.size(); ++i) {
-        bitmap_input[i] = true;
-    }
-
-    auto skip_chunk0 = [](const milvus::FieldSkipMetricsView&,
-                          int64_t chunk_id) { return chunk_id == 0; };
-    int64_t processed_cursor = 0;
-    int64_t null_rows = 0;
-    auto evaluate_batch = [&]<FilterType filter_type = FilterType::sequential>(
-        const int64_t* data,
-        ValidityView valid_data,
-        const int32_t* offsets,
-        const int size,
-        TargetBitmapView res,
-        TargetBitmapView valid_res) {
-        if (data == nullptr) {
-            null_rows += size;
-            processed_cursor += size;
-            return;
+        TakeResultPtr
+        Take(OpContext* ctx, TakeOptions options) const override {
+            ++take_calls;
+            EXPECT_EQ(options.pin_policy, TakePinPolicy::CurrentCell);
+            return TestMetricsColumn::Take(ctx, std::move(options));
         }
-        for (int i = 0; i < size; ++i) {
-            if (bitmap_input[processed_cursor + i]) {
-                res[i] = true;
+
+        std::pair<size_t, size_t>
+        GetChunkIDByOffset(int64_t offset) const override {
+            ++chunk_lookups;
+            return TestMetricsColumn::GetChunkIDByOffset(offset);
+        }
+    };
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(sealed_.get());
+    ASSERT_NE(sealed, nullptr);
+    auto runtime = sealed->TestCloneMutableRuntimeResourceState();
+    auto source = runtime->fields.at(array_fid_);
+    std::vector<int64_t> expected_values;
+    for (int64_t cell = 0; cell < source->num_chunks(); ++cell) {
+        auto pin = source->ArrayViews(nullptr, cell, std::nullopt);
+        for (const auto& row : pin.get().first) {
+            ASSERT_EQ(row.length(), 1);
+            expected_values.push_back(row.get_data_unchecked<int64_t>(0));
+        }
+    }
+    SkipMetricsList metrics(source->num_chunks(),
+                            std::make_shared<index::NoneFieldChunkMetrics>());
+    auto column = std::make_shared<ProbeColumn>(source, std::move(metrics));
+    runtime->fields[array_fid_] = column;
+    sealed->TestPublishRuntimeResourceState(std::move(runtime));
+
+    // One element per row; exercise duplicate offsets and growing/shrinking A/B/A runs.
+    for (const auto& input :
+         {std::vector<int32_t>{0, 1, 2, 3, 16, 17, 18, 19},
+          std::vector<int32_t>{16, 0, 17, 1, 16, 0, 19, 3},
+          std::vector<int32_t>{0, 16, 17, 16, 0, 1, 2, 3, 18, 0, 1}}) {
+        for (const int skip_mode : {0, 1, 2}) {
+            SCOPED_TRACE(skip_mode);
+            auto query_context = std::make_shared<QueryContext>(
+                DEAFULT_QUERY_ID, sealed_.get(), N, MAX_TIMESTAMP);
+            auto seg_expr = MakeDirectSegmentExpr(
+                sealed_.get(), array_fid_, DataType::INT64, *query_context);
+            OffsetVector element_ids(input.begin(), input.end());
+            TargetBitmap bitmap_input(element_ids.size(), false);
+            int64_t expected_skipped = 0;
+            for (size_t i = 0; i < input.size(); ++i) {
+                bitmap_input[i] = (i % 3) != 0;
+                expected_skipped +=
+                    skip_mode == 2 || (skip_mode == 1 && input[i] < N / 2);
+            }
+            SkipPredicate skip;
+            if (skip_mode != 0) {
+                skip = [skip_mode](const FieldSkipMetricsView&, int64_t cell) {
+                    return skip_mode == 2 || cell == 0;
+                };
+            }
+            int64_t processed_cursor = 0;
+            int64_t skipped_elements = 0;
+            auto evaluate_batch = [&]<FilterType filter_type =
+                                          FilterType::sequential>(
+                const int64_t* data,
+                ValidityView,
+                const int32_t*,
+                int size,
+                TargetBitmapView res,
+                TargetBitmapView) {
+                if (data == nullptr) {
+                    skipped_elements += size;
+                } else {
+                    for (int i = 0; i < size; ++i) {
+                        EXPECT_EQ(data[i],
+                                  expected_values[input[processed_cursor + i]]);
+                        res[i] = bitmap_input[processed_cursor + i];
+                    }
+                }
+                processed_cursor += size;
+            };
+            TargetBitmap res(element_ids.size(), false);
+            TargetBitmap valid(element_ids.size(), true);
+            column->take_calls = column->chunk_lookups = 0;
+            EXPECT_EQ(seg_expr->ProcessElementLevelByOffsets<int64_t>(
+                          evaluate_batch,
+                          skip,
+                          &element_ids,
+                          TargetBitmapView(res),
+                          TargetBitmapView(valid)),
+                      int64_t(element_ids.size()));
+            EXPECT_EQ(column->take_calls, 1);
+            EXPECT_EQ(column->chunk_lookups, 0);
+            EXPECT_EQ(processed_cursor, int64_t(element_ids.size()));
+            EXPECT_EQ(skipped_elements, expected_skipped);
+            EXPECT_TRUE(valid.all());
+            for (size_t i = 0; i < input.size(); ++i) {
+                const bool skipped =
+                    skip_mode == 2 || (skip_mode == 1 && input[i] < N / 2);
+                EXPECT_EQ(bool(res[i]), !skipped && bitmap_input[i]) << i;
             }
         }
-        processed_cursor += size;
-    };
-
-    TargetBitmap res(element_ids.size(), false);
-    TargetBitmap valid(element_ids.size(), true);
-    const auto processed = seg_expr->ProcessElementLevelByOffsets<int64_t>(
-        evaluate_batch,
-        skip_chunk0,
-        &element_ids,
-        TargetBitmapView(res),
-        TargetBitmapView(valid));
-
-    EXPECT_EQ(processed, int64_t(element_ids.size()));
-    EXPECT_EQ(processed_cursor, int64_t(element_ids.size()));
-    EXPECT_EQ(null_rows, int64_t(element_ids.size() / 2));
-    for (size_t i = 0; i < element_ids.size(); ++i) {
-        EXPECT_EQ(bool(res[i]), i >= element_ids.size() / 2)
-            << "element candidate " << i
-            << ": cursor desync shifted the bitmap_input read";
     }
 }
 
@@ -1549,6 +1630,8 @@ TEST_F(OffsetsEvalCorrectnessTest,
         DEAFULT_QUERY_ID, growing_.get(), N, MAX_TIMESTAMP);
     auto seg_expr = MakeDirectSegmentExpr(
         growing_.get(), array_fid_, DataType::INT64, *query_context);
+    SkipProbeSnapshot stats(*growing_);
+    seg_expr->SetSnapshot(&stats);
 
     VerifyElementFullScanSkipCursor(
         *seg_expr, N, 0, OffsetsEvalCorrectnessTest::kChunkRows);
@@ -1556,6 +1639,7 @@ TEST_F(OffsetsEvalCorrectnessTest,
 
 TEST_F(OffsetsEvalCorrectnessTest,
        SealedElementFullScanSkipKeepsBitmapCursorAligned) {
+    InstallTestSkipMetrics(sealed_.get(), array_fid_);
     auto query_context = std::make_shared<QueryContext>(
         DEAFULT_QUERY_ID, sealed_.get(), N, MAX_TIMESTAMP);
     auto seg_expr = MakeDirectSegmentExpr(
@@ -1639,6 +1723,9 @@ TEST(OffsetsEvalNullableElementTest,
     }
     ASSERT_TRUE(loaded);
 
+    // The field decoder does not publish rows; normal recovery does so after loading.
+    ASSERT_EQ(growing->GetColumn(array_fid)->NumRows(), 0);
+    growing->get_insert_record().ack_responder_->AddSegment(0, kRowCount);
     VerifyNullableElementFullScanLogicalCount(
         segment.get(), array_fid, kRowCount, 0, 2, 2);
 }
@@ -1697,8 +1784,8 @@ TEST(OffsetsEvalIndexOnlyCorrectnessTest,
         knowhere::Version::GetCurrentVersion().VersionNumber();
     load_index_info.index_params = GenIndexParams(scalar_index.get(), "sort");
     SetTestIndexMetadata(load_index_info, *scalar_index, "sort");
-    load_index_info.cache_index =
-        CreateTestCacheIndex("offset-index-only", std::move(scalar_index));
+    load_index_info.index =
+        CreateTestIndex("offset-index-only", std::move(scalar_index));
     segment->LoadIndex(load_index_info);
     segment->DropFieldData(value_fid);
     ASSERT_FALSE(segment->HasFieldData(value_fid));
@@ -1796,32 +1883,19 @@ TEST(OffsetsEvalIndexOnlyCorrectnessTest,
         knowhere::Version::GetCurrentVersion().VersionNumber();
     load_index_info.index_params = GenIndexParams(scalar_index.get(), "sort");
     SetTestIndexMetadata(load_index_info, *scalar_index, "sort");
-    load_index_info.cache_index =
-        CreateTestCacheIndex("snapshot-index-only", std::move(scalar_index));
+    load_index_info.index =
+        CreateTestIndex("snapshot-index-only", std::move(scalar_index));
     segment->LoadIndex(load_index_info);
     segment->DropFieldData(value_fid);
     ASSERT_FALSE(segment->HasFieldData(value_fid));
 
-    // The snapshot must replicate the segment's per-method readiness
-    // semantics: a clear ready bit yields 0 for chunk_size / num_chunk_data,
-    // and get_chunk_by_offset / num_rows_until_chunk do not gate on readiness.
     auto snapshot = segment->CaptureReadSnapshot();
     ASSERT_NE(snapshot, nullptr);
-    ASSERT_EQ(segment->num_chunk_data(value_fid), 0);
-    EXPECT_EQ(snapshot->num_chunk_data(value_fid),
-              segment->num_chunk_data(value_fid));
-    ASSERT_EQ(segment->chunk_size(value_fid, 0), 0);
-    EXPECT_EQ(snapshot->chunk_size(value_fid, 0),
-              segment->chunk_size(value_fid, 0));
-
-    // Field with raw data loaded: full parity on every accessor.
-    EXPECT_EQ(snapshot->num_chunk_data(pk_fid),
-              segment->num_chunk_data(pk_fid));
-    EXPECT_EQ(snapshot->chunk_size(pk_fid, 1), segment->chunk_size(pk_fid, 1));
-    EXPECT_EQ(snapshot->num_rows_until_chunk(pk_fid, 1),
-              segment->num_rows_until_chunk(pk_fid, 1));
-    EXPECT_EQ(snapshot->get_chunk_by_offset(pk_fid, 5),
-              segment->get_chunk_by_offset(pk_fid, 5));
+    EXPECT_EQ(snapshot->GetColumn(value_fid), nullptr);
+    const auto* pk = snapshot->GetColumn(pk_fid);
+    ASSERT_NE(pk, nullptr);
+    EXPECT_EQ(pk->NumRows(), kRowCount);
+    EXPECT_EQ(pk, segment->GetColumn(pk_fid).get());
     EXPECT_EQ(snapshot->get_row_count(), segment->get_row_count());
 }
 
@@ -1934,8 +2008,8 @@ TEST(OffsetsEvalIndexOnlyCorrectnessTest,
         knowhere::Version::GetCurrentVersion().VersionNumber();
     load_index_info.index_params = GenIndexParams(scalar_index.get(), "sort");
     SetTestIndexMetadata(load_index_info, *scalar_index, "sort");
-    load_index_info.cache_index =
-        CreateTestCacheIndex("pinned-index-only", std::move(scalar_index));
+    load_index_info.index =
+        CreateTestIndex("pinned-index-only", std::move(scalar_index));
     segment->LoadIndex(load_index_info);
     segment->DropFieldData(value_fid);
     ASSERT_FALSE(segment->HasFieldData(value_fid));
@@ -2000,8 +2074,8 @@ TEST(OffsetsEvalIndexOnlyCorrectnessTest,
         knowhere::Version::GetCurrentVersion().VersionNumber();
     load_index_info.index_params = GenIndexParams(scalar_index.get(), "sort");
     SetTestIndexMetadata(load_index_info, *scalar_index, "sort");
-    load_index_info.cache_index = CreateTestCacheIndex(
-        "offset-timestamptz-index-only", std::move(scalar_index));
+    load_index_info.index = CreateTestIndex("offset-timestamptz-index-only",
+                                            std::move(scalar_index));
     segment->LoadIndex(load_index_info);
     segment->DropFieldData(timestamp_fid);
     ASSERT_FALSE(segment->HasFieldData(timestamp_fid));
@@ -2111,8 +2185,8 @@ TEST(OffsetsEvalIndexOnlyCorrectnessTest,
         knowhere::Version::GetCurrentVersion().VersionNumber();
     scalar_load_info.index_params = GenIndexParams(scalar_index.get(), "sort");
     SetTestIndexMetadata(scalar_load_info, *scalar_index, "sort");
-    scalar_load_info.cache_index =
-        CreateTestCacheIndex("p4-scalar-index", std::move(scalar_index));
+    scalar_load_info.index =
+        CreateTestIndex("p4-scalar-index", std::move(scalar_index));
     chunked->LoadIndex(scalar_load_info);
     chunked->DropFieldData(value_fid);
     ASSERT_FALSE(chunked->HasFieldData(value_fid));
@@ -2155,8 +2229,8 @@ TEST(OffsetsEvalIndexOnlyCorrectnessTest,
     SetTestIndexMetadata(
         vector_load_info, *indexing, index::families::kVectorMem);
     vector_load_info.field_type = indexing->ValueType();
-    vector_load_info.cache_index =
-        CreateTestCacheIndex("p4-vec-index", std::move(indexing));
+    vector_load_info.index =
+        CreateTestIndex("p4-vec-index", std::move(indexing));
     vector_load_info.index_params["metric_type"] = "L2";
     chunked->LoadIndex(vector_load_info);
     chunked->DropFieldData(vec_fid);
@@ -2184,7 +2258,7 @@ TEST(ScanValidityMaskTest, AliasedDestinationMatchesDistinctMask) {
         EXPECT_EQ(bool(distinct_valid[i]), valid_data[i]);
     }
 
-    // Aliased destination (the ProcessDataChunksForValid shape): the same
+    // Aliased destination (the ScanValidity shape): the same
     // bitmap is passed for result and validity, and NULLs are cleared once.
     TargetBitmap aliased(size, true);
     ApplyValidMask(ValidityView::FromExpanded(valid_data),
@@ -2253,6 +2327,7 @@ TEST(ScanValidityMaskTest, CandidateMaskUsesBatchRelativeWordRanges) {
         }
     }
 
+    const auto candidate_view = candidates.view();
     const auto verify = [&](ValidityView validity) {
         TargetBitmap result(destination_pos + size + 2, true);
         TargetBitmap valid(destination_pos + size + 2, true);
@@ -2260,7 +2335,7 @@ TEST(ScanValidityMaskTest, CandidateMaskUsesBatchRelativeWordRanges) {
                                     result.view(destination_pos, size),
                                     valid.view(destination_pos, size),
                                     size,
-                                    &candidates,
+                                    &candidate_view,
                                     candidate_pos);
         for (int64_t i = 0; i < size; ++i) {
             const bool expected =
@@ -2277,7 +2352,7 @@ TEST(ScanValidityMaskTest, CandidateMaskUsesBatchRelativeWordRanges) {
                                     destination,
                                     destination,
                                     size,
-                                    &candidates,
+                                    &candidate_view,
                                     candidate_pos);
         for (int64_t i = 0; i < size; ++i) {
             const bool expected =

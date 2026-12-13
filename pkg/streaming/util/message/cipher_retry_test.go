@@ -65,7 +65,7 @@ func TestDecryptPayloadRetry(t *testing.T) {
 				defer decrypt.UnPatch()
 				header, err := EncodeProto(&messagespb.CipherHeader{EzId: 1, CollectionId: 10, SafeKey: []byte("safe-key")})
 				require.NoError(t, err)
-				msg := &messageImpl{payload: []byte("ciphertext"), properties: propertiesImpl{messageCipherHeader: header}}
+				msg := &messageImpl{bodyBytes: []byte("ciphertext"), properties: propertiesImpl{messageCipherHeader: header}}
 				decoded, err := msg.decodePayload(context.Background())
 				require.NoError(t, err)
 				require.Equal(t, []byte("plaintext"), decoded)
@@ -163,11 +163,11 @@ func TestDecodePayloadRetryBoundaries(t *testing.T) {
 	decrypt := mockey.Mock((*mockDecryptor).Decrypt).Return([]byte{0xff}, nil).Build()
 	defer decrypt.UnPatch()
 
-	plain := &messageImpl{payload: []byte("plaintext")}
+	plain := &messageImpl{bodyBytes: []byte("plaintext")}
 	//nolint:staticcheck // Preserve the existing nil-context compatibility.
 	payload, err := plain.decodePayload(nil)
 	require.NoError(t, err)
-	require.Equal(t, plain.payload, payload)
+	require.Equal(t, plain.bodyBytes, payload)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	_, err = plain.decodePayload(ctx)
@@ -180,10 +180,37 @@ func TestDecodePayloadRetryBoundaries(t *testing.T) {
 
 	header, err := EncodeProto(&messagespb.CipherHeader{EzId: 1, CollectionId: 10})
 	require.NoError(t, err)
-	encrypted := &messageImpl{payload: []byte("ciphertext"), properties: propertiesImpl{messageCipherHeader: header}}
+	encrypted := &messageImpl{bodyBytes: []byte("ciphertext"), properties: propertiesImpl{messageCipherHeader: header}}
 	body, err := decodeProtoB[*msgpb.InsertRequest](context.Background(), encrypted)
 	require.ErrorIs(t, err, ErrMalformedBody)
 	require.Nil(t, body)
 	require.Equal(t, 1, getDecryptor.Times())
 	require.Equal(t, 1, decrypt.Times(), "malformed protobuf after successful decryption must not retry")
+}
+
+func TestTryDecryptPayloadPreservesTransientFailures(t *testing.T) {
+	header, err := EncodeProto(&messagespb.CipherHeader{EzId: 1, CollectionId: 10})
+	require.NoError(t, err)
+	msg := &messageImpl{bodyBytes: []byte("ciphertext"), properties: propertiesImpl{messageCipherHeader: header}}
+	for _, stage := range []string{"get decryptor", "decrypt"} {
+		t.Run(stage, func(t *testing.T) {
+			resetCipher(t)
+			failure := status.Error(codes.Unavailable, "KMS unavailable")
+			calls := 0
+			RegisterCipher(&mockCipher{getDecryptorFunc: func(int64, int64, []byte) (hook.Decryptor, error) {
+				calls++
+				if stage == "get decryptor" {
+					return nil, failure
+				}
+				return &mockDecryptor{decryptFunc: func([]byte) ([]byte, error) {
+					return []byte("partial result"), failure
+				}}, nil
+			}})
+			payload, err := TryDecryptPayload(msg)
+			require.Nil(t, payload)
+			require.ErrorIs(t, err, failure)
+			require.True(t, IsRetryableCipherError(err))
+			require.Equal(t, 1, calls, "dispatcher owns the retry")
+		})
+	}
 }

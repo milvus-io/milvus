@@ -20,9 +20,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 	"unsafe"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
@@ -51,16 +53,45 @@ const (
 	MaxBeamWidth  = 16
 )
 
-var configableIndexParams = typeutil.NewSet[string]()
+var (
+	configableIndexParams    = typeutil.NewSet[string]()
+	hotReloadableIndexParams = typeutil.NewSet[string]()
+)
 
 func init() {
 	configableIndexParams.Insert(common.MmapEnabledKey)
 	configableIndexParams.Insert(common.IndexOffsetCacheEnabledKey)
 	configableIndexParams.Insert(common.WarmupKey)
+	configableIndexParams.Insert(common.IndexVisibleKey)
+
+	hotReloadableIndexParams.Insert(common.IndexVisibleKey)
 }
 
 func IsConfigableIndexParam(key string) bool {
 	return configableIndexParams.Contain(key)
+}
+
+func IsHotReloadableIndexParam(key string) bool {
+	return hotReloadableIndexParams.Contain(key)
+}
+
+// OnlyHotReloadableIndexParams reports whether an AlterIndex request only modifies
+// or deletes hot-reloadable properties that do not require collection release.
+func OnlyHotReloadableIndexParams(extraParams []*commonpb.KeyValuePair, deleteKeys []string) bool {
+	if len(extraParams) == 0 && len(deleteKeys) == 0 {
+		return false
+	}
+	for _, kv := range extraParams {
+		if !IsHotReloadableIndexParam(kv.GetKey()) {
+			return false
+		}
+	}
+	for _, key := range deleteKeys {
+		if !IsHotReloadableIndexParam(key) {
+			return false
+		}
+	}
+	return true
 }
 
 func getRowDataSizeOfFloatVector(numRows int64, dim int64) int64 {
@@ -369,18 +400,35 @@ func SetDiskIndexLoadParams(params *paramtable.ComponentParam, indexParams map[s
 }
 
 func AppendPrepareLoadParams(params *paramtable.ComponentParam, indexParams map[string]string) error {
+	loadParams := make(map[string]string)
 	if params.AutoIndexConfig.Enable.GetAsBool() { // `enable` only for cloud instance.
-		// override prepare params by
 		for k, v := range params.AutoIndexConfig.PrepareParams.GetAsJSONMap() {
-			indexParams[k] = v
+			loadParams[k] = v
 		}
-
 		for k, v := range params.AutoIndexConfig.LoadAdaptParams.GetAsJSONMap() {
-			indexParams[k] = v
+			loadParams[k] = v
 		}
 	}
 
-	params.KnowhereConfig.MergeIndexParams(indexParams[common.IndexTypeKey], paramtable.LoadStage, indexParams)
-
+	if _, err := params.KnowhereConfig.MergeIndexParams(indexParams[common.IndexTypeKey], paramtable.LoadStage, loadParams); err != nil {
+		return err
+	}
+	for k, v := range loadParams {
+		indexParams[k] = v
+	}
 	return nil
+}
+
+// JSONFlatIndexDeprecationReason is returned on successful logical index creation.
+const JSONFlatIndexDeprecationReason = "JSON flat indexes are deprecated; the index definition is retained, but no physical index is built"
+
+// IsJSONFlatIndex identifies logical-only JSON flat definitions, independently
+// of the resolved index type or whether the path covers a root or subtree.
+// The field type must come from a schema; non-JSON indexes may carry ignored JSON params.
+func IsJSONFlatIndex(dataType schemapb.DataType, params []*commonpb.KeyValuePair) bool {
+	if dataType != schemapb.DataType_JSON {
+		return false
+	}
+	cast := strings.TrimSpace(GetIndexParams(params, common.JSONCastTypeKey))
+	return strings.EqualFold(cast, "JSON") || cast == strconv.Itoa(int(schemapb.DataType_JSON))
 }

@@ -6,30 +6,39 @@ import (
 
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 )
 
 const defaultLiveEventBufferSize = 1024
 
 // QueryRuntime is the vchannel singleton owned by VChannelRecoveryModule.
 type QueryRuntime struct {
-	mu      sync.Mutex
-	cond    *sync.Cond
-	state   queryRuntimeState
-	modules []QueryRuntimeModule
+	views     map[*viewResources]struct{}
+	closeOnce sync.Once
+	mu        sync.Mutex
+	cond      *sync.Cond
+	state     queryRuntimeState
+	modules   []QueryRuntimeModule
 
 	pending      []walview.VChannelResourceEvent
 	pendingLimit int
 
-	dispatcher     *Dispatcher
-	drainScheduled bool
-	applyMu        sync.Mutex
+	dispatcher      *Dispatcher
+	drainScheduled  bool
+	applyMu         sync.Mutex
+	indexMu         sync.Mutex         // serializes load-info resolution and index publication
+	partitionScopes map[uint64][]int64 // immutable scopes retained for serving views
+	indexVersion    uint64             // load-info identity, not an ordered version
 
 	latestAdvance qviews.DataVersion
 	hasAdvance    bool
 
-	prepareView func(context.Context) error
+	prepareView func(context.Context, int64) error
 	closed      chan struct{}
+	ctx         context.Context
+	cancel      context.CancelFunc
 }
 
 type queryRuntimeState int
@@ -59,7 +68,9 @@ func (r *QueryRuntime) RangeModules(fn func(QueryRuntimeModule) bool) {
 }
 
 func newQueryRuntime(dispatcher *Dispatcher, modules ...QueryRuntimeModule) *QueryRuntime {
+	ctx, cancel := context.WithCancel(context.Background())
 	runtime := &QueryRuntime{
+		ctx: ctx, cancel: cancel,
 		dispatcher:   dispatcher,
 		state:        queryRuntimePreparing,
 		closed:       make(chan struct{}),
@@ -70,15 +81,25 @@ func newQueryRuntime(dispatcher *Dispatcher, modules ...QueryRuntimeModule) *Que
 	return runtime
 }
 
-func (r *QueryRuntime) Initialize(ctx context.Context, view walview.VChannelWALView) error {
+func (r *QueryRuntime) Initialize(ctx context.Context, view walview.VChannelWALView) (retErr error) {
+	timer := runtimeInitialize.Begin()
+	defer timer.EndError(&retErr)
 	if r == nil {
 		return nil
 	}
+	view.RuntimeContext = r.ctx
+	r.indexVersion = view.LoadInfoVersion
+	r.partitionScopes = map[uint64][]int64{view.LoadInfoVersion: append([]int64{}, view.PartitionIDs...)}
 	view.ResourceEventBarrier = func(ctx context.Context) error {
 		return r.resourceEventBarrier(ctx, view.WithResourceEventLock, nil)
 	}
 	r.mu.Lock()
-	r.prepareView = func(ctx context.Context) error {
+	r.prepareView = func(ctx context.Context, required int64) error {
+		if view.SyncShardAssignments != nil {
+			if err := view.SyncShardAssignments(ctx, required, func(e walview.VChannelResourceEvent) bool { return r.ObserveEvent(ctx, e) }); err != nil {
+				return err
+			}
+		}
 		return r.resourceEventBarrier(ctx, view.WithResourceEventLock, view.PrepareQueryView)
 	}
 	r.mu.Unlock()
@@ -91,11 +112,13 @@ func (r *QueryRuntime) Initialize(ctx context.Context, view walview.VChannelWALV
 		}
 	}
 	initial := r.takeInitialBatch()
-	r.applyBatch(ctx, initial)
+	if err := r.applyBatch(ctx, initial); err != nil {
+		return err
+	}
 	// Serialize the initial watermark with Advance and module event application.
 	r.applyMu.Lock()
 	r.mu.Lock()
-	if r.state == queryRuntimeClosed {
+	if r.state == queryRuntimeClosed || ctx.Err() != nil {
 		r.mu.Unlock()
 		r.applyMu.Unlock()
 		if err := ctx.Err(); err != nil {
@@ -132,12 +155,22 @@ func (r *QueryRuntime) ObserveEvent(ctx context.Context, event walview.VChannelR
 		r.mu.Unlock()
 		return false
 	}
-	for r.pendingLimit > 0 && len(r.pending) >= r.pendingLimit && r.state != queryRuntimeClosed {
-		r.cond.Wait()
-	}
-	if r.state == queryRuntimeClosed {
-		r.mu.Unlock()
-		return false
+	if r.pendingLimit > 0 && len(r.pending) >= r.pendingLimit {
+		// Cancel can race the transition into Wait. Take the same lock before
+		// waking producers so a cancellation cannot miss the waiter.
+		stop := context.AfterFunc(ctx, func() {
+			r.mu.Lock()
+			r.cond.Broadcast()
+			r.mu.Unlock()
+		})
+		for len(r.pending) >= r.pendingLimit && r.state != queryRuntimeClosed && ctx.Err() == nil {
+			r.cond.Wait()
+		}
+		stop()
+		if r.state == queryRuntimeClosed || ctx.Err() != nil {
+			r.mu.Unlock()
+			return false
+		}
 	}
 	r.pending = append(r.pending, event)
 	drain := r.markDrainScheduledLocked()
@@ -173,8 +206,15 @@ func (r *QueryRuntime) Advance(oldestDataVersion qviews.DataVersion) {
 	}
 }
 
-// PrepareQueryView fences sealed handoffs and prepares the shared BM25 aggregate before readiness.
-func (r *QueryRuntime) PrepareQueryView(ctx context.Context, dataVersion qviews.DataVersion) error {
+// PrepareQueryView fences sealed handoffs before View resources are prepared.
+func (r *QueryRuntime) PrepareQueryView(ctx context.Context) error {
+	return r.PrepareQueryViewForVersion(ctx, 0)
+}
+
+// PrepareQueryViewForVersion fences sealed handoffs through the required streaming version.
+func (r *QueryRuntime) PrepareQueryViewForVersion(ctx context.Context, required int64) (retErr error) {
+	timer := runtimePrepareVersion.Begin()
+	defer timer.EndError(&retErr)
 	if r == nil {
 		return nil
 	}
@@ -183,25 +223,82 @@ func (r *QueryRuntime) PrepareQueryView(ctx context.Context, dataVersion qviews.
 		r.mu.Unlock()
 		return context.Canceled
 	}
-	modules := append([]QueryRuntimeModule(nil), r.modules...)
 	prepare := r.prepareView
 	r.mu.Unlock()
-	if err := prepare(ctx); err != nil {
+	return prepare(ctx, required)
+}
+
+// PrepareIndexMeta refreshes a reused runtime before the new view can serve.
+// Serialize preparation of the shared write resources. Exact LoadInfo reads are
+// immutable references; read bindings prepare their own selected index metadata.
+func (r *QueryRuntime) PrepareIndexMeta(ctx context.Context, meta *viewpb.QueryViewMeta, provider LoadInfoProvider) error {
+	version := meta.GetLoadInfoVersion()
+	if version == 0 || provider == nil {
+		return nil
+	}
+	r.indexMu.Lock()
+	defer r.indexMu.Unlock()
+	r.mu.Lock()
+	_, scopePrepared := r.partitionScopes[version]
+	r.mu.Unlock()
+	if r.indexVersion == version && scopePrepared {
+		return nil
+	}
+	info, err := provider.QueryViewLoadInfo(ctx, meta.GetCollectionId(), version)
+	if err != nil {
 		return err
 	}
-	for _, module := range modules {
-		versioned, ok := module.(QueryRuntimePrepareModule)
-		if !ok {
-			continue
-		}
-		if err := versioned.PrepareDataVersion(ctx, dataVersion); err != nil {
-			return err
+	for _, module := range r.modules {
+		if partitioned, ok := module.(interface {
+			PreparePartitions(context.Context, *viewpb.QueryViewMeta, []int64) error
+		}); ok {
+			if err := partitioned.PreparePartitions(ctx, meta, info.PartitionIDs); err != nil {
+				return err
+			}
 		}
 	}
+	// Do not hold applyMu during the RPC. WAL application and Close must remain
+	// independent of coordinator availability.
+	r.applyMu.Lock()
+	defer r.applyMu.Unlock()
+	r.mu.Lock()
+	ready := r.state == queryRuntimeReady
+	r.mu.Unlock()
+	if !ready {
+		return context.Canceled
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for _, module := range r.modules {
+		if indexed, ok := module.(QueryRuntimeGrowingIndexModule); ok {
+			if err := indexed.PrepareGrowingIndexes(ctx, info.IndexInfos); err != nil {
+				return err
+			}
+		}
+	}
+	r.mu.Lock()
+	if r.partitionScopes == nil {
+		r.partitionScopes = make(map[uint64][]int64)
+	}
+	r.partitionScopes[version] = append([]int64{}, info.PartitionIDs...)
+	r.mu.Unlock()
+	r.indexVersion = version
 	return nil
 }
 
 func (r *QueryRuntime) BeforeRelease(ctx context.Context, version qviews.DataVersion) error {
+	r.mu.Lock()
+	closed := r.state == queryRuntimeClosed
+	r.mu.Unlock()
+	if closed {
+		return r.tryClose()
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(r.ctx, cancel)
+	defer stop()
+
 	var result error
 	r.RangeModules(func(module QueryRuntimeModule) bool {
 		if module, ok := module.(QueryRuntimeReleaseModule); ok {
@@ -255,29 +352,57 @@ func (r *QueryRuntime) advanceModules(oldestDataVersion qviews.DataVersion) {
 	}
 }
 
+// stop wakes producers and cancels operations without waiting under owner locks.
+func (r *QueryRuntime) stop() []*viewResources {
+	r.mu.Lock()
+	if r.state != queryRuntimeClosed {
+		r.state = queryRuntimeClosed
+		close(r.closed)
+		r.cancel()
+		r.pending = nil
+		r.drainScheduled = false
+		r.cond.Broadcast()
+	}
+	views := make([]*viewResources, 0, len(r.views))
+	for v := range r.views {
+		views = append(views, v)
+	}
+	r.mu.Unlock()
+	for _, v := range views {
+		v.retire()
+	}
+	return views
+}
+
+func (r *QueryRuntime) tryClose() error {
+	for _, v := range r.stop() {
+		if err := v.release(); err != nil {
+			return err
+		}
+	}
+	r.Close()
+	return nil
+}
+
 func (r *QueryRuntime) Close() {
 	if r == nil {
 		return
 	}
-	r.mu.Lock()
-	if r.state == queryRuntimeClosed {
-		r.mu.Unlock()
-		return
-	}
-	r.state = queryRuntimeClosed
-	close(r.closed)
-	r.pending = nil
-	r.drainScheduled = false
-	r.cond.Broadcast()
-	modules := append([]QueryRuntimeModule(nil), r.modules...)
-	r.mu.Unlock()
-	r.applyMu.Lock()
-	defer r.applyMu.Unlock()
-	for i := len(modules) - 1; i >= 0; i-- {
-		if modules[i] != nil {
-			modules[i].Close()
+	views := r.stop()
+	r.closeOnce.Do(func() {
+		for _, v := range views {
+			<-v.drained
+			_ = v.release()
+			<-v.closed
 		}
-	}
+		r.applyMu.Lock()
+		defer r.applyMu.Unlock()
+		for i := len(r.modules) - 1; i >= 0; i-- {
+			if r.modules[i] != nil {
+				r.modules[i].Close()
+			}
+		}
+	})
 }
 
 func (r *QueryRuntime) takeInitialBatch() []walview.VChannelResourceEvent {
@@ -310,7 +435,12 @@ func (r *QueryRuntime) drainReady() {
 		if !ok {
 			return
 		}
-		r.applyBatch(context.Background(), batch)
+		// Ready resources may already be visible to queries. Keep live application
+		// independent of preparation cancellation, and fail critically on error:
+		// an event may have partially mutated multiple modules.
+		if err := r.applyBatch(context.Background(), batch); err != nil {
+			panic(merr.Wrap(err, "failed to apply live event to ready query runtime"))
+		}
 	}
 }
 
@@ -328,7 +458,7 @@ func (r *QueryRuntime) takeDrainBatch() ([]walview.VChannelResourceEvent, bool) 
 	return batch, true
 }
 
-func (r *QueryRuntime) applyBatch(ctx context.Context, batch []walview.VChannelResourceEvent) {
+func (r *QueryRuntime) applyBatch(ctx context.Context, batch []walview.VChannelResourceEvent) error {
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
 	r.mu.Lock()
@@ -341,8 +471,31 @@ func (r *QueryRuntime) applyBatch(ctx context.Context, batch []walview.VChannelR
 		}
 		for _, module := range modules {
 			if module != nil {
-				module.ApplyLiveEvent(ctx, event)
+				if err := module.ApplyLiveEvent(ctx, event); err != nil {
+					return err
+				}
 			}
 		}
 	}
+	return nil
 }
+
+// CheckWriteSchemaVersion checks WAL application after the event barrier.
+// Preparing an older read schema must not invalidate another view's resources.
+func (r *QueryRuntime) CheckWriteSchemaVersion(version int32) error {
+	var err error
+	r.RangeModules(func(module QueryRuntimeModule) bool {
+		if resource, ok := module.(QueryRuntimeWriteSchemaModule); ok {
+			if applied := resource.WriteSchemaVersion(); applied < version {
+				err = merr.WrapErrServiceNotReadyMsg("query runtime write schema %d has not reached %d", applied, version)
+			}
+		}
+		return err == nil
+	})
+	return err
+}
+
+var (
+	runtimePrepareVersion = stage.New("streamingNode", "prepare", "data_version")
+	runtimeInitialize     = stage.New("streamingNode", "prepare", "runtime_initialize")
+)

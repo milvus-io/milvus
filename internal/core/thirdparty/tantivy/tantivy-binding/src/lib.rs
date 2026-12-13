@@ -1,10 +1,15 @@
 use error::TantivyBindingError;
 
+// Aggregate Grep's rlib into the existing static artifact. ABI definitions and
+// ownership remain in the Grep crate; milvus_core retains its exported symbols.
+pub use milvus_grep_core::ffi as grep_ffi;
+
 mod array;
 mod bitset_wrapper;
 mod data_type;
 mod demo_c;
 mod direct_bitset_collector;
+mod distinct_terms;
 mod docid_collector;
 mod error;
 mod hashmap_c;
@@ -22,7 +27,6 @@ mod index_writer_text;
 mod index_writer_text_c;
 mod index_writer_v5;
 mod index_writer_v7;
-mod json_exists_query;
 mod log;
 mod log_c;
 mod milvus_id_collector;

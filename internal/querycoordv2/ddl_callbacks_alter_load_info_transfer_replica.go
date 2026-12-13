@@ -48,14 +48,14 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForTransferReplica(ctx cont
 		return merr.WrapErrParameterInvalid("NumReplica > 0", fmt.Sprintf("invalid NumReplica %d", req.GetNumReplica()))
 	}
 
-	coll, err := s.broker.DescribeCollection(ctx, req.GetCollectionID())
+	coll, err := s.meta.GetCollectionInfo(req.GetCollectionID())
 	if err != nil {
 		return err
 	}
 
 	currentLoadConfig := s.getCurrentLoadConfig(ctx, req.GetCollectionID())
 	if currentLoadConfig.Collection == nil {
-		return merr.WrapErrCollectionNotLoaded(coll.CollectionName)
+		return merr.WrapErrCollectionNotLoaded(coll.Schema.GetName())
 	}
 	if int(req.NumReplica) > len(currentLoadConfig.Replicas) {
 		return merr.WrapErrParameterInvalid(int(req.NumReplica), len(currentLoadConfig.Replicas), "the number of replicas to transfer is greater than the number of replicas in the collection")
@@ -67,7 +67,7 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForTransferReplica(ctx cont
 		return merr.WrapErrParameterInvalid("NumReplica not greater than the number of replica in source resource group",
 			fmt.Sprintf("only found [%d] replicas of collection [%s] in source resource group [%s], but %d require",
 				replicaNumberInSourceRG,
-				coll.CollectionName,
+				coll.Schema.GetName(),
 				req.GetSourceResourceGroup(),
 				req.GetNumReplica()))
 	}
@@ -76,7 +76,7 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForTransferReplica(ctx cont
 	replicaNumbers[req.GetTargetResourceGroup()] += int(req.NumReplica)
 
 	alterLoadConfigReq := &job.AlterLoadConfigRequest{
-		Meta:           s.meta,
+		IDAllocator:    s.idAllocator,
 		CollectionInfo: coll,
 		Current:        currentLoadConfig,
 		Expected: job.ExpectedLoadConfig{
@@ -84,8 +84,10 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForTransferReplica(ctx cont
 			ExpectedReplicaNumber:            replicaNumbers,
 			ExpectedFieldIndexID:             currentLoadConfig.GetFieldIndexID(),
 			ExpectedLoadFields:               currentLoadConfig.GetLoadFields(),
+			ExpectedRequiredFields:           currentLoadConfig.Collection.GetRequiredFields(),
 			ExpectedPriority:                 commonpb.LoadPriority_LOW,
 			ExpectedUserSpecifiedReplicaMode: currentLoadConfig.GetUserSpecifiedReplicaMode(),
+			ExpectedAutoLoad:                 currentLoadConfig.AutoLoad,
 		},
 	}
 	msg, err := job.GenerateAlterLoadConfigMessage(ctx, alterLoadConfigReq)

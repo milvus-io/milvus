@@ -23,6 +23,7 @@ import (
 
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec"
+	"github.com/milvus-io/milvus/pkg/v3/util/externalspec/specutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -66,7 +67,7 @@ func parseSnapshotForeignURI(direction Direction, foreignURI string) (bucket, ro
 	}
 	parsedURI, err := url.Parse(foreignURI)
 	if err != nil {
-		return "", "", "", "", merr.WrapErrParameterInvalidMsg("invalid foreign_uri: %s", err.Error())
+		return "", "", "", "", merr.WrapErrParameterInvalidMsg("invalid foreign_uri")
 	}
 	if direction == DirectionRestore && (parsedURI.Scheme == "" || parsedURI.Host == "") {
 		return "", "", "", "", merr.WrapErrParameterInvalidMsg(
@@ -166,8 +167,7 @@ func applySnapshotExternalSpecToConfig(
 	if value := strings.TrimSpace(extfs[externalspec.ExtfsKeyIAMEndpoint]); value != "" {
 		cfg.IAMEndpoint = value
 	}
-	// Keep the instance CA because the MinIO client applies SslCACert through
-	// the process-wide SSL_CERT_FILE environment variable.
+	// Keep the instance CA; extfs does not expose a custom CA override.
 
 	if value, set := extfs[externalspec.ExtfsKeyUseIAM]; set {
 		cfg.UseIAM = value == "true"
@@ -354,6 +354,11 @@ func parseSnapshotExternalSpec(externalSpec string) (*externalspec.ExternalSpec,
 	var snapshotSpec externalspec.ExternalSpec
 	if err := json.Unmarshal([]byte(externalSpec), &snapshotSpec); err != nil {
 		return nil, merr.WrapErrParameterInvalidErr(err, "invalid external spec JSON")
+	}
+	// The re-marshal below would turn "Format" next to "format", or "Extfs"
+	// next to "extfs", into one merged key, so check the keys first.
+	if err := specutil.ValidateExternalSpecKeys(externalSpec); err != nil {
+		return nil, err
 	}
 	snapshotOnly := make(map[string]string)
 	for key := range snapshotExtfsOnlyKeys {

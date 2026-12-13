@@ -19,6 +19,7 @@ package importv2
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -34,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/tests/integration"
@@ -178,7 +180,7 @@ func (s *importTestBase) run() {
 	err = WaitForImportDone(ctx, c, jobID)
 	if s.failed {
 		s.T().Logf("expect failed import, err=%s", err)
-		s.Error(err)
+		s.Require().Error(err)
 		s.Contains(err.Error(), s.failedReason)
 		return
 	}
@@ -188,19 +190,7 @@ func (s *importTestBase) run() {
 	s.NoError(err)
 	s.NotEmpty(segments)
 	for _, segment := range segments {
-		// Storage V2 segments reference insert/stats binlogs; Storage V3 (LOON)
-		// segments, as written by Import V3 with common.storage.useLoonFFI, keep
-		// their data in the manifest instead. Either way a segment must carry
-		// its data and no delete logs.
-		if segment.GetManifestPath() == "" {
-			s.True(len(segment.GetBinlogs()) > 0)
-			s.NoError(CheckLogID(segment.GetBinlogs()))
-			s.True(len(segment.GetStatslogs()) > 0)
-			s.NoError(CheckLogID(segment.GetStatslogs()))
-		} else {
-			s.NotEmpty(segment.GetManifestPath())
-		}
-		s.True(len(segment.GetDeltalogs()) == 0)
+		s.assertImportedSegmentMetadata(segment, fieldSchema1.GetFieldID())
 	}
 
 	// create index
@@ -430,10 +420,7 @@ func (s *BulkInsertSuite) TestImportFixedSizeListParquet() {
 	s.NoError(err)
 	s.NotEmpty(segments)
 	for _, segment := range segments {
-		s.NotEmpty(segment.GetBinlogs())
-		s.NoError(CheckLogID(segment.GetBinlogs()))
-		s.NotEmpty(segment.GetStatslogs())
-		s.NoError(CheckLogID(segment.GetStatslogs()))
+		s.assertImportedSegmentMetadata(segment, schema.GetFields()[0].GetFieldID())
 	}
 
 	createIndexStatus, err := c.MilvusClient.CreateIndex(ctx, &milvuspb.CreateIndexRequest{
@@ -495,11 +482,31 @@ func (s *BulkInsertSuite) TestImportFixedSizeListParquet() {
 }
 
 func (s *BulkInsertSuite) TestDiskQuotaExceeded() {
+	// Etcd writes only schedule a configuration refresh. Observe the MixCoord
+	// process before submitting a job whose result depends on the new quota.
+	waitForQuota := func(quota string) {
+		ctx, cancel := context.WithTimeout(s.Cluster.GetContext(), 10*time.Second)
+		defer cancel()
+		s.Require().Eventually(func() bool {
+			response, err := s.Cluster.MixCoordClient.ShowConfigurations(ctx, &internalpb.ShowConfigurationsRequest{Pattern: "diskprotection"})
+			if merr.CheckRPCCall(response, err) != nil {
+				return false
+			}
+			values := make(map[string]string)
+			for _, kv := range response.GetConfiguations() {
+				values[strings.ToLower(kv.GetKey())] = kv.GetValue()
+			}
+			params := &paramtable.Get().QuotaConfig
+			return values[strings.ToLower(params.DiskProtectionEnabled.Key)] == "true" &&
+				values[strings.ToLower(params.DiskQuota.Key)] == quota
+		}, 10*time.Second, 100*time.Millisecond, "MixCoord must apply disk quota %s before import", quota)
+	}
 	revertGuard := s.Cluster.MustModifyMilvusConfig(map[string]string{
 		paramtable.Get().QuotaConfig.DiskProtectionEnabled.Key: "true",
 		paramtable.Get().QuotaConfig.DiskQuota.Key:             "100",
 	})
 	defer revertGuard()
+	waitForQuota("100")
 
 	s.failed = false
 	s.run()
@@ -508,6 +515,7 @@ func (s *BulkInsertSuite) TestDiskQuotaExceeded() {
 		paramtable.Get().QuotaConfig.DiskQuota.Key: "0.01",
 	})
 	defer revertGuard2()
+	waitForQuota("0.01")
 
 	s.failed = true
 	s.failedReason = "disk quota exceeded"

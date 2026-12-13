@@ -4,8 +4,12 @@ import (
 	"context"
 	"sync"
 
+	"github.com/samber/lo"
+
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/analyzer"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // ResourceFetcher fetches a requested batch by IDs or names (never both).
@@ -61,4 +65,43 @@ func Acquire(ctx context.Context, ids []int64, params ...string) (*Resources, er
 		return &Resources{}, nil
 	}
 	return manager.Acquire(ctx, ids, params...)
+}
+
+// AcquireAdmitted pins the stored bindings while native validation determines which are still used.
+func AcquireAdmitted(ctx context.Context, bindings []*internalpb.FileResourceInfo) (*Resources, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	analyzerResources.RLock()
+	manager := analyzerResources.manager
+	analyzerResources.RUnlock()
+	resources := &Resources{}
+	storageName := ""
+	var err error
+	if manager != nil {
+		ids := lo.Map(bindings, func(info *internalpb.FileResourceInfo, _ int) int64 { return info.GetId() })
+		resources, err = manager.acquireResources(ctx, ids, nil)
+		if err != nil {
+			return nil, err
+		}
+		storageName = demandStorageName
+	}
+	resources.validationExtra, err = analyzer.BuildExtraResourceInfo(storageName, bindings)
+	if err != nil {
+		resources.Close()
+		return nil, err
+	}
+	return resources, nil
+}
+
+// AcquireNamed resolves the current resource identity before sharing its download.
+// Name lookups are deliberately not cached across Add/Remove operations.
+func AcquireNamed(ctx context.Context, name string) (*Resources, error) {
+	analyzerResources.RLock()
+	manager := analyzerResources.manager
+	analyzerResources.RUnlock()
+	if manager == nil {
+		return nil, merr.WrapErrServiceNotReadyMsg("resource fetcher is not installed")
+	}
+	return manager.acquireResources(ctx, nil, map[string]struct{}{name: {}})
 }

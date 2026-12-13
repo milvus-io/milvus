@@ -99,7 +99,7 @@ func HashString2LessUint32(v string) uint32 {
 		subString = v[:substringLengthForCRC]
 	}
 
-	return crc32.ChecksumIEEE([]byte(subString)) % math.MaxUint32
+	return crc32.ChecksumIEEE(unsafe.Slice(unsafe.StringData(subString), len(subString))) % math.MaxUint32
 }
 
 func newRoutingIndexValues(targetCount int) []routingIndex {
@@ -184,10 +184,4 @@ func RearrangePartitionsForPartitionKey(partitions map[string]int64) ([]string, 
 	}
 
 	return partitionNames, partitionIDs, nil
-}
-
-func HashNamespace2Channels(namespace string, shardNames []string) uint32 {
-	numShard := uint32(len(shardNames))
-	hashValue := HashString2Uint32(namespace)
-	return hashValue % numShard
 }

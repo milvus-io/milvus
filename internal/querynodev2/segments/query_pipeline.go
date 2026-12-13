@@ -20,6 +20,7 @@ import (
 	"context"
 
 	"github.com/apache/arrow/go/v17/arrow"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/agg"
@@ -293,6 +294,11 @@ func extractSegcoreResult(
 			return nil, err
 		}
 	}
+	if agg.HasPercentile(req.GetReq().GetAggregates()) {
+		if err := CheckAggregationOutputSize(merged); err != nil {
+			return nil, err
+		}
+	}
 
 	return merged, nil
 }
@@ -358,8 +364,19 @@ func RunDelegatorQueryPipeline(
 	return output, nil
 }
 
+// CheckAggregationOutputSize runs on the aggregation pipeline output, after
+// any user-requested ORDER BY/LIMIT selection. A non-positive quota disables
+// the check, matching the generic query reduce contract.
+func CheckAggregationOutputSize(result proto.Message) error {
+	maxOutputSize := paramtable.Get().QuotaConfig.MaxOutputSize.GetAsInt64()
+	if maxOutputSize > 0 && int64(proto.Size(result)) > maxOutputSize {
+		return merr.WrapErrServiceQuotaExceededMsg("query aggregate result exceeds maximum output size")
+	}
+	return nil
+}
+
 // allSegcoreResultsEmpty checks if all segcore results have no data.
-// A result is non-empty if it has IDs (regular query) or FieldsData (aggregation/count).
+// IDs or ordinary result columns distinguish results from an empty response.
 func allSegcoreResultsEmpty(results []*segcorepb.RetrieveResults) bool {
 	for _, r := range results {
 		if r != nil && (typeutil.GetSizeOfIDs(r.GetIds()) > 0 || len(r.GetFieldsData()) > 0) {
@@ -385,18 +402,17 @@ func convertSegcoreElementIndicesToInternal(src []*segcorepb.ElementIndices) []*
 
 // emptySegcoreResult creates an empty result with proper field schema.
 // For aggregation queries (GROUP BY / count(*) / sum / etc.), it generates
-// a semantically correct empty aggregation result (e.g., count=0) via
-// GroupAggReducer.EmptyAggResult, because FillRetrieveResultIfEmpty relies
+// an aggregate identity payload, because FillRetrieveResultIfEmpty relies
 // on OutputFieldsId which is intentionally empty for aggregation queries.
 func emptySegcoreResult(req *querypb.QueryRequest, schema *schemapb.CollectionSchema) (*segcorepb.RetrieveResults, error) {
 	hasAggregation := len(req.GetReq().GetGroupByFieldIds()) > 0 || len(req.GetReq().GetAggregates()) > 0
 	if hasAggregation {
 		reducer := agg.NewGroupAggReducer(req.GetReq().GetGroupByFieldIds(), req.GetReq().GetAggregates(), -1, schema)
-		emptyAgg, err := reducer.EmptyAggResult()
+		wire, err := reducer.EncodePartial(&agg.PartialAggregationResult{})
 		if err != nil {
 			return nil, err
 		}
-		return agg.AggResult2segcoreResult(emptyAgg), nil
+		return &segcorepb.RetrieveResults{FieldsData: wire.FieldsData, AllRetrieveCount: wire.AllRetrieveCount}, nil
 	}
 
 	empty := &segcorepb.RetrieveResults{}

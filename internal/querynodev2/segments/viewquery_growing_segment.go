@@ -23,6 +23,8 @@ type ViewQueryGrowingSegmentInfo struct {
 	CollectionID int64
 	PartitionID  int64
 	VChannel     string
+	// Borrowed from the read view alongside the native segment handle.
+	ReadCollection *segcore.CCollection
 }
 
 // TODO(#40451): remove this legacy QueryNode Segment adapter when QueryView
@@ -118,10 +120,6 @@ func (s *viewQueryGrowingSegment) HasRawData(fieldID int64) bool {
 
 func (s *viewQueryGrowingSegment) DropIndex(context.Context, int64) error {
 	return merr.WrapErrServiceInternalMsg("view query growing segment does not support DropIndex")
-}
-
-func (s *viewQueryGrowingSegment) LoadIndex(context.Context, *querypb.SegmentLoadInfo) error {
-	return merr.WrapErrServiceInternalMsg("view query growing segment does not support LoadIndex")
 }
 
 func (s *viewQueryGrowingSegment) Insert(context.Context, []int64, []typeutil.Timestamp, *segcorepb.InsertRecord) error {
@@ -222,10 +220,6 @@ func (s *viewQueryGrowingSegment) RetrieveByOffsets(ctx context.Context, plan *s
 	}
 	defer result.Release()
 	return result.GetResult()
-}
-
-func (s *viewQueryGrowingSegment) FlushData(context.Context, int64, int64, *FlushConfig) (*FlushResult, error) {
-	return nil, merr.WrapErrServiceInternalMsg("view query growing segment does not support FlushData")
 }
 
 func (s *viewQueryGrowingSegment) IsLazyLoad() bool { return false }

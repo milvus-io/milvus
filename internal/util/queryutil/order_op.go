@@ -43,7 +43,7 @@ import (
 //     the layout is [group_cols, agg_cols].
 type OrderByLimitOperator struct {
 	orderByFields  []*orderby.OrderByField
-	fieldPositions []int // nil = default i+1; non-nil = explicit positions
+	fieldPositions []int // nil = resolve by FieldID
 	topK           int64 // max results to keep (offset+limit); <= 0 = unlimited
 }
 
@@ -83,56 +83,73 @@ func (op *OrderByLimitOperator) Run(ctx context.Context, span trace.Span, inputs
 		return []any{result}, nil
 	}
 
-	// Resolve field positions by FieldID if not explicitly set.
-	// This handles plain query (OrderBy PK) where PK can be at any position.
-	if op.fieldPositions == nil {
-		op.fieldPositions = make([]int, len(op.orderByFields))
-		for i, f := range op.orderByFields {
-			op.fieldPositions[i] = -1
-			for j, fd := range result.GetFieldsData() {
-				if fd.GetFieldId() == f.FieldID {
-					op.fieldPositions[i] = j
-					break
-				}
-			}
-			if op.fieldPositions[i] < 0 {
-				return nil, merr.WrapErrParameterInvalidMsg("ORDER BY field '%s' (ID=%d) not found in result FieldsData", f.FieldName, f.FieldID)
-			}
-		}
+	indices, err := SelectTopKRowIndices(result, op.orderByFields, op.fieldPositions, op.topK)
+	if err != nil {
+		return nil, err
 	}
-
-	rowCount := getRowCount(result)
-	if rowCount <= 1 {
+	if len(indices) <= 1 && len(indices) == getRowCount(result) {
 		return []any{result}, nil
 	}
-
-	k := int(op.topK)
-	if k > 0 && k < rowCount {
-		// Partial sort: use max-heap to select top-K indices, then sort them.
-		// O(N log K) instead of O(N log N).
-		indices := op.partialSort(result, rowCount, k)
-		sorted, err := op.reorderResult(result, indices)
-		if err != nil {
-			return nil, err
-		}
-		return []any{sorted}, nil
-	}
-
-	// Full sort fallback: K >= N or no limit specified.
-	// SliceStable preserves original order for equal elements.
-	indices := make([]int, rowCount)
-	for i := range indices {
-		indices[i] = i
-	}
-	sort.SliceStable(indices, func(i, j int) bool {
-		return op.compareRowsAt(result, indices[i], indices[j]) < 0
-	})
 
 	sorted, err := op.reorderResult(result, indices)
 	if err != nil {
 		return nil, err
 	}
 	return []any{sorted}, nil
+}
+
+// SelectTopKRowIndices returns input-relative row indices in ORDER BY order.
+// A positive topK returns at most the first topK rows. A non-positive topK
+// returns every row in sorted order. Callers can use the returned indices to
+// select ordinary result columns and transient per-row finalize references in
+// lockstep without first materializing all aggregate payloads.
+func SelectTopKRowIndices(
+	result *internalpb.RetrieveResults,
+	orderByFields []*orderby.OrderByField,
+	fieldPositions []int,
+	topK int64,
+) ([]int, error) {
+	if result == nil {
+		return nil, nil
+	}
+
+	if fieldPositions == nil {
+		fieldPositions = make([]int, len(orderByFields))
+		for i, field := range orderByFields {
+			fieldPositions[i] = -1
+			for j, fd := range result.GetFieldsData() {
+				if fd.GetFieldId() == field.FieldID {
+					fieldPositions[i] = j
+					break
+				}
+			}
+			if fieldPositions[i] < 0 {
+				return nil, merr.WrapErrParameterInvalidMsg("ORDER BY field '%s' (ID=%d) not found in result FieldsData", field.FieldName, field.FieldID)
+			}
+		}
+	}
+
+	rowCount := getRowCount(result)
+	if rowCount == 0 {
+		return []int{}, nil
+	}
+	selector := &OrderByLimitOperator{
+		orderByFields:  orderByFields,
+		fieldPositions: fieldPositions,
+	}
+	if topK > 0 && topK < int64(rowCount) {
+		// The conversion is safe because topK is positive and smaller than an int row count.
+		return selector.partialSort(result, rowCount, int(topK)), nil
+	}
+
+	indices := make([]int, rowCount)
+	for i := range indices {
+		indices[i] = i
+	}
+	sort.SliceStable(indices, func(i, j int) bool {
+		return selector.compareRowsAt(result, indices[i], indices[j]) < 0
+	})
+	return indices, nil
 }
 
 // partialSort selects the top-K smallest row indices using a max-heap,
@@ -228,31 +245,35 @@ func (op *OrderByLimitOperator) compareRowsAt(result *internalpb.RetrieveResults
 
 // compareFieldValuesAt compares two values in the same field at different indices.
 func (op *OrderByLimitOperator) compareFieldValuesAt(fd *schemapb.FieldData, idx1, idx2 int, field *orderby.OrderByField) int {
-	val1, null1 := getFieldValue(fd, idx1)
-	val2, null2 := getFieldValue(fd, idx2)
+	return compareFieldDataRows(fd, idx1, fd, idx2, field.DataType, field.Ascending, field.NullsFirst)
+}
+
+func compareFieldDataRows(left *schemapb.FieldData, leftIndex int, right *schemapb.FieldData, rightIndex int, dataType schemapb.DataType, ascending, nullsFirst bool) int {
+	leftValue, leftNull := getFieldValue(left, leftIndex)
+	rightValue, rightNull := getFieldValue(right, rightIndex)
 
 	// Handle nulls
-	if null1 && null2 {
+	if leftNull && rightNull {
 		return 0
 	}
-	if null1 {
-		if field.NullsFirst {
+	if leftNull {
+		if nullsFirst {
 			return -1
 		}
 		return 1
 	}
-	if null2 {
-		if field.NullsFirst {
+	if rightNull {
+		if nullsFirst {
 			return 1
 		}
 		return -1
 	}
 
 	// Compare actual values
-	cmp := compareValues(val1, val2, field.DataType)
+	cmp := compareValues(leftValue, rightValue, dataType)
 
 	// Apply ascending/descending
-	if !field.Ascending {
+	if !ascending {
 		cmp = -cmp
 	}
 
@@ -261,8 +282,22 @@ func (op *OrderByLimitOperator) compareFieldValuesAt(fd *schemapb.FieldData, idx
 
 // reorderResult reorders result rows by given indices.
 func (op *OrderByLimitOperator) reorderResult(result *internalpb.RetrieveResults, indices []int) (*internalpb.RetrieveResults, error) {
+	var computed []*schemapb.FieldData
+	if result.GetComputedResults() != nil {
+		refs := make([]rowRef, len(indices))
+		for i, index := range indices {
+			refs[i] = rowRef{rowIdx: int64(index)}
+		}
+		var err error
+		computed, err = selectComputedResults([]*internalpb.RetrieveResults{result}, refs)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	newResult := &internalpb.RetrieveResults{
-		FieldsData: make([]*schemapb.FieldData, len(result.GetFieldsData())),
+		ComputedResults: computed,
+		FieldsData:      make([]*schemapb.FieldData, len(result.GetFieldsData())),
 	}
 
 	if result.GetIds() != nil {

@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/client/v3/column"
 	"github.com/milvus-io/milvus/client/v3/entity"
+	"github.com/milvus-io/milvus/client/v3/functionchain"
 	"github.com/milvus-io/milvus/client/v3/index"
 )
 
@@ -48,6 +49,8 @@ const (
 	spGroupSize       = `group_size`
 	spStrictGroupSize = `strict_group_size`
 	spOrderByFields   = `order_by_fields`
+	spTimezone        = `timezone`
+	spGroupByFields   = `group_by_fields`
 )
 
 type SearchOption interface {
@@ -61,10 +64,24 @@ type searchOption struct {
 	collectionName             string
 	partitionNames             []string
 	namespace                  *string
+	rlsPrincipal               string
+	skipRLS                    bool
 	outputFields               []string
 	searchAggregation          *SearchAggregation
 	consistencyLevel           entity.ConsistencyLevel
 	useDefaultConsistencyLevel bool
+	// highlighter configures the search highlighter (lexical or semantic).
+	// Standalone search only: the server's hybrid-search path does not
+	// propagate per-leg highlighters yet.
+	highlighter entity.Highlighter
+	// timezone is the IANA time zone ID used to render timestamptz output fields.
+	// Standalone search only: the server reads timezone from the hybrid main
+	// request params, not the sub-search params.
+	timezone string
+	// orderByFields sorts search hits by the given scalar fields, each spec
+	// "fieldName" or "fieldName:asc" / "fieldName:desc" (default asc).
+	// Standalone search only: order_by is not supported for hybrid search.
+	orderByFields []string
 }
 
 type AnnRequest struct {
@@ -84,7 +101,14 @@ type AnnRequest struct {
 	offset          int
 	templateParams  map[string]any
 
-	functionScore *entity.FunctionScore
+	// roundDecimal is the number of decimal places scores are rounded to.
+	// -1 (the default) disables rounding. Unlike timezone and order_by_fields,
+	// it is parsed per sub-search by the server, so it stays available on
+	// hybrid-search legs.
+	roundDecimal int
+
+	functionScore  *entity.FunctionScore
+	functionChains []*functionchain.FunctionChain
 }
 
 func NewAnnRequest(annField string, limit int, vectors ...entity.Vector) *AnnRequest {
@@ -94,13 +118,19 @@ func NewAnnRequest(annField string, limit int, vectors ...entity.Vector) *AnnReq
 		topK:           limit,
 		searchParam:    make(map[string]string),
 		templateParams: make(map[string]any),
+		roundDecimal:   -1,
 	}
 }
 
 func (r *AnnRequest) searchRequest() (*milvuspb.SearchRequest, error) {
+	chains, err := buildFunctionChains(r.functionChains, "search", r.functionScore != nil)
+	if err != nil {
+		return nil, err
+	}
 	request := &milvuspb.SearchRequest{
-		Dsl:     r.expr,
-		DslType: commonpb.DslType_BoolExprV1,
+		FunctionChains: chains,
+		Dsl:            r.expr,
+		DslType:        commonpb.DslType_BoolExprV1,
 	}
 
 	// Determine search mode and build request accordingly
@@ -134,12 +164,13 @@ func (r *AnnRequest) searchRequest() (*milvuspb.SearchRequest, error) {
 		}
 	}
 
+	topK := r.topK
 	params := map[string]string{
 		spAnnsField:     r.annField,
-		spTopK:          strconv.Itoa(r.topK),
+		spTopK:          strconv.Itoa(topK),
 		spOffset:        strconv.Itoa(r.offset),
 		spMetricsType:   string(r.metricsType),
-		spRoundDecimal:  "-1",
+		spRoundDecimal:  strconv.Itoa(r.roundDecimal),
 		spIgnoreGrowing: strconv.FormatBool(r.ignoreGrowing),
 	}
 	if r.groupByField != "" {
@@ -181,6 +212,17 @@ func (r *AnnRequest) searchRequest() (*milvuspb.SearchRequest, error) {
 	}
 
 	return request, nil
+}
+
+// appendSearchParam appends a search param only when the key is not already
+// present, so a raw WithSearchParam override is never duplicated.
+func appendSearchParam(params []*commonpb.KeyValuePair, key, value string) []*commonpb.KeyValuePair {
+	for _, kv := range params {
+		if kv.GetKey() == key {
+			return params
+		}
+	}
+	return append(params, &commonpb.KeyValuePair{Key: key, Value: value})
 }
 
 func any2TmplValue(val any) (*schemapb.TemplateValue, error) {
@@ -371,6 +413,13 @@ func (r *AnnRequest) WithIgnoreGrowing(ignoreGrowing bool) *AnnRequest {
 	return r
 }
 
+// WithRoundDecimal sets the number of decimal places scores are rounded to
+// before being returned. The default is -1 (no rounding).
+func (r *AnnRequest) WithRoundDecimal(roundDecimal int) *AnnRequest {
+	r.roundDecimal = roundDecimal
+	return r
+}
+
 // WithFunctionReranker adds a scoring Function to the request. On a hybrid
 // search the score is attached to this sub-request and applied to this leg on
 // the server (server support for per-sub-request FunctionScore is in flight,
@@ -410,9 +459,24 @@ func (opt *searchOption) Request() (*milvuspb.SearchRequest, error) {
 	request.CollectionName = opt.collectionName
 	request.PartitionNames = opt.partitionNames
 	request.Namespace = opt.namespace
+	request.RlsPrincipal = opt.rlsPrincipal
+	request.SkipRls = opt.skipRLS
 	request.ConsistencyLevel = commonpb.ConsistencyLevel(opt.consistencyLevel)
 	request.UseDefaultConsistency = opt.useDefaultConsistencyLevel
 	request.OutputFields = opt.outputFields
+	if opt.highlighter != nil {
+		highlighter, err := opt.highlighter.ProtoMessage()
+		if err != nil {
+			return nil, err
+		}
+		request.Highlighter = highlighter
+	}
+	if opt.timezone != "" {
+		request.SearchParams = appendSearchParam(request.SearchParams, spTimezone, opt.timezone)
+	}
+	if len(opt.orderByFields) > 0 {
+		request.SearchParams = appendSearchParam(request.SearchParams, spOrderByFields, strings.Join(opt.orderByFields, ","))
+	}
 	if opt.searchAggregation != nil {
 		if opt.annRequest.groupByField != "" || opt.annRequest.groupSize != 0 || opt.annRequest.strictGroupSize {
 			return nil, errors.New("search_aggregation and group_by_field/group_size are mutually exclusive")
@@ -444,8 +508,21 @@ func (opt *searchOption) WithPartitions(partitionNames ...string) *searchOption 
 	return opt
 }
 
+// WithNamespace sets the collection namespace on the request.
+//
+// Deprecated: Collection namespace has been removed and is no longer supported by Milvus.
 func (opt *searchOption) WithNamespace(namespace string) *searchOption {
 	opt.namespace = &namespace
+	return opt
+}
+
+func (opt *searchOption) WithRLSPrincipal(principal string) *searchOption {
+	opt.rlsPrincipal = principal
+	return opt
+}
+
+func (opt *searchOption) WithSkipRLS(skip bool) *searchOption {
+	opt.skipRLS = skip
 	return opt
 }
 
@@ -507,6 +584,36 @@ func (opt *searchOption) WithStrictGroupSize(strictGroupSize bool) *searchOption
 
 func (opt *searchOption) WithIgnoreGrowing(ignoreGrowing bool) *searchOption {
 	opt.annRequest.WithIgnoreGrowing(ignoreGrowing)
+	return opt
+}
+
+// WithRoundDecimal sets the number of decimal places scores are rounded to.
+// The default is -1 (no rounding).
+func (opt *searchOption) WithRoundDecimal(roundDecimal int) *searchOption {
+	opt.annRequest.WithRoundDecimal(roundDecimal)
+	return opt
+}
+
+// WithTimezone sets the IANA time zone ID used to render timestamptz output
+// fields. The default is the collection timezone. Standalone search only; the
+// server reads timezone from the hybrid main request params.
+func (opt *searchOption) WithTimezone(timezone string) *searchOption {
+	opt.timezone = timezone
+	return opt
+}
+
+// WithOrderByFields sorts search hits by the given scalar fields, each spec
+// "fieldName" or "fieldName:asc" / "fieldName:desc" (default asc). Standalone
+// search only; order_by is not supported for hybrid search.
+func (opt *searchOption) WithOrderByFields(fields ...string) *searchOption {
+	opt.orderByFields = fields
+	return opt
+}
+
+// WithHighlighter configures the search highlighter. Standalone search only;
+// the server does not propagate per-leg highlighters on hybrid search yet.
+func (opt *searchOption) WithHighlighter(highlighter entity.Highlighter) *searchOption {
+	opt.highlighter = highlighter
 	return opt
 }
 
@@ -623,6 +730,8 @@ type hybridSearchOption struct {
 	collectionName string
 	partitionNames []string
 	namespace      *string
+	rlsPrincipal   string
+	skipRLS        bool
 
 	reqs []*AnnRequest
 
@@ -630,10 +739,11 @@ type hybridSearchOption struct {
 	useDefaultConsistency bool
 	consistencyLevel      entity.ConsistencyLevel
 
-	limit         int
-	offset        int
-	reranker      Reranker
-	functionScore *entity.FunctionScore
+	limit          int
+	offset         int
+	reranker       Reranker
+	functionScore  *entity.FunctionScore
+	functionChains []*functionchain.FunctionChain
 }
 
 func (opt *hybridSearchOption) WithConsistencyLevel(cl entity.ConsistencyLevel) *hybridSearchOption {
@@ -652,8 +762,21 @@ func (opt *hybridSearchOption) WithPartitions(partitions ...string) *hybridSearc
 	return opt
 }
 
+// WithNamespace sets the collection namespace on the request.
+//
+// Deprecated: Collection namespace has been removed and is no longer supported by Milvus.
 func (opt *hybridSearchOption) WithNamespace(namespace string) *hybridSearchOption {
 	opt.namespace = &namespace
+	return opt
+}
+
+func (opt *hybridSearchOption) WithRLSPrincipal(principal string) *hybridSearchOption {
+	opt.rlsPrincipal = principal
+	return opt
+}
+
+func (opt *hybridSearchOption) WithSkipRLS(skip bool) *hybridSearchOption {
+	opt.skipRLS = skip
 	return opt
 }
 
@@ -698,11 +821,28 @@ func (opt *hybridSearchOption) WithOffset(offset int) *hybridSearchOption {
 }
 
 func (opt *hybridSearchOption) HybridRequest() (*milvuspb.HybridSearchRequest, error) {
+	chains, err := buildFunctionChains(opt.functionChains, "hybrid", opt.reranker != nil || opt.functionScore != nil)
+	if err != nil {
+		return nil, err
+	}
 	requests := make([]*milvuspb.SearchRequest, 0, len(opt.reqs))
 	for _, annRequest := range opt.reqs {
 		req, err := annRequest.searchRequest()
 		if err != nil {
 			return nil, err
+		}
+		if len(req.FunctionChains) > 0 && opt.functionScore != nil {
+			return nil, errors.New("function score cannot be used with sub-search function chains")
+		}
+		seen := map[schemapb.FunctionChainStage]bool{}
+		for _, chain := range req.FunctionChains {
+			if seen[chain.Stage] {
+				return nil, errors.New("duplicate stage in hybrid sub-search function chains")
+			}
+			if len(chain.Ops) == 0 {
+				return nil, errors.New("hybrid sub-search function chain must contain an operation")
+			}
+			seen[chain.Stage] = true
 		}
 		requests = append(requests, req)
 	}
@@ -717,9 +857,12 @@ func (opt *hybridSearchOption) HybridRequest() (*milvuspb.HybridSearchRequest, e
 	}
 
 	r := &milvuspb.HybridSearchRequest{
+		FunctionChains:        chains,
 		CollectionName:        opt.collectionName,
 		PartitionNames:        opt.partitionNames,
 		Namespace:             opt.namespace,
+		RlsPrincipal:          opt.rlsPrincipal,
+		SkipRls:               opt.skipRLS,
 		Requests:              requests,
 		UseDefaultConsistency: opt.useDefaultConsistency,
 		ConsistencyLevel:      commonpb.ConsistencyLevel(opt.consistencyLevel),
@@ -751,25 +894,57 @@ type QueryOption interface {
 }
 
 type queryOption struct {
+	functionChains             []*functionchain.FunctionChain
 	collectionName             string
 	partitionNames             []string
 	namespace                  *string
+	rlsPrincipal               string
+	skipRLS                    bool
 	queryParams                map[string]string
 	outputFields               []string
 	consistencyLevel           entity.ConsistencyLevel
 	useDefaultConsistencyLevel bool
 	expr                       string
 	templateParams             map[string]any
+	timezone                   string
+	ignoreGrowing              bool
+	ignoreGrowingSet           bool
+	groupByFields              []string
 }
 
 // The returned request is NOT a snapshot of slice-valued template parameters:
 // it aliases the caller's backing arrays (see WithTemplateParam). Treat it as
 // valid only while those slices are unmodified.
 func (opt *queryOption) Request() (*milvuspb.QueryRequest, error) {
+	chains, err := buildFunctionChains(opt.functionChains, "query", false)
+	if err != nil {
+		return nil, err
+	}
+	if opt.timezone != "" {
+		if opt.queryParams == nil {
+			opt.queryParams = make(map[string]string)
+		}
+		opt.queryParams[spTimezone] = opt.timezone
+	}
+	if opt.ignoreGrowingSet {
+		if opt.queryParams == nil {
+			opt.queryParams = make(map[string]string)
+		}
+		opt.queryParams[spIgnoreGrowing] = strconv.FormatBool(opt.ignoreGrowing)
+	}
+	if len(opt.groupByFields) > 0 {
+		if opt.queryParams == nil {
+			opt.queryParams = make(map[string]string)
+		}
+		opt.queryParams[spGroupByFields] = strings.Join(opt.groupByFields, ",")
+	}
 	req := &milvuspb.QueryRequest{
+		FunctionChains: chains,
 		CollectionName: opt.collectionName,
 		PartitionNames: opt.partitionNames,
 		Namespace:      opt.namespace,
+		RlsPrincipal:   opt.rlsPrincipal,
+		SkipRls:        opt.skipRLS,
 		OutputFields:   opt.outputFields,
 
 		Expr:                  opt.expr,
@@ -842,6 +1017,27 @@ func (opt *queryOption) WithOutputFields(fieldNames ...string) *queryOption {
 	return opt
 }
 
+// WithTimezone sets the IANA time zone ID used to render timestamptz output
+// fields. The default is the collection timezone.
+func (opt *queryOption) WithTimezone(timezone string) *queryOption {
+	opt.timezone = timezone
+	return opt
+}
+
+// WithIgnoreGrowing sets whether the query ignores growing segments. The
+// default is false.
+func (opt *queryOption) WithIgnoreGrowing(ignoreGrowing bool) *queryOption {
+	opt.ignoreGrowing = ignoreGrowing
+	opt.ignoreGrowingSet = true
+	return opt
+}
+
+// WithGroupByFields groups query rows by the given scalar fields.
+func (opt *queryOption) WithGroupByFields(fields ...string) *queryOption {
+	opt.groupByFields = fields
+	return opt
+}
+
 func (opt *queryOption) WithConsistencyLevel(consistencyLevel entity.ConsistencyLevel) *queryOption {
 	opt.consistencyLevel = consistencyLevel
 	opt.useDefaultConsistencyLevel = false
@@ -853,8 +1049,21 @@ func (opt *queryOption) WithPartitions(partitionNames ...string) *queryOption {
 	return opt
 }
 
+// WithNamespace sets the collection namespace on the request.
+//
+// Deprecated: Collection namespace has been removed and is no longer supported by Milvus.
 func (opt *queryOption) WithNamespace(namespace string) *queryOption {
 	opt.namespace = &namespace
+	return opt
+}
+
+func (opt *queryOption) WithRLSPrincipal(principal string) *queryOption {
+	opt.rlsPrincipal = principal
+	return opt
+}
+
+func (opt *queryOption) WithSkipRLS(skip bool) *queryOption {
+	opt.skipRLS = skip
 	return opt
 }
 

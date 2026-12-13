@@ -20,6 +20,7 @@
 #include <queue>
 #include <vector>
 
+#include "cachinglayer/Manager.h"
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
 #include "common/FieldMeta.h"
@@ -35,7 +36,7 @@
 #include "log/Log.h"
 #include "query/PlanImpl.h"
 #include "segcore/SegmentInterface.h"
-#include "storage/ThreadPools.h"
+#include "futures/Executor.h"
 
 namespace milvus::segcore {
 
@@ -78,6 +79,14 @@ ReduceHelper::PreReduce() {
             : tracer::AutoSpan(
                   "ReduceHelper::PreReduce", tracer::GetRootSpan(), true);
 
+    if (SelectRefineCandidates()) {
+        RefineDistances();
+    }
+    FillPrimaryKey();
+}
+
+bool
+ReduceHelper::SelectRefineCandidates() {
     auto global_refine_enable =
         plan_->plan_node_->search_info_.global_refine_enable_;
     AssertInfo(!(global_refine_enable &&
@@ -89,6 +98,22 @@ ReduceHelper::PreReduce() {
     FilterInvalidSearchResults();
     if (use_global_refine) {
         TruncateToRefineTopk();
+    }
+    return use_global_refine;
+}
+
+void
+ReduceHelper::FinishRefineSegment() {
+    AssertInfo(num_segments_ == 1, "refine stage requires one segment");
+    const auto* result = search_results_.front();
+    if (result->unity_topK_ == 0 || result->seg_offsets_.empty()) {
+        return;
+    }
+    if (plan_->plan_node_->search_info_.global_refine_enable_ &&
+        CanUseGlobalRefine()) {
+        AssertInfo(
+            result->topk_per_nq_prefix_sum_.size() == result->total_nq_ + 1,
+            "refine requires selected candidates for every query");
         RefineDistances();
     }
     FillPrimaryKey();
@@ -203,21 +228,32 @@ void
 ReduceHelper::FillPrimaryKey() {
     tracer::AutoSpan span("ReduceHelper::FillPrimaryKey",
                           tracer::GetRootSpan());
-    // Second pass: fill primary keys
+    // Bound inline PK work before reduction; strings can be costly even when resident.
+    bool fanout = false;
     if (num_segments_ > 1) {
-        // Parallel execution using MIDDLE thread pool for multiple segments
-        auto& pool =
-            ThreadPools::GetThreadPool(milvus::ThreadPoolPriority::MIDDLE);
+        const auto pk_field_id = plan_->schema_->get_primary_field_id();
+        fanout =
+            cachinglayer::Manager::GetInstance().isEvictionEnabled() ||
+            (pk_field_id.has_value() &&
+             plan_->schema_->GetFieldType(*pk_field_id) == DataType::VARCHAR);
+        if (!fanout) {
+            size_t remaining_rows = kSearchFanoutMinRows;
+            for (const auto* search_result : search_results_) {
+                const auto rows = search_result->seg_offsets_.size();
+                if (rows >= remaining_rows) {
+                    fanout = true;
+                    break;
+                }
+                remaining_rows -= rows;
+            }
+        }
+    }
+    if (fanout) {
+        // Isolate search fanout from background field and index loading.
+        auto* executor = milvus::futures::getSearchFanoutCPUExecutor();
         std::vector<std::future<void>> futures;
         futures.reserve(num_segments_);
-        for (auto& search_result : search_results_) {
-            auto future = pool.Submit([this, search_result] {
-                auto segment =
-                    static_cast<SegmentInterface*>(search_result->segment_);
-                segment->FillPrimaryKeys(plan_, *search_result, op_ctx_);
-            });
-            futures.emplace_back(std::move(future));
-        }
+        // Drain accepted tasks even if a later submission throws.
         auto futures_guard = folly::makeGuard([&futures]() {
             for (auto& f : futures) {
                 if (f.valid()) {
@@ -228,13 +264,25 @@ ReduceHelper::FillPrimaryKey() {
                 }
             }
         });
+        for (auto& search_result : search_results_) {
+            auto task = std::make_shared<std::packaged_task<void()>>(
+                [this, search_result] {
+                    auto segment =
+                        static_cast<SegmentInterface*>(search_result->segment_);
+                    segment->FillPrimaryKeys(plan_, *search_result, op_ctx_);
+                });
+            futures.emplace_back(task->get_future());
+            executor->add([task] { (*task)(); });
+        }
         for (auto& future : futures) {
             future.get();
         }
-    } else if (num_segments_ == 1) {
-        auto segment =
-            static_cast<SegmentInterface*>(search_results_[0]->segment_);
-        segment->FillPrimaryKeys(plan_, *search_results_[0], op_ctx_);
+    } else {
+        for (auto* search_result : search_results_) {
+            auto* segment =
+                static_cast<SegmentInterface*>(search_result->segment_);
+            segment->FillPrimaryKeys(plan_, *search_result, op_ctx_);
+        }
     }
 }
 
@@ -310,7 +358,7 @@ ReduceHelper::TruncateSearchResultForOneNQ(int64_t qi, int64_t topk) {
 
         bool
         operator<(const Cursor& rhs) const {
-            if (std::fabs(distance_ - rhs.distance_) >= EPSILON) {
+            if (distance_ != rhs.distance_) {
                 return distance_ < rhs.distance_;
             }
             return segment_index_ > rhs.segment_index_;
@@ -454,32 +502,10 @@ ReduceHelper::RefineDistances() {
     auto dense_blob = static_cast<const char*>(placeholder.get_blob());
 
     if (num_segments_ > 1) {
-        auto& pool =
-            ThreadPools::GetThreadPool(milvus::ThreadPoolPriority::MIDDLE);
+        auto* executor = milvus::futures::getSearchFanoutCPUExecutor();
         std::vector<std::future<void>> futures;
         futures.reserve(num_segments_);
-        for (auto& search_result : search_results_) {
-            if (!IsSearchResultRefineEnabled(search_result)) {
-                continue;
-            }
-            auto future = pool.Submit([this,
-                                       search_result,
-                                       field_id,
-                                       is_cosine,
-                                       is_negated,
-                                       dim,
-                                       element_size,
-                                       dense_blob] {
-                RefineOneSegment(search_result,
-                                 field_id,
-                                 is_cosine,
-                                 is_negated,
-                                 dim,
-                                 element_size,
-                                 dense_blob);
-            });
-            futures.emplace_back(std::move(future));
-        }
+        // Drain accepted tasks even if a later submission throws.
         auto futures_guard = folly::makeGuard([&futures]() {
             for (auto& f : futures) {
                 if (f.valid()) {
@@ -490,6 +516,30 @@ ReduceHelper::RefineDistances() {
                 }
             }
         });
+        for (auto& search_result : search_results_) {
+            if (!IsSearchResultRefineEnabled(search_result)) {
+                continue;
+            }
+            auto task =
+                std::make_shared<std::packaged_task<void()>>([this,
+                                                              search_result,
+                                                              field_id,
+                                                              is_cosine,
+                                                              is_negated,
+                                                              dim,
+                                                              element_size,
+                                                              dense_blob] {
+                    RefineOneSegment(search_result,
+                                     field_id,
+                                     is_cosine,
+                                     is_negated,
+                                     dim,
+                                     element_size,
+                                     dense_blob);
+                });
+            futures.emplace_back(task->get_future());
+            executor->add([task] { (*task)(); });
+        }
         for (auto& future : futures) {
             future.get();
         }

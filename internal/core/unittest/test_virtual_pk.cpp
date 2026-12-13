@@ -143,24 +143,37 @@ class TrackingVirtualPKChunkedColumn : public VirtualPKChunkedColumn {
         return VirtualPKChunkedColumn::GetChunk(op_ctx, chunk_id);
     }
 
-    TakeCellPin
-    MakeTakeCellPin(milvus::OpContext*) const override {
-        ++make_take_pin_calls;
-        return {};
-    }
-
- protected:
-    std::unique_ptr<ColumnPlanner>
-    BuildPlanner() const override {
-        ++build_planner_calls;
-        return ChunkedColumnInterface::BuildPlanner();
-    }
-
- public:
     mutable int get_chunk_calls{0};
-    mutable int make_take_pin_calls{0};
-    mutable int build_planner_calls{0};
 };
+
+TEST_F(VirtualPKChunkedColumnTest, TakeCandidateMaskSkipsUnrequestedOffsets) {
+    TrackingVirtualPKChunkedColumn column(12345, 10);
+    const int32_t offsets[]{3, -1, 3, 100};
+    TargetBitmap backing(4 + 13, false);
+    auto candidates = backing.view(7, 4);
+    const auto candidate_view = candidates.view();
+    candidates.set(0);
+    candidates.set(2);
+    for (const auto policy :
+         {TakePinPolicy::CurrentCell, TakePinPolicy::Batch}) {
+        auto options = TakeOptions{OffsetView::From(offsets, 4),
+                                   TargetType::Int64,
+                                   nullptr,
+                                   policy,
+                                   &candidate_view};
+        auto take = column.Take(nullptr, options);
+        ASSERT_NE(take, nullptr);
+        EXPECT_EQ(*take->Get<int64_t>(0).value, GetVirtualPK(12345, 3));
+        EXPECT_EQ(*take->Get<int64_t>(2).value, GetVirtualPK(12345, 3));
+        EXPECT_THROW(take->IsValid(1), SegcoreError);
+        EXPECT_EQ(take->GetOwn().size, 4);
+        EXPECT_EQ(column.get_chunk_calls, 0);
+        TargetBitmap wrong_size(1, true);
+        const auto wrong_size_view = wrong_size.view();
+        options.candidate_mask = &wrong_size_view;
+        EXPECT_THROW(column.Take(nullptr, options), SegcoreError);
+    }
+}
 
 TEST_F(VirtualPKChunkedColumnTest, BasicProperties) {
     int64_t segment_id = 12345;
@@ -190,22 +203,29 @@ TEST_F(VirtualPKChunkedColumnTest, GetVirtualPKAt) {
     }
 }
 
-TEST_F(VirtualPKChunkedColumnTest, BulkPrimitiveValueAt) {
+TEST_F(VirtualPKChunkedColumnTest, BatchTake) {
     int64_t segment_id = 200;
     int64_t num_rows = 100;
 
     VirtualPKChunkedColumn column(segment_id, num_rows);
 
-    // Test with sequential offsets
-    std::vector<int64_t> offsets = {0, 5, 10, 50, 99};
-    std::vector<int64_t> results(offsets.size());
-
-    column.BulkPrimitiveValueAt(
-        nullptr, results.data(), offsets.data(), offsets.size());
+    std::vector<int64_t> offsets = {99, 0, 10, 50, 10};
+    auto take = column.Take(
+        nullptr,
+        ColumnInterface::TakeOptions{
+            ColumnInterface::OffsetView::From(offsets.data(), offsets.size()),
+            ColumnInterface::TargetType::Int64,
+            nullptr,
+            TakePinPolicy::Batch});
+    ASSERT_NE(take, nullptr);
+    ASSERT_EQ(take->Size(), offsets.size());
 
     for (size_t i = 0; i < offsets.size(); i++) {
         int64_t expected = GetVirtualPK(segment_id, offsets[i]);
-        ASSERT_EQ(results[i], expected);
+        const auto item = take->Get<int64_t>(i);
+        EXPECT_TRUE(item.is_valid);
+        ASSERT_TRUE(item.value.has_value());
+        ASSERT_EQ(*item.value, expected);
     }
 }
 
@@ -215,27 +235,23 @@ TEST_F(VirtualPKChunkedColumnTest,
     constexpr int64_t num_rows = 5;
     VirtualPKChunkedColumn column(segment_id, num_rows);
 
-    auto cursor =
-        column.Scan(nullptr,
-                    ChunkedColumnInterface::ScanOptions::ForData(
-                        1, ChunkedColumnInterface::TargetType::Int64));
+    auto cursor = column.Scan(nullptr,
+                              ColumnInterface::ScanOptions::ForData(
+                                  1, ColumnInterface::TargetType::Int64));
     ASSERT_NE(cursor, nullptr);
 
-    ChunkedColumnInterface::ScanBatch batch;
-    ASSERT_TRUE(
-        cursor->Next(num_rows + 10,
-                     ChunkedColumnInterface::ScanReadMode::DataAndValidity,
-                     &batch));
+    ColumnInterface::ScanBatch batch;
+    ASSERT_TRUE(cursor->Next(
+        num_rows + 10, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
     EXPECT_EQ(batch.row_id_start, 1);
     EXPECT_EQ(batch.size, num_rows - 1);
-    EXPECT_EQ(batch.values.target_type,
-              ChunkedColumnInterface::TargetType::Int64);
+    EXPECT_EQ(batch.values.target_type, ColumnInterface::TargetType::Int64);
     const auto* values = batch.values.data_as<int64_t>();
     for (int64_t i = 0; i < batch.size; ++i) {
         EXPECT_EQ(values[i], GetVirtualPK(segment_id, i + 1));
     }
     EXPECT_FALSE(cursor->Next(
-        1024, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        1024, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
 }
 
 TEST_F(VirtualPKChunkedColumnTest,
@@ -247,9 +263,9 @@ TEST_F(VirtualPKChunkedColumnTest,
     const int64_t* no_offsets = nullptr;
     auto empty_take =
         column.Take(nullptr,
-                    ChunkedColumnInterface::TakeOptions{
-                        ChunkedColumnInterface::OffsetView::From(no_offsets, 0),
-                        ChunkedColumnInterface::TargetType::Int64});
+                    ColumnInterface::TakeOptions{
+                        ColumnInterface::OffsetView::From(no_offsets, 0),
+                        ColumnInterface::TargetType::Int64});
     ASSERT_NE(empty_take, nullptr);
     EXPECT_EQ(empty_take->Size(), 0);
     EXPECT_TRUE(empty_take->IsOwned());
@@ -260,10 +276,10 @@ TEST_F(VirtualPKChunkedColumnTest,
     const std::vector<int64_t> offsets{7, 1, 7, 19};
     auto take = column.Take(
         nullptr,
-        ChunkedColumnInterface::TakeOptions{
-            ChunkedColumnInterface::OffsetView::From(
+        ColumnInterface::TakeOptions{
+            ColumnInterface::OffsetView::From(
                 offsets.data(), static_cast<int64_t>(offsets.size())),
-            ChunkedColumnInterface::TargetType::Int64});
+            ColumnInterface::TargetType::Int64});
     ASSERT_NE(take, nullptr);
     ASSERT_EQ(take->Size(), static_cast<int64_t>(offsets.size()));
     EXPECT_TRUE(take->IsOwned());
@@ -280,14 +296,13 @@ TEST_F(VirtualPKChunkedColumnTest,
         EXPECT_EQ(owned_values[i], GetVirtualPK(segment_id, offsets[i]));
     }
 
-    auto cursor =
-        column.Scan(nullptr,
-                    ChunkedColumnInterface::ScanOptions::ForData(
-                        3, ChunkedColumnInterface::TargetType::Int64));
+    auto cursor = column.Scan(nullptr,
+                              ColumnInterface::ScanOptions::ForData(
+                                  3, ColumnInterface::TargetType::Int64));
     ASSERT_NE(cursor, nullptr);
-    ChunkedColumnInterface::ScanBatch batch;
+    ColumnInterface::ScanBatch batch;
     ASSERT_TRUE(cursor->Next(
-        5, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        5, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
     ASSERT_EQ(batch.row_id_start, 3);
     ASSERT_EQ(batch.size, 5);
     ASSERT_FALSE(batch.validity);
@@ -297,13 +312,10 @@ TEST_F(VirtualPKChunkedColumnTest,
     }
 
     EXPECT_THROW(
-        cursor->Next(
-            2, ChunkedColumnInterface::ScanReadMode::ValidityOnly, &batch),
+        cursor->Next(2, ColumnInterface::ScanReadMode::ValidityOnly, &batch),
         std::exception);
 
     EXPECT_EQ(column.get_chunk_calls, 0);
-    EXPECT_EQ(column.make_take_pin_calls, 0);
-    EXPECT_EQ(column.build_planner_calls, 0);
 }
 
 TEST_F(VirtualPKChunkedColumnTest,
@@ -319,15 +331,15 @@ TEST_F(VirtualPKChunkedColumnTest,
             return true;
         });
 
-    auto scan_options = ChunkedColumnInterface::ScanOptions::ForData(
-        2, ChunkedColumnInterface::TargetType::Int64);
+    auto scan_options = ColumnInterface::ScanOptions::ForData(
+        2, ColumnInterface::TargetType::Int64);
     scan_options.filter = filter;
     auto cursor = column.Scan(nullptr, scan_options);
     ASSERT_NE(cursor, nullptr);
     EXPECT_TRUE(visited_cells.empty());
-    ChunkedColumnInterface::ScanBatch batch;
+    ColumnInterface::ScanBatch batch;
     ASSERT_TRUE(cursor->Next(
-        3, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        3, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
     EXPECT_EQ(batch.row_id_start, 2);
     EXPECT_EQ(batch.size, 3);
     EXPECT_TRUE(batch.data_skipped);
@@ -336,9 +348,9 @@ TEST_F(VirtualPKChunkedColumnTest,
     const int64_t* no_offsets = nullptr;
     auto empty_take =
         column.Take(nullptr,
-                    ChunkedColumnInterface::TakeOptions{
-                        ChunkedColumnInterface::OffsetView::From(no_offsets, 0),
-                        ChunkedColumnInterface::TargetType::Int64,
+                    ColumnInterface::TakeOptions{
+                        ColumnInterface::OffsetView::From(no_offsets, 0),
+                        ColumnInterface::TargetType::Int64,
                         filter});
     ASSERT_NE(empty_take, nullptr);
     EXPECT_EQ(empty_take->Size(), 0);
@@ -347,10 +359,10 @@ TEST_F(VirtualPKChunkedColumnTest,
     const std::vector<int64_t> offsets{7, 1, 7};
     auto take = column.Take(
         nullptr,
-        ChunkedColumnInterface::TakeOptions{
-            ChunkedColumnInterface::OffsetView::From(
+        ColumnInterface::TakeOptions{
+            ColumnInterface::OffsetView::From(
                 offsets.data(), static_cast<int64_t>(offsets.size())),
-            ChunkedColumnInterface::TargetType::Int64,
+            ColumnInterface::TargetType::Int64,
             filter});
     ASSERT_NE(take, nullptr);
     ASSERT_EQ(take->Size(), static_cast<int64_t>(offsets.size()));
@@ -373,27 +385,41 @@ TEST_F(VirtualPKChunkedColumnTest,
        NoneTargetCanOpenUniformValidityCursorButCannotReadData) {
     VirtualPKChunkedColumn column(/*segment_id=*/200, /*num_rows=*/5);
     auto cursor = column.Scan(nullptr,
-                              ChunkedColumnInterface::ScanOptions::ForData(
-                                  0, ChunkedColumnInterface::TargetType::None));
+                              ColumnInterface::ScanOptions::ForData(
+                                  0, ColumnInterface::TargetType::None));
     ASSERT_NE(cursor, nullptr);
 
-    ChunkedColumnInterface::ScanBatch batch;
+    ColumnInterface::ScanBatch batch;
     EXPECT_THROW(
-        cursor->Next(
-            1, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch),
+        cursor->Next(1, ColumnInterface::ScanReadMode::DataAndValidity, &batch),
         std::exception);
     EXPECT_THROW(
-        cursor->Next(
-            1, ChunkedColumnInterface::ScanReadMode::ValidityOnly, &batch),
+        cursor->Next(1, ColumnInterface::ScanReadMode::ValidityOnly, &batch),
         std::exception);
 }
 
 TEST_F(VirtualPKChunkedColumnTest, UnsupportedRowIdScanReturnsNoCursor) {
     VirtualPKChunkedColumn column(/*segment_id=*/200, /*num_rows=*/5);
-    ChunkedColumnInterface::ScanOptions options;
-    options.output = ChunkedColumnInterface::ScanOutput::RowIds;
-    options.predicate = ChunkedColumnInterface::ScanPredicate::Unary;
+    ColumnInterface::ScanOptions options;
+    options.output = ColumnInterface::ScanOutput::RowIds;
+    options.predicate = ColumnInterface::ScanPredicate::Unary;
     EXPECT_EQ(column.Scan(nullptr, options), nullptr);
+}
+
+TEST_F(VirtualPKChunkedColumnTest, ValidityOnlyTakeDoesNotMaterializeKeys) {
+    VirtualPKChunkedColumn column(/*segment_id=*/200, /*num_rows=*/5);
+    const int64_t offsets[] = {4, 0, 4};
+    auto result =
+        column.Take(nullptr, TakeOptions{OffsetView::From(offsets, 3)});
+    ASSERT_NE(result, nullptr);
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_TRUE(result->IsValid(i));
+    }
+    EXPECT_THROW(result->Get<int64_t>(0), std::exception);
+    const auto owned = result->GetOwn();
+    EXPECT_TRUE(owned.values.empty());
+    EXPECT_FALSE(owned.validity);
+    EXPECT_EQ(owned.size, 3);
 }
 
 TEST_F(VirtualPKChunkedColumnTest, BulkValueAt) {

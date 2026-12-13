@@ -101,7 +101,7 @@ The single recovery scanner reaches RecoveryBarrier before the startup
 write-path snapshot is published. QueryRuntime preparation may additionally
 wait for actual component conditions, including:
 
-- every retained nonterminal flushed Segment has `sealed_at_data_version`;
+- in replica mode, the runtime has applied the [catalog-confirmed shard assignments](wal-replica-commit.md) for its QueryView;
 - required TransformLog subscription start points remain readable;
 - captured schema and segment state form a consistent VChannel snapshot.
 
@@ -130,7 +130,7 @@ There is no second recovery checkpoint tied to this lifecycle classification.
 
 ## 6. Invariants
 
-1. VChannelRecoveryModule is the only builder of VChannelWALView.
+1. ReplicaQueries builds VChannelWALView for RW and RO replicas. VChannelRecoveryModule supplies the single-WAL runtime.
 2. View capture and live observer installation have no message gap.
 3. QueryRuntime owns no RecoveryStorage handle.
 4. Runtime MVCC frontiers are not global recovery checkpoints.
@@ -178,7 +178,7 @@ For this bounded SN bootstrap, SyncUp(T) proves delivery through the captured
 snapshot boundary T. GrowingRuntime applies all collected Delete entries before
 publishing its base frontiers; SyncUp receipt alone does not complete resource
 preparation. The subsequent live-event barrier provides additional applied
-progress before reporting the view Ready. This is distinct from the planned QN
+progress before reporting the view Ready. This is distinct from the QN
 use of unbounded SyncUp to establish catch-up to a sampled current tail. Neither
 path guarantees zero lag from new writes between readiness and Up. See
 [SyncUp's two roles](transform_log.md#3-entry-and-syncup-semantics).
@@ -209,14 +209,14 @@ Each failed attempt closes its partial modules and buffered events outside the
 owner/manager locks. The next attempt captures a fresh snapshot and installs a
 fresh QueryRuntime under the same VChannel lock. It never reuses partially
 prepared modules. A released/cancelled build cannot install a replacement or
-report Ready for a later acquisition. Explicit data-integrity failures report
-Unrecoverable; owner cancellation stops the build. An older TransformLog start
+report Ready for a later acquisition. The writer reports explicit data-integrity
+failures as Unrecoverable. Owner cancellation stops the build. An older TransformLog start
 is accepted under the lower-bound compatibility policy described above.
 
 ### Preparation failure ownership
 
-The intended contract assigns recovery to the component capable of resolving
-the failure:
+For a WAL writer preparing a QueryView, the intended contract assigns recovery
+to the component capable of resolving the failure.
 
 - **Worknode:** recoverable failures that can be resolved locally, such as
   temporary storage/network failures, incomplete segment commits and short-lived
@@ -248,8 +248,12 @@ classification must reflect whether this node can recover, rather than relying
 on a broad status code alone. This documentation update does not change the
 classifier.
 
-For Preparing, `OnUnrecoverable` reports the failure to Coord. SN recovery retains
-the existing UpRecovering exception: a local recovery failure preserves the Up
+For Preparing, a writer's `OnUnrecoverable` reports the failure to Coord. A WAL
+reader retries its current version after a local loading failure and reports
+Ready to the writer once its own preparation succeeds.
+[WAL replica preparation](wal-replica-protocol.md#4-confirming-up-and-down)
+
+SN recovery retains the existing UpRecovering exception: a local recovery failure preserves the Up
 record and does not directly report Unrecoverable; the query error path is
 expected to trigger replacement. Full Coord/Proxy orchestration is outside this
 extraction, so this existing path is not evidence that the final recovery
@@ -258,9 +262,10 @@ ownership protocol is fully integrated. See the
 
 ### Live application failures: current PR decision
 
-The preparation retry protocol above does not apply to live events. In this PR,
-GrowingRuntime and IDF keep their fail-fast behavior: an application error
-panics the SN process. Do not skip the event, advance its MVCC frontier, or retry
+The preparation retry protocol above does not apply to events on a Ready runtime.
+GrowingRuntime and IDF return application errors from `ApplyLiveEvent`;
+`QueryRuntime`'s Ready live drain panics the SN process on error. Do not skip
+the event, advance its MVCC frontier, or retry
 the entire event on the existing runtime. A transaction or multi-segment event
 may already have modified earlier segments/modules; segcore Insert reserves row
 offsets and writes columns without a whole-event rollback guarantee.
@@ -284,8 +289,18 @@ Known limitation: legacy delegator Delete supports retries and marks failed
 segments offline for QueryCoord repair. New SN live Delete does not implement
 that retry/offline path; a returned Delete error follows the same panic path as
 Insert. Historical Delete replay during Prepare instead returns errors to the
-preparation machinery. Pending live events drained at the end of initialization
-still use live application and can panic.
+preparation machinery. Initialization catchup uses the same error-returning
+`ApplyLiveEvent` interface and batch loop as Ready live drain. Staged IDF refresh
+also calls `ApplyLiveEvent` on its unpublished oracles; staged growing refresh
+uses the internal event dispatch on its private runtime. A failure, including cancellation during
+body decoding, discards the unpublished runtime or staged resources without
+publishing readiness/coverage. An event may have partially modified that private
+state, so it must not be retried on the same instance. Ready live application
+retains the fail-fast behavior above. Catchup keeps the preparation context;
+Ready live drain uses `context.Background()` so preparation cancellation cannot
+cancel application to serving resources. A serving parent may have unpublished
+staged resources; their publication status, rather than the parent's Ready state,
+determines whether the caller returns the error or panics.
 
 RecoveryStorage's existing PoisonedRelease protocol protects persistence/Ack
 completion and WAL retention. QueryRuntime owns plain immutable references,
@@ -304,13 +319,27 @@ all partitions in that scope; explicitly requesting an unloaded partition fails.
 IDF initialization and refresh filter both growing contributions and sealed
 resource descriptors using the same nil-versus-empty load-scope convention.
 
-TODO(#40451, pending discussion): a later QueryView with a different
-load_info_version or schema still reuses the initial runtime/load scope. It does
-not yet trigger resource-spec reconciliation or replacement. The minimal Coord
-load-info RPC also lacks exact historical-version resolution. This follow-up
-must define old/new resource ownership across Up leases while retaining one
-shared current BM25 aggregate. The partition-scope fix does not implement this
-load-config transition protocol.
+Later QueryViews reuse the runtime, including across replica IDs during a quick
+release/reload while the old serving lease remains active. WAL events update
+the shared schema; readiness fences their application and checks SchemaVersion.
+IDF tracks its prepared schema revision and LoadInfoVersion: a changed requirement
+rebuilds its snapshot and live tail before readiness, even when the original
+runtime disabled BM25. See [IDF schema changes](../qviews/snview/idf_oracle_runtime.md#schema-changes).
+When load_info_version changes, readiness also resolves current load/index
+metadata and updates the shared collection's native search index metadata.
+MixCoord supplements QueryCoord's load configuration with DataCoord's index
+definitions. Resolution and publication are serialized so an older concurrent
+preparation cannot publish a stale response after a newer update. The identity
+is cached only after successful application; it is a hash, not an ordered clock.
+Native updates share the live-application/close serialization, but the metadata
+RPC does not hold that lock. Fields absent from the new index list retain their
+metadata for old leased views. No growing data or TransformLog is replayed.
+
+TODO(#40451, pending discussion): partition/load-field scope reconciliation or
+runtime replacement remains separate from the index-metadata refresh. The load
+RPC does not resolve historical configurations. General field removal and
+incompatible index replacement still require defining old/new ownership across
+Up leases while retaining one shared current BM25 aggregate.
 
 ## 9. QueryView Readiness and Version Ordering
 
@@ -333,11 +362,16 @@ rechecks the view reference and runtime identity before reporting Ready.
 The resource manager maintains two distinct version boundaries:
 
 - Admission uses the highest DataVersion already accepted during the current
-  runtime/reference lifetime. A lower new acquisition is rejected through
-  `OnUnrecoverable`, including acquisitions from a different replica. Equal
-  versions and idempotent existing references remain valid. Removing the highest
-  reference does not lower this boundary; already retained older views continue
-  serving according to their lifecycle and leases.
+  runtime/reference lifetime. A lower new acquisition requires another
+  reference that retains the exact DataVersion, SchemaVersion and LoadInfoVersion.
+  If the base is unavailable, the writer reports Unrecoverable and a WAL reader
+  stays unready for this version. Such cross-replica reuse does not rewind
+  reclamation. Equal versions and idempotent existing references remain valid.
+  Removing the highest reference does not lower this boundary; already retained
+  older views continue serving according to their lifecycle and leases. Once the
+  last reference to an old base is released, new acquisitions cannot revive it
+  in that runtime. The Dropped acknowledgement follows reference release and
+  resource reclamation preparation; it is not merely receipt of the request.
 - Reclamation uses the minimum DataVersion among retained references. Reference
   removal, recomputing this minimum and delivering `Advance` are serialized by
   the manager. Runtime keeps its non-monotonic advance assertion. Initialization's

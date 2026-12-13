@@ -62,6 +62,42 @@ NewSegmentWithLoadInfo(CCollection collection,
                        bool is_sorted_by_pk,
                        const uint8_t* load_info_blob,
                        const int64_t load_info_length);
+
+// Imports growing column groups from the same manifest as the size snapshot.
+CStatus
+NewGrowingSegmentWithManifest(CCollection collection,
+                              int64_t segment_id,
+                              CSegmentInterface* output,
+                              const uint8_t* load_blob,
+                              int64_t load_length,
+                              const void* manifest,
+                              bool manifest_sizes_complete);
+
+// Borrows CCollection for this call. The explicit empty scope loads no user
+// fields except required physical dependencies. Existing constructors retain
+// their legacy all-fields interpretation.
+CStatus
+NewSealedSegmentWithCollection(CCollection collection,
+                               int64_t segment_id,
+                               CSegmentInterface* output,
+                               bool sorted,
+                               const uint8_t* load_blob,
+                               int64_t load_length,
+                               const int64_t* load_fields,
+                               int64_t field_count);
+
+// The optional manifest is borrowed for the duration of the call.
+CStatus
+NewSealedSegmentWithManifest(CCollection collection,
+                             int64_t segment_id,
+                             CSegmentInterface* output,
+                             bool sorted,
+                             const uint8_t* load_blob,
+                             int64_t load_length,
+                             const int64_t* load_fields,
+                             int64_t field_count,
+                             const void* manifest);
+
 /**
  * @brief Dispatch a segment manage load task.
  * This function make segment itself load index & field data according to load info previously set.
@@ -143,6 +179,38 @@ AsyncReopenSegment(CTraceContext c_trace,
                    const int64_t schema_length,
                    const uint64_t schema_version);
 
+// Borrows collection Schema until this Future actually completes (including
+// cancellation). The caller must pin both collection and segment for that
+// duration. Input blobs/field lists are copied before this function returns.
+CFuture*
+AsyncReopenSealedSegmentWithCollection(CTraceContext trace,
+                                       CSegmentInterface segment,
+                                       CCollection collection,
+                                       const uint8_t* load_blob,
+                                       int64_t load_length,
+                                       const int64_t* load_fields,
+                                       int64_t load_field_count);
+
+// The optional manifest is borrowed only until this call returns.
+CFuture*
+AsyncReopenSealedSegmentWithManifest(CTraceContext trace,
+                                     CSegmentInterface segment,
+                                     CCollection collection,
+                                     const uint8_t* load_blob,
+                                     int64_t load_length,
+                                     const int64_t* load_fields,
+                                     int64_t load_field_count,
+                                     const void* manifest);
+
+// Return a read-only sealed facade. Retain c_segment until deleting the facade.
+CStatus
+AdoptSealedSegmentReadState(CSegmentInterface c_segment,
+                            CSegmentInterface read_segment);
+
+CStatus
+PinSealedSegmentReadState(CSegmentInterface c_segment,
+                          CSegmentInterface* read_segment);
+
 void
 DeleteSegment(CSegmentInterface c_segment);
 
@@ -200,7 +268,11 @@ AsyncRetrieve(CTraceContext c_trace,
               uint64_t collection_ttl,
               uint64_t entity_ttl_physical_time_us);
 
-// CRetrieveArrowResult splits one retrieve result in two:
+// In QueryScan candidate mode this carries $seg_offset in Arrow and only
+// scalar statistics in header. Identity reads additionally carry $id and
+// $timestamp. No per-row data is serialized into either header.
+//
+// For ordinary Query, CRetrieveArrowResult splits one retrieve result in two:
 //
 //   header       the protobuf RetrieveResults with the *user* output columns
 //                removed from fields_data. ids, offset, element_indices, the
@@ -243,7 +315,8 @@ typedef struct CRetrieveArrowResult {
 // AsyncRetrieveAsArrow mirrors AsyncRetrieve, but splits the result as above
 // instead of serializing all of it to protobuf.
 //
-// Preconditions, all enforced by the Go caller
+// QueryScan candidate mode exports offsets regardless of ignore_non_pk.
+// For ordinary Query, preconditions are enforced by the Go caller
 // (shouldUseArrowTransport in querynodev2/segments/retrieve.go):
 //   - no aggregates and no group-by fields: aggregation columns carry
 //     field_id 0 and are identified positionally, so they cannot be matched
@@ -272,8 +345,29 @@ AsyncRetrieveByOffsets(CTraceContext c_trace,
                        int64_t* offsets,
                        int64_t len);
 
+// Read PK and timestamp for selected offsets, before reduction.
+// Returns Future<CRetrieveArrowResult>: $seg_offset, $id, $timestamp
+// Arrow columns, with only scalar statistics in the protobuf header.
+CFuture*
+AsyncRetrieveIdentitiesByOffsets(CTraceContext c_trace,
+                                 CSegmentInterface c_segment,
+                                 CRetrievePlan c_plan,
+                                 int64_t* offsets,
+                                 int64_t len,
+                                 bool take_for_output_allowed);
+
 int64_t
 GetMemoryUsageInBytes(CSegmentInterface c_segment);
+
+// read_count identifies the prefix of fields with known sizes. Collection is
+// the optional read binding used to prepare a newer growing schema.
+CStatus
+GetGrowingFieldLogicalSizes(CSegmentInterface c_segment,
+                            CCollection collection,
+                            const int64_t* fields,
+                            int64_t field_count,
+                            CFieldLogicalSize* sizes,
+                            int64_t* read_count);
 
 int64_t
 GetRowCount(CSegmentInterface c_segment);
@@ -327,136 +421,6 @@ Delete(CSegmentInterface c_segment,
 
 void
 RemoveFieldFile(CSegmentInterface c_segment, int64_t field_id);
-
-CStatus
-ExprResCacheEraseSegment(int64_t segment_id);
-
-//////////////////////////////    interfaces for growing segment flush    //////////////////////////////
-
-/**
- * @brief Configuration for flushing growing segment data to storage.
- */
-typedef struct CFlushConfig {
-    const char* segment_path;  // base path for segment manifest and data
-    const void* schema_blob;  // serialized CollectionSchema for this flush task
-    int64_t schema_length;    // length of schema_blob in bytes
-    int64_t read_version;     // version to read (-1 = latest)
-    uint32_t retry_limit;     // retry limit for commit
-    const char* writer_format;          // writer.format
-    const char* schema_based_pattern;   // writer.split.schema_based.patterns
-    const char* schema_based_formats;   // writer.split.schema_based.formats
-    int64_t* allowed_field_ids;         // projected field IDs to flush
-    size_t num_allowed_fields;          // number of projected fields
-    int64_t* column_group_ids;          // column group IDs to summarize
-    int64_t* column_group_field_ids;    // flattened field IDs per column group
-    size_t* column_group_field_counts;  // field count per column group
-    size_t num_column_groups;           // number of column groups
-    // TEXT column configurations
-    int64_t* text_field_ids;      // array of TEXT field IDs
-    const char** text_lob_paths;  // array of LOB paths for each TEXT field
-    int64_t text_inline_threshold;
-    int64_t text_max_lob_file_bytes;
-    int64_t text_flush_threshold_bytes;
-    size_t num_text_columns;       // number of TEXT columns
-    int64_t* bm25_field_ids;       // array of BM25 sparse output field IDs
-    int64_t* bm25_stats_log_ids;   // array of BM25 stats log IDs
-    size_t num_bm25_fields;        // number of BM25 output fields
-    bool write_merged_bm25_stats;  // whether to write compound BM25 stats
-    int64_t pk_stats_field_id;     // primary key field ID for BF stat
-    int64_t pk_stats_log_id;       // log ID for BF stat file
-    const uint8_t* pk_stats_blob;  // serialized Go PrimaryKeyStats blob
-    size_t pk_stats_blob_size;     // byte length of pk_stats_blob
-    const uint8_t* merged_pk_stats_blob;  // serialized Go compound BF stat blob
-    size_t merged_pk_stats_blob_size;     // byte length of merged_pk_stats_blob
-} CFlushConfig;
-
-/**
- * @brief Result of flushing growing segment data.
- */
-typedef struct CFlushResult {
-    char* manifest_path;  // path to the committed manifest (caller must free)
-    int64_t committed_version;   // committed version number
-    int64_t num_rows;            // number of rows flushed
-    uint64_t timestamp_from;     // minimum row timestamp flushed
-    uint64_t timestamp_to;       // maximum row timestamp flushed
-    int64_t* field_ids;          // field ids for per-field flush summaries
-    int64_t* field_null_counts;  // null count per field
-    size_t num_field_stats;      // number of field summary entries
-    int64_t*
-        flushed_field_ids;  // exact set of columns actually written; skipped
-                            // non-materialized function outputs are absent
-    size_t num_flushed_fields;  // number of entries in flushed_field_ids
-    int64_t* column_group_ids;  // column group ids for binlog summaries
-    int64_t*
-        column_group_memory_sizes;  // uncompressed Arrow data size per column group
-    size_t num_column_groups;       // number of column group summary entries
-    int64_t* bm25_field_ids;        // field ids for serialized BM25 stats
-    uint8_t** bm25_stats;           // serialized BM25 stats per field
-    size_t* bm25_stats_sizes;       // serialized BM25 stats sizes
-    size_t num_bm25_stats;          // number of BM25 stats entries
-} CFlushResult;
-
-/**
- * @brief Result of reading primary keys from a growing segment.
- */
-typedef struct CPrimaryKeysResult {
-    int64_t pk_field_id;            // primary key field id
-    int64_t pk_data_type;           // primary key data type
-    int64_t* int64_primary_keys;    // int64 primary keys
-    uint8_t* varchar_primary_keys;  // concatenated varchar primary key bytes
-    int64_t* varchar_primary_key_offsets;  // offsets into varchar_primary_keys
-    size_t varchar_primary_keys_size;  // total bytes in varchar_primary_keys
-    size_t num_primary_keys;           // number of primary keys
-} CPrimaryKeysResult;
-
-/**
- * @brief Flush data from a growing segment directly to storage.
- *
- * This function extracts data from the growing segment's ConcurrentVector
- * and writes it to storage via milvus-storage. It handles:
- * - Extracting raw field data from InsertRecord
- * - Converting to Arrow RecordBatch
- * - Writing to storage with TEXT column LOB handling
- * - Creating manifest with committed version
- *
- * @param c_segment The growing segment to flush
- * @param start_offset Start row offset (inclusive)
- * @param end_offset End row offset (exclusive)
- * @param config Flush configuration
- * @param result Output flush result (caller must free manifest_path)
- * @return CStatus indicating success or failure
- */
-/**
- * @brief Get the field ids with materialized columns in a growing segment.
- * The flush layout must be derived from this set. Caller frees *field_ids
- * with free().
- */
-CStatus
-GetGrowingSegmentMaterializedFieldIDs(CSegmentInterface c_segment,
-                                      int64_t** field_ids,
-                                      int64_t* count);
-
-CStatus
-FlushGrowingSegmentData(CSegmentInterface c_segment,
-                        int64_t start_offset,
-                        int64_t end_offset,
-                        const CFlushConfig* config,
-                        CFlushResult* result);
-
-CStatus
-GetGrowingSegmentPrimaryKeys(CSegmentInterface c_segment,
-                             int64_t start_offset,
-                             int64_t end_offset,
-                             CPrimaryKeysResult* result);
-
-/**
- * @brief Free the manifest_path in CFlushResult.
- */
-void
-FreeFlushResult(CFlushResult* result);
-
-void
-FreePrimaryKeysResult(CPrimaryKeysResult* result);
 
 CStatus
 SegmentSetCommitTimestamp(CSegmentInterface c_segment, uint64_t commit_ts);

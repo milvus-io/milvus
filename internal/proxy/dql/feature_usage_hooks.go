@@ -56,7 +56,6 @@ type requestFeatureSource interface {
 	GetGuaranteeTimestamp() uint64
 	GetNotReturnAllMeta() bool
 	GetTravelTimestamp() uint64
-	GetNamespace() string
 }
 
 // collectCommonRequestFeatures marks the features present on every read
@@ -85,9 +84,6 @@ func collectCommonRequestFeatures(r requestFeatureSource, set *featureusage.Feat
 	// clients still send the removed field.
 	if r.GetTravelTimestamp() > 0 {
 		set.Set(featureusage.FeatureDeprecatedTravelTimestamp)
-	}
-	if r.GetNamespace() != "" {
-		set.Set(featureusage.FeatureNamespace)
 	}
 }
 
@@ -463,6 +459,15 @@ func collectQueryIteratorFeature(isIterator bool, set *featureusage.FeatureSet) 
 	}
 }
 
+// collectQueryFunctionChainFeature marks a query that carries function_chains.
+// It is read from the request before the chains are validated, so a chain the
+// server then rejects still counts as asked for.
+func collectQueryFunctionChainFeature(chains []*schemapb.FunctionChain, set *featureusage.FeatureSet) {
+	if len(chains) > 0 && set != nil {
+		set.Set(featureusage.FeatureQueryFunctionChains)
+	}
+}
+
 // ExprFeatureObserver and RecordExprTemplateFeatures are the expression hooks
 // for the dml package, whose delete path parses a plan outside the dql tasks
 // and counts in one place: the observer marks into the set while the parser
@@ -554,6 +559,10 @@ func collectQueryAggregationFeatures(aggs []agg.AggregateBase, set *featureusage
 		return
 	}
 	for _, a := range aggs {
+		if _, ok := a.(*agg.PercentileAggregate); ok {
+			set.Set(featureusage.FeatureQueryAggPercentile)
+			continue
+		}
 		if _, op, _ := agg.MatchAggregationExpression(a.OriginalName()); op != "" {
 			if f, ok := featureusage.QueryAggregationFeature(op); ok {
 				set.Set(f)

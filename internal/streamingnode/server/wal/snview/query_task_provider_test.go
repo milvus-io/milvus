@@ -6,16 +6,19 @@ import (
 	"context"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/internal/views/optimizer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 var _ viewquery.QuerySegmentTask = (*SNQuerySegmentTask)(nil)
@@ -35,7 +38,7 @@ func (h *mockGrowingSegmentHandle) PartitionID() int64 {
 }
 
 func (h *mockGrowingSegmentHandle) Collection() *segcore.CCollection {
-	return nil
+	return &segcore.CCollection{}
 }
 
 func (h *mockGrowingSegmentHandle) Segment() segcore.CSegment {
@@ -51,6 +54,7 @@ func TestSNHandler_AcquireSearchSegmentTasksWaitsRuntimeAndReleasesViewRef(t *te
 	mgr := newMockResourceManager()
 	handle := &mockGrowingSegmentHandle{id: 1000, partitionID: 10}
 	runtime := &mockQueryRuntime{handles: []GrowingSegmentHandle{handle}}
+	mockResolvePartitions(t)
 	mgr.runtime = runtime
 	optimizer := &fakeSNLocalOptimizer{}
 	h := recoverSNQueryViewHandler(context.Background(), testPChannel, cat, mgr, nil)
@@ -70,6 +74,7 @@ func TestSNHandler_AcquireSearchSegmentTasksWaitsRuntimeAndReleasesViewRef(t *te
 		view.QueryViewKey().QueryViewVersion,
 		&viewpb.QueryPlanMVCC{GrowingTimetick: 11, TransformingTimetick: 10},
 		&internalpb.SearchRequest{CollectionID: testCollectionID, PartitionIDs: []int64{10}},
+		nil,
 	)
 
 	require.NoError(t, err)
@@ -96,6 +101,7 @@ func TestSNHandler_AcquireSearchSegmentTasksSkipsIgnoreGrowingSubSearch(t *testi
 		qviews.QueryViewVersion{},
 		&viewpb.QueryPlanMVCC{},
 		&internalpb.SearchRequest{IgnoreGrowing: true},
+		nil,
 	)
 
 	require.NoError(t, err)
@@ -108,6 +114,7 @@ func TestSNHandler_AcquireQuerySegmentTasksWaitsRuntimeAndReleasesViewRef(t *tes
 	mgr := newMockResourceManager()
 	handle := &mockGrowingSegmentHandle{id: 2000, partitionID: 20}
 	runtime := &mockQueryRuntime{handles: []GrowingSegmentHandle{handle}}
+	mockResolvePartitions(t)
 	mgr.runtime = runtime
 	optimizer := &fakeSNLocalOptimizer{}
 	h := recoverSNQueryViewHandler(context.Background(), testPChannel, cat, mgr, nil)
@@ -127,6 +134,7 @@ func TestSNHandler_AcquireQuerySegmentTasksWaitsRuntimeAndReleasesViewRef(t *tes
 		view.QueryViewKey().QueryViewVersion,
 		&viewpb.QueryPlanMVCC{GrowingTimetick: 11, TransformingTimetick: 10},
 		&internalpb.RetrieveRequest{CollectionID: testCollectionID, PartitionIDs: []int64{20}},
+		nil,
 	)
 
 	require.NoError(t, err)
@@ -162,6 +170,7 @@ func TestSNHandler_AcquireSearchSegmentTasksReleasesViewRefOnRuntimeError(t *tes
 		view.QueryViewKey().QueryViewVersion,
 		&viewpb.QueryPlanMVCC{GrowingTimetick: 11, TransformingTimetick: 10},
 		&internalpb.SearchRequest{CollectionID: testCollectionID},
+		nil,
 	)
 	require.ErrorIs(t, err, runtimeErr)
 
@@ -198,20 +207,21 @@ type fakeSNLocalOptimizer struct {
 	queryErr     error
 }
 
-func (o *fakeSNLocalOptimizer) OptimizeSearch(context.Context, *internalpb.SearchRequest) error {
+func (o *fakeSNLocalOptimizer) OptimizeSearch(context.Context, *internalpb.SearchRequest, optimizer.LocalSegmentScope) (optimizer.LocalOptimization, error) {
 	o.searchCalled = true
-	return o.searchErr
+	return optimizer.LocalOptimization{}, o.searchErr
 }
 
-func (o *fakeSNLocalOptimizer) OptimizeRetrieve(context.Context, *internalpb.RetrieveRequest) error {
+func (o *fakeSNLocalOptimizer) OptimizeRetrieve(context.Context, *internalpb.RetrieveRequest, optimizer.LocalSegmentScope) (optimizer.LocalOptimization, error) {
 	o.queryCalled = true
-	return o.queryErr
+	return optimizer.LocalOptimization{}, o.queryErr
 }
 
 func TestSNHandlerDownRejectsNewTasksButRetainsAcquiredHandles(t *testing.T) {
 	mgr := newMockResourceManager()
 	held := &mockGrowingSegmentHandle{id: 100, partitionID: 10}
 	mgr.runtime = &mockQueryRuntime{handles: []GrowingSegmentHandle{held}}
+	mockResolvePartitions(t)
 	h := recoverSNQueryViewHandler(context.Background(), testPChannel, newMockCatalog(), mgr, nil)
 	h.leaseDuration = 0 // Exercise admission after immediate Down with timed retention disabled.
 	view := newPreparingSNView(1)
@@ -221,13 +231,81 @@ func TestSNHandlerDownRejectsNewTasksButRetainsAcquiredHandles(t *testing.T) {
 	resource.OnReady()
 	h.ApplyViews([]handler.ApplyView{{View: newSNViewWithState(1, viewpb.QueryViewState_QueryViewStateUp)}})
 	req := &internalpb.RetrieveRequest{CollectionID: testCollectionID}
-	tasks, err := h.AcquireQuerySegmentTasks(context.Background(), view.ShardID(), view.QueryViewKey().QueryViewVersion, &viewpb.QueryPlanMVCC{}, req)
+	tasks, err := h.AcquireQuerySegmentTasks(context.Background(), view.ShardID(), view.QueryViewKey().QueryViewVersion, &viewpb.QueryPlanMVCC{}, req, nil)
 	require.NoError(t, err)
 	h.ApplyViews([]handler.ApplyView{{View: newSNViewWithState(1, viewpb.QueryViewState_QueryViewStateDown)}})
-	_, err = h.AcquireQuerySegmentTasks(context.Background(), view.ShardID(), view.QueryViewKey().QueryViewVersion, &viewpb.QueryPlanMVCC{}, req)
+	_, err = h.AcquireQuerySegmentTasks(context.Background(), view.ShardID(), view.QueryViewKey().QueryViewVersion, &viewpb.QueryPlanMVCC{}, req, nil)
 	require.Error(t, err)
 	require.Zero(t, held.releaseCount, "Down must not invalidate handles already owned by execution")
 	require.Len(t, tasks.Tasks(), 1)
 	tasks.Release()
 	require.Equal(t, 1, held.releaseCount)
+}
+
+func (*mockQueryRuntime) ResolvePartitions(uint64, []int64) ([]int64, error) {
+	panic("mock with Mockey")
+}
+
+func mockResolvePartitions(t *testing.T) {
+	t.Helper()
+	patch := mockey.Mock((*mockQueryRuntime).ResolvePartitions).To(func(_ *mockQueryRuntime, _ uint64, partitions []int64) ([]int64, error) {
+		return partitions, nil
+	}).Build()
+	t.Cleanup(func() { patch.UnPatch() })
+}
+
+func TestSNTasksRequirePartitionResolutionBeforeAcquiringHandles(t *testing.T) {
+	for _, search := range []bool{true, false} {
+		for _, reject := range []bool{false, true} {
+			mockey.PatchConvey("resolve the leased scope before handle acquisition", t, func() {
+				mgr := newMockResourceManager()
+				runtime := &mockQueryRuntime{}
+				mgr.runtime = runtime
+				h := recoverSNQueryViewHandler(context.Background(), testPChannel, newMockCatalog(), mgr, nil)
+				h.localOptimizer = &fakeSNLocalOptimizer{}
+				meta := buildHandlerTestMeta(1)
+				meta.LoadInfoVersion = 42
+				view := qviews.NewQueryViewAtStreamingNode(meta, &viewpb.QueryViewOfStreamingNode{})
+				h.ApplyViews([]handler.ApplyView{{View: view}})
+				resource, ok := mgr.getAcquired(view.QueryViewKey())
+				require.True(t, ok)
+				resource.OnReady()
+				meta.State = viewpb.QueryViewState_QueryViewStateUp
+				up := qviews.NewQueryViewAtStreamingNode(meta, &viewpb.QueryViewOfStreamingNode{})
+				h.ApplyViews([]handler.ApplyView{{View: up}})
+				resolved, acquired := false, false
+				resolveErr := merr.WrapErrPartitionNotLoaded(int64(20))
+				mockey.Mock((*mockQueryRuntime).ResolvePartitions).To(func(_ *mockQueryRuntime, version uint64, requested []int64) ([]int64, error) {
+					require.Equal(t, up.IntoProto().GetMeta().GetLoadInfoVersion(), version)
+					require.Equal(t, uint64(11), runtime.growingTimetick)
+					require.Empty(t, requested)
+					resolved = true
+					if reject {
+						return nil, resolveErr
+					}
+					return []int64{10}, nil
+				}).Build()
+				mockey.Mock((*mockQueryRuntime).AcquireGrowingSegmentHandles).To(func(_ *mockQueryRuntime, _ context.Context, _ qviews.DataVersion, partitions []int64) ([]GrowingSegmentHandle, error) {
+					require.True(t, resolved)
+					require.Equal(t, []int64{10}, partitions)
+					acquired = true
+					return nil, nil
+				}).Build()
+				mvcc := &viewpb.QueryPlanMVCC{GrowingTimetick: 11, TransformingTimetick: 10}
+				var err error
+				if search {
+					_, err = h.AcquireSearchSegmentTasks(context.Background(), view.ShardID(), view.QueryViewKey().QueryViewVersion, mvcc, &internalpb.SearchRequest{}, nil)
+				} else {
+					_, err = h.AcquireQuerySegmentTasks(context.Background(), view.ShardID(), view.QueryViewKey().QueryViewVersion, mvcc, &internalpb.RetrieveRequest{}, nil)
+				}
+				require.True(t, resolved)
+				require.Equal(t, !reject, acquired)
+				if reject {
+					require.ErrorIs(t, err, resolveErr)
+				} else {
+					require.NoError(t, err)
+				}
+			})
+		}
+	}
 }

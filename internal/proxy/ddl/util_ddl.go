@@ -30,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/fieldvalidator"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
+	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
@@ -244,7 +245,7 @@ func validateDimension(field *schemapb.FieldSchema) error {
 			exist = true
 			tmp, err := strconv.ParseInt(param.Value, 10, 64)
 			if err != nil {
-				return err
+				return merr.WrapErrParameterInvalidErr(err, "the value for %s of field %s must be an integer", param.Key, field.GetName())
 			}
 			dim = tmp
 			break
@@ -292,13 +293,16 @@ func validateMaxLengthPerRow(collectionName string, fieldName string, dataType s
 
 		maxLengthPerRow, err := strconv.ParseInt(param.Value, 10, 64)
 		if err != nil {
-			return err
+			return merr.WrapErrParameterInvalidErr(err, "the value for %s of field %s must be an integer", common.MaxLengthKey, fieldName)
 		}
 
 		var defaultMaxLength int64
-		if dataType == schemapb.DataType_Text {
+		switch dataType {
+		case schemapb.DataType_Text:
 			defaultMaxLength = paramtable.Get().ProxyCfg.MaxTextLength.GetAsInt64()
-		} else {
+		case schemapb.DataType_Blob:
+			defaultMaxLength = paramtable.Get().ProxyCfg.MaxBlobLength.GetAsInt64()
+		default:
 			defaultMaxLength = paramtable.Get().ProxyCfg.MaxVarCharLength.GetAsInt64()
 		}
 
@@ -327,7 +331,7 @@ func getMaxCapacityPerRow(collectionName string, fieldName string, typeParams []
 		var err error
 		maxCapacityPerRow, err = strconv.ParseInt(param.Value, 10, 64)
 		if err != nil {
-			return 0, merr.WrapErrParameterInvalidMsg("the value for %s of field %s must be an integer", common.MaxCapacityKey, fieldName)
+			return 0, merr.WrapErrParameterInvalidErr(err, "the value for %s of field %s must be an integer", common.MaxCapacityKey, fieldName)
 		}
 		if maxCapacityPerRow > maxArrayCapacity || maxCapacityPerRow <= 0 {
 			return 0, merr.WrapErrParameterInvalidMsg("the maximum capacity specified for a Array should be in (0, %d]", maxArrayCapacity)
@@ -353,10 +357,6 @@ func validateNestedArrayTypeParams(collectionName string, fieldName string, type
 	if typeSchema == nil {
 		return 0, merr.WrapErrParameterMissingMsg("type_schema should be specified for nested array field %s", fieldName)
 	}
-	if typeSchema.GetNullable() {
-		return 0, merr.WrapErrParameterInvalidMsg("nullable nested array elements are not supported for field %s", fieldName)
-	}
-
 	switch kind := typeSchema.GetKind().(type) {
 	case *schemapb.TypeSchema_ArrayElement:
 		if kind.ArrayElement == nil {
@@ -443,18 +443,17 @@ func validateArrayFieldSchema(collectionName string, field *schemapb.FieldSchema
 	return nil
 }
 
-func validateElementNullable(field *schemapb.FieldSchema) error {
+func validateElementNullable(field *schemapb.FieldSchema, inStruct bool) error {
 	if !field.GetElementNullable() {
 		return nil
 	}
 	if field.GetDataType() != schemapb.DataType_Array && field.GetDataType() != schemapb.DataType_ArrayOfVector {
 		return merr.WrapErrParameterInvalidMsg("element_nullable is only valid for Array and ArrayOfVector fields, field name = %s", field.GetName())
 	}
-	if typeutil.IsNestedArrayTypeSchema(field.GetTypeSchema()) {
-		return merr.WrapErrParameterInvalidMsg("element_nullable is not supported for nested Array field %s", field.GetName())
+	if !inStruct && field.GetDataType() == schemapb.DataType_ArrayOfVector {
+		return merr.WrapErrParameterInvalidMsg("ArrayOfVector is only supported in a struct array field, field name = %s", field.GetName())
 	}
-	// TODO: temporarily disable element nullable until all parts ready
-	return merr.WrapErrParameterInvalidMsg("element_nullable is not supported yet, field name = %s", field.GetName())
+	return nil
 }
 
 func validateFieldType(schema *schemapb.CollectionSchema) error {
@@ -550,12 +549,15 @@ func ValidateFieldAutoID(coll *schemapb.CollectionSchema) error {
 }
 
 func ValidateField(field *schemapb.FieldSchema, schema *schemapb.CollectionSchema) error {
+	if err := schemautil.RejectInternalFieldTypeParams(field); err != nil {
+		return err
+	}
 	// validate field name
 	var err error
 	if err := validateFieldName(field.Name); err != nil {
 		return err
 	}
-	if err := validateElementNullable(field); err != nil {
+	if err := validateElementNullable(field, false); err != nil {
 		return err
 	}
 	if err := typeutil.ValidateFieldTypeSchema(field); err != nil {
@@ -579,6 +581,11 @@ func ValidateField(field *schemapb.FieldSchema, schema *schemapb.CollectionSchem
 	if field.DataType == schemapb.DataType_VarChar {
 		err = validateMaxLengthPerRow(schema.Name, field.GetName(), field.GetDataType(), field.GetTypeParams())
 		if err != nil {
+			return err
+		}
+	}
+	if typeutil.IsBlobType(field.GetDataType()) {
+		if err = validateBlobField(schema.Name, field); err != nil {
 			return err
 		}
 	}
@@ -610,24 +617,42 @@ func ValidateField(field *schemapb.FieldSchema, schema *schemapb.CollectionSchem
 	return nil
 }
 
+func validateBlobField(collectionName string, field *schemapb.FieldSchema) error {
+	if !paramtable.Get().ProxyCfg.EnableBlobType.GetAsBool() {
+		return merr.WrapErrParameterInvalidMsg("BLOB field %s is experimental and disabled; set %s to true to enable it",
+			field.GetName(), paramtable.Get().ProxyCfg.EnableBlobType.Key)
+	}
+	if field.GetDefaultValue() != nil {
+		return merr.WrapErrParameterInvalidMsg("BLOB field %s does not support default_value", field.GetName())
+	}
+	return validateMaxLengthPerRow(collectionName, field.GetName(), field.GetDataType(), field.GetTypeParams())
+}
+
 func ValidateFieldsInStruct(field *schemapb.FieldSchema, schema *schemapb.CollectionSchema) error {
 	// validate field name
 	var err error
 	if err := validateFieldName(field.Name); err != nil {
 		return err
 	}
-	if err := validateElementNullable(field); err != nil {
+	if err := validateElementNullable(field, true); err != nil {
 		return err
 	}
 	if err := typeutil.ValidateFieldTypeSchema(field); err != nil {
 		return err
 	}
 	if typeutil.IsNestedArrayTypeSchema(field.GetTypeSchema()) {
-		leafSchema := field.GetTypeSchema().GetArrayElement().GetArrayElement()
-		if _, ok := leafSchema.GetKind().(*schemapb.TypeSchema_LeafType); !ok {
+		_, _, depth, err := typeutil.GetArrayLeaf(field.GetTypeSchema())
+		if err != nil {
+			return err
+		}
+		if depth != 2 {
 			return merr.WrapErrParameterInvalidMsg(
 				"nested array field %s supports exactly one nested array level",
 				field.GetName())
+		}
+		if field.GetTypeSchema().GetArrayElement().GetNullable() != field.GetElementNullable() {
+			return merr.WrapErrParameterInvalidMsg("nested array field %s type_schema inner nullable=%t must match element_nullable=%t",
+				field.GetName(), field.GetTypeSchema().GetArrayElement().GetNullable(), field.GetElementNullable())
 		}
 	}
 
@@ -730,6 +755,11 @@ func validateStructArrayField(structArrayField *schemapb.StructArrayFieldSchema,
 				return merr.WrapErrParameterInvalidMsg("sub-field in non-nullable struct cannot be nullable individually, set nullable on the struct instead: structName=%s, subFieldName=%s",
 					structArrayField.Name, subField.Name)
 			}
+		}
+	}
+	for _, subField := range structArrayField.Fields {
+		if typeutil.IsNestedArrayTypeSchema(subField.GetTypeSchema()) {
+			subField.TypeSchema.Nullable = subField.GetNullable()
 		}
 	}
 
@@ -872,7 +902,7 @@ func validateLoadFieldsList(schema *schemapb.CollectionSchema) error {
 	for _, field := range schema.Fields {
 		shouldLoad, err := common.ShouldFieldBeLoaded(field.GetTypeParams())
 		if err != nil {
-			return err
+			return merr.WrapErrParameterInvalidErr(err, "the value for %s of field %s must be a boolean", common.FieldSkipLoadKey, field.GetName())
 		}
 		// shoud load field, skip other check
 		if shouldLoad {
@@ -899,7 +929,7 @@ func validateLoadFieldsList(schema *schemapb.CollectionSchema) error {
 		for _, field := range structArrayField.Fields {
 			shouldLoad, err := common.ShouldFieldBeLoaded(field.GetTypeParams())
 			if err != nil {
-				return err
+				return merr.WrapErrParameterInvalidErr(err, "the value for %s of field %s must be a boolean", common.FieldSkipLoadKey, field.GetName())
 			}
 			if shouldLoad {
 				if typeutil.IsVectorType(field.ElementType) {
@@ -910,7 +940,7 @@ func validateLoadFieldsList(schema *schemapb.CollectionSchema) error {
 		}
 	}
 
-	if vectorCnt == 0 {
+	if vectorCnt == 0 && typeutil.HasVectorField(schema) {
 		return merr.WrapErrParameterInvalidMsg("cannot config all vector field(s) skip loading")
 	}
 

@@ -39,6 +39,7 @@ import "C"
 import (
 	"context"
 	"io"
+	"time"
 	"unsafe"
 
 	"github.com/apache/arrow/go/v17/arrow"
@@ -47,7 +48,12 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	sharedsnapshot "github.com/milvus-io/milvus/pkg/v3/snapshotio"
+	snapshotformat "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
+	"github.com/milvus-io/milvus/pkg/v3/util/externalspec/specutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 )
 
 // ExternalReaderContext carries per-collection context needed by the FFI
@@ -204,7 +210,10 @@ func openFFIPackedReader(
 	cNeededColumnArray, cNumColumns, cleanupNeededColumns := newCNeededColumns(neededColumns)
 	defer cleanupNeededColumns()
 
-	cExternalSource, cExternalSpec, cleanupExternalContext := newCExternalContext(extfs.Source, extfs.Spec)
+	cExternalSource, cExternalSpec, cleanupExternalContext, err := newCExternalContext(extfs.Source, extfs.Spec)
+	if err != nil {
+		return nil, err
+	}
 	defer cleanupExternalContext()
 
 	status := open(
@@ -282,8 +291,10 @@ func newCStorageConfig(storageConfig *indexpb.StorageConfig) (C.CStorageConfig, 
 		tls_min_version:                 C.CString(tlsMinVersionForStorage(storageConfig.GetSslTlsMinVersion())),
 		use_crc32c_checksum:             C.bool(storageConfig.GetUseCrc32CChecksum()),
 		talon_mode:                      C.uint32_t(storageConfig.GetTalonMode()),
+		talon_enabled_stages:            C.uint32_t(storageConfig.GetTalonEnabledStages()),
 		talon_small_read_threshold:      C.uint32_t(storageConfig.GetTalonSmallReadThreshold()),
 		talon_coordinator:               C.CString(storageConfig.GetTalonCoordinator()),
+		talon_namespace:                 C.CString(storageConfig.GetTalonNamespace()),
 		talon_block_size:                C.uint32_t(storageConfig.GetTalonBlockSize()),
 		talon_max_idle_per_addr:         C.uint32_t(storageConfig.GetTalonMaxIdlePerAddr()),
 		talon_enable_for_external_table: C.bool(storageConfig.GetTalonEnableForExternalTable()),
@@ -303,6 +314,7 @@ func newCStorageConfig(storageConfig *indexpb.StorageConfig) (C.CStorageConfig, 
 		C.free(unsafe.Pointer(cStorageConfig.gcp_credential_json))
 		C.free(unsafe.Pointer(cStorageConfig.tls_min_version))
 		C.free(unsafe.Pointer(cStorageConfig.talon_coordinator))
+		C.free(unsafe.Pointer(cStorageConfig.talon_namespace))
 	}
 }
 
@@ -322,21 +334,25 @@ func newCNeededColumns(neededColumns []string) (**C.char, C.int64_t, func()) {
 	return (**C.char)(unsafe.Pointer(&cNeededColumn[0])), C.int64_t(len(cNeededColumn)), cleanup
 }
 
-func newCExternalContext(externalSource, externalSpec string) (*C.char, *C.char, func()) {
+func newCExternalContext(externalSource, externalSpec string) (*C.char, *C.char, func(), error) {
 	if externalSource == "" {
-		return nil, nil, func() {}
+		return nil, nil, func() {}, nil
+	}
+	normalizedSpec, err := specutil.NormalizeExternalSpec(externalSpec)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 	cExternalSource := C.CString(externalSource)
 	var cExternalSpec *C.char
 	if externalSpec != "" {
-		cExternalSpec = C.CString(externalSpec)
+		cExternalSpec = C.CString(normalizedSpec)
 	}
 	return cExternalSource, cExternalSpec, func() {
 		C.free(unsafe.Pointer(cExternalSource))
 		if cExternalSpec != nil {
 			C.free(unsafe.Pointer(cExternalSpec))
 		}
-	}
+	}, nil
 }
 
 func resolveFFIReaderFragments(
@@ -417,8 +433,8 @@ func (r *FFIPackedReader) Release() {
 	r.Close()
 }
 
-func GetManifestHandle(manifestPath string, storageConfig *indexpb.StorageConfig) (loonManifestHandle *C.LoonManifest, err error) {
-	return GetManifestHandleWithExtfs(manifestPath, storageConfig, ExternalSpecContext{})
+func GetManifestHandle(manifestPath string, storageConfig *indexpb.StorageConfig, talonStages ...uint32) (loonManifestHandle *C.LoonManifest, err error) {
+	return GetManifestHandleWithExtfs(manifestPath, storageConfig, ExternalSpecContext{}, talonStages...)
 }
 
 // GetManifestHandleWithExtfs opens a StorageV3 manifest with optional extfs
@@ -428,41 +444,84 @@ func GetManifestHandleWithExtfs(
 	manifestPath string,
 	storageConfig *indexpb.StorageConfig,
 	extfs ExternalSpecContext,
+	talonStages ...uint32,
 ) (loonManifestHandle *C.LoonManifest, err error) {
-	var cManifestHandle *C.LoonManifest
-	basePath, version, err := UnmarshalManifestPath(manifestPath)
-	if err != nil {
-		return cManifestHandle, err
-	}
-	mlog.Debug(context.TODO(), "GetManifest", mlog.String("manifestPath", manifestPath), mlog.String("basePath", basePath), mlog.Int64("version", version))
+	return getManifestHandle(context.Background(), manifestPath, storageConfig, extfs, nil, talonStages...)
+}
 
-	cProperties, err := MakePropertiesFromStorageConfig(storageConfig, nil)
+func getManifestHandle(
+	ctx context.Context,
+	manifestPath string,
+	storageConfig *indexpb.StorageConfig,
+	extfs ExternalSpecContext,
+	timing *manifestReadTiming,
+	talonStages ...uint32,
+) (loonManifestHandle *C.LoonManifest, err error) {
+	totalTimer := manifestTotal.Begin()
+	defer totalTimer.EndError(&err)
+	manifest, err := ParseManifestPath(manifestPath)
 	if err != nil {
-		return cManifestHandle, err
+		return nil, merr.Wrap(err, "failed to parse manifest path")
+	}
+	mlog.Debug(ctx, "GetManifest", mlog.String("manifestPath", manifestPath), mlog.String("basePath", manifest.BasePath), mlog.Int64("version", manifest.ManifestVersion))
+
+	propertiesTimer := manifestProperties.Begin()
+	propertiesStartedAt := time.Now()
+	cProperties, err := MakePropertiesFromStorageConfig(storageConfig, nil, talonStages...)
+	if timing != nil {
+		timing.durations[manifestReadProperties] = time.Since(propertiesStartedAt)
+	}
+	propertiesTimer.End(err)
+	if err != nil {
+		return nil, err
 	}
 	defer C.loon_properties_free(cProperties)
 	if err := injectExternalSpecProperties(cProperties, extfs.CollectionID, extfs.Source, extfs.Spec); err != nil {
-		return cManifestHandle, merr.Wrap(err, "inject extfs")
+		return nil, merr.Wrap(err, "inject extfs")
 	}
-	cBasePath := C.CString(basePath)
-	defer C.free(unsafe.Pointer(cBasePath))
+	return openManifest(ctx, manifest, cProperties, timing)
+}
 
-	var cTransactionHandle C.LoonTransactionHandle
-	result := C.loon_transaction_open(cBasePath, cProperties, C.int64_t(version), C.int64_t(-1), C.int32_t(0) /* resolve_id */, C.uint32_t(1) /* retry_limit */, &cTransactionHandle)
-	err = HandleLoonFFIResult(result)
+// ReadManifestFiles opens the pinned StorageV3 manifest revision through the
+// server transaction path (retaining process-wide manifestFFI CGO limits,
+// stage-aware Talon properties, recorded manifest size, and read metrics) and
+// projects its paths into Go-owned inventory before freeing the native handle.
+func ReadManifestFiles(ctx context.Context, manifestPath string, config *indexpb.StorageConfig) (*snapshotformat.NativeManifestFiles, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	base, version, err := UnmarshalManifestPath(manifestPath)
 	if err != nil {
-		return cManifestHandle, err
+		return nil, merr.WrapErrDataIntegrity(err, "invalid manifest descriptor")
 	}
-	defer C.loon_transaction_destroy(cTransactionHandle)
-
-	result = C.loon_transaction_get_manifest(cTransactionHandle, &cManifestHandle)
-	err = HandleLoonFFIResult(result)
+	if base == "" || version < 0 {
+		return nil, merr.WrapErrDataIntegrityMsg("manifest inventory requires a base and pinned revision")
+	}
+	if version == ManifestEarliest {
+		return &snapshotformat.NativeManifestFiles{}, nil
+	}
+	manifest, err := getManifestHandle(ctx, manifestPath, config, ExternalSpecContext{}, nil)
 	if err != nil {
-		return cManifestHandle, err
+		return nil, err
 	}
-
-	return cManifestHandle, nil
+	if manifest == nil {
+		return nil, merr.WrapErrDataIntegrityMsg("manifest inventory returned nil handle")
+	}
+	defer C.loon_manifest_destroy(manifest)
+	files, err := sharedsnapshot.ProjectNativeManifestFiles(unsafe.Pointer(manifest), manifestPath)
+	if err != nil {
+		return nil, err
+	}
+	files.ManifestFile = storagev2.ManifestObjectPath(base, version)
+	return files, nil
 }
 
 // Ensure FFIPackedReader implements array.RecordReader interface
 // var _ array.RecordReader = (*FFIPackedReader)(nil)
+
+var (
+	manifestTotal      = stage.New("storage", "manifest", "total")
+	manifestProperties = stage.New("storage", "manifest", "properties")
+	manifestBegin      = stage.New("storage", "manifest", "transaction_begin")
+	manifestGet        = stage.New("storage", "manifest", "get_manifest")
+)

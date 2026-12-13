@@ -25,12 +25,14 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/cgo"
+	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
+	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
@@ -46,11 +48,15 @@ type (
 
 // CreateCSegmentRequest is a request to create a segment.
 type CreateCSegmentRequest struct {
-	Collection  *CCollection
-	SegmentID   int64
-	SegmentType SegmentType
-	IsSorted    bool
-	LoadInfo    *querypb.SegmentLoadInfo
+	Collection        *CCollection
+	SegmentID         int64
+	SegmentType       SegmentType
+	IsSorted          bool
+	LoadInfo          *querypb.SegmentLoadInfo
+	LoadManifest      *packed.LoadManifest
+	LoadFields        []int64 // independent sealed load scope; never mutates CCollection
+	FieldHints        []int64 // explicit preloads within the bound scope; empty means none
+	ExplicitLoadScope bool    // QN scope distinguishes empty from legacy all-fields
 }
 
 func (req *CreateCSegmentRequest) getCSegmentType() C.SegmentType {
@@ -68,29 +74,77 @@ func (req *CreateCSegmentRequest) getCSegmentType() C.SegmentType {
 
 // CreateCSegment creates a segment from a CreateCSegmentRequest.
 func CreateCSegment(req *CreateCSegmentRequest) (CSegment, error) {
+	return CreateCSegmentWithContext(context.Background(), req)
+}
+
+// CreateCSegmentWithContext reuses the pinned manifest for growing recovery.
+func CreateCSegmentWithContext(ctx context.Context, req *CreateCSegmentRequest) (CSegment, error) {
 	var ptr C.CSegmentInterface
 	var status C.CStatus
+	var createTimer stage.Timer
 	if req.LoadInfo != nil {
-		segLoadInfo, err := ConvertToSegcoreSegmentLoadInfo(req.LoadInfo)
+		path := req.LoadInfo.GetManifestPath()
+		manifest := req.LoadManifest
+		growingManifest := req.SegmentType == SegmentTypeGrowing && req.LoadInfo.GetStorageVersion() == storage.StorageV3 && path != ""
+		if growingManifest && !manifest.Matches(path) {
+			manifest = packed.LoadManifestFromContext(ctx, path)
+			if manifest == nil {
+				var err error
+				manifest, err = packed.OpenLoadManifest(ctx, path, packed.CreateStorageConfig())
+				if err != nil {
+					return nil, merr.Wrapf(err, "open manifest for growing segment %d", req.SegmentID)
+				}
+				defer manifest.Close()
+			}
+		}
+		convertTimer := segmentConvert.Begin()
+		segLoadInfo, err := convertToSegcoreSegmentLoadInfo(req.LoadInfo, manifest, packed.ManifestReadCreate)
+		convertTimer.End(err)
 		if err != nil {
 			return nil, merr.Wrap(err, "failed to convert segment load info")
 		}
+		segLoadInfo.FieldHints = req.FieldHints
+		var manifestSizesComplete bool
+		if growingManifest {
+			segLoadInfo.FieldUncompressedSizes, manifestSizesComplete = manifest.FieldUncompressedSizes(req.Collection.Schema(), req.LoadInfo.GetNumOfRows())
+		}
+		marshalTimer := segmentMarshal.Begin()
 		loadInfoBlob, err := proto.Marshal(segLoadInfo)
+		marshalTimer.End(err)
 		if err != nil {
 			return nil, err
 		}
 
-		status = C.NewSegmentWithLoadInfo(req.Collection.rawPointer(), req.getCSegmentType(), C.int64_t(req.SegmentID), &ptr, C.bool(req.IsSorted), (*C.uint8_t)(unsafe.Pointer(&loadInfoBlob[0])), C.int64_t(len(loadInfoBlob)))
+		var fields *C.int64_t
+		if len(req.LoadFields) > 0 {
+			fields = (*C.int64_t)(unsafe.Pointer(&req.LoadFields[0]))
+		}
+		createTimer = segmentCgoCreate.Begin()
+		if req.ExplicitLoadScope && req.SegmentType == SegmentTypeSealed {
+			status = C.NewSealedSegmentWithManifest(req.Collection.rawPointer(), C.int64_t(req.SegmentID), &ptr, C.bool(req.IsSorted), (*C.uint8_t)(unsafe.Pointer(&loadInfoBlob[0])), C.int64_t(len(loadInfoBlob)), fields, C.int64_t(len(req.LoadFields)), req.LoadManifest.Native())
+		} else if growingManifest {
+			status = C.NewGrowingSegmentWithManifest(req.Collection.rawPointer(), C.int64_t(req.SegmentID), &ptr, (*C.uint8_t)(unsafe.Pointer(&loadInfoBlob[0])), C.int64_t(len(loadInfoBlob)), manifest.Native(), C.bool(manifestSizesComplete))
+		} else {
+			// Legacy load fields control preloading; they are not an immutable
+			// QueryView field selection. Preserve lazy loading and schema evolution.
+			status = C.NewSegmentWithLoadInfo(req.Collection.rawPointer(), req.getCSegmentType(), C.int64_t(req.SegmentID), &ptr, C.bool(req.IsSorted), (*C.uint8_t)(unsafe.Pointer(&loadInfoBlob[0])), C.int64_t(len(loadInfoBlob)))
+		}
 	} else {
+		createTimer = segmentCgoCreate.Begin()
 		status = C.NewSegment(req.Collection.rawPointer(), req.getCSegmentType(), C.int64_t(req.SegmentID), &ptr, C.bool(req.IsSorted))
 	}
-	if err := ConsumeCStatusIntoError(&status); err != nil {
+	createErr := ConsumeCStatusIntoError(&status)
+	createTimer.End(createErr)
+	if err := createErr; err != nil {
 		return nil, err
 	}
 	seg := &cSegmentImpl{id: req.SegmentID, ptr: ptr}
 	if req.LoadInfo != nil {
 		if commitTs := req.LoadInfo.GetCommitTimestamp(); commitTs != 0 {
-			if err := seg.SetCommitTimestamp(commitTs); err != nil {
+			commitTimer := segmentCommit.Begin()
+			commitErr := seg.SetCommitTimestamp(commitTs)
+			commitTimer.End(commitErr)
+			if err := commitErr; err != nil {
 				C.DeleteSegment(ptr)
 				return nil, merr.Wrap(err, "failed to set commit timestamp on segment")
 			}
@@ -103,6 +157,17 @@ func CreateCSegment(req *CreateCSegmentRequest) (CSegment, error) {
 type cSegmentImpl struct {
 	id  int64
 	ptr C.CSegmentInterface
+}
+
+// PinSealedReadState retains the current immutable columns and indexes. The
+// caller must keep the source alive until the returned segment is released.
+func PinSealedReadState(source CSegment) (CSegment, error) {
+	var ptr C.CSegmentInterface
+	status := C.PinSealedSegmentReadState(C.CSegmentInterface(source.RawPointer()), &ptr)
+	if err := ConsumeCStatusIntoError(&status); err != nil {
+		return nil, err
+	}
+	return &cSegmentImpl{id: source.ID(), ptr: ptr}, nil
 }
 
 // ID returns the ID of the segment.
@@ -125,6 +190,38 @@ func (s *cSegmentImpl) RowNum() int64 {
 func (s *cSegmentImpl) MemSize() int64 {
 	cMemSize := C.GetMemoryUsageInBytes(s.ptr)
 	return int64(cMemSize)
+}
+
+// GrowingFieldLogicalSizes reads a single snapshot for all requested fields.
+func GrowingFieldLogicalSizes(segment CSegment, readCollection *CCollection, fields []int64) (payloadBytes, validityBits map[int64]uint64, err error) {
+	s, ok := segment.(*cSegmentImpl)
+	if !ok || s == nil || len(fields) == 0 {
+		return nil, nil, nil
+	}
+	var collection C.CCollection
+	if readCollection != nil {
+		collection = readCollection.rawPointer()
+	}
+	sizes := make([]C.CFieldLogicalSize, len(fields))
+	var read C.int64_t
+	status := C.GetGrowingFieldLogicalSizes(
+		s.ptr, collection, (*C.int64_t)(unsafe.Pointer(&fields[0])), C.int64_t(len(fields)), &sizes[0], &read,
+	)
+	if err := ConsumeCStatusIntoError(&status); err != nil {
+		return nil, nil, err
+	}
+	payloadBytes = make(map[int64]uint64, int(read))
+	for i, size := range sizes[:read] {
+		fieldID := fields[i]
+		payloadBytes[fieldID] = uint64(size.payload_bytes)
+		if size.validity_bits != 0 {
+			if validityBits == nil {
+				validityBits = make(map[int64]uint64)
+			}
+			validityBits[fieldID] = uint64(size.validity_bits)
+		}
+	}
+	return payloadBytes, validityBits, nil
 }
 
 // HasRawData checks if the segment has raw data.
@@ -351,18 +448,20 @@ func (s *cSegmentImpl) Reopen(ctx context.Context, req *ReopenRequest) error {
 	if req.LoadInfo == nil {
 		return merr.WrapErrParameterInvalidMsg("reopen load info is nil")
 	}
-	if req.Schema == nil {
-		return merr.WrapErrParameterInvalidMsg("reopen schema is nil")
+	if req.Schema == nil && req.Collection == nil {
+		return merr.WrapErrServiceInternalMsg("reopen schema owner is nil")
 	}
 
 	traceCtx := ParseCTraceContext(ctx)
 	defer runtime.KeepAlive(traceCtx)
 	defer runtime.KeepAlive(req)
 
-	segLoadInfo, err := ConvertToSegcoreSegmentLoadInfo(req.LoadInfo)
+	manifest := packed.LoadManifestFromContext(ctx, req.LoadInfo.GetManifestPath())
+	segLoadInfo, err := convertToSegcoreSegmentLoadInfo(req.LoadInfo, manifest, packed.ManifestReadReopen)
 	if err != nil {
 		return merr.Wrap(err, "failed to convert reopen load info")
 	}
+	segLoadInfo.FieldHints = req.FieldHints
 	loadInfoBlob, err := proto.Marshal(segLoadInfo)
 	if err != nil {
 		return err
@@ -371,29 +470,36 @@ func (s *cSegmentImpl) Reopen(ctx context.Context, req *ReopenRequest) error {
 		return merr.WrapErrServiceInternalMsg("reopen load info blob is empty")
 	}
 
-	schemaBlob, err := proto.Marshal(req.Schema)
-	if err != nil {
-		return err
+	var loadFields *C.int64_t
+	if len(req.LoadFields) != 0 {
+		loadFields = (*C.int64_t)(unsafe.Pointer(&req.LoadFields[0]))
 	}
-	if len(schemaBlob) == 0 {
-		return merr.WrapErrServiceInternalMsg("reopen schema blob is empty")
-	}
-	defer runtime.KeepAlive(schemaBlob)
-
-	future := cgo.Async(ctx,
-		func() cgo.CFuturePtr {
-			return (cgo.CFuturePtr)(C.AsyncReopenSegment(
-				traceCtx.ctx,
-				s.ptr,
-				(*C.uint8_t)(unsafe.Pointer(&loadInfoBlob[0])),
-				C.int64_t(len(loadInfoBlob)),
-				unsafe.Pointer(&schemaBlob[0]),
-				C.int64_t(len(schemaBlob)),
-				C.uint64_t(req.SchemaVersion),
+	var future cgo.Future
+	if req.Collection != nil {
+		future = cgo.Async(ctx, func() cgo.CFuturePtr {
+			return (cgo.CFuturePtr)(C.AsyncReopenSealedSegmentWithManifest(
+				traceCtx.ctx, s.ptr, req.Collection.rawPointer(),
+				(*C.uint8_t)(unsafe.Pointer(&loadInfoBlob[0])), C.int64_t(len(loadInfoBlob)),
+				loadFields, C.int64_t(len(req.LoadFields)), manifest.Native(),
 			))
-		},
-		cgo.WithName("segment-reopen"),
-	)
+		}, cgo.WithName("segment-reopen"))
+	} else {
+		schemaBlob, marshalErr := schemautil.MarshalCollectionSchemaForNative(req.Schema)
+		if marshalErr != nil {
+			return marshalErr
+		}
+		if len(schemaBlob) == 0 {
+			return merr.WrapErrServiceInternalMsg("reopen schema blob is empty")
+		}
+		defer runtime.KeepAlive(schemaBlob)
+		future = cgo.Async(ctx, func() cgo.CFuturePtr {
+			return (cgo.CFuturePtr)(C.AsyncReopenSegment(
+				traceCtx.ctx, s.ptr,
+				(*C.uint8_t)(unsafe.Pointer(&loadInfoBlob[0])), C.int64_t(len(loadInfoBlob)),
+				unsafe.Pointer(&schemaBlob[0]), C.int64_t(len(schemaBlob)), C.uint64_t(req.SchemaVersion),
+			))
+		}, cgo.WithName("segment-reopen"))
+	}
 	defer future.Release()
 	_, err = future.BlockAndLeakyGet()
 	return err
@@ -416,6 +522,10 @@ func (s *cSegmentImpl) SetCommitTimestamp(ts uint64) error {
 // This function is needed because segcorepb.SegmentLoadInfo is a simplified version that doesn't
 // depend on data_coord.proto and excludes fields like start_position, delta_position, and level.
 func ConvertToSegcoreSegmentLoadInfo(src *querypb.SegmentLoadInfo) (*segcorepb.SegmentLoadInfo, error) {
+	return convertToSegcoreSegmentLoadInfo(src, nil, packed.ManifestReadOther)
+}
+
+func convertToSegcoreSegmentLoadInfo(src *querypb.SegmentLoadInfo, manifest *packed.LoadManifest, origin packed.ManifestReadOrigin) (*segcorepb.SegmentLoadInfo, error) {
 	if src == nil {
 		return nil, nil
 	}
@@ -423,7 +533,7 @@ func ConvertToSegcoreSegmentLoadInfo(src *querypb.SegmentLoadInfo) (*segcorepb.S
 	// Resolve text/json stats with basePaths.
 	// V2: stats come from src proto fields, basePaths computed from metadata + rootPath.
 	// V3: stats resolved from manifest (src proto fields are empty), basePaths from manifest paths.
-	textStats, jsonStats, textBasePaths, jsonBasePaths, err := resolveStatsWithBasePaths(src)
+	textStats, jsonStats, textBasePaths, jsonBasePaths, err := resolveStatsWithBasePaths(src, manifest, origin)
 	if err != nil {
 		return nil, err
 	}
@@ -461,7 +571,7 @@ func ConvertToSegcoreSegmentLoadInfo(src *querypb.SegmentLoadInfo) (*segcorepb.S
 // V3: stats resolved from manifest via StatsResolver, basePaths extracted from manifest paths.
 // A V3 manifest error does not fall back to V2 path construction because the
 // legacy prefixes are incompatible with manifest-backed stat files.
-func resolveStatsWithBasePaths(src *querypb.SegmentLoadInfo) (
+func resolveStatsWithBasePaths(src *querypb.SegmentLoadInfo, manifest *packed.LoadManifest, origin packed.ManifestReadOrigin) (
 	map[int64]*datapb.TextIndexStats,
 	map[int64]*datapb.JsonKeyStats,
 	map[int64]string, // textBasePaths
@@ -473,7 +583,9 @@ func resolveStatsWithBasePaths(src *querypb.SegmentLoadInfo) (
 
 	// For V3 (manifest-based): resolve stats from manifest if proto fields are empty.
 	if src.GetStorageVersion() == storage.StorageV3 {
-		result := packed.NewStatsResolverFromLoadInfo(src).TextAndJSONIndexStatsWithBasePaths()
+		result := packed.NewStatsResolverFromLoadInfo(src).
+			WithManifest(manifest).
+			WithManifestReadOrigin(origin).TextAndJSONIndexStatsWithBasePaths()
 		if result.Err() != nil {
 			mlog.Warn(context.TODO(), "failed to resolve stats from manifest for segcore load info",
 				mlog.Int64("segmentID", src.GetSegmentID()),
@@ -681,3 +793,17 @@ func convertJSONKeyStats(src map[int64]*datapb.JsonKeyStats, basePaths map[int64
 	}
 	return result
 }
+
+// AdoptSealedReadState moves the base's resource references to a live read scope.
+// The caller verifies that read shares this base's row domain and delete record.
+func AdoptSealedReadState(base, read CSegment) error {
+	status := C.AdoptSealedSegmentReadState(C.CSegmentInterface(base.RawPointer()), C.CSegmentInterface(read.RawPointer()))
+	return ConsumeCStatusIntoError(&status)
+}
+
+var (
+	segmentConvert   = stage.New("queryNode", "segment_create", "convert_load_info")
+	segmentMarshal   = stage.New("queryNode", "segment_create", "marshal")
+	segmentCgoCreate = stage.New("queryNode", "segment_create", "cgo_create")
+	segmentCommit    = stage.New("queryNode", "segment_create", "commit_timestamp")
+)

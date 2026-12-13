@@ -17,21 +17,31 @@
 package dataview
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"sort"
+	"strconv"
 	"sync"
+	"sync/atomic"
 
+	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/views/coord/balancer/api"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
 
 type Catalog interface {
 	SaveDataView(ctx context.Context, dataView *viewpb.DataViewOfCollection) error
+	// ListAllDataViews returns snapshots owned by the caller.
 	ListAllDataViews(ctx context.Context) ([]*viewpb.DataViewOfCollection, error)
 	DropDataView(ctx context.Context, collectionID int64, dataVersion *viewpb.DataVersion) error
 	DropDataViews(ctx context.Context, collectionID int64) error
@@ -42,11 +52,68 @@ type CollectionRecoveryValidator func(ctx context.Context, collectionID int64) (
 // Projector computes the loadable Segment projection of a Collection from its
 // SegmentMeta. It is injected by the Coordinator (datacoord) and must be
 // callable while the Collection's DataView lock is held: it reads SegmentMeta
-// only (no DataView calls, no catalog writes), is non-blocking, and must not
+// and the borrowed previous snapshot (nil at bootstrap), without mutating it.
+// It performs no DataView calls or catalog writes, is non-blocking, and must not
 // re-enter the Manager.
-type Projector func(ctx context.Context, collectionID int64) ([]LoadableSegment, error)
+type Projector func(ctx context.Context, collectionID int64, previous *viewpb.DataViewOfCollection) ([]LoadableSegment, error)
+
+// FrontierProjector supplies conservative migration inputs for snapshots which
+// predate persisted W/A. Native snapshots never use this legacy projection.
+type FrontierProjector func(ctx context.Context, collectionID int64) (map[string]uint64, error)
+
+// PendingTransformProjector constrains publication by asynchronous data not in
+// the candidate snapshot, such as a pending Import. It must not reenter Manager.
+type PendingTransformProjector func(ctx context.Context, view *viewpb.DataViewOfCollection) (map[string]uint64, error)
+
+// Option configures a Manager, or how RecoverManager recovers one.
+type Option func(*managerOptions)
+
+type managerOptions struct {
+	frontierProjector         FrontierProjector
+	pendingTransformProjector PendingTransformProjector
+	listedViews               []*viewpb.DataViewOfCollection
+	hasListedViews            bool
+	recoveryConcurrency       int
+}
+
+func collectOptions(options []Option) managerOptions {
+	var opts managerOptions
+	for _, option := range options {
+		option(&opts)
+	}
+	return opts
+}
+
+func WithFrontierProjector(project FrontierProjector) Option {
+	return func(o *managerOptions) { o.frontierProjector = project }
+}
+
+func WithPendingTransformProjector(project PendingTransformProjector) Option {
+	return func(o *managerOptions) { o.pendingTransformProjector = project }
+}
+
+// WithListedDataViews hands RecoverManager the result of a ListAllDataViews
+// call the caller already made, so the catalog walk can overlap the caller's
+// earlier recovery phases. The caller must guarantee that no DataView key was
+// written or deleted since that listing, and that a failed recovery attempt
+// is not handed the same listing again: the attempt may have changed keys,
+// and RecoverManager takes ownership of views.
+func WithListedDataViews(views []*viewpb.DataViewOfCollection) Option {
+	return func(o *managerOptions) {
+		o.listedViews = views
+		o.hasListedViews = true
+	}
+}
+
+// WithRecoveryConcurrency bounds the goroutines of RecoverManager's
+// per-Collection passes. They never exceed one per CPU, the default: in the
+// common restart that persists nothing they are CPU-bound in-memory work.
+func WithRecoveryConcurrency(workers int) Option {
+	return func(o *managerOptions) { o.recoveryConcurrency = workers }
+}
 
 type Manager interface {
+	api.DataViewPublisher
 	OnCreateCollection(ctx context.Context, event CreateCollectionDataViewEvent) (*viewpb.DataVersion, error)
 	OnBootstrapCollection(ctx context.Context, event BootstrapCollectionDataViewEvent) (*viewpb.DataVersion, error)
 	// PrepareFlush builds the post-flush snapshot under the Collection lock
@@ -75,10 +142,18 @@ type Manager interface {
 	// need a deterministic reconciliation. Same semantics as the async
 	// worker's step.
 	RecomputeNow(ctx context.Context, collectionID int64, project Projector) (*viewpb.DataVersion, error)
+	// RecomputeNowWithRef acquires a reference to the resulting version before
+	// releasing the Collection lock. The caller owns the reference.
+	RecomputeNowWithRef(ctx context.Context, collectionID int64, project Projector) (DataViewRef, error)
+	AdvanceSchema(ctx context.Context, collectionID int64, schemaVersion int32, project Projector) (*viewpb.DataVersion, error)
 	OnDropCollection(ctx context.Context, collectionID int64) (*viewpb.DataVersion, error)
 
 	Latest(ctx context.Context, collectionID int64) (DataViewRef, error)
 	Get(ctx context.Context, collectionID int64, dataVersion *viewpb.DataVersion) (DataViewRef, error)
+	// ReferencedSegments snapshots the IDs in retained DataViews for one GC sweep.
+	ReferencedSegments() map[int64]struct{}
+	// DataViewRetention returns per-shard F from each collection's oldest retained view.
+	DataViewRetention(pchannel string) map[string]uint64
 	GarbageCollect(ctx context.Context, collectionID int64, retainLatest int) error
 }
 
@@ -88,19 +163,27 @@ type Manager interface {
 type DataViewRef = qviews.DataViewRef
 
 type LoadableSegment struct {
-	SegmentID       int64
-	VChannel        string
-	PartitionID     int64
-	ManifestVersion int64
+	PartitionStatsVersion       int64
+	SchemaVersion               int32
+	SegmentID                   int64
+	VChannel                    string
+	PartitionID                 int64
+	ManifestVersion             int64
+	TransformStartAfterTimetick uint64
 	// RowNum is the segment's published row count, projected from SegmentMeta
 	// by the Coordinator. It is maintained in memory only (never persisted,
 	// never re-read from SegmentMeta) and exposed via DataViewRef.Stats.
 	RowNum int64
+	// Size is the insert_binlog_size statistic in bytes. A nonempty
+	// segment with no positive size uses the row-based estimate instead.
+	Size int64
 }
 
 type CreateCollectionDataViewEvent struct {
-	CollectionID int64
-	VChannels    []string
+	SchemaVersion   int32
+	CollectionID    int64
+	VChannels       []string
+	TransformStarts map[string]uint64
 }
 
 // BootstrapCollectionDataViewEvent seeds the initial DataView snapshot for a
@@ -116,6 +199,8 @@ type BootstrapCollectionDataViewEvent struct {
 type FlushDataViewEvent struct {
 	CollectionID int64
 	Segments     []LoadableSegment
+	// Per-vchannel WAL proofs, effective only with this Flush's atomic commit.
+	GrowingTransformStarts map[string]uint64
 }
 
 type dataViewAdvance int
@@ -150,21 +235,34 @@ type versionRefCounter struct {
 
 type collectionState struct {
 	mu       sync.Mutex
+	changed  *syncutil.VersionedNotifier
 	id       int64
 	latest   *versionEntry
 	versions map[qviews.DataVersion]*versionEntry
+	// Retain only the latest native projection, not one for every historical version.
+	publishedEntry *versionEntry
+	native         *api.CollectionDataView
 }
 
 // newCollectionState constructs a Collection state with an empty version
 // registry keyed by DataVersion struct.
 func newCollectionState(collectionID int64) *collectionState {
-	return &collectionState{id: collectionID, versions: make(map[qviews.DataVersion]*versionEntry)}
+	return &collectionState{id: collectionID, changed: syncutil.NewVersionedNotifier(), versions: make(map[qviews.DataVersion]*versionEntry)}
 }
 
 type dataViewManager struct {
-	mu      sync.RWMutex
-	catalog Catalog
-	states  map[int64]*collectionState
+	// Fixed at construction so one manager never mixes sizing modes.
+	useInsertBytes bool
+	bytesPerUnit   int64
+	// Last valid cost sampled while building a new DataView. No refresh mutates snapshots.
+	segmentBaseCost atomic.Int64
+	publicationMu   sync.Mutex
+	published       map[int64]*api.CollectionDataView
+	listeners       map[uint64]api.DataViewListener
+	nextListener    uint64
+	mu              sync.RWMutex
+	catalog         Catalog
+	states          map[int64]*collectionState
 	// dropped records Collections whose DataViews were removed by
 	// OnDropCollection. Late mutations (in-flight flush, queued recompute)
 	// consult it and no-op instead of resurrecting the state or persisting
@@ -174,7 +272,9 @@ type dataViewManager struct {
 	// projector is the SegmentMeta projection injected at construction; the
 	// async Recompute worker runs against it. nil means the manager is not
 	// wired for async reconciliation (Recompute returns an error).
-	projector Projector
+	projector                 Projector
+	frontierProjector         FrontierProjector
+	pendingTransformProjector PendingTransformProjector
 	// workerCtx bounds the async Recompute worker's lifetime. NewManager uses
 	// a process-lifetime context; RecoverManager derives it from the caller's
 	// ctx so the worker stops when the coordinator does.
@@ -194,19 +294,35 @@ type dataViewRef struct {
 // immediately (bounded by the process lifetime). Pass nil as project when the
 // manager only serves synchronous operations (PrepareFlush, RecomputeNow,
 // bootstrap); Recompute requests then return an error.
-func NewManager(catalog Catalog, project Projector) Manager {
-	m := newManager(context.Background(), catalog, project)
+func NewManager(catalog Catalog, project Projector, options ...Option) Manager {
+	m := newManager(context.Background(), catalog, project, options...)
 	m.startWorker()
 	return m
 }
 
-func newManager(ctx context.Context, catalog Catalog, project Projector) *dataViewManager {
+func newManager(ctx context.Context, catalog Catalog, project Projector, options ...Option) *dataViewManager {
+	return newSizedManager(ctx, catalog, project, 0, collectOptions(options))
+}
+
+// newSizedManager sizes the Collection state map for collections entries.
+func newSizedManager(ctx context.Context, catalog Catalog, project Projector, collections int, opts managerOptions) *dataViewManager {
+	cfg := &paramtable.Get().QueryViewCfg
+	unit := cfg.LogicalSizeBytesPerUnit.GetAsSize()
+	if unit <= 0 {
+		unit = 64 * 1024
+	}
 	m := &dataViewManager{
-		catalog:   catalog,
-		states:    make(map[int64]*collectionState),
-		dropped:   make(map[int64]struct{}),
-		projector: project,
-		workerCtx: ctx,
+		useInsertBytes: cfg.LogicalSizeSource.GetValue() == "insertBytes",
+		bytesPerUnit:   unit,
+		catalog:        catalog,
+		published:      make(map[int64]*api.CollectionDataView, collections),
+		states:         make(map[int64]*collectionState, collections),
+		dropped:        make(map[int64]struct{}),
+		projector:      project,
+		workerCtx:      ctx,
+
+		frontierProjector:         opts.frontierProjector,
+		pendingTransformProjector: opts.pendingTransformProjector,
 	}
 	m.queue = newDataViewRecomputeQueue(m)
 	return m
@@ -241,6 +357,11 @@ func (m *dataViewManager) Recompute(ctx context.Context, collectionID int64) err
 			"DataView Recompute requested without an injected projection for collection %d",
 			collectionID)
 	}
+	// Schema waiters read SegmentMeta directly. Notify independently of the
+	// best-effort snapshot queue so saturation cannot lose DDL progress.
+	if state := m.getState(collectionID); state != nil {
+		state.changed.NotifyAll()
+	}
 	return queue.Enqueue(collectionID)
 }
 
@@ -259,8 +380,11 @@ func (m *dataViewManager) Recompute(ctx context.Context, collectionID int64) err
 //     through the declared vchannel skeleton (collectionVChannels), so empty
 //     channels and channels without loadable segments are present instead of
 //     waiting for the first loadable Segment;
-//   - the async Recompute worker is started, bounded by ctx (canceling ctx
-//     stops the worker).
+//
+// The per-Collection passes run on a bounded worker pool (see
+// WithRecoveryConcurrency), and each pass completes before the next starts. A
+// task touches only its own Collection's state and catalog keys, plus the
+// read-only validator and projections.
 func RecoverManager(
 	ctx context.Context,
 	catalog Catalog,
@@ -268,16 +392,25 @@ func RecoverManager(
 	project Projector,
 	liveCollectionIDs []int64,
 	collectionVChannels map[int64][]string,
+	options ...Option,
 ) (Manager, error) {
 	if validator == nil {
 		return nil, merr.WrapErrServiceInternalMsg("DataView recovery requires a Collection recovery validator")
 	}
-	views, err := catalog.ListAllDataViews(ctx)
-	if err != nil {
-		return nil, err
+	opts := collectOptions(options)
+	workers := hardware.GetCPUNum()
+	if opts.recoveryConcurrency > 0 {
+		workers = min(workers, opts.recoveryConcurrency)
+	}
+	views := opts.listedViews
+	if !opts.hasListedViews {
+		var err error
+		if views, err = catalog.ListAllDataViews(ctx); err != nil {
+			return nil, err
+		}
 	}
 
-	viewsByCollection := make(map[int64][]*viewpb.DataViewOfCollection)
+	collections := make(map[int64]*recoveredCollection, len(views))
 	for _, view := range views {
 		if view == nil || view.GetDataVersion() == nil {
 			mlog.Warn(ctx, "skip persisted DataView without DataVersion during recovery")
@@ -296,106 +429,207 @@ func RecoverManager(
 				mlog.Err(err))
 			continue
 		}
-		viewsByCollection[view.GetCollectionId()] = append(viewsByCollection[view.GetCollectionId()], view)
-	}
-
-	collectionIDs := make([]int64, 0, len(viewsByCollection))
-	for collectionID := range viewsByCollection {
-		collectionIDs = append(collectionIDs, collectionID)
-	}
-	sort.Slice(collectionIDs, func(i, j int) bool { return collectionIDs[i] < collectionIDs[j] })
-
-	recoverCollection := make(map[int64]bool, len(collectionIDs))
-	for _, collectionID := range collectionIDs {
-		recover, err := validator(ctx, collectionID)
-		if err != nil {
-			return nil, err
+		collection := collections[view.GetCollectionId()]
+		if collection == nil {
+			collection = &recoveredCollection{id: view.GetCollectionId()}
+			collections[collection.id] = collection
 		}
-		recoverCollection[collectionID] = recover
+		collection.views = append(collection.views, view)
+	}
+	discovered := make([]*recoveredCollection, 0, len(collections))
+	for _, collection := range collections {
+		discovered = append(discovered, collection)
+	}
+	slices.SortFunc(discovered, func(a, b *recoveredCollection) int { return cmp.Compare(a.id, b.id) })
+
+	validate := func(pending []*recoveredCollection) error {
+		return runRecoveryTasks(workers, len(pending), func(i int) error {
+			var err error
+			pending[i].recover, err = validator(ctx, pending[i].id)
+			return err
+		})
+	}
+	// Validate every discovered Collection before deleting any prefix, so a
+	// failed lookup cannot cause partial, speculative cleanup.
+	if err := validate(discovered); err != nil {
+		return nil, err
 	}
 
-	manager := newManager(ctx, catalog, project)
-	for _, collectionID := range collectionIDs {
-		if !recoverCollection[collectionID] {
-			continue
+	live := make([]*recoveredCollection, len(liveCollectionIDs))
+	var liveOnly []*recoveredCollection
+	for i, collectionID := range liveCollectionIDs {
+		if live[i] = collections[collectionID]; live[i] == nil {
+			live[i] = &recoveredCollection{id: collectionID}
+			liveOnly = append(liveOnly, live[i])
 		}
-		for _, view := range viewsByCollection[collectionID] {
-			state := manager.getOrCreateState(view.GetCollectionId())
-			state.mu.Lock()
-			persisted := canonicalDataViewClone(view)
-			key := protoVersionToStruct(view.GetDataVersion())
-			if existing := state.versions[key]; existing != nil {
-				if !proto.Equal(existing.view, persisted) {
-					state.mu.Unlock()
-					mlog.Warn(ctx, "skip persisted DataView with conflicting snapshots under one version during recovery",
-						mlog.Int64("collectionID", view.GetCollectionId()),
-						mlog.String("version", key.String()))
-					continue
-				}
-				state.mu.Unlock()
-				continue
+	}
+	// The passes find the state of every recoverable discovered Collection
+	// created up front; only a bootstrap still inserts into the manager map.
+	manager := newSizedManager(ctx, catalog, project, len(discovered)+len(liveOnly), opts)
+	for _, collection := range discovered {
+		if collection.recover {
+			collection.state = newCollectionState(collection.id)
+			manager.states[collection.id] = collection.state
+		}
+	}
+	// Load every recoverable Collection and delete the snapshots of the rest.
+	if err := runRecoveryTasks(workers, len(discovered), func(i int) error {
+		collection := discovered[i]
+		views := collection.views
+		collection.views = nil
+		if !collection.recover {
+			return catalog.DropDataViews(ctx, collection.id)
+		}
+		loadRecoveredCollection(ctx, collection.state, views)
+		if err := manager.restoreTransformFrontiers(ctx, collection.state); err != nil {
+			if !errors.Is(err, merr.ErrServiceNotReady) {
+				return err
 			}
-			entry := newVersionEntry(persisted)
-			state.versions[key] = entry
-			if state.latest == nil || compareDataVersion(entry.view.GetDataVersion(), state.latest.view.GetDataVersion()) > 0 {
-				state.latest = entry
-			}
-			state.mu.Unlock()
+			mlog.Warn(ctx, "failed to restore DataView Transform frontiers", mlog.FieldCollectionID(collection.id), mlog.Err(err))
 		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
-	for _, collectionID := range collectionIDs {
-		if recoverCollection[collectionID] {
-			continue
-		}
-		if err := catalog.DropDataViews(ctx, collectionID); err != nil {
-			return nil, err
-		}
+
+	// Validate the live Collections without a snapshot before reconciliation
+	// persists anything. Collection lifecycle DDLs cannot run before recovery
+	// completes, so a discovered Collection keeps its answer from above.
+	if err := validate(liveOnly); err != nil {
+		return nil, err
 	}
+
 	// Recovery reconciliation: SegmentMeta is the source of truth. Rebuild
 	// every recoverable live Collection's snapshot from the projection so a
 	// Collection that predates DataView management gets its first snapshot and
 	// a stale one converges. recomputeNow is a no-op when the rebuilt snapshot
 	// matches the persisted one, which also makes re-running this pass inside
-	// the initMeta retry safe.
-	for _, collectionID := range liveCollectionIDs {
-		recover, err := validator(ctx, collectionID)
-		if err != nil {
-			return nil, err
+	// the initMeta retry safe. A per-Collection failure is logged and skipped.
+	reconcile := func(collection *recoveredCollection) {
+		if !collection.recover {
+			return
 		}
-		if !recover {
-			continue
-		}
-		if _, hasSnapshot := viewsByCollection[collectionID]; !hasSnapshot {
+		if collection.state == nil {
 			// First snapshot for a Collection that predates DataView
 			// management: seed it through the declared vchannel skeleton so
 			// empty channels and channels without loadable segments are
 			// present (recomputeNow could only discover shards from
 			// projected segments).
-			segments, err := project(ctx, collectionID)
+			segments, err := project(ctx, collection.id, nil)
 			if err != nil {
 				mlog.Warn(ctx, "failed to project segments for DataView bootstrap",
-					mlog.Int64("collectionID", collectionID), mlog.Err(err))
-				continue
+					mlog.Int64("collectionID", collection.id), mlog.Err(err))
+				return
 			}
 			if _, err := manager.OnBootstrapCollection(ctx, BootstrapCollectionDataViewEvent{
-				CollectionID: collectionID,
-				VChannels:    collectionVChannels[collectionID],
+				CollectionID: collection.id,
+				VChannels:    collectionVChannels[collection.id],
 				Segments:     segments,
 			}); err != nil {
 				mlog.Warn(ctx, "failed to bootstrap DataView for collection during recovery",
-					mlog.Int64("collectionID", collectionID), mlog.Err(err))
+					mlog.Int64("collectionID", collection.id), mlog.Err(err))
+				return
 			}
-			continue
+			// A later pass rebuilds it like any recovered snapshot.
+			collection.state = manager.getState(collection.id)
+			return
 		}
-		if _, err := manager.recomputeNow(ctx, collectionID, project); err != nil {
+		if _, err := manager.recomputeNow(ctx, collection.id, project); err != nil {
 			mlog.Warn(ctx, "failed to rebuild DataView for collection during recovery",
-				mlog.Int64("collectionID", collectionID), mlog.Err(err))
+				mlog.Int64("collectionID", collection.id), mlog.Err(err))
 		}
+	}
+	// Reconciliation logs and skips failures.
+	_ = runRecoveryTasks(workers, len(live), func(i int) error {
+		reconcile(live[i])
+		return nil
+	})
+	// Publish what reconciliation did not. Nothing drops a state before
+	// RecoverManager returns, so a prepared latest entry is already published.
+	for _, state := range manager.states {
+		state.mu.Lock()
+		if state.publishedEntry != state.latest {
+			manager.publishDataViewLocked(state)
+		}
+		state.mu.Unlock()
 	}
 	// Failed recovery attempts must not leave a worker retaining their
 	// snapshots and SegmentMeta projection until the server context ends.
 	manager.startWorker()
 	return manager, nil
+}
+
+// recoveredCollection is a Collection that recovery found in the persisted
+// snapshots or in liveCollectionIDs. Only a recoverable discovered Collection
+// has a state before reconciliation.
+type recoveredCollection struct {
+	id      int64
+	views   []*viewpb.DataViewOfCollection
+	recover bool
+	state   *collectionState
+}
+
+// loadRecoveredCollection installs the persisted snapshots of a recoverable
+// Collection, keeping the first of identical snapshots under one version. The
+// snapshots are owned by the recovery, so they are canonicalized in place.
+func loadRecoveredCollection(ctx context.Context, state *collectionState, views []*viewpb.DataViewOfCollection) {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	for _, view := range views {
+		if !isCanonicalDataView(view) {
+			canonicalizeDataView(view)
+		}
+		key := protoVersionToStruct(view.GetDataVersion())
+		if existing := state.versions[key]; existing != nil {
+			if !proto.Equal(existing.view, view) {
+				mlog.Warn(ctx, "skip persisted DataView with conflicting snapshots under one version during recovery",
+					mlog.Int64("collectionID", state.id),
+					mlog.String("version", key.String()))
+			}
+			continue
+		}
+		entry := newVersionEntry(view)
+		state.versions[key] = entry
+		if state.latest == nil || compareDataVersion(entry.view.GetDataVersion(), state.latest.view.GetDataVersion()) > 0 {
+			state.latest = entry
+		}
+	}
+}
+
+// runRecoveryTasks assigns task indices in ascending order to up to workers
+// goroutines. A worker that has passed the failure check may still start a task
+// after another worker reports a failure. The function waits for all workers
+// and returns the error at the lowest failing index, after all lower indices
+// have completed.
+func runRecoveryTasks(workers, n int, task func(i int) error) error {
+	var (
+		next     atomic.Int64
+		failed   atomic.Bool
+		mu       sync.Mutex
+		failedAt = n
+		firstErr error
+		wg       sync.WaitGroup
+	)
+	for range min(max(workers, 1), n) {
+		wg.Go(func() {
+			for !failed.Load() {
+				i := int(next.Add(1) - 1)
+				if i >= n {
+					return
+				}
+				if err := task(i); err != nil {
+					mu.Lock()
+					if i < failedAt {
+						failedAt, firstErr = i, err
+					}
+					mu.Unlock()
+					failed.Store(true)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	return firstErr
 }
 
 func (m *dataViewManager) OnCreateCollection(ctx context.Context, event CreateCollectionDataViewEvent) (*viewpb.DataVersion, error) {
@@ -409,7 +643,13 @@ func (m *dataViewManager) OnCreateCollection(ctx context.Context, event CreateCo
 	}
 
 	view := buildEmptyDataView(event.CollectionID, event.VChannels)
+	view.SchemaVersion = event.SchemaVersion
+	for _, shard := range view.Shards {
+		shard.GrowingTransformStartAfterTimetick = event.TransformStarts[shard.Vchannel]
+		shard.CompactedTransformStartAfterTimetick = event.TransformStarts[shard.Vchannel]
+	}
 	view.DataVersion = &viewpb.DataVersion{StreamingVersion: 1}
+	view.MinimumHandoffDataVersion = cloneDataVersion(view.DataVersion)
 	if err := m.persistLocked(ctx, state, view); err != nil {
 		return nil, err
 	}
@@ -428,10 +668,18 @@ func (m *dataViewManager) OnBootstrapCollection(ctx context.Context, event Boots
 
 	view := buildEmptyDataView(event.CollectionID, event.VChannels)
 	view.DataVersion = &viewpb.DataVersion{StreamingVersion: 1}
-	if err := addSegments(view, event.Segments); err != nil {
+	view.MinimumHandoffDataVersion = cloneDataVersion(view.DataVersion)
+	if err := addSegments(view, event.Segments, 0); err != nil {
 		return nil, err
 	}
-	if err := m.persistLockedWithStats(ctx, state, view, buildSegmentRowStats(event.Segments)); err != nil {
+	bounds, err := m.captureFrontiers(ctx, event.CollectionID)
+	if err != nil {
+		return nil, err
+	}
+	if err := advanceTransformFrontiers(view, bounds); err != nil {
+		return nil, err
+	}
+	if err := m.persistLockedWithStats(ctx, state, view, buildSegmentStats(event.Segments)); err != nil {
 		return nil, err
 	}
 	return cloneDataVersion(view.GetDataVersion()), nil
@@ -448,27 +696,45 @@ func (m *dataViewManager) RecomputeNow(ctx context.Context, collectionID int64, 
 	return m.recomputeNow(ctx, collectionID, project)
 }
 
+func (m *dataViewManager) RecomputeNowWithRef(ctx context.Context, collectionID int64, project Projector) (DataViewRef, error) {
+	_, ref, err := m.recompute(ctx, collectionID, project, true)
+	return ref, err
+}
+
 func (m *dataViewManager) recomputeNow(ctx context.Context, collectionID int64, project Projector) (*viewpb.DataVersion, error) {
+	version, _, err := m.recompute(ctx, collectionID, project, false)
+	return version, err
+}
+
+func (m *dataViewManager) recompute(ctx context.Context, collectionID int64, project Projector, retain bool) (*viewpb.DataVersion, DataViewRef, error) {
 	if project == nil {
-		return nil, merr.WrapErrServiceInternalMsg("DataView Recompute requires a projection function")
+		return nil, nil, merr.WrapErrServiceInternalMsg("DataView Recompute requires a projection function")
 	}
 	state, unlock := m.lockStateForMutation(collectionID)
 	if state == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	defer unlock()
 
+	defer state.changed.NotifyAll()
 	base := latestView(state)
-	segments, err := project(ctx, collectionID)
+	if base == nil && m.frontierProjector != nil {
+		// Only Create/Bootstrap may install the complete initial shard skeleton.
+		return nil, nil, nil
+	}
+	segments, err := project(ctx, collectionID, base)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	next := canonicalDataViewClone(base)
 	if next == nil {
 		next = &viewpb.DataViewOfCollection{CollectionId: collectionID}
 	}
 	if err := rebuildSegments(next, segments); err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	if err := m.advanceTransformFrontiers(ctx, next, nil); err != nil {
+		return nil, nil, err
 	}
 	canonicalizeDataView(next)
 	if dataViewMembershipEqual(base, next) {
@@ -479,15 +745,26 @@ func (m *dataViewManager) recomputeNow(ctx context.Context, collectionID int64, 
 		// never overwrites a published value (a normally-published entry is
 		// never empty).
 		if entry := state.latest; entry != nil && len(entry.stats) == 0 {
-			entry.stats = buildSegmentRowStats(segments)
+			if stats := buildSegmentStats(segments); len(stats) > 0 {
+				updated := *entry
+				m.prepareLogicalSizes(stats)
+				updated.stats = stats
+				state.versions[protoVersionToStruct(entry.view.GetDataVersion())] = &updated
+				state.latest = &updated
+			}
 		}
-		return dataVersionFromView(base), nil
+		m.publishDataViewLocked(state)
+	} else {
+		next.DataVersion = nextDataVersion(base, dataViewAdvanceCompact)
+		next.MinimumHandoffDataVersion = cloneDataVersion(next.DataVersion)
+		if err := m.persistLockedWithStats(ctx, state, next, buildSegmentStats(segments)); err != nil {
+			return nil, nil, err
+		}
 	}
-	next.DataVersion = nextDataVersion(base, dataViewAdvanceCompact)
-	if err := m.persistLockedWithStats(ctx, state, next, buildSegmentRowStats(segments)); err != nil {
-		return nil, err
+	if retain {
+		return nil, acquireRefLocked(state, state.latest), nil
 	}
-	return cloneDataVersion(next.GetDataVersion()), nil
+	return dataVersionFromView(latestView(state)), nil, nil
 }
 
 func (m *dataViewManager) OnDropCollection(ctx context.Context, collectionID int64) (*viewpb.DataVersion, error) {
@@ -505,9 +782,11 @@ func (m *dataViewManager) OnDropCollection(ctx context.Context, collectionID int
 	// order and deadlock the whole coordinator against an in-flight flush or
 	// recompute on the same Collection.
 	m.mu.Unlock()
+	m.publishDataViewDrop(collectionID)
 	if state != nil {
 		state.mu.Lock()
 		defer state.mu.Unlock()
+		state.changed.NotifyAll()
 	}
 	// The catalog prefix delete must run under the per-collection state lock
 	// only: holding the manager-global mutex across the etcd round trip would
@@ -518,17 +797,17 @@ func (m *dataViewManager) OnDropCollection(ctx context.Context, collectionID int
 	return nil, nil
 }
 
-func (m *dataViewManager) Latest(_ context.Context, collectionID int64) (DataViewRef, error) {
+func (m *dataViewManager) Latest(ctx context.Context, collectionID int64) (DataViewRef, error) {
 	state := m.getState(collectionID)
 	if state == nil {
 		return nil, nil
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	return acquireRefLocked(state, state.latest), nil
+	return m.acquireReadyRefLocked(ctx, state, state.latest)
 }
 
-func (m *dataViewManager) Get(_ context.Context, collectionID int64, version *viewpb.DataVersion) (DataViewRef, error) {
+func (m *dataViewManager) Get(ctx context.Context, collectionID int64, version *viewpb.DataVersion) (DataViewRef, error) {
 	if version == nil {
 		return nil, nil
 	}
@@ -538,7 +817,54 @@ func (m *dataViewManager) Get(_ context.Context, collectionID int64, version *vi
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	return acquireRefLocked(state, state.versions[protoVersionToStruct(version)]), nil
+	return m.acquireReadyRefLocked(ctx, state, state.versions[protoVersionToStruct(version)])
+}
+
+// ReferencedSegments protects every retained version, including versions that
+// may still be acquired by Get. Version GC removes unreferenced old snapshots
+// before the segment GC sweep. Locks follow the usual per-state order.
+func (m *dataViewManager) ReferencedSegments() map[int64]struct{} {
+	m.mu.RLock()
+	states := make([]*collectionState, 0, len(m.states))
+	for _, state := range m.states {
+		states = append(states, state)
+	}
+	m.mu.RUnlock()
+	ids := make(map[int64]struct{})
+	for _, state := range states {
+		state.mu.Lock()
+		for _, entry := range state.versions {
+			if entry.isTombstone {
+				continue
+			}
+			for _, shard := range entry.view.GetShards() {
+				for _, partition := range shard.GetPartitions() {
+					for _, id := range partition.GetSegmentIds() {
+						ids[id] = struct{}{}
+					}
+				}
+			}
+		}
+		state.mu.Unlock()
+	}
+	return ids
+}
+
+// RetainsBefore also protects growing sources: they are absent from sealed
+// membership, but an older retained view can still query their persisted data.
+func (m *dataViewManager) RetainsBefore(collectionID int64, version *viewpb.DataVersion) bool {
+	state := m.getState(collectionID)
+	if state == nil {
+		return false
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	for _, entry := range state.versions {
+		if !entry.isTombstone && compareDataVersion(entry.view.GetDataVersion(), version) < 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *dataViewManager) GarbageCollect(ctx context.Context, collectionID int64, retainLatest int) error {
@@ -618,6 +944,73 @@ func (m *dataViewManager) GarbageCollect(ctx context.Context, collectionID int64
 	return nil
 }
 
+// collectionDataViewLocked builds the native collection projection from the
+// latest version and its matching row statistics. Caller holds state.mu.
+func (m *dataViewManager) collectionDataViewLocked(state *collectionState) *api.CollectionDataView {
+	m.mu.RLock()
+	current := m.states[state.id] == state
+	m.mu.RUnlock()
+	if !current {
+		return nil
+	}
+
+	entry := state.latest
+	if entry == nil || entry.isTombstone {
+		return nil
+	}
+	view := entry.view
+
+	coll := &api.CollectionDataView{
+		SchemaVersion:             view.GetSchemaVersion(),
+		CollectionID:              view.GetCollectionId(),
+		DataVersion:               qviews.FromProtoDataVersion(view.GetDataVersion()),
+		MinimumHandoffDataVersion: effectiveHandoffMinimumDataVersion(view),
+		Shards:                    make([]*api.ShardDataView, 0, len(view.GetShards())),
+	}
+	for _, shard := range view.GetShards() {
+		if shard == nil {
+			continue
+		}
+		nativeShard := &api.ShardDataView{
+			VChannel:                             shard.GetVchannel(),
+			RequiredStreamingVersion:             shard.GetRequiredStreamingVersion(),
+			GrowingTransformStartAfterTimetick:   shard.GetGrowingTransformStartAfterTimetick(),
+			CompactedTransformStartAfterTimetick: shard.GetCompactedTransformStartAfterTimetick(),
+			Partitions:                           make([]*api.PartitionDataView, 0, len(shard.GetPartitions())),
+		}
+		for _, partition := range shard.GetPartitions() {
+			if partition == nil {
+				continue
+			}
+			segments := make([]*api.SegmentDataView, 0, len(partition.GetSegmentIds()))
+			for index, segmentID := range partition.GetSegmentIds() {
+				segment := &api.SegmentDataView{
+					SegmentID:   segmentID,
+					PartitionID: partition.GetPartitionId(),
+				}
+				if index < len(partition.GetSegmentManifestVersions()) {
+					segment.ManifestVersion = partition.GetSegmentManifestVersions()[index]
+				}
+				if index < len(partition.GetSegmentTransformStartAfterTimeticks()) {
+					segment.TransformStartAfterTimetick = partition.GetSegmentTransformStartAfterTimeticks()[index]
+				}
+				if stats, ok := entry.stats[segmentID]; ok {
+					segment.RowNum = stats.RowNum
+					segment.LogicalSize = stats.LogicalSize
+				}
+				segments = append(segments, segment)
+			}
+			nativeShard.Partitions = append(nativeShard.Partitions, &api.PartitionDataView{
+				PartitionID:           partition.GetPartitionId(),
+				PartitionStatsVersion: partition.GetPartitionStatsVersion(),
+				Segments:              segments,
+			})
+		}
+		coll.Shards = append(coll.Shards, nativeShard)
+	}
+	return coll
+}
+
 // persistLocked persists a snapshot and loads it into memory. A nil stats
 // map is normalized to an empty one so every published entry carries a
 // non-nil (possibly empty) footprint — the invariant the recovery fill and
@@ -640,8 +1033,10 @@ func (m *dataViewManager) persistLockedWithStats(ctx context.Context, state *col
 			)
 		}
 		state.latest = existing
+		m.publishDataViewLocked(state)
 		return nil
 	}
+	m.prepareLogicalSizes(stats)
 	if err := m.catalog.SaveDataView(ctx, persisted); err != nil {
 		return err
 	}
@@ -672,6 +1067,7 @@ func (m *dataViewManager) persistMemoryLockedWithStats(state *collectionState, v
 			)
 		}
 		state.latest = existing
+		m.publishDataViewLocked(state)
 		return nil
 	}
 	entry := newVersionEntry(persisted)
@@ -684,6 +1080,7 @@ func (m *dataViewManager) persistMemoryLockedWithStats(state *collectionState, v
 	entry.stats = stats
 	state.versions[key] = entry
 	state.latest = entry
+	m.publishDataViewLocked(state)
 	return nil
 }
 
@@ -713,7 +1110,12 @@ func (m *dataViewManager) PrepareFlush(ctx context.Context, event FlushDataViewE
 	if next == nil {
 		next = &viewpb.DataViewOfCollection{CollectionId: event.CollectionID}
 	}
-	if err := addSegments(next, event.Segments); err != nil {
+	version := nextDataVersion(base, dataViewAdvanceStreaming)
+	if err := addSegments(next, event.Segments, version.StreamingVersion); err != nil {
+		unlock()
+		return nil, nil, nil, err
+	}
+	if err := m.advanceTransformFrontiers(ctx, next, event.GrowingTransformStarts); err != nil {
 		unlock()
 		return nil, nil, nil, err
 	}
@@ -730,7 +1132,8 @@ func (m *dataViewManager) PrepareFlush(ctx context.Context, event FlushDataViewE
 		abort := func() { once.Do(unlock) }
 		return view, commit, abort, nil
 	}
-	next.DataVersion = nextDataVersion(base, dataViewAdvanceStreaming)
+	next.DataVersion = version
+	next.MinimumHandoffDataVersion = inheritHandoffMinimumDataVersion(base, version)
 
 	// The flushed snapshot is incremental: next carries the base version's
 	// segments plus the flushed ones, so its stats index must merge the base
@@ -742,9 +1145,10 @@ func (m *dataViewManager) PrepareFlush(ctx context.Context, event FlushDataViewE
 			stats[segmentID] = rows
 		}
 	}
-	for segmentID, rows := range buildSegmentRowStats(event.Segments) {
+	for segmentID, rows := range buildSegmentStats(event.Segments) {
 		stats[segmentID] = rows
 	}
+	m.prepareLogicalSizes(stats)
 
 	var once sync.Once
 	commit := func() {
@@ -816,17 +1220,6 @@ func (m *dataViewManager) lockStateForMutation(collectionID int64) (*collectionS
 	}
 }
 
-func (m *dataViewManager) getOrCreateState(collectionID int64) *collectionState {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	state := m.states[collectionID]
-	if state == nil {
-		state = newCollectionState(collectionID)
-		m.states[collectionID] = state
-	}
-	return state
-}
-
 func acquireRefLocked(state *collectionState, entry *versionEntry) DataViewRef {
 	if entry == nil || entry.isTombstone {
 		return nil
@@ -888,6 +1281,17 @@ func latestView(state *collectionState) *viewpb.DataViewOfCollection {
 	return state.latest.view
 }
 
+func effectiveHandoffMinimumDataVersion(view *viewpb.DataViewOfCollection) qviews.DataVersion {
+	return qviews.EffectiveHandoffMinimum(qviews.FromProtoDataVersion(view.GetDataVersion()), qviews.FromProtoDataVersion(view.GetMinimumHandoffDataVersion()))
+}
+
+func inheritHandoffMinimumDataVersion(base *viewpb.DataViewOfCollection, next *viewpb.DataVersion) *viewpb.DataVersion {
+	if base == nil || qviews.FromProtoDataVersion(base.GetDataVersion()) == (qviews.DataVersion{}) {
+		return cloneDataVersion(next)
+	}
+	return effectiveHandoffMinimumDataVersion(base).IntoProto()
+}
+
 func nextDataVersion(base *viewpb.DataViewOfCollection, advance dataViewAdvance) *viewpb.DataVersion {
 	if base == nil || base.GetDataVersion() == nil || base.GetDataVersion().GetStreamingVersion() == 0 {
 		return &viewpb.DataVersion{StreamingVersion: 1}
@@ -902,7 +1306,7 @@ func nextDataVersion(base *viewpb.DataViewOfCollection, advance dataViewAdvance)
 	}
 }
 
-func addSegments(view *viewpb.DataViewOfCollection, segments []LoadableSegment) error {
+func addSegments(view *viewpb.DataViewOfCollection, segments []LoadableSegment, firstSealVersion int64) error {
 	slots := dataViewSegmentSlots(view)
 	for _, segment := range segments {
 		if segment.SegmentID == 0 || segment.VChannel == "" || segment.ManifestVersion < 0 {
@@ -914,9 +1318,19 @@ func addSegments(view *viewpb.DataViewOfCollection, segments []LoadableSegment) 
 			)
 		}
 		location := segmentLocation{vchannel: segment.VChannel, partitionID: segment.PartitionID}
+		shard := findOrCreateShard(view, segment.VChannel)
+		partition := findOrCreatePartition(shard, segment.PartitionID)
+		partition.PartitionStatsVersion = max(partition.PartitionStatsVersion, segment.PartitionStatsVersion)
 		if known, ok := slots[segment.SegmentID]; ok {
 			if known.location != location {
 				return merr.WrapErrDataIntegrityMsg("Segment %d has conflicting DataView locations", segment.SegmentID)
+			}
+			if segment.TransformStartAfterTimetick != 0 && segment.ManifestVersion >= known.partition.SegmentManifestVersions[known.index] {
+				oldStart := known.partition.SegmentTransformStartAfterTimeticks[known.index]
+				if segment.TransformStartAfterTimetick < oldStart {
+					return merr.WrapErrDataIntegrityMsg("Segment %d Transform cursor regressed from %d to %d", segment.SegmentID, oldStart, segment.TransformStartAfterTimetick)
+				}
+				known.partition.SegmentTransformStartAfterTimeticks[known.index] = segment.TransformStartAfterTimetick
 			}
 			if segment.ManifestVersion == 0 {
 				// Zero is a resolution mode, not a comparable data revision
@@ -945,10 +1359,10 @@ func addSegments(view *viewpb.DataViewOfCollection, segments []LoadableSegment) 
 			}
 			continue
 		}
-		shard := findOrCreateShard(view, segment.VChannel)
-		partition := findOrCreatePartition(shard, segment.PartitionID)
+		shard.RequiredStreamingVersion = max(shard.RequiredStreamingVersion, firstSealVersion)
 		partition.SegmentIds = append(partition.SegmentIds, segment.SegmentID)
 		partition.SegmentManifestVersions = append(partition.SegmentManifestVersions, segment.ManifestVersion)
+		partition.SegmentTransformStartAfterTimeticks = append(partition.SegmentTransformStartAfterTimeticks, segment.TransformStartAfterTimetick)
 		slots[segment.SegmentID] = segmentSlot{
 			location:  location,
 			partition: partition,
@@ -971,10 +1385,12 @@ func addSegments(view *viewpb.DataViewOfCollection, segments []LoadableSegment) 
 // projected version may only advance the stored version, never regress it.
 func rebuildSegments(view *viewpb.DataViewOfCollection, segments []LoadableSegment) error {
 	known := make(map[int64]int64)
+	knownStarts := make(map[int64]uint64)
 	for _, shard := range view.GetShards() {
 		for _, partition := range shard.GetPartitions() {
 			for idx, segmentID := range partition.GetSegmentIds() {
 				known[segmentID] = partition.GetSegmentManifestVersions()[idx]
+				knownStarts[segmentID] = partition.GetSegmentTransformStartAfterTimeticks()[idx]
 			}
 		}
 	}
@@ -986,6 +1402,17 @@ func rebuildSegments(view *viewpb.DataViewOfCollection, segments []LoadableSegme
 			continue
 		}
 		stored, exists := known[segments[i].SegmentID]
+		oldStart := knownStarts[segments[i].SegmentID]
+		// An unresolved projection keeps the known base revision, so it must
+		// also keep that revision's cursor rather than borrow newer coverage.
+		if segments[i].ManifestVersion == 0 && stored > 0 {
+			segments[i].TransformStartAfterTimetick = oldStart
+		}
+		if segments[i].TransformStartAfterTimetick == 0 {
+			segments[i].TransformStartAfterTimetick = oldStart
+		} else if segments[i].TransformStartAfterTimetick < oldStart {
+			return merr.WrapErrDataIntegrityMsg("Segment %d Transform cursor cannot regress", segments[i].SegmentID)
+		}
 		if segments[i].ManifestVersion == 0 {
 			if exists {
 				segments[i].ManifestVersion = stored
@@ -1001,14 +1428,18 @@ func rebuildSegments(view *viewpb.DataViewOfCollection, segments []LoadableSegme
 			)
 		}
 	}
-	return addSegments(view, segments)
+	return addSegments(view, segments, 0)
 }
 
 func validatePersistedSegmentManifestVersions(view *viewpb.DataViewOfCollection) error {
 	for _, shard := range view.GetShards() {
 		for _, partition := range shard.GetPartitions() {
+			starts := partition.GetSegmentTransformStartAfterTimeticks()
+			if len(starts) != 0 && len(starts) != len(partition.GetSegmentIds()) {
+				return merr.WrapErrDataIntegrityMsg("persisted DataView has misaligned Transform cursors: collection=%d partition=%d", view.GetCollectionId(), partition.GetPartitionId())
+			}
 			versions := partition.GetSegmentManifestVersions()
-			if len(versions) != 0 && len(versions) != len(partition.GetSegmentIds()) {
+			if len(versions) != len(partition.GetSegmentIds()) {
 				return merr.WrapErrDataIntegrityMsg(
 					"persisted DataView has misaligned Segment arrays: collection=%d vchannel=%q partition=%d segments=%d manifestVersions=%d",
 					view.GetCollectionId(),
@@ -1127,15 +1558,18 @@ func canonicalizeDataView(view *viewpb.DataViewOfCollection) {
 type canonicalSegment struct {
 	id              int64
 	manifestVersion int64
+	transformStart  uint64
 }
 
 func canonicalizePartitionSegments(partition *viewpb.DataViewOfPartition) {
 	segments := make([]canonicalSegment, len(partition.GetSegmentIds()))
 	versions := partition.GetSegmentManifestVersions()
+	starts := partition.GetSegmentTransformStartAfterTimeticks()
 	for idx, segmentID := range partition.GetSegmentIds() {
 		segments[idx].id = segmentID
-		if idx < len(versions) {
-			segments[idx].manifestVersion = versions[idx]
+		segments[idx].manifestVersion = versions[idx]
+		if idx < len(starts) {
+			segments[idx].transformStart = starts[idx]
 		}
 	}
 	sort.Slice(segments, func(i, j int) bool {
@@ -1144,29 +1578,73 @@ func canonicalizePartitionSegments(partition *viewpb.DataViewOfPartition) {
 
 	partition.SegmentIds = make([]int64, 0, len(segments))
 	partition.SegmentManifestVersions = make([]int64, 0, len(segments))
+	partition.SegmentTransformStartAfterTimeticks = make([]uint64, 0, len(segments))
 	for _, segment := range segments {
 		last := len(partition.SegmentIds) - 1
 		if last >= 0 && partition.SegmentIds[last] == segment.id {
 			if segment.manifestVersion > partition.SegmentManifestVersions[last] {
 				partition.SegmentManifestVersions[last] = segment.manifestVersion
+				partition.SegmentTransformStartAfterTimeticks[last] = segment.transformStart
+			} else if segment.manifestVersion == partition.SegmentManifestVersions[last] {
+				partition.SegmentTransformStartAfterTimeticks[last] = min(partition.SegmentTransformStartAfterTimeticks[last], segment.transformStart)
 			}
 			continue
 		}
 		partition.SegmentIds = append(partition.SegmentIds, segment.id)
 		partition.SegmentManifestVersions = append(partition.SegmentManifestVersions, segment.manifestVersion)
+		partition.SegmentTransformStartAfterTimeticks = append(partition.SegmentTransformStartAfterTimeticks, segment.transformStart)
 	}
 }
 
+// dataViewMembershipEqual reports whether two snapshots are equal ignoring
+// their DataVersion and derived handoff bound. Every stored snapshot is canonical, so the common case
+// compares the snapshots as they are instead of canonical deep clones.
 func dataViewMembershipEqual(left, right *viewpb.DataViewOfCollection) bool {
-	left = canonicalDataViewClone(left)
-	right = canonicalDataViewClone(right)
-	if left != nil {
-		left.DataVersion = nil
+	if !isCanonicalDataView(left) || !isCanonicalDataView(right) {
+		left = canonicalDataViewClone(left)
+		right = canonicalDataViewClone(right)
 	}
-	if right != nil {
-		right.DataVersion = nil
+	return proto.Equal(withoutDataVersion(left), withoutDataVersion(right))
+}
+
+// isCanonicalDataView reports whether canonicalizeDataView leaves view
+// unchanged: shards and partitions strictly ordered by key, and partitions
+// with aligned arrays and strictly increasing Segment IDs.
+func isCanonicalDataView(view *viewpb.DataViewOfCollection) bool {
+	shards := view.GetShards()
+	for i, shard := range shards {
+		if shard == nil || (i > 0 && shards[i-1].GetVchannel() >= shard.GetVchannel()) {
+			return false
+		}
+		partitions := shard.GetPartitions()
+		for j, partition := range partitions {
+			if partition == nil || (j > 0 && partitions[j-1].GetPartitionId() >= partition.GetPartitionId()) {
+				return false
+			}
+			segmentIDs := partition.GetSegmentIds()
+			if len(partition.GetSegmentManifestVersions()) != len(segmentIDs) ||
+				len(partition.GetSegmentTransformStartAfterTimeticks()) != len(segmentIDs) {
+				return false
+			}
+			for k := 1; k < len(segmentIDs); k++ {
+				if segmentIDs[k-1] >= segmentIDs[k] {
+					return false
+				}
+			}
+		}
 	}
-	return proto.Equal(left, right)
+	return true
+}
+
+// withoutDataVersion returns a read-only copy of view without its
+// DataVersion and derived handoff bound; the copy shares the shards of view.
+func withoutDataVersion(view *viewpb.DataViewOfCollection) *viewpb.DataViewOfCollection {
+	if view == nil {
+		return nil
+	}
+	membership := &viewpb.DataViewOfCollection{CollectionId: view.GetCollectionId(), Shards: view.GetShards(), SchemaVersion: view.GetSchemaVersion()}
+	membership.ProtoReflect().SetUnknown(view.ProtoReflect().GetUnknown())
+	return membership
 }
 
 func dataVersionFromView(view *viewpb.DataViewOfCollection) *viewpb.DataVersion {
@@ -1221,14 +1699,14 @@ func protoVersionToStruct(v *viewpb.DataVersion) qviews.DataVersion {
 	}
 }
 
-// buildSegmentRowStats extracts the per-segment footprint from a projection.
+// buildSegmentStats extracts the per-segment footprint from a projection.
 // It feeds versionEntry.stats at every publication point so a DataViewRef can
 // answer Stats for the exact version it references.
-func buildSegmentRowStats(segments []LoadableSegment) map[int64]SegmentStats {
+func buildSegmentStats(segments []LoadableSegment) map[int64]SegmentStats {
 	stats := make(map[int64]SegmentStats, len(segments))
 	for _, seg := range segments {
 		if seg.SegmentID != 0 {
-			stats[seg.SegmentID] = SegmentStats{RowNum: seg.RowNum}
+			stats[seg.SegmentID] = SegmentStats{RowNum: seg.RowNum, Size: seg.Size}
 		}
 	}
 	return stats
@@ -1243,4 +1721,90 @@ func dataVersionKey(version *viewpb.DataVersion) string {
 		version.GetStreamingVersion(),
 		version.GetCompactVersion(),
 	)
+}
+
+// RegisterDataViewListener serializes initial replay with all publications.
+// The callback receives immutable values and must not re-enter this manager.
+func (m *dataViewManager) RegisterDataViewListener(listener api.DataViewListener) func() {
+	m.publicationMu.Lock()
+	if m.listeners == nil {
+		m.listeners = make(map[uint64]api.DataViewListener)
+	}
+	m.nextListener++
+	id := m.nextListener
+	m.listeners[id] = listener
+	for collectionID, view := range m.published {
+		listener(collectionID, view)
+	}
+	m.publicationMu.Unlock()
+	return func() { m.publicationMu.Lock(); delete(m.listeners, id); m.publicationMu.Unlock() }
+}
+
+// Caller holds state.mu. Publication never acquires another collection lock.
+func (m *dataViewManager) publishDataViewLocked(state *collectionState) {
+	state.changed.NotifyAll()
+	entry := state.latest
+	if entry == nil {
+		return
+	}
+	if m.frontierProjector != nil && !transformFrontiersReady(entry.view) {
+		return
+	}
+	if state.publishedEntry != entry {
+		view := m.collectionDataViewLocked(state)
+		if view == nil {
+			return
+		}
+		state.native = api.PrepareCollectionDataView(view)
+		state.publishedEntry = entry
+	}
+	m.publicationMu.Lock()
+	defer m.publicationMu.Unlock()
+	// Drop removes source membership before waiting for state.mu. Revalidate
+	// inside the publication critical section so a late commit cannot resurrect it.
+	m.mu.RLock()
+	current := m.states[state.id] == state
+	m.mu.RUnlock()
+	if !current || m.published[state.id] == state.native {
+		return
+	}
+	m.published[state.id] = state.native
+	for _, listener := range m.listeners {
+		listener(state.id, state.native)
+	}
+}
+
+func (m *dataViewManager) publishDataViewDrop(collectionID int64) {
+	m.publicationMu.Lock()
+	defer m.publicationMu.Unlock()
+	delete(m.published, collectionID)
+	for _, listener := range m.listeners {
+		listener(collectionID, nil)
+	}
+}
+
+// prepareLogicalSizes owns the cost model at the DataView boundary. stats is a
+// new, unpublished map: existing snapshots and refs are never changed. Sample
+// configuration once even when an incremental update carries over old segments.
+func (m *dataViewManager) prepareLogicalSizes(stats map[int64]SegmentStats) {
+	base := m.segmentBaseCost.Load()
+	value, err := strconv.ParseInt(paramtable.Get().QueryViewCfg.LogicalSizeSegmentBaseCost.GetValue(), 10, 64)
+	if err == nil && value >= 0 {
+		base = value
+		m.segmentBaseCost.Store(base)
+	}
+	for id, stat := range stats {
+		size := stat.RowNum
+		if m.useInsertBytes && stat.Size > 0 {
+			// Round up without adding the unit to Size, which could overflow.
+			// Missing size estimates RowNum*unit bytes, whose normalized
+			// value is RowNum; no multiplication is necessary.
+			size = stat.Size / m.bytesPerUnit
+			if stat.Size%m.bytesPerUnit != 0 {
+				size++
+			}
+		}
+		stat.LogicalSize = size + base
+		stats[id] = stat
+	}
 }

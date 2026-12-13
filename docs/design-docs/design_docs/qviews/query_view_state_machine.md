@@ -30,10 +30,13 @@ L0 compaction advances DataView compact_version (a Manifest-version change
 with no dedicated counter). It invalidates the current
 QueryView: the state machine generates a new QueryView at the latest
 DataVersion so the old Manifest revision can be released. The TransformLog
-start frontier remains a TODO pending the StreamingNode shard barrier
-described in
-[Transform Start-After TimeTick](transform_start_after_timetick.md). The
-scheduling policy is not implemented by the current DataView-only PR.
+start frontier is generated from the version-bound W/A inputs described in
+[Transform Start-After TimeTick](transform_start_after_timetick.md). It
+calculates `min(W, A)` for QueryView; the shard persists W/A instead of F.
+Each partition also retains the selected bases' per-Segment cursors.
+Checkpoint reports cannot generate a DataView. A Manifest update need not advance
+the frontier. The production Balancer consumes DataView publications and prepares
+a replacement when DataVersion advances, even if membership is unchanged.
 
 ### 1.1 Preparing
 
@@ -106,7 +109,7 @@ scheduling policy is not implemented by the current DataView-only PR.
 
 | Target State | Trigger | Transition Behavior |
 |---|---|---|
-| Down | Higher-version view confirms Up / ReleaseCollection | Persist Down to ETCD; push Down to SN |
+| Down | Higher-version view of the same schema confirms Up / published read schema supersedes this generation / ReleaseCollection | Persist Down to ETCD; push Down to SN |
 | Unrecoverable | Any node reports Unrecoverable | Persist Unrecoverable to ETCD |
 
 **Possible Peer States (and Coord's reaction):**
@@ -172,7 +175,7 @@ scheduling policy is not implemented by the current DataView-only PR.
 
 **Automatic Behavior:**
 1. Persist Unrecoverable to ETCD (if not already persisted).
-2. Wait for Manager to advance to Dropping (typically after generating a replacement view).
+2. If the shard has already received RequestRelease, the Manager immediately advances to Dropping, including when a node reports a failure after the release started. Otherwise, wait for the Manager to generate a replacement view before releasing protected resources.
 
 **Transitions:**
 
@@ -237,9 +240,11 @@ complete `QueryViewOfShard` received from Coord, including both
 `QueryViewOfStreamingNode` and `QueryViewOfQueryNode`, so recovery retains the
 complete shard topology without depending on a separate metadata source.
 
-Persisted states: **Up** recovery info only. Every version that has reached Up
-is persisted independently until that view receives Down or Dropped, so
-multiple Up recovery records may coexist.
+Each Up version has its own recovery record. With WAL replicas, Coord sends
+ViewSync commands to the RW, which replicates the target to the ROs. All use
+the same local state machine. The RW owns the recovery records and the
+acknowledgements to Coord. Each RO reports its local transitions to the RW.
+[WAL replica protocol](../wal/wal-replica-protocol.md#4-confirming-up-and-down)
 
 StreamingNode resource acquisition exposes both successful and unrecoverable
 callbacks. The handler wires them to `OnReady` and `OnUnrecoverable`, including
@@ -264,30 +269,31 @@ the crash-recovery path.
    [WAL input view readiness](../wal/streamingnode_vchannel_wal_view.md#9-queryview-readiness-and-version-ordering)
    and [IDF refresh](snview/idf_oracle_runtime.md#refresh-and-handoff).
 
-Locally recoverable preparation failures should remain Preparing and retry on
-the Worknode. Failures requiring a different view or node/resource assignment
-belong to Coord and make the current view Unrecoverable. This includes resource
-requirements the node cannot satisfy, not every temporary admission delay.
-The [failure ownership contract](../wal/streamingnode_vchannel_wal_view.md#preparation-failure-ownership)
-records the current classifier gaps; the intended policy is not fully realized
-by today's error allowlist.
+A writer retries locally recoverable failures. If it cannot prepare this version
+with the assigned resources, it reports its local Unrecoverable state to Coord.
+With WAL replicas, each RO stays Preparing and retries the current version after
+a local loading failure. The RW waits for every participating RO before reporting
+Ready. An older Up version can continue serving throughout preparation.
+[Preparation failure ownership](../wal/streamingnode_vchannel_wal_view.md#preparation-failure-ownership)
 
-New acquisitions must not regress below the shared VChannel resource manager's
-highest accepted DataVersion, including across replicas. Such acquisitions report
-Unrecoverable so Coord can replace them with a newer DataView. Equal DataVersions
-and already retained older views are allowed; this policy does not invalidate
-their existing Up leases.
+New acquisitions at or above the VChannel resource manager's highest accepted
+DataVersion are eligible. An older acquisition requires a retained read base.
+If a participating RO lacks that base, the first Up must wait for the base to
+become available, a new target, or a change in membership. Existing Up leases
+retain their resources.
 
 **Transitions:**
 
 | Target State | Trigger | Transition Behavior |
 |---|---|---|
-| Ready | Resource preparation succeeded | Report Ready to Coord |
-| Unrecoverable | Preparation classified as unrecoverable; see the failure-ownership policy and classifier gaps above | Report Unrecoverable to Coord |
+| Ready | Local resource preparation succeeded | An RO reports Ready to the RW. The RW reports Ready to Coord once all participants are ready. |
+| Unrecoverable | Writer's local preparation classified as unrecoverable | The writer reports Unrecoverable to Coord. |
+| Down | Received Down before preparation finished | Enter Down immediately. Ignore late preparation callbacks for this version. |
 | Dropped | Received Dropped push from Coord (Coord aborted this view) | Release any prepared resources |
 
 **Possible Coord States (and this node's reaction):**
 - Coord in Preparing → SN continues preparing; normal scenario.
+- Coord pushes Down → SN enters Down with no serving lease to drain.
 - Coord pushes Dropped → SN transitions to Dropped (Coord has abandoned this view).
 - Other signals → SN ignores (invalid transition).
 
@@ -302,7 +308,8 @@ their existing Up leases.
 
 | Target State | Trigger | Transition Behavior |
 |---|---|---|
-| Up | Received Up push from Coord | Persist recovery info; activate view |
+| Up | Received Up after preparation | Activate the view once its recovery record is durable. |
+| Down | Received Down before local activation | Enter Down immediately and retain prepared resources until Dropped. |
 | Dropped | Received Dropped push from Coord | Release resources |
 
 **Possible Coord States (and this node's reaction):**
@@ -316,8 +323,8 @@ their existing Up leases.
 - Received Up push from Coord.
 
 **Automatic Behavior:**
-1. Persist this view's recovery info under its full QueryView version. Recovery
-   records for other Up versions are retained independently.
+1. The writer persists this view's recovery info under its full QueryView
+   version. Recovery records for other Up versions are retained independently.
 2. Activate the view for query plan generation.
 3. Report Up to Coord.
 
@@ -325,7 +332,7 @@ their existing Up leases.
 
 | Target State | Trigger | Transition Behavior |
 |---|---|---|
-| Down | Received Down push and serving lease expired with no active query references | Delete persisted recovery info; stop accepting new query plans or execution tasks; tasks that already acquired segment handles may finish |
+| Down | Received Down push and serving lease expired with no active query references | Stop accepting new queries. Tasks that already acquired segment handles may finish. |
 
 **Possible Coord States (and this node's reaction):**
 - Coord in Up / Down → SN does nothing; normal.
@@ -345,7 +352,10 @@ Coord and QueryNode never enter this state. For Coord-visible reporting, UpRecov
 
 **Automatic Behavior:**
 1. Replay WAL from the checkpoint position to recover growing segments.
-2. Do NOT serve queries (data is incomplete).
+2. Do NOT serve queries (data is incomplete). SN query acquisition waits on
+   local state notifications when a matching UpRecovering view is the only
+   eligible candidate, then acquires an Up lease after recovery. Cancellation,
+   recovery failure, teardown and shutdown terminate or wake the wait.
 3. Multiple UpRecovering versions may coexist. After recovery, query planning
    selects the highest available Up version.
 4. Resource preparation uses the same final-commit and applied-sealed-event
@@ -356,7 +366,7 @@ Coord and QueryNode never enter this state. For Coord-visible reporting, UpRecov
 | Target State | Trigger | Transition Behavior |
 |---|---|---|
 | Up | WAL consumption catches up to current position | Begin serving queries |
-| Down | Received Down push from Coord | Delete recovery info; abandon WAL catch-up |
+| Down | Received Down during recovery | Enter Down immediately. A late recovery callback cannot activate this view. |
 | Unrecoverable | local resource failure during WAL recovery (e.g., OOM) | Mark the view locally unavailable without reporting to Coord; retain persisted Up recovery info, and let the query path trigger replacement |
 
 **Possible Coord States (and this node's reaction):**
@@ -370,12 +380,12 @@ Coord and QueryNode never enter this state. For Coord-visible reporting, UpRecov
 ### 2.5 Down
 
 **Entry Conditions:**
-- Received Down push from Coord; the serving lease has expired and active query references are zero.
+- Received Down while Preparing, Ready, UpRecovering or Unrecoverable. These states hold no serving lease or active query references.
+- Received Down while Up and completed local lease and query-reference drain.
 
 **Automatic Behavior:**
-1. Delete persisted recovery info.
-2. Stop accepting new query plans or execution tasks. A Phase 2 request arriving after the actual Down transition must replan; tasks that already hold handles may finish. Before that transition, pending Down views remain Up and successful access renews the lease.
-3. Report Down to Coord.
+1. Close query admission for this version. A Phase 2 request arriving after the transition must replan. Retain resources until Dropped.
+2. Each RO reports its local Down to the RW. Once the RW has drained its own view and confirmed the participating replicas, it deletes any persisted Up record and reports Down to Coord. This includes a record retained after UpRecovering failed. A writer without WAL replicas removes any such record after local drain.
 
 **Transitions:**
 
@@ -405,11 +415,11 @@ Coord and QueryNode never enter this state. For Coord-visible reporting, UpRecov
 
 | Target State | Trigger | Transition Behavior |
 |---|---|---|
+| Down | Received Down after the view failed | Enter Down immediately and retain resources until Dropped. |
 | Dropped | Received Dropped push from Coord | Release any prepared resources |
 
 **Possible Coord States (and this node's reaction):**
-- Entered from Preparing: Coord may be in Preparing / Unrecoverable / Dropping;
-  SN waits for Dropped.
+- Entered from Preparing: SN waits for a retirement command after reporting the failure.
 - Entered from UpRecovering: Coord still considers the view Up until the query
   path triggers replacement.
 - Coord pushes Dropped → SN transitions to Dropped.
@@ -417,11 +427,10 @@ Coord and QueryNode never enter this state. For Coord-visible reporting, UpRecov
 ### 2.7 Dropped
 
 **Entry Conditions:**
-- Received Dropped push from Coord (from Down / Unrecoverable / Preparing).
+- Received Dropped and completed resource release in the local Dropping state.
 
 **Automatic Behavior:**
-1. Release all view-related resources.
-2. Report Dropped to Coord.
+Report Dropped to confirm resource release.
 
 **Transitions:** None (terminal state; state machine instance destroyed).
 
@@ -429,11 +438,11 @@ Coord and QueryNode never enter this state. For Coord-visible reporting, UpRecov
 
 ## 3. QueryNode State Machine
 
-The resource preparation steps below describe the target QN integration. Remote
-TransformLog consumption and its catch-up readiness wiring are not implemented
-by the current SN extraction.
+The qv branch wires remote TransformLog consumption through a shared VChannel
+buffer. Segment readiness waits for ordered catch-up application; queries still
+wait for their own Transform MVCC boundary.
 
-QueryNode is fully stateless with no persistence and no recovery process. It does NOT observe Up, Down, or Dropping states — it can serve queries as soon as it reaches Ready.
+QueryNode is fully stateless with no persistence and no recovery process. It does NOT follow Coord Up/Down states — it can serve queries as soon as it reaches Ready. A local Dropping state waits for asynchronous segment release before reporting Dropped.
 
 QN stores the complete pending report proto at the moment a state/progress
 event occurs. `ConsumeReport` returns that immutable snapshot and clears it;
@@ -445,14 +454,13 @@ later local progress does not retroactively mutate an already-pending report.
 - Received Preparing sync signal from Coord via SyncQueryView.
 
 **Automatic Behavior:**
-1. Resolve each Segment's loading metadata from the DataView Manifest version:
-   - Version `0`: Coord keeps watching Coordinator SegmentMeta, resolves the
-     complete current SegmentInfo, and freezes it into this QueryView/load
-     operation before dispatch.
-   - Positive version: QueryNode constructs the canonical StorageV3 Manifest
-     object path from Collection/Partition/Segment IDs plus the version and
-     derives all loading metadata directly from that Manifest; no Coordinator
-     SegmentMeta watch is required for this Segment.
+1. Resolve unmet Segment loading requirements through the unary batch
+   `GetQueryViewSegmentLoadInfo` RPC (StorageV3, with indexes in the Manifest).
+   QN batches pending IDs by Collection and receives a complete current snapshot
+   or an independent error for each Segment. It validates the Manifest against
+   the View's requirement, together with the matching statistics and certified
+   Transform replay cursor. Compatible prepared ReadStates remain reusable;
+   Ready Views do not poll metadata. See [resource preparation §7](qnview/querynode_queryview_resource_preparation.md#7-on-demand-loading-metadata).
 2. Asynchronously load segments from object storage.
 3. Subscribe to the pure delete stream from SN, apply its ordered Entries and
    establish catch-up using SyncUp and the required Transform MVCC boundary.
@@ -477,7 +485,7 @@ zero query waiting after later writes; per-query MVCC checks remain required.
 
 **Possible Coord States (and this node's reaction):**
 - Coord in Preparing → QN continues preparing; normal.
-- Coord pushes Dropped → QN transitions to Dropped directly.
+- Coord pushes Dropped → QN enters local Dropping, then reports Dropped after segment release completes.
 - Other signals → QN ignores (invalid transition).
 
 ### 3.2 Ready
@@ -521,11 +529,25 @@ zero query waiting after later writes; per-query MVCC checks remain required.
 ### 3.4 Dropped
 
 **Entry Conditions:**
-- Received Dropped push from Coord.
+- Received Dropped push from Coord and completed the local segment release.
 
-**Automatic Behavior:**
-1. Release all view-related segments.
-2. Disconnect pure delete stream subscriptions.
-3. Report Dropped to Coord.
+**Before reporting Dropped:**
+1. Withdraw query admission and wait for this View's segment queries and
+   preparation operations to finish.
+2. Release its references and wait for unshared or already-closing segment
+   owners to finish physical destruction. Segments still shared by other Views
+   may remain; synchronous field/index/ReadState pruning is not required.
+3. Release its buffer/runtime references and report Dropped to Coord.
 
 **Transitions:** None (terminal state; state machine instance destroyed).
+
+## Collection teardown control
+
+State identifies the lifecycle stage; QueryViewMeta.control supplies monotonic
+transition policy. After explicit release/drop withdraws collection load intent, the DDL callback requests
+teardown directly on resident shard managers with preempt_serving_lease. Replica removal or
+suspension with collection intent still present retains default control.
+Up still enters Down. An existing Down persists and resends the new control.
+SN withdraws admission immediately and skips only the time-based lease gate;
+active call references and execution/resource completion remain mandatory.
+Dropping/Dropped never regress. Ordinary handoff retains default control.

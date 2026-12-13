@@ -11,6 +11,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -23,8 +24,10 @@ var (
 
 // timeTickAppendInterceptor is a append interceptor.
 type timeTickAppendInterceptor struct {
-	operator   *timeTickSyncOperator
-	txnManager *txn.TxnManager
+	operator    *timeTickSyncOperator
+	txnManager  *txn.TxnManager
+	commitLocks *lock.KeyLock[message.TxnID]
+	tombstones  *utility.TxnTombstones
 }
 
 func (impl *timeTickAppendInterceptor) Name() string {
@@ -33,18 +36,47 @@ func (impl *timeTickAppendInterceptor) Name() string {
 
 // Do implements AppendInterceptor.
 func (impl *timeTickAppendInterceptor) DoAppend(ctx context.Context, msg message.MutableMessage, append interceptors.Append) (msgID message.MessageID, err error) {
+	if msg.MessageType() != message.MessageTypeCommitTxn || msg.ReplicateHeader() != nil {
+		return impl.doAppend(ctx, msg, append)
+	}
+	id := msg.TxnContext().TxnID
+	// Serialize duplicate native commits through result publication, including
+	// the gap between session completion and TimeTick cleanup. Different txns
+	// remain concurrent; CDC is serialized by its existing replicate manager.
+	impl.commitLocks.Lock(id)
+	defer impl.commitLocks.Unlock(id)
+	if result := impl.tombstones.Get(id, msg.VChannel()); result != nil {
+		*utility.GetExtraAppendResult(ctx) = result.Result
+		return result.MessageID, nil
+	}
+	msgID, err = impl.doAppend(ctx, msg, append)
+	if err == nil {
+		impl.tombstones.Add(&utility.TxnTombstone{
+			VChannel: msg.VChannel(), MessageID: msgID,
+			Result: *utility.GetExtraAppendResult(ctx),
+		})
+	}
+	return msgID, err
+}
+
+func (impl *timeTickAppendInterceptor) doAppend(ctx context.Context, msg message.MutableMessage, append interceptors.Append) (msgID message.MessageID, err error) {
+	finalMsg := msg
 	cm := impl.operator.MVCCManager()
 	defer func() {
 		if err == nil {
 			// the cursor manager should beready since the timetick interceptor is ready.
-			cm.UpdateMVCC(msg)
+			cm.UpdateMVCC(finalMsg)
 		}
 	}()
+
+	if msg.MessageType() == message.MessageTypeAlterWAL {
+		return impl.appendAlterWAL(ctx, msg, append)
+	}
 
 	ackManager := impl.operator.AckManager()
 	var txnSession *txn.TxnSession
 	var immutableMsg message.ImmutableMessage
-	if msg.MessageType() != message.MessageTypeTimeTick {
+	if msg.MessageType() != message.MessageTypeTimeTick && msg.MessageType() != message.MessageTypeMVCCBarrier {
 		// Allocate new timestamp acker for message.
 		var acker *ack.Acker
 		acker, err = ackManager.AllocateForAppend(ctx, msg.BarrierTimeTick())
@@ -92,9 +124,10 @@ func (impl *timeTickAppendInterceptor) DoAppend(ctx context.Context, msg message
 			return nil, err
 		}
 		defer txnSession.RollbackDone()
-	case message.MessageTypeTimeTick:
+	case message.MessageTypeTimeTick, message.MessageTypeMVCCBarrier:
 		// cleanup the expired transaction sessions and the already done transaction.
 		impl.txnManager.CleanupTxnUntil(msg.TimeTick())
+		impl.tombstones.Advance(msg.TimeTick())
 	default:
 		// handle the transaction body message.
 		if msg.TxnContext() != nil {
@@ -106,8 +139,8 @@ func (impl *timeTickAppendInterceptor) DoAppend(ctx context.Context, msg message
 					txnSession.AddNewMessageFail()
 					return
 				}
-				// perform keepalive for the transaction session if append success.
-				txnSession.AddNewMessageDoneAndKeepalive(msg.TimeTick())
+				// Complete successful body effects before the deferred ACK.
+				txnSession.AddNewMessageDoneAndKeepalive(immutableMsg)
 			}()
 		}
 	}
@@ -117,7 +150,7 @@ func (impl *timeTickAppendInterceptor) DoAppend(ctx context.Context, msg message
 	if txnSession != nil {
 		ctx = txn.WithTxnSession(ctx, txnSession)
 	}
-	if immutableMsg, err = impl.appendMsg(ctx, msg, append); err != nil {
+	if finalMsg, immutableMsg, err = impl.appendMsg(ctx, msg, append); err != nil {
 		return nil, err
 	}
 	return immutableMsg.MessageID(), nil
@@ -140,6 +173,7 @@ func (impl *timeTickAppendInterceptor) GracefulClose() {
 func (impl *timeTickAppendInterceptor) Close() {
 	resource.Resource().TimeTickInspector().UnregisterSyncOperator(impl.operator)
 	impl.operator.Close()
+	impl.txnManager.Close()
 }
 
 // handleBegin handle the begin transaction message.
@@ -211,14 +245,21 @@ func (impl *timeTickAppendInterceptor) appendMsg(
 	ctx context.Context,
 	msg message.MutableMessage,
 	append func(context.Context, message.MutableMessage) (message.MessageID, error),
-) (message.ImmutableMessage, error) {
+) (message.MutableMessage, message.ImmutableMessage, error) {
 	msgID, err := append(ctx, msg)
+	rewritten := utility.TakeAppendResultMessage(ctx)
 	if err != nil {
-		return nil, err
+		return msg, nil, err
+	}
+	if rewritten != nil {
+		msg = rewritten
+		if m := utility.GetAppendMetrics(ctx); m != nil {
+			m.SetMessage(rewritten)
+		}
 	}
 	immutableMsg := msg.IntoImmutableMessage(msgID)
 	utility.ReplaceAppendResultTimeTick(ctx, immutableMsg.TimeTick())
 	utility.ReplaceAppendResultLastConfirmedMessageID(ctx, immutableMsg.LastConfirmedMessageID())
 	utility.ReplaceAppendResultTxnContext(ctx, immutableMsg.TxnContext())
-	return immutableMsg, nil
+	return msg, immutableMsg, nil
 }

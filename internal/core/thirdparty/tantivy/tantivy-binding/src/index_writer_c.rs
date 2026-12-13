@@ -141,7 +141,7 @@ pub extern "C" fn tantivy_create_snapshot_reader_from_writer(
     let reader = unsafe { (*writer).create_snapshot_reader(set_bitset) };
     match reader {
         Ok(r) => RustResult::from_ptr(create_binding(r)),
-        Err(e) => RustResult::from_error(e.to_string()),
+        Err(e) => RustResult::from_binding_error(&e),
     }
 }
 
@@ -484,45 +484,6 @@ pub extern "C" fn tantivy_index_add_json_key_stats_data_by_batch(
         (*real)
             .add_json_key_stats(keys, json_offsets, json_offsets_len)
             .into()
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn tantivy_index_add_json(
-    ptr: *mut c_void,
-    s: *const c_char,
-    offset: i64,
-) -> RustResult {
-    let real = ptr as *mut IndexWriterWrapper;
-    let s = cstr_to_str!(s);
-    unsafe { (*real).add_json(s, Some(offset)).into() }
-}
-
-#[no_mangle]
-pub extern "C" fn tantivy_index_add_json_batch(
-    ptr: *mut c_void,
-    array: *const *const c_char,
-    len: usize,
-    offset_begin: i64,
-) -> RustResult {
-    let real = ptr as *mut IndexWriterWrapper;
-    unsafe {
-        let arr = convert_to_rust_slice!(array, len);
-        (*real).add_json_batch(arr, offset_begin).into()
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn tantivy_index_add_array_json(
-    ptr: *mut c_void,
-    array: *const *const c_char,
-    len: usize,
-    offset: i64,
-) -> RustResult {
-    let real = ptr as *mut IndexWriterWrapper;
-    unsafe {
-        let arr = convert_to_rust_slice!(array, len);
-        (*real).add_array_json(arr, Some(offset)).into()
     }
 }
 

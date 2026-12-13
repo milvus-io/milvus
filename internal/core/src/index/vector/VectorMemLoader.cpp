@@ -18,6 +18,8 @@
 #include "storage/LocalFileIOPool.h"
 #include "index/vector/VectorMemLoader.h"
 #include "index/LegacyIndexLoad.h"
+#include "index/SingleCellIndexStorageTranslator.h"
+#include "cachinglayer/Manager.h"
 #include "index/vector/VectorLoadUtils.h"
 
 #include <cstdint>
@@ -39,6 +41,7 @@
 #include "knowhere/binaryset.h"
 #include "knowhere/comp/index_param.h"
 #include "nlohmann/json.hpp"
+#include "storage/ThreadPools.h"
 #include "storage/artifact/LocalDirectory.h"
 
 namespace milvus::index {
@@ -275,10 +278,7 @@ PopulateState(bool use_async,
               const storage::LoadOptions& opts,
               const RuntimeParams& params,
               const EntryPlan& plan) {
-    const auto priority =
-        opts.op_ctx && opts.op_ctx->runtime_load_priority.value_or(0) != 0
-            ? proto::common::LoadPriority::LOW
-            : proto::common::LoadPriority::HIGH;
+    const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
     auto config = params.knowhere_config;
     config.erase(MMAP_FILE_PATH);
     config.erase(EMB_LIST_META_PATH);
@@ -479,14 +479,35 @@ VectorMemLoader::Create(OpenedIndexSource source,
     }
     auto loader = std::unique_ptr<VectorMemLoader>(new VectorMemLoader(
         std::get<LegacyIndexSource>(std::move(source)), std::move(options)));
-    (void)PlanEntries(*loader->source_.source,
+    (void)PlanEntries(*loader->source_->source,
                       ParseRuntimeParams(loader->options_.params));
     co_return loader;
 }
 
-folly::coro::Task<IIndexReaderBasePtr>
-VectorMemLoader::Load(milvus::OpContext* context) {
-    return RunLegacyLoad(source_, options_, &LoadLegacy, context);
+IndexPtr
+VectorMemLoader::Load(milvus::OpContext* context,
+                      const IndexCacheConfig& cache) {
+    AssertInfo(source_.has_value(),
+               "cached vector construction consumed this loader");
+
+    const auto params = ParseRuntimeParams(options_.params);
+    const bool use_async = source_->use_async;
+    auto source = std::move(*source_);
+    source_.reset();
+    auto load = [source = std::move(source),
+                 options = options_](OpContext* ctx) mutable {
+        return RunLegacyLoad<std::unique_ptr<KnowhereEngine>>(
+            source, options, &LoadEngine, ctx);
+    };
+    auto slot =
+        cachinglayer::Manager::GetInstance().CreateCacheSlot<KnowhereEngine>(
+            std::make_unique<SingleCellIndexStorageTranslator<KnowhereEngine>>(
+                cache, use_async, std::move(load)),
+            context);
+    return std::make_shared<VectorIndex>(std::move(slot),
+                                         params.physical_type,
+                                         params.index_type,
+                                         params.metric_type);
 }
 
 ReaderCaps
@@ -497,8 +518,8 @@ VectorMemLoader::DeriveCaps(const Config& index_meta) {
     return {};
 }
 
-folly::coro::Task<IIndexReaderBasePtr>
-VectorMemLoader::LoadLegacy(storage::FileSource& source,
+folly::coro::Task<std::unique_ptr<KnowhereEngine>>
+VectorMemLoader::LoadEngine(storage::FileSource& source,
                             const storage::LoadOptions& opts,
                             bool use_async) {
     const auto params = ParseRuntimeParams(opts.params);
@@ -514,7 +535,7 @@ VectorMemLoader::LoadLegacy(storage::FileSource& source,
     }
     OpenedMemState state(params);
     co_await PopulateState(use_async, state, source, opts, params, plan);
-    co_return std::make_unique<VectorIndexReader>(std::move(state.engine));
+    co_return std::make_unique<KnowhereEngine>(std::move(state.engine));
 }
 
 }  // namespace milvus::index

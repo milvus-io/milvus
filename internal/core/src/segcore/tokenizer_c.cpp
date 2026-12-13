@@ -59,7 +59,7 @@ free_tokenizer(CTokenizer tokenizer) {
 CStatus
 create_token_stream(CTokenizer tokenizer,
                     const char* text,
-                    uint32_t text_len,
+                    size_t text_len,
                     CTokenStream* token_stream) {
     try {
         auto impl = reinterpret_cast<milvus::tantivy::Tokenizer*>(tokenizer);

@@ -332,13 +332,13 @@ func (s *Suite) TestExecFeatures() {
 		})
 	})
 
-	s.Run("json_flat", func() {
-		// JSON statistics take precedence over a JSON index on the same
-		// field, so the request turns them off to reach the flat index.
+	s.Run("retired_json_flat", func() {
+		// The JSON flat definition is retained without a physical index. Disable
+		// JSON statistics to verify that the filter runs on raw data.
 		noStats := map[string]*schemapb.TemplateValue{
 			common.ExprUseJSONStatsKey: {Val: &schemapb.TemplateValue_BoolVal{BoolVal: false}},
 		}
-		s.eventuallyExactly(ctx, scalar("json_flat"), func() map[string]int64 {
+		s.eventuallyExactly(ctx, map[string]int64{"filter_exec_path=brute_force": 1}, func() map[string]int64 {
 			return s.queryExecWith(ctx, name, execFlat+`["a"] == 7`, noStats)
 		})
 	})

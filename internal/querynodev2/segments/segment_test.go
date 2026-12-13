@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -22,6 +23,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
@@ -47,6 +49,7 @@ type SegmentSuite struct {
 
 func (suite *SegmentSuite) SetupSuite() {
 	paramtable.Init()
+	initcore.InitExecExpressionFunctionFactory()
 }
 
 func (suite *SegmentSuite) SetupTest() {
@@ -284,14 +287,14 @@ func TestCompactLoadInfoForRuntimeCachesResourceUsage(t *testing.T) {
 			101: {FieldID: 101, MemorySize: 200},
 		},
 	}
-	segment := &baseSegment{
+	segment := &LocalSegment{baseSegment: baseSegment{
 		collection:         NewTestCollection(loadInfo.GetCollectionID(), querypb.LoadType_LoadCollection, schema),
 		segmentType:        SegmentTypeSealed,
 		loadInfo:           atomic.NewPointer(loadInfo),
 		resourceUsageCache: atomic.NewPointer[ResourceUsage](nil),
-	}
+	}}
 
-	segment.compactLoadInfoForRuntime()
+	FinalizeLoad(segment)
 
 	assert.Empty(t, segment.LoadInfo().GetBinlogPaths())
 	assert.Nil(t, segment.LoadInfo().GetStats())
@@ -595,115 +598,56 @@ func (suite *SegmentSuite) TestSegmentReleased() {
 	suite.False(sealed.HasRawData(101))
 }
 
-func (suite *SegmentSuite) TestFlushData() {
+func (suite *SegmentSuite) TestSealedNilPKCandidateLifecycle() {
 	ctx := context.Background()
+	sealed := suite.sealed.(*LocalSegment)
+	suite.Nil(sealed.pkCandidate)
+	suite.False(sealed.PkCandidateExist())
+	suite.NotPanics(func() {
+		sealed.UpdatePkCandidate([]storage.PrimaryKey{storage.NewInt64PrimaryKey(42)})
+		sealed.Charge()
+		sealed.Refund()
+	})
+	suite.Nil(sealed.pkCandidate)
+	suite.Nil(sealed.Stats())
+	suite.True(sealed.MayPkExist(storage.NewLocationsCache(storage.NewInt64PrimaryKey(42))))
+	suite.Equal([]bool{true}, sealed.BatchPkExist(storage.NewBatchLocationsCache(
+		[]storage.PrimaryKey{storage.NewInt64PrimaryKey(42)})))
 
-	// Test 1: FlushData on growing segment should work
-	config := &FlushConfig{
-		SegmentBasePath:   suite.rootPath + "/segment",
-		PartitionBasePath: suite.rootPath + "/partition",
-		CollectionID:      suite.collectionID,
-		PartitionID:       suite.partitionID,
-		Schema:            suite.collection.Schema(),
-	}
-
-	rowNum := suite.growing.RowNum()
-	suite.Greater(rowNum, int64(0), "growing segment should have data")
-
-	// flush all data
-	result, err := suite.growing.FlushData(ctx, 0, rowNum, config)
-	// note: this test may fail if C++ milvus-storage is not properly initialized
-	// in that case, the error is expected
-	if err != nil {
-		suite.T().Logf("FlushData failed (expected if milvus-storage not initialized): %v", err)
-	} else {
-		suite.NotNil(result)
-		suite.NotEmpty(result.ManifestPath)
-		suite.Equal(rowNum, result.NumRows)
-	}
+	suite.NotPanics(func() { sealed.Release(ctx, WithReleaseScope(ReleaseScopeData)) })
+	suite.Nil(sealed.pkCandidate)
+	suite.NotPanics(func() { sealed.Release(ctx) })
+	suite.False(sealed.ptrLock.PinIfNotReleased())
+	suite.NotPanics(func() { sealed.Release(ctx) })
 }
 
-func (suite *SegmentSuite) TestFlushDataSealedSegmentFails() {
-	ctx := context.Background()
-
-	config := &FlushConfig{
-		SegmentBasePath:   suite.rootPath + "/segment",
-		PartitionBasePath: suite.rootPath + "/partition",
-		CollectionID:      suite.collectionID,
-		PartitionID:       suite.partitionID,
-		Schema:            suite.collection.Schema(),
-	}
-
-	// sealed segment should fail
-	_, err := suite.sealed.FlushData(ctx, 0, 10, config)
-	suite.Error(err)
-	suite.Contains(err.Error(), "only supported for growing segments")
+func (suite *SegmentSuite) TestGrowingPKCandidateLifecycle() {
+	growing := suite.growing.(*LocalSegment)
+	bfs, ok := growing.pkCandidate.(*pkoracle.BloomFilterSet)
+	suite.Require().True(ok)
+	growing.skipGrowingBF = true
+	growing.UpdatePkCandidate([]storage.PrimaryKey{storage.NewInt64PrimaryKey(42)})
+	suite.False(growing.PkCandidateExist())
+	suite.False(bfs.IsResourceCharged())
+	growing.skipGrowingBF = false
+	growing.UpdatePkCandidate([]storage.PrimaryKey{storage.NewInt64PrimaryKey(42)})
+	suite.True(growing.PkCandidateExist())
+	suite.True(growing.MayPkExist(storage.NewLocationsCache(storage.NewInt64PrimaryKey(42))))
+	suite.True(bfs.IsResourceCharged())
+	growing.Release(context.Background())
+	suite.False(bfs.IsResourceCharged())
 }
 
-func (suite *SegmentSuite) TestFlushDataInvalidOffsets() {
-	ctx := context.Background()
-
-	config := &FlushConfig{
-		SegmentBasePath:   suite.rootPath + "/segment",
-		PartitionBasePath: suite.rootPath + "/partition",
-		CollectionID:      suite.collectionID,
-		PartitionID:       suite.partitionID,
-		Schema:            suite.collection.Schema(),
-	}
-
-	// Test negative start offset
-	_, err := suite.growing.FlushData(ctx, -1, 10, config)
-	suite.Error(err)
-	suite.Contains(err.Error(), "invalid offsets")
-
-	// Test end < start
-	_, err = suite.growing.FlushData(ctx, 50, 10, config)
-	suite.Error(err)
-	suite.Contains(err.Error(), "invalid offsets")
-}
-
-func (suite *SegmentSuite) TestFlushDataEmptyRange() {
-	ctx := context.Background()
-
-	config := &FlushConfig{
-		SegmentBasePath:   suite.rootPath + "/segment",
-		PartitionBasePath: suite.rootPath + "/partition",
-		CollectionID:      suite.collectionID,
-		PartitionID:       suite.partitionID,
-		Schema:            suite.collection.Schema(),
-	}
-
-	// empty range (start == end) should return nil, nil
-	result, err := suite.growing.FlushData(ctx, 10, 10, config)
-	suite.NoError(err)
-	suite.Nil(result)
-}
-
-func (suite *SegmentSuite) TestFlushDataPartialRange() {
-	ctx := context.Background()
-
-	config := &FlushConfig{
-		SegmentBasePath:   suite.rootPath + "/segment_partial",
-		PartitionBasePath: suite.rootPath + "/partition_partial",
-		CollectionID:      suite.collectionID,
-		PartitionID:       suite.partitionID,
-		Schema:            suite.collection.Schema(),
-	}
-
-	rowNum := suite.growing.RowNum()
-	suite.Greater(rowNum, int64(20), "growing segment should have enough data")
-
-	// flush partial range
-	start := int64(10)
-	end := int64(20)
-	result, err := suite.growing.FlushData(ctx, start, end, config)
-	// note: this test may fail if C++ milvus-storage is not properly initialized
-	if err != nil {
-		suite.T().Logf("FlushData failed (expected if milvus-storage not initialized): %v", err)
-	} else {
-		suite.NotNil(result)
-		suite.Equal(end-start, result.NumRows)
-	}
+func (suite *SegmentSuite) TestSealedExplicitPKCandidateLifecycle() {
+	sealed := suite.sealed.(*LocalSegment)
+	suite.Nil(sealed.pkCandidate)
+	bfs := pkoracle.NewBloomFilterSet(sealed.ID(), sealed.Partition(), SegmentTypeSealed)
+	sealed.SetPKCandidate(bfs)
+	sealed.UpdatePkCandidate([]storage.PrimaryKey{storage.NewInt64PrimaryKey(42)})
+	suite.True(sealed.PkCandidateExist())
+	suite.True(bfs.IsResourceCharged())
+	sealed.Release(context.Background())
+	suite.False(bfs.IsResourceCharged())
 }
 
 func TestSegment(t *testing.T) {
@@ -794,6 +738,27 @@ func TestBaseSegment_GetMinMaxPkWithStats(t *testing.T) {
 	assert.NotNil(t, minPk)
 	maxPk := bs.GetMaxPk()
 	assert.NotNil(t, maxPk)
+}
+
+func TestBaseSegment_GetMinMaxPkWithHistoricalStats(t *testing.T) {
+	bs := newTestBaseSegment(100, 10)
+	bfs := pkoracle.NewBloomFilterSet(bs.ID(), bs.Partition(), SegmentTypeSealed)
+	bs.SetPKCandidate(bfs)
+	assert.Nil(t, bs.GetMinPk())
+	assert.Nil(t, bs.GetMaxPk())
+
+	minPk := storage.NewVarCharPrimaryKey("")
+	maxPk := storage.NewVarCharPrimaryKey("bob")
+	bfs.AddHistoricalStats(&storage.PkStatistics{MinPK: minPk, MaxPK: maxPk})
+	require.NotNil(t, bs.GetMinPk())
+	assert.Equal(t, minPk, *bs.GetMinPk())
+	require.NotNil(t, bs.GetMaxPk())
+	assert.Equal(t, maxPk, *bs.GetMaxPk())
+
+	bfs.AddHistoricalStats(&storage.PkStatistics{MinPK: storage.NewVarCharPrimaryKey("m")})
+	require.NotNil(t, bs.GetMinPk())
+	assert.Equal(t, minPk, *bs.GetMinPk())
+	assert.Nil(t, bs.GetMaxPk())
 }
 
 // TestBaseSegment_PkCandidateNil tests pkCandidate wrapper methods when candidate is nil.
@@ -1047,4 +1012,73 @@ func TestBaseSegment_SkipGrowingBF(t *testing.T) {
 	blc := storage.NewBatchLocationsCache(pks)
 	results := bs.BatchPkExist(blc)
 	assert.Equal(t, []bool{true, true, true}, results)
+}
+
+type searchLoggingStringer struct {
+	calls atomic.Int64
+}
+
+func (s *searchLoggingStringer) String() string {
+	s.calls.Inc()
+	return "encoded"
+}
+
+func TestSearchWithSegmentLogging(t *testing.T) {
+	paramtable.Init()
+
+	segment := &LocalSegment{
+		baseSegment: baseSegment{
+			loadInfo:    atomic.NewPointer(&querypb.SegmentLoadInfo{CollectionID: 10, SegmentID: 20}),
+			segmentType: SegmentTypeSealed,
+		},
+		ptrLock:      state.NewLoadStateLock(state.LoadStateDataLoaded),
+		fieldIndexes: typeutil.NewConcurrentMap[int64, *IndexedFieldInfo](),
+	}
+	segment.fieldIndexes.Insert(1, &IndexedFieldInfo{IndexInfo: &querypb.FieldIndexInfo{FieldID: 0}})
+
+	for _, test := range []struct {
+		name     string
+		level    mlog.Level
+		err      error
+		messages []string
+	}{
+		{name: "debug_disabled", level: mlog.InfoLevel},
+		{name: "debug_enabled", level: mlog.DebugLevel, messages: []string{"search segment...", "search segment done"}},
+		{name: "warn_preserves_fields", level: mlog.InfoLevel, err: merr.ErrServiceInternal, messages: []string{"Search failed"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			output := mlog.CaptureGlobalLogs(t, &mlog.Config{
+				Level: test.level.String(), DisableTimestamp: true,
+			})
+			probe := &searchLoggingStringer{}
+			// An eager With on the search logger would encode this field even
+			// when Debug is disabled.
+			mlog.ReplaceGlobals(mlog.L().WithLazy(mlog.Stringer("encodingProbe", probe)), nil)
+			expected := &segcore.SearchResult{}
+			native := mock_segcore.NewMockCSegment(t)
+			native.EXPECT().Search(mock.Anything, mock.Anything).Return(expected, test.err).Once()
+			result, err := segment.searchWithSegment(context.Background(), &segcore.SearchRequest{}, native)
+			if test.err != nil {
+				require.ErrorIs(t, err, test.err)
+				require.Nil(t, result)
+			} else {
+				require.NoError(t, err)
+				require.Same(t, expected, result)
+			}
+			if len(test.messages) == 0 {
+				require.Empty(t, output.String())
+				require.Zero(t, probe.calls.Load(), "disabled Debug must not encode bound logger fields")
+				return
+			}
+			require.Positive(t, probe.calls.Load(), "enabled logs must encode bound logger fields")
+			lines := strings.Split(strings.TrimSpace(output.String()), "\n")
+			require.Len(t, lines, len(test.messages))
+			for i, line := range lines {
+				require.Contains(t, line, test.messages[i])
+				for _, field := range []string{"mvcc=0", "collectionID=10", "segmentID=20", "segmentType=Sealed", "filterOnly=false", "withIndex=true"} {
+					require.Contains(t, line, field)
+				}
+			}
+		})
+	}
 }

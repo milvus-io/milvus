@@ -7,8 +7,10 @@ import (
 	"go.uber.org/atomic"
 	"golang.org/x/time/rate"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
@@ -28,14 +30,19 @@ type segmentTask interface {
 	Done() bool
 	Submitted() bool
 	markSubmitted()
+	taskPriority() *moduleapi.DataTaskPriority
+	timeTick() uint64
 }
 
 type segmentTaskBase struct {
+	priority  moduleapi.DataTaskPriority
 	segment   *SegmentView
 	taskName  string
 	done      atomic.Bool
 	submitted atomic.Bool
 }
+
+func (t *segmentTaskBase) taskPriority() *moduleapi.DataTaskPriority { return &t.priority }
 
 func (t *segmentTaskBase) Done() bool {
 	return t.done.Load()
@@ -105,6 +112,8 @@ type ensureGrowingSegmentTask struct {
 	timetick uint64
 }
 
+func (t *ensureGrowingSegmentTask) timeTick() uint64 { return t.timetick }
+
 func (t *ensureGrowingSegmentTask) Execute(ctx context.Context) error {
 	return t.execute(ctx, func(ctx context.Context) error {
 		segment := t.segment
@@ -131,7 +140,12 @@ type flushL1BufferTask struct {
 	timetick uint64
 }
 
+func (t *flushL1BufferTask) timeTick() uint64 { return t.timetick }
+
 func (t *flushL1BufferTask) Execute(ctx context.Context) error {
+	if !t.segment.runtime.FlushBarrier.Allows(t.segment.vchannel, t.timetick) {
+		return nodescheduler.ErrDelay
+	}
 	return t.execute(ctx, func(ctx context.Context) error {
 		return t.segment.FlushInsertChunk(ctx, t.timetick)
 	})
@@ -143,7 +157,12 @@ type commitL1SegmentTask struct {
 	flushTimeTick uint64
 }
 
+func (t *commitL1SegmentTask) timeTick() uint64 { return t.timetick }
+
 func (t *commitL1SegmentTask) Execute(ctx context.Context) error {
+	if !t.segment.runtime.FlushBarrier.Allows(t.segment.vchannel, max(t.flushTimeTick, t.timetick)) {
+		return nodescheduler.ErrDelay
+	}
 	return t.execute(ctx, func(ctx context.Context) error {
 		segment := t.segment
 		segment.mu.Lock()
@@ -156,7 +175,17 @@ func (t *commitL1SegmentTask) Execute(ctx context.Context) error {
 			return err
 		}
 		meta := segment.AssignmentMeta()
-		version, err := segment.lifecycle.CommitL1Segment(ctx, meta)
+		var version *viewpb.DataVersion
+		var err error
+		if committer, ok := segment.lifecycle.(TransformFrontierCommitter); ok {
+			var startAfter uint64
+			if provider, ok := segment.owner.(GrowingTransformFrontierProvider); ok {
+				startAfter = provider.GrowingTransformStartAfterTimeTick(segment.ID())
+			}
+			version, err = committer.CommitL1SegmentWithTransformStart(ctx, meta, startAfter)
+		} else {
+			version, err = segment.lifecycle.CommitL1Segment(ctx, meta)
+		}
 		if err != nil {
 			// Same as ensure: classification is execute's job, marking ErrDelay
 			// here would requeue a terminally-failed task.
@@ -278,7 +307,7 @@ func (s *SegmentView) maybeSubmitNextLocked() {
 		return
 	}
 	head.markSubmitted()
-	s.runtime.Scheduler.Submit(head)
+	head.taskPriority().Submit(s.runtime.Scheduler, head)
 }
 
 // finishTask pops the finished (success or terminal failure) task from the
@@ -325,6 +354,10 @@ func (s *SegmentView) markUnrecoverable(ctx context.Context, err error) {
 	// Store: the stored error is this very sweep, not a prior one.
 	reentrant := s.unrecoverableErr() != nil
 	s.unrecoverableError.Store(&err)
+	if s.publicationChanged != nil {
+		close(s.publicationChanged)
+		s.publicationChanged = nil
+	}
 	// Poison every retained message: mark it unrecoverable and release the
 	// handle so nothing is pinned in memory, yet nothing is silently dropped.
 	poisoned := s.collectAllPendingLocked()

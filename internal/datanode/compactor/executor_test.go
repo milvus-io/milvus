@@ -23,10 +23,14 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -40,7 +44,7 @@ func TestCompactionExecutor(t *testing.T) {
 		mockC.EXPECT().GetPlanID().Return(int64(1))
 		mockC.EXPECT().GetSlotUsage().Return(int64(8))
 
-		succeed, err := ex.Enqueue(mockC)
+		succeed, err := ex.Enqueue(mockC, taskcommon.Resource{})
 		assert.True(t, succeed)
 		assert.NoError(t, err)
 		assert.Equal(t, 1, len(ex.taskCh))
@@ -60,11 +64,11 @@ func TestCompactionExecutor(t *testing.T) {
 		mockC.EXPECT().GetSlotUsage().Return(int64(8))
 		mockC.EXPECT().GetChannelName().Return("ch1")
 
-		succeed, err := ex.Enqueue(mockC)
+		succeed, err := ex.Enqueue(mockC, taskcommon.Resource{})
 		assert.True(t, succeed)
 		assert.NoError(t, err)
 
-		succeed, err = ex.Enqueue(mockC)
+		succeed, err = ex.Enqueue(mockC, taskcommon.Resource{})
 		assert.False(t, succeed)
 		assert.Error(t, err)
 		assert.True(t, errors.Is(err, merr.ErrDuplicatedCompactionTask))
@@ -87,7 +91,7 @@ func TestCompactionExecutor(t *testing.T) {
 		enqueueDone := make(chan struct{})
 		go func() {
 			defer close(enqueueDone)
-			succeed, err := ex.Enqueue(mockC)
+			succeed, err := ex.Enqueue(mockC, taskcommon.Resource{})
 			assert.True(t, succeed)
 			assert.NoError(t, err)
 		}()
@@ -173,7 +177,7 @@ func TestCompactionExecutor(t *testing.T) {
 				mockC.EXPECT().GetSlotUsage().Return(int64(0)).Times(2)
 				mockC.EXPECT().GetCompactionType().Return(tc.compactionType)
 
-				succeed, err := ex.Enqueue(mockC)
+				succeed, err := ex.Enqueue(mockC, taskcommon.Resource{})
 				assert.True(t, succeed)
 				assert.NoError(t, err)
 				assert.Equal(t, tc.expectedSlotUsage, ex.Slots())
@@ -207,7 +211,7 @@ func TestCompactionExecutor(t *testing.T) {
 		mockC.EXPECT().Compact().Return(result, nil)
 		mockC.EXPECT().Complete().Return()
 
-		succeed, err := ex.Enqueue(mockC)
+		succeed, err := ex.Enqueue(mockC, taskcommon.Resource{})
 		assert.True(t, succeed)
 		assert.NoError(t, err)
 
@@ -235,7 +239,7 @@ func TestCompactionExecutor(t *testing.T) {
 		mockC.EXPECT().Compact().Return(nil, merr.SegcoreError(2034, "mem allocate failed"))
 		mockC.EXPECT().Complete().Return()
 
-		succeed, err := ex.Enqueue(mockC)
+		succeed, err := ex.Enqueue(mockC, taskcommon.Resource{})
 		assert.True(t, succeed)
 		assert.NoError(t, err)
 
@@ -410,7 +414,7 @@ func TestCompactionExecutor(t *testing.T) {
 				mockC.EXPECT().GetSlotUsage().Return(int64(1))
 				mockC.EXPECT().GetChannelName().Return("ch1").Maybe()
 
-				ex.Enqueue(mockC)
+				ex.Enqueue(mockC, taskcommon.Resource{})
 			}(i)
 		}
 
@@ -431,7 +435,7 @@ func TestCompactionExecutor(t *testing.T) {
 		mockC.EXPECT().GetSlotUsage().Return(slotUsage).Times(2)
 		mockC.EXPECT().Complete().Return()
 
-		ex.Enqueue(mockC)
+		ex.Enqueue(mockC, taskcommon.Resource{})
 		assert.Equal(t, slotUsage, ex.Slots())
 
 		result := &datapb.CompactionPlanResult{PlanID: planID}
@@ -511,7 +515,7 @@ func TestCompactionExecutor(t *testing.T) {
 		mockC.EXPECT().Complete().Return()
 		mockC.EXPECT().GetCompactionType().Return(datapb.CompactionType_MixCompaction)
 
-		ex.Enqueue(mockC)
+		ex.Enqueue(mockC, taskcommon.Resource{})
 		ex.mu.RLock()
 		assert.Equal(t, datapb.CompactionTaskState_executing, ex.tasks[planID].state)
 		ex.mu.RUnlock()
@@ -575,7 +579,7 @@ func TestCompactionExecutor(t *testing.T) {
 			}
 			mockC.EXPECT().Compact().Return(result, nil)
 
-			succeed, err := ex.Enqueue(mockC)
+			succeed, err := ex.Enqueue(mockC, taskcommon.Resource{})
 			require.True(t, succeed)
 			require.NoError(t, err)
 
@@ -588,4 +592,93 @@ func TestCompactionExecutor(t *testing.T) {
 			assert.Equal(t, datapb.CompactionTaskState_completed, result.State)
 		}
 	})
+
+	t.Run("Test_Resource_Bookkeeping", func(t *testing.T) {
+		ex := NewExecutor()
+		mockC := NewMockCompactor(t)
+		mockC.EXPECT().GetPlanID().Return(int64(1))
+		mockC.EXPECT().GetSlotUsage().Return(int64(8))
+		mockC.EXPECT().Complete().Return()
+
+		_, err := ex.Enqueue(mockC, taskcommon.Resource{CPU: 2, Memory: 1 << 30})
+		assert.NoError(t, err)
+		assert.Equal(t, taskcommon.Resource{CPU: 2, Memory: 1 << 30}, ex.Resource())
+
+		// Completion releases exactly what enqueue booked, without asking the task again.
+		ex.completeTask(1, &datapb.CompactionPlanResult{PlanID: 1})
+		assert.Equal(t, taskcommon.Resource{}, ex.Resource())
+	})
+
+	t.Run("Test_Resource_Bookkeeping_OldCoordinator", func(t *testing.T) {
+		ex := NewExecutor()
+		mockC := NewMockCompactor(t)
+		mockC.EXPECT().GetPlanID().Return(int64(2))
+		mockC.EXPECT().GetSlotUsage().Return(int64(8))
+
+		// A task from a coordinator that predates the properties books nothing.
+		_, err := ex.Enqueue(mockC, taskcommon.Resource{})
+		assert.NoError(t, err)
+		assert.Equal(t, int64(8), ex.Slots())
+		assert.True(t, ex.Resource().IsZero())
+	})
+}
+
+func compactionHistogramCount(t *testing.T, h prometheus.Observer) uint64 {
+	t.Helper()
+	sample := &dto.Metric{}
+	require.NoError(t, h.(prometheus.Metric).Write(sample))
+	return sample.GetHistogram().GetSampleCount()
+}
+
+func TestCompactionAttemptLatency(t *testing.T) {
+	paramtable.Init()
+	q, run := metrics.DataNodeCompactionLatencyInQueue, metrics.DataNodeCompactionLatency
+	q.Reset()
+	run.Reset()
+	t.Cleanup(q.Reset)
+	t.Cleanup(run.Reset)
+	node := paramtable.GetStringNodeID()
+	for _, tc := range []struct {
+		kind    datapb.CompactionType
+		state   datapb.CompactionTaskState
+		err     error
+		outcome string
+	}{
+		{datapb.CompactionType_MixCompaction, datapb.CompactionTaskState_completed, nil, metrics.SuccessLabel},
+		{datapb.CompactionType_SortCompaction, datapb.CompactionTaskState_failed, nil, metrics.FailLabel},
+		{datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionTaskState_unknown, context.Canceled, metrics.CancelLabel},
+		{datapb.CompactionType_ClusteringCompaction, datapb.CompactionTaskState_unknown, context.DeadlineExceeded, "timeout"},
+		{datapb.CompactionType_BumpSchemaVersionCompaction, datapb.CompactionTaskState_unknown, errors.New("failed"), metrics.FailLabel},
+	} {
+		e := NewExecutor()
+		task := NewMockCompactor(t)
+		task.EXPECT().GetPlanID().Return(int64(7))
+		task.EXPECT().GetSlotUsage().Return(int64(1))
+		task.EXPECT().GetCollection().Return(int64(2))
+		task.EXPECT().GetChannelName().Return("c")
+		task.EXPECT().GetCompactionType().Return(tc.kind)
+		task.EXPECT().Compact().Return(&datapb.CompactionPlanResult{State: tc.state}, tc.err).Once()
+		task.EXPECT().Complete().Return().Once()
+		ok, err := e.Enqueue(task, taskcommon.Resource{})
+		require.NoError(t, err)
+		require.True(t, ok)
+		e.executeTask(<-e.taskCh)
+		require.EqualValues(t, 1, compactionHistogramCount(t, q.WithLabelValues(node, tc.kind.String(), "started")))
+		require.EqualValues(t, 1, compactionHistogramCount(t, run.WithLabelValues(node, tc.kind.String(), tc.outcome)))
+	}
+	e := NewExecutor()
+	task := NewMockCompactor(t)
+	kind := datapb.CompactionType_MixCompaction
+	task.EXPECT().GetPlanID().Return(int64(9))
+	task.EXPECT().GetSlotUsage().Return(int64(1))
+	task.EXPECT().GetCompactionType().Return(kind)
+	task.EXPECT().Complete().Return().Once()
+	ok, err := e.Enqueue(task, taskcommon.Resource{})
+	require.True(t, ok)
+	require.NoError(t, err)
+	e.cancelQueued()
+	e.executeTask(<-e.taskCh)
+	require.EqualValues(t, 1, compactionHistogramCount(t, q.WithLabelValues(node, kind.String(), metrics.CancelLabel)))
+	require.Zero(t, compactionHistogramCount(t, run.WithLabelValues(node, kind.String(), metrics.CancelLabel)))
+	require.Zero(t, e.Slots())
 }

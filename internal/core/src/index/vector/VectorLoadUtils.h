@@ -32,6 +32,7 @@
 #include "index/vector/VectorIndexValidDataUtils.h"
 #include "index/vector/VectorLoadParamUtils.h"
 #include "index/vector/VectorParamUtils.h"
+#include "knowhere/emb_list_utils.h"
 #include "nlohmann/json.hpp"
 
 namespace milvus::index::vector_load_params {
@@ -124,6 +125,7 @@ struct NormalizedLoadMetadata {
     std::optional<int64_t> runtime_dim;
     std::optional<int64_t> num_rows;
     std::optional<bool> nullable;
+    bool element_nullable{false};
     IdMapMmapFlags id_map_mmap;
     Config knowhere_config;
 };
@@ -211,6 +213,8 @@ ParseNormalizedLoadMetadata(const Config& params, LoadBackend backend) {
                   "vector indexes do not use scalar nested coordinates");
     }
     result.nullable = ReadBool(params, "nullable");
+    result.element_nullable =
+        ReadBool(params, ELEMENT_NULLABLE).value_or(false);
     result.index_type = vector_params::ReadRequiredString(
         params, INDEX_TYPE, "normalized vector parameter");
     result.metric_type = vector_params::ReadRequiredString(
@@ -230,6 +234,12 @@ ParseNormalizedLoadMetadata(const Config& params, LoadBackend backend) {
 inline void
 ParseVectorShapeMetadata(const Config& params, NormalizedLoadMetadata& result) {
     result.runtime_dim = ReadInt64(params, DIM_KEY);
+    // An all-null sparse segment has no term IDs to infer a dimension from.
+    // Accept the same unspecified dimension sentinel as the build adapter.
+    if (result.physical_type == DataType::VECTOR_SPARSE_U32_F32 &&
+        result.runtime_dim.value_or(-1) == -1) {
+        result.runtime_dim = 0;
+    }
     if (result.runtime_dim.has_value() &&
         (*result.runtime_dim < 0 ||
          (*result.runtime_dim == 0 &&
@@ -334,7 +344,14 @@ ValidateLoadedShape(const NormalizedLoadMetadata& params,
                     const Engine& engine,
                     LoadBackend backend) {
     const auto valid = InspectLoadedValidity(engine);
-    if (params.nullable.has_value()) {
+    // An element-level VECTOR_ARRAY index (non-embedding-list metric) keeps
+    // element-domain validity: present only for an element-nullable field and
+    // sized by logical elements, so neither the row nullability nor the row
+    // count describes it.
+    const bool element_level =
+        params.elem_type != DataType::NONE &&
+        !knowhere::get_el_metric_type(params.metric_type).has_value();
+    if (params.nullable.has_value() && !element_level) {
         const bool zero_rows = params.num_rows.value_or(-1) == 0;
         if ((!*params.nullable && valid.enabled) ||
             (*params.nullable && !valid.enabled && !zero_rows)) {
@@ -358,10 +375,15 @@ ValidateLoadedShape(const NormalizedLoadMetadata& params,
                   "validity-only disk vector artifact contains valid rows");
     }
     if (state == ArtifactState::EmptyEmbeddingList) {
-        const auto& offsets = engine.EmptyEmbListOffsets();
+        const auto offset_count = engine.EmptyEmbListOffsets().size();
+        // A 3.0 element-level index without validity uses {0} for zero
+        // elements even when its segment has parent rows.
+        const bool empty_element_marker = element_level && offset_count == 1;
         if (valid.enabled) {
-            if (static_cast<uint64_t>(valid.valid_count) + 1 !=
-                offsets.size()) {
+            const auto expected = static_cast<size_t>(valid.valid_count) + 1;
+            // Some 3.0 builders only wrote the initial zero. The bitmap
+            // describes the parent rows, so keep that marker compact.
+            if (offset_count != 1 && offset_count != expected) {
                 if (backend == LoadBackend::Memory) {
                     ThrowInfo(
                         DataFormatBroken,
@@ -372,9 +394,9 @@ ValidateLoadedShape(const NormalizedLoadMetadata& params,
                           "empty embedding-list offsets disagree with valid "
                           "parent rows");
             }
-        } else if (params.num_rows.has_value() &&
+        } else if (params.num_rows.has_value() && !empty_element_marker &&
                    static_cast<uint64_t>(*params.num_rows) + 1 !=
-                       offsets.size()) {
+                       offset_count) {
             if (backend == LoadBackend::Memory) {
                 ThrowInfo(UnexpectedError,
                           "runtime vector row count disagrees with empty "
@@ -400,14 +422,16 @@ ValidateLoadedShape(const NormalizedLoadMetadata& params,
                   engine.native_index.Count(),
                   valid.valid_count);
     }
-    // A normal embedding-list artifact is not compared with the row count:
-    // with an ordinary metric knowhere replaces the row validity by an
-    // element-domain identity map built from the vector count. The memory
-    // builder skips the same check for embedding lists.
-    const bool row_domain_validity =
-        params.elem_type == DataType::NONE || state != ArtifactState::Normal;
+    // Empty-list artifacts retain parent validity even under historical
+    // element-level metrics. Other element validity is not row-addressed.
+    // Normal disk indexes may not retain the complete logical row count.
+    const bool check_validity_rows =
+        (backend == LoadBackend::Memory &&
+         params.elem_type == DataType::NONE) ||
+        state == ArtifactState::EmptyEmbeddingList ||
+        (state != ArtifactState::Normal && !element_level);
     if (params.num_rows.has_value()) {
-        if (valid.enabled && row_domain_validity &&
+        if (valid.enabled && check_validity_rows &&
             valid.total_count != *params.num_rows) {
             if (backend == LoadBackend::Memory) {
                 ThrowInfo(UnexpectedError,

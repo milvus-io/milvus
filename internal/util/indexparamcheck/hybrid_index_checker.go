@@ -1,6 +1,8 @@
 package indexparamcheck
 
 import (
+	"strconv"
+
 	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -21,7 +23,7 @@ func (c *HYBRIDChecker) CheckTrain(dataType schemapb.DataType, elementType schem
 		if !exist {
 			return merr.WrapErrParameterMissing(common.JSONCastTypeKey, "json index must specify cast type")
 		}
-		if !lo.Contains(validHYBRIDJSONCastTypes, castType) {
+		if !lo.Contains(validHYBRIDJSONCastTypes, castType) && !IsJSONArrayCastType(castType) {
 			return merr.WrapErrParameterInvalidMsg("json_cast_type %v is not supported for HYBRID index", castType)
 		}
 		if err := checkJSONCastFunction(castType, params); err != nil {
@@ -36,12 +38,18 @@ func (c *HYBRIDChecker) CheckTrain(dataType schemapb.DataType, elementType schem
 				return merr.WrapErrParameterInvalidMsg("failed to check bitmap cardinality limit, should be larger than 0 and smaller than %d",
 					MaxBitmapCardinalityLimit)
 			}
+			if limit, err := strconv.Atoi(params[common.BitmapCardinalityLimitKey]); err == nil {
+				params[common.BitmapCardinalityLimitKey] = strconv.Itoa(limit)
+			}
 		}
 		return nil
 	}
 	if !CheckIntByRange(params, common.BitmapCardinalityLimitKey, 1, MaxBitmapCardinalityLimit) {
 		return merr.WrapErrParameterInvalidMsg("failed to check bitmap cardinality limit, should be larger than 0 and smaller than %d",
 			MaxBitmapCardinalityLimit)
+	}
+	if limit, err := strconv.Atoi(params[common.BitmapCardinalityLimitKey]); err == nil {
+		params[common.BitmapCardinalityLimitKey] = strconv.Itoa(limit)
 	}
 	return c.scalarIndexChecker.CheckTrain(dataType, elementType, params)
 }

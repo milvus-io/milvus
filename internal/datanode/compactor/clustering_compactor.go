@@ -294,7 +294,7 @@ func (t *clusteringCompactionTask) init() error {
 	t.logIDAlloc = logIDAlloc
 	t.segIDAlloc = segIDAlloc
 
-	var pkField *schemapb.FieldSchema
+	var pkField, clusteringKeyField *schemapb.FieldSchema
 	if t.plan.Schema == nil {
 		return merr.WrapErrIllegalCompactionPlan("empty schema in compactionPlan")
 	}
@@ -303,8 +303,16 @@ func (t *clusteringCompactionTask) init() error {
 			pkField = field
 		}
 		if field.GetFieldID() == t.plan.GetClusteringKeyField() {
-			t.clusteringKeyField = field
+			clusteringKeyField = field
 		}
+	}
+	// Required fields are an internal plan contract, so missing fields use
+	// ServiceInternal. The nil-schema check retains its legacy error code.
+	if pkField == nil {
+		return merr.WrapErrServiceInternalMsg("no primary key field found")
+	}
+	if clusteringKeyField == nil {
+		return merr.WrapErrServiceInternalMsg("clustering key field %d not found in compaction schema", t.plan.GetClusteringKeyField())
 	}
 
 	for _, function := range t.plan.Schema.Functions {
@@ -314,6 +322,7 @@ func (t *clusteringCompactionTask) init() error {
 	}
 
 	t.primaryKeyField = pkField
+	t.clusteringKeyField = clusteringKeyField
 	t.ttlFieldID = getTTLFieldID(t.plan.GetSchema())
 	t.isVectorClusteringKey = typeutil.IsVectorType(t.clusteringKeyField.DataType)
 	t.currentTime = time.Now()
@@ -390,9 +399,6 @@ func (t *clusteringCompactionTask) Compact() (*datapb.CompactionPlanResult, erro
 		Channel:  t.plan.GetChannel(),
 	}
 
-	metrics.DataNodeCompactionLatency.
-		WithLabelValues(paramtable.GetStringNodeID(), t.plan.GetType().String()).
-		Observe(float64(t.tr.ElapseSpan().Milliseconds()))
 	mlog.Info(context.TODO(), "Clustering compaction finished", mlog.Duration("elapse", t.tr.ElapseSpan()), mlog.Int64("flushTimes", t.flushCount.Load()))
 	// clear the buffer cache
 	t.keyToBufferFunc = nil
@@ -417,12 +423,7 @@ func (t *clusteringCompactionTask) getScalarAnalyzeResult(ctx context.Context) e
 			fieldStats.UpdateMinMax(storage.NewScalarFieldValue(t.clusteringKeyField.DataType, key))
 		}
 
-		alloc := NewCompactionAllocator(t.segIDAlloc, t.logIDAlloc)
-		writer, err := NewMultiSegmentWriter(ctx, t.binlogIO, alloc,
-			t.plan.GetMaxSize(), t.plan.GetSchema(), t.compactionParams, t.plan.MaxSegmentRows,
-			t.partitionID, t.collectionID, t.plan.Channel, 100,
-			t.getWriterOpts()...,
-		)
+		writer, err := t.newBucketWriter(ctx)
 		if err != nil {
 			return err
 		}
@@ -440,12 +441,7 @@ func (t *clusteringCompactionTask) getScalarAnalyzeResult(ctx context.Context) e
 			return err
 		}
 
-		alloc := NewCompactionAllocator(t.segIDAlloc, t.logIDAlloc)
-		writer, err := NewMultiSegmentWriter(ctx, t.binlogIO, alloc,
-			t.plan.GetMaxSize(), t.plan.GetSchema(), t.compactionParams, t.plan.MaxSegmentRows,
-			t.partitionID, t.collectionID, t.plan.Channel, 100,
-			t.getWriterOpts()...,
-		)
+		writer, err := t.newBucketWriter(ctx)
 		if err != nil {
 			return err
 		}
@@ -500,12 +496,7 @@ func (t *clusteringCompactionTask) generatedVectorPlan(ctx context.Context, buff
 
 		fieldStats.SetVectorCentroids(centroidValues...)
 
-		alloc := NewCompactionAllocator(t.segIDAlloc, t.logIDAlloc)
-		writer, err := NewMultiSegmentWriter(ctx, t.binlogIO, alloc,
-			t.plan.GetMaxSize(), t.plan.GetSchema(), t.compactionParams, t.plan.MaxSegmentRows,
-			t.partitionID, t.collectionID, t.plan.Channel, 100,
-			t.getWriterOpts()...,
-		)
+		writer, err := t.newBucketWriter(ctx)
 		if err != nil {
 			return err
 		}
@@ -718,11 +709,21 @@ func (t *clusteringCompactionTask) mappingSegment(
 			return err
 		}
 
-		pkColumn := r.Column(t.primaryKeyField.GetFieldID())
+		// clusteringScalarValue checks nil columns for PK, TTL, and scalar
+		// clustering keys; their lookup booleans are intentionally ignored.
+		// Timestamp is read directly, so validate its presence and type here.
+		pkColumn, _ := storage.TryRecordColumn(r, t.primaryKeyField.GetFieldID())
 		ts, exists := storage.TryRecordColumn(r, common.TimeStampField)
 		tsColumn, ok := ts.(*array.Int64)
 		if !exists || !ok {
 			return merr.WrapErrServiceInternalMsg("timestamp field is not an int64 column in clustering compaction record")
+		}
+		var ttlColumn, clusteringKeyColumn arrow.Array
+		if hasTTLField {
+			ttlColumn, _ = storage.TryRecordColumn(r, t.ttlFieldID)
+		}
+		if !t.isVectorClusteringKey {
+			clusteringKeyColumn, _ = storage.TryRecordColumn(r, t.clusteringKeyField.GetFieldID())
 		}
 		for row := 0; row < r.Len(); row++ {
 			select {
@@ -737,7 +738,7 @@ func (t *clusteringCompactionTask) mappingSegment(
 			}
 			expireTs := int64(-1)
 			if hasTTLField {
-				value, err := clusteringScalarValue(r.Column(t.ttlFieldID), ttlField, row)
+				value, err := clusteringScalarValue(ttlColumn, ttlField, row)
 				if err != nil {
 					return err
 				}
@@ -753,7 +754,7 @@ func (t *clusteringCompactionTask) mappingSegment(
 			if t.isVectorClusteringKey {
 				clusterBuffer = t.offsetToBufferFunc(offset, mappingStats.GetCentroidIdMapping())
 			} else {
-				key, err := clusteringScalarValue(r.Column(t.clusteringKeyField.FieldID), t.clusteringKeyField, row)
+				key, err := clusteringScalarValue(clusteringKeyColumn, t.clusteringKeyField, row)
 				if err != nil {
 					return err
 				}
@@ -798,6 +799,9 @@ func (t *clusteringCompactionTask) mappingSegment(
 // clusteringScalarValue reads only the routing/filter columns. Keep null and
 // default-value semantics consistent with the scalar analysis deserializer.
 func clusteringScalarValue(column arrow.Array, field *schemapb.FieldSchema, row int) (any, error) {
+	if column == nil {
+		return nil, merr.WrapErrServiceInternalMsg("missing required column for field %d in clustering compaction", field.GetFieldID())
+	}
 	if column.IsNull(row) {
 		if field.GetDefaultValue() != nil {
 			return storage.GetDefaultValue(field), nil
@@ -1034,6 +1038,11 @@ func (t *clusteringCompactionTask) scalarAnalyzeSegment(
 	}
 
 	pkIter := storage.NewDeserializeReader(rr, func(r storage.Record, v []*storage.Value) error {
+		for _, field := range selectedFields {
+			if column, ok := storage.TryRecordColumn(r, field.GetFieldID()); !ok || column == nil {
+				return merr.WrapErrServiceInternalMsg("missing clustering analyze column for field %d", field.GetFieldID())
+			}
+		}
 		return storage.ValueDeserializerWithSelectedFields(r, v, selectedFields, true)
 	})
 	defer pkIter.Close()
@@ -1127,6 +1136,24 @@ func (t *clusteringCompactionTask) generatedScalarPlan(maxRows, preferRows int64
 	}
 	buckets = append(buckets, currentBucket)
 	return buckets
+}
+
+// newBucketWriter creates the writer of one bucket. The writer cuts an output
+// segment on bytes (plan.MaxSize) and, under the row cap, on rows: one key
+// with more rows than the bucket budget, or the null bucket, would otherwise
+// become one segment above the cap.
+func (t *clusteringCompactionTask) newBucketWriter(ctx context.Context) (*MultiSegmentWriter, error) {
+	alloc := NewCompactionAllocator(t.segIDAlloc, t.logIDAlloc)
+	writer, err := NewMultiSegmentWriter(ctx, t.binlogIO, alloc,
+		t.plan.GetMaxSize(), t.plan.GetSchema(), t.compactionParams, t.plan.MaxSegmentRows,
+		t.partitionID, t.collectionID, t.plan.Channel, 100,
+		t.getWriterOpts()...,
+	)
+	if err != nil {
+		return nil, err
+	}
+	writer.SetSegmentMaxRows(t.compactionParams.SegmentMaxRows)
+	return writer, nil
 }
 
 func (t *clusteringCompactionTask) switchPolicyForScalarPlan(totalRows int64, keys []interface{}, dict map[interface{}]int64) [][]interface{} {

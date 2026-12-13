@@ -2,134 +2,203 @@ package viewquery
 
 import (
 	"context"
+	"io"
+	"sync/atomic"
 
-	"golang.org/x/sync/errgroup"
+	"github.com/cockroachdb/errors"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/milvus-io/milvus/internal/views/qviews"
+	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
+	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/stage"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-// Server implements ViewQueryService as a thin provider+scheduler adapter.
-type Server struct {
+// Framework serves unary and streaming Phase 2 RPCs for either role.
+type Framework struct {
 	viewpb.UnimplementedViewQueryServiceServer
-	provider  TaskProvider
-	scheduler Scheduler
+	execution  nodeExecution
+	activeRPCs atomic.Int64
+}
+type nodeExecution interface {
+	search(context.Context, *viewpb.SearchOnViewRequest) (*internalpb.SearchResults, error)
+	query(context.Context, *viewpb.QueryOnViewRequest) (*internalpb.RetrieveResults, error)
+	statistics(context.Context, *viewpb.StatisticsOnViewRequest) (int64, error)
 }
 
-func NewServer(provider TaskProvider, scheduler Scheduler) *Server {
-	return &Server{
-		provider:  provider,
-		scheduler: scheduler,
+// enterRPC counts each Phase 2 RPC through its final response, including stream sends.
+func (s *Framework) enterRPC() error {
+	limit := paramtable.Get().QueryNodeCfg.MaxUnsolvedQueueSize.GetAsInt64()
+	for {
+		active := s.activeRPCs.Load()
+		if limit > 0 && active >= limit {
+			return merr.WrapErrTooManyRequests(int32(limit), "QueryView RPC concurrency limit reached")
+		}
+		if s.activeRPCs.CompareAndSwap(active, active+1) {
+			return nil
+		}
 	}
 }
 
-func (s *Server) SearchOnView(ctx context.Context, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+func (s *Framework) StatisticsOnView(ctx context.Context, req *viewpb.StatisticsOnViewRequest) (*viewpb.StatisticsOnViewResponse, error) {
+	if err := s.enterRPC(); err != nil {
+		return nil, err
+	}
+	defer s.activeRPCs.Add(-1)
+	if err := validateCommonRequestShape(req.GetShardId(), req.GetVersion(), req.GetMvcc()); err != nil {
+		return nil, err
+	}
+	rows, err := s.execution.statistics(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return &viewpb.StatisticsOnViewResponse{RowCount: rows}, nil
+}
+
+func (s *Framework) SearchOnView(ctx context.Context, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+	if err := s.enterRPC(); err != nil {
+		return nil, err
+	}
+	defer s.activeRPCs.Add(-1)
+	return s.searchOnView(ctx, req)
+}
+
+func (s *Framework) searchOnView(ctx context.Context, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 	if err := validateSearchRequest(req); err != nil {
 		return nil, err
 	}
-	var (
-		result *internalpb.SearchResults
-		err    error
-	)
-	if req.GetLegacyReq().GetIsAdvanced() {
-		result, err = s.executeAdvancedSearch(ctx, req)
-	} else {
-		result, err = s.executeSearch(ctx, req, req.GetLegacyReq())
-	}
+	result, err := s.execution.search(ctx, req)
 	if err != nil {
-		return nil, toRPCError(err)
+		return nil, err
 	}
 	return &viewpb.SearchOnViewResponse{LegacyResults: result}, nil
 }
 
-func (s *Server) executeAdvancedSearch(ctx context.Context, req *viewpb.SearchOnViewRequest) (*internalpb.SearchResults, error) {
-	legacyReq := req.GetLegacyReq()
-	subRequests, err := BuildSubSearchRequests(legacyReq)
+func (s *Framework) SearchOnViewStream(stream viewpb.ViewQueryService_SearchOnViewStreamServer) error {
+	if err := s.enterRPC(); err != nil {
+		return err
+	}
+	defer s.activeRPCs.Add(-1)
+	initial, err := stream.Recv()
 	if err != nil {
-		return nil, err
+		if errors.Is(err, io.EOF) {
+			return status.Error(codes.InvalidArgument, "SearchOnViewStream requires an initial request")
+		}
+		return err
+	}
+	request := initial.GetRequest()
+	if request == nil {
+		if initial.GetInterrupt() != nil {
+			return status.Error(codes.Unimplemented, "SearchOnViewStream interrupt is not implemented")
+		}
+		return status.Error(codes.InvalidArgument, "SearchOnViewStream first message must contain a request")
+	}
+	legacyRequest := request.GetLegacyReq()
+	if legacyRequest == nil ||
+		legacyRequest.GetIsAdvanced() ||
+		len(legacyRequest.GetSubReqs()) > 0 {
+		return status.Error(codes.InvalidArgument, "SearchOnViewStream supports Plain ANN Search and Search Group By only")
 	}
 
-	results := make([]*internalpb.SearchResults, len(subRequests))
-	group, groupCtx := errgroup.WithContext(ctx)
-	for index := range subRequests {
-		group.Go(func() error {
-			if legacyReq.GetSubReqs()[index].GetSkip() {
-				results[index] = emptySearchResults(subRequests[index])
-				return nil
-			}
-			result, err := s.executeSearch(groupCtx, req, subRequests[index])
-			if err != nil {
-				return err
-			}
-			if result == nil {
-				return merr.WrapErrServiceInternalMsg("hybrid sub-search %d returned a nil result", index)
-			}
-			if !merr.Ok(result.GetStatus()) {
-				return merr.Error(result.GetStatus())
-			}
-			results[index] = result
-			return nil
-		})
+	response, err := s.searchOnView(stream.Context(), request)
+	if err != nil {
+		return err
 	}
-	if err := group.Wait(); err != nil {
-		return nil, err
+	chunkBytes := int(request.GetStreamChunkBytes())
+	chunks, err := searchreducestream.SplitSearchResult(response.GetLegacyResults(), chunkBytes)
+	if err != nil {
+		return status.Errorf(codes.Internal, "split SearchOnView result: %v", err)
 	}
-	return assembleAdvancedSearchResults(results), nil
+	for _, chunk := range chunks {
+		if err := stream.Send(&viewpb.SearchOnViewStreamResponse{
+			Payload: &viewpb.SearchOnViewStreamResponse_Chunk{Chunk: chunk},
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-func (s *Server) executeSearch(ctx context.Context, req *viewpb.SearchOnViewRequest, searchReq *internalpb.SearchRequest) (*internalpb.SearchResults, error) {
-	tasks, err := s.provider.AcquireSearchSegmentTasks(
-		ctx,
-		qviews.FromProtoShardID(req.GetShardId()),
-		qviews.FromProtoQueryViewVersion(req.GetVersion()),
-		req.GetMvcc(),
-		searchReq,
-	)
-	if err != nil {
+func (s *Framework) QueryOnView(ctx context.Context, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
+	if err := s.enterRPC(); err != nil {
 		return nil, err
 	}
-	defer tasks.Release()
-	if len(tasks.Tasks()) == 0 {
-		return emptySearchResults(searchReq), nil
-	}
-
-	result, err := s.scheduler.Search(ctx, tasks)
-	if err != nil {
-		return nil, err
-	}
-	return result, nil
+	defer s.activeRPCs.Add(-1)
+	return s.queryOnView(ctx, req)
 }
 
-func (s *Server) QueryOnView(ctx context.Context, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
+func (s *Framework) queryOnView(ctx context.Context, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
 	if err := validateQueryRequest(req); err != nil {
 		return nil, err
 	}
-	tasks, err := s.provider.AcquireQuerySegmentTasks(
-		ctx,
-		qviews.FromProtoShardID(req.GetShardId()),
-		qviews.FromProtoQueryViewVersion(req.GetVersion()),
-		req.GetMvcc(),
-		req.GetLegacyReq(),
-	)
+	result, err := s.execution.query(ctx, req)
 	if err != nil {
-		return nil, toRPCError(err)
-	}
-	defer tasks.Release()
-	if len(tasks.Tasks()) == 0 {
-		return &viewpb.QueryOnViewResponse{LegacyResults: emptyQueryResults()}, nil
-	}
-
-	result, err := s.scheduler.Query(ctx, tasks)
-	if err != nil {
-		return nil, toRPCError(err)
+		return nil, err
 	}
 	return &viewpb.QueryOnViewResponse{LegacyResults: result}, nil
 }
 
-func (s *Server) RequeryOnView(context.Context, *viewpb.RequeryOnViewRequest) (*viewpb.RequeryOnViewResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "RequeryOnView is not implemented")
+func subSelection(req *viewpb.SearchOnViewRequest, index int) *viewpb.SegmentSelection {
+	if len(req.GetSubSelections()) != 0 {
+		return req.GetSubSelections()[index]
+	}
+	return req.GetSegmentSelection()
+}
+
+var (
+	workerQueryOptimize = stage.New("worker", "query_acquire", "local_optimize")
+	workerQueryTotal    = stage.New("worker", "Search", "total")
+	workerQueryAcquire  = stage.New("worker", "Search", "acquire_tasks")
+	workerQueryExecute  = stage.New("worker", "Search", "execute_tasks")
+)
+
+func (s *Framework) QueryOnViewStream(stream viewpb.ViewQueryService_QueryOnViewStreamServer) error {
+	if err := s.enterRPC(); err != nil {
+		return err
+	}
+	defer s.activeRPCs.Add(-1)
+	initial, err := stream.Recv()
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return status.Error(codes.InvalidArgument, "QueryOnViewStream requires an initial request")
+		}
+		return err
+	}
+	request := initial.GetRequest()
+	if request == nil {
+		if initial.GetInterrupt() != nil {
+			return status.Error(codes.Unimplemented, "QueryOnViewStream interrupt is not implemented")
+		}
+		return status.Error(codes.InvalidArgument, "QueryOnViewStream first message must contain a request")
+	}
+	legacyRequest := request.GetLegacyReq()
+	hasAggregation := len(legacyRequest.GetGroupByFieldIds()) > 0 || len(legacyRequest.GetAggregates()) > 0
+	unlimited := legacyRequest.GetLimit() == typeutil.Unlimited && len(legacyRequest.GetOrderByFields()) == 0
+	if legacyRequest == nil || legacyRequest.GetIsCount() ||
+		(!hasAggregation && legacyRequest.GetLimit() <= 0 && !unlimited) {
+		return status.Error(codes.InvalidArgument, "unsupported QueryOnViewStream request or limit")
+	}
+
+	response, err := s.queryOnView(stream.Context(), request)
+	if err != nil {
+		return err
+	}
+	chunkBytes := int(request.GetStreamChunkBytes())
+	chunks, err := queryreducestream.SplitRetrieveResult(response.GetLegacyResults(), chunkBytes)
+	if err != nil {
+		return status.Errorf(codes.Internal, "split QueryOnView result: %v", err)
+	}
+	for _, chunk := range chunks {
+		if err := stream.Send(&viewpb.QueryOnViewStreamResponse{
+			Payload: &viewpb.QueryOnViewStreamResponse_Chunk{Chunk: chunk},
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }

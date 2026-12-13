@@ -66,7 +66,7 @@ var (
 			Help:      "number of collections",
 		}, []string{})
 
-	DataCoordSizeStoredL0Segment = prometheus.NewHistogramVec(
+	DataCoordSizeStoredL0Segment = newCollectionHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.DataCoordRole,
@@ -77,7 +77,7 @@ var (
 			collectionIDLabelName,
 		})
 
-	DataCoordL0DeleteEntriesNum = prometheus.NewGaugeVec(
+	DataCoordL0DeleteEntriesNum = newCollectionGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.DataCoordRole,
@@ -86,9 +86,9 @@ var (
 		}, []string{
 			databaseLabelName,
 			collectionIDLabelName,
-		})
+		}, collectionGaugeAggregateSum)
 
-	DataCoordL0DeltalogFileNum = prometheus.NewGaugeVec(
+	DataCoordL0DeltalogFileNum = newCollectionGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.DataCoordRole,
@@ -97,7 +97,7 @@ var (
 		}, []string{
 			databaseLabelName,
 			collectionIDLabelName,
-		})
+		}, collectionGaugeAggregateSum)
 
 	// DataCoordSegmentDeltalogFileCount publishes summary-style quantiles
 	// (0.5/0.9/0.99/1.0) of the per-segment deltalog file count over healthy
@@ -113,7 +113,9 @@ var (
 	// delete-driven compaction, while p50/p90 rising toward the threshold
 	// reveals a same-batch cohort building up toward a synchronized
 	// compaction wave (a lone dirty segment leaves them unmoved).
-	DataCoordSegmentDeltalogFileCount = prometheus.NewGaugeVec(
+	// Quantiles do not add up across collections, so aggregate mode suppresses
+	// this gauge and the two below.
+	DataCoordSegmentDeltalogFileCount = newCollectionGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.DataCoordRole,
@@ -125,9 +127,9 @@ var (
 			collectionIDLabelName,
 			segmentLevelLabelName,
 			quantileLabelName,
-		})
+		}, collectionGaugeAggregateDisabled)
 
-	DataCoordSegmentDeltalogSize = prometheus.NewGaugeVec(
+	DataCoordSegmentDeltalogSize = newCollectionGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.DataCoordRole,
@@ -140,9 +142,9 @@ var (
 			collectionIDLabelName,
 			segmentLevelLabelName,
 			quantileLabelName,
-		})
+		}, collectionGaugeAggregateDisabled)
 
-	DataCoordSegmentDeletedRowsRatio = prometheus.NewGaugeVec(
+	DataCoordSegmentDeletedRowsRatio = newCollectionGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.DataCoordRole,
@@ -156,11 +158,11 @@ var (
 			collectionIDLabelName,
 			segmentLevelLabelName,
 			quantileLabelName,
-		})
+		}, collectionGaugeAggregateDisabled)
 
 	// DataCoordNumStoredRows all metrics will be cleaned up after removing matched collectionID and
 	// segment state labels in CleanupDataCoordNumStoredRows method.
-	DataCoordNumStoredRows = prometheus.NewGaugeVec(
+	DataCoordNumStoredRows = newCollectionGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.DataCoordRole,
@@ -171,9 +173,9 @@ var (
 			collectionIDLabelName,
 			collectionName,
 			segmentStateLabelName,
-		})
+		}, collectionGaugeAggregateSum)
 
-	DataCoordBulkVectors = prometheus.NewCounterVec(
+	DataCoordBulkVectors = newCollectionCounterVec(
 		prometheus.CounterOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.DataCoordRole,
@@ -195,7 +197,7 @@ var (
 			channelNameLabelName,
 		})
 
-	DataCoordCheckpointUnixSeconds = prometheus.NewGaugeVec(
+	DataCoordCheckpointUnixSeconds = newVChannelGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.DataCoordRole,
@@ -204,9 +206,9 @@ var (
 		}, []string{
 			nodeIDLabelName,
 			channelNameLabelName,
-		})
+		}, collectionGaugeAggregateDisabled)
 
-	DataCoordStoredBinlogSize = prometheus.NewGaugeVec(
+	DataCoordStoredBinlogSize = newCollectionGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.DataCoordRole,
@@ -216,8 +218,8 @@ var (
 			databaseLabelName,
 			collectionIDLabelName,
 			segmentStateLabelName,
-		})
-	DataCoordSegmentBinLogFileCount = prometheus.NewGaugeVec(
+		}, collectionGaugeAggregateSum)
+	DataCoordSegmentBinLogFileCount = newCollectionGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.DataCoordRole,
@@ -225,9 +227,9 @@ var (
 			Help:      "number of binlog files for each segment",
 		}, []string{
 			collectionIDLabelName,
-		})
+		}, collectionGaugeAggregateSum)
 
-	DataCoordStoredIndexFilesSize = prometheus.NewGaugeVec(
+	DataCoordStoredIndexFilesSize = newCollectionGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.DataCoordRole,
@@ -237,7 +239,7 @@ var (
 			databaseLabelName,
 			collectionName,
 			collectionIDLabelName,
-		})
+		}, collectionGaugeAggregateDisabled)
 
 	DataCoordDmlChannelNum = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
@@ -270,7 +272,31 @@ var (
 			statusLabelName,
 		})
 
-	DataCoordCompactionLatency = prometheus.NewHistogramVec(
+	DataCoordPKIndexCompactionTaskNum = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "pkindex_compaction_task_num",
+			Help:      "number of primary key index compaction tasks in flight",
+		})
+
+	DataCoordPKIndexCompactionTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "pkindex_compaction_total",
+			Help:      "number of primary key index compactions that ended, by rule and result",
+		}, []string{"rule", "result"})
+
+	DataCoordPKIndexCompactionBytes = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "pkindex_compaction_bytes_total",
+			Help:      "bytes of primary key index tables that compactions read (in) and wrote (out)",
+		}, []string{"direction"})
+
+	DataCoordCompactionLatency = newVChannelHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.DataCoordRole,
@@ -394,13 +420,13 @@ var (
 
 	// IndexTaskNum records the number of index tasks of each type.
 	// Deprecated: please ues TaskNum after v2.5.5.
-	IndexTaskNum = prometheus.NewGaugeVec(
+	IndexTaskNum = newCollectionGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.DataCoordRole,
 			Name:      "index_task_count",
 			Help:      "number of index tasks of each type",
-		}, []string{collectionIDLabelName, indexTaskStatusLabelName})
+		}, []string{collectionIDLabelName, indexTaskStatusLabelName}, collectionGaugeAggregateDisabled)
 
 	// IndexNodeNum records the number of IndexNodes managed by IndexCoord.
 	IndexNodeNum = prometheus.NewGaugeVec(
@@ -504,17 +530,34 @@ var (
 			Help:      "number of tasks in global scheduler",
 		}, []string{TaskTypeLabel, TaskStateLabel})
 
+	DataCoordSnapshotCount = newCollectionGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "snapshot_count",
+			Help:      "number of snapshots visible to ListSnapshots",
+		}, []string{collectionIDLabelName}, collectionGaugeAggregateSum)
+
+	DataCoordSnapshotCreateDuration = newCollectionHistogramVec(
+		prometheus.HistogramOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "snapshot_create_duration_seconds",
+			Help:      "duration of DataCoord CreateSnapshot requests for valid collections, in seconds",
+			Buckets:   prometheus.ExponentialBuckets(0.001, 2, 22),
+		}, []string{collectionIDLabelName, statusLabelName})
+
 	// DataCoordSnapshotActivePins records the number of active (un-expired) pins
 	// held on source snapshots — primarily by restore jobs. Lets operators see
 	// which snapshots are currently protected from drop, flag drift vs. active
 	// CopySegmentJob count, and spot TTL expiry approaching for long-running restores.
-	DataCoordSnapshotActivePins = prometheus.NewGaugeVec(
+	DataCoordSnapshotActivePins = newCollectionGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.DataCoordRole,
 			Name:      "snapshot_active_pins",
 			Help:      "number of active (un-expired) pins on a given source snapshot",
-		}, []string{collectionIDLabelName, "snapshot_name"})
+		}, []string{collectionIDLabelName, "snapshot_name"}, collectionGaugeAggregateDisabled)
 
 	DataCoordSnapshotExportActiveJobs = prometheus.NewGauge(
 		prometheus.GaugeOpts{
@@ -532,6 +575,29 @@ var (
 			Help:      "number of snapshot export jobs that reached a terminal state",
 		}, []string{statusLabelName})
 
+	// DataCoordManifestIndexBackfillPending is the number of historical
+	// finished StorageV3 SegmentIndex catalog rows still eligible to move into
+	// segment manifests. The scan recomputes it from in-memory durable-placement
+	// state on every tick.
+	DataCoordManifestIndexBackfillPending = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "manifest_index_backfill_pending_records",
+			Help:      "number of finished StorageV3 segment index catalog records waiting to move into segment manifests",
+		})
+
+	// DataCoordManifestIndexBackfillRecords counts individual record migration
+	// attempts. A persistently increasing failed label means the optional
+	// migration is not converging; stale and skipped are self-healing races.
+	DataCoordManifestIndexBackfillRecords = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "manifest_index_backfill_records_total",
+			Help:      "number of segment index catalog records handled by manifest backfill, by outcome",
+		}, []string{statusLabelName})
+
 	DataCoordSnapshotExportJobLatency = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: milvusNamespace,
@@ -544,6 +610,7 @@ var (
 
 // RegisterDataCoord registers DataCoord metrics
 func RegisterDataCoord(registry *prometheus.Registry) {
+	registry.MustRegister(DataCoordQuotaCacheWork, DataCoordQuotaCachePending)
 	registry.MustRegister(DataCoordNumDataNodes)
 	registry.MustRegister(DataCoordNumSegments)
 	registry.MustRegister(DataCoordNumCollections)
@@ -558,6 +625,9 @@ func RegisterDataCoord(registry *prometheus.Registry) {
 	registry.MustRegister(DataCoordCompactedSegmentSize)
 	registry.MustRegister(DataCoordCompactionTaskNum)
 	registry.MustRegister(DataCoordCompactionLatency)
+	registry.MustRegister(DataCoordPKIndexCompactionTaskNum)
+	registry.MustRegister(DataCoordPKIndexCompactionTotal)
+	registry.MustRegister(DataCoordPKIndexCompactionBytes)
 	registry.MustRegister(ImportJobLatency)
 	registry.MustRegister(ImportTaskLatency)
 	registry.MustRegister(DataCoordSizeStoredL0Segment)
@@ -583,10 +653,14 @@ func RegisterDataCoord(registry *prometheus.Registry) {
 	registry.MustRegister(IndexStatsTaskNum)
 	registry.MustRegister(TaskVersion)
 	registry.MustRegister(TaskNumInGlobalScheduler)
+	registry.MustRegister(DataCoordSnapshotCount)
+	registry.MustRegister(DataCoordSnapshotCreateDuration)
 	registry.MustRegister(DataCoordSnapshotActivePins)
 	registry.MustRegister(DataCoordSnapshotExportActiveJobs)
 	registry.MustRegister(DataCoordSnapshotExportTerminalJobs)
 	registry.MustRegister(DataCoordSnapshotExportJobLatency)
+	registry.MustRegister(DataCoordManifestIndexBackfillPending)
+	registry.MustRegister(DataCoordManifestIndexBackfillRecords)
 	registerStreamingCoord(registry)
 }
 
@@ -613,6 +687,9 @@ func CleanupDataCoordWithCollectionID(collectionID int64) {
 		collectionIDLabelName: fmt.Sprint(collectionID),
 	})
 	DataCoordL0DeleteEntriesNum.DeletePartialMatch(prometheus.Labels{
+		collectionIDLabelName: fmt.Sprint(collectionID),
+	})
+	DataCoordSnapshotCreateDuration.DeletePartialMatch(prometheus.Labels{
 		collectionIDLabelName: fmt.Sprint(collectionID),
 	})
 	CleanupDataCoordDeltalogMetrics(fmt.Sprint(collectionID))

@@ -9,10 +9,15 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
+#include "index/test_utils/IndexCacheTestUtils.h"
+
+#include <arrow/builder.h>
 #include <gtest/gtest.h>
 
 #include <array>
 #include <filesystem>
+#include <functional>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -33,7 +38,9 @@
 #include "index/contracts/query/IJsonIndexReader.h"
 #include "index/contracts/query/INgramReader.h"
 #include "index/contracts/query/INullReader.h"
+#include "index/contracts/query/IPatternMatchReader.h"
 #include "index/contracts/query/IScalarPredicateReader.h"
+#include "index/scalar/ScalarIndexUtils.h"
 #include "index/scalar/json/JsonProjectedIndexLoad.h"
 #include "indexbuilder/BuildSession.h"
 #include "indexbuilder/IndexBuildCapiAdapter.h"
@@ -115,19 +122,154 @@ class ScalarBuildSessionTest : public ::testing::Test {
             {stats.Files()[0].file_name}, context);
         const auto resolved_family =
             index::ResolvePackedLoadFamily(family, source.Metadata(), params);
-        // Cold-load planning annotates typed JSON completeness, as the sealed
-        // index translator does before opening the reader.
+        // Match the sealed translator's typed JSON completeness annotation.
         storage::LoadOptions options;
+        options.params = params;
         options.params = index::AnnotateJsonProjectionCompleteness(
             params, source.Directory(), source.Metadata());
         return index::LoaderRegistry::Instance()
             .Lookup(resolved_family)
             .Load({index::OpenedIndexSource{std::move(source)},
-                   std::move(options)});
+                   std::move(options),
+                   milvus::index::test::TestIndexCacheConfig()})
+            ->CreateReader(nullptr);
     }
 
     std::shared_ptr<storage::LocalDirectory> root_;
 };
+
+TEST_F(ScalarBuildSessionTest, LowVersionFmPublishesPackedArtifact) {
+    const std::vector<std::string> values{"alpha", "beta", ""};
+    constexpr uint8_t validity = 0b00000011;
+    auto info = Info(DataType::VARCHAR, index::FMINDEX_INDEX_TYPE);
+    info.set_current_scalar_index_version(0);
+    info.set_num_rows(values.size());
+    info.mutable_field_schema()->set_nullable(true);
+    auto prepared = AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex);
+    ASSERT_EQ(prepared.request.output.generation, storage::Generation::V3);
+    auto data = storage::CreateFieldData(
+        DataType::VARCHAR, DataType::NONE, true, 1, values.size());
+    data->FillFieldData(values.data(), &validity, values.size(), 0);
+    info.add_insert_files(WriteBinlog(prepared.file_manager_context, data));
+    auto reader =
+        BuildAndLoad(AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex));
+    ASSERT_NE(reader, nullptr);
+    const auto* patterns =
+        dynamic_cast<const index::IPatternMatchReader*>(reader.get());
+    const auto* nulls = dynamic_cast<const index::INullReader*>(reader.get());
+    ASSERT_NE(patterns, nullptr);
+    ASSERT_NE(nulls, nullptr);
+    const auto hits =
+        patterns->PatternMatch("alp", index::PatternOp::PrefixMatch);
+    ASSERT_EQ(hits.size(), values.size());
+    EXPECT_EQ(hits.count(), 1);
+    EXPECT_TRUE(hits[0]);
+    const auto is_null = nulls->IsNull();
+    ASSERT_EQ(is_null.size(), values.size());
+    EXPECT_EQ(is_null.count(), 1);
+    EXPECT_TRUE(is_null[2]);
+}
+
+template <typename T>
+class BsiBuildSessionTest : public ScalarBuildSessionTest {};
+using BsiTypes = ::testing::Types<int8_t, int16_t, int32_t, int64_t>;
+TYPED_TEST_SUITE(BsiBuildSessionTest, BsiTypes);
+
+// A BSI index goes through the same build session, published file and packed
+// loader as the other scalar indexes. The reloaded index answers like a scan
+// of the source rows, including the extrema of the type and NULL rows.
+TYPED_TEST(BsiBuildSessionTest, ReloadedIndexAnswersLikeAScan) {
+    using T = TypeParam;
+    constexpr T lowest = std::numeric_limits<T>::min();
+    constexpr T highest = std::numeric_limits<T>::max();
+    // Rows 3 and 6 are NULL; 7 is held by a NULL row only.
+    const std::vector<T> values{
+        lowest, -1, 0, 7, 1, highest, 0, highest, lowest, 42};
+    const std::array<uint8_t, 2> validity{0b10110111, 0b00000011};
+    const auto is_valid = [](size_t row) { return row != 3 && row != 6; };
+    const DataType type = index::CppDataType<T>();
+
+    auto info = this->Info(type, index::BSI_INDEX_TYPE);
+    // The artifact is packed V3 for every scalar index engine version.
+    info.set_current_scalar_index_version(0);
+    info.set_num_rows(values.size());
+    info.mutable_field_schema()->set_nullable(true);
+    auto prepared = AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex);
+    ASSERT_EQ(prepared.request.family, index::families::kBsi);
+    ASSERT_EQ(prepared.request.output.generation, storage::Generation::V3);
+    auto data =
+        storage::CreateFieldData(type, DataType::NONE, true, 1, values.size());
+    data->FillFieldData(values.data(), validity.data(), values.size(), 0);
+    info.add_insert_files(
+        this->WriteBinlog(prepared.file_manager_context, data));
+    auto reader = this->BuildAndLoad(
+        AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex));
+    ASSERT_NE(reader, nullptr);
+    ASSERT_EQ(reader->Count(), values.size());
+    EXPECT_EQ(reader->ValueType(), type);
+    const auto* predicate =
+        dynamic_cast<const index::IScalarPredicateReader<T>*>(reader.get());
+    const auto* nulls = dynamic_cast<const index::INullReader*>(reader.get());
+    ASSERT_NE(predicate, nullptr);
+    ASSERT_NE(nulls, nullptr);
+
+    const auto expect_rows = [&](const TargetBitmap& hits,
+                                 const std::function<bool(T)>& matches,
+                                 const std::string& what) {
+        ASSERT_EQ(hits.size(), values.size()) << what;
+        for (size_t row = 0; row < values.size(); ++row) {
+            EXPECT_EQ(hits[row], is_valid(row) && matches(values[row]))
+                << what << ", row " << row;
+        }
+    };
+    for (const T key : {lowest, T{-1}, T{0}, T{7}, T{42}, highest}) {
+        const auto at = " at " + std::to_string(key);
+        expect_rows(
+            predicate->In(1, &key), [&](T v) { return v == key; }, "In" + at);
+        expect_rows(
+            predicate->NotIn(1, &key),
+            [&](T v) { return v != key; },
+            "NotIn" + at);
+        expect_rows(
+            predicate->Range(key, index::CompareOp::LessThan),
+            [&](T v) { return v < key; },
+            "LessThan" + at);
+        expect_rows(
+            predicate->Range(key, index::CompareOp::LessEqual),
+            [&](T v) { return v <= key; },
+            "LessEqual" + at);
+        expect_rows(
+            predicate->Range(key, index::CompareOp::GreaterThan),
+            [&](T v) { return v > key; },
+            "GreaterThan" + at);
+        expect_rows(
+            predicate->Range(key, index::CompareOp::GreaterEqual),
+            [&](T v) { return v >= key; },
+            "GreaterEqual" + at);
+    }
+    expect_rows(
+        predicate->Range(lowest, true, highest, true),
+        [](T) { return true; },
+        "the whole type");
+    expect_rows(
+        predicate->Range(lowest, false, highest, false),
+        [&](T v) { return v > lowest && v < highest; },
+        "between the extrema");
+    const std::array<T, 3> keys{lowest, highest, T{7}};
+    expect_rows(
+        predicate->In(keys.size(), keys.data()),
+        [&](T v) { return v == lowest || v == highest; },
+        "In of the extrema");
+
+    const auto is_null = nulls->IsNull();
+    const auto is_not_null = nulls->IsNotNull();
+    ASSERT_EQ(is_null.size(), values.size());
+    ASSERT_EQ(is_not_null.size(), values.size());
+    for (size_t row = 0; row < values.size(); ++row) {
+        EXPECT_EQ(is_null[row], !is_valid(row)) << "row " << row;
+        EXPECT_EQ(is_not_null[row], is_valid(row)) << "row " << row;
+    }
+}
 
 template <typename T>
 class ScalarMissingBinlogPrefixTest : public ScalarBuildSessionTest {};
@@ -477,6 +619,93 @@ TEST_F(ScalarBuildSessionTest, NgramJsonIndexOnFieldRoot) {
     ngram->Candidates("apple", index::PatternOp::InnerMatch, candidates);
     for (int64_t row = 0; row < rows; ++row) {
         EXPECT_EQ(candidates[row], row % 3 == 0) << "row " << row;
+    }
+}
+
+// Older clients could store a valid nullable JSON row whose bytes are empty.
+// Such a row has no document: every JSON index must still build and treat it
+// as a row where no path exists, distinct from a null row.
+TEST_F(ScalarBuildSessionTest, JsonIndexBuildsWithEmptyValidDocument) {
+    constexpr int64_t rows = 12;
+    constexpr int64_t empty_row = 0;
+    constexpr int64_t null_row = 1;
+    arrow::BinaryBuilder builder;
+    for (int64_t row = 0; row < rows; ++row) {
+        arrow::Status status;
+        if (row == empty_row) {
+            status = builder.Append("");
+        } else if (row == null_row) {
+            status = builder.AppendNull();
+        } else if (row % 2 == 0) {
+            status = builder.Append("{\"a\":" + std::to_string(row) + "}");
+        } else {
+            status = builder.Append("\"apple " + std::to_string(row) + "\"");
+        }
+        ASSERT_TRUE(status.ok()) << status.ToString();
+    }
+    std::shared_ptr<arrow::Array> array;
+    ASSERT_TRUE(builder.Finish(&array).ok());
+
+    struct Case {
+        const char* index_type;
+        const char* cast;
+        const char* path;
+    };
+    for (const auto& [index_type, cast, path] :
+         {Case{index::INVERTED_INDEX_TYPE, "DOUBLE", "/a"},
+          Case{index::ASCENDING_SORT, "DOUBLE", "/a"},
+          Case{index::NGRAM_INDEX_TYPE, "VARCHAR", ""}}) {
+        SCOPED_TRACE(::testing::Message()
+                     << index_type << "/" << cast << "/" << path);
+        auto info = Info(DataType::JSON, index_type);
+        info.set_num_rows(rows);
+        info.mutable_field_schema()->set_nullable(true);
+        std::vector<std::pair<std::string, std::string>> params{
+            {JSON_CAST_TYPE, cast}, {JSON_PATH, path}};
+        if (std::string_view(index_type) == index::NGRAM_INDEX_TYPE) {
+            params.emplace_back(index::MIN_GRAM, "2");
+            params.emplace_back(index::MAX_GRAM, "3");
+        }
+        for (const auto& [key, value] : params) {
+            auto* param = info.add_index_params();
+            param->set_key(key);
+            param->set_value(value);
+        }
+        auto prepared = AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex);
+        auto data = std::make_shared<FieldData<Json>>(DataType::JSON, true);
+        data->FillFieldData(array);
+        ASSERT_EQ(data->get_null_count(), 1);
+        info.add_insert_files(WriteBinlog(prepared.file_manager_context, data));
+        prepared = AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex);
+        auto reader = BuildAndLoad(std::move(prepared));
+        ASSERT_NE(reader, nullptr);
+        EXPECT_EQ(reader->Count(), rows);
+        const auto* json =
+            dynamic_cast<const index::IJsonIndexReader*>(reader.get());
+        ASSERT_NE(json, nullptr);
+        const auto exists = json->Exists(path);
+        ASSERT_EQ(exists.size(), rows);
+        EXPECT_FALSE(exists[empty_row]);
+        EXPECT_FALSE(exists[null_row]);
+        if (std::string_view(path) == "/a") {
+            // Only the even object rows from 2 on carry "a".
+            EXPECT_EQ(exists.count(), rows / 2 - 1);
+            const auto resolved =
+                json->Resolve(path, JsonCastType::FromString(cast));
+            ASSERT_TRUE(static_cast<bool>(resolved));
+            const auto* predicate =
+                dynamic_cast<const index::IScalarPredicateReader<double>*>(
+                    resolved.get());
+            ASSERT_NE(predicate, nullptr);
+            const double key = 4.0;
+            const auto hits = predicate->In(1, &key);
+            ASSERT_EQ(hits.size(), rows);
+            EXPECT_EQ(hits.count(), 1);
+            EXPECT_TRUE(hits[4]);
+        } else {
+            // Every non-null row except the empty one has a root document.
+            EXPECT_EQ(exists.count(), rows - 2);
+        }
     }
 }
 

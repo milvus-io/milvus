@@ -13,7 +13,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/proxy/channelmgr"
-	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -178,7 +177,7 @@ func TestInsertTaskReassignAutoIDForStableIdempotency(t *testing.T) {
 	idAllocator := newInsertTaskIdempotencyIDAllocator(t, ctx)
 	channels := []string{"ch0", "ch1", "ch2"}
 	primary := &schemapb.FieldSchema{
-		FieldID:      1,
+		FieldID:      101,
 		Name:         "pk",
 		DataType:     schemapb.DataType_Int64,
 		IsPrimaryKey: true,
@@ -197,8 +196,8 @@ func TestInsertTaskReassignAutoIDForStableIdempotency(t *testing.T) {
 				NumRows: 6,
 				RowIDs:  []int64{1000, 1001, 1002, 1003, 1004, 1005},
 				FieldsData: []*schemapb.FieldData{
-					int64FieldData("value", 2, []int64{10, 11, 12, 13, 14, 15}),
-					int64FieldData("pk", 1, []int64{-1, -1, -1, -1, -1, -1}),
+					int64FieldData("value", 102, []int64{10, 11, 12, 13, 14, 15}),
+					int64FieldData("pk", 101, []int64{-1, -1, -1, -1, -1, -1}),
 				},
 			},
 		},
@@ -227,8 +226,8 @@ func TestInsertTaskReassignAutoIDForStableIdempotencyKeepsVChannelOrder(t *testi
 	schema, err := newSchemaInfo(&schemapb.CollectionSchema{
 		Name: "coll",
 		Fields: []*schemapb.FieldSchema{
-			{Name: "pk", FieldID: 1, DataType: schemapb.DataType_Int64, IsPrimaryKey: true, AutoID: true},
-			{Name: "value", FieldID: 2, DataType: schemapb.DataType_Int64},
+			{Name: "pk", FieldID: 101, DataType: schemapb.DataType_Int64, IsPrimaryKey: true, AutoID: true},
+			{Name: "value", FieldID: 102, DataType: schemapb.DataType_Int64},
 		},
 	})
 	require.NoError(t, err)
@@ -265,92 +264,6 @@ func TestInsertTaskReassignAutoIDForStableIdempotencyKeepsVChannelOrder(t *testi
 	}
 }
 
-func TestInsertTaskReassignAutoIDForIdempotencySkipsNamespacePartitionKeyRouting(t *testing.T) {
-	namespace := "tenant-a"
-	primary := &schemapb.FieldSchema{
-		FieldID:      1,
-		Name:         "pk",
-		DataType:     schemapb.DataType_Int64,
-		IsPrimaryKey: true,
-		AutoID:       true,
-	}
-	chMgr := channelmgr.NewMockChannelsMgr(t)
-	task := InsertTask{
-		idempotencyEnabled: true,
-		idempotencyKey:     "stable-key",
-		chMgr:              chMgr,
-		schema: &schemapb.CollectionSchema{
-			EnableNamespace: true,
-			Properties: []*commonpb.KeyValuePair{
-				{Key: common.NamespaceShardingEnabledKey, Value: "true"},
-				{Key: common.NamespaceModeKey, Value: common.NamespaceModePartitionKey},
-			},
-			Fields: []*schemapb.FieldSchema{
-				primary,
-				{Name: common.NamespaceFieldName, FieldID: 2, DataType: schemapb.DataType_VarChar, IsPartitionKey: true},
-			},
-		},
-		insertMsg: &BaseInsertTask{
-			InsertRequest: &msgpb.InsertRequest{
-				NumRows:   2,
-				RowIDs:    []int64{1000, 1001},
-				Namespace: &namespace,
-			},
-		},
-	}
-	originalRowIDs := slices.Clone(task.insertMsg.GetRowIDs())
-
-	require.NoError(t, task.reassignAutoIDForIdempotencyIfNeeded(context.Background(), true, primary))
-	require.Equal(t, originalRowIDs, task.insertMsg.GetRowIDs())
-	require.Empty(t, task.vChannels)
-}
-
-func TestInsertTaskReassignAutoIDForIdempotencyKeepsPKRoutingWhenNamespaceUnset(t *testing.T) {
-	ctx := context.Background()
-	idAllocator := newInsertTaskIdempotencyIDAllocator(t, ctx)
-	channels := []string{"ch0", "ch1"}
-	primary := &schemapb.FieldSchema{
-		FieldID:      1,
-		Name:         "pk",
-		DataType:     schemapb.DataType_Int64,
-		IsPrimaryKey: true,
-		AutoID:       true,
-	}
-	chMgr := channelmgr.NewMockChannelsMgr(t)
-	chMgr.EXPECT().GetVChannels(UniqueID(100)).Return(slices.Clone(channels), nil)
-	task := InsertTask{
-		ctx:                ctx,
-		collectionID:       100,
-		idAllocator:        idAllocator,
-		idempotencyEnabled: true,
-		idempotencyKey:     "stable-key",
-		chMgr:              chMgr,
-		schema: &schemapb.CollectionSchema{
-			EnableNamespace: true,
-			Properties: []*commonpb.KeyValuePair{
-				{Key: common.NamespaceShardingEnabledKey, Value: "true"},
-				{Key: common.NamespaceModeKey, Value: common.NamespaceModePartitionKey},
-			},
-			Fields: []*schemapb.FieldSchema{
-				primary,
-				{Name: common.NamespaceFieldName, FieldID: 2, DataType: schemapb.DataType_VarChar, IsPartitionKey: true},
-			},
-		},
-		result: &milvuspb.MutationResult{},
-		insertMsg: &BaseInsertTask{
-			InsertRequest: &msgpb.InsertRequest{
-				NumRows: 4,
-				RowIDs:  []int64{1000, 1001, 1002, 1003},
-			},
-		},
-	}
-
-	require.NoError(t, task.reassignAutoIDForIdempotencyIfNeeded(ctx, true, primary))
-	require.Equal(t, channels, task.vChannels)
-	require.Equal(t, task.insertMsg.GetRowIDs(), task.result.GetIDs().GetIntId().GetData())
-	requireOffsetRoutesToModuloChannels(t, task.result.GetIDs(), channels)
-}
-
 // requireInsertRoutesMatchDeleteRoutes asserts that every PK produced by the
 // idempotent autoID assignment lands on the vchannel that a later delete of that
 // same PK would target: delete hashes against the vchannel list from
@@ -368,7 +281,7 @@ func requireInsertRoutesMatchDeleteRoutes(t *testing.T, ids *schemapb.IDs, vChan
 }
 
 func TestInsertTaskReassignAutoIDForStableIdempotencyErrors(t *testing.T) {
-	primary := &schemapb.FieldSchema{FieldID: 1, Name: "pk", DataType: schemapb.DataType_Int64, AutoID: true}
+	primary := &schemapb.FieldSchema{FieldID: 101, Name: "pk", DataType: schemapb.DataType_Int64, AutoID: true}
 	task := InsertTask{
 		insertMsg: &BaseInsertTask{
 			InsertRequest: &msgpb.InsertRequest{

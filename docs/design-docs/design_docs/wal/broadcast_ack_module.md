@@ -35,40 +35,56 @@ local Retained consumers have released and BroadcastAck is the only remaining
 Owner holder. Explicit Flush/lifecycle requests include L0Materializer among
 these consumers: readiness waits for L1 final commit, required L0 output, and
 installation of dirty materialization metadata. The current WAL materializer also retains ordinary Delete handles through
-output and registration. L1/L0 work on an explicit request joins independently.
+output and registration. L1/L0 work on an explicit request joins through message handles; L0 waits for
+final publication of every L1 created before its materialization boundary.
 
 For successful consumers the callback marks the task ready and nonblockingly
 wakes the dispatcher; it performs no Coordinator I/O. If any consumer poisoned
 the message, the callback releases the Owner to free payload memory and records
-a poisoned task. That task cannot Ack and retains its ResourceKey ordering claim.
+a poisoned task. Its lane and any installed flush fence remain blocked until replay.
 
-## 3. ResourceKey Ordering
+## 3. WAL observation order
 
-Two tasks conflict when they share the same `(Domain, Key)` and at least one
-side is exclusive. A task is schedulable when:
+Each business VChannel and the CChannel has a FIFO lane. A task may start after
+its exclusive callback fires and every earlier task in its lane finishes.
+Different lanes can make progress concurrently. A PChannel-level message such
+as FlushAll waits for all earlier tasks on the PChannel, including ordinary
+control copies. All later lanes wait for that PChannel-level ACK.
 
-```text
-exclusive callback fired
-AND message is not poisoned
-AND task is not in flight
-AND no earlier unfinished task conflicts
-```
+This order applies to every ACK mode. Rename can change collection resource
+keys while keeping the same VChannel. Even an empty local ManualFlush behind a
+DropCollection on that VChannel waits for the Drop's consuming ACK. Coordinator
+resource keys still govern broadcast admission and callback scheduling.
 
-Conflicting tasks preserve WAL observation order. Independent tasks may Ack
-concurrently. A local ManualFlush overtaken by DropCollection is an empty
-best-effort operation and uses the same ResourceKey ordering. It adds no VChannel
-dependency on Drop completion when a replicated rename makes their name keys
-differ. An unfinished Drop still blocks the global recovery checkpoint through
-its own retained handle.
+## 4. ACK execution and retry
 
-## 4. Ack And Retry
+Preparing a frozen snapshot queues ready ACKs through bounded replay. Activation
+wakes the dispatcher after the writer installs its persistence admission gate.
+Discarding the staged snapshot leaves those messages for replay.
 
-On success, BroadcastAck releases the Owner and unblocks later conflicting
-tasks. On failure, it keeps the Owner and ResourceKey claim, waits for retry,
-and does not block unrelated tasks.
+The dispatcher starts each ready RPC in its own goroutine. An in-flight
+attempt and its retries occupy the same lane without using a NodeScheduler
+data worker. A stalled shard therefore leaves capacity for the local work and
+independent control ACKs on which its coordinator operation may depend.
 
-Coordinator Ack is idempotent. A crash before global checkpoint publication may
-replay and repeat it.
+Before sending a legacy business-channel CommitImport ACK, the lane runs
+`ackLegacyCommitImport` to publish the channel's original commit timestamp
+through HandleCommitVchannel. This compatibility step shares the lane's retry
+and shutdown context. Coordinator-owned imports and CChannel copies skip it.
+Its presence depends on the historical CommitImport header, independently of
+ACK mode. See [Import commit ownership](#8-import-commit-ownership).
+
+Each attempt enters writer persistence admission before either RPC. Every RPC
+error retries while the attempt context is live. Drain closes admission to new
+attempts and waits for admitted work. If the grace period cancels the attempt,
+even a late successful response leaves the fence and owner for replay.
+
+Before leaving admission, a successful consuming ACK releases the local BARRIER
+fence, releases the message owner and wakes later tasks. Business copies release their own
+VChannel fence, PChannel-level copies release their PChannel fence, and ordinary
+control copies have no flush fence. Cancellation leaves unfinished work for
+replay. An ACK can repeat after a lost response or a crash before checkpoint
+publication. See [Broadcast ACK ordering modes](broadcast_ack_mode.md).
 
 ## 5. Recovery Tail Interaction
 
@@ -88,7 +104,7 @@ The message is replayed from the last published global checkpoint.
 1. `Accept` consumes the Owner exactly once.
 2. A successful broadcast releases its Owner after Coordinator Ack; poisoned release never acknowledges success.
 3. The readiness callback is one-shot and nonblocking.
-4. Earlier conflicting tasks retain their ResourceKey claims through retry.
+4. Earlier unfinished tasks retain their lane and any flush fence through retry.
 5. BroadcastAck has no component `checkpoint_time_tick`.
 6. BroadcastAck does not wait for checkpoint catalog publication.
 
@@ -139,7 +155,7 @@ CreateSnapshot as a hard batch boundary, including requests behind active work.
 The all-Ack callback derives each channel's snapshot position from that channel's
 broadcast append result and excludes CChannel. The shared WAL recovery checkpoint
 is not the snapshot cut. Snapshot generation receives these positions explicitly;
-it neither calls Flush RPC nor waits for cp_updater to publish them. Existing
+it neither calls Flush RPC nor waits for DataCoord channel checkpoints. Existing
 compaction protection and snapshot publication remain in the snapshot manager.
 
 ## Truncate API Completion
@@ -161,7 +177,12 @@ part of the truncate flow.
 Import, CommitImport, and RollbackImport broadcast to the business VChannels
 plus CChannel. Business-channel append results supply their own commit fences;
 CChannel supplies the common ordering point for replicated callbacks. These
-messages do not request AckSyncUp: durable WAL append can FastAck the broadcast.
+Import and RollbackImport can FastAck after durable WAL append. Coordinator-owned
+CommitImport requests AckSyncUp: query MVCC publication precedes consumer ACK,
+which must precede the callback publishing imported segments in DataView. This
+applies to both explicit CommitImport RPCs and automatic import commits. Legacy
+consumer-owned CommitImport retains FastAck so its callback can enter Committing
+before the consumer calls HandleCommitVchannel.
 
 New Import messages set `commit_by_coordinator=true` in ImportHeader. The Import
 callback persists this choice in ImportJob, and CommitImportHeader inherits it.
@@ -172,15 +193,22 @@ DataCoord's CommitImport callback owns the complete commit flow for these jobs:
 2. For each business VChannel, set its imported segments' CommitTimestamp to
    that channel's append TimeTick and clear IsImporting. CChannel's timestamp
    and the maximum timestamp across channels must not replace this fence.
-3. After segment metadata succeeds, request the existing DataViewManager's
-   asynchronous reconciliation for the collection, then persist Completed and
-   completion time. Reconciliation is requested outside ImportMeta's lock.
+3. After segment metadata succeeds, synchronously publish its loadable projection
+   through DataViewManager, then persist Completed and completion time. Publication
+   runs outside ImportMeta's lock and inside the collection broadcast resource
+   lock. Later CommitImport callbacks cannot overtake this publication.
+
+Import completion does not wait for QueryView Up. Load/Refresh owns serving
+readiness: a fresh Load sees the committed DataView, and refresh waits for the
+corresponding serving publication on an already loaded collection. QN availability
+must not hold the import commit's collection lock.
 
 Committing is a durable protection against timeout/cleanup during a partial
 commit, not a wait for per-channel RPC acknowledgements. Failed writes return
 errors to the broadcast callback scheduler. Its persisted task retries after
 failure/restart; segment updates are idempotent. Completed replay leaves segment
-and job metadata unchanged but repeats the DataView reconciliation request.
+and job metadata unchanged but synchronously reconciles DataView again (including
+repair of a job completed by the former asynchronous producer).
 The segment and job writes are ordered, not one atomic transaction.
 
 For these new messages, RecoveryStorage has no Import-specific RPC task, Flush
@@ -217,10 +245,20 @@ that case. It is follow-up work.
 
 This branch uses the existing segment-metadata serving path: MVCC already
 tracks CommitImport's WAL position, and QueryNode uses CommitTimestamp for
-import visibility and the delete replay boundary. DataView reconciliation from
-master is preserved at the broadcast callback that now owns the segment mutation.
+import visibility and the delete replay boundary. DataView publication is completed in the broadcast callback that owns the segment
+mutation before the job becomes Completed.
 Growing/Transforming MVCC frontiers are not introduced here.
 
 Validation covers per-channel timestamps including a higher CChannel tick,
 empty channels, readiness retries, segment/job persistence failures, callback
 replay, timeout during a partial commit, and initial/commit/rollback routing.
+
+## Schema ALTER completion boundary
+
+Schema-changing AlterCollection sets AckSyncUp. Allocation fencing prevents new
+schema writes from entering old segments. RecoveryStorage retains ALTER through
+pre-boundary L1 final commits (including DataView publication); only then may
+BroadcastAck acknowledge and run the DDL callback. The callback advances the
+DataView read schema directly or waits for historical Function materialization,
+then waits for QueryView handoff before publishing public schema. No extra
+Broadcast or recovery-checkpoint wait is introduced.

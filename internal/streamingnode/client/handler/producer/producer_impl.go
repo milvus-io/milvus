@@ -123,30 +123,39 @@ type produceResponse struct {
 // Append sends the produce message to server.
 func (p *producerImpl) Append(ctx context.Context, msg message.MutableMessage) (*types.AppendResult, error) {
 	if !p.lifetime.Add(typeutil.LifetimeStateWorking) {
-		return nil, status.NewOnShutdownError("producer client is shutting down")
+		return nil, status.MarkAppendNotSubmitted(status.NewOnShutdownError("producer client is shutting down"))
 	}
 	defer p.lifetime.Done()
 
 	// reject the message if the producer is fenced.
 	if p.isFenced.Load() {
-		return nil, status.NewChannelFenced(p.assignment.Channel.Name)
+		return nil, status.MarkAppendNotSubmitted(status.NewChannelFenced(p.assignment.Channel.Name))
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, status.MarkAppendNotSubmitted(err)
+	}
+	// Clone before handing off to sendLoop so SendProduceMessage
+	// (OverwriteTraceContext + gRPC marshal) shares wirePayload copy-on-write
+	// and never shares or mutates the caller's properties map or framed header
+	// bytes if ctx is canceled after hand-off.
+	sendMsg := message.CloneMutableMessage(msg)
+
 	respCh := make(chan produceResponse, 1)
 	req := &produceRequest{
 		ctx:    ctx,
-		msg:    msg,
+		msg:    sendMsg,
 		respCh: respCh,
 	}
 
 	// Send the produce message to server.
 	select {
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, status.MarkAppendNotSubmitted(ctx.Err())
 	case p.requestCh <- req:
 	case <-p.sendExitCh:
-		return nil, status.NewInner("producer send arm is closed")
+		return nil, status.MarkAppendNotSubmitted(status.NewInner("producer send arm is closed"))
 	case <-p.recvExitCh:
-		return nil, status.NewInner("producer recv arm is closed")
+		return nil, status.MarkAppendNotSubmitted(status.NewInner("producer recv arm is closed"))
 	}
 
 	// Wait for the response from server or context timeout.

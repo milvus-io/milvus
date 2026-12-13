@@ -18,8 +18,17 @@ must not escape as a failed append on a live WAL after an earlier interceptor ch
 in-memory state. Only successful allocation publishes an acker and advances the allocated
 watermark.
 
-Retries occur outside both the shared allocator's mutex and the AckManager mutex.
-Barrier waits also remain outside the AckManager mutex: the allocator's slow barrier
+Each AckManager serializes timestamp allocation through acker registration with
+`allocateMu`. Its separate state mutex `mu` protects registration, acknowledgement
+and confirmed-prefix advancement; it is not held while waiting for the shared TSO
+allocator or its refill RPC. Completed appends can therefore acknowledge while a
+new allocation is blocked. Keeping allocation and registration serialized also
+prevents a background sync from confirming a later timestamp before an earlier
+timestamp has been registered. If both mutexes are needed, acquire `allocateMu`
+before `mu`.
+
+Retries occur outside the shared allocator's mutex and both AckManager mutexes.
+Barrier waits also remain outside both AckManager mutexes: the allocator's slow barrier
 path may need other allocations to advance it. Background TimeTick sync uses the
 single-attempt `Allocate()` entry and retries on the inspector's next sync; it has no
 preceding append mutation to preserve, and its context belongs to the process-wide
@@ -37,20 +46,94 @@ Every TimeTick transitions: **Allocated** → **Confirmed** → **Synced**.
 
 `ReOrderByTimeTickBuffer` collects messages in a min-heap. On TimeTick message arrival, drains all messages with TimeTick ≤ T in order — restoring total order regardless of physical WAL write order.
 
+### WAB delivery and producer backpressure
+
+The WriteAheadBuffer (WAB) queues every MVCCBarrier, including volatile
+barriers, behind its ordered data prefix. Only ordinary volatile TimeTicks may
+coalesce into the latest confirmation. The inspector retains pending scoped
+requests only; it does not keep carrying scopes from previously published barriers.
+Each MVCCBarrier carries all pending scopes in one message. The persisted header can span physical chunks. Volatile barriers bypass physical append. Other
+send failures retain the existing retry path and complete no scoped waiters.
+
+RecoveryStorage acknowledges a complete consumed prefix after observing a
+confirmation, including Summary coverage and ordered VChannel query-barrier
+events. This only makes the prefix eligible for eviction. The original cache
+policy still evicts when total cached bytes exceed capacity or a record's
+keepalive expires, and only within the consumed prefix. Prefetching a record
+or sending it to the recovery channel is not consumption. Capacity and elapsed
+keepalive never authorize eviction of an unconsumed record. This also protects
+live messages while startup recovery is paused at the RecoveryBarrier.
+
+The latest persisted confirmation is retained separately from the pending queue;
+it does not pin its suffix. Consumed volatile barriers can expire or be evicted
+for capacity without waiting for another durable write. A reader at or past this
+confirmation can rejoin the remaining queue, or receive the latest heartbeat
+when the queue is empty, after consumed volatile confirmations were evicted.
+This applies to both catchup handoff and an existing tailing reader's offset.
+Readers behind an evicted durable prefix must still catch up through the WAL;
+RecoveryStorage never skips unconsumed barriers. Cache capacity is a target,
+not a hard limit on unconsumed records.
+
+WAB pressure has independent live configuration under
+`streaming.walRateLimit.writeAheadBuffer`:
+
+These parameters are not exported to the generated `milvus.yaml`; explicit
+configuration overrides and live updates remain supported.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `slowdownRatio` | `1.5` | Multiple S of the WAB instance capacity; finite and at least 1 |
+| `slowdownRate` | `32m` | Initial slowdown rate R in bytes/second |
+| `rejectRatio` | `2` | Rejection multiple Q of C; finite and greater than 1 |
+
+For current total cached estimated bytes B and threshold C = capacity * S:
+
+- B <= C: normal admission.
+- C < B < Q*C: slowdown rate `max(1, floor(R * (Q - B/C) / (Q - 1)))`.
+- B >= Q*C: reject new DML through the existing WAL admission path.
+
+Append, consumption, and config-change callbacks recalculate pressure immediately.
+Changing S or Q can enter or leave rejection even with no queue traffic.
+S below 1 is clamped to 1; invalid/non-finite S uses 1. Invalid Q uses 2;
+nonpositive/invalid rate uses its default.
+There is no elapsed-time ramp, timer, or additional goroutine. Watchers are
+removed when the WAB closes.
+
+The `writeAheadBuffer` source uses existing multi-source producer notifications
+independently of recovery persistence-tail pressure. Draining WAB clears only
+its own source. WAB.Append never waits for capacity; confirmations and accepted
+appends can still progress. In-flight work and non-DML messages can exceed the
+threshold, so this is not a hard RSS bound.
+
+`walWriteAheadBuffer.capacity` and `keepalive` retain their cache eviction
+roles. Each WAB captures them at construction as before; live slowdownRatio
+scales that same instance capacity. RecoveryStorage consumption adds an eviction
+constraint, not an immediate release command. Scanner `RateLimitControl`/`AppendRateCounter`, its read-rate
+checker, and the unused FlusherRecovering controller/configuration are removed.
+`recoveryStorage.adaptiveRateLimit` remains active for RecoveryTail persistence
+pressure, and node-memory/append-rate controls remain independent.
+
 ## Transaction
 
-The TxnManager coordinates multi-message transactions within a single VChannel. Each sub-message gets its own TimeTick during allocation; at the consumer side, the assembled transaction uses CommitTxn's TimeTick as its overall TimeTick, making it one logical WAL entry.
+The TxnManager coordinates multi-message transactions within a single VChannel. Each sub-message gets its own TimeTick during allocation; at the consumer side, the assembled transaction uses CommitTxn's TimeTick as the visibility boundary for all bodies.
 
 See [Transaction Messages](../message/message-semantic-txn.md) for message types and invariants.
 
 ### Transaction Lifecycle
 
 1. **Begin**: Allocate a TxnID and a TimeTick. Create a `TxnSession` tracking in-flight and successful logical body counts.
-2. **Append**: Each message in the transaction increments the in-flight counter and refreshes the session TTL.
-3. **Commit**: Close body admission and wait for in-flight appends. Check a nonzero Commit `body_cnt` against successful appends; zero skips validation for legacy transactions. A mismatch rolls back the session and releases references, causing a whole-transaction retry. After successful Commit append, mark the transaction as committed. The transaction's messages become visible to consumers as a single atomic group at the assigned TimeTick.
+2. **Append**: Admission increments the in-flight counter. Successful appends increment the logical body count and renew the session lease.
+3. **Commit**: Close body admission and wait for in-flight appends. Check a nonzero Commit `body_cnt` against successful appends; zero keeps the compatibility behavior for all body types, including Upsert. A mismatch rolls back the session and releases references, causing a whole-transaction retry. After successful Commit append, mark the transaction as committed. The transaction's messages become visible to consumers as a committed group at CommitTxn's TimeTick. Native execution does not add rollback.
 4. **Rollback**: Mark the transaction as rolled back. All messages in the transaction are discarded.
-5. **Expire**: Expiration TimeTick = `lastTimetick + keepalive`. Each successful body append refreshes `lastTimetick` (lease renewal). Once current TimeTick ≥ expiration, the transaction is unrecoverably failed (`STREAMING_CODE_TRANSACTION_EXPIRED`).
+5. **Expire**: Expiration TimeTick = `lastTimetick + keepalive`. Each successful body append refreshes `lastTimetick` (lease renewal). An InFlight transaction whose current TimeTick ≥ expiration rejects further appends with `STREAMING_CODE_TRANSACTION_EXPIRED`. An admitted or committed transaction does not become a retryable expiration when its lease elapses.
 6. **Force-fail**: The [Lock](lock.md) interceptor aborts all active transactions in the affected scope after an exclusive operation is successfully appended. Failed, deduplicated and explicitly ignored operations do not abort.
+
+The producer guarantees one VChannel per transaction and waits for all body
+responses before Commit. A session retains successful
+logical body counts and effects classification, not complete members for Commit
+revalidation. Row-only Upsert remains insert-only; explicit deletes require
+Transform consumption. Recovery restores these counts and classification.
+See [Transaction Messages](../message/message-semantic-txn.md).
 
 A Commit of either origin interrupted by WAL cancellation/fencing stays unresolved until
 recovery; it is neither marked committed nor reset for retry on the old writer.
@@ -93,19 +176,107 @@ message identity. Zero deliberately skips validation for compatibility. These
 preconditions do not remove the local transaction's mutex or in-flight wait: primary
 body appends can be concurrent even though replicated appends are serialized.
 
+### Successful Commit result retention
+
+Native Commit retries consult a bounded tombstone cache before allocating another
+TimeTick or looking up the active session. A hit returns the original MessageID,
+TimeTick, LCMID and transaction context without appending or advancing MVCC. Commits
+of the same TxnID are serialized through result publication. Only successful appends
+publish results; session cleanup and scoped abort do not remove committed results.
+
+`streaming.txn.tombstoneMaxCount` (default 1024 per WAL) and
+`streaming.txn.tombstoneMaxLifetime` (default 1m of WAL TimeTick) bound retention.
+Either limit at zero disables retention. Duplicate requests do not renew the age.
+Tombstones retain neither transaction bodies nor active-session references and do
+not pin LCMID. Startup recovery reconstructs native Commit results from complete
+transactions read from the physical restart anchor, even when the logical checkpoint
+already covers their data effects. The replica scanner retains these results before
+buffer truncation and hands the new writer a copy at its startup barrier. The
+original Commit TimeTick governs expiry across promotion and restart. CDC keeps
+its source-checkpoint deduplication.
+
+### Definite pre-commit outcome retention
+
+Single local CAS Upsert messages use autocommit and have no transaction outcome
+record. An ambiguous append response stops producer resend and maps to
+`ErrServiceWriteOutcomeUnknown`; only definite admission rejections retain their
+retry behavior. See [CAS autocommit Upsert](../../../design-docs/design_docs/wal/partial_update_autocommit.md).
+
+Expiration immediately rejects new requests, but already admitted bodies retain
+their session, cleanup references and LCMID pin until they finish. Their delayed
+keepalive cannot revive an expired transaction. Once no body is in flight,
+TxnManager releases callbacks and active/recovered registry entries and retains
+a lightweight terminal record. Exclusive operations already hold the WAL scope
+lock, so their abort can release references immediately.
+A later body, Commit or Rollback lookup
+returns TransactionExpired while that record is retained. Cleanup captures the
+outcome and marks expiration under the session mutex, so a request holding an old
+session pointer cannot subsequently admit a Commit. Completed rollbacks and explicit
+Commit rejections return TransactionExpired even before manager cleanup; the
+result does not depend on whether the retry precedes the next TimeTick.
+An empty Commit still returns InvalidArgument. Admitted but unresolved
+Commits and successful Commits never become retryable solely because of cleanup.
+
+This separate cache uses the same tombstoneMaxCount and tombstoneMaxLifetime limits:
+each WAL retains at most the configured number of successful results **and** that
+number of definite failure records. Failure retention starts at the cleanup or
+exclusive-operation TimeTick. The existing TimeTick path ages it; no new timer or
+LCMID pin is introduced. Repeated lookups do not renew retention. A replicated Begin
+with a reused source TxnID clears the old failed-attempt record before registering
+the new session.
+
+Definite failure records are local to the current WAL instance. They are not persisted
+or reconstructed across handoff; nor can they cover uncommitted transactions already
+discarded by recovery before TxnManager construction. Once the evidence is evicted or
+absent after recovery, the server still returns NotFound. This bounded improvement
+does not authorize the producer to reinterpret NotFound or a transport failure as
+expiration.
+
+For transactional messages, transport failures only retry the same message; the producer never infers a
+transaction outcome from a connection error. The server returns TransactionExpired
+only for a definite pre-commit expiration or rejection, allowing the existing
+whole-transaction retry, including CAS retry restrictions. A missing session
+returns the independent TRANSACTION_NOT_FOUND code, distinct from expiration and
+generic UNRECOVERABLE errors. The producer classifies it as terminal. Proxy maps
+this explicit server classification to the non-retriable
+system error `ErrServiceWriteOutcomeUnknown` (public code 13), telling the caller
+that the write result is unknown, the write may have succeeded, and retrying may
+result in duplicate data. The error includes the VChannel of the corresponding
+failed append response, using the original message order preserved by AppendMessages.
+An unknown outcome takes precedence over another shard's rejection, including a
+CAS conflict; it cannot authorize whole-request replay. Plain UNRECOVERABLE,
+transactional transport errors and explicit expiration are not reclassified based on text or
+connection history. This applies to missing body/rollback
+sessions as well; Begin admission is unchanged. An admitted or committed session
+returns InvalidTransactionState even after its lease elapses. Missing history does
+not authorize replay with a new TxnID. Older producers do not recognize the new
+code and can retry the same Commit until cancellation or timeout; this code does
+not trigger a new TxnID. Older servers still conflate missing sessions with
+expiration. Both sides need the corrected semantics for the new behavior.
+
 ## LastConfirmedMessageID
 
 A property attached to every ImmutableMessage. **Guarantee**: reading from this MessageID ensures all subsequent messages have TimeTick strictly greater than this message's TimeTick (including assembled transaction messages).
 
 `lastConfirmedManager` maintains a min-heap of in-flight messages ordered by MessageID. A message can be popped from the heap (advancing `lastConfirmedMessageID`) only when **both** conditions are met:
 
-1. **No concurrent write in-flight**: `EndTimestamp` (= `lastAllocatedTimeTick` at ack time, recording which TimeTicks were already allocated when this message finished writing) < current confirmed TimeTick — all messages allocated up to that point have been confirmed, so no smaller MessageID can still enter the heap.
+1. **No concurrent write in-flight**: `EndTimestamp` (= `lastAllocatedTimeTick` at ack time, recording the latest registered TimeTick) < current confirmed TimeTick — all messages registered up to that point have been confirmed, so no smaller MessageID can still enter the heap. An allocation that has not registered its acker cannot start its WAL append yet and does not need to be included in this bound.
 2. **Txn resolved** (if transactional): the transaction is committed, rolled back, or expired — no more body messages can appear under this transaction.
 
 When both hold, no future message can have a MessageID smaller than this entry, so it is safe to advance.
 
+Recovery rebuilds this same heap from every unfinished transaction's Begin and
+body messages, referencing the actual recovered `TxnSession`. The recovery barrier
+is their conservative EndTimestamp because it fences all old-writer appends. The
+initial LCMID remains the minimum of the barrier MessageID and unfinished Begin
+LCMIDs; subsequent ordinary ACKs remain constrained by the reconstructed heap.
+Commit, rollback, expiration and scoped abort release the recovered entries through
+the normal session lifecycle. Historical entries are not republished into the
+write-ahead buffer as new acknowledgements.
+
 ## Key Packages
 
 - `internal/streamingnode/server/wal/interceptors/timetick/` — TimeTick interceptor, `AckManager`, `lastConfirmedManager`, sync inspector
+- `internal/streamingnode/server/wal/interceptors/wab/` — consumed-prefix retention and occupancy-based backpressure
 - `internal/streamingnode/server/wal/interceptors/txn/` — `TxnManager`, `TxnSession`
 - `internal/streamingnode/server/wal/utility/` — `ReOrderByTimeTickBuffer`

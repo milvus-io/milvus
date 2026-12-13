@@ -20,10 +20,10 @@ import (
 	"context"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/trace"
 
@@ -31,9 +31,9 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
-	"github.com/milvus-io/milvus/internal/proxy/shardclient"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -41,7 +41,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 )
 
 // TestSearchTask_Requery exercises the requeryOperator: it builds a requery
@@ -78,7 +78,8 @@ func TestSearchTask_Requery(t *testing.T) {
 	mockTest(t, (*metacache.MetaCache).GetPartitions, map[string]int64{"_default": UniqueID(1)}, nil)
 	mockTest(t, (*metacache.MetaCache).GetCollectionInfo, &collectionInfo{Schema: schema}, nil)
 
-	node := &namespaceRequeryMockNode{}
+	legacy := &fakeLegacyQueryClient{queryResult: &queryclient.LegacyQueryResult{}}
+	node := &namespaceRequeryMockNode{client: &fakeLegacyViewQueryClient{legacy: legacy}}
 
 	t.Run("Test normal", func(t *testing.T) {
 		resultIDs := &schemapb.IDs{
@@ -112,13 +113,13 @@ func TestSearchTask_Requery(t *testing.T) {
 			},
 			schema:                 schema,
 			resolvedDBName:         canonicalDB,
+			queryViewPlans:         []queryclient.ShardPlan{{}},
 			resolvedCollectionName: collection,
 			tr:                     timerecord.NewTimeRecorder("search"),
 			node:                   node,
 			translatedOutputFields: outputFields,
-			queryChannelsNode:      typeutil.NewConcurrentMap[string, int64](),
 		}
-		qt.queryChannelsNode.Insert("mock_qn", 1)
+		require.False(t, qt.IsSubTask())
 
 		// The requery query task is executed on the host node's QueryRunner.
 		// Return a result carrying pk + vec fields.
@@ -126,6 +127,10 @@ func TestSearchTask_Requery(t *testing.T) {
 			queryTask := qt.(*QueryTask)
 			require.Equal(t, metrics.ReQueryLabel, queryTask.GetQueryLabel())
 			require.True(t, queryTask.ReQuery())
+			require.True(t, queryTask.IsSubTask())
+			queryTask.schema = queryTask.boundReadSchema
+			require.NoError(t, queryTask.Execute(ctx))
+			require.Equal(t, []queryclient.ShardPlan{{}}, legacy.lastQuery.Plans)
 			require.Equal(t, canonicalDB, queryTask.Request().GetDbName())
 			require.Equal(t, collection, queryTask.Request().GetCollectionName())
 			pinnedID, err := funcutil.GetAttrByKeyFromRepeatedKV(CollectionID, queryTask.Request().GetQueryParams())
@@ -206,9 +211,7 @@ func TestSearchTask_Requery(t *testing.T) {
 			tr:                     timerecord.NewTimeRecorder("search"),
 			node:                   node,
 			translatedOutputFields: outputFields,
-			queryChannelsNode:      typeutil.NewConcurrentMap[string, int64](),
 		}
-		qt.queryChannelsNode.Insert("mock_qn", 1)
 
 		mockTestTo(t, (*namespaceRequeryMockNode).ExecuteQuery, func(_ *namespaceRequeryMockNode, _ context.Context, _ taskmodel.Task, _ trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
 			return nil, segcore.StorageCost{}, errors.New("mock requery failure")
@@ -221,10 +224,92 @@ func TestSearchTask_Requery(t *testing.T) {
 	})
 }
 
+// TestSearchTask_RequeryKeepsSearchTimestamp checks that the requery task keeps
+// the search timestamp through scheduling, so its guarantee and TTL cutoffs
+// match the search. Otherwise a row that expires between the search and the
+// requery is missing from the requery and the search fails with
+// ErrInconsistentRequery.
+func TestSearchTask_RequeryKeepsSearchTimestamp(t *testing.T) {
+	const (
+		collectionName = "test_collection"
+		collectionID   = int64(100)
+	)
+	ctx := context.Background()
+	searchTime := time.Unix(1_700_000_000, 0)
+	searchTS := tsoutil.ComposeTSByTime(searchTime)
+	schedulerTS := tsoutil.ComposeTSByTime(searchTime.Add(2 * time.Second))
+	collectionTTL := time.Hour
+	gracefulTime := paramtable.Get().CommonCfg.GracefulTime.GetAsDuration(time.Millisecond)
+
+	// QueryView derives TTL from the bound read schema's properties.
+	schema := mustNewSchemaInfo(&schemapb.CollectionSchema{
+		Name: collectionName,
+		Properties: []*commonpb.KeyValuePair{{
+			Key: common.CollectionTTLConfigKey, Value: strconv.FormatInt(int64(collectionTTL/time.Second), 10),
+		}},
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "id", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+			{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "4"}}},
+		},
+	})
+	mockTest(t, (*metacache.MetaCache).GetCollectionID, collectionID, nil)
+	mockTest(t, (*metacache.MetaCache).GetCollectionSchema, schema, nil)
+	mockTest(t, (*metacache.MetaCache).GetCollectionInfo, &collectionInfo{CollID: collectionID, Schema: schema, CollectionTTL: uint64(collectionTTL)}, nil)
+
+	var requeryTask *QueryTask
+	mockTestTo(t, (*namespaceRequeryMockNode).ExecuteQuery, func(_ *namespaceRequeryMockNode, _ context.Context, qt taskmodel.Task, _ trace.Span) (*milvuspb.QueryResults, segcore.StorageCost, error) {
+		requeryTask = qt.(*QueryTask)
+		return &milvuspb.QueryResults{Status: merr.Success()}, segcore.StorageCost{}, nil
+	})
+
+	// With a fresh requery timestamp, Strong only moves the collection TTL
+	// cutoff; Bounded also moves the guarantee and the entity TTL cutoff.
+	for _, tc := range []struct {
+		name          string
+		level         commonpb.ConsistencyLevel
+		guaranteeTime time.Time
+	}{
+		{name: "strong", level: commonpb.ConsistencyLevel_Strong, guaranteeTime: searchTime},
+		{name: "bounded", level: commonpb.ConsistencyLevel_Bounded, guaranteeTime: searchTime.Add(-gracefulTime)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requeryTask = nil
+			searchTask := &SearchTask{
+				ctx: ctx,
+				SearchRequest: &internalpb.SearchRequest{
+					Base:               &commonpb.MsgBase{MsgType: commonpb.MsgType_Search, Timestamp: searchTS},
+					CollectionID:       collectionID,
+					ConsistencyLevel:   tc.level,
+					GuaranteeTimestamp: tsoutil.ComposeTSByTime(tc.guaranteeTime),
+				},
+				request: &milvuspb.SearchRequest{CollectionName: collectionName},
+				schema:  schema,
+				tr:      timerecord.NewTimeRecorder("search"),
+				node:    &namespaceRequeryMockNode{},
+			}
+			op, err := newRequeryOperator(searchTask, nil)
+			require.NoError(t, err)
+			ids := &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}}
+			_, _, err = op.(*requeryOperator).requery(ctx, nil, ids, []string{"id"})
+			require.NoError(t, err)
+			require.NotNil(t, requeryTask)
+
+			// Replay what the scheduler does before running the task: it assigns a
+			// newer timestamp, which must not replace the search timestamp.
+			require.NoError(t, requeryTask.OnEnqueue())
+			requeryTask.SetTs(schedulerTS)
+			require.NoError(t, requeryTask.PreExecute(ctx))
+
+			require.Equal(t, searchTS, requeryTask.BeginTs())
+			require.Equal(t, tsoutil.ComposeTSByTime(tc.guaranteeTime), requeryTask.GetGuaranteeTimestamp())
+			require.Equal(t, tsoutil.ComposeTSByTime(searchTime.Add(-collectionTTL)), requeryTask.GetCollectionTtlTimestamps())
+			require.Equal(t, uint64(tc.guaranteeTime.UnixMilli()*1000), requeryTask.GetEntityTtlPhysicalTime())
+		})
+	}
+}
+
 // TestSearchTask_ErrExecute exercises the error propagation of SearchTask
-// execution. The shard dispatch is stubbed at the lb level: Execute runs the
-// workload, whose Exec invokes the query node client; each scenario returns a
-// different failure and verifies the surfaced error.
+// execution through the QueryView client.
 func TestSearchTask_ErrExecute(t *testing.T) {
 	ctx := context.TODO()
 	collectionName := t.Name() + funcutil.GenRandomStr()
@@ -249,16 +334,7 @@ func TestSearchTask_ErrExecute(t *testing.T) {
 	mockTest(t, (*metacache.MetaCache).GetCollectionInfo, &collectionInfo{CollID: collectionID, Schema: schemaInfo}, nil)
 	mockTest(t, (*metacache.MetaCache).GetPartitions, map[string]int64{"_default": 1}, nil)
 
-	qn := getQueryNodeClient()
-	mgr := shardclient.NewMockShardClientManager(t)
-	mgr.EXPECT().GetClient(mock.Anything, mock.Anything).Return(qn, nil).Maybe()
-	mgr.EXPECT().GetShardLeaderList(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return([]string{"mock_qn"}, nil).Maybe()
-	mgr.EXPECT().GetShard(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return([]shardclient.NodeInfo{
-		{NodeID: 1, Address: "mock_qn", Serviceable: true},
-	}, nil).Maybe()
-	mgr.EXPECT().InvalidateShardLeaderCache(mock.Anything).Return().Maybe()
-	lb := shardclient.NewMockLBPolicy(t)
-
+	legacy := &fakeLegacyQueryClient{}
 	task := &SearchTask{
 		baseTask:  baseTask{MetaCache: cache},
 		Condition: NewTaskCondition(ctx),
@@ -283,8 +359,7 @@ func TestSearchTask_ErrExecute(t *testing.T) {
 			Nq:             1,
 			DslType:        commonpb.DslType_BoolExprV1,
 		},
-		lb:             lb,
-		shardClientMgr: mgr,
+		viewQueryClient: &fakeLegacyViewQueryClient{legacy: legacy},
 	}
 	for i := 0; i < len(fieldName2Types); i++ {
 		task.OutputFieldsId[i] = int64(common.StartOfUserFieldID + i)
@@ -300,25 +375,13 @@ func TestSearchTask_ErrExecute(t *testing.T) {
 		assert.NoError(t, task.PreExecute(ctx))
 	}
 
-	// stub shard dispatch: Execute runs the workload against the mock qn and
-	// propagates the query node error back through lb.
-	lb.EXPECT().Execute(mock.Anything, mock.Anything).RunAndReturn(
-		func(_ context.Context, workload shardclient.CollectionWorkLoad) error {
-			return workload.Exec(ctx, 1, qn, "mock_qn")
-		}).Maybe()
-	lb.EXPECT().UpdateCostMetrics(mock.Anything, mock.Anything).Return().Maybe()
+	legacy.err = context.Canceled
+	cancelErr := task.Execute(ctx)
+	require.True(t, errors.Is(cancelErr, context.Canceled))
+	require.Equal(t, merr.CanceledCode, merr.Code(cancelErr))
 
-	qn.EXPECT().Search(mock.Anything, mock.Anything).Return(nil, errors.New("mock error")).Once()
-	assert.Error(t, task.Execute(ctx))
-
-	qn.EXPECT().Search(mock.Anything, mock.Anything).Return(&internalpb.SearchResults{
-		Status: merr.Status(merr.ErrChannelNotAvailable),
-	}, nil).Once()
-	err := task.Execute(ctx)
-	assert.ErrorIs(t, err, merr.ErrChannelNotAvailable)
-
-	qn.EXPECT().Search(mock.Anything, mock.Anything).Return(&internalpb.SearchResults{
-		Status: &commonpb.Status{ErrorCode: commonpb.ErrorCode_UnexpectedError},
-	}, nil).Once()
-	assert.Error(t, task.Execute(ctx))
+	for _, cause := range []error{merr.ErrChannelNotAvailable, merr.ErrServiceInternal} {
+		legacy.err = cause
+		require.ErrorIs(t, task.Execute(ctx), cause)
+	}
 }

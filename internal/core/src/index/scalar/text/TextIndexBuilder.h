@@ -18,16 +18,17 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "common/Types.h"
+#include "index/contracts/Registry.h"
 #include "index/contracts/build/IArtifactBuilder.h"
 #include "index/contracts/build/ScalarBuildInput.h"
 #include "storage/artifact/Artifact.h"
+#include "index/scalar/text/TextIndexArtifact.h"
 
 namespace milvus::tantivy {
 struct TantivyIndexWrapper;
@@ -64,17 +65,6 @@ struct TextIndexBuildParams {
     std::string local_dir;
 };
 
-// Family-private streaming source for sealed in-place builds. `produce` is
-// synchronous: every borrowed string_view and validity buffer only needs to
-// remain valid until the matching ConsumeBatch call returns.
-struct TextIndexBuildSource {
-    using ConsumeBatch =
-        std::function<void(const ScalarBuildBatch<std::string_view>&)>;
-
-    size_t row_count{0};
-    std::function<void(const ConsumeBatch&)> produce;
-};
-
 class TextIndexBuilder final
     : public IArtifactBuilder<ScalarBuildInput<std::string_view>> {
  public:
@@ -86,16 +76,20 @@ class TextIndexBuilder final
         Build(const ScalarBuildInput<std::string_view>& input) &&
         override;
 
-    storage::ArtifactPtr
-    Build(const TextIndexBuildSource& source) &&;
-
- private:
+    // Consumes borrowed values and validity synchronously; the caller may
+    // advance its source cursor as soon as AddBatch returns.
     void
     AddBatch(const ScalarBuildBatch<std::string_view>& batch);
 
-    storage::ArtifactPtr
-    FinishArtifact();
+    // Append empty-array placeholder documents for null elements without
+    // materializing placeholder string views or arrays.
+    void
+    AddNullDocuments(size_t count);
 
+    std::unique_ptr<TextIndexArtifact>
+    Finish(size_t expected_rows) &&;
+
+ private:
     TextIndexBuildParams params_;
 
     // Declared before engine_ so the writer is destroyed before its owned
@@ -111,5 +105,8 @@ class TextIndexBuilder final
 
     size_t count_{0};
 };
+
+std::unique_ptr<TextIndexBuilder>
+CreateTextIndexBuilder(const BuildParams& params);
 
 }  // namespace milvus::index

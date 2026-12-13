@@ -42,7 +42,6 @@ const (
 	FeatureSearchIterV2
 	FeatureRangeSearch
 	FeatureSearchByPrimaryKeys
-	FeatureNamespace
 	FeatureNotReturnAllMeta
 	FeatureDeprecatedTravelTimestamp
 	FeatureGroupSize
@@ -188,6 +187,7 @@ const (
 	FeatureQueryAggMin
 	FeatureQueryAggMax
 	FeatureQueryAggAvg
+	FeatureQueryAggPercentile
 	FeatureQueryOrderBy
 	FeatureSearchOrderBy
 	FeatureSearchAggregation
@@ -224,7 +224,6 @@ const (
 	FeatureScalarIndexInverted
 	FeatureScalarIndexRtree
 	FeatureScalarIndexNgram
-	FeatureScalarIndexJSONFlat
 	FeatureScalarIndexFmindex
 	FeatureFilterIndexDeclined
 	FeatureExprCacheHit
@@ -256,6 +255,30 @@ const (
 	FeatureSegmentPrune
 	FeatureRunAnalyzer
 
+	FeatureUpsertConditionGT
+	FeatureUpsertConditionGTE
+	FeatureUpsertMissingInsert
+	FeatureUpsertMissingSkip
+	FeatureUpsertMissingError
+
+	// Operations that leave no metadata behind to walk, or whose metadata does
+	// not outlive the object (a dropped snapshot): counted per client call at
+	// the Proxy, whether or not the call then succeeds.
+	FeatureSnapshotCreate
+	FeatureSnapshotRestore
+	FeatureSnapshotExport
+	FeatureFileResourceAdd
+	FeatureRunningRequestsList
+	FeatureRunningRequestsCancel
+	FeatureTruncateCollection
+	FeatureSchemaChangeAddField
+	FeatureSchemaChangeAlterSchema
+	FeatureSchemaChangeAlterFunction
+
+	// FeatureQueryFunctionChains: a Query carrying function_chains. Unlike a
+	// search chain it is a scan-stage transform, not a reranker, so it does
+	// not count under reranker=*.
+	FeatureQueryFunctionChains
 	numFeatures // must be last
 )
 
@@ -272,7 +295,6 @@ var featureNames = [numFeatures]string{
 	FeatureSearchIterV2:              "search_iterator=v2",
 	FeatureRangeSearch:               "range_search",
 	FeatureSearchByPrimaryKeys:       "primary_key_search",
-	FeatureNamespace:                 "namespace",
 	FeatureNotReturnAllMeta:          "not_return_all_meta",
 	FeatureDeprecatedTravelTimestamp: "deprecated_travel_timestamp",
 	FeatureGroupSize:                 "group_size",
@@ -395,14 +417,15 @@ var featureNames = [numFeatures]string{
 	FeatureHybridSparseFullText:      "hybrid_search=sparse_vector+full_text_search",
 	FeatureHybridDenseSparseFullText: "hybrid_search=dense_vector+sparse_vector+full_text_search",
 
-	FeatureQueryAggCount:     "query_aggregation=count",
-	FeatureQueryAggSum:       "query_aggregation=sum",
-	FeatureQueryAggMin:       "query_aggregation=min",
-	FeatureQueryAggMax:       "query_aggregation=max",
-	FeatureQueryAggAvg:       "query_aggregation=avg",
-	FeatureQueryOrderBy:      "order_by",
-	FeatureSearchOrderBy:     "order_by_fields",
-	FeatureSearchAggregation: "search_aggregation",
+	FeatureQueryAggCount:      "query_aggregation=count",
+	FeatureQueryAggSum:        "query_aggregation=sum",
+	FeatureQueryAggMin:        "query_aggregation=min",
+	FeatureQueryAggMax:        "query_aggregation=max",
+	FeatureQueryAggAvg:        "query_aggregation=avg",
+	FeatureQueryAggPercentile: "query_aggregation=percentile",
+	FeatureQueryOrderBy:       "order_by",
+	FeatureSearchOrderBy:      "order_by_fields",
+	FeatureSearchAggregation:  "search_aggregation",
 
 	FeatureUpsertOverride:     "upsert_mode=override",
 	FeatureUpsertMerge:        "upsert_mode=merge",
@@ -430,7 +453,6 @@ var featureNames = [numFeatures]string{
 	FeatureScalarIndexInverted:      "scalar_index_type=INVERTED",
 	FeatureScalarIndexRtree:         "scalar_index_type=RTREE",
 	FeatureScalarIndexNgram:         "scalar_index_type=NGRAM",
-	FeatureScalarIndexJSONFlat:      "scalar_index_type=json_flat",
 	FeatureScalarIndexFmindex:       "scalar_index_type=FMINDEX",
 	FeatureFilterIndexDeclined:      "filter_index_declined",
 	FeatureExprCacheHit:             "expr_cache_hit",
@@ -457,6 +479,25 @@ var featureNames = [numFeatures]string{
 	FeatureTwoStageSearch: "two_stage_search",
 	FeatureSegmentPrune:   "segment_prune",
 	FeatureRunAnalyzer:    "run_analyzer",
+
+	FeatureUpsertConditionGT:   "upsert_write_condition=gt",
+	FeatureUpsertConditionGTE:  "upsert_write_condition=gte",
+	FeatureUpsertMissingInsert: "upsert_on_missing=insert",
+	FeatureUpsertMissingSkip:   "upsert_on_missing=skip",
+	FeatureUpsertMissingError:  "upsert_on_missing=error",
+
+	FeatureSnapshotCreate:            "snapshot=create",
+	FeatureSnapshotRestore:           "snapshot=restore",
+	FeatureSnapshotExport:            "snapshot=export",
+	FeatureFileResourceAdd:           "file_resource=add",
+	FeatureRunningRequestsList:       "running_requests=list",
+	FeatureRunningRequestsCancel:     "running_requests=cancel",
+	FeatureTruncateCollection:        "truncate_collection",
+	FeatureSchemaChangeAddField:      "schema_change=add_field",
+	FeatureSchemaChangeAlterSchema:   "schema_change=alter_schema",
+	FeatureSchemaChangeAlterFunction: "schema_change=alter_function",
+
+	FeatureQueryFunctionChains: "query_function_chains",
 }
 
 // Role is the node role that owns a counter. Every role's GetFeatureUsage
@@ -533,7 +574,7 @@ func CompactionTypeFeature(t datapb.CompactionType) Feature {
 	switch t {
 	case datapb.CompactionType_MixCompaction:
 		return FeatureCompactionMix
-	case datapb.CompactionType_Level0DeleteCompaction:
+	case datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_RestoreLevel0DeleteCompaction:
 		return FeatureCompactionL0Delete
 	case datapb.CompactionType_ClusteringCompaction:
 		return FeatureCompactionClustering

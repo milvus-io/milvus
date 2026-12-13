@@ -25,6 +25,9 @@
 
 namespace milvus::segcore {
 
+// shortcut: PK/filldata row counts ignore width/skew; retune with end-to-end data.
+inline constexpr int64_t kSearchFanoutMinRows = 16 * 1024;
+
 class ReduceHelper {
  public:
     explicit ReduceHelper(
@@ -51,6 +54,15 @@ class ReduceHelper {
     // (truncate + refine), and fill primary keys.
     virtual void
     PreReduce();
+
+    // Selects candidates across this worker's segments and compacts the results.
+    // The caller retains the individual results across scheduler stages.
+    bool
+    SelectRefineCandidates();
+
+    // Complete an already selected result in a single segment execution slot.
+    void
+    FinishRefineSegment();
 
     int64_t
     GetAllSearchCount() const {

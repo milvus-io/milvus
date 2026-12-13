@@ -28,6 +28,7 @@
 #include "fmt/format.h"
 #include "index/Meta.h"
 #include "index/ParamUtils.h"
+#include "index/scalar/json/JsonPathIndexReader.h"
 #include "index/scalar/sort/SortedIndexFormat.h"
 #include "index/vector/VectorLoadResource.h"
 #include "log/Log.h"
@@ -60,6 +61,13 @@ IsPrimitiveScalar(DataType type) {
            IsStringType(type);
 }
 
+// The field types a bit-sliced index holds.
+bool
+IsBsiFieldType(DataType type) {
+    return type == DataType::INT8 || type == DataType::INT16 ||
+           type == DataType::INT32 || type == DataType::INT64;
+}
+
 ScalarIndexType
 ScalarArtifactType(const IndexFamily& family) {
     if (family == families::kBitmap) {
@@ -83,8 +91,10 @@ ScalarArtifactType(const IndexFamily& family) {
     if (family == families::kFmIndex) {
         return ScalarIndexType::FMINDEX;
     }
-    if (family == families::kInverted || family == families::kText ||
-        family == families::kJsonFlat) {
+    if (family == families::kBsi) {
+        return ScalarIndexType::BSI;
+    }
+    if (family == families::kInverted || family == families::kText) {
         return ScalarIndexType::INVERTED;
     }
     return ScalarIndexType::NONE;
@@ -129,6 +139,10 @@ ScalarFamily(const std::string& index_type,
         }
         return families::kFmIndex;
     }
+    if (index_type == BSI_INDEX_TYPE) {
+        // AdaptIndexType has already checked the field type.
+        return families::kBsi;
+    }
     if (index_type == MARISA_TRIE || index_type == MARISA_TRIE_UPPER) {
         if (!IsStringType(value_type)) {
             ThrowInfo(Unsupported,
@@ -161,7 +175,7 @@ JsonCastValueType(const JsonCastType& cast) {
         case JsonCastType::DataType::VARCHAR:
             return DataType::VARCHAR;
         case JsonCastType::DataType::JSON:
-            return DataType::JSON;
+            ThrowInfo(Unsupported, "JSON cast JSON has no physical index");
         default:
             ThrowInfo(DataTypeInvalid, "unsupported JSON cast type: {}", cast);
     }
@@ -261,6 +275,18 @@ AdaptedIndexType
 AdaptIndexType(const IndexTypeAdapterRequest& request) {
     AssertInfo(!request.index_type.empty(), "index type is empty");
 
+    // Checked on the field type, before the branches below choose a family
+    // from the value type: TIMESTAMPTZ has the value type INT64, and a nested
+    // ARRAY falls back to the sort family for an index type it does not name.
+    // Unsupported, so that the Go index scheduler fails the build once.
+    if (request.index_type == BSI_INDEX_TYPE &&
+        !IsBsiFieldType(request.field_type)) {
+        ThrowInfo(Unsupported,
+                  "BSI index requires an INT8, INT16, INT32 or INT64 field, "
+                  "got {}",
+                  request.field_type);
+    }
+
     const auto configured_nested =
         ReadNestedConfigParam(request.params, "index type adapter");
     if (configured_nested.has_value() &&
@@ -315,58 +341,54 @@ AdaptIndexType(const IndexTypeAdapterRequest& request) {
         // RuntimeJsonCastType rewrote changes this value.
         result.params[JSON_CAST_TYPE] = cast.ToString();
         result.value_type = JsonCastValueType(cast);
-        if (cast.element_type() == JsonCastType::DataType::JSON) {
-            if (request.index_type != INVERTED_INDEX_TYPE &&
-                request.index_type != NGRAM_INDEX_TYPE) {
-                ThrowInfo(
-                    Unsupported,
-                    "JSON flat index requires INVERTED or NGRAM spelling, "
-                    "got {}",
-                    request.index_type);
-            }
-            result.family = families::kJsonFlat;
-        } else {
-            const auto cast_type = cast.element_type();
-            auto index_type = request.index_type;
-            if (index_type == NGRAM_INDEX_TYPE &&
-                cast_type != JsonCastType::DataType::VARCHAR) {
-                // 2.6.0 and 2.6.1 accepted NGRAM with a BOOL or DOUBLE JSON
-                // cast (indexparamcheck requires VARCHAR since #44157), and
-                // the legacy factory built and loaded those indexes as JSON
-                // INVERTED indexes. Their artifacts are INVERTED, so build,
-                // V3 file naming and load all use the INVERTED type.
-                index_type = INVERTED_INDEX_TYPE;
-                result.params[INDEX_TYPE] = index_type;
-            }
-            if (index_type == ASCENDING_SORT) {
-                if (cast_type != JsonCastType::DataType::DOUBLE &&
-                    cast_type != JsonCastType::DataType::VARCHAR) {
-                    ThrowInfo(Unsupported,
-                              "JSON sort index requires DOUBLE or VARCHAR "
-                              "cast, got {}",
-                              cast);
-                }
-            } else if (index_type == BITMAP_INDEX_TYPE) {
-                if (cast_type != JsonCastType::DataType::BOOL &&
-                    cast_type != JsonCastType::DataType::VARCHAR) {
-                    ThrowInfo(Unsupported,
-                              "JSON bitmap index requires BOOL or VARCHAR "
-                              "cast, got {}",
-                              cast);
-                }
-            } else if (index_type != NGRAM_INDEX_TYPE &&
-                       index_type != INVERTED_INDEX_TYPE &&
-                       index_type != HYBRID_INDEX_TYPE) {
-                ThrowInfo(
-                    Unsupported, "unsupported JSON index type: {}", index_type);
-            }
-            result.family = ScalarFamily(index_type, result.value_type, false);
+        const auto cast_type = cast.element_type();
+        auto index_type = request.index_type;
+        if (index_type == NGRAM_INDEX_TYPE &&
+            cast_type != JsonCastType::DataType::VARCHAR) {
+            // 2.6.0 and 2.6.1 accepted NGRAM with a BOOL or DOUBLE JSON
+            // cast (indexparamcheck requires VARCHAR since #44157), and
+            // the legacy factory built and loaded those indexes as JSON
+            // INVERTED indexes. Their artifacts are INVERTED, so build,
+            // V3 file naming and load all use the INVERTED type.
+            index_type = INVERTED_INDEX_TYPE;
+            result.params[INDEX_TYPE] = index_type;
         }
+        if (index_type == ASCENDING_SORT) {
+            if (!IsJsonSortCast(cast)) {
+                ThrowInfo(Unsupported,
+                          "JSON sort index requires DOUBLE, VARCHAR or "
+                          "typed ARRAY cast, got {}",
+                          cast);
+            }
+        } else if (index_type == BITMAP_INDEX_TYPE) {
+            if (cast_type != JsonCastType::DataType::BOOL &&
+                cast_type != JsonCastType::DataType::VARCHAR) {
+                ThrowInfo(Unsupported,
+                          "JSON bitmap index requires BOOL or VARCHAR "
+                          "cast, got {}",
+                          cast);
+            }
+        } else if (index_type != NGRAM_INDEX_TYPE &&
+                   index_type != INVERTED_INDEX_TYPE &&
+                   index_type != HYBRID_INDEX_TYPE) {
+            ThrowInfo(
+                Unsupported, "unsupported JSON index type: {}", index_type);
+        }
+        result.family = ScalarFamily(index_type, result.value_type, false);
     } else if (request.field_type == DataType::ARRAY) {
         // ARRAY indexes expose predicates over their element type; field_type
         // retains the parent ARRAY identity and coordinate semantics.
         result.value_type = request.element_type;
-        if (request.is_nested) {
+        const bool text = request.is_text_match ||
+                          GetValueFromConfigOrFallback<bool>(
+                              request.params, "is_text_match", false);
+        if (text) {
+            AssertInfo(
+                request.is_nested && request.element_type == DataType::VARCHAR,
+                "array text index requires a VarChar struct sub-field");
+            result.family =
+                ScalarFamily(request.index_type, result.value_type, true);
+        } else if (request.is_nested) {
             result.family =
                 request.index_type == HYBRID_INDEX_TYPE   ? families::kHybrid
                 : request.index_type == BITMAP_INDEX_TYPE ? families::kBitmap
@@ -376,7 +398,8 @@ AdaptIndexType(const IndexTypeAdapterRequest& request) {
         } else {
             if (request.index_type != HYBRID_INDEX_TYPE &&
                 request.index_type != BITMAP_INDEX_TYPE &&
-                request.index_type != INVERTED_INDEX_TYPE) {
+                request.index_type != INVERTED_INDEX_TYPE &&
+                request.index_type != ASCENDING_SORT) {
                 ThrowInfo(Unsupported,
                           "unsupported ARRAY index type: {}",
                           request.index_type);
