@@ -19,12 +19,13 @@
 #include <cassert>
 #include <chrono>
 #include <cstdint>
+#include <list>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <utility>
 
 #include "folly/executors/task_queue/BlockingQueue.h"
+#include "folly/synchronization/DistributedMutex.h"
 #include "folly/synchronization/ThrottledLifoSem.h"
 
 #include "common/OpContext.h"
@@ -114,21 +115,22 @@ class LoadSequenceQueue final
  public:
     folly::BlockingQueueAddResult
     add(Task&& task) override {
-        {
-            std::lock_guard lock(mutex_);
-            if (!task.func_) {
-                // Folly's shutdown poisons must follow all queued work.
-                ++stop_tasks_;
-            } else {
-                const auto* binding = GetLoadSequence(task.context_.get());
-                // Tasks without an operation sequence retain FIFO relative to
-                // one another and don't have to wait for all numbered work.
-                const auto sequence = binding == nullptr
-                                          ? OpContext{}.sequence_id
-                                          : binding->sequence;
-                // A multimap keeps equivalent keys in insertion order.
-                ready_.emplace(sequence, std::move(task));
-            }
+        if (!task.func_) {
+            // Folly's shutdown markers follow all pending work.
+            mutex_.lock_combine([this] { ++stop_tasks_; });
+        } else {
+            // A combining thread may execute this critical section. Read the
+            // binding from the submitted task and allocate its node first.
+            const auto* binding = GetLoadSequence(task.context_.get());
+            std::list<Task> pending;
+            pending.emplace_back(std::move(task));
+            mutex_.lock_combine([this, binding, &pending] {
+                // Allocate unbound IDs in enqueue order to retain FIFO.
+                const auto sequence =
+                    binding ? binding->sequence : OpContext{}.sequence_id;
+                auto& group = ready_[sequence];
+                group.splice(group.end(), pending);
+            });
         }
         return available_.post();
     }
@@ -155,20 +157,29 @@ class LoadSequenceQueue final
  private:
     Task
     Pop() {
-        std::lock_guard lock(mutex_);
-        if (ready_.empty()) {
-            assert(stop_tasks_ > 0);
-            --stop_tasks_;
+        std::list<Task> pending;
+        mutex_.lock_combine([this, &pending] {
+            if (ready_.empty()) {
+                assert(stop_tasks_ > 0);
+                --stop_tasks_;
+                return;
+            }
+            auto next = ready_.begin();
+            auto& group = next->second;
+            pending.splice(pending.end(), group, group.begin());
+            if (group.empty()) {
+                ready_.erase(next);
+            }
+        });
+        // Move the task and destroy its node outside the critical section.
+        if (pending.empty()) {
             return Task{};
         }
-        auto next = ready_.begin();
-        Task task = std::move(next->second);
-        ready_.erase(next);
-        return task;
+        return std::move(pending.front());
     }
 
-    std::mutex mutex_;
-    std::multimap<uint64_t, Task> ready_;
+    folly::DistributedMutex mutex_;
+    std::map<uint64_t, std::list<Task>> ready_;
     size_t stop_tasks_{0};
     folly::ThrottledLifoSem available_;
 };

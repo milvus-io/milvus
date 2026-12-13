@@ -103,6 +103,34 @@ TEST_F(ThreadPoolTest, OrdersPendingLoadsBySequenceAndPreservesFifoTies) {
     EXPECT_EQ(order, (std::vector<int>{1, 2, 3, 4, 5}));
 }
 
+TEST_F(ThreadPoolTest, ConcurrentProducersReuseAndDrainSequenceGroups) {
+    OpContext older;
+    OpContext newer;
+    ThreadPool pool(1, "sequence_test", /*order_loads_by_sequence=*/true);
+    constexpr int producers = 4;
+    constexpr int tasks = 128;
+    for (int round = 0; round < 4; ++round) {
+        std::vector<std::future<void>> submissions;
+        submissions.reserve(producers);
+        for (int i = 0; i < producers; ++i) {
+            submissions.emplace_back(std::async(std::launch::async, [&, i] {
+                storage::ScopedLoadSequence sequence(i % 2 ? &older : &newer);
+                std::vector<std::future<int>> results;
+                results.reserve(tasks);
+                for (int j = 0; j < tasks; ++j) {
+                    results.emplace_back(pool.Submit([j] { return j; }));
+                }
+                for (int j = 0; j < tasks; ++j) {
+                    EXPECT_EQ(results[j].get(), j);
+                }
+            }));
+        }
+        for (auto& submission : submissions) {
+            submission.get();
+        }
+    }
+}
+
 TEST_F(ThreadPoolTest, SequenceFollowsSubmissionsFromAnotherPool) {
     using namespace std::chrono_literals;
     OpContext old_load;
