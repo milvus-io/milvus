@@ -1320,3 +1320,46 @@ func (s *ClusteringCompactionTaskSuite) TestRetryableWorkerFailureRequeueIsRecov
 		s.NoError(task.doCompact(9, cluster))
 	})
 }
+
+// Test_Guard_LogIDOverflow_FailsPermanently guards the clustering log-ID
+// pre-allocation overflow path end-to-end: when the estimated log-ID count
+// exceeds the allocator's single-batch uint32 cap, BuildCompactionRequest must
+// return a NON-retryable merr.ErrParameterInvalid, and CreateTaskOnWorker must
+// NOT mask it as the retryable ErrClusteringCompactionSubmitTaskFail (code
+// 2307), otherwise the task retries the unsatisfiable allocation forever.
+// The task must land in the terminal `failed` state.
+func (s *ClusteringCompactionTaskSuite) Test_Guard_LogIDOverflow_FailsPermanently() {
+	// Two input segments with an enormous insert-binlog count each, and
+	// estOutputSegments (10) >= inputSegments (2), so the estimate exceeds the cap.
+	for _, segID := range []int64{101, 102} {
+		s.meta.AddSegment(context.TODO(), &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+			ID:           segID,
+			CollectionID: 1,
+			PartitionID:  10,
+			State:        commonpb.SegmentState_Flushed,
+			Level:        datapb.SegmentLevel_L1,
+			Stats:        &datapb.Statistics{InsertBinlogCount: 2_000_000_000},
+		}})
+	}
+
+	task := s.generateBasicTask(false)
+	taskProto := task.GetTaskProto()
+	taskProto.TotalRows = 10
+	taskProto.PreferSegmentRows = 1 // estOutputSegments = 10 >= inputSegments(2)
+	task.taskProto.Store(taskProto)
+	// Allow retries so the assertion discriminates the masking fix: a wrapped
+	// retryable 2307 would increment RetryTimes instead of failing the task.
+	task.maxRetryTimes = 5
+
+	_, err := task.BuildCompactionRequest()
+	s.Error(err)
+	s.True(errors.Is(err, merr.ErrParameterInvalid), "got %v", err)
+	s.False(merr.IsRetryableErr(err), "overflow error must be non-retryable")
+
+	// No CreateCompaction expectation: a stray call would fail the test.
+	cluster := session.NewMockCluster(s.T())
+	task.CreateTaskOnWorker(1, cluster)
+
+	s.Equal(datapb.CompactionTaskState_failed, task.GetTaskProto().GetState())
+	s.EqualValues(0, task.GetTaskProto().GetRetryTimes())
+}

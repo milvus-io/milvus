@@ -138,7 +138,17 @@ func (t *ClusteringCompactionTask) CreateTaskOnWorker(nodeID int64, cluster sess
 		err = t.doCompact(nodeID, cluster)
 		if err != nil {
 			mlog.Warn(context.TODO(), "fail to submit compaction task", mlog.Err(err))
-			err = merr.WrapErrClusteringCompactionSubmitTaskFail("compact", err)
+			// WrapErrClusteringCompactionSubmitTaskFail carries code 2307, which
+			// is retryable. Wrapping the non-retryable log-ID pre-allocation
+			// overflow (merr.ErrParameterInvalid, raised by BuildCompactionRequest
+			// when the estimated log-ID count exceeds the allocator's single-batch
+			// uint32 cap) would mask it as retryable and loop forever with
+			// backoff. Keep that specific cause unwrapped so retryOnError fails the
+			// task permanently; all other causes keep their existing 2307 wrapping
+			// and retry behavior.
+			if !errors.Is(err, merr.ErrParameterInvalid) {
+				err = merr.WrapErrClusteringCompactionSubmitTaskFail("compact", err)
+			}
 		}
 	}
 }
@@ -401,7 +411,13 @@ func (t *ClusteringCompactionTask) Clean() bool {
 
 func (t *ClusteringCompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, error) {
 	taskProto := t.taskProto.Load().(*datapb.CompactionTask)
-	logIDRange, err := PreAllocateBinlogIDs(t.allocator, t.meta.GetSegmentInfos(taskProto.GetInputSegments()), taskProto.GetSchema())
+	logIDRange, err := PreAllocateClusteringBinlogIDs(
+		t.allocator,
+		t.meta.GetSegmentInfos(taskProto.GetInputSegments()),
+		taskProto.GetSchema(),
+		taskProto.GetTotalRows(),
+		taskProto.GetPreferSegmentRows(),
+	)
 	if err != nil {
 		return nil, err
 	}
