@@ -1187,14 +1187,14 @@ func runStorageV3SnapshotImport(t *testing.T, withL0, crossBucket bool, schemaCa
 				// Without opt-in the foreign URI must still fail before a job is
 				// admitted. Bad credentials must not fall back to instance access.
 				rejected, err := bulkwriter.BulkImport(ctx, importOption)
-				require.NoError(t, err)
-				// BulkImport currently decodes "status", while native REST uses
-				// "code". Inspect the rejection reason and absence of a job ID.
+				require.Error(t, err)
+				require.NotNil(t, rejected)
 				require.Contains(t, rejected.Message, "snapshot metadata URI must match instance storage when external_spec is absent")
 				require.Empty(t, rejected.Data.JobID)
 				importOption.WithOption("external_spec", `{"extfs":{"access_key_id":"invalid-key","access_key_value":"invalid-secret"}}`)
 				rejected, err = bulkwriter.BulkImport(ctx, importOption)
-				require.NoError(t, err)
+				require.Error(t, err)
+				require.NotNil(t, rejected)
 				// Invalid credentials fail during synchronous metadata capture,
 				// before Pending preparation or any import task is admitted.
 				require.Contains(t, rejected.Message, "failed to capture snapshot import source")
