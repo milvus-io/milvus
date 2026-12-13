@@ -18,10 +18,13 @@ package milvusclient
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/samber/lo"
@@ -886,6 +889,108 @@ func TestCollectionCacheForceUpdate(t *testing.T) {
 	if loads != 2 {
 		t.Fatalf("expected still 2 loads, got %d", loads)
 	}
+}
+
+func TestCollectionCacheCallerCancellation(t *testing.T) {
+	for _, cancelFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("cancelFirst=%t", cancelFirst), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				release := make(chan struct{})
+				var loads atomic.Int32
+				cc := newCollectionCache(func(ctx context.Context, _, name string) (*entity.Collection, error) {
+					loads.Add(1)
+					select {
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					case <-release:
+						return &entity.Collection{Name: name}, nil
+					}
+				})
+				key := newCollectionCacheKey("db", "books")
+				load := func(ctx context.Context) <-chan error {
+					result := make(chan error, 1)
+					go func() {
+						_, err := cc.GetCollection(ctx, key, false)
+						result <- err
+					}()
+					synctest.Wait()
+					return result
+				}
+
+				ctx, cancel := context.WithCancel(context.Background())
+				var canceled, live <-chan error
+				if cancelFirst {
+					canceled = load(ctx)
+					live = load(context.Background())
+				} else {
+					live = load(context.Background())
+					canceled = load(ctx)
+				}
+				cancel()
+				synctest.Wait()
+				select {
+				case err := <-canceled:
+					if !errors.Is(err, context.Canceled) {
+						t.Errorf("canceled caller got %v", err)
+					}
+				default:
+					t.Error("canceled caller still waiting for the schema")
+				}
+				close(release)
+				if err := <-live; err != nil {
+					t.Errorf("live caller got %v", err)
+				}
+				if loads.Load() != 1 {
+					t.Errorf("expected one shared fetch, got %d", loads.Load())
+				}
+			})
+		})
+	}
+}
+
+func TestCollectionCacheAbandonedFetch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		key := newCollectionCacheKey("db", "books")
+		release := make(chan struct{})
+		var loads atomic.Int32
+		cc := newCollectionCache(func(ctx context.Context, _, name string) (*entity.Collection, error) {
+			if loads.Add(1) == 1 {
+				<-ctx.Done()
+				// Simulate a transport returning a late response after cancellation.
+				<-release
+				return &entity.Collection{Name: "stale"}, nil
+			}
+			return &entity.Collection{Name: name}, nil
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		result := make(chan error, 1)
+		go func() {
+			_, err := cc.GetCollection(ctx, key, false)
+			result <- err
+		}()
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-result:
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("expected cancellation, got %v", err)
+			}
+		default:
+			close(release)
+			t.Fatal("last caller still waiting")
+		}
+		fresh, err := cc.GetCollection(context.Background(), key, false)
+		close(release)
+		synctest.Wait()
+		if err != nil || fresh == nil || fresh.Name != "books" {
+			t.Fatalf("replacement fetch returned %v, %v", fresh, err)
+		}
+		if cached, ok := cc.collections.Get(key); !ok || cached != fresh {
+			t.Error("abandoned fetch replaced the fresh schema")
+		}
+	})
 }
 
 // TestCollectionCacheConcurrentSchemaFetch verifies that concurrent cache

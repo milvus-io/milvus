@@ -17,11 +17,13 @@
 package conc
 
 import (
+	"context"
 	"fmt"
 	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -220,4 +222,29 @@ func TestSingleflightGoexit(t *testing.T) {
 		t.Fatal("Do returned instead of Goexit")
 	default:
 	}
+}
+
+func TestSingleflightCallerDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var sf Singleflight[int, string]
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		stopped := make(chan struct{})
+		_, err, _ := sf.DoContext(ctx, "key", func(work context.Context) (int, error) {
+			defer close(stopped)
+			<-work.Done()
+			return 0, work.Err()
+		})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected caller deadline, got %v", err)
+		}
+		<-stopped
+		_, err, _ = sf.DoContext(ctx, "key", func(context.Context) (int, error) {
+			t.Error("started a new fetch for an already expired caller")
+			return 0, nil
+		})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expired caller got %v", err)
+		}
+	})
 }

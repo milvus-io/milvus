@@ -17,6 +17,7 @@
 package conc
 
 import (
+	"context"
 	"fmt"
 	"runtime"
 	"runtime/debug"
@@ -41,10 +42,12 @@ func (p *panicError) Error() string {
 var errGoexit = errors.New("runtime.Goexit was called")
 
 type call[T any] struct {
-	wg   sync.WaitGroup
-	val  T
-	err  error
-	dups int
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int
+	shared  bool
+	val     T
+	err     error
 }
 
 // Singleflight coalesces concurrent calls with the same key into a single
@@ -60,62 +63,87 @@ type Singleflight[T any, K comparable] struct {
 // calls with the same key. The bool reports whether the result was shared with
 // another concurrent caller.
 func (sf *Singleflight[T, K]) Do(key K, fn func() (T, error)) (T, error, bool) {
+	return sf.DoContext(context.Background(), key, func(context.Context) (T, error) {
+		return fn()
+	})
+}
+
+// DoContext lets callers stop waiting independently. The shared function
+// inherits the first caller's values and is canceled when no callers remain.
+func (sf *Singleflight[T, K]) DoContext(ctx context.Context, key K, fn func(context.Context) (T, error)) (T, error, bool) {
+	var zero T
+	if err := ctx.Err(); err != nil {
+		return zero, err, false
+	}
+
 	sf.mu.Lock()
 	if sf.calls == nil {
 		sf.calls = make(map[K]*call[T])
 	}
-	if c, ok := sf.calls[key]; ok {
-		c.dups++
+	c := sf.calls[key]
+	if c == nil {
+		work, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		c = &call[T]{done: make(chan struct{}), cancel: cancel, waiters: 1}
+		sf.calls[key] = c
 		sf.mu.Unlock()
-		c.wg.Wait()
+
+		// Only a cancelable first caller needs to be able to leave fn running.
+		if ctx.Done() == nil {
+			sf.doCall(work, c, key, fn)
+		} else {
+			go sf.doCall(work, c, key, fn)
+		}
+	} else {
+		c.waiters++
+		c.shared = true
+		sf.mu.Unlock()
+	}
+
+	select {
+	case <-ctx.Done():
+		sf.mu.Lock()
+		c.waiters--
+		if c.waiters == 0 && sf.calls[key] == c {
+			delete(sf.calls, key)
+			c.cancel()
+		}
+		shared := c.shared
+		sf.mu.Unlock()
+		return zero, ctx.Err(), shared
+	case <-c.done:
 		if e, ok := c.err.(*panicError); ok {
 			panic(e)
 		}
 		if c.err == errGoexit {
 			runtime.Goexit()
 		}
-		return c.val, c.err, true
+		return c.val, c.err, c.shared
 	}
-	c := new(call[T])
-	c.wg.Add(1)
-	sf.calls[key] = c
-	sf.mu.Unlock()
-
-	sf.doCall(c, key, fn)
-	return c.val, c.err, c.dups > 0
 }
 
-func (sf *Singleflight[T, K]) doCall(c *call[T], key K, fn func() (T, error)) {
+func (sf *Singleflight[T, K]) doCall(ctx context.Context, c *call[T], key K, fn func(context.Context) (T, error)) {
 	normalReturn := false
-	recoveredPanic := false
 	defer func() {
-		if !normalReturn && !recoveredPanic {
-			c.err = errGoexit
+		if !normalReturn {
+			// Propagate a panic or Goexit to every caller still waiting, even
+			// when fn runs in a separate goroutine.
+			if r := recover(); r != nil {
+				c.err = newPanicError(r)
+			} else {
+				c.err = errGoexit
+			}
 		}
 		sf.mu.Lock()
-		delete(sf.calls, key)
+		// A new call may already own this key if all callers left.
+		if sf.calls[key] == c {
+			delete(sf.calls, key)
+		}
 		sf.mu.Unlock()
-		c.wg.Done()
+		c.cancel()
+		close(c.done)
 	}()
-	func() {
-		defer func() {
-			if !normalReturn {
-				// a nil recovered value means fn called runtime.Goexit: on
-				// Go >= 1.21 panic(nil) is surfaced as a non-nil
-				// runtime.PanicNilError, so any real panic is wrapped below
-				// and the Goexit is propagated via errGoexit instead
-				if r := recover(); r != nil {
-					c.err = newPanicError(r)
-					recoveredPanic = true
-				}
-			}
-		}()
-		c.val, c.err = fn()
-		normalReturn = true
-	}()
-	if recoveredPanic {
-		panic(c.err)
-	}
+	c.val, c.err = fn(ctx)
+	normalReturn = true
 }
 
 func newPanicError(message any) *panicError {
