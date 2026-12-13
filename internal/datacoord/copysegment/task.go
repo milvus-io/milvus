@@ -1443,6 +1443,138 @@ func copySegmentResultInstalled(segment *meta.SegmentInfo) bool {
 	return segment != nil && segment.GetState() == commonpb.SegmentState_Flushed
 }
 
+func sanitizeWorkerV3Stats(raw *datapb.Statistics) *datapb.Statistics {
+	stats := clonePortableStats(raw)
+	if stats == nil {
+		return nil
+	}
+	if stats.InsertBinlogSize < 0 {
+		stats.InsertBinlogSize = 0
+	}
+	if stats.StatsBinlogSize < 0 {
+		stats.StatsBinlogSize = 0
+	}
+	if stats.DeltaBinlogSize < 0 {
+		stats.DeltaBinlogSize = 0
+	}
+	if stats.DeleteNumRows < 0 {
+		stats.DeleteNumRows = 0
+	}
+	if stats.InsertBinlogCount < 0 {
+		stats.InsertBinlogCount = 0
+	}
+	if stats.DeltaBinlogCount < 0 {
+		stats.DeltaBinlogCount = 0
+	}
+	stats.InsertBinlogSize = snapshotstorage.CapSegmentStatsSize(0, 0, stats.InsertBinlogSize)
+	stats.StatsBinlogSize = snapshotstorage.CapSegmentStatsSize(stats.InsertBinlogSize, 0, stats.StatsBinlogSize)
+	stats.DeltaBinlogSize = snapshotstorage.CapSegmentStatsSize(stats.InsertBinlogSize, stats.StatsBinlogSize, stats.DeltaBinlogSize)
+	if groups := stats.GetLoadResource().GetColumnGroups(); len(groups) > 0 {
+		for _, g := range groups {
+			if len(g.GetFieldIds()) == 0 || g.GetMemorySize() <= 0 {
+				stats.LoadResource = nil
+				break
+			}
+		}
+	}
+	if !snapshotstorage.HasNonEmptySegmentStats(stats) {
+		return nil
+	}
+	return stats
+}
+
+func reconcileDeltaStats(dst, a, b *datapb.Statistics) {
+	if dst == nil {
+		return
+	}
+	if maxDeletes := max(a.GetDeleteNumRows(), b.GetDeleteNumRows()); maxDeletes > dst.GetDeleteNumRows() {
+		dst.DeleteNumRows = maxDeletes
+	}
+	if maxCount := max(a.GetDeltaBinlogCount(), b.GetDeltaBinlogCount()); maxCount > dst.GetDeltaBinlogCount() {
+		dst.DeltaBinlogCount = maxCount
+	}
+	if maxBytes := max(a.GetDeltaBinlogSize(), b.GetDeltaBinlogSize()); maxBytes > 0 {
+		if capped := snapshotstorage.CapSegmentStatsSize(dst.GetInsertBinlogSize(), dst.GetStatsBinlogSize(), maxBytes); capped > dst.GetDeltaBinlogSize() {
+			dst.DeltaBinlogSize = capped
+		}
+	}
+	for _, tsFrom := range []uint64{a.GetDeltaTimestampFrom(), b.GetDeltaTimestampFrom()} {
+		if tsFrom != 0 && (dst.DeltaTimestampFrom == 0 || tsFrom < dst.DeltaTimestampFrom) {
+			dst.DeltaTimestampFrom = tsFrom
+		}
+	}
+	if tsTo := max(a.GetDeltaTimestampTo(), b.GetDeltaTimestampTo()); tsTo > dst.DeltaTimestampTo {
+		dst.DeltaTimestampTo = tsTo
+	}
+}
+
+// applyInstalledV3Stats reconciles seg.Stats after UpdateBinlogsOperator runs
+// on a StorageV3 copy target. Caller hands ownership of preserved (already
+// cloned via clonePortableStats).
+func applyInstalledV3Stats(
+	seg *meta.SegmentInfo,
+	preserved *datapb.Statistics,
+	result *datapb.CopySegmentResult,
+	schema *schemapb.CollectionSchema,
+) bool {
+	if seg == nil || seg.GetStorageVersion() < storage.StorageV3 {
+		return false
+	}
+	workerStats := sanitizeWorkerV3Stats(result.GetStats())
+	derived, coverage := snapshotstorage.DeriveSegmentStatsFromBinlogs(
+		result.GetBinlogs(),
+		result.GetStatslogs(),
+		result.GetBm25Logs(),
+		result.GetDeltalogs(),
+		schema,
+		seg.GetNumOfRows(),
+	)
+	complete := coverage == snapshotstorage.InsertBinlogCoverageComplete &&
+		derived.GetInsertBinlogSize() > 0
+	rawInsertBytes := sumFieldBinlogMemorySize(result.GetBinlogs())
+	requiresInsert := requiresRestoreInsertStats(seg.GetStorageVersion(), seg.GetLevel(), seg.GetNumOfRows())
+
+	if preserved == nil && workerStats == nil && complete {
+		return false
+	}
+
+	target := preserved
+	if target == nil {
+		target = &datapb.Statistics{}
+	}
+
+	// Reconcile InsertBinlogSize by authority:
+	// preserved snapshot Stats > complete PB binlogs > worker copied bytes > schema estimate.
+	if target.GetInsertBinlogSize() <= 0 {
+		if complete {
+			target.InsertBinlogSize = snapshotstorage.CapInsertBinlogSize(target, derived.GetInsertBinlogSize())
+		} else if workerStats.GetInsertBinlogSize() > 0 {
+			target.InsertBinlogSize = snapshotstorage.CapInsertBinlogSize(target, max(workerStats.GetInsertBinlogSize(), rawInsertBytes))
+		} else if requiresInsert {
+			target.InsertBinlogSize = snapshotstorage.CapInsertBinlogSize(target, max(rawInsertBytes, estimateRestoreInsertSize(schema, seg.GetNumOfRows())))
+		}
+	}
+
+	if target.GetStatsBinlogSize() == 0 {
+		if maxStats := max(workerStats.GetStatsBinlogSize(), derived.GetStatsBinlogSize()); maxStats > 0 {
+			target.StatsBinlogSize = snapshotstorage.CapSegmentStatsSize(target.GetInsertBinlogSize(), target.GetDeltaBinlogSize(), maxStats)
+		}
+	}
+
+	if !snapshotstorage.HasDeltaSegmentStats(target) {
+		reconcileDeltaStats(target, workerStats, derived)
+	}
+
+	// Merge derived first so complete PB binlogs supply uncompressed LoadResource
+	// and row-level fields, while workerStats supplies manifest-derived metadata
+	// (InsertBinlogCount, Formats, LoadResource) when PB binlogs are incomplete.
+	snapshotstorage.MergeMissingSegmentStats(target, derived)
+	snapshotstorage.MergeMissingSegmentStats(target, workerStats)
+
+	seg.Stats = target
+	return true
+}
+
 func installCopySegmentResult(ctx context.Context, result *datapb.CopySegmentResult, task CopySegmentTask,
 	copyMeta CopySegmentMeta, mt *meta.Meta, indexMeta *index.IndexMeta, publishedBuilds map[int64]int64, staging bool,
 ) error {
@@ -1470,6 +1602,25 @@ func installCopySegmentResult(ctx context.Context, result *datapb.CopySegmentRes
 	if job := copyMeta.GetJob(ctx, task.GetJobId()); job != nil && job.(*Job).GetCreatesCollection() {
 		op3 = meta.UpdateIsImporting(result.GetSegmentId(), true)
 	}
+	var fallbackSchema *schemapb.CollectionSchema
+	if mt.MetaStore != nil {
+		if coll := mt.GetCollection(segment.GetCollectionID()); coll != nil {
+			fallbackSchema = coll.Schema
+		}
+	}
+	opBinlogs := func(pack *meta.UpdateSegmentPack) bool {
+		current := pack.Peek(result.GetSegmentId())
+		var preserved *datapb.Statistics
+		if current.GetStorageVersion() >= storage.StorageV3 && snapshotstorage.HasNonEmptySegmentStats(current.GetStats()) {
+			preserved = clonePortableStats(current.GetStats())
+		}
+		changed := op1(pack)
+		seg := pack.Get(result.GetSegmentId())
+		if applyInstalledV3Stats(seg, preserved, result, fallbackSchema) {
+			return true
+		}
+		return changed
+	}
 	operators := []meta.UpdateOperator{func(pack *meta.UpdateSegmentPack) bool {
 		// Recheck under the segment writer lock: segment retirement and external manifest
 		// adoption can bypass the manifest lock while indexes are installed.
@@ -1481,7 +1632,7 @@ func installCopySegmentResult(ctx context.Context, result *datapb.CopySegmentRes
 			return pack.Fail(meta.StaleSegmentManifestError(result.GetSegmentId(), segment.GetManifestPath(), current.GetManifestPath()))
 		}
 		return false
-	}, op1, op2, op3}
+	}, opBinlogs, op2, op3}
 	// A copy target is a freshly created, exclusively owned segment and the
 	// worker returns a complete manifest pointer - including the copied
 	// index entries, which it re-derives rather than inheriting from the
@@ -2226,12 +2377,15 @@ func loadCopySnapshot(ctx context.Context, job CopySegmentJob, snapshots Snapsho
 			return nil, err
 		}
 		if expected := job.GetSnapshotFingerprint(); expected != "" {
-			actual, fingerprintErr := snapshotstorage.SnapshotFingerprint(loaded)
+			matched, fingerprintErr := snapshotstorage.VerifySnapshotFingerprint(loaded, expected)
 			if fingerprintErr != nil {
 				return nil, fingerprintErr
 			}
-			if actual != expected {
+			if !matched {
 				return nil, merr.WrapErrDataIntegrityMsg("external snapshot changed after restore job creation")
+			}
+			if snapshotstorage.IsLegacySnapshotFingerprint(expected) {
+				loaded = snapshotstorage.StripSegmentStats(loaded)
 			}
 		}
 		return loaded, nil

@@ -129,10 +129,10 @@ func (v *visitor) visitBinaryExpr(expr *planpb.BinaryExpr) interface{} {
 // first, then common-factor extraction over the merged operands.
 func (v *visitor) mergeOrParts(parts []*planpb.Expr) *planpb.Expr {
 	parts = combineArrayContains(parts, planpb.JSONContainsExpr_ContainsAny)
-	parts = v.combineOrEqualsToIn(parts)
 	parts = v.combineOrTextMatchToMerged(parts)
 	parts = v.combineOrRangePredicates(parts)
 	parts = v.combineOrBinaryRanges(parts)
+	parts = v.combineOrEqualsToIn(parts)
 	parts = v.combineOrInWithIn(parts)
 	parts = v.combineOrInWithNotEqual(parts)
 	parts = v.combineOrInWithEqual(parts)

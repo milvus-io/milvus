@@ -14,7 +14,6 @@ import (
 	"github.com/milvus-io/milvus/internal/flushcommon/metacache"
 	"github.com/milvus-io/milvus/internal/flushcommon/metacache/pkoracle"
 	"github.com/milvus-io/milvus/internal/flushcommon/syncmgr"
-	"github.com/milvus-io/milvus/internal/flushcommon/writebuffer"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -163,8 +162,7 @@ func (w *growingBulkPackWriter) FlushInsertBuffer(ctx context.Context, pack *flu
 }
 
 func buildGrowingInsertData(ctx context.Context, schema *schemapb.CollectionSchema, pack *flushPack) ([]*storage.InsertData, map[int64]*storage.BM25Stats, error) {
-	pkField, err := typeutil.GetPrimaryFieldSchema(schema)
-	if err != nil {
+	if _, err := typeutil.GetPrimaryFieldSchema(schema); err != nil {
 		return nil, nil, retry.Unrecoverable(err)
 	}
 	insertMessages := make([]*msgstream.InsertMsg, 0, len(pack.Inserts))
@@ -224,22 +222,22 @@ func buildGrowingInsertData(ctx context.Context, schema *schemapb.CollectionSche
 			return nil, nil, err
 		}
 	}
-	prepared, err := writebuffer.PrepareInsert(schema, pkField, insertMessages)
+	prepared, err := PrepareInsert(schema, insertMessages)
 	if err != nil {
 		return nil, nil, retry.Unrecoverable(err)
 	}
-	insertData := lo.FlatMap(prepared, func(data *writebuffer.InsertData, _ int) []*storage.InsertData {
-		if data.GetSegmentID() != pack.SegmentID {
+	insertData := lo.FlatMap(prepared, func(data *InsertData, _ int) []*storage.InsertData {
+		if data.segmentID != pack.SegmentID {
 			return nil
 		}
-		return data.GetDatas()
+		return data.data
 	})
 	var bm25Stats map[int64]*storage.BM25Stats
 	for _, data := range prepared {
-		if data.GetSegmentID() != pack.SegmentID {
+		if data.segmentID != pack.SegmentID {
 			continue
 		}
-		for fieldID, stats := range data.GetBM25Stats() {
+		for fieldID, stats := range data.bm25Stats {
 			if bm25Stats == nil {
 				bm25Stats = make(map[int64]*storage.BM25Stats)
 			}

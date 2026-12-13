@@ -24,6 +24,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "cachinglayer/Utils.h"
 #include "common/Types.h"
 #include "index/contracts/build/ScalarBuildInput.h"
 #include "index/contracts/query/INullReader.h"
@@ -34,13 +35,14 @@
 // exposed through the IScalarPredicateReader<T> and INullReader query mixins.
 //
 // Encoding. For every valid row the kernel stores the offset
-//     u = (int64_t)v - (int64_t)min        (0 <= u <= max - min < 2^32)
+//     u = v - min        (0 <= u <= max - min < 2^W, W = bits of the type)
 // as SliceCount() = bit_width(max - min) bit slices; slice i holds bit i of u
-// for every row. Subtracting the minimum maps signed order onto unsigned
-// order, so the type minimum and negative values need no special casing, and
-// it trims the slices that would be constant for narrow value ranges. An
-// existence bitmap (EBM) marks valid rows; NULL rows are 0 in the EBM and in
-// all slices.
+// for every row. The subtraction is done in uint64_t, where it is exact for
+// every v >= min, including a 64-bit column that spans the whole type.
+// Subtracting the minimum maps signed order onto unsigned order, so the type
+// minimum and negative values need no special casing, and it trims the slices
+// that would be constant for narrow value ranges. An existence bitmap (EBM)
+// marks valid rows; NULL rows are 0 in the EBM and in all slices.
 //
 // Semantics match the scalar predicate contract (index/contracts/README.md):
 // every returned bitmap has Count() bits, 1 = hit, and NULL rows are never a
@@ -51,21 +53,26 @@
 
 namespace milvus::index {
 
-// Value types the kernel is written for: signed integers of at most 32 bits.
-// For these, the offset from min fits in uint32_t and inclusive/exclusive
-// bound conversion (value +/- 1) fits in int64_t. 64-bit values would need a
-// wider offset and bound type. Only int32_t is instantiated and tested
-// (BitSlicedIndex.cpp); another width is added by instantiating it there and
-// testing it.
+// Value types the kernel is written for: signed integers of at most 64 bits.
+// int8_t, int16_t, int32_t and int64_t are instantiated and tested
+// (BitSlicedIndex.cpp). Bounds stay in T: an exclusive upper bound at the
+// type's minimum (x < min) and an exclusive lower bound at its maximum
+// (x > max) are empty ranges, and any other exclusive bound becomes the
+// inclusive bound value - 1 or value + 1.
 template <typename T>
 concept BitSlicedIndexValue = std::is_integral_v<T> && std::is_signed_v<T> &&
-                              sizeof(T) <= sizeof(int32_t);
+                              sizeof(T) <= sizeof(int64_t);
 
 template <BitSlicedIndexValue T>
 class BitSlicedIndex final : public IScalarPredicateReader<T>,
                              public INullReader {
  public:
     using ValueType = T;
+
+    // Unsigned type of a row's offset from min. 32 bits hold every offset of
+    // the types up to int32_t; int64_t needs all 64.
+    using Offset =
+        std::conditional_t<sizeof(T) <= sizeof(uint32_t), uint32_t, uint64_t>;
 
     // One slice per value bit at most.
     static constexpr size_t kMaxSlices = sizeof(T) * 8;
@@ -111,8 +118,7 @@ class BitSlicedIndex final : public IScalarPredicateReader<T>,
     // Rebuilds an index from persisted state. The state must satisfy the
     // encoding invariants (see the header comment): num_rows <= kMaxRows,
     // every bitmap has num_rows bits and no bit past the last row; without
-    // valid rows
-    // min = max = 0 and there are no slices; otherwise
+    // valid rows min = max = 0 and there are no slices; otherwise
     // slices.size() == bit_width(max - min), slice bits are set only on
     // valid rows, no valid row encodes an offset above max - min, and some
     // row holds min and some row holds max. A violation throws
@@ -187,6 +193,13 @@ class BitSlicedIndex final : public IScalarPredicateReader<T>,
     int64_t
     MemoryUsage() const;
 
+    // Size of the index as a cache cell (cachinglayer::CacheSlot). All of it
+    // is on the heap.
+    cachinglayer::ResourceUsage
+    CellByteSize() const {
+        return {MemoryUsage(), 0};
+    }
+
     // IScalarPredicateReader<T>
     TargetBitmap
     In(size_t n, const T* values) const override;
@@ -211,45 +224,54 @@ class BitSlicedIndex final : public IScalarPredicateReader<T>,
     // An index with no rows; FromState fills it in.
     BitSlicedIndex() = default;
 
-    // Bounds are int64_t so that exclusive bounds can be converted to
-    // inclusive ones (value +/- 1) without overflow.
+    // Inclusive bounds in the value domain. Range() has already turned
+    // exclusive bounds into inclusive ones.
     TargetBitmap
-    EqualTo(int64_t value) const;
+    EqualTo(T value) const;
 
     TargetBitmap
-    LessEqual(int64_t hi) const;
+    LessEqual(T hi) const;
 
     TargetBitmap
-    GreaterEqual(int64_t lo) const;
+    GreaterEqual(T lo) const;
 
     TargetBitmap
-    Between(int64_t lo, int64_t hi) const;
+    Between(T lo, T hi) const;
+
+    // Rows whose offset lies in [lo, hi]; requires valid rows and
+    // 0 <= lo <= hi <= max - min.
+    TargetBitmap
+    BetweenOffsets(Offset lo, Offset hi) const;
 
     // O'Neil-Quass slice walks over an offset that is known to lie in
     // [0, max - min]. Each returns the subset of `candidates` (a subset of the
     // EBM, consumed by the call) that satisfies the predicate.
     TargetBitmap
-    EqualOffset(uint32_t offset, TargetBitmap candidates) const;
+    EqualOffset(Offset offset, TargetBitmap candidates) const;
 
     TargetBitmap
-    LessEqualOffset(uint32_t offset, TargetBitmap candidates) const;
+    LessEqualOffset(Offset offset, TargetBitmap candidates) const;
 
     TargetBitmap
-    GreaterEqualOffset(uint32_t offset, TargetBitmap candidates) const;
+    GreaterEqualOffset(Offset offset, TargetBitmap candidates) const;
 
     // In() for many disjoint key runs: decodes each row's offset once and
     // probes `sorted_keys` (sorted, unique offsets in [0, max - min]).
     TargetBitmap
-    InByDecoding(const std::vector<uint32_t>& sorted_keys) const;
+    InByDecoding(const std::vector<Offset>& sorted_keys) const;
 
     TargetBitmap
     Empty() const {
         return TargetBitmap(num_rows_, false);
     }
 
-    uint32_t
-    ToOffset(int64_t value) const {
-        return static_cast<uint32_t>(value - static_cast<int64_t>(min_));
+    // Requires value >= min_. Both operands are sign-extended to 64 bits and
+    // subtracted modulo 2^64, which gives the exact difference even when it
+    // does not fit in int64_t; it is below 2^32 whenever Offset is uint32_t.
+    Offset
+    ToOffset(T value) const {
+        return static_cast<Offset>(static_cast<uint64_t>(value) -
+                                   static_cast<uint64_t>(min_));
     }
 
     size_t num_rows_{0};
@@ -262,7 +284,10 @@ class BitSlicedIndex final : public IScalarPredicateReader<T>,
 };
 
 // Instantiated in BitSlicedIndex.cpp.
+extern template class BitSlicedIndex<int8_t>;
+extern template class BitSlicedIndex<int16_t>;
 extern template class BitSlicedIndex<int32_t>;
+extern template class BitSlicedIndex<int64_t>;
 
 using BitSlicedIndexInt32 = BitSlicedIndex<int32_t>;
 

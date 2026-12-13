@@ -191,3 +191,12 @@ func TestUnmarshalSegmentChangeGroup_Corrupt(t *testing.T) {
 	_, err := UnmarshalSegmentChangeGroup([]byte("not-json"))
 	require.Error(t, err)
 }
+
+func TestSegmentChangeSourcePreservesLogicalData(t *testing.T) {
+	for source, want := range map[SegmentChangeSource]bool{
+		SegmentChangeSourceSortCompaction: true, SegmentChangeSourceMixCompaction: true, SegmentChangeSourceClustering: true, SegmentChangeSourceForceMerge: true, SegmentChangeSourceStorageVersion: true,
+		SegmentChangeSourceImportJob: false, SegmentChangeSourceCopySegment: false, SegmentChangeSourceExternalRefresh: false, SegmentChangeSourceCDCReplicated: false, SegmentChangeSourceBumpSchema: false, 99: false,
+	} {
+		require.Equal(t, want, source.PreservesLogicalData(), source.String())
+	}
+}

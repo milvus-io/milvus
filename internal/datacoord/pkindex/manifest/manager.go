@@ -20,6 +20,7 @@
 package manifest
 
 import (
+	"bytes"
 	"context"
 	"sync"
 	"time"
@@ -69,8 +70,8 @@ var (
 	// ErrFenced reports a flush from a pchannel term below the term of the
 	// streamingcoord pchannel meta.
 	ErrFenced = errors.New("pchannel term is below the assigned term")
-	// ErrTermNotAssigned reports a flush whose pchannel has no streamingcoord
-	// pchannel meta, or whose term is above the term of that meta.
+	// ErrTermNotAssigned reports a flush with no assigned writer or a term
+	// above the assigned writer term.
 	ErrTermNotAssigned = errors.New("pchannel term is not the assigned term")
 	// ErrNoManifest reports a compaction on a vchannel that has no manifest.
 	ErrNoManifest = errors.New("vchannel has no manifest")
@@ -80,13 +81,18 @@ var (
 	// ErrDuplicateSST reports an edit that adds an SST ID the manifest already
 	// has, or that lists the same SST ID twice.
 	ErrDuplicateSST = errors.New("sst ID is already in the manifest or repeated in the edit")
-	// ErrStaleEdit reports a compaction whose inputs are not a contiguous run
-	// of the manifest SST list, except an applied retry: no input is in the
-	// list and all outputs are in the list.
-	ErrStaleEdit = errors.New("compaction inputs are not in the manifest")
-	// ErrSSTReclaimed reports a flush that is not an applied retry and adds an
+	// ErrStaleEdit reports a compaction that does not fit the manifest, except
+	// an applied retry (no input is in the list and all outputs are in the
+	// list). It covers a concurrent edit and a malformed compaction alike:
+	// the inputs are not a contiguous range of the SST list in the same
+	// order; the inputs split a run; the outputs are not one new run (no run
+	// id, mixed run ids, a run id already in the list, a key range with its
+	// min key above its max key, or ranges that overlap or are not in
+	// ascending order); or an L0 table would end up behind a run.
+	ErrStaleEdit = errors.New("compaction edit does not fit the manifest")
+	// ErrSSTReclaimed reports an edit that is not an applied retry and adds an
 	// SST ID that is not above the reclaimed SST ID of the pointer: garbage
-	// collection may have deleted that SST. The flush did not take effect.
+	// collection may have deleted that SST. The edit did not take effect.
 	ErrSSTReclaimed = errors.New("sst ID is not above the reclaimed sst ID")
 )
 
@@ -106,16 +112,19 @@ type vchannelManifest struct {
 // the caller must not change them.
 //
 // The cache of a vchannel is filled on its first use and is refreshed only
-// after a failed write. Until then, the manager does not see the commits of
-// another coordinator. LoadPointers does not use the cache. The predicates of
-// each write keep commits safe when the cache is stale: a flush writes on the
-// predicate that the pchannel meta still holds the value that the flush term
-// was checked against.
+// after a failed write, after an edit that is rejected as stale, or when
+// Current is given an observed version newer than the cached one. Until
+// then, the manager does not see the commits of another coordinator.
+// LoadPointers does not use the cache. The predicates of each write keep
+// commits safe when the cache is stale: a flush writes on the predicate that
+// the pchannel meta still holds the value that the flush term was checked
+// against.
 type Manager struct {
 	meta     MetaStore
 	store    ObjectStore
 	rootPath string
 	locks    *lock.KeyLock[string]
+	observer Observer
 
 	mu        sync.Mutex
 	manifests map[string]*vchannelManifest // by pointer key
@@ -153,10 +162,24 @@ func (m *Manager) CommitFlush(ctx context.Context, req *pkindexpb.CommitFlushReq
 }
 
 // CommitCompaction applies a compaction (see applyCompaction) and returns the
-// resulting version.
+// resulting version. A busy vchannel returns ErrUnavailable instead of waiting:
+// this call runs on the shared scheduler's polling path, which must not stall
+// behind a flush or GC holding the lock during remote I/O.
 func (m *Manager) CommitCompaction(ctx context.Context, collectionID int64, vchannel string, c Compaction) (*pkindexpb.Manifest, error) {
-	return m.commit(ctx, collectionID, vchannel, nil, func(cur *pkindexpb.Manifest, _ int64) (*pkindexpb.Manifest, error) {
-		return applyCompaction(cur, c)
+	key := PointerKey(collectionID, vchannel)
+	if !m.locks.TryLock(key) {
+		return nil, errors.Mark(merr.WrapErrServiceUnavailableMsg("manifest %s is busy", key), pkindex.ErrUnavailable)
+	}
+	defer m.locks.Unlock(key)
+	return m.commitLocked(ctx, collectionID, vchannel, nil, func(cur *pkindexpb.Manifest, maxReclaimed int64) (*pkindexpb.Manifest, error) {
+		next, err := applyCompaction(cur, c)
+		if err != nil || next == nil {
+			return next, err
+		}
+		if err := checkReclaimedSSTs(vchannel, c.Outputs, maxReclaimed); err != nil {
+			return nil, err
+		}
+		return next, nil
 	})
 }
 
@@ -188,7 +211,7 @@ func (m *Manager) AdvanceMaxReclaimedSSTID(ctx context.Context, collectionID int
 	next := string(ptrBytes)
 	if err := m.meta.Save(ctx, map[string]string{key: next}, predicates.ValueEqual(key, pointer)); err != nil {
 		m.forget(key)
-		return markUnavailable(err, "advance reclaimed sst ID of manifest pointer %s to %d", key, id)
+		return pkindex.MarkRemote(err, "advance reclaimed sst ID of manifest pointer %s to %d", key, id)
 	}
 	m.mu.Lock()
 	if cur := m.manifests[key]; cur != nil {
@@ -232,7 +255,7 @@ func (m *Manager) LoadPointers(ctx context.Context, targets []Target) []PointerR
 		r := &results[i]
 		switch {
 		case err != nil:
-			r.Err = markUnavailable(err, "load manifest pointer %s", key)
+			r.Err = pkindex.MarkRemote(err, "load manifest pointer %s", key)
 		case found[i]:
 			r.Pointer, r.Err = decodePointer(key, values[i])
 		}
@@ -247,13 +270,22 @@ func (m *Manager) LoadPointers(ctx context.Context, targets []Target) []PointerR
 // one it loaded, or does not exist for the first version. The same write also
 // requires preds; it does not write their keys. apply also gets the reclaimed
 // SST ID of the loaded pointer, and the new pointer keeps that value.
+// When apply rejects the edit as stale, commit forgets the cached manifest,
+// so the next load reads the pointer and the body from the stores.
 func (m *Manager) commit(ctx context.Context, collectionID int64, vchannel string, preds []predicates.Predicate,
 	apply func(cur *pkindexpb.Manifest, maxReclaimed int64) (*pkindexpb.Manifest, error),
 ) (*pkindexpb.Manifest, error) {
 	key := PointerKey(collectionID, vchannel)
 	m.locks.Lock(key)
 	defer m.locks.Unlock(key)
+	return m.commitLocked(ctx, collectionID, vchannel, preds, apply)
+}
 
+// commitLocked requires the vchannel lock through cache, body and pointer updates.
+func (m *Manager) commitLocked(ctx context.Context, collectionID int64, vchannel string, preds []predicates.Predicate,
+	apply func(cur *pkindexpb.Manifest, maxReclaimed int64) (*pkindexpb.Manifest, error),
+) (*pkindexpb.Manifest, error) {
+	key := PointerKey(collectionID, vchannel)
 	cur, err := m.load(ctx, key)
 	if err != nil {
 		return nil, err
@@ -266,9 +298,18 @@ func (m *Manager) commit(ctx context.Context, collectionID int64, vchannel strin
 	}
 	next, err := apply(curManifest, maxReclaimed)
 	if err != nil {
+		if errors.Is(err, ErrStaleEdit) {
+			m.forget(key)
+		}
 		return nil, err
 	}
 	if next == nil {
+		// A previous pointer write may have succeeded but returned a timeout,
+		// skipping the observer. The retry must publish the recovered version
+		// to the Inspector too; repeated versions are deduplicated there.
+		if m.observer != nil && curManifest != nil {
+			m.observer.ManifestChanged(ctx, curManifest)
+		}
 		return curManifest, nil
 	}
 
@@ -278,7 +319,7 @@ func (m *Manager) commit(ctx context.Context, collectionID int64, vchannel strin
 		return nil, errors.Wrapf(err, "marshal manifest of %s", vchannel)
 	}
 	if err := m.store.Write(ctx, bodyKey, body); err != nil {
-		return nil, markUnavailable(err, "write manifest body %s", bodyKey)
+		return nil, pkindex.MarkRemote(err, "write manifest body %s", bodyKey)
 	}
 	ptrBytes, err := marshal.Marshal(&pkindexpb.ManifestPointer{Version: next.GetVersion(), BodyKey: bodyKey, MaxReclaimedSstId: maxReclaimed})
 	if err != nil {
@@ -294,10 +335,57 @@ func (m *Manager) commit(ctx context.Context, collectionID int64, vchannel strin
 		// The write may have taken effect. The next commit loads the stored
 		// pointer, and a retry of an applied edit returns its version.
 		m.forget(key)
-		return nil, markUnavailable(err, "write manifest pointer %s version %d", key, next.GetVersion())
+		return nil, pkindex.MarkRemote(err, "write manifest pointer %s version %d", key, next.GetVersion())
 	}
 	m.remember(key, &vchannelManifest{pb: next, pointer: ptr, maxReclaimed: maxReclaimed})
+	if m.observer != nil {
+		m.observer.ManifestChanged(ctx, next)
+	}
 	return next, nil
+}
+
+// Observer is told of every manifest the manager commits and, by the GC, of
+// every current manifest it reads. The manifest is shared; do not change it.
+//
+// The manager may call ManifestChanged while it holds the lock of that
+// vchannel. The observer must return quickly and must not call the Manager
+// from inside the callback: a call to Current, CommitFlush or CommitCompaction
+// for the same vchannel would deadlock.
+//
+// Calls can be concurrent. They can repeat for an unchanged manifest (the GC
+// reports every round). They can carry an older version than one already
+// reported (the GC reads the pointer outside the lock of the manager). The
+// observer must keep the highest version per vchannel and ignore older ones.
+type Observer interface {
+	ManifestChanged(ctx context.Context, m *pkindexpb.Manifest)
+}
+
+// SetObserver sets the observer of committed manifests. Call it before
+// anything commits.
+func (m *Manager) SetObserver(o Observer) { m.observer = o }
+
+// Current returns the current manifest of t, or nil when t has none. The
+// manifest is shared with the cache; the caller must not change it. An
+// observedVersion newer than the cached version forces a reload: otherwise
+// GC can keep reporting a new version while compaction plans on an old one
+// forever, with no write to invalidate it. Zero allows any cached version.
+// A busy vchannel returns ErrUnavailable so the serial inspector can move on.
+func (m *Manager) Current(ctx context.Context, t Target, observedVersion int64) (*pkindexpb.Manifest, error) {
+	key := PointerKey(t.CollectionID, t.VChannel)
+	if !m.locks.TryLock(key) {
+		return nil, errors.Mark(merr.WrapErrServiceUnavailableMsg("manifest %s is busy", key), pkindex.ErrUnavailable)
+	}
+	defer m.locks.Unlock(key)
+	m.mu.Lock()
+	if cur := m.manifests[key]; cur != nil && cur.pb.GetVersion() < observedVersion {
+		delete(m.manifests, key)
+	}
+	m.mu.Unlock()
+	cur, err := m.load(ctx, key)
+	if err != nil || cur == nil {
+		return nil, err
+	}
+	return cur.pb, nil
 }
 
 // load returns the cached manifest of the pointer key, or reads it from the
@@ -311,7 +399,7 @@ func (m *Manager) load(ctx context.Context, key string) (*vchannelManifest, erro
 	}
 	ptr, found, err := m.meta.Load(ctx, key)
 	if err != nil {
-		return nil, markUnavailable(err, "load manifest pointer %s", key)
+		return nil, pkindex.MarkRemote(err, "load manifest pointer %s", key)
 	}
 	if !found {
 		return nil, nil
@@ -322,7 +410,7 @@ func (m *Manager) load(ctx context.Context, key string) (*vchannelManifest, erro
 	}
 	body, err := m.store.Read(ctx, p.GetBodyKey())
 	if err != nil {
-		return nil, markUnavailable(err, "read manifest body %s", p.GetBodyKey())
+		return nil, pkindex.MarkRemote(err, "read manifest body %s", p.GetBodyKey())
 	}
 	var mf pkindexpb.Manifest
 	if err := proto.Unmarshal(body, &mf); err != nil {
@@ -350,31 +438,6 @@ func decodePointer(key, value string) (*pkindexpb.ManifestPointer, error) {
 	return &p, nil
 }
 
-// permanentStoreErrors are the remote store failures that a retry does not
-// fix: the configuration of the store is wrong, or the object is too large.
-// ErrIoFailed is not one of them, because it is also the code of an unknown
-// or transient failure.
-var permanentStoreErrors = []error{
-	merr.ErrIoPermissionDenied,
-	merr.ErrIoBucketNotFound,
-	merr.ErrIoInvalidCredentials,
-	merr.ErrIoEntityTooLarge,
-}
-
-// markUnavailable adds context to a failure of a remote store and marks it as
-// pkindex.ErrUnavailable. A permanent failure (see permanentStoreErrors) is not
-// marked and keeps its merr code. A mark that err already has, such as
-// pkindex.ErrCorrupted for a missing object, stays.
-func markUnavailable(err error, format string, args ...any) error {
-	err = errors.Wrapf(err, format, args...)
-	for _, target := range permanentStoreErrors {
-		if errors.Is(err, target) {
-			return err
-		}
-	}
-	return errors.Mark(err, pkindex.ErrUnavailable)
-}
-
 func (m *Manager) remember(key string, v *vchannelManifest) {
 	m.mu.Lock()
 	m.manifests[key] = v
@@ -387,10 +450,13 @@ func (m *Manager) forget(key string) {
 	m.mu.Unlock()
 }
 
-// Compaction is the edit that replaces a contiguous run of SSTs with merged SSTs.
+// Compaction is the edit that replaces a contiguous range of SSTs with the
+// merged SSTs of one new run. The inputs must not split a run, and the L0
+// tables must stay a prefix of the SST list (see ErrStaleEdit). The outputs
+// may be empty when all keys of the inputs are dropped.
 type Compaction struct {
 	Inputs  []int64
-	Outputs []*pkindexpb.SSTRef // newest first
+	Outputs []*pkindexpb.SSTRef // one run: ascending key order, all with the same run id
 }
 
 // applyFlush applies a flush to cur, which is nil when the vchannel has no
@@ -427,28 +493,31 @@ func applyFlush(cur *pkindexpb.Manifest, req *pkindexpb.CommitFlushRequest, sstB
 	if err := checkNewSSTs(base.GetVchannel(), idSet(base.GetSsts()), req.GetAddSsts()); err != nil {
 		return nil, err
 	}
-	for _, s := range req.GetAddSsts() {
-		if s.GetId() <= maxReclaimed {
-			return nil, errors.Wrapf(ErrSSTReclaimed, "vchannel %s: sst %d, reclaimed sst ID %d", base.GetVchannel(), s.GetId(), maxReclaimed)
-		}
+	if err := checkReclaimedSSTs(base.GetVchannel(), req.GetAddSsts(), maxReclaimed); err != nil {
+		return nil, err
 	}
 	next := nextVersion(base)
 	next.LastFlushTerm = req.GetPchannelTerm()
 	next.CheckpointTimeTick = req.GetCheckpointTimeTick()
-	next.Ssts = append(cloneSSTs(req.GetAddSsts()), next.GetSsts()...)
+	added := cloneSSTs(req.GetAddSsts())
+	for _, s := range added {
+		s.SortedRunId = 0 // a flush always creates L0 tables
+	}
+	next.Ssts = append(added, next.GetSsts()...)
 	return next, nil
 }
 
 // applyCompaction applies a compaction to cur. When the inputs are a non-empty
-// contiguous run of the SST list of cur, in the same order, it returns a new
-// version, in which the outputs replace the inputs at the position of
-// the inputs; the checkpoint and the last flush term do not change. When the inputs are
-// not empty, no input is in the SST list of cur and all outputs are in it, the
-// compaction is an applied retry and applyCompaction returns nil. It returns
-// ErrNoManifest when cur is nil, ErrStaleEdit in all other cases where
-// the inputs are not such a run, and ErrDuplicateSST when an output ID is
-// already in the SST list of cur or is listed twice in the outputs. It does
-// not change cur.
+// contiguous range of the SST list of cur, in the same order, and they do not
+// split a run, and the outputs are empty or one new run, and the L0 tables
+// stay a prefix of the list, it returns a new version, in which the outputs
+// replace the inputs at the position of the inputs; the checkpoint and the
+// last flush term do not change. When the inputs are not empty, no input is in
+// the SST list of cur and all outputs are in it, the compaction is an applied
+// retry and applyCompaction returns nil. It returns ErrNoManifest when cur is
+// nil, ErrStaleEdit in all other cases where the inputs or the outputs break
+// one of these rules, and ErrDuplicateSST when an output ID is already in the
+// SST list of cur or is listed twice in the outputs. It does not change cur.
 func applyCompaction(cur *pkindexpb.Manifest, c Compaction) (*pkindexpb.Manifest, error) {
 	if cur == nil {
 		return nil, ErrNoManifest
@@ -475,17 +544,27 @@ func applyCompaction(cur *pkindexpb.Manifest, c Compaction) (*pkindexpb.Manifest
 	if err := checkNewSSTs(cur.GetVchannel(), idSet(list), c.Outputs); err != nil {
 		return nil, err
 	}
+	if err := checkRunEdit(cur.GetVchannel(), list, start, len(c.Inputs), c.Outputs); err != nil {
+		return nil, err
+	}
 	next := nextVersion(cur)
 	merged := make([]*pkindexpb.SSTRef, 0, len(list)-len(c.Inputs)+len(c.Outputs))
 	merged = append(merged, next.GetSsts()[:start]...)
 	merged = append(merged, cloneSSTs(c.Outputs)...)
 	merged = append(merged, next.GetSsts()[start+len(c.Inputs):]...)
 	next.Ssts = merged
+	if err := checkL0Prefix(cur.GetVchannel(), merged); err != nil {
+		return nil, err
+	}
 	return next, nil
 }
 
 // isAppliedCompaction reports whether the inputs of c are not empty, no input is
 // in present, and all outputs of c are in present.
+// With no outputs (all tombstones dropped), missing inputs cannot distinguish
+// this task's committed removal from another concurrent or active/standby task
+// replacing the same inputs. Convergence relies on the Inspector reevaluating
+// the current manifest after the task ends.
 func isAppliedCompaction(present map[int64]struct{}, c Compaction) bool {
 	if len(c.Inputs) == 0 {
 		return false
@@ -540,4 +619,72 @@ func idSet(list []*pkindexpb.SSTRef) map[int64]struct{} {
 		set[s.GetId()] = struct{}{}
 	}
 	return set
+}
+
+// checkRunEdit returns ErrStaleEdit when the inputs list[start:start+n] split
+// a run, or when the outputs do not form one new run: every output must carry
+// the same run id, which is not 0 and not in list, each output must have a min
+// key not above its max key, and the key ranges of the outputs must be in
+// ascending order without overlap. Empty outputs are valid (all keys of the
+// inputs are dropped): only the checks on the inputs apply.
+func checkRunEdit(vchannel string, list []*pkindexpb.SSTRef, start, n int, outputs []*pkindexpb.SSTRef) error {
+	stale := func(format string, args ...any) error {
+		return errors.Wrapf(ErrStaleEdit, "vchannel %s: "+format, append([]any{vchannel}, args...)...)
+	}
+	if first := list[start]; first.GetSortedRunId() != 0 && start > 0 && list[start-1].GetSortedRunId() == first.GetSortedRunId() {
+		return stale("input %d splits run %d", first.GetId(), first.GetSortedRunId())
+	}
+	end := start + n
+	if last := list[end-1]; last.GetSortedRunId() != 0 && end < len(list) && list[end].GetSortedRunId() == last.GetSortedRunId() {
+		return stale("input %d splits run %d", last.GetId(), last.GetSortedRunId())
+	}
+	if len(outputs) == 0 {
+		return nil
+	}
+	sortedRunID := outputs[0].GetSortedRunId()
+	if sortedRunID == 0 {
+		return stale("outputs have no run id")
+	}
+	for _, s := range list {
+		if s.GetSortedRunId() == sortedRunID {
+			return stale("run %d is already in the manifest", sortedRunID)
+		}
+	}
+	for i, o := range outputs {
+		if o.GetSortedRunId() != sortedRunID {
+			return stale("output %d has run %d, the first output has run %d", o.GetId(), o.GetSortedRunId(), sortedRunID)
+		}
+		if bytes.Compare(o.GetMinKey(), o.GetMaxKey()) > 0 {
+			return stale("output %d has min key above its max key", o.GetId())
+		}
+		if i > 0 && bytes.Compare(o.GetMinKey(), outputs[i-1].GetMaxKey()) <= 0 {
+			return stale("outputs %d and %d overlap or are out of order", outputs[i-1].GetId(), o.GetId())
+		}
+	}
+	return nil
+}
+
+// checkL0Prefix returns ErrStaleEdit when an L0 table (run id 0) follows a
+// run table in list: the L0 tables must be a prefix of the list.
+func checkL0Prefix(vchannel string, list []*pkindexpb.SSTRef) error {
+	seenRun := false
+	for _, s := range list {
+		if s.GetSortedRunId() != 0 {
+			seenRun = true
+		} else if seenRun {
+			return errors.Wrapf(ErrStaleEdit, "vchannel %s: L0 table %d is behind a run", vchannel, s.GetId())
+		}
+	}
+	return nil
+}
+
+// checkReclaimedSSTs rejects new references to objects that GC may have deleted.
+// Applied retries bypass this check because they add no reference.
+func checkReclaimedSSTs(vchannel string, tables []*pkindexpb.SSTRef, maxReclaimed int64) error {
+	for _, table := range tables {
+		if table.GetId() <= maxReclaimed {
+			return errors.Wrapf(ErrSSTReclaimed, "vchannel %s: sst %d, reclaimed sst ID %d", vchannel, table.GetId(), maxReclaimed)
+		}
+	}
+	return nil
 }

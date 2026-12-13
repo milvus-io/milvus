@@ -707,9 +707,8 @@ class SegmentExpr : public Expr {
         return feature_recorder_;
     }
 
-    // The TTL filter the compiler adds on its own and the namespace
-    // predicate the plan parser merges in (MergeExprWithNamespace) are not
-    // user filters, so an expression on either field records nothing.
+    // The TTL filter the compiler adds on its own is not a user filter, so an
+    // expression on that field records nothing.
     void
     SetFeatureRecorder(FeatureRecorder* recorder,
                        const Schema& schema) override {
@@ -718,11 +717,8 @@ class SegmentExpr : public Expr {
             return;
         }
         auto ttl_field = schema.get_ttl_field_id();
-        auto namespace_field = schema.get_namespace_field_id();
         const bool internal =
-            (ttl_field.has_value() && ttl_field.value() == field_id_) ||
-            (namespace_field.has_value() &&
-             namespace_field.value() == field_id_);
+            ttl_field.has_value() && ttl_field.value() == field_id_;
         feature_recorder_ = internal ? nullptr : recorder;
     }
 

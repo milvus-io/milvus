@@ -36,7 +36,7 @@ func (impl *timeTickAppendInterceptor) appendAlterWAL(ctx context.Context, msg m
 		})
 		yield(msg.IntoImmutableMessage(boundary.LastConfirmedMessageID()), false)
 	}, msg.TimeTick(), nil)
-	immutable, err := impl.appendMsg(ctx, msg, appendOp)
+	_, immutable, err := impl.appendMsg(ctx, msg, appendOp)
 	if err != nil {
 		boundary.Ack(ack.OptError(err))
 		return nil, err

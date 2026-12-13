@@ -853,15 +853,14 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 	}
 
 	resultSegment := &datapb.CompactionSegment{
-		SegmentID:           newSegmentID,
-		NumOfRows:           writtenRows,
-		InsertLogs:          sortedInsertLogs,
-		Channel:             segment.GetInsertChannel(),
-		StorageVersion:      segment.GetStorageVersion(),
-		Manifest:            manifestPath,
-		ExpirQuantiles:      expirQuantiles,
-		IsSorted:            segment.GetIsSorted(),
-		IsSortedByNamespace: segment.GetIsSortedByNamespace(),
+		SegmentID:      newSegmentID,
+		NumOfRows:      writtenRows,
+		InsertLogs:     sortedInsertLogs,
+		Channel:        segment.GetInsertChannel(),
+		StorageVersion: segment.GetStorageVersion(),
+		Manifest:       manifestPath,
+		ExpirQuantiles: expirQuantiles,
+		IsSorted:       segment.GetIsSorted(),
 		// Stats: insert aggregates from the freshly emitted insert logs,
 		// stats footprint from the writer's tracked counter. V3 writers
 		// leave statsLog/bm25StatsLogs nil because stats live in the

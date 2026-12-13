@@ -30,5 +30,4 @@ func NewCoordBroker(mixc types.MixCoordClient, serverID int64) Broker {
 // DataCoord is the interface wraps `DataCoord` grpc call
 type DataCoord interface {
 	SaveBinlogPaths(ctx context.Context, req *datapb.SaveBinlogPathsRequest) error
-	DropVirtualChannel(ctx context.Context, req *datapb.DropVirtualChannelRequest) (*datapb.DropVirtualChannelResponse, error)
 }

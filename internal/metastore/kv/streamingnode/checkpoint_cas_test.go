@@ -28,9 +28,11 @@ import (
 
 	"github.com/milvus-io/milvus/internal/kv/mocks"
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -189,4 +191,33 @@ func TestRecoveryWriterLostReplyAndInFlightTakeover(t *testing.T) {
 	cp, err := next.GetConsumeCheckpoint(ctx, "p1")
 	require.NoError(t, err)
 	require.Nil(t, cp)
+}
+
+func TestQueryViewPublicationFencedDuringHandoff(t *testing.T) {
+	ctx := t.Context()
+	old := newTestEtcdCatalog(t, t.Name()).(*catalog)
+	topology := &streamingpb.WALReplicaTopology{Pchannel: "p1", WriterTerm: 1, Revision: 1}
+	require.NoError(t, streamingcoord.NewReplicaTopologyCatalog(old.metaKV).Save(ctx, nil, topology))
+	view := &viewpb.QueryViewOfShard{Meta: &viewpb.QueryViewMeta{State: viewpb.QueryViewState_QueryViewStateUp, CollectionId: 1, Vchannel: "p1_1v0", Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{}}}}
+	require.Error(t, old.CommitReplicaQueryView(ctx, &streamingpb.WALReplicaTopology{Pchannel: "\xff"}, view))
+	require.NoError(t, old.CommitReplicaQueryView(ctx, topology, view))
+	next := proto.CloneOf(topology)
+	next.WriterTerm++
+	next.Revision++
+	require.ErrorIs(t, old.CommitReplicaQueryView(ctx, next, view), metastore.ErrRecoveryWriterFenced)
+	require.NoError(t, streamingcoord.NewReplicaTopologyCatalog(old.metaKV).Save(ctx, topology, next))
+	// Membership may change before the new writer claims the term.
+	require.True(t, errors.Is(old.CommitReplicaQueryView(ctx, topology, view), predicates.ErrNotMet))
+	successor := claimWriter(t, old, "p1", 2).(*catalog)
+	require.NoError(t, successor.CommitReplicaQueryView(ctx, next, view))
+	view.Meta.State = viewpb.QueryViewState_QueryViewStateDown
+	require.ErrorIs(t, old.SaveQueryViews(ctx, "p1", []*viewpb.QueryViewOfShard{view}), metastore.ErrRecoveryWriterFenced)
+	require.ErrorIs(t, old.CommitReplicaQueryView(ctx, topology, view), metastore.ErrRecoveryWriterFenced)
+	stored, err := successor.ListQueryViews(ctx, "p1")
+	require.NoError(t, err)
+	require.Len(t, stored, 1)
+	require.NoError(t, successor.CommitReplicaQueryView(ctx, next, view))
+	stored, err = successor.ListQueryViews(ctx, "p1")
+	require.NoError(t, err)
+	require.Empty(t, stored)
 }

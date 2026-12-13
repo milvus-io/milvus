@@ -241,9 +241,7 @@ func (m *shardManagerImpl) AssignSegments(requests []*AssignSegmentRequest) ([]*
 		if pm == nil {
 			return nil, ErrPartitionNotFound
 		}
-		if info := m.collections[req.CollectionID]; info != nil {
-			req.RuntimeFlushSize = info.RuntimeFlushSize(req.ModifiedMetrics)
-		}
+		req.RuntimeFlushSize = req.ModifiedMetrics.BinarySize
 		segment, err := pm.prepareAssignment(req)
 		if errors.Is(err, ErrWaitForNewSegment) {
 			// Start every missing partition's allocation in this admission round.

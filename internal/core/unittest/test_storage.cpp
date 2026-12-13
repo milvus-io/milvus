@@ -16,6 +16,7 @@
 #include <arrow/util/thread_pool.h>
 #include <boost/filesystem/path.hpp>
 #include <gtest/gtest.h>
+#include <parquet/arrow/reader.h>
 #include <algorithm>
 #include <atomic>
 #include <barrier>
@@ -47,7 +48,7 @@
 #include "storage/Util.h"
 #include "segcore/SegmentGrowingImpl.h"
 #include "segcore/Utils.h"
-#include "segcore/segment_c.h"
+#include "test_utils/ManifestTestUtil.h"
 #include "segcore/packed_writer_c.h"
 #include "storage/ChunkManager.h"
 #include "storage/FileManager.h"
@@ -186,11 +187,94 @@ TEST_F(StorageTest, ReadMediumTypeRejectsForeignMagicNumber) {
         make_reader(milvus::storage::MAGIC_NUM)));
 }
 
-TEST_F(StorageTest, TextFieldDataFromManifestResolvesLobRefs) {
-#ifndef BUILD_VORTEX_BRIDGE
-    GTEST_SKIP() << "Vortex support is not enabled";
-#endif
+// Inspect the persisted schema as well as decoded values: self-consistent
+// test batches must not hide a layout that differs from the Loon schema.
+TEST_F(StorageTest, StorageV3WriterPreservesNullableVectorAndTextLayout) {
+    const auto test_dir =
+        "/tmp/storage_v3_schema_" +
+        std::to_string(
+            std::chrono::system_clock::now().time_since_epoch().count());
+    auto cleanup =
+        folly::makeGuard([&]() { std::filesystem::remove_all(test_dir); });
+    auto schema = std::make_shared<Schema>();
+    auto pk_id = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk_id);
+    auto vector_id = schema->AddDebugField(
+        "vector", DataType::VECTOR_FLOAT, 2, knowhere::metric::L2, true);
+    auto text_id = schema->AddDebugField("text", DataType::TEXT, true);
+    auto loon_schema = schema->ConvertToLoonArrowSchema();
+    const std::vector<float> vector = {1.0f, 2.0f};
+    arrow::Int64Builder pk_builder;
+    arrow::BinaryBuilder vector_builder;
+    arrow::StringBuilder text_builder;
+    ASSERT_TRUE(pk_builder.AppendValues({10, 11}).ok());
+    ASSERT_TRUE(vector_builder
+                    .Append(reinterpret_cast<const uint8_t*>(vector.data()),
+                            vector.size() * sizeof(float))
+                    .ok());
+    ASSERT_TRUE(vector_builder.AppendNull().ok());
+    ASSERT_TRUE(text_builder.Append("inline text").ok());
+    ASSERT_TRUE(text_builder.AppendNull().ok());
+    auto batch = arrow::RecordBatch::Make(loon_schema,
+                                          2,
+                                          {pk_builder.Finish().ValueOrDie(),
+                                           vector_builder.Finish().ValueOrDie(),
+                                           text_builder.Finish().ValueOrDie()});
+    // A manually assembled schema can have the right binary type while
+    // losing the nullable vector's dimension metadata. Reject that input.
+    auto incomplete_fields = loon_schema->fields();
+    auto vector_index =
+        loon_schema->GetFieldIndex(std::to_string(vector_id.get()));
+    incomplete_fields[vector_index] =
+        incomplete_fields[vector_index]->WithMetadata(nullptr);
+    auto incomplete_batch = arrow::RecordBatch::Make(
+        arrow::schema(incomplete_fields), batch->num_rows(), batch->columns());
+    EXPECT_THROW(milvus::test::WriteRecordBatchesToV3(
+                     schema, test_dir + "/incomplete", {incomplete_batch}),
+                 milvus::SegcoreError);
+    const auto segment_path = test_dir + "/partition/segment";
+    const auto version = milvus::test::WriteRecordBatchesToV3(
+        schema, segment_path, {batch->Slice(0, 1), batch->Slice(1, 1)});
+    const auto manifest_json =
+        nlohmann::json({{"base_path", segment_path}, {"ver", version}}).dump();
+    auto properties = LoonFFIPropertiesSingleton::GetInstance().GetProperties();
+    auto manifest = GetLoonManifest(manifest_json, properties);
+    ASSERT_EQ(manifest->columnGroups().size(), 1);
+    const auto& files = manifest->columnGroups().front()->files;
+    ASSERT_EQ(files.size(), 1);
+    auto file = GetDefaultArrowFileSystem()->OpenInputFile(files.front().path);
+    ASSERT_TRUE(file.ok()) << file.status().ToString();
+    std::unique_ptr<parquet::arrow::FileReader> reader;
+    auto status = parquet::arrow::OpenFile(
+        file.ValueOrDie(), arrow::default_memory_pool(), &reader);
+    ASSERT_TRUE(status.ok()) << status.ToString();
+    std::shared_ptr<arrow::Table> table;
+    ASSERT_TRUE(reader->ReadTable(&table).ok());
+    const auto vector_name = std::to_string(vector_id.get());
+    auto vector_field = table->schema()->GetFieldByName(vector_name);
+    ASSERT_NE(vector_field, nullptr);
+    EXPECT_EQ(vector_field->type()->id(), arrow::Type::BINARY);
+    EXPECT_TRUE(
+        table->GetColumnByName(vector_name)
+            ->Equals(arrow::ChunkedArray(batch->GetColumnByName(vector_name))));
+    EXPECT_EQ(table->schema()
+                  ->GetFieldByName(std::to_string(text_id.get()))
+                  ->type()
+                  ->id(),
+              arrow::Type::BINARY);
+    auto text_meta = gen_field_meta(
+        1, 2, 3, text_id.get(), DataType::TEXT, DataType::NONE, true);
+    auto texts =
+        GetTextFieldDatasFromManifest(manifest_json, properties, text_meta);
+    ASSERT_EQ(texts.size(), 1);
+    ASSERT_EQ(texts.front()->get_num_rows(), 2);
+    ASSERT_TRUE(texts.front()->is_valid(0));
+    EXPECT_FALSE(texts.front()->is_valid(1));
+    EXPECT_EQ(*static_cast<const std::string*>(texts.front()->RawValue(0)),
+              "inline text");
+}
 
+TEST_F(StorageTest, TextFieldDataFromManifestResolvesLobRefs) {
     std::string test_dir =
         "/tmp/text_manifest_reader_" +
         std::to_string(
@@ -207,12 +291,7 @@ TEST_F(StorageTest, TextFieldDataFromManifestResolvesLobRefs) {
     auto text_fid = schema->AddDebugField("text", DataType::TEXT, true);
     schema->set_primary_field_id(pk_fid);
 
-    auto segment = CreateGrowingSegment(schema, empty_index_meta);
-    ASSERT_NE(segment, nullptr);
-
     constexpr int N = 3;
-    std::vector<int64_t> row_ids = {0, 1, 2};
-    std::vector<Timestamp> timestamps = {10, 11, 12};
     std::vector<int64_t> pks = {100, 101, 102};
     std::vector<std::string> texts = {
         "inline text for text match",
@@ -220,47 +299,33 @@ TEST_F(StorageTest, TextFieldDataFromManifestResolvesLobRefs) {
         std::string(70 * 1024, 'x') + " searchable-tail-token"};
     bool text_valid[N] = {true, false, true};
 
-    auto insert_data = std::make_shared<InsertRecordProto>();
-    insert_data->set_num_rows(N);
-    insert_data->mutable_fields_data()->AddAllocated(
-        CreateDataArrayFrom(pks.data(), nullptr, N, (*schema)[pk_fid])
-            .release());
-    insert_data->mutable_fields_data()->AddAllocated(
-        CreateDataArrayFrom(texts.data(), text_valid, N, (*schema)[text_fid])
-            .release());
-
-    segment->PreInsert(N);
-    segment->Insert(0, N, row_ids.data(), timestamps.data(), insert_data);
-
-    CFlushConfig config{};
-    std::string segment_path =
+    arrow::Int64Builder pk_builder;
+    arrow::StringBuilder text_builder;
+    ASSERT_TRUE(pk_builder.AppendValues(pks).ok());
+    for (int i = 0; i < N; ++i) {
+        ASSERT_TRUE((text_valid[i] ? text_builder.Append(texts[i])
+                                   : text_builder.AppendNull())
+                        .ok());
+    }
+    auto batch = arrow::RecordBatch::Make(
+        schema->ConvertToLoonArrowSchema(),
+        N,
+        {pk_builder.Finish().ValueOrDie(), text_builder.Finish().ValueOrDie()});
+    const std::string segment_path =
         test_dir + "/collection/partition/segment_text_lob";
-    std::string text_lob_path = test_dir + "/collection/partition/lobs/" +
-                                std::to_string(text_fid.get());
-    int64_t text_field_ids[] = {text_fid.get()};
-    const char* text_lob_paths[] = {text_lob_path.c_str()};
-    config.segment_path = segment_path.c_str();
-    config.read_version = -1;
-    config.retry_limit = 3;
-    config.text_field_ids = text_field_ids;
-    config.text_lob_paths = text_lob_paths;
-    config.num_text_columns = 1;
-
-    CFlushResult result{};
-    auto status =
-        FlushGrowingSegmentData(segment.get(), 0, N, &config, &result);
-
-    ASSERT_EQ(status.error_code, Success) << status.error_msg;
-    ASSERT_EQ(result.num_rows, N);
+    auto version =
+        milvus::test::WriteRecordBatchesToV3(schema, segment_path, {batch});
+    const auto manifest_json =
+        nlohmann::json({{"base_path", segment_path}, {"ver", version}}).dump();
 
     auto properties = LoonFFIPropertiesSingleton::GetInstance().GetProperties();
     ASSERT_NE(properties, nullptr);
+    auto manifest = GetLoonManifest(manifest_json, properties);
+    const auto lob_files = manifest->getLobFilesForField(text_fid.get());
+    ASSERT_EQ(lob_files.size(), 1);
+    EXPECT_EQ(lob_files.front().valid_rows, 1);
     auto field_meta = gen_field_meta(
         1, 2, 3, text_fid.get(), DataType::TEXT, DataType::NONE, true);
-    std::string manifest_json =
-        "{\"base_path\":\"" + segment_path +
-        "\",\"ver\":" + std::to_string(result.committed_version) + "}";
-
     auto raw_datas = GetFieldDatasFromManifest(manifest_json,
                                                properties,
                                                field_meta,
@@ -334,7 +399,6 @@ TEST_F(StorageTest, TextFieldDataFromManifestResolvesLobRefs) {
         },
         std::runtime_error);
 
-    FreeFlushResult(&result);
     cleanup();
 }
 
@@ -411,275 +475,6 @@ TEST_F(StorageTest, RecordBatchSizeHandlesArrowViewTypes) {
         << "view-typed batch must not be charged its row count";
 }
 
-// A growing segment born while a function output field was absent from the
-// schema (add/drop-function churn) never materializes that column —
-// Reopen/FillAbsentFields skip function outputs by design. Flushing with a
-// newer schema that carries the field must skip the column instead of
-// hitting the insert_record assert (issue #51117).
-TEST_F(StorageTest, FlushGrowingSegmentSkipsNonMaterializedFunctionOutput) {
-    std::string test_dir =
-        "/tmp/flush_skip_fn_output_" +
-        std::to_string(
-            std::chrono::system_clock::now().time_since_epoch().count());
-    std::filesystem::create_directories(test_dir);
-    auto cleanup = [&]() {
-        if (std::filesystem::exists(test_dir)) {
-            std::filesystem::remove_all(test_dir);
-        }
-    };
-
-    milvus::proto::schema::CollectionSchema schema_proto;
-    schema_proto.set_name("flush_skip_fn_output");
-    // Real flush schemas always carry the RowID/Timestamp system fields;
-    // the flush validates the Timestamp column was exported.
-    auto* row_id_field = schema_proto.add_fields();
-    row_id_field->set_fieldid(0);
-    row_id_field->set_name("RowID");
-    row_id_field->set_data_type(milvus::proto::schema::DataType::Int64);
-    auto* ts_field = schema_proto.add_fields();
-    ts_field->set_fieldid(1);
-    ts_field->set_name("Timestamp");
-    ts_field->set_data_type(milvus::proto::schema::DataType::Int64);
-    auto* pk_field = schema_proto.add_fields();
-    pk_field->set_fieldid(100);
-    pk_field->set_name("pk");
-    pk_field->set_data_type(milvus::proto::schema::DataType::Int64);
-    pk_field->set_is_primary_key(true);
-
-    auto segment_schema = Schema::ParseFrom(schema_proto);
-    auto segment = CreateGrowingSegment(segment_schema, empty_index_meta);
-    ASSERT_NE(segment, nullptr);
-
-    constexpr int N = 3;
-    std::vector<int64_t> row_ids = {0, 1, 2};
-    std::vector<Timestamp> timestamps = {10, 11, 12};
-    std::vector<int64_t> pks = {100, 101, 102};
-
-    auto insert_data = std::make_shared<InsertRecordProto>();
-    insert_data->set_num_rows(N);
-    insert_data->mutable_fields_data()->AddAllocated(
-        CreateDataArrayFrom(
-            pks.data(), nullptr, N, (*segment_schema)[FieldId(100)])
-            .release());
-
-    segment->PreInsert(N);
-    segment->Insert(0, N, row_ids.data(), timestamps.data(), insert_data);
-
-    // Flush schema carries a function output field the segment never
-    // materialized.
-    auto flush_proto = schema_proto;
-    auto* fn_output = flush_proto.add_fields();
-    fn_output->set_fieldid(101);
-    fn_output->set_name("fn_sparse");
-    fn_output->set_data_type(
-        milvus::proto::schema::DataType::SparseFloatVector);
-    fn_output->set_is_function_output(true);
-    std::string schema_blob = flush_proto.SerializeAsString();
-
-    CFlushConfig config{};
-    std::string segment_path = test_dir + "/collection/partition/segment_fn";
-    config.segment_path = segment_path.c_str();
-    config.read_version = -1;
-    config.retry_limit = 3;
-    config.schema_blob = schema_blob.data();
-    config.schema_length = static_cast<int64_t>(schema_blob.size());
-    // Column-group config still carrying the skipped function output: the
-    // accounting loop must tolerate its absence instead of failing the flush.
-    int64_t column_group_ids[] = {0};
-    int64_t column_group_field_ids[] = {0, 1, 100, 101};
-    size_t column_group_field_counts[] = {4};
-    config.column_group_ids = column_group_ids;
-    config.column_group_field_ids = column_group_field_ids;
-    config.column_group_field_counts = column_group_field_counts;
-    config.num_column_groups = 1;
-
-    CFlushResult result{};
-    auto status =
-        FlushGrowingSegmentData(segment.get(), 0, N, &config, &result);
-
-    ASSERT_EQ(status.error_code, Success) << status.error_msg;
-    ASSERT_EQ(result.num_rows, N);
-    ASSERT_EQ(result.num_column_groups, 1u);
-    for (size_t i = 0; i < result.num_field_stats; ++i) {
-        EXPECT_NE(result.field_ids[i], 101);
-    }
-    for (size_t i = 0; i < result.num_flushed_fields; ++i) {
-        EXPECT_NE(result.flushed_field_ids[i], 101);
-    }
-
-    FreeFlushResult(&result);
-    cleanup();
-}
-
-// A regular field carried by a staler flush schema but absent from the
-// segment's own schema was dropped before the segment was created: the
-// flush must skip it instead of erroring or asserting.
-TEST_F(StorageTest, FlushGrowingSegmentSkipsFieldAbsentFromSegmentSchema) {
-    std::string test_dir =
-        "/tmp/flush_skip_dropped_field_" +
-        std::to_string(
-            std::chrono::system_clock::now().time_since_epoch().count());
-    std::filesystem::create_directories(test_dir);
-    auto cleanup = [&]() {
-        if (std::filesystem::exists(test_dir)) {
-            std::filesystem::remove_all(test_dir);
-        }
-    };
-
-    milvus::proto::schema::CollectionSchema schema_proto;
-    schema_proto.set_name("flush_skip_dropped_field");
-    auto* row_id_field = schema_proto.add_fields();
-    row_id_field->set_fieldid(0);
-    row_id_field->set_name("RowID");
-    row_id_field->set_data_type(milvus::proto::schema::DataType::Int64);
-    auto* ts_field = schema_proto.add_fields();
-    ts_field->set_fieldid(1);
-    ts_field->set_name("Timestamp");
-    ts_field->set_data_type(milvus::proto::schema::DataType::Int64);
-    auto* pk_field = schema_proto.add_fields();
-    pk_field->set_fieldid(100);
-    pk_field->set_name("pk");
-    pk_field->set_data_type(milvus::proto::schema::DataType::Int64);
-    pk_field->set_is_primary_key(true);
-
-    auto segment_schema = Schema::ParseFrom(schema_proto);
-    auto segment = CreateGrowingSegment(segment_schema, empty_index_meta);
-    ASSERT_NE(segment, nullptr);
-
-    constexpr int N = 3;
-    std::vector<int64_t> row_ids = {0, 1, 2};
-    std::vector<Timestamp> timestamps = {10, 11, 12};
-    std::vector<int64_t> pks = {100, 101, 102};
-
-    auto insert_data = std::make_shared<InsertRecordProto>();
-    insert_data->set_num_rows(N);
-    insert_data->mutable_fields_data()->AddAllocated(
-        CreateDataArrayFrom(
-            pks.data(), nullptr, N, (*segment_schema)[FieldId(100)])
-            .release());
-
-    segment->PreInsert(N);
-    segment->Insert(0, N, row_ids.data(), timestamps.data(), insert_data);
-
-    // Staler flush schema still carries an ordinary field the segment's own
-    // schema never had (dropped before the segment was created).
-    auto flush_proto = schema_proto;
-    auto* extra = flush_proto.add_fields();
-    extra->set_fieldid(101);
-    extra->set_name("dropped_field");
-    extra->set_data_type(milvus::proto::schema::DataType::VarChar);
-    extra->set_nullable(true);
-    auto* param = extra->add_type_params();
-    param->set_key("max_length");
-    param->set_value("64");
-    std::string schema_blob = flush_proto.SerializeAsString();
-
-    CFlushConfig config{};
-    std::string segment_path = test_dir + "/collection/partition/segment_dp";
-    config.segment_path = segment_path.c_str();
-    config.read_version = -1;
-    config.retry_limit = 3;
-    config.schema_blob = schema_blob.data();
-    config.schema_length = static_cast<int64_t>(schema_blob.size());
-
-    CFlushResult result{};
-    auto status =
-        FlushGrowingSegmentData(segment.get(), 0, N, &config, &result);
-
-    ASSERT_EQ(status.error_code, Success) << status.error_msg;
-    ASSERT_EQ(result.num_rows, N);
-    for (size_t i = 0; i < result.num_flushed_fields; ++i) {
-        EXPECT_NE(result.flushed_field_ids[i], 101);
-    }
-
-    FreeFlushResult(&result);
-    cleanup();
-}
-
-// A function-output column the ctor allocated but no insert ever filled
-// (older-era replayed inserts omit it) is not materialized: the flush must
-// skip it instead of tripping the empty-chunk assert.
-TEST_F(StorageTest, FlushGrowingSegmentSkipsEmptyFunctionOutputColumn) {
-    std::string test_dir =
-        "/tmp/flush_skip_empty_fn_output_" +
-        std::to_string(
-            std::chrono::system_clock::now().time_since_epoch().count());
-    std::filesystem::create_directories(test_dir);
-    auto cleanup = [&]() {
-        if (std::filesystem::exists(test_dir)) {
-            std::filesystem::remove_all(test_dir);
-        }
-    };
-
-    milvus::proto::schema::CollectionSchema schema_proto;
-    schema_proto.set_name("flush_skip_empty_fn_output");
-    auto* row_id_field = schema_proto.add_fields();
-    row_id_field->set_fieldid(0);
-    row_id_field->set_name("RowID");
-    row_id_field->set_data_type(milvus::proto::schema::DataType::Int64);
-    auto* ts_field = schema_proto.add_fields();
-    ts_field->set_fieldid(1);
-    ts_field->set_name("Timestamp");
-    ts_field->set_data_type(milvus::proto::schema::DataType::Int64);
-    auto* pk_field = schema_proto.add_fields();
-    pk_field->set_fieldid(100);
-    pk_field->set_name("pk");
-    pk_field->set_data_type(milvus::proto::schema::DataType::Int64);
-    pk_field->set_is_primary_key(true);
-    // Function output present in the segment's own schema: the ctor
-    // allocates its column, but replayed inserts never fill it.
-    auto* fn_output = schema_proto.add_fields();
-    fn_output->set_fieldid(101);
-    fn_output->set_name("fn_sparse");
-    fn_output->set_data_type(
-        milvus::proto::schema::DataType::SparseFloatVector);
-    fn_output->set_is_function_output(true);
-
-    auto segment_schema = Schema::ParseFrom(schema_proto);
-    auto segment = CreateGrowingSegment(segment_schema, empty_index_meta);
-    ASSERT_NE(segment, nullptr);
-
-    constexpr int N = 3;
-    std::vector<int64_t> row_ids = {0, 1, 2};
-    std::vector<Timestamp> timestamps = {10, 11, 12};
-    std::vector<int64_t> pks = {100, 101, 102};
-
-    // Insert carries no data for the function output; the consume path
-    // exempts function outputs, leaving field 101 allocated but empty.
-    auto insert_data = std::make_shared<InsertRecordProto>();
-    insert_data->set_num_rows(N);
-    insert_data->mutable_fields_data()->AddAllocated(
-        CreateDataArrayFrom(
-            pks.data(), nullptr, N, (*segment_schema)[FieldId(100)])
-            .release());
-
-    segment->PreInsert(N);
-    segment->Insert(0, N, row_ids.data(), timestamps.data(), insert_data);
-
-    std::string schema_blob = schema_proto.SerializeAsString();
-
-    CFlushConfig config{};
-    std::string segment_path = test_dir + "/collection/partition/segment_ef";
-    config.segment_path = segment_path.c_str();
-    config.read_version = -1;
-    config.retry_limit = 3;
-    config.schema_blob = schema_blob.data();
-    config.schema_length = static_cast<int64_t>(schema_blob.size());
-
-    CFlushResult result{};
-    auto status =
-        FlushGrowingSegmentData(segment.get(), 0, N, &config, &result);
-
-    ASSERT_EQ(status.error_code, Success) << status.error_msg;
-    ASSERT_EQ(result.num_rows, N);
-    for (size_t i = 0; i < result.num_flushed_fields; ++i) {
-        EXPECT_NE(result.flushed_field_ids[i], 101);
-    }
-
-    FreeFlushResult(&result);
-    cleanup();
-}
-
 // A manifest column group whose only field was dropped from the segment
 // schema before recovery is a legal leftover of drop semantics: reloading
 // the growing segment must skip that group instead of failing the whole
@@ -721,52 +516,34 @@ TEST_F(StorageTest, LoadGrowingSegmentSkipsDroppedFieldColumnGroup) {
     extra_field->set_data_type(milvus::proto::schema::DataType::Int64);
 
     auto full_schema = Schema::ParseFrom(full_proto);
-    auto segment = CreateGrowingSegment(full_schema, empty_index_meta);
-    ASSERT_NE(segment, nullptr);
-
     constexpr int N = 3;
     std::vector<int64_t> row_ids = {0, 1, 2};
     std::vector<Timestamp> timestamps = {10, 11, 12};
     std::vector<int64_t> pks = {100, 101, 102};
     std::vector<int64_t> extras = {200, 201, 202};
 
-    auto insert_data = std::make_shared<InsertRecordProto>();
-    insert_data->set_num_rows(N);
-    insert_data->mutable_fields_data()->AddAllocated(
-        CreateDataArrayFrom(
-            pks.data(), nullptr, N, (*full_schema)[FieldId(100)])
-            .release());
-    insert_data->mutable_fields_data()->AddAllocated(
-        CreateDataArrayFrom(
-            extras.data(), nullptr, N, (*full_schema)[FieldId(101)])
-            .release());
-
-    segment->PreInsert(N);
-    segment->Insert(0, N, row_ids.data(), timestamps.data(), insert_data);
-
-    std::string schema_blob = full_proto.SerializeAsString();
-
-    CFlushConfig config{};
-    std::string segment_path = test_dir + "/collection/partition/segment_lg";
-    config.segment_path = segment_path.c_str();
-    config.read_version = -1;
-    config.retry_limit = 3;
-    config.schema_blob = schema_blob.data();
-    config.schema_length = static_cast<int64_t>(schema_blob.size());
-    // Force field 101 into its own column group so that dropping the field
-    // leaves a group with no live field.
-    config.schema_based_pattern = "0|1|100,101";
-
-    CFlushResult result{};
-    auto status =
-        FlushGrowingSegmentData(segment.get(), 0, N, &config, &result);
-
-    ASSERT_EQ(status.error_code, Success) << status.error_msg;
-    ASSERT_EQ(result.num_rows, N);
-    std::string manifest_json =
-        "{\"base_path\":\"" + segment_path +
-        "\",\"ver\":" + std::to_string(result.committed_version) + "}";
-    FreeFlushResult(&result);
+    arrow::Int64Builder row_builder, timestamp_builder, pk_builder,
+        extra_builder;
+    ASSERT_TRUE(row_builder.AppendValues(row_ids).ok());
+    for (auto timestamp : timestamps) {
+        ASSERT_TRUE(timestamp_builder.Append(timestamp).ok());
+    }
+    ASSERT_TRUE(pk_builder.AppendValues(pks).ok());
+    ASSERT_TRUE(extra_builder.AppendValues(extras).ok());
+    auto batch =
+        arrow::RecordBatch::Make(full_schema->ConvertToLoonArrowSchema(),
+                                 N,
+                                 {row_builder.Finish().ValueOrDie(),
+                                  timestamp_builder.Finish().ValueOrDie(),
+                                  pk_builder.Finish().ValueOrDie(),
+                                  extra_builder.Finish().ValueOrDie()});
+    const std::string segment_path =
+        test_dir + "/collection/partition/segment_lg";
+    // Keep the dropped field in its own column group to exercise load skipping.
+    auto version = milvus::test::WriteRecordBatchesToV3(
+        full_schema, segment_path, {batch}, "0|1|100,101");
+    const auto manifest_json =
+        nlohmann::json({{"base_path", segment_path}, {"ver", version}}).dump();
 
     // Guard against a vacuous pass: the split pattern must have produced a
     // column group holding field 101 exclusively, or the load below would

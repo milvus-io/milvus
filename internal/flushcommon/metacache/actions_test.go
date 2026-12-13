@@ -87,7 +87,7 @@ func (s *SegmentActionSuite) TestActions() {
 	s.Equal(numOfRows, info.NumOfRows())
 
 	info = &SegmentInfo{}
-	actions := SegmentActions(UpdateState(state), UpdateNumOfRows(numOfRows),
+	actions := MergeSegmentAction(UpdateState(state), UpdateNumOfRows(numOfRows),
 		UpdateBinlogs([]*datapb.FieldBinlog{
 			{
 				FieldID: 1,

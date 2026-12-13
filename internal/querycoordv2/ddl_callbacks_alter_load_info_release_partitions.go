@@ -81,7 +81,7 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForReleasePartitions(ctx co
 	} else {
 		// only some partitions are released, alter the load config.
 		alterLoadConfigReq := &job.AlterLoadConfigRequest{
-			Meta:           s.meta,
+			IDAllocator:    s.idAllocator,
 			CollectionInfo: coll,
 			Current:        s.getCurrentLoadConfig(ctx, req.GetCollectionID()),
 			Expected: job.ExpectedLoadConfig{

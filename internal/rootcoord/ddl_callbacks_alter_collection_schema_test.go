@@ -32,16 +32,15 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	imocks "github.com/milvus-io/milvus/internal/mocks"
-	"github.com/milvus-io/milvus/internal/mocks/distributed/mock_streaming"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_balancer"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/internal/tso"
 	mocktso "github.com/milvus-io/milvus/internal/tso/mocks"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	balancercache "github.com/milvus-io/milvus/internal/views/coord/balancer/cache"
 	"github.com/milvus-io/milvus/internal/views/coord/coordview"
 	qvresource "github.com/milvus-io/milvus/internal/views/coord/resource"
@@ -998,7 +997,6 @@ func TestDDLCallbacksAlterCollectionDropFieldWaitsForSchemaDropReady(t *testing.
 
 	barrierErr := errors.New("proxy version barrier")
 	b := mock_balancer.NewMockBalancer(t)
-	b.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
 	b.EXPECT().WaitUntilSchemaDropReady(mock.Anything).Return(barrierErr).Once()
 	b.EXPECT().Close().Return().Maybe()
 	balance.ResetBalancer()
@@ -1050,7 +1048,6 @@ func TestDDLCallbacksAlterCollectionSchemaAddSkipsSchemaDropReady(t *testing.T) 
 	assertSchemaVersion(t, ctx, core, dbName, collectionName, 1)
 
 	b := mock_balancer.NewMockBalancer(t)
-	b.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
 	b.EXPECT().Close().Return().Maybe()
 	balance.ResetBalancer()
 	balance.Register(b)
@@ -1897,10 +1894,7 @@ func TestPrepareBoundFieldIndex(t *testing.T) {
 }
 
 func TestApplyBoundFieldIndexesInline(t *testing.T) {
-	wal := mock_streaming.NewMockWALAccesser(t)
-	wal.EXPECT().ControlChannel().Return(funcutil.GetControlChannel("by-dev-rootcoord-dml_0")).Maybe()
-	streaming.SetWALForTest(wal)
-
+	defer mockey.Mock(cchannel.Get).Return("by-dev-rootcoord-dml_0_vcchan", nil).Build().UnPatch()
 	boundFieldIndex := &indexpb.FieldIndex{
 		IndexInfo: &indexpb.IndexInfo{
 			CollectionID: 1,
@@ -2543,7 +2537,7 @@ func TestAlterCollectionV2AckCallbackCascadesDroppedStructSubFieldIndex(t *testi
 	require.Equal(t, []int64{201}, droppedIndexIDs)
 }
 
-func TestDDLCallbacksOrdinaryExternalRejectsAddStructSubField(t *testing.T) {
+func TestDDLCallbacksOrdinaryExternalAddStructSubField(t *testing.T) {
 	core := initStreamingSystemAndCore(t)
 	ctx := context.Background()
 	dbName := "testDB" + funcutil.RandomString(10)
@@ -2551,7 +2545,7 @@ func TestDDLCallbacksOrdinaryExternalRejectsAddStructSubField(t *testing.T) {
 	status, err := core.CreateDatabase(ctx, &milvuspb.CreateDatabaseRequest{DbName: dbName})
 	require.NoError(t, merr.CheckRPCCall(status, err))
 	profileStruct := newRootAddStructFieldSchema("profile")
-	profileStruct.ExternalField = "profile"
+	profileStruct.ExternalField = "source"
 	schema := &schemapb.CollectionSchema{
 		Name:           name,
 		ExternalSource: "s3://bucket/data", ExternalSpec: `{"format":"parquet","extfs":{"anonymous":"true","region":"us-east-1","cloud_provider":"aws"}}`,
@@ -2566,14 +2560,19 @@ func TestDDLCallbacksOrdinaryExternalRejectsAddStructSubField(t *testing.T) {
 	require.NoError(t, merr.CheckRPCCall(status, err))
 	before, err := core.meta.GetCollectionByName(ctx, dbName, name, typeutil.MaxTimestamp, false)
 	require.NoError(t, err)
-	beforeSchema := before.ToCollectionSchemaPB()
+	beforeCount := len(before.StructArrayFields[0].Fields)
 	field := &schemapb.FieldSchema{
-		Name: "profile[new_scalar]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64,
+		ExternalField: "new_scalar", Name: "profile[new_scalar]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64,
 		ElementNullable: true, TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxCapacityKey, Value: "16"}},
 	}
 	response, err := core.AlterCollectionSchema(ctx, buildAlterSchemaAddFieldSchemaReq(dbName, name, field, false))
-	require.ErrorIs(t, merr.CheckRPCCall(response.GetAlterStatus(), err), merr.ErrParameterInvalid)
+	require.NoError(t, merr.CheckRPCCall(response.GetAlterStatus(), err))
 	after, err := core.meta.GetCollectionByName(ctx, dbName, name, typeutil.MaxTimestamp, false)
 	require.NoError(t, err)
-	require.True(t, proto.Equal(beforeSchema, after.ToCollectionSchemaPB()), "rejected child addition must not change collection metadata")
+	children := after.ToCollectionSchemaPB().GetStructArrayFields()[0].GetFields()
+	require.Len(t, children, beforeCount+1)
+	added := children[beforeCount]
+	require.Equal(t, "source[new_scalar]", added.GetExternalField())
+	require.Greater(t, added.GetFieldID(), children[beforeCount-1].GetFieldID())
+	require.True(t, schemautil.IsAddedStructSubField(added))
 }

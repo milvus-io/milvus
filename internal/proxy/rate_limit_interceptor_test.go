@@ -28,13 +28,13 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
-	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
-	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -45,6 +45,7 @@ import (
 )
 
 type limiterMock struct {
+	checkErr          error
 	limit             bool
 	rate              float64
 	quotaStates       []milvuspb.QuotaState
@@ -52,6 +53,9 @@ type limiterMock struct {
 }
 
 func (l *limiterMock) Check(dbID int64, collectionIDToPartIDs map[int64][]int64, rt internalpb.RateType, n int) error {
+	if l.checkErr != nil {
+		return l.checkErr
+	}
 	if l.rate == 0 {
 		return merr.ErrServiceQuotaExceeded
 	}
@@ -274,75 +278,6 @@ func TestRateLimitInterceptor(t *testing.T) {
 		assert.NoError(t, err)
 	})
 
-	t.Run("namespace partition mode request info", func(t *testing.T) {
-		namespace := "tenant_partition"
-		schema := &schemapb.CollectionSchema{
-			EnableNamespace: true,
-			Properties: []*commonpb.KeyValuePair{
-				{Key: common.NamespaceModeKey, Value: common.NamespaceModePartition},
-			},
-		}
-		mockCache := NewMockCache(t)
-		mockCache.EXPECT().GetDatabaseInfo(mock.Anything, mock.Anything).Return(&databaseInfo{
-			DBID:             100,
-			CreatedTimestamp: 1,
-		}, nil).Times(4)
-		mockCache.EXPECT().GetCollectionID(mock.Anything, mock.Anything, mock.Anything).Return(int64(1), nil).Times(4)
-		mockCache.EXPECT().GetCollectionSchema(mock.Anything, mock.Anything, mock.Anything).Return(mustNewSchemaInfo(schema), nil).Times(4)
-		mockCache.EXPECT().GetPartitionInfo(mock.Anything, mock.Anything, mock.Anything, namespace).Return(&partitionInfo{
-			Name:                namespace,
-			PartitionID:         20,
-			CreatedTimestamp:    10001,
-			CreatedUtcTimestamp: 10002,
-		}, nil).Times(4)
-		database, col2part, rt, _, err := GetRequestInfo(context.Background(), mockCache, &milvuspb.InsertRequest{
-			CollectionName: "foo",
-			DbName:         "db1",
-			Namespace:      &namespace,
-		})
-		assert.NoError(t, err)
-		assert.Equal(t, int64(100), database)
-		assert.Equal(t, internalpb.RateType_DMLInsert, rt)
-		assert.Equal(t, []int64{20}, col2part[1])
-
-		database, col2part, rt, _, err = GetRequestInfo(context.Background(), mockCache, &milvuspb.DeleteRequest{
-			CollectionName: "foo",
-			DbName:         "db1",
-			Namespace:      &namespace,
-		})
-		assert.NoError(t, err)
-		assert.Equal(t, int64(100), database)
-		assert.Equal(t, internalpb.RateType_DMLDelete, rt)
-		assert.Equal(t, []int64{20}, col2part[1])
-
-		database, col2part, rt, size, err := GetRequestInfo(context.Background(), mockCache, &milvuspb.SearchRequest{
-			CollectionName: "foo",
-			DbName:         "db1",
-			Nq:             5,
-			Namespace:      &namespace,
-		})
-		assert.NoError(t, err)
-		assert.Equal(t, int64(100), database)
-		assert.Equal(t, internalpb.RateType_DQLSearch, rt)
-		assert.Equal(t, 5, size)
-		assert.Equal(t, []int64{20}, col2part[1])
-
-		database, col2part, rt, size, err = GetRequestInfo(context.Background(), mockCache, &milvuspb.HybridSearchRequest{
-			CollectionName: "foo",
-			DbName:         "db1",
-			Namespace:      &namespace,
-			Requests: []*milvuspb.SearchRequest{
-				{Nq: 2},
-				{Nq: 3},
-			},
-		})
-		assert.NoError(t, err)
-		assert.Equal(t, int64(100), database)
-		assert.Equal(t, internalpb.RateType_DQLSearch, rt)
-		assert.Equal(t, 5, size)
-		assert.Equal(t, []int64{20}, col2part[1])
-	})
-
 	t.Run("test GetFailedResponse", func(t *testing.T) {
 		testGetFailedResponse := func(req interface{}, rt internalpb.RateType, err error, fullMethod string) {
 			rsp := GetFailedResponse(req, err)
@@ -492,6 +427,38 @@ func TestRateLimitInterceptor_RegexpPartitionQuota(t *testing.T) {
 	result, ok := response.(*milvuspb.SearchResults)
 	require.True(t, ok)
 	assert.ErrorIs(t, merr.Error(result.GetStatus()), merr.ErrServiceQuotaExceeded)
+}
+
+func TestExecuteDQLRateLimitInterceptorNormalizesLimiterErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want error
+	}{
+		{"invalid argument", status.Error(codes.InvalidArgument, "invalid quota request"), merr.ErrParameterInvalid},
+		{"deadline", status.Error(codes.DeadlineExceeded, "quota timed out"), context.DeadlineExceeded},
+		{"canceled", status.Error(codes.Canceled, "quota canceled"), context.Canceled},
+		{"milvus rate limit", merr.ErrServiceRateLimit, merr.ErrServiceRateLimit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			cache := NewMockCache(t)
+			cache.EXPECT().GetDatabaseInfo(ctx, "db1").Return(&databaseInfo{DBID: 100}, nil)
+			cache.EXPECT().GetCollectionID(ctx, "db1", "foo").Return(int64(10), nil)
+			interceptor := ExecuteDQLRateLimitInterceptor(func() Cache { return cache }, &limiterMock{checkErr: tc.err})
+			response, err := interceptor(ctx, &milvuspb.SearchRequest{
+				DbName: "db1", CollectionName: "foo", Nq: 1,
+			}, &grpc.UnaryServerInfo{}, func(context.Context, any) (any, error) {
+				t.Fatal("search must not run after a quota failure")
+				return nil, nil
+			})
+			require.NoError(t, err)
+			result, ok := response.(*milvuspb.SearchResults)
+			require.True(t, ok)
+			require.Equal(t, merr.Code(tc.want), result.GetStatus().GetCode())
+			require.Equal(t, merr.GetErrorType(tc.want) == merr.InputError, result.GetStatus().GetExtraInfo()[merr.InputErrorFlagKey] == "true")
+		})
+	}
 }
 
 func TestGetRequestInfo_ImportQuota(t *testing.T) {

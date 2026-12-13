@@ -58,18 +58,20 @@ enum class FeatureBit : uint32_t {
     SegmentPrune = 21,
 };
 
-// FeatureRecorder collects the FeatureBits one request used on one
-// QueryNode. It is owned by the plan node, created only when the plan asks
-// for it (PlanOption.collect_feature_bits), and shared by every segment the
-// plan runs on, possibly concurrently, hence the atomic. A feature already
-// recorded costs one relaxed load; the read-modify-write happens at most
-// once per bit per request.
+// A recorder collects execution features when PlanOption.collect_feature_bits
+// is enabled. A physical segment scan records its own features and merges them
+// into the plan recorder, which can be shared by concurrently running scans.
 class FeatureRecorder {
  public:
     void
     Mark(FeatureBit bit) noexcept {
         const uint64_t mask = uint64_t{1} << static_cast<uint32_t>(bit);
-        if ((bits_.load(std::memory_order_relaxed) & mask) == 0) {
+        Merge(mask);
+    }
+
+    void
+    Merge(uint64_t mask) noexcept {
+        if (mask && (bits_.load(std::memory_order_relaxed) & mask) != mask) {
             bits_.fetch_or(mask, std::memory_order_relaxed);
         }
     }

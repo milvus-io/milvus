@@ -137,7 +137,7 @@ func TestLegacySchemaMigrationRestartsAndWritesStorageV2Field121(t *testing.T) {
 		}},
 	}}
 	seek := &utility.WALCheckpoint{MessageID: rmq.NewRmqID(10), TimeTick: 100}
-	checkpointPatch := mockey.Mock((*recoveryStorageImpl).getLegacyVChannelCheckpoint).Return(seek, []int64{1}, nil).Build()
+	checkpointPatch := mockey.Mock((*recoveryStorageImpl).getLegacyChannelRecoveryInfo).Return(seek, []int64{1}, nil).Build()
 	defer checkpointPatch.UnPatch()
 	segmentPatch := mockey.Mock((*recoveryStorageImpl).getLegacySegmentInfo).Return(durable, nil).Build()
 	defer segmentPatch.UnPatch()
@@ -146,7 +146,7 @@ func TestLegacySchemaMigrationRestartsAndWritesStorageV2Field121(t *testing.T) {
 	catalogPatch := mockey.Mock((*legacyMigrationCatalog).SaveRecoverySnapshot).To(func(_ *legacyMigrationCatalog, _ context.Context, _ string, snapshot *metastore.WALRecoverySnapshot) error {
 		saves++
 		require.Contains(t, snapshot.SegmentAssignments, int64(1))
-		require.EqualValues(t, utility.RecoveryMagicRecoveryStorageV2, snapshot.ConsumeCheckpoint.GetRecoveryMagic())
+		require.EqualValues(t, utility.RecoveryMagicRecoveryStorageV2, snapshot.SegmentAssignments[1].GetRecoveryVersion())
 		var err error
 		encodedSegment, err = proto.Marshal(snapshot.SegmentAssignments[1])
 		return err

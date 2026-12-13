@@ -597,11 +597,20 @@ TEST(BitSlicedIndexArtifactTest, UnsupportedVersionIsRejected) {
 }
 
 TEST(BitSlicedIndexArtifactTest, OtherValueKindOrWidthIsRejected) {
-    for (const int bits : {8, 16, 64}) {
+    // A width no bit-sliced index has.
+    for (const int bits : {0, 24, 128}) {
         SCOPED_TRACE(bits);
         auto width = Capture(SampleRows());
         Meta(width, bsi_format::kValueBitsMeta) = bits;
         ExpectSegcoreError(ErrorCode::Unsupported,
+                           [&] { (void)LoadCaptured(width); });
+    }
+    // A width of another field type: the file does not belong to this field.
+    for (const int bits : {8, 16, 64}) {
+        SCOPED_TRACE(bits);
+        auto width = Capture(SampleRows());
+        Meta(width, bsi_format::kValueBitsMeta) = bits;
+        ExpectSegcoreError(ErrorCode::DataFormatBroken,
                            [&] { (void)LoadCaptured(width); });
     }
 

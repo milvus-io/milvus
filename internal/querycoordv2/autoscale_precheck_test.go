@@ -500,7 +500,7 @@ func newAutoscalePrecheckTestServer(t *testing.T, cluster session.Cluster) *Serv
 		Once()
 	store := metacache.NewMetaStore(nil)
 	store.PutCollection(newAutoscalePrecheckTestRequest().CollectionInfo)
-	metaManager := meta.NewMeta(nil, catalog, nodeManager, store)
+	metaManager := meta.NewMeta(catalog, nodeManager, store)
 	metaManager.HandleNodeUp(context.Background(), 1)
 	return &Server{
 		meta:    metaManager,
@@ -739,7 +739,7 @@ func TestCurrentQueryNodeResourceStatusByRGUsesActiveResourceGroupNodes(t *testi
 		SaveResourceGroup(mock.Anything, mock.Anything).
 		Return(nil).
 		Twice()
-	metaManager := meta.NewMeta(nil, catalog, nodeManager, metacache.NewMetaStore(nil))
+	metaManager := meta.NewMeta(catalog, nodeManager, metacache.NewMetaStore(nil))
 	metaManager.HandleNodeUp(context.Background(), 1)
 	metaManager.HandleNodeUp(context.Background(), 2)
 	nodeManager.Stopping(2)

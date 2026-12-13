@@ -90,7 +90,7 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForLoadPartitions(ctx conte
 		partitionIDsSet.Insert(partition)
 	}
 	alterLoadConfigReq := &job.AlterLoadConfigRequest{
-		Meta:           s.meta,
+		IDAllocator:    s.idAllocator,
 		CollectionInfo: coll,
 		Current:        currentLoadConfig,
 		Expected: job.ExpectedLoadConfig{

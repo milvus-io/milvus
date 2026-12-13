@@ -36,6 +36,11 @@ func (e *StreamingError) IsWrongStreamingNode() bool {
 		e.Code == streamingpb.StreamingCode_STREAMING_CODE_CHANNEL_NOT_EXIST // channel do not exist on streamingnode
 }
 
+// IsHandoffForced reports that the source completed the phase after cancellation.
+func IsHandoffForced(err error) bool {
+	return err != nil && AsStreamingError(err).Code == streamingpb.StreamingCode_STREAMING_CODE_HANDOFF_FORCED
+}
+
 // IsFenced returns true if the error is caused by fenced channel.
 func (e *StreamingError) IsFenced() bool {
 	return e.Code == streamingpb.StreamingCode_STREAMING_CODE_CHANNEL_FENCED

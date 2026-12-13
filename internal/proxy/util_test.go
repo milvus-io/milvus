@@ -35,7 +35,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/mocks"
-	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/proxy/privilege"
 	"github.com/milvus-io/milvus/internal/util/function/embedding"
 	"github.com/milvus-io/milvus/internal/util/function/validator"
@@ -122,74 +121,6 @@ func TestValidateResourceGroupName(t *testing.T) {
 	for _, name := range invalidNames {
 		assert.NotNil(t, ValidateResourceGroupName(name))
 	}
-}
-
-func TestNamespacePartitionRoutingHelpers(t *testing.T) {
-	namespace := "tenant_partition"
-	partitionModeSchema := &schemapb.CollectionSchema{
-		EnableNamespace: true,
-		Properties: []*commonpb.KeyValuePair{
-			{Key: common.NamespaceModeKey, Value: common.NamespaceModePartition},
-		},
-	}
-	partitionKeyModeSchema := &schemapb.CollectionSchema{
-		EnableNamespace: true,
-		Fields: []*schemapb.FieldSchema{
-			{FieldID: 101, Name: common.NamespaceFieldName, DataType: schemapb.DataType_VarChar, IsPartitionKey: true},
-		},
-	}
-
-	t.Run("single partition name", func(t *testing.T) {
-		partitionName, usedNamespacePartition, err := resolveNamespacePartitionName(partitionModeSchema, &namespace, "")
-		require.NoError(t, err)
-		assert.True(t, usedNamespacePartition)
-		assert.Equal(t, namespace, partitionName)
-
-		partitionName, usedNamespacePartition, err = resolveNamespacePartitionName(partitionModeSchema, &namespace, namespace)
-		require.NoError(t, err)
-		assert.True(t, usedNamespacePartition)
-		assert.Equal(t, namespace, partitionName)
-
-		_, _, err = resolveNamespacePartitionName(partitionModeSchema, &namespace, "other_partition")
-		require.ErrorIs(t, err, merr.ErrParameterInvalid)
-
-		emptyNamespace := ""
-		_, _, err = resolveNamespacePartitionName(partitionModeSchema, &emptyNamespace, "")
-		require.ErrorIs(t, err, merr.ErrParameterInvalid)
-	})
-
-	t.Run("partition name list", func(t *testing.T) {
-		partitionNames, usedNamespacePartition, err := resolveNamespacePartitionNames(partitionModeSchema, &namespace, nil)
-		require.NoError(t, err)
-		assert.True(t, usedNamespacePartition)
-		assert.Equal(t, []string{namespace}, partitionNames)
-
-		partitionNames, usedNamespacePartition, err = resolveNamespacePartitionNames(partitionModeSchema, &namespace, []string{namespace})
-		require.NoError(t, err)
-		assert.True(t, usedNamespacePartition)
-		assert.Equal(t, []string{namespace}, partitionNames)
-
-		_, _, err = resolveNamespacePartitionNames(partitionModeSchema, &namespace, []string{"other_partition"})
-		require.ErrorIs(t, err, merr.ErrParameterInvalid)
-
-		_, _, err = resolveNamespacePartitionNames(partitionModeSchema, &namespace, []string{namespace, "other_partition"})
-		require.ErrorIs(t, err, merr.ErrParameterInvalid)
-	})
-
-	t.Run("default mode keeps namespace as plan filter", func(t *testing.T) {
-		partitionName, usedNamespacePartition, err := resolveNamespacePartitionName(partitionKeyModeSchema, &namespace, "")
-		require.NoError(t, err)
-		assert.False(t, usedNamespacePartition)
-		assert.Empty(t, partitionName)
-
-		partitionNames, usedNamespacePartition, err := resolveNamespacePartitionNames(partitionKeyModeSchema, &namespace, nil)
-		require.NoError(t, err)
-		assert.False(t, usedNamespacePartition)
-		assert.Empty(t, partitionNames)
-
-		assert.Same(t, &namespace, dql.NamespaceForPlan(partitionKeyModeSchema, &namespace))
-		assert.Nil(t, dql.NamespaceForPlan(partitionModeSchema, &namespace))
-	})
 }
 
 func TestConvertHybridSearchToSearchCopiesNamespace(t *testing.T) {

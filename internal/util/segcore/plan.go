@@ -139,20 +139,17 @@ func NewSearchRequest(collection *CCollection, req *querypb.SearchRequest, place
 		return nil, merr.Wrap(err, "get fieldID from plan failed")
 	}
 
-	blobPtr := unsafe.Pointer(&placeholderGrp[0])
-	blobSize := C.int64_t(len(placeholderGrp))
-	var cPlaceholderGroup C.CPlaceholderGroup
-	status = C.ParsePlaceholderGroup(plan.cSearchPlan, blobPtr, blobSize, &cPlaceholderGroup)
-	if err := ConsumeCStatusIntoError(&status); err != nil {
+	group, err := plan.parsePlaceholderGroup(placeholderGrp)
+	if err != nil {
 		plan.delete()
-		return nil, merr.Wrap(err, "parser searchRequest failed")
+		return nil, err
 	}
 
 	cl := req.GetReq().GetConsistencyLevel()
 
 	return &SearchRequest{
 		plan:                  plan,
-		cPlaceholderGroup:     cPlaceholderGroup,
+		cPlaceholderGroup:     group,
 		msgID:                 req.GetReq().GetBase().GetMsgID(),
 		searchFieldID:         int64(fieldID),
 		mvccTimestamp:         req.GetReq().GetMvccTimestamp(),
@@ -162,6 +159,31 @@ func NewSearchRequest(collection *CCollection, req *querypb.SearchRequest, place
 		filterOnly:            req.GetFilterOnly(),
 		enableExprCache:       req.GetEnableExprCache(),
 	}, nil
+}
+
+func (plan *SearchPlan) parsePlaceholderGroup(blob []byte) (C.CPlaceholderGroup, error) {
+	var group C.CPlaceholderGroup
+	status := C.ParsePlaceholderGroup(plan.cSearchPlan, unsafe.Pointer(&blob[0]), C.int64_t(len(blob)), &group)
+	if err := ConsumeCStatusIntoError(&status); err != nil {
+		return nil, merr.Wrap(err, "parser searchRequest failed")
+	}
+	return group, nil
+}
+
+// WithPlaceholderGroup borrows the immutable plan and request metadata for
+// one scan. The callback may use the private placeholders until it returns.
+func (req *SearchRequest) WithPlaceholderGroup(blob []byte, visit func(*SearchRequest) error) error {
+	if len(blob) == 0 {
+		return merr.WrapErrParameterInvalidMsg("empty search vector placeholder")
+	}
+	group, err := req.plan.parsePlaceholderGroup(blob)
+	if err != nil {
+		return err
+	}
+	defer deletePlaceholderGroup(unsafe.Pointer(group))
+	scan := *req
+	scan.cPlaceholderGroup = group
+	return visit(&scan)
 }
 
 func (req *SearchRequest) GetNumOfQuery() int64 {

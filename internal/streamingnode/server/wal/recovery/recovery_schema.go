@@ -24,7 +24,7 @@ import (
 func (r *recoveryStorageImpl) alignCollectionSchema(ctx context.Context, vchannels map[string]*streamingpb.VChannelMeta) error {
 	collections := make(map[int64]*schemapb.CollectionSchema)
 	for name, meta := range vchannels {
-		if meta.GetState() != streamingpb.VChannelState_VCHANNEL_STATE_NORMAL {
+		if meta.GetRecoveryVersion() == streamingpb.RecoveryMagicRecoveryStorageV2 || meta.GetState() != streamingpb.VChannelState_VCHANNEL_STATE_NORMAL {
 			continue
 		}
 		id := meta.GetCollectionInfo().GetCollectionId()

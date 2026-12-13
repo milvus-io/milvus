@@ -6,12 +6,9 @@ edition = "2021"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [features]
-# analyzer-remote-tls links reqwest/rustls and tonic tls-ring for Lindera
-# HTTPS dictionary fetch and gRPC tokenizer https:// endpoints. Default ON
-# preserves current behavior. FIPS builds disable it so those stacks are
-# not present in the staticlib: cargo build --no-default-features
-# (see TANTIVY_ANALYZER_REMOTE_TLS in CMakeLists.txt).
 default = ["analyzer-remote-tls"]
+# FIPS builds disable default features and select local-only analyzers.
+analyzer-offline = []
 analyzer-remote-tls = [
     "dep:reqwest",
     "dep:md5",

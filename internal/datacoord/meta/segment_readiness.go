@@ -178,7 +178,7 @@ func (r *segmentReadiness) segmentIndexed(segment *SegmentInfo) bool {
 // MinSegmentNumRowsToEnableIndex threshold may serve queries without an index
 // (mirrors retrieveQuerySegments, handler.go).
 func (r *segmentReadiness) smallExempt(segment *SegmentInfo) bool {
-	return (segment.GetIsSorted() || segment.GetIsSortedByNamespace()) &&
+	return segment.GetIsSorted() &&
 		segment.GetNumOfRows() < r.minRowsToEnableIndex
 }
 
@@ -188,7 +188,7 @@ func (r *segmentReadiness) SortReady(segment *SegmentInfo) bool {
 	if !r.RequireSorted {
 		return true
 	}
-	return segment.GetIsSorted() || segment.GetIsSortedByNamespace()
+	return segment.GetIsSorted()
 }
 
 // statsReady checks produced artifacts independently of scheduling eligibility.

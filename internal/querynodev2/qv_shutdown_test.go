@@ -13,13 +13,14 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus/internal/querynodev2/pipeline"
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/util"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/internal/views/sqscheduler"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -28,7 +29,7 @@ import (
 )
 
 func TestQueryViewNodeStopWaitsForMigrationAndDrain(t *testing.T) {
-	for _, mode := range []string{"migrated", "timeout", "lookup_failure", "stalled_lookup", "no_peers", "legacy_cluster_stopping", "rocksmq"} {
+	for _, mode := range []string{"migrated", "timeout", "lookup_failure", "stalled_lookup", "no_peers", "rocksmq"} {
 		t.Run(mode, func(t *testing.T) {
 			mockey.PatchConvey("the node delegates lifecycle to Close and joins cleanup after cancellation", t, func() {
 				paramtable.Init()
@@ -40,7 +41,9 @@ func TestQueryViewNodeStopWaitsForMigrationAndDrain(t *testing.T) {
 				node := NewQueryNode(context.Background(), nil)
 				node.UpdateStateCode(commonpb.StateCode_Healthy)
 				node.session = &sessionutil.Session{}
-				node.SetQueryViewHandler(qnview.NewQNQueryViewHandler(nil))
+				scheduler := sqscheduler.NewSQScheduler(1, metrics.QueryNodeSQScheduler)
+				defer scheduler.Close()
+				node.SetQueryViewServices(qnview.NewQNQueryViewHandler(nil), scheduler)
 				mockey.Mock((*sessionutil.Session).GoingStop).Return(nil).Build()
 				mockey.Mock((*sessionutil.Session).Stop).Return().Build()
 				wal := message.WALNamePulsar
@@ -66,10 +69,6 @@ func TestQueryViewNodeStopWaitsForMigrationAndDrain(t *testing.T) {
 						return nil, 0, nil
 					}
 				}).Build()
-				if mode == "legacy_cluster_stopping" {
-					node.pipelineManager = pipeline.NewManager(nil, nil, nil)
-					mockey.Mock(mockey.GetMethod(node.pipelineManager, "Num")).Return(1).Build()
-				}
 				started, migrated, draining, finish := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
 				closeError := make(chan error, 1)
 				var calls atomic.Int32
@@ -90,7 +89,13 @@ func TestQueryViewNodeStopWaitsForMigrationAndDrain(t *testing.T) {
 					return nil
 				}).Build()
 				var nativeClosed atomic.Bool
-				mockey.Mock((*QueryNode).CloseSegcore).To(func(*QueryNode) { nativeClosed.Store(true) }).Build()
+				var closeScheduler func(*sqscheduler.SQScheduler)
+				var schedulerClosed atomic.Bool
+				mockey.Mock((*sqscheduler.SQScheduler).Close).Origin(&closeScheduler).To(func(s *sqscheduler.SQScheduler) {
+					closeScheduler(s)
+					schedulerClosed.Store(true)
+				}).Build()
+				mockey.Mock((*QueryNode).CloseSegcore).To(func(*QueryNode) { nativeClosed.Store(schedulerClosed.Load()) }).Build()
 				done := make(chan struct{})
 				go func() { _ = node.Stop(); close(done) }()
 				select {
@@ -114,10 +119,11 @@ func TestQueryViewNodeStopWaitsForMigrationAndDrain(t *testing.T) {
 					t.Fatal("cleanup was not joined")
 				}
 				require.False(t, nativeClosed.Load())
+				require.Equal(t, mode != "migrated", schedulerClosed.Load(), "forced drain must cancel scheduler work before waiting for View references")
 				switch mode {
 				case "migrated":
 					require.NoError(t, <-closeError)
-				case "rocksmq", "no_peers", "legacy_cluster_stopping":
+				case "rocksmq", "no_peers":
 					require.ErrorIs(t, <-closeError, context.Canceled)
 				default:
 					require.ErrorIs(t, <-closeError, context.DeadlineExceeded)
@@ -155,7 +161,9 @@ func (suite *QueryNodeSuite) TestStopCancelsLookupAfterMixedMigration() {
 			require.NoError(t, suite.params.Save(requestTimeout, "10000"))
 			defer suite.params.Reset(requestTimeout)
 			node := suite.node
-			node.SetQueryViewHandler(qnview.NewQNQueryViewHandler(nil))
+			scheduler := sqscheduler.NewSQScheduler(1, metrics.QueryNodeSQScheduler)
+			defer scheduler.Close()
+			node.SetQueryViewServices(qnview.NewQNQueryViewHandler(nil), scheduler)
 
 			mockey.PatchConvey("a blocked session read lasts only while migration is pending", t, func() {
 				lookup := make(chan context.Context, 1)
@@ -237,7 +245,9 @@ func (suite *QueryNodeSuite) TestStopDrainsReadyViewWithoutPeers() {
 		managerClosed := mockey.Mock((*qnview.SegmentResourceManager).Close).Return().Build()
 		nativeClosed := mockey.Mock((*QueryNode).CloseSegcore).Return().Build()
 		h := qnview.NewQNQueryViewHandler(&qnview.SegmentResourceManager{})
-		node.SetQueryViewHandler(h)
+		scheduler := sqscheduler.NewSQScheduler(1, metrics.QueryNodeSQScheduler)
+		defer scheduler.Close()
+		node.SetQueryViewServices(h, scheduler)
 		view := qviews.NewQueryViewAtQueryNode(&viewpb.QueryViewMeta{
 			ReplicaId:    1,
 			Vchannel:     "test-v0",

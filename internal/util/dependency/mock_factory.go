@@ -5,7 +5,6 @@ package dependency
 import (
 	context "context"
 
-	msgstream "github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
 	mock "github.com/stretchr/testify/mock"
 
 	paramtable "github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -56,64 +55,6 @@ func (_c *MockFactory_Init_Call) Return() *MockFactory_Init_Call {
 
 func (_c *MockFactory_Init_Call) RunAndReturn(run func(*paramtable.ComponentParam)) *MockFactory_Init_Call {
 	_c.Run(run)
-	return _c
-}
-
-// NewMsgStream provides a mock function with given fields: ctx
-func (_m *MockFactory) NewMsgStream(ctx context.Context) (msgstream.MsgStream, error) {
-	ret := _m.Called(ctx)
-
-	if len(ret) == 0 {
-		panic("no return value specified for NewMsgStream")
-	}
-
-	var r0 msgstream.MsgStream
-	var r1 error
-	if rf, ok := ret.Get(0).(func(context.Context) (msgstream.MsgStream, error)); ok {
-		return rf(ctx)
-	}
-	if rf, ok := ret.Get(0).(func(context.Context) msgstream.MsgStream); ok {
-		r0 = rf(ctx)
-	} else {
-		if ret.Get(0) != nil {
-			r0 = ret.Get(0).(msgstream.MsgStream)
-		}
-	}
-
-	if rf, ok := ret.Get(1).(func(context.Context) error); ok {
-		r1 = rf(ctx)
-	} else {
-		r1 = ret.Error(1)
-	}
-
-	return r0, r1
-}
-
-// MockFactory_NewMsgStream_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'NewMsgStream'
-type MockFactory_NewMsgStream_Call struct {
-	*mock.Call
-}
-
-// NewMsgStream is a helper method to define mock.On call
-//   - ctx context.Context
-func (_e *MockFactory_Expecter) NewMsgStream(ctx interface{}) *MockFactory_NewMsgStream_Call {
-	return &MockFactory_NewMsgStream_Call{Call: _e.mock.On("NewMsgStream", ctx)}
-}
-
-func (_c *MockFactory_NewMsgStream_Call) Run(run func(ctx context.Context)) *MockFactory_NewMsgStream_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context))
-	})
-	return _c
-}
-
-func (_c *MockFactory_NewMsgStream_Call) Return(_a0 msgstream.MsgStream, _a1 error) *MockFactory_NewMsgStream_Call {
-	_c.Call.Return(_a0, _a1)
-	return _c
-}
-
-func (_c *MockFactory_NewMsgStream_Call) RunAndReturn(run func(context.Context) (msgstream.MsgStream, error)) *MockFactory_NewMsgStream_Call {
-	_c.Call.Return(run)
 	return _c
 }
 
@@ -171,64 +112,6 @@ func (_c *MockFactory_NewPersistentStorageChunkManager_Call) Return(_a0 storage.
 }
 
 func (_c *MockFactory_NewPersistentStorageChunkManager_Call) RunAndReturn(run func(context.Context) (storage.ChunkManager, error)) *MockFactory_NewPersistentStorageChunkManager_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
-// NewTtMsgStream provides a mock function with given fields: ctx
-func (_m *MockFactory) NewTtMsgStream(ctx context.Context) (msgstream.MsgStream, error) {
-	ret := _m.Called(ctx)
-
-	if len(ret) == 0 {
-		panic("no return value specified for NewTtMsgStream")
-	}
-
-	var r0 msgstream.MsgStream
-	var r1 error
-	if rf, ok := ret.Get(0).(func(context.Context) (msgstream.MsgStream, error)); ok {
-		return rf(ctx)
-	}
-	if rf, ok := ret.Get(0).(func(context.Context) msgstream.MsgStream); ok {
-		r0 = rf(ctx)
-	} else {
-		if ret.Get(0) != nil {
-			r0 = ret.Get(0).(msgstream.MsgStream)
-		}
-	}
-
-	if rf, ok := ret.Get(1).(func(context.Context) error); ok {
-		r1 = rf(ctx)
-	} else {
-		r1 = ret.Error(1)
-	}
-
-	return r0, r1
-}
-
-// MockFactory_NewTtMsgStream_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'NewTtMsgStream'
-type MockFactory_NewTtMsgStream_Call struct {
-	*mock.Call
-}
-
-// NewTtMsgStream is a helper method to define mock.On call
-//   - ctx context.Context
-func (_e *MockFactory_Expecter) NewTtMsgStream(ctx interface{}) *MockFactory_NewTtMsgStream_Call {
-	return &MockFactory_NewTtMsgStream_Call{Call: _e.mock.On("NewTtMsgStream", ctx)}
-}
-
-func (_c *MockFactory_NewTtMsgStream_Call) Run(run func(ctx context.Context)) *MockFactory_NewTtMsgStream_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context))
-	})
-	return _c
-}
-
-func (_c *MockFactory_NewTtMsgStream_Call) Return(_a0 msgstream.MsgStream, _a1 error) *MockFactory_NewTtMsgStream_Call {
-	_c.Call.Return(_a0, _a1)
-	return _c
-}
-
-func (_c *MockFactory_NewTtMsgStream_Call) RunAndReturn(run func(context.Context) (msgstream.MsgStream, error)) *MockFactory_NewTtMsgStream_Call {
 	_c.Call.Return(run)
 	return _c
 }

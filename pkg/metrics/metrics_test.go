@@ -427,6 +427,48 @@ func TestCleanupProxyDBMetricsDropsEveryCollectionSeries(t *testing.T) {
 	CleanupProxyDBMetrics(nodeID, otherDB)
 }
 
+func TestProxyUsageMetrics(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	RegisterProxy(registry)
+	const node = "7"
+	const db = "metered_db"
+	const otherDB = "other_metered_db"
+
+	t.Cleanup(func() {
+		CleanupProxyDBMetrics(7, db)
+		CleanupProxyDBMetrics(7, otherDB)
+	})
+	ProxyReadUsageBytes.WithLabelValues(node, QueryLabel, db, "query").Add(80)
+	ProxyReadUsageBytes.WithLabelValues(node, QueryLabel, db, "return").Add(16)
+	ProxyWriteUsageBytes.WithLabelValues(node, InsertLabel, db).Add(32)
+	ProxyWriteUsageBytes.WithLabelValues(node, DeleteLabel, otherDB).Add(8)
+
+	const readMetric = "milvus_proxy_read_usage_bytes_total"
+	const writeMetric = "milvus_proxy_write_usage_bytes_total"
+	require.NoError(t, testutil.GatherAndCompare(registry, strings.NewReader(`
+# HELP milvus_proxy_read_usage_bytes_total Total queried or client-returned bytes for successful metered requests.
+# TYPE milvus_proxy_read_usage_bytes_total counter
+milvus_proxy_read_usage_bytes_total{db_name="metered_db",msg_type="query",node_id="7",read_type="query"} 80
+milvus_proxy_read_usage_bytes_total{db_name="metered_db",msg_type="query",node_id="7",read_type="return"} 16
+# HELP milvus_proxy_write_usage_bytes_total Total write bytes for successful metered mutations.
+# TYPE milvus_proxy_write_usage_bytes_total counter
+milvus_proxy_write_usage_bytes_total{db_name="metered_db",msg_type="insert",node_id="7"} 32
+milvus_proxy_write_usage_bytes_total{db_name="other_metered_db",msg_type="delete",node_id="7"} 8
+`), readMetric, writeMetric))
+
+	CleanupProxyCollectionMetrics(7, db, "coll")
+	count, err := testutil.GatherAndCount(registry, readMetric, writeMetric)
+	require.NoError(t, err)
+	require.Equal(t, 4, count)
+
+	CleanupProxyDBMetrics(7, db)
+	require.NoError(t, testutil.GatherAndCompare(registry, strings.NewReader(`
+# HELP milvus_proxy_write_usage_bytes_total Total write bytes for successful metered mutations.
+# TYPE milvus_proxy_write_usage_bytes_total counter
+milvus_proxy_write_usage_bytes_total{db_name="other_metered_db",msg_type="delete",node_id="7"} 8
+`), readMetric, writeMetric))
+}
+
 // TestCollectionScopedMetricsAreComplete parses the metric declarations and
 // fails when a collection labeled metric is not wired into the matching drop
 // cleanup, which is how these series leaked in the first place.
@@ -434,11 +476,9 @@ func TestCollectionScopedMetricsAreComplete(t *testing.T) {
 	t.Run("proxy", func(t *testing.T) {
 		assertCleanupCoversLabels(t, "proxy_metrics.go", "proxyCollectionScopedMetrics",
 			map[string]string{
-				// ProxyReportValue is db-scoped only (no collection_name label), so it
-				// cannot join proxyCollectionScopedMetrics(): CleanupProxyCollectionMetrics
-				// passes collection_name too and would then match nothing for it. It is
-				// cleaned separately in CleanupProxyDBMetrics.
-				"ProxyReportValue": "db-scoped only, cleaned in CleanupProxyDBMetrics",
+				"ProxyReportValue":     "cleaned in CleanupProxyDBMetrics",
+				"ProxyReadUsageBytes":  "cleaned in CleanupProxyDBMetrics",
+				"ProxyWriteUsageBytes": "cleaned in CleanupProxyDBMetrics",
 			},
 			"databaseLabelName", "collectionName")
 	})
@@ -616,4 +656,23 @@ func isMetricVecConstructor(expr ast.Expr) bool {
 	default:
 		return false
 	}
+}
+
+func TestRegisterStreamingNodeHandoffMetrics(t *testing.T) {
+	QVHandoffPlans.WithLabelValues("source").Add(0)
+	QVHandoffWindows.WithLabelValues("started").Add(0)
+	t.Cleanup(func() {
+		QVHandoffPlans.DeleteLabelValues("source")
+		QVHandoffWindows.DeleteLabelValues("started")
+	})
+	registry := prometheus.NewRegistry()
+	RegisterStreamingNode(registry)
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	names := make([]string, 0, len(families))
+	for _, family := range families {
+		names = append(names, family.GetName())
+	}
+	require.Contains(t, names, "milvus_qv_handoff_plans_total")
+	require.Contains(t, names, "milvus_qv_handoff_windows_total")
 }

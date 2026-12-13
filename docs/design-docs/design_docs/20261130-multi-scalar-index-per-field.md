@@ -1,116 +1,260 @@
-# MEP: Multiple Scalar Indexes per Field
+# Multiple Scalar Indexes per Field
 
-- **Created:** 2026-11-30
-- **Status:** Stage 1 (Creation Policy & DDL Surface) implemented behind the `dataCoord.index.multiScalarIndex.enable` version gate (`3.1.0`)
-- **Component:** Proxy, DataCoord, RootCoord, ParamTable
+## Overview
 
-## Summary
+Milvus previously allowed at most one index on a non-JSON scalar field, while JSON multi-path indexing lived in separate, special-cased code paths. This design allows any scalar field, and any canonical JSON path, to carry multiple distinct scalar indexes under one unified storage, loading, and selection model.
 
-Milvus previously enforced a single-index-per-field limit on non-JSON scalar fields and handled JSON multi-path indexes through special-cased logic. This feature enables **multiple distinct scalar indexes on the same scalar field** (or on the same JSON path), allowing mixed filter workloads on a single column (for example, `BITMAP`/`INVERTED` for equality and `IN`, `STL_SORT` for range, `TRIE` for prefix, and `NGRAM`/`FMINDEX` for substring/pattern matching) as well as online index staging via a per-index `visible` switch.
+The feature consists of three parts across the control plane and query path:
 
-The full feature is delivered incrementally as a multi-stage PR stack:
+1. Creation policy and load visibility control (`visible`): allow multiple distinct scalar indexes per target up to a configurable cap, with a hot-reloadable `visible` switch so indexes can stay unloaded (avoiding memory usage on QueryNodes) until needed.
+2. Per-index loading and segment lifecycle: manage loaded scalar indexes by `(field_id, index_id)`, align raw-column skipping across Go and Segcore, and keep cold lazy slots unpinned during query planning.
+3. Metadata-driven RBO selection, conjunction reordering, and query hints: pick the best index per predicate from static capability metadata alone, walk ranked candidates through lightweight runtime checks before falling back to raw data, and let callers override or verify index choice via `index_hints` and `index_hint_strict`.
 
-1. **Creation Policy & DDL Surface (this stage):** Per-field scalar index cap, normalized duplicate detection, per-index `visible` property with hot-reloadable `AlterIndex`, backward-compatible omitted `index_name` resolution, `DescribeIndex` deterministic ordering and field/path filtering, and rolling-upgrade gating across `CreateIndex` and snapshot restore.
-2. **Subsequent stages (to be added to this document in follow-up PRs):** Multi-index load path and segment lifecycle, metadata-driven index selection, query-time index hints (`index_hints` / `index_hint_strict`), execution explain (pipeline, timing, per-segment detail), per-index load status reporting, and Go client SDK support.
+Runtime observability for inspecting which index executed and why fallbacks occurred is covered in the companion [Execution Explain](20261130-execution-explain.md) design document.
+
+```text
+Control Plane (DDL)
+  CreateIndex / AlterIndex(visible) / DropIndex
+        |  validate canonical build key, per-target cap, VersionGate (3.1)
+        v
+    DataCoord --> builds all indexes (including visible=false)
+        |  publishes visible=true indexes to active LoadConfig
+        v
+  QueryCoord / QueryView --> rolls out per-(field_id, index_id) loads to QueryNodes
+
+Query Path (DQL)
+  Search / HybridSearch / Query
+        |  parse index_hints & index_hint_strict
+        v
+      Proxy --> resolves hint names on demand & validates strict targets
+        |
+        v
+   QueryNode / Segcore (per segment)
+        |  1. Static capabilities (zero-I/O) --> eligibility gates & RBO ranking (hints first)
+        |  2. Ordered candidate walk --> runtime guards --> RawData / JsonStats fallback
+        |  3. Strict check on sealed segments carrying a hinted index
+```
 
 ## Motivation
 
-- **One scalar index cannot cover mixed predicates:** No single scalar index family accelerates every operator well. On a `VarChar` field, equality/`IN` favors `BITMAP` or `INVERTED`, range favors `STL_SORT`, prefix favors `TRIE`, and substring/wildcard `LIKE` favors `NGRAM` or `FMINDEX`. On JSON paths, users may combine a flat `JSON` inverted index with typed path projections or roll out new parameters (`min_gram`, `bitmap_cardinality_limit`) before dropping an old index.
-- **No safe way to stage or retire an index online:** Without a per-index `visible` switch, creating an additional scalar index on a loaded collection cannot be decoupled from exposing it to query traffic.
-- **Inconsistent `DescribeIndex` and error semantics:** Map-order `DescribeIndex` results, ignored `field_name` filters, and generic `"at most one distinct index is allowed per field"` errors (even for cross-field name collisions) must be normalized before multiple indexes coexist on one field.
+No single scalar index family accelerates every predicate on the same column. On a `VarChar` field, equality and `IN` favor `BITMAP` or `INVERTED`, ordered ranges favor `STL_SORT`, prefix queries favor `TRIE` or `STL_SORT`, and substring or regex `LIKE` patterns need `NGRAM` or `FMINDEX`. Previously, an application running mixed filters on one column had to optimize for one pattern and accept raw scans for the rest.
 
-## Goals and Non-Goals (Stage 1)
+JSON fields face the same limit when combining a flat `JSON` index with typed path projections. Operators also need a way to create a replacement index with new build parameters (such as a different `min_gram` or `bitmap_cardinality_limit`) and control when it loads into memory before dropping the old one, instead of dropping first and leaving an unindexed window.
 
-### Goals
+## Goals and Non-Goals
 
-- Allow up to `dataCoord.index.multiScalarIndex.maxNumPerField` (default `10`) distinct scalar indexes per scalar field (or per `(field, json_path)` target for JSON fields).
-- Keep vector fields strictly single-index per field.
-- Introduce per-index `visible` (`true`/`false`, default `true`), configurable at `CreateIndex` and hot-reloadable via `AlterIndex` without releasing the collection.
-- Reject duplicate scalar definitions across names via normalized build keys while preserving idempotent `CreateIndex` retries (including scalar `AutoIndex` drift).
-- Keep omitted-`index_name` compatibility on gRPC `DropIndex`, `GetIndexState`, and `GetIndexBuildProgress` when unambiguous, failing with `ErrIndexDuplicate` when multiple indexes match.
-- Guard multi-scalar creation and snapshot restore behind `dataCoord.index.multiScalarIndex.enable` (`VersionGateSwitcher`, `3.1.0`) for safe rolling upgrades.
+Goals:
 
-### Non-Goals (Stage 1)
+- Support multiple distinct scalar indexes per scalar field or per `(field_id, json_path)` target, bounded by a configurable cap.
+- Control whether a scalar index is loaded into memory via `visible`, with hot updates on loaded collections without releasing them.
+- Select indexes and reorder `AND`/`OR` conjunctions from static capability metadata alone, with zero remote I/O during planning.
+- Provide best-effort and strict query-time index hints across gRPC and RESTful v2 APIs.
+- Keep existing single-index workflows, rolling upgrades, and CDC replication working safely.
 
-- **Multiple vector indexes per field:** Vector fields retain their single-index and `visible=true` invariants.
-- **QueryNode / Segcore multi-index loading, selection, query hints, execution explain, load status, and SDK APIs:** Covered by subsequent stages in this stack, which will extend this document.
+Non-goals:
 
----
+- Multiple vector indexes per field. Vector fields remain single-index, and `visible` must be `true` or omitted (default `true`).
+- A statistics-driven cost-based optimizer across indexes.
 
-## 1. Creation Policy & DDL Surface
+## Public Interfaces and Usage
 
-### 1.1 Admission Rules, Per-Target Cap, and Duplicate Detection
+### Creating Scalar Indexes and Controlling Load Visibility
 
-Creation policy is evaluated in a single read-locked pass in `IndexMeta.PlanCreateIndex` ([meta.go](../../../internal/datacoord/index/meta.go)):
+Scalar `CreateIndex` and `AlterIndex` accept `visible` (`"true"` or `"false"`, default `"true"`). An explicit `index_name` is required whenever the derived default name is already taken.
 
-- **Target scope:** Non-JSON scalar fields are scoped by `fieldID`; JSON fields are scoped by `(fieldID, json_path)` after `ParseAndVerifyNestedPath` encodes the nested path as an RFC 6901 JSON Pointer (`EncodeJSONPointer` in [json_util.go](../../../internal/util/typeutil/json_util.go)). Active indexes matching the target are collected into `candidates` sorted by `IndexID` ascending, alongside any collection-wide `collidingIndex` matching `targetName`.
-- **Normalized scalar build key (`normalizeScalarBuildKey`):**
-  - Canonicalizes the scalar index alias `Trie` -> `TRIE` via `NormalizeScalarIndexType` ([index_type.go](../../../internal/util/indexparamcheck/index_type.go)). The retired legacy aliases `"Asceneding"` and `"marisa-trie"` are removed from [conf_adapter_mgr.go](../../../internal/util/indexparamcheck/conf_adapter_mgr.go) and rejected across Proxy/RootCoord/DataCoord creation and snapshot restore paths (while existing persisted definitions remain readable, alterable, and droppable until migrated).
-  - Normalizes JSON comparison fields (`json_path`, upper-trimmed `json_cast_type`, upper-trimmed `json_cast_function`).
-  - Canonicalizes integer string parameters (`min_gram`, `max_gram`, `fm_sa_sample_rate`, `fm_block_bytes`, `bitmap_cardinality_limit`) and populates `FMINDEX` defaults (`FmSaSampleRateDefault = 8`, `FmBlockBytesDefault = 64`, shared as the single Go source of truth across [fm_index_checker.go](../../../internal/util/indexparamcheck/fm_index_checker.go), [slots.go](../../../internal/datacoord/index/slots.go), and [meta.go](../../../internal/datacoord/index/meta.go)) so `"02"` vs `"2"` and omitted vs explicit defaults match.
-  - Excludes configurable/mutable index properties (`IsConfigableIndexParam`) via `filterIndexParams` ([type.go](../../../internal/datacoord/index/type.go)), including keys nested inside the `"params"` JSON object, while re-encoding surviving JSON objects canonically so formatting or key-order differences do not break idempotency.
-- **Evaluation order in `PlanCreateIndex`:**
-  1. **Idempotency check:**
-     - Vector fields: match `(reqName == "" || idx.IndexName == reqName) && checkParams(ctx, idx, req)` (where `checkParams` symmetrically filters `IsConfigableIndexParam` on both stored and incoming `UserIndexParams`).
-     - Scalar fields: match by `sameBuildKey` (exact `reqName` when provided; otherwise `defaultBaseName` first, then any candidate with the same build key), falling back to the self-contained legacy `findScalarAutoIndexDrift` helper for `AutoIndex` config drift (filtering by full drift criteria including JSON cast type/function before requiring a unique match).
-     - When matched: if the request explicitly sets `visible` to the opposite of the existing index's `visible`, reject with `ErrParameterInvalid` (`index "<name>" already exists with visible=<bool>; use AlterIndex to change visible`); otherwise return `ErrIndexOperationIgnored`.
-  2. **Permanent `InputError` validations** (evaluated before the upgrade gate so invalid requests fail deterministically):
-     - Vector field with any existing active index -> reject (`creating multiple indexes on a vector field is not supported`).
-     - Scalar field with a different-named index having the same normalized build key -> reject (`field <id> already has index "<name>" with the same definition`).
-     - Scalar field already at `dataCoord.index.multiScalarIndex.maxNumPerField` -> reject (`field <id> already has <n> indexes, the limit is <limit>`).
-  3. **Collection-wide index name uniqueness:**
-     - If `collidingIndex != nil` and `reqName == ""`, reject (`index name "<name>" derived for field <id> is already used by an index with a different definition; specify index_name explicitly`) rather than auto-numbering.
-     - If `collidingIndex != nil` and `reqName != ""`, reject (`index name is already used by another index in this collection`).
-  4. **Software-upgrade / operator gate:**
-     - When `!isVector && len(candidates) > 0`, consult `checkMultiScalarIndex()`.
+Setting `visible="false"` lets an index build in the background without occupying memory on loaded collections. When ready to load and serve it, flip `visible` to `"true"` without releasing the collection:
 
-### 1.2 Naming Rules and Omitted `index_name` Compatibility
+```json
+// POST /v2/vectordb/indexes/create
+{
+  "collectionName": "articles",
+  "indexParams": [
+    {
+      "fieldName": "title",
+      "indexName": "idx_title_ngram",
+      "indexType": "NGRAM",
+      "params": { "min_gram": 2, "max_gram": 4, "visible": "false" }
+    }
+  ]
+}
 
-- **`CreateIndex`:** When `index_name` is empty, `defaultBaseName` is always derived as `field.GetName()` (or `field.GetName() + json_path` for JSON) without auto-numbering. An unnamed request succeeds if that derived name is unused (and all other creation rules pass), and is rejected with a prompt to specify `index_name` explicitly whenever the derived name is already occupied by an index with a different definition.
-- **gRPC `DropIndex` / `GetIndexState` / `GetIndexBuildProgress`:** Proxy (`resolveIndexNameByField` in [task_index.go](../../../internal/proxy/ddl/task_index.go)) preserves single-index compatibility when `index_name` is omitted and `field_name` (including dynamic/JSON key notation resolved by `resolveTargetField`) is provided:
-  - `0` matching indexes: `DropIndex` succeeds as a no-op; `GetIndexState` and `GetIndexBuildProgress` return `ErrIndexNotFound`.
-  - `1` matching index: resolves unambiguously to that index's `IndexName`.
-  - `>= 2` matching indexes: returns `ErrIndexDuplicate`.
-  - In DataCoord `Server.DropIndex` ([index_service.go](../../../internal/datacoord/index_service.go)), the ambiguous-name check (`!DropAll && len(indexes) > 1`) runs before the loaded-collection check so callers get `ErrIndexDuplicate` directly.
-- **`AlterIndex` and RESTful v2 index endpoints:** Continue to require an explicit `index_name` so mutations never target an unintended sibling index.
+// POST /v2/vectordb/indexes/alter_properties (load into memory on demand)
+{
+  "collectionName": "articles",
+  "indexName": "idx_title_ngram",
+  "properties": { "visible": "true" }
+}
+```
 
-### 1.3 Per-Index `visible` Property and Hot-Reloadable `AlterIndex`
+### Query-Time Index Hints
 
-- **Property key & helper:** `common.IndexVisibleKey = "visible"` and `common.IsIndexVisible(kvs ...*commonpb.KeyValuePair) (bool, bool)` ([common.go](../../../pkg/common/common.go)) read the flattened `IndexParams` KV slice (defaulting to `true` when omitted), matching `IsMmapIndexEnabled` and `GetWarmupPolicy`.
-- **Validation:** `ValidateVisibleIndexParams` ([index_params_validation.go](../../../internal/util/indexparamcheck/index_params_validation.go), [index_type.go](../../../internal/util/indexparamcheck/index_type.go)) rejects non-boolean values and rejects `visible=false` on vector fields across Proxy `CreateIndex`, DataCoord `CreateIndex`/`AlterIndex`, RootCoord `prepareBoundFieldIndex`, and snapshot restore.
-- **Hot-reloadable `AlterIndex`:** `hotReloadableIndexParams` (`IsHotReloadableIndexParam` / `OnlyHotReloadableIndexParams` in [index_params.go](../../../pkg/util/indexparams/index_params.go)) registers `common.IndexVisibleKey` as hot-reloadable. Proxy `AlterIndexTask.PreExecute` skips the loaded-collection release check when `OnlyHotReloadableIndexParams` is true, while any non-hot-reloadable property change still requires releasing the collection first.
-- **Nested `"params"` cleanup:** `DeleteParams` ([type.go](../../../internal/datacoord/index/type.go)) and `UpdateParams` ([index_service.go](../../../internal/datacoord/index_service.go)) remove overwritten or deleted keys from both top-level KVs and nested `"params"` JSON objects so stale nested `"visible"` values cannot survive an `AlterIndex`.
-- **Deterministic legacy `LoadCollectionRequest.FieldIndexID` shim:** Proxy `fieldIndexIDByField` ([task.go](../../../internal/proxy/ddl/task.go)) skips `visible=false` indexes and deterministically picks the smallest `IndexID` per field (marked TODO for removal once multi-index `LoadConfig` replaces the single-value `FieldIndexID` field).
+`Search`, `HybridSearch`, and `Query` accept index hint options on both gRPC and RESTful v2:
 
-### 1.4 `DescribeIndex` Ordering and Field/JSON Filtering
+| Feature | gRPC (`SearchParams` / `QueryParams`) | RESTful v2 Top-Level Field | Accepted Values |
+| --- | --- | --- | --- |
+| Hint list | `index_hints` (JSON string array) | `indexHints` (`string[]`) | Priority-ordered scalar index names |
+| Hint strictness | `index_hint_strict` | `indexHintStrict` (`bool`) | `"false"` (best-effort, default) or `"true"` (strict) |
 
-- **Deterministic ordering:** DataCoord `Server.DescribeIndex` ([index_service.go](../../../internal/datacoord/index_service.go)) sorts returned `IndexInfos` by `(field_id, index_id)` ascending instead of returning Go map iteration order.
-- **`field_name` filtering:** Proxy `DescribeIndexTask` ([task_index.go](../../../internal/proxy/ddl/task_index.go)) resolves `field_name` (including dynamic/JSON paths) via `resolveTargetField` and filters `IndexInfos` via `filterIndexInfosByField` (matching `field_id` and exact or descendant `json_path` prefix). When only `field_name` is specified and no index matches, it returns success with an empty list (preserving compatibility with `ListIndexes(WithFieldName(...))`); when an explicit `index_name` does not match, it returns `ErrIndexNotFound`. Dynamic field names are unescaped via `UnescapeJSONPointerToken`.
-- **RESTful `DescribeCollection`:** `getCollectionDetails` in [handler_v1.go](../../../internal/distributed/proxy/httpserver/handler_v1.go) and [handler_v2.go](../../../internal/distributed/proxy/httpserver/handler_v2.go) no longer populates `DescribeIndexRequest.FieldName` with the first vector field's name, because `DescribeIndex` now honors `field_name` and doing so would hide scalar indexes.
+Index hint options must be passed at the top level of the request (placing them inside nested search/rerank parameter blobs is rejected so misplaced hints are never silently ignored).
 
-### 1.5 Configuration, Version Gate, Snapshot Restore, and Replication (CDC)
+Example search request with a strict hint:
 
-- **Configuration** ([configs/milvus.yaml](../../../configs/milvus.yaml), [component_param.go](../../../pkg/util/paramtable/component_param.go)):
-  - `dataCoord.index.multiScalarIndex.enable` (`MultiScalarIndexEnable`, default `"auto"`): backed by `VersionGateSwitcher` (`GateVersion: "3.1.0"`, `SwitchDelay: 1m`). When `GetAsBool()` is `false` (either explicitly `"false"` or `"auto"` before all online components reach `3.1.0` for 1 minute), `checkMultiScalarIndex()` rejects creating a second scalar index on the same target with `ErrParameterInvalid` (`creating multiple indexes on same field is not supported`).
-  - `dataCoord.index.multiScalarIndex.maxNumPerField` (`MultiScalarIndexMaxNumPerField`, default `10`): formatter enforces positive integers and falls back to `10` on invalid or non-positive values.
-- **Snapshot restore:** Both `RestoreIndexes` ([manager.go](../../../internal/datacoord/snapshot/manager.go)) and `broadcastRestoreCollection` ([restore_collection.go](../../../internal/datacoord/snapshot/restore_collection.go)) run `ValidateRestoredIndexes` ([meta.go](../../../internal/datacoord/index/meta.go)) before broadcasting DDL, enforcing unique index names, single vector index, `MultiScalarIndexMaxNumPerField`, duplicate scalar build-key detection, and `checkMultiScalarIndex()`. Each restored index model is built and validated through `prepareRestoredIndex` (`ValidateIndexParams`, `CheckOrdinaryArraySortIndex`, `CheckJSONPathIndexVersion`, `CheckFMIndexEngineVersion`).
-- **CDC / Replication:** For ordinary index DDL (`CreateIndex`, `AlterIndex`, `DropIndex`), all creation policy, parameter, and version-gate checks execute on the primary before WAL broadcast, and secondary clusters apply the replicated WAL messages directly without re-running local creation gates while building physical index artifacts locally. Snapshot restore (`RestoreSnapshot`) runs the same validation checks before local WAL broadcast, but is marked `WithUnreplicable()` and takes effect on the local cluster only.
+```json
+// POST /v2/vectordb/entities/search
+{
+  "collectionName": "articles",
+  "annsField": "embedding",
+  "data": [[0.12, 0.34, 0.56, 0.78]],
+  "limit": 10,
+  "filter": "price < 100 and title like \"%vector%\"",
+  "indexHints": ["idx_title_ngram"],
+  "indexHintStrict": true
+}
+```
 
----
+## Creation Policy, Naming, and Visibility
 
-## Compatibility, Upgrade, and Rollback
+### Target Scope and Cap
 
-- **Rolling upgrade:** `dataCoord.index.multiScalarIndex.enable` defaults to `auto` (`3.1.0`, 1-minute delay), preventing a second scalar index on any field until all cluster nodes run `3.1.0+` (older QueryNodes assert on a second scalar index per field). Operators can explicitly set `false` to keep multi-scalar creation disabled.
-- **Error messages and idempotency:**
-  - `PlanCreateIndex` returns specific, prefix-free `ErrParameterInvalid` messages distinguishing vector single-index violations, duplicate scalar build definitions, per-field limits, and collection-wide name collisions; existing Python and Go E2E assertions are updated accordingly.
-  - Because `checkParams` now symmetrically excludes `IsConfigableIndexParam` on both stored and incoming `UserIndexParams`, retrying `CreateIndex` with identical configurable properties (such as `warmup`) is now idempotent rather than failing.
-  - On `BOOL` / `ARRAY_BOOL` fields where `AUTOINDEX` resolves to `BITMAP` (which does not use `bitmap_cardinality_limit`), retrying with a different `bitmap_cardinality_limit` resolves to the same normalized build key and is idempotent.
-- **Existing callers:** Single-index workflows omitting `index_name` continue to work unchanged. Callers passing `field_name` to `DescribeIndex` now receive only that field's indexes.
-- **Retired legacy scalar aliases:** `"Asceneding"` and `"marisa-trie"` are rejected across index creation and snapshot restore paths (`"Trie"` remains supported); existing persisted definitions can still be described, altered, and dropped, and the C++ `kSort` fallback remains in place until a follow-up migration cleans up any legacy metadata.
+Scalar index limits apply per logical target: `field_id` for ordinary scalar fields, and `(field_id, json_path)` (canonicalized as an RFC 6901 JSON Pointer) for JSON fields. Each target can hold up to `dataCoord.index.multiScalarIndex.maxNumPerField` distinct scalar indexes (default `10`). Vector fields remain strictly single-index, and `visible` must be `true` or omitted (default `true`).
 
-## Verification Coverage (Stage 1)
+### Canonical Build Key and Duplicate Detection
 
-- **DataCoord & Snapshot:** [meta_test.go](../../../internal/datacoord/index/meta_test.go), [index_service_test.go](../../../internal/datacoord/index_service_test.go), [json_array_index_version_test.go](../../../internal/datacoord/json_array_index_version_test.go), [manager_test.go](../../../internal/datacoord/snapshot/manager_test.go), [restore_collection_test.go](../../../internal/datacoord/snapshot/restore_collection_test.go)
-- **Proxy & HTTP:** [task_test.go](../../../internal/proxy/ddl/task_test.go), [handler_v2_test.go](../../../internal/distributed/proxy/httpserver/handler_v2_test.go)
-- **Param validation & common utilities:** [fm_index_checker_test.go](../../../internal/util/indexparamcheck/fm_index_checker_test.go), [ngram_index_checker_test.go](../../../internal/util/indexparamcheck/ngram_index_checker_test.go), [index_params_validation_test.go](../../../internal/util/indexparamcheck/index_params_validation_test.go), [json_util_test.go](../../../internal/util/typeutil/json_util_test.go), [common_test.go](../../../pkg/common/common_test.go), [param_item_version_gate_test.go](../../../pkg/util/paramtable/param_item_version_gate_test.go)
-- **E2E tests:** [test_index.py](../../../tests/python_client/testcases/test_index.py), [test_milvus_client_index.py](../../../tests/python_client/milvus_client/test_milvus_client_index.py), [test_milvus_client_alter_warmup.py](../../../tests/python_client/milvus_client/test_milvus_client_alter_warmup.py), [index_test.go](../../../tests/go_client/testcases/index_test.go)
+Two definitions represent the same index if they would build the same physical artifact. Before admitting a scalar index, DataCoord normalizes it into a canonical build key covering the canonical index type, normalized build parameters (with type defaults filled in), and JSON path/cast shape, while excluding mutable runtime properties (`visible`, `warmup`, `mmap.enabled`, etc.).
+
+Creating a second index with the same canonical build key under a different name on the same target is rejected. Distinct build parameters on the same target, such as two `NGRAM` indexes with different gram windows or two JSON indexes with different cast shapes, coexist normally. Retrying `CreateIndex` with the same name and build key stays idempotent; omitting `visible` on retry preserves the stored value, while passing the opposite `visible` value is rejected and points to `AlterIndex`.
+
+### Naming and Single-Index Compatibility
+
+Index names are unique across the collection. Existing single-index workflows that omit `index_name` remain supported without auto-numbering:
+
+- `CreateIndex` derives a default name from the field name (plus `json_path` for JSON) and rejects on collision, asking for an explicit `index_name`.
+- gRPC `DropIndex`, `GetIndexState`, and `GetIndexBuildProgress` resolve by `field_name` (including JSON/dynamic path notation) when a single index matches, and fail with `ErrIndexDuplicate` if multiple indexes match.
+- `AlterIndex` and RESTful v2 index APIs that address an existing index (drop, alter, describe) always require an explicit `index_name` (while index creation keeps `indexName` optional).
+- `DescribeIndex` returns indexes in deterministic `(field_id, index_id)` order and filters accurately by `field_name` (including exact and descendant JSON paths).
+
+### Hot-Reloadable `visible`
+
+`visible` is hot-reloadable: an `AlterIndex` changing only `visible` is allowed on a loaded collection without releasing it. Modifying any non-hot-reloadable property still requires releasing the collection first.
+
+## Load Path and Segment Lifecycle
+
+### Building vs. Loading Control
+
+`visible=false` is a load control switch on the query side, primarily preventing an index from occupying QueryNode memory resources when it is not needed. DataCoord still builds hidden indexes on flushed and compacted segments so flipping `visible` to `true` loads ready artifacts rather than triggering a full rebuild. The trade-off is that a compacted segment waits for all of its indexes (hidden ones included) before entering the DataView, while its parent segments continue serving queries.
+
+QueryView and active collection load configs include only `visible=true` indexes. Committing `AlterIndex` publishes updated index metadata to active load configs through the same path as `CreateIndex` and `DropIndex`, rolling shard views out asynchronously without `ReleaseCollection` or `LoadCollection`.
+
+### Unified Raw-Column Skipping Policy
+
+Go resource estimation and Segcore share one rule for skipping a field's raw column on sealed segments. A field skips loading its raw column only when it is not the primary key, carries a single visible index that provides raw data, is not configured to keep raw data, and (on StorageV3) is a vector field. Whenever a field carries two or more visible indexes, its raw column is always loaded and kept resident, so raw-data ownership never depends on a single sibling index and fallback scans always have a source.
+
+### Per-Index Identity and Reopen Lifecycle
+
+Segcore keys loaded scalar indexes and in-memory cache slots by `(field_id, index_id)` rather than `field_id`, unifying ordinary scalar and JSON path index management. During segment reopen, scalar indexes are added and dropped individually by `(field_id, index_id)`, while in-place replacement stays vector-only. Reopen applies drops before evaluating field-data reloads, so adding or un-hiding a second visible index, or removing or hiding a raw-data-bearing index, reloads the raw column in the same reopen pass whenever raw-column skipping no longer applies. Field-level scalar index state is cleared only when the last sibling index is removed.
+
+### Cold Lazy Slots and Static Capabilities
+
+User scalar indexes on sorted `INT64` primary keys register as cold lazy slots (zero resident memory and zero remote I/O until explicitly opened), because normal queries use the built-in sorted primary-key fast path. `VARCHAR` primary keys still load scalar indexes such as `NGRAM`, `FMINDEX`, or `BITMAP` for `LIKE` and other filters.
+
+At registration time, Segcore records static capability metadata per slot: index family, supported reader operations, canonical JSON path and cast shape, build parameters used in ranking (such as `NGRAM` gram bounds and `FMINDEX` sampling/block parameters), and raw-data availability. Query planning reads only this static record, leaving cold lazy slots unpinned and skipping unrelated JSON path slots without I/O.
+
+## Index Selection and Conjunction Reordering
+
+Each filter leaf selects its index per segment in two steps: a zero-I/O rule-based (RBO) metadata pass that filters and ranks candidates, followed by an ordered walk through lightweight runtime checks.
+
+### Pre-Pin Eligibility Gates
+
+Selection matches an expression's requirements against each slot's static capabilities without pinning payloads, casting readers, or probing by exception:
+
+1. Path and nested domain: non-JSON predicates require an empty path; JSON predicates require an exact canonical `json_path` match. Element-level predicates on `StructArray` sub-fields require a nested index, whereas document-level null checks reject nested indexes.
+2. Operator and reader capability: the index must support the required predicate, pattern, null, JSON-path, spatial, text, or value-lookup operation. Whole-array equality excludes `BITMAP` pre-pin so a sibling `INVERTED` index can win, and reverse value lookup excludes indexes without cheap lookup (such as `BITMAP` without an offset cache). `PatternMatch` evaluates all pattern-capable families in one unified pass.
+3. Candidate refinement: two-phase indexes (`NGRAM`, and `FMINDEX` on general `LIKE`/regex) are excluded when the caller cannot refine candidates against raw data (such as growing segments, missing raw data, or offset-input evaluation).
+4. Value type, JSON cast shape, and static bounds: value types and scalar-vs-array JSON cast shapes must match, and `NGRAM` indexes with recorded `min_gram` filter out too-short literals before pinning, keeping cold `NGRAM` slots unpinned and picking cleanly among multiple `NGRAM` indexes.
+
+### Deterministic RBO Ranking
+
+Eligible candidates sort descending by `(exact_rank, family_priority, param_rank)` (omitting `exact_rank` for `PatternMatch`), with ties broken by ascending index ID.
+
+Every reader class defines a strict total order across compatible index families:
+
+| Operator / Reader Class | Family Priority (Highest to Lowest) |
+| --- | --- |
+| Equality, `IN`, `NOT IN`, `contains` | `BITMAP` > `INVERTED` > `STL_SORT` > `TRIE` (`marisa`) |
+| Ordered range (`>`, `>=`, `<`, `<=`) | `STL_SORT` > `INVERTED` > `BITMAP` > `TRIE` (`marisa`) |
+| `PrefixMatch` | `STL_SORT` > `TRIE` (`marisa`) > `INVERTED` > `FMINDEX` > `BITMAP` > `NGRAM` |
+| `InnerMatch` / `PostfixMatch` | `FMINDEX` > `NGRAM` > `STL_SORT` > `BITMAP` > `TRIE` (`marisa`) |
+| General `LIKE` / `RegexMatch` (two-phase) | `NGRAM` > `FMINDEX` > `STL_SORT` > `INVERTED` (`LIKE` only) > `BITMAP` > `TRIE` (`marisa`) |
+| Cheap reverse value lookup (`ValueLookup`) | `STL_SORT` > `BITMAP` (offset cache) > `TRIE` (`marisa`) |
+| Null check (`IS NULL` / `IS NOT NULL`) | `BITMAP` > `STL_SORT` > `INVERTED` > `FMINDEX` > `NGRAM` > `RTREE` > `TRIE` (`marisa`) |
+| JSON path existence (`EXISTS`) | `BITMAP` > `STL_SORT` > `TRIE` (`marisa`) > `INVERTED` > `NGRAM` |
+| `TextMatch` / `Spatial` | `TEXT` for text match; `RTREE` for spatial |
+
+The family order reflects each structure's access cost: bitmaps and inverted indexes answer equality directly, sorted indexes answer ranges and prefixes via binary search, suffix/n-gram indexes handle substrings without scanning every distinct dictionary term, and lightweight in-memory validity bitmaps answer null and JSON-existence checks faster than heavier disk-backed or trie readers.
+
+When multiple indexes of the same family coexist with different build parameters, `param_rank` breaks ties using static metadata without I/O:
+
+- For `NGRAM`, an index whose `[min_gram, max_gram]` covers an `InnerMatch` literal as a single exact gram (avoiding candidate refinement) ranks first, followed by larger `max_gram` and then larger `min_gram` (fewer false-positive candidates).
+- For `FMINDEX`, finer suffix-array sampling (smaller `fm_sa_sample_rate`) ranks first, followed by smaller `fm_block_bytes` (lower lookup decode overhead).
+
+### Ordered Candidate Walk and Fallbacks
+
+Expressions walk their ranked candidates once, pinning each and checking runtime guards that static metadata cannot decide, such as `FMINDEX`'s count-first cost check on high-hit substrings/suffixes, legacy `NGRAM` artifacts without stored `min_gram`, or JSON indexes whose segment path map lacks the queried path. When a candidate declines, execution immediately tries the next ranked sibling (for example, falling from `FMINDEX` to `NGRAM`) before falling back to raw data or `JsonStats`.
+
+### Conjunction Reordering
+
+`AND`/`OR` child reordering shares the same expression-requirement check over zero-I/O static capabilities instead of the old coarse "field has any index" check. Predicates on a field carrying only an incompatible index (such as `==` on an `NGRAM`-only column) are no longer falsely promoted; single-phase exact pattern lookups (`PrefixMatch` on `TRIE`/`STL_SORT`, anchored `FMINDEX`) promote ahead of unindexed scans; two-phase `LIKE` predicates stay grouped for batch fusion; and cold lazy slots stay unpinned.
+
+## Query-Time Index Hints
+
+Automatic RBO selection is deterministic but does not model per-collection data skew. Hints let callers prioritize specific scalar indexes, and strict mode turns "the hint did not run" into an explicit failure instead of a silent fallback.
+
+### Request Rules and `HybridSearch` Inheritance
+
+`index_hints` lists scalar index names in priority order (deduplicated keeping first-seen order), and `index_hint_strict` defaults to `false`. Two invalid combinations fail up front: `index_hint_strict=true` with empty `index_hints`, and combining `index_hints` with `iterative_filter` (since iterative filtering evaluates rows during vector traversal rather than running full-segment scalar index plans).
+
+On `HybridSearch`, outer `index_hints` and `index_hint_strict` act as defaults for all sub-requests. A sub-request may override either independently; passing `index_hints: []` opts out of outer hints and clears inherited strictness unless that sub-request sets `index_hint_strict` explicitly. Under strict mode, a sub-request's own hints must appear in its own filter, while inherited outer hints are checked against the union of filters across strict-inheriting sub-requests. Outer hint names are always validated even if every sub-request overrides them.
+
+### Proxy Resolution and Best-Effort vs. Strict Semantics
+
+Requests without `index_hints` incur zero index metadata lookup. When hints are present, Proxy resolves names to `(field_id, index_id)` on demand per collection via singleflight:
+
+| Condition | Best-Effort (`index_hint_strict=false`) | Strict (`index_hint_strict=true`) |
+| --- | --- | --- |
+| Unknown name, vector index, `visible=false`, or logical flat-JSON index | Logs warning and skips the hint | Fails at Proxy with `ErrParameterInvalid` |
+| Hinted `(field_id, json_path)` target absent from compiled filter AST | Ignored; normal execution proceeds | Fails at Proxy before shard dispatch |
+| Target touched only by `TextMatch` or row-scan `ValueLookup` | Normal operator execution | Fails on sealed segments carrying the hinted index |
+| Hinted index loaded on sealed segment but declined by gates or runtime guard | Falls back to normal ranking and sibling indexes | Fails on that segment with the most specific decline reason |
+| Growing, empty, small unindexed segment, or segment without hinted index loaded | Normal execution | Passes through cleanly without error |
+
+### Segcore Priority, Strict Enforcement, Isolation, and Caching
+
+The compiled plan carries ordered `(field_id, index_id)` hints and `index_hint_strict` on `PlanOption`. Segcore prepends hint priority ahead of automatic RBO ranking so eligible hinted indexes beat unhinted siblings in caller order, while still passing every eligibility and runtime gate.
+
+Built-in sorted primary-key lookups stay active unless a hint targets the PK field; even then, if the hinted index declines, execution falls back to the built-in PK index rather than opening an unhinted sibling scalar index. Conjunction reordering honors hint order (for example, hinting `NGRAM` ahead of `FMINDEX` keeps the leaf in the two-phase `LIKE` tier), and `StructArray` element filters stay out of offset mode when a leaf uses a hinted nested index.
+
+Strict enforcement runs per sealed segment that has loaded a hinted index: if any filter expression targets that `(field_id, json_path)` and none consumed a hinted index for it, the query fails with `ErrParameterInvalid` and the most specific decline reason. Passing unloaded, growing, empty, and small unindexed segments through keeps strict mode usable on collections taking live writes.
+
+System-injected predicates (Entity TTL, `$namespace_id`) and rescore boost filters are isolated from user hints and strict checks. Whole-filter cache keys incorporate `index_hints` and `index_hint_strict`; leaf-level cache keys stay shared across hinted and unhinted queries, isolating by `index_id` only for JSON indexes with a `JSON_CAST_FUNCTION` (such as `STRING_TO_DOUBLE`), where cast semantics change which rows match.
+
+## Configuration, Compatibility, Upgrade, and Replication
+
+### Configuration
+
+| Config | Default | Purpose |
+| --- | --- | --- |
+| `dataCoord.index.multiScalarIndex.enable` | `"auto"` | VersionGate switch enabling multi-scalar creation and snapshot restore automatically at `3.1.0` (`"auto"`, `"true"`, `"false"`). |
+| `dataCoord.index.multiScalarIndex.maxNumPerField` | `10` | Maximum distinct scalar indexes per `field_id` or `(field_id, json_path)` target. |
+
+### Upgrade, Snapshot Restore, and Replication
+
+Multi-scalar creation and snapshot restore use the `VersionGate` `"auto"` configuration mode and activate at `3.1.0`, avoiding multi-scalar load plans on older QueryNodes during rolling upgrades. All new protobuf fields (`PlanOption` hint fields) are optional and safely ignored by older nodes, and existing single-index workflows keep their prior behavior with zero added read-path overhead.
+
+Snapshot restore validates restored indexes with the same creation rules and version gate locally (unreplicable). Under CDC replication, `CreateIndex`, `AlterIndex`, and `DropIndex` validate on the primary before WAL broadcast, and secondary clusters replay the WAL messages to build and load physical indexes locally so `visible` transitions apply consistently across clusters.
+
+## Design Trade-Offs and Rejected Alternatives
+
+- Building hidden indexes eagerly vs. pausing builds until visible: skipping builds while `visible=false` would decouple hidden indexes from compaction, but flipping `visible` to `true` would trigger a full rebuild. Building eagerly keeps `visible` purely a load/memory control switch, accepting that a stalled hidden build can delay a compacted segment while parent segments continue serving.
+- Keeping raw columns for two or more indexes vs. delegating to one sibling: delegating raw data to one sibling ties raw-data availability to that index's lifecycle across drops and visibility flips. Keeping the raw column whenever multiple visible indexes coexist aligns Go estimation with Segcore and matches StorageV3.
+- Hints reorder candidates vs. forcing an index: bypassing eligibility gates could produce wrong results. Reordering eligible candidates and using `index_hint_strict=true` to surface misses keeps execution sound.
+- Per-segment strict checks vs. collection-wide failure: failing whenever a growing, empty, or small unindexed segment lacks the hinted index would break strict mode under live writes. Checking only sealed segments that have loaded the hinted index catches real issues without false failures.

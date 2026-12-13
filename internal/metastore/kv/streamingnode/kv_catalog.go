@@ -14,7 +14,9 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
+	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -243,6 +245,23 @@ func (c *catalog) ListQueryViews(ctx context.Context, pChannelName string) ([]*v
 
 // SaveQueryViews persists Up views and removes recovery records in every other state.
 func (c *catalog) SaveQueryViews(ctx context.Context, pChannelName string, views []*viewpb.QueryViewOfShard) error {
+	return c.saveQueryViews(ctx, pChannelName, views)
+}
+
+// CommitReplicaQueryView checks the desired topology and catalog writer term
+// in the transaction publishing Up or removing its durable record.
+func (c *catalog) CommitReplicaQueryView(ctx context.Context, t *streamingpb.WALReplicaTopology, v *viewpb.QueryViewOfShard) error {
+	topo, err := proto.Marshal(t)
+	if err != nil {
+		return err
+	}
+	if c.writer == nil || c.writer.value != strconv.FormatInt(t.WriterTerm, 10) {
+		return metastore.ErrRecoveryWriterFenced
+	}
+	return c.saveQueryViews(ctx, t.Pchannel, []*viewpb.QueryViewOfShard{v}, predicates.ValueEqual(streamingcoord.TopologyKey(t.Pchannel), string(topo)))
+}
+
+func (c *catalog) saveQueryViews(ctx context.Context, pChannelName string, views []*viewpb.QueryViewOfShard, guards ...predicates.Predicate) error {
 	if len(views) == 0 {
 		return nil
 	}
@@ -270,6 +289,9 @@ func (c *catalog) SaveQueryViews(ctx context.Context, pChannelName string, views
 	w, err := c.writable(pChannelName)
 	if err != nil {
 		return err
+	}
+	if len(guards) > 0 {
+		return w.MultiSaveAndRemove(ctx, saves, removals, guards...)
 	}
 	// Retrying an idempotent view write cannot consume its own term predicate.
 	policy := backoff.NewExponentialBackOff()

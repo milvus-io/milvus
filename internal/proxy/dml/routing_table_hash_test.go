@@ -26,7 +26,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
@@ -76,8 +75,6 @@ func TestRepackDeleteMessagesPreservesModuloRouting(t *testing.T) {
 		2,
 		"partition",
 		"default",
-		nil,
-		nil,
 	)
 
 	assert.NoError(t, err)
@@ -130,8 +127,6 @@ func TestRepackDeleteMessagesReturnsRoutingErrorWithoutChannels(t *testing.T) {
 		2,
 		"partition",
 		"default",
-		nil,
-		nil,
 	)
 
 	assert.ErrorIs(t, err, common.ErrRoutingTableNoValues)
@@ -158,8 +153,6 @@ func TestRepackDeleteMessagesHonorsMaxDeleteSize(t *testing.T) {
 			2,
 			"partition",
 			"default",
-			nil,
-			nil,
 		)
 	}
 
@@ -206,7 +199,7 @@ func TestRepackDeleteMessagesLeavesPhysicalChunkingToWAL(t *testing.T) {
 	repack := func() []*msgstream.DeleteMsg {
 		result, rows, err := repackDeleteMessages(
 			context.Background(), primaryKeys, []string{"vchan-0"}, allocator.NewLocalAllocator(100, 200),
-			1000, 1, "collection", 2, "partition", "default", nil, nil,
+			1000, 1, "collection", 2, "partition", "default",
 		)
 		require.NoError(t, err)
 		require.Equal(t, int64(2), rows)
@@ -240,7 +233,7 @@ func TestRepackDeleteMessagesSplitsAtMaxDeleteSize(t *testing.T) {
 			before := proto.Clone(keys)
 			repack := func() ([]*msgstream.DeleteMsg, int64, error) {
 				return repackDeleteMessages(t.Context(), keys, []string{"vchan-0"}, allocator.NewLocalAllocator(127, 1000),
-					1<<58, 1, "collection", 2, "partition", "default", nil, nil)
+					1<<58, 1, "collection", 2, "partition", "default")
 			}
 			paramtable.Get().QuotaConfig.MaxDeleteSize.SwapTempValue("-1")
 			whole, _, err := repack()
@@ -295,7 +288,7 @@ func TestRepackDeleteMessagesLargeAutoIDBatch(t *testing.T) {
 		keys[row] = 1<<58 + int64(row)
 	}
 	result, rows, err := repackDeleteMessages(t.Context(), &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: keys}}},
-		[]string{"vchan-0"}, allocator.NewLocalAllocator(100, 200), 1<<58, 1, "collection", -1, "", "default", nil, nil)
+		[]string{"vchan-0"}, allocator.NewLocalAllocator(100, 200), 1<<58, 1, "collection", -1, "", "default")
 	require.NoError(t, err)
 	require.Equal(t, int64(len(keys)), rows)
 	require.Len(t, result, 2, "the full tombstone exceeds the default 16 MiB logical limit")
@@ -315,7 +308,7 @@ func TestRepackDeleteMessagesRejectsWithoutPartialBatch(t *testing.T) {
 	t.Run("oversized later key", func(t *testing.T) {
 		keys := &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{"ok", strings.Repeat("x", 128)}}}}
 		messages, rows, err := repackDeleteMessages(t.Context(), keys, []string{"vchan-0"}, allocator.NewLocalAllocator(100, 200),
-			1000, 1, "collection", 2, "partition", "default", nil, nil)
+			1000, 1, "collection", 2, "partition", "default")
 		require.ErrorIs(t, err, merr.ErrParameterTooLarge)
 		require.Equal(t, merr.InputError, merr.GetErrorType(err))
 		require.Nil(t, messages)
@@ -324,7 +317,7 @@ func TestRepackDeleteMessagesRejectsWithoutPartialBatch(t *testing.T) {
 	t.Run("later allocation fails", func(t *testing.T) {
 		keys := &schemapb.IDs{IdField: &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: []string{strings.Repeat("a", 40), strings.Repeat("b", 40)}}}}
 		messages, rows, err := repackDeleteMessages(t.Context(), keys, []string{"vchan-0"}, allocator.NewLocalAllocator(100, 101),
-			1000, 1, "collection", 2, "partition", "default", nil, nil)
+			1000, 1, "collection", 2, "partition", "default")
 		require.True(t, allocator.IsIDExhausted(err))
 		require.Nil(t, messages)
 		require.Zero(t, rows)
@@ -341,38 +334,22 @@ func TestRepackDeleteMessagesSplittingPreservesChannelRouting(t *testing.T) {
 		keys[row] = 1<<58 + int64(row)
 	}
 	primary := &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: keys}}}
-	for _, useNamespace := range []bool{false, true} {
-		t.Run(strconv.FormatBool(useNamespace), func(t *testing.T) {
-			var namespace *string
-			var schema *schemapb.CollectionSchema
-			hashes := expectedInt64ModuloHashes(t, keys, len(channels))
-			if useNamespace {
-				namespace = proto.String("tenant-a")
-				schema = &schemapb.CollectionSchema{EnableNamespace: true, Properties: []*commonpb.KeyValuePair{
-					{Key: common.NamespaceModeKey, Value: common.NamespaceModePartitionKey},
-					{Key: common.NamespaceShardingEnabledKey, Value: "true"},
-				}}
-				for row := range hashes {
-					hashes[row] = pkgtypeutil.HashNamespace2Channels(*namespace, channels)
-				}
-			}
-			result, count, err := repackDeleteMessages(t.Context(), primary, channels, allocator.NewLocalAllocator(127, 1000),
-				0, 1, "collection", -1, "", "default", namespace, schema)
-			require.NoError(t, err)
-			require.Equal(t, int64(len(keys)), count)
-			want, got := make([][]int64, len(channels)), make([][]int64, len(channels))
-			for row, hash := range hashes {
-				want[hash] = append(want[hash], keys[row])
-			}
-			for _, msg := range result {
-				hash := msg.HashValues[0]
-				require.Equal(t, channels[hash], msg.ShardName)
-				require.LessOrEqual(t, proto.Size(msg.DeleteRequest), 128)
-				got[hash] = append(got[hash], msg.PrimaryKeys.GetIntId().Data...)
-			}
-			require.Equal(t, want, got)
-		})
+	hashes := expectedInt64ModuloHashes(t, keys, len(channels))
+	result, count, err := repackDeleteMessages(t.Context(), primary, channels, allocator.NewLocalAllocator(127, 1000),
+		0, 1, "collection", -1, "", "default")
+	require.NoError(t, err)
+	require.Equal(t, int64(len(keys)), count)
+	want, got := make([][]int64, len(channels)), make([][]int64, len(channels))
+	for row, hash := range hashes {
+		want[hash] = append(want[hash], keys[row])
 	}
+	for _, msg := range result {
+		hash := msg.HashValues[0]
+		require.Equal(t, channels[hash], msg.ShardName)
+		require.LessOrEqual(t, proto.Size(msg.DeleteRequest), 128)
+		got[hash] = append(got[hash], msg.PrimaryKeys.GetIntId().Data...)
+	}
+	require.Equal(t, want, got)
 }
 
 func expectedInt64ModuloHashes(t *testing.T, keys []int64, targetCount int) []uint32 {

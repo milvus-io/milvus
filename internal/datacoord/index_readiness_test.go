@@ -143,7 +143,7 @@ func TestIndexReadinessDataTimestamp(t *testing.T) {
 				states[1] = test.state
 			}
 			s, idx := newIndexReadinessTestServer([]*datapb.SegmentInfo{segment}, states)
-			stats := s.selectSegmentIndexesStats(context.Background(), meta.WithCollection(1))
+			stats := s.selectSegmentIndexesStats(context.Background(), 1)
 			info := &indexpb.IndexInfo{IndexID: idx.IndexID}
 			s.completeIndexInfo(info, idx, stats, test.realTime, 100)
 			require.Equal(t, test.wantState, info.GetState())
@@ -179,7 +179,7 @@ func TestIndexReadinessVisibility(t *testing.T) {
 					}
 					s, idx := newIndexReadinessTestServer(segments, states)
 					info := &indexpb.IndexInfo{IndexID: idx.IndexID}
-					stats := s.selectSegmentIndexesStats(context.Background(), meta.WithCollection(1))
+					stats := s.selectSegmentIndexesStats(context.Background(), 1)
 					s.completeIndexInfo(info, idx, stats, realTime, 100)
 					invisibleState := commonpb.IndexState_Finished
 					if !createdByCompaction {
@@ -201,7 +201,7 @@ func TestIndexReadinessVisibility(t *testing.T) {
 					visible := s.meta.Segments.GetSegment(2).Clone()
 					visible.IsInvisible = false
 					s.meta.Segments.SetSegment(2, visible)
-					stats = s.selectSegmentIndexesStats(context.Background(), meta.WithCollection(1))
+					stats = s.selectSegmentIndexesStats(context.Background(), 1)
 					s.completeIndexInfo(info, idx, stats, realTime, 100)
 					wantState := commonpb.IndexState_InProgress
 					if createdByCompaction {
@@ -230,7 +230,7 @@ func TestIndexReadinessCompactionLineage(t *testing.T) {
 	for _, state := range []commonpb.IndexState{commonpb.IndexState_InProgress, commonpb.IndexState_Finished} {
 		t.Run(state.String(), func(t *testing.T) {
 			s, idx := newIndexReadinessTestServer(segments, map[int64]commonpb.IndexState{1: commonpb.IndexState_Finished, 3: state})
-			stats := s.selectSegmentIndexesStats(context.Background(), meta.WithCollection(1))
+			stats := s.selectSegmentIndexesStats(context.Background(), 1)
 			info := &indexpb.IndexInfo{IndexID: idx.IndexID}
 			s.completeIndexInfo(info, idx, stats, false, 100)
 			wantState := commonpb.IndexState_Finished

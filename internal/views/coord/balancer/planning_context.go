@@ -156,6 +156,17 @@ func (p *planningContext) DataVersionForCollection(id int64) (qviews.DataVersion
 	return qviews.DataVersion{}, false
 }
 
+func (p *planningContext) MinimumHandoffDataVersionForCollection(id int64) qviews.DataVersion {
+	if p.recovery != nil && p.recovery.collectionID == id {
+		return p.recovery.minimumHandoffDataVersion
+	}
+	if collection := p.GetCollection(id); collection != nil && collection.DataView() != nil {
+		data := collection.DataView()
+		return qviews.EffectiveHandoffMinimum(data.DataVersion, data.MinimumHandoffDataVersion)
+	}
+	return qviews.DataVersion{}
+}
+
 func (p *planningContext) GetShardStats(id qviews.ShardID) *coordview.ShardStats {
 	if collection := p.collectionForShard(id); collection != nil {
 		if shard := collection.GetShard(id); shard != nil {

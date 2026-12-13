@@ -45,14 +45,12 @@ type OpsServiceSuite struct {
 	suite.Suite
 
 	// Dependencies
-	kv        kv.MetaKv
-	store     metastore.QueryCoordCatalog
-	dist      *meta.DistributionManager
-	meta      *meta.Meta
-	targetMgr *meta.TargetManager
-	broker    *meta.MockBroker
-	cluster   *session.MockCluster
-	nodeMgr   *session.NodeManager
+	kv      kv.MetaKv
+	store   metastore.QueryCoordCatalog
+	meta    *meta.Meta
+	broker  *meta.MockBroker
+	cluster *session.MockCluster
+	nodeMgr *session.NodeManager
 
 	// Test object
 	server *Server
@@ -76,23 +74,17 @@ func (suite *OpsServiceSuite) SetupTest() {
 	suite.kv = etcdkv.NewEtcdKV(cli, config.MetaRootPath.GetValue())
 
 	suite.store = querycoord.NewCatalog(suite.kv)
-	suite.dist = meta.NewDistributionManager(suite.nodeMgr)
 	suite.nodeMgr = session.NewNodeManager()
-	suite.meta = meta.NewMeta(params.RandomIncrementIDAllocator(), suite.store, suite.nodeMgr, metacache.NewMetaStore(nil))
+	suite.meta = meta.NewMeta(suite.store, suite.nodeMgr, metacache.NewMetaStore(nil))
 	suite.broker = meta.NewMockBroker(suite.T())
-	suite.targetMgr = meta.NewTargetManager(suite.broker, suite.meta, metacache.NewMetaStore(nil))
 	suite.cluster = session.NewMockCluster(suite.T())
-
-	meta.GlobalFailedLoadCache = meta.NewFailedLoadCache()
 
 	suite.server = &Server{
 		kv:                  suite.kv,
 		store:               suite.store,
 		session:             sessionutil.NewSessionWithEtcd(context.Background(), Params.EtcdCfg.MetaRootPath.GetValue(), cli),
 		metricsCacheManager: metricsinfo.NewMetricsCacheManager(),
-		dist:                suite.dist,
 		meta:                suite.meta,
-		targetMgr:           suite.targetMgr,
 		broker:              suite.broker,
 		nodeMgr:             suite.nodeMgr,
 		cluster:             suite.cluster,
@@ -188,8 +180,6 @@ func (suite *OpsServiceSuite) TestCheckQueryNodeDistributionDeprecated() {
 	// A deprecated endpoint must not read the retired distribution or Target,
 	// nor report success merely because the old resource sets are empty.
 	suite.server.nodeMgr = nil
-	suite.server.dist = nil
-	suite.server.targetMgr = nil
 	for _, state := range []commonpb.StateCode{commonpb.StateCode_Healthy, commonpb.StateCode_Abnormal} {
 		suite.server.UpdateStateCode(state)
 		for _, req := range []*querypb.CheckQueryNodeDistributionRequest{

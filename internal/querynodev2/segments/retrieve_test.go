@@ -19,7 +19,6 @@ package segments
 import (
 	"context"
 	"fmt"
-	"io"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -32,14 +31,12 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/segcore"
-	"github.com/milvus-io/milvus/internal/util/streamrpc"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -197,10 +194,13 @@ func (suite *RetrieveSuite) TestRetrieveSealed() {
 		Scope:      querypb.DataScope_Historical,
 	}
 
-	res, segments, err := Retrieve(context.TODO(), suite.manager, plan, req)
+	selected, err := suite.manager.Segment.GetAndPin(req.GetSegmentIDs())
+	suite.Require().NoError(err)
+
+	res, err := RetrieveSelectedSegments(context.TODO(), plan, req, selected)
 	suite.NoError(err)
 	suite.Len(res[0].Result.Offset, 3)
-	suite.manager.Segment.Unpin(segments)
+	suite.manager.Segment.Unpin(selected)
 
 	resultByOffsets, err := suite.sealed.RetrieveByOffsets(context.Background(), &segcore.RetrievePlanWithOffsets{
 		RetrievePlan: plan,
@@ -277,10 +277,12 @@ func (suite *RetrieveSuite) TestRetrieveWithFilter() {
 					suite.Require().NotNil(segment)
 					setNonMatchingWorkerCandidate(suite.T(), segment, 1, 2, 3)
 				}
-				res, segments, err := Retrieve(context.TODO(), suite.manager, plan, req)
+				selected, err := suite.manager.Segment.GetAndPin(req.GetSegmentIDs())
+				suite.Require().NoError(err)
+				res, err := RetrieveSelectedSegments(context.TODO(), plan, req, selected)
 				suite.NoError(err)
 				suite.Len(res, 10)
-				suite.manager.Segment.Unpin(segments)
+				suite.manager.Segment.Unpin(selected)
 			})
 		}
 
@@ -305,10 +307,13 @@ func (suite *RetrieveSuite) TestRetrieveGrowing() {
 		Scope:      querypb.DataScope_Streaming,
 	}
 
-	res, segments, err := Retrieve(context.TODO(), suite.manager, plan, req)
+	selected, err := suite.manager.Segment.GetAndPin(req.GetSegmentIDs())
+	suite.Require().NoError(err)
+
+	res, err := RetrieveSelectedSegments(context.TODO(), plan, req, selected)
 	suite.NoError(err)
 	suite.Len(res[0].Result.Offset, 3)
-	suite.manager.Segment.Unpin(segments)
+	suite.manager.Segment.Unpin(selected)
 
 	resultByOffsets, err := suite.growing.RetrieveByOffsets(context.Background(), &segcore.RetrievePlanWithOffsets{
 		RetrievePlan: plan,
@@ -316,95 +321,6 @@ func (suite *RetrieveSuite) TestRetrieveGrowing() {
 	})
 	suite.NoError(err)
 	suite.Len(resultByOffsets.Offset, 0)
-}
-
-func (suite *RetrieveSuite) TestRetrieveStreamWithFilterDoesNotPruneGrowing() {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	growingSegIDs := make([]int64, 0, 10)
-	for i := range 10 {
-		segID := int64(i + 3000)
-		msgLen := i + 1
-		binlogs, statslogs, err := mock_segcore.SaveBinLog(ctx,
-			suite.collectionID,
-			suite.partitionID,
-			segID,
-			msgLen,
-			suite.schema,
-			suite.chunkManager,
-		)
-		suite.Require().NoError(err)
-
-		loadInfo := &querypb.SegmentLoadInfo{
-			SegmentID:     segID,
-			CollectionID:  suite.collectionID,
-			PartitionID:   suite.partitionID,
-			BinlogPaths:   binlogs,
-			Statslogs:     statslogs,
-			InsertChannel: fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", suite.collectionID),
-			Level:         datapb.SegmentLevel_Legacy,
-		}
-
-		seg, err := NewSegment(ctx,
-			suite.collection,
-			suite.manager.Segment,
-			SegmentTypeGrowing,
-			0,
-			loadInfo,
-		)
-		suite.Require().NoError(err)
-
-		if i == 0 {
-			setNonMatchingWorkerCandidate(suite.T(), seg, 1, 2, 3)
-		}
-
-		insertMsg, err := mock_segcore.GenInsertMsg(suite.collection.GetCCollection(), suite.partitionID, segID, msgLen)
-		suite.Require().NoError(err)
-		insertRecord, _, err := storage.TransferInsertMsgToInsertRecord(suite.collection.Schema(), insertMsg)
-		suite.Require().NoError(err)
-		err = seg.Insert(ctx, insertMsg.RowIDs, insertMsg.Timestamps, insertRecord)
-		suite.Require().NoError(err)
-
-		suite.manager.Segment.Put(ctx, SegmentTypeGrowing, seg)
-		growingSegIDs = append(growingSegIDs, segID)
-	}
-
-	plan, err := mock_segcore.GenSimpleRetrievePlan(suite.collection.GetCCollection())
-	suite.NoError(err)
-
-	req := &querypb.QueryRequest{
-		Req: &internalpb.RetrieveRequest{
-			CollectionID: suite.collectionID,
-			PartitionIDs: []int64{suite.partitionID},
-		},
-		SegmentIDs: growingSegIDs,
-		Scope:      querypb.DataScope_Streaming,
-	}
-
-	client := streamrpc.NewLocalQueryClient(ctx)
-	server := client.CreateServer()
-
-	var retrievedSegments []Segment
-	go func() {
-		retrievedSegments, err = RetrieveStream(ctx, suite.manager, plan, req, server)
-		suite.NoError(err)
-		server.FinishSend(err)
-	}()
-
-	for {
-		_, err := client.Recv()
-		if err == io.EOF {
-			break
-		}
-	}
-
-	suite.Len(retrievedSegments, 10)
-	suite.manager.Segment.Unpin(retrievedSegments)
-
-	for _, segID := range growingSegIDs {
-		suite.manager.Segment.Remove(ctx, segID, querypb.DataScope_Streaming)
-	}
 }
 
 func (suite *RetrieveSuite) TestRetrieveWithFilterDoesNotPruneGrowing() {
@@ -470,197 +386,18 @@ func (suite *RetrieveSuite) TestRetrieveWithFilterDoesNotPruneGrowing() {
 		Scope:      querypb.DataScope_Streaming,
 	}
 
-	res, segments, err := Retrieve(ctx, suite.manager, plan, req)
+	selected, err := suite.manager.Segment.GetAndPin(req.GetSegmentIDs())
+	suite.Require().NoError(err)
+
+	res, err := RetrieveSelectedSegments(ctx, plan, req, selected)
 	suite.NoError(err)
 	suite.Len(res, 10)
-	suite.Len(segments, 10)
-	suite.manager.Segment.Unpin(segments)
+	suite.Len(selected, 10)
+	suite.manager.Segment.Unpin(selected)
 
 	for _, segID := range growingSegIDs {
 		suite.manager.Segment.Remove(ctx, segID, querypb.DataScope_Streaming)
 	}
-}
-
-func (suite *RetrieveSuite) TestRetrieveStreamSealed() {
-	plan, err := mock_segcore.GenSimpleRetrievePlan(suite.collection.GetCCollection())
-	suite.NoError(err)
-
-	req := &querypb.QueryRequest{
-		Req: &internalpb.RetrieveRequest{
-			PkFilter:     0,
-			CollectionID: suite.collectionID,
-			PartitionIDs: []int64{suite.partitionID},
-		},
-		SegmentIDs: []int64{suite.sealed.ID()},
-		Scope:      querypb.DataScope_Historical,
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	client := streamrpc.NewLocalQueryClient(ctx)
-	server := client.CreateServer()
-
-	go func() {
-		segments, err := RetrieveStream(ctx, suite.manager, plan, req, server)
-		suite.NoError(err)
-		suite.manager.Segment.Unpin(segments)
-		server.FinishSend(err)
-	}()
-
-	sum := 0
-	for {
-		result, err := client.Recv()
-		if err != nil {
-			if err == io.EOF {
-				suite.Equal(3, sum)
-				break
-			}
-			suite.Fail("Retrieve stream fetch error")
-		}
-
-		err = merr.Error(result.GetStatus())
-		suite.NoError(err)
-
-		sum += len(result.Ids.GetIntId().GetData())
-	}
-}
-
-func (suite *RetrieveSuite) TestRetrieveStreamWithFilter() {
-	plan, err := mock_segcore.GenSimpleRetrievePlan(suite.collection.GetCCollection())
-	suite.NoError(err)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	// create more sealed segments for testing
-	for i := range 10 {
-		segID := int64(i + 2000)
-		msgLen := i + 1
-		binlogs, statslogs, err := mock_segcore.SaveBinLog(ctx,
-			suite.collectionID,
-			suite.partitionID,
-			segID,
-			msgLen,
-			suite.schema,
-			suite.chunkManager,
-		)
-		suite.Require().NoError(err)
-
-		loadInfo := &querypb.SegmentLoadInfo{
-			SegmentID:     segID,
-			CollectionID:  suite.collectionID,
-			PartitionID:   suite.partitionID,
-			NumOfRows:     int64(msgLen),
-			BinlogPaths:   binlogs,
-			Statslogs:     statslogs,
-			InsertChannel: fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", suite.collectionID),
-			Level:         datapb.SegmentLevel_Legacy,
-		}
-
-		seg, err := NewSegment(ctx,
-			suite.collection,
-			suite.manager.Segment,
-			SegmentTypeSealed,
-			0,
-			loadInfo,
-		)
-		suite.Require().NoError(err)
-
-		if i == 0 {
-			setNonMatchingWorkerCandidate(suite.T(), seg, 1, 2, 3)
-		}
-
-		for _, binlog := range binlogs {
-			err = seg.(*LocalSegment).LoadFieldData(ctx, binlog.FieldID, int64(msgLen), binlog)
-			suite.Require().NoError(err)
-		}
-
-		suite.manager.Segment.Put(ctx, SegmentTypeSealed, seg)
-	}
-
-	segIDs := []int64{2000, 2001, 2002, 2003, 2004, 2005, 2006, 2007, 2008, 2009}
-
-	suite.Run("WithSegmentFilter", func() {
-		req := &querypb.QueryRequest{
-			Req: &internalpb.RetrieveRequest{
-				PkFilter:     0,
-				CollectionID: suite.collectionID,
-				PartitionIDs: []int64{suite.partitionID},
-			},
-			SegmentIDs: segIDs,
-			Scope:      querypb.DataScope_Historical,
-		}
-
-		client := streamrpc.NewLocalQueryClient(ctx)
-		server := client.CreateServer()
-
-		var retrievedSegments []Segment
-		go func() {
-			retrievedSegments, err = RetrieveStream(ctx, suite.manager, plan, req, server)
-			suite.NoError(err)
-			server.FinishSend(err)
-		}()
-
-		// consume all results
-		for {
-			_, err := client.Recv()
-			if err == io.EOF {
-				break
-			}
-		}
-
-		// PK filtering now happens at the delegator layer, not the worker layer.
-		// All 10 requested segments should be retrieved.
-		suite.Len(retrievedSegments, 10)
-		suite.manager.Segment.Unpin(retrievedSegments)
-	})
-
-	// cleanup
-	for _, segID := range segIDs {
-		suite.manager.Segment.Remove(ctx, segID, querypb.DataScope_Historical)
-	}
-}
-
-func (suite *RetrieveSuite) TestRetrieveNonExistSegment() {
-	plan, err := mock_segcore.GenSimpleRetrievePlan(suite.collection.GetCCollection())
-	suite.NoError(err)
-
-	req := &querypb.QueryRequest{
-		Req: &internalpb.RetrieveRequest{
-			PkFilter:     0,
-			CollectionID: suite.collectionID,
-			PartitionIDs: []int64{suite.partitionID},
-		},
-		SegmentIDs: []int64{999},
-		Scope:      querypb.DataScope_Streaming,
-	}
-
-	res, segments, err := Retrieve(context.TODO(), suite.manager, plan, req)
-	suite.Error(err)
-	suite.Len(res, 0)
-	suite.manager.Segment.Unpin(segments)
-}
-
-func (suite *RetrieveSuite) TestRetrieveNilSegment() {
-	plan, err := mock_segcore.GenSimpleRetrievePlan(suite.collection.GetCCollection())
-	suite.NoError(err)
-
-	suite.sealed.Release(context.Background())
-	req := &querypb.QueryRequest{
-		Req: &internalpb.RetrieveRequest{
-			PkFilter:     0,
-			CollectionID: suite.collectionID,
-			PartitionIDs: []int64{suite.partitionID},
-		},
-		SegmentIDs: []int64{suite.sealed.ID()},
-		Scope:      querypb.DataScope_Historical,
-	}
-
-	res, segments, err := Retrieve(context.TODO(), suite.manager, plan, req)
-	suite.ErrorIs(err, merr.ErrSegmentNotLoaded)
-	suite.Len(res, 0)
-	suite.manager.Segment.Unpin(segments)
 }
 
 func TestRetrieve(t *testing.T) {
