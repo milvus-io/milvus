@@ -124,6 +124,19 @@ func (s *MaintenanceSuite) TestLoadCollection() {
 	})
 }
 
+func (s *MaintenanceSuite) TestLoadPartitionsRefresh() {
+	for _, refresh := range []bool{false, true} {
+		s.mock.EXPECT().LoadPartitions(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, req *milvuspb.LoadPartitionsRequest) (*commonpb.Status, error) {
+			s.Equal(refresh, req.GetRefresh())
+			return merr.Success(), nil
+		}).Once()
+
+		task, err := s.client.LoadPartitions(context.Background(), NewLoadPartitionsOption("books", "p1").WithRefresh(refresh))
+		s.Require().NoError(err)
+		s.Equal(refresh, task.refresh)
+	}
+}
+
 func (s *MaintenanceSuite) TestLoadPartitions() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
