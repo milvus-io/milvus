@@ -17,7 +17,7 @@
 #include "exec/operator/query-agg/Int64DistinctState.h"
 
 #include <algorithm>
-#include <limits>
+#include <new>
 #include <utility>
 
 #include "common/EasyAssert.h"
@@ -52,7 +52,7 @@ DistinctTableBucketsForCapacity(uint64_t capacity, uint64_t max_buckets) {
 
 Int64DistinctState::Int64DistinctState(const Int64DistinctStateLimits& limits,
                                        milvus::OpContext* op_ctx)
-    : limits_(limits), op_ctx_(op_ctx) {
+    : limits_(limits), op_ctx_(op_ctx), set_(std::make_unique<Set>()) {
     AssertInfo(limits_.max_entries >= 0,
                "distinct state max_entries must be non-negative, got {}",
                limits_.max_entries);
@@ -63,15 +63,45 @@ Int64DistinctState::Int64DistinctState(const Int64DistinctStateLimits& limits,
                limits_.max_memory_bytes);
 }
 
+Int64DistinctState::Int64DistinctState(Int64DistinctState&& other) noexcept
+    : limits_(other.limits_),
+      op_ctx_(std::exchange(other.op_ctx_, nullptr)),
+      set_(std::move(other.set_)),
+      reserved_capacity_(std::exchange(other.reserved_capacity_, 0)),
+      has_null_(std::exchange(other.has_null_, false)),
+      failed_(std::exchange(other.failed_, true)) {
+}
+
+Int64DistinctState&
+Int64DistinctState::operator=(Int64DistinctState&& other) noexcept {
+    if (this != &other) {
+        limits_ = other.limits_;
+        op_ctx_ = std::exchange(other.op_ctx_, nullptr);
+        set_ = std::move(other.set_);
+        reserved_capacity_ = std::exchange(other.reserved_capacity_, 0);
+        has_null_ = std::exchange(other.has_null_, false);
+        failed_ = std::exchange(other.failed_, true);
+    }
+    return *this;
+}
+
+int64_t
+Int64DistinctState::MaxSupportedCapacity() {
+    // The same expression ankerl::unordered_dense's calc_shifts_for_size
+    // evaluates at its largest bucket count. A larger size drives its shift
+    // count to 0 and its bucket count to 1 << 64.
+    return static_cast<int64_t>(std::min<uint64_t>(
+        Set::max_size(),
+        static_cast<uint64_t>(static_cast<float>(Set::max_bucket_count()) *
+                              kDistinctTableMaxLoadFactor)));
+}
+
 int64_t
 Int64DistinctState::ProjectedBytesForCapacity(int64_t capacity) {
-    AssertInfo(capacity >= 0,
-               "distinct state capacity must be non-negative, got {}",
+    AssertInfo(capacity >= 0 && capacity <= MaxSupportedCapacity(),
+               "distinct state capacity must be in [0, {}], got {}",
+               MaxSupportedCapacity(),
                capacity);
-    if (static_cast<uint64_t>(capacity) > Set::max_size()) {
-        // More values than the table can index; never fits a budget.
-        return std::numeric_limits<int64_t>::max();
-    }
     const auto buckets = DistinctTableBucketsForCapacity(
         static_cast<uint64_t>(capacity), Set::max_bucket_count());
     return capacity * static_cast<int64_t>(sizeof(int64_t)) +
@@ -80,8 +110,12 @@ Int64DistinctState::ProjectedBytesForCapacity(int64_t capacity) {
 
 int64_t
 Int64DistinctState::MemoryUsageBytes() const {
-    return static_cast<int64_t>(set_.values().capacity() * sizeof(int64_t) +
-                                set_.bucket_count() * sizeof(Set::bucket_type));
+    if (set_ == nullptr) {
+        return 0;
+    }
+    return static_cast<int64_t>(set_->values().capacity() * sizeof(int64_t) +
+                                set_->bucket_count() *
+                                    sizeof(Set::bucket_type));
 }
 
 void
@@ -102,22 +136,32 @@ Int64DistinctState::CheckCancelled() const {
 
 void
 Int64DistinctState::Grow() {
-    const auto size = static_cast<int64_t>(set_.size());
+    const auto size = static_cast<int64_t>(set_->size());
+    // TODO(#53801): InsufficientResource is retriable in
+    // pkg/util/merr/segcore.go; a limit breach is not. Align before QueryNode
+    // wiring.
     if (size >= limits_.max_entries) {
         ThrowInfo(ErrorCode::InsufficientResource,
                   "distinct state exceeds its entry limit: {} distinct values "
                   "allowed",
                   limits_.max_entries);
     }
+    const int64_t max_capacity =
+        std::min(limits_.max_entries, MaxSupportedCapacity());
+    if (size >= max_capacity) {
+        ThrowInfo(ErrorCode::InsufficientResource,
+                  "distinct state exceeds its supported capacity: {} distinct "
+                  "values allowed",
+                  max_capacity);
+    }
 
-    // Double the reservation, clamped to the entry limit.
+    // Double the reservation, clamped to the capacity.
     int64_t target = kInitialCapacity;
     if (reserved_capacity_ > 0) {
-        target = reserved_capacity_ > limits_.max_entries / 2
-                     ? limits_.max_entries
-                     : reserved_capacity_ * 2;
+        target = reserved_capacity_ > max_capacity / 2 ? max_capacity
+                                                       : reserved_capacity_ * 2;
     }
-    target = std::min(target, limits_.max_entries);
+    target = std::min(target, max_capacity);
 
     if (ProjectedBytesForCapacity(target) > limits_.max_memory_bytes) {
         // Use the budget fully before rejecting: find the largest capacity in
@@ -135,6 +179,7 @@ Int64DistinctState::Grow() {
             }
         }
         if (best == 0) {
+            // TODO(#53801): see the entry-limit check above.
             ThrowInfo(ErrorCode::InsufficientResource,
                       "distinct state exceeds its memory limit: {} distinct "
                       "values need more than {} bytes",
@@ -144,7 +189,7 @@ Int64DistinctState::Grow() {
         target = best;
     }
 
-    set_.reserve(static_cast<size_t>(target));
+    set_->reserve(static_cast<size_t>(target));
     reserved_capacity_ = target;
 }
 
@@ -153,12 +198,8 @@ Int64DistinctState::Fail() noexcept {
     failed_ = true;
     has_null_ = false;
     reserved_capacity_ = 0;
-    try {
-        Set().swap(set_);
-    } catch (...) {
-        // Allocating the empty table failed; drop the values at least.
-        set_.clear();
-    }
+    // Frees the values and the buckets; allocates nothing.
+    set_.reset();
 }
 
 void
@@ -198,14 +239,19 @@ Int64DistinctState::AddBatch(const int64_t* values,
                 continue;
             }
             const int64_t value = values[row];
-            if (static_cast<int64_t>(set_.size()) == reserved_capacity_) {
-                if (set_.contains(value)) {
+            if (static_cast<int64_t>(set_->size()) == reserved_capacity_) {
+                if (set_->contains(value)) {
                     continue;
                 }
                 Grow();
             }
-            set_.insert(value);
+            set_->insert(value);
         }
+    } catch (const std::bad_alloc& e) {
+        Fail();
+        ThrowInfo(ErrorCode::MemAllocateFailed,
+                  "distinct state ran out of memory: {}",
+                  e.what());
     } catch (...) {
         Fail();
         throw;
@@ -215,13 +261,13 @@ Int64DistinctState::AddBatch(const int64_t* values,
 int64_t
 Int64DistinctState::DistinctCount() const {
     CheckUsable();
-    return static_cast<int64_t>(set_.size()) + (has_null_ ? 1 : 0);
+    return static_cast<int64_t>(set_->size()) + (has_null_ ? 1 : 0);
 }
 
 int64_t
 Int64DistinctState::NonNullCount() const {
     CheckUsable();
-    return static_cast<int64_t>(set_.size());
+    return static_cast<int64_t>(set_->size());
 }
 
 bool
@@ -233,14 +279,14 @@ Int64DistinctState::HasNull() const {
 const std::vector<int64_t>&
 Int64DistinctState::Values() const {
     CheckUsable();
-    return set_.values();
+    return set_->values();
 }
 
 Int64DistinctSnapshot
 Int64DistinctState::ExportSnapshot() const {
     CheckUsable();
     Int64DistinctSnapshot snapshot;
-    snapshot.values = set_.values();
+    snapshot.values = set_->values();
     std::sort(snapshot.values.begin(), snapshot.values.end());
     snapshot.has_null = has_null_;
     return snapshot;

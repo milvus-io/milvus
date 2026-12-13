@@ -18,6 +18,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "ankerl/unordered_dense.h"
@@ -32,7 +33,12 @@ namespace milvus::exec {
 // Resource limits of one Int64DistinctState. Both limits are hard: a batch
 // that would need more is rejected with ErrorCode::InsufficientResource; the
 // state is never truncated. NULL is kept as a flag and counts against neither
-// limit.
+// limit. Independently of max_entries, the state never holds more than
+// Int64DistinctState::MaxSupportedCapacity() values.
+//
+// TODO(#53801): InsufficientResource is classified as retriable in
+// pkg/util/merr/segcore.go, but a limit breach is deterministic. Align it to a
+// non-retriable classification before wiring this state into QueryNode.
 struct Int64DistinctStateLimits {
     // Maximum number of distinct non-NULL values held.
     int64_t max_entries;
@@ -57,10 +63,11 @@ struct Int64DistinctSnapshot {
 // single-threaded building block: it has no knowledge of plans, segments,
 // or the distributed reduce, and is not thread-safe.
 //
-// Failure is explicit. If a batch exceeds a limit, or the operation is
-// cancelled, AddBatch throws, releases the table memory, and the state
-// becomes unusable: every later call except MemoryUsageBytes() and Failed()
-// throws, so a partial result can never be read as an exact one.
+// Failure is explicit. If a batch exceeds a limit, runs out of memory
+// (ErrorCode::MemAllocateFailed) or is cancelled, AddBatch throws, releases
+// the table memory, and the state becomes unusable: every later call except
+// MemoryUsageBytes() and Failed() throws, so a partial result can never be
+// read as an exact one. A moved-from state is unusable in the same way.
 class Int64DistinctState {
  public:
     // Rows between two cancellation checks inside one batch.
@@ -76,9 +83,11 @@ class Int64DistinctState {
     Int64DistinctState(const Int64DistinctState&) = delete;
     Int64DistinctState&
     operator=(const Int64DistinctState&) = delete;
-    Int64DistinctState(Int64DistinctState&&) = default;
+    // The moved-from state releases its table and becomes unusable, as after
+    // a failed AddBatch.
+    Int64DistinctState(Int64DistinctState&& other) noexcept;
     Int64DistinctState&
-    operator=(Int64DistinctState&&) = default;
+    operator=(Int64DistinctState&& other) noexcept;
     ~Int64DistinctState() = default;
 
     // Adds rows [0, num_rows) of one batch.
@@ -128,8 +137,15 @@ class Int64DistinctState {
     // Bytes the hash table reserves for `capacity` values. Exposed so tests
     // and callers can size limits; MemoryUsageBytes() equals this for the
     // capacity reserved by the state.
+    // capacity must be at most MaxSupportedCapacity().
     static int64_t
     ProjectedBytesForCapacity(int64_t capacity);
+
+    // Largest number of values the table supports. Above it, the table's
+    // bucket sizing overflows (it needs more than max_bucket_count() buckets
+    // at the maximum load factor).
+    static int64_t
+    MaxSupportedCapacity();
 
     bool
     Failed() const {
@@ -160,7 +176,10 @@ class Int64DistinctState {
 
     Int64DistinctStateLimits limits_;
     milvus::OpContext* op_ctx_;
-    Set set_;
+    // Null once the state failed or was moved from. Held by pointer so that
+    // releasing or moving the table never allocates: Set's own move leaves
+    // the source with freshly allocated buckets.
+    std::unique_ptr<Set> set_;
     // Values the table can hold without a reallocation.
     int64_t reserved_capacity_ = 0;
     bool has_null_ = false;

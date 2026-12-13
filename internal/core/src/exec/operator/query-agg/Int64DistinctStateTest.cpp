@@ -21,6 +21,7 @@
 #include <functional>
 #include <limits>
 #include <random>
+#include <utility>
 #include <vector>
 
 #include <folly/CancellationToken.h>
@@ -303,8 +304,8 @@ TEST(Int64DistinctStateTest, EntryLimitIsExplicit) {
                   Add(state, Batch{{1}, {}, {}});
               }),
               ErrorCode::UnexpectedError);
-    EXPECT_EQ(state.MemoryUsageBytes(),
-              Int64DistinctState::ProjectedBytesForCapacity(0));
+    // The table is released entirely, buckets included.
+    EXPECT_EQ(state.MemoryUsageBytes(), 0);
 }
 
 TEST(Int64DistinctStateTest, ZeroEntryLimitAcceptsOnlyNullAndExcluded) {
@@ -404,8 +405,7 @@ TEST(Int64DistinctStateTest, CancellationReleasesState) {
     EXPECT_EQ(CodeOf([&] { state.AddBatch(nullptr, 0, nullptr, nullptr); }),
               ErrorCode::FollyCancel);
     EXPECT_TRUE(state.Failed());
-    EXPECT_EQ(state.MemoryUsageBytes(),
-              Int64DistinctState::ProjectedBytesForCapacity(0));
+    EXPECT_EQ(state.MemoryUsageBytes(), 0);
 }
 
 TEST(Int64DistinctStateTest, RejectsMalformedBatches) {
@@ -467,6 +467,125 @@ TEST(Int64DistinctStateTest, SnapshotReingestsAsUnion) {
     EXPECT_EQ(merged.ExportSnapshot().values, (std::vector<int64_t>{1, 2, 3}));
     EXPECT_EQ(merged.NonNullCount(), 3);
     EXPECT_EQ(merged.DistinctCount(), 4);
+}
+
+// A moved-from state is unusable, so it can never bypass the limits with a
+// stale reservation; the moved-to state carries on with the values and limits.
+TEST(Int64DistinctStateTest, MoveLeavesSourceUnusable) {
+    Int64DistinctState source({4, kInt64Max});
+    Add(source, Batch{{1, 2, 0}, {true, true, false}, {}});
+    const int64_t reserved = source.MemoryUsageBytes();
+
+    Int64DistinctState moved(std::move(source));
+    EXPECT_TRUE(source.Failed());
+    EXPECT_EQ(source.MemoryUsageBytes(), 0);
+    EXPECT_EQ(CodeOf([&] {
+                  Add(source, Batch{{5, 6, 7, 8, 9}, {}, {}});
+              }),
+              ErrorCode::UnexpectedError);
+    EXPECT_EQ(CodeOf([&] { source.DistinctCount(); }),
+              ErrorCode::UnexpectedError);
+
+    EXPECT_FALSE(moved.Failed());
+    EXPECT_EQ(moved.MemoryUsageBytes(), reserved);
+    EXPECT_EQ(moved.DistinctCount(), 3);
+    Add(moved, Batch{{3, 4}, {}, {}});
+    EXPECT_EQ(CodeOf([&] {
+                  Add(moved, Batch{{5}, {}, {}});
+              }),
+              ErrorCode::InsufficientResource);
+
+    Int64DistinctState assigned(Unlimited());
+    Int64DistinctState other({1, kInt64Max});
+    Add(other, Batch{{7}, {}, {}});
+    assigned = std::move(other);
+    EXPECT_TRUE(other.Failed());
+    EXPECT_EQ(other.MemoryUsageBytes(), 0);
+    EXPECT_EQ(assigned.ExportSnapshot().values, (std::vector<int64_t>{7}));
+    // The limits move with the values.
+    EXPECT_EQ(CodeOf([&] {
+                  Add(assigned, Batch{{8}, {}, {}});
+              }),
+              ErrorCode::InsufficientResource);
+}
+
+// The table's bucket sizing caps how many values it can hold. Projections stop
+// there instead of returning an INT64_MAX sentinel that an INT64_MAX memory
+// budget would accept.
+TEST(Int64DistinctStateTest, CapacityIsBoundedByTheTable) {
+    const int64_t max_capacity = Int64DistinctState::MaxSupportedCapacity();
+    EXPECT_GT(max_capacity, 0);
+    EXPECT_LE(static_cast<uint64_t>(max_capacity),
+              ankerl::unordered_dense::set<int64_t>::max_bucket_count());
+    const int64_t max_bytes =
+        Int64DistinctState::ProjectedBytesForCapacity(max_capacity);
+    EXPECT_GT(max_bytes, max_capacity * static_cast<int64_t>(sizeof(int64_t)));
+    EXPECT_LT(max_bytes, kInt64Max);
+    EXPECT_EQ(
+        CodeOf([&] {
+            Int64DistinctState::ProjectedBytesForCapacity(max_capacity + 1);
+        }),
+        ErrorCode::UnexpectedError);
+}
+
+// Any split of the input, into batches of one state or across states whose
+// snapshots are re-ingested, gives the single-batch result.
+TEST(Int64DistinctStateTest, RandomSplitsMatchSingleInput) {
+    std::mt19937_64 rng(53801);
+    for (int round = 0; round < 50; ++round) {
+        std::uniform_int_distribution<int64_t> rows(0, 4000);
+        std::uniform_int_distribution<int64_t> domain(2, 3000);
+        const Batch input = RandomBatch(rng, rows(rng), domain(rng), 0.1, 0.3);
+        const auto n = static_cast<int64_t>(input.values.size());
+
+        Int64DistinctState whole(Unlimited());
+        Add(whole, input);
+        const auto expected = whole.ExportSnapshot();
+
+        // Random cut points split the rows into contiguous batches.
+        std::uniform_int_distribution<int64_t> cut_count(0, 6);
+        std::uniform_int_distribution<int64_t> cut_at(0, n);
+        std::vector<int64_t> cuts = {0, n};
+        for (int64_t c = cut_count(rng); c > 0; --c) {
+            cuts.push_back(cut_at(rng));
+        }
+        std::sort(cuts.begin(), cuts.end());
+        auto slice = [&](int64_t from, int64_t to) {
+            Batch part;
+            part.values.assign(input.values.begin() + from,
+                               input.values.begin() + to);
+            if (!input.valid.empty()) {
+                part.valid.assign(input.valid.begin() + from,
+                                  input.valid.begin() + to);
+            }
+            if (!input.excluded.empty()) {
+                part.excluded.assign(input.excluded.begin() + from,
+                                     input.excluded.begin() + to);
+            }
+            return part;
+        };
+
+        Int64DistinctState batched(Unlimited());
+        Int64DistinctState merged(Unlimited());
+        for (size_t i = 0; i + 1 < cuts.size(); ++i) {
+            const Batch part = slice(cuts[i], cuts[i + 1]);
+            Add(batched, part);
+
+            Int64DistinctState piece(Unlimited());
+            Add(piece, part);
+            const auto snapshot = piece.ExportSnapshot();
+            Add(merged, Batch{snapshot.values, {}, {}});
+            if (snapshot.has_null) {
+                Add(merged, Batch{{0}, {false}, {}});
+            }
+        }
+
+        for (const auto* state : {&batched, &merged}) {
+            const auto actual = state->ExportSnapshot();
+            EXPECT_EQ(actual.values, expected.values);
+            EXPECT_EQ(actual.has_null, expected.has_null);
+        }
+    }
 }
 
 }  // namespace milvus::exec
