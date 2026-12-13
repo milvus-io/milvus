@@ -6742,6 +6742,50 @@ func TestUpsertTask_queryPreExecute_NullableFields(t *testing.T) {
 	assert.Equal(t, []float32{303, 303, 303, 303, 304, 304, 304, 304}, task4b.insertFieldData[2].GetVectors().GetFloatVector().GetData())
 }
 
+func TestPartialUpsertOmittedSmallIntegers(t *testing.T) {
+	// The existing row keeps its values. The new row needs a null and a default.
+	schema := mustNewSchemaInfo(&schemapb.CollectionSchema{
+		Name: "small_ints",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{FieldID: 101, Name: "rating", DataType: schemapb.DataType_Int8, Nullable: true},
+			{FieldID: 102, Name: "level", DataType: schemapb.DataType_Int16,
+				DefaultValue: &schemapb.ValueField{Data: &schemapb.ValueField_IntData{IntData: 300}}},
+		},
+	})
+	fields := []*schemapb.FieldData{partialUpdateCASPKFieldData([]int64{1, 2})}
+	task := &UpsertTask{
+		ctx: context.Background(), schema: schema, node: &mockUpsertNode{},
+		req: &milvuspb.UpsertRequest{FieldsData: fields, NumRows: 2, PartialUpdate: true},
+		upsertMsg: &msgstream.UpsertMsg{InsertMsg: &msgstream.InsertMsg{InsertRequest: &msgpb.InsertRequest{
+			FieldsData: fields, NumRows: 2, Version: msgpb.InsertDataVersion_ColumnBased,
+		}}},
+	}
+	existing := &milvuspb.QueryResults{Status: merr.Success(), FieldsData: []*schemapb.FieldData{partialUpdateCASPKFieldData([]int64{1})}}
+	for i, value := range []int32{-8, 500} {
+		field := schema.Fields[i+1]
+		existing.FieldsData = append(existing.FieldsData, &schemapb.FieldData{
+			FieldId: field.FieldID, FieldName: field.Name, Type: field.DataType,
+			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+				ValidData: []bool{true},
+				Data:      &schemapb.ScalarField_IntData{IntData: &schemapb.IntArray{Data: []int32{value}}},
+			}},
+		})
+	}
+	read := mockey.Mock(retrieveByPKs).Return(existing, segcore.StorageCost{}, nil).Build()
+	defer read.UnPatch()
+
+	missing, err := task.queryPreExecute(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, []int{1}, missing)
+	require.Len(t, task.insertFieldData, 3)
+	rating, level := task.insertFieldData[1], task.insertFieldData[2]
+	require.Equal(t, []int32{-8}, rating.GetScalars().GetIntData().GetData())
+	require.Equal(t, []bool{true, false}, typeutil.GetFieldDataValidData(rating))
+	require.NoError(t, fieldvalidator.NewValidateUtil().Validate(task.insertFieldData, schema.SchemaHelper, 2))
+	require.Equal(t, []int32{500, 300}, level.GetScalars().GetIntData().GetData())
+}
+
 func TestUpsertTask_GenNullableFieldData(t *testing.T) {
 	upsertIDSize := 5
 
@@ -6751,6 +6795,8 @@ func TestUpsertTask_GenNullableFieldData(t *testing.T) {
 			dataType schemapb.DataType
 		}{
 			{"Bool", schemapb.DataType_Bool},
+			{"Int8", schemapb.DataType_Int8},
+			{"Int16", schemapb.DataType_Int16},
 			{"Int32", schemapb.DataType_Int32},
 			{"Int64", schemapb.DataType_Int64},
 			{"Float", schemapb.DataType_Float},
