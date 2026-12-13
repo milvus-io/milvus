@@ -257,6 +257,48 @@ func TestKnowhereConfig_MergeWithResource(t *testing.T) {
 	}
 }
 
+func TestKnowhereConfig_PartitionKeyIsolationMinRows(t *testing.T) {
+	bt := NewBaseTable(SkipRemote(true))
+	cfg := &knowhereConfig{}
+	cfg.init(bt)
+	const key = "partition_key_isolation_min_rows"
+
+	for _, value := range []string{"", "1", "128", "2147483647"} {
+		t.Run(value, func(t *testing.T) {
+			input := map[string]string{common.IndexTypeKey: "HNSW"}
+			if value != "" {
+				input[key] = value
+			}
+			merged, err := cfg.MergeIndexParams("HNSW", BuildStage, input)
+			assert.NoError(t, err)
+			if value == "" {
+				assert.NotContains(t, merged, key)
+			} else {
+				assert.Equal(t, value, merged[key])
+			}
+			pairs := []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}}
+			if value != "" {
+				pairs = append(pairs, &commonpb.KeyValuePair{Key: key, Value: value})
+			}
+			forwarded, err := cfg.UpdateIndexParams("HNSW", BuildStage, pairs)
+			assert.NoError(t, err)
+			assert.Equal(t, value, GetKeyFromSlice(forwarded, key))
+			if value == "" {
+				for _, pair := range forwarded {
+					assert.NotEqual(t, key, pair.Key)
+				}
+			}
+		})
+	}
+	bt.Save("knowhere.HNSW.build."+key, "128")
+	merged, err := cfg.MergeIndexParams("HNSW", BuildStage, map[string]string{key: "1"})
+	assert.NoError(t, err)
+	assert.Equal(t, "1", merged[key], "the user's threshold must override the server setting")
+	forwarded, err := cfg.UpdateIndexParams("HNSW", BuildStage, []*commonpb.KeyValuePair{{Key: key, Value: "1"}})
+	assert.NoError(t, err)
+	assert.Equal(t, "1", GetKeyFromSlice(forwarded, key))
+}
+
 func TestGetKeyFromSlice(t *testing.T) {
 	indexParams := []*commonpb.KeyValuePair{
 		{Key: "key1", Value: "value1"},

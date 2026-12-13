@@ -137,6 +137,35 @@ class BuildSessionTest : public ::testing::Test {
     std::shared_ptr<storage::LocalDirectory> remote_;
 };
 
+TEST_F(BuildSessionTest,
+       HnswPartitionKeyIsolationThresholdReachesBuildRequest) {
+    const std::string key = "partition_key_isolation_min_rows";
+    for (const std::string value : {"", "1", "128"}) {
+        auto info = BuildInfo(schemapb::DataType::FloatVector, "HNSW", 420, 3);
+        info.set_dim(4);
+        info.set_current_index_version(
+            knowhere::Version::GetCurrentVersion().VersionNumber());
+        info.set_partition_key_isolation(true);
+        auto* dim = info.mutable_field_schema()->add_type_params();
+        dim->set_key("dim");
+        dim->set_value("4");
+        if (!value.empty()) {
+            auto* param = info.add_index_params();
+            param->set_key(key);
+            param->set_value(value);
+        }
+        auto prepared = AdaptBuildIndexInfo(info, BuildPurpose::VectorIndex);
+        EXPECT_TRUE(
+            prepared.request.params.at("partition_key_isolation").get<bool>());
+        if (value.empty()) {
+            EXPECT_FALSE(prepared.request.params.contains(key));
+        } else {
+            EXPECT_EQ(prepared.request.params.at(key).get<std::string>(),
+                      value);
+        }
+    }
+}
+
 TEST_F(BuildSessionTest, ScalarAndTextManifestInputsKeepTalonConfiguration) {
     for (const uint32_t stages : {uint32_t{0}, uint32_t{1}, UINT32_MAX}) {
         for (auto purpose :

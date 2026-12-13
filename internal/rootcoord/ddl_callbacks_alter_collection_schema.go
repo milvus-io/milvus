@@ -36,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/timestamptz"
@@ -223,6 +224,9 @@ func (c *Core) prepareBoundFieldIndex(ctx context.Context, coll *model.Collectio
 	if err != nil {
 		return nil, err
 	}
+	_, userIsolationMinRowsSpecified := indexParamsMap[indexparams.PartitionKeyIsolationMinRowsKey]
+	// AutoIndex rejects user build options; options in a resolved auto config come from the server.
+	userIsolationMinRowsSpecified = userIsolationMinRowsSpecified && !autoResolved
 	// The index type must have a registered checker — an unknown type would pass
 	// structural validation, get persisted via the ack callback, and then never
 	// build. Proxy already rejects this, but the check must live pre-broadcast
@@ -251,6 +255,12 @@ func (c *Core) prepareBoundFieldIndex(ctx context.Context, coll *model.Collectio
 	// Full field-aware validation (params size, dimension fill+match, data-type
 	// compatibility, train params), identical to the create_index path — an index
 	// that cannot build must never be persisted through the ack callback.
+	if err := indexparams.ValidatePartitionKeyIsolationIndexParams(indexParamsMap, plan.Field.GetDataType(), coll.Properties); err != nil {
+		if !userIsolationMinRowsSpecified {
+			return nil, merr.WrapErrAsSysError(merr.Wrap(err, "invalid server partition-key grouping configuration"))
+		}
+		return nil, err
+	}
 	if err := indexparamcheck.ValidateFieldIndexParams(plan.Field, indexParamsMap); err != nil {
 		return nil, err
 	}
