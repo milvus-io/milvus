@@ -380,53 +380,6 @@ func (_c *DataCoordCatalog_CreateSegmentIndex_Call) RunAndReturn(run func(contex
 	return _c
 }
 
-// DropChannel provides a mock function with given fields: ctx, channel
-func (_m *DataCoordCatalog) DropChannel(ctx context.Context, channel string) error {
-	ret := _m.Called(ctx, channel)
-
-	if len(ret) == 0 {
-		panic("no return value specified for DropChannel")
-	}
-
-	var r0 error
-	if rf, ok := ret.Get(0).(func(context.Context, string) error); ok {
-		r0 = rf(ctx, channel)
-	} else {
-		r0 = ret.Error(0)
-	}
-
-	return r0
-}
-
-// DataCoordCatalog_DropChannel_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'DropChannel'
-type DataCoordCatalog_DropChannel_Call struct {
-	*mock.Call
-}
-
-// DropChannel is a helper method to define mock.On call
-//   - ctx context.Context
-//   - channel string
-func (_e *DataCoordCatalog_Expecter) DropChannel(ctx interface{}, channel interface{}) *DataCoordCatalog_DropChannel_Call {
-	return &DataCoordCatalog_DropChannel_Call{Call: _e.mock.On("DropChannel", ctx, channel)}
-}
-
-func (_c *DataCoordCatalog_DropChannel_Call) Run(run func(ctx context.Context, channel string)) *DataCoordCatalog_DropChannel_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context), args[1].(string))
-	})
-	return _c
-}
-
-func (_c *DataCoordCatalog_DropChannel_Call) Return(_a0 error) *DataCoordCatalog_DropChannel_Call {
-	_c.Call.Return(_a0)
-	return _c
-}
-
-func (_c *DataCoordCatalog_DropChannel_Call) RunAndReturn(run func(context.Context, string) error) *DataCoordCatalog_DropChannel_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
 // DropChannelCheckpoint provides a mock function with given fields: ctx, vChannel
 func (_m *DataCoordCatalog) DropChannelCheckpoint(ctx context.Context, vChannel string) error {
 	ret := _m.Called(ctx, vChannel)
@@ -758,6 +711,53 @@ func (_c *DataCoordCatalog_DropExportSnapshotJob_Call) RunAndReturn(run func(con
 	return _c
 }
 
+// DropExportSnapshotTasks provides a mock function with given fields: ctx, jobID
+func (_m *DataCoordCatalog) DropExportSnapshotTasks(ctx context.Context, jobID int64) error {
+	ret := _m.Called(ctx, jobID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for DropExportSnapshotTasks")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(context.Context, int64) error); ok {
+		r0 = rf(ctx, jobID)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// DataCoordCatalog_DropExportSnapshotTasks_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'DropExportSnapshotTasks'
+type DataCoordCatalog_DropExportSnapshotTasks_Call struct {
+	*mock.Call
+}
+
+// DropExportSnapshotTasks is a helper method to define mock.On call
+//   - ctx context.Context
+//   - jobID int64
+func (_e *DataCoordCatalog_Expecter) DropExportSnapshotTasks(ctx interface{}, jobID interface{}) *DataCoordCatalog_DropExportSnapshotTasks_Call {
+	return &DataCoordCatalog_DropExportSnapshotTasks_Call{Call: _e.mock.On("DropExportSnapshotTasks", ctx, jobID)}
+}
+
+func (_c *DataCoordCatalog_DropExportSnapshotTasks_Call) Run(run func(ctx context.Context, jobID int64)) *DataCoordCatalog_DropExportSnapshotTasks_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(int64))
+	})
+	return _c
+}
+
+func (_c *DataCoordCatalog_DropExportSnapshotTasks_Call) Return(_a0 error) *DataCoordCatalog_DropExportSnapshotTasks_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *DataCoordCatalog_DropExportSnapshotTasks_Call) RunAndReturn(run func(context.Context, int64) error) *DataCoordCatalog_DropExportSnapshotTasks_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // DropImportJob provides a mock function with given fields: ctx, jobID
 func (_m *DataCoordCatalog) DropImportJob(ctx context.Context, jobID int64) error {
 	ret := _m.Called(ctx, jobID)
@@ -848,6 +848,53 @@ func (_c *DataCoordCatalog_DropImportTask_Call) Return(_a0 error) *DataCoordCata
 }
 
 func (_c *DataCoordCatalog_DropImportTask_Call) RunAndReturn(run func(context.Context, int64) error) *DataCoordCatalog_DropImportTask_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// DropImportTaskV3 provides a mock function with given fields: ctx, taskID
+func (_m *DataCoordCatalog) DropImportTaskV3(ctx context.Context, taskID int64) error {
+	ret := _m.Called(ctx, taskID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for DropImportTaskV3")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(context.Context, int64) error); ok {
+		r0 = rf(ctx, taskID)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// DataCoordCatalog_DropImportTaskV3_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'DropImportTaskV3'
+type DataCoordCatalog_DropImportTaskV3_Call struct {
+	*mock.Call
+}
+
+// DropImportTaskV3 is a helper method to define mock.On call
+//   - ctx context.Context
+//   - taskID int64
+func (_e *DataCoordCatalog_Expecter) DropImportTaskV3(ctx interface{}, taskID interface{}) *DataCoordCatalog_DropImportTaskV3_Call {
+	return &DataCoordCatalog_DropImportTaskV3_Call{Call: _e.mock.On("DropImportTaskV3", ctx, taskID)}
+}
+
+func (_c *DataCoordCatalog_DropImportTaskV3_Call) Run(run func(ctx context.Context, taskID int64)) *DataCoordCatalog_DropImportTaskV3_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(int64))
+	})
+	return _c
+}
+
+func (_c *DataCoordCatalog_DropImportTaskV3_Call) Return(_a0 error) *DataCoordCatalog_DropImportTaskV3_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *DataCoordCatalog_DropImportTaskV3_Call) RunAndReturn(run func(context.Context, int64) error) *DataCoordCatalog_DropImportTaskV3_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -947,6 +994,100 @@ func (_c *DataCoordCatalog_DropPreImportTask_Call) RunAndReturn(run func(context
 	return _c
 }
 
+// DropPreImportTaskV3 provides a mock function with given fields: ctx, taskID
+func (_m *DataCoordCatalog) DropPreImportTaskV3(ctx context.Context, taskID int64) error {
+	ret := _m.Called(ctx, taskID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for DropPreImportTaskV3")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(context.Context, int64) error); ok {
+		r0 = rf(ctx, taskID)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// DataCoordCatalog_DropPreImportTaskV3_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'DropPreImportTaskV3'
+type DataCoordCatalog_DropPreImportTaskV3_Call struct {
+	*mock.Call
+}
+
+// DropPreImportTaskV3 is a helper method to define mock.On call
+//   - ctx context.Context
+//   - taskID int64
+func (_e *DataCoordCatalog_Expecter) DropPreImportTaskV3(ctx interface{}, taskID interface{}) *DataCoordCatalog_DropPreImportTaskV3_Call {
+	return &DataCoordCatalog_DropPreImportTaskV3_Call{Call: _e.mock.On("DropPreImportTaskV3", ctx, taskID)}
+}
+
+func (_c *DataCoordCatalog_DropPreImportTaskV3_Call) Run(run func(ctx context.Context, taskID int64)) *DataCoordCatalog_DropPreImportTaskV3_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(int64))
+	})
+	return _c
+}
+
+func (_c *DataCoordCatalog_DropPreImportTaskV3_Call) Return(_a0 error) *DataCoordCatalog_DropPreImportTaskV3_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *DataCoordCatalog_DropPreImportTaskV3_Call) RunAndReturn(run func(context.Context, int64) error) *DataCoordCatalog_DropPreImportTaskV3_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// DropReshardTask provides a mock function with given fields: ctx, taskID
+func (_m *DataCoordCatalog) DropReshardTask(ctx context.Context, taskID int64) error {
+	ret := _m.Called(ctx, taskID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for DropReshardTask")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(context.Context, int64) error); ok {
+		r0 = rf(ctx, taskID)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// DataCoordCatalog_DropReshardTask_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'DropReshardTask'
+type DataCoordCatalog_DropReshardTask_Call struct {
+	*mock.Call
+}
+
+// DropReshardTask is a helper method to define mock.On call
+//   - ctx context.Context
+//   - taskID int64
+func (_e *DataCoordCatalog_Expecter) DropReshardTask(ctx interface{}, taskID interface{}) *DataCoordCatalog_DropReshardTask_Call {
+	return &DataCoordCatalog_DropReshardTask_Call{Call: _e.mock.On("DropReshardTask", ctx, taskID)}
+}
+
+func (_c *DataCoordCatalog_DropReshardTask_Call) Run(run func(ctx context.Context, taskID int64)) *DataCoordCatalog_DropReshardTask_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(int64))
+	})
+	return _c
+}
+
+func (_c *DataCoordCatalog_DropReshardTask_Call) Return(_a0 error) *DataCoordCatalog_DropReshardTask_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *DataCoordCatalog_DropReshardTask_Call) RunAndReturn(run func(context.Context, int64) error) *DataCoordCatalog_DropReshardTask_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // DropSegment provides a mock function with given fields: ctx, segment
 func (_m *DataCoordCatalog) DropSegment(ctx context.Context, segment *datapb.SegmentInfo) error {
 	ret := _m.Called(ctx, segment)
@@ -990,53 +1131,6 @@ func (_c *DataCoordCatalog_DropSegment_Call) Return(_a0 error) *DataCoordCatalog
 }
 
 func (_c *DataCoordCatalog_DropSegment_Call) RunAndReturn(run func(context.Context, *datapb.SegmentInfo) error) *DataCoordCatalog_DropSegment_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
-// DropSegmentChangeGroups provides a mock function with given fields: ctx, collectionID
-func (_m *DataCoordCatalog) DropSegmentChangeGroups(ctx context.Context, collectionID int64) error {
-	ret := _m.Called(ctx, collectionID)
-
-	if len(ret) == 0 {
-		panic("no return value specified for DropSegmentChangeGroups")
-	}
-
-	var r0 error
-	if rf, ok := ret.Get(0).(func(context.Context, int64) error); ok {
-		r0 = rf(ctx, collectionID)
-	} else {
-		r0 = ret.Error(0)
-	}
-
-	return r0
-}
-
-// DataCoordCatalog_DropSegmentChangeGroups_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'DropSegmentChangeGroups'
-type DataCoordCatalog_DropSegmentChangeGroups_Call struct {
-	*mock.Call
-}
-
-// DropSegmentChangeGroups is a helper method to define mock.On call
-//   - ctx context.Context
-//   - collectionID int64
-func (_e *DataCoordCatalog_Expecter) DropSegmentChangeGroups(ctx interface{}, collectionID interface{}) *DataCoordCatalog_DropSegmentChangeGroups_Call {
-	return &DataCoordCatalog_DropSegmentChangeGroups_Call{Call: _e.mock.On("DropSegmentChangeGroups", ctx, collectionID)}
-}
-
-func (_c *DataCoordCatalog_DropSegmentChangeGroups_Call) Run(run func(ctx context.Context, collectionID int64)) *DataCoordCatalog_DropSegmentChangeGroups_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context), args[1].(int64))
-	})
-	return _c
-}
-
-func (_c *DataCoordCatalog_DropSegmentChangeGroups_Call) Return(_a0 error) *DataCoordCatalog_DropSegmentChangeGroups_Call {
-	_c.Call.Return(_a0)
-	return _c
-}
-
-func (_c *DataCoordCatalog_DropSegmentChangeGroups_Call) RunAndReturn(run func(context.Context, int64) error) *DataCoordCatalog_DropSegmentChangeGroups_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -1234,6 +1328,73 @@ func (_c *DataCoordCatalog_GcConfirm_Call) RunAndReturn(run func(context.Context
 	return _c
 }
 
+// Get provides a mock function with given fields: ctx, t, coordinate
+func (_m *DataCoordCatalog) Get(ctx context.Context, t *metastore.ModelType, coordinate []string) (interface{}, metastore.Revision, error) {
+	ret := _m.Called(ctx, t, coordinate)
+
+	if len(ret) == 0 {
+		panic("no return value specified for Get")
+	}
+
+	var r0 interface{}
+	var r1 metastore.Revision
+	var r2 error
+	if rf, ok := ret.Get(0).(func(context.Context, *metastore.ModelType, []string) (interface{}, metastore.Revision, error)); ok {
+		return rf(ctx, t, coordinate)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, *metastore.ModelType, []string) interface{}); ok {
+		r0 = rf(ctx, t, coordinate)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(interface{})
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(context.Context, *metastore.ModelType, []string) metastore.Revision); ok {
+		r1 = rf(ctx, t, coordinate)
+	} else {
+		r1 = ret.Get(1).(metastore.Revision)
+	}
+
+	if rf, ok := ret.Get(2).(func(context.Context, *metastore.ModelType, []string) error); ok {
+		r2 = rf(ctx, t, coordinate)
+	} else {
+		r2 = ret.Error(2)
+	}
+
+	return r0, r1, r2
+}
+
+// DataCoordCatalog_Get_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'Get'
+type DataCoordCatalog_Get_Call struct {
+	*mock.Call
+}
+
+// Get is a helper method to define mock.On call
+//   - ctx context.Context
+//   - t *metastore.ModelType
+//   - coordinate []string
+func (_e *DataCoordCatalog_Expecter) Get(ctx interface{}, t interface{}, coordinate interface{}) *DataCoordCatalog_Get_Call {
+	return &DataCoordCatalog_Get_Call{Call: _e.mock.On("Get", ctx, t, coordinate)}
+}
+
+func (_c *DataCoordCatalog_Get_Call) Run(run func(ctx context.Context, t *metastore.ModelType, coordinate []string)) *DataCoordCatalog_Get_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(*metastore.ModelType), args[2].([]string))
+	})
+	return _c
+}
+
+func (_c *DataCoordCatalog_Get_Call) Return(_a0 interface{}, _a1 metastore.Revision, _a2 error) *DataCoordCatalog_Get_Call {
+	_c.Call.Return(_a0, _a1, _a2)
+	return _c
+}
+
+func (_c *DataCoordCatalog_Get_Call) RunAndReturn(run func(context.Context, *metastore.ModelType, []string) (interface{}, metastore.Revision, error)) *DataCoordCatalog_Get_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // GetCurrentPartitionStatsVersion provides a mock function with given fields: ctx, collID, partID, vChannel
 func (_m *DataCoordCatalog) GetCurrentPartitionStatsVersion(ctx context.Context, collID int64, partID int64, vChannel string) (int64, error) {
 	ret := _m.Called(ctx, collID, partID, vChannel)
@@ -1293,29 +1454,27 @@ func (_c *DataCoordCatalog_GetCurrentPartitionStatsVersion_Call) RunAndReturn(ru
 	return _c
 }
 
-// ListAnalyzeTasks provides a mock function with given fields: ctx
-func (_m *DataCoordCatalog) ListAnalyzeTasks(ctx context.Context) ([]*indexpb.AnalyzeTask, error) {
-	ret := _m.Called(ctx)
+// List provides a mock function with given fields: ctx, t, coordinate, opts
+func (_m *DataCoordCatalog) List(ctx context.Context, t *metastore.ModelType, coordinate []string, opts metastore.ListOptions) (metastore.ListResult, error) {
+	ret := _m.Called(ctx, t, coordinate, opts)
 
 	if len(ret) == 0 {
-		panic("no return value specified for ListAnalyzeTasks")
+		panic("no return value specified for List")
 	}
 
-	var r0 []*indexpb.AnalyzeTask
+	var r0 metastore.ListResult
 	var r1 error
-	if rf, ok := ret.Get(0).(func(context.Context) ([]*indexpb.AnalyzeTask, error)); ok {
-		return rf(ctx)
+	if rf, ok := ret.Get(0).(func(context.Context, *metastore.ModelType, []string, metastore.ListOptions) (metastore.ListResult, error)); ok {
+		return rf(ctx, t, coordinate, opts)
 	}
-	if rf, ok := ret.Get(0).(func(context.Context) []*indexpb.AnalyzeTask); ok {
-		r0 = rf(ctx)
+	if rf, ok := ret.Get(0).(func(context.Context, *metastore.ModelType, []string, metastore.ListOptions) metastore.ListResult); ok {
+		r0 = rf(ctx, t, coordinate, opts)
 	} else {
-		if ret.Get(0) != nil {
-			r0 = ret.Get(0).([]*indexpb.AnalyzeTask)
-		}
+		r0 = ret.Get(0).(metastore.ListResult)
 	}
 
-	if rf, ok := ret.Get(1).(func(context.Context) error); ok {
-		r1 = rf(ctx)
+	if rf, ok := ret.Get(1).(func(context.Context, *metastore.ModelType, []string, metastore.ListOptions) error); ok {
+		r1 = rf(ctx, t, coordinate, opts)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -1323,30 +1482,33 @@ func (_m *DataCoordCatalog) ListAnalyzeTasks(ctx context.Context) ([]*indexpb.An
 	return r0, r1
 }
 
-// DataCoordCatalog_ListAnalyzeTasks_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ListAnalyzeTasks'
-type DataCoordCatalog_ListAnalyzeTasks_Call struct {
+// DataCoordCatalog_List_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'List'
+type DataCoordCatalog_List_Call struct {
 	*mock.Call
 }
 
-// ListAnalyzeTasks is a helper method to define mock.On call
+// List is a helper method to define mock.On call
 //   - ctx context.Context
-func (_e *DataCoordCatalog_Expecter) ListAnalyzeTasks(ctx interface{}) *DataCoordCatalog_ListAnalyzeTasks_Call {
-	return &DataCoordCatalog_ListAnalyzeTasks_Call{Call: _e.mock.On("ListAnalyzeTasks", ctx)}
+//   - t *metastore.ModelType
+//   - coordinate []string
+//   - opts metastore.ListOptions
+func (_e *DataCoordCatalog_Expecter) List(ctx interface{}, t interface{}, coordinate interface{}, opts interface{}) *DataCoordCatalog_List_Call {
+	return &DataCoordCatalog_List_Call{Call: _e.mock.On("List", ctx, t, coordinate, opts)}
 }
 
-func (_c *DataCoordCatalog_ListAnalyzeTasks_Call) Run(run func(ctx context.Context)) *DataCoordCatalog_ListAnalyzeTasks_Call {
+func (_c *DataCoordCatalog_List_Call) Run(run func(ctx context.Context, t *metastore.ModelType, coordinate []string, opts metastore.ListOptions)) *DataCoordCatalog_List_Call {
 	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context))
+		run(args[0].(context.Context), args[1].(*metastore.ModelType), args[2].([]string), args[3].(metastore.ListOptions))
 	})
 	return _c
 }
 
-func (_c *DataCoordCatalog_ListAnalyzeTasks_Call) Return(_a0 []*indexpb.AnalyzeTask, _a1 error) *DataCoordCatalog_ListAnalyzeTasks_Call {
+func (_c *DataCoordCatalog_List_Call) Return(_a0 metastore.ListResult, _a1 error) *DataCoordCatalog_List_Call {
 	_c.Call.Return(_a0, _a1)
 	return _c
 }
 
-func (_c *DataCoordCatalog_ListAnalyzeTasks_Call) RunAndReturn(run func(context.Context) ([]*indexpb.AnalyzeTask, error)) *DataCoordCatalog_ListAnalyzeTasks_Call {
+func (_c *DataCoordCatalog_List_Call) RunAndReturn(run func(context.Context, *metastore.ModelType, []string, metastore.ListOptions) (metastore.ListResult, error)) *DataCoordCatalog_List_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -1699,6 +1861,65 @@ func (_c *DataCoordCatalog_ListExportSnapshotJobs_Call) RunAndReturn(run func(co
 	return _c
 }
 
+// ListExportSnapshotTasks provides a mock function with given fields: ctx, jobID
+func (_m *DataCoordCatalog) ListExportSnapshotTasks(ctx context.Context, jobID int64) ([]*datapb.SnapshotExportCopyTask, error) {
+	ret := _m.Called(ctx, jobID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ListExportSnapshotTasks")
+	}
+
+	var r0 []*datapb.SnapshotExportCopyTask
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context, int64) ([]*datapb.SnapshotExportCopyTask, error)); ok {
+		return rf(ctx, jobID)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context, int64) []*datapb.SnapshotExportCopyTask); ok {
+		r0 = rf(ctx, jobID)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]*datapb.SnapshotExportCopyTask)
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(context.Context, int64) error); ok {
+		r1 = rf(ctx, jobID)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
+}
+
+// DataCoordCatalog_ListExportSnapshotTasks_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ListExportSnapshotTasks'
+type DataCoordCatalog_ListExportSnapshotTasks_Call struct {
+	*mock.Call
+}
+
+// ListExportSnapshotTasks is a helper method to define mock.On call
+//   - ctx context.Context
+//   - jobID int64
+func (_e *DataCoordCatalog_Expecter) ListExportSnapshotTasks(ctx interface{}, jobID interface{}) *DataCoordCatalog_ListExportSnapshotTasks_Call {
+	return &DataCoordCatalog_ListExportSnapshotTasks_Call{Call: _e.mock.On("ListExportSnapshotTasks", ctx, jobID)}
+}
+
+func (_c *DataCoordCatalog_ListExportSnapshotTasks_Call) Run(run func(ctx context.Context, jobID int64)) *DataCoordCatalog_ListExportSnapshotTasks_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(int64))
+	})
+	return _c
+}
+
+func (_c *DataCoordCatalog_ListExportSnapshotTasks_Call) Return(_a0 []*datapb.SnapshotExportCopyTask, _a1 error) *DataCoordCatalog_ListExportSnapshotTasks_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *DataCoordCatalog_ListExportSnapshotTasks_Call) RunAndReturn(run func(context.Context, int64) ([]*datapb.SnapshotExportCopyTask, error)) *DataCoordCatalog_ListExportSnapshotTasks_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // ListExternalCollectionRefreshJobs provides a mock function with given fields: ctx
 func (_m *DataCoordCatalog) ListExternalCollectionRefreshJobs(ctx context.Context) ([]*datapb.ExternalCollectionRefreshJob, error) {
 	ret := _m.Called(ctx)
@@ -1931,6 +2152,64 @@ func (_c *DataCoordCatalog_ListImportTasks_Call) RunAndReturn(run func(context.C
 	return _c
 }
 
+// ListImportTasksV3 provides a mock function with given fields: ctx
+func (_m *DataCoordCatalog) ListImportTasksV3(ctx context.Context) ([]*datapb.ImportTaskV3, error) {
+	ret := _m.Called(ctx)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ListImportTasksV3")
+	}
+
+	var r0 []*datapb.ImportTaskV3
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context) ([]*datapb.ImportTaskV3, error)); ok {
+		return rf(ctx)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context) []*datapb.ImportTaskV3); ok {
+		r0 = rf(ctx)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]*datapb.ImportTaskV3)
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(context.Context) error); ok {
+		r1 = rf(ctx)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
+}
+
+// DataCoordCatalog_ListImportTasksV3_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ListImportTasksV3'
+type DataCoordCatalog_ListImportTasksV3_Call struct {
+	*mock.Call
+}
+
+// ListImportTasksV3 is a helper method to define mock.On call
+//   - ctx context.Context
+func (_e *DataCoordCatalog_Expecter) ListImportTasksV3(ctx interface{}) *DataCoordCatalog_ListImportTasksV3_Call {
+	return &DataCoordCatalog_ListImportTasksV3_Call{Call: _e.mock.On("ListImportTasksV3", ctx)}
+}
+
+func (_c *DataCoordCatalog_ListImportTasksV3_Call) Run(run func(ctx context.Context)) *DataCoordCatalog_ListImportTasksV3_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context))
+	})
+	return _c
+}
+
+func (_c *DataCoordCatalog_ListImportTasksV3_Call) Return(_a0 []*datapb.ImportTaskV3, _a1 error) *DataCoordCatalog_ListImportTasksV3_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *DataCoordCatalog_ListImportTasksV3_Call) RunAndReturn(run func(context.Context) ([]*datapb.ImportTaskV3, error)) *DataCoordCatalog_ListImportTasksV3_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // ListIndexes provides a mock function with given fields: ctx
 func (_m *DataCoordCatalog) ListIndexes(ctx context.Context) ([]*model.Index, error) {
 	ret := _m.Called(ctx)
@@ -2105,24 +2384,24 @@ func (_c *DataCoordCatalog_ListPreImportTasks_Call) RunAndReturn(run func(contex
 	return _c
 }
 
-// ListSegmentChangeGroups provides a mock function with given fields: ctx
-func (_m *DataCoordCatalog) ListSegmentChangeGroups(ctx context.Context) ([]*model.SegmentChangeGroup, error) {
+// ListPreImportTasksV3 provides a mock function with given fields: ctx
+func (_m *DataCoordCatalog) ListPreImportTasksV3(ctx context.Context) ([]*datapb.PreImportTaskV3, error) {
 	ret := _m.Called(ctx)
 
 	if len(ret) == 0 {
-		panic("no return value specified for ListSegmentChangeGroups")
+		panic("no return value specified for ListPreImportTasksV3")
 	}
 
-	var r0 []*model.SegmentChangeGroup
+	var r0 []*datapb.PreImportTaskV3
 	var r1 error
-	if rf, ok := ret.Get(0).(func(context.Context) ([]*model.SegmentChangeGroup, error)); ok {
+	if rf, ok := ret.Get(0).(func(context.Context) ([]*datapb.PreImportTaskV3, error)); ok {
 		return rf(ctx)
 	}
-	if rf, ok := ret.Get(0).(func(context.Context) []*model.SegmentChangeGroup); ok {
+	if rf, ok := ret.Get(0).(func(context.Context) []*datapb.PreImportTaskV3); ok {
 		r0 = rf(ctx)
 	} else {
 		if ret.Get(0) != nil {
-			r0 = ret.Get(0).([]*model.SegmentChangeGroup)
+			r0 = ret.Get(0).([]*datapb.PreImportTaskV3)
 		}
 	}
 
@@ -2135,30 +2414,88 @@ func (_m *DataCoordCatalog) ListSegmentChangeGroups(ctx context.Context) ([]*mod
 	return r0, r1
 }
 
-// DataCoordCatalog_ListSegmentChangeGroups_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ListSegmentChangeGroups'
-type DataCoordCatalog_ListSegmentChangeGroups_Call struct {
+// DataCoordCatalog_ListPreImportTasksV3_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ListPreImportTasksV3'
+type DataCoordCatalog_ListPreImportTasksV3_Call struct {
 	*mock.Call
 }
 
-// ListSegmentChangeGroups is a helper method to define mock.On call
+// ListPreImportTasksV3 is a helper method to define mock.On call
 //   - ctx context.Context
-func (_e *DataCoordCatalog_Expecter) ListSegmentChangeGroups(ctx interface{}) *DataCoordCatalog_ListSegmentChangeGroups_Call {
-	return &DataCoordCatalog_ListSegmentChangeGroups_Call{Call: _e.mock.On("ListSegmentChangeGroups", ctx)}
+func (_e *DataCoordCatalog_Expecter) ListPreImportTasksV3(ctx interface{}) *DataCoordCatalog_ListPreImportTasksV3_Call {
+	return &DataCoordCatalog_ListPreImportTasksV3_Call{Call: _e.mock.On("ListPreImportTasksV3", ctx)}
 }
 
-func (_c *DataCoordCatalog_ListSegmentChangeGroups_Call) Run(run func(ctx context.Context)) *DataCoordCatalog_ListSegmentChangeGroups_Call {
+func (_c *DataCoordCatalog_ListPreImportTasksV3_Call) Run(run func(ctx context.Context)) *DataCoordCatalog_ListPreImportTasksV3_Call {
 	_c.Call.Run(func(args mock.Arguments) {
 		run(args[0].(context.Context))
 	})
 	return _c
 }
 
-func (_c *DataCoordCatalog_ListSegmentChangeGroups_Call) Return(_a0 []*model.SegmentChangeGroup, _a1 error) *DataCoordCatalog_ListSegmentChangeGroups_Call {
+func (_c *DataCoordCatalog_ListPreImportTasksV3_Call) Return(_a0 []*datapb.PreImportTaskV3, _a1 error) *DataCoordCatalog_ListPreImportTasksV3_Call {
 	_c.Call.Return(_a0, _a1)
 	return _c
 }
 
-func (_c *DataCoordCatalog_ListSegmentChangeGroups_Call) RunAndReturn(run func(context.Context) ([]*model.SegmentChangeGroup, error)) *DataCoordCatalog_ListSegmentChangeGroups_Call {
+func (_c *DataCoordCatalog_ListPreImportTasksV3_Call) RunAndReturn(run func(context.Context) ([]*datapb.PreImportTaskV3, error)) *DataCoordCatalog_ListPreImportTasksV3_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// ListReshardTasks provides a mock function with given fields: ctx
+func (_m *DataCoordCatalog) ListReshardTasks(ctx context.Context) ([]*datapb.ReshardTask, error) {
+	ret := _m.Called(ctx)
+
+	if len(ret) == 0 {
+		panic("no return value specified for ListReshardTasks")
+	}
+
+	var r0 []*datapb.ReshardTask
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context) ([]*datapb.ReshardTask, error)); ok {
+		return rf(ctx)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context) []*datapb.ReshardTask); ok {
+		r0 = rf(ctx)
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).([]*datapb.ReshardTask)
+		}
+	}
+
+	if rf, ok := ret.Get(1).(func(context.Context) error); ok {
+		r1 = rf(ctx)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
+}
+
+// DataCoordCatalog_ListReshardTasks_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ListReshardTasks'
+type DataCoordCatalog_ListReshardTasks_Call struct {
+	*mock.Call
+}
+
+// ListReshardTasks is a helper method to define mock.On call
+//   - ctx context.Context
+func (_e *DataCoordCatalog_Expecter) ListReshardTasks(ctx interface{}) *DataCoordCatalog_ListReshardTasks_Call {
+	return &DataCoordCatalog_ListReshardTasks_Call{Call: _e.mock.On("ListReshardTasks", ctx)}
+}
+
+func (_c *DataCoordCatalog_ListReshardTasks_Call) Run(run func(ctx context.Context)) *DataCoordCatalog_ListReshardTasks_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context))
+	})
+	return _c
+}
+
+func (_c *DataCoordCatalog_ListReshardTasks_Call) Return(_a0 []*datapb.ReshardTask, _a1 error) *DataCoordCatalog_ListReshardTasks_Call {
+	_c.Call.Return(_a0, _a1)
+	return _c
+}
+
+func (_c *DataCoordCatalog_ListReshardTasks_Call) RunAndReturn(run func(context.Context) ([]*datapb.ReshardTask, error)) *DataCoordCatalog_ListReshardTasks_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -2444,49 +2781,58 @@ func (_c *DataCoordCatalog_MarkChannelAdded_Call) RunAndReturn(run func(context.
 	return _c
 }
 
-// SaveAnalyzeTask provides a mock function with given fields: ctx, task
-func (_m *DataCoordCatalog) SaveAnalyzeTask(ctx context.Context, task *indexpb.AnalyzeTask) error {
-	ret := _m.Called(ctx, task)
+// RemoveDroppedChannelFlags provides a mock function with given fields: ctx
+func (_m *DataCoordCatalog) RemoveDroppedChannelFlags(ctx context.Context) (int, error) {
+	ret := _m.Called(ctx)
 
 	if len(ret) == 0 {
-		panic("no return value specified for SaveAnalyzeTask")
+		panic("no return value specified for RemoveDroppedChannelFlags")
 	}
 
-	var r0 error
-	if rf, ok := ret.Get(0).(func(context.Context, *indexpb.AnalyzeTask) error); ok {
-		r0 = rf(ctx, task)
+	var r0 int
+	var r1 error
+	if rf, ok := ret.Get(0).(func(context.Context) (int, error)); ok {
+		return rf(ctx)
+	}
+	if rf, ok := ret.Get(0).(func(context.Context) int); ok {
+		r0 = rf(ctx)
 	} else {
-		r0 = ret.Error(0)
+		r0 = ret.Get(0).(int)
 	}
 
-	return r0
+	if rf, ok := ret.Get(1).(func(context.Context) error); ok {
+		r1 = rf(ctx)
+	} else {
+		r1 = ret.Error(1)
+	}
+
+	return r0, r1
 }
 
-// DataCoordCatalog_SaveAnalyzeTask_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'SaveAnalyzeTask'
-type DataCoordCatalog_SaveAnalyzeTask_Call struct {
+// DataCoordCatalog_RemoveDroppedChannelFlags_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'RemoveDroppedChannelFlags'
+type DataCoordCatalog_RemoveDroppedChannelFlags_Call struct {
 	*mock.Call
 }
 
-// SaveAnalyzeTask is a helper method to define mock.On call
+// RemoveDroppedChannelFlags is a helper method to define mock.On call
 //   - ctx context.Context
-//   - task *indexpb.AnalyzeTask
-func (_e *DataCoordCatalog_Expecter) SaveAnalyzeTask(ctx interface{}, task interface{}) *DataCoordCatalog_SaveAnalyzeTask_Call {
-	return &DataCoordCatalog_SaveAnalyzeTask_Call{Call: _e.mock.On("SaveAnalyzeTask", ctx, task)}
+func (_e *DataCoordCatalog_Expecter) RemoveDroppedChannelFlags(ctx interface{}) *DataCoordCatalog_RemoveDroppedChannelFlags_Call {
+	return &DataCoordCatalog_RemoveDroppedChannelFlags_Call{Call: _e.mock.On("RemoveDroppedChannelFlags", ctx)}
 }
 
-func (_c *DataCoordCatalog_SaveAnalyzeTask_Call) Run(run func(ctx context.Context, task *indexpb.AnalyzeTask)) *DataCoordCatalog_SaveAnalyzeTask_Call {
+func (_c *DataCoordCatalog_RemoveDroppedChannelFlags_Call) Run(run func(ctx context.Context)) *DataCoordCatalog_RemoveDroppedChannelFlags_Call {
 	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context), args[1].(*indexpb.AnalyzeTask))
+		run(args[0].(context.Context))
 	})
 	return _c
 }
 
-func (_c *DataCoordCatalog_SaveAnalyzeTask_Call) Return(_a0 error) *DataCoordCatalog_SaveAnalyzeTask_Call {
-	_c.Call.Return(_a0)
+func (_c *DataCoordCatalog_RemoveDroppedChannelFlags_Call) Return(_a0 int, _a1 error) *DataCoordCatalog_RemoveDroppedChannelFlags_Call {
+	_c.Call.Return(_a0, _a1)
 	return _c
 }
 
-func (_c *DataCoordCatalog_SaveAnalyzeTask_Call) RunAndReturn(run func(context.Context, *indexpb.AnalyzeTask) error) *DataCoordCatalog_SaveAnalyzeTask_Call {
+func (_c *DataCoordCatalog_RemoveDroppedChannelFlags_Call) RunAndReturn(run func(context.Context) (int, error)) *DataCoordCatalog_RemoveDroppedChannelFlags_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -2915,6 +3261,56 @@ func (_c *DataCoordCatalog_SaveExportSnapshotJob_Call) RunAndReturn(run func(con
 	return _c
 }
 
+// SaveExportSnapshotTasks provides a mock function with given fields: ctx, jobID, job, tasks, removed
+func (_m *DataCoordCatalog) SaveExportSnapshotTasks(ctx context.Context, jobID int64, job *datapb.ExportSnapshotJob, tasks []*datapb.SnapshotExportCopyTask, removed []int64) error {
+	ret := _m.Called(ctx, jobID, job, tasks, removed)
+
+	if len(ret) == 0 {
+		panic("no return value specified for SaveExportSnapshotTasks")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(context.Context, int64, *datapb.ExportSnapshotJob, []*datapb.SnapshotExportCopyTask, []int64) error); ok {
+		r0 = rf(ctx, jobID, job, tasks, removed)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// DataCoordCatalog_SaveExportSnapshotTasks_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'SaveExportSnapshotTasks'
+type DataCoordCatalog_SaveExportSnapshotTasks_Call struct {
+	*mock.Call
+}
+
+// SaveExportSnapshotTasks is a helper method to define mock.On call
+//   - ctx context.Context
+//   - jobID int64
+//   - job *datapb.ExportSnapshotJob
+//   - tasks []*datapb.SnapshotExportCopyTask
+//   - removed []int64
+func (_e *DataCoordCatalog_Expecter) SaveExportSnapshotTasks(ctx interface{}, jobID interface{}, job interface{}, tasks interface{}, removed interface{}) *DataCoordCatalog_SaveExportSnapshotTasks_Call {
+	return &DataCoordCatalog_SaveExportSnapshotTasks_Call{Call: _e.mock.On("SaveExportSnapshotTasks", ctx, jobID, job, tasks, removed)}
+}
+
+func (_c *DataCoordCatalog_SaveExportSnapshotTasks_Call) Run(run func(ctx context.Context, jobID int64, job *datapb.ExportSnapshotJob, tasks []*datapb.SnapshotExportCopyTask, removed []int64)) *DataCoordCatalog_SaveExportSnapshotTasks_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(int64), args[2].(*datapb.ExportSnapshotJob), args[3].([]*datapb.SnapshotExportCopyTask), args[4].([]int64))
+	})
+	return _c
+}
+
+func (_c *DataCoordCatalog_SaveExportSnapshotTasks_Call) Return(_a0 error) *DataCoordCatalog_SaveExportSnapshotTasks_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *DataCoordCatalog_SaveExportSnapshotTasks_Call) RunAndReturn(run func(context.Context, int64, *datapb.ExportSnapshotJob, []*datapb.SnapshotExportCopyTask, []int64) error) *DataCoordCatalog_SaveExportSnapshotTasks_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // SaveExternalCollectionRefreshJob provides a mock function with given fields: ctx, job
 func (_m *DataCoordCatalog) SaveExternalCollectionRefreshJob(ctx context.Context, job *datapb.ExternalCollectionRefreshJob) error {
 	ret := _m.Called(ctx, job)
@@ -3103,6 +3499,53 @@ func (_c *DataCoordCatalog_SaveImportTask_Call) RunAndReturn(run func(context.Co
 	return _c
 }
 
+// SaveImportTaskV3 provides a mock function with given fields: ctx, task
+func (_m *DataCoordCatalog) SaveImportTaskV3(ctx context.Context, task *datapb.ImportTaskV3) error {
+	ret := _m.Called(ctx, task)
+
+	if len(ret) == 0 {
+		panic("no return value specified for SaveImportTaskV3")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(context.Context, *datapb.ImportTaskV3) error); ok {
+		r0 = rf(ctx, task)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// DataCoordCatalog_SaveImportTaskV3_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'SaveImportTaskV3'
+type DataCoordCatalog_SaveImportTaskV3_Call struct {
+	*mock.Call
+}
+
+// SaveImportTaskV3 is a helper method to define mock.On call
+//   - ctx context.Context
+//   - task *datapb.ImportTaskV3
+func (_e *DataCoordCatalog_Expecter) SaveImportTaskV3(ctx interface{}, task interface{}) *DataCoordCatalog_SaveImportTaskV3_Call {
+	return &DataCoordCatalog_SaveImportTaskV3_Call{Call: _e.mock.On("SaveImportTaskV3", ctx, task)}
+}
+
+func (_c *DataCoordCatalog_SaveImportTaskV3_Call) Run(run func(ctx context.Context, task *datapb.ImportTaskV3)) *DataCoordCatalog_SaveImportTaskV3_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(*datapb.ImportTaskV3))
+	})
+	return _c
+}
+
+func (_c *DataCoordCatalog_SaveImportTaskV3_Call) Return(_a0 error) *DataCoordCatalog_SaveImportTaskV3_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *DataCoordCatalog_SaveImportTaskV3_Call) RunAndReturn(run func(context.Context, *datapb.ImportTaskV3) error) *DataCoordCatalog_SaveImportTaskV3_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // SavePreImportTask provides a mock function with given fields: ctx, task
 func (_m *DataCoordCatalog) SavePreImportTask(ctx context.Context, task *datapb.PreImportTask) error {
 	ret := _m.Called(ctx, task)
@@ -3146,6 +3589,100 @@ func (_c *DataCoordCatalog_SavePreImportTask_Call) Return(_a0 error) *DataCoordC
 }
 
 func (_c *DataCoordCatalog_SavePreImportTask_Call) RunAndReturn(run func(context.Context, *datapb.PreImportTask) error) *DataCoordCatalog_SavePreImportTask_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// SavePreImportTaskV3 provides a mock function with given fields: ctx, task
+func (_m *DataCoordCatalog) SavePreImportTaskV3(ctx context.Context, task *datapb.PreImportTaskV3) error {
+	ret := _m.Called(ctx, task)
+
+	if len(ret) == 0 {
+		panic("no return value specified for SavePreImportTaskV3")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(context.Context, *datapb.PreImportTaskV3) error); ok {
+		r0 = rf(ctx, task)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// DataCoordCatalog_SavePreImportTaskV3_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'SavePreImportTaskV3'
+type DataCoordCatalog_SavePreImportTaskV3_Call struct {
+	*mock.Call
+}
+
+// SavePreImportTaskV3 is a helper method to define mock.On call
+//   - ctx context.Context
+//   - task *datapb.PreImportTaskV3
+func (_e *DataCoordCatalog_Expecter) SavePreImportTaskV3(ctx interface{}, task interface{}) *DataCoordCatalog_SavePreImportTaskV3_Call {
+	return &DataCoordCatalog_SavePreImportTaskV3_Call{Call: _e.mock.On("SavePreImportTaskV3", ctx, task)}
+}
+
+func (_c *DataCoordCatalog_SavePreImportTaskV3_Call) Run(run func(ctx context.Context, task *datapb.PreImportTaskV3)) *DataCoordCatalog_SavePreImportTaskV3_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(*datapb.PreImportTaskV3))
+	})
+	return _c
+}
+
+func (_c *DataCoordCatalog_SavePreImportTaskV3_Call) Return(_a0 error) *DataCoordCatalog_SavePreImportTaskV3_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *DataCoordCatalog_SavePreImportTaskV3_Call) RunAndReturn(run func(context.Context, *datapb.PreImportTaskV3) error) *DataCoordCatalog_SavePreImportTaskV3_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// SaveReshardTask provides a mock function with given fields: ctx, task
+func (_m *DataCoordCatalog) SaveReshardTask(ctx context.Context, task *datapb.ReshardTask) error {
+	ret := _m.Called(ctx, task)
+
+	if len(ret) == 0 {
+		panic("no return value specified for SaveReshardTask")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(context.Context, *datapb.ReshardTask) error); ok {
+		r0 = rf(ctx, task)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// DataCoordCatalog_SaveReshardTask_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'SaveReshardTask'
+type DataCoordCatalog_SaveReshardTask_Call struct {
+	*mock.Call
+}
+
+// SaveReshardTask is a helper method to define mock.On call
+//   - ctx context.Context
+//   - task *datapb.ReshardTask
+func (_e *DataCoordCatalog_Expecter) SaveReshardTask(ctx interface{}, task interface{}) *DataCoordCatalog_SaveReshardTask_Call {
+	return &DataCoordCatalog_SaveReshardTask_Call{Call: _e.mock.On("SaveReshardTask", ctx, task)}
+}
+
+func (_c *DataCoordCatalog_SaveReshardTask_Call) Run(run func(ctx context.Context, task *datapb.ReshardTask)) *DataCoordCatalog_SaveReshardTask_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(*datapb.ReshardTask))
+	})
+	return _c
+}
+
+func (_c *DataCoordCatalog_SaveReshardTask_Call) Return(_a0 error) *DataCoordCatalog_SaveReshardTask_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *DataCoordCatalog_SaveReshardTask_Call) RunAndReturn(run func(context.Context, *datapb.ReshardTask) error) *DataCoordCatalog_SaveReshardTask_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -3240,53 +3777,6 @@ func (_c *DataCoordCatalog_SaveStatsTask_Call) Return(_a0 error) *DataCoordCatal
 }
 
 func (_c *DataCoordCatalog_SaveStatsTask_Call) RunAndReturn(run func(context.Context, *indexpb.StatsTask) error) *DataCoordCatalog_SaveStatsTask_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
-// ShouldDropChannel provides a mock function with given fields: ctx, channel
-func (_m *DataCoordCatalog) ShouldDropChannel(ctx context.Context, channel string) bool {
-	ret := _m.Called(ctx, channel)
-
-	if len(ret) == 0 {
-		panic("no return value specified for ShouldDropChannel")
-	}
-
-	var r0 bool
-	if rf, ok := ret.Get(0).(func(context.Context, string) bool); ok {
-		r0 = rf(ctx, channel)
-	} else {
-		r0 = ret.Get(0).(bool)
-	}
-
-	return r0
-}
-
-// DataCoordCatalog_ShouldDropChannel_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ShouldDropChannel'
-type DataCoordCatalog_ShouldDropChannel_Call struct {
-	*mock.Call
-}
-
-// ShouldDropChannel is a helper method to define mock.On call
-//   - ctx context.Context
-//   - channel string
-func (_e *DataCoordCatalog_Expecter) ShouldDropChannel(ctx interface{}, channel interface{}) *DataCoordCatalog_ShouldDropChannel_Call {
-	return &DataCoordCatalog_ShouldDropChannel_Call{Call: _e.mock.On("ShouldDropChannel", ctx, channel)}
-}
-
-func (_c *DataCoordCatalog_ShouldDropChannel_Call) Run(run func(ctx context.Context, channel string)) *DataCoordCatalog_ShouldDropChannel_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context), args[1].(string))
-	})
-	return _c
-}
-
-func (_c *DataCoordCatalog_ShouldDropChannel_Call) Return(_a0 bool) *DataCoordCatalog_ShouldDropChannel_Call {
-	_c.Call.Return(_a0)
-	return _c
-}
-
-func (_c *DataCoordCatalog_ShouldDropChannel_Call) RunAndReturn(run func(context.Context, string) bool) *DataCoordCatalog_ShouldDropChannel_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -3397,6 +3887,56 @@ func (_c *DataCoordCatalog_UpdateCompactionTargetState_Call) Return(_a0 error) *
 }
 
 func (_c *DataCoordCatalog_UpdateCompactionTargetState_Call) RunAndReturn(run func(context.Context, int64, datapb.TargetState, uint64) error) *DataCoordCatalog_UpdateCompactionTargetState_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// Watch provides a mock function with given fields: ctx, t, coordinate, opts, fn
+func (_m *DataCoordCatalog) Watch(ctx context.Context, t *metastore.ModelType, coordinate []string, opts metastore.WatchOptions, fn func(metastore.EventBatch) error) error {
+	ret := _m.Called(ctx, t, coordinate, opts, fn)
+
+	if len(ret) == 0 {
+		panic("no return value specified for Watch")
+	}
+
+	var r0 error
+	if rf, ok := ret.Get(0).(func(context.Context, *metastore.ModelType, []string, metastore.WatchOptions, func(metastore.EventBatch) error) error); ok {
+		r0 = rf(ctx, t, coordinate, opts, fn)
+	} else {
+		r0 = ret.Error(0)
+	}
+
+	return r0
+}
+
+// DataCoordCatalog_Watch_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'Watch'
+type DataCoordCatalog_Watch_Call struct {
+	*mock.Call
+}
+
+// Watch is a helper method to define mock.On call
+//   - ctx context.Context
+//   - t *metastore.ModelType
+//   - coordinate []string
+//   - opts metastore.WatchOptions
+//   - fn func(metastore.EventBatch) error
+func (_e *DataCoordCatalog_Expecter) Watch(ctx interface{}, t interface{}, coordinate interface{}, opts interface{}, fn interface{}) *DataCoordCatalog_Watch_Call {
+	return &DataCoordCatalog_Watch_Call{Call: _e.mock.On("Watch", ctx, t, coordinate, opts, fn)}
+}
+
+func (_c *DataCoordCatalog_Watch_Call) Run(run func(ctx context.Context, t *metastore.ModelType, coordinate []string, opts metastore.WatchOptions, fn func(metastore.EventBatch) error)) *DataCoordCatalog_Watch_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(*metastore.ModelType), args[2].([]string), args[3].(metastore.WatchOptions), args[4].(func(metastore.EventBatch) error))
+	})
+	return _c
+}
+
+func (_c *DataCoordCatalog_Watch_Call) Return(_a0 error) *DataCoordCatalog_Watch_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *DataCoordCatalog_Watch_Call) RunAndReturn(run func(context.Context, *metastore.ModelType, []string, metastore.WatchOptions, func(metastore.EventBatch) error) error) *DataCoordCatalog_Watch_Call {
 	_c.Call.Return(run)
 	return _c
 }

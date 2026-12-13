@@ -16,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/proxy/channelmgr"
+	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -23,6 +24,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestInsertTaskIdempotencyBehavior(t *testing.T) {
@@ -35,8 +37,8 @@ func TestInsertTaskIdempotencyBehavior(t *testing.T) {
 	schema, err := newSchemaInfo(&schemapb.CollectionSchema{
 		Name: "coll",
 		Fields: []*schemapb.FieldSchema{
-			{Name: "pk", FieldID: 1, DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
-			{Name: "value", FieldID: 2, DataType: schemapb.DataType_Int64},
+			{Name: "pk", FieldID: 101, DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{Name: "value", FieldID: 102, DataType: schemapb.DataType_Int64},
 		},
 	})
 	require.NoError(t, err)
@@ -58,11 +60,6 @@ func TestInsertTaskIdempotencyBehavior(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, key != "", task.idempotencyEnabled)
 				require.Equal(t, key, task.idempotencyKey)
-				if key == "" {
-					require.Nil(t, task.idempotentInsertDecoration())
-				} else {
-					require.NotNil(t, task.idempotentInsertDecoration())
-				}
 			})
 		}
 	}
@@ -73,8 +70,8 @@ func TestInsertTaskKeylessAutoIDIsNewWrite(t *testing.T) {
 	schema, err := newSchemaInfo(&schemapb.CollectionSchema{
 		Name: "coll",
 		Fields: []*schemapb.FieldSchema{
-			{Name: "pk", FieldID: 1, DataType: schemapb.DataType_Int64, IsPrimaryKey: true, AutoID: true},
-			{Name: "value", FieldID: 2, DataType: schemapb.DataType_Int64},
+			{Name: "pk", FieldID: 101, DataType: schemapb.DataType_Int64, IsPrimaryKey: true, AutoID: true},
+			{Name: "value", FieldID: 102, DataType: schemapb.DataType_Int64},
 		},
 	})
 	require.NoError(t, err)
@@ -88,7 +85,6 @@ func TestInsertTaskKeylessAutoIDIsNewWrite(t *testing.T) {
 		require.NoError(t, task.PreExecute(context.Background()))
 		require.False(t, task.idempotencyEnabled)
 		require.Empty(t, task.idempotencyKey)
-		require.Nil(t, task.idempotentInsertDecoration())
 		ids := task.result.GetIDs().GetIntId().GetData()
 		require.NotEmpty(t, ids)
 		require.NotEqual(t, previousIDs, ids)
@@ -117,8 +113,8 @@ func TestInsertTaskIdempotencyAutoIDStableShardAssignment(t *testing.T) {
 	schema, err := newSchemaInfo(&schemapb.CollectionSchema{
 		Name: "coll",
 		Fields: []*schemapb.FieldSchema{
-			{Name: "pk", FieldID: 1, DataType: schemapb.DataType_Int64, IsPrimaryKey: true, AutoID: true},
-			{Name: "value", FieldID: 2, DataType: schemapb.DataType_Int64},
+			{Name: "pk", FieldID: 101, DataType: schemapb.DataType_Int64, IsPrimaryKey: true, AutoID: true},
+			{Name: "value", FieldID: 102, DataType: schemapb.DataType_Int64},
 		},
 	})
 	require.NoError(t, err)
@@ -165,21 +161,6 @@ func TestReassignAutoIDByOffsetChannelsUsesAssignChannelsByPK(t *testing.T) {
 		require.Equal(t, channels[offset%len(channels)], actualChannels1[offset])
 		require.Equal(t, channels[offset%len(channels)], actualChannels2[offset])
 	}
-}
-
-func TestBuildInsertWriteUnitIdempotentInsertResult(t *testing.T) {
-	extra, err := buildInsertWriteUnitIdempotentInsertResult(
-		&schemapb.IDs{
-			IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{10, 11, 12}}},
-		},
-		[]int{2, 0},
-	)
-	require.NoError(t, err)
-	require.Equal(t, []uint32{2, 0}, extra.GetRowOffsets())
-	require.Equal(t, []int64{12, 10}, extra.GetIds().GetIntId().GetData())
-
-	_, err = buildInsertWriteUnitIdempotentInsertResult(&schemapb.IDs{}, []int{0})
-	require.Error(t, err)
 }
 
 func TestMergeDuplicateInsertResults(t *testing.T) {
@@ -238,6 +219,7 @@ func TestMergeDuplicateInsertResultsAcrossVChannels(t *testing.T) {
 }
 
 func newInsertTaskIdempotencyMockCache(t *testing.T, schema *schemaInfo, properties []*commonpb.KeyValuePair) Cache {
+	metacache.MockWriteSchemaForTest(t)
 	t.Helper()
 
 	cache := NewMockCache(t)
@@ -298,8 +280,8 @@ func newInsertTaskForIdempotencyTest(cache Cache, idAllocator *allocator.IDAlloc
 				Version:        msgpb.InsertDataVersion_ColumnBased,
 				NumRows:        2,
 				FieldsData: []*schemapb.FieldData{
-					int64FieldData("pk", 1, []int64{10, 11}),
-					int64FieldData("value", 2, []int64{100, 101}),
+					int64FieldData("pk", 101, []int64{10, 11}),
+					int64FieldData("value", 102, []int64{100, 101}),
 				},
 			},
 		},
@@ -324,7 +306,7 @@ func newInsertTaskForIdempotencyAutoIDTest(cache Cache, idAllocator *allocator.I
 				Version:        msgpb.InsertDataVersion_ColumnBased,
 				NumRows:        6,
 				FieldsData: []*schemapb.FieldData{
-					int64FieldData("value", 2, []int64{100, 101, 102, 103, 104, 105}),
+					int64FieldData("value", 102, []int64{100, 101, 102, 103, 104, 105}),
 				},
 			},
 		},
@@ -336,14 +318,10 @@ func newInsertTaskForIdempotencyAutoIDTest(cache Cache, idAllocator *allocator.I
 }
 
 func rowChannelsByPK(ids *schemapb.IDs, channels []string) []string {
-	offsetsByChannel, _ := assignChannelsByPK(ids, channels, &BaseInsertTask{
-		InsertRequest: &msgpb.InsertRequest{},
-	})
-	rowChannels := make([]string, len(idsByOffsetsForTest(ids)))
-	for channel, offsets := range offsetsByChannel {
-		for _, offset := range offsets {
-			rowChannels[offset] = channel
-		}
+	hashes, _ := typeutil.HashPK2Channels(ids, channels)
+	rowChannels := make([]string, len(hashes))
+	for row, channel := range hashes {
+		rowChannels[row] = channels[channel]
 	}
 	return rowChannels
 }

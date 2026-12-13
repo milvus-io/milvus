@@ -38,7 +38,18 @@
 #include "pb/segcore.pb.h"
 #include "segcore/Types.h"
 
+#include "segcore/SealedFieldLayout.h"
+
 namespace milvus::segcore {
+
+struct PublishedSegmentState;
+
+// Both projections come from the same immutable manifest revision. A populated
+// groups pointer with null struct_bindings denotes a legacy manifest.
+struct ManifestFieldMetadata {
+    std::shared_ptr<milvus_storage::api::ColumnGroups> groups;
+    std::shared_ptr<const ExternalStructBindings> struct_bindings;
+};
 
 /**
  * @brief Structure representing the difference between two SegmentLoadInfos,
@@ -81,7 +92,11 @@ struct LoadDiff {
     std::vector<std::pair<int, std::vector<FieldId>>>
         column_groups_to_lazyreplace;
 
-    std::vector<FieldId> fields_to_reload;
+    // Attempt interim construction after these raw fields are prepared. Target
+    // persisted indexes and interim indexes retained from the input snapshot
+    // are excluded before any load task starts; data/config checks remain local.
+    // A group builds serially, preserving the field loader's peak concurrency.
+    std::vector<std::vector<FieldId>> interim_indexes_to_build;
 
     // Indexes that need to be dropped (field_id set)
     std::set<FieldId> indexes_to_drop;
@@ -119,7 +134,8 @@ struct LoadDiff {
     // JSON stats that need to be dropped
     std::unordered_set<FieldId> json_stats_to_drop;
 
-    // Text fields that need text indexes created from raw data
+    // Text builds scheduled from raw data. Defaults for any field here (and
+    // other fields) are filled before these builds run.
     std::unordered_set<FieldId> text_indexes_to_create;
 
     // External collections with manifest should bypass ComputeDiffColumnGroups
@@ -141,7 +157,7 @@ struct LoadDiff {
                !column_groups_to_replace.empty() ||
                !column_groups_to_lazyload.empty() ||
                !column_groups_to_lazyreplace.empty() ||
-               !fields_to_reload.empty() || !indexes_to_drop.empty() ||
+               !interim_indexes_to_build.empty() || !indexes_to_drop.empty() ||
                !json_indexes_to_drop.empty() || !field_data_to_drop.empty() ||
                !fields_to_fill_default.empty() ||
                !text_indexes_to_load.empty() || !json_stats_to_load.empty() ||
@@ -381,6 +397,22 @@ struct LoadDiff {
         }
         oss << "], ";
 
+        oss << "interim_indexes_to_build=[";
+        first = true;
+        for (const auto& group : interim_indexes_to_build) {
+            if (!first)
+                oss << ", ";
+            first = false;
+            oss << "[";
+            for (size_t i = 0; i < group.size(); ++i) {
+                if (i != 0)
+                    oss << ", ";
+                oss << group[i].get();
+            }
+            oss << "]";
+        }
+        oss << "], ";
+
         // manifest_updated and new_manifest_path
         oss << "manifest_updated=" << (manifest_updated ? "true" : "false");
         if (manifest_updated) {
@@ -411,22 +443,49 @@ class SegmentLoadInfo {
 
     SegmentLoadInfo() = delete;
 
-    /**
-     * @brief Construct from a protobuf SegmentLoadInfo (copy)
-     * @param info The protobuf SegmentLoadInfo to wrap
-     */
+    // Full Load/Reopen have a fresh proto. Bind the layout before selecting
+    // fields or converting index metadata from that proto.
+    static std::pair<SegmentLoadInfo, SealedFieldLayoutPtr>
+    PrepareForLoad(const ProtoType& info,
+                   SealedFieldLayoutPtr fields,
+                   const SegmentLoadInfo& current,
+                   bool restrict_to_load_fields = false,
+                   ManifestFieldMetadata metadata = {});
+
     explicit SegmentLoadInfo(const ProtoType& info, SchemaPtr schema)
-        : info_(info), schema_(std::move(schema)) {
-        BuildCache();
+        : SegmentLoadInfo(info,
+                          std::make_shared<const SealedFieldLayout>(
+                              schema, LoadScope::FromLegacySchema(*schema))) {
     }
 
-    /**
-     * @brief Construct from a protobuf SegmentLoadInfo (move)
-     * @param info The protobuf SegmentLoadInfo to wrap
-     */
     explicit SegmentLoadInfo(ProtoType&& info, SchemaPtr schema)
-        : info_(std::move(info)), schema_(std::move(schema)) {
-        BuildCache();
+        : SegmentLoadInfo(std::move(info),
+                          std::make_shared<const SealedFieldLayout>(
+                              schema, LoadScope::FromLegacySchema(*schema))) {
+    }
+
+    SegmentLoadInfo(const ProtoType& info,
+                    SchemaPtr schema,
+                    const LoadScope& scope)
+        : info_(info), restrict_load_fields_(true) {
+        const auto fields =
+            std::make_shared<const SealedFieldLayout>(schema, scope);
+        SetFieldSelection(*fields);
+        BuildCache(fields);
+    }
+
+    SegmentLoadInfo(const ProtoType& info, const SealedFieldLayoutPtr& fields)
+        : info_(info) {
+        restrict_load_fields_ = fields->HasExplicitLoadScope();
+        SetFieldSelection(*fields);
+        BuildCache(fields);
+    }
+
+    SegmentLoadInfo(ProtoType&& info, const SealedFieldLayoutPtr& fields)
+        : info_(std::move(info)) {
+        restrict_load_fields_ = fields->HasExplicitLoadScope();
+        SetFieldSelection(*fields);
+        BuildCache(fields);
     }
 
     /**
@@ -436,13 +495,15 @@ class SegmentLoadInfo {
      */
     SegmentLoadInfo(const SegmentLoadInfo& other)
         : info_(other.info_),
-          schema_(other.schema_),
+          field_ids_(other.field_ids_),
+          external_(other.external_),
+          restrict_load_fields_(other.restrict_load_fields_),
           converted_field_index_cache_(other.converted_field_index_cache_),
           field_index_id_cache_(other.field_index_id_cache_),
           json_index_path_cache_(other.json_index_path_cache_),
           field_index_has_raw_data_(other.field_index_has_raw_data_),
           fields_filled_with_default_(other.fields_filled_with_default_),
-          column_groups_(other.column_groups_),
+          manifest_metadata_(other.manifest_metadata_),
           created_text_indexes_(other.created_text_indexes_) {
         BuildFieldBinlogCache();
     }
@@ -452,7 +513,9 @@ class SegmentLoadInfo {
      */
     SegmentLoadInfo(SegmentLoadInfo&& other) noexcept
         : info_(std::move(other.info_)),
-          schema_(std::move(other.schema_)),
+          field_ids_(std::move(other.field_ids_)),
+          external_(other.external_),
+          restrict_load_fields_(other.restrict_load_fields_),
           converted_field_index_cache_(
               std::move(other.converted_field_index_cache_)),
           field_index_id_cache_(std::move(other.field_index_id_cache_)),
@@ -461,7 +524,7 @@ class SegmentLoadInfo {
           fields_filled_with_default_(
               std::move(other.fields_filled_with_default_)),
           field_binlog_cache_(std::move(other.field_binlog_cache_)),
-          column_groups_(std::move(other.column_groups_)),
+          manifest_metadata_(std::move(other.manifest_metadata_)),
           created_text_indexes_(std::move(other.created_text_indexes_)) {
     }
 
@@ -474,12 +537,14 @@ class SegmentLoadInfo {
     operator=(const SegmentLoadInfo& other) {
         if (this != &other) {
             info_ = other.info_;
-            schema_ = other.schema_;
+            field_ids_ = other.field_ids_;
+            external_ = other.external_;
+            restrict_load_fields_ = other.restrict_load_fields_;
             converted_field_index_cache_ = other.converted_field_index_cache_;
             field_index_id_cache_ = other.field_index_id_cache_;
             json_index_path_cache_ = other.json_index_path_cache_;
             field_index_has_raw_data_ = other.field_index_has_raw_data_;
-            column_groups_ = other.column_groups_;
+            manifest_metadata_ = other.manifest_metadata_;
             fields_filled_with_default_ = other.fields_filled_with_default_;
             created_text_indexes_ = other.created_text_indexes_;
             BuildFieldBinlogCache();
@@ -494,7 +559,9 @@ class SegmentLoadInfo {
     operator=(SegmentLoadInfo&& other) noexcept {
         if (this != &other) {
             info_ = std::move(other.info_);
-            schema_ = std::move(other.schema_);
+            field_ids_ = std::move(other.field_ids_);
+            external_ = other.external_;
+            restrict_load_fields_ = other.restrict_load_fields_;
             converted_field_index_cache_ =
                 std::move(other.converted_field_index_cache_);
             field_index_id_cache_ = std::move(other.field_index_id_cache_);
@@ -504,7 +571,7 @@ class SegmentLoadInfo {
             fields_filled_with_default_ =
                 std::move(other.fields_filled_with_default_);
             field_binlog_cache_ = std::move(other.field_binlog_cache_);
-            column_groups_ = std::move(other.column_groups_);
+            manifest_metadata_ = std::move(other.manifest_metadata_);
             created_text_indexes_ = std::move(other.created_text_indexes_);
         }
         return *this;
@@ -516,8 +583,10 @@ class SegmentLoadInfo {
     void
     Set(const ProtoType& info, SchemaPtr schema) {
         info_ = info;
-        schema_ = std::move(schema);
-        BuildCache();
+        const auto fields = std::make_shared<const SealedFieldLayout>(
+            schema, LoadScope::FromLegacySchema(*schema));
+        SetFieldSelection(*fields);
+        BuildCache(fields);
     }
 
     /**
@@ -526,8 +595,10 @@ class SegmentLoadInfo {
     void
     Set(ProtoType&& info, SchemaPtr schema) {
         info_ = std::move(info);
-        schema_ = std::move(schema);
-        BuildCache();
+        const auto fields = std::make_shared<const SealedFieldLayout>(
+            schema, LoadScope::FromLegacySchema(*schema));
+        SetFieldSelection(*fields);
+        BuildCache(fields);
     }
 
     // ==================== Basic Accessors ====================
@@ -602,11 +673,28 @@ class SegmentLoadInfo {
         return info_.use_take_for_output();
     }
 
+    // Field IDs of the segment's row columns (binlogs and column groups of
+    // the manifest), including fields that are no longer in the schema.
+    // Unlike CollectDataFields it leaves out fields that only an index with
+    // raw data provides: such an index can be built from a field's default
+    // for a segment that has no row column of it, so it does not show when
+    // the segment's rows were written.
+    [[nodiscard]] std::set<FieldId>
+    GetRowColumnFieldIds() const {
+        return CollectRowColumnFields();
+    }
+
+    // Whether an index of the field provides its raw data.
+    [[nodiscard]] bool
+    FieldIndexHasRawData(FieldId field_id) const {
+        return field_index_has_raw_data_.count(field_id) > 0;
+    }
+
     [[nodiscard]] bool
     HasFieldInSchema(FieldId field_id) const {
         return field_id.get() < START_USER_FIELDID ||
-               schema_->get_fields().find(field_id) !=
-                   schema_->get_fields().end();
+               std::binary_search(
+                   field_ids_.begin(), field_ids_.end(), field_id);
     }
 
     [[nodiscard]] int64_t
@@ -794,20 +882,45 @@ class SegmentLoadInfo {
     [[nodiscard]] std::shared_ptr<milvus_storage::api::ColumnGroups>
     GetColumnGroups() const;
 
+    [[nodiscard]] std::shared_ptr<milvus_storage::api::ColumnGroups>
+    GetCachedColumnGroups() const {
+        return manifest_metadata_.groups;
+    }
+
+    const ManifestFieldMetadata&
+    GetCachedManifestMetadata() const {
+        return manifest_metadata_;
+    }
+
+    void
+    SetCachedManifestMetadata(ManifestFieldMetadata metadata) {
+        manifest_metadata_ = std::move(metadata);
+    }
+
+    // Bind the logical layout to this immutable manifest revision before diffing
+    // or publishing its reader. Legacy manifests keep identity mapping.
+    SealedFieldLayoutPtr
+    BindManifestFields(const SealedFieldLayoutPtr& fields) const;
+
     // Checks the already cached manifest column groups. It intentionally does
     // not parse the manifest on demand because query paths call this method.
     [[nodiscard]] bool
     HasManifestColumn(const std::string& column_name) const;
 
     // Reuses manifest column groups when another load info points at the same
-    // manifest path.
+    // manifest revision.
     void
-    InheritCachedColumnGroupsFrom(const SegmentLoadInfo& source) {
-        if (source.HasManifestPath() &&
-            source.GetManifestPath() == GetManifestPath()) {
-            column_groups_ = source.column_groups_;
-        }
-    }
+    InheritCachedColumnGroupsFrom(const SegmentLoadInfo& source);
+
+    // StorageV2 binlogs written by 2.6.0/2.6.1 carry no child_fields and key a
+    // multi-field column group by a group id below START_USER_FIELDID, so the
+    // fields it stores are known only from its packed file footer. Every load
+    // diff keys fields by child_fields, so fill them in from the footer before
+    // computing one. A group whose files match one already resolved in
+    // `known` reuses its child_fields instead of reading the footer again.
+    void
+    ResolveLegacyBinlogChildFields(const SealedFieldLayoutPtr& fields,
+                                   const SegmentLoadInfo* known);
 
     /**
      * @brief Pre-populate the column group cache without parsing a manifest
@@ -817,7 +930,7 @@ class SegmentLoadInfo {
     void
     SetColumnGroupsForTesting(
         std::shared_ptr<milvus_storage::api::ColumnGroups> cg) {
-        column_groups_ = std::move(cg);
+        manifest_metadata_ = {std::move(cg), nullptr};
     }
 
     // ==================== Stats & Delta Logs ====================
@@ -933,6 +1046,11 @@ class SegmentLoadInfo {
         created_text_indexes_.insert(field_id);
     }
 
+    void
+    ClearTextIndexCreated(FieldId field_id) {
+        created_text_indexes_.erase(field_id);
+    }
+
     [[nodiscard]] bool
     HasTextIndexCreated(FieldId field_id) const {
         return created_text_indexes_.find(field_id) !=
@@ -974,14 +1092,21 @@ class SegmentLoadInfo {
      * - Caller should reload all fields via the new manifest at runtime
      *   (since manifest content can only be obtained through runtime APIs)
      *
+     * @param existing_snapshot Immutable state captured before this load;
+     * nullptr means there are no existing runtime resources.
      * @param new_info The new SegmentLoadInfo to compare against
      * @return LoadDiff containing the differences
      */
     [[nodiscard]] LoadDiff
-    ComputeDiff(SegmentLoadInfo& new_info);
+    ComputeDiff(SegmentLoadInfo& new_info,
+                const SealedFieldLayoutPtr& fields,
+                const std::shared_ptr<const PublishedSegmentState>&
+                    existing_snapshot = {});
 
     /**
      * @brief Get the LoadDiff from the current SegmentLoadInfo
+     * @param existing_snapshot Immutable state captured before this load;
+     * nullptr means there are no existing runtime resources.
      *
      * This method produces a LoadDiff that describes what needs to be loaded when 
      * load with current load info.
@@ -989,7 +1114,9 @@ class SegmentLoadInfo {
      * @return LoadDiff containing the differences
      */
     [[nodiscard]] LoadDiff
-    GetLoadDiff();
+    GetLoadDiff(const SealedFieldLayoutPtr& fields,
+                const std::shared_ptr<const PublishedSegmentState>&
+                    existing_snapshot = {});
 
     // ==================== Underlying Proto Access ====================
 
@@ -1014,8 +1141,14 @@ class SegmentLoadInfo {
      * @brief Rebuild internal caches after direct proto modification
      */
     void
-    RebuildCache() {
-        BuildCache();
+    RebuildCache(const SealedFieldLayoutPtr& fields) {
+        BuildCache(fields);
+    }
+
+    void
+    ReplaceSchemaForReopen(SealedFieldLayoutPtr fields) {
+        SetFieldSelection(*fields);
+        PruneRuntimeStateNotInSchema();
     }
 
     void
@@ -1023,7 +1156,9 @@ class SegmentLoadInfo {
         if (!schema) {
             return;
         }
-        schema_ = std::move(schema);
+        const SealedFieldLayout fields(schema,
+                                       LoadScope::FromLegacySchema(*schema));
+        SetFieldSelection(fields);
         PruneRuntimeStateNotInSchema();
     }
 
@@ -1088,7 +1223,8 @@ class SegmentLoadInfo {
     [[nodiscard]] LoadIndexInfo
     ConvertFieldIndexInfoToLoadIndexInfo(
         const proto::segcore::FieldIndexInfo* field_index_info,
-        int64_t segment_id) const;
+        int64_t segment_id,
+        const SealedFieldLayoutPtr& fields) const;
 
     /**
      * @brief Convert a TextIndexStats to LoadTextIndexInfo
@@ -1103,14 +1239,31 @@ class SegmentLoadInfo {
     [[nodiscard]] std::shared_ptr<proto::indexcgo::LoadTextIndexInfo>
     ConvertTextIndexStatsToLoadTextIndexInfo(
         const proto::segcore::TextIndexStats& text_index_stats,
-        FieldId field_id) const;
+        FieldId field_id,
+        const SealedFieldLayoutPtr& fields) const;
 
     [[nodiscard]] std::shared_ptr<proto::indexcgo::LoadJsonKeyIndexInfo>
     ConvertJsonKeyStatsToLoadJsonKeyIndexInfo(
         const proto::segcore::JsonKeyStats& json_key_stats,
-        FieldId field_id) const;
+        FieldId field_id,
+        const SealedFieldLayoutPtr& fields) const;
 
  private:
+    explicit SegmentLoadInfo(const ProtoType& info) : info_(info) {
+    }
+
+    void
+    SetFieldSelection(const SealedFieldLayout& fields) {
+        external_ = fields.is_external_collection();
+        field_ids_.clear();
+        for (auto id : fields.get_field_ids()) {
+            if (!restrict_load_fields_ || fields.IsFieldInLoadScope(id)) {
+                field_ids_.push_back(id);
+            }
+        }
+        std::sort(field_ids_.begin(), field_ids_.end());
+    }
+
     void
     PruneRuntimeStateNotInSchema() {
         auto prune_map = [this](auto& values) {
@@ -1152,7 +1305,7 @@ class SegmentLoadInfo {
     }
 
     void
-    BuildCache() {
+    BuildCache(const SealedFieldLayoutPtr& fields) {
         BuildFieldBinlogCache();
 
         // Convert index infos to LoadIndexInfo and build per-field cache
@@ -1171,20 +1324,9 @@ class SegmentLoadInfo {
             }
             field_index_id_cache_[field_id].push_back(index_info.indexid());
             auto load_index_info = ConvertFieldIndexInfoToLoadIndexInfo(
-                &index_info, info_.segmentid());
-            auto index_type_it =
-                load_index_info.index_params.find(milvus::index::INDEX_TYPE);
-            auto scalar_version_it = load_index_info.index_params.find(
-                milvus::index::SCALAR_INDEX_ENGINE_VERSION);
-            auto scalar_v3 =
-                !IsVectorDataType(load_index_info.field_type) &&
-                scalar_version_it != load_index_info.index_params.end() &&
-                std::stoi(scalar_version_it->second) >= 3;
-            auto needs_file_context =
-                scalar_v3 ||
-                (!IsVectorDataType(load_index_info.field_type) &&
-                 index_type_it != load_index_info.index_params.end() &&
-                 index_type_it->second == milvus::index::HYBRID_INDEX_TYPE);
+                &index_info, info_.segmentid(), fields);
+            // Use metadata-only estimates for capabilities, not as an override
+            // of the translator's file-aware loading resource estimate.
             auto request = milvus::index::IndexLoadResource(
                 load_index_info.field_type,
                 load_index_info.element_type,
@@ -1194,9 +1336,6 @@ class SegmentLoadInfo {
                 load_index_info.enable_mmap,
                 load_index_info.num_rows,
                 load_index_info.dim);
-            if (!needs_file_context) {
-                load_index_info.load_resource_request = request;
-            }
             if (milvus::index::CanUseIndexRawDataForField(
                     load_index_info.field_type, request.has_raw_data)) {
                 field_index_has_raw_data_.insert(field_id);
@@ -1213,33 +1352,67 @@ class SegmentLoadInfo {
         }
     }
 
+    bool
+    IndexSkipsRawFieldData(FieldId field_id,
+                           const SealedFieldLayoutPtr& fields) const {
+        return FieldIndexHasRawData(field_id) ||
+               (field_index_id_cache_.count(field_id) != 0 &&
+                fields->IsBM25FunctionOutput(field_id));
+    }
+
     void
     ComputeDiffIndexes(LoadDiff& diff, SegmentLoadInfo& new_info);
 
     void
-    ComputeDiffBinlogs(LoadDiff& diff, SegmentLoadInfo& new_info);
+    ComputeDiffBinlogs(LoadDiff& diff,
+                       SegmentLoadInfo& new_info,
+                       const SealedFieldLayoutPtr& old_fields,
+                       const SealedFieldLayoutPtr& fields);
 
     void
-    ComputeDiffColumnGroups(LoadDiff& diff, SegmentLoadInfo& new_info);
+    ComputeDiffColumnGroups(LoadDiff& diff,
+                            SegmentLoadInfo& new_info,
+                            const SealedFieldLayoutPtr& old_fields,
+                            const SealedFieldLayoutPtr& fields);
+
+    // Plan construction from the target index identities and raw-field actions.
+    void
+    ComputeInterimIndexes(LoadDiff& diff,
+                          const SealedFieldLayoutPtr& fields,
+                          const std::shared_ptr<const PublishedSegmentState>&
+                              existing_snapshot) const;
 
     void
-    ComputeDiffReloadFields(LoadDiff& diff, SegmentLoadInfo& new_info);
+    ComputeDiffDefaultFields(
+        LoadDiff& diff,
+        SegmentLoadInfo& new_info,
+        const SealedFieldLayoutPtr& fields,
+        const std::shared_ptr<const PublishedSegmentState>& existing_snapshot);
 
     void
-    ComputeDiffDefaultFields(LoadDiff& diff, SegmentLoadInfo& new_info);
+    ComputeDiffTextIndexes(LoadDiff& diff,
+                           SegmentLoadInfo& new_info,
+                           const SealedFieldLayoutPtr& fields);
 
     void
-    ComputeDiffTextIndexes(LoadDiff& diff, SegmentLoadInfo& new_info);
-
-    void
-    ComputeDiffJsonKeyStats(LoadDiff& diff, SegmentLoadInfo& new_info);
+    ComputeDiffJsonKeyStats(LoadDiff& diff,
+                            SegmentLoadInfo& new_info,
+                            const SealedFieldLayoutPtr& fields);
 
     [[nodiscard]] std::set<FieldId>
     CollectDataFields() const;
 
+    // Binlog and manifest column-group fields, without index raw data.
+    [[nodiscard]] std::set<FieldId>
+    CollectRowColumnFields() const;
+
     ProtoType info_;
 
-    SchemaPtr schema_;
+    // Only the prepared field identities survive the operation. FieldMeta,
+    // policies and defaults are borrowed from the caller while preparing.
+    std::vector<FieldId> field_ids_;
+    bool external_{false};
+    bool restrict_load_fields_{false};
 
     // Cache for quick field -> converted LoadIndexInfo lookup
     std::unordered_map<FieldId, std::vector<LoadIndexInfo>>
@@ -1268,7 +1441,7 @@ class SegmentLoadInfo {
     // Cache for column groups metadata (used with manifest mode). Mutable so
     // GetColumnGroups() can be const — the cache is a memoization of an
     // immutable manifest path.
-    mutable std::shared_ptr<milvus_storage::api::ColumnGroups> column_groups_;
+    mutable ManifestFieldMetadata manifest_metadata_;
 
     // Field IDs where text indexes were created from raw data (not loaded from files)
     // These should NOT be re-loaded in diff computation

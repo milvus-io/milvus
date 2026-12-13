@@ -17,24 +17,23 @@
 package meta
 
 import (
+	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/querycoordv2/session"
 )
 
 type Meta struct {
 	*CollectionManager
-	*ReplicaManager
 	*ResourceManager
 }
 
 func NewMeta(
-	idAllocator func() (int64, error),
 	catalog metastore.QueryCoordCatalog,
 	nodeMgr *session.NodeManager,
+	metaView metacache.MetaView,
 ) *Meta {
 	return &Meta{
-		NewCollectionManager(catalog),
-		NewReplicaManager(idAllocator, catalog),
+		NewCollectionManager(metaView),
 		NewResourceManager(catalog, nodeMgr),
 	}
 }

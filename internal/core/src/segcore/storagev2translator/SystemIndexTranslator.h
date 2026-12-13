@@ -21,7 +21,7 @@
 
 #include "cachinglayer/Translator.h"
 #include "common/Types.h"
-#include "mmap/ChunkedColumnInterface.h"
+#include "mmap/ChunkStorage.h"
 #include "segcore/InsertRecord.h"
 #include "segcore/TimestampIndex.h"
 
@@ -104,7 +104,7 @@ class TimestampIndexTranslator
     : public milvus::cachinglayer::Translator<TimestampIndexCell> {
  public:
     TimestampIndexTranslator(int64_t segment_id,
-                             std::shared_ptr<ChunkedColumnInterface> column,
+                             std::shared_ptr<ChunkStorage> column,
                              int64_t num_rows,
                              const std::string& warmup_policy = "");
 
@@ -116,9 +116,9 @@ class TimestampIndexTranslator
     milvus::cachinglayer::cid_t
     cell_id_of(milvus::cachinglayer::uid_t uid) const override;
 
-    std::pair<milvus::cachinglayer::ResourceUsage,
-              milvus::cachinglayer::ResourceUsage>
-    estimated_byte_size_of_cell(milvus::cachinglayer::cid_t cid) const override;
+    milvus::cachinglayer::LoadingResourceUsage
+    estimated_loading_usage(
+        const std::vector<milvus::cachinglayer::cid_t>& cids) const override;
 
     const std::string&
     key() const override;
@@ -139,7 +139,7 @@ class TimestampIndexTranslator
 
  private:
     int64_t segment_id_;
-    std::shared_ptr<ChunkedColumnInterface> column_;
+    std::shared_ptr<ChunkStorage> column_;
     int64_t num_rows_;
     std::string key_;
     milvus::cachinglayer::Meta meta_;
@@ -148,7 +148,7 @@ class TimestampIndexTranslator
 class PkIndexTranslator : public milvus::cachinglayer::Translator<PkIndexCell> {
  public:
     PkIndexTranslator(int64_t segment_id,
-                      std::shared_ptr<ChunkedColumnInterface> column,
+                      std::shared_ptr<ChunkStorage> column,
                       DataType data_type,
                       bool is_sorted_by_pk);
 
@@ -160,9 +160,9 @@ class PkIndexTranslator : public milvus::cachinglayer::Translator<PkIndexCell> {
     milvus::cachinglayer::cid_t
     cell_id_of(milvus::cachinglayer::uid_t uid) const override;
 
-    std::pair<milvus::cachinglayer::ResourceUsage,
-              milvus::cachinglayer::ResourceUsage>
-    estimated_byte_size_of_cell(milvus::cachinglayer::cid_t cid) const override;
+    milvus::cachinglayer::LoadingResourceUsage
+    estimated_loading_usage(
+        const std::vector<milvus::cachinglayer::cid_t>& cids) const override;
 
     const std::string&
     key() const override;
@@ -183,7 +183,7 @@ class PkIndexTranslator : public milvus::cachinglayer::Translator<PkIndexCell> {
 
  private:
     int64_t segment_id_;
-    std::shared_ptr<ChunkedColumnInterface> column_;
+    std::shared_ptr<ChunkStorage> column_;
     DataType data_type_;
     bool is_sorted_by_pk_;
     std::string key_;

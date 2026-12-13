@@ -24,6 +24,15 @@ extern "C" {
 struct ArrowSchema;
 struct ArrowArray;
 
+// Check the combined estimate for all winning segments before an independent
+// field read is submitted for each segment. Both arrays have num_segments entries.
+CStatus
+CheckRetrieveFieldBudget(CSegmentInterface* segments,
+                         const int64_t* row_counts,
+                         int64_t num_segments,
+                         CRetrievePlan plan,
+                         int64_t max_output_size);
+
 // Read output fields from multiple segments and export one Arrow
 // RecordBatch in the caller-provided row order.
 //
@@ -34,6 +43,9 @@ struct ArrowArray;
 // segment, merges via MergeDataArray into the requested order,
 // converts to Arrow via BuildExplicitFieldsBatch, and exports
 // via arrow::ExportRecordBatch.
+//
+// Before field reads, check the aggregate per-segment average-size estimate
+// against max_output_size. The caller subtracts any already-computed output.
 //
 // Caller owns out_schema/out_array and must release them through
 // the Arrow C Data Interface.
@@ -47,6 +59,7 @@ FillRetrieveFieldsOrdered(CSegmentInterface* segments,
                           const int32_t* seg_indices,
                           const int64_t* seg_offsets,
                           int64_t total_rows,
+                          int64_t max_output_size,
                           struct ArrowSchema* out_schema,
                           struct ArrowArray* out_array,
                           void* cancellation_source);

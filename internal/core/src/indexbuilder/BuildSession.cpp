@@ -32,6 +32,8 @@
 #include "common/Common.h"
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
+#include "common/FieldMeta.h"
+#include "common/Schema.h"
 #include "index/Families.h"
 #include "index/Meta.h"
 #include "index/ParamUtils.h"
@@ -57,6 +59,7 @@ AdaptBuildField(const storage::FileManagerContext& context) {
     result.field_type = static_cast<DataType>(schema.data_type());
     result.element_type = static_cast<DataType>(schema.element_type());
     result.nullable = schema.nullable();
+    result.element_nullable = schema.element_nullable();
     if (schema.has_default_value()) {
         result.estimated_missing_row_bytes =
             std::max<size_t>(1, schema.default_value().ByteSizeLong());
@@ -178,7 +181,6 @@ CompatibleType(DataType left, DataType right) {
 struct JsonProjectionShape {
     DataType value_type{DataType::NONE};
     bool is_array{false};
-    bool is_flat{false};
 };
 
 JsonProjectionShape
@@ -191,7 +193,7 @@ ParseJsonProjectionShape(const index::BuildParams& params) {
     }
     const auto cast = params.at(JSON_CAST_TYPE).get<std::string>();
     if (cast == "JSON") {
-        return {.value_type = DataType::JSON, .is_flat = true};
+        ThrowInfo(Unsupported, "JSON cast JSON has no physical index");
     }
     if (cast == "BOOL") {
         return {.value_type = DataType::BOOL};
@@ -306,17 +308,19 @@ struct VectorSideInputPlan {
 };
 
 storage::VisitOutcome
-VisitBuildField(const BuildSource& build_source,
-                const std::vector<std::string>* v1_files_override,
-                bool empty_v1_is_missing,
-                FieldId field_id,
-                DataType field_type,
-                DataType element_type,
-                int64_t dim,
-                const storage::FieldDataMeta& field_meta,
-                const storage::FileManagerContext& context,
-                const storage::FieldDataVisitor& visitor,
-                int64_t manifest_inflight_bytes) {
+VisitBuildField(
+    const BuildSource& build_source,
+    const std::vector<std::string>* v1_files_override,
+    bool empty_v1_is_missing,
+    FieldId field_id,
+    DataType field_type,
+    DataType element_type,
+    int64_t dim,
+    const storage::FieldDataMeta& field_meta,
+    const storage::FileManagerContext& context,
+    const storage::FieldDataVisitor& visitor,
+    int64_t manifest_inflight_bytes,
+    const std::optional<proto::schema::TypeSchema>& array_type = std::nullopt) {
     return std::visit(
         [&](const auto& source) -> storage::VisitOutcome {
             using Source = std::decay_t<decltype(source)>;
@@ -342,13 +346,17 @@ VisitBuildField(const BuildSource& build_source,
                     std::vector<std::string> batch_files(
                         files.begin() + static_cast<ptrdiff_t>(begin),
                         files.begin() + static_cast<ptrdiff_t>(begin + count));
-                    auto futures = storage::GetObjectData(
-                        context.chunkManagerPtr.get(), batch_files);
+                    auto futures =
+                        storage::GetObjectData(context.chunkManagerPtr.get(),
+                                               batch_files,
+                                               ThreadPoolPriority::HIGH,
+                                               true,
+                                               array_type);
                     std::exception_ptr first_failure;
                     bool stopped = false;
                     for (auto& future : futures) {
                         try {
-                            auto codec = future.get();
+                            auto codec = std::move(future).get();
                             AssertInfo(codec != nullptr,
                                        "binlog decoder returned null codec");
                             if (!first_failure && !stopped) {
@@ -380,7 +388,8 @@ VisitBuildField(const BuildSource& build_source,
                                                             element_type,
                                                             dim,
                                                             context.fs,
-                                                            visitor);
+                                                            visitor,
+                                                            array_type);
             } else if constexpr (std::is_same_v<Source, ManifestBuildSource>) {
                 std::optional<storage::StorageColumnMapping> mapping;
                 const auto mapping_it =
@@ -410,7 +419,8 @@ VisitBuildField(const BuildSource& build_source,
                     element_type,
                     std::move(mapping),
                     visitor,
-                    manifest_inflight_bytes);
+                    manifest_inflight_bytes,
+                    array_type);
             }
         },
         build_source);
@@ -550,22 +560,61 @@ BuildSession::BuildSession(BuildRequest request,
     : req_(std::move(request)),
       file_manager_context_(std::move(file_manager_context)),
       field_spec_(AdaptBuildField(file_manager_context_)) {
+    build_context_.build_id = file_manager_context_.indexMeta.build_id;
     NormalizeAndValidateRequest();
 }
 
+BuildSession::~BuildSession() = default;
+
 void
 BuildSession::BuildFromSource() {
+    LoadData();
+    Build();
+}
+
+void
+BuildSession::LoadData() {
     AssertInfo(state_ == State::Ready,
-               "index-build session cannot build more than once");
+               "index-build session cannot load input more than once");
+    state_ = State::Failed;
+    materializer_ = Materialize();
+    state_ = State::Loaded;
+}
+
+void
+BuildSession::Build() {
+    AssertInfo(state_ == State::Loaded,
+               "index-build session requires prepared input");
     try {
-        product_.emplace(RunToArtifact());
+        if (materializer_) {
+            product_.emplace(
+                BuildProduct::FromArtifact(std::move(*materializer_).Build()));
+        } else {
+            product_.emplace(BuildProduct::SkippedEmpty());
+        }
+        materializer_.reset();
         state_ =
             product_->IsSkippedEmpty() ? State::SkippedEmpty : State::Artifact;
+    } catch (const SegcoreError& error) {
+        materializer_.reset();
+        state_ = State::Failed;
+        if (error.get_error_code() != DataIsEmpty) {
+            throw;
+        }
+        product_.emplace(BuildProduct::SkippedEmpty());
+        state_ = State::SkippedEmpty;
     } catch (...) {
+        materializer_.reset();
         product_.reset();
         state_ = State::Failed;
         throw;
     }
+}
+
+bool
+BuildSession::TryReserveBuild() {
+    AssertInfo(state_ == State::Loaded, "index input is not prepared");
+    return !materializer_ || materializer_->TryReserveBuild();
 }
 
 void
@@ -608,17 +657,6 @@ BuildSession::NormalizeAndValidateRequest() {
             ThrowInfo(DataTypeInvalid,
                       "JSON build value type {} conflicts with its cast",
                       static_cast<int>(req_.value_type));
-        }
-        if (json_projection->is_flat) {
-            if (req_.family != index::families::kJsonFlat) {
-                ThrowInfo(DataTypeInvalid,
-                          "JSON cast JSON requires the flat JSON family");
-            }
-        } else {
-            if (req_.family == index::families::kJsonFlat) {
-                ThrowInfo(DataTypeInvalid,
-                          "typed JSON projection requires a predicate family");
-            }
         }
     } else {
         AssertInfo(req_.json_path.empty(),
@@ -678,9 +716,7 @@ BuildSession::NormalizeAndValidateRequest() {
         req_.params, "value_type", static_cast<int64_t>(req_.value_type));
     if (json_projection.has_value()) {
         const bool inner_nullable =
-            json_projection->is_flat || json_projection->is_array
-                ? field_spec_.nullable
-                : true;
+            json_projection->is_array ? field_spec_.nullable : true;
         req_.params["nullable"] = inner_nullable;
         ValidateOrSetInt64(
             req_.params, "element_type", static_cast<int64_t>(DataType::NONE));
@@ -741,22 +777,24 @@ BuildSession::ValidateInputSpec(const index::BuilderInputSpec& spec) const {
     }
 }
 
-BuildProduct
-BuildSession::RunToArtifact() {
+std::unique_ptr<BuildInputMaterializer>
+BuildSession::Materialize() {
     try {
         const auto add_missing_rows = [&](auto& materializer,
                                           int64_t missing_rows) {
             AssertInfo(missing_rows >= 0,
                        "index-build missing row count {} is negative",
                        missing_rows);
-            AssertInfo(
-                missing_rows == 0 || field_spec_.nullable ||
-                    file_manager_context_.fieldDataMeta.field_schema
-                        .has_default_value(),
-                "index-build source is missing {} rows for non-nullable field "
-                "{} without a default value",
-                missing_rows,
-                req_.field_id.get());
+            if (missing_rows > 0 && !field_spec_.nullable &&
+                !file_manager_context_.fieldDataMeta.field_schema
+                     .has_default_value()) {
+                ThrowInfo(DataFormatBroken,
+                          "index-build source is missing {} rows for "
+                          "non-nullable field "
+                          "{} without a default value",
+                          missing_rows,
+                          req_.field_id.get());
+            }
             while (missing_rows > 0) {
                 const auto batch_rows = MissingBatchRows(
                     field_spec_.estimated_missing_row_bytes, missing_rows);
@@ -766,43 +804,170 @@ BuildSession::RunToArtifact() {
             }
         };
 
+        const bool is_struct_text =
+            req_.family == index::families::kText &&
+            field_spec_.field_type == DataType::ARRAY &&
+            IsStructSubField(
+                file_manager_context_.fieldDataMeta.field_schema.name());
+
+        // Native-list ARRAY<VarChar> stores null elements in Arrow's value
+        // validity bitmap. Text builds need the typed list decoder so those
+        // positions reach the text materializer along with the strings.
+        std::optional<proto::schema::TypeSchema> text_array_type;
+        if (req_.family == index::families::kText &&
+            field_spec_.field_type == DataType::ARRAY &&
+            field_spec_.element_type == DataType::VARCHAR &&
+            field_spec_.element_nullable) {
+            text_array_type =
+                FieldMeta::ParseFrom(
+                    file_manager_context_.fieldDataMeta.field_schema)
+                    .get_array_type_schema();
+        }
+
         // Visits the primary field, hands each batch to consume, and returns
         // the number of rows decoded. A batch that would take the count past
         // row_limit is rejected before consume sees it.
         const auto visit_primary = [&](int64_t manifest_inflight_bytes,
                                        const char* label,
                                        int64_t row_limit,
-                                       const auto& consume) {
+                                       const auto& consume,
+                                       const auto& on_missing) {
             int64_t decoded_rows = 0;
-            const auto outcome = VisitBuildField(
-                req_.source,
-                nullptr,
-                false,
-                req_.field_id,
-                field_spec_.field_type,
-                field_spec_.element_type,
-                file_manager_context_.indexMeta.dim,
-                file_manager_context_.fieldDataMeta,
-                file_manager_context_,
-                [&](FieldDataPtr batch) {
-                    AssertInfo(batch != nullptr,
-                               "{} source produced a null field-data batch",
-                               label);
-                    const auto rows = batch->Length();
-                    if (rows > static_cast<size_t>(row_limit - decoded_rows)) {
-                        ThrowInfo(DataFormatBroken,
-                                  "{} source decoded more than {} rows",
-                                  label,
-                                  row_limit);
-                    }
-                    decoded_rows += static_cast<int64_t>(rows);
-                    consume(std::move(batch));
-                    return storage::VisitControl::Continue;
-                },
-                manifest_inflight_bytes);
+            const auto consume_batch = [&](FieldDataPtr batch) {
+                AssertInfo(batch != nullptr,
+                           "{} source produced a null field-data batch",
+                           label);
+                const auto rows = batch->Length();
+                if (rows > static_cast<size_t>(row_limit - decoded_rows)) {
+                    ThrowInfo(DataFormatBroken,
+                              "{} source decoded more than {} rows",
+                              label,
+                              row_limit);
+                }
+                decoded_rows += static_cast<int64_t>(rows);
+                consume(std::move(batch));
+                return storage::VisitControl::Continue;
+            };
+            const auto outcome =
+                VisitBuildField(req_.source,
+                                nullptr,
+                                false,
+                                req_.field_id,
+                                field_spec_.field_type,
+                                field_spec_.element_type,
+                                file_manager_context_.indexMeta.dim,
+                                file_manager_context_.fieldDataMeta,
+                                file_manager_context_,
+                                consume_batch,
+                                manifest_inflight_bytes,
+                                text_array_type);
             AssertInfo(outcome != storage::VisitOutcome::Stopped,
                        "always-continue {} visitor stopped early",
                        label);
+            const auto& field =
+                file_manager_context_.fieldDataMeta.field_schema;
+            const auto* v1 = std::get_if<V1BinlogBuildSource>(&req_.source);
+            const bool field_missing =
+                outcome == storage::VisitOutcome::FieldMissing ||
+                (v1 != nullptr && v1->files.empty());
+            if (is_struct_text && field_missing && decoded_rows == 0 &&
+                file_manager_context_.struct_text_source.has_value()) {
+                const auto& source = *file_manager_context_.struct_text_source;
+                AssertInfo(!(source.sibling_field_schema.has_value() &&
+                             !source.candidate_sibling_schemas.empty()),
+                           "struct text source cannot set both explicit "
+                           "sibling and candidate siblings");
+                const auto field_meta = FieldMeta::ParseFrom(field);
+                std::optional<proto::schema::FieldSchema> resolved_sibling;
+                if (source.sibling_field_schema.has_value()) {
+                    resolved_sibling = source.sibling_field_schema;
+                } else if (const auto* manifest =
+                               std::get_if<ManifestBuildSource>(&req_.source)) {
+                    resolved_sibling = storage::SelectPresentManifestField(
+                        manifest->manifest_path,
+                        file_manager_context_.loon_ffi_properties,
+                        source.candidate_sibling_schemas,
+                        file_manager_context_.storage_column_mappings);
+                } else {
+                    AssertInfo(source.candidate_sibling_schemas.empty(),
+                               "candidate struct text siblings require a "
+                               "manifest source");
+                }
+                if (resolved_sibling.has_value()) {
+                    const auto& sibling_schema = *resolved_sibling;
+                    const auto sibling_meta =
+                        FieldMeta::ParseFrom(sibling_schema);
+                    AssertInfo(GetStructNameForArrayField(sibling_meta) ==
+                                       GetStructNameForArrayField(field_meta) &&
+                                   sibling_schema.fieldid() != field.fieldid(),
+                               "struct text shape source is not a different "
+                               "child of the same struct");
+                    auto sibling_field = file_manager_context_.fieldDataMeta;
+                    sibling_field.field_id = sibling_schema.fieldid();
+                    sibling_field.field_schema = sibling_schema;
+                    std::optional<proto::schema::TypeSchema> sibling_array_type;
+                    if (sibling_meta.get_data_type() == DataType::ARRAY &&
+                        sibling_meta.is_native_list_array()) {
+                        sibling_array_type =
+                            sibling_meta.get_array_type_schema();
+                    }
+                    const auto sibling_outcome = VisitBuildField(
+                        req_.source,
+                        &source.sibling_insert_files,
+                        true,
+                        sibling_meta.get_id(),
+                        sibling_meta.get_data_type(),
+                        sibling_meta.get_element_type(),
+                        IsVectorDataType(sibling_meta.get_data_type())
+                            ? sibling_meta.get_dim()
+                            : 1,
+                        sibling_field,
+                        file_manager_context_,
+                        [&](FieldDataPtr batch) {
+                            AssertInfo(batch != nullptr,
+                                       "{} sibling source produced a null "
+                                       "field-data batch",
+                                       label);
+                            const auto rows = batch->Length();
+                            if (rows >
+                                static_cast<size_t>(row_limit - decoded_rows)) {
+                                ThrowInfo(DataFormatBroken,
+                                          "{} source decoded more than {} rows",
+                                          label,
+                                          row_limit);
+                            }
+                            const auto elements =
+                                storage::CountMissingStructTextElements(
+                                    field_meta, batch);
+                            decoded_rows += static_cast<int64_t>(rows);
+                            on_missing(static_cast<int64_t>(rows),
+                                       static_cast<size_t>(elements));
+                            return storage::VisitControl::Continue;
+                        },
+                        manifest_inflight_bytes,
+                        sibling_array_type);
+                    if (sibling_outcome != storage::VisitOutcome::Exhausted) {
+                        ThrowInfo(
+                            DataFormatBroken,
+                            "struct text shape source field {} is missing",
+                            sibling_schema.fieldid());
+                    }
+                } else {
+                    decoded_rows += row_limit;
+                    on_missing(row_limit, 0);
+                }
+            }
+            // A short struct child cannot reveal where its missing rows
+            // belong or how many sibling elements those rows contain.
+            // Prefix padding would silently change document coordinates.
+            if (is_struct_text && decoded_rows != req_.expected_rows) {
+                ThrowInfo(DataFormatBroken,
+                          "struct text field {} decoded {} of {} segment "
+                          "rows; missing row positions are unknown",
+                          req_.field_id.get(),
+                          decoded_rows,
+                          req_.expected_rows);
+            }
             return decoded_rows;
         };
 
@@ -817,25 +982,47 @@ BuildSession::RunToArtifact() {
             const auto add = [&](FieldDataPtr batch) {
                 materializer->Add(batch);
             };
-            if (std::holds_alternative<V1BinlogBuildSource>(req_.source)) {
-                // Binlogs reveal their row count only when decoded. Stream
-                // them assuming no prefix; when the field turns out short,
-                // start over with the prefix and stream the binlogs again.
-                // Only binlogs lacking leading rows pay the second read; a
-                // field without binlogs has nothing to read again.
+            const auto noop_missing = [](int64_t, size_t) {};
+            if (is_struct_text) {
+                // Struct sub-field text builds stream directly into the text
+                // builder without retaining column batches, and never
+                // prefix-pad partial columns.
+                visit_primary(storage::kStreamingInflightBytes,
+                              label,
+                              req_.expected_rows,
+                              add,
+                              [&](int64_t rows, size_t null_docs) {
+                                  materializer->AddMissingStructRows(rows,
+                                                                     null_docs);
+                              });
+                return;
+            }
+            if (std::holds_alternative<V1BinlogBuildSource>(req_.source) ||
+                req_.family == index::families::kVectorDisk) {
+                // Stream first so disk-vector input never retains the whole
+                // decoded column in memory. Only successful exhaustion can
+                // establish a missing leading prefix: read/decode failures
+                // propagate and never become synthesized rows. If complete
+                // source files hold fewer rows than expected, rebuild the
+                // materializer with the schema prefix before replaying them.
                 const auto decoded_rows =
                     visit_primary(storage::kStreamingInflightBytes,
                                   label,
                                   req_.expected_rows,
-                                  add);
+                                  add,
+                                  noop_missing);
                 if (decoded_rows == req_.expected_rows) {
                     return;
                 }
                 materializer = make_materializer();
                 add_missing_rows(*materializer,
                                  req_.expected_rows - decoded_rows);
-                const auto replayed_rows = visit_primary(
-                    storage::kStreamingInflightBytes, label, decoded_rows, add);
+                const auto replayed_rows =
+                    visit_primary(storage::kStreamingInflightBytes,
+                                  label,
+                                  decoded_rows,
+                                  add,
+                                  noop_missing);
                 if (replayed_rows != decoded_rows) {
                     ThrowInfo(DataFormatBroken,
                               "{} source decoded {} rows on its second read "
@@ -846,25 +1033,17 @@ BuildSession::RunToArtifact() {
                 }
                 return;
             }
-            if (req_.family == index::families::kVectorDisk) {
-                // Column-group and manifest disk-vector sources fill no
-                // prefix; FinishPrimary rejects a short source.
-                visit_primary(storage::kStreamingInflightBytes,
-                              label,
-                              req_.expected_rows,
-                              add);
-                return;
-            }
             // Column-group and manifest sources: retain the decoded batches so
             // the prefix length is known before any row is fed.
             std::vector<FieldDataPtr> batches;
-            const auto decoded_rows =
-                visit_primary(storage::kAccumulatingInflightBytes,
-                              label,
-                              req_.expected_rows,
-                              [&](FieldDataPtr batch) {
-                                  batches.push_back(std::move(batch));
-                              });
+            const auto decoded_rows = visit_primary(
+                storage::kAccumulatingInflightBytes,
+                label,
+                req_.expected_rows,
+                [&](FieldDataPtr batch) {
+                    batches.push_back(std::move(batch));
+                },
+                noop_missing);
             add_missing_rows(*materializer, req_.expected_rows - decoded_rows);
             for (auto& batch : batches) {
                 materializer->Add(batch);
@@ -880,9 +1059,11 @@ BuildSession::RunToArtifact() {
                     req_.value_type,
                     file_manager_context_.indexMeta.dim,
                     field_spec_.nullable,
+                    field_spec_.element_nullable,
                     req_.expected_rows,
                     req_.family,
-                    req_.params);
+                    req_.params,
+                    &build_context_);
             };
             auto materializer = make_materializer();
             const auto spec = materializer->InputSpec();
@@ -890,7 +1071,10 @@ BuildSession::RunToArtifact() {
             const auto vector_side_input = PrepareVectorSideInputPlan(
                 req_, field_spec_, file_manager_context_, spec);
 
-            materialize_primary(materializer, make_materializer, "disk vector");
+            if (!spec.use_memory || !ReadDenseInput(*materializer)) {
+                materialize_primary(
+                    materializer, make_materializer, "disk vector");
+            }
             materializer->FinishPrimary();
             if (materializer->RequiresEngineBuild() &&
                 vector_side_input.has_value()) {
@@ -901,7 +1085,7 @@ BuildSession::RunToArtifact() {
                                                 materializer->PrimaryLayout());
                 materializer->SetScalarInfo(std::move(scalar_info));
             }
-            return BuildProduct::FromArtifact(std::move(*materializer).Build());
+            return materializer;
         }
 
         if (req_.family == index::families::kVectorMem) {
@@ -910,17 +1094,21 @@ BuildSession::RunToArtifact() {
                     field_spec_.field_type,
                     req_.value_type,
                     file_manager_context_.indexMeta.dim,
+                    field_spec_.element_nullable,
                     req_.expected_rows,
                     req_.family,
-                    req_.params);
+                    req_.params,
+                    &build_context_);
             };
             auto materializer = make_materializer();
             const auto spec = materializer->InputSpec();
             ValidateInputSpec(spec);
             const auto vector_side_input = PrepareVectorSideInputPlan(
                 req_, field_spec_, file_manager_context_, spec);
-            materialize_primary(
-                materializer, make_materializer, "resident vector");
+            if (!ReadDenseInput(*materializer)) {
+                materialize_primary(
+                    materializer, make_materializer, "resident vector");
+            }
             if (vector_side_input.has_value()) {
                 auto scalar_info =
                     MaterializeVectorScalarInfo(*vector_side_input,
@@ -929,7 +1117,7 @@ BuildSession::RunToArtifact() {
                                                 materializer->PrimaryLayout());
                 materializer->SetScalarInfo(std::move(scalar_info));
             }
-            return BuildProduct::FromArtifact(std::move(*materializer).Build());
+            return materializer;
         }
 
         const auto make_materializer = [&] {
@@ -942,13 +1130,31 @@ BuildSession::RunToArtifact() {
         auto materializer = make_materializer();
         ValidateInputSpec(materializer->InputSpec());
         materialize_primary(materializer, make_materializer, "scalar");
-        return BuildProduct::FromArtifact(std::move(*materializer).Build());
+        return materializer;
     } catch (const SegcoreError& error) {
         if (error.get_error_code() == DataIsEmpty) {
-            return BuildProduct::SkippedEmpty();
+            return nullptr;
         }
         throw;
     }
+}
+
+template <typename Materializer>
+bool
+BuildSession::ReadDenseInput(Materializer& materializer) {
+    const auto* source = std::get_if<ManifestBuildSource>(&req_.source);
+    if (!source) {
+        return false;
+    }
+    auto rows = storage::ReadFieldDataFromManifestInto(
+        source->manifest_path, file_manager_context_, req_.expected_rows, [&] {
+            return materializer.AllocateInput();
+        });
+    if (!rows) {
+        return false;
+    }
+    materializer.FinishInput(*rows);
+    return true;
 }
 
 storage::ArtifactStats
@@ -985,7 +1191,9 @@ BuildSession::Publish() const {
             is_index ? manager.GetRemoteIndexObjectPrefix() + "/" + basename
                      : basename;
         return storage::ArtifactStats(
-            size, {storage::SerializedFileInfo(location, size)});
+            size,
+            {storage::SerializedFileInfo(location, size)},
+            writer->IsEncrypted());
     }
     auto sink = std::make_unique<storage::V1DiskSink>(
         file_manager_context_, req_.output.storage_namespace);

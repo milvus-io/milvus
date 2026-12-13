@@ -25,6 +25,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -44,46 +45,51 @@ type WALConfig struct {
 	Runtime              moduleapi.Runtime
 	Materializer         Materializer
 	OnMaterialized       func(uint64)
-	// Earlier L1 segments must exist in DataCoord before L0 can be compacted.
-	// This waits for registration only, never for L1 flush or final commit.
-	GrowingSegmentsRegistered func(uint64) bool
+	// Every earlier L1 must have completed final DataCoord publication.
+	// Object writes and Growing registration alone do not satisfy this gate.
+	EarlierSegmentsFlushed func(uint64) bool
 }
 
 // WALMaterializer holds Delete handles until L0 output is registered with
 // DataCoord. This makes the global recovery checkpoint safe for legacy queries.
 // TODO: Remove after enabling queryview and reconnect the Summary materializer.
-// Unlike the Summary consumer, it can write L0 while L1 segments are growing;
-// DataCoord's L0 compaction policy owns the dependency on those segments.
+// Materialization waits for earlier L1 final commits across all partitions.
 type WALMaterializer struct {
-	growingSegmentsRegistered func(uint64) bool
-	mu                        sync.Mutex
-	vchannel                  string
-	materialized              uint64
-	observed                  uint64
-	pending                   []message.RetainedImmutableMessage
-	pendingBytes              uint64
-	pendingSince              time.Time
-	flushThrough              uint64
-	maxBytes                  uint64
-	maxRows                   uint64
-	runtime                   moduleapi.Runtime
-	writer                    Materializer
-	onMaterialized            func(uint64)
-	task                      *walMaterializeTask
-	terminalErr               error
+	earlierSegmentsFlushed func(uint64) bool
+	mu                     sync.Mutex
+	vchannel               string
+	materialized           uint64
+	observed               uint64
+	pending                []pendingWALMessage
+	pendingBytes           uint64
+	pendingSince           time.Time
+	flushThrough           uint64
+	pressureThrough        uint64
+	maxBytes               uint64
+	maxRows                uint64
+	runtime                moduleapi.Runtime
+	writer                 Materializer
+	onMaterialized         func(uint64)
+	task                   *walMaterializeTask
+	terminalErr            error
+}
+
+type pendingWALMessage struct {
+	message.RetainedImmutableMessage
+	charge uint64
 }
 
 func NewWALMaterializer(config WALConfig) *WALMaterializer {
 	return &WALMaterializer{
-		vchannel:                  config.VChannel,
-		materialized:              config.MaterializedTimeTick,
-		observed:                  config.MaterializedTimeTick,
-		maxBytes:                  config.MaterializeMaxBytes,
-		maxRows:                   config.MaterializeMaxRows,
-		runtime:                   config.Runtime,
-		writer:                    config.Materializer,
-		onMaterialized:            config.OnMaterialized,
-		growingSegmentsRegistered: config.GrowingSegmentsRegistered,
+		vchannel:               config.VChannel,
+		materialized:           config.MaterializedTimeTick,
+		observed:               config.MaterializedTimeTick,
+		maxBytes:               config.MaterializeMaxBytes,
+		maxRows:                config.MaterializeMaxRows,
+		runtime:                config.Runtime,
+		writer:                 config.Materializer,
+		onMaterialized:         config.OnMaterialized,
+		earlierSegmentsFlushed: config.EarlierSegmentsFlushed,
 	}
 }
 
@@ -93,41 +99,65 @@ func (m *WALMaterializer) MaterializedTimeTick() uint64 {
 	return m.materialized
 }
 
-func (m *WALMaterializer) ObserveMessage(retained message.RetainedImmutableMessage) {
+func (m *WALMaterializer) ObserveMessage(ctx context.Context, retained message.RetainedImmutableMessage) error {
 	msg := retained.Message()
 	flush := isL0FlushMessage(msg.MessageType())
 	deleted := messageutil.ClassifyTransformLogMessage(msg) == messageutil.TransformLogKindDelete
 	m.mu.Lock()
 	if m.terminalErr != nil {
+		err := m.terminalErr
 		m.mu.Unlock()
 		if deleted || flush {
 			retained.IntoPoisoned()
 		}
-		return
+		return err
 	}
 	if msg.TimeTick() <= m.observed {
 		m.mu.Unlock()
-		return
+		return nil
+	}
+	if !deleted && !flush {
+		m.observed = msg.TimeTick()
+		m.mu.Unlock()
+		return nil
+	}
+	var charge uint64
+	if deleted {
+		var err error
+		charge, err = deleteBytes(ctx, msg)
+		if err != nil {
+			if ctx.Err() != nil {
+				m.mu.Unlock()
+				return ctx.Err()
+			}
+			m.terminalErr = err
+			pending := m.pending
+			m.pending = nil
+			m.pendingBytes = 0
+			m.pendingSince = time.Time{}
+			retained.IntoPoisoned()
+			m.mu.Unlock()
+			// The caller owns retained. Release only this consumer's queued clones.
+			// An earlier active batch keeps its task ownership and may finish normally.
+			for _, handle := range pending {
+				handle.PoisonedRelease()
+			}
+			return err
+		}
 	}
 	m.observed = msg.TimeTick()
-	if !deleted && !flush {
-		m.mu.Unlock()
-		return
-	}
 	if len(m.pending) == 0 {
 		m.pendingSince = time.Now()
 	}
-	m.pending = append(m.pending, retained.Clone())
-	if deleted {
-		// Account only Delete payloads, even for mixed Insert/Delete transactions.
-		m.pendingBytes += deleteBytes(msg)
-	}
+	m.pending = append(m.pending, pendingWALMessage{RetainedImmutableMessage: retained.Clone(), charge: charge})
+	m.pendingBytes += charge
 	if flush {
 		m.flushThrough = msg.TimeTick()
 	}
 	task := m.scheduleLocked()
 	m.mu.Unlock()
 	m.submit(task)
+	return nil
 }
 
 // isL0FlushMessage identifies explicit WAL boundaries for L0 materialization.
@@ -142,28 +172,37 @@ func isL0FlushMessage(t message.MessageType) bool {
 	}
 }
 
-func deleteBytes(msg message.ImmutableMessage) uint64 {
+func deleteBytes(ctx context.Context, msg message.ImmutableMessage) (uint64, error) {
 	var size uint64
-	count := func(msg message.ImmutableMessage) error {
-		if msg.MessageType() == message.MessageTypeDelete {
-			body := message.MustAsImmutableDeleteMessageV1(msg).MustBody()
-			size += uint64(proto.Size(body.GetPrimaryKeys()) + 8*messageutil.PrimaryKeyCount(body.GetPrimaryKeys()))
-		}
-		return nil
+	err := messageutil.RangeDeleteEffects(ctx, msg, func(_ int64, keys *schemapb.IDs) {
+		size += uint64(proto.Size(keys) + 8*messageutil.PrimaryKeyCount(keys))
+	})
+	if err != nil {
+		return 0, err
 	}
-	if msg.MessageType() == message.MessageTypeTxn {
-		_ = message.AsImmutableTxnMessage(msg).RangeOver(count)
-	} else {
-		_ = count(msg)
-	}
-	return size
+	return size, nil
 }
 
 // RequestPersistThrough shares the SegmentView stall/pressure contract. A batch
 // may include later pending messages but never waits for additional input.
 func (m *WALMaterializer) RequestPersistThrough(through uint64) {
+	m.requestPersistThrough(through, false)
+}
+
+// RequestPersistThroughUnderPressure promotes persistence needed by the recovery tail.
+func (m *WALMaterializer) RequestPersistThroughUnderPressure(through uint64) {
+	m.requestPersistThrough(through, true)
+}
+
+func (m *WALMaterializer) requestPersistThrough(through uint64, underPressure bool) {
 	m.mu.Lock()
 	m.flushThrough = max(m.flushThrough, min(through, m.observed))
+	if underPressure && through > m.materialized {
+		m.pressureThrough = max(m.pressureThrough, min(through, m.observed))
+		if m.task != nil && m.task.handles[0].Message().TimeTick() <= through {
+			m.task.priority.Promote()
+		}
+	}
 	task := m.scheduleLocked()
 	m.mu.Unlock()
 	m.submit(task)
@@ -197,14 +236,19 @@ func (m *WALMaterializer) scheduleLocked() *walMaterializeTask {
 		}
 	}
 	handles := m.pending[:end:end]
+	var charged uint64
+	for _, handle := range handles {
+		charged += handle.charge
+	}
 	task := &walMaterializeTask{owner: m, handles: handles, through: handles[len(handles)-1].Message().TimeTick()}
 	m.pending = m.pending[end:]
-	for _, handle := range handles {
-		m.pendingBytes -= deleteBytes(handle.Message())
-	}
+	m.pendingBytes -= charged
 	if len(m.pending) == 0 {
 		m.pending = nil
 		m.pendingSince = time.Time{}
+	}
+	if handles[0].Message().TimeTick() <= m.pressureThrough {
+		task.priority.Promote()
 	}
 	m.task = task
 	return task
@@ -212,20 +256,24 @@ func (m *WALMaterializer) scheduleLocked() *walMaterializeTask {
 
 func (m *WALMaterializer) submit(task *walMaterializeTask) {
 	if task != nil {
-		m.runtime.Scheduler.Submit(task)
+		task.priority.Submit(m.runtime.Scheduler, task)
 	}
 }
 
 type walMaterializeTask struct {
-	mu      sync.Mutex
-	owner   *WALMaterializer
-	handles []message.RetainedImmutableMessage
-	through uint64
-	done    bool
-	err     error
+	priority moduleapi.DataTaskPriority
+	mu       sync.Mutex
+	owner    *WALMaterializer
+	handles  []pendingWALMessage
+	through  uint64
+	done     bool
+	err      error
 }
 
 func (t *walMaterializeTask) Execute(ctx context.Context) error {
+	if !t.owner.runtime.FlushBarrier.Allows(t.owner.vchannel, t.through) {
+		return nodescheduler.ErrDelay
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.done {
@@ -235,13 +283,20 @@ func (t *walMaterializeTask) Execute(ctx context.Context) error {
 		return err
 	}
 	m := t.owner
-	if m.growingSegmentsRegistered != nil && !m.growingSegmentsRegistered(t.through) {
+	if m.earlierSegmentsFlushed != nil && !m.earlierSegmentsFlushed(t.through) {
 		return nodescheduler.ErrDelay
 	}
 	var entries []*streamingpb.TransformLogEntry
 	positions := make(map[uint64]*msgpb.MsgPosition)
 	for _, handle := range t.handles {
-		entry := messageutil.BuildTransformLogEntry(handle.Message(), messageutil.TransformEntryOption{})
+		entry, err := messageutil.ReadTransformLogEntry(ctx, handle.Message(), messageutil.TransformEntryOption{})
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			t.poison(ctx, err)
+			return err
+		}
 		if entry != nil && entry.GetDelete() != nil {
 			entries = append(entries, entry)
 			positions[entry.GetTimeTick()] = utility.NewMessagePosition(handle.Message(), m.vchannel)
@@ -254,13 +309,8 @@ func (t *walMaterializeTask) Execute(ctx context.Context) error {
 		if err := m.writer.Materialize(ctx, MaterializeRequest{
 			VChannel: m.vchannel, TargetTimeTick: t.through,
 			Entries: entries, MaxRows: m.maxRows, MaxBytes: m.maxBytes,
-			StartPositions: positions,
-			Checkpoint:     utility.NewMessagePosition(t.handles[len(t.handles)-1].Message(), m.vchannel),
+			DeletePositions: positions,
 		}); err != nil {
-			if errors.Is(err, merr.ErrChannelMisrouted) {
-				t.poison(ctx, err)
-				return err
-			}
 			return errors.Mark(err, nodescheduler.ErrDelay)
 		}
 	}
@@ -283,8 +333,7 @@ func (t *walMaterializeTask) Execute(ctx context.Context) error {
 	return nil
 }
 
-// poison terminates this old owner's materializer without completing its WAL
-// prefix. A new owner replays those messages; poison is only local state.
+// poison stops this consumer at an unreadable WAL entry and retains its checkpoint.
 func (t *walMaterializeTask) poison(ctx context.Context, err error) {
 	m := t.owner
 	m.mu.Lock()
@@ -305,6 +354,6 @@ func (t *walMaterializeTask) poison(ctx context.Context, err error) {
 	for _, handle := range pending {
 		handle.PoisonedRelease()
 	}
-	mlog.Warn(ctx, "L0 materializer lost WAL ownership, poisoned pending messages",
+	mlog.Warn(ctx, "L0 materializer could not read WAL entry, poisoned pending messages",
 		mlog.String("vchannel", m.vchannel), mlog.Err(err))
 }

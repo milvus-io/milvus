@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include "common/FeatureBits.h"
 #include "common/FieldMeta.h"
 #include "common/QueryInfo.h"
 #include "common/Types.h"
@@ -30,6 +31,9 @@ class PlanNodeVisitor;
 
 struct PlanOptions {
     bool expr_use_json_stats = true;
+    // Non-null when execution features are requested. Operators share their
+    // query context's recorder. Segment scans merge theirs into the plan recorder.
+    std::shared_ptr<FeatureRecorder> feature_recorder;
 };
 
 // Base of all Nodes
@@ -63,6 +67,10 @@ struct RetrievePlanNode : PlanNode {
 
     int64_t limit_;
     bool has_order_by_ = false;
+    // Percentile aggregation carries ARRAY summaries and candidate payloads.
+    // SegmentInterface applies the retrieve byte limit to those payloads after
+    // materialization.
+    bool has_percentile_ = false;
     // Non-sort output fields deferred for late materialization (two-project mode).
     // Empty means single-project mode (all columns materialized in the first project).
     std::vector<FieldId> deferred_field_ids_;

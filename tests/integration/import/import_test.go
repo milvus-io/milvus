@@ -19,6 +19,7 @@ package importv2
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -34,13 +35,14 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/tests/integration"
 )
 
 type importTestBase struct {
-	importSuite
+	integration.MiniClusterSuite
 
 	failed       bool
 	failedReason string
@@ -65,12 +67,12 @@ type MultiFileTypeImportSuite struct {
 
 func (s *importTestBase) SetupSuite() {
 	s.WithMilvusConfig(paramtable.Get().RootCoordCfg.DmlChannelNum.Key, "4")
-	s.importSuite.SetupSuite()
+	s.MiniClusterSuite.SetupSuite()
 }
 
 func (s *importTestBase) SetupTest() {
 	s.failed = false
-	s.fileType = importutilv2.Parquet
+	s.fileType = importutilv2.FileTypeParquet
 	s.pkType = schemapb.DataType_Int64
 
 	s.vecType = schemapb.DataType_FloatVector
@@ -129,11 +131,11 @@ func (s *importTestBase) run() {
 	options := []*commonpb.KeyValuePair{}
 
 	switch s.fileType {
-	case importutilv2.Numpy:
+	case importutilv2.FileTypeNumpy:
 		importFile, err := GenerateNumpyFiles(c, schema, rowCount)
 		s.NoError(err)
 		files = []*internalpb.ImportFile{importFile}
-	case importutilv2.JSON:
+	case importutilv2.FileTypeJSON:
 		rowBasedFile := GenerateJSONFile(s.T(), c, schema, rowCount)
 		files = []*internalpb.ImportFile{
 			{
@@ -142,7 +144,7 @@ func (s *importTestBase) run() {
 				},
 			},
 		}
-	case importutilv2.Parquet:
+	case importutilv2.FileTypeParquet:
 		filePath, err := GenerateParquetFile(s.Cluster, schema, rowCount)
 		s.NoError(err)
 		files = []*internalpb.ImportFile{
@@ -152,7 +154,7 @@ func (s *importTestBase) run() {
 				},
 			},
 		}
-	case importutilv2.CSV:
+	case importutilv2.FileTypeCsv:
 		filePath, sep := GenerateCSVFile(s.T(), s.Cluster, schema, rowCount)
 		options = []*commonpb.KeyValuePair{{Key: "sep", Value: string(sep)}}
 		s.NoError(err)
@@ -178,7 +180,7 @@ func (s *importTestBase) run() {
 	err = WaitForImportDone(ctx, c, jobID)
 	if s.failed {
 		s.T().Logf("expect failed import, err=%s", err)
-		s.Error(err)
+		s.Require().Error(err)
 		s.Contains(err.Error(), s.failedReason)
 		return
 	}
@@ -188,11 +190,7 @@ func (s *importTestBase) run() {
 	s.NoError(err)
 	s.NotEmpty(segments)
 	for _, segment := range segments {
-		s.True(len(segment.GetBinlogs()) > 0)
-		s.NoError(CheckLogID(segment.GetBinlogs()))
-		s.True(len(segment.GetDeltalogs()) == 0)
-		s.True(len(segment.GetStatslogs()) > 0)
-		s.NoError(CheckLogID(segment.GetStatslogs()))
+		s.assertImportedSegmentMetadata(segment, fieldSchema1.GetFieldID())
 	}
 
 	// create index
@@ -238,6 +236,38 @@ func (s *BulkInsertSuite) TestGeometryTypes() {
 	s.run()
 }
 
+func (s *MultiFileTypeImportSuite) TestMultiFileTypes() {
+	fileTypeArr := []importutilv2.FileType{importutilv2.FileTypeJSON, importutilv2.FileTypeNumpy, importutilv2.FileTypeParquet, importutilv2.FileTypeCsv}
+	vectorTypes := []struct {
+		vecType    schemapb.DataType
+		indexType  indexparamcheck.IndexType
+		metricType metric.MetricType
+	}{
+		{schemapb.DataType_BinaryVector, "BIN_IVF_FLAT", metric.HAMMING},
+		{schemapb.DataType_FloatVector, "HNSW", metric.L2},
+		{schemapb.DataType_Float16Vector, "HNSW", metric.L2},
+		{schemapb.DataType_BFloat16Vector, "HNSW", metric.L2},
+		{schemapb.DataType_Int8Vector, "HNSW", metric.L2},
+		{schemapb.DataType_SparseFloatVector, "SPARSE_WAND", metric.IP},
+	}
+
+	for _, fileType := range fileTypeArr {
+		for _, vectorType := range vectorTypes {
+			// Numpy does not support sparse vectors.
+			if fileType == importutilv2.FileTypeNumpy && vectorType.vecType == schemapb.DataType_SparseFloatVector {
+				continue
+			}
+			s.Run(fmt.Sprintf("%s/%s", fileType, vectorType.vecType), func() {
+				s.fileType = fileType
+				s.vecType = vectorType.vecType
+				s.indexType = vectorType.indexType
+				s.metricType = vectorType.metricType
+				s.run()
+			})
+		}
+	}
+}
+
 func (s *BulkInsertSuite) TestPK() {
 	s.pkType = schemapb.DataType_Int64
 	s.run()
@@ -247,6 +277,13 @@ func (s *BulkInsertSuite) TestPK() {
 }
 
 func (s *BulkInsertSuite) TestZeroRowCount() {
+	s.runZeroRowCountTest(true)
+}
+
+// runZeroRowCountTest is shared by the V2 and V3 suites. A zero-row ordinary job
+// short-circuits to Completed under auto_commit, or parks in Uncommitted without
+// it, and produces no segments either way.
+func (s *importTestBase) runZeroRowCountTest(autoCommit bool) {
 	const (
 		rowCount = 0
 	)
@@ -287,17 +324,30 @@ func (s *BulkInsertSuite) TestZeroRowCount() {
 	importResp, err := c.ProxyClient.ImportV2(ctx, &internalpb.ImportRequest{
 		CollectionName: collectionName,
 		Files:          files,
+		Options:        zeroRowOptions(autoCommit),
 	})
 	s.NoError(err)
 	mlog.Info(context.TODO(), "Import result", mlog.Any("importResp", importResp))
 
 	jobID := importResp.GetJobID()
-	err = WaitForImportDone(ctx, c, jobID)
-	s.NoError(err)
+	if autoCommit {
+		s.NoError(WaitForImportDone(ctx, c, jobID))
+	} else {
+		s.NoError(WaitForImportState(ctx, c, jobID, internalpb.ImportJobState_Uncommitted))
+	}
 
 	segments, err := c.ShowSegments(collectionName)
 	s.NoError(err)
 	s.Empty(segments)
+}
+
+// zeroRowOptions keeps the auto_commit default (true) when requested; an explicit
+// auto_commit=false parks the job in Uncommitted.
+func zeroRowOptions(autoCommit bool) []*commonpb.KeyValuePair {
+	if autoCommit {
+		return nil
+	}
+	return []*commonpb.KeyValuePair{{Key: "auto_commit", Value: "false"}}
 }
 
 func (s *BulkInsertSuite) TestImportFixedSizeListParquet() {
@@ -370,10 +420,7 @@ func (s *BulkInsertSuite) TestImportFixedSizeListParquet() {
 	s.NoError(err)
 	s.NotEmpty(segments)
 	for _, segment := range segments {
-		s.NotEmpty(segment.GetBinlogs())
-		s.NoError(CheckLogID(segment.GetBinlogs()))
-		s.NotEmpty(segment.GetStatslogs())
-		s.NoError(CheckLogID(segment.GetStatslogs()))
+		s.assertImportedSegmentMetadata(segment, schema.GetFields()[0].GetFieldID())
 	}
 
 	createIndexStatus, err := c.MilvusClient.CreateIndex(ctx, &milvuspb.CreateIndexRequest{
@@ -435,11 +482,31 @@ func (s *BulkInsertSuite) TestImportFixedSizeListParquet() {
 }
 
 func (s *BulkInsertSuite) TestDiskQuotaExceeded() {
+	// Etcd writes only schedule a configuration refresh. Observe the MixCoord
+	// process before submitting a job whose result depends on the new quota.
+	waitForQuota := func(quota string) {
+		ctx, cancel := context.WithTimeout(s.Cluster.GetContext(), 10*time.Second)
+		defer cancel()
+		s.Require().Eventually(func() bool {
+			response, err := s.Cluster.MixCoordClient.ShowConfigurations(ctx, &internalpb.ShowConfigurationsRequest{Pattern: "diskprotection"})
+			if merr.CheckRPCCall(response, err) != nil {
+				return false
+			}
+			values := make(map[string]string)
+			for _, kv := range response.GetConfiguations() {
+				values[strings.ToLower(kv.GetKey())] = kv.GetValue()
+			}
+			params := &paramtable.Get().QuotaConfig
+			return values[strings.ToLower(params.DiskProtectionEnabled.Key)] == "true" &&
+				values[strings.ToLower(params.DiskQuota.Key)] == quota
+		}, 10*time.Second, 100*time.Millisecond, "MixCoord must apply disk quota %s before import", quota)
+	}
 	revertGuard := s.Cluster.MustModifyMilvusConfig(map[string]string{
 		paramtable.Get().QuotaConfig.DiskProtectionEnabled.Key: "true",
 		paramtable.Get().QuotaConfig.DiskQuota.Key:             "100",
 	})
 	defer revertGuard()
+	waitForQuota("100")
 
 	s.failed = false
 	s.run()
@@ -448,6 +515,7 @@ func (s *BulkInsertSuite) TestDiskQuotaExceeded() {
 		paramtable.Get().QuotaConfig.DiskQuota.Key: "0.01",
 	})
 	defer revertGuard2()
+	waitForQuota("0.01")
 
 	s.failed = true
 	s.failedReason = "disk quota exceeded"

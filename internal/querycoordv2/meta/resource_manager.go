@@ -35,9 +35,11 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -48,6 +50,9 @@ import (
 var errNodeNotEnough = errors.New("nodes not enough")
 
 type ResourceManager struct {
+	qviewListeners    map[uint64]func(string, []int64)
+	nextQViewListener uint64
+
 	incomingNode typeutil.UniqueSet // incomingNode is a temporary set for incoming hangup node,
 	// after node is assigned to resource group, it will be removed from this set.
 	groups    map[string]*ResourceGroup // primary index from resource group name to resource group
@@ -61,8 +66,6 @@ type ResourceManager struct {
 	rwmutex           sync.RWMutex
 	rgChangedNotifier *syncutil.VersionedNotifier // used to notify that resource group has been changed.
 	// resource_observer will listen this notifier to do a resource group recovery.
-	nodeChangedNotifier *syncutil.VersionedNotifier // used to notify that node distribution in resource group has been changed.
-	// replica_observer will listen this notifier to do a replica recovery.
 }
 
 // NewResourceManager is used to create a ResourceManager instance.
@@ -77,9 +80,8 @@ func NewResourceManager(catalog metastore.QueryCoordCatalog, nodeMgr *session.No
 		catalog:      catalog,
 		nodeMgr:      nodeMgr,
 
-		rwmutex:             sync.RWMutex{},
-		rgChangedNotifier:   syncutil.NewVersionedNotifier(),
-		nodeChangedNotifier: syncutil.NewVersionedNotifier(),
+		rwmutex:           sync.RWMutex{},
+		rgChangedNotifier: syncutil.NewVersionedNotifier(),
 	}
 }
 
@@ -446,14 +448,14 @@ func (rm *ResourceManager) DropResourceGroup(ctx context.Context, rgName string)
 	// After recovering, all node assigned to these rg has been removed.
 	// no secondary index need to be removed.
 	delete(rm.groups, rgName)
+	rm.publishResourceGroupLocked(rgName, nil)
 	metrics.QueryCoordResourceGroupInfo.DeletePartialMatch(prometheus.Labels{
 		metrics.ResourceGroupLabelName: rgName,
 	})
 	metrics.QueryCoordResourceGroupReplicaTotal.DeletePartialMatch(prometheus.Labels{
 		metrics.ResourceGroupLabelName: rgName,
 	})
-	metrics.QueryCoordLoadDemandMemoryBytes.DeleteLabelValues(rgName)
-	metrics.QueryCoordLoadDemandDiskBytes.DeleteLabelValues(rgName)
+	metrics.DeleteQueryCoordLoadDemand(rgName)
 
 	mlog.Info(context.TODO(), "remove resource group",
 		mlog.String("rgName", rgName),
@@ -461,21 +463,6 @@ func (rm *ResourceManager) DropResourceGroup(ctx context.Context, rgName string)
 	// notify that resource group has been changed.
 	rm.rgChangedNotifier.NotifyAll()
 	return nil
-}
-
-// GetResourceGroups return snapshots of multi resource groups, it can be used to get a consistent view of multi rg.
-func (rm *ResourceManager) GetResourceGroups(ctx context.Context, rgNames []string) (map[string]*ResourceGroup, error) {
-	rm.rwmutex.RLock()
-	defer rm.rwmutex.RUnlock()
-
-	ret := make(map[string]*ResourceGroup, len(rgNames))
-	for _, name := range rgNames {
-		if rm.groups[name] == nil {
-			return nil, merr.WrapErrResourceGroupNotFound(name)
-		}
-		ret[name] = rm.groups[name].Snapshot()
-	}
-	return ret, nil
 }
 
 // GetNodes return nodes of given resource group.
@@ -486,43 +473,6 @@ func (rm *ResourceManager) GetNodes(ctx context.Context, rgName string) ([]int64
 		return nil, merr.WrapErrResourceGroupNotFound(rgName)
 	}
 	return rm.groups[rgName].GetNodes(), nil
-}
-
-// VerifyNodeCount verifies that every required resource group has exactly the required number of nodes.
-func (rm *ResourceManager) VerifyNodeCount(ctx context.Context, requiredNodeCount map[string]int) error {
-	rm.rwmutex.RLock()
-	defer rm.rwmutex.RUnlock()
-	for rgName, nodeCount := range requiredNodeCount {
-		if rm.groups[rgName] == nil {
-			return merr.WrapErrResourceGroupNotFound(rgName)
-		}
-		if rm.groups[rgName].NodeNum() != nodeCount {
-			return errNodeNotEnough
-		}
-	}
-
-	return nil
-}
-
-// GetOutgoingNodeNumByReplica return outgoing node num on each rg from this replica.
-func (rm *ResourceManager) GetOutgoingNodeNumByReplica(ctx context.Context, replica *Replica) map[string]int32 {
-	rm.rwmutex.RLock()
-	defer rm.rwmutex.RUnlock()
-
-	if rm.groups[replica.GetResourceGroup()] == nil {
-		return nil
-	}
-	rg := rm.groups[replica.GetResourceGroup()]
-
-	ret := make(map[string]int32)
-	replica.RangeOverRONodes(func(node int64) bool {
-		// if rgOfNode is not equal to rg of replica, outgoing node found.
-		if rgOfNode := rm.getResourceGroupByNodeID(node); rgOfNode != nil && rgOfNode.GetName() != rg.GetName() {
-			ret[rgOfNode.GetName()]++
-		}
-		return true
-	})
-	return ret
 }
 
 // getResourceGroupByNodeID get resource group by node id.
@@ -571,16 +521,6 @@ func (rm *ResourceManager) GetNodesSuspended(nodeIDs []int64) map[int64]bool {
 		result[nodeID] = isSuspended
 	}
 	return result
-}
-
-// ContainsNode return whether given node is in given resource group.
-func (rm *ResourceManager) ContainsNode(ctx context.Context, rgName string, node int64) bool {
-	rm.rwmutex.RLock()
-	defer rm.rwmutex.RUnlock()
-	if rm.groups[rgName] == nil {
-		return false
-	}
-	return rm.groups[rgName].ContainNode(node)
 }
 
 // ContainResourceGroup return whether given resource group is exist.
@@ -670,8 +610,6 @@ func (rm *ResourceManager) handleNodeDown(ctx context.Context, node int64) {
 	// then `unassignNode` will do nothing
 	rgName, err := rm.unassignNode(ctx, node)
 
-	// trigger node changes, expected to remove ro node from replica immediately
-	rm.nodeChangedNotifier.NotifyAll()
 	mlog.Info(context.TODO(), "HandleNodeDown: remove node from resource group",
 		mlog.String("rgName", rgName),
 		mlog.Int64("node", node),
@@ -698,11 +636,6 @@ func (rm *ResourceManager) handleNodeStopping(ctx context.Context, node int64) {
 // ListenResourceGroupChanged return a listener for resource group changed.
 func (rm *ResourceManager) ListenResourceGroupChanged(ctx context.Context) *syncutil.VersionedListener {
 	return rm.rgChangedNotifier.Listen(syncutil.VersionedListenAtEarliest)
-}
-
-// ListenNodeChanged return a listener for node changed.
-func (rm *ResourceManager) ListenNodeChanged(ctx context.Context) *syncutil.VersionedListener {
-	return rm.nodeChangedNotifier.Listen(syncutil.VersionedListenAtEarliest)
 }
 
 // AssignPendingIncomingNode assign incoming node to resource group.
@@ -1083,8 +1016,6 @@ func (rm *ResourceManager) transferNode(ctx context.Context, rgName string, node
 		mlog.Int64("node", node),
 	)
 
-	// notify that node distribution has been changed.
-	rm.nodeChangedNotifier.NotifyAll()
 	return nil
 }
 
@@ -1095,7 +1026,20 @@ func (rm *ResourceManager) unassignNode(ctx context.Context, node int64) (string
 		mrg.UnassignNode(node)
 		rg := mrg.ToResourceGroup()
 
-		if err := rm.catalog.SaveResourceGroup(ctx, rg.GetMeta()); err != nil {
+		// Saving the whole resource group is an unconditional overwrite, so it is
+		// safe to retry a transient etcd error (e.g. leader changed during an etcd
+		// restart) even if the failed attempt was applied. The retry is bounded
+		// because rm.rwmutex is held; a persistent failure still exits to reload
+		// a consistent state.
+		//
+		// A failed save exits the process, so the caller (e.g. a SuspendNode RPC
+		// whose client went away) must not decide it by canceling ctx. Each save
+		// keeps the metastore's own request timeout, which still aborts.
+		saveCtx := context.WithoutCancel(ctx)
+		err := retry.Do(saveCtx, func() error {
+			return rm.catalog.SaveResourceGroup(saveCtx, rg.GetMeta())
+		}, retry.RetryErr(etcd.IsRetriableEtcdErr))
+		if err != nil {
 			mlog.Fatal(context.TODO(), "unassign node from resource group",
 				mlog.String("rgName", rg.GetName()),
 				mlog.Int64("node", node),
@@ -1111,8 +1055,6 @@ func (rm *ResourceManager) unassignNode(ctx context.Context, node int64) (string
 			mlog.Int64("node", node),
 		)
 
-		// notify that node distribution has been changed.
-		rm.nodeChangedNotifier.NotifyAll()
 		return rg.GetName(), nil
 	}
 
@@ -1187,8 +1129,7 @@ func (rm *ResourceManager) validateResourceGroupIsDeletable(rgName string) error
 
 // setupInMemResourceGroup setup resource group in memory.
 func (rm *ResourceManager) setupInMemResourceGroup(r *ResourceGroup) {
-	metrics.QueryCoordLoadDemandMemoryBytes.WithLabelValues(r.GetName()).Add(0)
-	metrics.QueryCoordLoadDemandDiskBytes.WithLabelValues(r.GetName()).Add(0)
+	metrics.InitQueryCoordLoadDemand(r.GetName())
 
 	// clear old metrics and nodeIDMap entries.
 	// Use GetAllNodes (bypasses label filter) to ensure all physical nodes are cleaned up,
@@ -1211,6 +1152,7 @@ func (rm *ResourceManager) setupInMemResourceGroup(r *ResourceGroup) {
 		rm.nodeIDMap[nodeID] = r.GetName()
 	}
 	rm.groups[r.GetName()] = r
+	rm.publishResourceGroupLocked(r.GetName(), r.GetNodes())
 }
 
 func (rm *ResourceManager) GetResourceGroupsJSON(ctx context.Context) string {
@@ -1233,17 +1175,22 @@ func (rm *ResourceManager) GetResourceGroupsJSON(ctx context.Context) string {
 	return string(ret)
 }
 
-func (rm *ResourceManager) CheckNodesInResourceGroup(ctx context.Context) {
+// CheckNodesInResourceGroup reports offline members before unassigning them.
+// The callback runs under the resource manager lock.
+func (rm *ResourceManager) CheckNodesInResourceGroup(ctx context.Context, publishNodeDown func(int64)) {
 	rm.rwmutex.Lock()
 	defer rm.rwmutex.Unlock()
 
 	// clean stopping/offline nodes
+	// Use GetAllNodes (bypasses NodeFilter) so offline nodes absent from nodeMgr
+	// are not hidden by AcceptNode and still get unassigned from the RG.
 	assignedNodes := typeutil.NewUniqueSet()
 	for _, rg := range rm.groups {
-		for _, node := range rg.GetNodes() {
+		for _, node := range rg.GetAllNodes() {
 			assignedNodes.Insert(node)
 			info := rm.nodeMgr.Get(node)
 			if info == nil {
+				publishNodeDown(node)
 				rm.handleNodeDown(ctx, node)
 			} else if info.GetState() == session.NodeStateStopping {
 				mlog.Warn(context.TODO(), "node is stopping", mlog.Int64("node", node))
@@ -1260,5 +1207,28 @@ func (rm *ResourceManager) CheckNodesInResourceGroup(ctx context.Context) {
 		if !assignedNodes.Contain(node.ID()) {
 			rm.handleNodeUp(context.Background(), node.ID())
 		}
+	}
+}
+
+// RegisterResourceGroupListener atomically replays membership and subscribes to
+// committed changes. Callbacks must not re-enter the manager or perform I/O.
+func (rm *ResourceManager) RegisterResourceGroupListener(listener func(string, []int64)) func() {
+	rm.rwmutex.Lock()
+	if rm.qviewListeners == nil {
+		rm.qviewListeners = make(map[uint64]func(string, []int64))
+	}
+	rm.nextQViewListener++
+	id := rm.nextQViewListener
+	rm.qviewListeners[id] = listener
+	for name, group := range rm.groups {
+		listener(name, group.GetNodes())
+	}
+	rm.rwmutex.Unlock()
+	return func() { rm.rwmutex.Lock(); delete(rm.qviewListeners, id); rm.rwmutex.Unlock() }
+}
+
+func (rm *ResourceManager) publishResourceGroupLocked(name string, nodes []int64) {
+	for _, listener := range rm.qviewListeners {
+		listener(name, nodes)
 	}
 }

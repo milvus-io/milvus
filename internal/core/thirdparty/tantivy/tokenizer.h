@@ -1,5 +1,7 @@
 #pragma once
 
+#include <memory>
+
 #include "tantivy-binding.h"
 #include "tantivy-error.h"
 #include "rust-binding.h"
@@ -45,10 +47,7 @@ struct Tokenizer {
 
     std::unique_ptr<TokenStream>
     CreateTokenStream(std::string&& text) {
-        auto shared_text = std::make_shared<std::string>(std::move(text));
-        auto token_stream =
-            tantivy_create_token_stream(ptr_, shared_text->c_str());
-        return std::make_unique<TokenStream>(token_stream, shared_text);
+        return std::make_unique<TokenStream>(ptr_, std::move(text));
     }
 
     std::unique_ptr<Tokenizer>
@@ -57,13 +56,9 @@ struct Tokenizer {
         return std::make_unique<milvus::tantivy::Tokenizer>(newptr);
     }
 
-    // CreateTokenStreamCopyText will copy the text and then create token stream based on the text.
     std::unique_ptr<TokenStream>
     CreateTokenStreamCopyText(const std::string& text) {
-        auto shared_text = std::make_shared<std::string>(text);
-        auto token_stream =
-            tantivy_create_token_stream(ptr_, shared_text->c_str());
-        return std::make_unique<TokenStream>(token_stream, shared_text);
+        return CreateTokenStream(std::string(text));
     }
 
  private:
@@ -84,6 +79,14 @@ validate_analyzer(std::string&& params, std::string&& extra_info) {
     auto shared_extra_info = std::make_shared<std::string>(extra_info);
     auto res = RustResultWrapper(tantivy_validate_analyzer(
         shared_params->c_str(), shared_extra_info->c_str()));
+    if (!res.result_->success &&
+        res.result_->error_code == TantivyBindingErrorCode::IoNotFound) {
+        // Missing paths terminate validation without blaming the caller.
+        // Runtime construction retains the ordinary I/O retry policy.
+        ThrowInfo(ErrorCode::PathNotExist,
+                  "Validate analyzer params failed: {}",
+                  res.result_->error);
+    }
     AssertTantivyOk(
         res, "Validate analyzer params failed: {}", res.result_->error);
     auto array_wrapper =

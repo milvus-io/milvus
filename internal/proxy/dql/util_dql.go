@@ -107,21 +107,6 @@ func ValidatePartitionTag(partitionTag string, strictCheck bool) error {
 	return nil
 }
 
-// namespaceForPlan returns nil when partition-mode namespacing is enabled so
-// plan building skips the namespace field, else passes it through.
-func NamespaceForPlan(schema *schemapb.CollectionSchema, namespace *string) *string {
-	if NamespacePartitionModeEnabled(schema) {
-		return nil
-	}
-	return namespace
-}
-
-// namespacePartitionModeEnabled reports whether the collection runs in
-// partition-mode namespacing, which renders the plan namespace redundant.
-func NamespacePartitionModeEnabled(schema *schemapb.CollectionSchema) bool {
-	return schema != nil && schema.GetEnableNamespace() && common.IsNamespaceModePartition(schema.GetProperties()...)
-}
-
 func validateMaxQueryResultWindow(offset int64, limit int64, largeTopKEnabled bool) error {
 	if offset < 0 {
 		return merr.WrapErrParameterInvalidMsg("%s [%d] is invalid, should be gte than 0", OffsetKey, offset)
@@ -146,7 +131,7 @@ func ValidateCollectionNameOrAlias(entity, entityType string) error {
 		return merr.WrapErrParameterInvalidMsg("collection %s should not be empty", entityType)
 	}
 
-	invalidMsg := fmt.Sprintf("Invalid collection %s: %s. ", entityType, entity)
+	invalidMsg := fmt.Sprintf("Invalid collection %s: %s.", entityType, entity)
 	if len(entity) > paramtable.Get().ProxyCfg.MaxNameLength.GetAsInt() {
 		return merr.WrapErrParameterInvalidMsg("%s the length of a collection %s must be less than %s characters", invalidMsg, entityType,
 			paramtable.Get().ProxyCfg.MaxNameLength.GetValue())
@@ -218,7 +203,39 @@ func translateOutputFields(outputFields []string, schema *schemaInfo, removePkFi
 			}
 			useAllDyncamicFields = true
 		} else {
+			percentile, err := planparserv2.ParsePercentileExpression(outputFieldName)
+			if err != nil {
+				return nil, nil, nil, nil, false, err
+			}
+			if percentile != nil {
+				field, ok := allFieldNameMap[percentile.Field]
+				if !ok {
+					return nil, nil, nil, nil, false, merr.WrapErrParameterInvalidMsg("percentile field %s does not exist", percentile.Field)
+				}
+				direct := false
+				for _, schemaField := range schema.Fields {
+					if schemaField.GetFieldID() == field.GetFieldID() {
+						direct = true
+						break
+					}
+				}
+				if !direct {
+					return nil, nil, nil, nil, false, merr.WrapErrParameterInvalidMsg("percentile requires a direct schema field")
+				}
+				function, err := agg.NewPercentileAggregate(percentile.Name, field.GetFieldID(), outputFieldName, field.GetDataType(), percentile.Percentile)
+				if err != nil {
+					return nil, nil, nil, nil, false, err
+				}
+				function.Buckets = percentile.Buckets
+				aggregates = append(aggregates, function)
+				userOutputFieldsMap[outputFieldName] = true
+				continue
+			}
 			if isAgg, aggregateName, aggFieldName := agg.MatchAggregationExpression(outputFieldName); isAgg {
+				if userOutputFieldsMap[outputFieldName] {
+					// A repeated expression reuses the aggregates planned for its first occurrence.
+					continue
+				}
 				if aggField, ok := allFieldNameMap[aggFieldName]; ok {
 					aggFuncs, aggErr := agg.NewAggregate(aggregateName, aggField.GetFieldID(), outputFieldName, aggField.GetDataType())
 					if aggErr != nil {
@@ -334,45 +351,6 @@ func IsPartitionKeyMode(ctx context.Context, metaCache Cache, dbName string, col
 	return false, nil
 }
 
-func AssignNamespacePartitionKey(ctx context.Context, metaCache Cache, dbName string, collName string, schema *schemapb.CollectionSchema, namespace *string) ([]string, error) {
-	if namespace == nil {
-		return nil, nil
-	}
-
-	return AssignPartitionKeys(ctx, metaCache, dbName, collName, schema, []*planpb.GenericValue{
-		{Val: &planpb.GenericValue_StringVal{StringVal: *namespace}},
-	})
-}
-
-func NamespacePartitionKeyMode(schema *schemapb.CollectionSchema) bool {
-	return schema != nil && schema.GetEnableNamespace() && common.IsNamespaceModePartitionKey(schema.GetProperties()...)
-}
-
-func NamespacePartitionKeyModeEnabled(schema *schemapb.CollectionSchema) bool {
-	return namespaceShardingEnabled(schema) && NamespacePartitionKeyMode(schema)
-}
-
-func resolveNamespacePartitionNames(schema *schemapb.CollectionSchema, namespace *string, partitionNames []string) ([]string, bool, error) {
-	if err := common.CheckNamespace(schema, namespace); err != nil {
-		return nil, false, err
-	}
-	if !NamespacePartitionModeEnabled(schema) {
-		return partitionNames, false, nil
-	}
-
-	namespacePartitionName := *namespace
-	if err := ValidatePartitionTag(namespacePartitionName, true); err != nil {
-		return nil, true, err
-	}
-	if len(partitionNames) == 0 {
-		return []string{namespacePartitionName}, true, nil
-	}
-	if len(partitionNames) == 1 && partitionNames[0] == namespacePartitionName {
-		return partitionNames, true, nil
-	}
-	return nil, true, merr.WrapErrParameterInvalidMsg("partition names %v mismatch namespace %q", partitionNames, namespacePartitionName)
-}
-
 // filtering and result formatting use the same timezone.
 func resolveTimezone(ctx context.Context, params []*commonpb.KeyValuePair, colInfo *collectionInfo) (string, error) {
 	timezone, _ := funcutil.TryGetAttrByKeyFromRepeatedKV(common.TimezoneKey, params)
@@ -392,6 +370,16 @@ func resolveTimezone(ctx context.Context, params []*commonpb.KeyValuePair, colIn
 func ValidateTextStorageV3Enabled(schema *schemapb.CollectionSchema) error {
 	if err := typeutil.ValidateTextRequiresStorageV3(schema, paramtable.Get().CommonCfg.UseLoonFFI.GetAsBool()); err != nil {
 		return merr.WrapErrParameterInvalidMsg("%s", err.Error())
+	}
+	return nil
+}
+
+// ValidateNoBlobField rejects requests on a collection with a BLOB field.
+// Storage and segcore cannot write or load BLOB yet (#53859), so writes,
+// loads, searches, queries and deletes fail here instead of further down.
+func ValidateNoBlobField(schema *schemapb.CollectionSchema) error {
+	if typeutil.HasBlobField(schema) {
+		return merr.WrapErrParameterInvalidMsg("collection %s has a BLOB field; BLOB is experimental and collections with it cannot be written, loaded, searched, queried or deleted from yet", schema.GetName())
 	}
 	return nil
 }
@@ -439,25 +427,6 @@ func parseGuaranteeTs(ts, tMax typeutil.Timestamp) typeutil.Timestamp {
 	return ts
 }
 
-func NamespaceShardingChannel(schema *schemapb.CollectionSchema, namespace *string, channelNames []string) (string, bool, error) {
-	channelID, ok, err := NamespaceShardingChannelID(schema, namespace, channelNames)
-	if !ok || err != nil {
-		return "", ok, err
-	}
-	return channelNames[channelID], true, nil
-}
-
-func preferredNodeForChannel(preferredNodes map[string]int64, channel string) int64 {
-	if preferredNodes == nil {
-		return 0
-	}
-	preferredNodeID, ok := preferredNodes[channel]
-	if !ok {
-		return 0
-	}
-	return preferredNodeID
-}
-
 func reconstructStructFieldDataForQuery(results *milvuspb.QueryResults, schema *schemapb.CollectionSchema) {
 	fieldsData, outputFields := reconstructStructFieldData(
 		results.FieldsData,
@@ -466,22 +435,6 @@ func reconstructStructFieldDataForQuery(results *milvuspb.QueryResults, schema *
 	)
 	results.FieldsData = fieldsData
 	results.OutputFields = outputFields
-}
-
-func getMaxMvccTsFromChannels(channelsTs map[string]uint64, beginTs typeutil.Timestamp) typeutil.Timestamp {
-	maxTs := typeutil.Timestamp(0)
-	for _, ts := range channelsTs {
-		if ts > maxTs {
-			maxTs = ts
-		}
-	}
-
-	if maxTs == 0 {
-		mlog.Warn(context.TODO(), "no channel ts found, use beginTs instead")
-		return beginTs
-	}
-
-	return maxTs
 }
 
 func extractFieldsFromResults(results []*schemapb.FieldData, timezone string, fieldList []string) error {
@@ -710,30 +663,12 @@ const enableMultipleVectorFields = true
 // defaultMaxSearchRequest is the maximum number of ann search requests in a hybrid search.
 const defaultMaxSearchRequest = 1024
 
-func namespaceShardingEnabled(schema *schemapb.CollectionSchema) bool {
-	if schema == nil || !schema.GetEnableNamespace() {
-		return false
-	}
-	enabled, err := common.IsNamespaceShardingEnabled(schema.GetProperties()...)
-	return err == nil && enabled
-}
-
 func GetColTimezone(colInfo *collectionInfo) string {
 	timezone, _ := funcutil.TryGetAttrByKeyFromRepeatedKV(common.TimezoneKey, colInfo.Properties)
 	if timezone == "" {
 		timezone = common.DefaultTimezone
 	}
 	return timezone
-}
-
-func NamespaceShardingChannelID(schema *schemapb.CollectionSchema, namespace *string, channelNames []string) (uint32, bool, error) {
-	if namespace == nil || !NamespacePartitionKeyModeEnabled(schema) {
-		return 0, false, nil
-	}
-	if len(channelNames) == 0 {
-		return 0, false, merr.WrapErrServiceInternalMsg("no virtual channels available for namespace sharding")
-	}
-	return typeutil.HashNamespace2Channels(*namespace, channelNames), true, nil
 }
 
 func extractOriginalFieldName(transformedName string) (string, error) {
@@ -756,17 +691,6 @@ func extractOriginalFieldName(transformedName string) (string, error) {
 	}
 
 	return fieldName, nil
-}
-
-func preferredNodeFromConcurrentMap(preferredNodes *typeutil.ConcurrentMap[string, int64], channel string) int64 {
-	if preferredNodes == nil {
-		return 0
-	}
-	preferredNodeID, ok := preferredNodes.Get(channel)
-	if !ok {
-		return 0
-	}
-	return preferredNodeID
 }
 
 func reconstructStructFieldDataForSearch(results *milvuspb.SearchResults, schema *schemapb.CollectionSchema) {

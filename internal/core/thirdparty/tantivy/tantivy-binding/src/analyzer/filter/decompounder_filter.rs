@@ -16,7 +16,7 @@ impl FilterBuilder for SplitCompoundWords {
         let mut dict = Vec::<String>::new();
         if let Some(value) = params.get(WORD_LIST_KEY) {
             if !value.is_array() {
-                return Err(TantivyBindingError::InternalError(
+                return Err(TantivyBindingError::InvalidArgument(
                     "decompounder word list should be array".to_string(),
                 ));
             }
@@ -25,7 +25,7 @@ impl FilterBuilder for SplitCompoundWords {
                 if let Some(word) = element.as_str() {
                     dict.push(word.to_string());
                 } else {
-                    return Err(TantivyBindingError::InternalError(
+                    return Err(TantivyBindingError::InvalidArgument(
                         "decompounder word list item should be string".to_string(),
                     ));
                 }
@@ -42,7 +42,7 @@ impl FilterBuilder for SplitCompoundWords {
         }
 
         if dict.is_empty() {
-            return Err(TantivyBindingError::InternalError(
+            return Err(TantivyBindingError::InvalidArgument(
                 "decompounder word list is empty".to_string(),
             ));
         }
@@ -74,7 +74,10 @@ mod tests {
     fn test_decompounder_filter_with_file() {
         init_log();
         let file_dir = Path::new(file!()).parent().unwrap();
-        let decompounder_path = file_dir.join("../data/test/decompounder_dict.txt");
+        let decompounder_path = file_dir
+            .join("../data/test/decompounder_dict.txt")
+            .canonicalize()
+            .unwrap();
         let decompounder_path_str = decompounder_path.to_string_lossy().to_string();
         let params = format!(
             r#"{{
@@ -88,6 +91,7 @@ mod tests {
         let json_params = json::from_str::<json::Value>(&params).unwrap();
         // let filter = SplitCompoundWords::from_dictionary(vec!["bank", "note"]);
         let mut helper = FileResourcePathHelper::new(Arc::new(ResourceInfo::new()));
+        helper.test_root = Some(decompounder_path.parent().unwrap().to_path_buf());
         let filter = SplitCompoundWords::from_json(json_params.as_object().unwrap(), &mut helper);
         assert!(filter.is_ok(), "error: {}", filter.err().unwrap());
         let builder = standard_builder().filter(filter.unwrap());

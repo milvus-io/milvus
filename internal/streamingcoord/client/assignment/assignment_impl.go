@@ -9,10 +9,12 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/lazygrpc"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/resolver"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
@@ -20,33 +22,43 @@ import (
 )
 
 // NewAssignmentService creates a new assignment service.
-func NewAssignmentService(service lazygrpc.Service[streamingpb.StreamingCoordAssignmentServiceClient]) *AssignmentServiceImpl {
+func NewAssignmentService(service lazygrpc.Service[streamingpb.StreamingCoordAssignmentServiceClient], sessions resolver.Resolver) *AssignmentServiceImpl {
+	s := newAssignmentService(service)
+	s.workers.Go(func() {
+		_ = sessions.Watch(s.ctx, func(state resolver.VersionedState) error {
+			s.watcher.updateSessions(state)
+			return nil
+		})
+	})
+	return s
+}
+
+func newAssignmentService(service lazygrpc.Service[streamingpb.StreamingCoordAssignmentServiceClient]) *AssignmentServiceImpl {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &AssignmentServiceImpl{
-		ctx:            ctx,
-		cancel:         cancel,
-		lifetime:       typeutil.NewLifetime(),
-		watcher:        newWatcher(),
-		service:        service,
-		resumingExitCh: make(chan struct{}),
-		cond:           syncutil.NewContextCond(&sync.Mutex{}),
-		discoverer:     nil,
-		logger:         mlog.With(),
+		ctx:        ctx,
+		cancel:     cancel,
+		lifetime:   typeutil.NewLifetime(),
+		watcher:    newWatcher(),
+		service:    service,
+		cond:       syncutil.NewContextCond(&sync.Mutex{}),
+		discoverer: nil,
+		logger:     mlog.With(),
 	}
-	go s.resumeLoop()
+	s.workers.Go(s.resumeLoop)
 	return s
 }
 
 type AssignmentServiceImpl struct {
-	ctx            context.Context
-	cancel         context.CancelFunc
-	lifetime       *typeutil.Lifetime
-	watcher        *watcher
-	service        lazygrpc.Service[streamingpb.StreamingCoordAssignmentServiceClient]
-	resumingExitCh chan struct{}
-	cond           *syncutil.ContextCond
-	discoverer     *assignmentDiscoverClient
-	logger         *mlog.Logger
+	ctx        context.Context
+	cancel     context.CancelFunc
+	lifetime   *typeutil.Lifetime
+	watcher    *watcher
+	service    lazygrpc.Service[streamingpb.StreamingCoordAssignmentServiceClient]
+	workers    sync.WaitGroup
+	cond       *syncutil.ContextCond
+	discoverer *assignmentDiscoverClient
+	logger     *mlog.Logger
 }
 
 // GetLatestStreamingVersion returns the version of the streaming service.
@@ -66,6 +78,8 @@ func (c *AssignmentServiceImpl) GetLatestAssignments(ctx context.Context) (*type
 	}
 	defer c.lifetime.Done()
 
+	ctx, cancel := contextutil.MergeContext(ctx, c.ctx)
+	defer cancel()
 	return c.watcher.GetLatestDiscover(ctx)
 }
 
@@ -89,6 +103,8 @@ func (c *AssignmentServiceImpl) AssignmentDiscover(ctx context.Context, cb func(
 	}
 	defer c.lifetime.Done()
 
+	ctx, cancel := contextutil.MergeContext(ctx, c.ctx)
+	defer cancel()
 	return c.watcher.AssignmentDiscover(ctx, cb)
 }
 
@@ -99,13 +115,23 @@ func (c *AssignmentServiceImpl) ReportAssignmentError(ctx context.Context, pchan
 	}
 	defer c.lifetime.Done()
 
-	// wait for service ready.
-	assignment, err := c.getAssignmentDiscoverOrWait(ctx)
-	if err != nil {
-		return merr.Wrap(err, "at creating assignment service")
+	var rejected *assignmentDiscoverClient
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// The discover stream can close after it is selected. Retry only a
+		// rejected enqueue; an accepted report keeps its existing delivery policy.
+		assignment, err := c.getAssignmentDiscoverOrWait(ctx, rejected)
+		if err != nil {
+			return merr.Wrap(err, "at creating assignment service")
+		}
+		err = assignment.ReportAssignmentError(ctx, pchannel, assignmentErr)
+		if err == nil || !status.AsStreamingError(err).IsOnShutdown() {
+			return err
+		}
+		rejected = assignment
 	}
-	assignment.ReportAssignmentError(pchannel, assignmentErr)
-	return nil
 }
 
 // GetReplicateConfigurationOpt is the option for GetReplicateConfiguration.
@@ -192,10 +218,9 @@ func (c *AssignmentServiceImpl) getFreshReplicateConfiguration(ctx context.Conte
 // Close closes the assignment service.
 func (c *AssignmentServiceImpl) Close() {
 	c.lifetime.SetState(typeutil.LifetimeStateStopped)
-	c.lifetime.Wait()
-
 	c.cancel()
-	<-c.resumingExitCh
+	c.lifetime.Wait()
+	c.workers.Wait()
 	c.cond.L.Lock()
 	if c.discoverer != nil {
 		c.discoverer.Close()
@@ -204,9 +229,9 @@ func (c *AssignmentServiceImpl) Close() {
 }
 
 // getProducerOrWaitProducerReady get producer or wait the new producer is available.
-func (c *AssignmentServiceImpl) getAssignmentDiscoverOrWait(ctx context.Context) (*assignmentDiscoverClient, error) {
+func (c *AssignmentServiceImpl) getAssignmentDiscoverOrWait(ctx context.Context, rejected *assignmentDiscoverClient) (*assignmentDiscoverClient, error) {
 	c.cond.L.Lock()
-	for c.discoverer == nil || !c.discoverer.IsAvailable() {
+	for c.discoverer == nil || c.discoverer == rejected || !c.discoverer.IsAvailable() {
 		if err := c.cond.Wait(ctx); err != nil {
 			return nil, err
 		}
@@ -216,24 +241,15 @@ func (c *AssignmentServiceImpl) getAssignmentDiscoverOrWait(ctx context.Context)
 	return discoverer, nil
 }
 
-func (c *AssignmentServiceImpl) resumeLoop() (err error) {
-	defer func() {
+func (c *AssignmentServiceImpl) resumeLoop() {
+	for {
+		adc, err := c.swapAssignmentDiscoverClient()
+		if err == nil {
+			err = c.waitUntilUnavailable(adc)
+		}
 		if err != nil {
 			c.logger.Warn(c.ctx, "stop resuming", mlog.Err(err))
-		} else {
-			c.logger.Info(c.ctx, "stop resuming")
-		}
-		close(c.resumingExitCh)
-	}()
-
-	for {
-		// Do a underlying assignmentDiscoverClient swap
-		adc, err := c.swapAssignmentDiscoverClient()
-		if err != nil {
-			return err
-		}
-		if err := c.waitUntilUnavailable(adc); err != nil {
-			return err
+			return
 		}
 	}
 }

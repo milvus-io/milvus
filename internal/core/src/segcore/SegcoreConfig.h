@@ -12,8 +12,10 @@
 #pragma once
 
 #include <stdint.h>
+#include <atomic>
 #include <string>
 #include <unordered_set>
+#include <utility>
 
 #include "common/EasyAssert.h"
 #include "knowhere/comp/index_param.h"
@@ -85,26 +87,6 @@ class SegcoreConfig {
     void
     set_interim_index_target_version(int32_t target_version) {
         interim_index_target_version_ = target_version;
-    }
-
-    void
-    set_storage_v3_enabled(bool storage_v3_enabled) {
-        this->storage_v3_enabled_ = storage_v3_enabled;
-    }
-
-    bool
-    get_storage_v3_enabled() const {
-        return storage_v3_enabled_;
-    }
-
-    void
-    set_enable_growing_source_flush(bool enable_growing_source_flush) {
-        this->enable_growing_source_flush_ = enable_growing_source_flush;
-    }
-
-    bool
-    get_enable_growing_source_flush() const {
-        return enable_growing_source_flush_;
     }
 
     void
@@ -186,6 +168,38 @@ class SegcoreConfig {
     }
 
     void
+    set_sparse_interim_index_algos(std::string ip_algo, std::string bm25_algo) {
+        // Validate both before publishing either setting. These are startup
+        // settings, and must not silently turn an invalid override into a
+        // failed cold build followed by brute-force fallback.
+        for (const auto* algo : {&ip_algo, &bm25_algo}) {
+            if (!algo->empty() && valid_sparse_index_algos_.count(*algo) == 0) {
+                ThrowInfo(ConfigInvalid,
+                          "unsupported sparse interim index algorithm: {}",
+                          *algo);
+            }
+            if (*algo == "SINDI" && get_interim_index_version() < 10) {
+                ThrowInfo(ConfigInvalid,
+                          "sparse interim index algorithm SINDI requires "
+                          "targetIndexVersion >= 10, resolved version is {}",
+                          get_interim_index_version());
+            }
+        }
+        sparse_ip_index_algo_ = std::move(ip_algo);
+        sparse_bm25_index_algo_ = std::move(bm25_algo);
+    }
+
+    const std::string&
+    get_sparse_ip_interim_index_algo() const {
+        return sparse_ip_index_algo_;
+    }
+
+    const std::string&
+    get_sparse_bm25_interim_index_algo() const {
+        return sparse_bm25_index_algo_;
+    }
+
+    void
     set_refine_quant_type(const std::string& refine_type) {
         if (refine_type == "NONE") {
             refine_type_ = knowhere::RefineType::DATA_VIEW;
@@ -227,6 +241,52 @@ class SegcoreConfig {
     }
 
     void
+    set_enable_async_growing_index_build(bool value) {
+        enable_async_growing_index_build_.store(value,
+                                                std::memory_order_relaxed);
+    }
+
+    bool
+    get_enable_async_growing_index_build() const {
+        return enable_async_growing_index_build_.load(
+            std::memory_order_relaxed);
+    }
+
+    void
+    set_async_growing_index_finalize_budget_ms(int64_t value) {
+        async_growing_index_finalize_budget_ms_.store(
+            value, std::memory_order_relaxed);
+    }
+
+    int64_t
+    get_async_growing_index_finalize_budget_ms() const {
+        return async_growing_index_finalize_budget_ms_.load(
+            std::memory_order_relaxed);
+    }
+
+    void
+    set_async_growing_index_catchup_deadline_ms(int64_t value) {
+        async_growing_index_catchup_deadline_ms_.store(
+            value, std::memory_order_relaxed);
+    }
+
+    int64_t
+    get_async_growing_index_catchup_deadline_ms() const {
+        return async_growing_index_catchup_deadline_ms_.load(
+            std::memory_order_relaxed);
+    }
+
+    void
+    set_growing_index_build_pool_ratio(float ratio) {
+        growing_index_build_pool_ratio_ = ratio;
+    }
+
+    float
+    get_growing_index_build_pool_ratio() const {
+        return growing_index_build_pool_ratio_;
+    }
+
+    void
     set_prefer_field_data_when_index_has_raw_data(bool value) {
         prefer_field_data_when_index_has_raw_data_ = value;
     }
@@ -234,6 +294,16 @@ class SegcoreConfig {
     bool
     get_prefer_field_data_when_index_has_raw_data() const {
         return prefer_field_data_when_index_has_raw_data_;
+    }
+
+    void
+    set_lazy_index_slot_enabled(bool value) {
+        lazy_index_slot_enabled_.store(value, std::memory_order_relaxed);
+    }
+
+    bool
+    get_lazy_index_slot_enabled() const {
+        return lazy_index_slot_enabled_.load(std::memory_order_relaxed);
     }
 
     void
@@ -288,14 +358,17 @@ class SegcoreConfig {
         return enable_gis_split_fusion_;
     }
 
+    // How long a growing text index may keep inserted rows uncommitted (and
+    // so invisible to text match) before an insert or query commits them.
+    // Read when a growing segment creates the index.
     void
-    set_scan_cursor_owns_pin(bool value) {
-        scan_cursor_owns_pin_ = value;
+    set_growing_text_commit_interval_ms(int64_t interval_ms) {
+        growing_text_commit_interval_ms_ = interval_ms;
     }
 
-    bool
-    get_scan_cursor_owns_pin() const {
-        return scan_cursor_owns_pin_;
+    int64_t
+    get_growing_text_commit_interval_ms() const {
+        return growing_text_commit_interval_ms_;
     }
 
  private:
@@ -304,11 +377,19 @@ class SegcoreConfig {
             knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC,
             knowhere::IndexEnum::INDEX_FAISS_SCANN_DVR,
     };
-    inline static bool storage_v3_enabled_ = false;
+    inline static const std::unordered_set<std::string>
+        valid_sparse_index_algos_ = {"TAAT_NAIVE",
+                                     "DAAT_WAND",
+                                     "DAAT_MAXSCORE",
+                                     "BLOCK_MAX_WAND",
+                                     "BLOCK_MAX_MAXSCORE",
+                                     "SINDI"};
+    inline static std::string sparse_ip_index_algo_;
+    inline static std::string sparse_bm25_index_algo_;
     inline static bool enable_interim_segment_index_ = false;
     inline static int32_t interim_index_target_version_ = -1;
-    inline static bool enable_growing_source_flush_ = false;
     inline static int64_t chunk_rows_ = 32 * 1024;
+    inline static int64_t growing_text_commit_interval_ms_ = 200;
     inline static int64_t nlist_ = 100;
     inline static int64_t nprobe_ = 4;
     inline static int64_t sub_dim_ = 2;
@@ -323,9 +404,28 @@ class SegcoreConfig {
         knowhere::RefineType::DATA_VIEW;
     inline static bool refine_with_quant_flag_ = false;
     inline static bool enable_geometry_cache_ = false;
+    // Async first build of the growing interim index. The hot-updatable
+    // source of truth: the Go config watcher stores here concurrently with
+    // segment construction loading it, hence std::atomic. inline static so
+    // it does not participate in SegcoreConfig's (defaulted) copy
+    // constructor. The "a toggle only affects growing segments created
+    // afterwards" contract is provided by GrowingIndexSet capturing these options
+    // at segment construction, including for later schema reopen.
+    inline static std::atomic<bool> enable_async_growing_index_build_{false};
+    inline static std::atomic<int64_t> async_growing_index_finalize_budget_ms_{
+        20};
+    inline static std::atomic<int64_t> async_growing_index_catchup_deadline_ms_{
+        30000};
+    // Capacity ratio (x CPU) of the background build pool; mirrors
+    // queryNode.segcore.interimIndex.buildParallelRate so this layer never
+    // out-submits the knowhere build pool. inline static because the pool is
+    // process-global: only default_config()'s value is ever read, and only
+    // once, snapshotted at first use of the pool (the param is
+    // refreshable:false, so a per-segment copy would be dead weight).
+    inline static float growing_index_build_pool_ratio_ = 0.5f;
     inline static bool enable_gis_split_fusion_ = false;
-    inline static bool scan_cursor_owns_pin_ = false;
     inline static bool prefer_field_data_when_index_has_raw_data_ = false;
+    inline static std::atomic<bool> lazy_index_slot_enabled_ = false;
     inline static std::atomic<bool> lazy_column_group_enabled_ = false;
     inline static bool reject_remote_vector_output_ = false;
     inline static float interim_index_mem_expansion_rate_ = 1.15f;

@@ -19,9 +19,13 @@ package taskcommon
 type Type = string
 
 const (
+	SnapshotExportCopy        Type = "SnapshotExportCopy"
 	TypeNone                  Type = "None"
 	PreImport                 Type = "PreImport"
+	PreImportV3               Type = "PreImportV3"
 	Import                    Type = "Import"
+	Reshard                   Type = "Reshard"
+	ImportV3                  Type = "ImportV3"
 	Compaction                Type = "Compaction"
 	Index                     Type = "Index"
 	Stats                     Type = "Stats"
@@ -31,11 +35,17 @@ const (
 	// ExternalCopySegment is a fail-closed capability discriminator. Workers
 	// predating foreign-source copy support reject it before decoding the task.
 	ExternalCopySegment Type = "ExternalCopySegment"
+	// PKIndexCompaction merges the tables of a primary key index vchannel.
+	PKIndexCompaction Type = "PKIndexCompaction"
 )
 
 var TypeList = []Type{
+	SnapshotExportCopy,
 	PreImport,
+	PreImportV3,
 	Import,
+	Reshard,
+	ImportV3,
 	Compaction,
 	Index,
 	Stats,
@@ -43,4 +53,5 @@ var TypeList = []Type{
 	RefreshExternalCollection,
 	CopySegment,
 	ExternalCopySegment,
+	PKIndexCompaction,
 }

@@ -81,7 +81,7 @@ TEST(SegmentTextFieldLoadTest, MultipleFieldDataBatchesKeepGlobalNullOffsets) {
               manager);
     auto segment = CreateGrowingSegment(schema, empty_index_meta);
     segment->LoadFieldData(info);
-    auto pin = segment->PinGrowingIndex(FieldId(101));
+    auto pin = segment->PinGrowingIndex(nullptr, FieldId(101));
     ASSERT_TRUE(static_cast<bool>(pin));
     EXPECT_EQ(pin.CoveredRowEnd(), 8);
     ExpectNullRows(pin.Reader(),
@@ -107,7 +107,7 @@ TEST(SegmentTextFieldLoadTest, SingleNullableFieldDataBatchPreservesRows) {
         manager);
     auto segment = CreateGrowingSegment(schema, empty_index_meta);
     segment->LoadFieldData(info);
-    auto pin = segment->PinGrowingIndex(FieldId(101));
+    auto pin = segment->PinGrowingIndex(nullptr, FieldId(101));
     ASSERT_TRUE(static_cast<bool>(pin));
     ExpectNullRows(pin.Reader(), {true, false, true, false});
     ExpectOnlyTextMatchHit(TextReader(pin.Reader()), "alpha", 0, 4);
@@ -144,7 +144,7 @@ CheckLoadedSuffix(const std::vector<std::string>& inserted,
     // LoadFieldData reserves and publishes the complete range. It exercises
     // the raw-column adapter and growing-index feed at the same offset.
     segment->LoadFieldData(info);
-    auto pin = segment->PinGrowingIndex(FieldId(101));
+    auto pin = segment->PinGrowingIndex(nullptr, FieldId(101));
     ASSERT_TRUE(static_cast<bool>(pin));
     ASSERT_EQ(pin.CoveredRowEnd(), inserted.size() + loaded.size());
     auto all_valid = std::vector<bool>(inserted.size(), true);
@@ -208,7 +208,7 @@ WriteLobReferences(const std::string& path,
     auto properties =
         storage::LoonFFIPropertiesSingleton::GetInstance().GetProperties();
     AssertInfo(properties != nullptr, "LOB fixture properties missing");
-    config.properties = *properties;
+    config.properties = properties;
     auto manager_result = milvus_storage::lob_column::LobColumnManager::Create(
         GetDefaultArrowFileSystem(), config);
     AssertInfo(manager_result.ok(),
@@ -264,7 +264,7 @@ TEST(SegmentTextFieldLoadTest, SealedTextIndexDecodesRemoteLobReferences) {
     sealed->SetTextLobPathForTesting(FieldId(101), lob_path);
     segment->LoadFieldData(info);
     sealed->CreateTextIndex(FieldId(101));
-    auto pin = PinSealedText(*sealed, FieldId(101));
+    auto pin = CreateSealedTextReader(*sealed, FieldId(101));
     ASSERT_TRUE(static_cast<bool>(pin));
     ExpectOnlyTextMatchHit(TextReader(*pin.get()), term, 1, texts.size());
 }
@@ -299,9 +299,12 @@ WriteLobManifest(const SchemaPtr& schema,
                                   LOON_COLUMN_GROUP_POLICY_SCHEMA_BASED);
     milvus_storage::api::SetValue(
         properties, PROPERTY_WRITER_SCHEMA_BASE_PATTERNS, "100|101");
+    auto shared_properties =
+        std::make_shared<const milvus_storage::api::Properties>(
+            std::move(properties));
     auto policy_result =
         milvus_storage::api::ColumnGroupPolicy::create_column_group_policy(
-            properties, loon_schema);
+            shared_properties, loon_schema);
     AssertInfo(policy_result.ok(),
                "LOB manifest policy failed: {}",
                policy_result.status().ToString());
@@ -309,7 +312,7 @@ WriteLobManifest(const SchemaPtr& schema,
         base_path,
         loon_schema,
         std::move(policy_result).ValueOrDie(),
-        properties);
+        shared_properties);
     auto status = writer->write(batch);
     AssertInfo(status.ok(), "LOB manifest write failed: {}", status.ToString());
     auto closed = writer->close();
@@ -357,11 +360,18 @@ TEST(SegmentTextFieldLoadTest,
     info.set_num_of_rows(rows);
     info.set_manifest_path(manifest);
     info.set_insert_channel("text_lob_load_test");
+    // The physical TEXT column stores a validity bitmap, binary offsets and
+    // the non-null LOB references.
+    const uint64_t persisted_bytes = (rows + 7) / 8 +
+                                     (rows + 1) * sizeof(int32_t) +
+                                     (rows - 1) * refs.front().size();
+    constexpr int64_t text_field_id = 101;
+    (*info.mutable_field_uncompressed_sizes())[text_field_id] = persisted_bytes;
     auto segment = CreateGrowingSegment(schema, empty_index_meta, 3);
     segment->SetLoadInfo(info);
     tracer::TraceContext trace;
     segment->Load(trace, nullptr);
-    auto pin = segment->PinGrowingIndex(FieldId(101));
+    auto pin = segment->PinGrowingIndex(nullptr, FieldId(101));
     ASSERT_TRUE(static_cast<bool>(pin));
     ASSERT_EQ(pin.CoveredRowEnd(), rows);
     const auto& text = TextReader(pin.Reader());
@@ -371,6 +381,42 @@ TEST(SegmentTextFieldLoadTest,
     auto valid = std::vector<bool>(rows, true);
     valid[7] = false;
     ExpectNullRows(pin.Reader(), valid);
+
+    const auto* growing = dynamic_cast<SegmentGrowingImpl*>(segment.get());
+    ASSERT_NE(growing, nullptr);
+    CFieldLogicalSize size{};
+    ASSERT_EQ(growing->GetFieldLogicalSizes(&text_field_id, 1, &size), 1);
+    EXPECT_EQ(size.payload_bytes, persisted_bytes);
+    EXPECT_EQ(size.validity_bits, 0);
+    constexpr int64_t pk_field_id = 100;
+    EXPECT_EQ(growing->GetFieldLogicalSizes(&pk_field_id, 1, &size), 0);
+
+    const std::string replay_text = "wal replay";
+    auto replay = DataGen(schema, 1, 42, rows);
+    replay.raw_->mutable_fields_data(1)
+        ->mutable_scalars()
+        ->mutable_string_data()
+        ->set_data(0, replay_text);
+    const auto offset = segment->PreInsert(1);
+    ASSERT_EQ(offset, rows);
+    segment->Insert(offset,
+                    1,
+                    replay.row_ids_.data(),
+                    replay.timestamps_.data(),
+                    replay.owner);
+    ASSERT_EQ(growing->GetFieldLogicalSizes(&text_field_id, 1, &size), 1);
+    EXPECT_EQ(size.payload_bytes, persisted_bytes + replay_text.size());
+    EXPECT_EQ(size.validity_bits, 1);
+    EXPECT_EQ(growing->GetFieldLogicalSizes(&pk_field_id, 1, &size), 0);
+
+    auto evolved = std::make_shared<Schema>(*schema);
+    evolved->set_schema_version(schema->get_schema_version() + 1);
+    const auto added = FieldId(102);
+    evolved->AddField(
+        FieldName("added"), added, DataType::INT64, true, std::nullopt);
+    segment->Reopen(evolved);
+    const int64_t added_id = added.get();
+    EXPECT_EQ(growing->GetFieldLogicalSizes(&added_id, 1, &size), 0);
 }
 
 }  // namespace

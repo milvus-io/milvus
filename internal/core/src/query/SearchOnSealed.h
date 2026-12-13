@@ -23,24 +23,25 @@
 #include "common/Schema.h"
 #include "common/protobuf_utils.h"
 #include "index/contracts/query/IVectorReader.h"
-#include "mmap/ChunkedColumnInterface.h"
+#include "mmap/ChunkStorage.h"
+#include "query/CachedSearchIterator.h"
 
 namespace milvus::query {
 
 void
-SearchOnSealedIndex(const Schema& schema,
+SearchOnSealedIndex(const FieldMeta& field,
                     const index::IVectorReader& reader,
                     const SearchInfo& search_info,
                     const void* query_data,
                     const size_t* query_offsets,
                     int64_t num_queries,
                     const BitsetView& view,
-                    milvus::OpContext* op_context,
-                    SearchResult& search_result);
+                    SearchResult& search_result,
+                    PkAccessor pk_accessor = nullptr);
 
 void
-SearchOnSealedColumn(const Schema& schema,
-                     ChunkedColumnInterface* column,
+SearchOnSealedColumn(const FieldMeta& field,
+                     ChunkStorage* column,
                      const SearchInfo& search_info,
                      const std::map<std::string, std::string>& index_info,
                      const void* query_data,
@@ -49,6 +50,55 @@ SearchOnSealedColumn(const Schema& schema,
                      int64_t row_count,
                      const BitsetView& bitset,
                      milvus::OpContext* op_context,
-                     SearchResult& result);
+                     SearchResult& result,
+                     PkAccessor pk_accessor = nullptr);
+
+inline void
+SearchOnSealedIndex(const Schema& schema,
+                    const index::IVectorReader& reader,
+                    const SearchInfo& info,
+                    const void* data,
+                    const size_t* offsets,
+                    int64_t nq,
+                    const BitsetView& bits,
+                    SearchResult& result,
+                    PkAccessor pk_accessor = nullptr) {
+    SearchOnSealedIndex(schema[info.field_id_],
+                        reader,
+                        info,
+                        data,
+                        offsets,
+                        nq,
+                        bits,
+                        result,
+                        std::move(pk_accessor));
+}
+
+inline void
+SearchOnSealedColumn(const Schema& schema,
+                     ChunkStorage* column,
+                     const SearchInfo& info,
+                     const std::map<std::string, std::string>& index_info,
+                     const void* data,
+                     const size_t* offsets,
+                     int64_t nq,
+                     int64_t rows,
+                     const BitsetView& bits,
+                     milvus::OpContext* ctx,
+                     SearchResult& result,
+                     PkAccessor pk_accessor = nullptr) {
+    SearchOnSealedColumn(schema[info.field_id_],
+                         column,
+                         info,
+                         index_info,
+                         data,
+                         offsets,
+                         nq,
+                         rows,
+                         bits,
+                         ctx,
+                         result,
+                         std::move(pk_accessor));
+}
 
 }  // namespace milvus::query

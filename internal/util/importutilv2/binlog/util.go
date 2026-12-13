@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -107,9 +108,51 @@ func listInsertLogs(ctx context.Context, cm storage.ChunkManager, insertPrefix s
 	return insertLogs, nil
 }
 
+// ExpandObjects resolves the legacy backup prefixes to the concrete binlog
+// objects under them: the insert prefix (grouped by field) plus the optional
+// delta prefix. The DataNode's size-only preimport uses it to sum a backup
+// source's object bytes without reading content; the returned paths are not
+// persisted. DataNode execution re-resolves the same prefixes through the
+// prefix-based binlog reader.
+func ExpandObjects(ctx context.Context, cm storage.ChunkManager, paths []string) (map[int64][]string, []string, error) {
+	return expandObjects(ctx, cm, paths, paramtable.Get().CommonCfg.StorageReadRetryAttempts.GetAsUint())
+}
+
+func expandObjects(ctx context.Context, cm storage.ChunkManager, paths []string, retryAttempts uint) (map[int64][]string, []string, error) {
+	if len(paths) == 0 {
+		return nil, nil, merr.WrapErrImportFailed("no insert binlogs to import")
+	}
+	if len(paths) > 2 {
+		return nil, nil, merr.WrapErrImportFailedMsg("too many input paths for binlog import. Valid paths length should be one or two, but got paths:%s", paths)
+	}
+	insertLogs, err := listInsertLogs(ctx, cm, paths[0], retryAttempts)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(paths) == 1 {
+		return insertLogs, nil, nil
+	}
+
+	var deltaLogs []string
+	err = importcommon.WalkWithPrefixRetry(ctx, cm, paths[1], true, retryAttempts,
+		func() { deltaLogs = nil },
+		func(chunkInfo *storage.ChunkObjectInfo) bool {
+			deltaLogs = append(deltaLogs, chunkInfo.FilePath)
+			return true
+		})
+	if err != nil {
+		return nil, nil, err
+	}
+	sort.Strings(deltaLogs)
+	return insertLogs, deltaLogs, nil
+}
+
 func createFieldBinlogList(insertLogs map[int64][]string) []*datapb.FieldBinlog {
-	binlogFields := make([]*datapb.FieldBinlog, 0)
-	for fieldID, logs := range insertLogs {
+	fieldIDs := lo.Keys(insertLogs)
+	sort.Slice(fieldIDs, func(i, j int) bool { return fieldIDs[i] < fieldIDs[j] })
+	binlogFields := make([]*datapb.FieldBinlog, 0, len(fieldIDs))
+	for _, fieldID := range fieldIDs {
+		logs := insertLogs[fieldID]
 		binlog := &datapb.FieldBinlog{
 			FieldID: fieldID,
 			Binlogs: lo.Map(logs, func(path string, _ int) *datapb.Binlog {
@@ -125,6 +168,7 @@ func createFieldBinlogList(insertLogs map[int64][]string) []*datapb.FieldBinlog 
 
 func verify(schema *schemapb.CollectionSchema, storageVersion int64, insertLogs map[int64][]string) (map[int64][]string, *schemapb.CollectionSchema, error) {
 	// check system fields (ts and rowID)
+	countReferenceField := int64(common.RowIDField)
 	switch storageVersion {
 	case storage.StorageV1:
 		if _, ok := insertLogs[common.TimeStampField]; !ok {
@@ -134,6 +178,9 @@ func verify(schema *schemapb.CollectionSchema, storageVersion int64, insertLogs 
 			return nil, nil, merr.WrapErrImportFailed("no binlog for RowID field")
 		}
 	case storage.StorageV2, storage.StorageV3:
+		// common.RowIDField and DefaultShortColumnGroupID are both 0; this is an
+		// intent-clarity alias for V2/V3 system-field group, not a behavior change.
+		countReferenceField = storagecommon.DefaultShortColumnGroupID
 		if _, ok := insertLogs[storagecommon.DefaultShortColumnGroupID]; !ok {
 			return nil, nil, merr.WrapErrImportFailed("no binlog for system fields")
 		}
@@ -141,9 +188,9 @@ func verify(schema *schemapb.CollectionSchema, storageVersion int64, insertLogs 
 
 	// check binlog file count, must be equal for all fields
 	for fieldID, logs := range insertLogs {
-		if len(logs) != len(insertLogs[common.RowIDField]) {
+		if len(logs) != len(insertLogs[countReferenceField]) {
 			return nil, nil, merr.WrapErrImportFailedMsg("misaligned binlog count, field%d:%d, field%d:%d",
-				fieldID, len(logs), common.RowIDField, len(insertLogs[common.RowIDField]))
+				fieldID, len(logs), countReferenceField, len(insertLogs[countReferenceField]))
 		}
 	}
 
@@ -154,8 +201,12 @@ func verify(schema *schemapb.CollectionSchema, storageVersion int64, insertLogs 
 				if _, ok := insertLogs[field.GetFieldID()]; !ok {
 					// A nullable vector field has no column group in segments flushed
 					// before it was added via AddCollectionField; the packed reader
-					// fills the absent column with nulls. Other vector fields must be provided.
-					if field.GetNullable() {
+					// fills the absent column with nulls. An element-nullable struct
+					// sub-field has none in segments flushed before it was added to
+					// its struct; the reader gives each row the element count of a
+					// stored sibling, all elements null, or rejects the segment when
+					// no stored sibling exists. Other vector fields must be provided.
+					if field.GetNullable() || field.GetElementNullable() {
 						continue
 					}
 					return nil, nil, merr.WrapErrImportFailedMsg("no binlog for field:%s", field.GetName())
@@ -174,7 +225,10 @@ func verify(schema *schemapb.CollectionSchema, storageVersion int64, insertLogs 
 	}
 	validInsertLogs := make(map[int64][]string)
 	for _, field := range typeutil.GetAllFieldSchemas(readSchema) {
-		validInsertLogs[field.GetFieldID()] = insertLogs[field.GetFieldID()]
+		// A kept struct may miss element-nullable sub-fields; the reader fills them.
+		if logs, ok := insertLogs[field.GetFieldID()]; ok {
+			validInsertLogs[field.GetFieldID()] = logs
+		}
 	}
 	return validInsertLogs, readSchema, nil
 }
@@ -233,20 +287,35 @@ func selectImportFields(schema *schemapb.CollectionSchema, hasField func(int64) 
 		}
 	}
 
+	// A struct is read when at least one of its sub-fields is stored. A missing
+	// sub-field must be element-nullable: one added to the struct after the
+	// segment was written, which the reader fills with the element counts of a
+	// stored sibling, all elements null. Stored columns of dropped sub-fields
+	// are not in the schema and are ignored.
 	for _, structArrayField := range schema.GetStructArrayFields() {
-		missingFields := make([]string, 0)
+		var firstMissing, firstRequiredMissing string
+		missing := 0
 		for _, field := range structArrayField.GetFields() {
-			id := field.GetFieldID()
-			if !hasField(id) {
-				missingFields = append(missingFields, field.GetName())
+			if hasField(field.GetFieldID()) {
+				continue
+			}
+			missing++
+			if firstMissing == "" {
+				firstMissing = field.GetName()
+			}
+			if firstRequiredMissing == "" && !field.GetElementNullable() {
+				firstRequiredMissing = field.GetName()
 			}
 		}
 
-		if len(missingFields) == len(structArrayField.GetFields()) && structArrayField.GetNullable() {
-			continue
+		if missing == len(structArrayField.GetFields()) {
+			if structArrayField.GetNullable() {
+				continue
+			}
+			return nil, merr.WrapErrImportFailedMsg("no binlog for struct field:%s", firstMissing)
 		}
-		if len(missingFields) > 0 {
-			return nil, merr.WrapErrImportFailedMsg("no binlog for struct field:%s", missingFields[0])
+		if firstRequiredMissing != "" {
+			return nil, merr.WrapErrImportFailedMsg("no binlog for struct field:%s", firstRequiredMissing)
 		}
 		cloneSchema.StructArrayFields = append(cloneSchema.StructArrayFields, structArrayField)
 	}

@@ -3,6 +3,7 @@ package segment
 import (
 	"context"
 
+	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"google.golang.org/protobuf/proto"
 
@@ -13,7 +14,6 @@ import (
 	"github.com/milvus-io/milvus/internal/flushcommon/metacache"
 	"github.com/milvus-io/milvus/internal/flushcommon/metacache/pkoracle"
 	"github.com/milvus-io/milvus/internal/flushcommon/syncmgr"
-	"github.com/milvus-io/milvus/internal/flushcommon/writebuffer"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -85,16 +85,33 @@ func (w *growingBulkPackWriter) FlushInsertBuffer(ctx context.Context, pack *flu
 	if schema == nil {
 		return nil, retry.Unrecoverable(merr.WrapErrServiceInternalMsg("growing flush pack schema is nil"))
 	}
-	insertData, bm25Stats, err := buildGrowingInsertData(schema, pack)
+	insertData, bm25Stats, err := buildGrowingInsertData(ctx, schema, pack)
 	if err != nil {
 		return nil, err
 	}
 
-	currentSplit, err := currentSplitForGrowingPack(schema, insertData, pack.Meta)
+	currentSplit, err := currentSplitForGrowingPack(ctx, schema, insertData, pack.Meta, w.storageConfig)
 	if err != nil {
-		return nil, retry.Unrecoverable(merr.Wrapf(err, "restore column groups for growing segment %d", pack.SegmentID))
+		err = merr.Wrapf(err, "restore column groups for growing segment %d", pack.SegmentID)
+		if errors.Is(err, merr.ErrDataIntegrity) || errors.Is(err, packed.ErrLoonPermanent) {
+			return nil, retry.Unrecoverable(err)
+		}
+		return nil, err
 	}
 	metaCache := newGrowingSegmentMetaCache(pack.Meta, schema)
+	if pack.Meta.GetStorageVersion() == storage.StorageV3 {
+		// The selected layout can come from a complete snapshot or a manifest.
+		// Seed its collector with the same IDs so a historical alias is not
+		// carried into the next publication. Leave the pack's proto untouched.
+		normalized, err := storagecommon.NormalizeColumnGroupStatistics(currentSplit, pack.Meta.GetPersistedStorage().GetStatistics())
+		if err != nil {
+			return nil, retry.Unrecoverable(merr.Wrap(err, "normalize growing segment column-group statistics"))
+		}
+		metaCache.UpdateSegments(metacache.MergeSegmentAction(
+			metacache.UpdateCurrentSplit(currentSplit),
+			metacache.SetStatistics(metacache.NewSegmentStatsFromStats(normalized, int64(pack.PreviousRows))),
+		), metacache.WithSegmentIDs(pack.SegmentID))
+	}
 	syncPack := new(syncmgr.SyncPack).
 		WithCollectionID(pack.CollectionID).
 		WithPartitionID(pack.PartitionID).
@@ -144,27 +161,17 @@ func (w *growingBulkPackWriter) FlushInsertBuffer(ctx context.Context, pack *flu
 	}, nil
 }
 
-func buildGrowingInsertData(schema *schemapb.CollectionSchema, pack *flushPack) ([]*storage.InsertData, map[int64]*storage.BM25Stats, error) {
-	pkField, err := typeutil.GetPrimaryFieldSchema(schema)
-	if err != nil {
+func buildGrowingInsertData(ctx context.Context, schema *schemapb.CollectionSchema, pack *flushPack) ([]*storage.InsertData, map[int64]*storage.BM25Stats, error) {
+	if _, err := typeutil.GetPrimaryFieldSchema(schema); err != nil {
 		return nil, nil, retry.Unrecoverable(err)
 	}
 	insertMessages := make([]*msgstream.InsertMsg, 0, len(pack.Inserts))
 	for _, raw := range pack.Inserts {
-		if err := forEachSegmentInsertMessage(raw, pack.SegmentID, func(insert segmentInsertMessage) error {
-			// A single insert message body carries one contiguous row range
-			// assigned wholesale to exactly one segment; the producer builds
-			// one message per segment (see proxy task_insert_streaming.go).
-			// Reject a multi-partition message here instead of persisting the
-			// whole body into every segment it is assigned to.
-			if partitions := insert.Message.Header().GetPartitions(); len(partitions) > 1 {
-				return merr.WrapErrServiceInternalMsg(
-					"unsupported multi-partition insert message for segment %d: %d partitions, body cannot be split by segment",
-					pack.SegmentID, len(partitions))
+		if err := forEachSegmentInsertMessage(ctx, raw, pack.SegmentID, func(insert segmentInsertMessage) error {
+			request, err := insert.RowsReader.ReadRows(ctx, schema, insert.Rows)
+			if err != nil {
+				return err
 			}
-			// MustBody panics on unmarshal failure, so request is never nil
-			// here.
-			request := storage.CopyInsertRequestMetadata(insert.Message.MustBody())
 			request.ShardName = pack.VChannel
 			request.CollectionID = pack.CollectionID
 			request.PartitionID = insert.Assignment.GetPartitionId()
@@ -215,22 +222,22 @@ func buildGrowingInsertData(schema *schemapb.CollectionSchema, pack *flushPack) 
 			return nil, nil, err
 		}
 	}
-	prepared, err := writebuffer.PrepareInsert(schema, pkField, insertMessages)
+	prepared, err := PrepareInsert(schema, insertMessages)
 	if err != nil {
 		return nil, nil, retry.Unrecoverable(err)
 	}
-	insertData := lo.FlatMap(prepared, func(data *writebuffer.InsertData, _ int) []*storage.InsertData {
-		if data.GetSegmentID() != pack.SegmentID {
+	insertData := lo.FlatMap(prepared, func(data *InsertData, _ int) []*storage.InsertData {
+		if data.segmentID != pack.SegmentID {
 			return nil
 		}
-		return data.GetDatas()
+		return data.data
 	})
 	var bm25Stats map[int64]*storage.BM25Stats
 	for _, data := range prepared {
-		if data.GetSegmentID() != pack.SegmentID {
+		if data.segmentID != pack.SegmentID {
 			continue
 		}
-		for fieldID, stats := range data.GetBM25Stats() {
+		for fieldID, stats := range data.bm25Stats {
 			if bm25Stats == nil {
 				bm25Stats = make(map[int64]*storage.BM25Stats)
 			}
@@ -414,9 +421,11 @@ func validateGrowingColumnGroups(schema *schemapb.CollectionSchema, groups []sto
 }
 
 func currentSplitForGrowingPack(
+	ctx context.Context,
 	schema *schemapb.CollectionSchema,
 	insertData []*storage.InsertData,
 	meta *streamingpb.SegmentAssignmentMeta,
+	storageConfig *indexpb.StorageConfig,
 ) ([]storagecommon.ColumnGroup, error) {
 	switch meta.GetStorageVersion() {
 	case storage.StorageV2, storage.StorageV3:
@@ -427,6 +436,40 @@ func currentSplitForGrowingPack(
 	currentSplit, err := currentSplitFromPersistedStorage(schema, meta.GetPersistedStorage())
 	if err != nil {
 		return nil, err
+	}
+	// Legacy V3 migration can retain Statistics and the manifest but no
+	// FieldBinlog arrays. Recover its original layout instead of sampling a
+	// different split from the first post-recovery batch.
+	if len(currentSplit) == 0 && meta.GetStorageVersion() == storage.StorageV3 {
+		persisted := meta.GetPersistedStorage()
+		if manifest := persisted.GetManifestPath(); manifest != "" {
+			_, version, err := packed.UnmarshalManifestPath(manifest)
+			if err != nil {
+				return nil, merr.WrapErrDataIntegrityMsg("invalid persisted manifest path %q", manifest)
+			}
+			if version != packed.ManifestEarliest {
+				currentSplit, err = packed.RestoreColumnGroupsFromManifest(ctx, manifest, persisted.GetStatistics(), storageConfig)
+				if err != nil {
+					return nil, err
+				}
+				if len(currentSplit) == 0 && persisted.GetStatistics().GetInsertBinlogCount() > 0 {
+					return nil, merr.WrapErrDataIntegrityMsg("persisted insert statistics have no manifest column groups")
+				}
+				fieldIndexes := make(map[int64]int)
+				for index, field := range typeutil.GetAllFieldSchemas(schema) {
+					fieldIndexes[field.GetFieldID()] = index
+				}
+				for i := range currentSplit {
+					for _, field := range currentSplit[i].Fields {
+						index, ok := fieldIndexes[field]
+						if !ok {
+							return nil, merr.WrapErrDataIntegrityMsg("persisted column group %d contains field %d absent from schema version %d", currentSplit[i].GroupID, field, schema.GetVersion())
+						}
+						currentSplit[i].Columns = append(currentSplit[i].Columns, index)
+					}
+				}
+			}
+		}
 	}
 	writerFormat := paramtable.Get().DataNodeCfg.StorageFormat.GetValue()
 	if len(currentSplit) > 0 {

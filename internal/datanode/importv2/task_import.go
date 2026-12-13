@@ -31,39 +31,43 @@ import (
 	"github.com/milvus-io/milvus/internal/flushcommon/metacache"
 	"github.com/milvus-io/milvus/internal/flushcommon/syncmgr"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/importutilv2"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/binlog"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/importid"
-	"github.com/milvus-io/milvus/internal/util/rlsutil"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
+	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type ImportTask struct {
 	*datapb.ImportTaskV2
+	importCipher hookutil.ImportCipherContext
 	ctx          context.Context
 	cancel       context.CancelFunc
 	segmentsInfo map[int64]*datapb.ImportSegmentInfo
 	req          *datapb.ImportRequest
+	resource     taskcommon.Resource
 
 	allocator  allocator.Interface
 	manager    TaskManager
 	syncMgr    syncmgr.SyncManager
 	cm         storage.ChunkManager
 	metaCaches map[string]metacache.MetaCache
+	picker     *SegmentPicker
 }
 
 func NewImportTask(req *datapb.ImportRequest,
 	manager TaskManager,
 	syncMgr syncmgr.SyncManager,
 	cm storage.ChunkManager,
+	resource taskcommon.Resource,
+	cipher ...hookutil.ImportCipherContext,
 ) Task {
 	ctx, cancel := context.WithCancel(context.Background())
 	// During binlog import, even if the primary key's autoID is set to true,
@@ -82,14 +86,20 @@ func NewImportTask(req *datapb.ImportRequest,
 			CollectionID: req.GetCollectionID(),
 			State:        datapb.ImportTaskStateV2_Pending,
 		},
+		importCipher: lo.FirstOrEmpty(cipher),
 		ctx:          ctx,
 		cancel:       cancel,
 		segmentsInfo: make(map[int64]*datapb.ImportSegmentInfo),
 		req:          req,
-		allocator:    alloc,
-		manager:      manager,
-		syncMgr:      syncMgr,
-		cm:           cm,
+		// Every reader of an import reserves from the import allocator; the
+		// hashed batches waiting for sync come on top, covered by the same
+		// factor DataCoord's estimate applies.
+		resource:  resource,
+		allocator: alloc,
+		manager:   manager,
+		syncMgr:   syncMgr,
+		cm:        cm,
+		picker:    NewSegmentPicker(),
 	}
 	task.metaCaches = NewMetaCache(req)
 	return task
@@ -113,6 +123,10 @@ func (t *ImportTask) GetSchema() *schemapb.CollectionSchema {
 
 func (t *ImportTask) GetSlots() int64 {
 	return t.req.GetTaskSlot()
+}
+
+func (t *ImportTask) GetResource() taskcommon.Resource {
+	return t.resource
 }
 
 func (t *ImportTask) GetBufferSize() int64 {
@@ -158,36 +172,33 @@ func (t *ImportTask) Clone() Task {
 	// that cancellation a no-op on the work actually in flight.
 	return &ImportTask{
 		ImportTaskV2: typeutil.Clone(t.ImportTaskV2),
+		importCipher: t.importCipher,
 		ctx:          t.ctx,
 		cancel:       t.cancel,
 		segmentsInfo: infos,
 		req:          t.req,
+		resource:     t.resource,
 		allocator:    t.allocator,
 		manager:      t.manager,
 		syncMgr:      t.syncMgr,
 		cm:           t.cm,
 		metaCaches:   t.metaCaches,
+		picker:       t.picker,
 	}
 }
 
 func (t *ImportTask) Execute() []*conc.Future[any] {
-	rlsPredicate := t.req.GetRlsCheckPredicate()
-	if rlsPredicate != nil && rlsPredicate.GetExpr() == nil {
-		err := merr.WrapErrDataIntegrityMsg("persisted import RLS predicate has no expression")
-		mlog.Warn(t.ctx, "invalid import RLS predicate", WrapLogFields(t, mlog.Err(err))...)
-		t.manager.Update(t.GetTaskID(),
-			UpdateState(datapb.ImportTaskStateV2_Failed),
-			UpdateReason(err.Error()))
-		return []*conc.Future[any]{conc.Go(func() (any, error) {
-			return nil, err
-		})}
-	}
-
 	if err := importutilv2.ValidateSnapshotTaskPartitions(t.req.GetFiles(), t.GetPartitionIDs()); err != nil {
 		t.manager.Update(t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Failed), UpdateReason(err.Error()))
 		return []*conc.Future[any]{conc.Go(func() (any, error) { return nil, err })}
 	}
 	if err := importutilv2.ValidateSnapshotImportTask(t.req.GetFiles(), t.req.GetOptions(), t.req.GetSnapshotL0Source()); err != nil {
+		t.manager.Update(t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Failed), UpdateReason(err.Error()))
+		return []*conc.Future[any]{conc.Go(func() (any, error) { return nil, err })}
+	}
+	req := t.req
+	sourceCM, err := importutilv2.NewSourceChunkManager(t.ctx, req.GetOptions(), t.cm)
+	if err != nil {
 		t.manager.Update(t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Failed), UpdateReason(err.Error()))
 		return []*conc.Future[any]{conc.Go(func() (any, error) { return nil, err })}
 	}
@@ -200,8 +211,7 @@ func (t *ImportTask) Execute() []*conc.Future[any] {
 	)...)
 	t.manager.Update(t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_InProgress))
 
-	req := t.req
-	readers := importutilv2.NewReaderFactory(t.ctx, t.cm, req.GetStorageConfig(), req.GetOptions())
+	readers := importutilv2.NewReaderFactory(t.ctx, sourceCM, req.GetStorageConfig(), req.GetOptions(), t.importCipher.Source)
 
 	fn := func(ctx context.Context, file *internalpb.ImportFile, rowBuffer, deleteBudget int64, shared *binlog.SnapshotL0Deletes) error {
 		reader, err := readers.NewReader(ctx, t.GetSchema(), file, int(rowBuffer), deleteBudget, shared)
@@ -223,7 +233,7 @@ func (t *ImportTask) Execute() []*conc.Future[any] {
 				WrapLogFields(t, mlog.String("file", file.String()))...)
 		}
 		start := time.Now()
-		err = t.importFile(reader, cur, rlsPredicate)
+		err = t.importFile(reader, cur)
 		if err != nil {
 			mlog.Warn(t.ctx, "do import failed", WrapLogFields(t, mlog.String("file", file.String()), mlog.Err(err))...)
 			reason := fmt.Sprintf("error: %v, file: %s", err, file.String())
@@ -262,8 +272,12 @@ func (t *ImportTask) Execute() []*conc.Future[any] {
 				err = fn(t.ctx, file, rowBuffer, budget, nil)
 				return err, err
 			}
-			// Use blocking allocation - this will wait until memory is available
-			GetMemoryAllocator().BlockingAllocate(t.GetTaskID(), bufferSize)
+			// Wait until memory is available. A canceled task leaves the wait
+			// without charging memory, so there is nothing to release.
+			if err := GetMemoryAllocator().BlockingAllocate(t.ctx, t.GetTaskID(), bufferSize); err != nil {
+				mlog.Warn(t.ctx, "import task canceled while waiting for memory", WrapLogFields(t, mlog.Err(err))...)
+				return err, err
+			}
 			defer func() {
 				GetMemoryAllocator().Release(t.GetTaskID(), bufferSize)
 				debug.FreeOSMemory()
@@ -276,7 +290,7 @@ func (t *ImportTask) Execute() []*conc.Future[any] {
 	return futures
 }
 
-func (t *ImportTask) importFile(reader importutilv2.Reader, cur *importid.FileIDRange, rlsPredicate *planpb.Expr) error {
+func (t *ImportTask) importFile(reader importutilv2.Reader, cur *importid.FileIDRange) error {
 	syncFutures := make([]*conc.Future[struct{}], 0)
 	syncTasks := make([]syncmgr.Task, 0)
 	for {
@@ -292,9 +306,9 @@ func (t *ImportTask) importFile(reader importutilv2.Reader, cur *importid.FileID
 			mlog.Info(t.ctx, "0 row was imported, the data may have been deleted", WrapLogFields(t)...)
 			continue
 		}
-		// the same check has been done in preimport task, double-check here since
-		// the actual import task re-reads the files
-		err = CheckStructArrayConsistency(t.GetSchema(), data)
+		// preimport normalized the same batches; the import task re-reads the
+		// files, so fill missing struct sub-fields and re-check here
+		err = NormalizeStructArrayFields(t.GetSchema(), data)
 		if err != nil {
 			return err
 		}
@@ -309,11 +323,6 @@ func (t *ImportTask) importFile(reader importutilv2.Reader, cur *importid.FileID
 		err = FillDynamicData(t.GetSchema(), data, rowNum)
 		if err != nil {
 			return err
-		}
-		if rlsPredicate != nil {
-			if err = rlsutil.ValidateInsertDataByPredicate(t.ctx, data.Data, rowNum, rlsPredicate, "import", "check"); err != nil {
-				return err
-			}
 		}
 		if !importutilv2.IsBackup(t.req.GetOptions()) {
 			err = RunEmbeddingFunction(t, data)
@@ -359,7 +368,7 @@ func (t *ImportTask) sync(hashedData HashedData) ([]*conc.Future[struct{}], []sy
 				continue
 			}
 			partitionID := t.GetPartitionIDs()[partitionIdx]
-			segmentID, err := PickSegment(t.req.GetRequestSegments(), channel, partitionID)
+			segmentID, err := t.picker.PickSegment(t.req.GetRequestSegments(), channel, partitionID, int64(data.GetMemorySize()))
 			if err != nil {
 				return nil, nil, err
 			}
@@ -374,7 +383,7 @@ func (t *ImportTask) sync(hashedData HashedData) ([]*conc.Future[struct{}], []sy
 			}
 			syncTask, err := NewSyncTask(t.ctx, t.allocator, t.metaCaches, t.req.GetTs(),
 				segmentID, partitionID, t.GetCollectionID(), channel, data, nil,
-				bm25Stats, t.req.GetStorageVersion(), t.req.GetUseLoonFfi(), t.req.GetStorageConfig())
+				bm25Stats, t.req.GetStorageVersion(), t.req.GetUseLoonFfi(), t.req.GetStorageConfig(), t.importCipher.Target)
 			if err != nil {
 				return nil, nil, err
 			}

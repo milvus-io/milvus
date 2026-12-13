@@ -5,16 +5,17 @@ package viewquery
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func TestServerSearchOnViewDelegatesAndReleasesTasks(t *testing.T) {
@@ -54,7 +55,7 @@ func TestServerSearchOnViewReturnsProviderErrorWithoutScheduling(t *testing.T) {
 	_, err := server.SearchOnView(context.Background(), validSearchRequest())
 
 	require.Error(t, err)
-	assert.Equal(t, codes.NotFound, status.Code(err))
+	assert.Same(t, provider.searchErr, err)
 	assert.Nil(t, scheduler.searchTasks)
 }
 
@@ -67,7 +68,7 @@ func TestServerSearchOnViewReleasesTasksOnSchedulerError(t *testing.T) {
 	_, err := server.SearchOnView(context.Background(), validSearchRequest())
 
 	require.Error(t, err)
-	assert.Equal(t, codes.Unknown, status.Code(err))
+	assert.Same(t, scheduler.searchErr, err)
 	assert.Equal(t, 1, tasks.releaseCount)
 }
 
@@ -142,16 +143,7 @@ func TestServerRejectsInvalidRequestShape(t *testing.T) {
 	_, err := server.SearchOnView(context.Background(), &viewpb.SearchOnViewRequest{})
 
 	require.Error(t, err)
-	assert.Equal(t, codes.InvalidArgument, status.Code(err))
-}
-
-func TestServerRequeryOnViewIsUnimplemented(t *testing.T) {
-	server := NewServer(&fakeTaskProvider{}, &fakeScheduler{})
-
-	_, err := server.RequeryOnView(context.Background(), &viewpb.RequeryOnViewRequest{})
-
-	require.Error(t, err)
-	assert.Equal(t, codes.Unimplemented, status.Code(err))
+	assert.Equal(t, viewpb.ViewCode_VIEW_CODE_UNKNOWN, viewerror.AsViewError(err).Code)
 }
 
 func validSearchRequest() *viewpb.SearchOnViewRequest {
@@ -184,6 +176,7 @@ func testVersion() qviews.QueryViewVersion {
 }
 
 type fakeTaskProvider struct {
+	TaskProvider
 	searchTasks   *fakeSearchSegmentTasks
 	searchErr     error
 	searchShardID qviews.ShardID
@@ -205,6 +198,7 @@ func (p *fakeTaskProvider) AcquireSearchSegmentTasks(
 	version qviews.QueryViewVersion,
 	mvcc *viewpb.QueryPlanMVCC,
 	req *internalpb.SearchRequest,
+	_ *viewpb.SegmentSelection,
 ) (SearchSegmentTasks, error) {
 	p.searchShardID = shardID
 	p.searchVersion = version
@@ -222,6 +216,7 @@ func (p *fakeTaskProvider) AcquireQuerySegmentTasks(
 	version qviews.QueryViewVersion,
 	mvcc *viewpb.QueryPlanMVCC,
 	req *internalpb.RetrieveRequest,
+	_ *viewpb.SegmentSelection,
 ) (QuerySegmentTasks, error) {
 	p.queryShardID = shardID
 	p.queryVersion = version
@@ -277,4 +272,69 @@ func (t *fakeQuerySegmentTasks) Tasks() []QuerySegmentTask {
 
 func (t *fakeQuerySegmentTasks) Release() {
 	t.releaseCount++
+}
+
+func TestServerSearchPassesExecutionOptionsAndReleasesOwner(t *testing.T) {
+	provider := &fakeTaskProvider{searchTasks: &fakeSearchSegmentTasks{tasks: []SearchSegmentTask{struct{}{}}}}
+	scheduler := &fakeScheduler{searchResult: &internalpb.SearchResults{}}
+	req := validSearchRequest()
+	req.ExecutionOptions = &viewpb.SearchExecutionOptions{FilterOnly: true, EnableExprCache: true}
+	_, err := NewServer(provider, scheduler).SearchOnView(t.Context(), req)
+	require.NoError(t, err)
+	require.Same(t, req.ExecutionOptions, SearchOptions(scheduler.searchTasks))
+	require.Equal(t, 1, provider.searchTasks.releaseCount)
+}
+
+type admissionTestStream struct {
+	viewpb.ViewQueryService_SearchOnViewStreamServer
+	ctx     context.Context
+	sending chan struct{}
+}
+
+func (s *admissionTestStream) Context() context.Context { return s.ctx }
+func (s *admissionTestStream) Recv() (*viewpb.SearchOnViewStreamRequest, error) {
+	return &viewpb.SearchOnViewStreamRequest{Payload: &viewpb.SearchOnViewStreamRequest_Request{Request: streamTestRequest()}}, nil
+}
+
+func (s *admissionTestStream) Send(*viewpb.SearchOnViewStreamResponse) error {
+	close(s.sending)
+	<-s.ctx.Done()
+	return s.ctx.Err()
+}
+
+func TestFrameworkRPCAdmission(t *testing.T) {
+	cfg := &paramtable.Get().QueryNodeCfg.MaxUnsolvedQueueSize
+	old := cfg.SwapTempValue("1")
+	defer cfg.SwapTempValue(old)
+	server := NewServer(&streamTestProvider{searchTasks: &streamTestSearchTasks{tasks: []SearchSegmentTask{struct{}{}}}}, &streamTestScheduler{result: streamTestResult()})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	stream := &admissionTestStream{ctx: ctx, sending: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() { done <- server.SearchOnViewStream(stream) }()
+	select {
+	case <-stream.sending:
+	case err := <-done:
+		t.Fatalf("stream failed before send: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("stream never reached send")
+	}
+	_, err := server.SearchOnView(ctx, nil)
+	require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
+	_, err = server.QueryOnView(ctx, nil)
+	require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
+	_, err = server.StatisticsOnView(ctx, nil)
+	require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
+	require.ErrorIs(t, server.SearchOnViewStream(nil), merr.ErrServiceTooManyRequests)
+	require.ErrorIs(t, server.QueryOnViewStream(nil), merr.ErrServiceTooManyRequests)
+	cfg.SwapTempValue("0")
+	_, err = server.SearchOnView(ctx, nil)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, merr.ErrServiceTooManyRequests)
+	cfg.SwapTempValue("1")
+	cancel()
+	require.ErrorIs(t, <-done, context.Canceled)
+	_, err = server.SearchOnView(t.Context(), streamTestRequest())
+	require.NoError(t, err)
+	require.Zero(t, server.activeRPCs.Load())
 }

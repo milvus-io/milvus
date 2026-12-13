@@ -19,7 +19,6 @@ package querycoordv2
 import (
 	"context"
 	"fmt"
-	"sort"
 	"testing"
 	"time"
 
@@ -38,28 +37,30 @@ import (
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/json"
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
+	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metacache/metacachetest"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/querycoord"
 	"github.com/milvus-io/milvus/internal/mocks/distributed/mock_streaming"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_balancer"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_broadcaster"
-	"github.com/milvus-io/milvus/internal/querycoordv2/assign"
-	"github.com/milvus-io/milvus/internal/querycoordv2/balance"
-	"github.com/milvus-io/milvus/internal/querycoordv2/checkers"
-	"github.com/milvus-io/milvus/internal/querycoordv2/dist"
-	"github.com/milvus-io/milvus/internal/querycoordv2/job"
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	"github.com/milvus-io/milvus/internal/querycoordv2/observers"
 	"github.com/milvus-io/milvus/internal/querycoordv2/params"
 	"github.com/milvus-io/milvus/internal/querycoordv2/session"
-	"github.com/milvus-io/milvus/internal/querycoordv2/task"
-	"github.com/milvus-io/milvus/internal/querycoordv2/utils"
+	streamingcoordclient "github.com/milvus-io/milvus/internal/streamingcoord/client"
+	"github.com/milvus-io/milvus/internal/streamingcoord/client/assignment"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer"
 	sbalance "github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/balance"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
-	"github.com/milvus-io/milvus/internal/util/proxyutil"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/views/coord/balancer/cache"
+	"github.com/milvus-io/milvus/internal/views/coord/coordview"
+	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
+	"github.com/milvus-io/milvus/internal/views/coord/loadmgr/loadmgrtest"
+	qvresource "github.com/milvus-io/milvus/internal/views/coord/resource"
+	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -81,6 +82,8 @@ import (
 
 type ServiceSuite struct {
 	suite.Suite
+	// metaStore supplies the collection metadata used by the service.
+	metaStore metacache.MetaStore
 
 	// Data
 	collections   []int64
@@ -92,24 +95,12 @@ type ServiceSuite struct {
 	nodes         []int64
 
 	// Dependencies
-	kv                 kv.MetaKv
-	store              metastore.QueryCoordCatalog
-	dist               *meta.DistributionManager
-	meta               *meta.Meta
-	targetMgr          *meta.TargetManager
-	broker             *meta.MockBroker
-	targetObserver     *observers.TargetObserver
-	collectionObserver *observers.CollectionObserver
-	cluster            *session.MockCluster
-	nodeMgr            *session.NodeManager
-	jobScheduler       *job.Scheduler
-	taskScheduler      *task.MockScheduler
-	balancer           balance.Balance
-
-	distMgr        *meta.DistributionManager
-	distController *dist.MockController
-
-	proxyManager *proxyutil.MockProxyClientManager
+	kv      kv.MetaKv
+	store   metastore.QueryCoordCatalog
+	meta    *meta.Meta
+	broker  *meta.MockBroker
+	cluster *session.MockCluster
+	nodeMgr *session.NodeManager
 
 	// Test object
 	server *Server
@@ -123,7 +114,6 @@ func initStreamingSystem() {
 
 	snmanager.ResetStreamingNodeManager()
 	b := mock_balancer.NewMockBalancer(t)
-	b.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
 	b.EXPECT().WatchChannelAssignments(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, cb balancer.WatchChannelAssignmentsCallback) error {
 		<-ctx.Done()
 		return ctx.Err()
@@ -198,9 +188,14 @@ func (suite *ServiceSuite) SetupSuite() {
 		101, 102, 103, 104, 105,
 	}
 
-	suite.proxyManager = proxyutil.NewMockProxyClientManager(suite.T())
-	suite.proxyManager.EXPECT().InvalidateCollectionMetaCache(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
-	suite.proxyManager.EXPECT().InvalidateShardLeaderCache(mock.Anything, mock.Anything).Return(nil).Maybe()
+	// Keep enough SNs so resource-group capacity tests exercise the QN bound.
+	streamingNodes := typeutil.NewUniqueSet()
+	for i := 0; i <= len(suite.nodes); i++ {
+		streamingNodes.Insert(int64(10001 + i))
+	}
+	suite.T().Cleanup(withStreamingQueryNodes(map[string]typeutil.UniqueSet{
+		meta.DefaultResourceGroupName: streamingNodes,
+	}))
 }
 
 func (suite *ServiceSuite) SetupTest() {
@@ -214,25 +209,29 @@ func (suite *ServiceSuite) SetupTest() {
 		config.EtcdTLSCACert.GetValue(),
 		config.EtcdTLSMinVersion.GetValue())
 	suite.Require().NoError(err)
+	suite.T().Cleanup(func() { _ = cli.Close() })
 	suite.kv = etcdkv.NewEtcdKV(cli, config.MetaRootPath.GetValue())
 
 	suite.store = querycoord.NewCatalog(suite.kv)
 	suite.nodeMgr = session.NewNodeManager()
-	suite.dist = meta.NewDistributionManager(suite.nodeMgr)
-	suite.meta = meta.NewMeta(params.RandomIncrementIDAllocator(), suite.store, suite.nodeMgr)
+	suite.metaStore = metacache.NewMetaStore(nil)
+	metacachetest.Collections(suite.metaStore).PutDatabase(&metacache.DatabaseInfo{ID: 1, Name: util.DefaultDBName})
+	for _, collectionID := range suite.collections {
+		suite.metaStore.PutCollection(&metacache.CollectionInfo{
+			ID:            collectionID,
+			DatabaseName:  util.DefaultDBName,
+			DatabaseID:    1,
+			VChannelNames: suite.channels[collectionID],
+			Partitions:    suite.partitions[collectionID],
+			Schema: &schemapb.CollectionSchema{
+				Name:   fmt.Sprintf("collection_%d", collectionID),
+				Fields: []*schemapb.FieldSchema{{FieldID: 100}, {FieldID: 101}, {FieldID: 102}},
+			},
+		})
+	}
+	suite.meta = meta.NewMeta(suite.store, suite.nodeMgr, suite.metaStore)
 	suite.broker = meta.NewMockBroker(suite.T())
-	suite.targetMgr = meta.NewTargetManager(suite.broker, suite.meta)
 	suite.cluster = session.NewMockCluster(suite.T())
-	suite.cluster.EXPECT().SyncDistribution(mock.Anything, mock.Anything, mock.Anything).Return(merr.Success(), nil).Maybe()
-	suite.targetObserver = observers.NewTargetObserver(
-		suite.meta,
-		suite.targetMgr,
-		suite.dist,
-		suite.broker,
-		suite.cluster,
-		suite.nodeMgr,
-	)
-	suite.targetObserver.Start()
 	for _, node := range suite.nodes {
 		suite.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
 			NodeID:   node,
@@ -241,68 +240,42 @@ func (suite *ServiceSuite) SetupTest() {
 		}))
 		suite.meta.HandleNodeUp(context.TODO(), node)
 	}
-	suite.jobScheduler = job.NewScheduler()
-	suite.taskScheduler = task.NewMockScheduler(suite.T())
-	suite.taskScheduler.EXPECT().GetSegmentTaskDeltaSnapshot(mock.Anything, mock.Anything).Return(task.NewSegmentTaskDeltaSnapshot(nil, nil)).Maybe()
-	suite.taskScheduler.EXPECT().GetChannelTaskDelta(mock.Anything, mock.Anything).Return(0).Maybe()
-	suite.jobScheduler.Start()
-	assign.ResetGlobalAssignPolicyFactoryForTest()
-	assign.InitGlobalAssignPolicyFactory(suite.taskScheduler, suite.nodeMgr, suite.dist, suite.meta, suite.targetMgr)
-	suite.balancer = balance.NewRowCountBasedBalancer(
-		suite.taskScheduler,
-		suite.nodeMgr,
-		suite.dist,
-		suite.targetMgr,
-	)
-	meta.GlobalFailedLoadCache = meta.NewFailedLoadCache()
-	suite.distMgr = meta.NewDistributionManager(suite.nodeMgr)
-	suite.distController = dist.NewMockController(suite.T())
-
-	suite.collectionObserver = observers.NewCollectionObserver(
-		suite.dist,
-		suite.meta,
-		suite.targetMgr,
-		suite.targetObserver,
-		&checkers.CheckerController{},
-		suite.proxyManager,
-	)
-	suite.collectionObserver.Start()
 
 	suite.server = &Server{
+		idAllocator:         params.RandomIncrementIDAllocator(),
 		kv:                  suite.kv,
+		etcdCli:             cli,
 		store:               suite.store,
 		session:             sessionutil.NewSessionWithEtcd(context.Background(), Params.EtcdCfg.MetaRootPath.GetValue(), cli),
 		metricsCacheManager: metricsinfo.NewMetricsCacheManager(),
-		dist:                suite.dist,
 		meta:                suite.meta,
-		targetMgr:           suite.targetMgr,
 		broker:              suite.broker,
-		targetObserver:      suite.targetObserver,
-		collectionObserver:  suite.collectionObserver,
 		nodeMgr:             suite.nodeMgr,
 		cluster:             suite.cluster,
-		jobScheduler:        suite.jobScheduler,
-		taskScheduler:       suite.taskScheduler,
-		distController:      suite.distController,
 		ctx:                 context.Background(),
 		metricsRequest:      metricsinfo.NewMetricsRequest(),
-		proxyClientManager:  suite.proxyManager,
 	}
-
-	// Initialize checkerController to prevent nil pointer dereference in handleNodeUp
-	suite.server.checkerController = checkers.NewCheckerController(
-		suite.meta,
-		suite.dist,
-		suite.targetMgr,
-		suite.nodeMgr,
-		suite.taskScheduler,
-		suite.broker,
-	)
 
 	suite.server.registerMetricsRequest()
 	suite.server.UpdateStateCode(commonpb.StateCode_Healthy)
+	runtime, err := newQViewsRuntime(context.Background(), qviewsRuntimeDependencies{
+		loadConfigDependencies: loadmgrtest.FromLegacyCatalog(suite.T(), suite.store),
+		queryViewCatalog:       &fakeQueryViewCatalog{},
+		viewSyncClient:         &fakeRuntimeViewSyncClient{},
+		queryNodeClient:        &fakeRuntimeQueryNodeClient{},
+		resourceGroupManager:   suite.meta,
+		dataViewProvider:       newRuntimeDataViewProvider(suite.T()),
+		// Service tests assert metadata updates without running reconciliation.
+		balancerFactory: func(*cache.Cache) qviewsBalancer {
+			return &fakeRuntimeBalancer{}
+		},
+	})
+	suite.Require().NoError(err)
+	suite.server.qviewsRuntime = runtime
+	previousResources := qvresource.Resource()
+	qvresource.Init(runtime.resources)
+	suite.T().Cleanup(func() { qvresource.Init(previousResources) })
 
-	suite.broker.EXPECT().GetCollectionLoadInfo(mock.Anything, mock.Anything).Return([]string{meta.DefaultResourceGroupName}, 1, nil).Maybe()
 	suite.broker.EXPECT().DescribeCollection(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, collectionID int64) (*milvuspb.DescribeCollectionResponse, error) {
 		for _, collection := range suite.collections {
 			if collection == collectionID {
@@ -325,13 +298,6 @@ func (suite *ServiceSuite) SetupTest() {
 		return &milvuspb.DescribeCollectionResponse{
 			Status: merr.Status(merr.ErrCollectionNotFound),
 		}, nil
-	}).Maybe()
-	suite.broker.EXPECT().GetPartitions(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, collectionID int64) ([]int64, error) {
-		partitionIDs, ok := suite.partitions[collectionID]
-		if !ok {
-			return nil, merr.WrapErrCollectionNotFound(collectionID)
-		}
-		return partitionIDs, nil
 	}).Maybe()
 	registry.ResetRegistration()
 	RegisterDDLCallbacks(suite.server)
@@ -362,19 +328,17 @@ func (suite *ServiceSuite) TestShowCollections() {
 	suite.Len(resp.CollectionIDs, 1)
 	suite.Equal(collection, resp.CollectionIDs[0])
 
-	// Test insufficient memory
-	colBak := suite.meta.GetCollection(ctx, collection)
-	err = suite.meta.CollectionManager.RemoveCollection(ctx, collection)
+	// A released collection has no load config.
+	cfgBak := suite.server.qviewsRuntime.loadConfigStore.Snapshot().ConfigsMap()[collection].Clone()
+	suite.server.qviewsRuntime.loadConfigStore.StopPlanning(collection)
+	err = suite.server.qviewsRuntime.loadConfigStore.Remove(ctx, collection)
 	suite.NoError(err)
-	meta.GlobalFailedLoadCache.Put(collection, merr.WrapErrServiceMemoryLimitExceeded(100, 10))
 	resp, err = server.ShowLoadCollections(ctx, req)
 	suite.NoError(err)
 	suite.Equal(merr.Code(merr.ErrCollectionNotLoaded), resp.GetStatus().GetCode())
 	suite.Equal(commonpb.ErrorCode_UnexpectedError, resp.GetStatus().GetErrorCode())
 	suite.ErrorIs(merr.Error(resp.GetStatus()), merr.ErrCollectionNotLoaded)
-	suite.Contains(resp.GetStatus().GetReason(), merr.ErrServiceMemoryLimitExceeded.Error())
-	meta.GlobalFailedLoadCache.Remove(collection)
-	err = suite.meta.PutCollection(ctx, colBak)
+	err = suite.server.qviewsRuntime.loadConfigStore.Put(ctx, cfgBak)
 	suite.NoError(err)
 
 	// Test when server is not healthy
@@ -418,33 +382,20 @@ func (suite *ServiceSuite) TestShowPartitions() {
 			suite.Contains(resp.PartitionIDs, partition)
 		}
 
-		// Test insufficient memory
-		if suite.loadTypes[collection] == querypb.LoadType_LoadCollection {
-			colBak := suite.meta.GetCollection(ctx, collection)
-			err = suite.meta.CollectionManager.RemoveCollection(ctx, collection)
-			suite.NoError(err)
-			meta.GlobalFailedLoadCache.Put(collection, merr.WrapErrServiceMemoryLimitExceeded(100, 10))
-			resp, err = server.ShowLoadPartitions(ctx, req)
-			suite.NoError(err)
-			err := merr.CheckRPCCall(resp, err)
-			assert.True(suite.T(), errors.Is(err, merr.ErrPartitionNotLoaded))
-			meta.GlobalFailedLoadCache.Remove(collection)
-			err = suite.meta.PutCollection(ctx, colBak)
-			suite.NoError(err)
-		} else {
-			partitionID := partitions[0]
-			parBak := suite.meta.GetPartition(ctx, partitionID)
-			err = suite.meta.RemovePartition(ctx, collection, partitionID)
-			suite.NoError(err)
-			meta.GlobalFailedLoadCache.Put(collection, merr.WrapErrServiceMemoryLimitExceeded(100, 10))
-			resp, err = server.ShowLoadPartitions(ctx, req)
-			suite.NoError(err)
-			err := merr.CheckRPCCall(resp, err)
-			assert.True(suite.T(), errors.Is(err, merr.ErrPartitionNotLoaded))
-			meta.GlobalFailedLoadCache.Remove(collection)
-			err = suite.meta.PutPartition(ctx, parBak)
-			suite.NoError(err)
-		}
+		unknown, err := server.ShowLoadPartitions(ctx, &querypb.ShowPartitionsRequest{CollectionID: collection, PartitionIDs: []int64{-1}})
+		suite.ErrorIs(merr.CheckRPCCall(unknown, err), merr.ErrPartitionNotLoaded)
+
+		// A released collection has no load config.
+		cfgBak := suite.server.qviewsRuntime.loadConfigStore.Snapshot().ConfigsMap()[collection].Clone()
+		suite.server.qviewsRuntime.loadConfigStore.StopPlanning(collection)
+		err = suite.server.qviewsRuntime.loadConfigStore.Remove(ctx, collection)
+		suite.NoError(err)
+		resp, err = server.ShowLoadPartitions(ctx, req)
+		suite.NoError(err)
+		err = merr.CheckRPCCall(resp, err)
+		assert.True(suite.T(), errors.Is(err, merr.ErrCollectionNotLoaded))
+		err = suite.server.qviewsRuntime.loadConfigStore.Put(ctx, cfgBak)
+		suite.NoError(err)
 	}
 
 	// Test when server is not healthy
@@ -455,6 +406,25 @@ func (suite *ServiceSuite) TestShowPartitions() {
 	resp, err := server.ShowLoadPartitions(ctx, req)
 	suite.NoError(err)
 	suite.Equal(resp.GetStatus().GetCode(), merr.Code(merr.ErrServiceNotReady))
+}
+
+func (suite *ServiceSuite) TestShowPartitionsAfterFinalRelease() {
+	suite.loadAll()
+	ctx := context.Background()
+	collection := suite.collections[0]
+	suite.server.qviewsRuntime.loadConfigStore.StopPlanning(collection)
+	suite.Require().NoError(suite.server.qviewsRuntime.loadConfigStore.Remove(ctx, collection))
+	resp, err := suite.server.ShowLoadPartitions(ctx, &querypb.ShowPartitionsRequest{CollectionID: collection})
+	suite.Require().NoError(err)
+	suite.Require().NoError(merr.Error(resp.GetStatus()))
+	suite.Empty(resp.GetPartitionIDs())
+	suite.Empty(resp.GetInMemoryPercentages())
+	resp, err = suite.server.ShowLoadPartitions(ctx, &querypb.ShowPartitionsRequest{
+		CollectionID: collection,
+		PartitionIDs: suite.partitions[collection][:1],
+	})
+	suite.Require().NoError(err)
+	suite.ErrorIs(merr.Error(resp.GetStatus()), merr.ErrCollectionNotLoaded)
 }
 
 func (suite *ServiceSuite) TestLoadCollection() {
@@ -513,8 +483,8 @@ func (suite *ServiceSuite) TestLoadCollectionWithUserSpecifiedReplicaMode() {
 		suite.Equal(commonpb.ErrorCode_Success, resp.ErrorCode)
 
 		// Verify that IsUserSpecifiedReplicaMode is set to true
-		collection := suite.meta.GetCollection(ctx, collectionID)
-		suite.NotNil(collection)
+		collection := suite.server.qviewsRuntime.loadConfigStore.Snapshot().ConfigsMap()[collectionID]
+		suite.Require().NotNil(collection)
 		suite.True(collection.UserSpecifiedReplicaMode)
 	})
 }
@@ -538,8 +508,8 @@ func (suite *ServiceSuite) TestLoadCollectionWithoutUserSpecifiedReplicaMode() {
 		suite.Equal(commonpb.ErrorCode_Success, resp.ErrorCode)
 
 		// Verify that IsUserSpecifiedReplicaMode is not set to true
-		collection := suite.meta.GetCollection(ctx, collectionID)
-		suite.NotNil(collection)
+		collection := suite.server.qviewsRuntime.loadConfigStore.Snapshot().ConfigsMap()[collectionID]
+		suite.Require().NotNil(collection)
 		suite.False(collection.UserSpecifiedReplicaMode)
 	})
 }
@@ -609,26 +579,22 @@ func (suite *ServiceSuite) TestResourceGroup() {
 	})
 	server.meta.HandleNodeUp(ctx, 1013)
 	server.meta.HandleNodeUp(ctx, 1014)
-	server.meta.PutCollection(ctx, utils.CreateTestCollection(1, 1))
-	server.meta.PutCollection(ctx, utils.CreateTestCollection(2, 1))
-	server.meta.Put(ctx, meta.NewReplica(&querypb.Replica{
-		ID:            1,
-		CollectionID:  1,
-		Nodes:         []int64{1011},
-		RoNodes:       []int64{1013},
-		ResourceGroup: "rg11",
-	},
-		typeutil.NewUniqueSet(1011, 1013)),
-	)
-	server.meta.Put(ctx, meta.NewReplica(&querypb.Replica{
-		ID:            2,
-		CollectionID:  2,
-		Nodes:         []int64{1014},
-		RoNodes:       []int64{1012},
-		ResourceGroup: "rg12",
-	},
-		typeutil.NewUniqueSet(1012, 1014)),
-	)
+	// QueryView management reads desired replicas from LoadConfig and retained
+	// placements from the registry, not the legacy ReplicaManager.
+	for id, group := range map[int64]string{1: "rg11", 2: "rg12"} {
+		suite.Require().NoError(server.qviewsRuntime.loadConfigStore.Put(ctx, &loadmgr.LoadConfig{
+			CollectionID: id,
+			Replicas:     []*loadmgr.ReplicaAssignment{{ReplicaID: id, ResourceGroup: group}},
+		}))
+	}
+	patch := mockey.Mock((*coordview.ShardViewRegistry).SnapshotForCollection).To(func(_ *coordview.ShardViewRegistry, id int64) *coordview.ShardViewSnapshot {
+		nodes := map[int64][]int64{1: {1011, 1013}, 2: {1012, 1014}}
+		return coordview.NewShardViewSnapshot(1, map[qviews.ShardID]*coordview.ShardStats{
+			{ReplicaID: id, VChannel: "v0"}: {ResidentNodes: nodes[id]},
+			{ReplicaID: id, VChannel: "v1"}: {ResidentNodes: nodes[id]},
+		})
+	}).Build()
+	defer patch.UnPatch()
 
 	describeRG := &querypb.DescribeResourceGroupRequest{
 		ResourceGroup: "rg11",
@@ -643,6 +609,11 @@ func (suite *ServiceSuite) TestResourceGroup() {
 	suite.Equal(map[int64]int32{2: 1}, resp2.GetResourceGroup().GetNumIncomingNode())
 	suite.Equal(map[int64]int32{1: 1}, resp2.GetResourceGroup().GetNumOutgoingNode())
 
+	status, err := server.DropResourceGroup(ctx, &milvuspb.DropResourceGroupRequest{ResourceGroup: "rg11"})
+	suite.Require().NoError(err)
+	suite.ErrorIs(merr.Error(status), merr.ErrParameterInvalid)
+	suite.Contains(status.GetReason(), "collection 1 loaded")
+
 	dropRG := &milvuspb.DropResourceGroupRequest{
 		ResourceGroup: "rg1",
 	}
@@ -650,6 +621,11 @@ func (suite *ServiceSuite) TestResourceGroup() {
 	resp3, err := server.DropResourceGroup(ctx, dropRG)
 	suite.NoError(err)
 	suite.Equal(commonpb.ErrorCode_Success, resp3.ErrorCode)
+
+	// Retrying a completed drop succeeds when the group is already gone.
+	status, err = server.DropResourceGroup(ctx, dropRG)
+	suite.Require().NoError(err)
+	suite.NoError(merr.Error(status))
 
 	resp4, err := server.ListResourceGroups(ctx, listRG)
 	suite.NoError(err)
@@ -710,10 +686,7 @@ func (suite *ServiceSuite) TestTransferNode() {
 
 	server.resourceObserver = observers.NewResourceObserver(server.meta)
 	server.resourceObserver.Start()
-	server.replicaObserver = observers.NewReplicaObserver(server.meta, server.dist, server.targetMgr)
-	server.replicaObserver.Start()
 	defer server.resourceObserver.Stop()
-	defer server.replicaObserver.Stop()
 
 	_, err := server.meta.AddResourceGroup(ctx, "rg1", &rgpb.ResourceGroupConfig{
 		Requests: &rgpb.ResourceGroupLimit{NodeNum: 0},
@@ -725,16 +698,6 @@ func (suite *ServiceSuite) TestTransferNode() {
 		Limits:   &rgpb.ResourceGroupLimit{NodeNum: 0},
 	})
 	suite.NoError(err)
-	suite.meta.PutCollection(ctx, utils.CreateTestCollection(1, 2))
-	suite.meta.Put(ctx, meta.NewReplica(
-		&querypb.Replica{
-			ID:            1,
-			CollectionID:  1,
-			Nodes:         []int64{},
-			ResourceGroup: "rg1",
-		},
-		typeutil.NewUniqueSet(),
-	))
 	// test transfer node
 	resp, err := server.TransferNode(ctx, &milvuspb.TransferNodeRequest{
 		SourceResourceGroup: meta.DefaultResourceGroupName,
@@ -746,22 +709,8 @@ func (suite *ServiceSuite) TestTransferNode() {
 
 	suite.Eventually(func() bool {
 		nodes, err := server.meta.GetNodes(ctx, "rg1")
-		if err != nil || len(nodes) != 1 {
-			return false
-		}
-		nodesInReplica := server.meta.ReplicaManager.Get(ctx, 1).GetNodes()
-		return len(nodesInReplica) == 1
+		return err == nil && len(nodes) == 1
 	}, 5*time.Second, 100*time.Millisecond)
-
-	suite.meta.Put(ctx, meta.NewReplica(
-		&querypb.Replica{
-			ID:            2,
-			CollectionID:  1,
-			Nodes:         []int64{},
-			ResourceGroup: "rg2",
-		},
-		typeutil.NewUniqueSet(),
-	))
 
 	// test transfer node meet non-exist source rg
 	resp, err = server.TransferNode(ctx, &milvuspb.TransferNodeRequest{
@@ -862,6 +811,8 @@ func (suite *ServiceSuite) TestTransferReplica() {
 	ctx := context.Background()
 	suite.loadAll()
 	server := suite.server
+	// An existing collection that is not loaded.
+	suite.metaStore.PutCollection(&metacache.CollectionInfo{ID: 1, Schema: &schemapb.CollectionSchema{}})
 
 	_, err := server.meta.AddResourceGroup(ctx, "rg1", &rgpb.ResourceGroupConfig{
 		Requests: &rgpb.ResourceGroupLimit{NodeNum: 1},
@@ -962,7 +913,7 @@ func (suite *ServiceSuite) TestTransferReplica() {
 	})
 	suite.NoError(merr.CheckRPCCall(resp, err))
 
-	replicaNum := len(suite.server.meta.GetByCollection(ctx, 1001))
+	replicaNum := len(suite.server.qviewsRuntime.loadConfigStore.GetConfig(1001).Replicas)
 	suite.Equal(3, replicaNum)
 	resp, err = suite.server.TransferReplica(ctx, &querypb.TransferReplicaRequest{
 		SourceResourceGroup: meta.DefaultResourceGroupName,
@@ -1107,8 +1058,8 @@ func (suite *ServiceSuite) TestLoadPartitionsWithUserSpecifiedReplicaMode() {
 		suite.Equal(commonpb.ErrorCode_Success, resp.ErrorCode)
 
 		// Verify that IsUserSpecifiedReplicaMode is set to true
-		collection := suite.meta.GetCollection(ctx, collectionID)
-		suite.NotNil(collection)
+		collection := suite.server.qviewsRuntime.loadConfigStore.Snapshot().ConfigsMap()[collectionID]
+		suite.Require().NotNil(collection)
 		suite.True(collection.UserSpecifiedReplicaMode)
 	})
 }
@@ -1134,8 +1085,8 @@ func (suite *ServiceSuite) TestLoadPartitionsWithoutUserSpecifiedReplicaMode() {
 		suite.Equal(commonpb.ErrorCode_Success, resp.ErrorCode)
 
 		// Verify that IsUserSpecifiedReplicaMode is not set to true
-		collection := suite.meta.GetCollection(ctx, collectionID)
-		suite.NotNil(collection)
+		collection := suite.server.qviewsRuntime.loadConfigStore.Snapshot().ConfigsMap()[collectionID]
+		suite.Require().NotNil(collection)
 		suite.False(collection.UserSpecifiedReplicaMode)
 	})
 }
@@ -1177,12 +1128,10 @@ func (suite *ServiceSuite) TestReleaseCollection() {
 }
 
 func (suite *ServiceSuite) TestReleasePartition() {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	suite.mockReadyQueryViews()
 	suite.loadAll()
-	for _, collection := range suite.collections {
-		suite.updateChannelDist(ctx, collection)
-		suite.updateSegmentDist(collection, suite.nodes[0])
-	}
 
 	server := suite.server
 
@@ -1192,8 +1141,6 @@ func (suite *ServiceSuite) TestReleasePartition() {
 			CollectionID: collection,
 			PartitionIDs: suite.partitions[collection][0:1],
 		}
-		suite.updateChannelDist(ctx, collection)
-		suite.updateSegmentDist(collection, suite.nodes[0], suite.partitions[collection][1:]...)
 		resp, err := server.ReleasePartitions(ctx, req)
 		suite.NoError(err)
 		suite.Equal(commonpb.ErrorCode_Success, resp.ErrorCode)
@@ -1223,56 +1170,14 @@ func (suite *ServiceSuite) TestReleasePartition() {
 	suite.Equal(resp.GetCode(), merr.Code(merr.ErrServiceNotReady))
 }
 
-func (suite *ServiceSuite) TestRefreshCollection() {
-	ctx := context.Background()
-	server := suite.server
-
-	// Test refresh all collections.
-	for _, collection := range suite.collections {
-		err := server.refreshCollection(ctx, collection)
-		// Collection not loaded error.
-		suite.ErrorIs(err, merr.ErrCollectionNotLoaded)
-	}
-
-	// Test load all collections
-	suite.loadAll()
-
-	// Test refresh all collections again when collections are loaded. This time should fail with collection not 100% loaded.
-	for _, collection := range suite.collections {
-		suite.updateCollectionStatus(ctx, collection, querypb.LoadStatus_Loading)
-		err := server.refreshCollection(ctx, collection)
-		suite.ErrorIs(err, merr.ErrCollectionNotLoaded)
-	}
-
-	// Test refresh all collections
-	for _, id := range suite.collections {
-		// Load and explicitly mark load percentage to 100%.
-		suite.updateChannelDist(ctx, id)
-		suite.updateSegmentDist(id, suite.nodes[0])
-		suite.updateCollectionStatus(ctx, id, querypb.LoadStatus_Loaded)
-
-		err := server.refreshCollection(ctx, id)
-		suite.NoError(err)
-
-		readyCh, err := server.targetObserver.UpdateNextTarget(id)
-		suite.NoError(err)
-		<-readyCh
-
-		// Now the refresh must be done
-		collection := server.meta.GetCollection(ctx, id)
-		suite.True(collection.IsRefreshed())
-	}
-
-	// Test refresh not ready
-	for _, id := range suite.collections {
-		suite.updateChannelDistWithoutSegment(ctx, id)
-		err := server.refreshCollection(ctx, id)
-		suite.NoError(err)
-
-		// Now the refresh must be not done
-		collection := server.meta.GetCollection(ctx, id)
-		suite.False(collection.IsRefreshed())
-	}
+func (suite *ServiceSuite) TestReleasePartitionsRejectsInvalidRequests() {
+	ctx := suite.T().Context()
+	resp, err := suite.server.ReleasePartitions(ctx, &querypb.ReleasePartitionsRequest{CollectionID: suite.collections[0]})
+	suite.Require().NoError(err)
+	suite.ErrorIs(merr.Error(resp), merr.ErrParameterInvalid)
+	resp, err = suite.server.ReleasePartitions(ctx, &querypb.ReleasePartitionsRequest{CollectionID: -1, PartitionIDs: []int64{1}})
+	suite.Require().NoError(err)
+	suite.ErrorIs(merr.Error(resp), merr.ErrCollectionNotFound)
 }
 
 func (suite *ServiceSuite) TestGetPartitionStates() {
@@ -1288,8 +1193,8 @@ func (suite *ServiceSuite) TestGetPartitionStates() {
 		}
 		resp, err := server.GetPartitionStates(ctx, req)
 		suite.NoError(err)
-		suite.Equal(commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
-		suite.Len(resp.PartitionDescriptions, len(suite.partitions[collection]))
+		suite.ErrorIs(merr.Error(resp.GetStatus()), merr.ErrPartitionNotLoaded)
+		suite.Empty(resp.PartitionDescriptions)
 	}
 
 	// Test when server is not healthy
@@ -1302,326 +1207,69 @@ func (suite *ServiceSuite) TestGetPartitionStates() {
 	suite.Equal(resp.GetStatus().GetCode(), merr.Code(merr.ErrServiceNotReady))
 }
 
-func (suite *ServiceSuite) TestGetSegmentInfo() {
-	suite.loadAll()
-	ctx := context.Background()
-	server := suite.server
+func (suite *ServiceSuite) TestListLoadedSegments() {
+	req := &querypb.ListLoadedSegmentsRequest{}
+	resp, err := suite.server.ListLoadedSegments(suite.T().Context(), req)
+	suite.Require().NoError(merr.CheckRPCCall(resp, err))
+	suite.Empty(resp.GetSegmentIDs())
+	suite.server.UpdateStateCode(commonpb.StateCode_Initializing)
+	resp, err = suite.server.ListLoadedSegments(suite.T().Context(), req)
+	suite.ErrorIs(merr.CheckRPCCall(resp, err), merr.ErrServiceNotReady)
+}
 
-	// Test get all segments
-	for i, collection := range suite.collections {
-		suite.updateSegmentDist(collection, int64(i))
-		req := &querypb.GetSegmentInfoRequest{
-			CollectionID: collection,
-		}
-		resp, err := server.GetLoadSegmentInfo(ctx, req)
-		suite.NoError(err)
-		suite.Equal(commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
-		suite.assertSegments(collection, resp.GetInfos())
-	}
-
-	// Test get given segments
-	for _, collection := range suite.collections {
-		req := &querypb.GetSegmentInfoRequest{
-			CollectionID: collection,
-			SegmentIDs:   suite.getAllSegments(collection),
-		}
-		resp, err := server.GetLoadSegmentInfo(ctx, req)
-		suite.NoError(err)
-		suite.Equal(commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
-		suite.assertSegments(collection, resp.GetInfos())
-	}
-
-	// Test when server is not healthy
-	server.UpdateStateCode(commonpb.StateCode_Initializing)
-	req := &querypb.GetSegmentInfoRequest{
-		CollectionID: suite.collections[0],
-	}
-	resp, err := server.GetLoadSegmentInfo(ctx, req)
-	suite.NoError(err)
-	suite.Equal(resp.GetStatus().GetCode(), merr.Code(merr.ErrServiceNotReady))
+func (suite *ServiceSuite) TestGetLoadSegmentInfoUnhealthy() {
+	suite.server.UpdateStateCode(commonpb.StateCode_Initializing)
+	resp, err := suite.server.GetLoadSegmentInfo(suite.T().Context(), &querypb.GetSegmentInfoRequest{})
+	suite.ErrorIs(merr.CheckRPCCall(resp, err), merr.ErrServiceNotReady)
 }
 
 func (suite *ServiceSuite) TestLoadBalance() {
-	suite.loadAll()
-	ctx := context.Background()
-	server := suite.server
-
-	// Test get balance first segment
-	for _, collection := range suite.collections {
-		replicas := suite.meta.GetByCollection(ctx, collection)
-		nodes := replicas[0].GetNodes()
-		srcNode := nodes[0]
-		dstNode := nodes[1]
-		suite.updateCollectionStatus(ctx, collection, querypb.LoadStatus_Loaded)
-		suite.updateSegmentDist(collection, srcNode)
-		segments := suite.getAllSegments(collection)
-		req := &querypb.LoadBalanceRequest{
-			CollectionID:     collection,
-			SourceNodeIDs:    []int64{srcNode},
-			DstNodeIDs:       []int64{dstNode},
-			SealedSegmentIDs: segments,
-		}
-		suite.taskScheduler.ExpectedCalls = nil
-		suite.taskScheduler.EXPECT().GetSegmentTaskDeltaSnapshot(mock.Anything, mock.Anything).Return(task.NewSegmentTaskDeltaSnapshot(nil, nil)).Maybe()
-		suite.taskScheduler.EXPECT().GetChannelTaskDelta(mock.Anything, mock.Anything).Return(0).Maybe()
-		suite.taskScheduler.EXPECT().Add(mock.Anything).Run(func(task task.Task) {
-			actions := task.Actions()
-			suite.Len(actions, 2)
-			growAction, reduceAction := actions[0], actions[1]
-			suite.Equal(dstNode, growAction.Node())
-			suite.Equal(srcNode, reduceAction.Node())
-			task.Cancel(nil)
-		}).Return(nil)
-		resp, err := server.LoadBalance(ctx, req)
-		suite.NoError(err)
-		suite.Equal(commonpb.ErrorCode_Success, resp.ErrorCode)
-		suite.taskScheduler.AssertExpectations(suite.T())
-	}
-
-	// Test when server is not healthy
-	server.UpdateStateCode(commonpb.StateCode_Initializing)
-	req := &querypb.LoadBalanceRequest{
-		CollectionID:  suite.collections[0],
-		SourceNodeIDs: []int64{1},
-		DstNodeIDs:    []int64{100 + 1},
-	}
-	resp, err := server.LoadBalance(ctx, req)
-	suite.NoError(err)
-	suite.Equal(resp.GetCode(), merr.Code(merr.ErrServiceNotReady))
-}
-
-func (suite *ServiceSuite) TestLoadBalanceWithNoDstNode() {
-	suite.loadAll()
-	ctx := context.Background()
-	server := suite.server
-
-	// Test get balance first segment
-	for _, collection := range suite.collections {
-		replicas := suite.meta.GetByCollection(ctx, collection)
-		nodes := replicas[0].GetNodes()
-		srcNode := nodes[0]
-		suite.updateCollectionStatus(ctx, collection, querypb.LoadStatus_Loaded)
-		suite.updateSegmentDist(collection, srcNode)
-		segments := suite.getAllSegments(collection)
-		req := &querypb.LoadBalanceRequest{
-			CollectionID:     collection,
-			SourceNodeIDs:    []int64{srcNode},
-			SealedSegmentIDs: segments,
-		}
-		suite.taskScheduler.ExpectedCalls = nil
-		suite.taskScheduler.EXPECT().GetSegmentTaskDeltaSnapshot(mock.Anything, mock.Anything).Return(task.NewSegmentTaskDeltaSnapshot(nil, nil)).Maybe()
-		suite.taskScheduler.EXPECT().GetChannelTaskDelta(mock.Anything, mock.Anything).Return(0).Maybe()
-		suite.taskScheduler.EXPECT().Add(mock.Anything).Run(func(task task.Task) {
-			actions := task.Actions()
-			suite.Len(actions, 2)
-			growAction, reduceAction := actions[0], actions[1]
-			suite.Contains(nodes, growAction.Node())
-			suite.Equal(srcNode, reduceAction.Node())
-			task.Cancel(nil)
-		}).Return(nil)
-		resp, err := server.LoadBalance(ctx, req)
-		suite.NoError(err)
-		suite.Equal(commonpb.ErrorCode_Success, resp.ErrorCode)
-		suite.taskScheduler.AssertExpectations(suite.T())
-	}
-
-	// Test when server is not healthy
-	server.UpdateStateCode(commonpb.StateCode_Initializing)
-	req := &querypb.LoadBalanceRequest{
-		CollectionID:  suite.collections[0],
-		SourceNodeIDs: []int64{1},
-		DstNodeIDs:    []int64{100 + 1},
-	}
-	resp, err := server.LoadBalance(ctx, req)
-	suite.NoError(err)
-	suite.Equal(resp.GetCode(), merr.Code(merr.ErrServiceNotReady))
-}
-
-func (suite *ServiceSuite) TestLoadBalanceWithEmptySegmentList() {
-	suite.loadAll()
-	ctx := context.Background()
-	server := suite.server
-
-	srcNode := int64(1001)
-	dstNode := int64(1002)
-	metaSegments := make([]*meta.Segment, 0)
-	segmentOnCollection := make(map[int64][]int64)
-
-	// update two collection's dist
-	for _, collection := range suite.collections {
-		replicas := suite.meta.GetByCollection(ctx, collection)
-		replicas[0].AddRWNode(srcNode)
-		replicas[0].AddRWNode(dstNode)
-		suite.updateCollectionStatus(ctx, collection, querypb.LoadStatus_Loaded)
-
-		for partition, segments := range suite.segments[collection] {
-			for _, segment := range segments {
-				metaSegments = append(metaSegments,
-					utils.CreateTestSegment(collection, partition, segment, srcNode, 1, "test-channel"))
-
-				segmentOnCollection[collection] = append(segmentOnCollection[collection], segment)
+	// Exact-version completion and failure handling are covered by the balancer
+	// and ShardViewManager manual placement tests.
+	var result error
+	calls := 0
+	req := &querypb.LoadBalanceRequest{CollectionID: 1000, SourceNodeIDs: []int64{1}}
+	patch := mockey.Mock((*Server).manualMoveSegments).To(func(_ *Server, ctx context.Context, collection, source int64, destinations, segments []int64) error {
+		calls++
+		suite.Equal(req.CollectionID, collection)
+		suite.Equal(req.SourceNodeIDs[0], source)
+		suite.Equal(req.DstNodeIDs, destinations)
+		suite.Equal(req.SealedSegmentIDs, segments)
+		_, bounded := ctx.Deadline()
+		suite.True(bounded)
+		return result
+	}).Build()
+	defer patch.UnPatch()
+	for _, tc := range []struct {
+		name                   string
+		destinations, segments []int64
+		err                    error
+	}{
+		{name: "explicit move", destinations: []int64{2}, segments: []int64{10}},
+		{name: "choose destination", segments: []int64{10}},
+		{name: "all source segments", destinations: []int64{2}},
+		{name: "not ready", err: merr.ErrCollectionNotFullyLoaded},
+		{name: "node missing", err: merr.ErrNodeNotFound},
+		{name: "handoff failed", err: merr.ErrServiceUnavailable},
+	} {
+		suite.Run(tc.name, func() {
+			req.DstNodeIDs, req.SealedSegmentIDs, result = tc.destinations, tc.segments, tc.err
+			status, err := suite.server.LoadBalance(context.Background(), req)
+			if result == nil {
+				suite.NoError(merr.CheckRPCCall(status, err))
+			} else {
+				suite.ErrorIs(merr.CheckRPCCall(status, err), result)
 			}
-		}
+		})
 	}
-	suite.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
-		NodeID:   1001,
-		Address:  "localhost",
-		Hostname: "localhost",
-	}))
-	suite.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
-		NodeID:   1002,
-		Address:  "localhost",
-		Hostname: "localhost",
-	}))
-	defer func() {
-		for _, collection := range suite.collections {
-			replicas := suite.meta.GetByCollection(ctx, collection)
-			suite.meta.RemoveNode(ctx, collection, replicas[0].GetID(), srcNode)
-			suite.meta.RemoveNode(ctx, collection, replicas[0].GetID(), dstNode)
-		}
-		suite.nodeMgr.Remove(1001)
-		suite.nodeMgr.Remove(1002)
-	}()
-	suite.dist.SegmentDistManager.Update(srcNode, metaSegments...)
-
-	// expect each collection can only trigger its own segment's balance
-	for _, collection := range suite.collections {
-		req := &querypb.LoadBalanceRequest{
-			CollectionID:  collection,
-			SourceNodeIDs: []int64{srcNode},
-			DstNodeIDs:    []int64{dstNode},
-		}
-		suite.taskScheduler.ExpectedCalls = nil
-		suite.taskScheduler.EXPECT().GetSegmentTaskDeltaSnapshot(mock.Anything, mock.Anything).Return(task.NewSegmentTaskDeltaSnapshot(nil, nil)).Maybe()
-		suite.taskScheduler.EXPECT().GetChannelTaskDelta(mock.Anything, mock.Anything).Return(0).Maybe()
-		suite.taskScheduler.EXPECT().Add(mock.Anything).Run(func(t task.Task) {
-			actions := t.Actions()
-			suite.Len(actions, 2)
-			growAction := actions[0].(*task.SegmentAction)
-			reduceAction := actions[1].(*task.SegmentAction)
-			suite.True(lo.Contains(segmentOnCollection[collection], growAction.GetSegmentID()))
-			suite.True(lo.Contains(segmentOnCollection[collection], reduceAction.GetSegmentID()))
-			suite.Equal(dstNode, growAction.Node())
-			suite.Equal(srcNode, reduceAction.Node())
-			t.Cancel(nil)
-		}).Return(nil)
-		resp, err := server.LoadBalance(ctx, req)
-		suite.NoError(err)
-		suite.Equal(commonpb.ErrorCode_Success, resp.ErrorCode)
-		suite.taskScheduler.AssertExpectations(suite.T())
-	}
-}
-
-func (suite *ServiceSuite) TestLoadBalanceFailed() {
-	suite.loadAll()
-	ctx := context.Background()
-	server := suite.server
-
-	// Test load balance without source node
-	for _, collection := range suite.collections {
-		replicas := suite.meta.GetByCollection(ctx, collection)
-		dstNode := replicas[0].GetNodes()[1]
-		segments := suite.getAllSegments(collection)
-		req := &querypb.LoadBalanceRequest{
-			CollectionID:     collection,
-			DstNodeIDs:       []int64{dstNode},
-			SealedSegmentIDs: segments,
-		}
-		resp, err := server.LoadBalance(ctx, req)
-		suite.NoError(err)
-		suite.ErrorIs(merr.Error(resp), merr.ErrParameterInvalid)
-	}
-
-	// Test load balance with not fully loaded
-	for _, collection := range suite.collections {
-		replicas := suite.meta.GetByCollection(ctx, collection)
-		nodes := replicas[0].GetNodes()
-		srcNode := nodes[0]
-		dstNode := nodes[1]
-		suite.updateCollectionStatus(ctx, collection, querypb.LoadStatus_Loading)
-		segments := suite.getAllSegments(collection)
-		req := &querypb.LoadBalanceRequest{
-			CollectionID:     collection,
-			SourceNodeIDs:    []int64{srcNode},
-			DstNodeIDs:       []int64{dstNode},
-			SealedSegmentIDs: segments,
-		}
-		resp, err := server.LoadBalance(ctx, req)
-		suite.NoError(err)
-		suite.ErrorIs(merr.Error(resp), merr.ErrCollectionNotFullyLoaded)
-	}
-
-	// Test load balance with source node and dest node not in the same replica
-	for _, collection := range suite.collections {
-		if suite.replicaNumber[collection] <= 1 {
-			continue
-		}
-
-		replicas := suite.meta.GetByCollection(ctx, collection)
-		srcNode := replicas[0].GetNodes()[0]
-		dstNode := replicas[1].GetNodes()[0]
-		suite.updateCollectionStatus(ctx, collection, querypb.LoadStatus_Loaded)
-		suite.updateSegmentDist(collection, srcNode)
-		segments := suite.getAllSegments(collection)
-		req := &querypb.LoadBalanceRequest{
-			CollectionID:     collection,
-			SourceNodeIDs:    []int64{srcNode},
-			DstNodeIDs:       []int64{dstNode},
-			SealedSegmentIDs: segments,
-		}
-		resp, err := server.LoadBalance(ctx, req)
-		suite.NoError(err)
-		suite.ErrorIs(merr.Error(resp), merr.ErrNodeNotFound)
-	}
-
-	// Test balance task failed
-	for _, collection := range suite.collections {
-		replicas := suite.meta.GetByCollection(ctx, collection)
-		nodes := replicas[0].GetNodes()
-		srcNode := nodes[0]
-		dstNode := nodes[1]
-		suite.updateCollectionStatus(ctx, collection, querypb.LoadStatus_Loaded)
-		suite.updateSegmentDist(collection, srcNode)
-		segments := suite.getAllSegments(collection)
-		req := &querypb.LoadBalanceRequest{
-			CollectionID:     collection,
-			SourceNodeIDs:    []int64{srcNode},
-			DstNodeIDs:       []int64{dstNode},
-			SealedSegmentIDs: segments,
-		}
-		suite.taskScheduler.EXPECT().Add(mock.Anything).Run(func(balanceTask task.Task) {
-			balanceTask.Cancel(errors.New("mock error"))
-		}).Return(nil)
-		resp, err := server.LoadBalance(ctx, req)
-		suite.NoError(err)
-		suite.Equal(commonpb.ErrorCode_UnexpectedError, resp.ErrorCode)
-		suite.Contains(resp.Reason, "mock error")
-
-		rgs, _ := suite.meta.GetResourceGroups(ctx, []string{meta.DefaultResourceGroupName})
-		suite.meta.RecoverNodesInCollection(ctx, collection, rgs)
-		req.SourceNodeIDs = []int64{10}
-		resp, err = server.LoadBalance(ctx, req)
-		suite.NoError(err)
-		suite.Equal(commonpb.ErrorCode_UnexpectedError, resp.ErrorCode)
-
-		req.SourceNodeIDs = []int64{srcNode}
-		req.DstNodeIDs = []int64{10}
-		resp, err = server.LoadBalance(ctx, req)
-		suite.NoError(err)
-		suite.Equal(commonpb.ErrorCode_UnexpectedError, resp.ErrorCode)
-
-		suite.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
-			NodeID:   10,
-			Address:  "localhost",
-			Hostname: "localhost",
-		}))
-		suite.nodeMgr.Stopping(10)
-		resp, err = server.LoadBalance(ctx, req)
-		suite.NoError(err)
-		suite.Equal(commonpb.ErrorCode_UnexpectedError, resp.ErrorCode)
-		suite.nodeMgr.Remove(10)
-		suite.meta.RemoveNode(ctx, collection, replicas[0].GetID(), 10)
-	}
+	suite.Equal(6, calls)
+	req.SourceNodeIDs = []int64{1, 2}
+	status, err := suite.server.LoadBalance(context.Background(), req)
+	suite.ErrorIs(merr.CheckRPCCall(status, err), merr.ErrParameterInvalid)
+	suite.server.UpdateStateCode(commonpb.StateCode_Initializing)
+	status, err = suite.server.LoadBalance(context.Background(), req)
+	suite.ErrorIs(merr.CheckRPCCall(status, err), merr.ErrServiceNotReady)
+	suite.Equal(6, calls)
 }
 
 func (suite *ServiceSuite) TestShowConfigurations() {
@@ -1669,6 +1317,16 @@ func (suite *ServiceSuite) TestGetMetrics() {
 	suite.NoError(err)
 	suite.Equal(commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
 
+	// Keep the legacy management endpoint's empty-list response after removing
+	// its unused scheduler.
+	metricReq[metricsinfo.MetricTypeKey] = metricsinfo.AllTaskKey
+	req, err = json.Marshal(metricReq)
+	suite.Require().NoError(err)
+	resp, err = server.GetMetrics(ctx, &milvuspb.GetMetricsRequest{Request: string(req)})
+	suite.NoError(err)
+	suite.NoError(merr.Error(resp.GetStatus()))
+	suite.Equal("[]", resp.GetResponse())
+
 	// Test when server is not healthy
 	server.UpdateStateCode(commonpb.StateCode_Initializing)
 	resp, err = server.GetMetrics(ctx, &milvuspb.GetMetricsRequest{
@@ -1679,83 +1337,80 @@ func (suite *ServiceSuite) TestGetMetrics() {
 	suite.Equal(resp.GetStatus().GetCode(), merr.Code(merr.ErrServiceNotReady))
 }
 
-func (suite *ServiceSuite) TestGetReplicas() {
-	suite.loadAll()
-	ctx := context.Background()
-	server := suite.server
-
-	for _, collection := range suite.collections {
-		suite.updateChannelDist(ctx, collection)
-		req := &milvuspb.GetReplicasRequest{
-			CollectionID: collection,
-		}
-		resp, err := server.GetReplicas(ctx, req)
-		suite.NoError(err)
-		suite.Equal(commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
-		suite.EqualValues(suite.replicaNumber[collection], len(resp.Replicas))
-	}
-
-	// Test get with shard nodes
-	for _, collection := range suite.collections {
-		replicas := suite.meta.GetByCollection(ctx, collection)
-		for _, replica := range replicas {
-			suite.updateSegmentDist(collection, replica.GetNodes()[0])
-		}
-		suite.updateChannelDist(ctx, collection)
-		req := &milvuspb.GetReplicasRequest{
-			CollectionID:   collection,
-			WithShardNodes: true,
-		}
-		resp, err := server.GetReplicas(ctx, req)
-		suite.NoError(err)
-		suite.Equal(commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
-		suite.EqualValues(suite.replicaNumber[collection], len(resp.Replicas))
-
-		// Test no dup nodeIDs in shardReplica
-		for _, replica := range resp.GetReplicas() {
-			suite.Equal(collection, replica.CollectionID)
-			for _, shardReplica := range replica.GetShardReplicas() {
-				gotNodeIDsSet := typeutil.NewUniqueSet(shardReplica.GetNodeIds()...)
-				suite.Equal(len(shardReplica.GetNodeIds()), gotNodeIDsSet.Len())
-				if len(resp.GetReplicas()) > 0 {
-					suite.True(gotNodeIDsSet.Len() < len(replica.GetNodeIds()))
-				}
-			}
-
-			suite.Equal(len(replica.GetNodeIds()), len(suite.meta.ReplicaManager.Get(ctx, replica.ReplicaID).GetNodes()))
+func (suite *ServiceSuite) TestLegacyMetadataMetrics() {
+	for _, request := range []map[string]string{
+		{metricsinfo.MetricTypeKey: metricsinfo.DistKey},
+		{metricsinfo.MetricTypeKey: metricsinfo.SegmentKey, metricsinfo.MetricRequestParamINKey: metricsinfo.MetricsRequestParamsInQC},
+		{metricsinfo.MetricTypeKey: metricsinfo.TargetKey},
+		{metricsinfo.MetricTypeKey: metricsinfo.TargetKey, metricsinfo.MetricRequestParamTargetScopeKey: "2"},
+		{metricsinfo.MetricTypeKey: metricsinfo.ResourceGroupKey},
+	} {
+		payload, err := json.Marshal(request)
+		suite.Require().NoError(err)
+		resp, err := suite.server.GetMetrics(context.Background(), &milvuspb.GetMetricsRequest{Request: string(payload)})
+		suite.Require().NoError(merr.CheckRPCCall(resp, err))
+		switch request[metricsinfo.MetricTypeKey] {
+		case metricsinfo.SegmentKey:
+			suite.Equal("null", resp.GetResponse())
+		case metricsinfo.DistKey:
+			suite.Equal("{}", resp.GetResponse())
+		case metricsinfo.TargetKey:
+			suite.Equal("[]", resp.GetResponse())
+		default:
+			suite.True(json.Valid([]byte(resp.GetResponse())))
 		}
 	}
-
-	// Test when server is not healthy
-	server.UpdateStateCode(commonpb.StateCode_Initializing)
-	req := &milvuspb.GetReplicasRequest{
-		CollectionID: suite.collections[0],
-	}
-	resp, err := server.GetReplicas(ctx, req)
-	suite.NoError(err)
-	suite.Equal(resp.GetStatus().GetCode(), merr.Code(merr.ErrServiceNotReady))
 }
 
-func (suite *ServiceSuite) TestGetReplicasWhenNoAvailableNodes() {
-	suite.loadAll()
+func (suite *ServiceSuite) TestGetReplicas() {
 	ctx := context.Background()
-	server := suite.server
-
-	replicas := suite.meta.GetByCollection(ctx, suite.collections[0])
-	for _, replica := range replicas {
-		suite.updateSegmentDist(suite.collections[0], replica.GetNodes()[0])
+	suite.server.qviewsRuntime.streamingCoordClient = streamingcoordclient.NewClient(suite.server.etcdCli)
+	assignments := &types.VersionedStreamingNodeAssignments{Assignments: map[int64]types.StreamingNodeAssignment{
+		9: {NodeInfo: types.StreamingNodeInfo{ServerID: 9, Address: "sn:9000"}, Channels: map[string]types.PChannelInfo{"p0": {Name: "p0"}}},
+	}}
+	var assignmentErr, placementErr error
+	patch := mockey.Mock((*assignment.AssignmentServiceImpl).GetLatestAssignments).To(func(_ *assignment.AssignmentServiceImpl, _ context.Context) (*types.VersionedStreamingNodeAssignments, error) {
+		return assignments, assignmentErr
+	}).Build()
+	defer patch.UnPatch()
+	withNodes := false
+	placement := mockey.Mock((*qvresource.Resources).Replicas).To(func(_ *qvresource.Resources, _ context.Context, id int64, withShardNodes bool) ([]*milvuspb.ReplicaInfo, error) {
+		suite.Equal(int64(1000), id)
+		suite.Equal(withNodes, withShardNodes)
+		if placementErr != nil {
+			return nil, placementErr
+		}
+		shard := &milvuspb.ShardReplica{DmChannelName: "p0_1000v0"}
+		if withShardNodes {
+			shard.NodeIds = []int64{1}
+		}
+		return []*milvuspb.ReplicaInfo{{ReplicaID: 10, CollectionID: id, NodeIds: []int64{1, 9}, ShardReplicas: []*milvuspb.ShardReplica{shard}}}, nil
+	}).Build()
+	defer placement.UnPatch()
+	for _, withNodes = range []bool{false, true} {
+		resp, err := suite.server.GetReplicas(ctx, &milvuspb.GetReplicasRequest{CollectionID: 1000, WithShardNodes: withNodes})
+		suite.Require().NoError(merr.CheckRPCCall(resp, err))
+		suite.Require().Len(resp.Replicas, 1)
+		replica := resp.Replicas[0]
+		suite.Equal([]int64{1, 9}, replica.NodeIds, "SN owner must not be duplicated")
+		suite.Equal(int64(9), replica.ShardReplicas[0].LeaderID)
+		suite.Equal("sn:9000", replica.ShardReplicas[0].LeaderAddr)
+		if withNodes {
+			suite.Equal([]int64{1, 9}, replica.ShardReplicas[0].NodeIds)
+		} else {
+			suite.Equal([]int64{9}, replica.ShardReplicas[0].NodeIds)
+		}
 	}
-	suite.updateChannelDist(ctx, suite.collections[0])
-
-	suite.meta.Put(ctx, utils.CreateTestReplica(100001, suite.collections[0], []int64{}))
-
-	req := &milvuspb.GetReplicasRequest{
-		CollectionID:   suite.collections[0],
-		WithShardNodes: true,
-	}
-	resp, err := server.GetReplicas(ctx, req)
-	suite.NoError(err)
-	suite.True(merr.Ok(resp.GetStatus()))
+	withNodes = false
+	assignmentErr = merr.ErrServiceUnavailable
+	resp, err := suite.server.GetReplicas(ctx, &milvuspb.GetReplicasRequest{CollectionID: 1000})
+	suite.ErrorIs(merr.CheckRPCCall(resp, err), assignmentErr)
+	assignmentErr, placementErr = nil, merr.ErrCollectionNotLoaded
+	resp, err = suite.server.GetReplicas(ctx, &milvuspb.GetReplicasRequest{CollectionID: 1000})
+	suite.ErrorIs(merr.CheckRPCCall(resp, err), placementErr)
+	suite.server.UpdateStateCode(commonpb.StateCode_Initializing)
+	resp, err = suite.server.GetReplicas(ctx, &milvuspb.GetReplicasRequest{CollectionID: 1000})
+	suite.ErrorIs(merr.CheckRPCCall(resp, err), merr.ErrServiceNotReady)
 }
 
 func (suite *ServiceSuite) TestCheckHealth() {
@@ -1798,22 +1453,6 @@ func (suite *ServiceSuite) TestCheckHealth() {
 	setNodeSate(commonpb.StateCode_Healthy)
 	assertCheckHealthResult(true)
 
-	// Test for check channel ok
-	for _, collection := range suite.collections {
-		suite.updateCollectionStatus(ctx, collection, querypb.LoadStatus_Loaded)
-		suite.updateChannelDist(ctx, collection)
-	}
-	assertCheckHealthResult(true)
-
-	// Test for check channel fail
-	tm := meta.NewMockTargetManager(suite.T())
-	tm.EXPECT().GetDmChannelsByCollection(mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
-	otm := server.targetMgr
-	server.targetMgr = tm
-	assertCheckHealthResult(true)
-
-	// Test for get shard leader fail
-	server.targetMgr = otm
 	for _, node := range suite.nodes {
 		suite.nodeMgr.Stopping(node)
 	}
@@ -1821,172 +1460,31 @@ func (suite *ServiceSuite) TestCheckHealth() {
 }
 
 func (suite *ServiceSuite) TestGetShardLeaders() {
-	suite.loadAll()
-	ctx := context.Background()
-	server := suite.server
-
-	for _, collection := range suite.collections {
-		suite.updateCollectionStatus(ctx, collection, querypb.LoadStatus_Loaded)
-		suite.updateChannelDist(ctx, collection)
-		req := &querypb.GetShardLeadersRequest{
-			CollectionID: collection,
-		}
-
-		suite.fetchHeartbeats(time.Now())
-		resp, err := server.GetShardLeaders(ctx, req)
-		suite.NoError(err)
-		suite.Equal(commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
-		suite.Len(resp.Shards, len(suite.channels[collection]))
-		for _, shard := range resp.Shards {
-			suite.Len(shard.NodeIds, int(suite.replicaNumber[collection]))
-		}
+	ctx := suite.T().Context()
+	for _, withUnserviceable := range []bool{false, true} {
+		resp, err := suite.server.GetShardLeaders(ctx, &querypb.GetShardLeadersRequest{CollectionID: 1, WithUnserviceableShards: withUnserviceable})
+		suite.ErrorIs(merr.CheckRPCCall(resp, err), merr.ErrCollectionNotLoaded)
+		suite.Empty(resp.GetShards())
 	}
-
-	// Test when server is not healthy
-	server.UpdateStateCode(commonpb.StateCode_Initializing)
-	req := &querypb.GetShardLeadersRequest{
-		CollectionID: suite.collections[0],
-	}
-	resp, err := server.GetShardLeaders(ctx, req)
-	suite.NoError(err)
-	suite.Equal(resp.GetStatus().GetCode(), merr.Code(merr.ErrServiceNotReady))
-}
-
-func (suite *ServiceSuite) TestGetShardLeadersFailed() {
-	suite.loadAll()
-	ctx := context.Background()
-	server := suite.server
-
-	for _, collection := range suite.collections {
-		suite.updateCollectionStatus(ctx, collection, querypb.LoadStatus_Loaded)
-		suite.updateChannelDist(ctx, collection)
-		req := &querypb.GetShardLeadersRequest{
-			CollectionID: collection,
-		}
-
-		// Node offline
-		suite.fetchHeartbeats(time.Now())
-		for _, node := range suite.nodes {
-			suite.nodeMgr.Remove(node)
-		}
-		resp, err := server.GetShardLeaders(ctx, req)
-		suite.NoError(err)
-		suite.Equal(commonpb.ErrorCode_NoReplicaAvailable, resp.GetStatus().GetErrorCode())
-		for _, node := range suite.nodes {
-			suite.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
-				NodeID:   node,
-				Address:  "localhost",
-				Hostname: "localhost",
-			}))
-		}
-
-		// Segment not fully loaded
-		for _, node := range suite.nodes {
-			suite.dist.SegmentDistManager.Update(node)
-			suite.dist.ChannelDistManager.Update(node)
-		}
-		suite.updateChannelDistWithoutSegment(ctx, collection)
-		suite.fetchHeartbeats(time.Now())
-		resp, err = server.GetShardLeaders(ctx, req)
-		suite.NoError(err)
-		suite.Equal(commonpb.ErrorCode_NoReplicaAvailable, resp.GetStatus().GetErrorCode())
-	}
-
-	// channel not subscribed
-	for _, node := range suite.nodes {
-		suite.dist.ChannelDistManager.Update(node)
-	}
-	for _, collection := range suite.collections {
-		req := &querypb.GetShardLeadersRequest{
-			CollectionID: collection,
-		}
-		resp, err := server.GetShardLeaders(ctx, req)
-		suite.NoError(err)
-		suite.ErrorIs(merr.Error(resp.GetStatus()), merr.ErrChannelNotAvailable)
-	}
-
-	// collection not loaded
-	req := &querypb.GetShardLeadersRequest{
-		CollectionID: -1,
-	}
-	resp, err := server.GetShardLeaders(ctx, req)
-	suite.NoError(err)
-	suite.Equal(commonpb.ErrorCode_UnexpectedError, resp.GetStatus().GetErrorCode())
-	suite.True(errors.Is(merr.Error(resp.GetStatus()), merr.ErrCollectionNotLoaded))
-}
-
-func (suite *ServiceSuite) TestGetShardLeadersWithUnserviceableShards() {
-	suite.loadAll()
-	ctx := context.Background()
-	server := suite.server
-
-	for _, collection := range suite.collections {
-		// Mirror the state PutCollection writes during a replica-count change:
-		// Status=Loading, LoadPercentage=0, even though existing replicas still hold data.
-		suite.updateCollectionStatus(ctx, collection, querypb.LoadStatus_Loading)
-		suite.updateChannelDist(ctx, collection)
-		suite.fetchHeartbeats(time.Now())
-
-		// Strict path (WithUnserviceableShards=false) still rejects as before.
-		strictReq := &querypb.GetShardLeadersRequest{CollectionID: collection}
-		strictResp, err := server.GetShardLeaders(ctx, strictReq)
-		suite.NoError(err)
-		suite.True(errors.Is(merr.Error(strictResp.GetStatus()), merr.ErrCollectionNotFullyLoaded))
-
-		// Relaxed path (WithUnserviceableShards=true) now skips checkLoadStatus
-		// and returns the current shard leaders so the proxy can route by Serviceable.
-		relaxedReq := &querypb.GetShardLeadersRequest{
-			CollectionID:            collection,
-			WithUnserviceableShards: true,
-		}
-		relaxedResp, err := server.GetShardLeaders(ctx, relaxedReq)
-		suite.NoError(err)
-		suite.Equal(commonpb.ErrorCode_Success, relaxedResp.GetStatus().GetErrorCode())
-		suite.Len(relaxedResp.GetShards(), len(suite.channels[collection]))
-		for _, shard := range relaxedResp.GetShards() {
-			suite.Len(shard.GetServiceable(), len(shard.GetNodeIds()))
-		}
-	}
-
-	// Existence check still fires even when WithUnserviceableShards=true.
-	ghostReq := &querypb.GetShardLeadersRequest{
-		CollectionID:            -1,
-		WithUnserviceableShards: true,
-	}
-	ghostResp, err := server.GetShardLeaders(ctx, ghostReq)
-	suite.NoError(err)
-	suite.True(errors.Is(merr.Error(ghostResp.GetStatus()), merr.ErrCollectionNotLoaded))
+	suite.server.UpdateStateCode(commonpb.StateCode_Initializing)
+	resp, err := suite.server.GetShardLeaders(ctx, &querypb.GetShardLeadersRequest{})
+	suite.ErrorIs(merr.CheckRPCCall(resp, err), merr.ErrServiceNotReady)
 }
 
 func (suite *ServiceSuite) TestHandleNodeUp() {
-	suite.server.replicaObserver = observers.NewReplicaObserver(
-		suite.server.meta,
-		suite.server.dist,
-		suite.server.targetMgr,
-	)
 	suite.server.resourceObserver = observers.NewResourceObserver(
 		suite.server.meta,
 	)
-	suite.server.replicaObserver.Start()
-	defer suite.server.replicaObserver.Stop()
 	suite.server.resourceObserver.Start()
 	defer suite.server.resourceObserver.Stop()
 
 	ctx := context.Background()
 	server := suite.server
-	suite.server.meta.PutCollection(ctx, utils.CreateTestCollection(1, 1))
-	suite.server.meta.Put(ctx, meta.NewReplica(
-		&querypb.Replica{
-			ID:            1,
-			CollectionID:  1,
-			Nodes:         []int64{},
-			ResourceGroup: meta.DefaultResourceGroupName,
-		},
-		typeutil.NewUniqueSet(),
-	))
-
-	suite.taskScheduler.EXPECT().AddExecutor(mock.Anything)
-	suite.distController.EXPECT().StartDistInstance(mock.Anything, mock.Anything)
+	// A node that disappeared before its event is handled must not be registered.
+	server.handleNodeUp(111)
+	nodesBefore, err := server.meta.GetNodes(ctx, meta.DefaultResourceGroupName)
+	suite.Require().NoError(err)
+	suite.NotContains(nodesBefore, int64(111))
 
 	suite.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
 		NodeID:   111,
@@ -1994,21 +1492,14 @@ func (suite *ServiceSuite) TestHandleNodeUp() {
 		Hostname: "localhost",
 	}))
 	server.handleNodeUp(111)
-	// wait for async update by observer
-	suite.Eventually(func() bool {
-		nodes := suite.server.meta.ReplicaManager.Get(ctx, 1).GetNodes()
-		nodesInRG, _ := suite.server.meta.GetNodes(ctx, meta.DefaultResourceGroupName)
-		return len(nodes) == len(nodesInRG)
-	}, 5*time.Second, 100*time.Millisecond)
-	nodes := suite.server.meta.ReplicaManager.Get(ctx, 1).GetNodes()
-	nodesInRG, _ := suite.server.meta.GetNodes(ctx, meta.DefaultResourceGroupName)
-	suite.ElementsMatch(nodes, nodesInRG)
+	nodes, err := server.meta.GetNodes(ctx, meta.DefaultResourceGroupName)
+	suite.Require().NoError(err)
+	suite.ElementsMatch(append(nodesBefore, int64(111)), nodes)
 }
 
 func (suite *ServiceSuite) loadAll() {
 	ctx := context.Background()
 	for _, collection := range suite.collections {
-		suite.expectLoadMetaRPCs()
 		suite.expectGetRecoverInfo(collection)
 		if suite.loadTypes[collection] == querypb.LoadType_LoadCollection {
 			req := &querypb.LoadCollectionRequest{
@@ -2017,10 +1508,9 @@ func (suite *ServiceSuite) loadAll() {
 			}
 			resp, err := suite.server.LoadCollection(ctx, req)
 			suite.Require().NoError(merr.CheckRPCCall(resp, err))
-			suite.EqualValues(suite.replicaNumber[collection], suite.meta.GetReplicaNumber(ctx, collection))
-			suite.True(suite.meta.Exist(ctx, collection))
-			suite.NotNil(suite.meta.GetCollection(ctx, collection))
-			suite.targetMgr.UpdateCollectionCurrentTarget(ctx, collection)
+			// The load RPC commits desired state. Shards are created later by the
+			// balancer, which is not running in this service fixture.
+			suite.assertQViewsLoadConfigured(collection, suite.replicaNumber[collection], suite.partitions[collection])
 		} else {
 			req := &querypb.LoadPartitionsRequest{
 				CollectionID:  collection,
@@ -2029,68 +1519,32 @@ func (suite *ServiceSuite) loadAll() {
 			}
 			resp, err := suite.server.LoadPartitions(ctx, req)
 			suite.Require().NoError(merr.CheckRPCCall(resp, err))
-			suite.EqualValues(suite.replicaNumber[collection], suite.meta.GetReplicaNumber(ctx, collection))
-			suite.True(suite.meta.Exist(ctx, collection))
-			suite.NotNil(suite.meta.GetPartitionsByCollection(ctx, collection))
-			suite.targetMgr.UpdateCollectionCurrentTarget(ctx, collection)
+			suite.assertQViewsLoadConfigured(collection, suite.replicaNumber[collection], suite.partitions[collection])
 		}
 	}
 }
 
 func (suite *ServiceSuite) assertLoaded(ctx context.Context, collection int64) {
-	suite.True(suite.meta.Exist(ctx, collection))
-	for _, channel := range suite.channels[collection] {
-		suite.NotNil(suite.targetMgr.GetDmChannel(ctx, collection, channel, meta.NextTarget))
-	}
-	for _, partitions := range suite.segments[collection] {
-		for _, segment := range partitions {
-			suite.NotNil(suite.targetMgr.GetSealedSegment(ctx, collection, segment, meta.NextTarget))
-		}
+	suite.assertQViewsLoadConfigured(collection, 0, suite.partitions[collection])
+}
+
+func (suite *ServiceSuite) assertQViewsLoadConfigured(collection int64, replicaNumber int32, partitions []int64) {
+	cfg := suite.server.qviewsRuntime.loadConfigStore.Snapshot().ConfigsMap()[collection]
+	suite.Require().NotNil(cfg)
+	suite.ElementsMatch(partitions, cfg.PartitionIDs)
+	if replicaNumber > 0 {
+		suite.Len(cfg.Replicas, int(replicaNumber))
 	}
 }
 
 func (suite *ServiceSuite) assertPartitionLoaded(ctx context.Context, collection int64, partitions ...int64) {
-	suite.True(suite.meta.Exist(ctx, collection))
-	for _, channel := range suite.channels[collection] {
-		suite.NotNil(suite.targetMgr.GetDmChannel(ctx, collection, channel, meta.CurrentTarget))
-	}
-	partitionSet := typeutil.NewUniqueSet(partitions...)
-	for partition, segments := range suite.segments[collection] {
-		if !partitionSet.Contain(partition) {
-			continue
-		}
-		for _, segment := range segments {
-			suite.NotNil(suite.targetMgr.GetSealedSegment(ctx, collection, segment, meta.CurrentTarget))
-		}
-	}
+	cfg := suite.server.qviewsRuntime.loadConfigStore.Snapshot().ConfigsMap()[collection]
+	suite.Require().NotNil(cfg)
+	suite.ElementsMatch(partitions, cfg.PartitionIDs)
 }
 
 func (suite *ServiceSuite) assertReleased(ctx context.Context, collection int64) {
-	suite.False(suite.meta.Exist(ctx, collection))
-	for _, channel := range suite.channels[collection] {
-		suite.Nil(suite.targetMgr.GetDmChannel(ctx, collection, channel, meta.CurrentTarget))
-	}
-	for _, partitions := range suite.segments[collection] {
-		for _, segment := range partitions {
-			suite.Nil(suite.targetMgr.GetSealedSegment(ctx, collection, segment, meta.CurrentTarget))
-			suite.Nil(suite.targetMgr.GetSealedSegment(ctx, collection, segment, meta.NextTarget))
-		}
-	}
-}
-
-func (suite *ServiceSuite) assertSegments(collection int64, segments []*querypb.SegmentInfo) bool {
-	segmentSet := typeutil.NewUniqueSet(
-		suite.getAllSegments(collection)...)
-	if !suite.Len(segments, segmentSet.Len()) {
-		return false
-	}
-	for _, segment := range segments {
-		if !suite.Contains(segmentSet, segment.GetSegmentID()) {
-			return false
-		}
-	}
-
-	return true
+	suite.assertCollectionReleased(collection)
 }
 
 func (suite *ServiceSuite) expectGetRecoverInfoForAllCollections() {
@@ -2100,7 +1554,6 @@ func (suite *ServiceSuite) expectGetRecoverInfoForAllCollections() {
 }
 
 func (suite *ServiceSuite) expectGetRecoverInfo(collection int64) {
-	suite.broker.EXPECT().GetPartitions(mock.Anything, collection).Return(suite.partitions[collection], nil).Maybe()
 	vChannels := []*datapb.VchannelInfo{}
 	for _, channel := range suite.channels[collection] {
 		vChannels = append(vChannels, &datapb.VchannelInfo{
@@ -2120,6 +1573,10 @@ func (suite *ServiceSuite) expectGetRecoverInfo(collection int64) {
 			})
 		}
 	}
+	for _, segment := range segmentBinlogs {
+		suite.metaStore.PutSegment(segment)
+	}
+
 	getRecoveryInfo := func(_ context.Context, _ int64, partitionIDs ...int64) ([]*datapb.VchannelInfo, []*datapb.SegmentInfo, error) {
 		if len(partitionIDs) == 0 {
 			return vChannels, segmentBinlogs, nil
@@ -2153,192 +1610,8 @@ func (suite *ServiceSuite) expectGetRecoverInfo(collection int64) {
 	}
 }
 
-func (suite *ServiceSuite) expectLoadMetaRPCs() {
-	suite.broker.EXPECT().ListIndexes(mock.Anything, mock.Anything).
-		Return(nil, nil).Maybe()
-}
-
-func (suite *ServiceSuite) getAllSegments(collection int64) []int64 {
-	allSegments := make([]int64, 0)
-	for _, segments := range suite.segments[collection] {
-		allSegments = append(allSegments, segments...)
-	}
-	return allSegments
-}
-
-func (suite *ServiceSuite) updateSegmentDist(collection, node int64, partitions ...int64) {
-	partitionSet := typeutil.NewSet(partitions...)
-	metaSegments := make([]*meta.Segment, 0)
-	for partition, segments := range suite.segments[collection] {
-		if partitionSet.Len() > 0 && !partitionSet.Contain(partition) {
-			continue
-		}
-		for _, segment := range segments {
-			metaSegments = append(metaSegments,
-				utils.CreateTestSegment(collection, partition, segment, node, 1, "test-channel"))
-		}
-	}
-	suite.dist.SegmentDistManager.Update(node, metaSegments...)
-}
-
-func (suite *ServiceSuite) updateChannelDist(ctx context.Context, collection int64) {
-	channels := suite.channels[collection]
-	segments := lo.Flatten(lo.Values(suite.segments[collection]))
-
-	replicas := suite.meta.GetByCollection(ctx, collection)
-	targetVersion := suite.targetMgr.GetCollectionTargetVersion(ctx, collection, meta.CurrentTargetFirst)
-	for _, replica := range replicas {
-		i := 0
-		for _, node := range suite.sortInt64(replica.GetNodes()) {
-			suite.dist.ChannelDistManager.Update(node, &meta.DmChannel{
-				VchannelInfo: &datapb.VchannelInfo{
-					CollectionID: collection,
-					ChannelName:  channels[i],
-				},
-				Node: node,
-				View: &meta.LeaderView{
-					ID:           node,
-					CollectionID: collection,
-					Channel:      channels[i],
-					Segments: lo.SliceToMap(segments, func(segment int64) (int64, *querypb.SegmentDist) {
-						return segment, &querypb.SegmentDist{
-							NodeID:  node,
-							Version: time.Now().Unix(),
-						}
-					}),
-					TargetVersion: targetVersion,
-					Status: &querypb.LeaderViewStatus{
-						Serviceable: true,
-					},
-				},
-			})
-			i++
-			if i >= len(channels) {
-				break
-			}
-		}
-	}
-}
-
-func (suite *ServiceSuite) releaseSegmentDist(nodeID int64) {
-	suite.dist.SegmentDistManager.Update(nodeID)
-}
-
-func (suite *ServiceSuite) releaseAllChannelDist() {
-	for _, node := range suite.nodes {
-		suite.dist.ChannelDistManager.Update(node)
-	}
-}
-
-func (suite *ServiceSuite) sortInt64(ints []int64) []int64 {
-	sort.Slice(ints, func(i int, j int) bool {
-		return ints[i] < ints[j]
-	})
-	return ints
-}
-
-func (suite *ServiceSuite) updateChannelDistWithoutSegment(ctx context.Context, collection int64) {
-	channels := suite.channels[collection]
-
-	replicas := suite.meta.GetByCollection(ctx, collection)
-	for _, replica := range replicas {
-		i := 0
-		for _, node := range suite.sortInt64(replica.GetNodes()) {
-			suite.dist.ChannelDistManager.Update(node, &meta.DmChannel{
-				VchannelInfo: &datapb.VchannelInfo{
-					CollectionID: collection,
-					ChannelName:  channels[i],
-				},
-				Node: node,
-				View: &meta.LeaderView{
-					ID:           node,
-					CollectionID: collection,
-					Channel:      channels[i],
-				},
-			})
-			i++
-			if i >= len(channels) {
-				break
-			}
-		}
-	}
-}
-
-func (suite *ServiceSuite) updateCollectionStatus(ctx context.Context, collectionID int64, status querypb.LoadStatus) {
-	collection := suite.meta.GetCollection(ctx, collectionID)
-	if collection != nil {
-		collection := collection.Clone()
-		collection.LoadPercentage = 0
-		if status == querypb.LoadStatus_Loaded {
-			collection.LoadPercentage = 100
-		}
-		collection.Status = status
-		suite.meta.PutCollection(ctx, collection)
-
-		partitions := suite.meta.GetPartitionsByCollection(ctx, collectionID)
-		for _, partition := range partitions {
-			partition := partition.Clone()
-			partition.LoadPercentage = 0
-			if status == querypb.LoadStatus_Loaded {
-				partition.LoadPercentage = 100
-			}
-			partition.Status = status
-			suite.meta.PutPartition(ctx, partition)
-		}
-	}
-}
-
-func (suite *ServiceSuite) fetchHeartbeats(time time.Time) {
-	for _, node := range suite.nodes {
-		node := suite.nodeMgr.Get(node)
-		node.SetLastHeartbeat(time)
-	}
-}
-
-func (suite *ServiceSuite) TestManualUpdateCurrentTarget() {
-	ctx := context.Background()
-	server := suite.server
-	collectionID := suite.collections[0]
-
-	// Test when server is not healthy
-	server.UpdateStateCode(commonpb.StateCode_Initializing)
-	err := server.ManualUpdateCurrentTarget(ctx, collectionID)
-	suite.ErrorIs(err, merr.ErrServiceNotReady)
-
-	// Restore healthy state
-	server.UpdateStateCode(commonpb.StateCode_Healthy)
-
-	// Test collection not loaded case
-	err = server.ManualUpdateCurrentTarget(ctx, collectionID)
-	suite.NoError(err)
-
-	// Load collection for success test cases
-	suite.loadAll()
-
-	// Test success case
-	mockey.PatchConvey("TestManualUpdateCurrentTarget success", suite.T(), func() {
-		m := mockey.Mock(job.WaitCurrentTargetUpdated).Return(nil).Build()
-		defer m.UnPatch()
-
-		err := server.ManualUpdateCurrentTarget(ctx, collectionID)
-		suite.NoError(err)
-	})
-
-	// Test WaitCurrentTargetUpdated error case
-	mockey.PatchConvey("TestManualUpdateCurrentTarget error", suite.T(), func() {
-		m := mockey.Mock(job.WaitCurrentTargetUpdated).Return(errors.New("mock error")).Build()
-		defer m.UnPatch()
-
-		err := server.ManualUpdateCurrentTarget(ctx, collectionID)
-		suite.Error(err)
-	})
-}
-
 func (suite *ServiceSuite) TearDownTest() {
-	suite.targetObserver.Stop()
-	suite.collectionObserver.Stop()
-	suite.jobScheduler.Stop()
-	assign.ResetGlobalAssignPolicyFactoryForTest()
+	suite.server.qviewsRuntime.stop()
 }
 
 func TestService(t *testing.T) {

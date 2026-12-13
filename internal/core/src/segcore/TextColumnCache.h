@@ -51,7 +51,7 @@ using TextLobReaderFactory = std::function<
         std::shared_ptr<arrow::fs::FileSystem>,
         const milvus_storage::lob_column::LobColumnConfig&)>;
 
-// LobColumnReader is not thread-safe; serialize calls per cached instance.
+// Native LobColumnReader supports concurrent reads and retains in-flight resources.
 struct CachedTextLobReader {
     explicit CachedTextLobReader(
         std::shared_ptr<milvus_storage::lob_column::LobColumnReader> reader)
@@ -59,7 +59,12 @@ struct CachedTextLobReader {
     }
 
     std::shared_ptr<milvus_storage::lob_column::LobColumnReader> reader;
-    std::mutex mutex;
+};
+
+// Owns all payload buffers; validity is separate from empty TEXT values.
+struct TextReadBatch {
+    milvus_storage::lob_column::LobBatchViews payload;
+    std::vector<uint8_t> validity;
 };
 
 // TextColumnCache provides caching for TEXT column reading
@@ -95,14 +100,31 @@ class TextColumnCache {
     //
     // Returns: Shared pointer to the cached reader holder.
     std::shared_ptr<CachedTextLobReader>
-    GetOrCreateReader(const std::string& lob_base_path,
-                      std::shared_ptr<arrow::fs::FileSystem> fs,
-                      const milvus_storage::api::Properties& properties);
+    GetOrCreateReader(
+        const std::string& lob_base_path,
+        std::shared_ptr<arrow::fs::FileSystem> fs,
+        const std::shared_ptr<const milvus_storage::api::Properties>&
+            properties);
+
+    // Consumes/copies encoded references before returning. The future retains
+    // its reader and output, not this cache or caller buffers; returned LOB
+    // views retain their immutable Arrow buffers until the consumer releases
+    // them. Deferred work must be driven by the caller (via an executor or
+    // SemiInlineGet).
+    folly::SemiFuture<milvus_storage::lob_column::LobBatchViews>
+    ReadBatchViewsAsync(
+        const std::string& lob_base_path,
+        std::shared_ptr<arrow::fs::FileSystem> fs,
+        const std::shared_ptr<const milvus_storage::api::Properties>&
+            properties,
+        const std::vector<milvus_storage::lob_column::EncodedRef>&
+            encoded_refs);
 
     std::vector<std::string>
     ReadBatch(const std::string& lob_base_path,
               std::shared_ptr<arrow::fs::FileSystem> fs,
-              const milvus_storage::api::Properties& properties,
+              const std::shared_ptr<const milvus_storage::api::Properties>&
+                  properties,
               const std::vector<milvus_storage::lob_column::EncodedRef>&
                   encoded_refs);
 
@@ -117,7 +139,8 @@ class TextColumnCache {
     ReadBatchInto(
         const std::string& lob_base_path,
         std::shared_ptr<arrow::fs::FileSystem> fs,
-        const milvus_storage::api::Properties& properties,
+        const std::shared_ptr<const milvus_storage::api::Properties>&
+            properties,
         const std::vector<milvus_storage::lob_column::EncodedRef>& encoded_refs,
         google::protobuf::RepeatedPtrField<std::string>* dst);
 
@@ -129,7 +152,7 @@ class TextColumnCache {
     TextLobReaderFactory reader_factory_;
 
     // Key: lob_base_path
-    // Value: LobColumnReader and its per-reader lock.
+    // Value: shared LobColumnReader; no cache lock is held across I/O.
     mutable std::mutex reader_cache_mutex_;
     milvus_storage::LRUCache<std::string, std::shared_ptr<CachedTextLobReader>>
         reader_cache_;

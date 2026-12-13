@@ -9,11 +9,15 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
+#include "index/test_utils/IndexCacheTestUtils.h"
+
 #include <fmt/core.h>
 #include "test_utils/skip_metrics_test_utils.h"
 #include <folly/CancellationToken.h>
 #include <folly/FBVector.h>
 #include <folly/ScopeGuard.h>
+#include <folly/coro/BlockingWait.h>
+#include <folly/futures/Future.h>
 #include <folly/system/ThreadName.h>
 #include <nlohmann/json.hpp>
 #include <stdlib.h>
@@ -22,6 +26,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -30,6 +35,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -42,6 +48,7 @@
 
 #include "NamedType/named_type_impl.hpp"
 #include "cachinglayer/CacheSlot.h"
+#include "cachinglayer/Metrics.h"
 #include "common/Common.h"
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
@@ -67,14 +74,19 @@
 #include "index/LoadResource.h"
 #include "index/contracts/Registry.h"
 #include "index/contracts/query/INullReader.h"
+#include "index/contracts/query/IScalarPredicateReader.h"
+#include "index/contracts/query/IScalarValueReader.h"
 #include "index/contracts/query/ITextMatchReader.h"
 #include "index/contracts/query/IVectorReader.h"
 #include "indexbuilder/BuildSession.h"
+#include "indexbuilder/test_utils/SourceBuildTestUtils.h"
 #include "index/Meta.h"
 #include "index/SkipIndex.h"
 #include "knowhere/comp/index_param.h"
 #include "knowhere/config.h"
 #include "knowhere/dataset.h"
+#include "knowhere/index/index_factory.h"
+#include "knowhere/sparse_utils.h"
 #include "knowhere/version.h"
 #include "milvus-storage/common/extend_status.h"
 #include "mmap/ChunkedColumnGroup.h"
@@ -90,10 +102,12 @@
 #include "segcore/SegmentLoadInfo.h"
 #include "segcore/SegmentSealed.h"
 #include "segcore/Types.h"
+#include "segcore/Utils.h"
+#include "segcore/default_fs.h"
 #include "segcore/storagev1translator/ChunkTranslator.h"
 #include "segcore/storagev1translator/DefaultValueChunkTranslator.h"
 #include "segcore/storagev2translator/GroupChunkTranslator.h"
-#include "segcore/storagev2translator/StorageV2Config.h"
+#include "storage/LoadConfig.h"
 #include "segcore/storagev2translator/SystemIndexTranslator.h"
 #include "storage/FileManager.h"
 #include "storage/InsertData.h"
@@ -102,6 +116,8 @@
 #include "storage/RemoteChunkManagerSingleton.h"
 #include "storage/Types.h"
 #include "storage/Util.h"
+#include "storage/test_utils/TextPublicationTestUtils.h"
+#include "segcore/load_index_c.h"
 #include "test_utils/Constants.h"
 #include "test_utils/DataGen.h"
 #include "test_utils/cachinglayer_test_utils.h"
@@ -117,9 +133,136 @@ using milvus::segcore::LoadIndexInfo;
 
 namespace {
 
+class LazyIndexSourceFixture final
+    : public indexbuilder::test::SourceBuildTest {
+ public:
+    using indexbuilder::test::SourceBuildTest::Publish;
+    using indexbuilder::test::SourceBuildTest::WriteInsert;
+
+    void
+    Initialize() {
+        SetUp();
+    }
+
+    indexbuilder::PreparedBuild
+    Prepare(int64_t build_id,
+            DataType field_type,
+            DataType element_type,
+            bool nullable,
+            const std::string& index_type,
+            int64_t row_count,
+            int64_t dim,
+            const Config& params = Config::object()) const {
+        auto prepared =
+            indexbuilder::test::SourceBuildTest::Prepare(field_type,
+                                                         element_type,
+                                                         nullable,
+                                                         index_type,
+                                                         row_count,
+                                                         dim,
+                                                         params);
+        // Publish into the same namespace that sealed loading resolves from
+        // LoadIndexInfo, while retaining private source and staging files.
+        auto& context = prepared.file_manager_context;
+        context.indexMeta.build_id = build_id;
+        context.chunkManagerPtr =
+            storage::RemoteChunkManagerSingleton::GetInstance()
+                .GetRemoteChunkManager();
+        context.fs = GetDefaultArrowFileSystem();
+        return prepared;
+    }
+
+ private:
+    void
+    TestBody() override {
+    }
+};
+
+class LazyIndexSlotConfigGuard {
+ public:
+    explicit LazyIndexSlotConfigGuard(bool enabled)
+        : previous_(
+              SegcoreConfig::default_config().get_lazy_index_slot_enabled()) {
+        SegcoreConfig::default_config().set_lazy_index_slot_enabled(enabled);
+    }
+
+    ~LazyIndexSlotConfigGuard() {
+        SegcoreConfig::default_config().set_lazy_index_slot_enabled(previous_);
+    }
+
+ private:
+    bool previous_;
+};
+
+std::pair<SchemaPtr, FieldId>
+MakeLazyScalarSchema() {
+    auto schema = std::make_shared<Schema>();
+    auto scalar = schema->AddDebugField("value", DataType::INT64);
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    return {schema, scalar};
+}
+
+std::pair<SchemaPtr, FieldId>
+MakeLazyVectorSchema(int64_t dim) {
+    auto schema = std::make_shared<Schema>();
+    auto vector = schema->AddDebugField(
+        "vector", DataType::VECTOR_FLOAT, dim, knowhere::metric::L2);
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    return {schema, vector};
+}
+
+LoadIndexInfo
+MakeLazyLoadInfo(const SchemaPtr& schema,
+                 FieldId field_id,
+                 int64_t build_id,
+                 const std::string& index_type,
+                 const storage::ArtifactStats& stats,
+                 int64_t row_count,
+                 int64_t dim = 1,
+                 MetricType metric_type = knowhere::metric::L2) {
+    LoadIndexInfo info{};
+    info.collection_id = 1;
+    info.partition_id = 2;
+    info.segment_id = 3;
+    info.field_id = field_id.get();
+    info.field_type = schema->operator[](field_id).get_data_type();
+    info.element_type = schema->operator[](field_id).get_element_type();
+    info.enable_mmap = false;
+    info.index_id = build_id;
+    info.index_build_id = build_id;
+    info.index_version = 1;
+    info.index_params[index::INDEX_TYPE] = index_type;
+    info.index_params[milvus::LOAD_PRIORITY] = "HIGH";
+    if (IsVectorDataType(info.field_type)) {
+        info.index_params[knowhere::meta::METRIC_TYPE] = metric_type;
+    } else {
+        info.index_params[index::SCALAR_INDEX_ENGINE_VERSION] = "3";
+    }
+    for (const auto& file : stats.Files()) {
+        info.index_files.push_back(file.file_name);
+    }
+    info.index_engine_version = static_cast<IndexVersion>(
+        knowhere::Version::GetCurrentVersion().VersionNumber());
+    info.schema = schema->operator[](field_id).ToProto();
+    info.index_size = stats.MemSize();
+    info.num_rows = row_count;
+    info.dim = dim;
+    info.warmup_policy = "disable";
+    return info;
+}
+
+IndexKey
+OnlyIndexKey(const SegmentInterface& segment, FieldId field_id) {
+    const auto registrations = segment.IndexRegistrations(field_id);
+    EXPECT_EQ(registrations.size(), 1);
+    return registrations.at(0).key;
+}
+
 // Source-backed consumer fixtures publish a finished artifact before opening a
 // reader. The loader never borrows the BuildSession or its materialized input.
-index::IIndexReaderBasePtr
+BuiltTestIndex
 BuildSourceBackedVectorIndex(Config params,
                              storage::FileManagerContext context,
                              int64_t row_count,
@@ -174,7 +317,8 @@ BuildSourceBackedVectorIndex(Config params,
                        adapted.family == index::families::kVectorDisk
                            ? storage::V1SourceLayout::DiskFiles
                            : storage::V1SourceLayout::MemoryEntries}},
-               std::move(options)});
+               std::move(options),
+               milvus::index::test::TestIndexCacheConfig()});
 }
 
 std::vector<IndexCapabilityEntry>
@@ -182,7 +326,7 @@ TestIndexEntries(const IndexInventory& inventory,
                  FieldId field,
                  std::string_view family = {}) {
     std::vector<IndexCapabilityEntry> entries;
-    const auto capability = inventory.Capability(field);
+    const auto capability = inventory.ResolveCapability(nullptr, field);
     for (const auto& entry : capability.entries()) {
         if (family.empty() || entry.family == family) {
             entries.push_back(entry);
@@ -191,30 +335,30 @@ TestIndexEntries(const IndexInventory& inventory,
     return entries;
 }
 
-IndexInventory::RootSlot
-TestIndexSlot(const IndexInventory& inventory,
-              FieldId field,
-              std::string_view family = {},
-              std::string_view path = {}) {
-    const auto capability = inventory.Capability(field);
+index::IndexPtr
+TestIndexOwner(const IndexInventory& inventory,
+               FieldId field,
+               std::string_view family = {},
+               std::string_view path = {}) {
+    const auto capability = inventory.ResolveCapability(nullptr, field);
     for (const auto& entry : capability.entries()) {
         if ((family.empty() || entry.family == family) &&
             (path.empty() || entry.json_path == path)) {
-            // Drop from a copied inventory exposes the exact retained slot
-            // without pinning a cold reader or changing the tested snapshot.
+            // Drop from a copied inventory exposes the retained Index
+            // without creating a reader or changing the tested snapshot.
             auto copy = inventory;
-            return copy.Drop(entry.key);
+            return copy.Drop(entry.key)->Peek();
         }
     }
     return nullptr;
 }
 
-IndexPin
-PinTestTextIndex(const SegmentInterface& segment, FieldId field) {
-    const auto capability = segment.IndexCapability(field);
+index::IIndexReaderBasePtr
+CreateTestTextReader(const SegmentInterface& segment, FieldId field) {
+    const auto capability = segment.ResolveIndexCapability(nullptr, field);
     for (const auto& entry : capability.entries()) {
         if (entry.family == index::families::kText) {
-            return segment.PinIndex(nullptr, entry.key);
+            return segment.CreateIndexReader(nullptr, entry.key);
         }
     }
     return {};
@@ -231,12 +375,11 @@ constexpr int64_t kWarmupPkFieldId = START_USER_FIELDID;
 constexpr int64_t kWarmupVectorFieldId = START_USER_FIELDID + 1;
 
 auto
-SetStorageV2AsyncLoadForTest(bool enabled) {
-    auto previous = storagev2translator::StorageV2AsyncLoadEnabled();
-    storagev2translator::SetStorageV2AsyncLoadEnabled(enabled);
-    return folly::makeGuard([previous] {
-        storagev2translator::SetStorageV2AsyncLoadEnabled(previous);
-    });
+SetLoadAsyncReadForTest(bool enabled) {
+    auto previous = milvus::storage::LoadAsyncReadEnabled();
+    milvus::storage::SetLoadAsyncReadEnabled(enabled);
+    return folly::makeGuard(
+        [previous] { milvus::storage::SetLoadAsyncReadEnabled(previous); });
 }
 
 class LazyColumnGroupConfigGuard {
@@ -266,7 +409,7 @@ AddWarmupProperty(milvus::proto::schema::CollectionSchema& schema_proto,
 }
 
 SchemaPtr
-CreateWarmupPolicySchema(bool include_vector) {
+CreateWarmupPolicySchema(bool include_vector, bool nullable_vector = false) {
     milvus::proto::schema::CollectionSchema schema_proto;
     auto* pk_field = schema_proto.add_fields();
     pk_field->set_fieldid(kWarmupPkFieldId);
@@ -278,6 +421,7 @@ CreateWarmupPolicySchema(bool include_vector) {
         auto* vector_field = schema_proto.add_fields();
         vector_field->set_fieldid(kWarmupVectorFieldId);
         vector_field->set_name("vec");
+        vector_field->set_nullable(nullable_vector);
         vector_field->set_data_type(
             milvus::proto::schema::DataType::FloatVector);
         auto* dim = vector_field->add_type_params();
@@ -414,7 +558,8 @@ class WarmupTestReader : public milvus_storage::api::Reader {
         arrow::Result<std::unique_ptr<milvus_storage::api::ChunkReader>>>
     get_chunk_reader_async(
         int64_t index,
-        const std::shared_ptr<std::vector<std::string>>&) const override {
+        const std::shared_ptr<std::vector<std::string>>&,
+        folly::CancellationToken /*cancellation*/) const override {
         chunk_reader_calls_->fetch_add(1, std::memory_order_relaxed);
         if (!async_open_status_.ok()) {
             return folly::makeSemiFuture(
@@ -458,102 +603,1153 @@ class WarmupTestReader : public milvus_storage::api::Reader {
     std::shared_ptr<std::atomic<int>> estimate_calls_;
 };
 
-class CancellationObservingIndexTranslator
-    : public cachinglayer::Translator<index::IIndexReaderBase> {
+// Holds every synchronous chunk reader open until `parties` opens are in
+// flight, so it only succeeds when those opens run concurrently.
+class RendezvousTestReader : public WarmupTestReader {
  public:
-    CancellationObservingIndexTranslator(
-        std::string key,
-        std::unique_ptr<index::IIndexReaderBase> index,
-        folly::CancellationToken* observed_token,
-        std::promise<void>* warmup_started)
-        : key_(std::move(key)),
-          index_(std::move(index)),
-          observed_token_(observed_token),
-          warmup_started_(warmup_started),
-          meta_(cachinglayer::StorageType::MEMORY,
-                cachinglayer::CellIdMappingMode::IDENTICAL,
-                cachinglayer::CellDataType::OTHER,
-                CacheWarmupPolicy::CacheWarmupPolicy_Async,
-                false) {
+    RendezvousTestReader(
+        std::shared_ptr<milvus_storage::api::ColumnGroups> column_groups,
+        int parties)
+        : WarmupTestReader(std::move(column_groups)), parties_(parties) {
     }
 
-    size_t
-    num_cells() const override {
-        return 1;
-    }
-
-    cachinglayer::cid_t
-    cell_id_of(cachinglayer::uid_t uid) const override {
-        return uid;
-    }
-
-    std::pair<cachinglayer::ResourceUsage, cachinglayer::ResourceUsage>
-    estimated_byte_size_of_cell(cachinglayer::cid_t) const override {
-        return {{0, 0}, {0, 0}};
-    }
-
-    int64_t
-    cells_storage_bytes(
-        const std::vector<cachinglayer::cid_t>&) const override {
-        return 0;
-    }
-
-    const std::string&
-    key() const override {
-        return key_;
-    }
-
-    cachinglayer::Meta*
-    meta() override {
-        return &meta_;
-    }
-
-    std::vector<std::pair<cachinglayer::cid_t,
-                          std::unique_ptr<index::IIndexReaderBase>>>
-    get_cells(milvus::OpContext* ctx,
-              const std::vector<cachinglayer::cid_t>& cids) override {
-        AssertInfo(ctx != nullptr, "warmup context must not be null");
-        *observed_token_ = ctx->cancellation_token;
-        warmup_started_->set_value();
-        std::vector<std::pair<cachinglayer::cid_t,
-                              std::unique_ptr<index::IIndexReaderBase>>>
-            result;
-        result.reserve(cids.size());
-        for (auto cid : cids) {
-            AssertInfo(cid == 0, "test index translator has one cell");
-            result.emplace_back(cid, std::move(index_));
+    arrow::Result<std::unique_ptr<milvus_storage::api::ChunkReader>>
+    get_chunk_reader(int64_t index,
+                     const std::shared_ptr<std::vector<std::string>>& columns)
+        const override {
+        {
+            std::unique_lock lock(mutex_);
+            ++arrived_;
+            cv_.notify_all();
+            if (!cv_.wait_for(lock, std::chrono::seconds(10), [&] {
+                    return arrived_ >= parties_;
+                })) {
+                return arrow::Status::Invalid(
+                    "chunk reader opens did not run concurrently");
+            }
         }
-        return result;
+        return WarmupTestReader::get_chunk_reader(index, columns);
     }
 
  private:
-    std::string key_;
-    std::unique_ptr<index::IIndexReaderBase> index_;
-    folly::CancellationToken* observed_token_;
-    std::promise<void>* warmup_started_;
-    cachinglayer::Meta meta_;
+    const int parties_;
+    mutable std::mutex mutex_;
+    mutable std::condition_variable cv_;
+    mutable int arrived_{0};
 };
 
-IndexInventory::RootSlot
-CreateCancellationObservingCacheIndex(
-    std::string key,
-    std::unique_ptr<index::IIndexReaderBase> index,
-    folly::CancellationToken* observed_token,
-    std::promise<void>* warmup_started,
-    cachinglayer::internal::DList* dlist) {
-    auto translator = std::make_unique<CancellationObservingIndexTranslator>(
-        std::move(key), std::move(index), observed_token, warmup_started);
-    return std::make_shared<cachinglayer::CacheSlot<index::IIndexReaderBase>>(
-        std::move(translator),
-        dlist,
-        false,
-        false,
-        true,
-        std::chrono::seconds(5),
-        std::chrono::seconds(5));
+// Each async open stays pending until the test completes it. Completion ignores
+// cancellation, like an already issued blocking read that must be drained.
+class ControlledAsyncTestReader : public WarmupTestReader {
+ public:
+    using OpenResult =
+        arrow::Result<std::unique_ptr<milvus_storage::api::ChunkReader>>;
+    explicit ControlledAsyncTestReader(
+        std::shared_ptr<milvus_storage::api::ColumnGroups> groups)
+        : WarmupTestReader(std::move(groups)) {
+    }
+
+    folly::SemiFuture<OpenResult>
+    get_chunk_reader_async(int64_t index,
+                           const std::shared_ptr<std::vector<std::string>>&,
+                           folly::CancellationToken) const override {
+        std::lock_guard lock(mutex_);
+        if (released_) {
+            return folly::makeSemiFuture<OpenResult>(
+                WarmupTestReader::get_chunk_reader(index, nullptr));
+        }
+        folly::Promise<OpenResult> promise;
+        auto future = promise.getSemiFuture();
+        pending_.emplace(index, std::move(promise));
+        cv_.notify_all();
+        return future;
+    }
+
+    bool
+    WaitForOpens(size_t count) {
+        std::unique_lock lock(mutex_);
+        return cv_.wait_for(lock, std::chrono::seconds(10), [&] {
+            return pending_.size() == count;
+        });
+    }
+
+    void
+    Fail(int64_t index) {
+        folly::Promise<OpenResult> promise;
+        {
+            std::lock_guard lock(mutex_);
+            promise = std::move(pending_.at(index));
+            pending_.erase(index);
+        }
+        promise.setValue(arrow::Status::Invalid("injected reader failure"));
+    }
+
+    void
+    Release() {
+        std::map<int64_t, folly::Promise<OpenResult>> pending;
+        {
+            std::lock_guard lock(mutex_);
+            released_ = true;
+            pending.swap(pending_);
+        }
+        for (auto& [index, promise] : pending) {
+            promise.setValue(
+                WarmupTestReader::get_chunk_reader(index, nullptr));
+        }
+    }
+
+ private:
+    mutable std::mutex mutex_;
+    mutable std::condition_variable cv_;
+    mutable std::map<int64_t, folly::Promise<OpenResult>> pending_;
+    mutable bool released_{false};
+};
+
+class CancellationObservingIndex final : public index::IIndex {
+ public:
+    explicit CancellationObservingIndex(index::IndexPtr owner)
+        : owner_(std::move(owner)) {
+    }
+    index::IndexMetadata
+    Metadata() const override {
+        return owner_->Metadata();
+    }
+    index::IIndexReaderBasePtr
+    CreateReader(OpContext* ctx) const override {
+        return owner_->CreateReader(ctx);
+    }
+    void
+    CancelWarmup() const override {
+        cancellation_.requestCancellation();
+        owner_->CancelWarmup();
+    }
+    folly::CancellationToken
+    WarmupToken() const {
+        return cancellation_.getToken();
+    }
+
+ private:
+    index::IndexPtr owner_;
+    mutable folly::CancellationSource cancellation_;
+};
+
+std::vector<index::IndexPtr>
+ResolvedIndexes(const IndexInventory& inventory) {
+    std::vector<index::IndexPtr> indexes;
+    for (const auto& entry : inventory.SnapshotEntries()) {
+        if (auto owner = entry->Peek())
+            indexes.push_back(std::move(owner));
+    }
+    return indexes;
 }
 
 }  // namespace
+
+TEST(SealedLazyIndexSlot, EligibilityRequiresDisabledWarmup) {
+    LoadIndexInfo info{};
+    info.field_id = START_USER_FIELDID + 1;
+    info.field_type = DataType::INT64;
+    info.warmup_policy = "disable";
+    info.index_params[index::INDEX_TYPE] = index::ASCENDING_SORT;
+
+    {
+        LazyIndexSlotConfigGuard disabled(false);
+        EXPECT_FALSE(CanLazyCreateSealedIndexSlot(info));
+    }
+
+    LazyIndexSlotConfigGuard enabled(true);
+    EXPECT_TRUE(CanLazyCreateSealedIndexSlot(info));
+
+    for (const auto* warmup : {"sync", "async"}) {
+        info.warmup_policy = warmup;
+        EXPECT_FALSE(CanLazyCreateSealedIndexSlot(info)) << warmup;
+    }
+    info.warmup_policy = "disable";
+
+    info.index_params[index::INDEX_TYPE] = index::INVERTED_INDEX_TYPE;
+    EXPECT_TRUE(CanLazyCreateSealedIndexSlot(info));
+    info.index_params[index::INDEX_TYPE] = index::BITMAP_INDEX_TYPE;
+    EXPECT_TRUE(CanLazyCreateSealedIndexSlot(info));
+    info.index_params[index::INDEX_TYPE] = index::HYBRID_INDEX_TYPE;
+    EXPECT_TRUE(CanLazyCreateSealedIndexSlot(info));
+
+    info.field_type = DataType::JSON;
+    info.index_params[index::INDEX_TYPE] = index::INVERTED_INDEX_TYPE;
+    info.index_params[JSON_PATH] = "/value";
+    for (const auto* cast : {"BOOL",
+                             "DOUBLE",
+                             "VARCHAR",
+                             "ARRAY_BOOL",
+                             "ARRAY_DOUBLE",
+                             "ARRAY_VARCHAR"}) {
+        info.index_params[JSON_CAST_TYPE] = cast;
+        EXPECT_TRUE(CanLazyCreateSealedIndexSlot(info)) << cast;
+    }
+
+    info.field_type = DataType::VECTOR_FLOAT;
+    info.index_params[index::INDEX_TYPE] = knowhere::IndexEnum::INDEX_HNSW;
+    EXPECT_TRUE(CanLazyCreateSealedIndexSlot(info));
+    info.field_type = DataType::VECTOR_SPARSE_U32_F32;
+    info.index_params[index::INDEX_TYPE] =
+        knowhere::IndexEnum::INDEX_SPARSE_INVERTED_INDEX;
+    EXPECT_TRUE(CanLazyCreateSealedIndexSlot(info));
+    info.field_type = DataType::VECTOR_FLOAT;
+    info.index_params[index::INDEX_TYPE] =
+        knowhere::IndexEnum::INDEX_FAISS_IVFFLAT;
+    EXPECT_TRUE(CanLazyCreateSealedIndexSlot(info));
+}
+
+TEST(SealedLazyIndexSlot, JsonCastJsonHasNoPhysicalIndex) {
+    for (const auto* index_type :
+         {index::INVERTED_INDEX_TYPE, index::NGRAM_INDEX_TYPE}) {
+        LoadIndexInfo info{};
+        info.field_id = START_USER_FIELDID + 1;
+        info.field_type = DataType::JSON;
+        info.index_params = {
+            {index::INDEX_TYPE, index_type},
+            {JSON_PATH, ""},
+            {JSON_CAST_TYPE, "JSON"},
+            {LOAD_PRIORITY, "HIGH"},
+            {index::MIN_GRAM, "2"},
+            {index::MAX_GRAM, "3"},
+        };
+        try {
+            PrepareLazySealedIndexSlot(info);
+            FAIL() << "JSON cast JSON must not create a physical index slot";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), ErrorCode::Unsupported);
+        }
+        EXPECT_EQ(info.index, nullptr);
+        EXPECT_FALSE(info.lazy_index_factory);
+    }
+}
+
+TEST(SealedLazyIndexSlot,
+     JsonRegistrationUsesRuntimeKindWithoutOpeningArtifact) {
+    LazyIndexSlotConfigGuard enabled(true);
+    auto schema = std::make_shared<Schema>();
+    auto json = schema->AddDebugField("payload", DataType::JSON);
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+
+    struct Case {
+        std::string index_type;
+        std::string persisted_cast;
+        IndexKind kind;
+        std::string runtime_cast;
+    };
+    const std::array<Case, 8> cases{{
+        {index::NGRAM_INDEX_TYPE, "VARCHAR", IndexKind::Ngram, "VARCHAR"},
+        {index::NGRAM_INDEX_TYPE, "ARRAY_VARCHAR", IndexKind::Ngram, "VARCHAR"},
+        {index::NGRAM_INDEX_TYPE, "BOOL", IndexKind::Scalar, "BOOL"},
+        {index::NGRAM_INDEX_TYPE, "DOUBLE", IndexKind::Scalar, "DOUBLE"},
+        {index::INVERTED_INDEX_TYPE, "DOUBLE", IndexKind::Scalar, "DOUBLE"},
+        {index::BITMAP_INDEX_TYPE, "BOOL", IndexKind::Scalar, "BOOL"},
+        {index::ASCENDING_SORT, "DOUBLE", IndexKind::Scalar, "DOUBLE"},
+        {index::HYBRID_INDEX_TYPE,
+         "ARRAY_VARCHAR",
+         IndexKind::Scalar,
+         "ARRAY_VARCHAR"},
+    }};
+    for (const auto& test : cases) {
+        SCOPED_TRACE(test.index_type + "/" + test.persisted_cast);
+        auto segment = CreateSealedSegment(schema, empty_index_meta, 3);
+        auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+        ASSERT_NE(sealed, nullptr);
+
+        LoadIndexInfo info{};
+        info.field_id = json.get();
+        info.field_type = DataType::JSON;
+        info.index_id = 7010;
+        info.schema = schema->operator[](json).ToProto();
+        info.num_rows = 3;
+        info.warmup_policy = "disable";
+        info.index_params = {
+            {index::INDEX_TYPE, test.index_type},
+            {JSON_PATH, "/value"},
+            {JSON_CAST_TYPE, test.persisted_cast},
+            {LOAD_PRIORITY, "HIGH"},
+            {index::MIN_GRAM, "2"},
+            {index::MAX_GRAM, "3"},
+        };
+        // No artifact is supplied: load and registration must remain cold.
+        ASSERT_TRUE(CanLazyCreateSealedIndexSlot(info));
+        ASSERT_NO_THROW(PrepareLazySealedIndexSlot(info));
+        ASSERT_NO_THROW(sealed->LoadIndex(info));
+        EXPECT_TRUE(info.index_family.empty());
+        EXPECT_EQ(info.index_value_type, DataType::NONE);
+        EXPECT_EQ(info.index, nullptr);
+
+        const auto registrations = sealed->IndexRegistrations(json);
+        ASSERT_EQ(registrations.size(), 1);
+        const auto& registration = registrations.front();
+        EXPECT_EQ(
+            registration.key,
+            (IndexKey{json, IndexIdentity::PreBuiltIndex(info.index_id)}));
+        EXPECT_EQ(registration.kind, test.kind);
+        EXPECT_EQ(registration.json_path, "/value");
+        EXPECT_EQ(registration.json_cast_type.ToString(), test.runtime_cast);
+
+        const auto snapshot = sealed->TestGetPublishedStateSnapshot();
+        ASSERT_NE(snapshot, nullptr);
+        EXPECT_TRUE(ResolvedIndexes(snapshot->runtime->indexes).empty());
+        EXPECT_EQ(GetFieldBit(snapshot->index_ready_bitset, json),
+                  test.kind == IndexKind::Ngram);
+    }
+}
+
+TEST(SealedLazyIndexSlot, CleanLoadedIndexClearsLazyFactory) {
+    auto [schema, scalar] = MakeLazyScalarSchema();
+    LoadIndexInfo info{};
+    info.field_id = scalar.get();
+    info.field_type = DataType::INT64;
+    info.index_params[index::INDEX_TYPE] = index::ASCENDING_SORT;
+    info.index_params[milvus::LOAD_PRIORITY] = "HIGH";
+    info.schema = schema->operator[](scalar).ToProto();
+    info.warmup_policy = "disable";
+
+    PrepareLazySealedIndexSlot(info);
+    ASSERT_TRUE(info.lazy_index_factory);
+    const auto status = CleanLoadedIndex(static_cast<CLoadIndexInfo>(&info));
+    ASSERT_EQ(status.error_code, milvus::Success);
+    EXPECT_EQ(info.index, nullptr);
+    EXPECT_FALSE(info.lazy_index_factory);
+}
+
+TEST(SealedLazyIndexSlot, SortedPrimaryKeyDoesNotRegisterLazyIndex) {
+    LazyIndexSlotConfigGuard enabled(true);
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto segment = CreateSealedSegment(
+        schema, empty_index_meta, 3, SegcoreConfig::default_config(), true);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+
+    LazyIndexSourceFixture fixture;
+    fixture.Initialize();
+    const std::vector<int64_t> values{1, 2, 3};
+    auto prepared = fixture.Prepare(7003,
+                                    DataType::INT64,
+                                    DataType::NONE,
+                                    false,
+                                    index::ASCENDING_SORT,
+                                    values.size(),
+                                    1);
+    auto data = storage::CreateFieldData(
+        DataType::INT64, DataType::NONE, false, 1, values.size());
+    data->FillFieldData(values.data(), values.size());
+    fixture.WriteInsert(prepared, data);
+    auto info = MakeLazyLoadInfo(schema,
+                                 pk,
+                                 7003,
+                                 index::ASCENDING_SORT,
+                                 fixture.Publish(prepared),
+                                 values.size());
+
+    std::unordered_map<FieldId, std::vector<LoadIndexInfo>> indexes;
+    indexes[pk].push_back(std::move(info));
+    sealed->TestLoadBatchIndexes(indexes);
+    EXPECT_FALSE(sealed->HasIndex(pk));
+    EXPECT_TRUE(sealed->IndexRegistrations(pk).empty());
+    EXPECT_TRUE(ResolvedIndexes(
+                    sealed->TestGetPublishedStateSnapshot()->runtime->indexes)
+                    .empty());
+}
+
+TEST(SealedLazyIndexSlot, ScalarArtifactStaysColdUntilPinAndRetriesCancel) {
+    LazyIndexSlotConfigGuard enabled(true);
+    auto [schema, scalar] = MakeLazyScalarSchema();
+    LazyIndexSourceFixture fixture;
+    fixture.Initialize();
+    const std::vector<int64_t> values{11, 22, 33};
+    auto prepared = fixture.Prepare(7001,
+                                    DataType::INT64,
+                                    DataType::NONE,
+                                    false,
+                                    index::ASCENDING_SORT,
+                                    values.size(),
+                                    1);
+    auto data = storage::CreateFieldData(
+        DataType::INT64, DataType::NONE, false, 1, values.size());
+    data->FillFieldData(values.data(), values.size());
+    fixture.WriteInsert(prepared, data);
+    auto info = MakeLazyLoadInfo(schema,
+                                 scalar,
+                                 7001,
+                                 index::ASCENDING_SORT,
+                                 fixture.Publish(prepared),
+                                 values.size());
+
+    auto segment = CreateSealedSegment(schema, empty_index_meta, 3);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    std::unordered_map<FieldId, std::vector<LoadIndexInfo>> indexes;
+    indexes[scalar].push_back(std::move(info));
+    sealed->TestLoadBatchIndexes(indexes);
+    indexes.clear();  // The factory owns its load metadata.
+
+    auto snapshot = sealed->TestGetPublishedStateSnapshot();
+    ASSERT_NE(snapshot, nullptr);
+    ASSERT_NE(snapshot->runtime, nullptr);
+    EXPECT_TRUE(ResolvedIndexes(snapshot->runtime->indexes).empty());
+    const auto key = OnlyIndexKey(*sealed, scalar);
+
+    folly::CancellationSource cancelled_source;
+    cancelled_source.requestCancellation();
+    OpContext cancelled(cancelled_source.getToken());
+    EXPECT_THROW(sealed->CreateIndexReader(&cancelled, key), std::exception);
+    EXPECT_TRUE(ResolvedIndexes(snapshot->runtime->indexes).empty());
+
+    // Existing entries keep their factory when the configuration changes.
+    SegcoreConfig::default_config().set_lazy_index_slot_enabled(false);
+    auto pin = sealed->CreateIndexReader(nullptr, key);
+    ASSERT_TRUE(pin);
+    const auto* reader =
+        dynamic_cast<const index::IScalarValueReader<int64_t>*>(pin.get());
+    ASSERT_NE(reader, nullptr);
+    EXPECT_EQ(reader->Lookup(1), std::optional<int64_t>(22));
+    ASSERT_EQ(ResolvedIndexes(snapshot->runtime->indexes).size(), 1);
+}
+
+TEST(SealedLoadBatch, DrainsSubmittedIndexesOnDispatchFailure) {
+    std::unordered_map<FieldId, std::vector<LoadIndexInfo>> indexes;
+    indexes[FieldId(100)].resize(2);
+    indexes[FieldId(101)].resize(2);
+    // Only the first iterated field exists; the next field fails validation
+    // after two index tasks have been submitted.
+    auto schema = std::make_shared<Schema>();
+    const auto first_field = indexes.begin()->first;
+    schema->AddField(
+        FieldName("pk"), first_field, DataType::INT64, false, std::nullopt);
+    schema->set_primary_field_id(first_field);
+    auto segment = CreateSealedSegment(schema, empty_index_meta, 3);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+
+    // Block all workers so the earlier tasks cannot complete before dispatch fails.
+    auto& pool = ThreadPools::GetExecutor(ThreadPoolPriority::MIDDLE);
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    std::atomic<size_t> started{0};
+    std::vector<folly::SemiFuture<folly::Unit>> blockers;
+    const auto workers = pool.numThreads();
+    blockers.reserve(workers);
+    auto cleanup = folly::makeGuard([&] {
+        release.set_value();
+        storage::DrainFutures(blockers);
+    });
+    for (size_t i = 0; i < workers; ++i) {
+        blockers.emplace_back(folly::via(&pool, [&] {
+                                  ++started;
+                                  released.wait();
+                              }).semi());
+    }
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (started != workers && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(started, workers);
+    folly::CancellationSource cancelled;
+    cancelled.requestCancellation();
+    OpContext ctx(cancelled.getToken());
+    auto batch = std::async(std::launch::async, [&] {
+        EXPECT_THROW(sealed->TestLoadBatchIndexes(indexes, &ctx),
+                     std::exception);
+    });
+    // Release workers before the async future is destroyed, even if assertions fail.
+    auto release_batch = folly::makeGuard([&] {
+        release.set_value();
+        cleanup.dismiss();
+        storage::DrainFutures(blockers);
+    });
+    const auto queued_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (pool.getPendingTaskCount() < 2 &&
+           batch.wait_for(std::chrono::milliseconds(0)) !=
+               std::future_status::ready &&
+           std::chrono::steady_clock::now() < queued_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(pool.getPendingTaskCount(), 2);
+    EXPECT_EQ(batch.wait_for(std::chrono::milliseconds(100)),
+              std::future_status::timeout);
+    release.set_value();
+    release_batch.dismiss();
+    cleanup.dismiss();
+    storage::DrainFutures(blockers);
+    batch.get();
+}
+
+TEST(SealedLazyIndexSlot, DisabledFlagOrSyncWarmupCreatesSlotBeforePin) {
+    auto [schema, scalar] = MakeLazyScalarSchema();
+    LazyIndexSourceFixture fixture;
+    fixture.Initialize();
+    const std::vector<int64_t> values{11, 22, 33};
+    auto prepared = fixture.Prepare(7007,
+                                    DataType::INT64,
+                                    DataType::NONE,
+                                    false,
+                                    index::ASCENDING_SORT,
+                                    values.size(),
+                                    1);
+    auto data = storage::CreateFieldData(
+        DataType::INT64, DataType::NONE, false, 1, values.size());
+    data->FillFieldData(values.data(), values.size());
+    fixture.WriteInsert(prepared, data);
+    const auto artifact = MakeLazyLoadInfo(schema,
+                                           scalar,
+                                           7007,
+                                           index::ASCENDING_SORT,
+                                           fixture.Publish(prepared),
+                                           values.size());
+
+    for (const auto& [flag_enabled, warmup] :
+         std::array<std::pair<bool, std::string>, 2>{
+             {{false, "disable"}, {true, "sync"}}}) {
+        SCOPED_TRACE(::testing::Message() << "flag_enabled=" << flag_enabled
+                                          << ", warmup=" << warmup);
+        LazyIndexSlotConfigGuard guard(flag_enabled);
+        auto segment = CreateSealedSegment(schema, empty_index_meta, 3);
+        auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+        ASSERT_NE(sealed, nullptr);
+        auto info = artifact;
+        info.warmup_policy = warmup;
+        std::unordered_map<FieldId, std::vector<LoadIndexInfo>> indexes;
+        indexes[scalar].push_back(std::move(info));
+        sealed->TestLoadBatchIndexes(indexes);
+
+        auto snapshot = sealed->TestGetPublishedStateSnapshot();
+        ASSERT_NE(snapshot, nullptr);
+        ASSERT_EQ(ResolvedIndexes(snapshot->runtime->indexes).size(), 1);
+        OpContext query_context;
+        auto pin = sealed->CreateIndexReader(&query_context,
+                                             OnlyIndexKey(*sealed, scalar));
+        EXPECT_EQ(query_context.storage_usage.scanned_cold_bytes.load(), 0);
+        ASSERT_TRUE(pin);
+        const auto* reader =
+            dynamic_cast<const index::IScalarValueReader<int64_t>*>(pin.get());
+        ASSERT_NE(reader, nullptr);
+        EXPECT_EQ(reader->Lookup(2), std::optional<int64_t>(33));
+        EXPECT_EQ(query_context.storage_usage.scanned_cold_bytes.load() > 0,
+                  warmup != "sync");
+    }
+}
+
+TEST(SealedLazyIndexSlot, ReplacementKeepsOldSnapshotArtifactUsable) {
+    LazyIndexSlotConfigGuard enabled(true);
+    auto [schema, scalar] = MakeLazyScalarSchema();
+    auto build_info = [&](LazyIndexSourceFixture& fixture,
+                          const std::vector<int64_t>& values,
+                          int64_t build_id) {
+        fixture.Initialize();
+        auto prepared = fixture.Prepare(build_id,
+                                        DataType::INT64,
+                                        DataType::NONE,
+                                        false,
+                                        index::ASCENDING_SORT,
+                                        values.size(),
+                                        1);
+        auto data = storage::CreateFieldData(
+            DataType::INT64, DataType::NONE, false, 1, values.size());
+        data->FillFieldData(values.data(), values.size());
+        fixture.WriteInsert(prepared, data);
+        return MakeLazyLoadInfo(schema,
+                                scalar,
+                                build_id,
+                                index::ASCENDING_SORT,
+                                fixture.Publish(prepared),
+                                values.size());
+    };
+
+    LazyIndexSourceFixture first_fixture;
+    LazyIndexSourceFixture replacement_fixture;
+    auto first = build_info(first_fixture, {10, 20, 30}, 7004);
+    auto replacement = build_info(replacement_fixture, {40, 50, 60}, 7005);
+
+    auto segment = CreateSealedSegment(schema, empty_index_meta, 3);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    std::unordered_map<FieldId, std::vector<LoadIndexInfo>> indexes;
+    indexes[scalar].push_back(std::move(first));
+    sealed->TestLoadBatchIndexes(indexes);
+    indexes.clear();
+    auto old_snapshot = sealed->TestGetPublishedStateSnapshot();
+    ASSERT_NE(old_snapshot, nullptr);
+    const auto old_key = OnlyIndexKey(*sealed, scalar);
+
+    indexes[scalar].push_back(std::move(replacement));
+    sealed->TestLoadBatchIndexes(indexes, nullptr, true);
+    indexes.clear();
+    auto new_snapshot = sealed->TestGetPublishedStateSnapshot();
+    ASSERT_NE(new_snapshot, nullptr);
+    const auto new_key = OnlyIndexKey(*sealed, scalar);
+    EXPECT_NE(old_key, new_key);
+    EXPECT_TRUE(ResolvedIndexes(old_snapshot->runtime->indexes).empty());
+    EXPECT_TRUE(ResolvedIndexes(new_snapshot->runtime->indexes).empty());
+    // Readers can open either generation after the owning segment is gone.
+    segment.reset();
+
+    auto old_pin =
+        old_snapshot->runtime->indexes.CreateIndexReader(nullptr, old_key);
+    auto new_pin =
+        new_snapshot->runtime->indexes.CreateIndexReader(nullptr, new_key);
+    ASSERT_TRUE(old_pin);
+    ASSERT_TRUE(new_pin);
+    const auto* old_reader =
+        dynamic_cast<const index::IScalarValueReader<int64_t>*>(old_pin.get());
+    const auto* new_reader =
+        dynamic_cast<const index::IScalarValueReader<int64_t>*>(new_pin.get());
+    ASSERT_NE(old_reader, nullptr);
+    ASSERT_NE(new_reader, nullptr);
+    EXPECT_EQ(old_reader->Lookup(0), std::optional<int64_t>(10));
+    EXPECT_EQ(new_reader->Lookup(0), std::optional<int64_t>(40));
+}
+
+TEST(SealedLazyIndexSlot, InvertedArtifactStaysColdUntilPin) {
+    LazyIndexSlotConfigGuard enabled(true);
+    auto [schema, scalar] = MakeLazyScalarSchema();
+    LazyIndexSourceFixture fixture;
+    fixture.Initialize();
+    const std::vector<int64_t> values{4, 9, 4};
+    auto prepared = fixture.Prepare(7006,
+                                    DataType::INT64,
+                                    DataType::NONE,
+                                    false,
+                                    index::INVERTED_INDEX_TYPE,
+                                    values.size(),
+                                    1);
+    auto data = storage::CreateFieldData(
+        DataType::INT64, DataType::NONE, false, 1, values.size());
+    data->FillFieldData(values.data(), values.size());
+    fixture.WriteInsert(prepared, data);
+    auto info = MakeLazyLoadInfo(schema,
+                                 scalar,
+                                 7006,
+                                 index::INVERTED_INDEX_TYPE,
+                                 fixture.Publish(prepared),
+                                 values.size());
+
+    auto segment = CreateSealedSegment(schema, empty_index_meta, 3);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    std::unordered_map<FieldId, std::vector<LoadIndexInfo>> indexes;
+    indexes[scalar].push_back(std::move(info));
+    sealed->TestLoadBatchIndexes(indexes);
+    indexes.clear();
+
+    auto snapshot = sealed->TestGetPublishedStateSnapshot();
+    ASSERT_NE(snapshot, nullptr);
+    EXPECT_TRUE(ResolvedIndexes(snapshot->runtime->indexes).empty());
+    auto pin =
+        sealed->CreateIndexReader(nullptr, OnlyIndexKey(*sealed, scalar));
+    ASSERT_TRUE(pin);
+    const auto* reader =
+        dynamic_cast<const index::IScalarPredicateReader<int64_t>*>(pin.get());
+    ASSERT_NE(reader, nullptr);
+    const auto matches = reader->Range(4, index::CompareOp::Equal);
+    ASSERT_EQ(matches.size(), values.size());
+    EXPECT_TRUE(matches[0]);
+    EXPECT_FALSE(matches[1]);
+    EXPECT_TRUE(matches[2]);
+    ASSERT_EQ(ResolvedIndexes(snapshot->runtime->indexes).size(), 1);
+}
+
+TEST(SealedLazyIndexSlot,
+     HybridArtifactResolvesFamilyAndCapsOnCapabilityLookup) {
+    LazyIndexSlotConfigGuard enabled(true);
+    auto [schema, scalar] = MakeLazyScalarSchema();
+    LazyIndexSourceFixture fixture;
+    fixture.Initialize();
+    const std::vector<int64_t> values{4, 9, 4};
+    const Config hybrid_params{{index::BITMAP_INDEX_CARDINALITY_LIMIT, "4"}};
+    auto prepared = fixture.Prepare(7009,
+                                    DataType::INT64,
+                                    DataType::NONE,
+                                    false,
+                                    index::HYBRID_INDEX_TYPE,
+                                    values.size(),
+                                    1,
+                                    hybrid_params);
+    auto data = storage::CreateFieldData(
+        DataType::INT64, DataType::NONE, false, 1, values.size());
+    data->FillFieldData(values.data(), values.size());
+    fixture.WriteInsert(prepared, data);
+    auto info = MakeLazyLoadInfo(schema,
+                                 scalar,
+                                 7009,
+                                 index::HYBRID_INDEX_TYPE,
+                                 fixture.Publish(prepared),
+                                 values.size());
+    info.index_params[index::BITMAP_INDEX_CARDINALITY_LIMIT] = "4";
+
+    auto segment = CreateSealedSegment(schema, empty_index_meta, 3);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    std::unordered_map<FieldId, std::vector<LoadIndexInfo>> indexes;
+    indexes[scalar].push_back(std::move(info));
+    sealed->TestLoadBatchIndexes(indexes);
+    indexes.clear();
+
+    auto snapshot = sealed->TestGetPublishedStateSnapshot();
+    ASSERT_NE(snapshot, nullptr);
+    EXPECT_TRUE(ResolvedIndexes(snapshot->runtime->indexes).empty());
+    const auto registrations = sealed->IndexRegistrations(scalar);
+    ASSERT_EQ(registrations.size(), 1);
+    EXPECT_EQ(registrations.front().kind, IndexKind::Scalar);
+    EXPECT_TRUE(ResolvedIndexes(snapshot->runtime->indexes).empty());
+
+    const auto capability = sealed->ResolveIndexCapability(nullptr, scalar);
+    ASSERT_EQ(capability.entries().size(), 1);
+    const auto& resolved = capability.entries().front();
+    EXPECT_EQ(resolved.family, index::families::kBitmap);
+    EXPECT_TRUE(resolved.caps.predicate);
+    ASSERT_EQ(ResolvedIndexes(snapshot->runtime->indexes).size(), 1);
+    OpContext query_context;
+    auto pin = sealed->CreateIndexReader(&query_context, resolved.key);
+    EXPECT_EQ(query_context.storage_usage.scanned_cold_bytes.load(), 0);
+    ASSERT_TRUE(pin);
+    const auto* reader =
+        dynamic_cast<const index::IScalarPredicateReader<int64_t>*>(pin.get());
+    ASSERT_NE(reader, nullptr);
+    const auto matches = reader->Range(4, index::CompareOp::Equal);
+    EXPECT_GT(query_context.storage_usage.scanned_cold_bytes.load(), 0);
+    ASSERT_EQ(matches.size(), values.size());
+    EXPECT_TRUE(matches[0]);
+    EXPECT_FALSE(matches[1]);
+    EXPECT_TRUE(matches[2]);
+}
+
+TEST(SealedLazyIndexSlot, HnswArtifactStaysColdUntilPin) {
+    LazyIndexSlotConfigGuard enabled(true);
+    constexpr int64_t dim = 4;
+    auto [schema, vector] = MakeLazyVectorSchema(dim);
+    LazyIndexSourceFixture fixture;
+    fixture.Initialize();
+    const std::vector<float> values{
+        0.0F,
+        0.0F,
+        0.0F,
+        0.0F,
+        1.0F,
+        0.0F,
+        0.0F,
+        0.0F,
+        2.0F,
+        0.0F,
+        0.0F,
+        0.0F,
+    };
+    const auto row_count = static_cast<int64_t>(values.size() / dim);
+    const Config build_params{
+        {knowhere::meta::METRIC_TYPE, knowhere::metric::L2},
+        {knowhere::indexparam::M, "8"},
+        {knowhere::indexparam::EFCONSTRUCTION, "32"}};
+    auto prepared = fixture.Prepare(7002,
+                                    DataType::VECTOR_FLOAT,
+                                    DataType::NONE,
+                                    false,
+                                    knowhere::IndexEnum::INDEX_HNSW,
+                                    row_count,
+                                    dim,
+                                    build_params);
+    auto data = storage::CreateFieldData(
+        DataType::VECTOR_FLOAT, DataType::NONE, false, dim, row_count);
+    data->FillFieldData(values.data(), row_count);
+    fixture.WriteInsert(prepared, data);
+    auto info = MakeLazyLoadInfo(schema,
+                                 vector,
+                                 7002,
+                                 knowhere::IndexEnum::INDEX_HNSW,
+                                 fixture.Publish(prepared),
+                                 row_count,
+                                 dim);
+
+    auto segment = CreateSealedSegment(schema, empty_index_meta, 3);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    std::unordered_map<FieldId, std::vector<LoadIndexInfo>> indexes;
+    indexes[vector].push_back(std::move(info));
+    sealed->TestLoadBatchIndexes(indexes);
+    indexes.clear();
+
+    auto snapshot = sealed->TestGetPublishedStateSnapshot();
+    ASSERT_NE(snapshot, nullptr);
+    EXPECT_TRUE(ResolvedIndexes(snapshot->runtime->indexes).empty());
+    const auto key = OnlyIndexKey(*sealed, vector);
+    auto& loaded = cachinglayer::monitor::cache_cell_loaded_count(
+        cachinglayer::CellDataType::VECTOR_INDEX,
+        cachinglayer::StorageType::MEMORY);
+    const auto loaded_before = loaded.Value();
+    auto pin = sealed->CreateIndexReader(nullptr, key);
+    EXPECT_EQ(loaded.Value(), loaded_before);
+    // Even an already resolved Index needs an explicit engine prefetch.
+    sealed->prefetch_vector(nullptr, vector);
+    EXPECT_EQ(loaded.Value(), loaded_before + 1);
+    ASSERT_TRUE(pin);
+    const auto* reader = dynamic_cast<const index::IVectorReader*>(pin.get());
+    ASSERT_NE(reader, nullptr);
+    EXPECT_EQ(pin->Count(), row_count);
+
+    auto query = knowhere::GenDataSet(1, dim, values.data());
+    index::VectorSearchParams search_params{
+        knowhere::Json{{knowhere::indexparam::EF, 16}},
+        knowhere::metric::L2,
+        1,
+        {}};
+    SearchResult result;
+    reader->Search(query, search_params, nullptr, result);
+    ASSERT_EQ(result.distances_.size(), 1);
+    EXPECT_FLOAT_EQ(result.distances_.front(), 0.0F);
+    ASSERT_EQ(ResolvedIndexes(snapshot->runtime->indexes).size(), 1);
+}
+
+class SealedCardinalWarmupTest
+    : public ::testing::TestWithParam<std::tuple<bool, std::string>> {};
+
+TEST_P(SealedCardinalWarmupTest, WarmupAndFirstSearch) {
+    const auto index_type = knowhere::IndexEnum::INDEX_CARDINAL_TIERED;
+    if (!knowhere::IndexFactory::Instance().FeatureCheck(
+            index_type, knowhere::feature::LAZY_LOAD)) {
+        GTEST_SKIP() << "Cardinal tiered engine is not linked";
+    }
+    const auto& [lazy_enabled, warmup] = GetParam();
+    LazyIndexSlotConfigGuard guard(lazy_enabled);
+    constexpr int64_t dim = 32;
+    constexpr int64_t row_count = 1024;
+    auto [schema, vector] = MakeLazyVectorSchema(dim);
+    LazyIndexSourceFixture fixture;
+    fixture.Initialize();
+    std::vector<float> values(row_count * dim);
+    for (int64_t row = 1; row < row_count; ++row) {
+        for (int64_t col = 0; col < dim; ++col) {
+            values[row * dim + col] = static_cast<float>(row) / row_count +
+                                      static_cast<float>(col) / dim;
+        }
+    }
+    const Config build_params{
+        {knowhere::meta::METRIC_TYPE, knowhere::metric::L2},
+        {knowhere::indexparam::M, "16"},
+        {knowhere::indexparam::EFCONSTRUCTION, "64"},
+        {"index_algo", "GRAPH"}};
+    auto prepared = fixture.Prepare(7020,
+                                    DataType::VECTOR_FLOAT,
+                                    DataType::NONE,
+                                    false,
+                                    index_type,
+                                    row_count,
+                                    dim,
+                                    build_params);
+    auto data = storage::CreateFieldData(
+        DataType::VECTOR_FLOAT, DataType::NONE, false, dim, row_count);
+    data->FillFieldData(values.data(), row_count);
+    fixture.WriteInsert(prepared, data);
+    auto info = MakeLazyLoadInfo(schema,
+                                 vector,
+                                 7020,
+                                 index_type,
+                                 fixture.Publish(prepared),
+                                 row_count,
+                                 dim);
+    // Mirror the C load adapter: both layers receive the index warmup setting.
+    info.index_params["warmup"] = warmup;
+    info.warmup_policy = warmup;
+    auto segment = CreateSealedSegment(schema, empty_index_meta, 3);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    std::unordered_map<FieldId, std::vector<LoadIndexInfo>> indexes;
+    indexes[vector].push_back(std::move(info));
+    sealed->TestLoadBatchIndexes(indexes);
+    indexes.clear();
+
+    auto snapshot = sealed->TestGetPublishedStateSnapshot();
+    ASSERT_NE(snapshot, nullptr);
+    auto slots = ResolvedIndexes(snapshot->runtime->indexes);
+    const bool lazy_creation = lazy_enabled && warmup == "disable";
+    ASSERT_EQ(slots.size(), lazy_creation ? 0 : 1);
+
+    auto pin =
+        sealed->CreateIndexReader(nullptr, OnlyIndexKey(*sealed, vector));
+    ASSERT_TRUE(pin);
+    const auto* reader = dynamic_cast<const index::IVectorReader*>(pin.get());
+    ASSERT_NE(reader, nullptr);
+    EXPECT_EQ(pin->Count(), row_count);
+    auto query = knowhere::GenDataSet(1, dim, values.data());
+    index::VectorSearchParams search_params{
+        knowhere::Json{{knowhere::indexparam::EF, 64}, {"index_algo", "GRAPH"}},
+        knowhere::metric::L2,
+        1,
+        {}};
+    SearchResult result;
+    reader->Search(query, search_params, nullptr, result);
+    ASSERT_EQ(result.seg_offsets_.size(), 1);
+    EXPECT_EQ(result.seg_offsets_.front(), 0);
+    ASSERT_EQ(result.distances_.size(), 1);
+    // Cardinal returns quantized distances; compare cold and warm searches.
+    SearchResult warmed_result;
+    reader->Search(query, search_params, nullptr, warmed_result);
+    EXPECT_EQ(warmed_result.seg_offsets_, result.seg_offsets_);
+    ASSERT_EQ(warmed_result.distances_.size(), 1);
+    EXPECT_FLOAT_EQ(warmed_result.distances_.front(),
+                    result.distances_.front());
+    slots = ResolvedIndexes(snapshot->runtime->indexes);
+    ASSERT_EQ(slots.size(), 1);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    WarmupPolicies,
+    SealedCardinalWarmupTest,
+    ::testing::Combine(::testing::Bool(),
+                       ::testing::Values(std::string("disable"),
+                                         std::string("sync"),
+                                         std::string("async"))),
+    [](const ::testing::TestParamInfo<SealedCardinalWarmupTest::ParamType>&
+           info) {
+        return std::string(std::get<0>(info.param) ? "LazyOn_" : "LazyOff_") +
+               std::get<1>(info.param);
+    });
+
+TEST(SealedLazyIndexSlot, CardinalMissingArtifactRetriesAtFirstPin) {
+    const auto index_type = knowhere::IndexEnum::INDEX_CARDINAL_TIERED;
+    if (!knowhere::IndexFactory::Instance().FeatureCheck(
+            index_type, knowhere::feature::LAZY_LOAD)) {
+        GTEST_SKIP() << "Cardinal tiered engine is not linked";
+    }
+    LazyIndexSlotConfigGuard guard(true);
+    constexpr int64_t dim = 32;
+    constexpr int64_t row_count = 1024;
+    auto [schema, vector] = MakeLazyVectorSchema(dim);
+    LazyIndexSourceFixture fixture;
+    fixture.Initialize();
+    std::vector<float> values(row_count * dim);
+    for (size_t i = 0; i < values.size(); ++i) {
+        values[i] = static_cast<float>(i) / values.size();
+    }
+    const Config build_params{
+        {knowhere::meta::METRIC_TYPE, knowhere::metric::L2},
+        {knowhere::indexparam::M, "16"},
+        {knowhere::indexparam::EFCONSTRUCTION, "64"},
+        {"index_algo", "GRAPH"}};
+    auto prepared = fixture.Prepare(7021,
+                                    DataType::VECTOR_FLOAT,
+                                    DataType::NONE,
+                                    false,
+                                    index_type,
+                                    row_count,
+                                    dim,
+                                    build_params);
+    auto data = storage::CreateFieldData(
+        DataType::VECTOR_FLOAT, DataType::NONE, false, dim, row_count);
+    data->FillFieldData(values.data(), row_count);
+    fixture.WriteInsert(prepared, data);
+    auto info = MakeLazyLoadInfo(schema,
+                                 vector,
+                                 7021,
+                                 index_type,
+                                 fixture.Publish(prepared),
+                                 row_count,
+                                 dim);
+    info.index_params["warmup"] = "disable";
+    ASSERT_FALSE(info.index_files.empty());
+    const auto path = info.index_files.front();
+    auto chunk_manager = prepared.file_manager_context.chunkManagerPtr;
+    std::vector<uint8_t> saved(chunk_manager->Size(path));
+    ASSERT_EQ(chunk_manager->Read(path, saved.data(), saved.size()),
+              saved.size());
+    chunk_manager->Remove(path);
+    auto restore_artifact = folly::makeGuard(
+        [&] { chunk_manager->Write(path, saved.data(), saved.size()); });
+
+    auto segment = CreateSealedSegment(schema, empty_index_meta, 3);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    std::unordered_map<FieldId, std::vector<LoadIndexInfo>> indexes;
+    indexes[vector].push_back(std::move(info));
+    sealed->TestLoadBatchIndexes(indexes);
+    auto snapshot = sealed->TestGetPublishedStateSnapshot();
+    ASSERT_NE(snapshot, nullptr);
+    EXPECT_TRUE(ResolvedIndexes(snapshot->runtime->indexes).empty());
+    const auto key = OnlyIndexKey(*sealed, vector);
+    EXPECT_THROW(
+        {
+            auto failed = sealed->CreateIndexReader(nullptr, key);
+            const auto* reader =
+                dynamic_cast<const index::IVectorReader*>(failed.get());
+            ASSERT_NE(reader, nullptr);
+            failed->Prefetch();
+        },
+        std::exception);
+    // Metadata may already be resolved; the engine load must remain retryable.
+
+    chunk_manager->Write(path, saved.data(), saved.size());
+    restore_artifact.dismiss();
+    auto pin = sealed->CreateIndexReader(nullptr, key);
+    ASSERT_TRUE(pin);
+    EXPECT_EQ(pin->Count(), row_count);
+    ASSERT_EQ(ResolvedIndexes(snapshot->runtime->indexes).size(), 1);
+    auto second = sealed->CreateIndexReader(nullptr, key);
+    EXPECT_NE(pin.get(), second.get());
+    EXPECT_EQ(second->Count(), row_count);
+}
+
+TEST(SealedLazyIndexSlot, SparseInvertedArtifactStaysColdUntilFirstSearch) {
+    LazyIndexSlotConfigGuard enabled(true);
+    constexpr int64_t dim = 32;
+    auto schema = std::make_shared<Schema>();
+    auto sparse = schema->AddDebugField(
+        "sparse", DataType::VECTOR_SPARSE_U32_F32, dim, knowhere::metric::IP);
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+
+    std::array<knowhere::sparse::SparseRow<SparseValueType>, 3> values{
+        knowhere::sparse::SparseRow<SparseValueType>(2),
+        knowhere::sparse::SparseRow<SparseValueType>(1),
+        knowhere::sparse::SparseRow<SparseValueType>(1)};
+    values[0].set_at(0, 1, 1.0F);
+    values[0].set_at(1, 10, 0.1F);
+    values[1].set_at(0, 2, 3.0F);
+    values[2].set_at(0, 1, 2.0F);
+
+    LazyIndexSourceFixture fixture;
+    fixture.Initialize();
+    const Config build_params{
+        {knowhere::meta::METRIC_TYPE, knowhere::metric::IP},
+        {knowhere::indexparam::DROP_RATIO_BUILD, 0.0}};
+    const auto row_count = static_cast<int64_t>(values.size());
+    auto prepared =
+        fixture.Prepare(7008,
+                        DataType::VECTOR_SPARSE_U32_F32,
+                        DataType::NONE,
+                        false,
+                        knowhere::IndexEnum::INDEX_SPARSE_INVERTED_INDEX,
+                        row_count,
+                        dim,
+                        build_params);
+    auto data = storage::CreateFieldData(
+        DataType::VECTOR_SPARSE_U32_F32, DataType::NONE, false, dim);
+    data->FillFieldData(values.data(), row_count);
+    fixture.WriteInsert(prepared, data);
+    auto info =
+        MakeLazyLoadInfo(schema,
+                         sparse,
+                         7008,
+                         knowhere::IndexEnum::INDEX_SPARSE_INVERTED_INDEX,
+                         fixture.Publish(prepared),
+                         row_count,
+                         dim,
+                         knowhere::metric::IP);
+    info.index_params[knowhere::indexparam::DROP_RATIO_BUILD] = "0.0";
+
+    auto segment = CreateSealedSegment(schema, empty_index_meta, 3);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    std::unordered_map<FieldId, std::vector<LoadIndexInfo>> indexes;
+    indexes[sparse].push_back(std::move(info));
+    sealed->TestLoadBatchIndexes(indexes);
+    indexes.clear();
+
+    auto snapshot = sealed->TestGetPublishedStateSnapshot();
+    ASSERT_NE(snapshot, nullptr);
+    EXPECT_TRUE(ResolvedIndexes(snapshot->runtime->indexes).empty());
+
+    auto pin =
+        sealed->CreateIndexReader(nullptr, OnlyIndexKey(*sealed, sparse));
+    ASSERT_TRUE(pin);
+    const auto* reader = dynamic_cast<const index::IVectorReader*>(pin.get());
+    ASSERT_NE(reader, nullptr);
+    EXPECT_EQ(pin->Count(), row_count);
+
+    auto query = knowhere::GenDataSet(1, dim, values.data() + 2);
+    query->SetIsSparse(true);
+    index::VectorSearchParams search_params{
+        {{knowhere::indexparam::DROP_RATIO_SEARCH, 0.0}},
+        knowhere::metric::IP,
+        1,
+        {}};
+    SearchResult result;
+    reader->Search(query, search_params, nullptr, result);
+    ASSERT_EQ(result.seg_offsets_.size(), 1);
+    ASSERT_EQ(result.distances_.size(), 1);
+    EXPECT_EQ(result.seg_offsets_.front(), 2);
+    EXPECT_FLOAT_EQ(result.distances_.front(), 4.0F);
+    ASSERT_EQ(ResolvedIndexes(snapshot->runtime->indexes).size(), 1);
+}
+
+TEST(SealedLazyIndexSlot, TextArtifactSupportsEagerAndLazySlots) {
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    std::map<std::string, std::string> analyzer_params;
+    auto text = schema->AddDebugVarcharField(FieldName("text"),
+                                             DataType::VARCHAR,
+                                             64,
+                                             true,
+                                             true,
+                                             true,
+                                             analyzer_params,
+                                             std::nullopt);
+    schema->set_primary_field_id(pk);
+
+    storage::text_test::TextPublicationFixture fixture;
+    const auto stats = fixture.Publish(false);
+    auto load_config = fixture.LoadConfig(stats, false);
+    for (const bool lazy_enabled : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "lazy=" << lazy_enabled);
+        LazyIndexSlotConfigGuard guard(lazy_enabled);
+        auto info = std::make_shared<proto::indexcgo::LoadTextIndexInfo>();
+        info->set_collectionid(1);
+        info->set_partitionid(2);
+        info->set_fieldid(text.get());
+        info->set_buildid(1000);
+        info->set_version(1);
+        info->set_index_size(stats.MemSize());
+        info->set_enable_mmap(false);
+        info->set_warmup_policy("disable");
+        info->set_load_priority(proto::common::LoadPriority::HIGH);
+        info->set_base_path(
+            load_config.at(STATS_BASE_PATH_KEY).get<std::string>());
+        *info->mutable_schema() = schema->operator[](text).ToProto();
+        for (const auto& file : stats.Files()) {
+            info->add_files(file.file_name);
+        }
+
+        auto segment = CreateSealedSegment(schema, empty_index_meta, 3);
+        auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+        ASSERT_NE(sealed, nullptr);
+        proto::segcore::SegmentLoadInfo load_info;
+        load_info.set_segmentid(3);
+        load_info.set_num_of_rows(3);
+        sealed->SetLoadInfo(load_info);
+        sealed->TestLoadTextIndexFromFiles(info);
+        info.reset();  // A lazy factory must own its load metadata.
+
+        auto snapshot = sealed->TestGetPublishedStateSnapshot();
+        ASSERT_NE(snapshot, nullptr);
+        const auto registrations = sealed->IndexRegistrations(text);
+        ASSERT_EQ(registrations.size(), 1);
+        EXPECT_EQ(registrations.front().kind, IndexKind::Text);
+        const auto slots = ResolvedIndexes(snapshot->runtime->indexes);
+        ASSERT_EQ(slots.size(), lazy_enabled ? 0 : 1);
+        // Resolve the optional lazy factory before measuring request creation.
+        auto initial_reader =
+            sealed->CreateIndexReader(nullptr, registrations.front().key);
+        OpContext query_context;
+        auto pin = sealed->CreateIndexReader(&query_context,
+                                             registrations.front().key);
+        EXPECT_EQ(query_context.storage_usage.scanned_cold_bytes.load(), 0);
+        ASSERT_TRUE(pin);
+        const auto* reader =
+            dynamic_cast<const index::ITextMatchReader*>(pin.get());
+        ASSERT_NE(reader, nullptr);
+        const auto matches = reader->MatchQuery("alpha", 1);
+        EXPECT_GT(query_context.storage_usage.scanned_cold_bytes.load(), 0);
+        ASSERT_EQ(matches.size(), 3);
+        EXPECT_TRUE(matches[0]);
+        EXPECT_FALSE(matches[1]);
+        EXPECT_FALSE(matches[2]);
+        ASSERT_EQ(ResolvedIndexes(snapshot->runtime->indexes).size(), 1);
+    }
+}
 
 const int64_t ROW_COUNT = 2 * 1000;
 const int64_t BIAS = 1000;
@@ -592,8 +1788,7 @@ TEST(Sealed, CreateTextIndexFromNullableScalarIndexRawData) {
     load_info.field_type = DataType::VARCHAR;
     load_info.index_params = GenIndexParams(scalar_index.get());
     SetTestIndexMetadata(load_info, *scalar_index, index::families::kSort);
-    load_info.cache_index =
-        CreateTestCacheIndex("nullable-text", std::move(scalar_index));
+    load_info.index = CreateTestIndex("nullable-text", std::move(scalar_index));
 
     auto dataset = DataGen(schema, values.size());
     auto segment = CreateSealedSegment(schema, empty_index_meta, 51599);
@@ -602,7 +1797,7 @@ TEST(Sealed, CreateTextIndexFromNullableScalarIndexRawData) {
     segment->LoadIndex(load_info);
 
     ASSERT_NO_THROW(segment->CreateTextIndex(text_fid));
-    auto text_index = PinTestTextIndex(*segment, text_fid);
+    auto text_index = CreateTestTextReader(*segment, text_fid);
     ASSERT_TRUE(text_index);
     const auto* null_reader =
         dynamic_cast<const index::INullReader*>(text_index.get());
@@ -702,7 +1897,7 @@ TEST(Sealed, without_predicate) {
     searchInfo.metric_type_ = knowhere::metric::L2;
     searchInfo.search_params_ = search_conf;
     SearchResult result;
-    vec_index->Search(query_dataset, searchInfo, nullptr, nullptr, result);
+    vec_index->Search(query_dataset, searchInfo, nullptr, result);
     auto ref_result = SearchResultToJson(result);
 
     LoadIndexInfo load_info{};
@@ -710,7 +1905,7 @@ TEST(Sealed, without_predicate) {
     load_info.index_params = GenIndexParams(indexing.get());
     SetTestIndexMetadata(load_info, *indexing, index::families::kVectorMem);
     load_info.field_type = indexing->ValueType();
-    load_info.cache_index = CreateTestCacheIndex("test", std::move(indexing));
+    load_info.index = CreateTestIndex("test", std::move(indexing));
     load_info.index_params["metric_type"] = "L2";
 
     // load index for vec field, load raw data for scalar field
@@ -787,7 +1982,7 @@ TEST(Sealed, without_search_ef_less_than_limit) {
     load_info.index_params = GenIndexParams(indexing.get());
     SetTestIndexMetadata(load_info, *indexing, index::families::kVectorMem);
     load_info.field_type = indexing->ValueType();
-    load_info.cache_index = CreateTestCacheIndex("test", std::move(indexing));
+    load_info.index = CreateTestIndex("test", std::move(indexing));
     load_info.index_params["metric_type"] = "L2";
 
     // load index for vec field, load raw data for scalar field
@@ -884,14 +2079,14 @@ TEST(Sealed, with_predicate) {
     searchInfo.metric_type_ = knowhere::metric::L2;
     searchInfo.search_params_ = search_conf;
     SearchResult result;
-    vec_index->Search(query_dataset, searchInfo, nullptr, nullptr, result);
+    vec_index->Search(query_dataset, searchInfo, nullptr, result);
 
     LoadIndexInfo load_info{};
     load_info.field_id = fake_id.get();
     load_info.index_params = GenIndexParams(indexing.get());
     SetTestIndexMetadata(load_info, *indexing, index::families::kVectorMem);
     load_info.field_type = indexing->ValueType();
-    load_info.cache_index = CreateTestCacheIndex("test", std::move(indexing));
+    load_info.index = CreateTestIndex("test", std::move(indexing));
     load_info.index_params["metric_type"] = "L2";
 
     // load index for vec field, load raw data for scalar field
@@ -968,8 +2163,7 @@ TEST(Sealed, with_predicate_filter_all) {
     load_info.index_params = GenIndexParams(ivf_indexing.get());
     SetTestIndexMetadata(load_info, *ivf_indexing, index::families::kVectorMem);
     load_info.field_type = ivf_indexing->ValueType();
-    load_info.cache_index =
-        CreateTestCacheIndex("test", std::move(ivf_indexing));
+    load_info.index = CreateTestIndex("test", std::move(ivf_indexing));
     load_info.index_params["metric_type"] = "L2";
 
     // load index for vec field, load raw data for scalar field
@@ -1008,8 +2202,7 @@ TEST(Sealed, with_predicate_filter_all) {
     SetTestIndexMetadata(
         hnsw_load_info, *hnsw_indexing, index::families::kVectorMem);
     hnsw_load_info.field_type = hnsw_indexing->ValueType();
-    hnsw_load_info.cache_index =
-        CreateTestCacheIndex("test", std::move(hnsw_indexing));
+    hnsw_load_info.index = CreateTestIndex("test", std::move(hnsw_indexing));
     hnsw_load_info.index_params["metric_type"] = "L2";
 
     // load index for vec field, load raw data for scalar field
@@ -1061,8 +2254,8 @@ TEST(Sealed, SegmentInterfaceIsIndexRefineEnabledPropagatesOpContext) {
     load_info.index_params = GenIndexParams(indexing.get());
     SetTestIndexMetadata(load_info, *indexing, index::families::kVectorMem);
     load_info.field_type = indexing->ValueType();
-    load_info.cache_index =
-        CreateTestCacheIndex("test", std::move(indexing), &observed_ctx);
+    load_info.index =
+        CreateTestIndex("test", std::move(indexing), &observed_ctx);
     load_info.index_params["metric_type"] = "L2";
 
     auto sealed_segment = CreateSealedWithFieldDataLoaded(schema, dataset);
@@ -1114,8 +2307,8 @@ TEST(Sealed, SegmentInterfaceCalcDistByIDsPropagatesOpContext) {
     load_info.index_params = GenIndexParams(indexing.get());
     SetTestIndexMetadata(load_info, *indexing, index::families::kVectorMem);
     load_info.field_type = indexing->ValueType();
-    load_info.cache_index =
-        CreateTestCacheIndex("test", std::move(indexing), &observed_ctx);
+    load_info.index =
+        CreateTestIndex("test", std::move(indexing), &observed_ctx);
     load_info.index_params["metric_type"] = "L2";
 
     auto sealed_segment = CreateSealedWithFieldDataLoaded(schema, dataset);
@@ -1209,13 +2402,13 @@ TEST(Sealed, LoadFieldData) {
     vec_info.index_params = GenIndexParams(indexing.get());
     SetTestIndexMetadata(vec_info, *indexing, index::families::kVectorMem);
     vec_info.field_type = indexing->ValueType();
-    vec_info.cache_index = CreateTestCacheIndex("test", std::move(indexing));
+    vec_info.index = CreateTestIndex("test", std::move(indexing));
     vec_info.index_params["metric_type"] = knowhere::metric::L2;
     segment->LoadIndex(vec_info);
 
     ASSERT_EQ(segment->num_chunk(fakevec_id), 1);
-    ASSERT_EQ(segment->IndexCapability(double_id).entries().size(), 0);
-    ASSERT_EQ(segment->IndexCapability(str_id).entries().size(), 0);
+    ASSERT_TRUE(segment->IndexRegistrations(double_id).empty());
+    ASSERT_TRUE(segment->IndexRegistrations(str_id).empty());
     auto chunk_span1 = segment->chunk_data<int64_t>(nullptr, counter_id, 0);
     auto chunk_span2 = segment->chunk_data<double>(nullptr, double_id, 0);
     auto chunk_span3 =
@@ -1352,13 +2545,13 @@ TEST(Sealed, ClearData) {
     vec_info.index_params = GenIndexParams(indexing.get());
     SetTestIndexMetadata(vec_info, *indexing, index::families::kVectorMem);
     vec_info.field_type = indexing->ValueType();
-    vec_info.cache_index = CreateTestCacheIndex("test", std::move(indexing));
+    vec_info.index = CreateTestIndex("test", std::move(indexing));
     vec_info.index_params["metric_type"] = knowhere::metric::L2;
     segment->LoadIndex(vec_info);
 
     ASSERT_EQ(segment->num_chunk(fakevec_id), 1);
-    ASSERT_EQ(segment->IndexCapability(double_id).entries().size(), 0);
-    ASSERT_EQ(segment->IndexCapability(str_id).entries().size(), 0);
+    ASSERT_TRUE(segment->IndexRegistrations(double_id).empty());
+    ASSERT_TRUE(segment->IndexRegistrations(str_id).empty());
     auto chunk_span1 = segment->chunk_data<int64_t>(nullptr, counter_id, 0);
     auto chunk_span2 = segment->chunk_data<double>(nullptr, double_id, 0);
     auto chunk_span3 =
@@ -1440,13 +2633,13 @@ TEST(Sealed, LoadFieldDataMmap) {
     vec_info.index_params = GenIndexParams(indexing.get());
     SetTestIndexMetadata(vec_info, *indexing, index::families::kVectorMem);
     vec_info.field_type = indexing->ValueType();
-    vec_info.cache_index = CreateTestCacheIndex("test", std::move(indexing));
+    vec_info.index = CreateTestIndex("test", std::move(indexing));
     vec_info.index_params["metric_type"] = knowhere::metric::L2;
     segment->LoadIndex(vec_info);
 
     ASSERT_EQ(segment->num_chunk(fakevec_id), 1);
-    ASSERT_EQ(segment->IndexCapability(double_id).entries().size(), 0);
-    ASSERT_EQ(segment->IndexCapability(str_id).entries().size(), 0);
+    ASSERT_TRUE(segment->IndexRegistrations(double_id).empty());
+    ASSERT_TRUE(segment->IndexRegistrations(str_id).empty());
     auto chunk_span1 = segment->chunk_data<int64_t>(nullptr, counter_id, 0);
     auto chunk_span2 = segment->chunk_data<double>(nullptr, double_id, 0);
     auto chunk_span3 =
@@ -1484,7 +2677,7 @@ TEST(Sealed, LoadPkScalarIndex) {
     auto index = GenScalarIndexing<int64_t>(N, pk_data.data());
     pk_index.index_params = GenIndexParams(index.get());
     SetTestIndexMetadata(pk_index, *index, index::families::kSort);
-    pk_index.cache_index = CreateTestCacheIndex("test", std::move(index));
+    pk_index.index = CreateTestIndex("test", std::move(index));
     segment->LoadIndex(pk_index);
 }
 
@@ -1534,7 +2727,7 @@ TEST(Sealed, LoadScalarIndex) {
     vec_info.field_type = DataType::VECTOR_FLOAT;
     vec_info.index_params = GenIndexParams(indexing.get());
     SetTestIndexMetadata(vec_info, *indexing, index::families::kVectorMem);
-    vec_info.cache_index = CreateTestCacheIndex("test", std::move(indexing));
+    vec_info.index = CreateTestIndex("test", std::move(indexing));
     vec_info.index_params["metric_type"] = knowhere::metric::L2;
     segment->LoadIndex(vec_info);
 
@@ -1546,7 +2739,7 @@ TEST(Sealed, LoadScalarIndex) {
     auto index = GenScalarIndexing<int64_t>(N, counter_data.data());
     counter_index.index_params = GenIndexParams(index.get());
     SetTestIndexMetadata(counter_index, *index, index::families::kSort);
-    counter_index.cache_index = CreateTestCacheIndex("test", std::move(index));
+    counter_index.index = CreateTestIndex("test", std::move(index));
     segment->LoadIndex(counter_index);
 
     LoadIndexInfo double_index{};
@@ -1557,7 +2750,7 @@ TEST(Sealed, LoadScalarIndex) {
     auto temp1 = GenScalarIndexing<double>(N, double_data.data());
     double_index.index_params = GenIndexParams(temp1.get());
     SetTestIndexMetadata(double_index, *temp1, index::families::kSort);
-    double_index.cache_index = CreateTestCacheIndex("test", std::move(temp1));
+    double_index.index = CreateTestIndex("test", std::move(temp1));
     segment->LoadIndex(double_index);
 
     LoadIndexInfo nothing_index{};
@@ -1568,7 +2761,7 @@ TEST(Sealed, LoadScalarIndex) {
     auto temp2 = GenScalarIndexing<int32_t>(N, nothing_data.data());
     nothing_index.index_params = GenIndexParams(temp2.get());
     SetTestIndexMetadata(nothing_index, *temp2, index::families::kSort);
-    nothing_index.cache_index = CreateTestCacheIndex("test", std::move(temp2));
+    nothing_index.index = CreateTestIndex("test", std::move(temp2));
     segment->LoadIndex(nothing_index);
 
     auto sr = segment->Search(plan.get(),
@@ -1581,7 +2774,7 @@ TEST(Sealed, LoadScalarIndex) {
     std::cout << json.dump(1);
 }
 
-TEST(Sealed, BulkSubscriptSkipsPinIndexWhenIndexHasNoRawData) {
+TEST(Sealed, BulkSubscriptSkipsReaderCreationWhenIndexHasNoRawData) {
     size_t N = ROW_COUNT;
     auto schema = std::make_shared<Schema>();
     auto counter_id = schema->AddDebugField("counter", DataType::INT64);
@@ -1594,8 +2787,8 @@ TEST(Sealed, BulkSubscriptSkipsPinIndexWhenIndexHasNoRawData) {
     auto segment = CreateSealedWithFieldDataLoaded(schema, dataset);
 
     // Load a scalar index whose metadata reports no raw data (as INVERTED
-    // does). TestIndexTranslator records the OpContext when the index is
-    // actually materialized, so we can assert bulk_subscript never pins it.
+    // does). ContextObservingIndex records the OpContext when a reader is
+    // actually materialized, so we can assert bulk_subscript never creates one.
     auto index = BuildTestScalarIndex<double>(
         index::families::kInverted, N, double_col.data());
     milvus::OpContext* observed_ctx = nullptr;
@@ -1607,8 +2800,7 @@ TEST(Sealed, BulkSubscriptSkipsPinIndexWhenIndexHasNoRawData) {
     load_info.load_resource_request.emplace();
     load_info.load_resource_request->has_raw_data = false;
     SetTestIndexMetadata(load_info, *index, index::families::kInverted);
-    load_info.cache_index =
-        CreateTestCacheIndex("test", std::move(index), &observed_ctx);
+    load_info.index = CreateTestIndex("test", std::move(index), &observed_ctx);
     segment->LoadIndex(load_info);
     ASSERT_TRUE(segment->HasIndex(double_id));
 
@@ -2155,7 +3347,7 @@ TEST(Sealed, GetVector) {
     vec_info.index_params = GenIndexParams(indexing.get());
     SetTestIndexMetadata(vec_info, *indexing, index::families::kVectorMem);
     vec_info.field_type = indexing->ValueType();
-    vec_info.cache_index = CreateTestCacheIndex("test", std::move(indexing));
+    vec_info.index = CreateTestIndex("test", std::move(indexing));
     vec_info.index_params["metric_type"] = knowhere::metric::L2;
     segment_sealed->LoadIndex(vec_info);
 
@@ -2242,8 +3434,7 @@ TEST(Sealed, LoadArrayFieldDataWhenIndexHasRawData) {
     request.has_raw_data = true;
     array_index.load_resource_request = request;
     SetTestIndexMetadata(array_index, *indexing, index::families::kSort);
-    array_index.cache_index =
-        CreateTestCacheIndex("array_raw_index", std::move(indexing));
+    array_index.index = CreateTestIndex("array_raw_index", std::move(indexing));
     segment->LoadIndex(array_index);
 
     auto ids_ds = GenRandomIds(N);
@@ -2790,7 +3981,7 @@ TEST_P(SealedVectorArrayTest, SearchVectorArray) {
     // create field data
     std::string root_path = TestLocalPath;
     auto storage_config = gen_local_storage_config(root_path);
-    auto cm = CreateChunkManager(storage_config);
+    auto cm = storage::CreateChunkManager(storage_config);
     auto fs = milvus::storage::InitArrowFileSystem(storage_config);
     auto vec_array_col = dataset.get_col<VectorFieldProto>(array_vec);
     std::vector<milvus::VectorArray> vector_arrays;
@@ -2898,7 +4089,7 @@ TEST_P(SealedVectorArrayTest, SearchVectorArray) {
     searchInfo.metric_type_ = metric_type;
     searchInfo.search_params_ = search_conf;
     SearchResult result;
-    vec_index->Search(query_dataset, searchInfo, nullptr, nullptr, result);
+    vec_index->Search(query_dataset, searchInfo, nullptr, result);
     auto ref_result = SearchResultToJson(result);
     std::cout << ref_result.dump(1) << std::endl;
     EXPECT_EQ(result.total_nq_, 2);
@@ -2976,8 +4167,8 @@ TEST_P(SealedVectorArrayTest, SearchVectorArray) {
         load_info.index_params = GenIndexParams(emb_list_hnsw_index.get());
         SetTestIndexMetadata(
             load_info, *emb_list_hnsw_index, index::families::kVectorMem);
-        load_info.cache_index =
-            CreateTestCacheIndex("test", std::move(emb_list_hnsw_index));
+        load_info.index =
+            CreateTestIndex("test", std::move(emb_list_hnsw_index));
         load_info.index_params["metric_type"] = metric_type;
 
         sealed_segment->DropFieldData(array_vec);
@@ -3070,7 +4261,7 @@ TEST_P(SealedVectorArrayTest, DISABLED_BulkSubscriptVectorArrayFromIndex) {
     // prepare field data and binlog
     std::string root_path = TestLocalPath;
     auto storage_config = gen_local_storage_config(root_path);
-    auto cm = CreateChunkManager(storage_config);
+    auto cm = storage::CreateChunkManager(storage_config);
     auto fs = milvus::storage::InitArrowFileSystem(storage_config);
     auto vec_array_col = dataset.get_col<VectorFieldProto>(array_vec);
     std::vector<milvus::VectorArray> vector_arrays;
@@ -3133,8 +4324,7 @@ TEST_P(SealedVectorArrayTest, DISABLED_BulkSubscriptVectorArrayFromIndex) {
     load_info.index_params = GenIndexParams(emb_list_hnsw_index.get());
     SetTestIndexMetadata(
         load_info, *emb_list_hnsw_index, index::families::kVectorMem);
-    load_info.cache_index =
-        CreateTestCacheIndex("test", std::move(emb_list_hnsw_index));
+    load_info.index = CreateTestIndex("test", std::move(emb_list_hnsw_index));
     load_info.index_params["metric_type"] = metric_type;
 
     segment->DropFieldData(array_vec);
@@ -3270,7 +4460,7 @@ TEST(SealedVectorArrayNullable,
 
     std::string root_path = TestLocalPath;
     auto storage_config = gen_local_storage_config(root_path);
-    auto cm = CreateChunkManager(storage_config);
+    auto cm = storage::CreateChunkManager(storage_config);
     auto fs = milvus::storage::InitArrowFileSystem(storage_config);
     auto field_data = storage::CreateFieldData(
         DataType::VECTOR_ARRAY, DataType::VECTOR_FLOAT, true, dim);
@@ -3331,8 +4521,7 @@ TEST(SealedVectorArrayNullable,
     load_info.index_params = GenIndexParams(emb_list_hnsw_index.get());
     SetTestIndexMetadata(
         load_info, *emb_list_hnsw_index, index::families::kVectorMem);
-    load_info.cache_index =
-        CreateTestCacheIndex("test", std::move(emb_list_hnsw_index));
+    load_info.index = CreateTestIndex("test", std::move(emb_list_hnsw_index));
     load_info.index_params["metric_type"] = knowhere::metric::MAX_SIM;
 
     segment->DropFieldData(array_vec);
@@ -3393,7 +4582,7 @@ TEST(SealedVectorArrayNullable,
 
     std::string root_path = TestLocalPath;
     auto storage_config = gen_local_storage_config(root_path);
-    auto cm = CreateChunkManager(storage_config);
+    auto cm = storage::CreateChunkManager(storage_config);
     auto fs = milvus::storage::InitArrowFileSystem(storage_config);
     auto field_data = storage::CreateFieldData(
         DataType::VECTOR_ARRAY, DataType::VECTOR_FLOAT, true, dim);
@@ -3458,8 +4647,7 @@ TEST(SealedVectorArrayNullable,
     load_info.index_params = GenIndexParams(emb_list_hnsw_index.get());
     SetTestIndexMetadata(
         load_info, *emb_list_hnsw_index, index::families::kVectorMem);
-    load_info.cache_index =
-        CreateTestCacheIndex("test", std::move(emb_list_hnsw_index));
+    load_info.index = CreateTestIndex("test", std::move(emb_list_hnsw_index));
     load_info.index_params["metric_type"] = knowhere::metric::MAX_SIM;
 
     segment->DropFieldData(array_vec);
@@ -3514,7 +4702,7 @@ TEST(SealedVectorArrayFallback,
 
     std::string root_path = TestLocalPath;
     auto storage_config = gen_local_storage_config(root_path);
-    auto cm = CreateChunkManager(storage_config);
+    auto cm = storage::CreateChunkManager(storage_config);
     auto fs = milvus::storage::InitArrowFileSystem(storage_config);
     auto vec_array_col = dataset.get_col<VectorFieldProto>(array_vec);
     std::vector<milvus::VectorArray> vector_arrays;
@@ -3588,8 +4776,8 @@ TEST(SealedVectorArrayFallback,
     load_info.index_params = index_params;
     SetTestIndexMetadata(
         load_info, *emb_list_hnsw_sq_index, index::families::kVectorMem);
-    load_info.cache_index =
-        CreateTestCacheIndex("test", std::move(emb_list_hnsw_sq_index));
+    load_info.index =
+        CreateTestIndex("test", std::move(emb_list_hnsw_sq_index));
 
     ASSERT_TRUE(segment->HasFieldData(array_vec));
     segment->LoadIndex(load_info);
@@ -3646,7 +4834,7 @@ TEST_P(SealedVectorArrayTest, DISABLED_BulkSubscriptVectorArrayFromDiskIndex) {
     // prepare field data and binlog
     std::string root_path = TestLocalPath;
     auto storage_config = gen_local_storage_config(root_path);
-    auto cm = CreateChunkManager(storage_config);
+    auto cm = storage::CreateChunkManager(storage_config);
     auto fs = milvus::storage::InitArrowFileSystem(storage_config);
     auto vec_array_col = dataset.get_col<VectorFieldProto>(array_vec);
     std::vector<milvus::VectorArray> vector_arrays;
@@ -3716,8 +4904,7 @@ TEST_P(SealedVectorArrayTest, DISABLED_BulkSubscriptVectorArrayFromDiskIndex) {
         GenIndexParams(loaded_index.get(), index::families::kVectorDisk);
     SetTestIndexMetadata(
         load_info, *loaded_index, index::families::kVectorDisk);
-    load_info.cache_index =
-        CreateTestCacheIndex("test", std::move(loaded_index));
+    load_info.index = CreateTestIndex("test", std::move(loaded_index));
     load_info.index_params["metric_type"] = metric_type;
 
     segment->DropFieldData(array_vec);
@@ -3952,6 +5139,38 @@ TEST(SealedSegmentReopen, LazySchemaReopenDoesNotWaitForReopenMutex) {
     EXPECT_EQ(sealed->TestGetSchemaSnapshot()->get_schema_version(), 300);
 }
 
+TEST(SealedSegmentReopen, ReplayedDeletesSurviveReopen) {
+    auto schema = std::make_shared<Schema>();
+    auto pk_id = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk_id);
+    schema->set_schema_version(100);
+    auto dataset = DataGen(schema, 10);
+    auto segment = CreateSealedWithFieldDataLoaded(schema, dataset);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+
+    auto pks = dataset.get_col<int64_t>(pk_id);
+    auto ids = std::make_unique<IdArray>();
+    ids->mutable_int_id()->add_data(pks[0]);
+    std::vector<Timestamp> timestamps{1000};
+    LoadDeletedRecordInfo deletes = {timestamps.data(), ids.get(), 1};
+    segment->LoadDeletedRecord(deletes);
+    ASSERT_EQ(segment->get_deleted_count(), 1);
+
+    // A later reopen must retain deletes; retrying their application is idempotent.
+    auto next_schema = std::make_shared<Schema>();
+    auto next_pk = next_schema->AddDebugField("pk", DataType::INT64);
+    next_schema->set_primary_field_id(next_pk);
+    next_schema->set_schema_version(101);
+    EXPECT_NO_THROW(sealed->Reopen(next_schema));
+    segment->LoadDeletedRecord(deletes);
+    EXPECT_EQ(segment->get_deleted_count(), 1);
+    BitsetType mask(10, false);
+    auto view = BitsetTypeView(mask);
+    segment->mask_with_delete(view, 10, 2000);
+    EXPECT_EQ(mask.count(), 1);
+}
+
 TEST(SealedSegmentReopen, SchemaOnlyReopenPublishesDefaultFilledState) {
     auto old_schema = std::make_shared<Schema>();
     old_schema->AddDebugField("pk", DataType::INT64);
@@ -4024,6 +5243,102 @@ TEST(SealedSegmentLoad, LoadPublishesDefaultFilledStateAfterCompact) {
     EXPECT_TRUE(sealed->HasFieldData(new_field));
     EXPECT_TRUE(
         sealed->TestGetSegmentLoadInfo()->IsFieldFilledWithDefault(new_field));
+}
+
+TEST(SealedSegmentLoad, StagedIndexCapabilitySkipsUnavailableRawBinlog) {
+    LazyIndexSlotConfigGuard enabled(true);
+    auto& config = SegcoreConfig::default_config();
+    const auto prefer_field_data =
+        config.get_prefer_field_data_when_index_has_raw_data();
+    auto restore_config = folly::makeGuard([&] {
+        config.set_prefer_field_data_when_index_has_raw_data(prefer_field_data);
+    });
+    config.set_prefer_field_data_when_index_has_raw_data(false);
+    auto [schema, scalar] = MakeLazyScalarSchema();
+    auto schema_proto = schema->ToProto();
+    AddWarmupProperty(schema_proto, "warmup.scalarField", "sync");
+    schema = Schema::ParseFrom(schema_proto);
+    const auto dataset = DataGen(schema, 3);
+    const auto raw =
+        PrepareInsertBinlog(kCollectionID,
+                            kPartitionID,
+                            kSegmentID,
+                            dataset,
+                            storage::RemoteChunkManagerSingleton::GetInstance()
+                                .GetRemoteChunkManager());
+    proto::segcore::SegmentLoadInfo target;
+    target.set_segmentid(kSegmentID);
+    target.set_partitionid(kPartitionID);
+    target.set_collectionid(kCollectionID);
+    target.set_num_of_rows(3);
+    target.set_storageversion(1);
+    for (const auto& [field_id, field_info] : raw.field_infos) {
+        if (field_id < START_USER_FIELDID) {
+            continue;
+        }
+        auto* binlog = target.add_binlog_paths();
+        binlog->set_fieldid(field_id);
+        for (size_t i = 0; i < field_info.insert_files.size(); ++i) {
+            auto* file = binlog->add_binlogs();
+            file->set_log_path(field_id == scalar.get()
+                                   ? field_info.insert_files[i] + "-missing"
+                                   : field_info.insert_files[i]);
+            file->set_entries_num(field_info.entries_nums[i]);
+            file->set_memory_size(field_info.memory_sizes[i]);
+        }
+    }
+    auto* index = target.add_index_infos();
+    index->set_fieldid(scalar.get());
+    index->set_indexid(8001);
+    index->set_buildid(8001);
+    index->set_current_scalar_index_version(3);
+    index->add_index_file_paths("/lazy-index-not-pinned");
+    auto* param = index->add_index_params();
+    param->set_key(milvus::index::INDEX_TYPE);
+    param->set_value(milvus::index::ASCENDING_SORT);
+    param = index->add_index_params();
+    param->set_key("warmup");
+    param->set_value("disable");
+    param = index->add_index_params();
+    param->set_key(milvus::LOAD_PRIORITY);
+    param->set_value("HIGH");
+    auto segment = CreateSealedSegment(schema);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    sealed->SetLoadInfo(target);
+    milvus::tracer::TraceContext trace_ctx{};
+    OpContext context;
+    ASSERT_NO_THROW(sealed->Load(trace_ctx, &context));
+    EXPECT_TRUE(sealed->HasIndex(scalar));
+    EXPECT_FALSE(sealed->HasFieldData(scalar));
+
+    target.mutable_index_infos(0)->set_indexid(8002);
+    target.mutable_index_infos(0)->set_buildid(8002);
+    for (auto& binlog : *target.mutable_binlog_paths()) {
+        if (binlog.fieldid() == scalar.get()) {
+            binlog.mutable_binlogs(0)->set_log_path("/replacement-raw-missing");
+        }
+    }
+    ASSERT_NO_THROW(sealed->Reopen(&context, target));
+    EXPECT_TRUE(sealed->HasIndex(scalar));
+    EXPECT_FALSE(sealed->HasFieldData(scalar));
+
+    // A retained persisted index still supplies raw data when only binlogs change.
+    for (auto& binlog : *target.mutable_binlog_paths()) {
+        if (binlog.fieldid() == scalar.get()) {
+            binlog.mutable_binlogs(0)->set_log_path(
+                "/retained-index-raw-missing");
+        }
+    }
+    ASSERT_NO_THROW(sealed->Reopen(&context, target));
+    EXPECT_TRUE(sealed->HasIndex(scalar));
+    EXPECT_FALSE(sealed->HasFieldData(scalar));
+
+    // Without the target index, the missing raw data must fail the reopen.
+    const auto before = sealed->TestGetPublishedStateSnapshot();
+    target.clear_index_infos();
+    EXPECT_THROW(sealed->Reopen(&context, target), std::exception);
+    EXPECT_EQ(sealed->TestGetPublishedStateSnapshot(), before);
 }
 
 TEST(SealedSegmentReopen, SchemaAwareReopenDiscardsOlderSchema) {
@@ -4204,6 +5519,197 @@ TEST(SealedSegmentReopen, SchemaOnlyReopenPreservesCreatedTextIndexState) {
     auto snapshot = sealed->TestGetLoadInfoSnapshot();
     EXPECT_TRUE(snapshot->HasTextIndexCreated(text_fid));
     EXPECT_TRUE(snapshot->HasFieldInSchema(new_field));
+}
+
+TEST(SealedSegmentReopen, TextBuildUsesPlannedDataPreparation) {
+    auto& middle = ThreadPools::GetExecutor(ThreadPoolPriority::MIDDLE);
+    const auto previous_threads = middle.numThreads();
+    middle.setNumThreads(1);
+    auto restore_threads =
+        folly::makeGuard([&] { middle.setNumThreads(previous_threads); });
+    enum class TextSource { Existing, Load, FillDefault };
+    for (const auto preparation :
+         {TextSource::Existing, TextSource::Load, TextSource::FillDefault}) {
+        SCOPED_TRACE(static_cast<int>(preparation));
+        auto make_schema = [](bool with_text, int64_t version) {
+            auto schema = std::make_shared<Schema>();
+            const auto pk = schema->AddDebugField("pk", DataType::INT64);
+            schema->set_primary_field_id(pk);
+            schema->set_schema_version(version);
+            if (with_text) {
+                DefaultValueType default_value;
+                default_value.set_string_data("omega");
+                std::map<std::string, std::string> analyzer_params;
+                schema->AddDebugVarcharField(FieldName("text"),
+                                             DataType::VARCHAR,
+                                             64,
+                                             false,
+                                             true,
+                                             true,
+                                             analyzer_params,
+                                             default_value);
+            }
+            return schema;
+        };
+        const FieldId text(101);
+        const auto initial_schema =
+            make_schema(preparation != TextSource::FillDefault, 100);
+        const auto target_schema = make_schema(true, 200);
+        constexpr int64_t rows = 4;
+        auto dataset = DataGen(target_schema, rows);
+        for (auto& field : *dataset.raw_->mutable_fields_data()) {
+            if (field.field_id() == text.get()) {
+                auto* values = field.mutable_scalars()->mutable_string_data();
+                for (int i = 0; i < values->data_size(); ++i) {
+                    values->set_data(i, "alpha");
+                }
+            }
+        }
+        auto cm = storage::RemoteChunkManagerSingleton::GetInstance()
+                      .GetRemoteChunkManager();
+        const auto raw_load = PrepareInsertBinlog(
+            kCollectionID, kPartitionID, kSegmentID, dataset, cm);
+        auto initial_load = raw_load;
+        if (preparation != TextSource::Existing) {
+            initial_load.field_infos.erase(text.get());
+        }
+        auto segment = CreateSealedSegment(initial_schema);
+        auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+        ASSERT_NE(sealed, nullptr);
+        sealed->LoadFieldData(initial_load);
+        proto::segcore::SegmentLoadInfo previous;
+        previous.set_segmentid(kSegmentID);
+        previous.set_collectionid(kCollectionID);
+        previous.set_partitionid(kPartitionID);
+        previous.set_num_of_rows(rows);
+        previous.set_storageversion(1);
+        auto add_binlog = [](auto& proto, int64_t id, const auto& info) {
+            auto* binlog = proto.add_binlog_paths();
+            binlog->set_fieldid(id);
+            for (size_t i = 0; i < info.insert_files.size(); ++i) {
+                auto* file = binlog->add_binlogs();
+                file->set_log_path(info.insert_files[i]);
+                file->set_entries_num(info.entries_nums[i]);
+                file->set_log_size(info.memory_sizes[i]);
+            }
+        };
+        for (const auto& [id, info] : initial_load.field_infos) {
+            // The planner must preserve direct-loaded columns absent from metadata.
+            if (id != text.get()) {
+                add_binlog(previous, id, info);
+            }
+        }
+        sealed->SetLoadInfo(previous);
+        const auto before = sealed->TestGetPublishedStateSnapshot();
+        auto target = previous;
+        if (preparation == TextSource::Load) {
+            add_binlog(target, text.get(), raw_load.field_infos.at(text.get()));
+        }
+        OpContext context;
+        ASSERT_NO_THROW(sealed->Reopen(&context, target, target_schema));
+        const auto after = sealed->TestGetPublishedStateSnapshot();
+        EXPECT_TRUE(after->load_info->HasTextIndexCreated(text));
+        EXPECT_FALSE(before->load_info->HasTextIndexCreated(text));
+        if (preparation == TextSource::Existing) {
+            EXPECT_EQ(before->runtime->fields.at(text),
+                      after->runtime->fields.at(text));
+        }
+        const auto pin = CreateTestTextReader(*sealed, text);
+        ASSERT_TRUE(pin);
+        const auto* reader =
+            dynamic_cast<const index::ITextMatchReader*>(pin.get());
+        ASSERT_NE(reader, nullptr);
+        const auto matches = reader->MatchQuery(
+            preparation == TextSource::FillDefault ? "omega" : "alpha", 1);
+        EXPECT_EQ(matches.size(), rows);
+        EXPECT_EQ(matches.count(), rows);
+    }
+}
+
+TEST(SealedSegmentReopen, FailedFieldLoadDoesNotPublishAndCanRetry) {
+    const FieldId pk(100);
+    const FieldId first(101);
+    const FieldId second(102);
+    proto::schema::CollectionSchema schema_proto;
+    for (const auto field_id : {pk, first, second}) {
+        auto* field = schema_proto.add_fields();
+        field->set_fieldid(field_id.get());
+        field->set_name("field_" + std::to_string(field_id.get()));
+        field->set_data_type(proto::schema::DataType::Int64);
+        field->set_is_primary_key(field_id == pk);
+    }
+    // The missing file must be read during Reopen, not deferred until a query.
+    AddWarmupProperty(schema_proto, "warmup.scalarField", "sync");
+    auto schema = Schema::ParseFrom(schema_proto);
+    constexpr int64_t rows = 4;
+    auto dataset = DataGen(schema, rows);
+    auto cm = storage::RemoteChunkManagerSingleton::GetInstance()
+                  .GetRemoteChunkManager();
+    const auto raw = PrepareInsertBinlog(
+        kCollectionID, kPartitionID, kSegmentID, dataset, cm);
+    auto initial = raw;
+    ASSERT_EQ(initial.field_infos.erase(TimestampFieldID.get()), 1);
+    initial.field_infos.erase(first.get());
+    initial.field_infos.erase(second.get());
+    auto segment = CreateSealedSegment(schema);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    sealed->LoadFieldData(initial);
+    proto::segcore::SegmentLoadInfo previous;
+    previous.set_segmentid(kSegmentID);
+    previous.set_collectionid(kCollectionID);
+    previous.set_partitionid(kPartitionID);
+    previous.set_num_of_rows(rows);
+    previous.set_storageversion(1);
+    auto add_binlog = [](auto& proto, int64_t field, const auto& info) {
+        auto* binlog = proto.add_binlog_paths();
+        binlog->set_fieldid(field);
+        for (size_t i = 0; i < info.insert_files.size(); ++i) {
+            auto* file = binlog->add_binlogs();
+            file->set_log_path(info.insert_files[i]);
+            file->set_entries_num(info.entries_nums[i]);
+            file->set_log_size(info.memory_sizes[i]);
+        }
+    };
+    for (const auto& [field, info] : initial.field_infos) {
+        add_binlog(previous, field, info);
+    }
+    sealed->SetLoadInfo(previous);
+    ASSERT_EQ(sealed->TestResolveFieldDataWarmupPolicy(
+                  second, *sealed->TestGetLoadInfoSnapshot(), schema),
+              "sync");
+    const auto before = sealed->TestGetPublishedStateSnapshot();
+    const auto memory_before = sealed->GetMemoryUsageInBytes();
+    auto good_target = previous;
+    add_binlog(good_target,
+               TimestampFieldID.get(),
+               raw.field_infos.at(TimestampFieldID.get()));
+    add_binlog(good_target, first.get(), raw.field_infos.at(first.get()));
+    add_binlog(good_target, second.get(), raw.field_infos.at(second.get()));
+    auto bad_target = good_target;
+    // Timestamp accounting and successful field work must stay staged even
+    // when another field job fails.
+    auto* invalid =
+        bad_target.mutable_binlog_paths(bad_target.binlog_paths_size() - 1);
+    invalid->mutable_binlogs(0)->set_log_path(
+        raw.field_infos.at(second.get()).insert_files.front() + "-missing");
+    OpContext context;
+    EXPECT_THROW(sealed->Reopen(&context, bad_target), std::exception);
+    EXPECT_EQ(sealed->TestGetPublishedStateSnapshot(), before);
+    EXPECT_EQ(sealed->GetMemoryUsageInBytes(), memory_before);
+    EXPECT_EQ(before->runtime->fields.count(first), 0);
+    EXPECT_EQ(before->runtime->fields.count(second), 0);
+
+    ASSERT_NO_THROW(sealed->Reopen(&context, good_target));
+    const auto after = sealed->TestGetPublishedStateSnapshot();
+    EXPECT_NE(after, before);
+    ASSERT_NE(after->runtime->timestamps, nullptr);
+    EXPECT_GE(sealed->GetMemoryUsageInBytes(),
+              memory_before + sizeof(Timestamp) * rows);
+    EXPECT_EQ(after->runtime->fields.at(first)->NumRows(), rows);
+    EXPECT_EQ(after->runtime->fields.at(second)->NumRows(), rows);
+    EXPECT_EQ(before->runtime->fields.count(first), 0);
+    EXPECT_EQ(before->runtime->fields.count(second), 0);
 }
 
 // Reproducer for issue #49076.
@@ -4400,7 +5906,7 @@ TEST(SealedSegmentCowState, StagedTextIndexIsInvisibleBeforePublish) {
             published_before->runtime->indexes, text, index::families::kText)
             .size(),
         0);
-    EXPECT_FALSE(PinTestTextIndex(*sealed, text));
+    EXPECT_FALSE(CreateTestTextReader(*sealed, text));
     EXPECT_FALSE(sealed->TestGetLoadInfoSnapshot()->HasTextIndexCreated(text));
 }
 
@@ -4438,8 +5944,12 @@ TEST(SealedSegmentCowState, PublishedTextIndexFollowsSnapshotLifetime) {
               1);
     EXPECT_TRUE(published_with_index->load_info->HasTextIndexCreated(text));
 
-    auto old_pin = PinTestTextIndex(*sealed, text);
+    auto old_pin = CreateTestTextReader(*sealed, text);
     ASSERT_NE(old_pin.get(), nullptr);
+
+    // The completed translator transfers once; subsequent pins reuse its cell.
+    auto second_pin = CreateTestTextReader(*sealed, text);
+    ASSERT_NE(second_pin.get(), nullptr);
 
     auto new_schema = std::make_shared<Schema>();
     auto new_pk = new_schema->AddDebugField("pk", DataType::INT64);
@@ -4453,7 +5963,7 @@ TEST(SealedSegmentCowState, PublishedTextIndexFollowsSnapshotLifetime) {
                                index::families::kText)
                   .size(),
               0);
-    EXPECT_FALSE(PinTestTextIndex(*sealed, text));
+    EXPECT_FALSE(CreateTestTextReader(*sealed, text));
     EXPECT_NE(old_pin.get(), nullptr);
     EXPECT_EQ(TestIndexEntries(published_with_index->runtime->indexes,
                                text,
@@ -4508,7 +6018,7 @@ TEST(SealedSegmentCowState, ReopenNextStateMustNotInheritStaleFieldReadyBit) {
     next_runtime->struct_element_offsets_map.erase(payload);
 
     ChunkedSegmentSealedImpl::StateDelta delta;
-    delta.schema = current->schema;
+    delta.fields = current->fields;
     delta.load_info = current->load_info;
     delta.runtime =
         sealed->TestFreezeRuntimeResourceState(std::move(next_runtime));
@@ -4543,7 +6053,7 @@ TEST(SealedSegmentCowState, ReopenNextStateMustNotInheritStaleVectorIndexBit) {
     ASSERT_FALSE(current->published_index_has_raw_data.at(vec));
 
     ChunkedSegmentSealedImpl::StateDelta delta;
-    delta.schema = current->schema;
+    delta.fields = current->fields;
     delta.load_info = current->load_info;
     delta.runtime = current->runtime;
     delta.commit_ts = current->commit_ts;
@@ -4587,7 +6097,8 @@ TEST(SealedSegmentCowState, DropShrunkHighestFieldStateDoesNotReadPastBitset) {
     ASSERT_TRUE(current->published_index_has_raw_data.count(dropped_vec));
 
     ChunkedSegmentSealedImpl::StateDelta delta;
-    delta.schema = new_schema;
+    delta.fields = std::make_shared<const SealedFieldLayout>(
+        new_schema, LoadScope::FromLegacySchema(*new_schema));
     delta.load_info = std::make_shared<const SegmentLoadInfo>(
         current->load_info->GetProto(), new_schema);
     delta.runtime = current->runtime;
@@ -4637,13 +6148,14 @@ TEST(SealedSegmentCowState, StagedVectorIndexLoadUsesResizedNewSchemaBitset) {
 
     auto current = sealed->TestGetPublishedStateSnapshot();
     ASSERT_EQ(current->index_ready_bitset.size(), 1);
-    ASSERT_FALSE(current->schema->get_fields().count(new_vec));
+    ASSERT_FALSE(current->fields->has_field(new_vec));
 
     auto runtime = sealed->TestCloneMutableRuntimeResourceState();
     auto staged_load_info = std::make_shared<const SegmentLoadInfo>(
         current->load_info->GetProto(), new_schema);
     ChunkedSegmentSealedImpl::StateDelta initial_delta;
-    initial_delta.schema = new_schema;
+    initial_delta.fields = std::make_shared<const SealedFieldLayout>(
+        new_schema, LoadScope::FromLegacySchema(*new_schema));
     initial_delta.load_info = staged_load_info;
     initial_delta.runtime = sealed->TestFreezeRuntimeResourceState(runtime);
     initial_delta.commit_ts = current->commit_ts;
@@ -4667,12 +6179,12 @@ TEST(SealedSegmentCowState, StagedVectorIndexLoadUsesResizedNewSchemaBitset) {
     load_info.index_params["metric_type"] = knowhere::metric::L2;
     SetTestIndexMetadata(load_info, *indexing, index::families::kVectorMem);
     load_info.field_type = indexing->ValueType();
-    load_info.cache_index =
-        CreateTestCacheIndex("staged-vector", std::move(indexing));
+    load_info.index = CreateTestIndex("staged-vector", std::move(indexing));
     load_info.load_resource_request = LoadResourceRequest{0, 0, 0, 0, true};
 
     ChunkedSegmentSealedImpl::StateDelta final_delta;
-    final_delta.schema = new_schema;
+    final_delta.fields = std::make_shared<const SealedFieldLayout>(
+        new_schema, LoadScope::FromLegacySchema(*new_schema));
     final_delta.load_info = staged_load_info;
     final_delta.commit_ts = current->commit_ts;
 
@@ -4688,8 +6200,7 @@ TEST(SealedSegmentCowState, StagedVectorIndexLoadUsesResizedNewSchemaBitset) {
             auto published_after_staged_load =
                 sealed->TestGetPublishedStateSnapshot();
             EXPECT_FALSE(
-                published_after_staged_load->schema->get_fields().count(
-                    new_vec));
+                published_after_staged_load->fields->has_field(new_vec));
             EXPECT_EQ(published_after_staged_load->index_ready_bitset.size(),
                       1);
             EXPECT_FALSE(sealed->TestVectorIndexReady(new_vec));
@@ -4716,7 +6227,7 @@ TEST(SealedSegmentCowState,
     auto current = sealed->TestGetPublishedStateSnapshot();
     ASSERT_NE(current, nullptr);
     ASSERT_LE(current->binlog_index_bitset.size(), 1);
-    ASSERT_FALSE(current->schema->get_fields().count(vec));
+    ASSERT_FALSE(current->fields->has_field(vec));
 
     SegmentLoadInfo staged_load_info(current->load_info->GetProto(),
                                      new_schema);
@@ -4759,6 +6270,7 @@ TEST(SealedSegmentCowState, FieldTranslatorsRequireExplicitMmapWritebackMode) {
                   GroupChunkType,
                   std::unordered_map<FieldId, FieldMeta>,
                   FieldDataInfo,
+                  milvus_storage::ArrowFileSystemPtr,
                   std::vector<std::string>,
                   std::vector<milvus_storage::RowGroupMetadataVector>,
                   bool,
@@ -4770,7 +6282,7 @@ TEST(SealedSegmentCowState, FieldTranslatorsRequireExplicitMmapWritebackMode) {
 
 TEST(SealedSegmentCowState,
      StagedStorageV2ColumnGroupUsesVectorIndexWarmupForNoIndexVector) {
-    auto async_load_guard = SetStorageV2AsyncLoadForTest(false);
+    auto async_load_guard = SetLoadAsyncReadForTest(false);
     auto schema = CreateWarmupPolicySchema(/*include_vector=*/true);
     const FieldId vec(kWarmupVectorFieldId);
 
@@ -4801,8 +6313,7 @@ TEST(SealedSegmentCowState,
         {vec},
         segment_load_info,
         schema,
-        std::move(reader),
-        /*eager_load=*/true);
+        std::move(reader));
 
     auto proxy_column = std::dynamic_pointer_cast<ProxyChunkColumn>(column);
     ASSERT_NE(proxy_column, nullptr);
@@ -4812,7 +6323,7 @@ TEST(SealedSegmentCowState,
 
 TEST(SealedSegmentCowState,
      StagedStorageV2ColumnGroupUsesAsyncReaderWhenAsyncEnabled) {
-    auto async_load_guard = SetStorageV2AsyncLoadForTest(true);
+    auto async_load_guard = SetLoadAsyncReadForTest(true);
     auto schema = CreateWarmupPolicySchema(/*include_vector=*/true);
     const FieldId vec(kWarmupVectorFieldId);
 
@@ -4836,15 +6347,14 @@ TEST(SealedSegmentCowState,
         {vec},
         segment_load_info,
         schema,
-        std::move(reader),
-        /*eager_load=*/true);
+        std::move(reader));
 
     EXPECT_NE(std::dynamic_pointer_cast<ProxyChunkColumn>(column), nullptr);
 }
 
 TEST(SealedSegmentCowState,
      StagedStorageV2ColumnGroupPreparesCacheSlotOnMiddlePool) {
-    auto async_load_guard = SetStorageV2AsyncLoadForTest(true);
+    auto async_load_guard = SetLoadAsyncReadForTest(true);
     auto schema = CreateWarmupPolicySchema(/*include_vector=*/true);
     const FieldId vec(kWarmupVectorFieldId);
 
@@ -4873,8 +6383,7 @@ TEST(SealedSegmentCowState,
         {vec},
         segment_load_info,
         schema,
-        std::move(reader),
-        /*eager_load=*/true));
+        std::move(reader)));
 
     EXPECT_NE(chunk_rows_thread, caller_thread);
     EXPECT_TRUE(chunk_rows_thread_name.starts_with("MIDD_SEGC_POOL"))
@@ -4890,7 +6399,7 @@ TEST(SealedSegmentCowState,
             SCOPED_TRACE(::testing::Message() << "lazy=" << lazy_enabled
                                               << ", async=" << async_enabled);
             LazyColumnGroupConfigGuard lazy_group_guard(lazy_enabled);
-            auto async_guard = SetStorageV2AsyncLoadForTest(async_enabled);
+            auto async_guard = SetLoadAsyncReadForTest(async_enabled);
             // The vector belongs to the staged schema, not the published one.
             auto segment = CreateSealedSegment(
                 CreateWarmupPolicySchema(/*include_vector=*/false),
@@ -4927,10 +6436,10 @@ TEST(SealedSegmentCowState,
                 column_groups,
                 std::make_shared<milvus_storage::api::Properties>(),
                 {{0, {vec}}},
+                /*lazy_cg_field_ids=*/{},
                 segment_load_info,
                 schema,
-                std::move(reader),
-                /*eager_load=*/true);
+                std::move(reader));
             ASSERT_EQ(columns.size(), 1);
             auto column =
                 std::dynamic_pointer_cast<ProxyChunkColumn>(columns.front());
@@ -4941,7 +6450,7 @@ TEST(SealedSegmentCowState,
             EXPECT_EQ(estimate_calls->load(), lazy_enabled ? 0 : 1);
 
             // An installed factory must keep its mode across config changes.
-            storagev2translator::SetStorageV2AsyncLoadEnabled(!async_enabled);
+            milvus::storage::SetLoadAsyncReadEnabled(!async_enabled);
             SegcoreConfig::default_config().set_lazy_column_group_enabled(
                 !lazy_enabled);
             EXPECT_EQ(column->num_chunks(), 1);
@@ -4977,7 +6486,7 @@ TEST(SealedSegmentCowState, MixedManifestTasksOnlyPreopenRegularReaders) {
     const FieldId pk(kWarmupPkFieldId);
     for (bool async_enabled : {false, true}) {
         SCOPED_TRACE(async_enabled);
-        auto async_guard = SetStorageV2AsyncLoadForTest(async_enabled);
+        auto async_guard = SetLoadAsyncReadForTest(async_enabled);
         auto segment = CreateSealedSegment(schema, nullptr, 1009);
         auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
         ASSERT_NE(sealed, nullptr);
@@ -5007,11 +6516,11 @@ TEST(SealedSegmentCowState, MixedManifestTasksOnlyPreopenRegularReaders) {
         auto columns = sealed->TestStageLoadColumnGroupsWithReader(
             column_groups,
             std::make_shared<milvus_storage::api::Properties>(),
+            /*eager_cg_field_ids=*/{},
             {{0, {vec}}, {0, {pk}}},
             load_info,
             schema,
-            std::move(reader),
-            /*eager_load=*/false);
+            std::move(reader));
         ASSERT_EQ(columns.size(), 2);
         auto lazy = std::dynamic_pointer_cast<ProxyChunkColumn>(columns[0]);
         auto regular = std::dynamic_pointer_cast<ProxyChunkColumn>(columns[1]);
@@ -5026,6 +6535,60 @@ TEST(SealedSegmentCowState, MixedManifestTasksOnlyPreopenRegularReaders) {
         EXPECT_EQ(lazy->DataByteSize(), 1);
         EXPECT_EQ(open_calls->load(), 2);
         EXPECT_EQ(estimate_calls->load(), 1);
+    }
+}
+
+TEST(SealedSegmentCowState, InterimBuildDoesNotOpenLazyNullableVector) {
+    auto schema = CreateWarmupPolicySchema(/*include_vector=*/true,
+                                           /*nullable_vector=*/true);
+    const FieldId vec(kWarmupVectorFieldId);
+    FieldIndexMeta vector_meta(
+        vec,
+        {{"index_type", knowhere::IndexEnum::INDEX_FAISS_IVFFLAT},
+         {"metric_type", knowhere::metric::L2}},
+        {{"dim", "4"}});
+    auto index_meta = std::make_shared<CollectionIndexMeta>(
+        100000, std::map<FieldId, FieldIndexMeta>{{vec, vector_meta}});
+    auto config = SegcoreConfig::default_config();
+    config.set_lazy_column_group_enabled(true);
+    config.set_enable_interim_segment_index(true);
+    config.set_dense_vector_intermin_index_type(
+        knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC);
+    config.set_nlist(1);
+    constexpr int64_t rows = 64;  // Above the interim build threshold (39).
+    for (bool async_enabled : {false, true}) {
+        SCOPED_TRACE(async_enabled);
+        auto async_guard = SetLoadAsyncReadForTest(async_enabled);
+        auto segment = CreateSealedSegment(schema, index_meta, 1011, config);
+        auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+        ASSERT_NE(sealed, nullptr);
+        const auto layout = sealed->TestGetPublishedStateSnapshot()->fields;
+        proto::segcore::SegmentLoadInfo load_proto;
+        load_proto.set_segmentid(1011);
+        load_proto.set_num_of_rows(rows);
+        load_proto.set_storageversion(STORAGE_V3);
+        load_proto.set_manifest_path("test-manifest");
+        SegmentLoadInfo load_info(load_proto, layout);
+        auto groups = MakeWarmupTestColumnGroups();
+        auto open_calls = std::make_shared<std::atomic<int>>(0);
+        auto reader = std::make_shared<WarmupTestReader>(
+            groups, true, arrow::Status::OK(), nullptr, nullptr, open_calls);
+
+        const auto columns = sealed->TestStageLoadColumnGroupsWithReader(
+            groups,
+            std::make_shared<milvus_storage::api::Properties>(),
+            /*eager_cg_field_ids=*/{},
+            {{0, {vec}}},
+            load_info,
+            layout,
+            std::move(reader));
+        ASSERT_EQ(columns.size(), 1);
+        const auto proxy =
+            std::dynamic_pointer_cast<ProxyChunkColumn>(columns[0]);
+        ASSERT_NE(proxy, nullptr);
+        EXPECT_TRUE(proxy->IsLazy());
+        EXPECT_FALSE(proxy->IsMaterialized());
+        EXPECT_EQ(open_calls->load(), 0);
     }
 }
 
@@ -5069,11 +6632,11 @@ TEST(SealedSegmentCowState, StagedManifestTasksShareColumnGroupSizeEstimate) {
     auto columns = sealed->TestStageLoadColumnGroupsWithReader(
         column_groups,
         std::make_shared<milvus_storage::api::Properties>(),
+        /*eager_cg_field_ids=*/{},
         std::move(tasks),
         segment_load_info,
         schema,
-        std::move(reader),
-        /*eager_load=*/false);
+        std::move(reader));
 
     ASSERT_EQ(columns.size(), 2);
     EXPECT_EQ(chunk_reader_calls->load(std::memory_order_relaxed), 2);
@@ -5096,11 +6659,11 @@ TEST(SealedSegmentCowState, StagedManifestTasksShareColumnGroupSizeEstimate) {
         columns = sealed->TestStageLoadColumnGroupsWithReader(
             column_groups,
             std::make_shared<milvus_storage::api::Properties>(),
+            /*eager_cg_field_ids=*/{},
             {{0, {first}}, {0, {second}}},
             segment_load_info,
             schema,
-            std::move(lazy_reader),
-            /*eager_load=*/false);
+            std::move(lazy_reader));
         ASSERT_EQ(columns.size(), 2);
         EXPECT_EQ(chunk_reader_calls->load(), 0);
         EXPECT_EQ(estimate_calls->load(), 0);
@@ -5131,6 +6694,48 @@ TEST(SealedSegmentCowState, StagedManifestTasksShareColumnGroupSizeEstimate) {
         EXPECT_EQ(estimate_calls->load(), 1);
         EXPECT_TRUE(captured_reader.expired());
     }
+}
+
+TEST(SealedSegmentCowState, StagedEagerAndLazyManifestTasksOpenInOneBatch) {
+    LazyColumnGroupConfigGuard lazy_group_guard(false);
+    auto async_guard = SetLoadAsyncReadForTest(false);
+    auto schema = std::make_shared<Schema>();
+    auto eager = schema->AddDebugField("eager", DataType::INT64);
+    auto lazy = schema->AddDebugField("lazy", DataType::INT64);
+
+    auto segment = CreateSealedSegment(
+        schema, nullptr, 1010, SegcoreConfig::default_config());
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+
+    proto::segcore::SegmentLoadInfo load_proto;
+    load_proto.set_segmentid(1010);
+    load_proto.set_num_of_rows(1);
+    load_proto.set_storageversion(STORAGE_V3);
+    load_proto.set_manifest_path("test-manifest");
+    SegmentLoadInfo segment_load_info(load_proto, schema);
+
+    auto column_groups = std::make_shared<milvus_storage::api::ColumnGroups>();
+    for (const auto field_id : {eager, lazy}) {
+        auto column_group =
+            std::make_shared<milvus_storage::api::ColumnGroup>();
+        column_group->columns = {std::to_string(field_id.get())};
+        column_groups->push_back(std::move(column_group));
+    }
+
+    // A serial lazy batch would leave the eager open waiting alone.
+    auto columns = sealed->TestStageLoadColumnGroupsWithReader(
+        column_groups,
+        std::make_shared<milvus_storage::api::Properties>(),
+        {{0, {eager}}},
+        {{1, {lazy}}},
+        segment_load_info,
+        schema,
+        std::make_shared<RendezvousTestReader>(column_groups, /*parties=*/2));
+
+    ASSERT_EQ(columns.size(), 2);
+    EXPECT_EQ(columns[0]->DataByteSize(), 1);
+    EXPECT_EQ(columns[1]->DataByteSize(), 1);
 }
 
 TEST(SealedSegmentCowState, ResolvesVortexColumnGroupLocalFormatFallback) {
@@ -5266,9 +6871,22 @@ TEST(SealedSegmentCowState, ResolvesCompleteVortexGroupsPerSchemaSnapshot) {
         next_expected);
     EXPECT_EQ(sealed->TestResolveVortexColumnGroupLocalFormats(groups, schema),
               expected);
+
+    // Physical layout keeps alias/format metadata even outside a View scope,
+    // and remains valid after its preparing Schema is destroyed.
+    auto layout = std::make_shared<const SealedFieldLayout>(next_schema,
+                                                            LoadScope({101}));
+    next_schema.reset();
+    EXPECT_FALSE(layout->has_field(FieldId(102)));
+    EXPECT_EQ(layout->ResolveColumnFieldIds("shared"),
+              (std::vector<FieldId>{FieldId(101), FieldId(102)}));
+    EXPECT_FALSE(layout->IsVortexColumn("shared"));
+    EXPECT_TRUE(layout->IsVortexColumn("direct"));
+    EXPECT_EQ(sealed->TestResolveVortexColumnGroupLocalFormats(groups, layout),
+              next_expected);
 }
 
-TEST(SealedSegmentCowState, StagedVectorIndexSkipsInterimIndexGeneration) {
+TEST(SealedSegmentCowState, PlannedVectorIndexSkipsInterim) {
     auto schema = std::make_shared<Schema>();
     auto pk = schema->AddDebugField("pk", DataType::INT64);
     auto vec = schema->AddDebugField(
@@ -5310,6 +6928,13 @@ TEST(SealedSegmentCowState, StagedVectorIndexSkipsInterimIndexGeneration) {
     ASSERT_NE(unstaged, nullptr);
     ASSERT_TRUE(
         unstaged->TestGenerateInterimIndex(vec, row_count, loaded_column));
+    auto existing_interim = unstaged->TestGetPublishedStateSnapshot()
+                                ->runtime->vec_binlog_config.at(vec);
+    EXPECT_FALSE(
+        unstaged->TestGenerateInterimIndex(vec, row_count, loaded_column));
+    EXPECT_EQ(unstaged->TestGetPublishedStateSnapshot()
+                  ->runtime->vec_binlog_config.at(vec),
+              existing_interim);
 
     auto segment = CreateSealedSegment(schema, index_meta, 0, config);
     auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
@@ -5320,7 +6945,8 @@ TEST(SealedSegmentCowState, StagedVectorIndexSkipsInterimIndexGeneration) {
     auto staged_load_info = std::make_shared<const SegmentLoadInfo>(
         current->load_info->GetProto(), schema);
     ChunkedSegmentSealedImpl::StateDelta initial_delta;
-    initial_delta.schema = schema;
+    initial_delta.fields = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
     initial_delta.load_info = staged_load_info;
     initial_delta.runtime = sealed->TestFreezeRuntimeResourceState(runtime);
     initial_delta.commit_ts = current->commit_ts;
@@ -5341,17 +6967,44 @@ TEST(SealedSegmentCowState, StagedVectorIndexSkipsInterimIndexGeneration) {
     load_info.index_params["metric_type"] = knowhere::metric::L2;
     SetTestIndexMetadata(load_info, *indexing, index::families::kVectorMem);
     load_info.field_type = indexing->ValueType();
-    load_info.cache_index =
-        CreateTestCacheIndex("staged-real-vector", std::move(indexing));
+    load_info.index =
+        CreateTestIndex("staged-real-vector", std::move(indexing));
     load_info.load_resource_request = LoadResourceRequest{0, 0, 0, 0, true};
 
     ChunkedSegmentSealedImpl::StateDelta final_delta;
-    final_delta.schema = schema;
+    final_delta.fields = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
     final_delta.load_info = staged_load_info;
     final_delta.commit_ts = current->commit_ts;
 
-    milvus::OpContext op_ctx;
-    ASSERT_NO_THROW(sealed->TestStageLoadIndexGenerateInterimThenPublish(
+    proto::segcore::SegmentLoadInfo target_proto;
+    target_proto.set_segmentid(0);
+    target_proto.set_num_of_rows(row_count);
+    target_proto.set_storageversion(1);
+    auto* binlog = target_proto.add_binlog_paths();
+    binlog->set_fieldid(vec.get());
+    auto* file = binlog->add_binlogs();
+    file->set_log_path("planned-vector-field");
+    file->set_entries_num(row_count);
+    auto* formal_index = target_proto.add_index_infos();
+    formal_index->set_fieldid(vec.get());
+    formal_index->set_indexid(1001);
+    formal_index->set_buildid(1001);
+    formal_index->add_index_file_paths("planned-vector-index");
+    for (const auto& [key, value] : load_info.index_params) {
+        auto* param = formal_index->add_index_params();
+        param->set_key(key);
+        param->set_value(value);
+    }
+    auto target_layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema), index_meta);
+    SegmentLoadInfo target_info(target_proto, target_layout);
+    const auto plan = target_info.GetLoadDiff(target_layout);
+    ASSERT_TRUE(plan.indexes_to_load.contains(vec));
+    ASSERT_TRUE(plan.interim_indexes_to_build.empty());
+    ASSERT_FALSE(sealed->TestVectorIndexReady(vec));
+
+    ASSERT_NO_THROW(sealed->TestStageLoadIndexThenPublish(
         load_info,
         false,
         schema,
@@ -5359,11 +7012,8 @@ TEST(SealedSegmentCowState, StagedVectorIndexSkipsInterimIndexGeneration) {
         staged.get(),
         current,
         final_delta,
-        loaded_column,
-        row_count,
-        &op_ctx,
-        [&](bool generated_interim) {
-            EXPECT_FALSE(generated_interim);
+        [&] {
+            EXPECT_FALSE(runtime->vec_binlog_config.contains(vec));
             EXPECT_TRUE(GetFieldBit(staged->index_ready_bitset, vec));
             EXPECT_FALSE(GetFieldBit(staged->binlog_index_bitset, vec));
             EXPECT_TRUE(staged->published_index_has_raw_data.at(vec));
@@ -5373,7 +7023,189 @@ TEST(SealedSegmentCowState, StagedVectorIndexSkipsInterimIndexGeneration) {
     EXPECT_TRUE(GetFieldBit(final_state->index_ready_bitset, vec));
     EXPECT_FALSE(GetFieldBit(final_state->binlog_index_bitset, vec));
     EXPECT_TRUE(final_state->index_has_raw_data.at(vec));
+    EXPECT_FALSE(final_state->runtime->vec_binlog_config.contains(vec));
     EXPECT_TRUE(sealed->TestVectorIndexReady(vec));
+}
+
+TEST(SealedSegmentReopen, NewRawVectorBuildsPlannedInterim) {
+    auto schema = std::make_shared<Schema>();
+    const auto pk = schema->AddDebugField("pk", DataType::INT64);
+    const auto vec = schema->AddDebugField(
+        "vec", DataType::VECTOR_FLOAT, 4, knowhere::metric::L2);
+    schema->set_primary_field_id(pk);
+    FieldIndexMeta vector_meta(
+        vec,
+        {{"index_type", knowhere::IndexEnum::INDEX_FAISS_IVFFLAT},
+         {"metric_type", knowhere::metric::L2},
+         {"nlist", "16"}},
+        {{"dim", "4"}});
+    auto index_meta = std::make_shared<CollectionIndexMeta>(
+        100000, std::map<FieldId, FieldIndexMeta>{{vec, vector_meta}});
+    auto config = SegcoreConfig::default_config();
+    config.set_enable_interim_segment_index(true);
+    config.set_chunk_rows(1024);
+    config.set_dense_vector_intermin_index_type(
+        knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC);
+    config.set_nlist(16);
+    config.set_nprobe(16);
+    constexpr int64_t rows = 1000;
+    const auto dataset = DataGen(schema, rows);
+    auto cm = storage::RemoteChunkManagerSingleton::GetInstance()
+                  .GetRemoteChunkManager();
+    auto raw_load = PrepareInsertBinlog(
+        kCollectionID, kPartitionID, kSegmentID, dataset, cm);
+    auto initial_load = raw_load;
+    initial_load.field_infos.erase(vec.get());
+    auto segment = CreateSealedSegment(schema, index_meta, kSegmentID, config);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    sealed->LoadFieldData(initial_load);
+    const auto vectors = dataset.get_col<float>(vec);
+    proto::segcore::SegmentLoadInfo previous;
+    previous.set_segmentid(kSegmentID);
+    previous.set_collectionid(kCollectionID);
+    previous.set_partitionid(kPartitionID);
+    previous.set_num_of_rows(rows);
+    previous.set_storageversion(1);
+    for (const auto& [id, info] : initial_load.field_infos) {
+        auto* binlog = previous.add_binlog_paths();
+        binlog->set_fieldid(id);
+        for (size_t i = 0; i < info.insert_files.size(); ++i) {
+            auto* file = binlog->add_binlogs();
+            file->set_log_path(info.insert_files[i]);
+            file->set_entries_num(info.entries_nums[i]);
+            file->set_log_size(info.memory_sizes[i]);
+        }
+    }
+    sealed->SetLoadInfo(previous);
+    const auto before = sealed->TestGetPublishedStateSnapshot();
+    ASSERT_FALSE(before->runtime->fields.contains(vec));
+
+    auto target = previous;
+    auto* added = target.add_binlog_paths();
+    added->set_fieldid(vec.get());
+    const auto& vector_data = raw_load.field_infos.at(vec.get());
+    for (size_t i = 0; i < vector_data.insert_files.size(); ++i) {
+        auto* file = added->add_binlogs();
+        file->set_log_path(vector_data.insert_files[i]);
+        file->set_entries_num(vector_data.entries_nums[i]);
+        file->set_log_size(vector_data.memory_sizes[i]);
+    }
+    OpContext ctx;
+    ASSERT_NO_THROW(sealed->Reopen(&ctx, target));
+    const auto after = sealed->TestGetPublishedStateSnapshot();
+    EXPECT_TRUE(after->runtime->fields.contains(vec));
+    EXPECT_FALSE(GetFieldBit(after->index_ready_bitset, vec));
+    EXPECT_TRUE(GetFieldBit(after->binlog_index_bitset, vec));
+    EXPECT_TRUE(after->runtime->vec_binlog_config.contains(vec));
+    const int64_t offsets[] = {0, rows - 1};
+    const auto result = sealed->bulk_subscript(nullptr, vec, offsets, 2);
+    const auto& loaded = result->vectors().float_vector().data();
+    ASSERT_EQ(loaded.size(), 8);
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_FLOAT_EQ(loaded.Get(i), vectors[i]);
+        EXPECT_FLOAT_EQ(loaded.Get(4 + i), vectors[(rows - 1) * 4 + i]);
+    }
+}
+
+TEST(SealedSegmentReopen, ReplacedBinlogsRetiresAndRebuildsRetainedInterim) {
+    auto schema = std::make_shared<Schema>();
+    const auto pk = schema->AddDebugField("pk", DataType::INT64);
+    const auto vec = schema->AddDebugField(
+        "vec", DataType::VECTOR_FLOAT, 4, knowhere::metric::L2);
+    schema->set_primary_field_id(pk);
+    FieldIndexMeta vector_meta(
+        vec,
+        {{"index_type", knowhere::IndexEnum::INDEX_FAISS_IVFFLAT},
+         {"metric_type", knowhere::metric::L2},
+         {"nlist", "16"}},
+        {{"dim", "4"}});
+    auto index_meta = std::make_shared<CollectionIndexMeta>(
+        100000, std::map<FieldId, FieldIndexMeta>{{vec, vector_meta}});
+    auto config = SegcoreConfig::default_config();
+    config.set_enable_interim_segment_index(true);
+    config.set_chunk_rows(1024);
+    config.set_dense_vector_intermin_index_type(
+        knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC);
+    config.set_nlist(16);
+    config.set_nprobe(16);
+    constexpr int64_t rows = 1000;
+    auto cm = storage::RemoteChunkManagerSingleton::GetInstance()
+                  .GetRemoteChunkManager();
+    // The initial load builds and retains an interim index for the vector
+    // field; the replacement carries different vectors in new binlog files.
+    const auto dataset_old = DataGen(schema, rows, 42);
+    const auto dataset_new = DataGen(schema, rows, 43);
+    auto load_old = PrepareInsertBinlog(
+        kCollectionID, kPartitionID, kSegmentID, dataset_old, cm);
+    auto load_new = PrepareInsertBinlog(kCollectionID,
+                                        kPartitionID,
+                                        kSegmentID + 1,
+                                        dataset_new,
+                                        cm,
+                                        "",
+                                        {},
+                                        TestRemotePath + "replaced_");
+    auto segment = CreateSealedSegment(schema, index_meta, kSegmentID, config);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    sealed->LoadFieldData(load_old);
+
+    proto::segcore::SegmentLoadInfo previous;
+    previous.set_segmentid(kSegmentID);
+    previous.set_collectionid(kCollectionID);
+    previous.set_partitionid(kPartitionID);
+    previous.set_num_of_rows(rows);
+    previous.set_storageversion(1);
+    auto append_binlog_paths = [](proto::segcore::SegmentLoadInfo& info,
+                                  const LoadFieldDataInfo& load) {
+        for (const auto& [id, field_info] : load.field_infos) {
+            auto* binlog = info.add_binlog_paths();
+            binlog->set_fieldid(id);
+            for (size_t i = 0; i < field_info.insert_files.size(); ++i) {
+                auto* file = binlog->add_binlogs();
+                file->set_log_path(field_info.insert_files[i]);
+                file->set_entries_num(field_info.entries_nums[i]);
+                file->set_log_size(field_info.memory_sizes[i]);
+            }
+        }
+    };
+    append_binlog_paths(previous, load_old);
+    sealed->SetLoadInfo(previous);
+    const auto before = sealed->TestGetPublishedStateSnapshot();
+    ASSERT_TRUE(GetFieldBit(before->binlog_index_bitset, vec));
+    const auto retained_config = before->runtime->vec_binlog_config.at(vec);
+
+    auto target = previous;
+    target.clear_binlog_paths();
+    auto load_pk_only = load_old;
+    load_pk_only.field_infos.erase(vec.get());
+    append_binlog_paths(target, load_pk_only);
+    auto load_vec_new = load_new;
+    load_vec_new.field_infos.erase(pk.get());
+    load_vec_new.field_infos.erase(RowFieldID.get());
+    load_vec_new.field_infos.erase(TimestampFieldID.get());
+    append_binlog_paths(target, load_vec_new);
+
+    OpContext ctx;
+    ASSERT_NO_THROW(sealed->Reopen(&ctx, target));
+    const auto after = sealed->TestGetPublishedStateSnapshot();
+    EXPECT_TRUE(after->runtime->fields.contains(vec));
+    EXPECT_FALSE(GetFieldBit(after->index_ready_bitset, vec));
+    EXPECT_TRUE(GetFieldBit(after->binlog_index_bitset, vec));
+    // The stale interim index bound to the old column must be rebuilt.
+    EXPECT_TRUE(after->runtime->vec_binlog_config.contains(vec));
+    EXPECT_NE(after->runtime->vec_binlog_config.at(vec), retained_config);
+
+    const auto new_vectors = dataset_new.get_col<float>(vec);
+    const int64_t offsets[] = {0, rows - 1};
+    const auto result = sealed->bulk_subscript(nullptr, vec, offsets, 2);
+    const auto& loaded = result->vectors().float_vector().data();
+    ASSERT_EQ(loaded.size(), 8);
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_FLOAT_EQ(loaded.Get(i), new_vectors[i]);
+        EXPECT_FLOAT_EQ(loaded.Get(4 + i), new_vectors[(rows - 1) * 4 + i]);
+    }
 }
 
 TEST(SealedSegmentCowState,
@@ -5384,13 +7216,6 @@ TEST(SealedSegmentCowState,
         "vec", DataType::VECTOR_FLOAT, 4, knowhere::metric::L2);
     schema->set_primary_field_id(pk);
 
-    auto warmup_limit = cachinglayer::ResourceUsage{1024 * 1024, 0};
-    auto warmup_dlist = std::make_shared<cachinglayer::internal::DList>(
-        false,
-        warmup_limit,
-        warmup_limit,
-        warmup_limit,
-        cachinglayer::EvictionConfig{});
     auto segment = CreateSealedSegment(schema);
     auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
     ASSERT_NE(sealed, nullptr);
@@ -5406,31 +7231,21 @@ TEST(SealedSegmentCowState,
             Config{{knowhere::indexparam::NLIST, 1}});
     };
 
-    folly::CancellationToken published_warmup_token;
-    std::promise<void> warmup_started;
-    auto warmup_started_future = warmup_started.get_future();
     auto published_index_impl = create_index();
     auto published_index_params = GenIndexParams(published_index_impl.get());
     LoadIndexInfo published_index{};
     SetTestIndexMetadata(
         published_index, *published_index_impl, index::families::kVectorMem);
     published_index.field_type = DataType::VECTOR_FLOAT;
-    auto published_cache_index =
-        CreateCancellationObservingCacheIndex("published-vector",
-                                              std::move(published_index_impl),
-                                              &published_warmup_token,
-                                              &warmup_started,
-                                              warmup_dlist.get());
-    auto warmup_pool = std::make_shared<folly::CPUThreadPoolExecutor>(1);
-    published_cache_index->Warmup(nullptr, warmup_pool);
-    ASSERT_EQ(warmup_started_future.wait_for(std::chrono::seconds(5)),
-              std::future_status::ready);
+    auto published_cache_index = std::make_shared<CancellationObservingIndex>(
+        std::move(published_index_impl.index));
+    auto published_warmup_token = published_cache_index->WarmupToken();
     ASSERT_FALSE(published_warmup_token.isCancellationRequested());
 
     published_index.field_id = vec.get();
     published_index.index_params = std::move(published_index_params);
     published_index.index_params["metric_type"] = knowhere::metric::L2;
-    published_index.cache_index = published_cache_index;
+    published_index.index = published_cache_index;
     published_index.load_resource_request =
         LoadResourceRequest{0, 0, 0, 0, true};
     sealed->LoadIndex(published_index);
@@ -5440,7 +7255,7 @@ TEST(SealedSegmentCowState,
         auto runtime = sealed->TestCloneMutableRuntimeResourceState();
         auto staged = sealed->TestBuildNextPublishedState(
             current,
-            {current->schema,
+            {current->fields,
              current->load_info,
              sealed->TestFreezeRuntimeResourceState(runtime),
              current->commit_ts});
@@ -5453,14 +7268,14 @@ TEST(SealedSegmentCowState,
         SetTestIndexMetadata(
             replacement, *replacement_impl, index::families::kVectorMem);
         replacement.field_type = replacement_impl->ValueType();
-        replacement.cache_index = CreateTestCacheIndex(
+        replacement.index = CreateTestIndex(
             fail_before_publish ? "rolled-back-vector" : "replacement-vector",
             std::move(replacement_impl));
         replacement.load_resource_request =
             LoadResourceRequest{0, 0, 0, 0, true};
 
         ChunkedSegmentSealedImpl::StateDelta final_delta;
-        final_delta.schema = current->schema;
+        final_delta.fields = current->fields;
         final_delta.load_info = current->load_info;
         final_delta.commit_ts = current->commit_ts;
 
@@ -5468,16 +7283,16 @@ TEST(SealedSegmentCowState,
             sealed->TestStageLoadIndexThenPublish(
                 replacement,
                 true,
-                current->schema,
+                current->fields,
                 runtime,
                 staged.get(),
                 current,
                 final_delta,
                 [&] {
                     auto published = sealed->TestGetPublishedStateSnapshot();
-                    ASSERT_EQ(TestIndexSlot(published->runtime->indexes,
-                                            vec,
-                                            index::families::kVectorMem),
+                    ASSERT_EQ(TestIndexOwner(published->runtime->indexes,
+                                             vec,
+                                             index::families::kVectorMem),
                               published_cache_index);
                     EXPECT_FALSE(
                         published_warmup_token.isCancellationRequested());
@@ -5498,7 +7313,7 @@ TEST(SealedSegmentCowState,
     EXPECT_FALSE(published_warmup_token.isCancellationRequested());
     auto after_rollback = sealed->TestGetPublishedStateSnapshot();
     ASSERT_EQ(
-        TestIndexSlot(
+        TestIndexOwner(
             after_rollback->runtime->indexes, vec, index::families::kVectorMem),
         published_cache_index);
 
@@ -5506,7 +7321,7 @@ TEST(SealedSegmentCowState,
     EXPECT_TRUE(published_warmup_token.isCancellationRequested());
     auto after_publish = sealed->TestGetPublishedStateSnapshot();
     ASSERT_NE(
-        TestIndexSlot(
+        TestIndexOwner(
             after_publish->runtime->indexes, vec, index::families::kVectorMem),
         published_cache_index);
 }
@@ -5531,23 +7346,22 @@ TEST(SealedSegmentCowState, ReplaceScalarIndexStagesRuntimeUntilFinalPublish) {
                                                  payload_data.data());
     first_index.index_params = GenIndexParams(first_impl.get());
     SetTestIndexMetadata(first_index, *first_impl, index::families::kSort);
-    first_index.cache_index =
-        CreateTestCacheIndex("first", std::move(first_impl));
-    auto first_cache_index = first_index.cache_index;
+    first_index.index = CreateTestIndex("first", std::move(first_impl));
+    auto first_cache_index = first_index.index;
     sealed->LoadIndex(first_index);
 
     auto before = sealed->TestGetPublishedStateSnapshot();
     ASSERT_NE(before, nullptr);
     ASSERT_NE(before->runtime, nullptr);
     ASSERT_TRUE(TestIndexEntries(before->runtime->indexes, payload).size() > 0);
-    auto published_before_replace = TestIndexSlot(
+    auto published_before_replace = TestIndexOwner(
         before->runtime->indexes, payload, index::families::kSort);
     ASSERT_EQ(published_before_replace, first_cache_index);
 
     auto runtime = sealed->TestCloneMutableRuntimeResourceState();
     ASSERT_TRUE(TestIndexEntries(runtime->indexes, payload).size() > 0);
     auto stale_runtime_index =
-        TestIndexSlot(runtime->indexes, payload, index::families::kSort);
+        TestIndexOwner(runtime->indexes, payload, index::families::kSort);
     ASSERT_EQ(stale_runtime_index, first_cache_index);
 
     LoadIndexInfo replacement_index{};
@@ -5559,16 +7373,16 @@ TEST(SealedSegmentCowState, ReplaceScalarIndexStagesRuntimeUntilFinalPublish) {
     replacement_index.index_params = GenIndexParams(replacement_impl.get());
     SetTestIndexMetadata(
         replacement_index, *replacement_impl, index::families::kSort);
-    replacement_index.cache_index =
-        CreateTestCacheIndex("replacement", std::move(replacement_impl));
-    auto replacement_cache_index = replacement_index.cache_index;
+    replacement_index.index =
+        CreateTestIndex("replacement", std::move(replacement_impl));
+    auto replacement_cache_index = replacement_index.index;
 
     sealed->TestLoadIndex(replacement_index, true, runtime.get());
 
     ASSERT_TRUE(TestIndexEntries(runtime->indexes, payload).size() > 0);
     EXPECT_EQ(runtime->indexes.Entries().size(), 1);
     auto updated_runtime_index =
-        TestIndexSlot(runtime->indexes, payload, index::families::kSort);
+        TestIndexOwner(runtime->indexes, payload, index::families::kSort);
     EXPECT_EQ(updated_runtime_index, replacement_cache_index);
     EXPECT_NE(updated_runtime_index, stale_runtime_index);
 
@@ -5578,12 +7392,12 @@ TEST(SealedSegmentCowState, ReplaceScalarIndexStagesRuntimeUntilFinalPublish) {
     ASSERT_TRUE(
         TestIndexEntries(staged_only->runtime->indexes, payload).size() > 0);
     EXPECT_EQ(
-        TestIndexSlot(
+        TestIndexOwner(
             staged_only->runtime->indexes, payload, index::families::kSort),
         first_cache_index);
 
     ChunkedSegmentSealedImpl::StateDelta delta;
-    delta.schema = staged_only->schema;
+    delta.fields = staged_only->fields;
     delta.load_info = staged_only->load_info;
     delta.runtime = sealed->TestFreezeRuntimeResourceState(std::move(runtime));
     delta.commit_ts = staged_only->commit_ts;
@@ -5594,7 +7408,7 @@ TEST(SealedSegmentCowState, ReplaceScalarIndexStagesRuntimeUntilFinalPublish) {
     EXPECT_EQ(next->runtime->indexes.Entries().size(), 1);
     ASSERT_TRUE(TestIndexEntries(next->runtime->indexes, payload).size() > 0);
     auto published_runtime_index =
-        TestIndexSlot(next->runtime->indexes, payload, index::families::kSort);
+        TestIndexOwner(next->runtime->indexes, payload, index::families::kSort);
     EXPECT_EQ(published_runtime_index, replacement_cache_index);
     EXPECT_NE(published_runtime_index, stale_runtime_index);
     EXPECT_EQ(TestIndexEntries(
@@ -5658,7 +7472,7 @@ TEST(SealedSegmentCowState, ReplacePkStateIsInvisibleUntilFinalPublish) {
     auto stage_replacement = [&](bool fail_before_publish) {
         auto runtime = sealed->TestCloneMutableRuntimeResourceState();
         ChunkedSegmentSealedImpl::StateDelta initial_delta;
-        initial_delta.schema = current->schema;
+        initial_delta.fields = current->fields;
         initial_delta.load_info = current->load_info;
         initial_delta.runtime = sealed->TestFreezeRuntimeResourceState(runtime);
         initial_delta.commit_ts = current->commit_ts;
@@ -5666,7 +7480,7 @@ TEST(SealedSegmentCowState, ReplacePkStateIsInvisibleUntilFinalPublish) {
             sealed->TestBuildNextPublishedState(current, initial_delta);
 
         ChunkedSegmentSealedImpl::StateDelta final_delta;
-        final_delta.schema = current->schema;
+        final_delta.fields = current->fields;
         final_delta.load_info = current->load_info;
         final_delta.commit_ts = current->commit_ts;
 
@@ -5752,14 +7566,14 @@ TEST(SealedSegmentCowState, ReplaceProxyColumnClearsStaleSkipMetrics) {
     auto current = sealed->TestGetPublishedStateSnapshot();
     auto runtime = sealed->TestCloneMutableRuntimeResourceState();
     ChunkedSegmentSealedImpl::StateDelta initial_delta;
-    initial_delta.schema = current->schema;
+    initial_delta.fields = current->fields;
     initial_delta.load_info = current->load_info;
     initial_delta.runtime = sealed->TestFreezeRuntimeResourceState(runtime);
     initial_delta.commit_ts = current->commit_ts;
     auto staged = sealed->TestBuildNextPublishedState(current, initial_delta);
 
     ChunkedSegmentSealedImpl::StateDelta final_delta;
-    final_delta.schema = current->schema;
+    final_delta.fields = current->fields;
     final_delta.load_info = current->load_info;
     final_delta.commit_ts = current->commit_ts;
 
@@ -5837,9 +7651,8 @@ TEST(SealedSegmentCowState, JsonIndexStagesAndFollowsSnapshotLifetime) {
         {JSON_CAST_TYPE, "DOUBLE"},
     };
     SetTestIndexMetadata(load_info, *indexing, index::families::kInverted);
-    load_info.cache_index =
-        CreateTestCacheIndex("json-runtime", std::move(indexing));
-    auto loaded_index = load_info.cache_index;
+    load_info.index = CreateTestIndex("json-runtime", std::move(indexing));
+    auto loaded_index = load_info.index;
 
     auto current = sealed->TestGetPublishedStateSnapshot();
     ASSERT_TRUE(TestIndexEntries(
@@ -5847,14 +7660,14 @@ TEST(SealedSegmentCowState, JsonIndexStagesAndFollowsSnapshotLifetime) {
                     .empty());
     auto runtime = sealed->TestCloneMutableRuntimeResourceState();
     ChunkedSegmentSealedImpl::StateDelta initial_delta;
-    initial_delta.schema = current->schema;
+    initial_delta.fields = current->fields;
     initial_delta.load_info = current->load_info;
     initial_delta.runtime = sealed->TestFreezeRuntimeResourceState(runtime);
     initial_delta.commit_ts = current->commit_ts;
     auto staged = sealed->TestBuildNextPublishedState(current, initial_delta);
 
     ChunkedSegmentSealedImpl::StateDelta final_delta;
-    final_delta.schema = current->schema;
+    final_delta.fields = current->fields;
     final_delta.load_info = current->load_info;
     final_delta.commit_ts = current->commit_ts;
     sealed->TestStageLoadIndexThenPublish(
@@ -5883,7 +7696,7 @@ TEST(SealedSegmentCowState, JsonIndexStagesAndFollowsSnapshotLifetime) {
                   .size(),
               1);
     EXPECT_EQ(
-        TestIndexSlot(
+        TestIndexOwner(
             published->runtime->indexes, json, index::families::kInverted),
         loaded_index);
     EXPECT_TRUE(sealed->HasJsonIndex(json));
@@ -5931,17 +7744,16 @@ TEST(SealedSegmentCowState, JsonIndexReplaceScalarWithNgramErasesScalarPath) {
             info,
             *indexing,
             is_ngram ? index::families::kNgram : index::families::kInverted);
-        info.cache_index =
-            CreateTestCacheIndex(std::move(key), std::move(indexing));
+        info.index = CreateTestIndex(std::move(key), std::move(indexing));
         return info;
     };
 
     auto sibling = make_load_info("json-scalar-b", "b", false);
-    auto sibling_index = sibling.cache_index;
+    auto sibling_index = sibling.index;
     sealed->LoadIndex(sibling);
 
     auto original = make_load_info("json-scalar-a", "a", false);
-    auto original_index = original.cache_index;
+    auto original_index = original.index;
     sealed->LoadIndex(original);
 
     auto current = sealed->TestGetPublishedStateSnapshot();
@@ -5956,16 +7768,16 @@ TEST(SealedSegmentCowState, JsonIndexReplaceScalarWithNgramErasesScalarPath) {
 
     auto runtime = sealed->TestCloneMutableRuntimeResourceState();
     ChunkedSegmentSealedImpl::StateDelta initial_delta;
-    initial_delta.schema = current->schema;
+    initial_delta.fields = current->fields;
     initial_delta.load_info = current->load_info;
     initial_delta.runtime = sealed->TestFreezeRuntimeResourceState(runtime);
     initial_delta.commit_ts = current->commit_ts;
     auto staged = sealed->TestBuildNextPublishedState(current, initial_delta);
 
     auto replacement = make_load_info("json-ngram-a", "a", true);
-    auto replacement_index = replacement.cache_index;
+    auto replacement_index = replacement.index;
     ChunkedSegmentSealedImpl::StateDelta final_delta;
-    final_delta.schema = current->schema;
+    final_delta.fields = current->fields;
     final_delta.load_info = current->load_info;
     final_delta.commit_ts = current->commit_ts;
     sealed->TestStageLoadIndexThenPublish(
@@ -5986,17 +7798,17 @@ TEST(SealedSegmentCowState, JsonIndexReplaceScalarWithNgramErasesScalarPath) {
                           .front()
                           .json_path,
                       "b");
-            EXPECT_EQ(TestIndexSlot(
+            EXPECT_EQ(TestIndexOwner(
                           runtime->indexes, json, index::families::kInverted),
                       sibling_index);
             ASSERT_EQ(TestIndexEntries(
                           runtime->indexes, json, index::families::kNgram)
                           .size(),
                       1);
-            ASSERT_NE(TestIndexSlot(
+            ASSERT_NE(TestIndexOwner(
                           runtime->indexes, json, index::families::kNgram, "a"),
                       nullptr);
-            EXPECT_EQ(TestIndexSlot(
+            EXPECT_EQ(TestIndexOwner(
                           runtime->indexes, json, index::families::kNgram, "a"),
                       replacement_index);
             EXPECT_TRUE(GetFieldBit(staged->index_ready_bitset, json));
@@ -6023,7 +7835,7 @@ TEST(SealedSegmentCowState, JsonIndexReplaceScalarWithNgramErasesScalarPath) {
                   .json_path,
               "b");
     EXPECT_EQ(
-        TestIndexSlot(
+        TestIndexOwner(
             published->runtime->indexes, json, index::families::kInverted),
         sibling_index);
     ASSERT_EQ(TestIndexEntries(
@@ -6031,7 +7843,7 @@ TEST(SealedSegmentCowState, JsonIndexReplaceScalarWithNgramErasesScalarPath) {
                   .size(),
               1);
     EXPECT_EQ(
-        TestIndexSlot(
+        TestIndexOwner(
             published->runtime->indexes, json, index::families::kNgram, "a"),
         replacement_index);
     EXPECT_TRUE(GetFieldBit(published->index_ready_bitset, json));
@@ -6040,7 +7852,7 @@ TEST(SealedSegmentCowState, JsonIndexReplaceScalarWithNgramErasesScalarPath) {
                   current->runtime->indexes, json, index::families::kInverted)
                   .size(),
               2);
-    auto old_path = TestIndexSlot(
+    auto old_path = TestIndexOwner(
         current->runtime->indexes, json, index::families::kInverted, "a");
     ASSERT_NE(old_path, nullptr);
     EXPECT_EQ(old_path, original_index);
@@ -6088,17 +7900,16 @@ TEST(SealedSegmentCowState, JsonIndexReplaceNgramWithScalarErasesNgramPath) {
             info,
             *indexing,
             is_ngram ? index::families::kNgram : index::families::kInverted);
-        info.cache_index =
-            CreateTestCacheIndex(std::move(key), std::move(indexing));
+        info.index = CreateTestIndex(std::move(key), std::move(indexing));
         return info;
     };
 
     auto sibling = make_load_info("json-scalar-b", "b", false);
-    auto sibling_index = sibling.cache_index;
+    auto sibling_index = sibling.index;
     sealed->LoadIndex(sibling);
 
     auto original = make_load_info("json-ngram-a", "a", true);
-    auto original_index = original.cache_index;
+    auto original_index = original.index;
     sealed->LoadIndex(original);
 
     auto current = sealed->TestGetPublishedStateSnapshot();
@@ -6111,23 +7922,23 @@ TEST(SealedSegmentCowState, JsonIndexReplaceNgramWithScalarErasesNgramPath) {
                   .size(),
               1);
     EXPECT_EQ(
-        TestIndexSlot(
+        TestIndexOwner(
             current->runtime->indexes, json, index::families::kNgram, "a"),
         original_index);
     EXPECT_TRUE(GetFieldBit(current->index_ready_bitset, json));
 
     auto runtime = sealed->TestCloneMutableRuntimeResourceState();
     ChunkedSegmentSealedImpl::StateDelta initial_delta;
-    initial_delta.schema = current->schema;
+    initial_delta.fields = current->fields;
     initial_delta.load_info = current->load_info;
     initial_delta.runtime = sealed->TestFreezeRuntimeResourceState(runtime);
     initial_delta.commit_ts = current->commit_ts;
     auto staged = sealed->TestBuildNextPublishedState(current, initial_delta);
 
     auto replacement = make_load_info("json-scalar-a", "a", false);
-    auto replacement_index = replacement.cache_index;
+    auto replacement_index = replacement.index;
     ChunkedSegmentSealedImpl::StateDelta final_delta;
-    final_delta.schema = current->schema;
+    final_delta.fields = current->fields;
     final_delta.load_info = current->load_info;
     final_delta.commit_ts = current->commit_ts;
     sealed->TestStageLoadIndexThenPublish(
@@ -6146,7 +7957,7 @@ TEST(SealedSegmentCowState, JsonIndexReplaceNgramWithScalarErasesNgramPath) {
                           runtime->indexes, json, index::families::kInverted)
                           .size(),
                       2);
-            auto replacement_path = TestIndexSlot(
+            auto replacement_path = TestIndexOwner(
                 runtime->indexes, json, index::families::kInverted, "a");
             ASSERT_NE(replacement_path, nullptr);
             EXPECT_EQ(replacement_path, replacement_index);
@@ -6157,10 +7968,10 @@ TEST(SealedSegmentCowState, JsonIndexReplaceNgramWithScalarErasesNgramPath) {
                     current->runtime->indexes, json, index::families::kNgram)
                     .size(),
                 1);
-            EXPECT_EQ(TestIndexSlot(current->runtime->indexes,
-                                    json,
-                                    index::families::kNgram,
-                                    "a"),
+            EXPECT_EQ(TestIndexOwner(current->runtime->indexes,
+                                     json,
+                                     index::families::kNgram,
+                                     "a"),
                       original_index);
         });
 
@@ -6172,11 +7983,11 @@ TEST(SealedSegmentCowState, JsonIndexReplaceNgramWithScalarErasesNgramPath) {
                   published->runtime->indexes, json, index::families::kInverted)
                   .size(),
               2);
-    auto sibling_path = TestIndexSlot(
+    auto sibling_path = TestIndexOwner(
         published->runtime->indexes, json, index::families::kInverted, "b");
     ASSERT_NE(sibling_path, nullptr);
     EXPECT_EQ(sibling_path, sibling_index);
-    auto replacement_path = TestIndexSlot(
+    auto replacement_path = TestIndexOwner(
         published->runtime->indexes, json, index::families::kInverted, "a");
     ASSERT_NE(replacement_path, nullptr);
     EXPECT_EQ(replacement_path, replacement_index);
@@ -6187,7 +7998,7 @@ TEST(SealedSegmentCowState, JsonIndexReplaceNgramWithScalarErasesNgramPath) {
                   .size(),
               1);
     EXPECT_EQ(
-        TestIndexSlot(
+        TestIndexOwner(
             current->runtime->indexes, json, index::families::kNgram, "a"),
         original_index);
 }
@@ -6207,7 +8018,7 @@ TEST(SealedSegmentCowState, JsonStatsLivesInRuntimeSnapshot) {
     load_runtime->json_stats[json] = nullptr;
 
     ChunkedSegmentSealedImpl::StateDelta load_delta;
-    load_delta.schema = current->schema;
+    load_delta.fields = current->fields;
     load_delta.load_info = current->load_info;
     load_delta.runtime =
         sealed->TestFreezeRuntimeResourceState(std::move(load_runtime));
@@ -6225,7 +8036,7 @@ TEST(SealedSegmentCowState, JsonStatsLivesInRuntimeSnapshot) {
     drop_runtime->json_stats.erase(json);
 
     ChunkedSegmentSealedImpl::StateDelta delta;
-    delta.schema = after_load->schema;
+    delta.fields = after_load->fields;
     delta.load_info = after_load->load_info;
     delta.runtime =
         sealed->TestFreezeRuntimeResourceState(std::move(drop_runtime));
@@ -6335,7 +8146,7 @@ TEST(SealedSegmentCowState,
     auto current = sealed->TestGetPublishedStateSnapshot();
     auto next = sealed->TestBuildNextPublishedState(
         current,
-        {current->schema,
+        {current->fields,
          current->load_info,
          sealed->TestFreezeRuntimeResourceState(std::move(runtime)),
          current->commit_ts});
@@ -6377,7 +8188,7 @@ TEST(SealedSegmentCowState,
     auto current = sealed->TestGetPublishedStateSnapshot();
     auto next = sealed->TestBuildNextPublishedState(
         current,
-        {current->schema,
+        {current->fields,
          current->load_info,
          sealed->TestFreezeRuntimeResourceState(std::move(runtime)),
          current->commit_ts});

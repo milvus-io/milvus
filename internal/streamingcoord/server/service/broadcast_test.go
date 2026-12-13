@@ -21,6 +21,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/resource"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -34,7 +35,6 @@ func TestBroadcastService(t *testing.T) {
 	snmanager.ResetStreamingNodeManager()
 	// Set up the balancer
 	b := mock_balancer.NewMockBalancer(t)
-	b.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
 	b.EXPECT().WatchChannelAssignments(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, cb balancer.WatchChannelAssignmentsCallback) error {
 		<-ctx.Done()
 		return ctx.Err()
@@ -132,7 +132,8 @@ func TestBroadcastService_ForwardImportToDataCoord(t *testing.T) {
 			len(req.ChannelNames) == 2 &&
 			len(req.Files) == 1 && req.Files[0].Paths[0] == "/path/to/file1.json" &&
 			req.JobID == 123 &&
-			req.GetRlsPrincipal() == "" && !req.GetSkipRls()
+			req.GetRlsPrincipal() == "" && !req.GetSkipRls() &&
+			req.Version == 3
 	})).Return(&internalpb.ImportResponse{
 		Status: &commonpb.Status{ErrorCode: commonpb.ErrorCode_Success},
 		JobID:  "123",
@@ -161,7 +162,8 @@ func TestBroadcastService_ForwardImportToDataCoord(t *testing.T) {
 				Name:        "test_collection",
 				Description: "test schema",
 			},
-			JobID: 123,
+			JobID:   123,
+			Version: 3,
 		}).
 		WithBroadcast([]string{"v1", "v2"}).
 		MustBuildBroadcast()
@@ -226,4 +228,11 @@ func TestBroadcastService_ForwardImportToDataCoord_Error(t *testing.T) {
 	assert.Error(t, err)
 	assert.Nil(t, resp)
 	assert.Contains(t, err.Error(), "test error")
+}
+
+func TestBroadcastRejectsInvalidFrame(t *testing.T) {
+	m := message.NewCreateCollectionMessageBuilderV1().WithHeader(&message.CreateCollectionMessageHeader{}).WithBody(&msgpb.CreateCollectionRequest{}).WithBroadcast([]string{"v"}).MustBuildBroadcast().IntoMessageProto()
+	m.Payload = nil
+	_, err := NewBroadcastService().Broadcast(t.Context(), &streamingpb.BroadcastRequest{Message: m})
+	assert.True(t, status.AsStreamingError(err).IsInvalidArgument())
 }

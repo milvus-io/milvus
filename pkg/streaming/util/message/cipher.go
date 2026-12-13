@@ -2,9 +2,11 @@ package message
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -14,37 +16,42 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/hook"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// cipher is a global variable that is used to encrypt and decrypt messages.
-// It should be initialized at initialization stage.
-var (
-	cipher   hook.Cipher
-	initOnce sync.Once
-)
+var cipherProvider atomic.Pointer[func() hook.Cipher]
 
 // RegisterCipher registers a cipher to be used for encrypting and decrypting messages.
-// It should be called only once when the program starts and initialization stage.
 func RegisterCipher(c hook.Cipher) {
-	initOnce.Do(func() {
-		cipher = c
-	})
+	RegisterCipherProvider(func() hook.Cipher { return c })
+}
+
+// RegisterCipherProvider registers a provider that runs once, on the first cipher lookup.
+// The first registration wins, including a provider that resolves to nil.
+func RegisterCipherProvider(provider func() hook.Cipher) {
+	if provider != nil {
+		resolve := sync.OnceValue(provider)
+		cipherProvider.CompareAndSwap(nil, &resolve)
+	}
 }
 
 // mustGetCipher returns the registered cipher.
 func mustGetCipher() hook.Cipher {
-	if cipher == nil {
+	c, err := getCipher()
+	if err != nil {
 		panic("cipher not registered")
 	}
-	return cipher
+	return c
 }
 
 func getCipher() (hook.Cipher, error) {
-	if cipher == nil {
-		return nil, merr.WrapErrServiceInternalMsg("cipher not registered")
+	if provider := cipherProvider.Load(); provider != nil {
+		if c := (*provider)(); c != nil {
+			return c, nil
+		}
 	}
-	return cipher, nil
+	return nil, merr.WrapErrServiceInternalMsg("cipher not registered")
 }
 
 // ErrKmsKeyInvalid is the error returned when a KMS key is invalid or revoked.
@@ -59,6 +66,47 @@ func isKmsKeyInvalidError(err error) bool {
 	// Check both errors.Is for local errors and string matching for errors
 	// that cross the plugin boundary (which lose type information)
 	return errors.Is(err, ErrKmsKeyInvalid) || strings.Contains(err.Error(), "kms key invalid")
+}
+
+// TryDecryptPayload makes one decryption attempt, leaving retries to the caller.
+// Terminal cipher failures panic as in Payload.
+func TryDecryptPayload(msg BasicMessage) ([]byte, error) {
+	m := messageParts(msg)
+	if err := ValidateMessageFrame(m); err != nil {
+		return nil, err
+	}
+	header, ok := m.properties[messageCipherHeader]
+	if !ok {
+		return m.bodyBytes, nil
+	}
+	ch := &messagespb.CipherHeader{}
+	if err := DecodeProto(header, ch); err != nil {
+		panic(fmt.Sprintf("can not decode message payload: %s", err))
+	}
+	c, err := getCipher()
+	var payload []byte
+	if err == nil {
+		var decryptor hook.Decryptor
+		decryptor, err = c.GetDecryptor(ch.EzId, ch.CollectionId, ch.SafeKey)
+		if err == nil {
+			payload, err = decryptor.Decrypt(m.bodyBytes)
+		}
+	}
+	if err != nil {
+		if isKmsKeyInvalidError(err) {
+			return nil, errors.Mark(err, ErrKmsKeyInvalid)
+		}
+		if isRetryableCipherError(err) {
+			return nil, err
+		}
+		panic(fmt.Sprintf("can not decode message payload: %s", err))
+	}
+	return payload, nil
+}
+
+// IsRetryableCipherError shares the existing cipher retry classification with consumers.
+func IsRetryableCipherError(err error) bool {
+	return isRetryableCipherError(err)
 }
 
 // decryptPayloadWithRetry retries only recoverable cipher failures, before any

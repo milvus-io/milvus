@@ -9,6 +9,10 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
+#include <folly/futures/Future.h>
+#include <folly/coro/BlockingWait.h>
+#include <folly/coro/WithCancellation.h>
+#include <folly/executors/CPUThreadPoolExecutor.h>
 #include <fcntl.h>
 #include <gtest/gtest.h>
 #include <unistd.h>
@@ -23,6 +27,7 @@
 #include <fstream>
 #include <functional>
 #include <future>
+#include <folly/executors/InlineExecutor.h>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -196,6 +201,21 @@ class MockCipherPlugin : public plugin::ICipherPlugin {
         return std::make_shared<MockDecryptor>(static_cast<uint8_t>(edek[0]));
     }
 
+    std::pair<std::shared_ptr<plugin::IEncryptor>, std::string>
+    GetEncryptorForKeyset(int64_t ez_id,
+                          int64_t coll_id,
+                          const std::string&) override {
+        return GetEncryptor(ez_id, coll_id);
+    }
+
+    std::shared_ptr<plugin::IDecryptor>
+    GetDecryptorForKeyset(int64_t ez_id,
+                          int64_t coll_id,
+                          const std::string&,
+                          const std::string& edek) const override {
+        return GetDecryptor(ez_id, coll_id, edek);
+    }
+
  private:
     mutable std::atomic<uint32_t> next_key_{0};
 };
@@ -242,6 +262,21 @@ class ExpandingMockCipherPlugin : public plugin::ICipherPlugin {
     std::shared_ptr<plugin::IDecryptor>
     GetDecryptor(int64_t, int64_t, const std::string&) const override {
         return nullptr;
+    }
+
+    std::pair<std::shared_ptr<plugin::IEncryptor>, std::string>
+    GetEncryptorForKeyset(int64_t ez_id,
+                          int64_t coll_id,
+                          const std::string&) override {
+        return GetEncryptor(ez_id, coll_id);
+    }
+
+    std::shared_ptr<plugin::IDecryptor>
+    GetDecryptorForKeyset(int64_t ez_id,
+                          int64_t coll_id,
+                          const std::string&,
+                          const std::string& safe_key) const override {
+        return GetDecryptor(ez_id, coll_id, safe_key);
     }
 };
 
@@ -539,6 +574,7 @@ TEST_F(IndexEntryWriterV3Test, SmallMemoryEntryRoundtrip) {
     {
         auto output = CreateOutputStream(file_path);
         IndexEntryDirectStreamWriter writer(output);
+        EXPECT_EQ(writer.IsEncrypted(), std::optional<bool>(false));
         writer.WriteEntry("small_entry", data.data(), data.size());
         writer.Finish();
     }
@@ -1182,6 +1218,7 @@ TEST_F(IndexEntryEncryptedV3Test, EncryptedSmallEntryRoundtrip) {
                                               /*collection_id=*/100,
                                               GetRootPath(),
                                               slice_size);
+        EXPECT_EQ(writer.IsEncrypted(), std::optional<bool>(true));
         writer.WriteEntry("enc_entry", data.data(), data.size());
         writer.Finish();
     }
@@ -1740,6 +1777,10 @@ TEST_F(IndexEntryWriterV3Test, ReadEntryStreamMatchesReadEntry) {
 }
 
 TEST_F(IndexEntryWriterV3Test, ReadEntryStreamToFileWritesEntry) {
+    const auto previous_mode = FileWriter::GetMode();
+    auto restore =
+        folly::makeGuard([&] { FileWriter::SetMode(previous_mode); });
+    FileWriter::SetMode(FileWriter::WriteMode::DIRECT);
     const std::string file_path = kV3FilePath + "_stream_to_file";
     const size_t entry_size = 3 * 1024 * 1024 + 19;
     auto data = GeneratePattern(entry_size);
@@ -1757,7 +1798,7 @@ TEST_F(IndexEntryWriterV3Test, ReadEntryStreamToFileWritesEntry) {
 
     std::string local_file = GetRootPath() + "/stream_entry_output.bin";
     reader->ReadEntryStreamToFile(
-        "data", local_file, milvus::storage::io::Priority::HIGH);
+        "data", local_file, milvus::storage::io::Priority::LOW);
 
     std::ifstream ifs(local_file, std::ios::binary | std::ios::ate);
     ASSERT_TRUE(ifs.is_open());
@@ -1792,8 +1833,8 @@ TEST_F(IndexEntryWriterV3Test, ReadEntriesStreamToFilesRunsFilesConcurrently) {
         std::chrono::milliseconds(50));
     int64_t file_size = GetFileSize(file_path);
     auto reader = IndexEntryReader::Open(input, file_size);
-    if (milvus::ThreadPools::GetThreadPool(milvus::ThreadPoolPriority::HIGH)
-            .GetMaxThreadNum() <= 1) {
+    if (milvus::ThreadPools::GetExecutor(milvus::ThreadPoolPriority::HIGH)
+            .numThreads() <= 1) {
         GTEST_SKIP() << "HIGH load thread pool has only one worker";
     }
 
@@ -1844,7 +1885,7 @@ TEST_F(IndexEntryWriterV3Test,
     auto& budget = LoadAdmissionController::GetInstance();
     auto old_capacity = budget.CapacityBytes();
     budget.SetCapacityBytes(2 * entry_size);
-    budget.Acquire({entry_size, 1}, LoadAdmissionPriority::High);
+    budget.Acquire({entry_size, 1}, LoadSchedulingPriority::High);
     bool budget_held = true;
     auto budget_cleanup = folly::makeGuard([&]() {
         if (budget_held) {
@@ -1854,8 +1895,8 @@ TEST_F(IndexEntryWriterV3Test,
     });
 
     auto pool_priority = milvus::ThreadPoolPriority::LOW;
-    auto& pool = milvus::ThreadPools::GetThreadPool(pool_priority);
-    auto old_max_threads = pool.GetMaxThreadNum();
+    auto& pool = milvus::ThreadPools::GetExecutor(pool_priority);
+    auto old_max_threads = pool.numThreads();
     auto cpu_num = std::max(1, milvus::CPU_NUM);
     milvus::ThreadPools::ResizeThreadPool(pool_priority,
                                           1.0F / static_cast<float>(cpu_num));
@@ -1866,8 +1907,8 @@ TEST_F(IndexEntryWriterV3Test,
                 static_cast<float>(old_max_threads) /
                     static_cast<float>(cpu_num));
         });
-    ASSERT_EQ(pool.GetMaxThreadNum(), 1);
-    if (pool.GetThreadNum() > 1) {
+    ASSERT_EQ(pool.numThreads(), 1);
+    if (pool.numActiveThreads() > 1) {
         GTEST_SKIP() << "LOW load thread pool already has more than one worker";
     }
 
@@ -1882,8 +1923,11 @@ TEST_F(IndexEntryWriterV3Test,
 
     EXPECT_EQ(load_future.wait_for(std::chrono::milliseconds(50)),
               std::future_status::timeout);
-    auto marker_future = pool.Submit([]() {});
-    auto marker_status = marker_future.wait_for(std::chrono::milliseconds(200));
+    auto marker_future = folly::via(&pool, []() {})
+                             .semi()
+                             .via(&folly::InlineExecutor::instance());
+    auto marker_status =
+        marker_future.wait(std::chrono::milliseconds(200)).isReady();
 
     budget.Release({entry_size, 1});
     budget_held = false;
@@ -1891,10 +1935,9 @@ TEST_F(IndexEntryWriterV3Test,
     ASSERT_EQ(load_future.wait_for(std::chrono::seconds(2)),
               std::future_status::ready);
     load_future.get();
-    ASSERT_EQ(marker_future.wait_for(std::chrono::seconds(2)),
-              std::future_status::ready);
-    marker_future.get();
-    EXPECT_EQ(marker_status, std::future_status::ready);
+    ASSERT_TRUE(marker_future.wait(std::chrono::seconds(2)).isReady());
+    std::move(marker_future).get();
+    EXPECT_TRUE(marker_status);
 
     ::unlink(local_file.c_str());
 }
@@ -1953,7 +1996,7 @@ class IndexEntryStreamAdmissionTest
     ExpectReservationReleased() {
         auto& admission = LoadAdmissionController::GetInstance();
         const bool acquired =
-            admission.TryAcquire({1, 1}, LoadAdmissionPriority::High);
+            admission.TryAcquire({1, 1}, LoadSchedulingPriority::High);
         EXPECT_TRUE(acquired);
         if (acquired) {
             admission.Release({1, 1});
@@ -2176,7 +2219,7 @@ TEST_F(IndexEntryWriterV3Test, ReadEntryStreamCancellationWhileWaitingBudget) {
     const auto old_slots = budget.CapacitySlots();
     budget.SetCapacityBytes(0);
     budget.SetCapacitySlots(1);
-    budget.Acquire({slice_size, 1}, LoadAdmissionPriority::High);
+    budget.Acquire({slice_size, 1}, LoadSchedulingPriority::High);
     auto cleanup =
         folly::makeGuard([&budget, old_capacity, old_slots, slice_size]() {
             budget.Release({slice_size, 1});
@@ -2234,4 +2277,489 @@ TEST_F(IndexEntryWriterV3Test, GetEntrySize) {
     auto reader = IndexEntryReader::Open(input, file_size);
 
     ASSERT_EQ(reader->GetEntrySize("sized_entry"), entry_size);
+}
+
+// A one-byte budget admits one oversized slice exclusively. The submission
+// loop cannot reach future.get() until the worker releases that reservation.
+TEST_F(IndexEntryEncryptedV3Test, PositionedConsumerReleasesBeforeFutureGet) {
+    const auto previous_mode = FileWriter::GetMode();
+    auto restore_mode =
+        folly::makeGuard([&] { FileWriter::SetMode(previous_mode); });
+    FileWriter::SetMode(FileWriter::WriteMode::DIRECT);
+    auto& budget = LoadAdmissionController::GetInstance();
+    const auto previous = budget.CapacityBytes();
+    auto restore = folly::makeGuard([&] { budget.SetCapacityBytes(previous); });
+    for (bool encrypted : {false, true}) {
+        SCOPED_TRACE(encrypted);
+        const auto path = kV3FilePath + "_positioned_consumer";
+        const auto size = 2 * DefaultEntryStreamSliceSize() + 17;
+        const auto data = GeneratePattern(size);
+        if (encrypted) {
+            IndexEntryEncryptedLocalWriter writer(path,
+                                                  fs_,
+                                                  mock_cipher_,
+                                                  1,
+                                                  100,
+                                                  GetRootPath(),
+                                                  kMinStreamSliceSize);
+            writer.WriteEntry("data", data.data(), data.size());
+            writer.Finish();
+        } else {
+            IndexEntryDirectStreamWriter writer(CreateOutputStream(path));
+            writer.WriteEntry("data", data.data(), data.size());
+            writer.Finish();
+        }
+        auto reader = IndexEntryReader::Open(
+            CreateInputStream(path), GetFileSize(path), 100);
+        const auto local = GetRootPath() + "/positioned_consumer.bin";
+        PositionedFileWriter writer(local, size, io::Priority::LOW);
+        std::atomic<size_t> writes{0};
+        std::atomic<bool> caller_wrote{false};
+        budget.SetCapacityBytes(1);
+        ASSERT_EQ(budget.CapacityBytes(), 1);
+        auto task = std::async(std::launch::async, [&] {
+            const auto caller = std::this_thread::get_id();
+            reader->ReadEntryStreamAt(
+                "data", [&](size_t offset, const uint8_t* bytes, size_t len) {
+                    if (std::this_thread::get_id() == caller)
+                        caller_wrote = true;
+                    writer.WriteAt(offset, bytes, len);
+                    ++writes;
+                });
+        });
+        const auto status = task.wait_for(std::chrono::seconds(10));
+        // Release a stuck submitter before reporting the regression.
+        if (status != std::future_status::ready)
+            budget.SetCapacityBytes(0);
+        EXPECT_NO_THROW(task.get());
+        EXPECT_EQ(status, std::future_status::ready);
+        EXPECT_FALSE(caller_wrote.load());
+        EXPECT_GT(writes.load(), 1);
+        writer.Finish();
+        std::ifstream file(local, std::ios::binary);
+        std::vector<uint8_t> actual(size);
+        file.read(reinterpret_cast<char*>(actual.data()), actual.size());
+        EXPECT_EQ(actual, data);
+        budget.SetCapacityBytes(0);
+    }
+}
+
+TEST_F(IndexEntryWriterV3Test,
+       PositionedConsumerFailureDrainsAndPreservesCode) {
+    const auto path = kV3FilePath + "_positioned_failure";
+    const auto data = GeneratePattern(2 * DefaultEntryStreamSliceSize() + 17);
+    {
+        IndexEntryDirectStreamWriter writer(CreateOutputStream(path));
+        writer.WriteEntry("data", data.data(), data.size());
+        writer.Finish();
+    }
+    auto reader =
+        IndexEntryReader::Open(CreateInputStream(path), GetFileSize(path));
+    std::atomic<int> active{0};
+    try {
+        reader->ReadEntryStreamAt(
+            "data", [&](size_t offset, const uint8_t*, size_t) {
+                ++active;
+                auto leave = folly::makeGuard([&] { --active; });
+                if (offset == 0) {
+                    ThrowInfo(milvus::ErrorCode::FileWriteFailed,
+                              "injected positioned write failure");
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            });
+        FAIL() << "write failure must propagate";
+    } catch (const milvus::SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), milvus::ErrorCode::FileWriteFailed);
+    }
+    EXPECT_EQ(active.load(), 0);
+    // The reader remains usable, and no task can mutate a retired target.
+    std::vector<uint8_t> actual(data.size());
+    reader->ReadEntryStreamAt(
+        "data", [&](size_t offset, const uint8_t* bytes, size_t len) {
+            std::memcpy(actual.data() + offset, bytes, len);
+        });
+    EXPECT_EQ(actual, data);
+}
+
+TEST_F(IndexEntryWriterV3Test, PositionedConsumerCancellationDrainsWriter) {
+    const auto path = kV3FilePath + "_positioned_cancel";
+    const auto data = GeneratePattern(2 * DefaultEntryStreamSliceSize() + 17);
+    {
+        IndexEntryDirectStreamWriter writer(CreateOutputStream(path));
+        writer.WriteEntry("data", data.data(), data.size());
+        writer.Finish();
+    }
+    folly::CancellationSource cancel;
+    auto reader = IndexEntryReader::Open(CreateInputStream(path),
+                                         GetFileSize(path),
+                                         0,
+                                         milvus::HIGH,
+                                         cancel.getToken());
+    std::promise<void> entered;
+    auto entered_future = entered.get_future();
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    std::atomic<int> active{0};
+    auto task = std::async(std::launch::async, [&] {
+        reader->ReadEntryStreamAt(
+            "data", [&](size_t offset, const uint8_t*, size_t) {
+                ++active;
+                auto leave = folly::makeGuard([&] { --active; });
+                if (offset == 0) {
+                    entered.set_value();
+                    released.wait();
+                }
+            });
+    });
+    const auto status = entered_future.wait_for(std::chrono::seconds(5));
+    cancel.requestCancellation();
+    release.set_value();
+    try {
+        task.get();
+        FAIL() << "cancelled load must not be published";
+    } catch (const milvus::SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), milvus::ErrorCode::FollyCancel);
+    }
+    EXPECT_EQ(status, std::future_status::ready);
+    EXPECT_EQ(active.load(), 0);
+}
+
+TEST_F(IndexEntryWriterV3Test, PositionedConsumerShortReadDrains) {
+    const auto path = kV3FilePath + "_positioned_short";
+    const auto data = GeneratePattern(2 * DefaultEntryStreamSliceSize() + 17);
+    {
+        IndexEntryDirectStreamWriter writer(CreateOutputStream(path));
+        writer.WriteEntry("data", data.data(), data.size());
+        writer.Finish();
+    }
+    auto input = std::make_shared<DelayedFailingInputStream>(
+        CreateInputStream(path),
+        std::vector<DelayedFailingInputStream::Rule>{
+            {MILVUS_V3_MAGIC_SIZE, std::chrono::milliseconds(0), true}});
+    auto reader = IndexEntryReader::Open(input, GetFileSize(path));
+    std::atomic<int> active{0};
+    EXPECT_THROW(
+        reader->ReadEntryStreamAt(
+            "data",
+            [&](size_t, const uint8_t*, size_t) {
+                ++active;
+                auto leave = folly::makeGuard([&] { --active; });
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }),
+        milvus::SegcoreError);
+    EXPECT_EQ(active.load(), 0);
+    const auto local = GetRootPath() + "/positioned_failed_file.bin";
+    EXPECT_THROW(reader->ReadEntryStreamToFile("data", local),
+                 milvus::SegcoreError);
+    EXPECT_FALSE(std::filesystem::exists(local));
+}
+
+TEST_F(IndexEntryWriterV3Test,
+       PositionedConsumerPreservesUnalignedConcatenation) {
+    const auto previous_mode = FileWriter::GetMode();
+    auto restore =
+        folly::makeGuard([&] { FileWriter::SetMode(previous_mode); });
+    FileWriter::SetMode(FileWriter::WriteMode::DIRECT);
+    const auto path = kV3FilePath + "_positioned_concat";
+    const auto first = GeneratePattern(kMinStreamSliceSize + 1);
+    const auto second = GeneratePattern(997);
+    {
+        IndexEntryDirectStreamWriter writer(CreateOutputStream(path));
+        writer.WriteEntry("first", first.data(), first.size());
+        writer.WriteEntry("second", second.data(), second.size());
+        writer.Finish();
+    }
+    auto reader =
+        IndexEntryReader::Open(CreateInputStream(path), GetFileSize(path));
+    const auto local = GetRootPath() + "/positioned_concat.bin";
+    PositionedFileWriter writer(local,
+                                first.size() + second.size(),
+                                io::Priority::LOW,
+                                FileWriter::WriteMode::BUFFERED);
+    reader->ReadEntryStreamAt(
+        "first", [&](size_t offset, const uint8_t* data, size_t len) {
+            writer.WriteAt(offset, data, len);
+        });
+    reader->ReadEntryStreamAt(
+        "second", [&](size_t offset, const uint8_t* data, size_t len) {
+            writer.WriteAt(first.size() + offset, data, len);
+        });
+    EXPECT_EQ(writer.Finish(), first.size() + second.size());
+    std::vector<uint8_t> expected(first);
+    expected.insert(expected.end(), second.begin(), second.end());
+    std::vector<uint8_t> actual(expected.size());
+    std::ifstream file(local, std::ios::binary);
+    file.read(reinterpret_cast<char*>(actual.data()), actual.size());
+    EXPECT_EQ(actual, expected);
+}
+
+TEST_F(IndexEntryWriterV3Test, PositionedFileRejectsCorruptPayloadAndCleansUp) {
+    const auto path = kV3FilePath + "_positioned_corrupt";
+    const auto data = GeneratePattern(kMinStreamSliceSize + 17);
+    {
+        IndexEntryDirectStreamWriter writer(CreateOutputStream(path));
+        writer.WriteEntry("data", data.data(), data.size());
+        writer.Finish();
+    }
+    {
+        std::fstream file(GetRootPath() + "/" + path,
+                          std::ios::in | std::ios::out | std::ios::binary);
+        ASSERT_TRUE(file.is_open());
+        file.seekp(MILVUS_V3_MAGIC_SIZE);
+        const auto corrupt = static_cast<char>(data.front() ^ 0xff);
+        file.write(&corrupt, 1);
+        ASSERT_TRUE(file.good());
+    }
+    auto reader =
+        IndexEntryReader::Open(CreateInputStream(path), GetFileSize(path));
+    const auto local = GetRootPath() + "/positioned_corrupt_output.bin";
+    EXPECT_THROW(reader->ReadEntryStreamToFile("data", local),
+                 milvus::SegcoreError);
+    EXPECT_FALSE(std::filesystem::exists(local));
+}
+
+// One oversized slice owns admission exclusively, making failure-to-submitter
+// propagation deterministic: no later payload read may begin after it fails.
+TEST_F(IndexEntryEncryptedV3Test, PositionedFailureStopsFurtherReads) {
+    auto& budget = LoadAdmissionController::GetInstance();
+    const auto previous = budget.CapacityBytes();
+    auto restore = folly::makeGuard([&] { budget.SetCapacityBytes(previous); });
+    for (bool encrypted : {false, true}) {
+        for (int mode :
+             {0, 1, 2}) {  // read failure, write failure, bulk read failure
+            SCOPED_TRACE(encrypted);
+            SCOPED_TRACE(mode);
+            budget.SetCapacityBytes(0);
+            const auto path = kV3FilePath + "_positioned_stop";
+            const auto data =
+                GeneratePattern(3 * DefaultEntryStreamSliceSize() + 17);
+            if (encrypted) {
+                IndexEntryEncryptedLocalWriter writer(
+                    path,
+                    fs_,
+                    mock_cipher_,
+                    1,
+                    100,
+                    GetRootPath(),
+                    DefaultEntryStreamSliceSize());
+                writer.WriteEntry("data", data.data(), data.size());
+                writer.WriteEntry("later", data.data(), 17);
+                writer.Finish();
+            } else {
+                IndexEntryDirectStreamWriter writer(CreateOutputStream(path));
+                writer.WriteEntry("data", data.data(), data.size());
+                writer.WriteEntry("later", data.data(), 17);
+                writer.Finish();
+            }
+            auto failing = std::make_shared<DelayedFailingInputStream>(
+                CreateInputStream(path),
+                std::vector<DelayedFailingInputStream::Rule>{
+                    {MILVUS_V3_MAGIC_SIZE,
+                     std::chrono::milliseconds(0),
+                     false,
+                     [mode] {
+                         if (mode != 1) {
+                             ThrowInfo(milvus::ErrorCode::FileReadFailed,
+                                       "injected first payload read failure");
+                         }
+                     }}});
+            auto input = std::make_shared<RecordingInputStream>(failing);
+            auto reader = IndexEntryReader::Open(input, GetFileSize(path), 100);
+            const auto metadata_reads = input->ReadRanges().size();
+            budget.SetCapacityBytes(1);
+            std::atomic<size_t> writes{0};
+            try {
+                if (mode == 2) {
+                    reader->ReadEntriesStreamToFiles(
+                        {{"data", GetRootPath() + "/positioned_stop.bin"},
+                         {"later",
+                          GetRootPath() + "/positioned_stop_later.bin"}});
+                } else {
+                    reader->ReadEntryStreamAt(
+                        "data", [&](size_t, const uint8_t*, size_t) {
+                            ++writes;
+                            ThrowInfo(milvus::ErrorCode::FileWriteFailed,
+                                      "injected first payload write failure");
+                        });
+                }
+                FAIL() << "worker failure must propagate";
+            } catch (const milvus::SegcoreError& error) {
+                EXPECT_EQ(error.get_error_code(),
+                          mode == 1 ? milvus::ErrorCode::FileWriteFailed
+                                    : milvus::ErrorCode::FileReadFailed);
+            }
+            EXPECT_EQ(input->ReadRanges().size() - metadata_reads, 1);
+            EXPECT_EQ(writes.load(), mode == 1 ? 1 : 0);
+        }
+    }
+}
+
+TEST_F(IndexEntryWriterV3Test, AsyncStreamAdmissionLeavesCallerResponsive) {
+    IndexEntryStreamConfigGuard config;
+    const auto data = GeneratePattern(kMinStreamSliceSize);
+    const auto path = kV3FilePath + "_async_admission";
+    {
+        IndexEntryDirectStreamWriter writer(CreateOutputStream(path));
+        writer.WriteEntry("data", data.data(), data.size());
+        writer.Finish();
+    }
+    auto reader =
+        IndexEntryReader::Open(CreateInputStream(path), GetFileSize(path));
+    auto& budget = LoadAdmissionController::GetInstance();
+    budget.SetCapacityBytes(0);
+    budget.SetCapacitySlots(1);
+    const std::string entry_name = "data";
+    folly::CPUThreadPoolExecutor caller(1);
+    for (bool positioned : {false, true}) {
+        SCOPED_TRACE(positioned);
+        folly::CancellationSource cancel;
+        budget.Acquire({0, 1}, LoadSchedulingPriority::High);
+        bool held = true;
+        std::atomic<size_t> callbacks{0};
+        auto task =
+            positioned
+                ? reader->ReadEntryStreamAtAsync(
+                      entry_name,
+                      [&](size_t, const uint8_t*, size_t) { ++callbacks; })
+                : reader->ReadEntryStreamAsync(
+                      entry_name, [&](const uint8_t*, size_t) { ++callbacks; });
+        auto load = std::async(std::launch::async, [&] {
+            folly::coro::blockingWait(folly::coro::co_withCancellation(
+                cancel.getToken(),
+                folly::coro::co_withExecutor(&caller, std::move(task))));
+        });
+        auto cleanup = folly::makeGuard([&] {
+            cancel.requestCancellation();
+            if (held)
+                budget.Release({0, 1});
+            if (load.valid())
+                load.wait();
+        });
+        EXPECT_EQ(load.wait_for(std::chrono::milliseconds(50)),
+                  std::future_status::timeout);
+        auto marker =
+            folly::via(&caller, [] {}).via(&folly::InlineExecutor::instance());
+        EXPECT_TRUE(marker.wait(std::chrono::seconds(2)).isReady());
+        cancel.requestCancellation();
+        const auto status = load.wait_for(std::chrono::seconds(2));
+        budget.Release({0, 1});
+        held = false;
+        EXPECT_EQ(status, std::future_status::ready);
+        try {
+            load.get();
+            FAIL() << "expected cancelled admission";
+        } catch (const milvus::SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), milvus::ErrorCode::FollyCancel);
+        }
+        EXPECT_EQ(callbacks.load(), 0);
+    }
+}
+
+TEST_F(IndexEntryWriterV3Test, AsyncStreamReadDrainsOnInheritedCancellation) {
+    const auto data = GeneratePattern(kMinStreamSliceSize);
+    const auto path = kV3FilePath + "_async_drain";
+    {
+        IndexEntryDirectStreamWriter writer(CreateOutputStream(path));
+        writer.WriteEntry("data", data.data(), data.size());
+        writer.Finish();
+    }
+    const std::string entry_name = "data";
+    folly::CPUThreadPoolExecutor caller(1);
+    for (bool positioned : {false, true}) {
+        SCOPED_TRACE(positioned);
+        std::promise<void> entered, release;
+        auto released = release.get_future().share();
+        auto input = std::make_shared<DelayedFailingInputStream>(
+            CreateInputStream(path),
+            std::vector<DelayedFailingInputStream::Rule>{
+                {MILVUS_V3_MAGIC_SIZE,
+                 std::chrono::milliseconds(0),
+                 false,
+                 [&] {
+                     entered.set_value();
+                     released.wait();
+                 }}});
+        auto reader = IndexEntryReader::Open(input, GetFileSize(path));
+        folly::CancellationSource cancel;
+        auto task = positioned
+                        ? reader->ReadEntryStreamAtAsync(
+                              entry_name, [](size_t, const uint8_t*, size_t) {})
+                        : reader->ReadEntryStreamAsync(
+                              entry_name, [](const uint8_t*, size_t) {});
+        auto load = std::async(std::launch::async, [&] {
+            folly::coro::blockingWait(folly::coro::co_withCancellation(
+                cancel.getToken(),
+                folly::coro::co_withExecutor(&caller, std::move(task))));
+        });
+        bool resumed = false;
+        auto cleanup = folly::makeGuard([&] {
+            cancel.requestCancellation();
+            if (!resumed)
+                release.set_value();
+            if (load.valid())
+                load.wait();
+        });
+        ASSERT_EQ(entered.get_future().wait_for(std::chrono::seconds(2)),
+                  std::future_status::ready);
+        auto marker =
+            folly::via(&caller, [] {}).via(&folly::InlineExecutor::instance());
+        EXPECT_TRUE(marker.wait(std::chrono::seconds(2)).isReady());
+        cancel.requestCancellation();
+        EXPECT_EQ(load.wait_for(std::chrono::milliseconds(50)),
+                  std::future_status::timeout);
+        release.set_value();
+        resumed = true;
+        try {
+            load.get();
+            FAIL() << "expected cancellation after drained read";
+        } catch (const milvus::SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), milvus::ErrorCode::FollyCancel);
+        }
+    }
+}
+
+TEST_F(IndexEntryWriterV3Test, PrecancelledStreamFilePreservesExistingTarget) {
+    const auto data = GeneratePattern(kMinStreamSliceSize);
+    const auto path = kV3FilePath + "_precancelled_stream";
+    {
+        IndexEntryDirectStreamWriter writer(CreateOutputStream(path));
+        writer.WriteEntry("data", data.data(), data.size());
+        writer.Finish();
+    }
+    auto reader =
+        IndexEntryReader::Open(CreateInputStream(path), GetFileSize(path));
+    const std::string target = GetRootPath() + "/existing-stream-file";
+    const std::string original = "keep existing file";
+    {
+        std::ofstream output(target, std::ios::binary);
+        output << original;
+    }
+    folly::CancellationSource cancel;
+    cancel.requestCancellation();
+    try {
+        folly::coro::blockingWait(folly::coro::co_withCancellation(
+            cancel.getToken(),
+            reader->ReadEntryStreamToFileAsync("data", target)));
+        FAIL() << "expected inherited cancellation";
+    } catch (const milvus::SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), milvus::ErrorCode::FollyCancel);
+    }
+    std::ifstream input(target, std::ios::binary);
+    ASSERT_TRUE(input.is_open());
+    const std::string actual{std::istreambuf_iterator<char>(input),
+                             std::istreambuf_iterator<char>()};
+    EXPECT_EQ(actual, original);
+    ::unlink(target.c_str());
+}
+
+TEST(IndexEntryFooterSizeTest, RejectsSizesBeyondUint32Field) {
+    constexpr size_t kMax = std::numeric_limits<uint32_t>::max();
+    EXPECT_EQ(ToV3FooterSize(0, "meta"), 0U);
+    EXPECT_EQ(ToV3FooterSize(kMax, "meta"), kMax);
+    try {
+        static_cast<void>(ToV3FooterSize(kMax + 1, "directory"));
+        ADD_FAILURE() << "footer size beyond uint32 was accepted";
+    } catch (const milvus::SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), milvus::ErrorCode::Unsupported);
+    }
 }

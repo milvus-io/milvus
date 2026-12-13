@@ -79,13 +79,12 @@ func (m *Manager) notifyReadersLocked() {
 // Local physical GC is pinned only for this call. Chunk buffers use the shared
 // byte-budgeted cache; decoding adds one section in addition to the batch.
 func (m *Manager) ReadTransform(ctx context.Context, vchannel string, after, through uint64, limits ReadLimits) (TransformBatch, error) {
-	m.readMu.RLock()
-	defer m.readMu.RUnlock()
+	defer m.pinRead()()
 	m.mu.Lock()
 	if m.readableChanged == nil {
 		m.readableChanged = make(chan struct{})
 	}
-	batch := TransformBatch{CoveredThrough: after, ReadableThrough: m.readableThrough, Changed: m.readableChanged}
+	batch := TransformBatch{CoveredThrough: after, ReadableThrough: max(m.readableThrough, m.queryBarriers[vchannel]), Changed: m.readableChanged}
 	if notifier := m.transformNotifiers[vchannel]; notifier != nil {
 		if notifier.changed == nil {
 			notifier.changed = make(chan struct{})

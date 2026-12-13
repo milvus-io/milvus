@@ -23,7 +23,6 @@ from chaos import constants
 from common import common_func as cf
 from common import common_type as ct
 from common.common_type import CheckTasks
-from common.milvus_sys import MilvusSys
 from faker import Faker
 from minio import Minio
 from prettytable import PrettyTable
@@ -67,14 +66,19 @@ class Singleton(type):
 
 
 class EventRecords(metaclass=Singleton):
-    def __init__(self):
-        self.file_name = f"/tmp/ci_logs/event_records_{uuid.uuid4()}.jsonl"
+    def __init__(self, file_name=None):
+        configured = file_name or os.environ.get("CHAOS_SIGNAL_FILE")
+        self.file_name = configured or f"/tmp/ci_logs/event_records_{uuid.uuid4()}.jsonl"
 
-    def insert(self, event_name, event_status, ts=None):
+    def insert(self, event_name, event_status, ts=None, **extra):
         log.info(f"insert event: {event_name}, {event_status}")
         insert_ts = datetime.fromtimestamp(time.time()).strftime("%Y-%m-%d %H:%M:%S.%f") if ts is None else ts
         data = {"event_name": event_name, "event_status": event_status, "event_ts": insert_ts}
+        data.update(extra)
         with event_lock:
+            parent_dir = os.path.dirname(self.file_name)
+            if parent_dir:
+                os.makedirs(parent_dir, exist_ok=True)
             with open(self.file_name, "a") as f:
                 f.write(json.dumps(data) + "\n")
 
@@ -274,6 +278,7 @@ class Op(Enum):
     create_collection = "create_collection"
     create_partition = "create_partition"
     insert = "insert"
+    recovery_continuation = "recovery_continuation"
     insert_freshness = "insert_freshness"
     upsert = "upsert"
     upsert_freshness = "upsert_freshness"
@@ -573,7 +578,6 @@ class Checker:
         p_name = partition_name if partition_name is not None else "_default"
         self.p_name = p_name
         self.p_names = [self.p_name] if partition_name is not None else None
-        self.ms = MilvusSys()
         self.bucket_name = cf.param_info.param_bucket_name
 
         # Initialize MilvusClient - prioritize uri and token
@@ -592,9 +596,9 @@ class Checker:
             token = f"{cf.param_info.param_user}:{cf.param_info.param_password}"
         self.milvus_client = MilvusClient(uri=uri, token=token)
 
-        # Also create a connection for low-level APIs that MilvusClient doesn't support
-        self.alias = cf.gen_unique_str("checker_alias_")
-        connections.connect(alias=self.alias, uri=uri, token=token)
+        # Legacy workloads open an ORM connection only when they access alias.
+        self._legacy_alias = None
+        self._legacy_connection = {"uri": uri, "token": token}
 
         # Get or create schema
         collection_exists = self.milvus_client.has_collection(c_name)
@@ -834,6 +838,14 @@ class Checker:
         self.operation_interval_seconds = interval_seconds
         self.initial_jitter_seconds = initial_jitter_seconds
 
+    @property
+    def alias(self):
+        if self._legacy_alias is None:
+            alias = cf.gen_unique_str("checker_alias_")
+            connections.connect(alias=alias, **self._legacy_connection)
+            self._legacy_alias = alias
+        return self._legacy_alias
+
     def get_schema(self):
         collection_info = self.milvus_client.describe_collection(self.c_name)
         return collection_info
@@ -876,7 +888,7 @@ class Checker:
             )
             return res, True
         except Exception as e:
-            return str(e), False
+            return e, False
 
     def total(self):
         return self._succ + self._fail
@@ -1941,12 +1953,19 @@ class AddFieldChecker(Checker):
             )
             log.debug(f"add field {new_field_name} to collection {self.c_name}")
             time.sleep(1)
-            _, result = self.insert_data()
+            res, result = self.insert_data()
+            if not result and isinstance(res, SchemaMismatchRetryableException):
+                # Refresh the active database's schema and retry only the insert, not the DDL.
+                context = self.milvus_client._generate_call_context()
+                self.milvus_client._get_connection()._invalidate_schema(self.c_name, db_name=context.get_db_name())
+                res, result = self.insert_data()
+            if not result:
+                return str(res), False
             _ = self.milvus_client.query(
                 collection_name=self.c_name, filter=f"{new_field_name} >= 0", output_fields=[new_field_name]
             )
             log.debug(f"query with field {new_field_name} success")
-            return None, result
+            return None, True
         except Exception as e:
             log.error(e)
             return str(e), False
@@ -2159,27 +2178,29 @@ class UpsertChecker(Checker):
 
     @trace()
     def upsert_entities(self):
-        try:
-            res = self.milvus_client.upsert(collection_name=self.c_name, data=self.data, timeout=timeout)
-            return res, True
-        except SchemaMismatchRetryableException:
-            # Schema changed concurrently (AddVectorFieldChecker). Invalidate the SDK schema cache
-            # so the next upsert_rows() fetches the new schema_timestamp, then retry once.
-            log.debug("[UpsertChecker] schema_timestamp stale, invalidating cache and retrying")
+        deadline = time.monotonic() + timeout
+        for attempt in range(3):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return "upsert schema retry deadline exceeded", False
             try:
-                self.milvus_client._get_connection()._invalidate_schema(self.c_name)
-            except Exception:
-                pass
-            self.data = cf.gen_row_data_by_schema(nb=constants.DELTA_PER_INS, schema=self.get_schema())
-            try:
-                res = self.milvus_client.upsert(collection_name=self.c_name, data=self.data, timeout=timeout)
+                res = self.milvus_client.upsert(collection_name=self.c_name, data=self.data, timeout=remaining)
                 return res, True
+            except SchemaMismatchRetryableException as e:
+                if attempt == 2:
+                    return str(e), False
+                # Concurrent scalar/vector additions can invalidate two successive schema versions.
+                # These rejections have not written data. Keep the original PKs and payload;
+                # newly added fields are nullable, so regenerating rows is unnecessary.
+                log.debug(f"[UpsertChecker] refreshing stale schema after attempt {attempt + 1}")
+                try:
+                    context = self.milvus_client._generate_call_context()
+                    self.milvus_client._get_connection()._invalidate_schema(self.c_name, db_name=context.get_db_name())
+                except Exception as refresh_error:
+                    return str(refresh_error), False
             except Exception as e:
-                log.info(f"upsert failed (retry): {e}")
+                log.info(f"upsert failed: {e}")
                 return str(e), False
-        except Exception as e:
-            log.info(f"upsert failed: {e}")
-            return str(e), False
 
     @exception_handler()
     def run_task(self):
@@ -3888,8 +3909,6 @@ class SnapshotRestoreChecker(Checker):
         super().__init__(collection_name=collection_name, schema=schema)
         self.snapshot_name = None
         self.restored_collection = None
-        self.snapshot_row_count = 0
-        self.snapshot_sample_pks = []
 
     def _do_insert(self, nb=100):
         """Insert rows into the checker's own collection."""
@@ -3949,36 +3968,33 @@ class SnapshotRestoreChecker(Checker):
         except Exception as e:
             log.warning(f"[SnapshotRestoreChecker] DML operation {op} failed: {e}")
 
+    def _query_row_count(self, collection_name):
+        res = self.milvus_client.query(
+            collection_name=collection_name, filter="", output_fields=["count(*)"], consistency_level="Strong"
+        )
+        if not res:
+            raise ValueError(f"Count query for {collection_name} returned no result")
+        return res[0]["count(*)"]
+
     def _capture_snapshot_state(self):
-        """Capture current collection state after flush."""
-        try:
-            res = self.milvus_client.query(
-                collection_name=self.c_name, filter="", output_fields=["count(*)"], consistency_level="Strong"
-            )
-            self.snapshot_row_count = res[0]["count(*)"] if res else 0
+        """Capture the count and sampled PKs for this restore cycle."""
+        row_count = self._query_row_count(self.c_name)
+        if row_count == 0:
+            return 0, []
+        sample_size = min(50, row_count)
+        res = self.milvus_client.query(
+            collection_name=self.c_name,
+            filter="",
+            output_fields=[self.int64_field_name],
+            limit=sample_size,
+            consistency_level="Strong",
+        )
+        sample_pks = [r[self.int64_field_name] for r in res]
+        if len(sample_pks) != sample_size:
+            raise ValueError(f"Expected {sample_size} sample PKs, got {len(sample_pks)}")
+        return row_count, sample_pks
 
-            if self.snapshot_row_count > 0:
-                sample_size = min(50, self.snapshot_row_count)
-                res = self.milvus_client.query(
-                    collection_name=self.c_name,
-                    filter=f"{self.int64_field_name} >= 0",
-                    output_fields=[self.int64_field_name],
-                    limit=sample_size,
-                    consistency_level="Strong",
-                )
-                self.snapshot_sample_pks = [r[self.int64_field_name] for r in res]
-            else:
-                self.snapshot_sample_pks = []
-
-            log.info(
-                f"[SnapshotRestoreChecker] Captured snapshot state: row_count={self.snapshot_row_count}, sample_pks={len(self.snapshot_sample_pks)}"
-            )
-        except Exception as e:
-            log.warning(f"Failed to capture snapshot state: {e}")
-            self.snapshot_row_count = 0
-            self.snapshot_sample_pks = []
-
-    def _verify_restored_data(self, restored_name):
+    def _verify_restored_data(self, restored_name, expected_count, sample_pks):
         """Verify data correctness after restore."""
         try:
             self.milvus_client.load_collection(restored_name)
@@ -3987,20 +4003,15 @@ class SnapshotRestoreChecker(Checker):
             return False, f"Failed to load restored collection: {e}"
 
         try:
-            res = self.milvus_client.query(
-                collection_name=restored_name, filter="", output_fields=["count(*)"], consistency_level="Strong"
-            )
-            actual_count = res[0]["count(*)"] if res else 0
+            actual_count = self._query_row_count(restored_name)
 
-            log.info(
-                f"[SnapshotRestoreChecker] Verify restored data: expected={self.snapshot_row_count}, actual={actual_count}"
-            )
+            log.info(f"[SnapshotRestoreChecker] Verify restored data: expected={expected_count}, actual={actual_count}")
 
-            if actual_count != self.snapshot_row_count:
-                return False, f"Row count mismatch: expected {self.snapshot_row_count}, got {actual_count}"
+            if actual_count != expected_count:
+                return False, f"Row count mismatch: expected {expected_count}, got {actual_count}"
 
-            if self.snapshot_sample_pks:
-                filter_expr = f"{self.int64_field_name} in {self.snapshot_sample_pks}"
+            if sample_pks:
+                filter_expr = f"{self.int64_field_name} in {sample_pks}"
                 res = self.milvus_client.query(
                     collection_name=restored_name,
                     filter=filter_expr,
@@ -4008,13 +4019,13 @@ class SnapshotRestoreChecker(Checker):
                     consistency_level="Strong",
                 )
                 found_pks = {r[self.int64_field_name] for r in res}
-                expected_pks = set(self.snapshot_sample_pks)
+                expected_pks = set(sample_pks)
 
                 if found_pks != expected_pks:
                     missing = expected_pks - found_pks
                     return False, f"Missing PKs after restore: {missing}"
 
-            return True, f"Data verified: row_count={actual_count}, sample_pks={len(self.snapshot_sample_pks)}"
+            return True, f"Data verified: row_count={actual_count}, sample_pks={len(sample_pks)}"
         except Exception as e:
             return False, f"Verification failed: {e}"
 
@@ -4040,9 +4051,11 @@ class SnapshotRestoreChecker(Checker):
             self.milvus_client.create_snapshot(self.snapshot_name, self.c_name)
             log.info(f"Created snapshot {self.snapshot_name} for collection {self.c_name}")
 
-            self._capture_snapshot_state()
-            row_count_before = self.snapshot_row_count
-            log.info(f"State after snapshot: row_count={row_count_before}, sample_pks={len(self.snapshot_sample_pks)}")
+            try:
+                expected_count, sample_pks = self._capture_snapshot_state()
+            except Exception as e:
+                return f"Failed to capture snapshot state: {e}", False
+            log.info(f"State after snapshot: row_count={expected_count}, sample_pks={len(sample_pks)}")
 
             # 4. Restore to new collection
             self.restored_collection = cf.gen_unique_str("restored_")
@@ -4065,7 +4078,7 @@ class SnapshotRestoreChecker(Checker):
                 return f"Restore timeout after {restore_timeout}s", False
 
             # 6. Verify data correctness
-            verified, msg = self._verify_restored_data(self.restored_collection)
+            verified, msg = self._verify_restored_data(self.restored_collection, expected_count, sample_pks)
             if not verified:
                 return msg, False
 

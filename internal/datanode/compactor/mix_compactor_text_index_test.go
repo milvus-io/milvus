@@ -18,6 +18,7 @@ package compactor
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -32,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/indexcgowrapper"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -124,6 +126,49 @@ func TestMixCompaction_createTextIndex_PropagatesError(t *testing.T) {
 
 	_, err := task.createTextIndex(context.Background(), &datapb.CompactionSegment{SegmentID: 99})
 	assert.ErrorIs(t, err, assert.AnError)
+}
+
+func TestCompactionTextIndexBuildsStoredAndMissingChildren(t *testing.T) {
+	paramtable.Init()
+	for _, present := range []bool{false, true} {
+		t.Run(fmt.Sprintf("present=%t", present), func(t *testing.T) {
+			schema := textMatchSchema(201)
+			child := schema.Fields[0]
+			child.Name = "s[text_field]"
+			child.DataType = schemapb.DataType_Array
+			child.ElementType = schemapb.DataType_VarChar
+			child.ElementNullable = true
+			child.TypeParams = append(child.GetTypeParams(),
+				&commonpb.KeyValuePair{Key: common.EnableAnalyzerKey, Value: "true"},
+				&commonpb.KeyValuePair{Key: common.ArrayTextMatchKey, Value: "true"},
+				&commonpb.KeyValuePair{Key: common.StructSubFieldAddedKey, Value: "true"})
+			schema.Fields = nil
+			schema.StructArrayFields = []*schemapb.StructArrayFieldSchema{{FieldID: 200, Name: "s", Fields: []*schemapb.FieldSchema{
+				child, {FieldID: 202, Name: "s[id]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64},
+			}}}
+			fields := map[int64]struct{}{202: {}}
+			if present {
+				fields[201] = struct{}{}
+			}
+			read := mockey.Mock(packed.GetManifestFieldIDs).Return(fields, nil).Build()
+			defer read.UnPatch()
+			build := mockey.Mock(indexcgowrapper.CreateIndex).To(func(_ context.Context, params *indexcgopb.BuildIndexInfo) (indexcgowrapper.CodecIndex, error) {
+				require.NotNil(t, params.GetStructTextSource())
+				require.Nil(t, params.GetStructTextSource().GetSiblingFieldSchema())
+				require.Len(t, params.GetStructTextSource().GetCandidateSiblingSchemas(), 1)
+				require.Equal(t, int64(202), params.GetStructTextSource().GetCandidateSiblingSchemas()[0].GetFieldID())
+				return fakeTextIndex{}, nil
+			}).Build()
+			defer build.UnPatch()
+			segment := &datapb.CompactionSegment{SegmentID: 3, NumOfRows: 2, Manifest: packed.MarshalManifestPath("files/insert_log/1/2/3", 1)}
+			stats, err := createTextIndex(context.Background(), nil, &datapb.CompactionPlan{PlanID: 10, Schema: schema}, compaction.GenParams(), storage.StorageV3, 1, 2, 3, 10, segment)
+			require.NoError(t, err)
+			require.Zero(t, read.Times())
+			require.NotNil(t, stats[201])
+			require.EqualValues(t, 1, build.Times())
+			require.NotEmpty(t, stats[201].GetFiles())
+		})
+	}
 }
 
 func TestCreateTextIndexPropagatesPluginContext(t *testing.T) {
@@ -305,7 +350,6 @@ func TestMixCompaction_Compact_InlineTextIndex(t *testing.T) {
 	mergeOut := []*datapb.CompactionSegment{
 		{SegmentID: 1, NumOfRows: 100, IsSorted: true},                            // build
 		{SegmentID: 2, NumOfRows: 0, IsSorted: true},                              // skip: empty
-		{SegmentID: 3, NumOfRows: 200, IsSortedByNamespace: true},                 // build
 		{SegmentID: 4, NumOfRows: 50},                                             // skip: unsorted interim output
 		{SegmentID: 5, NumOfRows: 300, IsSorted: true, Manifest: "orig-manifest"}, // build + V3 manifest
 	}
@@ -375,10 +419,9 @@ func TestMixCompaction_Compact_InlineTextIndex(t *testing.T) {
 	for _, s := range result.GetSegments() {
 		byID[s.GetSegmentID()] = s
 	}
-	require.Len(t, byID, 5)
+	require.Len(t, byID, 4)
 	assert.Len(t, byID[1].GetTextStatsLogs(), 1, "sorted output gets inline text index")
 	assert.Nil(t, byID[2].GetTextStatsLogs(), "empty output skipped")
-	assert.Len(t, byID[3].GetTextStatsLogs(), 1, "sorted-by-namespace output gets inline text index")
 	assert.Nil(t, byID[4].GetTextStatsLogs(), "unsorted interim output skipped")
 	assert.Len(t, byID[5].GetTextStatsLogs(), 1, "V3 sorted output gets inline text index")
 	assert.Equal(t, "new-manifest", byID[5].GetManifest(), "V3 manifest rewritten")

@@ -18,6 +18,7 @@ package querycoordv2
 
 import (
 	"context"
+	"maps"
 	"strconv"
 	"time"
 
@@ -27,11 +28,15 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/querycoordv2/autoscale"
 	"github.com/milvus-io/milvus/internal/querycoordv2/job"
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	"github.com/milvus-io/milvus/internal/querycoordv2/session"
-	"github.com/milvus-io/milvus/internal/querycoordv2/task"
+	"github.com/milvus-io/milvus/internal/querycoordv2/utils"
+	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
+	"github.com/milvus-io/milvus/internal/views/coord/loadstatus"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -189,7 +194,7 @@ func (s *Server) checkLoadResource(ctx context.Context, req *job.AlterLoadConfig
 	}
 
 	mlog.Warn(ctx, "skip load resource precheck due to internal error",
-		mlog.Int64("collectionID", req.CollectionInfo.GetCollectionID()),
+		mlog.Int64("collectionID", req.CollectionInfo.ID),
 		mlog.Err(err),
 	)
 	return requiredByRG, nil
@@ -220,7 +225,7 @@ func (s *Server) evaluateLoadResource(ctx context.Context, req *job.AlterLoadCon
 	)
 	err = checkAutoscaleLoadResourceByRGWithCapacity(requiredByRG, currentByRG, capacityByRG, globalCapacity, globalLimit, autoscaleEnabled)
 	mlog.Info(ctx, "autoscale load resource precheck",
-		mlog.Int64("collectionID", req.CollectionInfo.GetCollectionID()),
+		mlog.Int64("collectionID", req.CollectionInfo.ID),
 		mlog.Bool("autoscaleEnabled", autoscaleEnabled),
 		mlog.Bool("passed", err == nil),
 		mlog.Any("requiredByRGMB", resourceUsageByRGToMB(requiredByRG)),
@@ -239,11 +244,58 @@ func (s *Server) evaluateLoadResource(ctx context.Context, req *job.AlterLoadCon
 	return requiredByRG, nil
 }
 
-func recordLoadResourceDemand(requiredByRG map[string]autoscaleResourceUsage) {
+func recordLoadResourceDemand(source string, requiredByRG map[string]autoscaleResourceUsage) {
 	for rgName, usage := range requiredByRG {
-		metrics.QueryCoordLoadDemandMemoryBytes.WithLabelValues(rgName).Add(float64(usage.memoryBytes))
-		metrics.QueryCoordLoadDemandDiskBytes.WithLabelValues(rgName).Add(float64(usage.diskBytes))
+		metrics.QueryCoordLoadDemandMemoryBytes.WithLabelValues(rgName, source).Add(float64(usage.memoryBytes))
+		metrics.QueryCoordLoadDemandDiskBytes.WithLabelValues(rgName, source).Add(float64(usage.diskBytes))
 	}
+}
+
+// GetImportLoadDemandRecorder binds the current load config for a loaded
+// collection. A nil recorder lets DataCoord skip collecting segment IDs.
+func (s *Server) GetImportLoadDemandRecorder(ctx context.Context, collectionID int64) func([]int64) {
+	store := s.qviewsRuntime.loadConfigStore
+	if !store.Contains(collectionID) {
+		return nil
+	}
+	collection, err := s.meta.GetCollectionInfo(collectionID)
+	if err != nil {
+		mlog.Warn(ctx, "failed to check collection load state for import demand", mlog.FieldCollectionID(collectionID), mlog.Err(err))
+		return nil
+	}
+	progress := loadstatus.Get(store, s.qviewsRuntime.shardViewRegistry, collectionID, collection.VChannelNames)
+	if !progress.Ready() {
+		return nil
+	}
+	return func(segmentIDs []int64) {
+		ctx, cancel := context.WithTimeout(ctx, paramtable.Get().QueryCoordCfg.BrokerTimeout.GetAsDuration(time.Millisecond))
+		defer cancel()
+		requiredByRG, err := s.requiredImportLoadResourceByRG(ctx, collection, progress.Config, segmentIDs)
+		if err != nil {
+			mlog.Warn(ctx, "failed to estimate import load demand", mlog.FieldCollectionID(collectionID), mlog.Err(err))
+			return
+		}
+		recordLoadResourceDemand(metrics.LoadDemandSourceImport, requiredByRG)
+	}
+}
+
+func (s *Server) requiredImportLoadResourceByRG(ctx context.Context, collection *metacache.CollectionInfo, config *loadmgr.LoadConfig, segmentIDs []int64) (map[string]autoscaleResourceUsage, error) {
+	segments, indexes, err := s.getLoadResourceMetadata(ctx, collection.ID, segmentIDs, typeutil.NewUniqueSet(config.PartitionIDs...))
+	if err != nil || len(segments) == 0 {
+		return nil, err
+	}
+	// The estimator interprets an empty field list as all fields. A load
+	// configuration with no preload fields still includes the system fields.
+	loadFields := append(qviewsLoadFieldIDs(config), common.RowIDField, common.TimeStampField)
+	usage, err := estimateLoadResourceForLoadConfig(ctx, collection.Schema, collection.Properties, segments, indexes, loadFields)
+	if err != nil || usage.isZero() {
+		return nil, err
+	}
+	replicasByRG := make(map[string]int)
+	for _, replica := range config.Replicas {
+		replicasByRG[replica.ResourceGroup]++
+	}
+	return buildRequiredLoadResourceByRG(usage, replicasByRG), nil
 }
 
 func resourceUsageByRGToMB(usages map[string]autoscaleResourceUsage) map[string]map[string]float64 {
@@ -277,7 +329,7 @@ func autoscaleGlobalLimitFromConfig(maxMemoryLimitGB, maxDiskLimitGB int64) auto
 }
 
 func (s *Server) requiredLoadResourceByRG(ctx context.Context, req *job.AlterLoadConfigRequest) (map[string]autoscaleResourceUsage, error) {
-	collectionID := req.CollectionInfo.GetCollectionID()
+	collectionID := req.CollectionInfo.ID
 	expectedPartitionIDs := req.Expected.ExpectedPartitionIDs
 	if len(expectedPartitionIDs) == 0 {
 		return nil, nil
@@ -296,20 +348,15 @@ func (s *Server) requiredLoadResourceByRG(ctx context.Context, req *job.AlterLoa
 	})
 	// Recovery info only carries compact segment metadata, while resource
 	// estimation needs the complete binlog and statistics payload.
-	segments, err = s.broker.GetSegmentInfo(ctx, segmentIDs...)
-	if err != nil {
-		return nil, err
-	}
-
-	indexes, err := getIndexInfoBySegments(ctx, s.broker, collectionID, segmentIDs)
+	segments, indexes, err := s.getLoadResourceMetadata(ctx, collectionID, segmentIDs, nil)
 	if err != nil {
 		return nil, err
 	}
 
 	expectedUsage, err := estimateLoadResourceForLoadConfig(
 		ctx,
-		req.CollectionInfo.GetSchema(),
-		req.CollectionInfo.GetProperties(),
+		req.CollectionInfo.Schema,
+		req.CollectionInfo.Properties,
 		segments,
 		indexes,
 		req.Expected.ExpectedLoadFields,
@@ -329,8 +376,11 @@ func (s *Server) requiredLoadResourceByRG(ctx context.Context, req *job.AlterLoa
 		if len(currentSegments) > 0 {
 			currentUsage, err = estimateLoadResourceForLoadConfig(
 				ctx,
-				currentSchema(req),
-				req.CollectionInfo.GetProperties(),
+				// The live collection view. This used to prefer a schema
+				// cached on meta.Collection at load time, which was both a
+				// duplicate of DC's copy and staler than this one.
+				req.CollectionInfo.Schema,
+				req.CollectionInfo.Properties,
 				currentSegments,
 				indexes,
 				req.Current.GetLoadFields(),
@@ -345,16 +395,39 @@ func (s *Server) requiredLoadResourceByRG(ctx context.Context, req *job.AlterLoa
 	return buildRequiredLoadResourceByRGForLoadConfig(expectedUsage, currentUsage, currentReplicasNumber, req.Expected.ExpectedReplicaNumber), nil
 }
 
-func currentSchema(req *job.AlterLoadConfigRequest) *schemapb.CollectionSchema {
-	if req.Current.Collection != nil && req.Current.Collection.Schema != nil {
-		return req.Current.Collection.Schema
+// getLoadResourceMetadata limits legacy index lookups to the requested partitions
+// when the caller supplies a partition filter.
+func (s *Server) getLoadResourceMetadata(ctx context.Context, collectionID int64, segmentIDs []int64, partitionIDs typeutil.Set[int64]) ([]*datapb.SegmentInfo, map[int64][]*querypb.FieldIndexInfo, error) {
+	segments, indexes, err := s.broker.GetSegmentInfoForResourceEstimation(ctx, collectionID, segmentIDs...)
+	if err != nil {
+		return nil, nil, err
 	}
-	return req.CollectionInfo.GetSchema()
+
+	if partitionIDs != nil {
+		segments = filterSegmentsByPartitionIDs(segments, partitionIDs)
+		segmentIDs = lo.Map(segments, func(segment *datapb.SegmentInfo, _ int) int64 {
+			return segment.GetID()
+		})
+	}
+	legacyIDs := lo.Filter(segmentIDs, func(id int64, _ int) bool {
+		_, projected := indexes[id]
+		return !projected
+	})
+	legacy, err := getIndexInfoBySegments(ctx, s.broker, collectionID, legacyIDs)
+	if err != nil {
+		return nil, nil, err
+	}
+	if indexes == nil {
+		indexes = legacy
+	} else {
+		maps.Copy(indexes, legacy)
+	}
+	return segments, indexes, nil
 }
 
 func estimateLoadResourceForLoadConfig(ctx context.Context, schema *schemapb.CollectionSchema, collectionProperties []*commonpb.KeyValuePair, segments []*datapb.SegmentInfo, indexes map[int64][]*querypb.FieldIndexInfo, loadFields []int64) (autoscaleResourceUsage, error) {
 	if schema != nil {
-		schema = task.ApplyCollectionMmapSetting(typeutil.Clone(schema), collectionProperties)
+		schema = utils.ApplyCollectionMmapSetting(typeutil.Clone(schema), collectionProperties)
 	}
 	usage, err := autoscale.EstimateSegmentsLoadResourceForLoadConfig(ctx, schema, segments, indexes, loadFields, autoscale.DefaultEstimateOptions())
 	if err != nil {

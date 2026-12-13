@@ -35,6 +35,11 @@ var messageTypePropertiesMap = map[MessageType]MessageTypeProperties{
 		CipherEnabled:  true,
 		DMLMessageType: true,
 	},
+	MessageTypeUpsert: {
+		LogLevel:       mlog.DebugLevel,
+		CipherEnabled:  true,
+		DMLMessageType: true,
+	},
 	MessageTypeDelete: {
 		LogLevel:       mlog.DebugLevel,
 		CipherEnabled:  true,
@@ -71,6 +76,9 @@ var messageTypePropertiesMap = map[MessageType]MessageTypeProperties{
 		SelfControlled: true,
 	},
 	MessageTypeManualFlush: {
+		ExclusiveRequired: true,
+	},
+	MessageTypeRestoreSnapshot: {
 		ExclusiveRequired: true,
 	},
 	MessageTypeCreateSnapshot: {
@@ -121,6 +129,8 @@ var messageTypePropertiesMap = map[MessageType]MessageTypeProperties{
 	MessageTypeRestoreRBAC:         {},
 	MessageTypeAlterResourceGroup:  {},
 	MessageTypeDropResourceGroup:   {},
+	MessageTypeAddFileResource:     {},
+	MessageTypeRemoveFileResource:  {},
 	MessageTypeCreateIndex:         {},
 	MessageTypeAlterIndex:          {},
 	MessageTypeDropIndex:           {},
@@ -131,6 +141,11 @@ var messageTypePropertiesMap = map[MessageType]MessageTypeProperties{
 	},
 	MessageTypeAlterWAL: {
 		ExclusiveRequired: true,
+	},
+	MessageTypeMVCCBarrier: {
+		LogLevel:       mlog.DebugLevel,
+		IsSystem:       true,
+		SelfControlled: true,
 	},
 	MessageTypeRecoveryBarrier: {
 		LogLevel:       mlog.InfoLevel,

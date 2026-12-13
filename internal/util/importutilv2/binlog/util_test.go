@@ -25,10 +25,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagecommon"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -162,6 +164,52 @@ func TestVerify_StorageV2V3_NullableVectorOptional(t *testing.T) {
 	}
 }
 
+// TestVerify_StorageV2V3_ElementNullableVectorSubFieldOptional pins that a
+// vector sub-field added to a struct after the segment was flushed has no
+// column group and is accepted because it is element-nullable, even when the
+// struct, and so the sub-field, is not nullable. A missing vector sub-field
+// that is not element-nullable is still rejected. The column group of a
+// dropped vector sub-field is passed on: the packed reader needs the complete
+// path list and projects the read schema.
+func TestVerify_StorageV2V3_ElementNullableVectorSubFieldOptional(t *testing.T) {
+	vector := func(id int64, name string, elementNullable bool) *schemapb.FieldSchema {
+		return &schemapb.FieldSchema{
+			FieldID: id, Name: name, DataType: schemapb.DataType_ArrayOfVector, ElementType: schemapb.DataType_FloatVector,
+			ElementNullable: elementNullable,
+			TypeParams:      []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "4"}},
+		}
+	}
+	schema := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+		},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{{
+			FieldID: 200, Name: "s",
+			Fields: []*schemapb.FieldSchema{
+				vector(201, "s[old]", false),
+				vector(202, "s[added]", true),
+			},
+		}},
+	}
+	logs := func(ids ...int64) map[int64][]string {
+		out := make(map[int64][]string, len(ids))
+		for _, id := range ids {
+			out[id] = []string{fmt.Sprintf("insert_log/1/2/3/%d/1", id)}
+		}
+		return out
+	}
+	for _, version := range []int64{storage.StorageV2, storage.StorageV3} {
+		withDropped := logs(storagecommon.DefaultShortColumnGroupID, 201, 299)
+		gotLogs, gotSchema, err := verify(schema, version, withDropped)
+		assert.NoError(t, err, "version %d", version)
+		assert.Equal(t, withDropped, gotLogs)
+		assert.Same(t, schema, gotSchema)
+
+		_, _, err = verify(schema, version, logs(storagecommon.DefaultShortColumnGroupID, 202))
+		assert.ErrorContains(t, err, "no binlog for field:s[old]", "version %d", version)
+	}
+}
+
 func TestVerify_MissingSystemFields(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -181,4 +229,50 @@ func TestVerify_MissingSystemFields(t *testing.T) {
 			assert.Nil(t, schema)
 		})
 	}
+}
+
+func TestVerifyPackedUsesShortColumnGroupAsCountReference(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: common.RowIDField, Name: common.RowIDFieldName, DataType: schemapb.DataType_Int64},
+		{FieldID: common.TimeStampField, Name: common.TimeStampFieldName, DataType: schemapb.DataType_Int64},
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "4"}}},
+	}}
+	insertLogs := map[int64][]string{
+		storagecommon.DefaultShortColumnGroupID: {"objects/short/1"},
+		101:                                     {"objects/101/1"},
+	}
+
+	valid, cloned, err := verify(schema, storage.StorageV3, insertLogs)
+	assert.NoError(t, err)
+	assert.Equal(t, insertLogs, valid)
+	assert.Same(t, schema, cloned)
+}
+
+func TestCreateFieldBinlogListIsSorted(t *testing.T) {
+	binlogs := createFieldBinlogList(map[int64][]string{101: {"101"}, 0: {"0"}, 100: {"100"}})
+	assert.Equal(t, []int64{0, 100, 101}, []int64{binlogs[0].GetFieldID(), binlogs[1].GetFieldID(), binlogs[2].GetFieldID()})
+}
+
+func TestExpandObjectsSortsDeltaPaths(t *testing.T) {
+	paramtable.Init()
+	ctx := context.Background()
+	cm := mocks.NewChunkManager(t)
+	cm.EXPECT().WalkWithPrefix(mock.Anything, "insert/", true, mock.Anything).
+		RunAndReturn(func(_ context.Context, _ string, _ bool, walk storage.ChunkObjectWalkFunc) error {
+			walk(&storage.ChunkObjectInfo{FilePath: "insert/0/2"})
+			walk(&storage.ChunkObjectInfo{FilePath: "insert/0/1"})
+			return nil
+		}).Once()
+	cm.EXPECT().WalkWithPrefix(mock.Anything, "delta/", true, mock.Anything).
+		RunAndReturn(func(_ context.Context, _ string, _ bool, walk storage.ChunkObjectWalkFunc) error {
+			walk(&storage.ChunkObjectInfo{FilePath: "delta/2"})
+			walk(&storage.ChunkObjectInfo{FilePath: "delta/1"})
+			return nil
+		}).Once()
+
+	insert, delta, err := ExpandObjects(ctx, cm, []string{"insert/", "delta/"})
+	assert.NoError(t, err)
+	assert.Equal(t, []string{"insert/0/1", "insert/0/2"}, insert[0])
+	assert.Equal(t, []string{"delta/1", "delta/2"}, delta)
 }

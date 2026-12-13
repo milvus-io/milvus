@@ -314,6 +314,56 @@ DEFINE_PROMETHEUS_COUNTER(internal_expr_cache_hit_total,
                           internal_expr_cache_hit_total,
                           {});
 
+// growing interim index async first-build metrics
+std::map<std::string, std::string> growingIndexBuildLabels{
+    {"type", "first_build"}};
+std::map<std::string, std::string> growingIndexCatchupLabels{
+    {"type", "catchup"}};
+std::map<std::string, std::string> growingIndexSubmitFailureLabels{
+    {"type", "submit"}};
+std::map<std::string, std::string> growingIndexFailureLabels{{"type", "build"}};
+std::map<std::string, std::string> growingIndexDeadlineFailureLabels{
+    {"type", "deadline"}};
+
+const prometheus::Histogram::BucketBoundaries growingIndexLatencyBuckets = {
+    1, 5, 10, 50, 100, 500, 1000, 5000, 10000, 60000};  // ms
+
+DEFINE_PROMETHEUS_HISTOGRAM_FAMILY(
+    internal_core_growing_index_latency,
+    "[cpp]latency(ms) of growing interim index async build")
+DEFINE_PROMETHEUS_HISTOGRAM_WITH_BUCKETS(
+    internal_core_growing_index_build_latency,
+    internal_core_growing_index_latency,
+    growingIndexBuildLabels,
+    growingIndexLatencyBuckets)
+DEFINE_PROMETHEUS_HISTOGRAM_WITH_BUCKETS(
+    internal_core_growing_index_catchup_latency,
+    internal_core_growing_index_latency,
+    growingIndexCatchupLabels,
+    growingIndexLatencyBuckets)
+DEFINE_PROMETHEUS_COUNTER_FAMILY(
+    internal_core_growing_index_failures,
+    "[cpp]growing interim index failures (index disabled)")
+DEFINE_PROMETHEUS_COUNTER(internal_core_growing_index_submit_failures,
+                          internal_core_growing_index_failures,
+                          growingIndexSubmitFailureLabels)
+DEFINE_PROMETHEUS_COUNTER(internal_core_growing_index_build_failures,
+                          internal_core_growing_index_failures,
+                          growingIndexFailureLabels)
+DEFINE_PROMETHEUS_COUNTER(internal_core_growing_index_deadline_failures,
+                          internal_core_growing_index_failures,
+                          growingIndexDeadlineFailureLabels)
+
+std::map<std::string, std::string> growingIndexPoolQueueDepthLabels{
+    {"type", "queue_depth"}};
+
+DEFINE_PROMETHEUS_GAUGE_FAMILY(
+    internal_core_growing_index_pool,
+    "[cpp]growing interim index async build queue depth")
+DEFINE_PROMETHEUS_GAUGE(internal_core_growing_index_pool_queue_depth,
+                        internal_core_growing_index_pool,
+                        growingIndexPoolQueueDepthLabels)
+
 // mmap metrics
 std::map<std::string, std::string> mmapAllocatedSpaceAnonLabel = {
     {"type", "anon"}};
@@ -442,6 +492,8 @@ DEFINE_PROMETHEUS_GAUGE(internal_cgo_executing_task_total_load,
 // storage thread pool metrics
 std::map<std::string, std::string> highPoolLabel = {{"priority", "high"}};
 std::map<std::string, std::string> middlePoolLabel = {{"priority", "middle"}};
+std::map<std::string, std::string> searchFanoutPoolLabel = {
+    {"priority", "search_fanout"}};
 std::map<std::string, std::string> lowPoolLabel = {{"priority", "low"}};
 
 DEFINE_PROMETHEUS_GAUGE_FAMILY(internal_storage_pool_capacity,
@@ -452,6 +504,9 @@ DEFINE_PROMETHEUS_GAUGE(internal_storage_pool_capacity_high,
 DEFINE_PROMETHEUS_GAUGE(internal_storage_pool_capacity_middle,
                         internal_storage_pool_capacity,
                         middlePoolLabel);
+DEFINE_PROMETHEUS_GAUGE(internal_storage_pool_capacity_search_fanout,
+                        internal_storage_pool_capacity,
+                        searchFanoutPoolLabel);
 DEFINE_PROMETHEUS_GAUGE(internal_storage_pool_capacity_low,
                         internal_storage_pool_capacity,
                         lowPoolLabel);
@@ -464,6 +519,9 @@ DEFINE_PROMETHEUS_GAUGE(internal_storage_pool_active_threads_high,
 DEFINE_PROMETHEUS_GAUGE(internal_storage_pool_active_threads_middle,
                         internal_storage_pool_active_threads,
                         middlePoolLabel);
+DEFINE_PROMETHEUS_GAUGE(internal_storage_pool_active_threads_search_fanout,
+                        internal_storage_pool_active_threads,
+                        searchFanoutPoolLabel);
 DEFINE_PROMETHEUS_GAUGE(internal_storage_pool_active_threads_low,
                         internal_storage_pool_active_threads,
                         lowPoolLabel);
@@ -476,6 +534,9 @@ DEFINE_PROMETHEUS_GAUGE(internal_storage_pool_idle_threads_high,
 DEFINE_PROMETHEUS_GAUGE(internal_storage_pool_idle_threads_middle,
                         internal_storage_pool_idle_threads,
                         middlePoolLabel);
+DEFINE_PROMETHEUS_GAUGE(internal_storage_pool_idle_threads_search_fanout,
+                        internal_storage_pool_idle_threads,
+                        searchFanoutPoolLabel);
 DEFINE_PROMETHEUS_GAUGE(internal_storage_pool_idle_threads_low,
                         internal_storage_pool_idle_threads,
                         lowPoolLabel);
@@ -488,6 +549,9 @@ DEFINE_PROMETHEUS_GAUGE(internal_storage_pool_queue_depth_high,
 DEFINE_PROMETHEUS_GAUGE(internal_storage_pool_queue_depth_middle,
                         internal_storage_pool_queue_depth,
                         middlePoolLabel);
+DEFINE_PROMETHEUS_GAUGE(internal_storage_pool_queue_depth_search_fanout,
+                        internal_storage_pool_queue_depth,
+                        searchFanoutPoolLabel);
 DEFINE_PROMETHEUS_GAUGE(internal_storage_pool_queue_depth_low,
                         internal_storage_pool_queue_depth,
                         lowPoolLabel);
@@ -500,6 +564,10 @@ DEFINE_PROMETHEUS_COUNTER(internal_storage_pool_task_submitted_total_high,
 DEFINE_PROMETHEUS_COUNTER(internal_storage_pool_task_submitted_total_middle,
                           internal_storage_pool_task_submitted_total,
                           middlePoolLabel);
+DEFINE_PROMETHEUS_COUNTER(
+    internal_storage_pool_task_submitted_total_search_fanout,
+    internal_storage_pool_task_submitted_total,
+    searchFanoutPoolLabel);
 DEFINE_PROMETHEUS_COUNTER(internal_storage_pool_task_submitted_total_low,
                           internal_storage_pool_task_submitted_total,
                           lowPoolLabel);
@@ -512,6 +580,10 @@ DEFINE_PROMETHEUS_COUNTER(internal_storage_pool_task_completed_total_high,
 DEFINE_PROMETHEUS_COUNTER(internal_storage_pool_task_completed_total_middle,
                           internal_storage_pool_task_completed_total,
                           middlePoolLabel);
+DEFINE_PROMETHEUS_COUNTER(
+    internal_storage_pool_task_completed_total_search_fanout,
+    internal_storage_pool_task_completed_total,
+    searchFanoutPoolLabel);
 DEFINE_PROMETHEUS_COUNTER(internal_storage_pool_task_completed_total_low,
                           internal_storage_pool_task_completed_total,
                           lowPoolLabel);
@@ -528,6 +600,11 @@ DEFINE_PROMETHEUS_HISTOGRAM_WITH_BUCKETS(
     internal_storage_pool_queue_duration_seconds_middle,
     internal_storage_pool_queue_duration_seconds,
     middlePoolLabel,
+    secondsBuckets);
+DEFINE_PROMETHEUS_HISTOGRAM_WITH_BUCKETS(
+    internal_storage_pool_queue_duration_seconds_search_fanout,
+    internal_storage_pool_queue_duration_seconds,
+    searchFanoutPoolLabel,
     secondsBuckets);
 DEFINE_PROMETHEUS_HISTOGRAM_WITH_BUCKETS(
     internal_storage_pool_queue_duration_seconds_low,
@@ -547,6 +624,11 @@ DEFINE_PROMETHEUS_HISTOGRAM_WITH_BUCKETS(
     internal_storage_pool_execute_duration_seconds_middle,
     internal_storage_pool_execute_duration_seconds,
     middlePoolLabel,
+    secondsBuckets);
+DEFINE_PROMETHEUS_HISTOGRAM_WITH_BUCKETS(
+    internal_storage_pool_execute_duration_seconds_search_fanout,
+    internal_storage_pool_execute_duration_seconds,
+    searchFanoutPoolLabel,
     secondsBuckets);
 DEFINE_PROMETHEUS_HISTOGRAM_WITH_BUCKETS(
     internal_storage_pool_execute_duration_seconds_low,

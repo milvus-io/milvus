@@ -26,6 +26,7 @@ import (
 
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	_ "github.com/milvus-io/milvus/pkg/v3/util/resource" // Register the codec before Params starts background etcd RPCs.
 )
 
 var Params *paramtable.ComponentParam = paramtable.Get()
@@ -48,10 +49,6 @@ func GenerateEtcdConfig() *paramtable.EtcdConfig {
 	kvfactory.CloseEtcdClient()
 
 	return &Params.EtcdCfg
-}
-
-func RandomMetaRootPath() string {
-	return "test-query-coord-" + strconv.FormatInt(rand.Int63(), 10)
 }
 
 func RandomIncrementIDAllocator() func() (int64, error) {

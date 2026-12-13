@@ -24,9 +24,12 @@ const (
 // Export message types
 const (
 	MessageTypeUnknown                   MessageType = MessageType(messagespb.MessageType_Unknown)
+	MessageTypeAddFileResource           MessageType = MessageType(messagespb.MessageType_AddFileResource)
+	MessageTypeRemoveFileResource        MessageType = MessageType(messagespb.MessageType_RemoveFileResource)
 	MessageTypeTimeTick                  MessageType = MessageType(messagespb.MessageType_TimeTick)
 	MessageTypeInsert                    MessageType = MessageType(messagespb.MessageType_Insert)
 	MessageTypeDelete                    MessageType = MessageType(messagespb.MessageType_Delete)
+	MessageTypeUpsert                    MessageType = MessageType(messagespb.MessageType_Upsert)
 	MessageTypeCreateCollection          MessageType = MessageType(messagespb.MessageType_CreateCollection)
 	MessageTypeDropCollection            MessageType = MessageType(messagespb.MessageType_DropCollection)
 	MessageTypeTruncateCollection        MessageType = MessageType(messagespb.MessageType_TruncateCollection)
@@ -76,6 +79,7 @@ const (
 	MessageTypeDropSnapshotsByCollection MessageType = MessageType(messagespb.MessageType_DropSnapshotsByCollection)
 	MessageTypeAlterWAL                  MessageType = MessageType(messagespb.MessageType_AlterWAL)
 	MessageTypeRecoveryBarrier           MessageType = MessageType(messagespb.MessageType_RecoveryBarrier)
+	MessageTypeMVCCBarrier               MessageType = MessageType(messagespb.MessageType_MVCCBarrier)
 	MessageTypeBatchUpdateManifest       MessageType = MessageType(messagespb.MessageType_BatchUpdateManifest)
 	MessageTypeRefreshExternalCollection MessageType = MessageType(messagespb.MessageType_RefreshExternalCollection)
 	MessageTypeAlterRLSMetadata          MessageType = MessageType(messagespb.MessageType_AlterRLSMetadata)
@@ -94,16 +98,29 @@ type (
 	CacheExpirations                 = messagespb.CacheExpirations
 	CacheExpiration                  = messagespb.CacheExpiration
 	LegacyProxyCollectionMetaCache   = messagespb.LegacyProxyCollectionMetaCache
+	InsertRows                       = messagespb.InsertRows
+	InsertRows_RowIds                = messagespb.InsertRows_RowIds
+	InsertRows_DeltaRowIds           = messagespb.InsertRows_DeltaRowIds
+	DeltaEncodedRowIDs               = messagespb.DeltaEncodedRowIDs
+	RequestRowMapping                = messagespb.RequestRowMapping
 )
 
 // Export message header and body types
 type (
+	AddFileResourceMessageHeader           = messagespb.AddFileResourceMessageHeader
+	AddFileResourceMessageBody             = messagespb.AddFileResourceMessageBody
+	RemoveFileResourceMessageHeader        = messagespb.RemoveFileResourceMessageHeader
+	RemoveFileResourceMessageBody          = messagespb.RemoveFileResourceMessageBody
 	TimeTickMessageHeader                  = messagespb.TimeTickMessageHeader
 	TimeTickMsg                            = msgpb.TimeTickMsg
 	InsertMessageHeader                    = messagespb.InsertMessageHeader
 	InsertRequest                          = msgpb.InsertRequest
+	InsertMessageHeaderV2                  = messagespb.InsertMessageHeaderV2
+	InsertMessageBody                      = messagespb.InsertMessageBody
 	DeleteMessageHeader                    = messagespb.DeleteMessageHeader
 	DeleteRequest                          = msgpb.DeleteRequest
+	UpsertMessageHeader                    = messagespb.UpsertMessageHeader
+	UpsertMessageBody                      = messagespb.UpsertMessageBody
 	CreateCollectionMessageHeader          = messagespb.CreateCollectionMessageHeader
 	CreateCollectionRequest                = msgpb.CreateCollectionRequest
 	DropCollectionMessageHeader            = messagespb.DropCollectionMessageHeader
@@ -202,6 +219,8 @@ type (
 	AlterWALMessageBody                    = messagespb.AlterWALMessageBody
 	RecoveryBarrierMessageHeader           = messagespb.RecoveryBarrierMessageHeader
 	RecoveryBarrierMessageBody             = messagespb.RecoveryBarrierMessageBody
+	MVCCBarrierMessageHeader               = messagespb.MVCCBarrierMessageHeader
+	MVCCBarrierMessageBody                 = messagespb.MVCCBarrierMessageBody
 	BatchUpdateManifestMessageHeader       = messagespb.BatchUpdateManifestMessageHeader
 	BatchUpdateManifestMessageBody         = messagespb.BatchUpdateManifestMessageBody
 	RefreshExternalCollectionMessageHeader = messagespb.RefreshExternalCollectionMessageHeader
@@ -211,6 +230,106 @@ type (
 	DropRLSMetadataMessageHeader           = messagespb.DropRLSMetadataMessageHeader
 	DropRLSMetadataMessageBody             = messagespb.DropRLSMetadataMessageBody
 )
+
+// Type aliases for AddFileResourceMessageV2
+type (
+	MutableAddFileResourceMessageV2           = specializedMutableMessage[*AddFileResourceMessageHeader, *AddFileResourceMessageBody]
+	ImmutableAddFileResourceMessageV2         = SpecializedImmutableMessage[*AddFileResourceMessageHeader, *AddFileResourceMessageBody]
+	OwnedImmutableAddFileResourceMessageV2    = SpecializedOwnedImmutableMessage[*AddFileResourceMessageHeader, *AddFileResourceMessageBody]
+	RetainedImmutableAddFileResourceMessageV2 = SpecializedRetainedImmutableMessage[*AddFileResourceMessageHeader, *AddFileResourceMessageBody]
+	BroadcastAddFileResourceMessageV2         = SpecializedBroadcastMessage[*AddFileResourceMessageHeader, *AddFileResourceMessageBody]
+	BroadcastResultAddFileResourceMessageV2   = BroadcastResult[*AddFileResourceMessageHeader, *AddFileResourceMessageBody]
+	AckResultAddFileResourceMessageV2         = AckResult[*AddFileResourceMessageHeader, *AddFileResourceMessageBody]
+)
+
+// MessageTypeWithVersion for AddFileResourceMessageV2
+var MessageTypeAddFileResourceV2 = MessageTypeWithVersion{
+	MessageType: MessageTypeAddFileResource,
+	Version:     VersionV2,
+}
+
+// MessageSpecializedType for AddFileResourceMessageV2
+var SpecializedTypeAddFileResourceV2 = MessageSpecializedType{
+	BodyType:   reflect.TypeOf((*AddFileResourceMessageBody)(nil)),
+	HeaderType: reflect.TypeOf((*AddFileResourceMessageHeader)(nil)),
+}
+
+// AsMutableAddFileResourceMessageV2 converts a BasicMessage to MutableAddFileResourceMessageV2
+var AsMutableAddFileResourceMessageV2 = asSpecializedMutableMessage[*AddFileResourceMessageHeader, *AddFileResourceMessageBody]
+
+// MustAsMutableAddFileResourceMessageV2 converts a BasicMessage to MutableAddFileResourceMessageV2, panics on error
+var MustAsMutableAddFileResourceMessageV2 = mustAsSpecializedMutableMessage[*AddFileResourceMessageHeader, *AddFileResourceMessageBody]
+
+// AsImmutableAddFileResourceMessageV2 converts an ImmutableMessage to ImmutableAddFileResourceMessageV2
+var AsImmutableAddFileResourceMessageV2 = asSpecializedImmutableMessage[*AddFileResourceMessageHeader, *AddFileResourceMessageBody]
+
+// MustAsImmutableAddFileResourceMessageV2 converts an ImmutableMessage to ImmutableAddFileResourceMessageV2, panics on error
+var MustAsImmutableAddFileResourceMessageV2 = MustAsSpecializedImmutableMessage[*AddFileResourceMessageHeader, *AddFileResourceMessageBody]
+
+// MustAsOwnedImmutableAddFileResourceMessageV2 converts an OwnedImmutableMessage to OwnedImmutableAddFileResourceMessageV2, panics on error
+var MustAsOwnedImmutableAddFileResourceMessageV2 = MustAsSpecializedOwnedImmutableMessage[*AddFileResourceMessageHeader, *AddFileResourceMessageBody]
+
+// MustAsRetainedImmutableAddFileResourceMessageV2 converts a RetainedImmutableMessage to RetainedImmutableAddFileResourceMessageV2, panics on error
+var MustAsRetainedImmutableAddFileResourceMessageV2 = MustAsSpecializedRetainedImmutableMessage[*AddFileResourceMessageHeader, *AddFileResourceMessageBody]
+
+// AsBroadcastAddFileResourceMessageV2 converts a BasicMessage to BroadcastAddFileResourceMessageV2
+var AsBroadcastAddFileResourceMessageV2 = asSpecializedBroadcastMessage[*AddFileResourceMessageHeader, *AddFileResourceMessageBody]
+
+// MustAsBroadcastAddFileResourceMessageV2 converts a BasicMessage to BroadcastAddFileResourceMessageV2, panics on error
+var MustAsBroadcastAddFileResourceMessageV2 = MustAsSpecializedBroadcastMessage[*AddFileResourceMessageHeader, *AddFileResourceMessageBody]
+
+// NewAddFileResourceMessageBuilderV2 creates a new message builder for AddFileResourceMessageV2
+var NewAddFileResourceMessageBuilderV2 = newMutableMessageBuilder[*AddFileResourceMessageHeader, *AddFileResourceMessageBody]
+
+// Type aliases for RemoveFileResourceMessageV2
+type (
+	MutableRemoveFileResourceMessageV2           = specializedMutableMessage[*RemoveFileResourceMessageHeader, *RemoveFileResourceMessageBody]
+	ImmutableRemoveFileResourceMessageV2         = SpecializedImmutableMessage[*RemoveFileResourceMessageHeader, *RemoveFileResourceMessageBody]
+	OwnedImmutableRemoveFileResourceMessageV2    = SpecializedOwnedImmutableMessage[*RemoveFileResourceMessageHeader, *RemoveFileResourceMessageBody]
+	RetainedImmutableRemoveFileResourceMessageV2 = SpecializedRetainedImmutableMessage[*RemoveFileResourceMessageHeader, *RemoveFileResourceMessageBody]
+	BroadcastRemoveFileResourceMessageV2         = SpecializedBroadcastMessage[*RemoveFileResourceMessageHeader, *RemoveFileResourceMessageBody]
+	BroadcastResultRemoveFileResourceMessageV2   = BroadcastResult[*RemoveFileResourceMessageHeader, *RemoveFileResourceMessageBody]
+	AckResultRemoveFileResourceMessageV2         = AckResult[*RemoveFileResourceMessageHeader, *RemoveFileResourceMessageBody]
+)
+
+// MessageTypeWithVersion for RemoveFileResourceMessageV2
+var MessageTypeRemoveFileResourceV2 = MessageTypeWithVersion{
+	MessageType: MessageTypeRemoveFileResource,
+	Version:     VersionV2,
+}
+
+// MessageSpecializedType for RemoveFileResourceMessageV2
+var SpecializedTypeRemoveFileResourceV2 = MessageSpecializedType{
+	BodyType:   reflect.TypeOf((*RemoveFileResourceMessageBody)(nil)),
+	HeaderType: reflect.TypeOf((*RemoveFileResourceMessageHeader)(nil)),
+}
+
+// AsMutableRemoveFileResourceMessageV2 converts a BasicMessage to MutableRemoveFileResourceMessageV2
+var AsMutableRemoveFileResourceMessageV2 = asSpecializedMutableMessage[*RemoveFileResourceMessageHeader, *RemoveFileResourceMessageBody]
+
+// MustAsMutableRemoveFileResourceMessageV2 converts a BasicMessage to MutableRemoveFileResourceMessageV2, panics on error
+var MustAsMutableRemoveFileResourceMessageV2 = mustAsSpecializedMutableMessage[*RemoveFileResourceMessageHeader, *RemoveFileResourceMessageBody]
+
+// AsImmutableRemoveFileResourceMessageV2 converts an ImmutableMessage to ImmutableRemoveFileResourceMessageV2
+var AsImmutableRemoveFileResourceMessageV2 = asSpecializedImmutableMessage[*RemoveFileResourceMessageHeader, *RemoveFileResourceMessageBody]
+
+// MustAsImmutableRemoveFileResourceMessageV2 converts an ImmutableMessage to ImmutableRemoveFileResourceMessageV2, panics on error
+var MustAsImmutableRemoveFileResourceMessageV2 = MustAsSpecializedImmutableMessage[*RemoveFileResourceMessageHeader, *RemoveFileResourceMessageBody]
+
+// MustAsOwnedImmutableRemoveFileResourceMessageV2 converts an OwnedImmutableMessage to OwnedImmutableRemoveFileResourceMessageV2, panics on error
+var MustAsOwnedImmutableRemoveFileResourceMessageV2 = MustAsSpecializedOwnedImmutableMessage[*RemoveFileResourceMessageHeader, *RemoveFileResourceMessageBody]
+
+// MustAsRetainedImmutableRemoveFileResourceMessageV2 converts a RetainedImmutableMessage to RetainedImmutableRemoveFileResourceMessageV2, panics on error
+var MustAsRetainedImmutableRemoveFileResourceMessageV2 = MustAsSpecializedRetainedImmutableMessage[*RemoveFileResourceMessageHeader, *RemoveFileResourceMessageBody]
+
+// AsBroadcastRemoveFileResourceMessageV2 converts a BasicMessage to BroadcastRemoveFileResourceMessageV2
+var AsBroadcastRemoveFileResourceMessageV2 = asSpecializedBroadcastMessage[*RemoveFileResourceMessageHeader, *RemoveFileResourceMessageBody]
+
+// MustAsBroadcastRemoveFileResourceMessageV2 converts a BasicMessage to BroadcastRemoveFileResourceMessageV2, panics on error
+var MustAsBroadcastRemoveFileResourceMessageV2 = MustAsSpecializedBroadcastMessage[*RemoveFileResourceMessageHeader, *RemoveFileResourceMessageBody]
+
+// NewRemoveFileResourceMessageBuilderV2 creates a new message builder for RemoveFileResourceMessageV2
+var NewRemoveFileResourceMessageBuilderV2 = newMutableMessageBuilder[*RemoveFileResourceMessageHeader, *RemoveFileResourceMessageBody]
 
 // Type aliases for TimeTickMessageV1
 type (
@@ -312,6 +431,56 @@ var MustAsBroadcastInsertMessageV1 = MustAsSpecializedBroadcastMessage[*InsertMe
 // NewInsertMessageBuilderV1 creates a new message builder for InsertMessageV1
 var NewInsertMessageBuilderV1 = newMutableMessageBuilder[*InsertMessageHeader, *InsertRequest]
 
+// Type aliases for InsertMessageV2
+type (
+	MutableInsertMessageV2           = specializedMutableMessage[*InsertMessageHeaderV2, *InsertMessageBody]
+	ImmutableInsertMessageV2         = SpecializedImmutableMessage[*InsertMessageHeaderV2, *InsertMessageBody]
+	OwnedImmutableInsertMessageV2    = SpecializedOwnedImmutableMessage[*InsertMessageHeaderV2, *InsertMessageBody]
+	RetainedImmutableInsertMessageV2 = SpecializedRetainedImmutableMessage[*InsertMessageHeaderV2, *InsertMessageBody]
+	BroadcastInsertMessageV2         = SpecializedBroadcastMessage[*InsertMessageHeaderV2, *InsertMessageBody]
+	BroadcastResultInsertMessageV2   = BroadcastResult[*InsertMessageHeaderV2, *InsertMessageBody]
+	AckResultInsertMessageV2         = AckResult[*InsertMessageHeaderV2, *InsertMessageBody]
+)
+
+// MessageTypeWithVersion for InsertMessageV2
+var MessageTypeInsertV2 = MessageTypeWithVersion{
+	MessageType: MessageTypeInsert,
+	Version:     VersionV2,
+}
+
+// MessageSpecializedType for InsertMessageV2
+var SpecializedTypeInsertV2 = MessageSpecializedType{
+	BodyType:   reflect.TypeOf((*InsertMessageBody)(nil)),
+	HeaderType: reflect.TypeOf((*InsertMessageHeaderV2)(nil)),
+}
+
+// AsMutableInsertMessageV2 converts a BasicMessage to MutableInsertMessageV2
+var AsMutableInsertMessageV2 = asSpecializedMutableMessage[*InsertMessageHeaderV2, *InsertMessageBody]
+
+// MustAsMutableInsertMessageV2 converts a BasicMessage to MutableInsertMessageV2, panics on error
+var MustAsMutableInsertMessageV2 = mustAsSpecializedMutableMessage[*InsertMessageHeaderV2, *InsertMessageBody]
+
+// AsImmutableInsertMessageV2 converts an ImmutableMessage to ImmutableInsertMessageV2
+var AsImmutableInsertMessageV2 = asSpecializedImmutableMessage[*InsertMessageHeaderV2, *InsertMessageBody]
+
+// MustAsImmutableInsertMessageV2 converts an ImmutableMessage to ImmutableInsertMessageV2, panics on error
+var MustAsImmutableInsertMessageV2 = MustAsSpecializedImmutableMessage[*InsertMessageHeaderV2, *InsertMessageBody]
+
+// MustAsOwnedImmutableInsertMessageV2 converts an OwnedImmutableMessage to OwnedImmutableInsertMessageV2, panics on error
+var MustAsOwnedImmutableInsertMessageV2 = MustAsSpecializedOwnedImmutableMessage[*InsertMessageHeaderV2, *InsertMessageBody]
+
+// MustAsRetainedImmutableInsertMessageV2 converts a RetainedImmutableMessage to RetainedImmutableInsertMessageV2, panics on error
+var MustAsRetainedImmutableInsertMessageV2 = MustAsSpecializedRetainedImmutableMessage[*InsertMessageHeaderV2, *InsertMessageBody]
+
+// AsBroadcastInsertMessageV2 converts a BasicMessage to BroadcastInsertMessageV2
+var AsBroadcastInsertMessageV2 = asSpecializedBroadcastMessage[*InsertMessageHeaderV2, *InsertMessageBody]
+
+// MustAsBroadcastInsertMessageV2 converts a BasicMessage to BroadcastInsertMessageV2, panics on error
+var MustAsBroadcastInsertMessageV2 = MustAsSpecializedBroadcastMessage[*InsertMessageHeaderV2, *InsertMessageBody]
+
+// NewInsertMessageBuilderV2 creates a new message builder for InsertMessageV2
+var NewInsertMessageBuilderV2 = newMutableMessageBuilder[*InsertMessageHeaderV2, *InsertMessageBody]
+
 // Type aliases for DeleteMessageV1
 type (
 	MutableDeleteMessageV1           = specializedMutableMessage[*DeleteMessageHeader, *DeleteRequest]
@@ -361,6 +530,56 @@ var MustAsBroadcastDeleteMessageV1 = MustAsSpecializedBroadcastMessage[*DeleteMe
 
 // NewDeleteMessageBuilderV1 creates a new message builder for DeleteMessageV1
 var NewDeleteMessageBuilderV1 = newMutableMessageBuilder[*DeleteMessageHeader, *DeleteRequest]
+
+// Type aliases for UpsertMessageV2
+type (
+	MutableUpsertMessageV2           = specializedMutableMessage[*UpsertMessageHeader, *UpsertMessageBody]
+	ImmutableUpsertMessageV2         = SpecializedImmutableMessage[*UpsertMessageHeader, *UpsertMessageBody]
+	OwnedImmutableUpsertMessageV2    = SpecializedOwnedImmutableMessage[*UpsertMessageHeader, *UpsertMessageBody]
+	RetainedImmutableUpsertMessageV2 = SpecializedRetainedImmutableMessage[*UpsertMessageHeader, *UpsertMessageBody]
+	BroadcastUpsertMessageV2         = SpecializedBroadcastMessage[*UpsertMessageHeader, *UpsertMessageBody]
+	BroadcastResultUpsertMessageV2   = BroadcastResult[*UpsertMessageHeader, *UpsertMessageBody]
+	AckResultUpsertMessageV2         = AckResult[*UpsertMessageHeader, *UpsertMessageBody]
+)
+
+// MessageTypeWithVersion for UpsertMessageV2
+var MessageTypeUpsertV2 = MessageTypeWithVersion{
+	MessageType: MessageTypeUpsert,
+	Version:     VersionV2,
+}
+
+// MessageSpecializedType for UpsertMessageV2
+var SpecializedTypeUpsertV2 = MessageSpecializedType{
+	BodyType:   reflect.TypeOf((*UpsertMessageBody)(nil)),
+	HeaderType: reflect.TypeOf((*UpsertMessageHeader)(nil)),
+}
+
+// AsMutableUpsertMessageV2 converts a BasicMessage to MutableUpsertMessageV2
+var AsMutableUpsertMessageV2 = asSpecializedMutableMessage[*UpsertMessageHeader, *UpsertMessageBody]
+
+// MustAsMutableUpsertMessageV2 converts a BasicMessage to MutableUpsertMessageV2, panics on error
+var MustAsMutableUpsertMessageV2 = mustAsSpecializedMutableMessage[*UpsertMessageHeader, *UpsertMessageBody]
+
+// AsImmutableUpsertMessageV2 converts an ImmutableMessage to ImmutableUpsertMessageV2
+var AsImmutableUpsertMessageV2 = asSpecializedImmutableMessage[*UpsertMessageHeader, *UpsertMessageBody]
+
+// MustAsImmutableUpsertMessageV2 converts an ImmutableMessage to ImmutableUpsertMessageV2, panics on error
+var MustAsImmutableUpsertMessageV2 = MustAsSpecializedImmutableMessage[*UpsertMessageHeader, *UpsertMessageBody]
+
+// MustAsOwnedImmutableUpsertMessageV2 converts an OwnedImmutableMessage to OwnedImmutableUpsertMessageV2, panics on error
+var MustAsOwnedImmutableUpsertMessageV2 = MustAsSpecializedOwnedImmutableMessage[*UpsertMessageHeader, *UpsertMessageBody]
+
+// MustAsRetainedImmutableUpsertMessageV2 converts a RetainedImmutableMessage to RetainedImmutableUpsertMessageV2, panics on error
+var MustAsRetainedImmutableUpsertMessageV2 = MustAsSpecializedRetainedImmutableMessage[*UpsertMessageHeader, *UpsertMessageBody]
+
+// AsBroadcastUpsertMessageV2 converts a BasicMessage to BroadcastUpsertMessageV2
+var AsBroadcastUpsertMessageV2 = asSpecializedBroadcastMessage[*UpsertMessageHeader, *UpsertMessageBody]
+
+// MustAsBroadcastUpsertMessageV2 converts a BasicMessage to BroadcastUpsertMessageV2, panics on error
+var MustAsBroadcastUpsertMessageV2 = MustAsSpecializedBroadcastMessage[*UpsertMessageHeader, *UpsertMessageBody]
+
+// NewUpsertMessageBuilderV2 creates a new message builder for UpsertMessageV2
+var NewUpsertMessageBuilderV2 = newMutableMessageBuilder[*UpsertMessageHeader, *UpsertMessageBody]
 
 // Type aliases for CreateCollectionMessageV1
 type (
@@ -2785,6 +3004,56 @@ var MustAsBroadcastRecoveryBarrierMessageV2 = MustAsSpecializedBroadcastMessage[
 // NewRecoveryBarrierMessageBuilderV2 creates a new message builder for RecoveryBarrierMessageV2
 var NewRecoveryBarrierMessageBuilderV2 = newMutableMessageBuilder[*RecoveryBarrierMessageHeader, *RecoveryBarrierMessageBody]
 
+// Type aliases for MVCCBarrierMessageV2
+type (
+	MutableMVCCBarrierMessageV2           = specializedMutableMessage[*MVCCBarrierMessageHeader, *MVCCBarrierMessageBody]
+	ImmutableMVCCBarrierMessageV2         = SpecializedImmutableMessage[*MVCCBarrierMessageHeader, *MVCCBarrierMessageBody]
+	OwnedImmutableMVCCBarrierMessageV2    = SpecializedOwnedImmutableMessage[*MVCCBarrierMessageHeader, *MVCCBarrierMessageBody]
+	RetainedImmutableMVCCBarrierMessageV2 = SpecializedRetainedImmutableMessage[*MVCCBarrierMessageHeader, *MVCCBarrierMessageBody]
+	BroadcastMVCCBarrierMessageV2         = SpecializedBroadcastMessage[*MVCCBarrierMessageHeader, *MVCCBarrierMessageBody]
+	BroadcastResultMVCCBarrierMessageV2   = BroadcastResult[*MVCCBarrierMessageHeader, *MVCCBarrierMessageBody]
+	AckResultMVCCBarrierMessageV2         = AckResult[*MVCCBarrierMessageHeader, *MVCCBarrierMessageBody]
+)
+
+// MessageTypeWithVersion for MVCCBarrierMessageV2
+var MessageTypeMVCCBarrierV2 = MessageTypeWithVersion{
+	MessageType: MessageTypeMVCCBarrier,
+	Version:     VersionV2,
+}
+
+// MessageSpecializedType for MVCCBarrierMessageV2
+var SpecializedTypeMVCCBarrierV2 = MessageSpecializedType{
+	BodyType:   reflect.TypeOf((*MVCCBarrierMessageBody)(nil)),
+	HeaderType: reflect.TypeOf((*MVCCBarrierMessageHeader)(nil)),
+}
+
+// AsMutableMVCCBarrierMessageV2 converts a BasicMessage to MutableMVCCBarrierMessageV2
+var AsMutableMVCCBarrierMessageV2 = asSpecializedMutableMessage[*MVCCBarrierMessageHeader, *MVCCBarrierMessageBody]
+
+// MustAsMutableMVCCBarrierMessageV2 converts a BasicMessage to MutableMVCCBarrierMessageV2, panics on error
+var MustAsMutableMVCCBarrierMessageV2 = mustAsSpecializedMutableMessage[*MVCCBarrierMessageHeader, *MVCCBarrierMessageBody]
+
+// AsImmutableMVCCBarrierMessageV2 converts an ImmutableMessage to ImmutableMVCCBarrierMessageV2
+var AsImmutableMVCCBarrierMessageV2 = asSpecializedImmutableMessage[*MVCCBarrierMessageHeader, *MVCCBarrierMessageBody]
+
+// MustAsImmutableMVCCBarrierMessageV2 converts an ImmutableMessage to ImmutableMVCCBarrierMessageV2, panics on error
+var MustAsImmutableMVCCBarrierMessageV2 = MustAsSpecializedImmutableMessage[*MVCCBarrierMessageHeader, *MVCCBarrierMessageBody]
+
+// MustAsOwnedImmutableMVCCBarrierMessageV2 converts an OwnedImmutableMessage to OwnedImmutableMVCCBarrierMessageV2, panics on error
+var MustAsOwnedImmutableMVCCBarrierMessageV2 = MustAsSpecializedOwnedImmutableMessage[*MVCCBarrierMessageHeader, *MVCCBarrierMessageBody]
+
+// MustAsRetainedImmutableMVCCBarrierMessageV2 converts a RetainedImmutableMessage to RetainedImmutableMVCCBarrierMessageV2, panics on error
+var MustAsRetainedImmutableMVCCBarrierMessageV2 = MustAsSpecializedRetainedImmutableMessage[*MVCCBarrierMessageHeader, *MVCCBarrierMessageBody]
+
+// AsBroadcastMVCCBarrierMessageV2 converts a BasicMessage to BroadcastMVCCBarrierMessageV2
+var AsBroadcastMVCCBarrierMessageV2 = asSpecializedBroadcastMessage[*MVCCBarrierMessageHeader, *MVCCBarrierMessageBody]
+
+// MustAsBroadcastMVCCBarrierMessageV2 converts a BasicMessage to BroadcastMVCCBarrierMessageV2, panics on error
+var MustAsBroadcastMVCCBarrierMessageV2 = MustAsSpecializedBroadcastMessage[*MVCCBarrierMessageHeader, *MVCCBarrierMessageBody]
+
+// NewMVCCBarrierMessageBuilderV2 creates a new message builder for MVCCBarrierMessageV2
+var NewMVCCBarrierMessageBuilderV2 = newMutableMessageBuilder[*MVCCBarrierMessageHeader, *MVCCBarrierMessageBody]
+
 // Type aliases for BatchUpdateManifestMessageV2
 type (
 	MutableBatchUpdateManifestMessageV2           = specializedMutableMessage[*BatchUpdateManifestMessageHeader, *BatchUpdateManifestMessageBody]
@@ -2987,6 +3256,7 @@ var NewDropRLSMetadataMessageBuilderV2 = newMutableMessageBuilder[*DropRLSMetada
 
 // messageTypeMap make the contriants that one header type can only be used for one message type.
 var messageTypeMap = map[reflect.Type]MessageType{
+	reflect.TypeOf(&messagespb.AddFileResourceMessageHeader{}):           MessageTypeAddFileResource,
 	reflect.TypeOf(&messagespb.AlterAliasMessageHeader{}):                MessageTypeAlterAlias,
 	reflect.TypeOf(&messagespb.AlterCollectionMessageHeader{}):           MessageTypeAlterCollection,
 	reflect.TypeOf(&messagespb.AlterDatabaseMessageHeader{}):             MessageTypeAlterDatabase,
@@ -3031,9 +3301,12 @@ var messageTypeMap = map[reflect.Type]MessageType{
 	reflect.TypeOf(&messagespb.FlushMessageHeader{}):                     MessageTypeFlush,
 	reflect.TypeOf(&messagespb.ImportMessageHeader{}):                    MessageTypeImport,
 	reflect.TypeOf(&messagespb.InsertMessageHeader{}):                    MessageTypeInsert,
+	reflect.TypeOf(&messagespb.InsertMessageHeaderV2{}):                  MessageTypeInsert,
+	reflect.TypeOf(&messagespb.MVCCBarrierMessageHeader{}):               MessageTypeMVCCBarrier,
 	reflect.TypeOf(&messagespb.ManualFlushMessageHeader{}):               MessageTypeManualFlush,
 	reflect.TypeOf(&messagespb.RecoveryBarrierMessageHeader{}):           MessageTypeRecoveryBarrier,
 	reflect.TypeOf(&messagespb.RefreshExternalCollectionMessageHeader{}): MessageTypeRefreshExternalCollection,
+	reflect.TypeOf(&messagespb.RemoveFileResourceMessageHeader{}):        MessageTypeRemoveFileResource,
 	reflect.TypeOf(&messagespb.RestoreRBACMessageHeader{}):               MessageTypeRestoreRBAC,
 	reflect.TypeOf(&messagespb.RestoreSnapshotMessageHeader{}):           MessageTypeRestoreSnapshot,
 	reflect.TypeOf(&messagespb.RollbackImportMessageHeader{}):            MessageTypeRollbackImport,
@@ -3043,6 +3316,7 @@ var messageTypeMap = map[reflect.Type]MessageType{
 	reflect.TypeOf(&messagespb.TruncateCollectionMessageHeader{}):        MessageTypeTruncateCollection,
 	reflect.TypeOf(&messagespb.TxnMessageHeader{}):                       MessageTypeTxn,
 	reflect.TypeOf(&messagespb.UpdateImportMessageHeader{}):              MessageTypeUpdateImport,
+	reflect.TypeOf(&messagespb.UpsertMessageHeader{}):                    MessageTypeUpsert,
 }
 
 // MessageTypeWithVersion identifies a message type and version
@@ -3063,6 +3337,7 @@ type MessageSpecializedType struct {
 
 // messageTypeVersionSpecializedMap maps MessageTypeWithVersion to MessageSpecializedType
 var messageTypeVersionSpecializedMap = map[MessageTypeWithVersion]MessageSpecializedType{
+	MessageTypeAddFileResourceV2:           SpecializedTypeAddFileResourceV2,
 	MessageTypeAlterAliasV2:                SpecializedTypeAlterAliasV2,
 	MessageTypeAlterCollectionV2:           SpecializedTypeAlterCollectionV2,
 	MessageTypeAlterDatabaseV2:             SpecializedTypeAlterDatabaseV2,
@@ -3107,9 +3382,12 @@ var messageTypeVersionSpecializedMap = map[MessageTypeWithVersion]MessageSpecial
 	MessageTypeFlushV2:                     SpecializedTypeFlushV2,
 	MessageTypeImportV1:                    SpecializedTypeImportV1,
 	MessageTypeInsertV1:                    SpecializedTypeInsertV1,
+	MessageTypeInsertV2:                    SpecializedTypeInsertV2,
+	MessageTypeMVCCBarrierV2:               SpecializedTypeMVCCBarrierV2,
 	MessageTypeManualFlushV2:               SpecializedTypeManualFlushV2,
 	MessageTypeRecoveryBarrierV2:           SpecializedTypeRecoveryBarrierV2,
 	MessageTypeRefreshExternalCollectionV2: SpecializedTypeRefreshExternalCollectionV2,
+	MessageTypeRemoveFileResourceV2:        SpecializedTypeRemoveFileResourceV2,
 	MessageTypeRestoreRBACV2:               SpecializedTypeRestoreRBACV2,
 	MessageTypeRestoreSnapshotV2:           SpecializedTypeRestoreSnapshotV2,
 	MessageTypeRollbackImportV2:            SpecializedTypeRollbackImportV2,
@@ -3119,10 +3397,12 @@ var messageTypeVersionSpecializedMap = map[MessageTypeWithVersion]MessageSpecial
 	MessageTypeTruncateCollectionV2:        SpecializedTypeTruncateCollectionV2,
 	MessageTypeTxnV2:                       SpecializedTypeTxnV2,
 	MessageTypeUpdateImportV2:              SpecializedTypeUpdateImportV2,
+	MessageTypeUpsertV2:                    SpecializedTypeUpsertV2,
 }
 
 // messageSpecializedTypeVersionMap maps MessageSpecializedType to MessageTypeWithVersion
 var messageSpecializedTypeVersionMap = map[MessageSpecializedType]MessageTypeWithVersion{
+	SpecializedTypeAddFileResourceV2:           MessageTypeAddFileResourceV2,
 	SpecializedTypeAlterAliasV2:                MessageTypeAlterAliasV2,
 	SpecializedTypeAlterCollectionV2:           MessageTypeAlterCollectionV2,
 	SpecializedTypeAlterDatabaseV2:             MessageTypeAlterDatabaseV2,
@@ -3167,9 +3447,12 @@ var messageSpecializedTypeVersionMap = map[MessageSpecializedType]MessageTypeWit
 	SpecializedTypeFlushV2:                     MessageTypeFlushV2,
 	SpecializedTypeImportV1:                    MessageTypeImportV1,
 	SpecializedTypeInsertV1:                    MessageTypeInsertV1,
+	SpecializedTypeInsertV2:                    MessageTypeInsertV2,
+	SpecializedTypeMVCCBarrierV2:               MessageTypeMVCCBarrierV2,
 	SpecializedTypeManualFlushV2:               MessageTypeManualFlushV2,
 	SpecializedTypeRecoveryBarrierV2:           MessageTypeRecoveryBarrierV2,
 	SpecializedTypeRefreshExternalCollectionV2: MessageTypeRefreshExternalCollectionV2,
+	SpecializedTypeRemoveFileResourceV2:        MessageTypeRemoveFileResourceV2,
 	SpecializedTypeRestoreRBACV2:               MessageTypeRestoreRBACV2,
 	SpecializedTypeRestoreSnapshotV2:           MessageTypeRestoreSnapshotV2,
 	SpecializedTypeRollbackImportV2:            MessageTypeRollbackImportV2,
@@ -3179,4 +3462,5 @@ var messageSpecializedTypeVersionMap = map[MessageSpecializedType]MessageTypeWit
 	SpecializedTypeTruncateCollectionV2:        MessageTypeTruncateCollectionV2,
 	SpecializedTypeTxnV2:                       MessageTypeTxnV2,
 	SpecializedTypeUpdateImportV2:              MessageTypeUpdateImportV2,
+	SpecializedTypeUpsertV2:                    MessageTypeUpsertV2,
 }

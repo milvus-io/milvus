@@ -1,37 +1,28 @@
 package querycoord
 
 import (
-	"bytes"
 	"context"
 	"fmt"
-	"io"
 
-	"github.com/cockroachdb/errors"
-	"github.com/klauspost/compress/zstd"
 	"github.com/samber/lo"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus/internal/metastore/kv/txn"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
-	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
-	"github.com/milvus-io/milvus/pkg/v3/util/compressor"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
-
-var ErrInvalidKey = errors.New("invalid load info key")
 
 const (
 	CollectionLoadInfoPrefix = "querycoord-collection-loadinfo"
 	PartitionLoadInfoPrefix  = "querycoord-partition-loadinfo"
 	ReplicaPrefix            = "querycoord-replica"
-	CollectionMetaPrefixV1   = "queryCoord-collectionMeta"
 	ReplicaMetaPrefixV1      = "queryCoord-ReplicaMeta"
 	ResourceGroupPrefix      = "queryCoord-ResourceGroup"
 
-	MetaOpsBatchSize       = 128
-	CollectionTargetPrefix = "queryCoord-Collection-Target"
+	MetaOpsBatchSize = 128
 )
 
 type Catalog struct {
@@ -50,28 +41,34 @@ func NewCatalog(cli kv.MetaKv) Catalog {
 	}
 }
 
+// SaveCollection writes the collection load info and the given partitions in
+// one transaction when they fit within the store's op limit. Otherwise the
+// collection is written first and the partitions follow in chunks.
 func (s Catalog) SaveCollection(ctx context.Context, collection *querypb.CollectionLoadInfo, partitions ...*querypb.PartitionLoadInfo) error {
-	k := EncodeCollectionLoadInfoKey(collection.GetCollectionID())
 	v, err := proto.Marshal(collection)
 	if err != nil {
 		return err
 	}
-	err = s.cli.Save(ctx, k, string(v))
-	if err != nil {
-		return err
+	b := txn.New()
+	b.Save(EncodeCollectionLoadInfoKey(collection.GetCollectionID()), string(v))
+	for _, partition := range partitions {
+		k, v, err := encodePartitionLoadInfo(partition)
+		if err != nil {
+			return err
+		}
+		b.Save(k, v)
 	}
-	return s.SavePartition(ctx, partitions...)
+	return txn.Commit(ctx, s.cli, b)
 }
 
 func (s Catalog) SavePartition(ctx context.Context, info ...*querypb.PartitionLoadInfo) error {
 	kvs := make(map[string]string)
 	for _, partition := range info {
-		k := EncodePartitionLoadInfoKey(partition.GetCollectionID(), partition.GetPartitionID())
-		v, err := proto.Marshal(partition)
+		k, v, err := encodePartitionLoadInfo(partition)
 		if err != nil {
 			return err
 		}
-		kvs[k] = string(v)
+		kvs[k] = v
 		if len(kvs) >= MetaOpsBatchSize {
 			err := s.cli.MultiSave(ctx, kvs)
 			if err != nil {
@@ -84,6 +81,14 @@ func (s Catalog) SavePartition(ctx context.Context, info ...*querypb.PartitionLo
 		return s.cli.MultiSave(ctx, kvs)
 	}
 	return nil
+}
+
+func encodePartitionLoadInfo(partition *querypb.PartitionLoadInfo) (string, string, error) {
+	v, err := proto.Marshal(partition)
+	if err != nil {
+		return "", "", err
+	}
+	return EncodePartitionLoadInfoKey(partition.GetCollectionID(), partition.GetPartitionID()), string(v), nil
 }
 
 func (s Catalog) SaveReplica(ctx context.Context, replicas ...*querypb.Replica) error {
@@ -301,65 +306,6 @@ func (s Catalog) ReleaseReplica(ctx context.Context, collection int64, replicas 
 	return s.cli.MultiRemove(ctx, keys)
 }
 
-func (s Catalog) SaveCollectionTargets(ctx context.Context, targets ...*querypb.CollectionTarget) error {
-	kvs := make(map[string]string)
-	for _, target := range targets {
-		k := encodeCollectionTargetKey(target.GetCollectionID())
-		v, err := proto.Marshal(target)
-		if err != nil {
-			return err
-		}
-
-		// only compress data when size is larger than 1MB
-		compressLevel := zstd.SpeedFastest
-		if len(v) > 1024*1024 {
-			compressLevel = zstd.SpeedBetterCompression
-		}
-		var compressed bytes.Buffer
-		compressor.ZstdCompress(bytes.NewReader(v), io.Writer(&compressed), zstd.WithEncoderLevel(compressLevel))
-		kvs[k] = compressed.String()
-	}
-
-	// to reduce the target size, we do compress before write to etcd
-	err := s.cli.MultiSave(ctx, kvs)
-	if err != nil {
-		return err
-	}
-	return nil
-}
-
-func (s Catalog) RemoveCollectionTarget(ctx context.Context, collectionID int64) error {
-	k := encodeCollectionTargetKey(collectionID)
-	return s.cli.Remove(ctx, k)
-}
-
-func (s Catalog) RemoveCollectionTargets(ctx context.Context) error {
-	return s.cli.RemoveWithPrefix(ctx, CollectionTargetPrefix)
-}
-
-func (s Catalog) GetCollectionTargets(ctx context.Context) (map[int64]*querypb.CollectionTarget, error) {
-	ret := make(map[int64]*querypb.CollectionTarget)
-	applyFn := func(key []byte, value []byte) error {
-		var decompressed bytes.Buffer
-		compressor.ZstdDecompress(bytes.NewReader(value), io.Writer(&decompressed))
-		target := &querypb.CollectionTarget{}
-		if err := proto.Unmarshal(decompressed.Bytes(), target); err != nil {
-			// recover target from meta is a optimize policy, skip when failure happens
-			mlog.Warn(ctx, "failed to unmarshal collection target", mlog.String("key", string(key)), mlog.Err(err))
-			return nil
-		}
-		ret[target.GetCollectionID()] = target
-		return nil
-	}
-
-	err := s.cli.WalkWithPrefix(ctx, CollectionTargetPrefix+"/", s.paginationSize, applyFn)
-	if err != nil {
-		return nil, err
-	}
-
-	return ret, nil
-}
-
 func EncodeCollectionLoadInfoKey(collection int64) string {
 	return fmt.Sprintf("%s/%d", CollectionLoadInfoPrefix, collection)
 }
@@ -382,8 +328,4 @@ func encodeCollectionReplicaPrefix(collection int64) string {
 
 func encodeResourceGroupKey(rgName string) string {
 	return fmt.Sprintf("%s/%s", ResourceGroupPrefix, rgName)
-}
-
-func encodeCollectionTargetKey(collection int64) string {
-	return fmt.Sprintf("%s/%d", CollectionTargetPrefix, collection)
 }

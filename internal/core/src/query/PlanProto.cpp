@@ -105,27 +105,11 @@ ProtoParser::PlanOptionsFromProto(
     const proto::plan::PlanOption& plan_option_proto,
     PlanOptions& plan_options) {
     plan_options.expr_use_json_stats = plan_option_proto.expr_use_json_stats();
+    if (plan_option_proto.collect_feature_bits()) {
+        plan_options.feature_recorder = std::make_shared<FeatureRecorder>();
+    }
     LOG_TRACE("plan_options.expr_use_json_stats: {}",
               plan_options.expr_use_json_stats);
-}
-
-expr::TypedExprPtr
-MergeExprWithNamespace(const SchemaPtr schema,
-                       const expr::TypedExprPtr& expr,
-                       const std::string& namespace_) {
-    auto namespace_field_id =
-        schema->get_field_id(FieldName(NAMESPACE_FIELD_NAME));
-    proto::plan::GenericValue namespace_value;
-    namespace_value.set_string_val(namespace_);
-
-    auto namespace_expr = std::make_shared<milvus::expr::UnaryRangeFilterExpr>(
-        expr::ColumnInfo(namespace_field_id, DataType::VARCHAR),
-        OpType::Equal,
-        namespace_value,
-        std::vector<proto::plan::GenericValue>{});
-    auto and_expr = std::make_shared<milvus::expr::LogicalBinaryExpr>(
-        milvus::expr::LogicalBinaryExpr::OpType::And, expr, namespace_expr);
-    return and_expr;
 }
 
 SearchInfo
@@ -214,6 +198,7 @@ ProtoParser::ParseSearchInfo(const planpb::VectorANNS& anns_proto) {
         search_info.group_size_ = query_info_proto.group_size() > 0
                                       ? query_info_proto.group_size()
                                       : 1;
+        search_info.max_group_size_ = query_info_proto.max_group_size();
         search_info.strict_group_size_ = query_info_proto.strict_group_size();
         // Always set json_path to distinguish between unset and empty string
         // Empty string means accessing the entire JSON object
@@ -262,6 +247,19 @@ ProtoParser::ParseSearchInfo(const planpb::VectorANNS& anns_proto) {
             search_info.iterator_v2_info_->last_bound =
                 iterator_v2_info_proto.last_bound();
         }
+        if (iterator_v2_info_proto.has_last_primary_key()) {
+            search_info.iterator_v2_info_->last_primary_key =
+                iterator_v2_info_proto.last_primary_key();
+        }
+        if (iterator_v2_info_proto.has_primary_key_type()) {
+            search_info.iterator_v2_info_->primary_key_type =
+                static_cast<milvus::DataType>(
+                    iterator_v2_info_proto.primary_key_type());
+        }
+        if (iterator_v2_info_proto.has_last_element_index()) {
+            search_info.iterator_v2_info_->last_element_index =
+                iterator_v2_info_proto.last_element_index();
+        }
     }
 
     return search_info;
@@ -280,6 +278,12 @@ getAggregateOpName(planpb::AggregateOp op) {
             return "min";
         case planpb::max:
             return "max";
+        case planpb::m2:
+            return "m2";
+        case planpb::mean:
+            return "mean";
+        case planpb::percentile:
+            return "percentile";
         default:
             ThrowInfo(OpTypeInvalid, "Unknown op type for aggregation");
     }
@@ -453,6 +457,11 @@ ProcessAggregates(const proto::plan::QueryPlanNode& query,
         auto agg_name = getAggregateOpName(aggregate.op());
         agg_names.emplace_back(agg_name);
         auto input_agg_field_id = aggregate.field_id();
+        if (aggregate.op() == planpb::percentile && input_agg_field_id <= 0) {
+            ThrowInfo(DataFormatBroken,
+                      "Invalid percentile field ID {}",
+                      input_agg_field_id);
+        }
         if (input_agg_field_id == 0) {
             // count(*) do not need input project columns
             auto call = std::make_shared<const expr::CallExpr>(
@@ -470,12 +479,38 @@ ProcessAggregates(const proto::plan::QueryPlanNode& query,
             auto field_name = schema->GetFieldName(field_id);
             auto agg_input = std::make_shared<const expr::FieldAccessTypeExpr>(
                 field_type, field_name, field_id);
+            std::vector<expr::TypedExprPtr> inputs{agg_input};
+            if (aggregate.has_percentile() &&
+                aggregate.percentile().targets_size() > 0) {
+                for (auto id : query.group_by_field_ids()) {
+                    FieldId key(id);
+                    inputs.emplace_back(
+                        std::make_shared<const expr::FieldAccessTypeExpr>(
+                            schema->GetFieldType(key),
+                            schema->GetFieldName(key),
+                            key));
+                }
+            }
             auto call = std::make_shared<const expr::CallExpr>(
-                agg_name, std::vector<expr::TypedExprPtr>{agg_input}, nullptr);
+                agg_name, std::move(inputs), nullptr);
             aggregates.emplace_back(plan::AggregationNode::Aggregate(call));
             aggregates.back().rawInputTypes_.emplace_back(field_type);
-            aggregates.back().resultType_ =
-                GetAggResultType(agg_name, field_type);
+            if (aggregate.op() == planpb::percentile) {
+                if (aggregate.input_type() !=
+                    static_cast<proto::schema::DataType>(field_type)) {
+                    ThrowInfo(DataFormatBroken,
+                              "Invalid percentile plan for field {}",
+                              input_agg_field_id);
+                }
+                aggregates.back().percentile_ =
+                    std::make_shared<proto::plan::PercentileScan>(
+                        aggregate.percentile());
+                aggregates.back().resultElementType_ = DataType::INT64;
+                aggregates.back().resultType_ = DataType::ARRAY;
+            } else {
+                aggregates.back().resultType_ =
+                    GetAggResultType(agg_name, field_type);
+            }
             insert_project_field_if_not_exist(field_id, field_name, field_type);
         }
     }
@@ -634,7 +669,7 @@ BuildOrderByNode(const proto::plan::QueryPlanNode& query,
     std::vector<expr::FieldAccessTypeExprPtr> sorting_keys;
     std::vector<plan::SortOrder> sorting_orders;
     sorting_keys.reserve(order_by_field_count);
-    sorting_orders.reserve(order_by_field_count);
+    sorting_orders.reserve(sorting_keys.capacity());
 
     for (int i = 0; i < order_by_field_count; i++) {
         auto& order_by_field = query.order_by_fields(i);
@@ -654,11 +689,28 @@ BuildOrderByNode(const proto::plan::QueryPlanNode& query,
             order_by_field.ascending(), order_by_field.nulls_first()));
     }
 
+    // Proxy appends missing grouping keys to ORDER BY before dispatch.
+    // Keep the segment limit for grouped queries only when the received order
+    // covers every grouping key. Otherwise a later reducer may need a partial
+    // group discarded by this segment.
+    // Queries without grouping keys retain their existing local limit.
+    const bool has_complete_group_order = std::all_of(
+        query.group_by_field_ids().begin(),
+        query.group_by_field_ids().end(),
+        [&](int64_t group_id) {
+            return std::any_of(query.order_by_fields().begin(),
+                               query.order_by_fields().end(),
+                               [&](const auto& field) {
+                                   return field.field_id() == group_id;
+                               });
+        });
+    const bool can_apply_limit =
+        query.group_by_field_ids_size() == 0 || has_complete_group_order;
     return std::make_shared<plan::OrderByNode>(
         milvus::plan::GetNextPlanNodeId(),
         std::move(sorting_keys),
         std::move(sorting_orders),
-        query.limit(),
+        can_apply_limit ? query.limit() : -1,
         sources);
 }
 }  // namespace
@@ -695,18 +747,16 @@ ProtoParser::PlanNodeFromProto(const planpb::PlanNode& plan_node_proto) {
 
             if (element_filter_expr.has_predicate()) {
                 doc_expr = ParseExprs(element_filter_expr.predicate());
-                if (plan_node_proto.has_namespace_()) {
-                    doc_expr = MergeExprWithNamespace(
-                        schema, doc_expr, plan_node_proto.namespace_());
-                }
             }
         } else {
             // Document-level query: only doc expr
             doc_expr = ParseExprs(anns_proto.predicates());
-            if (plan_node_proto.has_namespace_()) {
-                doc_expr = MergeExprWithNamespace(
-                    schema, doc_expr, plan_node_proto.namespace_());
-            }
+        }
+
+        if (is_element_level && !doc_expr &&
+            schema->get_ttl_field_id().has_value()) {
+            // CompileExpressions adds entity TTL in the parent-row scope.
+            doc_expr = std::make_shared<expr::AlwaysTrueExpr>();
         }
 
         bool is_iterative =
@@ -834,10 +884,6 @@ ProtoParser::RetrievePlanNodeFromProto(
     if (plan_node_proto.has_predicates()) {  // version before 2023.03.30.
         auto& predicate_proto = plan_node_proto.predicates();
         auto expr = ParseExprs(predicate_proto);
-        if (plan_node_proto.has_namespace_()) {
-            expr = MergeExprWithNamespace(
-                schema, expr, plan_node_proto.namespace_());
-        }
         plannode = std::make_shared<plan::FilterBitsNode>(
             milvus::plan::GetNextPlanNodeId(), expr);
         sources = std::vector<milvus::plan::PlanNodePtr>{plannode};
@@ -857,10 +903,6 @@ ProtoParser::RetrievePlanNodeFromProto(
         auto parse_expr_to_filter_node =
             [&](const proto::plan::Expr& predicate_proto) {
                 auto expr = ParseExprs(predicate_proto);
-                if (plan_node_proto.has_namespace_()) {
-                    expr = MergeExprWithNamespace(
-                        schema, expr, plan_node_proto.namespace_());
-                }
                 plannode = std::make_shared<plan::FilterBitsNode>(
                     milvus::plan::GetNextPlanNodeId(), expr, sources);
                 sources = std::vector<milvus::plan::PlanNodePtr>{plannode};
@@ -876,6 +918,12 @@ ProtoParser::RetrievePlanNodeFromProto(
                 struct_name = ef.struct_name();
                 if (ef.has_predicate()) {
                     parse_expr_to_filter_node(ef.predicate());
+                } else if (schema->get_ttl_field_id().has_value()) {
+                    plannode = std::make_shared<plan::FilterBitsNode>(
+                        milvus::plan::GetNextPlanNodeId(),
+                        std::make_shared<expr::AlwaysTrueExpr>(),
+                        sources);
+                    sources = std::vector<milvus::plan::PlanNodePtr>{plannode};
                 }
             } else if (predicate_proto->expr_case() ==
                        proto::plan::Expr::kRandomSampleExpr) {
@@ -928,6 +976,12 @@ ProtoParser::RetrievePlanNodeFromProto(
         // 4. Build ProjectNode and AggregationNode if needed
         auto group_by_field_count = query.group_by_field_ids_size();
         auto agg_functions_count = query.aggregates_size();
+        plan_node->has_percentile_ =
+            std::any_of(query.aggregates().begin(),
+                        query.aggregates().end(),
+                        [](const auto& aggregate) {
+                            return aggregate.op() == planpb::percentile;
+                        });
         if (group_by_field_count > 0 || agg_functions_count > 0) {
             std::vector<FieldId> project_id_list;
             std::vector<std::string> project_name_list;
@@ -1341,7 +1395,10 @@ ProtoParser::ParseNullExprs(const proto::plan::NullExpr& expr_pb) {
     auto data_type = field.get_data_type();
 
     if (column_info.is_element_level()) {
-        Assert(data_type == DataType::ARRAY);
+        // `$[x] IS NULL` checks one struct element of a scalar, nested Array
+        // or vector sub-field.
+        Assert(data_type == DataType::ARRAY ||
+               data_type == DataType::VECTOR_ARRAY);
         Assert(field.get_element_type() ==
                static_cast<DataType>(column_info.element_type()));
     } else {
@@ -1641,7 +1698,16 @@ ProtoParser::ParseJsonContainsExprs(
                static_cast<DataType>(columnInfo.element_type()));
     } else {
         Assert(data_type == (DataType)columnInfo.data_type());
-        Assert(!field.is_nested_array());
+        if (field.is_nested_array()) {
+            // array_contains*(s[i][tags], ...): the inner Array of struct
+            // element i, typed by its leaf.
+            Assert(columnInfo.nested_path_size() == 1);
+            const auto& leaf =
+                field.get_array_type_schema().array_element().array_element();
+            Assert(leaf.has_leaf_type() &&
+                   static_cast<DataType>(leaf.leaf_type()) ==
+                       static_cast<DataType>(columnInfo.element_type()));
+        }
     }
     std::vector<::milvus::proto::plan::GenericValue> values;
     values.reserve(expr_pb.elements_size());

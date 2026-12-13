@@ -15,6 +15,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -26,6 +27,9 @@ import (
 type growingSegment struct {
 	mu                     sync.Mutex
 	collection             *segcore.CCollection
+	encodingSchema         *schemapb.CollectionSchema
+	encodingIndexMeta      *segcorepb.CollectionIndexMeta
+	ownsCollection         bool
 	segmentID              int64
 	partitionID            int64
 	segment                segcore.CSegment
@@ -39,15 +43,19 @@ type growingSegment struct {
 }
 
 func newGrowingSegment(collection *segcore.CCollection, segmentID int64, partitionID int64) *growingSegment {
-	return &growingSegment{
-		collection:  collection,
-		segmentID:   segmentID,
-		partitionID: partitionID,
+	segment := &growingSegment{collection: collection, segmentID: segmentID, partitionID: partitionID}
+	if collection != nil {
+		segment.encodingSchema = collection.Schema()
+		segment.encodingIndexMeta = collection.IndexMeta()
 	}
+	return segment
 }
 
 func newGrowingSegmentFromVisible(ctx context.Context, collection *segcore.CCollection, visible walview.VisibleSegment) (*growingSegment, error) {
 	segment := newGrowingSegment(collection, visible.SegmentID, visible.PartitionID)
+	if visible.Schema != nil {
+		segment.encodingSchema = visible.Schema
+	}
 	segment.replaySkipThrough = visible.Assignment.GetCheckpointTimeTick()
 	if visible.Data.PersistedStorage != nil {
 		if err := segment.loadPersisted(ctx, visible); err != nil {
@@ -119,10 +127,10 @@ func (s *growingSegment) unpin() {
 	}
 	s.mu.Lock()
 	s.refs--
-	segment := s.releaseIfIdleLocked()
+	release := s.releaseIfIdleLocked()
 	s.mu.Unlock()
-	if segment != nil {
-		segment.Release()
+	if release != nil {
+		release()
 	}
 }
 
@@ -147,7 +155,10 @@ func (s *growingSegment) loadPersisted(ctx context.Context, visible walview.Visi
 	if s.segment != nil {
 		return nil
 	}
-	csegment, err := segcore.CreateCSegment(&segcore.CreateCSegmentRequest{
+	if err := s.prepareEncodingCollectionLocked(); err != nil {
+		return err
+	}
+	csegment, err := segcore.CreateCSegmentWithContext(ctx, &segcore.CreateCSegmentRequest{
 		Collection:  s.collection,
 		SegmentID:   s.segmentID,
 		SegmentType: segcore.SegmentTypeGrowing,
@@ -185,7 +196,7 @@ func (s *growingSegment) applySnapshotInsert(ctx context.Context, raw message.Im
 	if s == nil {
 		return nil
 	}
-	return walview.ForEachSegmentInsertMessage(raw, s.segmentID, func(insert walview.SegmentInsertMessage) error {
+	return walview.ForEachSegmentInsertMessage(ctx, raw, s.segmentID, func(insert walview.SegmentInsertMessage) error {
 		return s.applyInsert(ctx, insert)
 	})
 }
@@ -215,7 +226,7 @@ func (s *growingSegment) applyInsert(ctx context.Context, insert walview.Segment
 	if s.collection == nil {
 		return nil
 	}
-	request, err := walview.MaterializeInsertRequest(s.collection.Schema(), insert)
+	request, err := walview.MaterializeInsertRequest(ctx, s.encodingSchema, insert)
 	if err != nil {
 		return err
 	}
@@ -227,7 +238,7 @@ func (s *growingSegment) applyInsert(ctx context.Context, insert walview.Segment
 		},
 		InsertRequest: request,
 	}
-	schema := s.collection.Schema()
+	schema := s.encodingSchema
 	record, skippedFields, err := storage.TransferInsertMsgToInsertRecord(schema, insertMsg)
 	if err != nil {
 		return err
@@ -278,6 +289,9 @@ func (s *growingSegment) applyInsert(ctx context.Context, insert walview.Segment
 }
 
 func (s *growingSegment) ensureCSegmentLocked() error {
+	if err := s.prepareEncodingCollectionLocked(); err != nil {
+		return err
+	}
 	segment, err := segcore.CreateCSegment(&segcore.CreateCSegmentRequest{
 		Collection:  s.collection,
 		SegmentID:   s.segmentID,
@@ -345,15 +359,16 @@ func (s *growingSegment) markSealed(sealedAt qviews.DataVersion) {
 	s.hasSealedAtDataVersion = true
 }
 
-func (s *growingSegment) shouldReleaseAt(truncateTo qviews.DataVersion, appliedGrowingTimeTick uint64) bool {
-	if s == nil {
-		return false
-	}
+// releaseAt distinguishes segments waiting only for replay from segments
+// whose sealing version is still retained.
+func (s *growingSegment) releaseAt(truncateTo qviews.DataVersion, growing uint64) (ready, pending bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.hasSealedAtDataVersion &&
-		truncateTo.GTE(s.sealedAtDataVersion) &&
-		s.safeToReleaseForReplayLocked(appliedGrowingTimeTick)
+	if !s.hasSealedAtDataVersion || !truncateTo.GTE(s.sealedAtDataVersion) {
+		return false, false
+	}
+	ready = s.safeToReleaseForReplayLocked(growing)
+	return ready, !ready
 }
 
 func (s *growingSegment) shouldSkipFlushedReplayLocked(timetick uint64) bool {
@@ -374,20 +389,48 @@ func (s *growingSegment) release() {
 		return
 	}
 	s.released = true
-	segment := s.releaseIfIdleLocked()
+	release := s.releaseIfIdleLocked()
 	s.mu.Unlock()
-	if segment != nil {
-		segment.Release()
+	if release != nil {
+		release()
 	}
 }
 
-func (s *growingSegment) releaseIfIdleLocked() segcore.CSegment {
-	if !s.released || s.refs > 0 || s.segment == nil {
+func (s *growingSegment) releaseIfIdleLocked() func() {
+	if !s.released || s.refs > 0 {
 		return nil
 	}
 	segment := s.segment
 	s.segment = nil
-	return segment
+	var collection *segcore.CCollection
+	if s.ownsCollection {
+		collection, s.collection = s.collection, nil
+		s.ownsCollection = false
+	}
+	return func() {
+		if segment != nil {
+			segment.Release()
+		}
+		if collection != nil {
+			collection.Release()
+		}
+	}
+}
+
+// Every segment decodes with its allocation schema. A WAL ALTER advances the
+// write frontier for new allocations but cannot change old segment payloads.
+func (s *growingSegment) prepareEncodingCollectionLocked() error {
+	if s.ownsCollection {
+		return nil
+	}
+	collection, err := segcore.CreateCCollection(&segcore.CreateCCollectionRequest{
+		CollectionID: s.collection.ID(), Schema: s.encodingSchema, IndexMeta: s.encodingIndexMeta,
+	})
+	if err != nil {
+		return err
+	}
+	s.collection, s.ownsCollection = collection, true
+	return nil
 }
 
 func loadInfoFromVisibleSegment(segment walview.VisibleSegment) *querypb.SegmentLoadInfo {
@@ -456,13 +499,6 @@ func repeatedTimeTicks(timeTick uint64, n int) []typeutil.Timestamp {
 	return timestamps
 }
 
-func deleteTimestampsFromRequest(timeTick uint64, request *msgpb.DeleteRequest) []typeutil.Timestamp {
-	if request == nil {
-		return nil
-	}
-	return repeatedTimeTicks(timeTick, primaryKeyCount(request.GetPrimaryKeys()))
-}
-
 func deleteTimestampsFromTransformLogBlock(timeTick uint64, block *streamingpb.TransformDeleteBlock) []typeutil.Timestamp {
 	if block == nil {
 		return nil
@@ -481,7 +517,16 @@ func insertTimestampsFromRequest(timeTick uint64, request *msgpb.InsertRequest) 
 	if rowCount == 0 {
 		rowCount = len(request.GetTimestamps())
 	}
-	return repeatedTimeTicks(timeTick, rowCount)
+	// MaterializeInsertRequest returns owned execution metadata. Reuse its
+	// timestamps, but still replace their values with the final Commit TimeTick.
+	timestamps := request.GetTimestamps()
+	if len(timestamps) != rowCount {
+		return repeatedTimeTicks(timeTick, rowCount)
+	}
+	for i := range timestamps {
+		timestamps[i] = timeTick
+	}
+	return timestamps
 }
 
 func primaryKeyCount(ids *schemapb.IDs) int {

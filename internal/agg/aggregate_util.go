@@ -6,6 +6,7 @@ import (
 	"hash"
 	"hash/fnv"
 	"math"
+	"strings"
 	"unsafe"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -411,6 +412,8 @@ func AssembleSingleValue(fv *FieldValue, fieldData *schemapb.FieldData) error {
 			fieldData.GetScalars().GetDoubleData().Data = append(fieldData.GetScalars().GetDoubleData().GetData(), 0)
 		case schemapb.DataType_VarChar, schemapb.DataType_String:
 			fieldData.GetScalars().GetStringData().Data = append(fieldData.GetScalars().GetStringData().GetData(), "")
+		case schemapb.DataType_Array:
+			fieldData.GetScalars().GetArrayData().Data = append(fieldData.GetScalars().GetArrayData().GetData(), &schemapb.ScalarField{})
 		default:
 			return merr.WrapErrParameterInvalidMsg("unsupported DataType:%d", fieldData.GetType())
 		}
@@ -462,6 +465,12 @@ func AssembleSingleValue(fv *FieldValue, fieldData *schemapb.FieldData) error {
 			return merr.WrapErrServiceInternalMsg("type assertion failed: expected string, got %T", val)
 		}
 		fieldData.GetScalars().GetStringData().Data = append(fieldData.GetScalars().GetStringData().GetData(), stringVal)
+	case schemapb.DataType_Array:
+		arrayVal, ok := val.(*schemapb.ScalarField)
+		if !ok {
+			return merr.WrapErrServiceInternalMsg("type assertion failed: expected array ScalarField, got %T", val)
+		}
+		fieldData.GetScalars().GetArrayData().Data = append(fieldData.GetScalars().GetArrayData().GetData(), arrayVal)
 	default:
 		return merr.WrapErrParameterInvalidMsg("unsupported DataType:%d", fieldData.GetType())
 	}
@@ -469,6 +478,8 @@ func AssembleSingleValue(fv *FieldValue, fieldData *schemapb.FieldData) error {
 }
 
 type AggregationFieldMap struct {
+	percentiles                  []*PercentileAggregate
+	percentileSlots              []int
 	userOriginalOutputFields     []string
 	userOriginalOutputFieldIdxes [][]int // Each user output field can map to multiple field indices (e.g., avg maps to sum and count)
 }
@@ -478,7 +489,7 @@ func (aggMap *AggregationFieldMap) Count() int {
 }
 
 // IndexAt returns the first index for the given user output field index.
-// For avg aggregation, this returns the sum index.
+// For avg this returns the sum index, and for variance aggregations the mean index.
 // For backward compatibility, this method is kept.
 func (aggMap *AggregationFieldMap) IndexAt(idx int) int {
 	if len(aggMap.userOriginalOutputFieldIdxes[idx]) > 0 {
@@ -488,7 +499,8 @@ func (aggMap *AggregationFieldMap) IndexAt(idx int) int {
 }
 
 // IndexesAt returns all indices for the given user output field index.
-// For avg aggregation, this returns both sum and count indices.
+// For avg aggregation, this returns the sum and count indices, and for variance
+// aggregations the mean, count and m2 indices.
 // For other aggregations, this returns a slice with a single index.
 func (aggMap *AggregationFieldMap) IndexesAt(idx int) []int {
 	return aggMap.userOriginalOutputFieldIdxes[idx]
@@ -508,21 +520,28 @@ func NewAggregationFieldMap(originalUserOutputFields []string, groupByFields []s
 
 	// Build a map from originalName to all indices (for avg, this will include both sum and count indices)
 	aggFieldMap := make(map[string][]int, len(aggs))
-	for i, agg := range aggs {
+	scalarIndex := numGroupingKeys
+	for _, agg := range aggs {
+		if _, ok := agg.(*PercentileAggregate); ok {
+			continue
+		}
 		originalName := agg.OriginalName()
-		idx := i + numGroupingKeys
+		idx := scalarIndex
+		scalarIndex++
 
-		// Check if this aggregate is part of an avg aggregation
-		var isAvg bool
+		// Check if this aggregate is part of an avg or variance aggregation
+		var partial bool
 		switch a := agg.(type) {
 		case *SumAggregate:
-			isAvg = a.isAvg
+			partial = a.partial
 		case *CountAggregate:
-			isAvg = a.isAvg
+			partial = a.partial
+		case *varianceSlotAggregate:
+			partial = true
 		}
 
-		if isAvg {
-			// For avg aggregates, both sum and count share the same originalName
+		if partial {
+			// For avg and variance aggregates, all state columns share the same originalName
 			// Add this index to the list for this originalName
 			aggFieldMap[originalName] = append(aggFieldMap[originalName], idx)
 		} else {
@@ -531,8 +550,32 @@ func NewAggregationFieldMap(originalUserOutputFields []string, groupByFields []s
 		}
 	}
 
+	percentiles := make([]*PercentileAggregate, 0)
+	percentileSlots := make([]int, 0)
+	physicalSlot := 0
+	physicalPercentileSlots := make(map[int64]int)
+	for _, aggregate := range aggs {
+		percentile, ok := aggregate.(*PercentileAggregate)
+		if !ok {
+			physicalSlot++
+			continue
+		}
+		slot, exists := physicalPercentileSlots[percentile.fieldID]
+		if !exists {
+			slot = physicalSlot
+			physicalPercentileSlots[percentile.fieldID] = slot
+			physicalSlot++
+		}
+		if _, exists := aggFieldMap[percentile.originalName]; exists {
+			continue
+		}
+		aggFieldMap[percentile.originalName] = []int{scalarIndex + len(percentiles)}
+		percentiles = append(percentiles, percentile)
+		percentileSlots = append(percentileSlots, slot)
+	}
 	userOriginalOutputFieldIdxes := make([][]int, len(originalUserOutputFields))
 	for i, outputField := range originalUserOutputFields {
+		outputField = strings.TrimSpace(outputField)
 		if idx, exist := groupByFieldMap[outputField]; exist {
 			// Group by field maps to a single index
 			userOriginalOutputFieldIdxes[i] = []int{idx}
@@ -560,7 +603,42 @@ func NewAggregationFieldMap(originalUserOutputFields []string, groupByFields []s
 		}
 	}
 
-	return &AggregationFieldMap{originalUserOutputFields, userOriginalOutputFieldIdxes}, nil
+	return &AggregationFieldMap{
+		userOriginalOutputFields:     originalUserOutputFields,
+		userOriginalOutputFieldIdxes: userOriginalOutputFieldIdxes,
+		percentiles:                  percentiles,
+		percentileSlots:              percentileSlots,
+	}, nil
+}
+
+// Finalize builds the user output fields from the reduced state columns: avg
+// from sum and count, a variance function from count and m2, and any other
+// field from its single column.
+func (aggMap *AggregationFieldMap) Finalize(cols []*schemapb.FieldData) ([]*schemapb.FieldData, error) {
+	out := make([]*schemapb.FieldData, aggMap.Count())
+	for i, idxs := range aggMap.userOriginalOutputFieldIdxes {
+		name := aggMap.userOriginalOutputFields[i]
+		_, op, _ := MatchAggregationExpression(name)
+		variance := op == kVarPop || op == kVarSamp || op == kStddevPop || op == kStddevSamp
+		var fd *schemapb.FieldData
+		var err error
+		switch {
+		case op == kAvg && len(idxs) == 2:
+			fd, err = ComputeAvgFromSumAndCount(cols[idxs[0]], cols[idxs[1]])
+		case variance && len(idxs) == 3:
+			fd, err = ComputeVarianceFromCountAndM2(op, cols[idxs[1]], cols[idxs[2]])
+		case op != kAvg && !variance && len(idxs) == 1:
+			fd = cols[idxs[0]]
+		default:
+			err = merr.WrapErrServiceInternalMsg("output field %s has %d state columns", name, len(idxs))
+		}
+		if err != nil {
+			return nil, merr.Wrapf(err, "failed to finalize output field %s", name)
+		}
+		fd.FieldName = name
+		out[i] = fd
+	}
+	return out, nil
 }
 
 // ComputeAvgFromSumAndCount computes average from sum and count field data.
@@ -579,7 +657,6 @@ func ComputeAvgFromSumAndCount(sumFieldData *schemapb.FieldData, countFieldData 
 	}
 
 	countData := countFieldData.GetScalars().GetLongData().GetData()
-	rowCount := len(countData)
 
 	// Create result FieldData with Double type
 	result := &schemapb.FieldData{
@@ -587,42 +664,92 @@ func ComputeAvgFromSumAndCount(sumFieldData *schemapb.FieldData, countFieldData 
 		Field: &schemapb.FieldData_Scalars{
 			Scalars: &schemapb.ScalarField{
 				Data: &schemapb.ScalarField_DoubleData{
-					DoubleData: &schemapb.DoubleArray{Data: make([]float64, 0, rowCount)},
+					DoubleData: &schemapb.DoubleArray{},
 				},
 			},
 		},
 	}
 
-	resultData := make([]float64, 0, rowCount)
-
-	// Compute avg = sum / count for each row
+	sumValid := typeutil.GetFieldDataValidData(sumFieldData)
+	countValid := typeutil.GetFieldDataValidData(countFieldData)
+	var values []float64
+	var validity []bool
+	var err error
 	switch sumType {
 	case schemapb.DataType_Int64:
-		sumData := sumFieldData.GetScalars().GetLongData().GetData()
-		if len(sumData) != rowCount {
-			return nil, merr.WrapErrParameterInvalidMsg("sum and count field data must have the same length, got sum:%d, count:%d", len(sumData), rowCount)
-		}
-		for i := 0; i < rowCount; i++ {
-			if countData[i] == 0 {
-				return nil, merr.WrapErrParameterInvalidMsg("division by zero: count is 0 at row %d", i)
-			}
-			resultData = append(resultData, float64(sumData[i])/float64(countData[i]))
-		}
+		values, validity, err = computeAvgValues(sumFieldData.GetScalars().GetLongData().GetData(), countData, sumValid, countValid)
 	case schemapb.DataType_Double:
-		sumData := sumFieldData.GetScalars().GetDoubleData().GetData()
-		if len(sumData) != rowCount {
-			return nil, merr.WrapErrParameterInvalidMsg("sum and count field data must have the same length, got sum:%d, count:%d", len(sumData), rowCount)
-		}
-		for i := 0; i < rowCount; i++ {
-			if countData[i] == 0 {
-				return nil, merr.WrapErrParameterInvalidMsg("division by zero: count is 0 at row %d", i)
-			}
-			resultData = append(resultData, sumData[i]/float64(countData[i]))
-		}
+		values, validity, err = computeAvgValues(sumFieldData.GetScalars().GetDoubleData().GetData(), countData, sumValid, countValid)
 	default:
 		return nil, merr.WrapErrParameterInvalidMsg("unsupported sum field type for avg computation: %s", sumType.String())
 	}
-
-	result.GetScalars().GetDoubleData().Data = resultData
+	if err != nil {
+		return nil, err
+	}
+	result.GetScalars().GetDoubleData().Data = values
+	typeutil.SetFieldDataValidData(result, validity)
 	return result, nil
+}
+
+// ComputeVarianceFromCountAndM2 finalizes var_pop, var_samp, stddev_pop or
+// stddev_samp from the reduced count and m2 columns of a variance aggregate.
+// Rows with no values, or with 1 value for the sample functions, are NULL.
+func ComputeVarianceFromCountAndM2(op string, countFieldData *schemapb.FieldData,
+	m2FieldData *schemapb.FieldData,
+) (*schemapb.FieldData, error) {
+	counts := countFieldData.GetScalars().GetLongData().GetData()
+	m2s := m2FieldData.GetScalars().GetDoubleData().GetData()
+	m2Valid := typeutil.GetFieldDataValidData(m2FieldData)
+	if countFieldData.GetType() != schemapb.DataType_Int64 || m2FieldData.GetType() != schemapb.DataType_Double ||
+		len(counts) != len(m2s) {
+		return nil, merr.WrapErrServiceInternalMsg("invalid variance state: count %s with %d rows, m2 %s with %d rows",
+			countFieldData.GetType(), len(counts), m2FieldData.GetType(), len(m2s))
+	}
+	sample := op == kVarSamp || op == kStddevSamp
+	data := make([]float64, len(counts))
+	valid := make([]bool, len(counts))
+	for i, n := range counts {
+		if n == 0 || (sample && n == 1) {
+			continue
+		}
+		if n < 0 || !(m2s[i] >= 0) || (len(m2Valid) > 0 && !m2Valid[i]) {
+			return nil, merr.WrapErrServiceInternalMsg("invalid variance state at row %d: count %d, m2 %v", i, n, m2s[i])
+		}
+		denom := float64(n)
+		if sample {
+			denom--
+		}
+		data[i], valid[i] = m2s[i]/denom, true
+		if op == kStddevPop || op == kStddevSamp {
+			data[i] = math.Sqrt(data[i])
+		}
+	}
+	result := &schemapb.FieldData{
+		Type: schemapb.DataType_Double,
+		Field: &schemapb.FieldData_Scalars{
+			Scalars: &schemapb.ScalarField{
+				Data: &schemapb.ScalarField_DoubleData{DoubleData: &schemapb.DoubleArray{Data: data}},
+			},
+		},
+	}
+	typeutil.SetFieldDataValidData(result, valid)
+	return result, nil
+}
+
+func computeAvgValues[T int64 | float64](sums []T, counts []int64, sumValid, countValid []bool) ([]float64, []bool, error) {
+	if len(sums) != len(counts) {
+		return nil, nil, merr.WrapErrParameterInvalidMsg("sum and count field data must have the same length, got sum:%d, count:%d", len(sums), len(counts))
+	}
+	values := make([]float64, len(counts))
+	validity := make([]bool, len(counts))
+	for i, count := range counts {
+		// Match terminateAvg: a group with no contributors has no average.
+		// Keep its row and a dense placeholder; validity distinguishes it from 0.
+		if count == 0 || (len(sumValid) > 0 && !sumValid[i]) || (len(countValid) > 0 && !countValid[i]) {
+			continue
+		}
+		values[i] = float64(sums[i]) / float64(count)
+		validity[i] = true
+	}
+	return values, validity, nil
 }

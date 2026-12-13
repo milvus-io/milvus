@@ -21,41 +21,81 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord"
-	"github.com/milvus-io/milvus/internal/datacoord/broker"
+	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/querycoordv2"
 	"github.com/milvus-io/milvus/internal/rootcoord"
 	"github.com/milvus-io/milvus/internal/util/dependency"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/util/pathutil"
+	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	"github.com/milvus-io/milvus/internal/util/testutil"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/tikv"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-func TestMixCoordCollectionAvailability(t *testing.T) {
-	mockey.PatchConvey("broker uses the in-process rootcoord availability check", t, func() {
+func TestMixCoordCreateCollectionDataViewPreservesSchemaVersion(t *testing.T) {
+	ctx := t.Context()
+	server := &datacoord.Server{}
+	mix := &mixCoordImpl{datacoordServer: server}
+	var expected message.BroadcastResultCreateCollectionMessageV1
+	var createErr error
+	patch := mockey.Mock((*datacoord.Server).CreateCollectionDataViewWithTransformStarts).To(func(receiver *datacoord.Server, actualCtx context.Context, result message.BroadcastResultCreateCollectionMessageV1) (*viewpb.DataVersion, error) {
+		require.Same(t, server, receiver)
+		require.Equal(t, ctx, actualCtx)
+		require.Same(t, expected.Message, result.Message)
+		require.Equal(t, expected.Results, result.Results)
+		return nil, createErr
+	}).Build()
+	defer patch.UnPatch()
+	for _, version := range []int32{0, 7} {
+		msg := message.NewCreateCollectionMessageBuilderV1().WithHeader(&message.CreateCollectionMessageHeader{CollectionId: 1}).
+			WithBody(&message.CreateCollectionRequest{CollectionSchema: &schemapb.CollectionSchema{Version: version}}).
+			WithControlChannelBroadcast().MustBuildBroadcast()
+		expected = message.BroadcastResultCreateCollectionMessageV1{
+			Message: message.MustAsBroadcastCreateCollectionMessageV1(msg), Results: map[string]*message.AppendResult{"v1": {TimeTick: 100}},
+		}
+		require.NoError(t, mix.CreateCollectionDataViewWithTransformStarts(ctx, expected))
+	}
+	createErr = merr.ErrServiceUnavailable
+	require.ErrorIs(t, mix.CreateCollectionDataViewWithTransformStarts(ctx, expected), createErr)
+}
+
+func TestMixCoordGetCollectionProperties(t *testing.T) {
+	mockey.PatchConvey("collection properties use the in-process metadata reader", t, func() {
 		core := &rootcoord.Core{}
-		mockey.Mock((*rootcoord.Core).IsCollectionAvailable).To(func(receiver *rootcoord.Core, id int64) bool {
-			assert.Same(t, core, receiver)
-			return id == 123
+		ctx := context.Background()
+		properties := []*commonpb.KeyValuePair{{Key: "collection.autorelease.tti.seconds", Value: "20"}}
+		mockey.Mock((*rootcoord.Core).GetCollectionProperties).To(func(receiver *rootcoord.Core, actualCtx context.Context, id int64) ([]*commonpb.KeyValuePair, error) {
+			require.Same(t, core, receiver)
+			require.Equal(t, ctx, actualCtx)
+			require.Equal(t, int64(123), id)
+			return properties, nil
 		}).Build()
-		b := broker.NewCoordinatorBroker(&mixCoordImpl{rootcoordServer: core})
-		assert.True(t, b.IsCollectionAvailable(123))
-		assert.False(t, b.IsCollectionAvailable(124))
+		mix := &mixCoordImpl{rootcoordServer: core}
+		got, err := mix.GetCollectionProperties(ctx, 123)
+		require.NoError(t, err)
+		require.Equal(t, properties, got)
 	})
 }
 
@@ -87,6 +127,11 @@ func TestMixcoord_EnableActiveStandby(t *testing.T) {
 		Params.EtcdCfg.EtcdTLSMinVersion.GetValue())
 	assert.NoError(t, err)
 	defer etcdCli.Close()
+	metaKV, closeMetaKV, err := kvfactory.OpenMetaKV()
+	require.NoError(t, err)
+	defer closeMetaKV()
+	stopCChannel := cchannel.Register(ctx, metaKV)
+	defer stopCChannel()
 	core, err := NewMixCoordServer(ctx, coreFactory)
 	core.SetEtcdClient(etcdCli)
 	assert.NoError(t, err)
@@ -116,6 +161,78 @@ func TestMixcoord_EnableActiveStandby(t *testing.T) {
 	assert.NotEqual(t, commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
 	err = core.Stop()
 	assert.NoError(t, err)
+}
+
+// A mixcoord that is still STANDBY when it is stopped never ran initInternal,
+// and its standby goroutine sees context.Canceled from the session. Stop must
+// neither touch the missing file resource observer nor leave that goroutine
+// to mistake the cancellation for an activation failure and panic.
+func TestMixcoord_StopWhileStandby(t *testing.T) {
+	randVal := rand.Int()
+	paramtable.Init()
+	testutil.ResetEnvironment()
+	Params.Save("etcd.rootPath", fmt.Sprintf("/%d", randVal))
+	kvfactory.CloseEtcdClient()
+	paramtable.Get().Save(Params.MixCoordCfg.EnableActiveStandby.Key, "true")
+	defer paramtable.Get().Reset(Params.MixCoordCfg.EnableActiveStandby.Key)
+
+	// Allocate both server IDs from the fresh rootPath, so a node ID left over
+	// from an earlier test cannot collide with the other session's.
+	oldNodeID := paramtable.GetNodeID()
+	paramtable.SetNodeID(0)
+	defer paramtable.SetNodeID(oldNodeID)
+
+	ctx := context.Background()
+	etcdCli, _ := kvfactory.GetEtcdAndPath()
+
+	core, err := NewMixCoordServer(ctx, dependency.NewDefaultFactory(true))
+	assert.NoError(t, err)
+	core.SetEtcdClient(etcdCli)
+	core.SetTiKVClient(tikv.SetupLocalTxn())
+	assert.NoError(t, core.Init())
+
+	// Another mixcoord session holds the ACTIVE key, so the one under test
+	// stays in STANDBY.
+	active := sessionutil.NewSession(ctx, sessionutil.WithResueNodeID(false))
+	active.Init(typeutil.MixCoordRole, "localhost:1", true)
+	active.SetEnableActiveStandBy(true)
+	active.Register()
+	assert.NoError(t, active.ProcessActiveStandBy(nil))
+	defer active.Stop()
+
+	type standbyResult struct {
+		err    error
+		ctxErr error
+	}
+	entered := make(chan struct{})
+	result := make(chan standbyResult, 1)
+	var origin func(*sessionutil.Session, func() error) error
+	mocker := mockey.Mock((*sessionutil.Session).ProcessActiveStandBy).To(
+		func(s *sessionutil.Session, activateFunc func() error) error {
+			close(entered)
+			err := origin(s, activateFunc)
+			// The Register goroutine decides between "shutdown" and panic on
+			// core.ctx right after this returns.
+			result <- standbyResult{err: err, ctxErr: core.ctx.Err()}
+			return err
+		}).Origin(&origin).Build()
+	defer mocker.UnPatch()
+
+	assert.NoError(t, core.Register())
+	<-entered
+	assert.Equal(t, commonpb.StateCode_StandBy, core.GetStateCode())
+
+	assert.NotPanics(t, func() {
+		assert.NoError(t, core.Stop())
+	})
+
+	select {
+	case r := <-result:
+		assert.Error(t, r.err)
+		assert.ErrorIs(t, r.ctxErr, context.Canceled)
+	case <-time.After(10 * time.Second):
+		t.Fatal("standby process did not exit after Stop")
+	}
 }
 
 func TestMixCoord_FlushAll(t *testing.T) {
@@ -151,6 +268,59 @@ func TestMixCoord_FlushAll(t *testing.T) {
 			assert.Equal(t, expectedErr, err)
 			assert.Nil(t, resp)
 		})
+	})
+}
+
+func TestMixCoordDropCollectionDataView(t *testing.T) {
+	mockey.PatchConvey("delegate collection data view deletion to datacoord", t, func() {
+		dataCoord := &datacoord.Server{}
+		coord := &mixCoordImpl{datacoordServer: dataCoord}
+		mockey.Mock((*datacoord.Server).DropCollectionDataView).
+			To(func(ctx context.Context, collectionID int64) error {
+				assert.Equal(t, int64(100), collectionID)
+				return nil
+			}).Build()
+
+		assert.NoError(t, coord.DropCollectionDataView(context.Background(), 100))
+	})
+}
+
+func TestMixCoordInitializesBeforeStartingDataAndQueryCoord(t *testing.T) {
+	mockey.PatchConvey("initialize both coordinators before starting background workers", t, func() {
+		dataCoord := &datacoord.Server{}
+		queryCoord := &querycoordv2.Server{}
+		coord := &mixCoordImpl{
+			ctx:              context.Background(),
+			datacoordServer:  dataCoord,
+			queryCoordServer: queryCoord,
+		}
+		var initialized atomic.Int32
+		var startedTooEarly atomic.Bool
+
+		mockey.Mock((*datacoord.Server).Init).To(func() error {
+			initialized.Add(1)
+			return nil
+		}).Build()
+		mockey.Mock((*querycoordv2.Server).Init).To(func() error {
+			initialized.Add(1)
+			return nil
+		}).Build()
+		mockey.Mock((*datacoord.Server).Start).To(func() error {
+			if initialized.Load() != 2 {
+				startedTooEarly.Store(true)
+			}
+			return nil
+		}).Build()
+		mockey.Mock((*querycoordv2.Server).Start).To(func() error {
+			if initialized.Load() != 2 {
+				startedTooEarly.Store(true)
+			}
+			return nil
+		}).Build()
+
+		assert.NoError(t, coord.initDataAndQueryCoord())
+		assert.Equal(t, int32(2), initialized.Load())
+		assert.False(t, startedTooEarly.Load())
 	})
 }
 
@@ -715,4 +885,40 @@ func TestMixCoord_ExternalCollectionRefreshMethods(t *testing.T) {
 		assert.NotNil(t, resp)
 		assert.Equal(t, 0, len(resp.GetJobs()))
 	})
+}
+
+// TestMixCoord_SharedMetaStoreIsInjected pins the wiring the shared store
+// depends on: MixCoord builds ONE MetaStore and hands that same instance to
+// DataCoord (read-write) and to QueryCoord as a read-only MetaView. If the two
+// ever diverge, QueryCoord resolves against a store nobody writes and every
+// target silently reports its segments missing.
+//
+// The collection seeding that used to live here is gone: DataCoord's Init
+// already walks RootCoord for the same collections into the same store
+// (meta.reloadCollectionsFromRootcoord), and MixCoord runs DC Init before QC
+// Init, so a second walk was pure duplicate load.
+func TestMixCoord_SharedMetaStoreIsInjected(t *testing.T) {
+	store := metacache.NewMetaStore(nil)
+	s := &mixCoordImpl{metaStore: store}
+
+	seg := &datapb.SegmentInfo{
+		ID:            42,
+		CollectionID:  1,
+		InsertChannel: "ch-0",
+		State:         commonpb.SegmentState_Flushed,
+	}
+	s.metaStore.PutSegment(seg)
+
+	// The read-only view is the same object, so a DataCoord write is
+	// immediately visible to QueryCoord.
+	var view metacache.MetaView = s.metaStore
+	got, ok := view.GetSegment(42)
+	require.True(t, ok, "QueryCoord must resolve a segment DataCoord installed")
+	assert.Equal(t, int64(1), got.GetCollectionID())
+	assert.Equal(t, "ch-0", got.GetInsertChannel())
+
+	// And so is a removal -- the property the GC gate depends on.
+	s.metaStore.RemoveSegment(42)
+	_, ok = view.GetSegment(42)
+	assert.False(t, ok, "a removal on the write side must be visible on the read side")
 }

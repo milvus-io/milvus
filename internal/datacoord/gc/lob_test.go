@@ -1,0 +1,473 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package gc
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/dataview"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
+)
+
+func TestLOBManifestCache(t *testing.T) {
+	t.Run("basic cache operations", func(t *testing.T) {
+		cache := newLOBManifestCache(10 * time.Minute)
+		assert.NotNil(t, cache)
+		assert.Equal(t, 0, cache.Size())
+
+		// test invalidate on empty cache
+		cache.Invalidate("non-existent")
+		assert.Equal(t, 0, cache.Size())
+
+		// test cleanup on empty cache
+		cache.Cleanup()
+		assert.Equal(t, 0, cache.Size())
+
+		// test invalidate all on empty cache
+		cache.InvalidateAll()
+		assert.Equal(t, 0, cache.Size())
+	})
+
+	t.Run("cache entry management", func(t *testing.T) {
+		cache := newLOBManifestCache(100 * time.Millisecond)
+
+		// manually add entry for testing
+		cache.mu.Lock()
+		cache.cache["test-path"] = &lobManifestCacheEntry{
+			lobFiles: []packed.LobFileInfo{
+				{Path: "lob1.vx", FieldID: 100, TotalRows: 1000, ValidRows: 900},
+			},
+			cachedAt: time.Now(),
+		}
+		cache.mu.Unlock()
+
+		assert.Equal(t, 1, cache.Size())
+
+		// test invalidate
+		cache.Invalidate("test-path")
+		assert.Equal(t, 0, cache.Size())
+	})
+
+	t.Run("cache cleanup expired entries", func(t *testing.T) {
+		cache := newLOBManifestCache(50 * time.Millisecond)
+
+		// add entries with different timestamps
+		cache.mu.Lock()
+		cache.cache["fresh"] = &lobManifestCacheEntry{
+			lobFiles: []packed.LobFileInfo{},
+			cachedAt: time.Now(),
+		}
+		cache.cache["expired"] = &lobManifestCacheEntry{
+			lobFiles: []packed.LobFileInfo{},
+			cachedAt: time.Now().Add(-100 * time.Millisecond), // expired
+		}
+		cache.mu.Unlock()
+
+		assert.Equal(t, 2, cache.Size())
+
+		// cleanup should remove expired entry
+		cache.Cleanup()
+		assert.Equal(t, 1, cache.Size())
+
+		// verify "fresh" is still there
+		cache.mu.RLock()
+		_, ok := cache.cache["fresh"]
+		cache.mu.RUnlock()
+		assert.True(t, ok)
+	})
+
+	t.Run("invalidate all", func(t *testing.T) {
+		cache := newLOBManifestCache(10 * time.Minute)
+
+		// add multiple entries
+		cache.mu.Lock()
+		cache.cache["path1"] = &lobManifestCacheEntry{lobFiles: []packed.LobFileInfo{}, cachedAt: time.Now()}
+		cache.cache["path2"] = &lobManifestCacheEntry{lobFiles: []packed.LobFileInfo{}, cachedAt: time.Now()}
+		cache.cache["path3"] = &lobManifestCacheEntry{lobFiles: []packed.LobFileInfo{}, cachedAt: time.Now()}
+		cache.mu.Unlock()
+
+		assert.Equal(t, 3, cache.Size())
+
+		cache.InvalidateAll()
+		assert.Equal(t, 0, cache.Size())
+	})
+}
+
+func TestIsLOBFile(t *testing.T) {
+	tests := []struct {
+		name     string
+		path     string
+		expected bool
+	}{
+		{
+			name:     "valid LOB file",
+			path:     "/data/insert_log/100/200/lobs/300/_data/abc123.vx",
+			expected: true,
+		},
+		{
+			name:     "valid LOB file with different structure",
+			path:     "/root/lobs/field/abc.vx",
+			expected: true,
+		},
+		{
+			name:     "parquet file in lobs directory",
+			path:     "/data/lobs/field/abc.parquet",
+			expected: false,
+		},
+		{
+			name:     "vx file not in lobs directory",
+			path:     "/data/insert_log/100/200/300/_data/abc.vx",
+			expected: false,
+		},
+		{
+			name:     "regular parquet file",
+			path:     "/data/insert_log/100/200/300/_data/abc.parquet",
+			expected: false,
+		},
+		{
+			name:     "short path",
+			path:     "ab.vx",
+			expected: false,
+		},
+		{
+			name:     "empty path",
+			path:     "",
+			expected: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := isLOBFile(tt.path)
+			assert.Equal(t, tt.expected, result)
+		})
+	}
+}
+
+func TestExtractLOBRelativePath(t *testing.T) {
+	tests := []struct {
+		name     string
+		fullPath string
+		expected string
+	}{
+		{
+			name:     "standard LOB path",
+			fullPath: "/data/insert_log/100/200/lobs/300/_data/file.vx",
+			expected: "lobs/300/_data/file.vx",
+		},
+		{
+			name:     "path without lobs",
+			fullPath: "/data/insert_log/100/200/300/_data/file.vx",
+			expected: "/data/insert_log/100/200/300/_data/file.vx", // fallback to full path
+		},
+		{
+			name:     "lobs at start",
+			fullPath: "lobs/300/_data/file.vx",
+			expected: "lobs/300/_data/file.vx",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := extractLOBRelativePath(tt.fullPath)
+			assert.Equal(t, tt.expected, result)
+		})
+	}
+}
+
+func TestExtractLOBRelativePath_EdgeCases(t *testing.T) {
+	tests := []struct {
+		name     string
+		fullPath string
+		expected string
+	}{
+		{
+			name:     "multiple lobs/ in path",
+			fullPath: "/data/lobs/first/lobs/second/file.vx",
+			expected: "lobs/first/lobs/second/file.vx",
+		},
+		{
+			name:     "empty full path",
+			fullPath: "",
+			expected: "",
+		},
+		{
+			name:     "lobs/ with trailing slash only",
+			fullPath: "/data/insert_log/100/200/lobs/",
+			expected: "lobs/",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := extractLOBRelativePath(tt.fullPath)
+			assert.Equal(t, tt.expected, result)
+		})
+	}
+}
+
+func TestIsLOBFile_EdgeCases(t *testing.T) {
+	tests := []struct {
+		name     string
+		path     string
+		expected bool
+	}{
+		{
+			name:     "uppercase .VX extension",
+			path:     "/data/insert_log/100/200/lobs/300/_data/file.VX",
+			expected: false, // case sensitive
+		},
+		{
+			name:     ".vx without lobs directory",
+			path:     "/data/insert_log/100/200/300/_data/file.vx",
+			expected: false,
+		},
+		{
+			name:     ".vortex in lobs directory",
+			path:     "/data/insert_log/100/200/lobs/300/_data/file.vortex",
+			expected: false, // only .vx suffix
+		},
+		{
+			name:     "lobs in filename not directory",
+			path:     "/data/insert_log/100/200/lobs_file.vx",
+			expected: false, // needs /lobs/ as directory component
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := isLOBFile(tt.path)
+			assert.Equal(t, tt.expected, result)
+		})
+	}
+}
+
+func TestNewLOBGCContext(t *testing.T) {
+	// create a minimal garbage collector for testing
+	gc := &GarbageCollector{}
+	lobCtx := newLOBGCContext(gc)
+
+	require.NotNil(t, lobCtx)
+	require.NotNil(t, lobCtx.cache)
+	assert.Equal(t, gc, lobCtx.gc)
+}
+
+// LOB GC reads manifests through the primary storage config, so its key prefix
+// must be localStorage.path under local storage. Deriving it from minio.rootPath
+// would address a namespace that holds no LOB files (#53051).
+func TestLOBGCStorageConfigUsesPrimaryStorageRoot(t *testing.T) {
+	params := Params
+	localRoot := t.TempDir()
+	require.NoError(t, params.Save(params.MinioCfg.RootPath.Key, "files"))
+	require.NoError(t, params.Save(params.LocalStorageCfg.Path.Key, localRoot))
+	t.Cleanup(func() {
+		_ = params.Reset(params.CommonCfg.StorageType.Key)
+		_ = params.Reset(params.MinioCfg.RootPath.Key)
+		_ = params.Reset(params.LocalStorageCfg.Path.Key)
+	})
+
+	require.NoError(t, params.Save(params.CommonCfg.StorageType.Key, "local"))
+	config := meta.CreateStorageConfig()
+	require.NotNil(t, config)
+	assert.Equal(t, "local", config.GetStorageType())
+	assert.Equal(t, localRoot, config.GetRootPath())
+
+	require.NoError(t, params.Save(params.CommonCfg.StorageType.Key, "remote"))
+	config = meta.CreateStorageConfig()
+	require.NotNil(t, config)
+	assert.Equal(t, "files", config.GetRootPath())
+}
+
+func TestCollectLOBFilesFromSegment(t *testing.T) {
+	t.Run("skip segment without manifest", func(t *testing.T) {
+		gc := &GarbageCollector{}
+		lobCtx := newLOBGCContext(gc)
+
+		usedFiles := typeutil.NewSet[string]()
+		segment := &meta.SegmentInfo{
+			SegmentInfo: &datapb.SegmentInfo{
+				ID:           1,
+				ManifestPath: "", // no manifest
+			},
+		}
+
+		lobCtx.collectLOBFilesFromSegment(context.Background(), nil, segment, usedFiles)
+		assert.Equal(t, 0, len(usedFiles))
+	})
+}
+
+func TestCollectUsedLOBFilesSnapshotProtection(t *testing.T) {
+	// This test verifies that collectUsedLOBFiles includes LOB files from
+	// dropped segments that are protected by snapshots.
+	// Since collectUsedLOBFiles depends on meta.SelectSegments and snapshotMeta
+	// which require full setup, we test the logic flow conceptually:
+	// 1. Active segments' LOB files are always collected
+	// 2. Dropped segments with snapshot references have their LOB files collected
+	// 3. Dropped segments without snapshot references are skipped
+
+	t.Run("collectLOBFilesFromSegment adds files to set", func(t *testing.T) {
+		gc := &GarbageCollector{Meta: &meta.Meta{}}
+		lobCtx := newLOBGCContext(gc)
+
+		// manually populate cache to avoid FFI call
+		lobCtx.cache.mu.Lock()
+		lobCtx.cache.cache["manifest-path-1"] = &lobManifestCacheEntry{
+			lobFiles: []packed.LobFileInfo{
+				{Path: "lobs/100/_data/file1.vx", FieldID: 100, TotalRows: 500, ValidRows: 400},
+				{Path: "lobs/100/_data/file2.vx", FieldID: 100, TotalRows: 300, ValidRows: 300},
+			},
+			cachedAt: time.Now(),
+		}
+		lobCtx.cache.mu.Unlock()
+
+		usedFiles := typeutil.NewSet[string]()
+		segment := &meta.SegmentInfo{
+			SegmentInfo: &datapb.SegmentInfo{
+				ID:           1,
+				ManifestPath: "manifest-path-1",
+			},
+		}
+
+		lobCtx.collectLOBFilesFromSegment(context.Background(), nil, segment, usedFiles)
+		assert.Equal(t, 2, len(usedFiles))
+		assert.True(t, usedFiles.Contain("lobs/100/_data/file1.vx"))
+		assert.True(t, usedFiles.Contain("lobs/100/_data/file2.vx"))
+	})
+
+	t.Run("empty path in LOB file is skipped", func(t *testing.T) {
+		gc := &GarbageCollector{Meta: &meta.Meta{}}
+		lobCtx := newLOBGCContext(gc)
+
+		lobCtx.cache.mu.Lock()
+		lobCtx.cache.cache["manifest-path-2"] = &lobManifestCacheEntry{
+			lobFiles: []packed.LobFileInfo{
+				{Path: "lobs/100/_data/file1.vx", FieldID: 100},
+				{Path: "", FieldID: 200}, // empty path, should be skipped
+			},
+			cachedAt: time.Now(),
+		}
+		lobCtx.cache.mu.Unlock()
+
+		usedFiles := typeutil.NewSet[string]()
+		segment := &meta.SegmentInfo{
+			SegmentInfo: &datapb.SegmentInfo{
+				ID:           2,
+				ManifestPath: "manifest-path-2",
+			},
+		}
+
+		lobCtx.collectLOBFilesFromSegment(context.Background(), nil, segment, usedFiles)
+		assert.Equal(t, 1, len(usedFiles))
+		assert.True(t, usedFiles.Contain("lobs/100/_data/file1.vx"))
+	})
+
+	t.Run("canceled context stops collection", func(t *testing.T) {
+		gc := &GarbageCollector{Meta: &meta.Meta{}}
+		lobCtx := newLOBGCContext(gc)
+
+		lobCtx.cache.mu.Lock()
+		lobCtx.cache.cache["manifest-path-3"] = &lobManifestCacheEntry{
+			lobFiles: []packed.LobFileInfo{
+				{Path: "lobs/100/_data/file1.vx", FieldID: 100},
+			},
+			cachedAt: time.Now(),
+		}
+		lobCtx.cache.mu.Unlock()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel() // cancel immediately
+
+		usedFiles := typeutil.NewSet[string]()
+		segment := &meta.SegmentInfo{
+			SegmentInfo: &datapb.SegmentInfo{
+				ID:           3,
+				ManifestPath: "manifest-path-3",
+			},
+		}
+
+		lobCtx.collectLOBFilesFromSegment(ctx, nil, segment, usedFiles)
+		assert.Equal(t, 0, len(usedFiles)) // should not collect anything
+	})
+}
+
+func TestCollectUsedLOBFilesRetainedViews(t *testing.T) {
+	ctx := t.Context()
+	m, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+	catalog := m.Catalog.(dataview.Catalog)
+	views := dataview.NewManager(catalog, nil)
+	m.DataViewManager = views
+	_, err = views.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{CollectionID: 1, VChannels: []string{"v0"}})
+	require.NoError(t, err)
+	beforeSeal, err := views.Latest(ctx, 1)
+	require.NoError(t, err)
+	seal, commit, abort, err := views.PrepareFlush(ctx, dataview.FlushDataViewEvent{
+		CollectionID: 1, Segments: []dataview.LoadableSegment{{VChannel: "v0", PartitionID: 1, SegmentID: 10}},
+	})
+	require.NoError(t, err)
+	defer abort()
+	require.NoError(t, catalog.SaveDataView(ctx, seal))
+	commit()
+	atSeal, err := views.Latest(ctx, 1)
+	require.NoError(t, err)
+	_, err = views.RecomputeNow(ctx, 1, func(context.Context, int64, *viewpb.DataViewOfCollection) ([]dataview.LoadableSegment, error) {
+		return []dataview.LoadableSegment{{VChannel: "v0", PartitionID: 1, SegmentID: 30}}, nil
+	})
+	require.NoError(t, err)
+
+	// Both dropped manifests have their own LOB. Only the source has a seal
+	// version. Its intermediate child depends on compaction-lineage protection.
+	const sourceLOB = "lobs/100/_data/source.vx"
+	const childLOB = "lobs/100/_data/child.vx"
+	for _, seg := range []*datapb.SegmentInfo{
+		{ID: 10, CollectionID: 1, ManifestPath: "source", State: commonpb.SegmentState_Dropped, SealedAtDataVersion: seal.GetDataVersion()},
+		{ID: 20, CollectionID: 1, ManifestPath: "child", State: commonpb.SegmentState_Dropped, CompactionFrom: []int64{10}},
+	} {
+		require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(seg)))
+	}
+	lob := newLOBGCContext(&GarbageCollector{Meta: m})
+	for manifest, file := range map[string]string{"source": sourceLOB, "child": childLOB} {
+		lob.cache.cache[manifest] = &lobManifestCacheEntry{cachedAt: time.Now(), lobFiles: []packed.LobFileInfo{{Path: file}}}
+	}
+	used, err := lob.collectUsedLOBFiles(ctx)
+	require.NoError(t, err)
+	require.Equal(t, typeutil.NewSet(sourceLOB, childLOB), used)
+
+	atSeal.Deref()
+	require.NoError(t, views.GarbageCollect(ctx, 1, 1))
+	used, err = lob.collectUsedLOBFiles(ctx)
+	require.NoError(t, err)
+	require.Equal(t, typeutil.NewSet(sourceLOB), used)
+	lob.cache.Invalidate("source")
+	used, err = lob.collectUsedLOBFiles(ctx)
+	require.Error(t, err, "an unreadable retained manifest must abort the sweep")
+	require.Nil(t, used)
+
+	beforeSeal.Deref()
+	require.NoError(t, views.GarbageCollect(ctx, 1, 1))
+	used, err = lob.collectUsedLOBFiles(ctx)
+	require.NoError(t, err)
+	require.Empty(t, used)
+}

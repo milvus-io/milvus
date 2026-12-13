@@ -134,12 +134,7 @@ func (g *ProduceGuard) commit(ctx context.Context) (*types.AppendResult, error) 
 	if len(g.msgs) == 1 {
 		// No idempotency key is applied here: a single message already carries its
 		// own key from the layer that built it (the proxy, for inserts).
-		msg := g.msgs[0]
-		// Only a local CAS message without transaction context needs wrapping.
-		// Replication already carries the source transaction and must preserve it.
-		if !message.HasPartialUpdateCAS(msg) || msg.TxnContext() != nil || msg.ReplicateHeader() != nil {
-			return g.produceAutocommit(ctx, msg)
-		}
+		return g.produceAutocommit(ctx, g.msgs[0])
 	}
 	// produce with transaction.
 	return g.produceTxn(ctx, g.msgs...)
@@ -214,7 +209,7 @@ func (g *ProduceGuard) produceWithTxnOnce(ctx context.Context, msgs ...message.M
 	if err := g.appendTxnBody(ctx, txn, msgs...); err != nil {
 		return nil, err
 	}
-	return g.commitTxn(ctx, msgs[0].VChannel(), txn, partialUpdateCAS)
+	return g.commitTxn(ctx, msgs[0].VChannel(), txn, partialUpdateCAS, uint64(len(msgs)))
 }
 
 // beginTxn begins a new transaction.
@@ -272,10 +267,11 @@ func (g *ProduceGuard) commitTxn(
 	vchannel string,
 	txn *message.TxnContext,
 	partialUpdateCAS bool,
+	bodyCnt uint64,
 ) (*types.AppendResult, error) {
 	commitTxn := message.NewCommitTxnMessageBuilderV2().
 		WithVChannel(vchannel).
-		WithHeader(&message.CommitTxnMessageHeader{}).
+		WithHeader(&message.CommitTxnMessageHeader{BodyCnt: bodyCnt}).
 		WithBody(&message.CommitTxnMessageBody{}).
 		WithIdempotencyKey(message.IdempotencyKey(idempotencyKeyFromProduceOptions(g.opts...))).
 		MustBuildMutable()

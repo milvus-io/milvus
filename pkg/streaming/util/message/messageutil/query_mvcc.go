@@ -4,9 +4,9 @@ import "github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 
 // AdvancesQueryTransformMVCC classifies a committed VChannel message for both
 // query planning and TransformLog notifications. The caller excludes uncommitted
-// transaction bodies; an assembled transaction is represented by its Commit.
-// This is distinct from having a Delete payload: insert-only commits and
-// publication/schema barriers also advance the query's transform frontier.
+// transaction bodies; a Commit also needs the caller's insert-only session
+// classification. Upsert advances Transform only with explicit deletes.
+// Publication and schema barriers retain their existing frontier behavior.
 func AdvancesQueryTransformMVCC(msg message.BasicMessage) bool {
 	switch msg.MessageType() {
 	case message.MessageTypeCreateCollection,
@@ -15,12 +15,20 @@ func AdvancesQueryTransformMVCC(msg message.BasicMessage) bool {
 		message.MessageTypeCommitImport,
 		message.MessageTypeFlush,
 		message.MessageTypeManualFlush,
+		message.MessageTypeCreateSnapshot,
+		message.MessageTypeRestoreSnapshot,
+		message.MessageTypeRefreshExternalCollection,
 		message.MessageTypeDropPartition,
 		message.MessageTypeDropCollection,
 		message.MessageTypeTruncateCollection,
 		message.MessageTypeFlushAll,
 		message.MessageTypeAlterWAL:
 		return true
+	case message.MessageTypeUpsert:
+		if immutable, ok := msg.(message.ImmutableMessage); ok {
+			return message.MustAsImmutableUpsertMessageV2(immutable).Header().GetDeleteRows() > 0
+		}
+		return message.MustAsMutableUpsertMessageV2(msg.(message.MutableMessage)).Header().GetDeleteRows() > 0
 	case message.MessageTypeAlterCollection:
 		if immutable, ok := msg.(message.ImmutableMessage); ok {
 			return IsSchemaChange(message.MustAsImmutableAlterCollectionMessageV2(immutable).Header())

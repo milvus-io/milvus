@@ -35,8 +35,9 @@ func TestRecoverySnapshotFencesEveryBatch(t *testing.T) {
 			deletedKey := buildSegmentAssignmentKey("p1", 2)
 			vchannelKey := buildVChannelKey("p1", "v1")
 			cp := &streamingpb.WALCheckpoint{TimeTick: 10, Term: 1}
-			successor := checkpointBytesOf(t, &streamingpb.WALCheckpoint{TimeTick: 10, Term: 2})
-			values := map[string]string{cpKey: checkpointBytesOf(t, cp), deletedKey: "old"}
+			termKey := recoveryWriterKey("p1")
+			successor := "2"
+			values := map[string]string{termKey: "1", cpKey: checkpointBytesOf(t, cp), deletedKey: "old"}
 			limit := mockey.Mock(mockey.GetMethod(store, "MaxTxnOps")).Return(tc.limit).Build()
 			defer limit.UnPatch()
 			load := mockey.Mock(mockey.GetMethod(store, "Load")).To(func(_ context.Context, key string) (string, error) {
@@ -48,15 +49,15 @@ func TestRecoverySnapshotFencesEveryBatch(t *testing.T) {
 				func(_ context.Context, saves map[string]string, removals []string, preds ...predicates.Predicate) error {
 					calls++
 					if calls == tc.takeoverAt {
-						values[cpKey] = successor
+						values[termKey] = successor
 						for _, key := range []string{segmentKey, deletedKey, vchannelKey} {
 							values[key] = "new-owner"
 						}
 					}
 					require.Len(t, preds, 1, "every batch must carry ownership")
-					require.Equal(t, cpKey, preds[0].Key())
-					if !preds[0].IsTrue(values[cpKey]) {
-						return merr.WrapErrIoFailedReason("ownership changed")
+					require.Equal(t, termKey, preds[0].Key())
+					if !preds[0].IsTrue(values[termKey]) {
+						return predicates.ErrNotMet
 					}
 					for _, key := range removals {
 						delete(values, key)
@@ -67,8 +68,8 @@ func TestRecoverySnapshotFencesEveryBatch(t *testing.T) {
 					return nil
 				}).Build()
 			defer write.UnPatch()
-			err := NewCataLog(store).SaveRecoverySnapshot(context.Background(), "p1", &metastore.WALRecoverySnapshot{
-				ConsumeCheckpoint: cp, // Component-only update: checkpoint does not move.
+			err := mockWriter(store).SaveRecoverySnapshot(context.Background(), "p1", &metastore.WALRecoverySnapshot{
+				ConsumeCheckpoint: cp,
 				SegmentAssignments: map[int64]*streamingpb.SegmentAssignmentMeta{
 					1: {SegmentId: 1},
 				},
@@ -80,7 +81,7 @@ func TestRecoverySnapshotFencesEveryBatch(t *testing.T) {
 			if tc.takeoverAt != 0 {
 				require.Error(t, err)
 				require.Equal(t, tc.takeoverAt, calls, "stop at the rejected batch")
-				require.Equal(t, successor, values[cpKey])
+				require.Equal(t, successor, values[termKey])
 				for _, key := range []string{segmentKey, deletedKey, vchannelKey} {
 					require.Equal(t, "new-owner", values[key])
 				}
@@ -103,11 +104,8 @@ func TestRecoveryComponentOnlyUncertainCommitMustRetry(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			store := &mocks.MetaKv{}
-			cp := &streamingpb.WALCheckpoint{TimeTick: 10, Term: 1}
 			limit := mockey.Mock(mockey.GetMethod(store, "MaxTxnOps")).Return(128).Build()
 			defer limit.UnPatch()
-			load := mockey.Mock(mockey.GetMethod(store, "Load")).Return(checkpointBytesOf(t, cp), nil).Build()
-			defer load.UnPatch()
 			attempts := 0
 			var component string
 			failure := merr.WrapErrIoFailedReason("lost transaction response")
@@ -123,9 +121,8 @@ func TestRecoveryComponentOnlyUncertainCommitMustRetry(t *testing.T) {
 					return nil
 				}).Build()
 			defer write.UnPatch()
-			catalog := NewCataLog(store)
+			catalog := mockWriter(store)
 			snapshot := &metastore.WALRecoverySnapshot{
-				ConsumeCheckpoint:  cp,
 				SegmentAssignments: map[int64]*streamingpb.SegmentAssignmentMeta{1: {SegmentId: 1}},
 			}
 			require.ErrorIs(t, catalog.SaveRecoverySnapshot(context.Background(), "p1", snapshot), failure)
@@ -138,11 +135,9 @@ func TestRecoveryComponentOnlyUncertainCommitMustRetry(t *testing.T) {
 
 func TestRecoverySnapshotRequiresInitialOwnershipBeforeComponents(t *testing.T) {
 	store := &mocks.MetaKv{}
-	load := mockey.Mock(mockey.GetMethod(store, "Load")).Return("", merr.ErrIoKeyNotFound).Build()
-	defer load.UnPatch()
 	err := NewCataLog(store).SaveRecoverySnapshot(context.Background(), "p1", &metastore.WALRecoverySnapshot{
 		ConsumeCheckpoint:  &streamingpb.WALCheckpoint{TimeTick: 10, Term: 1},
 		SegmentAssignments: map[int64]*streamingpb.SegmentAssignmentMeta{1: {SegmentId: 1}},
 	})
-	require.ErrorContains(t, err, "initialize consume checkpoint")
+	require.ErrorIs(t, err, metastore.ErrRecoveryWriterFenced)
 }

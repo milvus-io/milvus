@@ -2,24 +2,43 @@ package adaptor
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/adaptor/rate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/metricsutil"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/autowalimpls"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 var _ wal.WAL = (*roWALAdaptorImpl)(nil)
 
 type roWALAdaptorImpl struct {
+	readQueries       *vchannel.ReplicaQueries
+	readViews         *snview.SNQueryViewHandler
+	follower          *replicaFollower
+	followMu          sync.Mutex
+	stopFollow        context.CancelFunc
+	followDone        chan struct{}
+	closeOnce         sync.Once
+	replicaOpener     *openerAdaptorImpl
+	writerPersistence *replica.PersistenceAdmission
+	replicaPublisher  *replica.Publisher
+	replicaBuffer     *replica.Buffer
+	replicaScanner    *scannerAdaptorImpl
+	replicaReaderDone chan struct{}
 	*rate.WALRateLimitComponent
 	mlog.Binder
 
@@ -32,7 +51,6 @@ type roWALAdaptorImpl struct {
 	scanners        *typeutil.ConcurrentMap[int64, wal.Scanner]
 	cleanup         func()
 	scanMetrics     *metricsutil.ScanMetrics
-	forceRecovery   bool
 }
 
 func (w *roWALAdaptorImpl) WALName() message.WALName {
@@ -52,34 +70,32 @@ func (w *roWALAdaptorImpl) Metrics() types.WALMetrics {
 }
 
 func (w *roWALAdaptorImpl) GetLatestMVCCTimestamp(ctx context.Context, vchannel string) (uint64, error) {
-	panic("we cannot acquire lastest mvcc timestamp from a read only wal")
+	return 0, status.NewChannelFenced(w.Channel().Name)
 }
 
 func (w *roWALAdaptorImpl) GetReplicateCheckpoint() (*wal.ReplicateCheckpoint, error) {
-	panic("we cannot get replicate checkpoint from a read only wal")
+	return nil, status.NewChannelFenced(w.Channel().Name)
 }
 
 func (w *roWALAdaptorImpl) GetSalvageCheckpoint() []*wal.ReplicateCheckpoint {
-	panic("we cannot get salvage checkpoint from a read only wal")
+	return nil
 }
 
 // Append writes a record to the log.
 func (w *roWALAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage) (*wal.AppendResult, error) {
-	panic("we cannot append message into a read only wal")
+	return nil, status.NewChannelFenced(w.Channel().Name)
 }
 
 // Append a record to the log asynchronously.
 func (w *roWALAdaptorImpl) AppendAsync(ctx context.Context, msg message.MutableMessage, cb func(*wal.AppendResult, error)) {
-	panic("we cannot append message into a read only wal")
-}
-
-// ForceRecovery force recovery wal, currently only used for Alter WAL
-func (w *roWALAdaptorImpl) ForceRecovery(forceRecovery bool) {
-	w.forceRecovery = forceRecovery
+	cb(nil, status.NewChannelFenced(w.Channel().Name))
 }
 
 // Read returns a scanner for reading records from the wal.
 func (w *roWALAdaptorImpl) Read(ctx context.Context, opts wal.ReadOption) (wal.Scanner, error) {
+	if _, latest := opts.DeliverPolicy.GetPolicy().(*streamingpb.DeliverPolicy_Latest); latest {
+		return nil, status.NewInvalidArgument("latest delivery policy is deprecated; use All, StartFrom or StartAfter")
+	}
 	if !w.lifetime.Add(typeutil.LifetimeStateWorking) {
 		return nil, status.NewOnShutdownError("wal is on shutdown")
 	}
@@ -107,6 +123,9 @@ func (w *roWALAdaptorImpl) Read(ctx context.Context, opts wal.ReadOption) (wal.S
 }
 
 func (w *roWALAdaptorImpl) checkReadOptWALName(opts wal.ReadOption) error {
+	if _, ok := w.roWALImpls.(*autowalimpls.WAL); ok {
+		return nil
+	}
 	if opts.DeliverPolicy != nil {
 		currentWALName := w.WALName()
 		var msgID *commonpb.MessageID
@@ -148,15 +167,39 @@ func (w *roWALAdaptorImpl) markUnavailable(err error) {
 }
 
 // Close overrides Scanner Close function.
-func (w *roWALAdaptorImpl) Close() {
+func (w *roWALAdaptorImpl) Close() { w.closeOnce.Do(w.closeReader) }
+
+func (w *roWALAdaptorImpl) closeReader() {
 	// begin to close the wal.
 	w.Logger().Info(context.TODO(), "wal begin to close...")
 	w.lifetime.SetState(typeutil.LifetimeStateStopped)
-	w.forceCancelAfterGracefulTimeout()
+	if w.readViews != nil {
+		w.availableCancel()
+		w.readViews.StopQueryAcquisition()
+	} else {
+		w.forceCancelAfterGracefulTimeout()
+	}
+	w.stopFollowing()
 	w.lifetime.Wait()
+	if w.readViews != nil {
+		w.readViews.CloseForHandoff()
+	}
 
 	w.Logger().Info(context.TODO(), "wal begin to close scanners...")
 
+	if w.replicaPublisher != nil {
+		w.replicaPublisher.Close()
+	}
+	if w.replicaScanner != nil {
+		w.replicaScanner.Close()
+		<-w.replicaReaderDone
+	}
+	if w.readQueries != nil {
+		w.readQueries.Close()
+	}
+	if w.replicaBuffer != nil {
+		w.replicaBuffer.Close()
+	}
 	// close all wal instances.
 	w.scanners.Range(func(id int64, s wal.Scanner) bool {
 		s.Close()
@@ -178,13 +221,55 @@ func (w *roWALAdaptorImpl) Close() {
 	w.WALRateLimitComponent.Close()
 }
 
+const walCloseGrace = 3 * time.Second
+
 // forceCancelAfterGracefulTimeout forces to cancel the context after the graceful timeout.
 func (w *roWALAdaptorImpl) forceCancelAfterGracefulTimeout() {
 	if w.availableCtx.Err() != nil {
 		return
 	}
-	time.AfterFunc(3*time.Second, func() {
+	time.AfterFunc(walCloseGrace, func() {
 		// perform a force cancel to avoid resource leak.
 		w.availableCancel()
 	})
+}
+
+func (w *roWALAdaptorImpl) TransformLog() wal.TransformLogAccesser {
+	return wal.NewTransformLogErrorAccesser(status.NewUnrecoverableError("transform subscriptions require a read-write WAL"))
+}
+
+func (w *roWALAdaptorImpl) startFollowing() {
+	w.followMu.Lock()
+	defer w.followMu.Unlock()
+	if w.stopFollow != nil {
+		return
+	}
+	w.readQueries.SetWriter(false)
+	ctx, cancel := context.WithCancel(w.availableCtx)
+	w.stopFollow = cancel
+	w.followDone = make(chan struct{})
+	go func() {
+		defer close(w.followDone)
+		// TODO: While the writer watch is disconnected, read the durable checkpoint
+		// from the catalog to truncate the buffer. Test that a first Preparing
+		// after truncation recovers both inserted rows and deletes.
+		resource.Resource().ReplicaClient().Follow(ctx, w.Channel(), func(ctx context.Context, state *streamingpb.WALReplicaState, snapshot bool) error {
+			if cp := state.Checkpoint; cp != nil {
+				w.replicaBuffer.Truncate(cp.TimeTick)
+			}
+			return w.follower.apply(ctx, state, snapshot)
+		}, func(ctx context.Context) (*streamingpb.WatchWALReplicaStateRequest, error) {
+			return w.follower.nextRequest(ctx, w.replicaBuffer)
+		})
+	}()
+}
+
+func (w *roWALAdaptorImpl) stopFollowing() {
+	w.followMu.Lock()
+	defer w.followMu.Unlock()
+	if w.stopFollow != nil {
+		w.stopFollow()
+		<-w.followDone
+		w.stopFollow = nil
+	}
 }

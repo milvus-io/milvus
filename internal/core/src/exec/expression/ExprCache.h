@@ -31,13 +31,16 @@
 #include <vector>
 
 #include "common/Types.h"
+#include "exec/expression/EntryPool.h"
 
 namespace milvus {
 namespace exec {
+class ExprCacheFlightCoordinator;
 
 // Forward declarations for backend types
 class EntryPool;
 class DiskSlotFile;
+class ExprCacheDiskBudget;
 class ExprCacheMaterializationBudgetState;
 class ExprCacheMemoryBudget;
 class ExprCacheTestPeer;
@@ -122,7 +125,6 @@ struct CacheConfig {
     // Memory mode
     size_t mem_max_bytes{256ULL * 1024 * 1024};
     bool compression_enabled{true};
-    bool mem_enable_growing{false};
     int64_t mem_min_eval_duration_us{1000};
     // Disk mode
     std::string disk_base_path;
@@ -170,11 +172,17 @@ class ExprResCacheManager {
 
     struct Key {
         int64_t segment_id{0};
-        std::string signature;  // expr signature including parameters
+        ExprCacheSignature signature;
+        ExprCacheGenerationPtr generation;
+
+        ExprCacheSegmentKey
+        SegmentKey() const {
+            return {segment_id, generation ? generation->id : 0};
+        }
 
         bool
         operator==(const Key& other) const {
-            return segment_id == other.segment_id &&
+            return SegmentKey() == other.SegmentKey() &&
                    signature == other.signature;
         }
     };
@@ -182,9 +190,9 @@ class ExprResCacheManager {
     struct KeyHasher {
         size_t
         operator()(const Key& k) const noexcept {
-            std::hash<int64_t> h1;
-            std::hash<std::string> h2;
-            return (h1(k.segment_id) * 1315423911u) ^ h2(k.signature);
+            ExprCacheSignatureHasher h2;
+            return ExprCacheSegmentKeyHasher{}(k.SegmentKey()) ^
+                   h2(k.signature);
         }
     };
 
@@ -210,6 +218,17 @@ class ExprResCacheManager {
  public:
     static ExprResCacheManager&
     Instance();
+    ~ExprResCacheManager();
+
+    ExprCacheFlightCoordinator&
+    Flights() {
+        return *flights_;
+    }
+
+    uint64_t
+    ConfigEpoch() const {
+        return config_epoch_.load(std::memory_order_acquire);
+    }
     static void
     SetEnabled(bool enabled);
     static bool
@@ -222,8 +241,7 @@ class ExprResCacheManager {
     CacheMode
     GetMode() const;
 
-    // Sealed segments are supported by both backends. Growing segments are
-    // opt-in and supported only by the memory backend.
+    // Both backends support only sealed snapshots.
     bool
     CanCacheSegment(SegmentType segment_type) const noexcept;
 
@@ -293,22 +311,57 @@ class ExprResCacheManager {
     void
     Clear();
 
-    // Erase all cache entries of a specific segment. Returns number of erased entries.
-    size_t
-    EraseSegment(int64_t segment_id);
+    // Retire the token and detach under the cache lock. Online publication
+    // must first Retire() the token under its PublishLease, then call this
+    // after releasing the lease: even acquiring the cache lock can wait for
+    // unrelated I/O. Tokens that never registered backend use skip that lock.
+    // No allocation on the retirement path.
+    struct RetiredGeneration {
+        EntryPool::RetiredEntries memory;
+        std::shared_ptr<DiskSlotFile> disk;
+        RetiredGeneration();
+        RetiredGeneration(RetiredGeneration&&) noexcept;
+        ~RetiredGeneration();
+    };
+
+    RetiredGeneration
+    RetireGeneration(int64_t segment_id,
+                     const ExprCacheGenerationPtr& generation);
 
  private:
     ExprResCacheManager();
 
-    // Requires state_mutex_ to be held.
-    bool
-    CanCacheSegmentLocked(SegmentType segment_type) const noexcept;
+    // Keep backend ownership only for the duration of an immediate read.
+    // Callers receive the materialized pair rather than a backend handle.
+    struct ReadHandle {
+        EntryPool::Handle memory;
+        std::shared_ptr<DiskSlotFile> disk;
+        ExprCacheSignature signature;
+        int64_t active_count{0};
+        explicit operator bool() const {
+            return memory || disk;
+        }
+    };
+
+    // Acquire ownership without probing disk slots. DiskSlotFile::Get checks
+    // the signature and row count before materialization, outside manager locks.
+    ReadHandle
+    AcquireReadHandle(const Key& key, int64_t active_count);
+
+    LookupResult
+    ReadWithStatus(const ReadHandle& handle,
+                   Value& out_value,
+                   const std::function<void()>& before_decode = {});
 
     size_t
     GetDiskCurrentBytesLocked() const;
 
-    size_t
-    EvictDiskSegmentsUntilWithinBudget(int64_t protected_segment_id);
+    // No manager locks held by the caller. Reclaim outside locks, then retry
+    // the shared reservation; detachment alone never returns disk capacity.
+    bool
+    TryAcquireDiskBytes(size_t bytes,
+                        ExprCacheSegmentKey protected_segment_id,
+                        uint64_t epoch);
 
     // Private injection points for testing disk-put exception safety.
     enum class DiskPutStage {
@@ -323,22 +376,21 @@ class ExprResCacheManager {
     using DiskPutHook = std::function<void(DiskPutStage)>;
 
     void
-    TouchDiskSegment(int64_t segment_id, const DiskPutHook& hook);
+    TouchDiskSegment(ExprCacheSegmentKey segment_id, const DiskPutHook& hook);
 
     void
-    TryTouchDiskSegment(int64_t segment_id);
+    TryTouchDiskSegment(ExprCacheSegmentKey segment_id);
 
     void
-    RemoveDiskClockSegment(int64_t segment_id);
-
-    size_t
-    RemoveDiskSegmentFile(int64_t segment_id);
+    RemoveDiskClockSegment(ExprCacheSegmentKey segment_id);
 
     void
-    SyncDiskUsageMetrics(size_t disk_bytes);
+    RemoveDiskSegmentFile(ExprCacheSegmentKey segment_id,
+                          std::vector<std::shared_ptr<DiskSlotFile>>& detached);
 
     friend class ExprCacheTestPeer;
-    // The test peer can suspend/fail a real hit immediately before decoding.
+    friend class ExprCacheFlightTestPeer;
+    // The test peer can suspend/fail a real hit before decoding or disk I/O.
     // Public callers use the overload without a callback.
     LookupResult
     GetWithStatus(const Key& key,
@@ -361,20 +413,33 @@ class ExprResCacheManager {
     std::unique_ptr<EntryPool> entry_pool_;
 
     // Disk mode backend
+    std::shared_ptr<ExprCacheDiskBudget> disk_budget_;
     mutable std::shared_mutex disk_files_mutex_;
-    std::unordered_map<int64_t, std::unique_ptr<DiskSlotFile>> disk_files_;
-    std::unordered_set<int64_t> disk_ineligible_segments_;
+    std::unordered_map<ExprCacheSegmentKey,
+                       std::shared_ptr<DiskSlotFile>,
+                       ExprCacheSegmentKeyHasher>
+        disk_files_;
+    // Protected by disk_files_mutex_. Competing puts skip even published files
+    // until the creating Put finishes cleanup and removes its key. Keep these
+    // markers across Clear/SetConfig until those in-flight puts finish.
+    std::unordered_set<ExprCacheSegmentKey, ExprCacheSegmentKeyHasher>
+        disk_creating_segments_;
+    std::unordered_set<ExprCacheSegmentKey, ExprCacheSegmentKeyHasher>
+        disk_ineligible_segments_;
     mutable std::mutex disk_clock_mutex_;
-    std::vector<int64_t> disk_clock_segments_;
-    std::unordered_map<int64_t, size_t> disk_clock_index_;
-    std::unordered_map<int64_t, uint8_t> disk_segment_usage_;
+    std::vector<ExprCacheSegmentKey> disk_clock_segments_;
+    std::unordered_map<ExprCacheSegmentKey, size_t, ExprCacheSegmentKeyHasher>
+        disk_clock_index_;
+    std::unordered_map<ExprCacheSegmentKey, uint8_t, ExprCacheSegmentKeyHasher>
+        disk_segment_usage_;
     size_t disk_clock_hand_{0};
 
     FrequencyTracker frequency_tracker_;
     std::shared_ptr<ExprCacheMaterializationBudgetState>
         materialization_budget_;
     std::atomic<uint64_t> config_epoch_{1};
-    std::atomic<size_t> reported_disk_bytes_{0};
+    // Independent of backend/state locks; destroyed before the cache budgets.
+    std::unique_ptr<ExprCacheFlightCoordinator> flights_;
 };
 
 }  // namespace exec

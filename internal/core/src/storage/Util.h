@@ -18,11 +18,12 @@
 
 #include <algorithm>
 #include "common/FastMem.h"
+#include "common/Consts.h"
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <exception>
-#include <future>
+#include <folly/futures/Future.h>
 #include <map>
 #include <memory>
 #include <functional>
@@ -57,10 +58,12 @@
 #include "storage/PayloadStream.h"
 #include "storage/StatusToErrorCode.h"
 #include "storage/ThreadPools.h"
-#include "storage/StorageV2FSCache.h"
 #include "storage/Types.h"
 
 namespace milvus::storage {
+
+void
+WriteRawData(const std::string& path, const void* data, size_t bytes);
 
 // Controls how parent-valid external dense-vector rows with a mixture of
 // valid and null child elements are normalized. All-null child ranges are
@@ -70,6 +73,14 @@ SetExternalVectorPartialNullAsRowNull(bool enabled);
 
 bool
 GetExternalVectorPartialNullAsRowNull();
+
+// Startup-only budget for the buffers owned by one sparse normalization call.
+// Returns false for a non-positive limit and leaves the existing value intact.
+bool
+SetExternalSparseConversionMemoryLimit(int64_t bytes);
+
+int64_t
+GetExternalSparseConversionMemoryLimit();
 
 void
 ReadMediumType(BinlogReaderPtr reader);
@@ -91,10 +102,16 @@ std::shared_ptr<arrow::ArrayBuilder>
 CreateArrowBuilder(DataType data_type);
 
 std::shared_ptr<arrow::ArrayBuilder>
+CreateArrowBuilder(const FieldMeta& field_meta);
+
+std::shared_ptr<arrow::ArrayBuilder>
 CreateArrowBuilder(DataType data_type,
                    DataType element_type,
                    int dim,
                    bool nullable = false);
+
+const std::string&
+GetGeometryDefaultWkb(const DefaultValueType& value);
 
 /// \brief Utility function to create arrow:Scalar from FieldMeta.default_value
 ///
@@ -111,6 +128,9 @@ CreateArrowScalarFromDefaultValue(const FieldMeta& field_meta);
 
 std::shared_ptr<arrow::Schema>
 CreateArrowSchema(DataType data_type, bool nullable);
+
+std::shared_ptr<arrow::Schema>
+CreateArrowSchema(const FieldMeta& field_meta);
 
 std::shared_ptr<arrow::Schema>
 CreateArrowSchema(DataType data_type, int dim, bool nullable);
@@ -209,7 +229,7 @@ EncodeAndUploadIndexSlice(ChunkManager* chunk_manager,
                           std::string object_key,
                           std::shared_ptr<CPluginContext> plugin_context);
 
-std::vector<std::future<std::unique_ptr<DataCodec>>>
+std::vector<folly::SemiFuture<std::unique_ptr<DataCodec>>>
 GetObjectData(
     ChunkManager* remote_chunk_manager,
     const std::vector<std::string>& remote_files,
@@ -220,12 +240,12 @@ GetObjectData(
 // Helper function to wait for all futures and collect exceptions
 // This ensures all background threads complete before rethrowing exception
 inline void
-WaitAllFutures(std::vector<std::future<void>>& futures) {
+WaitAllFutures(std::vector<folly::SemiFuture<folly::Unit>>& futures) {
     std::exception_ptr first_exception = nullptr;
 
     for (auto& future : futures) {
         try {
-            future.get();  // return type is void
+            std::move(future).get();
         } catch (...) {
             if (!first_exception) {
                 first_exception = std::current_exception();
@@ -242,7 +262,7 @@ WaitAllFutures(std::vector<std::future<void>>& futures) {
 // This ensures all background threads complete before rethrowing exception
 template <typename T>
 std::vector<T>
-WaitAllFutures(std::vector<std::future<T>> futures) {
+WaitAllFutures(std::vector<folly::SemiFuture<T>> futures) {
     std::vector<T> results;
     results.reserve(futures.size());
     std::exception_ptr first_exception = nullptr;
@@ -250,7 +270,7 @@ WaitAllFutures(std::vector<std::future<T>> futures) {
     // Wait for all futures to complete and collect exceptions
     for (auto& future : futures) {
         try {
-            results.emplace_back(future.get());
+            results.emplace_back(std::move(future).get());
         } catch (...) {
             if (!first_exception) {
                 first_exception = std::current_exception();
@@ -274,12 +294,12 @@ WaitAllFutures(std::vector<std::future<T>> futures) {
 // use-after-free on resources captured by background threads (see #46958).
 template <typename T, typename Processor>
 void
-ProcessFuturesInOrder(std::vector<std::future<T>>& futures,
+ProcessFuturesInOrder(std::vector<folly::SemiFuture<T>>& futures,
                       Processor&& processor) {
     std::exception_ptr first_exception = nullptr;
     for (auto& future : futures) {
         try {
-            auto result = future.get();
+            auto result = std::move(future).get();
             if (!first_exception) {
                 processor(std::move(result));
             }
@@ -307,7 +327,7 @@ DrainFutures(FutureContainer& futures) noexcept {
             continue;
         }
         try {
-            future.get();
+            std::move(future).get();
         } catch (...) {
         }
     }
@@ -315,12 +335,12 @@ DrainFutures(FutureContainer& futures) noexcept {
 
 template <typename T>
 void
-DrainFuture(std::future<T>& future) noexcept {
+DrainFuture(folly::SemiFuture<T>& future) noexcept {
     if (!future.valid()) {
         return;
     }
     try {
-        future.get();
+        std::move(future).get();
     } catch (...) {
     }
 }
@@ -342,11 +362,10 @@ enum class VisitOutcome {
 
 using FieldDataVisitor = std::function<VisitControl(FieldDataPtr)>;
 
-// Visits storage-v2 data on the calling thread in numeric binlog-ID order,
-// preserving row-group order within each file. Stop takes effect after the
-// current row group: no later row group is read, but a row group is not a fixed
-// byte bound and may itself be large. Producer work for the current row group
-// is complete before the visitor is called.
+// Visits on the caller thread in numeric binlog and row-group order. Parallel
+// reads use serial windows charged by all columns' stored Arrow byte estimate;
+// oversized or unknown-size groups run alone. Stop drains and joins the current
+// window before returning. Decoder and visitor memory add to the estimate.
 VisitOutcome
 VisitFieldDataFromStorageV2(
     const std::vector<std::vector<std::string>>& remote_files,
@@ -355,7 +374,27 @@ VisitFieldDataFromStorageV2(
     DataType element_type,
     int64_t dim,
     milvus_storage::ArrowFileSystemPtr fs,
-    const FieldDataVisitor& visitor);
+    const FieldDataVisitor& visitor,
+    const std::optional<proto::schema::TypeSchema>& array_type = std::nullopt);
+
+namespace detail {
+
+// Internal window budget override for tests; public readers use the default.
+VisitOutcome
+VisitFieldDataFromStorageV2Paged(
+    const std::vector<std::vector<std::string>>& remote_files,
+    int64_t field_id,
+    DataType data_type,
+    DataType element_type,
+    int64_t dim,
+    milvus_storage::ArrowFileSystemPtr fs,
+    const FieldDataVisitor& visitor,
+    size_t max_rows,
+    size_t offset,
+    size_t window_bytes = DEFAULT_FIELD_MAX_MEMORY_LIMIT,
+    const std::optional<proto::schema::TypeSchema>& array_type = std::nullopt);
+
+}  // namespace detail
 
 std::vector<FieldDataPtr>
 GetFieldDatasFromStorageV2(std::vector<std::vector<std::string>>& remote_files,
@@ -394,6 +433,15 @@ constexpr int64_t kStreamingInflightBytes = 512LL << 20;
 // are enough to keep fetch and decode overlapped.
 constexpr int64_t kAccumulatingInflightBytes = 64LL << 20;
 
+// Reads a complete non-null dense column into caller-owned memory. Unsupported
+// layouts return nullopt before allocating; ordinary visitors supply defaults,
+// nullable compaction and external-column normalization.
+std::optional<size_t>
+ReadFieldDataFromManifestInto(const std::string& manifest_path,
+                              const FileManagerContext& context,
+                              size_t expected_rows,
+                              const std::function<uint8_t*()>& allocate);
+
 // Visits manifest data on the calling thread in source order. Stop prevents
 // further ReadNext calls, decode submissions, and callbacks. Decode work
 // already submitted within the bounded input-byte window is still joined via
@@ -402,14 +450,16 @@ constexpr int64_t kAccumulatingInflightBytes = 64LL << 20;
 VisitOutcome
 VisitFieldDataFromManifest(
     const std::string& manifest_path,
-    const std::shared_ptr<milvus_storage::api::Properties>& loon_ffi_properties,
+    const std::shared_ptr<const milvus_storage::api::Properties>&
+        loon_ffi_properties,
     const FieldDataMeta& field_meta,
     std::optional<DataType> data_type,
     int64_t dim,
     std::optional<DataType> element_type,
     std::optional<StorageColumnMapping> storage_column_mapping,
     const FieldDataVisitor& visitor,
-    int64_t max_inflight_bytes = kStreamingInflightBytes);
+    int64_t max_inflight_bytes = kStreamingInflightBytes,
+    const std::optional<proto::schema::TypeSchema>& array_type = std::nullopt);
 
 // Visits a Milvus-written TEXT column of a manifest as logical UTF-8 values.
 // Such a column stores LOB-encoded cells: a value below the inline threshold
@@ -421,14 +471,16 @@ VisitFieldDataFromManifest(
 VisitOutcome
 VisitTextFieldDataFromManifest(
     const std::string& manifest_path,
-    const std::shared_ptr<milvus_storage::api::Properties>& loon_ffi_properties,
+    const std::shared_ptr<const milvus_storage::api::Properties>&
+        loon_ffi_properties,
     const FieldDataMeta& field_meta,
     const FieldDataVisitor& visitor);
 
 void
 IterateFieldDataFromManifest(
     const std::string& manifest_path,
-    const std::shared_ptr<milvus_storage::api::Properties>& loon_ffi_properties,
+    const std::shared_ptr<const milvus_storage::api::Properties>&
+        loon_ffi_properties,
     const FieldDataMeta& field_meta,
     std::optional<DataType> data_type,
     int64_t dim,
@@ -442,7 +494,8 @@ IterateFieldDataFromManifest(
 std::vector<FieldDataPtr>
 GetFieldDatasFromManifest(
     const std::string& manifest_path,
-    const std::shared_ptr<milvus_storage::api::Properties>& loon_ffi_properties,
+    const std::shared_ptr<const milvus_storage::api::Properties>&
+        loon_ffi_properties,
     const FieldDataMeta& field_meta,
     std::optional<DataType> data_type,
     int64_t dim,
@@ -454,7 +507,8 @@ GetFieldDatasFromManifest(
 std::vector<FieldDataPtr>
 GetTextFieldDatasFromManifest(
     const std::string& manifest_path,
-    const std::shared_ptr<milvus_storage::api::Properties>& loon_ffi_properties,
+    const std::shared_ptr<const milvus_storage::api::Properties>&
+        loon_ffi_properties,
     const FieldDataMeta& field_meta);
 
 std::map<std::string, int64_t>
@@ -472,34 +526,32 @@ GetNumRowsForLoadInfo(const LoadFieldDataInfo& load_info);
 void
 ReleaseArrowUnused();
 
+// Properties are built at the C/protobuf boundary, then shared without mutation.
+template <typename T>
+inline T
+GetStorageProperty(
+    const std::shared_ptr<const milvus_storage::api::Properties>& properties,
+    const char* key) {
+    auto value = milvus_storage::api::GetValue<T>(properties, key);
+    if (!value.ok()) {
+        ThrowInfo(ConfigInvalid,
+                  "invalid storage property: {}",
+                  value.status().ToString());
+    }
+    return std::move(*value);
+}
+
 ChunkManagerPtr
-CreateChunkManager(const StorageConfig& storage_config);
+CreateChunkManager(
+    const std::shared_ptr<const milvus_storage::api::Properties>& properties);
 
-// Build a legacy chunk manager (LocalChunkManager / the AWS-SDK based
-// MinioChunkManager family) for this storage config, bypassing the
-// ArrowFileSystem switch. Used both as the fallback inside CreateChunkManager
-// and as the remote control-plane delegate of ArrowFileSystemChunkManager.
-ChunkManagerPtr
-CreateLegacyChunkManager(const StorageConfig& storage_config);
-
-// Process-wide switch selecting the remote ChunkManager backend built by
-// CreateChunkManager: legacy AWS-SDK based managers (default) vs the
-// milvus-storage ArrowFileSystem backed ArrowFileSystemChunkManager.
-// Delivered from Go via SetArrowFileSystemChunkManagerEnabled (storage_c.h),
-// sourced from `common.storage.useArrowFileSystemChunkManager`.
-void
-SetUseArrowFileSystemChunkManager(bool use);
-
-bool
-UseArrowFileSystemChunkManager();
-
-// Translate a segcore StorageConfig into the StorageV2FSCache key used to
-// build/lookup the shared milvus-storage ArrowFileSystem.
-StorageV2FSCache::Key
-ToStorageV2FSCacheKey(const StorageConfig& storage_config);
+arrow::Result<milvus_storage::ArrowFileSystemPtr>
+GetArrowFileSystem(
+    const std::shared_ptr<const milvus_storage::api::Properties>& properties);
 
 milvus_storage::ArrowFileSystemPtr
-InitArrowFileSystem(milvus::storage::StorageConfig storage_config);
+InitArrowFileSystem(
+    const std::shared_ptr<const milvus_storage::api::Properties>& properties);
 
 FieldDataPtr
 CreateFieldData(
@@ -520,6 +572,23 @@ CreateFieldDataFromDefaultValue(
     int64_t element_count,
     const std::optional<DefaultValueType>& default_value,
     std::optional<proto::schema::TypeSchema> array_type = std::nullopt);
+
+// Count total elements across a sibling batch for a physically absent struct
+// text child while validating non-nullable row compatibility.
+int64_t
+CountMissingStructTextElements(const FieldMeta& meta,
+                               const FieldDataPtr& sibling);
+
+// Open a manifest once and return the first candidate field physically
+// present in its column groups, preserving candidate priority order.
+std::optional<proto::schema::FieldSchema>
+SelectPresentManifestField(
+    const std::string& manifest_path,
+    const std::shared_ptr<const milvus_storage::api::Properties>&
+        loon_ffi_properties,
+    const std::vector<proto::schema::FieldSchema>& candidates,
+    const std::unordered_map<int64_t, StorageColumnMapping>&
+        storage_column_mappings);
 
 int64_t
 GetByteSizeOfFieldDatas(const std::vector<FieldDataPtr>& field_datas);
@@ -622,6 +691,19 @@ GetFieldIDList(FieldId column_group_id,
                const std::shared_ptr<arrow::Schema>& arrow_schema,
                milvus_storage::ArrowFileSystemPtr fs);
 
+// Returns the PARQUET:field_id of every column stored in a packed file, in
+// column order, reading only the file footer. Throws a SegcoreError carrying
+// the storage error code on a failed read, and DataFormatBroken when a column
+// has no valid field id.
+std::vector<int64_t>
+GetPackedFileColumnFieldIDs(const milvus_storage::ArrowFileSystemPtr& fs,
+                            const std::string& filepath);
+
+std::vector<int64_t>
+GetPackedFileColumnFieldIDs(const milvus_storage::ArrowFileSystemPtr& fs,
+                            const std::string& filepath,
+                            const parquet::ReaderProperties& reader_properties);
+
 // Convert a single row of an Arrow ListArray to a protobuf ScalarField.
 // The element type is inferred from the ListArray's value type.
 // Supported value types: BOOL, INT8, INT16, INT32, INT64, FLOAT, DOUBLE, STRING.
@@ -691,7 +773,8 @@ ConvertTimestampToInt64(const arrow::ArrayVector& arrays);
 std::shared_ptr<arrow::Array>
 NormalizeExternalArrow(const std::shared_ptr<arrow::Array>& array,
                        const FieldMeta& field_meta,
-                       bool preserve_array_element_validity = false);
+                       bool preserve_array_element_validity = false,
+                       std::string_view physical_column_name = {});
 
 bool
 IsCompatibleArrayElementArrowType(
@@ -701,7 +784,8 @@ IsCompatibleArrayElementArrowType(
 // Load path: batch wrapper around NormalizeExternalArrow.
 arrow::ArrayVector
 NormalizeArrowForChunkWriter(const arrow::ArrayVector& arrays,
-                             const FieldMeta& field_meta);
+                             const FieldMeta& field_meta,
+                             std::string_view physical_column_name = {});
 
 // Single source of truth for view/large-variant elimination.
 // STRING_VIEW/LARGE_STRING -> STRING, BINARY_VIEW/LARGE_BINARY -> BINARY,
@@ -710,6 +794,7 @@ NormalizeArrowForChunkWriter(const arrow::ArrayVector& arrays,
 // schemaless readers (vortex) should route arrays through this helper before
 // any type-id dispatch (refresh / load / sample / etc).
 std::shared_ptr<arrow::Array>
-CanonicalizeArrowVariants(const std::shared_ptr<arrow::Array>& array);
+CanonicalizeArrowVariants(const std::shared_ptr<arrow::Array>& array,
+                          bool discard_null_list_payload = false);
 
 }  // namespace milvus::storage

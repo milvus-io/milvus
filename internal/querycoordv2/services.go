@@ -18,8 +18,9 @@ package querycoordv2
 
 import (
 	"context"
-	"fmt"
+	"slices"
 	"sync"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
@@ -30,14 +31,18 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/coordinator/snmanager"
-	"github.com/milvus-io/milvus/internal/querycoordv2/job"
-	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
-	"github.com/milvus-io/milvus/internal/querycoordv2/utils"
+	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/util/componentutil"
+	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
+	"github.com/milvus-io/milvus/internal/views/coord/loadstatus"
+	qvresource "github.com/milvus-io/milvus/internal/views/coord/resource"
+	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -64,7 +69,6 @@ func (s *Server) ShowLoadCollections(ctx context.Context, req *querypb.ShowColle
 			Status: merr.Status(merr.Wrapf(err, "%s", msg)),
 		}, nil
 	}
-	defer meta.GlobalFailedLoadCache.TryExpire()
 
 	// A scope names a resource group; one the resource manager does not know
 	// is refused before any collection is looked at. The loaded path below
@@ -82,8 +86,10 @@ func (s *Server) ShowLoadCollections(ctx context.Context, req *querypb.ShowColle
 	isGetAll := false
 	collectionSet := typeutil.NewUniqueSet(req.GetCollectionIDs()...)
 	if len(req.GetCollectionIDs()) == 0 {
-		for _, collection := range s.meta.GetAllCollections(ctx) {
-			collectionSet.Insert(collection.GetCollectionID())
+		// Only a request for every collection needs the full snapshot; the
+		// progress of each collection is read on its own below.
+		for collectionID := range s.qviewsRuntime.loadConfigStore.Snapshot().ConfigsMap() {
+			collectionSet.Insert(collectionID)
 		}
 		isGetAll = true
 	}
@@ -96,28 +102,21 @@ func (s *Server) ShowLoadCollections(ctx context.Context, req *querypb.ShowColle
 		QueryServiceAvailable: make([]bool, 0, len(collectionSet)),
 	}
 	for _, collectionID := range collections {
-		collection := s.meta.GetCollection(ctx, collectionID)
-		percentage := s.meta.CalculateLoadPercentage(ctx, collectionID)
-		loadFields := s.meta.GetLoadFields(ctx, collectionID)
-		refreshProgress := int64(0)
-		if percentage < 0 {
+		progress, err := s.qviewsLoadProgressInResourceGroup(ctx, collectionID, req.GetResourceGroup())
+		if err != nil {
+			return &querypb.ShowCollectionsResponse{Status: merr.Status(err)}, nil
+		}
+		cfg := progress.Config
+		if cfg == nil {
 			if isGetAll {
 				// The collection is released during this,
 				// ignore it
 				continue
 			}
-			err := meta.GlobalFailedLoadCache.Get(collectionID)
-			if err != nil {
-				err = merr.WrapErrCollectionNotLoaded(collectionID, err.Error())
-				mlog.Warn(context.TODO(), "show collection failed", mlog.Err(err))
-				return &querypb.ShowCollectionsResponse{
-					Status: merr.Status(err),
-				}, nil
-			}
 
 			if req.GetResourceGroup() != "" {
 				// Scoped to a resource group, a collection that is not loaded
-				// at all and has no failure recorded is a collection with no
+				// at all is a collection with no
 				// replica in that group: -1, the same answer a loaded
 				// collection gives for a group it has no replica in, so a
 				// caller polling one group's progress right after issuing a
@@ -137,38 +136,17 @@ func (s *Server) ShowLoadCollections(ctx context.Context, req *querypb.ShowColle
 			}, nil
 		}
 
-		if collection.IsRefreshed() {
-			refreshProgress = 100
-		}
-
-		// A request that names a resource group asks for the progress of the
-		// replicas living there, not the collection-wide figure; -1 says the
-		// group holds no replica of this collection. Whether the service is
-		// available follows the same scope: the caller asks whether THAT
-		// group can serve, and a group that cannot must not be reported as
-		// serving because some other group can.
-		var queryServiceAvailable bool
-		if rgName := req.GetResourceGroup(); rgName != "" {
-			scoped, err := utils.LoadPercentageByResourceGroup(ctx, s.meta, s.targetMgr, s.dist, collectionID, rgName)
-			if err != nil {
-				mlog.Warn(ctx, "show collection failed on the resource-group scoped progress",
-					mlog.Int64("collectionID", collectionID), mlog.String("resourceGroup", rgName), mlog.Err(err))
-				return &querypb.ShowCollectionsResponse{
-					Status: merr.Status(err),
-				}, nil
-			}
-			percentage = scoped
-			queryServiceAvailable = s.checkAnyReplicaAvailableInResourceGroup(ctx, collectionID, rgName)
-		} else {
-			queryServiceAvailable = s.checkAnyReplicaAvailable(collectionID)
-		}
-
 		resp.CollectionIDs = append(resp.CollectionIDs, collectionID)
-		resp.InMemoryPercentages = append(resp.InMemoryPercentages, int64(percentage))
-		resp.QueryServiceAvailable = append(resp.QueryServiceAvailable, queryServiceAvailable)
+		percentage := progress.Percentage()
+		resp.InMemoryPercentages = append(resp.InMemoryPercentages, percentage)
+		resp.QueryServiceAvailable = append(resp.QueryServiceAvailable, progress.Ready())
+		refreshProgress, err := s.qviewsRefreshProgressInResourceGroup(ctx, collectionID, percentage, req.GetResourceGroup())
+		if err != nil {
+			return &querypb.ShowCollectionsResponse{Status: merr.Status(err)}, nil
+		}
 		resp.RefreshProgress = append(resp.RefreshProgress, refreshProgress)
 		resp.LoadFields = append(resp.LoadFields, &schemapb.LongArray{
-			Data: loadFields,
+			Data: qviewsLoadFieldIDs(cfg),
 		})
 	}
 
@@ -185,31 +163,39 @@ func (s *Server) ShowLoadPartitions(ctx context.Context, req *querypb.ShowPartit
 			Status: merr.Status(merr.Wrapf(err, "%s", msg)),
 		}, nil
 	}
-	defer meta.GlobalFailedLoadCache.TryExpire()
+
+	progress, err := s.qviewsLoadProgress(ctx, req.GetCollectionID())
+	if err != nil {
+		return &querypb.ShowPartitionsResponse{Status: merr.Status(err)}, nil
+	}
+	cfg := progress.Config
+	if cfg == nil {
+		// Listing loaded partitions of a released collection is an empty
+		// result; an explicit partition request still reports not loaded.
+		if len(req.GetPartitionIDs()) == 0 {
+			return &querypb.ShowPartitionsResponse{Status: merr.Success()}, nil
+		}
+		err = merr.WrapErrCollectionNotLoaded(req.GetCollectionID())
+		return &querypb.ShowPartitionsResponse{
+			Status: merr.Status(err),
+		}, nil
+	}
 
 	partitions := req.GetPartitionIDs()
 	percentages := make([]int64, 0)
-	refreshProgress := int64(0)
-
-	if len(partitions) == 0 {
-		partitions = lo.Map(s.meta.GetPartitionsByCollection(ctx, req.GetCollectionID()), func(partition *meta.Partition, _ int) int64 {
-			return partition.GetPartitionID()
-		})
+	refreshProgress, err := s.qviewsRefreshProgress(ctx, req.GetCollectionID(), progress.Percentage())
+	if err != nil {
+		return &querypb.ShowPartitionsResponse{Status: merr.Status(err)}, nil
 	}
 
-	for _, partitionID := range partitions {
-		percentage := s.meta.GetPartitionLoadPercentage(ctx, partitionID)
-		if percentage < 0 {
-			err := meta.GlobalFailedLoadCache.Get(req.GetCollectionID())
-			if err != nil {
-				partitionErr := merr.WrapErrPartitionNotLoaded(partitionID, err.Error())
-				status := merr.Status(partitionErr)
-				mlog.Warn(context.TODO(), "show partition failed", mlog.Err(partitionErr))
-				return &querypb.ShowPartitionsResponse{
-					Status: status,
-				}, nil
-			}
+	if len(partitions) == 0 {
+		partitions = append([]int64{}, cfg.PartitionIDs...)
+	}
 
+	loadedPartitions := typeutil.NewUniqueSet(cfg.PartitionIDs...)
+	loadPercentage := progress.Percentage()
+	for _, partitionID := range partitions {
+		if !loadedPartitions.Contain(partitionID) {
 			err = merr.WrapErrPartitionNotLoaded(partitionID)
 			mlog.Warn(context.TODO(), "show partition failed", mlog.Err(err))
 			return &querypb.ShowPartitionsResponse{
@@ -217,13 +203,9 @@ func (s *Server) ShowLoadPartitions(ctx context.Context, req *querypb.ShowPartit
 			}, nil
 		}
 
-		percentages = append(percentages, int64(percentage))
+		percentages = append(percentages, loadPercentage)
 	}
 
-	collection := s.meta.GetCollection(ctx, req.GetCollectionID())
-	if collection != nil && collection.IsRefreshed() {
-		refreshProgress = 100
-	}
 	refreshProgresses := make([]int64, len(partitions))
 	for i := range partitions {
 		refreshProgresses[i] = refreshProgress
@@ -237,7 +219,37 @@ func (s *Server) ShowLoadPartitions(ctx context.Context, req *querypb.ShowPartit
 	}, nil
 }
 
+// qviewsLoadProgress is shared by collection and partition status reporting.
+func (s *Server) qviewsLoadProgress(ctx context.Context, collectionID int64) (loadstatus.Progress, error) {
+	return s.qviewsLoadProgressInResourceGroup(ctx, collectionID, "")
+}
+
+func (s *Server) qviewsLoadProgressInResourceGroup(ctx context.Context, collectionID int64, rg string) (loadstatus.Progress, error) {
+	store := s.qviewsRuntime.loadConfigStore
+	if !store.Contains(collectionID) {
+		return loadstatus.Progress{}, nil
+	}
+	collection, err := s.broker.DescribeCollection(ctx, collectionID)
+	if err != nil {
+		return loadstatus.Progress{}, err
+	}
+	return loadstatus.GetInResourceGroup(store, s.qviewsRuntime.shardViewRegistry, collectionID, collection.GetVirtualChannelNames(), rg), nil
+}
+
+func qviewsLoadFieldIDs(cfg *loadmgr.LoadConfig) []int64 {
+	fields := make([]int64, 0, len(cfg.LoadFields))
+	for _, field := range cfg.LoadFields {
+		fields = append(fields, field.GetFieldId())
+	}
+	return fields
+}
+
 func (s *Server) LoadCollection(ctx context.Context, req *querypb.LoadCollectionRequest) (*commonpb.Status, error) {
+	return s.loadCollection(ctx, req, false)
+}
+
+// loadCollection shares load admission and metrics between manual and automatic loads.
+func (s *Server) loadCollection(ctx context.Context, req *querypb.LoadCollectionRequest, autoLoad bool) (*commonpb.Status, error) {
 	logger := mlog.With(
 		mlog.Int64("dbID", req.GetDbID()),
 		mlog.Int64("collectionID", req.GetCollectionID()),
@@ -270,7 +282,7 @@ func (s *Server) LoadCollection(ctx context.Context, req *querypb.LoadCollection
 		return merr.Success(), nil
 	}
 
-	if err := s.broadcastAlterLoadConfigCollectionV2ForLoadCollection(ctx, req); err != nil {
+	if err := s.broadcastAlterLoadConfigCollectionV2ForLoadCollection(ctx, autoLoad, req); err != nil {
 		logger.Warn(ctx, "failed to load collection", mlog.Err(err))
 		metrics.QueryCoordLoadCount.WithLabelValues(metrics.FailLabel).Inc()
 		return statusWithLoadResourcePrecheckSuggestion(err), nil
@@ -294,7 +306,7 @@ func (s *Server) ReleaseCollection(ctx context.Context, req *querypb.ReleaseColl
 		return merr.Status(err), nil
 	}
 
-	if err := s.broadcastDropLoadConfigCollectionV2ForReleaseCollection(ctx, req); err != nil {
+	if _, err := s.broadcastDropLoadConfigCollectionV2ForReleaseCollection(ctx, req, false); err != nil {
 		if errors.Is(err, errReleaseCollectionNotLoaded) {
 			logger.Info(ctx, "release collection ignored, collection is not loaded")
 			metrics.QueryCoordReleaseCount.WithLabelValues(metrics.SuccessLabel).Inc()
@@ -383,7 +395,6 @@ func (s *Server) ReleasePartitions(ctx context.Context, req *querypb.ReleasePart
 	}
 	logger.Info(ctx, "release partitions done", mlog.Bool("collectionReleased", collectionReleased))
 	metrics.QueryCoordReleaseCount.WithLabelValues(metrics.SuccessLabel).Inc()
-	meta.GlobalFailedLoadCache.Remove(req.GetCollectionID())
 	return merr.Success(), nil
 }
 
@@ -398,57 +409,7 @@ func (s *Server) GetPartitionStates(ctx context.Context, req *querypb.GetPartiti
 		}, nil
 	}
 
-	msg := "partition not loaded"
-	notLoadResp := &querypb.GetPartitionStatesResponse{
-		Status: merr.Status(merr.WrapErrPartitionNotLoaded(req.GetPartitionIDs())),
-	}
-
-	states := make([]*querypb.PartitionStates, 0, len(req.GetPartitionIDs()))
-	switch s.meta.GetLoadType(ctx, req.GetCollectionID()) {
-	case querypb.LoadType_LoadCollection:
-		collection := s.meta.GetCollection(ctx, req.GetCollectionID())
-		state := querypb.PartitionState_PartialInMemory
-		if collection.LoadPercentage >= 100 {
-			state = querypb.PartitionState_InMemory
-		}
-		releasedPartitions := typeutil.NewUniqueSet(collection.GetReleasedPartitions()...)
-		for _, partition := range req.GetPartitionIDs() {
-			if releasedPartitions.Contain(partition) {
-				mlog.Warn(ctx, msg)
-				return notLoadResp, nil
-			}
-			states = append(states, &querypb.PartitionStates{
-				PartitionID: partition,
-				State:       state,
-			})
-		}
-
-	case querypb.LoadType_LoadPartition:
-		for _, partitionID := range req.GetPartitionIDs() {
-			partition := s.meta.GetPartition(ctx, partitionID)
-			if partition == nil {
-				mlog.Warn(ctx, msg, mlog.Int64("partition", partitionID))
-				return notLoadResp, nil
-			}
-			state := querypb.PartitionState_PartialInMemory
-			if partition.LoadPercentage >= 100 {
-				state = querypb.PartitionState_InMemory
-			}
-			states = append(states, &querypb.PartitionStates{
-				PartitionID: partitionID,
-				State:       state,
-			})
-		}
-
-	default:
-		mlog.Warn(ctx, msg)
-		return notLoadResp, nil
-	}
-
-	return &querypb.GetPartitionStatesResponse{
-		Status:                merr.Success(),
-		PartitionDescriptions: states,
-	}, nil
+	return &querypb.GetPartitionStatesResponse{Status: merr.Status(merr.WrapErrPartitionNotLoaded(req.GetPartitionIDs()))}, nil
 }
 
 func (s *Server) GetLoadSegmentInfo(ctx context.Context, req *querypb.GetSegmentInfoRequest) (*querypb.GetSegmentInfoResponse, error) {
@@ -462,34 +423,12 @@ func (s *Server) GetLoadSegmentInfo(ctx context.Context, req *querypb.GetSegment
 		}, nil
 	}
 
-	infos := make([]*querypb.SegmentInfo, 0, len(req.GetSegmentIDs()))
-	if len(req.GetSegmentIDs()) == 0 {
-		infos = s.getCollectionSegmentInfo(ctx, req.GetCollectionID())
-	} else {
-		for _, segmentID := range req.GetSegmentIDs() {
-			segments := s.dist.SegmentDistManager.GetByFilter(meta.WithSegmentID(segmentID))
-			if len(segments) == 0 {
-				err := merr.WrapErrSegmentNotLoaded(segmentID)
-				msg := fmt.Sprintf("segment %v not found in any node", segmentID)
-				mlog.Warn(ctx, msg, mlog.Int64("segment", segmentID))
-				return &querypb.GetSegmentInfoResponse{
-					Status: merr.Status(merr.Wrapf(err, "%s", msg)),
-				}, nil
-			}
-			info := &querypb.SegmentInfo{}
-			utils.MergeMetaSegmentIntoSegmentInfo(info, segments...)
-			infos = append(infos, info)
-		}
-	}
-
-	return &querypb.GetSegmentInfoResponse{
-		Status: merr.Success(),
-		Infos:  infos,
-	}, nil
+	infos, err := s.queryViewSegmentInfo(ctx, req)
+	return &querypb.GetSegmentInfoResponse{Status: merr.Status(err), Infos: infos}, nil
 }
 
 func (s *Server) SyncNewCreatedPartition(ctx context.Context, req *querypb.SyncNewCreatedPartitionRequest) (*commonpb.Status, error) {
-	mlog.Info(context.TODO(), "received sync new created partition request")
+	mlog.Info(ctx, "received sync new created partition request")
 
 	failedMsg := "failed to sync new created partition"
 	if err := merr.CheckHealthy(s.State()); err != nil {
@@ -497,246 +436,33 @@ func (s *Server) SyncNewCreatedPartition(ctx context.Context, req *querypb.SyncN
 		return merr.Status(err), nil
 	}
 
-	syncJob := job.NewSyncNewCreatedPartitionJob(ctx, req, s.meta, s.broker, s.targetObserver, s.targetMgr)
-	go func() {
-		defer func() {
-			syncJob.PostExecute()
-			syncJob.Done()
-		}()
-
-		err := syncJob.PreExecute()
-		if err != nil {
-			mlog.Warn(ctx, failedMsg, mlog.Err(err))
-			syncJob.SetError(err)
-			return
-		}
-		err = syncJob.Execute()
-		if err != nil {
-			mlog.Warn(ctx, failedMsg, mlog.Err(err))
-			syncJob.SetError(err)
-			return
-		}
-	}()
-	err := syncJob.Wait()
-	if err != nil {
-		mlog.Warn(ctx, failedMsg, mlog.Err(err))
-		return merr.Status(err), nil
-	}
-
-	return merr.Success(), nil
+	return merr.Status(qvresource.Resource().AddPartition(ctx, req.GetCollectionID(), req.GetPartitionID())), nil
 }
 
-// refreshCollection must be called after loading a collection. It looks for new segments that are not loaded yet and
-// tries to load them up. It returns when all segments of the given collection are loaded, or when error happens.
-// Note that a collection's loading progress always stays at 100% after a successful load and will not get updated
-// during refreshCollection.
+// refreshCollection publishes pending SegmentMeta changes and waits for every
+// expected shard's serving QueryView to cover that DataView and current config.
 func (s *Server) refreshCollection(ctx context.Context, collectionID int64) error {
-	collection := s.meta.GetCollection(ctx, collectionID)
-	if collection == nil {
-		return merr.WrapErrCollectionNotLoaded(collectionID)
+	progress, err := s.qviewsLoadProgress(ctx, collectionID)
+	if err != nil {
+		return err
 	}
-
-	// Check that collection is fully loaded.
-	if collection.GetStatus() != querypb.LoadStatus_Loaded {
+	if progress.Config == nil || !progress.Ready() {
 		return merr.WrapErrCollectionNotLoaded(collectionID, "collection not fully loaded")
 	}
-
-	// Set a placeholder notifier BEFORE updating the target to avoid a race condition.
-	// Without this, the segment checker might run between UpdateNextTarget and SetNotifierCollectionOp,
-	// see the new segments in next target, but think IsRefreshed() is true (because the notifier
-	// hasn't been set yet), and incorrectly assign LOW priority to import segments.
-	placeholderCh := make(chan struct{})
-	if err := s.meta.UpdateCollection(ctx, collectionID, meta.SetNotifierCollectionOp(placeholderCh)); err != nil {
-		if errors.Is(err, merr.ErrCollectionNotFound) {
-			return nil
-		}
-		return err
-	}
-
-	// Pull the latest target.
-	readyCh, err := s.targetObserver.UpdateNextTarget(collectionID)
-	if err != nil {
-		// On failure, close the placeholder channel so IsRefreshed() returns true
-		close(placeholderCh)
-		return err
-	}
-
-	// Replace the placeholder with the real readyCh from target observer
-	err = s.meta.UpdateCollection(ctx, collectionID, meta.SetNotifierCollectionOp(readyCh))
-	// Close the placeholder channel (no one is waiting on it, but good practice)
-	close(placeholderCh)
-
-	// if collection already released, treat as success
-	if errors.Is(err, merr.ErrCollectionNotFound) {
-		return nil
-	}
-	return err
-}
-
-// This is totally same to refreshCollection, remove it for now
-// refreshPartitions must be called after loading a collection. It looks for new segments that are not loaded yet and
-// tries to load them up. It returns when all segments of the given collection are loaded, or when error happens.
-// Note that a collection's loading progress always stays at 100% after a successful load and will not get updated
-// during refreshPartitions.
-// func (s *Server) refreshPartitions(ctx context.Context, collID int64, partIDs []int64) (*commonpb.Status, error) {
-// 	ctx, cancel := context.WithTimeout(ctx, Params.QueryCoordCfg.LoadTimeoutSeconds.GetAsDuration(time.Second))
-// 	defer cancel()
-
-// 	log := mlog.With(
-// 		mlog.Int64("collectionID", collID),
-// 		mlog.Int64s("partitionIDs", partIDs),
-// 	)
-// 	if s.status.Load() != commonpb.StateCode_Healthy {
-// 		msg := "failed to refresh partitions"
-// 		mlog.Warn(ctx, msg, mlog.Err(ErrNotHealthy))
-// 		metrics.QueryCoordReleaseCount.WithLabelValues(metrics.FailLabel).Inc()
-// 		return utils.WrapStatus(commonpb.ErrorCode_UnexpectedError, msg, ErrNotHealthy), nil
-// 	}
-
-// 	// Check that all partitions are fully loaded.
-// 	if s.meta.CollectionManager.GetCurrentLoadPercentage(collID) != 100 {
-// 		errMsg := "partitions must be fully loaded before refreshing"
-// 		mlog.Warn(errMsg)
-// 		return &commonpb.Status{
-// 			ErrorCode: commonpb.ErrorCode_UnexpectedError,
-// 			Reason:    errMsg,
-// 		}, nil
-// 	}
-
-// 	// Pull the latest target.
-// 	readyCh, err := s.targetObserver.UpdateNextTarget(collID)
-// 	if err != nil {
-// 		mlog.Warn(context.TODO(), "failed to update next target", mlog.Err(err))
-// 		return &commonpb.Status{
-// 			ErrorCode: commonpb.ErrorCode_UnexpectedError,
-// 			Reason:    err.Error(),
-// 		}, nil
-// 	}
-
-// 	select {
-// 	case <-ctx.Done():
-// 		mlog.Warn(context.TODO(), "refresh partitions failed as context canceled")
-// 		return &commonpb.Status{
-// 			ErrorCode: commonpb.ErrorCode_UnexpectedError,
-// 			Reason:    "context canceled",
-// 		}, nil
-// 	case <-readyCh:
-// 		mlog.Info(context.TODO(), "refresh partitions succeeded")
-// 		return &commonpb.Status{
-// 			ErrorCode: commonpb.ErrorCode_Success,
-// 		}, nil
-// 	}
-// }
-
-func (s *Server) isStoppingNode(ctx context.Context, nodeID int64) error {
-	isStopping, err := s.nodeMgr.IsStoppingNode(nodeID)
-	if err != nil {
-		mlog.Warn(ctx, "fail to check whether the node is stopping", mlog.Int64("node_id", nodeID), mlog.Err(err))
-		return err
-	}
-	if isStopping {
-		msg := fmt.Sprintf("failed to balance due to the source/destination node[%d] is stopping", nodeID)
-		mlog.Warn(ctx, msg)
-		return merr.WrapErrServiceUnavailable(msg)
-	}
-	return nil
+	return qvresource.Resource().Refresh(ctx, collectionID)
 }
 
 func (s *Server) LoadBalance(ctx context.Context, req *querypb.LoadBalanceRequest) (*commonpb.Status, error) {
-	mlog.Info(context.TODO(), "load balance request received",
-		mlog.Int64s("source", req.GetSourceNodeIDs()),
-		mlog.Int64s("dest", req.GetDstNodeIDs()),
-		mlog.Int64s("segments", req.GetSealedSegmentIDs()))
-
 	if err := merr.CheckHealthy(s.State()); err != nil {
-		msg := "failed to load balance"
-		mlog.Warn(ctx, msg, mlog.Err(err))
-		return merr.Status(merr.Wrapf(err, "%s", msg)), nil
+		return merr.Status(err), nil
 	}
-
-	// Verify request
 	if len(req.GetSourceNodeIDs()) != 1 {
-		err := merr.WrapErrParameterInvalid("only 1 source node", fmt.Sprintf("%d source nodes", len(req.GetSourceNodeIDs())))
-		msg := "source nodes can only contain 1 node"
-		mlog.Warn(ctx, msg, mlog.Int("source-nodes-num", len(req.GetSourceNodeIDs())))
-		return merr.Status(err), nil
+		return merr.Status(merr.WrapErrParameterInvalidMsg("only 1 source node is allowed")), nil
 	}
-	if s.meta.CalculateLoadPercentage(ctx, req.GetCollectionID()) < 100 {
-		err := merr.WrapErrCollectionNotFullyLoaded(req.GetCollectionID())
-		msg := "can't balance segments of not fully loaded collection"
-		mlog.Warn(ctx, msg)
-		return merr.Status(err), nil
-	}
-	srcNode := req.GetSourceNodeIDs()[0]
-	replica := s.meta.GetByCollectionAndNode(ctx, req.GetCollectionID(), srcNode)
-	if replica == nil || !replica.ContainRWNode(srcNode) {
-		err := merr.WrapErrNodeNotFound(srcNode, fmt.Sprintf("source node not found in any replica of collection %d", req.GetCollectionID()))
-		msg := "source node not found in any replica"
-		mlog.Warn(ctx, msg)
-		return merr.Status(err), nil
-	}
-	if err := s.isStoppingNode(ctx, srcNode); err != nil {
-		return merr.Status(merr.Wrapf(err, "can't balance, because the source node[%d] is invalid", srcNode)), nil
-	}
-
-	// when no dst node specified, default to use all other nodes in same
-	dstNodeSet := typeutil.NewUniqueSet()
-	if len(req.GetDstNodeIDs()) == 0 {
-		dstNodeSet.Insert(replica.GetRWNodes()...)
-	} else {
-		for _, dstNode := range req.GetDstNodeIDs() {
-			if !replica.Contains(dstNode) {
-				err := merr.WrapErrNodeNotFound(dstNode, "destination node not found in the same replica")
-				mlog.Warn(context.TODO(), "failed to balance to the destination node", mlog.Err(err))
-				return merr.Status(err), nil
-			}
-			dstNodeSet.Insert(dstNode)
-		}
-	}
-
-	// check whether dstNode is healthy
-	for dstNode := range dstNodeSet {
-		if err := s.isStoppingNode(ctx, dstNode); err != nil {
-			return merr.Status(merr.Wrapf(err, "can't balance, because the destination node[%d] is invalid", dstNode)), nil
-		}
-	}
-
-	// check sealed segment list
-	segments := s.dist.SegmentDistManager.GetByFilter(meta.WithCollectionID(req.GetCollectionID()), meta.WithNodeID(srcNode))
-	segmentsMap := lo.SliceToMap(segments, func(s *meta.Segment) (int64, *meta.Segment) {
-		return s.GetID(), s
-	})
-
-	toBalance := typeutil.NewSet[*meta.Segment]()
-	if len(req.GetSealedSegmentIDs()) == 0 {
-		toBalance.Insert(segments...)
-	} else {
-		// check whether sealed segment exist
-		for _, segmentID := range req.GetSealedSegmentIDs() {
-			segment, ok := segmentsMap[segmentID]
-			if !ok {
-				err := merr.WrapErrSegmentNotFound(segmentID, "segment not found in source node")
-				return merr.Status(err), nil
-			}
-
-			// Only balance segments in targets
-			existInTarget := s.targetMgr.GetSealedSegment(ctx, segment.GetCollectionID(), segment.GetID(), meta.CurrentTarget) != nil
-			if !existInTarget {
-				mlog.Info(context.TODO(), "segment doesn't exist in current target, skip it", mlog.Int64("segmentID", segmentID))
-				continue
-			}
-			toBalance.Insert(segment)
-		}
-	}
-
-	err := s.balanceSegments(ctx, replica.GetCollectionID(), replica, srcNode, dstNodeSet.Collect(), toBalance.Collect(), true, false)
-	if err != nil {
-		msg := "failed to balance segments"
-		mlog.Warn(ctx, msg, mlog.Err(err))
-		return merr.Status(merr.Wrapf(err, "%s", msg)), nil
-	}
-
-	return merr.Success(), nil
+	ctx, cancel := context.WithTimeout(ctx, Params.QueryCoordCfg.SegmentTaskTimeout.GetAsDuration(time.Millisecond))
+	defer cancel()
+	err := s.manualMoveSegments(ctx, req.GetCollectionID(), req.GetSourceNodeIDs()[0], req.GetDstNodeIDs(), req.GetSealedSegmentIDs())
+	return merr.Status(err), nil
 }
 
 func (s *Server) ShowConfigurations(ctx context.Context, req *internalpb.ShowConfigurationsRequest) (*internalpb.ShowConfigurationsResponse, error) {
@@ -793,30 +519,34 @@ func (s *Server) GetMetrics(ctx context.Context, req *milvuspb.GetMetricsRequest
 }
 
 func (s *Server) GetReplicas(ctx context.Context, req *milvuspb.GetReplicasRequest) (*milvuspb.GetReplicasResponse, error) {
-	mlog.Info(context.TODO(), "get replicas request received", mlog.Bool("with-shard-nodes", req.GetWithShardNodes()))
-
 	if err := merr.CheckHealthy(s.State()); err != nil {
-		msg := "failed to get replicas"
-		mlog.Warn(ctx, msg, mlog.Err(err))
-		return &milvuspb.GetReplicasResponse{
-			Status: merr.Status(merr.Wrapf(err, "%s", msg)),
-		}, nil
+		return &milvuspb.GetReplicasResponse{Status: merr.Status(err)}, nil
 	}
-
-	resp := &milvuspb.GetReplicasResponse{
-		Status:   merr.Success(),
-		Replicas: make([]*milvuspb.ReplicaInfo, 0),
+	// QueryViews use the WAL owner for planning, not a QueryNode delegator.
+	assignments, err := s.qviewsRuntime.streamingCoordClient.Assignment().GetLatestAssignments(ctx)
+	if err != nil {
+		return &milvuspb.GetReplicasResponse{Status: merr.Status(err)}, nil
 	}
-
-	replicas := s.meta.GetByCollection(ctx, req.GetCollectionID())
-	if len(replicas) == 0 {
-		return resp, nil
+	replicas, err := qvresource.Resource().Replicas(ctx, req.GetCollectionID(), req.GetWithShardNodes())
+	if err != nil {
+		return &milvuspb.GetReplicasResponse{Status: merr.Status(err)}, nil
 	}
-
 	for _, replica := range replicas {
-		resp.Replicas = append(resp.Replicas, s.fillReplicaInfo(ctx, replica, req.GetWithShardNodes()))
+		for _, shard := range replica.ShardReplicas {
+			for _, assignment := range assignments.Assignments {
+				if _, ok := assignment.Channels[funcutil.ToPhysicalChannel(shard.DmChannelName)]; !ok {
+					continue
+				}
+				shard.LeaderID, shard.LeaderAddr = assignment.NodeInfo.ServerID, assignment.NodeInfo.Address
+				replica.NodeIds = append(replica.NodeIds, shard.LeaderID)
+				shard.NodeIds = append(shard.NodeIds, shard.LeaderID)
+				break
+			}
+		}
+		slices.Sort(replica.NodeIds)
+		replica.NodeIds = slices.Compact(replica.NodeIds)
 	}
-	return resp, nil
+	return &milvuspb.GetReplicasResponse{Status: merr.Success(), Replicas: replicas}, nil
 }
 
 func (s *Server) GetShardLeaders(ctx context.Context, req *querypb.GetShardLeadersRequest) (*querypb.GetShardLeadersResponse, error) {
@@ -829,20 +559,7 @@ func (s *Server) GetShardLeaders(ctx context.Context, req *querypb.GetShardLeade
 		}, nil
 	}
 
-	leaders, err := utils.GetShardLeadersWithReplicaFilter(ctx,
-		s.meta,
-		s.targetMgr,
-		s.dist,
-		s.nodeMgr,
-		req.GetCollectionID(),
-		req.GetWithUnserviceableShards(),
-		func(replica *meta.Replica) bool {
-			return replica.IsQueryVisible()
-		})
-	return &querypb.GetShardLeadersResponse{
-		Status: merr.Status(err),
-		Shards: leaders,
-	}, nil
+	return &querypb.GetShardLeadersResponse{Status: merr.Status(merr.WrapErrCollectionNotLoaded(req.GetCollectionID()))}, nil
 }
 
 func (s *Server) CheckHealth(ctx context.Context, req *milvuspb.CheckHealthRequest) (*milvuspb.CheckHealthResponse, error) {
@@ -853,10 +570,6 @@ func (s *Server) CheckHealth(ctx context.Context, req *milvuspb.CheckHealthReque
 	errReasons, err := s.checkNodeHealth(ctx)
 	if err != nil || len(errReasons) != 0 {
 		return componentutil.CheckHealthRespWithErrMsg(errReasons...), nil
-	}
-
-	if err := utils.CheckCollectionsQueryable(ctx, s.meta, s.targetMgr, s.dist, s.nodeMgr); err != nil {
-		mlog.Warn(ctx, "some collection is not queryable during health check", mlog.Err(err))
 	}
 
 	return componentutil.CheckHealthRespWithErr(nil), nil
@@ -1010,33 +723,7 @@ func (s *Server) DescribeResourceGroup(ctx context.Context, req *querypb.Describ
 		return resp, nil
 	}
 
-	loadedReplicas := make(map[int64]int32)
-	outgoingNodes := make(map[int64]int32)
-	replicasInRG := s.meta.GetByResourceGroup(ctx, req.GetResourceGroup())
-	for _, replica := range replicasInRG {
-		loadedReplicas[replica.GetCollectionID()]++
-		for _, node := range replica.GetRONodes() {
-			if !s.meta.ContainsNode(ctx, replica.GetResourceGroup(), node) {
-				outgoingNodes[replica.GetCollectionID()]++
-			}
-		}
-	}
-	incomingNodes := make(map[int64]int32)
-	collections := s.meta.GetAll(ctx)
-	for _, collection := range collections {
-		replicas := s.meta.GetByCollection(ctx, collection)
-
-		for _, replica := range replicas {
-			if replica.GetResourceGroup() == req.GetResourceGroup() {
-				continue
-			}
-			for _, node := range replica.GetRONodes() {
-				if s.meta.ContainsNode(ctx, req.GetResourceGroup(), node) {
-					incomingNodes[collection]++
-				}
-			}
-		}
-	}
+	loadedReplicas, outgoingNodes, incomingNodes := s.qviewsResourceGroupStats(req.GetResourceGroup())
 
 	nodes := make([]*commonpb.NodeInfo, 0, len(rg.GetNodes()))
 	for _, nodeID := range rg.GetNodes() {
@@ -1083,99 +770,13 @@ func (s *Server) UpdateLoadConfig(ctx context.Context, req *querypb.UpdateLoadCo
 	return merr.Success(), nil
 }
 
-func (s *Server) updateLoadConfig(ctx context.Context, collectionIDs []int64, newReplicaNum int32, newRGs []string, needWaitRGReady ...bool) error {
-	jobs := make([]job.Job, 0, len(collectionIDs))
-	for _, collectionID := range collectionIDs {
-		collection := s.meta.GetCollection(ctx, collectionID)
-		if collection == nil {
-			err := merr.WrapErrCollectionNotLoaded(collectionID)
-			mlog.Warn(context.TODO(), "failed to update load config", mlog.Err(err))
-			continue
-		}
-
-		collectionUsedRG := s.meta.ReplicaManager.GetResourceGroupByCollection(ctx, collection.GetCollectionID()).Collect()
-		left, right := lo.Difference(collectionUsedRG, newRGs)
-		rgChanged := len(left) > 0 || len(right) > 0
-		replicaChanged := collection.GetReplicaNumber() != newReplicaNum
-
-		subReq := &querypb.UpdateLoadConfigRequest{
-			CollectionIDs:  []int64{collectionID},
-			ReplicaNumber:  newReplicaNum,
-			ResourceGroups: newRGs,
-		}
-		if len(subReq.GetResourceGroups()) == 0 {
-			subReq.ResourceGroups = collectionUsedRG
-			rgChanged = false
-		}
-
-		if subReq.GetReplicaNumber() == 0 {
-			subReq.ReplicaNumber = collection.GetReplicaNumber()
-			replicaChanged = false
-		}
-
-		if !replicaChanged && !rgChanged {
-			mlog.Info(context.TODO(), "no need to update load config", mlog.Int64("collectionID", collectionID))
-			continue
-		}
-
-		waitRG := len(needWaitRGReady) > 0 && needWaitRGReady[0]
-		updateJob := job.NewUpdateLoadConfigJob(
-			ctx,
-			subReq,
-			s.meta,
-			s.targetMgr,
-			s.targetObserver,
-			s.collectionObserver,
-			s.proxyClientManager,
-			false,
-			waitRG,
-		)
-
-		jobs = append(jobs, updateJob)
-		s.jobScheduler.Add(updateJob)
-	}
-
-	var err error
-	for _, job := range jobs {
-		subErr := job.Wait()
-		if subErr != nil {
-			err = merr.Combine(err, subErr)
-		}
-	}
-
-	return err
-}
-
 func (s *Server) ListLoadedSegments(ctx context.Context, req *querypb.ListLoadedSegmentsRequest) (*querypb.ListLoadedSegmentsResponse, error) {
 	if err := merr.CheckHealthy(s.State()); err != nil {
 		return &querypb.ListLoadedSegmentsResponse{
 			Status: merr.Status(merr.Wrap(err, "failed to list loaded segments")),
 		}, nil
 	}
-	segmentIDs := typeutil.NewUniqueSet()
-
-	collections := s.meta.GetAllCollections(ctx)
-	for _, collection := range collections {
-		segments := s.targetMgr.GetSealedSegmentsByCollection(ctx, collection.GetCollectionID(), meta.CurrentTarget)
-		for _, segment := range segments {
-			segmentIDs.Insert(segment.ID)
-		}
-		segments = s.targetMgr.GetSealedSegmentsByCollection(ctx, collection.GetCollectionID(), meta.NextTarget)
-		for _, segment := range segments {
-			segmentIDs.Insert(segment.ID)
-		}
-	}
-
-	segments := s.dist.SegmentDistManager.GetByFilter()
-	for _, segment := range segments {
-		segmentIDs.Insert(segment.ID)
-	}
-
-	resp := &querypb.ListLoadedSegmentsResponse{
-		Status:     merr.Success(),
-		SegmentIDs: segmentIDs.Collect(),
-	}
-	return resp, nil
+	return &querypb.ListLoadedSegmentsResponse{Status: merr.Success()}, nil
 }
 
 func (s *Server) RunAnalyzer(ctx context.Context, req *querypb.RunAnalyzerRequest) (*milvuspb.RunAnalyzerResponse, error) {
@@ -1208,18 +809,15 @@ func (s *Server) ValidateAnalyzer(ctx context.Context, req *querypb.ValidateAnal
 		return &querypb.ValidateAnalyzerResponse{Status: merr.Status(merr.Wrap(err, "failed to validate analyzer"))}, nil
 	}
 
-	nodeIDs := snmanager.StaticStreamingNodeManager.GetStreamingQueryNodeIDs().Collect()
-
-	if len(nodeIDs) == 0 {
-		return &querypb.ValidateAnalyzerResponse{Status: merr.Status(merr.WrapErrServiceUnavailable("failed to validate analyzer, no delegator"))}, nil
+	infos := make([]*streamingpb.StreamingAnalyzerInfo, 0, len(req.GetAnalyzerInfos()))
+	for _, info := range req.GetAnalyzerInfos() {
+		infos = append(infos, &streamingpb.StreamingAnalyzerInfo{Params: info.GetParams(), Field: info.GetField(), Name: info.GetName()})
 	}
-
-	idx := s.nodeIdx.Inc() % uint32(len(nodeIDs))
-	resp, err := s.cluster.ValidateAnalyzer(ctx, nodeIDs[idx], req)
+	resp, err := streaming.WAL().AnalyzerClient().ValidateAnalyzer(ctx, &streamingpb.StreamingNodeValidateAnalyzerRequest{AnalyzerInfos: infos})
 	if err != nil {
 		return &querypb.ValidateAnalyzerResponse{Status: merr.Status(err)}, nil
 	}
-	return resp, nil
+	return &querypb.ValidateAnalyzerResponse{Status: merr.Success(), ResourceIds: resp.GetResourceIds()}, nil
 }
 
 func (s *Server) ComputePhraseMatchSlop(ctx context.Context, req *querypb.ComputePhraseMatchSlopRequest) (*querypb.ComputePhraseMatchSlopResponse, error) {
@@ -1247,28 +845,24 @@ func (s *Server) ComputePhraseMatchSlop(ctx context.Context, req *querypb.Comput
 	return resp, nil
 }
 
-// ManualUpdateCurrentTarget is used to manually update the current target for TruncateCollection
-func (s *Server) ManualUpdateCurrentTarget(ctx context.Context, collectionID int64) error {
-	mlog.Info(context.TODO(), "manual update current target request received")
+// Without an outstanding refresh fence the normal load progress applies.
+func (s *Server) qviewsRefreshProgress(ctx context.Context, collectionID, loadPercentage int64) (int64, error) {
+	return s.qviewsRefreshProgressInResourceGroup(ctx, collectionID, loadPercentage, "")
+}
 
-	if err := merr.CheckHealthy(s.State()); err != nil {
-		mlog.Warn(context.TODO(), "failed to manual update current target", mlog.Err(err))
-		return err
+func (s *Server) qviewsRefreshProgressInResourceGroup(ctx context.Context, collectionID, loadPercentage int64, resourceGroup string) (int64, error) {
+	version, ok := s.qviewsRuntime.refreshVersions.Load(collectionID)
+	if !ok {
+		return loadPercentage, nil
 	}
-
-	// Check if collection is loaded
-	percentage := s.meta.CalculateLoadPercentage(ctx, collectionID)
-	if percentage < 0 {
-		mlog.Info(context.TODO(), "collection not loaded, skip ManualUpdateCurrentTarget")
-		return nil
-	}
-
-	err := job.WaitCurrentTargetUpdated(ctx, s.targetObserver, collectionID)
+	collection, err := s.broker.DescribeCollection(ctx, collectionID)
 	if err != nil {
-		mlog.Warn(context.TODO(), "failed to wait current target updated", mlog.Err(err))
-		return err
+		return 0, err
 	}
-
-	mlog.Info(context.TODO(), "manual update current target done")
-	return nil
+	progress := loadstatus.GetAtVersionsInResourceGroup(s.qviewsRuntime.loadConfigStore, s.qviewsRuntime.shardViewRegistry,
+		collectionID, collection.GetVirtualChannelNames(), collection.GetSchema().GetVersion(), version.(qviews.DataVersion), resourceGroup)
+	if current, ok := s.qviewsRuntime.refreshVersions.Load(collectionID); !ok || current != version {
+		return 0, nil
+	}
+	return progress.Percentage(), nil
 }

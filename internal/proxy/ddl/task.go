@@ -28,7 +28,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/proxy/channelmgr"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/function/validator"
@@ -38,7 +37,9 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/externalspec"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -101,60 +102,32 @@ func validateTextStorageV3Enabled(schema *schemapb.CollectionSchema) error {
 	return nil
 }
 
-// validateAddFunctionRequiresStorageV3 rejects adding a function to an existing collection
-// unless the compaction infrastructure that backfills its output field into pre-existing
-// sealed segments is enabled. The new function-output field is materialized only by
-// compaction (bump_schema_version compaction requires a StorageV3 segment):
-//   - common.storage.useLoonFFI: StorageV3 mode (bump works only on V3 segments; TEXT needs V3).
-//   - dataCoord.compaction.bumpSchemaVersion.enabled: the bumpSchemaVersionPolicy that directly
-//     backfills pre-existing V3 segments; it defaults to false, and there is no direct trigger
-//     on the add-function DDL, so without it an already-V3 old segment never receives the output.
-//   - dataCoord.compaction.storageVersion.enabled: the storageVersionUpgradePolicy that first
-//     mix-upgrades a pre-existing V2 segment to V3 so it can be bumped.
-//
-// Without all three, the DDL would succeed while old rows silently never get the function output.
-// New writes always compute the function output at flush, so create_collection with a function is
-// unaffected; this guard applies only to add-function on an existing collection. See issue #51167.
-func validateAddFunctionRequiresStorageV3() error {
-	if !paramtable.Get().CommonCfg.UseLoonFFI.GetAsBool() {
-		return merr.WrapErrParameterInvalidMsg("adding a function field requires StorageV3; enable common.storage.useLoonFFI")
-	}
-	if !paramtable.Get().DataCoordCfg.BumpSchemaVersionCompactionEnabled.GetAsBool() {
-		return merr.WrapErrParameterInvalidMsg("adding a function field requires schema-bump compaction to backfill existing segments; enable dataCoord.compaction.bumpSchemaVersion.enabled")
-	}
-	if !paramtable.Get().DataCoordCfg.StorageVersionCompactionEnabled.GetAsBool() {
-		return merr.WrapErrParameterInvalidMsg("adding a function field requires the storage-version upgrade compaction; enable dataCoord.compaction.storageVersion.enabled")
+// validateNoBlobField rejects requests on a collection with a BLOB field.
+// Storage and segcore cannot write or load BLOB yet (#53859), so writes,
+// loads, searches, queries and deletes fail here instead of further down.
+func validateNoBlobField(schema *schemapb.CollectionSchema) error {
+	if typeutil.HasBlobField(schema) {
+		return merr.WrapErrParameterInvalidMsg("collection %s has a BLOB field; BLOB is experimental and collections with it cannot be written, loaded, searched, queried or deleted from yet", schema.GetName())
 	}
 	return nil
 }
 
-// validateAddFunctionInputNotText rejects adding a BM25/MinHash function whose input is a
-// TEXT field. TEXT columns are stored as binary LOB references, so when the async backfill
-// compaction materializes the function output for pre-existing segments it reads the input
-// back as *array.Binary and hard-fails in stringInputsFromRecord ("cannot materialize bm25
-// from text binary values without lob decoding"); the add-function DDL would return success
-// while the backfill silently fails and old rows never get the output. Reject it up front
-// (fail-fast). VarChar inputs stay allowed, and create_collection with such a function is
-// unaffected -- its output is computed at flush from the raw text. Distinct from the
-// storage-version gate (validateAddFunctionRequiresStorageV3): this is a request-content
-// input-type constraint, not an environment/config check. See issue #51167.
-func validateAddFunctionInputNotText(schema *schemapb.CollectionSchema, function *schemapb.FunctionSchema) error {
-	switch function.GetType() {
-	case schemapb.FunctionType_BM25, schemapb.FunctionType_MinHash:
-	default:
-		// Only BM25/MinHash are materialized from string input during backfill.
+// rejectBlobFieldOnLoadedCollection rejects adding a BLOB field to a loaded
+// collection, because query nodes cannot load BLOB yet (#53859).
+func rejectBlobFieldOnLoadedCollection(ctx context.Context, metaCache Cache, mc types.MixCoordClient, dbName string, collectionName string, field *schemapb.FieldSchema) error {
+	if !typeutil.IsBlobType(field.GetDataType()) {
 		return nil
 	}
-	fieldByName := make(map[string]*schemapb.FieldSchema, len(schema.GetFields()))
-	for _, f := range schema.GetFields() {
-		fieldByName[f.GetName()] = f
+	collID, err := metaCache.GetCollectionID(ctx, dbName, collectionName)
+	if err != nil {
+		return err
 	}
-	for _, name := range function.GetInputFieldNames() {
-		if f, ok := fieldByName[name]; ok && f.GetDataType() == schemapb.DataType_Text {
-			return merr.WrapErrParameterInvalidMsg(
-				"adding a %s function with a TEXT input field (%s) is not supported: its output cannot be backfilled into existing segments; use a VARCHAR input field",
-				function.GetType().String(), name)
-		}
+	loaded, err := isCollectionLoaded(ctx, mc, collID)
+	if err != nil {
+		return err
+	}
+	if loaded {
+		return merr.WrapErrCollectionLoaded(collectionName, "cannot add BLOB field %s to a loaded collection", field.GetName())
 	}
 	return nil
 }
@@ -210,12 +183,12 @@ func (t *CreateCollectionTask) OnEnqueue() error {
 	return nil
 }
 
-func (t *CreateCollectionTask) validatePartitionKey(ctx context.Context) error {
+func (t *CreateCollectionTask) validatePartitionKey(ctx context.Context, schema *schemapb.CollectionSchema) error {
 	idx := -1
-	for i, field := range t.schema.Fields {
+	for i, field := range schema.Fields {
 		if field.GetIsPartitionKey() {
 			if idx != -1 {
-				return merr.WrapErrParameterInvalidMsg("there are more than one partition key, field name = %s, %s", t.schema.Fields[idx].Name, field.Name)
+				return merr.WrapErrParameterInvalidMsg("there are more than one partition key, field name = %s, %s", schema.Fields[idx].Name, field.Name)
 			}
 
 			if field.GetIsPrimaryKey() {
@@ -255,7 +228,7 @@ func (t *CreateCollectionTask) validatePartitionKey(ctx context.Context) error {
 	}
 
 	// Fields in StructArrayFields should not be partition key
-	for _, field := range t.schema.StructArrayFields {
+	for _, field := range schema.StructArrayFields {
 		for _, subField := range field.Fields {
 			if subField.GetIsPartitionKey() {
 				return merr.WrapErrCollectionIllegalSchema(t.CollectionName,
@@ -378,10 +351,25 @@ func (t *CreateCollectionTask) PreExecute(ctx context.Context) error {
 	t.schema = &schemapb.CollectionSchema{}
 	err := proto.Unmarshal(t.Schema, t.schema)
 	if err != nil {
-		return err
+		return merr.WrapErrParameterInvalidErr(err, "failed to parse schema for collection %s", t.GetCollectionName())
 	}
 	t.schema.AutoID = false
 	t.schema.DbName = t.GetDbName()
+
+	if t.schema.GetEnableNamespace() {
+		return merr.WrapErrParameterInvalidMsg("enable_namespace is not supported")
+	}
+
+	// With preserve_field_ids the schema may carry the dynamic field only for
+	// its source field ID. It is not a user field.
+	preserveFieldIDs := isPreserveFieldIDs(t.GetProperties())
+	var preservedSystemFields []*schemapb.FieldSchema
+	if preserveFieldIDs {
+		preservedSystemFields, err = takePreservedSystemFields(t.schema, t.GetProperties())
+		if err != nil {
+			return err
+		}
+	}
 
 	disableCheck, err := common.IsDisableFuncRuntimeCheck(t.GetProperties()...)
 	if err != nil {
@@ -403,6 +391,11 @@ func (t *CreateCollectionTask) PreExecute(ctx context.Context) error {
 	}
 	if err := typeutil.NormalizeAndValidateExternalCollectionSchema(t.schema); err != nil {
 		return err
+	}
+	if t.schema.GetExternalSource() != "" {
+		if err := externalspec.ValidateSourceAndSpec(t.schema.GetExternalSource(), t.schema.GetExternalSpec(), paramtable.Get().CommonCfg.CredentialBrokerPolicy()); err != nil {
+			return err
+		}
 	}
 	if err := validateTextStorageV3Enabled(t.schema); err != nil {
 		return err
@@ -428,7 +421,7 @@ func (t *CreateCollectionTask) PreExecute(ctx context.Context) error {
 		return merr.WrapErrParameterInvalidMsg("maximum vector field's number should be limited to %d", paramtable.Get().ProxyCfg.MaxVectorFieldNum.GetAsInt())
 	}
 
-	if vectorFields == 0 {
+	if vectorFields == 0 && !paramtable.Get().CommonCfg.EnableCollectionWithoutVector.GetAsBool() {
 		return merr.WrapErrParameterInvalidMsg("schema does not contain vector field")
 	}
 
@@ -479,8 +472,7 @@ func (t *CreateCollectionTask) PreExecute(ctx context.Context) error {
 		return err
 	}
 
-	// validate partition key mode
-	if err := t.validatePartitionKey(ctx); err != nil {
+	if err := t.validatePartitionKey(ctx, t.schema); err != nil {
 		return err
 	}
 
@@ -491,16 +483,6 @@ func (t *CreateCollectionTask) PreExecute(ctx context.Context) error {
 
 	// validate query mode
 	if err := common.ValidateQueryMode(t.GetProperties()...); err != nil {
-		return err
-	}
-
-	// validate namespace sharding
-	if err := common.ValidateNamespaceShardingEnabled(t.GetProperties()...); err != nil {
-		return err
-	}
-
-	// validate row level security
-	if err := common.ValidateRLSProperties(t.GetProperties()...); err != nil {
 		return err
 	}
 
@@ -542,7 +524,22 @@ func (t *CreateCollectionTask) PreExecute(ctx context.Context) error {
 	}
 
 	for _, structArrayField := range t.schema.StructArrayFields {
+		for _, field := range structArrayField.GetFields() {
+			if err := schemautil.RejectStructSubFieldOriginParams(field); err != nil {
+				return err
+			}
+			if err := schemautil.ValidateStructSubFieldTextMatchMarker(field); err != nil {
+				return err
+			}
+		}
 		if err := ValidateStructArrayField(structArrayField, t.schema); err != nil {
+			return err
+		}
+	}
+	// Legacy backups restored via preserve_field_ids=true retain only the
+	// marker state present in the schema; marked children were validated above.
+	if !preserveFieldIDs {
+		if err := schemautil.ValidateStructSubFieldsTextMatch(t.schema.GetStructArrayFields()); err != nil {
 			return err
 		}
 	}
@@ -571,6 +568,7 @@ func (t *CreateCollectionTask) PreExecute(ctx context.Context) error {
 		return err
 	}
 
+	t.schema.Fields = append(t.schema.Fields, preservedSystemFields...)
 	t.Schema, err = proto.Marshal(t.schema)
 	if err != nil {
 		return err
@@ -647,7 +645,7 @@ func (t *AddCollectionFieldTask) PreExecute(ctx context.Context) error {
 
 	t.fieldSchema = &schemapb.FieldSchema{}
 	if err := proto.Unmarshal(t.GetSchema(), t.fieldSchema); err != nil {
-		return err
+		return merr.WrapErrParameterInvalidErr(err, "failed to parse field schema for collection %s", t.GetCollectionName())
 	}
 	if err := validateAddFieldRequest(t.oldSchema, t.fieldSchema); err != nil {
 		return err
@@ -658,6 +656,9 @@ func (t *AddCollectionFieldTask) PreExecute(ctx context.Context) error {
 		return merr.WrapErrParameterInvalidMsg("added field must be nullable, please check it, field name = %s", t.fieldSchema.GetName())
 	}
 	if err := ValidateField(t.fieldSchema, t.oldSchema); err != nil {
+		return err
+	}
+	if err := rejectBlobFieldOnLoadedCollection(ctx, t.GetMetaCache(), t.mixCoord, t.GetDbName(), t.GetCollectionName(), t.fieldSchema); err != nil {
 		return err
 	}
 	mlog.Info(context.TODO(), "PreExecute addField task done", mlog.Any("field schema", t.fieldSchema))
@@ -768,8 +769,15 @@ func validateAddStructFieldRequest(schema *schemapb.CollectionSchema, structFiel
 	if err := validateFieldName(structFieldSchema.GetName()); err != nil {
 		return err
 	}
-	if funcutil.SliceContain([]string{common.RowIDFieldName, common.TimeStampFieldName, common.MetaFieldName, common.NamespaceFieldName, common.VirtualPKFieldName}, structFieldSchema.GetName()) {
+	if funcutil.SliceContain([]string{common.RowIDFieldName, common.TimeStampFieldName, common.MetaFieldName, common.VirtualPKFieldName}, structFieldSchema.GetName()) {
 		return merr.WrapErrParameterInvalidMsg("not support to add system field, field name = %s", structFieldSchema.GetName())
+	}
+	if typeutil.NewStorageColumnResolver(schema).IsMilvusTable() {
+		if structFieldSchema.GetExternalField() == "" {
+			return merr.WrapErrParameterInvalidMsg("struct field '%s' in external collection %s must have external_field mapping", structFieldSchema.GetName(), schema.GetName())
+		}
+	} else if structFieldSchema.GetExternalField() != "" {
+		return merr.WrapErrParameterInvalidMsg("external_field is not supported for struct field in non-external collection %s", schema.GetName())
 	}
 	if err := validateStructArrayField(structFieldSchema, schema); err != nil {
 		return err
@@ -801,7 +809,10 @@ func validateAddStructFieldRequest(schema *schemapb.CollectionSchema, structFiel
 
 func validateAddStructSubFieldProperties(structFieldSchema *schemapb.StructArrayFieldSchema) error {
 	for _, subField := range structFieldSchema.GetFields() {
-		if funcutil.SliceContain([]string{common.RowIDFieldName, common.TimeStampFieldName, common.MetaFieldName, common.NamespaceFieldName, common.VirtualPKFieldName}, subField.GetName()) {
+		if err := schemautil.RejectInternalFieldTypeParams(subField); err != nil {
+			return err
+		}
+		if funcutil.SliceContain([]string{common.RowIDFieldName, common.TimeStampFieldName, common.MetaFieldName, common.VirtualPKFieldName}, subField.GetName()) {
 			return merr.WrapErrParameterInvalidMsg("not support to add system field, field name = %s", subField.GetName())
 		}
 		if subField.GetIsPrimaryKey() {
@@ -824,6 +835,9 @@ func validateAddStructSubFieldProperties(structFieldSchema *schemapb.StructArray
 		}
 		if subField.GetExternalField() != "" {
 			return merr.WrapErrParameterInvalidMsg("add struct field operation does not support external field mapping, field name = %s", subField.GetName())
+		}
+		if err := schemautil.ValidateStructSubFieldTextMatch(subField); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -924,7 +938,7 @@ func validateAddFieldRequest(schema *schemapb.CollectionSchema, newFieldSchema *
 	if newFieldSchema.GetDataType() == schemapb.DataType_Text && newFieldSchema.GetDefaultValue() != nil {
 		return merr.WrapErrParameterInvalidMsg("default value is not supported when adding TEXT field, field name = %s", newFieldSchema.GetName())
 	}
-	if funcutil.SliceContain([]string{common.RowIDFieldName, common.TimeStampFieldName, common.MetaFieldName, common.NamespaceFieldName, common.VirtualPKFieldName}, newFieldSchema.GetName()) {
+	if funcutil.SliceContain([]string{common.RowIDFieldName, common.TimeStampFieldName, common.MetaFieldName, common.VirtualPKFieldName}, newFieldSchema.GetName()) {
 		return merr.WrapErrParameterInvalidMsg("not support to add system field, field name = %s", newFieldSchema.GetName())
 	}
 	if newFieldSchema.GetIsPrimaryKey() {
@@ -1062,6 +1076,12 @@ func (t *AlterCollectionSchemaTask) preExecuteAdd(ctx context.Context) error {
 	}
 
 	if plan.HasField() {
+		if plan.Kind == schemautil.AlterSchemaAddStructSubField {
+			if err := validateAddStructSubFieldRequest(t.oldSchema, plan); err != nil {
+				return err
+			}
+			return nil
+		}
 		if err := validateAddFieldRequest(t.oldSchema, plan.Field); err != nil {
 			return err
 		}
@@ -1073,11 +1093,11 @@ func (t *AlterCollectionSchemaTask) preExecuteAdd(ctx context.Context) error {
 			if !plan.Field.GetNullable() {
 				return merr.WrapErrParameterInvalidMsg(fmt.Sprintf("added field must be nullable, please check it, field name = %s", plan.Field.GetName()))
 			}
-			return nil
+			return rejectBlobFieldOnLoadedCollection(ctx, t.GetMetaCache(), t.mixCoord, t.GetDbName(), t.GetCollectionName(), plan.Field)
 		}
 	}
 	if plan.HasFunction() {
-		if err := validateAddFunctionRequiresStorageV3(); err != nil {
+		if err := schemautil.ValidateAddFunctionRequiresStorageV3(); err != nil {
 			return err
 		}
 		if err := schemautil.ValidateAlterSchemaAddFunctionPlan(plan); err != nil {
@@ -1121,7 +1141,7 @@ func (t *AlterCollectionSchemaTask) preExecuteAdd(ctx context.Context) error {
 		mergedSchema.Fields = append(mergedSchema.Fields, proto.Clone(plan.Field).(*schemapb.FieldSchema))
 	}
 	mergedSchema.Functions = append(mergedSchema.Functions, plan.Function)
-	if err := validateAddFunctionInputNotText(mergedSchema, plan.Function); err != nil {
+	if err := schemautil.ValidateAddFunctionInputNotText(mergedSchema, plan.Function); err != nil {
 		return err
 	}
 	if err := validator.ValidateFunction(mergedSchema, plan.Function.GetName(), false); err != nil {
@@ -1129,6 +1149,107 @@ func (t *AlterCollectionSchemaTask) preExecuteAdd(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+func validateAddStructSubFieldRequest(schema *schemapb.CollectionSchema, plan *schemautil.AlterSchemaAddPlan) error {
+	structPath, field := plan.StructPath, plan.Field
+	var parent *schemapb.StructArrayFieldSchema
+	for _, structField := range schema.GetStructArrayFields() {
+		if structField.GetName() == structPath {
+			parent = structField
+			break
+		}
+	}
+	if parent == nil {
+		return merr.WrapErrParameterInvalidMsg("struct field %q not found", structPath)
+	}
+
+	rawName := plan.SubFieldName()
+	if err := validateFieldName(rawName); err != nil {
+		return err
+	}
+	storedName := typeutil.ConcatStructFieldName(structPath, rawName)
+	// The new sub-field is stored as s[x], so against other containers (top
+	// level fields, structs, and sub-fields of other structs) only that full
+	// name can clash: s[id] next to a top-level id and s[s] in struct s are
+	// valid, as they are at create collection and when a whole struct is
+	// added. The short name clashes only with a sibling in the same struct.
+	for _, existing := range schema.GetFields() {
+		if existing.GetName() == storedName {
+			return merr.WrapErrParameterInvalidMsg("duplicated field name %s", storedName)
+		}
+	}
+	for _, structField := range schema.GetStructArrayFields() {
+		if structField.GetName() == storedName {
+			return merr.WrapErrParameterInvalidMsg("duplicated field name %s", storedName)
+		}
+		if structField.GetName() != structPath {
+			continue
+		}
+		for _, existing := range structField.GetFields() {
+			if existing.GetName() == rawName || storedStructSubFieldName(structPath, existing.GetName()) == storedName {
+				return merr.WrapErrParameterInvalidMsg("duplicated field name %s", rawName)
+			}
+		}
+	}
+	if !field.GetElementNullable() {
+		return merr.WrapErrParameterInvalidMsg("added sub-field %q of struct field %q must set element_nullable=true", field.GetName(), structPath)
+	}
+	if err := schemautil.FillAddedStructSubFieldMaxCapacity(parent, field); err != nil {
+		return err
+	}
+	if field.GetIsDynamic() {
+		return merr.WrapErrParameterInvalidMsg("cannot add struct sub-field %q with a protected role", field.GetName())
+	}
+	newField := proto.Clone(field).(*schemapb.FieldSchema)
+	newField.Name = rawName
+	if typeutil.IsExternalCollection(schema) {
+		allowShortName := !typeutil.NewStorageColumnResolver(schema).IsMilvusTable()
+		mapping, err := schemautil.NormalizeExternalStructSubFieldMapping(parent, rawName, field.GetExternalField(), allowShortName)
+		if err != nil {
+			return err
+		}
+		field.ExternalField = mapping
+		newField.ExternalField = ""
+	}
+	if err := validateAddStructSubFieldProperties(&schemapb.StructArrayFieldSchema{Fields: []*schemapb.FieldSchema{newField}}); err != nil {
+		return err
+	}
+	if typeutil.GetTotalFieldsNum(schema)+1 > paramtable.Get().ProxyCfg.MaxFieldNum.GetAsInt() {
+		return merr.WrapErrParameterInvalidMsg("maximum field's number should be limited to %d", paramtable.Get().ProxyCfg.MaxFieldNum.GetAsInt())
+	}
+	if typeutil.IsVectorType(field.GetDataType()) && len(typeutil.GetVectorFieldSchemas(schema))+1 > paramtable.Get().ProxyCfg.MaxVectorFieldNum.GetAsInt() {
+		return merr.WrapErrParameterInvalidMsg("maximum vector field's number should be limited to %d", paramtable.Get().ProxyCfg.MaxVectorFieldNum.GetAsInt())
+	}
+
+	mergedParent := proto.Clone(parent).(*schemapb.StructArrayFieldSchema)
+	for _, sibling := range mergedParent.GetFields() {
+		prefix := structPath + "["
+		if name, ok := strings.CutPrefix(sibling.GetName(), prefix); ok {
+			if stripped, valid := strings.CutSuffix(name, "]"); valid {
+				sibling.Name = stripped
+			}
+		}
+	}
+	mergedParent.Fields = append(mergedParent.Fields, newField)
+	if err := ValidateStructArrayField(mergedParent, schema); err != nil {
+		return err
+	}
+	field.Nullable = newField.Nullable
+	if newField.GetTypeSchema() != nil {
+		field.TypeSchema = newField.GetTypeSchema()
+	}
+	mergedSchema := proto.Clone(schema).(*schemapb.CollectionSchema)
+	for i, structField := range mergedSchema.GetStructArrayFields() {
+		if structField.GetName() == structPath {
+			mergedSchema.StructArrayFields[i].Fields = append(mergedSchema.StructArrayFields[i].Fields, proto.Clone(field).(*schemapb.FieldSchema))
+			break
+		}
+	}
+	if err := typeutil.ValidateExternalCollectionResolvedSchema(mergedSchema); err != nil {
+		return err
+	}
+	return validateTextStorageV3Enabled(mergedSchema)
 }
 
 func (t *AlterCollectionSchemaTask) preExecuteDrop(ctx context.Context) error {
@@ -1144,17 +1265,14 @@ func (t *AlterCollectionSchemaTask) preExecuteDrop(ctx context.Context) error {
 				return validateDropField(t.oldSchema, f.Name)
 			}
 		}
-		// Struct array field and its sub-fields share the FieldID namespace but
-		// live outside schema.Fields. Route struct-level drops to the normal
-		// by-name path; sub-field drops are not supported in this change.
+		// Struct array fields and sub-fields share the FieldID namespace.
 		for _, sf := range t.oldSchema.StructArrayFields {
 			if sf.FieldID == id.FieldId {
 				return validateDropField(t.oldSchema, sf.Name)
 			}
 			for _, sub := range sf.Fields {
 				if sub.FieldID == id.FieldId {
-					return merr.WrapErrParameterInvalidMsg(
-						"cannot drop sub-field of struct array field: %s.%s", sf.Name, sub.Name)
+					return validateDropStructSubField(t.oldSchema, sf, sub)
 				}
 			}
 		}
@@ -1184,17 +1302,14 @@ func validateDropField(schema *schemapb.CollectionSchema, fieldName string) erro
 		return merr.WrapErrParameterInvalidMsg("field name is empty")
 	}
 
-	// Struct array fields share the name namespace with top-level fields but
-	// live in schema.StructArrayFields. Dropping the whole struct is allowed;
-	// dropping a single sub-field is not (no symmetric add-sub-field support).
+	// Struct array fields share the name namespace with top-level fields.
 	for _, sf := range schema.StructArrayFields {
 		if sf.Name == fieldName {
 			return validateDropStructArrayField(schema, sf)
 		}
 		for _, sub := range sf.Fields {
-			if sub.Name == fieldName {
-				return merr.WrapErrParameterInvalidMsg(
-					"cannot drop sub-field of struct array field: %s.%s", sf.Name, fieldName)
+			if storedStructSubFieldName(sf.GetName(), sub.GetName()) == fieldName {
+				return validateDropStructSubField(schema, sf, sub)
 			}
 		}
 	}
@@ -1218,7 +1333,7 @@ func validateDropField(schema *schemapb.CollectionSchema, fieldName string) erro
 	}
 
 	// Check: cannot drop system fields
-	if funcutil.SliceContain([]string{common.RowIDFieldName, common.TimeStampFieldName, common.MetaFieldName, common.NamespaceFieldName}, fieldName) {
+	if funcutil.SliceContain([]string{common.RowIDFieldName, common.TimeStampFieldName, common.MetaFieldName}, fieldName) {
 		return merr.WrapErrParameterInvalidMsg("cannot drop system field: %s", fieldName)
 	}
 
@@ -1245,7 +1360,7 @@ func validateDropField(schema *schemapb.CollectionSchema, fieldName string) erro
 	// Check: cannot drop the last vector field. GetVectorFieldSchemas counts
 	// vectors in both top-level Fields and StructArrayField sub-fields.
 	if typeutil.IsVectorType(targetField.DataType) {
-		if len(typeutil.GetVectorFieldSchemas(schema)) <= 1 {
+		if len(typeutil.GetVectorFieldSchemas(schema)) <= 1 && !paramtable.Get().CommonCfg.EnableCollectionWithoutVector.GetAsBool() {
 			return merr.WrapErrParameterInvalidMsg("cannot drop the last vector field: %s", fieldName)
 		}
 	}
@@ -1264,6 +1379,44 @@ func validateDropField(schema *schemapb.CollectionSchema, fieldName string) erro
 		}
 	}
 
+	return nil
+}
+
+func validateDropStructSubField(schema *schemapb.CollectionSchema, parent *schemapb.StructArrayFieldSchema, sub *schemapb.FieldSchema) error {
+	storedName := storedStructSubFieldName(parent.GetName(), sub.GetName())
+	if len(parent.GetFields()) <= 1 {
+		return merr.WrapErrParameterInvalidMsg("cannot drop the last sub-field %q of struct field %q, drop the struct field instead", storedName, parent.GetName())
+	}
+	// The struct must keep an original sub-field; rootcoord enforces the same
+	// rule in schema evolution.
+	remaining := make([]*schemapb.FieldSchema, 0, len(parent.GetFields())-1)
+	for _, field := range parent.GetFields() {
+		if field.GetFieldID() != sub.GetFieldID() {
+			remaining = append(remaining, field)
+		}
+	}
+	if err := schemautil.CheckStructKeepsOriginalSubField(parent.GetName(), storedName, remaining); err != nil {
+		return err
+	}
+	if sub.GetIsPrimaryKey() || sub.GetAutoID() || sub.GetIsPartitionKey() || sub.GetIsClusteringKey() || sub.GetIsDynamic() || sub.GetIsFunctionOutput() || sub.GetExternalField() != "" {
+		return merr.WrapErrParameterInvalidMsg("cannot drop struct sub-field %q with a protected role", sub.GetName())
+	}
+	if typeutil.IsVectorType(sub.GetDataType()) && len(typeutil.GetVectorFieldSchemas(schema)) <= 1 &&
+		!paramtable.Get().CommonCfg.EnableCollectionWithoutVector.GetAsBool() {
+		return merr.WrapErrParameterInvalidMsg("cannot drop the last vector field: %s", storedName)
+	}
+	for _, fn := range schema.GetFunctions() {
+		for _, name := range fn.GetInputFieldNames() {
+			if name == storedName {
+				return merr.WrapErrParameterInvalidMsg("field is referenced by function %s as input, drop function first", fn.GetName())
+			}
+		}
+		for _, name := range fn.GetOutputFieldNames() {
+			if name == storedName {
+				return merr.WrapErrParameterInvalidMsg("field is referenced by function %s as output, drop function first", fn.GetName())
+			}
+		}
+	}
 	return nil
 }
 
@@ -1298,7 +1451,7 @@ func validateDropStructArrayField(schema *schemapb.CollectionSchema, sf *schemap
 			removedVectors++
 		}
 	}
-	if removedVectors >= len(typeutil.GetVectorFieldSchemas(schema)) {
+	if removedVectors > 0 && removedVectors >= len(typeutil.GetVectorFieldSchemas(schema)) && !paramtable.Get().CommonCfg.EnableCollectionWithoutVector.GetAsBool() {
 		return merr.WrapErrParameterInvalidMsg(
 			"cannot drop struct array field %s: it would leave no vector field in the collection",
 			sf.GetName())
@@ -1338,7 +1491,7 @@ func validateDropFunction(schema *schemapb.CollectionSchema, functionName string
 			removedVectors++
 		}
 	}
-	if removedVectors >= len(typeutil.GetVectorFieldSchemas(schema)) {
+	if removedVectors > 0 && removedVectors >= len(typeutil.GetVectorFieldSchemas(schema)) && !paramtable.Get().CommonCfg.EnableCollectionWithoutVector.GetAsBool() {
 		return merr.WrapErrParameterInvalidMsg(
 			"cannot drop function %s: it would leave no vector field in the collection",
 			functionName)
@@ -1353,7 +1506,6 @@ type DropCollectionTask struct {
 	ctx      context.Context
 	mixCoord types.MixCoordClient
 	result   *commonpb.Status
-	chMgr    channelmgr.ChannelsMgr
 }
 
 func (t *DropCollectionTask) TraceCtx() context.Context {
@@ -1431,7 +1583,6 @@ type TruncateCollectionTask struct {
 	ctx      context.Context
 	mixCoord types.MixCoordClient
 	result   *milvuspb.TruncateCollectionResponse
-	chMgr    channelmgr.ChannelsMgr
 }
 
 func (t *TruncateCollectionTask) TraceCtx() context.Context {
@@ -1589,9 +1740,10 @@ type DescribeCollectionTask struct {
 	baseTask
 	Condition
 	*milvuspb.DescribeCollectionRequest
-	ctx      context.Context
-	mixCoord types.MixCoordClient
-	result   *milvuspb.DescribeCollectionResponse
+	ctx              context.Context
+	mixCoord         types.MixCoordClient
+	result           *milvuspb.DescribeCollectionResponse
+	internalMetadata bool
 }
 
 func (t *DescribeCollectionTask) TraceCtx() context.Context {
@@ -1654,7 +1806,11 @@ func (t *DescribeCollectionTask) Execute(ctx context.Context) error {
 		DbName:               t.GetDbName(),
 	}
 
-	ctx = DescribeCollectionRPCContext(ctx)
+	if t.internalMetadata {
+		ctx = describeCollectionMetadataContext(ctx)
+	} else {
+		ctx = DescribeCollectionRPCContext(ctx)
+	}
 	result, err := t.mixCoord.DescribeCollection(ctx, t.DescribeCollectionRequest)
 	if err != nil {
 		return err
@@ -1664,6 +1820,9 @@ func (t *DescribeCollectionTask) Execute(ctx context.Context) error {
 		t.result.Status = DescribeCollectionErrorStatus(
 			merr.Error(result.GetStatus()), t.GetDbName(), t.GetCollectionName())
 		return nil
+	}
+	if t.internalMetadata && result.GetDbName() == "" {
+		return merr.WrapErrServiceUnavailable("collection database is unavailable for visibility check")
 	}
 	if t.result.CollectionName == "" {
 		t.result.CollectionName = result.GetCollectionName()
@@ -1759,7 +1918,43 @@ func (t *ShowCollectionsTask) PreExecute(ctx context.Context) error {
 
 func (t *ShowCollectionsTask) Execute(ctx context.Context) error {
 	ctx = AppendUserInfoForRPC(ctx)
-	respFromRootCoord, err := t.mixCoord.ShowCollections(ctx, t.ShowCollectionsRequest)
+	request := t.ShowCollectionsRequest
+	var requestedIDs []UniqueID
+	if t.GetType() == milvuspb.ShowType_InMemory && len(t.CollectionNames) > 0 {
+		// Resolve names, which may be aliases, through the shared cache with
+		// the cluster identity, so that an absent collection fails the same
+		// way however the cache is warmed. Whether the caller may see the
+		// collection is decided below, by RootCoord, never by the cache.
+		metadataCtx := describeCollectionMetadataContext(ctx)
+		// 0 marks a name that resolves to no collection. It is reported below,
+		// in request order, exactly like a collection RootCoord does not list,
+		// so the first name that cannot be returned is the same whether a
+		// name is absent or only hidden from the caller. RootCoord is asked
+		// in both cases, so a failed listing fails both the same way.
+		requestedIDs = make([]UniqueID, len(t.CollectionNames))
+		collectionNames := make([]string, 0, len(t.CollectionNames))
+		for offset, collectionName := range t.CollectionNames {
+			collectionInfo, err := t.GetMetaCache().GetCollectionInfo(metadataCtx, t.GetDbName(), collectionName, 0)
+			if errors.Is(err, merr.ErrCollectionNotFound) {
+				// Select the name as given, so that the selection is never
+				// empty: an empty one lists every collection. A collection
+				// listed under it still matches no requested ID.
+				collectionNames = append(collectionNames, collectionName)
+				continue
+			}
+			if err != nil {
+				mlog.Debug(ctx, "Failed to get collection id.", mlog.String("collectionName", collectionName),
+					mlog.Int64("requestID", t.Base.MsgID), mlog.String("requestType", "showCollections"))
+				return err
+			}
+			requestedIDs[offset] = collectionInfo.CollID
+			collectionNames = append(collectionNames, collectionInfo.Schema.GetName())
+		}
+		// RootCoord selects by collection name, not by alias.
+		request = proto.Clone(request).(*milvuspb.ShowCollectionsRequest)
+		request.CollectionNames = collectionNames
+	}
+	respFromRootCoord, err := t.mixCoord.ShowCollections(ctx, request)
 	if err = merr.CheckRPCCall(respFromRootCoord, err); err != nil {
 		return err
 	}
@@ -1771,12 +1966,14 @@ func (t *ShowCollectionsTask) Execute(ctx context.Context) error {
 			IDs2Names[collectionID] = collectionName
 		}
 		collectionIDs := make([]UniqueID, 0)
-		for _, collectionName := range t.CollectionNames {
-			collectionID, err := t.GetMetaCache().GetCollectionID(ctx, t.GetDbName(), collectionName)
-			if err != nil {
-				mlog.Debug(ctx, "Failed to get collection id.", mlog.String("collectionName", collectionName),
+		for offset, collectionName := range t.CollectionNames {
+			collectionID := requestedIDs[offset]
+			// RootCoord lists only the collections the caller may see. Report
+			// any other one exactly as a collection that does not exist.
+			if _, ok := IDs2Names[collectionID]; collectionID == 0 || !ok {
+				mlog.Debug(ctx, "Collection is not listed for the caller.", mlog.String("collectionName", collectionName),
 					mlog.Int64("requestID", t.Base.MsgID), mlog.String("requestType", "showCollections"))
-				return err
+				return collectionNotFoundByName(t.GetDbName(), collectionName)
 			}
 			collectionIDs = append(collectionIDs, collectionID)
 			IDs2Names[collectionID] = collectionName
@@ -1852,6 +2049,17 @@ func (t *ShowCollectionsTask) Execute(ctx context.Context) error {
 
 func (t *ShowCollectionsTask) PostExecute(ctx context.Context) error {
 	return nil
+}
+
+// collectionNotFoundByName is the error the metadata cache returns for a name
+// that resolves to no collection: RootCoord's not-found error, marked as an
+// input error by the cache.
+func collectionNotFoundByName(dbName, collectionName string) error {
+	if dbName == "" {
+		dbName = util.DefaultDBName
+	}
+	return merr.WrapErrAsInputErrorWhen(merr.WrapErrCollectionNotFoundWithDB(dbName, collectionName),
+		merr.ErrCollectionNotFound)
 }
 
 type AlterCollectionTask struct {
@@ -2087,39 +2295,6 @@ func (t *AlterCollectionTask) PreExecute(ctx context.Context) error {
 		t.CollectionID = collectionID
 		return nil
 	}
-	requiresManageRLS := false
-	for _, property := range t.GetProperties() {
-		if property.GetKey() == common.RLSEnabledKey || property.GetKey() == common.RLSForceKey {
-			requiresManageRLS = true
-			break
-		}
-	}
-	if !requiresManageRLS {
-		for _, key := range t.GetDeleteKeys() {
-			if key == common.RLSEnabledKey || key == common.RLSForceKey {
-				requiresManageRLS = true
-				break
-			}
-		}
-	}
-	if requiresManageRLS {
-		if err := resolveCollectionInfo(); err != nil {
-			return err
-		}
-		canonicalDBName := collInfo.DBName
-		if canonicalDBName == "" {
-			canonicalDBName = t.GetDbName()
-		}
-		// The node is always injected by the composition root; white-box tests
-		// that build the task without a node run with authorization disabled,
-		// for which the root privilege check is a no-op anyway.
-		if t.node != nil {
-			if err := t.node.CheckManageRLSPrivilege(ctx, t.GetMetaCache(), t.AlterCollectionRequest,
-				canonicalDBName, collInfo.Schema.GetName()); err != nil {
-				return err
-			}
-		}
-	}
 
 	// External source/spec form an atomic tuple bound to the physical data
 	// layout. The only supported way to change them is RefreshExternalCollection,
@@ -2136,19 +2311,6 @@ func (t *AlterCollectionTask) PreExecute(ctx context.Context) error {
 			return merr.WrapErrParameterInvalidMsg(
 				"cannot delete %s; external source/spec are immutable post-create except via RefreshExternalCollection",
 				key)
-		}
-	}
-	if err := common.ValidateNamespaceShardingEnabledNotAltered(t.GetProperties(), t.GetDeleteKeys()); err != nil {
-		return err
-	}
-	if err := common.ValidateRLSProperties(t.GetProperties()...); err != nil {
-		return err
-	}
-	for _, key := range t.GetDeleteKeys() {
-		for _, expected := range []string{common.RLSEnabledKey, common.RLSForceKey} {
-			if strings.EqualFold(key, expected) && key != expected {
-				return merr.WrapErrParameterInvalidMsg("invalid property key %q, did you mean %q?", key, expected)
-			}
 		}
 	}
 
@@ -2464,7 +2626,7 @@ func validateAlterAnalyzerFieldParam(collSchema *schemapb.CollectionSchema, fiel
 		return merr.WrapErrParameterInvalidMsg("can not alter analyzer params for non-string field %s", fieldName)
 	}
 
-	if typeutil.CreateFieldSchemaHelper(field).EnableMatch() ||
+	if typeutil.IsTextMatchEnabled(field) ||
 		typeutil.IsBm25FunctionInputField(collSchema, field) ||
 		typeutil.IsMinHashFunctionInputField(collSchema, field) {
 		return merr.WrapErrParameterInvalidMsg(
@@ -2494,6 +2656,21 @@ func (t *AlterCollectionFieldTask) PreExecute(ctx context.Context) error {
 	}
 
 	t.Properties = updatePropertiesKeys(t.Properties)
+	keys := make([]string, 0, len(t.Properties)+len(t.DeleteKeys))
+	for _, prop := range t.Properties {
+		keys = append(keys, prop.GetKey())
+	}
+	for _, key := range t.DeleteKeys {
+		keys = append(keys, updateKey(key))
+	}
+	if err := schemautil.RejectInternalFieldTypeParamKeys(t.FieldName, keys...); err != nil {
+		return err
+	}
+	if target := schemautil.StructAlterTarget(collSchema.CollectionSchema, t.FieldName); target != "" {
+		if err := schemautil.ValidateStructFieldAlterKeys(target, t.FieldName, keys); err != nil {
+			return err
+		}
+	}
 	for _, prop := range t.Properties {
 		if !IsKeyAllowAlter(prop.Key) {
 			return merr.WrapErrParameterInvalidMsg("%s does not allow update in collection field param", prop.Key)
@@ -2533,20 +2710,18 @@ func (t *AlterCollectionFieldTask) PreExecute(ctx context.Context) error {
 
 		case common.MaxLengthKey:
 			IsStringType := false
-			fieldName := ""
 			for _, field := range collSchema.Fields {
 				if field.GetName() == t.FieldName && (typeutil.IsStringType(field.DataType) || typeutil.IsArrayContainStringElementType(field.DataType, field.ElementType)) {
 					IsStringType = true
-					fieldName = field.GetName()
 					break
 				}
 			}
 			if !IsStringType {
-				return merr.WrapErrParameterInvalidMsg("%s can not modify the maxlength for non-string types", fieldName)
+				return merr.WrapErrParameterInvalidMsg("%s can not modify the maxlength for non-string types", t.FieldName)
 			}
 			value, err := strconv.Atoi(prop.Value)
 			if err != nil {
-				return merr.WrapErrParameterInvalidMsg("%s should be an integer, but got %T", prop.Key, prop.Value)
+				return merr.WrapErrParameterInvalidErr(err, "the value for %s of field %s must be an integer", prop.Key, t.FieldName)
 			}
 
 			defaultMaxVarCharLength := paramtable.Get().ProxyCfg.MaxVarCharLength.GetAsInt64()
@@ -2555,21 +2730,19 @@ func (t *AlterCollectionFieldTask) PreExecute(ctx context.Context) error {
 			}
 		case common.MaxCapacityKey:
 			IsArrayType := false
-			fieldName := ""
 			for _, field := range collSchema.Fields {
 				if field.GetName() == t.FieldName && typeutil.IsArrayType(field.DataType) {
 					IsArrayType = true
-					fieldName = field.GetName()
 					break
 				}
 			}
 			if !IsArrayType {
-				return merr.WrapErrParameterInvalidMsg("%s can not modify the maxcapacity for non-array types", fieldName)
+				return merr.WrapErrParameterInvalidMsg("%s can not modify the maxcapacity for non-array types", t.FieldName)
 			}
 
 			maxCapacityPerRow, err := strconv.ParseInt(prop.Value, 10, 64)
 			if err != nil {
-				return merr.WrapErrParameterInvalidMsg("the value for %s of field %s must be an integer", common.MaxCapacityKey, fieldName)
+				return merr.WrapErrParameterInvalidErr(err, "the value for %s of field %s must be an integer", common.MaxCapacityKey, t.FieldName)
 			}
 			maxArrayCapacity := paramtable.Get().ProxyCfg.MaxArrayCapacity.GetAsInt64()
 			if maxCapacityPerRow > maxArrayCapacity || maxCapacityPerRow <= 0 {
@@ -3122,6 +3295,22 @@ func (t *LoadCollectionTask) GetLoadPriority() commonpb.LoadPriority {
 	return loadPriority
 }
 
+// TODO: remove once LoadCollectionRequest.FieldIndexID is replaced by multi-index LoadConfig.
+// fieldIndexIDByField builds the legacy one-index-per-field map, picking the smallest visible indexID per field.
+func fieldIndexIDByField(infos []*indexpb.IndexInfo) map[int64]int64 {
+	fieldIndexIDs := make(map[int64]int64)
+	for _, index := range infos {
+		if visible, _ := common.IsIndexVisible(index.GetIndexParams()...); !visible {
+			continue
+		}
+		fid := index.GetFieldID()
+		if cur, ok := fieldIndexIDs[fid]; !ok || index.GetIndexID() < cur {
+			fieldIndexIDs[fid] = index.GetIndexID()
+		}
+	}
+	return fieldIndexIDs
+}
+
 func (t *LoadCollectionTask) Execute(ctx context.Context) (err error) {
 	collID, err := t.GetMetaCache().GetCollectionID(ctx, t.GetDbName(), t.CollectionName)
 
@@ -3142,6 +3331,9 @@ func (t *LoadCollectionTask) Execute(ctx context.Context) (err error) {
 	if err := validateTextStorageV3Enabled(collSchema.CollectionSchema); err != nil {
 		return err
 	}
+	if err := validateNoBlobField(collSchema.CollectionSchema); err != nil {
+		return err
+	}
 	// prepare load field list
 	loadFields, err := collSchema.GetLoadFieldIDs(t.GetLoadFields(), t.GetSkipLoadDynamicField())
 	if err != nil {
@@ -3157,17 +3349,17 @@ func (t *LoadCollectionTask) Execute(ctx context.Context) (err error) {
 		err = merr.Error(indexResponse.GetStatus())
 	}
 	if err != nil {
-		if errors.Is(err, merr.ErrIndexNotFound) {
-			err = merr.WrapErrIndexNotFoundForCollection(t.GetCollectionName())
+		if !errors.Is(err, merr.ErrIndexNotFound) {
+			return err
 		}
-		return err
+		// A collection with no vector field needs no index to be loaded.
+		if typeutil.HasVectorField(collSchema.CollectionSchema) {
+			return merr.WrapErrIndexNotFoundForCollection(t.GetCollectionName())
+		}
+		indexResponse = &indexpb.DescribeIndexResponse{}
 	}
 
-	// not support multiple indexes on one field
-	fieldIndexIDs := make(map[int64]int64)
-	for _, index := range indexResponse.IndexInfos {
-		fieldIndexIDs[index.FieldID] = index.IndexID
-	}
+	fieldIndexIDs := fieldIndexIDByField(indexResponse.GetIndexInfos())
 
 	loadFieldsSet := typeutil.NewSet(loadFields...)
 	unindexedVecFields := make([]string, 0)
@@ -3410,6 +3602,9 @@ func (t *LoadPartitionsTask) Execute(ctx context.Context) error {
 	if err := validateTextStorageV3Enabled(collSchema.CollectionSchema); err != nil {
 		return err
 	}
+	if err := validateNoBlobField(collSchema.CollectionSchema); err != nil {
+		return err
+	}
 	// prepare load field list
 	loadFields, err := collSchema.GetLoadFieldIDs(t.GetLoadFields(), t.GetSkipLoadDynamicField())
 	if err != nil {
@@ -3424,17 +3619,17 @@ func (t *LoadPartitionsTask) Execute(ctx context.Context) error {
 		err = merr.Error(indexResponse.GetStatus())
 	}
 	if err != nil {
-		if errors.Is(err, merr.ErrIndexNotFound) {
-			err = merr.WrapErrIndexNotFoundForCollection(t.GetCollectionName())
+		if !errors.Is(err, merr.ErrIndexNotFound) {
+			return err
 		}
-		return err
+		// A collection with no vector field needs no index to be loaded.
+		if typeutil.HasVectorField(collSchema.CollectionSchema) {
+			return merr.WrapErrIndexNotFoundForCollection(t.GetCollectionName())
+		}
+		indexResponse = &indexpb.DescribeIndexResponse{}
 	}
 
-	// not support multiple indexes on one field
-	fieldIndexIDs := make(map[int64]int64)
-	for _, index := range indexResponse.IndexInfos {
-		fieldIndexIDs[index.FieldID] = index.IndexID
-	}
+	fieldIndexIDs := fieldIndexIDByField(indexResponse.GetIndexInfos())
 
 	loadFieldsSet := typeutil.NewSet(loadFields...)
 	unindexedVecFields := make([]string, 0)
@@ -4121,3 +4316,7 @@ func (t *ListResourceGroupsTask) Execute(ctx context.Context) error {
 func (t *ListResourceGroupsTask) PostExecute(ctx context.Context) error {
 	return nil
 }
+
+// UseInternalMetadata is selected only by the trusted Proxy provider. The provider
+// must authorize the resolved result before it is returned to a user.
+func (t *DescribeCollectionTask) UseInternalMetadata() { t.internalMetadata = true }

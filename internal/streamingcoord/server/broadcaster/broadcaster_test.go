@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -18,6 +19,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
+	coordcatalog "github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
 	"github.com/milvus-io/milvus/internal/mocks/distributed/mock_streaming"
 	"github.com/milvus-io/milvus/internal/mocks/mock_metastore"
 	"github.com/milvus-io/milvus/internal/mocks/streamingcoord/server/mock_balancer"
@@ -27,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/resource"
 	internaltypes "github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/idalloc"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	streamingstatus "github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/mocks/streaming/util/mock_message"
@@ -44,9 +47,22 @@ import (
 func TestBroadcaster(t *testing.T) {
 	registry.ResetRegistration()
 	paramtable.Init()
-	paramtable.Get().StreamingCfg.WALBroadcasterTombstoneCheckInternal.SwapTempValue("10ms")
-	paramtable.Get().StreamingCfg.WALBroadcasterTombstoneMaxCount.SwapTempValue("2")
-	paramtable.Get().StreamingCfg.WALBroadcasterTombstoneMaxLifetime.SwapTempValue("20ms")
+	// These scheduling tests have no persisted WAL checkpoints. GC must retain
+	// their tasks; dedicated tombstone tests exercise checkpoint publication.
+	checkpointPatch := mockey.Mock((*coordcatalog.ReplicaTopologyCatalog).List).Return(nil, nil).Build()
+	t.Cleanup(func() { checkpointPatch.UnPatch() })
+	oldWALBroadcasterTombstoneCheckInternal := paramtable.Get().StreamingCfg.WALBroadcasterTombstoneCheckInternal.SwapTempValue("10ms")
+	t.Cleanup(func() {
+		paramtable.Get().StreamingCfg.WALBroadcasterTombstoneCheckInternal.SwapTempValue(oldWALBroadcasterTombstoneCheckInternal)
+	})
+	oldWALBroadcasterTombstoneMaxCount := paramtable.Get().StreamingCfg.WALBroadcasterTombstoneMaxCount.SwapTempValue("2")
+	t.Cleanup(func() {
+		paramtable.Get().StreamingCfg.WALBroadcasterTombstoneMaxCount.SwapTempValue(oldWALBroadcasterTombstoneMaxCount)
+	})
+	oldWALBroadcasterTombstoneMaxLifetime := paramtable.Get().StreamingCfg.WALBroadcasterTombstoneMaxLifetime.SwapTempValue("20ms")
+	t.Cleanup(func() {
+		paramtable.Get().StreamingCfg.WALBroadcasterTombstoneMaxLifetime.SwapTempValue(oldWALBroadcasterTombstoneMaxLifetime)
+	})
 
 	mb := mock_balancer.NewMockBalancer(t)
 	mb.EXPECT().ReplicateRole().Return(replicateutil.RolePrimary)
@@ -160,29 +176,38 @@ func TestBroadcaster(t *testing.T) {
 }
 
 func ack(t *testing.T, broadcaster Broadcaster, broadcastID uint64, vchannel string) {
-	for {
-		msg := message.NewDropCollectionMessageBuilderV1().
-			WithHeader(&message.DropCollectionMessageHeader{}).
-			WithBody(&msgpb.DropCollectionRequest{}).
-			WithBroadcast([]string{vchannel}).
-			MustBuildBroadcast().
-			WithBroadcastID(broadcastID).
-			SplitIntoMutableMessage()[0].
-			WithTimeTick(100).
-			WithLastConfirmed(walimplstest.NewTestMessageID(1)).
-			IntoImmutableMessage(walimplstest.NewTestMessageID(1))
+	ctx := t.Context()
+	msg := message.NewDropCollectionMessageBuilderV1().
+		WithHeader(&message.DropCollectionMessageHeader{}).
+		WithBody(&msgpb.DropCollectionRequest{}).
+		WithBroadcast([]string{vchannel}).
+		MustBuildBroadcast().
+		WithBroadcastID(broadcastID).
+		SplitIntoMutableMessage()[0].
+		WithTimeTick(100).
+		WithLastConfirmed(walimplstest.NewTestMessageID(1)).
+		IntoImmutableMessage(walimplstest.NewTestMessageID(1))
 
-		if err := broadcaster.Ack(context.Background(), msg); err == nil {
-			break
+	// Delayed ACKs may reach a broadcaster already closed by this test. Stop
+	// with the test instead of leaving an infinite retry loop in later tests.
+	for ctx.Err() == nil {
+		if err := broadcaster.Ack(ctx, msg); err == nil {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Millisecond):
 		}
 	}
 }
 
 func createOpeartor(t *testing.T, broadcaster *syncutil.Future[Broadcaster]) *atomic.Int64 {
+	testCtx := t.Context()
 	id := atomic.NewInt64(1)
 	appended := atomic.NewInt64(0)
 	operator := mock_streaming.NewMockWALAccesser(t)
-	operator.EXPECT().ControlChannel().Return("by-dev-rootcoord-dml_0_vcchan").Maybe()
+	mockControlChannel(t)
 	f := func(ctx context.Context, msgs ...message.MutableMessage) types.AppendResponses {
 		resps := types.AppendResponses{
 			Responses: make([]types.AppendResponse, len(msgs)),
@@ -207,8 +232,16 @@ func createOpeartor(t *testing.T, broadcaster *syncutil.Future[Broadcaster]) *at
 			broadcastID := msg.BroadcastHeader().BroadcastID
 			vchannel := msg.VChannel()
 			go func() {
-				time.Sleep(time.Duration(rand.Int31n(100)) * time.Millisecond)
-				ack(t, broadcaster.Get(), broadcastID, vchannel)
+				select {
+				case <-testCtx.Done():
+					return
+				case <-time.After(time.Duration(rand.Int31n(100)) * time.Millisecond):
+				}
+				bc, err := broadcaster.GetWithContext(testCtx)
+				if err != nil {
+					return
+				}
+				ack(t, bc, broadcastID, vchannel)
 			}()
 		}
 		return resps
@@ -486,6 +519,8 @@ func TestGetPendingSchemaFileResources(t *testing.T) {
 			3: newTask(3, alterCollectionMsg(200, nil), streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_PENDING),
 			4: newTask(4, alterCollectionMsg(300, []int64{40}), streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE),
 			5: newTask(5, createNewBroadcastMsg([]string{"v1"}), streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_PENDING),
+			// A tombstone being dropped is marked DONE until it leaves the manager.
+			6: newTask(6, createCollectionMsg(400, []int64{50}), streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_DONE),
 		},
 	}
 
@@ -517,7 +552,7 @@ func TestWithUnreplicableResourceKeys(t *testing.T) {
 	resource.InitForTest(resource.OptStreamingCatalog(meta), resource.OptMixCoordClient(f))
 
 	mw := mock_streaming.NewMockWALAccesser(t)
-	mw.EXPECT().ControlChannel().Return("by-dev-rootcoord-dml_0_vcchan").Maybe()
+	mockControlChannel(t)
 	streaming.SetWALForTest(mw)
 
 	bc, err := RecoverBroadcaster(context.Background())
@@ -559,7 +594,7 @@ func TestWithSecondaryClusterResourceKey(t *testing.T) {
 		resource.InitForTest(resource.OptStreamingCatalog(meta), resource.OptMixCoordClient(f))
 
 		mw := mock_streaming.NewMockWALAccesser(t)
-		mw.EXPECT().ControlChannel().Return("by-dev-rootcoord-dml_0_vcchan").Maybe()
+		mockControlChannel(t)
 		streaming.SetWALForTest(mw)
 
 		bc, err := RecoverBroadcaster(context.Background())
@@ -596,7 +631,7 @@ func TestWithSecondaryClusterResourceKey(t *testing.T) {
 		resource.InitForTest(resource.OptStreamingCatalog(meta), resource.OptMixCoordClient(f))
 
 		mw := mock_streaming.NewMockWALAccesser(t)
-		mw.EXPECT().ControlChannel().Return("by-dev-rootcoord-dml_0_vcchan").Maybe()
+		mockControlChannel(t)
 		streaming.SetWALForTest(mw)
 
 		bc, err := RecoverBroadcaster(context.Background())
@@ -633,7 +668,7 @@ func TestWithSecondaryClusterResourceKey(t *testing.T) {
 		resource.InitForTest(resource.OptStreamingCatalog(meta), resource.OptMixCoordClient(f))
 
 		mw := mock_streaming.NewMockWALAccesser(t)
-		mw.EXPECT().ControlChannel().Return("by-dev-rootcoord-dml_0_vcchan").Maybe()
+		mockControlChannel(t)
 		streaming.SetWALForTest(mw)
 
 		bc, err := RecoverBroadcaster(context.Background())
@@ -1274,4 +1309,21 @@ func TestDoForcePromoteFixIncompleteBroadcasts(t *testing.T) {
 			t.Fatal("timed out waiting for doForcePromoteFixIncompleteBroadcasts to exit on cancel")
 		}
 	})
+}
+
+func mockControlChannel(t *testing.T) {
+	t.Helper()
+	p := mockey.Mock(cchannel.Get).Return("by-dev-rootcoord-dml_0_vcchan", nil).Build()
+	t.Cleanup(func() { p.UnPatch() })
+}
+
+func TestBroadcastBeforeCChannelInitialization(t *testing.T) {
+	lookupErr := errors.New("control channel has not been initialized")
+	defer mockey.Mock(cchannel.Get).Return("", lookupErr).Build().UnPatch()
+
+	manager := &broadcastTaskManager{}
+	_, err := manager.WithResourceKeys(t.Context())
+	require.ErrorIs(t, err, lookupErr)
+	_, err = manager.WithSecondaryClusterResourceKey(t.Context())
+	require.ErrorIs(t, err, lookupErr)
 }

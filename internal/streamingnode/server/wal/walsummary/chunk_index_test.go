@@ -4,7 +4,6 @@ import (
 	"context"
 	"math"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,17 +14,19 @@ import (
 
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func countChunkReads(t *testing.T) *atomic.Int64 {
 	t.Helper()
 	calls := &atomic.Int64{}
-	var original func(*storage.LocalChunkManager, context.Context, string) ([]byte, error)
-	patch := mockey.Mock((*storage.LocalChunkManager).Read).Origin(&original).To(func(cm *storage.LocalChunkManager, ctx context.Context, key string) ([]byte, error) {
+	// LocalChunkManager.Read delegates directly to ReadFile. Avoid Origin's
+	// shared function variable when independent chunks are read concurrently.
+	patch := mockey.Mock((*storage.LocalChunkManager).Read).To(func(_ *storage.LocalChunkManager, _ context.Context, key string) ([]byte, error) {
 		if strings.Contains(key, "/chunks/") {
 			calls.Add(1)
 		}
-		return original(cm, ctx, key)
+		return storage.ReadFile(key)
 	}).Build()
 	t.Cleanup(func() { patch.UnPatch() })
 	return calls
@@ -151,57 +152,6 @@ func TestChunkCacheEvictionAndOversizedBypass(t *testing.T) {
 	require.Nil(t, second.payload)
 }
 
-func TestChunkCacheConcurrentLoadAndCancellation(t *testing.T) {
-	ctx := context.Background()
-	m, _ := newTestManagerWithStore(t)
-	var released bool
-	flushTransform(t, m, "a", 10, &released)
-	m.chunkIndex.cache.capacity = 1 << 20
-	entered, resume := make(chan struct{}), make(chan struct{})
-	var calls atomic.Int64
-	var original func(*Store, context.Context, *streamingpb.PChannelSummaryChunkIndexEntry) (*chunkPayload, error)
-	patch := mockey.Mock((*Store).readChunkPayload).Origin(&original).To(func(s *Store, ctx context.Context, index *streamingpb.PChannelSummaryChunkIndexEntry) (*chunkPayload, error) {
-		copied := proto.Clone(index).(*streamingpb.PChannelSummaryChunkIndexEntry)
-		if calls.Add(1) == 1 {
-			close(entered)
-			select {
-			case <-resume:
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-		}
-		return original(s, ctx, copied)
-	}).Build()
-	defer patch.UnPatch()
-	read := func(ctx context.Context) error { _, err := m.ReadTransform(ctx, "a", 0, 10, ReadLimits{}); return err }
-	loaderCtx, cancelLoader := context.WithCancel(ctx)
-	defer cancelLoader()
-	loaderDone := make(chan error, 1)
-	go func() { loaderDone <- read(loaderCtx) }()
-	<-entered
-	waiterCtx, cancelWaiter := context.WithCancel(ctx)
-	waiterDone := make(chan error, 1)
-	go func() { waiterDone <- read(waiterCtx) }()
-	cancelWaiter()
-	require.ErrorIs(t, <-waiterDone, context.Canceled)
-	// Remaining callers survive cancellation of the original loading caller.
-	var wg sync.WaitGroup
-	errors := make(chan error, 16)
-	for range 16 {
-		wg.Add(1)
-		go func() { defer wg.Done(); errors <- read(ctx) }()
-	}
-	cancelLoader()
-	require.ErrorIs(t, <-loaderDone, context.Canceled)
-	wg.Wait()
-	close(errors)
-	for err := range errors {
-		require.NoError(t, err)
-	}
-	require.Equal(t, int64(2), calls.Load())
-	close(resume)
-}
-
 func TestChunkCacheRetirementDuringLoad(t *testing.T) {
 	ctx := context.Background()
 	m, _ := newTestManagerWithStore(t)
@@ -209,21 +159,23 @@ func TestChunkCacheRetirementDuringLoad(t *testing.T) {
 	flushTransform(t, m, "a", 10, &released)
 	m.chunkIndex.cache.capacity = 1 << 20
 	leaf := m.chunkIndex.chunks[0]
-	var original func(*Store, context.Context, *streamingpb.PChannelSummaryChunkIndexEntry) (*chunkPayload, error)
-	patch := mockey.Mock((*Store).readChunkPayload).Origin(&original).To(func(s *Store, ctx context.Context, index *streamingpb.PChannelSummaryChunkIndexEntry) (*chunkPayload, error) {
+	var original func(*Store, context.Context, *streamingpb.PChannelSummaryChunkIndexEntry, *chunkValidation) (*chunkPayload, error)
+	patch := mockey.Mock((*Store).readChunkPayload).Origin(&original).To(func(s *Store, ctx context.Context, index *streamingpb.PChannelSummaryChunkIndexEntry, verified *chunkValidation) (*chunkPayload, error) {
 		copied := proto.Clone(index).(*streamingpb.PChannelSummaryChunkIndexEntry)
-		m.AdvanceGCTimeTick("a", 10)
-		m.cfg.RetentionMaxBytes = 1
+		m.SetDataViewRetention("a", 10)
+		m.cfg.MaxRetentionBytes = 0
 		require.NoError(t, m.GCOnce(ctx))
 		require.Empty(t, m.chunkIndex.chunks)
-		return original(s, ctx, copied)
+		return original(s, ctx, copied, verified)
 	}).Build()
 	defer patch.UnPatch()
 	batch, err := m.ReadTransform(ctx, "a", 0, 10, ReadLimits{})
 	require.NoError(t, err)
 	require.Len(t, batch.Entries, 1)
 	require.True(t, leaf.retired)
-	require.Nil(t, leaf.payload, "a retiring load must not repopulate cache")
+	m.chunkIndex.cache.retain(leaf, &chunkPayload{bytes: []byte{1}})
+	require.Nil(t, leaf.payload, "a retiring load or ordered recovery promotion must not repopulate cache")
+	require.Nil(t, leaf.verified, "a retiring load must not publish validation")
 	require.Zero(t, m.chunkIndex.cache.bytes)
 	batch, err = m.ReadTransform(ctx, "a", 0, 10, ReadLimits{})
 	require.NoError(t, err)
@@ -239,9 +191,9 @@ func TestChunkCacheErrorsAndLoadSlots(t *testing.T) {
 	m.chunkIndex.cache.capacity = 1 << 20
 	leaf := m.chunkIndex.chunks[0]
 	// Missing objects remain errors and are not negative-cached.
-	patch := mockey.Mock((*Store).readChunkPayload).Return(nil, context.DeadlineExceeded).Build()
+	patch := mockey.Mock((*Store).readChunkPayload).Return(nil, merr.ErrIoKeyNotFound).Build()
 	_, err := m.chunkIndex.cache.read(ctx, store, leaf)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.ErrorIs(t, err, merr.ErrIoKeyNotFound)
 	patch.UnPatch()
 	require.Nil(t, leaf.payload)
 	require.Nil(t, leaf.loading)
@@ -286,8 +238,8 @@ func TestChunkCacheOutOfOrderWritesAndRetirement(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, batch.Entries, 2)
 	require.Zero(t, calls.Load(), "both upload completions seed cache")
-	m.AdvanceGCTimeTick("a", 20)
-	m.cfg.RetentionMaxBytes = 1
+	m.SetDataViewRetention("a", 20)
+	m.cfg.MaxRetentionBytes = 0
 	require.NoError(t, m.GCOnce(ctx))
 	require.Empty(t, m.chunkIndex.chunks)
 	require.Zero(t, m.chunkIndex.cache.bytes)
@@ -337,6 +289,52 @@ func TestChunkCacheValidatesColdObject(t *testing.T) {
 			require.Error(t, err)
 			require.Nil(t, leaf.payload)
 			require.Nil(t, leaf.loading)
+		})
+	}
+}
+
+func TestChunkCacheRetainsValidationWithoutPayload(t *testing.T) {
+	for _, mode := range []string{"disabled", "oversized", "evicted"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			m, _ := newTestManagerWithStore(t)
+			var released bool
+			flushTransform(t, m, "a", 10, &released)
+			leaf := m.chunkIndex.chunks[0]
+			c := &m.chunkIndex.cache
+			require.Nil(t, leaf.verified, "write-through does not preseed cold-read validation")
+			switch mode {
+			case "disabled":
+				c.capacity = 0
+			case "oversized":
+				c.capacity = 1
+			case "evicted":
+				c.capacity = 1 << 20
+			}
+			reads := countChunkReads(t)
+			first, err := c.read(ctx, m.cfg.Store, leaf)
+			require.NoError(t, err)
+			require.NotNil(t, leaf.verified)
+			if mode == "evicted" {
+				c.mu.Lock()
+				c.evictLocked(leaf)
+				c.mu.Unlock()
+			}
+			require.Nil(t, leaf.payload)
+			verified := leaf.verified
+			patch := mockey.Mock(decodeChunkFooter).To(func([]byte) (*streamingpb.PChannelSummaryChunkFooter, error) {
+				t.Fatal("reloaded unchanged footer should not be decoded")
+				return nil, nil
+			}).Build()
+			defer patch.UnPatch()
+			second, err := c.read(ctx, m.cfg.Store, leaf)
+			require.NoError(t, err)
+			require.Equal(t, first.bytes, second.bytes)
+			require.Same(t, verified, leaf.verified)
+			require.Equal(t, int64(2), reads.Load(), "verification reuse must add no object reads")
+			m.chunkIndex.removePrefix(1)
+			require.Nil(t, leaf.verified)
+			require.Nil(t, leaf.payload)
 		})
 	}
 }

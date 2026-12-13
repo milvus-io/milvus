@@ -31,6 +31,17 @@
 
 namespace milvus::index {
 
+struct SortedStringPackedPlan {
+    size_t bytes{0};
+    uint32_t version{0};
+};
+
+// Computes the packed sorted-string payload size and the format version to
+// persist: sort_format::kStringWrappedVersion iff a stored offset wraps.
+// Throws Unsupported if the layout exceeds a packed-format limit.
+SortedStringPackedPlan
+PlanSortedStringPayload(const SortedStringLayout& layout);
+
 template <typename T>
 class SortedIndexArtifact final : public storage::Artifact {
  public:
@@ -62,12 +73,13 @@ class SortedIndexArtifact final : public storage::Artifact {
 
 class SortedStringIndexArtifact final : public storage::Artifact {
  public:
-    SortedStringIndexArtifact(std::vector<std::string> unique_values,
-                              std::vector<std::vector<uint32_t>> posting_lists,
-                              TargetBitmap valid_bitset,
-                              std::vector<int32_t> idx_to_offsets,
-                              size_t total_num_rows,
-                              bool nested);
+    SortedStringIndexArtifact(
+        std::vector<std::string> unique_values,
+        std::vector<SortedStringPostingList> posting_lists,
+        TargetBitmap valid_bitset,
+        std::vector<int32_t> idx_to_offsets,
+        size_t total_num_rows,
+        bool nested);
 
     ~SortedStringIndexArtifact() override;
 

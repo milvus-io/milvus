@@ -8,8 +8,6 @@ This module performs rule-based logical rewrites on parsed `planpb.Expr` trees r
   - Uses global configuration from `paramtable.Get().CommonCfg.EnabledOptimizeExpr`
 - `RewriteExprWithConfig(*planpb.Expr, bool) *planpb.Expr` (in `entry.go`)
   - Same as `RewriteExpr` but allows custom configuration for testing or special cases.
-- `MergeNormalizedAnd(*planpb.Expr, *planpb.Expr) *planpb.Expr` (in `entry.go`)
-  - Combines already-rewritten user and RLS predicates using the same AND rules, without revisiting or mutating the input trees.
 
 ### Configuration
 
@@ -42,6 +40,9 @@ The rewriter can be configured via the following parameter (refreshable at runti
 - IN with NotEqual (`in_not_equal.go`):
   - AND: `(a ∈ S) AND a != d1 AND ...` → remove the excluded values from S.
   - OR: `(a ∈ S) OR a != d1 OR ...` → `true` if an excluded value belongs to S; otherwise drop the redundant IN.
+  - On an ordinary integer column, `IN A AND NOT IN B` → `IN (A \ B)`, including a singleton inclusion represented by `==`.
+  - `NOT IN A AND NOT IN B` unions the exclusion lists and can absorb same-column `!=`.
+  - `IN A OR NOT IN B` → `NOT IN (B \ A)`, including a singleton inclusion represented by `==`. `NOT IN A OR NOT IN B` intersects the exclusion lists.
   - Build a typed exclusion set once and scan S once: expected O(M+K) membership work for M IN values and K inequalities. A single inequality uses direct comparisons without hashing. Sorting/normalization costs are separate.
   - Preserve NULL/missing-path semantics when folding to constants. Skip FLOAT scalar/element-level narrowing, NaN, non-JSON nested access, reverse membership, mixed literal kinds, and groups with multiple remaining IN constraints.
 - Sort and deduplicate `IN` / `NOT IN` value lists (supported types: bool, int64, float64, string).
@@ -101,23 +102,46 @@ The rewriter can be configured via the following parameter (refreshable at runti
     - Empty intersection → constant `false`
   - AND with UnaryRangeExpr: Update appropriate bound of `BinaryRangeExpr`
     - `(10 < x < 50) AND (x > 30)` → `(30 < x < 50)`
+  - AND with equality on an ordinary integer column: treat `x == v` as the closed interval `[v, v]` and keep the original equality when the intersection is nonempty. An empty intersection can fold to `false` only when the column is non-nullable.
+  - OR with equality on an ordinary integer column: union `[v, v]` with a containing or adjacent range, including a one-sided range. For example, `x == 7 OR x > 7` becomes `x >= 7`, and `x == 7 OR (8 <= x <= 10)` becomes `7 <= x <= 10`.
   - OR: Merge overlapping or adjacent `BinaryRangeExpr` nodes into wider interval
     - `(10 < x < 25) OR (20 < x < 40)` → `(10 < x < 40)` (overlapping)
     - `(10 < x <= 20) OR (20 <= x < 30)` → `(10 < x < 30)` (adjacent with inclusive)
+    - Integer columns (Int8/Int16/Int32/Int64, including array elements) also merge inclusive bounds one apart: `(1 <= x <= 1) OR (2 <= x <= 2)` → `(1 <= x <= 2)`. JSON and float columns do not, since they can hold values between two integers.
     - Disjoint intervals remain separate: `(10 < x < 20) OR (30 < x < 40)` → remains as OR
   - Inclusivity handling: AND prefers exclusive on equal bounds (stronger), OR prefers inclusive (weaker)
+
+5) Common-factor extraction (`common_factor.go`)
+- OR of AND branches that all share predicates:
+  - `(t == 7 AND p > 100) OR (t == 7 AND r > 4)` → `t == 7 AND (p > 100 OR r > 4)`
+  - Absorption: a branch made only of the shared predicates absorbs the OR: `t == 7 OR (t == 7 AND p > 100)` → `t == 7`
+  - Only predicates present in every branch are extracted; nothing is distributed into other branches. A single non-AND operand is a branch with one conjunct.
+- Factor candidates: `==`, `!=`, `<`, `<=`, `>`, `>=` (`UnaryRangeExpr`), `BinaryRangeExpr` and `IN` (`TermExpr`) on ordinary top-level scalar fields (bool, integer, float/double, string/varchar) with concrete scalar literals.
+  - Never factors: JSON paths, dynamic fields, array elements, element-level struct fields, `IN` against a field, LIKE/regex/text match, `IS NULL`, `NOT`, `MATCH`, `element_filter`, arithmetic, column comparisons and all other expressions. These stay in their branches and do not block factoring of other conjuncts.
+- Structural equality: the whole `ColumnInfo` (field ID, data type, element type, nullable and key flags), the operator, inclusivity flags and every literal with its kind. `int64 7` and `float 7.0` are different; float literals compare by bit pattern. IN value lists are compared after sorting and deduplication. Template variable names are ignored: after binding, the bound literal decides.
+- Runs after the OR same-column merges of the chain, on operands whose AND branches were already merged. A predicate repeated in one branch counts once and is emitted once. Factors keep their first-branch order.
+- The residual OR and the new AND are passed through the OR and AND rules again (as a second rewrite would), and a visited AND/OR operand that became a same-operator chain is spliced into its parent, so the rewrite stays idempotent and the factors meet the parent's AND rules.
+- Constant `false` operands are dropped and a constant `true` operand decides the OR before factoring.
+- Budgets (constants): at most 64 OR operands, 1024 visited AND nodes and conjuncts across the branches, and 16384 key-encoding units (one per candidate plus one per IN value). Over a budget, the OR is kept as produced by the same-column merges.
+- NULL semantics: `(A AND B) OR (A AND C) = A AND (B OR C)` and `A OR (A AND B) = A` hold in three-valued (Kleene) logic, which segcore uses for AND/OR/NOT, so TRUE/FALSE/UNKNOWN is preserved for every row, including under an outer `NOT`.
+- AND of OR clauses (the dual, for CNF filters):
+  - `(t == 7 OR p > 100) AND (t == 7 OR r > 4)` → `t == 7 OR (p > 100 AND r > 4)`
+  - Absorption: a conjunct made only of the shared predicates absorbs the clauses that contain them: `t == 7 AND (t == 7 OR p > 100)` → `t == 7`
+  - Partial sharing: only the clauses that contain the factor are grouped; the other conjuncts stay as they are. `x AND (t == 7 OR p > 100) AND (t == 7 OR r > 4)` → `x AND (t == 7 OR (p > 100 AND r > 4))`. A group forms around the factor contained in the most clauses (first in source order on a tie), and the next group is formed on the result until no factor is shared by two clauses.
+  - Same factor candidates, structural key, constant handling (constant `true` dropped, constant `false` decides the AND) and budgets (per AND chain: operands, visited OR nodes and disjuncts, key work) as the OR direction.
+  - NULL semantics: `(A OR B) AND (A OR C) = A OR (B AND C)` and `A AND (A OR B) = A` also hold in Kleene logic.
 
 ### General Notes
 - All merges require operands to target the same column (same `ColumnInfo`, including nested path/element type).
 - Rewrite runs after template value filling; template placeholders do not appear here.
 - Same-operator chains are flattened once, their operand subtrees are rewritten, and the result is rebuilt as a balanced binary tree. Parser balancing also runs before template filling.
-- Optional visitor rewrites do not descend into `MatchExpr` predicates.
+- Each `MatchExpr` rewrites same-element OR equalities to IN and tightens AND bounds. Both MATCH and ELEMENT_FILTER can fold conflicting equalities or empty intervals at the element predicate root to FALSE because only TRUE contributes a hit. ELEMENT_FILTER keeps its document predicate and returns the positions of matching elements. The quantifier retains parent validity and empty-array semantics. Both operators accept explicit TRUE and FALSE predicates. Queries using those literals require QueryNodes that support element-sized constant predicates.
 - Sorting/dedup for IN/NOT IN is deterministic; duplicates are removed post-sort.
 - Nullable fields keep contradiction/tautology predicates instead of folding to valid `true`/`false`, because NULL must remain unknown under outer logical operators such as `NOT`. Fixed JSON/array paths also avoid domain-wide folds that assume every path/index exists.
 
 ### Pass Ordering (current)
 - OR branch:
-  1. Flatten
+  1. Flatten, visit operands, splice operands that became OR chains
   2. ARRAY `Contains` / `ContainsAny` → `ContainsAny`
   3. OR `==` → IN
   4. TEXT_MATCH merge (no options)
@@ -126,9 +150,10 @@ The rewriter can be configured via the following parameter (refreshable at runti
   7. IN ∪ IN union
   8. IN vs NotEqual simplification
   9. IN vs Equal redundancy elimination
-  10. Fold back to BinaryExpr
+  10. Common-factor extraction (drop constant `false` operands first)
+  11. Fold back to BinaryExpr
 - AND branch:
-  1. Flatten
+  1. Flatten, visit operands, splice operands that became AND chains
   2. ARRAY `Contains` / `ContainsAll` → `ContainsAll`
   3. Range tighten / interval construction
   4. BinaryRangeExpr merge (intersection, also with UnaryRangeExpr)
@@ -137,7 +162,8 @@ The rewriter can be configured via the following parameter (refreshable at runti
   7. IN ∩ range filtering
   8. IN vs Equal redundancy elimination
   9. AND `!=` → NOT IN
-  10. Fold back to BinaryExpr
+  10. Common-factor extraction from OR clauses (drop constant `true` operands first)
+  11. Fold back to BinaryExpr
 
 Multiple `!=` predicates not consumed by the cross-rule may still combine into NOT IN under AND. Each construction of IN will be normalized (sorted and deduplicated). TEXT_MATCH OR merge concatenates literals with a single space; no tokenization, deduplication, or sorting is performed.
 
@@ -149,14 +175,14 @@ Multiple `!=` predicates not consumed by the cross-rule may still combine into N
 - `in_not_equal.go` — typed-set IN/NotEqual cross-rewrites
 - `text_match.go` — TEXT_MATCH OR merge (no options)
 - `range.go`      — range tightening/weakening and interval construction
+- `common_factor.go` — common-factor extraction from OR branches and from OR clauses of an AND
 
 ### Future Extensions
 - More IN-range algebra (e.g., `IN` vs exact equality propagation across subtrees).
 - Merging phrase_match or other string ops with clearly-defined token rules.
 - More algebraic simplifications around equality and null checks:
-  - Contradiction detection: `(a == 1) AND (a == 2)` → `false`; `(a > 10) AND (a == 5)` → `false`
+  - Extend equality contradiction detection beyond ordinary integer columns.
   - Tautology detection: `(a > 10) OR (a <= 10)` → `true` (for non-NULL values)
-  - Absorption laws: `(a > 10) OR ((a > 10) AND (b > 20))` → `a > 10`
 - Advanced BinaryRangeExpr merging:
   - OR with 3+ intervals: Currently limited to 2 intervals. Full interval merging algorithm needed for `(10 < x < 20) OR (15 < x < 25) OR (22 < x < 30)` → `(10 < x < 30)`.
   - OR with unbounded + bounded: Currently skipped. Could optimize `(x > 10) OR (5 < x < 15)` → `x > 5`.

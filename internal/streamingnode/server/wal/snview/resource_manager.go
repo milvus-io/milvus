@@ -10,11 +10,16 @@ import (
 
 // AcquireResource describes a resource acquisition request for a new Preparing view.
 type AcquireResource struct {
+	// Retry rebinds callbacks for a failed acquisition while retaining its read
+	// base. A role change may require the same version to prepare again.
+	Retry bool
+
 	// Key identifies the query view.
 	Key qviews.QueryViewKey
 
 	// Meta carries the complete view metadata required by resource preparation.
-	Meta *viewpb.QueryViewMeta
+	Meta           *viewpb.QueryViewMeta
+	PartitionStats []*viewpb.ClusteredPartitionStats
 
 	// OnReady is called when resource preparation completes successfully.
 	// Must NOT be called synchronously during Acquire.
@@ -34,8 +39,8 @@ type ReleaseResource struct {
 	Key qviews.QueryViewKey
 
 	// OnDropped is called when the view-level release operation completes.
-	// Physical SN resources are reclaimed by DataVersion watermark updates,
-	// not by per-view reference counting.
+	// Growing-segment reclamation follows DataVersion watermarks; immutable
+	// partition-statistics resources use per-View reference counts.
 	// Must NOT be called synchronously during Release.
 	OnDropped func()
 }
@@ -77,6 +82,7 @@ type QueryRuntimeProvider interface {
 }
 
 type QueryRuntime interface {
+	ResolvePartitions(loadInfoVersion uint64, requested []int64) ([]int64, error)
 	WaitMVCCVisible(ctx context.Context, growingTimetick uint64, transformingTimetick uint64) error
 	AcquireGrowingSegmentHandles(ctx context.Context, dataVersion qviews.DataVersion, partitionIDs []int64) ([]GrowingSegmentHandle, error)
 }
@@ -87,4 +93,18 @@ type GrowingSegmentHandle interface {
 	Collection() *segcore.CCollection
 	Segment() segcore.CSegment
 	Release()
+}
+
+// GrowingSearchIdentity identifies a physical segment and the read binding that made it visible.
+type GrowingSearchIdentity struct {
+	Segment    segcore.CSegmentInterface
+	Collection *segcore.CCollection
+	Version    qviews.DataVersion
+}
+
+// A batch may outlive its first RPC. Borrow keeps that handle's full read binding alive.
+type BorrowableGrowingSegmentHandle interface {
+	GrowingSegmentHandle
+	SearchIdentity() GrowingSearchIdentity
+	Borrow() func()
 }

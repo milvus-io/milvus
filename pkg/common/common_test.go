@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"math"
 	"strconv"
 	"strings"
 	"testing"
@@ -15,6 +16,97 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+func TestIsIndexVisible(t *testing.T) {
+	visible, ok := IsIndexVisible()
+	assert.True(t, visible)
+	assert.False(t, ok)
+
+	visible, ok = IsIndexVisible(&commonpb.KeyValuePair{Key: IndexVisibleKey, Value: "true"})
+	assert.True(t, visible)
+	assert.True(t, ok)
+
+	visible, ok = IsIndexVisible(&commonpb.KeyValuePair{Key: IndexVisibleKey, Value: "false"})
+	assert.False(t, visible)
+	assert.True(t, ok)
+
+	visible, ok = IsIndexVisible(&commonpb.KeyValuePair{Key: IndexVisibleKey, Value: "invalid"})
+	assert.True(t, visible)
+	assert.False(t, ok)
+}
+
+func TestParseTalonEnabledStages(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		mask  uint32
+		valid bool
+	}{
+		{value: "all", mask: ^uint32(0), valid: true},
+		{value: " all ", mask: ^uint32(0), valid: true},
+		{value: "load_open", mask: 1, valid: true},
+		{value: " load_open ", mask: 1, valid: true},
+		{value: "load_open, load_open", mask: 1, valid: true},
+		{value: "manifest", mask: 2, valid: true},
+		{value: " manifest, manifest ", mask: 2, valid: true},
+		{value: "load_open, manifest", mask: 3, valid: true},
+		{value: "manifest,load_open", mask: 3, valid: true},
+		{value: ""},
+		{value: " "},
+		{value: "unknown"},
+		{value: "1"},
+		{value: "LOAD_OPEN"},
+		{value: "all,load_open"},
+		{value: "load_open,all"},
+		{value: "all,all"},
+		{value: "load_open,"},
+		{value: ",load_open"},
+		{value: "load_open,unknown"},
+		{value: "all,manifest"},
+		{value: "manifest,all"},
+		{value: "manifest,"},
+		{value: "manifest,unknown"},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			mask, valid := ParseTalonEnabledStages(tc.value)
+			assert.Equal(t, tc.valid, valid)
+			assert.Equal(t, tc.mask, mask)
+		})
+	}
+}
+
+func TestGetCollectionAutoReleaseTTI(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		properties []*commonpb.KeyValuePair
+		tti        time.Duration
+		invalid    bool
+	}{
+		{name: "absent"},
+		{name: "unknown key", properties: []*commonpb.KeyValuePair{{Key: "collection.autorelease.tti.second", Value: "bad"}}},
+		{name: "override", properties: []*commonpb.KeyValuePair{{Key: "collection.autorelease.tti.seconds", Value: "300"}}, tti: 300 * time.Second},
+		{name: "disabled", properties: []*commonpb.KeyValuePair{{Key: CollectionAutoReleaseTTIKey, Value: "-1"}}, tti: -time.Second},
+		{name: "maximum", properties: []*commonpb.KeyValuePair{{Key: CollectionAutoReleaseTTIKey, Value: strconv.FormatInt(math.MaxInt64/int64(time.Second), 10)}}, tti: time.Duration(math.MaxInt64/int64(time.Second)) * time.Second},
+		{name: "zero", properties: []*commonpb.KeyValuePair{{Key: CollectionAutoReleaseTTIKey, Value: "0"}}, invalid: true},
+		{name: "negative", properties: []*commonpb.KeyValuePair{{Key: CollectionAutoReleaseTTIKey, Value: "-2"}}, invalid: true},
+		{name: "empty", properties: []*commonpb.KeyValuePair{{Key: CollectionAutoReleaseTTIKey, Value: ""}}, invalid: true},
+		{name: "not an integer", properties: []*commonpb.KeyValuePair{{Key: CollectionAutoReleaseTTIKey, Value: "1.5"}}, invalid: true},
+		{name: "duration overflow", properties: []*commonpb.KeyValuePair{{Key: CollectionAutoReleaseTTIKey, Value: "9223372037"}}, invalid: true},
+		{name: "integer overflow", properties: []*commonpb.KeyValuePair{{Key: CollectionAutoReleaseTTIKey, Value: "9223372036854775808"}}, invalid: true},
+		{name: "last value wins", properties: []*commonpb.KeyValuePair{{Key: CollectionAutoReleaseTTIKey, Value: "300"}, {Key: CollectionAutoReleaseTTIKey, Value: "-1"}}, tti: -time.Second},
+		{name: "invalid duplicate", properties: []*commonpb.KeyValuePair{{Key: CollectionAutoReleaseTTIKey, Value: "300"}, {Key: CollectionAutoReleaseTTIKey, Value: "0"}}, invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tti, err := GetCollectionAutoReleaseTTI(tc.properties)
+			if tc.invalid {
+				assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+				assert.Equal(t, merr.InputError, merr.GetErrorType(err))
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, tc.tti, tti)
+		})
+	}
+}
 
 func TestIsSystemField(t *testing.T) {
 	type args struct {
@@ -106,12 +198,6 @@ func TestCommonPartitionKeyIsolation(t *testing.T) {
 		}
 	}
 
-	getMp := func(val string) map[string]string {
-		return map[string]string{
-			PartitionKeyIsolationKey: val,
-		}
-	}
-
 	t.Run("pb", func(t *testing.T) {
 		props := getProto("true")
 		res, err := IsPartitionKeyIsolationKvEnabled(props...)
@@ -133,93 +219,14 @@ func TestCommonPartitionKeyIsolation(t *testing.T) {
 		assert.ErrorContains(t, err, "failed to parse partition key isolation")
 		assert.False(t, res)
 	})
-
-	t.Run("map", func(t *testing.T) {
-		props := getMp("true")
-		res, err := IsPartitionKeyIsolationPropEnabled(props)
-		assert.NoError(t, err)
-		assert.True(t, res)
-
-		props = getMp("false")
-		res, err = IsPartitionKeyIsolationPropEnabled(props)
-		assert.NoError(t, err)
-		assert.False(t, res)
-
-		props = getMp("")
-		res, err = IsPartitionKeyIsolationPropEnabled(props)
-		assert.ErrorContains(t, err, "failed to parse partition key isolation property")
-		assert.False(t, res)
-
-		props = getMp("invalid")
-		res, err = IsPartitionKeyIsolationPropEnabled(props)
-		assert.ErrorContains(t, err, "failed to parse partition key isolation property")
-		assert.False(t, res)
-	})
 }
 
-func TestNamespaceMode(t *testing.T) {
-	t.Run("default mode is partition key", func(t *testing.T) {
-		assert.Equal(t, NamespaceModePartitionKey, GetNamespaceMode())
-		assert.True(t, IsNamespaceModePartitionKey())
-		assert.False(t, IsNamespaceModePartition())
-		assert.NoError(t, ValidateNamespaceMode())
-	})
-
-	t.Run("accepts partition key mode", func(t *testing.T) {
-		kvs := []*commonpb.KeyValuePair{
-			{Key: NamespaceModeKey, Value: NamespaceModePartitionKey},
-		}
-		assert.Equal(t, NamespaceModePartitionKey, GetNamespaceMode(kvs...))
-		assert.True(t, IsNamespaceModePartitionKey(kvs...))
-		assert.False(t, IsNamespaceModePartition(kvs...))
-		assert.NoError(t, ValidateNamespaceMode(kvs...))
-	})
-
-	t.Run("accepts partition mode", func(t *testing.T) {
-		kvs := []*commonpb.KeyValuePair{
-			{Key: NamespaceModeKey, Value: NamespaceModePartition},
-		}
-		assert.Equal(t, NamespaceModePartition, GetNamespaceMode(kvs...))
-		assert.False(t, IsNamespaceModePartitionKey(kvs...))
-		assert.True(t, IsNamespaceModePartition(kvs...))
-		assert.NoError(t, ValidateNamespaceMode(kvs...))
-	})
-
-	t.Run("rejects invalid value", func(t *testing.T) {
-		for _, val := range []string{"invalid", "multitenant"} {
-			kvs := []*commonpb.KeyValuePair{
-				{Key: NamespaceModeKey, Value: val},
-			}
-			err := ValidateNamespaceMode(kvs...)
-			assert.Error(t, err)
-			assert.ErrorIs(t, err, merr.ErrParameterInvalid)
-			assert.Contains(t, err.Error(), "valid values")
-		}
-	})
-
-	t.Run("rejects wrong case value", func(t *testing.T) {
-		for _, val := range []string{"PARTITION_KEY", "Partition"} {
-			kvs := []*commonpb.KeyValuePair{
-				{Key: NamespaceModeKey, Value: val},
-			}
-			err := ValidateNamespaceMode(kvs...)
-			assert.Error(t, err, "value %q should be rejected", val)
-			assert.ErrorIs(t, err, merr.ErrParameterInvalid)
-			assert.Contains(t, err.Error(), "valid values")
-		}
-	})
-
-	t.Run("rejects wrong case key", func(t *testing.T) {
-		for _, key := range []string{"NAMESPACE.MODE", "Namespace.Mode", "namespace.Mode"} {
-			kvs := []*commonpb.KeyValuePair{
-				{Key: key, Value: NamespaceModePartition},
-			}
-			err := ValidateNamespaceMode(kvs...)
-			assert.Error(t, err, "key %q should be rejected", key)
-			assert.ErrorIs(t, err, merr.ErrParameterInvalid)
-			assert.Contains(t, err.Error(), "did you mean")
-		}
-	})
+func TestCheckNamespaceUnsupported(t *testing.T) {
+	assert.NoError(t, CheckNamespaceUnsupported(nil))
+	empty := ""
+	assert.ErrorIs(t, CheckNamespaceUnsupported(&empty), merr.ErrParameterInvalid)
+	ns := "tenant-a"
+	assert.ErrorIs(t, CheckNamespaceUnsupported(&ns), merr.ErrParameterInvalid)
 }
 
 func TestShouldFieldBeLoaded(t *testing.T) {
@@ -374,20 +381,11 @@ func TestGetCollectionTTL(t *testing.T) {
 			} else {
 				assert.EqualValues(t, tc.expect, result)
 			}
-			result, err = GetCollectionTTLFromMap(map[string]string{CollectionTTLConfigKey: tc.value})
-			if tc.expectErr {
-				assert.Error(t, err)
-			} else {
-				assert.EqualValues(t, tc.expect, result)
-			}
 		})
 	}
 
 	t.Run("not_config", func(t *testing.T) {
 		result, err := GetCollectionTTL([]*commonpb.KeyValuePair{})
-		assert.NoError(t, err)
-		assert.EqualValues(t, -1, result)
-		result, err = GetCollectionTTLFromMap(map[string]string{})
 		assert.NoError(t, err)
 		assert.EqualValues(t, -1, result)
 	})
@@ -572,230 +570,6 @@ func TestQueryMode(t *testing.T) {
 			err := ValidateQueryMode(kvs...)
 			assert.Error(t, err, "key %q should be rejected", key)
 			assert.Contains(t, err.Error(), "did you mean")
-		}
-	})
-}
-
-func TestNamespaceShardingEnabled(t *testing.T) {
-	t.Run("IsNamespaceShardingEnabled returns value when set", func(t *testing.T) {
-		kvs := []*commonpb.KeyValuePair{
-			{Key: NamespaceShardingEnabledKey, Value: "true"},
-		}
-		enabled, err := IsNamespaceShardingEnabled(kvs...)
-		assert.NoError(t, err)
-		assert.True(t, enabled)
-	})
-
-	t.Run("IsNamespaceShardingEnabled defaults to false", func(t *testing.T) {
-		kvs := []*commonpb.KeyValuePair{
-			{Key: "other.key", Value: "true"},
-		}
-		enabled, err := IsNamespaceShardingEnabled(kvs...)
-		assert.NoError(t, err)
-		assert.False(t, enabled)
-		enabled, err = IsNamespaceShardingEnabled()
-		assert.NoError(t, err)
-		assert.False(t, enabled)
-	})
-
-	t.Run("IsNamespaceShardingEnabledKeyExists returns true", func(t *testing.T) {
-		kvs := []*commonpb.KeyValuePair{
-			{Key: NamespaceShardingEnabledKey, Value: "false"},
-		}
-		assert.True(t, IsNamespaceShardingEnabledKeyExists(kvs...))
-	})
-
-	t.Run("IsNamespaceShardingEnabledKeyExists returns false when not set", func(t *testing.T) {
-		assert.False(t, IsNamespaceShardingEnabledKeyExists())
-	})
-
-	t.Run("ValidateNamespaceShardingEnabled accepts true and false", func(t *testing.T) {
-		for _, val := range []string{"true", "false"} {
-			kvs := []*commonpb.KeyValuePair{
-				{Key: NamespaceShardingEnabledKey, Value: val},
-			}
-			assert.NoError(t, ValidateNamespaceShardingEnabled(kvs...), "value %q should be accepted", val)
-		}
-	})
-
-	t.Run("ValidateNamespaceShardingEnabled accepts missing key", func(t *testing.T) {
-		assert.NoError(t, ValidateNamespaceShardingEnabled())
-	})
-
-	t.Run("ValidateNamespaceShardingEnabled rejects invalid values", func(t *testing.T) {
-		for _, val := range []string{"invalid", "True", "FALSE", "1", "0"} {
-			kvs := []*commonpb.KeyValuePair{
-				{Key: NamespaceShardingEnabledKey, Value: val},
-			}
-			err := ValidateNamespaceShardingEnabled(kvs...)
-			assert.Error(t, err, "value %q should be rejected", val)
-			assert.Contains(t, err.Error(), "valid values")
-			assert.Contains(t, err.Error(), "namespace.sharding.enabled")
-		}
-	})
-
-	t.Run("ValidateNamespaceShardingEnabled rejects wrong case key", func(t *testing.T) {
-		for _, key := range []string{"NAMESPACE.SHARDING.ENABLED", "Namespace.Sharding.Enabled", "Namespace.sharding.enabled"} {
-			kvs := []*commonpb.KeyValuePair{
-				{Key: key, Value: "true"},
-			}
-			err := ValidateNamespaceShardingEnabled(kvs...)
-			if assert.Error(t, err, "key %q should be rejected", key) {
-				assert.Contains(t, err.Error(), "did you mean")
-			}
-		}
-	})
-
-	t.Run("ValidateNamespaceShardingEnabledNotAltered rejects update", func(t *testing.T) {
-		err := ValidateNamespaceShardingEnabledNotAltered(
-			[]*commonpb.KeyValuePair{{Key: NamespaceShardingEnabledKey, Value: "true"}},
-			nil,
-		)
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "cannot alter namespace.sharding.enabled")
-	})
-
-	t.Run("ValidateNamespaceShardingEnabledNotAltered rejects delete", func(t *testing.T) {
-		err := ValidateNamespaceShardingEnabledNotAltered(nil, []string{NamespaceShardingEnabledKey})
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "cannot delete namespace.sharding.enabled")
-	})
-
-	t.Run("ValidateNamespaceShardingEnabledNotAltered rejects wrong case update", func(t *testing.T) {
-		err := ValidateNamespaceShardingEnabledNotAltered(
-			[]*commonpb.KeyValuePair{{Key: "Namespace.Sharding.Enabled", Value: "true"}},
-			nil,
-		)
-		if assert.Error(t, err) {
-			assert.Contains(t, err.Error(), "did you mean")
-		}
-	})
-
-	t.Run("ValidateNamespaceShardingEnabledNotAltered rejects wrong case delete", func(t *testing.T) {
-		err := ValidateNamespaceShardingEnabledNotAltered(nil, []string{"Namespace.Sharding.Enabled"})
-		if assert.Error(t, err) {
-			assert.Contains(t, err.Error(), "did you mean")
-		}
-	})
-
-	t.Run("ValidateNamespaceShardingEnabledNotAltered accepts unrelated changes", func(t *testing.T) {
-		err := ValidateNamespaceShardingEnabledNotAltered(
-			[]*commonpb.KeyValuePair{{Key: "other.key", Value: "true"}},
-			[]string{"other.deleted.key"},
-		)
-		assert.NoError(t, err)
-	})
-}
-
-func TestRLSEnabled(t *testing.T) {
-	t.Run("returns value when set", func(t *testing.T) {
-		enabled, err := IsRLSEnabled(&commonpb.KeyValuePair{Key: RLSEnabledKey, Value: "true"})
-		assert.NoError(t, err)
-		assert.True(t, enabled)
-	})
-
-	t.Run("uses the last duplicate value", func(t *testing.T) {
-		enabled, err := IsRLSEnabled(
-			&commonpb.KeyValuePair{Key: RLSEnabledKey, Value: "false"},
-			&commonpb.KeyValuePair{Key: RLSEnabledKey, Value: "true"},
-		)
-		assert.NoError(t, err)
-		assert.True(t, enabled)
-	})
-
-	t.Run("defaults to false", func(t *testing.T) {
-		enabled, err := IsRLSEnabled(&commonpb.KeyValuePair{Key: "other.key", Value: "true"})
-		assert.NoError(t, err)
-		assert.False(t, enabled)
-
-		enabled, err = IsRLSEnabled()
-		assert.NoError(t, err)
-		assert.False(t, enabled)
-	})
-
-	t.Run("force returns value and defaults to false", func(t *testing.T) {
-		force, err := IsRLSForce(&commonpb.KeyValuePair{Key: RLSForceKey, Value: "true"})
-		assert.NoError(t, err)
-		assert.True(t, force)
-
-		force, err = IsRLSForce()
-		assert.NoError(t, err)
-		assert.False(t, force)
-	})
-
-	t.Run("accepts standard boolean values", func(t *testing.T) {
-		for _, value := range []string{"1", "t", "T", "TRUE", "true", "True", "0", "f", "F", "FALSE", "false", "False"} {
-			err := ValidateRLSProperties(&commonpb.KeyValuePair{Key: RLSEnabledKey, Value: value})
-			assert.NoError(t, err, "value %q should be accepted", value)
-		}
-	})
-
-	t.Run("accepts force values", func(t *testing.T) {
-		for _, value := range []string{"1", "t", "T", "TRUE", "true", "True", "0", "f", "F", "FALSE", "false", "False"} {
-			err := ValidateRLSProperties(&commonpb.KeyValuePair{Key: RLSForceKey, Value: value})
-			assert.NoError(t, err)
-		}
-	})
-
-	t.Run("force requires enabled RLS in effective properties", func(t *testing.T) {
-		assert.NoError(t, ValidateRLSForceRequiresEnabled(
-			&commonpb.KeyValuePair{Key: RLSEnabledKey, Value: "true"},
-			&commonpb.KeyValuePair{Key: RLSForceKey, Value: "true"},
-		))
-		assert.NoError(t, ValidateRLSForceRequiresEnabled(
-			&commonpb.KeyValuePair{Key: RLSForceKey, Value: "false"},
-		))
-		for _, properties := range [][]*commonpb.KeyValuePair{
-			{{Key: RLSForceKey, Value: "true"}},
-			{{Key: RLSEnabledKey, Value: "false"}, {Key: RLSForceKey, Value: "true"}},
-		} {
-			err := ValidateRLSForceRequiresEnabled(properties...)
-			assert.ErrorIs(t, err, merr.ErrParameterInvalid)
-			assert.ErrorContains(t, err, RLSForceKey+"=true requires "+RLSEnabledKey+"=true")
-		}
-	})
-
-	t.Run("accepts missing key", func(t *testing.T) {
-		assert.NoError(t, ValidateRLSProperties())
-	})
-
-	t.Run("rejects invalid values", func(t *testing.T) {
-		for _, key := range []string{RLSEnabledKey, RLSForceKey} {
-			for _, value := range []string{"", "invalid", "yes", "2"} {
-				err := ValidateRLSProperties(&commonpb.KeyValuePair{Key: key, Value: value})
-				if assert.Error(t, err, "value %q should be rejected", value) {
-					assert.Contains(t, err.Error(), "invalid")
-					assert.Contains(t, err.Error(), key)
-				}
-			}
-		}
-	})
-
-	t.Run("rejects duplicate RLS properties", func(t *testing.T) {
-		for _, key := range []string{RLSEnabledKey, RLSForceKey} {
-			err := ValidateRLSProperties(
-				&commonpb.KeyValuePair{Key: key, Value: "false"},
-				&commonpb.KeyValuePair{Key: key, Value: "false"},
-			)
-			if assert.ErrorIs(t, err, merr.ErrParameterInvalid) {
-				assert.Contains(t, err.Error(), "duplicated collection property")
-				assert.Contains(t, err.Error(), key)
-			}
-		}
-	})
-
-	t.Run("rejects wrong case key", func(t *testing.T) {
-		for expected, variants := range map[string][]string{
-			RLSEnabledKey: {"RLS.ENABLED", "Rls.Enabled", "RLS.enabled"},
-			RLSForceKey:   {"RLS.FORCE", "Rls.Force", "RLS.force"},
-		} {
-			for _, key := range variants {
-				err := ValidateRLSProperties(&commonpb.KeyValuePair{Key: key, Value: "true"})
-				if assert.Error(t, err, "key %q should be rejected", key) {
-					assert.Contains(t, err.Error(), "did you mean")
-					assert.Contains(t, err.Error(), expected)
-				}
-			}
 		}
 	})
 }

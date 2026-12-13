@@ -95,20 +95,6 @@ SegcoreSetInterimIndexTargetVersion(const int64_t target_version) {
 }
 
 extern "C" void
-SegcoreSetStorageV3Enabled(const bool value) {
-    milvus::segcore::SegcoreConfig& config =
-        milvus::segcore::SegcoreConfig::default_config();
-    config.set_storage_v3_enabled(value);
-}
-
-extern "C" void
-SegcoreSetEnableGrowingSourceFlush(const bool value) {
-    milvus::segcore::SegcoreConfig& config =
-        milvus::segcore::SegcoreConfig::default_config();
-    config.set_enable_growing_source_flush(value);
-}
-
-extern "C" void
 SegcoreSetEnableGeometryCache(const bool value) {
     milvus::segcore::SegcoreConfig& config =
         milvus::segcore::SegcoreConfig::default_config();
@@ -120,13 +106,6 @@ SegcoreSetEnableGISSplitFusion(const bool value) {
     milvus::segcore::SegcoreConfig& config =
         milvus::segcore::SegcoreConfig::default_config();
     config.set_enable_gis_split_fusion(value);
-}
-
-extern "C" void
-SegcoreSetScanCursorOwnsPin(const bool value) {
-    milvus::segcore::SegcoreConfig& config =
-        milvus::segcore::SegcoreConfig::default_config();
-    config.set_scan_cursor_owns_pin(value);
 }
 
 extern "C" void
@@ -143,6 +122,13 @@ SegcoreSetPreferFieldDataWhenIndexHasRawData(const bool value) {
     milvus::segcore::SegcoreConfig& config =
         milvus::segcore::SegcoreConfig::default_config();
     config.set_prefer_field_data_when_index_has_raw_data(value);
+}
+
+extern "C" void
+SegcoreSetLazyIndexSlotEnabled(const bool value) {
+    milvus::segcore::SegcoreConfig& config =
+        milvus::segcore::SegcoreConfig::default_config();
+    config.set_lazy_index_slot_enabled(value);
 }
 
 extern "C" void
@@ -189,6 +175,17 @@ SegcoreSetDenseVectorInterminIndexType(const char* value) {
         status.error_code = Success;
         status.error_msg = "";
         return status;
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+extern "C" CStatus
+SegcoreSetSparseInterimIndexAlgorithms(const char* ip_algo,
+                                       const char* bm25_algo) {
+    try {
+        SegcoreConfig::default_config().set_sparse_interim_index_algos(
+            ip_algo, bm25_algo);
+        return milvus::SuccessCStatus();
     }
     CGO_CATCH_AND_RETURN_CSTATUS
 }
@@ -258,6 +255,34 @@ SegcoreSetGrowingIndexBuildThreadRate(const float value) {
     milvus::segcore::SegcoreConfig& config =
         milvus::segcore::SegcoreConfig::default_config();
     config.set_growing_index_build_thread_rate(value);
+}
+
+extern "C" void
+SegcoreSetEnableAsyncGrowingIndexBuild(const bool value) {
+    milvus::segcore::SegcoreConfig& config =
+        milvus::segcore::SegcoreConfig::default_config();
+    config.set_enable_async_growing_index_build(value);
+}
+
+extern "C" void
+SegcoreSetAsyncGrowingIndexFinalizeBudgetMs(const int64_t value) {
+    milvus::segcore::SegcoreConfig& config =
+        milvus::segcore::SegcoreConfig::default_config();
+    config.set_async_growing_index_finalize_budget_ms(value);
+}
+
+extern "C" void
+SegcoreSetAsyncGrowingIndexCatchupDeadlineMs(const int64_t value) {
+    milvus::segcore::SegcoreConfig& config =
+        milvus::segcore::SegcoreConfig::default_config();
+    config.set_async_growing_index_catchup_deadline_ms(value);
+}
+
+extern "C" void
+SegcoreSetGrowingIndexBuildPoolRatio(const float value) {
+    milvus::segcore::SegcoreConfig& config =
+        milvus::segcore::SegcoreConfig::default_config();
+    config.set_growing_index_build_pool_ratio(value);
 }
 
 extern "C" void
@@ -379,12 +404,10 @@ ConfigureTieredStorage(const CacheWarmupPolicy scalarFieldCacheWarmupPolicy,
                        const float overloaded_memory_threshold_percentage,
                        const float loading_resource_factor,
                        const float max_disk_usage_percentage,
-                       const char* disk_path,
                        const int64_t loading_timeout_ms,
                        const int64_t warmup_loading_timeout_ms,
                        const bool reject_remote_vector_output,
                        const uint32_t prefetch_pool_threads) {
-    std::string disk_path_str(disk_path);
     milvus::cachinglayer::Manager::ConfigureTieredStorage(
         {scalarFieldCacheWarmupPolicy,
          vectorFieldCacheWarmupPolicy,
@@ -404,7 +427,6 @@ ConfigureTieredStorage(const CacheWarmupPolicy scalarFieldCacheWarmupPolicy,
          cache_cell_unaccessed_survival_time,
          overloaded_memory_threshold_percentage,
          max_disk_usage_percentage,
-         std::move(disk_path_str),
          loading_resource_factor},
         std::chrono::milliseconds(loading_timeout_ms),
         std::chrono::milliseconds(warmup_loading_timeout_ms),

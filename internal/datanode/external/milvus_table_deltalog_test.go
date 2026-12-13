@@ -32,7 +32,6 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/snapshotio"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -40,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	snapshotio "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -607,7 +607,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestCreateManifestForSegment_Milvus
 	}, gotExtfs)
 }
 
-func (s *RefreshExternalCollectionTaskSuite) TestCreateManifestWithFunctions_MilvusTableRealPKAddsL0Deltalogs() {
+func (s *RefreshExternalCollectionTaskSuite) TestCreateManifestWithFunctions_MilvusTableRejected() {
 	ctx := context.Background()
 	req := &datapb.RefreshExternalCollectionTaskRequest{
 		CollectionID:   1000,
@@ -633,32 +633,10 @@ func (s *RefreshExternalCollectionTaskSuite) TestCreateManifestWithFunctions_Mil
 	task := NewRefreshExternalCollectionTask(ctx, req)
 	task.parsedSpec = &externalspec.ExternalSpec{Format: externalspec.FormatMilvusTable}
 
-	mockExec := mockey.Mock(ExecuteFunctionsForSegment).Return("manifest-path", nil).Build()
-	defer mockExec.UnPatch()
-	mockAdd := mockey.Mock(packed.AddDeltaLogsToManifestOverwrite).
-		To(func(manifestPath string, storageConfig *indexpb.StorageConfig, deltaLogs []packed.DeltaLogEntry) (string, error) {
-			s.Equal("manifest-path", manifestPath)
-			s.Equal([]packed.DeltaLogEntry{{
-				Path:       "s3://source-bucket/files/insert_log/1/_delta/88",
-				NumEntries: 7,
-			}}, deltaLogs)
-			return "manifest-with-deltas", nil
-		}).Build()
-	defer mockAdd.UnPatch()
-
-	manifestPath, err := task.createManifestWithFunctions(ctx, 3000, []packed.Fragment{{
-		FragmentID: 1,
-		Deltalogs: []*datapb.FieldBinlog{{
-			FieldID: 100,
-			Binlogs: []*datapb.Binlog{{
-				LogID:      88,
-				LogPath:    "s3://source-bucket/files/insert_log/1/_delta/88",
-				EntriesNum: 7,
-			}},
-		}},
-	}})
-	s.NoError(err)
-	s.Equal("manifest-with-deltas", manifestPath)
+	manifestPath, err := task.createManifestWithFunctions(ctx, 3000, []packed.Fragment{{FragmentID: 1}})
+	s.ErrorIs(err, merr.ErrParameterInvalid)
+	s.ErrorContains(err, "does not support function output fields")
+	s.Empty(manifestPath)
 }
 
 func (s *RefreshExternalCollectionTaskSuite) TestAddMilvusTableL0DeltalogsToManifest_RequiresAllocatedLogID() {
@@ -1038,11 +1016,10 @@ func TestGetMilvusTableSourcePKFieldMetadataErrors(t *testing.T) {
 		wantErr error
 	}{
 		{"corrupt_metadata", `{`, nil, merr.ErrDataIntegrity},
-		{"unsupported_version", `{"format_version":99999}`, nil, merr.ErrOperationNotSupported},
 		{"read_timeout", "", context.DeadlineExceeded, context.DeadlineExceeded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, parseErr := snapshotio.ParseSnapshotMetadataWithVersionCheck([]byte(tc.data))
+			_, parseErr := snapshotio.ParseSnapshotMetadata([]byte(tc.data))
 			if tc.readErr != nil {
 				parseErr = tc.readErr
 			}
@@ -1332,7 +1309,7 @@ func createSourcePKManifest(t *testing.T, basePath string, storageConfig *indexp
 	}
 	defer output.Destroy()
 
-	manifestPath, err := packed.CommitManifestUpdates(basePath, packed.ManifestEarliest, storageConfig, &packed.ManifestUpdates{
+	manifestPath, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(basePath, packed.ManifestEarliest), storageConfig, &packed.ManifestUpdates{
 		NewFiles: output,
 	})
 	if err != nil {

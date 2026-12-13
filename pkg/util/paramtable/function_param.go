@@ -17,16 +17,26 @@
 package paramtable
 
 import (
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 type functionConfig struct {
+	GrepMaxArgumentBytes          ParamItem  `refreshable:"true"`
+	GrepMaxRegexBytes             ParamItem  `refreshable:"true"`
+	GrepMaxDFACacheBytes          ParamItem  `refreshable:"true"`
+	GrepBatchSize                 ParamItem  `refreshable:"true"`
+	GrepMaxScanRows               ParamItem  `refreshable:"true"`
 	BatchFactor                   ParamItem  `refreshable:"true"`
 	ModelRequestTimeout           ParamItem  `refreshable:"true"`
 	TextEmbeddingProviders        ParamGroup `refreshable:"true"`
 	RerankModelProviders          ParamGroup `refreshable:"true"`
-	LocalResourcePath             ParamItem  `refreshable:"true"`
+	LocalResourcePath             ParamItem  `refreshable:"false"`
+	AnalyzerMaxDictSize           ParamItem  `refreshable:"false"`
 	LinderaDownloadUrls           ParamGroup `refreshable:"true"`
 	ZillizProviders               ParamGroup `refreshable:"true"`
 	AnalyzerConcurrencyPerCPUCore ParamItem  `refreshable:"true"`
@@ -67,7 +77,87 @@ type functionConfig struct {
 	PyUDFShutdownTimeout    ParamItem `refreshable:"false"`
 }
 
-func (p *functionConfig) init(base *BaseTable) {
+func (p *functionConfig) init(base *BaseTable, localStoragePath string) {
+	p.GrepMaxArgumentBytes = ParamItem{
+		Key:          "function.grep.maxArgumentBytes",
+		Version:      "3.1.0",
+		DefaultValue: "65536",
+		Export:       true,
+		Doc:          "Maximum byte length of GrepOp arguments. Invalid or non-positive values fall back to 65536. Changes apply to newly prepared operators.",
+		Formatter: func(value string) string {
+			parsed, err := strconv.ParseInt(value, 10, 64)
+			if err != nil || parsed <= 0 {
+				return p.GrepMaxArgumentBytes.DefaultValue
+			}
+			return value
+		},
+	}
+	p.GrepMaxArgumentBytes.Init(base.mgr)
+
+	p.GrepMaxRegexBytes = ParamItem{
+		Key:          "function.grep.maxRegexBytes",
+		Version:      "3.1.0",
+		DefaultValue: "10485760",
+		Export:       true,
+		Doc:          "Regex engine compiled-program size budget in bytes. Invalid or non-positive values fall back to 10485760. Changes apply to newly prepared operators.",
+		Formatter: func(value string) string {
+			parsed, err := strconv.ParseInt(value, 10, 64)
+			if err != nil || parsed <= 0 {
+				return p.GrepMaxRegexBytes.DefaultValue
+			}
+			return value
+		},
+	}
+	p.GrepMaxRegexBytes.Init(base.mgr)
+
+	p.GrepMaxDFACacheBytes = ParamItem{
+		Key:          "function.grep.maxDFACacheBytes",
+		Version:      "3.1.0",
+		DefaultValue: "8388608",
+		Export:       true,
+		Doc:          "Regex engine DFA cache budget in bytes; not an aggregate process memory limit. Invalid or non-positive values fall back to 8388608. Changes apply to newly prepared operators.",
+		Formatter: func(value string) string {
+			parsed, err := strconv.ParseInt(value, 10, 64)
+			if err != nil || parsed <= 0 {
+				return p.GrepMaxDFACacheBytes.DefaultValue
+			}
+			return value
+		},
+	}
+	p.GrepMaxDFACacheBytes.Init(base.mgr)
+
+	p.GrepBatchSize = ParamItem{
+		Key:          "function.grep.batchSize",
+		Version:      "3.1.0",
+		DefaultValue: "128",
+		Export:       true,
+		Doc:          "Candidate text rows per Grep read batch, independent of the matching limit. Invalid or non-positive configuration falls back to 128. Changes apply to newly prepared operators.",
+		Formatter: func(value string) string {
+			parsed, err := strconv.ParseInt(value, 10, 64)
+			if err != nil || parsed <= 0 {
+				return p.GrepBatchSize.DefaultValue
+			}
+			return value
+		},
+	}
+	p.GrepBatchSize.Init(base.mgr)
+
+	p.GrepMaxScanRows = ParamItem{
+		Key:          "function.grep.maxScanRows",
+		Version:      "3.1.0",
+		DefaultValue: "0",
+		Export:       true,
+		Doc:          "Soft threshold for text rows scanned by Grep per segment. 0 disables it; invalid or negative configuration falls back to 0. Checked between matching groups, which may be smaller than a read batch when the remaining match quota is small. A group may exceed the threshold. NGRAM-rejected rows and NULLs do not count; Probe scans do. Candidate offsets remain complete. Stopping with unread candidates may produce incomplete results. Changes apply to newly prepared Grep operators.",
+		Formatter: func(value string) string {
+			parsed, err := strconv.ParseInt(value, 10, 64)
+			if err != nil || parsed < 0 {
+				return p.GrepMaxScanRows.DefaultValue
+			}
+			return value
+		},
+	}
+	p.GrepMaxScanRows.Init(base.mgr)
+
 	p.BatchFactor = ParamItem{
 		Key:          "function.batch_factor.",
 		Version:      "2.6.7",
@@ -224,9 +314,37 @@ func (p *functionConfig) init(base *BaseTable) {
 		Key:          "function.analyzer.local_resource_path",
 		Version:      "2.5.16",
 		Export:       true,
-		DefaultValue: "/var/lib/milvus/analyzer",
+		DefaultValue: "",
+		Forbidden:    true,
+		Doc:          "Admission directory for new or changed analyzer dictionaries. Empty uses localStorage.path/analyzer. Existing schemas retain their paths; new reads reject symbolic links. Restart required.",
+		Formatter: func(value string) string {
+			if value == "" {
+				value = filepath.Join(localStoragePath, "analyzer")
+			}
+			if !filepath.IsAbs(value) || filepath.Clean(value) == "/" {
+				panic(merr.WrapErrParameterInvalidMsg("function.analyzer.local_resource_path must be an absolute non-root directory"))
+			}
+			return filepath.Clean(value)
+		},
 	}
 	p.LocalResourcePath.Init(base.mgr)
+
+	p.AnalyzerMaxDictSize = ParamItem{
+		Key:          "function.analyzer.max_dict_size",
+		Version:      "3.0",
+		DefaultValue: "67108864",
+		Doc:          "Maximum dictionary bytes for new or changed analyzers and inline requests. Existing schemas are not rechecked. Must be positive; restart required.",
+		Export:       true,
+		Forbidden:    true,
+		Formatter: func(value string) string {
+			size, err := strconv.ParseUint(value, 10, 63)
+			if err != nil || size == 0 {
+				panic(merr.WrapErrParameterInvalidMsg("function.analyzer.max_dict_size must be a positive byte count"))
+			}
+			return value
+		},
+	}
+	p.AnalyzerMaxDictSize.Init(base.mgr)
 
 	p.LinderaDownloadUrls = ParamGroup{
 		KeyPrefix: "function.analyzer.lindera.download_urls.",

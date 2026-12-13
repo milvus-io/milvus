@@ -6,10 +6,11 @@
 - **Component:** QueryNode, Segcore, Storage, Caching Layer
 - **Related Issues:** [milvus-io/milvus#51245](https://github.com/milvus-io/milvus/issues/51245)
 - **Implementation:** [milvus-io/milvus#51246](https://github.com/milvus-io/milvus/pull/51246)
+- **Internal-wait and configuration follow-up:** [milvus-io/milvus#55541](https://github.com/milvus-io/milvus/pull/55541)
 
 ## Summary
 
-This design adds an experimental asynchronous load path for field data backed
+This design describes the default asynchronous load path for field data backed
 by the Storage V3 manifest and column-group reader. The existing caching-layer
 `Translator` interface remains synchronous, but the work behind
 `ManifestGroupTranslator::get_cells()` is decomposed into coroutine-based read
@@ -35,14 +36,16 @@ The design has six main properties:
 6. Caller cancellation and the first sibling failure cancel pending windows;
    failures are published before a window releases its budget lease.
 
-The path is guarded by the temporary
-`queryNode.segcore.storageV2.enableAsyncLoad` switch, which defaults to
-`false`. Async loading support for data and indexes is incomplete, and enabling
-the switch is currently unsupported. The legacy `LoadCellBatchAsync` path
-remains the default.
+The path is guarded by the internal
+`queryNode.segcore.load.asyncReadEnabled` switch, which defaults to
+`true`. Explicitly setting it to `false` selects `LoadCellBatchesAsync`, which
+awaits admission and HIGH/LOW tasks that perform synchronous reads and
+finalization. The retired future-returning `LoadCellBatchAsync` API and `CellLoadFuture` alias are removed.
+Change the mode by restarting QueryNode so readers capture the selected mode.
+Outer synchronous wrappers and MIDDLE scheduling remain unchanged.
 
-This PR covers Storage V3 field data and JSON key-stat column groups. It does
-not make scalar-index loading asynchronous.
+This document covers Storage V3 field data and JSON key-stat column groups.
+Index loading is covered by the [index loader design](../legacy-index-async-loading.md).
 
 ## Terminology
 
@@ -56,20 +59,23 @@ This document follows the names used by the current Segcore implementation:
 | read window | One async storage request containing one or more adjacent cache cells and all row groups belonging to them. |
 | loaded bytes | The estimated final decoded size used to split read windows. |
 | transient bytes | The estimated peak temporary memory held from admission through finalization. This is the memory dimension charged by load admission. |
-| admission slot | One admitted, unfinished load window, legacy field-data batch, or index stream slice. It is released with the transient-byte reservation. |
+| admission slot | One admitted, unfinished load window, legacy field-data batch, index stream slice, or async metadata preparation operation. It is released with the transient-byte reservation. |
 | finalization | Converting Arrow record batches into Milvus `GroupChunk` data, including local mmap-file materialization when enabled. |
 
-This feature is part of the Storage V3 load path. Some existing implementation
-identifiers still use the historical `storageV2` name, including the
-`storagev2translator` namespace and the
-`queryNode.segcore.storageV2.*` configuration keys. Those identifiers are kept
-for compatibility and do not define the feature's public terminology.
+This feature is part of the Storage V3 load path. The `storagev2translator`
+namespace retains its historical name; it does not define the feature's public
+terminology. Loading configuration now lives under `queryNode.segcore.load`,
+with native settings in `storage/LoadConfig`. The old
+`queryNode.segcore.storageV2.*` loading keys and `common` admission keys are
+removed without compatibility aliases. Existing overrides must migrate as
+described under [Configuration and Rollout](#configuration-and-rollout).
 
 ## Motivation
 
-### Existing behavior
+### Original behavior
 
-The existing manifest translator loads cells through `LoadCellBatchAsync`:
+Before the coroutine refactor, the manifest translator loaded cells through
+the now-removed `LoadCellBatchAsync` API:
 
 ```text
 cache miss
@@ -81,8 +87,10 @@ cache miss
   -> return futures to the synchronous translator
 ```
 
-This path already merges adjacent row groups and applies load admission, but a
-worker executing a batch remains tied to the synchronous storage call. For a
+This path already merged adjacent row groups and applied load admission.
+The current synchronous backend retains those properties and still occupies a
+HIGH/LOW worker during each synchronous storage call, even though its caller
+awaits completion through `LoadCellBatchesAsync`. For a
 wide schema, many row groups, or high object-storage latency, useful parallelism
 therefore depends on occupying more load threads.
 
@@ -111,15 +119,16 @@ semantics, and error categories across coroutine and executor boundaries.
   existing translator.
 - Cancel pending sibling windows after the first failure and propagate the
   original typed error.
-- Keep the experimental path disabled by default with the legacy path as
-  fallback.
+- Enable asynchronous storage reads by default while retaining an explicit
+  synchronous-backend fallback.
 - Reuse the same async pipeline for normal manifest field data and JSON
   key-stat column groups.
 
 ## Non-Goals
 
-- Async scalar-index loading. That is a follow-up under issue #51245.
-- Removing `LoadCellBatchAsync` or the legacy translator path in this PR.
+- Index-loader design, which is documented separately.
+- Removing the synchronous storage backend. Its caller now uses
+  `LoadCellBatchesAsync`; the old future-returning batch API is removed.
 - Changing the public caching-layer `Translator` interface to return a future
   or coroutine.
 - Making the entire segment-load API asynchronous. Top-level `Reader::create()`
@@ -149,20 +158,24 @@ A cache miss then selects one of two implementations:
 
 ```text
 ManifestGroupTranslator::get_cells()
-  |
-  +-- enable_async_load_ == false
-  |     -> get_cells_legacy()
-  |     -> LoadCellBatchAsync()
-  |
-  +-- enable_async_load_ == true
-        -> get_cells_via_async_pipeline()
-        -> blockingWait(LoadCellsAsync())
+  -> blockingWait(get_cells_async())
+       |
+       +-- enable_async_load_ == false
+       |     -> co_await get_cells_legacy()
+       |     -> co_await LoadCellBatchesAsync()
+       |          -> await admission and HIGH/LOW task completion
+       |          -> tasks perform synchronous reads and finalization
+       |
+       +-- enable_async_load_ == true
+             -> co_await get_cells_via_async_pipeline()
+             -> co_await LoadCellsAsync()
 ```
 
 The outer call is still synchronous because the caching-layer contract is
-unchanged. During cell loading, storage waits and sibling windows compose
-inside `LoadCellsAsync` as coroutines on dedicated executors rather than as one
-blocking storage operation per load task.
+unchanged. Both branches await their internal work, but only the enabled branch
+uses native asynchronous storage reads through `LoadCellsAsync`. The disabled
+branch still performs blocking I/O inside HIGH/LOW tasks. Outer synchronous
+wrappers and MIDDLE scheduling remain in place; removing them is separate work.
 
 The switch is passed into translators created for:
 
@@ -193,8 +206,10 @@ build manifest load tasks and projected-column specs
   -> blockingWait(OpenChunkReadersAsync())
        -> shared priority-aware async-load executor
        -> collectAllWindowed(max concurrent opens = 16)
+       -> await shared load slot (zero transient-byte charge)
        -> Reader::get_chunk_reader_async(column_group_index, needed_columns)
        -> validate status and non-null reader
+       -> release each slot after its open drains
        -> return readers in spec order
   -> reuse prepared readers for column-size estimates
   -> move each reader into its MIDDLE-pool load task
@@ -211,13 +226,16 @@ preparation, so a configuration change cannot switch it between stages.
 
 JSON key stats use the same helper: eager loading opens one reader projecting
 all columns; lazy loading batches one projected reader per column and reuses a
-prepared reader for size estimates. These call sites currently pass a null
-`OpContext`, so they do not provide context cancellation to reader preparation.
+prepared reader for size estimates. These call sites borrow the JSON preparation
+request's `OpContext` and use its effective runtime load priority.
 
-The concurrency cap is **per `OpenChunkReadersAsync` call**, not process-wide.
-It is separate from the bytes-and-slots admission used by `LoadCellsAsync`;
-reader opens do not acquire either resource, and the cap does not bound cell-read
-windows or total memory across concurrent batches.
+The window of 16 is **per `OpenChunkReadersAsync` call**. Each child also
+acquires `{transient_bytes: 0, slots: 1}` from the process-wide
+`LoadAdmissionController` before invoking the storage factory, sharing its limit
+and priority queues with data and index loads. The slot belongs to the open
+operation, not the returned reader, and remains held until issued storage work
+drains. Footer memory is not charged. A storage reader may open multiple files
+internally, so the limit does not directly bound file I/O or total footer memory.
 
 Cancellation is checked before each storage factory invocation. The first
 observed open failure cancels pending dispatches; already issued opens are
@@ -233,6 +251,59 @@ cover every reader-construction entry point: the `LoadColumnGroup` overload
 taking `RuntimeResourceState*` still calls synchronous `get_chunk_reader()`.
 Top-level `Reader::create()` and subsequent metadata access also retain their
 synchronous interfaces.
+
+### JSON stats preparation
+
+`JsonStatsTranslator` captures `enableAsyncLoad` when constructed, including when
+warmup is disabled. Each preparation attempt passes that mode to `JsonKeyStats`,
+its projected-column translators and its BSON translator. Later configuration
+changes cannot switch transport midway through initialization or on a cache miss.
+Direct `JsonKeyStats::Load` callers use a supplied `FileManagerContext` mode, or
+capture the global setting at their first load.
+
+Preparation borrows an `OpContext` for the complete call. A local context merges
+the configured priority with the request's override and supplies cancellation to:
+
+1. The direct `meta.json` read and parse. Async mode uses `RemoteInputStream`
+   and holds one shared load slot through remote open/read; sync mode uses
+   ChunkManager. Neither mode stages another local metadata copy.
+2. Parquet footer inspection through `ParquetFormatReader::open_async()` or
+   `open()`. Async opens use the shared priority-aware executor and a window of
+   at most 16 outstanding files per preparation call. Footer tasks are created
+   lazily as the window advances; file paths and metadata results still scale
+   with file count. Synchronous first-file reads
+   stay on the caller; remaining files use the existing HIGH worker pool. Each
+   async footer inspection reserves one shared load slot without charging footer bytes.
+3. Eager or lazy projected-reader opening through `OpenChunkReadersAsync`, and
+   BSON file inspection during construction of its cache translator.
+
+Schema and row-count preparation inspects each Parquet file once. Row counts are
+retained per file; only the first file of each group retains a schema. When
+`meta.json` is absent or has no typed keys, the compatibility path additionally
+reads the first raw footer through `ParquetFormatReader::MetaTrait` in the pinned
+mode. The async compatibility read reserves its own shared slot after the prior
+inspection slots are released. This preserves legacy layout KV appended separately
+from `ARROW:schema`,
+which Arrow's reconstructed schema can omit. All group schemas are registered before any column-group translator is
+created. Full Parquet payloads are not materialized for this phase. Subsequent
+projected-reader opening may still fetch footer metadata through storage's cache.
+
+Cancellation stops pending dispatch; already-issued storage opens and reads drain
+before borrowed contexts, readers or buffers are released. A cancelled attempt
+does not publish its outer cache cell; a retry creates a new `JsonKeyStats`.
+Synchronous I/O remains non-interruptible while in flight. Metadata buffers and
+schemas remain coordination overhead, without a separate payload cache charge.
+`Reader::create()`, JSON parsing and the cache's outer `get_cells()` retain their
+synchronous interfaces. Actual non-blocking remote I/O depends on the filesystem
+backend. The current Parquet adapter still acquires its file handle through
+synchronous `OpenInputFile`; native files then perform size/footer I/O through
+futures. Generic filesystems may block during handle acquisition or use Arrow's
+worker-based fallback. This change does not alter that storage-layer contract.
+
+The BSON transport and directory ownership contract is described in
+[the index loader design](../legacy-index-async-loading.md#bson-shared-key-loading).
+This migration does not cover old storage V1/V2 raw-field readers or Knowhere's
+internal loading operations.
 
 ### Cell-load flow
 
@@ -373,12 +444,21 @@ state.
 Reader preparation and cell loading share the default process-wide
 `folly::CPUThreadPoolExecutor`, resolved through `ResolveAsyncLoadExecutor`, with:
 
-- a positive worker limit from `queryNode.segcore.storageV2.asyncLoadThreadPoolSize`,
+- a positive worker limit from `queryNode.segcore.load.executorThreads`,
   defaulting to `max(1, min(CPU_NUM, 16))`;
 - two unbounded priority queues;
-- thread name prefix `MILVUS_ASYNC_LOAD_`.
+- thread name prefix `MILVUS_ASYNC_LOAD_`;
+- Linux worker nice value 19, applied at thread creation, including pool growth.
 
-QueryNode applies this limit at startup and watches updates and override deletion.
+Both HIGH and LOW task queues run on these nice-19 workers. OS CPU scheduling
+priority is separate from the queue ordering: under CPU contention, loading can
+receive less CPU time, including demand loads that queries wait for. This is a
+fixed default-pool policy, not a dynamically configurable setting. Supplied
+executors retain their own thread policy; non-Linux platforms keep the existing
+named-thread factory because nice is not uniformly per-thread. Folly logs a
+warning and keeps the inherited priority if the OS rejects the nice change.
+
+QueryNode applies the worker limit at startup and watches updates and override deletion.
 Configuration alone does not create the executor; its first user creates it with
 the latest limit. Updates resize the same executor, preserving queued work and
 existing keep-alives. Shrinking may wait for running workers, so configuration
@@ -454,7 +534,7 @@ the CRT-backed S3 build path through `WITH_CRT`.
 The pipeline uses the process-wide
 `storage::LoadAdmissionController::GetInstance()` instance. The controller is
 shared with legacy field-data batches and scalar-index V3 stream slices.
-Each current production caller reserves one slot and its estimated transient
+Payload callers reserve one slot and their estimated transient
 bytes in a single request:
 
 ```cpp
@@ -508,16 +588,17 @@ release that work instead of blocking on admission. Callers must not hold an
 admission while waiting for child work that needs the same exhausted controller.
 
 The slot capacity counts unfinished windows, batches, and stream slices; it
-does not count worker threads or individual storage RPCs. A window can fan out
-inside the storage implementation. Reader opens retain their separate per-call
-concurrency limit. Stage-specific I/O or CPU admission can be considered later
+does not count worker threads or individual storage RPCs. Async reader opens
+and index/JSON metadata preparation also reserve one slot with a zero-byte
+charge, retaining their per-call concurrency windows. A window or reader open
+can fan out inside the storage implementation. Stage-specific I/O or CPU admission
+can be considered later
 if measurements show that a window-level limit is insufficient.
 
-The async feature can technically run with both capacities `0`, but enabling it
-is currently unsupported. Before supported enablement, async loading needs to
-be completed and the default admission limits validated. When async loading is
-enabled, absent admission parameters default to a 2 GiB transient byte budget
-and `2 * hardware.GetCPUNum()` slots. When async loading is disabled, absent
+Explicitly setting both capacities to `0` removes both admission limits.
+When async loading is enabled, absent admission parameters default to a
+2 GiB transient byte budget
+and `10 * hardware.GetCPUNum()` slots. When async loading is disabled, absent
 parameters resolve to `0`, preserving the legacy unlimited admission behavior.
 Each explicitly configured value, including `0`, takes precedence independently
 of the switch. Negative values are normalized to the parameter's declared
@@ -576,8 +657,9 @@ hop after the remote future completes.
 
 ### Mmap-backed fields
 
-Mmap finalization creates local files and performs blocking write syscalls. If
-`common.diskWriteNumThreads` is positive, the translator asks
+Mmap finalization creates local files and performs blocking write syscalls.
+`common.diskWriteNumThreads` defaults to Milvus's effective CPU count when unset.
+When the effective value is positive, the translator asks
 `LocalFileIOPool` for a keep-alive token only after the remote read succeeds and
 then schedules the complete finalization task there.
 
@@ -591,15 +673,15 @@ disabling the local-file pool therefore does not wait for unrelated remote
 reads. Once finalization has been queued, pool shutdown drains that work before
 retiring the executor.
 
-`FileWriter` remains synchronous. A global `WritePermit` limits concurrent
-blocking writes to the configured local-file worker count across `FileWriter`
-callers, and the existing disk write rate limiter and load priority remain in
-effect.
+`FileWriter` remains synchronous and executes on its calling thread. The local
+file pool limits concurrency only for tasks submitted to it; synchronous callers
+outside the pool have no additional global write-concurrency limit. The existing
+disk write rate limiter and load priority remain in effect.
 
-If `common.diskWriteNumThreads` is `0`, no dedicated local-file executor exists
-and mmap finalization falls back to the async load executor. This preserves the
-existing default configuration while allowing deployments to isolate blocking
-local writes during async-load rollout.
+If `common.diskWriteNumThreads` is explicitly `0`, no dedicated local-file
+executor exists and mmap finalization falls back to the async load executor.
+Positive overrides are preserved. The shipped YAML leaves this key unset so
+default async loads isolate blocking local writes without a separate override.
 
 ## Cancellation and Failure Propagation
 
@@ -685,24 +767,34 @@ remote record batches are not considered consumed until the final
 
 | Parameter | Default | Refresh behavior | Purpose |
 |---|---:|---|---|
-| `queryNode.segcore.storageV2.enableAsyncLoad` | `false` | watched dynamically; mode is captured during preparation/construction | internal experimental switch; enabling is currently unsupported |
-| `queryNode.segcore.storageV2.asyncLoadThreadPoolSize` | `min(CPUNUM, 16)`, at least 1 | watched dynamically; invalid/non-positive values restore the default | shared async executor worker limit; independent of admission slots |
-| `queryNode.segcore.storageV2.asyncLoadReadWindowSizeBytes` | `16777216` (16 MiB) | watched dynamically; non-positive values fall back to 16 MiB | target loaded bytes per contiguous read window |
-| `common.loadTransientBudgetBytes` | unset: `2 GiB` with async enabled, otherwise `0` | refreshable; explicit values override the switch | QueryNode admitted transient bytes across load paths |
-| `common.loadAdmissionSlots` | unset: `2 × CPUNUM` with async enabled, otherwise `0` | refreshable; explicit values override the switch | QueryNode admitted, unfinished load windows, batches, and index stream slices |
-| `common.diskWriteNumThreads` | `0` | applied through disk-writer configuration | optional local mmap-finalization executor and write concurrency limit |
+| `queryNode.segcore.load.asyncReadEnabled` | `true` | restart QueryNode; existing readers retain their mode | selects asynchronous storage reads for supported loaders |
+| `queryNode.segcore.load.executorThreads` | `min(CPUNUM, 16)`, at least 1 | watched dynamically; invalid/non-positive values restore the default | shared async executor worker limit; independent of admission slots |
+| `queryNode.segcore.load.fieldData.cellTargetSizeBytes` | `4194304` (4 MiB) | watched dynamically; applies to newly built cells | target average field-data cell size, independent of async reads and cache eviction |
+| `queryNode.segcore.load.fieldData.readWindowSizeBytes` | `16777216` (16 MiB) | watched dynamically; non-positive values fall back to 16 MiB | target loaded bytes per contiguous read window |
+| `queryNode.segcore.load.admission.transientBudgetBytes` | unset: `2 GiB` with async enabled, otherwise `0` | refreshable; explicit values override the switch | QueryNode admitted transient bytes across load paths |
+| `queryNode.segcore.load.admission.slots` | unset: `10 × CPUNUM` with async enabled, otherwise `0` | refreshable; explicit values override the switch | QueryNode admitted, unfinished load windows, batches, index stream slices, and async metadata preparation operations |
+| `common.diskWriteNumThreads` | `CPUNUM` when unset | applied through disk-writer configuration | local mmap-finalization executor and write concurrency limit; explicit `0` disables both |
 
-The async switch, async executor size, and both load admission parameters are intentionally not
-exported in the generated public config surface or listed in `milvus.yaml`.
-The admission parameters remain available for explicit internal configuration
-and dynamic updates. Async loading support for data and indexes is incomplete; this document
-describes the implemented field-data stages, not complete async index support.
-Enabling the switch is currently unsupported. Complete async loading support
-and validate these defaults before supporting enablement.
+All six `queryNode.segcore.load` parameters and `common.diskWriteNumThreads`
+have `Export: false` and are absent from `milvus.yaml`. They remain available
+for explicit internal configuration.
+The previous `queryNode.segcore.storageV2` loading keys and `common` admission
+keys are removed without aliases; existing overrides must use the keys above.
+Async reads are enabled by default for supported loaders. Without explicit
+admission settings, QueryNode applies a 2 GiB transient-byte budget and
+10 × CPUNUM slots. The wider slot limit lets the byte budget govern more payload
+loads while still bounding metadata operations that reserve slots without bytes.
+The executor worker default remains `min(CPUNUM, 16)`.
+
+The native load-mode flag remains false until QueryNode initialization installs
+the admission limits and publishes the configured mode. This bootstrap value is
+not the QueryNode configuration default; standalone DataNode initialization does
+not enable QueryNode's load mode. This document describes the field-data pipeline;
+index loading is covered by the separate index design documents.
 
 Admission limits must be non-negative integers. Malformed strings, values outside
 int64, and negative values fall back to their declared defaults (2 GiB and
-2 × CPUNUM); a valid explicit zero still disables that limit. The async executor
+10 × CPUNUM); a valid explicit zero still disables that limit. The async executor
 size must be a positive int32, and invalid values restore its default.
 
 Disk writer configuration validates the mode and rate-limiter parameters before
@@ -740,28 +832,35 @@ async switch recomputes both defaults while preserving explicit limits. In
 particular, disabling async removes any implicit admission limits even though
 existing async translators retain their mode; it does not revoke held leases.
 
-Planned validation sequence after these prerequisites are met:
+Deployment validation and rollback:
 
-1. Configure a positive `common.loadTransientBudgetBytes` appropriate for the
-   QueryNode memory envelope, and a positive `common.loadAdmissionSlots` to
+1. Configure a positive `queryNode.segcore.load.admission.transientBudgetBytes` appropriate for the
+   QueryNode memory envelope, and a positive `queryNode.segcore.load.admission.slots` to
    independently cap unfinished load work.
-2. Optionally configure `common.diskWriteNumThreads` when mmap finalization
-   should be isolated from the async load executor.
-3. Enable `queryNode.segcore.storageV2.enableAsyncLoad` on a limited set of
-   QueryNodes.
-4. Reload or replace test segments so their translators capture the new mode.
+2. The default `common.diskWriteNumThreads` isolates mmap finalization on a
+   local-file pool sized to the CPU count. Override it for the local disk workload;
+   this also limits synchronous FileWriter operations in legacy and index loads.
+3. Async reads are enabled by default. For a synchronous comparison cohort,
+   explicitly set `queryNode.segcore.load.asyncReadEnabled=false`.
+4. Restart the affected QueryNodes after changing the mode so all translators
+   capture it consistently.
 5. Compare load latency, peak memory, object-storage errors, cancellation, and
    query availability with the legacy cohort.
-6. Disable the switch for new translators if rollback is needed.
+6. For rollback, explicitly set the switch to `false` and restart QueryNode.
+   Unset admission limits then become unlimited; explicit limits remain in effect.
 
 ## Compatibility
 
 - The caching-layer translator API and returned `GroupChunk` representation do
   not change.
 - Cache keys, cell IDs, warmup policy, and eviction support are unchanged.
-- The legacy path remains the default.
+- Supported loaders use asynchronous storage reads by default. Explicitly
+  disabling the switch retains synchronous reads with internal admission and
+  task-completion waits handled by `LoadCellBatchesAsync`.
+- The retired batch API and old loading configuration keys are not retained
+  for compatibility; existing configuration overrides must migrate.
 - Batch manifest and JSON key-stat paths use async reader opening when the
-  experimental switch is enabled; the outer load interfaces still wait for
+  async-read switch is enabled; the outer load interfaces still wait for
   preparation to finish before installing translators.
 - The async mode is captured per translator, avoiding a mid-load mode switch.
 - Memory and mmap finalization use the same `load_group_chunk()` implementation
@@ -855,13 +954,13 @@ sealed-segment tests, and `make verifiers`.
   describes the shared overhead policy based on byte and slot limits.
 - Add dedicated window/read/finalization latency metrics before broad rollout.
 - Validate the 2 GiB transient budget and CPU-derived slots with the read-window
-  default on object-storage and mmap workloads before supported enablement.
+  default on object-storage and mmap workloads during default-on validation.
 - Decide whether native async storage support must become a hard requirement
   instead of allowing the synchronous `get_chunks_async()` fallback.
 - Consider a storage-aware sparse-window planner only if contiguous windows
   leave measurable throughput on the table.
-- Enable the path by default after rollout validation, then remove the
-  temporary switch and legacy-only concepts in a separate cleanup.
+- Retain the explicit synchronous fallback during default-on validation; any
+  removal of the switch or synchronous backend requires a separate change.
 
 ## Key Source Files
 
@@ -872,7 +971,7 @@ sealed-segment tests, and `make verifiers`.
 | shared async executor and priority | `internal/core/src/storage/AsyncLoadExecutor.{h,cpp}` |
 | native exception classification | `internal/core/src/segcore/storagev2translator/AsyncLoadException.h` |
 | manifest translator integration | `internal/core/src/segcore/storagev2translator/ManifestGroupTranslator.{h,cpp}` |
-| per-process async configuration | `internal/core/src/segcore/storagev2translator/StorageV2Config.{h,cpp}` |
+| per-process async configuration | `internal/core/src/storage/LoadConfig.{h,cpp}` |
 | cell metadata and size planning | `internal/core/src/segcore/storagev2translator/GroupCTMeta.h` |
 | bytes-and-slots load admission | `internal/core/src/storage/LoadAdmissionController.{h,cpp}` |
 | mmap finalization executor | `internal/core/src/storage/LocalFileIOPool.{h,cpp}` |

@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include "index/test_utils/IndexCacheTestUtils.h"
+
 #include <gtest/gtest.h>
 #include <arrow/io/memory.h>
 
@@ -25,7 +27,7 @@
 
 #include "index/IndexTypeAdapter.h"
 #include "index/PackedIndexLoad.h"
-#include "storage/AsyncLoadExecutor.h"
+#include "storage/LoadScheduling.h"
 #include "folly/coro/BlockingWait.h"
 #include "storage/IndexEntryDirectStreamWriter.h"
 #include "storage/RemoteInputStream.h"
@@ -100,16 +102,17 @@ OpenFromSource(const ReaderBackend& backend,
         options.mmap_dir_path = std::filesystem::temp_directory_path().string();
     }
     options.params = backend.LoadParams(metadata);
-    if (family != families::kJsonFlat) {
-        options.params = AnnotateJsonProjectionCompleteness(
-            std::move(options.params), source);
-    }
+    options.params =
+        AnnotateJsonProjectionCompleteness(std::move(options.params), source);
     const auto expected_caps = loader_entry.derive_caps(options.params);
-    auto reader = loader_entry.Load(
-        {OpenedIndexSource{LegacyIndexSource{
-             std::shared_ptr<storage::FileSource>(&source, [](auto*) {}),
-             false}},
-         options});
+    auto reader = loader_entry
+                      .Load({OpenedIndexSource{LegacyIndexSource{
+                                 std::shared_ptr<storage::FileSource>(
+                                     &source, [](auto*) {}),
+                                 false}},
+                             options,
+                             milvus::index::test::TestIndexCacheConfig()})
+                      ->CreateReader(nullptr);
     CheckReaderBackend(reader, backend, expected_caps);
     return reader;
 }
@@ -134,23 +137,21 @@ inline IIndexReaderBasePtr
 OpenV3(const ReaderBackend& backend,
        const TestArtifactData& artifact,
        const BackendCaseMetadata& metadata = {},
-       bool use_async = false) {
+       bool use_async = false,
+       milvus::OpContext* context = nullptr) {
     auto input = std::make_shared<storage::RemoteInputStream>(
         std::make_shared<arrow::io::BufferReader>(
             MakePackedArtifactBuffer(artifact)));
     auto source = storage::IndexEntryReader::Open(input, input->Size());
     storage::LoadOptions options;
+    options.op_ctx = context;
     options.enable_mmap = backend.MmapRequested();
     if (options.enable_mmap) {
         options.mmap_dir_path = std::filesystem::temp_directory_path().string();
     }
     options.params = backend.LoadParams(metadata);
-    if (backend.Family() != families::kJsonFlat) {
-        options.params =
-            AnnotateJsonProjectionCompleteness(std::move(options.params),
-                                               source->Directory(),
-                                               source->IndexMeta());
-    }
+    options.params = AnnotateJsonProjectionCompleteness(
+        std::move(options.params), source->Directory(), source->IndexMeta());
     const auto family = ResolvePackedLoadFamily(
         backend.Family(), source->IndexMeta(), options.params);
     const auto loader_entry = LoaderRegistry::Instance().Lookup(family);
@@ -164,19 +165,23 @@ OpenV3(const ReaderBackend& backend,
         const auto priority = proto::common::LoadPriority::HIGH;
         auto async_source =
             folly::coro::blockingWait(folly::coro::co_withExecutor(
-                storage::ResolveAsyncLoadExecutor({}, priority),
+                storage::ResolveLoadExecutor({}, priority),
                 storage::AsyncIndexEntryReader::Open(input, 0, priority)));
-        reader = loader_entry.Load(
-            {OpenedIndexSource{PackedIndexSource{
-                 std::shared_ptr<storage::AsyncIndexEntryReader>(
-                     std::move(async_source))}},
-             options});
+        reader = loader_entry
+                     .Load({OpenedIndexSource{PackedIndexSource{
+                                std::shared_ptr<storage::AsyncIndexEntryReader>(
+                                    std::move(async_source))}},
+                            options,
+                            milvus::index::test::TestIndexCacheConfig()})
+                     ->CreateReader(nullptr);
     } else {
-        reader =
-            loader_entry.Load({OpenedIndexSource{PackedIndexSource{
-                                   std::shared_ptr<storage::IndexEntryReader>(
-                                       std::move(source))}},
-                               options});
+        reader = loader_entry
+                     .Load({OpenedIndexSource{PackedIndexSource{
+                                std::shared_ptr<storage::IndexEntryReader>(
+                                    std::move(source))}},
+                            options,
+                            milvus::index::test::TestIndexCacheConfig()})
+                     ->CreateReader(nullptr);
     }
     CheckReaderBackend(reader, backend, expected_caps);
     return reader;

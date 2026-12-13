@@ -4,6 +4,8 @@ package packed
 #cgo pkg-config: milvus_core milvus-storage
 #include <stdlib.h>
 #include "milvus-storage/ffi_c.h"
+#include "storage/storage_c.h"
+#include "storage/loon_ffi/ffi_writer_c.h"
 #include "storage/loon_ffi/external_spec_c.h"
 #include "arrow/c/abi.h"
 #include "arrow/c/helpers.h"
@@ -11,37 +13,38 @@ package packed
 import "C"
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
+	"time"
 	"unsafe"
 
 	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus/internal/storagev2"
 	_ "github.com/milvus-io/milvus/internal/util/cgo"
+	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	snapshotformat "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
+	sharedstoragev2 "github.com/milvus-io/milvus/pkg/v3/storagev2"
+	"github.com/milvus-io/milvus/pkg/v3/util/externalspec/specutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-// ErrLoonTransient marks any failure surfaced by the loon FFI layer. Some
-// milvus-storage paths can still lose their structured error detail and fall
-// back to a generic error code, so callers cannot reliably distinguish a
-// transient failure from a permanent one. Treat all loon failures as retryable
-// for now and rely on a bounded retry budget plus outer error handling to keep
-// the worst case finite.
-//
-// TODO(storage v3): once every milvus-storage FFI path preserves explicit error
-// codes end-to-end, narrow this sentinel to the retryable cases and let other
-// errors propagate immediately as retry.Unrecoverable.
-var ErrLoonTransient = errors.New("loon FFI transient error")
+// Preserve sentinel identity for existing retry guards after snapshot extraction.
+var (
+	ErrLoonTransient = objectstorage.ErrLoonTransient
+	ErrLoonPermanent = objectstorage.ErrLoonPermanent
+)
 
-// ErrLoonPermanent marks a loon FFI failure whose err_code the producer
-// itself reports as non-retryable (loon_ffi_is_retryable_errcode == 0):
-// access denied, malformed input, corrupt data. Retrying cannot succeed;
-// callers' retry guards must terminate on it.
-var ErrLoonPermanent = errors.New("loon FFI permanent error")
+// ErrLoonCommitRetryable marks a native transaction commit failure eligible
+// for the StorageV3 manifest retry policy.
+var ErrLoonCommitRetryable = errors.New("loon transaction commit retryable")
 
 // Property keys exported by milvus-storage/ffi_c.h.
 var (
@@ -63,8 +66,11 @@ var (
 	PropertyFSGCPCredentialJSON   = C.GoString(C.loon_properties_fs_gcp_credential_json)
 	PropertyFSUseCustomPartUpload = C.GoString(C.loon_properties_fs_use_custom_part_upload)
 	PropertyFSMaxConnections      = C.GoString(C.loon_properties_fs_max_connections)
+	PropertyFSS3UseCRT            = C.GoString(C.loon_properties_fs_s3_use_crt)
 	PropertyFSTLSMinVersion       = C.GoString(C.loon_properties_fs_tls_min_version)
 	PropertyFSUseCRC32CChecksum   = C.GoString(C.loon_properties_fs_use_crc32c_checksum)
+
+	PropertyFSAzureForceFlatNamespace = C.GoString(C.loon_properties_fs_azure_force_flat_namespace)
 
 	PropertyWriterPolicy             = C.GoString(C.loon_properties_writer_policy)
 	PropertyWriterFormat             = C.GoString(C.loon_properties_writer_format)
@@ -73,20 +79,68 @@ var (
 
 	// CMEK (Customer Managed Encryption Keys) writer properties
 	PropertyWriterEncEnable = C.GoString(C.loon_properties_writer_enc_enable)    // Enable encryption for written data
-	PropertyWriterEncKey    = C.GoString(C.loon_properties_writer_enc_key)       // Encryption key for data encryption
+	PropertyWriterEncKey    = C.GoString(C.loon_properties_writer_enc_key)       // Base64-encoded encryption key for the FFI writer
 	PropertyWriterEncMeta   = C.GoString(C.loon_properties_writer_enc_meta)      // Encoded metadata containing zone ID, collection ID, and key version
 	PropertyWriterEncAlgo   = C.GoString(C.loon_properties_writer_enc_algorithm) // Encryption algorithm (e.g., "AES_GCM_V1")
 )
+
+func writerEncryptionProperties(storagePluginContext *indexcgopb.StoragePluginContext) (map[string]string, error) {
+	if storagePluginContext == nil {
+		return nil, nil
+	}
+
+	var cKey *C.char
+	var cMeta *C.char
+	encKey := C.CString(storagePluginContext.EncryptionKey)
+	defer C.free(unsafe.Pointer(encKey))
+
+	pluginContext := C.CPluginContext{
+		ez_id:         C.int64_t(storagePluginContext.EncryptionZoneId),
+		collection_id: C.int64_t(storagePluginContext.CollectionId),
+		key:           encKey,
+	}
+	status := C.GetEncParams(&pluginContext, &cKey, &cMeta)
+	if err := ConsumeCStatusIntoError(&status); err != nil {
+		return nil, err
+	}
+	defer C.free(unsafe.Pointer(cKey))
+	defer C.free(unsafe.Pointer(cMeta))
+
+	return map[string]string{
+		PropertyWriterEncEnable: "true",
+		PropertyWriterEncKey:    C.GoString(cKey),
+		PropertyWriterEncMeta:   C.GoString(cMeta),
+		PropertyWriterEncAlgo:   "AES_GCM_V1",
+	}, nil
+}
 
 // ExtfsPrefixForCollection returns the per-collection extfs property prefix.
 func ExtfsPrefixForCollection(collectionID int64) string {
 	return fmt.Sprintf("extfs.%d.", collectionID)
 }
 
+// Publish the server-owned policy for Go FFI readers.
+func initCredentialBrokerPolicy(params *paramtable.ComponentParam) error {
+	policyJSON, err := json.Marshal(params.CommonCfg.CredentialBrokerPolicy().Endpoints())
+	if err != nil {
+		return merr.WrapErrServiceInternalErr(err, "encode credential broker policy")
+	}
+	cPolicy := C.CString(string(policyJSON))
+	defer C.free(unsafe.Pointer(cPolicy))
+	policyStatus := C.InitCredentialBrokerPolicy(cPolicy)
+	if policyStatus.error_code != 0 {
+		defer C.free(unsafe.Pointer(policyStatus.error_msg))
+		return merr.WrapErrServiceInternalMsg("credential broker policy initialization failed")
+	}
+	return nil
+}
+
 // MakePropertiesFromStorageConfig creates a Properties object from StorageConfig.
 // All configuration fields are mapped to corresponding property key-value pairs,
 // with the local filesystem root normalized separately from the key prefix.
-func MakePropertiesFromStorageConfig(storageConfig *indexpb.StorageConfig, extraKVs map[string]string) (*C.LoonProperties, error) {
+// Optional stage bits select a private filesystem policy for that operation;
+// callers must not reuse manifest properties for data or index reads.
+func MakePropertiesFromStorageConfig(storageConfig *indexpb.StorageConfig, extraKVs map[string]string, talonStages ...uint32) (*C.LoonProperties, error) {
 	if storageConfig == nil {
 		return nil, merr.WrapErrStorageMsg("storageConfig is required")
 	}
@@ -168,19 +222,13 @@ func MakePropertiesFromStorageConfig(storageConfig *indexpb.StorageConfig, extra
 
 	keys = append(keys, PropertyFSUseCustomPartUpload)
 	values = append(values, "true") // hardcoded to true as in the original code
+	// Preserve SDK I/O and its TLS minimum enforcement across the SDK upgrade.
+	keys = append(keys, PropertyFSS3UseCRT)
+	values = append(values, "false")
 
 	// Add integer fields
 	keys = append(keys, PropertyFSRequestTimeoutMS)
 	values = append(values, strconv.FormatInt(storageConfig.GetRequestTimeoutMs(), 10))
-	// 0 means "not set by the producer" — leave the key absent so
-	// milvus-storage applies its registered default (100). Emitting "0"
-	// instead would clobber that default: the registry only falls back when
-	// the key is missing, and s3_client_builder takes
-	// max(max(io_capacity, 25), max_connections), so an explicit 0 lowers the
-	// connection cap. It would also change ArrowFileSystemConfig's cache key
-	// and split the filesystem cache against producers that do set it. Same
-	// convention as ChunkManager.cpp / MinioChunkManager.cpp, which apply the
-	// value only when > 0.
 	if maxConns := storageConfig.GetMaxConnections(); maxConns > 0 {
 		keys = append(keys, PropertyFSMaxConnections)
 		values = append(values, strconv.FormatUint(uint64(maxConns), 10))
@@ -200,14 +248,32 @@ func MakePropertiesFromStorageConfig(storageConfig *indexpb.StorageConfig, extra
 		values = append(values, "false")
 	}
 
+	keys = append(keys, PropertyFSAzureForceFlatNamespace)
+	values = append(values, strconv.FormatBool(paramtable.Get().MinioCfg.AzureForceFlatNamespace.GetAsBool()))
+
 	keys = append(keys, PropertyWriterFormat)
 	values = append(values, paramtable.Get().DataNodeCfg.StorageFormat.GetValue())
 
 	// Store the External Table mode in the same properties map; it is consumed
 	// by InjectExternalSpecProperties once the collection is known.
+	// Unscoped callers only enable Talon under the unrestricted policy.
+	var stage uint32
+	for _, requested := range talonStages {
+		stage |= requested
+	}
+	mask := storageConfig.GetTalonEnabledStages()
+	if mask == 0 {
+		mask = common.TalonStagesAll // Legacy StorageConfig without stage bits.
+	}
+	var talonMode uint32
+	if mask == common.TalonStagesAll || mask&stage != 0 {
+		talonMode = storageConfig.GetTalonMode()
+	}
+	keys = append(keys, "fs.talon.open_only")
+	values = append(values, strconv.FormatBool(talonMode != 0 && mask != common.TalonStagesAll && mask&stage&common.TalonStageLoadOpen != 0))
 	externalMode := uint32(0)
 	if storageConfig.GetTalonEnableForExternalTable() {
-		externalMode = storageConfig.GetTalonMode()
+		externalMode = talonMode
 	}
 	keys = append(keys, "milvus.talon.external_mode")
 	values = append(values, strconv.FormatUint(uint64(externalMode), 10))
@@ -215,7 +281,7 @@ func MakePropertiesFromStorageConfig(storageConfig *indexpb.StorageConfig, extra
 		key   string
 		value uint32
 	}{
-		{"fs.talon.mode", storageConfig.GetTalonMode()},
+		{"fs.talon.mode", talonMode},
 		{"fs.talon.small_read_threshold", storageConfig.GetTalonSmallReadThreshold()},
 		{"fs.talon.block_size", storageConfig.GetTalonBlockSize()},
 		{"fs.talon.max_idle_per_addr", storageConfig.GetTalonMaxIdlePerAddr()},
@@ -234,6 +300,10 @@ func MakePropertiesFromStorageConfig(storageConfig *indexpb.StorageConfig, extra
 	if coordinator := storageConfig.GetTalonCoordinator(); coordinator != "" {
 		keys = append(keys, "fs.talon.coordinator")
 		values = append(values, coordinator)
+	}
+	if namespace := storageConfig.GetTalonNamespace(); namespace != "" {
+		keys = append(keys, "fs.talon.namespace")
+		values = append(values, namespace)
 	}
 
 	// Add extra kvs (override existing keys if present)
@@ -330,6 +400,7 @@ type ExternalSpecContext struct {
 	// value keeps the legacy real-PK behavior for direct storage helpers; callers
 	// with a collection schema should set this explicitly.
 	MilvusTablePKMode MilvusTablePrimaryKeyMode
+	StructBindings    map[string]string
 }
 
 // injectExternalSpecProperties appends External Table filesystem and
@@ -346,12 +417,19 @@ func injectExternalSpecProperties(properties *C.LoonProperties, collectionID int
 	if externalSource == "" {
 		return nil
 	}
+	normalizedSpec, err := specutil.NormalizeExternalSpec(externalSpec)
+	if err != nil {
+		return err
+	}
 	params := paramtable.Get()
+	if err := initCredentialBrokerPolicy(params); err != nil {
+		return err
+	}
 	cSource := C.CString(externalSource)
 	defer C.free(unsafe.Pointer(cSource))
 	var cSpec *C.char
 	if externalSpec != "" {
-		cSpec = C.CString(externalSpec)
+		cSpec = C.CString(normalizedSpec)
 		defer C.free(unsafe.Pointer(cSpec))
 	}
 	result := C.loon_properties_inject_external_spec(
@@ -391,30 +469,107 @@ func HandleLoonFFIResult(ffiResult C.LoonFFIResult) error {
 	return nil
 }
 
-type ManifestJSON struct {
-	ManifestVersion int64  `json:"ver"`
-	BasePath        string `json:"base_path"`
-}
+type ManifestJSON = sharedstoragev2.ManifestJSON
 
 func MarshalManifestPath(basePath string, version int64) string {
-	bs, err := json.Marshal(ManifestJSON{
-		ManifestVersion: version,
-		BasePath:        basePath,
-	})
-	if err != nil {
-		// json.Marshal on string+int64 struct should never fail, but log if it does
-		return fmt.Sprintf(`{"ver":%d,"base_path":"%s"}`, version, basePath)
-	}
+	return sharedstoragev2.MarshalManifestPath(basePath, version)
+}
+
+func marshalManifestPath(manifest ManifestJSON) string {
+	// Marshaling a struct of a string and integers cannot fail.
+	bs, _ := json.Marshal(manifest)
 	return string(bs)
 }
 
 func UnmarshalManifestPath(manifestPath string) (string, int64, error) {
-	var manifestJSON ManifestJSON
-	err := json.Unmarshal([]byte(manifestPath), &manifestJSON)
-	if err != nil {
-		return "", 0, err
+	return sharedstoragev2.UnmarshalManifestPath(manifestPath)
+}
+
+// ParseManifestPath decodes a manifest path together with the manifest size it
+// may record.
+func ParseManifestPath(manifestPath string) (ManifestJSON, error) {
+	return sharedstoragev2.ParseManifestPath(manifestPath)
+}
+
+// CommittedManifestPath returns the manifest path of a committed revision,
+// recording size, the byte size of its manifest object, so later reads can skip
+// asking storage for it. Local storage records no size: a local read learns it
+// at no cost.
+func CommittedManifestPath(basePath string, version, size int64, storageType string) string {
+	return sharedstoragev2.CommittedManifestPath(basePath, version, size, storageType)
+}
+
+// openTransaction opens a loon transaction on the revision manifest names. A
+// recorded manifest size lets loon read the manifest without first asking
+// storage for its size. loon reads exactly that many bytes, so a size that does
+// not match the manifest object fails the read.
+func openTransaction(ctx context.Context, manifest ManifestJSON, cProperties *C.LoonProperties, resolveID C.int32_t, retryLimit C.uint32_t) (C.LoonTransactionHandle, error) {
+	cBasePath := C.CString(manifest.BasePath)
+	defer C.free(unsafe.Pointer(cBasePath))
+	var handle C.LoonTransactionHandle
+	// The open reads the manifest revision from storage and blocks the calling
+	// goroutine's OS thread; bound it process-wide like every other blocking
+	// manifest FFI call so concurrent commits cannot explode thread count.
+	if err := acquireManifestFFI(ctx); err != nil {
+		return 0, err
 	}
-	return manifestJSON.BasePath, manifestJSON.ManifestVersion, nil
+	defer releaseManifestFFI()
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	result := C.loon_transaction_open(cBasePath, cProperties, C.int64_t(manifest.ManifestVersion),
+		C.int64_t(manifest.Size), resolveID, retryLimit, &handle)
+	return handle, HandleLoonFFIResult(result)
+}
+
+// openManifest reads the manifest of the revision manifest names.
+func openManifest(ctx context.Context, manifest ManifestJSON, cProperties *C.LoonProperties, timing *manifestReadTiming) (*C.LoonManifest, error) {
+	beginTimer := manifestBegin.Begin()
+	beginStartedAt := time.Now()
+	handle, err := openTransaction(ctx, manifest, cProperties, C.LOON_TRANSACTION_RESOLVE_FAIL, C.uint32_t(1) /* retry_limit */)
+	if timing != nil {
+		timing.durations[manifestReadBegin] = time.Since(beginStartedAt)
+	}
+	beginTimer.End(err)
+	if err != nil {
+		return nil, err
+	}
+	defer C.loon_transaction_destroy(handle)
+	var cManifest *C.LoonManifest
+	getTimer := manifestGet.Begin()
+	getStartedAt := time.Now()
+	err = HandleLoonFFIResult(C.loon_transaction_get_manifest(handle, &cManifest))
+	if timing != nil {
+		timing.durations[manifestReadGet] = time.Since(getStartedAt)
+	}
+	getTimer.End(err)
+	if err != nil {
+		return nil, err
+	}
+	return cManifest, nil
+}
+
+// commitTransaction commits handle and returns the manifest path of the
+// revision it wrote on basePath, recording the size of the manifest object.
+func commitTransaction(handle C.LoonTransactionHandle, basePath string, storageConfig *indexpb.StorageConfig) (string, error) {
+	var version, size C.int64_t
+	// The commit writes the manifest revision and blocks the calling
+	// goroutine's OS thread; bound it process-wide like openTransaction.
+	acquireManifestFFI(context.Background())
+	defer releaseManifestFFI()
+	result := C.loon_transaction_commit(handle, &version, &size)
+	if err := HandleLoonFFIResult(result); err != nil {
+		return "", markLoonCommitRetryable(int32(result.err_code), err)
+	}
+	return CommittedManifestPath(basePath, int64(version), int64(size), storageConfig.GetStorageType()), nil
+}
+
+func markLoonCommitRetryable(code int32, err error) error {
+	// Replaying the same updates cannot resolve a resolver rejection.
+	if code == int32(C.loon_errcode_txn_resolution_failed) {
+		return err
+	}
+	return merr.Mark(err, ErrLoonCommitRetryable)
 }
 
 // CompareManifestPath compares two manifest paths by their version.
@@ -447,38 +602,54 @@ func CompareManifestPath(a, b string) (int, error) {
 	}
 }
 
-// LobFileInfo represents metadata for a LOB (Large Object) file.
-// used for TEXT column compaction strategy decision (hole ratio calculation)
-type LobFileInfo struct {
-	Path          string // relative path to the LOB file
-	FieldID       int64  // field ID this LOB file belongs to
-	TotalRows     int64  // total number of rows in the LOB file
-	ValidRows     int64  // number of valid (non-deleted) rows
-	FileSizeBytes int64  // size of the LOB file in bytes
+// ManifestPathKey returns the identity of a manifest path: its base path and
+// version. Spellings of the same revision (JSON key order, optional fields)
+// share one key, so compare and index manifest paths by this key rather than
+// by their text. A value that is not a manifest path, such as an external
+// table file path, is returned unchanged.
+func ManifestPathKey(path string) string {
+	// UnmarshalManifestPath accepts leading whitespace too.
+	if !strings.HasPrefix(strings.TrimSpace(path), "{") {
+		return path
+	}
+	basePath, version, err := UnmarshalManifestPath(path)
+	if err != nil || basePath == "" {
+		return path
+	}
+	return MarshalManifestPath(basePath, version)
 }
 
-// AddLobFilesToTransaction adds multiple LOB files to a transaction in a single commit.
-// this is used during compaction REUSE_ALL mode to merge LOB file references.
-// returns the new committed version after the transaction.
-func AddLobFilesToTransaction(basePath string, version int64, storageConfig *indexpb.StorageConfig, lobFiles []LobFileInfo) (int64, error) {
+// SameManifestPath reports whether two manifest paths name the same revision.
+func SameManifestPath(a, b string) bool {
+	return a == b || ManifestPathKey(a) == ManifestPathKey(b)
+}
+
+// LobFileInfo represents metadata for a LOB (Large Object) file.
+// used for TEXT column compaction strategy decision (hole ratio calculation)
+type LobFileInfo = snapshotformat.LobFileInfo
+
+// AddLobFilesToTransaction adds multiple LOB files to the manifest at
+// manifestPath in a single commit and returns the manifest path of the new
+// revision. This is used during compaction REUSE_ALL mode to merge LOB file
+// references.
+func AddLobFilesToTransaction(manifestPath string, storageConfig *indexpb.StorageConfig, lobFiles []LobFileInfo) (string, error) {
 	if len(lobFiles) == 0 {
-		return version, nil
+		return manifestPath, nil
+	}
+	manifest, err := ParseManifestPath(manifestPath)
+	if err != nil {
+		return "", merr.WrapErrStorage(err, "failed to parse manifest path")
 	}
 
 	cProperties, err := MakePropertiesFromStorageConfig(storageConfig, nil)
 	if err != nil {
-		return 0, merr.Wrap(err, "failed to make properties")
+		return "", merr.Wrap(err, "failed to make properties")
 	}
 	defer C.loon_properties_free(cProperties)
 
-	cBasePath := C.CString(basePath)
-	defer C.free(unsafe.Pointer(cBasePath))
-
-	// open transaction
-	var cTransactionHandle C.LoonTransactionHandle
-	result := C.loon_transaction_open(cBasePath, cProperties, C.int64_t(version), C.int32_t(0) /* resolve_id */, C.uint32_t(1) /* retry_limit */, &cTransactionHandle)
-	if err := HandleLoonFFIResult(result); err != nil {
-		return 0, merr.WrapErrStorage(err, "failed to begin transaction")
+	cTransactionHandle, err := openTransaction(context.Background(), manifest, cProperties, C.LOON_TRANSACTION_RESOLVE_FAIL, C.uint32_t(1) /* retry_limit */)
+	if err != nil {
+		return "", merr.WrapErrStorage(err, "failed to begin transaction")
 	}
 	defer C.loon_transaction_destroy(cTransactionHandle)
 
@@ -494,54 +665,27 @@ func AddLobFilesToTransaction(basePath string, version int64, storageConfig *ind
 			file_size_bytes: C.int64_t(lobFile.FileSizeBytes),
 		}
 
-		result = C.loon_transaction_add_lob_file(cTransactionHandle, &cLobFile)
+		result := C.loon_transaction_add_lob_file(cTransactionHandle, &cLobFile)
 		C.free(unsafe.Pointer(cPath))
 
 		if err := HandleLoonFFIResult(result); err != nil {
-			return 0, merr.WrapErrStorage(err, "failed to add LOB file %s", lobFile.Path)
+			return "", merr.WrapErrStorage(err, "failed to add LOB file %s", lobFile.Path)
 		}
 	}
 
-	// commit transaction
-	var committedVersion C.int64_t
-	result = C.loon_transaction_commit(cTransactionHandle, &committedVersion)
-	if err := HandleLoonFFIResult(result); err != nil {
-		return 0, merr.WrapErrStorage(err, "failed to commit transaction")
+	newManifestPath, err := commitTransaction(cTransactionHandle, manifest.BasePath, storageConfig)
+	if err != nil {
+		return "", merr.WrapErrStorage(err, "failed to commit transaction")
 	}
-
-	return int64(committedVersion), nil
+	return newManifestPath, nil
 }
 
 // GetManifestLobFiles retrieves LOB file information from a manifest.
 // this is used by compaction to calculate hole ratios for TEXT columns.
 func GetManifestLobFiles(manifestPath string, storageConfig *indexpb.StorageConfig) ([]LobFileInfo, error) {
-	basePath, version, err := UnmarshalManifestPath(manifestPath)
+	cManifest, err := GetManifestHandle(manifestPath, storageConfig)
 	if err != nil {
-		return nil, merr.WrapErrStorage(err, "failed to unmarshal manifest path")
-	}
-
-	cProperties, err := MakePropertiesFromStorageConfig(storageConfig, nil)
-	if err != nil {
-		return nil, merr.Wrap(err, "failed to make properties")
-	}
-	defer C.loon_properties_free(cProperties)
-
-	cBasePath := C.CString(basePath)
-	defer C.free(unsafe.Pointer(cBasePath))
-
-	// open transaction to get manifest
-	var cTransactionHandle C.LoonTransactionHandle
-	result := C.loon_transaction_open(cBasePath, cProperties, C.int64_t(version), C.int32_t(0) /* resolve_id */, C.uint32_t(1) /* retry_limit */, &cTransactionHandle)
-	if err := HandleLoonFFIResult(result); err != nil {
-		return nil, merr.WrapErrStorage(err, "failed to begin transaction")
-	}
-	defer C.loon_transaction_destroy(cTransactionHandle)
-
-	// get manifest
-	var cManifest *C.LoonManifest
-	result = C.loon_transaction_get_manifest(cTransactionHandle, &cManifest)
-	if err := HandleLoonFFIResult(result); err != nil {
-		return nil, merr.WrapErrStorage(err, "failed to get manifest")
+		return nil, merr.WrapErrStorage(err, "failed to read manifest")
 	}
 	defer C.loon_manifest_destroy(cManifest)
 

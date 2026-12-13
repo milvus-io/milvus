@@ -21,15 +21,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
+	"github.com/tidwall/gjson"
 	"go.opentelemetry.io/otel"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/proxy/fieldvalidator"
 	"github.com/milvus-io/milvus/internal/util/function/embedding"
 	"github.com/milvus-io/milvus/internal/util/function/models"
@@ -50,26 +51,6 @@ func ErrWithLog(logger *mlog.Logger, msg string, err error) error {
 	}
 	mlog.Warn(context.TODO(), msg, mlog.Err(err))
 	return wrapErr
-}
-
-// resolveNamespacePartitionName resolves the partition name for a namespace
-// when partition-mode namespacing is active.
-func resolveNamespacePartitionName(schema *schemapb.CollectionSchema, namespace *string, partitionName string) (string, bool, error) {
-	if err := common.CheckNamespace(schema, namespace); err != nil {
-		return "", false, err
-	}
-	if !dql.NamespacePartitionModeEnabled(schema) {
-		return partitionName, false, nil
-	}
-
-	namespacePartitionName := *namespace
-	if err := dql.ValidatePartitionTag(namespacePartitionName, true); err != nil {
-		return "", true, err
-	}
-	if partitionName != "" && partitionName != namespacePartitionName {
-		return "", true, merr.WrapErrParameterInvalidMsg("partition name %q mismatches namespace %q", partitionName, namespacePartitionName)
-	}
-	return namespacePartitionName, true, nil
 }
 
 // parsePrimaryFieldData2IDs get IDs to fill grpc result, for example insert request, delete request etc.
@@ -149,6 +130,9 @@ func validateFieldDataColumns(columns []*schemapb.FieldData, schema *schemaInfo)
 
 	// Count expected columns
 	for _, field := range schema.GetFields() {
+		if common.IsSystemField(field.GetFieldID()) {
+			continue
+		}
 		if !typeutil.IsBM25FunctionOutputField(field, schema.CollectionSchema) && !typeutil.IsMinHashFunctionOutputField(field, schema.CollectionSchema) {
 			expectColumnNum++
 		}
@@ -165,7 +149,7 @@ func validateFieldDataColumns(columns []*schemapb.FieldData, schema *schemaInfo)
 
 	// Validate field existence using schemaHelper
 	for _, fieldData := range columns {
-		_, err := schema.SchemaHelper.GetFieldFromNameDefaultJSON(fieldData.FieldName)
+		_, err := schema.SchemaHelper.GetUserFieldFromNameDefaultJSON(fieldData.FieldName)
 		if err != nil {
 			return merr.WrapErrParameterInvalidMsg("fieldName %v not exist in collection schema", fieldData.FieldName)
 		}
@@ -195,7 +179,7 @@ func validateAndNormalizeFieldDataValidData(fields []*schemapb.FieldData) error 
 func fillFieldPropertiesOnly(columns []*schemapb.FieldData, schema *schemaInfo) error {
 	for _, fieldData := range columns {
 		// Use schemaHelper to get field schema, automatically handles dynamic fields
-		fieldSchema, err := schema.SchemaHelper.GetFieldFromNameDefaultJSON(fieldData.FieldName)
+		fieldSchema, err := schema.SchemaHelper.GetUserFieldFromNameDefaultJSON(fieldData.FieldName)
 		if err != nil {
 			return merr.WrapErrParameterInvalidMsg("fieldName %v not exist in collection schema", fieldData.FieldName)
 		}
@@ -255,7 +239,15 @@ func checkFieldsDataBySchema(ctx context.Context, allFields []*schemapb.FieldSch
 	hasPkData := false
 	needAutoGenPk := false
 
+	expectedNum := 0
 	for _, fieldSchema := range allFields {
+		if common.IsSystemField(fieldSchema.GetFieldID()) {
+			if dataNameSet.Contain(fieldSchema.GetName()) {
+				return merr.WrapErrParameterInvalidMsg("cannot write system field %s", fieldSchema.GetName())
+			}
+			continue
+		}
+		expectedNum++
 		if fieldSchema.AutoID && !fieldSchema.IsPrimaryKey {
 			log.Warn(ctx, "not primary key field, but set autoID true", mlog.String("field", fieldSchema.GetName()))
 			return merr.WrapErrParameterInvalidMsg("only primary key could be with AutoID enabled")
@@ -299,7 +291,6 @@ func checkFieldsDataBySchema(ctx context.Context, allFields []*schemapb.FieldSch
 			mlog.Int64("primaryKeyNum", int64(primaryKeyNum)))
 		return merr.WrapErrParameterInvalidMsg("more than 1 primary keys not supported, got %d", primaryKeyNum)
 	}
-	expectedNum := len(allFields)
 	actualNum := len(insertMsg.FieldsData) + autoGenFieldNum
 
 	if expectedNum != actualNum {
@@ -314,6 +305,9 @@ func checkFieldsDataBySchema(ctx context.Context, allFields []*schemapb.FieldSch
 // not just a protobuf-initialized empty wrapper (e.g. some SDKs may initialize the
 // Vectors oneof by accessing .vectors.dim, making Field non-nil without real data).
 func subFieldHasData(subField *schemapb.FieldData) bool {
+	if subField == nil {
+		return false
+	}
 	switch fd := subField.Field.(type) {
 	case *schemapb.FieldData_Scalars:
 		return fd.Scalars.GetData() != nil
@@ -376,11 +370,16 @@ func checkAndFlattenStructFieldData(schema *schemapb.CollectionSchema, insertMsg
 			return merr.WrapErrParameterInvalidMsg("field convert FieldData_StructArrays fail in fieldData, fieldName: %s,"+
 				" collectionName:%s", structName, schema.Name)
 		}
+		if structArrays.StructArrays == nil {
+			return merr.WrapErrParameterInvalidMsg("struct field %q has nil data", structName)
+		}
 
-		if len(structArrays.StructArrays.Fields) != len(structSchema.GetFields()) {
-			return merr.WrapErrParameterInvalidMsg("length of fields of struct field mismatch length of the fields in schema, fieldName: %s,"+
-				" collectionName:%s, fieldData fields length:%d, schema fields length:%d",
-				structName, schema.Name, len(structArrays.StructArrays.Fields), len(structSchema.GetFields()))
+		subFieldSchemaByName, err := structSubFieldSchemasByName(structSchema)
+		if err != nil {
+			return err
+		}
+		if _, err := validateStructSubFieldNames(structSchema, structArrays.StructArrays, subFieldSchemaByName); err != nil {
+			return err
 		}
 
 		// Check sub-field data consistency: within the same struct, all sub-fields must
@@ -445,30 +444,10 @@ func checkAndFlattenStructFieldData(schema *schemapb.CollectionSchema, insertMsg
 			}
 		}
 
-		subFieldSchemaByName := make(map[string]*schemapb.FieldSchema, len(structSchema.GetFields())*2)
-		for _, subFieldSchema := range structSchema.GetFields() {
-			subFieldSchemaByName[subFieldSchema.GetName()] = subFieldSchema
-			subFieldSchemaByName[storedStructSubFieldName(structName, subFieldSchema.GetName())] = subFieldSchema
-			if typeutil.IsStructSubField(subFieldSchema.GetName()) {
-				rawName, err := typeutil.ExtractStructFieldName(subFieldSchema.GetName())
-				if err != nil {
-					return err
-				}
-				subFieldSchemaByName[rawName] = subFieldSchema
-			}
+		if err := fillOmittedStructSubFields(structSchema, structArrays.StructArrays, int(insertMsg.GetNumRows())); err != nil {
+			return err
 		}
-
-		vectorElementWidth := func(subField *schemapb.FieldData, subFieldSchema *schemapb.FieldSchema) (int, error) {
-			dim, err := typeutil.GetDim(subFieldSchema)
-			if err != nil {
-				return 0, merr.WrapErrParameterInvalidErr(err, "sub-field '%s' in struct '%s'", subField.GetFieldName(), structName)
-			}
-			width, err := vectorArrayElementWidth(subFieldSchema.GetElementType(), dim)
-			if err != nil {
-				return 0, merr.Wrapf(err, "sub-field '%s' in struct '%s'", subField.GetFieldName(), structName)
-			}
-			return width, nil
-		}
+		totalSubFields = len(structArrays.StructArrays.GetFields())
 
 		// Check the payload row count and, while those rows are in hand, verify the
 		// per-row struct element count. The outer row count only proves that every
@@ -476,116 +455,19 @@ func checkAndFlattenStructFieldData(schema *schemapb.CollectionSchema, insertMsg
 		// every sub-field must also describe the same number of struct elements.
 		expectedArrayLen := -1
 		var firstValidData []bool
-		type rowElementCounter struct {
-			name  string
-			count func(physicalRow int) (int, error)
-		}
-		rowElementCounters := make([]rowElementCounter, 0, totalSubFields)
+		rowElementCounters := make([]structSubFieldRowCounter, 0, totalSubFields)
 		for _, subField := range structArrays.StructArrays.Fields {
-			subFieldSchema := subFieldSchemaByName[subField.GetFieldName()]
-			if subFieldSchema == nil {
-				return merr.WrapErrParameterInvalidMsg("sub-field '%s' not found in struct schema '%s'", subField.GetFieldName(), structName)
+			counter, err := newStructSubFieldRowCounter(subField, subFieldSchemaByName[subField.GetFieldName()], structName)
+			if err != nil {
+				return err
 			}
-
-			var currentArrayLen int
-
-			switch subFieldData := subField.Field.(type) {
-			case *schemapb.FieldData_Scalars:
-				if scalarArray := subFieldData.Scalars.GetArrayData(); scalarArray != nil {
-					currentArrayLen = len(scalarArray.Data)
-					if totalSubFields > 1 {
-						rowElementCounters = append(rowElementCounters, rowElementCounter{
-							name: subField.GetFieldName(),
-							count: func(physicalRow int) (int, error) {
-								row := scalarArray.GetData()[physicalRow]
-								if row.GetData() == nil {
-									return 0, merr.WrapErrParameterInvalidMsg("nil array data")
-								}
-								if subFieldSchema.GetElementNullable() {
-									return len(typeutil.GetArrayElementValidData(row)), nil
-								}
-								if typeutil.IsNestedArrayTypeSchema(subFieldSchema.GetTypeSchema()) {
-									return len(row.GetArrayData().GetData()), nil
-								}
-								switch subFieldSchema.GetElementType() {
-								case schemapb.DataType_Bool:
-									return len(row.GetBoolData().GetData()), nil
-								case schemapb.DataType_Int8, schemapb.DataType_Int16, schemapb.DataType_Int32:
-									return len(row.GetIntData().GetData()), nil
-								case schemapb.DataType_Int64:
-									return len(row.GetLongData().GetData()), nil
-								case schemapb.DataType_Float:
-									return len(row.GetFloatData().GetData()), nil
-								case schemapb.DataType_Double:
-									return len(row.GetDoubleData().GetData()), nil
-								case schemapb.DataType_VarChar, schemapb.DataType_String:
-									return len(row.GetStringData().GetData()), nil
-								default:
-									return 0, merr.WrapErrParameterInvalidMsg("unsupported array element type %s", subFieldSchema.GetElementType().String())
-								}
-							},
-						})
-					}
-				} else {
-					return merr.WrapErrParameterInvalidMsg("scalar array data is nil in struct field '%s', sub-field '%s'",
-						structName, subField.FieldName)
-				}
-			case *schemapb.FieldData_Vectors:
-				if vectorArray := subFieldData.Vectors.GetVectorArray(); vectorArray != nil {
-					currentArrayLen = len(vectorArray.Data)
-					if totalSubFields > 1 {
-						var vectorWidth int
-						rowElementCounters = append(rowElementCounters, rowElementCounter{
-							name: subField.GetFieldName(),
-							count: func(physicalRow int) (int, error) {
-								if vectorWidth == 0 {
-									var err error
-									vectorWidth, err = vectorElementWidth(subField, subFieldSchema)
-									if err != nil {
-										return 0, err
-									}
-								}
-								row := vectorArray.GetData()[physicalRow]
-								if row.GetData() == nil {
-									return 0, merr.WrapErrParameterInvalidMsg("nil vector array data")
-								}
-								var payloadLen int
-								switch subFieldSchema.GetElementType() {
-								case schemapb.DataType_FloatVector:
-									payloadLen = len(row.GetFloatVector().GetData())
-								case schemapb.DataType_BinaryVector:
-									payloadLen = len(row.GetBinaryVector())
-								case schemapb.DataType_Float16Vector:
-									payloadLen = len(row.GetFloat16Vector())
-								case schemapb.DataType_BFloat16Vector:
-									payloadLen = len(row.GetBfloat16Vector())
-								case schemapb.DataType_Int8Vector:
-									payloadLen = len(row.GetInt8Vector())
-								}
-								if payloadLen%vectorWidth != 0 {
-									return 0, merr.WrapErrParameterInvalidMsg("payload length %d is not divisible by vector width %d", payloadLen, vectorWidth)
-								}
-								if subFieldSchema.GetElementNullable() {
-									return len(typeutil.GetVectorArrayElementValidData(row)), nil
-								}
-								return payloadLen / vectorWidth, nil
-							},
-						})
-					}
-				} else {
-					return merr.WrapErrParameterInvalidMsg("vector array data is nil in struct field '%s', sub-field '%s'",
-						structName, subField.FieldName)
-				}
-			default:
-				return merr.WrapErrParameterInvalidMsg("unexpected field data type in struct array field, fieldName: %s", structName)
-			}
-
+			rowElementCounters = append(rowElementCounters, counter)
 			if expectedArrayLen == -1 {
-				expectedArrayLen = currentArrayLen
+				expectedArrayLen = counter.rows
 				firstValidData = typeutil.GetFieldDataValidData(subField)
-			} else if currentArrayLen != expectedArrayLen {
+			} else if counter.rows != expectedArrayLen {
 				return merr.WrapErrParameterInvalidMsg("inconsistent array length in struct field '%s': expected %d, got %d for sub-field '%s'",
-					structName, expectedArrayLen, currentArrayLen, subField.FieldName)
+					structName, expectedArrayLen, counter.rows, subField.GetFieldName())
 			}
 		}
 
@@ -615,7 +497,7 @@ func checkAndFlattenStructFieldData(schema *schemapb.CollectionSchema, insertMsg
 			for physicalRow := 0; physicalRow < expectedArrayLen; physicalRow++ {
 				count, err := refCounter.count(physicalRow)
 				if err != nil {
-					return merr.WrapErrParameterInvalidErr(err, "struct '%s' row %d sub-field '%s'",
+					return merr.Wrapf(err, "struct '%s' row %d sub-field '%s'",
 						structName, logicalRow(physicalRow), refCounter.name)
 				}
 				refElementCounts[physicalRow] = count
@@ -624,7 +506,7 @@ func checkAndFlattenStructFieldData(schema *schemapb.CollectionSchema, insertMsg
 				for physicalRow := 0; physicalRow < expectedArrayLen; physicalRow++ {
 					count, err := counter.count(physicalRow)
 					if err != nil {
-						return merr.WrapErrParameterInvalidErr(err, "struct '%s' row %d sub-field '%s'",
+						return merr.Wrapf(err, "struct '%s' row %d sub-field '%s'",
 							structName, logicalRow(physicalRow), counter.name)
 					}
 					if count != refElementCounts[physicalRow] {
@@ -648,6 +530,10 @@ func checkAndFlattenStructFieldData(schema *schemapb.CollectionSchema, insertMsg
 				Field:     subField.Field,
 				IsDynamic: subField.IsDynamic,
 			}
+			// The copy shares Field, so this rewrites the same wrapper with the
+			// same value; it also sets the legacy location on the copy, which is
+			// what older components read from the WAL.
+			typeutil.SetFieldDataValidData(subFieldCopy, validData)
 
 			flattenedFields = append(flattenedFields, subFieldCopy)
 		}
@@ -795,73 +681,6 @@ func checkDynamicFieldData(schema *schemapb.CollectionSchema, insertMsg *msgstre
 	return doCheckDynamicFieldData(schema, insertMsg, false)
 }
 
-func addNamespaceData(schema *schemapb.CollectionSchema, insertMsg *msgstream.InsertMsg) error {
-	partitionName, namespaceAsPartition, err := resolveNamespacePartitionName(schema, insertMsg.Namespace, insertMsg.GetPartitionName())
-	if err != nil {
-		return err
-	}
-	if !schema.GetEnableNamespace() {
-		return nil
-	}
-	if namespaceAsPartition {
-		insertMsg.PartitionName = partitionName
-		return nil
-	}
-
-	// check namespace field exists
-	namespaceField := typeutil.GetFieldByName(schema, common.NamespaceFieldName)
-	if namespaceField == nil {
-		return merr.WrapErrParameterInvalidMsg("namespace field not found")
-	}
-
-	// If namespace field data is already present, validate it instead of rejecting outright.
-	for _, fieldData := range insertMsg.FieldsData {
-		if fieldData.FieldId == namespaceField.FieldID {
-			ns := ""
-			if insertMsg.Namespace != nil {
-				ns = *insertMsg.Namespace
-			}
-			scalars := fieldData.GetScalars()
-			if scalars == nil {
-				return merr.WrapErrParameterInvalidMsg("invalid namespace field data layout")
-			}
-			strData := scalars.GetStringData()
-			if strData == nil {
-				return merr.WrapErrParameterInvalidMsg("invalid namespace field data layout")
-			}
-			for _, v := range strData.GetData() {
-				if v != ns {
-					return merr.WrapErrParameterInvalidMsg("namespace field value %q mismatches namespace %q", v, ns)
-				}
-			}
-			// Values are consistent with the namespace; nothing more to do.
-			return nil
-		}
-	}
-
-	// set namespace field data
-	namespaceData := make([]string, insertMsg.NRows())
-	namespace := *insertMsg.Namespace
-	for i := range namespaceData {
-		namespaceData[i] = namespace
-	}
-	insertMsg.FieldsData = append(insertMsg.FieldsData, &schemapb.FieldData{
-		FieldName: namespaceField.Name,
-		FieldId:   namespaceField.FieldID,
-		Type:      namespaceField.DataType,
-		Field: &schemapb.FieldData_Scalars{
-			Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_StringData{
-					StringData: &schemapb.StringArray{
-						Data: namespaceData,
-					},
-				},
-			},
-		},
-	})
-	return nil
-}
-
 func genFunctionFields(ctx context.Context, insertMsg *msgstream.InsertMsg, schema *schemaInfo, partialUpdate bool) error {
 	functions := schema.GetFunctions()
 	allowNonBM25Outputs := common.GetCollectionAllowInsertNonBM25FunctionOutputs(schema.Properties)
@@ -914,63 +733,6 @@ func getPartitionKeyFieldData(fieldSchema *schemapb.FieldSchema, insertMsg *msgs
 	return nil, merr.WrapErrParameterInvalidMsg("partition key not specify when insert")
 }
 
-func assignChannelsByPK(pks *schemapb.IDs, channelNames []string, insertMsg *msgstream.InsertMsg) (map[string][]int, error) {
-	hashValues, err := typeutil.HashPK2Channels(pks, channelNames)
-	if err != nil {
-		return nil, err
-	}
-	insertMsg.HashValues = hashValues
-
-	numChannels := len(channelNames)
-	if numChannels == 0 {
-		return nil, nil
-	}
-
-	numRows := len(insertMsg.HashValues)
-	avgCapacity := (numRows / numChannels) + 1
-
-	channel2RowOffsets := make(map[string][]int, numChannels)
-
-	for offset, channelID := range insertMsg.HashValues {
-		idx := int(channelID)
-		if idx >= numChannels {
-			continue
-		}
-
-		channelName := channelNames[idx]
-
-		if _, ok := channel2RowOffsets[channelName]; !ok {
-			channel2RowOffsets[channelName] = make([]int, 0, avgCapacity)
-		}
-		channel2RowOffsets[channelName] = append(channel2RowOffsets[channelName], offset)
-	}
-
-	return channel2RowOffsets, nil
-}
-
-func assignChannelsByNamespace(namespace string, channelNames []string, insertMsg *msgstream.InsertMsg) (map[string][]int, error) {
-	if len(channelNames) == 0 {
-		return nil, merr.WrapErrServiceInternalMsg("no virtual channels available for namespace sharding")
-	}
-	channelID := typeutil.HashNamespace2Channels(namespace, channelNames)
-	return assignChannelsByChannel(channelID, channelNames, insertMsg), nil
-}
-
-func getDefaultPartitionsInPartitionKeyMode(ctx context.Context, metaCache Cache, dbName string, collectionName string) ([]string, error) {
-	partitions, err := metaCache.GetPartitions(ctx, dbName, collectionName)
-	if err != nil {
-		return nil, err
-	}
-
-	// Make sure the order of the partition names got every time is the same
-	partitionNames, _, err := typeutil.RearrangePartitionsForPartitionKey(partitions)
-	if err != nil {
-		return nil, err
-	}
-
-	return partitionNames, nil
-}
-
 // check whether insertMsg has all fields in schema
 func LackOfFieldsDataBySchema(schema *schemapb.CollectionSchema, fieldsData []*schemapb.FieldData, skipPkFieldCheck bool, skipDynamicFieldCheck bool) error {
 	log := mlog.With(mlog.String("collection", schema.GetName()))
@@ -983,6 +745,9 @@ func LackOfFieldsDataBySchema(schema *schemapb.CollectionSchema, fieldsData []*s
 	}
 
 	for _, fieldSchema := range schema.Fields {
+		if common.IsSystemField(fieldSchema.GetFieldID()) {
+			continue
+		}
 		if bm25Fields.Contain(fieldSchema.GetName()) {
 			continue
 		}
@@ -1153,31 +918,113 @@ func autoGenDynamicFieldData(schema *schemapb.CollectionSchema, data [][]byte) *
 	return fd
 }
 
+// verifyDynamicFieldDataWithUnmarshal preserves the existing encoding/json behavior for
+// invalid or uncommon inputs that cannot use the allocation-optimized path.
+func verifyDynamicFieldDataWithUnmarshal(schema *schemapb.CollectionSchema, rowData []byte, skipStaticFieldNameCheck bool) error {
+	jsonData := make(map[string]interface{})
+	if err := json.Unmarshal(rowData, &jsonData); err != nil {
+		mlog.Info(context.TODO(), "insert invalid dynamic data, milvus only support json map",
+			mlog.ByteString("data", rowData),
+			mlog.Err(err),
+		)
+		return merr.WrapErrParameterInvalidMsg("invalid dynamic field data, only json map is supported: %s", err.Error())
+	}
+	if _, ok := jsonData[common.MetaFieldName]; ok {
+		return merr.WrapErrParameterInvalidMsg("cannot set json key to: %s", common.MetaFieldName)
+	}
+	if !skipStaticFieldNameCheck {
+		for _, field := range schema.GetFields() {
+			if common.IsSystemField(field.GetFieldID()) {
+				continue
+			}
+			if _, ok := jsonData[field.GetName()]; ok {
+				mlog.Info(context.TODO(), "dynamic field name include the static field name", mlog.String("fieldName", field.GetName()))
+				return merr.WrapErrParameterInvalidMsg("dynamic field name cannot include the static field name: %s", field.GetName())
+			}
+		}
+	}
+	return nil
+}
+
 func verifyDynamicFieldData(schema *schemapb.CollectionSchema, insertMsg *msgstream.InsertMsg, skipStaticFieldNameCheck bool) error {
+	var staticFieldIndexes map[string]int
+	staticFieldCount := len(schema.GetFields())
+
 	for _, field := range insertMsg.FieldsData {
 		if field.GetFieldName() == common.MetaFieldName {
 			if !schema.EnableDynamicField {
 				return merr.WrapErrParameterInvalidMsg("without dynamic schema enabled, the field name cannot be set to %s", common.MetaFieldName)
 			}
 			for _, rowData := range field.GetScalars().GetJsonData().GetData() {
-				jsonData := make(map[string]interface{})
-				if err := json.Unmarshal(rowData, &jsonData); err != nil {
-					mlog.Info(context.TODO(), "insert invalid dynamic data, milvus only support json map",
-						mlog.ByteString("data", rowData),
-						mlog.Err(err),
-					)
-					return merr.WrapErrParameterInvalidMsg("invalid dynamic field data, only json map is supported: %s", err.Error())
+				if !utf8.Valid(rowData) || !json.Valid(rowData) {
+					if err := verifyDynamicFieldDataWithUnmarshal(schema, rowData, skipStaticFieldNameCheck); err != nil {
+						return err
+					}
+					continue
 				}
-				if _, ok := jsonData[common.MetaFieldName]; ok {
-					return merr.WrapErrParameterInvalidMsg("cannot set json key to: %s", common.MetaFieldName)
+
+				jsonData := gjson.ParseBytes(rowData)
+				// Unmarshalling JSON null into a map succeeds and produces a nil map,
+				// so retain that compatibility while avoiding map materialization.
+				if jsonData.Type == gjson.Null {
+					continue
 				}
-				if !skipStaticFieldNameCheck {
-					for _, f := range schema.GetFields() {
-						if _, ok := jsonData[f.GetName()]; ok {
-							mlog.Info(context.TODO(), "dynamic field name include the static field name", mlog.String("fieldName", f.GetName()))
-							return merr.WrapErrParameterInvalidMsg("dynamic field name cannot include the static field name: %s", f.GetName())
+				if !jsonData.IsObject() {
+					if err := verifyDynamicFieldDataWithUnmarshal(schema, rowData, skipStaticFieldNameCheck); err != nil {
+						return err
+					}
+					continue
+				}
+
+				containsMetaField := false
+				var keyDecodeErr error
+				staticFieldIndex := staticFieldCount
+				staticFieldName := ""
+				jsonData.ForEach(func(key, _ gjson.Result) bool {
+					fieldName := key.Str
+					// Use encoding/json's escape handling for the key alone, including
+					// replacement of malformed surrogate pairs with U+FFFD.
+					if strings.Contains(key.Raw, `\`) {
+						if err := json.Unmarshal([]byte(key.Raw), &fieldName); err != nil {
+							keyDecodeErr = err
+							return false
 						}
 					}
+					if fieldName == common.MetaFieldName {
+						containsMetaField = true
+						return true
+					}
+					if skipStaticFieldNameCheck {
+						return true
+					}
+
+					if staticFieldIndexes == nil {
+						staticFieldIndexes = make(map[string]int, staticFieldCount)
+						for index, field := range schema.GetFields() {
+							if common.IsSystemField(field.GetFieldID()) {
+								continue
+							}
+							if _, ok := staticFieldIndexes[field.GetName()]; !ok {
+								staticFieldIndexes[field.GetName()] = index
+							}
+						}
+					}
+					if index, ok := staticFieldIndexes[fieldName]; ok && index < staticFieldIndex {
+						staticFieldIndex = index
+						staticFieldName = fieldName
+					}
+					return true
+				})
+
+				if keyDecodeErr != nil {
+					return merr.WrapErrParameterInvalidErr(keyDecodeErr, "invalid dynamic field name")
+				}
+				if containsMetaField {
+					return merr.WrapErrParameterInvalidMsg("cannot set json key to: %s", common.MetaFieldName)
+				}
+				if staticFieldIndex < staticFieldCount {
+					mlog.Info(context.TODO(), "dynamic field name include the static field name", mlog.String("fieldName", staticFieldName))
+					return merr.WrapErrParameterInvalidMsg("dynamic field name cannot include the static field name: %s", staticFieldName)
 				}
 			}
 		}
@@ -1231,22 +1078,6 @@ func GetFunctionOutputFields(collSchema *schemapb.CollectionSchema) []string {
 		fields = append(fields, fSchema.OutputFieldNames...)
 	}
 	return fields
-}
-
-func assignChannelsByChannel(channelID uint32, channelNames []string, insertMsg *msgstream.InsertMsg) map[string][]int {
-	insertMsg.HashValues = make([]uint32, insertMsg.NumRows)
-	for i := range insertMsg.HashValues {
-		insertMsg.HashValues[i] = channelID
-	}
-
-	channelName := channelNames[channelID]
-	channel2RowOffsets := map[string][]int{
-		channelName: make([]int, 0, insertMsg.NRows()),
-	}
-	for i := range insertMsg.HashValues {
-		channel2RowOffsets[channelName] = append(channel2RowOffsets[channelName], i)
-	}
-	return channel2RowOffsets
 }
 
 func hasDuplicates[T comparable](ids []T) bool {

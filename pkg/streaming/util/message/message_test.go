@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/mock"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/mocks/github.com/milvus-io/milvus-proto/go-api/v3/mock_hook"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 )
@@ -29,6 +30,7 @@ func TestMessageType(t *testing.T) {
 	assert.True(t, MessageTypeTimeTick.Valid())
 
 	assert.True(t, MessageTypeTimeTick.IsSystem())
+	assert.True(t, MessageTypeRecoveryBarrier.IsSystem())
 	assert.True(t, MessageTypeTxn.IsSystem())
 	assert.True(t, MessageTypeBeginTxn.IsSystem())
 	assert.True(t, MessageTypeCommitTxn.IsSystem())
@@ -45,6 +47,7 @@ func TestMessageType(t *testing.T) {
 	assert.False(t, MessageTypeDropPartition.IsSystem())
 
 	assert.True(t, MessageTypeTimeTick.IsSelfControlled())
+	assert.True(t, MessageTypeRecoveryBarrier.IsSelfControlled())
 	assert.False(t, MessageTypeTxn.IsSelfControlled())
 	assert.False(t, MessageTypeBeginTxn.IsSelfControlled())
 	assert.False(t, MessageTypeCommitTxn.IsSelfControlled())
@@ -66,6 +69,7 @@ func TestMessageType(t *testing.T) {
 	assert.False(t, MessageTypeCommitTxn.IsDMLMessageType())
 	assert.False(t, MessageTypeRollbackTxn.IsDMLMessageType())
 	assert.False(t, MessageTypeTimeTick.IsDMLMessageType())
+	assert.Equal(t, mlog.InfoLevel, MessageTypeRecoveryBarrier.LogLevel())
 }
 
 func TestMessageUnreplicableProperty(t *testing.T) {
@@ -163,8 +167,8 @@ func TestBroadcast(t *testing.T) {
 	assert.Equal(t, uint64(1), msgs[1].BroadcastHeader().BroadcastID)
 	assert.Len(t, msgs[0].BroadcastHeader().ResourceKeys, 2)
 	assert.ElementsMatch(t, []string{"v1", "v2"}, []string{msgs[0].VChannel(), msgs[1].VChannel()})
-	assert.True(t, msgs[0].BroadcastHeader().AckSyncUp)
-	assert.True(t, msgs[1].BroadcastHeader().AckSyncUp)
+	assert.Equal(t, BroadcastAckModeSyncUp, msgs[0].BroadcastHeader().AckMode)
+	assert.Equal(t, BroadcastAckModeSyncUp, msgs[1].BroadcastHeader().AckMode)
 
 	MustAsBroadcastCreateCollectionMessageV1(msg)
 }
@@ -194,6 +198,7 @@ func TestCiper(t *testing.T) {
 	})
 	c.EXPECT().GetEncryptor(mock.Anything, mock.Anything).Return(e, []byte("123"), nil)
 	c.EXPECT().GetDecryptor(mock.Anything, mock.Anything, mock.Anything).Return(d, nil)
+	resetCipher(t)
 	RegisterCipher(c)
 
 	msg, _ := builder.WithCipher(&CipherConfig{
@@ -205,7 +210,7 @@ func TestCiper(t *testing.T) {
 	body, err := msg2.Body(context.Background())
 	assert.NoError(t, err)
 	assert.Equal(t, body.ShardName, "123123")
-	assert.Equal(t, msg2.EstimateSize(), 36)
+	assert.Equal(t, 42, msg2.EstimateSize())
 
 	msg2.OverwriteBody(&msgpb.InsertRequest{
 		ShardName: "overwritten",
@@ -246,7 +251,7 @@ func TestBroadcastControlChannelOnly(t *testing.T) {
 		BuildBroadcast()
 	assert.NoError(t, err)
 	assert.Empty(t, msg.BroadcastHeader().VChannels)
-	assert.True(t, msg.BroadcastHeader().AckSyncUp)
+	assert.Equal(t, BroadcastAckModeSyncUp, msg.BroadcastHeader().AckMode)
 
 	// A message that skipped the broadcaster must not be split.
 	msg.WithBroadcastID(1)
@@ -296,7 +301,7 @@ func TestWithBroadcastControlChannel(t *testing.T) {
 	msg := WithBroadcastControlChannel(build([]string{"v1", "v2"}).OverwriteBroadcastHeader(7, NewExclusiveClusterResourceKey()), cchannel)
 	assert.Equal(t, []string{"v1", "v2", cchannel}, sortedExceptLast(msg.BroadcastHeader().VChannels))
 	assert.Equal(t, uint64(7), msg.BroadcastHeader().BroadcastID)
-	assert.True(t, msg.BroadcastHeader().AckSyncUp)
+	assert.Equal(t, BroadcastAckModeSyncUp, msg.BroadcastHeader().AckMode)
 	assert.Len(t, msg.BroadcastHeader().ResourceKeys, 1)
 	assert.Len(t, msg.SplitIntoMutableMessage(), 3)
 

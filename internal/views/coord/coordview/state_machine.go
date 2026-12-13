@@ -25,8 +25,9 @@ import (
 //
 // Thread-safety: NOT thread-safe. The caller (Manager) must serialize access.
 type CoordQueryViewStateMachine struct {
-	state qviews.QueryViewState
-	view  *viewpb.QueryViewOfShard
+	preparation *Preparation // Exact-version completion, protected by the manager lock.
+	state       qviews.QueryViewState
+	view        *viewpb.QueryViewOfShard
 
 	// Per-node reported states.
 	snState  qviews.QueryViewState
@@ -39,6 +40,14 @@ type CoordQueryViewStateMachine struct {
 	// Pending external effects, atomically drained through ShardViewManager by
 	// the Coordinator flush scheduler.
 	pending queryViewFlush
+
+	// ref is the acquired DataView reference backing this view's row stats.
+	// It is bound at construction (New/Recover) by the Manager, which
+	// acquires it from the DataViewRefProvider, and released exactly once at
+	// durable removal (finalizeRemoval). Nil when the version no longer
+	// exists (already GC'd) or the caller passes no ref.
+	ref             qviews.DataViewRef
+	releaseLoadInfo func()
 }
 
 // queryViewFlush is the latest unflushed external effect of a state machine.
@@ -56,12 +65,21 @@ func (f queryViewFlush) Empty() bool {
 // NewCoordQueryViewStateMachine creates a state machine for a freshly
 // generated query view.
 //
+// ref is the DataView reference acquired by the Manager for this view's
+// version (nil when the version does not exist); the state machine holds it
+// (lifetime(QueryView) < lifetime(DataView)) until ReleaseRef at durable
+// removal.
+//
+// The caller transfers ownership of view and its placement payload to the state
+// machine and must not mutate them after construction.
+//
 // After construction, the pending flush contains the Preparing view for
 // write-ahead persistence and the Preparing targets for all work nodes.
-func NewCoordQueryViewStateMachine(view *viewpb.QueryViewOfShard) *CoordQueryViewStateMachine {
+func NewCoordQueryViewStateMachineWithRef(view *viewpb.QueryViewOfShard, ref qviews.DataViewRef) *CoordQueryViewStateMachine {
 	sm := &CoordQueryViewStateMachine{
 		state:           qviews.QueryViewStatePreparing,
 		view:            view,
+		ref:             ref,
 		snState:         qviews.QueryViewStateNil,
 		qnStates:        make(map[int64]qviews.QueryViewState, len(view.QueryNode)),
 		qnReadySegments: make(map[int64][]int64, len(view.QueryNode)),
@@ -77,16 +95,23 @@ func NewCoordQueryViewStateMachine(view *viewpb.QueryViewOfShard) *CoordQueryVie
 // RecoverCoordQueryViewStateMachine reconstructs a state machine from a view
 // loaded from ETCD during Coordinator crash recovery.
 //
+// ref is the DataView reference the Manager re-acquired for the persisted
+// version (nil when the version no longer exists, e.g. already GC'd); the
+// caller then decides terminal recovery based on that.
+//
+// The caller transfers ownership of view and must not mutate it afterwards.
+//
 // Recovery behavior by persisted state:
 //   - Preparing:     re-push Preparing to all nodes.
 //   - Up:            no pending (wait for events).
 //   - Down:          re-push Down to SN.
 //   - Unrecoverable: stays Unrecoverable, waits for Manager to call EnterDropping.
-func RecoverCoordQueryViewStateMachine(view *viewpb.QueryViewOfShard) *CoordQueryViewStateMachine {
+func RecoverCoordQueryViewStateMachineWithRef(view *viewpb.QueryViewOfShard, ref qviews.DataViewRef) *CoordQueryViewStateMachine {
 	recoveredState := qviews.QueryViewState(view.Meta.State)
 	sm := &CoordQueryViewStateMachine{
 		state:           recoveredState,
 		view:            view,
+		ref:             ref,
 		snState:         qviews.QueryViewStateNil,
 		qnStates:        make(map[int64]qviews.QueryViewState, len(view.QueryNode)),
 		qnReadySegments: make(map[int64][]int64, len(view.QueryNode)),
@@ -118,7 +143,7 @@ func (sm *CoordQueryViewStateMachine) State() qviews.QueryViewState {
 	return sm.state
 }
 
-// View returns the original query view proto definition.
+// View returns the immutable query view definition. Callers must not mutate it.
 func (sm *CoordQueryViewStateMachine) View() *viewpb.QueryViewOfShard {
 	return sm.view
 }
@@ -128,10 +153,69 @@ func (sm *CoordQueryViewStateMachine) Version() qviews.QueryViewVersion {
 	return qviews.FromProtoQueryViewVersion(sm.view.Meta.Version)
 }
 
+// ReleaseRef releases the DataView reference bound at construction.
+// Idempotent: each acquirer must release exactly once, so a second call is a
+// no-op.
+func (sm *CoordQueryViewStateMachine) ReleaseRef() {
+	if release := sm.takeLoadInfoRef(); release != nil {
+		release()
+	}
+	if ref := sm.takeRef(); ref != nil {
+		ref.Deref()
+	}
+}
+
+// takeRef transfers ownership to the caller. Managers detach under their lock
+// and Deref after unlocking: the provider may wait on a collection mutation.
+func (sm *CoordQueryViewStateMachine) takeRef() qviews.DataViewRef {
+	ref := sm.ref
+	sm.ref = nil
+	return ref
+}
+
+func (sm *CoordQueryViewStateMachine) takeLoadInfoRef() func() {
+	release := sm.releaseLoadInfo
+	sm.releaseLoadInfo = nil
+	return release
+}
+
+// Ref returns the attached DataView reference, or nil when the DataView
+// layer is not wired or the version no longer exists.
+func (sm *CoordQueryViewStateMachine) Ref() qviews.DataViewRef {
+	return sm.ref
+}
+
 // QNReadySegments returns the ready segment IDs reported by each QN.
 // The map is keyed by QN node ID. Used by Balancer/Manager for decisions.
 func (sm *CoordQueryViewStateMachine) QNReadySegments() map[int64][]int64 {
 	return sm.qnReadySegments
+}
+
+// reportMakesProgress compares a report with this node's last accepted report,
+// before OnNodeStateReported replaces it. Reports carry cumulative ready IDs.
+// State transitions of the whole view are tracked separately by the observer.
+func (sm *CoordQueryViewStateMachine) reportMakesProgress(report qviews.QueryViewAtWorkNode) bool {
+	previousState := sm.snState
+	readyIncreased := false
+	if qn, ok := report.(*qviews.QueryViewAtQueryNode); ok {
+		previousState = sm.qnStates[qn.NodeID()]
+		if sm.state == qviews.QueryViewStatePreparing {
+			readyCount := 0
+			for _, partition := range qn.ViewOfQueryNode().Partitions {
+				readyCount += len(partition.ReadySegmentIds)
+			}
+			readyIncreased = readyCount > len(sm.qnReadySegments[qn.NodeID()])
+		}
+	}
+	switch sm.state {
+	case qviews.QueryViewStatePreparing:
+		return readyIncreased || (previousState != report.State() &&
+			(report.State() == qviews.QueryViewStateReady || report.State() == qviews.QueryViewStateUp))
+	case qviews.QueryViewStateDropping:
+		return previousState != qviews.QueryViewStateDropped && report.State() == qviews.QueryViewStateDropped
+	default:
+		return false
+	}
 }
 
 // OnNodeStateReported is called when a work node (SN or QN) reports its
@@ -185,16 +269,33 @@ func (sm *CoordQueryViewStateMachine) OnQueryNodeLost(node qviews.QueryNode) {
 	}
 }
 
-// EnterDown is called by the Manager to transition this view from Up to Down.
-// Triggers: higher-version view is Up (Manager decision), or ReleaseCollection.
-// No-op if not in Up state.
+// EnterDown starts ordinary retirement with serving-lease protection.
 func (sm *CoordQueryViewStateMachine) EnterDown() {
-	if sm.state != qviews.QueryViewStateUp {
-		return
+	sm.EnterDownWithControl(nil)
+}
+
+// EnterDownWithControl can strengthen an already-published Down command. A
+// control-only update must be persisted and resent while SN still reports Up.
+// It reports whether the state or control changed, preserving pending effects on a no-op.
+func (sm *CoordQueryViewStateMachine) EnterDownWithControl(control *viewpb.QueryViewControl) bool {
+	if sm.state != qviews.QueryViewStateUp && sm.state != qviews.QueryViewStateDown {
+		return false
+	}
+	disableLease := control.GetPreemptServingLease() && !sm.view.Meta.GetControl().GetPreemptServingLease()
+	if sm.state == qviews.QueryViewStateDown && !disableLease {
+		return false
+	}
+	if disableLease {
+		sm.view = sm.viewWithState(qviews.QueryViewState(sm.view.Meta.State))
+		if sm.view.Meta.Control == nil {
+			sm.view.Meta.Control = &viewpb.QueryViewControl{}
+		}
+		sm.view.Meta.Control.PreemptServingLease = true
 	}
 	sm.state = qviews.QueryViewStateDown
 	sm.pending.Persist = sm.viewWithState(qviews.QueryViewStateDown)
 	sm.pending.Sync = sm.syncViewsForState(qviews.QueryViewStateDown)
+	return true
 }
 
 // EnterDropping is called by the Manager to transition this view from
@@ -394,9 +495,28 @@ func (sm *CoordQueryViewStateMachine) allNodesDropped() bool {
 	return true
 }
 
-// viewWithState clones the view and sets Meta.State to the given state.
+// viewWithState owns the envelope and metadata while sharing immutable placement.
+// State-machine inputs transfer ownership; neither transitions nor persistence
+// mutate placement. Sync constructors still detach their mutable transport data.
 func (sm *CoordQueryViewStateMachine) viewWithState(state qviews.QueryViewState) *viewpb.QueryViewOfShard {
-	v := proto.Clone(sm.view).(*viewpb.QueryViewOfShard)
+	v := &viewpb.QueryViewOfShard{
+		Meta:          proto.Clone(sm.view.Meta).(*viewpb.QueryViewMeta),
+		QueryNode:     sm.view.QueryNode,
+		StreamingNode: sm.view.StreamingNode,
+	}
+	// Preserve unknown wire fields without copying protobuf's internal mutex.
+	v.ProtoReflect().SetUnknown(sm.view.ProtoReflect().GetUnknown())
 	v.Meta.State = viewpb.QueryViewState(state)
 	return v
+}
+
+// NewCoordQueryViewStateMachine preserves the standalone state-machine API.
+// Reference-owning managers use NewCoordQueryViewStateMachineWithRef.
+func NewCoordQueryViewStateMachine(view *viewpb.QueryViewOfShard) *CoordQueryViewStateMachine {
+	return NewCoordQueryViewStateMachineWithRef(view, nil)
+}
+
+// RecoverCoordQueryViewStateMachine preserves standalone recovery without a ref.
+func RecoverCoordQueryViewStateMachine(view *viewpb.QueryViewOfShard) *CoordQueryViewStateMachine {
+	return RecoverCoordQueryViewStateMachineWithRef(view, nil)
 }

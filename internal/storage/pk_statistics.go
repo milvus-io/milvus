@@ -82,13 +82,12 @@ func (st *PkStatistics) UpdatePKRange(ids FieldData) error {
 	return nil
 }
 
+func (st *PkStatistics) pkInRange(pk PrimaryKey) bool {
+	return (st.MinPK == nil || st.MinPK.LE(pk)) && (st.MaxPK == nil || st.MaxPK.GE(pk))
+}
+
 func (st *PkStatistics) PkExist(pk PrimaryKey) bool {
-	// empty pkStatics
-	if st.MinPK == nil || st.MaxPK == nil || st.PkFilter == nil {
-		return false
-	}
-	// check pk range first, ugly but key it for now
-	if st.MinPK.GT(pk) || st.MaxPK.LT(pk) {
+	if st.PkFilter == nil || !st.pkInRange(pk) {
 		return false
 	}
 
@@ -127,8 +126,7 @@ func Locations(pk PrimaryKey, k uint, bfType bloomfilter.BFType) []uint64 {
 }
 
 func (st *PkStatistics) TestLocationCache(lc *LocationsCache) bool {
-	// empty pkStatics
-	if st.MinPK == nil || st.MaxPK == nil || st.PkFilter == nil {
+	if st.PkFilter == nil {
 		return false
 	}
 
@@ -138,20 +136,23 @@ func (st *PkStatistics) TestLocationCache(lc *LocationsCache) bool {
 	}
 
 	// check pk range after
-	return st.MinPK.LE(lc.pk) && st.MaxPK.GE(lc.pk)
+	return st.pkInRange(lc.pk)
 }
 
 func (st *PkStatistics) BatchPkExist(lc *BatchLocationsCache, hits []bool) []bool {
-	// empty pkStatics
-	if st.MinPK == nil || st.MaxPK == nil || st.PkFilter == nil {
+	if st.PkFilter == nil {
 		return hits
 	}
 
 	// check bf first, TestLocation just do some bitset compute, cost is cheaper
 	locations := lc.Locations(st.PkFilter.K(), st.PkFilter.Type())
 	pks := lc.PKs()
-	for i, hit := range hits {
-		hits[i] = hit || st.PkFilter.TestLocations(locations[i]) && st.MinPK.LE(pks[i]) && st.MaxPK.GE(pks[i])
+	for i := range hits {
+		var pkLocations []uint64
+		if locations != nil { // AlwaysTrueBF has no hash locations.
+			pkLocations = locations[i]
+		}
+		hits[i] = hits[i] || st.PkFilter.TestLocations(pkLocations) && st.pkInRange(pks[i])
 	}
 
 	return hits

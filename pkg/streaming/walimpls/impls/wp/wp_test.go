@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -42,9 +43,45 @@ func TestRegistry(t *testing.T) {
 	assert.True(t, id.EQ(newMessageIDOfWoodpecker(1, 2)))
 }
 
+func TestEmbeddedLocalStorageRoot(t *testing.T) {
+	params := paramtable.Get()
+	setParam := func(t *testing.T, item *paramtable.ParamItem, value string) {
+		t.Helper()
+		old := item.SwapTempValue(value)
+		t.Cleanup(func() { item.SwapTempValue(old) })
+	}
+	setParam(t, &params.WoodpeckerCfg.StorageType, "local")
+
+	t.Run("DefaultRoot", func(t *testing.T) {
+		base := t.TempDir()
+		setParam(t, &params.LocalStorageCfg.Path, base)
+		setParam(t, &params.WoodpeckerCfg.RootPath, "default")
+		t.Cleanup(func() { require.NoError(t, woodpecker.StopEmbedLogStore()) })
+
+		wpDir := filepath.Join(base, "wp")
+		require.NoDirExists(t, wpDir)
+		walimpls.NewWALImplsTestFramework(t, 100, &builderImpl{}).Run()
+		require.DirExists(t, wpDir)
+	})
+
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "missing")
+	for _, tc := range []struct{ name, base, root string }{
+		{"MissingBase", missing, "default"},
+		{"MissingCustomRoot", dir, missing},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setParam(t, &params.LocalStorageCfg.Path, tc.base)
+			setParam(t, &params.WoodpeckerCfg.RootPath, tc.root)
+			_, err := (&builderImpl{}).Build()
+			require.ErrorIs(t, err, os.ErrNotExist)
+			require.ErrorContains(t, err, missing)
+			require.NoDirExists(t, missing)
+		})
+	}
+}
+
 func TestWAL(t *testing.T) {
-	tmpDir := t.TempDir()
-	rootPath := filepath.Join(tmpDir, "TestWpWAL")
 	testCases := []struct {
 		name        string
 		storageType string
@@ -54,7 +91,7 @@ func TestWAL(t *testing.T) {
 		{
 			name:        "LocalFsStorage",
 			storageType: "local",
-			rootPath:    rootPath,
+			rootPath:    t.TempDir(),
 			needCluster: false,
 		},
 		{
@@ -65,8 +102,8 @@ func TestWAL(t *testing.T) {
 		},
 		{
 			name:        "ServiceStorage",
-			storageType: "service",             // Using default storage type minio-compatible
-			rootPath:    rootPath + "_service", // No need to specify path for this storage
+			storageType: "service", // Using default storage type minio-compatible
+			rootPath:    t.TempDir(),
 			needCluster: true,
 		},
 	}
@@ -123,6 +160,40 @@ func TestWAL(t *testing.T) {
 	}
 }
 
+func TestConcurrentWALReplicas(t *testing.T) {
+	cfg := &paramtable.Get().WoodpeckerCfg
+	require.NoError(t, paramtable.Get().Save(cfg.StorageType.Key, "local"))
+	require.NoError(t, paramtable.Get().Save(cfg.RootPath.Key, t.TempDir()))
+	t.Cleanup(func() {
+		paramtable.Get().Reset(cfg.StorageType.Key)
+		paramtable.Get().Reset(cfg.RootPath.Key)
+	})
+	opener, err := (&builderImpl{}).Build()
+	require.NoError(t, err)
+	defer func() {
+		opener.Close()
+		assert.NoError(t, woodpecker.StopEmbedLogStore())
+	}()
+	name := uniqueWpPChannel("replicas")
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	readOpts := &walimpls.OpenOption{Channel: types.PChannelInfo{Name: name, AccessMode: types.AccessModeRO, WALReplicaID: 2}}
+	_, err = opener.Open(ctx, readOpts)
+	require.Error(t, err, "opening a reader cannot create a missing log")
+	writer := openWpRWWAL(t, ctx, opener, name)
+	defer writer.Close()
+	reader, err := opener.Open(ctx, readOpts)
+	require.NoError(t, err)
+	defer reader.Close()
+	readOpts.Channel.WALReplicaID++
+	other, err := opener.Open(ctx, readOpts)
+	require.NoError(t, err)
+	defer other.Close()
+	ids := appendWpSeq(t, ctx, writer, 3, 0)
+	readExpectWpIDs(t, ctx, reader, "replica-a", options.DeliverPolicyAll(), ids)
+	readExpectWpIDs(t, ctx, other, "replica-b", options.DeliverPolicyAll(), ids)
+}
+
 // TestWpRetentionTruncateRead verifies the read semantics around woodpecker truncation.
 //
 // Milvus truncates the WAL aggressively (right after a flush), but truncation only
@@ -152,7 +223,7 @@ func TestWpRetentionTruncateRead(t *testing.T) {
 	// adjust logic lives in woodpecker's log handle/reader and is storage-backend agnostic.
 	require.NoError(t, pt.Save(pt.WoodpeckerCfg.RetentionTTL.Key, "72h"))
 	require.NoError(t, pt.Save(pt.WoodpeckerCfg.StorageType.Key, "local"))
-	require.NoError(t, pt.Save(pt.WoodpeckerCfg.RootPath.Key, filepath.Join(t.TempDir(), "wp_ret_trunc")))
+	require.NoError(t, pt.Save(pt.WoodpeckerCfg.RootPath.Key, t.TempDir()))
 	// Small rolling size + padded messages => a new segment every few messages
 	// (woodpecker rolls by flushed byte size, not timing), so the seek-forward sub-tests
 	// can reach both the within-segment and cross-segment adjustment branches.

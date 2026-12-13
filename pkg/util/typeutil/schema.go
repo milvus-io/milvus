@@ -42,9 +42,9 @@ import (
 type getVariableFieldLengthPolicy int
 
 const (
-	max    getVariableFieldLengthPolicy = 0
-	avg    getVariableFieldLengthPolicy = 1
-	custom getVariableFieldLengthPolicy = 2
+	maxPolicy    getVariableFieldLengthPolicy = 0
+	avgPolicy    getVariableFieldLengthPolicy = 1
+	customPolicy getVariableFieldLengthPolicy = 2
 )
 
 func getVarFieldLength(fieldSchema *schemapb.FieldSchema, policy getVariableFieldLengthPolicy) (int, error) {
@@ -57,7 +57,7 @@ func getVarFieldLength(fieldSchema *schemapb.FieldSchema, policy getVariableFiel
 	}
 
 	switch fieldSchema.DataType {
-	case schemapb.DataType_VarChar:
+	case schemapb.DataType_VarChar, schemapb.DataType_Blob:
 		maxLengthPerRowValue, ok := paramsMap[common.MaxLengthKey]
 		if !ok {
 			return 0, merr.WrapErrParameterMissingMsg("the max_length was not specified, field type is %s", fieldSchema.DataType.String())
@@ -67,11 +67,11 @@ func getVarFieldLength(fieldSchema *schemapb.FieldSchema, policy getVariableFiel
 			return 0, err
 		}
 		switch policy {
-		case max:
+		case maxPolicy:
 			return maxLength, nil
-		case avg:
+		case avgPolicy:
 			return maxLength / 2, nil
-		case custom:
+		case customPolicy:
 			// TODO this is a hack and may not accurate, we should rely on estimate size per record
 			// However we should report size and datacoord calculate based on size
 			// https://github.com/milvus-io/milvus/issues/17687
@@ -114,33 +114,17 @@ func ValidateTextRequiresStorageV3(schema *schemapb.CollectionSchema, storageV3E
 	return nil
 }
 
-// AllowGrowingSourceFlush returns whether insert payload for the schema may try
-// flushing from QueryNode growing source when available.
-func AllowGrowingSourceFlush(schema *schemapb.CollectionSchema, storageV3Enabled bool, enableGrowingSourceFlush bool) bool {
-	if !storageV3Enabled {
-		return false
-	}
-	return enableGrowingSourceFlush
-}
-
-// UseGrowingSourceFlush is kept for compatibility. Prefer
-// AllowGrowingSourceFlush for new code to avoid implying the source choice is
-// mandatory.
-func UseGrowingSourceFlush(schema *schemapb.CollectionSchema, storageV3Enabled bool, enableGrowingSourceFlush bool) bool {
-	return AllowGrowingSourceFlush(schema, storageV3Enabled, enableGrowingSourceFlush)
-}
-
 // EstimateSizePerRecord returns the estimate size of a record in a collection
 func EstimateSizePerRecord(schema *schemapb.CollectionSchema) (int, error) {
-	return estimateSizeBy(schema, custom)
+	return estimateSizeBy(schema, customPolicy)
 }
 
 func EstimateMaxSizePerRecord(schema *schemapb.CollectionSchema) (int, error) {
-	return estimateSizeBy(schema, max)
+	return estimateSizeBy(schema, maxPolicy)
 }
 
 func EstimateAvgSizePerRecord(schema *schemapb.CollectionSchema) (int, error) {
-	return estimateSizeBy(schema, avg)
+	return estimateSizeBy(schema, avgPolicy)
 }
 
 func estimateSizeBy(schema *schemapb.CollectionSchema, policy getVariableFieldLengthPolicy) (int, error) {
@@ -156,7 +140,7 @@ func estimateSizeBy(schema *schemapb.CollectionSchema, policy getVariableFieldLe
 			res += 4
 		case schemapb.DataType_Int64, schemapb.DataType_Double, schemapb.DataType_Timestamptz:
 			res += 8
-		case schemapb.DataType_VarChar, schemapb.DataType_Text, schemapb.DataType_Array, schemapb.DataType_JSON, schemapb.DataType_Geometry:
+		case schemapb.DataType_VarChar, schemapb.DataType_Text, schemapb.DataType_Blob, schemapb.DataType_Array, schemapb.DataType_JSON, schemapb.DataType_Geometry:
 			maxLengthPerRow, err := getVarFieldLength(fs, policy)
 			if err != nil {
 				return 0, err
@@ -546,6 +530,31 @@ func (helper *SchemaHelper) GetFieldFromNameDefaultJSON(fieldName string) (*sche
 	return fieldSchema, nil
 }
 
+// GetUserFieldFromName resolves a user-supplied field name without exposing
+// storage system columns. Internal consumers can still use GetFieldFromName.
+func (helper *SchemaHelper) GetUserFieldFromName(fieldName string) (*schemapb.FieldSchema, error) {
+	field, err := helper.GetFieldFromName(fieldName)
+	if err != nil {
+		return nil, err
+	}
+	if common.IsSystemField(field.GetFieldID()) {
+		return nil, merr.WrapErrParameterInvalidMsg("failed to get field schema by name: fieldName(%s) not found", fieldName)
+	}
+	return field, nil
+}
+
+// GetUserFieldFromNameDefaultJSON keeps dynamic-key resolution for names that
+// are not declared user fields, including names shared with system columns.
+func (helper *SchemaHelper) GetUserFieldFromNameDefaultJSON(fieldName string) (*schemapb.FieldSchema, error) {
+	if offset, ok := helper.nameOffset[fieldName]; ok {
+		field := helper.allFields[offset]
+		if !common.IsSystemField(field.GetFieldID()) {
+			return field, nil
+		}
+	}
+	return helper.getDefaultJSONField(fieldName)
+}
+
 func (helper *SchemaHelper) GetStructArrayFieldFromName(fieldName string) *schemapb.StructArrayFieldSchema {
 	for _, field := range helper.schema.StructArrayFields {
 		if field.Name == fieldName {
@@ -555,12 +564,26 @@ func (helper *SchemaHelper) GetStructArrayFieldFromName(fieldName string) *schem
 	return nil
 }
 
+// HasStructArrayField also recognizes older schemas with only flattened children.
+func (helper *SchemaHelper) HasStructArrayField(name string) bool {
+	if helper.GetStructArrayFieldFromName(name) != nil {
+		return true
+	}
+	prefix := name + "["
+	for _, field := range helper.schema.GetFields() {
+		if strings.HasPrefix(field.GetName(), prefix) && strings.HasSuffix(field.GetName(), "]") {
+			return true
+		}
+	}
+	return false
+}
+
 func (helper *SchemaHelper) IsFieldTextMatchEnabled(fieldId int64) bool {
-	sche, err := helper.GetFieldFromID(fieldId)
+	field, err := helper.GetFieldFromID(fieldId)
 	if err != nil {
 		return false
 	}
-	return CreateFieldSchemaHelper(sche).EnableMatch()
+	return IsTextMatchEnabled(field)
 }
 
 func (helper *SchemaHelper) getDefaultJSONField(fieldName string) (*schemapb.FieldSchema, error) {
@@ -710,13 +733,15 @@ func NewEmptyArrayOfVectorRow(dim int64, elementType schemapb.DataType) (*schema
 }
 
 // IsClusteringKeyType returns true if the data type is supported as a clustering key.
-// Supported scalar types: Int8, Int16, Int32, Int64, Float, Double, VarChar, String, FloatVector.
+// Supported scalar types: Int8, Int16, Int32, Int64, Float, Double, VarChar, String, Timestamptz.
+// Supported vector types: FloatVector.
 func IsClusteringKeyType(dataType schemapb.DataType) bool {
 	switch dataType {
 	case schemapb.DataType_Int8, schemapb.DataType_Int16,
 		schemapb.DataType_Int32, schemapb.DataType_Int64,
 		schemapb.DataType_Float, schemapb.DataType_Double,
-		schemapb.DataType_VarChar, schemapb.DataType_String:
+		schemapb.DataType_VarChar, schemapb.DataType_String,
+		schemapb.DataType_Timestamptz:
 		return true
 	default:
 		return dataType == schemapb.DataType_FloatVector
@@ -744,6 +769,19 @@ func IsGeometryType(dataType schemapb.DataType) bool {
 
 func IsTimestamptzType(dataType schemapb.DataType) bool {
 	return dataType == schemapb.DataType_Timestamptz
+}
+
+func IsBlobType(dataType schemapb.DataType) bool {
+	return dataType == schemapb.DataType_Blob
+}
+
+func HasBlobField(schema *schemapb.CollectionSchema) bool {
+	for _, field := range schema.GetFields() {
+		if IsBlobType(field.GetDataType()) {
+			return true
+		}
+	}
+	return false
 }
 
 func IsArrayType(dataType schemapb.DataType) bool {
@@ -802,7 +840,7 @@ func IsArrayContainStringElementType(dataType schemapb.DataType, elementType sch
 }
 
 func IsVariableDataType(dataType schemapb.DataType) bool {
-	return IsStringType(dataType) || IsArrayType(dataType) || IsJSONType(dataType) || IsVectorArrayType(dataType) || IsGeometryType(dataType)
+	return IsStringType(dataType) || IsArrayType(dataType) || IsJSONType(dataType) || IsVectorArrayType(dataType) || IsGeometryType(dataType) || IsBlobType(dataType)
 }
 
 func IsPrimitiveType(dataType schemapb.DataType) bool {
@@ -814,151 +852,236 @@ func IsPrimitiveType(dataType schemapb.DataType) bool {
 func PrepareResultFieldData(sample []*schemapb.FieldData, topK int64) []*schemapb.FieldData {
 	result := make([]*schemapb.FieldData, 0, len(sample))
 	for _, fieldData := range sample {
-		fd := &schemapb.FieldData{
-			Type:      fieldData.Type,
-			FieldName: fieldData.FieldName,
-			FieldId:   fieldData.FieldId,
-			IsDynamic: fieldData.IsDynamic,
-		}
-		switch fieldType := fieldData.Field.(type) {
-		case *schemapb.FieldData_Scalars:
-			scalarField := fieldData.GetScalars()
-			scalar := &schemapb.FieldData_Scalars{
-				Scalars: &schemapb.ScalarField{},
-			}
-			switch fieldType.Scalars.Data.(type) {
-			case *schemapb.ScalarField_BoolData:
-				scalar.Scalars.Data = &schemapb.ScalarField_BoolData{
-					BoolData: &schemapb.BoolArray{
-						Data: make([]bool, 0, topK),
-					},
-				}
-			case *schemapb.ScalarField_IntData:
-				scalar.Scalars.Data = &schemapb.ScalarField_IntData{
-					IntData: &schemapb.IntArray{
-						Data: make([]int32, 0, topK),
-					},
-				}
-			case *schemapb.ScalarField_LongData:
-				scalar.Scalars.Data = &schemapb.ScalarField_LongData{
-					LongData: &schemapb.LongArray{
-						Data: make([]int64, 0, topK),
-					},
-				}
-			case *schemapb.ScalarField_TimestamptzData:
-				scalar.Scalars.Data = &schemapb.ScalarField_TimestamptzData{
-					TimestamptzData: &schemapb.TimestamptzArray{
-						Data: make([]int64, 0, topK),
-					},
-				}
-			case *schemapb.ScalarField_FloatData:
-				scalar.Scalars.Data = &schemapb.ScalarField_FloatData{
-					FloatData: &schemapb.FloatArray{
-						Data: make([]float32, 0, topK),
-					},
-				}
-			case *schemapb.ScalarField_DoubleData:
-				scalar.Scalars.Data = &schemapb.ScalarField_DoubleData{
-					DoubleData: &schemapb.DoubleArray{
-						Data: make([]float64, 0, topK),
-					},
-				}
-			case *schemapb.ScalarField_StringData:
-				scalar.Scalars.Data = &schemapb.ScalarField_StringData{
-					StringData: &schemapb.StringArray{
-						Data: make([]string, 0, topK),
-					},
-				}
-			case *schemapb.ScalarField_JsonData:
-				scalar.Scalars.Data = &schemapb.ScalarField_JsonData{
-					JsonData: &schemapb.JSONArray{
-						Data: make([][]byte, 0, topK),
-					},
-				}
-			case *schemapb.ScalarField_GeometryData:
-				scalar.Scalars.Data = &schemapb.ScalarField_GeometryData{
-					GeometryData: &schemapb.GeometryArray{
-						Data: make([][]byte, 0, topK),
-					},
-				}
-			case *schemapb.ScalarField_GeometryWktData:
-				scalar.Scalars.Data = &schemapb.ScalarField_GeometryWktData{
-					GeometryWktData: &schemapb.GeometryWktArray{
-						Data: make([]string, 0, topK),
-					},
-				}
-			case *schemapb.ScalarField_ArrayData:
-				scalar.Scalars.Data = &schemapb.ScalarField_ArrayData{
-					ArrayData: &schemapb.ArrayArray{
-						Data:        make([]*schemapb.ScalarField, 0, topK),
-						ElementType: scalarField.GetArrayData().GetElementType(),
-					},
-				}
-			}
-			fd.Field = scalar
-		case *schemapb.FieldData_Vectors:
-			vectorField := fieldData.GetVectors()
-			dim := vectorField.GetDim()
-			vectors := &schemapb.FieldData_Vectors{
-				Vectors: &schemapb.VectorField{
-					Dim: dim,
-				},
-			}
-			switch fieldType.Vectors.Data.(type) {
-			case *schemapb.VectorField_FloatVector:
-				vectors.Vectors.Data = &schemapb.VectorField_FloatVector{
-					FloatVector: &schemapb.FloatArray{
-						Data: make([]float32, 0, dim*topK),
-					},
-				}
-			case *schemapb.VectorField_Float16Vector:
-				vectors.Vectors.Data = &schemapb.VectorField_Float16Vector{
-					Float16Vector: make([]byte, 0, topK*dim*2),
-				}
-			case *schemapb.VectorField_Bfloat16Vector:
-				vectors.Vectors.Data = &schemapb.VectorField_Bfloat16Vector{
-					Bfloat16Vector: make([]byte, 0, topK*dim*2),
-				}
-			case *schemapb.VectorField_BinaryVector:
-				vectors.Vectors.Data = &schemapb.VectorField_BinaryVector{
-					BinaryVector: make([]byte, 0, topK*dim/8),
-				}
-			case *schemapb.VectorField_SparseFloatVector:
-				vectors.Vectors.Data = &schemapb.VectorField_SparseFloatVector{
-					SparseFloatVector: &schemapb.SparseFloatArray{
-						// dim to be updated when appending data.
-						Dim:      0,
-						Contents: make([][]byte, 0, topK),
-					},
-				}
-				vectors.Vectors.Dim = 0
-			case *schemapb.VectorField_Int8Vector:
-				vectors.Vectors.Data = &schemapb.VectorField_Int8Vector{
-					Int8Vector: make([]byte, 0, topK*dim),
-				}
-			case *schemapb.VectorField_VectorArray:
-				vectors.Vectors.Data = &schemapb.VectorField_VectorArray{
-					VectorArray: &schemapb.VectorArray{
-						Dim:         vectorField.GetVectorArray().GetDim(),
-						ElementType: vectorField.GetVectorArray().GetElementType(),
-						Data:        make([]*schemapb.VectorField, 0, topK),
-					},
-				}
-			}
-			fd.Field = vectors
-		case *schemapb.FieldData_StructArrays:
-			fd.Field = &schemapb.FieldData_StructArrays{
-				StructArrays: &schemapb.StructArrayField{
-					Fields: PrepareResultFieldData(fieldData.GetStructArrays().GetFields(), topK),
-				},
-			}
-		}
-		if len(GetFieldDataValidData(fieldData)) > 0 {
-			SetFieldDataValidData(fd, make([]bool, 0, topK))
-		}
-		result = append(result, fd)
+		result = append(result, PrepareFieldData(fieldData, topK, -1))
 	}
 	return result
+}
+
+// PrepareFieldData preallocates one destination FieldData matching fieldData's layout.
+// For compact nullable vector columns, a non-negative vectorRows supplies the exact
+// valid vector count to reserve without rescanning fieldData's full validity mask.
+func PrepareFieldData(fieldData *schemapb.FieldData, topK, vectorRows int64) *schemapb.FieldData {
+	fd := &schemapb.FieldData{
+		Type:      fieldData.Type,
+		FieldName: fieldData.FieldName,
+		FieldId:   fieldData.FieldId,
+		IsDynamic: fieldData.IsDynamic,
+	}
+	switch fieldType := fieldData.Field.(type) {
+	case *schemapb.FieldData_Scalars:
+		scalarField := fieldData.GetScalars()
+		scalar := &schemapb.FieldData_Scalars{
+			Scalars: &schemapb.ScalarField{},
+		}
+		switch fieldType.Scalars.Data.(type) {
+		case *schemapb.ScalarField_BoolData:
+			scalar.Scalars.Data = &schemapb.ScalarField_BoolData{
+				BoolData: &schemapb.BoolArray{
+					Data: make([]bool, 0, topK),
+				},
+			}
+		case *schemapb.ScalarField_IntData:
+			scalar.Scalars.Data = &schemapb.ScalarField_IntData{
+				IntData: &schemapb.IntArray{
+					Data: make([]int32, 0, topK),
+				},
+			}
+		case *schemapb.ScalarField_LongData:
+			scalar.Scalars.Data = &schemapb.ScalarField_LongData{
+				LongData: &schemapb.LongArray{
+					Data: make([]int64, 0, topK),
+				},
+			}
+		case *schemapb.ScalarField_TimestamptzData:
+			scalar.Scalars.Data = &schemapb.ScalarField_TimestamptzData{
+				TimestamptzData: &schemapb.TimestamptzArray{
+					Data: make([]int64, 0, topK),
+				},
+			}
+		case *schemapb.ScalarField_FloatData:
+			scalar.Scalars.Data = &schemapb.ScalarField_FloatData{
+				FloatData: &schemapb.FloatArray{
+					Data: make([]float32, 0, topK),
+				},
+			}
+		case *schemapb.ScalarField_DoubleData:
+			scalar.Scalars.Data = &schemapb.ScalarField_DoubleData{
+				DoubleData: &schemapb.DoubleArray{
+					Data: make([]float64, 0, topK),
+				},
+			}
+		case *schemapb.ScalarField_StringData:
+			scalar.Scalars.Data = &schemapb.ScalarField_StringData{
+				StringData: &schemapb.StringArray{
+					Data: make([]string, 0, topK),
+				},
+			}
+		case *schemapb.ScalarField_JsonData:
+			scalar.Scalars.Data = &schemapb.ScalarField_JsonData{
+				JsonData: &schemapb.JSONArray{
+					Data: make([][]byte, 0, topK),
+				},
+			}
+		case *schemapb.ScalarField_GeometryData:
+			scalar.Scalars.Data = &schemapb.ScalarField_GeometryData{
+				GeometryData: &schemapb.GeometryArray{
+					Data: make([][]byte, 0, topK),
+				},
+			}
+		case *schemapb.ScalarField_GeometryWktData:
+			scalar.Scalars.Data = &schemapb.ScalarField_GeometryWktData{
+				GeometryWktData: &schemapb.GeometryWktArray{
+					Data: make([]string, 0, topK),
+				},
+			}
+		case *schemapb.ScalarField_ArrayData:
+			scalar.Scalars.Data = &schemapb.ScalarField_ArrayData{
+				ArrayData: &schemapb.ArrayArray{
+					Data:        make([]*schemapb.ScalarField, 0, topK),
+					ElementType: scalarField.GetArrayData().GetElementType(),
+				},
+			}
+		}
+		fd.Field = scalar
+	case *schemapb.FieldData_Vectors:
+		vectorField := fieldData.GetVectors()
+		dim := vectorField.GetDim()
+		// A compact nullable vector column holds a payload only for its
+		// valid rows, which may be none, so reserve for the valid share
+		// of the sample.
+		rows := topK
+		if IsCompactNullableVectorFieldData(fieldData) {
+			if vectorRows >= 0 {
+				rows = vectorRows
+			} else {
+				validData := GetFieldDataValidData(fieldData)
+				valid := int64(len(validData) - lo.Count(validData, false))
+				rows = (topK*valid + int64(len(validData)) - 1) / int64(len(validData))
+			}
+		}
+		vectors := &schemapb.FieldData_Vectors{
+			Vectors: &schemapb.VectorField{
+				Dim: dim,
+			},
+		}
+		switch fieldType.Vectors.Data.(type) {
+		case *schemapb.VectorField_FloatVector:
+			vectors.Vectors.Data = &schemapb.VectorField_FloatVector{
+				FloatVector: &schemapb.FloatArray{
+					Data: make([]float32, 0, dim*rows),
+				},
+			}
+		case *schemapb.VectorField_Float16Vector:
+			vectors.Vectors.Data = &schemapb.VectorField_Float16Vector{
+				Float16Vector: make([]byte, 0, rows*dim*2),
+			}
+		case *schemapb.VectorField_Bfloat16Vector:
+			vectors.Vectors.Data = &schemapb.VectorField_Bfloat16Vector{
+				Bfloat16Vector: make([]byte, 0, rows*dim*2),
+			}
+		case *schemapb.VectorField_BinaryVector:
+			vectors.Vectors.Data = &schemapb.VectorField_BinaryVector{
+				BinaryVector: make([]byte, 0, rows*dim/8),
+			}
+		case *schemapb.VectorField_SparseFloatVector:
+			vectors.Vectors.Data = &schemapb.VectorField_SparseFloatVector{
+				SparseFloatVector: &schemapb.SparseFloatArray{
+					// dim to be updated when appending data.
+					Dim:      0,
+					Contents: make([][]byte, 0, rows),
+				},
+			}
+			vectors.Vectors.Dim = 0
+		case *schemapb.VectorField_Int8Vector:
+			vectors.Vectors.Data = &schemapb.VectorField_Int8Vector{
+				Int8Vector: make([]byte, 0, rows*dim),
+			}
+		case *schemapb.VectorField_VectorArray:
+			vectors.Vectors.Data = &schemapb.VectorField_VectorArray{
+				VectorArray: &schemapb.VectorArray{
+					Dim:         vectorField.GetVectorArray().GetDim(),
+					ElementType: vectorField.GetVectorArray().GetElementType(),
+					Data:        make([]*schemapb.VectorField, 0, topK),
+				},
+			}
+		}
+		fd.Field = vectors
+	case *schemapb.FieldData_StructArrays:
+		fd.Field = &schemapb.FieldData_StructArrays{
+			StructArrays: &schemapb.StructArrayField{
+				Fields: PrepareResultFieldData(fieldData.GetStructArrays().GetFields(), topK),
+			},
+		}
+	}
+	if len(GetFieldDataValidData(fieldData)) > 0 {
+		SetFieldDataValidData(fd, make([]bool, 0, topK))
+	}
+	return fd
+}
+
+// PresizeAppendFieldData returns the destination columns for AppendFieldData
+// to fill with at most rows rows taken from sources, which share one column
+// layout. AppendFieldData creates a nil column from the first row it appends
+// and then grows it row by row. This preallocates the columns whose result
+// does not depend on which rows are appended: scalars and non-nullable dense
+// vectors. The other columns stay nil and are created lazily as before, so
+// the output is the same as appending into nil columns:
+//   - a nullable vector column whose rows are all null keeps its payload unset;
+//   - a sparse vector column takes its Dim from the source of its first row;
+//   - struct arrays and payload kinds PrepareResultFieldData does not know.
+//
+// The columns follow the first source that has any. With rows <= 0, or when
+// the sources do not share one layout, every column stays nil.
+func PresizeAppendFieldData(rows int64, sources ...[]*schemapb.FieldData) []*schemapb.FieldData {
+	var sample []*schemapb.FieldData
+	for _, source := range sources {
+		if len(source) > 0 {
+			sample = source
+			break
+		}
+	}
+	dst := make([]*schemapb.FieldData, len(sample))
+	if rows <= 0 {
+		return dst
+	}
+
+	// Any source may be the one that carries validity for a vector column.
+	nullableVectors := make([]bool, len(sample))
+	for _, source := range sources {
+		if len(source) == 0 {
+			continue
+		}
+		// AppendFieldData creates a missing column at its index in the
+		// source, which would displace a presized column in a different
+		// layout. Leave every column to it then, as before.
+		if len(source) != len(sample) {
+			return dst
+		}
+		for i, fieldData := range source {
+			if fieldData.GetFieldId() != sample[i].GetFieldId() {
+				return dst
+			}
+			nullableVectors[i] = nullableVectors[i] || IsCompactNullableVectorFieldData(fieldData)
+		}
+	}
+
+	for i, fieldData := range sample {
+		if nullableVectors[i] {
+			continue
+		}
+		vectors := fieldData.GetVectors()
+		presizable := fieldData.GetScalars() != nil ||
+			vectors.GetVectorArray() != nil ||
+			vectors != nil && vectors.GetSparseFloatVector() == nil && vectors.GetDim() > 0
+		if !presizable {
+			continue
+		}
+		column := PrepareResultFieldData(sample[i:i+1], rows)[0]
+		if column.GetScalars().GetData() != nil || column.GetVectors().GetData() != nil {
+			dst[i] = column
+		}
+	}
+	return dst
 }
 
 type FieldDataIdxComputer struct {
@@ -1034,6 +1157,34 @@ func (c *FieldDataIdxComputer) Compute(rowIdx int64) []int64 {
 
 	c.lastRowIdx = rowIdx
 	return c.resultBuffer
+}
+
+// ColumnDataIdxs appends to dst the data index Compute gives column col for
+// each of rowIdxs. It takes rowIdxs in any order in one linear pass, where
+// Compute needs them ascending to stay linear.
+func (c *FieldDataIdxComputer) ColumnDataIdxs(col int, rowIdxs []int64, dst []int64) []int64 {
+	switch {
+	case c.nullableVectorWithoutValidData[col]:
+		for range rowIdxs {
+			dst = append(dst, -1)
+		}
+	case c.isVector[col]:
+		// rank[i] is the number of valid rows before row i.
+		validData := GetFieldDataValidData(c.fieldsData[col])
+		rank := make([]int64, len(validData)+1)
+		for i, valid := range validData {
+			rank[i+1] = rank[i]
+			if valid {
+				rank[i+1]++
+			}
+		}
+		for _, rowIdx := range rowIdxs {
+			dst = append(dst, rank[min(rowIdx, int64(len(validData)))])
+		}
+	default:
+		dst = append(dst, rowIdxs...)
+	}
+	return dst
 }
 
 // CreateFieldDataRangeView creates FieldData views for the logical row range
@@ -1665,7 +1816,7 @@ func AppendFieldDataByColumn(dst, src *schemapb.FieldData, dataIndices []int64, 
 				}
 			}
 		}
-		dstValidData := GetFieldDataValidData(dst)
+		dstValidData := slices.Grow(GetFieldDataValidData(dst), len(validIndices))
 		for _, idx := range validIndices {
 			dstValidData = append(dstValidData, srcValidData[int(idx)])
 		}
@@ -1692,54 +1843,42 @@ func AppendFieldDataByColumn(dst, src *schemapb.FieldData, dataIndices []int64, 
 					BoolData: &schemapb.BoolArray{Data: make([]bool, 0, len(dataIndices))},
 				}
 			}
-			for _, idx := range dataIndices {
-				dstScalar.GetBoolData().Data = append(dstScalar.GetBoolData().Data, srcScalar.BoolData.Data[idx])
-			}
+			dstScalar.GetBoolData().Data = appendAt(dstScalar.GetBoolData().Data, srcScalar.BoolData.Data, dataIndices)
 		case *schemapb.ScalarField_IntData:
 			if dstScalar.GetIntData() == nil {
 				dstScalar.Data = &schemapb.ScalarField_IntData{
 					IntData: &schemapb.IntArray{Data: make([]int32, 0, len(dataIndices))},
 				}
 			}
-			for _, idx := range dataIndices {
-				dstScalar.GetIntData().Data = append(dstScalar.GetIntData().Data, srcScalar.IntData.Data[idx])
-			}
+			dstScalar.GetIntData().Data = appendAt(dstScalar.GetIntData().Data, srcScalar.IntData.Data, dataIndices)
 		case *schemapb.ScalarField_LongData:
 			if dstScalar.GetLongData() == nil {
 				dstScalar.Data = &schemapb.ScalarField_LongData{
 					LongData: &schemapb.LongArray{Data: make([]int64, 0, len(dataIndices))},
 				}
 			}
-			for _, idx := range dataIndices {
-				dstScalar.GetLongData().Data = append(dstScalar.GetLongData().Data, srcScalar.LongData.Data[idx])
-			}
+			dstScalar.GetLongData().Data = appendAt(dstScalar.GetLongData().Data, srcScalar.LongData.Data, dataIndices)
 		case *schemapb.ScalarField_FloatData:
 			if dstScalar.GetFloatData() == nil {
 				dstScalar.Data = &schemapb.ScalarField_FloatData{
 					FloatData: &schemapb.FloatArray{Data: make([]float32, 0, len(dataIndices))},
 				}
 			}
-			for _, idx := range dataIndices {
-				dstScalar.GetFloatData().Data = append(dstScalar.GetFloatData().Data, srcScalar.FloatData.Data[idx])
-			}
+			dstScalar.GetFloatData().Data = appendAt(dstScalar.GetFloatData().Data, srcScalar.FloatData.Data, dataIndices)
 		case *schemapb.ScalarField_DoubleData:
 			if dstScalar.GetDoubleData() == nil {
 				dstScalar.Data = &schemapb.ScalarField_DoubleData{
 					DoubleData: &schemapb.DoubleArray{Data: make([]float64, 0, len(dataIndices))},
 				}
 			}
-			for _, idx := range dataIndices {
-				dstScalar.GetDoubleData().Data = append(dstScalar.GetDoubleData().Data, srcScalar.DoubleData.Data[idx])
-			}
+			dstScalar.GetDoubleData().Data = appendAt(dstScalar.GetDoubleData().Data, srcScalar.DoubleData.Data, dataIndices)
 		case *schemapb.ScalarField_StringData:
 			if dstScalar.GetStringData() == nil {
 				dstScalar.Data = &schemapb.ScalarField_StringData{
 					StringData: &schemapb.StringArray{Data: make([]string, 0, len(dataIndices))},
 				}
 			}
-			for _, idx := range dataIndices {
-				dstScalar.GetStringData().Data = append(dstScalar.GetStringData().Data, srcScalar.StringData.Data[idx])
-			}
+			dstScalar.GetStringData().Data = appendAt(dstScalar.GetStringData().Data, srcScalar.StringData.Data, dataIndices)
 		case *schemapb.ScalarField_ArrayData:
 			if dstScalar.GetArrayData() == nil {
 				dstScalar.Data = &schemapb.ScalarField_ArrayData{
@@ -1749,45 +1888,35 @@ func AppendFieldDataByColumn(dst, src *schemapb.FieldData, dataIndices []int64, 
 					},
 				}
 			}
-			for _, idx := range dataIndices {
-				dstScalar.GetArrayData().Data = append(dstScalar.GetArrayData().Data, srcScalar.ArrayData.Data[idx])
-			}
+			dstScalar.GetArrayData().Data = appendAt(dstScalar.GetArrayData().Data, srcScalar.ArrayData.Data, dataIndices)
 		case *schemapb.ScalarField_JsonData:
 			if dstScalar.GetJsonData() == nil {
 				dstScalar.Data = &schemapb.ScalarField_JsonData{
 					JsonData: &schemapb.JSONArray{Data: make([][]byte, 0, len(dataIndices))},
 				}
 			}
-			for _, idx := range dataIndices {
-				dstScalar.GetJsonData().Data = append(dstScalar.GetJsonData().Data, srcScalar.JsonData.Data[idx])
-			}
+			dstScalar.GetJsonData().Data = appendAt(dstScalar.GetJsonData().Data, srcScalar.JsonData.Data, dataIndices)
 		case *schemapb.ScalarField_GeometryData:
 			if dstScalar.GetGeometryData() == nil {
 				dstScalar.Data = &schemapb.ScalarField_GeometryData{
 					GeometryData: &schemapb.GeometryArray{Data: make([][]byte, 0, len(dataIndices))},
 				}
 			}
-			for _, idx := range dataIndices {
-				dstScalar.GetGeometryData().Data = append(dstScalar.GetGeometryData().Data, srcScalar.GeometryData.Data[idx])
-			}
+			dstScalar.GetGeometryData().Data = appendAt(dstScalar.GetGeometryData().Data, srcScalar.GeometryData.Data, dataIndices)
 		case *schemapb.ScalarField_GeometryWktData:
 			if dstScalar.GetGeometryWktData() == nil {
 				dstScalar.Data = &schemapb.ScalarField_GeometryWktData{
 					GeometryWktData: &schemapb.GeometryWktArray{Data: make([]string, 0, len(dataIndices))},
 				}
 			}
-			for _, idx := range dataIndices {
-				dstScalar.GetGeometryWktData().Data = append(dstScalar.GetGeometryWktData().Data, srcScalar.GeometryWktData.Data[idx])
-			}
+			dstScalar.GetGeometryWktData().Data = appendAt(dstScalar.GetGeometryWktData().Data, srcScalar.GeometryWktData.Data, dataIndices)
 		case *schemapb.ScalarField_TimestamptzData:
 			if dstScalar.GetTimestamptzData() == nil {
 				dstScalar.Data = &schemapb.ScalarField_TimestamptzData{
 					TimestamptzData: &schemapb.TimestamptzArray{Data: make([]int64, 0, len(dataIndices))},
 				}
 			}
-			for _, idx := range dataIndices {
-				dstScalar.GetTimestamptzData().Data = append(dstScalar.GetTimestamptzData().Data, srcScalar.TimestamptzData.Data[idx])
-			}
+			dstScalar.GetTimestamptzData().Data = appendAt(dstScalar.GetTimestamptzData().Data, srcScalar.TimestamptzData.Data, dataIndices)
 		}
 	case *schemapb.FieldData_Vectors:
 		dim := srcField.Vectors.Dim
@@ -1804,50 +1933,31 @@ func AppendFieldDataByColumn(dst, src *schemapb.FieldData, dataIndices []int64, 
 					BinaryVector: make([]byte, 0, len(dataIndices)*int(dim/8)),
 				}
 			}
-			for _, idx := range dataIndices {
-				start := idx * (dim / 8)
-				end := (idx + 1) * (dim / 8)
-				dstVector.Data.(*schemapb.VectorField_BinaryVector).BinaryVector = append(
-					dstVector.Data.(*schemapb.VectorField_BinaryVector).BinaryVector,
-					srcVector.BinaryVector[start:end]...)
-			}
+			binary := dstVector.Data.(*schemapb.VectorField_BinaryVector)
+			binary.BinaryVector = appendRowsAt(binary.BinaryVector, srcVector.BinaryVector, dataIndices, dim/8)
 		case *schemapb.VectorField_FloatVector:
 			if dstVector.GetFloatVector() == nil {
 				dstVector.Data = &schemapb.VectorField_FloatVector{
 					FloatVector: &schemapb.FloatArray{Data: make([]float32, 0, len(dataIndices)*int(dim))},
 				}
 			}
-			for _, idx := range dataIndices {
-				start := idx * dim
-				end := (idx + 1) * dim
-				dstVector.GetFloatVector().Data = append(dstVector.GetFloatVector().Data, srcVector.FloatVector.Data[start:end]...)
-			}
+			dstVector.GetFloatVector().Data = appendRowsAt(dstVector.GetFloatVector().Data, srcVector.FloatVector.Data, dataIndices, dim)
 		case *schemapb.VectorField_Float16Vector:
 			if dstVector.GetFloat16Vector() == nil {
 				dstVector.Data = &schemapb.VectorField_Float16Vector{
 					Float16Vector: make([]byte, 0, len(dataIndices)*int(dim*2)),
 				}
 			}
-			for _, idx := range dataIndices {
-				start := idx * (dim * 2)
-				end := (idx + 1) * (dim * 2)
-				dstVector.Data.(*schemapb.VectorField_Float16Vector).Float16Vector = append(
-					dstVector.Data.(*schemapb.VectorField_Float16Vector).Float16Vector,
-					srcVector.Float16Vector[start:end]...)
-			}
+			fp16 := dstVector.Data.(*schemapb.VectorField_Float16Vector)
+			fp16.Float16Vector = appendRowsAt(fp16.Float16Vector, srcVector.Float16Vector, dataIndices, dim*2)
 		case *schemapb.VectorField_Bfloat16Vector:
 			if dstVector.GetBfloat16Vector() == nil {
 				dstVector.Data = &schemapb.VectorField_Bfloat16Vector{
 					Bfloat16Vector: make([]byte, 0, len(dataIndices)*int(dim*2)),
 				}
 			}
-			for _, idx := range dataIndices {
-				start := idx * (dim * 2)
-				end := (idx + 1) * (dim * 2)
-				dstVector.Data.(*schemapb.VectorField_Bfloat16Vector).Bfloat16Vector = append(
-					dstVector.Data.(*schemapb.VectorField_Bfloat16Vector).Bfloat16Vector,
-					srcVector.Bfloat16Vector[start:end]...)
-			}
+			bf16 := dstVector.Data.(*schemapb.VectorField_Bfloat16Vector)
+			bf16.Bfloat16Vector = appendRowsAt(bf16.Bfloat16Vector, srcVector.Bfloat16Vector, dataIndices, dim*2)
 		case *schemapb.VectorField_SparseFloatVector:
 			if dstVector.GetSparseFloatVector() == nil {
 				dstVector.Data = &schemapb.VectorField_SparseFloatVector{
@@ -1857,24 +1967,15 @@ func AppendFieldDataByColumn(dst, src *schemapb.FieldData, dataIndices []int64, 
 					},
 				}
 			}
-			for _, idx := range dataIndices {
-				dstVector.GetSparseFloatVector().Contents = append(
-					dstVector.GetSparseFloatVector().Contents,
-					srcVector.SparseFloatVector.Contents[idx])
-			}
+			dstVector.GetSparseFloatVector().Contents = appendAt(dstVector.GetSparseFloatVector().Contents, srcVector.SparseFloatVector.Contents, dataIndices)
 		case *schemapb.VectorField_Int8Vector:
 			if dstVector.GetInt8Vector() == nil {
 				dstVector.Data = &schemapb.VectorField_Int8Vector{
 					Int8Vector: make([]byte, 0, len(dataIndices)*int(dim)),
 				}
 			}
-			for _, idx := range dataIndices {
-				start := idx * dim
-				end := (idx + 1) * dim
-				dstVector.Data.(*schemapb.VectorField_Int8Vector).Int8Vector = append(
-					dstVector.Data.(*schemapb.VectorField_Int8Vector).Int8Vector,
-					srcVector.Int8Vector[start:end]...)
-			}
+			i8 := dstVector.Data.(*schemapb.VectorField_Int8Vector)
+			i8.Int8Vector = appendRowsAt(i8.Int8Vector, srcVector.Int8Vector, dataIndices, dim)
 		case *schemapb.VectorField_VectorArray:
 			if srcVector.VectorArray == nil {
 				return
@@ -1888,13 +1989,30 @@ func AppendFieldDataByColumn(dst, src *schemapb.FieldData, dataIndices []int64, 
 					},
 				}
 			}
-			for _, idx := range dataIndices {
-				dstVector.GetVectorArray().Data = append(dstVector.GetVectorArray().Data, srcVector.VectorArray.Data[idx])
-			}
+			dstVector.GetVectorArray().Data = appendAt(dstVector.GetVectorArray().Data, srcVector.VectorArray.Data, dataIndices)
 		}
 	case *schemapb.FieldData_StructArrays:
 		appendStructFieldDataByColumn(dst, srcField.StructArrays, dataIndices, rowIndices...)
 	}
+}
+
+// appendAt appends src[idx] for each of indices, growing dst once.
+func appendAt[T any](dst, src []T, indices []int64) []T {
+	dst = slices.Grow(dst, len(indices))
+	for _, idx := range indices {
+		dst = append(dst, src[idx])
+	}
+	return dst
+}
+
+// appendRowsAt appends the width-element row src[idx*width:(idx+1)*width]
+// for each of indices, growing dst once.
+func appendRowsAt[T any](dst, src []T, indices []int64, width int64) []T {
+	dst = slices.Grow(dst, len(indices)*int(width))
+	for _, idx := range indices {
+		dst = append(dst, src[idx*width:(idx+1)*width]...)
+	}
+	return dst
 }
 
 func appendStructFieldDataByColumn(dst *schemapb.FieldData, src *schemapb.StructArrayField, dataIndices []int64, rowIndices ...[]int64) {
@@ -2945,21 +3063,27 @@ func GetTotalFieldsNum(schema *schemapb.CollectionSchema) int {
 // GetAllFieldSchemas returns every FieldSchema contained
 // in CollectionSchema, including those under StructArrayField.
 func GetAllFieldSchemas(schema *schemapb.CollectionSchema) []*schemapb.FieldSchema {
-	all := make([]*schemapb.FieldSchema, 0, len(schema.Fields)+5)
-	all = append(all, schema.Fields...)
+	all := make([]*schemapb.FieldSchema, 0, len(schema.GetFields())+5)
+	all = append(all, schema.GetFields()...)
 	for _, structField := range schema.GetStructArrayFields() {
 		all = append(all, structField.Fields...)
 	}
 	return all
 }
 
-// IsExternalCollection returns true when schema has external field mappings.
+// IsExternalCollection reports whether any field or Struct parent declares an
+// external_field mapping.
 func IsExternalCollection(schema *schemapb.CollectionSchema) bool {
 	if schema == nil {
 		return false
 	}
-	for _, field := range schema.GetFields() {
+	for _, field := range GetAllFieldSchemas(schema) {
 		if field.GetExternalField() != "" {
+			return true
+		}
+	}
+	for _, structField := range schema.GetStructArrayFields() {
+		if structField.GetExternalField() != "" {
 			return true
 		}
 	}
@@ -2983,6 +3107,15 @@ func GetVectorFieldSchemas(schema *schemapb.CollectionSchema) []*schemapb.FieldS
 	}
 
 	return ret
+}
+
+// HasVectorField reports whether the schema declares at least one vector typed
+// field, counting top-level fields, struct array sub-fields and function output
+// fields (function outputs are materialized as fields). A collection created
+// without a vector field keeps that property for its lifetime; every decision of
+// the form "does this collection have vectors" goes through this predicate.
+func HasVectorField(schema *schemapb.CollectionSchema) bool {
+	return len(GetVectorFieldSchemas(schema)) > 0
 }
 
 func GetDenseVectorFieldSchemas(schema *schemapb.CollectionSchema) []*schemapb.FieldSchema {
@@ -3012,7 +3145,8 @@ func GetPrimaryFieldSchema(schema *schemapb.CollectionSchema) (*schemapb.FieldSc
 // external Parquet sources may contain nulls, and non-nullable fields would
 // silently produce incorrect results when reading those nulls. Milvus-table
 // keeps the mapped source snapshot nullability because the target field
-// definition must match the source field.
+// definition must match the source field. Its Struct children map by name;
+// omitted external_field values are filled after all checks succeed.
 //
 // Validation runs in two passes: pass 1 checks every field; pass 2 mutates
 // only after all checks succeed. Without this split, a failing check on a
@@ -3035,12 +3169,8 @@ func NormalizeAndValidateExternalCollectionSchema(schema *schemapb.CollectionSch
 		return nil
 	}
 
-	if schema.GetEnableDynamicField() {
+	if schema.GetEnableDynamicField() && !isMilvusTableStorageSpec(schema.GetExternalSpec()) {
 		return merr.WrapErrParameterInvalidMsg("external collection %s does not support dynamic field", schema.GetName())
-	}
-
-	if len(schema.GetStructArrayFields()) > 0 {
-		return merr.WrapErrParameterInvalidMsg("external collection %s does not support struct fields", schema.GetName())
 	}
 
 	generatedColumns := externalGeneratedColumnOwners(schema)
@@ -3053,12 +3183,19 @@ func NormalizeAndValidateExternalCollectionSchema(schema *schemapb.CollectionSch
 			return err
 		}
 	}
+	if isMilvusTable && hasFunctionOutput(schema) {
+		return merr.WrapErrParameterInvalidMsg("milvus-table external collection %s does not support function output fields", schema.GetName())
+	}
 	allowRealPrimaryKey := hasUserPrimaryKey(schema) && isMilvusTable
+	structColumns, err := externalStructMappings(schema)
+	if err != nil {
+		return err
+	}
 
 	// Pass 1: validate all user fields. No mutation here so a failure at any
 	// field leaves the input schema untouched.
 	externalFieldOwners := make(map[string][]*schemapb.FieldSchema)
-	for _, field := range schema.GetFields() {
+	for _, field := range GetAllFieldSchemas(schema) {
 		if IsExternalSystemOrVirtualField(field.GetName()) {
 			continue
 		}
@@ -3084,13 +3221,16 @@ func NormalizeAndValidateExternalCollectionSchema(schema *schemapb.CollectionSch
 			return merr.WrapErrParameterInvalidMsg("external collection %s does not support auto id on field %s", schema.GetName(), field.GetName())
 		}
 
-		if field.GetExternalField() == "" {
+		ext := field.GetExternalField()
+		if name, ok := structColumns[field]; ok {
+			ext = name
+		}
+		if ext == "" {
 			return merr.WrapErrParameterInvalidMsg("field '%s' in external collection %s must have external_field mapping", field.GetName(), schema.GetName())
 		}
-		ext := field.GetExternalField()
 		externalFieldOwners[ext] = append(externalFieldOwners[ext], field)
 
-		if err := validateExternalFieldType(schema.GetName(), field); err != nil {
+		if err := validateExternalFieldTypeForSchema(schema, field); err != nil {
 			return err
 		}
 
@@ -3107,14 +3247,21 @@ func NormalizeAndValidateExternalCollectionSchema(schema *schemapb.CollectionSch
 		return err
 	}
 
+	// Fill implicit mappings only after validation, without changing field names.
+	for field, name := range structColumns {
+		field.ExternalField = name
+	}
 	if isMilvusTable {
 		return nil
+	}
+	for _, parent := range schema.GetStructArrayFields() {
+		parent.Nullable = true
 	}
 
 	// Pass 2: normalize. All fields passed validation; safe to mutate.
 	// Force nullable for external user fields: Parquet columns can contain
 	// nulls, and non-nullable fields would silently produce incorrect results.
-	for _, field := range schema.GetFields() {
+	for _, field := range GetAllFieldSchemas(schema) {
 		if IsExternalSystemOrVirtualField(field.GetName()) {
 			continue
 		}
@@ -3125,9 +3272,76 @@ func NormalizeAndValidateExternalCollectionSchema(schema *schemapb.CollectionSch
 		if !field.GetNullable() {
 			field.Nullable = true
 		}
+		if _, ok := structColumns[field]; ok && field.GetTypeSchema() != nil {
+			field.TypeSchema.Nullable = true
+		}
 	}
 
 	return nil
+}
+
+// externalStructMappings validates Struct parent and child external_field
+// mappings before any schema mutation. Every Struct parent in an external
+// collection must explicitly set external_field.
+func externalStructMappings(schema *schemapb.CollectionSchema) (map[*schemapb.FieldSchema]string, error) {
+	mappings := make(map[*schemapb.FieldSchema]string)
+	isMilvusTable := isMilvusTableStorageSpec(schema.GetExternalSpec())
+	seenParentExt := make(map[string]string, len(schema.GetStructArrayFields()))
+	for _, parent := range schema.GetStructArrayFields() {
+		parentExt := parent.GetExternalField()
+		if parentExt == "" {
+			return nil, merr.WrapErrParameterInvalidMsg("struct field '%s' in external collection %s must have external_field mapping", parent.GetName(), schema.GetName())
+		}
+		if prev, dup := seenParentExt[parentExt]; dup {
+			return nil, merr.WrapErrParameterInvalidMsg("external_field %q is mapped by multiple struct fields: %q and %q", parentExt, prev, parent.GetName())
+		}
+		seenParentExt[parentExt] = parent.GetName()
+		if !isMilvusTable {
+			// A parent Arrow column can back its children, but cannot also be
+			// interpreted as an unrelated top-level scalar or JSON field.
+			for _, field := range schema.GetFields() {
+				if field.GetExternalField() != "" && field.GetExternalField() == parentExt {
+					return nil, merr.WrapErrParameterInvalidMsg("external_field %q on field %q conflicts with Struct parent %q (external_field=%q)", field.GetExternalField(), field.GetName(), parent.GetName(), parentExt)
+				}
+			}
+		}
+		for _, field := range parent.GetFields() {
+			shortName := field.GetName()
+			if IsStructSubField(shortName) {
+				prefix := parent.GetName() + "["
+				if !strings.HasPrefix(shortName, prefix) || !strings.HasSuffix(shortName, "]") {
+					return nil, merr.WrapErrParameterInvalidMsg("struct %q child %q has an invalid source path", parent.GetName(), field.GetName())
+				}
+				shortName = shortName[len(prefix) : len(shortName)-1]
+			}
+			expectedExt := ConcatStructFieldName(parentExt, shortName)
+			if field.GetExternalField() != "" && field.GetExternalField() != expectedExt {
+				return nil, merr.WrapErrParameterInvalidMsg("struct %q child %q must map to %q; external_field=%q", parent.GetName(), field.GetName(), expectedExt, field.GetExternalField())
+			}
+			mappings[field] = expectedExt
+		}
+	}
+	return mappings, nil
+}
+
+// externalStructParent returns the physical external column name of the Struct
+// parent that owns field, using schema membership rather than parsing arbitrary
+// source column names.
+func externalStructParent(schema *schemapb.CollectionSchema, field *schemapb.FieldSchema) string {
+	if field == nil {
+		return ""
+	}
+	for _, parent := range schema.GetStructArrayFields() {
+		for _, child := range parent.GetFields() {
+			if child == field || (field.GetFieldID() != 0 && child.GetFieldID() == field.GetFieldID()) {
+				if parent.GetExternalField() != "" {
+					return parent.GetExternalField()
+				}
+				return parent.GetName()
+			}
+		}
+	}
+	return ""
 }
 
 func validateUniqueExternalFieldOwners(externalFieldOwners map[string][]*schemapb.FieldSchema) error {
@@ -3162,6 +3376,23 @@ func isExternalGeneratedField(schema *schemapb.CollectionSchema, field *schemapb
 	return IsFunctionOutputField(schema, field)
 }
 
+func hasFunctionOutput(schema *schemapb.CollectionSchema) bool {
+	if schema == nil {
+		return false
+	}
+	for _, field := range schema.GetFields() {
+		if IsFunctionOutputField(schema, field) {
+			return true
+		}
+	}
+	for _, fn := range schema.GetFunctions() {
+		if len(fn.GetOutputFieldNames()) > 0 || len(fn.GetOutputFieldIds()) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // ValidateExternalCollectionResolvedSchema checks external-collection
 // constraints after RootCoord has resolved field IDs and function output IDs.
 // At this point generated function outputs can be matched by their field-ID
@@ -3174,9 +3405,15 @@ func ValidateExternalCollectionResolvedSchema(schema *schemapb.CollectionSchema)
 	if !IsExternalCollection(schema) {
 		return nil
 	}
+	if _, err := externalStructMappings(schema); err != nil {
+		return err
+	}
+	if NewStorageColumnResolver(schema).IsMilvusTable() && hasFunctionOutput(schema) {
+		return merr.WrapErrParameterInvalidMsg("milvus-table external collection %s does not support function output fields", schema.GetName())
+	}
 	generatedColumns := externalGeneratedColumnOwners(schema)
 	externalFieldOwners := make(map[string][]*schemapb.FieldSchema)
-	for _, field := range schema.GetFields() {
+	for _, field := range GetAllFieldSchemas(schema) {
 		if IsExternalSystemOrVirtualField(field.GetName()) {
 			continue
 		}
@@ -3186,7 +3423,7 @@ func ValidateExternalCollectionResolvedSchema(schema *schemapb.CollectionSchema)
 			}
 			continue
 		}
-		if err := validateExternalFieldType(schema.GetName(), field); err != nil {
+		if err := validateExternalFieldTypeForSchema(schema, field); err != nil {
 			return err
 		}
 		ext := field.GetExternalField()
@@ -3236,13 +3473,13 @@ func isExternalSystemOrVirtualField(name string) bool {
 
 // ValidateMilvusTableSchemaIdentity checks that every target milvus-table data
 // field maps to exactly one source snapshot data field through ExternalField.
-// Source function outputs are optional source columns: a target ordinary field
-// may map to them, but a target function output remains target-local and is
-// regenerated during refresh. Create-time validation may ignore field IDs so
-// RootCoord can copy them from the snapshot; refresh-time validation must
-// require field IDs to prevent reading source manifests through a mismatched
-// target schema.
-func ValidateMilvusTableSchemaIdentity(target, source *schemapb.CollectionSchema, requireFieldID bool) error {
+// Struct children may be projected by name; selected children retain their
+// definitions and parent membership. Target function output fields are unsupported.
+// Unmapped source fields are optional. Source function outputs are optional
+// source columns: a target ordinary field may map to them. Target and source
+// field IDs are independent. Refresh checks source field ID stability against
+// persisted manifest bindings separately from this logical schema validation.
+func ValidateMilvusTableSchemaIdentity(target, source *schemapb.CollectionSchema) error {
 	if target == nil {
 		return merr.WrapErrParameterInvalidMsg("target schema is nil")
 	}
@@ -3254,13 +3491,79 @@ func ValidateMilvusTableSchemaIdentity(target, source *schemapb.CollectionSchema
 			target.GetEnableDynamicField(), source.GetEnableDynamicField())
 	}
 
+	// Struct shape is defined by the parent; selected children must belong to
+	// that same source parent even when their target IDs are allocated separately.
+	sourceStructs := make(map[string]*schemapb.StructArrayFieldSchema)
+	sourceParents := make(map[string]string)
+	for _, parent := range source.GetStructArrayFields() {
+		sourceStructs[parent.GetName()] = parent
+		for _, field := range parent.GetFields() {
+			sourceParents[field.GetName()] = parent.GetName()
+		}
+	}
+	targetParents := make(map[string]string)
+	seenParents := make(map[string]bool)
+	seenSourceParents := make(map[string]string)
+	for _, parent := range target.GetStructArrayFields() {
+		sourceParentName := parent.GetExternalField()
+		if sourceParentName == "" {
+			return merr.WrapErrParameterInvalidMsg("target struct %q must set external_field mapping to a source snapshot struct", parent.GetName())
+		}
+		original, ok := sourceStructs[sourceParentName]
+		if !ok {
+			return merr.WrapErrParameterInvalidMsg("target struct %q (external_field=%q) is missing from the source snapshot", parent.GetName(), sourceParentName)
+		}
+		if seenParents[parent.GetName()] {
+			return merr.WrapErrParameterInvalidMsg("duplicate target struct %q", parent.GetName())
+		}
+		seenParents[parent.GetName()] = true
+		if prev, dup := seenSourceParents[sourceParentName]; dup {
+			return merr.WrapErrParameterInvalidMsg("source snapshot struct %q is mapped by multiple target structs: %q and %q", sourceParentName, prev, parent.GetName())
+		}
+		seenSourceParents[sourceParentName] = parent.GetName()
+		if len(parent.GetFields()) == 0 {
+			return merr.WrapErrParameterInvalidMsg("target struct %q must select at least one source child", parent.GetName())
+		}
+		left := proto.Clone(parent).(*schemapb.StructArrayFieldSchema)
+		right := proto.Clone(original).(*schemapb.StructArrayFieldSchema)
+		left.Name, right.Name = "", ""
+		left.ExternalField, right.ExternalField = "", ""
+		left.Fields, right.Fields = nil, nil
+		left.Description, right.Description = "", ""
+		left.TypeParams = normalizeMilvusTableKVPairs(left.TypeParams)
+		right.TypeParams = normalizeMilvusTableKVPairs(right.TypeParams)
+		left.FieldID, right.FieldID = 0, 0
+		if !proto.Equal(left, right) {
+			return merr.WrapErrParameterInvalidMsg("struct definition mismatch for %q", parent.GetName())
+		}
+		for _, field := range parent.GetFields() {
+			targetParents[field.GetName()] = sourceParentName
+		}
+	}
+	for _, field := range GetAllFieldSchemas(target) {
+		if sourceParent := targetParents[field.GetName()]; sourceParent != "" {
+			shortName, err := ExtractStructFieldName(field.GetName())
+			if err != nil {
+				return merr.WrapErrParameterInvalidMsg("struct child %q has an invalid name", field.GetName())
+			}
+			expectedExt := ConcatStructFieldName(sourceParent, shortName)
+			if field.GetExternalField() != expectedExt {
+				return merr.WrapErrParameterInvalidMsg("struct child %q must map to %q; external_field=%q", field.GetName(), expectedExt, field.GetExternalField())
+			}
+		}
+		if targetParents[field.GetName()] != sourceParents[field.GetExternalField()] {
+			return merr.WrapErrParameterInvalidMsg("source struct membership mismatch for field %q", field.GetName())
+		}
+	}
+	if hasFunctionOutput(target) {
+		return merr.WrapErrParameterInvalidMsg("milvus-table external collection %s does not support function output fields", target.GetName())
+	}
+
 	targetFields := milvusTableMappableUserFieldMap(target)
-	requiredSourceFields := milvusTableMappableUserFieldMap(source)
 	allSourceFields := milvusTableUserFieldMap(source)
 	targetFieldCount := milvusTableMappableUserFieldCount(target)
-	requiredSourceFieldCount := milvusTableMappableUserFieldCount(source)
-	if targetFieldCount < requiredSourceFieldCount || targetFieldCount > len(allSourceFields) {
-		return merr.WrapErrParameterInvalidMsg("user field count mismatch: target=%d source=%d", targetFieldCount, requiredSourceFieldCount)
+	if targetFieldCount != len(targetFields) {
+		return merr.WrapErrParameterInvalidMsg("duplicate target field names")
 	}
 	targetUsesVirtualPK := milvusTableUsesVirtualPrimaryKey(target)
 	mappedSourceFields := make(map[string]string, len(targetFields))
@@ -3279,12 +3582,15 @@ func ValidateMilvusTableSchemaIdentity(target, source *schemapb.CollectionSchema
 				sourceName, owner, targetName)
 		}
 		mappedSourceFields[sourceName] = targetName
-		if err := validateMilvusTableFieldIdentity(targetField, sourceField, requireFieldID, targetUsesVirtualPK, IsFunctionOutputField(source, sourceField)); err != nil {
+		if err := validateMilvusTableFieldIdentity(targetField, sourceField, targetUsesVirtualPK, IsFunctionOutputField(source, sourceField)); err != nil {
 			return merr.Wrapf(err, "field %q mapped to source field %q", targetName, sourceName)
 		}
 	}
-	for sourceName := range requiredSourceFields {
-		if _, ok := mappedSourceFields[sourceName]; !ok {
+	for sourceName, sourceField := range allSourceFields {
+		if !sourceField.GetIsPrimaryKey() && !sourceField.GetIsPartitionKey() && !sourceField.GetIsClusteringKey() {
+			continue
+		}
+		if _, mapped := mappedSourceFields[sourceName]; !mapped {
 			return merr.WrapErrParameterInvalidMsg("source snapshot field %q is not mapped by target schema", sourceName)
 		}
 	}
@@ -3354,6 +3660,11 @@ func NewStorageColumnResolver(schema *schemapb.CollectionSchema, opts ...Storage
 	}
 }
 
+// isMilvusTableStorageSpec treats a spec that does not parse as not
+// milvus-table. That includes a persisted spec that sets a key twice (see
+// specutil.ValidateExternalSpecKeys). Reading such a collection's data still
+// fails, because specutil.NormalizeExternalSpec rejects the same spec before
+// it is passed to native code.
 func isMilvusTableStorageSpec(externalSpec string) bool {
 	spec, err := specutil.ParseExternalSpec(externalSpec)
 	return err == nil && spec.Format == specutil.FormatMilvusTable
@@ -3385,22 +3696,31 @@ func (r *StorageColumnResolver) SourceDataColumnName(field *schemapb.FieldSchema
 		return strconv.FormatInt(field.GetFieldID(), 10), true
 	}
 	if extField := field.GetExternalField(); extField != "" {
+		if r != nil {
+			if parent := externalStructParent(r.schema, field); parent != "" {
+				return parent, true
+			}
+		}
 		return extField, true
 	}
 	return "", false
 }
 
-// SourceDataColumnNames returns all top-level source columns required by the
-// external refresh path.
+// SourceDataColumnNames returns source physical columns required by refresh,
+// including parent columns shared by ordinary Struct children. Milvus-table
+// addresses Struct leaves by numeric field IDs and includes
+// insert timestamps when retaining a source primary key.
 func (r *StorageColumnResolver) SourceDataColumnNames() []string {
 	if r == nil || r.schema == nil {
 		return nil
 	}
-	columns := make([]string, 0, len(r.schema.GetFields()))
-	for _, field := range r.schema.GetFields() {
+	columns := make([]string, 0, len(GetAllFieldSchemas(r.schema)))
+	for _, field := range GetAllFieldSchemas(r.schema) {
 		columnName, ok := r.SourceDataColumnName(field)
 		if ok {
-			columns = append(columns, columnName)
+			if !slices.Contains(columns, columnName) {
+				columns = append(columns, columnName)
+			}
 		} else if !r.hasSource && !r.isMilvusTable && !IsFunctionOutputField(r.schema, field) && !IsExternalSystemOrVirtualField(field.GetName()) {
 			// Preserve the historical helper behavior for non-external schemas:
 			// callers that use this on ordinary schemas get field names.
@@ -3441,6 +3761,11 @@ func (r *StorageColumnResolver) ManifestStoredColumnName(field *schemapb.FieldSc
 		return strconv.FormatInt(field.GetFieldID(), 10), true
 	}
 	if extField := field.GetExternalField(); extField != "" {
+		if r != nil {
+			if parent := externalStructParent(r.schema, field); parent != "" {
+				return parent, true
+			}
+		}
 		return extField, true
 	}
 	return strconv.FormatInt(field.GetFieldID(), 10), true
@@ -3463,8 +3788,8 @@ func (r *StorageColumnResolver) ManifestStoredFields() []*schemapb.FieldSchema {
 }
 
 func milvusTableUserFieldMap(schema *schemapb.CollectionSchema) map[string]*schemapb.FieldSchema {
-	fields := make(map[string]*schemapb.FieldSchema, len(schema.GetFields()))
-	for _, field := range schema.GetFields() {
+	fields := make(map[string]*schemapb.FieldSchema, len(GetAllFieldSchemas(schema)))
+	for _, field := range GetAllFieldSchemas(schema) {
 		if isExternalSystemOrVirtualField(field.GetName()) {
 			continue
 		}
@@ -3474,8 +3799,8 @@ func milvusTableUserFieldMap(schema *schemapb.CollectionSchema) map[string]*sche
 }
 
 func milvusTableMappableUserFieldMap(schema *schemapb.CollectionSchema) map[string]*schemapb.FieldSchema {
-	fields := make(map[string]*schemapb.FieldSchema, len(schema.GetFields()))
-	for _, field := range schema.GetFields() {
+	fields := make(map[string]*schemapb.FieldSchema, len(GetAllFieldSchemas(schema)))
+	for _, field := range GetAllFieldSchemas(schema) {
 		if isExternalSystemOrVirtualField(field.GetName()) || IsFunctionOutputField(schema, field) {
 			continue
 		}
@@ -3486,7 +3811,7 @@ func milvusTableMappableUserFieldMap(schema *schemapb.CollectionSchema) map[stri
 
 func milvusTableMappableUserFieldCount(schema *schemapb.CollectionSchema) int {
 	count := 0
-	for _, field := range schema.GetFields() {
+	for _, field := range GetAllFieldSchemas(schema) {
 		if isExternalSystemOrVirtualField(field.GetName()) || IsFunctionOutputField(schema, field) {
 			continue
 		}
@@ -3504,24 +3829,19 @@ func milvusTableUsesVirtualPrimaryKey(schema *schemapb.CollectionSchema) bool {
 	return false
 }
 
-func validateMilvusTableFieldIdentity(target, source *schemapb.FieldSchema, requireFieldID bool, targetUsesVirtualPK bool, sourceFunctionOutputAsDataField bool) error {
-	if requireFieldID && target.GetFieldID() != source.GetFieldID() {
-		return merr.WrapErrParameterInvalidMsg("field_id mismatch: target=%d source=%d", target.GetFieldID(), source.GetFieldID())
-	}
+func validateMilvusTableFieldIdentity(target, source *schemapb.FieldSchema, targetUsesVirtualPK bool, sourceFunctionOutputAsDataField bool) error {
 	sourcePKAsDataField := targetUsesVirtualPK && source.GetIsPrimaryKey() && !target.GetIsPrimaryKey()
-	targetComparable := comparableMilvusTableField(target, requireFieldID, sourcePKAsDataField, false)
-	sourceComparable := comparableMilvusTableField(source, requireFieldID, sourcePKAsDataField, sourceFunctionOutputAsDataField)
+	targetComparable := comparableMilvusTableField(target, sourcePKAsDataField, false)
+	sourceComparable := comparableMilvusTableField(source, sourcePKAsDataField, sourceFunctionOutputAsDataField)
 	if !proto.Equal(targetComparable, sourceComparable) {
 		return merr.WrapErrParameterInvalidMsg("definition mismatch between target and source snapshot schema")
 	}
 	return nil
 }
 
-func comparableMilvusTableField(field *schemapb.FieldSchema, keepFieldID bool, sourcePKAsDataField bool, sourceFunctionOutputAsDataField bool) *schemapb.FieldSchema {
+func comparableMilvusTableField(field *schemapb.FieldSchema, sourcePKAsDataField bool, sourceFunctionOutputAsDataField bool) *schemapb.FieldSchema {
 	clone := proto.Clone(field).(*schemapb.FieldSchema)
-	if !keepFieldID {
-		clone.FieldID = 0
-	}
+	clone.FieldID = 0
 	if sourcePKAsDataField {
 		clone.IsPrimaryKey = false
 		clone.AutoID = false
@@ -3529,6 +3849,13 @@ func comparableMilvusTableField(field *schemapb.FieldSchema, keepFieldID bool, s
 	if sourceFunctionOutputAsDataField {
 		clone.IsFunctionOutput = false
 	}
+	// Internal provenance and text-admission markers are absent from the
+	// public schema used to declare the target projection.
+	stripStructAdded := IsStructSubField(field.GetName())
+	clone.TypeParams = slices.DeleteFunc(clone.TypeParams, func(kv *commonpb.KeyValuePair) bool {
+		return kv.GetKey() == common.ArrayTextMatchKey ||
+			(stripStructAdded && kv.GetKey() == common.StructSubFieldAddedKey)
+	})
 	clone.Name = ""
 	clone.ExternalField = ""
 	clone.Description = ""
@@ -3554,9 +3881,22 @@ func normalizeMilvusTableKVPairs(kvs []*commonpb.KeyValuePair) []*commonpb.KeyVa
 	return out
 }
 
+// validateExternalFieldTypeForSchema admits native list arrays for snapshots and declared Struct children.
+func validateExternalFieldTypeForSchema(schema *schemapb.CollectionSchema, field *schemapb.FieldSchema) error {
+	if (isMilvusTableStorageSpec(schema.GetExternalSpec()) || externalStructParent(schema, field) != "") && IsNativeListArrayField(field) {
+		return ValidateFieldTypeSchema(field)
+	}
+	return validateExternalFieldType(schema.GetName(), field)
+}
+
 // validateExternalFieldType applies external-collection restrictions that
 // depend on the complete field schema, not only its top-level data type.
 func validateExternalFieldType(collectionName string, field *schemapb.FieldSchema) error {
+	if field.GetElementNullable() &&
+		(field.GetDataType() == schemapb.DataType_Array || field.GetDataType() == schemapb.DataType_ArrayOfVector) {
+		return merr.WrapErrParameterInvalidMsg("element-nullable %s field %s in external collection %s is not supported yet",
+			field.GetDataType().String(), field.GetName(), collectionName)
+	}
 	if IsNestedArrayTypeSchema(field.GetTypeSchema()) {
 		return merr.WrapErrParameterInvalidMsg("external collection %s does not support recursive ARRAY field %s",
 			collectionName, field.GetName())
@@ -3571,8 +3911,8 @@ func validateExternalFieldType(collectionName string, field *schemapb.FieldSchem
 // isExternalFieldTypeSupported returns true if the given data type can be
 // reliably used in external collections (both load and take modes).
 //
-// Blocked types and reasons:
-//   - SparseFloatVector: Custom binary encoding incompatible with external files
+// Sparse source columns are normalized from Arrow map/struct containers to
+// the Milvus-native sparse binary representation at read time.
 func isExternalFieldTypeSupported(dt schemapb.DataType) bool {
 	switch dt {
 	case schemapb.DataType_Bool,
@@ -3593,6 +3933,7 @@ func isExternalFieldTypeSupported(dt schemapb.DataType) bool {
 		schemapb.DataType_BFloat16Vector,
 		schemapb.DataType_BinaryVector,
 		schemapb.DataType_Int8Vector,
+		schemapb.DataType_SparseFloatVector,
 		schemapb.DataType_ArrayOfVector:
 		return true
 	default:
@@ -3893,8 +4234,8 @@ func GetDataIterator(field *schemapb.FieldData) func(int) any {
 				return getData(field, idxs[idx])
 			}
 		}
-		dataLen := getScalarDataLen(field)
-		if dataLen == len(validData) {
+		idxs := CompactScalarDataIndices(field)
+		if idxs == nil {
 			// Full-size format: data array has the same length as ValidData,
 			// values at invalid positions are zero-filled. Use direct indexing.
 			return func(idx int) any {
@@ -3905,16 +4246,6 @@ func GetDataIterator(field *schemapb.FieldData) func(int) any {
 			}
 		}
 
-		idxs := make([]int, len(validData))
-		cnt := 0
-		for i, valid := range validData {
-			if valid {
-				idxs[i] = cnt
-				cnt++
-			} else {
-				idxs[i] = -1
-			}
-		}
 		return func(idx int) any {
 			if idxs[idx] == -1 {
 				return nil
@@ -3925,6 +4256,17 @@ func GetDataIterator(field *schemapb.FieldData) func(int) any {
 	return func(idx int) any {
 		return getData(field, idx)
 	}
+}
+
+// CompactScalarDataIndices maps logical rows to payload slots for compact
+// scalar fields, as used by group keys. Dense fields need no index table.
+func CompactScalarDataIndices(field *schemapb.FieldData) []int {
+	valid := GetFieldDataValidData(field)
+	if len(valid) == 0 || getScalarDataLen(field) == len(valid) {
+		return nil
+	}
+	idxs, _ := BuildNullableVectorDataIndices(valid)
+	return idxs
 }
 
 // getScalarDataLen returns the length of the scalar data array in a FieldData.
@@ -4041,6 +4383,25 @@ func ComparePK(pkA, pkB interface{}) bool {
 		return v < pkB.(int64)
 	case string:
 		return v < pkB.(string)
+	}
+	return false
+}
+
+// CompareSearchResultTieKey returns true if entry idxA of dataA orders before
+// entry idxB of dataB by (PK, ElementIndex) when scores are equal.
+func CompareSearchResultTieKey(dataA *schemapb.SearchResultData, idxA int64, dataB *schemapb.SearchResultData, idxB int64) bool {
+	pkA := GetPK(dataA.GetIds(), idxA)
+	pkB := GetPK(dataB.GetIds(), idxB)
+	if ComparePK(pkA, pkB) {
+		return true
+	}
+	if ComparePK(pkB, pkA) {
+		return false
+	}
+	elemsA := dataA.GetElementIndices().GetData()
+	elemsB := dataB.GetElementIndices().GetData()
+	if idxA >= 0 && int(idxA) < len(elemsA) && idxB >= 0 && int(idxB) < len(elemsB) {
+		return elemsA[idxA] < elemsB[idxB]
 	}
 	return false
 }

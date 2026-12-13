@@ -36,7 +36,7 @@
 #include "folly/coro/AsyncScope.h"
 #include "folly/coro/Task.h"
 #include "folly/coro/WithCancellation.h"
-#include "storage/AsyncLoadExecutor.h"
+#include "storage/LoadScheduling.h"
 #include "storage/Crc32cUtil.h"
 #include "storage/EntryStreamUtils.h"
 #include "storage/IndexEntryFormat.h"
@@ -54,6 +54,9 @@ AsyncIndexEntryReader::Open(std::shared_ptr<milvus::InputStream> input,
         token, co_await folly::coro::co_current_cancellation_token);
     ThrowIfCancelled(token, "AsyncIndexEntryReader::Open");
     AssertInfo(input != nullptr, "Packed V3 input is null");
+    auto metadata_lease =
+        co_await AcquireMetadataLoadSlotAsync(priority, token);
+    ThrowIfCancelled(token, "AsyncIndexEntryReader::Open");
     const auto file_size = input->Size();
     if (!(file_size <= std::numeric_limits<int64_t>::max() &&
           file_size >= MILVUS_V3_MAGIC_SIZE + MILVUS_V3_FOOTER_SIZE)) {
@@ -65,9 +68,8 @@ AsyncIndexEntryReader::Open(std::shared_ptr<milvus::InputStream> input,
         std::unique_ptr<AsyncIndexEntryReader>(new AsyncIndexEntryReader());
     reader->input_ = std::move(input);
     reader->collection_id_ = collection_id;
-    // NOTE: Magic/footer and directory reads normally stay small and bypass
-    // admission. Directory/metadata buffers and parsed JSON are allocated outside
-    // admission; large control data can therefore add unaccounted memory usage.
+    // Magic/footer and directory reads share one load slot without a byte charge.
+    // Directory/metadata buffers and parsed JSON remain outside byte accounting.
     // __meta__ reads still use ReadEntriesAsync slice admission, which does not
     // cover the destination buffer allocated below.
     uint8_t magic[MILVUS_V3_MAGIC_SIZE];
@@ -105,6 +107,8 @@ AsyncIndexEntryReader::Open(std::shared_ptr<milvus::InputStream> input,
         }
     }
 
+    // ReadEntriesAsync acquires its own slots; do not retain the directory slot.
+    metadata_lease.Release();
     const auto& meta = reader->directory_.At(MILVUS_V3_META_ENTRY_NAME);
     auto data = std::make_shared<std::vector<uint8_t>>(meta.plaintext_size);
     std::vector<EntryLoadPlan> entries_to_read;
@@ -290,13 +294,6 @@ struct EntryState {
     std::atomic<bool> failed{false};
 };
 
-LoadAdmissionPriority
-BudgetPriority(proto::common::LoadPriority priority) {
-    return priority == proto::common::LoadPriority::LOW
-               ? LoadAdmissionPriority::Low
-               : LoadAdmissionPriority::High;
-}
-
 void
 ValidatePlan(const IndexEntryDirectory& directory,
              const std::vector<EntryLoadPlan>& entries) {
@@ -461,8 +458,11 @@ PrepareTargetsAsync(const std::vector<EntryLoadPlan>& entries,
         ThrowIfCancelled(cancellation_token,
                          "AsyncIndexEntryReader::PrepareTarget");
         co_await folly::coro::co_withExecutor(
-            ResolveAsyncLoadExecutor(
-                LocalFileIOPool::GetInstance().GetExecutor(), priority),
+            ResolveLoadExecutor(
+                LocalFileIOPool::GetInstance().GetExecutor(),
+                ResolveLoadSchedulingPriority(
+                    co_await folly::coro::co_current_executor, priority),
+                GetLoadSequence(co_await folly::coro::co_current_executor)),
             PrepareFileTargetAsync(target, priority, cancellation_token));
         ThrowIfCancelled(cancellation_token,
                          "AsyncIndexEntryReader::PrepareTarget");
@@ -519,7 +519,11 @@ AsyncIndexEntryReader::ReadEntriesAsyncImpl(
     ThrowIfCancelled(operation_cancellation_token,
                      "AsyncIndexEntryReader::PlanValidation");
     ValidatePlan(Directory(), entries);
-    auto work_executor = ResolveAsyncLoadExecutor({}, priority);
+    auto work_executor = ResolveLoadExecutor(
+        {},
+        ResolveLoadSchedulingPriority(co_await folly::coro::co_current_executor,
+                                      priority),
+        GetLoadSequence(co_await folly::coro::co_current_executor));
     AssertInfo(static_cast<bool>(work_executor),
                "Shared LoadExecutor is unavailable");
     co_await PrepareTargetsAsync(
@@ -540,7 +544,8 @@ AsyncIndexEntryReader::ReadEntriesAsyncImpl(
     auto effective_cancellation_token = folly::cancellation_token_merge(
         operation_cancellation_token, failure_state->Token());
     auto& budget = LoadAdmissionController::GetInstance();
-    auto budget_priority = BudgetPriority(priority);
+    auto budget_priority =
+        ResolveLoadSchedulingPriority(work_executor.get(), priority);
     // This closure stays alive until every slice has joined below.
     auto read_slice = [this, priority](
                           std::shared_ptr<EntryState> state,
@@ -634,10 +639,11 @@ AsyncIndexEntryReader::ReadEntriesAsyncImpl(
         auto [entry_index, slice_index] = *next;
         const auto& slice = states[entry_index]->slices[slice_index];
         try {
-            auto lease =
-                co_await budget.AcquireAsync({slice.admission_bytes, 1},
-                                             budget_priority,
-                                             effective_cancellation_token);
+            auto lease = co_await budget.AcquireAsync(
+                {slice.admission_bytes, 1},
+                budget_priority,
+                effective_cancellation_token,
+                GetLoadSequence(work_executor.get()));
             if (failure_state->FirstError() != nullptr) {
                 break;
             }
@@ -680,8 +686,11 @@ AsyncIndexEntryReader::ReadEntriesAsyncImpl(
     }
     if (!cleanup_targets.empty()) {
         co_await folly::coro::co_withExecutor(
-            ResolveAsyncLoadExecutor(
-                LocalFileIOPool::GetInstance().GetExecutor(), priority),
+            ResolveLoadExecutor(
+                LocalFileIOPool::GetInstance().GetExecutor(),
+                ResolveLoadSchedulingPriority(
+                    co_await folly::coro::co_current_executor, priority),
+                GetLoadSequence(co_await folly::coro::co_current_executor)),
             FinishFileTargetsAsync(cleanup_targets,
                                    operation_cancellation_token));
     }

@@ -105,14 +105,7 @@ PhyTermFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
         }
         case DataType::VARCHAR:
         case DataType::TEXT: {
-            if (segment_->type() == SegmentType::Growing &&
-                !storage::MmapManager::GetInstance()
-                     .GetMmapConfig()
-                     .growing_enable_mmap) {
-                result = ExecVisitorImpl<std::string>(context);
-            } else {
-                result = ExecVisitorImpl<std::string_view>(context);
-            }
+            result = ExecVisitorImpl<std::string_view>(context);
             break;
         }
         case DataType::JSON: {
@@ -187,20 +180,16 @@ PhyTermFilterExpr::CanSkipSegment() {
         max = i == 0 ? val : std::max(val, max);
         min = i == 0 ? val : std::min(val, min);
     }
-    auto can_skip = [&]() -> bool {
-        bool res = false;
-        for (int i = 0; i < num_data_chunk_; ++i) {
-            if (!skip_view_.CanSkipBinaryRange<T>(i, min, max, true, true)) {
-                return false;
-            } else {
-                res = true;
-            }
-        }
-        return res;
-    };
-
-    // using skip index to help skipping this segment
-    if (segment_->type() == SegmentType::Sealed && can_skip()) {
+    if (segment_->type() != SegmentType::Sealed || !has_data_rows_at_init_) {
+        return false;
+    }
+    auto [column, view] = CaptureDataScanResources();
+    if (column && column->CanSkipAll(
+                      op_ctx_,
+                      BindColumnFilter(FieldSkipMetricsView::BinaryRange<T>(
+                                           min, max, true, true),
+                                       std::move(view),
+                                       false))) {
         cached_bits_.resize(active_count_, false);
         cached_bits_inited_ = true;
         return true;
@@ -238,7 +227,7 @@ PhyTermFilterExpr::InitPkCacheOffset() {
     }
 
     cached_bits_.resize(active_count_, false);
-    segment_->search_ids(cached_bits_, *id_array);
+    segment_->search_ids(cached_bits_, *id_array, op_ctx_);
     cached_bits_inited_ = true;
 }
 
@@ -267,9 +256,6 @@ PhyTermFilterExpr::ExecVisitorImplTemplateJson(EvalCtx& context) {
     } else {
         if (exec_path_ == ExprExecPath::ScalarIndex && !has_offset_input_) {
             if constexpr (std::is_same_v<ValueType, int64_t>) {
-                if (PinnedJsonIndexIsFlat()) {
-                    return ExecVisitorImplForIndex<int64_t>();
-                }
                 return ExecVisitorImplForIndex<double>();
             } else {
                 return ExecVisitorImplForIndex<ValueType>();
@@ -372,7 +358,7 @@ PhyTermFilterExpr::ExecTermArrayVariableInField(EvalCtx& context) {
                                                     valid_res,
                                                     target_val);
     } else {
-        processed_size = ProcessDataChunks<milvus::ArrayView>(
+        processed_size = ProcessDataByScan<milvus::ArrayView>(
             execute_sub_batch, std::nullptr_t{}, res, valid_res, target_val);
     }
     AssertInfo(processed_size == real_batch_size,
@@ -404,26 +390,31 @@ PhyTermFilterExpr::ExecTermArrayFieldInVariable(EvalCtx& context) {
     TargetBitmapView res(res_vec->GetRawData(), real_batch_size);
     TargetBitmapView valid_res(res_vec->GetValidRawData(), real_batch_size);
 
-    int index = -1;
-    if (expr_->column_.nested_path_.size() > 0) {
-        index = std::stoi(expr_->column_.nested_path_[0]);
-    }
+    int index = ParseArraySubscript(expr_->column_.nested_path_);
     if (!arg_inited_) {
         arg_set_ = std::make_shared<SetElement<ValueType>>(expr_->vals_);
         arg_inited_ = true;
     }
 
+    if (is_nested_array_field_) {
+        ThrowInfo(ErrorCode::Unsupported,
+                  "nested ARRAY field {} does not support element term "
+                  "predicates",
+                  field_id_.get());
+    }
+
+    // `x IN ()` is FALSE for every x, including NULL: a null row, a missing
+    // element and a null element are all FALSE, not UNKNOWN.
     if (arg_set_->Empty()) {
         res.reset();
         MoveCursor();
         return res_vec;
     }
-
     int processed_cursor = 0;
-    auto execute_sub_batch =
-        [&processed_cursor, &
-         bitmap_input ]<FilterType filter_type = FilterType::sequential>(
-            const ArrayView* data,
+    auto make_sub_batch = [&]<typename ArrayType>() {
+        return [&processed_cursor, &
+                bitmap_input ]<FilterType filter_type = FilterType::sequential>(
+            const ArrayType* data,
             ValidityView valid_data,
             const int32_t* offsets,
             const int size,
@@ -431,62 +422,42 @@ PhyTermFilterExpr::ExecTermArrayFieldInVariable(EvalCtx& context) {
             TargetBitmapView valid_res,
             int index,
             const std::shared_ptr<MultiElement>& term_set) {
-        if (!term_set->Empty()) {
             AssertInfo(index >= 0,
                        "array element term predicate requires nested path");
-        }
-        // If data is nullptr, this chunk was skipped by SkipIndex.
-        // We only need to update processed_cursor for bitmap_input indexing.
-        if (data == nullptr) {
+            // If data is nullptr, this chunk was skipped by SkipIndex.
+            // We only need to update processed_cursor for bitmap_input indexing.
+            if (data == nullptr) {
+                processed_cursor += size;
+                return;
+            }
+            bool has_bitmap_input = !bitmap_input.empty();
+            for (int i = 0; i < size; ++i) {
+                auto offset = i;
+                if constexpr (filter_type == FilterType::random) {
+                    offset = (offsets) ? offsets[i] : i;
+                }
+                if (valid_data && !valid_data[offset]) {
+                    res[i] = valid_res[i] = false;
+                    continue;
+                }
+                if (!HasArrayElementAt(data[offset], index)) {
+                    res[i] = false;
+                    valid_res[i] = false;
+                    continue;
+                }
+                if (has_bitmap_input && !bitmap_input[processed_cursor + i]) {
+                    continue;
+                }
+                auto value =
+                    data[offset].template get_data_unchecked<GetType>(index);
+                res[i] = term_set->In(ValueType(value));
+            }
             processed_cursor += size;
-            return;
-        }
-        bool has_bitmap_input = !bitmap_input.empty();
-        for (int i = 0; i < size; ++i) {
-            auto offset = i;
-            if constexpr (filter_type == FilterType::random) {
-                offset = (offsets) ? offsets[i] : i;
-            }
-            if (valid_data && !valid_data[offset]) {
-                res[i] = valid_res[i] = false;
-                continue;
-            }
-            if (term_set->Empty()) {
-                res[i] = false;
-                continue;
-            }
-            if (index >= data[offset].length()) {
-                res[i] = false;
-                valid_res[i] = false;
-                continue;
-            }
-            if (has_bitmap_input && !bitmap_input[processed_cursor + i]) {
-                continue;
-            }
-            auto value = data[offset].get_data_unchecked<GetType>(index);
-            res[i] = term_set->In(ValueType(value));
-        }
-        processed_cursor += size;
+        };
     };
 
-    int64_t processed_size;
-    if (has_offset_input_) {
-        processed_size =
-            ProcessDataByOffsets<milvus::ArrayView>(execute_sub_batch,
-                                                    std::nullptr_t{},
-                                                    input,
-                                                    res,
-                                                    valid_res,
-                                                    index,
-                                                    arg_set_);
-    } else {
-        processed_size = ProcessDataChunks<milvus::ArrayView>(execute_sub_batch,
-                                                              std::nullptr_t{},
-                                                              res,
-                                                              valid_res,
-                                                              index,
-                                                              arg_set_);
-    }
+    int64_t processed_size = ProcessArrayRows(
+        make_sub_batch, input, res, valid_res, index, arg_set_);
     AssertInfo(processed_size == real_batch_size,
                "internal error: expr processed rows {} not equal "
                "expect batch size {}",
@@ -592,7 +563,7 @@ PhyTermFilterExpr::ExecTermJsonVariableInField(EvalCtx& context) {
                                                             pointer,
                                                             val);
     } else {
-        processed_size = ProcessDataChunks<milvus::Json>(
+        processed_size = ProcessDataByScan<milvus::Json>(
             execute_sub_batch, std::nullptr_t{}, res, valid_res, pointer, val);
     }
     AssertInfo(processed_size == real_batch_size,
@@ -901,7 +872,7 @@ PhyTermFilterExpr::ExecTermJsonFieldInVariable(EvalCtx& context) {
                                                             pointer,
                                                             arg_set_);
     } else {
-        processed_size = ProcessDataChunks<milvus::Json>(execute_sub_batch,
+        processed_size = ProcessDataByScan<milvus::Json>(execute_sub_batch,
                                                          std::nullptr_t{},
                                                          res,
                                                          valid_res,
@@ -919,11 +890,33 @@ PhyTermFilterExpr::ExecTermJsonFieldInVariable(EvalCtx& context) {
 template <typename T>
 VectorPtr
 PhyTermFilterExpr::ExecVisitorImpl(EvalCtx& context) {
+    if (expr_->column_.element_level_ && expr_->vals_.empty()) {
+        return ExecElementLevelEmptyTerm(context);
+    }
     if (exec_path_ == ExprExecPath::ScalarIndex && !has_offset_input_) {
         return ExecVisitorImplForIndex<T>();
     } else {
         return ExecVisitorImplForData<T>(context);
     }
+}
+
+// `$[x] IN ()` is FALSE for every element, including a null one. Keyed on
+// the literal list, not on the values left after dropping the ones that
+// overflow the element type: `$[i8] IN (1000)` on a null element is UNKNOWN.
+VectorPtr
+PhyTermFilterExpr::ExecElementLevelEmptyTerm(EvalCtx& context) {
+    auto* input = context.get_offset_input();
+    auto next_batch_size = GetNextRealBatchSize(input, true);
+    if (!next_batch_size.has_value()) {
+        return nullptr;
+    }
+    auto real_batch_size = *next_batch_size;
+    if (auto res = AdvanceEmptyElementBatch(input, true, real_batch_size)) {
+        return res;
+    }
+    MoveCursor();
+    return std::make_shared<ColumnVector>(TargetBitmap(real_batch_size, false),
+                                          TargetBitmap(real_batch_size, true));
 }
 
 template <typename T>
@@ -1196,14 +1189,11 @@ PhyTermFilterExpr::ExecVisitorImplForData(EvalCtx& context) {
         processed_cursor += size;
     };
 
-    SkipChunkFn skip_index_func;
+    SkipPredicate skip_index_func;
     if (CanUseSkipFilter(is_nullable_, null_rejecting_) &&
         skip_view_.HasMetrics()) {
         const auto& skip_query = GetSkipIndexQuery<T>();
-        skip_index_func = [&skip_query](const FieldSkipMetricsView& view,
-                                        int64_t chunk_id) {
-            return view.CanSkipInQuery(chunk_id, skip_query);
-        };
+        skip_index_func = FieldSkipMetricsView::InQuery(skip_query);
     }
 
     int64_t processed_size;
@@ -1227,10 +1217,10 @@ PhyTermFilterExpr::ExecVisitorImplForData(EvalCtx& context) {
     } else {
         if (expr_->column_.element_level_) {
             // For element-level filtering without offset input (brute force)
-            processed_size = ProcessDataChunksForElementLevel<T>(
+            processed_size = ProcessElementLevelByScan<T>(
                 execute_sub_batch, skip_index_func, res, valid_res, arg_set_);
         } else {
-            processed_size = ProcessDataChunks<T>(
+            processed_size = ProcessDataByScan<T>(
                 execute_sub_batch, skip_index_func, res, valid_res, arg_set_);
         }
     }
@@ -1272,11 +1262,9 @@ PhyTermFilterExpr::DetermineExecPath() {
         return;
     }
 
-    // JsonStats
-    if (CanUseJsonStatsAtInit()) {
-        exec_path_ = ExprExecPath::JsonStats;
-        return;
-    }
+    // JsonStats is the fallback applied by EnsureExecPathDetermined() when no
+    // index below serves this expression; see SegmentExpr::
+    // FallbackToJsonStatsIfEligible().
 
     auto data_type = expr_->column_.data_type_;
     if (expr_->column_.element_level_) {
@@ -1289,22 +1277,22 @@ PhyTermFilterExpr::DetermineExecPath() {
         return;
     }
 
+    auto req = MakeIndexRequirement(RequiredReader::Predicate);
+    req.value_type = field_type_ == DataType::JSON ? value_type_ : data_type;
     if (data_type == DataType::JSON && !expr_->vals_.empty() &&
         expr_->vals_[0].val_case() ==
             proto::plan::GenericValue::ValCase::kInt64Val) {
-        const auto has_unsafe_literal = std::any_of(
-            expr_->vals_.begin(), expr_->vals_.end(), [this](const auto& val) {
-                return !IsInt64SafeForJsonDoubleIndex(val.int64_val());
-            });
-        if (has_unsafe_literal) {
+        if (std::any_of(expr_->vals_.begin(),
+                        expr_->vals_.end(),
+                        [this](const auto& val) {
+                            return !IsInt64SafeForJsonDoubleIndex(
+                                val.int64_val());
+                        })) {
             exec_path_ = ExprExecPath::RawData;
             return;
         }
     }
-
-    auto req = MakeIndexRequirement(RequiredReader::Predicate);
-    req.value_type = field_type_ == DataType::JSON ? value_type_ : data_type;
-    SelectAndPinIndex(req);
+    SelectAndCreateIndexReader(req);
 }
 
 void
@@ -1343,7 +1331,7 @@ PhyTermFilterExpr::PrefetchRawData() {
             PrefetchRawData<std::string_view>();
             break;
         default:
-            SegmentExpr::PrefetchRawData(expr_->column_.field_id_);
+            SegmentExpr::PrefetchRawData();
             break;
     }
 }
@@ -1400,20 +1388,11 @@ void
 PhyTermFilterExpr::PrefetchRawData() {
     if (!CanUseSkipFilter(is_nullable_, null_rejecting_) ||
         !skip_view_.HasMetrics()) {
-        SegmentExpr::PrefetchRawData(field_id_);
+        SegmentExpr::PrefetchRawData();
         return;
     }
-    const auto& query = GetSkipIndexQuery<T>();
-    std::vector<int64_t> chunks_may_hit;
-    for (size_t i = RawDataPrefetchStartChunk(); i < num_data_chunk_; ++i) {
-        auto skip = skip_view_.CanSkipInQuery(i, query);
-        if (skip) {
-            continue;
-        }
-        chunks_may_hit.push_back(i);
-    }
-
-    segment_->prefetch_chunks(op_ctx_, field_id_, chunks_may_hit);
+    SegmentExpr::PrefetchRawData(
+        FieldSkipMetricsView::InQuery(GetSkipIndexQuery<T>()));
 }
 
 }  //namespace exec

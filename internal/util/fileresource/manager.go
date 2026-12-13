@@ -22,6 +22,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path"
 	"sync"
@@ -170,6 +171,12 @@ func (m *BaseManager) downloadFile(ctx context.Context, downloader storage.Chunk
 	if size < 0 {
 		return merr.WrapErrIoFailedMsg("file resource %s reports negative size %d", resource.GetPath(), size)
 	}
+	// Registered metadata has already passed admission. Do not apply a new
+	// operator policy during recovery; still bound this download to its stat size.
+	limit := size
+	if limit == math.MaxInt64 {
+		return merr.WrapErrIoFailedMsg("file resource size cannot be represented safely")
+	}
 	reader, err := downloader.Reader(downloadCtx, resource.GetPath())
 	if err != nil {
 		return merr.Wrapf(err, "open file resource %s", resource.GetPath())
@@ -202,9 +209,12 @@ func (m *BaseManager) downloadFile(ctx context.Context, downloader storage.Chunk
 		}
 	}()
 
-	written, err := io.Copy(temporary, reader)
+	written, err := io.Copy(temporary, io.LimitReader(reader, limit+1))
 	if err != nil {
 		return merr.Wrapf(err, "download file resource %s", resource.GetPath())
+	}
+	if written > limit {
+		return merr.WrapErrIoFailedMsg("file resource grew during download")
 	}
 	if written != size {
 		return merr.WrapErrIoUnexpectEOF(resource.GetPath(), errors.Newf("expected %d bytes, downloaded %d", size, written))
@@ -237,8 +247,9 @@ type SyncManager struct {
 	sync.RWMutex
 	downloader storage.ChunkManager
 
-	version     *atomic.Uint64
-	resourceMap map[string]int64 // resource name -> resource id
+	version           *atomic.Uint64
+	resourceMap       map[string]int64  // resource name -> resource id
+	resourceFileNames map[string]string // resource name -> basename of the registered object path
 }
 
 func (m *SyncManager) GetVersion() uint64 {
@@ -250,15 +261,21 @@ func (m *SyncManager) Sync(ctx context.Context, version uint64, resourceList []*
 	m.Lock()
 	defer m.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	if version <= m.version.Load() {
 		return nil
 	}
 
 	newResourceMap := make(map[string]int64)
+	newResourceFileNames := make(map[string]string)
 	resolvedResources := make([]*ResolvedFileResource, 0, len(resourceList))
 
 	for _, resource := range resourceList {
 		newResourceMap[resource.GetName()] = resource.GetId()
+		newResourceFileNames[resource.GetName()] = path.Base(resource.GetPath())
 		localResourcePath := path.Join(m.localPath, fmt.Sprint(resource.GetId()))
 		localFilePath := path.Join(localResourcePath, path.Base(resource.GetPath()))
 		if id, ok := m.resourceMap[resource.GetName()]; ok && id == resource.GetId() {
@@ -290,6 +307,10 @@ func (m *SyncManager) Sync(ctx context.Context, version uint64, resourceList []*
 		})
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	if err := analyzer.UpdateGlobalResourceInfo(newResourceMap); err != nil {
 		return err
 	}
@@ -308,6 +329,7 @@ func (m *SyncManager) Sync(ctx context.Context, version uint64, resourceList []*
 	}
 
 	m.resourceMap = newResourceMap
+	m.resourceFileNames = newResourceFileNames
 	m.version.Store(version)
 	notifyListeners(SyncEvent{Version: version, Resources: resolvedResources})
 	return nil
@@ -317,10 +339,11 @@ func (m *SyncManager) Mode() Mode { return SyncMode }
 
 func NewSyncManager(downloader storage.ChunkManager) *SyncManager {
 	return &SyncManager{
-		BaseManager: newBaseManager(),
-		downloader:  downloader,
-		resourceMap: make(map[string]int64),
-		version:     atomic.NewUint64(0),
+		BaseManager:       newBaseManager(),
+		downloader:        downloader,
+		resourceMap:       make(map[string]int64),
+		resourceFileNames: make(map[string]string),
+		version:           atomic.NewUint64(0),
 	}
 }
 

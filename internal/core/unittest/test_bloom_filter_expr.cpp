@@ -724,14 +724,12 @@ class BloomFilterExprEvalTest : public ::testing::Test {
         LoadIndexInfo index_info{};
         index_info.field_id = i64_fid_.get();
         index_info.field_type = DataType::INT64;
-        auto scalar_index = std::make_unique<CountingScalarReader<int64_t>>(
-            BuildTestScalarIndex<int64_t>(
-                "sort", N, i64_col_.data(), i64_valid_.data()),
-            g_bloom_reverse_lookup_calls);
+        auto scalar_index = BuildTestScalarIndex<int64_t>(
+            "sort", N, i64_col_.data(), i64_valid_.data());
         index_info.index_params = GenIndexParams(scalar_index.get(), "sort");
         SetTestIndexMetadata(index_info, *scalar_index, "sort");
-        index_info.cache_index = CreateTestCacheIndex("bloom-counting-index",
-                                                      std::move(scalar_index));
+        index_info.index = std::make_shared<CountingScalarIndex<int64_t>>(
+            std::move(scalar_index.index), g_bloom_reverse_lookup_calls);
         segment->LoadIndex(index_info);
         EXPECT_TRUE(segment->HasIndex(i64_fid_));
         return segment;
@@ -1316,7 +1314,7 @@ TEST_F(BloomFilterExprEvalTest, MalformedBlobRejectedAtPhyConstruction) {
 // exactly those candidate rows and mark result bit k for offsets[k] -- not the
 // first-N rows sequentially. This exercises the SetHasOffsetInput() wiring in
 // PhyBloomFilterExpr::Eval(); without it, has_offset_input_ stays false, the
-// expr runs ProcessDataChunks over the first offsets.size() rows instead of
+// expr runs ProcessDataByScan over the first offsets.size() rows instead of
 // ProcessDataByOffsets over the candidates, and both the value mapping and the
 // one-sided (no-false-negative) guarantee break.
 TEST_F(BloomFilterExprEvalTest, Int64OffsetInputIterativeFilter) {
@@ -1613,7 +1611,7 @@ TEST_F(BloomFilterExprEvalTest,
 
 // ---------------------------------------------------------------------------
 // Finding #5 regression: a SEALED segment may load a field INDEX-ONLY, leaving
-// no raw field data (num_data_chunk_ == 0). bloom_match must still evaluate --
+// no raw field data. bloom_match must still evaluate --
 // via the scalar index's Reverse_Lookup -- and must not assert/crash. Builds an
 // int64 field with an STL_SORT scalar index but WITHOUT loading its raw data,
 // then runs bloom_match (contiguous and offset-input) over it.
@@ -1644,7 +1642,7 @@ TEST_F(BloomFilterExprEvalTest, Int64SealedScalarIndexOnly) {
         "sort", N, i64_col_.data(), i64_valid_.data());
     idx.index_params = GenIndexParams(index.get(), "sort");
     SetTestIndexMetadata(idx, *index, "sort");
-    idx.cache_index = CreateTestCacheIndex("test", std::move(index));
+    idx.index = CreateTestIndex("test", std::move(index));
     sealed->LoadIndex(idx);
     ASSERT_FALSE(sealed->HasFieldData(i64_fid_));
     ASSERT_TRUE(sealed->HasIndex(i64_fid_));
@@ -1721,14 +1719,14 @@ TEST_F(BloomFilterExprEvalTest, Int64SealedScalarIndexOnly) {
 // Regression: execution-path determination must use the field-data snapshot
 // captured when the physical expression is constructed.  A sealed segment can
 // be reopened while a query is in flight, so raw field data may become visible
-// after SegmentExpr initialized num_data_chunk_ but before Bloom first calls
+// after SegmentExpr captured field availability but before Bloom first calls
 // DetermineExecPath().
 //
-// Start index-only, compile the physical Bloom expression (capturing
-// num_data_chunk_ == 0), then load the raw field before the first Eval.  The
+// Start index-only, compile the physical Bloom expression, then load the raw
+// field before the first Eval. The
 // expression must keep the construction-time ScalarIndex path and produce the
 // exact bitmap.  Reading live HasFieldData() during DetermineExecPath switches
-// to RawData while num_data_chunk_ is still zero, so the pre-fix code
+// to RawData despite its index-only snapshot, so the pre-fix code
 // processes zero rows and fails its processed_size == real_batch_size check.
 TEST_F(BloomFilterExprEvalTest,
        IndexOnlyConstructionSnapshotSurvivesRawFieldLoadBeforeFirstEval) {
@@ -1749,7 +1747,7 @@ TEST_F(BloomFilterExprEvalTest,
         "sort", N, i64_col_.data(), i64_valid_.data());
     idx.index_params = GenIndexParams(index.get(), "sort");
     SetTestIndexMetadata(idx, *index, "sort");
-    idx.cache_index = CreateTestCacheIndex("snapshot-race", std::move(index));
+    idx.index = CreateTestIndex("snapshot-race", std::move(index));
     sealed->LoadIndex(idx);
     ASSERT_FALSE(sealed->HasFieldData(i64_fid_));
     ASSERT_TRUE(sealed->HasIndex(i64_fid_));
@@ -1905,7 +1903,7 @@ TEST_F(BloomFilterExprEvalTest, Int64SealedBitmapIndexOnlyRejected) {
     // Retain bitmap family metadata and its disabled offset cache.
     idx.index_params = GenIndexParams(index.get(), "bitmap");
     SetTestIndexMetadata(idx, *index, "bitmap");
-    idx.cache_index = CreateTestCacheIndex("test", std::move(index));
+    idx.index = CreateTestIndex("test", std::move(index));
     sealed->LoadIndex(idx);
     ASSERT_FALSE(sealed->HasFieldData(i64_fid_));
     ASSERT_TRUE(sealed->HasIndex(i64_fid_));

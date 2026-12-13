@@ -39,7 +39,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/requestutil"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 var RestRequestInterceptorErr = errors.New("interceptor error placeholder")
@@ -403,17 +402,12 @@ func (h *HandlersV1) getCollectionDetails(c *gin.Context) {
 	} else {
 		collLoadState = stateResp.State.String()
 	}
-	vectorField := ""
-	for _, field := range coll.Schema.Fields {
-		if typeutil.IsVectorType(field.DataType) {
-			vectorField = field.Name
-			break
-		}
-	}
+	// DescribeCollection returns every index of the collection, so do not narrow the
+	// request to a field -- it used to pass the first vector field's name and rely on
+	// the server ignoring it.
 	indexResp, err := h.proxy.DescribeIndex(ctx, &milvuspb.DescribeIndexRequest{
 		DbName:         dbName,
 		CollectionName: collectionName,
-		FieldName:      vectorField,
 	})
 	if err == nil {
 		err = merr.Error(indexResp.GetStatus())
@@ -423,7 +417,6 @@ func (h *HandlersV1) getCollectionDetails(c *gin.Context) {
 		indexDesc = []gin.H{}
 		mlog.Warn(ctx, "get indexes description fail",
 			mlog.String("collection", collectionName),
-			mlog.String("vectorField", vectorField),
 			mlog.Err(err),
 		)
 	} else {
@@ -519,8 +512,6 @@ func (h *HandlersV1) query(c *gin.Context) {
 	req := &milvuspb.QueryRequest{
 		DbName:             httpReq.DbName,
 		CollectionName:     httpReq.CollectionName,
-		RlsPrincipal:       httpReq.RlsPrincipal,
-		SkipRls:            httpReq.SkipRls,
 		Expr:               httpReq.Filter,
 		OutputFields:       httpReq.OutputFields,
 		GuaranteeTimestamp: BoundedTimestamp,
@@ -534,7 +525,7 @@ func (h *HandlersV1) query(c *gin.Context) {
 		req.QueryParams = append(req.QueryParams, &commonpb.KeyValuePair{Key: proxy.LimitKey, Value: strconv.FormatInt(int64(httpReq.Limit), 10)})
 	}
 	username, _ := c.Get(ContextUsername)
-	ctx := proxy.NewContextWithMetadata(c, username.(string), req.DbName)
+	ctx := proxy.NewContextWithMetadata(c.Request.Context(), username.(string), req.DbName)
 	response, err := h.executeRestRequestInterceptor(ctx, c, req, func(reqCtx context.Context, req any) (any, error) {
 		if _, err := CheckLimiter(ctx, req, h.proxy); err != nil {
 			c.AbortWithStatusJSON(http.StatusOK, gin.H{
@@ -593,14 +584,12 @@ func (h *HandlersV1) get(c *gin.Context) {
 	req := &milvuspb.QueryRequest{
 		DbName:             httpReq.DbName,
 		CollectionName:     httpReq.CollectionName,
-		RlsPrincipal:       httpReq.RlsPrincipal,
-		SkipRls:            httpReq.SkipRls,
 		OutputFields:       httpReq.OutputFields,
 		GuaranteeTimestamp: BoundedTimestamp,
 	}
 	c.Set(ContextRequest, req)
 	username, _ := c.Get(ContextUsername)
-	ctx := proxy.NewContextWithMetadata(c, username.(string), req.DbName)
+	ctx := proxy.NewContextWithMetadata(c.Request.Context(), username.(string), req.DbName)
 	response, err := h.executeRestRequestInterceptor(ctx, c, req, func(reqCtx context.Context, req any) (any, error) {
 		collSchema, err := h.describeCollection(ctx, c, httpReq.DbName, httpReq.CollectionName)
 		if err != nil || collSchema == nil {
@@ -674,8 +663,6 @@ func (h *HandlersV1) delete(c *gin.Context) {
 	req := &milvuspb.DeleteRequest{
 		DbName:         httpReq.DbName,
 		CollectionName: httpReq.CollectionName,
-		RlsPrincipal:   httpReq.RlsPrincipal,
-		SkipRls:        httpReq.SkipRls,
 	}
 	c.Set(ContextRequest, req)
 	username, _ := c.Get(ContextUsername)
@@ -740,8 +727,6 @@ func (h *HandlersV1) insert(c *gin.Context) {
 		}
 		httpReq.DbName = singleInsertReq.DbName
 		httpReq.CollectionName = singleInsertReq.CollectionName
-		httpReq.RlsPrincipal = singleInsertReq.RlsPrincipal
-		httpReq.SkipRls = singleInsertReq.SkipRls
 		httpReq.Data = []map[string]interface{}{singleInsertReq.Data}
 	}
 	if httpReq.CollectionName == "" || httpReq.Data == nil {
@@ -755,8 +740,6 @@ func (h *HandlersV1) insert(c *gin.Context) {
 	req := &milvuspb.InsertRequest{
 		DbName:         httpReq.DbName,
 		CollectionName: httpReq.CollectionName,
-		RlsPrincipal:   httpReq.RlsPrincipal,
-		SkipRls:        httpReq.SkipRls,
 		NumRows:        uint32(len(httpReq.Data)),
 	}
 	c.Set(ContextRequest, req)
@@ -844,8 +827,6 @@ func (h *HandlersV1) upsert(c *gin.Context) {
 		}
 		httpReq.DbName = singleUpsertReq.DbName
 		httpReq.CollectionName = singleUpsertReq.CollectionName
-		httpReq.RlsPrincipal = singleUpsertReq.RlsPrincipal
-		httpReq.SkipRls = singleUpsertReq.SkipRls
 		httpReq.Data = []map[string]interface{}{singleUpsertReq.Data}
 		httpReq.PartialUpdate = singleUpsertReq.PartialUpdate
 		httpReq.FieldOps = singleUpsertReq.FieldOps
@@ -861,8 +842,6 @@ func (h *HandlersV1) upsert(c *gin.Context) {
 	req := &milvuspb.UpsertRequest{
 		DbName:         httpReq.DbName,
 		CollectionName: httpReq.CollectionName,
-		RlsPrincipal:   httpReq.RlsPrincipal,
-		SkipRls:        httpReq.SkipRls,
 		NumRows:        uint32(len(httpReq.Data)),
 		PartialUpdate:  httpReq.PartialUpdate,
 	}
@@ -981,8 +960,6 @@ func (h *HandlersV1) search(c *gin.Context) {
 	req := &milvuspb.SearchRequest{
 		DbName:         httpReq.DbName,
 		CollectionName: httpReq.CollectionName,
-		RlsPrincipal:   httpReq.RlsPrincipal,
-		SkipRls:        httpReq.SkipRls,
 		Dsl:            httpReq.Filter,
 		SearchInput: &milvuspb.SearchRequest_PlaceholderGroup{
 			PlaceholderGroup: vectors2PlaceholderGroupBytes([][]float32{httpReq.Vector}),
@@ -1024,7 +1001,7 @@ func (h *HandlersV1) search(c *gin.Context) {
 	}
 
 	username, _ := c.Get(ContextUsername)
-	ctx := proxy.NewContextWithMetadata(c, username.(string), req.DbName)
+	ctx := proxy.NewContextWithMetadata(c.Request.Context(), username.(string), req.DbName)
 	response, err := h.executeRestRequestInterceptor(ctx, c, req, func(reqCtx context.Context, req any) (any, error) {
 		if _, err := CheckLimiter(ctx, req, h.proxy); err != nil {
 			c.AbortWithStatusJSON(http.StatusOK, gin.H{
@@ -1033,7 +1010,7 @@ func (h *HandlersV1) search(c *gin.Context) {
 			})
 			return nil, err
 		}
-		return h.proxy.Search(ctx, req.(*milvuspb.SearchRequest))
+		return h.proxy.Search(reqCtx, req.(*milvuspb.SearchRequest))
 	})
 	if err == RestRequestInterceptorErr {
 		return

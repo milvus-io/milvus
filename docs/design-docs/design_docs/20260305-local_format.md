@@ -198,8 +198,9 @@ Raw remains the compatibility and default path:
 - variable-width access returns views whose lifetime is protected by the
   corresponding pin;
 - Raw Scan stops at a chunk boundary so it can return a zero-copy batch;
-- Raw Take resolves input offsets lazily and reuses the current chunk pin while
-  consecutive accesses remain in that chunk;
+- Raw Take defaults to lazy offset resolution and reuses the current chunk pin
+  while consecutive accesses remain in that chunk. Batch-pin callers instead
+  resolve the request once and pin its required Cells together;
 - statistics that require loaded Raw payload remain an execution-time filter.
   They may skip comparison/value construction, but are not used to avoid the
   preceding load or pin.
@@ -268,7 +269,8 @@ settings. Mmap files are local ephemeral cache artifacts:
 - punched or zeroed when cache eviction releases a Cell range.
 
 They are not durable segment state and are not part of backup, replication, or
-CDC.
+CDC. Removing the cache pathname does not close a reader's open descriptor or
+unmap borrowed buffers; those remain alive until their last owner releases them.
 
 ### Predicate pushdown
 
@@ -279,12 +281,25 @@ only the execution strategy, never the result.
 
 ## Supporting Column Access Contract
 
-Raw and Vortex are hidden behind column-level Scan and Take. This is a support
-contract for local format, not a new user-visible query API.
+Both sealed and growing segments expose scalar reads through
+[`GetColumn(field_id)`](../../../internal/core/src/mmap/ColumnInterface.h).
+The caller uses absolute segment rows, never physical coordinates. This is an
+internal QueryNode contract, not a client API.
+
+| Read | Use when |
+|---|---|
+| `Scan(ctx, options)` | Traversing a range. The cursor, not the column, owns position, `Seek` and bounded `Next`. |
+| `Take(ctx, options)` | All requested offsets are known. The result preserves their order and duplicates. |
+| `OpenGetter<T>(ctx, policy)` | Offsets arrive one at a time. `Cache` allows borrowed `Get` until getter destruction; `Transient` allows only `GetOwn`. Both return an empty optional for NULL. |
+| `ReadArrayLengths(ctx, rows, consume)` | Only whole-array lengths are needed. Consume each batch synchronously; no element views are requested. |
+
+Column metadata, row coverage, cache state and lifecycle operations also belong
+here. Physical layout, planner lookup, chunk pins and views do not.
 
 ### Scan
 
-`Scan(options)` creates one cursor for one expression leaf. Options fix the
+`Scan(options)` creates a cursor for one column traversal; each expression leaf
+retains its own cursor. Options fix the
 initial absolute segment position, target value type, output/predicate form,
 filter, prefetch choice, and pin policy. The execution window and whether a
 nullable data batch needs values or validity only are supplied later through
@@ -304,19 +319,43 @@ successive batches until the window is complete. A batch never crosses a
 skipped range silently: it carries aligned `data_skipped` state and, for a
 nullable field, authoritative validity.
 
-Pin policy is selected once at `Scan` creation:
+Borrowed batch values and validity must be consumed before the next `Next`,
+`Seek`, or cursor destruction, regardless of backend or pin policy. Retaining
+source pins is not an owned-data conversion and does not extend that contract.
+
+Each caller selects its pin policy at `Scan` creation. There is no global
+override:
 
 - `ResultOwned` (default) transfers the Cell pin to each returned batch. The
-  batch remains valid until its owner is released; the cursor holds no pin.
+  pin is released with the batch owner; the cursor holds no pin.
 - `CursorOwned` keeps the current physical Cell or planned Cell-set pin in the
   cursor, reuses an identical pin plan, and releases it before pinning a
-  different plan. The batch is borrowed only until the next `Next` or `Seek`.
+  different plan.
+- `AllCells` pins all source Cells for the column before data traversal and
+  retains those pins until cursor destruction, including after `Seek` or EOF.
+  It applies equally to Raw and Vortex data scans, does not retain decoded
+  history or copy Raw payload, and does not change the batch lifetime.
 
 The caller never pins Cells directly. Optional prefetch submits the remaining
 planned Scan Cells for parallel cache loading and immediately releases those
 prefetch pins; normal batch reads still acquire their configured pin owner. It
 is enabled only on paths that intentionally preserve prior prefetch behavior,
 not implicitly for validity-only reads.
+
+Full-column traversal is an ordinary data Scan starting at zero. Compatibility
+callers select the prior source pin strategy explicitly: temporary text-index
+construction uses `AllCells` for Raw V1 and `CursorOwned` for grouped Raw and
+Vortex; geometry-cache construction uses `CursorOwned`. Expression defaults
+are unchanged. Vortex continues to open a bounded range reader per `Next`;
+reader reuse is a separate follow-up, not a full-column option.
+
+Temporary text-index construction loops over Scan batches and calls the
+incremental builder's `AddBatch` synchronously, then `Finish` with the declared
+row count. VARCHAR views go directly to the builder; internal TEXT references
+are first resolved through the existing batched LOB reader. Neither path
+retains borrowed Scan values across `Next`, collects previous batches, or uses
+`GetOwn` to prolong their lifetime. The builder does not depend on Column or
+ScanCursor types.
 
 ### Take
 
@@ -329,12 +368,63 @@ duplicates are preserved. Filtered positions stay aligned and carry
 `IsValid(i)` reads validity without constructing data. `GetOwn()` materializes
 an ordered, contiguous result independent of backend pins.
 
-A caller that needs both values and validity obtains both from the same
-`TakeResult`; it must not issue a separate validity read. `BulkIsValid` remains
-for paths that need validity alone.
+`NextBatch(batch)` explicitly requests bulk View access without changing the
+lazy `Get`/`Access` path. Each batch contains a continuous slice of the input
+positions, not continuous segment rows; callers advance by its returned size.
+Raw `CurrentCell` builds descriptors for the next consecutive run in one Cell,
+releasing the previous pin before switching Cells. Raw `Batch` builds one list
+across all requested pinned Cells. Repeated runs such as A, B, A remain three
+batches in CurrentCell mode; input order and duplicates never change. Vortex
+reuses its decoded output rather than decoding again at Raw-style boundaries.
+Candidate-mask and filter-skipped positions keep their slots; excluded offsets
+are not planned or pinned, and nullable filter skips retain real validity.
 
-Raw keeps at most the currently accessed Cell pinned and copies only when owned
-output is requested. Vortex may sort, group, and deduplicate offsets internally
+The TakeResult owns batch descriptors and source resources. Consume a batch
+before any further access to that result or its destruction; retaining a batch
+does not retain a pin. EOF returns false and clears the output. GetOwn still
+covers the entire request, regardless of batch traversal. Bulk View access
+does not copy Raw payload or silently materialize fixed-width values; consumers
+of fixed-width Raw data continue using Get/Access. Grep and ARRAY element reads
+use this bulk path to keep their prior per-Cell View construction.
+
+A Take caller that needs both values and validity obtains both from the same
+`TakeResult`; it must not issue a separate validity read. A validity-only caller
+selects `target_type=None` and uses `IsValid(i)` or the validity in `GetOwn()`;
+typed value access is unavailable. This mode ignores data filters but respects
+the candidate mask. Nullable sources still require pins; non-nullable sources
+need only offset validation. It avoids target-value construction, not
+necessarily backend payload decoding. Legacy `BulkIsValid` adapters remain
+only for consumers not yet migrated.
+
+`TakeOptions.candidate_mask` optionally borrows the executor's existing
+per-input-position selection. Only selected offsets participate in Cell
+planning, pinning, and decoding. Result indexing still matches the original
+offsets, but unselected positions must not be read, including in `GetOwn()`
+output. The immutable offsets and mask must outlive the result. This selection
+is independent of the Cell data filter: a selected nullable row skipped by that
+filter still requires its real validity. Raw retains the input references;
+Vortex applies selection while building its internal sorted decode groups.
+
+`TakeOptions.pin_policy` selects the source pin strategy for either backend:
+
+- `CurrentCell` (default): Raw lazily pins the currently accessed Cell, reuses
+  it while accesses stay in that Cell, and releases it before accessing another.
+  Vortex pins, decodes, and releases the required Cells one file at a time.
+- `Batch` resolves the requested offsets and pins all required source Cells
+  before reading. Raw reads directly from that pinned set and retains its pins
+  until `TakeResult` destruction, including across `GetOwn()`. Vortex decodes
+  the selected offsets and releases all source pins when Take completes.
+  Neither backend pins unrelated Cells. Scalar bulk output selects this mode to
+  preserve its previous batch-pin behavior on Raw. It reads values and validity
+  together and copies directly into the final output while the result is alive,
+  without first materializing another Raw owned collection.
+
+Both modes preserve input order, duplicates, and filter/validity semantics.
+Preloaded filters can omit non-nullable skipped Cells from a batch pin;
+nullable Cells remain pinned for authoritative validity. Raw copies payload
+only when owned output is requested. Vortex owns its decoded Take output under
+either policy, so subsequent `Get`/`GetOwn` calls do not pin source Cells again.
+Vortex may sort, group, and deduplicate offsets internally
 to reduce decode work, then restores input order in its already-owned result.
 Neither backend exposes Cell ids, chunk ids, or file-local offsets to callers.
 
@@ -345,10 +435,9 @@ Neither backend exposes Cell ids, chunk ids, or file-local offsets to callers.
 | field type parameter `local_format` | `raw` | schema metadata; applied when a sealed segment generation loads | Requests Raw or Vortex local representation. It does not select the writer format. |
 | field/collection property `mmap.enabled` | unset | schema property; applied at load | Overrides the global scalar mmap setting for the affected physical group. If any field in a group explicitly enables mmap, the group uses mmap. |
 | `queryNode.mmap.scalarField` | `false` | QueryNode configuration | Selects mmap rather than memory backing when no field/collection override exists. Disabling it does not disable Vortex; it selects memory backing. |
-| `queryNode.mmap.populate` | `true` | QueryNode startup configuration | Controls `MAP_POPULATE` for the Vortex sparse mmap backing. No effect when mmap backing is not selected. |
+| `queryNode.mmap.populate` | `true` | QueryNode startup configuration | Prefaults pages only for ranges filled into the Vortex sparse mmap backing, leaving unmaterialized holes untouched. No effect when mmap backing is not selected. |
 | `queryNode.segcore.tieredStorage.warmup.scalarField` | `sync` | QueryNode/collection warmup policy | `sync`, `async`, or `disable` controls proactive Cell loading. `disable` keeps on-demand loading. |
 | `queryNode.segcore.enableVortexScanPushdown` | `true` | refreshable QueryNode setting | When false, Vortex filters use data Scan and normal expression evaluation. |
-| `queryNode.segcore.scanCursorOwnsPin` | `false` | non-refreshable QueryNode setting | When false use `ResultOwned`; when true use experimental `CursorOwned` Scan pin lifetime. |
 
 Configuration changes do not rewrite existing segment files. Schema or mmap
 changes take effect when the affected segment generation is loaded or replaced;
@@ -406,7 +495,7 @@ follow-up before treating the feature as independently observable at scale.
 - Disabling Vortex pushdown is a safe execution fallback. Changing a field back
   to Raw requires publishing/reloading the affected segment generation; it does
   not rewrite object-storage files.
-- Growing segments and vector indexes are unchanged.
+- This setting does not change Growing storage or vector indexes.
 
 ## Alternatives Considered
 
@@ -465,13 +554,30 @@ must pass before merge.
 
 ## Implementation Phases and Follow-ups
 
-Phase 1 introduces local-format selection and the common Scan/Take operations on
-`ChunkedColumnInterface`, then migrates sealed expression and retrieve/requery
-main paths. Legacy Chunk access remains only for consumers not yet migrated.
+The initial migration added Scan/Take to the existing sealed column types.
+Query callers now receive the logical `ColumnInterface`. The sealed segment
+still uses an internal `ChunkStorage` compatibility base where callers depend
+on physical layout. Removing those callers is separate from removing Chunk
+from the public column contract.
 
-Phase 2 removes external Chunk access from sealed columns, leaves Chunk-specific
-APIs only behind concrete Raw/Growing implementations, and renames the common
-abstraction to `ColumnInterface`.
+Finite-offset scalar recall, including native-list ARRAY output, uses Take on
+both Raw and Vortex. `ArrayValueView` preserves element-nullable values without
+a separate validity read. Ngram range refinement and full-column text-index and
+geometry-cache construction use Scan; Grep and BSON postings use Take.
+For whole scalar ARRAY rows, `ReadArrayLengths` accepts either a segment row
+range or an offset list and synchronously emits ordered lengths (including
+duplicate positions). A NULL row is encoded as -1, an empty array as zero;
+NULL elements occupy a slot. Raw reads its length/offset tables without
+materializing element views; Vortex may decode a bounded range or Take first.
+Callers that already need values read the length from their view instead.
+VECTOR_ARRAY and nested element/subscript reads are not part of this contract.
+Incremental scalar group-by and JSON shredding use Getter. Growing scalar
+readers capture the published row prefix and route segment offsets to append
+blocks internally; reading one block does not pin a Sealed cache Cell. Growing
+TEXT exposes validity through this interface, not the internal LOB references
+as scalar strings. Body reads still use the LOB path. Pointer-based vector,
+primary-key and system-field operations and some snapshot adapters still use
+physical access.
 
 Known follow-ups:
 
@@ -481,8 +587,8 @@ follow-ups:
 - complete exact target validation for recursively represented ARRAY values
   after the storage representation stabilizes;
 - avoid decoding Vortex Take positions that a filter has already skipped;
-- decide whether `CursorOwned` should become the default from representative
-  benchmarks; `ResultOwned` remains the current default;
+- evaluate `CursorOwned` for individual scan paths where retaining pins
+  across batches improves that workload;
 - integrate sparse Vortex writes with the unified Milvus file-I/O controller
   when that interface is available;
 - optimize random long VARCHAR/JSON/ARRAY Take and owned conversion;

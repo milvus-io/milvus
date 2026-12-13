@@ -2,6 +2,7 @@ package vchannel
 
 import (
 	"math"
+	"slices"
 	"sync"
 
 	"google.golang.org/protobuf/proto"
@@ -62,8 +63,9 @@ func NewVChannelMetaFromCreateCollectionMessage(msg message.ImmutableCreateColle
 	body := msg.MustBody()
 	schema := messageutil.MustGetSchemaFromCreateCollectionMessageBody(body)
 	return &streamingpb.VChannelMeta{
-		Vchannel: msg.VChannel(),
-		State:    streamingpb.VChannelState_VCHANNEL_STATE_NORMAL,
+		RecoveryVersion: streamingpb.RecoveryMagicRecoveryStorageV2,
+		Vchannel:        msg.VChannel(),
+		State:           streamingpb.VChannelState_VCHANNEL_STATE_NORMAL,
 		CollectionInfo: &streamingpb.CollectionInfoOfVChannel{
 			CollectionId: msg.Header().CollectionId,
 			Partitions:   partitions,
@@ -75,7 +77,8 @@ func NewVChannelMetaFromCreateCollectionMessage(msg message.ImmutableCreateColle
 				},
 			},
 		},
-		CheckpointTimeTick: msg.TimeTick(),
+		CheckpointTimeTick:       msg.TimeTick(),
+		CreateCollectionTimeTick: msg.TimeTick(),
 	}
 }
 
@@ -114,6 +117,9 @@ func (info *VChannelView) AssignmentMeta() *streamingpb.VChannelMeta {
 	return proto.Clone(info.meta).(*streamingpb.VChannelMeta)
 }
 
+// WritePathRecoveryState captures write-path state with a shared, read-only
+// Schema. Callers may retain it across history updates and cleanup, but must
+// not modify the schema or its nested values.
 func (info *VChannelView) WritePathRecoveryState() (moduleapi.VChannelWritePathRecoveryState, bool) {
 	info.mu.Lock()
 	defer info.mu.Unlock()
@@ -132,7 +138,8 @@ func (info *VChannelView) WritePathRecoveryState() (moduleapi.VChannelWritePathR
 		}
 	}
 	if schemas := collection.GetSchemas(); len(schemas) > 0 && schemas[len(schemas)-1].GetSchema() != nil {
-		state.Schema = proto.Clone(schemas[len(schemas)-1].GetSchema()).(*schemapb.CollectionSchema)
+		state.Schema = schemas[len(schemas)-1].GetSchema()
+		state.SchemaTimeTick = schemas[len(schemas)-1].GetCheckpointTimeTick()
 	}
 	return state, true
 }
@@ -352,11 +359,18 @@ func (info *VChannelView) restoreSegmentSchema(partitionID int64, timetick uint6
 	if !info.hasPartitionMetaLocked(partitionID) {
 		return nil
 	}
-	for _, version := range info.meta.GetCollectionInfo().GetSchemas() {
-		if version.GetState() == streamingpb.VChannelSchemaState_VCHANNEL_SCHEMA_STATE_NORMAL &&
-			version.GetSchema() != nil && version.GetSchema().GetVersion() == schemaVersion {
-			return version.GetSchema()
+	history := info.meta.GetCollectionInfo().GetSchemas()
+	for i := len(history) - 1; i >= 0; i-- {
+		entry := history[i]
+		if entry.GetState() == streamingpb.VChannelSchemaState_VCHANNEL_SCHEMA_STATE_NORMAL &&
+			entry.GetSchema() != nil && entry.GetSchema().GetVersion() == schemaVersion && entry.GetCheckpointTimeTick() <= timetick {
+			return entry.GetSchema()
 		}
+	}
+	// Legacy migration can resolve an encoding version whose allocation
+	// predates retained history. Preserve that exact version's canonical body.
+	if entry := info.canonicalReadSchemaLocked(schemaVersion); entry != nil {
+		return entry.GetSchema()
 	}
 	return nil
 }
@@ -442,6 +456,35 @@ func (info *VChannelView) ApplyPartitionCleanup(partitionIDs map[int64]uint64) b
 	return true
 }
 
+// Partition tombstones are embedded in the base record. Keep the live base
+// intact until the revision-guarded replacement actually commits.
+func (info *VChannelView) partitionCleanupSnapshot(ids map[int64]uint64) *streamingpb.VChannelMeta {
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	if info.dirty || len(info.pendingDrops) > 0 {
+		return nil
+	}
+	meta := proto.CloneOf(info.meta)
+	removePartitionTombstones(meta, ids)
+	return meta
+}
+
+func removePartitionTombstones(meta *streamingpb.VChannelMeta, ids map[int64]uint64) {
+	meta.CollectionInfo.Partitions = slices.DeleteFunc(meta.CollectionInfo.Partitions, func(p *streamingpb.PartitionInfoOfVChannel) bool {
+		tick, ok := ids[p.PartitionId]
+		return ok && p.State == streamingpb.PartitionState_PARTITION_STATE_TOMBSTONED && p.CheckpointTimeTick == tick
+	})
+}
+
+func (info *VChannelView) markPartitionCleanupPersisted(ids map[int64]uint64) {
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	removePartitionTombstones(info.meta, ids)
+	for _, d := range info.pendingDrops {
+		removePartitionTombstones(d.before, ids)
+	}
+}
+
 func (info *VChannelView) PartitionCleanupPlan(partitionIDs map[int64]uint64) map[int64]uint64 {
 	info.mu.Lock()
 	defer info.mu.Unlock()
@@ -522,9 +565,9 @@ func (info *VChannelView) ObserveAlterCollectionMessageV2(msg message.ImmutableA
 	if info.closingLocked(0) || info.meta.GetState() != streamingpb.VChannelState_VCHANNEL_STATE_NORMAL {
 		return false
 	}
-	schemaChange := messageutil.IsSchemaChange(msg.Header())
-	if schemaChange {
-		schema := msg.MustBody().Updates.Schema
+	schemas := info.meta.CollectionInfo.Schemas
+	current := schemas[len(schemas)-1].GetSchema()
+	if schema := messageutil.ApplyCollectionSchemaUpdates(current, msg.Header(), msg.MustBody()); schema != nil {
 		if info.hasSchemaVersionLocked(msg.TimeTick(), schema) {
 			return false
 		}

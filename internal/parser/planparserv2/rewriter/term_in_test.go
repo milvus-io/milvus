@@ -1,7 +1,6 @@
 package rewriter_test
 
 import (
-	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -44,6 +43,7 @@ func buildSchemaHelperForRewriteT(t *testing.T) *typeutil.SchemaHelper {
 func buildSchemaHelperForRewriteNullableT(t *testing.T) *typeutil.SchemaHelper {
 	fields := []*schemapb.FieldSchema{
 		{FieldID: 101, Name: "Int64Field", DataType: schemapb.DataType_Int64},
+		{FieldID: 102, Name: "VarCharField", DataType: schemapb.DataType_VarChar},
 		{FieldID: 106, Name: "NullableBoolField", DataType: schemapb.DataType_Bool, Nullable: true},
 		{FieldID: 107, Name: "NullableInt64Field", DataType: schemapb.DataType_Int64, Nullable: true},
 		{FieldID: 108, Name: "NullableVarCharField", DataType: schemapb.DataType_VarChar, Nullable: true},
@@ -482,29 +482,6 @@ func TestRewrite_And_In_IntersectionScalarKinds(t *testing.T) {
 	})
 }
 
-func TestMergeNormalizedAnd_NaNTermFallsBack(t *testing.T) {
-	column := &planpb.ColumnInfo{FieldId: 104, DataType: schemapb.DataType_Double}
-	term := func(values ...float64) *planpb.Expr {
-		genericValues := make([]*planpb.GenericValue, 0, len(values))
-		for _, value := range values {
-			genericValues = append(genericValues, &planpb.GenericValue{
-				Val: &planpb.GenericValue_FloatVal{FloatVal: value},
-			})
-		}
-		return &planpb.Expr{Expr: &planpb.Expr_TermExpr{TermExpr: &planpb.TermExpr{
-			ColumnInfo: column,
-			Values:     genericValues,
-		}}}
-	}
-
-	left := term(1, math.NaN())
-	right := term(1, math.NaN())
-	merged := rewriter.MergeNormalizedAnd(left, right).GetBinaryExpr()
-	require.NotNil(t, merged)
-	require.Same(t, left, merged.GetLeft())
-	require.Same(t, right, merged.GetRight())
-}
-
 func TestRewrite_NormalizesWrappedPredicates(t *testing.T) {
 	column := &planpb.ColumnInfo{FieldId: 101, DataType: schemapb.DataType_Int64}
 	term := func(values ...int64) *planpb.Expr {
@@ -728,44 +705,6 @@ func TestRewrite_Or_EqualsMergeToInThenDropRedundantIn(t *testing.T) {
 	require.NotNil(t, notEqual)
 	require.Equal(t, planpb.OpType_NotEqual, notEqual.GetOp())
 	require.Equal(t, int64(3), notEqual.GetValue().GetInt64Val())
-}
-
-func TestRewrite_And_Equal_And_Equal_Contradiction_CurrentLimitation(t *testing.T) {
-	helper := buildSchemaHelperForRewriteT(t)
-	expr, err := parser.ParseExpr(helper, `Int64Field == 1 and Int64Field == 2`, nil)
-	require.NoError(t, err)
-	require.NotNil(t, expr)
-	be := expr.GetBinaryExpr()
-	require.NotNil(t, be, "should remain as AND (not optimized)")
-	require.Equal(t, planpb.BinaryExpr_LogicalAnd, be.GetOp())
-}
-
-func TestRewrite_And_Equal_ThreeWay_Contradiction_CurrentLimitation(t *testing.T) {
-	helper := buildSchemaHelperForRewriteT(t)
-	expr, err := parser.ParseExpr(helper, `Int64Field == 1 and Int64Field == 2 and Int64Field == 3`, nil)
-	require.NoError(t, err)
-	require.NotNil(t, expr)
-	be := expr.GetBinaryExpr()
-	require.NotNil(t, be, "should remain as AND chain (not optimized)")
-	require.Equal(t, planpb.BinaryExpr_LogicalAnd, be.GetOp())
-}
-
-func TestRewrite_And_Range_And_Equal_Contradiction_CurrentLimitation(t *testing.T) {
-	helper := buildSchemaHelperForRewriteT(t)
-	expr, err := parser.ParseExpr(helper, `Int64Field > 10 and Int64Field == 5`, nil)
-	require.NoError(t, err)
-	require.NotNil(t, expr)
-	_ = expr
-}
-
-func TestRewrite_And_Range_And_Equal_NonContradiction_CurrentLimitation(t *testing.T) {
-	helper := buildSchemaHelperForRewriteT(t)
-	expr, err := parser.ParseExpr(helper, `Int64Field > 10 and Int64Field == 15`, nil)
-	require.NoError(t, err)
-	require.NotNil(t, expr)
-	be := expr.GetBinaryExpr()
-	require.NotNil(t, be, "should remain as AND (not optimized)")
-	require.Equal(t, planpb.BinaryExpr_LogicalAnd, be.GetOp())
 }
 
 func TestRewrite_And_Equal_String_Contradiction_CurrentLimitation(t *testing.T) {

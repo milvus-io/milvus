@@ -29,8 +29,11 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus/internal/datacoord/index"
+	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/json"
+	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/types"
@@ -160,79 +163,6 @@ func TestGetDataNodeMetrics(t *testing.T) {
 	info, err = svr.getDataNodeMetrics(ctx, req, 103)
 	assert.NoError(t, err)
 	assert.True(t, info.HasError)
-}
-
-func TestGetIndexNodeMetrics(t *testing.T) {
-	svr := newTestServer(t)
-	defer closeTestServer(t, svr)
-
-	ctx := context.Background()
-	req := &milvuspb.GetMetricsRequest{}
-	// nil node
-	_, err := svr.getIndexNodeMetrics(ctx, req, nil)
-	assert.Error(t, err)
-
-	// return error
-	dn := mocks.NewMockDataNodeClient(t)
-	dn.EXPECT().GetMetrics(mock.Anything, mock.Anything).Return(nil, errors.New("mock error"))
-	info, err := svr.getIndexNodeMetrics(ctx, req, dn)
-	assert.NoError(t, err)
-	assert.True(t, info.HasError)
-
-	// failed
-	mockErr := errors.New("mocked error")
-	dn = mocks.NewMockDataNodeClient(t)
-	dn.EXPECT().GetMetrics(mock.Anything, mock.Anything).Return(&milvuspb.GetMetricsResponse{
-		Status:        merr.Status(mockErr),
-		ComponentName: "indexnode100",
-	}, nil)
-	info, err = svr.getIndexNodeMetrics(ctx, req, dn)
-	assert.NoError(t, err)
-	assert.True(t, info.HasError)
-	assert.Equal(t, metricsinfo.ConstructComponentName(typeutil.IndexNodeRole, 100), info.Name)
-
-	// return unexpected
-	dn = mocks.NewMockDataNodeClient(t)
-	dn.EXPECT().GetMetrics(mock.Anything, mock.Anything).Return(&milvuspb.GetMetricsResponse{
-		Status:        merr.Success(),
-		Response:      "XXXXXXXXXXXXX",
-		ComponentName: "indexnode100",
-	}, nil)
-	info, err = svr.getIndexNodeMetrics(ctx, req, dn)
-	assert.NoError(t, err)
-	assert.True(t, info.HasError)
-	assert.Equal(t, metricsinfo.ConstructComponentName(typeutil.IndexNodeRole, 100), info.Name)
-
-	// success
-	dn = mocks.NewMockDataNodeClient(t)
-	dn.EXPECT().GetMetrics(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, req *milvuspb.GetMetricsRequest, option ...grpc.CallOption) (*milvuspb.GetMetricsResponse, error) {
-		nodeID = UniqueID(100)
-
-		nodeInfos := metricsinfo.DataNodeInfos{
-			BaseComponentInfos: metricsinfo.BaseComponentInfos{
-				Name: metricsinfo.ConstructComponentName(typeutil.IndexNodeRole, nodeID),
-				ID:   nodeID,
-			},
-		}
-		resp, err := metricsinfo.MarshalComponentInfos(nodeInfos)
-		if err != nil {
-			return &milvuspb.GetMetricsResponse{
-				Status:        merr.Status(err),
-				ComponentName: metricsinfo.ConstructComponentName(typeutil.IndexNodeRole, nodeID),
-			}, nil
-		}
-
-		return &milvuspb.GetMetricsResponse{
-			Status:        merr.Success(),
-			Response:      resp,
-			ComponentName: metricsinfo.ConstructComponentName(typeutil.IndexNodeRole, nodeID),
-		}, nil
-	})
-	info, err = svr.getIndexNodeMetrics(ctx, req, dn)
-
-	assert.NoError(t, err)
-	assert.False(t, info.HasError)
-	assert.Equal(t, metricsinfo.ConstructComponentName(typeutil.IndexNodeRole, 100), info.Name)
 }
 
 func TestGetSyncTaskMetrics(t *testing.T) {
@@ -467,8 +397,9 @@ func TestGetChannelsJSON(t *testing.T) {
 		nodeManager.EXPECT().GetClientIDs().Return([]int64{1})
 		svr.nodeManager = nodeManager
 
-		svr.meta = &meta{channelCPs: newChannelCps()}
-		svr.meta.channelCPs.checkpoints["channel1"] = &msgpb.MsgPosition{Timestamp: 1000}
+		store := metacache.NewMetaStore(nil)
+		store.LoadChannelCheckpoints(map[string]*msgpb.MsgPosition{"channel1": {Timestamp: 1000}})
+		svr.meta = &meta.Meta{MetaStore: store}
 
 		actualJSON, err := svr.getChannelsJSON(context.TODO(), req)
 		assert.NoError(t, err)
@@ -500,7 +431,7 @@ func TestGetChannelsJSON(t *testing.T) {
 		nodeManager.EXPECT().GetClientIDs().Return([]int64{1})
 		svr.nodeManager = nodeManager
 
-		svr.meta = &meta{channelCPs: newChannelCps()}
+		svr.meta = meta.NewEmptyTestMeta()
 
 		actualJSON, err := svr.getChannelsJSON(ctx, req)
 		assert.Error(t, err)
@@ -524,7 +455,7 @@ func TestGetChannelsJSON(t *testing.T) {
 		nodeManager.EXPECT().GetClientIDs().Return([]int64{1})
 		svr.nodeManager = nodeManager
 
-		svr.meta = &meta{channelCPs: newChannelCps()}
+		svr.meta = meta.NewEmptyTestMeta()
 
 		actualJSON, err := svr.getChannelsJSON(ctx, req)
 		assert.Error(t, err)
@@ -548,7 +479,7 @@ func TestGetChannelsJSON(t *testing.T) {
 		nodeManager.EXPECT().GetClientIDs().Return([]int64{1})
 		svr.nodeManager = nodeManager
 
-		svr.meta = &meta{channelCPs: newChannelCps()}
+		svr.meta = meta.NewEmptyTestMeta()
 
 		expectedJSON := "null"
 		actualJSON, err := svr.getChannelsJSON(ctx, req)
@@ -567,21 +498,19 @@ func TestGetDistJSON(t *testing.T) {
 		req := &milvuspb.GetMetricsRequest{}
 		ctx := context.Background()
 
-		svr.meta = &meta{
-			segments: &SegmentsInfo{
-				segments: map[int64]*SegmentInfo{
-					1: {
-						SegmentInfo: &datapb.SegmentInfo{
-							ID:            1,
-							CollectionID:  1,
-							PartitionID:   1,
-							InsertChannel: "channel1",
-							Level:         datapb.SegmentLevel_L1,
-							State:         commonpb.SegmentState_Flushed,
-						},
+		svr.meta = &meta.Meta{
+			Segments: meta.NewSegmentsInfoWithSegments(map[int64]*meta.SegmentInfo{
+				1: {
+					SegmentInfo: &datapb.SegmentInfo{
+						ID:            1,
+						CollectionID:  1,
+						PartitionID:   1,
+						InsertChannel: "channel1",
+						Level:         datapb.SegmentLevel_L1,
+						State:         commonpb.SegmentState_Flushed,
 					},
 				},
-			},
+			}),
 		}
 
 		segments := []*metricsinfo.Segment{
@@ -610,7 +539,8 @@ func TestGetDistJSON(t *testing.T) {
 		req := &milvuspb.GetMetricsRequest{}
 		ctx := context.Background()
 
-		svr.meta = &meta{segments: &SegmentsInfo{segments: map[int64]*SegmentInfo{}}}
+		metricsStore := metacache.NewMetaStore(nil)
+		svr.meta = &meta.Meta{Segments: meta.NewSegmentsInfo(metricsStore), MetaStore: metricsStore}
 		expectedJSON := "{}"
 		actualJSON := svr.getDistJSON(ctx, req)
 		assert.Equal(t, expectedJSON, actualJSON)
@@ -638,22 +568,22 @@ func TestServer_getSegmentsJSON(t *testing.T) {
 	})
 	segIndexes.Insert(1000, segIdx0)
 	s := &Server{
-		meta: &meta{
-			segments: &SegmentsInfo{
-				segments: map[int64]*SegmentInfo{
-					1: {
-						SegmentInfo: &datapb.SegmentInfo{
-							ID:            1,
-							CollectionID:  1,
-							PartitionID:   2,
-							InsertChannel: "channel1",
-						},
+		meta: &meta.Meta{
+			Segments: meta.NewSegmentsInfoWithSegments(map[int64]*meta.SegmentInfo{
+				1: {
+					SegmentInfo: &datapb.SegmentInfo{
+						ID:            1,
+						CollectionID:  1,
+						PartitionID:   2,
+						InsertChannel: "channel1",
 					},
 				},
-			},
-			indexMeta: &indexMeta{
-				segmentIndexes: segIndexes,
-				indexes: map[UniqueID]map[UniqueID]*model.Index{
+			}),
+		},
+		domainMetas: domainMetas{
+			indexMeta: &index.IndexMeta{
+				SegmentIndexes: segIndexes,
+				Indexes: map[UniqueID]map[UniqueID]*model.Index{
 					1: {
 						10: &model.Index{
 							CollectionID: 1,

@@ -97,11 +97,13 @@ func NewClient(etcdCli *clientv3.Client) Client {
 		)
 	})
 	assignmentService := lazygrpc.WithServiceCreator(conn, streamingpb.NewStreamingCoordAssignmentServiceClient)
-	assignmentServiceImpl := assignment.NewAssignmentService(assignmentService)
+	sessions := resolver.NewSessionBuilder(etcdCli, discoverer.OptSDPrefix(sessionutil.GetSessionPrefixByRole(typeutil.StreamingNodeRole)+"-"), discoverer.OptSDVersionRange(">=2.6.0-dev"))
+	assignmentServiceImpl := assignment.NewAssignmentService(assignmentService, sessions.Resolver())
 	broadcastService := lazygrpc.WithServiceCreator(conn, streamingpb.NewStreamingCoordBroadcastServiceClient)
 	return &clientImpl{
 		conn:              conn,
 		rb:                rb,
+		sessions:          sessions,
 		assignmentService: assignmentServiceImpl,
 		broadcastService:  broadcast.NewGRPCBroadcastService(broadcastService),
 	}
@@ -144,13 +146,13 @@ func getDialOptions(rb resolver.Builder) []grpc.DialOption {
 			mlog.UnaryClientInterceptor(),
 			otelgrpc.UnaryClientInterceptor(tracer.GetInterceptorOpts()...),
 			interceptor.ClusterInjectionUnaryClientInterceptor(),
-			streamingserviceinterceptor.NewStreamingServiceUnaryClientInterceptor(),
+			streamingserviceinterceptor.NewServiceUnaryClientInterceptor(),
 		),
 		grpc.WithChainStreamInterceptor(
 			mlog.StreamClientInterceptor(),
 			otelgrpc.StreamClientInterceptor(tracer.GetInterceptorOpts()...),
 			interceptor.ClusterInjectionStreamClientInterceptor(),
-			streamingserviceinterceptor.NewStreamingServiceStreamClientInterceptor(),
+			streamingserviceinterceptor.NewServiceStreamClientInterceptor(),
 		),
 		grpc.WithReturnConnectionError(),
 		grpc.WithDefaultServiceConfig(string(defaultServiceConfigJSON)),

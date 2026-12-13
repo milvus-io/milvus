@@ -32,10 +32,11 @@ func Init() {
 	c, _ := kvfactory.GetEtcdAndPath()
 	// init and select wal name
 	util.InitAndSelectWALName()
-	// register cipher for cipher message
-	if hookutil.IsClusterEncryptionEnabled() {
-		message.RegisterCipher(hookutil.GetCipher())
-	}
+	// Register a lazy cipher provider instead of loading the plugin eagerly.
+	// Cold-loading the cipher plugin accesses etcd and KMS (and starts rotation/
+	// polling loops on coordinator roles), so a standby server such as MixCoord
+	// must not load it before becoming active.
+	message.RegisterCipherProvider(hookutil.GetCipher)
 	singleton = newWALAccesser(c)
 }
 
@@ -114,6 +115,9 @@ type ReadOption struct {
 // AnalyzerClient exposes analyzer execution through the streaming WAL entry.
 type AnalyzerClient interface {
 	RunAnalyzer(context.Context, *streamingpb.StreamingNodeRunAnalyzerRequest) (*streamingpb.StreamingNodeRunAnalyzerResponse, error)
+
+	// ValidateAnalyzer prepares file resources and validates configs without a collection.
+	ValidateAnalyzer(context.Context, *streamingpb.StreamingNodeValidateAnalyzerRequest) (*streamingpb.StreamingNodeValidateAnalyzerResponse, error)
 }
 
 // Scanner is the interface for reading records from the wal.
@@ -160,15 +164,6 @@ type Balancer interface {
 	// GetFrozenNodeIDs returns the frozen node ids.
 	GetFrozenNodeIDs(ctx context.Context) ([]int64, error)
 
-	// IsRebalanceSuspended returns whether the rebalance of the wal is suspended.
-	IsRebalanceSuspended(ctx context.Context) (bool, error)
-
-	// SuspendRebalance suspends the rebalance of the wal.
-	SuspendRebalance(ctx context.Context) error
-
-	// ResumeRebalance resumes the rebalance of the wal.
-	ResumeRebalance(ctx context.Context) error
-
 	// FreezeNodeIDs freezes the streaming node.
 	// The wal will not be assigned to the frozen nodes and the wal will be removed from the frozen nodes.
 	FreezeNodeIDs(ctx context.Context, nodeIDs []int64) error
@@ -179,11 +174,15 @@ type Balancer interface {
 
 // WALAccesser is the interfaces to interact with the milvus write ahead log.
 type WALAccesser interface {
+	// TransformLogStreamManager returns independently closeable transform streams.
+	TransformLogStreamManager() wal.TransformLogStreamManager
+	QueryViewClient() QueryViewClient
+
 	// AnalyzerClient returns the analyzer domain client backed by streaming discovery.
 	AnalyzerClient() AnalyzerClient
 
-	// ForwardService returns the forward service of the wal.
-	ForwardService() ForwardService
+	// SchemaClient returns schema access backed by streaming discovery.
+	SchemaClient() SchemaClient
 
 	// Replicate returns the replicate service of the wal.
 	Replicate() ReplicateService
@@ -223,14 +222,6 @@ type WALAccesser interface {
 }
 
 type Local interface {
-	// GetLatestMVCCTimestampIfLocal gets the latest mvcc timestamp of the vchannel.
-	// If the wal is located at remote, it will return 0, error.
-	GetLatestMVCCTimestampIfLocal(ctx context.Context, vchannel string) (uint64, error)
-
-	// PrepareReleaseManualFlushIfLocal prepares process-local release handoff.
-	// If the wal is located at remote, it will return false, error.
-	PrepareReleaseManualFlushIfLocal(ctx context.Context, collectionID int64, vchannel string, releaseSegmentIDs []int64) (bool, error)
-
 	// GetMetricsIfLocal gets the metrics of the local wal.
 	// It will only return the metrics of the local wal but not the remote wal.
 	GetMetricsIfLocal(ctx context.Context) (*types.StreamingNodeMetrics, error)
@@ -239,7 +230,8 @@ type Local interface {
 // Broadcast is the interface for writing broadcast message into the wal.
 type Broadcast interface {
 	// Ack acknowledges a broadcast message at the specified vchannel.
-	// It must be called after the message is comsumed by the unique-consumer.
-	// It will only return error when the ctx is canceled.
+	// It must be called after the message is consumed by the unique-consumer.
+	// It uses the caller's context and does not retry internally.
+	// The consumer controls timeouts and retries after errors.
 	Ack(ctx context.Context, msg message.ImmutableMessage) error
 }

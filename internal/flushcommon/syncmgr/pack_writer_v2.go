@@ -18,11 +18,12 @@ package syncmgr
 
 import (
 	"context"
-	"encoding/base64"
+	"fmt"
 	"math"
 
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/apache/arrow/go/v17/arrow/memory"
+	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
@@ -44,6 +45,7 @@ import (
 
 type BulkPackWriterV2 struct {
 	*BulkPackWriter
+
 	bufferSize          int64
 	multiPartUploadSize int64
 
@@ -64,8 +66,7 @@ func (bw *BulkPackWriterV2) PreparedStats() *metacache.SegmentStats {
 // untouched, mutated only by SyncTask.Run (via the installed preparedStats)
 // after the DataCoord ack. The clone is stashed as preparedStats and its
 // Publish() returned to DataCoord, so the two are one object. Shared by V2 and
-// the embedding V3 writer; only the statsBlobSize source differs (V2 sums the
-// returned stats/bm25 arrays, V3 tracks bw.statsBlobSize). digested is false for
+// the embedding V3 writer, which also provides measured field sizes. digested is false for
 // an empty sync, where the publish returns the segment's prior cumulative value.
 func (bw *BulkPackWriterV2) finalizeStats(
 	pack *SyncPack,
@@ -73,6 +74,7 @@ func (bw *BulkPackWriterV2) finalizeStats(
 	inserts map[int64]*datapb.FieldBinlog,
 	deltas *datapb.FieldBinlog,
 	statsBlobSize int64,
+	fieldSizes *datapb.FieldLogicalSizes,
 ) (*datapb.Statistics, error) {
 	seg, ok := bw.metaCache.GetSegmentByID(pack.segmentID)
 	if !ok {
@@ -80,7 +82,7 @@ func (bw *BulkPackWriterV2) finalizeStats(
 	}
 	clone := seg.Statistics().Clone()
 	if digested {
-		clone.Digest(inserts, deltas, statsBlobSize, pack.batchRows, pack.tsFrom, pack.tsTo)
+		clone.DigestWithFieldSizes(inserts, deltas, statsBlobSize, pack.batchRows, pack.tsFrom, pack.tsTo, fieldSizes)
 	}
 	bw.preparedStats = clone
 	return clone.Publish(), nil
@@ -151,7 +153,7 @@ func (bw *BulkPackWriterV2) Write(ctx context.Context, pack *SyncPack) (
 		}
 	}
 
-	segmentStats, err = bw.finalizeStats(pack, digested, inserts, deltas, statsBlobSize)
+	segmentStats, err = bw.finalizeStats(pack, digested, inserts, deltas, statsBlobSize, nil)
 	return
 }
 
@@ -172,24 +174,11 @@ func (bw *BulkPackWriterV2) getBucketName() string {
 	return paramtable.Get().MinioCfg.BucketName.GetValue()
 }
 
-func (bw *BulkPackWriterV2) getPluginContext(collectionID int64) *indexcgopb.StoragePluginContext {
-	if !hookutil.IsClusterEncryptionEnabled() {
-		return nil
+func (bw *BulkPackWriterV2) getPluginContext(pack *SyncPack) (*indexcgopb.StoragePluginContext, error) {
+	if pack.pluginContext != nil {
+		return pack.pluginContext, nil
 	}
-	ez := hookutil.GetEzByCollProperties(bw.schema.GetProperties(), collectionID)
-	if ez == nil {
-		return nil
-	}
-	unsafe := hookutil.GetCipher().GetUnsafeKey(ez.EzID, ez.CollectionID)
-	if len(unsafe) == 0 {
-		return nil
-	}
-
-	return &indexcgopb.StoragePluginContext{
-		EncryptionZoneId: ez.EzID,
-		CollectionId:     ez.CollectionID,
-		EncryptionKey:    base64.StdEncoding.EncodeToString(unsafe),
-	}
+	return hookutil.GetCollectionPluginContext(bw.schema.GetProperties(), pack.collectionID)
 }
 
 func (bw *BulkPackWriterV2) getTsRange(rec storage.Record) (tsFrom, tsTo uint64) {
@@ -221,27 +210,53 @@ func (bw *BulkPackWriterV2) writeInserts(ctx context.Context, pack *SyncPack) (m
 	defer rec.Release()
 
 	tsFrom, tsTo := bw.getTsRange(rec)
-	pluginContextPtr := bw.getPluginContext(pack.collectionID)
-
-	// Allocate logIDs once, before the retry loop. writeInsertsIntoStorage builds the
-	// actual writer and performs the IO; retries must only repeat the IO, never draw
-	// fresh IDs from the task's fixed IDRange.
-	paths, err := bw.allocInsertLogPaths(pack)
-	if err != nil {
-		return nil, "", err
+	if pack.pluginContext == nil {
+		if ez := hookutil.GetEzByCollProperties(bw.schema.GetProperties(), pack.collectionID); ez != nil && !hookutil.IsClusterEncryptionEnabled() {
+			return nil, "", merr.WrapErrServiceUnavailable(fmt.Sprintf("cipher plugin is not enabled for ezID=%d, collectionID=%d", ez.EzID, ez.CollectionID))
+		}
 	}
 
-	var logs map[int64]*datapb.FieldBinlog
-	var manifestPath string
+	var (
+		pluginContextPtr      *indexcgopb.StoragePluginContext
+		pluginContextResolved bool
+		paths                 []string
+		logs                  map[int64]*datapb.FieldBinlog
+		manifestPath          string
+	)
 
 	if err := retry.Do(ctx, func() error {
 		var err error
+		if !pluginContextResolved {
+			pluginContextPtr, err = bw.getPluginContext(pack)
+			if err != nil {
+				mlog.Warn(ctx, "failed to get plugin context for insert write",
+					mlog.FieldCollectionID(pack.collectionID),
+					mlog.FieldSegmentID(pack.segmentID),
+					mlog.Err(err))
+				if !merr.IsRetryableErr(err) && !merr.IsCanceledOrTimeout(err) {
+					return retry.Unrecoverable(err)
+				}
+				return err
+			}
+			pluginContextResolved = true
+		}
+		// Allocate logIDs once after resolving encryption context. Retried
+		// storage writes reuse the same paths instead of consuming fresh IDs.
+		if paths == nil {
+			paths, err = bw.allocInsertLogPaths(pack)
+			if err != nil {
+				return retry.Unrecoverable(err)
+			}
+		}
 		logs, manifestPath, err = bw.writeInsertsIntoStorage(ctx, pluginContextPtr, pack, rec, tsFrom, tsTo, paths)
 		if err != nil {
 			mlog.Warn(ctx, "failed to write inserts into storage",
 				mlog.FieldCollectionID(pack.collectionID),
 				mlog.FieldSegmentID(pack.segmentID),
 				mlog.Err(err))
+			if pack.pluginContext != nil && (errors.Is(err, merr.ErrSegcoreUnsupported) || errors.Is(err, merr.ErrServiceUnimplemented)) {
+				return retry.Unrecoverable(err)
+			}
 			return err
 		}
 		return nil
@@ -251,9 +266,9 @@ func (bw *BulkPackWriterV2) writeInserts(ctx context.Context, pack *SyncPack) (m
 	return logs, manifestPath, nil
 }
 
-// allocInsertLogPaths reserves exactly one logID per column group for the whole write. It
-// is deliberately called outside retry.Do: a retried storage write must reuse the same
-// paths instead of consuming a fresh logID on every attempt.
+// allocInsertLogPaths reserves exactly one logID per column group for the whole write.
+// Callers reserve paths once after resolving the encryption context and reuse them
+// across storage write retries instead of consuming a fresh logID on every attempt.
 func (bw *BulkPackWriterV2) allocInsertLogPaths(pack *SyncPack) ([]string, error) {
 	paths := make([]string, 0, len(bw.columnGroups))
 	for _, columnGroup := range bw.columnGroups {
@@ -310,6 +325,7 @@ func (bw *BulkPackWriterV2) writeInsertsIntoStorage(_ context.Context,
 		return nil, "", err
 	}
 	// workaround to store row num
+	validElementCounts, _ := storage.CollectVectorArrayValidElements(bw.schema, rec, nil, nil)
 	for _, columnGroup := range columnGroups {
 		columnGroupID := columnGroup.GroupID
 		logs[columnGroupID] = &datapb.FieldBinlog{
@@ -324,6 +340,8 @@ func (bw *BulkPackWriterV2) writeInsertsIntoStorage(_ context.Context,
 					TimestampFrom:   tsFrom,
 					TimestampTo:     tsTo,
 					FieldNullCounts: getFieldNullCounts(columnGroup),
+					FieldValidElementCounts: storage.ColumnGroupValidElementCounts(
+						columnGroup, validElementCounts),
 				},
 			},
 		}

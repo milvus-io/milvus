@@ -40,6 +40,8 @@ import (
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/proxy"
+	"github.com/milvus-io/milvus/internal/proxy/accesslog"
+	"github.com/milvus-io/milvus/internal/proxy/accesslog/info"
 	"github.com/milvus-io/milvus/internal/proxy/privilege"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -252,6 +254,64 @@ func newRESTV1ServerForRBACTest(t *testing.T, pxy types.ProxyComponent) *gin.Eng
 	return ginHandler
 }
 
+func TestRESTV1ColdSearchAccessLog(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	for _, key := range []string{params.CommonCfg.AuthorizationEnabled.Key, params.QuotaConfig.QuotaAndLimitsEnabled.Key} {
+		require.NoError(t, params.Save(key, "false"))
+		t.Cleanup(func() { params.Reset(key) })
+	}
+	accesslog.InitAccessLogger(params)
+	formatters := params.ProxyCfg.AccessLog.Formatter.GetValue()
+
+	for _, tc := range []struct {
+		request   *http.Request
+		formatter string
+	}{
+		{genQueryRequest(), "query"},
+		{genGetRequest(), "query"},
+		{httptest.NewRequest(http.MethodPost, versional(VectorSearchPath),
+			strings.NewReader(`{"collectionName":"book","vector":[0.1,0.2]}`)), "search"},
+	} {
+		path := tc.request.URL.Path
+		t.Run(path, func(t *testing.T) {
+			mp := mocks.NewMockProxy(t)
+			if path == versional(VectorGetPath) {
+				mp.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(&DefaultDescCollectionResp, nil).Once()
+			}
+			if tc.formatter == "search" {
+				mp.EXPECT().Search(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, _ *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+					accesslog.SetColdSearch(ctx, true)
+					return &milvuspb.SearchResults{Status: &StatusSuccess, Results: &schemapb.SearchResultData{}}, nil
+				}).Once()
+			} else {
+				mp.EXPECT().Query(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, _ *milvuspb.QueryRequest) (*milvuspb.QueryResults, error) {
+					accesslog.SetColdSearch(ctx, true)
+					return &milvuspb.QueryResults{Status: &StatusSuccess}, nil
+				}).Once()
+			}
+
+			var accessInfo info.AccessInfo
+			router := gin.New()
+			router.Use(func(c *gin.Context) {
+				c.Set(ContextUsername, "")
+				c.Next()
+				value, _ := c.Get(accesslog.ContextLogKey)
+				accessInfo = value.(info.AccessInfo)
+			}, accesslog.AccessLogMiddleware)
+			NewHandlersV1(mp).RegisterRoutesToV1(router.Group(URIPrefixV1))
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, tc.request)
+
+			require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+			require.Equal(t, path, accessInfo.MethodNameForFormatter())
+			require.Contains(t, paramtable.ParseAsStings(formatters[tc.formatter+".methods"]), path)
+			formatter := accesslog.NewFormatter(formatters[tc.formatter+".format"])
+			require.Contains(t, formatter.Format(accessInfo), "[is_cold_search: true]")
+		})
+	}
+}
+
 // TestRESTV1AliasRBAC guards the alias-resolution wiring of the REST v1
 // authorization path (see TestRESTV2AliasRBAC for the shared rationale).
 func TestRESTV1AliasRBAC(t *testing.T) {
@@ -277,11 +337,11 @@ func TestRESTV1AliasRBAC(t *testing.T) {
 
 	privCache := privilege.GetPrivilegeCache()
 	require.NotNil(t, privCache)
-	require.NoError(t, privCache.RefreshPolicyInfo(typeutil.CacheOp{
+	require.NoError(t, privCache.RefreshPolicyInfo(context.Background(), typeutil.CacheOp{
 		OpType: typeutil.CacheGrantPrivilege,
 		OpKey:  funcutil.PolicyForPrivilege(role, commonpb.ObjectType_Collection.String(), realCol, commonpb.ObjectPrivilege_PrivilegeQuery.String(), util.DefaultDBName),
 	}))
-	require.NoError(t, privCache.RefreshPolicyInfo(typeutil.CacheOp{
+	require.NoError(t, privCache.RefreshPolicyInfo(context.Background(), typeutil.CacheOp{
 		OpType: typeutil.CacheAddUserToRole,
 		OpKey:  funcutil.EncodeUserRoleCache(username, role),
 	}))
@@ -334,11 +394,11 @@ func TestRESTV1AliasRBAC_GrantOnAliasStringDenied(t *testing.T) {
 
 	privCache := privilege.GetPrivilegeCache()
 	require.NotNil(t, privCache)
-	require.NoError(t, privCache.RefreshPolicyInfo(typeutil.CacheOp{
+	require.NoError(t, privCache.RefreshPolicyInfo(context.Background(), typeutil.CacheOp{
 		OpType: typeutil.CacheGrantPrivilege,
 		OpKey:  funcutil.PolicyForPrivilege(role, commonpb.ObjectType_Collection.String(), alias, commonpb.ObjectPrivilege_PrivilegeQuery.String(), util.DefaultDBName),
 	}))
-	require.NoError(t, privCache.RefreshPolicyInfo(typeutil.CacheOp{
+	require.NoError(t, privCache.RefreshPolicyInfo(context.Background(), typeutil.CacheOp{
 		OpType: typeutil.CacheAddUserToRole,
 		OpKey:  funcutil.EncodeUserRoleCache(username, role),
 	}))
@@ -713,69 +773,6 @@ func genGetRequest() *http.Request {
 	bodyReader := bytes.NewReader(jsonBody)
 	req := httptest.NewRequest(http.MethodPost, versional(VectorGetPath), bodyReader)
 	return req
-}
-
-func TestRESTV1ForwardsRLSFields(t *testing.T) {
-	paramtable.Init()
-	require.NoError(t, paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false"))
-	t.Cleanup(func() {
-		require.NoError(t, paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key))
-	})
-
-	matchesRLS := func(req interface {
-		GetRlsPrincipal() string
-		GetSkipRls() bool
-	},
-	) bool {
-		return req.GetRlsPrincipal() == "alice" && req.GetSkipRls()
-	}
-	mp := mocks.NewMockProxy(t)
-	mp.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(&DefaultDescCollectionResp, nil).Times(4)
-	mp.EXPECT().Query(mock.Anything, mock.MatchedBy(func(req *milvuspb.QueryRequest) bool {
-		return matchesRLS(req)
-	})).Return(&milvuspb.QueryResults{Status: &StatusSuccess}, nil).Twice()
-	mp.EXPECT().Delete(mock.Anything, mock.MatchedBy(func(req *milvuspb.DeleteRequest) bool {
-		return matchesRLS(req)
-	})).Return(&milvuspb.MutationResult{Status: &StatusSuccess}, nil).Once()
-	mp.EXPECT().Insert(mock.Anything, mock.MatchedBy(func(req *milvuspb.InsertRequest) bool {
-		return matchesRLS(req)
-	})).Return(&milvuspb.MutationResult{
-		Status: &StatusSuccess, IDs: genIDs(schemapb.DataType_Int64), InsertCnt: 1,
-	}, nil).Once()
-	mp.EXPECT().Upsert(mock.Anything, mock.MatchedBy(func(req *milvuspb.UpsertRequest) bool {
-		return matchesRLS(req)
-	})).Return(&milvuspb.MutationResult{
-		Status: &StatusSuccess, IDs: genIDs(schemapb.DataType_Int64), UpsertCnt: 1,
-	}, nil).Once()
-	mp.EXPECT().Search(mock.Anything, mock.MatchedBy(func(req *milvuspb.SearchRequest) bool {
-		return matchesRLS(req)
-	})).Return(&milvuspb.SearchResults{
-		Status: &StatusSuccess, Results: &schemapb.SearchResultData{},
-	}, nil).Once()
-
-	engine := initHTTPServer(mp, false)
-	send := func(path, body string) {
-		t.Helper()
-		w := httptest.NewRecorder()
-		engine.ServeHTTP(w, httptest.NewRequest(http.MethodPost, versional(path), strings.NewReader(body)))
-		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
-	}
-	row := generateSearchResult(schemapb.DataType_Int64)[0]
-	data, err := json.Marshal(map[string]interface{}{
-		HTTPCollectionName: DefaultCollectionName,
-		HTTPReturnData:     row,
-		"rlsPrincipal":     "alice",
-		"skipRls":          true,
-	})
-	require.NoError(t, err)
-
-	send(VectorQueryPath, `{"collectionName":"book","filter":"book_id > 0","rlsPrincipal":"alice","skipRls":true}`)
-	send(VectorGetPath, `{"collectionName":"book","id":[1],"rlsPrincipal":"alice","skipRls":true}`)
-	send(VectorDeletePath, `{"collectionName":"book","filter":"book_id in [1]","rlsPrincipal":"alice","skipRls":true}`)
-	// Object-form data exercises the single-row Insert/Upsert fallback copies.
-	send(VectorInsertPath, string(data))
-	send(VectorUpsertPath, string(data))
-	send(VectorSearchPath, `{"collectionName":"book","vector":[0.1,0.2],"rlsPrincipal":"alice","skipRls":true}`)
 }
 
 func TestDelete(t *testing.T) {

@@ -88,6 +88,14 @@ func (plan *SearchPlan) HasTargetEntries() bool {
 	return bool(C.HasTargetEntries(plan.cSearchPlan))
 }
 
+// FeatureBits returns the execution feature bits the plan recorded across
+// every segment it ran on (featureusage.SetExecBits decodes them), or 0 when
+// the plan does not collect them. Read it after the searches finish and
+// before the plan is deleted.
+func (plan *SearchPlan) FeatureBits() uint64 {
+	return uint64(C.GetSearchPlanFeatureBits(plan.cSearchPlan))
+}
+
 func (plan *SearchPlan) delete() {
 	C.DeleteSearchPlan(plan.cSearchPlan)
 }
@@ -131,20 +139,17 @@ func NewSearchRequest(collection *CCollection, req *querypb.SearchRequest, place
 		return nil, merr.Wrap(err, "get fieldID from plan failed")
 	}
 
-	blobPtr := unsafe.Pointer(&placeholderGrp[0])
-	blobSize := C.int64_t(len(placeholderGrp))
-	var cPlaceholderGroup C.CPlaceholderGroup
-	status = C.ParsePlaceholderGroup(plan.cSearchPlan, blobPtr, blobSize, &cPlaceholderGroup)
-	if err := ConsumeCStatusIntoError(&status); err != nil {
+	group, err := plan.parsePlaceholderGroup(placeholderGrp)
+	if err != nil {
 		plan.delete()
-		return nil, merr.Wrap(err, "parser searchRequest failed")
+		return nil, err
 	}
 
 	cl := req.GetReq().GetConsistencyLevel()
 
 	return &SearchRequest{
 		plan:                  plan,
-		cPlaceholderGroup:     cPlaceholderGroup,
+		cPlaceholderGroup:     group,
 		msgID:                 req.GetReq().GetBase().GetMsgID(),
 		searchFieldID:         int64(fieldID),
 		mvccTimestamp:         req.GetReq().GetMvccTimestamp(),
@@ -154,6 +159,31 @@ func NewSearchRequest(collection *CCollection, req *querypb.SearchRequest, place
 		filterOnly:            req.GetFilterOnly(),
 		enableExprCache:       req.GetEnableExprCache(),
 	}, nil
+}
+
+func (plan *SearchPlan) parsePlaceholderGroup(blob []byte) (C.CPlaceholderGroup, error) {
+	var group C.CPlaceholderGroup
+	status := C.ParsePlaceholderGroup(plan.cSearchPlan, unsafe.Pointer(&blob[0]), C.int64_t(len(blob)), &group)
+	if err := ConsumeCStatusIntoError(&status); err != nil {
+		return nil, merr.Wrap(err, "parser searchRequest failed")
+	}
+	return group, nil
+}
+
+// WithPlaceholderGroup borrows the immutable plan and request metadata for
+// one scan. The callback may use the private placeholders until it returns.
+func (req *SearchRequest) WithPlaceholderGroup(blob []byte, visit func(*SearchRequest) error) error {
+	if len(blob) == 0 {
+		return merr.WrapErrParameterInvalidMsg("empty search vector placeholder")
+	}
+	group, err := req.plan.parsePlaceholderGroup(blob)
+	if err != nil {
+		return err
+	}
+	defer deletePlaceholderGroup(unsafe.Pointer(group))
+	scan := *req
+	scan.cPlaceholderGroup = group
+	return visit(&scan)
 }
 
 func (req *SearchRequest) GetNumOfQuery() int64 {
@@ -185,6 +215,14 @@ func (req *SearchRequest) EnableExprCache() bool {
 	return req.enableExprCache
 }
 
+// FeatureBits returns the execution feature bits of the request's plan.
+func (req *SearchRequest) FeatureBits() uint64 {
+	if req == nil || req.plan == nil {
+		return 0
+	}
+	return req.plan.FeatureBits()
+}
+
 func (req *SearchRequest) Delete() {
 	if req.plan != nil {
 		req.plan.delete()
@@ -199,6 +237,7 @@ type RetrievePlan struct {
 	msgID                 int64 // only used to debug.
 	maxLimitSize          int64
 	ignoreNonPk           bool
+	candidateMode         bool
 	consistencyLevel      commonpb.ConsistencyLevel
 	collectionTTL         typeutil.Timestamp
 	entityTTLPhysicalTime typeutil.Timestamp
@@ -232,12 +271,31 @@ func NewRetrievePlan(col *CCollection,
 	}, nil
 }
 
+// EnableCandidateMode prepares a candidate read before segment fan-out.
+// Candidate offsets remain complete; Grep limits text scanning separately.
+// The caller supplies the execution budget. The Query limit and projection
+// remain unchanged, including for subsequent explicit reads by offsets.
+func (plan *RetrievePlan) EnableCandidateMode() error {
+	status := C.SetRetrievePlanMode(plan.cRetrievePlan, C.RetrieveModeCandidates)
+	if err := ConsumeCStatusIntoError(&status); err != nil {
+		return merr.Wrap(err, "enable candidate retrieve mode")
+	}
+	plan.ignoreNonPk = true
+	plan.candidateMode = true
+	return nil
+}
+
+// IsCandidateMode reports whether Retrieve exports QueryScan offsets only.
+func (plan *RetrievePlan) IsCandidateMode() bool {
+	return plan.candidateMode
+}
+
 func (plan *RetrievePlan) ShouldIgnoreNonPk() bool {
 	return bool(C.ShouldIgnoreNonPk(plan.cRetrievePlan))
 }
 
 func (plan *RetrievePlan) SetIgnoreNonPk(ignore bool) {
-	plan.ignoreNonPk = ignore
+	plan.ignoreNonPk = ignore || plan.candidateMode
 }
 
 func (plan *RetrievePlan) SetTakeForOutputAllowed(allowed bool) {
@@ -246,6 +304,12 @@ func (plan *RetrievePlan) SetTakeForOutputAllowed(allowed bool) {
 
 func (plan *RetrievePlan) IsIgnoreNonPk() bool {
 	return plan.ignoreNonPk
+}
+
+// FeatureBits returns the execution feature bits the plan recorded across
+// every segment it ran on, or 0 when the plan does not collect them.
+func (plan *RetrievePlan) FeatureBits() uint64 {
+	return uint64(C.GetRetrievePlanFeatureBits(plan.cRetrievePlan))
 }
 
 func (plan *RetrievePlan) MsgID() int64 {

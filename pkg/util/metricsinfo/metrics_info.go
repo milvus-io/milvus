@@ -31,6 +31,12 @@ func UnmarshalComponentInfos(s string, infos ComponentInfos) error {
 	return json.Unmarshal([]byte(s), infos)
 }
 
+// NodeMemory is the node_memory response, in bytes.
+type NodeMemory struct {
+	Memory      uint64 `json:"memory"`
+	MemoryUsage uint64 `json:"memory_usage"`
+}
+
 // HardwareMetrics records the hardware information of nodes.
 type HardwareMetrics struct {
 	IP           string  `json:"ip"`
@@ -364,7 +370,9 @@ type DataCoordDist struct {
 
 // DataCoordConfiguration records the configuration of DataCoord.
 type DataCoordConfiguration struct {
-	SegmentMaxSize float64 `json:"segment_max_size"`
+	SegmentMaxSize                  float64 `json:"segment_max_size"`
+	ForceMergeDataNodeMemoryFactor  float64 `json:"force_merge_datanode_memory_factor"`
+	ForceMergeQueryNodeMemoryFactor float64 `json:"force_merge_querynode_memory_factor"`
 }
 
 type DataCoordIndexInfo struct {

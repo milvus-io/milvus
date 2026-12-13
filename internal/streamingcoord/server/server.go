@@ -32,14 +32,13 @@ type Server struct {
 	broadcastService  service.BroadcastService
 }
 
-// Init initializes the streamingcoord server.
-func (s *Server) Start(ctx context.Context, checker balancer.FileResourceChecker) (err error) {
+// Start initializes the streamingcoord server.
+func (s *Server) Start(ctx context.Context) (err error) {
 	s.logger.Info(ctx, "init streamingcoord...")
 	if err := s.initBasicComponent(ctx); err != nil {
 		s.logger.Warn(ctx, "init basic component of streamingcoord failed", mlog.Err(err))
 		return err
 	}
-	balance.SetFileResourceChecker(checker)
 	// Init all grpc service of streamingcoord server.
 	s.logger.Info(ctx, "streamingcoord initialized")
 	return nil
@@ -47,6 +46,10 @@ func (s *Server) Start(ctx context.Context, checker balancer.FileResourceChecker
 
 // initBasicComponent initialize all underlying dependency for streamingcoord.
 func (s *Server) initBasicComponent(ctx context.Context) (err error) {
+	if err := resource.Resource().TopologyCatalog().MigrateLegacyPChannels(ctx); err != nil {
+		s.logger.Warn(ctx, "migrate legacy PChannels failed", mlog.Err(err))
+		return err
+	}
 	futures := make([]*conc.Future[struct{}], 0)
 	futures = append(futures, conc.Go(func() (struct{}, error) {
 		s.logger.Info(ctx, "start recovery balancer...")

@@ -122,6 +122,38 @@ func TestBaseTaskQueue(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestDqTaskQueue_RemoveUnissuedTaskOnContextDone(t *testing.T) {
+	t.Run("remove queued task", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		queue := newDqTaskQueue(newMockTsoAllocator())
+		task := newMockDqlTask(ctx)
+
+		assert.NoError(t, queue.Enqueue(task))
+		assert.Equal(t, 1, queue.unissuedTasks.Len())
+
+		cancel()
+		assert.Error(t, task.WaitToFinish())
+		assert.True(t, queue.utEmpty())
+		assert.Nil(t, queue.getTaskByReqID(task.ID()))
+	})
+
+	t.Run("popped task is unchanged", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		queue := newDqTaskQueue(newMockTsoAllocator())
+		poppedTask := newMockDqlTask(ctx)
+		queuedTask := newDefaultMockDqlTask()
+
+		assert.NoError(t, queue.Enqueue(poppedTask))
+		assert.NoError(t, queue.Enqueue(queuedTask))
+		assert.Same(t, poppedTask, queue.PopUnissuedTask())
+
+		cancel()
+		assert.Error(t, poppedTask.WaitToFinish())
+		assert.Equal(t, 1, queue.unissuedTasks.Len())
+		assert.Same(t, queuedTask, queue.FrontUnissuedTask())
+	})
+}
+
 func TestDdTaskQueue(t *testing.T) {
 	var err error
 	var unissuedTask taskmodel.Task
@@ -519,6 +551,32 @@ func TestBaseTaskQueue_EnqueueFastFailBeforeAlloc(t *testing.T) {
 	}
 	assert.Equal(t, int64(0), blocking.calls.Load(),
 		"Enqueue must not reach the TSO allocator when the queue is already full")
+}
+
+// TestBaseTaskQueue_EnqueueCanceledContextBeforeAlloc verifies that a task
+// whose request ctx is already canceled is rejected with the ctx error before
+// any timestamp or id allocation, and never occupies a queue slot.
+func TestBaseTaskQueue_EnqueueCanceledContextBeforeAlloc(t *testing.T) {
+	blocking := &blockingTsoAllocator{}
+	queue := newBaseTaskQueue(blocking)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- queue.Enqueue(newMockTask(ctx))
+	}()
+
+	select {
+	case err := <-done:
+		assert.ErrorIs(t, err, context.Canceled)
+	case <-time.After(2 * time.Second):
+		t.Fatalf("Enqueue did not reject the canceled task; reached blocking TSO allocator")
+	}
+	assert.Equal(t, int64(0), blocking.calls.Load(),
+		"Enqueue must not allocate a timestamp for a canceled task")
+	assert.Equal(t, 0, queue.unissuedTasks.Len())
 }
 
 // TestBaseTaskQueue_NotifierCoalesces verifies that utBufChan is an edge-

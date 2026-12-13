@@ -51,7 +51,7 @@ func TestPackedManifestRecordWriter_CloseWithoutWrite(t *testing.T) {
 	w, err := newPackedManifestRecordWriter(1, 2, 3, schema,
 		ChunkedBlobsWriter(func(_ []*Blob) error { return nil }),
 		allocator.NewLocalAllocator(1, 1<<20),
-		1024, 0, 0, nil, cfg, nil, false, "")
+		1024, 0, 0, nil, cfg, nil, false, "", nil)
 	require.NoError(t, err)
 
 	// No Write before Close. The internal `writer` field stays nil so
@@ -60,6 +60,7 @@ func TestPackedManifestRecordWriter_CloseWithoutWrite(t *testing.T) {
 
 	_, statsLog, _, manifestPath, _ := w.GetLogs()
 	assert.Empty(t, manifestPath, "no Write means no manifest should be produced")
+	assert.Nil(t, w.GetFieldLogicalSizes())
 	assert.Nil(t, statsLog, "no Write means no statsLog should be produced")
 }
 
@@ -79,7 +80,7 @@ func TestPackedTextManifestRecordWriter_CloseWithoutWrite(t *testing.T) {
 	w, err := NewPackedTextManifestRecordWriter(1, 2, 3, schema,
 		ChunkedBlobsWriter(func(_ []*Blob) error { return nil }),
 		allocator.NewLocalAllocator(1, 1<<20),
-		1024, 0, 0, nil, cfg, nil, "")
+		1024, 0, 0, nil, cfg, nil, nil, "", nil)
 	require.NoError(t, err)
 
 	// No Write before Close. The text writer's nil-handling path must
@@ -88,6 +89,7 @@ func TestPackedTextManifestRecordWriter_CloseWithoutWrite(t *testing.T) {
 
 	_, _, _, manifestPath, _ := w.GetLogs()
 	assert.Empty(t, manifestPath, "no Write means no manifest should be produced")
+	assert.Nil(t, w.GetFieldLogicalSizes())
 }
 
 func TestPackedTextManifestRecordWriter_AppendsV3StatsToManifest(t *testing.T) {
@@ -101,7 +103,7 @@ func TestPackedTextManifestRecordWriter_AppendsV3StatsToManifest(t *testing.T) {
 	w, err := NewPackedTextManifestRecordWriter(collectionID, partitionID, segmentID, schema,
 		ChunkedBlobsWriter(func(_ []*Blob) error { return nil }),
 		allocator.NewLocalAllocator(1000, 1<<20),
-		1024, 0, 0, nil, cfg, nil, "")
+		1024, 0, 0, nil, cfg, nil, nil, "", nil)
 	require.NoError(t, err)
 
 	value := &Value{
@@ -111,8 +113,17 @@ func TestPackedTextManifestRecordWriter_AppendsV3StatsToManifest(t *testing.T) {
 	}
 	rec, err := ValueSerializer([]*Value{value}, schema)
 	require.NoError(t, err)
+	defer rec.Release()
 	require.NoError(t, w.Write(rec))
+	require.Nil(t, w.GetFieldLogicalSizes())
 	require.NoError(t, w.Close())
+	sizes := w.GetFieldLogicalSizes()
+	require.EqualValues(t, 1, sizes.GetRowCount())
+	requireLogicalSize(t, sizes.Fields[common.RowIDField], 8, 0)
+	requireLogicalSize(t, sizes.Fields[common.TimeStampField], 8, 0)
+	requireLogicalSize(t, sizes.Fields[100], 1, 0)
+	requireLogicalSize(t, sizes.Fields[101], 7, 0) // function input "varchar"
+	requireLogicalSize(t, sizes.Fields[102], 8, 0) // one BM25 sparse pair
 
 	_, statsLog, bm25Logs, manifestPath, _ := w.GetLogs()
 	require.NotEmpty(t, manifestPath)
@@ -139,6 +150,30 @@ func TestPackedTextManifestRecordWriter_AppendsV3StatsToManifest(t *testing.T) {
 
 	assert.Nil(t, statsLog, "V3 manifest stats must not be returned as legacy PK statslog")
 	assert.Empty(t, bm25Logs, "V3 manifest stats must not be returned as legacy BM25 statslog")
+}
+
+func TestPackedManifestRecordWriter_FailedCloseFieldLogicalSizes(t *testing.T) {
+	schema := genCollectionSchemaWithBM25()
+	rec, err := ValueSerializer([]*Value{{PK: NewVarCharPrimaryKey("0"), Value: genRowWithBM25(0)}}, schema)
+	require.NoError(t, err)
+	defer rec.Release()
+	for _, stage := range []string{"write_stats", "commit_manifest"} {
+		t.Run(stage, func(t *testing.T) {
+			cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: t.TempDir()}
+			w, err := newPackedManifestRecordWriter(1, 2, 3, schema, nil, allocator.NewLocalAllocator(1, 1<<20),
+				1024, 0, 0, nil, cfg, nil, false, "parquet", nil)
+			require.NoError(t, err)
+			require.NoError(t, w.Write(rec))
+			requireLogicalSize(t, w.writer.GetFieldLogicalSizes().Fields[102], 8, 0)
+			if stage == "write_stats" {
+				defer mockey.Mock(packed.WriteFile).Return(merr.ErrServiceUnavailable).Build().UnPatch()
+			} else {
+				defer mockey.Mock(packed.CommitManifestUpdates).Return("", merr.ErrServiceUnavailable).Build().UnPatch()
+			}
+			require.ErrorIs(t, w.Close(), merr.ErrServiceUnavailable)
+			require.Nil(t, w.GetFieldLogicalSizes())
+		})
+	}
 }
 
 func TestPackedManifestRecordWriter_FillsV3ColumnGroupFormats(t *testing.T) {
@@ -177,7 +212,7 @@ func TestPackedManifestRecordWriter_FillsV3ColumnGroupFormats(t *testing.T) {
 	w, err := newPackedManifestRecordWriter(1, 2, 3, schema,
 		ChunkedBlobsWriter(func(_ []*Blob) error { return nil }),
 		allocator.NewLocalAllocator(1, 1<<20),
-		1024, 0, 0, columnGroups, cfg, nil, false, "")
+		1024, 0, 0, columnGroups, cfg, nil, false, "", nil)
 	require.NoError(t, err)
 	require.NoError(t, w.initWriters(nil))
 
@@ -230,7 +265,7 @@ func TestPackedManifestRecordWriter_TextRefsUseBinarySchema(t *testing.T) {
 	w, err := newPackedManifestRecordWriter(1, 2, 3, schema,
 		ChunkedBlobsWriter(func(_ []*Blob) error { return nil }),
 		allocator.NewLocalAllocator(1, 1<<20),
-		1024, 0, 0, columnGroups, cfg, nil, true, "")
+		1024, 0, 0, columnGroups, cfg, nil, true, "", nil)
 	require.NoError(t, err)
 	err = w.initWriters(nil)
 	require.NoError(t, err)
@@ -308,7 +343,7 @@ func TestPackedManifestRecordWriter_UsesExplicitWriterFormat(t *testing.T) {
 	w, err := newPackedManifestRecordWriter(1, 2, 3, schema,
 		ChunkedBlobsWriter(func(_ []*Blob) error { return nil }),
 		allocator.NewLocalAllocator(1, 1<<20),
-		1024, 0, 0, columnGroups, cfg, nil, false, "parquet")
+		1024, 0, 0, columnGroups, cfg, nil, false, "parquet", nil)
 	require.NoError(t, err)
 	require.NoError(t, w.initWriters(nil))
 
@@ -335,10 +370,13 @@ func TestPackedTextManifestRecordWriter_FillsV3ColumnGroupFormats(t *testing.T) 
 	var gotWriterFormat string
 	var gotSchemaBasedFormats []string
 	var gotColumnGroups []storagecommon.ColumnGroup
+	pluginContext := &indexcgopb.StoragePluginContext{EncryptionZoneId: 7, CollectionId: 1, EncryptionKey: "key"}
+	var gotPluginContext *indexcgopb.StoragePluginContext
 	patch := mockey.Mock(NewPackedTextBatchWriter).To(
 		func(_ string, _ string, _ *schemapb.CollectionSchema, _, _ int64, groups []storagecommon.ColumnGroup,
-			_ *indexpb.StorageConfig, _ []packed.TextColumnConfig, writerFormat string, schemaBasedFormats []string,
+			_ *indexpb.StorageConfig, _ []packed.TextColumnConfig, gotPlugin *indexcgopb.StoragePluginContext, writerFormat string, schemaBasedFormats []string,
 		) (*packedTextBatchWriter, error) {
+			gotPluginContext = gotPlugin
 			gotWriterFormat = writerFormat
 			gotSchemaBasedFormats = append([]string(nil), schemaBasedFormats...)
 			gotColumnGroups = append([]storagecommon.ColumnGroup(nil), groups...)
@@ -349,7 +387,7 @@ func TestPackedTextManifestRecordWriter_FillsV3ColumnGroupFormats(t *testing.T) 
 	w, err := NewPackedTextManifestRecordWriter(1, 2, 3, schema,
 		ChunkedBlobsWriter(func(_ []*Blob) error { return nil }),
 		allocator.NewLocalAllocator(1, 1<<20),
-		1024, 0, 0, columnGroups, cfg, nil, "")
+		1024, 0, 0, columnGroups, cfg, nil, pluginContext, "", nil)
 	require.NoError(t, err)
 	require.NoError(t, w.initWriters(nil))
 
@@ -359,6 +397,10 @@ func TestPackedTextManifestRecordWriter_FillsV3ColumnGroupFormats(t *testing.T) 
 	assert.Equal(t, "vortex", gotColumnGroups[0].Format)
 	assert.Equal(t, "parquet", gotColumnGroups[1].Format)
 	assert.Equal(t, gotColumnGroups, w.columnGroups)
+	// TODO: restore to assert.Same(t, pluginContext, gotPluginContext) once the
+	// TEXT read chain supports decryption.
+	assert.Nil(t, gotPluginContext)
+	assert.Same(t, pluginContext, w.storagePluginContext)
 }
 
 // TestSegmentManifestBasePath verifies that the V3 manifest base path stays
@@ -417,7 +459,7 @@ func TestPackedManifestRecordWriter_LocalStorageBasePath(t *testing.T) {
 	w, err := newPackedManifestRecordWriter(1, 2, 3, schema,
 		ChunkedBlobsWriter(func(_ []*Blob) error { return nil }),
 		allocator.NewLocalAllocator(1, 1<<20),
-		1024, 0, 0, columnGroups, cfg, nil, false, "")
+		1024, 0, 0, columnGroups, cfg, nil, false, "", nil)
 	require.NoError(t, err)
 	require.NoError(t, w.initWriters(nil))
 
@@ -450,7 +492,7 @@ func TestManifestRecordReader_ResolvesOutOfLineTextLob(t *testing.T) {
 	}}
 
 	w, err := NewPackedTextBatchWriter("", segmentPath, schema, 0, 0,
-		columnGroups, config, textConfig, "parquet", []string{"parquet"})
+		columnGroups, config, textConfig, nil, "parquet", []string{"parquet"})
 	require.NoError(t, err)
 
 	arrowSchema, err := ConvertToArrowSchema(schema, true)
@@ -476,7 +518,7 @@ func TestManifestRecordReader_ResolvesOutOfLineTextLob(t *testing.T) {
 	require.NotNil(t, output)
 	defer output.Destroy()
 
-	manifest, err := packed.CommitManifestUpdates(segmentPath, packed.ManifestEarliest, config,
+	manifest, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(segmentPath, packed.ManifestEarliest), config,
 		&packed.ManifestUpdates{NewFiles: output})
 	require.NoError(t, err)
 	lobFiles, err := packed.GetManifestLobFiles(manifest, config)

@@ -89,7 +89,7 @@ The following specification (either physical or virtual machine resources) is re
 | Go | 1.21 | Required. Install from https://go.dev/dl/ |
 | CMake | 3.26 | Auto-installed by install_deps.sh |
 | Conan | 2.25.1 | Auto-installed by install_deps.sh |
-| Rust | 1.92 | Auto-installed by install_deps.sh |
+| Rust | 1.94 | Auto-installed by install_deps.sh |
 
 ### Compiler Setup
 
@@ -235,6 +235,8 @@ To build the Milvus project, run the following command:
 ```shell
 make
 ```
+
+When switching an existing GPU build to CPU, run `make clean` before rebuilding to remove cached CUDA and cuVS settings and previous build outputs.
 
 Milvus uses `conan` to manage 3rd-party dependencies. `conan` will check the consistency of these dependencies every time you run `make`. This process can take a considerable amount of time, especially if the network is poor. If you make sure that the 3rd-party dependencies are consistent, you can use the following command to skip this step:
 
@@ -550,7 +552,7 @@ ${CMAKE_EXTRA_ARGS} \
  -DCMAKE_CUDA_COMPILER=${CUDA_COMPILER} \
  -DCMAKE_LIBRARY_ARCHITECTURE=${arch} \
  -DBUILD_COVERAGE=${BUILD_COVERAGE} \
- -DMILVUS_GPU_VERSION=${GPU_VERSION} \
+ -DWITH_GPU=${WITH_GPU} \
  -DMILVUS_CUDA_ARCH=${CUDA_ARCH} \
  -DEMBEDDED_MILVUS=${EMBEDDED_MILVUS} \
  -DBUILD_DISK_ANN=${BUILD_DISK_ANN} \
@@ -559,7 +561,6 @@ ${CMAKE_EXTRA_ARGS} \
  -DUSE_DYNAMIC_SIMD=${USE_DYNAMIC_SIMD} \
  -DCPU_ARCH=${CPU_ARCH} \
  -DINDEX_ENGINE=${INDEX_ENGINE} \
- -DENABLE_GCP_NATIVE=${ENABLE_GCP_NATIVE} \
  -DENABLE_AZURE_FS=${ENABLE_AZURE_FS} "
 CMAKE_CMD=${CMAKE_CMD}"${CPP_SRC_DIR}"
 ```

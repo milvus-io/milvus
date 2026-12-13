@@ -15,16 +15,70 @@
 package packed
 
 import (
+	"context"
 	"path/filepath"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
+
+func TestStatsResolverManifestStage(t *testing.T) {
+	paramtable.Init()
+	const manifest = `{"base_path":"files/segment","ver":1}`
+	for _, tc := range []struct {
+		name     string
+		resolver *StatsResolver
+		stage    uint32
+	}{
+		{"query_node", NewStatsResolverFromLoadInfo(&querypb.SegmentLoadInfo{ManifestPath: manifest}), 2},
+		{"data_node", NewStatsResolverFromSegmentInfo(&datapb.SegmentInfo{ManifestPath: manifest}), 0},
+		{"unscoped", NewStatsResolver(manifest, CreateStorageConfig()), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			patch := mockey.Mock(getManifestStats).To(func(_ context.Context, path string, config *indexpb.StorageConfig, origin ManifestReadOrigin, stages ...uint32) (map[string]ManifestStat, error) {
+				calls++
+				assert.Equal(t, manifest, path)
+				assert.NotNil(t, config)
+				assert.Equal(t, []uint32{tc.stage}, stages)
+				assert.Equal(t, ManifestReadPreload, origin)
+				return map[string]ManifestStat{"bloom_filter.100": {Paths: []string{"files/segment/_stats/pk/2"}}}, nil
+			}).Build()
+			defer patch.UnPatch()
+			for range 2 {
+				paths, err := tc.resolver.WithManifestReadOrigin(ManifestReadPreload).BloomFilterPaths(t.Context(), 100)
+				require.NoError(t, err)
+				assert.Equal(t, []string{"files/segment/_stats/pk/2"}, paths)
+			}
+			assert.Equal(t, 1, calls, "stats lookups must reuse the loaded manifest")
+		})
+	}
+}
+
+func TestBloomFilterMemorySizeCanceledAfterManifestAdmission(t *testing.T) {
+	cfg := manifestTestStorageConfig(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	admission := mockey.Mock(acquireManifestFFI).To(func(admissionCtx context.Context) error {
+		if err := manifestFFI.acquire(admissionCtx); err != nil {
+			return err
+		}
+		cancel()
+		return nil
+	}).Build()
+	defer admission.UnPatch()
+
+	resolver := NewStatsResolver(MarshalManifestPath(cfg.GetRootPath(), ManifestEarliest), cfg)
+	_, err := resolver.BloomFilterMemorySize(ctx, 100)
+	require.ErrorIs(t, err, context.Canceled)
+}
 
 func TestParseStatKey(t *testing.T) {
 	t.Run("valid bloom_filter key", func(t *testing.T) {
@@ -204,25 +258,25 @@ func TestStatsResolverLegacy(t *testing.T) {
 	})
 
 	t.Run("BloomFilterPaths", func(t *testing.T) {
-		paths, err := resolver.BloomFilterPaths(100)
+		paths, err := resolver.BloomFilterPaths(t.Context(), 100)
 		assert.NoError(t, err)
 		assert.Equal(t, []string{"stats/100/10", "stats/100/20"}, paths)
 	})
 
 	t.Run("BloomFilterPaths non-matching", func(t *testing.T) {
-		paths, err := resolver.BloomFilterPaths(999)
+		paths, err := resolver.BloomFilterPaths(t.Context(), 999)
 		assert.NoError(t, err)
 		assert.Empty(t, paths)
 	})
 
 	t.Run("BloomFilterMemorySize", func(t *testing.T) {
-		memSize, err := resolver.BloomFilterMemorySize(100)
+		memSize, err := resolver.BloomFilterMemorySize(t.Context(), 100)
 		assert.NoError(t, err)
 		assert.Equal(t, int64(3072), memSize)
 	})
 
 	t.Run("BloomFilterMemorySize non-matching", func(t *testing.T) {
-		memSize, err := resolver.BloomFilterMemorySize(999)
+		memSize, err := resolver.BloomFilterMemorySize(t.Context(), 999)
 		assert.NoError(t, err)
 		assert.Equal(t, int64(0), memSize)
 	})
@@ -307,20 +361,20 @@ func TestStatsResolverManifest(t *testing.T) {
 	assert.True(t, resolver.isManifest())
 
 	t.Run("BloomFilterPaths returns exact path", func(t *testing.T) {
-		paths, err := resolver.BloomFilterPaths(100)
+		paths, err := resolver.BloomFilterPaths(t.Context(), 100)
 		require.NoError(t, err)
 		require.Equal(t, 1, len(paths))
 		assert.Equal(t, bfPath, paths[0])
 	})
 
 	t.Run("BloomFilterMemorySize", func(t *testing.T) {
-		memSize, err := resolver.BloomFilterMemorySize(100)
+		memSize, err := resolver.BloomFilterMemorySize(t.Context(), 100)
 		require.NoError(t, err)
 		assert.Equal(t, int64(8192), memSize)
 	})
 
 	t.Run("BloomFilterPaths non-matching fieldID", func(t *testing.T) {
-		paths, err := resolver.BloomFilterPaths(999)
+		paths, err := resolver.BloomFilterPaths(t.Context(), 999)
 		require.NoError(t, err)
 		assert.Nil(t, paths)
 	})

@@ -19,10 +19,12 @@ package recovery
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/errors"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
 )
@@ -30,7 +32,9 @@ import (
 // scopedTaskScheduler tracks one WAL's tasks without owning execution resources.
 // Concurrency and delayed retries are managed by the shared NodeScheduler.
 type scopedTaskScheduler struct {
-	inner nodescheduler.Scheduler
+	staging   atomic.Bool
+	admission *replica.PersistenceAdmission
+	inner     nodescheduler.Scheduler
 
 	mu      sync.Mutex
 	nextID  uint64
@@ -47,7 +51,7 @@ func newScopedTaskScheduler(inner nodescheduler.Scheduler) *scopedTaskScheduler 
 	}
 }
 
-func (s *scopedTaskScheduler) Submit(task nodescheduler.Task) nodescheduler.TaskHandle {
+func (s *scopedTaskScheduler) Submit(task nodescheduler.Task, opts ...nodescheduler.Option) nodescheduler.TaskHandle {
 	entry := &scopedTaskEntry{done: make(chan struct{})}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -61,7 +65,7 @@ func (s *scopedTaskScheduler) Submit(task nodescheduler.Task) nodescheduler.Task
 	s.tasks[entry.id] = entry
 	// TODO: Add fairness between PChannels in NodeScheduler so a busy WAL
 	// cannot monopolize the shared queue and workers.
-	entry.inner = s.inner.Submit(&trackedTask{owner: s, id: entry.id, task: task})
+	entry.inner = s.inner.Submit(&trackedTask{owner: s, id: entry.id, task: task}, opts...)
 	return scopedTaskHandle{owner: s, entry: entry}
 }
 
@@ -145,6 +149,18 @@ type scopedTaskHandle struct {
 	entry *scopedTaskEntry
 }
 
+// SetPriority forwards scheduling changes without changing scoped ownership.
+// Legacy schedulers may return handles without priority support.
+func (h scopedTaskHandle) SetPriority(priority int32) bool {
+	select {
+	case <-h.entry.done:
+		return false
+	default:
+	}
+	inner, ok := h.entry.inner.(nodescheduler.PriorityTaskHandle)
+	return ok && inner.SetPriority(priority)
+}
+
 func (h scopedTaskHandle) Cancel() {
 	// A submission rejected after Close never enters the shared scheduler.
 	if h.entry.inner == nil {
@@ -179,7 +195,20 @@ type trackedTask struct {
 	task  nodescheduler.Task
 }
 
+func (t *trackedTask) SchedulerTaskType() string {
+	return nodescheduler.TaskTypeName(t.task)
+}
+
 func (t *trackedTask) Execute(ctx context.Context) error {
+	if t.owner.staging.Load() {
+		return nodescheduler.ErrDelay
+	}
+	ctx, done, admitted := t.owner.admission.Begin(ctx)
+	if !admitted {
+		t.owner.finish(t.id)
+		return nil
+	}
+	defer done()
 	err := t.task.Execute(ctx)
 	if !errors.Is(err, nodescheduler.ErrDelay) {
 		t.owner.finish(t.id)

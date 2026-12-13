@@ -23,6 +23,7 @@ import (
 	"os"
 	"path"
 	"testing"
+	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
@@ -30,7 +31,84 @@ import (
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
+
+func TestStartupErrorCategory(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{context.DeadlineExceeded, "DeadlineExceeded"},
+		{context.Canceled, "Canceled"},
+		{status.Error(codes.DeadlineExceeded, "private endpoint"), "DeadlineExceeded"},
+		{rpctypes.ErrAuthFailed, "AuthenticationFailed"},
+		{rpctypes.ErrPermissionDenied, "PermissionDenied"},
+		{&os.PathError{Op: "open", Path: "private certificate path", Err: os.ErrNotExist}, "FileNotFound"},
+		{os.ErrPermission, "FilePermissionDenied"},
+		{merr.WrapErrParameterInvalidMsg("private transport setting"), "InvalidConfiguration"},
+		{errors.New("private details"), "Unknown"},
+	} {
+		require.Equal(t, tc.want, StartupErrorCategory(errors.Wrap(tc.err, "private context")))
+	}
+}
+
+func TestRetryAtStartup(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		err     error
+		retries bool
+	}{
+		{"dial timeout", errors.Wrap(context.DeadlineExceeded, "dial"), true},
+		{"RPC timeout", status.Error(codes.DeadlineExceeded, "request timeout"), true},
+		{"leader election", rpctypes.ErrNoLeader, true},
+		{"authentication rejected", rpctypes.ErrAuthFailed, false},
+		{"permission denied", rpctypes.ErrPermissionDenied, false},
+		{"local TLS configuration", os.ErrNotExist, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := 0
+			err := RetryAtStartup(t.Context(), func() error {
+				calls++
+				if calls == 1 {
+					return tt.err
+				}
+				return nil
+			})
+			if tt.retries {
+				require.NoError(t, err)
+				require.Equal(t, 2, calls)
+			} else {
+				require.ErrorIs(t, err, tt.err)
+				require.Equal(t, 1, calls)
+			}
+		})
+	}
+	t.Run("shutdown during backoff", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		attempted := make(chan struct{}, 1)
+		done := make(chan error, 1)
+		go func() {
+			done <- RetryAtStartup(ctx, func() error {
+				select {
+				case attempted <- struct{}{}:
+				default:
+				}
+				return rpctypes.ErrNoLeader
+			})
+		}()
+		<-attempted
+		cancel()
+		select {
+		case err := <-done:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-time.After(time.Second):
+			t.Fatal("startup retry did not stop")
+		}
+	})
+}
 
 func TestIsRetriableWatchErr(t *testing.T) {
 	cases := []struct {
@@ -40,6 +118,18 @@ func TestIsRetriableWatchErr(t *testing.T) {
 	}{
 		{"nil", nil, false},
 		{"compacted", rpctypes.ErrCompacted, true},
+		{"leader changed", rpctypes.ErrLeaderChanged, true},
+		{"wrapped leader changed", errors.Wrap(rpctypes.ErrLeaderChanged, "get sessions failed"), true},
+		// Every transient server error can cancel a watch when the
+		// authentication that precedes a new watch stream fails.
+		{"no leader", rpctypes.ErrNoLeader, true},
+		{"server stopped", rpctypes.ErrStopped, true},
+		{"timeout", rpctypes.ErrTimeout, true},
+		{"timeout due to leader fail", rpctypes.ErrTimeoutDueToLeaderFail, true},
+		{"not capable", rpctypes.ErrNotCapable, false},
+		{"unhealthy", rpctypes.ErrUnhealthy, true},
+		{"too many requests", rpctypes.ErrTooManyRequests, true},
+		{"database space exceeded", rpctypes.ErrNoSpace, false},
 		{"invalid auth token", rpctypes.ErrInvalidAuthToken, true},
 		{"user empty", rpctypes.ErrUserEmpty, true},
 		{"auth old revision", rpctypes.ErrAuthOldRevision, true},
@@ -48,6 +138,10 @@ func TestIsRetriableWatchErr(t *testing.T) {
 		{"unmapped raw grpc unauthenticated", status.Error(codes.Unauthenticated, "some unmapped error"), false},
 		{"wrapped invalid auth token", errors.Wrap(rpctypes.ErrInvalidAuthToken, "watch failed"), true},
 		{"permission denied", rpctypes.ErrPermissionDenied, false},
+		{"auth failed", rpctypes.ErrAuthFailed, false},
+		{"corrupt cluster", rpctypes.ErrCorrupt, false},
+		{"context canceled", context.Canceled, false},
+		{"context deadline exceeded", context.DeadlineExceeded, false},
 		{"lease not found", rpctypes.ErrLeaseNotFound, false},
 		{"generic error", errors.New("some other error"), false},
 	}
@@ -68,12 +162,20 @@ func TestIsRetriableEtcdErr(t *testing.T) {
 		{"leader changed", rpctypes.ErrLeaderChanged, true},
 		{"no leader", rpctypes.ErrNoLeader, true},
 		{"not leader", rpctypes.ErrNotLeader, true},
-		{"not capable", rpctypes.ErrNotCapable, true},
+		{"not capable", rpctypes.ErrNotCapable, false},
 		{"timeout", rpctypes.ErrTimeout, true},
 		{"timeout due to leader fail", rpctypes.ErrTimeoutDueToLeaderFail, true},
 		{"timeout due to connection lost", rpctypes.ErrTimeoutDueToConnectionLost, true},
 		{"timeout wait applied index", rpctypes.ErrTimeoutWaitAppliedIndex, true},
 		{"unhealthy", rpctypes.ErrUnhealthy, true},
+		{"server stopped", rpctypes.ErrStopped, true},
+		{"too many requests", rpctypes.ErrTooManyRequests, true},
+		{"not supported for learner", rpctypes.ErrGRPCNotSupportedForLearner, false},
+		{"cluster version unavailable", rpctypes.ErrClusterVersionUnavailable, false},
+		{"raw grpc leader changed", rpctypes.ErrGRPCLeaderChanged, true},
+		{"wrapped server stopped", errors.Wrap(rpctypes.ErrStopped, "txn failed"), true},
+		{"database space exceeded", rpctypes.ErrNoSpace, false},
+		{"raw grpc unauthenticated", status.Error(codes.Unauthenticated, "some unmapped error"), false},
 		{"raw grpc unavailable", status.Error(codes.Unavailable, "connection refused"), true},
 		{"wrapped leader changed", errors.Wrap(rpctypes.ErrLeaderChanged, "get key failed"), true},
 		{"permission denied", rpctypes.ErrPermissionDenied, false},
