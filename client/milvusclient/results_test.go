@@ -248,6 +248,34 @@ func (s *ResultSetSuite) TestResultsetUnmarshalNullablePointer() {
 	s.Nil(receiver[2].Age)
 }
 
+func (s *ResultSetSuite) TestSearchResultUnmarshalAppend() {
+	type record struct {
+		ID   int64  `milvus:"name:id"`
+		Name string `milvus:"name:name"`
+	}
+
+	schema := entity.NewSchema().
+		WithField(entity.NewField().WithName("id").WithIsPrimaryKey(true).WithDataType(entity.FieldTypeInt64)).
+		WithField(entity.NewField().WithName("name").WithDataType(entity.FieldTypeVarChar))
+	var rows []*record
+	for _, batch := range []struct {
+		ids   []int64
+		names []string
+	}{
+		{[]int64{11}, []string{"first"}},
+		{[]int64{22, 33}, []string{"second", "third"}},
+	} {
+		result := ResultSet{
+			sch:    schema,
+			IDs:    column.NewColumnInt64("id", batch.ids),
+			Fields: DataSet{column.NewColumnVarChar("name", batch.names)},
+		}
+		s.Require().NoError(result.Unmarshal(&rows))
+	}
+
+	s.Equal([]*record{{11, "first"}, {22, "second"}, {33, "third"}}, rows)
+}
+
 func (s *ResultSetSuite) TestSearchResultUnmarshalPointerPK() {
 	type PtrPKData struct {
 		A *int64    `milvus:"name:id"`
