@@ -146,18 +146,57 @@ func TestSegmentChangeRetainsL0WhilePublishing(t *testing.T) {
 }
 
 func TestSegmentChangeRetainsL0DuringCopyAdmission(t *testing.T) {
-	setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentChangeEnabled, "true")
-	m, _, _ := seedMixProducer(t)
-	copyMeta, err := copysegment.NewCopySegmentMeta(t.Context(), m.Catalog, m, nil, nil, nil)
-	require.NoError(t, err)
-	job := copysegment.NewTestCopyJob(8000, datapb.CopySegmentJobState_CopySegmentJobPending).(*copysegment.Job)
-	job.CollectionId = 10
-	require.NoError(t, copyMeta.AddJob(t.Context(), job))
-	ci := compaction.NewSegmentChangeTestInspector(t, m, meta.NewMockAllocator(t))
-	ci.SetCopySegmentMeta(copyMeta)
-	require.True(t, ci.L0ExclusionsForTest().Contain("ch-1"))
-	job.State = datapb.CopySegmentJobState_CopySegmentJobCompleted
-	require.False(t, ci.L0ExclusionsForTest().Contain("ch-1"))
+	for _, initialFlag := range []string{"false", "true"} {
+		name := "disabled"
+		if initialFlag == "true" {
+			name = "opt_out"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			flag := &Params.DataCoordCfg.SegmentChangeEnabled
+			setSegmentChangeTestParam(t, flag, initialFlag)
+			m, _, _ := seedMixProducer(t)
+			require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID: 3001, CollectionID: 10, PartitionID: 100, InsertChannel: "ch-1",
+				State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L0,
+			})))
+			l0 := &datapb.CompactionTask{
+				PlanID: 6000, CollectionID: 10, PartitionID: 100, Channel: "ch-1",
+				InputSegments: []int64{3001}, Type: datapb.CompactionType_Level0DeleteCompaction, State: datapb.CompactionTaskState_pipelining,
+			}
+			copyMeta, err := copysegment.NewCopySegmentMeta(ctx, m.Catalog, m, nil, nil, nil)
+			require.NoError(t, err)
+			ci := compaction.NewSegmentChangeTestInspector(t, m, meta.NewMockAllocator(t))
+			ci.SetCopySegmentMeta(copyMeta)
+			queued, err := ci.AdmitCompactionTaskForTest(l0)
+			require.NoError(t, err)
+			require.NoError(t, ci.EnqueueForTest(queued))
+
+			job := copysegment.NewTestCopyJob(8000, datapb.CopySegmentJobState_CopySegmentJobPending).(*copysegment.Job)
+			job.CollectionId = 10
+			require.NoError(t, copyMeta.AddJob(ctx, job))
+			require.True(t, ci.L0ExclusionsForTest().Contain("ch-1"))
+			require.NoError(t, Params.Save(flag.Key, "false"))
+			_, err = ci.AdmitCompactionTaskForTest(l0)
+			require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+			require.Empty(t, ci.ScheduleForTest())
+			require.Zero(t, ci.QueueLenForTest())
+			require.True(t, ci.CleaningForTest(6000))
+			ci.CleanFailedForTest()
+			require.False(t, ci.CleaningForTest(6000))
+			segment := m.GetSegment(ctx, 3001)
+			require.Equal(t, commonpb.SegmentState_Flushed, segment.GetState())
+			require.False(t, segment.IsCompacting)
+
+			require.NoError(t, copyMeta.UpdateJobStateAndReleaseRef(ctx, job.GetJobId(),
+				copysegment.UpdateCopyJobState(datapb.CopySegmentJobState_CopySegmentJobCompleted)))
+			require.False(t, ci.L0ExclusionsForTest().Contain("ch-1"))
+			l0 = proto.Clone(l0).(*datapb.CompactionTask)
+			l0.PlanID++
+			_, err = ci.AdmitCompactionTaskForTest(l0)
+			require.NoError(t, err)
+		})
+	}
 }
 
 func TestSegmentChangeMixProducerOptIn(t *testing.T) {
