@@ -517,6 +517,104 @@ TEST(GrowingJsonPathExtractorTest, MalformedRowFailsWholeBatch) {
     EXPECT_EQ(extractor.ExtractedRowEnd(), 1);
 }
 
+// simdjson indexes this document without error (stage 1); the broken array
+// only surfaces while Json::exist walks the value (stage 2). Both stages must
+// fail the batch the same way, naming the path and the row.
+TEST(GrowingJsonPathExtractorTest, StageTwoMalformedRowFailsWholeBatch) {
+    JsonRows rows({{R"({"a":"ok"})", true}, {R"({"a": [null})", true}});
+    ASSERT_FALSE(rows.values[1].doc().error());
+    GrowingJsonPathExtractor extractor(
+        GrowingJsonPathKey::FromPointer(1, "/a"));
+    try {
+        extractor.Extract(0, rows.Slice(0, rows.size));
+        FAIL() << "malformed JSON was extracted";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::DataFormatBroken);
+        const std::string what = e.what();
+        EXPECT_NE(what.find("'/a'"), std::string::npos) << what;
+        EXPECT_NE(what.find("row 1"), std::string::npos) << what;
+    }
+    EXPECT_EQ(extractor.ExtractedRowEnd(), 0);
+}
+
+TEST(GrowingJsonPathExtractorTest, StageOneMalformedRowNamesPathAndRow) {
+    JsonRows rows({{R"({"a":"ok"})", true}, {R"({"a":"oops})", true}});
+    GrowingJsonPathExtractor extractor(
+        GrowingJsonPathKey::FromPointer(1, "/a"));
+    try {
+        extractor.Extract(0, rows.Slice(0, rows.size));
+        FAIL() << "malformed JSON was extracted";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::DataFormatBroken);
+        const std::string what = e.what();
+        EXPECT_NE(what.find("'/a'"), std::string::npos) << what;
+        EXPECT_NE(what.find("row 1"), std::string::npos) << what;
+    }
+}
+
+// ClassifyJsonPathString is public: a direct caller gets a classified
+// SegcoreError, never a raw simdjson exception.
+TEST(GrowingJsonPathExtractorTest, ClassifyThrowsSegcoreErrorOnMalformedRow) {
+    JsonRows rows({{R"({"a": [null})", true}});
+    std::string value = "stale";
+    try {
+        ClassifyJsonPathString(rows.values[0], "/a", value);
+        FAIL() << "malformed JSON was classified";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::DataFormatBroken);
+    } catch (const simdjson::simdjson_error& e) {
+        FAIL() << "raw simdjson exception escaped: " << e.what();
+    }
+    EXPECT_TRUE(value.empty());
+}
+
+TEST(GrowingJsonPathExtractorTest, RejectsValueCountOtherThanRowCount) {
+    JsonRows rows({{R"({"a":"x"})", true}, {R"({"a":"y"})", true}});
+    GrowingJsonPathExtractor extractor(
+        GrowingJsonPathKey::FromPointer(1, "/a"));
+    for (size_t value_count : {size_t{1}, size_t{3}}) {
+        JsonBatch batch{2, rows.values.data(), rows.valid.get(), value_count};
+        EXPECT_THROW(extractor.Extract(0, batch), SegcoreError);
+    }
+    EXPECT_EQ(extractor.ExtractedRowEnd(), 0);
+    EXPECT_EQ(extractor.Extract(0, rows.Slice(0, 2)).RowCount(), 2u);
+}
+
+TEST(GrowingJsonPathExtractorTest, MovedFromBatchIsEmpty) {
+    JsonRows rows({{R"({"a":"x"})", true},
+                   {R"({"a":1})", true},
+                   {R"({})", true},
+                   {"", false}});
+    GrowingJsonPathExtractor extractor(
+        GrowingJsonPathKey::FromPointer(1, "/a"));
+    auto batch = extractor.Extract(0, rows.Slice(0, rows.size));
+    auto check_empty = [](const JsonPathStringBatch& b) {
+        EXPECT_EQ(b.RowCount(), 0u);
+        EXPECT_EQ(b.RowBegin(), 0);
+        EXPECT_EQ(b.RowEnd(), 0);
+        size_t total = 0;
+        for (size_t s = 0; s < kJsonPathRowStateCount; ++s) {
+            total += b.CountOf(static_cast<State>(s));
+        }
+        EXPECT_EQ(total, 0u);
+        EXPECT_EQ(b.AsScalarBatch().row_count, 0u);
+    };
+
+    JsonPathStringBatch constructed(std::move(batch));
+    check_empty(batch);  // NOLINT(bugprone-use-after-move)
+    EXPECT_EQ(constructed.RowCount(), 4u);
+    EXPECT_EQ(constructed.CountOf(State::Value), 1u);
+
+    JsonPathStringBatch assigned;
+    assigned = std::move(constructed);
+    check_empty(constructed);  // NOLINT(bugprone-use-after-move)
+    EXPECT_EQ(assigned.RowCount(), 4u);
+    EXPECT_EQ(assigned.CountOf(State::TypeMismatch), 1u);
+    EXPECT_EQ(assigned.CountOf(State::Missing), 1u);
+    EXPECT_EQ(assigned.CountOf(State::NullRow), 1u);
+    EXPECT_EQ(assigned.Value(0), "x");
+}
+
 // Random documents over keys that need escaping, random paths, random batch
 // cuts. Every row must agree with the scan oracles.
 std::string

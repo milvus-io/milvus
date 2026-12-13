@@ -147,6 +147,12 @@ Each state is defined by the scan's own calls on the same row:
 | `Missing` | no string, `Json::exist(pointer)` false | UNKNOWN `(0, 0)` | false |
 | `TypeMismatch` | no string, `Json::exist(pointer)` true | UNKNOWN `(0, 0)` | true |
 
+Exception: an empty `IN ()` is not UNKNOWN. `PhyTermFilterExpr` (`TermExpr.cpp`)
+short-circuits it to FALSE `(0, 1)` for every row, whatever the state, so an
+empty `NOT IN ()` is TRUE for `NullRow`, `Missing` and `TypeMismatch` as well
+as `Value`. GJ02/GJ03 must keep this short-circuit rather than derive the
+answer from the states.
+
 - `Value` uses the call made by `PhyUnaryRangeFilterExpr` and `PhyTermFilterExpr`
   for VARCHAR JSON operands. The sealed `ProcessJsonFieldData` makes the same
   call. An empty string `""` is a `Value`, not NULL.
@@ -164,7 +170,8 @@ Each state is defined by the scan's own calls on the same row:
   ondemand returns points into a thread-local parser buffer, which the next
   parse on that thread overwrites (see `Json::at_string_or_int64`).
 
-Every non-`Value` state is UNKNOWN for the in-scope operators. GJ02 may
+Apart from the empty `IN ()` case above, every non-`Value` state is UNKNOWN
+for the in-scope operators. GJ02 may
 therefore treat them alike for postings, as the sealed JSON path index does:
 `AsScalarBatch()` marks them invalid. The batch keeps the split anyway, so a
 consumer can answer `EXISTS` or count states without parsing the row again.
@@ -178,7 +185,8 @@ consumer can answer `EXISTS` or count states without parsing the row again.
   from the input, so it stays valid after the growing chunk, the `Json`
   objects and the parser buffer change. The batch is immutable after
   `Extract` returns and is safe to read from several threads. It is
-  move-only because its views point into its own arena.
+  move-only because its views point into its own arena. A moved-from batch is
+  empty: zero rows and zero counts.
 - **Watermark.** `ExtractedRowEnd()` is the end of the contiguous prefix
   `[0, end)` that has been extracted. `Extract` rejects a `row_begin` above
   the watermark with `UnexpectedError`, because that would leave a hole.
@@ -188,9 +196,14 @@ consumer can answer `EXISTS` or count states without parsing the row again.
   retry. An empty batch is accepted and changes nothing.
 - **All or nothing.** The batch is built locally, and the watermark moves
   only after every row succeeds. A malformed document throws
-  `DataFormatBroken` with the row number. That is either the error from
-  `Json::doc()`, or a simdjson exception from `Json::exist` mapped by
-  `SimdjsonParseErrorToErrorCode`. No partial batch is returned.
+  `DataFormatBroken` with the path and the row number, whichever simdjson
+  stage rejects it. A stage-1 (indexing) failure is the `SegcoreError` from
+  `Json::doc()`. A stage-2 failure, such as `{"a": [null}`, surfaces while
+  `Json::exist` walks the value; `ClassifyJsonPathString` maps it with
+  `SimdjsonParseErrorToErrorCode`, so no raw simdjson exception leaves it.
+  `Extract` adds the path and row to either. No partial batch is returned.
+- **Input shape.** One document per row: a `JsonBatch` whose `value_count`
+  differs from `row_count` is rejected before any row is read.
 - **Threading.** The extractor is not thread-safe. The Segment write path
   serializes calls, as `IAppendable::Append` requires.
 
@@ -274,10 +287,13 @@ alignment across batches. It covers:
 - root pointers, all-valid and all-NULL batches, empty payloads under NULL;
 - state counts and the `AsScalarBatch` view;
 - batch ownership after the input, the parser buffer and the batch itself
-  move;
+  move, and an empty moved-from batch;
 - the watermark: holes rejected, retry identical, overlap, empty batches,
   bad arguments;
-- a malformed row failing the whole batch with no watermark change;
+- a malformed row failing the whole batch with no watermark change, for
+  stage-1 and stage-2 malformed documents, with the path and row in the
+  error, and `ClassifyJsonPathString` throwing `SegcoreError` on its own;
+- a batch whose `value_count` differs from `row_count`;
 - 200 randomized rounds of documents, paths and batch cuts.
 
 ## Open questions

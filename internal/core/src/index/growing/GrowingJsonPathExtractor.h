@@ -22,6 +22,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "common/Json.h"
@@ -53,7 +54,9 @@ using JsonBatch = ScalarBatch<Json>;
 //                Json::exist(pointer) is true (number, bool, non-empty
 //                object/array, undecodable string).
 // For VARCHAR ==, !=, IN and NOT IN, every state except Value is UNKNOWN
-// (data = 0, valid = 0). EXISTS is true for Value and TypeMismatch only.
+// (data = 0, valid = 0), with one exception: PhyTermFilterExpr short-circuits
+// an empty IN () to FALSE (data = 0, valid = 1) for every row, so NOT IN () is
+// TRUE for all four states. EXISTS is true for Value and TypeMismatch only.
 enum class JsonPathRowState : uint8_t {
     Value = 0,
     NullRow = 1,
@@ -144,7 +147,10 @@ class GrowingJsonPathKey {
 // Classify one valid row. On Value, `value` receives an owned copy of the
 // string; otherwise it is cleared. The copy is required because the view
 // returned by simdjson ondemand points into a thread-local parser buffer that
-// the next parse on this thread overwrites.
+// the next parse on this thread overwrites. A malformed document throws
+// SegcoreError with the code SimdjsonParseErrorToErrorCode gives (usually
+// DataFormatBroken), whether simdjson rejects it while indexing or while
+// walking a value; no simdjson exception escapes.
 JsonPathRowState
 ClassifyJsonPathString(const Json& json,
                        std::string_view pointer,
@@ -157,9 +163,34 @@ ClassifyJsonPathString(const Json& json,
 class JsonPathStringBatch {
  public:
     JsonPathStringBatch() = default;
-    JsonPathStringBatch(JsonPathStringBatch&&) noexcept = default;
+    // The moved-from batch is empty: zero rows and zero counts, so
+    // sum(CountOf) == RowCount() still holds for it.
+    JsonPathStringBatch(JsonPathStringBatch&& other) noexcept
+        : row_begin_(std::exchange(other.row_begin_, 0)),
+          states_(std::move(other.states_)),
+          arena_(std::move(other.arena_)),
+          views_(std::move(other.views_)),
+          value_valid_(std::move(other.value_valid_)),
+          counts_(std::exchange(other.counts_, {})) {
+        other.states_.clear();
+        other.arena_.clear();
+        other.views_.clear();
+    }
     JsonPathStringBatch&
-    operator=(JsonPathStringBatch&&) noexcept = default;
+    operator=(JsonPathStringBatch&& other) noexcept {
+        if (this != &other) {
+            row_begin_ = std::exchange(other.row_begin_, 0);
+            states_ = std::move(other.states_);
+            arena_ = std::move(other.arena_);
+            views_ = std::move(other.views_);
+            value_valid_ = std::move(other.value_valid_);
+            counts_ = std::exchange(other.counts_, {});
+            other.states_.clear();
+            other.arena_.clear();
+            other.views_.clear();
+        }
+        return *this;
+    }
     JsonPathStringBatch(const JsonPathStringBatch&) = delete;
     JsonPathStringBatch&
     operator=(const JsonPathStringBatch&) = delete;
@@ -257,7 +288,9 @@ class GrowingJsonPathExtractor {
     // at or below the watermark are re-extracted with identical results so a
     // consumer that failed after extraction can retry. All or nothing: if any
     // row fails, nothing is returned and the watermark is unchanged. A
-    // malformed document throws DataFormatBroken naming the row.
+    // malformed document throws DataFormatBroken naming the path and row,
+    // whichever simdjson stage rejects it. A batch whose value_count differs
+    // from row_count is rejected before any row is read.
     JsonPathStringBatch
     Extract(int64_t row_begin, const JsonBatch& batch);
 

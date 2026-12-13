@@ -99,17 +99,26 @@ ClassifyJsonPathString(const Json& json,
                        std::string_view pointer,
                        std::string& value) {
     value.clear();
-    // The same call the VARCHAR ==/IN scan and the sealed JSON path index
-    // extraction use.
-    auto str = json.at<std::string_view>(pointer);
-    if (str.error() == simdjson::SUCCESS) {
-        // Copy before the next parse reuses the thread-local buffer.
-        value.assign(str.value_unsafe().data(), str.value_unsafe().size());
-        return JsonPathRowState::Value;
+    try {
+        // The same call the VARCHAR ==/IN scan and the sealed JSON path index
+        // extraction use.
+        auto str = json.at<std::string_view>(pointer);
+        if (str.error() == simdjson::SUCCESS) {
+            // Copy before the next parse reuses the thread-local buffer.
+            value.assign(str.value_unsafe().data(), str.value_unsafe().size());
+            return JsonPathRowState::Value;
+        }
+        // The same call the EXISTS scan uses. It walks the value, so a
+        // container that only fails stage-2 parsing throws here.
+        return json.exist(pointer) ? JsonPathRowState::TypeMismatch
+                                   : JsonPathRowState::Missing;
+    } catch (const simdjson::simdjson_error& e) {
+        value.clear();
+        ThrowInfo(SimdjsonParseErrorToErrorCode(e.error()),
+                  "JSON path '{}' could not be read: {}",
+                  pointer,
+                  e.what());
     }
-    // The same call the EXISTS scan uses.
-    return json.exist(pointer) ? JsonPathRowState::TypeMismatch
-                               : JsonPathRowState::Missing;
 }
 
 int64_t
@@ -135,6 +144,12 @@ GrowingJsonPathExtractor::Extract(int64_t row_begin, const JsonBatch& batch) {
                batch.row_count);
     AssertInfo(batch.row_count == 0 || batch.values != nullptr,
                "growing JSON path batch has null values for {} rows",
+               batch.row_count);
+    // One JSON document per row: a projected batch with any other value count
+    // would read past values or drop rows.
+    AssertInfo(batch.value_count == batch.row_count,
+               "growing JSON path batch has {} values for {} rows",
+               batch.value_count,
                batch.row_count);
     const auto row_end = row_begin + static_cast<int64_t>(batch.row_count);
     if (row_begin > extracted_row_end_) {
@@ -164,8 +179,11 @@ GrowingJsonPathExtractor::Extract(int64_t row_begin, const JsonBatch& batch) {
             try {
                 state = ClassifyJsonPathString(
                     batch.values[i], key_.Pointer(), value);
-            } catch (const simdjson::simdjson_error& e) {
-                ThrowInfo(SimdjsonParseErrorToErrorCode(e.error()),
+            } catch (const SegcoreError& e) {
+                // Stage-1 failures come from Json::doc(), stage-2 ones from
+                // ClassifyJsonPathString; both keep their code and gain the
+                // row.
+                ThrowInfo(e.get_error_code(),
                           "growing JSON path '{}' failed on row {}: {}",
                           key_.Pointer(),
                           row_begin + static_cast<int64_t>(i),
