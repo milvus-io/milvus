@@ -59,6 +59,20 @@ ValidateIndexParams(const char* index_type,
         std::string error_msg;
         auto version_number =
             knowhere::Version::GetCurrentVersion().VersionNumber();
+        const std::string isolation_min_rows =
+            "partition_key_isolation_min_rows";
+        if (json.contains(isolation_min_rows)) {
+            auto config =
+                knowhere::IndexStaticFaced<knowhere::fp32>::CreateConfig(
+                    index_type, version_number);
+            if (config == nullptr ||
+                config->__DICT__.find(isolation_min_rows) ==
+                    config->__DICT__.end()) {
+                ThrowInfo(milvus::NotImplemented,
+                          "partition_key_isolation_min_rows is not supported "
+                          "by this index engine");
+            }
+        }
         auto check_leaf_type = [&index_type,
                                 &json,
                                 &error_msg,

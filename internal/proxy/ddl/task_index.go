@@ -167,6 +167,7 @@ func (cit *CreateIndexTask) parseIndexParams(ctx context.Context) error {
 	// Whether the metric came from the USER (before any autoindex config merge)
 	// — a config-injected metric is not a user choice.
 	_, userMetricSpecified := indexParamsMap[common.MetricTypeKey]
+	userIsolationMinRows, userIsolationMinRowsSpecified := indexParamsMap[indexparams.PartitionKeyIsolationMinRowsKey]
 
 	if jsonCastType, exist := indexParamsMap[common.JSONCastTypeKey]; exist {
 		indexParamsMap[common.JSONCastTypeKey] = strings.ToUpper(strings.TrimSpace(jsonCastType))
@@ -494,6 +495,15 @@ func (cit *CreateIndexTask) parseIndexParams(ctx context.Context) error {
 		return err
 	}
 
+	if userIsolationMinRowsSpecified {
+		indexParamsMap[indexparams.PartitionKeyIsolationMinRowsKey] = userIsolationMinRows
+	}
+	if err := indexparams.ValidatePartitionKeyIsolationIndexParams(indexParamsMap, cit.fieldSchema.GetDataType(), cit.collectionProperties); err != nil {
+		if !userIsolationMinRowsSpecified {
+			return merr.WrapErrAsSysError(merr.Wrap(err, "invalid server partition-key grouping configuration"))
+		}
+		return err
+	}
 	err = checkTrain(ctx, cit.fieldSchema, indexParamsMap, cit.checkVecIndexWithDataType)
 	if err != nil {
 		// checkTrain may propagate errors from indexparamcheck (not yet

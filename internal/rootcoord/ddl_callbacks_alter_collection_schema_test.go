@@ -1546,6 +1546,32 @@ func withOkTso(t *testing.T) tso.Allocator {
 }
 
 func TestPrepareBoundFieldIndex(t *testing.T) {
+	t.Run("invalid server grouping defaults remain system errors", func(t *testing.T) {
+		params := paramtable.Get()
+		original := params.KnowhereConfig.Enable.GetValue()
+		const key = "knowhere.SPARSE_INVERTED_INDEX.build.partition_key_isolation_min_rows"
+		require.NoError(t, params.Save(params.KnowhereConfig.Enable.Key, "true"))
+		require.NoError(t, params.Save(key, "128"))
+		t.Cleanup(func() {
+			require.NoError(t, params.Remove(key))
+			require.NoError(t, params.Save(params.KnowhereConfig.Enable.Key, original))
+		})
+		coll, plan := newBoundIndexTestPlan()
+		_, err := newTestCore().prepareBoundFieldIndex(context.Background(), coll, plan)
+		require.Error(t, err)
+		require.Equal(t, merr.SystemError, merr.GetErrorType(merr.Error(merr.Status(err))))
+	})
+
+	t.Run("reject partition-key grouping threshold on sparse bound index", func(t *testing.T) {
+		coll, plan := newBoundIndexTestPlan()
+		plan.IndexExtraParams = append(plan.IndexExtraParams, &commonpb.KeyValuePair{
+			Key: "partition_key_isolation_min_rows", Value: "128",
+		})
+		c := newTestCore()
+		_, err := c.prepareBoundFieldIndex(context.Background(), coll, plan)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	})
+
 	t.Run("happy path materializes replay-deterministic index", func(t *testing.T) {
 		coll, plan := newBoundIndexTestPlan()
 		c := newTestCore(withMixCoord(withNoIndexMixCoord(t)), withValidIDAllocator(), withTsoAllocator(withOkTso(t)))

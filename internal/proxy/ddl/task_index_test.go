@@ -244,6 +244,96 @@ func TestCreateIndexTask_PreExecute(t *testing.T) {
 	})
 }
 
+func Test_parseIndexParamsPartitionKeyIsolationMinRows(t *testing.T) {
+	params := paramtable.Get()
+	key := params.CommonCfg.EnableMaterializedView.Key
+	original := params.CommonCfg.EnableMaterializedView.GetValue()
+	assert.NoError(t, params.Save(key, "true"))
+	t.Cleanup(func() { assert.NoError(t, params.Save(key, original)) })
+	const thresholdKey = "partition_key_isolation_min_rows"
+	configKey := "knowhere.HNSW.build." + thresholdKey
+	originalKnowhere := params.KnowhereConfig.Enable.GetValue()
+	assert.NoError(t, params.Save(params.KnowhereConfig.Enable.Key, "true"))
+	t.Cleanup(func() { assert.NoError(t, params.Save(params.KnowhereConfig.Enable.Key, originalKnowhere)) })
+	cases := []struct {
+		name, value, serverValue string
+		inputError, systemError  bool
+		autoIndex                bool
+	}{
+		{name: "legacy"},
+		{name: "one row", value: "1"},
+		{name: "128 rows", value: "128"},
+		{name: "zero", value: "0", inputError: true},
+		{name: "overflow", value: "2147483648", inputError: true},
+		{name: "server default", serverValue: "128"},
+		{name: "user overrides server", value: "1", serverValue: "128"},
+		{name: "invalid server default", serverValue: "0", systemError: true},
+		{name: "user overrides auto-index", value: "1", autoIndex: true},
+		{name: "invalid user with auto-index", value: "0", autoIndex: true, inputError: true},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			if test.autoIndex {
+				originalEnable := params.AutoIndexConfig.Enable.GetValue()
+				originalParams := params.AutoIndexConfig.IndexParams.GetValue()
+				assert.NoError(t, params.Save(params.AutoIndexConfig.Enable.Key, "true"))
+				assert.NoError(t, params.Save(params.AutoIndexConfig.IndexParams.Key,
+					`{"index_type":"HNSW","metric_type":"L2","M":16,"efConstruction":200,"partition_key_isolation_min_rows":128}`))
+				t.Cleanup(func() {
+					assert.NoError(t, params.Save(params.AutoIndexConfig.Enable.Key, originalEnable))
+					assert.NoError(t, params.Save(params.AutoIndexConfig.IndexParams.Key, originalParams))
+				})
+			}
+			if test.serverValue != "" {
+				assert.NoError(t, params.Save(configKey, test.serverValue))
+				t.Cleanup(func() { assert.NoError(t, params.Remove(configKey)) })
+			}
+			buildParams := map[string]string{"M": "16", "efConstruction": "200"}
+			if test.value != "" {
+				buildParams[thresholdKey] = test.value
+			}
+			raw, err := json.Marshal(buildParams)
+			assert.NoError(t, err)
+			task := &CreateIndexTask{
+				req: &milvuspb.CreateIndexRequest{ExtraParams: []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: "HNSW"},
+					{Key: common.MetricTypeKey, Value: "L2"},
+					{Key: common.ParamsKey, Value: string(raw)},
+				}},
+				fieldSchema: &schemapb.FieldSchema{
+					FieldID: 101, Name: "vector", DataType: schemapb.DataType_FloatVector,
+					TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "4"}},
+				},
+				collectionProperties: []*commonpb.KeyValuePair{{Key: common.PartitionKeyIsolationKey, Value: "true"}},
+			}
+			err = task.parseIndexParams(context.Background())
+			if test.inputError {
+				assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+				assert.Equal(t, merr.InputError, merr.GetErrorType(err))
+				return
+			}
+			if test.systemError {
+				assert.Error(t, err)
+				assert.Equal(t, merr.SystemError, merr.GetErrorType(merr.Error(merr.Status(err))))
+				return
+			}
+			if !assert.NoError(t, err) {
+				return
+			}
+			forwarded := funcutil.KeyValuePair2Map(task.newIndexParams)
+			expected := test.value
+			if expected == "" {
+				expected = test.serverValue
+			}
+			if expected == "" {
+				assert.NotContains(t, forwarded, thresholdKey)
+			} else {
+				assert.Equal(t, expected, forwarded[thresholdKey])
+			}
+		})
+	}
+}
+
 func Test_sparse_parseIndexParams(t *testing.T) {
 	cit := &CreateIndexTask{
 		Condition: nil,
