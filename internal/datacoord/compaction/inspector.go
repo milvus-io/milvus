@@ -111,7 +111,7 @@ func (c *Inspector) SetCopySegmentMeta(provider any) {
 
 func (c *Inspector) segmentChangeL0Exclusions() typeutil.Set[string] {
 	var copyCollectionIDs []int64
-	if paramtable.Get().DataCoordCfg.SegmentChangeEnabled.GetAsBool() && c.copySegmentMeta != nil {
+	if c.copySegmentMeta != nil {
 		copyCollectionIDs = c.copySegmentMeta.ActiveCopyCollectionIDs()
 	}
 	return c.meta.SegmentChangeL0Channels(copyCollectionIDs)
