@@ -1,6 +1,7 @@
 package aliyun
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -451,6 +452,43 @@ func TestCredentialProvider_Retrieve_Fallback(t *testing.T) {
 		assert.True(t, merr.IsRetryableErr(err))
 	})
 
+	t.Run("fallback stringified network errors classified as retryable", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			rawErr  error
+			wantErr error
+		}{
+			{
+				name:    "connection refused string",
+				rawErr:  errors.New(`refresh EcsRamRole err: Get "http://100.100.100.200/latest/meta-data/ram/security-credentials/role": dial tcp 100.100.100.200:80: connect: connection refused`),
+				wantErr: merr.ErrServiceUnavailable,
+			},
+			{
+				name:    "client timeout string",
+				rawErr:  errors.New(`refresh EcsRamRole err: context deadline exceeded (Client.Timeout exceeded while awaiting headers)`),
+				wantErr: merr.ErrServiceUnavailable,
+			},
+			{
+				name:    "connection reset string",
+				rawErr:  errors.New(`refresh RoleArn sts token err: read tcp 10.0.0.1:12345->1.2.3.4:443: read: connection reset by peer`),
+				wantErr: merr.ErrIoTooManyRequests,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c := new(CredentialProvider)
+				mockAliyunCreds := mocks.NewCredential(t)
+				c.aliyunCreds = mockAliyunCreds
+				mockAliyunCreds.EXPECT().GetAccessKeyId().Return(nil, tc.rawErr).Times(1)
+
+				_, err := c.Retrieve()
+				require.Error(t, err)
+				assert.ErrorIs(t, err, tc.wantErr)
+				assert.True(t, merr.IsRetryableErr(err))
+				assert.False(t, errors.Is(err, context.DeadlineExceeded))
+			})
+		}
+	})
+
 	t.Run("ok", func(t *testing.T) {
 		c := new(CredentialProvider)
 		mockAliyunCreds := mocks.NewCredential(t)
@@ -474,4 +512,155 @@ func TestCredentialProvider_IsExpired(t *testing.T) {
 
 	// IsExpired must always return true without invoking the underlying credential client.
 	assert.True(t, c.IsExpired())
+}
+
+func TestCredentialProvider_OIDC_ClockAdvancesDuringFailure(t *testing.T) {
+	t.Run("urgent cooldown uses post-request timestamp", func(t *testing.T) {
+		now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			// Simulate a slow 10s STS failure before returning 503.
+			now = now.Add(10 * time.Second)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"Code":"ServiceUnavailable","Message":"overloaded"}`))
+		}))
+		defer srv.Close()
+
+		p := newOIDCCredentialProvider(oidcConfig{
+			roleArn:         "acs:ram::123:role/test",
+			oidcProviderArn: "acs:ram::123:oidc-provider/ack",
+			oidcTokenFile:   writeTempTokenFile(t, "jwt"),
+			roleSessionName: "milvus",
+			endpoint:        srv.URL,
+		})
+		p.nowFunc = func() time.Time { return now }
+		p.httpClient = srv.Client()
+
+		_, err := p.Retrieve()
+		require.Error(t, err)
+		assert.ErrorIs(t, err, merr.ErrServiceUnavailable)
+		assert.EqualValues(t, 1, calls.Load())
+
+		// 1s after the slow failure returned, urgent 5s cooldown must still hold.
+		now = now.Add(1 * time.Second)
+		_, err = p.Retrieve()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "cooldown")
+		assert.EqualValues(t, 1, calls.Load())
+	})
+
+	t.Run("cache expiring during slow failure is not returned", func(t *testing.T) {
+		now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := calls.Add(1)
+			if n == 1 {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(makeSTSJSON("STS.OLD", "SK.OLD", "TOK.OLD", now.Add(10*time.Minute)))
+				return
+			}
+			// Advance past cached expiration while the refresh request is in flight.
+			now = now.Add(8 * time.Second)
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"Code":"Throttling.User","Message":"throttled"}`))
+		}))
+		defer srv.Close()
+
+		p := newOIDCCredentialProvider(oidcConfig{
+			roleArn:         "acs:ram::123:role/test",
+			oidcProviderArn: "acs:ram::123:oidc-provider/ack",
+			oidcTokenFile:   writeTempTokenFile(t, "jwt"),
+			roleSessionName: "milvus",
+			endpoint:        srv.URL,
+		})
+		p.nowFunc = func() time.Time { return now }
+		p.httpClient = srv.Client()
+
+		v, err := p.Retrieve()
+		require.NoError(t, err)
+		assert.Equal(t, "STS.OLD", v.AccessKeyID)
+
+		// Move to 5s before expiry (within grace period); refresh takes 8s and fails.
+		now = now.Add(9*time.Minute + 55*time.Second)
+		_, err = p.Retrieve()
+		require.Error(t, err)
+		assert.ErrorIs(t, err, merr.ErrIoTooManyRequests)
+		assert.Empty(t, p.credentials.AccessKeyID)
+	})
+}
+
+func TestCredentialProvider_OIDC_InternalTimeoutDoesNotLeakContextDeadline(t *testing.T) {
+	unblock := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-unblock
+	}))
+	defer func() {
+		close(unblock)
+		srv.Close()
+	}()
+
+	p := newOIDCCredentialProvider(oidcConfig{
+		roleArn:         "acs:ram::123:role/test",
+		oidcProviderArn: "acs:ram::123:oidc-provider/ack",
+		oidcTokenFile:   writeTempTokenFile(t, "jwt"),
+		roleSessionName: "milvus",
+		endpoint:        srv.URL,
+	})
+	p.httpClient = &http.Client{Timeout: 50 * time.Millisecond}
+
+	_, err := p.Retrieve()
+	require.Error(t, err)
+	assert.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	assert.True(t, merr.IsRetryableErr(err))
+	assert.False(t, errors.Is(err, context.DeadlineExceeded), "internal STS timeout must not look like caller context deadline")
+}
+
+func TestCredentialProvider_OIDC_InvalidateForcesRefresh(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		w.WriteHeader(http.StatusOK)
+		if n == 1 {
+			_, _ = w.Write(makeSTSJSON("STS.FIRST", "SK1", "TOK1", now.Add(1*time.Hour)))
+			return
+		}
+		_, _ = w.Write(makeSTSJSON("STS.SECOND", "SK2", "TOK2", now.Add(2*time.Hour)))
+	}))
+	defer srv.Close()
+
+	p := newOIDCCredentialProvider(oidcConfig{
+		roleArn:         "acs:ram::123:role/test",
+		oidcProviderArn: "acs:ram::123:oidc-provider/ack",
+		oidcTokenFile:   writeTempTokenFile(t, "jwt"),
+		roleSessionName: "milvus",
+		endpoint:        srv.URL,
+	})
+	p.nowFunc = func() time.Time { return now }
+	p.httpClient = srv.Client()
+
+	v, err := p.Retrieve()
+	require.NoError(t, err)
+	assert.Equal(t, "STS.FIRST", v.AccessKeyID)
+	assert.EqualValues(t, 1, calls.Load())
+
+	// Normal call hits cache.
+	v, err = p.Retrieve()
+	require.NoError(t, err)
+	assert.Equal(t, "STS.FIRST", v.AccessKeyID)
+	assert.EqualValues(t, 1, calls.Load())
+
+	// Invalidate forces next Retrieve to fetch fresh credentials immediately.
+	p.Invalidate()
+	v, err = p.Retrieve()
+	require.NoError(t, err)
+	assert.Equal(t, "STS.SECOND", v.AccessKeyID)
+	assert.EqualValues(t, 2, calls.Load())
+
+	// Subsequent call hits cache again.
+	v, err = p.Retrieve()
+	require.NoError(t, err)
+	assert.Equal(t, "STS.SECOND", v.AccessKeyID)
+	assert.EqualValues(t, 2, calls.Load())
 }
