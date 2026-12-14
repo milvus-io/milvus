@@ -44,6 +44,19 @@ from utils.util_log import test_log as log
 
 event_lock = threading.Lock()
 request_lock = threading.Lock()
+_insert_pk_lock = threading.Lock()
+_last_insert_pk_by_scale = {}
+
+
+def _allocate_insert_pks(count, scale):
+    if count <= 0:
+        return range(0)
+    with _insert_pk_lock:
+        base_ts = int(time.time() * scale)
+        last_ts = _last_insert_pk_by_scale.get(scale, 0)
+        start_ts = max(base_ts, last_ts + 1)
+        _last_insert_pk_by_scale[scale] = start_ts + count - 1
+    return range(start_ts, start_ts + count)
 
 
 def get_chaos_info():
@@ -459,6 +472,23 @@ def record_error_message(checker, operation_name, error_msg, start_time=None):
     checker.error_messages = set(checker.error_message_samples.values())
 
 
+def _record_operation_failure(checker, operation_name, error_res, start_time, start_time_ts, elapsed, flag=True):
+    if flag:
+        try:
+            request_records.insert(operation_name, checker.c_name, start_time, elapsed, "False")
+        except Exception as e:
+            log.error(e)
+    checker._fail += 1
+    checker.fail_records.append(("failure", checker._succ + checker._fail, start_time, start_time_ts))
+    if hasattr(error_res, "message"):
+        error_msg = error_res.message
+    elif error_res is not None:
+        error_msg = str(error_res)
+    else:
+        error_msg = "Unknown error"
+    record_error_message(checker, operation_name, error_msg, start_time)
+
+
 def trace(fmt=DEFAULT_FMT, prefix="test", flag=True):
     def decorate(func):
         @functools.wraps(func)
@@ -846,19 +876,25 @@ class Checker:
             self._legacy_alias = alias
         return self._legacy_alias
 
-    def get_schema(self):
-        collection_info = self.milvus_client.describe_collection(self.c_name)
+    def get_schema(self, req_timeout=None):
+        collection_info = self.milvus_client.describe_collection(
+            self.c_name, timeout=timeout if req_timeout is None else req_timeout
+        )
         return collection_info
 
-    def insert_data(self, nb=constants.DELTA_PER_INS, partition_name=None):
+    def insert_data(self, nb=constants.DELTA_PER_INS, partition_name=None, req_timeout=None, check_running=False):
         partition_name = self.p_name if partition_name is None else partition_name
-        data = cf.gen_row_data_by_schema(nb=nb, schema=self.get_schema())
-        base_ts = int(time.time() * self.scale)
-        start_ts = max(base_ts, getattr(self, "_last_insert_ts", 0) + 1)
-        for i, row in enumerate(data):
-            row[self.int64_field_name] = start_ts + i
+        rpc_timeout = timeout if req_timeout is None else req_timeout
+        schema = self.get_schema(req_timeout=rpc_timeout)
+        if check_running and not getattr(self, "_keep_running", True):
+            return None, True
+        data = cf.gen_row_data_by_schema(nb=nb, schema=schema)
+        if check_running and not getattr(self, "_keep_running", True):
+            return None, True
+        pks = _allocate_insert_pks(len(data), self.scale)
+        for row, pk in zip(data, pks, strict=True):
+            row[self.int64_field_name] = pk
         if data:
-            self._last_insert_ts = start_ts + len(data) - 1
             for text_field in self.text_match_field_name_list:
                 texts = [row[text_field] for row in data if text_field in row]
                 if texts:
@@ -875,12 +911,14 @@ class Checker:
                         f"[insert_data] Found potential struct array field '{key}': {len(value)} items, first item: {value[0]}"
                     )
 
+        if check_running and not getattr(self, "_keep_running", True):
+            return None, True
         try:
             res = self.milvus_client.insert(
                 collection_name=self.c_name,
                 data=data,
                 partition_name=partition_name,
-                timeout=timeout,
+                timeout=rpc_timeout,
                 enable_traceback=enable_traceback,
                 check_task=CheckTasks.check_nothing,
             )
@@ -2213,7 +2251,10 @@ class UpsertChecker(Checker):
         # half of the data is upsert, the other half is insert
         rows = len(self.data)
         pk_old = [d[self.int64_field_name] for d in self.data[: rows // 2]]
-        self.data = cf.gen_row_data_by_schema(nb=constants.DELTA_PER_INS, schema=self.get_schema())
+        schema = self.get_schema()
+        if not self._keep_running:
+            return None, True
+        self.data = cf.gen_row_data_by_schema(nb=constants.DELTA_PER_INS, schema=schema)
         if not self._keep_running:
             return None, True
         pk_new = [d[self.int64_field_name] for d in self.data[rows // 2 :]]
@@ -3036,34 +3077,51 @@ class DeleteChecker(Checker):
         remaining = total_nb
         while remaining > 0 and self._keep_running:
             batch_nb = min(chunk_size, remaining)
-            self.insert_data(nb=batch_nb)
+            try:
+                res, ok = self.insert_data(nb=batch_nb, check_running=True)
+            except Exception as e:
+                return e, False
+            if not ok:
+                return res, False
+            if not self._keep_running:
+                return None, True
             remaining -= batch_nb
+        return None, True
 
     def update_delete_expr(self):
-        res = self.milvus_client.query(
-            collection_name=self.c_name,
-            filter=self.query_expr,
-            output_fields=[self.int64_field_name],
-            partition_name=self.p_name,
-            timeout=timeout,
-        )
-        all_ids = [r[self.int64_field_name] for r in res]
-        if len(all_ids) < 100:
-            # insert data in bounded chunks so stop requests do not block on a full 10k refill
-            self._refill_for_delete(total_nb=10000)
-            if not self._keep_running:
-                self.delete_expr = f"{self.int64_field_name} in []"
-                return
+        try:
             res = self.milvus_client.query(
                 collection_name=self.c_name,
                 filter=self.query_expr,
                 output_fields=[self.int64_field_name],
                 partition_name=self.p_name,
-                timeout=timeout,
+                timeout=query_timeout,
             )
+        except Exception as e:
+            return e, False
+        all_ids = [r[self.int64_field_name] for r in res]
+        if len(all_ids) < 100:
+            # insert data in bounded chunks so stop requests do not block on a full 10k refill
+            refill_res, refill_ok = self._refill_for_delete(total_nb=10000)
+            if not refill_ok:
+                return refill_res, False
+            if not self._keep_running:
+                self.delete_expr = f"{self.int64_field_name} in []"
+                return None, True
+            try:
+                res = self.milvus_client.query(
+                    collection_name=self.c_name,
+                    filter=self.query_expr,
+                    output_fields=[self.int64_field_name],
+                    partition_name=self.p_name,
+                    timeout=query_timeout,
+                )
+            except Exception as e:
+                return e, False
             all_ids = [r[self.int64_field_name] for r in res]
         delete_ids = all_ids[:3000]  # delete 3000 ids
         self.delete_expr = f"{self.int64_field_name} in {delete_ids}"
+        return None, True
 
     @trace()
     def delete_entities(self):
@@ -3078,7 +3136,15 @@ class DeleteChecker(Checker):
 
     @exception_handler()
     def run_task(self):
-        self.update_delete_expr()
+        start_time_ts = time.time()
+        start_time = datetime.fromtimestamp(start_time_ts).strftime("%Y-%m-%d %H:%M:%S.%f")
+        t0 = time.perf_counter()
+        prep_err, prep_ok = self.update_delete_expr()
+        if not prep_ok:
+            elapsed = time.perf_counter() - t0
+            log.info(f"delete_entities preparation error: {prep_err}")
+            _record_operation_failure(self, "delete_entities", prep_err, start_time, start_time_ts, elapsed)
+            return str(prep_err), False
         if not self._keep_running:
             return None, True
         res, result = self.delete_entities()

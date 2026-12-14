@@ -38,15 +38,29 @@ class RecoveryJournal:
 
     def __init__(self, path):
         self.path = Path(path)
+        self.lock_path = self.path.with_name(f"{self.path.name}.lock")
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.file = self.path.open("a+", encoding="utf-8")
+        self.lock_file = self.lock_path.open("a+", encoding="utf-8")
         try:
-            fcntl.flock(self.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self.file.seek(0)
-            self.records = [json.loads(line) for line in self.file]
+            fcntl.flock(self.lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.created = not self.path.exists()
+            self.file = self.path.open("a+", encoding="utf-8")
+            try:
+                fcntl.flock(self.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.file.seek(0)
+                self.records = [json.loads(line) for line in self.file]
+            except BaseException:
+                self.file.close()
+                if self.created:
+                    self.path.unlink(missing_ok=True)
+                raise
         except BaseException:
-            self.file.close()
+            self.lock_file.close()
             raise
+
+    @property
+    def is_closed(self):
+        return self.file.closed and self.lock_file.closed
 
     def append(self, kind, **values):
         record = {"kind": kind, "time": time.time(), **values}
@@ -65,8 +79,15 @@ class RecoveryJournal:
     def events(self, kind):
         return [record for record in self.records if record["kind"] == kind]
 
-    def close(self):
-        self.file.close()
+    def close(self, unlink=False):
+        try:
+            if not self.file.closed:
+                self.file.close()
+            if unlink and not self.lock_file.closed:
+                self.path.unlink(missing_ok=True)
+        finally:
+            if not self.lock_file.closed:
+                self.lock_file.close()
 
 
 class RecoveryContinuationChecker(Checker):
@@ -77,11 +98,8 @@ class RecoveryContinuationChecker(Checker):
         if not is_recovery_collection(name) or not name.replace("_", "").isalnum():
             raise ValueError(f"Use an exclusive collection starting with {COLLECTION_PREFIX}")
         journal_path = Path(DEFAULT_ARTIFACT_DIR) / f"{name}.jsonl"
-        existed_before_init = journal_path.exists()
         self.journal = RecoveryJournal(journal_path)
-        if resume and not self.journal.events("header"):
-            self.journal.close()
-            raise AssertionError("Cannot resume recovery workload without its original input journal")
+        wrote_header = False
         self.fatal_error = None
         schema = CollectionSchema(
             [
@@ -93,6 +111,8 @@ class RecoveryContinuationChecker(Checker):
             enable_dynamic_field=False,
         )
         try:
+            if resume and not self.journal.events("header"):
+                raise AssertionError("Cannot resume recovery workload without its original input journal")
             super().__init__(collection_name=name, shards_num=1, schema=schema, insert_data=False)
             description = self.milvus_client.describe_collection(name)
             self.collection_id = int(description["collection_id"])
@@ -120,6 +140,7 @@ class RecoveryContinuationChecker(Checker):
                     batch_size=self.batch_size,
                     phase_batches=self.phase_batches,
                 )
+                wrote_header = True
             self.attempts = self.journal.events("attempt")
             self.acknowledged = {record["batch"] for record in self.journal.events("ack")}
             self.observed = {pk for record in self.journal.events("observed") for pk in record["ids"]}
@@ -135,14 +156,12 @@ class RecoveryContinuationChecker(Checker):
                 checker_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
             )
         except BaseException:
-            has_header = bool(self.journal.events("header"))
-            self.close()
-            if not resume and not existed_before_init and not has_header:
-                journal_path.unlink(missing_ok=True)
+            unlink_empty = self.journal.created and not wrote_header
+            self.close(unlink_journal=unlink_empty)
             raise
 
-    def close(self):
-        if self.journal.file.closed:
+    def close(self, unlink_journal=False):
+        if self.journal.is_closed:
             return
         try:
             if hasattr(self, "milvus_client"):
@@ -150,7 +169,7 @@ class RecoveryContinuationChecker(Checker):
             if getattr(self, "_legacy_alias", None) is not None:
                 connections.disconnect(self._legacy_alias)
         finally:
-            self.journal.close()
+            self.journal.close(unlink=unlink_journal)
 
     def write_batch(self, payload_size=None, timeout=30):
         batch = len(self.attempts)
