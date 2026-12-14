@@ -2171,7 +2171,9 @@ TEST(JsonContainsByStatsTest, GroupByScalarReadersSurviveBuildUploadLoad) {
               -17);
 }
 
-TEST(JsonContainsByStatsTest, GroupByReaderRetainsEmptyStringRawFallback) {
+// Stats store a present "" as a value and only a missing key as null, so the
+// group-by reader returns "" without the raw JSON fallback.
+TEST(JsonContainsByStatsTest, GroupByReaderReadsEmptyString) {
     auto schema = std::make_shared<Schema>();
     auto field = schema->AddDebugField("json", DataType::JSON);
     const std::vector<std::string> documents{
@@ -2187,13 +2189,12 @@ TEST(JsonContainsByStatsTest, GroupByReaderRetainsEmptyStringRawFallback) {
                                           1);
     auto reader = stats->CreateShreddingReader("/s", JSONType::STRING, 4);
     ASSERT_NE(reader, nullptr);
-    EXPECT_FALSE(reader->Get(0).has_value());
+    ASSERT_TRUE(reader->Get(0).has_value());
+    EXPECT_EQ(std::get<std::string>(*reader->Get(0)), "");
     ASSERT_TRUE(reader->Get(1).has_value());
     EXPECT_EQ(std::get<std::string>(*reader->Get(1)), "value");
     EXPECT_FALSE(reader->Get(2).has_value());
     EXPECT_FALSE(reader->Get(3).has_value());
-    Json raw{simdjson::padded_string(documents[0])};
-    EXPECT_EQ(raw.at<std::string_view>("/s").value(), "");
 }
 
 // A JSON path index must win over the shredded-column scan. JSON stats are
