@@ -38,6 +38,8 @@ func (r Report) Project(base *datapb.Statistics, existing, writes []packed.Colum
 		return nil, merr.WrapErrParameterInvalidMsg("backfill writeStats must describe every manifest operation")
 	}
 	layout := make([]storagecommon.ColumnGroup, 0, len(existing))
+	// Only single-field groups can be retired by a measured replacement.
+	oldFilesByField := make(map[int64]int64)
 	var oldCount int64
 	for _, g := range existing {
 		group := storagecommon.ColumnGroup{Format: g.Format}
@@ -49,7 +51,11 @@ func (r Report) Project(base *datapb.Statistics, existing, writes []packed.Colum
 			group.Fields = append(group.Fields, id)
 		}
 		layout = append(layout, group)
-		oldCount += int64(len(g.Files))
+		fileCount := int64(len(g.Files))
+		oldCount += fileCount
+		if len(group.Fields) == 1 {
+			oldFilesByField[group.Fields[0]] = fileCount
+		}
 	}
 	layout, err := storagecommon.RestoreColumnGroupLayout(layout, base.GetLoadResource().GetColumnGroups())
 	if err != nil {
@@ -86,10 +92,8 @@ func (r Report) Project(base *datapb.Statistics, existing, writes []packed.Colum
 			groupsByField[id] = g
 		}
 	}
-	oldFiles := make(map[int64]int64)
 	formats := make(map[int64]string)
-	for i, g := range layout {
-		oldFiles[g.GroupID] = int64(len(existing[i].Files))
+	for _, g := range layout {
 		formats[g.GroupID] = g.Format
 	}
 	seen := make(map[int64]bool)
@@ -109,10 +113,11 @@ func (r Report) Project(base *datapb.Statistics, existing, writes []packed.Colum
 				return nil, merr.WrapErrDataIntegrityMsg("replacing field %d in a shared group requires remeasuring the remaining columns", id)
 			}
 			out.InsertBinlogSize -= old.MemorySize
-			out.InsertBinlogCount -= oldFiles[old.GroupId]
+			out.InsertBinlogCount -= oldFilesByField[id]
 		}
 	}
-	for i, g := range r.Groups {
+	for i := 0; i < len(writes) && i < len(r.Groups); i++ {
+		g := r.Groups[i]
 		m, err := g.Measure(writes[i], rows)
 		if err != nil {
 			return nil, err
