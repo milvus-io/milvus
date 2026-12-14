@@ -380,6 +380,7 @@ type LocalSegment struct {
 	fieldJSONStatsMu   sync.RWMutex
 }
 
+// NewSegment expects sealed load metadata from PrepareSegmentLoadInfo.
 func NewSegment(ctx context.Context,
 	collection *Collection,
 	manager SegmentManager,
@@ -387,12 +388,6 @@ func NewSegment(ctx context.Context,
 	version int64,
 	loadInfo *querypb.SegmentLoadInfo,
 ) (Segment, error) {
-	loadInfo = withoutJSONFlatIndexes(loadInfo, collection.Schema())
-	/*
-		CStatus
-		NewSegment(CCollection collection, uint64_t segment_id, SegmentType seg_type, CSegmentInterface* newSegment);
-	*/
-
 	base, err := newBaseSegment(collection, segmentType, version, loadInfo)
 	if err != nil {
 		return nil, err

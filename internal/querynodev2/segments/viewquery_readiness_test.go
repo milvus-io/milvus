@@ -133,7 +133,12 @@ func TestLoaderPrepareReadStateAdmissionAndCleanup(t *testing.T) {
 					require.EqualValues(t, 10, loader.pacer.reserved.MemorySize, "destroy private state before releasing admission")
 				}
 			}
-			read, err := loader.PrepareReadState(t.Context(), local, nil, &querypb.SegmentLoadInfo{SegmentID: 10}, collection)
+			prepareParams := mockey.Mock(prepareIndexLoadParams).Return(nil).Build()
+			defer prepareParams.UnPatch()
+			info, err := PrepareSegmentLoadInfo(&querypb.SegmentLoadInfo{SegmentID: 10}, collection.Schema())
+			require.NoError(t, err)
+			read, err := loader.PrepareReadState(t.Context(), local, nil, info, collection)
+			require.Equal(t, 1, prepareParams.Times())
 			require.Equal(t, outcome != "rejected", executed)
 			require.Zero(t, loader.pacer.reserved.MemorySize)
 			if outcome == "success" {

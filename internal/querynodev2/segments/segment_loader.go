@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -79,7 +80,7 @@ type Loader interface {
 	// and destroying any failed segment.
 	LoadSegment(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo) (LoadResourceReservation, error)
 
-	// PrepareReadState estimates and admits the exact private successor before executing it.
+	// PrepareReadState requires the private info returned by PrepareSegmentLoadInfo.
 	PrepareReadState(ctx context.Context, segment *LocalSegment, reuse ReadState, info *querypb.SegmentLoadInfo, collection *Collection) (ReadState, error)
 
 	LoadBloomFilterSetWithSchema(ctx context.Context, schema *schemapb.CollectionSchema, infos ...*querypb.SegmentLoadInfo) ([]*pkoracle.BloomFilterSet, error)
@@ -143,28 +144,18 @@ func (loader *segmentLoader) GetLocalDiskUsage() (int64, error) {
 // Call it before constructing a native segment or reopening it; neither the
 // coordinator's metadata nor a shared watch snapshot may be modified in place.
 func PrepareSegmentLoadInfo(info *querypb.SegmentLoadInfo, schema *schemapb.CollectionSchema) (*querypb.SegmentLoadInfo, error) {
-	prepared := proto.Clone(withoutJSONFlatIndexes(info, schema)).(*querypb.SegmentLoadInfo)
+	prepared := proto.Clone(info).(*querypb.SegmentLoadInfo)
+	if len(prepared.GetIndexInfos()) > 0 {
+		// Historical JSON flat indexes are logical-only.
+		prepared.IndexInfos = slices.DeleteFunc(prepared.IndexInfos, func(index *querypb.FieldIndexInfo) bool {
+			return indexparams.IsJSONFlatIndex(typeutil.GetFieldByID(schema, index.GetFieldID()).GetDataType(), index.GetIndexParams())
+		})
+	}
 	configureUseTakeForOutput(prepared, schema)
 	if err := prepareIndexLoadParams(prepared.GetIndexInfos()); err != nil {
 		return nil, err
 	}
 	return prepared, nil
-}
-
-// withoutJSONFlatIndexes gives physical consumers a private view only when a
-// historical logical-only index needs removing; shared coordinator metadata stays intact.
-func withoutJSONFlatIndexes(info *querypb.SegmentLoadInfo, schema *schemapb.CollectionSchema) *querypb.SegmentLoadInfo {
-	for _, index := range info.GetIndexInfos() {
-		if !indexparams.IsJSONFlatIndex(typeutil.GetFieldByID(schema, index.GetFieldID()).GetDataType(), index.GetIndexParams()) {
-			continue
-		}
-		filtered := proto.Clone(info).(*querypb.SegmentLoadInfo)
-		filtered.IndexInfos = lo.Filter(filtered.IndexInfos, func(index *querypb.FieldIndexInfo, _ int) bool {
-			return !indexparams.IsJSONFlatIndex(typeutil.GetFieldByID(schema, index.GetFieldID()).GetDataType(), index.GetIndexParams())
-		})
-		return filtered
-	}
-	return info
 }
 
 func configureUseTakeForOutput(loadInfo *querypb.SegmentLoadInfo, schema *schemapb.CollectionSchema) {

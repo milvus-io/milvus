@@ -76,7 +76,6 @@ func (s *sealedReadState) RowNum() int64 {
 // The caller pins reuse and collection until this operation completes, including
 // waiting for native execution to finish after cancellation.
 func (s *LocalSegment) prepareReadState(ctx context.Context, reuse ReadState, info *querypb.SegmentLoadInfo, collection *Collection, execute func(segcore.CSegment, *querypb.SegmentLoadInfo) error) (ReadState, error) {
-	info = withoutJSONFlatIndexes(info, collection.Schema())
 	if err := s.PinIfNotReleased(); err != nil {
 		return nil, err
 	}
@@ -96,10 +95,6 @@ func (s *LocalSegment) prepareReadState(ctx context.Context, reuse ReadState, in
 	}
 	read := &sealedReadState{Segment: s, parent: s, native: native}
 	read.refs.Store(1)
-	if err := prepareIndexLoadParams(info.GetIndexInfos()); err != nil {
-		read.ReleaseReadState()
-		return nil, err
-	}
 	if err := execute(native, info); err != nil {
 		read.ReleaseReadState()
 		return nil, err

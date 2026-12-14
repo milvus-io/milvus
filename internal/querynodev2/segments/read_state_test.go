@@ -25,7 +25,11 @@ import (
 
 // prepareReadStateForTest exercises the private state lifecycle without admission.
 func prepareReadStateForTest(ctx context.Context, local *LocalSegment, reuse ReadState, info *querypb.SegmentLoadInfo, collection *Collection) (ReadState, error) {
-	return local.prepareReadState(ctx, reuse, info, collection, func(native segcore.CSegment, prepared *querypb.SegmentLoadInfo) error {
+	prepared, err := PrepareSegmentLoadInfo(info, collection.Schema())
+	if err != nil {
+		return nil, err
+	}
+	return local.prepareReadState(ctx, reuse, prepared, collection, func(native segcore.CSegment, prepared *querypb.SegmentLoadInfo) error {
 		return native.Reopen(ctx, &segcore.ReopenRequest{LoadInfo: prepared, Collection: collection.GetCCollection(), LoadFields: collection.loadFields.Collect(), FieldHints: collection.fieldHints})
 	})
 }
