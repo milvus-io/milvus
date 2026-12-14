@@ -26,7 +26,6 @@
 #include "common/OpContext.h"
 #include "index/contracts/IIndex.h"
 #include "milvus-storage/format/vortex/vortex_translater.h"
-#include "milvus-storage/lob_column/lob_reference.h"
 #include "mmap/VortexColumn.h"
 #include "segcore/TextColumnCache.h"
 #include "segcore/default_fs.h"
@@ -112,7 +111,6 @@ class SegmentCachePin {
 
     void
     PinTextFiles(const ColumnInterface& column, const std::string& path) {
-        using namespace milvus_storage::lob_column;
         std::unordered_set<std::string> ids;
         const int64_t rows = column.NumRows();
         std::vector<int64_t> offsets(kTextLobIndexBuildBatchSize);
@@ -130,16 +128,11 @@ class SegmentCachePin {
             const auto values = take->Access<std::string_view>();
             for (int64_t i = 0; i < count; ++i) {
                 auto item = values[i];
-                if (!item.is_valid || item.value->empty()) {
+                if (!item.is_valid) {
                     continue;
                 }
-                auto ref = MakeTextLobEncodedRef(item.value->data(),
-                                                 item.value->size());
-                if (!IsInlineData(ref.data)) {
-                    AssertInfo(ref.size == LOB_REFERENCE_SIZE &&
-                                   ref.data[0] == FLAG_LOB_REFERENCE,
-                               "invalid TEXT LOB reference");
-                    ids.emplace(DecodeLOBReference(ref.data).file_id);
+                if (auto id = TextLobFileId(*item.value)) {
+                    ids.emplace(std::move(*id));
                 }
             }
         }

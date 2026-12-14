@@ -28,7 +28,7 @@ func (p *pinProxy) CollectionPin(_ context.Context, db, name string, action quer
 
 func TestCollectionPinREST(t *testing.T) {
 	params := paramtable.Get()
-	quota := params.QuotaConfig.QuotaAndLimitsEnabled
+	quota := &params.QuotaConfig.QuotaAndLimitsEnabled
 	old := quota.GetValue()
 	require.NoError(t, params.Save(quota.Key, "false"))
 	defer params.Save(quota.Key, old)

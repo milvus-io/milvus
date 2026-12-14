@@ -24,7 +24,9 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -43,6 +45,10 @@ inline milvus_storage::lob_column::EncodedRef
 MakeTextLobEncodedRef(const void* data, size_t size) {
     return {static_cast<const uint8_t*>(data), size};
 }
+
+// Empty and inline TEXT values have no backing LOB file.
+std::optional<std::string>
+TextLobFileId(std::string_view encoded);
 
 struct TextColumnCacheConfig {
     size_t max_file_readers = 64;  // Maximum number of cached file readers

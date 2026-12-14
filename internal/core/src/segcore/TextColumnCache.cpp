@@ -107,6 +107,19 @@ ReadLobBatchAsync(
 
 }  // namespace
 
+std::optional<std::string>
+TextLobFileId(std::string_view encoded) {
+    using namespace milvus_storage::lob_column;
+    const auto ref = MakeTextLobEncodedRef(encoded.data(), encoded.size());
+    if (ref.size == 0 || IsInlineData(ref.data)) {
+        return std::nullopt;
+    }
+    if (ref.size != LOB_REFERENCE_SIZE || !IsLOBReference(ref.data)) {
+        ThrowInfo(ErrorCode::DataFormatBroken, "invalid TEXT LOB reference");
+    }
+    return DecodeLOBReference(ref.data).file_id;
+}
+
 // The ordinary LOB reader caches open files, not payload bytes. A view owns
 // copies of exactly the immutable files referenced by its TEXT columns.
 // Multiple segments may reference different files under one partition path.
