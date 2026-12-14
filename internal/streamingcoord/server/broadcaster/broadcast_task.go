@@ -472,7 +472,7 @@ func (b *broadcastTask) prepareAckOnce(ctx context.Context, callback registry.Re
 		// Advance only this VChannel. A previous task may still be waiting
 		// for another shard or running its globally ordered AckAll.
 		if barrier && !funcutil.IsControlChannel(channel) {
-			ref, err = source.pin(ctx, channel)
+			ref, err = source.pin(ctx, b.messageTypeWithVersion, channel)
 		}
 		if err == nil && callback != nil {
 			err = callback(ctx, msg)

@@ -121,9 +121,15 @@ func TestSnapshotAnchorOldManifestAndDroppedInputs(t *testing.T) {
 	p.ManifestPath = old
 	p.StorageVersion = storage.StorageV3
 	m.Segments.PublishSegments([]*meta.SegmentInfo{p, anchorL0(2, 60, 70)})
-	v, err := h.s.refreshBroadcastDataView(t.Context(), 1)
+	sm, err := snapshot.NewSnapshotMeta(t.Context(), m.Catalog, m.ChunkManager)
+	require.NoError(t, err)
+	t.Cleanup(sm.Close)
+	h.s.snapshotMeta = sm
+	source := h.s.BroadcastDataViews()
+	v, err := source.Pin(t.Context(), message.MessageTypeCreateSnapshotV2, 1, nil)
 	require.NoError(t, err)
 	defer v.Deref()
+	version := v.Version()
 	entry.BuildID = 57
 	entry.Path = "57/1"
 	postCutDelete := filepath.Join(base, "delta", "post-cut")
@@ -190,10 +196,13 @@ func TestSnapshotAnchorOldManifestAndDroppedInputs(t *testing.T) {
 		require.Equal(t, []string{filepath.Join(cfg.RootPath, "index_files/59/1/1/1/index.bin")}, files[0].IndexFilePaths)
 		result.SnapshotInfo = &datapb.SnapshotInfo{Id: 42, CollectionId: 1, Name: "historical"}
 
-		sm, err := snapshot.NewSnapshotMeta(t.Context(), m.Catalog, m.ChunkManager)
-		require.NoError(t, err)
-		defer sm.LoaderCancel()
+		_, admitted := sm.TryGuardIndexGC(1)
+		require.False(t, admitted, "the old revision still owns build 56 before SaveSnapshot")
 		require.NoError(t, sm.SaveSnapshot(t.Context(), result))
+		v.Deref()
+		release, admitted := sm.TryGuardIndexGC(1)
+		require.True(t, admitted)
+		defer release()
 		require.Equal(t, []int64{56, 59}, result.BuildIDs)
 		sm.SetManifestIndexReader(m.ReadManifestIndexesWithIO)
 		saved, err := sm.ReadSnapshotDataByID(t.Context(), 1, "historical", true, 42)
@@ -251,7 +260,11 @@ func TestSnapshotAnchorOldManifestAndDroppedInputs(t *testing.T) {
 	require.Error(t, h.appendSnapshotBase(t.Context(), missing, newer.SegmentInfo, revision+9, nil, nil))
 	require.Empty(t, missing.Segments)
 	m.Segments.SetSegment(1, newer)
-	_, err = snapshotAt(t, h, c, v)
+	recovered, err := source.Pin(t.Context(), message.MessageTypeCreateSnapshotV2, 1, version)
+	require.NoError(t, err)
+	require.NotNil(t, recovered)
+	defer recovered.Deref()
+	_, err = snapshotAt(t, h, c, recovered)
 	require.Error(t, err)
 }
 
@@ -403,6 +416,8 @@ func TestSnapshotRecoveredAnchorSurvivesFirstGC(t *testing.T) {
 	require.NoError(t, h.s.checkMissingBroadcastDataView(ctx, msg, 1, version))
 	h.s.SetCollectionDroppedChecker(func(context.Context, int64) (bool, error) { return false, nil })
 	require.NoError(t, bc.AttachDataViews(ctx, h.s.BroadcastDataViews()))
+	_, admitted := sm.TryGuardIndexGC(1)
+	require.False(t, admitted, "recovered checkpoint must protect historical files before first GC")
 	require.NoError(t, manager.GarbageCollect(ctx, 1, 1))
 	callbacks := &ddl.Callbacks{Deps: ddl.Deps{SnapshotManager: snapshot.NewSnapshotManager(m, sm, nil, nil, h, nil, nil, nil)}}
 	callbacks.RegisterSnapshotCallbacks()
@@ -434,7 +449,9 @@ func TestSnapshotRecoveredAnchorSurvivesFirstGC(t *testing.T) {
 	published, err := sm.ReadSnapshotDataByID(ctx, 1, "recovered", true, 42)
 	require.NoError(t, err)
 	require.Equal(t, []int64{1}, published.SegmentIDs)
-	// A failed TOMBSTONE save retains the exact version until shutdown.
+	// A failed TOMBSTONE save retains the version and file pin until shutdown.
+	_, admitted = sm.TryGuardIndexGC(1)
+	require.False(t, admitted)
 	require.NoError(t, manager.GarbageCollect(ctx, 1, 1))
 	pinned, err := manager.Get(ctx, 1, version)
 	require.NoError(t, err)
@@ -442,6 +459,10 @@ func TestSnapshotRecoveredAnchorSurvivesFirstGC(t *testing.T) {
 	pinned.Deref()
 	closeBC()
 	unpatch()
+	release, admitted := sm.TryGuardIndexGC(1)
+	require.True(t, admitted)
+	release()
+	require.True(t, sm.IsSegmentGCBlocked(1, 1))
 	require.NoError(t, manager.GarbageCollect(ctx, 1, 1))
 	ref, err := manager.Get(ctx, 1, version)
 	require.NoError(t, err)
@@ -794,7 +815,12 @@ func TestSnapshotDelayedShardWithReplicatedDrop(t *testing.T) {
 	published := *coll
 	published.State = etcdpb.CollectionState_CollectionCreated
 	m.AddCollection(&published)
+	release, ok := sm.TryGuardIndexGC(2)
+	require.True(t, ok, "failed attempts must release file pins")
+	release()
 	require.NoError(t, ack(snap, fast, 100))
+	_, ok = sm.TryGuardIndexGC(2)
+	require.False(t, ok, "the first shard must protect files without the control ACK")
 	require.NoError(t, ack(snap, control, 101))
 	require.NoError(t, ack(drop, fast, 120))
 	require.Zero(t, m.GetSegment(ctx, 21).GetL0InvalidatedAtTimetick(), "DropPartition must wait for AckAll")
@@ -809,4 +835,56 @@ func TestSnapshotDelayedShardWithReplicatedDrop(t *testing.T) {
 	data, err := sm.ReadSnapshotDataByID(ctx, 2, "before", true, 42)
 	require.NoError(t, err)
 	require.ElementsMatch(t, []int64{21, 22}, data.SegmentIDs)
+}
+
+func TestSnapshotFilesDrainBeforePin(t *testing.T) {
+	h, _ := anchorFixture(t)
+	sm := snapshot.CreateTestSnapshotMeta(t)
+	t.Cleanup(sm.Close)
+	h.s.snapshotMeta = sm
+	source := h.s.BroadcastDataViews()
+	local, ok := sm.TryGuardIndexGC(1)
+	require.True(t, ok)
+	orphan, ok := sm.TryGuardIndexGC(-1)
+	require.True(t, ok)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := source.Pin(ctx, message.MessageTypeCreateSnapshotV2, 1, nil)
+	require.ErrorIs(t, err, context.Canceled)
+	done := make(chan struct{})
+	var pin dataview.DataViewRef
+	go func() {
+		defer close(done)
+		pin, err = source.Pin(t.Context(), message.MessageTypeCreateSnapshotV2, 1, nil)
+	}()
+	require.Eventually(t, func() bool {
+		release, admitted := sm.TryGuardIndexGC(1)
+		if admitted {
+			release()
+		}
+		return !admitted
+	}, 5*time.Second, time.Millisecond)
+	local()
+	select {
+	case <-done:
+		t.Fatal("pin published while orphan deletion was in progress")
+	default:
+	}
+	orphan()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("pin did not resume after draining both groups")
+	}
+	require.NoError(t, err)
+	recovered, err := source.Pin(t.Context(), message.MessageTypeCreateSnapshotV2, 1, pin.Version())
+	require.NoError(t, err)
+	pin.Deref()
+	pin.Deref()
+	_, ok = sm.TryGuardIndexGC(-1)
+	require.False(t, ok)
+	recovered.Deref()
+	release, ok := sm.TryGuardIndexGC(-1)
+	require.True(t, ok)
+	release()
 }

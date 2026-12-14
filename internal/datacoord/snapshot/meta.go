@@ -227,6 +227,9 @@ type SnapshotMeta struct {
 	// In-flight index reclamation by collection, including the group for unknown
 	// collections. Protected by SegmentProtectionMu.
 	activeIndexGC map[int64]indexGCGroup
+	// Overlapping shard ACK refs. These only defer file reclamation, so
+	// compaction and manifest publication can advance between shard cuts.
+	snapshotFilePins map[int64]int
 
 	// ===== Compaction protection (TTL-bound) =====
 	// SegmentProtectionUntil: segmentID -> latest active protection expiry (Unix seconds).
@@ -1360,11 +1363,11 @@ func (sm *SnapshotMeta) TryGuardIndexGC(collectionID int64) (release func(), ok 
 	sm.SegmentProtectionMu.Lock()
 	defer sm.SegmentProtectionMu.Unlock()
 	if collectionID < 0 {
-		if sm.SnapshotPendingCollections.Len() != 0 {
+		if sm.SnapshotPendingCollections.Len() != 0 || len(sm.snapshotFilePins) != 0 {
 			return nil, false
 		}
 		collectionID = unknownIndexGCCollectionID
-	} else if sm.SnapshotPendingCollections.Contain(collectionID) {
+	} else if sm.SnapshotPendingCollections.Contain(collectionID) || sm.snapshotFilePins[collectionID] != 0 {
 		return nil, false
 	}
 	if sm.activeIndexGC == nil {
@@ -1387,6 +1390,45 @@ func (sm *SnapshotMeta) TryGuardIndexGC(collectionID int64) (release func(), ok 
 			sm.activeIndexGC[collectionID] = group
 		}
 	}, true
+}
+
+// PinSnapshotFiles precedes version selection and is repeated for exact
+// recovery before GC starts. Drain already admitted deletes (including V0
+// orphans) without holding SegmentProtectionMu across I/O.
+func (sm *SnapshotMeta) PinSnapshotFiles(ctx context.Context, collectionID int64) (func(), error) {
+	sm.SegmentProtectionMu.Lock()
+	if sm.snapshotFilePins == nil {
+		sm.snapshotFilePins = make(map[int64]int)
+	}
+	sm.snapshotFilePins[collectionID]++
+	local, orphan := sm.indexGCDrainLocked(collectionID), sm.indexGCDrainLocked(unknownIndexGCCollectionID)
+	sm.SegmentProtectionMu.Unlock()
+	release := func() {
+		sm.SegmentProtectionMu.Lock()
+		defer sm.SegmentProtectionMu.Unlock()
+		sm.snapshotFilePins[collectionID]--
+		if sm.snapshotFilePins[collectionID] == 0 {
+			delete(sm.snapshotFilePins, collectionID)
+		}
+	}
+	if err := waitForSnapshotFiles(ctx, local, orphan); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
+}
+
+func waitForSnapshotFiles(ctx context.Context, groups ...<-chan struct{}) error {
+	for _, drained := range groups {
+		if drained != nil {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-drained:
+			}
+		}
+	}
+	return ctx.Err()
 }
 
 // SetSnapshotPending blocks compaction commit and new index reclamation until

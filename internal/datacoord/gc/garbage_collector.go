@@ -47,6 +47,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
@@ -874,7 +875,8 @@ func (gc *GarbageCollector) recycleUnusedBinLogWithChecker(ctx context.Context, 
 			return true
 		}
 
-		var indexCollectionID, indexBuildID int64
+		var indexCollectionID, indexBuildID, observedID int64
+		var observed *datapb.SegmentInfo
 		rel, underInsert := strings.CutPrefix(chunkInfo.FilePath, insertPrefix)
 		parts := strings.SplitN(rel, "/", 5)
 		if underInsert && len(parts) >= 4 && parts[3] == "_index" {
@@ -929,6 +931,10 @@ func (gc *GarbageCollector) recycleUnusedBinLogWithChecker(ctx context.Context, 
 
 			segment := gc.Meta.GetSegment(ctx, segmentID)
 
+			observedID = segmentID
+			if segment != nil {
+				observed = segment.SegmentInfo
+			}
 			// Skip V3 segments — orphan files managed by loon
 			if segment != nil && segment.GetStorageVersion() == storage.StorageV3 {
 				valid++
@@ -966,6 +972,10 @@ func (gc *GarbageCollector) recycleUnusedBinLogWithChecker(ctx context.Context, 
 			if indexBuildID != 0 {
 				didRemove, err = gc.removeIndexFile(ctx, file, indexCollectionID, indexBuildID)
 			} else {
+				// A queued orphan can become a registered delta or stats file.
+				if current := gc.Meta.GetSegment(ctx, observedID); current != nil && current.SegmentInfo != observed {
+					return struct{}{}, nil
+				}
 				didRemove, err = gc.removeResourceFile(ctx, file)
 			}
 			if err != nil {
@@ -1025,12 +1035,7 @@ func (gc *GarbageCollector) recycleDataViews(ctx context.Context, signal <-chan 
 			continue
 		}
 
-		gcCtx, release, admitted := gc.beginResourceGC(ctx, collectionID)
-		if !admitted {
-			continue
-		}
-		err := gc.Option.DataViewGC.GarbageCollect(gcCtx, collectionID, 1)
-		release()
+		err := gc.Option.DataViewGC.GarbageCollect(ctx, collectionID, 1)
 		if err != nil {
 			logger.Warn(ctx, "DataView GC failed", mlog.FieldCollectionID(collectionID), mlog.Err(err))
 		}
@@ -1180,6 +1185,7 @@ func (gc *GarbageCollector) RecycleDroppedSegments(ctx context.Context, signal <
 	io := packed.NewManifestIOContext(1)
 	defer io.Close()
 	log.Info(ctx, "start to GC segments", mlog.Int("drop_num", len(drops)))
+	frontiers := make(l0Frontiers)
 	for segmentID, segment := range drops {
 		if ctx.Err() != nil {
 			// process canceled, stop.
@@ -1225,7 +1231,7 @@ func (gc *GarbageCollector) RecycleDroppedSegments(ctx context.Context, signal <
 			continue
 		}
 
-		gc.RecycleDroppedSegment(ctx, io, segmentID)
+		gc.recycleDroppedSegment(ctx, io, segmentID, frontiers)
 	}
 }
 
@@ -1261,6 +1267,42 @@ func (gc *GarbageCollector) dataViewCompactionProtection(children map[int64][]in
 	return protected
 }
 
+// Cache one retention read per physical channel for this sweep only. F is
+// monotonic, so an older value can only postpone deletion. An omitted shard
+// (including TryLock contention) provides no proof, even for an empty view.
+type l0Frontiers map[string]map[string]uint64
+
+func (gc *GarbageCollector) retainL0(segment *meta.SegmentInfo, frontiers l0Frontiers) bool {
+	if segment.GetLevel() != datapb.SegmentLevel_L0 {
+		return false
+	}
+	if segment.GetIsImporting() {
+		return segment.GetCompacted() // unpublished restore input
+	}
+	// Only compacted or DDL-invalidated drops can contribute to an older cut.
+	if !segment.GetCompacted() && segment.GetL0InvalidatedAtTimetick() == 0 {
+		return false
+	}
+	coll := gc.Meta.GetCollection(segment.GetCollectionID())
+	if coll == nil || coll.State == etcdpb.CollectionState_CollectionDropping {
+		return false
+	}
+	end := meta.SegmentEffectiveDmlTs(segment.SegmentInfo)
+	if end == 0 || gc.Meta.DataViewManager == nil {
+		return true
+	}
+	channel := segment.GetInsertChannel()
+	physical := funcutil.ToPhysicalChannel(channel)
+	if _, read := frontiers[physical]; !read {
+		frontiers[physical] = gc.Meta.DataViewManager.DataViewRetention(physical)
+	}
+	return end > frontiers[physical][channel]
+}
+
+func (gc *GarbageCollector) RecycleDroppedSegment(ctx context.Context, io *packed.ManifestIOContext, segmentID int64) {
+	gc.recycleDroppedSegment(ctx, io, segmentID, make(l0Frontiers))
+}
+
 // recycleDroppedSegment marks its index tasks deleted before removing a
 // dropped segment's files, segment-index records, and finally segment record.
 //
@@ -1286,30 +1328,17 @@ func (gc *GarbageCollector) dataViewCompactionProtection(children map[int64][]in
 // surface NotFound, or batching RemoveSegmentIndex past the per-buildID
 // keyLock — must preserve these invariants, otherwise dropped-segment GC
 // will silently break under load.
-func (gc *GarbageCollector) RecycleDroppedSegment(ctx context.Context, io *packed.ManifestIOContext, segmentID int64) {
-	segment := gc.Meta.GetSegment(ctx, segmentID)
-	if segment == nil || segment.GetState() != commonpb.SegmentState_Dropped {
-		return
-	}
-	ctx, release, admitted := gc.tryBeginIndexGC(ctx, segment.GetCollectionID())
-	if !admitted {
-		return
-	}
-	defer release()
+func (gc *GarbageCollector) recycleDroppedSegment(ctx context.Context, io *packed.ManifestIOContext, segmentID int64, frontiers l0Frontiers) {
 	// Rollback may advance a retained Dropped segment's manifest while keeping
 	// its files. Serialize prefix deletion with that metadata transfer.
 	locks := gc.Meta.GetSegmentManifestLocks()
 	locks.Lock(segmentID)
 	defer locks.Unlock(segmentID)
-	segment = gc.Meta.GetSegment(ctx, segmentID)
-	if segment == nil || segment.GetState() != commonpb.SegmentState_Dropped {
+	segment := gc.Meta.GetSegment(ctx, segmentID)
+	if segment == nil || segment.GetState() != commonpb.SegmentState_Dropped || gc.retainL0(segment, frontiers) {
 		return
 	}
 	log := mlog.With(mlog.Int64("segmentID", segmentID), mlog.Int64("collectionID", segment.GetCollectionID()))
-	if gc.resourceFileProtected(segment.GetCollectionID(), segmentID, -1) {
-		return
-	}
-
 	if ctx.Err() != nil {
 		return
 	}
@@ -1319,8 +1348,7 @@ func (gc *GarbageCollector) RecycleDroppedSegment(ctx context.Context, io *packe
 		return
 	}
 	defer release()
-	if gc.Option.SnapshotMeta != nil && gc.Option.IndexMeta.UsesSegmentSummaries() &&
-		gc.Option.SnapshotMeta.IsSegmentGCBlocked(segment.GetCollectionID(), segmentID) {
+	if gc.resourceFileProtected(segment.GetCollectionID(), segmentID, -1) {
 		return
 	}
 	segIndexes, indexFiles, blockReason := gc.GetDroppedSegmentIndexFiles(ctx, io, segmentID)
@@ -1731,11 +1759,6 @@ func (gc *GarbageCollector) collectionRecyclable(ctx context.Context, collection
 // RootCoord removes the collection itself, and DataCoord cleans up its
 // metrics on OnCollectionRemoved.
 func (gc *GarbageCollector) recycleDroppedCollection(ctx context.Context, collectionID int64, vChannels []string) error {
-	ctx, release, admitted := gc.beginResourceGC(ctx, collectionID)
-	if !admitted {
-		return nil
-	}
-	defer release()
 	if err := gc.Meta.DropSegmentChangeGroupsOfCollection(ctx, collectionID); err != nil {
 		return err
 	}
@@ -1909,7 +1932,8 @@ func (gc *GarbageCollector) RemoveObjectFiles(ctx context.Context, filePaths map
 	for filePath := range filePaths {
 		filePath := filePath
 		future := gc.Option.RemoveObjectPool.Submit(func() (struct{}, error) {
-			removed, err := gc.removeResourceFile(ctx, filePath)
+			collectionID, segmentID, buildID := gc.resourceFileIdentity(filePath)
+			removed, err := gc.removeAdmittedFile(ctx, filePath, collectionID, segmentID, buildID)
 			if errors.Is(err, merr.ErrIoKeyNotFound) {
 				return struct{}{}, nil
 			}
@@ -1944,12 +1968,7 @@ func (gc *GarbageCollector) recycleUnusedIndexes(ctx context.Context, signal <-c
 		gc.ackSignal(signal)
 
 		log := mlog.With(mlog.Int64("collectionID", idx.CollectionID), mlog.Int64("fieldID", idx.FieldID), mlog.Int64("indexID", idx.IndexID))
-		gcCtx, release, admitted := gc.tryBeginIndexGC(ctx, idx.CollectionID)
-		if !admitted {
-			continue
-		}
-		err := gc.Option.IndexMeta.RemoveIndex(gcCtx, idx.CollectionID, idx.IndexID)
-		release()
+		err := gc.Option.IndexMeta.RemoveIndex(ctx, idx.CollectionID, idx.IndexID)
 		if err != nil {
 			log.Warn(ctx, "remove index on collection fail", mlog.Err(err))
 			continue
@@ -2012,11 +2031,6 @@ func (gc *GarbageCollector) recycleUnusedSegIndexesForSegment(ctx context.Contex
 	if len(candidates) == 0 {
 		return
 	}
-	ctx, release, admitted := gc.tryBeginIndexGC(ctx, candidates[0].CollectionID)
-	if !admitted {
-		return
-	}
-	defer release()
 	segment := gc.Meta.GetSegment(ctx, segmentID)
 	indexMeta := gc.Option.IndexMeta
 	usesSummaries := indexMeta.UsesSegmentSummaries()
@@ -2590,11 +2604,6 @@ func (gc *GarbageCollector) removeV0Orphan(ctx context.Context, prefix string, b
 	// A row may have been retired after a snapshot captured its files.
 	// Without collection context, pending snapshots and unloaded ref indexes
 	// anywhere block deletion.
-	ctx, releaseOuter, admitted := gc.tryBeginIndexGC(ctx, -1)
-	if !admitted {
-		return
-	}
-	defer releaseOuter()
 	release, ok := gc.guardIndexGC(-1)
 	if !ok {
 		return
@@ -3447,10 +3456,5 @@ func (gc *GarbageCollector) recycleSnapshots(ctx context.Context, signal <-chan 
 // Hold its publication lock through object and catalog deletion; a later retry
 // then writes a complete new bundle after cleanup rather than racing deletion.
 func (gc *GarbageCollector) recyclePendingSnapshot(ctx context.Context, info *datapb.SnapshotInfo) (bool, error) {
-	ctx, release, admitted := gc.beginResourceGC(ctx, info.GetCollectionId())
-	if !admitted {
-		return false, nil
-	}
-	defer release()
 	return gc.Option.SnapshotMeta.CleanupPendingSnapshotFiles(ctx, info, gc.Option.Cli)
 }

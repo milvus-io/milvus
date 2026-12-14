@@ -56,7 +56,7 @@ func barrierCollectionID(ch string) (int64, error) {
 	return id, nil
 }
 
-func (source *DataViewSource) pin(ctx context.Context, ch string) (qviews.DataViewRef, error) {
+func (source *DataViewSource) pin(ctx context.Context, kind message.MessageTypeWithVersion, ch string) (qviews.DataViewRef, error) {
 	id, err := barrierCollectionID(ch)
 	if err != nil {
 		return nil, err
@@ -64,7 +64,7 @@ func (source *DataViewSource) pin(ctx context.Context, ch string) (qviews.DataVi
 	if source == nil {
 		return nil, merr.WrapErrServiceNotReadyMsg("DataView source is not attached")
 	}
-	return source.Refresh(ctx, id)
+	return source.Pin(ctx, kind, id, nil)
 }
 
 // Called under b.mu or before publishing the task.
@@ -93,7 +93,7 @@ func (b *broadcastTask) attachDataViews(ctx context.Context, source *DataViewSou
 			return err
 		}
 		b.mu.Unlock()
-		ref, err := source.Get(ctx, id, cp.AckDataVersion)
+		ref, err := source.Pin(ctx, b.messageTypeWithVersion, id, cp.AckDataVersion)
 		if err == nil && ref == nil && source.CheckMissing != nil {
 			err = source.CheckMissing(ctx, msg, id, cp.AckDataVersion)
 		}

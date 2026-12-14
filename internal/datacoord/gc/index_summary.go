@@ -130,28 +130,18 @@ func (gc *GarbageCollector) referencedSummaryBuild(ctx context.Context, cache *i
 // dispatched after the scan has advanced. A pending snapshot owns its selected
 // revisions until its durable pins are installed.
 func (gc *GarbageCollector) guardIndexGC(collectionID int64) (func(), bool) {
-	if gc.Option.SnapshotMeta == nil || !gc.Option.IndexMeta.UsesSegmentSummaries() {
+	if gc.Option.SnapshotMeta == nil {
 		return func() {}, true
 	}
 	return gc.Option.SnapshotMeta.TryGuardIndexGC(collectionID)
 }
 
-// removeIndexFile rechecks the captured build after both snapshot admission gates.
-// Async workers acquire the guards here, immediately before removing the object.
+// Queued index deletes use the build selected by the layout-specific scanner.
 func (gc *GarbageCollector) removeIndexFile(ctx context.Context, file string, collectionID, buildID int64) (bool, error) {
-	ctx, release, admitted := gc.tryBeginIndexGC(ctx, collectionID)
-	if !admitted {
-		return false, nil
-	}
-	defer release()
-	releaseIndex, ok := gc.guardIndexGC(collectionID)
+	release, ok := gc.guardIndexGC(collectionID)
 	if !ok {
 		return false, nil
 	}
-	defer releaseIndex()
-	if gc.resourceFileProtected(collectionID, -1, buildID) {
-		return false, nil
-	}
-	err := gc.Option.Cli.Remove(ctx, file)
-	return err == nil, err
+	defer release()
+	return gc.removeAdmittedFile(ctx, file, collectionID, -1, buildID)
 }

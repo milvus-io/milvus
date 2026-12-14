@@ -132,7 +132,7 @@ recovery, including for historical TruncateCollection and DropPartition
 barriers. CreateSnapshot requires a version in each business checkpoint.
 It can replay without the reader only for a confirmed collection drop or
 the same committed snapshot generation. Recovery never substitutes Latest.
-See [Snapshot selection](snapshot.md).
+See [Snapshot selection and GC](snapshot.md#gc-and-recovery).
 
 After AckAll succeeds the task retains its pins until TOMBSTONE persistence
 succeeds. A failed save retries only the write. If the coordinator crashes

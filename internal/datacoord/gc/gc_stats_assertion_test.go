@@ -1,7 +1,6 @@
 package gc
 
 import (
-	"context"
 	"path"
 	"testing"
 
@@ -10,10 +9,8 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/storage"
-	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 )
 
 func TestGCAssertionProtectsAllStatsStorageLayouts(t *testing.T) {
@@ -32,13 +29,8 @@ func TestGCAssertionProtectsAllStatsStorageLayouts(t *testing.T) {
 		require.NoError(t, cm.Write(ctx, path.Join(cm.RootPath(), file), []byte("data")))
 	}
 	m.MetaStore.SetCollectionSource(gcLiveCollectionMeta().MetaStore.CollectionSource())
-	protected := true
-	patchGCResourceKeys(t, func(context.Context, ...message.ResourceKey) (broadcaster.Guard, error) {
-		if protected {
-			return nil, context.DeadlineExceeded
-		}
-		return testResourceGuard(func() {}), nil
-	})
+	release, err := dm.SnapshotMeta.PinSnapshotFiles(ctx, 1)
+	require.NoError(t, err)
 	collector := NewGarbageCollector(m, nil, GcOption{Cli: cm, SnapshotMeta: dm.SnapshotMeta})
 	defer collector.Close()
 	sweep := func() {
@@ -52,7 +44,13 @@ func TestGCAssertionProtectsAllStatsStorageLayouts(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, exists, file)
 	}
-	protected = false
+	dm.SnapshotMeta.RegisterSnapshotProtection(&datapb.SnapshotInfo{Id: 42, CollectionId: 1}, nil, []int64{10, 20})
+	release()
+	sweep()
+	for _, file := range old {
+		require.FileExists(t, path.Join(cm.RootPath(), file))
+	}
+	dm.SnapshotMeta.RebuildAllSegmentProtection()
 	sweep()
 	for _, file := range old {
 		exists, err := cm.Exist(ctx, path.Join(cm.RootPath(), file))

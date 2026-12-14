@@ -5,78 +5,13 @@ import (
 	"path"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
-	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
-	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/pkg/v3/common"
-	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
-	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-type (
-	gcPermitContextKey struct{}
-	gcPermitScope      struct{ collectionID int64 }
-)
-
-// beginResourceGC is acquired at execution time, outside coordinator meta locks.
-// Nested file removals inherit the enclosing operation's permit; this keeps
-// permission through file removal and the matching metadata transaction.
-func (gc *GarbageCollector) beginResourceGC(ctx context.Context, collectionID int64) (context.Context, func(), bool) {
-	return gc.acquireResourceGC(ctx, collectionID, func(ctx context.Context, keys ...message.ResourceKey) (broadcaster.Guard, error) {
-		ctx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
-		defer cancel()
-		return broadcast.AcquireResourceKeys(ctx, keys...)
-	})
-}
-
-func (gc *GarbageCollector) tryBeginIndexGC(ctx context.Context, collectionID int64) (context.Context, func(), bool) {
-	return gc.acquireResourceGC(ctx, collectionID, broadcast.TryAcquireResourceKeys)
-}
-
-func (gc *GarbageCollector) acquireResourceGC(ctx context.Context, collectionID int64, acquire func(context.Context, ...message.ResourceKey) (broadcaster.Guard, error)) (context.Context, func(), bool) {
-	if scope, ok := ctx.Value(gcPermitContextKey{}).(gcPermitScope); ok && (scope.collectionID < 0 || scope.collectionID == collectionID) {
-		return ctx, func() {}, true
-	}
-	scoped := context.WithValue(ctx, gcPermitContextKey{}, gcPermitScope{collectionID})
-	resources := []message.ResourceKey{message.NewExclusiveClusterResourceKey()}
-	var dbName, collectionName string
-	if collectionID >= 0 {
-		coll := gc.Meta.GetCollection(collectionID)
-		// Dropping is published by the ordered Drop callback, after preceding
-		// Snapshot callbacks. No new capture can start for this collection ID.
-		if coll == nil || coll.State == etcdpb.CollectionState_CollectionDropping {
-			return scoped, func() {}, true
-		}
-		dbName, collectionName = coll.DatabaseName, coll.Schema.GetName()
-		resources = []message.ResourceKey{
-			message.NewSharedDBNameResourceKey(dbName),
-			message.NewExclusiveCollectionNameResourceKey(dbName, collectionName),
-		}
-	}
-	guard, err := acquire(ctx, resources...)
-	if err != nil {
-		return ctx, nil, false
-	}
-	if collectionID >= 0 {
-		coll := gc.Meta.GetCollection(collectionID)
-		if coll == nil || coll.State == etcdpb.CollectionState_CollectionDropping {
-			guard.Release()
-			return scoped, func() {}, true
-		}
-		// Rename may win before acquisition. Never delete under the old name's lock.
-		if coll.DatabaseName != dbName || coll.Schema.GetName() != collectionName {
-			guard.Release()
-			return ctx, nil, false
-		}
-	}
-	return scoped, guard.Release, true
-}
-
-// resourceFileIdentity recognizes existing storage layouts. Unknown ownership
-// uses a global permit, rather than silently bypassing unfinished broadcasts.
+// Keep precise ownership for snapshot checks even after index records retire.
 func (gc *GarbageCollector) resourceFileIdentity(file string) (collectionID, segmentID, buildID int64) {
 	collectionID, segmentID, buildID = -1, -1, -1
 	// path.Join omits both spellings of the bucket root from object keys.
@@ -128,7 +63,7 @@ func (gc *GarbageCollector) resourceFileIdentity(file string) (collectionID, seg
 			return idx.CollectionID, idx.SegmentID, buildID
 		}
 	}
-	// A manifest can outlive IndexMeta. Only narrow the permit when the
+	// A manifest can outlive IndexMeta. Only narrow the owner when the
 	// remaining segment row verifies the identity of a complete object key.
 	if path.Clean(file) != file {
 		return
@@ -169,16 +104,19 @@ func (gc *GarbageCollector) resourceFileProtected(collectionID, segmentID, build
 	return collectionID < 0 && segmentID < 0 && buildID < 0 && sm.SnapshotID2Info != nil && sm.SnapshotID2Info.Len() > 0
 }
 
-// removeResourceFile covers asynchronous workers as well as synchronous paths.
-// Re-read Snapshot references after admission: AckAll may have handed protection
-// to the formal Snapshot since the scanner selected this object.
+// Standalone orphan workers admit at execution. A segment/index group
+// already holds admission through its catalog update and only rechecks pins.
 func (gc *GarbageCollector) removeResourceFile(ctx context.Context, file string) (bool, error) {
 	collectionID, segmentID, buildID := gc.resourceFileIdentity(file)
-	ctx, release, ok := gc.beginResourceGC(ctx, collectionID)
+	release, ok := gc.guardIndexGC(collectionID)
 	if !ok {
 		return false, nil
 	}
 	defer release()
+	return gc.removeAdmittedFile(ctx, file, collectionID, segmentID, buildID)
+}
+
+func (gc *GarbageCollector) removeAdmittedFile(ctx context.Context, file string, collectionID, segmentID, buildID int64) (bool, error) {
 	if gc.resourceFileProtected(collectionID, segmentID, buildID) {
 		return false, nil
 	}
@@ -189,11 +127,6 @@ func (gc *GarbageCollector) removeResourceFile(ctx context.Context, file string)
 // v3SegmentGCPrefix has already verified the root and exact segment identity,
 // including legacy namespaces. Do not infer a different owner from the path.
 func (gc *GarbageCollector) removeResourcePrefix(ctx context.Context, prefix string, collectionID, segmentID int64) error {
-	ctx, release, ok := gc.beginResourceGC(ctx, collectionID)
-	if !ok {
-		return merr.WrapErrServiceNotReadyMsg("GC could not acquire a permit for segment %d", segmentID)
-	}
-	defer release()
 	if gc.resourceFileProtected(collectionID, segmentID, -1) {
 		return merr.WrapErrServiceNotReadyMsg("snapshot protects segment %d", segmentID)
 	}

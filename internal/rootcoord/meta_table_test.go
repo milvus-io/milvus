@@ -47,7 +47,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
-	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -3809,10 +3808,6 @@ func TestTruncateCallbacksWaitForRestore(t *testing.T) {
 	callback := &DDLCallback{Core: &Core{meta: mt}}
 	header := &message.TruncateCollectionMessageHeader{CollectionId: 1}
 	const shard = "test_1v0"
-	raw := message.NewTruncateCollectionMessageBuilderV2().WithHeader(header).
-		WithBody(&message.TruncateCollectionMessageBody{}).WithVChannel(shard).
-		MustBuildMutable().WithTimeTick(100).WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(1))
-	once := message.AckResultTruncateCollectionMessageV2{Message: message.MustAsImmutableTruncateCollectionMessageV2(raw)}
 	broadcast := message.NewTruncateCollectionMessageBuilderV2().WithHeader(header).
 		WithBody(&message.TruncateCollectionMessageBody{}).WithBroadcast([]string{shard}, message.OptBuildBroadcastAckBarrier()).MustBuildBroadcast()
 	all := message.BroadcastResultTruncateCollectionMessageV2{
@@ -3820,14 +3815,11 @@ func TestTruncateCallbacksWaitForRestore(t *testing.T) {
 		Results: map[string]*message.AppendResult{shard: {TimeTick: 100}},
 	}
 
-	require.ErrorIs(t, callback.truncateCollectionV2AckOnceCallback(ctx, once), merr.ErrServiceNotReady)
 	require.Empty(t, mt.collID2Meta[1].Properties)
 	require.ErrorIs(t, callback.truncateCollectionV2AckCallback(ctx, all), merr.ErrServiceNotReady)
 	require.ErrorIs(t, mt.TruncateCollection(ctx, all), merr.ErrServiceNotReady)
 
-	// A replay after the collection has been removed can finish its shard ACK.
 	delete(mt.collID2Meta, 1)
-	require.NoError(t, callback.truncateCollectionV2AckOnceCallback(ctx, once))
 	require.ErrorIs(t, mt.TruncateCollection(ctx, all), errAlterCollectionNotFound)
 }
 

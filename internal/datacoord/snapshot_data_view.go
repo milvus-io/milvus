@@ -110,8 +110,8 @@ func (h *ServerHandler) appendSnapshotBases(ctx context.Context, data *snapshots
 	collectionID := data.SnapshotInfo.CollectionId
 	for _, part := range shard.Partitions {
 		if !slices.Contains(data.SnapshotInfo.PartitionIds, part.PartitionId) && len(part.SegmentIds) > 0 {
-			// A legacy DropPartition checkpoint can leave the old bases in
-			// this pin until the earlier, globally ordered AckAll repairs it.
+			// This shard may have been pinned before the preceding
+			// DropPartition AckAll published the partition change.
 			if slices.Contains(coll.DroppingPartitions, part.PartitionId) {
 				continue
 			}
@@ -142,8 +142,8 @@ func (h *ServerHandler) appendSnapshotBases(ctx context.Context, data *snapshots
 	return nil
 }
 
-// An older coordinator could ACK Truncate before retiring its prefix. The
-// ordered collection metadata includes the completed cut by Snapshot AckAll,
+// Truncate retires its prefix in AckAll. By Snapshot AckAll the ordered
+// collection metadata includes the completed cut,
 // even for an older pinned projection or a compacted L0 without a DDL marker.
 func retiredByTruncate(seg *datapb.SegmentInfo, tick uint64) bool {
 	return tick != 0 && seg.GetState() == commonpb.SegmentState_Dropped &&
@@ -151,8 +151,8 @@ func retiredByTruncate(seg *datapb.SegmentInfo, tick uint64) bool {
 }
 
 // The barrier splits L0 batches at the cut. A batch may overlap the pinned
-// manifest's coverage. Compaction can retire it after the ACK, while the task's
-// collection resource key keeps both its metadata and its files alive.
+// manifest's coverage. If compaction retires it after the ACK, the oldest
+// retained Transform frontier still protects its metadata and delta files.
 func (h *ServerHandler) appendSnapshotL0(ctx context.Context, data *snapshotstorage.SnapshotData, cut *msgpb.MsgPosition, covered, truncated uint64) error {
 	segments := h.s.meta.SelectSegments(ctx, meta.WithCollection(data.SnapshotInfo.CollectionId), meta.WithChannel(cut.ChannelName), meta.SegmentFilterFunc(func(seg *meta.SegmentInfo) bool {
 		if seg.GetLevel() != datapb.SegmentLevel_L0 || len(seg.GetDeltalogs()) == 0 || seg.GetIsImporting() || seg.GetState() == commonpb.SegmentState_Importing {
@@ -161,8 +161,8 @@ func (h *ServerHandler) appendSnapshotL0(ctx context.Context, data *snapshotstor
 		if retiredByTruncate(seg.SegmentInfo, truncated) {
 			return false
 		}
-		// A later DDL can retire this L0 before AckAll, including a batch
-		// already compacted into a newer manifest. Compare only local WAL ticks.
+		// Historical shard callbacks could retire this L0 before Snapshot
+		// AckAll, even after compaction. Compare only local WAL ticks.
 		if until := seg.GetL0InvalidatedAtTimetick(); until != 0 {
 			if cut.Timestamp >= until {
 				return false

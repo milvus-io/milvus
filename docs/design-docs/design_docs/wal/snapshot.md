@@ -87,20 +87,45 @@ bases and compacted L0 entirely within that local prefix, including older
 inputs without an invalidation marker. A later Truncate cannot advance
 this metadata until the snapshot has completed.
 
-The [task reservation](broadcast_gc_assertion.md) protects segment metadata and
-files until durable snapshot references take ownership. An uncertain checkpoint
-write keeps its prepared version. AckAll retains the references across retries
-and releases them on success. Resource reservations last until TOMBSTONE is
-durable. Recovery restores reservations and exact references before GC.
-If the coordinator restarts between publication and durable TOMBSTONE, a
+## GC and recovery
+
+DataCoord retains a dropped L0 that can contribute to an older snapshot cut
+until its effective end is covered by the oldest retained DataView on that
+VChannel. The exclusive Transform frontier F = min(W, A) never regresses.
+A newer view alone cannot establish coverage. Each sweep reads retention
+once per affected PChannel. A busy collection omitted from that read, a
+missing shard, zero coverage or an unknown end defers deletion. A missing
+or Dropping collection has no future cut. Replay checkpoints, restore jobs,
+import state, retention time and published snapshot references still apply.
+
+A segment can advance its manifest without changing its ID. Before selecting
+a CreateSnapshot shard version, DataCoord pins the collection's files in
+SnapshotMeta and drains admitted deletions, including V0 orphans of unknown
+ownership. Each shard holds its own pin. Compaction can still publish new
+revisions. Other barrier messages and ordinary Latest readers acquire no
+snapshot file pins. An uncertain checkpoint write keeps the original pin.
+On restart, DataCoord reinstates the pins with the exact versions before
+GC starts. Failed acquisitions release their temporary pins.
+
+Queued deletes check local admission at execution. Grouped segment and index
+deletions retain admission through their catalog update. Workers recheck
+SegmentID or BuildID against snapshot references before deleting objects.
+LOB GC also reads published snapshot manifest revisions and defers deletion
+if a new SnapshotID appeared after the scan or a revision was unreadable.
+Legacy capture and AckAll drain local deletions before generating the bundle.
+
+AckAll publishes durable snapshot references. The task keeps its shard
+references and file pins through callback and TOMBSTONE retries. A durable
+TOMBSTONE or coordinator shutdown releases them. If the coordinator
+restarts between publication and durable TOMBSTONE, a
 committed snapshot with the same collection ID, name and SnapshotID permits
 idempotent replay even if the version has been collected. Otherwise a missing
 version for a live collection fails recovery. Replay never substitutes Latest.
 
 **Boundary of #56601.** When Mix selects a fallback parent, a retained compacted
 L0 overlapping its uncovered range is included even if the replacement has
-already consumed it. Inputs collected before the task acquired its reservation
-cannot be reconstructed by this scan. Index readiness, compaction policy and
+already consumed it. The scan cannot reconstruct inputs collected before the
+first shard pin. Index readiness, compaction policy and
 summary materialization remain unchanged.
 
 Old Snapshot WAL messages without Barrier retain their legacy interpretation.
@@ -114,17 +139,16 @@ expiry must obey the existing retention/replication contract.
 
 ## Replica operations after Restore
 
-A fast business channel can reach a destructive DDL before CreateCollection
-or Restore has registered the collection. BARRIER preparation retries until
-the local collection is Created and a DataView can be published. This also
-covers the asynchronous copy phase in CollectionRestoring. Truncate guards
-compaction in AckOnce. Both DDLs check restore state in ordered AckAll. CommitImport uses
-the local Job's preparation and commit state. None of these checks inspects
-another task's ACKs or waits for its TOMBSTONE.
+A fast business channel can reach a later DDL before CreateCollection or
+Restore has registered the collection. CreateSnapshot BARRIER preparation
+retries until the local collection is Created and a DataView can be
+published. This includes the asynchronous copy phase in CollectionRestoring.
 
-The shard can then advance while other tasks still have outstanding final
-callbacks. The broadcaster keeps only the pending schema ALTER index for
-schema readers. See [retirement and replay](broadcast_ack_module.md#truncate-and-partition-drop).
+Truncate guards compaction in AckOnce. Truncate and DropPartition check
+restore state in ordered AckAll before retiring data. CommitImport uses
+the local Job's preparation and commit state. Shard ACKs can advance while
+other tasks still have outstanding final callbacks. See
+[retirement and replay](broadcast_ack_module.md#truncate-and-partition-drop).
 
 ## Validation
 
