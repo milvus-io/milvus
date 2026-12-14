@@ -60,12 +60,15 @@ func (s nativeReadable) QuerySegment() segments.Segment   { return s.read }
 
 type gatedSearchSegment struct {
 	segments.Segment
-	started chan<- struct{}
+	started chan<- int64
 	gate    <-chan struct{}
 }
 
 func (s gatedSearchSegment) Search(ctx context.Context, req *segments.SearchRequest) (*segments.SearchResult, error) {
-	close(s.started)
+	select {
+	case s.started <- req.GetNumOfQuery():
+	default:
+	}
 	select {
 	case <-s.gate:
 		return s.Segment.Search(ctx, req)
@@ -238,7 +241,7 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 		t.Run("a ready sibling reduces while the first scan waits", func(t *testing.T) {
 			previous := cfg.MaxReadConcurrency.SwapTempValue("2")
 			defer cfg.MaxReadConcurrency.SwapTempValue(previous)
-			started, gate := make(chan struct{}), make(chan struct{})
+			started, gate := make(chan int64, 1), make(chan struct{})
 			unblock := sync.OnceFunc(func() { close(gate) })
 			reduce := metrics.QueryNodeSQScheduler.StageQueueWait.WithLabelValues("705", "search_reduce")
 			before := executiontest.HistogramSampleCount(t, reduce)
@@ -845,23 +848,22 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 	})
 	t.Run("cancel representative after freeze", func(t *testing.T) {
 		release, gate := make(chan struct{}), make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		resume := sync.OnceFunc(func() { close(gate) })
+		defer unblock()
+		defer resume()
 		started := make(chan int, 1)
 		block := blockQuery(t, started, release)
 		receive(t, started)
-		var origin func(context.Context, *segments.SearchRequest, []segments.Segment) ([]*segments.SearchResult, error)
-		scan := mockey.Mock(segments.SearchSelectedSegments).Origin(&origin).To(func(ctx context.Context, req *segments.SearchRequest, selected []segments.Segment) ([]*segments.SearchResult, error) {
-			select {
-			case started <- 1:
-			default:
-			}
-			select {
-			case <-gate:
-			case <-ctx.Done():
-				return nil, context.Cause(ctx)
-			}
-			return origin(ctx, req, selected)
-		}).Build()
-		defer scan.UnPatch()
+		scanNQ := make(chan int64, 1)
+		original := handles
+		handles = make([]qnview.SealedSegmentHandle, len(original))
+		defer func() { handles = original }()
+		for i, h := range original {
+			seg := h.Segment().(nativeReadable)
+			seg.read = gatedSearchSegment{Segment: seg.read, started: scanNQ, gate: gate}
+			handles[i] = fakeSealedSegmentHandle{id: h.ID(), segment: seg}
+		}
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		a, b := make(chan error, 1), make(chan error, 1)
@@ -869,15 +871,16 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 		awaitDepth(t, 2)
 		go func() { _, err := search(t.Context(), 2, true); b <- err }()
 		awaitDepth(t, 4)
-		close(release)
-		receive(t, started)
+		unblock()
+		require.EqualValues(t, 2, receive(t, scanNQ))
 		cancel()
 		require.ErrorIs(t, receive(t, a), context.Canceled)
 		require.EqualValues(t, 4, borrows.Load())
-		close(gate)
+		resume()
 		require.NoError(t, receive(t, block))
 		require.NoError(t, receive(t, b))
-		require.Zero(t, borrows.Load())
+		// The surviving member can return while the canceled member releases its reads outside the scheduler lock.
+		require.Eventually(t, func() bool { return borrows.Load() == 0 }, 5*time.Second, time.Millisecond)
 	})
 	t.Run("same logical ID with a different physical read", func(t *testing.T) {
 		release := make(chan struct{})
