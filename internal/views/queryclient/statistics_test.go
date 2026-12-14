@@ -103,23 +103,24 @@ func TestStatisticsCollectionAggregatesAndPropagatesFailure(t *testing.T) {
 		mockey.Mock((*shardViewQueryClient).statistics).To(func(_ *shardViewQueryClient, _ context.Context, channel string, collectionID int64, req *viewpb.StatisticsRequest, barrierMVCC uint64) (int64, error) {
 			require.EqualValues(t, 1, collectionID)
 			require.EqualValues(t, 99, barrierMVCC)
+			require.Equal(t, []int64{5}, req.GetPartitionIds())
 			if channel == "b" {
 				return 7, shardErr
 			}
 			return 5, nil
 		}).Build()
-		resolver := &legacyResolver{vchannels: []string{"a", "b"}}
-		client := &legacyClient{shardClient: &shardViewQueryClient{}, shardResolver: resolver}
-		req := &viewpb.StatisticsRequest{}
-		rows, err := client.Statistics(t.Context(), 1, req, 99)
+		resolver := &fanoutResolver{vchannels: []string{"a", "b"}}
+		client := &viewQueryClientImpl{shardClient: &shardViewQueryClient{}, deps: Dependencies{ShardResolver: resolver}}
+		req := &StatisticsRequest{CollectionID: 1, BarrierMVCC: 99, PartitionIDs: []int64{5}}
+		rows, err := client.Statistics(t.Context(), req)
 		require.NoError(t, err)
-		require.EqualValues(t, 12, rows)
+		require.EqualValues(t, 12, rows.RowCount)
 		shardErr = context.DeadlineExceeded
-		rows, err = client.Statistics(t.Context(), 1, req, 99)
+		rows, err = client.Statistics(t.Context(), req)
 		require.True(t, errors.Is(err, context.DeadlineExceeded))
 		require.Zero(t, rows)
-		mockey.Mock((*legacyResolver).ResolveVChannels).Return(nil, context.Canceled).Build()
-		_, err = client.Statistics(t.Context(), 1, req, 99)
+		mockey.Mock((*fanoutResolver).ResolveVChannels).Return(nil, context.Canceled).Build()
+		_, err = client.Statistics(t.Context(), req)
 		require.True(t, errors.Is(err, context.Canceled))
 	})
 }

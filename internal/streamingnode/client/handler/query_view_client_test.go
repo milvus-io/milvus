@@ -8,7 +8,9 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
@@ -432,4 +434,26 @@ func (s *noopViewSyncClientStream) RecvMsg(interface{}) error {
 func decodeOutgoingQueryViewPChannel(ctx context.Context) (types.PChannelInfo, error) {
 	md, _ := metadata.FromOutgoingContext(ctx)
 	return worknodehandler.DecodeQueryViewPChannelFromIncomingContext(metadata.NewIncomingContext(ctx, md))
+}
+
+func TestQueryPlanOrdinaryErrorsBypassAssignmentRecovery(t *testing.T) {
+	for _, rpcErr := range []error{
+		status.Error(codes.Unknown, "node not match in an unrelated error"),
+		status.Error(codes.FailedPrecondition, "unrelated precondition"),
+		status.Error(codes.InvalidArgument, "invalid query"),
+		viewerror.NewGRPCStatusFromViewError(viewerror.NewViewNotFound("missing view")).Err(),
+	} {
+		t.Run(rpcErr.Error(), func(t *testing.T) {
+			calls := 0
+			client := newTestHandlerClient(&fakeQueryPlanServiceClient{
+				getQueryPlan: func(context.Context, *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+					calls++
+					return nil, rpcErr
+				},
+			}, nil, nil)
+			_, err := client.QueryViewClient().GetQueryPlan(context.Background(), qviews.ShardID{VChannel: "p0"}, &viewpb.GetQueryPlanRequest{})
+			require.Equal(t, status.Code(rpcErr), status.Code(err))
+			require.Equal(t, 1, calls)
+		})
+	}
 }

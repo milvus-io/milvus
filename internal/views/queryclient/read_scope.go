@@ -70,7 +70,7 @@ func readScope[T any](ctx context.Context, c *viewQueryClientImpl, db, name stri
 			ready := false
 			if !errors.Is(prior, merr.ErrCollectionNotLoaded) {
 				var err error
-				ready, err = c.legacyClient.HasAvailableReplicas(ctx, bound.VChannels)
+				ready, err = c.hasAvailableReplicas(ctx, bound.VChannels)
 				if err != nil {
 					return err
 				}
@@ -126,4 +126,18 @@ func (c *viewQueryClientImpl) loadError(ctx context.Context, id int64, partition
 		}
 	}
 	return err
+}
+
+func (c *viewQueryClientImpl) hasAvailableReplicas(ctx context.Context, vchannels []string) (bool, error) {
+	for _, channel := range vchannels {
+		route, err := c.shardClient.replicas.route(channel)
+		if err != nil {
+			return false, ToMilvusError(err)
+		}
+		available, err := route.hasAvailableReplica(ctx)
+		if err != nil || !available {
+			return false, err
+		}
+	}
+	return true, nil
 }

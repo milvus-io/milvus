@@ -30,7 +30,7 @@ func TestEmptyPlanPreservesFeatureAndSnapshot(t *testing.T) {
 				expectedBit = bit
 				plan.ExecutionSummary = &viewpb.ExecutionSummary{GlobalOptimizer: &viewpb.GlobalOptimizerExecutionSummary{Flags: 1 << viewpb.GlobalOptimizerExecutionSummary_PrunedByScalarFiltering}}
 			}
-			query, err := newLegacyQueryCollector().Reduce(t.Context(), &LegacyQueryRequest{Req: &internalpb.RetrieveRequest{}}, []ShardPlan{plan})
+			query, err := newQueryCollector().Reduce(t.Context(), &internalpb.RetrieveRequest{}, nil, []ShardPlan{plan})
 			require.NoError(t, err)
 			require.Len(t, query, 1)
 			require.Equal(t, expectedBit, query[0].FeatureBits&bit)
@@ -39,7 +39,7 @@ func TestEmptyPlanPreservesFeatureAndSnapshot(t *testing.T) {
 				{Nq: 2, Topk: 3, MetricType: "L2"},
 				{IsAdvanced: true, SubReqs: []*internalpb.SubSearchRequest{{Nq: 2, Topk: 3, MetricType: "L2"}, {Nq: 2, Topk: 4, MetricType: "IP"}}},
 			} {
-				search, err := newLegacySearchCollector().Reduce(t.Context(), req, []ShardPlan{plan})
+				search, err := newSearchCollector().Reduce(t.Context(), req, []ShardPlan{plan})
 				require.NoError(t, err)
 				require.Len(t, search, 1)
 				require.Equal(t, expectedBit, search[0].FeatureBits&bit)
@@ -60,7 +60,7 @@ func TestEmptyCountResults(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			paramtable.Init()
 			schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", IsPrimaryKey: true, DataType: schemapb.DataType_Int64}}}
-			req := &LegacyQueryRequest{Schema: schema, Req: &internalpb.RetrieveRequest{Aggregates: []*planpb.Aggregate{{Op: planpb.AggregateOp_count, FieldId: 100}}}}
+			req := &internalpb.RetrieveRequest{Aggregates: []*planpb.Aggregate{{Op: planpb.AggregateOp_count, FieldId: 100}}}
 			plan := ShardPlan{ShardID: qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}}
 			bit, _ := featureusage.ExecBit(featureusage.FeatureSegmentPrune)
 			var expectedBit uint64
@@ -73,11 +73,11 @@ func TestEmptyCountResults(t *testing.T) {
 				{{}},
 				{{}, {FieldsData: []*schemapb.FieldData{{Type: schemapb.DataType_Int64, Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{5}}}}}}}}},
 			} {
-				collector := newLegacyQueryCollector()
+				collector := newQueryCollector()
 				for _, r := range input {
 					require.NoError(t, collector.Add(plan.ShardID, &viewpb.QueryOnViewResponse{LegacyResults: r}))
 				}
-				result, err := collector.Reduce(t.Context(), req, []ShardPlan{plan})
+				result, err := collector.Reduce(t.Context(), req, schema, []ShardPlan{plan})
 				require.NoError(t, err)
 				require.Len(t, result, 1)
 				require.Len(t, result[0].GetFieldsData(), 1)
@@ -167,30 +167,30 @@ func TestEmptyNonCountAggregateResults(t *testing.T) {
 		{"max_integer", planpb.AggregateOp_max, 100, schemapb.DataType_Int64},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			req := &LegacyQueryRequest{Schema: schema, Req: &internalpb.RetrieveRequest{Aggregates: []*planpb.Aggregate{{Op: tc.op, FieldId: tc.fieldID}}}}
+			req := &internalpb.RetrieveRequest{Aggregates: []*planpb.Aggregate{{Op: tc.op, FieldId: tc.fieldID}}}
 			// Match Proxy's decomposition: execution receives sum/count, never avg.
 			if tc.op == planpb.AggregateOp_avg {
 				operators, err := agg.NewAggregate("avg", tc.fieldID, "avg(pk)", schemapb.DataType_Int64)
 				require.NoError(t, err)
-				req.Req.Aggregates = nil
+				req.Aggregates = nil
 				for _, operator := range operators {
-					req.Req.Aggregates = append(req.Req.Aggregates, operator.ToPB())
+					req.Aggregates = append(req.Aggregates, operator.ToPB())
 				}
 			}
 			plan := ShardPlan{ShardID: qviews.ShardID{VChannel: "p_1v0", ReplicaID: 1}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 100, TransformingTimetick: 90}, ExecutionSummary: &viewpb.ExecutionSummary{GlobalOptimizer: &viewpb.GlobalOptimizerExecutionSummary{Flags: 1 << viewpb.GlobalOptimizerExecutionSummary_PrunedByScalarFiltering}}}
 			// No workers and fieldless responses must agree, including the
 			// multi-worker reduction path. The wire carries null aggregate states.
 			for _, workerCount := range []int{0, 1, 2} {
-				collector := newLegacyQueryCollector()
+				collector := newQueryCollector()
 				inputs := make([]*internalpb.RetrieveResults, workerCount)
 				for i := range inputs {
 					inputs[i] = &internalpb.RetrieveResults{}
 					require.NoError(t, collector.Add(plan.ShardID, &viewpb.QueryOnViewResponse{LegacyResults: inputs[i]}))
 				}
-				results, err := collector.Reduce(t.Context(), req, []ShardPlan{plan})
+				results, err := collector.Reduce(t.Context(), req, schema, []ShardPlan{plan})
 				require.NoError(t, err)
 				require.Len(t, results, 1)
-				require.Len(t, results[0].GetFieldsData(), len(req.Req.Aggregates))
+				require.Len(t, results[0].GetFieldsData(), len(req.Aggregates))
 				if tc.op == planpb.AggregateOp_avg {
 					require.Equal(t, schemapb.DataType_Int64, results[0].FieldsData[1].Type)
 					require.Equal(t, []int64{0}, results[0].FieldsData[1].GetScalars().GetLongData().GetData())

@@ -205,9 +205,9 @@ func TestReplicaLoadCheckAllQueryEntrypoints(t *testing.T) {
 	client.replicas, client.loadChecks = r, checks
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	_, err := client.Search(ctx, &ShardSearchRequest{VChannel: "p_100v0", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newLegacySearchCollector()})
+	_, err := client.Search(ctx, &ShardSearchRequest{VChannel: "p_100v0", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newSearchCollector()})
 	require.ErrorIs(t, err, merr.ErrCollectionNotLoaded)
-	_, err = client.Query(ctx, &ShardQueryRequest{VChannel: "p_100v0", Req: &internalpb.RetrieveRequest{CollectionID: 100}, Reducer: newLegacyQueryCollector()})
+	_, err = client.Query(ctx, &ShardQueryRequest{VChannel: "p_100v0", Req: &internalpb.RetrieveRequest{CollectionID: 100}, Reducer: newQueryCollector()})
 	require.ErrorIs(t, err, merr.ErrCollectionNotLoaded)
 	_, err = client.statistics(ctx, "p_100v0", 100, &viewpb.StatisticsRequest{}, 0)
 	require.ErrorIs(t, err, merr.ErrCollectionNotLoaded)

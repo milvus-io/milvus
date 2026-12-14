@@ -38,7 +38,7 @@ workers for vchannel 1 -- gRPC Chunks --> [vchannel ReduceStream 1] --+
 segment results with Batch reduction, then split and send them over bidirectional
 gRPC. Each [per-vchannel reducer](../../../internal/views/queryclient/shard_client.go#L124)
 owns streams for its QueryPlan's workers; the
-[final reducer](../../../internal/views/queryclient/legacy_client.go#L178) owns the
+[final reducer](../../../internal/views/queryclient/shard_stream.go) owns the
 vchannel streams. Hybrid Search uses one such tree per sub-search, sharing the
 vchannel QueryPlan, then retains existing Proxy fusion.
 
@@ -110,7 +110,7 @@ Query, ANN variants, Search grouping/aggregation and legacy Hybrid fusion can
 stream, including Query Group By + ORDER BY, global aggregates, valid QueryScan
 function chains, ordinary ungrouped L0/L1/L2 reranking, and legacy Hybrid Group By.
 Unsupported reranking remains Batch, as does retained-plan requery. Exact gates:
-[Query](../../../internal/views/queryclient/legacy_client.go#L290),
+[Query](../../../internal/views/queryclient/query_execution.go),
 [QueryScan validation](../../../internal/proxy/dql/query_function_chain.go#L29),
 [Search/Hybrid](../../../internal/proxy/dql/task_search.go#L1678).
 
@@ -181,7 +181,7 @@ promise lower worker memory. Proxy can consume and reduce child input as it
 arrives and cancel unnecessary tails. Both reduction levels are inside Proxy;
 the boundary between them is an in-memory `Recv()`, not another RPC.
 See [worker handlers](../../../internal/views/viewquery/server.go#L130) and
-[stream composition](../../../internal/views/queryclient/legacy_client.go#L178).
+[stream composition](../../../internal/views/queryclient/shard_stream.go).
 
 | Alternative | Decision |
 | --- | --- |
@@ -240,8 +240,8 @@ Sources: [Search factories](../../../internal/util/searchutil/reduce_stream/sear
 
 | Owner | Owned objects and responsibility |
 | --- | --- |
-| Proxy task | Request settings, attempt output/metadata, final stream(s), stopping and retry decisions. |
-| `legacyClient` | Resolves vchannels and constructs final stream(s); returns plans for existing postprocessing/requery. |
+| Proxy | Sends the public request and consumes the unary response. |
+| `viewQueryClientImpl` | Resolves vchannels, constructs and consumes final streams, handles retries and snapshots winning plans after close for requery. |
 | `shardViewQueryClient` | Uses `executeShard` to plan and open worker streams; constructs each vchannel stream. |
 | Each reducer | `childStreams`, `childBuffers`, policy-specific output Buffer and metadata. |
 | `reduce.ChildStreams` | Per-child receiving/drained flags, completion channel, cancellation and pending receives. |
@@ -538,7 +538,7 @@ Group By + ORDER BY uses the grouped path described below. ORDER BY without a li
 shared Query validation before Batch/Streaming selection: segment-side sorting
 can materialize all matching rows, and Proxy's output quota does not protect that
 stage. Valid unlimited plain Query without ORDER BY remains streaming-eligible.
-Sources: [eligibility](../../../internal/views/queryclient/legacy_client.go#L290),
+Sources: [eligibility](../../../internal/views/queryclient/query_execution.go),
 [ORDER BY validation](../../../internal/proxy/dql/task_query.go#L905).
 
 ### 6. Ordered Search
@@ -718,9 +718,9 @@ working interrupt exchange yet. Search and Query have separate typed envelopes.
 Source: [ViewQueryService](../../../pkg/proto/view.proto#L402).
 
 ```text
-Proxy task       legacyClient       shard client        QN/SN service
+Proxy            ViewQueryClient    shard client        QN/SN service
     |                  |                  |                   |
-    | Execute()        |                  |                   |
+    | Search/Query     |                  |                   |
     +----------------->| resolve vchannels                    |
     |                  +----------------->| GetQueryPlan       |
     |                  |                  | open worker RPCs   |
@@ -728,13 +728,13 @@ Proxy task       legacyClient       shard client        QN/SN service
     |                  |                  |                   | Batch execution
     |                  |                  |                   | split result
     |                  |<-----------------+ vchannel stream   |
-    |<-----------------+ final stream(s)   |                   |
+    |                  | compose streams  |                   |
     |                  |                  |                   |
-    | final.Recv() --> vchannel.Recv() --> worker.Recv() <-----+ Send(Chunk)
-    |        repeat until caller window or EOF               |
-    | Close() --------> Close() --------> cancel RPC -------->|
+    |                  | final.Recv() --> vchannel.Recv() --> worker.Recv() <-- Send(Chunk)
+    |                  | repeat until caller window or EOF    |
+    |                  | Close() --------> cancel RPC -------->|
     |                  |                  |                   |
-    | successful attempt -> PostExecute() -> unary SDK reply |
+    |<-----------------+ snapshot plans and return results    |
 ```
 
 The request's context outlives the short fan-out used to open worker streams.
@@ -746,14 +746,14 @@ reconstructed by a reducer.
 Each vchannel sub-search has its own worker context, shared only by workers in
 that sub-search. If a worker open fails, the vchannel cancels its sub-search
 contexts before retrying; fresh contexts are created for the next attempt.
-During setup, legacyClient tracks those cancel functions so a terminal vchannel
+During setup, `openVchannelStreams` tracks those cancel functions so a terminal vchannel
 failure can cancel blocked sibling opens. After setup succeeds, each shard
 reducer owns its worker context; closing one sub-search does not cancel another.
 Query and ordinary Search retain their existing pre-output shard retry policy;
 Hybrid sub-searches do not independently retry.
 
 For ordinary Search, `SearchStreams()` returns one stream per vchannel; Query
-uses `QueryStream()`. `legacyClient` composes the final stream(s). Opening a
+uses `QueryStream()`. `viewQueryClientImpl` composes the final stream(s). Opening a
 stream does not mean a worker result was fully received. The worker handlers
 currently execute `SearchOnView`/`queryOnView`, split the complete result, then
 send each response Chunk. Sources:
@@ -763,13 +763,13 @@ send each response Chunk. Sources:
 
 Hybrid shares one optimized QueryPlan per vchannel and opens a separate stream
 for each non-skipped sub-search on each selected worker. Each sub-search retains
-its own metric, candidate window and selections. Proxy consumes those final
+its own metric, candidate window and selections. The client consumes those final
 streams concurrently; failure closes sibling streams. RRF/weighted fusion happens
 after sub-search reduction, not as a k-way merge between different searches.
 For Hybrid Group By, each final sub-search stream forwards all per-vchannel
-candidates in Batch-equivalent per-query order. Proxy drains the streams before
+candidates in Batch-equivalent per-query order. The client drains the streams before
 fusion and final group selection; it does not stop at the sub-search topK.
-See [Hybrid consumption](../../../internal/proxy/dql/task_search.go#L1977).
+See [Hybrid consumption](../../../internal/views/queryclient/frontend/search_stream.go).
 
 Search passes its already-reduced candidate results into `RunFromReduced`,
 preserving requery, ordering, aggregation, fusion and field assembly as applicable.
@@ -778,7 +778,7 @@ pagination and aggregate finalization. Neither collects the original complete
 worker result set again. Retained-plan Search requery remains unary. Sources:
 [Search pipeline handoff](../../../internal/proxy/dql/search_pipeline.go#L3116),
 [Query pipeline](../../../internal/proxy/dql/query_pipeline.go#L193),
-[requery routing](../../../internal/views/queryclient/legacy_client.go#L245).
+[requery routing](../../../internal/views/queryclient/shard_batch.go).
 
 ### 9. Metadata and Lifecycle
 
@@ -882,7 +882,7 @@ results and Search requery. Live qualification must still verify failure handlin
 through actual worker gRPC connections. Sources:
 [classification](../../../internal/views/viewerror/error.go#L55),
 [shard retries](../../../internal/views/queryclient/shard_client.go),
-[retained plans](../../../internal/views/queryclient/legacy_client.go),
+[retained plans](../../../internal/views/queryclient/shard_batch.go),
 [Search attempts](../../../internal/proxy/dql/task_search.go#L1569),
 [Query attempts](../../../internal/proxy/dql/task_query.go#L1167).
 
@@ -949,7 +949,7 @@ whereas an invalid request is not made valid by this feature.
 Search Group By/aggregation iterators and Hybrid aggregation/ORDER BY are rejected
 by existing API validation, not newly rejected by streaming. Retained-plan requery
 stays Batch regardless of enablement. Sources:
-[Query routing](../../../internal/views/queryclient/legacy_client.go#L245),
+[Query routing](../../../internal/views/queryclient/query_execution.go),
 [QueryScan validation](../../../internal/proxy/dql/query_function_chain.go#L29),
 [Search/Hybrid gate](../../../internal/proxy/dql/task_search.go#L1678).
 
@@ -1031,7 +1031,7 @@ Existing test entry points include the
 [Search reducer suite](../../../internal/util/searchutil/reduce_stream/search_reduce_stream_test.go),
 [Query reducer suite](../../../internal/util/queryutil/reduce_stream/query_reduce_stream_test.go),
 [receiver suite](../../../internal/util/reduce/reduce_stream_test.go),
-[QueryView parity suite](../../../internal/views/queryclient/client_legacy_test.go),
+[QueryView parity suite](../../../internal/views/queryclient/shard_fanout_test.go),
 [Proxy retry suite](../../../internal/proxy/dql/task_query_view_legacy_test.go), and
 [configuration suite](../../../internal/proxy/dql/streaming_config_test.go).
 Run Go verification with the repository's `dynamic,test` tags and

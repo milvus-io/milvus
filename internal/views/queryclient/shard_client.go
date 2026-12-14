@@ -21,7 +21,6 @@ import (
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/balancer/picker"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
-	"github.com/milvus-io/milvus/internal/views/queryclient/reducer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
@@ -165,6 +164,12 @@ func newShardViewQueryClient(
 	}
 }
 
+// A failed shard attempt discards only its own worker results.
+type shardCollector[T any] interface {
+	Add(qviews.ShardID, T) error
+	ResetShard(qviews.ShardID)
+}
+
 // ShardSearchRequest contains the parameters for a shard-level search execution.
 type ShardSearchRequest struct {
 	TotalChannelNum int32
@@ -172,7 +177,7 @@ type ShardSearchRequest struct {
 	Req             *internalpb.SearchRequest
 	MVCC            *viewpb.QueryPlanMVCC
 	BarrierMVCC     uint64
-	Reducer         reducer.SearchResultReducer
+	Reducer         shardCollector[*viewpb.SearchOnViewResponse]
 	retryErrors     []error
 	setupCtx        context.Context          // Cancels initial shard setup if another vchannel fails.
 	registerCancel  func(context.CancelFunc) // Registers worker cancellation during initial setup only.
@@ -185,7 +190,7 @@ type ShardQueryRequest struct {
 	Schema         *schemapb.CollectionSchema
 	MVCC           *viewpb.QueryPlanMVCC
 	BarrierMVCC    uint64
-	Reducer        reducer.RetrieveResultReducer
+	Reducer        shardCollector[*viewpb.QueryOnViewResponse]
 	retryErrors    []error
 	setupCtx       context.Context          // Cancels initial shard setup if another vchannel fails.
 	registerCancel func(context.CancelFunc) // Registers worker cancellation during initial setup only.
@@ -699,7 +704,7 @@ func (r *shardRetryState) recordFailure(err error, plannedMaximum bool) {
 // Shard-level retry handles ViewErrors (view invalidated, not found, etc.).
 // Transport unavailability also restarts the shard on another candidate.
 // Ordinary streams reuse this retry state before emitting their first Chunk.
-// Later failures and Hybrid receive failures restart the whole Proxy attempt.
+// Later failures and Hybrid receive failures restart the whole client attempt.
 func (s *shardViewQueryClient) executeShard(
 	ctx context.Context,
 	vchannel string,

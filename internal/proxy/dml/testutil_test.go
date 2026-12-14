@@ -180,30 +180,30 @@ type mockTaskNode struct {
 	metaCache metacache.Cache
 }
 
-func (n *mockTaskNode) GetMetaCache() metacache.Cache        { return n.metaCache }
-func (n *mockTaskNode) MixCoord() types.MixCoordClient       { return nil }
-func (n *mockTaskNode) ChMgr() channelmgr.ChannelsMgr        { return nil }
-func (n *mockTaskNode) TsoAllocator() taskmodel.TsoAllocator { return nil }
+func (n *mockTaskNode) ViewQueryClient() queryclient.ViewQueryClient { return nil }
+func (n *mockTaskNode) GetMetaCache() metacache.Cache                { return n.metaCache }
+func (n *mockTaskNode) MixCoord() types.MixCoordClient               { return nil }
+func (n *mockTaskNode) ChMgr() channelmgr.ChannelsMgr                { return nil }
+func (n *mockTaskNode) TsoAllocator() taskmodel.TsoAllocator         { return nil }
 
 func (n *mockTaskNode) CheckClusterPrivilege(_ context.Context, _ interface{}, _, _ string) error {
 	return nil
 }
 
 // mockUpsertNode is a test double for the proxy composition root that the
-// UpsertTask holds as its node. It exposes a writable tsoAllocator and a
-// query method that tests can mockey-patch, mirroring the old *Proxy assertions.
+// UpsertTask holds as its node. Tests inject the clock and query client here.
 type mockUpsertNode struct {
 	mockTaskNode
 	tsoAllocator taskmodel.TsoAllocator
 	mixCoord     types.MixCoordClient
-	client       queryclient.Client
+	client       queryclient.ViewQueryClient
 	chMgr        channelmgr.ChannelsMgr
 }
 
-func (n *mockUpsertNode) TsoAllocator() taskmodel.TsoAllocator { return n.tsoAllocator }
-func (n *mockUpsertNode) MixCoord() types.MixCoordClient       { return n.mixCoord }
-func (n *mockUpsertNode) ViewQueryClient() queryclient.Client  { return n.client }
-func (n *mockUpsertNode) ChMgr() channelmgr.ChannelsMgr        { return n.chMgr }
+func (n *mockUpsertNode) TsoAllocator() taskmodel.TsoAllocator         { return n.tsoAllocator }
+func (n *mockUpsertNode) MixCoord() types.MixCoordClient               { return n.mixCoord }
+func (n *mockUpsertNode) ViewQueryClient() queryclient.ViewQueryClient { return n.client }
+func (n *mockUpsertNode) ChMgr() channelmgr.ChannelsMgr                { return n.chMgr }
 func constructCollectionSchemaByDataType(collectionName string, fieldName2DataType map[string]schemapb.DataType, primaryFieldName string, autoID bool) *schemapb.CollectionSchema {
 	fieldsSchema := make([]*schemapb.FieldSchema, 0)
 

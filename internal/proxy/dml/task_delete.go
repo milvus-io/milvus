@@ -173,8 +173,8 @@ func NewDeleteRunner(node taskmodel.TaskNode, request *milvuspb.DeleteRequest, m
 }
 
 // SetViewQueryClient selects the QueryView execution path for complex deletes.
-func (dr *DeleteRunner) SetViewQueryClient(client queryclient.Client) {
-	dr.viewQueryClient, _ = client.(mutationQueryClient)
+func (dr *DeleteRunner) SetViewQueryClient(client queryclient.ViewQueryClient) {
+	dr.viewQueryClient = client
 }
 
 // EnableQueryReadUsage opts in to planned QueryView reads.

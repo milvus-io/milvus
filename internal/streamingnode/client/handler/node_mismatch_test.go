@@ -1,4 +1,4 @@
-package handler
+package handler_test
 
 import (
 	"context"
@@ -14,8 +14,14 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/streamingnode/client/handler"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
+	"github.com/milvus-io/milvus/internal/util/schemautil"
 	streaminginterceptor "github.com/milvus-io/milvus/internal/util/streamingutil/service/interceptor"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/internal/views/qviews"
@@ -23,6 +29,7 @@ import (
 	worknodehandler "github.com/milvus-io/milvus/internal/views/worknode/handler"
 	"github.com/milvus-io/milvus/pkg/v3/mocks/streaming/util/mock_types"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -95,13 +102,31 @@ func TestPhaseTwoNodeMismatchReplansOnNewWALThroughGRPC(t *testing.T) {
 	fixture := newNodeMismatchFixture(t, true)
 	plans := &recordingQueryPlanClient{QueryViewClient: fixture.client.QueryViewClient()}
 	service := queryclient.NewCompositeViewQueryServiceClient(fixture.client.QueryViewClient(), nil)
-	query := queryclient.NewLegacyViewQueryClient(queryclient.ViewQueryClientConfig{}, plans, service,
-		&retryShardResolver{vchannel: fixture.vchannel})
+	schema, err := schemautil.NewSchemaInfo(&schemapb.CollectionSchema{Name: "batch", Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "id", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+		{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: "dim", Value: "2"}}},
+	}})
+	require.NoError(t, err)
+	plans.meta = &queryclient.CollectionMeta{CollectionID: 100, Name: "batch", Schema: schema, VChannels: []string{fixture.vchannel}}
+	ph, err := proto.Marshal(&commonpb.PlaceholderGroup{Placeholders: []*commonpb.PlaceholderValue{{Tag: "$0", Type: commonpb.PlaceholderType_FloatVector, Values: [][]byte{make([]byte, 8)}}}})
+	require.NoError(t, err)
+	cfg := queryclient.CurrentRuntimeConfig()
+	cfg.EnableReduceStream = false
+	client, err := queryclient.NewViewQueryClient(queryclient.Config{MaxRetries: 2, RuntimeConfig: func() queryclient.RuntimeConfig { return cfg }}, queryclient.Dependencies{
+		Metadata: plans, TimestampAllocator: plans, LoadInfoClient: plans, QueryPlanClient: plans, QueryServiceClient: service,
+	})
+	require.NoError(t, err)
+	defer client.Close()
+	req := &queryclient.SearchRequest{Req: &milvuspb.SearchRequest{
+		CollectionName: "batch", Nq: 1, DslType: commonpb.DslType_BoolExprV1,
+		SearchParams: []*commonpb.KeyValuePair{{Key: "anns_field", Value: "vec"}, {Key: "metric_type", Value: "L2"}, {Key: "topk", Value: "1"}, {Key: "params", Value: "{}"}},
+		SearchInput:  &milvuspb.SearchRequest_PlaceholderGroup{PlaceholderGroup: ph},
+	}}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, err := query.Legacy().Search(ctx, &queryclient.LegacySearchRequest{Req: &internalpb.SearchRequest{CollectionID: 100}})
+		_, err := client.Search(ctx, req)
 		done <- err
 	}()
 	fixture.waitForReport(t, ctx)
@@ -118,30 +143,8 @@ func TestPhaseTwoNodeMismatchReplansOnNewWALThroughGRPC(t *testing.T) {
 	require.EqualValues(t, 1, fixture.executions.Load())
 }
 
-func TestQueryPlanOrdinaryErrorsBypassAssignmentRecovery(t *testing.T) {
-	for _, rpcErr := range []error{
-		status.Error(codes.Unknown, "node not match in an unrelated error"),
-		status.Error(codes.FailedPrecondition, "unrelated precondition"),
-		status.Error(codes.InvalidArgument, "invalid query"),
-		viewerror.NewGRPCStatusFromViewError(viewerror.NewViewNotFound("missing view")).Err(),
-	} {
-		t.Run(rpcErr.Error(), func(t *testing.T) {
-			calls := 0
-			client := newTestHandlerClient(&fakeQueryPlanServiceClient{
-				getQueryPlan: func(context.Context, *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
-					calls++
-					return nil, rpcErr
-				},
-			}, nil, nil)
-			_, err := client.QueryViewClient().GetQueryPlan(context.Background(), qviews.ShardID{VChannel: "p0"}, &viewpb.GetQueryPlanRequest{})
-			require.Equal(t, status.Code(rpcErr), status.Code(err))
-			require.Equal(t, 1, calls)
-		})
-	}
-}
-
 type nodeMismatchFixture struct {
-	client     *handlerClientImpl
+	client     handler.HandlerClient
 	updates    chan *types.VersionedStreamingNodeAssignments
 	reported   chan types.PChannelInfo
 	address    string
@@ -203,7 +206,7 @@ func newNodeMismatchFixture(t *testing.T, restartAfterPlan bool) *nodeMismatchFi
 			}
 			return nil
 		})
-	f.client = NewHandlerClient(watcher).(*handlerClientImpl)
+	f.client = handler.NewHandlerClient(watcher)
 	t.Cleanup(f.client.Close)
 	return f
 }
@@ -283,7 +286,9 @@ func (s *nodeMismatchQueryServer) SearchOnView(ctx context.Context, req *viewpb.
 }
 
 type recordingQueryPlanClient struct {
-	QueryViewClient
+	queryclient.MetadataProvider
+	meta *queryclient.CollectionMeta
+	handler.QueryViewClient
 	codes []codes.Code
 }
 
@@ -307,8 +312,10 @@ func (c *recordingQueryPlanClient) GetQueryPlan(ctx context.Context, shard qview
 	return resp, err
 }
 
-type retryShardResolver struct{ vchannel string }
-
-func (r *retryShardResolver) ResolveVChannels(context.Context, int64) ([]string, error) {
-	return []string{r.vchannel}, nil
+func (p *recordingQueryPlanClient) GetCollectionMeta(context.Context, string, string, int64) (*queryclient.CollectionMeta, error) {
+	return p.meta, nil
+}
+func (*recordingQueryPlanClient) AllocOne(context.Context) (uint64, error) { return 100, nil }
+func (*recordingQueryPlanClient) GetQueryViewLoadInfo(context.Context, *querypb.GetQueryViewLoadInfoRequest, ...grpc.CallOption) (*querypb.GetQueryViewLoadInfoResponse, error) {
+	return &querypb.GetQueryViewLoadInfoResponse{Status: merr.Success()}, nil
 }

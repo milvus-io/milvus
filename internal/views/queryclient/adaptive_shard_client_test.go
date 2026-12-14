@@ -181,7 +181,7 @@ func TestAdaptiveAttemptErrorWaitsForPendingSibling(t *testing.T) {
 					cfg.HedgeEnabled = !tc.noHedge
 					return cfg
 				}
-				searchCollector, queryCollector := newLegacySearchCollector(), newLegacyQueryCollector()
+				searchCollector, queryCollector := newSearchCollector(), newQueryCollector()
 				type outcome struct {
 					plan *ShardPlan
 					err  error
@@ -240,12 +240,12 @@ func TestAdaptiveAttemptErrorWaitsForPendingSibling(t *testing.T) {
 				require.Equal(t, uint64(winner*100), result.plan.Mvcc.GrowingTimetick)
 				if operation == "search" {
 					require.Len(t, searchCollector.results, 1)
-					require.Len(t, searchCollector.results[result.plan.ShardID.String()], 1)
-					require.Equal(t, winner, searchCollector.results[result.plan.ShardID.String()][0].GetNumQueries())
+					require.Len(t, searchCollector.results[result.plan.ShardID], 1)
+					require.Equal(t, winner, searchCollector.results[result.plan.ShardID][0].GetNumQueries())
 				} else {
 					require.Len(t, queryCollector.results, 1)
-					require.Len(t, queryCollector.results[result.plan.ShardID.String()], 1)
-					require.Equal(t, winner, queryCollector.results[result.plan.ShardID.String()][0].GetAllRetrieveCount())
+					require.Len(t, queryCollector.results[result.plan.ShardID], 1)
+					require.Equal(t, winner, queryCollector.results[result.plan.ShardID][0].GetAllRetrieveCount())
 				}
 			})
 		}
@@ -285,7 +285,7 @@ func TestAdaptiveSearchHangingWorkerAndWinnerOwnership(t *testing.T) {
 				cfg.HedgeEnabled = enabled
 				return cfg
 			}
-			collector := newLegacySearchCollector()
+			collector := newSearchCollector()
 			request := &internalpb.SearchRequest{CollectionID: 100, SerializedExprPlan: []byte{1, 2}}
 			original := proto.Clone(request)
 			type result struct {
@@ -350,8 +350,8 @@ func TestAdaptiveSearchHangingWorkerAndWinnerOwnership(t *testing.T) {
 			collector.mu.Lock()
 			defer collector.mu.Unlock()
 			require.Len(t, collector.results, 1, "late loser must not publish into the winner reducer")
-			require.Len(t, collector.results[got.plan.ShardID.String()], 1)
-			require.Equal(t, winner, collector.results[got.plan.ShardID.String()][0].GetNumQueries())
+			require.Len(t, collector.results[got.plan.ShardID], 1)
+			require.Equal(t, winner, collector.results[got.plan.ShardID][0].GetNumQueries())
 		})
 	}
 }
@@ -418,7 +418,7 @@ func TestAdaptiveQueryEmptyWinnerRetainsPlan(t *testing.T) {
 				return &viewpb.QueryOnViewResponse{LegacyResults: result}, nil
 			}}
 			client := adaptiveTestClient(planner, service)
-			collector := newLegacyQueryCollector()
+			collector := newQueryCollector()
 			request := &internalpb.RetrieveRequest{CollectionID: 100, CollectQueryReadUsage: tc.metered}
 			if tc.percentile {
 				request.Aggregates = []*planpb.Aggregate{{Op: planpb.AggregateOp_percentile, FieldId: 101}}
@@ -428,7 +428,7 @@ func TestAdaptiveQueryEmptyWinnerRetainsPlan(t *testing.T) {
 			require.Equal(t, int64(2), plan.ShardID.ReplicaID)
 			require.True(t, proto.Equal(fixed, plan.Mvcc))
 			if tc.metered {
-				results, err := collector.Reduce(ctx, &LegacyQueryRequest{Req: request}, []ShardPlan{*plan})
+				results, err := collector.Reduce(ctx, request, nil, []ShardPlan{*plan})
 				require.NoError(t, err)
 				require.Len(t, results, 1)
 				require.EqualValues(t, 20, results[0].GetCostAggregation().GetQueryReadUsage().GetDataBytes())
@@ -461,7 +461,7 @@ func TestAdaptiveQueryEmptyWinnerRetainsPlan(t *testing.T) {
 			} else {
 				require.Len(t, collector.results, 1)
 				if !tc.empty {
-					require.Equal(t, int64(2), collector.results[plan.ShardID.String()][0].GetAllRetrieveCount())
+					require.Equal(t, int64(2), collector.results[plan.ShardID][0].GetAllRetrieveCount())
 				}
 			}
 		})
@@ -517,7 +517,7 @@ func TestAdaptiveTwoStageAndRetainedWinner(t *testing.T) {
 	}).Build()
 	defer tune.UnPatch()
 	client := adaptiveTestClient(planner, service)
-	collector := newLegacySearchCollector()
+	collector := newSearchCollector()
 	searchRequest := &internalpb.SearchRequest{CollectionID: 100, Topk: 5, CollectSearchReadUsage: true}
 	plan, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: searchRequest, Reducer: collector})
 	require.NoError(t, err)
@@ -544,7 +544,7 @@ func TestAdaptiveTwoStageAndRetainedWinner(t *testing.T) {
 		return true
 	}, time.Second, time.Millisecond)
 	require.Len(t, collector.results, 1)
-	require.Equal(t, int64(2), collector.results[plan.ShardID.String()][0].GetScannedTotalBytes())
+	require.Equal(t, int64(2), collector.results[plan.ShardID][0].GetScannedTotalBytes())
 	// Retained requery stays on the winner's exact view even with adaptive routing
 	// enabled. A retryable view error must not trigger a fresh plan or hedge.
 	var queryFailure error
@@ -567,14 +567,14 @@ func TestAdaptiveTwoStageAndRetainedWinner(t *testing.T) {
 		t.Error("retained winner was replanned")
 		return nil, merr.WrapErrServiceInternalMsg("unexpected replanning")
 	}
-	legacy := &legacyClient{shardClient: client}
-	req := &LegacyQueryRequest{Req: &internalpb.RetrieveRequest{CollectionID: 100, CollectQueryReadUsage: true}, Plans: []ShardPlan{*plan}}
-	requery, err := legacy.Query(ctx, req)
+	reader := &viewQueryClientImpl{shardClient: client}
+	req := &internalpb.RetrieveRequest{CollectionID: 100, CollectQueryReadUsage: true}
+	requery, err := reader.queryRetainedPlans(ctx, req, nil, []ShardPlan{*plan}, false)
 	require.NoError(t, err)
-	require.Len(t, requery.Results, 1)
-	require.EqualValues(t, 11, requery.Results[0].GetCostAggregation().GetQueryReadUsage().GetDataBytes())
+	require.Len(t, requery, 1)
+	require.EqualValues(t, 11, requery[0].GetCostAggregation().GetQueryReadUsage().GetDataBytes())
 	queryFailure = viewerror.NewViewInvalidated("winner view retired")
-	_, err = legacy.Query(ctx, req)
+	_, err = reader.queryRetainedPlans(ctx, req, nil, []ShardPlan{*plan}, false)
 	require.ErrorIs(t, err, merr.ErrQueryViewNotReady)
 	require.Equal(t, 2, calls)
 }
@@ -599,7 +599,7 @@ func TestAdaptiveExecutionAttributesOnlyQueryNodeErrors(t *testing.T) {
 			client.selectionConfig = func() ReplicaSelectionConfig { cfg := adaptiveTestConfig(); cfg.HedgeEnabled = false; return cfg }
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
-			_, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newLegacySearchCollector()})
+			_, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newSearchCollector()})
 			require.Error(t, err)
 			require.NotErrorIs(t, err, context.DeadlineExceeded)
 			key := replicaPolicyKey{channel: "channel", class: "search/Strong"}
@@ -691,7 +691,7 @@ func TestAdaptiveConfigIsCapturedForOutstandingRequest(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	plan, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newLegacySearchCollector()})
+	plan, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newSearchCollector()})
 	require.NoError(t, err)
 	require.Equal(t, int64(2), plan.ShardID.ReplicaID)
 	require.False(t, client.replicaSelectionConfig().LatencyWeighted)
@@ -751,7 +751,7 @@ func TestAdaptiveWinnerExcludesPrimaryPartialResults(t *testing.T) {
 		return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success(), NumQueries: req.GetShardId().GetReplicaId()}}, nil
 	}}
 	client := adaptiveTestClient(planner, service)
-	collector := newLegacySearchCollector()
+	collector := newSearchCollector()
 	plan, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: collector})
 	require.NoError(t, err)
 	require.Equal(t, int64(2), plan.ShardID.ReplicaID)
@@ -775,7 +775,7 @@ func TestAdaptiveWinnerExcludesPrimaryPartialResults(t *testing.T) {
 		return true
 	}, time.Second, time.Millisecond)
 	require.Len(t, collector.results, 1)
-	results := collector.results[plan.ShardID.String()]
+	results := collector.results[plan.ShardID]
 	require.Len(t, results, 2)
 	for _, result := range results {
 		require.Equal(t, int64(2), result.NumQueries)
@@ -829,7 +829,7 @@ func TestAdaptiveSharedStallDoesNotPenalizeReplica(t *testing.T) {
 				return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success()}}, nil
 			}}
 			client := adaptiveTestClient(planner, service)
-			plan, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newLegacySearchCollector()})
+			plan, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newSearchCollector()})
 			require.NoError(t, err)
 			require.Equal(t, int64(2), plan.ShardID.ReplicaID)
 			key := replicaPolicyKey{channel: "channel", class: "search/Strong"}
@@ -880,12 +880,12 @@ func TestHedgingDecoupledFromReplicaSelectionPolicy(t *testing.T) {
 	}
 
 	// First request starts at round-robin index 0 -> replica 1 (stalls), hedges to round-robin index 1 -> replica 2.
-	plan, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newLegacySearchCollector()})
+	plan, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newSearchCollector()})
 	require.NoError(t, err)
 	require.Equal(t, int64(2), plan.ShardID.ReplicaID)
 
 	// Next request advances round-robin to replica 3 without latency_weighted stats tracking.
-	plan2, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newLegacySearchCollector()})
+	plan2, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newSearchCollector()})
 	require.NoError(t, err)
 	require.Equal(t, int64(3), plan2.ShardID.ReplicaID)
 
@@ -942,7 +942,7 @@ func TestAtMostOneHedgeAcrossRetries(t *testing.T) {
 	baseSent := testutil.ToFloat64(sentCounter)
 	baseNoReplica := testutil.ToFloat64(noReplicaCounter)
 
-	plan, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newLegacySearchCollector()})
+	plan, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newSearchCollector()})
 	require.NoError(t, err)
 	require.NotNil(t, plan)
 	require.Equal(t, int64(3), totalCalls.Load(), "only 1 hedge may be dispatched across all retry rounds")
@@ -995,7 +995,7 @@ func TestAdaptiveOverloadGetsOneExtraAttempt(t *testing.T) {
 		}
 		return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success()}}, nil
 	})
-	plan, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newLegacySearchCollector()})
+	plan, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newSearchCollector()})
 	require.NoError(t, err)
 	require.NotNil(t, plan)
 	require.Len(t, nodes, 2)
@@ -1020,7 +1020,7 @@ func TestAdaptiveOverloadTwiceEndsRequest(t *testing.T) {
 		mu.Unlock()
 		return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: overloadViewStatus()}}, nil
 	})
-	_, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newLegacySearchCollector()})
+	_, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newSearchCollector()})
 	require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
 	require.Len(t, nodes, 2)
 	require.NotEqual(t, nodes[0], nodes[1])
@@ -1035,7 +1035,7 @@ func TestAdaptiveOverloadOnSingleReplicaEndsRequest(t *testing.T) {
 		calls.Add(1)
 		return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: overloadViewStatus()}}, nil
 	})
-	_, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newLegacySearchCollector()})
+	_, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newSearchCollector()})
 	require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
 	require.Equal(t, int32(1), calls.Load())
 }
@@ -1054,7 +1054,7 @@ func TestAdaptiveOverloadAfterHedgeEndsRequest(t *testing.T) {
 		}
 		return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: overloadViewStatus()}}, nil
 	})
-	_, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newLegacySearchCollector()})
+	_, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newSearchCollector()})
 	require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
 	require.Equal(t, int32(2), calls.Load())
 }
@@ -1071,7 +1071,7 @@ func TestAdaptiveOverloadedHedgeLeavesPrimary(t *testing.T) {
 		}
 		return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: overloadViewStatus()}}, nil
 	})
-	plan, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newLegacySearchCollector()})
+	plan, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newSearchCollector()})
 	require.NoError(t, err)
 	require.NotNil(t, plan)
 	require.Equal(t, int32(2), calls.Load())
@@ -1092,7 +1092,7 @@ func TestAdaptiveFailedReplicaDoesNotUseExtraAttempt(t *testing.T) {
 			return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success()}}, nil
 		}
 	})
-	plan, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newLegacySearchCollector()})
+	plan, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newSearchCollector()})
 	require.NoError(t, err)
 	require.NotNil(t, plan)
 	require.Equal(t, int32(3), calls.Load())
@@ -1115,7 +1115,7 @@ func TestAdaptiveOverloadUnderDefaultPolicy(t *testing.T) {
 			}
 			return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success()}}, nil
 		})
-		_, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newLegacySearchCollector()})
+		_, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newSearchCollector()})
 		return nodes, err
 	}
 
@@ -1142,7 +1142,7 @@ func TestOverloadAlternativeRemovedReturnsOriginalError(t *testing.T) {
 			})
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
-			_, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{}, Reducer: newLegacySearchCollector()})
+			_, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{}, Reducer: newSearchCollector()})
 			require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
 			require.NoError(t, ctx.Err())
 		})
@@ -1153,7 +1153,7 @@ func TestOverloadAlternativeRemovedReturnsOriginalError(t *testing.T) {
 // streaming Search and Query stay on SearchOnViewStream/QueryOnViewStream without
 // latency-weighted selection or hedging, while batch Search and Query
 // (AllowStreaming=false) use adaptive execution.
-func TestLegacyAdaptiveRoutingWithStreamingAllowed(t *testing.T) {
+func TestAdaptiveRoutingWithStreamingAllowed(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		operation      string
@@ -1174,7 +1174,7 @@ func TestLegacyAdaptiveRoutingWithStreamingAllowed(t *testing.T) {
 					}
 					return response, nil
 				}}
-				service := &legacyServiceClient{
+				service := &fanoutServiceClient{
 					searchOnView: func(context.Context, qviews.WorkNode, *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 						return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success(), NumQueries: 1}}, nil
 					},
@@ -1188,33 +1188,36 @@ func TestLegacyAdaptiveRoutingWithStreamingAllowed(t *testing.T) {
 						return &fakeQueryStream{}, nil
 					},
 				}
-				client := newLegacyClient(ViewQueryClientConfig{ReplicaSelection: func() ReplicaSelectionConfig {
+				client := newFanoutTestClient(t, Config{RuntimeConfig: func() RuntimeConfig {
 					cfg := adaptiveTestConfig()
 					cfg.LatencyWeighted, cfg.HedgeEnabled = weighted, !weighted
-					return cfg
-				}}, planner, service, &legacyResolver{vchannels: []string{"channel"}})
-				client.shardClient.replicas.channels["channel"] = &replicaRoute{changed: make(chan struct{}), snapshot: qviews.ReplicaSnapshot{Valid: true, Replicas: []qviews.Replica{{ReplicaID: 1}, {ReplicaID: 2}}}}
+					return RuntimeConfig{ReplicaSelection: cfg}
+				}}, planner, service, &fanoutResolver{vchannels: []string{"channel"}})
+				route := &replicaRoute{changed: make(chan struct{}), snapshot: qviews.ReplicaSnapshot{Valid: true, Replicas: []qviews.Replica{{ReplicaID: 1}, {ReplicaID: 2}}}}
+				defer mockey.Mock((*replicaRouter).route).Return(route, nil).Build().UnPatch()
 				if tc.operation == "search" {
-					result, err := client.Search(t.Context(), &LegacySearchRequest{AllowStreaming: tc.allowStreaming, ReduceStreamChunkBytes: 1024, Req: &internalpb.SearchRequest{CollectionID: 100, Nq: 1, Topk: 1}})
-					require.NoError(t, err)
+					input := &internalpb.SearchRequest{CollectionID: 100, Nq: 1, Topk: 1}
 					if tc.allowStreaming {
-						require.NotNil(t, result.Stream)
-						require.Empty(t, result.Results)
-						require.NoError(t, result.Stream.Close())
+						streams, _, err := client.searchStream(t.Context(), input, 1024, nil)
+						require.NoError(t, err)
+						require.NotNil(t, streams[0])
+						require.NoError(t, streams[0].Close())
 					} else {
-						require.Nil(t, result.Stream)
-						require.Len(t, result.Results, 1)
+						rows, _, err := client.searchBatch(t.Context(), input)
+						require.NoError(t, err)
+						require.Len(t, rows, 1)
 					}
 				} else {
-					result, err := client.Query(t.Context(), &LegacyQueryRequest{AllowStreaming: tc.allowStreaming, ReduceStreamChunkBytes: 1024, Req: &internalpb.RetrieveRequest{CollectionID: 100, Limit: 1}})
-					require.NoError(t, err)
+					input := &internalpb.RetrieveRequest{CollectionID: 100, Limit: 1}
 					if tc.allowStreaming {
-						require.NotNil(t, result.Stream)
-						require.Empty(t, result.Results)
-						require.NoError(t, result.Stream.Close())
+						streams, _, err := client.queryStream(t.Context(), input, nil, 1024, nil)
+						require.NoError(t, err)
+						require.NotNil(t, streams)
+						require.NoError(t, streams.Close())
 					} else {
-						require.Nil(t, result.Stream)
-						require.Len(t, result.Results, 1)
+						rows, _, err := client.queryBatch(t.Context(), input, nil, false)
+						require.NoError(t, err)
+						require.Len(t, rows, 1)
 					}
 				}
 				class := "search/Strong"
@@ -1259,7 +1262,7 @@ func TestSingleReplicaSkipsPolicyStateAndHedges(t *testing.T) {
 	baseAttempts := testutil.ToFloat64(attemptCounter)
 	baseNoReplica := testutil.ToFloat64(noReplicaCounter)
 
-	plan, err := client.Search(t.Context(), &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newLegacySearchCollector()})
+	plan, err := client.Search(t.Context(), &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newSearchCollector()})
 	require.NoError(t, err)
 	require.Equal(t, int64(1), plan.ShardID.ReplicaID)
 	require.NotContains(t, client.selection.shardFor(idleKey).keys, idleKey)
@@ -1299,12 +1302,12 @@ func TestAdaptiveSharesReadOnlyRequestPayload(t *testing.T) {
 	client.selectionConfig = adaptiveTestConfig
 
 	searchReq := &internalpb.SearchRequest{CollectionID: 100, SerializedExprPlan: planBytes}
-	_, err := client.Search(t.Context(), &ShardSearchRequest{VChannel: "channel", Req: searchReq, Reducer: newLegacySearchCollector()})
+	_, err := client.Search(t.Context(), &ShardSearchRequest{VChannel: "channel", Req: searchReq, Reducer: newSearchCollector()})
 	require.NoError(t, err)
 	require.Same(t, searchReq, seenSearch, "adaptive Search must not deep-copy SerializedExprPlan per attempt")
 
 	queryReq := &internalpb.RetrieveRequest{CollectionID: 100, SerializedExprPlan: planBytes}
-	_, err = client.Query(t.Context(), &ShardQueryRequest{VChannel: "channel", Req: queryReq, Reducer: newLegacyQueryCollector()})
+	_, err = client.Query(t.Context(), &ShardQueryRequest{VChannel: "channel", Req: queryReq, Reducer: newQueryCollector()})
 	require.NoError(t, err)
 	require.Same(t, queryReq, seenQuery, "adaptive Query must not deep-copy SerializedExprPlan per attempt")
 }
@@ -1319,7 +1322,7 @@ func TestStreamingTrafficTriggersPolicyCleanup(t *testing.T) {
 				}
 				return response, nil
 			}}
-			service := &legacyServiceClient{
+			service := &fanoutServiceClient{
 				searchOnViewStream: func(context.Context, qviews.WorkNode, *viewpb.SearchOnViewRequest) (searchreducestream.ReduceStream, error) {
 					return &fakeSearchStream{}, nil
 				},
@@ -1327,19 +1330,20 @@ func TestStreamingTrafficTriggersPolicyCleanup(t *testing.T) {
 					return &fakeQueryStream{}, nil
 				},
 			}
-			client := newLegacyClient(ViewQueryClientConfig{ReplicaSelection: adaptiveTestConfig}, planner, service, &legacyResolver{vchannels: []string{"channel"}})
-			client.shardClient.replicas.channels["channel"] = &replicaRoute{changed: make(chan struct{}), snapshot: qviews.ReplicaSnapshot{Valid: true, Replicas: []qviews.Replica{{ReplicaID: 1}, {ReplicaID: 2}}}}
+			client := newFanoutTestClient(t, Config{RuntimeConfig: func() RuntimeConfig { return RuntimeConfig{ReplicaSelection: adaptiveTestConfig()} }}, planner, service, &fanoutResolver{vchannels: []string{"channel"}})
+			route := &replicaRoute{changed: make(chan struct{}), snapshot: qviews.ReplicaSnapshot{Valid: true, Replicas: []qviews.Replica{{ReplicaID: 1}, {ReplicaID: 2}}}}
+			defer mockey.Mock((*replicaRouter).route).Return(route, nil).Build().UnPatch()
 			idleKey := replicaPolicyKey{channel: "retired", class: op + "/Strong"}
 			client.shardClient.selection.shardFor(idleKey).statsLocked(idleKey, time.Now().Add(-4*time.Minute))
 
 			if op == "search" {
-				result, err := client.Search(t.Context(), &LegacySearchRequest{AllowStreaming: true, ReduceStreamChunkBytes: 1024, Req: &internalpb.SearchRequest{CollectionID: 100, Nq: 1, Topk: 1}})
+				result, _, err := client.searchStream(t.Context(), &internalpb.SearchRequest{CollectionID: 100, Nq: 1, Topk: 1}, 1024, nil)
 				require.NoError(t, err)
-				require.NoError(t, result.Stream.Close())
+				require.NoError(t, result[0].Close())
 			} else {
-				result, err := client.Query(t.Context(), &LegacyQueryRequest{AllowStreaming: true, ReduceStreamChunkBytes: 1024, Req: &internalpb.RetrieveRequest{CollectionID: 100, Limit: 1}})
+				result, _, err := client.queryStream(t.Context(), &internalpb.RetrieveRequest{CollectionID: 100, Limit: 1}, nil, 1024, nil)
 				require.NoError(t, err)
-				require.NoError(t, result.Stream.Close())
+				require.NoError(t, result.Close())
 			}
 
 			shard := client.shardClient.selection.shardFor(idleKey)
@@ -1401,7 +1405,7 @@ func TestAdaptiveSamplesWhileHedgingDisabled(t *testing.T) {
 		cfg := adaptiveTestConfig()
 		cfg.HedgeEnabled = false
 		client.selectionConfig = func() ReplicaSelectionConfig { return cfg }
-		_, err := client.Search(t.Context(), &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newLegacySearchCollector()})
+		_, err := client.Search(t.Context(), &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newSearchCollector()})
 		require.NoError(t, err)
 		require.Equal(t, 1, calls)
 		cfg.HedgeEnabled = true
@@ -1459,7 +1463,7 @@ func TestAdaptiveShardRetryBypassesHandoffSource(t *testing.T) {
 				VChannel:    "channel",
 				BarrierMVCC: 123,
 				Req:         &internalpb.SearchRequest{CollectionID: 100},
-				Reducer:     newLegacySearchCollector(),
+				Reducer:     newSearchCollector(),
 			})
 			if recoverTarget {
 				require.Equal(t, 2, plans, "retry selects the target without waiting for a directory update")
@@ -1492,8 +1496,8 @@ func TestWholeProxyRetryBypassesFirstPlan(t *testing.T) {
 				client.selectionConfig = nil
 			}
 			previous := []error{&workNodeFailure{shardID: qviews.ShardID{VChannel: "channel", ReplicaID: 1}, node: qviews.NewQueryNode(10), err: status.Error(codes.Unavailable, "previous attempt")}}
-			search := &ShardSearchRequest{Req: newTestSearchRequest(1), Reducer: newLegacySearchCollector(), VChannel: "channel", BarrierMVCC: 10, retryErrors: previous}
-			query := &ShardQueryRequest{Req: &internalpb.RetrieveRequest{Limit: 1}, Reducer: newLegacyQueryCollector(), VChannel: "channel", BarrierMVCC: 10, retryErrors: previous}
+			search := &ShardSearchRequest{Req: newTestSearchRequest(1), Reducer: newSearchCollector(), VChannel: "channel", BarrierMVCC: 10, retryErrors: previous}
+			query := &ShardQueryRequest{Req: &internalpb.RetrieveRequest{Limit: 1}, Reducer: newQueryCollector(), VChannel: "channel", BarrierMVCC: 10, retryErrors: previous}
 			var err error
 			switch op {
 			case "search", "adaptive search":
@@ -1514,7 +1518,7 @@ func TestWholeProxyRetryBypassesFirstPlan(t *testing.T) {
 
 func TestAdaptiveQueryRetryValidatesWorkerResponse(t *testing.T) {
 	prior := []error{status.Error(codes.Unavailable, "previous attempt")}
-	req := &ShardQueryRequest{VChannel: "channel", Req: &internalpb.RetrieveRequest{CollectionID: 100}, Reducer: newLegacyQueryCollector(), retryErrors: prior}
+	req := &ShardQueryRequest{VChannel: "channel", Req: &internalpb.RetrieveRequest{CollectionID: 100}, Reducer: newQueryCollector(), retryErrors: prior}
 	planner := &adaptiveTestPlanner{plan: func(_ context.Context, shard qviews.ShardID, r *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 		if !r.GetBypassHandoff() {
 			return nil, context.Canceled

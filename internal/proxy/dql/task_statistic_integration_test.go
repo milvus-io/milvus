@@ -31,28 +31,27 @@ import (
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type statsClient struct {
-	queryclient.LegacyClient
-	err error
+	queryclient.ViewQueryClient
+	request queryclient.StatisticsRequest
+	err     error
 }
 
-func (*statsClient) Close()                             {}
-func (c *statsClient) Legacy() queryclient.LegacyClient { return c }
-
-func (c *statsClient) Statistics(context.Context, int64, *viewpb.StatisticsRequest, uint64) (int64, error) {
-	return 17, c.err
+func (c *statsClient) Statistics(_ context.Context, req *queryclient.StatisticsRequest) (*queryclient.StatisticsResponse, error) {
+	c.request = *req
+	c.request.PartitionIDs = append([]int64(nil), req.PartitionIDs...)
+	return &queryclient.StatisticsResponse{RowCount: 17}, c.err
 }
 
 type StatisticTaskSuite struct {
 	suite.Suite
 	mixc      types.MixCoordClient
-	legacy    *statsClient
+	client    *statsClient
 	metaCache *metacache.MetaCache
 
 	collectionName string
@@ -74,7 +73,7 @@ func (s *StatisticTaskSuite) SetupTest() {
 
 	s.mixc = mixc
 	mixc.EXPECT().Close().Return(nil).Maybe()
-	s.legacy = &statsClient{}
+	s.client = &statsClient{}
 
 	cache := newTestCache()
 	s.metaCache = cache
@@ -136,7 +135,7 @@ func (s *StatisticTaskSuite) GetStatisticsTask(ctx context.Context) *GetStatisti
 			CollectionName: s.collectionName,
 		},
 		mixc:            s.mixc,
-		viewQueryClient: s.legacy,
+		viewQueryClient: s.client,
 	}
 }
 
@@ -146,7 +145,7 @@ func (s *StatisticTaskSuite) TestStatisticTask_UnexpectedError() {
 	s.NoError(task.OnEnqueue())
 
 	task.fromQueryNode = true
-	s.legacy.err = merr.ErrServiceInternal
+	s.client.err = merr.ErrServiceInternal
 	s.NoError(task.PreExecute(ctx))
 	s.Error(task.Execute(ctx))
 	s.NoError(task.PostExecute(ctx))
@@ -167,4 +166,17 @@ func (s *StatisticTaskSuite) TestStatisticTask_Success() {
 
 func TestStatisticTaskSuite(t *testing.T) {
 	suite.Run(t, new(StatisticTaskSuite))
+}
+
+func (s *StatisticTaskSuite) TestStatisticsLoadedScope() {
+	task := s.GetStatisticsTask(s.T().Context())
+	s.Require().NoError(task.OnEnqueue())
+	task.CollectionID = s.collectionID
+	task.GuaranteeTimestamp = 1234
+	task.loadedPartitionIDs = []int64{1, 3}
+	task.unloadedPartitionIDs = []int64{2}
+	s.Require().NoError(task.getStatisticsFromQueryNode(task.ctx))
+	s.Equal(queryclient.StatisticsRequest{CollectionID: s.collectionID, PartitionIDs: []int64{1, 3}, BarrierMVCC: 1234}, s.client.request)
+	task.viewQueryClient = nil
+	s.ErrorIs(task.getStatisticsFromQueryNode(task.ctx), merr.ErrServiceInternal)
 }

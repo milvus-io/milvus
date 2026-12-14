@@ -3069,16 +3069,16 @@ func TestRetrieveByPKsRebuildsEachAttempt(t *testing.T) {
 	bind := meta.collection
 	meta.collection = func() *queryclient.CollectionMeta { readSchemas++; return bind() }
 	calls := 0
-	task.node.(*mockUpsertNode).client = embeddedMutationClient(t, meta, func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
+	task.node.(*mockUpsertNode).client = embeddedMutationClient(t, meta, func(_ context.Context, req *internalpb.RetrieveRequest, _ *schemapb.CollectionSchema, _ bool) ([]*internalpb.RetrieveResults, []queryclient.ShardPlan, error) {
 		calls++
 		if calls == 1 {
-			return nil, merr.ErrQueryViewNotReady
+			return nil, nil, merr.ErrQueryViewNotReady
 		}
-		r := &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{{ScannedRemoteBytes: 5}}}
+		var plans []queryclient.ShardPlan
 		for ch := range task.partialUpdateCASGroups {
-			r.Plans = append(r.Plans, queryclient.ShardPlan{ShardID: qviews.ShardID{VChannel: ch}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 90}})
+			plans = append(plans, queryclient.ShardPlan{ShardID: qviews.ShardID{VChannel: ch}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 90}})
 		}
-		return r, nil
+		return []*internalpb.RetrieveResults{{ScannedRemoteBytes: 5}}, plans, nil
 	})
 
 	result, cost, err := retrieveByPKs(context.Background(), task, partialUpdateCASIDs([]int64{10, 20, 30}), []string{"*"})
@@ -4090,25 +4090,25 @@ func TestPartialUpdateAutoIDDestinationSnapshotFromQueryRPC(t *testing.T) {
 			queryCalls := 0
 			var queriedChannels []string
 			task.collectionName = "upsert"
-			node.client = embeddedMutationClient(t, upsertTestMetadata(task), func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
+			node.client = embeddedMutationClient(t, upsertTestMetadata(task), func(_ context.Context, req *internalpb.RetrieveRequest, _ *schemapb.CollectionSchema, _ bool) ([]*internalpb.RetrieveResults, []queryclient.ShardPlan, error) {
 				queryCalls++
-				require.Equal(t, commonpb.ConsistencyLevel_Strong, req.Req.GetConsistencyLevel())
-				require.Zero(t, req.Req.GetMvccTimestamp())
+				require.Equal(t, commonpb.ConsistencyLevel_Strong, req.GetConsistencyLevel())
+				require.Zero(t, req.GetMvccTimestamp())
 				var plan planpb.PlanNode
-				require.NoError(t, proto.Unmarshal(req.Req.GetSerializedExprPlan(), &plan))
+				require.NoError(t, proto.Unmarshal(req.GetSerializedExprPlan(), &plan))
 				values := plan.GetQuery().GetPredicates().GetTermExpr().GetValues()
 				require.Len(t, values, 1)
 				require.Equal(t, originalID, values[0].GetInt64Val())
-				result := &queryclient.LegacyQueryResult{}
+				var plans []queryclient.ShardPlan
 				for _, channel := range channels {
 					ts := channelReadTs[channel]
 					if scenario.zero && channel == destination {
 						ts = 0
 					}
-					result.Plans = append(result.Plans, queryclient.ShardPlan{ShardID: qviews.ShardID{VChannel: channel}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: ts}})
+					plans = append(plans, queryclient.ShardPlan{ShardID: qviews.ShardID{VChannel: channel}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: ts}})
 					queriedChannels = append(queriedChannels, channel)
 				}
-				return result, nil
+				return nil, plans, nil
 			})
 
 			err := task.prepareUpsert(ctx)
@@ -7258,9 +7258,9 @@ func TestRetrieveByPKsStopsBeforeQueryOnPartitionError(t *testing.T) {
 			task.collectionName = "upsert"
 			meta.partitionErr = expected
 			called := false
-			task.node.(*mockUpsertNode).client = embeddedMutationClient(t, meta, func(_ context.Context, _ *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
+			task.node.(*mockUpsertNode).client = embeddedMutationClient(t, meta, func(_ context.Context, _ *internalpb.RetrieveRequest, _ *schemapb.CollectionSchema, _ bool) ([]*internalpb.RetrieveResults, []queryclient.ShardPlan, error) {
 				called = true
-				return nil, expected
+				return nil, nil, expected
 			})
 			_, _, err := retrieveByPKs(context.Background(), task, partialUpdateCASIDs([]int64{1}), []string{"*"})
 			require.Error(t, err)

@@ -2,13 +2,16 @@ package queryclient
 
 import (
 	"context"
+	"sync"
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/featureusage"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/reduce"
+	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -16,16 +19,84 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
+type searchCollector struct {
+	mu      sync.Mutex
+	results map[qviews.ShardID][]*internalpb.SearchResults
+}
+
+func newSearchCollector() *searchCollector {
+	return &searchCollector{
+		results: make(map[qviews.ShardID][]*internalpb.SearchResults),
+	}
+}
+
+func (c *searchCollector) Add(shardID qviews.ShardID, resp *viewpb.SearchOnViewResponse) error {
+	result := resp.GetLegacyResults()
+	if result == nil {
+		return merr.WrapErrServiceInternalMsg("missing legacy search result for shard %s", shardID.String())
+	}
+	if !merr.Ok(result.GetStatus()) {
+		return merr.Error(result.GetStatus())
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.results[shardID] = append(c.results[shardID], result)
+	return nil
+}
+
+func (c *searchCollector) ResetShard(shardID qviews.ShardID) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.results, shardID)
+}
+
+type queryCollector struct {
+	requireComplete bool
+	mu              sync.Mutex
+	results         map[qviews.ShardID][]*internalpb.RetrieveResults
+}
+
+func newQueryCollector() *queryCollector {
+	return &queryCollector{
+		results: make(map[qviews.ShardID][]*internalpb.RetrieveResults),
+	}
+}
+
+func (c *queryCollector) Add(shardID qviews.ShardID, resp *viewpb.QueryOnViewResponse) error {
+	result := resp.GetLegacyResults()
+	if result == nil {
+		return merr.WrapErrServiceInternalMsg("missing legacy query result for shard %s", shardID.String())
+	}
+	if !merr.Ok(result.GetStatus()) {
+		return merr.Error(result.GetStatus())
+	}
+
+	if c.requireComplete && result.GetHasMoreResult() {
+		return merr.WrapErrServiceInternalMsg("incomplete QueryView batch for complex delete")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.results[shardID] = append(c.results[shardID], result)
+	return nil
+}
+
+func (c *queryCollector) ResetShard(shardID qviews.ShardID) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.results, shardID)
+}
+
 // Reduce runs after all shard attempts finish. A retry has already discarded
 // that shard's partial results, so each bucket represents one successful plan.
 // A successful plan without collected results still contributes an empty result
 // and its snapshot, independently of which optimizations were applied.
-func (c *legacyQueryCollector) Reduce(ctx context.Context, req *LegacyQueryRequest, plans []ShardPlan) ([]*internalpb.RetrieveResults, error) {
+func (c *queryCollector) Reduce(ctx context.Context, req *internalpb.RetrieveRequest, schema *schemapb.CollectionSchema, plans []ShardPlan) ([]*internalpb.RetrieveResults, error) {
 	results := make([]*internalpb.RetrieveResults, 0, len(plans))
 	for _, plan := range plans {
-		inputs := c.results[plan.ShardID.String()]
+		inputs := c.results[plan.ShardID]
 		var readUsage *internalpb.QueryReadUsage
-		if req.Req.GetCollectQueryReadUsage() {
+		if req.GetCollectQueryReadUsage() {
 			readUsage = &internalpb.QueryReadUsage{}
 			for _, input := range inputs {
 				if err := querymeter.AddReadUsage(readUsage, input.GetCostAggregation().GetQueryReadUsage()); err != nil {
@@ -37,13 +108,13 @@ func (c *legacyQueryCollector) Reduce(ctx context.Context, req *LegacyQueryReque
 			empty := &internalpb.RetrieveResults{Status: merr.Success()}
 			inputs = []*internalpb.RetrieveResults{empty}
 		}
-		hasAggregation := len(req.Req.GetGroupByFieldIds()) > 0 || len(req.Req.GetAggregates()) > 0
+		hasAggregation := len(req.GetGroupByFieldIds()) > 0 || len(req.GetAggregates()) > 0
 		var result *internalpb.RetrieveResults
 		if len(inputs) == 1 && !hasAggregation {
 			result = inputs[0]
 		} else {
 			var err error
-			result, err = segments.RunDelegatorQueryPipeline(ctx, &querypb.QueryRequest{Req: req.Req}, req.Schema, inputs)
+			result, err = segments.RunDelegatorQueryPipeline(ctx, &querypb.QueryRequest{Req: req}, schema, inputs)
 			if err != nil {
 				return nil, err
 			}
@@ -51,7 +122,7 @@ func (c *legacyQueryCollector) Reduce(ctx context.Context, req *LegacyQueryReque
 			for _, input := range inputs {
 				costs = append(costs, input.GetCostAggregation())
 			}
-			result.CostAggregation = mergeLegacyCosts(costs)
+			result.CostAggregation = mergeShardCosts(costs)
 		}
 		if readUsage != nil {
 			if result.CostAggregation == nil {
@@ -66,10 +137,10 @@ func (c *legacyQueryCollector) Reduce(ctx context.Context, req *LegacyQueryReque
 	return results, nil
 }
 
-func (c *legacySearchCollector) Reduce(ctx context.Context, req *internalpb.SearchRequest, plans []ShardPlan) ([]*internalpb.SearchResults, error) {
+func (c *searchCollector) Reduce(ctx context.Context, req *internalpb.SearchRequest, plans []ShardPlan) ([]*internalpb.SearchResults, error) {
 	results := make([]*internalpb.SearchResults, 0, len(plans))
 	for _, plan := range plans {
-		inputs := c.results[plan.ShardID.String()]
+		inputs := c.results[plan.ShardID]
 		if len(inputs) == 0 {
 			empty, err := viewquery.EmptySearchResults(req)
 			if err != nil {
@@ -77,7 +148,7 @@ func (c *legacySearchCollector) Reduce(ctx context.Context, req *internalpb.Sear
 			}
 			inputs = []*internalpb.SearchResults{empty}
 		}
-		result, err := reduceLegacyShardSearch(ctx, req, inputs)
+		result, err := reduceShardSearch(ctx, req, inputs)
 		if err != nil {
 			return nil, err
 		}
@@ -94,7 +165,7 @@ func (c *legacySearchCollector) Reduce(ctx context.Context, req *internalpb.Sear
 	return results, nil
 }
 
-func reduceLegacyShardSearch(ctx context.Context, req *internalpb.SearchRequest, inputs []*internalpb.SearchResults) (*internalpb.SearchResults, error) {
+func reduceShardSearch(ctx context.Context, req *internalpb.SearchRequest, inputs []*internalpb.SearchResults) (*internalpb.SearchResults, error) {
 	if len(inputs) == 1 {
 		return inputs[0], nil
 	}
@@ -110,7 +181,7 @@ func reduceLegacyShardSearch(ctx context.Context, req *internalpb.SearchRequest,
 		topkReduce = topkReduce || input.GetIsTopkReduce()
 		recallEvaluation = recallEvaluation || input.GetIsRecallEvaluation()
 	}
-	cost := mergeLegacyCosts(costs)
+	cost := mergeShardCosts(costs)
 	info := reduce.NewReduceSearchResultInfo(req.GetNq(), req.GetTopk()).WithMetricType(req.GetMetricType()).WithGroupSize(req.GetGroupSize()).WithGroupByFieldIdsFromProto(req.GetGroupByFieldId(), req.GetGroupByFieldIds())
 	var result *internalpb.SearchResults
 	var err error
@@ -151,7 +222,7 @@ func reduceLegacyShardSearch(ctx context.Context, req *internalpb.SearchRequest,
 	return result, nil
 }
 
-func mergeLegacyCosts(costs []*internalpb.CostAggregation) *internalpb.CostAggregation {
+func mergeShardCosts(costs []*internalpb.CostAggregation) *internalpb.CostAggregation {
 	result := &internalpb.CostAggregation{}
 	var related int64
 	selected := false

@@ -13,6 +13,6 @@ func TestInitViewQueryClientWithoutClusterHandles(t *testing.T) {
 	server := &Server{proxy: host}
 	require.ErrorIs(t, server.initViewQueryClient(host), merr.ErrServiceInternal)
 	require.Nil(t, host.client)
-	require.Nil(t, server.viewQueryClientClose)
+	require.Nil(t, server.viewQueryClient)
 	server.closeViewQueryClient()
 }

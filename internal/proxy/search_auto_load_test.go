@@ -788,13 +788,13 @@ func mockRetryReadiness(t *testing.T, expected int, reply func(int) (*commonpb.S
 
 // Errors from individual workers exercise planning, request recovery and metrics
 // through the production client even when a test needs exact attempt boundaries.
-func mockRetryQuery(t *testing.T, client *dqlRetryClient, attempt func(context.Context, *queryclient.LegacyQueryRequest) error) {
+func mockRetryQuery(t *testing.T, client *dqlRetryClient, attempt func(context.Context, *internalpb.RetrieveRequest) error) {
 	t.Helper()
-	patch := mockey.Mock(mockey.GetMethod(client.Legacy(), "Query")).To(func(ctx context.Context, q *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
+	patch := mockey.Mock(mockey.GetMethod(client.ViewQueryClient, "queryBatch")).To(func(ctx context.Context, q *internalpb.RetrieveRequest, _ *schemapb.CollectionSchema, _ bool) ([]*internalpb.RetrieveResults, []queryclient.ShardPlan, error) {
 		if err := attempt(ctx, q); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return &queryclient.LegacyQueryResult{}, nil
+		return nil, nil, nil
 	}).Build()
 	t.Cleanup(func() { patch.UnPatch() })
 }
@@ -808,7 +808,7 @@ func TestDQLAutoLoadEnsuresAtStartOfRetry(t *testing.T) {
 		return merr.Success(), nil
 	})
 	var failedAt time.Time
-	mockRetryQuery(t, client, func(ctx context.Context, _ *queryclient.LegacyQueryRequest) error {
+	mockRetryQuery(t, client, func(ctx context.Context, _ *internalpb.RetrieveRequest) error {
 		reads++
 		if reads == 1 {
 			failedAt = time.Now()
@@ -827,7 +827,7 @@ func TestDQLAutoLoadRetriesIteratorAfterRepeatedRelease(t *testing.T) {
 	node, client := newDQLRetryProxy(t, "hot")
 	mockRetryReadiness(t, 3, func(int) (*commonpb.Status, error) { return merr.Success(), nil })
 	calls := 0
-	mockRetryQuery(t, client, func(context.Context, *queryclient.LegacyQueryRequest) error {
+	mockRetryQuery(t, client, func(context.Context, *internalpb.RetrieveRequest) error {
 		calls++
 		if calls <= 3 {
 			return merr.ErrCollectionNotLoaded
@@ -854,7 +854,7 @@ func TestDQLAutoLoadRetryStopsOnPermanentErrorsAndCancellation(t *testing.T) {
 				defer stop()
 			}
 			var reads int
-			mockRetryQuery(t, client, func(ctx context.Context, _ *queryclient.LegacyQueryRequest) error {
+			mockRetryQuery(t, client, func(ctx context.Context, _ *internalpb.RetrieveRequest) error {
 				reads++
 				if want == context.Canceled {
 					cancel()
@@ -881,7 +881,7 @@ func TestDQLAutoLoadUsesConfigAtRequestStart(t *testing.T) {
 		return merr.Success(), nil
 	})
 	calls := 0
-	mockRetryQuery(t, client, func(context.Context, *queryclient.LegacyQueryRequest) error {
+	mockRetryQuery(t, client, func(context.Context, *internalpb.RetrieveRequest) error {
 		calls++
 		if calls == 3 {
 			return nil
@@ -903,11 +903,11 @@ func TestDQLAutoLoadRetryQueryCreatesFreshPlan(t *testing.T) {
 	request.GuaranteeTimestamp = 1234
 	original := proto.CloneOf(request)
 	calls := 0
-	mockRetryQuery(t, client, func(ctx context.Context, r *queryclient.LegacyQueryRequest) error {
+	mockRetryQuery(t, client, func(ctx context.Context, r *internalpb.RetrieveRequest) error {
 		calls++
-		assert.NotEmpty(t, r.Req.SerializedExprPlan)
+		assert.NotEmpty(t, r.SerializedExprPlan)
 		if calls == 1 {
-			r.Req.SerializedExprPlan = nil
+			r.SerializedExprPlan = nil
 			return merr.ErrQueryViewNotReady
 		}
 		return nil
@@ -928,7 +928,7 @@ func TestDQLAutoLoadRetryPreservesLatestReadinessTimeout(t *testing.T) {
 		return nil, context.DeadlineExceeded
 	})
 	calls := 0
-	mockRetryQuery(t, client, func(context.Context, *queryclient.LegacyQueryRequest) error {
+	mockRetryQuery(t, client, func(context.Context, *internalpb.RetrieveRequest) error {
 		calls++
 		return merr.ErrCollectionNotLoaded
 	})
@@ -954,12 +954,12 @@ func TestDQLAutoLoadRetryPreservesSearchFallbackAndRecall(t *testing.T) {
 				}
 			}
 			var calls int
-			patch := mockey.Mock(mockey.GetMethod(client.Legacy(), "Search")).To(func(ctx context.Context, in *queryclient.LegacySearchRequest) (*queryclient.LegacySearchResult, error) {
+			patch := mockey.Mock(mockey.GetMethod(client.ViewQueryClient, "searchBatch")).To(func(ctx context.Context, in *internalpb.SearchRequest) ([]*internalpb.SearchResults, []queryclient.ShardPlan, error) {
 				calls++
 				r := retrySearchChunk(2, []int64{1, 2})
 				switch calls {
 				case 1:
-					assert.True(t, in.Req.GetIsTopkReduce())
+					assert.True(t, in.GetIsTopkReduce())
 					if mode == "recall" {
 						r.IsRecallEvaluation = true
 					} else {
@@ -967,16 +967,16 @@ func TestDQLAutoLoadRetryPreservesSearchFallbackAndRecall(t *testing.T) {
 						r.IsTopkReduce = true
 					}
 				case 2, 3:
-					assert.False(t, in.Req.GetIsTopkReduce())
-					assert.Equal(t, mode == "recall", in.Req.GetIsRecallEvaluation())
+					assert.False(t, in.GetIsTopkReduce())
+					assert.Equal(t, mode == "recall", in.GetIsRecallEvaluation())
 					if calls == 2 {
-						return nil, merr.ErrQueryViewNotReady
+						return nil, nil, merr.ErrQueryViewNotReady
 					}
 				default:
 					t.Errorf("unexpected scan %d", calls)
-					return nil, merr.ErrServiceInternal
+					return nil, nil, merr.ErrServiceInternal
 				}
-				return &queryclient.LegacySearchResult{Results: []*internalpb.SearchResults{r}}, nil
+				return []*internalpb.SearchResults{r}, nil, nil
 			}).Build()
 			defer patch.UnPatch()
 			out, err := node.Search(node.ctx, req)
@@ -991,12 +991,12 @@ func TestDQLAutoLoadRetryPreservesInconsistentRequery(t *testing.T) {
 	node, client := newDQLRetryProxy(t, "hot")
 	require.NoError(t, Params.Save(Params.ProxyCfg.EnableAutoLoad.Key, "false"))
 	calls := 0
-	patch := mockey.Mock(mockey.GetMethod(client.Legacy(), "Search")).To(func(context.Context, *queryclient.LegacySearchRequest) (*queryclient.LegacySearchResult, error) {
+	patch := mockey.Mock(mockey.GetMethod(client.ViewQueryClient, "searchBatch")).To(func(context.Context, *internalpb.SearchRequest) ([]*internalpb.SearchResults, []queryclient.ShardPlan, error) {
 		calls++
 		if calls == 1 {
-			return nil, merr.ErrInconsistentRequery
+			return nil, nil, merr.ErrInconsistentRequery
 		}
-		return &queryclient.LegacySearchResult{}, nil
+		return nil, nil, nil
 	}).Build()
 	defer patch.UnPatch()
 	out, err := node.HybridSearch(node.ctx, retryHybridRequest(t))
@@ -1010,7 +1010,7 @@ func TestDQLQueryRetryCountsRequestOnce(t *testing.T) {
 	counter := metrics.ProxyReceivedNQ.WithLabelValues(paramtable.GetStringNodeID(), metrics.QueryLabel, "db", "collection")
 	before := testutil.ToFloat64(counter)
 	calls := 0
-	mockRetryQuery(t, client, func(context.Context, *queryclient.LegacyQueryRequest) error {
+	mockRetryQuery(t, client, func(context.Context, *internalpb.RetrieveRequest) error {
 		calls++
 		if calls < 3 {
 			return merr.ErrQueryViewNotReady

@@ -13,30 +13,33 @@ import (
 
 // Statistics makes one SN call per attempt, followed only by the selected QNs.
 // Counts are current physical statistics, not MVCC/TTL-filtered query results.
-// barrierMVCC reuses Phase 1 barrier coverage; zero uses ordinary Strong sampling.
-func (c *legacyClient) Statistics(ctx context.Context, collectionID int64, req *viewpb.StatisticsRequest, barrierMVCC uint64) (count int64, err error) {
-	defer func() { err = ToMilvusError(err) }()
-	vchannels, err := c.shardResolver.ResolveVChannels(ctx, collectionID)
-	if err != nil {
-		return 0, err
+// BarrierMVCC reuses Phase 1 barrier coverage; zero uses ordinary Strong sampling.
+func (c *viewQueryClientImpl) Statistics(ctx context.Context, req *StatisticsRequest) (*StatisticsResponse, error) {
+	if req == nil {
+		return nil, merr.WrapErrParameterMissingMsg("statistics request")
 	}
+	vchannels, err := c.deps.ShardResolver.ResolveVChannels(ctx, req.CollectionID)
+	if err != nil {
+		return nil, ToMilvusError(err)
+	}
+	scope := &viewpb.StatisticsRequest{PartitionIds: req.PartitionIDs}
 	counts := make([]int64, len(vchannels))
 	group, groupCtx := errgroup.WithContext(ctx)
 	for i, channel := range vchannels {
 		group.Go(func() error {
-			rows, err := c.shardClient.statistics(groupCtx, channel, collectionID, req, barrierMVCC)
+			rows, err := c.shardClient.statistics(groupCtx, channel, req.CollectionID, scope, req.BarrierMVCC)
 			counts[i] = rows
 			return err
 		})
 	}
 	if err := group.Wait(); err != nil {
-		return 0, err
+		return nil, ToMilvusError(err)
 	}
 	var rows int64
 	for _, count := range counts {
 		rows += count
 	}
-	return rows, nil
+	return &StatisticsResponse{RowCount: rows}, nil
 }
 
 func (s *shardViewQueryClient) statistics(ctx context.Context, channel string, collectionID int64, req *viewpb.StatisticsRequest, barrierMVCC uint64) (int64, error) {

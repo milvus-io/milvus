@@ -65,8 +65,8 @@ func (node *Proxy) admitRead(ctx context.Context) (queryclient.ViewQueryClient, 
 			break
 		}
 	}
-	client, ok := node.viewQueryClient.(queryclient.ViewQueryClient)
-	if !ok {
+	client := node.viewQueryClient
+	if client == nil {
 		node.publicReads.Dec()
 		return nil, merr.WrapErrServiceInternalMsg("view query client is not initialized")
 	}

@@ -37,10 +37,10 @@ func (c *fakeViewQueryClient) Close() { c.closes++ }
 
 type fakeViewQueryClientProxy struct {
 	types.ProxyComponent
-	client queryclient.Client
+	client queryclient.ViewQueryClient
 }
 
-func (s *fakeViewQueryClientProxy) SetViewQueryClient(c queryclient.Client) { s.client = c }
+func (s *fakeViewQueryClientProxy) SetViewQueryClient(c queryclient.ViewQueryClient) { s.client = c }
 func (*fakeViewQueryClientProxy) QueryViewOptions() []queryclient.StandaloneOption {
 	return []queryclient.StandaloneOption{queryclient.WithQueryHook(nil)}
 }
@@ -54,9 +54,11 @@ func TestInitViewQueryClientInjectsClient(t *testing.T) {
 	defer build.UnPatch()
 	require.NoError(t, server.initViewQueryClient(host))
 	require.Same(t, expected, host.client)
+	require.Same(t, expected, server.viewQueryClient)
 	server.closeViewQueryClient()
 	server.closeViewQueryClient()
 	require.Equal(t, 1, expected.closes)
+	require.Nil(t, server.viewQueryClient)
 }
 
 func TestProxyReplicaSelectionConfiguration(t *testing.T) {

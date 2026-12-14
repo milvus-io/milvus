@@ -16,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/querymeter"
+	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/queryclient/dag"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frontend"
@@ -333,26 +334,34 @@ func (c *viewQueryClientImpl) runSearch(ctx context.Context, req *milvuspb.Searc
 
 func (c *viewQueryClientImpl) scanSearch(ctx context.Context, p *frontend.SearchPlan, req *internalpb.SearchRequest) (dag.Artifact[*frontend.SearchScan[searchSnapshot]], error) {
 	var empty dag.Artifact[*frontend.SearchScan[searchSnapshot]]
-	q := &LegacySearchRequest{Req: req, BarrierMVCC: req.GetMvccTimestamp(), AllowStreaming: p.Runtime.EnableReduceStream && !req.GetCollectSearchReadUsage(), ReduceStreamChunkBytes: p.Runtime.ReduceStreamChunkBytes}
+	streaming := p.Runtime.EnableReduceStream && !req.GetCollectSearchReadUsage()
 	attempts := 1
-	if q.AllowStreaming {
-		attempts = max(1, c.legacyClient.MaxRetries())
-		q.Req = p.ScanRequest(req)
+	if streaming {
+		attempts = c.cfg.MaxRetries
+		req = p.ScanRequest(req)
 	}
 	var last error
+	var retryErrors []error
 	for range attempts {
-		r, err := c.legacyClient.Search(ctx, q)
+		var streams []searchreducestream.ReduceStream
+		var pending streamPlans
+		var err error
+		v := &frontend.SearchScan[searchSnapshot]{}
+		if streaming {
+			streams, pending, err = c.searchStream(ctx, req, p.Runtime.ReduceStreamChunkBytes, retryErrors)
+		} else {
+			v.Rows, v.Snapshot.plans, err = c.searchBatch(ctx, req)
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return empty, context.Cause(ctx)
 			}
-			if q.AllowStreaming && viewerror.AsViewError(err).IsRetryable() {
+			if streaming && viewerror.AsViewError(err).IsRetryable() {
 				last = err
 				continue
 			}
 			return empty, c.loadError(ctx, p.CollectionID, p.PartitionIDs, err)
 		}
-		v := &frontend.SearchScan[searchSnapshot]{Rows: r.Results}
 		delta := dag.Delta{ChannelSnapshots: map[string]uint64{}}
 		collect := func(chunk *internalpb.SearchResults) {
 			ss := &v.Snapshot
@@ -366,9 +375,13 @@ func (c *viewQueryClientImpl) scanSearch(ctx context.Context, p *frontend.Search
 				delta.ChannelSnapshots[channel] = max(delta.ChannelSnapshots[channel], ts)
 			}
 		}
-		if r.Stream != nil || r.SubStreams != nil {
+		if streaming {
 			var closeErr error
-			v.Candidates, err, closeErr = p.ConsumeSearchStreams(q.Req, r.Stream, r.SubStreams, collect)
+			if req.GetIsAdvanced() {
+				v.Candidates, err, closeErr = p.ConsumeSearchStreams(req, nil, streams, collect)
+			} else {
+				v.Candidates, err, closeErr = p.ConsumeSearchStreams(req, streams[0], nil, collect)
+			}
 			if err != nil {
 				if closeErr != nil {
 					mlog.Warn(ctx, "failed to close search stream", mlog.Err(closeErr))
@@ -378,7 +391,7 @@ func (c *viewQueryClientImpl) scanSearch(ctx context.Context, p *frontend.Search
 				}
 				if viewerror.AsViewError(err).IsRetryable() || status.Code(err) == codes.Unavailable {
 					last = err
-					q.RetryErrors = append(q.RetryErrors, err)
+					retryErrors = append(retryErrors, err)
 					continue
 				}
 				return empty, c.loadError(ctx, p.CollectionID, p.PartitionIDs, err)
@@ -386,20 +399,20 @@ func (c *viewQueryClientImpl) scanSearch(ctx context.Context, p *frontend.Search
 			if closeErr != nil {
 				return empty, closeErr
 			}
+			v.Snapshot.plans = pending.snapshots()
 		} else {
-			for _, row := range r.Results {
+			for _, row := range v.Rows {
 				collect(row)
 			}
 		}
 		if req.GetCollectSearchReadUsage() {
-			delta.ReadUsage, err = querymeter.CollectSearchUsage(r.Results)
+			delta.ReadUsage, err = querymeter.CollectSearchUsage(v.Rows)
 			if err != nil {
 				return empty, err
 			}
 		}
-		v.Snapshot.plans = append([]ShardPlan{}, r.GetPlans()...)
 		for _, plan := range v.Snapshot.plans {
-			v.Snapshot.features |= ExecutionSummaryFeatureBits(plan.ExecutionSummary)
+			v.Snapshot.features |= executionSummaryFeatureBits(plan.ExecutionSummary)
 			ch := plan.ShardID.VChannel
 			if _, ok := delta.ChannelSnapshots[ch]; !ok {
 				delta.ChannelSnapshots[ch] = max(plan.Mvcc.GetGrowingTimetick(), plan.Mvcc.GetTransformingTimetick())

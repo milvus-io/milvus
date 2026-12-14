@@ -26,8 +26,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 )
@@ -99,7 +99,7 @@ func TestDQLAutoLoadRetryAccumulatesAttemptTiming(t *testing.T) {
 		return &commonpb.Status{ExtraInfo: map[string]string{stage.ReadinessPathKey: path}}, nil
 	})
 	var calls int
-	mockRetryQuery(t, client, func(context.Context, *queryclient.LegacyQueryRequest) error {
+	mockRetryQuery(t, client, func(context.Context, *internalpb.RetrieveRequest) error {
 		calls++
 		time.Sleep(10 * time.Millisecond)
 		if calls == 1 {

@@ -20,6 +20,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
+	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frontend"
 	"github.com/milvus-io/milvus/internal/views/qviews"
@@ -56,7 +57,7 @@ type queryClock struct {
 
 func (q *queryClock) AllocOne(context.Context) (uint64, error) { q.calls++; return q.ts, nil }
 
-func queryFixture(t *testing.T, stream bool) (*viewQueryClientImpl, *staticQueryMeta, *queryClock, *legacyPlanClient, *legacyServiceClient) {
+func queryFixture(t *testing.T, stream bool) (*viewQueryClientImpl, *staticQueryMeta, *queryClock, *fanoutPlanClient, *fanoutServiceClient) {
 	t.Helper()
 	setupTestReplicaRouting(t)
 	shardA := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
@@ -65,8 +66,8 @@ func queryFixture(t *testing.T, stream bool) (*viewQueryClientImpl, *staticQuery
 	require.NoError(t, err)
 	m := &staticQueryMeta{meta: &CollectionMeta{CollectionID: 100, Name: "books", DBName: "library", Schema: schema, VChannels: []string{shardA.VChannel, shardB.VChannel}}}
 	node := qviews.NewQueryNode(11)
-	plans := &legacyPlanClient{getQueryPlan: func(ctx context.Context, id qviews.ShardID, in *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
-		p := legacyQueryPlan(id, node)
+	plans := &fanoutPlanClient{getQueryPlan: func(ctx context.Context, id qviews.ShardID, in *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+		p := fanoutQueryPlan(id, node)
 		p.Request = &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: proto.CloneOf(in.GetLegacyRetrieveRequest())}
 		if id.VChannel == shardB.VChannel {
 			p.WorkNodes = nil
@@ -74,7 +75,7 @@ func queryFixture(t *testing.T, stream bool) (*viewQueryClientImpl, *staticQuery
 		}
 		return &viewpb.GetQueryPlanResponse{Plan: p}, nil
 	}}
-	service := &legacyServiceClient{queryOnView: func(ctx context.Context, n qviews.WorkNode, in *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
+	service := &fanoutServiceClient{queryOnView: func(ctx context.Context, n qviews.WorkNode, in *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
 		r := newTestQueryChunk([]int64{1, 2})
 		r.FieldsData[0].GetScalars().GetLongData().Data = []int64{1, 2}
 		r.ScannedTotalBytes = 50
@@ -359,7 +360,7 @@ func TestReadScopeColdRefreshAndCancel(t *testing.T) {
 	auto := &autoRead{}
 	c.deps.AutoLoad = auto
 	c.deps.Observer = obs
-	patch := mockey.Mock((*legacyClient).HasAvailableReplicas).Return(false, nil).Build()
+	patch := mockey.Mock((*viewQueryClientImpl).hasAvailableReplicas).Return(false, nil).Build()
 	defer patch.UnPatch()
 	count := 0
 	wrapped := 0
@@ -412,11 +413,11 @@ func TestStandaloneQueryStreamTerminalErrors(t *testing.T) {
 			if tc.recvErr != nil {
 				stream.recv = []fakeQueryStreamRecv{{err: tc.recvErr}}
 			}
-			patch := mockey.Mock((*legacyClient).Query).To(func(context.Context, *LegacyQueryRequest) (*LegacyQueryResult, error) {
+			patch := mockey.Mock((*viewQueryClientImpl).queryStream).To(func(context.Context, *internalpb.RetrieveRequest, *schemapb.CollectionSchema, int, []error) (queryreducestream.ReduceStream, streamPlans, error) {
 				if tc.cancelRecv {
 					cancel(io.ErrClosedPipe)
 				}
-				return &LegacyQueryResult{Stream: stream}, tc.openErr
+				return stream, nil, tc.openErr
 			}).Build()
 			defer patch.UnPatch()
 			_, err := c.scanQuery(ctx, plan, meta.meta.Schema.CollectionSchema, nil, c.cfg.RuntimeConfig(), false)
@@ -595,12 +596,13 @@ func TestStandaloneDeleteBarriersAcrossRebind(t *testing.T) {
 	req := &QueryRequest{Req: &milvuspb.QueryRequest{CollectionName: "books", Expr: "pk > 0", OutputFields: []string{"pk"}}, RequireComplete: true, BarrierMVCC: 99}
 	var observed []uint64
 	req.BarrierMVCCOnRetry = func(context.Context) (uint64, error) { return 109, nil }
-	patch := mockey.Mock((*legacyClient).Query).To(func(ctx context.Context, req *LegacyQueryRequest) (*LegacyQueryResult, error) {
-		observed = append(observed, req.BarrierMVCC)
+	patch := mockey.Mock((*viewQueryClientImpl).queryBatch).To(func(_ context.Context, req *internalpb.RetrieveRequest, _ *schemapb.CollectionSchema, complete bool) ([]*internalpb.RetrieveResults, []ShardPlan, error) {
+		require.True(t, complete)
+		observed = append(observed, req.GetMvccTimestamp())
 		if len(observed) == 1 {
-			return nil, merr.ErrQueryViewNotReady
+			return nil, nil, merr.ErrQueryViewNotReady
 		}
-		return &LegacyQueryResult{}, nil
+		return nil, nil, nil
 	}).Build()
 	defer patch.UnPatch()
 	patchLoadCheck(t, func(context.Context, *querypb.GetQueryViewLoadInfoRequest) (*querypb.GetQueryViewLoadInfoResponse, error) {

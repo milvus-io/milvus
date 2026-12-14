@@ -44,7 +44,7 @@ func TestStreamingReceiveOverloadFailover(t *testing.T) {
 		for _, scenario := range []string{"success", "twice", "single", "removed", "same_replica_new_version", "setup_then_receive", "view_error_phase1", "view_error_phase2"} {
 			t.Run(fmt.Sprintf("query=%v/%s", query, scenario), func(t *testing.T) {
 				var selected []int64
-				source := &legacyPlanClient{getQueryPlan: func(_ context.Context, shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+				source := &fanoutPlanClient{getQueryPlan: func(_ context.Context, shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 					selected = append(selected, shard.ReplicaID)
 					if scenario == "view_error_phase1" && len(selected) == 2 {
 						return nil, viewerror.NewViewInvalidated("alternate view changed")
@@ -52,7 +52,7 @@ func TestStreamingReceiveOverloadFailover(t *testing.T) {
 					if scenario == "setup_then_receive" && len(selected) == 1 {
 						return nil, failure
 					}
-					plan := legacySearchPlan(shard, qviews.NewQueryNode(shard.ReplicaID))
+					plan := fanoutSearchPlan(shard, qviews.NewQueryNode(shard.ReplicaID))
 					if query {
 						plan.Request = &viewpb.QueryPlan_LegacyRetrieveRequest{LegacyRetrieveRequest: req.GetLegacyRetrieveRequest()}
 					} else {
@@ -62,7 +62,7 @@ func TestStreamingReceiveOverloadFailover(t *testing.T) {
 				}}
 				var queryWorkers []*fakeQueryStream
 				var searchWorkers []*fakeSearchStream
-				service := &legacyServiceClient{
+				service := &fanoutServiceClient{
 					queryOnViewStream: func(_ context.Context, node qviews.WorkNode, _ *viewpb.QueryOnViewRequest) (queryreducestream.ReduceStream, error) {
 						if scenario == "view_error_phase2" && len(selected) == 2 {
 							return nil, viewerror.NewViewInvalidated("alternate view changed")

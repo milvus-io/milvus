@@ -187,7 +187,7 @@ refusal and no terminal error.
 stops Proxy and Delegator `ClientBase` retries on `ErrServiceTooManyRequests`
 so overload refusals propagate back immediately.
 
-**A failed shard stops the others.** `client_impl.go` and `legacy_client.go`
+**A failed shard stops the others.** `shard_batch.go` and `shard_stream.go`
 fan out across shards under `errgroup.WithContext`, canceling sibling shards as
 soon as one fails. The shard-client path (`LBPolicyImpl.Execute`) does the same
 for read-only workloads (the non-QueryView Search, Query and statistics): once

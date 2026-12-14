@@ -79,7 +79,7 @@ type UpsertTask struct {
 	schemaVersion   int32
 
 	// write after read, generate write part by queryPreExecute
-	node taskmodel.TaskNode
+	node taskmodel.QueryTaskNode
 
 	deletePKs       *schemapb.IDs
 	insertFieldData []*schemapb.FieldData
@@ -105,9 +105,9 @@ type UpsertTask struct {
 }
 
 // NewUpsertTask constructs an upsert task. It takes the host node and the
-// request plus the allocator input, deriving the rest from the taskmodel.TaskNode
+// request plus the allocator input, deriving the rest from the taskmodel.QueryTaskNode
 // contract.
-func NewUpsertTask(ctx context.Context, node taskmodel.TaskNode, request *milvuspb.UpsertRequest, idAllocator *allocator.IDAllocator) *UpsertTask {
+func NewUpsertTask(ctx context.Context, node taskmodel.QueryTaskNode, request *milvuspb.UpsertRequest, idAllocator *allocator.IDAllocator) *UpsertTask {
 	return &UpsertTask{
 		baseTask: baseTask{
 			MetaCache: node.GetMetaCache(),
@@ -257,12 +257,8 @@ func (it *UpsertTask) OnEnqueue() error {
 // backoff release the DML slot; each read and the subsequent mutation reacquire
 // a slot while retaining the same task state.
 func retrieveByPKs(ctx context.Context, t *UpsertTask, ids *schemapb.IDs, outputFields []string) (*milvuspb.QueryResults, segcore.StorageCost, error) {
-	provider, ok := t.node.(interface{ ViewQueryClient() queryclient.Client })
-	if !ok {
-		return nil, segcore.StorageCost{}, merr.WrapErrServiceInternalMsg("view query client is not initialized")
-	}
-	client, ok := provider.ViewQueryClient().(mutationQueryClient)
-	if !ok {
+	client := t.node.ViewQueryClient()
+	if client == nil {
 		return nil, segcore.StorageCost{}, merr.WrapErrServiceInternalMsg("view query client is not initialized")
 	}
 	request := &queryclient.QueryRequest{

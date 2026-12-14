@@ -36,8 +36,7 @@ const (
 	replicaStatsIdleTimeout = 3 * time.Minute
 )
 
-// ReplicaSelectionConfig is sampled once per request. Legacy Query shares its
-// entry snapshot across shards; direct shard calls capture their own snapshot.
+// ReplicaSelectionConfig is sampled at the start of a shard request.
 // Live changes never change which policy owns an outstanding selection.
 type ReplicaSelectionConfig = model.ReplicaSelectionConfig
 

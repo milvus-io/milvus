@@ -25,8 +25,7 @@ func TestHybridStreamingRetriesWholeAttemptOnUnavailable(t *testing.T) {
 			cfg.EnableReduceStream = true
 			cfg.ReduceStreamChunkBytes = 2048
 			client.cfg.RuntimeConfig = func() RuntimeConfig { return cfg }
-			limit := mockey.Mock((*legacyClient).MaxRetries).Return(2).Build()
-			defer limit.UnPatch()
+			client.cfg.MaxRetries = 2
 			chunk := func(id int64, ch string) *internalpb.SearchResults {
 				r := newTestSearchChunk(2, []int64{id}, []float32{1})
 				r.ChannelsMvcc = map[string]uint64{ch: 1}
@@ -41,15 +40,15 @@ func TestHybridStreamingRetriesWholeAttemptOnUnavailable(t *testing.T) {
 			first := &fakeSearchStream{recv: []fakeSearchStreamRecv{{chunk: chunk(30, "replacement")}}}
 			second := &fakeSearchStream{recv: []fakeSearchStreamRecv{{chunk: chunk(40, "replacement")}}}
 			attempts := 0
-			scan := mockey.Mock((*legacyClient).Search).To(func(ctx context.Context, req *LegacySearchRequest) (*LegacySearchResult, error) {
+			scan := mockey.Mock((*viewQueryClientImpl).searchStream).To(func(_ context.Context, _ *internalpb.SearchRequest, _ int, retryErrors []error) ([]reduce.ReduceStream[*internalpb.SearchResults], streamPlans, error) {
 				attempts++
 				if attempts == 1 {
-					return &LegacySearchResult{SubStreams: []reduce.ReduceStream[*internalpb.SearchResults]{failed, sibling}}, nil
+					return []reduce.ReduceStream[*internalpb.SearchResults]{failed, sibling}, nil, nil
 				}
-				if len(req.RetryErrors) != 1 || status.Code(req.RetryErrors[0]) != codes.Unavailable {
-					t.Errorf("unexpected retry causes: %v", req.RetryErrors)
+				if len(retryErrors) != 1 || status.Code(retryErrors[0]) != codes.Unavailable {
+					t.Errorf("unexpected retry causes: %v", retryErrors)
 				}
-				return &LegacySearchResult{SubStreams: []reduce.ReduceStream[*internalpb.SearchResults]{first, second}}, nil
+				return []reduce.ReduceStream[*internalpb.SearchResults]{first, second}, nil, nil
 			}).Build()
 			defer scan.UnPatch()
 			request := &milvuspb.HybridSearchRequest{DbName: sub.DbName, CollectionName: sub.CollectionName, Requests: []*milvuspb.SearchRequest{sub, sub}, RankParams: []*commonpb.KeyValuePair{{Key: "limit", Value: "2"}}}
@@ -73,14 +72,18 @@ func TestHybridScanRespectsStreamingConfiguration(t *testing.T) {
 	}
 	var enabled bool
 	calls := 0
-	scan := mockey.Mock((*legacyClient).Search).To(func(ctx context.Context, q *LegacySearchRequest) (*LegacySearchResult, error) {
+	stream := mockey.Mock((*viewQueryClientImpl).searchStream).To(func(context.Context, *internalpb.SearchRequest, int, []error) ([]reduce.ReduceStream[*internalpb.SearchResults], streamPlans, error) {
 		calls++
-		if q.AllowStreaming != enabled {
-			t.Errorf("AllowStreaming = %t, want %t", q.AllowStreaming, enabled)
-		}
-		return &LegacySearchResult{}, nil
+		require.True(t, enabled)
+		return []reduce.ReduceStream[*internalpb.SearchResults]{&fakeSearchStream{}}, nil, nil
 	}).Build()
-	defer scan.UnPatch()
+	defer stream.UnPatch()
+	batch := mockey.Mock((*viewQueryClientImpl).searchBatch).To(func(context.Context, *internalpb.SearchRequest) ([]*internalpb.SearchResults, []ShardPlan, error) {
+		calls++
+		require.False(t, enabled)
+		return nil, nil, nil
+	}).Build()
+	defer batch.UnPatch()
 	cfg := client.cfg.RuntimeConfig()
 	client.cfg.RuntimeConfig = func() RuntimeConfig { cfg.EnableReduceStream = enabled; return cfg }
 	for _, setting := range []bool{true, false} {

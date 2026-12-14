@@ -176,53 +176,58 @@ func (c *viewQueryClientImpl) runQuery(ctx context.Context, req *QueryRequest, m
 
 func (c *viewQueryClientImpl) scanQuery(ctx context.Context, p *frontend.QueryPlan, schema *schemapb.CollectionSchema, plans []ShardPlan, cfg RuntimeConfig, complete bool) (dag.Artifact[queryScan], error) {
 	var empty dag.Artifact[queryScan]
-	// Percentiles need per-shard summaries and the successful plans for a possible rescan.
-	q := &LegacyQueryRequest{
-		RequireComplete: complete, Req: p.RetrieveRequest, Schema: schema, Plans: plans, BarrierMVCC: p.GetMvccTimestamp(),
-		AllowStreaming:         cfg.EnableReduceStream && !p.GetCollectQueryReadUsage() && plans == nil && !complete && !agg.HasPercentile(p.Aggregates),
-		ReduceStreamChunkBytes: cfg.ReduceStreamChunkBytes,
-	}
-	attempts := 1
-	if q.AllowStreaming {
-		attempts = max(1, c.legacyClient.MaxRetries())
-	}
-	var last error
-	for range attempts {
-		r, err := c.legacyClient.Query(ctx, q)
+	// Non-nil plans (including an empty slice) pin a retained read. Percentiles
+	// need per-shard summaries and the winning plans for a possible rescan.
+	if plans != nil || !cfg.EnableReduceStream || p.GetCollectQueryReadUsage() || complete || agg.HasPercentile(p.Aggregates) {
+		var rows []*internalpb.RetrieveResults
+		var err error
+		if plans != nil {
+			rows, err = c.queryRetainedPlans(ctx, p.RetrieveRequest, schema, plans, false)
+		} else {
+			rows, plans, err = c.queryBatch(ctx, p.RetrieveRequest, schema, complete)
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return empty, context.Cause(ctx)
 			}
-			if q.AllowStreaming && viewerror.AsViewError(err).IsRetryable() {
+			return empty, c.loadError(ctx, p.CollectionID, p.PartitionIDs, err)
+		}
+		return queryScanResult(rows, plans, p.GetCollectQueryReadUsage())
+	}
+	var last error
+	var retryErrors []error
+	for range c.cfg.MaxRetries {
+		stream, pending, err := c.queryStream(ctx, p.RetrieveRequest, schema, cfg.ReduceStreamChunkBytes, retryErrors)
+		if err != nil {
+			if ctx.Err() != nil {
+				return empty, context.Cause(ctx)
+			}
+			if viewerror.AsViewError(err).IsRetryable() {
 				last = err
 				continue
 			}
 			return empty, c.loadError(ctx, p.CollectionID, p.PartitionIDs, err)
 		}
-		rows := r.Results
-		if r.Stream != nil {
-			chunk, err := p.ConsumeStream(r.Stream, cfg.MaxOutputSize)
-			closeErr := r.Stream.Close()
-			if err != nil {
-				if closeErr != nil {
-					mlog.Warn(ctx, "failed to close Query result stream", mlog.Err(closeErr))
-				}
-				if ctx.Err() != nil {
-					return empty, context.Cause(ctx)
-				}
-				if viewerror.AsViewError(err).IsRetryable() || status.Code(err) == codes.Unavailable {
-					q.RetryErrors = append(q.RetryErrors, err)
-					last = err
-					continue
-				}
-				return empty, c.loadError(ctx, p.CollectionID, p.PartitionIDs, err)
-			}
+		chunk, err := p.ConsumeStream(stream, cfg.MaxOutputSize)
+		closeErr := stream.Close()
+		if err != nil {
 			if closeErr != nil {
-				return empty, ToMilvusError(closeErr)
+				mlog.Warn(ctx, "failed to close Query result stream", mlog.Err(closeErr))
 			}
-			rows = []*internalpb.RetrieveResults{chunk}
+			if ctx.Err() != nil {
+				return empty, context.Cause(ctx)
+			}
+			if viewerror.AsViewError(err).IsRetryable() || status.Code(err) == codes.Unavailable {
+				retryErrors = append(retryErrors, err)
+				last = err
+				continue
+			}
+			return empty, c.loadError(ctx, p.CollectionID, p.PartitionIDs, err)
 		}
-		return queryScanResult(rows, r.GetPlans(), p.GetCollectQueryReadUsage())
+		if closeErr != nil {
+			return empty, ToMilvusError(closeErr)
+		}
+		return queryScanResult([]*internalpb.RetrieveResults{chunk}, pending.snapshots(), false)
 	}
 	return empty, c.loadError(ctx, p.CollectionID, p.PartitionIDs, last)
 }
@@ -235,20 +240,18 @@ func (c *viewQueryClientImpl) readPercentileCandidates(ctx context.Context, plan
 		Aggregates:            scans,
 		CollectQueryReadUsage: plan.GetCollectQueryReadUsage(),
 	}
-	result, err := c.legacyClient.Query(ctx, &LegacyQueryRequest{
-		Req: req, Schema: schema, Plans: plans, PercentileCandidates: true,
-	})
+	rows, err := c.queryRetainedPlans(ctx, req, schema, plans, true)
 	if err != nil {
 		return nil, err
 	}
 	// Charge the extra scan once. The first scan owns snapshots and row counts.
-	scan, err := queryScanResult(result.Results, nil, req.CollectQueryReadUsage)
+	scan, err := queryScanResult(rows, nil, req.CollectQueryReadUsage)
 	if err != nil {
 		return nil, err
 	}
 	*delta = scan.Delta
 	reducer := agg.NewGroupAggReducer(req.GroupByFieldIds, scans, -1, schema)
-	parts, err := reducer.DecodeInternalResults(result.Results)
+	parts, err := reducer.DecodeInternalResults(rows)
 	if err != nil {
 		return nil, err
 	}
@@ -263,7 +266,7 @@ func queryScanResult(rows []*internalpb.RetrieveResults, plans []ShardPlan, mete
 	}
 	for _, p := range plans {
 		delta.ChannelSnapshots[p.ShardID.VChannel] = max(p.Mvcc.GetGrowingTimetick(), p.Mvcc.GetTransformingTimetick())
-		scan.flags |= ExecutionSummaryFeatureBits(p.ExecutionSummary)
+		scan.flags |= executionSummaryFeatureBits(p.ExecutionSummary)
 	}
 	for _, r := range rows {
 		scan.count += r.GetAllRetrieveCount()

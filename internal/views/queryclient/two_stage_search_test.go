@@ -417,7 +417,7 @@ func TestTwoStageSearchStreamsMergeMultipleWorkerCosts(t *testing.T) {
 	require.NotZero(t, chunk.GetFeatureBits()&bit)
 }
 
-func TestLegacyTwoStageSearchChannelCountWithRetry(t *testing.T) {
+func TestTwoStageSearchChannelCountWithRetry(t *testing.T) {
 	enableTwoStageSearch(t)
 	setupTestReplicaRouting(t)
 	channels := []string{"p_1v0", "p_1v1"}
@@ -440,7 +440,7 @@ func TestLegacyTwoStageSearchChannelCountWithRetry(t *testing.T) {
 			counts = nil
 			plans := make(map[string]int)
 			failed := false
-			planClient := &legacyPlanClient{getQueryPlan: func(_ context.Context, id qviews.ShardID, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+			planClient := &fanoutPlanClient{getQueryPlan: func(_ context.Context, id qviews.ShardID, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 				mu.Lock()
 				plans[id.VChannel]++
 				mu.Unlock()
@@ -459,7 +459,7 @@ func TestLegacyTwoStageSearchChannelCountWithRetry(t *testing.T) {
 				}
 				return false
 			}
-			service := &legacyServiceClient{
+			service := &fanoutServiceClient{
 				searchOnView: func(_ context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 					if req.GetExecutionOptions().GetFilterOnly() {
 						return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success(), SealedSegmentIDsSearched: []int64{10, 20}, FilterValidCounts: []int64{2, 3}}}, nil
@@ -480,16 +480,19 @@ func TestLegacyTwoStageSearchChannelCountWithRetry(t *testing.T) {
 					return &fakeSearchStream{recv: []fakeSearchStreamRecv{{chunk: newTestSearchChunk(5, []int64{id}, []float32{0.9})}}}, nil
 				},
 			}
-			client := newLegacyClient(ViewQueryClientConfig{MaxRetries: 3}, planClient, service, &legacyResolver{vchannels: channels})
-			defer client.shardClient.replicas.Close()
+			client := newFanoutTestClient(t, Config{MaxRetries: 3}, planClient, service, &fanoutResolver{vchannels: channels})
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			result, err := client.Search(ctx, &LegacySearchRequest{Req: &internalpb.SearchRequest{Nq: 1, Topk: 5, MetricType: "IP", SearchType: internalpb.SearchType_PURE_ANN_SEARCH_WITH_FILTER}, AllowStreaming: streaming, ReduceStreamChunkBytes: 1024})
-			require.NoError(t, err)
-			if streaming {
-				defer result.Stream.Close()
+			input := &internalpb.SearchRequest{Nq: 1, Topk: 5, MetricType: "IP", SearchType: internalpb.SearchType_PURE_ANN_SEARCH_WITH_FILTER}
+			if !streaming {
+				_, _, err := client.searchBatch(ctx, input)
+				require.NoError(t, err)
+			} else {
+				result, _, err := client.searchStream(ctx, input, 1024, nil)
+				require.NoError(t, err)
+				defer result[0].Close()
 				for {
-					_, err := result.Stream.Recv()
+					_, err := result[0].Recv()
 					if err == io.EOF {
 						break
 					}

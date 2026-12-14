@@ -24,7 +24,7 @@ import (
 )
 
 type viewQueryClientSetter interface {
-	SetViewQueryClient(queryclient.Client)
+	SetViewQueryClient(queryclient.ViewQueryClient)
 }
 type queryViewHost interface {
 	QueryViewOptions() []queryclient.StandaloneOption
@@ -43,13 +43,13 @@ func (s *Server) initViewQueryClient(setter viewQueryClientSetter) error {
 		return err
 	}
 	setter.SetViewQueryClient(client)
-	s.viewQueryClientClose = client.Close
+	s.viewQueryClient = client
 	return nil
 }
 
 func (s *Server) closeViewQueryClient() {
-	if s.viewQueryClientClose != nil {
-		s.viewQueryClientClose()
-		s.viewQueryClientClose = nil
+	if s.viewQueryClient != nil {
+		s.viewQueryClient.Close()
+		s.viewQueryClient = nil
 	}
 }

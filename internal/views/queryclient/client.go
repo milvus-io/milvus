@@ -14,7 +14,7 @@ import (
 )
 
 type ViewQueryClient interface {
-	Client // Close() + Legacy() LegacyClient
+	Close()
 
 	Search(ctx context.Context, req *SearchRequest) (*SearchResponse, error)
 	HybridSearch(ctx context.Context, req *HybridSearchRequest) (*SearchResponse, error)

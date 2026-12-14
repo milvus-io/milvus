@@ -2,7 +2,7 @@
 
 ## Public reads and resource ownership
 
-`internal/views/queryclient.ViewQueryClient` exposes Search, HybridSearch, Query, ExplainSearch and Statistics. Search and Query accept the Milvus requests and return public result messages plus `ExecutionMeta`. Standalone callers supply etcd, MixCoord and WAL handles to `NewStandaloneClient`. The client uses MixCoord for metadata, timestamps and readiness, and WAL for the published read schema, analyzers and QueryView planning. It owns the QueryNode session client, replica subscriptions, the default metadata cache and any query-hook watcher it creates. Call `Close` before closing the shared cluster handles. `NewViewQueryClient` accepts injected services for hosts with their own transport or metadata lifecycle.
+`internal/views/queryclient.ViewQueryClient` exposes Search, HybridSearch, Query, ExplainSearch, Statistics and Close. Search and Query accept the Milvus requests and return public result messages plus `ExecutionMeta`. Standalone callers supply etcd, MixCoord and WAL handles to `NewStandaloneClient`. The client uses MixCoord for metadata, timestamps and readiness, and WAL for the published read schema, analyzers and QueryView planning. It owns the QueryNode session client, replica subscriptions, the default metadata cache and any query-hook watcher it creates. Call `Close` before closing the shared cluster handles. `NewViewQueryClient` accepts injected services for hosts with their own transport or metadata lifecycle.
 
 Proxy supplies adapters for its MetaCache, timestamp allocator, readiness policy and request observers. All collections on a Proxy share its `ProxyCfg.MaxTaskNum` public read slots. Each admitted RPC holds one slot throughout AutoLoad waits, retries and nested reads. The handler releases the slot when it returns on success, error or cancellation. Cold reads can occupy every slot, so the same Proxy immediately rejects new reads even for other collections that are already loaded.
 
@@ -51,7 +51,7 @@ The helper owns no background goroutines and releases its entry after the last
 active waiter exits; normal queries with available replicas do not acquire it.
 AutoLoad's pre-execution EnsureCollectionReady avoids the ordinary initial
 unloaded case, but cannot prevent a subsequent concurrent release.
-`Client.Close`
+`ViewQueryClient.Close`
 unsubscribes and wakes waiters before the underlying handler clients shut down.
 TODO: reclaim idle route subscriptions together with Proxy metadata GC.
 
@@ -136,8 +136,8 @@ count=0). Only the successful attempt's ExecutionSummary contributes feature usa
 
 ## Public error boundary
 
-Collection-level `ViewQueryClient.Search/Query` and `Legacy.Search/Query/Statistics`
-normalize every error return through `toMilvusError`, including resolver failures,
+Search, HybridSearch, Query and Statistics normalize execution errors through
+`ToMilvusError`, including resolver failures,
 retained requery and reduce/render failures. Internal shard retries continue to use
 ViewError, StreamingError and transport status; those protocol wrappers must not
 escape the collection-level API.
@@ -241,12 +241,20 @@ CollectionNotLoaded/PartitionNotLoaded. Handoff alone never establishes release.
 
 ## Reduction and retained requery
 
-Legacy collectors partition responses by shard. Search reduction preserves
+The client owns its shard executor, resolver and replica subscriptions. AutoLoad
+checks readiness against the same subscriptions that serve subsequent reads.
+Batch collectors group worker responses by shard. A retry waits for outstanding
+workers before discarding that shard's partial results. Search reduction preserves
 plain/hybrid sub-results, scan costs and recall flags. Retrieve reduction reuses
 `segments.RunDelegatorQueryPipeline` with the request's immutable read schema.
 These are additional callers of existing helpers; the old delegator is unchanged.
 
-A non-nil `LegacyQueryRequest.Plans` (including an empty slice) selects retained
+Streaming reduction keeps one live plan reference per channel. Before the first
+chunk, a shard retry can replace that plan. The client closes all streams,
+including sibling HybridSearch streams, before reading the final plans.
+A retry after output discards the entire attempt and its accounting.
+
+A non-nil slice of shard plans (including an empty slice) selects retained
 requery. It does not resolve a new shard, schema, View or MVCC. It sends the new
 PK retrieve expression through `QueryOnView` to the original workers and retains
 the original schema identity. A retained-plan failure aborts the parent operation;
@@ -259,27 +267,58 @@ executed against the retained View and MVCC; field errors abort that operation
 without replanning. See [plan and MVCC contracts](query_plan.md) and
 [node-side execution](query_execution.md).
 
+A percentile candidate rescan reuses each winning shard's planned predicate,
+partition scope and TTL cutoffs. The candidate pass contributes its costs once.
+The first pass supplies the row counts and channel snapshots.
+
+### Partial-update read snapshots
+
+Internal Partial Update uses ordinary Strong planning. The primary WAL returns
+Growing and Transform frontiers from one atomically published complete ACK
+prefix. The query client records `ReadTs = max(G,T)` for every successful shard, including
+empty results, and binds each candidate write channel to that read timestamp.
+This is not a maximum assembled from independently sampled executor progress.
+
+Let P be the complete published prefix and R=max(G,T). There is no query-visible
+channel mutation in (R,P]: any such mutation would have advanced G or T before
+publication. Thus the returned data snapshot is valid at R even when an idle
+channel's R is older than the read's begin timestamp. This argument relies on the
+paired-prefix publication invariant; arbitrary supplied pairs do not acquire a
+CAS proof merely by taking their maximum.
+
+The write path still checks the WAL owner term, recovery-history boundary,
+incomplete transactions, conflicting PK versions and collection/channel fences.
+PK-history expiry advances the validation floor only to actually forgotten or
+omitted writes, not wall-clock age. Equality with that floor is valid; an earlier
+read retries. A new CAS reread gets fresh shard results/frontiers. Phase 2 retries
+retain their plan; full replanning replaces the results and recorded timestamps.
+There is no separate read-certificate RPC or requirement that ReadTs reach a new
+local TSO. Iterator's fixed scalar BarrierMVCC remains a distinct contract. See
+[query MVCC](query_plan.md#three-distinct-timestamp-contracts).
+
 ## Key packages and tests
 
-- `internal/views/queryclient/{shard_client,legacy_client,legacy_reduce,requery}.go`
+- `internal/views/queryclient/{client_impl,shard_client,shard_batch,shard_stream,shard_reduce,requery}.go`
 - `internal/streamingnode/client/handler/query_view_client.go`
 - `internal/views/qviews/query_payload.go`
-- `legacy_reduce_test.go`: reduction, fixed MVCC/barrier retries, late-response
+- `shard_reduce_test.go`: reduction, fixed MVCC/barrier retries, late-response
   cleanup and empty-shard proof retention.
-- `client_legacy_test.go`: retained requery without replanning.
+- `shard_fanout_test.go`: retained requery without replanning.
 - Handler `query_view_ready_test.go`: migration, readiness and cancellation.
 
 ## Runtime row statistics
 
-The experimental Proxy `GetStatistics` uses `Legacy().Statistics` for loaded
+The experimental Proxy `GetStatistics` uses `ViewQueryClient.Statistics` for loaded
 partitions. Unloaded partitions retain the DataCoord metadata-count path;
 `GetCollectionStatistics` and `GetPartitionStatistics` are unchanged.
 
 For each shard the client sends a `statistics_request` through `GetQueryPlan`.
-The caller supplies its normalized timestamp as the separate `barrierMVCC`
-argument to `Legacy().Statistics`; the client reuses the outer `barrier_mvcc`
-field and preserves it across retries. A zero argument uses the shared ordinary
-Strong sampling path. `StatisticsRequest` contains only the partition scope.
+Proxy passes the collection ID, loaded partition IDs and normalized
+`GuaranteeTimestamp` in `queryclient.StatisticsRequest`. The timestamp maps to
+`BarrierMVCC` and stays in the outer `barrier_mvcc` field across retries.
+Zero selects ordinary Strong sampling. The wire `viewpb.StatisticsRequest`
+contains only the partition scope. Expression-based `count(*)` uses the Query
+planner and normal Query visibility.
 SN selects the latest serving Up View (physical statistics do not select a
 logical read schema), waits for the requested consumption lower bound, resolves
 the View's partition scope, and counts its retained growing resources in the

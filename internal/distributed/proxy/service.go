@@ -63,6 +63,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/dependency"
 	_ "github.com/milvus-io/milvus/internal/util/grpcclient"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
+	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -112,7 +113,7 @@ type Server struct {
 	etcdCli        *clientv3.Client
 	mixCoordClient types.MixCoordClient
 
-	viewQueryClientClose func()
+	viewQueryClient queryclient.ViewQueryClient
 }
 
 // NewServer create a Proxy server.

@@ -138,12 +138,12 @@ func TestLegacySearchPassReports(t *testing.T) {
 			before := testutil.ToFloat64(counter)
 			var expected []any
 			calls := 0
-			defer mockey.Mock(mockey.GetMethod(client.Legacy(), "Search")).To(func(_ context.Context, in *queryclient.LegacySearchRequest) (*queryclient.LegacySearchResult, error) {
+			defer mockey.Mock(mockey.GetMethod(client.ViewQueryClient, "searchBatch")).To(func(_ context.Context, in *internalpb.SearchRequest) ([]*internalpb.SearchResults, []queryclient.ShardPlan, error) {
 				calls++
-				require.Equal(t, calls == 1, in.Req.GetIsTopkReduce())
-				require.Equal(t, calls == 4, in.Req.GetIsRecallEvaluation())
+				require.Equal(t, calls == 1, in.GetIsTopkReduce())
+				require.Equal(t, calls == 4, in.GetIsRecallEvaluation())
 				if calls == 2 {
-					return nil, merr.ErrQueryViewNotReady // retry the fallback
+					return nil, nil, merr.ErrQueryViewNotReady // retry the fallback
 				}
 				pass := int64(len(expected) + 1)
 				ids := []int64{1, 2}
@@ -152,7 +152,7 @@ func TestLegacySearchPassReports(t *testing.T) {
 					ids = ids[:1]
 				case 3:
 					if tc.fail {
-						return nil, merr.ErrParameterInvalid
+						return nil, nil, merr.ErrParameterInvalid
 					}
 					ids[1] = 123456
 				}
@@ -171,7 +171,7 @@ func TestLegacySearchPassReports(t *testing.T) {
 					hookutil.OpTypeKey: op, hookutil.DatabaseKey: req.DbName, hookutil.UsernameKey: user,
 					hookutil.RelatedCntKey: 10 * pass, hookutil.RelatedDataSizeKey: 100 * pass, hookutil.ResultDataSizeKey: proto.Size(out),
 				})
-				return &queryclient.LegacySearchResult{Results: []*internalpb.SearchResults{r}}, nil
+				return []*internalpb.SearchResults{r}, nil, nil
 			}).Build().UnPatch()
 
 			out, err := node.Search(node.ctx, req)

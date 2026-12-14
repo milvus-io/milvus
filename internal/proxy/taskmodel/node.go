@@ -22,6 +22,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/channelmgr"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/internal/views/queryclient"
 )
 
 // TaskNode is the contract a concrete task needs from its host proxy node.
@@ -35,4 +36,10 @@ type TaskNode interface {
 	ChMgr() channelmgr.ChannelsMgr
 	TsoAllocator() TsoAllocator
 	CheckClusterPrivilege(ctx context.Context, req interface{}, fullMethod string, objectPrivilege string) error
+}
+
+// QueryTaskNode supplies the read client to tasks that query loaded data.
+type QueryTaskNode interface {
+	TaskNode
+	ViewQueryClient() queryclient.ViewQueryClient
 }

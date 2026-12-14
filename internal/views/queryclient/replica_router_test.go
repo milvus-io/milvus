@@ -15,6 +15,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // Existing reducer/MVCC tests isolate discovery while keeping explicit routing.
@@ -313,7 +314,7 @@ func TestShardExhaustedAttemptsPreserveTransportError(t *testing.T) {
 	require.ErrorIs(t, err, picker.ErrSubConnNotReady, "Proxy must receive the original cause after bounded attempts")
 }
 
-func TestGenericAndLegacyShareReplicaRouter(t *testing.T) {
+func TestReplicaSubscriptionsAreSharedWithinOneClient(t *testing.T) {
 	d := snview.NewReplicaDirectoryForTest()
 	defer d.Close()
 	stream := d.AcquireStream(t.Context(), "p", nil)
@@ -331,23 +332,24 @@ func TestGenericAndLegacyShareReplicaRouter(t *testing.T) {
 	client, err := newViewQueryClient(Config{}, deps)
 	require.NoError(t, err)
 	defer client.Close()
-	staged, err := client.legacyClient.shardClient.replicas.route("p_1v0")
+	firstRoute, err := client.shardClient.replicas.route("p_1v0")
 	require.NoError(t, err)
-	legacy, err := client.Legacy().(*legacyClient).shardClient.replicas.route("p_1v0")
+	secondRoute, err := client.shardClient.replicas.route("p_1v0")
 	require.NoError(t, err)
-	require.Same(t, staged, legacy)
+	require.Same(t, firstRoute, secondRoute)
 	require.Len(t, subscriptions, 1)
-	standalone := NewLegacyViewQueryClient(ViewQueryClientConfig{}, source, nil, nil).(*legacyOnlyClient)
-	defer standalone.Close()
-	independent, err := standalone.legacy.shardClient.replicas.route("p_1v0")
+	standalone, err := newViewQueryClient(Config{}, deps)
 	require.NoError(t, err)
-	require.NotSame(t, staged, independent)
+	defer standalone.Close()
+	independent, err := standalone.shardClient.replicas.route("p_1v0")
+	require.NoError(t, err)
+	require.NotSame(t, firstRoute, independent)
 	require.Len(t, subscriptions, 2)
 	require.Eventually(t, func() bool { return subscriptions[1].Snapshot().Valid }, time.Second, time.Millisecond)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	exited := make(chan error, 2)
-	for _, route := range []*replicaRoute{staged, legacy} {
+	for _, route := range []*replicaRoute{firstRoute, secondRoute} {
 		go func() { _, _, err := route.nextReplica(ctx, nil, nil, testCollectionLoaded); exited <- err }()
 	}
 	client.Close()
@@ -361,11 +363,33 @@ func TestGenericAndLegacyShareReplicaRouter(t *testing.T) {
 		}
 	}
 	require.False(t, subscriptions[0].Snapshot().Valid)
-	require.True(t, subscriptions[1].Snapshot().Valid, "standalone Legacy retains its own subscription")
+	require.True(t, subscriptions[1].Snapshot().Valid, "other client retains its own subscription")
 	standalone.Close()
 	require.False(t, subscriptions[1].Snapshot().Valid)
 }
 
 func testCollectionLoaded(context.Context) (time.Time, error) {
 	return time.Now().Add(loadStateCheckInterval), nil
+}
+
+func TestClientReadinessUsesEverySubscribedChannel(t *testing.T) {
+	router, directory := newTestReplicaRouter(t)
+	client := &viewQueryClientImpl{shardClient: &shardViewQueryClient{replicas: router}}
+	channels := []string{"p_1v0", "p_1v1"}
+	version := &qviews.QueryViewVersion{QueryVersion: 1}
+	directory.Set(channels[0], 1, version, false)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	ready, err := client.hasAvailableReplicas(ctx, channels)
+	require.NoError(t, err)
+	require.False(t, ready)
+	directory.Set(channels[1], 1, version, false)
+	require.Eventually(t, func() bool {
+		ready, err := client.hasAvailableReplicas(ctx, channels)
+		return ready && err == nil
+	}, time.Second, time.Millisecond)
+	client.Close()
+	ready, err = client.hasAvailableReplicas(ctx, channels)
+	require.False(t, ready)
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
 }

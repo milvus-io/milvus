@@ -36,7 +36,7 @@ func (s stubMeta) GetCollectionMeta(context.Context, string, string, int64) (*Co
 type stubClock struct{ TimestampAllocator }
 
 func testDependencies() Dependencies {
-	return Dependencies{Metadata: stubMeta{meta: &CollectionMeta{VChannels: []string{"p_1v0"}}}, TimestampAllocator: stubClock{}, QueryPlanClient: &replicaTestSource{}, QueryServiceClient: &legacyServiceClient{}, LoadInfoClient: &loadCheckTestClient{}}
+	return Dependencies{Metadata: stubMeta{meta: &CollectionMeta{VChannels: []string{"p_1v0"}}}, TimestampAllocator: stubClock{}, QueryPlanClient: &replicaTestSource{}, QueryServiceClient: &fanoutServiceClient{}, LoadInfoClient: &loadCheckTestClient{}}
 }
 
 func TestNewViewQueryClient(t *testing.T) {
@@ -49,7 +49,7 @@ func TestNewViewQueryClient(t *testing.T) {
 	c, err := newViewQueryClient(Config{}, testDependencies())
 	require.NoError(t, err)
 	defer c.Close()
-	require.Equal(t, defaultMaxRetries, c.Legacy().MaxRetries())
+	require.Equal(t, defaultMaxRetries, c.shardClient.maxRetries)
 	require.Equal(t, 3, c.cfg.MaxViewRefreshes)
 	channels, err := c.deps.ShardResolver.ResolveVChannels(t.Context(), 1)
 	require.NoError(t, err)

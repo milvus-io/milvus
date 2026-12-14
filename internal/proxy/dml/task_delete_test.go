@@ -785,8 +785,8 @@ func TestDeleteRunner_Run(t *testing.T) {
 			},
 			plan: plan,
 		}
-		dr.viewQueryClient = deleteTestClient(t, &dr, func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
-			return nil, merr.ErrServiceInternal
+		dr.viewQueryClient = deleteTestClient(t, &dr, func(_ context.Context, req *internalpb.RetrieveRequest, _ *schemapb.CollectionSchema, _ bool) ([]*internalpb.RetrieveResults, []queryclient.ShardPlan, error) {
+			return nil, nil, merr.ErrServiceInternal
 		})
 		assert.Error(t, dr.Run(context.Background()))
 		assert.Equal(t, int64(0), dr.result.DeleteCnt)
@@ -856,8 +856,8 @@ func TestDeleteRunner_Run(t *testing.T) {
 			plan: plan,
 		}
 
-		dr.viewQueryClient = deleteTestClient(t, &dr, func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
-			return &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{{HasMoreResult: true}}}, nil
+		dr.viewQueryClient = deleteTestClient(t, &dr, func(_ context.Context, req *internalpb.RetrieveRequest, _ *schemapb.CollectionSchema, _ bool) ([]*internalpb.RetrieveResults, []queryclient.ShardPlan, error) {
+			return []*internalpb.RetrieveResults{{HasMoreResult: true}}, nil, nil
 		})
 
 		assert.Error(t, dr.Run(ctx))
@@ -895,8 +895,8 @@ func TestDeleteRunner_Run(t *testing.T) {
 			},
 			plan: plan,
 		}
-		dr.viewQueryClient = deleteTestClient(t, &dr, func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
-			return &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{{Ids: partialUpdateCASIDs([]int64{0, 1, 2})}}}, nil
+		dr.viewQueryClient = deleteTestClient(t, &dr, func(_ context.Context, req *internalpb.RetrieveRequest, _ *schemapb.CollectionSchema, _ bool) ([]*internalpb.RetrieveResults, []queryclient.ShardPlan, error) {
+			return []*internalpb.RetrieveResults{{Ids: partialUpdateCASIDs([]int64{0, 1, 2})}}, nil, nil
 		})
 
 		assert.Error(t, dr.Run(ctx))
@@ -934,8 +934,8 @@ func TestDeleteRunner_Run(t *testing.T) {
 			},
 			plan: plan,
 		}
-		dr.viewQueryClient = deleteTestClient(t, &dr, func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
-			return &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{{Ids: partialUpdateCASIDs([]int64{0, 1, 2})}}}, nil
+		dr.viewQueryClient = deleteTestClient(t, &dr, func(_ context.Context, req *internalpb.RetrieveRequest, _ *schemapb.CollectionSchema, _ bool) ([]*internalpb.RetrieveResults, []queryclient.ShardPlan, error) {
+			return []*internalpb.RetrieveResults{{Ids: partialUpdateCASIDs([]int64{0, 1, 2})}}, nil, nil
 		})
 
 		streaming.ExpectErrorOnce(errors.New("mock error"))
@@ -975,8 +975,8 @@ func TestDeleteRunner_Run(t *testing.T) {
 			plan: plan,
 		}
 		dr.EnableWriteUsage()
-		dr.viewQueryClient = deleteTestClient(t, &dr, func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
-			return &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{{Ids: partialUpdateCASIDs([]int64{0, 1, 2})}}}, nil
+		dr.viewQueryClient = deleteTestClient(t, &dr, func(_ context.Context, req *internalpb.RetrieveRequest, _ *schemapb.CollectionSchema, _ bool) ([]*internalpb.RetrieveResults, []queryclient.ShardPlan, error) {
+			return []*internalpb.RetrieveResults{{Ids: partialUpdateCASIDs([]int64{0, 1, 2})}}, nil, nil
 		})
 		require.NoError(t, dr.Run(ctx))
 		assert.Equal(t, int64(3), dr.result.DeleteCnt)
@@ -1026,9 +1026,9 @@ func TestDeleteRunner_Run(t *testing.T) {
 			},
 			plan: plan,
 		}
-		dr.viewQueryClient = deleteTestClient(t, &dr, func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
-			require.NotEmpty(t, req.Req.GetPartitionIDs())
-			return &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{{Ids: partialUpdateCASIDs([]int64{0, 1, 2})}}}, nil
+		dr.viewQueryClient = deleteTestClient(t, &dr, func(_ context.Context, req *internalpb.RetrieveRequest, _ *schemapb.CollectionSchema, _ bool) ([]*internalpb.RetrieveResults, []queryclient.ShardPlan, error) {
+			require.NotEmpty(t, req.GetPartitionIDs())
+			return []*internalpb.RetrieveResults{{Ids: partialUpdateCASIDs([]int64{0, 1, 2})}}, nil, nil
 		})
 
 		assert.NoError(t, dr.Run(ctx))

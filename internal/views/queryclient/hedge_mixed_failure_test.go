@@ -66,7 +66,7 @@ func TestAdaptiveHedgeMixedFailuresEndRequest(t *testing.T) {
 				})
 				done := make(chan error, 1)
 				go func() {
-					_, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newLegacySearchCollector()})
+					_, err := client.Search(ctx, &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{CollectionID: 100}, Reducer: newSearchCollector()})
 					done <- err
 				}()
 				require.Equal(t, 1, <-entered)

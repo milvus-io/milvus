@@ -4,27 +4,18 @@ import (
 	"context"
 	"sync"
 
-	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
-	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 const defaultMaxRetries = 3
 
-type ViewQueryClientConfig struct {
-	ReplicaSelection func() ReplicaSelectionConfig
-	QueryHook        optimizers.QueryHook
-	LoadInfoClient   LoadInfoClient
-	MaxRetries       int
-}
-
 type viewQueryClientImpl struct {
-	cfg          Config
-	deps         Dependencies
-	legacyClient *legacyClient
-	closeOnce    sync.Once
-	release      func()
+	cfg         Config
+	deps        Dependencies
+	shardClient *shardViewQueryClient
+	closeOnce   sync.Once
+	release     func()
 }
 
 func NewViewQueryClient(cfg Config, deps Dependencies) (ViewQueryClient, error) {
@@ -61,17 +52,11 @@ func newViewQueryClient(cfg Config, deps Dependencies) (*viewQueryClientImpl, er
 	if deps.ShardResolver == nil {
 		deps.ShardResolver = metadataResolver{deps.Metadata}
 	}
-	legacy := newLegacyClient(ViewQueryClientConfig{
-		ReplicaSelection: func() ReplicaSelectionConfig { return cfg.RuntimeConfig().ReplicaSelection },
-		MaxRetries:       cfg.MaxRetries,
-		QueryHook:        deps.QueryHook,
-		LoadInfoClient:   deps.LoadInfoClient,
-	}, deps.QueryPlanClient, deps.QueryServiceClient, deps.ShardResolver)
-	return &viewQueryClientImpl{
-		cfg:          cfg,
-		deps:         deps,
-		legacyClient: legacy,
-	}, nil
+	shards := newShardViewQueryClient(cfg.MaxRetries, deps.QueryPlanClient, deps.QueryServiceClient)
+	shards.queryHook = deps.QueryHook
+	shards.selectionConfig = func() ReplicaSelectionConfig { return cfg.RuntimeConfig().ReplicaSelection }
+	shards.loadChecks = newCollectionLoadChecks(deps.LoadInfoClient)
+	return &viewQueryClientImpl{cfg: cfg, deps: deps, shardClient: shards}, nil
 }
 
 // CurrentRuntimeConfig samples the host's live query settings.
@@ -107,24 +92,11 @@ func (r metadataResolver) ResolveVChannels(ctx context.Context, id int64) ([]str
 	return m.VChannels, nil
 }
 
-func (c *viewQueryClientImpl) Legacy() LegacyClient { return c.legacyClient }
-
 func (c *viewQueryClientImpl) Close() {
 	c.closeOnce.Do(func() {
-		c.legacyClient.shardClient.replicas.Close()
+		c.shardClient.replicas.Close()
 		if c.release != nil {
 			c.release()
 		}
 	})
-}
-
-func (c *viewQueryClientImpl) Statistics(ctx context.Context, req *StatisticsRequest) (*StatisticsResponse, error) {
-	if req == nil {
-		return nil, merr.WrapErrParameterMissingMsg("statistics request")
-	}
-	n, err := c.legacyClient.Statistics(ctx, req.CollectionID, &viewpb.StatisticsRequest{PartitionIds: req.PartitionIDs}, req.BarrierMVCC)
-	if err != nil {
-		return nil, err
-	}
-	return &StatisticsResponse{RowCount: n}, nil
 }

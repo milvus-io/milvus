@@ -49,36 +49,36 @@ func TestComplexDeleteQueryViewBatch(t *testing.T) {
 				}
 				return result
 			}
-			response := &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{
+			response := []*internalpb.RetrieveResults{
 				{Ids: ids(values[0], values[1]), AllRetrieveCount: 7, ScannedRemoteBytes: 10, ScannedTotalBytes: 20},
 				{Ids: ids(values[1], values[2]), AllRetrieveCount: 5, ScannedRemoteBytes: 30, ScannedTotalBytes: 40},
-			}}
-			for i, result := range response.Results {
+			}
+			for i, result := range response {
 				result.CostAggregation = &internalpb.CostAggregation{
 					QueryReadUsage: &internalpb.QueryReadUsage{DataBytes: uint64(i+1) * 20, ValidityBits: map[int64]uint64{101: 3}},
 				}
 			}
 			if scenario == "zero_hits" {
-				for _, result := range response.Results {
+				for _, result := range response {
 					result.Ids = nil
 				}
 			}
 			if scenario == "missing_usage" {
-				response.Results[1].CostAggregation = nil
+				response[1].CostAggregation = nil
 			}
 			if scenario == "empty" {
-				response.Results = nil
+				response = nil
 			}
 			if scenario == "incomplete" {
-				response.Results[1].HasMoreResult = true
+				response[1].HasMoreResult = true
 			}
 			var captured *internalpb.RetrieveRequest
-			query := func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
-				captured = proto.Clone(req.Req).(*internalpb.RetrieveRequest)
+			query := func(_ context.Context, req *internalpb.RetrieveRequest, _ *schemapb.CollectionSchema, _ bool) ([]*internalpb.RetrieveResults, []queryclient.ShardPlan, error) {
+				captured = proto.Clone(req).(*internalpb.RetrieveRequest)
 				if scenario == "query_error" {
-					return nil, merr.ErrServiceUnavailable
+					return nil, nil, merr.ErrServiceUnavailable
 				}
-				return response, nil
+				return response, nil, nil
 			}
 			// Transient query errors consult the authoritative load config.
 			loadInfo := mockey.Mock(mutationLoadInfo.GetQueryViewLoadInfo).Return(&querypb.GetQueryViewLoadInfoResponse{
@@ -222,17 +222,17 @@ func TestComplexDeleteQueryViewReplansEachAttempt(t *testing.T) {
 		CollID: 10, VChannels: []string{"v-retired"}, Schema: retired,
 	}, nil).Once()
 
-	var reads []*queryclient.LegacyQueryRequest
-	query := func(_ context.Context, req *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error) {
-		copyReq := *req
-		copyReq.Req = proto.Clone(req.Req).(*internalpb.RetrieveRequest)
-		reads = append(reads, &copyReq)
+	var reads []*internalpb.RetrieveRequest
+	var currentSchema bool
+	query := func(_ context.Context, req *internalpb.RetrieveRequest, schema *schemapb.CollectionSchema, _ bool) ([]*internalpb.RetrieveResults, []queryclient.ShardPlan, error) {
+		reads = append(reads, proto.CloneOf(req))
+		currentSchema = schema == current.CollectionSchema
 		if len(reads) == 1 {
-			return nil, merr.ErrQueryViewNotReady
+			return nil, nil, merr.ErrQueryViewNotReady
 		}
-		return &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{
+		return []*internalpb.RetrieveResults{
 			{Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2}}}}, AllRetrieveCount: 2},
-		}}, nil
+		}, nil, nil
 	}
 	var produced []*schemapb.IDs
 	produce := mockey.Mock((*DeleteRunner).produce).To(func(dr *DeleteRunner, ctx context.Context, primaryKeys *schemapb.IDs, _ int64) (*DeleteTask, error) {
@@ -274,15 +274,15 @@ func TestComplexDeleteQueryViewReplansEachAttempt(t *testing.T) {
 		require.EqualValues(t, 1, count, name)
 	}
 	require.Len(t, reads, 2)
-	require.EqualValues(t, 7, reads[0].Req.GetSchemaVersion())
-	require.EqualValues(t, 8, reads[1].Req.GetSchemaVersion())
-	require.Empty(t, reads[0].Req.GetPartitionIDs())
-	require.Empty(t, reads[1].Req.GetPartitionIDs())
-	require.Same(t, current.CollectionSchema, reads[1].Schema)
-	require.Greater(t, reads[1].BarrierMVCC, reads[0].BarrierMVCC)
-	require.Equal(t, reads[1].BarrierMVCC, reads[1].Req.GetGuaranteeTimestamp())
+	require.EqualValues(t, 7, reads[0].GetSchemaVersion())
+	require.EqualValues(t, 8, reads[1].GetSchemaVersion())
+	require.Empty(t, reads[0].GetPartitionIDs())
+	require.Empty(t, reads[1].GetPartitionIDs())
+	require.True(t, currentSchema)
+	require.Greater(t, reads[1].GetMvccTimestamp(), reads[0].GetMvccTimestamp())
+	require.Equal(t, reads[1].GetMvccTimestamp(), reads[1].GetGuaranteeTimestamp())
 	parsed := &planpb.PlanNode{}
-	require.NoError(t, proto.Unmarshal(reads[1].Req.GetSerializedExprPlan(), parsed))
+	require.NoError(t, proto.Unmarshal(reads[1].GetSerializedExprPlan(), parsed))
 	require.EqualValues(t, typeutil.Unlimited, parsed.GetQuery().GetLimit())
 	require.EqualValues(t, 102, parsed.GetQuery().GetPredicates().GetUnaryRangeExpr().GetColumnInfo().GetFieldId())
 	require.Len(t, produced, 1)

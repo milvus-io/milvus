@@ -9,18 +9,13 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
-
-// Exercise the standalone frontend, retry scope, reduce and accounting with
-// only the transport seam replaced. Tests can inspect the actual shard request.
-type mutationTestClient interface {
-	queryclient.Client
-	mutationQueryClient
-}
 
 type mutationTestMetadata struct {
 	collection   func() *queryclient.CollectionMeta
@@ -59,21 +54,26 @@ func (mutationLoadInfo) GetQueryViewLoadInfo(context.Context, *querypb.GetQueryV
 	return &querypb.GetQueryViewLoadInfoResponse{Status: merr.Success(), PartitionIDs: []int64{11}}, nil
 }
 
-func embeddedMutationClient(t *testing.T, meta mutationTestMetadata, query func(context.Context, *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error)) mutationTestClient {
+// Keep planning, read recovery, final reduction and accounting on the real client.
+type mutationBatch func(context.Context, *internalpb.RetrieveRequest, *schemapb.CollectionSchema, bool) ([]*internalpb.RetrieveResults, []queryclient.ShardPlan, error)
+
+func embeddedMutationClient(t *testing.T, meta mutationTestMetadata, query mutationBatch) queryclient.ViewQueryClient {
 	t.Helper()
-	client, err := queryclient.NewViewQueryClient(queryclient.Config{}, queryclient.Dependencies{
+	cfg := queryclient.CurrentRuntimeConfig()
+	cfg.EnableReduceStream = false // This fixture supplies batch worker results.
+	client, err := queryclient.NewViewQueryClient(queryclient.Config{RuntimeConfig: func() queryclient.RuntimeConfig { return cfg }}, queryclient.Dependencies{
 		Metadata: meta, TimestampAllocator: &mockTsoAllocator{}, QueryPlanClient: mutationTestPlan{}, QueryServiceClient: mutationTestService{}, LoadInfoClient: mutationLoadInfo{},
 	})
 	require.NoError(t, err)
 	t.Cleanup(client.Close)
 	if query != nil {
-		patch := mockey.Mock(mockey.GetMethod(client.Legacy(), "Query")).To(query).Build()
+		patch := mockey.Mock(mockey.GetMethod(client, "queryBatch")).To(query).Build()
 		t.Cleanup(func() { patch.UnPatch() })
 	}
 	return client
 }
 
-func deleteTestClient(t *testing.T, dr *DeleteRunner, query func(context.Context, *queryclient.LegacyQueryRequest) (*queryclient.LegacyQueryResult, error)) mutationTestClient {
+func deleteTestClient(t *testing.T, dr *DeleteRunner, query mutationBatch) queryclient.ViewQueryClient {
 	t.Helper()
 	parts := map[string]int64{"_default_0": 11}
 	if len(dr.partitionIDs) > 0 {
@@ -85,7 +85,7 @@ func deleteTestClient(t *testing.T, dr *DeleteRunner, query func(context.Context
 }
 
 type mutationTestQuery struct {
-	queryclient.Client
+	queryclient.ViewQueryClient
 	run func(context.Context, *queryclient.QueryRequest) (*queryclient.QueryResponse, error)
 }
 

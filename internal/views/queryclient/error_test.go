@@ -143,23 +143,29 @@ func TestToMilvusErrorCancellationAndTransport(t *testing.T) {
 	}
 }
 
-func TestPublicQueryEntrypointsNormalizeEarlyErrors(t *testing.T) {
-	mockey.PatchConvey("resolver failures cross every public query boundary", t, func() {
-		mockey.Mock((*legacyResolver).ResolveVChannels).Return(nil, viewerror.NewViewNotFound("no view")).Build()
-		legacy := &legacyClient{shardResolver: &legacyResolver{}}
-		generic := &viewQueryClientImpl{legacyClient: legacy}
+func TestShardFanoutNormalizesResolverErrors(t *testing.T) {
+	mockey.PatchConvey("all fanout paths normalize resolver failures", t, func() {
+		mockey.Mock((*fanoutResolver).ResolveVChannels).Return(nil, viewerror.NewViewNotFound("no view")).Build()
+		client := newFanoutTestClient(t, Config{}, &fanoutPlanClient{}, &fanoutServiceClient{}, &fanoutResolver{})
 		calls := []func() error{
 			func() error {
-				_, err := legacy.Search(t.Context(), &LegacySearchRequest{Req: &internalpb.SearchRequest{}})
+				_, _, err := client.searchBatch(t.Context(), &internalpb.SearchRequest{})
 				return err
 			},
 			func() error {
-				_, err := legacy.Query(t.Context(), &LegacyQueryRequest{Req: &internalpb.RetrieveRequest{}})
+				_, _, err := client.queryBatch(t.Context(), &internalpb.RetrieveRequest{}, nil, false)
 				return err
 			},
-			func() error { _, err := legacy.Statistics(t.Context(), 1, &viewpb.StatisticsRequest{}, 0); return err },
 			func() error {
-				_, err := generic.Statistics(t.Context(), &StatisticsRequest{CollectionID: 1})
+				_, _, err := client.searchStream(t.Context(), &internalpb.SearchRequest{}, 128, nil)
+				return err
+			},
+			func() error {
+				_, _, err := client.queryStream(t.Context(), &internalpb.RetrieveRequest{}, nil, 128, nil)
+				return err
+			},
+			func() error {
+				_, err := client.Statistics(t.Context(), &StatisticsRequest{CollectionID: 1})
 				return err
 			},
 		}

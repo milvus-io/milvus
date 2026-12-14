@@ -16,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
+	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frontend"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
@@ -51,12 +52,12 @@ func TestStandaloneSearchRecallAfterFallback(t *testing.T) {
 			before := reduceSampleCount(t, c, metrics.SearchLabel)
 			original := proto.CloneOf(req)
 			calls := 0
-			patch := mockey.Mock((*legacyClient).Search).To(func(_ *legacyClient, ctx context.Context, q *LegacySearchRequest) (*LegacySearchResult, error) {
+			patch := mockey.Mock((*viewQueryClientImpl).searchBatch).To(func(_ context.Context, q *internalpb.SearchRequest) ([]*internalpb.SearchResults, []ShardPlan, error) {
 				calls++
 				chunk := newTestSearchChunk(2, []int64{1, 2}, []float32{0.9, 0.8})
 				switch calls {
 				case 1:
-					require.True(t, q.Req.GetIsTopkReduce())
+					require.True(t, q.GetIsTopkReduce())
 					chunk = newTestSearchChunk(2, []int64{1}, []float32{0.9})
 					chunk.IsTopkReduce = true
 					chunk.IsRecallEvaluation = !sampled
@@ -65,18 +66,18 @@ func TestStandaloneSearchRecallAfterFallback(t *testing.T) {
 					replacement.CollectionID++
 					md.meta = &replacement
 				case 2:
-					require.False(t, q.Req.GetIsTopkReduce())
-					require.False(t, q.Req.GetIsRecallEvaluation())
+					require.False(t, q.GetIsTopkReduce())
+					require.False(t, q.GetIsRecallEvaluation())
 					chunk.IsRecallEvaluation = sampled
 				case 3:
-					require.True(t, q.Req.GetIsRecallEvaluation())
-					require.EqualValues(t, 101, q.Req.GetCollectionID())
+					require.True(t, q.GetIsRecallEvaluation())
+					require.EqualValues(t, 101, q.GetCollectionID())
 					chunk.ResultData.Ids.GetIntId().Data = []int64{1, 3}
 				default:
 					t.Fatalf("unexpected scan %d", calls)
 				}
 				chunk.SearchReadUsage = &internalpb.QueryReadUsage{DataBytes: 40}
-				return &LegacySearchResult{Results: []*internalpb.SearchResults{chunk}}, nil
+				return []*internalpb.SearchResults{chunk}, nil, nil
 			}).Build()
 			defer patch.UnPatch()
 			plan, err := c.ExplainSearch(t.Context(), req)
@@ -114,27 +115,27 @@ func TestRecallRejectsReboundAlias(t *testing.T) {
 			replacement.CollectionID++
 			auto := &autoRead{}
 			c.deps.AutoLoad = auto
-			defer mockey.Mock((*legacyClient).HasAvailableReplicas).Return(false, nil).Build().UnPatch()
+			defer mockey.Mock((*viewQueryClientImpl).hasAvailableReplicas).Return(false, nil).Build().UnPatch()
 			patchLoadCheck(t, func(context.Context, *querypb.GetQueryViewLoadInfoRequest) (*querypb.GetQueryViewLoadInfoResponse, error) {
 				return &querypb.GetQueryViewLoadInfoResponse{}, nil
 			})
 			var scanned []int64
-			defer mockey.Mock((*legacyClient).Search).To(func(_ *legacyClient, _ context.Context, q *LegacySearchRequest) (*LegacySearchResult, error) {
-				scanned = append(scanned, q.Req.GetCollectionID())
+			defer mockey.Mock((*viewQueryClientImpl).searchBatch).To(func(_ context.Context, q *internalpb.SearchRequest) ([]*internalpb.SearchResults, []ShardPlan, error) {
+				scanned = append(scanned, q.GetCollectionID())
 				chunk := newTestSearchChunk(2, []int64{1}, []float32{1})
 				switch {
-				case phase == "after fallback" && q.Req.GetIsTopkReduce():
+				case phase == "after fallback" && q.GetIsTopkReduce():
 					chunk.IsTopkReduce = true
 				case phase == "GT retry" && len(scanned) == 2:
 					md.meta = &replacement
-					return nil, merr.ErrQueryViewNotReady
+					return nil, nil, merr.ErrQueryViewNotReady
 				default:
 					chunk.IsRecallEvaluation = true
 					if phase != "GT retry" {
 						md.meta = &replacement
 					}
 				}
-				return &LegacySearchResult{Results: []*internalpb.SearchResults{chunk}}, nil
+				return []*internalpb.SearchResults{chunk}, nil, nil
 			}).Build().UnPatch()
 			out, err := c.Search(t.Context(), &SearchRequest{Req: req})
 			require.ErrorIs(t, err, merr.ErrCollectionNotFound)
@@ -155,12 +156,12 @@ func TestStandaloneSearchBillsCompletedReadAfterRetainedRetry(t *testing.T) {
 	req.SearchParams = append(req.SearchParams, &commonpb.KeyValuePair{Key: frontend.PipelineTraceKey, Value: "true"})
 	req.OutputFields = []string{"embedding"}
 	scans := 0
-	patch := mockey.Mock((*legacyClient).Search).To(func(_ *legacyClient, ctx context.Context, q *LegacySearchRequest) (*LegacySearchResult, error) {
+	patch := mockey.Mock((*viewQueryClientImpl).searchBatch).To(func(_ context.Context, q *internalpb.SearchRequest) ([]*internalpb.SearchResults, []ShardPlan, error) {
 		scans++
 		chunk := newTestSearchChunk(2, []int64{2}, []float32{1})
 		chunk.SearchReadUsage = &internalpb.QueryReadUsage{DataBytes: 40}
 		chunk.ScannedTotalBytes = int64(scans)
-		return &LegacySearchResult{Results: []*internalpb.SearchResults{chunk}, Plans: []ShardPlan{{}}}, nil
+		return []*internalpb.SearchResults{chunk}, []ShardPlan{{}}, nil
 	}).Build()
 	defer patch.UnPatch()
 	reads := 0
@@ -193,16 +194,16 @@ func TestStandaloneHybridSearchFusion(t *testing.T) {
 	hybrid.RankParams = append(hybrid.RankParams, &commonpb.KeyValuePair{Key: frontend.PipelineTraceKey, Value: "true"})
 	original := proto.CloneOf(hybrid)
 	calls := 0
-	patch := mockey.Mock((*legacyClient).Search).To(func(_ *legacyClient, ctx context.Context, q *LegacySearchRequest) (*LegacySearchResult, error) {
+	patch := mockey.Mock((*viewQueryClientImpl).searchBatch).To(func(_ context.Context, q *internalpb.SearchRequest) ([]*internalpb.SearchResults, []ShardPlan, error) {
 		calls++
-		require.True(t, q.Req.GetIsAdvanced())
-		require.Len(t, q.Req.GetSubReqs(), 2)
+		require.True(t, q.GetIsAdvanced())
+		require.Len(t, q.GetSubReqs(), 2)
 		chunk := &internalpb.SearchResults{IsAdvanced: true, IsRecallEvaluation: true, SearchReadUsage: &internalpb.QueryReadUsage{DataBytes: 64}}
 		for i, ids := range [][]int64{{1, 2}, {2, 3}} {
 			r := newTestSearchChunk(2, ids, []float32{1, 0.5})
 			chunk.SubResults = append(chunk.SubResults, &internalpb.SubSearchResults{ReqIndex: int64(i), MetricType: r.MetricType, NumQueries: r.NumQueries, TopK: r.TopK, ResultData: r.ResultData})
 		}
-		return &LegacySearchResult{Results: []*internalpb.SearchResults{chunk}}, nil
+		return []*internalpb.SearchResults{chunk}, nil, nil
 	}).Build()
 	defer patch.UnPatch()
 	response, err := c.HybridSearch(t.Context(), &HybridSearchRequest{Req: hybrid, Options: RequestOptions{CollectReadUsage: true}})
@@ -257,7 +258,7 @@ func TestStandaloneSearchByPK(t *testing.T) {
 			req.SearchInput = &milvuspb.SearchRequest_Ids{Ids: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{2, 1}}}}}
 			req.Nq = 2
 			reads, scans := 0, 0
-			pq := mockey.Mock((*legacyClient).Query).To(func(_ *legacyClient, ctx context.Context, q *LegacyQueryRequest) (*LegacyQueryResult, error) {
+			pq := mockey.Mock((*viewQueryClientImpl).queryBatch).To(func(context.Context, *internalpb.RetrieveRequest, *schemapb.CollectionSchema, bool) ([]*internalpb.RetrieveResults, []ShardPlan, error) {
 				reads++
 				r := newTestQueryChunk([]int64{1, 2})
 				r.FieldsData[0].FieldName = "pk"
@@ -270,15 +271,15 @@ func TestStandaloneSearchByPK(t *testing.T) {
 				field := &schemapb.FieldData{FieldId: 102, FieldName: "embedding", Type: schemapb.DataType_FloatVector, ValidData: []bool{!nulls, false}, Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{Dim: 2, Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: data}}}}}
 				r.FieldsData = append(r.FieldsData, field)
 				r.CostAggregation = &internalpb.CostAggregation{QueryReadUsage: &internalpb.QueryReadUsage{DataBytes: 11}}
-				return &LegacyQueryResult{Results: []*internalpb.RetrieveResults{r}}, nil
+				return []*internalpb.RetrieveResults{r}, nil, nil
 			}).Build()
 			defer pq.UnPatch()
-			ps := mockey.Mock((*legacyClient).Search).To(func(_ *legacyClient, ctx context.Context, q *LegacySearchRequest) (*LegacySearchResult, error) {
+			ps := mockey.Mock((*viewQueryClientImpl).searchBatch).To(func(_ context.Context, q *internalpb.SearchRequest) ([]*internalpb.SearchResults, []ShardPlan, error) {
 				scans++
-				require.EqualValues(t, 1, q.Req.Nq)
+				require.EqualValues(t, 1, q.Nq)
 				r := newTestSearchChunk(2, []int64{1}, []float32{1})
 				r.SearchReadUsage = &internalpb.QueryReadUsage{DataBytes: 13}
-				return &LegacySearchResult{Results: []*internalpb.SearchResults{r}}, nil
+				return []*internalpb.SearchResults{r}, nil, nil
 			}).Build()
 			defer ps.UnPatch()
 			original := proto.CloneOf(req)
@@ -334,26 +335,26 @@ func TestStandaloneSearchRetriesOnlyFailedBranch(t *testing.T) {
 				}).Build().UnPatch()
 			}
 			before := reduceSampleCount(t, c, metrics.SearchLabel)
-			patch := mockey.Mock((*legacyClient).Search).To(func(_ *legacyClient, ctx context.Context, q *LegacySearchRequest) (*LegacySearchResult, error) {
+			patch := mockey.Mock((*viewQueryClientImpl).searchBatch).To(func(_ context.Context, q *internalpb.SearchRequest) ([]*internalpb.SearchResults, []ShardPlan, error) {
 				calls++
-				if gt && !slices.Equal(q.Req.GetPartitionIDs(), []int64{77}) {
-					return nil, merr.ErrPartitionNotFound
+				if gt && !slices.Equal(q.GetPartitionIDs(), []int64{77}) {
+					return nil, nil, merr.ErrPartitionNotFound
 				}
 				chunk := newTestSearchChunk(2, []int64{1}, []float32{0.9})
 				chunk.SearchReadUsage = &internalpb.QueryReadUsage{DataBytes: 5}
 				if calls == 1 {
-					require.True(t, q.Req.IsTopkReduce)
-					require.False(t, q.Req.IsRecallEvaluation)
+					require.True(t, q.IsTopkReduce)
+					require.False(t, q.IsRecallEvaluation)
 					chunk.IsTopkReduce = !gt
 					chunk.IsRecallEvaluation = gt
 				} else {
-					require.False(t, q.Req.IsTopkReduce)
-					require.Equal(t, gt, q.Req.IsRecallEvaluation)
+					require.False(t, q.IsTopkReduce)
+					require.Equal(t, gt, q.IsRecallEvaluation)
 					if calls == 2 {
-						return nil, merr.ErrQueryViewNotReady
+						return nil, nil, merr.ErrQueryViewNotReady
 					}
 				}
-				return &LegacySearchResult{Results: []*internalpb.SearchResults{chunk}}, nil
+				return []*internalpb.SearchResults{chunk}, nil, nil
 			}).Build()
 			defer patch.UnPatch()
 			out, err := c.Search(t.Context(), &SearchRequest{Req: req, Options: RequestOptions{CollectReadUsage: true}})
@@ -391,19 +392,19 @@ func TestStandaloneSearchScanStreamFailures(t *testing.T) {
 			defer cancel()
 			stream := &fakeSearchStream{}
 			calls := 0
-			patch := mockey.Mock((*legacyClient).Search).To(func(_ *legacyClient, ctx context.Context, q *LegacySearchRequest) (*LegacySearchResult, error) {
+			batch := mockey.Mock((*viewQueryClientImpl).searchBatch).To(func(context.Context, *internalpb.SearchRequest) ([]*internalpb.SearchResults, []ShardPlan, error) {
+				require.Equal(t, "invalid usage", scenario)
+				return []*internalpb.SearchResults{{SearchReadUsage: &internalpb.QueryReadUsage{DataBytes: math.MaxUint64}}, {SearchReadUsage: &internalpb.QueryReadUsage{DataBytes: 1}}}, nil, nil
+			}).Build()
+			defer batch.UnPatch()
+			patch := mockey.Mock((*viewQueryClientImpl).searchStream).To(func(context.Context, *internalpb.SearchRequest, int, []error) ([]searchreducestream.ReduceStream, streamPlans, error) {
 				calls++
-				if scenario == "invalid usage" {
-					require.False(t, q.AllowStreaming)
-					return &LegacySearchResult{Results: []*internalpb.SearchResults{{SearchReadUsage: &internalpb.QueryReadUsage{DataBytes: math.MaxUint64}}, {SearchReadUsage: &internalpb.QueryReadUsage{DataBytes: 1}}}}, nil
-				}
-				require.True(t, q.AllowStreaming)
 				switch scenario {
 				case "open retry":
-					return nil, viewerror.NewNotPrimaryError("changed")
+					return nil, nil, viewerror.NewNotPrimaryError("changed")
 				case "canceled open":
 					cancel()
-					return nil, context.Canceled
+					return nil, nil, context.Canceled
 				case "bad chunk":
 					stream.recv = []fakeSearchStreamRecv{{}}
 					stream.closeErr = merr.ErrParameterInvalid
@@ -415,7 +416,7 @@ func TestStandaloneSearchScanStreamFailures(t *testing.T) {
 				case "exhaust receive retries":
 					stream.recv = []fakeSearchStreamRecv{{err: status.Error(codes.Unavailable, "lost")}}
 				}
-				return &LegacySearchResult{Stream: stream}, nil
+				return []searchreducestream.ReduceStream{stream}, nil, nil
 			}).Build()
 			defer patch.UnPatch()
 			p.CollectSearchReadUsage = scenario == "invalid usage"
