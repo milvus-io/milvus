@@ -416,8 +416,19 @@ class TestSnapshotOperations(TestBase):
             }
         ]
         index_params = [
-            {"fieldName": "vector", "indexName": "idx_vec", "indexType": "IVF_FLAT", "metricType": "L2", "params": {"nlist": 32}},
-            {"fieldName": "sparse_bm25", "indexName": "idx_bm25", "indexType": "SPARSE_INVERTED_INDEX", "metricType": "BM25"},
+            {
+                "fieldName": "vector",
+                "indexName": "idx_vec",
+                "indexType": "IVF_FLAT",
+                "metricType": "L2",
+                "params": {"nlist": 32},
+            },
+            {
+                "fieldName": "sparse_bm25",
+                "indexName": "idx_bm25",
+                "indexType": "SPARSE_INVERTED_INDEX",
+                "metricType": "BM25",
+            },
             {
                 "fieldName": "meta",
                 "indexName": "idx_meta_cat",
@@ -584,7 +595,9 @@ class TestSnapshotOperations(TestBase):
                         {"fieldName": "vector", "dataType": "FloatVector", "elementTypeParams": {"dim": "8"}},
                     ],
                 },
-                "indexParams": [{"fieldName": "vector", "indexName": "vector", "indexType": "FLAT", "metricType": "L2"}],
+                "indexParams": [
+                    {"fieldName": "vector", "indexName": "vector", "indexType": "FLAT", "metricType": "L2"}
+                ],
             }
         )
         assert rsp["code"] == 0, rsp
@@ -599,9 +612,7 @@ class TestSnapshotOperations(TestBase):
         self._snapshots_to_cleanup.append(snapshot_payload)
 
         # 1. Path traversal in export targetS3Path must be rejected.
-        rsp = self.snapshot_client.snapshot_export(
-            {**snapshot_payload, "targetS3Path": "exports/../../etc/passwd"}
-        )
+        rsp = self.snapshot_client.snapshot_export({**snapshot_payload, "targetS3Path": "exports/../../etc/passwd"})
         assert rsp["code"] != 0, f"Expected path traversal targetS3Path rejection, got {rsp}"
 
         # 2. Malformed JSON externalSpec must be rejected.
@@ -639,7 +650,9 @@ class TestSnapshotOperations(TestBase):
             assert rsp["code"] != 0, f"Expected rejection for bad URI {bad_uri}, got {rsp}"
 
         # 5. Missing external snapshot metadata object must fail cleanly (sync error or failed job).
-        missing_uri = f"s3://{self.storage_client.bucket_name}/nonexistent_snapshot_{uuid4().hex}/_snapshot/metadata.json"
+        missing_uri = (
+            f"s3://{self.storage_client.bucket_name}/nonexistent_snapshot_{uuid4().hex}/_snapshot/metadata.json"
+        )
         rsp = self.snapshot_client.snapshot_restore_external(
             {"targetCollectionName": target_collection, "snapshotMetadataURI": missing_uri}
         )
@@ -676,7 +689,9 @@ class TestSnapshotOperations(TestBase):
                         {"fieldName": "vector", "dataType": "FloatVector", "elementTypeParams": {"dim": "8"}},
                     ],
                 },
-                "indexParams": [{"fieldName": "vector", "indexName": "vector", "indexType": "FLAT", "metricType": "L2"}],
+                "indexParams": [
+                    {"fieldName": "vector", "indexName": "vector", "indexType": "FLAT", "metricType": "L2"}
+                ],
             }
         )
         assert rsp["code"] == 0, rsp

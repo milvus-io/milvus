@@ -1766,9 +1766,7 @@ class TestMilvusClientSnapshotDataIntegrity(TestMilvusClientSnapshotBase):
             auth=cls._management_auth(),
             timeout=timeout,
         )
-        assert resp.status_code == 200, (
-            f"Management API {url} returned HTTP {resp.status_code}: {resp.text[:500]}"
-        )
+        assert resp.status_code == 200, f"Management API {url} returned HTTP {resp.status_code}: {resp.text[:500]}"
         return resp.json()
 
     @classmethod
