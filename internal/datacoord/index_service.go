@@ -248,7 +248,7 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 	}
 
 	// Exclude runtime configurable params because they do not affect index build identity.
-	typeParams := index.DeleteParams(req.GetTypeParams(), index.RuntimeConfigTypeParamKeys())
+	typeParams := index.DeleteParams(req.GetTypeParams(), indexparams.RuntimeConfigTypeParamKeys())
 	idx := &model.Index{
 		CollectionID:    req.GetCollectionID(),
 		FieldID:         req.GetFieldID(),

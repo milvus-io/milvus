@@ -72,6 +72,11 @@ func init() {
 	hotReloadableIndexParams.Insert(common.IndexVisibleKey)
 }
 
+// RuntimeConfigTypeParamKeys returns field parameters that do not affect index identity.
+func RuntimeConfigTypeParamKeys() []string {
+	return []string{common.MmapEnabledKey, common.WarmupKey, common.EvictableKey}
+}
+
 func IsConfigableIndexParam(key string) bool {
 	return configableIndexParams.Contain(key)
 }

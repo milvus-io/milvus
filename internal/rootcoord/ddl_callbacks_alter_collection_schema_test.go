@@ -1548,6 +1548,12 @@ func withOkTso(t *testing.T) tso.Allocator {
 func TestPrepareBoundFieldIndex(t *testing.T) {
 	t.Run("happy path materializes replay-deterministic index", func(t *testing.T) {
 		coll, plan := newBoundIndexTestPlan()
+		fieldCacheParams := []*commonpb.KeyValuePair{
+			{Key: common.MmapEnabledKey, Value: "true"},
+			{Key: common.WarmupKey, Value: common.WarmupSync},
+			{Key: common.EvictableKey, Value: "false"},
+		}
+		plan.Field.TypeParams = fieldCacheParams
 		c := newTestCore(withMixCoord(withNoIndexMixCoord(t)), withValidIDAllocator(), withTsoAllocator(withOkTso(t)))
 		fieldIndex, err := c.prepareBoundFieldIndex(context.Background(), coll, plan)
 		require.NoError(t, err)
@@ -1558,6 +1564,9 @@ func TestPrepareBoundFieldIndex(t *testing.T) {
 		params := funcutil.KeyValuePair2Map(info.GetIndexParams())
 		require.Equal(t, "SPARSE_INVERTED_INDEX", params[common.IndexTypeKey])
 		require.Equal(t, "1.2", params["bm25_k1"])
+		require.Empty(t, info.GetTypeParams())
+		require.NotContains(t, params, common.EvictableKey)
+		require.Equal(t, fieldCacheParams, plan.Field.GetTypeParams())
 		// UserIndexParams keep the user's ORIGINAL params (create_index
 		// convention), so a later create_index with identical params is
 		// treated as idempotent instead of a distinct index.

@@ -18,6 +18,7 @@ package rootcoord
 
 import (
 	"context"
+	"slices"
 
 	"github.com/samber/lo"
 	"google.golang.org/protobuf/proto"
@@ -36,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/timestamptz"
@@ -291,9 +293,10 @@ func (c *Core) prepareBoundFieldIndex(ctx context.Context, coll *model.Collectio
 	}
 
 	indexParams := funcutil.Map2KeyValuePair(indexParamsMap)
-	// Field type params minus per-field mmap/warmup keys, mirroring datacoord CreateIndex.
+	// Keep raw-field cache settings out of the bound index metadata.
+	fieldCacheKeys := indexparams.RuntimeConfigTypeParamKeys()
 	typeParams := lo.Filter(plan.Field.GetTypeParams(), func(kv *commonpb.KeyValuePair, _ int) bool {
-		return kv.GetKey() != common.MmapEnabledKey && kv.GetKey() != common.WarmupKey
+		return !slices.Contains(fieldCacheKeys, kv.GetKey())
 	})
 	// Persist exactly what create_index would persist for the equivalent request,
 	// per deployment mode, so datacoord's checkParams (which compares these pairs)
