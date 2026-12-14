@@ -126,7 +126,8 @@ class JsonKeyStats {
         int64_t json_stats_max_shredding_columns = 1024,
         double json_stats_shredding_ratio_threshold = 0.3,
         int64_t json_stats_write_batch_size = kDefaultWriteBatchSize,
-        uint32_t tantivy_index_version = TANTIVY_INDEX_LATEST_VERSION);
+        uint32_t tantivy_index_version = TANTIVY_INDEX_LATEST_VERSION,
+        size_t json_stats_max_batch_bytes = kJsonStatsMaxBatchBytes);
 
     ~JsonKeyStats();
 
@@ -600,7 +601,9 @@ class JsonKeyStats {
                                                  const arrow::Schema& schema);
 
     struct MaterializedChunk {
-        std::shared_ptr<arrow::RecordBatch> record_batch;
+        // Consecutive batches covering the range in row order; each keeps its
+        // string and binary columns below the Arrow 32-bit offset limit.
+        std::vector<std::shared_ptr<arrow::RecordBatch>> record_batches;
         std::map<std::string, std::vector<int64_t>> bson_postings;
         size_t memory_bytes;
     };
@@ -770,6 +773,7 @@ class JsonKeyStats {
     int64_t max_shredding_columns_;
     double shredding_ratio_threshold_;
     int64_t write_batch_size_;
+    size_t max_batch_bytes_{kJsonStatsMaxBatchBytes};
 
     std::map<JsonKey, JsonKeyLayoutType> key_types_;
     std::set<JsonKey> shared_keys_;

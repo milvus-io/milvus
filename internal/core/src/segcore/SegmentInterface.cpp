@@ -54,6 +54,7 @@
 #include "query/PlanNode.h"
 #include "segcore/ConcurrentVector.h"
 #include "segcore/OutputFields.h"
+#include "storage/Util.h"
 
 namespace milvus::segcore {
 
@@ -210,7 +211,8 @@ SegmentInternalInterface::Search(
     int64_t entity_ttl_physical_time_us,
     bool filter_only,
     bool enable_expr_cache,
-    milvus::tracer::SpanPtr trace_span) const {
+    milvus::tracer::SpanPtr trace_span,
+    const tracer::TraceContext* trace_ctx) const {
     std::shared_lock lck(mutex_);
     milvus::tracer::AddEvent("obtained_segment_lock_mutex");
 
@@ -222,7 +224,8 @@ SegmentInternalInterface::Search(
                                        consistency_level,
                                        collection_ttl,
                                        entity_ttl_physical_time_us,
-                                       std::move(trace_span));
+                                       std::move(trace_span),
+                                       trace_ctx);
     visitor.SetReadSchema(plan->schema_);
     visitor.SetFilterOnly(filter_only);
     visitor.SetEnableExprCache(enable_expr_cache);
@@ -397,6 +400,12 @@ SegmentInternalInterface::Retrieve(tracer::TraceContext* trace_ctx,
         get_entry_cost / 1000);
 
     milvus::futures::throwIfCancelled(cancel_token);
+    if (plan->plan_node_->has_percentile_ && limit_size > 0 &&
+        results->ByteSizeLong() > limit_size) {
+        ThrowInfo(RetrieveError,
+                  "query aggregate results exceed the limit size {}",
+                  limit_size);
+    }
     return results;
 }
 
@@ -1171,9 +1180,10 @@ SegmentInternalInterface::bulk_subscript_not_exist_field(
                 auto data_ptr = result->mutable_scalars()
                                     ->mutable_geometry_data()
                                     ->mutable_data();
-
+                const auto& wkb =
+                    storage::GetGeometryDefaultWkb(*field_meta.default_value());
                 for (int64_t i = 0; i < count; ++i) {
-                    data_ptr->at(i) = field_meta.default_value()->bytes_data();
+                    data_ptr->at(i) = wkb;
                 }
                 break;
             }

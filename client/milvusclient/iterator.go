@@ -103,7 +103,8 @@ func (it *searchIteratorV2) next(ctx context.Context) (ResultSet, error) {
 	req.DbName = it.db
 
 	// pin the server-provided session timestamp once the first page has
-	// established the snapshot, so every subsequent page reads it
+	// established the snapshot, so every subsequent page reads the same MVCC
+	// snapshot (matching pymilvus / Java / C++ iterator internals)
 	if it.sessionTs > 0 {
 		req.GuaranteeTimestamp = it.sessionTs
 	}

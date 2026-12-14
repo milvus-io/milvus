@@ -7,12 +7,87 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	parser "github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2/rewriter"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 )
+
+func TestRewriteOrIntegerPointAndRange(t *testing.T) {
+	helper := buildSchemaHelperForRewriteNullableT(t)
+	for _, tc := range []struct{ input, want string }{
+		{"Int64Field == 7 OR Int64Field > 3", "Int64Field > 3"},
+		{"Int64Field == 7 OR Int64Field > 7", "Int64Field >= 7"},
+		{"Int64Field == 7 OR Int64Field >= 8", "Int64Field >= 7"},
+		{"Int64Field == 7 OR Int64Field < 7", "Int64Field <= 7"},
+		{"Int64Field == 7 OR Int64Field <= 6", "Int64Field <= 7"},
+		{"Int64Field == 7 OR 8 <= Int64Field <= 10", "7 <= Int64Field <= 10"},
+		{"Int64Field == 7 OR 7 < Int64Field < 10", "7 <= Int64Field < 10"},
+		{"Int64Field == 7 OR Int64Field == 6 OR Int64Field >= 8", "Int64Field >= 6"},
+		{"Int64Field IN [7] OR Int64Field >= 8", "Int64Field >= 7"},
+		{"NullableInt64Field == 7 OR NullableInt64Field >= 8", "NullableInt64Field >= 7"},
+		{"Int64Field < 7 OR Int64Field == 7 OR Int64Field > 7", "true"},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			got, err := parser.ParseExpr(helper, tc.input, nil)
+			require.NoError(t, err)
+			want, err := parser.ParseExpr(helper, tc.want, nil)
+			require.NoError(t, err)
+			require.True(t, proto.Equal(want, got), "want %v, got %v", want, got)
+			require.True(t, proto.Equal(got, rewriter.RewriteExprWithConfig(proto.CloneOf(got), true)))
+		})
+	}
+}
+
+func TestRewriteVarCharEqualityAndRange(t *testing.T) {
+	helper := buildSchemaHelperForRewriteNullableT(t)
+	for _, tc := range []struct{ name, input, want string }{
+		{"and_point_inside", `VarCharField == "aa" AND "a" <= VarCharField < "b"`, `VarCharField == "aa"`},
+		{"and_point_on_open_endpoint", `VarCharField == "b" AND VarCharField < "b"`, "false"},
+		{"nullable_and_point_inside", `NullableVarCharField == "aa" AND NullableVarCharField < "b"`, `NullableVarCharField == "aa"`},
+		{"or_point_covered", `VarCharField == "aa" OR VarCharField < "b"`, `VarCharField < "b"`},
+		{"or_closes_upper_bound", `VarCharField == "b" OR VarCharField < "b"`, `VarCharField <= "b"`},
+		{"or_closes_lower_bound", `VarCharField == "b" OR "b" < VarCharField <= "z"`, `"b" <= VarCharField <= "z"`},
+		{"or_covers_domain", `VarCharField == "b" OR VarCharField < "b" OR VarCharField > "b"`, "true"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parser.ParseExpr(helper, tc.input, nil)
+			require.NoError(t, err)
+			want, err := parser.ParseExpr(helper, tc.want, nil)
+			require.NoError(t, err)
+			require.True(t, proto.Equal(want, got), "want %v, got %v", want, got)
+		})
+	}
+
+	for _, input := range []string{
+		`VarCharField <= "a" OR VarCharField == "b"`, // "aa" must still fail.
+		`NullableVarCharField == "b" AND NullableVarCharField < "b"`,
+		`NullableVarCharField == "b" OR NullableVarCharField < "b" OR NullableVarCharField > "b"`,
+	} {
+		t.Run(input, func(t *testing.T) {
+			got, err := parser.ParseExpr(helper, input, nil)
+			require.NoError(t, err)
+			require.NotNil(t, got.GetBinaryExpr())
+		})
+	}
+}
+
+func TestRewriteOrIntegerPointAndRangePreservesGapsAndOrder(t *testing.T) {
+	column := edgeTestRangeColumn(schemapb.DataType_Int64)
+	point := edgeTestUnaryRange(column, planpb.OpType_Equal, edgeTestIntValue(7))
+	first := orUnionRange(column, orUnionInterval{30, 35, true, true})
+	last := orUnionRange(column, orUnionInterval{20, 25, true, true})
+	got := rewriter.RewriteExprWithConfig(orUnionChain(first, point, last,
+		orUnionRange(column, orUnionInterval{8, 10, true, true})), true)
+	want := []*planpb.Expr{first, orUnionRange(column, orUnionInterval{7, 10, true, true}), last}
+	leaves := orUnionLeaves(got)
+	require.Len(t, leaves, len(want))
+	for i, leaf := range leaves {
+		require.True(t, proto.Equal(want[i], leaf), "want %v, got %v", want[i], leaf)
+	}
+}
 
 type orUnionInterval struct {
 	lower, upper       int64

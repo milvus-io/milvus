@@ -19,30 +19,27 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
-	"github.com/milvus-io/milvus/internal/proxy/shardclient"
-	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -89,175 +86,11 @@ func TestQueryTaskPreExecuteSnapshotFences(t *testing.T) {
 			if scenario.iterator {
 				task.request.QueryParams = []*commonpb.KeyValuePair{{Key: IteratorField, Value: "true"}}
 			}
-			if scenario.requery {
-				task.channelsMvcc = map[string]Timestamp{"ch0": 80}
-			}
 			require.NoError(t, task.PreExecute(ctx))
 			require.Equal(t, scenario.wantMvcc, task.GetMvccTimestamp())
 			require.Equal(t, scenario.wantGuarantee, task.GetGuaranteeTimestamp())
-			if scenario.requery {
-				require.EqualValues(t, 80, task.channelsMvcc["ch0"])
-			}
 		})
 	}
-}
-
-// TestQueryShardCanceledContextKeepsShardLeaderCache: a QueryNode error
-// observed after the request's own ctx is done is a consequence of the
-// cancellation, so the shard leader cache must stay intact. The mock manager
-// has no expectation for InvalidateShardLeaderCache; a call would fail the test.
-func TestQueryShardCanceledContextKeepsShardLeaderCache(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	qn := mocks.NewMockQueryNodeClient(t)
-	qn.EXPECT().Query(mock.Anything, mock.Anything).RunAndReturn(
-		func(ctx context.Context, req *querypb.QueryRequest, opts ...grpc.CallOption) (*internalpb.RetrieveResults, error) {
-			cancel()
-			return nil, context.Canceled
-		})
-
-	task := &QueryTask{
-		shardclientMgr:     shardclient.NewMockShardClientManager(t),
-		RetrieveRequest:    &internalpb.RetrieveRequest{Base: &commonpb.MsgBase{}, ConsistencyLevel: commonpb.ConsistencyLevel_Strong},
-		resultBuf:          typeutil.NewConcurrentSet[*internalpb.RetrieveResults](),
-		actualChannelsMvcc: typeutil.NewConcurrentMap[string, uint64](),
-	}
-
-	err := task.queryShard(ctx, 1, qn, "ch-canceled")
-	require.ErrorIs(t, err, context.Canceled)
-}
-
-// TestQueryShardTimedOutContextInvalidatesShardLeaderCache pins the boundary
-// of the test above: a deadline is not a cancellation, and the cache is
-// invalidated as before.
-func TestQueryShardTimedOutContextInvalidatesShardLeaderCache(t *testing.T) {
-	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(20*time.Millisecond))
-	defer cancel()
-	qn := mocks.NewMockQueryNodeClient(t)
-	qn.EXPECT().Query(mock.Anything, mock.Anything).RunAndReturn(
-		func(ctx context.Context, req *querypb.QueryRequest, opts ...grpc.CallOption) (*internalpb.RetrieveResults, error) {
-			<-ctx.Done()
-			return nil, ctx.Err()
-		})
-	mgr := shardclient.NewMockShardClientManager(t)
-	mgr.EXPECT().InvalidateShardLeaderCache([]int64{7}).Return().Once()
-
-	task := &QueryTask{
-		shardclientMgr:     mgr,
-		RetrieveRequest:    &internalpb.RetrieveRequest{Base: &commonpb.MsgBase{}, CollectionID: 7, ConsistencyLevel: commonpb.ConsistencyLevel_Strong},
-		resultBuf:          typeutil.NewConcurrentSet[*internalpb.RetrieveResults](),
-		actualChannelsMvcc: typeutil.NewConcurrentMap[string, uint64](),
-	}
-
-	err := task.queryShard(ctx, 1, qn, "ch-timed-out")
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-}
-
-// TestShardReplyErrorInvalidatesCacheUnlessCanceled pins the rule on the
-// helper that Query and Materialize share: a failed call made under a
-// canceled ctx leaves the shard leader cache alone, while one made under an
-// expired deadline, or a live ctx, invalidates it as before.
-func TestShardReplyErrorInvalidatesCacheUnlessCanceled(t *testing.T) {
-	canceled, cancel := context.WithCancel(context.Background())
-	cancel()
-	expired, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
-	defer cancelExpired()
-
-	for _, tc := range []struct {
-		name       string
-		ctx        context.Context
-		err        error
-		invalidate bool
-	}{
-		{"canceled", canceled, context.Canceled, false},
-		{"deadline expired", expired, context.DeadlineExceeded, true},
-		{"live ctx, node error", context.Background(), merr.WrapErrServiceUnavailable("down"), true},
-	} {
-		for _, rpc := range []string{"Query", "Materialize"} {
-			t.Run(tc.name+"/"+rpc, func(t *testing.T) {
-				mgr := shardclient.NewMockShardClientManager(t)
-				if tc.invalidate {
-					mgr.EXPECT().InvalidateShardLeaderCache([]int64{7}).Return().Once()
-				}
-				task := &QueryTask{
-					shardclientMgr:  mgr,
-					RetrieveRequest: &internalpb.RetrieveRequest{Base: &commonpb.MsgBase{}, CollectionID: 7},
-				}
-				err := task.shardReplyError(tc.ctx, mlog.With(), rpc, 1, nil, tc.err)
-				require.ErrorIs(t, err, tc.err)
-			})
-		}
-	}
-}
-
-func TestQueryShardCollectsOnlySuccessfulSnapshots(t *testing.T) {
-	type queryClientTarget struct{ types.QueryNodeClient }
-	qn := &queryClientTarget{}
-	patch := mockey.Mock((*queryClientTarget).Query).To(
-		func(_ *queryClientTarget, ctx context.Context, req *querypb.QueryRequest, _ ...grpc.CallOption) (*internalpb.RetrieveResults, error) {
-			channel := req.GetDmlChannels()[0]
-			if channel == "not_leader" {
-				return &internalpb.RetrieveResults{Status: &commonpb.Status{ErrorCode: commonpb.ErrorCode_NotShardLeader}, MvccTimestamp: 999}, nil
-			}
-			if channel == "rpc_error" {
-				return nil, merr.WrapErrServiceUnavailable("rpc unavailable")
-			}
-			if channel == "overridden" {
-				require.EqualValues(t, 50, req.Req.MvccTimestamp)
-				require.EqualValues(t, 50, req.Req.GuaranteeTimestamp)
-			}
-			if channel == "failed" {
-				return &internalpb.RetrieveResults{Status: merr.Status(merr.WrapErrServiceUnavailableMsg("not ready")), MvccTimestamp: 999}, nil
-			}
-			return &internalpb.RetrieveResults{Status: merr.Success(), MvccTimestamp: uint64(len(channel) + 70)}, nil
-		}).Build()
-	defer patch.UnPatch()
-	type lbTarget struct{ shardclient.LBPolicy }
-	lb := &lbTarget{}
-	patchCost := mockTest(t, (*lbTarget).UpdateCostMetrics)
-	defer patchCost.UnPatch()
-	type managerTarget struct{ shardclient.ShardClientMgr }
-	manager := &managerTarget{}
-	patchInvalidate := mockTest(t, (*managerTarget).InvalidateShardLeaderCache)
-	defer patchInvalidate.UnPatch()
-	task := &QueryTask{
-		shardclientMgr:     manager,
-		RetrieveRequest:    &internalpb.RetrieveRequest{Base: &commonpb.MsgBase{}, ConsistencyLevel: commonpb.ConsistencyLevel_Strong},
-		resultBuf:          typeutil.NewConcurrentSet[*internalpb.RetrieveResults](),
-		actualChannelsMvcc: typeutil.NewConcurrentMap[string, uint64](),
-		lb:                 lb,
-	}
-	var wg sync.WaitGroup
-	errCh := make(chan error, 32)
-	for i := 0; i < 32; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			errCh <- task.queryShard(context.Background(), 1, qn, fmt.Sprintf("ch%d", i))
-		}(i)
-	}
-	wg.Wait()
-	close(errCh)
-	for err := range errCh {
-		require.NoError(t, err)
-	}
-	for i := 0; i < 32; i++ {
-		channel := fmt.Sprintf("ch%d", i)
-		ts, ok := task.actualChannelsMvcc.Get(channel)
-		require.True(t, ok)
-		require.EqualValues(t, len(channel)+70, ts)
-	}
-
-	for _, channel := range []string{"failed", "not_leader", "rpc_error"} {
-		require.Error(t, task.queryShard(context.Background(), 1, qn, channel))
-		_, ok := task.actualChannelsMvcc.Get(channel)
-		require.False(t, ok)
-	}
-	task.channelsMvcc = map[string]Timestamp{"overridden": 50}
-	require.NoError(t, task.queryShard(context.Background(), 1, qn, "overridden"))
-	task.fastSkip = true
-	require.NoError(t, task.queryShard(context.Background(), 1, qn, "skipped"))
-	_, ok := task.actualChannelsMvcc.Get("skipped")
-	require.False(t, ok)
 }
 
 func TestQueryTaskPreExecuteUsesStrongVisibility(t *testing.T) {
@@ -477,24 +310,14 @@ func TestQueryTask_all(t *testing.T) {
 	var (
 		ctx = context.TODO()
 
-		qn = getQueryNodeClient()
-
 		collectionName = t.Name() + funcutil.GenRandomStr()
 
 		expr   = fmt.Sprintf("%s > 0", testInt64Field)
 		hitNum = 10
 	)
 
-	qn.EXPECT().GetComponentStates(mock.Anything, mock.Anything, mock.Anything).Return(nil, nil).Maybe()
-
-	mgr := shardclient.NewMockShardClientManager(t)
-	mgr.EXPECT().GetClient(mock.Anything, mock.Anything).Return(qn, nil).Maybe()
-	mgr.EXPECT().GetShardLeaderList(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return([]string{"mock_qn"}, nil).Maybe()
-	mgr.EXPECT().GetShard(mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return([]shardclient.NodeInfo{
-		{NodeID: 1, Address: "mock_qn", Serviceable: true},
-	}, nil).Maybe()
-	mgr.EXPECT().InvalidateShardLeaderCache(mock.Anything).Return().Maybe()
-	lb := shardclient.NewLBPolicyImpl(mgr)
+	legacy := &fakeLegacyQueryClient{}
+	client := &fakeLegacyViewQueryClient{legacy: legacy}
 
 	cache := newTestCache()
 
@@ -555,8 +378,7 @@ func TestQueryTask_all(t *testing.T) {
 				},
 			},
 
-			lb:             lb,
-			shardclientMgr: mgr,
+			viewQueryClient: client,
 		}
 
 		assert.NoError(t, task.OnEnqueue())
@@ -632,46 +454,29 @@ func TestQueryTask_all(t *testing.T) {
 		result1.FieldsData = append(result1.FieldsData, generateFieldData(schemapb.DataType_Int64, common.TimeStampFieldName, hitNum))
 		task.OutputFieldsId = append(task.OutputFieldsId, common.TimeStampField)
 		task.ctx = ctx
-		qn.ExpectedCalls = nil
-		qn.EXPECT().GetComponentStates(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
-		qn.EXPECT().Query(mock.Anything, mock.Anything).Return(nil, errors.New("mock error"))
-		assert.Error(t, task.Execute(ctx))
+		legacy.err = context.Canceled
+		cancelErr := task.Execute(ctx)
+		require.True(t, errors.Is(cancelErr, context.Canceled))
+		require.Equal(t, merr.CanceledCode, merr.Code(cancelErr))
 
-		qn.ExpectedCalls = nil
-		qn.EXPECT().GetComponentStates(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
-		qn.EXPECT().Query(mock.Anything, mock.Anything).Return(&internalpb.RetrieveResults{
-			Status: merr.Status(merr.ErrChannelNotAvailable),
-		}, nil)
-		err = task.Execute(ctx)
-		assert.ErrorIs(t, err, merr.ErrChannelNotAvailable)
-
-		qn.ExpectedCalls = nil
-		qn.EXPECT().GetComponentStates(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
-		qn.EXPECT().Query(mock.Anything, mock.Anything).Return(&internalpb.RetrieveResults{
-			Status: &commonpb.Status{
-				ErrorCode: commonpb.ErrorCode_UnexpectedError,
-			},
-		}, nil)
-		assert.Error(t, task.Execute(ctx))
-
-		// A failed Execute records no path, so PostExecute observes nothing.
-		assert.Empty(t, task.executePath)
-
-		qn.ExpectedCalls = nil
-		qn.EXPECT().GetComponentStates(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
-		qn.EXPECT().Query(mock.Anything, mock.Anything).Return(result1, nil)
-		executed := executeLatencyCount(t, task.getQueryLabel(), executePathQuery)
+		for _, cause := range []error{merr.ErrChannelNotAvailable, merr.ErrServiceInternal} {
+			legacy.err = cause
+			require.ErrorIs(t, task.Execute(ctx), cause)
+		}
+		require.True(t, task.executeStart.IsZero())
+		legacy.err = nil
+		legacy.queryResult = &queryclient.LegacyQueryResult{Results: []*internalpb.RetrieveResults{result1}}
+		executed := executeLatencyCount(t, task.getQueryLabel(), "query")
 		assert.NoError(t, task.Execute(ctx))
-		assert.Equal(t, executePathQuery, task.executePath)
 		// Observed after the reduce, in PostExecute.
-		assert.Equal(t, executed, executeLatencyCount(t, task.getQueryLabel(), executePathQuery))
+		assert.Equal(t, executed, executeLatencyCount(t, task.getQueryLabel(), "query"))
 
 		task.queryParams = &queryParams{
 			limit:  100,
 			offset: 100,
 		}
 		assert.NoError(t, task.PostExecute(ctx))
-		assert.Equal(t, executed+1, executeLatencyCount(t, task.getQueryLabel(), executePathQuery))
+		assert.Equal(t, executed+1, executeLatencyCount(t, task.getQueryLabel(), "query"))
 
 		for i := 0; i < len(task.result.FieldsData); i++ {
 			assert.NotEqual(t, task.result.FieldsData[i].FieldId, common.TimeStampField)
@@ -715,9 +520,8 @@ func TestQueryTask_all(t *testing.T) {
 				},
 			},
 
-			lb:             lb,
-			shardclientMgr: mgr,
-			resultBuf:      &typeutil.ConcurrentSet[*internalpb.RetrieveResults]{},
+			viewQueryClient: client,
+			resultBuf:       &typeutil.ConcurrentSet[*internalpb.RetrieveResults]{},
 		}
 		// simulate scheduler enqueue task
 		enqueTs := uint64(10000)
@@ -769,9 +573,8 @@ func TestQueryTask_all(t *testing.T) {
 				GuaranteeTimestamp: enqueTs,
 			},
 
-			lb:             lb,
-			shardclientMgr: mgr,
-			resultBuf:      &typeutil.ConcurrentSet[*internalpb.RetrieveResults]{},
+			viewQueryClient: client,
+			resultBuf:       &typeutil.ConcurrentSet[*internalpb.RetrieveResults]{},
 		}
 		qtErr = qt.PreExecute(context.TODO())
 		assert.Nil(t, qtErr)
@@ -829,8 +632,7 @@ func TestQueryTask_all(t *testing.T) {
 					QueryParams:    queryParams,
 				},
 
-				lb:             lb,
-				shardclientMgr: mgr,
+				viewQueryClient: client,
 			}
 			task.OnEnqueue()
 			return task
@@ -933,8 +735,7 @@ func TestQueryTask_all(t *testing.T) {
 				},
 			},
 
-			lb:             lb,
-			shardclientMgr: mgr,
+			viewQueryClient: client,
 		}
 		assert.NoError(t, task.OnEnqueue())
 		err := task.PreExecute(ctx)
@@ -979,8 +780,7 @@ func TestQueryTask_all(t *testing.T) {
 				},
 			},
 
-			lb:             lb,
-			shardclientMgr: mgr,
+			viewQueryClient: client,
 		}
 		assert.NoError(t, task.OnEnqueue())
 		err := task.PreExecute(ctx)
@@ -2340,4 +2140,143 @@ func TestQueryTask_CanSkipAllocTimestamp(t *testing.T) {
 		skip = qt2.CanSkipAllocTimestamp()
 		assert.True(t, skip)
 	})
+}
+
+// executeLatencyCount is the number of ProxyQueryExecuteLatency
+// observations for label and path.
+func executeLatencyCount(t *testing.T, label, path string) uint64 {
+	m := &dto.Metric{}
+	require.NoError(t, metrics.ProxyQueryExecuteLatency.WithLabelValues(paramtable.GetStringNodeID(), label, path).(prometheus.Metric).Write(m))
+	return m.GetHistogram().GetSampleCount()
+}
+
+func TestQueryTaskPartitionKeyRead(t *testing.T) {
+	ctx := context.Background()
+	schema := createTestSchema().CollectionSchema
+	schema.Fields[2].IsPartitionKey = true
+	info := &collectionInfo{Schema: mustNewSchemaInfo(schema)}
+	mockTest(t, (*metacache.MetaCache).GetCollectionID, int64(100), nil)
+	mockTest(t, (*metacache.MetaCache).GetCollectionInfo, info, nil)
+	mockTest(t, (*metacache.MetaCache).GetPartitions, map[string]int64{"p0": 17}, nil)
+	task := &QueryTask{
+		ctx: ctx, baseTask: baseTask{MetaCache: newTestCache()},
+		RetrieveRequest: &internalpb.RetrieveRequest{Base: &commonpb.MsgBase{}},
+		request:         &milvuspb.QueryRequest{CollectionName: schema.Name, OutputFields: []string{"id"}, Expr: "name == 'alice'"},
+	}
+	t.Run("explicit partition", func(t *testing.T) {
+		task.request.PartitionNames = []string{"p0"}
+		require.ErrorIs(t, task.PreExecute(ctx), merr.ErrParameterInvalid)
+		task.request.PartitionNames = nil
+	})
+	t.Run("partition index unavailable", func(t *testing.T) {
+		mockTest(t, (*metacache.MetaCache).GetPartitionsIndex, nil, merr.ErrServiceUnavailable)
+		require.ErrorIs(t, task.PreExecute(ctx), merr.ErrServiceUnavailable)
+	})
+	t.Run("resolve partition", func(t *testing.T) {
+		mockTest(t, (*metacache.MetaCache).GetPartitionsIndex, []string{"p0"}, nil)
+		require.NoError(t, task.PreExecute(ctx))
+		require.Equal(t, []int64{17}, task.GetPartitionIDs())
+	})
+}
+
+func TestQueryTaskPostExecuteReadErrors(t *testing.T) {
+	ctx := context.Background()
+	newTask := func() *QueryTask {
+		return &QueryTask{
+			ctx:             ctx,
+			schema:          createTestSchema(),
+			queryParams:     &queryParams{},
+			request:         &milvuspb.QueryRequest{},
+			resultBuf:       typeutil.NewConcurrentSet[*internalpb.RetrieveResults](),
+			RetrieveRequest: &internalpb.RetrieveRequest{Base: &commonpb.MsgBase{}},
+		}
+	}
+	t.Run("canceled before reduce", func(t *testing.T) {
+		task := newTask()
+		canceledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		task.ctx = canceledCtx
+		require.ErrorIs(t, task.PostExecute(ctx), context.Canceled)
+	})
+	t.Run("unknown order by column", func(t *testing.T) {
+		task := newTask()
+		task.OrderByFields = []*planpb.OrderByField{{FieldId: -1}}
+		require.ErrorIs(t, task.PostExecute(ctx), merr.ErrParameterInvalid)
+	})
+	t.Run("missing primary key", func(t *testing.T) {
+		task := newTask()
+		task.schema.PkField = nil
+		require.ErrorIs(t, task.PostExecute(ctx), merr.ErrFieldNotFound)
+	})
+	t.Run("unknown output column", func(t *testing.T) {
+		task := newTask()
+		task.OutputFieldsId = []int64{987654}
+		require.Error(t, task.PostExecute(ctx))
+	})
+}
+
+func TestReadTasksRejectInvalidScope(t *testing.T) {
+	namespace := "ns"
+	for _, tc := range []struct {
+		name                          string
+		idErr, infoErr, partitionsErr error
+		params                        []*commonpb.KeyValuePair
+		namespace                     *string
+		partitions                    []string
+		want                          error
+	}{
+		{name: "collection resolution failed", idErr: merr.ErrServiceUnavailable, want: merr.ErrServiceUnavailable},
+		{name: "collection metadata unavailable", infoErr: merr.ErrServiceUnavailable, want: merr.ErrServiceUnavailable},
+		{name: "partition metadata unavailable", partitions: []string{"p0"}, partitionsErr: merr.ErrServiceUnavailable, want: merr.ErrServiceUnavailable},
+		{name: "invalid partition", partitions: []string{""}, want: merr.ErrParameterInvalid},
+		{name: "unexpected namespace", namespace: &namespace, want: merr.ErrParameterInvalid},
+		{name: "invalid timezone", params: []*commonpb.KeyValuePair{{Key: common.TimezoneKey, Value: "Invalid/Timezone"}}, want: merr.ErrParameterInvalid},
+		{name: "invalid ignore growing", params: []*commonpb.KeyValuePair{{Key: IgnoreGrowingKey, Value: "maybe"}}, want: merr.ErrParameterInvalid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			schema := createTestSchema()
+			mockTest(t, (*metacache.MetaCache).GetCollectionID, int64(100), tc.idErr)
+			mockTest(t, (*metacache.MetaCache).GetCollectionInfo, &collectionInfo{Schema: schema}, tc.infoErr)
+			mockTest(t, (*metacache.MetaCache).GetPartitions, nil, tc.partitionsErr)
+			query := &QueryTask{
+				ctx: ctx, baseTask: baseTask{MetaCache: newTestCache()},
+				RetrieveRequest: &internalpb.RetrieveRequest{Base: &commonpb.MsgBase{}},
+				request:         &milvuspb.QueryRequest{CollectionName: schema.Name, Expr: "id > 0", QueryParams: tc.params, PartitionNames: tc.partitions, Namespace: tc.namespace},
+			}
+			search := &SearchTask{
+				ctx: ctx, baseTask: baseTask{MetaCache: newTestCache()},
+				SearchRequest: &internalpb.SearchRequest{Base: &commonpb.MsgBase{}},
+				request:       &milvuspb.SearchRequest{CollectionName: schema.Name, Nq: 1, SearchParams: tc.params, PartitionNames: tc.partitions, Namespace: tc.namespace},
+			}
+			require.ErrorIs(t, query.PreExecute(ctx), tc.want)
+			require.ErrorIs(t, search.PreExecute(ctx), tc.want)
+		})
+	}
+}
+
+func TestQueryTaskIteratorByPrimaryKey(t *testing.T) {
+	ctx := context.Background()
+	schema := createTestSchema()
+	schema.Properties = []*commonpb.KeyValuePair{{Key: common.CollectionTTLConfigKey, Value: "60"}}
+	mockTest(t, (*metacache.MetaCache).GetCollectionID, int64(42), nil)
+	mockTest(t, (*metacache.MetaCache).GetCollectionInfo, &collectionInfo{Schema: schema}, nil)
+	mockTest(t, (*metacache.MetaCache).GetPartitions, map[string]int64{"p0": 17}, nil)
+	snapshot := time.Unix(1700000000, 0)
+	task := &QueryTask{
+		ctx: ctx, baseTask: baseTask{MetaCache: newTestCache()},
+		RetrieveRequest: &internalpb.RetrieveRequest{Base: &commonpb.MsgBase{}},
+		ids:             &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{7}}}},
+		request: &milvuspb.QueryRequest{
+			CollectionName: schema.Name, OutputFields: []string{"id"},
+			GuaranteeTimestamp: tsoutil.ComposeTSByTime(snapshot),
+			QueryParams:        []*commonpb.KeyValuePair{{Key: IteratorField, Value: "true"}, {Key: ReduceStopForBestKey, Value: "true"}},
+		},
+	}
+	task.SetTs(tsoutil.ComposeTSByTime(snapshot.Add(time.Hour)))
+	require.NoError(t, task.PreExecute(ctx))
+	require.Equal(t, "id in [ 7 ]", task.request.GetExpr())
+	require.Equal(t, task.request.GuaranteeTimestamp, task.GetMvccTimestamp())
+	require.Equal(t, tsoutil.ComposeTSByTime(snapshot.Add(-time.Minute)), task.GetCollectionTtlTimestamps())
+	require.True(t, task.GetReduceStopForBest())
 }

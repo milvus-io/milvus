@@ -14,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/replicateutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
@@ -25,7 +26,7 @@ func NewAssignmentService(service lazygrpc.Service[streamingpb.StreamingCoordAss
 	s := newAssignmentService(service)
 	s.workers.Go(func() {
 		_ = sessions.Watch(s.ctx, func(state resolver.VersionedState) error {
-			s.watcher.updateSessions(state.Sessions())
+			s.watcher.updateSessions(state)
 			return nil
 		})
 	})
@@ -77,6 +78,8 @@ func (c *AssignmentServiceImpl) GetLatestAssignments(ctx context.Context) (*type
 	}
 	defer c.lifetime.Done()
 
+	ctx, cancel := contextutil.MergeContext(ctx, c.ctx)
+	defer cancel()
 	return c.watcher.GetLatestDiscover(ctx)
 }
 
@@ -100,6 +103,8 @@ func (c *AssignmentServiceImpl) AssignmentDiscover(ctx context.Context, cb func(
 	}
 	defer c.lifetime.Done()
 
+	ctx, cancel := contextutil.MergeContext(ctx, c.ctx)
+	defer cancel()
 	return c.watcher.AssignmentDiscover(ctx, cb)
 }
 
@@ -213,9 +218,8 @@ func (c *AssignmentServiceImpl) getFreshReplicateConfiguration(ctx context.Conte
 // Close closes the assignment service.
 func (c *AssignmentServiceImpl) Close() {
 	c.lifetime.SetState(typeutil.LifetimeStateStopped)
-	c.lifetime.Wait()
-
 	c.cancel()
+	c.lifetime.Wait()
 	c.workers.Wait()
 	c.cond.L.Lock()
 	if c.discoverer != nil {

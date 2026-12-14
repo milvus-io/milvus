@@ -11,7 +11,14 @@ import pytest
 from common.cus_resource_opts import CustomResourceOperations as CusResource
 from common.milvus_sys import MilvusSys
 from pymilvus import connections
-from utils.util_common import gen_experiment_config, update_key_name, update_key_value, wait_signal_to_apply_chaos
+from utils.util_common import (
+    format_duration_seconds,
+    gen_experiment_config,
+    parse_duration_seconds,
+    update_key_name,
+    update_key_value,
+    wait_signal_to_apply_chaos,
+)
 from utils.util_k8s import (
     get_milvus_deploy_tool,
     get_milvus_instance_name,
@@ -146,17 +153,28 @@ class TestChaosApply:
         sleep(2)
 
     def test_chaos_apply(
-        self, chaos_type, target_component, target_scope, target_number, chaos_duration, chaos_interval, wait_signal
+        self,
+        chaos_type,
+        target_component,
+        target_scope,
+        target_number,
+        chaos_duration,
+        chaos_interval,
+        wait_signal,
+        request_duration,
+        wait_signal_timeout,
+        signal_file,
     ):
         # start the monitor threads to check the milvus ops
         log.info("*********************Chaos Test Start**********************")
+        chaos_duration_seconds = parse_duration_seconds(chaos_duration)
         if wait_signal:
             log.info("need wait signal to start chaos")
-            ready_for_chaos = wait_signal_to_apply_chaos()
-            if not ready_for_chaos:
-                log.info("get the signal to apply chaos timeout")
-            else:
-                log.info("get the signal to apply chaos")
+            wait_signal_to_apply_chaos(
+                timeout=wait_signal_timeout,
+                signal_file=signal_file,
+                request_duration=request_duration,
+            )
         log.info(connections.get_connection_addr("default"))
         release_name = self.release_name
         chaos_config = gen_experiment_config(
@@ -175,10 +193,8 @@ class TestChaosApply:
         if "m" in chaos_interval:
             schedule = f"00 */{chaos_interval[:-1]} * * * *"
         update_key_value(chaos_config, "schedule", schedule)
-        # update chaos_duration from string to int with unit second
-        chaos_duration = chaos_duration.replace("h", "*3600+").replace("m", "*60+").replace("s", "*1+") + "+0"
-        chaos_duration = eval(chaos_duration)
-        update_key_value(chaos_config, "duration", f"{chaos_duration // 60}m")
+        # preserve seconds precision when setting the Chaos Mesh fault duration
+        update_key_value(chaos_config, "duration", format_duration_seconds(chaos_duration_seconds))
         if self.deploy_by == "milvus-operator":
             update_key_name(chaos_config, "component", "app.kubernetes.io/component")
         chaos_configs = split_container_kill_configs_by_pod_containers(chaos_config, self.milvus_ns)
@@ -210,7 +226,7 @@ class TestChaosApply:
             assert item["metadata"]["name"] in chaos_list
             res = chaos_res.get(item["metadata"]["name"])
             log.info(f"chaos inject result: {res['kind']}, {res['metadata']['name']}")
-        sleep(chaos_duration)
+        sleep(chaos_duration_seconds)
         # delete chaos
         for item in chaos_configs:
             chaos_res = CusResource(

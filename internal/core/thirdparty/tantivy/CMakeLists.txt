@@ -1,6 +1,15 @@
 set(TANTIVY_FEATURES_LIST "" CACHE STRING "List of Cargo features to enable")
+option(TANTIVY_ANALYZER_REMOTE_TLS "Enable Lindera HTTPS dictionary fetch and gRPC tokenizer TLS" ON)
+option(MILVUS_FIPS_ENABLED "Build Milvus with FIPS enabled" OFF)
+
+if (MILVUS_FIPS_ENABLED)
+    set(TANTIVY_ANALYZER_REMOTE_TLS OFF)
+    # Cargo accepts comma/space-separated and package-qualified features.
+    string(REGEX REPLACE "[,; ]+" ";" TANTIVY_FEATURES_LIST "${TANTIVY_FEATURES_LIST}")
+    list(FILTER TANTIVY_FEATURES_LIST EXCLUDE REGEX "^(tantivy-binding/)?(default|analyzer-remote-tls)$")
+    list(APPEND TANTIVY_FEATURES_LIST analyzer-offline)
+endif ()
 string(REPLACE ";" "," TANTIVY_FEATURES "${TANTIVY_FEATURES_LIST}")
-option(TANTIVY_ANALYZER_REMOTE_TLS "Enable Lindera HTTPS dictionary fetch and gRPC tokenizer TLS (rustls/ring). Disable for FIPS builds." ON)
 
 if (CMAKE_BUILD_TYPE STREQUAL "Debug")
     set(CARGO_CMD cargo +1.89 build --locked --verbose)

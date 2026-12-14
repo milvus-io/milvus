@@ -2345,7 +2345,12 @@ class TestMilvusClientCharFilterConsumers(TestMilvusClientV2Base):
             multi_analyzer_params={"by_field": "lang", "analyzers": {"default": MAPPED}},
             **extra,
         )
-        schema.add_field("dense", DataType.FLOAT_VECTOR, dim=2)
+        schema.add_field("sparse", DataType.SPARSE_FLOAT_VECTOR)
+        schema.add_function(
+            Function(
+                name="bm25", function_type=FunctionType.BM25, input_field_names=["text"], output_field_names=["sparse"]
+            )
+        )
         self.tear_down_collection_names.append(name)
         with pytest.raises(MilvusException, match=error):
             client.create_collection(name, schema=schema, consistency_level="Strong")

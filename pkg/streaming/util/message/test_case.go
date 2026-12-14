@@ -14,6 +14,14 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 )
 
+// WithTestMessageBody replaces the stored body bytes while preserving the message header.
+func WithTestMessageBody(msg BasicMessage, body []byte) MutableMessage {
+	m := messageParts(msg).cloneParts()
+	m.bodyBytes = body
+	m.wirePayload = nil
+	return &m
+}
+
 func CreateTestInsertMessage(t *testing.T, segmentID int64, totalRows int, timetick uint64, messageID MessageID) MutableMessage {
 	timestamps := make([]uint64, 0, totalRows)
 	for i := 0; i < totalRows; i++ {

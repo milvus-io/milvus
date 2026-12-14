@@ -9,7 +9,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/internal/metacache"
-	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	"github.com/milvus-io/milvus/internal/views/coord/coordview"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr/loadmgrtest"
@@ -206,9 +205,6 @@ func TestDropLoadConfigAckWaitsAfterDesiredStateRemoval(t *testing.T) {
 	})
 	s.qviewsRuntime.loadManager = loadmgr.NewCollectionLoadManager(store, nil, nil)
 	manager := s.qviewsRuntime.shardViewRegistry.Ensure(qviews.ShardID{ReplicaID: 1, VChannel: "p_100v0"})
-	previousCache := meta.GlobalFailedLoadCache
-	meta.GlobalFailedLoadCache = meta.NewFailedLoadCache()
-	t.Cleanup(func() { meta.GlobalFailedLoadCache = previousCache })
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	done := make(chan error, 1)

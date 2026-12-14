@@ -22,7 +22,7 @@ func TestQueryViewUpdateLoadConfig(t *testing.T) {
 	s, _ := newHandoffServer(t)
 	nextID := int64(13)
 	s.idAllocator = func() (int64, error) { nextID++; return nextID, nil }
-	s.meta = &meta.Meta{ReplicaManager: &meta.ReplicaManager{}, ResourceManager: &meta.ResourceManager{}}
+	s.meta = &meta.Meta{ResourceManager: &meta.ResourceManager{}}
 	s.qviewsRuntime.loadManager = loadmgr.NewCollectionLoadManager(s.qviewsRuntime.loadConfigStore, nil, qviewsReplicaResources{ResourceManager: s.meta.ResourceManager, allocateID: func() (int64, error) { return s.idAllocator() }})
 	store := s.qviewsRuntime.loadConfigStore
 	cfg := store.GetConfig(1).Clone()
@@ -114,7 +114,7 @@ func TestQueryViewLoadConfigWatcherLifecycle(t *testing.T) {
 
 func TestQueryViewReplicaConfigDirectApply(t *testing.T) {
 	s, _ := newHandoffServer(t)
-	s.meta = &meta.Meta{ReplicaManager: &meta.ReplicaManager{}, ResourceManager: &meta.ResourceManager{}}
+	s.meta = &meta.Meta{ResourceManager: &meta.ResourceManager{}}
 	s.qviewsRuntime.loadManager = loadmgr.NewCollectionLoadManager(s.qviewsRuntime.loadConfigStore, nil, qviewsReplicaResources{ResourceManager: s.meta.ResourceManager, allocateID: func() (int64, error) { return s.idAllocator() }})
 	store := s.qviewsRuntime.loadConfigStore
 	cfg := store.GetConfig(1).Clone()

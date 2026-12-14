@@ -1131,7 +1131,6 @@ func (s *statsInspectorSuite) TestUnsortedStatsConvergeWhenSortingDisabled() {
 	for _, segment := range s.mt.Segments.GetSegments() {
 		clone := segment.Clone()
 		clone.IsSorted = false
-		clone.IsSortedByNamespace = false
 		s.mt.Segments.SetSegment(clone.GetID(), clone)
 	}
 	s.NotContains(s.inspector.getStatsCandidateSegments(s.ctx, collection), UniqueID(20))

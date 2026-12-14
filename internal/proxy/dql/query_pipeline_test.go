@@ -91,6 +91,7 @@ func TestNewQueryPipeline_Plain(t *testing.T) {
 		schema, 3, 0, reduce.IReduceNoOrder,
 		nil, nil, nil, nil,
 		[]int64{100, 101},
+		nil,
 	)
 	require.NoError(t, err)
 	require.NotNil(t, pipeline)
@@ -126,6 +127,7 @@ func TestNewQueryPipeline_Plain_ComplementFields(t *testing.T) {
 		schema, 2, 0, reduce.IReduceNoOrder,
 		nil, nil, nil, nil,
 		[]int64{100, 101},
+		nil,
 	)
 	require.NoError(t, err)
 
@@ -161,6 +163,7 @@ func TestNewQueryPipeline_OrderBy(t *testing.T) {
 		schema, 3, 0, reduce.IReduceNoOrder,
 		orderByFields, nil, nil, nil,
 		[]int64{100, 101},
+		nil,
 	)
 	require.NoError(t, err)
 
@@ -200,6 +203,7 @@ func TestNewQueryPipeline_OrderBy_WithOffset(t *testing.T) {
 		schema, 2, 1, reduce.IReduceNoOrder, // limit=2, offset=1
 		orderByFields, nil, nil, nil,
 		[]int64{100, 101},
+		nil,
 	)
 	require.NoError(t, err)
 
@@ -227,6 +231,7 @@ func TestNewQueryPipeline_EmptyResult(t *testing.T) {
 		schema, 10, 0, reduce.IReduceNoOrder,
 		nil, nil, nil, nil,
 		[]int64{100, 101},
+		nil,
 	)
 	require.NoError(t, err)
 
@@ -265,6 +270,7 @@ func TestNewQueryPipeline_GroupBy(t *testing.T) {
 		[]*planpb.Aggregate{{Op: planpb.AggregateOp_count, FieldId: 500}},
 		outputMap,
 		nil, // outputFieldIDs not used for GROUP BY
+		nil,
 	)
 	require.NoError(t, err)
 
@@ -323,7 +329,7 @@ func TestNewQueryPipeline_GroupByVariance(t *testing.T) {
 	}
 	for _, orderBy := range [][]*orderby.OrderByField{nil, {orderby.NewOrderByField(100, "pk", schemapb.DataType_Int64)}} {
 		pipeline, err := NewQueryPipeline(testSchema(), 10, 0, reduce.IReduceNoOrder, orderBy, []int64{100},
-			agg.AggregatesToPB(aggs), outputMap, nil)
+			agg.AggregatesToPB(aggs), outputMap, nil, nil)
 		require.NoError(t, err)
 		result, err := pipeline.Execute(context.Background(), shards())
 		require.NoError(t, err)
@@ -362,6 +368,7 @@ func TestNewQueryPipeline_GroupByCountStarWithStructSchema(t *testing.T) {
 		[]int64{100},
 		[]*planpb.Aggregate{{Op: planpb.AggregateOp_count, FieldId: 0}},
 		outputMap,
+		nil,
 		nil,
 	)
 	require.NoError(t, err)
@@ -428,6 +435,7 @@ func TestNewQueryPipeline_GroupByOrderBy(t *testing.T) {
 		[]int64{101},
 		[]*planpb.Aggregate{{Op: planpb.AggregateOp_count, FieldId: 500}},
 		outputMap,
+		nil,
 		nil,
 	)
 	require.NoError(t, err)
@@ -530,7 +538,7 @@ func TestGroupByLimitPreservesAggregateAcrossWorkers(t *testing.T) {
 				proxyOrder = completeOrder // QueryTask passes the order completed during plan creation.
 			}
 			proxy, err := NewQueryPipeline(schema, 1, 0, reduce.IReduceNoOrder,
-				proxyOrder, groupBy, aggregates, outputMap, nil)
+				proxyOrder, groupBy, aggregates, outputMap, nil, nil)
 			require.NoError(t, err)
 			result, err := proxy.Execute(context.Background(), workerResults)
 			require.NoError(t, err)
@@ -546,7 +554,7 @@ func TestGroupByLimitPreservesAggregateAcrossWorkers(t *testing.T) {
 	// groups; otherwise it can select a group pruned on another worker.
 	proxy, err := NewQueryPipeline(schema, 1, 0, reduce.IReduceNoOrder,
 		completeOrder,
-		groupBy, aggregates, outputMap, nil)
+		groupBy, aggregates, outputMap, nil, nil)
 	require.NoError(t, err)
 	result, err := proxy.Execute(context.Background(), []*internalpb.RetrieveResults{partial(2, 1)})
 	require.NoError(t, err)
@@ -563,6 +571,7 @@ func TestNewQueryPipeline_Plain_ElementIndices(t *testing.T) {
 		schema, 3, 0, reduce.IReduceNoOrder,
 		nil, nil, nil, nil,
 		[]int64{100, 101},
+		nil,
 	)
 	require.NoError(t, err)
 
@@ -603,6 +612,7 @@ func TestNewQueryPipeline_Plain_NoElementLevel(t *testing.T) {
 		schema, 3, 0, reduce.IReduceNoOrder,
 		nil, nil, nil, nil,
 		[]int64{100, 101},
+		nil,
 	)
 	require.NoError(t, err)
 
@@ -639,6 +649,7 @@ func TestNewQueryPipeline_GroupByOrderBy_InvalidField(t *testing.T) {
 		nil,          // no aggregates
 		nil,          // outputMap (nil ok since we expect error before use)
 		nil,
+		nil,
 	)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "not found")
@@ -664,7 +675,7 @@ func TestQueryPipelineFinalizesEmptyAggregates(t *testing.T) {
 			if ordered {
 				orderFields = []*orderby.OrderByField{orderby.NewOrderByField(500, "count(*)", schemapb.DataType_Int64)}
 			}
-			pipeline, err := NewQueryPipeline(testSchema(), 10, 0, reduce.IReduceNoOrder, orderFields, groups, aggregates, outputMap, nil)
+			pipeline, err := NewQueryPipeline(testSchema(), 10, 0, reduce.IReduceNoOrder, orderFields, groups, aggregates, outputMap, nil, nil)
 			require.NoError(t, err)
 			reducer := agg.NewGroupAggReducer(groups, aggregates, -1, testSchema())
 			empty, err := reducer.EncodePartial(&agg.PartialAggregationResult{})
@@ -692,7 +703,7 @@ func computedQueryInput(ids []int64) *internalpb.RetrieveResults {
 
 func TestQueryPipelineComputedColumnsStayAligned(t *testing.T) {
 	for _, offset := range []int64{1, 100} {
-		pipeline, err := NewQueryPipeline(testSchema(), 1, offset, reduce.IReduceNoOrder, nil, nil, nil, nil, []int64{100})
+		pipeline, err := NewQueryPipeline(testSchema(), 1, offset, reduce.IReduceNoOrder, nil, nil, nil, nil, []int64{100}, nil)
 		require.NoError(t, err)
 		result, err := pipeline.Execute(context.Background(), []*internalpb.RetrieveResults{computedQueryInput([]int64{1, 3}), computedQueryInput([]int64{2, 4})})
 		require.NoError(t, err)
@@ -718,7 +729,7 @@ func TestQueryPipelineReturnsComputedResultsWithoutSizeCheck(t *testing.T) {
 	column.Type = schemapb.DataType_VarChar
 	column.Field = &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: []string{strings.Repeat("x", 4096)}}}}}
 	require.NoError(t, paramtable.Get().Save(item.Key, "1"))
-	pipeline, err := NewQueryPipeline(testSchema(), 1, 0, reduce.IReduceNoOrder, nil, nil, nil, nil, []int64{100})
+	pipeline, err := NewQueryPipeline(testSchema(), 1, 0, reduce.IReduceNoOrder, nil, nil, nil, nil, []int64{100}, nil)
 	require.NoError(t, err)
 	result, err := pipeline.Execute(context.Background(), []*internalpb.RetrieveResults{input})
 	require.NoError(t, err)
@@ -731,7 +742,7 @@ func TestQueryPipelineReturnsJSONComputedResults(t *testing.T) {
 	column := input.ComputedResults[0]
 	column.Type = schemapb.DataType_JSON
 	column.Field = &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_JsonData{JsonData: &schemapb.JSONArray{Data: [][]byte{[]byte(`[{"content":"foo","starts":[0],"ends":[3]}]`)}}}}}
-	pipeline, err := NewQueryPipeline(testSchema(), 1, 0, reduce.IReduceNoOrder, nil, nil, nil, nil, []int64{100})
+	pipeline, err := NewQueryPipeline(testSchema(), 1, 0, reduce.IReduceNoOrder, nil, nil, nil, nil, []int64{100}, nil)
 	require.NoError(t, err)
 	result, err := pipeline.Execute(context.Background(), []*internalpb.RetrieveResults{input})
 	require.NoError(t, err)
@@ -740,7 +751,7 @@ func TestQueryPipelineReturnsJSONComputedResults(t *testing.T) {
 
 func TestQueryComputedColumnsSurviveStructReconstruction(t *testing.T) {
 	schema := testSchemaWithStructArray()
-	pipeline, err := NewQueryPipeline(schema, 1, 0, reduce.IReduceNoOrder, nil, nil, nil, nil, []int64{100})
+	pipeline, err := NewQueryPipeline(schema, 1, 0, reduce.IReduceNoOrder, nil, nil, nil, nil, []int64{100}, nil)
 	require.NoError(t, err)
 	input := computedQueryInput([]int64{1})
 	result, err := pipeline.Execute(context.Background(), []*internalpb.RetrieveResults{input})
@@ -753,7 +764,7 @@ func TestQueryComputedColumnsSurviveStructReconstruction(t *testing.T) {
 }
 
 func TestQueryPipelineGrepElementPage(t *testing.T) {
-	pipeline, err := NewQueryPipeline(testSchema(), 3, 1, reduce.IReduceNoOrder, nil, nil, nil, nil, []int64{100})
+	pipeline, err := NewQueryPipeline(testSchema(), 3, 1, reduce.IReduceNoOrder, nil, nil, nil, nil, []int64{100}, nil)
 	require.NoError(t, err)
 	a, b := computedQueryInput([]int64{1}), computedQueryInput([]int64{2})
 	a.ElementLevel, b.ElementLevel = true, true

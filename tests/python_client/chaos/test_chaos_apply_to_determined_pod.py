@@ -11,7 +11,7 @@ from chaos import chaos_commons as cc
 from common.cus_resource_opts import CustomResourceOperations as CusResource
 from common.milvus_sys import MilvusSys
 from pymilvus import connections
-from utils.util_common import wait_signal_to_apply_chaos
+from utils.util_common import format_duration_seconds, parse_duration_seconds, wait_signal_to_apply_chaos
 from utils.util_k8s import (
     get_etcd_followers,
     get_etcd_leader,
@@ -65,16 +65,27 @@ class TestChaosApply:
                 chaos_res.delete(meta_name, raise_ex=False)
         sleep(2)
 
-    def test_chaos_apply(self, chaos_type, target_pod, chaos_duration, chaos_interval, wait_signal):
+    def test_chaos_apply(
+        self,
+        chaos_type,
+        target_pod,
+        chaos_duration,
+        chaos_interval,
+        wait_signal,
+        request_duration,
+        wait_signal_timeout,
+        signal_file,
+    ):
         # start the monitor threads to check the milvus ops
         log.info("*********************Chaos Test Start**********************")
+        chaos_duration_seconds = parse_duration_seconds(chaos_duration)
         if wait_signal:
             log.info("need wait signal to start chaos")
-            ready_for_chaos = wait_signal_to_apply_chaos()
-            if not ready_for_chaos:
-                log.info("did not get the signal to apply chaos")
-            else:
-                log.info("get the signal to apply chaos")
+            wait_signal_to_apply_chaos(
+                timeout=wait_signal_timeout,
+                signal_file=signal_file,
+                request_duration=request_duration,
+            )
         log.info(connections.get_connection_addr("default"))
         release_name = self.release_name
         deploy_tool = get_milvus_deploy_tool(self.milvus_ns, self.milvus_sys)
@@ -100,6 +111,8 @@ class TestChaosApply:
         chaos_config["metadata"]["name"] = f"test-{target_pod.replace('_', '-')}-{chaos_type}-{int(time.time())}"
         meta_name = chaos_config.get("metadata", None).get("name", None)
         chaos_config["spec"]["selector"]["pods"] = {self.milvus_ns: target_pod_list}
+        if "duration" in chaos_config.get("spec", {}):
+            chaos_config["spec"]["duration"] = format_duration_seconds(chaos_duration_seconds)
         if chaos_config["spec"].get("action") == "container-kill":
             pod_container_names = get_pod_container_names(self.milvus_ns, target_pod_list)
             container_names = []
@@ -127,9 +140,7 @@ class TestChaosApply:
         assert meta_name in chaos_list
         res = chaos_res.get(meta_name)
         log.info(f"chaos inject result: {res['kind']}, {res['metadata']['name']}")
-        chaos_duration = chaos_duration.replace("h", "*3600+").replace("m", "*60+").replace("s", "*1+") + "+0"
-        chaos_duration = eval(chaos_duration)
-        sleep(chaos_duration)
+        sleep(chaos_duration_seconds)
         # delete chaos
         chaos_res.delete(meta_name)
         delete_time = datetime.fromtimestamp(time.time()).strftime("%Y-%m-%d %H:%M:%S.%f")

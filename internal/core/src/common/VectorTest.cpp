@@ -31,6 +31,16 @@
 
 using namespace milvus;
 
+TEST(RowVectorTest, CloneEmptyKeepsLogicalRowsWithoutChildren) {
+    auto input = std::make_shared<RowVector>(std::vector<VectorPtr>{});
+    input->resize(3);
+
+    auto clone = std::dynamic_pointer_cast<RowVector>(input->cloneEmpty(5));
+    ASSERT_NE(clone, nullptr);
+    EXPECT_TRUE(clone->childrens().empty());
+    EXPECT_EQ(clone->size(), 5);
+}
+
 // Helper function to create a bitmap ColumnVector with given data and valid bitmaps
 static ColumnVectorPtr
 CreateBitmapColumnVector(const std::vector<bool>& data,

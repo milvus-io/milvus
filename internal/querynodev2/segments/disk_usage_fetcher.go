@@ -74,7 +74,6 @@ func (loader *segmentLoader) refreshDiskUsage(measure func(string) (int64, error
 		mlog.Warn(d.ctx, "failed to get disk usage", mlog.Err(err))
 		return
 	}
-	loader.committedResourceNotifier.NotifyAll()
 	metrics.QueryNodeDiskUsedSize.WithLabelValues(paramtable.GetStringNodeID()).Set(float64(diskUsage) / 1024 / 1024)
 	// in MB
 	mlog.RatedInfo(d.ctx, rate.Limit(300), "querynode disk usage", mlog.Int64("size", diskUsage), mlog.FieldNodeID(paramtable.GetNodeID()))

@@ -18,12 +18,20 @@ package accesslog
 
 import (
 	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/minio/minio-go/v7"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -43,6 +51,69 @@ func TestMinioHandler_ConnectError(t *testing.T) {
 		params.ProxyCfg.AccessLog.MaxBackups.GetAsInt(),
 	)
 	assert.Error(t, err)
+}
+
+func TestMinioHandler_NewMinioClientIAMForbiddenRetry(t *testing.T) {
+	origAttempts, origMaxRetry := CheckBucketRetryAttempts, minio.MaxRetry
+	CheckBucketRetryAttempts, minio.MaxRetry = 2, 1
+	t.Cleanup(func() { CheckBucketRetryAttempts, minio.MaxRetry = origAttempts, origMaxRetry })
+
+	var credentialCalls atomic.Int32
+	iam := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"AccessKeyId":"iam-key-%d","SecretAccessKey":"secret","Token":"token","Expiration":%q}`,
+			credentialCalls.Add(1), time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
+	}))
+	defer iam.Close()
+	t.Setenv("AWS_CONTAINER_CREDENTIALS_FULL_URI", iam.URL)
+	t.Setenv("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "")
+	t.Setenv("AWS_WEB_IDENTITY_TOKEN_FILE", "")
+	t.Setenv("AWS_CONTAINER_AUTHORIZATION_TOKEN", "")
+	t.Setenv("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", "")
+
+	type recordedRequest struct {
+		addr          string
+		authorization string
+	}
+	var mu sync.Mutex
+	var requests []recordedRequest
+	var s3Calls atomic.Int32
+	s3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Has("location") {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">us-east-1</LocationConstraint>`))
+			return
+		}
+		mu.Lock()
+		requests = append(requests, recordedRequest{
+			addr:          r.RemoteAddr,
+			authorization: r.Header.Get("Authorization"),
+		})
+		mu.Unlock()
+		if s3Calls.Add(1) == 1 || !strings.Contains(r.Header.Get("Authorization"), "Credential=iam-key-2/") {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer s3.Close()
+
+	client, err := newMinioClient(context.Background(), config{
+		address:     strings.TrimPrefix(s3.URL, "http://"),
+		bucketName:  "bucket",
+		useIAM:      true,
+		iamEndpoint: iam.URL,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, client)
+
+	mu.Lock()
+	gotRequests := append([]recordedRequest(nil), requests...)
+	mu.Unlock()
+	require.Len(t, gotRequests, 2)
+	assert.EqualValues(t, 2, credentialCalls.Load())
+	assert.Contains(t, gotRequests[0].authorization, "Credential=iam-key-1/")
+	assert.Contains(t, gotRequests[1].authorization, "Credential=iam-key-2/")
+	assert.NotEqual(t, gotRequests[0].addr, gotRequests[1].addr)
 }
 
 func TestMinHandler_Basic(t *testing.T) {

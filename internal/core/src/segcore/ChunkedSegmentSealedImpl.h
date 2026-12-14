@@ -13,10 +13,12 @@
 
 #include <folly/ExceptionWrapper.h>
 #include <stdint.h>
+#include <algorithm>
 #include <any>
 #include <atomic>
 #include <cstddef>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -388,7 +390,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     Reopen(milvus::OpContext* op_ctx,
            const milvus::proto::segcore::SegmentLoadInfo& new_load_info,
            SealedFieldLayoutPtr fields,
-           std::shared_ptr<milvus_storage::api::ColumnGroups> groups);
+           ManifestFieldMetadata metadata);
 
     void
     LazyCheckSchema(SchemaPtr sch, milvus::OpContext* op_ctx) override;
@@ -398,10 +400,10 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
 
     void
     SetLoadInfo(milvus::proto::segcore::SegmentLoadInfo load_info,
-                std::shared_ptr<milvus_storage::api::ColumnGroups> groups);
+                ManifestFieldMetadata metadata);
 
-    [[nodiscard]] std::shared_ptr<milvus_storage::api::ColumnGroups>
-    GetCachedColumnGroupsForManifest(const std::string& manifest_path) const;
+    [[nodiscard]] ManifestFieldMetadata
+    GetCachedMetadataForManifest(const std::string& manifest_path) const;
 
     void
     SetCommitTimestamp(uint64_t ts) override;
@@ -592,6 +594,61 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     // Public for cross-class access via dynamic_cast from SegmentInterface
     // (same pattern as TryTakeForRetrieve); the virtual bulk_subscript keeps
     // its frozen signature and delegates to these with a fresh capture.
+    void
+    bulk_subscript_from_state(
+        const std::shared_ptr<const PublishedSegmentState>& snapshot,
+        milvus::OpContext* op_ctx,
+        FieldId field_id,
+        DataType data_type,
+        const int64_t* seg_offsets,
+        int64_t count,
+        void* data,
+        TargetBitmap& valid_map,
+        bool small_int_raw_type) const;
+
+    // Reference gathering is synchronous; payload reads are deferred. The
+    // returned future owns its output and no longer borrows op_ctx or offsets.
+    // Optional for sealed TEXT GREP: synchronously reports the leading rows
+    // accepted for one payload read; the next submission starts at rows_read.
+    struct TextReadWindow {
+        int64_t max_lob_rows;
+        int64_t rows_read = 0;
+        int64_t lob_rows_read = 0;
+
+        int64_t
+        NextReadSize(int64_t max_window_rows) const {
+            // Without external reads a wider window only holds more inline
+            // strings. Otherwise target one batch worth of LOB references at
+            // the density observed in the prefix we actually consumed.
+            if (lob_rows_read <= 0 || rows_read <= 0)
+                return max_lob_rows;
+            if (rows_read >= max_window_rows)
+                return max_window_rows;
+            if (max_lob_rows <= lob_rows_read)
+                return std::min(max_window_rows, rows_read);
+            if (rows_read >
+                std::numeric_limits<int64_t>::max() / max_lob_rows) {
+                const double scaled = static_cast<double>(rows_read) *
+                                      (static_cast<double>(max_lob_rows) /
+                                       static_cast<double>(lob_rows_read));
+                return scaled >= static_cast<double>(max_window_rows)
+                           ? max_window_rows
+                           : static_cast<int64_t>(scaled);
+            }
+            return std::min(max_window_rows,
+                            rows_read * max_lob_rows / lob_rows_read);
+        }
+    };
+
+    folly::SemiFuture<TextReadBatch>
+    bulk_subscript_text_views_async_from_state(
+        const std::shared_ptr<const PublishedSegmentState>& snapshot,
+        milvus::OpContext* op_ctx,
+        FieldId field_id,
+        const int64_t* seg_offsets,
+        int64_t count,
+        TextReadWindow* window = nullptr) const;
+
     std::unique_ptr<DataArray>
     bulk_subscript_from_state(
         const std::shared_ptr<const PublishedSegmentState>& snapshot,
@@ -1714,6 +1771,10 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         StageVectorIndexMutationLocked(
             std::shared_ptr<IndexInventory::Entry> entry, bool drop_existing);
 
+        // Detach text readers from the staged runtime. Retire them on publish.
+        void
+        StageTextIndexDropLocked(FieldId field_id);
+
         void
         StageVectorIndexDropLocked(FieldId field_id) {
             RetireVectorIndexingLocked(field_id);
@@ -1926,6 +1987,11 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     IndexHasRawDataFromState(const PublishedSegmentState& state,
                              FieldId field_id) const;
 
+    index::IIndexReaderBasePtr
+    CreateScalarValueReaderFromState(const PublishedSegmentState& state,
+                                     milvus::OpContext* op_ctx,
+                                     FieldId field_id) const;
+
     // State-parameterized twins of the public result-fill helpers below
     // (Phase 4): the per-field fill chain reads one pinned snapshot end to end
     // instead of re-capturing the published state per helper. Public entry
@@ -2106,7 +2172,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                        milvus::OpContext* op_ctx,
                        bool is_replace,
                        StagedStateCommitter& committer,
-                       const std::unordered_set<FieldId>& index_raw_fields);
+                       const std::unordered_set<FieldId>& skip_raw_fields);
 
     void
     InitTextLobPaths(const std::string& manifest_path,
@@ -2524,6 +2590,12 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                                       const SegmentLoadInfo& load_info,
                                       const std::string& struct_name) {
         CheckStructProviderNotDropped(schema, load_info, struct_name, 0);
+    }
+
+    // Holds the shared side of mutex_, as Search and Retrieve do.
+    std::shared_lock<std::shared_mutex>
+    TestAcquireSharedLock() const {
+        return std::shared_lock<std::shared_mutex>(mutex_);
     }
 
     bool

@@ -82,6 +82,9 @@ constexpr const char* FM_SA_SAMPLE_RATE = "fm_sa_sample_rate";
 // FM-index build param: rank-directory block granularity in bytes (power-of-two
 // multiple of 8 in [8, 128]); larger shrinks resident directory RAM. Default 64.
 constexpr const char* FM_BLOCK_BYTES = "fm_block_bytes";
+// Bit-sliced index for INT8, INT16, INT32 and INT64 fields. Selected only by
+// this explicit index type.
+constexpr const char* BSI_INDEX_TYPE = "BSI";
 
 constexpr const char* JSON_KEY_STATS_INDEX_TYPE = "JsonKeyStats";
 // index meta

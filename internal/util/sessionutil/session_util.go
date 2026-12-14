@@ -22,6 +22,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,12 +35,14 @@ import (
 	v3rpc "go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/atomic"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/storage"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -135,14 +138,9 @@ type SessionRaw struct {
 	IndexNonEncoding         bool               `json:"IndexNonEncoding,omitempty"`
 	LeaseID                  *clientv3.LeaseID  `json:"LeaseID,omitempty"`
 
-	HostName     string            `json:"HostName,omitempty"`
-	ServerLabels map[string]string `json:"ServerLabels,omitempty"`
-	// WAL is present on StreamingNodes that publish their own writer routes, even when idle.
-	WAL *WALRoutes `json:"WAL,omitempty"`
-}
-
-type WALRoutes struct {
-	WriterTerms map[string]int64 `json:"WriterTerms,omitempty"`
+	HostName     string                          `json:"HostName,omitempty"`
+	ServerLabels map[string]string               `json:"ServerLabels,omitempty"`
+	WALReplicas  []*streamingpb.WALAdvertisement `json:"WALReplicas,omitempty"`
 }
 
 func (s *SessionRaw) GetAddress() string {
@@ -172,6 +170,8 @@ func (s *SessionRaw) GetResourceGroupName() string {
 // because the registration is used by server side, but the discovery is used by client side.
 // we should split the service registration and service diescovery.
 type Session struct {
+	walSessionMu       sync.Mutex
+	walAttemptRevision int64 // Highest revision against which a WAL session write was attempted.
 	mlog.Binder
 
 	ctx    context.Context
@@ -191,8 +191,6 @@ type Session struct {
 
 	registered         atomic.Value
 	registeredRevision atomic.Int64
-	walSessionMu       sync.Mutex
-	walSessionRevision int64 // Last known session key ModRevision, protected by walSessionMu.
 	disconnected       atomic.Value
 
 	isStandby           atomic.Value
@@ -828,62 +826,100 @@ func sessionRequestContext(parent context.Context) (context.Context, context.Can
 	return context.WithTimeout(parent, timeout)
 }
 
-// PublishWALRoutes serializes writer announcements with the local stopping
-// transition. Only this StreamingNode writes its session.
-func (s *Session) PublishWALRoutes(ctx context.Context, terms map[string]int64) error {
-	s.walSessionMu.Lock()
-	defer s.walSessionMu.Unlock()
-	if !s.Registered() {
-		return merr.WrapErrServiceUnavailable("StreamingNode session is not registered")
+// SetWALAdvertisement publishes the current local route for a PChannel. A nil
+// advertisement withdraws it. The replica lifetime serializes changes for that
+// channel. Concurrent changes for different channels merge in the session key.
+func (s *Session) SetWALAdvertisement(ctx context.Context, pchannel string, advertisement *streamingpb.WALAdvertisement) error {
+	if s.LeaseID == nil || s.ServerName != typeutil.StreamingNodeRole {
+		return merr.WrapErrServiceUnavailable("WAL advertisement requires a registered StreamingNode")
 	}
-	if s.Stopping {
-		return nil
+	if pchannel == "" || (advertisement != nil && (advertisement.Pchannel != pchannel || advertisement.WalReplicaId <= 0 ||
+		(advertisement.WriterTerm != nil && advertisement.GetWriterTerm() <= 0))) {
+		return merr.WrapErrServiceInternalMsg("invalid WAL advertisement for channel %q", pchannel)
 	}
-	record := s.SessionRaw
-	record.WAL = &WALRoutes{WriterTerms: terms}
-	ctx, cancel := sessionRequestContext(ctx)
-	defer cancel()
-	return s.putWALSession(ctx, record)
+	return s.updateWALRegistration(ctx, false, func(record *SessionRaw) (bool, error) {
+		i := slices.IndexFunc(record.WALReplicas, func(a *streamingpb.WALAdvertisement) bool { return a.Pchannel == pchannel })
+		if i < 0 {
+			if advertisement == nil {
+				return false, nil
+			}
+			record.WALReplicas = append(record.WALReplicas, advertisement)
+		} else if advertisement == nil {
+			record.WALReplicas = slices.Delete(record.WALReplicas, i, i+1)
+		} else {
+			if proto.Equal(record.WALReplicas[i], advertisement) {
+				return false, nil
+			}
+			record.WALReplicas[i] = advertisement
+		}
+		return true, nil
+	})
 }
 
-// Guard the registration identity even if the lease expires or the key is
-// replaced while the process is still alive. Never recreate a missing key.
-func (s *Session) putWALSession(ctx context.Context, record SessionRaw) error {
-	value, err := json.Marshal(record)
-	if err != nil {
-		return err
-	}
+// The revision comparison orders concurrent edits, including GoingStop. A lost
+// reply is resolved by reading the key again. The lease identifies this registration.
+func (s *Session) updateWALRegistration(ctx context.Context, stopping bool, update func(*SessionRaw) (bool, error)) error {
+	ctx, cancel := sessionRequestContext(ctx)
+	defer cancel()
+	return s.editWALSession(ctx, stopping, update)
+}
+
+func (s *Session) editWALSession(ctx context.Context, stopping bool, update func(*SessionRaw) (bool, error)) error {
 	key := s.getCompleteKey()
-	lease := int64(*s.LeaseID)
-	// A timed-out request may still commit after the local mutex is released.
-	// Only one publication based on a given key revision may take effect.
-	revision := max(s.registeredRevision.Load(), s.walSessionRevision)
-	for {
-		resp, err := s.etcdCli.Txn(ctx).If(
-			clientv3.Compare(clientv3.LeaseValue(key), "=", lease),
-			clientv3.Compare(clientv3.ModRevision(key), "=", revision),
-		).Then(clientv3.OpPut(key, string(value), clientv3.WithIgnoreLease())).
-			Else(clientv3.OpGet(key)).Commit()
-		if err != nil {
-			return err
+	return retry.Do(ctx, func() error {
+		for {
+			resp, err := s.etcdCli.Get(ctx, key)
+			if err != nil {
+				return err
+			}
+			if stopping && len(resp.Kvs) == 0 {
+				return nil // An expired session is already out of discovery.
+			}
+			if len(resp.Kvs) != 1 || resp.Kvs[0].Lease != int64(*s.LeaseID) {
+				return merr.WrapErrServiceUnavailable("StreamingNode registration has expired")
+			}
+			entry := resp.Kvs[0]
+			var record SessionRaw
+			if err := json.Unmarshal(entry.Value, &record); err != nil {
+				return err
+			}
+			changed, err := update(&record)
+			if err != nil {
+				return err
+			}
+			// An earlier transaction against this revision could still commit after
+			// losing its reply. Fence it even when the desired record already matches.
+			s.walSessionMu.Lock()
+			write := changed || entry.ModRevision <= s.walAttemptRevision
+			if write {
+				s.walAttemptRevision = max(s.walAttemptRevision, entry.ModRevision)
+			}
+			s.walSessionMu.Unlock()
+			if !write {
+				return nil
+			}
+			value, err := json.Marshal(&record)
+			if err != nil {
+				return err
+			}
+			result, err := s.etcdCli.Txn(ctx).If(clientv3.Compare(clientv3.LeaseValue(key), "=", entry.Lease), clientv3.Compare(clientv3.ModRevision(key), "=", entry.ModRevision)).
+				Then(clientv3.OpPut(key, string(value), clientv3.WithIgnoreLease())).Commit()
+			if err != nil || result.Succeeded {
+				return err
+			}
 		}
-		if resp.Succeeded {
-			s.walSessionRevision = resp.Header.Revision
-			return nil
-		}
-		kvs := resp.Responses[0].GetResponseRange().GetKvs()
-		if len(kvs) == 0 && record.Stopping {
-			return nil // An expired session is already out of discovery.
-		}
-		if len(kvs) == 0 || kvs[0].Lease != lease {
-			return merr.WrapErrServiceUnavailable("StreamingNode registration has expired")
-		}
-		// An earlier publication committed without a reply. Retry our snapshot.
-		revision = kvs[0].ModRevision
-	}
+	}, retry.Attempts(0), retry.RetryErr(etcd.IsRetriableEtcdErr))
 }
 
 func (s *Session) GoingStop() error {
+	if s == nil {
+		return merr.WrapErrServiceInternalMsg("the session hasn't been init")
+	}
+	return s.GoingStopWithContext(s.ctx)
+}
+
+// GoingStopWithContext publishes the stopping state within the caller's deadline.
+func (s *Session) GoingStopWithContext(ctx context.Context) error {
 	if s == nil || s.etcdCli == nil || s.LeaseID == nil {
 		return merr.WrapErrServiceInternalMsg("the session hasn't been init")
 	}
@@ -892,22 +928,19 @@ func (s *Session) GoingStop() error {
 		return merr.WrapErrServiceUnavailable("this session has disconnected")
 	}
 
-	if s.WAL != nil {
-		s.walSessionMu.Lock()
-		defer s.walSessionMu.Unlock()
-		ctx, cancel := sessionRequestContext(s.ctx)
-		defer cancel()
-		s.Stopping = true
-		return retry.Do(ctx, func() error { return s.putWALSession(ctx, s.SessionRaw) },
-			retry.AttemptAlways(), retry.RetryErr(etcd.IsRetriableEtcdErr))
+	if s.ServerName == typeutil.StreamingNodeRole {
+		return s.updateWALRegistration(ctx, true, func(record *SessionRaw) (bool, error) {
+			changed := !record.Stopping
+			record.Stopping = true
+			return changed, nil
+		})
 	}
-
+	completeKey := s.getCompleteKey()
+	ctx, cancel := sessionRequestContext(ctx)
+	defer cancel()
 	// Publishing Stopping is idempotent, including when a successful Put loses
 	// its response. Bound the entire operation so graceful shutdown cannot
 	// wait indefinitely for etcd to recover.
-	completeKey := s.getCompleteKey()
-	ctx, cancel := sessionRequestContext(s.ctx)
-	defer cancel()
 	err := retry.Do(ctx, func() error {
 		resp, err := s.etcdCli.Get(ctx, completeKey, clientv3.WithCountOnly())
 		if err != nil {
@@ -1082,8 +1115,8 @@ func (w *sessionWatcher) handleWatchResponse(wresp clientv3.WatchResponse) {
 			if !w.validate(session) {
 				continue
 			}
-			if ev.IsModify() && session.WAL != nil && !session.Stopping {
-				// WAL ownership changes do not change node membership.
+			if session.ServerName == typeutil.StreamingNodeRole && !session.Stopping && ev.IsModify() {
+				// WAL route updates belong to the session resolver. Node membership is unchanged.
 				continue
 			}
 			if session.Stopping {

@@ -21,8 +21,6 @@ import (
 	"sync"
 	"time"
 
-	"google.golang.org/protobuf/proto"
-
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	grpcquerynodeclient "github.com/milvus-io/milvus/internal/distributed/querynode/client"
@@ -35,21 +33,11 @@ import (
 )
 
 type Cluster interface {
-	WatchDmChannels(ctx context.Context, nodeID int64, req *querypb.WatchDmChannelsRequest) (*commonpb.Status, error)
-	UnsubDmChannel(ctx context.Context, nodeID int64, req *querypb.UnsubDmChannelRequest) (*commonpb.Status, error)
-	LoadSegments(ctx context.Context, nodeID int64, req *querypb.LoadSegmentsRequest) (*commonpb.Status, error)
-	ReleaseSegments(ctx context.Context, nodeID int64, req *querypb.ReleaseSegmentsRequest) (*commonpb.Status, error)
-	LoadPartitions(ctx context.Context, nodeID int64, req *querypb.LoadPartitionsRequest) (*commonpb.Status, error)
-	ReleasePartitions(ctx context.Context, nodeID int64, req *querypb.ReleasePartitionsRequest) (*commonpb.Status, error)
-	GetDataDistribution(ctx context.Context, nodeID int64, req *querypb.GetDataDistributionRequest) (*querypb.GetDataDistributionResponse, error)
 	GetMetrics(ctx context.Context, nodeID int64, req *milvuspb.GetMetricsRequest) (*milvuspb.GetMetricsResponse, error)
 	GetFeatureUsage(ctx context.Context, nodeID int64, req *internalpb.GetFeatureUsageRequest) (*internalpb.GetFeatureUsageResponse, error)
-	SyncDistribution(ctx context.Context, nodeID int64, req *querypb.SyncDistributionRequest) (*commonpb.Status, error)
 	GetComponentStates(ctx context.Context, nodeID int64) (*milvuspb.ComponentStates, error)
 	RunAnalyzer(ctx context.Context, nodeID int64, req *querypb.RunAnalyzerRequest) (*milvuspb.RunAnalyzerResponse, error)
-	ValidateAnalyzer(ctx context.Context, nodeID int64, req *querypb.ValidateAnalyzerRequest) (*querypb.ValidateAnalyzerResponse, error)
 	SyncFileResource(ctx context.Context, nodeID int64, req *internalpb.SyncFileResourceRequest) (*commonpb.Status, error)
-	ClearReadTaskQueue(ctx context.Context, nodeID int64, req *internalpb.ClearReadTaskQueueRequest) (*internalpb.ClearReadTaskQueueResponse, error)
 	ComputePhraseMatchSlop(ctx context.Context, nodeID int64, req *querypb.ComputePhraseMatchSlopRequest) (*querypb.ComputePhraseMatchSlopResponse, error)
 	Start()
 	Stop()
@@ -123,106 +111,6 @@ func (c *QueryCluster) updateLoop() {
 	}
 }
 
-func (c *QueryCluster) LoadSegments(ctx context.Context, nodeID int64, req *querypb.LoadSegmentsRequest) (*commonpb.Status, error) {
-	var status *commonpb.Status
-	var err error
-	err1 := c.send(ctx, nodeID, func(cli types.QueryNodeClient) {
-		req = proto.Clone(req).(*querypb.LoadSegmentsRequest)
-		req.Base.TargetID = nodeID
-		status, err = cli.LoadSegments(ctx, req)
-	})
-	if err1 != nil {
-		return nil, err1
-	}
-	return status, err
-}
-
-func (c *QueryCluster) WatchDmChannels(ctx context.Context, nodeID int64, req *querypb.WatchDmChannelsRequest) (*commonpb.Status, error) {
-	var status *commonpb.Status
-	var err error
-	err1 := c.send(ctx, nodeID, func(cli types.QueryNodeClient) {
-		req := proto.Clone(req).(*querypb.WatchDmChannelsRequest)
-		req.Base.TargetID = nodeID
-		status, err = cli.WatchDmChannels(ctx, req)
-	})
-	if err1 != nil {
-		return nil, err1
-	}
-	return status, err
-}
-
-func (c *QueryCluster) UnsubDmChannel(ctx context.Context, nodeID int64, req *querypb.UnsubDmChannelRequest) (*commonpb.Status, error) {
-	var status *commonpb.Status
-	var err error
-	err1 := c.send(ctx, nodeID, func(cli types.QueryNodeClient) {
-		req := proto.Clone(req).(*querypb.UnsubDmChannelRequest)
-		req.Base.TargetID = nodeID
-		status, err = cli.UnsubDmChannel(ctx, req)
-	})
-	if err1 != nil {
-		return nil, err1
-	}
-	return status, err
-}
-
-func (c *QueryCluster) ReleaseSegments(ctx context.Context, nodeID int64, req *querypb.ReleaseSegmentsRequest) (*commonpb.Status, error) {
-	var status *commonpb.Status
-	var err error
-	err1 := c.send(ctx, nodeID, func(cli types.QueryNodeClient) {
-		req := proto.Clone(req).(*querypb.ReleaseSegmentsRequest)
-		req.Base.TargetID = nodeID
-		status, err = cli.ReleaseSegments(ctx, req)
-	})
-	if err1 != nil {
-		return nil, err1
-	}
-	return status, err
-}
-
-func (c *QueryCluster) LoadPartitions(ctx context.Context, nodeID int64, req *querypb.LoadPartitionsRequest) (*commonpb.Status, error) {
-	var status *commonpb.Status
-	var err error
-	err1 := c.send(ctx, nodeID, func(cli types.QueryNodeClient) {
-		req := proto.Clone(req).(*querypb.LoadPartitionsRequest)
-		req.Base.TargetID = nodeID
-		status, err = cli.LoadPartitions(ctx, req)
-	})
-	if err1 != nil {
-		return nil, err1
-	}
-	return status, err
-}
-
-func (c *QueryCluster) ReleasePartitions(ctx context.Context, nodeID int64, req *querypb.ReleasePartitionsRequest) (*commonpb.Status, error) {
-	var status *commonpb.Status
-	var err error
-	err1 := c.send(ctx, nodeID, func(cli types.QueryNodeClient) {
-		req := proto.Clone(req).(*querypb.ReleasePartitionsRequest)
-		req.Base.TargetID = nodeID
-		status, err = cli.ReleasePartitions(ctx, req)
-	})
-	if err1 != nil {
-		return nil, err1
-	}
-	return status, err
-}
-
-func (c *QueryCluster) GetDataDistribution(ctx context.Context, nodeID int64, req *querypb.GetDataDistributionRequest) (*querypb.GetDataDistributionResponse, error) {
-	var resp *querypb.GetDataDistributionResponse
-	var err error
-	err1 := c.send(ctx, nodeID, func(cli types.QueryNodeClient) {
-		req := proto.Clone(req).(*querypb.GetDataDistributionRequest)
-		req.Base = &commonpb.MsgBase{
-			TargetID: nodeID,
-		}
-		resp, err = cli.GetDataDistribution(ctx, req)
-	})
-	if err1 != nil {
-		return nil, err1
-	}
-	return resp, err
-}
-
 func (c *QueryCluster) GetFeatureUsage(ctx context.Context, nodeID int64, req *internalpb.GetFeatureUsageRequest) (*internalpb.GetFeatureUsageResponse, error) {
 	var (
 		resp *internalpb.GetFeatureUsageResponse
@@ -244,22 +132,6 @@ func (c *QueryCluster) GetMetrics(ctx context.Context, nodeID int64, req *milvus
 	)
 	err1 := c.send(ctx, nodeID, func(cli types.QueryNodeClient) {
 		resp, err = cli.GetMetrics(ctx, req)
-	})
-	if err1 != nil {
-		return nil, err1
-	}
-	return resp, err
-}
-
-func (c *QueryCluster) SyncDistribution(ctx context.Context, nodeID int64, req *querypb.SyncDistributionRequest) (*commonpb.Status, error) {
-	var (
-		resp *commonpb.Status
-		err  error
-	)
-	err1 := c.send(ctx, nodeID, func(cli types.QueryNodeClient) {
-		req := proto.Clone(req).(*querypb.SyncDistributionRequest)
-		req.Base.TargetID = nodeID
-		resp, err = cli.SyncDistribution(ctx, req)
 	})
 	if err1 != nil {
 		return nil, err1
@@ -296,21 +168,6 @@ func (c *QueryCluster) RunAnalyzer(ctx context.Context, nodeID int64, req *query
 	return resp, err
 }
 
-func (c *QueryCluster) ValidateAnalyzer(ctx context.Context, nodeID int64, req *querypb.ValidateAnalyzerRequest) (*querypb.ValidateAnalyzerResponse, error) {
-	var (
-		resp *querypb.ValidateAnalyzerResponse
-		err  error
-	)
-
-	sendErr := c.send(ctx, nodeID, func(cli types.QueryNodeClient) {
-		resp, err = cli.ValidateAnalyzer(ctx, req)
-	})
-	if sendErr != nil {
-		return nil, sendErr
-	}
-	return resp, err
-}
-
 func (c *QueryCluster) SyncFileResource(ctx context.Context, nodeID int64, req *internalpb.SyncFileResourceRequest) (*commonpb.Status, error) {
 	var (
 		resp *commonpb.Status
@@ -319,22 +176,6 @@ func (c *QueryCluster) SyncFileResource(ctx context.Context, nodeID int64, req *
 
 	err1 := c.send(ctx, nodeID, func(cli types.QueryNodeClient) {
 		resp, err = cli.SyncFileResource(ctx, req)
-	})
-	if err1 != nil {
-		return nil, err1
-	}
-	return resp, err
-}
-
-func (c *QueryCluster) ClearReadTaskQueue(ctx context.Context, nodeID int64, req *internalpb.ClearReadTaskQueueRequest) (*internalpb.ClearReadTaskQueueResponse, error) {
-	var (
-		resp *internalpb.ClearReadTaskQueueResponse
-		err  error
-	)
-
-	req = proto.Clone(req).(*internalpb.ClearReadTaskQueueRequest)
-	err1 := c.send(ctx, nodeID, func(cli types.QueryNodeClient) {
-		resp, err = cli.ClearReadTaskQueue(ctx, req)
 	})
 	if err1 != nil {
 		return nil, err1

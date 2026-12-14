@@ -48,6 +48,9 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	sharedsnapshot "github.com/milvus-io/milvus/pkg/v3/snapshotio"
+	snapshotformat "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
+	"github.com/milvus-io/milvus/pkg/v3/storagev2"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec/specutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/stage"
@@ -477,6 +480,40 @@ func getManifestHandle(
 		return nil, merr.Wrap(err, "inject extfs")
 	}
 	return openManifest(ctx, manifest, cProperties, timing)
+}
+
+// ReadManifestFiles opens the pinned StorageV3 manifest revision through the
+// server transaction path (retaining process-wide manifestFFI CGO limits,
+// stage-aware Talon properties, recorded manifest size, and read metrics) and
+// projects its paths into Go-owned inventory before freeing the native handle.
+func ReadManifestFiles(ctx context.Context, manifestPath string, config *indexpb.StorageConfig) (*snapshotformat.NativeManifestFiles, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	base, version, err := UnmarshalManifestPath(manifestPath)
+	if err != nil {
+		return nil, merr.WrapErrDataIntegrity(err, "invalid manifest descriptor")
+	}
+	if base == "" || version < 0 {
+		return nil, merr.WrapErrDataIntegrityMsg("manifest inventory requires a base and pinned revision")
+	}
+	if version == ManifestEarliest {
+		return &snapshotformat.NativeManifestFiles{}, nil
+	}
+	manifest, err := getManifestHandle(ctx, manifestPath, config, ExternalSpecContext{}, nil)
+	if err != nil {
+		return nil, err
+	}
+	if manifest == nil {
+		return nil, merr.WrapErrDataIntegrityMsg("manifest inventory returned nil handle")
+	}
+	defer C.loon_manifest_destroy(manifest)
+	files, err := sharedsnapshot.ProjectNativeManifestFiles(unsafe.Pointer(manifest), manifestPath)
+	if err != nil {
+		return nil, err
+	}
+	files.ManifestFile = storagev2.ManifestObjectPath(base, version)
+	return files, nil
 }
 
 // Ensure FFIPackedReader implements array.RecordReader interface

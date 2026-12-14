@@ -1498,12 +1498,31 @@ using column_index_t = uint32_t;
 class RowType final {
  public:
     RowType(std::vector<std::string>&& names,
-            std::vector<milvus::DataType>&& types)
-        : names_(std::move(names)), columns_types_(std::move(types)) {
+            std::vector<milvus::DataType>&& types,
+            std::vector<milvus::DataType>&& element_types = {})
+        : names_(std::move(names)),
+          columns_types_(std::move(types)),
+          columns_element_types_(std::move(element_types)) {
         AssertInfo(names_.size() == columns_types_.size(),
                    "Name count:{} and column count:{} must be the same",
                    names_.size(),
                    columns_types_.size());
+
+        if (columns_element_types_.empty()) {
+            columns_element_types_.resize(columns_types_.size(),
+                                          milvus::DataType::NONE);
+        }
+        AssertInfo(columns_element_types_.size() == columns_types_.size(),
+                   "Element type count:{} and column count:{} must be the same",
+                   columns_element_types_.size(),
+                   columns_types_.size());
+        for (size_t i = 0; i < columns_types_.size(); ++i) {
+            if (columns_types_[i] == milvus::DataType::ARRAY) {
+                AssertInfo(columns_element_types_[i] != milvus::DataType::NONE,
+                           "ARRAY column {} must specify an element type",
+                           names_[i]);
+            }
+        }
     };
 
     static const std::shared_ptr<const RowType> None;
@@ -1530,6 +1549,11 @@ class RowType final {
         return columns_types_.at(idx);
     }
 
+    milvus::DataType
+    column_element_type(uint32_t idx) const {
+        return columns_element_types_.at(idx);
+    }
+
     size_t
     column_count() const {
         return names_.size();
@@ -1538,6 +1562,7 @@ class RowType final {
  private:
     const std::vector<std::string> names_;
     const std::vector<milvus::DataType> columns_types_;
+    std::vector<milvus::DataType> columns_element_types_;
 };
 
 using RowTypePtr = std::shared_ptr<const RowType>;

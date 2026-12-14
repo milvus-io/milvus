@@ -26,9 +26,11 @@
 #include "index/Families.h"
 #include "index/Meta.h"
 #include "index/scalar/bitmap/BitmapIndexArtifact.h"
+#include "index/scalar/bsi/BitSlicedIndexArtifact.h"
 #include "monitor/Monitor.h"
 #include "index/scalar/spatial/RTreeIndexReader.h"
 #include "storage/EntryStreamUtils.h"
+#include "storage/LoadScheduling.h"
 #include "storage/AsyncLoadExecutor.h"
 #include "storage/IndexEntryReader.h"
 #include "storage/IndexEntryEncryptedLocalWriter.h"
@@ -248,7 +250,7 @@ class IndexMetadataContextTest : public ::testing::Test {
                         *source);
                 };
                 folly::coro::blockingWait(folly::coro::co_withExecutor(
-                    storage::ResolveAsyncLoadExecutor(
+                    storage::ResolveLoadExecutor(
                         {},
                         ctx.runtime_load_priority.value_or(0) != 0
                             ? proto::common::LoadPriority::LOW
@@ -315,7 +317,7 @@ TEST_F(IndexMetadataContextTest, LowPriorityMetadataWaitIsCancellable) {
                          << packed << "/" << resource_only);
             fixture.context.use_async_load = true;
             auto held = folly::coro::blockingWait(budget.AcquireAsync(
-                {0, 1}, storage::LoadAdmissionPriority::High));
+                {0, 1}, storage::LoadSchedulingPriority::High));
             folly::CancellationSource cancel;
             OpContext ctx(cancel.getToken());
             ctx.runtime_load_priority = 1;
@@ -485,7 +487,7 @@ TEST(LegacyLoadResourceTest, SegmentMetadataPreservesFileAwareEstimates) {
                 };
                 expected =
                     folly::coro::blockingWait(folly::coro::co_withExecutor(
-                        storage::ResolveAsyncLoadExecutor(
+                        storage::ResolveLoadExecutor(
                             {}, proto::common::LoadPriority::HIGH),
                         estimate()));
                 EXPECT_GT(expected.max_memory_cost, generic.max_memory_cost);
@@ -614,7 +616,7 @@ TEST(LegacyHybridResourceEstimate, ResolvesPersistedChildType) {
                                     *source);
                         };
                         folly::coro::blockingWait(folly::coro::co_withExecutor(
-                            storage::ResolveAsyncLoadExecutor(
+                            storage::ResolveLoadExecutor(
                                 {}, proto::common::LoadPriority::HIGH),
                             estimate()));
                     } else {
@@ -945,6 +947,67 @@ TEST(ScalarIndexV3ResourceTest, RTreeSaturationDoesNotEnableSharedScratch) {
     EXPECT_EQ(resources.request.final_memory_cost,
               std::numeric_limits<uint64_t>::max());
     EXPECT_FALSE(resources.overhead.has_value());
+}
+
+// A bit-sliced index is a packed V3 file for every scalar index engine
+// version, and it is loaded on the heap whether or not mmap is requested.
+TEST(ScalarIndexV3ResourceTest, BsiReservesHeapOnly) {
+    ResourceFixture fixture;
+    constexpr int64_t rows = 100003;
+    const auto bitmap_bytes = TargetBitmap(rows).size_in_bytes();
+    std::map<std::string, std::vector<uint8_t>> entries;
+    entries.emplace(std::string(bsi_format::kExistenceEntry),
+                    std::vector<uint8_t>(bitmap_bytes));
+    for (size_t slice = 0; slice < 3; ++slice) {
+        entries.emplace(bsi_format::SliceEntryName(slice),
+                        std::vector<uint8_t>(bitmap_bytes));
+    }
+    const auto path = fixture.WritePacked(entries);
+    const auto size = fixture.Size(path);
+    ASSERT_GE(size, 4 * bitmap_bytes);
+    const std::map<std::string, std::string> low_version{
+        {INDEX_TYPE, BSI_INDEX_TYPE}, {SCALAR_INDEX_ENGINE_VERSION, "1"}};
+    for (const bool async : {false, true}) {
+        fixture.context.use_async_load = async;
+        const auto expected =
+            ScalarIndexFileLoadResource(DataType::INT64,
+                                        size,
+                                        V3Params(BSI_INDEX_TYPE),
+                                        false,
+                                        rows,
+                                        {path},
+                                        fixture.context)
+                .request;
+        EXPECT_EQ(expected.final_memory_cost,
+                  size + kScalarIndexFixedResidentBytes);
+        EXPECT_EQ(expected.final_disk_cost, 0);
+        EXPECT_EQ(expected.max_disk_cost, 0);
+        EXPECT_GE(expected.max_memory_cost, size + 2 * bitmap_bytes);
+        EXPECT_FALSE(expected.has_raw_data);
+        for (const bool mmap : {false, true}) {
+            for (const auto& params : {V3Params(BSI_INDEX_TYPE), low_version}) {
+                SCOPED_TRACE(::testing::Message()
+                             << "async=" << async << ", mmap=" << mmap
+                             << ", version="
+                             << params.at(SCALAR_INDEX_ENGINE_VERSION));
+                const auto request =
+                    ScalarIndexFileLoadResource(DataType::INT64,
+                                                size,
+                                                params,
+                                                mmap,
+                                                rows,
+                                                {path},
+                                                fixture.context)
+                        .request;
+                EXPECT_EQ(request.final_memory_cost,
+                          expected.final_memory_cost);
+                EXPECT_EQ(request.final_disk_cost, expected.final_disk_cost);
+                EXPECT_EQ(request.max_memory_cost, expected.max_memory_cost);
+                EXPECT_EQ(request.max_disk_cost, expected.max_disk_cost);
+                EXPECT_FALSE(request.has_raw_data);
+            }
+        }
+    }
 }
 
 TEST(ScalarIndexV3ResourceTest, BitmapFallbackReservesDenseState) {

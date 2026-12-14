@@ -57,7 +57,7 @@ func getVarFieldLength(fieldSchema *schemapb.FieldSchema, policy getVariableFiel
 	}
 
 	switch fieldSchema.DataType {
-	case schemapb.DataType_VarChar:
+	case schemapb.DataType_VarChar, schemapb.DataType_Blob:
 		maxLengthPerRowValue, ok := paramsMap[common.MaxLengthKey]
 		if !ok {
 			return 0, merr.WrapErrParameterMissingMsg("the max_length was not specified, field type is %s", fieldSchema.DataType.String())
@@ -114,22 +114,6 @@ func ValidateTextRequiresStorageV3(schema *schemapb.CollectionSchema, storageV3E
 	return nil
 }
 
-// AllowGrowingSourceFlush returns whether insert payload for the schema may try
-// flushing from QueryNode growing source when available.
-func AllowGrowingSourceFlush(schema *schemapb.CollectionSchema, storageV3Enabled bool, enableGrowingSourceFlush bool) bool {
-	if !storageV3Enabled {
-		return false
-	}
-	return enableGrowingSourceFlush
-}
-
-// UseGrowingSourceFlush is kept for compatibility. Prefer
-// AllowGrowingSourceFlush for new code to avoid implying the source choice is
-// mandatory.
-func UseGrowingSourceFlush(schema *schemapb.CollectionSchema, storageV3Enabled bool, enableGrowingSourceFlush bool) bool {
-	return AllowGrowingSourceFlush(schema, storageV3Enabled, enableGrowingSourceFlush)
-}
-
 // EstimateSizePerRecord returns the estimate size of a record in a collection
 func EstimateSizePerRecord(schema *schemapb.CollectionSchema) (int, error) {
 	return estimateSizeBy(schema, customPolicy)
@@ -156,7 +140,7 @@ func estimateSizeBy(schema *schemapb.CollectionSchema, policy getVariableFieldLe
 			res += 4
 		case schemapb.DataType_Int64, schemapb.DataType_Double, schemapb.DataType_Timestamptz:
 			res += 8
-		case schemapb.DataType_VarChar, schemapb.DataType_Text, schemapb.DataType_Array, schemapb.DataType_JSON, schemapb.DataType_Geometry:
+		case schemapb.DataType_VarChar, schemapb.DataType_Text, schemapb.DataType_Blob, schemapb.DataType_Array, schemapb.DataType_JSON, schemapb.DataType_Geometry:
 			maxLengthPerRow, err := getVarFieldLength(fs, policy)
 			if err != nil {
 				return 0, err
@@ -580,6 +564,20 @@ func (helper *SchemaHelper) GetStructArrayFieldFromName(fieldName string) *schem
 	return nil
 }
 
+// HasStructArrayField also recognizes older schemas with only flattened children.
+func (helper *SchemaHelper) HasStructArrayField(name string) bool {
+	if helper.GetStructArrayFieldFromName(name) != nil {
+		return true
+	}
+	prefix := name + "["
+	for _, field := range helper.schema.GetFields() {
+		if strings.HasPrefix(field.GetName(), prefix) && strings.HasSuffix(field.GetName(), "]") {
+			return true
+		}
+	}
+	return false
+}
+
 func (helper *SchemaHelper) IsFieldTextMatchEnabled(fieldId int64) bool {
 	field, err := helper.GetFieldFromID(fieldId)
 	if err != nil {
@@ -773,6 +771,19 @@ func IsTimestamptzType(dataType schemapb.DataType) bool {
 	return dataType == schemapb.DataType_Timestamptz
 }
 
+func IsBlobType(dataType schemapb.DataType) bool {
+	return dataType == schemapb.DataType_Blob
+}
+
+func HasBlobField(schema *schemapb.CollectionSchema) bool {
+	for _, field := range schema.GetFields() {
+		if IsBlobType(field.GetDataType()) {
+			return true
+		}
+	}
+	return false
+}
+
 func IsArrayType(dataType schemapb.DataType) bool {
 	return dataType == schemapb.DataType_Array
 }
@@ -829,7 +840,7 @@ func IsArrayContainStringElementType(dataType schemapb.DataType, elementType sch
 }
 
 func IsVariableDataType(dataType schemapb.DataType) bool {
-	return IsStringType(dataType) || IsArrayType(dataType) || IsJSONType(dataType) || IsVectorArrayType(dataType) || IsGeometryType(dataType)
+	return IsStringType(dataType) || IsArrayType(dataType) || IsJSONType(dataType) || IsVectorArrayType(dataType) || IsGeometryType(dataType) || IsBlobType(dataType)
 }
 
 func IsPrimitiveType(dataType schemapb.DataType) bool {
@@ -841,160 +852,171 @@ func IsPrimitiveType(dataType schemapb.DataType) bool {
 func PrepareResultFieldData(sample []*schemapb.FieldData, topK int64) []*schemapb.FieldData {
 	result := make([]*schemapb.FieldData, 0, len(sample))
 	for _, fieldData := range sample {
-		fd := &schemapb.FieldData{
-			Type:      fieldData.Type,
-			FieldName: fieldData.FieldName,
-			FieldId:   fieldData.FieldId,
-			IsDynamic: fieldData.IsDynamic,
+		result = append(result, PrepareFieldData(fieldData, topK, -1))
+	}
+	return result
+}
+
+// PrepareFieldData preallocates one destination FieldData matching fieldData's layout.
+// For compact nullable vector columns, a non-negative vectorRows supplies the exact
+// valid vector count to reserve without rescanning fieldData's full validity mask.
+func PrepareFieldData(fieldData *schemapb.FieldData, topK, vectorRows int64) *schemapb.FieldData {
+	fd := &schemapb.FieldData{
+		Type:      fieldData.Type,
+		FieldName: fieldData.FieldName,
+		FieldId:   fieldData.FieldId,
+		IsDynamic: fieldData.IsDynamic,
+	}
+	switch fieldType := fieldData.Field.(type) {
+	case *schemapb.FieldData_Scalars:
+		scalarField := fieldData.GetScalars()
+		scalar := &schemapb.FieldData_Scalars{
+			Scalars: &schemapb.ScalarField{},
 		}
-		switch fieldType := fieldData.Field.(type) {
-		case *schemapb.FieldData_Scalars:
-			scalarField := fieldData.GetScalars()
-			scalar := &schemapb.FieldData_Scalars{
-				Scalars: &schemapb.ScalarField{},
+		switch fieldType.Scalars.Data.(type) {
+		case *schemapb.ScalarField_BoolData:
+			scalar.Scalars.Data = &schemapb.ScalarField_BoolData{
+				BoolData: &schemapb.BoolArray{
+					Data: make([]bool, 0, topK),
+				},
 			}
-			switch fieldType.Scalars.Data.(type) {
-			case *schemapb.ScalarField_BoolData:
-				scalar.Scalars.Data = &schemapb.ScalarField_BoolData{
-					BoolData: &schemapb.BoolArray{
-						Data: make([]bool, 0, topK),
-					},
-				}
-			case *schemapb.ScalarField_IntData:
-				scalar.Scalars.Data = &schemapb.ScalarField_IntData{
-					IntData: &schemapb.IntArray{
-						Data: make([]int32, 0, topK),
-					},
-				}
-			case *schemapb.ScalarField_LongData:
-				scalar.Scalars.Data = &schemapb.ScalarField_LongData{
-					LongData: &schemapb.LongArray{
-						Data: make([]int64, 0, topK),
-					},
-				}
-			case *schemapb.ScalarField_TimestamptzData:
-				scalar.Scalars.Data = &schemapb.ScalarField_TimestamptzData{
-					TimestamptzData: &schemapb.TimestamptzArray{
-						Data: make([]int64, 0, topK),
-					},
-				}
-			case *schemapb.ScalarField_FloatData:
-				scalar.Scalars.Data = &schemapb.ScalarField_FloatData{
-					FloatData: &schemapb.FloatArray{
-						Data: make([]float32, 0, topK),
-					},
-				}
-			case *schemapb.ScalarField_DoubleData:
-				scalar.Scalars.Data = &schemapb.ScalarField_DoubleData{
-					DoubleData: &schemapb.DoubleArray{
-						Data: make([]float64, 0, topK),
-					},
-				}
-			case *schemapb.ScalarField_StringData:
-				scalar.Scalars.Data = &schemapb.ScalarField_StringData{
-					StringData: &schemapb.StringArray{
-						Data: make([]string, 0, topK),
-					},
-				}
-			case *schemapb.ScalarField_JsonData:
-				scalar.Scalars.Data = &schemapb.ScalarField_JsonData{
-					JsonData: &schemapb.JSONArray{
-						Data: make([][]byte, 0, topK),
-					},
-				}
-			case *schemapb.ScalarField_GeometryData:
-				scalar.Scalars.Data = &schemapb.ScalarField_GeometryData{
-					GeometryData: &schemapb.GeometryArray{
-						Data: make([][]byte, 0, topK),
-					},
-				}
-			case *schemapb.ScalarField_GeometryWktData:
-				scalar.Scalars.Data = &schemapb.ScalarField_GeometryWktData{
-					GeometryWktData: &schemapb.GeometryWktArray{
-						Data: make([]string, 0, topK),
-					},
-				}
-			case *schemapb.ScalarField_ArrayData:
-				scalar.Scalars.Data = &schemapb.ScalarField_ArrayData{
-					ArrayData: &schemapb.ArrayArray{
-						Data:        make([]*schemapb.ScalarField, 0, topK),
-						ElementType: scalarField.GetArrayData().GetElementType(),
-					},
-				}
+		case *schemapb.ScalarField_IntData:
+			scalar.Scalars.Data = &schemapb.ScalarField_IntData{
+				IntData: &schemapb.IntArray{
+					Data: make([]int32, 0, topK),
+				},
 			}
-			fd.Field = scalar
-		case *schemapb.FieldData_Vectors:
-			vectorField := fieldData.GetVectors()
-			dim := vectorField.GetDim()
-			// A compact nullable vector column holds a payload only for its
-			// valid rows, which may be none, so reserve for the valid share
-			// of the sample.
-			rows := topK
-			if IsCompactNullableVectorFieldData(fieldData) {
+		case *schemapb.ScalarField_LongData:
+			scalar.Scalars.Data = &schemapb.ScalarField_LongData{
+				LongData: &schemapb.LongArray{
+					Data: make([]int64, 0, topK),
+				},
+			}
+		case *schemapb.ScalarField_TimestamptzData:
+			scalar.Scalars.Data = &schemapb.ScalarField_TimestamptzData{
+				TimestamptzData: &schemapb.TimestamptzArray{
+					Data: make([]int64, 0, topK),
+				},
+			}
+		case *schemapb.ScalarField_FloatData:
+			scalar.Scalars.Data = &schemapb.ScalarField_FloatData{
+				FloatData: &schemapb.FloatArray{
+					Data: make([]float32, 0, topK),
+				},
+			}
+		case *schemapb.ScalarField_DoubleData:
+			scalar.Scalars.Data = &schemapb.ScalarField_DoubleData{
+				DoubleData: &schemapb.DoubleArray{
+					Data: make([]float64, 0, topK),
+				},
+			}
+		case *schemapb.ScalarField_StringData:
+			scalar.Scalars.Data = &schemapb.ScalarField_StringData{
+				StringData: &schemapb.StringArray{
+					Data: make([]string, 0, topK),
+				},
+			}
+		case *schemapb.ScalarField_JsonData:
+			scalar.Scalars.Data = &schemapb.ScalarField_JsonData{
+				JsonData: &schemapb.JSONArray{
+					Data: make([][]byte, 0, topK),
+				},
+			}
+		case *schemapb.ScalarField_GeometryData:
+			scalar.Scalars.Data = &schemapb.ScalarField_GeometryData{
+				GeometryData: &schemapb.GeometryArray{
+					Data: make([][]byte, 0, topK),
+				},
+			}
+		case *schemapb.ScalarField_GeometryWktData:
+			scalar.Scalars.Data = &schemapb.ScalarField_GeometryWktData{
+				GeometryWktData: &schemapb.GeometryWktArray{
+					Data: make([]string, 0, topK),
+				},
+			}
+		case *schemapb.ScalarField_ArrayData:
+			scalar.Scalars.Data = &schemapb.ScalarField_ArrayData{
+				ArrayData: &schemapb.ArrayArray{
+					Data:        make([]*schemapb.ScalarField, 0, topK),
+					ElementType: scalarField.GetArrayData().GetElementType(),
+				},
+			}
+		}
+		fd.Field = scalar
+	case *schemapb.FieldData_Vectors:
+		vectorField := fieldData.GetVectors()
+		dim := vectorField.GetDim()
+		// A compact nullable vector column holds a payload only for its
+		// valid rows, which may be none, so reserve for the valid share
+		// of the sample.
+		rows := topK
+		if IsCompactNullableVectorFieldData(fieldData) {
+			if vectorRows >= 0 {
+				rows = vectorRows
+			} else {
 				validData := GetFieldDataValidData(fieldData)
 				valid := int64(len(validData) - lo.Count(validData, false))
 				rows = (topK*valid + int64(len(validData)) - 1) / int64(len(validData))
 			}
-			vectors := &schemapb.FieldData_Vectors{
-				Vectors: &schemapb.VectorField{
-					Dim: dim,
+		}
+		vectors := &schemapb.FieldData_Vectors{
+			Vectors: &schemapb.VectorField{
+				Dim: dim,
+			},
+		}
+		switch fieldType.Vectors.Data.(type) {
+		case *schemapb.VectorField_FloatVector:
+			vectors.Vectors.Data = &schemapb.VectorField_FloatVector{
+				FloatVector: &schemapb.FloatArray{
+					Data: make([]float32, 0, dim*rows),
 				},
 			}
-			switch fieldType.Vectors.Data.(type) {
-			case *schemapb.VectorField_FloatVector:
-				vectors.Vectors.Data = &schemapb.VectorField_FloatVector{
-					FloatVector: &schemapb.FloatArray{
-						Data: make([]float32, 0, dim*rows),
-					},
-				}
-			case *schemapb.VectorField_Float16Vector:
-				vectors.Vectors.Data = &schemapb.VectorField_Float16Vector{
-					Float16Vector: make([]byte, 0, rows*dim*2),
-				}
-			case *schemapb.VectorField_Bfloat16Vector:
-				vectors.Vectors.Data = &schemapb.VectorField_Bfloat16Vector{
-					Bfloat16Vector: make([]byte, 0, rows*dim*2),
-				}
-			case *schemapb.VectorField_BinaryVector:
-				vectors.Vectors.Data = &schemapb.VectorField_BinaryVector{
-					BinaryVector: make([]byte, 0, rows*dim/8),
-				}
-			case *schemapb.VectorField_SparseFloatVector:
-				vectors.Vectors.Data = &schemapb.VectorField_SparseFloatVector{
-					SparseFloatVector: &schemapb.SparseFloatArray{
-						// dim to be updated when appending data.
-						Dim:      0,
-						Contents: make([][]byte, 0, rows),
-					},
-				}
-				vectors.Vectors.Dim = 0
-			case *schemapb.VectorField_Int8Vector:
-				vectors.Vectors.Data = &schemapb.VectorField_Int8Vector{
-					Int8Vector: make([]byte, 0, rows*dim),
-				}
-			case *schemapb.VectorField_VectorArray:
-				vectors.Vectors.Data = &schemapb.VectorField_VectorArray{
-					VectorArray: &schemapb.VectorArray{
-						Dim:         vectorField.GetVectorArray().GetDim(),
-						ElementType: vectorField.GetVectorArray().GetElementType(),
-						Data:        make([]*schemapb.VectorField, 0, topK),
-					},
-				}
+		case *schemapb.VectorField_Float16Vector:
+			vectors.Vectors.Data = &schemapb.VectorField_Float16Vector{
+				Float16Vector: make([]byte, 0, rows*dim*2),
 			}
-			fd.Field = vectors
-		case *schemapb.FieldData_StructArrays:
-			fd.Field = &schemapb.FieldData_StructArrays{
-				StructArrays: &schemapb.StructArrayField{
-					Fields: PrepareResultFieldData(fieldData.GetStructArrays().GetFields(), topK),
+		case *schemapb.VectorField_Bfloat16Vector:
+			vectors.Vectors.Data = &schemapb.VectorField_Bfloat16Vector{
+				Bfloat16Vector: make([]byte, 0, rows*dim*2),
+			}
+		case *schemapb.VectorField_BinaryVector:
+			vectors.Vectors.Data = &schemapb.VectorField_BinaryVector{
+				BinaryVector: make([]byte, 0, rows*dim/8),
+			}
+		case *schemapb.VectorField_SparseFloatVector:
+			vectors.Vectors.Data = &schemapb.VectorField_SparseFloatVector{
+				SparseFloatVector: &schemapb.SparseFloatArray{
+					// dim to be updated when appending data.
+					Dim:      0,
+					Contents: make([][]byte, 0, rows),
+				},
+			}
+			vectors.Vectors.Dim = 0
+		case *schemapb.VectorField_Int8Vector:
+			vectors.Vectors.Data = &schemapb.VectorField_Int8Vector{
+				Int8Vector: make([]byte, 0, rows*dim),
+			}
+		case *schemapb.VectorField_VectorArray:
+			vectors.Vectors.Data = &schemapb.VectorField_VectorArray{
+				VectorArray: &schemapb.VectorArray{
+					Dim:         vectorField.GetVectorArray().GetDim(),
+					ElementType: vectorField.GetVectorArray().GetElementType(),
+					Data:        make([]*schemapb.VectorField, 0, topK),
 				},
 			}
 		}
-		if len(GetFieldDataValidData(fieldData)) > 0 {
-			SetFieldDataValidData(fd, make([]bool, 0, topK))
+		fd.Field = vectors
+	case *schemapb.FieldData_StructArrays:
+		fd.Field = &schemapb.FieldData_StructArrays{
+			StructArrays: &schemapb.StructArrayField{
+				Fields: PrepareResultFieldData(fieldData.GetStructArrays().GetFields(), topK),
+			},
 		}
-		result = append(result, fd)
 	}
-	return result
+	if len(GetFieldDataValidData(fieldData)) > 0 {
+		SetFieldDataValidData(fd, make([]bool, 0, topK))
+	}
+	return fd
 }
 
 // PresizeAppendFieldData returns the destination columns for AppendFieldData

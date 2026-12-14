@@ -893,6 +893,44 @@ func (c *Checker) checkGC(job CopySegmentJob) {
 		job.GetState() != datapb.CopySegmentJobState_CopySegmentJobFailed {
 		return
 	}
+	// Retry releasing any lingering snapshot pin if the initial unpin failed
+	// or DataCoord restarted after persisting the terminal state. Already-released
+	// pins fast-path out in memory without writing to catalog.
+	if job.GetPinId() > 0 && c.SnapshotSource != nil {
+		if unpinCollID, unpinName, remaining, err := c.SnapshotSource.UnpinSnapshot(c.Ctx, job.GetPinId()); err != nil {
+			if c.SnapshotSource.IsPinActive(job.GetPinId()) {
+				mlog.Warn(c.Ctx, "failed to unpin active source snapshot pin for terminal job, will retry on next tick",
+					mlog.FieldJobID(job.GetJobId()),
+					mlog.Int64("pinID", job.GetPinId()),
+					mlog.Int64("sourceCollectionID", job.GetSourceCollectionId()),
+					mlog.String("snapshot", job.GetSnapshotName()),
+					mlog.Err(err))
+				return
+			}
+			mlog.Warn(c.Ctx, "failed to unpin expired or missing source snapshot pin for terminal job, continuing GC",
+				mlog.FieldJobID(job.GetJobId()),
+				mlog.Int64("pinID", job.GetPinId()),
+				mlog.Int64("sourceCollectionID", job.GetSourceCollectionId()),
+				mlog.String("snapshot", job.GetSnapshotName()),
+				mlog.Err(err))
+		} else if unpinName != "" {
+			SetSnapshotActivePinsGauge(unpinCollID, unpinName, remaining)
+			mlog.Info(c.Ctx, "unpinned source snapshot for terminal job on checker retry",
+				mlog.FieldJobID(job.GetJobId()),
+				mlog.Int64("pinID", job.GetPinId()),
+				mlog.Int64("sourceCollectionID", job.GetSourceCollectionId()),
+				mlog.String("snapshot", job.GetSnapshotName()),
+				mlog.Int("remainingPins", remaining))
+			// Older jobs may already be past their deadline when the pin is released.
+			if c.CopyMeta != nil {
+				if err := c.CopyMeta.UpdateJob(c.Ctx, job.GetJobId(), UpdateCopyJobCleanupTs()); err != nil {
+					mlog.Warn(c.Ctx, "failed to update cleanup ts after unpinning source snapshot",
+						mlog.FieldJobID(job.GetJobId()), mlog.Err(err))
+				}
+			}
+			return
+		}
+	}
 	if job.(*Job).GetCreatesCollection() {
 		for _, mapping := range job.GetIdMappings() {
 			segment := c.Meta.GetSegment(c.Ctx, mapping.GetTargetSegmentId())

@@ -139,7 +139,6 @@ func (policy *SingleCompactionPolicy) TriggerSegmentSortCompaction(
 			mlog.String("state", segment.GetState().String()),
 			mlog.String("level", segment.GetLevel().String()),
 			mlog.Bool("isSorted", segment.GetIsSorted()),
-			mlog.Bool("isNamespaceSorted", segment.GetIsSortedByNamespace()),
 			mlog.Bool("isImporting", segment.GetIsImporting()),
 			mlog.Bool("isCompacting", segment.IsCompacting),
 			mlog.Bool("isInvisible", segment.GetIsInvisible()))

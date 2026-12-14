@@ -44,31 +44,7 @@ func TestNewExternalSegmentCandidate(t *testing.T) {
 	assert.Equal(t, segmentID&0xFFFFFFFF, candidate.truncatedSegmentID)
 }
 
-func TestExternalSegmentCandidate_MayPkExist(t *testing.T) {
-	segmentID := int64(100)
-	partitionID := int64(1)
-	candidate := NewExternalSegmentCandidate(segmentID, partitionID, commonpb.SegmentState_Sealed)
-
-	// Test with PK from this segment
-	virtualPK := createVirtualPK(segmentID, 42)
-	pk := storage.NewInt64PrimaryKey(virtualPK)
-	lc := storage.NewLocationsCache(pk)
-	assert.True(t, candidate.MayPkExist(lc))
-
-	// Test with PK from different segment
-	differentPK := createVirtualPK(segmentID+1, 42)
-	pk2 := storage.NewInt64PrimaryKey(differentPK)
-	lc2 := storage.NewLocationsCache(pk2)
-	assert.False(t, candidate.MayPkExist(lc2))
-
-	// Test with PK from segment 0
-	zeroPK := createVirtualPK(0, 42)
-	pk3 := storage.NewInt64PrimaryKey(zeroPK)
-	lc3 := storage.NewLocationsCache(pk3)
-	assert.False(t, candidate.MayPkExist(lc3))
-}
-
-func TestExternalSegmentCandidate_MayPkExist_LargeSegmentID(t *testing.T) {
+func TestExternalSegmentCandidate_BatchPkExist_LargeSegmentID(t *testing.T) {
 	// Test with segment ID that exceeds 32 bits
 	segmentID := int64(0x100000001) // 33-bit value, lower 32 bits = 1
 	partitionID := int64(1)
@@ -80,25 +56,25 @@ func TestExternalSegmentCandidate_MayPkExist_LargeSegmentID(t *testing.T) {
 	// Virtual PK created with truncated segment ID should match
 	virtualPK := createVirtualPK(1, 100)
 	pk := storage.NewInt64PrimaryKey(virtualPK)
-	lc := storage.NewLocationsCache(pk)
-	assert.True(t, candidate.MayPkExist(lc))
+	lc := storage.NewBatchLocationsCache([]storage.PrimaryKey{pk})
+	assert.True(t, candidate.BatchPkExist(lc)[0])
 
 	// Virtual PK created with different segment should not match
 	differentPK := createVirtualPK(2, 100)
 	pk2 := storage.NewInt64PrimaryKey(differentPK)
-	lc2 := storage.NewLocationsCache(pk2)
-	assert.False(t, candidate.MayPkExist(lc2))
+	lc2 := storage.NewBatchLocationsCache([]storage.PrimaryKey{pk2})
+	assert.False(t, candidate.BatchPkExist(lc2)[0])
 }
 
-func TestExternalSegmentCandidate_MayPkExist_VarCharPK(t *testing.T) {
+func TestExternalSegmentCandidate_BatchPkExist_VarCharPK(t *testing.T) {
 	segmentID := int64(100)
 	partitionID := int64(1)
 	candidate := NewExternalSegmentCandidate(segmentID, partitionID, commonpb.SegmentState_Sealed)
 
 	// VarChar PKs should always return false for external collections
 	pk := storage.NewVarCharPrimaryKey("test-pk")
-	lc := storage.NewLocationsCache(pk)
-	assert.False(t, candidate.MayPkExist(lc))
+	lc := storage.NewBatchLocationsCache([]storage.PrimaryKey{pk})
+	assert.False(t, candidate.BatchPkExist(lc)[0])
 }
 
 func TestExternalSegmentCandidate_BatchPkExist(t *testing.T) {
@@ -208,7 +184,6 @@ func TestExternalSegmentCandidate_CandidateInterface(t *testing.T) {
 	assert.Nil(t, candidate.Stats())
 
 	// No-op methods: should not panic
-	candidate.UpdatePkCandidate([]storage.PrimaryKey{storage.NewInt64PrimaryKey(1)})
 	candidate.Charge()
 	candidate.Refund()
 }
@@ -219,13 +194,13 @@ func TestExternalSegmentCandidate_EdgeCases(t *testing.T) {
 
 		// PK from segment 0 should match
 		pk := storage.NewInt64PrimaryKey(createVirtualPK(0, 42))
-		lc := storage.NewLocationsCache(pk)
-		assert.True(t, candidate.MayPkExist(lc))
+		lc := storage.NewBatchLocationsCache([]storage.PrimaryKey{pk})
+		assert.True(t, candidate.BatchPkExist(lc)[0])
 
 		// PK from segment 1 should not match
 		pk2 := storage.NewInt64PrimaryKey(createVirtualPK(1, 42))
-		lc2 := storage.NewLocationsCache(pk2)
-		assert.False(t, candidate.MayPkExist(lc2))
+		lc2 := storage.NewBatchLocationsCache([]storage.PrimaryKey{pk2})
+		assert.False(t, candidate.BatchPkExist(lc2)[0])
 	})
 
 	t.Run("MaxOffset", func(t *testing.T) {
@@ -235,8 +210,8 @@ func TestExternalSegmentCandidate_EdgeCases(t *testing.T) {
 		// Max 32-bit offset
 		maxOffset := int64(0xFFFFFFFF)
 		pk := storage.NewInt64PrimaryKey(createVirtualPK(segmentID, maxOffset))
-		lc := storage.NewLocationsCache(pk)
-		assert.True(t, candidate.MayPkExist(lc))
+		lc := storage.NewBatchLocationsCache([]storage.PrimaryKey{pk})
+		assert.True(t, candidate.BatchPkExist(lc)[0])
 	})
 
 	t.Run("EmptyBatch", func(t *testing.T) {

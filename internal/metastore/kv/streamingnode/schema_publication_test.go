@@ -162,10 +162,11 @@ func TestLegacyMigrationPublishesCheckpointAfterComponentBatches(t *testing.T) {
 			limit := mockey.Mock(mockey.GetMethod(store, "MaxTxnOps")).Return(2).Build()
 			defer limit.UnPatch()
 			snapshot := &metastore.WALRecoverySnapshot{
-				LegacyReplayAnchor: &streamingpb.WALCheckpoint{TimeTick: 100},
-				ConsumeCheckpoint:  &streamingpb.WALCheckpoint{Term: 1, RecoveryMagic: 2},
-				RemovedSegmentIDs:  []int64{1},
-				SegmentAssignments: map[int64]*streamingpb.SegmentAssignmentMeta{2: {SegmentId: 2}, 3: {SegmentId: 3}, 4: {SegmentId: 4}},
+				FinishLegacyMigration: true,
+				LegacyReplayAnchor:    &streamingpb.WALCheckpoint{TimeTick: 100},
+				ConsumeCheckpoint:     &streamingpb.WALCheckpoint{Term: 1, RecoveryMagic: 2, TimeTick: 1000},
+				RemovedSegmentIDs:     []int64{1},
+				SegmentAssignments:    map[int64]*streamingpb.SegmentAssignmentMeta{2: {SegmentId: 2}, 3: {SegmentId: 3}, 4: {SegmentId: 4}},
 			}
 			count := 0
 			var original func(*recoverySnapshotKV, context.Context, map[string]string, []string, ...predicates.Predicate) error

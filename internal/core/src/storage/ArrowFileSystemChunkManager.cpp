@@ -102,13 +102,7 @@ ArrowFileSystemChunkManager::Make(
             }
             ThrowArrowStorageError("CreateChunkManager", bucket, fs.status());
         }
-        // Azure historically created its client without a startup LIST.
-        // Keep the S3 probe without adding a new Azure permission requirement.
-        const bool check_connection =
-            GetStorageProperty<std::string>(
-                properties, PROPERTY_FS_CLOUD_PROVIDER) != "azure";
-        return std::make_shared<ArrowFileSystemChunkManager>(
-            *fs, bucket, root, check_connection);
+        return std::make_shared<ArrowFileSystemChunkManager>(*fs, bucket, root);
     } catch (const SegcoreError&) {
         throw;
     } catch (const std::bad_alloc&) {
@@ -123,38 +117,10 @@ ArrowFileSystemChunkManager::Make(
 ArrowFileSystemChunkManager::ArrowFileSystemChunkManager(
     milvus_storage::ArrowFileSystemPtr fs,
     std::string bucket_name,
-    std::string root_path,
-    const bool check_connection)
+    std::string root_path)
     : fs_(std::move(fs)),
       default_bucket_name_(std::move(bucket_name)),
       remote_root_path_(std::move(root_path)) {
-    if (!check_connection) {
-        return;
-    }
-    LatencyObserver observer(
-        milvus::monitor::internal_storage_request_latency_list);
-    // Keep the startup LIST probe, without enumerating the actual data prefix.
-    // allow_not_found=true would also swallow a missing bucket. In the S3 FS,
-    // an empty prefix produces ENOENT, while a failed LIST retains the backend
-    // ExtendStatusDetail (including NoSuchBucket).
-    arrow::fs::FileSelector probe;
-    probe.base_dir = remote_root_path_.empty()
-                         ? "justforconnectioncheck"
-                         : remote_root_path_ + "/justforconnectioncheck";
-    probe.allow_not_found = false;
-    auto result = fs_->GetFileInfo(probe);
-    if (!result.ok() &&
-        !(arrow::internal::ErrnoFromStatus(result.status()) == ENOENT &&
-          !milvus_storage::ExtendStatusDetail::UnwrapStatus(result.status()))) {
-        milvus::monitor::internal_storage_op_count_list_fail.Increment();
-        if (result.status().IsInvalid()) {
-            ThrowInfo(ConfigInvalid,
-                      "chunk manager startup probe: {}",
-                      result.status().ToString());
-        }
-        ThrowArrowStorageError("PreCheck", probe.base_dir, result.status());
-    }
-    milvus::monitor::internal_storage_op_count_list_suc.Increment();
 }
 
 arrow::Result<int64_t>
@@ -205,7 +171,7 @@ ArrowFileSystemChunkManager::ListWithPrefix(const std::string& filepath) {
         milvus::monitor::internal_storage_request_latency_list);
     // FileSelector lists directories, while this interface accepts a raw byte
     // prefix ("a/3" must match both "a/3" and "a/30"). List its parent and
-    // filter complete file keys. Production uses the separate bounded probe.
+    // filter complete file keys.
     arrow::fs::FileSelector selector;
     const auto slash = filepath.rfind('/');
     selector.base_dir =
