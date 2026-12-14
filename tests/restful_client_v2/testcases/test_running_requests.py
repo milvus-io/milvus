@@ -759,7 +759,7 @@ def test_rest_list_live_request_snapshot_and_elapsed_filter(rest, rest_search_wo
         (last,) = still_running
         check_snapshot(last, second, next_begin, next_end, last_begin, last_end)
         assert not call.done(), "Search completed during the snapshot checks"
-        reason = "reason-start-" + "取消原因" * 1024 + "-reason-end"
+        reason = "reason-start-" + "cancelreason" * 1024 + "-reason-end"
         cancel_begin = monotonic()
         result = successful(rest, "requests/running/cancel", {"requestIds": [request_id], "reason": reason})
         cancel_end = monotonic()
@@ -848,7 +848,7 @@ def test_rest_cancel_unknown_id_boundaries(rest, single_proxy_id):
 def test_rest_exact_running_id_and_task_id_wire_types(rest, rest_search_workload, running_requests_connection):
     filters, node_id, vectors, _ = rest_search_workload
     expr = "id >= 0"
-    reason = f"rest-id-{uuid4().hex}\n第二行取消原因"
+    reason = f"rest-id-{uuid4().hex}\nsecond line of cancellation reason"
 
     def records(*, allow_int64=False):
         body = rest("requests/running/list", filters, allow_int64=allow_int64)

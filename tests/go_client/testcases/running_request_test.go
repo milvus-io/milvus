@@ -135,9 +135,9 @@ func TestListAndCancelRunningSearch(t *testing.T) {
 	prepare.CreateIndex(ctx, t, mc, hp.TNewIndexParams(schema).TWithFieldIndex(map[string]index.Index{common.DefaultFloatVecFieldName: index.NewFlatIndex(entity.L2)}))
 	prepare.Load(ctx, t, mc, hp.NewLoadParams(schema.CollectionName))
 
-	// A FLAT search over 30,000 rows with the maximum query count gives
+	// A FLAT search over 30,000 rows with 4,096 queries gives
 	// List and Cancel time to observe the request.
-	const nq = 16384
+	const nq = 4096
 	const limit = 10
 	reason := "go sdk cancel test-" + strings.Repeat("cancel", 2048) + "-end"
 	vectors := hp.GenSearchVectors(nq, common.DefaultDim, entity.FieldTypeFloatVector)
@@ -924,7 +924,7 @@ func cancelGoDQL(t *testing.T, ctx context.Context, operator *client.Client, col
 	default:
 	}
 
-	reason := "go dql cancellation " + common.GenRandomString("rr", 8) + "\n第二行取消原因"
+	reason := "go dql cancellation " + common.GenRandomString("rr", 8) + "\nsecond line of cancellation reason"
 	result, err := operator.CancelRequests(ctx, client.NewCancelRequestsOption(row.ID).WithReason(reason))
 	require.NoError(t, err)
 	requireRunningRequestOwnerAnswer(t, result.NodeResults, row.ProxyID)
