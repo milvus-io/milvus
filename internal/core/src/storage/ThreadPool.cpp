@@ -16,21 +16,12 @@
 
 #include "ThreadPool.h"
 
-#include <cassert>
 #include <chrono>
-#include <cstdint>
-#include <list>
-#include <map>
 #include <memory>
 #include <utility>
 
-#include "folly/executors/task_queue/BlockingQueue.h"
-#include "folly/synchronization/DistributedMutex.h"
-#include "folly/synchronization/ThrottledLifoSem.h"
-
-#include "common/OpContext.h"
 #include "log/Log.h"
-#include "storage/LoadSequence.h"
+#include "storage/LoadScheduling.h"
 
 namespace milvus {
 
@@ -85,118 +76,7 @@ namespace {
 // so idle workers are reclaimed promptly like before.
 constexpr std::chrono::milliseconds kIdleThreadTimeout{2000};
 
-const folly::RequestToken kLoadSequenceToken("milvus.load_sequence");
-
-class LoadSequenceData final : public folly::RequestData {
- public:
-    explicit LoadSequenceData(uint64_t sequence) : sequence(sequence) {
-    }
-
-    bool
-    hasCallback() override {
-        return false;
-    }
-
-    const uint64_t sequence;
-};
-
-const LoadSequenceData*
-GetLoadSequence(const folly::RequestContext* context) {
-    return context == nullptr
-               ? nullptr
-               : static_cast<const LoadSequenceData*>(
-                     context->getContextData(kLoadSequenceToken));
-}
-
-class LoadSequenceQueue final
-    : public folly::BlockingQueue<folly::CPUThreadPoolExecutor::CPUTask> {
-    using Task = folly::CPUThreadPoolExecutor::CPUTask;
-
- public:
-    folly::BlockingQueueAddResult
-    add(Task&& task) override {
-        if (!task.func_) {
-            // Folly's shutdown markers follow all pending work.
-            mutex_.lock_combine([this] { ++stop_tasks_; });
-        } else {
-            // A combining thread may execute this critical section. Read the
-            // binding from the submitted task and allocate its node first.
-            const auto* binding = GetLoadSequence(task.context_.get());
-            std::list<Task> pending;
-            pending.emplace_back(std::move(task));
-            mutex_.lock_combine([this, binding, &pending] {
-                // Allocate unbound IDs in enqueue order to retain FIFO.
-                const auto sequence =
-                    binding ? binding->sequence : OpContext{}.sequence_id;
-                auto& group = ready_[sequence];
-                group.splice(group.end(), pending);
-            });
-        }
-        return available_.post();
-    }
-
-    Task
-    take() override {
-        available_.wait();
-        return Pop();
-    }
-
-    folly::Optional<Task>
-    try_take_for(std::chrono::milliseconds timeout) override {
-        if (!available_.try_wait_for(timeout)) {
-            return folly::none;
-        }
-        return Pop();
-    }
-
-    size_t
-    size() override {
-        return available_.valueGuess();
-    }
-
- private:
-    Task
-    Pop() {
-        std::list<Task> pending;
-        mutex_.lock_combine([this, &pending] {
-            if (ready_.empty()) {
-                assert(stop_tasks_ > 0);
-                --stop_tasks_;
-                return;
-            }
-            auto next = ready_.begin();
-            auto& group = next->second;
-            pending.splice(pending.end(), group, group.begin());
-            if (group.empty()) {
-                ready_.erase(next);
-            }
-        });
-        // Move the task and destroy its node outside the critical section.
-        if (pending.empty()) {
-            return Task{};
-        }
-        return std::move(pending.front());
-    }
-
-    folly::DistributedMutex mutex_;
-    std::map<uint64_t, std::list<Task>> ready_;
-    size_t stop_tasks_{0};
-    folly::ThrottledLifoSem available_;
-};
-
 }  // namespace
-
-storage::ScopedLoadSequence::ScopedLoadSequence(const OpContext* context) {
-    const auto* existing = GetLoadSequence(folly::RequestContext::get());
-    if (existing != nullptr &&
-        (context == nullptr || existing->sequence == context->sequence_id)) {
-        return;
-    }
-    const auto sequence =
-        context == nullptr ? OpContext{}.sequence_id : context->sequence_id;
-    guard_.emplace(kLoadSequenceToken,
-                   std::make_unique<LoadSequenceData>(sequence));
-}
 
 ThreadPool::ThreadPool(float thread_core_coefficient,
                        std::string name,
@@ -216,12 +96,11 @@ ThreadPool::ThreadPool(float thread_core_coefficient,
     const auto threads =
         std::pair<size_t, size_t>{static_cast<size_t>(max_threads), 1};
     auto factory = std::make_shared<folly::NamedThreadFactory>(name_);
-    executor_ = std::make_unique<folly::CPUThreadPoolExecutor>(
-        threads,
+    executor_ =
         order_loads_by_sequence
-            ? std::make_unique<LoadSequenceQueue>()
-            : folly::CPUThreadPoolExecutor::makeDefaultQueue(),
-        std::move(factory));
+            ? storage::MakeLoadPriorityExecutor(threads, std::move(factory))
+            : std::make_unique<folly::CPUThreadPoolExecutor>(
+                  threads, std::move(factory));
     // Reclaim idle workers after the same timeout the hand-rolled pool used
     // (WAIT_SECONDS=2). Use the per-instance setter rather than the global
     // folly "threadtimeout_ms" gflag: the flag is read once in the base

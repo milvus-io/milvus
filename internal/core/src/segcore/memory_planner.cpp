@@ -337,7 +337,6 @@ LoadCellBatchAsync(milvus::OpContext* op_ctx,
                    int64_t memory_limit,
                    milvus::proto::common::LoadPriority priority,
                    CellFinalizeFunc finalize_cell) {
-    storage::ScopedLoadSequence load_sequence(op_ctx);
     if (cell_specs.empty()) {
         return {};
     }
@@ -432,6 +431,7 @@ LoadCellBatchAsync(milvus::OpContext* op_ctx,
         FieldDataReadWindowBytes() >> 20);
 
     auto& pool = ThreadPools::GetThreadPool(milvus::PriorityForLoad(priority));
+    storage::ScopedLoadSequence load_sequence(op_ctx, &pool);
     auto shared_factory =
         std::make_shared<BatchReaderFactory>(std::move(reader_factory));
     auto shared_finalizer =

@@ -85,7 +85,7 @@ TEST_F(ThreadPoolTest, OrdersPendingLoadsBySequenceAndPreservesFifoTies) {
 
     std::vector<std::future<void>> tasks;
     auto submit = [&](int number, const OpContext* ctx) {
-        storage::ScopedLoadSequence sequence(ctx);
+        storage::ScopedLoadSequence sequence(ctx, &pool);
         tasks.push_back(pool.Submit([&, number] { order.push_back(number); }));
     };
     submit(3, &new_load);
@@ -94,13 +94,17 @@ TEST_F(ThreadPoolTest, OrdersPendingLoadsBySequenceAndPreservesFifoTies) {
     submit(2, &old_load);
     tasks.push_back(pool.Submit([&] { order.push_back(5); }));
 
+    // Ordinary work must not be overtaken by a later load.
+    OpContext latest;
+    submit(6, &latest);
+
     release_worker.dismiss();
     release.set_value();
     blocker.get();
     for (auto& task : tasks) {
         task.get();
     }
-    EXPECT_EQ(order, (std::vector<int>{1, 2, 3, 4, 5}));
+    EXPECT_EQ(order, (std::vector<int>{1, 2, 3, 4, 5, 6}));
 }
 
 TEST_F(ThreadPoolTest, ConcurrentProducersReuseAndDrainSequenceGroups) {
@@ -114,7 +118,8 @@ TEST_F(ThreadPoolTest, ConcurrentProducersReuseAndDrainSequenceGroups) {
         submissions.reserve(producers);
         for (int i = 0; i < producers; ++i) {
             submissions.emplace_back(std::async(std::launch::async, [&, i] {
-                storage::ScopedLoadSequence sequence(i % 2 ? &older : &newer);
+                storage::ScopedLoadSequence sequence(i % 2 ? &older : &newer,
+                                                     &pool);
                 std::vector<std::future<int>> results;
                 results.reserve(tasks);
                 for (int j = 0; j < tasks; ++j) {
@@ -154,13 +159,16 @@ TEST_F(ThreadPoolTest, SequenceFollowsSubmissionsFromAnotherPool) {
         newer = reader.Submit([&] { order.push_back(2); });
     }
     std::future<std::future<void>> submit_older;
+    // Keep the MIDDLE group alive while the reader receives its context.
+    // The reader must resolve the same sequence in its own registry.
+    std::future<void> older;
     {
-        storage::ScopedLoadSequence sequence(&old_load);
+        storage::ScopedLoadSequence sequence(&old_load, &middle);
         submit_older = middle.Submit(
             [&] { return reader.Submit([&] { order.push_back(1); }); });
+        ASSERT_EQ(submit_older.wait_for(5s), std::future_status::ready);
+        older = submit_older.get();
     }
-    ASSERT_EQ(submit_older.wait_for(5s), std::future_status::ready);
-    auto older = submit_older.get();
 
     release_worker.dismiss();
     release.set_value();
@@ -168,6 +176,24 @@ TEST_F(ThreadPoolTest, SequenceFollowsSubmissionsFromAnotherPool) {
     older.get();
     newer.get();
     EXPECT_EQ(order, (std::vector<int>{1, 2}));
+}
+
+TEST_F(ThreadPoolTest, ShutdownDrainsSequenceGroupsAfterSubmitScopesExit) {
+    ThreadPool pool(1, "sequence_test", /*order_loads_by_sequence=*/true);
+    std::vector<std::future<int>> results;
+    results.reserve(256);
+    for (int group = 0; group < 8; ++group) {
+        OpContext context;
+        storage::ScopedLoadSequence sequence(&context, &pool);
+        for (int i = 0; i < 32; ++i) {
+            results.emplace_back(
+                pool.Submit([group, i] { return 32 * group + i; }));
+        }
+    }
+    pool.ShutDown();
+    for (int i = 0; i < 256; ++i) {
+        EXPECT_EQ(results[i].get(), i);
+    }
 }
 
 TEST_F(ThreadPoolTest, RejectedSequenceTaskDoesNotBlockLaterTasks) {
