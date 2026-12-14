@@ -35,8 +35,10 @@
 #include "milvus-storage/common/constants.h"
 #include "milvus-storage/packed/writer.h"
 #include "storage/DiskFileManagerImpl.h"
+#include "storage/LocalChunkManagerSingleton.h"
 #include "storage/Util.h"
 #include "test_utils/DataGen.h"
+#include "test_utils/ManifestTestUtil.h"
 #include "test_utils/storage_test_utils.h"
 
 namespace milvus::indexbuilder::test {
@@ -382,6 +384,104 @@ ExpectEmptySearch(const index::VectorIndex& reader,
     EXPECT_TRUE(std::all_of(result.seg_offsets_.begin(),
                             result.seg_offsets_.end(),
                             [](auto id) { return id == INVALID_SEG_OFFSET; }));
+}
+
+TEST_F(VectorArrayBuildSessionTest, NullableVectorMinimumUsesDecodedRows) {
+    constexpr int64_t rows = 8;
+    constexpr int64_t dim = 4;
+    auto prepared = Prepare(DataType::VECTOR_FLOAT,
+                            DataType::NONE,
+                            true,
+                            knowhere::IndexEnum::INDEX_HNSW,
+                            rows,
+                            dim,
+                            {{index::METRIC_TYPE, "L2"}});
+    auto& config = prepared.params;
+    config[INDEX_NUM_ROWS_KEY] = rows;
+    config[MIN_EFFECTIVE_ROWS_KEY] = 3;
+    auto make_index = [&] {
+        return std::make_unique<index::VectorMemIndex<float>>(
+            DataType::NONE,
+            knowhere::IndexEnum::INDEX_HNSW,
+            "L2",
+            knowhere::Version::GetCurrentVersion().VersionNumber(),
+            true,
+            prepared.file_manager_context);
+    };
+
+    const auto schema = std::make_shared<Schema>();
+    schema->AddField(FieldMeta(FieldName("values"),
+                               FieldId(100),
+                               DataType::VECTOR_FLOAT,
+                               dim,
+                               knowhere::metric::L2,
+                               true,
+                               std::nullopt));
+    arrow::BinaryBuilder vectors;
+    const std::vector<float> value(dim, 1.0F);
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_TRUE(vectors.AppendNull().ok());
+        ASSERT_TRUE(vectors
+                        .Append(reinterpret_cast<const uint8_t*>(value.data()),
+                                dim * sizeof(float))
+                        .ok());
+    }
+    auto batch = arrow::RecordBatch::Make(
+        schema->ConvertToLoonArrowSchema(), 4, {vectors.Finish().ValueOrDie()});
+    const auto path = root_ + "/manifest";
+    const auto version = milvus::test::WriteRecordBatchesToV3(
+        schema,
+        path,
+        {batch},
+        milvus::test::GenerateColumnGroupPattern(schema));
+    config[STORAGE_VERSION_KEY] = STORAGE_V3;
+    config[SEGMENT_MANIFEST_KEY] =
+        nlohmann::json{{"base_path", path}, {"ver", version}}.dump();
+    auto props = std::make_shared<milvus_storage::api::Properties>();
+    milvus_storage::api::SetValue(
+        *props, PROPERTY_FS_STORAGE_TYPE, LOON_FS_TYPE_LOCAL);
+    milvus_storage::api::SetValue(
+        *props, PROPERTY_FS_ROOT_PATH, kLoonLocalFSRootPath);
+    auto& context = prepared.file_manager_context;
+    context.set_loon_ffi_properties(props);
+
+    auto skipped = make_index();
+    skipped->Prepare(config);
+    EXPECT_TRUE(skipped->TryReserveBuild(config));
+    skipped->Build(config);
+    EXPECT_TRUE(skipped->Upload(config)->GetIndexFiles().empty());
+
+    // The four absent prefix rows and the two stored nulls retain their IDs.
+    config[MIN_EFFECTIVE_ROWS_KEY] = 2;
+    auto built = make_index();
+    built->Build(config);
+    ASSERT_FALSE(built->Upload(config)->GetIndexFiles().empty());
+    EXPECT_EQ(built->GetLogicalCount(), rows);
+    for (int64_t row = 0; row < rows; ++row) {
+        EXPECT_EQ(built->IsRowValid(row), row == 5 || row == 7);
+    }
+
+    // Disk preparation streams this same column into a compact raw-data file.
+    storage::DiskFileManagerImpl files(context);
+    const auto raw_dir = files.GetLocalRawDataObjectPrefix();
+    const auto index_dir = files.GetLocalIndexObjectPrefix();
+    auto local =
+        storage::LocalChunkManagerSingleton::GetInstance().GetChunkManager();
+    local->CreateDir(raw_dir);
+    local->CreateDir(index_dir);
+    config[index::VALID_DATA_PATH_KEY] = index_dir + "/valid_data";
+    auto cached = files.CacheRawDataToDisk<float>(config);
+    EXPECT_EQ(cached.rows, 2);
+    EXPECT_EQ(cached.valid_data_count, rows);
+    EXPECT_EQ(cached.validity, std::vector<uint8_t>{0xa0});
+    config[MIN_EFFECTIVE_ROWS_KEY] = 3;
+    EXPECT_TRUE(files.CacheRawDataToDisk<float>(config).path.empty());
+
+    config[SEGMENT_MANIFEST_KEY] = nlohmann::json{
+        {"base_path", path + "/missing"},
+        {"ver", version}}.dump();
+    EXPECT_THROW(make_index()->Prepare(config), SegcoreError);
+    EXPECT_THROW(files.CacheRawDataToDisk<float>(config), SegcoreError);
 }
 
 TEST_F(VectorArrayBuildSessionTest, HnswElementNullableElementLevel) {
