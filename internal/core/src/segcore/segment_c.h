@@ -140,6 +140,31 @@ AsyncReopenSegment(CTraceContext c_trace,
                    const int64_t schema_length,
                    const uint64_t schema_version);
 
+// A plan is bound to one pinned segment. Join both futures before
+// deleting the handle or releasing the segment. Actions are borrowed.
+typedef void* CReopenPlan;
+
+CFuture*
+AsyncPlanSealedSegmentReopen(CTraceContext c_trace,
+                             CSegmentInterface c_segment,
+                             const uint8_t* load_info_blob,
+                             const int64_t load_info_length,
+                             const void* schema_blob,
+                             const int64_t schema_length,
+                             const uint64_t schema_version);
+
+const char*
+ReopenPlanActions(CReopenPlan plan);
+
+CFuture*
+AsyncExecuteReopenPlan(CSegmentInterface segment, CReopenPlan plan);
+
+bool
+ReopenPlanExecuted(CReopenPlan plan);
+
+void
+DeleteReopenPlan(CReopenPlan plan);
+
 void
 DeleteSegment(CSegmentInterface c_segment);
 

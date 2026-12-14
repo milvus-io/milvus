@@ -1,0 +1,200 @@
+package segments
+
+import (
+	"context"
+	"testing"
+
+	"github.com/bytedance/mockey"
+	"github.com/stretchr/testify/require"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
+	"github.com/milvus-io/milvus/internal/util/initcore"
+	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
+)
+
+func TestReopenBatchAdmission(t *testing.T) {
+	paramtable.Init()
+	initcore.InitExecExpressionFunctionFactory()
+	initcore.InitLocalChunkManager(t.TempDir())
+	require.NoError(t, initcore.InitMmapManager(paramtable.Get(), 1))
+	require.NoError(t, initcore.InitTieredStorage(paramtable.Get()))
+	schema := mock_segcore.GenTestCollectionSchema("batch", schemapb.DataType_Int64, false)
+	native, err := segcore.CreateCCollection(&segcore.CreateCCollectionRequest{CollectionID: 1000, Schema: schema, IndexMeta: mock_segcore.GenTestIndexMeta(1000, schema)})
+	require.NoError(t, err)
+	defer native.Release()
+	key := paramtable.Get().QueryNodeCfg.ReopenResourceEstimateMode.Key
+	defer paramtable.Get().Reset(key)
+	for _, tt := range []struct {
+		name, mode string
+		failAt     int
+		fallback   bool
+	}{
+		{"incremental", "incremental", 0, false},
+		{"metadata_rejected", "incremental", 1, false},
+		{"execution_rejected", "incremental", 2, false},
+		{"compare", "compare", 0, false},
+		{"compare_error", "compare", 0, false},
+		{"estimate_error", "incremental", 0, false},
+		{"overflow", "incremental", 0, false},
+		{"cancel_planning", "incremental", 0, false},
+		{"cancel_execution", "incremental", 0, false},
+		{"stale_collection", "incremental", 0, false},
+		{"unsupported", "incremental", 0, true},
+		{"fallback", "incremental", 0, true},
+		{"full", "full", 0, false},
+		{"invalid", "unknown", 0, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			require.NoError(t, paramtable.Get().Save(key, tt.mode))
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			manager := NewManager()
+			collection := NewCollectionWithoutSegcoreForTest(1000, schema)
+			manager.Collection.(*collectionManager).collections[1000] = collection
+			loader := &segmentLoader{manager: manager, loadingSegments: typeutil.NewConcurrentMap[int64, *loadResult]()}
+			var infos []*querypb.SegmentLoadInfo
+			var locals []*LocalSegment
+			for id := int64(1); id <= 2; id++ {
+				before := &querypb.SegmentLoadInfo{CollectionID: 1000, SegmentID: id, NumOfRows: 1, PartitionID: 10}
+				// The unchanged source paths must never be opened by a metadata-only reopen.
+				for _, field := range schema.GetFields() {
+					before.BinlogPaths = append(before.BinlogPaths, &datapb.FieldBinlog{
+						FieldID: field.GetFieldID(),
+						Binlogs: []*datapb.Binlog{{LogPath: "unchanged", EntriesNum: 1, MemorySize: 8}},
+					})
+				}
+				local := newReopenTestSegment(schema, before)
+				local.collection = collection
+				core, err := segcore.CreateCSegment(&segcore.CreateCSegmentRequest{Collection: native, SegmentID: id, SegmentType: segcore.SegmentTypeSealed, LoadInfo: before})
+				require.NoError(t, err)
+				defer core.Release()
+				local.csegment = core
+				if tt.name == "unsupported" && id == 2 {
+					local.csegment = &reopenTestCore{core}
+				}
+				manager.Segment.(*segmentManager).globalSegments.Put(ctx, SegmentTypeSealed, local)
+				locals = append(locals, local)
+				infos = append(infos, &querypb.SegmentLoadInfo{CollectionID: 1000, SegmentID: id, NumOfRows: 1, PartitionID: 10, BinlogPaths: before.BinlogPaths, DataVersion: 7})
+			}
+			stats := mockey.Mock((*LocalSegment).syncFieldJSONStatsFromLoadInfo).Return().Build()
+			defer stats.UnPatch()
+			planned := tt.mode == "incremental" || tt.mode == "compare"
+			estimate := mockey.Mock(loadresource.EstimateReopenResource).To(func(_ context.Context, _ *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, _ loadresource.ReopenActions, _ loadresource.SegmentLoadingEstimateOptions, _ loadresource.Runner) (loadresource.SegmentResourceUsage, string, error) {
+				switch tt.name {
+				case "compare_error", "estimate_error":
+					return loadresource.SegmentResourceUsage{}, "", merr.ErrServiceNotReady
+				case "overflow":
+					return loadresource.SegmentResourceUsage{MemoryBytes: 1<<63 - 1}, "", nil
+				}
+				if tt.fallback && info.GetSegmentID() == 2 {
+					return loadresource.SegmentResourceUsage{}, "ambiguous", nil
+				}
+				return loadresource.SegmentResourceUsage{MemoryBytes: 41, DiskBytes: 15, FieldGPUMemoryBytes: []uint64{11}}, "", nil
+			}).Build()
+			defer estimate.UnPatch()
+			full := mockey.Mock(loadresource.EstimateSegmentLoadingResource).Return(loadresource.SegmentResourceUsage{MemoryBytes: 500, DiskBytes: 250}, nil).Build()
+			defer full.UnPatch()
+			var requests, refunds int
+			reservation := mockey.Mock((*segmentLoader).reserveEstimatedResource).To(func(_ *segmentLoader, _ context.Context, _ *mlog.Logger, usage *ResourceUsage, _ uint64, count int) (requestResourceResult, error) {
+				requests++
+				require.Equal(t, 2, count)
+				for _, local := range locals {
+					require.Zero(t, local.LoadInfo().GetDataVersion())
+				}
+				switch {
+				case planned && requests == 1:
+					plannedCount := uint64(2)
+					if tt.name == "unsupported" {
+						plannedCount = 1
+					}
+					require.Greater(t, usage.MemorySize, plannedCount<<20)
+					require.Less(t, usage.MemorySize, (plannedCount+1)<<20)
+				case tt.fallback:
+					require.Equal(t, ResourceUsage{MemorySize: 541, DiskSize: 265, FieldGpuMemorySize: []uint64{11}}, *usage)
+				case tt.mode == "incremental":
+					require.Equal(t, ResourceUsage{MemorySize: 82, DiskSize: 30, FieldGpuMemorySize: []uint64{11, 11}}, *usage)
+				default:
+					require.Equal(t, uint64(1000), usage.MemorySize)
+				}
+				if tt.name == "cancel_planning" || (requests == 2 && tt.name == "cancel_execution") {
+					cancel()
+				}
+				if tt.name == "stale_collection" && requests == 2 {
+					manager.Collection.(*collectionManager).collections[1000] = NewCollectionWithoutSegcoreForTest(1000, schema)
+				}
+				if requests == tt.failAt {
+					return requestResourceResult{}, merr.ErrServiceNotReady
+				}
+				return requestResourceResult{}, nil
+			}).Build()
+			defer reservation.UnPatch()
+			refund := mockey.Mock((*segmentLoader).freeRequestResource).To(func(*segmentLoader, requestResourceResult) { refunds++ }).Build()
+			defer refund.UnPatch()
+			err := loader.ReopenSegments(ctx, infos)
+			switch tt.name {
+			case "cancel_planning", "cancel_execution":
+				require.ErrorIs(t, err, context.Canceled)
+			case "overflow":
+				require.ErrorIs(t, err, merr.ErrServiceInternal)
+			case "stale_collection", "estimate_error", "metadata_rejected", "execution_rejected":
+				require.ErrorIs(t, err, merr.ErrServiceNotReady)
+			default:
+				require.NoError(t, err)
+			}
+			if err != nil {
+				if tt.failAt != 0 {
+					require.Equal(t, tt.failAt-1, refunds)
+				} else {
+					require.Equal(t, requests, refunds)
+				}
+				for _, local := range locals {
+					require.Zero(t, local.LoadInfo().GetDataVersion())
+				}
+				return
+			}
+
+			require.Equal(t, requests, refunds)
+			if planned {
+				require.Equal(t, 2, requests)
+			} else {
+				require.Equal(t, 1, requests)
+				require.Zero(t, estimate.Times())
+			}
+			for _, local := range locals {
+				require.EqualValues(t, 7, local.LoadInfo().GetDataVersion())
+			}
+		})
+	}
+}
+
+// At 85% usage (including outstanding reservations), a small replacement
+// fits under 90%. The large replacement and full target must still fail.
+func TestReopenHighWatermark(t *testing.T) {
+	ctx := t.Context()
+	loader := newResourceTestLoader(t, false, &ResourceUsage{MemorySize: 400})
+	initial := LoadResource{MemorySize: 750}
+	loader.committedResource = initial
+	logger := mlog.With(mlog.FieldSegmentID(1))
+	for _, size := range []uint64{0, 50, 51, 400} {
+		reservation, err := loader.reserveEstimatedResource(ctx, logger, &ResourceUsage{MemorySize: size}, size, 1)
+		if size <= 50 {
+			require.NoError(t, err)
+			require.Equal(t, initial.MemorySize+size, loader.committedResource.MemorySize)
+			loader.freeRequestResource(reservation)
+		} else {
+			require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+		}
+		require.Equal(t, initial, loader.committedResource)
+	}
+	_, err := loader.requestResource(ctx, &querypb.SegmentLoadInfo{SegmentID: 1})
+	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+	require.Equal(t, initial, loader.committedResource)
+}

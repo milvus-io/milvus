@@ -542,3 +542,45 @@ func TestConvertToSegcoreSegmentLoadInfo_V3ManifestErrorReturnsError(t *testing.
 	assert.Error(t, err)
 	assert.Nil(t, result)
 }
+
+func TestPlannedSealedReopen(t *testing.T) {
+	paramtable.Init()
+	initcore.InitExecExpressionFunctionFactory()
+	initcore.InitLocalChunkManager(t.TempDir())
+	require.NoError(t, initcore.InitMmapManager(paramtable.Get(), 1))
+	require.NoError(t, initcore.InitTieredStorage(paramtable.Get()))
+	schema := mock_segcore.GenTestCollectionSchema("reopen", schemapb.DataType_Int64, false)
+	collection, err := segcore.CreateCCollection(&segcore.CreateCCollectionRequest{
+		CollectionID: 100, Schema: schema, IndexMeta: mock_segcore.GenTestIndexMeta(100, schema),
+	})
+	require.NoError(t, err)
+	defer collection.Release()
+	info := &querypb.SegmentLoadInfo{CollectionID: 100, PartitionID: 10, NumOfRows: 1, SegmentID: 12}
+	// The unchanged source paths must never be opened by a metadata-only reopen.
+	for _, field := range schema.GetFields() {
+		info.BinlogPaths = append(info.BinlogPaths, &datapb.FieldBinlog{
+			FieldID: field.GetFieldID(),
+			Binlogs: []*datapb.Binlog{{LogPath: "unchanged", EntriesNum: 1, MemorySize: 8}},
+		})
+	}
+	segment, err := segcore.CreateCSegment(&segcore.CreateCSegmentRequest{Collection: collection, SegmentID: 12, SegmentType: segcore.SegmentTypeSealed, LoadInfo: info})
+	require.NoError(t, err)
+	defer segment.Release()
+	planner := segment.(segcore.ReopenPlanner)
+	require.Positive(t, planner.ReopenSourceBytes())
+	req := &segcore.ReopenRequest{LoadInfo: info, Schema: schema, SchemaVersion: 100}
+	ctx := t.Context()
+	require.NoError(t, segment.Reopen(ctx, req))
+	plan, err := planner.PlanReopen(ctx, req)
+	require.NoError(t, err)
+	defer plan.Release()
+	stale, err := planner.PlanReopen(ctx, req)
+	require.NoError(t, err)
+	defer stale.Release()
+	require.Empty(t, plan.Actions.Indexes)
+	require.Empty(t, plan.Actions.Groups)
+	require.Empty(t, plan.Actions.Binlogs)
+	require.NoError(t, plan.Execute(ctx))
+	require.Error(t, plan.Execute(ctx))
+	require.Error(t, stale.Execute(ctx))
+}

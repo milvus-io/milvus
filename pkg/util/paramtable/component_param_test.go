@@ -1917,3 +1917,17 @@ func TestStorageRuntimeThreadPoolsRequireRestart(t *testing.T) {
 		})
 	}
 }
+
+func TestQueryNodeReopenResourceEstimateMode(t *testing.T) {
+	params := &ComponentParam{}
+	base := NewBaseTable(SkipRemote(true))
+	t.Cleanup(base.mgr.Close)
+	params.Init(base)
+	mode := &params.QueryNodeCfg.ReopenResourceEstimateMode
+	require.Equal(t, "incremental", mode.DefaultValue)
+	require.Equal(t, "incremental", mode.GetValue())
+	for _, value := range []string{"full", "compare", "incremental"} {
+		require.NoError(t, params.Save(mode.Key, value))
+		require.Equal(t, value, mode.GetValue())
+	}
+}

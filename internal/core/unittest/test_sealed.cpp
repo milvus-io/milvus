@@ -4144,6 +4144,26 @@ TEST(SealedSegmentReopen, LazySchemaReopenDoesNotWaitForReopenMutex) {
     EXPECT_EQ(sealed->TestGetSchemaSnapshot()->get_schema_version(), 300);
 }
 
+TEST(SealedSegmentReopen, PlannedReopenChecksInstanceAndPublishedState) {
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    schema->set_schema_version(100);
+    auto data = DataGen(schema, 10);
+    auto first = CreateSealedWithFieldDataLoaded(schema, data);
+    auto second = CreateSealedWithFieldDataLoaded(schema, data);
+    auto& sealed = dynamic_cast<ChunkedSegmentSealedImpl&>(*first);
+    auto& other = dynamic_cast<ChunkedSegmentSealedImpl&>(*second);
+    auto info = sealed.TestGetSegmentLoadInfo()->GetProto();
+    milvus::OpContext ctx;
+    auto plan = sealed.PlanReopen(&ctx, info, schema);
+    auto stale = sealed.PlanReopen(&ctx, info, schema);
+    EXPECT_FALSE(other.ExecuteReopenPlan(&ctx, plan));
+    ASSERT_TRUE(sealed.ExecuteReopenPlan(&ctx, plan));
+    EXPECT_FALSE(sealed.ExecuteReopenPlan(&ctx, plan));
+    EXPECT_FALSE(sealed.ExecuteReopenPlan(&ctx, stale));
+}
+
 TEST(SealedSegmentReopen, ReplayedDeletesSurviveReopen) {
     auto schema = std::make_shared<Schema>();
     auto pk_id = schema->AddDebugField("pk", DataType::INT64);

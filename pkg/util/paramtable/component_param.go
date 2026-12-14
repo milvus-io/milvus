@@ -4524,6 +4524,7 @@ type queryNodeConfig struct {
 	KnowhereScoreConsistency ParamItem `refreshable:"false"`
 
 	// memory limit
+	ReopenResourceEstimateMode          ParamItem `refreshable:"true"`
 	LoadMemoryUsageFactor               ParamItem `refreshable:"true"`
 	OverloadedMemoryThresholdPercentage ParamItem `refreshable:"false"`
 
@@ -5436,6 +5437,15 @@ Hot-updatable; a change only affects growing segments created afterwards.`,
 		Export: true,
 	}
 	p.InterimIndexAsyncCatchupDeadlineMs.Init(base.mgr)
+
+	p.ReopenResourceEstimateMode = ParamItem{
+		Key:          "queryNode.reopenResourceEstimateMode",
+		Version:      "3.0.0",
+		DefaultValue: "incremental",
+		Doc:          "Sealed segment reopen admission. Incremental reserves new resources, compare logs both estimates and reserves full, full uses ordinary load admission. Unknown modes and unsupported inputs use full.",
+		Export:       true,
+	}
+	p.ReopenResourceEstimateMode.Init(base.mgr)
 
 	p.LoadMemoryUsageFactor = ParamItem{
 		Key:          "queryNode.loadMemoryUsageFactor",

@@ -1,0 +1,121 @@
+package loadresource
+
+import (
+	"context"
+	"math"
+	"testing"
+
+	"github.com/bytedance/mockey"
+	"github.com/stretchr/testify/require"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+)
+
+func TestReopenPhysicalReads(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "name", DataType: schemapb.DataType_VarChar},
+		{FieldID: 102, Name: "vec", DataType: schemapb.DataType_FloatVector},
+	}}
+	small := &datapb.FieldBinlog{FieldID: 20, ChildFields: []int64{100, 101}, Binlogs: []*datapb.Binlog{{MemorySize: 50}}}
+	large := &datapb.FieldBinlog{FieldID: 102, Binlogs: []*datapb.Binlog{{MemorySize: 4096}}}
+	log := &datapb.FieldBinlog{FieldID: 1, Binlogs: []*datapb.Binlog{{MemorySize: 32, EntriesNum: 4}}}
+	info := &querypb.SegmentLoadInfo{StorageVersion: storage.StorageV2, NumOfRows: 4, BinlogPaths: []*datapb.FieldBinlog{small, large, log}}
+	opts := SegmentLoadingEstimateOptions{MmapVectorField: true, DeltaDataExpansionFactor: 4}
+	check := func(a ReopenActions, mem, disk uint64, fallback bool) {
+		t.Helper()
+		u, reason, err := EstimateReopenResource(t.Context(), schema, info, a, opts, nil)
+		require.NoError(t, err)
+		require.Equal(t, fallback, reason != "", reason)
+		require.Equal(t, mem, u.MemoryBytes)
+		require.Equal(t, disk, u.DiskBytes)
+	}
+	check(ReopenActions{}, 0, 0, false)
+	check(ReopenActions{Fallback: "derived"}, 0, 0, true)
+	opts.TieredEvictionEnabled = true
+	check(ReopenActions{}, 0, 0, true)
+	opts.TieredEvictionEnabled = false
+	check(ReopenActions{Binlogs: []int64{1}}, 0, 0, true)
+	check(ReopenActions{Groups: [][]int64{{1}}}, 0, 0, true)
+	log.ChildFields = []int64{1}
+	check(ReopenActions{Binlogs: []int64{20, 1}}, 246, 0, false)
+	check(ReopenActions{Binlogs: []int64{102}}, 4096, 4096, false)
+	check(ReopenActions{Binlogs: []int64{100}}, 0, 0, true)
+	large.Binlogs[0].MemorySize = 0
+	check(ReopenActions{Binlogs: []int64{102}}, 0, 0, true)
+	large.Binlogs[0].MemorySize = 4096
+	info.BinlogPaths = append(info.BinlogPaths, small)
+	check(ReopenActions{Binlogs: []int64{20}}, 0, 0, true)
+	info.Deltalogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 12, LogSize: 12}}}}
+	check(ReopenActions{}, 0, 0, false)
+	opts.EnableInterimSegmentIndex = true
+	check(ReopenActions{Binlogs: []int64{102}}, 0, 0, true)
+	opts.EnableInterimSegmentIndex = false
+	group := &datapb.ColumnGroupStatistics{GroupId: 73, FieldIds: []int64{101, 100}, MemorySize: 50}
+	info = &querypb.SegmentLoadInfo{StorageVersion: storage.StorageV3, ManifestPath: "manifest", Stats: &datapb.Statistics{
+		DeltaBinlogSize: 12, LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{
+			{GroupId: 0, FieldIds: []int64{102}, MemorySize: 4096}, group,
+		}},
+	}}
+	check(ReopenActions{Groups: [][]int64{{100, 101}}}, 150, 0, false)
+	check(ReopenActions{Groups: [][]int64{{100, 101}, {100, 101}}}, 300, 0, false)
+	check(ReopenActions{Groups: [][]int64{{100}}}, 0, 0, true)
+	check(ReopenActions{Groups: [][]int64{{}}}, 0, 0, true)
+	group.MemorySize = 0
+	check(ReopenActions{Groups: [][]int64{{100, 101}}}, 0, 0, true)
+	group.MemorySize = 50
+	info.Stats.LoadResource.ColumnGroups[0] = group
+	check(ReopenActions{Groups: [][]int64{{100, 101}}}, 0, 0, true)
+	require.False(t, addPeak(&SegmentResourceUsage{MemoryBytes: math.MaxUint64}, 1, 0))
+	require.False(t, chargeReopenColumn(&SegmentResourceUsage{}, schema, &datapb.FieldBinlog{FieldID: 888, Binlogs: large.Binlogs}, opts))
+	require.False(t, chargeReopenColumn(&SegmentResourceUsage{}, schema, &datapb.FieldBinlog{FieldID: 100, Binlogs: []*datapb.Binlog{{}}}, opts))
+}
+
+func TestReopenReplacementPeak(t *testing.T) {
+	mockey.PatchConvey("only new builds are charged, with complete target context", t, func() {
+		schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 101, DataType: schemapb.DataType_FloatVector}}}
+		index := &querypb.FieldIndexInfo{FieldID: 101, IndexID: 4, BuildID: 66, IndexVersion: 2, IndexSize: 200, IndexFilePaths: []string{"i"}, IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "GPU_IVF_FLAT"}}}
+		info := &querypb.SegmentLoadInfo{IndexInfos: []*querypb.FieldIndexInfo{{FieldID: 102, IndexID: 3}, index}}
+		peak := IndexResourceUsage{MaxMemoryBytes: 500, MaxDiskBytes: 120}
+		var failure error
+		mockey.Mock(EstimateIndexLoadResourceWithRunner).To(func(_ context.Context, _ *schemapb.FieldSchema, target *querypb.SegmentLoadInfo, selected *querypb.FieldIndexInfo, _ Runner) (IndexResourceUsage, error) {
+			require.Same(t, info, target)
+			require.Same(t, index, selected)
+			return peak, failure
+		}).Build()
+		actions := ReopenActions{Indexes: []ReopenIndex{{Field: 101, Index: 4, Build: 66, Version: 2}}}
+		run := func() (SegmentResourceUsage, string, error) {
+			return EstimateReopenResource(t.Context(), schema, info, actions, SegmentLoadingEstimateOptions{}, nil)
+		}
+		usage, reason, err := run()
+		require.NoError(t, err)
+		require.Empty(t, reason)
+		require.Equal(t, SegmentResourceUsage{MemoryBytes: 500, DiskBytes: 120, FieldGPUMemoryBytes: []uint64{500}}, usage)
+		failure = merr.ErrServiceNotReady
+		_, _, err = run()
+		require.ErrorIs(t, err, failure)
+		failure = nil
+		peak = IndexResourceUsage{}
+		_, reason, err = run()
+		require.NoError(t, err)
+		require.Equal(t, "missing index peak", reason)
+		index.IndexSize = 0
+		_, reason, err = run()
+		require.NoError(t, err)
+		require.Equal(t, "missing index size", reason)
+		index.IndexSize = 200
+		index.IndexVersion++
+		_, reason, _ = run()
+		require.NotEmpty(t, reason)
+		index.IndexVersion--
+		info.IndexInfos = append(info.IndexInfos, index)
+		_, reason, _ = run()
+		require.NotEmpty(t, reason)
+	})
+}
