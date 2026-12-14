@@ -4,13 +4,14 @@ import (
 	"context"
 	"sync"
 
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/cockroachdb/errors"
+
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
 
 // A resize to one can disable background reads mid-flight. This private
 // signal discards a partial aggregate and never escapes the oracle.
-var errNoWarmCapacity = merr.WrapErrServiceNotReadyMsg("no background BM25 read capacity")
+var errNoWarmCapacity = errors.New("no background BM25 read capacity")
 
 // warmReadDemand belongs to one prewarm-initiated materialization. Its fields
 // are protected by the process-wide limiter. A nil demand is foreground work.
