@@ -20,6 +20,7 @@
 #include <map>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <ratio>
 #include <type_traits>
 #include <unordered_set>
@@ -138,10 +139,11 @@ SegmentInternalInterface::FillPrimaryKeys(const query::Plan* plan,
     // Use a per-call OpContext for storage_usage; sharing op_ctx across
     // segments would make each segment's search_storage_cost_ accumulate
     // every prior segment's bytes.
-    milvus::OpContext local_ctx;
+    milvus::OpContext local_ctx(
+        op_ctx ? op_ctx->cancellation_token : folly::CancellationToken{},
+        op_ctx ? std::optional(op_ctx->sequence_id) : std::nullopt);
     local_ctx.runtime_load_priority = milvus::proto::common::LoadPriority::HIGH;
     if (op_ctx != nullptr) {
-        local_ctx.cancellation_token = op_ctx->cancellation_token;
         local_ctx.runtime_load_priority =
             op_ctx->runtime_load_priority.value_or(
                 milvus::proto::common::LoadPriority::HIGH);
