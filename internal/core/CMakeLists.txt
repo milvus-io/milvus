@@ -412,11 +412,12 @@ ADD_DEFINITIONS(-DBOOST_GEOMETRY_INDEX_DETAIL_EXPERIMENTAL)
 # otherwise cpp code coverage tool will miss src folder
 using_ccache_if_defined(MILVUS_USE_CCACHE)
 add_subdirectory( thirdparty )
-# Fail at configure time rather than silently no-op'ing if the source-built
-# milvus-common include dir was not set (it is defined by the FetchContent
-# wrapper in thirdparty/milvus-common).
-if(NOT MILVUS_COMMON_INCLUDE_DIR)
-    message(FATAL_ERROR "MILVUS_COMMON_INCLUDE_DIR is unset; thirdparty/milvus-common did not configure")
+# A vendored consumer can reset the cached include path during configuration.
+# Tests and installed headers must use the same ABI as the built library.
+get_target_property(common_source_dir milvus-common SOURCE_DIR)
+if(NOT MILVUS_COMMON_INCLUDE_DIR STREQUAL "${common_source_dir}/include")
+    message(FATAL_ERROR "milvus-common header mismatch: ${MILVUS_COMMON_INCLUDE_DIR} "
+                        "does not match the library built from ${common_source_dir}")
 endif()
 include_directories(SYSTEM ${MILVUS_COMMON_INCLUDE_DIR})
 # Vendored projects may set global launch rules while they configure. Their
