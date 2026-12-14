@@ -123,7 +123,10 @@ func testRealQueryTask(t *testing.T, enableScan bool) {
 			}
 			return q.Finish(ctx)
 		}
-		task := NewQueryTask(ctx, collection, manager, req)
+		selected, err := manager.Segment.GetAndPin(segmentIDs, segments.WithType(segments.SegmentTypeGrowing))
+		require.NoError(t, err)
+		defer manager.Segment.Unpin(selected)
+		task := NewQueryTaskOnSegments(ctx, collection, selected, req)
 		if err = task.PreExecute(); err != nil {
 			task.scheduleSpan.End()
 			return nil, err
@@ -388,19 +391,29 @@ func testRealQueryTask(t *testing.T, enableScan bool) {
 	capItem := &paramtable.Get().FunctionCfg.GrepMaxScanRows
 	oldCap := capItem.GetValue()
 	defer paramtable.Get().Save(capItem.Key, oldCap)
-	require.NoError(t, paramtable.Get().Save(capItem.Key, "1"))
-	capped, err := run("-e timeout", true)
-	require.NoError(t, err)
-	// A soft threshold does not truncate candidates before the first batch.
-	require.Equal(t, []int64{20}, capped.GetIds().GetIntId().GetData())
 	batchItem := &paramtable.Get().FunctionCfg.GrepBatchSize
 	oldBatch := batchItem.GetValue()
 	defer paramtable.Get().Save(batchItem.Key, oldBatch)
-	require.NoError(t, paramtable.Get().Save(batchItem.Key, "1"))
-	capped, err = run("-e timeout", true)
-	require.NoError(t, err)
-	require.Zero(t, typeutil.GetSizeOfIDs(capped.GetIds()))
-	require.False(t, capped.GetHasMoreResult())
+	for _, batchSize := range []string{"128", "1"} {
+		t.Run("scan threshold batchSize="+batchSize, func(t *testing.T) {
+			require.NoError(t, paramtable.Get().Save(batchItem.Key, batchSize))
+			require.NoError(t, paramtable.Get().Save(capItem.Key, "1"))
+			capped, err := run("-e timeout", true)
+			require.NoError(t, err)
+			// Query limit 1 bounds each matching group to one row. The first
+			// nonmatch exhausts the scan budget, even within a larger read batch.
+			require.Zero(t, typeutil.GetSizeOfIDs(capped.GetIds()))
+			require.False(t, capped.GetHasMoreResult())
+
+			// A budget covering all candidates lets matching continue past the
+			// first nonmatch; Query limit caps matches, not scanned rows.
+			require.NoError(t, paramtable.Get().Save(capItem.Key, "3"))
+			result, err := run("-e timeout", true)
+			require.NoError(t, err)
+			require.Equal(t, []int64{20}, result.GetIds().GetIntId().GetData())
+			assertText(t, result, "timeout twenty")
+		})
+	}
 	require.NoError(t, paramtable.Get().Save(batchItem.Key, oldBatch))
 	for _, value := range []string{"bad", "-1", "9223372036854775808", ""} {
 		t.Run("invalid maxScanRows="+value, func(t *testing.T) {

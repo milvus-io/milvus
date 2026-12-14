@@ -3899,6 +3899,31 @@ TEST(InjectExtfsInheritedFields, MaxConnectionsAbsentWhenUnset) {
     EXPECT_EQ(props.count("extfs.42.max_connections"), 0u);
 }
 
+// minio.azure.forceFlatNamespace reaches external sources too, in both variant
+// shapes: a string from the Go FFI path and a bool from MakeStorageProperties.
+TEST(InjectExtfsInheritedFields, AzureForceFlatNamespaceMirrored) {
+    {
+        milvus_storage::api::Properties props;
+        props[PROPERTY_FS_AZURE_FORCE_FLAT_NAMESPACE] = std::string("true");
+
+        ::InjectExternalSpecProperties(props, 42, "s3://my-bucket/key", "");
+
+        EXPECT_EQ(std::get<std::string>(
+                      props.at("extfs.42.azure_force_flat_namespace")),
+                  "true");
+    }
+    {
+        milvus_storage::api::Properties props;
+        props[PROPERTY_FS_AZURE_FORCE_FLAT_NAMESPACE] = true;
+
+        ::InjectExternalSpecProperties(props, 7, "s3://my-bucket/key", "");
+
+        EXPECT_EQ(std::get<std::string>(
+                      props.at("extfs.7.azure_force_flat_namespace")),
+                  "true");
+    }
+}
+
 // Present-but-zero must be treated as unset, in both variant shapes. A
 // producer that leaves MaxConnections at 0 -- a pre-upgrade DataCoord, or
 // common.storageType=local while the external data lives on S3 -- would

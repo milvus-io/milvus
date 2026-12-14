@@ -58,6 +58,7 @@ import (
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	internaltypes "github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -8767,4 +8768,160 @@ func TestSnapshotManager_PrepareRestoredIndex_RejectsRetiredLegacyAliases(t *tes
 		})
 		assert.ErrorIs(t, err, merr.ErrParameterInvalid, tc.indexType)
 	}
+}
+
+func TestCreateRestoreJob_ResolvesV3Stats(t *testing.T) {
+	ctx := context.Background()
+	schema := &schemapb.CollectionSchema{
+		Name: "v3_restore",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{
+				FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}},
+			},
+		},
+	}
+
+	manifest := packed.MarshalManifestPath("files/insert_log/100/10/12", 2)
+	snapshotData := &snapshotstorage.SnapshotData{
+		SnapshotInfo: &datapb.SnapshotInfo{Name: "snap_v3", CollectionId: 100},
+		Collection:   &datapb.CollectionDescription{Schema: schema},
+		Segments: []*datapb.SegmentDescription{
+			{
+				SegmentId: 11, PartitionId: 10, ChannelName: "src-ch",
+				NumOfRows: 1000, SegmentLevel: datapb.SegmentLevel_L1,
+				StorageVersion: storage.StorageV3,
+				Stats:          &datapb.Statistics{InsertBinlogSize: 128 << 20},
+			},
+			{
+				SegmentId: 12, PartitionId: 10, ChannelName: "src-ch",
+				NumOfRows: 1000, SegmentLevel: datapb.SegmentLevel_L1,
+				StorageVersion: storage.StorageV3, ManifestPath: manifest,
+			},
+			{
+				SegmentId: 13, PartitionId: 10, ChannelName: "src-ch",
+				NumOfRows: 500, SegmentLevel: datapb.SegmentLevel_L1,
+				StorageVersion: storage.StorageV3,
+			},
+		},
+	}
+
+	localMeta := map[int64]*meta.SegmentInfo{
+		11: meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 11, StorageVersion: storage.StorageV3}),
+		12: meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 12, StorageVersion: storage.StorageV3, Level: datapb.SegmentLevel_L1,
+			NumOfRows: 1000, ManifestPath: manifest,
+			Stats: &datapb.Statistics{InsertBinlogSize: 256 << 20},
+		}),
+		13: meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 13, StorageVersion: storage.StorageV3}),
+	}
+	defer mockey.Mock((*meta.Meta).GetSegment).To(func(_ *meta.Meta, _ context.Context, id int64) *meta.SegmentInfo {
+		return localMeta[id]
+	}).Build().UnPatch()
+
+	added := make(map[int64]*meta.SegmentInfo)
+	defer mockey.Mock((*meta.Meta).AddSegment).To(func(_ *meta.Meta, _ context.Context, seg *meta.SegmentInfo) error {
+		added[seg.GetID()] = seg
+		return nil
+	}).Build().UnPatch()
+	defer mockey.Mock((*meta.Meta).UpdateChannelCheckpoint).Return(nil).Build().UnPatch()
+	defer mockey.Mock((*copysegment.Meta).AddJob).Return(nil).Build().UnPatch()
+
+	alloc := &restoreAllocatorTarget{}
+	defer mockey.Mock((*restoreAllocatorTarget).AllocN).Return(typeutil.UniqueID(3000), typeutil.UniqueID(3003), nil).Build().UnPatch()
+
+	sm := &Manager{
+		meta:            &meta.Meta{},
+		Allocator:       alloc,
+		handler:         meta.NewMockHandler(),
+		copySegmentMeta: &copysegment.Meta{},
+	}
+	err := sm.createRestoreJob(ctx, 200, map[string]string{"src-ch": "dst-ch"}, map[int64]int64{10: 20}, snapshotData, 50, 7, false, "", "", "")
+	require.NoError(t, err)
+	require.Len(t, added, 3)
+	assert.Equal(t, int64(128<<20), added[3000].GetStats().GetInsertBinlogSize())
+	// Legacy pre-Stats segments stay empty at registration (even when local meta exists)
+	// so installCopySegmentResult uniformly populates exact physical stats from the worker's manifest copy.
+	assert.False(t, snapshotstorage.HasNonEmptySegmentStats(added[3001].GetStats()))
+	assert.False(t, snapshotstorage.HasNonEmptySegmentStats(added[3002].GetStats()))
+}
+
+func TestSnapshotManager_RestoreData_LegacyFingerprintPreservedForReload(t *testing.T) {
+	ctx := context.Background()
+	snapshotLocation := "s3://bucket/snapshots/100/metadata/snap_legacy.json"
+	original := &snapshotstorage.SnapshotData{
+		SnapshotInfo: &datapb.SnapshotInfo{
+			Id:           1001,
+			Name:         "snap_legacy",
+			CollectionId: 100,
+			S3Location:   snapshotLocation,
+		},
+		Collection: &datapb.CollectionDescription{
+			Partitions: map[string]int64{"_default": 10},
+		},
+		Segments: []*datapb.SegmentDescription{{
+			SegmentId:      11,
+			PartitionId:    10,
+			ChannelName:    "src-ch",
+			NumOfRows:      1000,
+			SegmentLevel:   datapb.SegmentLevel_L1,
+			StorageVersion: storage.StorageV3,
+			Stats:          &datapb.Statistics{InsertBinlogSize: 128 << 20},
+		}},
+	}
+	legacyFP, err := snapshotstorage.LegacySnapshotFingerprint(original)
+	require.NoError(t, err)
+	require.True(t, snapshotstorage.IsLegacySnapshotFingerprint(legacyFP))
+
+	defer mockey.Mock(snapshotstorage.ResolveForeignStorage).Return(&snapshotstorage.ResolvedForeignStorage{}, nil).Build().UnPatch()
+	defer mockey.Mock((*SnapshotMeta).ReadAndValidateExternalSnapshotDataWithChunkManager).To(
+		func(*SnapshotMeta, context.Context, storage.ChunkManager, *indexpb.StorageConfig, string, bool) (*snapshotstorage.SnapshotData, error) {
+			cloned := *original
+			cloned.Segments = []*datapb.SegmentDescription{proto.Clone(original.Segments[0]).(*datapb.SegmentDescription)}
+			return &cloned, nil
+		}).Build().UnPatch()
+	defer mockey.Mock((*copysegment.Meta).GetJob).Return(nil).Build().UnPatch()
+	defer mockey.Mock((*Manager).buildPartitionMapping).Return(map[int64]int64{10: 20}, nil).Build().UnPatch()
+	defer mockey.Mock((*Manager).buildChannelMapping).Return(map[string]string{"src-ch": "dst-ch"}, nil).Build().UnPatch()
+
+	var capturedSnapshot *snapshotstorage.SnapshotData
+	var capturedFingerprint string
+	defer mockey.Mock((*Manager).createRestoreJob).To(func(
+		_ *Manager,
+		_ context.Context,
+		_ int64,
+		_ map[string]string,
+		_ map[int64]int64,
+		snapshotData *snapshotstorage.SnapshotData,
+		_ int64,
+		_ int64,
+		_ bool,
+		_ string,
+		_ string,
+		snapshotFingerprint string,
+		_ ...*restorePublication,
+	) error {
+		capturedSnapshot = snapshotData
+		capturedFingerprint = snapshotFingerprint
+		return nil
+	}).Build().UnPatch()
+
+	sm := &Manager{
+		snapshotMeta:    &SnapshotMeta{},
+		copySegmentMeta: &copysegment.Meta{},
+	}
+	jobID, err := sm.restoreData(ctx, 100, "snap_legacy", snapshotLocation, 200, 12345, 7, true, "", legacyFP)
+	require.NoError(t, err)
+	assert.Equal(t, int64(12345), jobID)
+	require.NotNil(t, capturedSnapshot)
+	assert.Nil(t, capturedSnapshot.Segments[0].GetStats(), "legacy v1 restore must strip Stats from snapshot data")
+	assert.Equal(t, legacyFP, capturedFingerprint, "legacy v1 fingerprint must be persisted verbatim")
+	assert.True(t, snapshotstorage.IsLegacySnapshotFingerprint(capturedFingerprint))
+
+	// Subsequent loadCopySnapshot reload of the unmodified S3 object (still carrying Stats)
+	// must continue to verify against the persisted job fingerprint.
+	matched, err := snapshotstorage.VerifySnapshotFingerprint(original, capturedFingerprint)
+	require.NoError(t, err)
+	assert.True(t, matched)
 }

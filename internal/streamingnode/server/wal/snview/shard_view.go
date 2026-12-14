@@ -49,6 +49,8 @@ type snShardView struct {
 
 // snViewEntry pairs an ApplyView (carrying the OnReport callback) with its state machine.
 type snViewEntry struct {
+	handoff       *linearHandoff
+	recovered     bool                     // Reconstructed from a persisted Up, even if recovery fails.
 	leaseDisabled bool                     // Explicit Down control permanently closes this View's lease.
 	servingView   *viewpb.QueryViewOfShard // Published Up snapshot shared by lease admission and replica discovery.
 	preparing     bool
@@ -85,6 +87,7 @@ func recoverSnShardView(
 		entries[version] = &snViewEntry{
 			ApplyView: handler.ApplyView{View: view},
 			sm:        sm,
+			recovered: true,
 		}
 	}
 	s := &snShardView{
@@ -244,6 +247,9 @@ func (s *snShardView) applyOneLocked(av *handler.ApplyView) {
 		},
 	})
 	s.consumeReportPersistAndCleanup(key.QueryViewVersion, entry)
+	if before == qviews.QueryViewStateReady && entry.sm.State() == qviews.QueryViewStateUp && entry.servingView != nil {
+		s.startHandoffLocked(key.QueryViewVersion, entry)
+	}
 }
 
 // A replica's resource manager owns the local retry policy across role changes.
@@ -494,7 +500,7 @@ func (s *snShardView) acquireLatestUpView(ctx context.Context) (*QueryViewLease,
 // tryAcquireUpViewForSchema returns a notification only when a matching view
 // is recovering and no matching Up view can serve. Inspecting state and taking
 // the notification under the same mutex prevents a lost recovery wakeup.
-func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int32) (*QueryViewLease, <-chan struct{}, error) {
+func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int32, bypassHandoff bool) (*QueryViewLease, <-chan struct{}, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -504,23 +510,53 @@ func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int
 		return nil, nil, viewerror.NewOnShutdownError("query view %s is shutting down", s.shardID.String())
 	}
 
+	var generation *snViewEntry
+	for version, entry := range s.views {
+		s.advancePendingDownLocked(version, entry)
+		if schema != nil && planningMeta(entry).GetSchemaVersion() != *schema {
+			continue
+		}
+		// A fenced (unpersisted) Up transition has servingView == nil and must
+		// not advance the planning generation; a fenced Down/Dropped retains
+		// its persisted servingView until deletion commits. Recovering (or
+		// failed recovery of) a persisted Up also fences older LoadInfoVersions.
+		state := entry.sm.State()
+		wasUp := entry.servingView != nil ||
+			(entry.leaseDisabled && state == qviews.QueryViewStateUp) ||
+			(entry.recovered && (entry.sm.IsRecovering() || state == qviews.QueryViewStateUnrecoverable))
+		if !wasUp {
+			continue
+		}
+		if generation == nil || newerPlanningCandidate(entry, generation) {
+			generation = entry
+		}
+	}
+	var minDV qviews.DataVersion
+	if generation != nil {
+		minDV = handoffMinimumDataVersion(generation)
+	}
 	var selected *snViewEntry
 	var selectedVersion qviews.QueryViewVersion
 	recovering := false
 	for version, entry := range s.views {
-		s.advancePendingDownLocked(version, entry)
-		if entry.sm.IsRecovering() && (schema == nil || entry.sm.meta.GetSchemaVersion() == *schema) {
-			recovering = true
-		}
-		if entry.servingView == nil || (schema != nil && entry.servingView.Meta.GetSchemaVersion() != *schema) {
+		if generation == nil || !version.DataVersion.GTE(minDV) || planningMeta(entry).GetSchemaVersion() != planningMeta(generation).GetSchemaVersion() || planningMeta(entry).GetLoadInfoVersion() != planningMeta(generation).GetLoadInfoVersion() {
 			continue
 		}
-		if selected == nil || version.GT(selectedVersion) {
+		if entry.sm.IsRecovering() {
+			recovering = true
+		}
+		if entry.servingView == nil || entry.leaseDisabled {
+			continue
+		}
+		if selected == nil || newerPlanningCandidate(entry, selected) {
 			selected = entry
 			selectedVersion = version
 		}
 	}
 	if selected != nil {
+		if !bypassHandoff {
+			selectedVersion, selected = s.selectHandoffLocked(selectedVersion, selected)
+		}
 		return s.newQueryViewLeaseLocked(selectedVersion, selected, true), nil, nil
 	}
 	if recovering {
@@ -531,7 +567,7 @@ func (s *snShardView) tryAcquireUpViewForSchema(ctx context.Context, schema *int
 
 func (s *snShardView) acquireUpViewForSchema(ctx context.Context, schema *int32) (*QueryViewLease, error) {
 	for {
-		lease, changed, err := s.tryAcquireUpViewForSchema(ctx, schema)
+		lease, changed, err := s.tryAcquireUpViewForSchema(ctx, schema, false)
 		if changed == nil {
 			return lease, err
 		}

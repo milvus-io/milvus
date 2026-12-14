@@ -84,6 +84,30 @@ using namespace milvus;
 
 namespace {
 
+// Pins the legacy synchronous growing-index build for tests whose subject is
+// unrelated to build timing but whose fixtures assert index state right after
+// a threshold-crossing Insert (sync flips on a background thread when
+// asyncGrowingBuild is enabled). Async semantics are covered by
+// GrowingIndexAsyncBuildTest.
+class ScopedSyncGrowingBuild {
+ public:
+    explicit ScopedSyncGrowingBuild(SegcoreConfig& config)
+        : config_(config),
+          previous_(config.get_enable_async_growing_index_build()) {
+        config_.set_enable_async_growing_index_build(false);
+    }
+    ~ScopedSyncGrowingBuild() {
+        config_.set_enable_async_growing_index_build(previous_);
+    }
+    ScopedSyncGrowingBuild(const ScopedSyncGrowingBuild&) = delete;
+    ScopedSyncGrowingBuild&
+    operator=(const ScopedSyncGrowingBuild&) = delete;
+
+ private:
+    SegcoreConfig& config_;
+    bool previous_;
+};
+
 void
 AddStorageV3SystemFields(const SchemaPtr& schema) {
     schema->AddField(
@@ -209,6 +233,112 @@ TEST(Growing, TextColumnOnlyExposesValidity) {
     EXPECT_FALSE(
         column->Scan(nullptr, ScanOptions::ForData(0, TargetType::StringView)));
     EXPECT_FALSE(column->Take(nullptr, {rows, TargetType::StringView}));
+}
+
+TEST(Growing, FieldLogicalSizesFollowPublishedRows) {
+    constexpr int64_t prefix_rows = 100;
+    constexpr int64_t batch_rows = 20;
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto value = schema->AddDebugField("value", DataType::INT64);
+    auto owned = CreateGrowingSegment(schema, empty_index_meta);
+    auto* segment = dynamic_cast<SegmentGrowingImpl*>(owned.get());
+    ASSERT_NE(segment, nullptr);
+
+    const std::array<int64_t, 2> fields = {value.get(), pk.get()};
+    auto expect_sizes = [&](int64_t published_rows) {
+        ASSERT_EQ(segment->get_row_count(), published_rows);
+        std::array<CFieldLogicalSize, 2> sizes{};
+        ASSERT_EQ(segment->GetFieldLogicalSizes(
+                      fields.data(), fields.size(), sizes.data()),
+                  fields.size());
+        for (const auto& size : sizes) {
+            EXPECT_EQ(size.payload_bytes, published_rows * sizeof(int64_t));
+            EXPECT_EQ(size.validity_bits, 0);
+        }
+    };
+
+    auto prefix = DataGen(schema, prefix_rows);
+    const auto first = segment->PreInsert(prefix_rows);
+    segment->Insert(first,
+                    prefix_rows,
+                    prefix.row_ids_.data(),
+                    prefix.timestamps_.data(),
+                    prefix.SharedRaw());
+    expect_sizes(prefix_rows);
+
+    auto batch = DataGen(schema, batch_rows, 42, prefix_rows);
+    const auto offset = segment->PreInsert(batch_rows);
+    ASSERT_EQ(offset, prefix_rows);
+    auto field_data = CreateFieldDataFromDataArray(
+        batch_rows, batch.get_col(value).get(), (*schema)[value]);
+    segment->load_field_data_common(
+        value, offset, {field_data}, pk, batch_rows);
+    expect_sizes(prefix_rows);
+
+    segment->Insert(offset,
+                    batch_rows,
+                    batch.row_ids_.data(),
+                    batch.timestamps_.data(),
+                    batch.SharedRaw());
+    expect_sizes(prefix_rows + batch_rows);
+}
+
+TEST(Growing, RetriedTextBackfillMetersOnlyPublishedRows) {
+    class BackfillSegment : public SegmentGrowingImpl {
+     public:
+        using SegmentGrowingImpl::fill_empty_field;
+        using SegmentGrowingImpl::SegmentGrowingImpl;
+    };
+
+    auto schema = std::make_shared<Schema>();
+    schema->set_schema_version(1);
+    schema->set_primary_field_id(schema->AddDebugField("pk", DataType::INT64));
+    auto config = SegcoreConfig::default_config();
+    config.set_chunk_rows(4);
+    BackfillSegment segment(schema, empty_index_meta, config, 3);
+    auto insert = [&](int64_t offset, int64_t count) {
+        auto batch = DataGen(schema, count, 42, offset);
+        segment.Insert(offset,
+                       count,
+                       batch.row_ids_.data(),
+                       batch.timestamps_.data(),
+                       batch.SharedRaw());
+    };
+    insert(segment.PreInsert(3), 3);
+
+    auto evolved = std::make_shared<Schema>(*schema);
+    evolved->set_schema_version(2);
+    DefaultValueType default_text;
+    default_text.set_string_data("xy");
+    std::map<std::string, std::string> params;
+    const auto text = evolved->AddDebugVarcharField(FieldName("added"),
+                                                    DataType::TEXT,
+                                                    128,
+                                                    true,
+                                                    false,
+                                                    false,
+                                                    params,
+                                                    default_text);
+    segment.Reopen(evolved);
+
+    auto expect_size = [&](int64_t visible_rows) {
+        const auto id = text.get();
+        CFieldLogicalSize size{};
+        ASSERT_EQ(segment.get_row_count(), visible_rows);
+        ASSERT_EQ(segment.GetFieldLogicalSizes(&id, 1, &size), 1);
+        EXPECT_EQ(size.payload_bytes,
+                  visible_rows * default_text.string_data().size());
+        EXPECT_EQ(size.validity_bits, visible_rows);
+    };
+    const auto reserved = segment.PreInsert(11);
+    for (int64_t raw_rows : {10, 13, 14, 14}) {
+        segment.fill_empty_field((*evolved)[text], raw_rows);
+        expect_size(3);
+    }
+    insert(reserved, 11);
+    expect_size(14);
 }
 
 TEST(Growing, DeleteCount) {
@@ -979,7 +1109,18 @@ TEST(Growing, ReopenBackfillsStructChildBeforeInsertLengths) {
     append(1, 2);
     auto next = make_schema(2, true);
     segment->Reopen(next);
+    const auto* growing =
+        dynamic_cast<const SegmentGrowingImpl*>(segment.get());
+    ASSERT_NE(growing, nullptr);
+    const auto added_id = added.get();
+    CFieldLogicalSize size{};
+    ASSERT_EQ(growing->GetFieldLogicalSizes(&added_id, 1, &size), 1);
+    EXPECT_EQ(size.payload_bytes, 0);
+    EXPECT_EQ(size.validity_bits, 2);
     append(2, 3);
+    ASSERT_EQ(growing->GetFieldLogicalSizes(&added_id, 1, &size), 1);
+    EXPECT_EQ(size.payload_bytes, 0);
+    EXPECT_EQ(size.validity_bits, 5);
 
     auto offsets = segment->GetStructElementOffsets(added);
     ASSERT_NE(offsets, nullptr);
@@ -3707,6 +3848,10 @@ TEST(Growing, ConcurrentInsertResourceTracking) {
 }
 
 TEST(Growing, NullableVectorInsertBuildsMonotonicOffsetMapping) {
+    // Subject: offset-mapping monotonicity across inserts. Requires the sync
+    // build: once the (tiny-threshold) index syncs and owns raw data, later
+    // inserts stop appending to the raw mapping by design.
+    ScopedSyncGrowingBuild sync_build(SegcoreConfig::default_config());
     auto schema = std::make_shared<Schema>();
     constexpr int64_t dim = 8;
     auto vec = schema->AddDebugField(
@@ -3817,6 +3962,9 @@ TEST(Growing, NullableVectorInsertBuildsMonotonicOffsetMapping) {
 // SearchOnGrowing returns, reference releasable from another thread) lives in
 // SearchOnSealedIndexBitsetLifetimeTest.cpp.
 TEST(Growing, ChunkReclamationKeepsSharedStorageAlive) {
+    // Subject: chunk reclamation vs live storage references. Requires the
+    // sync build so "the index syncs inside this Insert" holds.
+    ScopedSyncGrowingBuild sync_build(SegcoreConfig::default_config());
     auto schema = std::make_shared<Schema>();
     constexpr int64_t dim = 8;
     auto vec = schema->AddDebugField(

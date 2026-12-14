@@ -62,7 +62,7 @@ func (s *legacyExecution) executeAdvancedSearch(ctx context.Context, req *viewpb
 		}
 		results[i] = result
 	}
-	return assembleAdvancedSearchResults(results), nil
+	return finishAdvancedSearch(legacyReq, results)
 }
 
 func (s *legacyExecution) executeSearch(ctx context.Context, req *viewpb.SearchOnViewRequest, searchReq *internalpb.SearchRequest, selection *viewpb.SegmentSelection) (retResp *internalpb.SearchResults, retErr error) {
@@ -112,7 +112,7 @@ func (s *legacyExecution) query(ctx context.Context, req *viewpb.QueryOnViewRequ
 	}
 	defer tasks.Release()
 	if len(tasks.Tasks()) == 0 {
-		return emptyQueryResults(), nil
+		return emptyQueryResults(req.GetLegacyReq()), nil
 	}
 
 	result, err := s.scheduler.Query(ctx, tasks)

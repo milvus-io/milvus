@@ -291,13 +291,19 @@ func (s *SearchOptionSuite) TestQueryOrderByFields() {
 
 	queryReq, err := NewQueryOption(collName).
 		WithFilter("price > 50").
+		WithOutputFields("category", "approx_percentile(price, 0.5, 512)").
+		WithGroupByFields("category", "region").
+		WithOrderByFields("category:desc", "region:asc").
+		WithOffset(3).
 		WithLimit(10).
-		WithOrderByFields("price:desc", "name:asc").
 		Request()
 	s.Require().NoError(err)
+	s.Equal([]string{"category", "approx_percentile(price, 0.5, 512)"}, queryReq.GetOutputFields())
 
 	queryParams := entity.KvPairsMap(queryReq.GetQueryParams())
-	s.Equal("price:desc,name:asc", queryParams[spOrderByFields])
+	s.Equal("category,region", queryParams[spGroupByFields])
+	s.Equal("category:desc,region:asc", queryParams[spOrderByFields])
+	s.Equal("3", queryParams[spOffset])
 	s.Equal("10", queryParams[spLimit])
 }
 

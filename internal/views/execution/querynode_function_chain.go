@@ -41,14 +41,6 @@ type preparedL1FunctionChain struct {
 	inputPlan *chain.DataFrameInputPlan
 }
 
-func prepareQueryNodeFunctionChains(serializedPlan []byte, schema *schemapb.CollectionSchema) (*preparedQueryNodeFunctionChains, error) {
-	plan, err := extractPlanWithScorers(serializedPlan)
-	if err != nil {
-		return nil, merr.WrapErrServiceInternalErr(err, "querynode function chain: failed to parse search plan")
-	}
-	return prepareQueryNodeFunctionChainsFromPlan(plan, schema)
-}
-
 func prepareQueryNodeFunctionChainsFromPlan(plan *planpb.PlanNode, schema *schemapb.CollectionSchema) (*preparedQueryNodeFunctionChains, error) {
 	prepared := &preparedQueryNodeFunctionChains{}
 	if plan == nil {

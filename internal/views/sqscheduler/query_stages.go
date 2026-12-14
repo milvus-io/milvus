@@ -43,7 +43,7 @@ func (h *SQHandle) SubmitQuerySegments(in SQInput[QuerySegmentsInput]) (*Future[
 	if reads == nil || len(reads.Segments) == 0 || in.Payload.Plan.GetReq() == nil {
 		return nil, h.Fail(invalidStage())
 	}
-	query, err := execution.PrepareViewQuery(h.ctx, reads.Collection, in.Payload.Plan, reads.selected())
+	query, err := execution.PrepareViewQuery(h.ctx, reads.Collection, in.Payload.Plan, reads.Selected())
 	if err != nil {
 		return nil, h.Fail(err)
 	}

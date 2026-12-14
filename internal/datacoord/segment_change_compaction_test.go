@@ -304,7 +304,6 @@ func TestSegmentChangeMixPublishSnapshotProtection(t *testing.T) {
 	_, err := m.CompleteCompactionMutation(t.Context(), task, result)
 	require.NoError(t, err)
 	inspector := newSegmentChangeInspector(t.Context(), m, meta.NewMockAllocator(t))
-	inspector.checkAllGroups(t.Context())
 	protection := snapshot.CreateTestSnapshotMetaLoaded(t)
 	m.CompactionProtection = protection
 	protection.SetSnapshotPending(10)

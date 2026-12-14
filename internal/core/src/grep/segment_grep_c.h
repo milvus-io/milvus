@@ -54,8 +54,9 @@ typedef struct {
 // Details mode returns matching/context items:
 // {"items":[{"type":"match","text":"...","line_number":1,"absolute_offset":0,
 //   "starts":[...],"ends":[...]}]}. Text retains its original line terminator.
-// Line numbers are one-based; absolute offsets are zero-based UTF-8 bytes within
-// the original field. Paired starts/ends are byte ranges relative to text.
+// Invalid UTF-8 in a retained detail line returns DataFormatBroken. Summary
+// modes do not validate field content for UTF-8. Line numbers are one-based;
+// absolute offsets count bytes from the start of the original field. Paired starts/ends are byte ranges relative to text.
 // Context items have type="context" and empty starts/ends arrays. Matching
 // spans are enumerated without terminal LF, including empty EOF matches.
 CStatus

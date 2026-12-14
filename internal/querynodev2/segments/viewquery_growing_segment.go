@@ -23,6 +23,8 @@ type ViewQueryGrowingSegmentInfo struct {
 	CollectionID int64
 	PartitionID  int64
 	VChannel     string
+	// Borrowed from the read view alongside the native segment handle.
+	ReadCollection *segcore.CCollection
 }
 
 // TODO(#40451): remove this legacy QueryNode Segment adapter when QueryView

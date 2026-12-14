@@ -62,6 +62,8 @@ func TestFlushAllWaitsOnlyForPrecedingSummaryRecords(t *testing.T) {
 			m.ObserveMessage(ctx, notificationMessage(message.MessageTypeFlushAll, "", receipt))
 			m.ObserveMessage(ctx, plainSummaryInsert(receipt+1))
 			require.Equal(t, receipt-2, m.LastAcked())
+			m.flushBacklog(ctx, receipt)
+			require.Len(t, m.pending, 1, "the later insert is not needed to confirm FlushAll")
 			require.NoError(t, drainSummary(ctx, m))
 			require.Equal(t, receipt, m.LastAcked())
 			m.ObserveMessage(ctx, notificationMessage(message.MessageTypeTimeTick, "", receipt+2))

@@ -81,7 +81,6 @@ func (t *Search) Execute(manager *segments.Manager, selected []segments.Segment)
 
 	tr := timerecord.NewTimeRecorderWithTrace(t.ctx, "SearchTask")
 
-	req := t.req
 	prepareTimer := taskSearchPrepare.Begin()
 	defer func() { prepareTimer.End(retErr) }()
 	prepareStart := time.Now()
@@ -91,48 +90,22 @@ func (t *Search) Execute(manager *segments.Manager, selected []segments.Segment)
 			covered += time.Since(prepareStart)
 		}
 	}()
-	searchReq, preparedChains, err := t.prepareSegmentSearch()
+	prepared, err := t.prepareSegmentSearch(selected)
 	if err != nil {
 		return err
 	}
-	defer searchReq.Delete()
+	defer prepared.Release()
+	searchReq, preparedChains := prepared.request, prepared.chains
 	prepareTimer.End(nil)
 	covered += time.Since(prepareStart)
 	prepareFinished = true
 
-	var (
-		results          []*segments.SearchResult
-		searchedSegments []segments.Segment
-	)
 	searchStart := time.Now()
 	searchTimer := taskSegmentSearch.Begin()
-	if selected != nil {
-		searchedSegments = selected
-		results, err = segments.SearchSelectedSegments(t.ctx, searchReq, selected)
-	} else if req.GetScope() == querypb.DataScope_Historical {
-		results, searchedSegments, err = segments.SearchHistorical(
-			t.ctx,
-			manager,
-			searchReq,
-			req.GetReq().GetCollectionID(),
-			req.GetReq().GetPartitionIDs(),
-			req.GetSegmentIDs(),
-		)
-	} else if req.GetScope() == querypb.DataScope_Streaming {
-		results, searchedSegments, err = segments.SearchStreaming(
-			t.ctx,
-			manager,
-			searchReq,
-			req.GetReq().GetCollectionID(),
-			req.GetReq().GetPartitionIDs(),
-			req.GetSegmentIDs(),
-		)
-	}
+	searchedSegments := selected
+	results, err := segments.SearchSelectedSegments(t.ctx, searchReq, selected)
 	searchTimer.End(err)
 	covered += time.Since(searchStart)
-	if selected == nil {
-		defer manager.Segment.Unpin(searchedSegments)
-	}
 	defer segments.DeleteSearchResults(results)
 	if err != nil {
 		return err
@@ -175,6 +148,7 @@ func (t *Search) Execute(manager *segments.Manager, selected []segments.Segment)
 			}
 		}
 		mlog.Debug(t.ctx, "filter-only search completed", mlog.Int("segments", len(segmentIDs)))
+		prepared.attachReadUsage()
 		return nil
 	}
 
@@ -205,6 +179,7 @@ func (t *Search) Execute(manager *segments.Manager, selected []segments.Segment)
 			}
 			task.result = searchResults
 		}
+		prepared.attachReadUsage()
 		return nil
 	}
 
@@ -343,6 +318,7 @@ func (t *Search) Execute(manager *segments.Manager, selected []segments.Segment)
 		}
 	}
 	t.attributeStorageCost(results, searchReq.FeatureBits())
+	prepared.attachReadUsage()
 
 	// Reduce metric covers the full Go-reduce pipeline (Arrow export +
 	// heap merge + Late Materialization + proto marshal), aligned with the

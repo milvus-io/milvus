@@ -528,9 +528,11 @@ func referenceMembershipEqual(left, right *viewpb.DataViewOfCollection) bool {
 	right = canonicalDataViewClone(right)
 	if left != nil {
 		left.DataVersion = nil
+		left.MinimumHandoffDataVersion = nil
 	}
 	if right != nil {
 		right.DataVersion = nil
+		right.MinimumHandoffDataVersion = nil
 	}
 	return proto.Equal(left, right)
 }
@@ -539,7 +541,7 @@ func TestDataViewMembershipEqualMatchesCanonicalClones(t *testing.T) {
 	// withoutDataVersion copies the collection fields, and isCanonicalDataView
 	// checks every per-Segment array: a new field must update both.
 	for message, want := range map[proto.Message][]protoreflect.Name{
-		&viewpb.DataViewOfCollection{}: {"collection_id", "shards", "data_version", "schema_version"},
+		&viewpb.DataViewOfCollection{}: {"collection_id", "shards", "data_version", "schema_version", "minimum_handoff_data_version"},
 		&viewpb.DataViewOfShard{}: {
 			"vchannel", "partitions", "growing_transform_start_after_timetick", "compacted_transform_start_after_timetick", "required_streaming_version",
 		},
@@ -565,15 +567,16 @@ func TestDataViewMembershipEqualMatchesCanonicalClones(t *testing.T) {
 	}
 	partition := func(v *viewpb.DataViewOfCollection) *viewpb.DataViewOfPartition { return v.Shards[0].Partitions[0] }
 	mutations := map[string]func(*viewpb.DataViewOfCollection){
-		"base":       func(*viewpb.DataViewOfCollection) {},
-		"version":    func(v *viewpb.DataViewOfCollection) { v.DataVersion = version(3, 1) },
-		"no-version": func(v *viewpb.DataViewOfCollection) { v.DataVersion = nil },
-		"collection": func(v *viewpb.DataViewOfCollection) { v.CollectionId++ },
-		"schema":     func(v *viewpb.DataViewOfCollection) { v.SchemaVersion++ },
-		"growing":    func(v *viewpb.DataViewOfCollection) { v.Shards[0].GrowingTransformStartAfterTimetick++ },
-		"compacted":  func(v *viewpb.DataViewOfCollection) { v.Shards[0].CompactedTransformStartAfterTimetick++ },
-		"stats":      func(v *viewpb.DataViewOfCollection) { partition(v).PartitionStatsVersion++ },
-		"manifest":   func(v *viewpb.DataViewOfCollection) { partition(v).SegmentManifestVersions[1]++ },
+		"base":            func(*viewpb.DataViewOfCollection) {},
+		"version":         func(v *viewpb.DataViewOfCollection) { v.DataVersion = version(3, 1) },
+		"handoff minimum": func(v *viewpb.DataViewOfCollection) { v.MinimumHandoffDataVersion = version(2, 1) },
+		"no-version":      func(v *viewpb.DataViewOfCollection) { v.DataVersion = nil },
+		"collection":      func(v *viewpb.DataViewOfCollection) { v.CollectionId++ },
+		"schema":          func(v *viewpb.DataViewOfCollection) { v.SchemaVersion++ },
+		"growing":         func(v *viewpb.DataViewOfCollection) { v.Shards[0].GrowingTransformStartAfterTimetick++ },
+		"compacted":       func(v *viewpb.DataViewOfCollection) { v.Shards[0].CompactedTransformStartAfterTimetick++ },
+		"stats":           func(v *viewpb.DataViewOfCollection) { partition(v).PartitionStatsVersion++ },
+		"manifest":        func(v *viewpb.DataViewOfCollection) { partition(v).SegmentManifestVersions[1]++ },
 		"required-streaming-version": func(v *viewpb.DataViewOfCollection) {
 			v.Shards[0].RequiredStreamingVersion++
 		},

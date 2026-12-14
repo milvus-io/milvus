@@ -28,6 +28,11 @@ func PrepareViewQuery(ctx context.Context, collection *segments.Collection, req 
 	if err != nil {
 		return nil, err
 	}
+	t.readUsage, err = t.collectReadUsage(selected)
+	if err != nil {
+		plan.Delete()
+		return nil, err
+	}
 	q := &ViewQuery{query: t, plan: plan, selected: selected, results: make([]segments.RetrieveSegmentResult, len(selected)), read: segments.NewSegmentRetriever(t.req, plan, len(selected), selected[0].Type(), false)}
 	if t.queryChain != nil {
 		q.chain, err = segments.PrepareQueryScan(t.req, t.collection.Schema(), t.queryChain, q.results, plan)

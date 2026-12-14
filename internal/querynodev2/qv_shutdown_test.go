@@ -13,7 +13,6 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus/internal/querynodev2/pipeline"
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
@@ -30,7 +29,7 @@ import (
 )
 
 func TestQueryViewNodeStopWaitsForMigrationAndDrain(t *testing.T) {
-	for _, mode := range []string{"migrated", "timeout", "lookup_failure", "stalled_lookup", "no_peers", "legacy_cluster_stopping", "rocksmq"} {
+	for _, mode := range []string{"migrated", "timeout", "lookup_failure", "stalled_lookup", "no_peers", "rocksmq"} {
 		t.Run(mode, func(t *testing.T) {
 			mockey.PatchConvey("the node delegates lifecycle to Close and joins cleanup after cancellation", t, func() {
 				paramtable.Init()
@@ -70,10 +69,6 @@ func TestQueryViewNodeStopWaitsForMigrationAndDrain(t *testing.T) {
 						return nil, 0, nil
 					}
 				}).Build()
-				if mode == "legacy_cluster_stopping" {
-					node.pipelineManager = pipeline.NewManager(nil, nil, nil)
-					mockey.Mock(mockey.GetMethod(node.pipelineManager, "Num")).Return(1).Build()
-				}
 				started, migrated, draining, finish := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
 				closeError := make(chan error, 1)
 				var calls atomic.Int32
@@ -128,7 +123,7 @@ func TestQueryViewNodeStopWaitsForMigrationAndDrain(t *testing.T) {
 				switch mode {
 				case "migrated":
 					require.NoError(t, <-closeError)
-				case "rocksmq", "no_peers", "legacy_cluster_stopping":
+				case "rocksmq", "no_peers":
 					require.ErrorIs(t, <-closeError, context.Canceled)
 				default:
 					require.ErrorIs(t, <-closeError, context.DeadlineExceeded)

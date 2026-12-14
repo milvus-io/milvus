@@ -40,6 +40,7 @@
 #include "cachinglayer/Manager.h"
 #include "cachinglayer/Utils.h"
 #include "common/Array.h"
+#include "common/type_c.h"
 #include "segcore/TextLobSpillover.h"
 #include "common/StructElementOffsets.h"
 #include "common/BitsetView.h"
@@ -140,6 +141,8 @@ class SegmentGrowingImpl : public SegmentGrowing {
     load_column_group_data_internal(const LoadFieldDataInfo& load_info,
                                     milvus::OpContext* op_ctx);
 
+    enum class FieldDataSource { Binlog, Manifest };
+
     void
     // `reserved_offset` is the logical offset PreInsert reserved for this
     // batch. Every structure this function writes -- column data, validity,
@@ -150,7 +153,15 @@ class SegmentGrowingImpl : public SegmentGrowing {
                            const std::vector<FieldDataPtr>& field_data,
                            FieldId primary_field_id,
                            size_t num_rows,
-                           bool text_is_remote_lob_ref = false);
+                           FieldDataSource source = FieldDataSource::Binlog);
+
+    void
+    SetLoadColumnGroups(
+        std::shared_ptr<milvus_storage::api::ColumnGroups> groups,
+        bool sizes_complete) {
+        load_column_groups_ = std::move(groups);
+        manifest_sizes_complete_ = sizes_complete;
+    }
 
     // Test-only: inject TEXT LOB base path.
     void
@@ -271,6 +282,12 @@ class SegmentGrowingImpl : public SegmentGrowing {
     GetMemoryUsageInBytes() const override {
         return stats_.mem_size.load() + deleted_record_.mem_size();
     }
+
+    // Returns the index of the first unknown field, or field_count.
+    int64_t
+    GetFieldLogicalSizes(const int64_t* fields,
+                         int64_t field_count,
+                         CFieldLogicalSize* sizes) const;
 
     int64_t
     get_row_count() const override {
@@ -409,6 +426,7 @@ class SegmentGrowingImpl : public SegmentGrowing {
         : mmap_descriptor_(storage::MmapManager::GetInstance()
                                .GetMmapChunkManager()
                                ->Register()),
+          resource_refund_guard_{segment_id, &tracked_resource_},
           segcore_config_(segcore_config),
           schema_(std::move(schema)),
           index_meta_(indexMeta),
@@ -442,21 +460,6 @@ class SegmentGrowingImpl : public SegmentGrowing {
             milvus::exec::SimpleGeometryCacheManager::Instance();
         cache_manager.RemoveSegmentCaches(segment_instance_uid(),
                                           get_segment_id());
-
-        // Original mmap cleanup logic
-        if (mmap_descriptor_ != nullptr) {
-            auto mcm =
-                storage::MmapManager::GetInstance().GetMmapChunkManager();
-            mcm->UnRegister(mmap_descriptor_);
-        }
-
-        // Refund any tracked resources before destruction
-        // No lock needed - destructor implies exclusive access
-        if (tracked_resource_.AnyGTZero()) {
-            Manager::GetInstance().RefundLoadedResource(
-                tracked_resource_,
-                fmt::format("growing_segment_{}_destructor", id_));
-        }
     }
 
     void
@@ -594,6 +597,11 @@ class SegmentGrowingImpl : public SegmentGrowing {
         const auto* reader =
             dynamic_cast<const index::IVectorReader*>(&pin.Reader());
         return reader != nullptr && reader->HasRawData();
+    }
+
+    const storage::MmapChunkDescriptorPtr&
+    get_mmap_descriptor() const {
+        return mmap_descriptor_;
     }
 
     bool
@@ -798,6 +806,13 @@ class SegmentGrowingImpl : public SegmentGrowing {
     fill_empty_field(const FieldMeta& field_meta, int64_t total_row_num);
 
     void
+    FillEmptyFieldRange(const FieldMeta& field_meta,
+                        int64_t begin,
+                        int64_t end,
+                        int64_t backfill_end,
+                        bool record_size);
+
+    void
     EnsureStructElementOffsetsForField(const FieldMeta& field_meta,
                                        int64_t row_count);
 
@@ -932,7 +947,28 @@ class SegmentGrowingImpl : public SegmentGrowing {
     InitializeStructElementOffsets();
 
  private:
+    struct ResourceRefundGuard {
+        int64_t segment_id;
+        ResourceUsage* resource;
+
+        ~ResourceRefundGuard() {
+            if (resource != nullptr && resource->AnyGTZero()) {
+                Manager::GetInstance().RefundLoadedResource(
+                    *resource,
+                    fmt::format("growing_segment_{}_destructor", segment_id));
+            }
+        }
+    };
+
+    // Keep mmap_descriptor_ first so it is destroyed last. Its custom deleter
+    // unregisters the segment's mmap blocks only after growing_indexes_ has
+    // joined any async build and insert_record_ has released all chunk objects.
     storage::MmapChunkDescriptorPtr mmap_descriptor_ = nullptr;
+    // Tracked resource usage for refund-then-charge pattern; refunded only
+    // after growing_indexes_ joins in-flight builds and insert_record_ frees
+    // raw chunks.
+    ResourceUsage tracked_resource_{};
+    ResourceRefundGuard resource_refund_guard_;
     SegcoreConfig segcore_config_;
     SchemaPtr schema_;
     IndexMetaPtr index_meta_;
@@ -986,6 +1022,33 @@ class SegmentGrowingImpl : public SegmentGrowing {
 
     SegmentStats stats_{};
 
+    void
+    RecordFieldLogicalSize(FieldId field_id,
+                           int64_t begin,
+                           int64_t rows,
+                           std::optional<CFieldLogicalSize> size);
+
+    struct FieldLogicalUsage {
+        struct Range {
+            int64_t end;
+            std::optional<CFieldLogicalSize> size;
+        };
+        using Ranges = std::map<int64_t, Range>;
+        Range published{0, CFieldLogicalSize{}};
+        Ranges pending;
+
+        void
+        PublishThrough(int64_t visible_end);
+
+        int64_t
+        RecordedEnd() const;
+    };
+    mutable std::mutex field_usage_mutex_;
+    std::unordered_map<FieldId, FieldLogicalUsage> field_usage_;
+
+    std::shared_ptr<milvus_storage::api::ColumnGroups> load_column_groups_;
+    bool manifest_sizes_complete_{false};
+
     // milvus storage internal api reader instance
     std::unique_ptr<milvus_storage::api::Reader> reader_;
 
@@ -1000,9 +1063,6 @@ class SegmentGrowingImpl : public SegmentGrowing {
 
     mutable std::shared_mutex struct_element_offsets_map_mutex_;
 
-    // Tracked resource usage for refund-then-charge pattern
-    // This stores the last estimated resource usage that was charged to the cache manager
-    ResourceUsage tracked_resource_{};
     // Mutex to protect tracked_resource_ updates (refund-then-charge must be atomic)
     mutable std::mutex resource_tracking_mutex_;
 

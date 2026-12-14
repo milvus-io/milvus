@@ -225,7 +225,8 @@ IsOrdinaryLifecycleFamily(const ReaderBackend& backend) {
            backend.Family() == families::kSort ||
            backend.Family() == families::kInverted ||
            backend.Family() == families::kHybrid ||
-           backend.Family() == families::kMarisa;
+           backend.Family() == families::kMarisa ||
+           backend.Family() == families::kBsi;
 }
 
 template <typename T>

@@ -295,7 +295,7 @@ func (c *consumerImpl) handleMessage(ctx context.Context, msg message.ImmutableM
 		if result.MessageHandled {
 			return nil
 		}
-		// The handler drained an older pending pack. Offer the same message again.
+		// The handler drained an earlier message. Offer the same message again.
 	}
 }
 

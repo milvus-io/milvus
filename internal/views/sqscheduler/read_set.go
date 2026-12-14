@@ -52,7 +52,7 @@ func (r *PinnedSegments) IDs() []int64 {
 	return ids
 }
 
-func (r *PinnedSegments) selected() []segments.Segment {
+func (r *PinnedSegments) Selected() []segments.Segment {
 	selected := make([]segments.Segment, len(r.Segments))
 	for i, seg := range r.Segments {
 		selected[i] = seg.Segment

@@ -9,9 +9,11 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/util/function/chain"
+	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -20,21 +22,23 @@ import (
 // PreparedViewSearch owns the native plan and placeholders for one logical search.
 // Physical NQ batches borrow these inputs without mutating their plans or vectors.
 type PreparedViewSearch struct {
-	search  *Search
-	request *segcore.SearchRequest
-	chains  *preparedQueryNodeFunctionChains
+	search          *Search
+	request         *segcore.SearchRequest
+	chains          *preparedQueryNodeFunctionChains
+	memberReadUsage []*internalpb.QueryReadUsage
 }
 
-func PrepareViewSearch(ctx context.Context, collection *segments.Collection, req *querypb.SearchRequest, nodeID int64) (*PreparedViewSearch, error) {
-	t := NewSearch(ctx, collection, req, nodeID)
-	request, chains, err := t.prepareSegmentSearch()
-	if err != nil {
-		return nil, err
-	}
-	return &PreparedViewSearch{search: t, request: request, chains: chains}, nil
+func PrepareViewSearch(ctx context.Context, collection *segments.Collection, req *querypb.SearchRequest, selected []segments.Segment, nodeID int64) (*PreparedViewSearch, error) {
+	return NewSearch(ctx, collection, req, nodeID).prepareSegmentSearch(selected)
 }
 
 func (p *PreparedViewSearch) Release() { p.request.Delete() }
+
+func (p *PreparedViewSearch) attachReadUsage() {
+	for i, usage := range p.memberReadUsage {
+		p.search.subTaskAt(i).result.SearchReadUsage = usage
+	}
+}
 
 // SegmentSearchMember identifies the logical input and destination for one
 // member of a physical segment scan, in vector concatenation order.
@@ -119,24 +123,63 @@ func (p *ViewSearchPart) Release() {
 	}
 }
 
-func (t *Search) prepareSegmentSearch() (*segcore.SearchRequest, *preparedQueryNodeFunctionChains, error) {
+func (t *Search) prepareSegmentSearch(selected []segments.Segment) (_ *PreparedViewSearch, err error) {
 	if err := t.combinePlaceHolderGroups(); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	req, err := t.collection.NewSearchRequest(t.req, t.placeholderGroup)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	t.setTakeForOutputAllowed(req)
-	var prepared *preparedQueryNodeFunctionChains
-	if !req.FilterOnly() {
-		prepared, err = prepareQueryNodeFunctionChains(t.req.GetReq().GetSerializedExprPlan(), t.collection.Schema())
+	defer func() {
 		if err != nil {
 			req.Delete()
-			return nil, nil, err
+		}
+	}()
+	t.setTakeForOutputAllowed(req)
+	prepared := &PreparedViewSearch{search: t, request: req}
+	filterOnly := req.FilterOnly()
+	collect := selected != nil && t.req.GetReq().GetCollectSearchReadUsage()
+	var plan *planpb.PlanNode
+	if !filterOnly || collect {
+		plan, err = extractPlanWithScorers(t.req.GetReq().GetSerializedExprPlan())
+		if err != nil {
+			if filterOnly {
+				return nil, merr.Wrap(err, "parse search plan for read metering")
+			}
+			return nil, merr.WrapErrServiceInternalErr(err, "querynode function chain: failed to parse search plan")
 		}
 	}
-	return req, prepared, nil
+	if !filterOnly {
+		prepared.chains, err = prepareQueryNodeFunctionChainsFromPlan(plan, t.collection.Schema())
+		if err != nil {
+			return nil, err
+		}
+	}
+	if collect {
+		fields := querymeter.SearchFieldIDs(plan, filterOnly)
+		if !filterOnly {
+			fields = append(fields, t.req.GetReq().GetSearchReadFieldIds()...)
+			if prepared.chains.l0 != nil {
+				fields = append(fields, prepared.chains.l0.inputPlan.PhysicalFieldIDs()...)
+			}
+			if prepared.chains.l1 != nil {
+				fields = append(fields, prepared.chains.l1.inputPlan.PhysicalFieldIDs()...)
+			}
+		}
+		usage, err := segments.CollectPlannedReadUsage(t.ctx, selected, fields)
+		if err != nil {
+			return nil, err
+		}
+		prepared.memberReadUsage = make([]*internalpb.QueryReadUsage, len(t.originNqs))
+		for i, nq := range t.originNqs {
+			prepared.memberReadUsage[i], err = querymeter.ScaleSearchUsage(usage, nq)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	return prepared, nil
 }
 
 func (t *Search) setTakeForOutputAllowed(req *segcore.SearchRequest) {
@@ -240,6 +283,9 @@ func ViewFilterResult(parts []*ViewSearchPart) *internalpb.SearchResults {
 	}
 	out.FeatureBits |= segments.ColdReadFeatureBit(remote)
 	out.CostAggregation.ServiceTime = parts[0].search.tr.ElapseSpan().Milliseconds()
+	if usage := parts[0].memberReadUsage; len(usage) != 0 {
+		out.SearchReadUsage = usage[0]
+	}
 	return out
 }
 
@@ -478,6 +524,7 @@ func (h *ViewSearchHits) Results(ctx context.Context) ([]*internalpb.SearchResul
 		bits |= part.result.ScanFeatureBits() | part.sharedColdRead
 	}
 	t.attributeStorageCost(results, bits)
+	p.attachReadUsage()
 	outputs := make([]*internalpb.SearchResults, len(t.originNqs))
 	for i := range outputs {
 		outputs[i] = t.subTaskAt(i).SearchResult()

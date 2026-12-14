@@ -2,11 +2,17 @@ package objectstorage
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/pem"
 	"fmt"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -642,6 +648,152 @@ func TestNewAzureClientWITakesPriorityOverSPN(t *testing.T) {
 	// not from SPN validation (which would say "SPN authentication requires...").
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "SPN authentication requires")
+}
+
+func newSelfSignedTLSServer(t *testing.T, commonName string) (*httptest.Server, string) {
+	t.Helper()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: commonName + "-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	require.NoError(t, err)
+	caCert, err := x509.ParseCertificate(caDER)
+	require.NoError(t, err)
+
+	srvKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	srvTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: commonName},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		DNSNames:     []string{"localhost"},
+	}
+	srvDER, err := x509.CreateCertificate(rand.Reader, srvTmpl, caCert, &srvKey.PublicKey, caKey)
+	require.NoError(t, err)
+
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	caPath := filepath.Join(t.TempDir(), commonName+"-ca.pem")
+	require.NoError(t, os.WriteFile(caPath, caPEM, 0o600))
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">us-east-1</LocationConstraint>`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.TLS = &tls.Config{
+		Certificates: []tls.Certificate{{
+			Certificate: [][]byte{srvDER, caDER},
+			PrivateKey:  srvKey,
+		}},
+	}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	return srv, caPath
+}
+
+func TestNewMinioClientConcurrentIsolatedCustomCA(t *testing.T) {
+	t.Setenv("SSL_CERT_FILE", "")
+	srvA, caA := newSelfSignedTLSServer(t, "tenant-a")
+	srvB, caB := newSelfSignedTLSServer(t, "tenant-b")
+
+	addrA := strings.TrimPrefix(srvA.URL, "https://")
+	addrB := strings.TrimPrefix(srvB.URL, "https://")
+
+	const workers = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, workers*2)
+	for i := range workers {
+		wg.Add(2)
+		go func(iter int) {
+			defer wg.Done()
+			cli, err := NewMinioClient(context.Background(), &Config{
+				Address:           addrA,
+				BucketName:        "bucket-a",
+				AccessKeyID:       "ak",
+				SecretAccessKeyID: "sk",
+				UseSSL:            true,
+				SslCACert:         caA,
+				SkipBucketCheck:   true,
+			})
+			if err != nil {
+				errs <- fmt.Errorf("tenant A iter %d: %w", iter, err)
+				return
+			}
+			if _, err := cli.BucketExists(context.Background(), "bucket-a"); err != nil {
+				errs <- fmt.Errorf("tenant A BucketExists iter %d: %w", iter, err)
+			}
+		}(i)
+		go func(iter int) {
+			defer wg.Done()
+			cli, err := NewMinioClient(context.Background(), &Config{
+				Address:           addrB,
+				BucketName:        "bucket-b",
+				AccessKeyID:       "ak",
+				SecretAccessKeyID: "sk",
+				UseSSL:            true,
+				SslCACert:         caB,
+				SkipBucketCheck:   true,
+			})
+			if err != nil {
+				errs <- fmt.Errorf("tenant B iter %d: %w", iter, err)
+				return
+			}
+			if _, err := cli.BucketExists(context.Background(), "bucket-b"); err != nil {
+				errs <- fmt.Errorf("tenant B BucketExists iter %d: %w", iter, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+
+	// SSL_CERT_FILE must remain untouched so private CAs never leak process-wide.
+	assert.Empty(t, os.Getenv("SSL_CERT_FILE"))
+
+	// A subsequent client without SslCACert must not trust either private CA.
+	cliNoCA, err := NewMinioClient(context.Background(), &Config{
+		Address:           addrA,
+		BucketName:        "bucket-a",
+		AccessKeyID:       "ak",
+		SecretAccessKeyID: "sk",
+		UseSSL:            true,
+		SkipBucketCheck:   true,
+	})
+	require.NoError(t, err)
+	_, err = cliNoCA.BucketExists(context.Background(), "bucket-a")
+	require.Error(t, err)
+
+	// Invalid PEM content returns an error instead of silently accepting.
+	badCA := filepath.Join(t.TempDir(), "bad.pem")
+	require.NoError(t, os.WriteFile(badCA, []byte("not-a-cert"), 0o600))
+	_, err = NewMinioClient(context.Background(), &Config{
+		Address:           addrA,
+		BucketName:        "bucket-a",
+		AccessKeyID:       "ak",
+		SecretAccessKeyID: "sk",
+		UseSSL:            true,
+		SslCACert:         badCA,
+		SkipBucketCheck:   true,
+	})
+	require.Error(t, err)
 }
 
 func startMockIAMServer(t *testing.T) *atomic.Int32 {

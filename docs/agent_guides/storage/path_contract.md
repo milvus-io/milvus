@@ -123,6 +123,21 @@ leftovers. Reclamation of those leftovers is not guaranteed during that process'
 lifetime. Cache files are never restored across
 restarts and are not manifests or DataCoord GC objects.
 
+## Primary key compaction scratch
+
+DataNode compaction scratch files live under
+`<localStorage.path>/pk_index/_compaction/<hex(clusterID)>-<taskID>-<outputIdBegin>/`.
+The cluster ID is hex-encoded to keep tenant identities distinct without path
+separators. Each task uses the submitting cluster's storage configuration for
+remote inputs and outputs. The executor clears only `pk_index/_compaction` before its first task and
+removes individual task directories on Drop/reaping. Ordinary local import
+sources cannot use the reserved `pk_index` namespace. `_compaction` is outside
+the numeric collection directories scanned by PK-index GC and outside the
+`cache/` tree removed by QueryNode on non-POSIX startup. The former top-level
+`<localStorage.path>/pkindex_compaction` was not reserved against caller staging;
+leave it untouched, including during upgrades. Any leftovers from development
+builds require operator inspection before manual cleanup.
+
 ## Segment index summaries
 
 DataCoord recovers completed vector and scalar index inventory from catalog
@@ -255,6 +270,11 @@ behavior.
 
 ## GC coverage and limits
 
+- A dropped segment with a seal version remains protected while a retained
+  pre-seal DataView can still read it as growing. The independent TEXT LOB
+  sweep also retains files referenced by the manifests of these segments and
+  of segments protected by retained sealed views or their compaction lineage.
+
 - V1/V2: delete recorded files and periodically scan standard layouts for
   orphans, including independent `bm25_stats` files.
 - Dropped V3 segments: remove the manifest base directory, including data and
@@ -319,7 +339,8 @@ source boundary. Remote keys remain complete keys, defaulting to
 `<storage-root>/file_resource`; local sources default to
 `<localStorage.path>/file_resource`. Local relative paths resolve to absolute
 paths before registration is persisted. Admission rejects out-of-range paths
-before backend probes and bounds actual reads as well as size metadata.
+before backend probes. `common.fileResource.maxFileSize` limits both reported
+size and actual reads to 256 MiB by default. Set it to `0` for unlimited size.
 Registered resource downloads retain their recorded path across operator policy
 changes and remain bounded by the object's reported size, with atomic cache
 publication only after a complete download.

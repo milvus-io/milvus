@@ -63,7 +63,7 @@ func TestFrameworkHybridSkipsAndEmptySelections(t *testing.T) {
 	selection := &viewpb.SegmentSelection{}
 	version := &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{}}
 	req := &viewpb.SearchOnViewRequest{ShardId: shard, Version: version, Mvcc: &viewpb.QueryPlanMVCC{}, LegacyReq: &internalpb.SearchRequest{
-		IsAdvanced: true, SubReqs: []*internalpb.SubSearchRequest{{Skip: true, Nq: 2}, {Nq: 3}},
+		IsAdvanced: true, CollectSearchReadUsage: true, SubReqs: []*internalpb.SubSearchRequest{{Skip: true, Nq: 2}, {Nq: 3}},
 	}, SubSelections: []*viewpb.SegmentSelection{nil, selection}}
 	scheduler := sq.NewSQScheduler(0, metrics.QueryNodeSQScheduler)
 	defer scheduler.Close()
@@ -80,6 +80,8 @@ func TestFrameworkHybridSkipsAndEmptySelections(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, result.LegacyResults.SubResults, 2)
 	require.EqualValues(t, 1, result.LegacyResults.SubResults[1].ReqIndex)
+	require.NotNil(t, result.GetLegacyResults().GetSearchReadUsage())
+	require.Zero(t, result.GetLegacyResults().GetSearchReadUsage().GetDataBytes())
 	require.Equal(t, 1, releases)
 	req.SubSelections = req.SubSelections[:1]
 	_, err = server.SearchOnView(t.Context(), req)
