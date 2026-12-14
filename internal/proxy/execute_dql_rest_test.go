@@ -1200,7 +1200,6 @@ func TestExecuteDQLRESTRetriesFullDQLQueue(t *testing.T) {
 			params.QuotaConfig.QuotaAndLimitsEnabled.Key: "true",
 			params.CommonCfg.AuthorizationEnabled.Key:    "false",
 			params.ProxyCfg.MaxTaskNum.Key:               "1",
-			params.ProxyCfg.EnableAutoLoad.Key:           "false",
 			params.HTTPCfg.DQLAdmissionEnabled.Key:       "true",
 		} {
 			require.NoError(t, params.Save(key, value))

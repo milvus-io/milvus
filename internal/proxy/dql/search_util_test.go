@@ -31,6 +31,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -182,6 +183,7 @@ func TestSearchTaskCheckNqMismatch(t *testing.T) {
 }
 
 func TestNormalizeExecuteDQLNQ(t *testing.T) {
+	paramtable.Init()
 	limit := &paramtable.Get().QuotaConfig.NQLimit
 	previous := limit.SwapTempValue("2")
 	t.Cleanup(func() { limit.SwapTempValue(previous) })
