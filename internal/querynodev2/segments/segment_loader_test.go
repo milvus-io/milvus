@@ -2147,13 +2147,19 @@ func TestColumnGroupEstimateMatchesSegcoreMmapAggregation(t *testing.T) {
 
 			loadingUsage, err := estimateLoadingResourceUsageOfSegment(schema, loadInfo, factor)
 			require.NoError(t, err)
+			assert.Zero(t, loadingUsage.MemorySize)
+			assert.Zero(t, loadingUsage.DiskSize)
+
+			factor.TieredEvictionEnabled = false
+			loadingUsage, err = estimateLoadingResourceUsageOfSegment(schema, loadInfo, factor)
+			require.NoError(t, err)
 			assert.Equal(t, test.expectedMemory, loadingUsage.MemorySize)
 			assert.Equal(t, test.expectedDisk, loadingUsage.DiskSize)
 		})
 	}
 }
 
-func (suite *SegmentLoaderTextIndexEstimateSuite) TestLoadingEstimate_TieredEvictionEnabled_NonEvictableRawFieldCounted() {
+func (suite *SegmentLoaderTextIndexEstimateSuite) TestLoadingEstimate_TieredEvictionEnabled_NonEvictableRawFieldSkipped() {
 	paramtable.Get().Save(paramtable.Get().QueryNodeCfg.MmapScalarField.Key, "false")
 	defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.MmapScalarField.Key)
 
@@ -2188,7 +2194,8 @@ func (suite *SegmentLoaderTextIndexEstimateSuite) TestLoadingEstimate_TieredEvic
 	factor := resourceEstimateFactor{TieredEvictionEnabled: true}
 	usage, err := estimateLoadingResourceUsageOfSegment(schema, loadInfo, factor)
 	suite.NoError(err)
-	suite.EqualValues(1000, usage.MemorySize, "non-evictable raw field must reserve loading memory under tiered eviction")
+	suite.Zero(usage.MemorySize, "the cache reserves loading memory for raw field data")
+	suite.Zero(usage.DiskSize)
 }
 
 func (suite *SegmentLoaderTextIndexEstimateSuite) TestVectorRawEstimateUsesFieldMmapOverride() {

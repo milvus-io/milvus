@@ -57,6 +57,18 @@ func TestEstimateIndexLoadResourceDoesNotReadIndexFiles(t *testing.T) {
 	require.NoError(t, err)
 	require.NotZero(t, usage.FinalMemoryBytes)
 	require.True(t, usage.HasRawData)
+
+	index.IndexParams = append(index.IndexParams, &commonpb.KeyValuePair{Key: common.EvictableKey, Value: "false"})
+	segment.IndexInfos = []*querypb.FieldIndexInfo{index}
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{field}}
+	loading, err := EstimateSegmentLoadingResource(t.Context(), schema, segment, SegmentLoadingEstimateOptions{}, nil)
+	require.NoError(t, err)
+	require.Equal(t, usage.MaxMemoryBytes, loading.MemoryBytes)
+
+	tiered, err := EstimateSegmentLoadingResource(t.Context(), schema, segment, SegmentLoadingEstimateOptions{TieredEvictionEnabled: true}, nil)
+	require.NoError(t, err)
+	require.Zero(t, tiered.MemoryBytes)
+	require.Zero(t, tiered.DiskBytes)
 }
 
 func TestEstimateIndexLoadResourceWithRunner(t *testing.T) {

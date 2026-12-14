@@ -168,8 +168,9 @@ QueryNode and segcore then resolve the effective properties:
 - Field data uses field `evictable` or scalar/vector field defaults.
 - Index data uses index `evictable` or scalar/vector index defaults.
 - JSON stats and text stats follow scalar field evictable settings.
-- Resource estimates count non-evictable resources as resident even when
-  tiered eviction is enabled.
+- Final resource estimates count non-evictable resources as resident.
+  With tiered eviction enabled, each cache slot reserves its own loading
+  resources. The Go loading estimate covers resources outside the cache.
 
 Storage V2 column groups use a conservative aggregation rule: a group is marked
 evictable only when every child field in that group is evictable.

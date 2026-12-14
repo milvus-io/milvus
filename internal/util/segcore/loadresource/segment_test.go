@@ -204,11 +204,13 @@ func TestEstimateSegmentResourcesInheritEvictionPolicy(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 950, final.MemoryBytes)
 
+	info.Statslogs = []*datapb.FieldBinlog{{FieldID: 103, Binlogs: []*datapb.Binlog{{MemorySize: 64}}}}
 	loading, err := EstimateSegmentLoadingResource(t.Context(), schema, info, SegmentLoadingEstimateOptions{
 		TieredEvictionEnabled: true, JSONKeyStatsExpansionFactor: 1, TextIndexExpansionFactor: 1,
 	}, nil)
 	require.NoError(t, err)
-	require.EqualValues(t, 900, loading.MemoryBytes)
+	require.EqualValues(t, 64, loading.MemoryBytes, "only the bloom filter stats are reserved by the Go loader")
+	require.Zero(t, loading.DiskBytes)
 	require.Empty(t, schema.GetFields()[0].GetTypeParams())
 	require.Empty(t, schema.GetStructArrayFields()[0].GetFields()[0].GetTypeParams())
 }
