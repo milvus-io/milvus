@@ -27,6 +27,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -163,5 +164,9 @@ func (sm *SnapshotMeta) captureRoot(snapshotID int64) string {
 // still holds the temporary assertion until the task's tombstone is durable.
 // A lost ACK can leave descriptors even if the final attempt was entirely V3.
 func (sm *SnapshotMeta) releaseCaptures(ctx context.Context, snapshotID int64) error {
-	return sm.chunkManager.RemoveWithPrefix(ctx, sm.captureRoot(snapshotID)+"/")
+	root := sm.captureRoot(snapshotID)
+	if local, ok := sm.chunkManager.(*storage.LocalChunkManager); ok {
+		return local.Remove(ctx, root)
+	}
+	return sm.chunkManager.RemoveWithPrefix(ctx, root+"/")
 }
