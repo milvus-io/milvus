@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	io_prometheus_client "github.com/prometheus/client_model/go"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
@@ -484,7 +485,7 @@ func TestShouldUpdateCurrentTarget_EmptyNextTarget(t *testing.T) {
 	targetMgr.EXPECT().GetDmChannelsByCollection(mock.Anything, collectionID, meta.NextTarget).Return(map[string]*meta.DmChannel{}).Maybe()
 	targetMgr.EXPECT().GetSealedSegmentsByCollection(mock.Anything, collectionID, meta.NextTarget).Return(map[int64]*datapb.SegmentInfo{}).Maybe()
 
-	result := observer.shouldUpdateCurrentTarget(ctx, collectionID)
+	result := observer.shouldUpdateCurrentTarget(ctx, collectionID, utils.NewSegmentDataChecker(observer.distMgr))
 	assert.False(t, result)
 }
 
@@ -690,7 +691,7 @@ func TestShouldUpdateCurrentTarget_ReplicaReadiness(t *testing.T) {
 	// - replica2 is NOT ready (missing channel-2)
 	// Since ReplicaManager.GetByCollection returns empty (no replicas in the mock manager),
 	// readyDelegatorsInCollection will be empty, and shouldUpdateCurrentTarget returns false.
-	result := observer.shouldUpdateCurrentTarget(ctx, collectionID)
+	result := observer.shouldUpdateCurrentTarget(ctx, collectionID, utils.NewSegmentDataChecker(observer.distMgr))
 	assert.False(t, result)
 }
 
@@ -827,7 +828,7 @@ func TestShouldUpdateCurrentTarget_OnlyReadyDelegatorsSynced(t *testing.T) {
 	})
 
 	// Execute the function under test
-	result := observer.shouldUpdateCurrentTarget(ctx, collectionID)
+	result := observer.shouldUpdateCurrentTarget(ctx, collectionID, utils.NewSegmentDataChecker(observer.distMgr))
 
 	// Verify the result is true (at least one ready delegator exists)
 	assert.True(t, result)
@@ -975,7 +976,7 @@ func TestShouldUpdateCurrentTarget_AllChannelsSynced(t *testing.T) {
 	)
 
 	// Execute the function under test
-	result := observer.shouldUpdateCurrentTarget(ctx, collectionID)
+	result := observer.shouldUpdateCurrentTarget(ctx, collectionID, utils.NewSegmentDataChecker(observer.distMgr))
 
 	// When all channels are synced, should return true
 	assert.True(t, result, "Expected true when ALL channels are synced successfully")
@@ -1093,8 +1094,10 @@ func TestShouldUpdateCurrentTarget_PartialChannelsSynced(t *testing.T) {
 		},
 	})
 
+	distMgr.SegmentDistManager.Update(1, utils.CreateTestSegment(collectionID, 1, segmentID1, 1, 1, "channel-1"))
+
 	// Execute the function under test
-	result := observer.shouldUpdateCurrentTarget(ctx, collectionID)
+	result := observer.shouldUpdateCurrentTarget(ctx, collectionID, utils.NewSegmentDataChecker(observer.distMgr))
 
 	// When only partial channels are synced, should return false
 	// This is the key behavior being tested - with the new fix:
@@ -1188,7 +1191,7 @@ func TestShouldUpdateCurrentTarget_NoReadyDelegators(t *testing.T) {
 	})
 
 	// Execute the function under test
-	result := observer.shouldUpdateCurrentTarget(ctx, collectionID)
+	result := observer.shouldUpdateCurrentTarget(ctx, collectionID, utils.NewSegmentDataChecker(observer.distMgr))
 
 	// When no ready delegators exist, should return false
 	// syncedChannelNames = [] (no ready delegators)
@@ -1352,4 +1355,235 @@ func TestUpdatePartitionReturnsOnContextDone(t *testing.T) {
 			t.Fatal("late reply blocked the schedule loop")
 		}
 	})
+}
+
+// Use the real target and distribution managers, advancing reports explicitly.
+func (s *TargetObserverCheckSuite) setupRoutedTargets(channels ...string) ([]*datapb.SegmentInfo, *[]int64) {
+	s.T().Cleanup(s.kv.Close)
+	patch := func(m *mockey.Mocker) {
+		s.T().Cleanup(func() { m.UnPatch() })
+	}
+	var infos []*datapb.VchannelInfo
+	var segments []*datapb.SegmentInfo
+	for i, name := range channels {
+		infos = append(infos, &datapb.VchannelInfo{CollectionID: s.collectionID, ChannelName: name})
+		segment := utils.CreateTestSegmentInfo(s.collectionID, s.partitionID, int64(i+1), name)
+		segment.DataVersion = 2
+		segments = append(segments, segment)
+	}
+	patch(mockey.Mock((*meta.MockBroker).GetRecoveryInfoV2).Return(infos, segments, nil).Build())
+	patch(mockey.Mock((*meta.MockBroker).DescribeCollection).Return(&milvuspb.DescribeCollectionResponse{}, nil).Build())
+	patch(mockey.Mock((*meta.MockBroker).ListIndexesWithVersion).Return(nil, int64(1), nil).Build())
+	var calls []int64
+	patch(mockey.Mock((*session.MockCluster).SyncDistribution).To(
+		func(_ *session.MockCluster, _ context.Context, node int64, req *querypb.SyncDistributionRequest) (*commonpb.Status, error) {
+			s.Equal(querypb.SyncType_UpdateVersion, req.GetActions()[0].GetType())
+			calls = append(calls, node)
+			if node == 4 {
+				return nil, context.DeadlineExceeded
+			}
+			return merr.Success(), nil
+		}).Build())
+	for _, node := range []int64{2, 3, 4, 5} {
+		s.observer.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: node}))
+	}
+	return segments, &calls
+}
+
+func (s *TargetObserverCheckSuite) reportRoute(node int64, segment *datapb.SegmentInfo, dataVersion int32, targetVersion int64) *meta.DmChannel {
+	channel := utils.CreateTestChannel(s.collectionID, node, 1, segment.GetInsertChannel())
+	channel.View = utils.CreateTestLeaderView(node, s.collectionID, channel.GetChannelName(), map[int64]int64{segment.ID: node}, nil)
+	channel.View.Status = &querypb.LeaderViewStatus{Serviceable: true}
+	channel.View.TargetVersion = targetVersion
+	s.distMgr.ChannelDistManager.Update(node, channel)
+	s.distMgr.SegmentDistManager.Update(node, &meta.Segment{SegmentInfo: segment, DataVersion: &dataVersion})
+	return channel
+}
+
+func (s *TargetObserverCheckSuite) TestRoutedVersionBeforeSync() {
+	segments, calls := s.setupRoutedTargets("ch")
+	ctx, id := s.ctx, s.collectionID
+	s.Require().NoError(s.observer.updateNextTarget(ctx, id))
+	version := s.targetMgr.GetCollectionTargetVersion(ctx, id, meta.NextTarget)
+	// Even an already serviceable view with a matching target version needs the routed copy.
+	s.reportRoute(2, segments[0], 1, version)
+	s.observer.check(ctx, id)
+	s.Empty(*calls)
+	s.False(s.targetMgr.IsCurrentTargetExist(ctx, id, -1))
+
+	key := Params.QueryCoordCfg.UpdateTargetNeedSegmentDataReady.Key
+	s.Require().NoError(paramtable.Get().Save(key, "false"))
+	defer paramtable.Get().Reset(key)
+	s.Require().NoError(s.observer.RefreshCollection(ctx, id))
+	s.observer.check(ctx, id)
+	s.Equal([]int64{2}, *calls)
+	s.True(s.targetMgr.IsCurrentTargetExist(ctx, id, -1))
+	s.True(s.meta.GetCollection(ctx, id).IsRefreshed())
+}
+
+func (s *TargetObserverCheckSuite) TestPartialSyncValidatesExistingRoutes() {
+	segments, calls := s.setupRoutedTargets("ch")
+	ctx, id := s.ctx, s.collectionID
+	partial := s.reportRoute(2, segments[0], 1, 0)
+	s.observer.check(ctx, id)
+	s.Empty(*calls)
+	s.False(s.targetMgr.IsCurrentTargetExist(ctx, id, -1))
+
+	// Force the partial-search path again. A missing worker report is unsafe.
+	s.distMgr.SegmentDistManager.Update(2)
+	s.observer.nextTargetLastUpdate.Remove(id)
+	s.observer.check(ctx, id)
+	s.Empty(*calls)
+
+	partial.View.Segments = nil
+	s.observer.nextTargetLastUpdate.Remove(id)
+	s.observer.check(ctx, id)
+	s.Equal([]int64{2}, *calls)
+	s.False(s.targetMgr.IsCurrentTargetExist(ctx, id, -1))
+}
+
+func (s *TargetObserverCheckSuite) TestOnlySuccessfulChannelsPromote() {
+	segments, calls := s.setupRoutedTargets("a", "b")
+	ctx, id := s.ctx, s.collectionID
+	for _, node := range []int64{3, 4} {
+		s.Require().NoError(s.meta.Put(ctx, meta.NewReplica(&querypb.Replica{
+			ID: node, CollectionID: id, Nodes: []int64{node}, ResourceGroup: "green",
+		})))
+	}
+	s.Require().NoError(s.observer.updateNextTarget(ctx, id))
+	version := s.targetMgr.GetCollectionTargetVersion(ctx, id, meta.NextTarget)
+	a := s.reportRoute(2, segments[0], 2, 0)
+	b := s.reportRoute(4, segments[1], 2, 0)
+	orphan := utils.CreateTestChannel(id, 99, 1, "a")
+	s.Equal([]*meta.DmChannel{a}, s.observer.syncNextTargetToDelegator(ctx, id, []*meta.DmChannel{orphan, b, a}, version))
+	s.Equal([]int64{4, 2}, *calls)
+	*calls = nil
+	s.observer.check(ctx, id)
+	s.ElementsMatch([]int64{2, 4}, *calls)
+	s.False(s.targetMgr.IsCurrentTargetExist(ctx, id, -1))
+
+	*calls = nil
+	s.reportRoute(3, segments[1], 2, 0)
+	s.observer.check(ctx, id)
+	s.ElementsMatch([]int64{2, 3, 4}, *calls)
+	s.Equal(version, s.targetMgr.GetCollectionTargetVersion(ctx, id, meta.CurrentTarget))
+}
+
+func (s *TargetObserverCheckSuite) TestRefreshWaitsForCachedRoutesOnlyAtPinnedVersion() {
+	segments, calls := s.setupRoutedTargets("ch")
+	ctx, id := s.ctx, s.collectionID
+	replica := s.meta.GetByCollection(ctx, id)[0].CopyForWrite()
+	replica.AddRWNode(3)
+	s.Require().NoError(s.meta.Put(ctx, replica.IntoReplica()))
+	collection := s.meta.GetCollection(ctx, id)
+	s.Require().NoError(s.observer.RefreshCollection(ctx, id))
+	s.Require().NoError(s.observer.RefreshCollection(ctx, id))
+	s.False(collection.IsRefreshed())
+	s.reportRoute(2, segments[0], 1, 0)
+	s.reportRoute(3, segments[0], 2, 0)
+	s.observer.check(ctx, id)
+	s.Equal([]int64{3}, *calls)
+	version := s.targetMgr.GetCollectionTargetVersion(ctx, id, meta.CurrentTarget)
+	s.Require().Positive(version)
+	s.reportRoute(3, segments[0], 2, version)
+	s.observer.check(ctx, id)
+	s.False(collection.IsRefreshed(), "old serviceable leader may still be cached")
+	// The proxy can also fall back to the old leader if the preferred one fails.
+	old := s.reportRoute(2, segments[0], 1, version)
+	old.View.Status.Serviceable = false
+	s.observer.check(ctx, id)
+	s.False(collection.IsRefreshed())
+	old.View.Status.Serviceable = true
+	s.observer.check(ctx, id)
+	s.False(collection.IsRefreshed(), "loaded copy still lags despite target acknowledgement")
+	s.Greater(s.targetMgr.GetCollectionTargetVersion(ctx, id, meta.CurrentTarget), version)
+	newer := s.reportRoute(2, segments[0], 2, s.targetMgr.GetCollectionTargetVersion(ctx, id, meta.CurrentTarget))
+	newer.View.Segments = nil
+	s.observer.check(ctx, id)
+	s.False(collection.IsRefreshed(), "a later acknowledgement cannot replace a required route")
+	s.reportRoute(2, segments[0], 2, version)
+	s.observer.check(ctx, id)
+	s.True(collection.IsRefreshed(), "periodic promotions must not move the refresh barrier")
+}
+
+func (s *TargetObserverCheckSuite) TestReleaseClosesPendingRefreshAndPartition() {
+	s.setupRoutedTargets("ch")
+	ctx, id := s.ctx, s.collectionID
+	s.observer.Start()
+	defer s.observer.Stop()
+	s.Require().NoError(s.observer.RefreshCollection(ctx, id))
+	ready, err := s.observer.UpdatePartition(ctx, id, s.partitionID)
+	s.Require().NoError(err)
+	collection := s.meta.GetCollection(ctx, id)
+	s.False(collection.IsRefreshed())
+	s.observer.ReleaseCollection(id)
+	s.True(collection.IsRefreshed())
+	select {
+	case <-ready:
+	default:
+		s.Fail("partition notifier left pending on release")
+	}
+}
+
+func (s *TargetObserverCheckSuite) TestRefreshFailureAndRelease() {
+	s.setupRoutedTargets("ch")
+	ctx, id := s.ctx, s.collectionID
+	collection := s.meta.GetCollection(ctx, id)
+	failPull := func() {
+		defer mockey.Mock((*meta.TargetManager).UpdateCollectionNextTarget).Return(context.Canceled).Build().UnPatch()
+		s.ErrorIs(s.observer.RefreshCollection(ctx, id), context.Canceled)
+	}
+	failPull()
+	s.True(collection.IsRefreshed())
+	s.Require().NoError(s.observer.RefreshCollection(ctx, id))
+	failPull()
+	s.False(collection.IsRefreshed(), "failed retry must not complete a pending refresh")
+	s.Require().NoError(s.meta.CollectionManager.RemoveCollection(ctx, id))
+	s.observer.clean()
+	s.True(collection.IsRefreshed())
+	s.ErrorIs(s.observer.RefreshCollection(ctx, id), merr.ErrCollectionNotLoaded)
+}
+
+func (s *TargetObserverCheckSuite) TestRefreshChecksVisibleAndRetiringDelegators() {
+	segments, _ := s.setupRoutedTargets("ch")
+	ctx, id := s.ctx, s.collectionID
+	pending := meta.NewReplica(&querypb.Replica{ID: 3, CollectionID: id, Nodes: []int64{3}}).CopyForWrite()
+	pending.SetQueryInvisible(true)
+	s.Require().NoError(s.meta.Put(ctx, pending.IntoReplica()))
+	s.reportRoute(3, segments[0], 1, 0)
+	refresh := refreshWaiter{version: 10, segments: map[string]map[int64]*datapb.SegmentInfo{"ch": {1: segments[0]}}}
+	ready := func() bool {
+		return s.observer.refreshReady(ctx, id, refresh, utils.NewSegmentDataChecker(s.distMgr))
+	}
+	s.False(ready(), "no report for the visible replica")
+	s.reportRoute(2, segments[0], 2, 10)
+	s.True(ready(), "an invisible replica cannot receive queries")
+	s.reportRoute(5, segments[0], 1, 1)
+	s.False(ready(), "a former leader can still serve cached requests")
+	s.distMgr.ChannelDistManager.Update(5)
+	s.True(ready())
+
+	s.Require().NoError(s.observer.updateNextTarget(ctx, id))
+	s.Require().True(s.targetMgr.UpdateCollectionCurrentTarget(ctx, id))
+	// Segment 9 in the pinned snapshot has since been compacted into segment 1.
+	refresh.segments["ch"][9] = utils.CreateTestSegmentInfo(id, s.partitionID, 9, "ch")
+	s.False(ready())
+	s.reportRoute(2, segments[0], 2, s.targetMgr.GetCollectionTargetVersion(ctx, id, meta.CurrentTarget))
+	s.True(ready())
+}
+
+func (s *TargetObserverCheckSuite) TestSyncMetadataFailures() {
+	defer s.kv.Close()
+	channels := []*meta.DmChannel{utils.CreateTestChannel(s.collectionID, 2, 1, "ch")}
+	syncTarget := func() {
+		s.Empty(s.observer.syncNextTargetToDelegator(s.ctx, s.collectionID, channels, 10))
+	}
+	describe := mockey.Mock((*meta.MockBroker).DescribeCollection).Return(nil, context.DeadlineExceeded).Build()
+	syncTarget()
+	describe.UnPatch()
+	defer mockey.Mock((*meta.MockBroker).DescribeCollection).Return(&milvuspb.DescribeCollectionResponse{}, nil).Build().UnPatch()
+	syncTarget() // no target partitions
+	defer mockey.Mock((*meta.TargetManager).GetPartitions).Return([]int64{s.partitionID}, nil).Build().UnPatch()
+	defer mockey.Mock((*meta.MockBroker).ListIndexesWithVersion).Return(nil, int64(0), context.DeadlineExceeded).Build().UnPatch()
+	syncTarget()
 }

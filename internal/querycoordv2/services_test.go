@@ -1245,23 +1245,47 @@ func (suite *ServiceSuite) TestRefreshCollection() {
 		suite.ErrorIs(err, merr.ErrCollectionNotLoaded)
 	}
 
-	// Test refresh all collections
+	// Report both channels even for replicas with only one assigned node.
+	report := func(id int64) {
+		version := suite.targetMgr.GetCollectionTargetVersion(ctx, id, meta.CurrentTarget)
+		for _, replica := range suite.meta.GetByCollection(ctx, id) {
+			node := suite.sortInt64(replica.GetNodes())[0]
+			suite.updateSegmentDist(id, node)
+			var channels []*meta.DmChannel
+			for _, name := range suite.channels[id] {
+				routes := make(map[int64]int64)
+				for segment := range suite.targetMgr.GetSealedSegmentsByChannel(ctx, id, name, meta.CurrentTarget) {
+					routes[segment] = node
+				}
+				ch := utils.CreateTestChannel(id, node, 1, name)
+				ch.View = utils.CreateTestLeaderView(node, id, name, routes, nil)
+				ch.View.TargetVersion = version
+				ch.View.Status = &querypb.LeaderViewStatus{Serviceable: true}
+				channels = append(channels, ch)
+			}
+			suite.dist.ChannelDistManager.Update(node, channels...)
+		}
+	}
 	for _, id := range suite.collections {
-		// Load and explicitly mark load percentage to 100%.
-		suite.updateChannelDist(ctx, id)
-		suite.updateSegmentDist(id, suite.nodes[0])
+		report(id)
 		suite.updateCollectionStatus(ctx, id, querypb.LoadStatus_Loaded)
-
-		err := server.refreshCollection(ctx, id)
-		suite.NoError(err)
-
+		suite.Require().NoError(server.refreshCollection(ctx, id))
 		readyCh, err := server.targetObserver.UpdateNextTarget(id)
-		suite.NoError(err)
-		<-readyCh
+		suite.Require().NoError(err)
+		server.targetObserver.TriggerUpdateCurrentTarget(id)
+		select {
+		case <-readyCh:
+		case <-time.After(10 * time.Second):
+			suite.FailNow("target promotion timed out")
+		}
 
-		// Now the refresh must be done
 		collection := server.meta.GetCollection(ctx, id)
-		suite.True(collection.IsRefreshed())
+		suite.False(collection.IsRefreshed())
+		report(id)
+		suite.Eventually(func() bool {
+			server.targetObserver.TriggerUpdateCurrentTarget(id)
+			return collection.IsRefreshed()
+		}, 10*time.Second, 50*time.Millisecond)
 	}
 
 	// Test refresh not ready
@@ -1990,19 +2014,23 @@ func (suite *ServiceSuite) TestPromoteLoadConfigReplicasByResourceGroup() {
 
 	reportDistribution := func(node, missingSegment int64) {
 		var channels []*meta.DmChannel
+		var copies []*meta.Segment
 		for _, collection := range suite.collections {
 			for _, name := range suite.channels[collection] {
 				segments := make(map[int64]int64)
 				for id := range suite.targetMgr.GetSealedSegmentsByChannel(ctx, collection, name, meta.CurrentTarget) {
 					segments[id] = node
+					copies = append(copies, utils.CreateTestSegment(collection, 0, id, node, 1, name))
 				}
 				delete(segments, missingSegment)
 				channel := utils.CreateTestChannel(collection, node, 1, name)
 				channel.View = utils.CreateTestLeaderView(node, collection, name, segments, nil)
+				channel.View.TargetVersion = suite.targetMgr.GetCollectionTargetVersion(ctx, collection, meta.CurrentTarget)
 				channel.View.Status = &querypb.LeaderViewStatus{Serviceable: true}
 				channels = append(channels, channel)
 			}
 		}
+		suite.dist.SegmentDistManager.Update(node, copies...)
 		suite.dist.ChannelDistManager.Update(node, channels...)
 	}
 	assertLeaders := func(nodes ...int64) {
@@ -2552,4 +2580,139 @@ func (suite *ServiceSuite) TearDownTest() {
 
 func TestService(t *testing.T) {
 	suite.Run(t, new(ServiceSuite))
+}
+
+func (suite *ServiceSuite) TestIndependentLoadConfigReadiness() {
+	ctx := context.Background()
+	const collection, partition, name = 1000, 100, "ch"
+	suite.targetObserver.Stop()
+	suite.collectionObserver.Stop()
+	suite.expectLoadMetaRPCs()
+	suite.Require().NoError(suite.meta.PutCollection(ctx,
+		utils.CreateTestCollectionWithStatus(collection, 3, querypb.LoadStatus_Loaded),
+		utils.CreateTestPartition(collection, partition)))
+	for node, rg := range map[int64]string{1: "blue", 2: "green-1", 3: "green-2"} {
+		replica := meta.NewReplica(&querypb.Replica{
+			ID: node, CollectionID: collection, ResourceGroup: rg, Nodes: []int64{node},
+		}).CopyForWrite()
+		replica.SetQueryInvisible(node != 1)
+		suite.Require().NoError(suite.meta.Put(ctx, replica.IntoReplica()))
+	}
+
+	channels := []*datapb.VchannelInfo{{CollectionID: collection, ChannelName: name}}
+	old := utils.CreateTestSegmentInfo(collection, partition, 10, name)
+	old.DataVersion = 1
+	compacted := utils.CreateTestSegmentInfo(collection, partition, 11, name)
+	previous := mockey.Mock((*meta.MockBroker).GetRecoveryInfoV2).Return(channels, []*datapb.SegmentInfo{old, compacted}, nil).Build()
+	err := suite.targetMgr.UpdateCollectionNextTarget(ctx, collection)
+	previous.UnPatch()
+	suite.Require().NoError(err)
+	suite.Require().True(suite.targetMgr.UpdateCollectionCurrentTarget(ctx, collection))
+	oldVersion := suite.targetMgr.GetCollectionTargetVersion(ctx, collection, meta.CurrentTarget)
+	next := utils.CreateTestSegmentInfo(collection, partition, 10, name)
+	next.DataVersion = 2
+	defer mockey.Mock((*meta.MockBroker).GetRecoveryInfoV2).Return(channels, []*datapb.SegmentInfo{next}, nil).Build().UnPatch()
+
+	report := func(node, version int64, dataVersion int32) {
+		ch := utils.CreateTestChannel(collection, node, 1, name)
+		ch.View = utils.CreateTestLeaderView(node, collection, name, map[int64]int64{10: node}, nil)
+		ch.View.Status = &querypb.LeaderViewStatus{Serviceable: true}
+		ch.View.TargetVersion = version
+		suite.dist.SegmentDistManager.Update(node, &meta.Segment{SegmentInfo: next, DataVersion: &dataVersion})
+		suite.dist.ChannelDistManager.Update(node, ch)
+	}
+	report(1, oldVersion, 1)
+	report(2, oldVersion, 2)
+	suite.ErrorIs(suite.server.CheckReplicasServiceable(ctx, collection)[2], merr.ErrSegmentLack)
+
+	observer := observers.NewTargetObserver(suite.meta, suite.targetMgr, suite.dist, suite.broker, suite.cluster, suite.nodeMgr)
+	suite.server.targetObserver = observer
+	suite.Require().NoError(suite.server.refreshCollection(ctx, collection))
+	observer.Start()
+	defer observer.Stop()
+	suite.Require().Eventually(func() bool {
+		return suite.targetMgr.GetCollectionTargetVersion(ctx, collection, meta.CurrentTarget) > oldVersion
+	}, 5*time.Second, 20*time.Millisecond)
+	version := suite.targetMgr.GetCollectionTargetVersion(ctx, collection, meta.CurrentTarget)
+	suite.ErrorIs(suite.server.CheckReplicasServiceable(ctx, collection)[2], merr.ErrChannelNotAvailable)
+	report(2, version, 2)
+	errs := suite.server.CheckReplicasServiceable(ctx, collection)
+	suite.ErrorIs(errs[1], merr.ErrSegmentNotLoaded)
+	suite.NoError(errs[2])
+	suite.Error(errs[3])
+	// Green is ready but invisible. Keep the old serving route available while
+	// withholding refresh completion from proxies that may still cache it.
+	leaders, err := suite.server.GetShardLeaders(ctx, &querypb.GetShardLeadersRequest{
+		CollectionID: collection, WithUnserviceableShards: true,
+	})
+	suite.Require().NoError(merr.CheckRPCCall(leaders, err))
+	suite.Require().Len(leaders.GetShards(), 1)
+	suite.Equal([]int64{1}, leaders.GetShards()[0].GetNodeIds())
+	suite.server.tryPromoteReadyLoadConfigReplicas(ctx)
+	suite.True(suite.meta.GetByCollectionAndNode(ctx, collection, 2).IsQueryVisible())
+	suite.False(suite.meta.GetByCollectionAndNode(ctx, collection, 3).IsQueryVisible())
+
+	// No-op pulls can move CurrentTarget ahead of the latest distribution report.
+	ready, err := observer.UpdateNextTarget(collection)
+	suite.Require().NoError(err)
+	observer.TriggerUpdateCurrentTarget(collection)
+	select {
+	case <-ready:
+	case <-time.After(10 * time.Second):
+		suite.FailNow("no-op promotion timed out")
+	}
+	suite.Greater(suite.targetMgr.GetCollectionTargetVersion(ctx, collection, meta.CurrentTarget), version)
+	suite.NoError(suite.server.CheckReplicasServiceable(ctx, collection)[2])
+	suite.False(suite.meta.GetCollection(ctx, collection).IsRefreshed())
+	report(1, version, 2)
+	suite.Eventually(func() bool {
+		observer.TriggerUpdateCurrentTarget(collection)
+		return suite.meta.GetCollection(ctx, collection).IsRefreshed()
+	}, 5*time.Second, 50*time.Millisecond)
+}
+
+func (suite *ServiceSuite) TestRefreshCollectionConcurrentRelease() {
+	ctx := context.Background()
+	id := suite.collections[0]
+	suite.targetObserver.Stop()
+	suite.collectionObserver.Stop()
+	suite.Require().NoError(suite.meta.PutCollection(ctx,
+		utils.CreateTestCollectionWithStatus(id, 1, querypb.LoadStatus_Loaded)))
+	defer mockey.Mock((*meta.CollectionManager).UpdateCollection).Return(merr.ErrCollectionNotFound).Build().UnPatch()
+	suite.NoError(suite.server.refreshCollection(ctx, id))
+}
+
+func (suite *ServiceSuite) TestRecoveredTargetWaitsForSegmentVersions() {
+	ctx := context.Background()
+	suite.targetObserver.Stop()
+	suite.collectionObserver.Stop()
+	id := suite.collections[0]
+	partition := suite.partitions[id][0]
+	suite.Require().NoError(suite.meta.PutCollection(ctx, utils.CreateTestCollection(id, 1), utils.CreateTestPartition(id, partition)))
+	suite.Require().NoError(suite.meta.Put(ctx, utils.CreateTestReplica(1, id, []int64{1})))
+	suite.expectGetRecoverInfo(id)
+	suite.Require().NoError(suite.targetMgr.UpdateCollectionNextTarget(ctx, id))
+	suite.Require().True(suite.targetMgr.UpdateCollectionCurrentTarget(ctx, id))
+	suite.targetMgr.SaveCurrentTarget(ctx, suite.store)
+	suite.targetMgr.RemoveCollection(ctx, id)
+	suite.Require().NoError(suite.targetMgr.Recover(ctx, suite.store))
+	report := func() {
+		var channels []*meta.DmChannel
+		for name := range suite.targetMgr.GetDmChannelsByCollection(ctx, id, meta.CurrentTarget) {
+			ch := utils.CreateTestChannel(id, 1, 1, name)
+			ch.View = utils.CreateTestLeaderView(1, id, name, map[int64]int64{1: 1, 2: 1}, nil)
+			ch.View.TargetVersion = suite.targetMgr.GetCollectionTargetVersion(ctx, id, meta.CurrentTarget)
+			ch.View.Status = &querypb.LeaderViewStatus{Serviceable: true}
+			channels = append(channels, ch)
+		}
+		suite.dist.ChannelDistManager.Update(1, channels...)
+	}
+	suite.updateSegmentDist(id, 1, partition)
+	report()
+	suite.ErrorIs(suite.server.CheckAllReplicasServiceable(ctx, id), merr.ErrCollectionOnRecovering)
+	suite.Require().NoError(suite.targetMgr.UpdateCollectionNextTarget(ctx, id))
+	suite.Require().True(suite.targetMgr.UpdateCollectionCurrentTarget(ctx, id))
+	suite.ErrorIs(suite.server.CheckAllReplicasServiceable(ctx, id), merr.ErrChannelNotAvailable)
+	report()
+	suite.NoError(suite.server.CheckAllReplicasServiceable(ctx, id))
 }

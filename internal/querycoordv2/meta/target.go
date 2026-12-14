@@ -75,6 +75,29 @@ func NewCollectionTarget(segments map[int64]*datapb.SegmentInfo, dmChannels map[
 	}
 }
 
+// setRequiredTargetVersions runs before publishing a freshly pulled target.
+// Re-pulling identical sealed data must not make an acknowledged route flap.
+func (p *CollectionTarget) setRequiredTargetVersions(current *CollectionTarget) {
+	for name, channel := range p.dmChannels {
+		channel.RequiredTargetVersion = p.version
+		if current == nil || current.dmChannels[name] == nil || current.dmChannels[name].LacksSegmentVersions {
+			continue
+		}
+		segments := p.channel2Segments[name]
+		if len(segments) != len(current.channel2Segments[name]) {
+			continue
+		}
+		unchanged := lo.EveryBy(segments, func(segment *datapb.SegmentInfo) bool {
+			old := current.segments[segment.GetID()]
+			return old != nil && old.GetInsertChannel() == name && old.GetNumOfRows() == segment.GetNumOfRows() &&
+				old.GetManifestPath() == segment.GetManifestPath() && old.GetDataVersion() == segment.GetDataVersion()
+		})
+		if unchanged {
+			channel.RequiredTargetVersion = current.dmChannels[name].RequiredTargetVersion
+		}
+	}
+}
+
 func FromPbCollectionTarget(target *querypb.CollectionTarget) *CollectionTarget {
 	segments := make(map[int64]*datapb.SegmentInfo)
 	dmChannels := make(map[string]*DmChannel)
@@ -112,6 +135,7 @@ func FromPbCollectionTarget(target *querypb.CollectionTarget) *CollectionTarget 
 			partitions = append(partitions, partition.GetPartitionID())
 		}
 		dmChannels[t.GetChannelName()] = &DmChannel{
+			LacksSegmentVersions: len(channel2Segments[t.GetChannelName()]) > 0,
 			VchannelInfo: &datapb.VchannelInfo{
 				CollectionID:        target.GetCollectionID(),
 				ChannelName:         t.GetChannelName(),

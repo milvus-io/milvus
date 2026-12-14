@@ -75,6 +75,12 @@ type targetUpdateRequest struct {
 
 type initRequest struct{}
 
+type refreshWaiter struct {
+	version  int64
+	segments map[string]map[int64]*datapb.SegmentInfo
+	done     chan struct{}
+}
+
 type TargetObserver struct {
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
@@ -86,7 +92,8 @@ type TargetObserver struct {
 	nodeMgr   *session.NodeManager
 
 	initChan chan initRequest
-	// nextTargetLastUpdate map[int64]time.Time
+	// Refresh waiters are independent of ordinary load and partition notifications.
+	refreshes            *typeutil.ConcurrentMap[int64, refreshWaiter]
 	pendingIndexUpdates  sync.Map // collection IDs whose index DDL needs publication
 	nextTargetLastUpdate *typeutil.ConcurrentMap[int64, time.Time]
 	updateChan           chan targetUpdateRequest
@@ -119,6 +126,7 @@ func NewTargetObserver(
 		broker:               broker,
 		cluster:              cluster,
 		nodeMgr:              nodeMgr,
+		refreshes:            typeutil.NewConcurrentMap[int64, refreshWaiter](),
 		nextTargetLastUpdate: typeutil.NewConcurrentMap[int64, time.Time](),
 		updateChan:           make(chan targetUpdateRequest, 10),
 		readyNotifiers:       make(map[int64][]chan struct{}),
@@ -239,6 +247,7 @@ func (ob *TargetObserver) schedule(ctx context.Context) {
 				ob.mut.Unlock()
 
 				ob.keylocks.Lock(req.CollectionID)
+				ob.finishRefresh(req.CollectionID)
 				ob.targetMgr.RemoveCollection(ctx, req.CollectionID)
 				ob.keylocks.Unlock(req.CollectionID)
 				req.Notifier <- nil
@@ -351,18 +360,29 @@ func (ob *TargetObserver) check(ctx context.Context, collectionID int64) {
 		ob.pendingIndexUpdates.Store(collectionID, struct{}{})
 	}
 
-	if ob.shouldUpdateCurrentTarget(ctx, collectionID) {
+	checker := utils.NewSegmentDataChecker(ob.distMgr)
+	// Check reports against the last promotion before publishing another version.
+	if refresh, ok := ob.refreshes.Get(collectionID); ok && ob.refreshReady(ctx, collectionID, refresh, checker) {
+		ob.finishRefresh(collectionID)
+	}
+	if ob.shouldUpdateCurrentTarget(ctx, collectionID, checker) {
 		ob.updateCurrentTarget(ctx, collectionID)
 	}
 
 	if ob.shouldUpdateNextTarget(ctx, collectionID) {
 		// update next target in collection level
-		ob.updateNextTarget(ctx, collectionID)
+		err := ob.updateNextTarget(ctx, collectionID)
 
 		// sync next target to delegator if current target not exist, to support partial search
-		if !ob.targetMgr.IsCurrentTargetExist(ctx, collectionID, -1) {
+		if err == nil && !ob.targetMgr.IsCurrentTargetExist(ctx, collectionID, -1) {
 			newVersion := ob.targetMgr.GetCollectionTargetVersion(ctx, collectionID, meta.NextTarget)
-			ob.syncNextTargetToDelegator(ctx, collectionID, ob.distMgr.ChannelDistManager.GetByFilter(meta.WithCollectionID2Channel(collectionID)), newVersion)
+			channels := ob.distMgr.ChannelDistManager.GetByFilter(meta.WithCollectionID2Channel(collectionID))
+			if paramtable.Get().QueryCoordCfg.UpdateTargetNeedSegmentDataReady.GetAsBool() {
+				channels = lo.Filter(channels, func(ch *meta.DmChannel, _ int) bool {
+					return ch.View != nil && checker.CheckDelegatorSegmentDataReady(ctx, ob.targetMgr, ch.View, meta.NextTarget, true) == nil
+				})
+			}
+			ob.syncNextTargetToDelegator(ctx, collectionID, channels, newVersion)
 		}
 	}
 
@@ -383,6 +403,92 @@ func (ob *TargetObserver) init(ctx context.Context, collectionID int64) {
 	// check() takes the lock itself. It updates the current target if all segments/channels are
 	// ready, and refreshes the collection loading status upon restart.
 	ob.check(ctx, collectionID)
+}
+
+// RefreshCollection coalesces overlapping refreshes under the target lock.
+// Install the notifier before pulling so import segments get refresh priority.
+func (ob *TargetObserver) RefreshCollection(ctx context.Context, collectionID int64) error {
+	ob.keylocks.Lock(collectionID)
+	defer ob.keylocks.Unlock(collectionID)
+
+	waiter, pending := ob.refreshes.Get(collectionID)
+	if !pending {
+		waiter.done = make(chan struct{})
+		if err := ob.meta.UpdateCollection(ctx, collectionID, meta.SetNotifierCollectionOp(waiter.done)); err != nil {
+			return err
+		}
+	}
+	if err := ob.updateNextTarget(ctx, collectionID); err != nil {
+		if !pending {
+			close(waiter.done)
+		}
+		return err
+	}
+	waiter.version = 0 // Pin the first promotion following this request.
+	waiter.segments = nil
+	ob.refreshes.Insert(collectionID, waiter)
+	return nil
+}
+
+// Called under the collection lock on completion or release.
+func (ob *TargetObserver) finishRefresh(collectionID int64) {
+	if refresh, ok := ob.refreshes.GetAndRemove(collectionID); ok {
+		close(refresh.done)
+	}
+}
+
+// Proxy may retry on a cached leader, including one marked unserviceable.
+// Require acknowledgement from every potential route, independently of the
+// channel coverage used to promote targets.
+func (ob *TargetObserver) refreshReady(ctx context.Context, collectionID int64, refresh refreshWaiter, checker *utils.SegmentDataChecker) bool {
+	if refresh.version == 0 {
+		return false
+	}
+	// Include previous leaders during handoff. A removed replica may still have
+	// a live delegator in the proxy cache until its channel is released.
+	covered := make(map[int64]typeutil.Set[string])
+	for _, replica := range ob.meta.GetByCollection(ctx, collectionID) {
+		if replica.IsQueryVisible() {
+			covered[replica.GetID()] = typeutil.NewSet[string]()
+		}
+	}
+	if len(covered) == 0 || len(refresh.segments) == 0 {
+		return false
+	}
+	for _, leader := range ob.distMgr.ChannelDistManager.GetByFilter(meta.WithCollectionID2Channel(collectionID)) {
+		name := leader.GetChannelName()
+		segments, tracked := refresh.segments[name]
+		if !tracked {
+			continue
+		}
+		replica := ob.meta.GetByCollectionAndNode(ctx, collectionID, leader.Node)
+		if replica == nil {
+			return false
+		}
+		names, visible := covered[replica.GetID()]
+		if !visible {
+			continue
+		}
+		if !leader.IsServiceable() || leader.View.TargetVersion < refresh.version {
+			return false
+		}
+		// A later acknowledgement alone cannot excuse a missing route. Only
+		// retire pinned IDs that have actually left the current target.
+		retired := func(id int64) bool {
+			return leader.View.TargetVersion > refresh.version &&
+				ob.targetMgr.GetSealedSegment(ctx, collectionID, id, meta.CurrentTarget) == nil
+		}
+		if checker.CheckRoutedSegments(leader.View, segments, retired) != nil {
+			return false
+		}
+		names.Insert(name)
+	}
+	for _, names := range covered {
+		if len(names) != len(refresh.segments) {
+			return false
+		}
+	}
+	return true
 }
 
 // UpdateNextTarget updates the next target,
@@ -456,6 +562,11 @@ func (ob *TargetObserver) clean() {
 	ob.nextTargetLastUpdate.Range(func(collectionID int64, _ time.Time) bool {
 		if !collectionSet.Contain(collectionID) {
 			ob.nextTargetLastUpdate.Remove(collectionID)
+			ob.keylocks.Lock(collectionID)
+			if ob.meta.GetCollection(context.TODO(), collectionID) == nil {
+				ob.finishRefresh(collectionID)
+			}
+			ob.keylocks.Unlock(collectionID)
 		}
 		return true
 	})
@@ -502,7 +613,7 @@ func (ob *TargetObserver) updateNextTargetTimestamp(collectionID int64) {
 	ob.nextTargetLastUpdate.Insert(collectionID, time.Now())
 }
 
-func (ob *TargetObserver) shouldUpdateCurrentTarget(ctx context.Context, collectionID int64) bool {
+func (ob *TargetObserver) shouldUpdateCurrentTarget(ctx context.Context, collectionID int64, checker *utils.SegmentDataChecker) bool {
 	replicaNum := ob.meta.GetReplicaNumber(ctx, collectionID)
 	log := mlog.With(
 		mlog.FieldCollectionID(collectionID),
@@ -519,75 +630,53 @@ func (ob *TargetObserver) shouldUpdateCurrentTarget(ctx context.Context, collect
 
 	newVersion := ob.targetMgr.GetCollectionTargetVersion(ctx, collectionID, meta.NextTarget)
 
-	// checkDelegatorDataReady checks if a delegator is ready for the next target.
-	// A delegator is considered ready if:
-	// 1. Its target version matches the new version and it is serviceable, OR
-	// 2. Its data is ready for the next target (all segments and channels are loaded)
+	needSegmentDataReady := paramtable.Get().QueryCoordCfg.UpdateTargetNeedSegmentDataReady.GetAsBool()
 	checkDelegatorDataReady := func(replica *meta.Replica, channel *meta.DmChannel) bool {
 		err := utils.CheckDelegatorDataReady(ob.nodeMgr, ob.targetMgr, channel.View, meta.NextTarget)
-		dataReadyForNextTarget := err == nil
-		if !dataReadyForNextTarget {
-			log.Info(ctx, "check delegator",
-				mlog.FieldCollectionID(collectionID),
-				mlog.Int64("replicaID", replica.GetID()),
-				mlog.FieldNodeID(channel.Node),
-				mlog.String("channelName", channel.GetChannelName()),
-				mlog.Int64("targetVersion", channel.View.TargetVersion),
-				mlog.Int64("newTargetVersion", newVersion),
-				mlog.Bool("isServiceable", channel.IsServiceable()),
-				mlog.Int64("version", channel.Version),
-				mlog.Err(err),
-			)
+		if err != nil && newVersion == channel.View.TargetVersion && channel.IsServiceable() {
+			err = nil
 		}
-		return (newVersion == channel.View.TargetVersion && channel.IsServiceable()) || dataReadyForNextTarget
+		if err == nil && needSegmentDataReady {
+			err = checker.CheckDelegatorSegmentDataReady(ctx, ob.targetMgr, channel.View, meta.NextTarget, false)
+		}
+		if err != nil {
+			log.RatedInfo(ctx, rate.Limit(10), "delegator not ready for next target",
+				mlog.Int64("replicaID", replica.GetID()), mlog.FieldNodeID(channel.Node),
+				mlog.FieldVChannel(channel.GetChannelName()), mlog.Int64("targetVersion", channel.View.TargetVersion),
+				mlog.Int64("newTargetVersion", newVersion), mlog.Err(err))
+		}
+		return err == nil
 	}
 
-	// Iterate through each replica to check if all its delegators are ready.
-	// this approach ensures each replica has at least one ready delegator for every channel.
-	// This prevents the issue where some replicas may lack nodes during dynamic replica scaling,
-	// while the total count still meets the threshold.
-	readyDelegatorsInCollection := make([]*meta.DmChannel, 0)
-	replicas := ob.meta.GetByCollection(ctx, collectionID)
-	for _, replica := range replicas {
-		readyDelegatorsInReplica := make([]*meta.DmChannel, 0)
+	var ready []*meta.DmChannel
+	for _, replica := range ob.meta.GetByCollection(ctx, collectionID) {
 		for channel := range channelNames {
-			// Filter delegators by replica to ensure we only check delegators belonging to this replica
-			delegatorList := ob.distMgr.ChannelDistManager.GetByFilter(meta.WithReplica2Channel(replica), meta.WithChannelName2Channel(channel))
-			readyDelegatorsInChannel := lo.Filter(delegatorList, func(ch *meta.DmChannel, _ int) bool {
-				return checkDelegatorDataReady(replica, ch)
-			})
-
-			if len(readyDelegatorsInChannel) > 0 {
-				readyDelegatorsInReplica = append(readyDelegatorsInReplica, readyDelegatorsInChannel...)
+			delegators := ob.distMgr.ChannelDistManager.GetByFilter(meta.WithReplica2Channel(replica), meta.WithChannelName2Channel(channel))
+			for _, d := range delegators {
+				if checkDelegatorDataReady(replica, d) {
+					ready = append(ready, d)
+				}
 			}
 		}
-		readyDelegatorsInCollection = append(readyDelegatorsInCollection, readyDelegatorsInReplica...)
 	}
 
-	syncSuccess := ob.syncNextTargetToDelegator(ctx, collectionID, readyDelegatorsInCollection, newVersion)
-	syncedChannelNames := lo.Uniq(lo.Map(readyDelegatorsInCollection, func(ch *meta.DmChannel, _ int) string { return ch.ChannelName }))
-	// only after all channel are synced, we can consider the current target is ready
-	if !syncSuccess || !lo.Every(syncedChannelNames, lo.Keys(channelNames)) {
-		return false
-	}
-
-	// segment data satisfies next target spec
-	return !paramtable.Get().QueryCoordCfg.UpdateTargetNeedSegmentDataReady.GetAsBool() ||
-		utils.CheckSegmentDataReady(ctx, collectionID, ob.distMgr, ob.targetMgr, meta.NextTarget) == nil
+	synced := ob.syncNextTargetToDelegator(ctx, collectionID, ready, newVersion)
+	syncedChannelNames := lo.Map(synced, func(ch *meta.DmChannel, _ int) string { return ch.GetChannelName() })
+	return lo.Every(syncedChannelNames, lo.Keys(channelNames))
 }
 
 // sync next target info to delegator as readable snapshot
 // 1. if next target is changed before delegator becomes serviceable, we need to sync the new next target to delegator to support partial search
 // 2. if next target is ready to read, we need to sync the next target to delegator to support full search
-func (ob *TargetObserver) syncNextTargetToDelegator(ctx context.Context, collectionID int64, collReadyDelegatorList []*meta.DmChannel, newVersion int64) bool {
+func (ob *TargetObserver) syncNextTargetToDelegator(ctx context.Context, collectionID int64, collReadyDelegatorList []*meta.DmChannel, newVersion int64) []*meta.DmChannel {
 	if len(collReadyDelegatorList) == 0 {
-		return true
+		return nil
 	}
 
 	collectionInfo, err := ob.broker.DescribeCollection(ctx, collectionID)
 	if err != nil {
 		mlog.Warn(ctx, "failed to describe collection", mlog.Err(err))
-		return false
+		return nil
 	}
 	schema := collectionInfo.GetSchema()
 	schemaBarrierTs := collectionInfo.GetUpdateTimestamp()
@@ -595,29 +684,28 @@ func (ob *TargetObserver) syncNextTargetToDelegator(ctx context.Context, collect
 	partitions, err := utils.GetPartitions(ctx, ob.targetMgr, collectionID)
 	if err != nil {
 		mlog.Warn(ctx, "failed to get partitions", mlog.Err(err))
-		return false
+		return nil
 	}
 
 	indexInfo, indexInfoVersion, err := ob.broker.ListIndexesWithVersion(ctx, collectionID)
 	if err != nil {
 		mlog.Warn(ctx, "fail to get index info of collection", mlog.Err(err))
-		return false
+		return nil
 	}
 
+	synced := make([]*meta.DmChannel, 0, len(collReadyDelegatorList))
 	for _, d := range collReadyDelegatorList {
-		updateVersionAction := ob.genSyncAction(ctx, d.View, newVersion)
 		replica := ob.meta.GetByCollectionAndNode(ctx, collectionID, d.Node)
 		if replica == nil {
 			mlog.Warn(ctx, "replica not found", mlog.FieldNodeID(d.Node), mlog.FieldCollectionID(collectionID))
-			// should not happen, don't update current target if replica not found
-			return false
+			continue
 		}
-
-		if !ob.syncToDelegator(ctx, replica, d.View, updateVersionAction, schema, schemaBarrierTs, partitions, indexInfo, indexInfoVersion) {
-			return false
+		action := ob.genSyncAction(ctx, d.View, newVersion)
+		if ob.syncToDelegator(ctx, replica, d.View, action, schema, schemaBarrierTs, partitions, indexInfo, indexInfoVersion) {
+			synced = append(synced, d)
 		}
 	}
-	return true
+	return synced
 }
 
 func (ob *TargetObserver) syncToDelegator(ctx context.Context, replica *meta.Replica, LeaderView *meta.LeaderView, action *querypb.SyncAction,
@@ -745,6 +833,18 @@ func (ob *TargetObserver) updateAllReplicasCheckpointMetric(ctx context.Context,
 func (ob *TargetObserver) updateCurrentTarget(ctx context.Context, collectionID int64) {
 	mlog.RatedInfo(ctx, rate.Limit(10), "observer trigger update current target", mlog.FieldCollectionID(collectionID))
 	if ob.targetMgr.UpdateCollectionCurrentTarget(ctx, collectionID) {
+		if refresh, ok := ob.refreshes.Get(collectionID); ok {
+			if !paramtable.Get().QueryCoordCfg.UpdateTargetNeedSegmentDataReady.GetAsBool() {
+				ob.finishRefresh(collectionID)
+			} else if refresh.version == 0 {
+				refresh.version = ob.targetMgr.GetCollectionTargetVersion(ctx, collectionID, meta.CurrentTarget)
+				refresh.segments = make(map[string]map[int64]*datapb.SegmentInfo)
+				for name := range ob.targetMgr.GetDmChannelsByCollection(ctx, collectionID, meta.CurrentTarget) {
+					refresh.segments[name] = ob.targetMgr.GetSealedSegmentsByChannel(ctx, collectionID, name, meta.CurrentTarget)
+				}
+				ob.refreshes.Insert(collectionID, refresh)
+			}
+		}
 		ob.mut.Lock()
 		defer ob.mut.Unlock()
 		notifiers := ob.readyNotifiers[collectionID]

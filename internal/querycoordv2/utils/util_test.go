@@ -441,3 +441,49 @@ func (suite *UtilTestSuite) TestCheckSegmentDataReady_DataVersion() {
 func TestUtilSuite(t *testing.T) {
 	suite.Run(t, new(UtilTestSuite))
 }
+
+func (suite *UtilTestSuite) TestCheckDelegatorSegmentDataReady() {
+	const collection, segmentID = 100, 200
+	manifest := func(version int64) string { return packed.MarshalManifestPath("/segments/200", version) }
+	target := &datapb.SegmentInfo{ID: segmentID, CollectionID: collection, ManifestPath: manifest(5), DataVersion: 3}
+	targets := map[int64]*datapb.SegmentInfo{segmentID: target}
+	dist := meta.NewDistributionManager(suite.nodeMgr)
+	segment := func(version, manifestVersion int64, dataVersion int32) *meta.Segment {
+		return &meta.Segment{
+			SegmentInfo: target, Version: version, ManifestPath: manifest(manifestVersion), DataVersion: &dataVersion,
+		}
+	}
+	dist.SegmentDistManager.Update(1, segment(1, 4, 3))
+	dist.SegmentDistManager.Update(2, segment(2, 6, 4), segment(1, 4, 2))
+	dist.SegmentDistManager.Update(3, segment(1, 5, 2))
+	legacy := segment(1, 5, 0)
+	legacy.DataVersion = nil
+	dist.SegmentDistManager.Update(4, legacy)
+	bad := segment(1, 5, 3)
+	bad.ManifestPath = "invalid"
+	dist.SegmentDistManager.Update(5, bad)
+	view := CreateTestLeaderView(9, collection, "ch", nil, nil)
+	checker := NewSegmentDataChecker(dist)
+	strict := func(int64) bool { return false }
+	partial := func(int64) bool { return true }
+	suite.NoError(checker.CheckRoutedSegments(view, nil, strict))
+	suite.ErrorIs(checker.CheckRoutedSegments(view, targets, strict), merr.ErrSegmentLack)
+	suite.NoError(checker.CheckRoutedSegments(view, targets, partial))
+
+	route := func(node int64) error {
+		view.Segments[segmentID] = &querypb.SegmentDist{NodeID: node}
+		return checker.CheckRoutedSegments(view, targets, strict)
+	}
+	suite.NoError(route(2))
+	suite.ErrorIs(route(1), merr.ErrSegmentNotLoaded)
+	suite.ErrorIs(route(3), merr.ErrSegmentNotLoaded)
+	suite.NoError(route(4))
+	suite.Error(route(5))
+	suite.ErrorIs(route(6), merr.ErrSegmentLack)
+	suite.ErrorIs(checker.CheckRoutedSegments(view, targets, partial), merr.ErrSegmentLack)
+
+	// A distribution update becomes visible on the next pass only.
+	dist.SegmentDistManager.Update(1, segment(2, 5, 3))
+	suite.ErrorIs(route(1), merr.ErrSegmentNotLoaded)
+	suite.NoError(NewSegmentDataChecker(dist).CheckRoutedSegments(view, targets, strict))
+}

@@ -954,3 +954,37 @@ func BenchmarkTargetManager(b *testing.B) {
 func TestTargetManager(t *testing.T) {
 	suite.Run(t, new(TargetManagerSuite))
 }
+
+func TestRequiredTargetVersions(t *testing.T) {
+	newTarget := func(version int64, segments ...*datapb.SegmentInfo) *CollectionTarget {
+		target := NewCollectionTarget(lo.KeyBy(segments, (*datapb.SegmentInfo).GetID), map[string]*DmChannel{
+			"a": DmChannelFromVChannel(&datapb.VchannelInfo{ChannelName: "a", CollectionID: 1}),
+			"b": DmChannelFromVChannel(&datapb.VchannelInfo{ChannelName: "b", CollectionID: 1}),
+		}, []int64{1})
+		target.version = version
+		return target
+	}
+	segment := &datapb.SegmentInfo{ID: 1, InsertChannel: "a", NumOfRows: 5, DataVersion: 2}
+	first := newTarget(10, segment)
+	first.setRequiredTargetVersions(nil)
+	same := newTarget(20, segment)
+	same.setRequiredTargetVersions(first)
+	assert.EqualValues(t, 10, same.dmChannels["a"].RequiredTargetVersion)
+	for _, next := range []*CollectionTarget{
+		newTarget(30),
+		newTarget(30, &datapb.SegmentInfo{ID: 1, InsertChannel: "a", NumOfRows: 5, DataVersion: 3}),
+		newTarget(30, &datapb.SegmentInfo{ID: 1, InsertChannel: "a", NumOfRows: 5, DataVersion: 2, ManifestPath: "new"}),
+		newTarget(30, &datapb.SegmentInfo{ID: 2, InsertChannel: "a", NumOfRows: 5, DataVersion: 2}),
+	} {
+		next.setRequiredTargetVersions(same)
+		assert.EqualValues(t, 30, next.dmChannels["a"].RequiredTargetVersion)
+		assert.EqualValues(t, 10, next.dmChannels["b"].RequiredTargetVersion)
+	}
+	recovered := FromPbCollectionTarget(same.toPbMsg())
+	assert.True(t, recovered.dmChannels["a"].LacksSegmentVersions)
+	assert.False(t, recovered.dmChannels["b"].LacksSegmentVersions)
+	fresh := newTarget(40, segment)
+	fresh.setRequiredTargetVersions(recovered)
+	assert.False(t, fresh.dmChannels["a"].LacksSegmentVersions)
+	assert.EqualValues(t, 40, fresh.dmChannels["a"].RequiredTargetVersion)
+}

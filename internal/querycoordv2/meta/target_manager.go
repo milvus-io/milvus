@@ -192,6 +192,7 @@ func (mgr *TargetManager) UpdateCollectionNextTarget(ctx context.Context, collec
 
 	allocatedTarget := NewCollectionTarget(segments, dmChannels, partitionIDs)
 
+	allocatedTarget.setRequiredTargetVersions(mgr.current.getCollectionTarget(collectionID))
 	mgr.next.updateCollectionTarget(collectionID, allocatedTarget)
 
 	mlog.Debug(ctx, "finish to update next targets for collection",
