@@ -202,7 +202,28 @@ func stmRegisterCleanup(t *testing.T, mc MC, collName string) {
 
 func stmFlushAndWait(t *testing.T, ctx CtxT, mc MC, collName string) {
 	t.Helper()
-	task, err := mc.Flush(ctx, client.NewFlushOption(collName))
+	var (
+		task *client.FlushTask
+		err  error
+	)
+	// Standalone 3.0 inherits configs/milvus.yaml flushRate.collection.max=0.1 (1 flush / 10s).
+	// Retry transient flush rate-limit rejections until the token bucket refills.
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		task, err = mc.Flush(ctx, client.NewFlushOption(collName))
+		if err == nil || !strings.Contains(strings.ToLower(err.Error()), "rate limit exceeded") || time.Now().After(deadline) {
+			break
+		}
+		timer := time.NewTimer(time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			err = ctx.Err()
+			common.CheckErr(t, err, true)
+			return
+		case <-timer.C:
+		}
+	}
 	common.CheckErr(t, err, true)
 	common.CheckErr(t, task.Await(ctx), true)
 }
