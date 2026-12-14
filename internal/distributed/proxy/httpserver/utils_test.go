@@ -2423,7 +2423,7 @@ func TestBuildQueryRespWithTextField(t *testing.T) {
 		ValidData: []bool{true, false, true},
 	}
 
-	count, err := fieldDataValueCount(fieldData)
+	count, err := fieldDataValueCount(fieldData, 0)
 	require.NoError(t, err)
 	assert.Equal(t, int64(2), count)
 

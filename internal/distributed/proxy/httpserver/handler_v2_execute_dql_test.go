@@ -54,6 +54,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/proxy/privilege"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
@@ -69,6 +70,56 @@ type executeDQLAdmissionProxy struct {
 	precheckErr error
 	enqueueErr  error
 	results     []*milvuspb.DQLResult
+}
+
+type reportedAction struct {
+	ctx        context.Context
+	req        interface{}
+	fullMethod string
+	action     string
+}
+
+type actionRecorder struct {
+	hookutil.DefaultExtension
+	mu      sync.Mutex
+	actions []reportedAction
+}
+
+func (r *actionRecorder) ReportAction(ctx context.Context, req interface{}, _ interface{}, _ error, fullMethod string, action string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.actions = append(r.actions, reportedAction{ctx: ctx, req: req, fullMethod: fullMethod, action: action})
+	return nil
+}
+
+func (r *actionRecorder) authorizeActions() []reportedAction {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var result []reportedAction
+	for _, action := range r.actions {
+		if action.action == hookutil.ActionAuthorize {
+			result = append(result, action)
+		}
+	}
+	return result
+}
+
+func recordActions(t *testing.T) *actionRecorder {
+	original := hookutil.GetExtension()
+	t.Cleanup(func() { hookutil.SetTestExtension(original) })
+	recorder := &actionRecorder{}
+	hookutil.SetTestExtension(recorder)
+	return recorder
+}
+
+type countingBody struct {
+	io.ReadCloser
+	reads *atomic.Int64
+}
+
+func (b *countingBody) Read(p []byte) (int, error) {
+	b.reads.Add(1)
+	return b.ReadCloser.Read(p)
 }
 
 func (p *executeDQLAdmissionProxy) CheckExecuteDQLAdmission() error { return p.precheckErr }
