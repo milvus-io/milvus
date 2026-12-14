@@ -2,10 +2,10 @@
 # Package metadata and matching decoders from a completed server coverage build.
 set -euo pipefail
 
-source_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+source_root=$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 output=${1:?usage: package_server_coverage.sh OUTPUT_DIRECTORY}
 mkdir -p "$output"
-output=$(cd "$output" && pwd)
+output=$(cd -P "$output" && pwd -P)
 cd "$source_root"
 
 if ! go version -m bin/milvus | grep -F -- '-cover=true' >/dev/null; then
@@ -35,6 +35,9 @@ if [[ -e "$output/coverage" ]]; then
     echo 'Coverage metadata destination already exists; use a fresh output directory' >&2
     exit 1
 fi
+gcno_list=$(mktemp)
+trap 'rm -f "$gcno_list"' EXIT
+find "$source_root/cmake_build" -type f -name '*.gcno' -print0 > "$gcno_list"
 mkdir -p "$output/coverage/gcno" "$output/bin"
 count=0
 while IFS= read -r -d '' file; do
@@ -42,7 +45,7 @@ while IFS= read -r -d '' file; do
     mkdir -p "$(dirname "$destination")"
     cp "$file" "$destination"
     count=$((count + 1))
-done < <(find "$source_root/cmake_build" -type f -name '*.gcno' -print0)
+done < "$gcno_list"
 if [[ "$count" == 0 ]]; then
     echo 'The C++ build contains no coverage metadata (.gcno files)' >&2
     exit 1
@@ -67,8 +70,14 @@ cp "$gcov_tool" "$output/bin/coverage-gcov"
 GOFLAGS= CGO_ENABLED=0 go build -o "$output/bin/coverage-covdata" cmd/covdata
 cp scripts/export_server_coverage.sh "$output/bin/coverage-export"
 chmod +x "$output/bin/coverage-export"
+if command -v sha256sum >/dev/null 2>&1; then
+    binary_sha256=$(sha256sum bin/milvus | awk '{print $1}')
+else
+    binary_sha256=$(shasum -a 256 bin/milvus | awk '{print $1}')
+fi
 {
     printf 'commit=%s\n' "${GIT_COMMIT:-$(git rev-parse HEAD)}"
+    printf 'binary_sha256=%s\n' "$binary_sha256"
     printf 'source_root=%s\n' "$source_root"
     printf 'gcno_files=%s\n' "$count"
     printf 'working_tree_dirty=%s\n' "$(test -z "$(git status --porcelain)" && echo false || echo true)"

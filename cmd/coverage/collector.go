@@ -19,6 +19,7 @@ package coverage
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -36,6 +37,7 @@ import (
 
 type collector struct {
 	root          string
+	binarySHA256  string
 	dump          func() error
 	writeMeta     func(string) error
 	writeCounters func(string) error
@@ -95,6 +97,11 @@ func start(ctx context.Context, root string, dump func() error) error {
 	if err := c.writeMeta(filepath.Join(root, "go")); err != nil {
 		return merr.Wrap(err, "server was not built with Go coverage")
 	}
+	binarySHA256, err := executableSHA256()
+	if err != nil {
+		return merr.Wrap(err, "hash server binary")
+	}
+	c.binarySHA256 = binarySHA256
 	for _, entry := range gcovEnv {
 		if err := os.Setenv(entry.key, entry.value); err != nil {
 			return err
@@ -245,11 +252,12 @@ func (c *collector) snapshot(run string) error {
 	}
 	// The pre-copy check ensures that the dump rewrote every existing counter.
 	manifest, err := json.Marshal(struct {
-		PID        int       `json:"pid"`
-		ExportedAt time.Time `json:"exported_at"`
-		GCDAFiles  int       `json:"gcda_files"`
-		Scope      string    `json:"scope"`
-	}{os.Getpid(), time.Now().UTC(), count, "cumulative since process start"})
+		PID          int       `json:"pid"`
+		BinarySHA256 string    `json:"binary_sha256,omitempty"`
+		ExportedAt   time.Time `json:"exported_at"`
+		GCDAFiles    int       `json:"gcda_files"`
+		Scope        string    `json:"scope"`
+	}{os.Getpid(), c.binarySHA256, time.Now().UTC(), count, "cumulative since process start"})
 	if err != nil {
 		return err
 	}
@@ -303,6 +311,23 @@ func gcdaTimes(root string) (map[string]time.Time, error) {
 		return nil
 	})
 	return times, err
+}
+
+func executableSHA256() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	file, err := os.Open(exe)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, file); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
 func copyFile(source, destination string) error {

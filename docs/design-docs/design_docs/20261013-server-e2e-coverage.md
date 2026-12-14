@@ -138,17 +138,18 @@ distinguished by the collector from unexecuted units; ensure adequate disk space
 and check server `stderr` if native coverage looks unexpectedly low.
 
 In both default and `--raw-only` modes, the exporter verifies that `go/`
-contains nonempty `covmeta.*` and matching nonempty `covcounters.*` files and
-that the actual `.gcda` count matches `gcda_files` in `done.json`. In default
-mode, it also verifies that the `.gcno` count matches `gcno_files` in
-`build-info.txt`, converts Go data into a nonempty `go.out`, pairs C++ counters
-with `.gcno` files, and produces gcov JSON, including units with no hits. It
-archives these alongside raw data, `done.json`, and `build-info.txt`. With
-`--raw-only`, it archives only raw Go/C++ counters and `done.json` for host-side
-decoding with the paired metadata/tools bundle. In both modes, it preserves the
-snapshot on disk for inspection; the caller owns cleanup. Keep the process's
-`cpp/` accumulator until the server has finished, even after deleting individual
-runs.
+contains nonempty `covmeta.*` and matching nonempty `covcounters.*` files, that
+every `.gcda` file is nonempty, and that the actual `.gcda` count matches
+`gcda_files` in `done.json`. In default mode, it also verifies that
+`binary_sha256` in `done.json` matches `build-info.txt` and that the `.gcno`
+count matches `gcno_files` in `build-info.txt`, converts Go data into a
+nonempty `go.out`, copies only `.gcno` notes alongside captured `.gcda` files,
+and produces gcov JSON, including units with no hits. It archives these
+alongside raw data, `done.json`, and `build-info.txt`. With `--raw-only`, it
+archives only raw Go/C++ counters and `done.json` for host-side decoding with
+the paired metadata/tools bundle. In both modes, it preserves the snapshot on
+disk for inspection; the caller owns cleanup. Keep the process's `cpp/`
+accumulator until the server has finished, even after deleting individual runs.
 
 Coverage is cumulative since process start, including startup and background
 work. Go counters are not cleared. GCC dumps merge an interval into existing

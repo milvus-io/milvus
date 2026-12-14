@@ -18,6 +18,8 @@ package coverage
 
 import (
 	"context"
+	"encoding/hex"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,6 +42,7 @@ func fixture(t *testing.T) *collector {
 	}
 	return &collector{
 		root:          root,
+		binarySHA256:  strings.Repeat("a", 64),
 		writeMeta:     write("covmeta.test"),
 		writeCounters: write("covcounters.test"),
 		dump: func() error {
@@ -72,6 +75,23 @@ func TestSnapshotPreservesRawDataAndRejectsReuse(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(run, name)); err != nil {
 			t.Fatal(err)
 		}
+	}
+	rawManifest, err := os.ReadFile(filepath.Join(run, "done.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest struct {
+		BinarySHA256 string `json:"binary_sha256"`
+		GCDAFiles    int    `json:"gcda_files"`
+	}
+	if err := json.Unmarshal(rawManifest, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if manifest.BinarySHA256 != c.binarySHA256 {
+		t.Fatalf("manifest binary_sha256 = %q, want %q", manifest.BinarySHA256, c.binarySHA256)
+	}
+	if manifest.GCDAFiles != 1 {
+		t.Fatalf("manifest gcda_files = %d, want 1", manifest.GCDAFiles)
 	}
 	c.dump = func() error { t.Fatal("duplicate request dumped counters again"); return nil }
 	requestSnapshot(t, c, id)
@@ -340,5 +360,18 @@ func TestSnapshotDetectsRemovedAccumulatorBetweenSnapshots(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(third, "done.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("subsequent snapshot published completion after accumulator loss: %v", err)
+	}
+}
+
+func TestExecutableSHA256(t *testing.T) {
+	sum, err := executableSHA256()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sum) != 64 || strings.ToLower(sum) != sum {
+		t.Fatalf("unexpected sha256 format: %q", sum)
+	}
+	if _, err := hex.DecodeString(sum); err != nil {
+		t.Fatalf("invalid hex sha256 %q: %v", sum, err)
 	}
 }

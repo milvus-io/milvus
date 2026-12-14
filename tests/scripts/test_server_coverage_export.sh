@@ -6,8 +6,13 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/bin" "$work/metadata/gcno/build"
 cp "$source_root/scripts/export_server_coverage.sh" "$work/bin/coverage-export"
-printf 'commit=test\ngcno_files=1\n' > "$work/metadata/build-info.txt"
+binary_sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+other_binary_sha256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+printf 'commit=test\nbinary_sha256=%s\ngcno_files=1\n' "$binary_sha256" > "$work/metadata/build-info.txt"
 touch "$work/metadata/gcno/build/core.gcno"
+# Place a stray .gcda inside metadata to ensure decoding copies only .gcno files
+# and never overwrites freshly captured runtime counters.
+printf 'stale counters\n' > "$work/metadata/gcno/build/core.gcda"
 cat > "$work/bin/coverage-covdata" <<'TOOL'
 #!/usr/bin/env bash
 set -eu
@@ -59,12 +64,25 @@ respond() {
                         printf 'counters\n' > "$run/go/covcounters.0123456789abcdef0123456789abcdef.1.1"
                         ;;
                 esac
-                printf 'counters\n' > "$run/cpp/build/core.gcda"
-                if [[ "$mode" == gcda_count_mismatch ]]; then
-                    printf '{"gcda_files":2}\n' > "$run/done.json"
+                if [[ "$mode" == empty_gcda ]]; then
+                    : > "$run/cpp/build/core.gcda"
                 else
-                    printf '{"gcda_files":1}\n' > "$run/done.json"
+                    printf 'counters\n' > "$run/cpp/build/core.gcda"
                 fi
+                case "$mode" in
+                    gcda_count_mismatch)
+                        printf '{"binary_sha256":"%s","gcda_files":2}\n' "$binary_sha256" > "$run/done.json"
+                        ;;
+                    binary_mismatch)
+                        printf '{"binary_sha256":"%s","gcda_files":1}\n' "$other_binary_sha256" > "$run/done.json"
+                        ;;
+                    missing_binary_sha)
+                        printf '{"gcda_files":1}\n' > "$run/done.json"
+                        ;;
+                    *)
+                        printf '{"binary_sha256":"%s","gcda_files":1}\n' "$binary_sha256" > "$run/done.json"
+                        ;;
+                esac
             fi
             return
         fi
@@ -83,11 +101,20 @@ mkdir "$work/unpacked"
 tar -xzf "$work/success.tar.gz" -C "$work/unpacked"
 test -f "$work/unpacked/go.out"
 test -f "$work/unpacked/cpp/build/core.gcda"
+test "$(cat "$work/unpacked/cpp/build/core.gcda")" = "counters"
 test -f "$work/unpacked/cpp/build/core.gcov.json.gz"
 test -f "$MILVUS_COVERAGE_DIR/runs/$id/done.json"
 if "$work/bin/coverage-export" "$id" "$work/metadata" > "$work/duplicate.out" 2> "$work/stderr.log"; then
     echo 'Accepted a reused snapshot ID' >&2; exit 1
 fi
+# Verify persistent claim file blocks ID reuse even if requests/$id and runs/$id are absent.
+new_process claimed_reuse
+: > "$MILVUS_COVERAGE_DIR/runs/.claim-$id"
+if "$work/bin/coverage-export" "$id" "$work/metadata" > "$work/claimed.out" 2> "$work/stderr.log"; then
+    echo 'Accepted a snapshot ID whose claim marker already exists' >&2; exit 1
+fi
+test ! -s "$work/claimed.out"
+test ! -e "$MILVUS_COVERAGE_DIR/requests/$id"
 
 for scenario in error missing_metadata decoder_failure; do
     new_process "$scenario"
@@ -95,7 +122,7 @@ for scenario in error missing_metadata decoder_failure; do
     if [[ "$scenario" == missing_metadata ]]; then
         metadata="$work/wrong-metadata"
         mkdir -p "$metadata/gcno"
-        printf 'commit=wrong\ngcno_files=1\n' > "$metadata/build-info.txt"
+        printf 'commit=wrong\nbinary_sha256=%s\ngcno_files=1\n' "$binary_sha256" > "$metadata/build-info.txt"
         touch "$metadata/gcno/other.gcno"
     fi
     export FAIL_COVDATA=
@@ -166,8 +193,8 @@ if "$work/raw-only-bin/coverage-export" --unknown "$id" > "$work/unknown-opt.out
 fi
 test ! -s "$work/unknown-opt.out"
 
-# Verify Go coverage file validation and done.json gcda_files count in both modes.
-for mode in empty_go missing_go_counters empty_go_counters mismatched_go_counters gcda_count_mismatch; do
+# Verify Go/C++ coverage file validation and done.json gcda_files count in both modes.
+for mode in empty_go missing_go_counters empty_go_counters mismatched_go_counters empty_gcda gcda_count_mismatch; do
     new_process "decoded_$mode"
     respond "$id" "$mode" & responder=$!
     if "$work/bin/coverage-export" "$id" "$work/metadata" > "$work/decoded_$mode.out" 2> "$work/stderr.log"; then
@@ -185,9 +212,30 @@ for mode in empty_go missing_go_counters empty_go_counters mismatched_go_counter
     test ! -s "$work/raw_$mode.out"
 done
 
-# Verify build-info.txt gcno_files mismatch is rejected before issuing a request.
+# Verify decoded mode rejects missing or mismatched binary_sha256 between server and metadata.
+for mode in binary_mismatch missing_binary_sha; do
+    new_process "decoded_$mode"
+    respond "$id" "$mode" & responder=$!
+    if "$work/bin/coverage-export" "$id" "$work/metadata" > "$work/decoded_$mode.out" 2> "$work/stderr.log"; then
+        echo "Accepted decoded $mode" >&2; exit 1
+    fi
+    wait "$responder"
+    test ! -s "$work/decoded_$mode.out"
+done
+
+# Verify build-info.txt missing binary_sha256 or mismatched gcno_files is rejected before issuing a request.
+mkdir -p "$work/no-sha-metadata/gcno/build"
+printf 'commit=test\ngcno_files=1\n' > "$work/no-sha-metadata/build-info.txt"
+touch "$work/no-sha-metadata/gcno/build/core.gcno"
+new_process missing_build_sha
+if "$work/bin/coverage-export" "$id" "$work/no-sha-metadata" > "$work/missing_build_sha.out" 2> "$work/stderr.log"; then
+    echo 'Accepted metadata without binary_sha256' >&2; exit 1
+fi
+test ! -s "$work/missing_build_sha.out"
+test ! -e "$MILVUS_COVERAGE_DIR/requests/$id"
+
 mkdir -p "$work/incomplete-metadata/gcno/build"
-printf 'commit=test\ngcno_files=2\n' > "$work/incomplete-metadata/build-info.txt"
+printf 'commit=test\nbinary_sha256=%s\ngcno_files=2\n' "$binary_sha256" > "$work/incomplete-metadata/build-info.txt"
 touch "$work/incomplete-metadata/gcno/build/core.gcno"
 new_process gcno_mismatch
 if "$work/bin/coverage-export" "$id" "$work/incomplete-metadata" > "$work/gcno_mismatch.out" 2> "$work/stderr.log"; then
@@ -196,18 +244,22 @@ fi
 test ! -s "$work/gcno_mismatch.out"
 test ! -e "$MILVUS_COVERAGE_DIR/requests/$id"
 
-# Verify Makefile preserves servercoverage tag even with command-line MILVUS_GO_BUILD_TAGS.
-make_cmd=$(make -s -n -C "$source_root" build-go OS=Linux USE_SERVER_COVERAGE=ON MILVUS_GO_BUILD_TAGS=dynamic,custom)
+# Verify Makefile preserves servercoverage tag even with command-line MILVUS_GO_BUILD_TAGS
+# and regardless of inherited parent make/environment flags.
+make_cmd=$(env -u MAKEFLAGS -u WITH_GPU -u USE_TSAN -u USE_ASAN -u MILVUS_FIPS_ENABLED \
+    make -s -n -C "$source_root" build-go OS=Linux WITH_GPU=OFF USE_TSAN=OFF MILVUS_FIPS_ENABLED=OFF USE_SERVER_COVERAGE=ON MILVUS_GO_BUILD_TAGS=dynamic,custom)
 printf '%s\n' "$make_cmd" | grep -F -- '-cover -covermode=atomic' >/dev/null
 printf '%s\n' "$make_cmd" | grep -E -- '-tags "([^"]*,)?servercoverage(,|")' >/dev/null
 printf '%s\n' "$make_cmd" | grep -F -- 'dynamic,custom,servercoverage' >/dev/null
 
-make_fips_cmd=$(make -s -n -C "$source_root" build-go OS=Linux USE_SERVER_COVERAGE=ON MILVUS_FIPS_ENABLED=ON MILVUS_GO_BUILD_TAGS=dynamic,custom)
+make_fips_cmd=$(env -u MAKEFLAGS -u WITH_GPU -u USE_TSAN -u USE_ASAN -u MILVUS_FIPS_ENABLED \
+    make -s -n -C "$source_root" build-go OS=Linux WITH_GPU=OFF USE_TSAN=OFF USE_SERVER_COVERAGE=ON MILVUS_FIPS_ENABLED=ON MILVUS_GO_BUILD_TAGS=dynamic,custom)
 printf '%s\n' "$make_fips_cmd" | grep -F -- '-cover -covermode=atomic' >/dev/null
 printf '%s\n' "$make_fips_cmd" | grep -E -- '-tags "([^"]*,)?servercoverage(,|")' >/dev/null
 printf '%s\n' "$make_fips_cmd" | grep -E -- '-tags "([^"]*,)?milvus_fips(,|")' >/dev/null
 
-make_off_cmd=$(make -s -n -C "$source_root" build-go OS=Linux USE_SERVER_COVERAGE=OFF MILVUS_GO_BUILD_TAGS=dynamic,custom)
+make_off_cmd=$(env -u MAKEFLAGS -u WITH_GPU -u USE_TSAN -u USE_ASAN -u MILVUS_FIPS_ENABLED \
+    make -s -n -C "$source_root" build-go OS=Linux WITH_GPU=OFF USE_TSAN=OFF MILVUS_FIPS_ENABLED=OFF USE_SERVER_COVERAGE=OFF MILVUS_GO_BUILD_TAGS=dynamic,custom)
 if printf '%s\n' "$make_off_cmd" | grep -F -- 'servercoverage' >/dev/null; then
     echo 'Included servercoverage tag when USE_SERVER_COVERAGE=OFF' >&2; exit 1
 fi
