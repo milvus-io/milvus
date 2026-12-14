@@ -77,7 +77,7 @@ func EstimateSegmentsLoadResource(ctx context.Context, schema *schemapb.Collecti
 
 	// Resolve inherited settings once for the entire batch of segment estimates.
 	if options.TieredEvictionEnabled {
-		schema = schemautil.MaterializeFieldEvictableSettings(schema)
+		schema = schemautil.MaterializeFieldCachePolicy(schema)
 	}
 	usage := ResourceUsage{}
 	for _, segment := range segments {

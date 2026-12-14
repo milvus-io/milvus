@@ -28,27 +28,34 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-func TestMaterializeFieldEvictableSettings(t *testing.T) {
+func TestMaterializeFieldCachePolicy(t *testing.T) {
 	schema := &schemapb.CollectionSchema{
 		Properties: []*commonpb.KeyValuePair{
 			{Key: common.EvictableScalarFieldKey, Value: "true"},
 			{Key: common.EvictableVectorFieldKey, Value: "false"},
+			{Key: common.WarmupScalarFieldKey, Value: "sync"},
 		},
 		Fields: []*schemapb.FieldSchema{
 			{FieldID: 1, Name: "scalar", DataType: schemapb.DataType_Int64},
 			{FieldID: 2, Name: "vector", DataType: schemapb.DataType_FloatVector},
 			{
-				FieldID:    3,
-				Name:       "explicit_scalar",
-				DataType:   schemapb.DataType_Int64,
-				TypeParams: []*commonpb.KeyValuePair{{Key: common.EvictableKey, Value: "false"}},
+				FieldID:  3,
+				Name:     "explicit_scalar",
+				DataType: schemapb.DataType_Int64,
+				TypeParams: []*commonpb.KeyValuePair{
+					{Key: common.EvictableKey, Value: "false"},
+					{Key: common.WarmupKey, Value: "async"},
+				},
 			},
 		},
 		StructArrayFields: []*schemapb.StructArrayFieldSchema{
 			{
-				FieldID:    10,
-				Name:       "explicit_struct",
-				TypeParams: []*commonpb.KeyValuePair{{Key: common.EvictableKey, Value: "false"}},
+				FieldID: 10,
+				Name:    "explicit_struct",
+				TypeParams: []*commonpb.KeyValuePair{
+					{Key: common.EvictableKey, Value: "false"},
+					{Key: common.WarmupKey, Value: "disable"},
+				},
 				Fields: []*schemapb.FieldSchema{
 					{FieldID: 11, Name: "nested_scalar", DataType: schemapb.DataType_Int64},
 				},
@@ -63,7 +70,7 @@ func TestMaterializeFieldEvictableSettings(t *testing.T) {
 		},
 	}
 
-	materialized := MaterializeFieldEvictableSettings(schema)
+	materialized := MaterializeFieldCachePolicy(schema)
 	require.NotSame(t, schema, materialized)
 	for _, fieldID := range []int64{1, 2, 11, 21} {
 		field := typeutil.GetFieldByID(schema, fieldID)
@@ -87,8 +94,16 @@ func TestMaterializeFieldEvictableSettings(t *testing.T) {
 	assertEvictable(11, false)
 	assertEvictable(21, false)
 
+	for id, expected := range map[int64]string{1: "sync", 3: "async", 11: "disable"} {
+		field := typeutil.GetFieldByID(materialized, id)
+		policy, exists := common.GetWarmupPolicy(field.GetTypeParams()...)
+		require.True(t, exists, "field %d", id)
+		assert.Equal(t, expected, policy, "field %d", id)
+	}
+	assert.Same(t, materialized, MaterializeFieldCachePolicy(materialized))
+
 	noOverrides := &schemapb.CollectionSchema{
 		Fields: []*schemapb.FieldSchema{{FieldID: 1, DataType: schemapb.DataType_Int64}},
 	}
-	assert.Same(t, noOverrides, MaterializeFieldEvictableSettings(noOverrides))
+	assert.Same(t, noOverrides, MaterializeFieldCachePolicy(noOverrides))
 }

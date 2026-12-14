@@ -106,7 +106,7 @@ func TestValidateIndexParams(t *testing.T) {
 				{Key: common.EvictableKey, Value: "true"},
 			},
 		}
-		assert.NoError(t, ValidateIndexParams(index))
+		assert.NoError(t, ValidateIndexParams(index, true))
 	})
 
 	t.Run("invalid evictable params", func(t *testing.T) {
@@ -116,7 +116,14 @@ func TestValidateIndexParams(t *testing.T) {
 				{Key: common.EvictableKey, Value: "not-bool"},
 			},
 		}
-		assert.Error(t, ValidateIndexParams(index))
+		assert.Error(t, ValidateIndexParams(index, true))
+	})
+
+	t.Run("invalid evictable user index param", func(t *testing.T) {
+		index := &model.Index{
+			UserIndexParams: []*commonpb.KeyValuePair{{Key: common.EvictableKey, Value: "not-bool"}},
+		}
+		assert.Error(t, ValidateIndexParams(index, true))
 	})
 
 	t.Run("duplicated_index_params", func(t *testing.T) {

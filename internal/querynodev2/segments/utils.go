@@ -132,10 +132,6 @@ func isDataMmapEnable(fieldSchema *schemapb.FieldSchema) bool {
 	return params.Params.QueryNodeCfg.MmapScalarField.GetAsBool()
 }
 
-func isGrowingMmapEnable() bool {
-	return params.Params.QueryNodeCfg.GrowingMmapEnabled.GetAsBool()
-}
-
 // getFieldWarmupPolicy returns the warmup policy for field data loading.
 // Priority: field TypeParams (propagated from collection-level by QueryCoord, including autoWarmupForNonPKIsolationCollection) > global config
 func getFieldWarmupPolicy(fieldSchema *schemapb.FieldSchema) string {
