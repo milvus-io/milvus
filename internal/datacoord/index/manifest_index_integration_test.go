@@ -610,7 +610,7 @@ func TestPublishIndexToManifestDeclinesDroppedIndexDefinition(t *testing.T) {
 
 	segIdx, ok := mDomains.IndexMeta.GetIndexJob(meta.RestartBuildID)
 	require.True(t, ok)
-	it := NewIndexBuildTask(segIdx, 1, m, mDomains.IndexMeta, nil, nil, nil)
+	it := NewIndexBuildTask(segIdx, 1, m, mDomains.IndexMeta, nil, nil, nil, nil)
 	result := &workerpb.IndexTaskInfo{
 		BuildID:               meta.RestartBuildID,
 		State:                 commonpb.IndexState_Finished,
@@ -650,7 +650,7 @@ func TestPublishIndexToManifestRejectsUnusableEntry(t *testing.T) {
 
 	segIdx, ok := mDomains.IndexMeta.GetIndexJob(meta.RestartBuildID)
 	require.True(t, ok)
-	it := NewIndexBuildTask(segIdx, 1, m, mDomains.IndexMeta, nil, nil, nil)
+	it := NewIndexBuildTask(segIdx, 1, m, mDomains.IndexMeta, nil, nil, nil, nil)
 
 	published, err := it.publishIndexToManifest(&workerpb.IndexTaskInfo{
 		BuildID:               meta.RestartBuildID,
@@ -678,7 +678,7 @@ func TestPublishIndexToManifestDeclinedForOffModeTask(t *testing.T) {
 
 	segIdx, ok := mDomains.IndexMeta.GetIndexJob(meta.RestartBuildID)
 	require.True(t, ok)
-	it := NewIndexBuildTask(segIdx, 1, m, mDomains.IndexMeta, nil, nil, nil)
+	it := NewIndexBuildTask(segIdx, 1, m, mDomains.IndexMeta, nil, nil, nil, nil)
 	result := &workerpb.IndexTaskInfo{
 		BuildID:               meta.RestartBuildID,
 		State:                 commonpb.IndexState_Finished,
@@ -804,7 +804,7 @@ func TestIndexPublicationModeRejectsWorkerLayoutChange(t *testing.T) {
 				actual = indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_BUILD_ROOTED
 			}
 			meta.WithSegmentIndexManifestWrites(t, !manifestMode)
-			it := NewIndexBuildTask(segIdx, 1, m, mDomains.IndexMeta, nil, nil, nil)
+			it := NewIndexBuildTask(segIdx, 1, m, mDomains.IndexMeta, nil, nil, nil, nil)
 			require.Error(t, it.SetJobInfo(&workerpb.IndexTaskInfo{
 				BuildID: meta.RestartBuildID, State: commonpb.IndexState_Finished,
 				IndexFileKeys: []string{"index.bin"}, IndexStorePathVersion: actual,

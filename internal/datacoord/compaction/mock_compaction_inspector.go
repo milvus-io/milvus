@@ -365,6 +365,215 @@ func (_c *MockCompactionInspector_isFull_Call) RunAndReturn(run func() bool) *Mo
 	return _c
 }
 
+// removeTasksByChannel provides a mock function with given fields: channel
+func (_m *MockCompactionInspector) removeTasksByChannel(channel string) {
+	_m.Called(channel)
+}
+
+// MockCompactionInspector_removeTasksByChannel_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'removeTasksByChannel'
+type MockCompactionInspector_removeTasksByChannel_Call struct {
+	*mock.Call
+}
+
+// removeTasksByChannel is a helper method to define mock.On call
+//   - channel string
+func (_e *MockCompactionInspector_Expecter) removeTasksByChannel(channel interface{}) *MockCompactionInspector_removeTasksByChannel_Call {
+	return &MockCompactionInspector_removeTasksByChannel_Call{Call: _e.mock.On("removeTasksByChannel", channel)}
+}
+
+func (_c *MockCompactionInspector_removeTasksByChannel_Call) Run(run func(channel string)) *MockCompactionInspector_removeTasksByChannel_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(string))
+	})
+	return _c
+}
+
+func (_c *MockCompactionInspector_removeTasksByChannel_Call) Return() *MockCompactionInspector_removeTasksByChannel_Call {
+	_c.Call.Return()
+	return _c
+}
+
+func (_c *MockCompactionInspector_removeTasksByChannel_Call) RunAndReturn(run func(string)) *MockCompactionInspector_removeTasksByChannel_Call {
+	_c.Run(run)
+	return _c
+}
+
+// start provides a mock function with no fields
+func (_m *MockCompactionInspector) start() {
+	_m.Called()
+}
+
+// MockCompactionInspector_start_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'start'
+type MockCompactionInspector_start_Call struct {
+	*mock.Call
+}
+
+// start is a helper method to define mock.On call
+func (_e *MockCompactionInspector_Expecter) start() *MockCompactionInspector_start_Call {
+	return &MockCompactionInspector_start_Call{Call: _e.mock.On("start")}
+}
+
+func (_c *MockCompactionInspector_start_Call) Run(run func()) *MockCompactionInspector_start_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run()
+	})
+	return _c
+}
+
+func (_c *MockCompactionInspector_start_Call) Return() *MockCompactionInspector_start_Call {
+	_c.Call.Return()
+	return _c
+}
+
+func (_c *MockCompactionInspector_start_Call) RunAndReturn(run func()) *MockCompactionInspector_start_Call {
+	_c.Run(run)
+	return _c
+}
+
+// stop provides a mock function with no fields
+func (_m *MockCompactionInspector) stop() {
+	_m.Called()
+}
+
+// MockCompactionInspector_stop_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'stop'
+type MockCompactionInspector_stop_Call struct {
+	*mock.Call
+}
+
+// stop is a helper method to define mock.On call
+func (_e *MockCompactionInspector_Expecter) stop() *MockCompactionInspector_stop_Call {
+	return &MockCompactionInspector_stop_Call{Call: _e.mock.On("stop")}
+}
+
+func (_c *MockCompactionInspector_stop_Call) Run(run func()) *MockCompactionInspector_stop_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run()
+	})
+	return _c
+}
+
+func (_c *MockCompactionInspector_stop_Call) Return() *MockCompactionInspector_stop_Call {
+	_c.Call.Return()
+	return _c
+}
+
+func (_c *MockCompactionInspector_stop_Call) RunAndReturn(run func()) *MockCompactionInspector_stop_Call {
+	_c.Run(run)
+	return _c
+}
+
+// SetPreemptionIntent provides a mock function with given fields: label
+func (_m *MockCompactionInspector) SetPreemptionIntent(label string) {
+	_m.Called(label)
+}
+
+// MockCompactionInspector_SetPreemptionIntent_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'SetPreemptionIntent'
+type MockCompactionInspector_SetPreemptionIntent_Call struct {
+	*mock.Call
+}
+
+// SetPreemptionIntent is a helper method to define mock.On call
+//   - label string
+func (_e *MockCompactionInspector_Expecter) SetPreemptionIntent(label interface{}) *MockCompactionInspector_SetPreemptionIntent_Call {
+	return &MockCompactionInspector_SetPreemptionIntent_Call{Call: _e.mock.On("SetPreemptionIntent", label)}
+}
+
+func (_c *MockCompactionInspector_SetPreemptionIntent_Call) Run(run func(label string)) *MockCompactionInspector_SetPreemptionIntent_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(string))
+	})
+	return _c
+}
+
+func (_c *MockCompactionInspector_SetPreemptionIntent_Call) Return() *MockCompactionInspector_SetPreemptionIntent_Call {
+	_c.Call.Return()
+	return _c
+}
+
+func (_c *MockCompactionInspector_SetPreemptionIntent_Call) RunAndReturn(run func(string)) *MockCompactionInspector_SetPreemptionIntent_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// ClearPreemptionIntent provides a mock function with given fields: label
+func (_m *MockCompactionInspector) ClearPreemptionIntent(label string) {
+	_m.Called(label)
+}
+
+// MockCompactionInspector_ClearPreemptionIntent_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ClearPreemptionIntent'
+type MockCompactionInspector_ClearPreemptionIntent_Call struct {
+	*mock.Call
+}
+
+// ClearPreemptionIntent is a helper method to define mock.On call
+//   - label string
+func (_e *MockCompactionInspector_Expecter) ClearPreemptionIntent(label interface{}) *MockCompactionInspector_ClearPreemptionIntent_Call {
+	return &MockCompactionInspector_ClearPreemptionIntent_Call{Call: _e.mock.On("ClearPreemptionIntent", label)}
+}
+
+func (_c *MockCompactionInspector_ClearPreemptionIntent_Call) Run(run func(label string)) *MockCompactionInspector_ClearPreemptionIntent_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(string))
+	})
+	return _c
+}
+
+func (_c *MockCompactionInspector_ClearPreemptionIntent_Call) Return() *MockCompactionInspector_ClearPreemptionIntent_Call {
+	_c.Call.Return()
+	return _c
+}
+
+func (_c *MockCompactionInspector_ClearPreemptionIntent_Call) RunAndReturn(run func(string)) *MockCompactionInspector_ClearPreemptionIntent_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// HasPreemptionIntent provides a mock function with given fields: label
+func (_m *MockCompactionInspector) HasPreemptionIntent(label string) bool {
+	ret := _m.Called(label)
+
+	if len(ret) == 0 {
+		panic("no return value specified for HasPreemptionIntent")
+	}
+
+	var r0 bool
+	if rf, ok := ret.Get(0).(func(string) bool); ok {
+		r0 = rf(label)
+	} else {
+		r0 = ret.Get(0).(bool)
+	}
+
+	return r0
+}
+
+// MockCompactionInspector_HasPreemptionIntent_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'HasPreemptionIntent'
+type MockCompactionInspector_HasPreemptionIntent_Call struct {
+	*mock.Call
+}
+
+// HasPreemptionIntent is a helper method to define mock.On call
+//   - label string
+func (_e *MockCompactionInspector_Expecter) HasPreemptionIntent(label interface{}) *MockCompactionInspector_HasPreemptionIntent_Call {
+	return &MockCompactionInspector_HasPreemptionIntent_Call{Call: _e.mock.On("HasPreemptionIntent", label)}
+}
+
+func (_c *MockCompactionInspector_HasPreemptionIntent_Call) Run(run func(label string)) *MockCompactionInspector_HasPreemptionIntent_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(string))
+	})
+	return _c
+}
+
+func (_c *MockCompactionInspector_HasPreemptionIntent_Call) Return(_a0 bool) *MockCompactionInspector_HasPreemptionIntent_Call {
+	_c.Call.Return(_a0)
+	return _c
+}
+
+func (_c *MockCompactionInspector_HasPreemptionIntent_Call) RunAndReturn(run func(string) bool) *MockCompactionInspector_HasPreemptionIntent_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // NewMockCompactionInspector creates a new instance of MockCompactionInspector. It also registers a testing interface on the mock and a cleanup function to assert the mocks expectations.
 // The first argument is typically a *testing.T value.
 func NewMockCompactionInspector(t interface {

@@ -33,7 +33,64 @@ import (
 var gPrunePrinted = false
 
 type PruneInfo struct {
-	filterRatio float64
+	filterRatio   float64
+	centroidIndex *CentroidIndex
+	// flexible enables adaptive per-query segment count (tie-count rule) instead of
+	// the fixed sqrt(count)*filterRatio target. When false, behavior is unchanged.
+	flexible  bool
+	flexScale float64
+	flexTau   float64
+}
+
+// flexibleTargetSegNum computes an adaptive number of segments to probe for a
+// single query, based on how many segments are "near-tied" with the nearest one.
+//
+// sortedDist must be the per-segment centroid distances sorted nearest-first
+// (ascending for L2, descending for IP/COSINE). The result is
+// round(scale*tieCount) clipped to [max(1, baseFixed/4), 3*baseFixed] so the
+// average stays near the fixed budget (baseFixed = sqrt(count)*filterRatio)
+// while hard queries probe more.
+func flexibleTargetSegNum(sortedDist []float32, metricType string, scale, tau float64, baseFixed int) int {
+	if baseFixed < 1 {
+		baseFixed = 1
+	}
+	if len(sortedDist) == 0 {
+		return baseFixed
+	}
+	if tau < 1.0 {
+		tau = 1.0
+	}
+	dNearest := float64(sortedDist[0])
+	tie := 0
+	for _, d := range sortedDist {
+		near := false
+		switch metricType {
+		case distance.IP, distance.COSINE:
+			// larger score = nearer; near-tied when within dNearest/tau
+			near = float64(d) >= dNearest/tau
+		default: // distance.L2 and any distance-like metric: smaller = nearer
+			near = float64(d) <= tau*dNearest
+		}
+		if !near {
+			// sortedDist is nearest-first, so once a segment is not near-tied,
+			// none of the following ones are either.
+			break
+		}
+		tie++
+	}
+	n := int(math.Round(scale * float64(tie)))
+	lo := baseFixed / 4
+	if lo < 1 {
+		lo = 1
+	}
+	hi := baseFixed * 3
+	if n < lo {
+		n = lo
+	}
+	if n > hi {
+		n = hi
+	}
+	return n
 }
 
 func PruneSegments(ctx context.Context,
@@ -79,7 +136,12 @@ func PruneSegments(ctx context.Context,
 		if err != nil || len(vectorsHolder.GetPlaceholders()) == 0 {
 			return
 		}
-		vectorsBytes := vectorsHolder.GetPlaceholders()[0].GetValues()
+		// centroids are float32; convert float16/bfloat16/int8 query vectors to match
+		queryVectors, err := clustering.DeserializeQueryVectors(vectorsHolder.GetPlaceholders()[0].GetValues(),
+			vectorsHolder.GetPlaceholders()[0].GetType())
+		if err != nil {
+			return
+		}
 		// parse dim
 		dimStr, err := funcutil.GetAttrByKeyFromRepeatedKV(common.DimKey, clusteringKeyField.GetTypeParams())
 		if err != nil {
@@ -89,9 +151,16 @@ func PruneSegments(ctx context.Context,
 		if err != nil {
 			return
 		}
-		for _, partStats := range partitionStats {
-			mlog.Debug(context.TODO(), "partStats segment IDS", mlog.Int64s("segmentIDs", maps.Keys(partStats.SegmentStats)))
-			FilterSegmentsByVector(partStats, searchReq, vectorsBytes, dimValue, clusteringKeyField, filteredSegments, info.filterRatio)
+		if info.centroidIndex != nil {
+			// Fast path: use HNSW index for O(log n) centroid lookup.
+			FilterSegmentsByVectorHNSW(info.centroidIndex, partitionStats, queryVectors,
+				searchReq.GetMetricType(), filteredSegments, info)
+		} else {
+			// Fallback: brute-force distance computation.
+			for _, partStats := range partitionStats {
+				mlog.Debug(ctx, "partStats segment IDS", mlog.Int64s("segmentIDs", maps.Keys(partStats.SegmentStats)))
+				FilterSegmentsByVector(partStats, searchReq, queryVectors, dimValue, clusteringKeyField, filteredSegments, info)
+			}
 		}
 		pruneType = "vector"
 	} else {
@@ -234,7 +303,7 @@ func DistanceToCentroid(vectorFloat []float32,
 	}
 	// Determine metric comparator once
 	var computeDistance func(a, b []float32) float32
-	if keyField.GetDataType() != schemapb.DataType_FloatVector {
+	if !typeutil.IsClusteringKeyVectorType(keyField.GetDataType()) {
 		lock1.Lock()
 		neededSegments[segId] = struct{}{}
 		lock1.Unlock()
@@ -274,20 +343,20 @@ func DistanceToCentroid(vectorFloat []float32,
 
 func FilterSegmentsByVector(partitionStats *storage.PartitionStatsSnapshot,
 	searchReq *internalpb.SearchRequest,
-	vectorBytes [][]byte,
+	queryVectors [][]float32,
 	dim int64,
 	keyField *schemapb.FieldSchema,
 	filteredSegments map[UniqueID]struct{},
-	filterRatio float64,
+	info PruneInfo,
 ) {
+	filterRatio := info.filterRatio
 	// 1. calculate vectors' distances
 	neededSegments := make(map[UniqueID]struct{})
-	for _, vecBytes := range vectorBytes {
+	for _, floatVector := range queryVectors {
 		segmentsToSearchMap := make(map[string]segmentDisStruct)
 		var wg sync.WaitGroup
 		lock1 := &sync.Mutex{}
 		lock2 := &sync.Mutex{}
-		floatVector := clustering.DeserializeFloatVector(vecBytes)
 		for segId, segStats := range partitionStats.SegmentStats {
 			// here, we do not skip needed segments required by former query vector
 			// meaning that repeated calculation will be carried and the larger the nq is
@@ -328,6 +397,18 @@ func FilterSegmentsByVector(partitionStats *storage.PartitionStatsSnapshot,
 				mlog.Int("segmentCount", segmentCount),
 				mlog.Float64("filterRatio", filterRatio))
 			targetSegNum = segmentCount
+		}
+		// 2b. flexible pruning: adapt targetSegNum per query from the near-tied
+		// segment count. segmentsToSearch is already sorted nearest-first above.
+		if info.flexible && segmentCount > 0 {
+			dists := make([]float32, segmentCount)
+			for i := range segmentsToSearch {
+				dists[i] = segmentsToSearch[i].distance
+			}
+			targetSegNum = flexibleTargetSegNum(dists, searchReq.GetMetricType(), info.flexScale, info.flexTau, targetSegNum)
+			if targetSegNum > segmentCount {
+				targetSegNum = segmentCount
+			}
 		}
 		if !gPrunePrinted {
 			mlog.Warn(context.TODO(), "Pruning segments", mlog.Int("targetSegNum", targetSegNum), mlog.Int("segmentCount", segmentCount))

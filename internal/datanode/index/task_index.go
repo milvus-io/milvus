@@ -285,24 +285,24 @@ func (it *indexBuildTask) createBuilder(ctx context.Context) error {
 
 	indexType := it.newIndexParams[common.IndexTypeKey]
 	var fieldDataSize uint64
-
-	// Estimate field data size, only used for diskann and aisaq
-	dim := uint64(it.req.GetDim())
-	numRows := uint64(it.req.GetNumRows())
-	switch it.req.GetField().GetDataType() {
-	case schemapb.DataType_BinaryVector:
-		fieldDataSize = dim / 8 * numRows
-	case schemapb.DataType_FloatVector:
-		fieldDataSize = dim * numRows * 4
-	case schemapb.DataType_Float16Vector, schemapb.DataType_BFloat16Vector:
-		fieldDataSize = dim * numRows * 2
-	case schemapb.DataType_ArrayOfVector:
-		fieldDataSize = getFieldDataSizeFromBinlogs(it.req.GetInsertLogs(), it.req.GetField().GetFieldID())
-	}
-	if vecindexmgr.GetVecIndexMgrInstance().IsDiskANN(indexType) {
-		if err := indexparams.SetDiskIndexBuildParams(it.newIndexParams, int64(fieldDataSize)); err != nil {
-			log.Warn(ctx, "failed to fill disk index params", mlog.Err(err))
+	var err error
+	// Ignore the error here, this param will only be used for diskann and aisaq
+	fieldDataSize, _ = estimateFieldDataSize(indexType, it.req.GetDim(), it.req.GetNumRows(), it.req.GetField().GetDataType(), it.req.FieldID)
+	if vecindexmgr.GetVecIndexMgrInstance().IsDiskANN(indexType) ||
+		vecindexmgr.GetVecIndexMgrInstance().IsAISAQ(indexType) {
+		// check index node support disk index
+		fieldDataSize, err = estimateFieldDataSize(indexType, it.req.GetDim(), it.req.GetNumRows(), it.req.GetField().GetDataType(), it.req.FieldID)
+		if err != nil {
+			log.Warn(ctx, "get local used size failed")
 			return err
+		}
+		if vecindexmgr.GetVecIndexMgrInstance().IsDiskANN(indexType) ||
+			vecindexmgr.GetVecIndexMgrInstance().IsAISAQ(indexType) {
+			err = indexparams.SetDiskIndexBuildParams(it.newIndexParams, int64(fieldDataSize), it.req.GetField().GetDataType())
+			if err != nil {
+				log.Warn(ctx, "failed to fill disk index params", mlog.Err(err))
+				return err
+			}
 		}
 	}
 
@@ -392,7 +392,6 @@ func (it *indexBuildTask) createBuilder(ctx context.Context) error {
 		buildIndexParams.StoragePluginContext = it.pluginContext
 	}
 
-	var err error
 	it.index, err = indexcgowrapper.CreateIndexBuilder(ctx, buildIndexParams)
 	if err != nil {
 		return err

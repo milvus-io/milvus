@@ -22,6 +22,8 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/rand"
+	"path"
 	"strings"
 	"sync"
 	"testing"
@@ -56,6 +58,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/tsoutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -64,6 +67,11 @@ import (
 func TestClusteringCompactionTaskSuite(t *testing.T) {
 	suite.Run(t, new(ClusteringCompactionTaskSuite))
 }
+
+const (
+	DIM        = 4
+	testDimStr = "4"
+)
 
 type ClusteringCompactionTaskSuite struct {
 	suite.Suite
@@ -681,7 +689,7 @@ func genCollectionSchema() *schemapb.CollectionSchema {
 				TypeParams: []*commonpb.KeyValuePair{
 					{
 						Key:   common.DimKey,
-						Value: "4",
+						Value: testDimStr,
 					},
 				},
 			},
@@ -751,7 +759,259 @@ func genRowWithBM25(magic int64) map[int64]interface{} {
 	}
 }
 
-// Observe the Record interface while retaining the real binlog writer below it.
+func (s *ClusteringCompactionTaskSuite) prepareVectorAnalysis(numClusters int, segmentIDs []int64, rows []int64) error {
+	s.plan.AnalyzeResultPath = "analyze"
+	s.plan.ClusteringKeyField = 103
+	analyzeResultPath := s.plan.AnalyzeResultPath
+	centroidFilePath := path.Join(analyzeResultPath, metautil.JoinIDPath(CollectionID, PartitionID, s.plan.ClusteringKeyField), common.Centroids)
+	for idx, segmentID := range segmentIDs {
+		offsetMappingPath := path.Join(analyzeResultPath, metautil.JoinIDPath(CollectionID, PartitionID, s.plan.ClusteringKeyField, segmentID), common.OffsetMapping)
+		stats := &clusteringpb.ClusteringCentroidIdMappingStats{}
+		stats.CentroidIdMapping = make([]uint32, 0)
+		stats.NumInCentroid = make([]int64, numClusters)
+		nextCentroid := 0
+		for i := int64(0); i < rows[idx]; i++ { //nolint:gosec // callers pass one rows entry per segmentID
+			stats.CentroidIdMapping = append(stats.CentroidIdMapping, uint32(nextCentroid))
+			stats.NumInCentroid[nextCentroid]++
+			nextCentroid = (nextCentroid + 1) % numClusters
+		}
+		statsBytes, err := proto.Marshal(stats)
+		if err != nil {
+			return err
+		}
+		s.mockBinlogIO.EXPECT().Download(mock.Anything, []string{offsetMappingPath}).
+			Return([][]byte{statsBytes}, nil).Once()
+	}
+	centroids := &clusteringpb.ClusteringCentroidsStats{}
+	centroids.Centroids = make([]*schemapb.VectorField, numClusters)
+	for i := 0; i < numClusters; i++ {
+		vf := &schemapb.VectorField{}
+		vf.Dim = DIM
+		vec := &schemapb.FloatArray{Data: make([]float32, DIM)}
+		for j := 0; j < DIM; j++ {
+			vec.Data[j] = float32(rand.NormFloat64())
+		}
+		vf.Data = &schemapb.VectorField_FloatVector{
+			FloatVector: &schemapb.FloatArray{Data: make([]float32, DIM)},
+		}
+		centroids.Centroids[i] = vf
+	}
+	centroidBytes, err := proto.Marshal(centroids)
+	if err != nil {
+		return err
+	}
+	s.mockBinlogIO.EXPECT().Download(mock.Anything, []string{centroidFilePath}).
+		Return([][]byte{centroidBytes}, nil).Once()
+	s.plan.AnalyzeSegmentIds = segmentIDs
+	return nil
+}
+
+// ============================================================================
+// UPSTREAM-MERGE GUARDS (DataNode executor side) for the custom clustering
+// compaction + tail mode feature.
+//
+// WHY THESE EXIST
+// ---------------
+// This is the DataNode-executor counterpart of the DataCoord guards in
+// internal/datacoord/compaction_task_clustering_test.go. They protect the code
+// that actually splits centroids into tail/sink groups, classifies output
+// segments as IsTail / IsSink, skips ignored tail segments, and reports
+// IgnoredInputSegments back to DataCoord. Every merge from upstream milvus-io/
+// milvus tends to silently revert or drop pieces of this custom logic while
+// upstream's own compactor tests still pass.
+//
+// Two layers:
+//   1. COMPILE-TIME GUARD (TestGuard_DataNodeTailMode_CompileSurface): references
+//      every custom executor-side symbol/field/method. Deletion breaks the build.
+//   2. BEHAVIORAL GUARDS (Test_Guard_* methods on ClusteringCompactionTaskSuite):
+//      drive the pure centroid-grouping logic (tail AND full) so a silent logic
+//      revert fails an assertion. IO-free and fast.
+//
+// IF A GUARD FAILS TO COMPILE OR FAILS AFTER AN UPSTREAM MERGE: the merge dropped/
+// reverted part of the clustering tail-mode EXECUTOR. Re-apply the missing piece.
+// Do NOT "fix" a guard by deleting the assertion.
+// ============================================================================
+
+// TestGuard_DataNodeTailMode_CompileSurface forces the compiler to resolve every
+// custom executor-side tail-mode symbol.
+func TestGuard_DataNodeTailMode_CompileSurface(t *testing.T) {
+	// --- proto enum must exist on the plan the executor reads. ---
+	plan := &datapb.CompactionPlan{
+		ClusteringCompactionMode:  datapb.ClusteringCompactionMode_tail,
+		PreviousCompactionVersion: 7,
+	}
+	assert.Equal(t, datapb.ClusteringCompactionMode_tail, plan.GetClusteringCompactionMode())
+	assert.Equal(t, int64(7), plan.GetPreviousCompactionVersion())
+
+	// --- output segment carries IsTail / IsSink back to DataCoord. ---
+	outSeg := &datapb.CompactionSegment{IsTail: true, IsSink: true}
+	assert.True(t, outSeg.GetIsTail(), "CompactionSegment.IsTail must survive merges")
+	assert.True(t, outSeg.GetIsSink(), "CompactionSegment.IsSink must survive merges")
+
+	// --- result carries the ignored (unmodified) tail segments. ---
+	res := &datapb.CompactionPlanResult{IgnoredInputSegments: []int64{5}}
+	assert.Equal(t, []int64{5}, res.GetIgnoredInputSegments())
+
+	// --- ClusterBuffer must keep the isTail / isSink classification fields,
+	//     and newClusterBuffer must keep its (…, isTail, isSink) signature. ---
+	var _ func(int, *MultiSegmentWriter, *storage.FieldStats, bool, bool) *ClusterBuffer = newClusterBuffer //nolint:staticcheck // explicit type is the merge-regression guard
+	var cb ClusterBuffer
+	cb.isTail = true
+	cb.isSink = true
+	assert.True(t, cb.isTail && cb.isSink)
+
+	// --- clusteringCompactionTask must keep the tail-mode state fields. ---
+	var task clusteringCompactionTask
+	task.oldPartitionStats = &storage.PartitionStatsSnapshot{}
+	task.ignoredTailSegments = map[storage.UniqueID]storage.SegmentStats{}
+	task.segmentToBufferMap = map[storage.UniqueID]int{}
+	assert.NotNil(t, task.oldPartitionStats)
+	assert.NotNil(t, task.ignoredTailSegments)
+	assert.NotNil(t, task.segmentToBufferMap)
+
+	// --- CentroidsSplitter + its custom tail methods must exist with these
+	//     exact signatures (method expressions force resolution). ---
+	var _ func(*CentroidsSplitter, *storage.PartitionStatsSnapshot) ([][]int, map[int]int, bool, error) = (*CentroidsSplitter).createTailGroups            //nolint:staticcheck // explicit type is the merge-regression guard
+	var _ func(*CentroidsSplitter, *storage.PartitionStatsSnapshot, []int) map[storage.UniqueID]storage.SegmentStats = (*CentroidsSplitter).getTailsInSink //nolint:staticcheck // explicit type is the merge-regression guard
+	var _ func(*CentroidsSplitter, *storage.PartitionStatsSnapshot, map[int]int) (map[storage.UniqueID]int, error) = (*CentroidsSplitter).getSegmentMap    //nolint:staticcheck // explicit type is the merge-regression guard
+
+	// --- storage.SegmentStats must keep the IsOrigin flag that distinguishes
+	//     previous-full-compaction base segments from newly-appended tail data. ---
+	ss := storage.SegmentStats{IsOrigin: true}
+	assert.True(t, ss.IsOrigin, "storage.SegmentStats.IsOrigin must survive merges")
+}
+
+// guardOriginSeg builds an origin (previous full-compaction) segment stat whose
+// single field owns the given centroid vectors.
+func guardOriginSeg(rows int, centroids ...[]float32) storage.SegmentStats {
+	return guardSegWithCentroids(true, rows, centroids...)
+}
+
+// guardTailSeg builds a non-origin (newly-appended) segment stat.
+func guardTailSeg(rows int, centroids ...[]float32) storage.SegmentStats {
+	return guardSegWithCentroids(false, rows, centroids...)
+}
+
+func guardSegWithCentroids(isOrigin bool, rows int, centroids ...[]float32) storage.SegmentStats {
+	vals := make([]storage.VectorFieldValue, 0, len(centroids))
+	for _, c := range centroids {
+		vals = append(vals, storage.NewFloatVectorFieldValue(c))
+	}
+	return storage.SegmentStats{
+		IsOrigin:   isOrigin,
+		NumRows:    rows,
+		FieldStats: []storage.FieldStats{{Centroids: vals}},
+	}
+}
+
+// Test_Guard_CreateTailGroups_MapsCentroidsToOriginGroups guards that
+// createTailGroups maps every centroid to an origin segment's group, and
+// getSegmentMap maps each origin segment to its centroid group. Core "re-attach
+// new tail data to the existing full-compaction clusters" invariant.
+func (s *ClusteringCompactionTaskSuite) Test_Guard_CreateTailGroups_MapsCentroidsToOriginGroups() {
+	ci := &CentroidsSplitter{
+		Centroids: [][]float32{{1}, {2}, {3}, {4}},
+		Counts:    []int64{100, 200, 300, 400},
+	}
+	// Two origin segments, each owning two of the four centroids.
+	ps := &storage.PartitionStatsSnapshot{
+		SegmentStats: map[storage.UniqueID]storage.SegmentStats{
+			1: guardOriginSeg(1000, []float32{1}, []float32{2}),
+			2: guardOriginSeg(1000, []float32{3}, []float32{4}),
+		},
+	}
+
+	groups, assign, _, err := ci.createTailGroups(ps)
+	s.NoError(err)
+	s.NotNil(groups)
+	s.NotNil(assign)
+	// Every one of the 4 centroids must be assigned to some group.
+	s.Len(assign, 4, "every centroid must be assigned to an origin group")
+
+	segMap, err := ci.getSegmentMap(ps, assign)
+	s.NoError(err)
+	// Both origin segments must be mappable to a group.
+	s.Len(segMap, 2, "every origin segment must map to a centroid group")
+}
+
+// Test_Guard_GetTailsInSink_IdentifiesIgnoredTailSegments guards that when tail
+// data falls into a "sink" group, getTailsInSink returns exactly the non-origin
+// tail segments whose centroids live in that sink group. Those become
+// IgnoredInputSegments downstream.
+func (s *ClusteringCompactionTaskSuite) Test_Guard_GetTailsInSink_IdentifiesIgnoredTailSegments() {
+	ci := &CentroidsSplitter{
+		Centroids: [][]float32{{1}, {2}},
+		Counts:    []int64{100, 200},
+	}
+	ps := &storage.PartitionStatsSnapshot{
+		SegmentStats: map[storage.UniqueID]storage.SegmentStats{
+			10: guardOriginSeg(1000, []float32{1}, []float32{2}),
+			// non-origin tail segment sitting on centroid {1}
+			20: guardTailSeg(5, []float32{1}),
+			// non-origin tail segment sitting on centroid {2}
+			21: guardTailSeg(5, []float32{2}),
+		},
+	}
+
+	// Sink group = centroid index 0 (vector {1}). Only tail seg 20 lives there.
+	ignored := ci.getTailsInSink(ps, []int{0})
+	s.Contains(ignored, storage.UniqueID(20),
+		"tail segment on a sink-group centroid must be reported as ignored")
+	s.NotContains(ignored, storage.UniqueID(21),
+		"tail segment outside the sink group must NOT be ignored")
+	s.NotContains(ignored, storage.UniqueID(10),
+		"origin segments are never ignored tails")
+
+	// Empty sink group yields no ignored tails.
+	s.Empty(ci.getTailsInSink(ps, []int{}),
+		"an empty sink group must yield no ignored tail segments")
+}
+
+// Test_Guard_ClusterBuffer_PropagatesTailSinkFlags guards that newClusterBuffer
+// propagates isTail / isSink, which carry the tail/sink classification across the
+// cgo/plan boundary back to DataCoord's completeTask/partition-stats merge.
+func (s *ClusteringCompactionTaskSuite) Test_Guard_ClusterBuffer_PropagatesTailSinkFlags() {
+	// isTail=true, isSink=false
+	b := newClusterBuffer(0, nil, nil, true, false)
+	s.True(b.isTail, "newClusterBuffer must record isTail")
+	s.False(b.isSink)
+
+	// isSink=true, isTail=false
+	b2 := newClusterBuffer(0, nil, nil, false, true)
+	s.True(b2.isSink, "newClusterBuffer must record isSink")
+	s.False(b2.isTail)
+}
+
+// Test_Guard_FullMode_SplitCentroidsCoversAllCentroids guards the regular full
+// clustering compaction grouping entrypoint: splitCentroids must group every
+// centroid exactly once and return an assignment covering all centroids.
+func (s *ClusteringCompactionTaskSuite) Test_Guard_FullMode_SplitCentroidsCoversAllCentroids() {
+	ci := &CentroidsSplitter{
+		Centroids: [][]float32{{1}, {2}, {3}, {4}, {5}, {6}},
+		Counts:    []int64{10, 20, 30, 40, 50, 60},
+	}
+
+	// maxCentroidsPerGroup=2, minSegments=2, no imbalance expansion.
+	groups, assign := ci.splitCentroids(2, 2, false)
+	s.NotEmpty(groups, "full-mode splitCentroids must produce at least one group")
+	s.NotNil(assign)
+
+	// Every centroid index must be assigned to exactly one group.
+	s.Len(assign, len(ci.Centroids),
+		"full-mode grouping must assign every centroid")
+
+	seen := make(map[int]bool)
+	for gid, group := range groups {
+		for _, cidx := range group {
+			s.False(seen[cidx], "centroid %d assigned to more than one group", cidx)
+			seen[cidx] = true
+			s.Equal(gid, assign[cidx],
+				"assignment map must agree with group membership for centroid %d", cidx)
+		}
+	}
+	s.Len(seen, len(ci.Centroids), "every centroid must appear in exactly one group")
+}
+
 type clusteringRecordObserver struct {
 	storage.BinlogRecordWriter
 	rows          []int
@@ -815,7 +1075,7 @@ func (s *ClusteringCompactionTaskSuite) checkMappingRecords(vector bool, ttlCuto
 	s.Require().NoError(writer.rotateWriter())
 	observer := &clusteringRecordObserver{BinlogRecordWriter: writer.writer.BinlogRecordWriter, captureValues: true}
 	writer.writer = storage.NewBinlogValueWriter(observer, 100)
-	buffer := newClusterBuffer(0, writer, nil)
+	buffer := newClusterBuffer(0, writer, nil, false, false)
 	s.task.clusterBuffers = []*ClusterBuffer{buffer}
 	s.task.keyToBufferFunc = func(any) *ClusterBuffer { return buffer }
 	s.task.memoryLimit = 1 << 30
@@ -838,6 +1098,12 @@ func (s *ClusteringCompactionTaskSuite) checkMappingRecords(vector bool, ttlCuto
 		// Vector clustering reads the centroid-id mapping from mappingStatsCache,
 		// which production populates during preparation (see loadMappingStats).
 		// Mirror that here so mappingSegment finds the per-segment stats.
+		// mappingSegment only takes the cached-stats branch for segments listed
+		// in plan.AnalyzeSegmentIds (production fills mappingStatsCache by
+		// iterating that same list); without it the merged code routes to the
+		// tail-buffer branch and fails with "could not find a buffer for a tail
+		// segment". List the segment so the cached path under test runs.
+		s.plan.AnalyzeSegmentIds = []int64{s.plan.SegmentBinlogs[0].SegmentID}
 		s.task.mappingStatsCache = map[int64]*clusteringpb.ClusteringCentroidIdMappingStats{
 			s.plan.SegmentBinlogs[0].SegmentID: {CentroidIdMapping: ids},
 		}
@@ -958,7 +1224,7 @@ func newClusteringTestBuffer(t *testing.T, schema *schemapb.CollectionSchema, ba
 	require.NoError(t, writer.rotateWriter())
 	observer := &clusteringRecordObserver{BinlogRecordWriter: writer.writer.BinlogRecordWriter, blobs: blobs}
 	writer.writer = storage.NewBinlogValueWriter(observer, 100)
-	buffer := newClusterBuffer(0, writer, nil)
+	buffer := newClusterBuffer(0, writer, nil, false, false)
 	t.Cleanup(func() { require.NoError(t, buffer.Close()) })
 	return buffer, observer
 }
@@ -1035,7 +1301,15 @@ func TestClusteringAnalyzeRejectsMissingScalarColumn(t *testing.T) {
 				patch := mockey.Mock(newTextDecodedCompactionSegmentRecordReader).
 					Return(reader, nil, nil).Build()
 				defer patch.UnPatch()
-				segment := &datapb.CompactionSegmentBinlogs{CollectionID: CollectionID, SegmentID: 1}
+				// scalarAnalyzeSegment now rejects a segment with no binlogs and no
+				// manifest up front (merged empty-binlogs guard). The record reader
+				// is mocked, so the binlog is never read; a single dummy FieldBinlog
+				// only needs to make binlogNum>0 so execution reaches the
+				// missing-scalar-column validation this test asserts.
+				segment := &datapb.CompactionSegmentBinlogs{
+					CollectionID: CollectionID, SegmentID: 1,
+					FieldBinlogs: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogID: 1}}}},
+				}
 				task := &clusteringCompactionTask{
 					plan:               &datapb.CompactionPlan{Schema: schema, SegmentBinlogs: []*datapb.CompactionSegmentBinlogs{segment}},
 					binlogIO:           mock_util.NewMockBinlogIO(t),
@@ -1127,7 +1401,7 @@ func TestClusterBufferV3BatchUsesWriterSchema(t *testing.T) {
 	schema := clusteringWideSchema()
 	schema.Fields[3].ExternalField = "source_field_101"
 	writer := &MultiSegmentWriter{schema: schema, storageVersion: storage.StorageV3, binLogMaxSize: 64 << 20}
-	buffer := newClusterBuffer(0, writer, nil)
+	buffer := newClusterBuffer(0, writer, nil, false, false)
 	defer buffer.releaseBuilder()
 	input := clusteringTestRecord(t, schema, 1, 1)
 	require.NoError(t, buffer.WriteRecord(input, 0))
@@ -1193,7 +1467,7 @@ func TestClusterBufferCloseFlushesLazyWriter(t *testing.T) {
 		storage.WithStorageConfig(params.StorageConfig))
 	require.NoError(t, err)
 	require.Nil(t, writer.writer)
-	buffer := newClusterBuffer(0, writer, nil)
+	buffer := newClusterBuffer(0, writer, nil, false, false)
 	input := clusteringTestRecord(t, schema, 1, 1)
 	require.NoError(t, buffer.WriteRecord(input, 0))
 	input.Release()
@@ -1295,6 +1569,13 @@ func TestClusteringSplitTimestamptzKeysInTimeOrder(t *testing.T) {
 		clusteringKeyField: &schemapb.FieldSchema{DataType: schemapb.DataType_Timestamptz},
 		plan:               &datapb.CompactionPlan{MaxSegmentRows: 2, PreferSegmentRows: 2},
 		memoryLimit:        1 << 40,
+		// switchPolicyForScalarPlan divides memoryLimit by bufferSize (the merged
+		// API replaced the old expectedBinlogSize constant with this field, set in
+		// production from compactionParams.BinLogMaxSize). Use a realistic non-zero
+		// value so bufferNumByMemory (1<<40 / 1<<26 = 16384) stays well above
+		// bufferNumBySegmentMaxRows (4/2 = 2) and the max/prefer=2 branch runs,
+		// which is the time-ordered split this test asserts.
+		bufferSize: 1 << 26,
 	}
 	// int64 unix microseconds, inserted out of order, plus one null key.
 	jan, feb, mar, apr := int64(1735689600000000), int64(1738368000000000), int64(1740787200000000), int64(1743465600000000)
@@ -1642,7 +1923,7 @@ func newClusteringFailureBuffer(t *testing.T, schema *schemapb.CollectionSchema,
 	buffer := newClusterBuffer(0, &MultiSegmentWriter{
 		schema: schema, binLogMaxSize: 64 << 20, segmentSize: 1 << 30,
 		allocator: &compactionAlloactor{}, writer: storage.NewBinlogValueWriter(writer, 100),
-	}, nil)
+	}, nil, false, false)
 	t.Cleanup(buffer.releaseBuilder)
 	return buffer
 }

@@ -26,12 +26,14 @@ import (
 type SegmentStats struct {
 	FieldStats []FieldStats `json:"fieldStats"`
 	NumRows    int
+	IsOrigin   bool
 }
 
 func NewSegmentStats(fieldStats []FieldStats, rows int) *SegmentStats {
 	return &SegmentStats{
 		FieldStats: fieldStats,
 		NumRows:    rows,
+		IsOrigin:   true,
 	}
 }
 

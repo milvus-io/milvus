@@ -1616,6 +1616,16 @@ func WrapErrClusteringCompactionNotSupportVector(msg ...string) error {
 	return err
 }
 
+// WrapErrClusteringCompactionAnalyzeSkipped attaches the analyze task's
+// reason (for example "data skew! skip clustering") to the skip sentinel.
+func WrapErrClusteringCompactionAnalyzeSkipped(reason string, msg ...string) error {
+	err := wrapFieldsWithDesc(ErrClusteringCompactionAnalyzeSkipped, reason)
+	if len(msg) > 0 {
+		err = errors.Wrap(err, strings.Join(msg, "->"))
+	}
+	return err
+}
+
 func WrapErrClusteringCompactionSubmitTaskFail(taskType string, err error) error {
 	if err == nil {
 		return nil

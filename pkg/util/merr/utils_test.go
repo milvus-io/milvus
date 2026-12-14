@@ -150,6 +150,18 @@ func TestIsMilvusError_WrappedChain(t *testing.T) {
 	assert.False(t, IsMilvusError(nil))
 }
 
+func TestWrapErrClusteringCompactionAnalyzeSkipped(t *testing.T) {
+	err := WrapErrClusteringCompactionAnalyzeSkipped("data skew! skip clustering")
+	assert.True(t, errors.Is(err, ErrClusteringCompactionAnalyzeSkipped))
+	assert.Contains(t, err.Error(), "data skew! skip clustering")
+	assert.False(t, IsRetryableErr(err))
+	assert.Equal(t, int32(2318), Code(err))
+
+	err2 := WrapErrClusteringCompactionAnalyzeSkipped("no centroids", "planID=1")
+	assert.True(t, errors.Is(err2, ErrClusteringCompactionAnalyzeSkipped))
+	assert.Contains(t, err2.Error(), "planID=1")
+}
+
 func TestWrapErrCompactionBlocked(t *testing.T) {
 	// Without extra message: only the reason is attached to ErrCompactionBlocked.
 	err := WrapErrCompactionBlocked("collection 100 has pending snapshot")

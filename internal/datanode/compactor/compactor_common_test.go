@@ -88,6 +88,23 @@ func TestCompactionReadSchemaKeepsAbsentOrdinaryDropsMissingFunctionOutputs(t *t
 	require.ElementsMatch(t, []int64{301}, fieldIDs(readSchema.GetStructArrayFields()[1].GetFields()))
 }
 
+func TestCompactionReadSchemaDropsAbsentRowID(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: common.RowIDField, Name: "RowID", DataType: schemapb.DataType_Int64},
+		{FieldID: common.TimeStampField, Name: "Timestamp", DataType: schemapb.DataType_Int64},
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64},
+	}}
+	// StorageV3 manifest: RowID is not stored.
+	rs := compactionReadSchema(schema, map[int64]struct{}{common.TimeStampField: {}, 100: {}})
+	require.Len(t, rs.GetFields(), 2)
+	for _, f := range rs.GetFields() {
+		require.NotEqual(t, int64(common.RowIDField), f.GetFieldID())
+	}
+	// Segments that do store RowID keep it.
+	rs = compactionReadSchema(schema, map[int64]struct{}{common.RowIDField: {}, common.TimeStampField: {}, 100: {}})
+	require.Len(t, rs.GetFields(), 3)
+}
+
 func TestCompactionReadSchemaNilSchema(t *testing.T) {
 	require.Nil(t, compactionReadSchema(nil, map[int64]struct{}{}))
 }

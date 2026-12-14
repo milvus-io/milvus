@@ -90,6 +90,10 @@ const int64_t DEFAULT_FIELD_MAX_MEMORY_LIMIT = 128 << 20;  // bytes
 
 const int64_t DEFAULT_INDEX_FILE_SLICE_SIZE = 16 << 20;  // bytes
 
+// Disk index builds stream data to local disk, so we can afford higher
+// download concurrency without holding it all in memory.
+const int64_t DISK_INDEX_DOWNLOAD_BUFFER_LIMIT = 1024 << 20;  // bytes
+
 const int64_t DEFAULT_EXEC_EVAL_EXPR_BATCH_SIZE = 8192;
 
 const int64_t DEFAULT_DELETE_DUMP_BATCH_SIZE = 10000;
@@ -128,6 +132,7 @@ const int64_t DEFAULT_SKIPINDEX_MIN_NGRAM_LENGTH = 3;
 // index config related
 const std::string SEGMENT_INSERT_FILES_KEY = "segment_insert_files";
 const std::string INSERT_FILES_KEY = "insert_files";
+const std::string DOWNLOAD_BUFFER_LIMIT_KEY = "download_buffer_limit";
 const std::string PARTITION_KEY_ISOLATION_KEY = "partition_key_isolation";
 const std::string STORAGE_VERSION_KEY = "storage_version";
 const std::string DIM_KEY = "dim";

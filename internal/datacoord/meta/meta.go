@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -133,6 +134,77 @@ func NewChannelSync() *channelSync {
 	return &channelSync{
 		channelLocks: lock.NewKeyLock[string](),
 	}
+}
+
+type segmentMetricStateChange map[string]map[string]map[string]map[string]map[string]int
+
+// A local cache of segment metric update. Must call commit() to take effect.
+type segMetricMutation struct {
+	stateChange             segmentMetricStateChange // segment level -> state -> isSorted -> storageVersion -> format change count.
+	deferSegmentLabelChange bool                     // UpdateSegmentsInfo computes label changes from original and final segment state.
+	rowCountChange          int64                    // Change in # of rows.
+	rowCountAccChange       int64                    // Total # of historical added rows, accumulated.
+}
+
+type collectionInfo struct {
+	ID             int64
+	Schema         *schemapb.CollectionSchema
+	Partitions     []int64
+	StartPositions []*commonpb.KeyDataPair
+	Properties     map[string]string
+	CreatedAt      Timestamp
+	DatabaseName   string
+	DatabaseID     int64
+	VChannelNames  []string
+}
+
+const (
+	segmentMetricFormatLegacy  = "legacy"
+	segmentMetricFormatUnknown = "unknown"
+	segmentMetricFormatMixed   = "mixed"
+)
+
+func segmentMetricFormatLabel(segment *SegmentInfo) string {
+	if segment == nil {
+		return segmentMetricFormatUnknown
+	}
+	formats := segment.EnsureStats().GetFormats()
+	if len(formats) == 0 {
+		if segment.GetStorageVersion() < storage.StorageV2 {
+			return segmentMetricFormatLegacy
+		}
+		return segmentMetricFormatUnknown
+	}
+	if len(formats) > 1 {
+		return segmentMetricFormatMixed
+	}
+	return formats[0]
+}
+
+func segmentMetricLabelValues(segment *SegmentInfo) []string {
+	return []string{
+		segment.GetState().String(),
+		segment.GetLevel().String(),
+		func() string {
+			if segment.GetIsSorted() {
+				return "sorted"
+			}
+			return "unsorted"
+		}(),
+		fmt.Sprint(segment.GetStorageVersion()),
+		segmentMetricFormatLabel(segment),
+	}
+}
+
+// IsExternal returns true when the collection schema references an external source or spec.
+func (c *collectionInfo) IsExternal() bool {
+	if c == nil {
+		return false
+	}
+	if c.Schema == nil {
+		return false
+	}
+	return typeutil.IsExternalCollection(c.Schema)
 }
 
 type dbInfo struct {
@@ -572,7 +644,7 @@ func (m *Meta) DropSegment(ctx context.Context, segmentID UniqueID) error {
 	defer m.SegMu.Unlock()
 	segment := m.Segments.GetSegment(segmentID)
 	if segment == nil {
-		mlog.Warn(ctx, "meta update: dropping segment failed - segment not found",
+		mlog.Warn(context.TODO(), "meta update: dropping segment failed - segment not found",
 			mlog.Int64("segmentID", segmentID))
 		return nil
 	}
@@ -681,7 +753,7 @@ func (m *Meta) SetState(ctx context.Context, segmentID UniqueID, targetState com
 	defer m.SegMu.Unlock()
 	curSegInfo := m.Segments.GetSegment(segmentID)
 	if curSegInfo == nil {
-		mlog.Warn(ctx, "meta update: setting segment state - segment not found",
+		mlog.Warn(context.TODO(), "meta update: setting segment state - segment not found",
 			mlog.Int64("segmentID", segmentID),
 			mlog.Any("target state", targetState))
 		// idempotent drop
@@ -704,7 +776,7 @@ func (m *Meta) SetState(ctx context.Context, segmentID UniqueID, targetState com
 		// Update in-memory meta.
 		m.Segments.SetSegment(segmentID, clonedSegment)
 	}
-	mlog.Info(ctx, "meta update: setting segment state - complete",
+	mlog.Info(context.TODO(), "meta update: setting segment state - complete",
 		mlog.Int64("segmentID", segmentID),
 		mlog.String("target state", targetState.String()))
 	return nil
@@ -2134,11 +2206,11 @@ func (m *Meta) UpdateDropChannelSegmentInfo(ctx context.Context, channel string,
 	}
 	err := m.BatchSaveDropSegments(ctx, channel, modSegments)
 	if err != nil {
-		mlog.Warn(ctx, "meta update: update drop channel segment info failed",
+		mlog.Warn(context.TODO(), "meta update: update drop channel segment info failed",
 			mlog.String("channel", channel),
 			mlog.Err(err))
 	} else {
-		mlog.Info(ctx, "meta update: update drop channel segment info - complete",
+		mlog.Info(context.TODO(), "meta update: update drop channel segment info - complete",
 			mlog.String("channel", channel))
 	}
 	return err
@@ -2552,13 +2624,16 @@ func (m *Meta) completeClusterCompactionMutation(t *datapb.CompactionTask, resul
 	compactFromSegIDs := make([]int64, 0)
 	compactFromSegInfos := make([]*SegmentInfo, 0)
 	compactToSegInfos := make([]*SegmentInfo, 0)
-
+	hasIgnoredSegments := len(result.IgnoredInputSegments) > 0
 	for _, segmentID := range t.GetInputSegments() {
 		segment := m.Segments.GetSegment(segmentID)
 		if segment == nil {
 			return nil, merr.WrapErrSegmentNotFound(segmentID)
 		}
-
+		if hasIgnoredSegments && slices.Contains(result.IgnoredInputSegments, segmentID) {
+			mlog.Info(m.Ctx, "Excluding ignored input segment from compactFrom", mlog.FieldSegmentID(segmentID))
+			continue
+		}
 		// Re-validate segment health to prevent race condition with drop collection
 		// between ValidateSegmentStateBeforeCompleteCompactionMutation and here
 		if !IsSegmentHealthy(segment) {
@@ -2597,12 +2672,13 @@ func (m *Meta) completeClusterCompactionMutation(t *datapb.CompactionTask, resul
 			StartPosition:       startPos,
 			DmlPosition:         dmlPos,
 			// visible after stats and index
-			IsInvisible:     true,
-			StorageVersion:  seg.GetStorageVersion(),
-			ManifestPath:    seg.GetManifest(),
-			ExpirQuantiles:  seg.GetExpirQuantiles(),
-			SchemaVersion:   t.GetSchema().GetVersion(),
-			CommitTimestamp: 0, // Normalized: row timestamps already rewritten
+			IsInvisible:    true,
+			StorageVersion: seg.GetStorageVersion(),
+			ManifestPath:   seg.GetManifest(),
+			ExpirQuantiles: seg.GetExpirQuantiles(),
+			SchemaVersion:  t.GetSchema().GetVersion(),
+			IsTail:         seg.IsTail,
+			IsSink:         seg.IsSink,
 		}
 		// Statistics is computed at the compactor and shipped on the
 		// CompactionSegment. V3 outputs whose stats live in the manifest
@@ -2610,6 +2686,7 @@ func (m *Meta) completeClusterCompactionMutation(t *datapb.CompactionTask, resul
 		// blob size); the receiver does not recompute.
 		segmentInfo.Stats = seg.GetStats()
 		segment := NewSegmentInfo(segmentInfo)
+		mlog.Info(m.Ctx, "adding clustering compacted segment", mlog.Any("segmentInfo", segmentInfo))
 		compactToSegInfos = append(compactToSegInfos, segment)
 	}
 
@@ -2641,12 +2718,17 @@ func (m *Meta) completeMixCompactionMutation(
 ) ([]*SegmentInfo, error) {
 	var compactFromSegIDs []int64
 	var compactFromSegInfos []*SegmentInfo
+	singleSegmentOutput := len(result.GetSegments()) == 1
 	for _, segmentID := range t.GetInputSegments() {
 		segment := m.Segments.GetSegment(segmentID)
 		if segment == nil {
 			return nil, merr.WrapErrSegmentNotFound(segmentID)
 		}
-
+		if singleSegmentOutput {
+			targetSegment := result.GetSegments()[0]
+			targetSegment.IsSink = segment.IsSink
+			targetSegment.IsTail = segment.IsTail
+		}
 		// Re-validate segment health to prevent race condition with drop collection
 		// between ValidateSegmentStateBeforeCompleteCompactionMutation and here
 		if !IsSegmentHealthy(segment) {
@@ -2709,7 +2791,9 @@ func (m *Meta) completeMixCompactionMutation(
 			IsSortedByNamespace: compactToSegment.GetIsSortedByNamespace(),
 			ExpirQuantiles:      compactToSegment.GetExpirQuantiles(),
 			SchemaVersion:       outputSchemaVersion,
-			CommitTimestamp:     0, // Normalized: row timestamps already rewritten
+			CommitTimestamp:     0,
+			IsTail:              compactToSegment.GetIsTail(),
+			IsSink:              compactToSegment.GetIsSink(),
 		}
 		// Statistics is computed at the compactor and shipped on the
 		// CompactionSegment. V3 outputs whose stats live in the manifest
@@ -3039,6 +3123,11 @@ func (m *Meta) CollectionTextFieldIDs(collectionID int64) []int64 {
 	return ids
 }
 
+// collectionHasTextFields returns true if the collection has any TEXT type fields.
+func (m *Meta) collectionHasTextFields(collectionID int64) bool {
+	return len(m.CollectionTextFieldIDs(collectionID)) > 0
+}
+
 // UpdateChannelCheckpoint updates and saves channel checkpoint.
 func (m *Meta) UpdateChannelCheckpoint(ctx context.Context, vChannel string, pos *msgpb.MsgPosition) error {
 	if pos == nil || pos.GetMsgID() == nil {
@@ -3277,6 +3366,8 @@ func (m *Meta) CompleteSortCompactionMutation(
 		IsSortedByNamespace:       resultSegment.GetIsSortedByNamespace(),
 		SchemaVersion:             outputSchemaVersion,
 		CommitTimestamp:           0, // Normalized: row timestamps already rewritten
+		IsTail:                    oldSegment.GetIsTail(),
+		IsSink:                    oldSegment.GetIsSink(),
 	}
 	// Statistics is computed at the compactor and shipped on the
 	// CompactionSegment. V3 outputs whose stats live in the manifest are

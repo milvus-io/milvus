@@ -6,7 +6,9 @@ import (
 	"context"
 	"sort"
 
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 type CentroidsSplitter struct {
@@ -333,4 +335,253 @@ func cloneAssignment(src map[int]int) map[int]int {
 		out[k] = v
 	}
 	return out
+}
+
+func (ci *CentroidsSplitter) createTailGroups(
+	partitionStats *storage.PartitionStatsSnapshot,
+) ([][]int, map[int]int, bool, error) {
+	originSegments := ci.getOriginSegments(partitionStats)
+	if len(originSegments) == 0 {
+		return nil, nil, false, merr.WrapErrServiceInternalMsg("there are no original segments")
+	}
+
+	threshold := ci.computeThreshold(originSegments)
+	originCentroidSets := ci.collectOriginCentroidsBySegment(originSegments)
+	finalGroups := make([][]int, len(originCentroidSets))
+	centroidToGroup := make(map[int]int)
+	for i, c := range ci.Centroids {
+		matchedGroup := -1
+		for segIdx, centroids := range originCentroidSets {
+			if ci.isInCentroidSet(c, centroids) {
+				matchedGroup = segIdx
+				break
+			}
+		}
+		if matchedGroup == -1 {
+			return nil, nil, false, merr.WrapErrServiceInternalMsg("centroid not found in origin sets")
+		}
+		finalGroups[matchedGroup] = append(finalGroups[matchedGroup], i)
+		centroidToGroup[i] = matchedGroup
+	}
+
+	finalGroups, sinkExists := ci.applyThreshold(finalGroups, threshold)
+	if sinkExists {
+		// -----------------------------
+		// rebuild centroidToGroup AFTER thresholding
+		// -----------------------------
+		centroidToGroup = make(map[int]int)
+
+		for groupID, group := range finalGroups {
+			for _, centroidIdx := range group {
+				centroidToGroup[centroidIdx] = groupID
+			}
+		}
+		mlog.Info(context.TODO(), "tail groups has a sink", mlog.Any("finalGroups", finalGroups))
+	} else {
+		mlog.Info(context.TODO(), "tail groups has no sink", mlog.Any("finalGroups", finalGroups))
+	}
+	return finalGroups, centroidToGroup, sinkExists, nil
+}
+
+// return the original segment stats after previous full clustering compaction
+func (ci *CentroidsSplitter) getOriginSegments(
+	ps *storage.PartitionStatsSnapshot,
+) []storage.SegmentStats {
+	var out []storage.SegmentStats
+	for _, seg := range ps.SegmentStats {
+		if seg.IsOrigin {
+			out = append(out, seg)
+		}
+	}
+	return out
+}
+
+// computes the threshold for adding to (ore creating new) a tail segment.
+// Average origin segment size / number of origin segments
+func (ci *CentroidsSplitter) computeThreshold(
+	originSegments []storage.SegmentStats,
+) float64 {
+	numGroups := len(originSegments)
+	if numGroups == 0 {
+		return 0
+	}
+
+	// Compute total new data rows across all centroids
+	var totalNewRows int64
+	for _, count := range ci.Counts {
+		totalNewRows += count
+	}
+
+	var totalOriginRows int64
+	for _, seg := range originSegments {
+		totalOriginRows += int64(seg.NumRows)
+	}
+
+	// Use the minimum of two thresholds:
+	// 1) Fraction of average new data per group — guarantees at least one tail is created
+	//    (by pigeonhole, at least one group must be >= average > threshold)
+	// 2) Origin-based threshold — keeps the sink bounded to roughly one origin segment size
+	newDataThreshold := 0.25 * float64(totalNewRows) / float64(numGroups)
+	originThreshold := float64(totalOriginRows) / float64(numGroups*numGroups)
+
+	if newDataThreshold < originThreshold {
+		return newDataThreshold
+	}
+	return originThreshold
+}
+
+// create initial groups of centroids based on original segments stats
+func (ci *CentroidsSplitter) collectOriginCentroidsBySegment(
+	segments []storage.SegmentStats,
+) [][][]float32 {
+	groups := make([][][]float32, 0, len(segments))
+
+	for _, seg := range segments {
+		var centroids [][]float32
+
+		for _, fs := range seg.FieldStats {
+			for _, c := range fs.Centroids {
+				centroids = append(centroids, c.GetValue().([]float32))
+			}
+		}
+
+		groups = append(groups, centroids)
+	}
+
+	return groups
+}
+
+func (ci *CentroidsSplitter) isInCentroidSet(c []float32, set [][]float32) bool {
+	for _, x := range set {
+		if equalFloat32Vec(c, x) {
+			return true
+		}
+	}
+	return false
+}
+
+// move all centroids whose groups didn't receive enough data to the sink group
+func (ci *CentroidsSplitter) applyThreshold(
+	groups [][]int,
+	threshold float64,
+) ([][]int, bool) {
+	sink := make([]int, 0)
+
+	filtered := make([][]int, 0)
+	filtered = append(filtered, nil) // placeholder for group 0 (sink)
+
+	// group 0 is reserved for sink
+	for i := 0; i < len(groups); i++ {
+		var groupWeight float64 = 0
+
+		for _, centroidIdx := range groups[i] {
+			groupWeight += float64(ci.Counts[centroidIdx])
+		}
+
+		if groupWeight < threshold {
+			sink = append(sink, groups[i]...)
+			continue
+		}
+
+		filtered = append(filtered, groups[i])
+	}
+
+	// finalize sink
+	sinkExists := false
+	if len(sink) > 0 {
+		filtered[0] = sink
+		sinkExists = true
+	} else {
+		filtered = groups
+	}
+
+	return filtered, sinkExists
+}
+
+// ------------------------------------------------------------
+
+func equalFloat32Vec(a, b []float32) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// getIgnoredTails - return non origin segments whose centroids are in the sink group
+func (ci *CentroidsSplitter) getTailsInSink(
+	ps *storage.PartitionStatsSnapshot,
+	sinkGroup []int,
+) map[storage.UniqueID]storage.SegmentStats {
+	if len(sinkGroup) == 0 {
+		return map[storage.UniqueID]storage.SegmentStats{}
+	}
+	result := make(map[storage.UniqueID]storage.SegmentStats)
+	for segID, seg := range ps.SegmentStats {
+		if seg.IsOrigin {
+			continue
+		}
+		ignored := false
+		for _, fs := range seg.FieldStats {
+			for _, v := range fs.Centroids {
+				vec := v.GetValue().([]float32)
+				for _, cid := range sinkGroup {
+					if equalFloat32Vec(ci.Centroids[cid], vec) {
+						ignored = true
+						result[segID] = seg
+						break
+					}
+				}
+				if ignored {
+					break
+				}
+			}
+			if ignored {
+				break
+			}
+		}
+	}
+	return result
+}
+
+func (ci *CentroidsSplitter) getSegmentMap(ps *storage.PartitionStatsSnapshot,
+	centroidToGroup map[int]int,
+) (map[storage.UniqueID]int, error) {
+	result := make(map[storage.UniqueID]int)
+	for segID, seg := range ps.SegmentStats {
+		found := false
+		for _, fs := range seg.FieldStats {
+			for _, v := range fs.Centroids {
+				vec := v.GetValue().([]float32)
+				for cid, centroid := range ci.Centroids {
+					if equalFloat32Vec(vec, centroid) {
+						gid, ok := centroidToGroup[cid]
+						if !ok {
+							return nil, merr.WrapErrServiceInternalMsg("centroid %d not assigned to group", cid)
+						}
+						result[segID] = gid
+						found = true
+						break
+					}
+				}
+				if found {
+					break
+				}
+			}
+			if found {
+				break
+			}
+		}
+		if !found {
+			return nil, merr.WrapErrServiceInternalMsg(
+				"segment %d could not be mapped to any group",
+				segID,
+			)
+		}
+	}
+	return result, nil
 }

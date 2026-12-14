@@ -102,7 +102,7 @@ func (s *indexTaskSuite) TestBasicTaskOperations() {
 		IndexState:   commonpb.IndexState_Unissued,
 		NumRows:      65535,
 	}
-	it := NewIndexBuildTask(t, 1, s.mt, s.im, nil, nil, nil)
+	it := NewIndexBuildTask(t, 1, s.mt, s.im, nil, nil, nil, nil)
 
 	s.Run("task type and state", func() {
 		s.Equal(taskcommon.Index, it.GetTaskType())
@@ -159,7 +159,7 @@ func (s *indexTaskSuite) TestCreateTaskOnWorker() {
 	}, nil)
 	cm := mocks.NewChunkManager(s.T())
 	cm.EXPECT().RootPath().Return("root")
-	it := NewIndexBuildTask(t, 1, s.mt, s.im, handler, cm, NewIndexEngineVersionManager())
+	it := NewIndexBuildTask(t, 1, s.mt, s.im, handler, cm, NewIndexEngineVersionManager(), nil)
 
 	s.Run("task not exist in meta", func() {
 		s.im.SegmentBuildInfo.buildID2SegmentIndex.Remove(s.taskID)
@@ -412,7 +412,7 @@ func (s *indexTaskSuite) TestCreateTaskOnWorkerVectorArrayMaxSimRequiresEnoughVe
 			cm := mocks.NewChunkManager(s.T())
 			cm.EXPECT().RootPath().Return("root").Maybe()
 
-			it := NewIndexBuildTask(segIndex, 1, mt, im, handler, cm, NewIndexEngineVersionManager())
+			it := NewIndexBuildTask(segIndex, 1, mt, im, handler, cm, NewIndexEngineVersionManager(), nil)
 			cluster := session.NewMockCluster(s.T())
 			if tc.expectCreateIndex {
 				cluster.EXPECT().CreateIndex(mock.Anything, mock.Anything).Return(nil)
@@ -478,7 +478,7 @@ func (s *indexTaskSuite) TestCreateTaskOnWorkerVectorArrayEstimateFailureMarksFa
 		Partitions: []int64{s.partID},
 	}, nil)
 
-	it := NewIndexBuildTask(segIndex, 1, mt, im, handler, nil, NewIndexEngineVersionManager())
+	it := NewIndexBuildTask(segIndex, 1, mt, im, handler, nil, NewIndexEngineVersionManager(), nil)
 	it.CreateTaskOnWorker(1, session.NewMockCluster(s.T()))
 
 	s.Equal(indexpb.JobState_JobStateFailed, indexpb.JobState(it.IndexState))
@@ -544,7 +544,7 @@ func (s *indexTaskSuite) TestCreateTaskOnWorkerVectorArrayMissingBinlogOnStaleSc
 		Partitions: []int64{s.partID},
 	}, nil)
 
-	it := NewIndexBuildTask(segIndex, 1, mt, im, handler, nil, NewIndexEngineVersionManager())
+	it := NewIndexBuildTask(segIndex, 1, mt, im, handler, nil, NewIndexEngineVersionManager(), nil)
 	it.CreateTaskOnWorker(1, session.NewMockCluster(s.T()))
 
 	s.Equal(indexpb.JobState_JobStateFinished, indexpb.JobState(it.IndexState))
@@ -616,7 +616,7 @@ func (s *indexTaskSuite) TestCreateTaskOnWorkerVectorArrayManifestBackedProceeds
 	cluster := session.NewMockCluster(s.T())
 	cluster.EXPECT().CreateIndex(mock.Anything, mock.Anything).Return(nil)
 
-	it := NewIndexBuildTask(segIndex, 1, mt, im, handler, cm, NewIndexEngineVersionManager())
+	it := NewIndexBuildTask(segIndex, 1, mt, im, handler, cm, NewIndexEngineVersionManager(), nil)
 	it.CreateTaskOnWorker(1, cluster)
 
 	// Must proceed to the manifest-aware worker build, not fail or fake-finish.
@@ -821,7 +821,7 @@ func (s *indexTaskSuite) TestPrepareJobRequestUsesNullableStructArrayParentForSu
 	cm := mocks.NewChunkManager(s.T())
 	cm.EXPECT().RootPath().Return("root")
 
-	it := NewIndexBuildTask(segIndex, 1, mt, im, handler, cm, NewIndexEngineVersionManager())
+	it := NewIndexBuildTask(segIndex, 1, mt, im, handler, cm, NewIndexEngineVersionManager(), nil)
 	req, err := it.prepareJobRequest(
 		context.Background(),
 		&meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
@@ -857,7 +857,7 @@ func (s *indexTaskSuite) TestQueryTaskOnWorker() {
 		BuildID:      s.taskID,
 		IndexState:   commonpb.IndexState_InProgress,
 	}
-	it := NewIndexBuildTask(t, 1, s.mt, s.im, nil, nil, nil)
+	it := NewIndexBuildTask(t, 1, s.mt, s.im, nil, nil, nil, nil)
 	it.NodeID = 1
 	s.Run("worker not found", func() {
 		catalogMock := catalogmocks.NewDataCoordCatalog(s.T())
@@ -976,7 +976,7 @@ func (s *indexTaskSuite) newInProgressTaskWithMeta(catalog *catalogmocks.DataCoo
 	s.Require().True(ok)
 	job.IndexState = commonpb.IndexState_InProgress
 	job.NodeID = 1
-	it := NewIndexBuildTask(model.CloneSegmentIndex(job), 1, mt, im, nil, nil, nil)
+	it := NewIndexBuildTask(model.CloneSegmentIndex(job), 1, mt, im, nil, nil, nil, nil)
 	return it, mt
 }
 
@@ -1100,7 +1100,7 @@ func (s *indexTaskSuite) TestDropTaskOnWorker() {
 		BuildID:      s.taskID,
 		IndexState:   commonpb.IndexState_Unissued,
 	}
-	it := NewIndexBuildTask(t, 1, s.mt, s.im, nil, nil, nil)
+	it := NewIndexBuildTask(t, 1, s.mt, s.im, nil, nil, nil, nil)
 	it.NodeID = 1
 
 	s.Run("worker not found", func() {
@@ -1158,7 +1158,7 @@ func (s *indexTaskSuite) TestCreateTaskOnWorkerNullableVectorEffectiveRows() {
 		s.im.SegmentBuildInfo.buildID2SegmentIndex.Insert(s.taskID, t)
 		cm := mocks.NewChunkManager(s.T())
 		cm.EXPECT().RootPath().Return("root").Maybe()
-		return NewIndexBuildTask(t, 1, s.mt, s.im, newHandler(), cm, NewIndexEngineVersionManager())
+		return NewIndexBuildTask(t, 1, s.mt, s.im, newHandler(), cm, NewIndexEngineVersionManager(), nil)
 	}
 
 	s.mt.Segments.GetSegment(s.segID).State = commonpb.SegmentState_Flushed
@@ -1231,7 +1231,7 @@ func (s *indexTaskSuite) TestSetJobInfo() {
 		BuildID:      s.taskID,
 		IndexState:   commonpb.IndexState_Unissued,
 	}
-	it := NewIndexBuildTask(t, 1, s.mt, s.im, nil, nil, nil)
+	it := NewIndexBuildTask(t, 1, s.mt, s.im, nil, nil, nil, nil)
 	result := &workerpb.IndexTaskInfo{
 		BuildID: s.taskID,
 		State:   commonpb.IndexState_Finished,
@@ -1297,7 +1297,7 @@ func (s *indexTaskSuite) TestPrepareJobRequestArraySortSoftwareGate() {
 				cm := mocks.NewChunkManager(s.T())
 				cm.EXPECT().RootPath().Return("root")
 				versions := JSONArrayVersionManager(s.T(), common.CurrentScalarIndexEngineVersion)
-				it := NewIndexBuildTask(segIndex, 1, mt, im, handler, cm, versions)
+				it := NewIndexBuildTask(segIndex, 1, mt, im, handler, cm, versions, nil)
 				segment := &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
 					ID: s.segID, CollectionID: s.collID, PartitionID: s.partID, NumOfRows: 4,
 				}}
@@ -1456,7 +1456,7 @@ func (s *indexTaskSuite) TestCreateTaskOnWorkerVectorArrayUsesValidElementCount(
 			if tc.expectCreateIndex {
 				cluster.EXPECT().CreateIndex(mock.Anything, mock.Anything).Return(nil)
 			}
-			it := NewIndexBuildTask(segIndex, 1, mt, im, handler, cm, NewIndexEngineVersionManager())
+			it := NewIndexBuildTask(segIndex, 1, mt, im, handler, cm, NewIndexEngineVersionManager(), nil)
 			it.CreateTaskOnWorker(1, cluster)
 			if tc.expectCreateIndex {
 				s.Equal(indexpb.JobState_JobStateInProgress, indexpb.JobState(it.IndexState))

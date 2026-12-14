@@ -644,3 +644,32 @@ func TestIndexTaskSchedulerCostExcludesPipelineWaits(t *testing.T) {
 	require.LessOrEqual(t, info.ExecEndMs, uploadStart.UnixMilli())
 	require.Equal(t, 1, elapsed.Times())
 }
+
+// resetClearsNameTask mimics tasks whose Reset clears the fields Name() derives from.
+type resetClearsNameTask struct {
+	*fakeTask
+	name string
+}
+
+func (t *resetClearsNameTask) Name() string { return t.name }
+func (t *resetClearsNameTask) Reset()       { t.name = "" }
+
+// Implementing PreparedTask makes finishTask Reset before releasing slots.
+func (t *resetClearsNameTask) LoadData(context.Context) error { return nil }
+func (t *resetClearsNameTask) TryReserveBuild() (bool, error) { return true, nil }
+
+var _ PreparedTask = &resetClearsNameTask{}
+
+func TestFinishTaskReleasesSlotsWhenResetClearsName(t *testing.T) {
+	scheduler := NewTaskScheduler(context.Background())
+	t.Cleanup(scheduler.Close)
+	scheduler.totalSlots = func() int64 { return 4 }
+	task := &resetClearsNameTask{fakeTask: &fakeTask{id: 1, ctx: context.Background()}, name: "cluster/1"}
+	assert.True(t, scheduler.acquireSlots(task))
+	exec := scheduler.beginTask(task)
+
+	scheduler.finishTask(exec, nil)
+
+	assert.Zero(t, scheduler.TaskQueue.GetUsingSlot())
+	assert.Zero(t, scheduler.TaskQueue.GetActiveSlot())
+}

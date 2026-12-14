@@ -175,6 +175,11 @@ type testCompactionPolicy struct {
 	policyName    string
 }
 
+func (p *testCompactionPolicy) TriggerInline(ctx context.Context) (map[policy.CompactionTriggerType][]view.CompactionView, error) {
+	// TODO implement me
+	panic("implement me")
+}
+
 func (p *testCompactionPolicy) Enable() bool { return p.enabled }
 func (p *testCompactionPolicy) Trigger(_ context.Context) (map[policy.CompactionTriggerType][]view.CompactionView, error) {
 	return p.triggerResult, p.triggerErr
@@ -219,6 +224,9 @@ func (s *CompactionTriggerManagerSuite) SetupTest() {
 	s.mockAlloc = allocator.NewMockAllocator(s.T())
 	s.handler = meta.NewNMockHandler(s.T())
 	s.inspector = NewMockCompactionInspector(s.T())
+	s.inspector.EXPECT().HasPreemptionIntent(mock.Anything).Return(false).Maybe()
+	s.inspector.EXPECT().SetPreemptionIntent(mock.Anything).Return().Maybe()
+	s.inspector.EXPECT().ClearPreemptionIntent(mock.Anything).Return().Maybe()
 
 	s.testLabel = &view.CompactionGroupLabel{
 		CollectionID: 1,
@@ -921,12 +929,15 @@ func (s *CompactionTriggerManagerSuite) TestSubmitClusteringViewToScheduler() {
 		endID         = int64(808)
 	)
 	s.mockAlloc.EXPECT().AllocN(int64(8)).Return(startID, endID, nil).Once()
+	var submittedTask *datapb.CompactionTask
 	s.inspector.EXPECT().EnqueueCompaction(mock.Anything).
 		RunAndReturn(func(task *datapb.CompactionTask) error {
+			submittedTask = task
 			s.Equal(datapb.CompactionType_ClusteringCompaction, task.GetType())
 			s.EqualValues(planID, task.GetPlanID())
 			s.EqualValues(analyzeTaskID, task.GetAnalyzeTaskID())
-			s.Equal(&datapb.IDRange{Begin: startID, End: segmentIDEnd}, task.GetPreAllocatedSegmentIDs())
+			s.EqualValues(startID, task.GetPreAllocatedSegmentIDs().GetBegin())
+			s.EqualValues(segmentIDEnd, task.GetPreAllocatedSegmentIDs().GetEnd())
 			s.Equal(task.GetStartTime(), task.GetLastStateStartTime())
 			return nil
 		}).Return(nil).Once()
@@ -937,8 +948,56 @@ func (s *CompactionTriggerManagerSuite) TestSubmitClusteringViewToScheduler() {
 		ClusteringKeyField: clusteringKey,
 		CollectionTTL:      100,
 		TriggerID:          1001,
+		Mode:               datapb.ClusteringCompactionMode_tail,
 	}
 	s.triggerManager.SubmitClusteringViewToScheduler(context.Background(), cv)
+	// The policy-decided clustering mode must be propagated onto the submitted
+	// task; otherwise completeTask/doAnalyze take the full-mode path and a tail
+	// compaction overwrites (instead of merging) the previous full compaction's
+	// partition stats. Asserted in the test body (not the mock callback) so a
+	// mismatch actually fails the suite.
+	s.Require().NotNil(submittedTask)
+	s.Equal(datapb.ClusteringCompactionMode_tail, submittedTask.GetClusteringCompactionMode())
+}
+
+func (s *CompactionTriggerManagerSuite) TestHandleTickerClusteringBypassesIsFull() {
+	s.Run("ClusteringTicker not blocked by isFull", func() {
+		s.SetupTest()
+		// Create a policy that reports isFull=true
+		// For non-clustering tickers this would skip Trigger()
+		mockPolicy := &testCompactionPolicy{
+			enabled:    true,
+			policyName: "test-clustering-bypass",
+			triggerResult: map[policy.CompactionTriggerType][]view.CompactionView{
+				policy.TriggerTypeClustering: {stubDispatchableView{}},
+			},
+		}
+		s.triggerManager.policies[ClusteringTicker] = mockPolicy
+		// isFull returns true — but ClusteringTicker should bypass this check
+		// so Trigger() is still called. We verify by checking that triggerResult
+		// is consumed (Trigger() is called).
+		// Note: isFull() should NOT be called at all for ClusteringTicker
+		s.triggerManager.handleTicker(context.Background(), ClusteringTicker)
+		// If we got here without panic and no "isFull" call was required, the bypass works
+	})
+
+	s.Run("non-clustering ticker blocked by isFull", func() {
+		s.SetupTest()
+		triggerCalled := false
+		mockPolicy := &testCompactionPolicy{
+			enabled:    true,
+			policyName: "test-single-blocked",
+			triggerResult: map[policy.CompactionTriggerType][]view.CompactionView{
+				policy.TriggerTypeSingle: {stubDispatchableView{}},
+			},
+		}
+		_ = triggerCalled
+		s.triggerManager.policies[SingleTicker] = mockPolicy
+		// isFull returns true — SingleTicker should be blocked
+		s.inspector.EXPECT().isFull().Return(true).Once()
+		s.triggerManager.handleTicker(context.Background(), SingleTicker)
+		// The views in triggerResult should NOT be dispatched since isFull blocked it
+	})
 }
 
 func (s *CompactionTriggerManagerSuite) TestSubmitForceMergeViewToScheduler() {

@@ -482,21 +482,28 @@ message SegmentInfo {
   // instead of iterating Binlogs/Statslogs/Deltalogs for scheduling
   // decisions (compaction, load balancing, GC). See message Statistics.
   Statistics stats = 38;
+  int64 mem_size = 39;
+  bool is_partition_key_sorted = 40;
 
   // create_ts records the planning/create timestamp for replacement segment metadata.
   // Legacy segments keep the zero value, which means unknown.
-  uint64 create_ts = 39;
+  uint64 create_ts = 41;
 
   // Conservative presence marker for the current manifest's index section.
   // Additions set it atomically with the pointer; removals clear it only after
   // verifying the final revision is empty. Recovery normalizes old sticky true
   // values once. False proves emptiness independently of the write-mode switch.
-  bool manifest_has_index = 40;
+  bool manifest_has_index = 42;
 
   // First growing-to-sealed DataView publication. Written with the flush snapshot
   // and retained across compaction/drop so a retried commit returns the same version.
-  view.DataVersion sealed_at_data_version = 41;
-  uint64 transform_start_after_timetick = 42;
+  view.DataVersion sealed_at_data_version = 43;
+  uint64 transform_start_after_timetick = 44;
+  // Kioxia tail-compaction markers. Unique numbers in the merged union of
+  // upstream (manifest_has_index/sealed_at_data_version/transform_start_after_timetick)
+  // and master (mem_size/is_partition_key_sorted/is_tail/is_sink) fields.
+  bool is_tail = 45;
+  bool is_sink = 46;
 }
 
 // Statistics carries aggregate metrics for a segment so DataCoord can make
@@ -558,6 +565,11 @@ message Statistics {
   // task_index for the minimum-vector-count check of element-nullable
   // VectorArray indexes.
   map<int64, int64> valid_element_counts = 16;
+  repeated int64 expirQuantiles = 35;
+  int32 schema_version = 36;
+  int32 data_version = 37;
+  bool is_tail = 38;
+  bool is_sink = 39;
 }
 
 message SegmentStartPosition {
@@ -874,6 +886,9 @@ message CompactionPlan {
   // The requesting DataCoord can commit schema-bump manifest deltas. Absent
   // or false preserves the legacy worker-produced complete manifest response.
   bool enable_manifest_delta = 32;
+  // Kioxia clustering fields renumbered to 33/34 (upstream took 32 for enable_manifest_delta).
+  ClusteringCompactionMode clustering_compaction_mode = 33;
+  int64 previous_compaction_version = 34;
 }
 
 // ManifestColumnGroupFile is one loon/parquet file belonging to a column
@@ -961,6 +976,9 @@ message CompactionSegment {
   // (ManifestMutationCommitUpdates), rebasing the column-group / stats adds
   // onto the segment's current manifest instead of a datanode-pinned base.
   SegmentManifestDelta manifest_delta = 17;
+  // Kioxia tail-compaction markers renumbered to 18/19 (upstream took 17 for manifest_delta).
+  bool is_tail = 18;
+  bool is_sink = 19;
 }
 
 message CompactionPlanResult {
@@ -973,6 +991,8 @@ message CompactionPlanResult {
   // classifies the original error (merr.Status), so DataCoord can persist the
   // code/reason and decide retryability instead of seeing a bare `failed`.
   common.Status fail_status = 6;
+  // Kioxia field renumbered to 7 (upstream took 6 for fail_status).
+  repeated int64 ignored_input_segments = 7;
 }
 
 message CompactionStateResponse {
@@ -1789,6 +1809,11 @@ enum CompactionTaskState {
   statistic = 10;
 }
 
+enum ClusteringCompactionMode {
+  full = 0;
+  tail = 1;
+}
+
 enum TargetState {
   TARGET_STATE_ACTIVE = 0;
   TARGET_STATE_INACTIVE = 1;
@@ -1849,6 +1874,8 @@ message CompactionTask{
   // Preserve the task outcome after state advances to cleaned. Older cleaned
   // tasks leave this as unknown and are treated as successfully completed.
   CompactionTaskState terminal_state = 31;
+  // Kioxia clustering field renumbered to 32 (upstream took 30/31 for create_ts/terminal_state).
+  ClusteringCompactionMode clustering_compaction_mode = 32;
 }
 
 message PartitionStatsInfo {
@@ -1859,6 +1886,7 @@ message PartitionStatsInfo {
   repeated int64 segmentIDs = 5;
   int64 analyzeTaskID = 6;
   int64 commitTime = 7;
+  int64 analyzeVersion = 8;
 }
 
 message DropCompactionPlanRequest {

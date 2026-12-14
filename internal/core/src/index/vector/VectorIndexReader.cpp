@@ -182,6 +182,14 @@ VectorIndexReader::CellByteSize() const {
     return {};
 }
 
+int64_t
+VectorIndexReader::NativeIndexSize() const {
+    if (IsEmptyEngine()) {
+        return 0;
+    }
+    return static_cast<int64_t>(engine_.native_index.Size());
+}
+
 ReaderCaps
 VectorIndexReader::Caps() const {
     // ReaderCaps is scalar-shaped and does not describe raw-vector or refine

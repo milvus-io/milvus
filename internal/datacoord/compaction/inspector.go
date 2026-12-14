@@ -68,6 +68,14 @@ type CompactionInspector interface {
 	GetCompactionInfo(ctx context.Context, signalID int64) *policy.CompactionInfo
 	RemoveTasksByChannel(channel string)
 	getCompactionTasksNum(filters ...compactionTaskFilter) int
+	// SetPreemptionIntent marks a label as needing clustering compaction preemption.
+	// While active, new Mix tasks for this label will not be scheduled.
+	SetPreemptionIntent(label string)
+	// ClearPreemptionIntent removes the preemption intent for a label.
+	ClearPreemptionIntent(label string)
+	// HasPreemptionIntent returns true if clustering compaction has an active
+	// preemption intent for the given label (not expired by TTL).
+	HasPreemptionIntent(label string) bool
 }
 
 var _ CompactionInspector = (*Inspector)(nil)
@@ -95,6 +103,12 @@ type Inspector struct {
 	handler               meta.Handler
 	scheduler             task.GlobalScheduler
 	ievm                  index.IndexEngineVersionManager
+
+	// preemptionGuard guards preemptionIntents.
+	preemptionGuard lock.RWMutex
+	// preemptionIntents tracks labels where clustering compaction wants to
+	// preempt mix compaction. label -> intent set time (for TTL).
+	preemptionIntents map[string]time.Time
 
 	stopCh   chan struct{}
 	stopOnce sync.Once
@@ -177,6 +191,7 @@ func NewCompactionInspector(mt meta.CompactionMeta,
 		stopCh:                make(chan struct{}),
 		executingTasks:        make(map[int64]ctask.CompactionTask),
 		cleaningTasks:         make(map[int64]ctask.CompactionTask),
+		preemptionIntents:     make(map[string]time.Time),
 		handler:               handler,
 		scheduler:             scheduler,
 		analyzeScheduler:      analyzeScheduler,
@@ -821,4 +836,37 @@ func initIOPool() {
 func getOrCreateIOPool() *conc.Pool[any] {
 	ioPoolInitOnce.Do(initIOPool)
 	return ioPool
+}
+
+// SetPreemptionIntent marks a label as needing clustering compaction preemption.
+// When set, the scheduler will stop accepting NEW tasks for this label but will
+// let existing pipelining tasks proceed to execution and finish naturally.
+func (c *Inspector) SetPreemptionIntent(label string) {
+	c.preemptionGuard.Lock()
+	defer c.preemptionGuard.Unlock()
+	c.preemptionIntents[label] = time.Now()
+	mlog.Info(context.TODO(), "clustering compaction preemption intent set", mlog.String("label", label))
+}
+
+// ClearPreemptionIntent removes the preemption intent for a label.
+func (c *Inspector) ClearPreemptionIntent(label string) {
+	c.preemptionGuard.Lock()
+	defer c.preemptionGuard.Unlock()
+	if _, exists := c.preemptionIntents[label]; exists {
+		delete(c.preemptionIntents, label)
+		mlog.Info(context.TODO(), "clustering compaction preemption intent cleared", mlog.String("label", label))
+	}
+}
+
+// HasPreemptionIntent returns true if clustering compaction has an active
+// preemption intent for the given label that has not expired.
+func (c *Inspector) HasPreemptionIntent(label string) bool {
+	c.preemptionGuard.RLock()
+	defer c.preemptionGuard.RUnlock()
+	t, exists := c.preemptionIntents[label]
+	if !exists {
+		return false
+	}
+	timeout := paramtable.Get().DataCoordCfg.ClusteringCompactionPreemptionTimeout.GetAsDuration(time.Second)
+	return time.Since(t) <= timeout
 }

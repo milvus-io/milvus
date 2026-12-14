@@ -227,7 +227,12 @@ func w6bAssertBackfilledVector(t *testing.T, cfg *indexpb.StorageConfig, schema 
 		present, err := packed.GetManifestFieldIDs(segment.GetManifest(), cfg)
 		require.NoError(t, err)
 		require.Contains(t, present, w6bCompactionVector, "backfilled child must be physically written")
-		rr, err := storage.NewManifestRecordReader(context.Background(), segment.GetManifest(), schema,
+		// StorageV3 clustering compaction does not persist RowID in the output
+		// manifest (clustering_compactor strips it from the writer schema), so the
+		// read-back must use the same RowID-filtered schema production reads with;
+		// otherwise the absent-field-fill reader fails with "missing field data
+		// RowID" (RowID is non-nullable and cannot be synthesized).
+		rr, err := storage.NewManifestRecordReader(context.Background(), segment.GetManifest(), storage.FilterRowIDFromSchema(schema),
 			storage.WithVersion(storage.StorageV3), storage.WithStorageConfig(cfg))
 		require.NoError(t, err)
 		for {
@@ -372,7 +377,9 @@ func w14AssertArrowCompactionRows(t *testing.T, cfg *indexpb.StorageConfig, sche
 	seen := make(map[int64]bool, len(wantPKs))
 	for _, segment := range segments {
 		require.NotEmpty(t, segment.GetManifest())
-		rr, err := storage.NewManifestRecordReader(context.Background(), segment.GetManifest(), schema,
+		// V3 output has no persisted RowID (see note in w6bAssertBackfilledVector);
+		// read it back with the RowID-filtered schema production uses.
+		rr, err := storage.NewManifestRecordReader(context.Background(), segment.GetManifest(), storage.FilterRowIDFromSchema(schema),
 			storage.WithVersion(storage.StorageV3), storage.WithStorageConfig(cfg))
 		require.NoError(t, err)
 		for {
@@ -387,7 +394,9 @@ func w14AssertArrowCompactionRows(t *testing.T, cfg *indexpb.StorageConfig, sche
 				require.True(t, ok, "unexpected pk %d", pk)
 				require.False(t, seen[pk], "duplicate pk %d", pk)
 				seen[pk] = true
-				for _, field := range typeutil.GetAllFieldSchemas(schema) {
+				// The V3 output omits RowID (clustering strips it from the writer
+				// schema), so compare only the fields physically present there.
+				for _, field := range typeutil.GetAllFieldSchemas(storage.FilterRowIDFromSchema(schema)) {
 					before := array.NewSlice(source.Column(field.FieldID), int64(sourceRow), int64(sourceRow+1))
 					after := array.NewSlice(record.Column(field.FieldID), int64(row), int64(row+1))
 					require.True(t, array.Equal(before, after), "pk=%d field=%d", pk, field.FieldID)
@@ -438,7 +447,9 @@ func w6bAssertCompactionOutput(t *testing.T, cfg *indexpb.StorageConfig, schema 
 	var ordered []int64
 	for _, segment := range segments {
 		require.NotEmpty(t, segment.GetManifest())
-		rr, err := storage.NewManifestRecordReader(context.Background(), segment.GetManifest(), schema,
+		// V3 output has no persisted RowID (see note in w6bAssertBackfilledVector);
+		// read it back with the RowID-filtered schema production uses.
+		rr, err := storage.NewManifestRecordReader(context.Background(), segment.GetManifest(), storage.FilterRowIDFromSchema(schema),
 			storage.WithVersion(storage.StorageV3), storage.WithStorageConfig(cfg))
 		require.NoError(t, err)
 		for {

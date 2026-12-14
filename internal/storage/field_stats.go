@@ -26,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // FieldStats contains statistics data for any column
@@ -119,7 +120,8 @@ func (stats *FieldStats) UnmarshalJSON(data []byte) error {
 		stats.Max = &VarCharFieldValue{}
 		stats.Min = &VarCharFieldValue{}
 		isScalarField = true
-	case schemapb.DataType_FloatVector:
+	case schemapb.DataType_FloatVector, schemapb.DataType_Float16Vector,
+		schemapb.DataType_BFloat16Vector, schemapb.DataType_Int8Vector:
 		stats.Centroids = []VectorFieldValue{}
 		isScalarField = false
 	default:
@@ -181,7 +183,7 @@ func (stats *FieldStats) UnmarshalJSON(data []byte) error {
 			if err := stats.unmarshalCentroids(*value, stats.Type); err != nil {
 				return err
 			}
-		case !ok && stats.Type == schemapb.DataType_FloatVector:
+		case !ok && typeutil.IsClusteringKeyVectorType(stats.Type):
 			// Accepting this silently hands segment pruning an empty centroid set,
 			// which degrades to a full scan with no signal.
 			return merr.WrapErrDataIntegrityMsg("field stats of field %d has no centroids key", stats.FieldID)
@@ -210,7 +212,10 @@ func (stats *FieldStats) unmarshalCentroids(data json.RawMessage, dataType schem
 	centroids := make([]VectorFieldValue, 0, len(rawCentroids))
 	for i, rawCentroid := range rawCentroids {
 		switch dataType {
-		case schemapb.DataType_FloatVector:
+		// Centroids are float32 for every supported vector type: clustering converts
+		// float16, bfloat16 and int8 vectors to float32 before k-means.
+		case schemapb.DataType_FloatVector, schemapb.DataType_Float16Vector,
+			schemapb.DataType_BFloat16Vector, schemapb.DataType_Int8Vector:
 			centroid := &FloatVectorFieldValue{}
 			if err := json.Unmarshal(rawCentroid, centroid); err != nil {
 				return merr.WrapErrDataIntegrity(err, "field stats of field %d has a malformed centroid at index %d", stats.FieldID, i)
@@ -413,7 +418,7 @@ func (stats *FieldStats) SetVectorCentroids(centroids ...VectorFieldValue) {
 }
 
 func NewFieldStats(fieldID int64, pkType schemapb.DataType, rowNum int64) (*FieldStats, error) {
-	if pkType == schemapb.DataType_FloatVector {
+	if typeutil.IsClusteringKeyVectorType(pkType) {
 		return &FieldStats{
 			FieldID: fieldID,
 			Type:    pkType,

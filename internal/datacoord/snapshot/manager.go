@@ -1480,6 +1480,12 @@ func (sm *Manager) handleExternalRestoreSourceError(
 	return jobID, nil
 }
 
+func isPermanentSnapshotError(err error) bool {
+	return errors.Is(err, merr.ErrDataIntegrity) ||
+		merr.GetErrorType(err) == merr.InputError ||
+		merr.IsNonRetryableErr(err)
+}
+
 // ============================================================================
 // Restore Helper Functions (private)
 // ============================================================================

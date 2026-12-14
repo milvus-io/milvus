@@ -434,7 +434,8 @@ func (cit *CreateIndexTask) parseIndexParams(ctx context.Context) error {
 				return err
 			}
 		}
-		if vecindexmgr.GetVecIndexMgrInstance().IsDiskANN(indexType) {
+		if vecindexmgr.GetVecIndexMgrInstance().IsDiskANN(indexType) ||
+			vecindexmgr.GetVecIndexMgrInstance().IsAISAQ(indexType) {
 			err := indexparams.FillDiskIndexParams(paramtable.Get(), indexParamsMap)
 			if err != nil {
 				return err

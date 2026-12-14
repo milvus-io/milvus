@@ -24,6 +24,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/datacoord/partitionstats"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -57,6 +58,7 @@ type IndexInspector struct {
 	Handler                   meta.Handler
 	storageCli                storage.ChunkManager
 	indexEngineVersionManager IndexEngineVersionManager
+	partitionStatsMeta        *partitionstats.PartitionStatsMeta
 }
 
 func NewIndexInspector(
@@ -69,6 +71,7 @@ func NewIndexInspector(
 	handler meta.Handler,
 	storageCli storage.ChunkManager,
 	indexEngineVersionManager IndexEngineVersionManager,
+	partitionStatsMeta *partitionstats.PartitionStatsMeta,
 ) *IndexInspector {
 	ctx, cancel := context.WithCancel(ctx)
 	return &IndexInspector{
@@ -85,6 +88,7 @@ func NewIndexInspector(
 		Handler:                   handler,
 		storageCli:                storageCli,
 		indexEngineVersionManager: indexEngineVersionManager,
+		partitionStatsMeta:        partitionStatsMeta,
 	}
 }
 
@@ -426,7 +430,8 @@ func (i *IndexInspector) createIndexForSegment(ctx context.Context, collection *
 		i.indexMeta,
 		i.Handler,
 		i.storageCli,
-		i.indexEngineVersionManager))
+		i.indexEngineVersionManager,
+		i.partitionStatsMeta))
 	mlog.Info(ctx, "indexInspector create index for segment success",
 		mlog.FieldSegmentID(segment.ID),
 		mlog.FieldIndexID(indexID),
@@ -518,6 +523,7 @@ func (i *IndexInspector) reloadFromMeta() {
 				i.Handler,
 				i.storageCli,
 				i.indexEngineVersionManager,
+				i.partitionStatsMeta,
 			))
 		}
 	}

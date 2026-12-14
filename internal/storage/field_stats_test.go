@@ -713,6 +713,29 @@ func TestVectorFieldStatsMarshal(t *testing.T) {
 	assert.ElementsMatch(t, []VectorFieldValue{centroid, centroid2}, stats4.Centroids)
 }
 
+// Clustering keys of float16, bfloat16 and int8 vectors keep float32 centroids.
+func TestConvertedVectorFieldStatsMarshal(t *testing.T) {
+	for _, dataType := range []schemapb.DataType{
+		schemapb.DataType_Float16Vector, schemapb.DataType_BFloat16Vector, schemapb.DataType_Int8Vector,
+	} {
+		t.Run(dataType.String(), func(t *testing.T) {
+			stats, err := NewFieldStats(1, dataType, 1)
+			assert.NoError(t, err)
+			assert.Nil(t, stats.BF)
+			centroid := NewFloatVectorFieldValue([]float32{1.5, 2.0, 3.0, 4.0})
+			stats.SetVectorCentroids(centroid)
+
+			bytes, err := json.Marshal(stats)
+			assert.NoError(t, err)
+
+			stats2 := &FieldStats{}
+			assert.NoError(t, stats2.UnmarshalJSON(bytes))
+			assert.Equal(t, dataType, stats2.Type)
+			assert.ElementsMatch(t, []VectorFieldValue{centroid}, stats2.Centroids)
+		})
+	}
+}
+
 // TestVectorFieldStatsDecodeIntoZeroValue covers the path production actually takes: a
 // PartitionStatsSnapshot decodes into zero-value FieldStats elements inside a slice,
 // with nothing pre-allocated. TestVectorFieldStatsMarshal missed the bug because it

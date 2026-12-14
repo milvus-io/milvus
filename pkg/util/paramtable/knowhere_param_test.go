@@ -20,6 +20,7 @@ func TestKnowhereConfig_GetIndexParam(t *testing.T) {
 		"knowhere.IVF_FLAT.build.nlist":       1024,
 		"knowhere.HNSW.build.efConstruction":  360,
 		"knowhere.DISKANN.search.search_list": 100,
+		"knowhere.AISAQ.search.search_list":   100,
 	}
 
 	for key, val := range indexParams {
@@ -51,6 +52,13 @@ func TestKnowhereConfig_GetIndexParam(t *testing.T) {
 		{
 			name:          "DISKANN Search",
 			indexType:     "DISKANN",
+			stage:         SearchStage,
+			expectedKey:   "search_list",
+			expectedValue: "100",
+		},
+		{
+			name:          "AISAQ Search",
+			indexType:     "AISAQ",
 			stage:         SearchStage,
 			expectedKey:   "search_list",
 			expectedValue: "100",

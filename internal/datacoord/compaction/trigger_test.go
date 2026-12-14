@@ -80,6 +80,12 @@ var _ CompactionInspector = (*spyCompactionInspector)(nil)
 
 func (h *spyCompactionInspector) RemoveTasksByChannel(channel string) {}
 
+func (h *spyCompactionInspector) SetPreemptionIntent(label string) {}
+
+func (h *spyCompactionInspector) ClearPreemptionIntent(label string) {}
+
+func (h *spyCompactionInspector) HasPreemptionIntent(label string) bool { return false }
+
 // enqueueCompaction start to execute plan and return immediately
 func (h *spyCompactionInspector) EnqueueCompaction(task *datapb.CompactionTask) error {
 	t := ctask.NewMixCompactionTask(task, nil, h.meta, nil, index.NewTestVersionManager())

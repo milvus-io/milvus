@@ -17,10 +17,18 @@
 package task
 
 import (
+	"context"
 	"fmt"
+	"path"
+	"strconv"
+	"time"
 
 	"github.com/milvus-io/milvus/internal/datacoord/task"
+	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 )
 
 type CompactionTask interface {
@@ -91,6 +99,12 @@ func setResultSegments(segments []int64) compactionTaskOpt {
 func setTmpSegments(segments []int64) compactionTaskOpt {
 	return func(task *datapb.CompactionTask) {
 		task.TmpSegments = segments
+	}
+}
+
+func setInputSegments(segments []int64) compactionTaskOpt {
+	return func(task *datapb.CompactionTask) {
+		task.InputSegments = segments
 	}
 }
 
@@ -179,4 +193,67 @@ func IsCompactionTaskCleaned(t *datapb.CompactionTask) bool {
 	default:
 		return false
 	}
+}
+
+func getPartitionStatsSnapshot(ctx context.Context, t *datapb.CompactionTask, version int64, cli storage.ChunkManager) (*storage.PartitionStatsSnapshot, string, error) {
+	partitionStatsFile := path.Join(cli.RootPath(), common.PartitionStatsPath,
+		metautil.JoinIDPath(t.GetCollectionID(), t.GetPartitionID()), t.GetChannel(),
+		strconv.FormatInt(version, 10))
+	value, err := cli.Read(ctx, partitionStatsFile)
+	if err != nil {
+		mlog.Warn(context.TODO(), "read partition stats file failed", mlog.Int64("planID", t.GetPlanID()), mlog.Err(err))
+		return nil, "", err
+	}
+
+	partitionStats, err := storage.DeserializePartitionsStatsSnapshot(value)
+	if err != nil {
+		mlog.Warn(context.TODO(), "deserialize partition stats failed", mlog.Int64("planID", t.GetPlanID()), mlog.Err(err))
+		return nil, "", err
+	}
+	return partitionStats, partitionStatsFile, nil
+}
+
+// this is just a temporary solution. A more long-term solution should be for the datanode
+// to regenerate the clustering information corresponding to each segment and merge them at the vshard level.
+func regeneratePartitionStats(t *datapb.CompactionTask, version int64, tmpToResultSegments map[int64][]int64, increaseVersion bool) error {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	chunkManagerFactory := storage.NewChunkManagerFactoryWithParam(Params)
+	cli, err := chunkManagerFactory.NewPersistentStorageChunkManager(ctx)
+	if err != nil {
+		mlog.Error(context.TODO(), "chunk manager init failed", mlog.Err(err))
+		return err
+	}
+
+	partitionStats, partitionStatsFile, err := getPartitionStatsSnapshot(ctx, t, version, cli)
+	if err != nil {
+		mlog.Warn(context.TODO(), "deserialize partition stats failed", mlog.Int64("version", version), mlog.Err(err))
+		return err
+	}
+	for from, to := range tmpToResultSegments {
+		stats := partitionStats.SegmentStats[from]
+		// stats task only one to
+		for _, toID := range to {
+			partitionStats.SegmentStats[toID] = stats
+		}
+		delete(partitionStats.SegmentStats, from)
+	}
+	if increaseVersion {
+		partitionStats.Version++
+		partitionStatsFile = path.Join(cli.RootPath(), common.PartitionStatsPath,
+			metautil.JoinIDPath(t.GetCollectionID(), t.GetPartitionID()), t.GetChannel(),
+			strconv.FormatInt(version+1, 10))
+	}
+	partitionStatsBytes, err := storage.SerializePartitionStatsSnapshot(partitionStats)
+	if err != nil {
+		mlog.Warn(context.TODO(), "serialize partition stats failed", mlog.Int64("planID", t.GetPlanID()), mlog.Err(err))
+		return err
+	}
+	err = cli.Write(ctx, partitionStatsFile, partitionStatsBytes)
+	if err != nil {
+		mlog.Warn(context.TODO(), "save partition stats file failed", mlog.Int64("planID", t.GetPlanID()),
+			mlog.String("path", partitionStatsFile), mlog.Err(err))
+		return err
+	}
+	return nil
 }

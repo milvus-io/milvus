@@ -93,7 +93,7 @@ func TestIndexInspector_inspect(t *testing.T) {
 			},
 		}
 
-		inspector := NewIndexInspector(ctx, notifyChan, mt, im, scheduler, alloc, handler, storage, versionManager)
+		inspector := NewIndexInspector(ctx, notifyChan, mt, im, scheduler, alloc, handler, storage, versionManager, nil)
 
 		// Register all expectations before Start(): the inspector goroutine
 		// (reloadFromMeta, the ticker, and the notify channel) may invoke the
@@ -163,7 +163,7 @@ func TestIndexInspector_ReloadFromMeta(t *testing.T) {
 		MetaStore: store,
 	}
 
-	inspector := NewIndexInspector(ctx, notifyChan, mt, im, scheduler, alloc, handler, storage, versionManager)
+	inspector := NewIndexInspector(ctx, notifyChan, mt, im, scheduler, alloc, handler, storage, versionManager, nil)
 
 	catalog.EXPECT().CreateSegmentIndex(mock.Anything, mock.Anything).Return(nil)
 
@@ -210,7 +210,7 @@ func TestIndexInspector_ReloadFromMeta(t *testing.T) {
 // ticker also takes the pending ones, and a notification supersedes a pending
 // retry.
 func TestIndexInspector_PopIndexSegments(t *testing.T) {
-	inspector := NewIndexInspector(context.Background(), nil, nil, nil, nil, nil, nil, nil, nil)
+	inspector := NewIndexInspector(context.Background(), nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	inspector.requeuePendingIndexSegments(1, 2)
 	inspector.notifyIndexSegments(2, 3, 2)
 
@@ -228,7 +228,7 @@ func TestIndexInspector_ForwardBuildIndexChWithoutCreateIndexLoop(t *testing.T) 
 	// The deadline bounds the senders' wait if forwarding regresses.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	inspector := NewIndexInspector(ctx, nil, nil, nil, nil, nil, nil, nil, nil)
+	inspector := NewIndexInspector(ctx, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	defer inspector.Stop()
 	meta.SetBuildIndexConsumerForTest(t, ctx.Done())
 	inspector.wg.Add(1)
@@ -295,7 +295,7 @@ func TestIndexInspector_StartIndexesNotifiedSegment(t *testing.T) {
 	catalog.EXPECT().CreateSegmentIndex(mock.Anything, mock.Anything).Return(nil).Once()
 	scheduler.EXPECT().Enqueue(mock.Anything).Return().Once()
 
-	inspector := NewIndexInspector(ctx, make(chan int64, 1), m, im, scheduler, alloc, handler, mocks.NewChunkManager(t), NewIndexEngineVersionManager())
+	inspector := NewIndexInspector(ctx, make(chan int64, 1), m, im, scheduler, alloc, handler, mocks.NewChunkManager(t), NewIndexEngineVersionManager(), nil)
 	inspector.Start()
 	defer inspector.Stop()
 
@@ -365,7 +365,7 @@ func TestIndexInspector_ProcessIndexSegmentsRequeuesStillUnindexedSegment(t *tes
 	handler := meta.NewNMockHandler(t)
 	handler.EXPECT().GetCollection(mock.Anything, collID).
 		Return(nil, errors.New("mock rootcoord unreachable")).Once()
-	inspector := NewIndexInspector(ctx, nil, m, im, nil, nil, handler, nil, nil)
+	inspector := NewIndexInspector(ctx, nil, m, im, nil, nil, handler, nil, nil, nil)
 	inspector.notifyIndexSegments(segID)
 
 	inspector.processIndexSegments(ctx, false)
@@ -425,7 +425,7 @@ func TestIndexInspector_ProcessIndexSegmentsCreatesIndex(t *testing.T) {
 		},
 	}})
 
-	inspector := NewIndexInspector(ctx, make(chan int64, 1), m, im, scheduler, alloc, handler, storageCli, versionManager)
+	inspector := NewIndexInspector(ctx, make(chan int64, 1), m, im, scheduler, alloc, handler, storageCli, versionManager, nil)
 	inspector.notifyIndexSegments(segID)
 	handler.EXPECT().GetCollection(mock.Anything, collID).Return(&meta.CollectionInfo{
 		ID: collID,
@@ -511,7 +511,7 @@ func TestIndexInspector_CreateIndexForSegment_FMIndexUsesMemoryBasedSlots(t *tes
 				},
 			}
 
-			inspector := NewIndexInspector(ctx, nil, mt, im, scheduler, alloc, handler, storage, versionManager)
+			inspector := NewIndexInspector(ctx, nil, mt, im, scheduler, alloc, handler, storage, versionManager, nil)
 			alloc.EXPECT().AllocID(mock.Anything).Return(int64(12345), nil)
 			catalog.EXPECT().CreateSegmentIndex(mock.Anything, mock.Anything).Run(func(_ context.Context, index *model.SegmentIndex) {
 				assert.Equal(t, tc.expected, int32(index.IndexStorePathVersion))
@@ -627,7 +627,7 @@ func TestIndexInspector_ReloadFromMetaNeverResolvesThroughHandler(t *testing.T) 
 		slots = append(slots, t.GetTaskSlot())
 	}).Return()
 
-	inspector := NewIndexInspector(ctx, notifyChan, m, im, scheduler, alloc, handler, storageCli, versionManager)
+	inspector := NewIndexInspector(ctx, notifyChan, m, im, scheduler, alloc, handler, storageCli, versionManager, nil)
 	inspector.reloadFromMeta()
 
 	assert.Len(t, slots, 2)
@@ -658,7 +658,7 @@ func TestIndexInspector_isExternalCollection(t *testing.T) {
 		MetaStore: ms,
 	}
 
-	inspector := NewIndexInspector(ctx, notifyChan, m, im, scheduler, alloc, handler, storageCli, versionManager)
+	inspector := NewIndexInspector(ctx, notifyChan, m, im, scheduler, alloc, handler, storageCli, versionManager, nil)
 
 	t.Run("collection not found", func(t *testing.T) {
 		assert.False(t, inspector.isExternalCollection(999))
@@ -729,7 +729,7 @@ func TestIndexInspector_CreateIndexesForSegment_ExternalUnsorted(t *testing.T) {
 		},
 	}
 
-	inspector := NewIndexInspector(ctx, notifyChan, m, im, scheduler, alloc, handler, storageCli, versionManager)
+	inspector := NewIndexInspector(ctx, notifyChan, m, im, scheduler, alloc, handler, storageCli, versionManager, nil)
 	handler.EXPECT().GetCollection(mock.Anything, mock.Anything).RunAndReturn(
 		func(_ context.Context, collectionID int64) (*meta.CollectionInfo, error) {
 			return m.GetCollection(collectionID), nil
@@ -848,7 +848,7 @@ func TestIndexInspector_CreateIndexForSegment_OverrideIndexType(t *testing.T) {
 		},
 	}
 
-	inspector := NewIndexInspector(ctx, notifyChan, mt, im, scheduler, alloc, handler, storage, versionManager)
+	inspector := NewIndexInspector(ctx, notifyChan, mt, im, scheduler, alloc, handler, storage, versionManager, nil)
 
 	alloc.EXPECT().AllocID(mock.Anything).Return(int64(12345), nil)
 	catalog.EXPECT().CreateSegmentIndex(mock.Anything, mock.Anything).Return(nil)
@@ -890,7 +890,7 @@ func TestIndexInspector_FunctionOutputSchemaVersionGate(t *testing.T) {
 		MetaStore: ms,
 	}
 
-	inspector := NewIndexInspector(ctx, notifyChan, m, im, scheduler, alloc, handler, storageCli, versionManager)
+	inspector := NewIndexInspector(ctx, notifyChan, m, im, scheduler, alloc, handler, storageCli, versionManager, nil)
 	collID := int64(10)
 	collInfo := &meta.CollectionInfo{
 		ID: collID,
@@ -1149,7 +1149,7 @@ func TestIndexInspector_estimateIndexFieldSize(t *testing.T) {
 		MetaStore:    ms,
 		IndexCatalog: im,
 	}
-	inspector := NewIndexInspector(ctx, notifyChan, m, im, scheduler, alloc, handler, storageCli, versionManager)
+	inspector := NewIndexInspector(ctx, notifyChan, m, im, scheduler, alloc, handler, storageCli, versionManager, nil)
 	handler.EXPECT().GetCollection(mock.Anything, mock.Anything).RunAndReturn(
 		func(_ context.Context, collectionID int64) (*meta.CollectionInfo, error) {
 			return m.GetCollection(collectionID), nil
@@ -1368,7 +1368,7 @@ func TestIndexInspector_CreateIndexForSegment_ExternalTaskSlot(t *testing.T) {
 	}
 	m.Segments.SetSegment(segment.GetID(), segment)
 
-	inspector := NewIndexInspector(ctx, notifyChan, m, im, scheduler, alloc, handler, storageCli, versionManager)
+	inspector := NewIndexInspector(ctx, notifyChan, m, im, scheduler, alloc, handler, storageCli, versionManager, nil)
 
 	var enqueuedSlot int64
 	alloc.EXPECT().AllocID(mock.Anything).Return(int64(12345), nil)

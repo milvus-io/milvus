@@ -334,7 +334,6 @@ func (t *bumpSchemaVersionCompactionTask) schemaBumpDecision() (*schemaBumpPhysi
 	if err != nil {
 		return nil, err
 	}
-
 	functionOutputFields, err := validateSchemaBumpIntegrity(schema, existingFields)
 	if err != nil {
 		return nil, err
@@ -1207,8 +1206,7 @@ func (t *bumpSchemaVersionCompactionTask) addV3Stats(prefix string, fieldID int6
 // The receiver (completeBumpSchemaVersionCompactionMutation in
 // internal/datacoord/meta.go) merges this array onto SegmentInfo.Binlogs,
 // which is where the materialized field's data becomes visible to the rest of
-// DataCoord — including index building — without replacing untouched groups.
-// Index eligibility is gated separately by the segment schema version.
+// DataCoord — including index building.
 // This result is therefore load-bearing: dropping it silently makes the
 // materialized field permanently un-indexable.
 func (t *bumpSchemaVersionCompactionTask) buildNewInsertLogsV3(writerResult *bumpSchemaVersionWriterResult, fieldMemorySizes map[int64]int, totalRows int64) ([]*datapb.FieldBinlog, error) {
@@ -1452,6 +1450,12 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 			return nil, merr.Wrap(err, "failed to commit schema bump V3 manifest")
 		}
 	}
+	log.Info(ctx, "schema bump writer output and bm25 stats committed",
+		mlog.String("manifestPath", manifestPath),
+		mlog.Int64("totalRows", totalRows),
+		mlog.Int("newInsertLogsCount", len(newInsertLogs)),
+		mlog.Int("v3StatsCount", len(writerResult.v3Stats)),
+	)
 
 	ret := &datapb.CompactionPlanResult{
 		PlanID: t.plan.GetPlanID(),

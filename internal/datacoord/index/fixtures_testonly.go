@@ -164,7 +164,7 @@ func PublishRestartTask(t *testing.T, m *meta.Meta, im *IndexMeta) {
 		MemSize:               8192,
 		IndexStorePathVersion: segIdx.IndexStorePathVersion,
 	}
-	it := NewIndexBuildTask(segIdx, 1, m, im, nil, nil, nil)
+	it := NewIndexBuildTask(segIdx, 1, m, im, nil, nil, nil, nil)
 	require.NoError(t, it.SetJobInfo(result))
 	require.Equal(t, commonpb.IndexState_Finished, it.IndexState)
 }

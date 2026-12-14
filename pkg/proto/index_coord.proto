@@ -315,6 +315,7 @@ message AnalyzeTask {
     string fail_reason = 11;
     int64 dim = 12;
     string centroids_file = 13;
+    bool assign_only = 14;
 }
 
 message SegmentStats {
@@ -323,7 +324,8 @@ message SegmentStats {
     // logIDs (V1) and manifest_path (V3) are mutually exclusive: the producer
     // sets exactly one. A non-empty manifest_path marks a StorageV3 segment.
     repeated int64 logIDs = 3;
-    string manifest_path = 4;
+    string manifest = 4;
+    string manifest_path = 5;
 }
 
 message FieldLogPath {

@@ -176,7 +176,8 @@ func (s *ClusteringCompactionTaskStorageV2Suite) TestScalarCompactionNormalByMem
 	// 8+8+8+4+7+4*4=51
 	// 51*1024 = 52224
 	// writer will automatically flush after 1024 rows.
-	paramtable.Get().Save(paramtable.Get().DataNodeCfg.BinLogMaxSize.Key, "52223")
+	// if you expect 2 buffers by memory limit and memory limit is 32m than buffer size should be 16m
+	paramtable.Get().Save(paramtable.Get().DataNodeCfg.BinLogMaxSize.Key, "16777216")
 	defer paramtable.Get().Reset(paramtable.Get().DataNodeCfg.BinLogMaxSize.Key)
 	paramtable.Get().Save(paramtable.Get().DataCoordCfg.ClusteringCompactionPreferSegmentSizeRatio.Key, "1")
 	defer paramtable.Get().Reset(paramtable.Get().DataCoordCfg.ClusteringCompactionPreferSegmentSizeRatio.Key)
@@ -300,4 +301,65 @@ func TestClusteringFlushChunkRetainsNativeWriterBuffers(t *testing.T) {
 		require.Equal(t, (bucket+1)*64, rowID)
 	}
 	alloc.AssertSize(t, 0)
+}
+
+func (s *ClusteringCompactionTaskStorageV2Suite) TestVectorCompactionNormal() {
+	var segmentID int64 = 1001
+	rows := 10240
+	fBinlogs, deltalogs, _, _, _, _, _, err := s.initStorageV2Segments(rows, segmentID)
+	s.NoError(err)
+
+	dblobs, err := getInt64DeltaBlobs(
+		1,
+		[]int64{100},
+		[]uint64{tsoutil.ComposeTSByTime(getMilvusBirthday().Add(time.Second))},
+	)
+	s.Require().NoError(err)
+
+	s.task.plan.SegmentBinlogs = []*datapb.CompactionSegmentBinlogs{
+		{
+			CollectionID:   CollectionID,
+			PartitionID:    PartitionID,
+			SegmentID:      segmentID,
+			FieldBinlogs:   storage.SortFieldBinlogs(fBinlogs),
+			Deltalogs:      []*datapb.FieldBinlog{deltalogs},
+			StorageVersion: storage.StorageV2,
+		},
+	}
+
+	s.task.plan.Schema = genCollectionSchema()
+	s.task.plan.PreferSegmentRows = 2048
+	s.task.plan.MaxSegmentRows = 2048
+	s.task.plan.MaxSize = 1024 * 1024 * 1024 // max segment size = 1GB, we won't touch this value
+	s.task.plan.PreAllocatedSegmentIDs = &datapb.IDRange{
+		Begin: 1,
+		End:   101,
+	}
+	s.task.plan.PreAllocatedLogIDs = &datapb.IDRange{
+		Begin: 200,
+		End:   2000,
+	}
+	err = s.prepareVectorAnalysis(3, []int64{segmentID}, []int64{int64(rows)})
+	s.mockBinlogIO.EXPECT().Download(mock.Anything, []string{deltalogs.GetBinlogs()[0].GetLogPath()}).
+		Return([][]byte{dblobs.GetValue()}, nil).Once()
+
+	s.Require().NoError(err)
+	// 8+8+8+4+7+4*4=51
+	// 51*1024 = 52224
+	// writer will automatically flush after 1024 rows.
+	paramtable.Get().Save(paramtable.Get().DataNodeCfg.BinLogMaxSize.Key, "60000")
+	defer paramtable.Get().Reset(paramtable.Get().DataNodeCfg.BinLogMaxSize.Key)
+	s.task.compactionParams = compaction.GenParams()
+
+	compactionResult, err := s.task.Compact()
+	s.Require().NoError(err)
+	s.Equal(3, len(s.task.clusterBuffers))
+	s.Equal(3, len(compactionResult.GetSegments()))
+	// Every row except the one deleted pk must reach an output segment. Rows still buffered
+	// in the cluster writers (batchSize > 1) are written when the writers close.
+	var outputRows int64
+	for _, seg := range compactionResult.GetSegments() {
+		outputRows += seg.GetNumOfRows()
+	}
+	s.Equal(int64(rows-1), outputRows)
 }

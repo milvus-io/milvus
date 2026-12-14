@@ -236,7 +236,9 @@ func (m *CompactionTriggerManager) handleTicker(ctx context.Context, tickerType 
 		return
 	}
 
-	if m.inspector.isFull() {
+	// Clustering compaction bypasses the isFull gate because it uses
+	// preemption to drain conflicting tasks rather than competing for queue space.
+	if tickerType != ClusteringTicker && m.inspector.isFull() {
 		mlog.RatedInfo(ctx, rate.Limit(10), "Skip dispatching compaction events since inspector is full",
 			mlog.String("policy", pol.Name()))
 		return
@@ -495,26 +497,27 @@ func (m *CompactionTriggerManager) SubmitClusteringViewToScheduler(ctx context.C
 	}
 	now := time.Now().Unix()
 	task := &datapb.CompactionTask{
-		PlanID:                 planID,
-		TriggerID:              cv.(*policy.ClusteringSegmentsView).TriggerID,
-		State:                  datapb.CompactionTaskState_pipelining,
-		StartTime:              now,
-		CollectionTtl:          cv.GetCollectionTTL().Nanoseconds(),
-		Type:                   datapb.CompactionType_ClusteringCompaction,
-		CollectionID:           cv.GetGroupLabel().CollectionID,
-		PartitionID:            cv.GetGroupLabel().PartitionID,
-		Channel:                cv.GetGroupLabel().Channel,
-		Schema:                 collection.Schema,
-		ClusteringKeyField:     cv.(*policy.ClusteringSegmentsView).ClusteringKeyField,
-		InputSegments:          lo.Map(cv.GetSegmentsView(), func(segmentView *view.SegmentView, _ int) int64 { return segmentView.ID }),
-		ResultSegments:         []int64{},
-		MaxSegmentRows:         maxSegmentRows,
-		PreferSegmentRows:      preferSegmentRows,
-		TotalRows:              totalRows,
-		AnalyzeTaskID:          analyzeTaskID,
-		LastStateStartTime:     now,
-		PreAllocatedSegmentIDs: preAllocatedSegmentIDs,
-		MaxSize:                expectedSegmentSize,
+		PlanID:                   planID,
+		TriggerID:                cv.(*policy.ClusteringSegmentsView).TriggerID,
+		State:                    datapb.CompactionTaskState_pipelining,
+		StartTime:                now,
+		CollectionTtl:            cv.GetCollectionTTL().Nanoseconds(),
+		Type:                     datapb.CompactionType_ClusteringCompaction,
+		CollectionID:             cv.GetGroupLabel().CollectionID,
+		PartitionID:              cv.GetGroupLabel().PartitionID,
+		Channel:                  cv.GetGroupLabel().Channel,
+		Schema:                   collection.Schema,
+		ClusteringKeyField:       cv.(*policy.ClusteringSegmentsView).ClusteringKeyField,
+		ClusteringCompactionMode: cv.(*policy.ClusteringSegmentsView).Mode,
+		InputSegments:            lo.Map(cv.GetSegmentsView(), func(segmentView *view.SegmentView, _ int) int64 { return segmentView.ID }),
+		ResultSegments:           []int64{},
+		MaxSegmentRows:           maxSegmentRows,
+		PreferSegmentRows:        preferSegmentRows,
+		TotalRows:                totalRows,
+		AnalyzeTaskID:            analyzeTaskID,
+		LastStateStartTime:       now,
+		PreAllocatedSegmentIDs:   preAllocatedSegmentIDs,
+		MaxSize:                  expectedSegmentSize,
 	}
 	err = m.inspector.EnqueueCompaction(task)
 	if err != nil {
@@ -523,6 +526,10 @@ func (m *CompactionTriggerManager) SubmitClusteringViewToScheduler(ctx context.C
 			mlog.Err(err))
 		return
 	}
+	// Clustering task successfully enqueued — clear preemption intent for this label.
+	// The intent has served its purpose (suppressing mix tasks so clustering could start).
+	label := fmt.Sprintf("%d-%s", task.GetPartitionID(), task.GetChannel())
+	m.inspector.ClearPreemptionIntent(label)
 	log.Info(ctx, "Finish to submit a clustering compaction task",
 		mlog.Int64("triggerID", task.GetTriggerID()),
 		mlog.Int64("planID", task.GetPlanID()),

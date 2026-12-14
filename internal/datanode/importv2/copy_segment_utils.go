@@ -586,6 +586,15 @@ func CopySegmentAndIndexFiles(
 			)
 		}
 		result.ManifestPath = targetManifestPath
+	} else if source.GetStorageVersion() == storage.StorageV2 && source.GetManifestPath() != "" {
+		targetManifestPath, ok := mappings[source.GetManifestPath()]
+		if !ok {
+			return nil, copiedFiles, merr.WrapErrDataIntegrityMsg(
+				"missing copied StorageV2 manifest mapping for segment %d",
+				source.GetSegmentId(),
+			)
+		}
+		result.ManifestPath = targetManifestPath
 	}
 
 	mlog.Info(ctx, "copy segment and index files completed successfully",

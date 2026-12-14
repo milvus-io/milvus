@@ -746,7 +746,19 @@ func IsClusteringKeyType(dataType schemapb.DataType) bool {
 		schemapb.DataType_Timestamptz:
 		return true
 	default:
-		return dataType == schemapb.DataType_FloatVector
+		return IsClusteringKeyVectorType(dataType)
+	}
+}
+
+// IsClusteringKeyVectorType returns true if a vector field of this type can be a clustering key.
+// Clustering converts float16, bfloat16 and int8 vectors to float32.
+func IsClusteringKeyVectorType(dataType schemapb.DataType) bool {
+	switch dataType {
+	case schemapb.DataType_FloatVector, schemapb.DataType_Float16Vector,
+		schemapb.DataType_BFloat16Vector, schemapb.DataType_Int8Vector:
+		return true
+	default:
+		return false
 	}
 }
 

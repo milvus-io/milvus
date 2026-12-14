@@ -478,10 +478,40 @@ func (s *Server) GetLoadSegmentInfo(ctx context.Context, req *querypb.GetSegment
 					Status: merr.Status(merr.Wrapf(err, "%s", msg)),
 				}, nil
 			}
+			for _, seg := range segments {
+				mlog.Info(ctx, "segment dist before merge",
+					mlog.Int64("segmentID", seg.GetID()),
+					mlog.Int64("collectionID", seg.GetCollectionID()),
+					mlog.Int64("partitionID", seg.GetPartitionID()),
+					mlog.String("insertChannel", seg.GetInsertChannel()),
+					mlog.Int64("numOfRows", seg.GetNumOfRows()),
+					mlog.Int64("memSize", seg.GetMemSize()),
+					mlog.Int64("node", seg.Node),
+					mlog.Int64("version", seg.Version),
+					mlog.Any("state", seg.GetState()),
+				)
+			}
 			info := &querypb.SegmentInfo{}
 			utils.MergeMetaSegmentIntoSegmentInfo(info, segments...)
 			infos = append(infos, info)
 		}
+	}
+
+	for _, info := range infos {
+		mlog.Info(ctx, "segment info",
+			mlog.Int64("segmentID", info.GetSegmentID()),
+			mlog.Int64("collectionID", info.GetCollectionID()),
+			mlog.Int64("partitionID", info.GetPartitionID()),
+			mlog.Int64("nodeID", info.GetNodeID()),
+			mlog.Int64("numRows", info.GetNumRows()),
+			mlog.Int64("memSize", info.GetMemSize()),
+			mlog.String("dmChannel", info.GetDmChannel()),
+			mlog.String("indexName", info.GetIndexName()),
+			mlog.Int64("indexID", info.GetIndexID()),
+			mlog.Int64s("nodeIds", info.GetNodeIds()),
+			mlog.Int64s("replicaIds", info.GetReplicaIds()),
+			mlog.Any("segmentState", info.GetSegmentState()),
+		)
 	}
 
 	return &querypb.GetSegmentInfoResponse{

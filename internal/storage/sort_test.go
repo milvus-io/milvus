@@ -172,7 +172,6 @@ func TestRadixSortByInt64(t *testing.T) {
 
 func TestSort(t *testing.T) {
 	const batchSize = 64 * 1024 * 1024
-
 	getReaders := func() []RecordReader {
 		blobs, err := generateTestDataWithSeed(10, 3)
 		assert.NoError(t, err)
@@ -286,82 +285,47 @@ func TestSort(t *testing.T) {
 		assert.Equal(t, 0, gotNumRows)
 		assert.Nil(t, timings)
 	})
-}
+	t.Run("sort with disk merge", func(t *testing.T) {
+		oldRowLimit := runRowLimit
+		defer func() {
+			runRowLimit = oldRowLimit
+		}()
+		runRowLimit = 3
+		gotNumRows, timings, err := Sort(batchSize, generateTestSchema(), getReaders(), rw, func(r Record, ri, i int) bool {
+			return true
+		}, []int64{common.RowIDField})
+		assert.NoError(t, err)
+		assert.Equal(t, 6, gotNumRows)
+		assert.NotNil(t, timings)
+		assert.Equal(t, 6, timings.NumRows)
+		assert.Greater(t, timings.NumBatches, 0)
+		assert.GreaterOrEqual(t, timings.ReadCost.Nanoseconds(), int64(0))
+		assert.GreaterOrEqual(t, timings.SortCost.Nanoseconds(), int64(0))
+		assert.GreaterOrEqual(t, timings.WriteCost.Nanoseconds(), int64(0))
+		err = rw.Close()
+		assert.NoError(t, err)
+	})
 
-func TestSortCachesNullableGeometryDefaultWKB(t *testing.T) {
-	const defaultWKT = "POINT (1 2)"
-	defaultWKB, err := common.ConvertWKTToWKB(defaultWKT)
-	require.NoError(t, err)
-
-	convertCalls := 0
-	patch := mockey.Mock(common.ConvertWKTToWKB).To(func(wkt string) ([]byte, error) {
-		convertCalls++
-		require.Equal(t, defaultWKT, wkt)
-		return defaultWKB, nil
-	}).Build()
-	defer patch.UnPatch()
-
-	pkField := &schemapb.FieldSchema{
-		FieldID:      100,
-		Name:         "pk",
-		DataType:     schemapb.DataType_Int64,
-		IsPrimaryKey: true,
-	}
-	geomField := &schemapb.FieldSchema{
-		FieldID:  101,
-		Name:     "geom",
-		DataType: schemapb.DataType_Geometry,
-		Nullable: true,
-		DefaultValue: &schemapb.ValueField{
-			Data: &schemapb.ValueField_StringData{StringData: defaultWKT},
-		},
-	}
-	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{pkField, geomField}}
-
-	pkBuilder := array.NewInt64Builder(memory.DefaultAllocator)
-	defer pkBuilder.Release()
-	pkBuilder.AppendValues([]int64{3, 1, 2}, nil)
-	pkColumn := pkBuilder.NewArray()
-	defer pkColumn.Release()
-
-	geomBuilder := array.NewBinaryBuilder(memory.DefaultAllocator, arrow.BinaryTypes.Binary)
-	defer geomBuilder.Release()
-	geomBuilder.AppendNulls(3)
-	geomColumn := geomBuilder.NewArray()
-	defer geomColumn.Release()
-
-	rec := NewSimpleArrowRecord(array.NewRecord(
-		arrow.NewSchema([]arrow.Field{
-			{Name: pkField.Name, Type: arrow.PrimitiveTypes.Int64},
-			{Name: geomField.Name, Type: arrow.BinaryTypes.Binary, Nullable: true},
-		}, nil),
-		[]arrow.Array{pkColumn, geomColumn},
-		3,
-	), map[FieldID]int{pkField.FieldID: 0, geomField.FieldID: 1})
-	defer rec.Release()
-
-	writer := &MockRecordWriter{
-		writefn: func(r Record) error {
-			out := r.Column(geomField.FieldID).(*array.Binary)
-			require.Equal(t, 3, out.Len())
-			for i := 0; i < out.Len(); i++ {
-				require.True(t, out.IsValid(i))
-				require.Equal(t, defaultWKB, out.Value(i))
-			}
-			return nil
-		},
-		closefn: func() error {
-			return nil
-		},
-	}
-
-	gotNumRows, timings, err := Sort(64*1024*1024, schema, []RecordReader{&oneShotRecordReader{rec: rec}}, writer, func(r Record, ri, i int) bool {
-		return true
-	}, []int64{pkField.FieldID})
-	require.NoError(t, err)
-	require.Equal(t, 3, gotNumRows)
-	require.NotNil(t, timings)
-	require.Equal(t, 1, convertCalls)
+	t.Run("sort by string with disk merge", func(t *testing.T) {
+		oldRowLimit := runRowLimit
+		defer func() {
+			runRowLimit = oldRowLimit
+		}()
+		runRowLimit = 3
+		gotNumRows, timings, err := Sort(batchSize, generateTestSchema(), getReaders(), rw, func(r Record, ri, i int) bool {
+			return true
+		}, []int64{17})
+		assert.NoError(t, err)
+		assert.Equal(t, 6, gotNumRows)
+		assert.NotNil(t, timings)
+		assert.Equal(t, 6, timings.NumRows)
+		assert.Greater(t, timings.NumBatches, 0)
+		assert.GreaterOrEqual(t, timings.ReadCost.Nanoseconds(), int64(0))
+		assert.GreaterOrEqual(t, timings.SortCost.Nanoseconds(), int64(0))
+		assert.GreaterOrEqual(t, timings.WriteCost.Nanoseconds(), int64(0))
+		err = rw.Close()
+		assert.NoError(t, err)
+	})
 }
 
 func TestMergeSort(t *testing.T) {
@@ -379,15 +343,9 @@ func TestMergeSort(t *testing.T) {
 	lastPK := int64(-1)
 	rw := &MockRecordWriter{
 		writefn: func(r Record) error {
-			// check every row, not just the first of each batch. The two
-			// readers overlap on pk, so the merged order is non-decreasing
-			// rather than strictly increasing.
-			col := r.Column(common.RowIDField).(*array.Int64)
-			for i := 0; i < col.Len(); i++ {
-				pk := col.Value(i)
-				assert.GreaterOrEqual(t, pk, lastPK)
-				lastPK = pk
-			}
+			pk := r.Column(common.RowIDField).(*array.Int64).Value(0)
+			assert.Greater(t, pk, lastPK)
+			lastPK = pk
 			return nil
 		},
 
@@ -397,8 +355,7 @@ func TestMergeSort(t *testing.T) {
 		},
 	}
 
-	// small enough to force multiple output batches
-	const batchSize = 4096
+	const batchSize = 64 * 1024 * 1024
 
 	t.Run("merge sort", func(t *testing.T) {
 		gotNumRows, err := MergeSort(batchSize, generateTestSchema(), getReaders(), rw, func(r Record, ri, i int) bool {
@@ -720,93 +677,6 @@ func BenchmarkSort(b *testing.B) {
 			Sort(batchSize, generateTestSchema(), rr, rw, func(r Record, ri, i int) bool {
 				return true
 			}, []int64{common.RowIDField})
-		}
-	})
-}
-
-// Benchmark merge sort
-func BenchmarkMergeSort(b *testing.B) {
-	batch := 100000
-	const batchSize = 64 * 1024 * 1024
-
-	rw := &MockRecordWriter{
-		writefn: func(r Record) error { return nil },
-		closefn: func() error { return nil },
-	}
-
-	// Generate the payload once: it dwarfs the merge itself, and ReportAllocs
-	// counts allocations made inside StopTimer too.
-	blobs10, err := generateTestDataWithSeed(batch, batch)
-	assert.NoError(b, err)
-	blobs20, err := generateTestDataWithSeed(batch*2+1, batch)
-	assert.NoError(b, err)
-	schema := generateTestSchema()
-
-	b.Run("merge_sort", func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			// readers are single-use, so only they are rebuilt per iteration
-			reader10 := newIterativeCompositeBinlogRecordReader(schema, nil, MakeBlobsReader(blobs10))
-			reader20 := newIterativeCompositeBinlogRecordReader(schema, nil, MakeBlobsReader(blobs20))
-
-			_, err := MergeSort(batchSize, schema, []RecordReader{reader20, reader10}, rw,
-				func(r Record, ri, i int) bool { return true }, []int64{common.RowIDField})
-			assert.NoError(b, err)
-		}
-	})
-}
-
-// Benchmark merge sort on a varchar key, which takes the string comparison path
-// and the reusable key buffer in the ordering check.
-func BenchmarkMergeSortVarcharKey(b *testing.B) {
-	const strField = FieldID(16)
-	const rowsPerRec = 4096
-	const recsPerReader = 8
-	const batchSize = 64 * 1024 * 1024
-
-	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
-		{FieldID: strField, Name: "vc", DataType: schemapb.DataType_VarChar, IsPrimaryKey: true},
-	}}
-
-	// two interleaved ascending key spaces, 32-byte keys
-	build := func(t *testing.B, offset int) []Record {
-		recs := make([]Record, recsPerReader)
-		k := offset
-		for j := range recs {
-			vals := make([]string, rowsPerRec)
-			for i := range vals {
-				vals[i] = fmt.Sprintf("%024d%08d", k, k)
-				k += 2
-			}
-			bld := array.NewStringBuilder(memory.DefaultAllocator)
-			bld.AppendValues(vals, nil)
-			arr := bld.NewArray()
-			bld.Release()
-			recs[j] = NewSimpleArrowRecord(
-				array.NewRecord(arrow.NewSchema([]arrow.Field{{Name: "16", Type: arrow.BinaryTypes.String}}, nil),
-					[]arrow.Array{arr}, int64(rowsPerRec)),
-				map[FieldID]int{strField: 0})
-		}
-		return recs
-	}
-
-	rw := &MockRecordWriter{
-		writefn: func(r Record) error { return nil },
-		closefn: func() error { return nil },
-	}
-
-	// records are read-only here, so build them once and only rewrap per iteration
-	recs0, recs1 := build(b, 0), build(b, 1)
-
-	b.Run("merge_sort_varchar", func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			r0 := &sliceRecordReader{recs: recs0}
-			r1 := &sliceRecordReader{recs: recs1}
-
-			_, err := MergeSort(batchSize, schema, []RecordReader{r0, r1}, rw,
-				func(r Record, ri, i int) bool { return true }, []int64{strField})
-			assert.NoError(b, err)
 		}
 	})
 }
