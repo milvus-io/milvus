@@ -2057,6 +2057,7 @@ func validateSearchVectorField(collSchema *schemapb.CollectionSchema, collection
 	}
 	return nil
 }
+
 func generatePlaceholderGroup(ctx context.Context, body string, collSchema *schemapb.CollectionSchema, fieldName string) ([]byte, error) {
 	var err error
 	var vectorField *schemapb.FieldSchema

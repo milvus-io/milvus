@@ -202,6 +202,7 @@ func TestTaskScheduler_NestedDQLAdmissionAndClear(t *testing.T) {
 	require.Zero(t, testutil.ToFloat64(pending))
 	require.False(t, queue.IsFull())
 }
+
 func TestTaskScheduler_ExecuteDQLWakesAllWorkers(t *testing.T) {
 	const workers, capacity = 3, 4
 	sched, err := NewTaskScheduler(t.Context(), newMockTsoAllocator(), WithExecuteDQLQueue(capacity, workers))

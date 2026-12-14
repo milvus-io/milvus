@@ -478,6 +478,7 @@ func TestExecuteDQLRateLimitInterceptorNormalizesLimiterErrors(t *testing.T) {
 		})
 	}
 }
+
 func TestRateLimitInterceptor_ZeroTokenRequestsBypassLimiter(t *testing.T) {
 	quotaConfig := &Params.QuotaConfig.QuotaAndLimitsEnabled
 	originalValue := quotaConfig.GetValue()
