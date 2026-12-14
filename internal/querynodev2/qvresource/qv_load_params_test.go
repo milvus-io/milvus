@@ -114,6 +114,11 @@ func TestQueryViewReadPreparationOwnsMetadataAndAppliesHistoricalDeletes(t *test
 		physical := newQueryViewPhysicalSegmentLoader(nil, loader)
 		base := newQueryViewTransformSegment(&qvLocalSegment{segment: &segments.LocalSegment{}}, "v1", 50)
 		wrapper := &testTransformSegmentWrapper{TransformSegment: base}
+		pin := mockey.Mock((*segments.LocalSegment).PinInitialReadState).Return(nil, assert.AnError).Build()
+		_, pinErr := physical.PrepareReadState(t.Context(), wrapper, nil, fakeQVCollectionRuntime{}, qnview.SegmentLoadInfoSnapshot{LoadInfo: info}, true)
+		require.ErrorIs(t, pinErr, assert.AnError)
+		require.False(t, loader.deltaCalled)
+		pin.UnPatch()
 		var calls int
 		mockey.Mock((*fakeQVLoader).PrepareReadState).To(func(_ *fakeQVLoader, _ context.Context, _ *segments.LocalSegment, _ segments.ReadState, prepared *querypb.SegmentLoadInfo, _ *segments.Collection) (segments.ReadState, error) {
 			calls++
@@ -123,12 +128,12 @@ func TestQueryViewReadPreparationOwnsMetadataAndAppliesHistoricalDeletes(t *test
 			prepared.IndexInfos[0].IndexParams = nil
 			return nil, nil
 		}).Build()
-		_, err := physical.PrepareReadState(t.Context(), wrapper, nil, fakeQVCollectionRuntime{}, qnview.SegmentLoadInfoSnapshot{LoadInfo: info})
+		_, err := physical.PrepareReadState(t.Context(), wrapper, nil, fakeQVCollectionRuntime{}, qnview.SegmentLoadInfoSnapshot{LoadInfo: info}, false)
 		require.NoError(t, err)
 		require.Equal(t, 1, calls)
 		require.True(t, proto.Equal(original, info))
 		failure := mockey.Mock((*fakeQVLoader).LoadDeltaLogs).Return(assert.AnError).Build()
-		_, err = physical.PrepareReadState(t.Context(), wrapper, nil, fakeQVCollectionRuntime{}, qnview.SegmentLoadInfoSnapshot{LoadInfo: info})
+		_, err = physical.PrepareReadState(t.Context(), wrapper, nil, fakeQVCollectionRuntime{}, qnview.SegmentLoadInfoSnapshot{LoadInfo: info}, false)
 		require.ErrorIs(t, err, assert.AnError)
 		require.Equal(t, 1, calls, "failed deltalog preparation must not publish a read state")
 		require.True(t, proto.Equal(original, info))

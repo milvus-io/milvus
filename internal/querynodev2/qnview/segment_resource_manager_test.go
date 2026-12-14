@@ -37,7 +37,7 @@ func (*resourceTestLoader) Load(context.Context, *querypb.SegmentLoadInfo, Colle
 	panic("unpatched")
 }
 
-func (*resourceTestLoader) PrepareReadState(context.Context, TransformSegment, segments.ReadState, CollectionRuntime, SegmentLoadInfoSnapshot) (segments.ReadState, error) {
+func (*resourceTestLoader) PrepareReadState(context.Context, TransformSegment, segments.ReadState, CollectionRuntime, SegmentLoadInfoSnapshot, bool) (segments.ReadState, error) {
 	panic("unpatched")
 }
 
@@ -77,7 +77,7 @@ func setupResourceTest(t *testing.T, prepare func(CollectionRuntime) error) *res
 		f.loads.Add(1)
 		return &fakeTransformSegment{id: info.SegmentID, partitionID: info.PartitionID}, nil
 	}).Build()
-	f.prepareMock = mockey.Mock((*resourceTestLoader).PrepareReadState).To(func(_ *resourceTestLoader, _ context.Context, _ TransformSegment, _ segments.ReadState, c CollectionRuntime, _ SegmentLoadInfoSnapshot) (segments.ReadState, error) {
+	f.prepareMock = mockey.Mock((*resourceTestLoader).PrepareReadState).To(func(_ *resourceTestLoader, _ context.Context, _ TransformSegment, _ segments.ReadState, c CollectionRuntime, _ SegmentLoadInfoSnapshot, fresh bool) (segments.ReadState, error) {
 		f.prepares.Add(1)
 		if prepare != nil {
 			if err := prepare(c); err != nil {
@@ -221,12 +221,12 @@ func TestSegmentResourceReleaseSerializesReconstruction(t *testing.T) {
 		// Delay read preparation after the base exists. Release must cancel and
 		// drain this owner before the replacement fetches metadata or loads.
 		f.manager.loader = &blockedResourceTestLoader{base: f.manager.loader}
-		mockey.Mock((*blockedResourceTestLoader).PrepareReadState).To(func(l *blockedResourceTestLoader, ctx context.Context, segment TransformSegment, reuse segments.ReadState, collection CollectionRuntime, snapshot SegmentLoadInfoSnapshot) (segments.ReadState, error) {
+		mockey.Mock((*blockedResourceTestLoader).PrepareReadState).To(func(l *blockedResourceTestLoader, ctx context.Context, segment TransformSegment, reuse segments.ReadState, collection CollectionRuntime, snapshot SegmentLoadInfoSnapshot, fresh bool) (segments.ReadState, error) {
 			if attempts.Add(1) == 1 {
 				close(entered)
 				<-resume
 			}
-			return l.base.PrepareReadState(ctx, segment, reuse, collection, snapshot)
+			return l.base.PrepareReadState(ctx, segment, reuse, collection, snapshot, fresh)
 		}).Build()
 		first := f.acquire(1, 1, 1)
 		<-entered
@@ -257,7 +257,7 @@ func (l *blockedResourceTestLoader) Load(ctx context.Context, info *querypb.Segm
 	return l.base.Load(ctx, info, collection)
 }
 
-func (*blockedResourceTestLoader) PrepareReadState(context.Context, TransformSegment, segments.ReadState, CollectionRuntime, SegmentLoadInfoSnapshot) (segments.ReadState, error) {
+func (*blockedResourceTestLoader) PrepareReadState(context.Context, TransformSegment, segments.ReadState, CollectionRuntime, SegmentLoadInfoSnapshot, bool) (segments.ReadState, error) {
 	panic("unpatched")
 }
 
@@ -458,7 +458,7 @@ func TestSegmentResourceSharesManifestWithinPreparation(t *testing.T) {
 		})
 		var prepared []*querypb.SegmentLoadInfo
 		var prepareManifests []*packed.LoadManifest
-		f.prepareMock.To(func(_ *resourceTestLoader, ctx context.Context, _ TransformSegment, _ segments.ReadState, _ CollectionRuntime, snapshot SegmentLoadInfoSnapshot) (segments.ReadState, error) {
+		f.prepareMock.To(func(_ *resourceTestLoader, ctx context.Context, _ TransformSegment, _ segments.ReadState, _ CollectionRuntime, snapshot SegmentLoadInfoSnapshot, fresh bool) (segments.ReadState, error) {
 			prepared = append(prepared, snapshot.LoadInfo)
 			prepareManifests = append(prepareManifests, packed.LoadManifestFromContext(ctx, snapshot.LoadInfo.GetManifestPath()))
 			return &resourceTestRead{}, nil
@@ -599,7 +599,7 @@ func TestSegmentResourceLoadsStorageV3WithoutIndexSummaries(t *testing.T) {
 			loadIndexes = info.GetIndexInfos()
 			return &fakeTransformSegment{id: info.SegmentID, partitionID: info.PartitionID}, nil
 		})
-		f.prepareMock.To(func(_ *resourceTestLoader, ctx context.Context, _ TransformSegment, _ segments.ReadState, _ CollectionRuntime, snapshot SegmentLoadInfoSnapshot) (segments.ReadState, error) {
+		f.prepareMock.To(func(_ *resourceTestLoader, ctx context.Context, _ TransformSegment, _ segments.ReadState, _ CollectionRuntime, snapshot SegmentLoadInfoSnapshot, fresh bool) (segments.ReadState, error) {
 			readManifest = packed.LoadManifestFromContext(ctx, snapshot.LoadInfo.GetManifestPath())
 			readIndexes = snapshot.LoadInfo.GetIndexInfos()
 			return &resourceTestRead{}, nil

@@ -667,7 +667,8 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 		}
 	}
 	m.mu.Unlock()
-	if base == nil {
+	fresh := base == nil
+	if fresh {
 		physicalLoadDetail := &segments.PhysicalLoadTiming{}
 		physicalLoadStartedAt := time.Now()
 		segment, err := m.loader.Load(segments.WithPhysicalLoadTiming(ctx, physicalLoadDetail), info, collection)
@@ -690,7 +691,7 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 	// Only this operation uses the filtered copy; the base retains the immutable source snapshot.
 	snapshot.LoadInfo = info
 	onLoadedStartedAt := time.Now()
-	read, err := m.loader.PrepareReadState(ctx, base.segment, reuse, collection, snapshot)
+	read, err := m.loader.PrepareReadState(ctx, base.segment, reuse, collection, snapshot, fresh)
 	timing.onLoaded = time.Since(onLoadedStartedAt)
 	segmentOnLoaded.Observe(timing.onLoaded, stage.Outcome(err))
 	if err != nil {

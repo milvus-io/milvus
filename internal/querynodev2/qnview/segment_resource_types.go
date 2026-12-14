@@ -136,7 +136,7 @@ type SegmentLoadInfoSnapshot struct {
 
 type PhysicalSegmentLoader interface {
 	Load(ctx context.Context, info *querypb.SegmentLoadInfo, collection CollectionRuntime) (TransformSegment, error)
-	PrepareReadState(context.Context, TransformSegment, segments.ReadState, CollectionRuntime, SegmentLoadInfoSnapshot) (segments.ReadState, error)
+	PrepareReadState(context.Context, TransformSegment, segments.ReadState, CollectionRuntime, SegmentLoadInfoSnapshot, bool) (segments.ReadState, error)
 	AdoptReadState(TransformSegment, segments.ReadState) error
 }
 

@@ -183,8 +183,8 @@ func TestSegmentResourcePrunesDepartedScope(t *testing.T) {
 
 type adoptingResourceLoader struct{ PhysicalSegmentLoader }
 
-func (l *adoptingResourceLoader) PrepareReadState(ctx context.Context, s TransformSegment, reuse segments.ReadState, c CollectionRuntime, info SegmentLoadInfoSnapshot) (segments.ReadState, error) {
-	return l.PhysicalSegmentLoader.PrepareReadState(ctx, s, reuse, c, info)
+func (l *adoptingResourceLoader) PrepareReadState(ctx context.Context, s TransformSegment, reuse segments.ReadState, c CollectionRuntime, info SegmentLoadInfoSnapshot, fresh bool) (segments.ReadState, error) {
+	return l.PhysicalSegmentLoader.PrepareReadState(ctx, s, reuse, c, info, fresh)
 }
 
 func (*adoptingResourceLoader) AdoptReadState(TransformSegment, segments.ReadState) error {
@@ -403,7 +403,7 @@ func TestSegmentResourceUsesViewIndexSelection(t *testing.T) {
 			return nil, nil
 		}).Build()
 		f.prepareMock.UnPatch()
-		mockey.Mock((*resourceTestLoader).PrepareReadState).To(func(_ *resourceTestLoader, _ context.Context, _ TransformSegment, _ segments.ReadState, c CollectionRuntime, snapshot SegmentLoadInfoSnapshot) (segments.ReadState, error) {
+		mockey.Mock((*resourceTestLoader).PrepareReadState).To(func(_ *resourceTestLoader, _ context.Context, _ TransformSegment, _ segments.ReadState, c CollectionRuntime, snapshot SegmentLoadInfoSnapshot, fresh bool) (segments.ReadState, error) {
 			require.Len(t, snapshot.LoadInfo.IndexInfos, 1)
 			require.Equal(t, c.IndexInfos()[0].IndexID, snapshot.LoadInfo.IndexInfos[0].IndexID)
 			require.EqualValues(t, 123, snapshot.LoadInfo.EstimatedBytesPerRow)
@@ -459,7 +459,7 @@ func TestSegmentResourceConcurrentViewPreparationPreservesSharedMetadata(t *test
 		release := sync.OnceFunc(func() { close(start) })
 		defer release()
 		f.prepareMock.UnPatch()
-		mockey.Mock((*resourceTestLoader).PrepareReadState).To(func(_ *resourceTestLoader, ctx context.Context, _ TransformSegment, _ segments.ReadState, collection CollectionRuntime, snapshot SegmentLoadInfoSnapshot) (segments.ReadState, error) {
+		mockey.Mock((*resourceTestLoader).PrepareReadState).To(func(_ *resourceTestLoader, ctx context.Context, _ TransformSegment, _ segments.ReadState, collection CollectionRuntime, snapshot SegmentLoadInfoSnapshot, fresh bool) (segments.ReadState, error) {
 			info := snapshot.LoadInfo
 			id := collection.IndexInfos()[0].IndexID
 			prepared <- info

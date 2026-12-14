@@ -253,11 +253,16 @@ func asQVLocalSegment(segment qvLoadedSegment) (*qvLocalSegment, error) {
 }
 
 // PrepareReadState stages a view's exact read schema and scope on shared columns.
-func (l *queryViewPhysicalSegmentLoader) PrepareReadState(ctx context.Context, segment qnview.TransformSegment, reuse segments.ReadState, collection qnview.CollectionRuntime, snapshot qnview.SegmentLoadInfoSnapshot) (segments.ReadState, error) {
+func (l *queryViewPhysicalSegmentLoader) PrepareReadState(ctx context.Context, segment qnview.TransformSegment, reuse segments.ReadState, collection qnview.CollectionRuntime, snapshot qnview.SegmentLoadInfoSnapshot, fresh bool) (segments.ReadState, error) {
 	transform := qnview.UnwrapTransformSegment(segment).(*queryViewTransformSegment)
 	info, err := segments.PrepareSegmentLoadInfo(snapshot.LoadInfo, collection.Schema())
 	if err != nil {
 		return nil, err
+	}
+	// Only a new base loaded this exact scope and its deltas. An existing
+	// base can have no remaining reads and still need a different scope.
+	if fresh && info.GetLevel() != datapb.SegmentLevel_L0 {
+		return transform.QuerySegment().(*segments.LocalSegment).PinInitialReadState(ctx, info, collection.Collection())
 	}
 	// Historical deltas must be visible before publishing the new read state.
 	if err := l.loader.LoadDeltaLogs(ctx, transform.segment, info); err != nil {

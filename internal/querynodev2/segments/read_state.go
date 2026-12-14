@@ -72,6 +72,11 @@ func (s *sealedReadState) RowNum() int64 {
 	return s.native.RowNum()
 }
 
+// PinInitialReadState forks a freshly loaded base with the same schema and load scope.
+func (s *LocalSegment) PinInitialReadState(ctx context.Context, info *querypb.SegmentLoadInfo, collection *Collection) (ReadState, error) {
+	return s.prepareReadState(ctx, nil, info, collection, nil)
+}
+
 // prepareReadState retains and validates the private state around its physical operation.
 // The caller pins reuse and collection until this operation completes, including
 // waiting for native execution to finish after cancellation.
@@ -95,7 +100,10 @@ func (s *LocalSegment) prepareReadState(ctx context.Context, reuse ReadState, in
 	}
 	read := &sealedReadState{Segment: s, parent: s, native: native}
 	read.refs.Store(1)
-	if err := execute(native, info); err != nil {
+	if execute != nil {
+		err = execute(native, info)
+	}
+	if err != nil {
 		read.ReleaseReadState()
 		return nil, err
 	}
