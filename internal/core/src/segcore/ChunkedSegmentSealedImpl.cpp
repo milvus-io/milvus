@@ -3291,7 +3291,7 @@ ChunkedSegmentSealedImpl::load_column_group_data_internal(
                                id_);
 
                     auto timestamps = std::make_shared<TimestampData>();
-                    auto pins = column->GetAllChunks(nullptr);
+                    auto pins = column->GetAllChunks(op_ctx);
                     timestamps->InitFromPinnedChunks(column, std::move(pins));
                     auto timestamp_index =
                         std::make_shared<const TimestampIndex>(
@@ -9407,7 +9407,7 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
                            id_);
 
                 auto timestamps = std::make_shared<TimestampData>();
-                auto pins = column->GetAllChunks(nullptr);
+                auto pins = column->GetAllChunks(op_ctx);
                 timestamps->InitFromPinnedChunks(column, std::move(pins));
                 auto timestamp_index = std::make_shared<const TimestampIndex>(
                     cell->timestamp_index());
