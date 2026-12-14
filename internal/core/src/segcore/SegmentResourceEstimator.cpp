@@ -1054,6 +1054,17 @@ EstimateSegmentResources(const proto::cgo::BatchLoadResourceRequest& request,
     return result;
 }
 
+// EstimateSegmentResources reports eventual residency for QC autoscaling.
+// QN admission instead charges the work selected for one prepared LoadDiff.
+//
+// - added_usage covers new raw fields, defaults, indexes (including text
+//   and JSON stats), and struct offsets. Replaced resources may still be live.
+// - private_overhead covers per-plan scratch, including external reads and
+//   local index builds. shared_overhead records uncapped streaming demand.
+// - non_evictable_memory_bytes identifies the subset of these costs that
+//   survives tiered filtering. Never add it again to the full estimate.
+// - Timestamps and interim index inputs are separate so Go can apply the
+//   admission policy. Go also reserves stats and delta logs outside the plan.
 LoadDiffResourceEstimate
 EstimateLoadDiffResources(const SegmentLoadInfo& target,
                           const LoadDiff& diff,

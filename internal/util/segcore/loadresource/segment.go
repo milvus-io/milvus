@@ -215,16 +215,15 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 	}, nil
 }
 
-// EstimateAncillaryLoadingResource covers the first of two reservation stages
-// for QV sealed segment loads.
+// EstimateAncillaryLoadingResource accounts for stats logs (including PK
+// stats) and delta logs once per QV physical preparation. A new base and
+// its read state can each require a native plan within that reservation.
 //
-//  1. Go reserves stats logs and delta logs once for the entire physical preparation.
-//  2. For each prepared LoadPlan, EstimateLoadDiffResources in
-//     SegmentResourceEstimator.cpp estimates raw fields, indexes, timestamps,
-//     interim indexes, JSON stats, text indexes, and both private and shared overhead.
-//
-// Go applies the tiered eviction policy and estimates GPU requirements before
-// native admission. The pacer checks GPU capacity during admission.
+// For each plan, EstimateLoadDiffResources in SegmentResourceEstimator.cpp
+// estimates the native actions. PreparedNativeLoadingResource applies tiered
+// eviction and the interim index expansion factor. The loader adds GPU
+// requirements in admitNativePlan. The pacer checks GPU capacity and caps
+// shared overhead across concurrent admissions.
 func EstimateAncillaryLoadingResource(schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) SegmentResourceUsage {
 	return estimateAncillaryLoadingResource(schema, info, DefaultSegmentLoadingEstimateOptions())
 }
@@ -247,8 +246,9 @@ func estimateAncillaryLoadingResource(schema *schemapb.CollectionSchema, loadInf
 	return usage
 }
 
-// PreparedNativeLoadingResource applies tiered eviction policy to private costs.
-// The pacer accounts for shared overhead across concurrent loads separately.
+// PreparedNativeLoadingResource always includes timestamps. With tiered
+// eviction, only struct offsets and local text writer scratch are added.
+// Otherwise added and privateOverhead already include these costs.
 func PreparedNativeLoadingResource(added, privateOverhead LoadResource, timestamp, interim, nonEvictableMemory uint64, mmapCount int, options SegmentLoadingEstimateOptions) SegmentResourceUsage {
 	usage := SegmentResourceUsage{MemoryBytes: timestamp, MmapFieldCount: mmapCount}
 	if options.TieredEvictionEnabled {
