@@ -194,7 +194,7 @@ TEST(ThreadPool, LoadExecutorWorkerCountUsesCacheAfterInitialization) {
     EXPECT_EQ(query.get(), expected);
 }
 
-TEST(LoadPriorityTest, QueryOverrideDoesNotChangeBackgroundPriority) {
+TEST(LoadPriorityTest, RuntimeOverridesAreScopedToTheLoad) {
     using milvus::proto::common::LoadPriority;
     milvus::OpContext ctx;
     for (const auto configured : {LoadPriority::HIGH, LoadPriority::LOW}) {
@@ -203,9 +203,10 @@ TEST(LoadPriorityTest, QueryOverrideDoesNotChangeBackgroundPriority) {
         ctx.runtime_load_priority = LoadPriority::HIGH;
         EXPECT_EQ(milvus::ResolveLoadPriority(&ctx, configured),
                   LoadPriority::HIGH);
-        ctx.runtime_load_priority = LoadPriority::LOW;
-        EXPECT_EQ(milvus::ResolveLoadPriority(&ctx, configured),
-                  LoadPriority::LOW);
+        ctx.runtime_load_priority = milvus::OpContext::kLowLoadPriority;
+        EXPECT_EQ(milvus::PriorityForLoad(
+                      milvus::ResolveLoadPriority(&ctx, configured)),
+                  milvus::ThreadPoolPriority::LOW);
         ctx.runtime_load_priority.reset();
         EXPECT_EQ(milvus::ResolveLoadPriority(&ctx, configured), configured);
     }
