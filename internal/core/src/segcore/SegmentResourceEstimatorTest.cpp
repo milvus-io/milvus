@@ -517,9 +517,14 @@ TEST_F(SegmentResourceEstimatorTest, ExternalLazyRequiresCapturedPolicies) {
                 policy->set_key(collection_policy ? "warmup.scalarField"
                                                   : "warmup");
                 policy->set_value(changed ? "sync" : "disable");
+                auto* excluded = input->mutable_schema()->add_fields();
+                excluded->set_fieldid(101);
+                excluded->set_name("excluded");
+                excluded->set_data_type(proto::schema::Int64);
                 const auto schema = Schema::ParseFrom(input->schema());
                 const auto layout = std::make_shared<const SealedFieldLayout>(
-                    schema, LoadScope::FromLegacySchema(*schema));
+                    schema, LoadScope({100}));
+                ASSERT_EQ(layout->get_field_ids().size(), 1);
                 proto::segcore::SegmentLoadInfo proto;
                 SegmentLoadInfo target(proto, layout);
                 LoadDiff diff;

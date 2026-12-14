@@ -68,7 +68,6 @@ ExternalLazyEstimateMatchesPlan(const proto::schema::CollectionSchema& proto,
     const auto schema = Schema::ParseFrom(proto);
     if (schema->get_external_source() != fields.get_external_source() ||
         schema->get_external_spec() != fields.get_external_spec() ||
-        schema->get_fields().size() != fields.get_field_ids().size() ||
         schema->get_primary_field_id() != fields.get_primary_field_id()) {
         return false;
     }
@@ -80,6 +79,7 @@ ExternalLazyEstimateMatchesPlan(const proto::schema::CollectionSchema& proto,
             }
         }
     }
+    // Go supplies the full schema, while a QV may select only a subset.
     for (const auto id : fields.get_field_ids()) {
         const auto it = schema->get_fields().find(id);
         if (it == schema->get_fields().end() ||
