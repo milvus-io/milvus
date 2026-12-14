@@ -31,11 +31,14 @@ import (
 )
 
 type diskUsageFetcher struct {
-	scanMu sync.Mutex // serializes periodic and failed-load scans
-	ctx    context.Context
-	path   string
-	usage  *atomic.Int64
-	err    *atomic.Error
+	scanMu          sync.Mutex
+	scanRequests    atomic.Uint64
+	coveredRequests uint64 // requests registered before the latest scan started, guarded by scanMu
+
+	ctx   context.Context
+	path  string
+	usage *atomic.Int64
+	err   *atomic.Error
 }
 
 func NewDiskUsageFetcher(ctx context.Context) *diskUsageFetcher {
@@ -54,8 +57,16 @@ func (d *diskUsageFetcher) GetDiskUsage() (int64, error) {
 // A scan retires only reservations released before it began.
 func (loader *segmentLoader) refreshDiskUsage(measure func(string) (int64, error)) {
 	d := loader.duf
+	request := d.scanRequests.Inc()
 	d.scanMu.Lock()
 	defer d.scanMu.Unlock()
+
+	// Only requests registered before a walk starts can share its result.
+	// Waiters acquire scanMu after the measurement or error is published.
+	if request <= d.coveredRequests {
+		return
+	}
+	d.coveredRequests = d.scanRequests.Load()
 
 	loader.mut.Lock()
 	covered := loader.pendingDiskReservationBytes
