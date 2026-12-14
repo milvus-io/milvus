@@ -170,11 +170,15 @@ SegmentLoadInfo::ConvertFieldIndexInfoToLoadIndexInfo(
         load_index_info.index_params[kv_pair.key()] = kv_pair.value();
     }
 
-    load_index_info.warmup_policy = ResolveIndexWarmupPolicy(
-        IndexParamOrEmpty(load_index_info, index::WARMUP),
-        IsVectorDataType(load_index_info.field_type),
-        *schema_,
-        field_id);
+    load_index_info.warmup_policy =
+        IndexParamOrEmpty(load_index_info, index::WARMUP);
+    if (schema_->is_no_raw_data_mode()) {
+        load_index_info.warmup_policy = ResolveIndexWarmupPolicy(
+            load_index_info.warmup_policy,
+            IsVectorDataType(load_index_info.field_type),
+            *schema_,
+            field_id);
+    }
 
     // Inject scalar index version into index_params for scalar indexes
     auto scalar_version = field_index_info->current_scalar_index_version();

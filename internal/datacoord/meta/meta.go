@@ -92,7 +92,7 @@ type Meta struct {
 	// an active Waiting frozen refresh job when seg belongs to that refresh
 	// generation (either a staged candidate or a kept segment needing backfill).
 	FrozenRefreshExternalSource func(seg *SegmentInfo) (source, spec string, ok bool)
-	// HasActiveExternalRefresh reports whether collectionID has an active refresh job.
+	// HasActiveExternalRefresh reports whether collectionID has an active frozen refresh job.
 	HasActiveExternalRefresh func(collectionID int64) bool
 	// ValidateNoRawDataSegmentsReady checks whether every visible flushed segment
 	// of a no-raw-data collection satisfies all required index and stats artifacts.

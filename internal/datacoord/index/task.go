@@ -314,6 +314,9 @@ func (it *indexBuildTask) requiresIndexArtifact(ctx context.Context) (bool, erro
 	}
 	collection := it.meta.GetCollection(segIndex.CollectionID)
 	if collection == nil || collection.Schema == nil {
+		if it.handler == nil {
+			return false, merr.WrapErrServiceUnavailableMsg("collection handler unavailable for empty index build result")
+		}
 		var err error
 		collection, err = it.handler.GetCollection(ctx, segIndex.CollectionID)
 		if err != nil {

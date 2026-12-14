@@ -837,8 +837,11 @@ func (s *Server) initExternalCollectionInspector(storageCli storage.ChunkManager
 			return "", "", false
 		}
 		s.meta.HasActiveExternalRefresh = func(collectionID int64) bool {
-			return s.externalCollectionRefreshMeta != nil &&
-				s.externalCollectionRefreshMeta.GetActiveJobByCollectionID(collectionID) != nil
+			if s.externalCollectionRefreshMeta == nil {
+				return false
+			}
+			active := s.externalCollectionRefreshMeta.GetActiveJobByCollectionID(collectionID)
+			return active != nil && active.GetFrozenRefreshPhase() != datapb.FrozenRefreshPhase_FrozenRefreshPhaseNone
 		}
 		s.meta.ValidateNoRawDataSegmentsReady = s.ValidateNoRawDataSegmentsReady
 		s.meta.ValidateNoRawDataRefreshReady = s.ValidateNoRawDataRefreshReady

@@ -5282,6 +5282,46 @@ TEST_F(SourceLocationOutputTest, EmptySearchProducesTypedLocator) {
     EXPECT_EQ(data->scalars().string_data().data_size(), 0);
 }
 
+TEST_F(SourceLocationOutputTest, OrdinaryOrderedExportIgnoresPreflightBudget) {
+    const auto schema = MakeSchema(false);
+    ChunkedSegmentSealedImpl ordinary(
+        schema, nullptr, SegcoreConfig::default_config(), kSegmentId);
+    ordinary.SetLoadInfo(
+        WriteManifest(path_ + "/ordinary", first_, "location"));
+    tracer::TraceContext trace;
+    ordinary.Load(trace, nullptr);
+
+    query::RetrievePlan plan(schema);
+    plan.field_ids_ = {pk_};
+    const auto saved_limit = SegcoreConfig::get_max_output_size();
+    auto restore_limit = folly::makeGuard(
+        [&] { SegcoreConfig::set_max_output_size(saved_limit); });
+    SegcoreConfig::set_max_output_size(0);
+    CSegmentInterface c_segment = &ordinary;
+    const int32_t index = 0;
+    const int64_t offset = 2;
+    ArrowSchema out_schema{};
+    ArrowArray out_array{};
+    auto status = FillRetrieveFieldsOrdered(&c_segment,
+                                            1,
+                                            &plan,
+                                            &index,
+                                            &offset,
+                                            1,
+                                            &out_schema,
+                                            &out_array,
+                                            nullptr);
+    ASSERT_EQ(status.error_code, Success) << status.error_msg;
+    auto batch = arrow::ImportRecordBatch(&out_array, &out_schema);
+    ASSERT_TRUE(batch.ok()) << batch.status().ToString();
+    ASSERT_EQ((*batch)->num_rows(), 1);
+    ASSERT_EQ((*batch)->num_columns(), 1);
+    auto values =
+        std::dynamic_pointer_cast<arrow::Int64Array>((*batch)->column(0));
+    ASSERT_NE(values, nullptr);
+    EXPECT_EQ(values->Value(0), GetVirtualPK(kSegmentId, offset));
+}
+
 TEST_F(SourceLocationOutputTest, OrderedExportRejectsSmallBudget) {
     query::RetrievePlan plan(schema_);
     plan.field_ids_ = {locator_};

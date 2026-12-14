@@ -2523,6 +2523,69 @@ func TestServer_GetIndexStatistics(t *testing.T) {
 	})
 }
 
+func TestServer_DropIndexSchemaLookup(t *testing.T) {
+	const collectionID = 1
+	api := &noRawDataCreateIndexBroadcast{}
+	defer mockey.Mock((*ddl.Callbacks).StartBroadcastWithCollectionID).Return(api, nil).Build().UnPatch()
+	defer mockey.Mock((*noRawDataCreateIndexBroadcast).Close).Return().Build().UnPatch()
+
+	t.Run("missing index without collection metadata", func(t *testing.T) {
+		s := &Server{
+			ctx:         t.Context(),
+			ddl:         &ddl.Callbacks{},
+			domainMetas: domainMetas{indexMeta: &index.IndexMeta{}},
+		}
+		s.UpdateStateCode(commonpb.StateCode_Healthy)
+		status, err := s.DropIndex(t.Context(), &indexpb.DropIndexRequest{CollectionID: collectionID, IndexName: "missing"})
+		require.NoError(t, merr.CheckRPCCall(status, err))
+	})
+
+	for _, tc := range []struct {
+		name, source string
+		loaded       bool
+		noBroker     bool
+		wantLookups  int
+		wantSends    int
+		wantErr      error
+	}{
+		{name: "unloaded internal", wantSends: 1},
+		{name: "unloaded external", source: "s3://bucket/data", wantSends: 1},
+		{name: "loaded vector index", loaded: true, wantLookups: 1, wantErr: merr.ErrParameterInvalid},
+		{name: "loaded without broker", loaded: true, noBroker: true, wantErr: merr.ErrServiceNotReady},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			im := newReadinessIndexMeta(collectionID, map[int64]*model.Index{
+				10: {CollectionID: collectionID, FieldID: 101, IndexID: 10, IndexName: "vec_idx"},
+			}, nil)
+			s := &Server{
+				ctx:         t.Context(),
+				meta:        noRawDataMeta(t),
+				ddl:         &ddl.Callbacks{},
+				domainMetas: domainMetas{indexMeta: im},
+			}
+			if !tc.noBroker {
+				s.broker = &noRawDataSchemaBroker{}
+			}
+			s.meta.AddCollection(&meta.CollectionInfo{ID: collectionID, Schema: &schemapb.CollectionSchema{ExternalSource: tc.source}})
+			s.UpdateStateCode(commonpb.StateCode_Healthy)
+			defer mockey.Mock(isCollectionLoaded).Return(tc.loaded, nil).Build().UnPatch()
+			describe := mockey.Mock((*noRawDataSchemaBroker).DescribeCollectionInternal).Return(&milvuspb.DescribeCollectionResponse{
+				Status: merr.Success(), Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+					{FieldID: 101, DataType: schemapb.DataType_FloatVector},
+				}},
+			}, nil).Build()
+			defer describe.UnPatch()
+			send := mockey.Mock((*noRawDataCreateIndexBroadcast).Broadcast).Return(nil, nil).Build()
+			defer send.UnPatch()
+
+			status, err := s.DropIndex(t.Context(), &indexpb.DropIndexRequest{CollectionID: collectionID, IndexName: "vec_idx"})
+			require.ErrorIs(t, merr.CheckRPCCall(status, err), tc.wantErr)
+			require.Equal(t, tc.wantLookups, describe.Times())
+			require.Equal(t, tc.wantSends, send.Times())
+		})
+	}
+}
+
 func TestServer_DropIndex(t *testing.T) {
 	initStreamingSystem(t)
 	var (

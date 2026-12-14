@@ -3610,7 +3610,7 @@ class SegmentExpr : public Expr {
             return;
         }
         EnsureExecPathDetermined();
-        if (NeedsRawColumnData() && has_field_data_at_init_) {
+        if (exec_path_ == ExprExecPath::RawData && has_field_data_at_init_) {
             if (ShouldPrefetchRawDataEagerly()) {
                 PrefetchRawData();
                 prefetched_ = true;

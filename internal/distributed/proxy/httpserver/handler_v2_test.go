@@ -8156,11 +8156,35 @@ func TestConditionalUpsertAllSkippedResponse(t *testing.T) {
 
 type noRawDataProjectionRESTProxy struct{ types.ProxyComponent }
 
+func TestRESTDefaultOutputFieldsBySchema(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Set(gin.BodyBytesKey, []byte("{}"))
+	for _, tc := range []struct {
+		name      string
+		schema    *schemapb.CollectionSchema
+		defaulted bool
+	}{
+		{name: "internal", schema: &schemapb.CollectionSchema{}},
+		{name: "external", schema: &schemapb.CollectionSchema{ExternalSource: "s3://bucket/data"}},
+		{name: "no raw data", schema: &schemapb.CollectionSchema{
+			ExternalSource: "s3://bucket/data",
+			Properties:     []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}},
+		}, defaulted: true},
+		{name: "unknown schema", defaulted: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := withRESTDefaultOutputFields(t.Context(), c, tc.schema, []string{DefaultOutputFields})
+			require.Equal(t, tc.defaulted, requestutil.HasRESTDefaultOutputFields(ctx))
+		})
+	}
+}
+
 func TestNoRawDataRESTDefaultOutputFieldProvenance(t *testing.T) {
 	quota := paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key
 	paramtable.Get().Save(quota, "false")
 	defer paramtable.Get().Reset(quota)
 	schema := generateCollectionSchema(schemapb.DataType_Int64, false, true)
+	schema.Properties = []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}}
 	desc := mockey.Mock((*noRawDataProjectionRESTProxy).DescribeCollection).
 		Return(&milvuspb.DescribeCollectionResponse{Status: merr.Success(), Schema: schema}, nil).Build()
 	defer desc.UnPatch()

@@ -97,6 +97,26 @@ func (s *indexTaskSuite) SetupSuite() {
 	s.mt.AddCollection(&meta.CollectionInfo{ID: s.collID, Schema: &schemapb.CollectionSchema{}})
 }
 
+func (s *indexTaskSuite) TestEmptyIndexResultWithoutCollectionHandler() {
+	im := createIndexMetaWithSegment(nil, s.collID, s.partID, s.segID, s.indexID, s.fieldID, s.taskID)
+	mt := &meta.Meta{
+		Ctx:          s.T().Context(),
+		Collections:  typeutil.NewConcurrentMap[int64, *meta.CollectionInfo](),
+		Segments:     meta.NewSegmentsInfo(),
+		IndexCatalog: im,
+	}
+	mt.Segments.SetSegment(s.segID, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: s.segID, CollectionID: s.collID, State: commonpb.SegmentState_Flushed,
+	}))
+	job, ok := im.GetIndexJob(s.taskID)
+	s.Require().True(ok)
+	it := newIndexBuildTask(job, 1, mt, im, nil, nil, nil)
+
+	err := it.setJobInfo(&workerpb.IndexTaskInfo{BuildID: s.taskID, State: commonpb.IndexState_Finished})
+	s.Require().ErrorIs(err, merr.ErrServiceUnavailable)
+	s.Equal(commonpb.IndexState_Unissued, it.IndexState)
+}
+
 func (s *indexTaskSuite) TestBasicTaskOperations() {
 	t := &model.SegmentIndex{
 		CollectionID: s.collID,

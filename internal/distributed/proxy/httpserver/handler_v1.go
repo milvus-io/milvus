@@ -542,7 +542,7 @@ func (h *HandlersV1) query(c *gin.Context) {
 			return nil, err
 		}
 		queryReq := req.(*milvuspb.QueryRequest)
-		return h.proxy.Query(withRESTDefaultOutputFields(reqCtx, c, queryReq.GetOutputFields()), queryReq)
+		return h.proxy.Query(withRESTDefaultOutputFields(reqCtx, c, nil, queryReq.GetOutputFields()), queryReq)
 	})
 	if err == RestRequestInterceptorErr {
 		return
@@ -622,7 +622,7 @@ func (h *HandlersV1) get(c *gin.Context) {
 		}
 		queryReq.Expr = filter
 		queryReq.ExprTemplateValues = idTemplateValues
-		return h.proxy.Query(withRESTDefaultOutputFields(reqCtx, c, queryReq.GetOutputFields()), queryReq)
+		return h.proxy.Query(withRESTDefaultOutputFields(reqCtx, c, collSchema, queryReq.GetOutputFields()), queryReq)
 	})
 	if err == RestRequestInterceptorErr {
 		return
