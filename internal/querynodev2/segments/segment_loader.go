@@ -512,24 +512,6 @@ func (loader *segmentLoader) loadSealedSegment(ctx context.Context, loadInfo *qu
 			}
 		}
 	}()
-	// TODO: we should create a transaction-like api to load segment for segment interface,
-	// but not do many things in segment loader.
-	stateLockGuard, err := segment.StartLoadData()
-	// segment can not do load now.
-	if err != nil {
-		return err
-	}
-	if stateLockGuard == nil {
-		return nil
-	}
-	defer func() {
-		if err != nil {
-			// Release partial loaded segment data if load failed.
-			segment.ReleaseSegmentData()
-		}
-		stateLockGuard.Done(err)
-	}()
-
 	tr := timerecord.NewTimeRecorder("segmentLoader.loadSealedSegment")
 	if mlog.LevelEnabled(mlog.DebugLevel) {
 		collection := segment.GetCollection()
@@ -598,7 +580,7 @@ func (loader *segmentLoader) loadSealedSegment(ctx context.Context, loadInfo *qu
 func (loader *segmentLoader) LoadSegment(ctx context.Context,
 	seg Segment,
 	loadInfo *querypb.SegmentLoadInfo,
-) (LoadResourceReservation, error) {
+) (_ LoadResourceReservation, err error) {
 	local, ok := seg.(*LocalSegment)
 	if !ok || local == nil {
 		return nil, merr.WrapErrParameterInvalid("LocalSegment", fmt.Sprintf("%T", seg))
@@ -614,6 +596,20 @@ func (loader *segmentLoader) LoadSegment(ctx context.Context,
 		return nil, err
 	}
 	defer local.Unpin()
+	// Claim the load before planning or reserving. A pin alone only prevents
+	// destruction, and a loaded segment must not be accounted for again.
+	guard, err := local.StartLoadData()
+	if err != nil || guard == nil {
+		return nil, err
+	}
+	defer func() {
+		if cause := recover(); cause != nil {
+			guard.Done(context.Canceled)
+			panic(cause)
+		}
+		guard.Done(err)
+	}()
+
 	// NewSegment captured load info after PrepareSegmentLoadInfo injected local parameters.
 	schema := collection.Schema()
 	plan, err := segcore.PrepareSegmentLoadPlan(ctx, local.csegment)
@@ -626,6 +622,7 @@ func (loader *segmentLoader) LoadSegment(ctx context.Context,
 		return nil, err
 	}
 	if err := loader.loadSealedSegment(ctx, loadInfo, local, plan); err != nil {
+		local.ReleaseSegmentData()
 		return reservation, err
 	}
 

@@ -171,10 +171,40 @@ func TestLoaderInitialPlanFailureRetainsAdmissionForCleanup(t *testing.T) {
 		require.EqualValues(t, 10, loader.pacer.reserved.MemorySize)
 		return context.Canceled
 	}).Build().UnPatch()
+	cleanup := mockey.Mock((*LocalSegment).ReleaseSegmentData).Return().Build()
+	defer cleanup.UnPatch()
 	admission, err := loader.LoadSegment(t.Context(), local, info)
+	require.Equal(t, 1, cleanup.Times())
 	require.ErrorIs(t, err, context.Canceled)
 	require.NotNil(t, admission)
 	require.EqualValues(t, 10, loader.pacer.reserved.MemorySize)
 	admission.Release()
 	require.Zero(t, loader.pacer.reserved)
+}
+
+func TestLoaderInitialPlanClaimsLoadBeforePrepare(t *testing.T) {
+	loader := newResourceTestLoader(t, false)
+	info := &querypb.SegmentLoadInfo{CollectionID: 1, SegmentID: 10}
+	collection := NewCollectionWithoutSegcoreForTest(1, &schemapb.CollectionSchema{})
+	local := &LocalSegment{
+		baseSegment: baseSegment{collection: collection, segmentType: SegmentTypeSealed, loadInfo: atomic.NewPointer(info)},
+		ptrLock:     state.NewLoadStateLock(state.LoadStateOnlyMeta),
+		csegment:    &readinessNativeSegment{},
+	}
+	prepare := mockey.Mock(segcore.PrepareSegmentLoadPlan).To(func(context.Context, segcore.CSegment) (*segcore.SegmentLoadPlan, error) {
+		_, err := local.StartLoadData()
+		require.Error(t, err)
+		return nil, context.Canceled
+	}).Build()
+	defer prepare.UnPatch()
+	_, err := loader.LoadSegment(t.Context(), local, info)
+	require.ErrorIs(t, err, context.Canceled)
+	guard, err := local.StartLoadData()
+	require.NoError(t, err)
+	require.NotNil(t, guard)
+	guard.Done(nil)
+	admission, err := loader.LoadSegment(t.Context(), local, info)
+	require.NoError(t, err)
+	require.Nil(t, admission)
+	require.Equal(t, 1, prepare.Times())
 }
