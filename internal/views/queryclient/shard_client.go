@@ -203,29 +203,30 @@ func (s *shardViewQueryClient) Search(ctx context.Context, req *ShardSearchReque
 }
 
 func (s *shardViewQueryClient) searchParams(req *ShardSearchRequest, adaptive bool) *shardExecParams {
+	input := req.Req
+	collectUsage := input.GetCollectSearchReadUsage()
 	params := &shardExecParams{
-		collectionID:     req.Req.CollectionID,
-		consistencyLevel: req.Req.ConsistencyLevel,
+		collectionID:     input.CollectionID,
+		consistencyLevel: input.ConsistencyLevel,
 		mvcc:             req.MVCC,
 		barrierMVCC:      req.BarrierMVCC,
 		retryErrors:      req.retryErrors,
-		resetShard:       req.Reducer.ResetShard,
 		buildPlanReq: func(targetShardID qviews.ShardID) *viewpb.GetQueryPlanRequest {
 			return &viewpb.GetQueryPlanRequest{
-				CollectionId: req.Req.CollectionID,
+				CollectionId: input.CollectionID,
 				ShardId:      targetShardID.IntoProto(),
-				PartitionIds: req.Req.PartitionIDs,
+				PartitionIds: input.PartitionIDs,
 				Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{
-					LegacySearchRequest: req.Req,
+					LegacySearchRequest: input,
 				},
 			}
 		},
 	}
-	newBranch := func(buffered bool) *shardBranchAttempt {
-		var commit func(qviews.ShardID) error
-		add := req.Reducer.Add
-		if buffered {
-			var buffer branchResponses[*viewpb.SearchOnViewResponse]
+	channelCount := req.TotalChannelNum
+	newBranch := func(add func(qviews.ShardID, *viewpb.SearchOnViewResponse) error) *shardBranchAttempt {
+		var buffer *branchResponses
+		if add == nil {
+			buffer = &branchResponses{}
 			add = func(shard qviews.ShardID, resp *viewpb.SearchOnViewResponse) error {
 				if resp.GetLegacyResults() == nil {
 					return merr.WrapErrServiceInternalMsg("missing legacy search result for shard %s", shard.String())
@@ -233,13 +234,13 @@ func (s *shardViewQueryClient) searchParams(req *ShardSearchRequest, adaptive bo
 				if err := merr.Error(resp.GetLegacyResults().GetStatus()); err != nil {
 					return err
 				}
-				buffer.append(resp)
+				buffer.mu.Lock()
+				buffer.search = append(buffer.search, resp)
+				buffer.mu.Unlock()
 				return nil
 			}
-			commit = func(shard qviews.ShardID) error { return buffer.commit(shard, req.Reducer.Add, req.Reducer.ResetShard) }
 		}
 		var stage twoStageSearch
-		channelCount := req.TotalChannelNum
 		return &shardBranchAttempt{
 			beforeDispatch: func(ctx context.Context, response *viewpb.PlannedQuery, shardID qviews.ShardID) error {
 				stage = twoStageSearch{}
@@ -258,7 +259,7 @@ func (s *shardViewQueryClient) searchParams(req *ShardSearchRequest, adaptive bo
 				if err != nil {
 					return err
 				}
-				if req.Req.GetCollectSearchReadUsage() && merr.Ok(resp.GetLegacyResults().GetStatus()) {
+				if collectUsage && merr.Ok(resp.GetLegacyResults().GetStatus()) {
 					if err := stage.mergeReadUsage(node, resp.GetLegacyResults()); err != nil {
 						return err
 					}
@@ -266,15 +267,21 @@ func (s *shardViewQueryClient) searchParams(req *ShardSearchRequest, adaptive bo
 				stage.mergeFeatures(node, resp)
 				return add(shardID, resp)
 			},
-			commit: commit,
+			responses: buffer,
 		}
 	}
-	params.newAttempt = func() *shardBranchAttempt { return newBranch(true) }
+	params.newAttempt = func() *shardBranchAttempt { return newBranch(nil) }
 	if !adaptive {
-		direct := newBranch(false)
+		params.commit = req.commit
+		params.resetShard = req.Reducer.ResetShard
+		direct := newBranch(req.Reducer.Add)
 		params.beforeDispatch, params.dispatchNode = direct.beforeDispatch, direct.dispatchNode
 	}
 	return params
+}
+
+func (req *ShardSearchRequest) commit(result branchResult) error {
+	return commitResponses(result.plan.ShardID, result.responses.search, req.Reducer.Add, req.Reducer.ResetShard)
 }
 
 // SearchStreams returns one per-vchannel ReduceStream per sub-search, or one
@@ -497,29 +504,29 @@ func (s *shardViewQueryClient) Query(ctx context.Context, req *ShardQueryRequest
 }
 
 func (s *shardViewQueryClient) queryParams(req *ShardQueryRequest, adaptive bool) *shardExecParams {
+	input := req.Req
+	collectUsage := input.GetCollectQueryReadUsage()
 	params := &shardExecParams{
-		collectionID:     req.Req.CollectionID,
-		consistencyLevel: req.Req.ConsistencyLevel,
+		collectionID:     input.CollectionID,
+		consistencyLevel: input.ConsistencyLevel,
 		mvcc:             req.MVCC,
 		barrierMVCC:      req.BarrierMVCC,
 		retryErrors:      req.retryErrors,
-		resetShard:       req.Reducer.ResetShard,
 		buildPlanReq: func(targetShardID qviews.ShardID) *viewpb.GetQueryPlanRequest {
 			return &viewpb.GetQueryPlanRequest{
-				CollectionId: req.Req.CollectionID,
+				CollectionId: input.CollectionID,
 				ShardId:      targetShardID.IntoProto(),
-				PartitionIds: req.Req.PartitionIDs,
+				PartitionIds: input.PartitionIDs,
 				Request: &viewpb.GetQueryPlanRequest_LegacyRetrieveRequest{
-					LegacyRetrieveRequest: req.Req,
+					LegacyRetrieveRequest: input,
 				},
 			}
 		},
 	}
-	newBranch := func(buffered bool) *shardBranchAttempt {
-		var commit func(qviews.ShardID) error
-		add := req.Reducer.Add
-		if buffered {
-			var buffer branchResponses[*viewpb.QueryOnViewResponse]
+	newBranch := func(add func(qviews.ShardID, *viewpb.QueryOnViewResponse) error) *shardBranchAttempt {
+		var buffer *branchResponses
+		if add == nil {
+			buffer = &branchResponses{}
 			add = func(shard qviews.ShardID, resp *viewpb.QueryOnViewResponse) error {
 				if resp.GetLegacyResults() == nil {
 					return merr.WrapErrServiceInternalMsg("missing legacy query result for shard %s", shard.String())
@@ -527,10 +534,11 @@ func (s *shardViewQueryClient) queryParams(req *ShardQueryRequest, adaptive bool
 				if err := merr.Error(resp.GetLegacyResults().GetStatus()); err != nil {
 					return err
 				}
-				buffer.append(resp)
+				buffer.mu.Lock()
+				buffer.query = append(buffer.query, resp)
+				buffer.mu.Unlock()
 				return nil
 			}
-			commit = func(shard qviews.ShardID) error { return buffer.commit(shard, req.Reducer.Add, req.Reducer.ResetShard) }
 		}
 
 		return &shardBranchAttempt{
@@ -546,20 +554,26 @@ func (s *shardViewQueryClient) queryParams(req *ShardQueryRequest, adaptive bool
 					return err
 				}
 
-				if !req.Req.GetCollectQueryReadUsage() && isEmptySuccessfulQueryResponse(resp) {
+				if !collectUsage && isEmptySuccessfulQueryResponse(resp) {
 					return nil
 				}
 				return add(shardID, resp)
 			},
-			commit: commit,
+			responses: buffer,
 		}
 	}
-	params.newAttempt = func() *shardBranchAttempt { return newBranch(true) }
+	params.newAttempt = func() *shardBranchAttempt { return newBranch(nil) }
 	if !adaptive {
-		direct := newBranch(false)
+		params.commit = req.commit
+		params.resetShard = req.Reducer.ResetShard
+		direct := newBranch(req.Reducer.Add)
 		params.beforeDispatch, params.dispatchNode = direct.beforeDispatch, direct.dispatchNode
 	}
 	return params
+}
+
+func (req *ShardQueryRequest) commit(result branchResult) error {
+	return commitResponses(result.plan.ShardID, result.responses.query, req.Reducer.Add, req.Reducer.ResetShard)
 }
 
 // QueryStream opens the SN/QN child streams for one vchannel and returns its
@@ -685,6 +699,7 @@ func (s *shardViewQueryClient) QueryStream(
 // Search and Query use executeShard with these callbacks.
 type shardExecParams struct {
 	newAttempt       func() *shardBranchAttempt
+	commit           func(branchResult) error // Foreground only, after selecting a buffered winner.
 	tryClaimExtra    func() bool
 	collectionID     int64                     // Collection used for load-state checks.
 	consistencyLevel commonpb.ConsistencyLevel // Consistency requested when MVCC is not supplied.
@@ -938,8 +953,8 @@ func (s *shardViewQueryClient) executeShard(
 		}
 
 		retry.attempt++
-		if commit := result.attempt.commit; commit != nil {
-			if err := commit(shardID); err != nil {
+		if result.responses != nil {
+			if err := params.commit(result); err != nil {
 				return nil, err
 			}
 		}
@@ -993,22 +1008,19 @@ func (s *shardViewQueryClient) executeReplica(ctx context.Context, targetShardID
 type shardBranchAttempt struct {
 	beforeDispatch func(context.Context, *viewpb.PlannedQuery, qviews.ShardID) error
 	dispatchNode   func(context.Context, qviews.WorkNode, *viewpb.QueryPlan, qviews.ShardID) error
-	commit         func(qviews.ShardID) error
+	responses      *branchResponses
 }
 
-type branchResponses[T any] struct {
-	mu        sync.Mutex
-	responses []T
+// Only branch-local data crosses the completion channel. In particular a
+// background mirror cannot retain dispatch callbacks or the shared reducer.
+type branchResponses struct {
+	mu     sync.Mutex
+	search []*viewpb.SearchOnViewResponse
+	query  []*viewpb.QueryOnViewResponse
 }
 
-func (b *branchResponses[T]) append(response T) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.responses = append(b.responses, response)
-}
-
-func (b *branchResponses[T]) commit(shard qviews.ShardID, add func(qviews.ShardID, T) error, reset func(qviews.ShardID)) error {
-	for _, response := range b.responses {
+func commitResponses[T any](shard qviews.ShardID, responses []T, add func(qviews.ShardID, T) error, reset func(qviews.ShardID)) error {
+	for _, response := range responses {
 		if err := add(shard, response); err != nil {
 			reset(shard)
 			return err
@@ -1019,7 +1031,7 @@ func (b *branchResponses[T]) commit(shard qviews.ShardID, add func(qviews.ShardI
 
 type branchResult struct {
 	plan         *ShardPlan
-	attempt      *shardBranchAttempt
+	responses    *branchResponses
 	err          error
 	otherFailure *branchResult // Only set when both plans failed.
 }
@@ -1066,7 +1078,7 @@ func (s *shardViewQueryClient) executeBranch(ctx context.Context, source *types.
 		}
 	}
 
-	return branchResult{attempt: attempt, err: err, plan: retainShardPlan(response, shardID, workNodes, source)}
+	return branchResult{responses: attempt.responses, err: err, plan: retainShardPlan(response, shardID, workNodes, source)}
 }
 
 type mirrorDeadlineKey struct{}

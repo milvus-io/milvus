@@ -37,28 +37,21 @@ func (s *shardViewQueryClient) replicaSelectionConfig() ReplicaSelectionConfig {
 	return s.selectionConfig().normalized()
 }
 
-// adaptiveShardAttempt owns everything that may be mutated by one replica.
-// Only the winning attempt's commit can reach the request reducer.
-type adaptiveShardAttempt struct {
-	params *shardExecParams
-	commit func(qviews.ShardID) error
-}
-
 func (s *shardViewQueryClient) searchWithReplicaSelection(ctx context.Context, req *ShardSearchRequest, cfg ReplicaSelectionConfig) (*ShardPlan, error) {
 	key := replicaPolicyKey{channel: req.VChannel, class: "search/" + req.Req.ConsistencyLevel.String()}
-	return s.executeAdaptiveShard(ctx, key, req.Req.CollectionID, cfg, len(req.retryErrors) > 0, func(observation *replicaObservation) *adaptiveShardAttempt {
+	return s.executeAdaptiveShard(ctx, key, req.Req.CollectionID, cfg, len(req.retryErrors) > 0, req.commit, func(observation *replicaObservation) *shardExecParams {
 		client := *s
 		client.queryServiceClient = &observedViewQueryService{ViewQueryServiceClient: s.queryServiceClient, observation: observation}
-		return &adaptiveShardAttempt{params: client.searchParams(req, true)}
+		return client.searchParams(req, true)
 	})
 }
 
 func (s *shardViewQueryClient) queryWithReplicaSelection(ctx context.Context, req *ShardQueryRequest, cfg ReplicaSelectionConfig) (*ShardPlan, error) {
 	key := replicaPolicyKey{channel: req.VChannel, class: "query/" + req.Req.ConsistencyLevel.String()}
-	return s.executeAdaptiveShard(ctx, key, req.Req.CollectionID, cfg, len(req.retryErrors) > 0, func(observation *replicaObservation) *adaptiveShardAttempt {
+	return s.executeAdaptiveShard(ctx, key, req.Req.CollectionID, cfg, len(req.retryErrors) > 0, req.commit, func(observation *replicaObservation) *shardExecParams {
 		client := *s
 		client.queryServiceClient = &observedViewQueryService{ViewQueryServiceClient: s.queryServiceClient, observation: observation}
-		return &adaptiveShardAttempt{params: client.queryParams(req, true)}
+		return client.queryParams(req, true)
 	})
 }
 
@@ -82,12 +75,11 @@ func (s *observedViewQueryService) QueryOnView(ctx context.Context, node qviews.
 type adaptiveReplicaResult struct {
 	branchResult
 	candidate qviews.Replica
-	attempt   *adaptiveShardAttempt
 	latency   time.Duration
 	blocked   bool
 }
 
-func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key replicaPolicyKey, collectionID int64, cfg ReplicaSelectionConfig, retryRound bool, newAttempt func(*replicaObservation) *adaptiveShardAttempt) (*ShardPlan, error) {
+func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key replicaPolicyKey, collectionID int64, cfg ReplicaSelectionConfig, retryRound bool, commit func(branchResult) error, newAttempt func(*replicaObservation) *shardExecParams) (*ShardPlan, error) {
 	// Single-replica traffic can also reclaim state left by retired multi-replica channels.
 	s.selection.maybeCleanup(time.Now())
 	route, err := s.replicas.route(key.channel)
@@ -160,20 +152,17 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 			if cfg.LatencyWeighted && multiReplica {
 				observation = s.selection.begin(key, candidate.ReplicaID, cfg)
 			}
-			attempt := newAttempt(observation)
-			attempt.params.tryClaimExtra = tryClaimExtra
+			params := newAttempt(observation)
+			params.tryClaimExtra = tryClaimExtra
 			knownDead := maps.Clone(deadNodes)
 			attemptStarted := time.Now()
 			go func() {
-				branch, blocked := s.executeReplica(ctx, qviews.ShardID{ReplicaID: candidate.ReplicaID, VChannel: key.channel}, attempt.params, knownDead, bypassHandoff)
+				branch, blocked := s.executeReplica(ctx, qviews.ShardID{ReplicaID: candidate.ReplicaID, VChannel: key.channel}, params, knownDead, bypassHandoff)
 				err := branch.err
-				if branch.attempt != nil {
-					attempt.commit = branch.attempt.commit
-				}
 				var failure *workNodeFailure
 				qnFailure := errors.As(err, &failure) && failure.node.NodeType() == qviews.NodeTypeQueryNode
 				observation.finish(ctx, err, qnFailure, err == nil && !blocked)
-				results <- adaptiveReplicaResult{candidate: candidate, attempt: attempt, branchResult: branch, latency: time.Since(attemptStarted), blocked: blocked}
+				results <- adaptiveReplicaResult{candidate: candidate, branchResult: branch, latency: time.Since(attemptStarted), blocked: blocked}
 			}()
 			return observation
 		}
@@ -234,7 +223,7 @@ func (s *shardViewQueryClient) executeAdaptiveShard(ctx context.Context, key rep
 				}
 				if result.err == nil {
 					stopTimer()
-					if err := result.attempt.commit(result.plan.ShardID); err != nil {
+					if err := commit(result.branchResult); err != nil {
 						recordCompleted(time.Since(started), false, false)
 						return nil, err
 					}

@@ -3,10 +3,12 @@ package queryclient
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
+	"weak"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
@@ -387,6 +389,88 @@ func mirroredTestPlan(shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) *vi
 	mirror.WorkNodes[0].GetQueryNode().NodeId = 12
 	resp.Mirror = &viewpb.MirrorExecution{Target: &viewpb.PlannedQuery{Plan: mirror, ExecutionSummary: &viewpb.ExecutionSummary{GlobalOptimizer: &viewpb.GlobalOptimizerExecutionSummary{Flags: 2}}}}
 	return resp
+}
+
+func collected[T any](obj *T) func() bool {
+	ref := weak.Make(obj)
+	return func() bool { return ref.Value() == nil }
+}
+
+func TestMirrorWarmupReleasesForeground(t *testing.T) {
+	for _, adaptive := range []bool{false, true} {
+		for _, op := range []string{"search", "query"} {
+			t.Run(fmt.Sprintf("adaptive=%t/%s", adaptive, op), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					planner := &adaptiveTestPlanner{plan: func(_ context.Context, shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+						resp := mirroredTestPlan(shard, req)
+						resp.Mirror.WarmupTimeoutMs = 5000
+						return resp, nil
+					}}
+					started, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+					defer close(release)
+					wait := func(ctx context.Context, version int64) {
+						if version == 1 {
+							<-started
+							return
+						}
+						close(started)
+						select {
+						case <-ctx.Done():
+						case <-release:
+						}
+						close(finished)
+					}
+					service := &adaptiveTestService{
+						search: func(ctx context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+							wait(ctx, req.Version.QueryVersion)
+							return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success()}}, nil
+						},
+						query: func(ctx context.Context, _ qviews.WorkNode, req *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
+							wait(ctx, req.Version.QueryVersion)
+							return &viewpb.QueryOnViewResponse{LegacyResults: &internalpb.RetrieveResults{Status: merr.Success()}}, nil
+						},
+					}
+					client := adaptiveTestClient(planner, service)
+					if !adaptive {
+						client.selectionConfig = nil
+					}
+					// Drop every foreground reference while the mirror RPC is still blocked.
+					released := func() []func() bool {
+						if op == "search" {
+							collector := newLegacySearchCollector()
+							other := &internalpb.SearchResults{}
+							collector.results["other"] = []*internalpb.SearchResults{other}
+							req := &ShardSearchRequest{VChannel: "channel", Req: &internalpb.SearchRequest{}, Reducer: collector}
+							plan, err := client.Search(t.Context(), req)
+							require.NoError(t, err)
+							winner := collector.results[plan.ShardID.String()]
+							require.Len(t, winner, 1)
+							return []func() bool{collected(req), collected(req.Req), collected(collector), collected(other), collected(winner[0])}
+						}
+						collector := newLegacyQueryCollector()
+						other := &internalpb.RetrieveResults{}
+						collector.results["other"] = []*internalpb.RetrieveResults{other}
+						req := &ShardQueryRequest{VChannel: "channel", Req: &internalpb.RetrieveRequest{CollectQueryReadUsage: true}, Reducer: collector}
+						plan, err := client.Query(t.Context(), req)
+						require.NoError(t, err)
+						winner := collector.results[plan.ShardID.String()]
+						require.Len(t, winner, 1, "metered empty results must reach the reducer")
+						return []func() bool{collected(req), collected(req.Req), collected(collector), collected(other), collected(winner[0])}
+					}()
+					synctest.Wait()
+					runtime.GC()
+					for i, name := range []string{"shard request", "input", "reducer", "other shard", "winner"} {
+						require.True(t, released[i](), "mirror retained %s", name)
+					}
+					select {
+					case <-finished:
+						t.Fatal("mirror stopped before the reachability check")
+					default:
+					}
+				})
+			})
+		}
+	}
 }
 
 func TestMirrorBatchRace(t *testing.T) {

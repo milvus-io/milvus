@@ -94,8 +94,13 @@ A target-local planning failure leaves the source usable. Cancellation of
 the shared planning context aborts both plans.
 
 Batch Search and Query race both plans with separate response buffers and
-two-stage Search state. Only the first successful branch publishes and retains
-its plan for requery. A target win cancels the source. A source win lets the
+two-stage Search state. Worker callbacks use the branch plan, channel count
+and read-usage flag. Completion carries the branch's responses and retained
+plan without callbacks or planning parameters. Only the foreground caller
+commits the first successful branch to the shared reducer and retains its
+plan for requery. A background target can therefore finish without holding
+the shard request, the reducer or results from other shards.
+A target win cancels the source. A source win lets the
 target finish in the background for the `mirror.warmup_timeout_ms` supplied by
 SN from `mirroringLinear.timeout` (default 5s, measured from the win). A non-positive timeout cancels the target at once.
 Caller cancellation during the race cancels both. A failed branch waits for
