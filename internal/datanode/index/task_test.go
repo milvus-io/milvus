@@ -412,7 +412,7 @@ func (suite *IndexBuildTaskSuite) TestPostExecuteAcceptsEmptyIndexStats() {
 	suite.Equal(currentScalarIndexVersion, info.CurrentScalarIndexVersion)
 }
 
-func (suite *IndexBuildTaskSuite) TestSegmentSizeReachesCreateIndex() {
+func (suite *IndexBuildTaskSuite) TestFieldSizeReachesCreateIndex() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	params := &paramtable.ComponentParam{}
@@ -430,7 +430,7 @@ func (suite *IndexBuildTaskSuite) TestSegmentSizeReachesCreateIndex() {
 
 	for _, size := range []int64{0, 6 << 30} {
 		req := &workerpb.CreateJobRequest{
-			BuildID: 1, NumRows: int64(suite.numRows), SegmentSize: size,
+			BuildID: 1, NumRows: int64(suite.numRows), FieldSize: size,
 			Dim:           int64(suite.dim),
 			Field:         &schemapb.FieldSchema{FieldID: 102, Name: "vec", DataType: schemapb.DataType_FloatVector},
 			StorageConfig: &indexpb.StorageConfig{StorageType: "minio"},
@@ -438,10 +438,10 @@ func (suite *IndexBuildTaskSuite) TestSegmentSizeReachesCreateIndex() {
 		task := NewIndexBuildTask(ctx, cancel, req, nil, NewTaskManager(ctx), nil, nil, taskcommon.Resource{})
 		task.newIndexParams = map[string]string{common.IndexTypeKey: "FLAT"}
 		task.newTypeParams = map[string]string{"dim": "128"}
-		task.tr = timerecord.NewTimeRecorder("test-segment-size")
+		task.tr = timerecord.NewTimeRecorder("test-field-size")
 		suite.Require().NoError(task.createBuilder(ctx))
 		suite.Require().NotNil(captured)
-		suite.Equal(size, captured.GetSegmentSize())
+		suite.Equal(size, captured.GetFieldSize())
 		suite.Equal(req.GetNumRows(), captured.GetNumRows())
 	}
 }

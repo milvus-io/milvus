@@ -1016,7 +1016,7 @@ TEST(VectorDiskFamilyTest, PreparedInputFollowsBuilderOptions) {
         const auto values = MakeRows<float>();
         const bool use_memory = materializer.InputSpec().use_memory;
         if (direct && use_memory) {
-            std::memcpy(materializer.AllocateInput(),
+            std::memcpy(materializer.MutableInput(),
                         values.data(),
                         values.size() * sizeof(float));
             materializer.FinishInput(kRows);

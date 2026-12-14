@@ -39,12 +39,18 @@ namespace milvus::indexbuilder {
 using VectorScalarInfo =
     std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>>;
 
-// A contiguous dense build tensor. Capacity is an allocation hint, not a task
-// memory limit. Compact before transfer so the engine retains only valid data.
+// Both builders append physical vectors and transfer only the used bytes.
 class VectorBuildBuffer {
  public:
-    uint8_t*
-    Reserve(size_t capacity, size_t used = 0);
+    void
+    Allocate(DataType field_type,
+             int64_t dim,
+             bool nullable,
+             int64_t rows,
+             int64_t field_size);
+
+    void
+    Append(const void* data, size_t bytes, size_t offset);
 
     uint8_t*
     Data() const {
@@ -55,6 +61,9 @@ class VectorBuildBuffer {
     Take(size_t used);
 
  private:
+    uint8_t*
+    Reserve(size_t capacity, size_t used = 0);
+
     index::OwnedVectorTensor data_;
     size_t capacity_{0};
 };
@@ -166,7 +175,7 @@ class VectorBuildMaterializer final : public BuildInputMaterializer {
                             const index::IndexFamily& family,
                             const index::BuildParams& params,
                             milvus::OpContext* op_context = nullptr,
-                            int64_t segment_size = 0);
+                            int64_t field_size = 0);
     ~VectorBuildMaterializer() override;
 
     VectorBuildMaterializer(VectorBuildMaterializer&&) noexcept;
@@ -194,7 +203,7 @@ class VectorBuildMaterializer final : public BuildInputMaterializer {
 
     // The caller fills the complete non-null dense tensor before FinishInput.
     uint8_t*
-    AllocateInput();
+    MutableInput();
 
     void
     FinishInput(size_t rows);
@@ -256,7 +265,6 @@ class VectorBuildMaterializer final : public BuildInputMaterializer {
     int64_t dim_{0};
     int64_t observed_dim_{0};
     int64_t expected_rows_{0};
-    int64_t segment_size_{0};
     index::BuilderInputSpec spec_;
     VectorPrimaryLayout layout_;
     // VECTOR_ARRAY only: offsets for an embedding-list build; otherwise the

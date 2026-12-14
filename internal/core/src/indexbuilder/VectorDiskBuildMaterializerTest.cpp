@@ -106,7 +106,7 @@ class VectorDiskBuildMaterializerTest : public ::testing::Test {
     VectorDiskBuildMaterializer
     Materializer(bool use_memory = false,
                  bool nullable = false,
-                 int64_t segment_size = 0) {
+                 int64_t field_size = 0) {
         return {files_->Path(),
                 DataType::VECTOR_FLOAT,
                 DataType::VECTOR_FLOAT,
@@ -116,9 +116,9 @@ class VectorDiskBuildMaterializerTest : public ::testing::Test {
                 nullable ? 10 : kRows,
                 kFamily,
                 {{"use_memory", use_memory},
-                 {"resident", use_memory && (!nullable || segment_size > 0)}},
+                 {"resident", use_memory && (!nullable || field_size > 0)}},
                 nullptr,
-                segment_size};
+                field_size};
     }
 
     void
@@ -147,7 +147,7 @@ class VectorDiskBuildMaterializerTest : public ::testing::Test {
 TEST_F(VectorDiskBuildMaterializerTest, DefaultInputStreamsEachBatchToFile) {
     auto materializer = Materializer();
     EXPECT_FALSE(materializer.InputSpec().use_memory);
-    EXPECT_ANY_THROW(materializer.AllocateInput());
+    EXPECT_ANY_THROW(materializer.MutableInput());
     for (size_t offset : {0, 2}) {
         AddRows(materializer, offset);
         EXPECT_EQ(RawFileSize(),
@@ -168,14 +168,14 @@ TEST_F(VectorDiskBuildMaterializerTest, OptedInInputRemainsResident) {
 
 TEST_F(VectorDiskBuildMaterializerTest, DirectInputRemainsResident) {
     auto materializer = Materializer(true);
-    std::memcpy(materializer.AllocateInput(), kValues.data(), sizeof(kValues));
+    std::memcpy(materializer.MutableInput(), kValues.data(), sizeof(kValues));
     materializer.FinishInput(kRows);
     materializer.FinishPrimary();
     EXPECT_EQ(RawFileSize(), 2 * sizeof(uint32_t));
     EXPECT_NO_THROW(std::move(materializer).Build());
 }
 
-TEST_F(VectorDiskBuildMaterializerTest, NullableInputUsesSegmentCapacity) {
+TEST_F(VectorDiskBuildMaterializerTest, NullableInputUsesFieldCapacity) {
     // Include absent legacy metadata and an underestimate requiring growth.
     for (const int64_t bytes : {0, 8, 32, 128}) {
         auto materializer = Materializer(true, true, bytes);
@@ -192,10 +192,30 @@ TEST_F(VectorDiskBuildMaterializerTest, NullableInputUsesSegmentCapacity) {
     }
 }
 
+TEST(VectorBuildBufferTest, AllocateBeforeReading) {
+    constexpr auto bytes = sizeof(kValues);
+    const auto check =
+        [](DataType type, bool nullable, size_t field_size, size_t expected) {
+            VectorBuildBuffer buffer;
+            buffer.Allocate(type, kDim, nullable, kRows, field_size);
+            auto* data = buffer.Data();
+            ASSERT_NE(data, nullptr);
+            buffer.Append(nullptr, 0, 0);
+            EXPECT_EQ(buffer.Data(), data);
+            auto tensor = buffer.Take(expected);
+            EXPECT_EQ(tensor.get(), data);
+        };
+    check(DataType::VECTOR_FLOAT, false, bytes / 2, bytes);
+    check(DataType::VECTOR_FLOAT, true, bytes * 10, bytes);
+    check(DataType::VECTOR_FLOAT, true, bytes / 2, bytes / 2);
+    check(DataType::VECTOR_ARRAY, true, bytes * 10, bytes * 10);
+}
+
 TEST(VectorBuildBufferTest, TransferExactCapacityWithoutCopy) {
     VectorBuildBuffer buffer;
-    auto* data = buffer.Reserve(sizeof(kValues));
-    std::memcpy(data, kValues.data(), sizeof(kValues));
+    buffer.Allocate(DataType::VECTOR_FLOAT, kDim, false, kRows, 0);
+    auto* data = buffer.Data();
+    buffer.Append(kValues.data(), sizeof(kValues), 0);
     auto tensor = buffer.Take(sizeof(kValues));
     EXPECT_EQ(tensor.get(), data);
     EXPECT_EQ(std::memcmp(tensor.get(), kValues.data(), sizeof(kValues)), 0);
@@ -204,8 +224,10 @@ TEST(VectorBuildBufferTest, TransferExactCapacityWithoutCopy) {
 
 TEST(VectorBuildBufferTest, CompactValidPrefixBeforeTransfer) {
     VectorBuildBuffer buffer;
-    auto* data = buffer.Reserve(10 * sizeof(kValues));
-    std::memcpy(data, kValues.data(), sizeof(kValues));
+    buffer.Allocate(
+        DataType::VECTOR_FLOAT, kDim, true, kRows * 10, 10 * sizeof(kValues));
+    auto* data = buffer.Data();
+    buffer.Append(kValues.data(), sizeof(kValues), 0);
     auto tensor = buffer.Take(sizeof(kValues));
     EXPECT_NE(tensor.get(), data);
     EXPECT_EQ(std::memcmp(tensor.get(), kValues.data(), sizeof(kValues)), 0);
@@ -215,11 +237,10 @@ TEST(VectorBuildBufferTest, CompactValidPrefixBeforeTransfer) {
 TEST(VectorBuildBufferTest, GrowthPreservesPreviousBatches) {
     VectorBuildBuffer buffer;
     constexpr auto half = sizeof(kValues) / 2;
-    std::memcpy(buffer.Reserve(half), kValues.data(), half);
-    auto* data = buffer.Reserve(sizeof(kValues), half);
-    std::memcpy(data + half,
-                reinterpret_cast<const uint8_t*>(kValues.data()) + half,
-                half);
+    buffer.Allocate(DataType::VECTOR_FLOAT, kDim, true, kRows, half);
+    buffer.Append(kValues.data(), half, 0);
+    buffer.Append(kValues.data() + kValues.size() / 2, half, half);
+    auto* data = buffer.Data();
     auto tensor = buffer.Take(sizeof(kValues));
     EXPECT_EQ(tensor.get(), data);
     EXPECT_EQ(std::memcmp(tensor.get(), kValues.data(), sizeof(kValues)), 0);
@@ -227,7 +248,9 @@ TEST(VectorBuildBufferTest, GrowthPreservesPreviousBatches) {
 
 TEST(VectorBuildBufferTest, AllNullReleasesAllocation) {
     VectorBuildBuffer buffer;
-    buffer.Reserve(1024);
+    buffer.Allocate(DataType::VECTOR_FLOAT, kDim, true, kRows, sizeof(kValues));
+    ASSERT_NE(buffer.Data(), nullptr);
+    buffer.Append(nullptr, 0, 0);
     EXPECT_FALSE(buffer.Take(0));
     EXPECT_EQ(buffer.Data(), nullptr);
 }
@@ -257,7 +280,7 @@ class InspectingResidentBuilder
     }
 };
 
-TEST(VectorBuildMaterializerTest, NullableInputUsesSegmentCapacity) {
+TEST(VectorBuildMaterializerTest, NullableInputUsesFieldCapacity) {
     constexpr const char* family = "test_nullable_resident_capacity";
     index::BuilderRegistry<index::VectorBuildInput<float>>::Instance().Register(
         family, [](const index::BuildParams&) {
@@ -270,7 +293,7 @@ TEST(VectorBuildMaterializerTest, NullableInputUsesSegmentCapacity) {
                                              false,
                                              10,
                                              family,
-                                             {},
+                                             {{"nullable", true}},
                                              nullptr,
                                              bytes);
         for (size_t offset : {0, 2}) {

@@ -120,8 +120,8 @@ message CreateJobRequest {
   // Check decoded non-null rows when nullable vector statistics are unknown.
   // Zero disables the worker-side check.
   int64 min_effective_rows = 37;
-  // Uncompressed segment size; zero for requests from older coordinators.
-  int64 segment_size = 38;
+  // Uncompressed size of the indexed field or its column group in bytes.
+  int64 field_size = 38;
 }
 
 message QueryJobsRequest {
