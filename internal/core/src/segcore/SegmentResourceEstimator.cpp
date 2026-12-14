@@ -24,6 +24,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -637,7 +638,8 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                 const proto::cgo::BatchLoadResourceRequest& request,
                 const RuntimeLimits& limits,
                 CLoadResourceProfile* profile = nullptr,
-                const ProjectionSources* projection_sources = nullptr) {
+                const ProjectionSources* projection_sources = nullptr,
+                std::span<const uint64_t> default_cell_bytes = {}) {
     AssertInfo(input.has_schema(), "resource estimate schema is missing");
     const auto fields = FieldsById(input.schema());
     const auto collection_mmap =
@@ -715,7 +717,12 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
     if (projection_sources) {
         residency.reserve(projection_sources->size());
     }
-    for (const auto& group : input.fields()) {
+    // Prepared estimates append locally generated defaults after real readers.
+    const int reader_count =
+        input.fields_size() - static_cast<int>(default_cell_bytes.size());
+    uint64_t default_scratch = 0;
+    for (int i = 0; i < input.fields_size(); ++i) {
+        const auto& group = input.fields(i);
         uint64_t bytes = 0;
         uint64_t rows = 0;
         uint64_t max_file_bytes = 0;
@@ -874,6 +881,16 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
             usage.max_memory_bytes =
                 SaturatingAdd(usage.max_memory_bytes, resident);
         }
+        if (i >= reader_count) {
+            // DefaultValueChunkTranslator builds one local Arrow cell at a
+            // time. There is no binlog reader or parallel writer fan-out.
+            const auto cell = default_cell_bytes[i - reader_count];
+            default_scratch = std::max(
+                default_scratch,
+                SaturatingAdd(cell,
+                              mmap && cell != 0 ? limits.writer_buffer : 0));
+            continue;
+        }
         if (external || bytes == 0) {
             continue;
         }
@@ -962,7 +979,8 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
     if (request.final_only()) {
         return usage;
     }
-    const auto private_memory = result.PrivateMemory(limits);
+    const auto private_memory =
+        SaturatingAdd(result.PrivateMemory(limits), default_scratch);
     if (profile != nullptr) {
         // Only streamed reads share an allowance across admissions.
         profile->added_usage = {usage.final_memory_bytes,
@@ -1358,6 +1376,8 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
         projection_sources.clear();
         *input->mutable_fields() = supplied;
     }
+    std::vector<uint64_t> default_cell_bytes;
+    default_cell_bytes.reserve(diff.fields_to_fill_default.size());
     for (const auto id : diff.fields_to_fill_default) {
         const auto& field = (*fields)[id];
         auto* group = input->add_fields();
@@ -1385,16 +1405,28 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
         }
         // shortcut: struct sub-fields retain conservative sizing until planning
         // captures the existing struct element counts.
+        constexpr uint64_t cell_target =
+            storagev1translator::DefaultValueChunkTranslator::kTargetCellBytes;
+        // Vector defaults use a single cell. Scalar cells target 64 KiB.
+        uint64_t cell_bytes = IsVectorDataType(field.get_data_type())
+                                  ? bytes
+                                  : std::min(bytes, cell_target);
         if (IsStringDataType(field.get_data_type())) {
             const uint64_t value_bytes =
                 field.has_default_value()
                     ? field.default_value()->string_data().size()
                     : 0;
             const auto rows_per_cell = std::max<uint64_t>(
-                1,
-                storagev1translator::DefaultValueChunkTranslator::
-                        kTargetCellBytes /
-                    SaturatingAdd(value_bytes, 1u));
+                1, cell_target / SaturatingAdd(value_bytes, 1u));
+            const auto cell_rows = std::min(rows, rows_per_cell);
+            cell_bytes =
+                cell_rows == 0
+                    ? 0
+                    : SaturatingAdd(
+                          SaturatingMultiply(cell_rows, value_bytes),
+                          SaturatingAdd(
+                              (cell_rows + 1) * sizeof(uint32_t),
+                              field.is_nullable() ? (cell_rows + 7) / 8 : 0));
             const auto full_cells = rows / rows_per_cell;
             const auto tail_rows = rows % rows_per_cell;
             const auto cells = full_cells + (tail_rows != 0);
@@ -1413,6 +1445,7 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
                         (tail_rows + 7) / 8));
             }
         }
+        default_cell_bytes.push_back(cell_bytes);
         log->set_memory_size(
             std::min<uint64_t>(bytes, std::numeric_limits<int64_t>::max()));
     }
@@ -1422,7 +1455,8 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
                              loading,
                              GetRuntimeLimits(loading),
                              &profile.profile,
-                             &projection_sources);
+                             &projection_sources,
+                             default_cell_bytes);
     // The plan already decided which interim indexes need construction.
     std::unordered_set<int64_t> interim_fields;
     for (const auto& ids : diff.interim_indexes_to_build) {

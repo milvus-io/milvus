@@ -1328,13 +1328,20 @@ TEST_F(SegmentResourceEstimatorTest, BulkDefaultsIgnoreSuppliedFieldSizes) {
     proto::segcore::SegmentLoadInfo info;
     info.set_num_of_rows(10);
     SegmentLoadInfo target(info, layout);
-    for (const bool mmap : {false, true}) {
-        request.set_mmap_scalar_field(mmap);
-        const auto estimate =
-            EstimateLoadDiffResources(request, target, diff, layout);
-        EXPECT_EQ(mmap ? PrivatePeak(estimate.profile).disk_bytes
-                       : PrivatePeak(estimate.profile).memory_bytes,
-                  count * 80);
+    for (const int version : {1, 2, 3}) {
+        input->set_storage_version(version);
+        for (const bool mmap : {false, true}) {
+            request.set_mmap_scalar_field(mmap);
+            const auto estimate =
+                EstimateLoadDiffResources(request, target, diff, layout);
+            EXPECT_EQ(estimate.profile.added_usage.memory_bytes,
+                      mmap ? 0 : count * 80);
+            EXPECT_EQ(estimate.profile.added_usage.disk_bytes,
+                      mmap ? count * 80 : 0);
+            EXPECT_EQ(estimate.profile.private_overhead.memory_bytes,
+                      80 + (mmap ? storage::FileWriter::GetBufferSize() : 0));
+            EXPECT_EQ(estimate.profile.shared_overhead.memory_bytes, 0);
+        }
     }
 }
 
@@ -1401,9 +1408,7 @@ TEST_F(SegmentResourceEstimatorTest, NullVectorArrayDefaultsMatchChunkStorage) {
                 ASSERT_EQ(count, rows);
                 const auto estimate =
                     EstimateLoadDiffResources(request, target, diff, layout);
-                // The read demand tracks the payload alone. Private memory
-                // also includes transient offsets and mmap writer buffers.
-                EXPECT_EQ(estimate.profile.shared_overhead.memory_bytes, bytes);
+                EXPECT_EQ(estimate.profile.shared_overhead.memory_bytes, 0);
                 EXPECT_EQ(PrivatePeak(estimate.profile).disk_bytes,
                           mmap ? bytes : 0);
                 EXPECT_EQ(estimate.resources.final_memory_bytes,
@@ -1419,6 +1424,9 @@ TEST_F(SegmentResourceEstimatorTest, NullVectorArrayDefaultsMatchChunkStorage) {
                     const auto conservative = EstimateLoadDiffResources(
                         request, struct_target, diff, layout);
                     EXPECT_EQ(conservative.profile.shared_overhead.memory_bytes,
+                              0);
+                    EXPECT_EQ(mmap ? conservative.resources.final_disk_bytes
+                                   : conservative.resources.final_memory_bytes,
                               rows * (*layout)[FieldId(101)].get_sizeof());
                 }
             }
