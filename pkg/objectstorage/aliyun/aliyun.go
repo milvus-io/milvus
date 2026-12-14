@@ -469,36 +469,52 @@ func (c *CredentialProvider) retrieveFallbackLocked() (minioCred.Value, error) {
 		return classified
 	}
 
-	ret := minioCred.Value{}
-	ak, err := c.aliyunCreds.GetAccessKeyId()
-	if err != nil {
-		return ret, recordFailure(classifyFallbackSTSError(errors.Wrap(err, "failed to get access key id from aliyun credential")))
-	}
-	if ak == nil || strings.TrimSpace(*ak) == "" {
-		return ret, recordFailure(merr.WrapErrServiceUnavailableMsg("aliyun credential returned empty access key id"))
-	}
-	ret.AccessKeyID = *ak
+	// credentials-go v1.2.7 has no atomic GetCredential snapshot, and each getter
+	// may independently trigger a refresh near expiry. Re-read AccessKeyId after
+	// reading Secret/Token and retry once if a rotation happened mid-read.
+	for range 2 {
+		ak, err := c.aliyunCreds.GetAccessKeyId()
+		if err != nil {
+			return minioCred.Value{}, recordFailure(classifyFallbackSTSError(errors.Wrap(err, "failed to get access key id from aliyun credential")))
+		}
+		if ak == nil || strings.TrimSpace(*ak) == "" {
+			return minioCred.Value{}, recordFailure(merr.WrapErrServiceUnavailableMsg("aliyun credential returned empty access key id"))
+		}
 
-	sk, err := c.aliyunCreds.GetAccessKeySecret()
-	if err != nil {
-		return minioCred.Value{}, recordFailure(classifyFallbackSTSError(errors.Wrap(err, "failed to get access key secret from aliyun credential")))
-	}
-	if sk == nil || strings.TrimSpace(*sk) == "" {
-		return minioCred.Value{}, recordFailure(merr.WrapErrServiceUnavailableMsg("aliyun credential returned empty access key secret"))
-	}
+		sk, err := c.aliyunCreds.GetAccessKeySecret()
+		if err != nil {
+			return minioCred.Value{}, recordFailure(classifyFallbackSTSError(errors.Wrap(err, "failed to get access key secret from aliyun credential")))
+		}
+		if sk == nil || strings.TrimSpace(*sk) == "" {
+			return minioCred.Value{}, recordFailure(merr.WrapErrServiceUnavailableMsg("aliyun credential returned empty access key secret"))
+		}
 
-	securityToken, err := c.aliyunCreds.GetSecurityToken()
-	if err != nil {
-		return minioCred.Value{}, recordFailure(classifyFallbackSTSError(errors.Wrap(err, "failed to get security token from aliyun credential")))
+		securityToken, err := c.aliyunCreds.GetSecurityToken()
+		if err != nil {
+			return minioCred.Value{}, recordFailure(classifyFallbackSTSError(errors.Wrap(err, "failed to get security token from aliyun credential")))
+		}
+
+		akAfter, err := c.aliyunCreds.GetAccessKeyId()
+		if err != nil {
+			return minioCred.Value{}, recordFailure(classifyFallbackSTSError(errors.Wrap(err, "failed to verify access key id from aliyun credential")))
+		}
+		if akAfter == nil || *akAfter != *ak {
+			continue
+		}
+
+		ret := minioCred.Value{
+			AccessKeyID:     *ak,
+			SecretAccessKey: *sk,
+		}
+		c.akCache = *ak
+		if securityToken != nil {
+			ret.SessionToken = *securityToken
+		}
+		c.lastReloadFailed = false
+		c.lastError = nil
+		return ret, nil
 	}
-	ret.SecretAccessKey = *sk
-	c.akCache = *ak
-	if securityToken != nil {
-		ret.SessionToken = *securityToken
-	}
-	c.lastReloadFailed = false
-	c.lastError = nil
-	return ret, nil
+	return minioCred.Value{}, recordFailure(merr.WrapErrServiceUnavailableMsg("aliyun credential rotated concurrently during retrieval"))
 }
 
 // IsExpired always returns true so minio's Credentials.Get() calls Retrieve()
