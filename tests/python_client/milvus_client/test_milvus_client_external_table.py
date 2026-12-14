@@ -1895,9 +1895,10 @@ class TestMilvusClientExternalTableNullableScenarios(ExternalTableTestBase):
         target: test Parquet external table refresh and readback when List<Struct> has a nullable FixedSizeList vector child
         method: write a Parquet file containing List<Struct<label, emb, opt_emb>> where opt_emb is a nullable
                 FixedSizeList[16] with None entries; map either all struct children or omit opt_emb; refresh,
-                build indexes, load, query, and run element-level vector search on opt_emb when mapped
-        expected: refresh completes cleanly in both schema modes, null and non-null opt_emb entries round-trip
-                  accurately, and COSINE search on items[opt_emb] returns the matching non-null element
+                submit index creation requests, load, query, and run element-level vector search on opt_emb when mapped
+        expected: refresh completes cleanly in both schema modes, exact struct keys and null/non-null opt_emb entries
+                  round-trip accurately, and COSINE search on items[opt_emb] returns only the 4 non-null elements
+                  with expected scores
         """
         minio_client, cfg = minio_env
         client = self._client()
@@ -1926,7 +1927,6 @@ class TestMilvusClientExternalTableNullableScenarios(ExternalTableTestBase):
                 {"label": "e4", "emb": vec_2, "opt_emb": vec_2},
             ],
         }
-        null_opt_keys = {(0, 2), (1, 1)}
 
         struct_type = pa.struct(
             [
@@ -2012,17 +2012,21 @@ class TestMilvusClientExternalTableNullableScenarios(ExternalTableTestBase):
         rows_by_id = {row["id"]: row["items"] for row in rows}
         assert set(rows_by_id.keys()) == set(expected_items.keys())
 
+        expected_fields = {"label", "emb", "opt_emb"} if include_opt_emb else {"label", "emb"}
         for row_id, exp_list in expected_items.items():
             got_list = rows_by_id[row_id]
             assert len(got_list) == len(exp_list), f"row {row_id} struct length mismatch: {got_list}"
             for idx, (got, exp) in enumerate(zip(got_list, exp_list)):
+                assert set(got) == expected_fields, (
+                    f"row {row_id}[{idx}] unexpected struct keys: {set(got)} != {expected_fields}"
+                )
                 assert got["label"] == exp["label"], f"row {row_id}[{idx}] label mismatch"
                 assert np.allclose(got["emb"], exp["emb"]), f"row {row_id}[{idx}] emb mismatch"
                 if include_opt_emb:
                     if exp["opt_emb"] is None:
-                        assert got.get("opt_emb") is None, f"row {row_id}[{idx}] expected None opt_emb, got {got}"
+                        assert got["opt_emb"] is None, f"row {row_id}[{idx}] expected None opt_emb, got {got}"
                     else:
-                        assert got.get("opt_emb") is not None, f"row {row_id}[{idx}] unexpected None opt_emb"
+                        assert got["opt_emb"] is not None, f"row {row_id}[{idx}] unexpected None opt_emb"
                         assert np.allclose(got["opt_emb"], exp["opt_emb"]), f"row {row_id}[{idx}] opt_emb mismatch"
 
         if include_opt_emb:
@@ -2033,14 +2037,17 @@ class TestMilvusClientExternalTableNullableScenarios(ExternalTableTestBase):
                 anns_field="items[opt_emb]",
                 search_params={"metric_type": "COSINE", "params": {"ef": 32}},
                 output_fields=["id"],
-                limit=4,
+                limit=6,
             )[0]
             hits = search_res[0]
             assert len(hits) == 4, f"expected 4 non-null opt_emb hits, got {hits}"
             top_hit = hits[0]
             assert (top_hit["entity"]["id"], top_hit["offset"]) == (1, 0), f"unexpected top hit: {top_hit}"
             hit_keys = {(h["entity"]["id"], h["offset"]) for h in hits}
-            assert hit_keys.isdisjoint(null_opt_keys), f"null opt_emb element returned in search: {hits}"
+            assert hit_keys == {(0, 0), (0, 1), (1, 0), (2, 0)}, f"unexpected opt_emb search hit keys: {hits}"
+            assert [h["distance"] for h in hits] == pytest.approx([1.0, 0.0, 0.0, 0.0], abs=1e-5), (
+                f"unexpected opt_emb COSINE distances: {hits}"
+            )
 
 
 class TestMilvusClientExternalTableLargeFile(ExternalTableTestBase):
