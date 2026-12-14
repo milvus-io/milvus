@@ -1,4 +1,5 @@
 import fcntl
+import os
 import threading
 import time
 from collections import Counter
@@ -59,7 +60,9 @@ def _make_stub_delete_checker(milvus_client):
     dc.fail_records = []
     dc.error_messages = set()
     dc.error_message_samples = {}
-    dc.reset = Mock()
+    dc._stats_lock = threading.Lock()
+    dc._stats_epoch = 0
+    dc._run_generation = 0
     dc.milvus_client = milvus_client
     return dc
 
@@ -331,14 +334,21 @@ def test_delete_checker_shutdown_with_stalled_schema_lookup_timeout(monkeypatch)
         time.sleep(timeout)
         raise TimeoutError("describe_collection deadline exceeded")
 
+    query_results = [[], [{"int64": i} for i in range(1, 150)]]
     dc = _make_stub_delete_checker(
         SimpleNamespace(
-            query=Mock(return_value=[]),
+            query=Mock(side_effect=query_results),
             describe_collection=stalled_describe,
             insert=Mock(),
             delete=Mock(),
         )
     )
+
+    def delete_once_and_stop(**kwargs):
+        dc._keep_running = False
+        return {"delete_count": 2}
+
+    dc.milvus_client.delete.side_effect = delete_once_and_stop
 
     worker = threading.Thread(target=dc.keep_running, daemon=True)
     worker.start()
@@ -353,7 +363,79 @@ def test_delete_checker_shutdown_with_stalled_schema_lookup_timeout(monkeypatch)
     dc.milvus_client.insert.assert_not_called()
     dc.milvus_client.delete.assert_not_called()
     assert dc.milvus_client.query.call_count == 1
-    assert dc._fail == 1
+    assert dc._fail == 0
+
+    # Restarting the same checker after terminate() must start with clean stats (1/1 = 100%).
+    dc._keep_running = True
+    restarted_worker = threading.Thread(target=dc.keep_running, daemon=True)
+    restarted_worker.start()
+    restarted_worker.join(timeout=2.0)
+
+    assert not restarted_worker.is_alive()
+    assert dc.milvus_client.delete.call_count == 1
+    assert dc._succ == 1
+    assert dc._fail == 0
+    assert dc.succ_rate() == 1.0
+    assert dc.fail_records == []
+
+
+def test_delete_checker_late_query_timeout_after_terminate_does_not_pollute_next_run(monkeypatch):
+    monkeypatch.setattr(checker_mod, "timeout", 5)
+    monkeypatch.setattr(checker_mod, "query_timeout", 5)
+    monkeypatch.setattr(checker_mod.request_records, "insert", lambda *args, **kwargs: None)
+
+    query_started = threading.Event()
+    release_old_query = threading.Event()
+    query_calls = 0
+
+    def query_side_effect(**kwargs):
+        nonlocal query_calls
+        query_calls += 1
+        if query_calls == 1:
+            query_started.set()
+            assert release_old_query.wait(timeout=2.0)
+            raise TimeoutError("old query timed out after terminate")
+        return [{"int64": i} for i in range(1, 150)]
+
+    dc = _make_stub_delete_checker(
+        SimpleNamespace(
+            query=Mock(side_effect=query_side_effect),
+            insert=Mock(),
+            delete=Mock(),
+        )
+    )
+
+    def delete_once_and_stop(**kwargs):
+        dc._keep_running = False
+        return {"delete_count": 2}
+
+    dc.milvus_client.delete.side_effect = delete_once_and_stop
+
+    worker1 = threading.Thread(target=dc.keep_running, daemon=True)
+    worker1.start()
+    try:
+        assert query_started.wait(timeout=2.0)
+        dc.terminate()
+        # Start the next run before the old blocked query even finishes timing out.
+        dc._keep_running = True
+        worker2 = threading.Thread(target=dc.keep_running, daemon=True)
+        worker2.start()
+        worker2.join(timeout=2.0)
+        release_old_query.set()
+        worker1.join(timeout=2.0)
+    finally:
+        dc._keep_running = False
+        release_old_query.set()
+        worker1.join(timeout=2.0)
+
+    assert not worker1.is_alive()
+    assert not worker2.is_alive()
+    assert query_calls == 2
+    assert dc.milvus_client.delete.call_count == 1
+    assert dc._succ == 1
+    assert dc._fail == 0
+    assert dc.succ_rate() == 1.0
+    assert dc.fail_records == []
 
 
 def test_delete_checker_skips_refill_insert_when_terminated_during_schema_lookup(monkeypatch):
@@ -495,9 +577,13 @@ def test_recovery_continuation_unlink_keeps_lock_until_removed(monkeypatch, tmp_
     def spy_unlink(path_self, *args, **kwargs):
         nonlocal contended_during_unlink
         if path_self == journal_path:
-            # While the failed init is removing the empty journal, a second opener must still be blocked.
+            # While the failed init is removing the empty journal, both new openers
+            # (sidecar lock) and legacy writers (JSONL lock) must still be blocked.
             with pytest.raises(BlockingIOError):
                 rc_mod.RecoveryJournal(journal_path)
+            with journal_path.open("a+", encoding="utf-8") as legacy_file:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(legacy_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
             contended_during_unlink = True
         return orig_unlink(path_self, *args, **kwargs)
 
@@ -566,3 +652,100 @@ def test_recovery_journal_blocks_when_legacy_owner_locks_jsonl_file(tmp_path):
     # After the legacy owner releases the .jsonl lock, opening succeeds normally.
     reopened = rc_mod.RecoveryJournal(journal_path)
     reopened.close()
+
+
+def test_recovery_journal_failed_lock_preserves_legacy_writer_created_before_open(monkeypatch, tmp_path):
+    journal_path = tmp_path / f"{rc_mod.COLLECTION_PREFIX}LegacyRaceBeforeOpen01.jsonl"
+    legacy_payload = (
+        '{"kind":"header","version":1,"collection_id":1,"batch_size":1,"phase_batches":1}\n'
+        '{"kind":"attempt","batch":0,"rows":[]}\n'
+    )
+    orig_open = rc_mod.os.open
+    legacy_holder = []
+
+    def racing_open(path, flags, mode=0o777):
+        if path == journal_path and (flags & os.O_EXCL) and not legacy_holder:
+            # Simulate a legacy writer creating, locking, and writing right before O_CREAT|O_EXCL.
+            legacy_file = journal_path.open("a+", encoding="utf-8")
+            fcntl.flock(legacy_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            legacy_file.write(legacy_payload)
+            legacy_file.flush()
+            legacy_holder.append(legacy_file)
+        return orig_open(path, flags, mode)
+
+    monkeypatch.setattr(rc_mod.os, "open", racing_open)
+    try:
+        with pytest.raises(BlockingIOError):
+            rc_mod.RecoveryJournal(journal_path)
+        assert journal_path.exists()
+        assert journal_path.read_text(encoding="utf-8") == legacy_payload
+    finally:
+        for handle in legacy_holder:
+            handle.close()
+
+
+def test_recovery_journal_failed_lock_after_exclusive_create_preserves_legacy_writer(monkeypatch, tmp_path):
+    journal_path = tmp_path / f"{rc_mod.COLLECTION_PREFIX}LegacyRaceAfterCreate01.jsonl"
+    legacy_payload = (
+        '{"kind":"header","version":1,"collection_id":1,"batch_size":1,"phase_batches":1}\n'
+        '{"kind":"attempt","batch":0,"rows":[]}\n'
+    )
+    orig_flock = rc_mod.fcntl.flock
+    legacy_holder = []
+
+    def racing_flock(file_obj, operation):
+        if (
+            not legacy_holder
+            and journal_path.exists()
+            and os.fstat(file_obj.fileno()).st_ino == journal_path.stat().st_ino
+        ):
+            # Simulate a legacy writer locking and writing to the newly created JSONL file before our flock.
+            legacy_file = journal_path.open("a+", encoding="utf-8")
+            orig_flock(legacy_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            legacy_file.write(legacy_payload)
+            legacy_file.flush()
+            legacy_holder.append(legacy_file)
+        return orig_flock(file_obj, operation)
+
+    monkeypatch.setattr(rc_mod.fcntl, "flock", racing_flock)
+    try:
+        with pytest.raises(BlockingIOError):
+            rc_mod.RecoveryJournal(journal_path)
+        assert journal_path.exists()
+        assert journal_path.read_text(encoding="utf-8") == legacy_payload
+    finally:
+        for handle in legacy_holder:
+            handle.close()
+
+
+def test_recovery_journal_close_unlink_skips_replaced_inode(tmp_path):
+    journal_path = tmp_path / f"{rc_mod.COLLECTION_PREFIX}ReplacedInode01.jsonl"
+    replacement_payload = '{"kind":"header","version":1,"collection_id":99,"batch_size":1,"phase_batches":1}\n'
+    journal = rc_mod.RecoveryJournal(journal_path)
+    try:
+        # Externally swap journal_path to a new inode while journal still holds the original fd.
+        journal_path.unlink()
+        journal_path.write_text(replacement_payload, encoding="utf-8")
+    finally:
+        journal.close(unlink=True)
+
+    assert journal_path.exists()
+    assert journal_path.read_text(encoding="utf-8") == replacement_payload
+
+
+def test_recovery_continuation_schema_error_leaves_no_empty_journal(monkeypatch, tmp_path):
+    monkeypatch.setattr(rc_mod, "DEFAULT_ARTIFACT_DIR", tmp_path)
+
+    def fail_collection_schema(*args, **kwargs):
+        raise ValueError("invalid schema")
+
+    monkeypatch.setattr(rc_mod, "CollectionSchema", fail_collection_schema)
+
+    name = f"{rc_mod.COLLECTION_PREFIX}SchemaFail01"
+    journal_path = tmp_path / f"{name}.jsonl"
+    lock_path = tmp_path / f"{name}.jsonl.lock"
+    with pytest.raises(ValueError, match="invalid schema"):
+        rc_mod.RecoveryContinuationChecker(collection_name=name, resume=False)
+
+    assert not journal_path.exists()
+    assert not lock_path.exists()

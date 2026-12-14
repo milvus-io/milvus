@@ -41,26 +41,58 @@ class RecoveryJournal:
         self.lock_path = self.path.with_name(f"{self.path.name}.lock")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.lock_file = self.lock_path.open("a+", encoding="utf-8")
+        self.file = None
+        self.created = False
+        self._jsonl_locked = False
         try:
             fcntl.flock(self.lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self.created = not self.path.exists()
-            self.file = self.path.open("a+", encoding="utf-8")
+            self.file, self.created = self._open_journal_file()
             try:
                 fcntl.flock(self.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self._jsonl_locked = True
                 self.file.seek(0)
                 self.records = [json.loads(line) for line in self.file]
             except BaseException:
-                self.file.close()
-                if self.created:
-                    self.path.unlink(missing_ok=True)
+                try:
+                    if self._jsonl_locked:
+                        self._unlink_if_owned_empty()
+                finally:
+                    self.file.close()
                 raise
         except BaseException:
             self.lock_file.close()
             raise
 
+    def _open_journal_file(self):
+        flags = os.O_RDWR | os.O_APPEND
+        try:
+            fd = os.open(self.path, flags | os.O_CREAT | os.O_EXCL, 0o666)
+            created = True
+        except FileExistsError:
+            fd = os.open(self.path, flags | os.O_CREAT, 0o666)
+            created = False
+        try:
+            return os.fdopen(fd, "a+", encoding="utf-8"), created
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def _unlink_if_owned_empty(self):
+        if not self.created or not self._jsonl_locked or self.file is None or self.file.closed or self.lock_file.closed:
+            return
+        fd_stat = os.fstat(self.file.fileno())
+        if fd_stat.st_size != 0:
+            return
+        try:
+            path_stat = os.lstat(self.path)
+        except FileNotFoundError:
+            return
+        if path_stat.st_dev == fd_stat.st_dev and path_stat.st_ino == fd_stat.st_ino:
+            self.path.unlink(missing_ok=True)
+
     @property
     def is_closed(self):
-        return self.file.closed and self.lock_file.closed
+        return (self.file is None or self.file.closed) and self.lock_file.closed
 
     def append(self, kind, **values):
         record = {"kind": kind, "time": time.time(), **values}
@@ -81,13 +113,15 @@ class RecoveryJournal:
 
     def close(self, unlink=False):
         try:
-            if not self.file.closed:
-                self.file.close()
-            if unlink and not self.lock_file.closed:
-                self.path.unlink(missing_ok=True)
+            if unlink:
+                self._unlink_if_owned_empty()
         finally:
-            if not self.lock_file.closed:
-                self.lock_file.close()
+            try:
+                if self.file is not None and not self.file.closed:
+                    self.file.close()
+            finally:
+                if not self.lock_file.closed:
+                    self.lock_file.close()
 
 
 class RecoveryContinuationChecker(Checker):
@@ -97,10 +131,6 @@ class RecoveryContinuationChecker(Checker):
         name = collection_name or cf.gen_unique_str(COLLECTION_PREFIX)
         if not is_recovery_collection(name) or not name.replace("_", "").isalnum():
             raise ValueError(f"Use an exclusive collection starting with {COLLECTION_PREFIX}")
-        journal_path = Path(DEFAULT_ARTIFACT_DIR) / f"{name}.jsonl"
-        self.journal = RecoveryJournal(journal_path)
-        wrote_header = False
-        self.fatal_error = None
         schema = CollectionSchema(
             [
                 FieldSchema("id", DataType.INT64, is_primary=True, auto_id=False),
@@ -110,6 +140,10 @@ class RecoveryContinuationChecker(Checker):
             ],
             enable_dynamic_field=False,
         )
+        journal_path = Path(DEFAULT_ARTIFACT_DIR) / f"{name}.jsonl"
+        self.journal = RecoveryJournal(journal_path)
+        wrote_header = False
+        self.fatal_error = None
         try:
             if resume and not self.journal.events("header"):
                 raise AssertionError("Cannot resume recovery workload without its original input journal")
