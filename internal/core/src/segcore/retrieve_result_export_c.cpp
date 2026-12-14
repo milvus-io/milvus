@@ -17,6 +17,7 @@
 #include <folly/CancellationToken.h>
 #include <folly/ScopeGuard.h>
 
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
@@ -188,7 +189,58 @@ BuildRetrieveFieldsBatch(
         arrow::schema(std::move(fields)), total_rows, std::move(arrays));
 }
 
+void
+AddFieldEstimate(int64_t& estimated_size,
+                 SegmentInternalInterface* segment,
+                 const milvus::query::RetrievePlan* plan,
+                 int64_t row_count) {
+    auto row_size = segment->get_fields_avg_size(plan->field_ids_);
+    if (row_size > 0 &&
+        row_count >
+            (std::numeric_limits<int64_t>::max() - estimated_size) / row_size) {
+        ThrowInfo(milvus::InvalidParameter,
+                  "estimated query output size exceeds int64 range");
+    }
+    estimated_size += row_size * row_count;
+}
+
+void
+CheckOutputSize(int64_t estimated_size, int64_t max_output_size) {
+    if (estimated_size > max_output_size) {
+        ThrowInfo(milvus::InvalidParameter,
+                  "estimated query output size {} exceeds remaining "
+                  "output byte budget {}",
+                  estimated_size,
+                  max_output_size);
+    }
+}
+
 }  // namespace
+
+CStatus
+CheckRetrieveFieldBudget(CSegmentInterface* segments,
+                         const int64_t* row_counts,
+                         int64_t num_segments,
+                         CRetrievePlan c_plan,
+                         int64_t max_output_size) {
+    try {
+        AssertInfo(c_plan && segments && row_counts,
+                   "missing retrieve budget input");
+        AssertInfo(num_segments > 0 && max_output_size >= 0,
+                   "invalid retrieve budget input");
+        auto* plan = static_cast<milvus::query::RetrievePlan*>(c_plan);
+        int64_t estimated_size = 0;
+        for (int64_t i = 0; i < num_segments; ++i) {
+            AssertInfo(segments[i] && row_counts[i] >= 0,
+                       "invalid selected segment");
+            auto* segment = static_cast<SegmentInternalInterface*>(segments[i]);
+            AddFieldEstimate(estimated_size, segment, plan, row_counts[i]);
+        }
+        CheckOutputSize(estimated_size, max_output_size);
+        return milvus::SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
 
 CStatus
 FillRetrieveFieldsOrdered(CSegmentInterface* segments,
@@ -264,17 +316,13 @@ FillRetrieveFieldsOrdered(CSegmentInterface* segments,
                     continue;
                 }
                 milvus::futures::throwIfCancelled(cancel_token);
-                estimated_size +=
-                    selected.segment->get_fields_avg_size(plan->field_ids_) *
-                    static_cast<int64_t>(selected.segment_offsets.size());
+                AddFieldEstimate(
+                    estimated_size,
+                    selected.segment,
+                    plan,
+                    static_cast<int64_t>(selected.segment_offsets.size()));
             }
-            if (estimated_size > max_output_size) {
-                ThrowInfo(milvus::InvalidParameter,
-                          "estimated query output size {} exceeds remaining "
-                          "output byte budget {}",
-                          estimated_size,
-                          max_output_size);
-            }
+            CheckOutputSize(estimated_size, max_output_size);
 
             auto dynamic_field_id = plan->schema_->get_dynamic_field_id();
 

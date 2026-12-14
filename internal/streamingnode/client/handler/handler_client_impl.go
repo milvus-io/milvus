@@ -26,7 +26,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
-	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -46,31 +45,6 @@ type handlerClientImpl struct {
 	rebalanceTrigger           types.AssignmentRebalanceTrigger
 	newProducer                func(ctx context.Context, opts *producer.ProducerOptions, handler streamingpb.StreamingNodeHandlerServiceClient) (Producer, error)
 	newConsumer                func(ctx context.Context, opts *consumer.ConsumerOptions, handlerClient streamingpb.StreamingNodeHandlerServiceClient) (Consumer, error)
-}
-
-// GetLatestMVCCTimestampIfLocal gets the latest mvcc timestamp of the vchannel.
-func (hc *handlerClientImpl) GetLatestMVCCTimestampIfLocal(ctx context.Context, vchannel string) (uint64, error) {
-	if !hc.lifetime.Add(typeutil.LifetimeStateWorking) {
-		return 0, ErrClientClosed
-	}
-	defer hc.lifetime.Done()
-
-	pchannel := funcutil.ToPhysicalChannel(vchannel)
-	// Get current assignment of pchannel.
-	assign := hc.watcher.Get(ctx, pchannel)
-	if assign == nil {
-		return 0, ErrClientAssignmentNotReady
-	}
-
-	// Get the wal at local registry.
-	w, err := registry.GetLocalAvailableWAL(assign.Channel)
-	if err != nil {
-		return 0, err
-	}
-	if w.Channel().AccessMode != types.AccessModeRW {
-		return 0, ErrReadOnlyWAL
-	}
-	return w.GetLatestMVCCTimestamp(ctx, vchannel)
 }
 
 // GetReplicateCheckpoint gets the replicate checkpoint of the wal.
@@ -153,37 +127,6 @@ func (hc *handlerClientImpl) GetSalvageCheckpoint(ctx context.Context, pchannel 
 		return nil, nil
 	}
 	return cps.([]*wal.ReplicateCheckpoint), nil
-}
-
-// PrepareReleaseManualFlushIfLocal appends a normal ManualFlush and prepares local growing-source retention if the WAL is local.
-func (hc *handlerClientImpl) PrepareReleaseManualFlushIfLocal(ctx context.Context, collectionID int64, vchannel string, releaseSegmentIDs []int64) (bool, error) {
-	if !hc.lifetime.Add(typeutil.LifetimeStateWorking) {
-		return false, ErrClientClosed
-	}
-	defer hc.lifetime.Done()
-
-	pchannel := funcutil.ToPhysicalChannel(vchannel)
-	assign := hc.watcher.Get(ctx, pchannel)
-	for assign == nil {
-		if err := hc.watcher.Watch(ctx, pchannel, nil); err != nil {
-			return false, err
-		}
-		assign = hc.watcher.Get(ctx, pchannel)
-	}
-
-	w, err := registry.GetLocalAvailableWAL(assign.Channel)
-	if err != nil {
-		return false, err
-	}
-	if w.Channel().AccessMode != types.AccessModeRW {
-		return false, ErrReadOnlyWAL
-	}
-
-	preparer, err := registry.GetLocalReleaseManualFlushPreparer()
-	if err != nil {
-		return false, err
-	}
-	return preparer.PrepareReleaseManualFlush(ctx, assign.Channel, collectionID, vchannel, releaseSegmentIDs)
 }
 
 // GetWALMetricsIfLocal gets the metrics of the local wal.
@@ -344,8 +287,7 @@ func (hc *handlerClientImpl) createHandlerAfterStreamingNodeReady(ctx context.Co
 
 			// Check if the error is permanent failure until new assignment.
 			if assign != nil && isPermanentFailureUntilNewAssignment(err) {
-				// Reporting is best effort. A missing coordinator must not block
-				// retrying against the next session-advertised writer.
+				// A control-plane hint must not block discovery of the next writer.
 				reportCtx, cancel := context.WithTimeout(ctx, backoff.InitialInterval)
 				reportErr := hc.rebalanceTrigger.ReportAssignmentError(reportCtx, assign.Channel, err)
 				cancel()
@@ -405,10 +347,8 @@ func (hc *handlerClientImpl) waitForNextBackoff(ctx context.Context, pchannel st
 // Close closes the handler client.
 func (hc *handlerClientImpl) Close() {
 	hc.lifetime.SetState(typeutil.LifetimeStateStopped)
-	// Owners close resumable clients before joining physical stream acquisition.
-	hc.lifetime.Wait()
-
 	hc.watcher.Close()
+	hc.lifetime.Wait()
 	hc.service.Close()
 	hc.rb.Close()
 }

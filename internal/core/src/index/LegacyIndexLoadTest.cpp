@@ -14,6 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "storage/AsyncLoadExecutor.h"
 #include "index/test_utils/IndexCacheTestUtils.h"
 
 #include <gtest/gtest.h>
@@ -152,7 +153,7 @@ class LegacyIndexLoadTest : public ::testing::Test {
     TearDown() override {
         auto& admission = storage::LoadAdmissionController::GetInstance();
         const bool released =
-            admission.TryAcquire({1, 4}, storage::LoadAdmissionPriority::High);
+            admission.TryAcquire({1, 4}, storage::LoadSchedulingPriority::High);
         EXPECT_TRUE(released);
         if (released)
             admission.Release({1, 4});
@@ -194,8 +195,7 @@ class LegacyIndexLoadTest : public ::testing::Test {
     T
     Run(folly::coro::Task<T> task) {
         return folly::coro::blockingWait(folly::coro::co_withExecutor(
-            storage::ResolveAsyncLoadExecutor(
-                {}, proto::common::LoadPriority::HIGH),
+            storage::ResolveLoadExecutor({}, proto::common::LoadPriority::HIGH),
             std::move(task)));
     }
     uint64_t
@@ -628,7 +628,7 @@ TEST_F(LegacyIndexLoadTest, SyncMaterializationWritesDirectlyToTarget) {
     }
 }
 
-TEST_F(LegacyIndexLoadTest, SyncMaterializationUsesWritePermitAndDirectIO) {
+TEST_F(LegacyIndexLoadTest, SyncMaterializationUsesDirectIO) {
     context_.use_async_load = false;
     FILE_SLICE_SIZE.store(128 * 1024);
     auto manager = std::make_shared<CountingLegacyChunkManager>(
@@ -657,8 +657,6 @@ TEST_F(LegacyIndexLoadTest, SyncMaterializationUsesWritePermitAndDirectIO) {
     for (const int mode : {0, 1, 2}) {
         SCOPED_TRACE(mode);
         const auto target = staging_ + "/combined";
-        auto permit =
-            storage::LocalFileIOPool::GetInstance().AcquireWritePermit();
         std::promise<void> read_started;
         std::once_flag first_read;
         manager->after_read = [&](const auto&) {
@@ -672,12 +670,8 @@ TEST_F(LegacyIndexLoadTest, SyncMaterializationUsesWritePermitAndDirectIO) {
             else
                 source.ReadEntriesToLocalDir({"a", "b"}, staging_);
         });
-        auto release = folly::makeGuard([&] { permit = {}; });
         EXPECT_EQ(read_started.get_future().wait_for(std::chrono::seconds(5)),
                   std::future_status::ready);
-        EXPECT_EQ(write.wait_for(std::chrono::milliseconds(30)),
-                  std::future_status::timeout);
-        permit = {};
         write.get();
         manager->after_read = {};
         if (mode == 2) {
@@ -851,7 +845,7 @@ TEST_F(LegacyIndexLoadTest, SyncEnvelopeBypassesPayloadAdmission) {
     auto& budget = storage::LoadAdmissionController::GetInstance();
     auto lease = Run([&]() -> folly::coro::Task<storage::LoadAdmissionLease> {
         co_return co_await budget.AcquireAsync(
-            {1, 4}, storage::LoadAdmissionPriority::High);
+            {1, 4}, storage::LoadSchedulingPriority::High);
     }());
     manager->whole_reads = 0;
     auto load = std::async(std::launch::async,
@@ -881,7 +875,7 @@ TEST_F(LegacyIndexLoadTest, AsyncEnvelopeOpenWaitsForSharedSlots) {
     auto& budget = storage::LoadAdmissionController::GetInstance();
     auto lease = Run([&]() -> folly::coro::Task<storage::LoadAdmissionLease> {
         co_return co_await budget.AcquireAsync(
-            {1, 4}, storage::LoadAdmissionPriority::High);
+            {1, 4}, storage::LoadSchedulingPriority::High);
     }());
     folly::CancellationSource cancel;
     source->SetLoadContext(proto::common::LoadPriority::HIGH,
@@ -2190,7 +2184,7 @@ TEST_F(LegacyIndexLoadTest,
     std::promise<void> entered;
     std::promise<void> release;
     auto released = release.get_future();
-    storage::ResolveAsyncLoadExecutor({}, proto::common::LoadPriority::HIGH)
+    storage::ResolveLoadExecutor({}, proto::common::LoadPriority::HIGH)
         ->add([&] {
             entered.set_value();
             released.wait();

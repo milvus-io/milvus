@@ -90,7 +90,7 @@ type Server struct {
 
 // NewServer create a new StreamingNode server.
 func NewServer(ctx context.Context, f dependency.Factory) (*Server, error) {
-	ctx1, cancel := context.WithCancel(ctx)
+	ctx1, cancel := context.WithCancel(ctx) //nolint:gosec // cancel is stored in Server and called on Stop()
 	return &Server{
 		stopOnce:       sync.Once{},
 		factory:        f,
@@ -141,15 +141,17 @@ func (s *Server) Stop() (err error) {
 
 // stop stops the server.
 func (s *Server) stop() {
-	s.componentState.OnStopping()
-
-	mlog.Info(context.TODO(), "streamingnode stop", mlog.String("Address", s.listener.Address()))
-
-	// Unregister current server from etcd.
-	mlog.Info(context.TODO(), "streamingnode unregister session from etcd...")
-	if err := s.session.GoingStop(); err != nil {
-		mlog.Warn(context.TODO(), "streamingnode unregister session failed", mlog.Err(err))
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), paramtable.Get().CommonCfg.GracefulStopTimeout.GetAsDuration(time.Second))
+	defer cancel()
+	mlog.Info(ctx, "requesting WAL replica migration before StreamingNode shutdown", mlog.String("address", s.listener.Address()))
+	err := retry.Do(ctx, func() error { return s.session.GoingStopWithContext(ctx) }, retry.AttemptAlways())
+	if err == nil {
+		err = s.streamingnode.WaitForWALMigration(ctx)
 	}
+	if err != nil {
+		mlog.Warn(ctx, "WAL migration did not finish before StreamingNode shutdown", mlog.Err(err))
+	}
+	s.componentState.OnStopping()
 
 	// Stop StreamingNode service.
 	mlog.Info(context.TODO(), "streamingnode stop service...")
@@ -262,7 +264,6 @@ func (s *Server) initSession() error {
 	if err := s.session.Init(typeutil.StreamingNodeRole, s.listener.Address(), false); err != nil {
 		return merr.Wrap(err, "StreamingNode init session failed")
 	}
-	s.session.WAL = &sessionutil.WALRoutes{}
 	// Record the session so that the supervisor process (--run-with-subprocess) removes it as soon as
 	// this process exits abnormally. Otherwise the streamingnode session lingers until its lease
 	// expires, and every WAL owned by this node stays unavailable for up to common.session.ttl.

@@ -242,13 +242,13 @@ type restoreLocalIndexCopier struct {
 	removeBeforeCopy string
 }
 
-func (copier restoreLocalIndexCopier) CopyCrossBucket(ctx context.Context, _, source, _, target string) error {
+func (copier restoreLocalIndexCopier) Copy(ctx context.Context, source, target string) error {
 	if source == copier.removeBeforeCopy {
 		if err := copier.Remove(ctx, source); err != nil {
 			return err
 		}
 	}
-	return copier.Copy(ctx, source, target)
+	return copier.LocalChunkManager.Copy(ctx, source, target)
 }
 
 func TestRestoreRebuildsLegacyRowDomainIndex(t *testing.T) {
@@ -361,7 +361,7 @@ func TestRestoreRebuildsLegacyRowDomainIndex(t *testing.T) {
 			}
 			copyFiles := func(removeBeforeCopy string) (*datapb.CopySegmentResult, []string, error) {
 				copier := restoreLocalIndexCopier{LocalChunkManager: cm, removeBeforeCopy: removeBeforeCopy}
-				return importv2.CopySegmentAndIndexFiles(ctx, make(chan struct{}, 2), cm, cfg, cfg, copier, "", "",
+				return importv2.CopySegmentAndIndexFiles(ctx, make(chan struct{}, 2), cm, cfg, cfg, storage.NewObjectStore(copier), "", "",
 					request.GetSources()[0], target, nil)
 			}
 			_, _, err = copyFiles(dataFile)

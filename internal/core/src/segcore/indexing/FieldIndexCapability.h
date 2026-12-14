@@ -99,8 +99,8 @@ struct IndexCapabilityEntry {
     // Non-JSON entries keep UNKNOWN.
     JsonCastType json_cast_type{JsonCastType::UNKNOWN};
 
-    // "inverted" / "bitmap" / "sort" / "marisa" / "fmindex" / "text" /
-    // "ngram" / "rtree" ... — the canonical registry key.
+    // "inverted" / "bitmap" / "sort" / "marisa" / "fmindex" / "bsi" /
+    // "text" / "ngram" / "rtree" ... — the canonical registry key.
     std::string family;
 
     // The value type indexed by the reader. ARRAY uses its element type; a JSON

@@ -95,6 +95,16 @@ InitS3CrtQueueSizes(uint32_t crt_queue_sizes) {
 }
 
 CStatus
+InitAzureForceFlatNamespace(bool enabled) {
+    try {
+        milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+            .SetAzureForceFlatNamespace(enabled);
+        return milvus::SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+CStatus
 InitMmapManager(CMmapConfig c_mmap_config) {
     try {
         milvus::storage::MmapConfig mmap_config;

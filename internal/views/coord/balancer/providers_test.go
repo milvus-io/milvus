@@ -58,12 +58,12 @@ func TestBalancerConsumesRealDataViewManager(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, store.Put(ctx, &loadmgr.LoadConfig{
 		CollectionID: 1, PartitionIDs: []int64{100},
-		Replicas: []*loadmgr.ReplicaAssignment{{ReplicaID: 10}},
+		Replicas: []*loadmgr.ReplicaAssignment{{ReplicaID: 10, ResourceGroup: "rg1"}},
 	}))
 	// Use real replaying source hooks; mock only the node source boundary.
 	nodes := &testNodePublisher{}
 	nodePatch := mockey.Mock((*testNodePublisher).RegisterNodeListener).To(func(_ *testNodePublisher, listener balancercache.NodeListener) func() {
-		listener(1, &NodeInfo{NodeID: 1, Alive: true})
+		listener(1, &NodeInfo{NodeID: 1, Alive: true, ResourceGroup: "rg1"})
 		return func() {}
 	}).Build()
 	t.Cleanup(func() { nodePatch.UnPatch() })

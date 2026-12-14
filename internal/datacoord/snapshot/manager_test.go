@@ -55,8 +55,10 @@ import (
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
+	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	internaltypes "github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -2375,7 +2377,13 @@ func TestSnapshotManager_RestoreIndexes_FMINDEXNilVersionManager(t *testing.T) {
 	mockBroker := broker.NewMockBroker(t)
 
 	sm := NewSnapshotManager(
-		meta.NewMetaWithCollections(&meta.CollectionInfo{ID: collectionID, DatabaseName: "default"}),
+		meta.NewMetaWithCollections(&meta.CollectionInfo{
+			ID:           collectionID,
+			DatabaseName: "default",
+			Schema: &schemapb.CollectionSchema{
+				Fields: []*schemapb.FieldSchema{{FieldID: 101, Name: "text", DataType: schemapb.DataType_VarChar}},
+			},
+		}),
 		nil,
 		nil,
 		mockAllocator,
@@ -2405,6 +2413,86 @@ func TestSnapshotManager_RestoreIndexes_FMINDEXNilVersionManager(t *testing.T) {
 
 	assert.ErrorIs(t, err, merr.ErrServiceNotReady)
 	assert.False(t, broadcasterCalled)
+}
+
+func TestSnapshotManager_RestoreIndexes_MultiIndexPerFieldGate(t *testing.T) {
+	ctx := context.Background()
+	const collectionID = int64(100)
+
+	newSM := func(t *testing.T) *Manager {
+		mockBroker := broker.NewMockBroker(t)
+		mockAllocator := allocator.NewMockAllocator(t)
+		mockAllocator.EXPECT().AllocID(mock.Anything).Return(int64(1001), nil).Maybe()
+		catalog := catalogmocks.NewDataCoordCatalog(t)
+		metaStore := metacache.NewMetaStore(catalog)
+		metaStore.PutCollection(&metacache.CollectionInfo{
+			ID:           collectionID,
+			DatabaseName: "default",
+			Schema: &schemapb.CollectionSchema{
+				Fields: []*schemapb.FieldSchema{{FieldID: 101, Name: "scalar", DataType: schemapb.DataType_Int64}},
+			},
+		})
+		return NewSnapshotManager(&meta.Meta{MetaStore: metaStore}, nil, nil, mockAllocator, nil, mockBroker, nil, nil)
+	}
+
+	// a snapshot that carries two indexes on one field: the same gate CreateIndex
+	// applies has to hold here, or a restore would hand a segment with two indexes on
+	// one field to a QueryNode that cannot load it
+	twoIndexes := &snapshotstorage.SnapshotData{
+		Indexes: []*indexpb.IndexInfo{
+			{IndexName: "scalar_inverted", FieldID: 101, IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "INVERTED"}}},
+			{IndexName: "scalar_bitmap", FieldID: 101, IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "BITMAP"}}},
+		},
+	}
+	broadcasterCalled := false
+	startBroadcaster := func(context.Context, int64, string) (broadcaster.BroadcastAPI, error) {
+		broadcasterCalled = true
+		return nil, merr.WrapErrServiceInternal("fixture stops the restore here")
+	}
+
+	t.Run("pending software upgrade gate (auto) refuses the restore as invalid", func(t *testing.T) {
+		setMultiScalarIndex(t, "auto")
+		broadcasterCalled = false
+		sm := newSM(t)
+		err := sm.RestoreIndexes(ctx, twoIndexes, collectionID, startBroadcaster, "snapshot")
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Contains(t, err.Error(), "creating multiple indexes on same field is not supported")
+		assert.False(t, broadcasterCalled, "must be refused before broadcasting")
+	})
+
+	t.Run("switch off refuses the restore the way it always did", func(t *testing.T) {
+		setMultiScalarIndex(t, "false")
+		broadcasterCalled = false
+		sm := newSM(t)
+		err := sm.RestoreIndexes(ctx, twoIndexes, collectionID, startBroadcaster, "snapshot")
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Contains(t, err.Error(), "creating multiple indexes on same field is not supported")
+		assert.False(t, broadcasterCalled, "must be refused before broadcasting")
+	})
+
+	t.Run("switch on allows the restore past the gate", func(t *testing.T) {
+		setMultiScalarIndex(t, "true")
+		broadcasterCalled = false
+		sm := newSM(t)
+		err := sm.RestoreIndexes(ctx, twoIndexes, collectionID, startBroadcaster, "snapshot")
+		assert.True(t, broadcasterCalled)
+		assert.NotErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.NotErrorIs(t, err, merr.ErrServiceNotReady)
+	})
+
+	t.Run("a single index per field is never gated", func(t *testing.T) {
+		setMultiScalarIndex(t, "false")
+		sm := newSM(t)
+		broadcasterCalled = false
+		err := sm.RestoreIndexes(ctx, &snapshotstorage.SnapshotData{
+			Indexes: []*indexpb.IndexInfo{
+				{IndexName: "scalar_inverted", FieldID: 101, IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "INVERTED"}}},
+			},
+		}, collectionID, startBroadcaster, "snapshot")
+		assert.True(t, broadcasterCalled)
+		assert.NotErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.NotErrorIs(t, err, merr.ErrServiceNotReady)
+	})
 }
 
 // --- Test ReadSnapshotData ---
@@ -3849,7 +3937,7 @@ func TestSnapshotExportManager_ExecutesAndPublishesDurableResult(t *testing.T) {
 	}}
 	clearSegmentNonInsertFiles(snapshot.Segments[0])
 
-	copier := newSnapshotExporterCopierMock(t, func(copyCtx context.Context, _, src, _, dst string) error {
+	targetStore := newSnapshotExporterStoreMock(t, func(copyCtx context.Context, _, src, _, dst string) error {
 		data, err := sourceCM.Read(copyCtx, src)
 		if err != nil {
 			return err
@@ -3860,7 +3948,7 @@ func TestSnapshotExportManager_ExecutesAndPublishesDurableResult(t *testing.T) {
 		ForeignBucket:        "target-bucket",
 		ForeignCM:            targetCM,
 		ForeignStorageConfig: &indexpb.StorageConfig{},
-		Copier:               copier,
+		TargetStore:          targetStore,
 	}, nil).Build()
 	defer mockResolve.UnPatch()
 	mockRead := mockey.Mock((*Manager).ReadSnapshotData).Return(snapshot, nil).Build()
@@ -3959,7 +4047,7 @@ func TestSnapshotExportManager_ReplaysGenerationAfterWorkerLoss(t *testing.T) {
 	var phase atomic.Int32
 	var firstPhaseCalls atomic.Int32
 	var recoveryCalls atomic.Int32
-	targetStore := newSnapshotExporterCopierMock(t, func(copyCtx context.Context, _, src, _, dst string) error {
+	targetStore := newSnapshotExporterStoreMock(t, func(copyCtx context.Context, _, src, _, dst string) error {
 		if phase.Load() == 0 {
 			if firstPhaseCalls.Add(1) == 1 {
 				data, err := sourceCM.Read(copyCtx, src)
@@ -3987,7 +4075,7 @@ func TestSnapshotExportManager_ReplaysGenerationAfterWorkerLoss(t *testing.T) {
 		ForeignBucket:        "target-bucket",
 		ForeignCM:            targetCM,
 		ForeignStorageConfig: &indexpb.StorageConfig{},
-		Copier:               targetStore,
+		TargetStore:          targetStore,
 	}, nil).Build().UnPatch()
 	defer mockey.Mock((*Manager).ReadSnapshotData).Return(snapshot, nil).Build().UnPatch()
 
@@ -4225,7 +4313,7 @@ func TestSnapshotExportManager_TimeoutStopsLateCopyCheckpoint(t *testing.T) {
 
 	copyStarted := make(chan struct{})
 	releaseCopy := make(chan struct{})
-	copier := newSnapshotExporterCopierMock(t, func(_ context.Context, _, src, _, dst string) error {
+	targetStore := newSnapshotExporterStoreMock(t, func(_ context.Context, _, src, _, dst string) error {
 		if src == sourcePath {
 			close(copyStarted)
 			<-releaseCopy
@@ -4240,7 +4328,7 @@ func TestSnapshotExportManager_TimeoutStopsLateCopyCheckpoint(t *testing.T) {
 		ForeignBucket:        "target-bucket",
 		ForeignCM:            targetCM,
 		ForeignStorageConfig: &indexpb.StorageConfig{},
-		Copier:               copier,
+		TargetStore:          targetStore,
 	}, nil).Build()
 	defer mockResolve.UnPatch()
 	mockRead := mockey.Mock((*Manager).ReadSnapshotData).Return(snapshot, nil).Build()
@@ -8640,4 +8728,200 @@ func TestSnapshotExportInspector_TerminalTransitionDuringScan(t *testing.T) {
 	require.True(t, confirmed)
 	saved, _ := meta.GetJob(1)
 	require.Zero(t, saved.copyTasks[0].NodeId)
+}
+
+// setMultiScalarIndex flips dataCoord.index.multiScalarIndex.enable for the duration of a test.
+func setMultiScalarIndex(t *testing.T, value string) {
+	t.Helper()
+	orig := paramtable.Get().DataCoordCfg.MultiScalarIndexEnable.SwapTempValue(value)
+	t.Cleanup(func() {
+		paramtable.Get().DataCoordCfg.MultiScalarIndexEnable.SwapTempValue(orig)
+	})
+}
+
+func TestSnapshotManager_PrepareRestoredIndex_RejectsRetiredLegacyAliases(t *testing.T) {
+	ctx := context.Background()
+	mockAllocator := allocator.NewMockAllocator(t)
+	mockAllocator.EXPECT().AllocID(mock.Anything).Return(int64(1001), nil).Times(2)
+	sm := &Manager{Allocator: mockAllocator}
+	schema := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 101, Name: "num", DataType: schemapb.DataType_Int64},
+			{FieldID: 102, Name: "str", DataType: schemapb.DataType_VarChar},
+		},
+	}
+
+	for _, tc := range []struct {
+		fieldID   int64
+		indexName string
+		indexType string
+	}{
+		{fieldID: 101, indexName: "legacy_sort", indexType: "Asceneding"},
+		{fieldID: 102, indexName: "legacy_trie", indexType: "marisa-trie"},
+	} {
+		_, err := sm.prepareRestoredIndex(ctx, schema, 100, &indexpb.IndexInfo{
+			FieldID:   tc.fieldID,
+			IndexName: tc.indexName,
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: tc.indexType},
+			},
+		})
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid, tc.indexType)
+	}
+}
+
+func TestCreateRestoreJob_ResolvesV3Stats(t *testing.T) {
+	ctx := context.Background()
+	schema := &schemapb.CollectionSchema{
+		Name: "v3_restore",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{
+				FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}},
+			},
+		},
+	}
+
+	manifest := packed.MarshalManifestPath("files/insert_log/100/10/12", 2)
+	snapshotData := &snapshotstorage.SnapshotData{
+		SnapshotInfo: &datapb.SnapshotInfo{Name: "snap_v3", CollectionId: 100},
+		Collection:   &datapb.CollectionDescription{Schema: schema},
+		Segments: []*datapb.SegmentDescription{
+			{
+				SegmentId: 11, PartitionId: 10, ChannelName: "src-ch",
+				NumOfRows: 1000, SegmentLevel: datapb.SegmentLevel_L1,
+				StorageVersion: storage.StorageV3,
+				Stats:          &datapb.Statistics{InsertBinlogSize: 128 << 20},
+			},
+			{
+				SegmentId: 12, PartitionId: 10, ChannelName: "src-ch",
+				NumOfRows: 1000, SegmentLevel: datapb.SegmentLevel_L1,
+				StorageVersion: storage.StorageV3, ManifestPath: manifest,
+			},
+			{
+				SegmentId: 13, PartitionId: 10, ChannelName: "src-ch",
+				NumOfRows: 500, SegmentLevel: datapb.SegmentLevel_L1,
+				StorageVersion: storage.StorageV3,
+			},
+		},
+	}
+
+	localMeta := map[int64]*meta.SegmentInfo{
+		11: meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 11, StorageVersion: storage.StorageV3}),
+		12: meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: 12, StorageVersion: storage.StorageV3, Level: datapb.SegmentLevel_L1,
+			NumOfRows: 1000, ManifestPath: manifest,
+			Stats: &datapb.Statistics{InsertBinlogSize: 256 << 20},
+		}),
+		13: meta.NewSegmentInfo(&datapb.SegmentInfo{ID: 13, StorageVersion: storage.StorageV3}),
+	}
+	defer mockey.Mock((*meta.Meta).GetSegment).To(func(_ *meta.Meta, _ context.Context, id int64) *meta.SegmentInfo {
+		return localMeta[id]
+	}).Build().UnPatch()
+
+	added := make(map[int64]*meta.SegmentInfo)
+	defer mockey.Mock((*meta.Meta).AddSegment).To(func(_ *meta.Meta, _ context.Context, seg *meta.SegmentInfo) error {
+		added[seg.GetID()] = seg
+		return nil
+	}).Build().UnPatch()
+	defer mockey.Mock((*meta.Meta).UpdateChannelCheckpoint).Return(nil).Build().UnPatch()
+	defer mockey.Mock((*copysegment.Meta).AddJob).Return(nil).Build().UnPatch()
+
+	alloc := &restoreAllocatorTarget{}
+	defer mockey.Mock((*restoreAllocatorTarget).AllocN).Return(typeutil.UniqueID(3000), typeutil.UniqueID(3003), nil).Build().UnPatch()
+
+	sm := &Manager{
+		meta:            &meta.Meta{},
+		Allocator:       alloc,
+		handler:         meta.NewMockHandler(),
+		copySegmentMeta: &copysegment.Meta{},
+	}
+	err := sm.createRestoreJob(ctx, 200, map[string]string{"src-ch": "dst-ch"}, map[int64]int64{10: 20}, snapshotData, 50, 7, false, "", "", "")
+	require.NoError(t, err)
+	require.Len(t, added, 3)
+	assert.Equal(t, int64(128<<20), added[3000].GetStats().GetInsertBinlogSize())
+	// Legacy pre-Stats segments stay empty at registration (even when local meta exists)
+	// so installCopySegmentResult uniformly populates exact physical stats from the worker's manifest copy.
+	assert.False(t, snapshotstorage.HasNonEmptySegmentStats(added[3001].GetStats()))
+	assert.False(t, snapshotstorage.HasNonEmptySegmentStats(added[3002].GetStats()))
+}
+
+func TestSnapshotManager_RestoreData_LegacyFingerprintPreservedForReload(t *testing.T) {
+	ctx := context.Background()
+	snapshotLocation := "s3://bucket/snapshots/100/metadata/snap_legacy.json"
+	original := &snapshotstorage.SnapshotData{
+		SnapshotInfo: &datapb.SnapshotInfo{
+			Id:           1001,
+			Name:         "snap_legacy",
+			CollectionId: 100,
+			S3Location:   snapshotLocation,
+		},
+		Collection: &datapb.CollectionDescription{
+			Partitions: map[string]int64{"_default": 10},
+		},
+		Segments: []*datapb.SegmentDescription{{
+			SegmentId:      11,
+			PartitionId:    10,
+			ChannelName:    "src-ch",
+			NumOfRows:      1000,
+			SegmentLevel:   datapb.SegmentLevel_L1,
+			StorageVersion: storage.StorageV3,
+			Stats:          &datapb.Statistics{InsertBinlogSize: 128 << 20},
+		}},
+	}
+	legacyFP, err := snapshotstorage.LegacySnapshotFingerprint(original)
+	require.NoError(t, err)
+	require.True(t, snapshotstorage.IsLegacySnapshotFingerprint(legacyFP))
+
+	defer mockey.Mock(snapshotstorage.ResolveForeignStorage).Return(&snapshotstorage.ResolvedForeignStorage{}, nil).Build().UnPatch()
+	defer mockey.Mock((*SnapshotMeta).ReadAndValidateExternalSnapshotDataWithChunkManager).To(
+		func(*SnapshotMeta, context.Context, storage.ChunkManager, *indexpb.StorageConfig, string, bool) (*snapshotstorage.SnapshotData, error) {
+			cloned := *original
+			cloned.Segments = []*datapb.SegmentDescription{proto.Clone(original.Segments[0]).(*datapb.SegmentDescription)}
+			return &cloned, nil
+		}).Build().UnPatch()
+	defer mockey.Mock((*copysegment.Meta).GetJob).Return(nil).Build().UnPatch()
+	defer mockey.Mock((*Manager).buildPartitionMapping).Return(map[int64]int64{10: 20}, nil).Build().UnPatch()
+	defer mockey.Mock((*Manager).buildChannelMapping).Return(map[string]string{"src-ch": "dst-ch"}, nil).Build().UnPatch()
+
+	var capturedSnapshot *snapshotstorage.SnapshotData
+	var capturedFingerprint string
+	defer mockey.Mock((*Manager).createRestoreJob).To(func(
+		_ *Manager,
+		_ context.Context,
+		_ int64,
+		_ map[string]string,
+		_ map[int64]int64,
+		snapshotData *snapshotstorage.SnapshotData,
+		_ int64,
+		_ int64,
+		_ bool,
+		_ string,
+		_ string,
+		snapshotFingerprint string,
+		_ ...*restorePublication,
+	) error {
+		capturedSnapshot = snapshotData
+		capturedFingerprint = snapshotFingerprint
+		return nil
+	}).Build().UnPatch()
+
+	sm := &Manager{
+		snapshotMeta:    &SnapshotMeta{},
+		copySegmentMeta: &copysegment.Meta{},
+	}
+	jobID, err := sm.restoreData(ctx, 100, "snap_legacy", snapshotLocation, 200, 12345, 7, true, "", legacyFP)
+	require.NoError(t, err)
+	assert.Equal(t, int64(12345), jobID)
+	require.NotNil(t, capturedSnapshot)
+	assert.Nil(t, capturedSnapshot.Segments[0].GetStats(), "legacy v1 restore must strip Stats from snapshot data")
+	assert.Equal(t, legacyFP, capturedFingerprint, "legacy v1 fingerprint must be persisted verbatim")
+	assert.True(t, snapshotstorage.IsLegacySnapshotFingerprint(capturedFingerprint))
+
+	// Subsequent loadCopySnapshot reload of the unmodified S3 object (still carrying Stats)
+	// must continue to verify against the persisted job fingerprint.
+	matched, err := snapshotstorage.VerifySnapshotFingerprint(original, capturedFingerprint)
+	require.NoError(t, err)
+	assert.True(t, matched)
 }

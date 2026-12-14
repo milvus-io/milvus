@@ -24,7 +24,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
@@ -48,11 +47,9 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
-	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 func TestClusteringCompactionTaskSuite(t *testing.T) {
@@ -363,96 +360,6 @@ func (s *ClusteringCompactionTaskSuite) generateBasicTask(vectorClusteringKey bo
 	task := NewClusteringCompactionTask(compactionTask, s.mockAlloc, s.meta, s.dm.compactionTaskMeta, s.dm.indexMeta, s.dm.analyzeMeta, s.dm.partitionStatsMeta, partitionstats.NewPartitionStatsCleaner(s.meta.ChunkManager, s.meta.Catalog, s.dm.analyzeMeta, s.dm.partitionStatsMeta), s.handler, s.analyzeScheduler, index.NewTestVersionManager())
 	task.maxRetryTimes = 0
 	return task
-}
-
-// newNamespaceClusteringTask builds a clustering task whose plan would be routed to the
-// namespace compactor on the DataNode (text index is built inline for sorted-by-namespace outputs).
-func (s *ClusteringCompactionTaskSuite) newNamespaceClusteringTask(enableNamespace bool, fileResourceIDs []int64) *ClusteringCompactionTask {
-	for _, segID := range []int64{101, 102} {
-		s.meta.AddSegment(context.TODO(), &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
-			ID:            segID,
-			CollectionID:  1,
-			PartitionID:   10,
-			InsertChannel: "ch-1",
-			State:         commonpb.SegmentState_Flushed,
-			Level:         datapb.SegmentLevel_L1,
-		}})
-	}
-
-	schema := ConstructClusteringSchema("TestNamespaceClustering", 32, true, false)
-	schema.EnableNamespace = enableNamespace
-	schema.FileResourceIds = fileResourceIDs
-
-	compactionTask := &datapb.CompactionTask{
-		PlanID:        1,
-		TriggerID:     19530,
-		CollectionID:  1,
-		PartitionID:   10,
-		Type:          datapb.CompactionType_ClusteringCompaction,
-		NodeID:        1,
-		State:         datapb.CompactionTaskState_pipelining,
-		Schema:        schema,
-		InputSegments: []int64{101, 102},
-		ClusteringKeyField: &schemapb.FieldSchema{
-			FieldID:         100,
-			Name:            Int64Field,
-			IsPrimaryKey:    true,
-			DataType:        schemapb.DataType_Int64,
-			IsClusteringKey: true,
-		},
-		PreAllocatedSegmentIDs: &datapb.IDRange{Begin: 1, End: 100},
-	}
-	return NewClusteringCompactionTask(compactionTask, s.mockAlloc, s.meta, s.dm.compactionTaskMeta, s.dm.indexMeta, s.dm.analyzeMeta, s.dm.partitionStatsMeta, partitionstats.NewPartitionStatsCleaner(s.meta.ChunkManager, s.meta.Catalog, s.dm.analyzeMeta, s.dm.partitionStatsMeta), s.handler, s.analyzeScheduler, index.NewTestVersionManager())
-}
-
-func (s *ClusteringCompactionTaskSuite) TestBuildCompactionRequest_NamespaceFileResources() {
-	expectedResources := []*internalpb.FileResourceInfo{
-		{Id: 7, Name: "dict", Path: "dict.jieba"},
-	}
-
-	mockVer := mockey.Mock((*index.VersionManagerImpl).ResolveScalarIndexVersion).Return(int32(42)).Build()
-	defer mockVer.UnPatch()
-
-	s.Run("namespace_enabled_ref_mode", func() {
-		paramtable.Get().Save(Params.CommonCfg.DNFileResourceMode.Key, "ref")
-		s.T().Cleanup(func() {
-			paramtable.Get().Reset(Params.CommonCfg.DNFileResourceMode.Key)
-		})
-		resourceBroker := broker.NewMockBroker(s.T())
-		resourceBroker.EXPECT().GetFileResources(mock.Anything, int64(7)).Return(expectedResources, nil)
-		s.meta.Broker = resourceBroker
-		task := s.newNamespaceClusteringTask(true, []int64{7})
-		plan, err := task.BuildCompactionRequest()
-		s.Require().NoError(err)
-		s.Equal(expectedResources, plan.GetFileResources())
-		s.Equal(int32(42), plan.GetCurrentScalarIndexVersion(),
-			"clustering plan must carry CurrentScalarIndexVersion for inline text index metadata")
-	})
-
-	s.Run("namespace_enabled_sync_mode_skips_file_resources", func() {
-		paramtable.Get().Save(Params.CommonCfg.DNFileResourceMode.Key, "sync")
-		s.T().Cleanup(func() {
-			paramtable.Get().Reset(Params.CommonCfg.DNFileResourceMode.Key)
-		})
-		task := s.newNamespaceClusteringTask(true, []int64{7})
-		plan, err := task.BuildCompactionRequest()
-		s.Require().NoError(err)
-		s.Empty(plan.GetFileResources())
-		s.Equal(int32(42), plan.GetCurrentScalarIndexVersion())
-	})
-
-	s.Run("namespace_disabled_skips_file_resources", func() {
-		paramtable.Get().Save(Params.CommonCfg.DNFileResourceMode.Key, "ref")
-		s.T().Cleanup(func() {
-			paramtable.Get().Reset(Params.CommonCfg.DNFileResourceMode.Key)
-		})
-		task := s.newNamespaceClusteringTask(false, []int64{7})
-		plan, err := task.BuildCompactionRequest()
-		s.Require().NoError(err)
-		s.Empty(plan.GetFileResources(),
-			"non-namespace clustering does not build text index inline, so no FileResources are fetched")
-		s.Equal(int32(42), plan.GetCurrentScalarIndexVersion())
-	})
 }
 
 func (s *ClusteringCompactionTaskSuite) TestProcessRetryLogic() {

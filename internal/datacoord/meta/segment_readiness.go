@@ -90,8 +90,8 @@ func (m *Meta) PrepareReadiness(collection *CollectionInfo) *segmentReadiness {
 	for _, field := range vectorFields {
 		vectorFieldIDs = append(vectorFieldIDs, field.GetFieldID())
 	}
-	// Text and JSON key stats are only built on top-level fields.
-	for _, field := range collection.Schema.GetFields() {
+	// Include match-enabled VarChar struct sub-fields in text readiness.
+	for _, field := range typeutil.GetAllFieldSchemas(collection.Schema) {
 		if typeutil.IsTextMatchEnabled(field) {
 			r.textStatsFieldIDs = append(r.textStatsFieldIDs, field.GetFieldID())
 		}
@@ -178,7 +178,7 @@ func (r *segmentReadiness) segmentIndexed(segment *SegmentInfo) bool {
 // MinSegmentNumRowsToEnableIndex threshold may serve queries without an index
 // (mirrors retrieveQuerySegments, handler.go).
 func (r *segmentReadiness) smallExempt(segment *SegmentInfo) bool {
-	return (segment.GetIsSorted() || segment.GetIsSortedByNamespace()) &&
+	return segment.GetIsSorted() &&
 		segment.GetNumOfRows() < r.minRowsToEnableIndex
 }
 
@@ -188,7 +188,7 @@ func (r *segmentReadiness) SortReady(segment *SegmentInfo) bool {
 	if !r.RequireSorted {
 		return true
 	}
-	return segment.GetIsSorted() || segment.GetIsSortedByNamespace()
+	return segment.GetIsSorted()
 }
 
 // statsReady checks produced artifacts independently of scheduling eligibility.

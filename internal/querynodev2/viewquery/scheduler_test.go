@@ -193,6 +193,37 @@ func TestViewReadsRefusedByReadQueue(t *testing.T) {
 	require.Equal(t, 2, handle.releases)
 }
 
+func TestViewReadsAlwaysScheduledWhenQueueWaitDisabled(t *testing.T) {
+	paramtable.Init()
+	cfg := paramtable.Get()
+	cfg.Save(cfg.QueryNodeCfg.MaxQueueWaitRatio.Key, "0")
+	t.Cleanup(func() {
+		cfg.Reset(cfg.QueryNodeCfg.MaxQueueWaitRatio.Key)
+	})
+
+	sentinel := errors.New("scheduled via read queue")
+	scheduled := 0
+	handle := &releaseCountingHandle{fakeSealedSegmentHandle: fakeSealedSegmentHandle{id: 1, segment: fakeReadableSegment{id: 1, vchannel: "v1"}}}
+	executor := NewDirectSegmentTaskExecutor(1, func(task readscheduler.Task) error {
+		scheduled++
+		return sentinel
+	})
+	server := sharedviewquery.NewServer(pinnedReadProvider{handle: handle}, NewScheduler(executor))
+	shard := &viewpb.ShardID{Vchannel: "v1"}
+	version := &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{}}
+	mvcc := &viewpb.QueryPlanMVCC{TransformingTimetick: 10}
+
+	_, err := server.SearchOnView(t.Context(), &viewpb.SearchOnViewRequest{ShardId: shard, Version: version, Mvcc: mvcc, LegacyReq: &internalpb.SearchRequest{Nq: 1}})
+	require.ErrorIs(t, err, sentinel)
+	require.Equal(t, 1, scheduled)
+	require.Equal(t, 1, handle.releases)
+
+	_, err = server.QueryOnView(t.Context(), &viewpb.QueryOnViewRequest{ShardId: shard, Version: version, Mvcc: mvcc, LegacyReq: &internalpb.RetrieveRequest{}})
+	require.ErrorIs(t, err, sentinel)
+	require.Equal(t, 2, scheduled)
+	require.Equal(t, 2, handle.releases)
+}
+
 type fakeQNSegmentTaskExecutor struct {
 	searchTasks  []qnview.QNSearchSegmentTask
 	searchResult *internalpb.SearchResults

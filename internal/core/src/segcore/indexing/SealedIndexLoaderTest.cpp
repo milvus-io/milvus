@@ -12,9 +12,12 @@
 #include <gtest/gtest.h>
 #include <yaml-cpp/yaml.h>
 
+#include <algorithm>
 #include <barrier>
 #include <filesystem>
 #include <future>
+#include <initializer_list>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <string_view>
@@ -26,6 +29,7 @@
 #include "index/Meta.h"
 #include "index/contracts/Registry.h"
 #include "index/contracts/build/ScalarBuildInput.h"
+#include "index/contracts/query/INullReader.h"
 #include "index/contracts/query/IScalarPredicateReader.h"
 #include "index/test_utils/ArtifactTestUtils.h"
 #include "nlohmann/json.hpp"
@@ -203,6 +207,90 @@ TEST_F(SealedIndexLoaderTest,
             const auto later_hits = later_predicate->In(1, &key);
             ASSERT_EQ(later_hits.size(), 4);
             EXPECT_EQ(later_hits.count(), 2);
+        }
+    }
+}
+
+// A bit-sliced index has no V1/V2 file: the loader opens it as a packed V3
+// file whatever scalar index engine version the load request carries.
+TEST_F(SealedIndexLoaderTest, BsiLoadsThePackedFileForEveryEngineVersion) {
+    constexpr int64_t lowest = std::numeric_limits<int64_t>::min();
+    constexpr int64_t highest = std::numeric_limits<int64_t>::max();
+    // Row 2 is NULL; no valid row holds 7.
+    const std::vector<int64_t> values{lowest, -1, 7, highest, 0};
+    const bool valid[] = {true, true, false, true, true};
+    const index::ScalarBuildBatch<int64_t> batch{
+        values, ValidityView::FromExpanded(valid)};
+    auto builder =
+        index::BuilderRegistry<index::ScalarBuildInput<int64_t>>::Instance()
+            .Create(index::families::kBsi, Config::object());
+    auto artifact = std::move(*builder).Build({std::span(&batch, 1)});
+    storage::MemFileManagerImpl manager(context_);
+    const auto name =
+        index::PackedScalarIndexFileName(index::ScalarIndexType::BSI);
+    auto writer = manager.CreateIndexEntryWriterUnified(name);
+    artifact->Serialize(*writer);
+    writer->Finish();
+
+    for (const char* version : {"1", "3"}) {
+        for (const bool async : {false, true}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "version=" << version << ", async=" << async);
+            auto info = Info();
+            info.field_type = DataType::INT64;
+            info.element_type = DataType::NONE;
+            info.num_rows = values.size();
+            info.index_params = {{index::INDEX_TYPE, index::BSI_INDEX_TYPE},
+                                 {index::SCALAR_INDEX_ENGINE_VERSION, version}};
+            info.index_files = {manager.GetRemoteIndexObjectPrefix() + "/" +
+                                name};
+            info.index_size = writer->GetTotalBytesWritten();
+            context_.use_async_load = async;
+            const Config config(info.index_params);
+            SealedIndexLoader translator(
+                &info, tracer::TraceContext{}, context_, config);
+            EXPECT_EQ(translator.Family(), index::families::kBsi);
+            EXPECT_EQ(translator.ValueType(), DataType::INT64);
+
+            OpContext load;
+            const auto owner = translator.CreateIndex(&load);
+            const auto reader = owner->CreateReader(&load);
+            ASSERT_NE(reader, nullptr);
+            EXPECT_EQ(reader->CoordDomain(), index::Domain::Row);
+            ASSERT_EQ(reader->Count(), 5);
+            const auto* predicate =
+                dynamic_cast<const index::IScalarPredicateReader<int64_t>*>(
+                    reader.get());
+            const auto* nulls =
+                dynamic_cast<const index::INullReader*>(reader.get());
+            ASSERT_NE(predicate, nullptr);
+            ASSERT_NE(nulls, nullptr);
+
+            const auto expect_rows = [](const TargetBitmap& hits,
+                                        std::initializer_list<size_t> rows) {
+                ASSERT_EQ(hits.size(), 5);
+                for (size_t row = 0; row < hits.size(); ++row) {
+                    EXPECT_EQ(
+                        hits[row],
+                        std::find(rows.begin(), rows.end(), row) != rows.end())
+                        << "row " << row;
+                }
+            };
+            expect_rows(predicate->In(1, &lowest), {0});
+            expect_rows(predicate->In(1, &highest), {3});
+            const int64_t null_only = 7;
+            expect_rows(predicate->In(1, &null_only), {});
+            expect_rows(predicate->NotIn(1, &lowest), {1, 3, 4});
+            expect_rows(
+                predicate->Range(highest, index::CompareOp::GreaterEqual), {3});
+            expect_rows(predicate->Range(lowest, index::CompareOp::LessEqual),
+                        {0});
+            expect_rows(predicate->Range(lowest, false, highest, false),
+                        {1, 4});
+            expect_rows(predicate->Range(lowest, true, highest, true),
+                        {0, 1, 3, 4});
+            expect_rows(nulls->IsNull(), {2});
+            expect_rows(nulls->IsNotNull(), {0, 1, 3, 4});
         }
     }
 }

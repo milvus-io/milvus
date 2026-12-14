@@ -177,10 +177,27 @@ func (t *queuedTask) mustWaitTooLong(head *queuedTask, now time.Time) bool {
 		head.queueDuration(now) > time.Duration(float64(t.maxWait)*queueWaitAdmitShare)
 }
 
+// admittedWaitFactor is how many times its queue wait limit an admitted task
+// may wait before it is dropped. Load is shed when a task is queued, see
+// mustWaitTooLong: a task is let in only while the head of the queue has
+// waited for less than half the limit, so it normally starts within the
+// limit. Dropping it later for having waited a little longer throws away the
+// time it already waited and, for a request fanned out over several shards,
+// the sub-requests of the other shards that already ran: the request fails
+// either way. The drop is kept only as a backstop that bounds the queue when
+// tasks run much slower than when they were let in.
+const admittedWaitFactor = 4
+
+// admittedWaitLimit is how long a task with queue wait limit maxWait may wait
+// once it has been let into the queue.
+func admittedWaitLimit(maxWait time.Duration) time.Duration {
+	return maxWait * admittedWaitFactor
+}
+
 // overloaded reports whether the task has waited in the queue for longer than
-// it may.
+// an admitted task may, see admittedWaitFactor.
 func (t *queuedTask) overloaded(now time.Time) bool {
-	return t.valid() && t.maxWait > 0 && t.queueDuration(now) > t.maxWait
+	return t.valid() && t.maxWait > 0 && t.queueDuration(now) > admittedWaitLimit(t.maxWait)
 }
 
 func (t *queuedTask) queueDuration(now time.Time) time.Duration {

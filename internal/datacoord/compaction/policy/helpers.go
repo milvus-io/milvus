@@ -91,7 +91,7 @@ func HasTooManyDeletions(segment *meta.SegmentInfo) bool {
 func canTriggerSortCompaction(segment *meta.SegmentInfo) bool {
 	return segment.GetState() == commonpb.SegmentState_Flushed &&
 		segment.GetLevel() != datapb.SegmentLevel_L0 &&
-		(!segment.GetIsSorted() && !segment.GetIsSortedByNamespace()) &&
+		!segment.GetIsSorted() &&
 		!segment.GetIsImporting() &&
 		!segment.IsCompacting
 }
@@ -326,5 +326,5 @@ func IsSharedCompactionSelectable(mt *meta.Meta, segment *meta.SegmentInfo) bool
 
 func IsMixCompactionSelectable(segment *meta.SegmentInfo) bool {
 	return !segment.GetIsInvisible() &&
-		(segment.GetIsSorted() || segment.GetIsSortedByNamespace())
+		segment.GetIsSorted()
 }

@@ -90,7 +90,7 @@ func TestLazyMaterializationSwitchesTargetAndIncludesLiveRows(t *testing.T) {
 	result := make(chan error, 1)
 	go func() { _, _, err := r.BuildIDF(context.Background(), qviews.DataVersion{}, 102, nil); result <- err }()
 	<-started
-	r.ApplyLiveEvent(context.Background(), walview.VChannelResourceEvent{Message: bm25Insert(t, 20, 4)})
+	require.NoError(t, r.ApplyLiveEvent(context.Background(), walview.VChannelResourceEvent{Message: bm25Insert(t, 20, 4)}))
 	require.NoError(t, r.PrepareDataVersion(context.Background(), qviews.DataVersion{StreamingVersion: 11}))
 	require.NoError(t, <-result)
 	require.Equal(t, int32(2), calls.Load())

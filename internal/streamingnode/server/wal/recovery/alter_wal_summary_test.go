@@ -45,7 +45,7 @@ func TestAlterWALSummaryGatesPublishedCheckpoint(t *testing.T) {
 				summary.InitLastAcked(10)
 				rs.summaryManager = summary
 				// Isolate the Summary gate: all VChannel work is already complete.
-				observe := mockey.Mock((*vchannel.PChannelRecoveryManager).ObserveMessage).Return().Build()
+				observe := mockey.Mock((*vchannel.PChannelRecoveryManager).ObserveMessage).Return(nil).Build()
 				defer observe.UnPatch()
 				var failSummary atomic.Bool
 				failSummary.Store(true)

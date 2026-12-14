@@ -63,6 +63,9 @@ class RawExprCacheAdapter final : public Expr {
     bool
     IsCacheable() const override;
 
+    int64_t
+    GrowingTextCoveredRowEnd() const override;
+
     bool
     CanUseNestedIndex() const override;
 

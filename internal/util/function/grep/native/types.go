@@ -61,7 +61,9 @@ type ScanRequest struct {
 // partial success; the soft scan threshold may stop before input exhaustion.
 // Successful results are non-nil, contain at most Limit rows, and have strictly
 // increasing in-range Positions aligned with non-null, non-empty Details rows
-// of GrepDetailsType. Implementations validate this at the native boundary.
+// of GrepDetailsType. The segcore adapter checks Arrow types, row alignment,
+// nullability and selection positions. JSON contents, including non-empty
+// payloads, are the producer's contract; the adapter retains them as opaque bytes.
 // The segcore adapter delegates to the independent C++ Grep runner; Segment
 // itself has no Grep-specific method.
 type Segment interface {
@@ -83,8 +85,8 @@ func (r *ScanResult) Release() {
 	}
 }
 
-// GrepDetailsType stores one UTF-8 JSON array of matching-line objects per
-// document. The operator declares its Milvus logical type separately as JSON.
+// GrepDetailsType stores one UTF-8 JSON result object per matching document
+// (details, matching-line count, or an empty existence object). The operator declares its Milvus logical type separately as JSON.
 func GrepDetailsType() arrow.DataType {
 	return arrow.BinaryTypes.Binary
 }

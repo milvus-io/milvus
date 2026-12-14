@@ -24,8 +24,8 @@
 #include <utility>
 
 #include "common/FastMem.h"
+#include "folly/ScopeGuard.h"
 #include "storage/FileWriter.h"
-#include "storage/LocalFileIOPool.h"
 
 namespace milvus::storage {
 namespace {
@@ -301,8 +301,6 @@ FileWriter::Write(const void* data, size_t nbyte) {
         return;
     }
 
-    const auto write_permit =
-        LocalFileIOPool::GetInstance().AcquireWritePermit();
     WriteInternal(data, nbyte);
 }
 
@@ -352,11 +350,6 @@ FileWriter::Finish() {
         offset_ != 0 ||
         (fdatasync_on_finish_ && !use_direct_io_ && file_size_ != 0);
     if (needs_finish_io) {
-        const auto write_permit =
-            LocalFileIOPool::GetInstance().AcquireWritePermit();
-
-        // Keep the final flush and sync under the same permit so the local
-        // file I/O concurrency limit covers both operations.
         if (offset_ != 0) {
             if (use_direct_io_) {
                 FlushWithDirectIO();
@@ -527,8 +520,6 @@ PositionedFileWriter::WriteAt(size_t file_offset,
                size,
                file_size_);
 
-    const auto write_permit =
-        LocalFileIOPool::GetInstance().AcquireWritePermit();
     if (use_direct_io_) {
         WriteDirectAlignedAt(file_offset, data, size);
     } else {

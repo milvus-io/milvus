@@ -18,6 +18,7 @@
 #define MILVUS_THREADPOOLS_H
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -31,7 +32,7 @@
 #include <folly/executors/FunctionScheduler.h>
 
 #include "common/Common.h"
-#include "common/OpContext.h"
+#include "storage/LoadPriority.h"
 namespace milvus {
 
 const int DEFAULT_CPU_NUM = 1;
@@ -103,21 +104,23 @@ PriorityForLoad(const std::string& priority_str) {
     return milvus::proto::common::LoadPriority::HIGH;
 }
 
-// A query override applies only to this load; warmup retains its configured priority.
-inline milvus::proto::common::LoadPriority
-ResolveLoadPriority(const milvus::OpContext* ctx,
-                    milvus::proto::common::LoadPriority configured_priority) {
-    return ctx == nullptr
-               ? configured_priority
-               : static_cast<milvus::proto::common::LoadPriority>(
-                     ctx->runtime_load_priority.value_or(configured_priority));
-}
-
 class ThreadPools {
  public:
     // Process-wide executor; submit work with folly::via(...).semi().
     static folly::CPUThreadPoolExecutor&
     GetExecutor(ThreadPoolPriority priority);
+
+    // Copies the operation's sequence and wire priority before queueing; does
+    // not retain ctx. Null operations use sequence 0; the runtime override
+    // takes precedence over the configured field/index load priority.
+    static folly::Executor::KeepAlive<>
+    GetMiddleLoadExecutor(const milvus::OpContext* ctx,
+                          proto::common::LoadPriority configured_priority =
+                              proto::common::LoadPriority::HIGH);
+
+    // Updates only an existing MIDDLE pool, without initializing it.
+    static void
+    SetMiddleSchedulingWeights(std::array<size_t, 3> weights);
 
     // Each priority keeps its own coefficient, including before first use.
     static void
@@ -160,6 +163,19 @@ class ThreadPools {
     static std::mutex resize_mutex_;
     static std::atomic<int64_t> load_executor_workers_;
 };
+
+namespace storage {
+
+// Maps a load thread-pool priority to the load admission class.
+[[nodiscard]] constexpr LoadSchedulingPriority
+LoadAdmissionPriorityForThreadPool(
+    milvus::ThreadPoolPriority priority) noexcept {
+    return priority == milvus::ThreadPoolPriority::LOW
+               ? LoadSchedulingPriority::Low
+               : LoadSchedulingPriority::High;
+}
+
+}  // namespace storage
 
 }  // namespace milvus
 

@@ -58,6 +58,7 @@
 #include "exec/operator/search-groupby/SearchGroupByOperator.h"
 #include "expr/ITypeExpr.h"
 #include "filemanager/InputStream.h"
+#include "futures/Executor.h"
 #include "gtest/gtest.h"
 #include "storage/artifact/ArtifactStats.h"
 #include "segcore/json_stats/JsonKeyStats.h"
@@ -327,7 +328,8 @@ BuildJsonStatsIndex(const std::vector<std::string>& json_strings,
                     int64_t build_id,
                     int64_t version_id,
                     const std::vector<uint8_t>* valid_data = nullptr,
-                    int64_t max_shredding_columns = 1024) {
+                    int64_t max_shredding_columns = 1024,
+                    size_t max_batch_bytes = kJsonStatsMaxBatchBytes) {
     std::vector<milvus::Json> data;
     data.reserve(json_strings.size());
     for (const auto& s : json_strings) {
@@ -383,8 +385,14 @@ BuildJsonStatsIndex(const std::vector<std::string>& json_strings,
     Config build_config;
     build_config[INSERT_FILES_KEY] = std::vector<std::string>{log_path};
 
-    auto builder =
-        std::make_shared<JsonKeyStats>(ctx, false, max_shredding_columns);
+    auto builder = std::make_shared<JsonKeyStats>(
+        ctx,
+        false,
+        max_shredding_columns,
+        /*json_stats_shredding_ratio_threshold=*/0.3,
+        JsonKeyStats::kDefaultWriteBatchSize,
+        TANTIVY_INDEX_LATEST_VERSION,
+        max_batch_bytes);
     builder->Build(build_config);
 
     const auto create_index_result = builder->Upload(build_config);
@@ -3044,6 +3052,60 @@ TEST(ExprCacheFlightJsonStatsTest, ExistsComputesOnceAndMatchesRawData) {
             EXPECT_EQ(flights.GetStats().flights, 0);
             EXPECT_EQ(flights.GetStats().waiters, 0);
             EXPECT_EQ(manager.GetMaterializationBytes(), 0);
+        }
+    }
+}
+
+TEST(JsonStatsBuildBatchBytesTest, ByteLimitedBuildKeepsRowOrder) {
+    // Two row counts: one materialize range uses the serial writer path; more
+    // than one range uses the parallel materialize path, which needs at least
+    // two executor threads.
+    auto* executor = milvus::futures::getJsonStatsBuildExecutor();
+    const auto threads = executor->numThreads();
+    if (threads < 2) {
+        executor->setNumThreads(2);
+    }
+    auto restore = folly::makeGuard([&] {
+        if (threads < 2) {
+            executor->setNumThreads(threads);
+        }
+    });
+    int64_t id_offset = 0;
+    for (const int64_t rows : {int64_t{5}, int64_t{20000}}) {
+        SCOPED_TRACE(rows);
+        auto schema = std::make_shared<Schema>();
+        auto json_fid = schema->AddDebugField("json", DataType::JSON);
+        std::vector<std::string> documents;
+        documents.reserve(rows);
+        for (int64_t row = 0; row < rows; ++row) {
+            documents.push_back(fmt::format(
+                R"({{"n": {}, "s": "value-{}", "o": {{"k{}": {}}}}})",
+                row,
+                row,
+                row % 7,
+                row));
+        }
+        ++id_offset;
+        auto built_index = BuildJsonStatsIndex(documents,
+                                               json_fid,
+                                               TestLocalPath,
+                                               1300 + id_offset,
+                                               2300 + id_offset,
+                                               3300 + id_offset,
+                                               json_fid.get(),
+                                               5300 + id_offset,
+                                               1,
+                                               nullptr,
+                                               1024,
+                                               /*max_batch_bytes=*/64);
+        auto stats = LoadBuiltJsonStatsIndex(built_index);
+        const auto field = stats->GetShreddingField("/n", JSONType::INT64);
+        ASSERT_FALSE(field.empty());
+        for (const int64_t expected : {int64_t{0}, rows / 2, rows - 1}) {
+            const auto result = ReadJsonStatsInt64Equal(
+                *stats, field, expected, static_cast<size_t>(rows));
+            EXPECT_EQ(result.count(), 1);
+            EXPECT_TRUE(result[expected]);
         }
     }
 }

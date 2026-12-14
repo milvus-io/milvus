@@ -32,15 +32,64 @@ func (rs *recoveryStorageImpl) backgroundTask() {
 		case <-rs.backgroundTaskNotifier.Context().Done():
 			return
 		case <-rs.persistNotifier:
+		case <-rs.cleanupChanged:
 		case <-ticker.C:
 		}
-		if err := rs.persistDirtySnapshot(rs.backgroundTaskNotifier.Context(), mlog.DebugLevel); err != nil {
-			if rs.backgroundTaskNotifier.Context().Err() == nil && rs.onFatal != nil {
+		ctx, done, admitted := rs.persistence.Begin(rs.backgroundTaskNotifier.Context())
+		if !admitted {
+			return
+		}
+		err := rs.persistDirtySnapshot(ctx, mlog.DebugLevel)
+		if err == nil && rs.cleanupFloor != nil {
+			err = rs.gcReplicaTombstones(ctx)
+		}
+		canceled := ctx.Err() != nil
+		done()
+		if err != nil {
+			if !errors.Is(err, metastore.ErrRecoveryWriterFenced) && !canceled && rs.backgroundTaskNotifier.Context().Err() == nil && rs.onFatal != nil {
 				rs.onFatal(merr.Wrap(err, "recovery snapshot persistence stopped"))
 			}
 			return
 		}
 	}
+}
+
+// The persistence worker serializes this scan with ordinary checkpoint writes.
+func (rs *recoveryStorageImpl) gcReplicaTombstones(ctx context.Context) error {
+	revision, floor := rs.cleanupFloor()
+	if revision <= rs.rejectedCleanupRevision {
+		return nil
+	}
+	rs.mu.Lock()
+	cp := rs.checkpoint.Clone()
+	rs.mu.Unlock()
+	cleanup := rs.cleanupContext(cp)
+	cleanup.Replicated, cleanup.ReplayFloor = true, floor
+	dirty := rs.vchannelManager.ConsumeCleanupSnapshots(cleanup)
+	if len(dirty) == 0 {
+		return nil
+	}
+	snapshot, err := rs.buildRecoverySnapshot(&dirtyPersistSnapshot{Checkpoint: cp, ModuleDirtySnaps: dirty})
+	if err != nil {
+		return err
+	}
+	snapshot.CleanupRevision = revision
+	err = rs.writerCatalog.SaveRecoverySnapshot(ctx, rs.channel.Name, snapshot)
+	if errors.Is(err, metastore.ErrStaleCleanupRevision) {
+		rs.rejectedCleanupRevision = revision
+		return nil
+	}
+	if err != nil {
+		if isRetryableRecoveryPersistError(err) {
+			rs.Logger().Warn(ctx, "failed to collect WAL replica tombstones", mlog.Int64("revision", revision), mlog.Err(err))
+			return nil
+		}
+		return err
+	}
+	for _, s := range dirty {
+		s.MarkPersisted()
+	}
+	return nil
 }
 
 // persistDirtySnapshot persists the dirty snapshot to the catalog.
@@ -101,6 +150,15 @@ func (rs *recoveryStorageImpl) persistDirtySnapshot(ctx context.Context, lvl mlo
 			rs.tailController.Publish(snapshot.LogicalEndOffset, snapshot.LogicalEndMessageCount)
 		}
 		rs.metrics.ObServePersistedMetrics(snapshot.Checkpoint.TimeTick)
+		if rs.publishedCheckpoint != nil {
+			rs.publishedCheckpoint(snapshot.Checkpoint)
+		}
+		if snapshot.FinishLegacyMigration && rs.firstCheckpoint != nil {
+			select {
+			case rs.firstCheckpoint <- nil:
+			default: // A terminal error reached Open first.
+			}
+		}
 		rs.simpleTruncateCheckpoint(ctx, snapshot.Checkpoint)
 	}
 	return
@@ -172,6 +230,11 @@ func (rs *recoveryStorageImpl) buildRecoverySnapshot(snapshot *dirtyPersistSnaps
 					recoverySnapshot.VChannelBaseMetas = make(map[string]*streamingpb.VChannelMeta)
 				}
 				recoverySnapshot.VChannelBaseMetas[key.VChannel] = meta
+			case moduleapi.SnapshotOpMarkSchemas:
+				if recoverySnapshot.MarkedSchemas == nil {
+					recoverySnapshot.MarkedSchemas = make(map[string][]*streamingpb.CollectionSchemaOfVChannel)
+				}
+				recoverySnapshot.MarkedSchemas[key.VChannel] = meta.GetCollectionInfo().GetSchemas()
 			case moduleapi.SnapshotOpDeleteSchemas:
 				if recoverySnapshot.RemovedVChannelSchemas == nil {
 					recoverySnapshot.RemovedVChannelSchemas = make(map[string][]uint64)
@@ -220,6 +283,7 @@ func (rs *recoveryStorageImpl) buildRecoverySnapshot(snapshot *dirtyPersistSnaps
 	}
 	if snapshot.CheckpointDirty {
 		recoverySnapshot.ConsumeCheckpoint = snapshot.Checkpoint.IntoProto()
+		recoverySnapshot.FinishLegacyMigration = snapshot.FinishLegacyMigration
 	}
 	return recoverySnapshot, nil
 }

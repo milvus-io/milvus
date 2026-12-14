@@ -349,8 +349,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
                         break;
                     }
                     case proto::plan::ArithOpType::Div: {
-                        BinaryArithRangeJSONCompare(json_v / right_operand ==
-                                                    val);
+                        BinaryArithRangeJSONCompare(
+                            safe_div(json_v, right_operand) == val);
                         break;
                     }
                     case proto::plan::ArithOpType::Mod: {
@@ -415,8 +415,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
                         break;
                     }
                     case proto::plan::ArithOpType::Div: {
-                        BinaryArithRangeJSONCompare(json_v / right_operand !=
-                                                    val);
+                        BinaryArithRangeJSONCompare(
+                            safe_div(json_v, right_operand) != val);
                         break;
                     }
                     case proto::plan::ArithOpType::Mod: {
@@ -481,8 +481,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
                         break;
                     }
                     case proto::plan::ArithOpType::Div: {
-                        BinaryArithRangeJSONCompare(json_v / right_operand >
-                                                    val);
+                        BinaryArithRangeJSONCompare(
+                            safe_div(json_v, right_operand) > val);
                         break;
                     }
                     case proto::plan::ArithOpType::Mod: {
@@ -547,8 +547,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
                         break;
                     }
                     case proto::plan::ArithOpType::Div: {
-                        BinaryArithRangeJSONCompare(json_v / right_operand >=
-                                                    val);
+                        BinaryArithRangeJSONCompare(
+                            safe_div(json_v, right_operand) >= val);
                         break;
                     }
                     case proto::plan::ArithOpType::Mod: {
@@ -613,8 +613,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
                         break;
                     }
                     case proto::plan::ArithOpType::Div: {
-                        BinaryArithRangeJSONCompare(json_v / right_operand <
-                                                    val);
+                        BinaryArithRangeJSONCompare(
+                            safe_div(json_v, right_operand) < val);
                         break;
                     }
                     case proto::plan::ArithOpType::Mod: {
@@ -679,8 +679,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForJson(
                         break;
                     }
                     case proto::plan::ArithOpType::Div: {
-                        BinaryArithRangeJSONCompare(json_v / right_operand <=
-                                                    val);
+                        BinaryArithRangeJSONCompare(
+                            safe_div(json_v, right_operand) <= val);
                         break;
                     }
                     case proto::plan::ArithOpType::Mod: {
@@ -872,7 +872,7 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForArray(
                         }
                         case proto::plan::ArithOpType::Div: {
                             BinaryArithRangeArrayCompare(
-                                value / right_operand == val);
+                                safe_div(value, right_operand) == val);
                             break;
                         }
                         case proto::plan::ArithOpType::Mod: {
@@ -938,7 +938,7 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForArray(
                         }
                         case proto::plan::ArithOpType::Div: {
                             BinaryArithRangeArrayCompare(
-                                value / right_operand != val);
+                                safe_div(value, right_operand) != val);
                             break;
                         }
                         case proto::plan::ArithOpType::Mod: {
@@ -1003,8 +1003,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForArray(
                             break;
                         }
                         case proto::plan::ArithOpType::Div: {
-                            BinaryArithRangeArrayCompare(value / right_operand >
-                                                         val);
+                            BinaryArithRangeArrayCompare(
+                                safe_div(value, right_operand) > val);
                             break;
                         }
                         case proto::plan::ArithOpType::Mod: {
@@ -1070,7 +1070,7 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForArray(
                         }
                         case proto::plan::ArithOpType::Div: {
                             BinaryArithRangeArrayCompare(
-                                value / right_operand >= val);
+                                safe_div(value, right_operand) >= val);
                             break;
                         }
                         case proto::plan::ArithOpType::Mod: {
@@ -1135,8 +1135,8 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForArray(
                             break;
                         }
                         case proto::plan::ArithOpType::Div: {
-                            BinaryArithRangeArrayCompare(value / right_operand <
-                                                         val);
+                            BinaryArithRangeArrayCompare(
+                                safe_div(value, right_operand) < val);
                             break;
                         }
                         case proto::plan::ArithOpType::Mod: {
@@ -1202,7 +1202,7 @@ PhyBinaryArithOpEvalRangeExpr::ExecRangeVisitorImplForArray(
                         }
                         case proto::plan::ArithOpType::Div: {
                             BinaryArithRangeArrayCompare(
-                                value / right_operand <= val);
+                                safe_div(value, right_operand) <= val);
                             break;
                         }
                         case proto::plan::ArithOpType::Mod: {

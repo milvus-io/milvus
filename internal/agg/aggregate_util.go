@@ -6,6 +6,7 @@ import (
 	"hash"
 	"hash/fnv"
 	"math"
+	"strings"
 	"unsafe"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -411,6 +412,8 @@ func AssembleSingleValue(fv *FieldValue, fieldData *schemapb.FieldData) error {
 			fieldData.GetScalars().GetDoubleData().Data = append(fieldData.GetScalars().GetDoubleData().GetData(), 0)
 		case schemapb.DataType_VarChar, schemapb.DataType_String:
 			fieldData.GetScalars().GetStringData().Data = append(fieldData.GetScalars().GetStringData().GetData(), "")
+		case schemapb.DataType_Array:
+			fieldData.GetScalars().GetArrayData().Data = append(fieldData.GetScalars().GetArrayData().GetData(), &schemapb.ScalarField{})
 		default:
 			return merr.WrapErrParameterInvalidMsg("unsupported DataType:%d", fieldData.GetType())
 		}
@@ -462,6 +465,12 @@ func AssembleSingleValue(fv *FieldValue, fieldData *schemapb.FieldData) error {
 			return merr.WrapErrServiceInternalMsg("type assertion failed: expected string, got %T", val)
 		}
 		fieldData.GetScalars().GetStringData().Data = append(fieldData.GetScalars().GetStringData().GetData(), stringVal)
+	case schemapb.DataType_Array:
+		arrayVal, ok := val.(*schemapb.ScalarField)
+		if !ok {
+			return merr.WrapErrServiceInternalMsg("type assertion failed: expected array ScalarField, got %T", val)
+		}
+		fieldData.GetScalars().GetArrayData().Data = append(fieldData.GetScalars().GetArrayData().GetData(), arrayVal)
 	default:
 		return merr.WrapErrParameterInvalidMsg("unsupported DataType:%d", fieldData.GetType())
 	}
@@ -469,6 +478,8 @@ func AssembleSingleValue(fv *FieldValue, fieldData *schemapb.FieldData) error {
 }
 
 type AggregationFieldMap struct {
+	percentiles                  []*PercentileAggregate
+	percentileSlots              []int
 	userOriginalOutputFields     []string
 	userOriginalOutputFieldIdxes [][]int // Each user output field can map to multiple field indices (e.g., avg maps to sum and count)
 }
@@ -509,9 +520,14 @@ func NewAggregationFieldMap(originalUserOutputFields []string, groupByFields []s
 
 	// Build a map from originalName to all indices (for avg, this will include both sum and count indices)
 	aggFieldMap := make(map[string][]int, len(aggs))
-	for i, agg := range aggs {
+	scalarIndex := numGroupingKeys
+	for _, agg := range aggs {
+		if _, ok := agg.(*PercentileAggregate); ok {
+			continue
+		}
 		originalName := agg.OriginalName()
-		idx := i + numGroupingKeys
+		idx := scalarIndex
+		scalarIndex++
 
 		// Check if this aggregate is part of an avg or variance aggregation
 		var partial bool
@@ -534,8 +550,32 @@ func NewAggregationFieldMap(originalUserOutputFields []string, groupByFields []s
 		}
 	}
 
+	percentiles := make([]*PercentileAggregate, 0)
+	percentileSlots := make([]int, 0)
+	physicalSlot := 0
+	physicalPercentileSlots := make(map[int64]int)
+	for _, aggregate := range aggs {
+		percentile, ok := aggregate.(*PercentileAggregate)
+		if !ok {
+			physicalSlot++
+			continue
+		}
+		slot, exists := physicalPercentileSlots[percentile.fieldID]
+		if !exists {
+			slot = physicalSlot
+			physicalPercentileSlots[percentile.fieldID] = slot
+			physicalSlot++
+		}
+		if _, exists := aggFieldMap[percentile.originalName]; exists {
+			continue
+		}
+		aggFieldMap[percentile.originalName] = []int{scalarIndex + len(percentiles)}
+		percentiles = append(percentiles, percentile)
+		percentileSlots = append(percentileSlots, slot)
+	}
 	userOriginalOutputFieldIdxes := make([][]int, len(originalUserOutputFields))
 	for i, outputField := range originalUserOutputFields {
+		outputField = strings.TrimSpace(outputField)
 		if idx, exist := groupByFieldMap[outputField]; exist {
 			// Group by field maps to a single index
 			userOriginalOutputFieldIdxes[i] = []int{idx}
@@ -563,7 +603,12 @@ func NewAggregationFieldMap(originalUserOutputFields []string, groupByFields []s
 		}
 	}
 
-	return &AggregationFieldMap{originalUserOutputFields, userOriginalOutputFieldIdxes}, nil
+	return &AggregationFieldMap{
+		userOriginalOutputFields:     originalUserOutputFields,
+		userOriginalOutputFieldIdxes: userOriginalOutputFieldIdxes,
+		percentiles:                  percentiles,
+		percentileSlots:              percentileSlots,
+	}, nil
 }
 
 // Finalize builds the user output fields from the reduced state columns: avg

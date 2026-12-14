@@ -722,7 +722,6 @@ func TestCollection_ToCollectionSchemaPB(t *testing.T) {
 		StructArrayFields:  []*StructArrayField{structFieldModel},
 		Functions:          []*Function{functionModel},
 		EnableDynamicField: true,
-		EnableNamespace:    true,
 		Properties:         props,
 		SchemaVersion:      7,
 		FileResourceIds:    []int64{11, 22},
@@ -740,7 +739,6 @@ func TestCollection_ToCollectionSchemaPB(t *testing.T) {
 	assert.Equal(t, MarshalStructArrayFieldModels(coll.StructArrayFields), schema.GetStructArrayFields())
 	assert.Equal(t, MarshalFunctionModels(coll.Functions), schema.GetFunctions())
 	assert.True(t, schema.GetEnableDynamicField())
-	assert.True(t, schema.GetEnableNamespace())
 	assert.Equal(t, props, schema.GetProperties())
 	assert.Equal(t, int32(7), schema.GetVersion())
 	assert.Equal(t, []int64{11, 22}, schema.GetFileResourceIds())
@@ -763,7 +761,6 @@ func TestSchemaView_SharesFields(t *testing.T) {
 		StructArrayFields:  []*StructArrayField{structFieldModel.Clone()},
 		Functions:          []*Function{functionModel},
 		EnableDynamicField: true,
-		EnableNamespace:    true,
 		Properties:         []*commonpb.KeyValuePair{{Key: "k", Value: "v"}},
 		SchemaVersion:      7,
 		FileResourceIds:    []int64{11, 22},

@@ -950,6 +950,23 @@ func (s *statsInspectorSuite) TestStatsTaskFieldIDs() {
 	s.Empty(statsTaskFieldIDs(coll.Schema, indexpb.StatsSubJob_JsonKeyIndexJob))
 }
 
+func (s *statsInspectorSuite) TestStructTextStatsUseChildFieldID() {
+	child := &schemapb.FieldSchema{
+		FieldID: 303, Name: "reviews[body]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_VarChar,
+		TypeParams: []*commonpb.KeyValuePair{
+			{Key: common.EnableMatchKey, Value: "true"},
+			{Key: common.EnableAnalyzerKey, Value: "true"},
+			{Key: common.ArrayTextMatchKey, Value: "true"},
+			{Key: common.StructSubFieldAddedKey, Value: "true"},
+		},
+	}
+	schema := &schemapb.CollectionSchema{StructArrayFields: []*schemapb.StructArrayFieldSchema{
+		{Name: "reviews", FieldID: 302, Fields: []*schemapb.FieldSchema{child}},
+	}}
+	s.Equal([]int64{303}, statsTaskFieldIDs(schema, indexpb.StatsSubJob_TextIndexJob))
+	s.Equal([]int64{303}, getStatsFields(&meta.CollectionInfo{Schema: schema}).text)
+}
+
 func (s *statsInspectorSuite) TestGetCollectionWithoutMeta() {
 	inspector := &Inspector{}
 	s.Nil(inspector.getCollection(1))
@@ -1114,7 +1131,6 @@ func (s *statsInspectorSuite) TestUnsortedStatsConvergeWhenSortingDisabled() {
 	for _, segment := range s.mt.Segments.GetSegments() {
 		clone := segment.Clone()
 		clone.IsSorted = false
-		clone.IsSortedByNamespace = false
 		s.mt.Segments.SetSegment(clone.GetID(), clone)
 	}
 	s.NotContains(s.inspector.getStatsCandidateSegments(s.ctx, collection), UniqueID(20))

@@ -71,13 +71,16 @@ func (s *scanner) run(w *WAL, inner walimpls.ScannerImpls, opt walimpls.ReadOpti
 			}
 			var start message.MessageID
 			var switchTimeTick uint64
-			if message.IsWALSwitch(msg) {
+			if msg.MessageType() == message.MessageTypeAlterWAL {
+				if err := message.ValidateMessageFrame(msg); err != nil {
+					return err
+				}
 				var err error
 				start, err = message.WALSwitchStart(msg)
 				if err != nil {
 					return err
 				}
-				if start.WALName() == msg.WALName() {
+				if start == nil || start.WALName() == msg.WALName() {
 					start = nil
 				} else {
 					// Consumers may overwrite message properties after handoff.

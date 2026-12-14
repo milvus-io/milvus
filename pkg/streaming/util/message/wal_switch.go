@@ -43,12 +43,8 @@ func WALSwitchStart(msg BasicMessage) (MessageID, error) {
 // Read the serialized header through BasicMessage: scanner source markers may
 // wrap immutable messages without exposing their concrete message implementation.
 func walSwitchHeader(msg BasicMessage) *AlterWALMessageHeader {
-	value, ok := msg.Properties().Get(messageHeader)
-	if !ok {
-		panic("lost AlterWAL message header")
-	}
 	header := &AlterWALMessageHeader{}
-	if err := DecodeProto(value, header); err != nil {
+	if err := readMessageHeader(msg, header); err != nil {
 		panic(err)
 	}
 	return header

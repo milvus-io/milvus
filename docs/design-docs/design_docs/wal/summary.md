@@ -228,11 +228,13 @@ NodeScheduler manifest publication task
 
 `FlushMaxBytes` triggers sealing when staged bytes reach the threshold.
 `Manager.Run` independently checks the `streaming.walRecovery.flush` tail
-thresholds once per second and requests a flush through the observed frontier
-when any persistence trigger holds. These thresholds are independent of append
-rate limiting and default to 6 GiB, 6144 messages, or more than 512 MiB idle for
-10 minutes. This
-works even when AckTracker has no incomplete entries or no new messages arrive.
+thresholds once per second. Under pressure it targets AckTracker's continuously
+completed TimeTick. If Summary has already acknowledged that point, the worker
+has no work. If a sealed chunk covers it, the worker prioritizes the queued
+upload or manifest publication. Otherwise it seals the entire staged batch.
+The thresholds are independent of append rate limiting and default to 6 GiB,
+6144 messages, or more than 512 MiB idle for 10 minutes. This works even when
+AckTracker has no incomplete entries or no new messages arrive.
 While append pressure is active, the same periodic check keeps requesting
 persistence below the 6 GiB trigger until the controller can enter Recovery at
 the byte low watermark. Independent flush triggers never start append limiting.
@@ -307,6 +309,10 @@ invariant failures, notify the owning RecoveryStorage once outside Summary
 locks. The owner marks the WAL unavailable through its existing fatal handler;
 it does not synchronously close the WAL from the failing task. Ordinary storage
 outages remain retryable and normal shutdown does not report a fatal failure.
+`ReadIdempotencyRecovery` checks the terminal error before planning and after
+reading chunks, including when the idempotency cache is disabled. WAL open
+therefore fails instead of accepting a partial recovery result from a terminal
+Summary.
 
 ### 3.2 Confirmation And The First Publication Of A Term
 

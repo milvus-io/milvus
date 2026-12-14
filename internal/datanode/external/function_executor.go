@@ -70,6 +70,7 @@ func ExecuteFunctionsForSegment(
 		fragments,
 		storageConfig,
 		packed.ExternalSpecContext{
+			StructBindings:    packed.BuildExternalStructBindings(schema),
 			CollectionID:      collectionID,
 			Source:            schema.GetExternalSource(),
 			Spec:              schema.GetExternalSpec(),

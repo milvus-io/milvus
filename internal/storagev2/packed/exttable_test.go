@@ -40,10 +40,10 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/snapshotio"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	snapshotio "github.com/milvus-io/milvus/pkg/v3/snapshotio/format"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -406,33 +406,22 @@ func TestColumnsToAppend_DeduplicatesDuplicateRequestedMissingColumns(t *testing
 	assert.Equal(t, []string{"score", "id"}, columns)
 }
 
-func TestAppendSegmentManifestColumnsUsesCommitManifestUpdates(t *testing.T) {
-	ctx := context.Background()
-	config := &indexpb.StorageConfig{StorageType: "local"}
-	oldManifestPath := MarshalManifestPath("segment", 3)
-	fragments := []Fragment{{FilePath: "a.parquet", StartRow: 0, EndRow: 10, RowCount: 10}}
-
-	mockRead := mockey.Mock(readColumnGroupsFromManifest).Return(nil, nil).Build()
-	defer mockRead.UnPatch()
-
-	var gotBaseManifest string
-	var gotAddNewColumnGroups bool
-	mockCommit := mockey.Mock(CommitManifestUpdates).
-		To(func(baseManifest string, storageConfig *indexpb.StorageConfig, updates *ManifestUpdates) (string, error) {
-			gotBaseManifest = baseManifest
-			cgs, ok := updates.NewFiles.(*ColumnGroups)
-			require.True(t, ok)
-			require.NotNil(t, cgs.cColumnGroups)
-			gotAddNewColumnGroups = cgs.addNewColumnGroups
-			return MarshalManifestPath("segment", 4), nil
-		}).Build()
-	defer mockCommit.UnPatch()
-
-	got, err := AppendSegmentManifestColumns(ctx, oldManifestPath, "parquet", []string{"score"}, fragments, config)
+func TestAppendSegmentManifestColumnsPreservesExistingColumnGroup(t *testing.T) {
+	config := manifestTestStorageConfig(t)
+	base := filepath.Join(config.RootPath, "segment")
+	fragments := []Fragment{{FilePath: filepath.Join(config.RootPath, "a.parquet"), EndRow: 10, RowCount: 10}}
+	initial, err := CreateManifestForSegment(base, []string{"id"}, "parquet", fragments, config)
 	require.NoError(t, err)
-	assert.Equal(t, MarshalManifestPath("segment", 4), got)
-	assert.Equal(t, oldManifestPath, gotBaseManifest)
-	assert.True(t, gotAddNewColumnGroups)
+
+	next, err := AppendSegmentManifestColumns(t.Context(), initial, "parquet", []string{"score"}, fragments, config)
+	require.NoError(t, err)
+	require.Equal(t, MarshalManifestPath(base, 2), next)
+	groups, err := readColumnGroupsFromManifest(next, config)
+	require.NoError(t, err)
+	require.Len(t, groups, 2)
+	require.Equal(t, []string{"id"}, groups[0].Columns)
+	require.Equal(t, []string{"score"}, groups[1].Columns)
+	require.Equal(t, groups[0].Fragments, groups[1].Fragments)
 }
 
 func TestAppendSegmentManifestColumnsValidationPaths(t *testing.T) {
@@ -3159,9 +3148,40 @@ func TestMakePropertiesFromStorageConfig_AllFields(t *testing.T) {
 	assert.NoError(t, err)
 	assert.NotNil(t, props)
 	defer FreeProperties(props)
-	assert.Equal(t, "237", loonPropertyString(props, PropertyFSMaxConnections))
-	assert.Equal(t, "1.3", loonPropertyString(props, PropertyFSTLSMinVersion))
-	assert.Equal(t, "true", loonPropertyString(props, PropertyFSUseCRC32CChecksum))
+	for key, want := range map[string]string{
+		PropertyFSAddress: "localhost:9000", PropertyFSBucketName: "test-bucket",
+		PropertyFSAccessKeyID: "access-key", PropertyFSAccessKeyValue: "secret-key",
+		PropertyFSRootPath: "/data", PropertyFSStorageType: "minio",
+		PropertyFSCloudProvider: "aws", PropertyFSIAMEndpoint: "http://iam.example.com",
+		PropertyFSRegion: "us-east-1", PropertyFSSSLCACert: "cert-content",
+		PropertyFSGCPCredentialJSON: `{"type":"service_account"}`,
+		PropertyFSUseSSL:            "true", PropertyFSUseIAM: "true", PropertyFSUseVirtualHost: "true",
+		PropertyFSRequestTimeoutMS: "5000", PropertyFSMaxConnections: "237",
+		PropertyFSTLSMinVersion: "1.3", PropertyFSUseCRC32CChecksum: "true",
+		PropertyFSS3UseCRT:            "false",
+		PropertyFSUseCustomPartUpload: "true", PropertyFSLogLevel: "warn",
+		PropertyFSAzureForceFlatNamespace: "false",
+	} {
+		assert.Equal(t, want, loonPropertyString(props, key), key)
+	}
+}
+
+func TestMakePropertiesFromStorageConfig_AzureForceFlatNamespace(t *testing.T) {
+	params := paramtable.Get()
+	params.Save(params.MinioCfg.AzureForceFlatNamespace.Key, "true")
+	defer params.Reset(params.MinioCfg.AzureForceFlatNamespace.Key)
+
+	props, err := MakePropertiesFromStorageConfig(&indexpb.StorageConfig{
+		Address:       "core.windows.net",
+		AccessKeyID:   "account",
+		BucketName:    "container",
+		RootPath:      "files",
+		StorageType:   "remote",
+		CloudProvider: "azure",
+	}, nil)
+	require.NoError(t, err)
+	defer FreeProperties(props)
+	assert.Equal(t, "true", loonPropertyString(props, PropertyFSAzureForceFlatNamespace))
 }
 
 // An unset MaxConnections must leave the key absent, not emit "0".

@@ -88,6 +88,23 @@ func (c *Client) ListCollections(ctx context.Context, option ListCollectionOptio
 	return collectionNames, err
 }
 
+// describeCollectionToEntity converts a DescribeCollectionResponse into an
+// entity.Collection.
+func describeCollectionToEntity(resp *milvuspb.DescribeCollectionResponse) *entity.Collection {
+	collection := &entity.Collection{
+		ID:               resp.GetCollectionID(),
+		Schema:           entity.NewSchema().ReadProto(resp.GetSchema()),
+		PhysicalChannels: resp.GetPhysicalChannelNames(),
+		VirtualChannels:  resp.GetVirtualChannelNames(),
+		ConsistencyLevel: entity.ConsistencyLevel(resp.ConsistencyLevel),
+		ShardNum:         resp.GetShardsNum(),
+		Properties:       entity.KvPairsMap(resp.GetProperties()),
+		UpdateTimestamp:  resp.GetUpdateTimestamp(),
+	}
+	collection.Name = collection.Schema.CollectionName
+	return collection
+}
+
 func (c *Client) DescribeCollection(ctx context.Context, option DescribeCollectionOption, callOptions ...grpc.CallOption) (collection *entity.Collection, err error) {
 	req := option.Request()
 	err = c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
@@ -97,21 +114,65 @@ func (c *Client) DescribeCollection(ctx context.Context, option DescribeCollecti
 			return err
 		}
 
-		collection = &entity.Collection{
-			ID:               resp.GetCollectionID(),
-			Schema:           entity.NewSchema().ReadProto(resp.GetSchema()),
-			PhysicalChannels: resp.GetPhysicalChannelNames(),
-			VirtualChannels:  resp.GetVirtualChannelNames(),
-			ConsistencyLevel: entity.ConsistencyLevel(resp.ConsistencyLevel),
-			ShardNum:         resp.GetShardsNum(),
-			Properties:       entity.KvPairsMap(resp.GetProperties()),
-			UpdateTimestamp:  resp.GetUpdateTimestamp(),
-		}
-		collection.Name = collection.Schema.CollectionName
+		collection = describeCollectionToEntity(resp)
 		return nil
 	})
 
 	return collection, err
+}
+
+// BatchDescribeCollections describes multiple collections in one call, matching
+// the C++ SDK's BatchDescribeCollections. The database is carried by the
+// client's dbname metadata header. If any requested collection fails to
+// describe, its per-item error is returned (preserving its code); collections
+// described before the failure are returned alongside the error.
+func (c *Client) BatchDescribeCollections(ctx context.Context, option BatchDescribeCollectionsOption, callOptions ...grpc.CallOption) ([]*entity.Collection, error) {
+	req := option.Request()
+
+	var collections []*entity.Collection
+	err := c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
+		resp, err := milvusService.BatchDescribeCollection(ctx, req, callOptions...)
+		if err = merr.CheckRPCCall(resp, err); err != nil {
+			return err
+		}
+		for _, r := range resp.GetResponses() {
+			// Each sub-response carries its own Status: a per-item failure (e.g.
+			// one requested collection does not exist) surfaces as its own error
+			// instead of being silently converted into a stub entity.Collection.
+			if st := r.GetStatus(); !merr.Ok(st) {
+				return merr.Error(st)
+			}
+			collections = append(collections, describeCollectionToEntity(r))
+		}
+		return nil
+	})
+	return collections, err
+}
+
+// AlterCollectionFunction alters a collection function, matching pymilvus's
+// alter_collection_function and the C++/Java SDKs.
+func (c *Client) AlterCollectionFunction(ctx context.Context, opt AlterCollectionFunctionOption, callOpts ...grpc.CallOption) error {
+	if opt == nil {
+		return merr.WrapErrParameterMissingMsg("alter collection function option is nil")
+	}
+	if err := opt.Validate(); err != nil {
+		return err
+	}
+	req := opt.Request()
+	return c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
+		resp, err := milvusService.AlterCollectionFunction(ctx, req, callOpts...)
+		return merr.CheckRPCCall(resp, err)
+	})
+}
+
+// DropCollectionFieldProperties drops properties from a collection field,
+// matching pymilvus's drop_collection_field_properties and the C++/Java SDKs.
+func (c *Client) DropCollectionFieldProperties(ctx context.Context, opt DropCollectionFieldPropertiesOption, callOpts ...grpc.CallOption) error {
+	req := opt.Request()
+	return c.callService(func(milvusService milvuspb.MilvusServiceClient) error {
+		resp, err := milvusService.AlterCollectionField(ctx, req, callOpts...)
+		return merr.CheckRPCCall(resp, err)
+	})
 }
 
 func (c *Client) HasCollection(ctx context.Context, option HasCollectionOption, callOptions ...grpc.CallOption) (has bool, err error) {
