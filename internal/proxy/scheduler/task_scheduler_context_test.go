@@ -29,7 +29,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 )
 
-type queryLoopTestTask struct {
+type contextCancellationTestTask struct {
 	*mockDqlTask
 	subTask          bool
 	preExecute       func()
@@ -39,11 +39,11 @@ type queryLoopTestTask struct {
 	notified         chan error
 }
 
-func (t *queryLoopTestTask) IsSubTask() bool {
+func (t *contextCancellationTestTask) IsSubTask() bool {
 	return t.subTask
 }
 
-func (t *queryLoopTestTask) PreExecute(context.Context) error {
+func (t *contextCancellationTestTask) PreExecute(context.Context) error {
 	t.preExecuteCalls.Add(1)
 	if t.preExecute != nil {
 		t.preExecute()
@@ -51,17 +51,17 @@ func (t *queryLoopTestTask) PreExecute(context.Context) error {
 	return nil
 }
 
-func (t *queryLoopTestTask) Execute(context.Context) error {
+func (t *contextCancellationTestTask) Execute(context.Context) error {
 	t.executeCalls.Add(1)
 	return nil
 }
 
-func (t *queryLoopTestTask) PostExecute(context.Context) error {
+func (t *contextCancellationTestTask) PostExecute(context.Context) error {
 	t.postExecuteCalls.Add(1)
 	return nil
 }
 
-func (t *queryLoopTestTask) Notify(err error) {
+func (t *contextCancellationTestTask) Notify(err error) {
 	t.mockDqlTask.Notify(err)
 	t.notified <- err
 }
@@ -99,7 +99,7 @@ func TestTaskScheduler_QueryLoopContextDoneBeforeExecution(t *testing.T) {
 					go sched.queryLoop(lane)
 
 					started := make(chan struct{})
-					blockingTask := &queryLoopTestTask{
+					blockingTask := &contextCancellationTestTask{
 						mockDqlTask: newDefaultMockDqlTask(),
 						subTask:     subTask,
 						preExecute: func() {
@@ -121,7 +121,7 @@ func TestTaskScheduler_QueryLoopContextDoneBeforeExecution(t *testing.T) {
 						ctx, cancel = context.WithTimeout(context.Background(), time.Second)
 					}
 					t.Cleanup(cancel)
-					task := &queryLoopTestTask{
+					task := &contextCancellationTestTask{
 						mockDqlTask: newMockDqlTask(ctx),
 						subTask:     subTask,
 						notified:    make(chan error, 1),
