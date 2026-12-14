@@ -25,6 +25,7 @@
 #include <thread>
 #include <folly/ScopeGuard.h>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <utility>
 #include <vector>
@@ -60,6 +61,10 @@
 #include "filemanager/InputStream.h"
 #include "futures/Executor.h"
 #include "gtest/gtest.h"
+#include "index/IndexTypeAdapter.h"
+#include "index/contracts/query/IJsonIndexReader.h"
+#include "index/contracts/query/INullReader.h"
+#include "indexbuilder/BuildInputMaterializer.h"
 #include "storage/artifact/ArtifactStats.h"
 #include "segcore/json_stats/JsonKeyStats.h"
 #include "milvus-storage/common/constants.h"
@@ -72,6 +77,7 @@
 #include "plan/PlanNode.h"
 #include "query/ExecPlanNodeVisitor.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
+#include "segcore/SegcoreConfig.h"
 #include "segcore/SegmentSealed.h"
 #include "segcore/storagev2translator/JsonStatsTranslator.h"
 #include "simdjson/padded_string.h"
@@ -83,6 +89,7 @@
 #include "storage/ThreadPools.h"
 #include "storage/Types.h"
 #include "storage/Util.h"
+#include "storage/artifact/FileSink.h"
 #include "test_utils/Constants.h"
 #include "test_utils/cachinglayer_test_utils.h"
 #include "test_utils/GenExprProto.h"
@@ -994,16 +1001,17 @@ TEST(JsonStatsLazyInitializationTest,
     constexpr int64_t row_count = 3;
     auto schema = std::make_shared<Schema>();
     const auto field = schema->AddDebugField("json", DataType::JSON);
-    auto built = BuildJsonStatsIndex(
-        {R"({"a":1,"tags":[1,2]})", R"({"a":9,"tags":[5]})", R"({})"},
-        field,
-        TestLocalPath,
-        1416,
-        2416,
-        segment_id,
-        field.get(),
-        5416,
-        1);
+    const std::vector<std::string> documents{
+        R"({"a":1,"tags":[1,2]})", R"({"a":9,"tags":[5]})", R"({})"};
+    auto built = BuildJsonStatsIndex(documents,
+                                     field,
+                                     TestLocalPath,
+                                     1416,
+                                     2416,
+                                     segment_id,
+                                     field.get(),
+                                     5416,
+                                     1);
     auto segment =
         segcore::CreateSealedSegment(schema, empty_index_meta, segment_id);
     auto* sealed =
@@ -1011,6 +1019,9 @@ TEST(JsonStatsLazyInitializationTest,
     ASSERT_NE(sealed, nullptr);
     sealed->SetJsonStatsForTesting(field,
                                    MakeCountedJsonStatsSlot(built, field).slot);
+    milvus::test::expr_index::RawFieldFiles files;
+    segment->LoadFieldData(
+        files.Prepare(field, {milvus::test::expr_index::JsonField(documents)}));
     auto snapshot = sealed->CaptureReadSnapshot();
     ASSERT_NE(snapshot, nullptr);
     ASSERT_NE(snapshot->GetExprCacheGeneration(), nullptr);
@@ -1112,7 +1123,7 @@ TEST(JsonStatsLazyInitializationTest,
         EXPECT_FALSE(JsonStatsProjectionTestAccessor::FirstCellLoaded(
             *stats, test_case.projection));
 
-        auto bitmap = std::dynamic_pointer_cast<ColumnVector>(rows);
+        auto bitmap = milvus::test::GetColumnVectorForTest(rows);
         ASSERT_NE(bitmap, nullptr);
         ASSERT_EQ(bitmap->size(), row_count);
         TargetBitmapView matches(bitmap->GetRawData(), row_count);
@@ -2720,7 +2731,7 @@ TEST_P(JsonStatsExistsOrderTest, ResolvedParentSkipsRemainingColumns) {
             query::ExecuteQueryExpr(plan, segment.get(), n, MAX_TIMESTAMP);
         ASSERT_EQ(result.size(), n);
         for (int64_t i = 0; i < n; ++i) {
-            EXPECT_EQ(bool(result[i]), i != n - 1 || last_row != Empty) << i;
+            EXPECT_TRUE(result[i]) << i;
             EXPECT_EQ(bool(result[i]),
                       Json(simdjson::padded_string(rows[i])).exist("/parent"))
                 << i;
@@ -2746,6 +2757,291 @@ INSTANTIATE_TEST_SUITE_P(JsonStatsFieldNameOrder,
                          JsonStatsExistsOrderTest,
                          ::testing::Bool());
 
+namespace {
+
+segcore::SegmentSealedUPtr
+LoadLegacyJsonPathIndex(const SchemaPtr& schema,
+                        const FieldDataPtr& data,
+                        const storage::FileManagerContext& context) {
+    const auto& meta = context.fieldDataMeta;
+    const FieldId field(meta.field_id);
+    const auto count = data->get_num_rows();
+    // Use the scattered writer and the segment loader. Installing an index
+    // by hand with a separately loaded column would mask raw-data pruning.
+    const auto adapted = AdaptIndexType({
+        .index_type = INVERTED_INDEX_TYPE,
+        .field_type = DataType::JSON,
+        .params = {{JSON_PATH, "/a"},
+                   {JSON_CAST_TYPE, "VARCHAR"},
+                   {FIELD_ID, field.get()},
+                   {SCALAR_INDEX_ENGINE_VERSION, 2},
+                   {"nullable", true},
+                   {"num_rows", count}},
+    });
+    auto materializer =
+        indexbuilder::MakeScalarBuildInputMaterializer(DataType::JSON,
+                                                       adapted.value_type,
+                                                       count,
+                                                       adapted.family,
+                                                       adapted.params);
+    materializer->Add(data);
+    auto artifact = std::move(*materializer).Build();
+    storage::V1DiskSink sink(context);
+    artifact->Serialize(sink);
+    const auto files = sink.Finish();
+    sink.ReleaseLocalStaging();
+
+    proto::segcore::SegmentLoadInfo info;
+    info.set_collectionid(meta.collection_id);
+    info.set_partitionid(meta.partition_id);
+    info.set_segmentid(meta.segment_id);
+    info.set_num_of_rows(count);
+    info.set_insert_channel("json-legacy-index");
+    info.set_priority(proto::common::LoadPriority::HIGH);
+    auto* index_info = info.add_index_infos();
+    index_info->set_fieldid(field.get());
+    index_info->set_buildid(context.indexMeta.build_id);
+    index_info->set_indexid(context.indexMeta.build_id);
+    index_info->set_index_version(context.indexMeta.index_version);
+    index_info->set_current_scalar_index_version(2);
+    index_info->set_index_size(files.MemSize());
+    index_info->set_num_rows(count);
+    for (const auto& file : files.Files()) {
+        const auto name = std::filesystem::path(file.file_name).filename();
+        EXPECT_NE(name, INDEX_JSON_NULL_VALUE_OFFSET_FILE_NAME);
+        EXPECT_NE(name, INDEX_JSON_EMPTY_CONTAINER_OFFSET_FILE_NAME);
+        index_info->add_index_file_paths(file.file_name);
+    }
+    const auto add_param = [&](const std::string& key,
+                               const std::string& value) {
+        auto* kv = index_info->add_index_params();
+        kv->set_key(key);
+        kv->set_value(value);
+    };
+    add_param(INDEX_TYPE, INVERTED_INDEX_TYPE);
+    add_param(JSON_PATH, "/a");
+    add_param(JSON_CAST_TYPE, "VARCHAR");
+    add_param(LOAD_PRIORITY, "HIGH");
+    add_param("warmup", "disable");
+
+    const auto add_binlog = [&](FieldId fid, const FieldDataPtr& chunk) {
+        const auto raw =
+            PrepareSingleFieldInsertBinlog(meta.collection_id,
+                                           meta.partition_id,
+                                           meta.segment_id,
+                                           fid.get(),
+                                           {chunk},
+                                           context.chunkManagerPtr);
+        const auto& file = raw.field_infos.at(fid.get());
+        auto* field_log = info.add_binlog_paths();
+        field_log->set_fieldid(fid.get());
+        auto* log = field_log->add_binlogs();
+        log->set_log_path(file.insert_files.front());
+        log->set_entries_num(file.entries_nums.front());
+        log->set_log_size(file.memory_sizes.front());
+    };
+    auto keys =
+        storage::CreateFieldData(DataType::INT64, DataType::NONE, false);
+    std::vector<int64_t> values(count);
+    std::iota(values.begin(), values.end(), 0);
+    keys->FillFieldData(values.data(), values.size());
+    add_binlog(schema->get_primary_field_id().value(), keys);
+    add_binlog(field, data);
+
+    auto segment =
+        segcore::CreateSealedSegment(schema, empty_index_meta, meta.segment_id);
+    segment->SetLoadInfo(std::move(info));
+    tracer::TraceContext trace{};
+    OpContext ctx;
+    segment->Load(trace, &ctx);
+    return segment;
+}
+
+}  // namespace
+
+TEST(JsonStatsExistsTest, AllAtOnceBoundsUnresolvedRawReads) {
+    DisableExprCache disable_cache;
+    class RecordingColumn final : public ChunkedVariableColumn<Json> {
+     public:
+        using ChunkedVariableColumn<Json>::ChunkedVariableColumn;
+        mutable std::vector<int64_t> sizes;
+        TakeResultPtr
+        Take(OpContext* ctx, TakeOptions options) const override {
+            sizes.push_back(options.offsets.size);
+            return ChunkedVariableColumn<Json>::Take(ctx, std::move(options));
+        }
+    };
+    class Segment final : public segcore::ChunkedSegmentSealedImpl {
+     public:
+        using ChunkedSegmentSealedImpl::ChunkedSegmentSealedImpl;
+        std::shared_ptr<RecordingColumn> raw;
+        std::pair<std::shared_ptr<ColumnInterface>, FieldSkipMetricsView>
+        GetDataScanResources(FieldId) const override {
+            return {raw, {}};
+        }
+        bool
+        HasFieldData(FieldId) const override {
+            return raw != nullptr;
+        }
+        int64_t
+        get_row_count() const override {
+            return raw ? raw->NumRows() : 0;
+        }
+    };
+
+    constexpr int64_t n = 17;
+    constexpr int64_t id = 55631;
+    auto schema = std::make_shared<Schema>();
+    const auto fid = schema->AddDebugField("json", DataType::JSON);
+    const std::vector<std::string> rows(n, R"({"other":1})");
+    auto stats = BuildAndLoadJsonKeyStats(
+        rows, fid, TestLocalPath, id, id, id, fid.get(), id, 1);
+    arrow::BinaryBuilder builder;
+    for (const auto& row : rows) {
+        ASSERT_TRUE(builder.Append(row).ok());
+    }
+    std::shared_ptr<arrow::Array> values;
+    ASSERT_TRUE(builder.Finish(&values).ok());
+    std::vector<std::unique_ptr<Chunk>> chunks;
+    chunks.push_back(create_chunk((*schema)[fid], {values}, false));
+    auto slot = cachinglayer::Manager::GetInstance().CreateCacheSlot<Chunk>(
+        std::make_unique<TestChunkTranslator>(
+            std::vector<int64_t>{n}, "exists_raw_batches", std::move(chunks)),
+        nullptr);
+    Segment segment(
+        schema, empty_index_meta, segcore::SegcoreConfig::default_config(), id);
+    segment.raw =
+        std::make_shared<RecordingColumn>(std::move(slot), (*schema)[fid]);
+    segment.SetJsonStatsForTesting(fid,
+                                   MakeTestJsonStatsSlot(std::move(stats)));
+    auto exists = std::make_shared<expr::ExistsExpr>(
+        expr::ColumnInfo(fid, DataType::JSON, {"missing"}));
+    exec::PhyExistsFilterExpr probe(
+        {}, exists, "exists-batches", nullptr, &segment, n, 7, 0);
+    probe.SetResultCacheAllowed(false);
+    ASSERT_TRUE(probe.CanExecuteAllAtOnce());
+    ASSERT_EQ(probe.GetExecPath(), exec::ExprExecPath::JsonStats);
+    probe.SetExecuteAllAtOnce();
+    exec::QueryContext query(DEAFULT_QUERY_ID, &segment, n, MAX_TIMESTAMP);
+    exec::ExecContext context(&query);
+    exec::EvalCtx eval(&context);
+    VectorPtr result;
+    probe.Eval(eval, result);
+    const auto column = milvus::test::GetColumnVectorForTest(result);
+    ASSERT_NE(column, nullptr);
+    ASSERT_EQ(column->size(), n);
+    EXPECT_EQ(TargetBitmapView(column->GetRawData(), n).count(), 0);
+    EXPECT_TRUE(TargetBitmapView(column->GetValidRawData(), n).all());
+    EXPECT_EQ(segment.raw->sizes, (std::vector<int64_t>{7, 7, 3}));
+}
+
+TEST(JsonStatsExistsTest, LegacyPathIndexFallsBackToOriginalColumn) {
+    DisableExprCache disable_cache;
+    milvus::test::ExprBatchSizeGuard batch_size(3);
+    auto& config = segcore::SegcoreConfig::default_config();
+    const auto lazy = config.get_lazy_index_slot_enabled();
+    auto restore =
+        folly::makeGuard([&] { config.set_lazy_index_slot_enabled(lazy); });
+    config.set_lazy_index_slot_enabled(true);
+
+    const std::vector<std::string> rows = {R"({"a":"ignored"})",
+                                           "null",
+                                           "{}",
+                                           R"({"a":null})",
+                                           R"({"a":[]})",
+                                           R"({"a":{}})",
+                                           R"({"a":[null,{"b":[]}]})",
+                                           R"({"a":42})",
+                                           R"({"a":""})",
+                                           R"({"a":"value"})"};
+    const std::vector<uint8_t> validity{0xfe, 0x03};
+    const auto data =
+        milvus::test::expr_index::JsonField(rows, true, validity.data());
+    auto schema = std::make_shared<Schema>();
+    const auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    const auto field = schema->AddDebugField("doc", DataType::JSON, true);
+    constexpr int64_t id = 55304;
+    auto stats = BuildJsonStatsIndex(
+        rows, field, TestRemotePath, id, id, id, field.get(), id, 1, &validity);
+
+    auto segment = LoadLegacyJsonPathIndex(schema, data, stats.ctx);
+    ASSERT_TRUE(segment->HasFieldData(field));
+    ASSERT_TRUE(segment->HasJsonIndex(field));
+    const auto registrations = segment->IndexRegistrations(field);
+    ASSERT_EQ(registrations.size(), 1);
+    ASSERT_EQ(registrations.front().json_path, "/a");
+    const expr::ColumnInfo path(field, DataType::JSON, {"a"}, true);
+    const auto exists = std::make_shared<expr::ExistsExpr>(path);
+    const auto is_json_null = std::make_shared<expr::NullExpr>(
+        path, proto::plan::NullExpr_NullOp_IsJsonNull);
+    const auto check = [&](const expr::TypedExprPtr& predicate,
+                           exec::ExprExecPath expected_path,
+                           auto expected) {
+        SCOPED_TRACE(predicate->ToString());
+        exec::QueryContext query(
+            DEAFULT_QUERY_ID, segment.get(), rows.size(), MAX_TIMESTAMP);
+        query.set_read_snapshot(segment->CaptureReadSnapshot());
+        exec::ExecContext context(&query);
+        auto compiled =
+            exec::CompileExpressions({predicate}, &context, {}, false);
+        auto physical = std::dynamic_pointer_cast<exec::PhyExistsFilterExpr>(
+            compiled.at(0));
+        ASSERT_NE(physical, nullptr);
+        ASSERT_EQ(physical->GetExecPath(), expected_path);
+        exec::EvalCtx eval(&context);
+        for (size_t seen = 0; seen < rows.size();) {
+            VectorPtr result;
+            physical->Eval(eval, result);
+            const auto column = milvus::test::GetColumnVectorForTest(result);
+            ASSERT_NE(column, nullptr);
+            ASSERT_GT(column->size(), 0);
+            ASSERT_LE(seen + column->size(), rows.size());
+            TargetBitmapView actual(column->GetRawData(), column->size());
+            TargetBitmapView valid(column->GetValidRawData(), column->size());
+            for (size_t i = 0; i < column->size(); ++i) {
+                EXPECT_TRUE(valid[i]) << seen + i;
+                EXPECT_EQ(bool(actual[i]), expected(seen + i)) << seen + i;
+            }
+            seen += column->size();
+        }
+    };
+    const auto present = [](size_t row) { return row >= 3; };
+    const auto null_value = [](size_t row) { return row == 3; };
+    check(exists, exec::ExprExecPath::RawData, present);
+    check(is_json_null, exec::ExprExecPath::RawData, null_value);
+
+    OpContext ctx;
+    auto reader = segment->CreateIndexReader(&ctx, registrations.front().key);
+    const auto* json = dynamic_cast<const IJsonIndexReader*>(reader.get());
+    ASSERT_NE(json, nullptr);
+    ASSERT_TRUE(reader->Caps().json_paths);
+    ASSERT_FALSE(json->SupportsPathPredicates("/a"));
+    // Legacy presence includes the failed VARCHAR cast, but misses JSON
+    // nulls and recursively empty containers.
+    const auto legacy = json->Exists("/a");
+    auto typed = json->Resolve("/a", JsonCastType::FromString("VARCHAR"));
+    const auto* nulls = dynamic_cast<const INullReader*>(typed.get());
+    ASSERT_NE(nulls, nullptr);
+    const auto comparable = nulls->IsNotNull();
+    ASSERT_EQ(legacy.size(), rows.size());
+    ASSERT_EQ(comparable.size(), rows.size());
+    for (size_t i = 0; i < rows.size(); ++i) {
+        EXPECT_EQ(bool(legacy[i]), i >= 7) << i;
+        EXPECT_EQ(bool(comparable[i]), i >= 8) << i;
+    }
+
+    auto counted = MakeCountedJsonStatsSlot(stats, field);
+    auto* sealed =
+        dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    sealed->SetJsonStatsForTesting(field, counted.slot);
+    check(is_json_null, exec::ExprExecPath::RawData, null_value);
+    EXPECT_EQ(counted.translator->LoadCount(), 0);
+    check(exists, exec::ExprExecPath::JsonStats, present);
+    EXPECT_EQ(counted.translator->LoadCount(), 1);
+}
+
 // #55290: JSON path IS NOT NULL compiles to EXISTS, and IS NULL to NOT
 // EXISTS. Compare both plans with stats off/on/off after building and loading
 // actual stats files, including a layout that keeps all values in shared BSON.
@@ -2759,21 +3055,21 @@ TEST(JsonStatsExistsTest, EmptyContainersMatchRawAfterReload) {
         bool valid = true;
     };
     const std::vector<Row> rows = {
-        {R"({"parent":{"a":[]}})", false, false},
-        {R"({"parent":{"a":[null]}})", false, false},
-        {R"({"parent":{"a":[null,null]}})", false, false},
-        {R"({"parent":{"a":[[]]}})", false, false},
-        {R"({"parent":{"a":[{}, {"x":null}]}})", false, false},
-        {R"({"parent":{"a":[null,[],{}]}})", false, false},
-        {R"({"parent":{"a":[{"x":[null,{}]}]}})", false, false},
+        {R"({"parent":{"a":[]}})", true, true},
+        {R"({"parent":{"a":[null]}})", true, true},
+        {R"({"parent":{"a":[null,null]}})", true, true},
+        {R"({"parent":{"a":[[]]}})", true, true},
+        {R"({"parent":{"a":[{}, {"x":null}]}})", true, true},
+        {R"({"parent":{"a":[null,[],{}]}})", true, true},
+        {R"({"parent":{"a":[{"x":[null,{}]}]}})", true, true},
         {R"({"parent":{"a":[0]}})", true, true},
         {R"({"parent":{"a":[false]}})", true, true},
         {R"({"parent":{"a":[""]}})", true, true},
         {R"({"parent":{"a":[null,[],{"x":1}]}})", true, true},
-        {R"({"parent":{"a":null}})", false, false},
-        {R"({"parent":{"a":{}}})", false, false},
-        {R"({"parent":{}})", false, false},
-        {R"({"parent":null})", false, false},
+        {R"({"parent":{"a":null}})", true, true},
+        {R"({"parent":{"a":{}}})", true, true},
+        {R"({"parent":{}})", false, true},
+        {R"({"parent":null})", false, true},
         {R"({"parent2":{"a":[1]}})", false, false},
         {R"({"parent":{"a":0}})", true, true},
         {R"({"parent":{"a":false}})", true, true},
@@ -2781,8 +3077,7 @@ TEST(JsonStatsExistsTest, EmptyContainersMatchRawAfterReload) {
         // Shared empty siblings must not erase a shredded nonempty child.
         {R"({"parent":{"a":[1],"empty":null}})", true, true},
         {R"({"parent":{"a":[1],"empty":{}}})", true, true},
-        // A shared nonempty sibling makes the parent exist, not the array.
-        {R"({"parent":{"a":[],"other":1}})", false, true},
+        {R"({"parent":{"a":[],"other":1}})", true, true},
         {R"({"parent":{"a":[1]}})", false, false, false},
     };
     std::vector<std::string> json_strings;
@@ -2994,8 +3289,6 @@ TEST(ExprCacheFlightJsonStatsTest, ExistsComputesOnceAndMatchesRawData) {
         auto info = files.Prepare(field, {data});
         segment->LoadFieldData(info);
         raw->LoadFieldData(info);
-        segment->DropFieldData(field);
-        ASSERT_FALSE(segment->HasFieldData(field));
 
         for (const auto* path : {"n", "mixed", "parent", "missing"}) {
             SCOPED_TRACE(path);

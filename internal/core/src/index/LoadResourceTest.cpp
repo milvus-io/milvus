@@ -1080,6 +1080,70 @@ TEST(ScalarIndexV3ResourceTest, BitmapMmapConstructionRemainsPrivate) {
     }
 }
 
+TEST(ScalarIndexV3ResourceTest, ExactJsonReservesBothPathBitmapsEvenWhenEmpty) {
+    constexpr int64_t rows = 1 << 20;
+    const auto bitmap = TargetBitmap(rows).size_in_bytes();
+    for (const bool exact : {false, true}) {
+        ResourceFixture fixture;
+        Config metadata = {{"has_non_exist", false}};
+        if (exact) {
+            metadata[JSON_INDEX_HAS_NULL_VALUES] = false;
+            metadata[JSON_INDEX_HAS_EMPTY_CONTAINERS] = false;
+        }
+        // One present value fails the cast. Only typed validity has an offset.
+        const auto path = fixture.WritePacked(
+            {{"engine", {1}},
+             {INDEX_NULL_OFFSET, std::vector<uint8_t>(sizeof(size_t))}},
+            metadata);
+        for (const bool async : {false, true}) {
+            fixture.context.use_async_load = async;
+            const auto load =
+                ScalarIndexFileLoadResource(DataType::JSON,
+                                            fixture.Size(path),
+                                            V3Params(INVERTED_INDEX_TYPE),
+                                            true,
+                                            rows,
+                                            {path},
+                                            fixture.context);
+            const auto resident =
+                kScalarIndexFixedResidentBytes + (exact ? 3 : 2) * bitmap;
+            EXPECT_EQ(load.request.final_memory_cost, resident);
+            EXPECT_GE(load.request.max_memory_cost -
+                          load.shared_overhead.memory_bytes,
+                      resident + sizeof(size_t));
+        }
+    }
+}
+
+TEST(ScalarIndexV3ResourceTest,
+     ExactJsonKeepsRestoredOffsetsPrivateDuringLoad) {
+    ResourceFixture fixture;
+    const auto indices = [](std::initializer_list<size_t> rows) {
+        std::vector<uint8_t> data(rows.size() * sizeof(size_t));
+        std::memcpy(data.data(), rows.begin(), data.size());
+        return data;
+    };
+    const auto path = fixture.WritePacked(
+        {{"index_data", {1}},
+         {INDEX_NON_EXIST_OFFSET_FILE_NAME, indices({0, 1})},
+         {INDEX_JSON_NULL_VALUE_OFFSET_FILE_NAME, indices({0})},
+         {INDEX_JSON_EMPTY_CONTAINER_OFFSET_FILE_NAME, indices({1})}},
+        {{"has_non_exist", true},
+         {JSON_INDEX_HAS_NULL_VALUES, true},
+         {JSON_INDEX_HAS_EMPTY_CONTAINERS, true}});
+    fixture.context.use_async_load = true;
+    const auto load = ScalarIndexFileLoadResource(DataType::JSON,
+                                                  fixture.Size(path),
+                                                  V3Params(ASCENDING_SORT),
+                                                  true,
+                                                  65,
+                                                  {path},
+                                                  fixture.context);
+    EXPECT_GE(load.request.max_memory_cost - load.request.final_memory_cost -
+                  load.shared_overhead.memory_bytes,
+              2 * sizeof(size_t));
+}
+
 TEST(ScalarIndexV3ResourceTest, TantivyValidityCrossesWordBoundaryOnce) {
     constexpr int64_t rows = 65;
     constexpr uint64_t index_bytes = 1024;

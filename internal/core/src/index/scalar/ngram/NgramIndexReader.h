@@ -76,6 +76,7 @@ struct NgramIndexStorage {
     bool all_valid_{false};
     TargetBitmap valid_bitmap_;
     std::shared_ptr<const TargetBitmap> json_exists;
+    std::shared_ptr<const TargetBitmap> json_null_values;
     DataType value_type_{DataType::VARCHAR};
 
     uintptr_t min_gram_{0};

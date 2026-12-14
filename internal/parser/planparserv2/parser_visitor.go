@@ -2728,14 +2728,18 @@ func (v *ParserVisitor) VisitExists(ctx *parser.ExistsContext) interface{} {
 			"exists operations are only supportted on json key")
 	}
 
+	return jsonPathExistsPredicate(columnInfo)
+}
+
+func jsonPathExistsPredicate(column *planpb.ColumnInfo) *ExprWithType {
 	return &ExprWithType{
 		expr: &planpb.Expr{
 			Expr: &planpb.Expr_ExistsExpr{
 				ExistsExpr: &planpb.ExistsExpr{
 					Info: &planpb.ColumnInfo{
-						FieldId:    columnInfo.GetFieldId(),
-						DataType:   columnInfo.GetDataType(),
-						NestedPath: columnInfo.GetNestedPath(),
+						FieldId:    column.GetFieldId(),
+						DataType:   column.GetDataType(),
+						NestedPath: column.GetNestedPath(),
 					},
 				},
 			},
@@ -2852,6 +2856,10 @@ func (v *ParserVisitor) visitElementNullExpr(structSubField antlr.TerminalNode, 
 	if err != nil {
 		return err
 	}
+	return nullPredicate(column, op)
+}
+
+func nullPredicate(column *planpb.ColumnInfo, op planpb.NullExpr_NullOp) *ExprWithType {
 	return &ExprWithType{
 		expr: &planpb.Expr{
 			Expr: &planpb.Expr_NullExpr{
@@ -2863,6 +2871,26 @@ func (v *ParserVisitor) visitElementNullExpr(structSubField antlr.TerminalNode, 
 		},
 		dataType: schemapb.DataType_Bool,
 	}
+}
+
+func (v *ParserVisitor) VisitIsJsonNull(ctx *parser.IsJsonNullContext) interface{} {
+	path := ctx.JSONIdentifier()
+	if path != nil {
+		// A struct parent has no physical column. Resolving s[0] as a
+		// dynamic key would silently test $meta["s"][0] instead.
+		base, _, _ := strings.Cut(path.GetText(), "[")
+		if v.schema.GetStructArrayFieldFromName(decodeUnicode(base)) != nil {
+			return merr.WrapErrQueryPlanMsg("IS JSON_NULL does not support struct arrays: %s", path.GetText())
+		}
+	}
+	column, err := v.getNullExprColumnInfo(ctx.FieldName(), path)
+	if err != nil {
+		return err
+	}
+	if column.GetDataType() != schemapb.DataType_JSON {
+		return merr.WrapErrParameterInvalidMsg("IS JSON_NULL requires a JSON field or path, got: %s", ctx.GetText())
+	}
+	return nullPredicate(column, planpb.NullExpr_IsJsonNull)
 }
 
 func (v *ParserVisitor) VisitIsNotNull(ctx *parser.IsNotNullContext) interface{} {
@@ -2879,39 +2907,15 @@ func (v *ParserVisitor) VisitIsNotNull(ctx *parser.IsNotNullContext) interface{}
 
 	if len(column.NestedPath) != 0 {
 		if typeutil.IsArrayType(column.GetDataType()) {
-			return merr.WrapErrParameterInvalidMsg("IsNull/IsNotNull operations are not supported on array element access, got: %s", ctx.GetText())
+			if len(column.NestedPath) != 1 {
+				return merr.WrapErrParameterInvalidMsg("IS NOT NULL requires a single ARRAY subscript, got: %s", ctx.GetText())
+			}
+			return nullPredicate(column, planpb.NullExpr_SubscriptIsNotNull)
 		}
-		// convert json not null expr to exists expr, eg: json['a'] is not null -> exists json['a']
-		expr := &planpb.Expr{
-			Expr: &planpb.Expr_ExistsExpr{
-				ExistsExpr: &planpb.ExistsExpr{
-					Info: &planpb.ColumnInfo{
-						FieldId:    column.FieldId,
-						DataType:   column.DataType,
-						NestedPath: column.NestedPath,
-					},
-				},
-			},
-		}
-
-		return &ExprWithType{
-			expr:     expr,
-			dataType: schemapb.DataType_Bool,
-		}
+		return jsonPathExistsPredicate(column)
 	}
 
-	expr := &planpb.Expr{
-		Expr: &planpb.Expr_NullExpr{
-			NullExpr: &planpb.NullExpr{
-				ColumnInfo: column,
-				Op:         planpb.NullExpr_IsNotNull,
-			},
-		},
-	}
-	return &ExprWithType{
-		expr:     expr,
-		dataType: schemapb.DataType_Bool,
-	}
+	return nullPredicate(column, planpb.NullExpr_IsNotNull)
 }
 
 func (v *ParserVisitor) VisitIsNull(ctx *parser.IsNullContext) interface{} {
@@ -2928,26 +2932,17 @@ func (v *ParserVisitor) VisitIsNull(ctx *parser.IsNullContext) interface{} {
 
 	if len(column.NestedPath) != 0 {
 		if typeutil.IsArrayType(column.GetDataType()) {
-			return merr.WrapErrParameterInvalidMsg("IsNull/IsNotNull operations are not supported on array element access, got: %s", ctx.GetText())
-		}
-		// convert json is null expr to not exists expr, eg: json['a'] is null -> not exists json['a']
-		expr := &planpb.Expr{
-			Expr: &planpb.Expr_ExistsExpr{
-				ExistsExpr: &planpb.ExistsExpr{
-					Info: &planpb.ColumnInfo{
-						FieldId:    column.FieldId,
-						DataType:   column.DataType,
-						NestedPath: column.NestedPath,
-					},
-				},
-			},
+			if len(column.NestedPath) != 1 {
+				return merr.WrapErrParameterInvalidMsg("IS NULL requires a single ARRAY subscript, got: %s", ctx.GetText())
+			}
+			return nullPredicate(column, planpb.NullExpr_SubscriptIsNull)
 		}
 		return &ExprWithType{
 			expr: &planpb.Expr{
 				Expr: &planpb.Expr_UnaryExpr{
 					UnaryExpr: &planpb.UnaryExpr{
 						Op:    unaryLogicalOpMap[parser.PlanParserNOT],
-						Child: expr,
+						Child: jsonPathExistsPredicate(column).expr,
 					},
 				},
 			},
@@ -2955,18 +2950,7 @@ func (v *ParserVisitor) VisitIsNull(ctx *parser.IsNullContext) interface{} {
 		}
 	}
 
-	expr := &planpb.Expr{
-		Expr: &planpb.Expr_NullExpr{
-			NullExpr: &planpb.NullExpr{
-				ColumnInfo: column,
-				Op:         planpb.NullExpr_IsNull,
-			},
-		},
-	}
-	return &ExprWithType{
-		expr:     expr,
-		dataType: schemapb.DataType_Bool,
-	}
+	return nullPredicate(column, planpb.NullExpr_IsNull)
 }
 
 func (v *ParserVisitor) resolveContainsField(

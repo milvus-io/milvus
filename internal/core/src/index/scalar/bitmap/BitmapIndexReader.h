@@ -138,6 +138,7 @@ struct BitmapPostingStorage {
     std::vector<const T*> range_keys;
     std::vector<uint64_t> range_prefix;
     std::shared_ptr<const TargetBitmap> json_exists;
+    std::shared_ptr<const TargetBitmap> json_null_values;
 };
 
 // Long-lived factory result. Reader creation reuses the prepared mappings.

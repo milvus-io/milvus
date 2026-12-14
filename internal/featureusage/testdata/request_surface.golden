@@ -98,8 +98,11 @@ enum	milvus.proto.plan.MatchType.MatchExact
 enum	milvus.proto.plan.MatchType.MatchLeast
 enum	milvus.proto.plan.MatchType.MatchMost
 enum	milvus.proto.plan.NullExpr.NullOp.Invalid
+enum	milvus.proto.plan.NullExpr.NullOp.IsJsonNull
 enum	milvus.proto.plan.NullExpr.NullOp.IsNotNull
 enum	milvus.proto.plan.NullExpr.NullOp.IsNull
+enum	milvus.proto.plan.NullExpr.NullOp.SubscriptIsNotNull
+enum	milvus.proto.plan.NullExpr.NullOp.SubscriptIsNull
 enum	milvus.proto.plan.OpType.Equal
 enum	milvus.proto.plan.OpType.GreaterEqual
 enum	milvus.proto.plan.OpType.GreaterThan

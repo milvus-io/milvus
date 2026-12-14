@@ -98,6 +98,15 @@ class IJsonIndexReader {
     virtual TargetBitmap
     Exists(std::string_view path) const = 0;
 
+    // A complete path predicate distinguishes JSON null from missing and
+    // includes empty containers in path presence. Legacy indexes may only
+    // support Exists with the historical semantics.
+    virtual bool
+    SupportsPathPredicates(std::string_view path) const = 0;
+
+    virtual TargetBitmap
+    IsJsonNull(std::string_view path) const = 0;
+
     // Supported cast vocabulary for this path shape. Empty means unsupported,
     // not that the path happens to be absent from the indexed rows. Check this
     // before invoking Exists().

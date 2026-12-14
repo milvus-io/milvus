@@ -301,6 +301,7 @@ struct SortedIndexStorage {
     sorted_reader_detail::SortedReaderState state;
     sorted_reader_detail::SortedStorageView<T> values;
     std::shared_ptr<const TargetBitmap> json_exists;
+    std::shared_ptr<const TargetBitmap> json_null_values;
 };
 
 template <typename T>

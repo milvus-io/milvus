@@ -129,6 +129,13 @@ inline constexpr std::size_t kBitmapFrozenBatchBytes = 16 * 1024 * 1024;
 // JSON path index file names
 constexpr const char* INDEX_NON_EXIST_OFFSET_FILE_NAME =
     "json_index_non_exist_offsets";
+constexpr const char* INDEX_JSON_NULL_VALUE_OFFSET_FILE_NAME =
+    "json_index_null_value_offsets";
+constexpr const char* INDEX_JSON_EMPTY_CONTAINER_OFFSET_FILE_NAME =
+    "json_index_empty_container_offsets";
+constexpr const char* JSON_INDEX_HAS_NULL_VALUES = "has_json_null_values";
+constexpr const char* JSON_INDEX_HAS_EMPTY_CONTAINERS =
+    "has_json_empty_containers";
 
 // VecIndex node filtering
 constexpr const char* VEC_OPT_FIELDS_PATH = "opt_fields_path";

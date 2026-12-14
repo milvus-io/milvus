@@ -137,6 +137,43 @@ TEST(JsonProjectedHybridIndexBuilderTest, LowCardinalityStringsSelectBitmap) {
     EXPECT_EQ(predicate->In(1, &key).count(), 34);
 }
 
+TEST(JsonProjectedHybridIndexBuilderTest, LegacyPackedPresenceIsNotExact) {
+    const std::vector<std::string> raw = {R"({})",
+                                          R"({"a":null})",
+                                          R"({"a":[]})",
+                                          R"({"a":[null,{}]})",
+                                          R"({"a":"x"})",
+                                          R"({"a":42})"};
+    auto packed = BuildProjectedIndex(raw, DataType::VARCHAR, "VARCHAR", "/a");
+    const auto& backend = ScalarReaderBackends().Get<std::string_view>(
+        "JsonProjectedHybridVarchar");
+    const BackendCaseMetadata metadata{.row_count = raw.size()};
+    {
+        auto reader = OpenV3(backend, packed, metadata);
+        const auto* json = dynamic_cast<const IJsonIndexReader*>(reader.get());
+        ASSERT_NE(json, nullptr);
+        ASSERT_TRUE(json->SupportsPathPredicates("/a"));
+        ExpectHits(json->Exists("/a"), raw.size(), {1, 2, 3, 4, 5});
+        ExpectHits(json->IsJsonNull("/a"), raw.size(), {1});
+    }
+
+    // Reopen the same payload with only the entries available in old V3.
+    // The historical bitmap must still include a failed VARCHAR cast (5).
+    ASSERT_EQ(packed.metadata.erase(JSON_INDEX_HAS_NULL_VALUES), 1);
+    ASSERT_EQ(packed.metadata.erase(JSON_INDEX_HAS_EMPTY_CONTAINERS), 1);
+    ASSERT_EQ(packed.entries.erase(INDEX_JSON_NULL_VALUE_OFFSET_FILE_NAME), 1);
+    ASSERT_EQ(packed.entries.erase(INDEX_JSON_EMPTY_CONTAINER_OFFSET_FILE_NAME),
+              1);
+    for (bool use_async : {false, true}) {
+        SCOPED_TRACE(use_async);
+        auto reader = OpenV3(backend, packed, metadata, use_async);
+        const auto* json = dynamic_cast<const IJsonIndexReader*>(reader.get());
+        ASSERT_NE(json, nullptr);
+        EXPECT_FALSE(json->SupportsPathPredicates("/a"));
+        ExpectHits(json->Exists("/a"), raw.size(), {4, 5});
+    }
+}
+
 TEST(JsonProjectedHybridIndexBuilderTest, HighCardinalityNumbersSelectSorted) {
     auto reservation = knowhere::BuildScheduler::Instance().TryReserve();
     ASSERT_TRUE(reservation.has_value());
@@ -264,7 +301,12 @@ CheckProjectedArrayIndexes(std::string_view type_name,
                         dynamic_cast<const IScalarPredicateReader<T>*>(
                             resolved.get());
                     ASSERT_NE(predicate, nullptr);
-                    ExpectHits(json->Exists("/a"), raw.size(), {0, 1, 5, 6});
+                    // The empty array (2), JSON null (4), and recursively
+                    // empty array (7) all have a value at /a.
+                    ASSERT_TRUE(json->SupportsPathPredicates("/a"));
+                    ExpectHits(
+                        json->Exists("/a"), raw.size(), {0, 1, 2, 4, 5, 6, 7});
+                    ExpectHits(json->IsJsonNull("/a"), raw.size(), {4});
                     // Predicate validity requires an array, independently of path
                     // existence or whether any element matches the cast.
                     ExpectHits(predicate->In(1, &first), raw.size(), {0, 6});

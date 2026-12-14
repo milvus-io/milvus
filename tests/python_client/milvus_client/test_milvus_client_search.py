@@ -356,9 +356,7 @@ class TestMilvusClientSearchInvalid(TestMilvusClientV2Base):
     @pytest.mark.parametrize("nullable", [True, False])
     def test_milvus_client_search_null_expr_array_element(self, nullable):
         """
-        target: test search with null expression on each key of json
-        method: create connection, collection, insert and search
-        expected: raise exception
+        Check NULL predicates on an array slot, including a NULL row and an out-of-range slot.
         """
         client = self._client()
         collection_name = cf.gen_collection_name_by_testcase_name()
@@ -376,24 +374,14 @@ class TestMilvusClientSearchInvalid(TestMilvusClientV2Base):
         self.create_collection(client, collection_name, dimension=dim, schema=schema, index_params=index_params)
         # 2. insert
         vectors = cf.gen_vectors(default_nb, dim)
-        null_expr_ops = ["is null", "IS NULL", "is not null", "IS NOT NULL"]
-        for null_expr_op in null_expr_ops:
-            if nullable:
-                rows = [{default_primary_key_field_name: str(i), default_vector_field_name: vectors[i],
-                        nullable_field_name: None} for i in range(default_nb)]
-            else:
-                rows = [{default_primary_key_field_name: str(i), default_vector_field_name: vectors[i],
-                        nullable_field_name: [1, 2, 3]} for i in range(default_nb)]
-            self.insert(client, collection_name, rows)
-            # 3. search
-            null_expr = nullable_field_name + "[0]" + " " + null_expr_op
-            error = {
-                ct.err_code: 1100,
-                ct.err_msg: "IsNull/IsNotNull operations are not supported on array element access",
-            }
-            self.search(client, collection_name, [vectors[0]],
-                        filter=null_expr,
-                        check_task=CheckTasks.err_res, check_items=error)
+        rows = [{default_primary_key_field_name: str(i), default_vector_field_name: vectors[i],
+                 nullable_field_name: None if nullable else [1, 2, 3]} for i in range(default_nb)]
+        self.insert(client, collection_name, rows)
+        for position, is_null in ((0, nullable), (3, True)):
+            for op, matches in (("IS NULL", is_null), ("IS NOT NULL", not is_null)):
+                expression = f"{nullable_field_name}[{position}] {op}"
+                hits, _ = self.search(client, collection_name, [vectors[0]], limit=1, filter=expression)
+                assert len(hits[0]) == int(matches), expression
 
         self.drop_collection(client, collection_name)
 

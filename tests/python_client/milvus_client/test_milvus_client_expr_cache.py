@@ -221,19 +221,6 @@ def json_number(row, *path, field_name="j"):
     return value if type(value) in (int, float) else None
 
 
-def json_exists(value):
-    """EXISTS requires a non-NULL scalar at or below the selected JSON path."""
-    if value is MISSING or value is None:
-        return False
-    if isinstance(value, dict):
-        return any(json_exists(child) for child in value.values())
-    if isinstance(value, list):
-        return any(json_exists(child) for child in value)
-    # False, zero and the empty string are present scalar values. Containers
-    # containing only NULLs/empty containers are absent under Json::exist().
-    return True
-
-
 def case_params(cases):
     return [pytest.param(case, id=case.name) for case in cases]
 
@@ -343,8 +330,9 @@ def json_cases():
         ),
         FilterCase("offset", 'j["arr"][0] == 7', lambda r: json_number(r, "arr", 0) == 7),
         FilterCase("offset_oob", 'j["arr"][9] == 7', lambda r: False),
-        FilterCase("exists", 'exists j["a"]', lambda r: json_exists(json_path(r, "a"))),
-        FilterCase("not_exists", 'not exists j["a"]', lambda r: not json_exists(json_path(r, "a"))),
+        FilterCase("exists", 'exists j["a"]', lambda r: json_path(r, "a") is not MISSING),
+        FilterCase("not_exists", 'not exists j["a"]', lambda r: json_path(r, "a") is MISSING),
+        FilterCase("json_null", 'j["a"] IS JSON_NULL', lambda r: json_path(r, "a") is None),
         FilterCase("typed_string_index", 'j["label"] == "red"', lambda r: json_path(r, "label") == "red"),
         FilterCase("typed_bool_index", 'j["enabled"] == true', lambda r: json_path(r, "enabled") is True),
         FilterCase("contains", 'json_contains(j["tags"], "red")', lambda r: r["id"] % 12 in (0, 1, 3)),

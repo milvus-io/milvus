@@ -25,7 +25,6 @@
 #include <utility>
 #include <vector>
 
-#include "cachinglayer/CacheSlot.h"
 #include "common/OpContext.h"
 #include "common/Types.h"
 #include "common/Vector.h"
@@ -33,8 +32,8 @@
 #include "exec/expression/EvalCtx.h"
 #include "exec/expression/Expr.h"
 #include "expr/ITypeExpr.h"
-#include "segcore/json_stats/bson_inverted.h"
 #include "segcore/SegmentInterface.h"
+#include "segcore/json_stats/bson_inverted.h"
 
 namespace milvus {
 namespace exec {
@@ -50,7 +49,8 @@ class PhyExistsFilterExpr : public SegmentExpr {
         int64_t active_count,
         int64_t batch_size,
         int32_t consistency_level,
-        const query::PlanOptions& plan_options = {})
+        const query::PlanOptions& plan_options = {},
+        bool is_json_null = false)
         : SegmentExpr(std::move(input),
                       name,
                       op_ctx,
@@ -64,8 +64,9 @@ class PhyExistsFilterExpr : public SegmentExpr {
                       true,
                       false,
                       plan_options),
-          expr_(expr) {
-        // DetermineExecPath();
+          expr_(expr),
+          is_json_null_(is_json_null),
+          raw_batch_size_(batch_size) {
     }
 
     void
@@ -82,7 +83,9 @@ class PhyExistsFilterExpr : public SegmentExpr {
 
     std::string
     ToString() const override {
-        return fmt::format("{}", expr_->ToString());
+        return is_json_null_
+                   ? fmt::format("IS JSON_NULL {}", expr_->column_.ToString())
+                   : expr_->ToString();
     }
 
     bool
@@ -95,26 +98,32 @@ class PhyExistsFilterExpr : public SegmentExpr {
         return expr_->column_;
     }
 
-    bool
-    SupportsJsonStatsExecPath() const override {
-        return true;
-    }
-
     void
     DetermineExecPath() override;
+
+    bool
+    SupportsJsonStatsExecPath() const override {
+        return !is_json_null_;
+    }
 
  private:
     VectorPtr
     EvalJsonExistsForDataSegment(EvalCtx& context);
 
     VectorPtr
-    EvalJsonExistsForIndex();
+    EvalJsonExistsForIndex(const OffsetVector* offsets);
 
     VectorPtr
     EvalJsonExistsForDataSegmentByStats();
 
- private:
+    void
+    CompleteJsonStatsExistence(const std::string& pointer,
+                               TargetBitmap& exists);
+
     std::shared_ptr<const milvus::expr::ExistsExpr> expr_;
+    bool is_json_null_;
+    // All-at-once execution widens result batches, not source column reads.
+    const int64_t raw_batch_size_;
     PinWrapper<index::BsonInvertedIndex*> bson_index_{nullptr};
 };
 }  //namespace exec

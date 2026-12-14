@@ -894,9 +894,9 @@ TEST_P(JsonIndexExistsTest, TestExistsExpr) {
     // bool: exists or not
     std::vector<std::tuple<std::vector<std::string>, bool, uint32_t>>
         test_cases = {
-            {{"a"}, true, 0b1111101000000100},
+            {{"a"}, true, 0b1111111100000100},
             {{"a", "b"}, true, 0b0000100000000000},
-            {{"a"}, false, 0b0000010111111011},
+            {{"a"}, false, 0b0000000011111011},
             {{"a", "b"}, false, 0b1111011111111111},
         };
 
@@ -1189,10 +1189,10 @@ TEST(JsonNonIndexExistsTest, TestExistsExprSealedNoIndex) {
     // bool: exists or not
     std::vector<std::tuple<std::vector<std::string>, bool, uint32_t>>
         test_cases = {
-            {{"a"}, true, 0b111110100000010000000},
-            {{"a", "b"}, true, 0b000010000000000000000},
-            {{"a"}, false, 0b000001011111101111111},
-            {{"a", "b"}, false, 0b111101111111111111111},
+            {{"a"}, true, 0b111111110000010011111},
+            {{"a", "b"}, true, 0b000010000000000001000},
+            {{"a"}, false, 0b000000001111101100000},
+            {{"a", "b"}, false, 0b111101111111111110111},
         };
 
     auto schema = std::make_shared<Schema>();

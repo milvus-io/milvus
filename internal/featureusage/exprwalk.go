@@ -128,10 +128,12 @@ func CollectExprFeatures(expr *planpb.Expr, set *FeatureSet) {
 	case *planpb.Expr_NullExpr:
 		markColumn(e.NullExpr.GetColumnInfo(), set)
 		switch e.NullExpr.GetOp() {
-		case planpb.NullExpr_IsNull:
+		case planpb.NullExpr_IsNull, planpb.NullExpr_SubscriptIsNull:
 			set.Set(FeatureIsNull)
-		case planpb.NullExpr_IsNotNull:
+		case planpb.NullExpr_IsNotNull, planpb.NullExpr_SubscriptIsNotNull:
 			set.Set(FeatureIsNotNull)
+		case planpb.NullExpr_IsJsonNull:
+			set.Set(FeatureIsJsonNull)
 		}
 	case *planpb.Expr_GisfunctionFilterExpr:
 		markColumn(e.GisfunctionFilterExpr.GetColumnInfo(), set)

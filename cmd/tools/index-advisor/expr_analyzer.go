@@ -48,6 +48,7 @@ const (
 	opTextMatch    opClass = "text_match"
 	opContains     opClass = "contains"
 	opIsNull       opClass = "is_null"
+	opIsJSONNull   opClass = "is_json_null"
 	opExists       opClass = "exists"
 	opGeo          opClass = "geo"
 	opNotIndexable opClass = "not_indexable" // field-vs-field and arithmetic comparisons
@@ -226,11 +227,15 @@ func (w *exprWalker) walk(e *planpb.Expr) string {
 
 	case *planpb.Expr_NullExpr:
 		col := w.column(x.NullExpr.GetColumnInfo())
-		w.add(predicate{column: col, op: opIsNull})
-		if x.NullExpr.GetOp() == planpb.NullExpr_IsNotNull {
-			return col.String() + " is not null"
+		op, suffix := opIsNull, " is null"
+		switch x.NullExpr.GetOp() {
+		case planpb.NullExpr_IsNotNull, planpb.NullExpr_SubscriptIsNotNull:
+			suffix = " is not null"
+		case planpb.NullExpr_IsJsonNull:
+			op, suffix = opIsJSONNull, " is json_null"
 		}
-		return col.String() + " is null"
+		w.add(predicate{column: col, op: op})
+		return col.String() + suffix
 
 	case *planpb.Expr_ExistsExpr:
 		col := w.column(x.ExistsExpr.GetInfo())

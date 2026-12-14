@@ -1133,8 +1133,10 @@ SortedIndexLoader::FinishPackedStorage(IndexLoadPlan& plan,
     }
     auto storage = FinishPackedSortedState<T>(
         *state, std::move(data_mapping), std::move(offsets_mapping));
-    storage->json_exists = FinishPackedJsonExists(
-        std::move(state->projection), storage->state.total_num_rows);
+    auto json = FinishPackedJsonPathPredicates(std::move(state->projection),
+                                               storage->state.total_num_rows);
+    storage->json_exists = std::move(json.exists);
+    storage->json_null_values = std::move(json.json_null);
     co_return storage;
 }
 

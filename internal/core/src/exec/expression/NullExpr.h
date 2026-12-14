@@ -107,6 +107,12 @@ class PhyNullExpr : public SegmentExpr {
     VectorPtr
     ExecElementLevelNull(OffsetVector* input);
 
+    bool
+    IsArraySubscript() const;
+
+    VectorPtr
+    ExecArraySubscriptNull(OffsetVector* input);
+
     template <typename T>
     VectorPtr
     ExecVisitorImpl(OffsetVector* input);
