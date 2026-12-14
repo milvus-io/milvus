@@ -155,8 +155,7 @@ struct LoadDiff {
     std::vector<VortexColumnGroupLocalFormat> column_group_formats;
     std::unordered_set<FieldId> loaded_column_fields;
 
-    // Prepared plans fix these projections to lazy materialization even if
-    // warmup/local-format configuration changes before execution.
+    // Lazy projections whose payload is not consumed by another load action.
     DeferredColumnGroups deferred_column_groups;
 
     // Attempt interim construction after these raw fields are prepared. Target

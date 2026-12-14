@@ -8956,10 +8956,6 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupActions(
                              ? std::move(diff.column_group_formats)
                              : ResolveVortexColumnGroupLocalFormats(
                                    column_groups, schema_snapshot);
-    for (const auto& [group, ids] : diff.deferred_column_groups) {
-        local_formats.at(group) = VortexColumnGroupLocalFormat::Default;
-    }
-
     struct VortexGroupLoadTask {
         bool eager_load = false;
         bool is_replace = false;
@@ -9043,6 +9039,14 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupActions(
             }
         }
     }
+    // Classify deferred payloads only after disabled interim builds are removed.
+    std::unordered_set<FieldId> consumed_fields;
+    for (const auto& [field, build] : diff.text_indexes_to_create) {
+        consumed_fields.insert(field);
+    }
+    for (const auto& ids : diff.interim_indexes_to_build) {
+        consumed_fields.insert(ids.begin(), ids.end());
+    }
     auto prepare_policies = [&](const auto& groups, bool eager) {
         for (const auto& [group, ids] : groups) {
             const bool vortex = diff.column_group_formats.at(group) ==
@@ -9052,16 +9056,24 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupActions(
             policy.timestamp_warmup_policy =
                 WarmupPolicyToString(getCacheWarmupPolicy("", false, false));
             const bool lazy =
-                !vortex &&
-                (diff.deferred_column_groups.contains({group, ids}) ||
-                 (segcore_config_.get_lazy_column_group_enabled() &&
-                  segment_load_info.GetStorageVersion() == STORAGE_V3 &&
-                  segment_load_info.HasManifestPath() &&
-                  policy.warmup_policy == "disable" &&
-                  CanUseLazyManifestColumnGroup(
-                      schema_snapshot->get_field_metas(ids),
-                      segment_load_info,
-                      schema_snapshot)));
+                !vortex && segcore_config_.get_lazy_column_group_enabled() &&
+                segment_load_info.GetStorageVersion() == STORAGE_V3 &&
+                segment_load_info.HasManifestPath() &&
+                policy.warmup_policy == "disable" &&
+                CanUseLazyManifestColumnGroup(
+                    schema_snapshot->get_field_metas(ids),
+                    segment_load_info,
+                    schema_snapshot);
+            // Building indexes or struct offsets can read even a lazy column.
+            if (lazy && !diff.load_external_manifest &&
+                std::none_of(ids.begin(), ids.end(), [&](auto id) {
+                    const auto type = (*schema_snapshot)[id].get_data_type();
+                    return consumed_fields.contains(id) ||
+                           type == DataType::ARRAY ||
+                           type == DataType::VECTOR_ARRAY;
+                })) {
+                diff.deferred_column_groups.emplace(group, ids);
+            }
             diff.column_group_policies.emplace(
                 std::make_tuple(group, ids, eager),
                 ColumnGroupLoadPolicy{std::move(policy), lazy});
@@ -9691,40 +9703,6 @@ ChunkedSegmentSealedImpl::PrepareLoadPlan(
     }
     // Make manifest I/O explicit during planning, including external layouts.
     next.LoadPlanningMetadata();
-    if (!diff.load_external_manifest &&
-        next.GetStorageVersion() == STORAGE_V3 && next.HasManifestPath()) {
-        const auto formats = ResolveVortexColumnGroupLocalFormats(
-            next.GetColumnGroups(), layout);
-        std::unordered_set<FieldId> consumed_fields;
-        for (const auto& [field, build] : diff.text_indexes_to_create) {
-            consumed_fields.insert(field);
-        }
-        for (const auto& ids : diff.interim_indexes_to_build) {
-            consumed_fields.insert(ids.begin(), ids.end());
-        }
-        auto prepare_groups = [&](const auto& groups, bool eager) {
-            for (const auto& entry : groups) {
-                const auto& [group, ids] = entry;
-                // Struct-offset construction can materialize a lazy array.
-                const bool consumed =
-                    std::any_of(ids.begin(), ids.end(), [&](auto id) {
-                        const auto type = (*layout)[id].get_data_type();
-                        return consumed_fields.contains(id) ||
-                               type == DataType::ARRAY ||
-                               type == DataType::VECTOR_ARRAY;
-                    });
-                if (!consumed &&
-                    formats.at(group) != VortexColumnGroupLocalFormat::Vortex &&
-                    ShouldDeferManifestColumnGroup(ids, eager, next, layout)) {
-                    diff.deferred_column_groups.insert(entry);
-                }
-            }
-        };
-        prepare_groups(diff.column_groups_to_load, true);
-        prepare_groups(diff.column_groups_to_replace, true);
-        prepare_groups(diff.column_groups_to_lazyload, false);
-        prepare_groups(diff.column_groups_to_lazyreplace, false);
-    }
     PrepareLoadActions(next, diff, layout, existing);
     CheckCancellation(op_ctx, id_, "PrepareLoadPlan");
     return std::make_unique<PreparedLoadPlan>(

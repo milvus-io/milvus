@@ -901,6 +901,27 @@ TEST_P(TestLazyManifest, LazyManifestPreparesInterimIndex) {
         milvus::test::V3SegmentTestData test_data(
             schema, 1, num_rows, 4, TestLocalPath, base_path);
 
+        for (bool enabled : {false, true}) {
+            config.set_enable_interim_segment_index(enabled);
+            auto seg = CreateSealedSegment(schema, index_meta, 3190, config);
+            auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(seg.get());
+            ASSERT_NE(sealed, nullptr);
+            sealed->SetLoadInfo(MakeV3ManifestLoadInfo(test_data, 3190));
+            milvus::OpContext ctx;
+            auto plan = sealed->PrepareLoadPlan(&ctx);
+            EXPECT_EQ(!plan->diff.interim_indexes_to_build.empty(), enabled);
+            const auto& deferred = plan->diff.deferred_column_groups;
+            EXPECT_EQ(std::any_of(deferred.begin(),
+                                  deferred.end(),
+                                  [&](const auto& entry) {
+                                      return std::find(entry.second.begin(),
+                                                       entry.second.end(),
+                                                       vec) !=
+                                             entry.second.end();
+                                  }),
+                      !enabled);
+        }
+
         for (auto warmup : {CacheWarmupPolicy::CacheWarmupPolicy_Disable,
                             CacheWarmupPolicy::CacheWarmupPolicy_Sync,
                             CacheWarmupPolicy::CacheWarmupPolicy_Async}) {
