@@ -147,3 +147,9 @@ type SegmentResourceEstimator interface {
 type ResourceReservation interface {
 	Release()
 }
+
+// ReopenResourceEstimator owns planning, admission and preparation as one
+// operation. An unsupported request returns handled=false before any work.
+type ReopenResourceEstimator interface {
+	TryReopen(context.Context, TransformSegment, segments.ReadState, *querypb.SegmentLoadInfo, CollectionRuntime) (read segments.ReadState, handled bool, err error)
+}

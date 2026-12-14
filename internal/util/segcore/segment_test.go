@@ -23,12 +23,14 @@ import (
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -656,6 +658,28 @@ func TestSealedLoadAndReopenUsePreparedManifest(t *testing.T) {
 			before = readCount(t, "manifest_reopen")
 			require.NoError(t, read.Reopen(tc.ctx, &segcore.ReopenRequest{Collection: collection, LoadInfo: info, LoadFields: []int64{100}}))
 			require.Equal(t, before+tc.reads, readCount(t, "manifest_reopen"))
+			assertEqualCount(t, collection, read, 5)
+			req := &segcore.ReopenRequest{Collection: collection, LoadInfo: info, LoadFields: []int64{100}}
+			req.Admit = func(actions loadresource.ReopenActions) error {
+				require.Empty(t, actions.Fallback)
+				require.Empty(t, actions.Indexes)
+				require.Empty(t, actions.Binlogs)
+				require.Empty(t, actions.Groups)
+				return merr.ErrSegmentRequestResourceFailed
+			}
+			require.ErrorIs(t, read.Reopen(tc.ctx, req), merr.ErrSegmentRequestResourceFailed)
+			// Replace the baseline with the same segment ID, schema and commit
+			// timestamp between the two futures. The admitted diff must not run.
+			req.Admit = func(loadresource.ReopenActions) error {
+				return read.Reopen(tc.ctx, &segcore.ReopenRequest{Collection: collection, LoadInfo: info, LoadFields: []int64{100}})
+			}
+			require.ErrorIs(t, read.Reopen(tc.ctx, req), merr.ErrServiceNotReady)
+			canceled, cancel := context.WithCancel(tc.ctx)
+			defer cancel()
+			req.Admit = func(loadresource.ReopenActions) error { cancel(); return nil }
+			require.ErrorIs(t, read.Reopen(canceled, req), context.Canceled)
+			req.Admit = func(loadresource.ReopenActions) error { return nil }
+			require.NoError(t, read.Reopen(tc.ctx, req))
 			assertEqualCount(t, collection, read, 5)
 		})
 	}

@@ -5319,7 +5319,19 @@ TEST(SealedSegmentLoad, StagedIndexCapabilitySkipsUnavailableRawBinlog) {
             binlog.mutable_binlogs(0)->set_log_path("/replacement-raw-missing");
         }
     }
-    ASSERT_NO_THROW(sealed->Reopen(&context, target));
+    auto replacement = sealed->PlanReopen(&context, target, nullptr, {});
+    ASSERT_EQ(replacement.diff.indexes_to_replace.at(scalar).size(), 1);
+    EXPECT_EQ(replacement.diff.indexes_to_replace.at(scalar)[0].index_build_id,
+              8002);
+    auto stale = sealed->PlanReopen(&context, target, nullptr, {});
+    auto fork = sealed->PinReadState();
+    EXPECT_FALSE(fork->ExecuteReopenPlan(&context, replacement));
+    ASSERT_TRUE(sealed->ExecuteReopenPlan(&context, replacement));
+    EXPECT_FALSE(sealed->ExecuteReopenPlan(&context, replacement));
+    EXPECT_FALSE(sealed->ExecuteReopenPlan(&context, stale));
+    auto unchanged = sealed->PlanReopen(&context, target, nullptr, {});
+    EXPECT_FALSE(unchanged.diff.HasChanges());
+    ASSERT_TRUE(sealed->ExecuteReopenPlan(&context, unchanged));
     EXPECT_TRUE(sealed->HasIndex(scalar));
     EXPECT_FALSE(sealed->HasFieldData(scalar));
 

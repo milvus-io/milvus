@@ -5,10 +5,12 @@ import (
 	"sync/atomic"
 
 	"github.com/apache/arrow/go/v17/arrow"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -26,10 +28,11 @@ type ReadState interface {
 
 type sealedReadState struct {
 	Segment
-	parent     *LocalSegment
-	native     segcore.CSegment
-	fieldSizes map[int64]uint64
-	refs       atomic.Int64
+	parent        *LocalSegment
+	native        segcore.CSegment
+	fieldSizes    map[int64]uint64
+	loadInfoBytes uint64
+	refs          atomic.Int64
 }
 
 func (s *sealedReadState) PKCandidate() pkoracle.Candidate {
@@ -78,6 +81,10 @@ func (s *sealedReadState) RowNum() int64 {
 // waiting for native execution to finish after cancellation.
 func (s *LocalSegment) PrepareReadState(ctx context.Context, reuse ReadState, info *querypb.SegmentLoadInfo, collection *Collection) (ReadState, error) {
 	info = withoutJSONFlatIndexes(info, collection.Schema())
+	return s.prepareReadState(ctx, reuse, info, collection, nil)
+}
+
+func (s *LocalSegment) prepareReadState(ctx context.Context, reuse ReadState, info *querypb.SegmentLoadInfo, collection *Collection, admit func(loadresource.ReopenActions) error) (ReadState, error) {
 	if err := s.PinIfNotReleased(); err != nil {
 		return nil, err
 	}
@@ -97,11 +104,14 @@ func (s *LocalSegment) PrepareReadState(ctx context.Context, reuse ReadState, in
 	}
 	read := &sealedReadState{Segment: s, parent: s, native: native}
 	read.refs.Store(1)
-	if err := prepareIndexLoadParams(info.GetIndexInfos()); err != nil {
-		read.ReleaseReadState()
-		return nil, err
+	if admit == nil {
+		if err := prepareIndexLoadParams(info.GetIndexInfos()); err != nil {
+			read.ReleaseReadState()
+			return nil, err
+		}
 	}
-	if err := native.Reopen(ctx, &segcore.ReopenRequest{LoadInfo: info, Collection: collection.GetCCollection(), LoadFields: collection.loadFields.Collect(), FieldHints: collection.fieldHints}); err != nil {
+	read.loadInfoBytes = uint64(proto.Size(info))
+	if err := native.Reopen(ctx, &segcore.ReopenRequest{Admit: admit, LoadInfo: info, Collection: collection.GetCCollection(), LoadFields: collection.loadFields.Collect(), FieldHints: collection.fieldHints}); err != nil {
 		read.ReleaseReadState()
 		return nil, err
 	}

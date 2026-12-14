@@ -630,23 +630,6 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 			return selected[index.GetIndexID()] == nil
 		})
 	}
-	if m.estimator != nil {
-		reserveResourceStartedAt := time.Now()
-		reservation, err := m.estimator.Reserve(ctx, info, collection)
-		timing.reserveResource = time.Since(reserveResourceStartedAt)
-		segmentReserve.Observe(timing.reserveResource, stage.Outcome(err))
-		if err != nil {
-			return nil, err
-		}
-		if reservation != nil {
-			defer func() {
-				releaseResourceStartedAt := time.Now()
-				reservation.Release()
-				timing.releaseResource = time.Since(releaseResourceStartedAt)
-				segmentUnreserve.Observe(timing.releaseResource, stage.Success)
-			}()
-		}
-	}
 	var base *segmentBase
 	var reuse segments.ReadState
 	// Normal sealed same-ID additive manifests preserve the row domain. External
@@ -666,7 +649,40 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 			}
 		}
 	}
+	if reuse != nil {
+		defer reuse.RetainReadState()()
+	}
 	m.mu.Unlock()
+
+	if planner, ok := m.estimator.(ReopenResourceEstimator); ok && reuse != nil {
+		started := time.Now()
+		read, handled, err := planner.TryReopen(ctx, base.segment, reuse, info, collection)
+		if handled {
+			timing.onLoaded = time.Since(started)
+			segmentOnLoaded.Observe(timing.onLoaded, stage.Outcome(err))
+			if err != nil {
+				return nil, err
+			}
+			return &preparedSegmentRead{schema: b.view.req.Meta.GetSchemaVersion(), load: b.view.req.Meta.GetLoadInfoVersion(), manifest: snapshotManifestVersion(snapshot), base: base, read: read}, nil
+		}
+	}
+	if m.estimator != nil {
+		reserveResourceStartedAt := time.Now()
+		reservation, err := m.estimator.Reserve(ctx, info, collection)
+		timing.reserveResource = time.Since(reserveResourceStartedAt)
+		segmentReserve.Observe(timing.reserveResource, stage.Outcome(err))
+		if err != nil {
+			return nil, err
+		}
+		if reservation != nil {
+			defer func() {
+				releaseResourceStartedAt := time.Now()
+				reservation.Release()
+				timing.releaseResource = time.Since(releaseResourceStartedAt)
+				segmentUnreserve.Observe(timing.releaseResource, stage.Success)
+			}()
+		}
+	}
 	if base == nil {
 		physicalLoadDetail := &segments.PhysicalLoadTiming{}
 		physicalLoadStartedAt := time.Now()

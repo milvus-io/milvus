@@ -532,3 +532,46 @@ func TestSegmentResourceConcurrentViewPreparationPreservesSharedMetadata(t *test
 		f.drop(t, second)
 	})
 }
+
+type reopenTestEstimator struct{ resourceTestEstimator }
+
+func (*reopenTestEstimator) TryReopen(context.Context, TransformSegment, segments.ReadState, *querypb.SegmentLoadInfo, CollectionRuntime) (segments.ReadState, bool, error) {
+	panic("unpatched")
+}
+
+func TestSegmentResourceReopenRetry(t *testing.T) {
+	mockey.PatchConvey("only a pinned reusable read may bypass full admission", t, func() {
+		f := setupResourceTest(t, nil)
+		defer f.manager.Close()
+		f.manager.estimator = &reopenTestEstimator{}
+		var full, attempts atomic.Int32
+		mockey.Mock((*resourceTestEstimator).Reserve).To(func(*resourceTestEstimator, context.Context, *querypb.SegmentLoadInfo, CollectionRuntime) (ResourceReservation, error) {
+			full.Add(1)
+			return nil, nil
+		}).Build()
+		seen := make(chan segments.ReadState, 2)
+		mockey.Mock((*reopenTestEstimator).TryReopen).To(func(_ *reopenTestEstimator, _ context.Context, _ TransformSegment, reuse segments.ReadState, _ *querypb.SegmentLoadInfo, _ CollectionRuntime) (segments.ReadState, bool, error) {
+			seen <- reuse
+			if attempts.Add(1) == 1 {
+				return nil, true, merr.WrapErrServiceNotReadyMsg("stale plan")
+			}
+			return &resourceTestRead{}, true, nil
+		}).Build()
+		old := f.acquire(1, 1, 1)
+		f.await(t, 1)
+		f.manager.mu.Lock()
+		source := f.manager.resources[1000].reads[0].read
+		f.manager.mu.Unlock()
+		next := f.acquire(2, 1, 2)
+		f.await(t, 1)
+		require.EqualValues(t, 1, full.Load())
+		require.EqualValues(t, 1, f.loads.Load())
+		require.EqualValues(t, 1, f.prepares.Load())
+		require.EqualValues(t, 2, attempts.Load())
+		require.Same(t, source, <-seen)
+		require.Same(t, source, <-seen)
+		f.drop(t, old)
+		f.drop(t, next)
+		require.EqualValues(t, 1, f.releases.Load())
+	})
+}

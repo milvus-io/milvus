@@ -16,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/initcore"
+	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
@@ -125,6 +126,9 @@ func (req *cLoadFieldDataRequest) Release() {
 }
 
 type ReopenRequest struct {
+	// Admit is called once between native planning and execution on a
+	// private QueryView fork. Returning an error discards the plan.
+	Admit func(loadresource.ReopenActions) error
 	// Collection is borrowed under the caller's operation pin.
 	Collection    *CCollection
 	LoadFields    []int64

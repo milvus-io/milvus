@@ -9474,6 +9474,35 @@ ChunkedSegmentSealedImpl::Reopen(
     std::lock_guard<std::mutex> reopen_guard(reopen_mutex_);
 
     auto current = CapturePublishedState();
+    auto plan = PlanReopenLocked(op_ctx,
+                                 new_load_info,
+                                 std::move(new_schema),
+                                 std::move(metadata),
+                                 current);
+    ApplyReopenPlanLocked(op_ctx, plan, current);
+}
+
+ChunkedSegmentSealedImpl::ReopenPlan
+ChunkedSegmentSealedImpl::PlanReopen(
+    milvus::OpContext* op_ctx,
+    const milvus::proto::segcore::SegmentLoadInfo& info,
+    SealedFieldLayoutPtr fields,
+    ManifestFieldMetadata metadata) {
+    std::lock_guard<std::mutex> guard(reopen_mutex_);
+    return PlanReopenLocked(op_ctx,
+                            info,
+                            std::move(fields),
+                            std::move(metadata),
+                            CapturePublishedState());
+}
+
+ChunkedSegmentSealedImpl::ReopenPlan
+ChunkedSegmentSealedImpl::PlanReopenLocked(
+    milvus::OpContext* op_ctx,
+    const milvus::proto::segcore::SegmentLoadInfo& new_load_info,
+    SealedFieldLayoutPtr new_schema,
+    ManifestFieldMetadata metadata,
+    const std::shared_ptr<const PublishedSegmentState>& current) {
     auto current_schema = current->fields;
     if (!read_state_fork_ && new_schema &&
         new_schema->get_schema_version() <
@@ -9514,12 +9543,44 @@ ChunkedSegmentSealedImpl::Reopen(
         CheckCancellation(op_ctx, id_, "ChunkedSegmentSealedImpl::Reopen()");
         (void)new_local.GetColumnGroups();
     }
+    return {this,
+            current,
+            std::move(new_local),
+            std::move(target_schema),
+            std::move(diff),
+            has_schema_update};
+}
+
+bool
+ChunkedSegmentSealedImpl::ExecuteReopenPlan(milvus::OpContext* op_ctx,
+                                            ReopenPlan& plan) {
+    std::lock_guard<std::mutex> guard(reopen_mutex_);
+    auto current = CapturePublishedState();
+    if (plan.owner != this || plan.baseline.owner_before(current) ||
+        current.owner_before(plan.baseline) ||
+        plan.baseline.lock() != current) {
+        return false;
+    }
+    plan.baseline.reset();
+    CheckCancellation(op_ctx, id_, "ExecuteReopenPlan");
+    ApplyReopenPlanLocked(op_ctx, plan, current);
+    return true;
+}
+
+void
+ChunkedSegmentSealedImpl::ApplyReopenPlanLocked(
+    milvus::OpContext* op_ctx,
+    ReopenPlan& plan,
+    const std::shared_ptr<const PublishedSegmentState>& current) {
+    auto& new_local = plan.target;
+    const auto& target_schema = plan.fields;
+    auto& diff = plan.diff;
     LOG_INFO("Reopen segment {} with diff {}", id_, diff.ToString());
 
     auto next_runtime = CloneMutableRuntimeResourceState();
-    if (has_schema_update) {
+    if (plan.update_schema) {
         InvalidateStaleStructElementOffsets(
-            current_schema, target_schema, *next_runtime);
+            current->fields, target_schema, *next_runtime);
     }
     auto staged = ClonePublishedState(current);
     staged->fields = target_schema;

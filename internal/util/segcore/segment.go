@@ -448,7 +448,7 @@ func (s *cSegmentImpl) Reopen(ctx context.Context, req *ReopenRequest) error {
 	if req.LoadInfo == nil {
 		return merr.WrapErrParameterInvalidMsg("reopen load info is nil")
 	}
-	if req.Schema == nil && req.Collection == nil {
+	if req.Collection == nil && (req.Schema == nil || req.Admit != nil) {
 		return merr.WrapErrServiceInternalMsg("reopen schema owner is nil")
 	}
 
@@ -470,6 +470,9 @@ func (s *cSegmentImpl) Reopen(ctx context.Context, req *ReopenRequest) error {
 		return merr.WrapErrServiceInternalMsg("reopen load info blob is empty")
 	}
 
+	if req.Admit != nil {
+		return s.reopenWithPlan(ctx, req, loadInfoBlob, manifest)
+	}
 	var loadFields *C.int64_t
 	if len(req.LoadFields) != 0 {
 		loadFields = (*C.int64_t)(unsafe.Pointer(&req.LoadFields[0]))

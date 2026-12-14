@@ -252,6 +252,10 @@ func (loader *segmentLoader) requestResourceWithSchema(ctx context.Context, sche
 		return LoadResource{}, err
 	}
 
+	return loader.reserveEstimatedResource(ctx, logger, loadingUsage, maxSegmentSize)
+}
+
+func (loader *segmentLoader) reserveEstimatedResource(ctx context.Context, logger *mlog.Logger, loadingUsage *ResourceUsage, maxSegmentSize uint64) (_ LoadResource, err error) {
 	resource := LoadResource{MemorySize: loadingUsage.MemorySize, DiskSize: loadingUsage.DiskSize}
 	tieredEvictionEnabled := paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool()
 	reservedLoadingResource := false

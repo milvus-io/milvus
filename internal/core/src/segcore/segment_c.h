@@ -202,6 +202,32 @@ AsyncReopenSealedSegmentWithManifest(CTraceContext trace,
                                      int64_t load_field_count,
                                      const void* manifest);
 
+// A plan is bound to one pinned segment. Join both futures before
+// deleting the handle or releasing the segment. Actions are borrowed.
+typedef void* CReopenPlan;
+
+CFuture*
+AsyncPlanSealedSegmentReopen(CTraceContext trace,
+                             CSegmentInterface segment,
+                             CCollection collection,
+                             const uint8_t* load_blob,
+                             int64_t load_length,
+                             const int64_t* load_fields,
+                             int64_t load_field_count,
+                             const void* manifest);
+
+const char*
+ReopenPlanActions(CReopenPlan plan);
+
+CFuture*
+AsyncExecuteReopenPlan(CSegmentInterface segment, CReopenPlan plan);
+
+bool
+ReopenPlanExecuted(CReopenPlan plan);
+
+void
+DeleteReopenPlan(CReopenPlan plan);
+
 // Return a read-only sealed facade. Retain c_segment until deleting the facade.
 CStatus
 AdoptSealedSegmentReadState(CSegmentInterface c_segment,

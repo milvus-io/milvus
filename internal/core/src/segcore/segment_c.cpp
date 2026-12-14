@@ -349,15 +349,78 @@ AsyncReopenSealedSegmentWithCollection(CTraceContext trace,
                                                 nullptr);
 }
 
+namespace {
+using ReopenSegment = milvus::segcore::ChunkedSegmentSealedImpl;
+
+struct PlannedReopen {
+    ReopenSegment::ReopenPlan plan;
+    std::string actions;
+    bool executed = false;
+};
+
+// Export physical reads from the very diff that will be applied. Repeated
+// actions are kept separate, including eager/lazy splits of the same group.
+std::string
+DescribeReopen(const ReopenSegment::ReopenPlan& plan) {
+    using Json = nlohmann::json;
+    const auto& diff = plan.diff;
+    const auto current = plan.baseline.lock();
+    if (!current ||
+        current->fields->get_schema_version() !=
+            plan.fields->get_schema_version() ||
+        diff.load_external_manifest || !diff.fields_to_fill_default.empty() ||
+        !diff.interim_indexes_to_build.empty() ||
+        !diff.text_indexes_to_create.empty() ||
+        !diff.text_indexes_to_load.empty() ||
+        !diff.json_stats_to_load.empty() ||
+        !diff.json_stats_to_replace.empty()) {
+        return Json{{"fallback", "schema or derived resources"}}.dump();
+    }
+    Json result{{"indexes", Json::array()},
+                {"binlogs", Json::array()},
+                {"groups", Json::array()}};
+    for (const auto* batch :
+         {&diff.indexes_to_load, &diff.indexes_to_replace}) {
+        for (const auto& [field, indexes] : *batch) {
+            for (const auto& index : indexes) {
+                result["indexes"].push_back({{"field", field.get()},
+                                             {"index", index.index_id},
+                                             {"build", index.index_build_id},
+                                             {"version", index.index_version}});
+            }
+        }
+    }
+    for (const auto* batch :
+         {&diff.binlogs_to_load, &diff.binlogs_to_replace}) {
+        for (const auto& [_, binlog] : *batch) {
+            result["binlogs"].push_back(binlog.fieldid());
+        }
+    }
+    for (const auto* batch : {&diff.column_groups_to_load,
+                              &diff.column_groups_to_replace,
+                              &diff.column_groups_to_lazyload,
+                              &diff.column_groups_to_lazyreplace}) {
+        for (const auto& [id, _] : *batch) {
+            const auto& group = plan.target.GetColumnGroups()->at(id);
+            std::vector<int64_t> fields;
+            for (const auto& column : group->columns) {
+                fields.push_back(std::stoll(column));
+            }
+            result["groups"].push_back(std::move(fields));
+        }
+    }
+    return result.dump();
+}
+
 CFuture*
-AsyncReopenSealedSegmentWithManifest(CTraceContext trace,
-                                     CSegmentInterface c_segment,
-                                     CCollection c_collection,
-                                     const uint8_t* load_blob,
-                                     int64_t load_length,
-                                     const int64_t* load_fields,
-                                     int64_t load_field_count,
-                                     const void* manifest) {
+StartSealedReopen(bool plan_only,
+                  CSegmentInterface c_segment,
+                  CCollection c_collection,
+                  const uint8_t* load_blob,
+                  int64_t load_length,
+                  const int64_t* load_fields,
+                  int64_t load_field_count,
+                  const void* manifest) {
     try {
         auto* collection =
             static_cast<milvus::segcore::Collection*>(c_collection);
@@ -390,16 +453,24 @@ AsyncReopenSealedSegmentWithManifest(CTraceContext trace,
         // may be released once its Go owner has joined this operation; retained
         // PublishedStates continue owning the layout independently.
         const auto sequence_id = milvus::OpContext{}.sequence_id;
-        auto future = milvus::futures::Future<bool>::async(
+        auto future = milvus::futures::Future<PlannedReopen>::async(
             milvus::futures::getLoadCPUExecutor(),
             milvus::futures::ExecutePriority::NORMAL,
             [segment,
+             plan_only,
              sequence_id,
              info = std::move(info),
              layout = std::move(layout),
-             metadata =
-                 std::move(metadata)](folly::CancellationToken token) -> bool* {
+             metadata = std::move(metadata)](
+                folly::CancellationToken token) -> PlannedReopen* {
                 milvus::OpContext ctx(token, sequence_id);
+                if (plan_only) {
+                    auto plan =
+                        segment->PlanReopen(&ctx, info, layout, metadata);
+                    auto actions = DescribeReopen(plan);
+                    return new PlannedReopen{std::move(plan),
+                                             std::move(actions)};
+                }
                 segment->Reopen(&ctx, info, layout, metadata);
                 return nullptr;
             },
@@ -418,6 +489,80 @@ AsyncReopenSealedSegmentWithManifest(CTraceContext trace,
         return static_cast<CFuture*>(static_cast<void*>(
             static_cast<milvus::futures::IFuture*>(future.release())));
     }
+}
+
+}  // namespace
+
+CFuture*
+AsyncReopenSealedSegmentWithManifest(CTraceContext trace,
+                                     CSegmentInterface c_segment,
+                                     CCollection c_collection,
+                                     const uint8_t* load_blob,
+                                     int64_t load_length,
+                                     const int64_t* load_fields,
+                                     int64_t load_field_count,
+                                     const void* manifest) {
+    return StartSealedReopen(false,
+                             c_segment,
+                             c_collection,
+                             load_blob,
+                             load_length,
+                             load_fields,
+                             load_field_count,
+                             manifest);
+}
+
+CFuture*
+AsyncPlanSealedSegmentReopen(CTraceContext trace,
+                             CSegmentInterface c_segment,
+                             CCollection c_collection,
+                             const uint8_t* load_blob,
+                             int64_t load_length,
+                             const int64_t* load_fields,
+                             int64_t load_field_count,
+                             const void* manifest) {
+    return StartSealedReopen(true,
+                             c_segment,
+                             c_collection,
+                             load_blob,
+                             load_length,
+                             load_fields,
+                             load_field_count,
+                             manifest);
+}
+
+const char*
+ReopenPlanActions(CReopenPlan plan) {
+    return static_cast<PlannedReopen*>(plan)->actions.c_str();
+}
+
+CFuture*
+AsyncExecuteReopenPlan(CSegmentInterface c_segment, CReopenPlan plan) {
+    auto* handle = static_cast<PlannedReopen*>(plan);
+    auto future = milvus::futures::Future<bool>::async(
+        milvus::futures::getLoadCPUExecutor(),
+        milvus::futures::ExecutePriority::NORMAL,
+        [handle, c_segment](folly::CancellationToken token) -> bool* {
+            auto* segment = dynamic_cast<ReopenSegment*>(
+                static_cast<milvus::segcore::SegmentInterface*>(c_segment));
+            AssertInfo(segment != nullptr, "expected sealed segment");
+            milvus::OpContext ctx(token, milvus::OpContext{}.sequence_id);
+            handle->executed = segment->ExecuteReopenPlan(&ctx, handle->plan);
+            return nullptr;
+        },
+        milvus::futures::PoolType::kLoad);
+    return static_cast<CFuture*>(static_cast<void*>(
+        static_cast<milvus::futures::IFuture*>(future.release())));
+}
+
+bool
+ReopenPlanExecuted(CReopenPlan plan) {
+    return static_cast<PlannedReopen*>(plan)->executed;
+}
+
+void
+DeleteReopenPlan(CReopenPlan plan) {
+    delete static_cast<PlannedReopen*>(plan);
 }
 
 CFuture*

@@ -392,6 +392,27 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
            SealedFieldLayoutPtr fields,
            ManifestFieldMetadata metadata);
 
+    // Own every input across admission. A weak baseline cannot extend a
+    // retired generation's lifetime or interfere with reader draining.
+    struct ReopenPlan {
+        const ChunkedSegmentSealedImpl* owner;
+        std::weak_ptr<const milvus::segcore::PublishedSegmentState> baseline;
+        SegmentLoadInfo target;
+        SealedFieldLayoutPtr fields;
+        LoadDiff diff;
+        bool update_schema;
+    };
+
+    ReopenPlan
+    PlanReopen(milvus::OpContext* op_ctx,
+               const milvus::proto::segcore::SegmentLoadInfo& info,
+               SealedFieldLayoutPtr fields,
+               ManifestFieldMetadata metadata);
+
+    // False means stale or already consumed. No load has started in that case.
+    bool
+    ExecuteReopenPlan(milvus::OpContext* op_ctx, ReopenPlan& plan);
+
     void
     LazyCheckSchema(SchemaPtr sch, milvus::OpContext* op_ctx) override;
 
@@ -2313,6 +2334,20 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     void
     RecordTextIndexCreated(SegmentLoadInfo& segment_load_info,
                            FieldId field_id);
+
+    ReopenPlan
+    PlanReopenLocked(
+        milvus::OpContext* op_ctx,
+        const milvus::proto::segcore::SegmentLoadInfo& info,
+        SealedFieldLayoutPtr fields,
+        ManifestFieldMetadata metadata,
+        const std::shared_ptr<const PublishedSegmentState>& current);
+
+    void
+    ApplyReopenPlanLocked(
+        milvus::OpContext* op_ctx,
+        ReopenPlan& plan,
+        const std::shared_ptr<const PublishedSegmentState>& current);
 
     void
     PrepareLoadDiffForReopen(
