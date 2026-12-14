@@ -85,6 +85,9 @@
 #include "segcore/Types.h"
 #include "segcore/storagev2translator/GroupCTMeta.h"
 #include "storage/MmapChunkManager.h"
+#ifdef MILVUS_UNIT_TEST
+#include "storage/MmapManager.h"
+#endif
 #include "segcore/TextColumnCache.h"
 
 namespace milvus::storage {
@@ -1640,14 +1643,6 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const SegmentLoadInfo& segment_load_info,
         const SealedFieldLayoutPtr& schema_snapshot) const;
 
-    // Resolve whether this projection can attach proxies without opening data.
-    bool
-    ShouldDeferManifestColumnGroup(
-        const std::vector<FieldId>& field_ids,
-        bool eager_load,
-        const SegmentLoadInfo& segment_load_info,
-        const SealedFieldLayoutPtr& schema_snapshot) const;
-
     [[nodiscard]] std::vector<ManifestLoadTask>
     StageManifestLoadTasks(
         const std::shared_ptr<milvus_storage::api::Reader>& reader,
@@ -1692,13 +1687,6 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     std::string
     resolve_field_data_warmup_policy(
         FieldId field_id,
-        const SegmentLoadInfo& segment_load_info,
-        const SealedFieldLayoutPtr& schema_snapshot,
-        const std::string& explicit_warmup_policy = "") const;
-
-    std::string
-    resolve_field_data_group_warmup_policy(
-        const std::unordered_map<FieldId, FieldMeta>& field_metas,
         const SegmentLoadInfo& segment_load_info,
         const SealedFieldLayoutPtr& schema_snapshot,
         const std::string& explicit_warmup_policy = "") const;
@@ -2250,7 +2238,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         milvus::OpContext* op_ctx,
         bool is_replace,
         StagedStateCommitter& committer,
-        const ColumnGroupLoadPolicies* policies = nullptr);
+        const ColumnGroupLoadPolicies& policies);
 
     // Load external collection column groups from staged segment load info.
     void
@@ -2407,6 +2395,12 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                               const SealedFieldLayoutPtr& fields,
                               const LoadDiffInputState& existing,
                               const storage::MmapConfig& config) const;
+
+    void
+    PrepareColumnGroupPolicies(const SegmentLoadInfo& info,
+                               LoadDiff& diff,
+                               const SealedFieldLayoutPtr& fields,
+                               const storage::MmapConfig& config) const;
 
     void
     Reopen(milvus::OpContext* op_ctx, SealedFieldLayoutPtr sch);
@@ -2684,17 +2678,6 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                                                 explicit_warmup_policy);
     }
 
-    std::string
-    TestResolveFieldDataGroupWarmupPolicy(
-        const std::vector<FieldId>& field_ids,
-        const SegmentLoadInfo& segment_load_info,
-        const TestFieldLayout& schema_snapshot) const {
-        return resolve_field_data_group_warmup_policy(
-            schema_snapshot->get_field_metas(field_ids),
-            segment_load_info,
-            schema_snapshot);
-    }
-
     std::shared_ptr<ChunkStorage>
     TestStageLoadColumnGroupWithReader(
         const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
@@ -2748,23 +2731,33 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         NormalizePublishedState(*staged);
 
         StagedStateCommitter committer(*this, runtime.get(), staged.get());
+        LoadDiff diff;
+        diff.column_groups_to_load = std::move(eager_cg_field_ids);
+        diff.column_groups_to_lazyload = std::move(lazy_cg_field_ids);
+        diff.column_group_formats = ResolveVortexColumnGroupLocalFormats(
+            column_groups, schema_snapshot);
+        PrepareColumnGroupPolicies(
+            segment_load_info,
+            diff,
+            schema_snapshot,
+            storage::MmapManager::GetInstance().GetMmapConfig());
         LoadColumnGroups(column_groups,
                          properties,
-                         eager_cg_field_ids,
-                         lazy_cg_field_ids,
-                         ResolveVortexColumnGroupLocalFormats(column_groups,
-                                                              schema_snapshot),
+                         diff.column_groups_to_load,
+                         diff.column_groups_to_lazyload,
+                         diff.column_group_formats,
                          segment_load_info,
                          schema_snapshot,
                          nullptr,
                          false,
-                         committer);
+                         committer,
+                         diff.column_group_policies);
 
         BuildInterimIndexes(
             interim_indexes, schema_snapshot, nullptr, committer);
         std::vector<std::shared_ptr<ChunkStorage>> columns;
         for (const auto* cg_field_ids :
-             {&eager_cg_field_ids, &lazy_cg_field_ids}) {
+             {&diff.column_groups_to_load, &diff.column_groups_to_lazyload}) {
             for (const auto& [cg_index, field_ids] : *cg_field_ids) {
                 (void)cg_index;
                 for (const auto& field_id : field_ids) {

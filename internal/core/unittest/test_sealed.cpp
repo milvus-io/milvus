@@ -6424,8 +6424,8 @@ TEST(SealedSegmentCowState,
     load_proto.set_num_of_rows(1);
     SegmentLoadInfo segment_load_info(load_proto, schema);
 
-    ASSERT_EQ(sealed->TestResolveFieldDataGroupWarmupPolicy(
-                  {vec}, segment_load_info, schema),
+    ASSERT_EQ(sealed->TestResolveFieldDataWarmupPolicy(
+                  vec, segment_load_info, schema),
               "disable");
 
     auto column_groups = MakeWarmupTestColumnGroups();
@@ -7024,14 +7024,15 @@ TEST(SealedSegmentCowState, ResolvesCompleteVortexGroupsPerSchemaSnapshot) {
     EXPECT_EQ(replacement.column_groups_to_load[0],
               physical.column_groups_to_load[0]);
 
-    diff.deferred_column_groups.insert(diff.column_groups_to_load[0]);
-    const auto deferred =
-        sealed->TestPrepareLoadActions(load_info, diff, schema);
-    EXPECT_EQ(deferred.column_group_formats[2], Format::Default);
-    EXPECT_EQ(deferred.column_groups_to_load, diff.column_groups_to_load);
-    EXPECT_EQ(deferred.column_groups_to_lazyload,
-              diff.column_groups_to_lazyload);
-    EXPECT_EQ(deferred.column_groups_to_replace, diff.column_groups_to_replace);
+    // Vortex materializes the whole group even for a lazy projection.
+    ASSERT_EQ(replacement.column_groups_to_lazyreplace.size(), 1);
+    EXPECT_TRUE(replacement.deferred_column_groups.empty());
+    const auto& [group, fields] =
+        replacement.column_groups_to_lazyreplace.front();
+    EXPECT_EQ(replacement.column_group_formats.at(group), Format::Vortex);
+    EXPECT_FALSE(replacement.column_group_policies
+                     .at(std::make_tuple(group, fields, false))
+                     .lazy_materialization);
 
     SegmentLoadInfo scoped_info(load_proto, schema, LoadScope({101}));
     scoped_info.SetColumnGroupsForTesting(groups);

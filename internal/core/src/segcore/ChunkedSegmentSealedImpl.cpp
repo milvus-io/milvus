@@ -198,9 +198,8 @@ struct ManifestLoadTask {
     bool use_vortex;
     std::shared_ptr<ColumnSizeEstimateState> size_estimate_state;
     storagev2translator::ChunkReaderPtr preopened_chunk_reader;
-    bool lazy_materialization{false};
     // Borrowed until LoadColumnGroups finishes; workers receive a policy copy.
-    const ColumnGroupLoadPolicy* prepared_policy{nullptr};
+    const ColumnGroupLoadPolicy& policy;
 };
 
 namespace {
@@ -425,30 +424,6 @@ CheckStructProviderNotDropped(const SealedFieldLayout& schema,
 }
 
 // Prepares manifest projections and shared size-estimate state per column group.
-[[nodiscard]] bool
-ChunkedSegmentSealedImpl::ShouldDeferManifestColumnGroup(
-    const std::vector<FieldId>& field_ids,
-    bool eager_load,
-    const SegmentLoadInfo& segment_load_info,
-    const SealedFieldLayoutPtr& schema_snapshot) const {
-    if (!segcore_config_.get_lazy_column_group_enabled() ||
-        segment_load_info.GetStorageVersion() != STORAGE_V3 ||
-        !segment_load_info.HasManifestPath()) {
-        return false;
-    }
-    const auto field_metas = schema_snapshot->get_field_metas(field_ids);
-    const auto warmup = resolve_field_data_group_warmup_policy(
-        field_metas, segment_load_info, schema_snapshot);
-    const bool is_vector = std::any_of(
-        field_metas.begin(), field_metas.end(), [](const auto& entry) {
-            return IsVectorDataType(entry.second.get_data_type());
-        });
-    return getCacheWarmupPolicy(warmup, is_vector, false, eager_load) ==
-               CacheWarmupPolicy::CacheWarmupPolicy_Disable &&
-           CanUseLazyManifestColumnGroup(
-               field_metas, segment_load_info, schema_snapshot);
-}
-
 // With async loading enabled, opens regular projections before worker dispatch.
 // Lazy projections defer reader opening and size estimation to materialization;
 // regular synchronous opens remain on their MIDDLE-pool workers.
@@ -477,20 +452,13 @@ ChunkedSegmentSealedImpl::StageManifestLoadTasks(
             state = std::make_shared<ColumnSizeEstimateState>();
         }
         task.size_estimate_state = state;
-        task.lazy_materialization =
-            task.prepared_policy
-                ? task.prepared_policy->lazy_materialization
-                : ShouldDeferManifestColumnGroup(task.field_ids,
-                                                 task.eager_load,
-                                                 segment_load_info,
-                                                 schema_snapshot);
     }
 
     if (enable_async_load) {
         std::vector<storagev2translator::ChunkReaderOpenSpec> open_specs;
         open_specs.reserve(tasks.size());
         for (const auto& task : tasks) {
-            if (task.lazy_materialization) {
+            if (task.policy.lazy_materialization) {
                 continue;
             }
             open_specs.push_back({
@@ -518,7 +486,7 @@ ChunkedSegmentSealedImpl::StageManifestLoadTasks(
                    chunk_readers.size());
         size_t reader_index = 0;
         for (auto& task : tasks) {
-            if (task.lazy_materialization) {
+            if (task.policy.lazy_materialization) {
                 continue;
             }
             task.preopened_chunk_reader =
@@ -2947,7 +2915,7 @@ ChunkedSegmentSealedImpl::LoadColumnGroups(
                      op_ctx,
                      is_replace,
                      committer,
-                     &diff.column_group_policies);
+                     diff.column_group_policies);
     if (schema_snapshot->is_external_collection()) {
         committer.Commit(
             [&](RuntimeResourceState& runtime, PublishedSegmentState&) {
@@ -7925,24 +7893,6 @@ ChunkedSegmentSealedImpl::resolve_field_data_warmup_policy(
     return has_field_warmup ? field_warmup_policy : "";
 }
 
-std::string
-ChunkedSegmentSealedImpl::resolve_field_data_group_warmup_policy(
-    const std::unordered_map<FieldId, FieldMeta>& field_metas,
-    const SegmentLoadInfo& segment_load_info,
-    const SealedFieldLayoutPtr& schema_snapshot,
-    const std::string& explicit_warmup_policy) const {
-    std::string aggregated_warmup_policy;
-    for (const auto& field_meta_pair : field_metas) {
-        AccumulateWarmupPolicyForGroup(
-            resolve_field_data_warmup_policy(field_meta_pair.first,
-                                             segment_load_info,
-                                             schema_snapshot,
-                                             explicit_warmup_policy),
-            aggregated_warmup_policy);
-    }
-    return aggregated_warmup_policy;
-}
-
 bool
 ChunkedSegmentSealedImpl::CanUseLazyManifestField(
     FieldId field_id,
@@ -9039,6 +8989,16 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupActions(
             }
         }
     }
+    PrepareColumnGroupPolicies(
+        segment_load_info, diff, schema_snapshot, config);
+}
+
+void
+ChunkedSegmentSealedImpl::PrepareColumnGroupPolicies(
+    const SegmentLoadInfo& segment_load_info,
+    LoadDiff& diff,
+    const SealedFieldLayoutPtr& schema_snapshot,
+    const storage::MmapConfig& config) const {
     // Classify deferred payloads only after disabled interim builds are removed.
     std::unordered_set<FieldId> consumed_fields;
     for (const auto& [field, build] : diff.text_indexes_to_create) {
@@ -9079,10 +9039,10 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupActions(
                 ColumnGroupLoadPolicy{std::move(policy), lazy});
         }
     };
-    prepare_policies(column_groups_to_load, true);
-    prepare_policies(column_groups_to_replace, true);
-    prepare_policies(column_groups_to_lazyload, false);
-    prepare_policies(column_groups_to_lazyreplace, false);
+    prepare_policies(diff.column_groups_to_load, true);
+    prepare_policies(diff.column_groups_to_replace, true);
+    prepare_policies(diff.column_groups_to_lazyload, false);
+    prepare_policies(diff.column_groups_to_lazyreplace, false);
 }
 
 void
@@ -9184,7 +9144,7 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
                                  op_ctx,
                                  false,
                                  committer,
-                                 &diff.column_group_policies);
+                                 diff.column_group_policies);
             }
             if (!column_groups_to_replace.empty()) {
                 LoadColumnGroups(column_groups,
@@ -9197,7 +9157,7 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
                                  op_ctx,
                                  true,
                                  committer,
-                                 &diff.column_group_policies);
+                                 diff.column_group_policies);
             }
             if (!column_groups_to_lazyreplace.empty()) {
                 LoadColumnGroups(column_groups,
@@ -9210,7 +9170,7 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
                                  op_ctx,
                                  true,
                                  committer,
-                                 &diff.column_group_policies);
+                                 diff.column_group_policies);
             }
         }
     }
@@ -10338,7 +10298,7 @@ ChunkedSegmentSealedImpl::LoadColumnGroups(
     milvus::OpContext* op_ctx,
     bool is_replace,
     StagedStateCommitter& committer,
-    const ColumnGroupLoadPolicies* policies) {
+    const ColumnGroupLoadPolicies& policies) {
     milvus::monitor::QueryStageTimer batch_timer(
         milvus::monitor::QueryStage::LoadColumnGroupsBatch);
     const auto reader = committer.runtime()->reader;
@@ -10354,11 +10314,13 @@ ChunkedSegmentSealedImpl::LoadColumnGroups(
         const bool use_vortex =
             local_formats.at(cg_index) == VortexColumnGroupLocalFormat::Vortex;
         auto task = ManifestLoadTask{
-            cg_index, field_ids, eager_load, use_vortex, {}, {}};
-        if (policies) {
-            task.prepared_policy =
-                &policies->at(std::make_tuple(cg_index, field_ids, eager_load));
-        }
+            cg_index,
+            field_ids,
+            eager_load,
+            use_vortex,
+            {},
+            {},
+            policies.at(std::make_tuple(cg_index, field_ids, eager_load))};
         if (use_vortex) {
             vortex_tasks.emplace_back(std::move(task));
         } else {
@@ -10390,29 +10352,19 @@ ChunkedSegmentSealedImpl::LoadColumnGroups(
     auto futures_guard = folly::makeGuard(
         [&load_group_futures]() { storage::DrainFutures(load_group_futures); });
     for (auto& task : tasks) {
-        const auto policy =
-            task.prepared_policy
-                ? task.prepared_policy->fields
-                : PrepareFieldLoadPolicy(
-                      task.field_ids,
-                      segment_load_info,
-                      schema_snapshot,
-                      storage::MmapManager::GetInstance().GetMmapConfig(),
-                      task.eager_load,
-                      task.use_vortex);
         const auto submitted = milvus::monitor::QueryStageClock::now();
         auto future =
             folly::via(
                 pool.get(),
                 [this,
                  submitted,
-                 policy,
+                 policy = task.policy.fields,
                  column_groups,
                  properties,
                  cg_index = task.column_group_index,
                  field_ids = std::move(task.field_ids),
                  size_estimate_state = std::move(task.size_estimate_state),
-                 lazy_materialization = task.lazy_materialization,
+                 lazy_materialization = task.policy.lazy_materialization,
                  enable_async_load,
                  preopened_chunk_reader =
                      std::move(task.preopened_chunk_reader),
