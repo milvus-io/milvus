@@ -148,6 +148,7 @@ var (
 	NewGetCollectionStatisticsTask           = dql.NewGetCollectionStatisticsTask
 	NewGetPartitionStatisticsTask            = dql.NewGetPartitionStatisticsTask
 	ConvertHybridSearchToSearch              = dql.ConvertHybridSearchToSearch
+	ValidateNoRawDataSearchPreflight         = dql.ValidateNoRawDataSearchPreflight
 	PickFieldData                            = dql.PickFieldData
 	MatchCountRule                           = dql.MatchCountRule
 	WrapPlanCreationError                    = dql.WrapPlanCreationError
