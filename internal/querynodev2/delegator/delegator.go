@@ -1538,6 +1538,11 @@ func (sd *shardDelegator) UpdateSchema(ctx context.Context, schema *schemapb.Col
 				sd.markNodeOffline(targetID)
 			default:
 				if shouldProbeWorkerOffline(ctx, err) {
+					// Probe the worker session asynchronously and re-fetch on the next retry.
+					// Once etcd confirms the session is gone, GetWorker returns ErrNodeNotFound
+					// and this worker is marked offline and skipped; while its lease is still
+					// alive it cannot be distinguished from a live partitioned node and keeps
+					// retrying per existing contract.
 					sd.handleWorkerReadError(ctx, querypb.DataScope_Historical, targetID, err)
 					refreshWorker = true
 				}

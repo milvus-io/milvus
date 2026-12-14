@@ -57,6 +57,7 @@ import (
 	_ "github.com/milvus-io/milvus/internal/util/cgo"
 	"github.com/milvus-io/milvus/internal/util/dependency"
 	"github.com/milvus-io/milvus/internal/util/fileresource"
+	"github.com/milvus-io/milvus/internal/util/grpcclient"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/pathutil"
@@ -420,8 +421,12 @@ func (node *QueryNode) Init() error {
 				if err != nil {
 					return nil, err
 				}
-				if setter, ok := cli.(interface{ SetOnConnectError(func(error)) }); ok {
-					setter.SetOnConnectError(func(error) {
+				if setter, ok := cli.(grpcclient.ConnectErrorSetter); ok {
+					setter.SetOnConnectError(func(connectErr error) {
+						mlog.Debug(node.ctx, "remote querynode background dial failed, probing session",
+							mlog.Int64("nodeID", nodeID),
+							mlog.Err(connectErr),
+						)
 						if notifier, ok := node.clusterManager.(cluster.WorkerOfflineNotifier); ok {
 							notifier.ProbeWorkerOffline(nodeID, nil, nil)
 						}

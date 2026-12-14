@@ -87,7 +87,7 @@ func NewClient(ctx context.Context, addr string, nodeID int64) (types.QueryNodeC
 // SetOnConnectError registers a callback invoked when background shared
 // dialing fails while this client is still open.
 func (c *Client) SetOnConnectError(fn func(error)) {
-	if setter, ok := c.grpcClient.(interface{ SetOnConnectError(func(error)) }); ok {
+	if setter, ok := c.grpcClient.(grpcclient.ConnectErrorSetter); ok {
 		setter.SetOnConnectError(fn)
 	}
 }

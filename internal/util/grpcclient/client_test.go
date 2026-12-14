@@ -843,14 +843,21 @@ func TestClientBase_OnConnectErrorFiresWhenCallerCanceledEarly(t *testing.T) {
 			_, _ = base.getGrpcClient(ctx, true)
 		}()
 
+		var pending *connectionAttempt[*mockClient]
 		assert.Eventually(t, func() bool {
 			base.grpcClientMtx.RLock()
 			defer base.grpcClientMtx.RUnlock()
-			return base.connecting != nil
+			pending = base.connecting
+			return pending != nil
 		}, time.Second, 2*time.Millisecond)
 
 		assert.NoError(t, base.Close())
 		<-done
+		select {
+		case <-pending.finished:
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected finishConnectionAttempt goroutine to exit after Close")
+		}
 		assert.False(t, called.Load())
 	})
 }
