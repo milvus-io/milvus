@@ -130,12 +130,13 @@ type ClientBase[T interface {
 	internalTLSServerName string
 
 	// conn                   *grpc.ClientConn
-	grpcClientMtx sync.RWMutex
-	connecting    *connectionAttempt[T]
-	closed        bool
-	closedCh      chan struct{}
-	role          string
-	isNode        bool // pre-calculated is node flag
+	grpcClientMtx  sync.RWMutex
+	connecting     *connectionAttempt[T]
+	onConnectError func(error)
+	closed         bool
+	closedCh       chan struct{}
+	role           string
+	isNode         bool // pre-calculated is node flag
 
 	ClientMaxSendSize      int
 	ClientMaxRecvSize      int
@@ -308,6 +309,14 @@ func (c *ClientBase[T]) activeClientLocked(pin bool) (*clientConnWrapper[T], err
 	return wrapper, nil
 }
 
+// SetOnConnectError registers an optional callback invoked when a background
+// shared connection attempt fails while the client is still open.
+func (c *ClientBase[T]) SetOnConnectError(fn func(error)) {
+	c.grpcClientMtx.Lock()
+	defer c.grpcClientMtx.Unlock()
+	c.onConnectError = fn
+}
+
 func (c *ClientBase[T]) finishConnectionAttempt(ctx context.Context, pending *connectionAttempt[T]) {
 	// Network I/O stays outside the state lock, and every caller waits using
 	// its own context. Close cancels this shared dial.
@@ -315,6 +324,8 @@ func (c *ClientBase[T]) finishConnectionAttempt(ctx context.Context, pending *co
 	pending.cancel()
 	c.grpcClientMtx.Lock()
 	pending.err = err
+	closed := c.closed
+	onConnectError := c.onConnectError
 	if err == nil {
 		// Reset or Close can win between connect publishing and this lock.
 		pending.wrapper, pending.err = c.activeClientLocked(false)
@@ -322,6 +333,9 @@ func (c *ClientBase[T]) finishConnectionAttempt(ctx context.Context, pending *co
 	c.connecting = nil
 	close(pending.done)
 	c.grpcClientMtx.Unlock()
+	if err != nil && !closed && onConnectError != nil {
+		onConnectError(err)
+	}
 }
 
 func (c *ClientBase[T]) resetConnection(wrapper *clientConnWrapper[T], forceReset bool) {

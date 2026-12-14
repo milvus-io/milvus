@@ -416,7 +416,18 @@ func (node *QueryNode) Init() error {
 			}
 
 			return cluster.NewPoolingRemoteWorker(func() (types.QueryNodeClient, error) {
-				return grpcquerynodeclient.NewClient(node.ctx, sess.Address, nodeID)
+				cli, err := grpcquerynodeclient.NewClient(node.ctx, sess.Address, nodeID)
+				if err != nil {
+					return nil, err
+				}
+				if setter, ok := cli.(interface{ SetOnConnectError(func(error)) }); ok {
+					setter.SetOnConnectError(func(error) {
+						if notifier, ok := node.clusterManager.(cluster.WorkerOfflineNotifier); ok {
+							notifier.ProbeWorkerOffline(nodeID, nil, nil)
+						}
+					})
+				}
+				return cli, nil
 			})
 		},
 			cluster.WithLocalNodeID(node.GetNodeID()),

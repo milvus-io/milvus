@@ -742,3 +742,115 @@ func TestIsConnectionClosingErr(t *testing.T) {
 	err = errors.New("random error")
 	assert.False(t, IsConnectionClosingErr(err))
 }
+
+func TestClientBase_OnConnectErrorFiresWhenCallerCanceledEarly(t *testing.T) {
+	// Open a TCP listener that accepts connections without completing HTTP/2
+	// handshake so grpc dial blocks until DialTimeout, simulating a blackhole IP
+	// where Proxy hedging cancels the caller before dial finishes.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	assert.NoError(t, err)
+	defer ln.Close()
+
+	stopAccept := make(chan struct{})
+	defer close(stopAccept)
+	go func() {
+		var conns []net.Conn
+		defer func() {
+			for _, c := range conns {
+				_ = c.Close()
+			}
+		}()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			conns = append(conns, conn)
+			select {
+			case <-stopAccept:
+				return
+			default:
+			}
+		}
+	}()
+
+	t.Run("fires_when_open_client_dial_fails_after_caller_cancel", func(t *testing.T) {
+		base := &ClientBase[*mockClient]{
+			DialTimeout:      150 * time.Millisecond,
+			KeepAliveTime:    10 * time.Second,
+			KeepAliveTimeout: 2 * time.Second,
+			MaxAttempts:      2,
+			isNode:           true,
+		}
+		base.SetRole("querynode-84")
+		base.SetNodeID(84)
+		base.SetGetAddrFunc(func() (string, error) { return ln.Addr().String(), nil })
+		base.SetNewGrpcClientFunc(func(cc *grpc.ClientConn) *mockClient { return &mockClient{} })
+
+		connectErrCh := make(chan error, 1)
+		base.SetOnConnectError(func(err error) {
+			select {
+			case connectErrCh <- err:
+			default:
+			}
+		})
+
+		callerCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer cancel()
+		callCtx, cancelCall := context.WithCancel(context.Background())
+		go func() {
+			<-callerCtx.Done()
+			cancelCall()
+		}()
+
+		_, callErr := base.ReCall(WithFailFastOnConnectionError(callCtx), func(client *mockClient) (any, error) {
+			return struct{}{}, nil
+		})
+		assert.ErrorIs(t, callErr, context.Canceled)
+
+		select {
+		case bgErr := <-connectErrCh:
+			assert.ErrorIs(t, bgErr, ErrConnect)
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected onConnectError callback to fire after background dial timeout")
+		}
+		_ = base.Close()
+	})
+
+	t.Run("suppressed_when_client_closed_during_dial", func(t *testing.T) {
+		base := &ClientBase[*mockClient]{
+			DialTimeout:      2 * time.Second,
+			KeepAliveTime:    10 * time.Second,
+			KeepAliveTimeout: 2 * time.Second,
+			MaxAttempts:      1,
+			isNode:           true,
+		}
+		base.SetRole("querynode-85")
+		base.SetNodeID(85)
+		base.SetGetAddrFunc(func() (string, error) { return ln.Addr().String(), nil })
+		base.SetNewGrpcClientFunc(func(cc *grpc.ClientConn) *mockClient { return &mockClient{} })
+
+		var called atomic.Bool
+		base.SetOnConnectError(func(error) {
+			called.Store(true)
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = base.getGrpcClient(ctx, true)
+		}()
+
+		assert.Eventually(t, func() bool {
+			base.grpcClientMtx.RLock()
+			defer base.grpcClientMtx.RUnlock()
+			return base.connecting != nil
+		}, time.Second, 2*time.Millisecond)
+
+		assert.NoError(t, base.Close())
+		<-done
+		assert.False(t, called.Load())
+	})
+}
