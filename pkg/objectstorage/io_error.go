@@ -102,13 +102,7 @@ func ToMilvusIoError(fileName string, err error) error {
 		case azureRequestBodyTooLg:
 			return merr.WrapErrIoEntityTooLarge(fileName, err)
 		default:
-			if azErr.StatusCode == http.StatusTooManyRequests {
-				return merr.WrapErrIoTooManyRequests(fileName, err)
-			}
-			if azErr.StatusCode >= http.StatusInternalServerError || azErr.StatusCode == http.StatusRequestTimeout {
-				return merr.WrapErrServiceUnavailableErr(err, "object storage %s", fileName)
-			}
-			return merr.WrapErrIoFailed(fileName, err)
+			return classifyHTTPStatusError(fileName, azErr.StatusCode, err)
 		}
 	}
 
@@ -132,13 +126,7 @@ func ToMilvusIoError(fileName string, err error) error {
 		case minioEntityTooLarge, minioMaxMessage:
 			return merr.WrapErrIoEntityTooLarge(fileName, err)
 		default:
-			if minioErr.StatusCode == http.StatusTooManyRequests {
-				return merr.WrapErrIoTooManyRequests(fileName, err)
-			}
-			if minioErr.StatusCode >= http.StatusInternalServerError || minioErr.StatusCode == http.StatusRequestTimeout {
-				return merr.WrapErrServiceUnavailableErr(err, "object storage %s", fileName)
-			}
-			return merr.WrapErrIoFailed(fileName, err)
+			return classifyHTTPStatusError(fileName, minioErr.StatusCode, err)
 		}
 	}
 
@@ -170,10 +158,7 @@ func ToMilvusIoError(fileName string, err error) error {
 		case http.StatusRequestEntityTooLarge:
 			return merr.WrapErrIoEntityTooLarge(fileName, err)
 		default:
-			if gcsErr.Code >= http.StatusInternalServerError || gcsErr.Code == http.StatusRequestTimeout {
-				return merr.WrapErrServiceUnavailableErr(err, "object storage %s", fileName)
-			}
-			return merr.WrapErrIoFailed(fileName, err)
+			return classifyHTTPStatusError(fileName, gcsErr.Code, err)
 		}
 	}
 
@@ -195,6 +180,17 @@ func ToMilvusIoError(fileName string, err error) error {
 		return merr.WrapErrIoTooManyRequests(fileName, err)
 	}
 	return merr.WrapErrIoFailed(fileName, err)
+}
+
+func classifyHTTPStatusError(fileName string, statusCode int, err error) error {
+	switch {
+	case statusCode == http.StatusTooManyRequests:
+		return merr.WrapErrIoTooManyRequests(fileName, err)
+	case statusCode >= http.StatusInternalServerError, statusCode == http.StatusRequestTimeout:
+		return merr.WrapErrServiceUnavailableErr(err, "object storage %s", fileName)
+	default:
+		return merr.WrapErrIoFailed(fileName, err)
+	}
 }
 
 func isTransientNetworkError(err error) bool {
