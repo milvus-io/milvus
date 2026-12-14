@@ -21,6 +21,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -98,7 +99,8 @@ func CreateCSegmentWithContext(ctx context.Context, req *CreateCSegmentRequest) 
 				defer manifest.Close()
 			}
 		}
-		req.LoadInfo.EstimatedBytesPerRow = loadresource.EstimateBytesPerRow(req.Collection.Schema(), req.LoadInfo)
+		schema := req.Collection.Schema()
+		req.LoadInfo.EstimatedBytesPerRow = loadresource.EstimateBytesPerRow(schema, req.LoadInfo)
 		convertTimer := segmentConvert.Begin()
 		segLoadInfo, err := convertToSegcoreSegmentLoadInfo(req.LoadInfo, manifest, packed.ManifestReadCreate)
 		convertTimer.End(err)
@@ -106,9 +108,12 @@ func CreateCSegmentWithContext(ctx context.Context, req *CreateCSegmentRequest) 
 			return nil, merr.Wrap(err, "failed to convert segment load info")
 		}
 		segLoadInfo.FieldHints = req.FieldHints
+		if req.SegmentType == SegmentTypeSealed {
+			setEstimateColumnGroups(segLoadInfo, schema, req.LoadInfo)
+		}
 		var manifestSizesComplete bool
 		if growingManifest {
-			segLoadInfo.FieldUncompressedSizes, manifestSizesComplete = manifest.FieldUncompressedSizes(req.Collection.Schema(), req.LoadInfo.GetNumOfRows())
+			segLoadInfo.FieldUncompressedSizes, manifestSizesComplete = manifest.FieldUncompressedSizes(schema, req.LoadInfo.GetNumOfRows())
 		}
 		marshalTimer := segmentMarshal.Begin()
 		loadInfoBlob, err := proto.Marshal(segLoadInfo)
@@ -623,6 +628,15 @@ func resolveStatsWithBasePaths(src *querypb.SegmentLoadInfo, manifest *packed.Lo
 	}
 
 	return textStats, jsonStats, textBasePaths, jsonBasePaths, nil
+}
+
+// Keep manifest statistics separate from the file descriptors used by LoadDiff.
+func setEstimateColumnGroups(dst *segcorepb.SegmentLoadInfo, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) {
+	if len(info.GetBinlogPaths()) != 0 || info.GetStats().GetLoadResource() == nil {
+		return
+	}
+	groups, _ := loadresource.ResolveSegmentEstimateLogs(schema, info)
+	dst.EstimateColumnGroups = convertFieldBinlogs(groups)
 }
 
 // convertFieldBinlogs converts datapb.FieldBinlog to segcorepb.FieldBinlog.

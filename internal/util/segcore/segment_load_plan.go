@@ -88,6 +88,7 @@ func prepareSegmentLoadPlan(ctx context.Context, segment CSegment, schema *schem
 			return nil, err
 		}
 		converted.FieldHints = scope.FieldHints
+		setEstimateColumnGroups(converted, schema, info)
 		loadBlob, err = proto.Marshal(converted)
 		if err != nil {
 			return nil, err

@@ -78,6 +78,30 @@ func TestExternalRowEstimateBeforeNativeConversion(t *testing.T) {
 	}
 }
 
+func TestPreparedEstimateColumnGroups(t *testing.T) {
+	info := &querypb.SegmentLoadInfo{
+		StorageVersion: 3, ManifestPath: "manifest", NumOfRows: 10,
+		Stats: &datapb.Statistics{LoadResource: &datapb.LoadResourceStatistics{
+			ColumnGroups: []*datapb.ColumnGroupStatistics{{GroupId: 7, FieldIds: []int64{100, 101}, MemorySize: 123}},
+		}},
+	}
+	schema := &schemapb.CollectionSchema{}
+	dst := &segcorepb.SegmentLoadInfo{}
+	setEstimateColumnGroups(dst, schema, info)
+	require.Empty(t, dst.GetBinlogPaths())
+	require.Len(t, dst.GetEstimateColumnGroups(), 1)
+	group := dst.GetEstimateColumnGroups()[0]
+	require.EqualValues(t, 7, group.GetFieldID())
+	require.Equal(t, []int64{100, 101}, group.GetChildFields())
+	require.EqualValues(t, 123, group.GetBinlogs()[0].GetMemorySize())
+	require.EqualValues(t, 10, group.GetBinlogs()[0].GetEntriesNum())
+
+	info.BinlogPaths = []*datapb.FieldBinlog{{FieldID: 7}}
+	dst = &segcorepb.SegmentLoadInfo{}
+	setEstimateColumnGroups(dst, schema, info)
+	require.Empty(t, dst.GetEstimateColumnGroups())
+}
+
 func TestPreparedPlanNativeResourceProfile(t *testing.T) {
 	paramtable.Init()
 	params := paramtable.Get()

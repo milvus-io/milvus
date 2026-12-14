@@ -1249,6 +1249,7 @@ class SegmentLoadInfo {
             return;
         }
         if (info_.index_infos_size() == 0 && info_.binlog_paths_size() == 0 &&
+            info_.estimate_column_groups_size() == 0 &&
             info_.statslogs_size() == 0 && info_.deltalogs_size() == 0 &&
             info_.bm25logs_size() == 0 &&
             converted_field_index_cache_.empty()) {

@@ -150,4 +150,7 @@ message SegmentLoadInfo {
   reserved 26;
   // Uncompressed bytes for each field covering num_of_rows in the pinned growing manifest.
   map<int64, uint64> field_uncompressed_sizes = 27;
+  // Size and field membership for manifest-only sealed segments. These
+  // descriptors are for estimation only and never identify files to load.
+  repeated FieldBinlog estimate_column_groups = 28;
 }
