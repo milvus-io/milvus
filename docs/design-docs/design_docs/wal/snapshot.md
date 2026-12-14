@@ -49,7 +49,9 @@ and the control channel can progress.
 
 ## Selecting segments in AckAll
 
-For each local cut, read only the matching shard from the pinned DataView.
+For each local cut, AckAll calls the task's borrowed DataView reader and
+selects the matching shard before reading the next channel. This avoids
+reacquiring the version or retaining multiple collection copies.
 Each base is identified by partition, SegmentID and ManifestVersion. A missing
 base or revision fails the operation. A retired parent can still be selected.
 If its manifest advanced, resolve indexes and BuildIDs at the pinned revision.
@@ -68,10 +70,13 @@ shard ACKs wait for earlier acknowledged snapshots on that shard to finish.
 
 The [task reservation](broadcast_gc_assertion.md) protects segment metadata and
 files until durable snapshot references take ownership. An uncertain checkpoint
-write keeps its prepared version. Recovery restores pins and reservations
-before GC, then durable TOMBSTONE releases the task's references. Replay of a
-committed ID is idempotent. A missing pinned version of a live collection
-requires recovery before progress can resume.
+write keeps its prepared version. AckAll retains the references across retries
+and releases them on success. Resource reservations last until TOMBSTONE is
+durable. Recovery restores reservations and exact references before GC.
+If the coordinator restarts between publication and durable TOMBSTONE, a
+committed snapshot with the same collection ID, name and SnapshotID permits
+idempotent replay even if the version has been collected. Otherwise a missing
+version for a live collection fails recovery. Replay never substitutes Latest.
 
 **Boundary of #56601.** When Mix selects a fallback parent, a retained compacted
 L0 overlapping its uncovered range is included even if the replacement has

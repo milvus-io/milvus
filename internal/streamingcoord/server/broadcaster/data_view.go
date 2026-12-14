@@ -80,10 +80,11 @@ func (b *broadcastTask) attachDataViews(ctx context.Context, source *DataViewSou
 	if !b.needsDataViews() {
 		return nil
 	}
-	h := b.header()
+	msg, h := b.msg, b.header()
 	for i, cp := range b.task.AckedCheckpoints {
 		ch := h.VChannels[i]
-		// Older checkpoints carry only the cut. Never resample a durable ACK.
+		// Legacy Truncate checkpoints carry only the cut. Never sample a new
+		// version for a durable ACK. Snapshot validates its versions in AckAll.
 		if cp.GetAckDataVersion() == nil || b.dataViewRefs[ch] != nil || funcutil.IsControlChannel(ch) {
 			continue
 		}
@@ -93,14 +94,18 @@ func (b *broadcastTask) attachDataViews(ctx context.Context, source *DataViewSou
 		}
 		b.mu.Unlock()
 		ref, err := source.Get(ctx, id, cp.AckDataVersion)
+		if err == nil && ref == nil && source.CheckMissing != nil {
+			err = source.CheckMissing(ctx, msg, id, cp.AckDataVersion)
+		}
 		b.mu.Lock()
 		if err != nil {
 			return err
 		}
-		if ref == nil {
+		if ref != nil {
+			b.holdDataViewRef(ch, ref)
+		} else if source.CheckMissing == nil {
 			return merr.WrapErrDataIntegrityMsg("collection %d missing ACK DataView %v", id, cp.AckDataVersion)
 		}
-		b.holdDataViewRef(ch, ref)
 	}
 	b.dataViews = source
 	if isAllDone(b.task) && !b.dirty {

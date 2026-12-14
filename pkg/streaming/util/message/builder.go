@@ -206,10 +206,10 @@ func OptBuildBroadcastAckBarrier() OptBuildBroadcast {
 	return OptBuildBroadcastAckMode(BroadcastAckModeBarrier)
 }
 
-// OptBuildBroadcastDataViewAnchor pins a local collection DataView at each business ACK.
-func OptBuildBroadcastDataViewAnchor(collectionID int64) OptBuildBroadcast {
+// OptBuildBroadcastDataView pins a local collection DataView at each business ACK.
+func OptBuildBroadcastDataView(collectionID int64) OptBuildBroadcast {
 	if collectionID <= 0 {
-		panic("DataView anchor requires a positive collection ID")
+		panic("DataView requires a positive collection ID")
 	}
 	return func(h *messagespb.BroadcastHeader) { h.DataViewCollectionId = collectionID }
 }
@@ -250,7 +250,7 @@ func (b *mutableMesasgeBuilder[H, B]) withBroadcastHeader(vchannels []string, op
 	}
 
 	if bhpb.DataViewCollectionId != 0 && bhpb.AckMode != BroadcastAckModeBarrier {
-		panic("DataView anchor requires BARRIER")
+		panic("DataView requires BARRIER")
 	}
 	bh, err := EncodeProto(bhpb)
 	if err != nil {

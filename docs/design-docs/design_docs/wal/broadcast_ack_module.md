@@ -116,9 +116,12 @@ a DataView reader, scoped to the callback. No reference travels in RPC results.
 On startup MixCoord attaches the recovered DataCoord manager before starting
 version GC. Each unfinished task reacquires its recorded versions with exact
 `Get` before AckAll can run. Older checkpoints without a version retain their
-original position and provide no reader. If a recorded version is missing,
-recovery fails for every BARRIER message type, including historical
-TruncateCollection and DropPartition tasks. Recovery never substitutes Latest.
+original position and provide no reader. A missing recorded version fails
+recovery, including for historical TruncateCollection and DropPartition
+barriers. CreateSnapshot requires a version in each business checkpoint.
+It can replay without the reader only for a confirmed collection drop or
+the same committed snapshot generation. Recovery never substitutes Latest.
+See [Snapshot selection](snapshot.md).
 
 After AckAll succeeds the task retains its pins until TOMBSTONE persistence
 succeeds. A failed save retries only the write. If the coordinator crashes

@@ -33,7 +33,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -51,9 +50,9 @@ func anchorFixture(t *testing.T) (*ServerHandler, *msgpb.MsgPosition) {
 	return &ServerHandler{s: s}, &msgpb.MsgPosition{ChannelName: "v1", Timestamp: 100}
 }
 
-func snapshotAt(t *testing.T, h *ServerHandler, cut *msgpb.MsgPosition, version *viewpb.DataVersion) (*snapshotstorage.SnapshotData, error) {
+func snapshotAt(t *testing.T, h *ServerHandler, cut *msgpb.MsgPosition, ref dataview.DataViewRef) (*snapshotstorage.SnapshotData, error) {
 	t.Helper()
-	return h.GenSnapshotFromDataViews(t.Context(), 1, []*msgpb.MsgPosition{cut}, map[string]*viewpb.DataVersion{cut.ChannelName: version})
+	return h.GenSnapshotFromDataViews(t.Context(), 1, []*msgpb.MsgPosition{cut}, map[string]*message.AppendResult{cut.ChannelName: {DataView: ref.DataView}})
 }
 
 func anchorL0(id int64, start, end uint64) *meta.SegmentInfo {
@@ -67,9 +66,9 @@ func TestSnapshotAnchorL0PublicationInterleavings(t *testing.T) {
 	parent.ManifestPath = packed.MarshalManifestPath("base", 1)
 	parent.StorageVersion = storage.StorageV3
 	m.Segments.PublishSegments([]*meta.SegmentInfo{parent, anchorL0(2, 60, 80), anchorL0(3, 100, 110), anchorL0(4, 20, 50)})
-	v, release, err := h.s.PinLatest(t.Context(), 1)
+	v, err := h.s.refreshBroadcastDataView(t.Context(), 1)
 	require.NoError(t, err)
-	defer release()
+	version := v.Version()
 	result, err := snapshotAt(t, h, c, v)
 	require.NoError(t, err)
 	require.Equal(t, []int64{1, 2}, result.SegmentIDs)
@@ -82,28 +81,25 @@ func TestSnapshotAnchorL0PublicationInterleavings(t *testing.T) {
 	updated.ManifestPath = packed.MarshalManifestPath("base", 2)
 	updated.TransformStartAfterTimetick = 80
 	m.Segments.SetSegment(1, updated)
-	fresh, release2, err := h.s.PinLatest(t.Context(), 1)
+	fresh, err := h.s.refreshBroadcastDataView(t.Context(), 1)
 	require.NoError(t, err)
-	defer release2()
-	require.False(t, proto.Equal(v, fresh))
+	defer fresh.Deref()
+	require.False(t, proto.Equal(version, fresh.Version()))
 	result, err = snapshotAt(t, h, c, fresh)
 	require.NoError(t, err)
 	require.Equal(t, []int64{1}, result.SegmentIDs)
 	// Reacquisition during recovery keeps the old version past the first sweep.
-	exact, err := h.s.PinExact(t.Context(), 1, v)
+	exact, err := h.s.DataViewProvider().Get(t.Context(), 1, version)
 	require.NoError(t, err)
-	release()
+	v.Deref()
 	require.NoError(t, m.DataViewManager.GarbageCollect(t.Context(), 1, 1))
-	ref, err := m.DataViewManager.Get(t.Context(), 1, v)
+	ref, err := m.DataViewManager.Get(t.Context(), 1, version)
 	require.NoError(t, err)
 	require.NotNil(t, ref)
 	ref.Deref()
-	exact()
+	exact.Deref()
 	require.NoError(t, m.DataViewManager.GarbageCollect(t.Context(), 1, 1))
-	_, err = h.s.PinExact(t.Context(), 1, v)
-	require.ErrorIs(t, err, merr.ErrDataIntegrity)
-	h.s.SetCollectionDroppedChecker(func(context.Context, int64) (bool, error) { return true, nil })
-	exact, err = h.s.PinExact(t.Context(), 1, v)
+	exact, err = h.s.DataViewProvider().Get(t.Context(), 1, version)
 	require.NoError(t, err)
 	require.Nil(t, exact)
 }
@@ -125,9 +121,9 @@ func TestSnapshotAnchorOldManifestAndDroppedInputs(t *testing.T) {
 	p.ManifestPath = old
 	p.StorageVersion = storage.StorageV3
 	m.Segments.PublishSegments([]*meta.SegmentInfo{p, anchorL0(2, 60, 70)})
-	v, release, err := h.s.PinLatest(t.Context(), 1)
+	v, err := h.s.refreshBroadcastDataView(t.Context(), 1)
 	require.NoError(t, err)
-	defer release()
+	defer v.Deref()
 	entry.BuildID = 57
 	entry.Path = "57/1"
 	postCutDelete := filepath.Join(base, "delta", "post-cut")
@@ -262,9 +258,9 @@ func TestSnapshotAnchorOldManifestAndDroppedInputs(t *testing.T) {
 func TestSnapshotAnchorL0Window(t *testing.T) {
 	h, cut := anchorFixture(t)
 	m := h.s.meta
-	v, release, err := h.s.PinLatest(t.Context(), 1)
+	v, err := h.s.refreshBroadcastDataView(t.Context(), 1)
 	require.NoError(t, err)
-	defer release()
+	defer v.Deref()
 	result, err := snapshotAt(t, h, cut, v)
 	require.NoError(t, err)
 	require.Empty(t, result.Segments)
@@ -317,14 +313,14 @@ func TestSnapshotAnchorEmptyAndImportOnlyShards(t *testing.T) {
 	require.NoError(t, err)
 	coll := &meta.CollectionInfo{ID: 2, Schema: readinessVectorSchema(), VChannelNames: []string{"a", "b"}, Partitions: []int64{1}, State: etcdpb.CollectionState_CollectionRestoring}
 	m.AddCollection(coll)
-	_, _, err = h.s.PinLatest(ctx, 2)
+	_, err = h.s.refreshBroadcastDataView(ctx, 2)
 	require.ErrorIs(t, err, merr.ErrServiceNotReady)
 	published := *coll
 	published.State = etcdpb.CollectionState_CollectionCreated
 	m.AddCollection(&published)
-	v1, free1, err := h.s.PinLatest(ctx, 2)
+	v1, err := h.s.refreshBroadcastDataView(ctx, 2)
 	require.NoError(t, err)
-	defer free1()
+	defer v1.Deref()
 	for id, ch := range map[int64]string{21: "a", 22: "b"} {
 		imported := admissionSegment(id)
 		imported.CollectionID = 2
@@ -335,12 +331,12 @@ func TestSnapshotAnchorEmptyAndImportOnlyShards(t *testing.T) {
 		imported.StorageVersion = storage.StorageV3
 		m.Segments.SetSegment(id, imported)
 	}
-	v2, free2, err := h.s.PinLatest(ctx, 2)
+	v2, err := h.s.refreshBroadcastDataView(ctx, 2)
 	require.NoError(t, err)
-	defer free2()
-	require.False(t, proto.Equal(v1, v2))
+	defer v2.Deref()
+	require.False(t, proto.Equal(v1.Version(), v2.Version()))
 	positions := []*msgpb.MsgPosition{{ChannelName: "a", Timestamp: 70}, {ChannelName: "b", Timestamp: 90}}
-	result, err := h.GenSnapshotFromDataViews(ctx, 2, positions, map[string]*viewpb.DataVersion{"a": v1, "b": v2})
+	result, err := h.GenSnapshotFromDataViews(ctx, 2, positions, map[string]*message.AppendResult{"a": {DataView: v1.DataView}, "b": {DataView: v2.DataView}})
 	require.NoError(t, err)
 	require.Equal(t, []int64{22}, result.SegmentIDs)
 	require.EqualValues(t, 70, result.SnapshotInfo.CreateTs)
@@ -349,7 +345,7 @@ func TestSnapshotAnchorEmptyAndImportOnlyShards(t *testing.T) {
 	cut.ChannelName = "missing"
 	_, err = snapshotAt(t, h, cut, v1)
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
-	_, err = snapshotAt(t, h, cut, &viewpb.DataVersion{CompactVersion: 999})
+	_, err = h.GenSnapshotFromDataViews(ctx, 2, positions, map[string]*message.AppendResult{"a": {}})
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 }
 
@@ -361,20 +357,21 @@ func TestSnapshotRecoveredAnchorSurvivesFirstGC(t *testing.T) {
 	parent.ManifestPath = packed.MarshalManifestPath(filepath.Join(m.ChunkManager.RootPath(), "insert_log/1/1/1"), 1)
 	parent.StorageVersion = storage.StorageV3
 	m.Segments.SetSegment(1, parent)
-	version, release, err := h.s.PinLatest(ctx, 1)
+	original, err := h.s.refreshBroadcastDataView(ctx, 1)
 	require.NoError(t, err)
-	release()
+	version := original.Version()
+	original.Deref()
 	// Publish a newer view so a retention-one sweep can remove the durable ACK's version.
 	m.Segments.SetSegment(2, admissionSegment(2))
-	latest, release, err := h.s.PinLatest(ctx, 1)
+	latest, err := h.s.refreshBroadcastDataView(ctx, 1)
 	require.NoError(t, err)
-	require.False(t, proto.Equal(version, latest))
-	release()
+	require.False(t, proto.Equal(version, latest.Version()))
+	latest.Deref()
 	catalog := streamingcatalog.NewCataLog(meta.NewMetaMemoryKV())
 	msg := message.NewCreateSnapshotMessageBuilderV2().
 		WithHeader(&message.CreateSnapshotMessageHeader{CollectionId: 1, SnapshotId: 42, Name: "recovered"}).
 		WithBody(&message.CreateSnapshotMessageBody{}).
-		WithBroadcast([]string{"v1", "x_vcchan"}, message.OptBuildBroadcastAckBarrier(), message.OptBuildBroadcastDataViewAnchor(1)).
+		WithBroadcast([]string{"v1", "x_vcchan"}, message.OptBuildBroadcastAckBarrier(), message.OptBuildBroadcastDataView(1)).
 		MustBuildBroadcast().WithBroadcastID(42)
 	row := &streamingpb.BroadcastTask{
 		Message: msg.IntoMessageProto(), State: streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED,
@@ -394,33 +391,95 @@ func TestSnapshotRecoveredAnchorSurvivesFirstGC(t *testing.T) {
 	manager, err := dataview.RecoverManager(ctx, m.Catalog.(dataview.Catalog), func(context.Context, int64) (bool, error) { return true, nil }, m.LoadableProjection, []int64{1}, map[int64][]string{1: {"v1"}})
 	require.NoError(t, err)
 	h.s.dataViewManager = manager
-	require.NoError(t, bc.AttachDataViewAnchor(ctx, h.s))
-	require.NoError(t, manager.GarbageCollect(ctx, 1, 1))
 	sm, err := snapshot.NewSnapshotMeta(ctx, m.Catalog, m.ChunkManager)
 	require.NoError(t, err)
-	t.Cleanup(sm.LoaderCancel)
+	t.Cleanup(sm.Close)
+	h.s.snapshotMeta = sm
+	missing := mockey.Mock(mockey.GetMethod(manager, "Get")).Return(nil, nil).Build()
+	err = bc.AttachDataViews(ctx, h.s.BroadcastDataViews())
+	missing.UnPatch()
+	require.ErrorIs(t, err, merr.ErrDataIntegrity, "uncommitted snapshot requires its original version")
+	h.s.SetCollectionDroppedChecker(func(context.Context, int64) (bool, error) { return true, nil })
+	require.NoError(t, h.s.checkMissingBroadcastDataView(ctx, msg, version))
+	h.s.SetCollectionDroppedChecker(func(context.Context, int64) (bool, error) { return false, nil })
+	require.NoError(t, bc.AttachDataViews(ctx, h.s.BroadcastDataViews()))
+	require.NoError(t, manager.GarbageCollect(ctx, 1, 1))
 	callbacks := &ddl.Callbacks{Deps: ddl.Deps{SnapshotManager: snapshot.NewSnapshotManager(m, sm, nil, nil, h, nil, nil, nil)}}
 	callbacks.RegisterSnapshotCallbacks()
+	// Fail the TOMBSTONE save after the real AckAll has committed. The original
+	// checkpoint must remain replayable even if its version disappears.
+	saving := make(chan struct{})
+	save := mockey.Mock(mockey.GetMethod(catalog, "SaveBroadcastTask")).When(func(_ context.Context, _ uint64, task *streamingpb.BroadcastTask) bool {
+		return task.State == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE
+	}).To(func(ctx context.Context, _ uint64, _ *streamingpb.BroadcastTask) error {
+		close(saving)
+		<-ctx.Done()
+		return ctx.Err()
+	}).Build()
+	unpatch := sync.OnceFunc(func() { save.UnPatch() })
+	defer unpatch()
+	defer closeBC()
+	get := mockey.Mock(mockey.GetMethod(manager, "Get")).Return(nil, merr.ErrDataIntegrity).Build()
+	unpatchGet := sync.OnceFunc(func() { get.UnPatch() })
+	defer unpatchGet()
 	control := msg.SplitIntoMutableMessage()[slices.Index(msg.BroadcastHeader().VChannels, "x_vcchan")]
 	require.NoError(t, bc.Ack(ctx, control.WithTimeTick(101).WithLastConfirmed(id).IntoImmutableMessage(id)))
-	require.Eventually(t, func() bool {
-		rows, err := catalog.ListBroadcastTask(ctx)
-		return err == nil && len(rows) == 1 && rows[0].GetState() == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE
-	}, 5*time.Second, 10*time.Millisecond)
+	select {
+	case <-saving:
+	case <-time.After(5 * time.Second):
+		t.Fatal("snapshot did not reach TOMBSTONE save")
+	}
+	require.Zero(t, get.Times(), "AckAll must borrow the recovered ref")
+	unpatchGet()
 	published, err := sm.ReadSnapshotDataByID(ctx, 1, "recovered", true, 42)
 	require.NoError(t, err)
 	require.Equal(t, []int64{1}, published.SegmentIDs)
+	// A failed TOMBSTONE save retains the exact version until shutdown.
+	require.NoError(t, manager.GarbageCollect(ctx, 1, 1))
+	pinned, err := manager.Get(ctx, 1, version)
+	require.NoError(t, err)
+	require.NotNil(t, pinned)
+	pinned.Deref()
+	closeBC()
+	unpatch()
 	require.NoError(t, manager.GarbageCollect(ctx, 1, 1))
 	ref, err := manager.Get(ctx, 1, version)
 	require.NoError(t, err)
 	require.Nil(t, ref)
-	closeBC()
-	// Restoring the earlier incomplete row after loss of the view must fail closed.
-	require.NoError(t, catalog.SaveBroadcastTask(ctx, 42, row))
+
+	rows, err := catalog.ListBroadcastTask(ctx)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED, rows[0].State)
+	require.Equal(t, []byte{1, 1}, rows[0].AckedVchannelBitmap)
+	reloaded, err := snapshot.NewSnapshotMeta(ctx, m.Catalog, m.ChunkManager)
+	require.NoError(t, err)
+	defer reloaded.Close()
+	h.s.snapshotMeta = reloaded
+	registry.ResetRegistration()
+	callbacks.SnapshotManager = snapshot.NewSnapshotManager(m, reloaded, nil, nil, h, nil, nil, nil)
+	callbacks.RegisterSnapshotCallbacks()
 	reopened, err := broadcaster.RecoverBroadcaster(ctx)
 	require.NoError(t, err)
 	defer reopened.Close()
-	require.ErrorIs(t, reopened.AttachDataViewAnchor(ctx, h.s), merr.ErrDataIntegrity)
+	require.NoError(t, reopened.AttachDataViews(ctx, h.s.BroadcastDataViews()))
+	require.Eventually(t, func() bool {
+		rows, err := catalog.ListBroadcastTask(ctx)
+		return err == nil && len(rows) == 1 && rows[0].GetState() == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE
+	}, 5*time.Second, 10*time.Millisecond)
+	// The same name with a different ID, a different name, and a mismatched
+	// collection are all missing data, even though snapshot 42 is durable.
+	for _, header := range []*message.CreateSnapshotMessageHeader{
+		{CollectionId: 1, SnapshotId: 43, Name: "recovered"},
+		{CollectionId: 1, SnapshotId: 42, Name: "other"},
+		{CollectionId: 2, SnapshotId: 42, Name: "recovered"},
+	} {
+		other := message.NewCreateSnapshotMessageBuilderV2().WithHeader(header).
+			WithBody(&message.CreateSnapshotMessageBody{}).
+			WithBroadcast([]string{"v1"}, message.OptBuildBroadcastAckBarrier(), message.OptBuildBroadcastDataView(1)).
+			MustBuildBroadcast()
+		require.ErrorIs(t, h.s.checkMissingBroadcastDataView(ctx, other, version), merr.ErrDataIntegrity)
+	}
 }
 
 func TestSnapshotAnchorMixedShardAndIntegrityErrors(t *testing.T) {
@@ -430,17 +489,17 @@ func TestSnapshotAnchorMixedShardAndIntegrityErrors(t *testing.T) {
 	versioned.ManifestPath = packed.MarshalManifestPath("base", 2)
 	versioned.StorageVersion = storage.StorageV3
 	m.Segments.PublishSegments([]*meta.SegmentInfo{legacy, versioned})
-	v, release, err := h.s.PinLatest(ctx, 1)
+	v, err := h.s.refreshBroadcastDataView(ctx, 1)
 	require.NoError(t, err)
-	defer release()
+	defer v.Deref()
 	require.ErrorIs(t, h.s.validateSnapshotBases(ctx, 1), merr.ErrOperationNotSupported)
 	_, err = snapshotAt(t, h, c, v)
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 	m.Segments.DropSegment(1)
 	require.NoError(t, h.s.validateSnapshotBases(ctx, 1))
-	v2, free, err := h.s.PinLatest(ctx, 1)
+	v2, err := h.s.refreshBroadcastDataView(ctx, 1)
 	require.NoError(t, err)
-	defer free()
+	defer v2.Deref()
 	older := versioned.Clone()
 	older.ManifestPath = packed.MarshalManifestPath("base", 1)
 	m.Segments.SetSegment(2, older)
@@ -458,9 +517,9 @@ func TestSnapshotAnchorAcceptsMixFallbackParent(t *testing.T) {
 	parent.ManifestPath = packed.MarshalManifestPath("parent", 1)
 	parent.StorageVersion = storage.StorageV3
 	m.Segments.SetSegment(1, parent)
-	_, release, err := h.s.PinLatest(ctx, 1)
+	ref, err := h.s.refreshBroadcastDataView(ctx, 1)
 	require.NoError(t, err)
-	release()
+	ref.Deref()
 
 	admissionRetire(m, 1)
 	child := admissionSegment(3, 1)
@@ -472,9 +531,9 @@ func TestSnapshotAnchorAcceptsMixFallbackParent(t *testing.T) {
 	consumed.Compacted = true
 	m.Segments.PublishSegments([]*meta.SegmentInfo{child, consumed})
 
-	version, release, err := h.s.PinLatest(ctx, 1)
+	version, err := h.s.refreshBroadcastDataView(ctx, 1)
 	require.NoError(t, err)
-	defer release()
+	defer version.Deref()
 	result, err := snapshotAt(t, h, c, version)
 	require.NoError(t, err)
 	require.Equal(t, []int64{1, 2}, result.SegmentIDs)
@@ -486,7 +545,7 @@ func TestSnapshotBarrierRequiresLocalCheckpoint(t *testing.T) {
 		msg := message.NewCreateSnapshotMessageBuilderV2().
 			WithHeader(&message.CreateSnapshotMessageHeader{CollectionId: 1, SnapshotId: id}).
 			WithBody(&message.CreateSnapshotMessageBody{}).
-			WithBroadcast([]string{"v1"}, message.OptBuildBroadcastAckBarrier(), message.OptBuildBroadcastDataViewAnchor(1)).
+			WithBroadcast([]string{"v1"}, message.OptBuildBroadcastAckBarrier(), message.OptBuildBroadcastDataView(1)).
 			MustBuildBroadcast()
 		err := (&ddl.Callbacks{}).CreateSnapshotV2AckCallback(t.Context(), message.BroadcastResultCreateSnapshotMessageV2{
 			Message: message.MustAsBroadcastCreateSnapshotMessageV2(msg),
@@ -502,9 +561,9 @@ func TestSnapshotAdmissionChecksRetiredFallback(t *testing.T) {
 	parent := admissionSegment(1)
 	parent.StorageVersion = storage.StorageV1
 	m.Segments.SetSegment(1, parent)
-	_, release, err := h.s.PinLatest(ctx, 1)
+	ref, err := h.s.refreshBroadcastDataView(ctx, 1)
 	require.NoError(t, err)
-	release()
+	ref.Deref()
 	admissionRetire(m, 1)
 	child := admissionSegment(2, 1)
 	child.StorageVersion = storage.StorageV3
@@ -515,7 +574,7 @@ func TestSnapshotAdmissionChecksRetiredFallback(t *testing.T) {
 	require.NoError(t, h.s.validateSnapshotBases(ctx, 1))
 	h.s.UpdateStateCode(commonpb.StateCode_Abnormal)
 	require.Error(t, h.s.validateSnapshotBases(ctx, 1))
-	_, release, err = h.s.PinLatest(ctx, 1)
+	ref, err = h.s.refreshBroadcastDataView(ctx, 1)
 	require.Error(t, err)
-	require.Nil(t, release)
+	require.Nil(t, ref)
 }

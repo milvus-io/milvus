@@ -22,6 +22,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -67,7 +68,7 @@ func (s *Server) validateSnapshotBases(ctx context.Context, collectionID int64) 
 
 // GenSnapshotFromDataViews runs in AckAll order. Each shard uses its own
 // persisted local version and cut, even if other shards have since advanced.
-func (h *ServerHandler) GenSnapshotFromDataViews(ctx context.Context, collectionID int64, positions []*msgpb.MsgPosition, versions map[string]*viewpb.DataVersion) (*snapshotstorage.SnapshotData, error) {
+func (h *ServerHandler) GenSnapshotFromDataViews(ctx context.Context, collectionID int64, positions []*msgpb.MsgPosition, acks map[string]*message.AppendResult) (*snapshotstorage.SnapshotData, error) {
 	coll, err := h.s.meta.GetCollectionOrNotFound(collectionID)
 	if err != nil {
 		return nil, err
@@ -80,7 +81,7 @@ func (h *ServerHandler) GenSnapshotFromDataViews(ctx context.Context, collection
 	populateSnapshotMetadata(data, coll, h.s.indexMeta.GetIndexesForCollection(collectionID, ""))
 	for _, pos := range positions {
 		info.CreateTs = min(info.CreateTs, int64(pos.Timestamp))
-		if err := h.readSnapshotShard(ctx, data, pos, versions[pos.ChannelName]); err != nil {
+		if err := h.readSnapshotShard(ctx, data, pos, acks[pos.ChannelName]); err != nil {
 			return nil, err
 		}
 	}
@@ -89,17 +90,11 @@ func (h *ServerHandler) GenSnapshotFromDataViews(ctx context.Context, collection
 	return data, nil
 }
 
-func (h *ServerHandler) readSnapshotShard(ctx context.Context, data *snapshotstorage.SnapshotData, cut *msgpb.MsgPosition, version *viewpb.DataVersion) error {
-	collectionID := data.SnapshotInfo.CollectionId
-	ref, err := h.s.dataViewManager.Get(ctx, collectionID, version)
-	if err != nil {
-		return err
+func (h *ServerHandler) readSnapshotShard(ctx context.Context, data *snapshotstorage.SnapshotData, cut *msgpb.MsgPosition, ack *message.AppendResult) error {
+	if ack == nil || ack.DataView == nil {
+		return merr.WrapErrDataIntegrityMsg("missing DataView for snapshot shard %s", cut.ChannelName)
 	}
-	if ref == nil {
-		return merr.WrapErrDataIntegrityMsg("missing DataView %v for snapshot collection %d", version, collectionID)
-	}
-	defer ref.Deref()
-	for _, shard := range ref.DataView().GetShards() {
+	for _, shard := range ack.DataView().GetShards() {
 		if shard.GetVchannel() != cut.ChannelName {
 			continue
 		}

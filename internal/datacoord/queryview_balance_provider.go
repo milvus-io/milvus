@@ -3,10 +3,14 @@ package datacoord
 import (
 	"context"
 
+	"github.com/cockroachdb/errors"
+
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/views/coord/balancer"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -55,18 +59,39 @@ func (s *Server) missingDataViewError(ctx context.Context, collectionID int64) e
 	return merr.WrapErrServiceNotReadyMsg("collection %d DataView is not published", collectionID)
 }
 
-// BroadcastDataViews uses the same manager for synchronous pins and exact recovery.
+// BroadcastDataViews binds ACK preparation and restart recovery to the same manager.
 func (s *Server) BroadcastDataViews() broadcaster.DataViewSource {
 	return broadcaster.DataViewSource{
 		DataViewRefProvider: s.dataViewManager,
 		Refresh:             s.refreshBroadcastDataView,
+		CheckMissing:        s.checkMissingBroadcastDataView,
 	}
 }
 
 func (s *Server) refreshBroadcastDataView(ctx context.Context, collectionID int64) (dataview.DataViewRef, error) {
-	// A replicated shard may arrive before collection creation is published.
+	// A replica may still be installing historical segments during Restore.
 	if !s.meta.GetCollection(collectionID).IsCreated() {
 		return nil, merr.WrapErrServiceNotReadyMsg("waiting for collection %d publication before pinning DataView", collectionID)
 	}
 	return s.refreshImportDataView(ctx, collectionID)
+}
+
+func (s *Server) checkMissingBroadcastDataView(ctx context.Context, msg message.BroadcastMutableMessage, collectionID int64, version *viewpb.DataVersion) error {
+	// AckAll can commit before its TOMBSTONE is durable. Only that same
+	// snapshot generation can replay without reading the original shards.
+	if msg.MessageTypeWithVersion() == message.MessageTypeCreateSnapshotV2 {
+		h := message.MustAsBroadcastCreateSnapshotMessageV2(msg).Header()
+		info, err := s.snapshotMeta.GetSnapshot(ctx, collectionID, h.Name)
+		if err != nil && !errors.Is(err, merr.ErrSnapshotNotFound) {
+			return err
+		}
+		if h.CollectionId == collectionID && h.SnapshotId != 0 && info.GetId() == h.SnapshotId && info.GetState() == datapb.SnapshotState_SnapshotStateCommitted {
+			return nil
+		}
+		dropped, err := s.collectionDropped(ctx, collectionID)
+		if err != nil || dropped {
+			return err
+		}
+	}
+	return merr.WrapErrDataIntegrityMsg("collection %d missing ACK DataView %v", collectionID, version)
 }
