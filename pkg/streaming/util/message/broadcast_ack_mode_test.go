@@ -77,20 +77,11 @@ func TestBroadcastAckModesCompatibilityAndReplay(t *testing.T) {
 	field := (&messagespb.BroadcastHeader{}).ProtoReflect().Descriptor().Fields().ByName("ack_sync_up")
 	require.True(t, field.Options().(*descriptorpb.FieldOptions).GetDeprecated())
 	require.EqualValues(t, 4, field.Number())
+	require.True(t, field.ContainingMessage().ReservedRanges().Has(6))
 }
 
 func TestBroadcastAckModeUnknownIsUnsupported(t *testing.T) {
 	defer func() { require.ErrorIs(t, recover().(error), merr.ErrServiceUnimplemented) }()
 	newBroadcastHeaderFromProto(&messagespb.BroadcastHeader{AckMode: 99})
 	t.Fatal("unknown mode was accepted")
-}
-
-func TestBroadcastDataViewRequiresBarrier(t *testing.T) {
-	build := func(opts ...OptBuildBroadcast) *BroadcastHeader {
-		return NewCreateSnapshotMessageBuilderV2().WithHeader(&CreateSnapshotMessageHeader{CollectionId: 7}).WithBody(&CreateSnapshotMessageBody{}).WithBroadcast([]string{"v1"}, opts...).MustBuildBroadcast().BroadcastHeader()
-	}
-	require.Panics(t, func() { OptBuildBroadcastDataView(0) })
-	require.Panics(t, func() { build(OptBuildBroadcastDataView(7)) })
-	require.EqualValues(t, 7, build(OptBuildBroadcastDataView(7), OptBuildBroadcastAckBarrier()).DataViewCollectionID)
-	require.Zero(t, build(OptBuildBroadcastAckBarrier()).DataViewCollectionID)
 }

@@ -46,8 +46,8 @@ func anchorFixture(t *testing.T) (*ServerHandler, *msgpb.MsgPosition) {
 	s := &Server{meta: m, domainMetas: domainMetas{indexMeta: m.IndexCatalog.(*index.IndexMeta)}, dataViewManager: m.DataViewManager}
 	s.UpdateStateCode(commonpb.StateCode_Healthy)
 	s.SetCollectionDroppedChecker(func(context.Context, int64) (bool, error) { return false, nil })
-	m.AddCollection(&meta.CollectionInfo{ID: 1, Schema: readinessVectorSchema(), VChannelNames: []string{"v1"}, Partitions: []int64{1}, PartitionIDsByName: map[string]int64{"p": 1}})
-	return &ServerHandler{s: s}, &msgpb.MsgPosition{ChannelName: "v1", Timestamp: 100}
+	m.AddCollection(&meta.CollectionInfo{ID: 1, Schema: readinessVectorSchema(), VChannelNames: []string{admissionChannel}, Partitions: []int64{1}, PartitionIDsByName: map[string]int64{"p": 1}})
+	return &ServerHandler{s: s}, &msgpb.MsgPosition{ChannelName: admissionChannel, Timestamp: 100}
 }
 
 func snapshotAt(t *testing.T, h *ServerHandler, cut *msgpb.MsgPosition, ref dataview.DataViewRef) (*snapshotstorage.SnapshotData, error) {
@@ -56,7 +56,7 @@ func snapshotAt(t *testing.T, h *ServerHandler, cut *msgpb.MsgPosition, ref data
 }
 
 func anchorL0(id int64, start, end uint64) *meta.SegmentInfo {
-	return meta.NewSegmentInfo(&datapb.SegmentInfo{ID: id, CollectionID: 1, PartitionID: 1, InsertChannel: "v1", Level: datapb.SegmentLevel_L0, State: commonpb.SegmentState_Flushed, StartPosition: &msgpb.MsgPosition{Timestamp: start}, DmlPosition: &msgpb.MsgPosition{Timestamp: end}, Deltalogs: []*datapb.FieldBinlog{{FieldID: 0, Binlogs: []*datapb.Binlog{{LogID: id, LogSize: 2}}}}})
+	return meta.NewSegmentInfo(&datapb.SegmentInfo{ID: id, CollectionID: 1, PartitionID: 1, InsertChannel: admissionChannel, Level: datapb.SegmentLevel_L0, State: commonpb.SegmentState_Flushed, StartPosition: &msgpb.MsgPosition{Timestamp: start}, DmlPosition: &msgpb.MsgPosition{Timestamp: end}, Deltalogs: []*datapb.FieldBinlog{{FieldID: 0, Binlogs: []*datapb.Binlog{{LogID: id, LogSize: 2}}}}})
 }
 
 func TestSnapshotAnchorL0PublicationInterleavings(t *testing.T) {
@@ -371,13 +371,13 @@ func TestSnapshotRecoveredAnchorSurvivesFirstGC(t *testing.T) {
 	msg := message.NewCreateSnapshotMessageBuilderV2().
 		WithHeader(&message.CreateSnapshotMessageHeader{CollectionId: 1, SnapshotId: 42, Name: "recovered"}).
 		WithBody(&message.CreateSnapshotMessageBody{}).
-		WithBroadcast([]string{"v1", "x_vcchan"}, message.OptBuildBroadcastAckBarrier(), message.OptBuildBroadcastDataView(1)).
+		WithBroadcast([]string{admissionChannel, "x_vcchan"}, message.OptBuildBroadcastAckBarrier()).
 		MustBuildBroadcast().WithBroadcastID(42)
 	row := &streamingpb.BroadcastTask{
 		Message: msg.IntoMessageProto(), State: streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED,
 		AckedCheckpoints: make([]*streamingpb.AckedCheckpoint, 2), AckedVchannelBitmap: make([]byte, 2),
 	}
-	i := slices.Index(msg.BroadcastHeader().VChannels, "v1")
+	i := slices.Index(msg.BroadcastHeader().VChannels, admissionChannel)
 	row.AckedCheckpoints[i] = &streamingpb.AckedCheckpoint{MessageId: id.IntoProto(), LastConfirmedMessageId: id.IntoProto(), TimeTick: 100, AckDataVersion: version}
 	row.AckedVchannelBitmap[i] = 1
 	require.NoError(t, catalog.SaveBroadcastTask(ctx, 42, row))
@@ -388,7 +388,7 @@ func TestSnapshotRecoveredAnchorSurvivesFirstGC(t *testing.T) {
 	require.NoError(t, err)
 	closeBC := sync.OnceFunc(bc.Close)
 	t.Cleanup(closeBC)
-	manager, err := dataview.RecoverManager(ctx, m.Catalog.(dataview.Catalog), func(context.Context, int64) (bool, error) { return true, nil }, m.LoadableProjection, []int64{1}, map[int64][]string{1: {"v1"}})
+	manager, err := dataview.RecoverManager(ctx, m.Catalog.(dataview.Catalog), func(context.Context, int64) (bool, error) { return true, nil }, m.LoadableProjection, []int64{1}, map[int64][]string{1: {admissionChannel}})
 	require.NoError(t, err)
 	h.s.dataViewManager = manager
 	sm, err := snapshot.NewSnapshotMeta(ctx, m.Catalog, m.ChunkManager)
@@ -400,7 +400,7 @@ func TestSnapshotRecoveredAnchorSurvivesFirstGC(t *testing.T) {
 	missing.UnPatch()
 	require.ErrorIs(t, err, merr.ErrDataIntegrity, "uncommitted snapshot requires its original version")
 	h.s.SetCollectionDroppedChecker(func(context.Context, int64) (bool, error) { return true, nil })
-	require.NoError(t, h.s.checkMissingBroadcastDataView(ctx, msg, version))
+	require.NoError(t, h.s.checkMissingBroadcastDataView(ctx, msg, 1, version))
 	h.s.SetCollectionDroppedChecker(func(context.Context, int64) (bool, error) { return false, nil })
 	require.NoError(t, bc.AttachDataViews(ctx, h.s.BroadcastDataViews()))
 	require.NoError(t, manager.GarbageCollect(ctx, 1, 1))
@@ -476,9 +476,9 @@ func TestSnapshotRecoveredAnchorSurvivesFirstGC(t *testing.T) {
 	} {
 		other := message.NewCreateSnapshotMessageBuilderV2().WithHeader(header).
 			WithBody(&message.CreateSnapshotMessageBody{}).
-			WithBroadcast([]string{"v1"}, message.OptBuildBroadcastAckBarrier(), message.OptBuildBroadcastDataView(1)).
+			WithBroadcast([]string{admissionChannel}, message.OptBuildBroadcastAckBarrier()).
 			MustBuildBroadcast()
-		require.ErrorIs(t, h.s.checkMissingBroadcastDataView(ctx, other, version), merr.ErrDataIntegrity)
+		require.ErrorIs(t, h.s.checkMissingBroadcastDataView(ctx, other, 1, version), merr.ErrDataIntegrity)
 	}
 }
 
@@ -540,16 +540,67 @@ func TestSnapshotAnchorAcceptsMixFallbackParent(t *testing.T) {
 	require.Equal(t, parent.ManifestPath, result.Segments[0].ManifestPath)
 }
 
+func TestTruncateReplaysAfterDataViewGC(t *testing.T) {
+	h, _ := anchorFixture(t)
+	ctx := t.Context()
+	ref, err := h.s.refreshBroadcastDataView(ctx, 1)
+	require.NoError(t, err)
+	version := ref.Version()
+	ref.Deref()
+	h.s.meta.Segments.SetSegment(1, admissionSegment(1))
+	next, err := h.s.refreshBroadcastDataView(ctx, 1)
+	require.NoError(t, err)
+	next.Deref()
+	require.NoError(t, h.s.dataViewManager.GarbageCollect(ctx, 1, 1))
+	missing, err := h.s.dataViewManager.Get(ctx, 1, version)
+	require.NoError(t, err)
+	require.Nil(t, missing)
+
+	msg := message.NewTruncateCollectionMessageBuilderV2().
+		WithHeader(&message.TruncateCollectionMessageHeader{CollectionId: 1}).
+		WithBody(&message.TruncateCollectionMessageBody{}).
+		WithBroadcast([]string{admissionChannel}, message.OptBuildBroadcastAckBarrier()).
+		MustBuildBroadcast().WithBroadcastID(42)
+	id := rmq.NewRmqID(10).IntoProto()
+	catalog := streamingcatalog.NewCataLog(meta.NewMetaMemoryKV())
+	require.NoError(t, catalog.SaveBroadcastTask(ctx, 42, &streamingpb.BroadcastTask{
+		Message: msg.IntoMessageProto(), State: streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED,
+		AckedVchannelBitmap: []byte{1},
+		AckedCheckpoints:    []*streamingpb.AckedCheckpoint{{MessageId: id, LastConfirmedMessageId: id, TimeTick: 100, AckDataVersion: version}},
+	}))
+	resource.InitForTest(resource.OptStreamingCatalog(catalog))
+	registry.ResetRegistration()
+	t.Cleanup(registry.ResetRegistration)
+	seen := make(chan *message.AppendResult, 1)
+	registry.RegisterTruncateCollectionV2AckCallback(func(_ context.Context, r message.BroadcastResultTruncateCollectionMessageV2) error {
+		ack := *r.Results[admissionChannel]
+		seen <- &ack
+		return nil
+	})
+	bc, err := broadcaster.RecoverBroadcaster(ctx)
+	require.NoError(t, err)
+	defer bc.Close()
+	require.NoError(t, bc.AttachDataViews(ctx, h.s.BroadcastDataViews()))
+	select {
+	case ack := <-seen:
+		require.EqualValues(t, 100, ack.TimeTick)
+		require.True(t, proto.Equal(version, ack.AckDataVersion))
+		require.Nil(t, ack.DataView)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Truncate replay did not run")
+	}
+}
+
 func TestSnapshotBarrierRequiresLocalCheckpoint(t *testing.T) {
 	for _, id := range []int64{0, 42} {
 		msg := message.NewCreateSnapshotMessageBuilderV2().
 			WithHeader(&message.CreateSnapshotMessageHeader{CollectionId: 1, SnapshotId: id}).
 			WithBody(&message.CreateSnapshotMessageBody{}).
-			WithBroadcast([]string{"v1"}, message.OptBuildBroadcastAckBarrier(), message.OptBuildBroadcastDataView(1)).
+			WithBroadcast([]string{admissionChannel}, message.OptBuildBroadcastAckBarrier()).
 			MustBuildBroadcast()
 		err := (&ddl.Callbacks{}).CreateSnapshotV2AckCallback(t.Context(), message.BroadcastResultCreateSnapshotMessageV2{
 			Message: message.MustAsBroadcastCreateSnapshotMessageV2(msg),
-			Results: map[string]*message.AppendResult{"v1": {TimeTick: 100, LastConfirmedMessageID: rmq.NewRmqID(1)}},
+			Results: map[string]*message.AppendResult{admissionChannel: {TimeTick: 100, LastConfirmedMessageID: rmq.NewRmqID(1)}},
 		})
 		require.ErrorIs(t, err, merr.ErrDataIntegrity)
 	}
