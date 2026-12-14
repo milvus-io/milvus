@@ -125,7 +125,7 @@ func TestSnapshotAnchorOldManifestAndDroppedInputs(t *testing.T) {
 	base := filepath.Join(cfg.RootPath, "insert_log", "1", "1", "1")
 	entry := packed.ManifestIndexInfo{ColumnName: "2", FieldID: 2, IndexID: 10, BuildID: 56, IndexName: "vec", IndexType: "FLAT", IndexVersion: 1, Path: "56/1", IndexFileKeys: []string{"index.bin"}, IndexStorePathVersion: indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED}
 	columns := []packed.ColumnGroupEntry{{
-		Columns: []string{"2", "3"}, Format: "parquet",
+		Columns: []string{"2", "3", "5"}, Format: "parquet",
 		Files: []packed.ColumnGroupFileEntry{{Path: filepath.Join(base, "_data/first.parquet"), EndIndex: 2000}},
 	}}
 	old, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, packed.ManifestEarliest), cfg, &packed.ManifestUpdates{ColumnGroups: columns, Indexes: []packed.ManifestIndexInfo{entry}})
@@ -153,7 +153,8 @@ func TestSnapshotAnchorOldManifestAndDroppedInputs(t *testing.T) {
 	sizes := &datapb.FieldLogicalSizes{Version: 1, RowCount: 2000, Fields: map[int64]*datapb.FieldLogicalSize{3: {PayloadBytes: 8000}}}
 	updated.FieldLogicalSizesManifest = current
 	updated.Stats = &datapb.Statistics{
-		InsertBinlogSize: 8192, TimestampTo: 50, FieldLogicalSizes: sizes,
+		InsertBinlogSize: 8192, InsertBinlogCount: 1, StatsBinlogSize: 100, TimestampTo: 50, FieldLogicalSizes: sizes,
+		NullCounts: map[int64]int64{3: 1, 5: 0}, ValidElementCounts: map[int64]int64{3: 30, 5: 20},
 		DeleteNumRows: 1, DeltaBinlogCount: 1, DeltaBinlogSize: 300, DeltaTimestampFrom: 150, DeltaTimestampTo: 160,
 	}
 	updated.IndexSummaries = []*datapb.SegmentIndexSummary{{FieldId: 3, IndexId: 12, BuildId: 60, HasArtifact: true}}
@@ -188,7 +189,10 @@ func TestSnapshotAnchorOldManifestAndDroppedInputs(t *testing.T) {
 	require.Equal(t, datapb.SegmentLevel_L0, result.Segments[1].GetSegmentLevel())
 	require.Contains(t, result.Segments[1].GetDeltalogs()[0].GetBinlogs()[0].LogPath, "/2")
 	t.Run("only insert statistics survive", func(t *testing.T) {
-		require.True(t, proto.Equal(&datapb.Statistics{InsertBinlogSize: 8192, TimestampTo: 50}, result.Segments[0].Stats))
+		require.True(t, proto.Equal(&datapb.Statistics{
+			InsertBinlogSize: 8192, InsertBinlogCount: 1, StatsBinlogSize: 100, TimestampTo: 50,
+			NullCounts: map[int64]int64{3: 1, 5: 0}, ValidElementCounts: map[int64]int64{3: 30, 5: 20},
+		}, result.Segments[0].Stats))
 		require.True(t, proto.Equal(sizes, result.Segments[0].FieldLogicalSizes))
 		require.EqualValues(t, 300, updated.Stats.DeltaBinlogSize)
 		require.NotNil(t, updated.Stats.FieldLogicalSizes)
@@ -215,7 +219,7 @@ func TestSnapshotAnchorOldManifestAndDroppedInputs(t *testing.T) {
 		}
 	})
 	// Now pin the revision with a delete, then replace the indexed column.
-	columns[0].Columns = []string{"3"}
+	columns[0].Columns = []string{"3", "4"}
 	columns[0].Files[0].Path = filepath.Join(base, "_data/replaced.parquet")
 	replaced, err := packed.CommitManifestUpdates(current, cfg, &packed.ManifestUpdates{
 		DropColumns: []string{"3"}, ColumnGroups: columns,
@@ -225,6 +229,10 @@ func TestSnapshotAnchorOldManifestAndDroppedInputs(t *testing.T) {
 	newer := updated.Clone()
 	newer.ManifestPath, newer.FieldLogicalSizesManifest = replaced, replaced
 	newer.Stats.DeleteNumRows = 3
+	newer.Stats.InsertBinlogSize, newer.Stats.InsertBinlogCount, newer.Stats.StatsBinlogSize = 12000, 2, 200
+	newer.Stats.NullCounts[4], newer.Stats.ValidElementCounts[4] = 2, 40
+	newer.Stats.Formats = []string{"parquet"}
+	newer.Stats.LoadResource = &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{{FieldIds: []int64{3, 4}}}}
 	_, revision, err := packed.UnmarshalManifestPath(current)
 	require.NoError(t, err)
 	earlier := &snapshotstorage.SnapshotData{}
@@ -237,8 +245,26 @@ func TestSnapshotAnchorOldManifestAndDroppedInputs(t *testing.T) {
 	deltas, err = packed.GetDeltaLogPathsFromManifest(earlier.Segments[0].ManifestPath, cfg)
 	require.NoError(t, err)
 	require.Equal(t, []string{postCutDelete}, deltas)
-	// A failed column comparison must leave publication retryable.
+	want := &datapb.Statistics{TimestampTo: 50, NullCounts: map[int64]int64{5: 0}, ValidElementCounts: map[int64]int64{5: 20}}
+	t.Run("replaced and new columns", func(t *testing.T) {
+		require.True(t, proto.Equal(want, earlier.Segments[0].Stats), earlier.Segments[0].Stats)
+	})
+	t.Run("no catalog tasks or logical sizes", func(t *testing.T) {
+		seg := newer.Clone()
+		meta.ClearFieldLogicalSizes(seg.SegmentInfo)
+		data := &snapshotstorage.SnapshotData{}
+		require.NoError(t, h.appendSnapshotBase(t.Context(), data, seg.SegmentInfo, revision, nil, nil))
+		require.Empty(t, data.BuildIDs)
+		require.True(t, proto.Equal(want, data.Segments[0].Stats), data.Segments[0].Stats)
+		require.EqualValues(t, 12000, seg.Stats.InsertBinlogSize)
+		require.Contains(t, seg.Stats.NullCounts, int64(4))
+	})
+	// Neither an unreadable pinned revision nor a failed column comparison
+	// may publish a segment with the latest statistics.
 	newer.ManifestPath = packed.MarshalManifestPath(base, revision+10)
+	missing := &snapshotstorage.SnapshotData{}
+	require.Error(t, h.appendSnapshotBase(t.Context(), missing, newer.SegmentInfo, revision+9, nil, nil))
+	require.Empty(t, missing.Segments)
 	m.Segments.SetSegment(1, newer)
 	require.Error(t, h.ReadDataViewShard(t.Context(), c, v, &snapshotstorage.SnapshotData{}))
 }
