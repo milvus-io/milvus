@@ -70,8 +70,11 @@ func (s *BulkImportSuite) TestBulkImport() {
 		}))
 		defer svr.Close()
 
-		_, err := BulkImport(context.Background(), NewBulkImportOption(svr.URL, "hello_milvus", [][]string{{"files/a.json", "files/b.json"}}))
-		s.Error(err)
+		resp, err := BulkImport(context.Background(), NewBulkImportOption(svr.URL, "hello_milvus", [][]string{{"files/a.json", "files/b.json"}}))
+		s.ErrorContains(err, "1100, message: import job failed")
+		s.Require().NotNil(resp)
+		s.Equal(1100, resp.Status)
+		s.Zero(resp.Code)
 	})
 
 	s.Run("server_closed", func() {
@@ -98,6 +101,8 @@ func (s *BulkImportSuite) TestRESTErrorCodes() {
 	resp, err := BulkImport(ctx, NewBulkImportOption(svr.URL, "books", [][]string{{"a.json"}}))
 	s.ErrorContains(err, invalid)
 	s.Require().NotNil(resp)
+	s.Equal(1100, resp.Code)
+	s.Zero(resp.Status)
 	s.Equal("invalid parameter", resp.Message)
 	s.Empty(resp.Data.JobID)
 
