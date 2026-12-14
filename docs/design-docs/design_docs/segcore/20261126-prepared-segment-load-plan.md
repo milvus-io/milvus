@@ -32,7 +32,7 @@ Preparation and estimation form one logical operation. The Go wrapper may implem
 ## Resource Semantics
 
 - `loading`: The additional peak resources that executing the plan may require beyond resources already present, including new resources and temporary buffers. When replacing an index, its old resources cannot be deducted before they are released.
-- Native estimation returns four byte counts for private and shared memory and disk. Private costs include replacement allocations and deferred-column metadata. Go applies admission policy and adds timestamp, interim and ancillary allowances separately.
+- Native estimation returns memory and disk bytes for added usage, private overhead and shared overhead. Private costs include replacement allocations and deferred-column metadata. Go applies admission policy and adds timestamp, interim and ancillary allowances separately.
 - Plans do not calculate the whole target segment's final footprint. Callers that need that estimate use the separate stateless estimation API.
 - These values are estimates derived from current metadata and runtime configuration, not measured RSS. They do not guarantee coverage of unknown allocations inside plugins.
 - Go may apply an admission ratio using existing policy; this phase adds no configuration. A ratio below 1 represents overcommit and cannot be described as a hard upper bound.
@@ -65,7 +65,7 @@ for prepared loads; stateless estimates retain their existing JSON policy.
 
 The loader owns preparation, execution, publication and failure cleanup. Its
 pacer checks capacity. Each admission handle owns an immutable summary for
-the whole batch. Handles are per admission and release once.
+one request and releases it once.
 They do not retain the C++ plan or segment. The loader calls `Admit` and releases
 the returned admission after cleanup; resource reservations are internal to the
 pacer. There is no Go admission queue or capacity-wait retry loop. Capacity
@@ -79,7 +79,7 @@ caller retains retry policy. This phase does not change QueryView retry wiring
 or translate admission errors into scheduler errors.
 
 The loader sums private costs and uncapped shared demand separately. For
-batches with shared demand, the pacer reads the node limit from C++ once
+requests with shared demand, the pacer reads the node limit from C++ once
 before taking the accounting lock. Each handle retains the original demand
 and the independent reservation needed for cache release.
 
@@ -105,8 +105,7 @@ Under the lock, Pacer adds the summary to a candidate copy, applies the caps
 and checks RSS and disk usage plus the resulting reservation. Failure leaves
 the ledger unchanged. Release subtracts the original uncapped demand once
 and reapplies the caps. Both operations take constant work under the lock
-with respect to active admission count. Growing and delta-only requests use
-the same ledger with additive summaries.
+with respect to active admission count. The outer QueryView admission accounts for delta logs and PK work. StreamingNode restores growing segments independently of this QueryNode ledger.
 
 ## QueryView integration
 

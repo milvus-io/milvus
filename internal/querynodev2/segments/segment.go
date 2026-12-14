@@ -416,20 +416,15 @@ func NewSegment(ctx context.Context,
 		mlog.String("level", loadInfo.GetLevel().String()),
 	)
 
-	var csegment segcore.CSegment
-	submitTime := time.Now()
-	if _, err := GetDynamicPool().Submit(func() (any, error) {
-		createPoolWait.Observe(time.Since(submitTime), stage.Success)
-		var err error
-		csegment, err = collection.CreateCSegment(ctx, &segcore.CreateCSegmentRequest{
-			SegmentID:    loadInfo.GetSegmentID(),
-			SegmentType:  segmentType,
-			IsSorted:     loadInfo.GetIsSorted(),
-			LoadInfo:     loadInfo,
-			LoadManifest: packed.LoadManifestFromContext(ctx, loadInfo.GetManifestPath()),
-		})
-		return nil, err
-	}).Await(); err != nil {
+	// Creation is synchronous; the caller owns preparation concurrency.
+	csegment, err := collection.CreateCSegment(ctx, &segcore.CreateCSegmentRequest{
+		SegmentID:    loadInfo.GetSegmentID(),
+		SegmentType:  segmentType,
+		IsSorted:     loadInfo.GetIsSorted(),
+		LoadInfo:     loadInfo,
+		LoadManifest: packed.LoadManifestFromContext(ctx, loadInfo.GetManifestPath()),
+	})
+	if err != nil {
 		logger.Warn(ctx, "create segment failed", mlog.Err(err))
 		return nil, err
 	}

@@ -502,15 +502,6 @@ func gpuIndexRequiresGpu(indexParams []*commonpb.KeyValuePair) bool {
 	return true
 }
 
-// PreparedLoadingResource includes private native costs and Go companion costs.
-func PreparedLoadingResource(schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, native SegmentResourceUsage, options SegmentLoadingEstimateOptions) SegmentResourceUsage {
-	usage := estimateSegmentLoadingExtras(schema, info, options, 0, 0, true)
-	usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, native.MemoryBytes)
-	usage.DiskBytes = addPreparedLoadBytes(usage.DiskBytes, native.DiskBytes)
-	usage.MmapFieldCount = native.MmapFieldCount
-	return usage
-}
-
 // PreparedNativeLoadingResource applies tiered policy to private costs. Go companion
 // work is reserved separately by the QV owner through the entire prepare call.
 func PreparedNativeLoadingResource(added, privateOverhead LoadResource, timestamp, interim, localTextBuildMemory uint64, mmapCount int, options SegmentLoadingEstimateOptions) SegmentResourceUsage {

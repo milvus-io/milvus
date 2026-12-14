@@ -41,8 +41,7 @@ import (
 // SegmentLoadPlan owns native planning metadata. The caller must keep the
 // segment pinned through Execute and Close; these methods are not concurrent.
 type SegmentLoadPlan struct {
-	handle          C.CSegmentLoadPlan
-	estimateOptions loadresource.SegmentLoadingEstimateOptions
+	handle C.CSegmentLoadPlan
 	// HasIndexLoads includes new and replacement indexes, not retained indexes.
 	HasIndexLoads bool
 	// AddedUsage is the unfiltered size of new native allocations before retiring old
@@ -146,18 +145,11 @@ func prepareSegmentLoadPlan(ctx context.Context, segment CSegment, schema *schem
 		plan.AddedUsage, nativeLoadResource(estimate.profile.private_overhead),
 		uint64(estimate.timestamp_memory_bytes), uint64(estimate.interim_index_bytes),
 		uint64(estimate.local_text_build_memory_bytes), int(estimate.mmap_field_count), options)
-	plan.estimateOptions = options
 	return plan, nil
 }
 
 func nativeLoadResource(usage C.CLoadResourceUsage) loadresource.LoadResource {
 	return loadresource.LoadResource{MemorySize: uint64(usage.memory_bytes), DiskSize: uint64(usage.disk_bytes)}
-}
-
-// EstimateLoadingResource adds Go companion costs to private native costs for callers that reserve them
-// together with the native plan, using the configuration captured during preparation.
-func (p *SegmentLoadPlan) EstimateLoadingResource(schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) loadresource.SegmentResourceUsage {
-	return loadresource.PreparedLoadingResource(schema, info, p.NativeLoading, p.estimateOptions)
 }
 
 // Execute returns a retriable error if another update invalidated this plan.

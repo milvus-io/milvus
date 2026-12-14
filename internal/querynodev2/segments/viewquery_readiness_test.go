@@ -11,6 +11,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments/state"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -42,7 +43,7 @@ func TestQueryViewRequiresMaterializedFunctionOutputs(t *testing.T) {
 					info.IndexInfos = append(info.IndexInfos, index.IndexInfo)
 				}
 				require.ErrorIs(t, physical.ValidateQueryViewFields(collection), want)
-				read, err := physical.PrepareReadState(t.Context(), nil, info, collection)
+				read, err := prepareReadStateForTest(t.Context(), physical, nil, info, collection)
 				require.ErrorIs(t, err, want)
 				if read != nil {
 					read.ReleaseReadState()
@@ -70,6 +71,7 @@ func TestQueryViewRequiresMaterializedFunctionOutputs(t *testing.T) {
 type readinessNativeSegment struct {
 	segcore.CSegment
 	hasFieldData bool
+	onRelease    func()
 }
 
 func (s *readinessNativeSegment) HasFieldData(fieldID int64) bool {
@@ -77,4 +79,97 @@ func (s *readinessNativeSegment) HasFieldData(fieldID int64) bool {
 }
 
 func (*readinessNativeSegment) Reopen(context.Context, *segcore.ReopenRequest) error { return nil }
-func (*readinessNativeSegment) Release()                                             {}
+func (s *readinessNativeSegment) Release() {
+	if s.onRelease != nil {
+		s.onRelease()
+	}
+}
+
+func TestLoaderPrepareReadStateAdmissionAndCleanup(t *testing.T) {
+	for _, outcome := range []string{"success", "rejected", "execute_error", "canceled"} {
+		t.Run(outcome, func(t *testing.T) {
+			loader := newResourceTestLoader(t, false, &ResourceUsage{})
+			collection := NewCollectionWithoutSegcoreForTest(1, &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			}})
+			collection.loadFields = typeutil.NewSet[int64](100)
+			collection.fieldHints = []int64{100}
+			native := &readinessNativeSegment{}
+			local := &LocalSegment{
+				baseSegment:  baseSegment{loadInfo: atomic.NewPointer(&querypb.SegmentLoadInfo{SegmentID: 10})},
+				fieldIndexes: typeutil.NewConcurrentMap[int64, *IndexedFieldInfo](),
+				ptrLock:      state.NewLoadStateLock(state.LoadStateDataLoaded),
+				csegment:     native,
+			}
+			plan := &segcore.SegmentLoadPlan{NativeLoading: loadresource.SegmentResourceUsage{MemoryBytes: 10}}
+			if outcome == "rejected" {
+				plan.NativeLoading.MemoryBytes = 1000
+			}
+			defer mockey.Mock(segcore.PinSealedReadState).Return(segcore.CSegment(native), nil).Build().UnPatch()
+			defer mockey.Mock(segcore.PrepareReadStateLoadPlan).To(func(_ context.Context, source segcore.CSegment, req *segcore.ReopenRequest) (*segcore.SegmentLoadPlan, error) {
+				require.Same(t, native, source)
+				require.Equal(t, []int64{100}, req.LoadFields)
+				require.Equal(t, []int64{100}, req.FieldHints)
+				return plan, nil
+			}).Build().UnPatch()
+			executed := false
+			defer mockey.Mock((*segcore.SegmentLoadPlan).Execute).To(func(actual *segcore.SegmentLoadPlan, _ context.Context) error {
+				executed = true
+				require.Same(t, plan, actual)
+				require.EqualValues(t, 10, loader.pacer.reserved.MemorySize)
+				switch outcome {
+				case "execute_error":
+					return merr.WrapErrServiceNotReadyMsg("test execution")
+				case "canceled":
+					return context.Canceled
+				default:
+					return nil
+				}
+			}).Build().UnPatch()
+			released := false
+			native.onRelease = func() {
+				released = true
+				if outcome == "execute_error" || outcome == "canceled" {
+					require.EqualValues(t, 10, loader.pacer.reserved.MemorySize, "destroy private state before releasing admission")
+				}
+			}
+			read, err := loader.PrepareReadState(t.Context(), local, nil, &querypb.SegmentLoadInfo{SegmentID: 10}, collection)
+			require.Equal(t, outcome != "rejected", executed)
+			require.Zero(t, loader.pacer.reserved.MemorySize)
+			if outcome == "success" {
+				require.NoError(t, err)
+				require.False(t, released)
+				read.ReleaseReadState()
+			} else {
+				require.Error(t, err)
+				require.Nil(t, read)
+			}
+			require.True(t, released)
+		})
+	}
+}
+
+func TestLoaderInitialPlanFailureRetainsAdmissionForCleanup(t *testing.T) {
+	loader := newResourceTestLoader(t, false, &ResourceUsage{})
+	info := &querypb.SegmentLoadInfo{CollectionID: 1, SegmentID: 10}
+	collection := NewCollectionWithoutSegcoreForTest(1, &schemapb.CollectionSchema{})
+	local := &LocalSegment{
+		baseSegment: baseSegment{collection: collection, segmentType: SegmentTypeSealed, loadInfo: atomic.NewPointer(info)},
+		ptrLock:     state.NewLoadStateLock(state.LoadStateOnlyMeta),
+		csegment:    &readinessNativeSegment{},
+	}
+	plan := &segcore.SegmentLoadPlan{NativeLoading: loadresource.SegmentResourceUsage{MemoryBytes: 10}}
+	defer mockey.Mock(segcore.PrepareSegmentLoadPlan).Return(plan, nil).Build().UnPatch()
+	defer mockey.Mock((*segmentLoader).loadSealedSegment).To(func(_ *segmentLoader, _ context.Context, _ *querypb.SegmentLoadInfo, target *LocalSegment, actual *segcore.SegmentLoadPlan) error {
+		require.Same(t, local, target)
+		require.Same(t, plan, actual)
+		require.EqualValues(t, 10, loader.pacer.reserved.MemorySize)
+		return context.Canceled
+	}).Build().UnPatch()
+	admission, err := loader.LoadSegment(t.Context(), local, info)
+	require.ErrorIs(t, err, context.Canceled)
+	require.NotNil(t, admission)
+	require.EqualValues(t, 10, loader.pacer.reserved.MemorySize)
+	admission.Release()
+	require.Zero(t, loader.pacer.reserved)
+}

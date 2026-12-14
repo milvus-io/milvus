@@ -969,17 +969,17 @@ func TestPreparedLoadingResourceProfile(t *testing.T) {
 		require.NoError(t, params.Save(key, strconv.FormatBool(tiered)))
 		options := DefaultSegmentLoadingEstimateOptions()
 		native := PreparedNativeLoadingResource(added, overhead, 8, 0, 40, 3, options)
-		usage := PreparedLoadingResource(schema, info, native, options)
+		ancillary := EstimateAncillaryLoadingResource(schema, info)
 		expected := uint64(8 + 30 + 2*20)
 		if !tiered {
 			expected += 1100
-			require.EqualValues(t, 2200, usage.DiskBytes)
+			require.EqualValues(t, 2200, native.DiskBytes)
 		} else {
 			expected += 40
-			require.Zero(t, usage.DiskBytes)
+			require.Zero(t, native.DiskBytes)
 		}
-		require.Equal(t, expected, usage.MemoryBytes)
-		require.Equal(t, 3, usage.MmapFieldCount)
+		require.Equal(t, expected, native.MemoryBytes+ancillary.MemoryBytes)
+		require.Equal(t, 3, native.MmapFieldCount)
 	}
 }
 
@@ -1000,12 +1000,14 @@ func TestPreparedResourcesSplitNativeAndAncillary(t *testing.T) {
 		require.NoError(t, params.Save(key, strconv.FormatBool(tiered)))
 		native := PreparedNativeLoadingResource(added, LoadResource{}, 8, 40, 0, 3, DefaultSegmentLoadingEstimateOptions())
 		ancillary := EstimateAncillaryLoadingResource(schema, info)
-		total := PreparedLoadingResource(schema, info, native, DefaultSegmentLoadingEstimateOptions())
-		require.Equal(t, total.MemoryBytes, native.MemoryBytes+ancillary.MemoryBytes)
-		require.Equal(t, total.DiskBytes, native.DiskBytes+ancillary.DiskBytes)
 		require.EqualValues(t, 70, ancillary.MemoryBytes)
 		require.Zero(t, ancillary.DiskBytes)
-		require.Equal(t, total.MmapFieldCount, native.MmapFieldCount)
+		require.Equal(t, 3, native.MmapFieldCount)
+		if tiered {
+			require.EqualValues(t, 8, native.MemoryBytes)
+		} else {
+			require.EqualValues(t, 220, native.DiskBytes)
+		}
 	}
 }
 
@@ -1082,7 +1084,6 @@ func TestPreparedResourcesDoNotRepeatJSONStats(t *testing.T) {
 		}
 		require.Equal(t, expected, estimateSegmentLoadingExtras(schema, info, options, 0, 0, false))
 		require.Equal(t, SegmentResourceUsage{}, estimateSegmentLoadingExtras(schema, info, options, 0, 0, true))
-		require.Equal(t, expected, PreparedLoadingResource(schema, info, expected, options))
 	}
 }
 

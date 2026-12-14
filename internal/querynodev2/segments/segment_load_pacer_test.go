@@ -55,7 +55,7 @@ func TestSegmentLoadPacerSharedAdmissionAndRelease(t *testing.T) {
 				usage.DiskSize = 10
 				result, err := loader.admitEstimatedLoad(context.Background(), usage, usage.MemorySize, &querypb.SegmentLoadInfo{SegmentID: int64(i + 1)})
 				require.NoError(t, err)
-				admissions = append(admissions, result.admission)
+				admissions = append(admissions, result)
 				// Admission owns a copy; changing/freeing a plan must not change accounting.
 				usage.SharedOverhead.MemorySize = 0
 			}
@@ -81,7 +81,7 @@ func TestSegmentLoadPacerLargestTaskReleaseAndLegacyCosts(t *testing.T) {
 	admit := func(usage *ResourceUsage) *loadAdmission {
 		result, err := loader.admitEstimatedLoad(context.Background(), usage, usage.MemorySize, &querypb.SegmentLoadInfo{SegmentID: 1})
 		require.NoError(t, err)
-		return result.admission
+		return result
 	}
 	legacy := admit(&ResourceUsage{MemorySize: 30, DiskSize: 5})
 	mockSharedLimit(t, 300)
@@ -111,9 +111,9 @@ func TestSegmentLoadPacerRetainsLargerLimitsUntilIdle(t *testing.T) {
 	b, err := loader.admitEstimatedLoad(context.Background(), usage, usage.MemorySize, &querypb.SegmentLoadInfo{SegmentID: 2})
 	require.NoError(t, err)
 	require.EqualValues(t, 420, loader.pacer.reserved.MemorySize)
-	b.admission.Release()
+	b.Release()
 	require.EqualValues(t, 410, loader.pacer.reserved.MemorySize)
-	a.admission.Release()
+	a.Release()
 	require.Zero(t, loader.pacer.reserved)
 	require.Zero(t, loader.pacer.ledger.limits)
 }
@@ -129,8 +129,8 @@ func TestSegmentLoadPacerBatchCapsMemoryAndDisk(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 700, loader.pacer.reserved.MemorySize)
 	require.EqualValues(t, 75, loader.pacer.reserved.DiskSize)
-	require.Equal(t, result.Resource, loader.pacer.reserved)
-	result.admission.Release()
+	require.Equal(t, result.record.resource, loader.pacer.reserved)
+	result.Release()
 	require.Zero(t, loader.pacer.reserved)
 	require.Empty(t, loader.pacer.ledger.active)
 }
@@ -148,16 +148,16 @@ func TestSegmentLoadPacerNativePlanIntegration(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 720, loader.pacer.reserved.MemorySize)
 	plan.SharedOverhead = LoadResource{}
-	a.admission.Release()
+	a.Release()
 	require.EqualValues(t, 510, loader.pacer.reserved.MemorySize)
-	b.admission.Release()
+	b.Release()
 	require.Zero(t, loader.pacer.reserved)
 }
 
 func TestSegmentLoadPacerConcurrentSharedAdmissions(t *testing.T) {
 	loader := newResourceTestLoader(t, false, &ResourceUsage{})
 	mockSharedLimit(t, 500)
-	results := make(chan requestResourceResult, 8)
+	results := make(chan *loadAdmission, 8)
 	failures := make(chan error, 8)
 	var workers sync.WaitGroup
 	for i := 0; i < 8; i++ {
@@ -184,7 +184,7 @@ func TestSegmentLoadPacerConcurrentSharedAdmissions(t *testing.T) {
 	require.EqualValues(t, 800, loader.pacer.reserved.MemorySize)
 	for result := range results {
 		workers.Add(1)
-		go func(admission *loadAdmission) { defer workers.Done(); admission.Release() }(result.admission)
+		go func(admission *loadAdmission) { defer workers.Done(); admission.Release() }(result)
 	}
 	workers.Wait()
 	require.Zero(t, loader.pacer.reserved)
@@ -202,6 +202,6 @@ func TestSegmentLoadPacerRejectsDemandOverflow(t *testing.T) {
 	_, err = loader.admitEstimatedLoad(context.Background(), usage, usage.MemorySize, info)
 	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
 	require.Equal(t, before, loader.pacer.ledger)
-	a.admission.Release()
+	a.Release()
 	require.Zero(t, loader.pacer.ledger)
 }

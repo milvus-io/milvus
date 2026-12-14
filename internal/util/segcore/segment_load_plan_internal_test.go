@@ -111,9 +111,9 @@ func TestPreparedPlanNativeResourceProfile(t *testing.T) {
 		require.Equal(t, loadresource.LoadResource{MemorySize: 80}, plan.AddedUsage, "V1 read buffers are private overhead even when tiered eviction is enabled")
 		require.Zero(t, plan.SharedOverhead)
 		if tiered == "false" {
-			require.EqualValues(t, 160, plan.EstimateLoadingResource(schema, info).MemoryBytes)
+			require.EqualValues(t, 160, plan.NativeLoading.MemoryBytes)
 		} else {
-			require.Zero(t, plan.EstimateLoadingResource(schema, info).MemoryBytes)
+			require.Zero(t, plan.NativeLoading.MemoryBytes)
 		}
 		plan.Close()
 	}
@@ -143,22 +143,18 @@ func TestPreparedPlanNativeResourceProfile(t *testing.T) {
 			}
 		}
 	})
-	t.Run("companion costs are deferred and use captured options", func(t *testing.T) {
-		calls := 0
-		patch := mockey.Mock(loadresource.PreparedLoadingResource).To(func(_ *schemapb.CollectionSchema, _ *querypb.SegmentLoadInfo, native loadresource.SegmentResourceUsage, options loadresource.SegmentLoadingEstimateOptions) loadresource.SegmentResourceUsage {
-			calls++
-			require.False(t, options.TieredEvictionEnabled)
-			return native
+	t.Run("native preparation excludes companion costs", func(t *testing.T) {
+		patch := mockey.Mock(loadresource.EstimateAncillaryLoadingResource).To(func(_ *schemapb.CollectionSchema, _ *querypb.SegmentLoadInfo) loadresource.SegmentResourceUsage {
+			t.Fatal("native preparation must not scan companion metadata")
+			return loadresource.SegmentResourceUsage{}
 		}).Build()
 		defer patch.UnPatch()
 		require.NoError(t, params.Save(key, "false"))
 		plan, err := PrepareSegmentLoadPlan(t.Context(), segment, schema, 0, info, true)
 		require.NoError(t, err)
 		defer plan.Close()
-		require.Zero(t, calls, "native preparation must not scan companion metadata")
 		require.NoError(t, params.Save(key, "true"))
-		require.Equal(t, plan.NativeLoading, plan.EstimateLoadingResource(schema, info))
-		require.Equal(t, 1, calls)
+		require.EqualValues(t, 160, plan.NativeLoading.MemoryBytes)
 	})
 	info.IndexInfos = []*querypb.FieldIndexInfo{{
 		FieldID: 100, IndexID: 1, BuildID: 1, NumRows: 10, IndexSize: 80,

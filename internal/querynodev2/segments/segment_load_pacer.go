@@ -138,9 +138,9 @@ func (p *segmentLoadPacer) release(r *loadAdmission) {
 // Admit checks capacity and registers one admission without a Go wait queue.
 // Estimation and metadata I/O complete before acquiring p.mu.
 // Tiered cache admission retains its existing bounded wait outside p.mu.
-func (p *segmentLoadPacer) Admit(ctx context.Context, duf *diskUsageFetcher, loadingUsage *ResourceUsage, maxSegmentSize uint64, infos ...*querypb.SegmentLoadInfo) (_ requestResourceResult, err error) {
+func (p *segmentLoadPacer) Admit(ctx context.Context, duf *diskUsageFetcher, loadingUsage *ResourceUsage, maxSegmentSize uint64, infos ...*querypb.SegmentLoadInfo) (_ *loadAdmission, err error) {
 	if len(infos) == 0 {
-		return requestResourceResult{}, nil
+		return &loadAdmission{}, nil
 	}
 	segmentIDs := lo.Map(infos, func(info *querypb.SegmentLoadInfo, _ int) int64 { return info.GetSegmentID() })
 	logger := mlog.With(mlog.Int64s("segmentIDs", segmentIDs))
@@ -152,12 +152,12 @@ func (p *segmentLoadPacer) Admit(ctx context.Context, duf *diskUsageFetcher, loa
 	if !demand.shared.IsZero() {
 		limit, err = loadresource.GetSharedLoadOverheadLimit()
 		if err != nil {
-			return requestResourceResult{}, err
+			return nil, err
 		}
 	}
 	resource := demand.peak(limit)
 	if resource.MemorySize > math.MaxInt64 || resource.DiskSize > math.MaxInt64 {
-		return requestResourceResult{}, merr.WrapErrSegmentRequestResourceFailed("memory/disk", "load estimate exceeds signed cache resource range")
+		return nil, merr.WrapErrSegmentRequestResourceFailed("memory/disk", "load estimate exceeds signed cache resource range")
 	}
 	tieredEvictionEnabled := paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool()
 	record := loadResourceRecord{resource: resource, demand: demand}
@@ -180,25 +180,21 @@ func (p *segmentLoadPacer) Admit(ctx context.Context, duf *diskUsageFetcher, loa
 
 	physicalDiskUsage, err := duf.GetDiskUsage()
 	if err != nil {
-		return requestResourceResult{}, merr.Wrap(err, "get local used size failed")
+		return nil, merr.Wrap(err, "get local used size failed")
 	}
 	diskCap := paramtable.Get().QueryNodeCfg.DiskCapacityLimit.GetAsUint64()
 
-	result := requestResourceResult{
-		CommittedResource: p.reserved,
-	}
-
 	current := addLoadResources(p.reserved, LoadResource{MemorySize: physicalMemoryUsage, DiskSize: uint64(physicalDiskUsage)})
 	if current.MemorySize >= totalMemory {
-		return result, merr.WrapErrServiceMemoryLimitExceeded(float32(current.MemorySize), float32(totalMemory))
+		return nil, merr.WrapErrServiceMemoryLimitExceeded(float32(current.MemorySize), float32(totalMemory))
 	} else if current.DiskSize >= diskCap {
-		return result, merr.WrapErrServiceDiskLimitExceeded(float32(current.DiskSize), float32(diskCap))
+		return nil, merr.WrapErrServiceDiskLimitExceeded(float32(current.DiskSize), float32(diskCap))
 	}
 
 	if tieredEvictionEnabled && !reservedLoadingResource {
 		memUsage := physicalMemoryUsage + p.reserved.MemorySize
 		diskUsage := uint64(physicalDiskUsage) + p.reserved.DiskSize
-		return result, merr.WrapErrSegmentRequestResourceFailed("memory/disk",
+		return nil, merr.WrapErrSegmentRequestResourceFailed("memory/disk",
 			fmt.Sprintf("failed to reserve loading resource from caching layer, predictMemUsage = %v MB, predictDiskUsage = %v MB, memUsage = %v MB, diskUsage = %v MB, memoryThresholdFactor = %f, diskThresholdFactor = %f",
 				logutil.ToMB(float64(memUsage+resource.MemorySize)),
 				logutil.ToMB(float64(diskUsage+resource.DiskSize)),
@@ -211,7 +207,7 @@ func (p *segmentLoadPacer) Admit(ctx context.Context, duf *diskUsageFetcher, loa
 
 	next := p.ledger
 	if !next.total.add(record.demand) {
-		return result, merr.WrapErrSegmentRequestResourceFailed("memory/disk", "in-flight load demand overflow")
+		return nil, merr.WrapErrSegmentRequestResourceFailed("memory/disk", "in-flight load demand overflow")
 	}
 	// Keep the largest observed allowance until idle, even if the task
 	// that observed it finishes before other users of the same pools.
@@ -220,22 +216,21 @@ func (p *segmentLoadPacer) Admit(ctx context.Context, duf *diskUsageFetcher, loa
 	next.active++
 	total := next.total.peak(next.limits)
 	if err := p.checkLoadingResource(ctx, logger, loadingUsage, maxSegmentSize, totalMemory, physicalMemoryUsage, physicalDiskUsage, tieredEvictionEnabled, total); err != nil {
-		return result, err
+		return nil, err
 	}
 
-	result.Resource = resource
 	reservation := &loadAdmission{pacer: p, record: record}
 	p.ledger = next
 	p.reserved = total
-	result.admission = reservation
+
 	mlog.Debug(ctx, "request resource for loading segments (unit in MiB)",
-		mlog.Float64("memory", logutil.ToMB(float64(result.Resource.MemorySize))),
+		mlog.Float64("memory", logutil.ToMB(float64(resource.MemorySize))),
 		mlog.Float64("committedMemory", logutil.ToMB(float64(p.reserved.MemorySize))),
-		mlog.Float64("disk", logutil.ToMB(float64(result.Resource.DiskSize))),
+		mlog.Float64("disk", logutil.ToMB(float64(resource.DiskSize))),
 		mlog.Float64("committedDisk", logutil.ToMB(float64(p.reserved.DiskSize))),
 	)
 
-	return result, nil
+	return reservation, nil
 }
 
 // checkLoadingResource checks physical resource limits for an already-estimated loading usage.

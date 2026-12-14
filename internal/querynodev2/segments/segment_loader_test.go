@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"math/rand"
 	"path/filepath"
 	"strconv"
@@ -50,6 +51,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
+	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
+	"github.com/milvus-io/milvus/pkg/v3/util/logutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -105,7 +108,7 @@ func TestGetLocalDiskUsage(t *testing.T) {
 	assert.Zero(t, usage)
 
 	duf.usage.Store(100)
-	loader.committedResource.DiskSize = 20
+	loader.pacer.reserved.DiskSize = 20
 	usage, err = loader.GetLocalDiskUsage()
 	assert.NoError(t, err)
 	assert.Equal(t, int64(100), usage)
@@ -375,7 +378,11 @@ func (suite *SegmentLoaderSuite) loadSealed(ctx context.Context, infos ...*query
 			return nil, err
 		}
 		suite.T().Cleanup(func() { seg.Release(ctx) })
-		if err := suite.loader.LoadSegment(ctx, seg, prepared); err != nil {
+		reservation, err := suite.loader.LoadSegment(ctx, seg, prepared)
+		if reservation != nil {
+			reservation.Release()
+		}
+		if err != nil {
 			return nil, err
 		}
 		loaded = append(loaded, seg)
@@ -1525,7 +1532,7 @@ func (suite *SegmentLoaderDetailSuite) TestRequestResource() {
 		resource, err := suite.loader.requestResourceWithSchema(context.Background(), nil, loadInfo)
 
 		suite.NoError(err)
-		suite.EqualValues(1100000, resource.MemorySize)
+		suite.EqualValues(1100000, resource.record.resource.MemorySize)
 	})
 
 	suite.Run("commits_estimated_resource", func() {
@@ -1540,23 +1547,19 @@ func (suite *SegmentLoaderDetailSuite) TestRequestResource() {
 			return 1024 * 1024 * 1024
 		}).Build()
 		defer patchTotalMemory.UnPatch()
-		patchCPU := mockey.Mock(hardware.GetCPUNum).To(func() int {
-			return 8
-		}).Build()
-		defer patchCPU.UnPatch()
 
 		suite.loader.duf.usage.Store(200)
-		suite.loader.committedResource = LoadResource{
+		seedPacerReservation(&suite.loader.pacer, LoadResource{
 			MemorySize: 10,
 			DiskSize:   20,
-		}
+		})
 
 		resource, err := suite.loader.requestResourceWithSchema(context.Background(), nil, loadInfo)
 
 		suite.NoError(err)
-		suite.EqualValues(44000, resource.MemorySize)
-		suite.EqualValues(44010, suite.loader.committedResource.MemorySize)
-		suite.EqualValues(20, suite.loader.committedResource.DiskSize)
+		suite.EqualValues(44000, resource.record.resource.MemorySize)
+		suite.EqualValues(44010, suite.loader.pacer.reserved.MemorySize)
+		suite.EqualValues(20, suite.loader.pacer.reserved.DiskSize)
 	})
 
 	suite.Run("estimate_failed", func() {
@@ -1643,10 +1646,10 @@ func (suite *SegmentLoaderDetailSuite) TestCheckLoadingResourceWithGpuLimit() {
 	}).Build()
 	defer patchGpu.UnPatch()
 
-	err := suite.loader.checkLoadingResource(ctx, mlog.With(), &ResourceUsage{
+	err := suite.loader.pacer.checkLoadingResource(ctx, mlog.With(), &ResourceUsage{
 		MemorySize:         10,
 		FieldGpuMemorySize: []uint64{100},
-	}, 10, 1000, 100, 0)
+	}, 10, 1000, 100, 0, paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool(), LoadResource{MemorySize: 10})
 
 	suite.Error(err)
 	suite.True(errors.Is(err, merr.ErrSegmentRequestResourceFailed))
@@ -1662,11 +1665,11 @@ func (suite *SegmentLoaderDetailSuite) TestCheckLoadingResourceWithTieredGpuLimi
 	}).Build()
 	defer patchGpu.UnPatch()
 
-	err := suite.loader.checkLoadingResource(ctx, mlog.With(), &ResourceUsage{
+	err := suite.loader.pacer.checkLoadingResource(ctx, mlog.With(), &ResourceUsage{
 		MemorySize:         10,
 		DiskSize:           10,
 		FieldGpuMemorySize: []uint64{100},
-	}, 10, 1000, 100, 0)
+	}, 10, 1000, 100, 0, paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool(), LoadResource{MemorySize: 10, DiskSize: 10})
 
 	suite.Error(err)
 	suite.True(errors.Is(err, merr.ErrSegmentRequestResourceFailed))
@@ -1724,7 +1727,7 @@ func (suite *SegmentLoaderDetailSuite) TestCheckLoadingResourceWithDiskLimit() {
 	loadingUsage, maxSegmentSize, err := suite.loader.estimateSegmentLoadingResourceUsageWithSchema(ctx, nil, loadInfo)
 	suite.NoError(err)
 
-	err = suite.loader.checkLoadingResource(ctx, mlog.With(), loadingUsage, maxSegmentSize, totalMem, memUsage, localDiskUsage)
+	err = suite.loader.pacer.checkLoadingResource(ctx, mlog.With(), loadingUsage, maxSegmentSize, totalMem, memUsage, localDiskUsage, paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool(), addLoadResources(suite.loader.pacer.reserved, LoadResource{MemorySize: loadingUsage.MemorySize, DiskSize: loadingUsage.DiskSize}))
 	suite.Error(err)
 	suite.True(errors.Is(err, merr.ErrSegmentRequestResourceFailed))
 }
@@ -1763,7 +1766,7 @@ func (suite *SegmentLoaderDetailSuite) TestCheckLoadingResourceWithMemoryLimit()
 	loadingUsage, maxSegmentSize, err := suite.loader.estimateSegmentLoadingResourceUsageWithSchema(ctx, nil, loadInfo)
 	suite.NoError(err)
 
-	err = suite.loader.checkLoadingResource(ctx, mlog.With(), loadingUsage, maxSegmentSize, totalMem, memUsage, localDiskUsage)
+	err = suite.loader.pacer.checkLoadingResource(ctx, mlog.With(), loadingUsage, maxSegmentSize, totalMem, memUsage, localDiskUsage, paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool(), addLoadResources(suite.loader.pacer.reserved, LoadResource{MemorySize: loadingUsage.MemorySize, DiskSize: loadingUsage.DiskSize}))
 	suite.Error(err)
 	suite.True(errors.Is(err, merr.ErrSegmentRequestResourceFailed))
 }
@@ -2255,14 +2258,14 @@ func (suite *ExternalSegmentEstimateSuite) externalLoadInfo(numRows int64, memor
 	}
 }
 
-func (suite *ExternalSegmentEstimateSuite) TestEstimatedBytesPerRow() {
+func (suite *ExternalSegmentEstimateSuite) TestResourceEstimateDoesNotMutateRowSize() {
 	loadInfo := suite.externalLoadInfo(1000, 576000) // 576 bytes/row
 	factor := resourceEstimateFactor{externalRawDataFactor: 1.0}
 
 	usage, err := estimateLoadingResourceUsageOfSegment(suite.schema, loadInfo, factor)
 	suite.NoError(err)
 	suite.NotNil(usage)
-	suite.Equal(int64(576), loadInfo.EstimatedBytesPerRow)
+	suite.Zero(loadInfo.EstimatedBytesPerRow)
 }
 
 func (suite *ExternalSegmentEstimateSuite) TestExternalRawDataFactor() {
@@ -2271,9 +2274,11 @@ func (suite *ExternalSegmentEstimateSuite) TestExternalRawDataFactor() {
 
 	usage, err := estimateLoadingResourceUsageOfSegment(suite.schema, loadInfo, factor)
 	suite.NoError(err)
-	// PART 2 adds binlogSize (100000) to memory
-	// PART 2.5 adds extra = 100000 * (1.5 - 1.0) = 50000
-	suite.True(usage.MemorySize >= 150000, "should include raw data factor: got %d", usage.MemorySize)
+	baseline, err := estimateLoadingResourceUsageOfSegment(suite.schema, suite.externalLoadInfo(1000, 100000), resourceEstimateFactor{externalRawDataFactor: 1})
+	suite.NoError(err)
+	// The read margin stays in memory even when the mixed column group uses mmap.
+	suite.Equal(baseline.MemorySize+50000, usage.MemorySize)
+	suite.Equal(baseline.DiskSize, usage.DiskSize)
 }
 
 func (suite *ExternalSegmentEstimateSuite) TestExternalRawDataFactorSkippedWithTieredEviction() {
@@ -2285,7 +2290,7 @@ func (suite *ExternalSegmentEstimateSuite) TestExternalRawDataFactorSkippedWithT
 
 	usage, err := estimateLoadingResourceUsageOfSegment(suite.schema, loadInfo, factor)
 	suite.NoError(err)
-	suite.Equal(int64(100), loadInfo.EstimatedBytesPerRow)
+	suite.Zero(loadInfo.EstimatedBytesPerRow)
 
 	baselineLoadInfo := suite.externalLoadInfo(1000, 100000)
 	baselineFactor := resourceEstimateFactor{
@@ -2304,8 +2309,10 @@ func (suite *ExternalSegmentEstimateSuite) TestExternalRawDataFactor_NoExtraWhen
 
 	usage, err := estimateLoadingResourceUsageOfSegment(suite.schema, loadInfo, factor)
 	suite.NoError(err)
-	// factor <= 1.0, no extra memory added by PART 2.5
-	suite.True(usage.MemorySize >= 100000, "should include base binlog size")
+	baseline, err := estimateLoadingResourceUsageOfSegment(suite.schema, suite.externalLoadInfo(1000, 100000), resourceEstimateFactor{externalRawDataFactor: 1})
+	suite.NoError(err)
+	suite.Equal(baseline.MemorySize, usage.MemorySize)
+	suite.Equal(baseline.DiskSize, usage.DiskSize)
 }
 
 func (suite *ExternalSegmentEstimateSuite) TestLazyLoadSubtractsRawData() {
@@ -2670,6 +2677,22 @@ func TestResolveSegmentEstimateLogs(t *testing.T) {
 	})
 }
 
+func TestPrepareSegmentLoadInfoInjectsDiskIndexParams(t *testing.T) {
+	paramtable.Init()
+	input := &querypb.SegmentLoadInfo{IndexInfos: []*querypb.FieldIndexInfo{{
+		FieldID: 100, IndexID: 1000, NumRows: 5000,
+		IndexParams: []*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: "DISKANN"},
+			{Key: common.DimKey, Value: "128"},
+		},
+	}}}
+	schema := mock_segcore.GenTestCollectionSchema("collection", schemapb.DataType_Int64, false)
+	prepared, err := PrepareSegmentLoadInfo(input, schema)
+	require.NoError(t, err)
+	require.NotEmpty(t, funcutil.KeyValuePair2Map(prepared.IndexInfos[0].IndexParams)[indexparams.NumLoadThreadKey])
+	require.NotContains(t, funcutil.KeyValuePair2Map(input.IndexInfos[0].IndexParams), indexparams.NumLoadThreadKey)
+}
+
 func TestPrepareSegmentLoadInfoExcludesJSONFlat(t *testing.T) {
 	input := &querypb.SegmentLoadInfo{IndexInfos: []*querypb.FieldIndexInfo{
 		{IndexID: 1, FieldID: 101, IndexParams: []*commonpb.KeyValuePair{{Key: common.JSONCastTypeKey, Value: "JSON"}}, IndexSize: 1 << 40},
@@ -2726,8 +2749,8 @@ func TestLoadingResourceJSONFlatReservation(t *testing.T) {
 				mockey.Mock(releaseLoadingResource).To(func(got LoadResource) {
 					released++
 					require.Equal(t, resource, got)
-					require.True(t, loader.mut.TryLock(), "native release must run outside the accounting lock")
-					loader.mut.Unlock()
+					require.True(t, loader.pacer.mu.TryLock(), "native release must run outside the accounting lock")
+					loader.pacer.mu.Unlock()
 				}).Build(),
 			} {
 				t.Cleanup(func() { patch.UnPatch() })
@@ -2740,12 +2763,12 @@ func TestLoadingResourceJSONFlatReservation(t *testing.T) {
 				require.Zero(t, result)
 			} else {
 				require.NoError(t, err)
-				require.Equal(t, resource, result)
+				require.Equal(t, resource, result.record.resource)
 				require.Zero(t, released)
-				loader.freeRequestResource(result)
+				result.Release()
 			}
 			require.Equal(t, 1, released)
-			require.Zero(t, loader.committedResource)
+			require.Zero(t, loader.pacer.reserved)
 		})
 	}
 }
@@ -2790,7 +2813,8 @@ func newResourceTestLoader(t *testing.T, tiered bool, usage *ResourceUsage) *seg
 func TestLoadingResourceReturnUnlocksAccounting(t *testing.T) {
 	loader := newResourceTestLoader(t, true, &ResourceUsage{MemorySize: 10})
 	previous := LoadResource{MemorySize: 20}
-	loader.committedResource = previous
+	reservation := &loadAdmission{pacer: &loader.pacer, record: loadResourceRecord{resource: previous, demand: loadDemand{fixed: previous}, cacheReserved: true}}
+	seedPacerReservation(&loader.pacer, previous)
 	entered := make(chan LoadResource, 1)
 	resume := make(chan struct{})
 	releasePatch := mockey.Mock(releaseLoadingResource).To(func(resource LoadResource) {
@@ -2804,16 +2828,16 @@ func TestLoadingResourceReturnUnlocksAccounting(t *testing.T) {
 	workers.Add(1)
 	go func() {
 		defer workers.Done()
-		loader.freeRequestResource(previous)
+		reservation.Release()
 	}()
 	require.Equal(t, previous, <-entered)
 	workers.Add(1)
 	done := make(chan LoadResource, 1)
 	go func() {
 		defer workers.Done()
-		loader.mut.Lock()
-		committed := loader.committedResource
-		loader.mut.Unlock()
+		loader.pacer.mu.Lock()
+		committed := loader.pacer.reserved
+		loader.pacer.mu.Unlock()
 		done <- committed
 	}()
 	select {
@@ -2838,11 +2862,11 @@ func TestLoadingResourceValidationDoesNotCommit(t *testing.T) {
 			case "gpu_limit":
 				usage.FieldGpuMemorySize = []uint64{100}
 			}
-			loader.committedResource = initial
+			seedPacerReservation(&loader.pacer, initial)
 			result, err := loader.requestResourceWithSchema(context.Background(), nil, &querypb.SegmentLoadInfo{SegmentID: 1})
 			require.Error(t, err)
-			require.Zero(t, result)
-			require.Equal(t, initial, loader.committedResource)
+			require.Nil(t, result)
+			require.Equal(t, initial, loader.pacer.reserved)
 			switch reason {
 			case "memory_limit":
 				require.ErrorIs(t, err, merr.ErrServiceMemoryLimitExceeded)
@@ -2872,7 +2896,7 @@ func TestLoadingResourceTieredReservationRollback(t *testing.T) {
 			case "disk_usage_error":
 				loader.duf.err.Store(diskErr)
 			}
-			loader.committedResource = initial
+			seedPacerReservation(&loader.pacer, initial)
 
 			reserveCalls := 0
 			reservePatch := mockey.Mock(tryReserveLoadingResource).To(func(resource LoadResource) bool {
@@ -2885,17 +2909,17 @@ func TestLoadingResourceTieredReservationRollback(t *testing.T) {
 			unlocked := false
 			releasePatch := mockey.Mock(releaseLoadingResource).To(func(resource LoadResource) {
 				released = append(released, resource)
-				unlocked = loader.mut.TryLock()
+				unlocked = loader.pacer.mu.TryLock()
 				if unlocked {
-					loader.mut.Unlock()
+					loader.pacer.mu.Unlock()
 				}
 			}).Build()
 			defer releasePatch.UnPatch()
 
 			result, err := loader.requestResourceWithSchema(context.Background(), nil, &querypb.SegmentLoadInfo{SegmentID: 1})
 			require.Error(t, err)
-			require.Zero(t, result)
-			require.Equal(t, initial, loader.committedResource)
+			require.Nil(t, result)
+			require.Equal(t, initial, loader.pacer.reserved)
 			require.Equal(t, 1, reserveCalls)
 			require.Equal(t, []LoadResource{{MemorySize: 10, DiskSize: 2}}, released)
 			require.True(t, unlocked)
@@ -2916,7 +2940,7 @@ func TestLoadingResourceTieredReservationRollback(t *testing.T) {
 func TestLoadingResourceTieredReservationFailure(t *testing.T) {
 	loader := newResourceTestLoader(t, true, &ResourceUsage{MemorySize: 10, DiskSize: 2})
 	initial := LoadResource{MemorySize: 20, DiskSize: 4}
-	loader.committedResource = initial
+	seedPacerReservation(&loader.pacer, initial)
 	reservePatch := mockey.Mock(tryReserveLoadingResource).Return(false).Build()
 	defer reservePatch.UnPatch()
 	releaseCalls := 0
@@ -2925,8 +2949,8 @@ func TestLoadingResourceTieredReservationFailure(t *testing.T) {
 
 	result, err := loader.requestResourceWithSchema(context.Background(), nil, &querypb.SegmentLoadInfo{SegmentID: 1})
 	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
-	require.Zero(t, result)
-	require.Equal(t, initial, loader.committedResource)
+	require.Nil(t, result)
+	require.Equal(t, initial, loader.pacer.reserved)
 	require.Zero(t, releaseCalls)
 }
 
@@ -2934,7 +2958,7 @@ func TestLoadingResourceConcurrentCommit(t *testing.T) {
 	loader := newResourceTestLoader(t, false, &ResourceUsage{MemorySize: 400})
 	var workers sync.WaitGroup
 	start := make(chan struct{})
-	results := make(chan LoadResource, 8)
+	results := make(chan *loadAdmission, 8)
 	errs := make(chan error, 8)
 	for i := 0; i < 8; i++ {
 		workers.Add(1)
@@ -2955,16 +2979,100 @@ func TestLoadingResourceConcurrentCommit(t *testing.T) {
 	close(errs)
 	require.Len(t, results, 2)
 	require.Len(t, errs, 6)
-	require.Equal(t, uint64(800), loader.committedResource.MemorySize)
+	require.Equal(t, uint64(800), loader.pacer.reserved.MemorySize)
 	for err := range errs {
 		require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
 	}
-	for result := range results {
-		reservation := &loadResourceReservation{loader: loader, result: result}
+	for reservation := range results {
 		reservation.Release()
 		reservation.Release()
 	}
-	require.Zero(t, loader.committedResource)
+	require.Zero(t, loader.pacer.reserved)
+}
+
+func TestSegmentLoadPacerIndependentPeakReleaseOrder(t *testing.T) {
+	for _, first := range []int{0, 1} {
+		t.Run(strconv.Itoa(first), func(t *testing.T) {
+			usage := &ResourceUsage{MemorySize: 350, DiskSize: 30}
+			loader := newResourceTestLoader(t, false, usage)
+			var reservations []*loadAdmission
+			for i := 0; i < 2; i++ {
+				result, err := loader.requestResourceWithSchema(context.Background(), nil, &querypb.SegmentLoadInfo{SegmentID: 1})
+				require.NoError(t, err)
+				reservations = append(reservations, result)
+			}
+			require.Equal(t, LoadResource{MemorySize: 700, DiskSize: 60}, loader.pacer.reserved)
+			_, err := loader.requestResourceWithSchema(context.Background(), nil, &querypb.SegmentLoadInfo{SegmentID: 1})
+			require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+			// The caller's plan/summary can be discarded or changed after admission.
+			usage.MemorySize = 0
+			reservations[first].Release()
+			reservations[first].Release()
+			require.Equal(t, LoadResource{MemorySize: 350, DiskSize: 30}, loader.pacer.reserved)
+			reservations[1-first].Release()
+			require.Zero(t, loader.pacer.reserved)
+		})
+	}
+}
+
+func TestSegmentLoadPacerReleaseUsesCapturedTieredPolicy(t *testing.T) {
+	loader := newResourceTestLoader(t, true, &ResourceUsage{MemorySize: 10})
+	reservePatch := mockey.Mock(tryReserveLoadingResource).Return(true).Build()
+	defer reservePatch.UnPatch()
+	released := 0
+	releasePatch := mockey.Mock(releaseLoadingResource).To(func(resource LoadResource) {
+		require.EqualValues(t, 10, resource.MemorySize)
+		released++
+	}).Build()
+	defer releasePatch.UnPatch()
+	result, err := loader.requestResourceWithSchema(context.Background(), nil, &querypb.SegmentLoadInfo{SegmentID: 1})
+	require.NoError(t, err)
+	require.NoError(t, paramtable.Get().Save(paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.Key, "false"))
+	var workers sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			result.Release()
+		}()
+	}
+	workers.Wait()
+	require.Equal(t, 1, released)
+	require.Zero(t, loader.pacer.reserved)
+}
+
+func TestSegmentLoadPacerRejectsOverflow(t *testing.T) {
+	usage := &ResourceUsage{MemorySize: ^uint64(0)}
+	loader := newResourceTestLoader(t, false, usage)
+	_, err := loader.requestResourceWithSchema(context.Background(), nil, &querypb.SegmentLoadInfo{SegmentID: 1})
+	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+	require.Zero(t, loader.pacer.reserved)
+}
+
+func TestSegmentLoadPacerRejectsUnsignedOverflowBeforeCache(t *testing.T) {
+	for _, resource := range []LoadResource{{MemorySize: math.MaxUint64}, {DiskSize: math.MaxInt64 + 1}} {
+		loader := &segmentLoader{}
+		reserve := mockey.Mock(tryReserveLoadingResource).To(func(LoadResource) bool { t.Fatal("must reject before CGo"); return true }).Build()
+		_, err := loader.pacer.Admit(context.Background(), loader.duf, &ResourceUsage{MemorySize: resource.MemorySize, DiskSize: resource.DiskSize}, 0, &querypb.SegmentLoadInfo{SegmentID: 1})
+		reserve.UnPatch()
+		require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+		require.Zero(t, loader.pacer.reserved)
+	}
+}
+
+func TestPlanGPUCheckSkipsEmptyIndexDiff(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, DataType: schemapb.DataType_FloatVector}}}
+	info := &querypb.SegmentLoadInfo{IndexInfos: []*querypb.FieldIndexInfo{{FieldID: 100, IndexFilePaths: []string{"index"}, IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "GPU_CAGRA"}}}}}
+	estimate := mockey.Mock(loadresource.EstimateIndexLoadResource).Return(loadresource.IndexResourceUsage{MaxMemoryBytes: 80}, nil).Build()
+	defer estimate.UnPatch()
+	sizes, err := estimatePlanGPUResources(context.Background(), schema, info, false)
+	require.NoError(t, err)
+	require.Empty(t, sizes)
+	require.Zero(t, estimate.Times())
+	sizes, err = estimatePlanGPUResources(context.Background(), schema, info, true)
+	require.NoError(t, err)
+	require.Equal(t, []uint64{80}, sizes)
+	require.Equal(t, 1, estimate.Times())
 }
 
 func TestLoadBloomFilterSetVarCharBounds(t *testing.T) {
@@ -2996,9 +3104,11 @@ func TestLoadBloomFilterSetVarCharBounds(t *testing.T) {
 func TestLoadSegmentValidatesTarget(t *testing.T) {
 	loader := &segmentLoader{}
 	info := &querypb.SegmentLoadInfo{CollectionID: 10, SegmentID: 20}
-	require.ErrorIs(t, loader.LoadSegment(t.Context(), nil, info), merr.ErrParameterInvalid)
+	_, err := loader.LoadSegment(t.Context(), nil, info)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 	segment := &LocalSegment{baseSegment: baseSegment{loadInfo: atomic.NewPointer(info)}}
-	require.ErrorIs(t, loader.LoadSegment(t.Context(), segment, info), merr.ErrCollectionNotFound)
+	_, err = loader.LoadSegment(t.Context(), segment, info)
+	require.ErrorIs(t, err, merr.ErrCollectionNotFound)
 }
 
 func TestLoadBloomFilterSetWithEmptyInputs(t *testing.T) {
@@ -3050,4 +3160,113 @@ func (suite *SegmentLoaderSuite) TestLoadFail() {
 		InsertChannel: fmt.Sprintf("by-dev-rootcoord-dml_0_%dv0", suite.collectionID),
 	})
 	suite.Error(err)
+}
+
+func seedPacerReservation(p *segmentLoadPacer, resource LoadResource) {
+	p.ledger = loadLedger{active: 1, total: loadDemand{fixed: resource}}
+	p.reserved = resource
+}
+
+func TestLoadSealedSegmentRequiresPlan(t *testing.T) {
+	info := &querypb.SegmentLoadInfo{SegmentID: 20}
+	local := &LocalSegment{baseSegment: baseSegment{loadInfo: atomic.NewPointer(info)}}
+	err := (&segmentLoader{}).loadSealedSegment(t.Context(), info, local, nil)
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+}
+
+func (loader *segmentLoader) estimateSegmentLoadingResourceUsageWithSchema(ctx context.Context, schema *schemapb.CollectionSchema, segmentLoadInfos ...*querypb.SegmentLoadInfo) (*ResourceUsage, uint64, error) {
+	if len(segmentLoadInfos) == 0 {
+		return &ResourceUsage{}, 0, nil
+	}
+
+	logger := mlog.With(
+		mlog.Int64("collectionID", segmentLoadInfos[0].GetCollectionID()),
+	)
+
+	schemas := make([]*schemapb.CollectionSchema, 0, len(segmentLoadInfos))
+	for _, loadInfo := range segmentLoadInfos {
+		loadSchema := schema
+		if loadSchema == nil {
+			collection := loader.manager.Collection.Get(loadInfo.GetCollectionID())
+			if collection == nil {
+				return nil, 0, merr.WrapErrCollectionNotFound(loadInfo.GetCollectionID())
+			}
+			loadSchema = collection.Schema()
+		}
+		schemas = append(schemas, loadSchema)
+	}
+	total, perSegment, err := loadresource.EstimateSegmentsLoadingResource(ctx, schemas, segmentLoadInfos, loadresource.DefaultSegmentLoadingEstimateOptions(), func(fn func() error) error {
+		_, err := GetDynamicPool().Submit(func() (any, error) { return nil, fn() }).Await()
+		return err
+	})
+	if err != nil {
+		logger.Warn(ctx, "failed to estimate loading resource usage", mlog.Err(err))
+		return nil, 0, err
+	}
+	maxSegmentSize := uint64(0)
+	for i, usage := range perSegment {
+		logger.Debug(ctx, "segment resource for loading",
+			mlog.Int64("segmentID", segmentLoadInfos[i].GetSegmentID()),
+			mlog.Float64("loadingMemoryUsage(MB)", logutil.ToMB(float64(usage.MemoryBytes))),
+			mlog.Float64("loadingDiskUsage(MB)", logutil.ToMB(float64(usage.DiskBytes))),
+		)
+		maxSegmentSize = max(maxSegmentSize, usage.MemoryBytes)
+	}
+	return &ResourceUsage{
+		MemorySize:         total.MemoryBytes,
+		DiskSize:           total.DiskBytes,
+		MmapFieldCount:     total.MmapFieldCount,
+		FieldGpuMemorySize: total.FieldGPUMemoryBytes,
+	}, maxSegmentSize, nil
+}
+
+// estimateLoadingResourceUsageOfSegment estimates the resource usage of the segment when loading,
+// it will return two different results, depending on the value of tiered eviction parameter:
+//   - when tiered eviction is enabled, the result is the max resource usage of the segment that cannot be managed by caching layer,
+//     which should be a subset of the segment inevictable part
+//   - when tiered eviction is disabled, the result is the max resource usage of both the segment evictable and inevictable part
+func estimateLoadingResourceUsageOfSegment(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, multiplyFactor resourceEstimateFactor) (usage *ResourceUsage, err error) {
+	options := loadresource.DefaultSegmentLoadingEstimateOptions()
+	options.DeltaDataExpansionFactor = multiplyFactor.deltaDataExpansionFactor
+	options.JSONKeyStatsExpansionFactor = multiplyFactor.jsonKeyStatsExpansionFactor
+	options.TextIndexExpansionFactor = multiplyFactor.textIndexExpansionFactor
+	options.TieredEvictionEnabled = multiplyFactor.TieredEvictionEnabled
+	options.EnableInterimSegmentIndex = multiplyFactor.EnableInterminSegmentIndex
+	options.TempSegmentIndexFactor = multiplyFactor.tempSegmentIndexFactor
+	options.ExternalRawDataFactor = multiplyFactor.externalRawDataFactor
+
+	estimate, err := loadresource.EstimateSegmentLoadingResource(context.Background(), schema, loadInfo, options, func(fn func() error) error {
+		_, err := GetDynamicPool().Submit(func() (any, error) {
+			return nil, fn()
+		}).Await()
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return &ResourceUsage{
+		MemorySize:         estimate.MemoryBytes,
+		DiskSize:           estimate.DiskBytes,
+		MmapFieldCount:     estimate.MmapFieldCount,
+		FieldGpuMemorySize: estimate.FieldGPUMemoryBytes,
+	}, nil
+}
+
+// Exercise the full-segment estimator and admission together without restoring
+// the removed batch Load path in the production loader.
+func (loader *segmentLoader) requestResourceWithSchema(ctx context.Context, schema *schemapb.CollectionSchema, infos ...*querypb.SegmentLoadInfo) (*loadAdmission, error) {
+	if len(infos) == 0 {
+		return nil, nil
+	}
+	if schema != nil {
+		for i, info := range infos {
+			infos[i] = withoutJSONFlatIndexes(info, schema)
+		}
+	}
+	usage, peak, err := loader.estimateSegmentLoadingResourceUsageWithSchema(ctx, schema, infos...)
+	if err != nil {
+		return nil, err
+	}
+	return loader.admitEstimatedLoad(ctx, usage, peak, infos...)
 }
