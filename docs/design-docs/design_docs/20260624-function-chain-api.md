@@ -997,7 +997,7 @@ Snapshot from the 2026-09-10 implementation review; this is not a release declar
 | Full Go suite | Attempted with the rebuilt core library; Proxy telemetry reply authentication test failed (HTTP 500 instead of 200), and remaining execution was stopped |
 | JSON/dynamic Python end-to-end coverage and mixed-version behavior | Not verified in this run; the mixed-version protocol is still pending |
 
-The implementation entry points are [input planning](../../../internal/util/function/chain/input_plan.go), [proto representation](../../../internal/util/function/chain/repr.go), [L2 projection](../../../internal/util/function/chain/json_projector.go), [Go/CGO export](../../../internal/util/segcore/search_result_arrow.go), [C++ export](../../../internal/core/src/segcore/search_result_export_c.cpp), and [L1 materialization](../../../internal/querynodev2/tasks/l1_function_chain.go).
+The implementation entry points are [input planning](../../../internal/util/function/chain/input_plan.go), [proto representation](../../../internal/util/function/chain/repr.go), [L2 projection](../../../internal/util/function/chain/json_projector.go), [Go/CGO export](../../../internal/util/segcore/search_result_arrow.go), [C++ export](../../../internal/core/src/segcore/search_result_export_c.cpp), and [L1 materialization](../../../internal/views/execution/l1_function_chain.go).
 
 ## Rejected Alternatives
 
