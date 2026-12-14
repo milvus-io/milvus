@@ -98,7 +98,7 @@ message BatchLoadResourceRequest {
   bool mmap_vector_field = 2;
   bool mmap_scalar_field = 3;
   bool prefer_field_data_when_index_has_raw_data = 4;
-  bool final_only = 5; // QueryCoord needs residency, without initializing load executors.
+  reserved 5;
 }
 
 message CoreResourceUsage {

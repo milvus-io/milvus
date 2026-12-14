@@ -39,7 +39,7 @@ struct SegmentResourceUsage {
     operator==(const SegmentResourceUsage&) const = default;
 };
 
-// Stateless estimates are independent. The Go pacer aggregates concurrent loads.
+// Stateless estimates report residency and timestamps without starting load executors.
 std::vector<SegmentResourceUsage>
 EstimateSegmentResources(const proto::cgo::BatchLoadResourceRequest& request);
 

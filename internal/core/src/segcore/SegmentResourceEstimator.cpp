@@ -636,7 +636,7 @@ struct DescriptorResidency {
 Usage
 EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                 const proto::cgo::BatchLoadResourceRequest& request,
-                const RuntimeLimits& limits,
+                const RuntimeLimits& limits = {},
                 CLoadResourceProfile* profile = nullptr,
                 const ProjectionSources* projection_sources = nullptr,
                 std::span<const uint64_t> default_cell_bytes = {}) {
@@ -677,12 +677,14 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
             SaturatingAdd(usage.final_memory_bytes, resource.final_memory_cost);
         usage.final_disk_bytes =
             SaturatingAdd(usage.final_disk_bytes, resource.final_disk_cost);
-        usage.max_memory_bytes = SaturatingAdd(
-            usage.max_memory_bytes,
-            std::max(resource.max_memory_cost, resource.final_memory_cost));
-        usage.max_disk_bytes = SaturatingAdd(
-            usage.max_disk_bytes,
-            std::max(resource.max_disk_cost, resource.final_disk_cost));
+        if (profile) {
+            usage.max_memory_bytes = SaturatingAdd(
+                usage.max_memory_bytes,
+                std::max(resource.max_memory_cost, resource.final_memory_cost));
+            usage.max_disk_bytes = SaturatingAdd(
+                usage.max_disk_bytes,
+                std::max(resource.max_disk_cost, resource.final_disk_cost));
+        }
         const auto field_id = info.field().fieldid();
         if (resource.has_raw_data &&
             !request.prefer_field_data_when_index_has_raw_data() &&
@@ -734,8 +736,10 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
             const auto file_rows = Nonnegative(log.entries_num());
             bytes = SaturatingAdd(bytes, size);
             rows = SaturatingAdd(rows, file_rows);
-            max_file_bytes = std::max(max_file_bytes, size);
-            max_file_rows = std::max(max_file_rows, file_rows);
+            if (profile) {
+                max_file_bytes = std::max(max_file_bytes, size);
+                max_file_rows = std::max(max_file_rows, file_rows);
+            }
         }
         const bool unknown_group_fields = input.storage_version() == 2 &&
                                           group.child_fields().empty() &&
@@ -778,9 +782,14 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
             mmap_enabled = mmap_enabled || field_mmap.second;
             has_vector = has_vector || IsVector(field);
             has_timestamp = has_timestamp || field_id == 1;
-            has_array = has_array || static_cast<DataType>(field.data_type()) ==
-                                         DataType::ARRAY;
             const auto type = static_cast<DataType>(field.data_type());
+            external_double_memory =
+                external_double_memory || type == DataType::STRING ||
+                type == DataType::VARCHAR || type == DataType::JSON;
+            if (!profile) {
+                return;
+            }
+            has_array = has_array || type == DataType::ARRAY;
             const bool sparse = type == DataType::VECTOR_SPARSE_U32_F32;
             has_sparse = has_sparse || sparse;
             if (type == DataType::VECTOR_ARRAY) {
@@ -795,9 +804,6 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                     ? sizeof(uint32_t)
                     : (sparse ? sizeof(std::string_view) + sizeof(uint64_t)
                               : 0);
-            external_double_memory =
-                external_double_memory || type == DataType::STRING ||
-                type == DataType::VARCHAR || type == DataType::JSON;
         };
         if (unknown_group_fields) {
             // shortcut: legacy V2 membership needs file I/O; reserve all possible
@@ -870,7 +876,7 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                     SaturatingAdd(usage.final_memory_bytes, resident);
             }
         }
-        if (deferred || request.final_only()) {
+        if (deferred || !profile) {
             continue;
         }
         if (mmap) {
@@ -976,20 +982,16 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
             tasks = SaturatingAdd(tasks, rows != 0 ? rows : bytes);
         }
     }
-    if (request.final_only()) {
+    if (!profile) {
         return usage;
     }
     const auto private_memory =
         SaturatingAdd(result.PrivateMemory(limits), default_scratch);
-    if (profile != nullptr) {
-        // Only streamed reads share an allowance across admissions.
-        profile->added_usage = {usage.final_memory_bytes,
-                                usage.final_disk_bytes};
-        profile->private_overhead = {
-            private_memory - usage.final_memory_bytes,
-            usage.max_disk_bytes - usage.final_disk_bytes};
-        profile->shared_overhead = {result.read_scratch.total, 0};
-    }
+    // Only streamed reads share an allowance across admissions.
+    profile->added_usage = {usage.final_memory_bytes, usage.final_disk_bytes};
+    profile->private_overhead = {private_memory - usage.final_memory_bytes,
+                                 usage.max_disk_bytes - usage.final_disk_bytes};
+    profile->shared_overhead = {result.read_scratch.total, 0};
     usage.max_memory_bytes =
         SaturatingAdd(private_memory, result.read_scratch.Peak(limits, true));
     return usage;
@@ -1003,46 +1005,35 @@ ReadWorkers(bool async_load, uint64_t sync_workers, uint64_t slots) {
 }
 
 RuntimeLimits
-GetRuntimeLimits(const proto::cgo::BatchLoadResourceRequest& request) {
-    RuntimeLimits limits{};
-    if (!request.final_only()) {
-        auto& admission = storage::LoadAdmissionController::GetInstance();
-        const bool async_load = storage::LoadAsyncReadEnabled();
-        const auto slots = admission.CapacitySlots();
-        // V2 still finalizes on synchronous load workers. Avoid initializing
-        // those executors when the batch only uses asynchronous V3 loading.
-        const bool uses_sync_workers =
-            !async_load ||
-            std::any_of(request.segments().begin(),
-                        request.segments().end(),
-                        [](const auto& segment) {
-                            return segment.storage_version() == 2;
-                        });
-        const auto sync_workers =
-            uses_sync_workers ? static_cast<uint64_t>(std::max<int64_t>(
-                                    1, ThreadPools::GetLoadExecutorWorkers()))
-                              : 0;
-        const auto workers = ReadWorkers(async_load, sync_workers, slots);
-        const auto async_workers =
-            async_load
-                ? static_cast<uint64_t>(storage::GetAsyncLoadThreadPoolSize())
-                : 0;
-        const auto local_workers =
-            async_load
-                ? storage::LocalFileIOPool::GetInstance().GetWorkerCount()
-                : 0;
-        limits = {
-            workers,
-            admission.CapacityBytes(),
-            static_cast<uint64_t>(FieldDataLoadBatchTargetBytes()),
-            storage::FileWriter::GetBufferSize(),
-            async_load,
-            static_cast<uint64_t>(storage::LoadFieldDataReadWindowSizeBytes()),
-            sync_workers,
-            local_workers != 0 ? local_workers : async_workers,
-            SaturatingAdd(sync_workers,
-                          SaturatingAdd(async_workers, local_workers))};
-    }
+GetRuntimeLimits(int64_t storage_version) {
+    auto& admission = storage::LoadAdmissionController::GetInstance();
+    const bool async_load = storage::LoadAsyncReadEnabled();
+    const auto slots = admission.CapacitySlots();
+    // V2 still finalizes on synchronous load workers.
+    const bool uses_sync_workers = !async_load || storage_version == 2;
+    const auto sync_workers =
+        uses_sync_workers ? static_cast<uint64_t>(std::max<int64_t>(
+                                1, ThreadPools::GetLoadExecutorWorkers()))
+                          : 0;
+    const auto workers = ReadWorkers(async_load, sync_workers, slots);
+    const auto async_workers =
+        async_load
+            ? static_cast<uint64_t>(storage::GetAsyncLoadThreadPoolSize())
+            : 0;
+    const auto local_workers =
+        async_load ? storage::LocalFileIOPool::GetInstance().GetWorkerCount()
+                   : 0;
+    RuntimeLimits limits{
+        workers,
+        admission.CapacityBytes(),
+        static_cast<uint64_t>(FieldDataLoadBatchTargetBytes()),
+        storage::FileWriter::GetBufferSize(),
+        async_load,
+        static_cast<uint64_t>(storage::LoadFieldDataReadWindowSizeBytes()),
+        sync_workers,
+        local_workers != 0 ? local_workers : async_workers,
+        SaturatingAdd(sync_workers,
+                      SaturatingAdd(async_workers, local_workers))};
     // Match synchronous loader splitting using the same admission snapshot.
     if (limits.budget != 0) {
         limits.field_batch_target =
@@ -1081,9 +1072,8 @@ std::vector<SegmentResourceUsage>
 EstimateSegmentResources(const proto::cgo::BatchLoadResourceRequest& request) {
     std::vector<SegmentResourceUsage> result;
     result.reserve(request.segments_size());
-    const auto limits = GetRuntimeLimits(request);
     for (const auto& input : request.segments()) {
-        result.push_back(EstimateSegment(input, request, limits));
+        result.push_back(EstimateSegment(input, request));
     }
     return result;
 }
@@ -1479,7 +1469,7 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
     auto& result = profile.resources;
     result = EstimateSegment(*input,
                              loading,
-                             GetRuntimeLimits(loading),
+                             GetRuntimeLimits(input->storage_version()),
                              &profile.profile,
                              &projection_sources,
                              default_cell_bytes);

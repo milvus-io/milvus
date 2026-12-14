@@ -92,6 +92,55 @@ class SegmentResourceEstimatorTest : public ::testing::Test {
         return segment;
     }
 
+    // Exercise reader and writer peaks through the same LoadDiff path as QN.
+    std::vector<SegmentResourceUsage>
+    EstimateFieldLoads(const proto::cgo::BatchLoadResourceRequest& batch) {
+        std::vector<SegmentResourceUsage> result;
+        result.reserve(batch.segments_size());
+        for (const auto& segment : batch.segments()) {
+            proto::cgo::BatchLoadResourceRequest request;
+            request.set_mmap_scalar_field(batch.mmap_scalar_field());
+            request.set_mmap_vector_field(batch.mmap_vector_field());
+            auto* input = request.add_segments();
+            *input = segment;
+            auto* schema = input->mutable_schema();
+            for (auto& field : *schema->mutable_fields()) {
+                field.set_name(std::to_string(field.fieldid()));
+                if (field.data_type() == proto::schema::FloatVector) {
+                    auto* dim = field.add_type_params();
+                    dim->set_key("dim");
+                    dim->set_value("4");
+                } else if (field.data_type() == proto::schema::VarChar) {
+                    auto* length = field.add_type_params();
+                    length->set_key("max_length");
+                    length->set_value("1024");
+                }
+            }
+            auto* pk = schema->add_fields();
+            pk->set_fieldid(999);
+            pk->set_name("pk");
+            pk->set_data_type(proto::schema::Int64);
+            pk->set_is_primary_key(true);
+            const auto parsed = Schema::ParseFrom(*schema);
+            auto layout = std::make_shared<const SealedFieldLayout>(
+                parsed, LoadScope::FromLegacySchema(*parsed));
+            SegmentLoadInfo target(proto::segcore::SegmentLoadInfo{}, layout);
+            LoadDiff diff;
+            for (const auto& group : input->fields()) {
+                std::vector<FieldId> ids;
+                ids.reserve(group.child_fields_size());
+                for (auto id : group.child_fields()) {
+                    ids.emplace_back(id);
+                }
+                diff.binlogs_to_load.emplace_back(std::move(ids), group);
+            }
+            result.push_back(
+                EstimateLoadDiffResources(request, target, diff, layout)
+                    .resources);
+        }
+        return result;
+    }
+
     size_t old_file_workers_;
     size_t old_budget_;
     size_t old_slots_;
@@ -795,8 +844,8 @@ TEST_F(SegmentResourceEstimatorTest, DiffPreservesIndexEncryptionState) {
             encrypted ? proto::index::INDEX_ENCRYPTION_ENCRYPTED
                       : proto::index::INDEX_ENCRYPTION_PLAIN);
         input->clear_fields();
-        EXPECT_EQ(estimate.resources.max_memory_bytes,
-                  EstimateSegmentResources(request)[0].max_memory_bytes);
+        EXPECT_EQ(estimate.resources.final_memory_bytes,
+                  EstimateSegmentResources(request)[0].final_memory_bytes);
         input->clear_indexes();
         if (encrypted) {
             EXPECT_GT(estimate.resources.max_memory_bytes, plain_peak);
@@ -1563,7 +1612,7 @@ TEST_F(SegmentResourceEstimatorTest, OversizedFieldTasksAreIndependent) {
     for (int i = 0; i < 3; ++i) {
         AddFieldSegment(request, proto::schema::Int64, bytes);
     }
-    const auto result = EstimateSegmentResources(request);
+    const auto result = EstimateFieldLoads(request);
     ASSERT_EQ(result.size(), 3);
     for (const auto& segment : result) {
         EXPECT_EQ(segment.final_memory_bytes, bytes);
@@ -1584,7 +1633,7 @@ TEST_F(SegmentResourceEstimatorTest, SyncBatchTargetRespectsReadBudget) {
         log->set_memory_size(target / 8);
         log->set_entries_num(10);
     }
-    const auto result = EstimateSegmentResources(request);
+    const auto result = EstimateFieldLoads(request);
     EXPECT_EQ(result[0].max_memory_bytes, 2 * target + budget);
 
     // A file larger than the budget must still be admitted on its own.
@@ -1592,8 +1641,7 @@ TEST_F(SegmentResourceEstimatorTest, SyncBatchTargetRespectsReadBudget) {
     auto* log = group->add_binlogs();
     log->set_memory_size(2 * budget);
     log->set_entries_num(10);
-    EXPECT_EQ(EstimateSegmentResources(request)[0].max_memory_bytes,
-              4 * budget);
+    EXPECT_EQ(EstimateFieldLoads(request)[0].max_memory_bytes, 4 * budget);
 }
 
 TEST_F(SegmentResourceEstimatorTest,
@@ -1608,7 +1656,7 @@ TEST_F(SegmentResourceEstimatorTest,
         vector->set_data_type(proto::schema::FloatVector);
         auto* group = segment->mutable_fields(0);
         group->set_fieldid(group_id);
-        const auto unknown = EstimateSegmentResources(request)[0];
+        const auto unknown = EstimateFieldLoads(request)[0];
         EXPECT_EQ(unknown.final_memory_bytes, 1000);
         EXPECT_EQ(unknown.final_disk_bytes, 1000);
         EXPECT_EQ(unknown.timestamp_memory_bytes, 80);
@@ -1616,7 +1664,7 @@ TEST_F(SegmentResourceEstimatorTest,
         EXPECT_GE(unknown.max_memory_bytes, 2044);
 
         group->add_child_fields(100);
-        const auto resolved = EstimateSegmentResources(request)[0];
+        const auto resolved = EstimateFieldLoads(request)[0];
         EXPECT_EQ(resolved.final_memory_bytes, 1000);
         EXPECT_EQ(resolved.final_disk_bytes, 0);
         EXPECT_EQ(resolved.timestamp_memory_bytes, 0);
@@ -1629,7 +1677,7 @@ TEST_F(SegmentResourceEstimatorTest, LegacyFieldReadsStayPrivate) {
     for (int i = 0; i < 3; ++i) {
         AddFieldSegment(request, proto::schema::Int64, 1000, 10, 0);
     }
-    const auto result = EstimateSegmentResources(request);
+    const auto result = EstimateFieldLoads(request);
     for (const auto& segment : result) {
         EXPECT_EQ(segment.final_memory_bytes, 1000);
         EXPECT_EQ(segment.max_memory_bytes, 2000);
@@ -1650,14 +1698,14 @@ TEST_F(SegmentResourceEstimatorTest, ExplicitVectorMmapOverridesDefault) {
         EXPECT_EQ(usage.final_memory_bytes, enabled ? 0 : 1024);
         EXPECT_EQ(usage.final_disk_bytes, enabled ? 1024 : 0);
         EXPECT_EQ(usage.mmap_field_count, enabled ? 1 : 0);
-        EXPECT_GE(usage.max_memory_bytes, usage.final_memory_bytes);
+        EXPECT_EQ(usage.max_memory_bytes, 0);
     }
 }
 
 TEST_F(SegmentResourceEstimatorTest, OffsetsAreNotCappedByReadBudget) {
     proto::cgo::BatchLoadResourceRequest request;
     AddFieldSegment(request, proto::schema::VarChar, 1000, 10);
-    const auto usage = EstimateSegmentResources(request)[0];
+    const auto usage = EstimateFieldLoads(request)[0];
     EXPECT_EQ(usage.final_memory_bytes, 1000);
     // 1000 resident + 1000 Arrow read + at least one offsets vector.
     EXPECT_GE(usage.max_memory_bytes, 2044);
@@ -1730,7 +1778,7 @@ TEST_F(SegmentResourceEstimatorTest, MixedColumnGroupUsesAnyExplicitMmap) {
 TEST_F(SegmentResourceEstimatorTest, SparseWriterScratchSurvivesSmallBudget) {
     proto::cgo::BatchLoadResourceRequest request;
     AddFieldSegment(request, proto::schema::SparseFloatVector, 1000, 10);
-    const auto usage = EstimateSegmentResources(request)[0];
+    const auto usage = EstimateFieldLoads(request)[0];
     EXPECT_GE(usage.max_memory_bytes, 2000 + 24 * 11);
 }
 
@@ -1743,29 +1791,30 @@ TEST_F(SegmentResourceEstimatorTest, VectorArrayScratchUsesElementWidth) {
     auto* dim = field->add_type_params();
     dim->set_key("dim");
     dim->set_value("8");
-    const auto narrow = EstimateSegmentResources(request)[0].max_memory_bytes;
+    const auto narrow = EstimateFieldLoads(request)[0].max_memory_bytes;
     field->set_element_type(proto::schema::FloatVector);
     dim->set_value("128");
-    const auto wide = EstimateSegmentResources(request)[0].max_memory_bytes;
+    const auto wide = EstimateFieldLoads(request)[0].max_memory_bytes;
     EXPECT_GT(narrow, wide);
     EXPECT_GE(wide, 2000 + 164 + 32);
 }
 
-TEST_F(SegmentResourceEstimatorTest, FinalOnlyPreservesResidentEstimate) {
+TEST_F(SegmentResourceEstimatorTest, StatelessEstimatesOnlyResidency) {
     proto::cgo::BatchLoadResourceRequest request;
     AddFieldSegment(request, proto::schema::VarChar, 1000);
     request.set_mmap_vector_field(true);
     AddFieldSegment(request, proto::schema::FloatVector, 2048);
-    const auto loading = EstimateSegmentResources(request);
-    request.set_final_only(true);
+    const auto loading = EstimateFieldLoads(request);
     const auto final = EstimateSegmentResources(request);
+    ASSERT_EQ(final.size(), loading.size());
     for (size_t i = 0; i < final.size(); ++i) {
+        EXPECT_EQ(final[i].max_memory_bytes, 0);
+        EXPECT_EQ(final[i].max_disk_bytes, 0);
         EXPECT_EQ(final[i].final_memory_bytes, loading[i].final_memory_bytes);
         EXPECT_EQ(final[i].final_disk_bytes, loading[i].final_disk_bytes);
         EXPECT_EQ(final[i].timestamp_memory_bytes,
                   loading[i].timestamp_memory_bytes);
     }
-    EXPECT_EQ(final.size(), loading.size());
 }
 
 TEST_F(SegmentResourceEstimatorTest, RawIndexPreservesManifestScalarCapacity) {
@@ -1797,24 +1846,9 @@ TEST_F(SegmentResourceEstimatorTest, RawIndexPreservesManifestScalarCapacity) {
                       version == 3 || mmap ? 0 : 1000);
             EXPECT_EQ(eager.final_disk_bytes - raw.final_disk_bytes,
                       version == 3 || !mmap ? 0 : 1000);
-            if (version == 3) {
-                EXPECT_EQ(eager.max_memory_bytes, raw.max_memory_bytes);
-                EXPECT_EQ(eager.max_disk_bytes, raw.max_disk_bytes);
-            } else {
-                EXPECT_GE(eager.max_memory_bytes, raw.max_memory_bytes + 1000);
-            }
             request.set_prefer_field_data_when_index_has_raw_data(false);
             segment->clear_fields();
             const auto index_only = EstimateSegmentResources(request)[0];
-            if (version == 3) {
-                EXPECT_GE(raw.max_memory_bytes,
-                          index_only.max_memory_bytes + 1000);
-                EXPECT_EQ(raw.max_disk_bytes - index_only.max_disk_bytes,
-                          mmap ? 1000 : 0);
-            } else {
-                EXPECT_EQ(raw.max_memory_bytes, index_only.max_memory_bytes);
-                EXPECT_EQ(raw.max_disk_bytes, index_only.max_disk_bytes);
-            }
             EXPECT_EQ(raw.final_memory_bytes - index_only.final_memory_bytes,
                       version == 3 && !mmap ? 1000 : 0);
             EXPECT_EQ(raw.final_disk_bytes - index_only.final_disk_bytes,
@@ -1848,7 +1882,7 @@ TEST_F(SegmentResourceEstimatorTest, UnlimitedBudgetStillUsesExecutorBound) {
     for (int64_t i = 1; i < count; ++i) {
         *segment->add_fields() = group;
     }
-    const auto usage = EstimateSegmentResources(request)[0];
+    const auto usage = EstimateFieldLoads(request)[0];
     EXPECT_EQ(usage.max_memory_bytes, (count + workers) * bytes);
 }
 
@@ -1871,7 +1905,7 @@ TEST_F(SegmentResourceEstimatorTest, AsyncMmapUsesBudgetAndWriterExecutor) {
          {std::pair<size_t, uint64_t>{0, 3000}, {2000, 2000}, {500, 1000}}) {
         SCOPED_TRACE(budget);
         admission.SetCapacityBytes(budget);
-        const auto result = EstimateSegmentResources(request);
+        const auto result = EstimateFieldLoads(request);
         EXPECT_EQ(result[0].max_memory_bytes, read_peak + writer);
         EXPECT_EQ(result[0].max_disk_bytes, 5000);
     }
@@ -1879,11 +1913,9 @@ TEST_F(SegmentResourceEstimatorTest, AsyncMmapUsesBudgetAndWriterExecutor) {
     // one writer buffer. A disabled pool falls back to the async executor.
     admission.SetCapacitySlots(5);
     admission.SetCapacityBytes(2000);
-    EXPECT_EQ(EstimateSegmentResources(request)[0].max_memory_bytes,
-              2000 + writer);
+    EXPECT_EQ(EstimateFieldLoads(request)[0].max_memory_bytes, 2000 + writer);
     storage::LocalFileIOPool::GetInstance().Configure(0);
-    EXPECT_GE(EstimateSegmentResources(request)[0].max_memory_bytes,
-              2000 + writer);
+    EXPECT_GE(EstimateFieldLoads(request)[0].max_memory_bytes, 2000 + writer);
 }
 
 TEST_F(SegmentResourceEstimatorTest, AsyncReadsUseAdmissionSlots) {
@@ -1898,9 +1930,9 @@ TEST_F(SegmentResourceEstimatorTest, AsyncReadsUseAdmissionSlots) {
         *segment->add_fields() = group;
     }
     admission.SetCapacitySlots(2);
-    EXPECT_EQ(EstimateSegmentResources(request)[0].max_memory_bytes, 7 * bytes);
+    EXPECT_EQ(EstimateFieldLoads(request)[0].max_memory_bytes, 7 * bytes);
     admission.SetCapacitySlots(4);
-    EXPECT_EQ(EstimateSegmentResources(request)[0].max_memory_bytes, 9 * bytes);
+    EXPECT_EQ(EstimateFieldLoads(request)[0].max_memory_bytes, 9 * bytes);
 }
 
 TEST_F(SegmentResourceEstimatorTest, DroppedFieldsDoNotReserveResources) {
@@ -1938,7 +1970,7 @@ TEST_F(SegmentResourceEstimatorTest, MissingMemorySizeFallsBackToLogSize) {
     segment->mutable_fields(0)->mutable_binlogs(0)->set_log_size(4096);
     const auto usage = EstimateSegmentResources(request)[0];
     EXPECT_EQ(usage.final_memory_bytes, 4096);
-    EXPECT_GE(usage.max_memory_bytes, 4096);
+    EXPECT_GE(EstimateFieldLoads(request)[0].max_memory_bytes, 4096);
 }
 
 TEST_F(SegmentResourceEstimatorTest,
@@ -1954,7 +1986,9 @@ TEST_F(SegmentResourceEstimatorTest,
         *segment->add_fields() = group;
     }
     const auto usage = EstimateSegmentResources(request)[0];
-    EXPECT_EQ(usage.max_memory_bytes, std::numeric_limits<uint64_t>::max());
+    EXPECT_EQ(usage.final_memory_bytes, std::numeric_limits<uint64_t>::max());
+    EXPECT_EQ(EstimateFieldLoads(request)[0].max_memory_bytes,
+              std::numeric_limits<uint64_t>::max());
 }
 
 TEST_F(SegmentResourceEstimatorTest, CBoundaryPreservesVectorIndexParameters) {

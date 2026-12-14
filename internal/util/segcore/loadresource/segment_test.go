@@ -51,7 +51,7 @@ func TestResourceEstimateRequestUsesIndexArtifact(t *testing.T) {
 		{FieldID: 101, IndexID: 2, HasArtifact: &absent, IndexFilePaths: []string{"ignored"}, IndexParams: indexType},
 		{FieldID: 102, IndexID: 3, IndexFilePaths: []string{"legacy"}, IndexParams: indexType},
 	}}
-	serialized, err := MarshalResourceEstimateRequest(context.Background(), []*schemapb.CollectionSchema{schema}, []*querypb.SegmentLoadInfo{info}, false, false, false, false)
+	serialized, err := MarshalResourceEstimateRequest(context.Background(), []*schemapb.CollectionSchema{schema}, []*querypb.SegmentLoadInfo{info}, false, false, false)
 	require.NoError(t, err)
 	var request cgopb.BatchLoadResourceRequest
 	require.NoError(t, proto.Unmarshal(serialized, &request))
@@ -785,7 +785,7 @@ func TestEstimateCoreResourcesUsesOneCoreCall(t *testing.T) {
 		{SegmentID: 2, BinlogPaths: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{MemorySize: 160, LogSize: 160, EntriesNum: 20}}}}, Statslogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 40}}}}},
 	}
 	calls := 0
-	core, err := estimateCoreResources(context.Background(), []*schemapb.CollectionSchema{schema, schema}, infos, false, false, false, true, func(fn func() error) error { calls++; return fn() })
+	core, err := estimateCoreResources(context.Background(), []*schemapb.CollectionSchema{schema, schema}, infos, false, false, false, func(fn func() error) error { calls++; return fn() })
 	require.NoError(t, err)
 	require.Equal(t, 1, calls)
 	segments := core.GetSegments()
@@ -806,17 +806,17 @@ func TestEstimateCoreResourcesValidatesInput(t *testing.T) {
 		{name: "nil segment", schemas: []*schemapb.CollectionSchema{schema}, infos: []*querypb.SegmentLoadInfo{nil}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			_, err := estimateCoreResources(context.Background(), test.schemas, test.infos, false, false, false, true, func(fn func() error) error { t.Fatal("invalid metadata must not reach segcore"); return nil })
+			_, err := estimateCoreResources(context.Background(), test.schemas, test.infos, false, false, false, func(fn func() error) error { t.Fatal("invalid metadata must not reach segcore"); return nil })
 			require.Error(t, err)
 		})
 	}
-	core, err := estimateCoreResources(context.Background(), nil, nil, false, false, false, true, func(fn func() error) error { t.Fatal("empty batch must not reach segcore"); return nil })
+	core, err := estimateCoreResources(context.Background(), nil, nil, false, false, false, func(fn func() error) error { t.Fatal("empty batch must not reach segcore"); return nil })
 	require.NoError(t, err)
 	require.Empty(t, core.GetSegments())
 }
 
 func TestEstimateCoreResourcesPropagatesRunnerFailure(t *testing.T) {
-	_, err := estimateCoreResources(context.Background(), []*schemapb.CollectionSchema{{Name: "runner_failure"}}, []*querypb.SegmentLoadInfo{{}}, false, false, false, true, func(fn func() error) error { return context.Canceled })
+	_, err := estimateCoreResources(context.Background(), []*schemapb.CollectionSchema{{Name: "runner_failure"}}, []*querypb.SegmentLoadInfo{{}}, false, false, false, func(fn func() error) error { return context.Canceled })
 	require.ErrorIs(t, err, context.Canceled)
 }
 
@@ -909,7 +909,7 @@ func TestPreparedResourceRequestOmitsCapturedIndexes(t *testing.T) {
 	require.Len(t, info.GetIndexInfos(), 1)
 	require.Zero(t, lookup.Times(), "prepared requests must not build schema lookups")
 
-	_, err = MarshalResourceEstimateRequest(context.Background(), []*schemapb.CollectionSchema{schema}, []*querypb.SegmentLoadInfo{info}, false, false, false, false)
+	_, err = MarshalResourceEstimateRequest(context.Background(), []*schemapb.CollectionSchema{schema}, []*querypb.SegmentLoadInfo{info}, false, false, false)
 	require.ErrorIs(t, err, lookupError, "stateless requests must still validate schema lookups")
 	require.Equal(t, 1, lookup.Times())
 }
