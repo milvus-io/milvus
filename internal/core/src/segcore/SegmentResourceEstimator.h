@@ -27,8 +27,6 @@ namespace milvus::segcore {
 
 // Native estimate; protobuf conversion belongs to the stateless API boundary.
 struct SegmentResourceUsage {
-    uint64_t max_memory_bytes{0};
-    uint64_t max_disk_bytes{0};
     uint64_t final_memory_bytes{0};
     uint64_t final_disk_bytes{0};
     uint64_t timestamp_memory_bytes{0};

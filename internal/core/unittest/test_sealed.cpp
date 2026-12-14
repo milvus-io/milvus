@@ -5352,12 +5352,12 @@ TEST(SealedSegmentLoad, PreparedRawGroupMatchesEstimate) {
     auto estimate = [&](const auto& plan) {
         return EstimateLoadDiffResources(
                    request, plan.load_info, plan.diff, plan.fields)
-            .resources;
+            .profile.added_usage;
     };
     const auto without_raw = estimate(*skipped);
     const auto with_raw = estimate(*retained);
-    EXPECT_GT(with_raw.max_memory_bytes + with_raw.max_disk_bytes,
-              without_raw.max_memory_bytes + without_raw.max_disk_bytes);
+    EXPECT_GT(with_raw.memory_bytes + with_raw.disk_bytes,
+              without_raw.memory_bytes + without_raw.disk_bytes);
 
     // A grouped projection containing the sorted PK must still be read.
     config.set_prefer_field_data_when_index_has_raw_data(false);

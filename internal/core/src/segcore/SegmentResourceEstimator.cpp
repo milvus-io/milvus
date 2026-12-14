@@ -144,7 +144,6 @@ ExpandIndexBytes(uint64_t bytes, double expansion) {
 void
 AddIndexCosts(LoadDiffResourceEstimate& estimate,
               const LoadResourceRequest& cost) {
-    auto& usage = estimate.resources;
     // Never reserve less than the new allocation if a loader reports a lower peak.
     const auto memory = std::max(cost.max_memory_cost, cost.final_memory_cost);
     const auto disk = std::max(cost.max_disk_cost, cost.final_disk_cost);
@@ -157,8 +156,6 @@ AddIndexCosts(LoadDiffResourceEstimate& estimate,
         SaturatingAdd(overhead.memory_bytes, memory - cost.final_memory_cost);
     overhead.disk_bytes =
         SaturatingAdd(overhead.disk_bytes, disk - cost.final_disk_cost);
-    usage.max_memory_bytes = SaturatingAdd(usage.max_memory_bytes, memory);
-    usage.max_disk_bytes = SaturatingAdd(usage.max_disk_bytes, disk);
 }
 
 // Preserve the JSON expansion policy using metadata captured with the plan.
@@ -387,8 +384,6 @@ EstimateTextIndexActions(const proto::cgo::SegmentLoadResources& input,
                                        retained_source_memory);
     estimate.profile.private_overhead.memory_bytes =
         SaturatingAdd(estimate.profile.private_overhead.memory_bytes, scratch);
-    auto& usage = estimate.resources;
-    usage.max_memory_bytes = SaturatingAdd(usage.max_memory_bytes, scratch);
 }
 
 bool
@@ -447,14 +442,10 @@ VectorArrayPointerBytes(uint64_t bytes, uint64_t width) {
         rounded, std::numeric_limits<uint64_t>::max()));
 }
 
-// A task may exceed the budget, but then runs alone to guarantee progress.
 struct RuntimeLimits {
     uint64_t workers;
-    uint64_t budget;
-    uint64_t field_batch_target;
     uint64_t writer_buffer;
     bool async_load;
-    uint64_t read_window;
     uint64_t sync_workers;
     uint64_t async_writer_workers;
     uint64_t chunk_workers;
@@ -462,45 +453,27 @@ struct RuntimeLimits {
 
 constexpr uint64_t kArrayReadOverheadFactor = 2;
 
-struct SharedScratch {
-    uint64_t total{0};
-    uint64_t largest_task{0};
-
-    void
-    Include(uint64_t bytes, uint64_t task_bytes) {
-        total = SaturatingAdd(total, bytes);
-        largest_task = std::max(largest_task, std::min(bytes, task_bytes));
-    }
-
-    uint64_t
-    Peak(const RuntimeLimits& limits, bool budgeted) const {
-        auto peak =
-            std::min(total, SaturatingMultiply(limits.workers, largest_task));
-        if (budgeted && limits.budget != 0) {
-            peak = std::min(peak, std::max(limits.budget, largest_task));
-        }
-        return peak;
-    }
-};
-
-// Only worker-owned buffers go in the shared accumulators. V1 channels and
-// index-family allocations survive worker completion and remain private.
 struct SegmentEstimate {
     Usage usage;
-    SharedScratch read_scratch;
-    SharedScratch offset_scratch;
+    uint64_t max_memory_bytes{0};
+    uint64_t max_disk_bytes{0};
+    uint64_t read_scratch{0};
+    uint64_t offset_bytes{0};
+    uint64_t largest_offset_task{0};
     uint64_t sync_mmap_writer_tasks{0};
     uint64_t async_mmap_writer_tasks{0};
 
     uint64_t
     PrivateMemory(const RuntimeLimits& limits) const {
-        auto bytes = usage.max_memory_bytes;
+        auto bytes = max_memory_bytes;
         // Admission charges Arrow/ARRAY overhead, not the complete chunk
         // writer scratch. These buffers live only during synchronous
         // finalization, so bound them by executor workers as well as slots.
-        auto chunk_limits = limits;
-        chunk_limits.workers = std::min(limits.workers, limits.chunk_workers);
-        bytes = SaturatingAdd(bytes, offset_scratch.Peak(chunk_limits, false));
+        const auto workers = std::min(limits.workers, limits.chunk_workers);
+        bytes = SaturatingAdd(
+            bytes,
+            std::min(offset_bytes,
+                     SaturatingMultiply(workers, largest_offset_task)));
         const auto writers = std::min(
             limits.workers,
             SaturatingAdd(std::min(limits.sync_workers, sync_mmap_writer_tasks),
@@ -678,11 +651,11 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
         usage.final_disk_bytes =
             SaturatingAdd(usage.final_disk_bytes, resource.final_disk_cost);
         if (profile) {
-            usage.max_memory_bytes = SaturatingAdd(
-                usage.max_memory_bytes,
+            result.max_memory_bytes = SaturatingAdd(
+                result.max_memory_bytes,
                 std::max(resource.max_memory_cost, resource.final_memory_cost));
-            usage.max_disk_bytes = SaturatingAdd(
-                usage.max_disk_bytes,
+            result.max_disk_bytes = SaturatingAdd(
+                result.max_disk_bytes,
                 std::max(resource.max_disk_cost, resource.final_disk_cost));
         }
         const auto field_id = info.field().fieldid();
@@ -880,12 +853,12 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
             continue;
         }
         if (mmap) {
-            usage.max_disk_bytes =
-                SaturatingAdd(usage.max_disk_bytes, persistent_bytes);
+            result.max_disk_bytes =
+                SaturatingAdd(result.max_disk_bytes, persistent_bytes);
         }
         if (!mmap || unknown_group_fields) {
-            usage.max_memory_bytes =
-                SaturatingAdd(usage.max_memory_bytes, resident);
+            result.max_memory_bytes =
+                SaturatingAdd(result.max_memory_bytes, resident);
         }
         if (i >= reader_count) {
             // DefaultValueChunkTranslator builds one local Arrow cell at a
@@ -903,22 +876,16 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
         const auto version = input.storage_version();
         if (version != 2 && version != 3) {
             // V1 completed Arrow reads can queue outside the executor/budget.
-            usage.max_memory_bytes =
-                SaturatingAdd(usage.max_memory_bytes,
+            result.max_memory_bytes =
+                SaturatingAdd(result.max_memory_bytes,
                               SaturatingMultiply(bytes, mmap ? 2u : 1u));
             continue;
         }
         const auto overhead_factor = has_array ? kArrayReadOverheadFactor : 1u;
         const auto max_cell_bytes = version == 2 ? max_file_bytes : bytes;
-        result.read_scratch.Include(
-            SaturatingMultiply(bytes, overhead_factor),
-            version == 3 && limits.async_load
-                ? SaturatingMultiply(
-                      std::max(limits.read_window, max_cell_bytes),
-                      overhead_factor)
-                : std::max(
-                      limits.field_batch_target,
-                      SaturatingMultiply(max_cell_bytes, overhead_factor)));
+        // The Go pacer caps the sum across all admitted plans.
+        result.read_scratch = SaturatingAdd(
+            result.read_scratch, SaturatingMultiply(bytes, overhead_factor));
         uint64_t chunk_scratch_total = 0;
         uint64_t chunk_scratch_task = 0;
         if (offset_bytes_per_row != 0) {
@@ -970,7 +937,11 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                                       max_cell_bytes, vector_array_min_width),
                                   vector_array_nullable ? max_cell_bytes : 0)));
         }
-        result.offset_scratch.Include(chunk_scratch_total, chunk_scratch_task);
+        result.offset_bytes =
+            SaturatingAdd(result.offset_bytes, chunk_scratch_total);
+        result.largest_offset_task =
+            std::max(result.largest_offset_task,
+                     std::min(chunk_scratch_total, chunk_scratch_task));
         // Small per-Arrow-array descriptors and allocator overhead remain
         // approximate: metadata does not carry the Arrow array count. This is
         // admission accounting, not an exact upper bound on process RSS.
@@ -989,11 +960,10 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
         SaturatingAdd(result.PrivateMemory(limits), default_scratch);
     // Only streamed reads share an allowance across admissions.
     profile->added_usage = {usage.final_memory_bytes, usage.final_disk_bytes};
-    profile->private_overhead = {private_memory - usage.final_memory_bytes,
-                                 usage.max_disk_bytes - usage.final_disk_bytes};
-    profile->shared_overhead = {result.read_scratch.total, 0};
-    usage.max_memory_bytes =
-        SaturatingAdd(private_memory, result.read_scratch.Peak(limits, true));
+    profile->private_overhead = {
+        private_memory - usage.final_memory_bytes,
+        result.max_disk_bytes - usage.final_disk_bytes};
+    profile->shared_overhead = {result.read_scratch, 0};
     return usage;
 }
 
@@ -1023,23 +993,13 @@ GetRuntimeLimits(int64_t storage_version) {
     const auto local_workers =
         async_load ? storage::LocalFileIOPool::GetInstance().GetWorkerCount()
                    : 0;
-    RuntimeLimits limits{
-        workers,
-        admission.CapacityBytes(),
-        static_cast<uint64_t>(FieldDataLoadBatchTargetBytes()),
-        storage::FileWriter::GetBufferSize(),
-        async_load,
-        static_cast<uint64_t>(storage::LoadFieldDataReadWindowSizeBytes()),
-        sync_workers,
-        local_workers != 0 ? local_workers : async_workers,
-        SaturatingAdd(sync_workers,
-                      SaturatingAdd(async_workers, local_workers))};
-    // Match synchronous loader splitting using the same admission snapshot.
-    if (limits.budget != 0) {
-        limits.field_batch_target =
-            std::min(limits.field_batch_target, limits.budget);
-    }
-    return limits;
+    return {workers,
+            storage::FileWriter::GetBufferSize(),
+            async_load,
+            sync_workers,
+            local_workers != 0 ? local_workers : async_workers,
+            SaturatingAdd(sync_workers,
+                          SaturatingAdd(async_workers, local_workers))};
 }
 
 }  // namespace
@@ -1528,13 +1488,9 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
             if (aggregated_mmap) {
                 profile.profile.added_usage.memory_bytes = SaturatingAdd(
                     profile.profile.added_usage.memory_bytes, unknown_bytes);
-                result.max_memory_bytes =
-                    SaturatingAdd(result.max_memory_bytes, unknown_bytes);
             } else {
                 profile.profile.added_usage.disk_bytes = SaturatingAdd(
                     profile.profile.added_usage.disk_bytes, unknown_bytes);
-                result.max_disk_bytes =
-                    SaturatingAdd(result.max_disk_bytes, unknown_bytes);
             }
         }
     }
@@ -1545,8 +1501,6 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
             SaturatingMultiply(supplied_segment.schema().ByteSizeLong(), 2u));
         profile.profile.added_usage.memory_bytes = SaturatingAdd(
             profile.profile.added_usage.memory_bytes, deferred_metadata_bytes);
-        result.max_memory_bytes =
-            SaturatingAdd(result.max_memory_bytes, deferred_metadata_bytes);
     }
     EstimateTextIndexActions(supplied_segment,
                              *input,
