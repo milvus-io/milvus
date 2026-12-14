@@ -37,6 +37,7 @@
 #include "glog/logging.h"
 #include "log/Log.h"
 #include "pb/common.pb.h"
+#include "storage/LoadScheduling.h"
 
 namespace milvus::storage {
 
@@ -374,21 +375,22 @@ class FileWriteWorkerPool {
                 std::thread::hardware_concurrency());
             nr_worker = std::thread::hardware_concurrency();
         }
-        std::shared_ptr<folly::CPUThreadPoolExecutor> old_executor = nullptr;
+        std::unique_ptr<folly::CPUThreadPoolExecutor> old_executor;
         {
             std::lock_guard<std::mutex> lock(executor_mutex_);
-            old_executor = executor_;
+            std::unique_ptr<folly::CPUThreadPoolExecutor> next;
             if (nr_worker > 0) {
-                executor_ = std::make_shared<folly::CPUThreadPoolExecutor>(
-                    nr_worker,
+                const auto threads = static_cast<size_t>(nr_worker);
+                next = MakeLoadPriorityExecutor(
+                    {threads, threads},
                     std::make_shared<folly::NamedThreadFactory>(
                         "MILVUS_FL_WR_"));
-            } else {
-                executor_ = nullptr;
             }
+            old_executor = std::exchange(executor_, std::move(next));
         }
-        if (old_executor != nullptr) {
-            old_executor->stop();
+        // Write and Finish wait on promises owned by accepted tasks. Drain
+        // the retired pool outside the lock while new submissions proceed.
+        if (old_executor) {
             old_executor->join();
         }
         LOG_INFO("Set the number of write worker to {}", nr_worker);
@@ -406,23 +408,19 @@ class FileWriteWorkerPool {
 
     bool
     HasPool() const {
-        // no lock here, so it's not thread-safe
-        // but it's ok because we still can write without the pool
+        std::lock_guard<std::mutex> lock(executor_mutex_);
         return executor_ != nullptr;
     }
 
     ~FileWriteWorkerPool() {
-        std::lock_guard<std::mutex> lock(executor_mutex_);
-        if (executor_ != nullptr) {
-            executor_->stop();
+        if (executor_) {
             executor_->join();
-            executor_ = nullptr;
         }
     }
 
  private:
-    std::shared_ptr<folly::CPUThreadPoolExecutor> executor_{nullptr};
-    std::mutex executor_mutex_{};
+    std::unique_ptr<folly::CPUThreadPoolExecutor> executor_;
+    mutable std::mutex executor_mutex_;
 };
 
 }  // namespace milvus::storage
