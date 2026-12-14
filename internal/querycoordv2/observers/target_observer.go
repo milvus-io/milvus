@@ -414,9 +414,9 @@ func (ob *TargetObserver) RefreshCollection(ctx context.Context, collectionID in
 	waiter, pending := ob.refreshes.Get(collectionID)
 	if !pending {
 		waiter.done = make(chan struct{})
-		if err := ob.meta.UpdateCollection(ctx, collectionID, meta.SetNotifierCollectionOp(waiter.done)); err != nil {
-			return err
-		}
+	}
+	if err := ob.meta.UpdateCollection(ctx, collectionID, meta.SetNotifierCollectionOp(waiter.done)); err != nil {
+		return err
 	}
 	if err := ob.updateNextTarget(ctx, collectionID); err != nil {
 		if !pending {

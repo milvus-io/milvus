@@ -494,6 +494,10 @@ func (m *CollectionManager) putCollection(ctx context.Context, withSave bool, co
 		}
 		partitions.Insert(partition.GetPartitionID())
 	}
+	// A non-incremental load replaces the collection while a refresh may still be pending.
+	if old := m.collections[collection.CollectionID]; old != nil && !old.IsRefreshed() {
+		collection.setRefreshNotifier(old.refreshNotifier)
+	}
 	collection.UpdatedAt = time.Now()
 	m.collections[collection.CollectionID] = collection
 

@@ -153,7 +153,7 @@ type DmChannel struct {
 	View    *LeaderView
 	// Persisted targets omit manifest paths and data versions.
 	LacksSegmentVersions bool
-	// First target version that published the current sealed data for this channel.
+	// Version required to acknowledge partitions, dropped segments and sealed data.
 	RequiredTargetVersion int64
 }
 

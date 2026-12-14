@@ -1506,6 +1506,30 @@ func (s *TargetObserverCheckSuite) TestRefreshWaitsForCachedRoutesOnlyAtPinnedVe
 	s.True(collection.IsRefreshed(), "periodic promotions must not move the refresh barrier")
 }
 
+func (s *TargetObserverCheckSuite) TestRefreshAcrossCollectionReplacement() {
+	segments, _ := s.setupRoutedTargets("ch")
+	ctx, id := s.ctx, s.collectionID
+	original := s.meta.GetCollection(ctx, id)
+	s.Require().NoError(s.observer.RefreshCollection(ctx, id))
+	replacement := utils.CreateTestCollection(id, 1)
+	s.Require().NoError(s.meta.PutCollection(ctx, replacement))
+	s.False(replacement.IsRefreshed(), "replacement must retain the first refresh")
+
+	// A retry must also bind the waiter if the current object lost its notifier.
+	s.Require().NoError(s.meta.UpdateCollection(ctx, id, meta.SetNotifierCollectionOp(nil)))
+	s.Require().NoError(s.observer.RefreshCollection(ctx, id))
+	s.False(replacement.IsRefreshed())
+	s.reportRoute(2, segments[0], 2, 0)
+	s.observer.check(ctx, id)
+	version := s.targetMgr.GetCollectionTargetVersion(ctx, id, meta.CurrentTarget)
+	s.Require().Positive(version)
+	s.False(replacement.IsRefreshed())
+	s.reportRoute(2, segments[0], 2, version)
+	s.observer.check(ctx, id)
+	s.True(original.IsRefreshed())
+	s.True(replacement.IsRefreshed())
+}
+
 func (s *TargetObserverCheckSuite) TestReleaseClosesPendingRefreshAndPartition() {
 	s.setupRoutedTargets("ch")
 	ctx, id := s.ctx, s.collectionID
@@ -1536,10 +1560,16 @@ func (s *TargetObserverCheckSuite) TestRefreshFailureAndRelease() {
 	failPull()
 	s.True(collection.IsRefreshed())
 	s.Require().NoError(s.observer.RefreshCollection(ctx, id))
+	replacement := utils.CreateTestCollection(id, 1)
+	s.Require().NoError(s.meta.PutCollection(ctx, replacement))
 	failPull()
+	s.False(replacement.IsRefreshed())
 	s.False(collection.IsRefreshed(), "failed retry must not complete a pending refresh")
 	s.Require().NoError(s.meta.CollectionManager.RemoveCollection(ctx, id))
+	s.ErrorIs(s.observer.RefreshCollection(ctx, id), merr.ErrCollectionNotLoaded)
+	s.False(replacement.IsRefreshed(), "failed rebind must not close the waiter")
 	s.observer.clean()
+	s.True(replacement.IsRefreshed())
 	s.True(collection.IsRefreshed())
 	s.ErrorIs(s.observer.RefreshCollection(ctx, id), merr.ErrCollectionNotLoaded)
 }

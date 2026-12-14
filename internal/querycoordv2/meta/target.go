@@ -18,6 +18,7 @@ package meta
 
 import (
 	"context"
+	"maps"
 	"time"
 
 	"github.com/samber/lo"
@@ -75,12 +76,19 @@ func NewCollectionTarget(segments map[int64]*datapb.SegmentInfo, dmChannels map[
 	}
 }
 
-// setRequiredTargetVersions runs before publishing a freshly pulled target.
-// Re-pulling identical sealed data must not make an acknowledged route flap.
+// Repeated pulls and expiry of old dropped IDs need no new acknowledgement.
 func (p *CollectionTarget) setRequiredTargetVersions(current *CollectionTarget) {
+	samePartitions := current != nil && maps.Equal(p.partitions, current.partitions)
 	for name, channel := range p.dmChannels {
 		channel.RequiredTargetVersion = p.version
-		if current == nil || current.dmChannels[name] == nil || current.dmChannels[name].LacksSegmentVersions {
+		if !samePartitions {
+			continue
+		}
+		prev := current.dmChannels[name]
+		if prev == nil || prev.LacksSegmentVersions {
+			continue
+		}
+		if dropped := channel.GetDroppedSegmentIds(); len(dropped) > 0 && !typeutil.NewSet(prev.GetDroppedSegmentIds()...).Contain(dropped...) {
 			continue
 		}
 		segments := p.channel2Segments[name]
@@ -93,7 +101,7 @@ func (p *CollectionTarget) setRequiredTargetVersions(current *CollectionTarget) 
 				old.GetManifestPath() == segment.GetManifestPath() && old.GetDataVersion() == segment.GetDataVersion()
 		})
 		if unchanged {
-			channel.RequiredTargetVersion = current.dmChannels[name].RequiredTargetVersion
+			channel.RequiredTargetVersion = prev.RequiredTargetVersion
 		}
 	}
 }
@@ -135,7 +143,8 @@ func FromPbCollectionTarget(target *querypb.CollectionTarget) *CollectionTarget 
 			partitions = append(partitions, partition.GetPartitionID())
 		}
 		dmChannels[t.GetChannelName()] = &DmChannel{
-			LacksSegmentVersions: len(channel2Segments[t.GetChannelName()]) > 0,
+			RequiredTargetVersion: target.GetVersion(),
+			LacksSegmentVersions:  len(channel2Segments[t.GetChannelName()]) > 0,
 			VchannelInfo: &datapb.VchannelInfo{
 				CollectionID:        target.GetCollectionID(),
 				ChannelName:         t.GetChannelName(),

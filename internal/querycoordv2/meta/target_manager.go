@@ -258,7 +258,7 @@ func (mgr *TargetManager) RemovePartition(ctx context.Context, collectionID int6
 
 	oldCurrentTarget := mgr.current.getCollectionTarget(collectionID)
 	if oldCurrentTarget != nil {
-		newTarget := mgr.removePartitionFromCollectionTarget(oldCurrentTarget, partitionSet)
+		newTarget := mgr.removePartitionFromCollectionTarget(collectionID, oldCurrentTarget, partitionSet)
 		if newTarget != nil {
 			mgr.current.updateCollectionTarget(collectionID, newTarget)
 			log.Info(ctx, "finish to remove partition from current target for collection",
@@ -272,7 +272,7 @@ func (mgr *TargetManager) RemovePartition(ctx context.Context, collectionID int6
 
 	oleNextTarget := mgr.next.getCollectionTarget(collectionID)
 	if oleNextTarget != nil {
-		newTarget := mgr.removePartitionFromCollectionTarget(oleNextTarget, partitionSet)
+		newTarget := mgr.removePartitionFromCollectionTarget(collectionID, oleNextTarget, partitionSet)
 		if newTarget != nil {
 			mgr.next.updateCollectionTarget(collectionID, newTarget)
 			log.Info(ctx, "finish to remove partition from next target for collection",
@@ -297,7 +297,7 @@ func (mgr *TargetManager) RemovePartitionFromNextTarget(ctx context.Context, col
 	log.Info(ctx, "remove partition from next target")
 	oleNextTarget := mgr.next.getCollectionTarget(collectionID)
 	if oleNextTarget != nil {
-		newTarget := mgr.removePartitionFromCollectionTarget(oleNextTarget, partitionSet)
+		newTarget := mgr.removePartitionFromCollectionTarget(collectionID, oleNextTarget, partitionSet)
 		if newTarget != nil {
 			mgr.next.updateCollectionTarget(collectionID, newTarget)
 			log.Info(ctx, "finish to remove partition from next target for collection",
@@ -311,7 +311,7 @@ func (mgr *TargetManager) RemovePartitionFromNextTarget(ctx context.Context, col
 	}
 }
 
-func (mgr *TargetManager) removePartitionFromCollectionTarget(oldTarget *CollectionTarget, partitionSet typeutil.UniqueSet) *CollectionTarget {
+func (mgr *TargetManager) removePartitionFromCollectionTarget(collectionID int64, oldTarget *CollectionTarget, partitionSet typeutil.UniqueSet) *CollectionTarget {
 	segments := make(map[int64]*datapb.SegmentInfo)
 	for _, segment := range oldTarget.GetAllSegments() {
 		if !partitionSet.Contain(segment.GetPartitionID()) {
@@ -319,16 +319,19 @@ func (mgr *TargetManager) removePartitionFromCollectionTarget(oldTarget *Collect
 		}
 	}
 
-	// clear partition streaming segment
-	channels := make(map[string]*DmChannel)
-	for _, channel := range oldTarget.GetAllDmChannels() {
-		channels[channel.GetChannelName()] = channel
+	// Share immutable channel info, but keep the version fields private to each target.
+	channels := make(map[string]*DmChannel, len(oldTarget.dmChannels))
+	for name, channel := range oldTarget.dmChannels {
+		copied := *channel
+		channels[name] = &copied
 	}
 	partitions := lo.Filter(oldTarget.partitions.Collect(), func(partitionID int64, _ int) bool {
 		return !partitionSet.Contain(partitionID)
 	})
 
-	return NewCollectionTarget(segments, channels, partitions)
+	target := NewCollectionTarget(segments, channels, partitions)
+	target.setRequiredTargetVersions(mgr.current.getCollectionTarget(collectionID))
+	return target
 }
 
 func (mgr *TargetManager) getCollectionTarget(scope TargetScope, collectionID int64) []*CollectionTarget {
