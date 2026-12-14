@@ -46,6 +46,9 @@ type SegmentResourceUsage struct {
 }
 
 type SegmentFinalEstimateOptions struct {
+	// CacheOnly returns all cache-managed bytes without an eviction discount.
+	// The ordinary loader reserves the remaining allocation separately.
+	CacheOnly                          bool
 	MmapVectorField                    bool
 	MmapScalarField                    bool
 	MmapJSONStats                      bool
@@ -337,6 +340,9 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 		}
 	}
 
+	if options.CacheOnly {
+		return evictable, nil
+	}
 	return SegmentResourceUsage{
 		MemoryBytes: inevictable.MemoryBytes + applyTieredRatio(evictable.MemoryBytes, options.TieredEvictionEnabled, options.TieredEvictableMemoryCacheRatio),
 		DiskBytes:   inevictable.DiskBytes + applyTieredRatio(evictable.DiskBytes, options.TieredEvictionEnabled, options.TieredEvictableDiskCacheRatio),

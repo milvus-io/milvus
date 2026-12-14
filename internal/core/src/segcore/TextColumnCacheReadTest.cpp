@@ -343,6 +343,21 @@ TEST_P(TextColumnCacheReadTest, RepeatedLobReadsReuseReadersButReadDataAgain) {
             << "current LOB path caches readers, not previously read payload";
     }
 
+    // A pin protects the file, independently of the ordinary reader LRU.
+    OpContext ctx;
+    auto pin = cache.PinFiles(ctx,
+                              directory->Path(),
+                              config.lob_base_path,
+                              fs,
+                              config.properties,
+                              {DecodeLOBReference(refs.front().data).file_id});
+    ASSERT_NE(pin, nullptr);
+    trace->Take();
+    cache.Clear();
+    ASSERT_EQ(Read(cache, fs, config, refs), texts);
+    EXPECT_EQ(trace->Take().Bytes(), 0);
+    pin.reset();
+
     // Control: clearing the reader cache must cause the file to be opened again.
     cache.Clear();
     ASSERT_EQ(Read(cache, fs, config, refs), texts);

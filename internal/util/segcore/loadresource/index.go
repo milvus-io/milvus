@@ -167,13 +167,22 @@ func isIndexMmapEnable(field *schemapb.FieldSchema, index *querypb.FieldIndexInf
 		return false
 	}
 
+	if !SupportsIndexMmap(field, index) {
+		return false
+	}
+	if typeutil.IsVectorType(field.GetDataType()) {
+		return paramtable.Get().QueryNodeCfg.MmapVectorIndex.GetAsBool() || enableMmap
+	}
+	return paramtable.Get().QueryNodeCfg.MmapScalarIndex.GetAsBool() || enableMmap
+}
+
+// SupportsIndexMmap keeps the physical load plan and its reservation in sync.
+func SupportsIndexMmap(field *schemapb.FieldSchema, index *querypb.FieldIndexInfo) bool {
 	indexType := common.GetIndexType(index.GetIndexParams())
 	if typeutil.IsVectorType(field.GetDataType()) {
-		return vecindexmgr.GetVecIndexMgrInstance().IsMMapSupported(indexType) &&
-			(paramtable.Get().QueryNodeCfg.MmapVectorIndex.GetAsBool() || enableMmap)
+		return vecindexmgr.GetVecIndexMgrInstance().IsMMapSupported(indexType)
 	}
-	return indexparamcheck.IsScalarMmapIndex(indexType) &&
-		(paramtable.Get().QueryNodeCfg.MmapScalarIndex.GetAsBool() || enableMmap)
+	return indexparamcheck.IsScalarMmapIndex(indexType)
 }
 
 func getIndexWarmupPolicy(field *schemapb.FieldSchema, index *querypb.FieldIndexInfo) string {

@@ -53,6 +53,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/commonpbutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/crypto"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec"
@@ -144,6 +145,9 @@ var routeToMethod = map[string]string{ //nolint:gosec // not credentials, just a
 	"/v2/vectordb/collections/has":                  "HasCollection",
 	"/v2/vectordb/collections/describe":             "DescribeCollection",
 	"/v2/vectordb/collections/get_stats":            "GetCollectionStatistics",
+	"/v2/vectordb/collections/pin":                  "PinCollection",
+	"/v2/vectordb/collections/unpin":                "UnpinCollection",
+	"/v2/vectordb/collections/get_pin_state":        "GetCollectionPinState",
 	"/v2/vectordb/collections/get_load_state":       "GetLoadState",
 	"/v2/vectordb/collections/create":               "CreateCollection",
 	"/v2/vectordb/collections/drop":                 "DropCollection",
@@ -288,6 +292,9 @@ func (h *HandlersV2) RegisterRoutesToV2(group gin.IRouter, bodyMiddleware ...gin
 	// todo review the return data
 	router.POST(CollectionCategory+DescribeAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionNameReq{} }, wrapperTraceLog(h.getCollectionDetails))))
 	router.POST(CollectionCategory+StatsAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionNameReq{} }, wrapperTraceLog(h.getCollectionStats))))
+	router.POST(CollectionCategory+"pin", timeoutMiddleware(wrapperPost(func() any { return &collectionPinReq{} }, wrapperTraceLog(h.collectionPin(querypb.CollectionPinRequest_Pin)))))
+	router.POST(CollectionCategory+"unpin", timeoutMiddleware(wrapperPost(func() any { return &collectionPinReq{} }, wrapperTraceLog(h.collectionPin(querypb.CollectionPinRequest_Unpin)))))
+	router.POST(CollectionCategory+"get_pin_state", timeoutMiddleware(wrapperPost(func() any { return &collectionPinReq{} }, wrapperTraceLog(h.collectionPin(querypb.CollectionPinRequest_Get)))))
 	router.POST(CollectionCategory+LoadStateAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionNameReq{} }, wrapperTraceLog(h.getCollectionLoadState))))
 	router.POST(CollectionCategory+CreateAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionReq{AutoID: DisableAutoID} }, wrapperTraceLog(h.createCollection))))
 	router.POST(CollectionCategory+DropAction, timeoutMiddleware(wrapperPost(func() any { return &CollectionNameReq{} }, wrapperTraceLog(h.dropCollection))))

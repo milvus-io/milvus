@@ -330,6 +330,31 @@ func (loader *segmentLoader) freeRequestResource(resource LoadResource) {
 	}
 }
 
+// CheckPinCapacity probes the full cache footprint before entering the
+// physical loader. Keep the real reservations with the cache cells themselves
+// so the same bytes are never held twice while they are materialized.
+func CheckPinCapacity(ctx context.Context, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) error {
+	options := loadresource.DefaultSegmentFinalEstimateOptions()
+	if !options.TieredEvictionEnabled {
+		return nil
+	}
+	options.CacheOnly = true
+	usage, err := loadresource.EstimateSegmentFinalResource(ctx, schema, info, options, nil)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	resource := LoadResource{MemorySize: usage.MemoryBytes, DiskSize: usage.DiskBytes}
+	if !tryReserveLoadingResource(resource) {
+		return merr.WrapErrSegmentRequestResourceFailed("memory/disk",
+			fmt.Sprintf("cannot pin segment %d with %d memory bytes and %d disk bytes", info.GetSegmentID(), resource.MemorySize, resource.DiskSize))
+	}
+	releaseLoadingResource(resource)
+	return nil
+}
+
 func tryReserveLoadingResource(resource LoadResource) bool {
 	return bool(C.TryReserveLoadingResourceWithTimeout(C.CResourceUsage{
 		memory_bytes: C.int64_t(resource.MemorySize),

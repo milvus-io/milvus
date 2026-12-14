@@ -15,6 +15,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -24,6 +25,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/nodescheduler"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -93,6 +95,7 @@ type preparedSegmentRead struct {
 }
 
 type segmentBase struct {
+	pin            bool
 	ctx            context.Context
 	cancel         context.CancelFunc
 	anchor         *preparedSegmentRead
@@ -192,6 +195,12 @@ func (m *SegmentResourceManager) newResourceLocked(id, collection int64) *segmen
 	return r
 }
 
+func (v *viewResources) reportPinError(err error) {
+	if v.req.Meta.GetPin() && v.req.OnPinError != nil && v.ctx.Err() == nil {
+		v.req.OnPinError(err)
+	}
+}
+
 func (m *SegmentResourceManager) prepareView(v *viewResources) {
 	defer close(v.dependenciesDone)
 	view := qviews.NewQueryViewAtQueryNode(v.req.Meta, v.req.View).(*qviews.QueryViewAtQueryNode)
@@ -199,6 +208,7 @@ func (m *SegmentResourceManager) prepareView(v *viewResources) {
 	for v.ctx.Err() == nil {
 		collection, retryable, err := m.collections.Acquire(v.ctx, view)
 		if err != nil {
+			v.reportPinError(err)
 			if !retryable {
 				m.failView(v, err)
 				return
@@ -214,6 +224,7 @@ func (m *SegmentResourceManager) prepareView(v *viewResources) {
 			if v.ctx.Err() != nil {
 				return
 			}
+			v.reportPinError(err)
 			if !retryable {
 				m.failView(v, err)
 				return
@@ -390,6 +401,7 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 			if err != nil {
 				b.backoffLocked()
 				m.mu.Unlock()
+				b.view.reportPinError(err)
 				if merr.GetErrorType(err) == merr.InputError || errors.Is(err, merr.ErrSegmentNotFound) || errors.Is(err, merr.ErrServiceInternal) || errors.Is(err, merr.ErrDataIntegrity) {
 					m.failView(b.view, err)
 				}
@@ -425,10 +437,14 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 			read.ReleaseReadState()
 		}
 		r.releaseBases(retired)
+		// The initiating view lends its collection guard via operationRefs.
+		// The resource owns the work until the last binding leaves. Explicit
+		// unpin cancels only cache acquisition through the pin gate.
 		ctx, cancel := mergeTaskContext(schedulerCtx, r.ctx)
 		result, err := r.prepare(ctx, b, collection, snapshot)
 		cancel()
 		if err != nil {
+			b.view.reportPinError(err)
 			mlog.RatedWarn(r.ctx, rate.Limit(0.2), "segment resource preparation will retry", mlog.FieldSegmentID(r.id), mlog.Int64("schemaVersion", collection.SchemaVersion()), mlog.Err(err))
 			if merr.GetErrorType(err) == merr.InputError {
 				m.failView(b.view, err)
@@ -481,6 +497,7 @@ func (r *segmentResource) publishReadyLocked() {
 			}
 		}
 		if b.prepared != nil && !b.reported {
+			b.view.req.pin.track(b.prepared.read)
 			b.reported = true
 			cb, partition, id := b.view.req.OnReady, b.partitionID, r.id
 			if cb != nil {
@@ -556,7 +573,7 @@ func readMatchesBinding(read *preparedSegmentRead, b *segmentBinding) bool {
 			return false
 		}
 	}
-	return read.schema == b.view.req.Meta.GetSchemaVersion() && read.load == b.view.req.Meta.GetLoadInfoVersion() &&
+	return read.base.pin == b.view.req.Meta.GetPin() && read.schema == b.view.req.Meta.GetSchemaVersion() && read.load == b.view.req.Meta.GetLoadInfoVersion() &&
 		read.manifest >= b.manifest && (!typeutil.IsExternalCollection(b.view.collection.Schema()) || b.manifest == 0 || read.manifest == b.manifest)
 }
 
@@ -580,6 +597,16 @@ func (r *segmentResource) validateSnapshot(snapshot SegmentLoadInfoSnapshot) err
 }
 
 func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collection CollectionRuntime, snapshot SegmentLoadInfoSnapshot) (_ *preparedSegmentRead, err error) {
+	pin := b != nil && b.view != nil && b.view.req.Meta.GetPin()
+	// Ordinary query faults may wait indefinitely for eviction. Bound each
+	// pin attempt so partial acquisitions are returned and failures reported.
+	if pin {
+		if timeout := paramtable.Get().QueryCoordCfg.SegmentTaskTimeout.GetAsDuration(time.Millisecond); timeout > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, timeout)
+			defer cancel()
+		}
+	}
 	totalTimer := segmentLoadTotal.Begin()
 	m := r.manager
 	startedAt := time.Now()
@@ -630,6 +657,14 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 			return selected[index.GetIndexID()] == nil
 		})
 	}
+	if pin {
+		for _, idx := range info.IndexInfos {
+			if loadresource.SupportsIndexMmap(typeutil.GetFieldByID(collection.Schema(), idx.GetFieldID()), idx) {
+				idx.IndexParams = WithPinMmap(idx.IndexParams)
+			}
+		}
+	}
+	var releaseReservation func()
 	if m.estimator != nil {
 		reserveResourceStartedAt := time.Now()
 		reservation, err := m.estimator.Reserve(ctx, info, collection)
@@ -639,12 +674,13 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 			return nil, err
 		}
 		if reservation != nil {
-			defer func() {
+			releaseReservation = sync.OnceFunc(func() {
 				releaseResourceStartedAt := time.Now()
 				reservation.Release()
 				timing.releaseResource = time.Since(releaseResourceStartedAt)
 				segmentUnreserve.Observe(timing.releaseResource, stage.Success)
-			}()
+			})
+			defer releaseReservation()
 		}
 	}
 	var base *segmentBase
@@ -653,6 +689,9 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 	// snapshots may replace it, so they require the same manifest revision to share.
 	m.mu.Lock()
 	for _, candidate := range r.bases {
+		if candidate.pin != pin {
+			continue
+		}
 		sameManifest := info.GetManifestPath() != "" && packed.SameManifestPath(candidate.snapshot.LoadInfo.GetManifestPath(), info.GetManifestPath())
 		if candidate.segment.TransformStartAfterTimeTick() <= info.GetTransformStartAfterTimetick() && (sameManifest || (!typeutil.IsExternalCollection(collection.Schema()) && candidate.snapshot.LoadInfo.GetNumOfRows() == info.GetNumOfRows())) {
 			base = candidate
@@ -679,7 +718,7 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 		}
 		segment = &transformStartSegment{TransformSegment: segment, startAfter: info.GetTransformStartAfterTimetick()}
 		baseCtx, cancel := context.WithCancel(r.ctx) //nolint:gosec // Ownership transfers to the base; resource closure or base retirement cancels it.
-		base = &segmentBase{segment: segment, snapshot: snapshot, ctx: baseCtx, cancel: cancel}
+		base = &segmentBase{pin: pin, segment: segment, snapshot: snapshot, ctx: baseCtx, cancel: cancel}
 		m.mu.Lock()
 		r.bases = append(r.bases, base)
 		r.operations.Add(1)
@@ -696,7 +735,33 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 	if err != nil {
 		return nil, err
 	}
+	// Native cache faults reserve and account for their own memory and
+	// disk. Holding the transient load estimate here can deadlock admission.
+	if releaseReservation != nil {
+		releaseReservation()
+	}
+	if pin && !b.view.req.pin.revoked() {
+		if gate := b.view.req.pin; gate != nil {
+			pinCtx, cancel := context.WithCancel(ctx)
+			stop := context.AfterFunc(gate.ctx, cancel)
+			defer func() { stop(); cancel() }()
+			ctx = pinCtx
+		}
+		if err := pinReadState(ctx, read); err != nil {
+			read.ReleaseReadState()
+			return nil, err
+		}
+		b.view.req.pin.track(read)
+	}
 	return &preparedSegmentRead{schema: b.view.req.Meta.GetSchemaVersion(), load: b.view.req.Meta.GetLoadInfoVersion(), manifest: snapshotManifestVersion(snapshot), base: base, read: read}, nil
+}
+
+func pinReadState(ctx context.Context, read segments.ReadState) error {
+	pinner, ok := read.(interface{ PinCache(context.Context) error })
+	if !ok {
+		return merr.ErrServiceUnimplemented
+	}
+	return pinner.PinCache(ctx)
 }
 
 func (r *segmentResource) catchup(base *segmentBase) {
@@ -944,7 +1009,7 @@ func (r *segmentResource) pruneReadsLocked() []segments.ReadState {
 			continue
 		}
 		for _, b := range r.bindings {
-			if b.prepared == nil && !b.view.failed && (b.view.collection == nil || !typeutil.IsExternalCollection(b.view.collection.Schema()) || b.manifest == 0 || b.manifest == read.manifest) {
+			if b.prepared == nil && !b.view.failed && base.pin == b.view.req.Meta.GetPin() && (b.view.collection == nil || !typeutil.IsExternalCollection(b.view.collection.Schema()) || b.manifest == 0 || b.manifest == read.manifest) {
 				keep[read] = true
 				break
 			}
@@ -1022,7 +1087,7 @@ func (r *segmentResource) pruneBasesLocked() []*segmentBase {
 	for _, base := range r.bases {
 		pending := false
 		for _, b := range r.bindings {
-			if b.prepared == nil && !b.view.failed {
+			if b.prepared == nil && !b.view.failed && base.pin == b.view.req.Meta.GetPin() {
 				pending = true
 				break
 			}

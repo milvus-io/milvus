@@ -2,6 +2,7 @@ package segments
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 
 	"github.com/apache/arrow/go/v17/arrow"
@@ -30,6 +31,7 @@ type sealedReadState struct {
 	native     segcore.CSegment
 	fieldSizes map[int64]uint64
 	refs       atomic.Int64
+	unpinCache func()
 }
 
 func (s *sealedReadState) PKCandidate() pkoracle.Candidate {
@@ -41,8 +43,25 @@ func (s *sealedReadState) RetainReadState() func() {
 	return s.ReleaseReadState
 }
 
+// PinCache is called exactly once on a private, unpublished read fork.
+func (s *sealedReadState) PinCache(ctx context.Context) error {
+	release, err := segcore.AcquireSegmentCachePin(ctx, s.native)
+	if err != nil {
+		return err
+	}
+	s.unpinCache = sync.OnceFunc(release)
+	return nil
+}
+
+// CachePinRelease does not retain the read fork. A coordinator revocation
+// and final read release may race, but native ownership is returned once.
+func (s *sealedReadState) CachePinRelease() func() { return s.unpinCache }
+
 func (s *sealedReadState) ReleaseReadState() {
 	if s.refs.Add(-1) == 0 {
+		if s.unpinCache != nil {
+			s.unpinCache()
+		}
 		s.native.Release()
 		s.parent.Unpin()
 	}

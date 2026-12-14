@@ -49,6 +49,7 @@ type LoadConfigStore struct {
 	nextListener    uint64
 
 	// configs keeps the live in-memory snapshot per collection.
+	pins     map[int64]activePin
 	configs  map[int64]*LoadConfig
 	versions map[int64]uint64
 
@@ -57,6 +58,13 @@ type LoadConfigStore struct {
 	snapshot *LoadConfigSnapshot
 
 	observers []func(collectionID int64, released bool)
+}
+
+// A probe failure belongs to one immutable configuration and one cluster.
+// Keep it local and discard it when the snapshot changes or the load ends.
+type activePin struct {
+	config     *LoadConfig
+	probeError int32
 }
 
 // LoadConfigEntry captures an immutable config and its version in one read.
@@ -81,7 +89,7 @@ func RecoverLoadConfigStore(ctx context.Context, deps LoadConfigStoreDependencie
 	s := &LoadConfigStore{
 		collectionLocks: lock.NewKeyLock[int64](), referenceLocks: lock.NewKeyLock[int64](), catalog: deps.Catalog,
 		allocateVersion: deps.AllocateVersion, indexes: deps.Indexes,
-		version: 1, configs: make(map[int64]*LoadConfig), versions: make(map[int64]uint64),
+		pins: make(map[int64]activePin), version: 1, configs: make(map[int64]*LoadConfig), versions: make(map[int64]uint64),
 		history: make(map[int64]map[uint64]*LoadConfig), references: make(map[loadInfoKey]int),
 	}
 	records, err := deps.Catalog.List(ctx)
@@ -102,6 +110,11 @@ func RecoverLoadConfigStore(ctx context.Context, deps LoadConfigStoreDependencie
 		versions[cfg.Version] = cfg
 		if cfg.Version > s.versions[cfg.CollectionID] {
 			s.configs[cfg.CollectionID], s.versions[cfg.CollectionID] = cfg, cfg.Version
+		}
+	}
+	for id, cfg := range s.configs {
+		if cfg.Pinned() {
+			s.pins[id] = activePin{config: cfg}
 		}
 	}
 	// Durable DDL callbacks replay after startup. Release withdraws this
@@ -132,7 +145,7 @@ func (s *LoadConfigStore) putLocked(ctx context.Context, cfg *LoadConfig) error 
 	previous := s.configs[cfg.CollectionID]
 	s.mu.RUnlock()
 	if sameLoadRequirements(previous, cfg) {
-		if previous.AutoLoad == cfg.AutoLoad {
+		if previous.AutoLoad == cfg.AutoLoad && proto.Equal(previous.Pin, cfg.Pin) {
 			return nil
 		}
 		// normalize owns cfg. Replace only scheduling metadata, preserving the
@@ -220,7 +233,11 @@ func sameLoadRequirements(a, b *LoadConfig) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
+	if a.Pinned() != b.Pinned() {
+		return false
+	}
 	left, right := a.toCollectionLoadConfigProto(), b.toCollectionLoadConfigProto()
+	left.Pin, right.Pin = nil, nil
 	left.Version, right.Version = 0, 0
 	left.AutoLoad, right.AutoLoad = false, false
 	return proto.Equal(left, right)
@@ -347,7 +364,53 @@ func (s *LoadConfigStore) RegisterLoadConfigListener(listener LoadConfigListener
 	return func() { s.mu.Lock(); delete(s.listeners, id); s.mu.Unlock() }
 }
 
+// Pins takes a snapshot proportional to the number of active pins.
+func (s *LoadConfigStore) Pins() []*LoadConfig {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]*LoadConfig, 0, len(s.pins))
+	for _, pin := range s.pins {
+		out = append(out, pin.config)
+	}
+	return out
+}
+
+// RecordPinProbe ignores late completions of superseded probes.
+func (s *LoadConfigStore) RecordPinProbe(cfg *LoadConfig, err error) {
+	code := merr.Code(err)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if pin := s.pins[cfg.CollectionID]; pin.config == cfg && pin.probeError != code {
+		pin.probeError = code
+		s.pins[cfg.CollectionID] = pin
+	}
+}
+
+func (s *LoadConfigStore) PinProbeError(cfg *LoadConfig) int32 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if pin := s.pins[cfg.CollectionID]; pin.config == cfg {
+		return pin.probeError
+	}
+	return 0
+}
+
+// RequiresPin fences recovery of obsolete views after revocation. The
+// request epoch is shared by all load versions of an uninterrupted pin.
+func (s *LoadConfigStore) RequiresPin(collectionID int64, version uint64) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	cfg := s.history[collectionID][version]
+	current := s.configs[collectionID]
+	return cfg.Pinned() && current.Pinned() && cfg.Pin.RequestedAtUnixMs == current.Pin.RequestedAtUnixMs
+}
+
 func (s *LoadConfigStore) publishConfigLocked(collectionID int64) {
+	if cfg := s.configs[collectionID]; cfg.Pinned() {
+		s.pins[collectionID] = activePin{config: cfg}
+	} else {
+		delete(s.pins, collectionID)
+	}
 	for _, listener := range s.listeners {
 		listener(collectionID, s.configs[collectionID], s.versions[collectionID])
 	}

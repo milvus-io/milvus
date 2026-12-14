@@ -357,13 +357,17 @@ func TestSegmentResourceEmptyAssignmentPreparesDependencies(t *testing.T) {
 func TestSegmentResourceSharedPreparationSurvivesInitiatorRelease(t *testing.T) {
 	mockey.PatchConvey("releasing the initiating view leaves a shared preparation alive", t, func() {
 		entered, resume := make(chan struct{}), make(chan struct{})
-		var calls atomic.Int32
-		f := setupResourceTest(t, func(CollectionRuntime) error {
-			if calls.Add(1) == 1 {
+		f := setupResourceTest(t, nil)
+		f.loadMock.To(func(_ *resourceTestLoader, ctx context.Context, info *querypb.SegmentLoadInfo, _ CollectionRuntime) (TransformSegment, error) {
+			if f.loads.Add(1) == 1 {
 				close(entered)
-				<-resume
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-resume:
+				}
 			}
-			return nil
+			return &fakeTransformSegment{id: info.SegmentID, partitionID: info.PartitionID}, nil
 		})
 		var retiredCollections atomic.Int32
 		mockey.Mock((*fakeCollectionRuntimeGuard).Release).To(func(*fakeCollectionRuntimeGuard) { retiredCollections.Add(1) }).Build()

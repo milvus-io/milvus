@@ -16,11 +16,21 @@
 
 #include "segcore/TextColumnCache.h"
 
+#include <arrow/buffer.h>
+#include <arrow/filesystem/localfs.h>
+#include <arrow/io/interfaces.h>
+#include <folly/ScopeGuard.h>
+#include <algorithm>
+#include <chrono>
 #include <exception>
+#include <filesystem>
+#include <unordered_map>
 #include <new>
 
 #include "common/EasyAssert.h"
 #include "cachinglayer/Utils.h"
+#include "cachinglayer/Manager.h"
+#include "storage/artifact/LocalDirectory.h"
 #include "folly/OperationCancelled.h"
 #include "folly/futures/Future.h"
 #include "milvus-storage/common/extend_status.h"
@@ -97,13 +107,157 @@ ReadLobBatchAsync(
 
 }  // namespace
 
+// The ordinary LOB reader caches open files, not payload bytes. A view owns
+// copies of exactly the immutable files referenced by its TEXT columns.
+// Multiple segments may reference different files under one partition path.
+struct TextColumnCache::PinRegistry {
+    struct Files {
+        std::unordered_set<std::string> ids;
+        int64_t charged = 0;
+        std::shared_ptr<storage::LocalDirectory> directory;
+        std::shared_ptr<CachedTextLobReader> reader;
+
+        ~Files() {
+            reader.reset();
+            directory.reset();
+            if (charged > 0) {
+                cachinglayer::Manager::GetInstance().RefundLoadedResource(
+                    {0, charged});
+            }
+        }
+    };
+
+    std::mutex mutex;
+    std::unordered_multimap<std::string, std::shared_ptr<Files>> by_path;
+
+    struct Registration {
+        std::shared_ptr<PinRegistry> registry;
+        std::string path;
+        std::shared_ptr<Files> files;
+
+        ~Registration() {
+            std::lock_guard lock(registry->mutex);
+            auto [first, last] = registry->by_path.equal_range(path);
+            for (; first != last; ++first) {
+                if (first->second == files) {
+                    registry->by_path.erase(first);
+                    return;
+                }
+            }
+        }
+    };
+};
+
+std::shared_ptr<void>
+TextColumnCache::PinFiles(
+    OpContext& ctx,
+    const std::string& local_root,
+    const std::string& lob_base_path,
+    std::shared_ptr<arrow::fs::FileSystem> fs,
+    const std::shared_ptr<const milvus_storage::api::Properties>& properties,
+    std::unordered_set<std::string> file_ids) {
+    if (file_ids.empty()) {
+        return {};
+    }
+    auto files = std::make_shared<PinRegistry::Files>();
+    files->directory = storage::LocalDirectory::CreateOwned(
+        local_root, "text-pin-XXXXXX", "TEXT pin");
+    files->ids = std::move(file_ids);
+    auto local = std::make_shared<arrow::fs::LocalFileSystem>();
+    auto& manager = cachinglayer::Manager::GetInstance();
+    milvus_storage::lob_column::LobColumnConfig config;
+    config.lob_base_path = files->directory->Path();
+    config.properties = properties;
+    auto check = [](const arrow::Status& status) {
+        if (!status.ok()) {
+            throw milvus_storage::ToSegcoreError(status);
+        }
+    };
+    for (const auto& id : files->ids) {
+        using milvus_storage::lob_column::BuildLOBFilePath;
+        auto input = fs->OpenInputFile(BuildLOBFilePath(lob_base_path, id));
+        check(input.status());
+        auto size = (*input)->GetSize();
+        check(size.status());
+        AssertInfo(*size > 0, "empty TEXT LOB file");
+        const cachinglayer::ResourceUsage usage{0, *size};
+        if (manager.isEvictionEnabled()) {
+            if (!manager.ReserveLoadingResourceWithTimeout(
+                    usage, std::chrono::milliseconds(0))) {
+                ThrowInfo(InsufficientResource,
+                          "cannot reserve {} bytes for TEXT",
+                          *size);
+            }
+            auto release = folly::makeGuard(
+                [&] { manager.ReleaseLoadingResource(usage); });
+            manager.ChargeLoadedResource(usage);
+            files->charged += *size;
+        }
+        const auto path = BuildLOBFilePath(config.lob_base_path, id);
+        check(local->CreateDir(
+            std::filesystem::path(path).parent_path().string(), true));
+        auto output = local->OpenOutputStream(path);
+        check(output.status());
+        int64_t remaining = *size;
+        while (remaining > 0) {
+            if (ctx.cancellation_token.isCancellationRequested()) {
+                ThrowInfo(FollyCancel, "TEXT pin cancelled");
+            }
+            auto bytes = (*input)->Read(std::min<int64_t>(remaining, 4 << 20));
+            check(bytes.status());
+            if ((*bytes)->size() == 0) {
+                ThrowInfo(FileReadFailed, "short read while pinning TEXT");
+            }
+            check((*output)->Write((*bytes)->data(), (*bytes)->size()));
+            remaining -= (*bytes)->size();
+        }
+        check((*output)->Close());
+    }
+    auto reader = reader_factory_(std::move(local), config);
+    check(reader.status());
+    files->reader =
+        std::make_shared<CachedTextLobReader>(std::move(reader).ValueOrDie());
+    auto registration = std::make_shared<PinRegistry::Registration>(
+        pins_, lob_base_path, files);
+    std::lock_guard lock(pins_->mutex);
+    pins_->by_path.emplace(lob_base_path, files);
+    return registration;
+}
+
+std::shared_ptr<CachedTextLobReader>
+TextColumnCache::ReaderForBatch(
+    const std::string& path,
+    const std::shared_ptr<arrow::fs::FileSystem>& fs,
+    const std::shared_ptr<const milvus_storage::api::Properties>& properties,
+    const std::vector<milvus_storage::lob_column::EncodedRef>& refs) {
+    using namespace milvus_storage::lob_column;
+    {
+        std::lock_guard lock(pins_->mutex);
+        auto [first, last] = pins_->by_path.equal_range(path);
+        for (; first != last; ++first) {
+            auto& files = first->second;
+            if (std::all_of(refs.begin(), refs.end(), [&](const auto& ref) {
+                    return ref.size == LOB_REFERENCE_SIZE &&
+                           files->ids.contains(
+                               DecodeLOBReference(ref.data).file_id);
+                })) {
+                // Aliasing keeps both the reader and its directory alive
+                // through completion, even when an unpin races the read.
+                return {files, files->reader.get()};
+            }
+        }
+    }
+    return GetOrCreateReader(path, fs, properties);
+}
+
 TextColumnCache::TextColumnCache(const TextColumnCacheConfig& config)
     : TextColumnCache(config, DefaultTextLobReaderFactory) {
 }
 
 TextColumnCache::TextColumnCache(const TextColumnCacheConfig& config,
                                  TextLobReaderFactory reader_factory)
-    : config_(config),
+    : pins_(std::make_shared<PinRegistry>()),
+      config_(config),
       reader_factory_(std::move(reader_factory)),
       reader_cache_(config.max_file_readers) {
 }
@@ -198,7 +352,8 @@ TextColumnCache::ReadBatchViewsAsync(
     }
 
     if (!pending_refs.empty()) {
-        auto cached_reader = GetOrCreateReader(lob_base_path, fs, properties);
+        auto cached_reader =
+            ReaderForBatch(lob_base_path, fs, properties, pending_refs);
         auto future =
             ReadLobBatchAsync<true>(cached_reader, pending_refs, lob_base_path);
         if (pending_refs.size() == encoded_refs.size()) {
@@ -259,7 +414,8 @@ TextColumnCache::ReadBatch(
     }
 
     if (!pending_refs.empty()) {
-        auto cached_reader = GetOrCreateReader(lob_base_path, fs, properties);
+        auto cached_reader =
+            ReaderForBatch(lob_base_path, fs, properties, pending_refs);
 
         auto texts = cachinglayer::SemiInlineGet(
             ReadLobBatchAsync(cached_reader, pending_refs, lob_base_path));
@@ -304,7 +460,8 @@ TextColumnCache::ReadBatchInto(
     }
 
     if (!pending_refs.empty()) {
-        auto cached_reader = GetOrCreateReader(lob_base_path, fs, properties);
+        auto cached_reader =
+            ReaderForBatch(lob_base_path, fs, properties, pending_refs);
 
         auto texts = cachinglayer::SemiInlineGet(
             ReadLobBatchAsync(cached_reader, pending_refs, lob_base_path));

@@ -165,11 +165,13 @@ func TestEstimateSegmentFinalResourceUsesBinlogStatsAndTieredRatio(t *testing.T)
 	for _, test := range []struct {
 		name           string
 		tieredEnabled  bool
+		cacheOnly      bool
 		expectedMemory uint64
 		expectedDisk   uint64
 	}{
 		{name: "disabled uses full evictable resource", expectedMemory: 778, expectedDisk: 310},
 		{name: "enabled applies cache ratios", tieredEnabled: true, expectedMemory: 484, expectedDisk: 78},
+		{name: "pin probes full cache in addition to regular admission", tieredEnabled: true, cacheOnly: true, expectedMemory: 588, expectedDisk: 310},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			usage, err := EstimateSegmentFinalResource(context.Background(), schema, loadInfo, SegmentFinalEstimateOptions{
@@ -177,6 +179,7 @@ func TestEstimateSegmentFinalResourceUsesBinlogStatsAndTieredRatio(t *testing.T)
 				MmapScalarField:                    false,
 				MmapJSONStats:                      true,
 				TieredEvictionEnabled:              test.tieredEnabled,
+				CacheOnly:                          test.cacheOnly,
 				TieredEvictableMemoryCacheRatio:    0.5,
 				TieredEvictableDiskCacheRatio:      0.25,
 				DeltaDataExpansionFactor:           2,

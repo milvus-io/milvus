@@ -22,6 +22,8 @@ type DataViewRefProvider = qviews.DataViewRefProvider
 // LoadInfoRefProvider protects immutable requirements until final durable View
 // removal. Acquisition may perform synchronization and runs outside manager locks.
 type LoadInfoRefProvider interface {
+	// RequiresPin only reads immutable metadata. It must not wait for I/O.
+	RequiresPin(int64, uint64) bool
 	AcquireLoadInfo(context.Context, int64, uint64) (func(), error)
 }
 
@@ -202,6 +204,9 @@ func RecoverShardViewManager(
 				m.abortRecovery()
 				return nil, err
 			}
+			if view.Meta.GetPin() && !m.loadInfoRefs.RequiresPin(view.Meta.CollectionId, view.Meta.LoadInfoVersion) {
+				sm.revokeCachePin()
+			}
 		}
 		if ref != nil {
 			allMissing = false
@@ -270,6 +275,9 @@ func (m *ShardViewManager) statsLocked() *ShardStats {
 	for _, sm := range m.views {
 		for _, node := range sm.View().GetQueryNode() {
 			resident[node.GetNodeId()] = struct{}{}
+		}
+		if sm.View().GetMeta().GetPin() && (stats.Pin == nil || sm.Version().GT(stats.Pin.Version)) {
+			stats.Pin = sm.pinProgress()
 		}
 		baseState, ok := segmentStateFromViewState(sm.State())
 		if !ok {
@@ -536,6 +544,11 @@ func (m *ShardViewManager) addPreparing(ctx context.Context, builder *qviews.Que
 	if source != nil {
 		// Recover the latest placement without waiting for its failed nodes.
 		m.prepareBackoff.notBefore = time.Time{}
+	}
+	// Serialize the final check with revokeCachePins. An unpin may have
+	// committed while the exact-version references were being acquired.
+	if m.loadInfoRefs != nil {
+		view.Meta.Pin = m.loadInfoRefs.RequiresPin(view.Meta.CollectionId, view.Meta.LoadInfoVersion)
 	}
 	qv := m.nextQueryVersion(newDV)
 	builder.SetQueryVersion(qv)
@@ -887,6 +900,12 @@ func (m *ShardViewManager) makeOnSyncResponse(version qviews.QueryViewVersion, t
 			return true // view already removed, stop tracking
 		}
 
+		if sm.pinRevoked && target.State() == qviews.QueryViewStatePreparing {
+			if qn, ok := resp.(*qviews.QueryViewAtQueryNode); ok && qn.ViewOfQueryNode().GetPinReady() {
+				m.mu.Unlock()
+				return false // Stale response to the superseded pin push.
+			}
+		}
 		before := sm.State()
 		resourceProgress := sm.reportMakesProgress(resp)
 		sm.OnNodeStateReported(resp)

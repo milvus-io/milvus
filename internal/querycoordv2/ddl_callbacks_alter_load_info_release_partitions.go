@@ -25,6 +25,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -42,6 +43,9 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForReleasePartitions(ctx co
 	}
 
 	currentLoadConfig := s.getCurrentLoadConfig(ctx, req.GetCollectionID())
+	if currentLoadConfig.Pinned {
+		return false, merr.WrapErrParameterInvalidMsg("unpin the collection before releasing partitions")
+	}
 	if currentLoadConfig.Collection == nil {
 		// A previous full release may still be cleaning up its views.
 		return true, s.waitQueryViewsReleased(ctx, req.GetCollectionID())

@@ -29,7 +29,7 @@ import (
 var errReleaseCollectionNotLoaded = errors.New("release collection not loaded")
 
 // broadcastDropLoadConfigCollectionV2ForReleaseCollection broadcasts the drop load config message for release collection.
-func (s *Server) broadcastDropLoadConfigCollectionV2ForReleaseCollection(ctx context.Context, req *querypb.ReleaseCollectionRequest, onlyIfAutoLoaded bool) (released bool, err error) {
+func (s *Server) broadcastDropLoadConfigCollectionV2ForReleaseCollection(ctx context.Context, req *querypb.ReleaseCollectionRequest, automatic *releaseCandidate) (released bool, err error) {
 	broadcaster, err := s.startBroadcastWithCollectionIDLock(ctx, req.GetCollectionID())
 	if err != nil {
 		return false, err
@@ -38,7 +38,8 @@ func (s *Server) broadcastDropLoadConfigCollectionV2ForReleaseCollection(ctx con
 
 	// A manual load or release may have finished before we acquired the lock.
 	cfg := s.qviewsRuntime.loadConfigStore.GetConfig(req.GetCollectionID())
-	if onlyIfAutoLoaded && (cfg == nil || !cfg.AutoLoad) {
+	// A queued idle or pressure release may predate a pin/unpin cycle.
+	if automatic != nil && (cfg == nil || !cfg.AutoLoad || cfg.Pinned() || automatic.configVersion != cfg.Version) {
 		return false, nil
 	}
 

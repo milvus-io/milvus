@@ -63,5 +63,13 @@ func (c *Server) startBroadcastWithCollectionIDLock(ctx context.Context, collect
 	if err != nil {
 		return nil, merr.Wrap(err, "failed to start broadcast with collection lock")
 	}
+	current, err := c.meta.GetCollectionInfo(collectionID)
+	if err != nil || current.DatabaseName != coll.DatabaseName || current.Schema.GetName() != coll.Schema.GetName() {
+		broadcaster.Close()
+		if err != nil {
+			return nil, err
+		}
+		return nil, merr.WrapErrServiceNotReadyMsg("collection %d was renamed during load configuration", collectionID)
+	}
 	return broadcaster, nil
 }

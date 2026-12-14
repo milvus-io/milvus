@@ -3,10 +3,12 @@ package qnview
 import (
 	"context"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -46,6 +48,18 @@ type TransformRegistration interface {
 // physical segment load is submitted.
 type QueryViewCollectionRuntimeManager interface {
 	Acquire(ctx context.Context, view *qviews.QueryViewAtQueryNode) (guard CollectionRuntimeGuard, retryable bool, err error)
+}
+
+// WithPinMmap selects file-backed storage only in the private load plan.
+// The native index capability check still decides support for each family.
+func WithPinMmap(params []*commonpb.KeyValuePair) []*commonpb.KeyValuePair {
+	result := make([]*commonpb.KeyValuePair, 0, len(params)+1)
+	for _, kv := range params {
+		if kv.GetKey() != common.MmapEnabledKey {
+			result = append(result, kv)
+		}
+	}
+	return append(result, &commonpb.KeyValuePair{Key: common.MmapEnabledKey, Value: "true"})
 }
 
 // CollectionRuntimeGuard releases a QueryView-scoped collection runtime pin.

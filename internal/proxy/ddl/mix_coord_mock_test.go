@@ -1593,6 +1593,10 @@ func (coord *MixCoordMock) ReleasePartitions(ctx context.Context, in *querypb.Re
 	return merr.Success(), nil
 }
 
+func (coord *MixCoordMock) CollectionPin(ctx context.Context, in *querypb.CollectionPinRequest, opts ...grpc.CallOption) (*querypb.CollectionPinResponse, error) {
+	return &querypb.CollectionPinResponse{Status: merr.Status(merr.ErrServiceUnimplemented)}, nil
+}
+
 func (coord *MixCoordMock) LoadCollection(ctx context.Context, in *querypb.LoadCollectionRequest, opts ...grpc.CallOption) (*commonpb.Status, error) {
 	return merr.Success(), nil
 }

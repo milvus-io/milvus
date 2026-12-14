@@ -25,7 +25,13 @@ import (
 
 // alterLoadConfigV2AckCallback is called when the put load config message is acknowledged
 func (s *Server) alterLoadConfigV2AckCallback(ctx context.Context, result message.BroadcastResultAlterLoadConfigMessageV2) error {
-	return s.applyLoadConfig(ctx, result.Message.Header())
+	if err := s.qviewsRuntime.loadManager.UpdateLoadConfig(ctx, result); err != nil {
+		return err
+	}
+	if pin := result.Message.MustBody().GetPin(); pin != nil && (pin.GetExpired() || pin.GetDurationMs() == 0) {
+		s.qviewsRuntime.shardViewRegistry.RevokeCachePins(result.Message.Header().GetCollectionId())
+	}
+	return nil
 }
 
 // applyLoadConfig is shared by AlterLoadConfig and CreatePartition callbacks.

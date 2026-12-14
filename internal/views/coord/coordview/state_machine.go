@@ -5,6 +5,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // CoordQueryViewStateMachine manages the lifecycle state machine of a single
@@ -36,6 +37,8 @@ type CoordQueryViewStateMachine struct {
 	// Per-QN ready segment IDs reported during Preparing.
 	// Used by Balancer/Manager for progress tracking and decision-making.
 	qnReadySegments map[int64][]int64
+	pinErrors       map[int64]int32
+	pinRevoked      bool
 
 	// Pending external effects, atomically drained through ShardViewManager by
 	// the Coordinator flush scheduler.
@@ -125,8 +128,12 @@ func RecoverCoordQueryViewStateMachineWithRef(view *viewpb.QueryViewOfShard, ref
 		// Already persisted; re-push to all nodes.
 		sm.pending.Sync = sm.syncViewsForState(qviews.QueryViewStatePreparing)
 	case qviews.QueryViewStateUp:
-		// Active view; no re-push needed. Up is persisted precisely to
-		// avoid unnecessary Coord↔node communication on recovery.
+		// An Up record proves placement, never local residency. Ask the
+		// QueryNodes (the first target is the StreamingNode) for fresh
+		// evidence after a coordinator restart.
+		if view.GetMeta().GetPin() {
+			sm.pending.Sync = sm.syncViewsForState(qviews.QueryViewStatePreparing)[1:]
+		}
 	case qviews.QueryViewStateDown:
 		// Re-push Down to SN.
 		sm.pending.Sync = sm.syncViewsForState(qviews.QueryViewStateDown)
@@ -257,6 +264,12 @@ func (sm *CoordQueryViewStateMachine) OnQueryNodeLost(node qviews.QueryNode) {
 		return
 	}
 
+	if sm.view.GetMeta().GetPin() {
+		// The serving lease belongs to the normal handoff protocol, but
+		// evidence of cache residency dies with the owner.
+		sm.qnStates[node.ID] = qviews.QueryViewStateNil
+		delete(sm.qnReadySegments, node.ID)
+	}
 	switch sm.state {
 	case qviews.QueryViewStatePreparing:
 		sm.transitionToUnrecoverable()
@@ -428,6 +441,9 @@ func (sm *CoordQueryViewStateMachine) syncViewsForState(state qviews.QueryViewSt
 
 	meta := proto.Clone(sm.view.Meta).(*viewpb.QueryViewMeta)
 	meta.State = viewpb.QueryViewState(state)
+	if sm.pinRevoked {
+		meta.Pin = false
+	}
 
 	cap := 1
 	if includeQN {
@@ -446,6 +462,9 @@ func (sm *CoordQueryViewStateMachine) syncViewsForState(state qviews.QueryViewSt
 func (sm *CoordQueryViewStateMachine) updateNodeState(report qviews.QueryViewAtWorkNode) {
 	switch n := report.WorkNode().(type) {
 	case qviews.QueryNode:
+		if _, assigned := sm.qnStates[n.ID]; !assigned {
+			return
+		}
 		sm.qnStates[n.ID] = report.State()
 		sm.updateQNReadySegments(n.ID, report)
 	case qviews.StreamingNode:
@@ -457,6 +476,25 @@ func (sm *CoordQueryViewStateMachine) updateQNReadySegments(nodeID int64, report
 	qnReport, ok := report.(*qviews.QueryViewAtQueryNode)
 	if !ok {
 		return
+	}
+	if sm.view.GetMeta().GetPin() && !sm.pinRevoked {
+		ack := qnReport.ViewOfQueryNode()
+		code := ack.GetPinErrorCode()
+		if report.State() == qviews.QueryViewStateReady && !ack.GetPinReady() {
+			// Legacy followers can echo unknown plan fields. They cannot
+			// acknowledge a resource they did not acquire.
+			code = merr.Code(merr.ErrServiceUnimplemented)
+		} else if ack.GetPinReady() && !sm.matchesPinAssignment(ack) {
+			code = merr.Code(merr.ErrDataIntegrity)
+		}
+		if code != 0 {
+			if sm.pinErrors == nil {
+				sm.pinErrors = make(map[int64]int32)
+			}
+			sm.pinErrors[nodeID] = code
+		} else if ack.GetPinReady() {
+			delete(sm.pinErrors, nodeID)
+		}
 	}
 	var readySegs []int64
 	for _, p := range qnReport.ViewOfQueryNode().Partitions {
@@ -472,6 +510,9 @@ func (sm *CoordQueryViewStateMachine) isSNReport(report qviews.QueryViewAtWorkNo
 
 // allNodesReady returns true when SN is Ready or Up (recovery) and all QNs are Ready.
 func (sm *CoordQueryViewStateMachine) allNodesReady() bool {
+	if len(sm.pinErrors) > 0 {
+		return false
+	}
 	if sm.snState != qviews.QueryViewStateReady && sm.snState != qviews.QueryViewStateUp {
 		return false
 	}

@@ -29,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querycoordv2/job"
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	"github.com/milvus-io/milvus/internal/querycoordv2/utils"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -48,6 +49,14 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForLoadCollection(ctx conte
 	}
 	defer broadcaster.Close()
 
+	// A queued auto-load must preserve the pin's original load policy.
+	if autoLoad && s.qviewsRuntime.loadConfigStore.GetConfig(req.GetCollectionID()).Pinned() {
+		return nil
+	}
+	return s.broadcastLoadLocked(ctx, broadcaster, autoLoad, req, nil)
+}
+
+func (s *Server) broadcastLoadLocked(ctx context.Context, broadcaster broadcaster.BroadcastAPI, autoLoad bool, req *querypb.LoadCollectionRequest, pin *viewpb.CollectionPin) error {
 	// double check if the collection is already dropped
 	coll, err := s.meta.GetCollectionInfo(req.GetCollectionID())
 	if err != nil {
@@ -129,6 +138,7 @@ func (s *Server) broadcastAlterLoadConfigCollectionV2ForLoadCollection(ctx conte
 
 	currentLoadConfig := s.qviewsRuntime.loadConfigStore.GetConfig(req.GetCollectionID())
 	msg, err := s.generateAlterLoadConfigMessageForLoadCollection(ctx, coll, currentLoadConfig, qviewsExpectedLoadConfig{
+		Pin:                      pin,
 		PartitionIDs:             partitionIDs,
 		ReplicaNumber:            expectedReplicasNumber,
 		FieldIndexID:             req.GetFieldIndexID(),
@@ -218,6 +228,7 @@ func getClusterLevelLoadConfigForForceOverride() (int32, []string, bool) {
 }
 
 type qviewsExpectedLoadConfig struct {
+	Pin                      *viewpb.CollectionPin
 	AutoLoad                 bool
 	PartitionIDs             []int64
 	ReplicaNumber            map[string]int
@@ -247,12 +258,12 @@ func (s *Server) generateAlterLoadConfigMessageForLoadCollection(
 		UserSpecifiedReplicaMode: expected.UserSpecifiedReplicaMode,
 		AutoLoad:                 expected.AutoLoad,
 	}
-	if proto.Equal(loadConfigIntoAlterLoadConfigHeader(current), header) {
+	if expected.Pin == nil && proto.Equal(loadConfigIntoAlterLoadConfigHeader(current), header) {
 		return nil, nil
 	}
 	return message.NewAlterLoadConfigMessageBuilderV2().
 		WithHeader(header).
-		WithBody(&messagespb.AlterLoadConfigMessageBody{}).
+		WithBody(&messagespb.AlterLoadConfigMessageBody{Pin: expected.Pin}).
 		WithControlChannelBroadcast().
 		MustBuildBroadcast(), nil
 }
@@ -367,6 +378,7 @@ func qviewsCurrentLoadConfig(cfg *loadmgr.LoadConfig) job.CurrentLoadConfig {
 	}
 	current.Collection = &meta.Collection{CollectionLoadInfo: info}
 	current.AutoLoad = cfg.AutoLoad
+	current.Pinned = cfg.Pinned()
 	for _, id := range cfg.PartitionIDs {
 		current.Partitions[id] = &meta.Partition{PartitionLoadInfo: &querypb.PartitionLoadInfo{CollectionID: cfg.CollectionID, PartitionID: id, Status: querypb.LoadStatus_Loaded}}
 	}

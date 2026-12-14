@@ -12,6 +12,7 @@ import "internal.proto";
 import "milvus.proto";
 import "msg.proto";
 import "rg.proto";
+import "view.proto";
 import "google/protobuf/field_mask.proto";
 
 // Message is the basic unit of communication between publisher and consumer.
@@ -517,6 +518,8 @@ message AlterLoadConfigMessageHeader {
 
 // AlterLoadConfigMessageBody is the body of alter load config message.
 message AlterLoadConfigMessageBody {
+    // Absence preserves any pin across ordinary load configuration changes.
+    view.CollectionPin pin = 1;
 }
 
 // LoadFieldConfig is the config to load fields.

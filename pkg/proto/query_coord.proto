@@ -16,6 +16,7 @@ import "data_coord.proto";
 import "index_coord.proto";
 
 service QueryCoord {
+    rpc CollectionPin(CollectionPinRequest) returns (CollectionPinResponse) {}
     rpc GetQueryViewLoadInfo(GetQueryViewLoadInfoRequest) returns (GetQueryViewLoadInfoResponse) {}
     rpc ShowLoadCollections(ShowCollectionsRequest)
         returns (ShowCollectionsResponse) {
@@ -1256,6 +1257,28 @@ message ListLoadedSegmentsRequest {
 message ListLoadedSegmentsResponse {
     common.Status status = 1;
     repeated int64 segmentIDs = 2;
+}
+
+message CollectionPinRequest {
+    enum Action {
+        Get = 0;
+        Pin = 1;
+        Unpin = 2;
+    }
+    common.MsgBase base = 1;
+    int64 collectionID = 2;
+    Action action = 3;
+    int64 duration_ms = 4;
+}
+
+message CollectionPinResponse {
+    common.Status status = 1;
+    string state = 2;
+    int32 progress = 3;
+    int64 duration_ms = 4;
+    int64 ready_at_unix_ms = 5;
+    int64 expires_at_unix_ms = 6;
+    int32 error_code = 7;
 }
 
 message GetQueryViewLoadInfoRequest {

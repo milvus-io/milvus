@@ -16,6 +16,7 @@ type LoadConfig struct {
 	// Changing only this source publishes a new snapshot at the same Version;
 	// it affects future View priorities without rebuilding existing Views.
 	AutoLoad bool
+	Pin      *viewpb.CollectionPin
 	// Version identifies immutable resource requirements, not every metadata
 	// publication. Use snapshot identity to detect an AutoLoad-only change.
 	Version                  uint64
@@ -36,6 +37,19 @@ type ReplicaAssignment struct {
 	Priority      commonpb.LoadPriority
 }
 
+// Pinned is a resource requirement. Only a committed transition can change
+// it, even when an expiry is due but the broadcast is still in flight.
+func (c *LoadConfig) Pinned() bool {
+	return c != nil && c.Pin.GetDurationMs() != 0 && !c.Pin.GetExpired()
+}
+
+func (c *LoadConfig) PinDeadline() int64 {
+	if c == nil || c.Pin.GetDurationMs() <= 0 || c.Pin.GetReadyAtUnixMs() == 0 {
+		return 0
+	}
+	return c.Pin.ReadyAtUnixMs + c.Pin.DurationMs
+}
+
 // Clone returns a deep copy of the LoadConfig. Safe for external mutation.
 func (c *LoadConfig) Clone() *LoadConfig {
 	if c == nil {
@@ -47,6 +61,7 @@ func (c *LoadConfig) Clone() *LoadConfig {
 		CollectionID:             c.CollectionID,
 		UserSpecifiedReplicaMode: c.UserSpecifiedReplicaMode,
 		AutoLoad:                 c.AutoLoad,
+		Pin:                      proto.Clone(c.Pin).(*viewpb.CollectionPin),
 		RequiredFields:           cloneFieldConfigs(c.RequiredFields),
 	}
 	if len(c.PartitionIDs) > 0 {
@@ -107,6 +122,7 @@ func buildFromPersisted(info *viewpb.CollectionLoadConfig) *LoadConfig {
 		Version: info.GetVersion(), DbID: info.GetDbID(), CollectionID: info.GetCollectionID(),
 		UserSpecifiedReplicaMode: info.GetUserSpecifiedReplicaMode(),
 		AutoLoad:                 info.GetAutoLoad(),
+		Pin:                      proto.Clone(info.GetPin()).(*viewpb.CollectionPin),
 		RequiredFields:           cloneFieldConfigs(info.GetRequiredFields()),
 		LoadFields:               cloneFieldConfigs(info.GetPreloadFields()),
 		PartitionIDs:             append([]int64(nil), info.GetPartitionIds()...),
@@ -127,6 +143,7 @@ func (c *LoadConfig) toCollectionLoadConfigProto() *viewpb.CollectionLoadConfig 
 		DbID:                     c.DbID,
 		UserSpecifiedReplicaMode: c.UserSpecifiedReplicaMode,
 		AutoLoad:                 c.AutoLoad,
+		Pin:                      proto.Clone(c.Pin).(*viewpb.CollectionPin),
 		RequiredFields:           cloneFieldConfigs(c.RequiredFields),
 		PartitionIds:             append([]int64(nil), c.PartitionIDs...),
 	}
