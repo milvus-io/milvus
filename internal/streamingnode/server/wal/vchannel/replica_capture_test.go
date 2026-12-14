@@ -55,8 +55,10 @@ func mockReplicaCaptureSource(t *testing.T) *replicaCaptureSource {
 }
 
 func replicaCaptureMeta(vc string, version int64) *viewpb.QueryViewMeta {
-	return &viewpb.QueryViewMeta{CollectionId: 1, Vchannel: vc, SchemaVersion: 1,
-		Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: version}}}
+	return &viewpb.QueryViewMeta{
+		CollectionId: 1, Vchannel: vc, SchemaVersion: 1,
+		Version: &viewpb.QueryViewVersion{DataVersion: &viewpb.DataVersion{StreamingVersion: version}},
+	}
 }
 
 type replicaCaptureResult struct {

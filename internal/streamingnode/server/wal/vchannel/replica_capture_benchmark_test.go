@@ -340,8 +340,10 @@ func (f *captureFixture) addCatalogRows(b *testing.B, id int64, name string) {
 			{FieldID: 101, Name: "embedding", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: "dim", Value: "1024"}}},
 		}}
 		for i := int64(2); i < 15+int64(version); i++ {
-			schema.Fields = append(schema.Fields, &schemapb.FieldSchema{FieldID: 100 + i, Name: fmt.Sprintf("attribute_%d", i), DataType: schemapb.DataType_VarChar,
-				Nullable: true, TypeParams: []*commonpb.KeyValuePair{{Key: "max_length", Value: "512"}}})
+			schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
+				FieldID: 100 + i, Name: fmt.Sprintf("attribute_%d", i), DataType: schemapb.DataType_VarChar,
+				Nullable: true, TypeParams: []*commonpb.KeyValuePair{{Key: "max_length", Value: "512"}},
+			})
 		}
 		tick := uint64(10 + 10*version)
 		f.add(b, fmt.Sprintf("%s%s/%s/%d", captureVC, name, sncatalog.DirectorySchema, tick), &streamingpb.CollectionSchemaOfVChannel{

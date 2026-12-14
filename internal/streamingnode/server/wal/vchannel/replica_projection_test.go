@@ -71,8 +71,10 @@ func TestReplicaCaptureReadSchema(t *testing.T) {
 		version int32
 		wantErr error
 	}{
-		{"v1", 1, nil}, {"v2", 1, nil},
-		{"v1", 2, nil}, {"v2", 2, merr.ErrServiceNotReady},
+		{"v1", 1, nil},
+		{"v2", 1, nil},
+		{"v1", 2, nil},
+		{"v2", 2, merr.ErrServiceNotReady},
 	}
 	var wg sync.WaitGroup
 	errs := make([]error, len(requests))
@@ -134,8 +136,10 @@ func TestReplicaCaptureIDFAndGrowingRefresh(t *testing.T) {
 			WithBody(&message.CreateSegmentMessageBody{}).MustBuildMutable().WithTimeTick(32).IntoImmutableMessage(walimplstest.NewTestMessageID(32)),
 		message.NewDeleteMessageBuilderV1().WithVChannel("v1").
 			WithHeader(&message.DeleteMessageHeader{CollectionId: 1, Rows: 1}).
-			WithBody(&msgpb.DeleteRequest{Base: &commonpb.MsgBase{MsgType: commonpb.MsgType_Delete}, CollectionID: 1, PartitionID: 10, Timestamps: []uint64{35},
-				PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{7}}}}}).
+			WithBody(&msgpb.DeleteRequest{
+				Base: &commonpb.MsgBase{MsgType: commonpb.MsgType_Delete}, CollectionID: 1, PartitionID: 10, Timestamps: []uint64{35},
+				PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{7}}}},
+			}).
 			MustBuildMutable().WithTimeTick(35).WithLastConfirmedUseMessageID().IntoImmutableMessage(walimplstest.NewTestMessageID(35)),
 	}
 	q.buffer.Observe(tail, 40)
