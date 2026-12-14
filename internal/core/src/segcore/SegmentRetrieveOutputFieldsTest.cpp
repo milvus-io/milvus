@@ -27,6 +27,7 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -576,6 +577,25 @@ TEST_P(RetrieveOutputFieldsPKTest, RetrieveByOffsetsUsesParallelFieldReads) {
 
 TEST_F(RetrieveOutputFieldsTest, OrderedArrowPreflightRejectsSizeOverflow) {
     const auto large = schema->AddDebugField("large", DataType::VARCHAR);
+    auto wire = schema->ToProto();
+    wire.set_external_source("s3://bucket/data");
+    wire.set_external_spec(R"({"format":"parquet"})");
+    auto* mode = wire.add_properties();
+    mode->set_key("external.no_raw_data_mode");
+    mode->set_value("true");
+    for (auto& field : *wire.mutable_fields()) {
+        field.set_external_field(field.name());
+    }
+    auto* locator = wire.add_fields();
+    locator->set_fieldid(large.get() + 1);
+    locator->set_name("__source_location__");
+    locator->set_data_type(proto::schema::VarChar);
+    auto* length = locator->add_type_params();
+    length->set_key("max_length");
+    length->set_value(std::to_string(SOURCE_LOCATION_MAX_LENGTH));
+    schema = Schema::ParseFrom(wire);
+    segment = std::make_unique<InstrumentedRetrieveSegment>(schema);
+    plan = std::make_unique<query::RetrievePlan>(schema);
     segment->set_field_avg_size(large, 1, std::numeric_limits<int64_t>::max());
     segment->before_fetch = [](FieldId, milvus::OpContext*) {
         ADD_FAILURE() << "unexpected output read after overflowing the budget";

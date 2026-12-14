@@ -280,7 +280,7 @@ PhyCompareFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
     auto input = context.get_offset_input();
     SetHasOffsetInput((input != nullptr));
     const auto* segment = segment_chunk_reader_.segment_;
-    if (segment->type() == SegmentType::Sealed) {
+    if (is_no_raw_data_mode_ && segment->type() == SegmentType::Sealed) {
         if (!left_use_index_data_ && !segment->HasFieldData(left_field_)) {
             segcore::ThrowIfNoRawDataExternalField(*segment, left_field_);
         }

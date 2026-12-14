@@ -2572,7 +2572,7 @@ func (s *Server) BatchUpdateManifest(ctx context.Context, req *datapb.BatchUpdat
 	for _, item := range req.GetItems() {
 		seg := s.meta.GetSegment(ctx, item.GetSegmentId())
 		if seg == nil {
-			return merr.Status(merr.WrapErrSegmentNotFound(item.GetSegmentId())), nil
+			continue
 		}
 		if seg.GetCollectionID() != req.GetCollectionId() {
 			return merr.Status(merr.WrapErrParameterInvalidMsg("segment %d does not belong to collection %d", item.GetSegmentId(), req.GetCollectionId())), nil
@@ -2581,6 +2581,10 @@ func (s *Server) BatchUpdateManifest(ctx context.Context, req *datapb.BatchUpdat
 			SegmentId:       item.GetSegmentId(),
 			ManifestVersion: item.GetManifestVersion(),
 		})
+	}
+
+	if len(items) == 0 {
+		return merr.Success(), nil
 	}
 
 	if _, err := broadcaster.Broadcast(ctx, message.NewBatchUpdateManifestMessageBuilderV2().

@@ -6543,22 +6543,32 @@ func TestServer_BatchUpdateManifest(t *testing.T) {
 		collectionID               int64
 		segments                   []int64
 		startErr, sendErr, wantErr error
-		wantBroadcast              int
+		wantSegments               []int64
 	}{
 		{name: "unhealthy", state: commonpb.StateCode_Abnormal, collectionID: collectionID, wantErr: merr.ErrServiceNotReady},
 		{name: "missing collection", state: commonpb.StateCode_Healthy, collectionID: 300, wantErr: merr.ErrCollectionNotFound},
 		{name: "start broadcast fails", state: commonpb.StateCode_Healthy, collectionID: collectionID, startErr: merr.ErrServiceUnavailable, wantErr: merr.ErrServiceUnavailable},
-		{name: "broadcast fails", state: commonpb.StateCode_Healthy, collectionID: collectionID, segments: []int64{1}, sendErr: merr.ErrServiceUnavailable, wantErr: merr.ErrServiceUnavailable, wantBroadcast: 1},
-		{name: "missing segment", state: commonpb.StateCode_Healthy, collectionID: collectionID, segments: []int64{1, 99}, wantErr: merr.ErrSegmentNotFound},
+		{name: "broadcast fails", state: commonpb.StateCode_Healthy, collectionID: collectionID, segments: []int64{1}, sendErr: merr.ErrServiceUnavailable, wantErr: merr.ErrServiceUnavailable, wantSegments: []int64{1}},
+		{name: "partially missing", state: commonpb.StateCode_Healthy, collectionID: collectionID, segments: []int64{1, 99}, wantSegments: []int64{1}},
+		{name: "all missing", state: commonpb.StateCode_Healthy, collectionID: collectionID, segments: []int64{99}},
 		{name: "foreign segment", state: commonpb.StateCode_Healthy, collectionID: collectionID, segments: []int64{1, 3}, wantErr: merr.ErrParameterInvalid},
-		{name: "success", state: commonpb.StateCode_Healthy, collectionID: collectionID, segments: []int64{1, 2}, wantBroadcast: 1},
+		{name: "success", state: commonpb.StateCode_Healthy, collectionID: collectionID, segments: []int64{1, 2}, wantSegments: []int64{1, 2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server.stateCode.Store(tc.state)
 			api := &embeddedBroadcastAPI{}
 			defer mockey.Mock(broadcast.StartBroadcastWithResourceKeys).Return(api, tc.startErr).Build().UnPatch()
 			defer mockey.Mock((*embeddedBroadcastAPI).Close).Return().Build().UnPatch()
-			send := mockey.Mock((*embeddedBroadcastAPI).Broadcast).Return(&types2.BroadcastAppendResult{}, tc.sendErr).Build()
+			send := mockey.Mock((*embeddedBroadcastAPI).Broadcast).To(
+				func(_ *embeddedBroadcastAPI, _ context.Context, msg message.BroadcastMutableMessage) (*types2.BroadcastAppendResult, error) {
+					items := message.MustAsBroadcastBatchUpdateManifestMessageV2(msg).MustBody().GetItems()
+					require.Len(t, items, len(tc.wantSegments))
+					for i, item := range items {
+						require.Equal(t, tc.wantSegments[i], item.GetSegmentId())
+						require.EqualValues(t, 10, item.GetManifestVersion())
+					}
+					return &types2.BroadcastAppendResult{}, tc.sendErr
+				}).Build()
 			defer send.UnPatch()
 			req := &datapb.BatchUpdateManifestRequest{CollectionId: tc.collectionID}
 			for _, id := range tc.segments {
@@ -6566,7 +6576,7 @@ func TestServer_BatchUpdateManifest(t *testing.T) {
 			}
 			status, err := server.BatchUpdateManifest(t.Context(), req)
 			require.ErrorIs(t, merr.CheckRPCCall(status, err), tc.wantErr)
-			require.Equal(t, tc.wantBroadcast, send.Times())
+			require.Equal(t, lo.Ternary(len(tc.wantSegments) > 0, 1, 0), send.Times())
 		})
 	}
 }

@@ -906,8 +906,10 @@ func TestFrozenRefreshExternalSourceResolverWiring(t *testing.T) {
 
 	refreshMeta, err := externalrefresh.NewExternalCollectionRefreshMeta(t.Context(), s.meta.Catalog)
 	require.NoError(t, err)
-	s.externalCollectionRefreshMeta = refreshMeta
 	s.initExternalCollectionInspector(nil)
+	require.False(t, s.meta.HasActiveExternalRefresh(1))
+	s.externalCollectionRefreshMeta = refreshMeta
+	require.False(t, s.meta.HasActiveExternalRefresh(1))
 
 	const jobID int64 = 55
 	rotatedSpec := `{"format":"parquet","version":"rotated"}`
@@ -919,9 +921,11 @@ func TestFrozenRefreshExternalSourceResolverWiring(t *testing.T) {
 		State:          indexpb.JobState_JobStateInProgress,
 		StartTime:      time.Now().UnixMilli(),
 	}))
+	require.False(t, s.meta.HasActiveExternalRefresh(1))
 	applied, err := refreshMeta.BeginFrozenRefreshPrepare(jobID)
 	require.NoError(t, err)
 	require.True(t, applied)
+	require.True(t, s.meta.HasActiveExternalRefresh(1))
 
 	kept := noRawDataSegment(1)
 	removed := noRawDataSegment(2)
@@ -944,6 +948,7 @@ func TestFrozenRefreshExternalSourceResolverWiring(t *testing.T) {
 	applied, err = refreshMeta.MarkFrozenRefreshWaiting(jobID)
 	require.NoError(t, err)
 	require.True(t, applied)
+	require.True(t, s.meta.HasActiveExternalRefresh(1))
 	require.True(t, s.meta.FrozenRefreshBuildReady(1, coll.Schema))
 
 	src, spec, ok = s.meta.ResolveExternalSourceForBuild(candidate, coll.Schema)

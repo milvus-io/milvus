@@ -58,8 +58,7 @@ class ServingArtifactValidation {
 struct SealedIndexingEntry {
     MetricType metric_type_;
     index::CacheIndexBasePtr indexing_;
-    std::shared_ptr<ServingArtifactValidation> validation_ =
-        std::make_shared<ServingArtifactValidation>();
+    std::shared_ptr<ServingArtifactValidation> validation_ = nullptr;
 };
 
 using SealedIndexingEntryPtr = std::shared_ptr<SealedIndexingEntry>;

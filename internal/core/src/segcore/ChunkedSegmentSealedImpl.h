@@ -326,8 +326,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         Pin(milvus::OpContext* op_ctx) const;
 
         std::shared_ptr<cachinglayer::CacheSlot<index::TextMatchIndex>> slot;
-        std::shared_ptr<ServingArtifactValidation> validation =
-            std::make_shared<ServingArtifactValidation>();
+        std::shared_ptr<ServingArtifactValidation> validation = nullptr;
     };
 
     using TextIndexVariant =
@@ -1671,7 +1670,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     CaptureReaderSnapshot() const;
 
     static SealedIndexingEntryPtr
-    BuildVectorIndexEntry(const MetricType& metric_type,
+    BuildVectorIndexEntry(const Schema& schema,
+                          const MetricType& metric_type,
                           index::CacheIndexBasePtr indexing);
 
     static bool
@@ -1773,8 +1773,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                 RetireVectorIndexingLocked(field_id);
                 runtime_->vec_binlog_config.erase(field_id);
             }
-            runtime_->vector_indexings[field_id] =
-                BuildVectorIndexEntry(metric_type, std::move(indexing));
+            runtime_->vector_indexings[field_id] = BuildVectorIndexEntry(
+                *staged_state_->schema, metric_type, std::move(indexing));
         }
 
         void
@@ -1789,8 +1789,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
             const MetricType& metric_type,
             index::CacheIndexBasePtr indexing,
             std::unique_ptr<VecIndexConfig> binlog_config) {
-            runtime_->vector_indexings[field_id] =
-                BuildVectorIndexEntry(metric_type, std::move(indexing));
+            runtime_->vector_indexings[field_id] = BuildVectorIndexEntry(
+                *staged_state_->schema, metric_type, std::move(indexing));
             runtime_->vec_binlog_config[field_id] =
                 std::shared_ptr<const VecIndexConfig>(std::move(binlog_config));
         }
@@ -2270,6 +2270,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     TextIndexVariant
     BuildTextIndexFromFiles(
         milvus::OpContext* op_ctx,
+        const Schema& schema,
         const std::shared_ptr<proto::indexcgo::LoadTextIndexInfo>& info_proto,
         const SegmentLoadInfo& segment_load_info);
 

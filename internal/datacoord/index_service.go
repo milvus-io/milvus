@@ -75,6 +75,9 @@ func (s *Server) defaultIndexNameByID(schema *schemapb.CollectionSchema, fieldID
 }
 
 func (s *Server) getSchema(ctx context.Context, collID int64) (*schemapb.CollectionSchema, error) {
+	if s.broker == nil {
+		return nil, merr.WrapErrServiceNotReadyMsg("collection %d metadata is unavailable", collID)
+	}
 	resp, err := s.broker.DescribeCollectionInternal(ctx, collID)
 	if err := merr.CheckRPCCall(resp, err); err != nil {
 		return nil, err
@@ -1249,22 +1252,27 @@ func (s *Server) DropIndex(ctx context.Context, req *indexpb.DropIndexRequest) (
 	}
 	defer broadcaster.Close()
 
-	if s.broker == nil {
-		return merr.Status(merr.WrapErrServiceNotReadyMsg("collection %d metadata is unavailable", req.GetCollectionID())), nil
-	}
-	schema, err := s.getSchema(ctx, req.GetCollectionID())
-	if err != nil {
-		return merr.Status(err), nil
-	}
-	if err := typeutil.ValidateNoRawDataNotFrozen(schema, "drop index"); err != nil {
-		return merr.Status(err), nil
-	}
-
 	indexes := s.indexMeta.GetIndexesForCollection(req.GetCollectionID(), req.GetIndexName())
 	if len(indexes) == 0 {
 		mlog.Info(ctx, fmt.Sprintf("there is no index on collection: %d with the index name: %s", req.CollectionID, req.IndexName))
 		return merr.Success(), nil
 	}
+
+	var cachedColl *meta.CollectionInfo
+	if s.meta != nil && s.meta.Collections != nil {
+		cachedColl = s.meta.GetCollection(req.GetCollectionID())
+	}
+	var schema *schemapb.CollectionSchema
+	if cachedColl == nil || cachedColl.Schema == nil || typeutil.IsExternalCollectionNoRawDataMode(cachedColl.Schema) {
+		schema, err = s.getSchema(ctx, req.GetCollectionID())
+		if err != nil {
+			return merr.Status(err), nil
+		}
+		if err := typeutil.ValidateNoRawDataNotFrozen(schema, "drop index"); err != nil {
+			return merr.Status(err), nil
+		}
+	}
+
 	// we do not support drop vector index on loaded collection
 	loaded, err := isCollectionLoaded(ctx, s.mixCoord, req.GetCollectionID())
 	if err != nil {
@@ -1272,6 +1280,12 @@ func (s *Server) DropIndex(ctx context.Context, req *indexpb.DropIndexRequest) (
 		return merr.Status(err), nil
 	}
 	if loaded {
+		if schema == nil {
+			schema, err = s.getSchema(ctx, req.GetCollectionID())
+			if err != nil {
+				return merr.Status(err), nil
+			}
+		}
 		// check if there is any vector index to drop
 		for _, idx := range indexes {
 			field := typeutil.GetField(schema, idx.FieldID)
