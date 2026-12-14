@@ -28,6 +28,8 @@ import (
 	"go.etcd.io/etcd/api/v3/mvccpb"
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/pkg/v2/util/paramtable"
@@ -395,6 +397,74 @@ func TestSessionGoingStop_DeadlineAndCancellation(t *testing.T) {
 			}
 			require.Less(t, time.Since(started), time.Second)
 			require.Equal(t, 1, kv.putCalls)
+		})
+	}
+}
+
+type serverIDRetryKV struct {
+	clientv3.KV
+	getErr   error
+	getCalls int
+}
+
+type serverIDNoopTxn struct {
+	clientv3.Txn
+}
+
+func (t serverIDNoopTxn) If(...clientv3.Cmp) clientv3.Txn  { return t }
+func (t serverIDNoopTxn) Then(...clientv3.Op) clientv3.Txn { return t }
+func (t serverIDNoopTxn) Commit() (*clientv3.TxnResponse, error) {
+	return &clientv3.TxnResponse{Succeeded: true}, nil
+}
+
+func (k *serverIDRetryKV) Txn(context.Context) clientv3.Txn {
+	return serverIDNoopTxn{}
+}
+
+func (k *serverIDRetryKV) Get(context.Context, string, ...clientv3.OpOption) (*clientv3.GetResponse, error) {
+	k.getCalls++
+	if k.getCalls == 1 {
+		return nil, k.getErr
+	}
+	return &clientv3.GetResponse{
+		Count: 1,
+		Kvs:   []*mvccpb.KeyValue{{Value: []byte("7")}},
+	}, nil
+}
+
+func TestSessionGetServerID_RetriesServerTimeouts(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		err     error
+		retries bool
+	}{
+		{"grpc deadline exceeded", status.Error(codes.DeadlineExceeded, context.DeadlineExceeded.Error()), true},
+		{"etcd 3.5 unknown deadline", status.Error(codes.Unknown, context.DeadlineExceeded.Error()), true},
+		{"unmapped unknown error", status.Error(codes.Unknown, "other server error"), false},
+		{"permission denied", rpctypes.ErrPermissionDenied, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			kv := &serverIDRetryKV{getErr: tc.err}
+			cli := clientv3.NewCtxClient(ctx)
+			cli.KV = kv
+			defer cli.Close()
+			s := &Session{
+				ctx:               ctx,
+				etcdCli:           cli,
+				metaRoot:          "test",
+				sessionRetryTimes: 3,
+			}
+			id, err := s.getServerID()
+			if tc.retries {
+				require.NoError(t, err)
+				require.Equal(t, int64(7), id)
+				require.Equal(t, 2, kv.getCalls)
+			} else {
+				require.Error(t, err)
+				require.Equal(t, 1, kv.getCalls)
+			}
 		})
 	}
 }
