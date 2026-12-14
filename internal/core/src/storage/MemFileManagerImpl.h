@@ -18,6 +18,8 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
+#include <span>
 #include <string>
 #include <vector>
 #include <memory>
@@ -82,7 +84,9 @@ class MemFileManagerImpl : public FileManagerImpl {
     }
 
     std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>>
-    CacheOptFieldToMemory(const Config& config);
+    CacheOptFieldToMemory(
+        const Config& config,
+        std::optional<std::span<const bool>> vector_validity = std::nullopt);
 
     bool
     HasStructTextSource() const {
@@ -107,13 +111,19 @@ class MemFileManagerImpl : public FileManagerImpl {
         const std::optional<proto::schema::TypeSchema>& array_type);
 
     std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>>
-    cache_opt_field_memory(const Config& config);
+    cache_opt_field_memory(
+        const Config& config,
+        std::optional<std::span<const bool>> vector_validity);
 
     std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>>
-    cache_opt_field_memory_v2(const Config& config);
+    cache_opt_field_memory_v2(
+        const Config& config,
+        std::optional<std::span<const bool>> vector_validity);
 
     std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>>
-    cache_opt_field_memory_v3(const Config& config);
+    cache_opt_field_memory_v3(
+        const Config& config,
+        std::optional<std::span<const bool>> vector_validity);
 
  private:
     // remote file path

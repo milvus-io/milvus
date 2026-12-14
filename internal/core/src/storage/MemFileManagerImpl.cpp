@@ -19,6 +19,7 @@
 #include <atomic>
 #include <exception>
 #include <future>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -401,16 +402,40 @@ MemFileManagerImpl::cache_raw_data_to_memory_storage_v2(
 
 template <DataType T>
 std::vector<std::vector<uint32_t>>
-GetOptFieldIvfDataImpl(const std::vector<FieldDataPtr>& field_datas) {
+GetOptFieldIvfDataImpl(const std::vector<FieldDataPtr>& field_datas,
+                       std::optional<std::span<const bool>> vector_validity) {
+    if (field_datas.empty()) {
+        return {};
+    }
     using FieldDataT = DataTypeNativeOrVoid<T>;
     std::unordered_map<FieldDataT, std::vector<uint32_t>> mp;
-    uint32_t offset = 0;
+    // Scalar rows use segment offsets. Knowhere groups index the compact vector tensor.
+    size_t logical_row = 0;
+    size_t physical_row = 0;
     for (const auto& field_data : field_datas) {
-        for (int64_t i = 0; i < field_data->get_num_rows(); ++i) {
+        const auto rows = field_data->get_num_rows();
+        if (vector_validity && rows > vector_validity->size() - logical_row) {
+            ThrowInfo(DataFormatBroken,
+                      "partition key exceeds the vector row count");
+        }
+        for (size_t i = 0; i < rows; ++i, ++logical_row) {
+            if (vector_validity && !(*vector_validity)[logical_row]) {
+                continue;
+            }
+            if (physical_row > std::numeric_limits<uint32_t>::max()) {
+                ThrowInfo(Unsupported,
+                          "partition key vector ID exceeds uint32");
+            }
             auto val =
                 *reinterpret_cast<const FieldDataT*>(field_data->RawValue(i));
-            mp[val].push_back(offset++);
+            mp[val].push_back(static_cast<uint32_t>(physical_row++));
         }
+    }
+    if (vector_validity && logical_row != vector_validity->size()) {
+        ThrowInfo(DataFormatBroken,
+                  "partition key has {} rows, expected {}",
+                  logical_row,
+                  vector_validity->size());
     }
 
     // opt field data is not used if there is only one value
@@ -428,28 +453,39 @@ GetOptFieldIvfDataImpl(const std::vector<FieldDataPtr>& field_datas) {
 
 std::vector<std::vector<uint32_t>>
 GetOptFieldIvfData(const DataType& dt,
-                   const std::vector<FieldDataPtr>& field_datas) {
+                   const std::vector<FieldDataPtr>& field_datas,
+                   std::optional<std::span<const bool>> vector_validity) {
     switch (dt) {
         case DataType::BOOL:
-            return GetOptFieldIvfDataImpl<DataType::BOOL>(field_datas);
+            return GetOptFieldIvfDataImpl<DataType::BOOL>(field_datas,
+                                                          vector_validity);
         case DataType::INT8:
-            return GetOptFieldIvfDataImpl<DataType::INT8>(field_datas);
+            return GetOptFieldIvfDataImpl<DataType::INT8>(field_datas,
+                                                          vector_validity);
         case DataType::INT16:
-            return GetOptFieldIvfDataImpl<DataType::INT16>(field_datas);
+            return GetOptFieldIvfDataImpl<DataType::INT16>(field_datas,
+                                                           vector_validity);
         case DataType::INT32:
-            return GetOptFieldIvfDataImpl<DataType::INT32>(field_datas);
+            return GetOptFieldIvfDataImpl<DataType::INT32>(field_datas,
+                                                           vector_validity);
         case DataType::TIMESTAMPTZ:
-            return GetOptFieldIvfDataImpl<DataType::TIMESTAMPTZ>(field_datas);
+            return GetOptFieldIvfDataImpl<DataType::TIMESTAMPTZ>(
+                field_datas, vector_validity);
         case DataType::INT64:
-            return GetOptFieldIvfDataImpl<DataType::INT64>(field_datas);
+            return GetOptFieldIvfDataImpl<DataType::INT64>(field_datas,
+                                                           vector_validity);
         case DataType::FLOAT:
-            return GetOptFieldIvfDataImpl<DataType::FLOAT>(field_datas);
+            return GetOptFieldIvfDataImpl<DataType::FLOAT>(field_datas,
+                                                           vector_validity);
         case DataType::DOUBLE:
-            return GetOptFieldIvfDataImpl<DataType::DOUBLE>(field_datas);
+            return GetOptFieldIvfDataImpl<DataType::DOUBLE>(field_datas,
+                                                            vector_validity);
         case DataType::STRING:
-            return GetOptFieldIvfDataImpl<DataType::STRING>(field_datas);
+            return GetOptFieldIvfDataImpl<DataType::STRING>(field_datas,
+                                                            vector_validity);
         case DataType::VARCHAR:
-            return GetOptFieldIvfDataImpl<DataType::VARCHAR>(field_datas);
+            return GetOptFieldIvfDataImpl<DataType::VARCHAR>(field_datas,
+                                                             vector_validity);
         default:
             LOG_WARN("Unsupported data type in optional scalar field: ", dt);
             return {};
@@ -458,21 +494,25 @@ GetOptFieldIvfData(const DataType& dt,
 }
 
 std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>>
-MemFileManagerImpl::CacheOptFieldToMemory(const Config& config) {
+MemFileManagerImpl::CacheOptFieldToMemory(
+    const Config& config,
+    std::optional<std::span<const bool>> vector_validity) {
     auto storage_version =
         index::GetValueFromConfig<int64_t>(config, STORAGE_VERSION_KEY)
             .value_or(0);
     if (storage_version == STORAGE_V3) {
-        return cache_opt_field_memory_v3(config);
+        return cache_opt_field_memory_v3(config, vector_validity);
     }
     if (storage_version == STORAGE_V2) {
-        return cache_opt_field_memory_v2(config);
+        return cache_opt_field_memory_v2(config, vector_validity);
     }
-    return cache_opt_field_memory(config);
+    return cache_opt_field_memory(config, vector_validity);
 }
 
 std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>>
-MemFileManagerImpl::cache_opt_field_memory(const Config& config) {
+MemFileManagerImpl::cache_opt_field_memory(
+    const Config& config,
+    std::optional<std::span<const bool>> vector_validity) {
     std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>> res;
     auto opt_fields =
         index::GetValueFromConfig<OptFieldT>(config, VEC_OPT_FIELDS);
@@ -500,13 +540,16 @@ MemFileManagerImpl::cache_opt_field_memory(const Config& config) {
         SortByPath(field_paths);
         std::vector<FieldDataPtr> field_datas =
             FetchFieldData(rcm_.get(), field_paths);
-        res[field_id] = GetOptFieldIvfData(field_type, field_datas);
+        res[field_id] =
+            GetOptFieldIvfData(field_type, field_datas, vector_validity);
     }
     return res;
 }
 
 std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>>
-MemFileManagerImpl::cache_opt_field_memory_v2(const Config& config) {
+MemFileManagerImpl::cache_opt_field_memory_v2(
+    const Config& config,
+    std::optional<std::span<const bool>> vector_validity) {
     auto opt_fields =
         index::GetValueFromConfig<OptFieldT>(config, VEC_OPT_FIELDS);
     if (!opt_fields.has_value()) {
@@ -540,13 +583,16 @@ MemFileManagerImpl::cache_opt_field_memory_v2(const Config& config) {
         auto field_datas = GetFieldDatasFromStorageV2(
             remote_files, field_id, field_type, element_type, 1, fs_);
 
-        res[field_id] = GetOptFieldIvfData(field_type, field_datas);
+        res[field_id] =
+            GetOptFieldIvfData(field_type, field_datas, vector_validity);
     }
     return res;
 }
 
 std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>>
-MemFileManagerImpl::cache_opt_field_memory_v3(const Config& config) {
+MemFileManagerImpl::cache_opt_field_memory_v3(
+    const Config& config,
+    std::optional<std::span<const bool>> vector_validity) {
     auto opt_fields =
         index::GetValueFromConfig<OptFieldT>(config, VEC_OPT_FIELDS);
     if (!opt_fields.has_value()) {
@@ -594,7 +640,8 @@ MemFileManagerImpl::cache_opt_field_memory_v3(const Config& config) {
                                       element_type,
                                       GetStorageColumnMapping(field_id));
 
-        res[field_id] = GetOptFieldIvfData(field_type, field_datas);
+        res[field_id] =
+            GetOptFieldIvfData(field_type, field_datas, vector_validity);
     }
     return res;
 }

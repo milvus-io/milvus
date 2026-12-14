@@ -16,6 +16,7 @@
 
 #include <arrow/api.h>
 #include <gtest/gtest.h>
+#include <parquet/arrow/writer.h>
 #include <unistd.h>
 #include <algorithm>
 #include <chrono>
@@ -482,6 +483,126 @@ TEST_F(VectorArrayBuildSessionTest, NullableVectorMinimumUsesDecodedRows) {
         {"ver", version}}.dump();
     EXPECT_THROW(make_index()->Prepare(config), SegcoreError);
     EXPECT_THROW(files.CacheRawDataToDisk<float>(config), SegcoreError);
+}
+
+TEST_F(VectorArrayBuildSessionTest, NullableVectorPartitionKeysUsePhysicalIds) {
+    constexpr int64_t rows = 8;
+    constexpr int64_t dim = 4;
+    constexpr int64_t key_id = 101;
+    auto prepared = Prepare(DataType::VECTOR_FLOAT,
+                            DataType::NONE,
+                            true,
+                            knowhere::IndexEnum::INDEX_HNSW,
+                            rows,
+                            dim,
+                            {{index::METRIC_TYPE, "L2"}});
+    auto& config = prepared.params;
+    config["partition_key_isolation"] = true;
+    config[VEC_OPT_FIELDS] =
+        OptFieldT{{key_id, {"pkey", DataType::INT64, DataType::NONE, {}}}};
+    config[INDEX_NUM_ROWS_KEY] = rows;
+    config[STORAGE_VERSION_KEY] = STORAGE_V3;
+
+    // The partition key covers all rows. The backfilled vector starts at row
+    // two, with additional nulls at rows three and six.
+    arrow::Int64Builder keys;
+    ASSERT_TRUE(keys.AppendValues({11, 22, 11, 11, 22, 11, 22, 22}).ok());
+    arrow::BinaryBuilder vectors;
+    for (int row = 2; row < rows; ++row) {
+        const std::vector<float> value(dim, row);
+        if (row == 3 || row == 6) {
+            ASSERT_TRUE(vectors.AppendNull().ok());
+        } else {
+            ASSERT_TRUE(
+                vectors
+                    .Append(reinterpret_cast<const uint8_t*>(value.data()),
+                            dim * sizeof(float))
+                    .ok());
+        }
+    }
+    auto txn = milvus_storage::api::transaction::Transaction::Open(fs_, root_)
+                   .ValueOrDie();
+    auto add_column = [&](int64_t field_id,
+                          std::shared_ptr<arrow::Array> data) {
+        const auto name = std::to_string(field_id);
+        const auto path = root_ + "/" + name + ".parquet";
+        auto schema = arrow::schema({arrow::field(name, data->type())});
+        auto output = fs_->OpenOutputStream(path).ValueOrDie();
+        ASSERT_TRUE(
+            parquet::arrow::WriteTable(*arrow::Table::Make(schema, {data}),
+                                       arrow::default_memory_pool(),
+                                       output,
+                                       3)
+                .ok());
+        ASSERT_TRUE(output->Close().ok());
+        auto group = std::make_shared<milvus_storage::api::ColumnGroup>();
+        group->columns = {name};
+        group->format = LOON_FORMAT_PARQUET;
+        milvus_storage::api::ColumnGroupFile file;
+        file.path = path;
+        file.start_index = 0;
+        file.end_index = data->length();
+        group->files.push_back(file);
+        txn->AddColumnGroup(group);
+    };
+    ASSERT_NO_FATAL_FAILURE(add_column(100, vectors.Finish().ValueOrDie()));
+    ASSERT_NO_FATAL_FAILURE(add_column(key_id, keys.Finish().ValueOrDie()));
+    config[SEGMENT_MANIFEST_KEY] = nlohmann::json{
+        {"base_path", root_},
+        {"ver",
+         txn->Commit().ValueOrDie()}}.dump();
+    auto props = std::make_shared<milvus_storage::api::Properties>();
+    milvus_storage::api::SetValue(
+        *props, PROPERTY_FS_STORAGE_TYPE, LOON_FS_TYPE_LOCAL);
+    milvus_storage::api::SetValue(
+        *props, PROPERTY_FS_ROOT_PATH, kLoonLocalFSRootPath);
+    prepared.file_manager_context.set_loon_ffi_properties(props);
+
+    class InspectableHnsw : public index::VectorMemIndex<float> {
+     public:
+        using VectorMemIndex<float>::VectorMemIndex;
+        DatasetPtr
+        PreparedDataset() const {
+            return build_input_->dataset;
+        }
+    };
+    auto make_index = [&] {
+        return InspectableHnsw(
+            DataType::NONE,
+            knowhere::IndexEnum::INDEX_HNSW,
+            "L2",
+            knowhere::Version::GetCurrentVersion().VersionNumber(),
+            true,
+            prepared.file_manager_context);
+    };
+    for (bool delegated : {false, true}) {
+        SCOPED_TRACE(delegated);
+        if (delegated) {
+            config[MIN_EFFECTIVE_ROWS_KEY] = 4;
+        }
+        auto idx = make_index();
+        idx.Prepare(config);
+        auto dataset = idx.PreparedDataset();
+        ASSERT_NE(dataset, nullptr);
+        ASSERT_EQ(dataset->GetRows(), 4);
+        using Groups = std::vector<std::vector<uint32_t>>;
+        auto by_field = dataset->Get<std::unordered_map<int64_t, Groups>>(
+            knowhere::meta::SCALAR_INFO);
+        ASSERT_EQ(by_field.count(key_id), 1);
+        auto& groups = by_field.at(key_id);
+        std::sort(groups.begin(), groups.end());
+        ASSERT_EQ(groups, (Groups{{0, 2}, {1, 3}}));
+        idx.Build(config);
+        EXPECT_EQ(idx.GetLogicalCount(), rows);
+        for (int row = 0; row < rows; ++row) {
+            EXPECT_EQ(idx.IsRowValid(row),
+                      row == 2 || row == 4 || row == 5 || row == 7);
+        }
+    }
+    for (auto inconsistent_rows : {rows - 1, rows + 1}) {
+        config[INDEX_NUM_ROWS_KEY] = inconsistent_rows;
+        EXPECT_THROW(make_index().Prepare(config), SegcoreError);
+    }
 }
 
 TEST_F(VectorArrayBuildSessionTest, HnswElementNullableElementLevel) {
