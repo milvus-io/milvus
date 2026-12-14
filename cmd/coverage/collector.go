@@ -42,6 +42,10 @@ type collector struct {
 	// A failed native dump can lose an interval after reset. Never advertise
 	// a later snapshot as successful after such a failure.
 	nativeError error
+	// Track every .gcda path observed across prior successful dumps so removal
+	// of an accumulator file between snapshots cannot silently break cumulative
+	// coverage semantics.
+	knownGCDA map[string]struct{}
 }
 
 func start(ctx context.Context, root string, dump func() error) error {
@@ -168,6 +172,12 @@ func (c *collector) snapshot(run string) error {
 	if err != nil {
 		return merr.Wrap(err, "prepare C++ counters before dump")
 	}
+	for path := range c.knownGCDA {
+		if _, ok := previous[path]; !ok {
+			c.nativeError = merr.WrapErrServiceInternalMsg("cumulative C++ counter file missing before dump: %s", path)
+			return c.nativeError
+		}
+	}
 	errorFile := filepath.Join(c.root, "gcov-errors.log")
 	if err := os.WriteFile(errorFile, nil, 0o600); err != nil {
 		return err
@@ -205,6 +215,12 @@ func (c *collector) snapshot(run string) error {
 			c.nativeError = merr.WrapErrServiceInternalMsg("C++ dump did not rewrite %s", path)
 			return c.nativeError
 		}
+	}
+	if c.knownGCDA == nil {
+		c.knownGCDA = make(map[string]struct{}, len(current))
+	}
+	for path := range current {
+		c.knownGCDA[path] = struct{}{}
 	}
 	count := 0
 	err = filepath.WalkDir(cppRoot, func(path string, entry fs.DirEntry, err error) error {

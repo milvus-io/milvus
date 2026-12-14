@@ -104,7 +104,6 @@ endif
 ifeq ($(USE_TSAN),ON)
 $(error USE_SERVER_COVERAGE and USE_TSAN are mutually exclusive)
 endif
-	server_coverage_go_tag := ,servercoverage
 	SERVER_COVERAGE_GO_FLAGS := -cover -covermode=atomic -coverpkg=github.com/milvus-io/milvus/...,command-line-arguments
 endif
 
@@ -196,10 +195,17 @@ endif
 	empty :=
 	space := $(empty) $(empty)
 	comma := ,
-	fips_go_tags := $(subst $(comma), ,$(MILVUS_GO_BUILD_TAGS)$(asan_go_tag)$(cuda_go_tag)$(server_coverage_go_tag))
+	fips_go_tags := $(subst $(comma), ,$(MILVUS_GO_BUILD_TAGS)$(asan_go_tag)$(cuda_go_tag))
 	override MILVUS_GO_BUILD_TAGS := $(subst $(space),$(comma),$(strip dynamic $(filter-out dynamic milvus_fips,$(fips_go_tags)) milvus_fips))
 else
-	MILVUS_GO_BUILD_TAGS := $(MILVUS_GO_BUILD_TAGS)$(asan_go_tag)$(cuda_go_tag)$(server_coverage_go_tag)
+	MILVUS_GO_BUILD_TAGS := $(MILVUS_GO_BUILD_TAGS)$(asan_go_tag)$(cuda_go_tag)
+endif
+ifeq ($(USE_SERVER_COVERAGE),ON)
+	empty :=
+	space := $(empty) $(empty)
+	comma := ,
+	server_coverage_tags := $(subst $(comma), ,$(MILVUS_GO_BUILD_TAGS))
+	override MILVUS_GO_BUILD_TAGS := $(subst $(space),$(comma),$(strip $(filter-out servercoverage,$(server_coverage_tags)) servercoverage))
 endif
 
 # Ensure git works inside containers where .git is owned by a different user.

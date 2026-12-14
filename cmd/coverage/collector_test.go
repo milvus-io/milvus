@@ -313,3 +313,32 @@ func TestRepeatedSnapshotsKeepPreviousData(t *testing.T) {
 		}
 	}
 }
+
+func TestSnapshotDetectsRemovedAccumulatorBetweenSnapshots(t *testing.T) {
+	c := fixture(t)
+	requestSnapshot(t, c, strings.Repeat("1", 32))
+	gcda := filepath.Join(c.root, "cpp", "probe.gcda")
+	if err := os.Remove(gcda); err != nil {
+		t.Fatal(err)
+	}
+	c.dump = func() error {
+		t.Fatal("dump ran after a cumulative .gcda accumulator file was removed")
+		return nil
+	}
+	second := requestSnapshot(t, c, strings.Repeat("2", 32))
+	failure, err := os.ReadFile(filepath.Join(second, "error"))
+	if err != nil || !strings.Contains(string(failure), "missing before dump") {
+		t.Fatalf("failure marker: %q, %v; want missing before dump", failure, err)
+	}
+	if _, err := os.Stat(filepath.Join(second, "done.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("snapshot after accumulator loss published completion: %v", err)
+	}
+	// Failure must stay sticky on subsequent snapshots too.
+	third := requestSnapshot(t, c, strings.Repeat("3", 32))
+	if _, err := os.Stat(filepath.Join(third, "error")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(third, "done.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("subsequent snapshot published completion after accumulator loss: %v", err)
+	}
+}

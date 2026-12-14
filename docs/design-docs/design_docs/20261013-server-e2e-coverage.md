@@ -122,27 +122,33 @@ Create an empty file `requests/<id>`, where `<id>` is 32 lowercase hexadecimal
 characters. The collector processes requests serially and creates an exclusive
 `runs/<id>` directory. The same ID cannot overwrite a previous snapshot.
 
-The collector writes Go metadata/counters, backdates existing `.gcda` mtimes
-before dumping, explicitly dumps the C++ runtime, flushes libgcov diagnostics,
-and checks that every previous `.gcda` file was rewritten and the file count
-did not drop. It then copies `.gcda` files preserving their paths. `done.json`
-and `error` markers are atomically published via rename; `done.json` appears
-only after all steps succeed. The caller must treat missing completion as
-failure/timeout. A native dump error permanently rejects subsequent snapshots
-from that process because the failed interval may have been lost. Note that
-on the very first snapshot (when no prior `.gcda` files exist), a partial write
-where libgcov reports open failures only to `stderr` cannot be distinguished by
-the collector from unexecuted units; ensure adequate disk space and check
-server `stderr` if native coverage looks unexpectedly low.
+The collector tracks every `.gcda` path observed in prior successful dumps and
+fails before dumping if any previously recorded accumulator file is missing. It
+writes Go metadata/counters, backdates existing `.gcda` mtimes before dumping,
+explicitly dumps the C++ runtime, flushes libgcov diagnostics, and checks that
+every previous `.gcda` file was rewritten and the file count did not drop. It
+then copies `.gcda` files preserving their paths. `done.json` and `error`
+markers are atomically published via rename; `done.json` appears only after all
+steps succeed. The caller must treat missing completion as failure/timeout. A
+native dump error or missing accumulator permanently rejects subsequent
+snapshots from that process because earlier intervals may have been lost. Note
+that on the very first snapshot (when no prior `.gcda` files exist), a partial
+write where libgcov reports open failures only to `stderr` cannot be
+distinguished by the collector from unexecuted units; ensure adequate disk space
+and check server `stderr` if native coverage looks unexpectedly low.
 
-In default mode, the exporter converts Go data into `go.out`, pairs C++
-counters with `.gcno` files, and produces gcov JSON, including units with no
-hits. It archives these alongside raw data, `done.json`, and `build-info.txt`.
-With `--raw-only`, it archives only raw Go/C++ counters and `done.json` for
-host-side decoding with the paired metadata/tools bundle. In both modes, it
-preserves the snapshot on disk for inspection; the caller owns cleanup. Keep
-the process's `cpp/` accumulator until the server has finished, even after
-deleting individual runs.
+In both default and `--raw-only` modes, the exporter verifies that `go/`
+contains nonempty `covmeta.*` and matching nonempty `covcounters.*` files and
+that the actual `.gcda` count matches `gcda_files` in `done.json`. In default
+mode, it also verifies that the `.gcno` count matches `gcno_files` in
+`build-info.txt`, converts Go data into a nonempty `go.out`, pairs C++ counters
+with `.gcno` files, and produces gcov JSON, including units with no hits. It
+archives these alongside raw data, `done.json`, and `build-info.txt`. With
+`--raw-only`, it archives only raw Go/C++ counters and `done.json` for host-side
+decoding with the paired metadata/tools bundle. In both modes, it preserves the
+snapshot on disk for inspection; the caller owns cleanup. Keep the process's
+`cpp/` accumulator until the server has finished, even after deleting individual
+runs.
 
 Coverage is cumulative since process start, including startup and background
 work. Go counters are not cleared. GCC dumps merge an interval into existing
