@@ -201,17 +201,10 @@ func OptBuildBroadcastAckSyncUp() OptBuildBroadcast {
 	return OptBuildBroadcastAckMode(BroadcastAckModeSyncUp)
 }
 
-// OptBuildBroadcastAckBarrier also fences following Flush until durable ACK.
+// OptBuildBroadcastAckBarrier fences following Flush until durable ACK and pins
+// a local DataView at each business VChannel ACK until AckAll succeeds.
 func OptBuildBroadcastAckBarrier() OptBuildBroadcast {
 	return OptBuildBroadcastAckMode(BroadcastAckModeBarrier)
-}
-
-// OptBuildBroadcastDataView pins a local collection DataView at each business ACK.
-func OptBuildBroadcastDataView(collectionID int64) OptBuildBroadcast {
-	if collectionID <= 0 {
-		panic("DataView requires a positive collection ID")
-	}
-	return func(h *messagespb.BroadcastHeader) { h.DataViewCollectionId = collectionID }
 }
 
 // WithBroadcast creates a new builder with broadcast property.
@@ -249,9 +242,6 @@ func (b *mutableMesasgeBuilder[H, B]) withBroadcastHeader(vchannels []string, op
 		opt(bhpb)
 	}
 
-	if bhpb.DataViewCollectionId != 0 && bhpb.AckMode != BroadcastAckModeBarrier {
-		panic("DataView requires BARRIER")
-	}
 	bh, err := EncodeProto(bhpb)
 	if err != nil {
 		panic("failed to encode vchannels")

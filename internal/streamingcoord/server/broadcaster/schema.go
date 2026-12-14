@@ -35,7 +35,9 @@ type SchemaTarget struct {
 func schemaTargetCollectionID(msg message.BroadcastMutableMessage) int64 {
 	switch msg.MessageTypeWithVersion() {
 	case message.MessageTypeCreateSnapshotV2:
-		return msg.BroadcastHeader().DataViewCollectionID
+		if message.IsAckBarrier(msg) {
+			return message.MustAsBroadcastCreateSnapshotMessageV2(msg).Header().GetCollectionId()
+		}
 	case message.MessageTypeCreateCollectionV1:
 		return message.MustAsMutableCreateCollectionMessageV1(msg).Header().GetCollectionId()
 	case message.MessageTypeRestoreSnapshotV2:
