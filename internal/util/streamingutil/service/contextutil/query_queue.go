@@ -15,9 +15,16 @@ type queryQueueDeadlineKey struct{}
 // WithQueryQueueDeadline preserves the foreground budget for local and remote
 // workers without imposing an execution deadline on background warmup.
 func WithQueryQueueDeadline(ctx context.Context, deadline time.Time) context.Context {
-	ctx = context.WithValue(ctx, queryQueueDeadlineKey{}, deadline)
-	remaining := max(time.Until(deadline), 0)
-	return metadata.AppendToOutgoingContext(ctx, queryQueueTimeoutKey, strconv.FormatInt(int64(remaining), 10))
+	return context.WithValue(ctx, queryQueueDeadlineKey{}, deadline)
+}
+
+// SetQueryQueueTimeout encodes the local hint on each successful transport
+// pick, after request preparation, connection waits and any retry backoff.
+func SetQueryQueueTimeout(ctx context.Context, md metadata.MD) {
+	if deadline, ok := ctx.Value(queryQueueDeadlineKey{}).(time.Time); ok {
+		remaining := max(time.Until(deadline), 0)
+		md.Set(queryQueueTimeoutKey, strconv.FormatInt(int64(remaining), 10))
+	}
 }
 
 // QueryQueueDeadline snapshots the budget before View acquisition. A hint may

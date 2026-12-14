@@ -9,8 +9,12 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/resolver"
+	"google.golang.org/grpc/resolver/manual"
 	"google.golang.org/grpc/test/bufconn"
 
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/attributes"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/balancer/picker"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/interceptor"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
@@ -42,20 +46,49 @@ func TestMirrorQueueBudget(t *testing.T) {
 	}
 	listener := bufconn.Listen(1024 * 1024)
 	defer listener.Close()
+	remaining := make(chan time.Duration, 1)
 	server := grpc.NewServer(grpc.ChainUnaryInterceptor(
 		interceptor.NewServiceUnaryServerInterceptor(),
-		func(ctx context.Context, _ any, _ *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
+		func(ctx context.Context, _ any, info *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
+			if info.FullMethod == viewpb.ViewQueryService_QueryOnView_FullMethodName {
+				remaining <- time.Until(contextutil.QueryQueueDeadline(ctx))
+			}
 			return nil, queue(ctx)
 		},
 	))
 	viewpb.RegisterViewQueryServiceServer(server, &viewpb.UnimplementedViewQueryServiceServer{})
 	go server.Serve(listener)
 	defer server.Stop()
-	conn, err := grpc.NewClient("passthrough:///mirror-queue", grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return listener.DialContext(ctx) }))
+	rb := manual.NewBuilderWithScheme("mirror-queue")
+	rb.InitialState(resolver.State{Addresses: []resolver.Address{{
+		Addr: "worker", BalancerAttributes: attributes.WithServerID(new(attributes.Attributes), 728),
+	}}})
+	const dialDelay = 500 * time.Millisecond
+	conn, err := grpc.NewClient("mirror-queue:///worker", grpc.WithResolvers(rb),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultServiceConfig(`{"loadBalancingConfig":[{"`+picker.ServerIDPickerBalancerName+`":{}}]}`),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			time.Sleep(dialDelay)
+			return listener.DialContext(ctx)
+		}))
 	require.NoError(t, err)
 	defer conn.Close()
 	client := viewpb.NewViewQueryServiceClient(conn)
+	t.Run("mirror waits for connection", func(t *testing.T) {
+		const budget = 2 * time.Second
+		ctx, cancel := context.WithTimeout(t.Context(), budget)
+		defer cancel()
+		deadline, _ := ctx.Deadline()
+		worker := contextutil.WithQueryQueueDeadline(context.WithoutCancel(ctx), deadline)
+		start := time.Now()
+		_, err := client.QueryOnView(worker, &viewpb.QueryOnViewRequest{})
+		require.ErrorIs(t, viewerror.ConvertViewError("QueryOnView", err), merr.ErrServiceTooManyRequests)
+		left := <-remaining
+		t.Logf("after dial, worker budget %v, refusal after %v", left, time.Since(start))
+		require.Positive(t, left)
+		require.LessOrEqual(t, left, budget-dialDelay)
+		require.NoError(t, ctx.Err())
+	})
 	for _, mode := range []string{"primary", "remote mirror", "local mirror"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)

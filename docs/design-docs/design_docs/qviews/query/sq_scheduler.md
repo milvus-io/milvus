@@ -116,10 +116,13 @@ When Phase 2 RPC admission is full, the Framework asks the scheduler to clean up
 - If the RPC has a deadline, multiply its remaining time by `min(maxQueueWaitRatio, 1)`.
 - If `maxQueueWait > 0`, also cap the wait at that duration.
 
-While two Views race, Proxy sends the mirror's remaining foreground time
-with each worker fanout, including filter and ANN calls. Local calls carry
-the deadline as a context value. Remote calls carry a relative timeout in
-`milvus-query-queue-timeout-ns` to avoid cross-node clock skew. `BeginSQ`
+While two Views race, each mirror fanout, including filter and ANN calls,
+stores the foreground deadline as a local context value. Local workers read
+it directly. For unary SearchOnView and QueryOnView on QN and SN, the gRPC
+picker converts it to remaining time on each successful connection pick.
+This deducts request preparation, connection waits and retry backoff. The
+relative `milvus-query-queue-timeout-ns` avoids cross-node clock skew and
+is zero when expired. Transit time after the pick is unaccounted for. `BeginSQ`
 records the earlier of that deadline and the RPC deadline before View waits.
 The scheduler applies the ratio at first submission. The hint affects only
 queue admission. It leaves cancellation, execution and NQ batching deadlines

@@ -20,11 +20,17 @@ func TestQueryQueueDeadline(t *testing.T) {
 			require.Equal(t, now.Add(time.Second), QueryQueueDeadline(in))
 		}
 		require.True(t, QueryQueueDeadline(t.Context()).IsZero())
+		md := metadata.MD{}
+		SetQueryQueueTimeout(ctx, md)
+		require.Empty(t, md)
+		local := WithQueryQueueDeadline(context.WithoutCancel(ctx), now.Add(time.Second))
+		_, ok := metadata.FromOutgoingContext(local)
+		require.False(t, ok)
+		require.Equal(t, now.Add(time.Second), QueryQueueDeadline(WithQueryQueueDeadline(ctx, now.Add(2*time.Second))))
 		for _, delay := range []time.Duration{0, 200 * time.Millisecond, time.Second} {
 			time.Sleep(delay)
-			local := WithQueryQueueDeadline(context.WithoutCancel(ctx), now.Add(time.Second))
-			md, ok := metadata.FromOutgoingContext(local)
-			require.True(t, ok)
+			md := metadata.MD{}
+			SetQueryQueueTimeout(local, md)
 			remote := metadata.NewIncomingContext(t.Context(), md)
 			require.Equal(t, max(time.Until(now.Add(time.Second)), 0), time.Until(QueryQueueDeadline(remote)))
 			require.Equal(t, now.Add(time.Second), QueryQueueDeadline(local))
