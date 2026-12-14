@@ -218,6 +218,21 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 	}, nil
 }
 
+// EstimateAncillaryLoadingResource covers the first of two reservation stages
+// for QV sealed segment loads.
+//
+//  1. Go reserves the external collection loading margin, stats logs, delta logs
+//     and struct array offsets once for the entire physical preparation.
+//  2. For each prepared LoadPlan, EstimateLoadDiffResources in
+//     SegmentResourceEstimator.cpp estimates raw fields, indexes, timestamps,
+//     interim indexes, JSON stats, text indexes, and both private and shared overhead.
+//
+// Go applies the tiered eviction policy and estimates GPU requirements before
+// native admission. The pacer checks GPU capacity during admission.
+func EstimateAncillaryLoadingResource(schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) SegmentResourceUsage {
+	return estimateAncillaryLoadingResource(schema, info, DefaultSegmentLoadingEstimateOptions())
+}
+
 func estimateAncillaryLoadingResource(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, options SegmentLoadingEstimateOptions) SegmentResourceUsage {
 	var usage SegmentResourceUsage
 	binlogs, deltalogs := ResolveSegmentEstimateLogs(schema, loadInfo)
@@ -246,6 +261,22 @@ func estimateAncillaryLoadingResource(schema *schemapb.CollectionSchema, loadInf
 	for range len(schema.GetStructArrayFields()) {
 		usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, scaleLoadBytes(float64(rowCount), 44))
 	}
+	return usage
+}
+
+// PreparedNativeLoadingResource applies tiered eviction policy to private costs.
+// The pacer accounts for shared overhead across concurrent loads separately.
+func PreparedNativeLoadingResource(added, privateOverhead LoadResource, timestamp, interim, localTextBuildMemory uint64, mmapCount int, options SegmentLoadingEstimateOptions) SegmentResourceUsage {
+	usage := SegmentResourceUsage{MemoryBytes: timestamp, MmapFieldCount: mmapCount}
+	if options.TieredEvictionEnabled {
+		// The cache admits reader cells, but the local writer runs first.
+		usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, localTextBuildMemory)
+		return usage
+	}
+	usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, addPreparedLoadBytes(added.MemorySize, privateOverhead.MemorySize))
+	usage.DiskBytes = addPreparedLoadBytes(added.DiskSize, privateOverhead.DiskSize)
+	// The native plan has already selected interim builds using its captured policy.
+	usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, scaleLoadBytes(float64(interim), options.TempSegmentIndexFactor))
 	return usage
 }
 
@@ -398,33 +429,11 @@ func applyTieredRatio(value uint64, enabled bool, ratio float64) uint64 {
 	return uint64(math.Ceil(float64(value) * ratio))
 }
 
-// PreparedNativeLoadingResource applies tiered policy to private costs. Go companion
-// work is reserved separately by the QV owner through the entire prepare call.
-func PreparedNativeLoadingResource(added, privateOverhead LoadResource, timestamp, interim, localTextBuildMemory uint64, mmapCount int, options SegmentLoadingEstimateOptions) SegmentResourceUsage {
-	usage := SegmentResourceUsage{MemoryBytes: timestamp, MmapFieldCount: mmapCount}
-	if options.TieredEvictionEnabled {
-		// The cache admits reader cells, but the local writer runs first.
-		usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, localTextBuildMemory)
-		return usage
-	}
-	usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, addPreparedLoadBytes(added.MemorySize, privateOverhead.MemorySize))
-	usage.DiskBytes = addPreparedLoadBytes(added.DiskSize, privateOverhead.DiskSize)
-	// The native plan has already selected interim builds using its captured policy.
-	usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, scaleLoadBytes(float64(interim), options.TempSegmentIndexFactor))
-	return usage
-}
-
 func addPreparedLoadBytes(a, b uint64) uint64 {
 	if a > math.MaxUint64-b {
 		return math.MaxUint64
 	}
 	return a + b
-}
-
-// EstimateAncillaryLoadingResource excludes columns/indexes covered by a native
-// plan. Retain conservative stats, delta and policy margins for the whole attempt.
-func EstimateAncillaryLoadingResource(schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) SegmentResourceUsage {
-	return estimateAncillaryLoadingResource(schema, info, DefaultSegmentLoadingEstimateOptions())
 }
 
 // Saturate before converting: an out-of-range float-to-uint conversion can wrap.
