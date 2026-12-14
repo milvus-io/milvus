@@ -47,7 +47,6 @@ import (
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/proxy/accesslog"
 	"github.com/milvus-io/milvus/internal/proxy/connection"
-	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/proxy/privilege"
 	"github.com/milvus-io/milvus/internal/proxy/replicate"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
@@ -2972,7 +2971,8 @@ func (node *Proxy) hybridSearch(ctx context.Context, request *milvuspb.HybridSea
 
 	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-HybridSearch")
 	defer sp.End()
-	qt, newSearchReq := dql.NewHybridSearchTask(ctx, node, node.sched, request, optimizedSearch, tr)
+	newSearchReq := ConvertHybridSearchToSearch(request)
+	qt := NewSearchTask(ctx, node, node.sched, newSearchReq, optimizedSearch, false, tr)
 
 	succeeded := false
 	defer func() {
@@ -3009,6 +3009,7 @@ func (node *Proxy) hybridSearch(ctx context.Context, request *milvuspb.HybridSea
 
 	mlog.Debug(ctx, rpcReceived(method))
 
+	qt.SetHybridRequests(request.GetRequests())
 	if err := node.sched.DqQueue.Enqueue(qt); err != nil {
 		mlog.Warn(ctx,
 			rpcFailedToEnqueue(method),
@@ -3163,6 +3164,9 @@ func (node *Proxy) preflightSearchByPK(ctx context.Context, request *milvuspb.Se
 	if err != nil {
 		return nil, err
 	}
+	if err := ValidateNoRawDataSearchPreflight(request, collectionInfo.Schema.CollectionSchema, collectionInfo.Schema.SchemaHelper); err != nil {
+		return nil, err
+	}
 	if requestedCollectionID, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(CollectionID, request.SearchParams); ok {
 		requestedID, err := strconv.ParseInt(requestedCollectionID, 0, 64)
 		if err != nil {
@@ -3173,9 +3177,6 @@ func (node *Proxy) preflightSearchByPK(ctx context.Context, request *milvuspb.Se
 			return nil, merr.WrapErrParameterInvalidMsg(
 				"collection id %d is not consistent with resolved collection %d", requestedID, collectionInfo.CollID)
 		}
-	}
-	if err := dql.ValidateNoRawDataSearchPreflight(request, collectionInfo.Schema.CollectionSchema, collectionInfo.Schema.SchemaHelper); err != nil {
-		return nil, err
 	}
 	return &searchByPKPreflight{
 		collectionInfo: collectionInfo,

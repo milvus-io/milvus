@@ -173,8 +173,14 @@ func NewSearchTask(ctx context.Context, node taskmodel.TaskNode, sched *schedule
 func NewHybridSearchTask(ctx context.Context, node taskmodel.TaskNode, sched *scheduler.TaskScheduler, request *milvuspb.HybridSearchRequest, optimizedSearch bool, tr *timerecord.TimeRecorder) (*SearchTask, *milvuspb.SearchRequest) {
 	searchRequest := ConvertHybridSearchToSearch(request)
 	task := NewSearchTask(ctx, node, sched, searchRequest, optimizedSearch, false, tr)
-	task.hybridRequests = request.GetRequests()
+	task.SetHybridRequests(request.GetRequests())
 	return task, searchRequest
+}
+
+// SetHybridRequests retains the original sub-requests so no-raw-data
+// admission can inspect fields omitted by SubSearchRequest conversion.
+func (t *SearchTask) SetHybridRequests(requests []*milvuspb.SearchRequest) {
+	t.hybridRequests = requests
 }
 
 // Result returns the search result after execution.
