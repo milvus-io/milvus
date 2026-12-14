@@ -23,8 +23,8 @@
 
 namespace milvus::storage {
 
-// 3.0 routes HIGH, MIDDLE and LOW to separate pools. Each queue receives
-// only MID_PRI submissions, so it orders pending work by sequence alone.
+// Each 3.0 pool, including the shared file writer, submits only MID_PRI
+// tasks to its own queue, so pending work is ordered by sequence alone.
 [[nodiscard]] std::unique_ptr<folly::CPUThreadPoolExecutor>
 MakeLoadPriorityExecutor(std::pair<size_t, size_t> threads,
                          std::shared_ptr<folly::ThreadFactory> thread_factory);

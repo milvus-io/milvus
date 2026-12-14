@@ -32,4 +32,11 @@ Search continues to route demand reads to HIGH. MIDDLE tasks and the reads they
 wait for use independent worker pools. The sequence queue orders tasks after
 admission to the transient memory budget.
 
+When `common.diskWriteNumThreads` is positive, `FileWriteWorkerPool` uses its
+own sequence queue for writes and final flushes. All writers submit at
+`MID_PRI`, so an older LOW load can precede a newer HIGH load. The writer's
+I/O priority still controls buffering and rate limiting. Reconfiguration drains
+accepted work on the retired pool. With the pool disabled, callers write
+directly.
+
 [master]: https://github.com/milvus-io/milvus/pull/56066
