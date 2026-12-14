@@ -747,7 +747,12 @@ func TestMirroredPlannedQuery(t *testing.T) {
 			defer visibility.UnPatch()
 			parts := mockey.Mock((*queryresource.QueryRuntime).ResolvePartitions).Return([]int64{10}, nil).Build()
 			defer parts.UnPatch()
-			optimize := mockey.Mock(mockey.GetMethod(optimizer.NewNoopGlobalOptimizer(), "OptimizeSearch")).Return(optimizer.SearchOptimization{}, nil).Build()
+			optimize := mockey.Mock(mockey.GetMethod(optimizer.NewNoopGlobalOptimizer(), "OptimizeSearch")).To(func(_ context.Context, search *internalpb.SearchRequest) (optimizer.SearchOptimization, error) {
+				if op == "search" {
+					search.PlaceholderGroup = []byte("optimized vectors")
+				}
+				return optimizer.SearchOptimization{}, nil
+			}).Build()
 			defer optimize.UnPatch()
 			timeout := "173ms"
 			var wantTimeout int64 = 173
@@ -815,6 +820,9 @@ func TestMirroredPlannedQuery(t *testing.T) {
 				if op == "search" {
 					require.EqualValues(t, 1, resp.Primary.ClientOptimizeInfo.SearchOptimization.SealedSegmentCount)
 					require.EqualValues(t, 2, mirror.ClientOptimizeInfo.SearchOptimization.SealedSegmentCount)
+					require.Equal(t, []byte("optimized vectors"), resp.Primary.Plan.GetLegacySearchRequest().PlaceholderGroup)
+					require.Empty(t, mirror.Plan.GetLegacySearchRequest().PlaceholderGroup)
+					require.True(t, mirror.ClientOptimizeInfo.ReusedPayloads.PlaceholderGroup)
 				}
 				require.NoError(t, qviews.RestoreQueryPlanPayloads(resp, req))
 				require.True(t, proto.Equal(resp.Primary.Plan.GetLegacySearchRequest(), mirror.Plan.GetLegacySearchRequest()))

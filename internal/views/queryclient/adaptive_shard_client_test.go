@@ -1600,13 +1600,15 @@ func TestMirrorAndHedgeCompeteForOneExtraAttempt(t *testing.T) {
 
 func TestMirrorSearchKeepsFilterResultsWithWinner(t *testing.T) {
 	enableTwoStageSearch(t)
-	planner := &adaptiveTestPlanner{plan: func(_ context.Context, shard qviews.ShardID, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+	planner := &adaptiveTestPlanner{plan: func(_ context.Context, shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 		resp := twoStageResponse(shard)
+		resp.Primary.Plan.GetLegacySearchRequest().PlaceholderGroup = []byte("optimized")
 		resp.Primary.Plan.Version.QueryVersion = 1
 		resp.Primary.Plan.WorkNodes = resp.Primary.Plan.WorkNodes[:1]
 		shadow := proto.CloneOf(resp.Primary.Plan)
 		shadow.Version.QueryVersion = 2
 		resp.Mirror = &viewpb.MirrorExecution{Target: &viewpb.PlannedQuery{Plan: shadow, ClientOptimizeInfo: proto.CloneOf(resp.Primary.ClientOptimizeInfo)}}
+		qviews.OmitUnchangedQueryPayloads(resp, req)
 		return resp, nil
 	}}
 	tune := mockey.Mock(optimizers.OptimizeSearchParams).To(func(_ context.Context, req *querypb.SearchRequest, _ optimizers.QueryHook, _ int, _ bool, _ func(int64) int64, _ string) (*querypb.SearchRequest, error) {
@@ -1619,6 +1621,12 @@ func TestMirrorSearchKeepsFilterResultsWithWinner(t *testing.T) {
 	deadline, _ := ctx.Deadline()
 	service := &adaptiveTestService{search: func(ctx context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 		version := req.Version.QueryVersion
+		// Each worker owns a clone, even when both branches borrowed the
+		// optimized placeholder and a later ANN round still needs it.
+		if string(req.LegacyReq.PlaceholderGroup) != "optimized" {
+			t.Errorf("worker %d received placeholder %q", version, req.LegacyReq.PlaceholderGroup)
+		}
+		clear(req.LegacyReq.PlaceholderGroup)
 		if got := contextutil.QueryQueueDeadline(ctx); !got.Equal(deadline) {
 			t.Errorf("worker %d filter=%t queue deadline %v, want %v", version, req.ExecutionOptions.GetFilterOnly(), got, deadline)
 		}

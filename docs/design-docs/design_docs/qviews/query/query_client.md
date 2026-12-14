@@ -88,8 +88,10 @@ mirror phase at the local Ready-to-Up transition. For `mirrorDuration`
 `GetQueryPlanResponse { PlannedQuery primary; MirrorExecution mirror; }`.
 StreamingNode and Proxy must use the same protocol version during deployment.
 SN resolves MVCC and optimizes the request once. Both plans use that snapshot
-and independent copies of the optimized request. Each View supplies its own
-worker topology, execution summary, client hints and payload reuse flags.
+and independent request messages. [Payload restoration](query_plan.md#payload-ownership-and-wire-compatibility)
+lets the mirror borrow immutable bytes from the restored primary. Each View
+supplies its own worker topology, execution summary, client hints and payload
+reuse flags.
 A target-local planning failure leaves the source usable. Cancellation of
 the shared planning context aborts both plans.
 

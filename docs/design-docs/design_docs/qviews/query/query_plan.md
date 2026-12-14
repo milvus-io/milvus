@@ -172,16 +172,27 @@ runs on Proxy. The response carries fragments rather than detailed tokens.
 
 ## Payload ownership and wire compatibility
 
-Phase 1 can omit unchanged serialized plans/placeholders using
-`GetQueryPlanResponse.primary.client_optimize_info.reused_payloads`.
+Phase 1 can omit serialized expression plans and placeholders using
+`PlannedQuery.client_optimize_info.reused_payloads`. Each marker identifies
+the corresponding field in a fixed source. Primary uses the original request.
+The mirror uses the optimized primary. SN compares the mirror first, while
+the primary still contains every payload, then compares the primary with the
+input. A BM25 placeholder rewritten to sparse vectors therefore crosses the
+wire once even when both Views execute it.
+
+Streaming and statistics callers drop the mirror before restoring the
+primary. When racing both plans, Proxy restores the primary first, then
+the mirror from that complete primary before either branch starts. Only explicitly marked,
+nonempty matches are borrowed. Different fields and intentional clearing
+survive the round trip. Hybrid markers follow subrequest order and the
+decoder validates the counts against the source and destination. Request
+messages stay independent. Borrowed byte slices are immutable and are
+copied when preparing each worker request or tuning a second-stage search.
+
 `QueryPlanClientOptimizeInfo` also carries optional `SearchOptimizationInfo` for
 client-side filter-first ANN tuning. Both are response metadata, outside the
 reusable QueryPlan and never forwarded to workers. Payload restoration clears
 only the reuse markers and preserves the search optimization inputs.
-The client restores only explicitly marked fields from its original immutable
-request. Optimized, replaced or deliberately cleared fields remain authoritative.
-Hybrid sub-request count/index checks prevent accidental cross-request reuse.
-Restoration occurs before per-node cloning and dispatch.
 
 The added fields are `GetQueryPlanResponse.primary.client_optimize_info` and
 `StreamingFieldAnalyzer.read_schema_version`.
