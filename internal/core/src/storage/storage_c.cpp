@@ -95,6 +95,16 @@ InitS3CrtQueueSizes(uint32_t crt_queue_sizes) {
 }
 
 CStatus
+InitAzureForceFlatNamespace(bool enabled) {
+    try {
+        milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+            .SetAzureForceFlatNamespace(enabled);
+        return milvus::SuccessCStatus();
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+
+CStatus
 InitMmapManager(CMmapConfig c_mmap_config) {
     try {
         milvus::storage::MmapConfig mmap_config;
@@ -356,6 +366,10 @@ InitPluginLoader(const char* plugin_path) {
 CStatus
 PutOrRefPluginContext(CPluginContext c_plugin_context) {
     try {
+        if (!c_plugin_context.key || !*c_plugin_context.key) {
+            return milvus::FailureCStatus(milvus::InvalidParameter,
+                                          "missing plugin context key");
+        }
         auto cipherPluginPtr =
             milvus::storage::PluginLoader::GetInstance().getCipherPlugin();
         if (!cipherPluginPtr) {

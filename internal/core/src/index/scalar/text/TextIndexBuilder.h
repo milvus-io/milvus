@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "common/Types.h"
+#include "index/contracts/Registry.h"
 #include "index/contracts/build/IArtifactBuilder.h"
 #include "index/contracts/build/ScalarBuildInput.h"
 #include "storage/artifact/Artifact.h"
@@ -80,6 +81,11 @@ class TextIndexBuilder final
     void
     AddBatch(const ScalarBuildBatch<std::string_view>& batch);
 
+    // Append empty-array placeholder documents for null elements without
+    // materializing placeholder string views or arrays.
+    void
+    AddNullDocuments(size_t count);
+
     std::unique_ptr<TextIndexArtifact>
     Finish(size_t expected_rows) &&;
 
@@ -99,5 +105,8 @@ class TextIndexBuilder final
 
     size_t count_{0};
 };
+
+std::unique_ptr<TextIndexBuilder>
+CreateTextIndexBuilder(const BuildParams& params);
 
 }  // namespace milvus::index

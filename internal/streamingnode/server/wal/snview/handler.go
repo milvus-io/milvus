@@ -9,7 +9,6 @@ import (
 
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
-	"github.com/milvus-io/milvus/internal/views/optimizer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
@@ -67,17 +66,16 @@ var _ handler.QueryViewHandler = (*SNQueryViewHandler)(nil)
 //     Repeated Down pushes update the callback without renewing the lease.
 //   - Other states: SM handles coord push and responds accordingly.
 type SNQueryViewHandler struct {
-	feedback       viewFeedback
-	replicas       *replicaDirectory
-	mu             sync.Mutex
-	closed         bool
-	ctx            context.Context
-	pchannel       string
-	shards         map[qviews.ShardID]*snShardView
-	catalog        metastore.StreamingNodeCataLog
-	resMgr         StreamingNodeResourceManager
-	localOptimizer optimizer.LocalOptimizer
-	leaseDuration  time.Duration
+	feedback      viewFeedback
+	replicas      *replicaDirectory
+	mu            sync.Mutex
+	closed        bool
+	ctx           context.Context
+	pchannel      string
+	shards        map[qviews.ShardID]*snShardView
+	catalog       metastore.StreamingNodeCataLog
+	resMgr        StreamingNodeResourceManager
+	leaseDuration time.Duration
 	// queriesStopped fails new acquisitions once WAL shutdown starts.
 	queriesStopped bool
 }
@@ -92,14 +90,13 @@ func recoverSNQueryViewHandler(
 	views []*viewpb.QueryViewOfShard,
 ) *SNQueryViewHandler {
 	h := &SNQueryViewHandler{
-		replicas:       newReplicaDirectory(),
-		ctx:            ctx,
-		pchannel:       pchannel,
-		shards:         make(map[qviews.ShardID]*snShardView),
-		catalog:        catalog,
-		resMgr:         resMgr,
-		localOptimizer: optimizer.NewNoopLocalOptimizer(),
-		leaseDuration:  max(0, paramtable.Get().QueryViewCfg.LeaseDuration.GetAsDurationByParse()),
+		replicas:      newReplicaDirectory(),
+		ctx:           ctx,
+		pchannel:      pchannel,
+		shards:        make(map[qviews.ShardID]*snShardView),
+		catalog:       catalog,
+		resMgr:        resMgr,
+		leaseDuration: max(0, paramtable.Get().QueryViewCfg.LeaseDuration.GetAsDurationByParse()),
 	}
 
 	grouped := make(map[qviews.ShardID]map[qviews.QueryViewVersion]*snQueryViewStateMachine)
@@ -261,16 +258,18 @@ type QueryViewLease struct {
 }
 
 func (h *SNQueryViewHandler) AcquireLatestUpView(ctx context.Context, shardID qviews.ShardID) (*QueryViewLease, error) {
-	return h.acquireUpViewForSchema(ctx, shardID, nil)
+	return h.AcquireUpViewForPlanning(ctx, shardID, nil, false)
 }
 
 // AcquireUpViewAtSchema selects the newest Up view of one exact read schema.
 // Version zero is an exact version, not a latest selector.
 func (h *SNQueryViewHandler) AcquireUpViewAtSchema(ctx context.Context, shardID qviews.ShardID, schema int32) (*QueryViewLease, error) {
-	return h.acquireUpViewForSchema(ctx, shardID, &schema)
+	return h.AcquireUpViewForPlanning(ctx, shardID, &schema, false)
 }
 
-func (h *SNQueryViewHandler) acquireUpViewForSchema(ctx context.Context, shardID qviews.ShardID, schema *int32) (*QueryViewLease, error) {
+// AcquireUpViewForPlanning keeps schema/load eligibility on retries while
+// bypassing traffic sampling. It does not terminate the shard's handoff window.
+func (h *SNQueryViewHandler) AcquireUpViewForPlanning(ctx context.Context, shardID qviews.ShardID, schema *int32, bypassHandoff bool) (*QueryViewLease, error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -295,7 +294,7 @@ func (h *SNQueryViewHandler) acquireUpViewForSchema(ctx context.Context, shardID
 		// hide an already servable one. Never nest shard locks under h.mu.
 		waits := []reflect.SelectCase{{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(ctx.Done())}}
 		for _, candidate := range candidates {
-			lease, changed, err := candidate.tryAcquireUpViewForSchema(ctx, schema)
+			lease, changed, err := candidate.tryAcquireUpViewForSchema(ctx, schema, bypassHandoff)
 			if lease != nil {
 				return lease, nil
 			}

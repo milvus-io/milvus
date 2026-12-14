@@ -3,6 +3,7 @@ package wab
 import (
 	"context"
 	"fmt"
+	"io"
 	"testing"
 	"time"
 
@@ -82,7 +83,9 @@ func TestMVCCBarriersRetainedUntilConsumed(t *testing.T) {
 	require.Len(t, w.pendingMessages.buf, 1)
 	w.ReleaseThrough(40)
 	require.Empty(t, w.pendingMessages.buf, "consumed barriers can expire without another durable confirmation")
-	require.EqualValues(t, 10, w.lastPersistedTimeTickMessage.TimeTick())
+	tick, err := w.PersistedTimeTick()
+	require.NoError(t, err)
+	require.EqualValues(t, 10, tick)
 	w.Append(nil, createMVCCBarrier(50, "a"))
 	msg, err = reader.Next(ctx)
 	require.NoError(t, err)
@@ -93,7 +96,12 @@ func TestMVCCBarriersRetainedUntilConsumed(t *testing.T) {
 	require.EqualValues(t, 50, w.pendingMessages.buf[0].Message.TimeTick())
 	w.ReleaseThrough(60)
 	require.Empty(t, w.pendingMessages.buf)
-	require.EqualValues(t, 60, w.lastPersistedTimeTickMessage.TimeTick())
+	tick, err = w.PersistedTimeTick()
+	require.NoError(t, err)
+	require.EqualValues(t, 60, tick)
+	w.Close()
+	_, err = w.PersistedTimeTick()
+	require.ErrorIs(t, err, io.EOF)
 }
 
 func TestCatchupHandoffSurvivesConsumedVolatileConfirmations(t *testing.T) {

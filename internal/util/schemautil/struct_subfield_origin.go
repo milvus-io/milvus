@@ -74,13 +74,29 @@ func MarkAddedStructSubField(field *schemapb.FieldSchema) {
 	})
 }
 
-// StripStructSubFieldOriginMarker returns params without the internal marker.
-// It never modifies params; it returns params itself when there is nothing to
-// remove.
-func StripStructSubFieldOriginMarker(params []*commonpb.KeyValuePair) []*commonpb.KeyValuePair {
+func isInternalFieldTypeParam(key string) bool {
+	return key == common.StructSubFieldAddedKey || key == common.ArrayTextMatchKey
+}
+
+// StripInternalStructSubFieldParams removes struct sub-field provenance markers
+// that DescribeCollection hides from users while retaining ArrayTextMatchKey
+// so backups preserve text-match admission state.
+func StripInternalStructSubFieldParams(params []*commonpb.KeyValuePair) []*commonpb.KeyValuePair {
+	return stripParamsByKey(params, func(key string) bool {
+		return key == common.StructSubFieldAddedKey
+	})
+}
+
+// StripStructSubFieldComparisonParams removes both provenance and text-match
+// admission markers for CreateCollection idempotency checks.
+func StripStructSubFieldComparisonParams(params []*commonpb.KeyValuePair) []*commonpb.KeyValuePair {
+	return stripParamsByKey(params, isInternalFieldTypeParam)
+}
+
+func stripParamsByKey(params []*commonpb.KeyValuePair, drop func(string) bool) []*commonpb.KeyValuePair {
 	found := false
 	for _, kv := range params {
-		if kv.GetKey() == common.StructSubFieldAddedKey {
+		if drop(kv.GetKey()) {
 			found = true
 			break
 		}
@@ -90,30 +106,47 @@ func StripStructSubFieldOriginMarker(params []*commonpb.KeyValuePair) []*commonp
 	}
 	result := make([]*commonpb.KeyValuePair, 0, len(params)-1)
 	for _, kv := range params {
-		if kv.GetKey() != common.StructSubFieldAddedKey {
+		if !drop(kv.GetKey()) {
 			result = append(result, kv)
 		}
 	}
 	return result
 }
 
-// RejectStructSubFieldOriginMarker rejects a field schema supplied by a user
-// that carries the internal marker.
-func RejectStructSubFieldOriginMarker(field *schemapb.FieldSchema) error {
-	for _, kv := range field.GetTypeParams() {
-		if kv.GetKey() == common.StructSubFieldAddedKey {
-			return merr.WrapErrParameterInvalidMsg("type param %s of field %q is reserved", common.StructSubFieldAddedKey, field.GetName())
+// RejectStructSubFieldOriginParams rejects user-supplied struct sub-field
+// provenance markers while permitting ArrayTextMatchKey as an ops parameter.
+func RejectStructSubFieldOriginParams(field *schemapb.FieldSchema) error {
+	return rejectFieldTypeParamsByPredicate(field, func(key string) bool {
+		return key == common.StructSubFieldAddedKey
+	})
+}
+
+// RejectInternalFieldTypeParams rejects all internal type param markers.
+func RejectInternalFieldTypeParams(field *schemapb.FieldSchema) error {
+	return rejectFieldTypeParamsByPredicate(field, isInternalFieldTypeParam)
+}
+
+func rejectFieldTypeParamsByPredicate(field *schemapb.FieldSchema, reject func(string) bool) error {
+	params := [][]*commonpb.KeyValuePair{field.GetTypeParams()}
+	for node := field.GetTypeSchema(); node != nil; node = node.GetArrayElement() {
+		params = append(params, node.GetTypeParams())
+	}
+	for _, kvs := range params {
+		for _, kv := range kvs {
+			if reject(kv.GetKey()) {
+				return merr.WrapErrParameterInvalidMsg("type param %s of field %q is reserved", kv.GetKey(), field.GetName())
+			}
 		}
 	}
 	return nil
 }
 
-// RejectStructSubFieldOriginMarkerKeys rejects a request that sets or deletes
+// RejectInternalFieldTypeParamKeys rejects a request that sets or deletes
 // the internal marker as a field property.
-func RejectStructSubFieldOriginMarkerKeys(fieldName string, keys ...string) error {
+func RejectInternalFieldTypeParamKeys(fieldName string, keys ...string) error {
 	for _, key := range keys {
-		if key == common.StructSubFieldAddedKey {
-			return merr.WrapErrParameterInvalidMsg("property %s of field %q is reserved", common.StructSubFieldAddedKey, fieldName)
+		if isInternalFieldTypeParam(key) {
+			return merr.WrapErrParameterInvalidMsg("property %s of field %q is reserved", key, fieldName)
 		}
 	}
 	return nil

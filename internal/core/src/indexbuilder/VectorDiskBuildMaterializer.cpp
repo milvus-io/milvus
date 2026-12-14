@@ -351,10 +351,8 @@ VectorDiskBuildMaterializer::Add(const FieldDataPtr& batch) {
         if (vector_array_) {
             batch_vectors = ValidateEmbeddingList(*batch, physical_rows);
         } else if (value_type_ == DataType::VECTOR_SPARSE_U32_F32) {
-            ValidateSparse(*batch, physical_rows);
-            const auto* sparse =
-                dynamic_cast<const FieldData<SparseFloatVector>*>(batch.get());
-            raw_dim_ = std::max(raw_dim_, sparse->Dim());
+            raw_dim_ =
+                std::max(raw_dim_, ValidateSparse(*batch, physical_rows));
         } else {
             ValidateDense(*batch, physical_rows);
         }
@@ -715,16 +713,17 @@ VectorDiskBuildMaterializer::ValidateDense(FieldDataBase& batch,
                expected);
 }
 
-void
+int64_t
 VectorDiskBuildMaterializer::ValidateSparse(FieldDataBase& batch,
                                             size_t physical_rows) const {
     auto* sparse = dynamic_cast<FieldData<SparseFloatVector>*>(&batch);
     AssertInfo(sparse != nullptr,
                "sparse disk vector field-data has the wrong layout");
-    if (sparse->Dim() < 0 || (dim_ > 0 && sparse->Dim() > dim_)) {
+    const auto batch_dim = sparse->Dim();
+    if (batch_dim < 0 || (dim_ > 0 && batch_dim > dim_)) {
         ThrowInfo(DataFormatBroken,
                   "sparse disk vector dimension {} exceeds {}",
-                  sparse->Dim(),
+                  batch_dim,
                   dim_);
     }
     const auto* rows = static_cast<
@@ -749,6 +748,7 @@ VectorDiskBuildMaterializer::ValidateSparse(FieldDataBase& batch,
                   batch.DataSize(),
                   data_bytes);
     }
+    return batch_dim;
 }
 
 size_t

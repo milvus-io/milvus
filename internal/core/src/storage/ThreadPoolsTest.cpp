@@ -343,16 +343,16 @@ TEST(ThreadPool, RejectedBatchSubmissionReturnsAdmissionBytesAndSlots) {
             // Reacquire each released dimension; a failed probe identifies the
             // original leaked reservation. Either way, remove exactly (8, 1).
             (void)budget.TryAcquire({8, 0},
-                                    storage::LoadAdmissionPriority::High);
+                                    storage::LoadSchedulingPriority::High);
             (void)budget.TryAcquire({0, 1},
-                                    storage::LoadAdmissionPriority::High);
+                                    storage::LoadSchedulingPriority::High);
             budget.Release({8, 1});
         }
         budget.SetCapacityBytes(previous_bytes);
         budget.SetCapacitySlots(previous_slots);
     });
     ASSERT_TRUE(
-        budget.TryAcquire({8, 1}, storage::LoadAdmissionPriority::High));
+        budget.TryAcquire({8, 1}, storage::LoadSchedulingPriority::High));
     budget.Release({8, 1});
     int reads = 0;
     int finalized = 0;
@@ -384,9 +384,9 @@ TEST(ThreadPool, RejectedBatchSubmissionReturnsAdmissionBytesAndSlots) {
     EXPECT_EQ(finalized, 0);
     // A ready future must not retain admission until its result is consumed.
     const bool bytes_returned =
-        budget.TryAcquire({8, 0}, storage::LoadAdmissionPriority::High);
+        budget.TryAcquire({8, 0}, storage::LoadSchedulingPriority::High);
     const bool slots_returned =
-        budget.TryAcquire({0, 1}, storage::LoadAdmissionPriority::High);
+        budget.TryAcquire({0, 1}, storage::LoadSchedulingPriority::High);
     EXPECT_TRUE(bytes_returned) << "submission failure leaked transient bytes";
     EXPECT_TRUE(slots_returned) << "submission failure leaked a load slot";
     if (bytes_returned) {
@@ -410,7 +410,7 @@ TEST(ThreadPool, RejectedBatchSubmissionReturnsAdmissionBytesAndSlots) {
     EXPECT_EQ(reads, 0);
     EXPECT_EQ(finalized, 0);
     const bool async_budget_returned =
-        budget.TryAcquire({8, 1}, storage::LoadAdmissionPriority::High);
+        budget.TryAcquire({8, 1}, storage::LoadSchedulingPriority::High);
     EXPECT_TRUE(async_budget_returned);
     if (async_budget_returned) {
         budget.Release({8, 1});

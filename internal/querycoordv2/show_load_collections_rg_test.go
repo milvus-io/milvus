@@ -22,9 +22,6 @@ import (
 
 func TestShowLoadCollectionsQueryViewResourceGroups(t *testing.T) {
 	paramtable.Init()
-	if meta.GlobalFailedLoadCache == nil {
-		meta.GlobalFailedLoadCache = meta.NewFailedLoadCache()
-	}
 	for _, patch := range []*mockey.Mocker{
 		mockey.Mock(catalogkv.Catalog.GetCollections).Return([]*querypb.CollectionLoadInfo(nil), nil).Build(),
 		mockey.Mock(catalogkv.Catalog.GetPartitions).Return(map[int64][]*querypb.PartitionLoadInfo(nil), nil).Build(),
@@ -113,4 +110,12 @@ func TestShowLoadCollectionsQueryViewResourceGroups(t *testing.T) {
 	check("a", -1)
 	require.NoError(t, store.Put(ctx, cfg))
 	check("a", 0) // Release/reload cannot use the former Up configuration.
+}
+
+func TestGetLoadPercentageByResourceGroup_NotHealthy(t *testing.T) {
+	s := &Server{}
+	require.Equal(t, commonpb.StateCode_Initializing, s.State())
+	percentage, err := s.GetLoadPercentageByResourceGroup(t.Context(), 1100, "rg-target")
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	require.EqualValues(t, -1, percentage)
 }

@@ -301,6 +301,13 @@ func TestCollectionUsageHotEnableAndScanInterval(t *testing.T) {
 	require.Len(t, dispatcher.Get(enabledKey), enabledWatchers)
 	require.Len(t, dispatcher.Get(autoLoadKey), autoLoadWatchers)
 	require.Len(t, dispatcher.Get(intervalKey), intervalWatchers)
+
+	// A dispatch may have copied the watcher before close unregistered it.
+	manager.configWatcher.OnEvent(nil)
+	manager.mu.Lock()
+	enabled := manager.enabled
+	manager.mu.Unlock()
+	require.False(t, enabled, "a delayed callback must not re-enable a closed manager")
 }
 
 func TestCollectionUsageFeatureGatesClearActivityAndRestartTTI(t *testing.T) {
@@ -906,7 +913,7 @@ func TestAutoReleaseMemoryUsageUsesRawWeightedWorkerMemory(t *testing.T) {
 			nodes := session.NewNodeManager()
 			catalog := metastoremocks.NewQueryCoordCatalog(t)
 			catalog.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything).Return(nil).Maybe()
-			manager := meta.NewMeta(nil, catalog, nodes, metacache.NewMetaStore(nil))
+			manager := meta.NewMeta(catalog, nodes, metacache.NewMetaStore(nil))
 			const healthyRG = "healthy"
 			for id := int64(1); id <= 7; id++ {
 				labels := map[string]string{}
@@ -969,7 +976,7 @@ func TestAutoReleaseMemoryUsageQueuedNodeGetsFullTimeout(t *testing.T) {
 	nodes := session.NewNodeManager()
 	catalog := metastoremocks.NewQueryCoordCatalog(t)
 	catalog.EXPECT().SaveResourceGroup(mock.Anything, mock.Anything).Return(nil).Maybe()
-	manager := meta.NewMeta(nil, catalog, nodes, metacache.NewMetaStore(nil))
+	manager := meta.NewMeta(catalog, nodes, metacache.NewMetaStore(nil))
 	for id := int64(1); id <= nodeCount; id++ {
 		nodes.Add(session.NewNodeInfo(session.ImmutableNodeInfo{NodeID: id}))
 		manager.HandleNodeUp(context.Background(), id)

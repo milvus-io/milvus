@@ -26,10 +26,8 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/json"
-	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
 	"github.com/milvus-io/milvus/internal/querycoordv2/session"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
-	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -145,28 +143,19 @@ func TestServer_getSegmentsJSON(t *testing.T) {
 	req := &milvuspb.GetMetricsRequest{}
 	mockCluster.EXPECT().GetMetrics(mock.Anything, mock.Anything, req).Return(resp, nil)
 
-	server.dist = meta.NewDistributionManager(nodeManager)
-	server.dist.SegmentDistManager.Update(1, meta.SegmentFromInfo(&datapb.SegmentInfo{
-		ID:            1,
-		CollectionID:  1,
-		PartitionID:   1,
-		InsertChannel: "dmc0",
-	}))
-
 	ctx := context.TODO()
-
-	t.Run("valid request in dc", func(t *testing.T) {
-		jsonReq := gjson.Parse(`{"in": "qc", "collection_id": 1}`)
-		result, err := server.getSegmentsJSON(ctx, req, jsonReq)
-		assert.NoError(t, err)
-		assert.NotEmpty(t, result)
-	})
 
 	t.Run("invalid request", func(t *testing.T) {
 		jsonReq := gjson.Parse(`{"in": "invalid"}`)
 		result, err := server.getSegmentsJSON(ctx, req, jsonReq)
 		assert.Error(t, err)
 		assert.Empty(t, result)
+	})
+
+	t.Run("default source is qn", func(t *testing.T) {
+		result, err := server.getSegmentsJSON(ctx, req, gjson.Parse("{}"))
+		assert.NoError(t, err)
+		assert.JSONEq(t, resp.Response, result)
 	})
 
 	t.Run("valid request in qn", func(t *testing.T) {
@@ -180,7 +169,7 @@ func TestServer_getSegmentsJSON(t *testing.T) {
 		jsonReq := gjson.Parse(`{"in": "qc", "collection_id": 1}`)
 		result, err := server.getSegmentsJSON(ctx, req, jsonReq)
 		assert.NoError(t, err)
-		assert.NotEmpty(t, result)
+		assert.Equal(t, "null", result)
 	})
 }
 

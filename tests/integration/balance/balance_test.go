@@ -55,6 +55,14 @@ func (s *BalanceTestSuit) SetupSuite() {
 	s.WithMilvusConfig(cfg.BalancerTargetLogicalSizePerNode.Key, "1000")
 	s.WithMilvusConfig(cfg.BalancerResourceGroupAbsoluteTolerance.Key, "1")
 	s.WithMilvusConfig(cfg.BalancerResourceGroupRelativeTolerance.Key, "0")
+	// These tests assert exact per-node segment counts (e.g. 30 segments -> 10/10/10).
+	// The default movement/load costs create a one-segment dead band: the final
+	// balancing move's energy gain (~150 logical-size units) is smaller than its
+	// migration cost (move 0.02 + load 0.08 per unit on a node without the resource),
+	// so the balancer legitimately stops one segment short of exact balance. Zero the
+	// costs so the balancer converges to the exact counts these tests require.
+	s.WithMilvusConfig(cfg.BalancerMoveCostPerUnit.Key, "0")
+	s.WithMilvusConfig(cfg.BalancerLoadCostPerUnit.Key, "0")
 	s.WithMilvusConfig(paramtable.Get().QueryNodeCfg.GracefulStopTimeout.Key, "1")
 	s.WithMilvusConfig(paramtable.Get().StreamingCfg.WALBalancerPolicyMinRebalanceIntervalThreshold.Key, "1ms")
 

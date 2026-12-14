@@ -1076,7 +1076,7 @@ CreateExternalSegment(SegmentSealedUPtr& holder,
     return dynamic_cast<ChunkedSegmentSealedImpl*>(holder.get());
 }
 
-std::shared_ptr<ChunkedColumnInterface>
+std::shared_ptr<ChunkStorage>
 BuildExternalTextColumn(const FieldMeta& field_meta) {
     arrow::BinaryBuilder builder;
     EXPECT_TRUE(builder.Append("external text 0").ok());
@@ -3897,6 +3897,31 @@ TEST(InjectExtfsInheritedFields, MaxConnectionsAbsentWhenUnset) {
     ::InjectExternalSpecProperties(props, 42, "s3://my-bucket/key", "");
 
     EXPECT_EQ(props.count("extfs.42.max_connections"), 0u);
+}
+
+// minio.azure.forceFlatNamespace reaches external sources too, in both variant
+// shapes: a string from the Go FFI path and a bool from MakeStorageProperties.
+TEST(InjectExtfsInheritedFields, AzureForceFlatNamespaceMirrored) {
+    {
+        milvus_storage::api::Properties props;
+        props[PROPERTY_FS_AZURE_FORCE_FLAT_NAMESPACE] = std::string("true");
+
+        ::InjectExternalSpecProperties(props, 42, "s3://my-bucket/key", "");
+
+        EXPECT_EQ(std::get<std::string>(
+                      props.at("extfs.42.azure_force_flat_namespace")),
+                  "true");
+    }
+    {
+        milvus_storage::api::Properties props;
+        props[PROPERTY_FS_AZURE_FORCE_FLAT_NAMESPACE] = true;
+
+        ::InjectExternalSpecProperties(props, 7, "s3://my-bucket/key", "");
+
+        EXPECT_EQ(std::get<std::string>(
+                      props.at("extfs.7.azure_force_flat_namespace")),
+                  "true");
+    }
 }
 
 // Present-but-zero must be treated as unset, in both variant shapes. A

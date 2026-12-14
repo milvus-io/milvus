@@ -77,7 +77,7 @@ func installBackends(t *testing.T) (*physicalLog, *physicalLog, OpenBackend) {
 		for k, v := range msg.Properties().ToRawMap() {
 			properties[k] = v
 		}
-		b.messages = append(b.messages, message.NewImmutableMesasge(id, append([]byte(nil), msg.Payload()...), properties))
+		b.messages = append(b.messages, message.NewImmutableMesasge(id, append([]byte(nil), msg.IntoMessageProto().Payload...), properties))
 		close(b.changed)
 		b.changed = make(chan struct{})
 		if b.failAfterAppend {

@@ -69,6 +69,9 @@ func (ar *PartialAggregationResult) GetAllRetrieveCount() int64 {
 
 // emptyFields describes the aggregate layout without inventing a contribution.
 func (reducer *GroupAggReducer) emptyFields() ([]*schemapb.FieldData, error) {
+	if HasPercentile(reducer.aggregates) {
+		return reducer.percentileTemplates(true)
+	}
 	layout, err := reducer.layout()
 	if err != nil {
 		return nil, err
@@ -158,9 +161,11 @@ func getAggregateResultType(op planpb.AggregateOp, inputType schemapb.DataType) 
 	case planpb.AggregateOp_count:
 		// count aggregation always returns Int64
 		return schemapb.DataType_Int64, nil
-	case planpb.AggregateOp_avg:
-		// avg aggregation always returns Double
+	case planpb.AggregateOp_avg, planpb.AggregateOp_mean, planpb.AggregateOp_m2:
+		// avg and the variance state mean and m2 always return Double
 		return schemapb.DataType_Double, nil
+	case planpb.AggregateOp_percentile:
+		return schemapb.DataType_Array, nil
 	case planpb.AggregateOp_min, planpb.AggregateOp_max:
 		// min/max keep the original field type
 		return inputType, nil
@@ -213,7 +218,19 @@ func (reducer *GroupAggReducer) prepareLayout() (*aggregationLayout, error) {
 	}
 
 	// Add types for aggregates
-	for _, agg := range reducer.aggregates {
+	aggs := reducer.aggregates
+	isVarState := func(i int, op planpb.AggregateOp, fieldID int64) bool {
+		return i >= 0 && i < len(aggs) && aggs[i].GetOp() == op && aggs[i].GetFieldId() == fieldID
+	}
+	for idx, agg := range aggs {
+		op, fieldID := agg.GetOp(), agg.GetFieldId()
+		badMean := op == planpb.AggregateOp_mean && (!isVarState(idx+1, planpb.AggregateOp_count, fieldID) ||
+			!isVarState(idx+2, planpb.AggregateOp_m2, fieldID))
+		badM2 := op == planpb.AggregateOp_m2 && !isVarState(idx-2, planpb.AggregateOp_mean, fieldID)
+		if badMean || badM2 {
+			return nil, merr.WrapErrServiceInternalMsg("aggregate %d of field %d is not part of a mean, count, m2 variance state",
+				idx, fieldID)
+		}
 		var expectedType schemapb.DataType
 		if agg.GetOp() == planpb.AggregateOp_count {
 			// count aggregation always returns Int64
@@ -278,6 +295,9 @@ func (reducer *GroupAggReducer) validatePartialAggregationResults(results []*Par
 }
 
 func (reducer *GroupAggReducer) mergeValues(ctx context.Context, results []*PartialAggregationResult) (*PartialAggregationResult, error) {
+	if HasPercentile(reducer.aggregates) {
+		return reducer.reducePercentile(ctx, results, nil)
+	}
 	if len(results) == 1 {
 		return results[0], nil
 	}
@@ -326,11 +346,13 @@ func (reducer *GroupAggReducer) mergeValues(ctx context.Context, results []*Part
 		rows[idx] = NewRow(fieldValues)
 	}
 	for row := 1; row < len(rows); row++ {
-		for col := 0; col < outputColumnCount; col++ {
-			rows[0].UpdateFieldValue(rows[row], col, aggs[col])
+		if err := rows[0].Merge(rows[row], 0, aggs); err != nil {
+			return nil, err
 		}
 	}
-	AssembleSingleRow(outputColumnCount, rows[0], reducedResult.fieldDatas)
+	if err := AssembleSingleRow(outputColumnCount, rows[0], reducedResult.fieldDatas); err != nil {
+		return nil, err
+	}
 	return reducedResult, nil
 }
 
@@ -504,6 +526,7 @@ func (buffer *GroupAggBuffer) Result() (*PartialAggregationResult, error) {
 type FinalAggregationResult struct {
 	fieldDatas       []*schemapb.FieldData
 	allRetrieveCount int64
+	stateInputs      map[int][]percentileSources
 }
 
 func (r *FinalAggregationResult) GetFieldDatas() []*schemapb.FieldData { return r.fieldDatas }
@@ -522,12 +545,10 @@ func (reducer *GroupAggReducer) DecodePartial(fields []*schemapb.FieldData, coun
 	}
 	rows := -1
 	for i, field := range fields {
-		accessor, err := NewFieldAccessor(field.GetType())
+		n, err := fieldDataRowCount(field)
 		if err != nil {
 			return nil, err
 		}
-		accessor.SetVals(field)
-		n := accessor.RowCount()
 		if rows == -1 {
 			rows = n
 		}
@@ -599,8 +620,11 @@ func (reducer *GroupAggReducer) EncodePartial(result *PartialAggregationResult) 
 		if len(reducer.groupByFieldIds) == 0 {
 			for i, aggregate := range reducer.aggregates {
 				value := NewNullFieldValue()
-				if aggregate.GetOp() == planpb.AggregateOp_count {
+				switch aggregate.GetOp() {
+				case planpb.AggregateOp_count:
 					value = NewFieldValue(int64(0))
+				case planpb.AggregateOp_percentile:
+					value = NewFieldValue(emptyPercentileScalar())
 				}
 				if err := AssembleSingleValue(value, fields[i]); err != nil {
 					return nil, err

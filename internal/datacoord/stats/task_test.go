@@ -1971,7 +1971,7 @@ func (s *statsTaskSuite) TestObsoleteTaskRetiresBeforeAdmission() {
 				return taskcommon.Resource{CPU: 1, Memory: 100 << 30}, true
 			})
 			s.False(st.CanCompleteOnCoordinator())
-			s.Equal(globalTask.LocalNeedsWorker, st.CompleteOnCoordinator(context.Background()), "a buildable task still needs a worker")
+			s.Equal(globalTask.LocalNeedsWorker, st.CompleteOnCoordinator(context.Background(), nil), "a buildable task still needs a worker")
 			if missing {
 				mt.Segments.DropSegment(s.segID)
 			} else {
@@ -1983,12 +1983,12 @@ func (s *statsTaskSuite) TestObsoleteTaskRetiresBeforeAdmission() {
 			stm.catalog = catalog
 			catalog.EXPECT().DropStatsTask(mock.Anything, s.taskID).Return(errors.New("metadata unavailable")).Once()
 			s.True(st.CanCompleteOnCoordinator())
-			s.Equal(globalTask.LocalRetry, st.CompleteOnCoordinator(context.Background()))
+			s.Equal(globalTask.LocalRetry, st.CompleteOnCoordinator(context.Background(), nil))
 			s.Equal(indexpb.JobState_JobStateInit, st.GetState())
 			s.NotNil(stm.GetStatsTask(s.taskID))
 			catalog.EXPECT().DropStatsTask(mock.Anything, s.taskID).Return(nil).Once()
 			s.True(st.CanCompleteOnCoordinator())
-			s.Equal(globalTask.LocalCompleted, st.CompleteOnCoordinator(context.Background()))
+			s.Equal(globalTask.LocalCompleted, st.CompleteOnCoordinator(context.Background(), nil))
 			s.Equal(indexpb.JobState_JobStateNone, st.GetState())
 			s.Nil(stm.GetStatsTask(s.taskID))
 		})
@@ -2011,7 +2011,7 @@ func (s *statsTaskSuite) TestCoordinatorCompletionDeadlineReachesCatalog() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 	defer cancel()
 	version := st.GetVersion()
-	st.CompleteOnCoordinator(ctx)
+	st.CompleteOnCoordinator(ctx, nil)
 	s.Equal(indexpb.JobState_JobStateInit, st.GetState())
 	s.Equal(version, st.GetVersion())
 	s.NotNil(stm.GetStatsTask(s.taskID))

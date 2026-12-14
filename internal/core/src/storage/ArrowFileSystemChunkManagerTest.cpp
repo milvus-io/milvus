@@ -224,28 +224,20 @@ TEST(ArrowFileSystemChunkManager, InvalidPropertyTypesReturnErrors) {
                   "Properties must not be null");
 }
 
-TEST(ArrowFileSystemChunkManager, EmptyProbePrefixIsAccepted) {
+TEST(ArrowFileSystemChunkManager, ConstructionDoesNotList) {
     auto fs = std::make_shared<ProbeFileSystem>();
-    fs->list_status = arrow::internal::IOErrorFromErrno(ENOENT, "empty probe");
     const ListMetricsSnapshot metrics;
     ArrowFileSystemChunkManager cm(fs, "bucket", "files");
-    metrics.ExpectDelta(1, 0);
-    ASSERT_EQ(fs->selectors.size(), 1);
-    EXPECT_EQ(fs->selectors.front().base_dir, "files/justforconnectioncheck");
-    EXPECT_FALSE(fs->selectors.front().allow_not_found);
-    EXPECT_FALSE(fs->selectors.front().recursive);
+    EXPECT_TRUE(fs->selectors.empty());
+    metrics.ExpectDelta(0, 0);
     EXPECT_EQ(cm.GetRootPath(), "files");
     EXPECT_EQ(cm.GetBucketName(), "bucket");
-
-    fs->selectors.clear();
-    ArrowFileSystemChunkManager without_probe(
-        fs, "bucket", "files", /*check_connection=*/false);
-    EXPECT_TRUE(fs->selectors.empty());
-    metrics.ExpectDelta(1, 0);
 }
 
-TEST(ArrowFileSystemChunkManager, ProbeFailuresKeepTheirCodes) {
+TEST(ArrowFileSystemChunkManager, ListFailuresKeepTheirCodes) {
     using milvus_storage::ExtendStatusCode;
+    auto fs = std::make_shared<ProbeFileSystem>();
+    ArrowFileSystemChunkManager cm(fs, "bucket", "files");
     for (const auto& [detail, code] :
          std::vector<std::pair<ExtendStatusCode, ErrorCode>>{
              {ExtendStatusCode::AwsErrorNotFound, ObjectNotExist},
@@ -254,24 +246,13 @@ TEST(ArrowFileSystemChunkManager, ProbeFailuresKeepTheirCodes) {
              {ExtendStatusCode::StorageTransientTimeout, StorageTransientError},
              {ExtendStatusCode::StorageTransientThrottling,
               StorageTransientError}}) {
-        auto fs = std::make_shared<ProbeFileSystem>();
         fs->list_status =
-            milvus_storage::MakeExtendError(detail, "backend probe failed");
+            milvus_storage::MakeExtendError(detail, "backend list failed");
         const ListMetricsSnapshot metrics;
         ExpectFailure(
-            [&] { ArrowFileSystemChunkManager cm(fs, "bucket", "files"); },
-            code,
-            "backend probe failed");
+            [&] { cm.ListWithPrefix("files/"); }, code, "backend list failed");
         metrics.ExpectDelta(0, 1);
     }
-    auto fs = std::make_shared<ProbeFileSystem>();
-    fs->list_status = arrow::Status::Invalid("invalid configured root");
-    const ListMetricsSnapshot metrics;
-    ExpectFailure(
-        [&] { ArrowFileSystemChunkManager cm(fs, "bucket", "files"); },
-        ConfigInvalid,
-        "invalid configured root");
-    metrics.ExpectDelta(0, 1);
 }
 
 TEST(ArrowFileSystemChunkManager, SizeAndExistUseExactCompleteKeys) {
@@ -325,29 +306,28 @@ TEST(ArrowFileSystemChunkManager, ListPreservesRawPrefixAndOmitsDirectories) {
     auto fs = std::make_shared<ProbeFileSystem>();
     const ListMetricsSnapshot metrics;
     ArrowFileSystemChunkManager cm(fs, "bucket", "files");
-    metrics.ExpectDelta(1, 0);
     for (const auto* path : {"a/3", "a/30", "a/4"}) {
         fs->entries.emplace_back(path, arrow::fs::FileType::File);
     }
     fs->entries.emplace_back("a/3/subdir", arrow::fs::FileType::Directory);
     EXPECT_EQ(cm.ListWithPrefix("a/3"),
               (std::vector<std::string>{"a/3", "a/30"}));
-    metrics.ExpectDelta(2, 0);
+    metrics.ExpectDelta(1, 0);
     EXPECT_EQ(fs->selectors.back().base_dir, "a");
     EXPECT_TRUE(fs->selectors.back().recursive);
     fs->list_status =
         arrow::internal::IOErrorFromErrno(ENOENT, "no such prefix");
     EXPECT_TRUE(cm.ListWithPrefix("a/").empty());
-    metrics.ExpectDelta(3, 0);
+    metrics.ExpectDelta(2, 0);
     fs->list_status = milvus_storage::MakeExtendError(
         milvus_storage::ExtendStatusCode::AwsErrorNotFound, "bucket missing");
     ExpectFailure(
         [&] { cm.ListWithPrefix("a/"); }, ObjectNotExist, "bucket missing");
-    metrics.ExpectDelta(3, 1);
+    metrics.ExpectDelta(2, 1);
     fs->list_status = arrow::Status::OK();
     fs->entries.clear();
     EXPECT_TRUE(cm.ListWithPrefix("a/").empty());
-    metrics.ExpectDelta(4, 1);
+    metrics.ExpectDelta(3, 1);
 }
 
 TEST(ArrowFileSystemChunkManager, RemoveIsIdempotentButKeepsOtherErrors) {

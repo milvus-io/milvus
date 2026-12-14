@@ -38,7 +38,7 @@
 
 namespace milvus {
 
-class ChunkedColumnInterface;
+class ColumnInterface;
 
 struct ElementRowInfo {
     int32_t row_id;
@@ -286,7 +286,7 @@ class StructElementOffsetsSealed : public IStructElementOffsets {
                                 TargetBitmapView row_result) const override;
 
     static std::shared_ptr<StructElementOffsetsSealed>
-    BuildFromColumn(const ChunkedColumnInterface& column,
+    BuildFromColumn(const ColumnInterface& column,
                     const FieldMeta& field_meta,
                     int64_t row_count,
                     OpContext* op_ctx = nullptr);

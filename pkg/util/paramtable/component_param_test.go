@@ -94,16 +94,16 @@ func TestSearchFanoutPoolSizeRatioValidation(t *testing.T) {
 	}
 }
 
-func TestSegmentChangeOptInDefault(t *testing.T) {
+func TestSegmentChangeEnabledDefault(t *testing.T) {
 	params := &ComponentParam{}
 	params.Init(NewBaseTable(SkipRemote(true)))
 	item := &params.DataCoordCfg.SegmentChangeEnabled
 	require.Equal(t, "false", item.DefaultValue)
 	require.False(t, item.GetAsBool())
-	require.NoError(t, params.Save(item.Key, "true"))
-	require.True(t, item.GetAsBool())
 	require.NoError(t, params.Save(item.Key, "false"))
 	require.False(t, item.GetAsBool())
+	require.NoError(t, params.Save(item.Key, "true"))
+	require.True(t, item.GetAsBool())
 }
 
 func TestDataNodeConcurrencyAndImportMemoryFallbacks(t *testing.T) {
@@ -186,6 +186,7 @@ func TestComponentParamDerivedLocalStoragePathsUseCanonicalFrozenValue(t *testin
 	wantRoot := filepath.Clean(root)
 	require.Equal(t, wantRoot, params.LocalStorageCfg.Path.GetValue())
 	require.Equal(t, filepath.Join(wantRoot, "pprof"), params.ProfileCfg.PprofPath.GetValue())
+	require.Equal(t, filepath.Join(wantRoot, "analyzer"), params.FunctionCfg.LocalResourcePath.GetValue())
 	require.Equal(t, filepath.Join(wantRoot, "mmap"), params.QueryNodeCfg.MmapDirPath.GetValue())
 	initialDiskCapacity := params.QueryNodeCfg.DiskCapacityLimit.GetValue()
 
@@ -198,6 +199,7 @@ func TestComponentParamDerivedLocalStoragePathsUseCanonicalFrozenValue(t *testin
 	}, time.Second, 10*time.Millisecond)
 	require.Equal(t, wantRoot, params.LocalStorageCfg.Path.GetValue())
 	require.Equal(t, filepath.Join(wantRoot, "pprof"), params.ProfileCfg.PprofPath.GetValue())
+	require.Equal(t, filepath.Join(wantRoot, "analyzer"), params.FunctionCfg.LocalResourcePath.GetValue())
 	require.Equal(t, filepath.Join(wantRoot, "mmap"), params.QueryNodeCfg.MmapDirPath.GetValue())
 	require.Equal(t, initialDiskCapacity, params.QueryNodeCfg.DiskCapacityLimit.GetValue())
 	require.NoDirExists(t, filepath.Join(workingDir, "relative"))
@@ -301,21 +303,21 @@ func TestComponentParam_DataCoordBumpSchemaVersionCompactionParams(t *testing.T)
 	assert.EqualValues(t, 1, params.DataCoordCfg.BumpSchemaVersionCompactionSlotUsage.GetAsInt64())
 }
 
-func TestComponentParam_DataCoordSnapshotExportCopyConcurrency(t *testing.T) {
+func TestComponentParam_DataCoordSnapshotExportMaxConcurrentJobs(t *testing.T) {
 	Init()
 	params := Get()
-	key := params.DataCoordCfg.SnapshotExportCopyConcurrency.Key
+	key := params.DataCoordCfg.SnapshotExportMaxConcurrentJobs.Key
 	params.Reset(key)
 	t.Cleanup(func() { params.Reset(key) })
 
-	assert.Equal(t, 16, params.DataCoordCfg.SnapshotExportCopyConcurrency.GetAsInt())
+	assert.Equal(t, 1, params.DataCoordCfg.SnapshotExportMaxConcurrentJobs.GetAsInt())
 
-	params.Save(key, "3")
-	assert.Equal(t, 3, params.DataCoordCfg.SnapshotExportCopyConcurrency.GetAsInt())
+	params.Save(key, "4")
+	assert.Equal(t, 4, params.DataCoordCfg.SnapshotExportMaxConcurrentJobs.GetAsInt())
 
 	for _, invalid := range []string{"0", "-1", "invalid"} {
 		params.Save(key, invalid)
-		assert.Equal(t, 16, params.DataCoordCfg.SnapshotExportCopyConcurrency.GetAsInt())
+		assert.Equal(t, 1, params.DataCoordCfg.SnapshotExportMaxConcurrentJobs.GetAsInt(), invalid)
 	}
 }
 
@@ -373,6 +375,33 @@ func TestExprCacheConfig(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestExecuteDQLLimitsConfig(t *testing.T) {
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true))
+	t.Cleanup(base.mgr.Close)
+	params := proxyConfig{}
+	params.init(base)
+
+	for _, tc := range []struct {
+		item     *ParamItem
+		fallback int64
+	}{
+		{&params.ExecuteDQLMaxTaskNum, 64},
+	} {
+		t.Run(tc.item.Key, func(t *testing.T) {
+			require.Equal(t, tc.fallback, tc.item.GetAsInt64())
+			require.NoError(t, base.Save(tc.item.Key, "1"))
+			require.EqualValues(t, 1, tc.item.GetAsInt64())
+			for _, invalid := range []string{"0", "-1", "invalid", "1.5", "9223372036854775808"} {
+				require.NoError(t, base.Save(tc.item.Key, invalid))
+				require.Equal(t, tc.fallback, tc.item.GetAsInt64(), invalid)
+			}
+		})
+	}
+	require.EqualValues(t, 16, params.ExecuteDQLMaxConcurrencyPerTask.GetAsInt64())
+	require.NoError(t, base.Save(params.ExecuteDQLMaxConcurrencyPerTask.Key, "3"))
+	require.EqualValues(t, 3, params.ExecuteDQLMaxConcurrencyPerTask.GetAsInt64())
 }
 
 func TestMembershipFilterConfig(t *testing.T) {
@@ -1172,11 +1201,11 @@ func TestComponentParam(t *testing.T) {
 		assert.Equal(t, "close", params.CommonCfg.ProxyFileResourceMode.GetValue())
 		params.Save("common.fileResource.mode.proxy", "sync")
 		assert.Equal(t, "sync", params.CommonCfg.ProxyFileResourceMode.GetValue())
-		assert.Equal(t, int64(0), params.CommonCfg.FileResourceMaxFileSize.GetAsSize())
+		assert.Equal(t, int64(256*1024*1024), params.CommonCfg.FileResourceMaxFileSize.GetAsSize())
 		params.Save("common.fileResource.maxFileSize", "2g")
 		assert.Equal(t, int64(2*1024*1024*1024), params.CommonCfg.FileResourceMaxFileSize.GetAsSize())
 		params.Save("common.fileResource.maxFileSize", "-1")
-		assert.Equal(t, int64(0), params.CommonCfg.FileResourceMaxFileSize.GetAsSize())
+		assert.Equal(t, int64(256*1024*1024), params.CommonCfg.FileResourceMaxFileSize.GetAsSize())
 		assert.Equal(t, 5*time.Minute, params.CommonCfg.FileResourceDownloadTimeout.GetAsDurationByParse())
 		params.Save("common.fileResource.downloadTimeout", "30s")
 		assert.Equal(t, 30*time.Second, params.CommonCfg.FileResourceDownloadTimeout.GetAsDurationByParse())
@@ -1280,13 +1309,6 @@ func TestComponentParam(t *testing.T) {
 		params.Reset(Params.SearchPlaceholderLogRateLimit.Key)
 		assert.Zero(t, Params.SearchPlaceholderLogRateLimit.GetAsFloat())
 
-		assert.Equal(t, "proxy.splitChunk", Params.SplitChunkProxy.Key)
-		assert.True(t, Params.SplitChunkProxy.GetAsBool())
-		params.Save(Params.SplitChunkProxy.Key, "false")
-		assert.False(t, Params.SplitChunkProxy.GetAsBool())
-		params.Reset(Params.SplitChunkProxy.Key)
-		assert.True(t, Params.SplitChunkProxy.GetAsBool())
-
 		t.Logf("TimeTickInterval: %v", &Params.TimeTickInterval)
 
 		t.Logf("healthCheckTimeout: %v", &Params.HealthCheckTimeout)
@@ -1327,11 +1349,12 @@ func TestComponentParam(t *testing.T) {
 
 		t.Logf("ShardLeaderCacheInterval: %d", Params.ShardLeaderCacheInterval.GetAsInt64())
 
-		assert.Equal(t, Params.ReplicaSelectionPolicy.GetValue(), "look_aside")
+		assert.Equal(t, Params.ReplicaSelectionPolicy.GetValue(), "latency_weighted")
 		params.Save(Params.ReplicaSelectionPolicy.Key, "round_robin")
 		assert.Equal(t, Params.ReplicaSelectionPolicy.GetValue(), "round_robin")
 		params.Save(Params.ReplicaSelectionPolicy.Key, "look_aside")
 		assert.Equal(t, Params.ReplicaSelectionPolicy.GetValue(), "look_aside")
+		params.Reset(Params.ReplicaSelectionPolicy.Key)
 		assert.Equal(t, Params.CheckQueryNodeHealthInterval.GetAsInt(), 1000)
 		assert.Equal(t, Params.CostMetricsExpireTime.GetAsInt(), 1000)
 		assert.Equal(t, Params.RetryTimesOnReplica.GetAsInt(), 5)
@@ -1622,6 +1645,13 @@ func TestComponentParam(t *testing.T) {
 		assert.Equal(t, 100*time.Millisecond, Params.SchedulePolicyTaskDeadlineAdvance.GetAsDurationByParse())
 		assert.NoError(t, params.Save(Params.SchedulePolicyTaskDeadlineAdvance.Key, "100"))
 		assert.Equal(t, 100*time.Millisecond, Params.SchedulePolicyTaskDeadlineAdvance.GetAsDurationByParse())
+
+		assert.Equal(t, time.Millisecond, Params.SchedulePolicyTaskCleanupInterval.GetAsDurationByParse())
+		defer params.Reset(Params.SchedulePolicyTaskCleanupInterval.Key)
+		assert.NoError(t, params.Save(Params.SchedulePolicyTaskCleanupInterval.Key, "500us"))
+		assert.Equal(t, 500*time.Microsecond, Params.SchedulePolicyTaskCleanupInterval.GetAsDurationByParse())
+		assert.NoError(t, params.Save(Params.SchedulePolicyTaskCleanupInterval.Key, "0"))
+		assert.Equal(t, time.Duration(0), Params.SchedulePolicyTaskCleanupInterval.GetAsDurationByParse())
 		assert.Equal(t, 10.0, Params.CPURatio.GetAsFloat())
 		assert.Equal(t, uint32(hardware.GetCPUNum()), Params.KnowhereThreadPoolSize.GetAsUint32())
 		assert.Equal(t, "10s", Params.MigrateDataTimeout.DefaultValue)
@@ -1658,6 +1688,13 @@ func TestComponentParam(t *testing.T) {
 
 		nprobe = Params.InterimIndexNProbe.GetAsInt64()
 		assert.Equal(t, int64(16), nprobe)
+
+		assert.Equal(t, false, Params.InterimIndexAsyncBuild.GetAsBool())
+		assert.Equal(t, "queryNode.segcore.interimIndex.asyncGrowingBuild", Params.InterimIndexAsyncBuild.Key)
+		assert.Equal(t, int64(20), Params.InterimIndexAsyncFinalizeBudgetMs.GetAsInt64())
+		assert.Equal(t, "queryNode.segcore.interimIndex.asyncGrowingFinalizeBudgetMs", Params.InterimIndexAsyncFinalizeBudgetMs.Key)
+		assert.Equal(t, int64(30000), Params.InterimIndexAsyncCatchupDeadlineMs.GetAsInt64())
+		assert.Equal(t, "queryNode.segcore.interimIndex.asyncGrowingCatchupDeadlineMs", Params.InterimIndexAsyncCatchupDeadlineMs.Key)
 
 		params.Remove("queryNode.segcore.growing.nlist")
 		params.Remove("queryNode.segcore.growing.nprobe")
@@ -1710,15 +1747,15 @@ func TestComponentParam(t *testing.T) {
 		params.Save(Params.ExternalCollectionUseTakeForOutput.Key, "false")
 		assert.False(t, Params.ExternalCollectionUseTakeForOutput.GetAsBool())
 		defer params.Reset(Params.TakeForOutputResultCountLimit.Key)
-		assert.Equal(t, int64(10000), Params.TakeForOutputResultCountLimit.GetAsInt64())
+		assert.Equal(t, int64(1000000), Params.TakeForOutputResultCountLimit.GetAsInt64())
 		params.Save(Params.TakeForOutputResultCountLimit.Key, "0")
 		assert.Equal(t, int64(0), Params.TakeForOutputResultCountLimit.GetAsInt64())
 		params.Save(Params.TakeForOutputResultCountLimit.Key, "2048")
 		assert.Equal(t, int64(2048), Params.TakeForOutputResultCountLimit.GetAsInt64())
 		params.Save(Params.TakeForOutputResultCountLimit.Key, "-1")
-		assert.Equal(t, int64(10000), Params.TakeForOutputResultCountLimit.GetAsInt64())
+		assert.Equal(t, int64(1000000), Params.TakeForOutputResultCountLimit.GetAsInt64())
 		params.Save(Params.TakeForOutputResultCountLimit.Key, "invalid")
-		assert.Equal(t, int64(10000), Params.TakeForOutputResultCountLimit.GetAsInt64())
+		assert.Equal(t, int64(1000000), Params.TakeForOutputResultCountLimit.GetAsInt64())
 
 		// test CatchUpStreamingDataTsLag parameter
 		assert.Equal(t, 1*time.Second, Params.CatchUpStreamingDataTsLag.GetAsDurationByParse())
@@ -1960,12 +1997,6 @@ func TestComponentParam(t *testing.T) {
 	})
 
 	t.Run("test streamingConfig", func(t *testing.T) {
-		assert.Equal(t, "streaming.splitChunkSN", params.StreamingCfg.SplitChunkSN.Key)
-		assert.False(t, params.StreamingCfg.SplitChunkSN.GetAsBool())
-		params.Save(params.StreamingCfg.SplitChunkSN.Key, "true")
-		assert.True(t, params.StreamingCfg.SplitChunkSN.GetAsBool())
-		params.Reset(params.StreamingCfg.SplitChunkSN.Key)
-		assert.False(t, params.StreamingCfg.SplitChunkSN.GetAsBool())
 		assert.Equal(t, false, params.StreamingCfg.WALScannerPauseConsumption.GetAsBool())
 		assert.Equal(t, 1*time.Minute, params.StreamingCfg.WALBalancerTriggerInterval.GetAsDurationByParse())
 		assert.Equal(t, 10*time.Millisecond, params.StreamingCfg.WALBalancerBackoffInitialInterval.GetAsDurationByParse())
@@ -1981,7 +2012,6 @@ func TestComponentParam(t *testing.T) {
 		assert.Equal(t, 0.01, params.StreamingCfg.WALBalancerPolicyVChannelFairRebalanceTolerance.GetAsFloat())
 		assert.Equal(t, 3, params.StreamingCfg.WALBalancerPolicyVChannelFairRebalanceMaxStep.GetAsInt())
 		assert.Equal(t, 30*time.Minute, params.StreamingCfg.WALBalancerOperationTimeout.GetAsDurationByParse())
-		assert.Equal(t, 5*time.Second, params.StreamingCfg.WALBalancerNodeLostGracePeriod.GetAsDurationByParse())
 		assert.Equal(t, 4.0, params.StreamingCfg.WALBroadcasterConcurrencyRatio.GetAsFloat())
 		assert.Equal(t, 5*time.Minute, params.StreamingCfg.WALBroadcasterTombstoneCheckInternal.GetAsDurationByParse())
 		assert.Equal(t, 8192, params.StreamingCfg.WALBroadcasterTombstoneMaxCount.GetAsInt())
@@ -1996,7 +2026,10 @@ func TestComponentParam(t *testing.T) {
 		assert.Equal(t, 24*time.Hour, params.StreamingCfg.WALRecoverySchemaExpirationTolerance.GetAsDurationByParse())
 		assert.Equal(t, 100, params.StreamingCfg.WALRecoveryMaxDirtyMessage.GetAsInt())
 		assert.Equal(t, 10*time.Second, params.StreamingCfg.WALRecoveryPersistInterval.GetAsDurationByParse())
-		assert.Equal(t, int64(4*1024*1024*1024), params.StreamingCfg.SummaryMaxBytesPerPChannel.GetAsSize())
+		assert.Equal(t, int64(4*1024*1024*1024), params.StreamingCfg.SummaryMaxRetentionBytes.GetAsSize())
+		assert.Equal(t, 24*time.Hour, params.StreamingCfg.SummaryMaxRetentionDuration.GetAsDurationByParse())
+		assert.Equal(t, 10*time.Minute, params.StreamingCfg.SummaryGCIntervalDuration.GetAsDurationByParse())
+		assert.Equal(t, 24*time.Hour, params.StreamingCfg.SummaryOrphanGCIntervalDuration.GetAsDurationByParse())
 		assert.Equal(t, int64(64*1024*1024), params.StreamingCfg.SummaryCacheBytesPerPChannel.GetAsSize())
 		assert.Equal(t, 256, params.StreamingCfg.IdempotencyMaxKeyLength.GetAsInt())
 		assert.Equal(t, int64(4*1024*1024*1024), params.StreamingCfg.WALRecoveryTailLowWatermark.GetAsSize())
@@ -2088,7 +2121,7 @@ func TestComponentParam(t *testing.T) {
 		params.Save(params.StreamingCfg.WALRecoveryGracefulCloseTimeout.Key, "4s")
 		params.Save(params.StreamingCfg.WALRecoveryMaxDirtyMessage.Key, "200")
 		params.Save(params.StreamingCfg.WALRecoveryPersistInterval.Key, "20s")
-		params.Save(params.StreamingCfg.SummaryMaxBytesPerPChannel.Key, "1GB")
+		params.Save(params.StreamingCfg.SummaryMaxRetentionBytes.Key, "1GB")
 		params.Save(params.StreamingCfg.IdempotencyMaxKeyLength.Key, "2048")
 		params.Save(params.StreamingCfg.WALRecoveryTailLowWatermark.Key, "1g")
 		params.Save(params.StreamingCfg.WALRecoveryTailSoftWatermark.Key, "2g")
@@ -2120,7 +2153,7 @@ func TestComponentParam(t *testing.T) {
 		assert.Equal(t, 4*time.Second, params.StreamingCfg.WALRecoveryGracefulCloseTimeout.GetAsDurationByParse())
 		assert.Equal(t, 200, params.StreamingCfg.WALRecoveryMaxDirtyMessage.GetAsInt())
 		assert.Equal(t, 20*time.Second, params.StreamingCfg.WALRecoveryPersistInterval.GetAsDurationByParse())
-		assert.Equal(t, int64(1024*1024*1024), params.StreamingCfg.SummaryMaxBytesPerPChannel.GetAsSize())
+		assert.Equal(t, int64(1024*1024*1024), params.StreamingCfg.SummaryMaxRetentionBytes.GetAsSize())
 		assert.Equal(t, 2048, params.StreamingCfg.IdempotencyMaxKeyLength.GetAsInt())
 		assert.Equal(t, int64(1*1024*1024*1024), params.StreamingCfg.WALRecoveryTailLowWatermark.GetAsSize())
 		assert.Equal(t, int64(2*1024*1024*1024), params.StreamingCfg.WALRecoveryTailSoftWatermark.GetAsSize())
@@ -2285,6 +2318,18 @@ func TestCachedParam(t *testing.T) {
 	assert.Equal(t, 24*time.Hour, params.DataCoordCfg.PKIndexGCGrace.GetAsDuration(time.Second))
 	assert.Equal(t, 8, params.DataCoordCfg.PKIndexManifestRetainVersions.GetAsInt())
 	assert.Equal(t, 1*time.Hour, params.DataCoordCfg.PKIndexManifestRetainDuration.GetAsDuration(time.Second))
+	assert.Equal(t, 4, params.DataCoordCfg.PKIndexCompactionL0Trigger.GetAsInt())
+	assert.Equal(t, 4, params.DataCoordCfg.PKIndexCompactionMinMergeRuns.GetAsInt())
+	assert.Equal(t, 4.0, params.DataCoordCfg.PKIndexCompactionSizeRatio.GetAsFloat())
+	assert.Equal(t, 1.0, params.DataCoordCfg.PKIndexCompactionSpaceAmpRatio.GetAsFloat())
+	assert.Equal(t, int64(8589934592), params.DataCoordCfg.PKIndexCompactionMaxInputBytes.GetAsInt64())
+	assert.Equal(t, 64, params.DataCoordCfg.PKIndexCompactionMaxInputTables.GetAsInt())
+	assert.Equal(t, 16, params.DataCoordCfg.PKIndexCompactionMaxConcurrent.GetAsInt())
+	assert.Equal(t, int64(134217728), params.DataCoordCfg.PKIndexCompactionTargetFileSize.GetAsInt64())
+	assert.Equal(t, 4, params.DataCoordCfg.PKIndexCompactionSlotUsage.GetAsInt())
+	assert.Equal(t, 600*time.Second, params.DataNodeCfg.PKIndexCompactionTerminalTaskTTL.GetAsDuration(time.Second))
+	assert.Equal(t, 4, params.DataNodeCfg.PKIndexCompactionParallelism.GetAsInt())
+	assert.Equal(t, int64(1073741824), params.DataNodeCfg.PKIndexCompactionDiskMargin.GetAsInt64())
 
 	params.Save(params.QuotaConfig.DiskQuota.Key, "192")
 	assert.Equal(t, float64(192*1024*1024), params.QuotaConfig.DiskQuota.GetAsFloat())
@@ -2345,9 +2390,17 @@ func TestWriteSegmentIndexToManifest(t *testing.T) {
 
 func TestManifestIndexBackfillParams(t *testing.T) {
 	params := ComponentParam{}
-	params.Init(NewBaseTable(SkipRemote(true)))
+	params.Init(NewBaseTable(SkipRemote(true), SkipEnv(true)))
 
-	assert.False(t, params.DataCoordCfg.ManifestIndexBackfillEnabled.GetAsBool())
+	enabled := &params.DataCoordCfg.ManifestIndexBackfillEnabled
+	assert.Equal(t, "false", enabled.DefaultValue)
+	assert.False(t, enabled.GetAsBool())
+	params.Save(enabled.Key, "true")
+	assert.True(t, enabled.GetAsBool())
+	field, ok := reflect.TypeFor[dataCoordConfig]().FieldByName("ManifestIndexBackfillEnabled")
+	require.True(t, ok)
+	assert.Equal(t, "false", field.Tag.Get("refreshable"))
+
 	assert.Equal(t, 60*time.Second, params.DataCoordCfg.ManifestIndexBackfillInterval.GetAsDuration(time.Second))
 	assert.Equal(t, 1000, params.DataCoordCfg.ManifestIndexBackfillBatchSize.GetAsInt())
 	assert.Equal(t, 16, params.DataCoordCfg.ManifestIndexBackfillConcurrency.GetAsInt())
@@ -2359,26 +2412,13 @@ func TestManifestIndexBackfillParams(t *testing.T) {
 	assert.Equal(t, 1, params.DataCoordCfg.ManifestIndexBackfillConcurrency.GetAsInt())
 	params.Save(params.DataCoordCfg.ManifestIndexBackfillConcurrency.Key, "2147483648")
 	assert.Equal(t, math.MaxInt32, params.DataCoordCfg.ManifestIndexBackfillConcurrency.GetAsInt())
-	assert.False(t, params.DataCoordCfg.ManifestIndexRollbackEnabled.GetAsBool())
-	assert.Equal(t, 60, params.DataCoordCfg.ManifestIndexRollbackInterval.GetAsInt())
-	assert.Equal(t, 1000, params.DataCoordCfg.ManifestIndexRollbackBatchSize.GetAsInt())
-	assert.Equal(t, 8, params.DataCoordCfg.ManifestIndexRollbackConcurrency.GetAsInt())
-	params.Save(params.DataCoordCfg.ManifestIndexRollbackBatchSize.Key, "0")
-	assert.Equal(t, 1, params.DataCoordCfg.ManifestIndexRollbackBatchSize.GetAsInt())
-	params.Save(params.DataCoordCfg.ManifestIndexRollbackConcurrency.Key, "0")
-	assert.Equal(t, 1, params.DataCoordCfg.ManifestIndexRollbackConcurrency.GetAsInt())
-	params.Save(params.DataCoordCfg.ManifestIndexRollbackConcurrency.Key, "2147483648")
-	assert.Equal(t, 256, params.DataCoordCfg.ManifestIndexRollbackConcurrency.GetAsInt())
 }
 
 func TestSegmentIndexManifestLoadConcurrency(t *testing.T) {
 	params := ComponentParam{}
 	params.Init(NewBaseTable(SkipRemote(true)))
 
-	// The manifest reload is object-storage IO behind cgo, not metastore IO:
-	// borrowing metastore.readConcurrency (32, and shared with the querycoord
-	// and rootcoord catalogs) would cap a fail-closed startup scan that runs
-	// once per healthy V3 segment.
+	// On-demand reads are object storage I/O behind cgo and use a separate budget.
 	assert.Equal(t, 64, params.DataCoordCfg.SegmentIndexManifestLoadConcurrency.GetAsInt())
 	assert.NotEqual(t,
 		params.MetaStoreCfg.ReadConcurrency.Key,
@@ -2491,6 +2531,17 @@ func TestProxyLocalCollectionVisibilityDefault(t *testing.T) {
 	require.True(t, params.ProxyCfg.EnableLocalCollectionVisibility.GetAsBool())
 }
 
+func TestProxyBlobTypeDefault(t *testing.T) {
+	params := &ComponentParam{}
+	params.Init(NewBaseTable(SkipRemote(true)))
+	require.False(t, params.ProxyCfg.EnableBlobType.GetAsBool())
+	require.False(t, params.ProxyCfg.EnableBlobType.Export)
+	require.Equal(t, int64(65535), params.ProxyCfg.MaxBlobLength.GetAsInt64())
+	require.False(t, params.ProxyCfg.MaxBlobLength.Export)
+	require.NoError(t, params.Save(params.ProxyCfg.EnableBlobType.Key, "true"))
+	require.True(t, params.ProxyCfg.EnableBlobType.GetAsBool())
+}
+
 func TestCredentialBrokerStartupPolicy(t *testing.T) {
 	const key = "common.security.credentialBrokerAllowedEndpoints"
 	const endpoint = "https://broker.example.com/v1/credentials/assume-role"
@@ -2563,4 +2614,68 @@ func TestCredentialBrokerRejectsInvalidStartupQuery(t *testing.T) {
 		require.Panics(t, func() { var params ComponentParam; params.Init(bt) })
 		bt.mgr.Close()
 	}
+}
+
+func TestSnapshotCopyConcurrency(t *testing.T) {
+	params := &ComponentParam{}
+	params.Init(NewBaseTable())
+	for _, tc := range []struct {
+		cfg      *ParamItem
+		fallback int64
+		overflow string
+	}{
+		{&params.DataCoordCfg.SnapshotTaskSlotUsage, 1, "9223372036854775808"},
+		{&params.DataNodeCfg.SnapshotCopyConcurrencyPerCPUCore, 8, "2147483648"},
+	} {
+		t.Run(tc.cfg.Key, func(t *testing.T) {
+			assert.False(t, tc.cfg.Export)
+			assert.Equal(t, tc.fallback, tc.cfg.GetAsInt64())
+			for _, value := range []string{"16", "0", "-1", "invalid", tc.overflow} {
+				params.Save(tc.cfg.Key, value)
+				want := tc.fallback
+				if value == "16" {
+					want = 16
+				}
+				assert.Equal(t, want, tc.cfg.GetAsInt64())
+			}
+		})
+	}
+}
+
+func TestAsyncLoadSchedulingWeights(t *testing.T) {
+	pt := &ComponentParam{}
+	pt.Init(NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil)))
+	item := &pt.QueryNodeCfg.LoadSchedulingWeights
+	field, ok := reflect.TypeOf(&pt.QueryNodeCfg).Elem().FieldByName("LoadSchedulingWeights")
+	require.True(t, ok)
+	assert.Equal(t, "true", field.Tag.Get("refreshable"))
+	assert.False(t, item.Export)
+	assert.Equal(t, []string{"32", "8", "1"}, item.GetAsStrings())
+	for _, v := range []string{"0,8,1", "1,-1,1", "1,1", "1,1,1,1", "x,1,1", "2147483648,1,1", "1.5,1,1", ""} {
+		require.NoError(t, pt.Save(item.Key, v))
+		assert.Equal(t, []string{"32", "8", "1"}, item.GetAsStrings(), v)
+	}
+	require.NoError(t, pt.Save(item.Key, " 1, 1, 1 "))
+	assert.Equal(t, []string{"1", "1", "1"}, item.GetAsStrings())
+	require.NoError(t, pt.Remove(item.Key))
+	assert.Equal(t, []string{"32", "8", "1"}, item.GetAsStrings())
+
+	legacyKey := "queryNode.segcore.storageV2.asyncLoadSchedulingWeights"
+	require.NoError(t, pt.Save(legacyKey, "4,2,1"))
+	assert.Equal(t, []string{"4", "2", "1"}, item.GetAsStrings())
+	require.NoError(t, pt.Save(item.Key, "8,4,1"))
+	assert.Equal(t, []string{"8", "4", "1"}, item.GetAsStrings())
+}
+
+func TestLoadSequenceQueueEnabled(t *testing.T) {
+	pt := &ComponentParam{}
+	pt.Init(NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil)))
+	item := &pt.QueryNodeCfg.LoadSequenceQueueEnabled
+	assert.Equal(t, "queryNode.segcore.load.useSequenceQueue", item.Key)
+	assert.False(t, item.Export)
+	assert.True(t, item.GetAsBool())
+	require.NoError(t, pt.Save(item.Key, "false"))
+	assert.False(t, item.GetAsBool())
+	require.NoError(t, pt.Remove(item.Key))
+	assert.True(t, item.GetAsBool())
 }

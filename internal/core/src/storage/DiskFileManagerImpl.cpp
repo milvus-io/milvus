@@ -831,22 +831,22 @@ DiskFileManagerImpl::cache_raw_data_to_disk_common(
         file_created = true;
     }
     if (data_type == milvus::DataType::VECTOR_SPARSE_U32_F32) {
-        dim =
-            (uint32_t)(std::dynamic_pointer_cast<FieldData<SparseFloatVector>>(
-                           field_data)
-                           ->Dim());
+        const auto sparse_data =
+            std::dynamic_pointer_cast<FieldData<SparseFloatVector>>(field_data);
+        dim = std::max(dim, static_cast<uint32_t>(sparse_data->Dim()));
         auto sparse_rows =
-            static_cast<const knowhere::sparse::SparseRow<SparseValueType>*>(
+            static_cast<knowhere::sparse::SparseRow<SparseValueType>*>(
                 field_data->Data());
         for (size_t i = 0; i < field_data->get_valid_rows(); ++i) {
-            auto row = sparse_rows[i];
-            auto row_byte_size = row.data_byte_size();
+            auto& row = sparse_rows[i];
             uint32_t nnz = row.size();
-            local_chunk_manager->Write(local_data_path,
-                                       write_offset,
-                                       const_cast<uint32_t*>(&nnz),
-                                       sizeof(nnz));
+            local_chunk_manager->Write(
+                local_data_path, write_offset, &nnz, sizeof(nnz));
             write_offset += sizeof(nnz);
+            if (nnz == 0) {
+                continue;
+            }
+            const auto row_byte_size = row.data_byte_size();
             local_chunk_manager->Write(
                 local_data_path, write_offset, row.data(), row_byte_size);
             write_offset += row_byte_size;

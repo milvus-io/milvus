@@ -21,7 +21,9 @@ type WALCheckpoint = utility.WALCheckpoint
 // RecoverySnapshot is the snapshot of the recovery info.
 type RecoverySnapshot struct {
 	// RecoveryBarrier is the final physical leg's barrier, after all startup switches.
-	RecoveryBarrier   message.ImmutableMessage
+	RecoveryBarrier message.ImmutableMessage
+	// TxnTombstones contains bounded successful Commit results observed in startup replay.
+	TxnTombstones     *utility.TxnTombstones
 	WritePathRecovery *moduleapi.WritePathRecoveryModuleSnapshot
 	// Checkpoint is the in-memory completed frontier after bounded startup
 	// replay. It fences write-path recovery, but is not catalog-published until
@@ -42,6 +44,7 @@ type dirtyPersistSnapshot struct {
 	LogicalEndOffset       uint64
 	LogicalEndMessageCount uint64
 	CheckpointDirty        bool
+	FinishLegacyMigration  bool
 	ModuleDirtySnaps       []moduleapi.DirtySnapshot
 	SalvageCheckpoint      *utility.ReplicateCheckpoint
 }
@@ -116,6 +119,14 @@ type RecoveryStream interface {
 
 	// Close closes the recovery stream.
 	Close() error
+}
+
+// ReplicaRecoveryStream follows WAL switches on the replica scanner and supplies
+// the Commit results it retained before the logical buffer discarded the prefix.
+type ReplicaRecoveryStream interface {
+	RecoveryStream
+	// TxnTombstones transfers the independent result window after RecoveryBarrier is consumed.
+	TxnTombstones() *utility.TxnTombstones
 }
 
 // RecoveryStorage owns WAL recovery state for one pchannel.

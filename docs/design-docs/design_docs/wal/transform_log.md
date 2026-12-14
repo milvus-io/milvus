@@ -233,11 +233,13 @@ Every listed VChannel receives the same complete-prefix frontier C; query plans
 keep the requested snapshot B. The Body is empty, and no per-VChannel timestamp
 is encoded. The common `_vc` encoding and single-channel APIs remain unchanged.
 The message is persisted when the ACK batch contains persisted business messages, or a scheduled durable sync is
-due; otherwise it uses the existing NotPersisted transport. Published target scopes
-are carried on subsequent sync confirmations so idle coalescing and durable
-catchup cannot lose a previously established scoped frontier. This state belongs
-to Inspector, not WAB. WAB retains generic ordering and latest-confirmation
-semantics; scanners drain preceding payloads and transactions before delivering
+due; otherwise it uses the existing NotPersisted transport. Each barrier includes
+all currently pending target scopes in one message; previously completed scopes
+are not carried into later confirmations. Persisted barrier Properties must fit
+one physical WAL record. A physical-budget rejection at final append panics
+as a should-not-happen invariant violation;
+there is no scope-batching fallback. Volatile barriers skip these physical checks.
+WAB retains each barrier behind its ordered data prefix; scanners drain preceding payloads and transactions before delivering
 the new confirmation. Ordinary TimeTick generation, filtering and MVCC behavior
 are unchanged, including filtering redundant non-persisted TimeTicks in a data
 batch. Ordinary volatile TimeTicks do not establish query frontiers.
@@ -385,9 +387,15 @@ The owner of those view requirements reports retention constraints to Summary.
 TransformLog does not own object deletion or infer view lifetime from a stream's
 cursor. Unknown requirements during recovery are not equivalent to no readers.
 New requirements must be installed before GC can remove the requested history.
-For local SN preparation, `VChannelRecoveryModule.refreshQueryRetentionLocked`
-publishes the retained segments' earliest Delete replay requirement through
-`WALSummary.SetQueryRetention`. Remote/QN consumers require their own integration.
+RecoveryStorage initializes per-VChannel `dataViewRetention` from recovered
+collection creation TimeTicks. Each GC round pulls per-VChannel F from Coord's
+oldest retained DataViews, including versions referenced by local SN and remote
+QN QueryViews and versions awaiting durable deletion. Returned entries update
+only their own channels; omitted channels keep their local pins. Failed RPCs
+postpone GC. Whole PChannel chunks are retired only as a continuous prefix,
+checking each Transform section against its own VChannel frontier. The active
+L0 consumer holds WAL handles, so durable materialization is not an additional
+Summary GC gate. Its WAL checkpoint and L0 publication ordering remain required.
 See [Summary retention](summary.md#4-retention-gc) for the shared-store contract
 and [WAL input view](streamingnode_vchannel_wal_view.md) for snapshot handoff.
 

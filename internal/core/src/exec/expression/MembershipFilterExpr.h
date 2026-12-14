@@ -220,7 +220,7 @@ class PhyMembershipFilterExpr : public SegmentExpr {
         }
         ClearSelectedIndex();
         // No raw data and no usable index: keep RawData. ExecVisitorImpl
-        // detects this (num_data_chunk_ == 0, not UseIndexCursor()) and throws
+        // detects this (!has_data_rows_at_init_, not UseIndexCursor()) and throws
         // a clear SegcoreError instead of asserting.
         exec_path_ = ExprExecPath::RawData;
     }

@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "storage/EntryStreamUtils.h"
+#include "storage/LoadScheduling.h"
 #include "folly/OperationCancelled.h"
 #include "folly/coro/WithCancellation.h"
 
@@ -27,9 +28,10 @@ AcquireMetadataLoadSlotAsync(proto::common::LoadPriority priority,
     try {
         co_return co_await LoadAdmissionController::GetInstance().AcquireAsync(
             {0, 1},
-            LoadAdmissionPriorityForThreadPool(
-                milvus::PriorityForLoad(priority)),
-            token);
+            ResolveLoadSchedulingPriority(
+                co_await folly::coro::co_current_executor, priority),
+            token,
+            GetLoadSequence(co_await folly::coro::co_current_executor));
     } catch (const folly::OperationCancelled&) {
         ThrowInfo(ErrorCode::FollyCancel, "Metadata load admission cancelled");
     }

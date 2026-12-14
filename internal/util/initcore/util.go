@@ -121,7 +121,6 @@ func UpdateExprResCacheConfig() {
 		C.int64_t(params.QueryNodeCfg.ExprResCacheMaterializationMaxBytes.GetAsInt64()),
 		C.int64_t(params.QueryNodeCfg.ExprResCacheMemMaxBytes.GetAsInt64()),
 		C.bool(params.QueryNodeCfg.ExprResCacheMemCompressionEnabled.GetAsBool()),
-		C.bool(params.QueryNodeCfg.ExprResCacheMemEnableGrowing.GetAsBool()),
 		C.int32_t(params.QueryNodeCfg.ExprResCacheAdmissionThreshold.GetAsInt32()),
 		C.int64_t(params.QueryNodeCfg.ExprResCacheMinEvalDurationUs.GetAsInt64()),
 		C.int64_t(params.QueryNodeCfg.ExprResCacheDiskMaxBytes.GetAsInt64()),
@@ -196,6 +195,13 @@ func InitStorageRuntime() error {
 		if initStorageRuntimeErr == nil {
 			mlog.Info(context.TODO(), "storage runtime configured",
 				mlog.Int("cpuThreads", cpuThreads), mlog.Int("ioThreads", ioThreads))
+		}
+		if initStorageRuntimeErr == nil {
+			// Node-local, like the CRT queue sizes: every process publishes it before
+			// building storage properties, because job messages do not carry it.
+			forceFlat := paramtable.Get().MinioCfg.AzureForceFlatNamespace.GetAsBool()
+			status = C.InitAzureForceFlatNamespace(C.bool(forceFlat))
+			initStorageRuntimeErr = HandleCStatus(&status, "configure Azure flat namespace failed")
 		}
 	})
 	return initStorageRuntimeErr
@@ -434,6 +440,30 @@ func registerQueryNodeLoadConfig(ctx context.Context, pt *paramtable.ComponentPa
 		}))
 	}
 	return syncConfig()
+}
+
+func updateLoadSchedulingWeights(urgent, high, low int) {
+	C.SetLoadSchedulingWeights(C.int(urgent), C.int(high), C.int(low))
+}
+
+func registerQueryNodeLoadSchedulingWeights(pt *paramtable.ComponentParam, apply func(int, int, int)) {
+	item := &pt.QueryNodeCfg.LoadSchedulingWeights
+	registerConfigWatcherWithCatchUp(func(syncConfig func()) {
+		for _, key := range append([]string{item.Key}, item.FallbackKeys...) {
+			pt.Watch(key, config.NewHandler(key+".querynode", func(evt *config.Event) {
+				if evt.HasUpdated {
+					syncConfig()
+				}
+			}))
+		}
+	}, func() {
+		weights := item.GetAsStrings()
+		// ParamItem validates all three positive int32 values.
+		urgent, _ := strconv.Atoi(weights[0])
+		high, _ := strconv.Atoi(weights[1])
+		low, _ := strconv.Atoi(weights[2])
+		apply(urgent, high, low)
+	})
 }
 
 // registerLoadFieldDataReadWindowConfig keeps the native read-window

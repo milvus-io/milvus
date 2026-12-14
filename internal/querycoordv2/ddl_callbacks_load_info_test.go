@@ -236,7 +236,6 @@ func (suite *ServiceSuite) TestDDLCallbacksLoadPartition() {
 		resp, err := suite.server.LoadPartitions(ctx, req)
 		suite.Require().NoError(merr.CheckRPCCall(resp, err))
 		suite.Len(suite.server.qviewsRuntime.loadConfigStore.Snapshot().ConfigsMap()[collection].Replicas, 1)
-		suite.targetMgr.UpdateCollectionCurrentTarget(ctx, collection)
 		suite.assertQViewsLoadConfigured(collection, 1, suite.partitions[collection])
 	}
 
@@ -354,7 +353,6 @@ func (suite *ServiceSuite) TestLoadPartitionWithLoadFields() {
 			resp, err := suite.server.LoadPartitions(ctx, req)
 			suite.Require().NoError(merr.CheckRPCCall(resp, err))
 			suite.Len(suite.server.qviewsRuntime.loadConfigStore.Snapshot().ConfigsMap()[collection].Replicas, 1)
-			suite.targetMgr.UpdateCollectionCurrentTarget(ctx, collection)
 			suite.assertQViewsLoadConfigured(collection, 1, suite.partitions[collection])
 		}
 	})
@@ -444,7 +442,6 @@ func (suite *ServiceSuite) TestDynamicLoad() {
 	req := newLoadPartJob(p0, p1, p2)
 	resp, err := suite.server.LoadPartitions(ctx, req)
 	suite.Require().NoError(merr.CheckRPCCall(resp, err))
-	suite.targetMgr.UpdateCollectionCurrentTarget(ctx, collection)
 	suite.assertPartitionLoaded(ctx, collection, p0, p1, p2)
 
 	// loaded: p0, p1, p2
@@ -462,12 +459,10 @@ func (suite *ServiceSuite) TestDynamicLoad() {
 	req = newLoadPartJob(p0, p1)
 	resp, err = suite.server.LoadPartitions(ctx, req)
 	suite.Require().NoError(merr.CheckRPCCall(resp, err))
-	suite.targetMgr.UpdateCollectionCurrentTarget(ctx, collection)
 	suite.assertPartitionLoaded(ctx, collection, p0, p1)
 	req = newLoadPartJob(p2)
 	resp, err = suite.server.LoadPartitions(ctx, req)
 	suite.Require().NoError(merr.CheckRPCCall(resp, err))
-	suite.targetMgr.UpdateCollectionCurrentTarget(ctx, collection)
 	suite.assertPartitionLoaded(ctx, collection, p0, p1, p2)
 
 	// loaded: p0, p1
@@ -477,12 +472,10 @@ func (suite *ServiceSuite) TestDynamicLoad() {
 	req = newLoadPartJob(p0, p1)
 	resp, err = suite.server.LoadPartitions(ctx, req)
 	suite.Require().NoError(merr.CheckRPCCall(resp, err))
-	suite.targetMgr.UpdateCollectionCurrentTarget(ctx, collection)
 	suite.assertPartitionLoaded(ctx, collection, p0, p1)
 	req = newLoadPartJob(p1, p2)
 	resp, err = suite.server.LoadPartitions(ctx, req)
 	suite.Require().NoError(merr.CheckRPCCall(resp, err))
-	suite.targetMgr.UpdateCollectionCurrentTarget(ctx, collection)
 	suite.assertPartitionLoaded(ctx, collection, p0, p1, p2)
 
 	// loaded: p0, p1
@@ -492,12 +485,10 @@ func (suite *ServiceSuite) TestDynamicLoad() {
 	req = newLoadPartJob(p0, p1)
 	resp, err = suite.server.LoadPartitions(ctx, req)
 	suite.Require().NoError(merr.CheckRPCCall(resp, err))
-	suite.targetMgr.UpdateCollectionCurrentTarget(ctx, collection)
 	suite.assertPartitionLoaded(ctx, collection, p0, p1)
 	colJob := newLoadColJob()
 	resp, err = suite.server.LoadCollection(ctx, colJob)
 	suite.Require().NoError(merr.CheckRPCCall(resp, err))
-	suite.targetMgr.UpdateCollectionCurrentTarget(ctx, collection)
 	suite.assertPartitionLoaded(ctx, collection, p0, p1, p2)
 }
 
@@ -790,7 +781,6 @@ func (suite *ServiceSuite) TestLoadPartitionWithUserSpecifiedReplicaMode() {
 		suite.Require().NotNil(loadedCollection)
 		suite.True(loadedCollection.UserSpecifiedReplicaMode)
 
-		suite.targetMgr.UpdateCollectionCurrentTarget(ctx, collection)
 		suite.assertQViewsLoadConfigured(collection, 1, suite.partitions[collection])
 	}
 }

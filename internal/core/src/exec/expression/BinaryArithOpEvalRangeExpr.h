@@ -17,6 +17,7 @@
 #pragma once
 
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <fmt/core.h>
@@ -29,6 +30,7 @@
 #include "exec/expression/Element.h"
 
 namespace milvus {
+
 namespace exec {
 
 namespace {
@@ -43,8 +45,31 @@ safe_mod(T a, U b) {
     if constexpr (std::is_floating_point_v<T> || std::is_floating_point_v<U>) {
         return std::fmod(a, b);
     } else {
+        // x % -1 is always 0, but INT64_MIN % -1 traps (SIGFPE) on x86.
+        if (b == -1) {
+            return decltype(a % b){0};
+        }
         return a % b;
     }
+}
+
+// Integer division that rejects the one overflowing case (INT64_MIN / -1)
+// instead of trapping (SIGFPE) or wrapping. The caller checks b != 0.
+template <typename T, typename U>
+decltype(auto)
+safe_div(T a, U b) {
+    using R = decltype(a / b);
+    if constexpr (std::is_integral_v<R> && std::is_signed_v<R>) {
+        if (b == -1) {
+            if (static_cast<R>(a) == std::numeric_limits<R>::min()) {
+                ThrowInfo(ErrorCode::ExprInvalid,
+                          "integer overflow in arithmetic expression: {} / -1",
+                          a);
+            }
+            return static_cast<R>(-static_cast<R>(a));
+        }
+    }
+    return a / b;
 }
 
 template <proto::plan::OpType cmp_op>
@@ -152,9 +177,19 @@ struct ArithOpElementFunc {
 
         // This is the original code, kept here for the documentation purposes
         // and also this code will be used for iterative filter since iterative filter does not execute as a batch manner
-        if constexpr (filter_type == FilterType::random) {
+        bool scalar_path = filter_type == FilterType::random;
+        if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool> &&
+                      (arith_op == proto::plan::ArithOpType::Div ||
+                       arith_op == proto::plan::ArithOpType::Mod)) {
+            // Keep -1 off the SIMD path: INT64_MIN / -1 must raise an error
+            // (see safe_div) and x % -1 must yield 0 (see safe_mod).
+            scalar_path = scalar_path || right_operand == -1;
+        }
+        if (scalar_path) {
             for (int i = 0; i < size; ++i) {
-                auto offset = (offsets) ? offsets[i] : i;
+                auto offset = (filter_type == FilterType::random && offsets)
+                                  ? offsets[i]
+                                  : i;
                 if constexpr (cmp_op == proto::plan::OpType::Equal) {
                     if constexpr (arith_op == proto::plan::ArithOpType::Add) {
                         res[i] = (src[offset] + right_operand) == val;
@@ -166,11 +201,11 @@ struct ArithOpElementFunc {
                         res[i] = (src[offset] * right_operand) == val;
                     } else if constexpr (arith_op ==
                                          proto::plan::ArithOpType::Div) {
-                        res[i] = (src[offset] / right_operand) == val;
+                        res[i] = safe_div(src[offset], right_operand) == val;
                     } else if constexpr (arith_op ==
                                          proto::plan::ArithOpType::Mod) {
-                        res[i] =
-                            (long(src[offset]) % long(right_operand)) == val;
+                        res[i] = safe_mod(long(src[offset]),
+                                          long(right_operand)) == val;
                     } else if constexpr (arith_op ==
                                          proto::plan::ArithOpType::BitAnd) {
                         res[i] =
@@ -208,11 +243,11 @@ struct ArithOpElementFunc {
                         res[i] = (src[offset] * right_operand) != val;
                     } else if constexpr (arith_op ==
                                          proto::plan::ArithOpType::Div) {
-                        res[i] = (src[offset] / right_operand) != val;
+                        res[i] = safe_div(src[offset], right_operand) != val;
                     } else if constexpr (arith_op ==
                                          proto::plan::ArithOpType::Mod) {
-                        res[i] =
-                            (long(src[offset]) % long(right_operand)) != val;
+                        res[i] = safe_mod(long(src[offset]),
+                                          long(right_operand)) != val;
                     } else if constexpr (arith_op ==
                                          proto::plan::ArithOpType::BitAnd) {
                         res[i] =
@@ -251,11 +286,11 @@ struct ArithOpElementFunc {
                         res[i] = (src[offset] * right_operand) > val;
                     } else if constexpr (arith_op ==
                                          proto::plan::ArithOpType::Div) {
-                        res[i] = (src[offset] / right_operand) > val;
+                        res[i] = safe_div(src[offset], right_operand) > val;
                     } else if constexpr (arith_op ==
                                          proto::plan::ArithOpType::Mod) {
-                        res[i] =
-                            (long(src[offset]) % long(right_operand)) > val;
+                        res[i] = safe_mod(long(src[offset]),
+                                          long(right_operand)) > val;
                     } else if constexpr (arith_op ==
                                          proto::plan::ArithOpType::BitAnd) {
                         res[i] =
@@ -294,11 +329,11 @@ struct ArithOpElementFunc {
                         res[i] = (src[offset] * right_operand) >= val;
                     } else if constexpr (arith_op ==
                                          proto::plan::ArithOpType::Div) {
-                        res[i] = (src[offset] / right_operand) >= val;
+                        res[i] = safe_div(src[offset], right_operand) >= val;
                     } else if constexpr (arith_op ==
                                          proto::plan::ArithOpType::Mod) {
-                        res[i] =
-                            (long(src[offset]) % long(right_operand)) >= val;
+                        res[i] = safe_mod(long(src[offset]),
+                                          long(right_operand)) >= val;
                     } else if constexpr (arith_op ==
                                          proto::plan::ArithOpType::BitAnd) {
                         res[i] =
@@ -336,11 +371,11 @@ struct ArithOpElementFunc {
                         res[i] = (src[offset] * right_operand) < val;
                     } else if constexpr (arith_op ==
                                          proto::plan::ArithOpType::Div) {
-                        res[i] = (src[offset] / right_operand) < val;
+                        res[i] = safe_div(src[offset], right_operand) < val;
                     } else if constexpr (arith_op ==
                                          proto::plan::ArithOpType::Mod) {
-                        res[i] =
-                            (long(src[offset]) % long(right_operand)) < val;
+                        res[i] = safe_mod(long(src[offset]),
+                                          long(right_operand)) < val;
                     } else if constexpr (arith_op ==
                                          proto::plan::ArithOpType::BitAnd) {
                         res[i] =
@@ -378,11 +413,11 @@ struct ArithOpElementFunc {
                         res[i] = (src[offset] * right_operand) <= val;
                     } else if constexpr (arith_op ==
                                          proto::plan::ArithOpType::Div) {
-                        res[i] = (src[offset] / right_operand) <= val;
+                        res[i] = safe_div(src[offset], right_operand) <= val;
                     } else if constexpr (arith_op ==
                                          proto::plan::ArithOpType::Mod) {
-                        res[i] =
-                            (long(src[offset]) % long(right_operand)) <= val;
+                        res[i] = safe_mod(long(src[offset]),
+                                          long(right_operand)) <= val;
                     } else if constexpr (arith_op ==
                                          proto::plan::ArithOpType::BitAnd) {
                         res[i] =
@@ -488,10 +523,11 @@ struct ArithOpIndexFunc {
                     res[i] = (raw.value() * right_operand) == val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Div) {
-                    res[i] = (raw.value() / right_operand) == val;
+                    res[i] = safe_div(raw.value(), right_operand) == val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Mod) {
-                    res[i] = (long(raw.value()) % long(right_operand)) == val;
+                    res[i] =
+                        safe_mod(long(raw.value()), long(right_operand)) == val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::BitAnd) {
                     res[i] = (long(raw.value()) & long(right_operand)) == val;
@@ -525,10 +561,11 @@ struct ArithOpIndexFunc {
                     res[i] = (raw.value() * right_operand) != val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Div) {
-                    res[i] = (raw.value() / right_operand) != val;
+                    res[i] = safe_div(raw.value(), right_operand) != val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Mod) {
-                    res[i] = (long(raw.value()) % long(right_operand)) != val;
+                    res[i] =
+                        safe_mod(long(raw.value()), long(right_operand)) != val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::BitAnd) {
                     res[i] = (long(raw.value()) & long(right_operand)) != val;
@@ -562,10 +599,11 @@ struct ArithOpIndexFunc {
                     res[i] = (raw.value() * right_operand) > val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Div) {
-                    res[i] = (raw.value() / right_operand) > val;
+                    res[i] = safe_div(raw.value(), right_operand) > val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Mod) {
-                    res[i] = (long(raw.value()) % long(right_operand)) > val;
+                    res[i] =
+                        safe_mod(long(raw.value()), long(right_operand)) > val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::BitAnd) {
                     res[i] = (long(raw.value()) & long(right_operand)) > val;
@@ -599,10 +637,11 @@ struct ArithOpIndexFunc {
                     res[i] = (raw.value() * right_operand) >= val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Div) {
-                    res[i] = (raw.value() / right_operand) >= val;
+                    res[i] = safe_div(raw.value(), right_operand) >= val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Mod) {
-                    res[i] = (long(raw.value()) % long(right_operand)) >= val;
+                    res[i] =
+                        safe_mod(long(raw.value()), long(right_operand)) >= val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::BitAnd) {
                     res[i] = (long(raw.value()) & long(right_operand)) >= val;
@@ -636,10 +675,11 @@ struct ArithOpIndexFunc {
                     res[i] = (raw.value() * right_operand) < val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Div) {
-                    res[i] = (raw.value() / right_operand) < val;
+                    res[i] = safe_div(raw.value(), right_operand) < val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Mod) {
-                    res[i] = (long(raw.value()) % long(right_operand)) < val;
+                    res[i] =
+                        safe_mod(long(raw.value()), long(right_operand)) < val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::BitAnd) {
                     res[i] = (long(raw.value()) & long(right_operand)) < val;
@@ -673,10 +713,11 @@ struct ArithOpIndexFunc {
                     res[i] = (raw.value() * right_operand) <= val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Div) {
-                    res[i] = (raw.value() / right_operand) <= val;
+                    res[i] = safe_div(raw.value(), right_operand) <= val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::Mod) {
-                    res[i] = (long(raw.value()) % long(right_operand)) <= val;
+                    res[i] =
+                        safe_mod(long(raw.value()), long(right_operand)) <= val;
                 } else if constexpr (arith_op ==
                                      proto::plan::ArithOpType::BitAnd) {
                     res[i] = (long(raw.value()) & long(right_operand)) <= val;
@@ -822,24 +863,22 @@ class PhyBinaryArithOpEvalRangeExpr : public SegmentExpr {
     VectorPtr
     ExecArrayLength(OffsetVector* input = nullptr);
 
-    // Row-level ARRAY length on a sealed ArrayChunk column: each chunk
-    // stores (offset, length) per row, so the predicate reads that table
-    // directly instead of building an ArrayView per row.
     bool
-    UseArrayChunkLengths() const;
-
-    template <typename ValueType>
-    VectorPtr
-    ExecArrayLengthFromChunks(OffsetVector* input, int64_t real_batch_size);
+    UsesColumnArrayLengths() const;
 
  public:
-    // The chunk-length path reads no element data and keeps no per-batch
-    // state beyond the data cursor, so it can run in one pass like an
-    // indexed expression; otherwise this one raw-data leaf would force the
-    // whole plan back to per-batch execution.
     bool
     CanExecuteAllAtOnce() const override {
-        return UseArrayChunkLengths() || SegmentExpr::CanExecuteAllAtOnce();
+        // Preserve the existing full-segment optimization only for legacy Raw
+        // arrays. Decoding backends must retain bounded expression windows.
+        return (segment_->type() == SegmentType::Sealed &&
+                UsesColumnArrayLengths() &&
+                array_length_column_->GetLocalFormat() ==
+                    ColumnInterface::LocalFormat::Raw &&
+                expr_->column_.element_type_ != DataType::ARRAY &&
+                !(*segment_->get_schema_snapshot())[field_id_]
+                     .is_native_list_array()) ||
+               SegmentExpr::CanExecuteAllAtOnce();
     }
 
  private:
@@ -847,8 +886,8 @@ class PhyBinaryArithOpEvalRangeExpr : public SegmentExpr {
     SingleElement right_operand_arg_;
     SingleElement value_arg_;
     bool arg_inited_{false};
-    mutable std::optional<bool> use_array_chunk_lengths_;
-    std::shared_ptr<ChunkedColumnInterface> array_length_column_;
+    mutable std::optional<bool> use_column_array_lengths_;
+    mutable std::shared_ptr<ColumnInterface> array_length_column_;
 };
 
 }  //namespace exec

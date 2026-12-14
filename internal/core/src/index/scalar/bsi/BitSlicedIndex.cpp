@@ -21,6 +21,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <type_traits>
 #include <utility>
@@ -59,10 +60,10 @@ Transpose64(Word* a) {
     }
 }
 
-// Mask of the low (i + 1) bits; i is in [0, 31].
+// Mask of the low (i + 1) bits; i is in [0, 63].
 constexpr uint64_t
 LowMask(size_t i) {
-    return (uint64_t{1} << (i + 1)) - 1;
+    return ~uint64_t{0} >> (kWordBits - 1 - i);
 }
 
 }  // namespace
@@ -102,7 +103,8 @@ BitSlicedIndex<T>::BitSlicedIndex(const ScalarBuildInput<T>& input) {
     min_ = lo;
     max_ = hi;
 
-    // max - min fits in uint32_t, so at most kMaxSlices slices are needed.
+    // max - min < 2^W (W = bits of T), so at most kMaxSlices slices are
+    // needed.
     const size_t slice_count =
         static_cast<size_t>(std::bit_width(ToOffset(max_)));
     slices_.reserve(slice_count);
@@ -131,7 +133,7 @@ BitSlicedIndex<T>::BitSlicedIndex(const ScalarBuildInput<T>& input) {
             if (!batch.validity || batch.validity[static_cast<int64_t>(i)]) {
                 const Word bit = Word{1} << (row % kWordBits);
                 existence_word |= bit;
-                uint32_t offset = ToOffset(batch.values[i]);
+                Offset offset = ToOffset(batch.values[i]);
                 while (offset != 0) {
                     slice_words[static_cast<size_t>(
                         std::countr_zero(offset))] |= bit;
@@ -147,6 +149,138 @@ BitSlicedIndex<T>::BitSlicedIndex(const ScalarBuildInput<T>& input) {
     if (row % kWordBits != 0) {
         store_word(row / kWordBits);
     }
+}
+
+template <BitSlicedIndexValue T>
+BitSlicedIndex<T>
+BitSlicedIndex<T>::FromState(State state) {
+    const size_t rows = state.num_rows;
+    // Past this, TargetBitmap's word count wraps while size() still reports
+    // the row count, so the size checks below would pass and the word reads
+    // would run off the end.
+    if (rows > kMaxRows) {
+        ThrowInfo(DataFormatBroken,
+                  "bit-sliced index has {} rows, more than a bitmap can hold",
+                  rows);
+    }
+    if (state.existence.size() != rows) {
+        ThrowInfo(DataFormatBroken,
+                  "bit-sliced index existence bitmap has {} bits, expected {}",
+                  state.existence.size(),
+                  rows);
+    }
+    for (size_t i = 0; i < state.slices.size(); ++i) {
+        if (state.slices[i].size() != rows) {
+            ThrowInfo(DataFormatBroken,
+                      "bit-sliced index slice {} has {} bits, expected {}",
+                      i,
+                      state.slices[i].size(),
+                      rows);
+        }
+    }
+    // The kernel reads whole words (count() below, the decode path), so a
+    // bit past the last row would be a phantom row. The constructor never
+    // sets one and the encoding is unique, so a set tail bit is a defect of
+    // the state rather than something to mask.
+    const auto tail_is_clear = [rows](const TargetBitmap& bitmap) {
+        const size_t tail = rows % kWordBits;
+        return tail == 0 ||
+               (bitmap.data()[bitmap.size_in_elements() - 1] >> tail) == 0;
+    };
+    if (!tail_is_clear(state.existence)) {
+        ThrowInfo(DataFormatBroken,
+                  "bit-sliced index existence bitmap has bits past row {}",
+                  rows);
+    }
+    for (size_t i = 0; i < state.slices.size(); ++i) {
+        if (!tail_is_clear(state.slices[i])) {
+            ThrowInfo(DataFormatBroken,
+                      "bit-sliced index slice {} has bits past row {}",
+                      i,
+                      rows);
+        }
+    }
+
+    BitSlicedIndex index;
+    index.num_rows_ = rows;
+    index.valid_count_ = state.existence.count();
+    index.existence_ = std::move(state.existence);
+    index.slices_ = std::move(state.slices);
+    if (index.valid_count_ == 0) {
+        // The constructor leaves min_ = max_ = 0 and no slices for this input;
+        // accept exactly that state, so the encoding stays unique.
+        if (state.min != 0 || state.max != 0) {
+            ThrowInfo(DataFormatBroken,
+                      "bit-sliced index has bounds [{}, {}] but no valid rows",
+                      state.min,
+                      state.max);
+        }
+        if (!index.slices_.empty()) {
+            ThrowInfo(DataFormatBroken,
+                      "bit-sliced index has {} slices but no valid rows",
+                      index.slices_.size());
+        }
+        return index;
+    }
+
+    if (state.min > state.max) {
+        ThrowInfo(DataFormatBroken,
+                  "bit-sliced index min {} is above max {}",
+                  state.min,
+                  state.max);
+    }
+    index.min_ = state.min;
+    index.max_ = state.max;
+    const auto span = index.ToOffset(index.max_);
+    const auto expected_slices = static_cast<size_t>(std::bit_width(span));
+    if (index.slices_.size() != expected_slices) {
+        ThrowInfo(DataFormatBroken,
+                  "bit-sliced index has {} slices for values in [{}, {}], "
+                  "expected {}",
+                  index.slices_.size(),
+                  index.min_,
+                  index.max_,
+                  expected_slices);
+    }
+    if (index.slices_.empty()) {
+        // A constant column: min == max, so every valid row holds min and
+        // there is nothing a slice could contradict.
+        return index;
+    }
+    {
+        // NULL rows are 0 in every slice: the union of the slices is a
+        // subset of the EBM. One accumulator, freed before the walks below
+        // allocate theirs.
+        auto stray = index.Empty();
+        for (const auto& slice : index.slices_) {
+            stray |= slice;
+        }
+        stray -= index.existence_;
+        if (stray.any()) {
+            ThrowInfo(DataFormatBroken,
+                      "bit-sliced index slices have bits on NULL rows");
+        }
+    }
+    // The bounds must be exact: every valid row encodes an offset in
+    // [0, max - min] (the <= walk with the span as its constant selects
+    // exactly those rows), and both ends are reached by some row.
+    if (index.LessEqualOffset(span, index.existence_.clone()).count() !=
+        index.valid_count_) {
+        ThrowInfo(DataFormatBroken,
+                  "bit-sliced index slices encode a value above max {}",
+                  index.max_);
+    }
+    if (!index.EqualOffset(0, index.existence_.clone()).any()) {
+        ThrowInfo(DataFormatBroken,
+                  "bit-sliced index has no row with value min {}",
+                  index.min_);
+    }
+    if (!index.EqualOffset(span, index.existence_.clone()).any()) {
+        ThrowInfo(DataFormatBroken,
+                  "bit-sliced index has no row with value max {}",
+                  index.max_);
+    }
+    return index;
 }
 
 template <BitSlicedIndexValue T>
@@ -189,7 +323,7 @@ BitSlicedIndex<T>::MemoryUsage() const {
 
 template <BitSlicedIndexValue T>
 TargetBitmap
-BitSlicedIndex<T>::EqualOffset(uint32_t offset, TargetBitmap candidates) const {
+BitSlicedIndex<T>::EqualOffset(Offset offset, TargetBitmap candidates) const {
     auto eq = std::move(candidates);
     for (size_t i = slices_.size(); i-- > 0;) {
         if ((offset >> i) & 1U) {
@@ -203,7 +337,7 @@ BitSlicedIndex<T>::EqualOffset(uint32_t offset, TargetBitmap candidates) const {
 
 template <BitSlicedIndexValue T>
 TargetBitmap
-BitSlicedIndex<T>::LessEqualOffset(uint32_t offset,
+BitSlicedIndex<T>::LessEqualOffset(Offset offset,
                                    TargetBitmap candidates) const {
     // lt and eq stay disjoint, which lets the update
     //     lt |= eq & ~slice;  eq &= slice;
@@ -231,7 +365,7 @@ BitSlicedIndex<T>::LessEqualOffset(uint32_t offset,
 
 template <BitSlicedIndexValue T>
 TargetBitmap
-BitSlicedIndex<T>::GreaterEqualOffset(uint32_t offset,
+BitSlicedIndex<T>::GreaterEqualOffset(Offset offset,
                                       TargetBitmap candidates) const {
     // Mirror image of LessEqualOffset:
     //     gt |= eq & slice;  eq &= ~slice;
@@ -258,13 +392,14 @@ BitSlicedIndex<T>::GreaterEqualOffset(uint32_t offset,
 }
 
 // ---------------------------------------------------------------------------
-// Bound handling in the signed value domain. int64_t bounds absorb the +/- 1
-// used to turn exclusive bounds into inclusive ones.
+// Bound handling in the signed value domain. Every bound here is inclusive and
+// of type T, so nothing is added to or subtracted from a value that could be
+// the type's minimum or maximum.
 // ---------------------------------------------------------------------------
 
 template <BitSlicedIndexValue T>
 TargetBitmap
-BitSlicedIndex<T>::EqualTo(int64_t value) const {
+BitSlicedIndex<T>::EqualTo(T value) const {
     if (valid_count_ == 0 || value < min_ || value > max_) {
         return Empty();
     }
@@ -273,7 +408,7 @@ BitSlicedIndex<T>::EqualTo(int64_t value) const {
 
 template <BitSlicedIndexValue T>
 TargetBitmap
-BitSlicedIndex<T>::LessEqual(int64_t hi) const {
+BitSlicedIndex<T>::LessEqual(T hi) const {
     if (valid_count_ == 0 || hi < min_) {
         return Empty();
     }
@@ -285,7 +420,7 @@ BitSlicedIndex<T>::LessEqual(int64_t hi) const {
 
 template <BitSlicedIndexValue T>
 TargetBitmap
-BitSlicedIndex<T>::GreaterEqual(int64_t lo) const {
+BitSlicedIndex<T>::GreaterEqual(T lo) const {
     if (valid_count_ == 0 || lo > max_) {
         return Empty();
     }
@@ -297,28 +432,36 @@ BitSlicedIndex<T>::GreaterEqual(int64_t lo) const {
 
 template <BitSlicedIndexValue T>
 TargetBitmap
-BitSlicedIndex<T>::Between(int64_t lo, int64_t hi) const {
+BitSlicedIndex<T>::Between(T lo, T hi) const {
     if (valid_count_ == 0 || lo > hi) {
         return Empty();
     }
-    lo = std::max<int64_t>(lo, min_);
-    hi = std::min<int64_t>(hi, max_);
+    lo = std::max(lo, min_);
+    hi = std::min(hi, max_);
     if (lo > hi) {
         return Empty();
     }
+    return BetweenOffsets(ToOffset(lo), ToOffset(hi));
+}
+
+template <BitSlicedIndexValue T>
+TargetBitmap
+BitSlicedIndex<T>::BetweenOffsets(Offset lo, Offset hi) const {
+    const Offset span = ToOffset(max_);
     if (lo == hi) {
-        return EqualOffset(ToOffset(lo), existence_.clone());
+        return EqualOffset(lo, existence_.clone());
     }
-    if (lo == min_) {
-        return LessEqual(hi);
+    if (lo == 0) {
+        // lo < hi, so hi == span covers every valid row.
+        return hi == span ? existence_.clone()
+                          : LessEqualOffset(hi, existence_.clone());
     }
-    if (hi == max_) {
-        return GreaterEqual(lo);
+    if (hi == span) {
+        return GreaterEqualOffset(lo, existence_.clone());
     }
     // Chain the walks: the <= walk starts from the >= result instead of from
     // the EBM, so a two-sided range needs one EBM copy and no final AND.
-    return LessEqualOffset(
-        ToOffset(hi), GreaterEqualOffset(ToOffset(lo), existence_.clone()));
+    return LessEqualOffset(hi, GreaterEqualOffset(lo, existence_.clone()));
 }
 
 // ---------------------------------------------------------------------------
@@ -337,7 +480,7 @@ BitSlicedIndex<T>::In(size_t n, const T* values) const {
 
     // Work in the offset domain: keys outside [min, max] can never match, and
     // offset order equals value order.
-    std::vector<uint32_t> keys;
+    std::vector<Offset> keys;
     keys.reserve(n);
     for (size_t i = 0; i < n; ++i) {
         if (values[i] >= min_ && values[i] <= max_) {
@@ -351,11 +494,11 @@ BitSlicedIndex<T>::In(size_t n, const T* values) const {
     }
 
     // Group consecutive offsets into inclusive runs [first, last].
-    std::vector<std::pair<uint32_t, uint32_t>> runs;
-    for (const uint32_t key : keys) {
-        if (!runs.empty() &&
-            static_cast<uint64_t>(key) ==
-                static_cast<uint64_t>(runs.back().second) + 1) {
+    // Keys are sorted and unique, so key > runs.back().second and the
+    // subtraction cannot wrap.
+    std::vector<std::pair<Offset, Offset>> runs;
+    for (const Offset key : keys) {
+        if (!runs.empty() && key - runs.back().second == 1) {
             runs.back().second = key;
         } else {
             runs.emplace_back(key, key);
@@ -365,27 +508,30 @@ BitSlicedIndex<T>::In(size_t n, const T* values) const {
     if (runs.size() > MaxInRunWalks(slices_.size())) {
         return InByDecoding(keys);
     }
-    // Few runs: one walk per run. Between() routes a single-key run to the
-    // equality walk and a longer run to the chained range walk.
+    // Few runs: one walk per run. BetweenOffsets() routes a single-key run to
+    // the equality walk and a longer run to the chained range walk.
     for (const auto& [first, last] : runs) {
-        result |= Between(static_cast<int64_t>(min_) + first,
-                          static_cast<int64_t>(min_) + last);
+        result |= BetweenOffsets(first, last);
     }
     return result;
 }
 
 template <BitSlicedIndexValue T>
 TargetBitmap
-BitSlicedIndex<T>::InByDecoding(
-    const std::vector<uint32_t>& sorted_keys) const {
+BitSlicedIndex<T>::InByDecoding(const std::vector<Offset>& sorted_keys) const {
     // Key set over offsets: a dense bitmap when the span is small, otherwise
-    // a hash set (the same container TermExpr uses for raw-data IN).
-    const uint64_t span = static_cast<uint64_t>(ToOffset(max_)) + 1;
+    // a hash set (the same container TermExpr uses for raw-data IN). The
+    // dense probe indexes with the decoded offset unchecked; it relies on
+    // the invariant FromState and the constructor establish that every
+    // valid row's offset is at most max - min. The bitmap needs
+    // max - min + 1 bits; that count does not fit in 64 bits for a column
+    // spanning all of int64_t, so the word count is computed from max - min.
+    const uint64_t max_offset = ToOffset(max_);
     std::vector<Word> dense_keys;
-    ankerl::unordered_dense::set<uint32_t> hashed_keys;
-    if (span <= kMaxDenseKeySpan) {
-        dense_keys.assign((span + kWordBits - 1) / kWordBits, 0);
-        for (const uint32_t key : sorted_keys) {
+    ankerl::unordered_dense::set<Offset> hashed_keys;
+    if (max_offset < kMaxDenseKeySpan) {
+        dense_keys.assign(max_offset / kWordBits + 1, 0);
+        for (const Offset key : sorted_keys) {
             dense_keys[key / kWordBits] |= Word{1} << (key % kWordBits);
         }
     } else {
@@ -414,7 +560,7 @@ BitSlicedIndex<T>::InByDecoding(
         if (!dense_keys.empty()) {
             for (Word m = ebm[w]; m != 0; m &= m - 1) {
                 const auto b = static_cast<size_t>(std::countr_zero(m));
-                const auto offset = static_cast<uint32_t>(block[b]);
+                const auto offset = static_cast<Offset>(block[b]);
                 hits |=
                     ((dense_keys[offset / kWordBits] >> (offset % kWordBits)) &
                      1)
@@ -423,7 +569,7 @@ BitSlicedIndex<T>::InByDecoding(
         } else {
             for (Word m = ebm[w]; m != 0; m &= m - 1) {
                 const auto b = static_cast<size_t>(std::countr_zero(m));
-                if (hashed_keys.contains(static_cast<uint32_t>(block[b]))) {
+                if (hashed_keys.contains(static_cast<Offset>(block[b]))) {
                     hits |= Word{1} << b;
                 }
             }
@@ -444,23 +590,30 @@ BitSlicedIndex<T>::NotIn(size_t n, const T* values) const {
 template <BitSlicedIndexValue T>
 TargetBitmap
 BitSlicedIndex<T>::Range(const T& value, CompareOp op) const {
-    const auto v = static_cast<int64_t>(value);
+    // x < min(T) and x > max(T) match no rows. Returning early also keeps
+    // value - 1 and value + 1 from overflowing.
     switch (op) {
         case CompareOp::Equal:
-            return EqualTo(v);
+            return EqualTo(value);
         case CompareOp::NotEqual: {
             auto result = existence_.clone();
-            result -= EqualTo(v);
+            result -= EqualTo(value);
             return result;
         }
         case CompareOp::LessThan:
-            return LessEqual(v - 1);
+            if (value == std::numeric_limits<T>::min()) {
+                return Empty();
+            }
+            return LessEqual(static_cast<T>(value - 1));
         case CompareOp::LessEqual:
-            return LessEqual(v);
+            return LessEqual(value);
         case CompareOp::GreaterThan:
-            return GreaterEqual(v + 1);
+            if (value == std::numeric_limits<T>::max()) {
+                return Empty();
+            }
+            return GreaterEqual(static_cast<T>(value + 1));
         case CompareOp::GreaterEqual:
-            return GreaterEqual(v);
+            return GreaterEqual(value);
     }
     ThrowInfo(OpTypeInvalid,
               "unsupported bit-sliced index compare operator {}",
@@ -473,8 +626,20 @@ BitSlicedIndex<T>::Range(const T& lo,
                          bool lo_inc,
                          const T& hi,
                          bool hi_inc) const {
-    const auto lower = static_cast<int64_t>(lo) + (lo_inc ? 0 : 1);
-    const auto upper = static_cast<int64_t>(hi) - (hi_inc ? 0 : 1);
+    T lower = lo;
+    if (!lo_inc) {
+        if (lo == std::numeric_limits<T>::max()) {
+            return Empty();
+        }
+        lower = static_cast<T>(lo + 1);
+    }
+    T upper = hi;
+    if (!hi_inc) {
+        if (hi == std::numeric_limits<T>::min()) {
+            return Empty();
+        }
+        upper = static_cast<T>(hi - 1);
+    }
     return Between(lower, upper);
 }
 
@@ -496,8 +661,10 @@ BitSlicedIndex<T>::IsNotNull() const {
     return existence_.clone();
 }
 
-// Only int32_t is instantiated (and tested) in this stage; see the
-// BitSlicedIndexValue concept in the header for the supported widths.
+// The supported widths; see the BitSlicedIndexValue concept in the header.
+template class BitSlicedIndex<int8_t>;
+template class BitSlicedIndex<int16_t>;
 template class BitSlicedIndex<int32_t>;
+template class BitSlicedIndex<int64_t>;
 
 }  // namespace milvus::index

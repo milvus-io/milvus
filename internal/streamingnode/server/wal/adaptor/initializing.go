@@ -3,8 +3,6 @@ package adaptor
 import (
 	"context"
 
-	"github.com/cockroachdb/errors"
-
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
@@ -13,6 +11,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
@@ -59,30 +58,31 @@ func sendFirstTimeTick(ctx context.Context, underlyingWALImpls walimpls.WALImpls
 		logger.Info(ctx, "sync first time tick done", mlog.String("msgID", msg.MessageID().String()), mlog.Uint64("timetick", msg.TimeTick()))
 	}()
 
-	// Send first timetick message to wal before interceptor is ready.
-	// New TT is always greater than all tt on previous streamingnode.
-	// A fencing operation of underlying WAL is needed to make exclusive produce of topic.
-	// Otherwise, the TT principle may be violated.
-	// And sendTsMsg must be done, to help ackManager to get first LastConfirmedMessageID
-	// !!! Send a timetick message into walimpls directly is safe.
-	resource.Resource().TSOAllocator().Sync()
-	ts, err := resource.Resource().TSOAllocator().Allocate(ctx)
-	if err != nil {
-		return nil, errors.Wrap(err, "allocate timestamp failed")
-	}
-	mutableMsg := message.NewRecoveryBarrierMessageBuilderV2().
+	barrier := message.NewRecoveryBarrierMessageBuilderV2().
 		WithHeader(&message.RecoveryBarrierMessageHeader{}).
 		WithBody(&message.RecoveryBarrierMessageBody{}).
 		WithAllVChannel().
 		MustBuildMutable()
-	if lastConfirmedMessageID != nil {
-		mutableMsg = mutableMsg.WithTimeTick(ts).WithLastConfirmed(lastConfirmedMessageID)
-	} else {
-		mutableMsg = mutableMsg.WithTimeTick(ts).WithLastConfirmedUseMessageID()
-	}
-	msgID, err := underlyingWALImpls.Append(ctx, mutableMsg)
+	return appendStartupMessage(ctx, underlyingWALImpls, barrier, lastConfirmedMessageID)
+}
+
+// The physical writer is fenced before startup appends bypass the interceptors.
+func appendStartupMessage(ctx context.Context, w walimpls.WALImpls, msg message.MutableMessage, confirmed message.MessageID) (message.ImmutableMessage, error) {
+	allocator := resource.Resource().TSOAllocator()
+	allocator.Sync()
+	ts, err := allocator.Allocate(ctx)
 	if err != nil {
-		return nil, errors.Wrap(err, "send first timestamp message failed")
+		return nil, merr.Wrap(err, "allocate timestamp failed")
 	}
-	return mutableMsg.IntoImmutableMessage(msgID), nil
+	msg = msg.WithTimeTick(ts)
+	if confirmed != nil {
+		msg = msg.WithLastConfirmed(confirmed)
+	} else {
+		msg = msg.WithLastConfirmedUseMessageID()
+	}
+	id, err := w.Append(ctx, msg)
+	if err != nil {
+		return nil, merr.Wrapf(err, "append startup %s", msg.MessageType())
+	}
+	return msg.IntoImmutableMessage(id), nil
 }

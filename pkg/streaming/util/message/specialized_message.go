@@ -8,7 +8,9 @@ import (
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
+	"github.com/milvus-io/milvus/pkg/v3/util/fastpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -39,15 +41,9 @@ func asSpecializedMutableMessage[H proto.Message, B proto.Message](msg BasicMess
 
 	var header H
 	msgType := MustGetMessageTypeWithVersion[H, B]()
-	if underlying.MessageType() != msgType.MessageType {
+	if underlying.MessageType() != msgType.MessageType || !specializedVersionMatches(underlying.Version(), msgType.Version) {
 		// The message type do not match the specialized header.
 		return nil, merr.WrapErrParameterInvalidMsg("message type do not match specialized header")
-	}
-
-	// Get the specialized header from the message.
-	val, ok := underlying.properties.Get(messageHeader)
-	if !ok {
-		return nil, merr.WrapErrServiceInternalMsg("lost specialized header, %s", msgType.String())
 	}
 
 	// Decode the specialized header.
@@ -57,8 +53,8 @@ func asSpecializedMutableMessage[H proto.Message, B proto.Message](msg BasicMess
 	header = reflect.New(t.Elem()).Interface().(H)
 
 	// must be a pointer to a proto message
-	if err := DecodeProto(val, header); err != nil {
-		return nil, errors.Wrap(err, "failed to decode specialized header")
+	if err := readMessageHeader(underlying, header); err != nil {
+		return nil, merr.Wrap(err, "failed to decode specialized header")
 	}
 	return &specializedMutableMessageImpl[H, B]{
 		header:      header,
@@ -99,15 +95,9 @@ func asSpecializedImmutableMessage[H proto.Message, B proto.Message](msg Immutab
 
 	var header H
 	msgType := MustGetMessageTypeWithVersion[H, B]()
-	if underlying.MessageType() != msgType.MessageType {
+	if underlying.MessageType() != msgType.MessageType || !specializedVersionMatches(underlying.Version(), msgType.Version) {
 		// The message type do not match the specialized header.
 		return nil, merr.WrapErrParameterInvalidMsg("message type do not match specialized header")
-	}
-
-	// Get the specialized header from the message.
-	val, ok := underlying.properties.Get(messageHeader)
-	if !ok {
-		return nil, merr.WrapErrServiceInternalMsg("lost specialized header, %s", msgType.String())
 	}
 
 	// Decode the specialized header.
@@ -116,8 +106,8 @@ func asSpecializedImmutableMessage[H proto.Message, B proto.Message](msg Immutab
 	header = reflect.New(t.Elem()).Interface().(H)
 
 	// must be a pointer to a proto message
-	if err := DecodeProto(val, header); err != nil {
-		return nil, errors.Wrap(err, "failed to decode specialized header")
+	if err := readMessageHeader(underlying, header); err != nil {
+		return nil, merr.Wrap(err, "failed to decode specialized header")
 	}
 	return &specializedImmutableMessageImpl[H, B]{
 		header:               header,
@@ -162,7 +152,21 @@ func (m *specializedMutableMessageImpl[H, B]) Header() H {
 
 // Body returns the message body.
 func (m *specializedMutableMessageImpl[H, B]) Body(ctx context.Context) (B, error) {
-	return decodeProtoB[B](ctx, m)
+	body, err := decodeProtoB[B](ctx, m)
+	if err != nil {
+		return body, err
+	}
+	if upsert, ok := any(body).(*UpsertMessageBody); ok {
+		// Mutable bodies are owned by the caller. Editing inserted keys must not
+		// edit independently exposed delete effects. Immutable readers keep sharing.
+		keys := upsert.GetRows().GetPrimaryKeys()
+		for _, effect := range upsert.GetDeleteEffects() {
+			if keys != nil && effect.GetPrimaryKeys() == keys {
+				effect.KeySource = &messagespb.UpsertDeleteEffect_PrimaryKeys{PrimaryKeys: proto.Clone(keys).(*schemapb.IDs)}
+			}
+		}
+	}
+	return body, nil
 }
 
 // MustBody returns the message body.
@@ -177,42 +181,18 @@ func (m *specializedMutableMessageImpl[H, B]) MustBody() B {
 // OverwriteMessageHeader overwrites the message header.
 func (m *specializedMutableMessageImpl[H, B]) OverwriteHeader(header H) {
 	m.header = header
-	newHeader, err := EncodeProto(m.header)
-	if err != nil {
-		panic(fmt.Sprintf("failed to encode insert header, there's a bug, %+v, %s", m.header, err.Error()))
-	}
-	m.properties.Set(messageHeader, newHeader)
+	m.overwriteHeader(header)
 }
 
 // OverwriteBody overwrites the message body.
 func (m *specializedMutableMessageImpl[H, B]) OverwriteBody(body B) {
-	payload, err := proto.Marshal(body)
+	payload, err := proto.Marshal(fastpb.PrepareInsertOrUpsertBody(body))
 	if err != nil {
 		panic(fmt.Sprintf("failed to marshal specialized body, %s", err.Error()))
 	}
-	if ch := m.cipherHeader(); ch != nil {
-		cipher := mustGetCipher()
-		encryptor, safeKey, err := cipher.GetEncryptor(ch.EzId, ch.CollectionId)
-		if err != nil {
-			panic(fmt.Sprintf("failed to get encryptor when overwriting specialized body, %s", err.Error()))
-		}
-		payloadBytes := len(payload)
-		payload, err = encryptor.Encrypt(payload)
-		if err != nil {
-			panic(fmt.Sprintf("failed to encrypt overwritten specialized body, %s", err.Error()))
-		}
-		cipherHeader, err := EncodeProto(&messagespb.CipherHeader{
-			EzId:         ch.EzId,
-			CollectionId: ch.CollectionId,
-			SafeKey:      safeKey,
-			PayloadBytes: int64(payloadBytes),
-		})
-		if err != nil {
-			panic(fmt.Sprintf("failed to encode overwritten specialized body cipher header, %s", err.Error()))
-		}
-		m.properties.Set(messageCipherHeader, cipherHeader)
+	if err := m.replaceUpsertPayload(payload); err != nil {
+		panic(err)
 	}
-	m.payload = payload
 }
 
 // BroadcastMessage returns the broadcast message.
@@ -266,7 +246,8 @@ func decodeProtoB[B proto.Message](ctx context.Context, msg interface {
 	return body, err
 }
 
-// decodeProtoBWithSize reports the plaintext length without retaining its buffer.
+// decodeProtoBWithSize estimates retained body bytes without retaining plaintext.
+// Compact RowIDs expand into int64 storage independently of their wire size.
 func decodeProtoBWithSize[B proto.Message](ctx context.Context, msg interface {
 	decodePayload(context.Context) ([]byte, error)
 },
@@ -281,7 +262,14 @@ func decodeProtoBWithSize[B proto.Message](ctx context.Context, msg interface {
 		// Wrap instead of Mark, so that both the standard and the cockroachdb errors.Is find the sentinel.
 		return body, 0, errors.Wrap(ErrMalformedBody, err.Error())
 	}
-	return body, len(payload), nil
+	size := len(payload)
+	switch decoded := any(body).(type) {
+	case *InsertMessageBody:
+		size += 8 * len(decoded.GetRows().GetRowIds().GetData())
+	case *UpsertMessageBody:
+		size += 8 * len(decoded.GetRows().GetRowIds().GetData())
+	}
+	return body, size, nil
 }
 
 func unmarshalProtoB[B proto.Message](data []byte) (B, error) {
@@ -296,5 +284,13 @@ func unmarshalProtoB[B proto.Message](data []byte) (B, error) {
 	if err != nil {
 		return nilBody, err
 	}
+	if err := fastpb.NormalizeInsertOrUpsertBody(body); err != nil {
+		return nilBody, err
+	}
 	return body, nil
+}
+
+// Converted pre-streaming records keep VersionOld while using a V1 body/header.
+func specializedVersionMatches(actual, expected Version) bool {
+	return actual == expected || actual == VersionOld && expected == VersionV1
 }

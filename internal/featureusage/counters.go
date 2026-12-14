@@ -42,7 +42,6 @@ const (
 	FeatureSearchIterV2
 	FeatureRangeSearch
 	FeatureSearchByPrimaryKeys
-	FeatureNamespace
 	FeatureNotReturnAllMeta
 	FeatureDeprecatedTravelTimestamp
 	FeatureGroupSize
@@ -188,6 +187,7 @@ const (
 	FeatureQueryAggMin
 	FeatureQueryAggMax
 	FeatureQueryAggAvg
+	FeatureQueryAggPercentile
 	FeatureQueryOrderBy
 	FeatureSearchOrderBy
 	FeatureSearchAggregation
@@ -224,7 +224,6 @@ const (
 	FeatureScalarIndexInverted
 	FeatureScalarIndexRtree
 	FeatureScalarIndexNgram
-	FeatureScalarIndexJSONFlat
 	FeatureScalarIndexFmindex
 	FeatureFilterIndexDeclined
 	FeatureExprCacheHit
@@ -296,7 +295,6 @@ var featureNames = [numFeatures]string{
 	FeatureSearchIterV2:              "search_iterator=v2",
 	FeatureRangeSearch:               "range_search",
 	FeatureSearchByPrimaryKeys:       "primary_key_search",
-	FeatureNamespace:                 "namespace",
 	FeatureNotReturnAllMeta:          "not_return_all_meta",
 	FeatureDeprecatedTravelTimestamp: "deprecated_travel_timestamp",
 	FeatureGroupSize:                 "group_size",
@@ -419,14 +417,15 @@ var featureNames = [numFeatures]string{
 	FeatureHybridSparseFullText:      "hybrid_search=sparse_vector+full_text_search",
 	FeatureHybridDenseSparseFullText: "hybrid_search=dense_vector+sparse_vector+full_text_search",
 
-	FeatureQueryAggCount:     "query_aggregation=count",
-	FeatureQueryAggSum:       "query_aggregation=sum",
-	FeatureQueryAggMin:       "query_aggregation=min",
-	FeatureQueryAggMax:       "query_aggregation=max",
-	FeatureQueryAggAvg:       "query_aggregation=avg",
-	FeatureQueryOrderBy:      "order_by",
-	FeatureSearchOrderBy:     "order_by_fields",
-	FeatureSearchAggregation: "search_aggregation",
+	FeatureQueryAggCount:      "query_aggregation=count",
+	FeatureQueryAggSum:        "query_aggregation=sum",
+	FeatureQueryAggMin:        "query_aggregation=min",
+	FeatureQueryAggMax:        "query_aggregation=max",
+	FeatureQueryAggAvg:        "query_aggregation=avg",
+	FeatureQueryAggPercentile: "query_aggregation=percentile",
+	FeatureQueryOrderBy:       "order_by",
+	FeatureSearchOrderBy:      "order_by_fields",
+	FeatureSearchAggregation:  "search_aggregation",
 
 	FeatureUpsertOverride:     "upsert_mode=override",
 	FeatureUpsertMerge:        "upsert_mode=merge",
@@ -454,7 +453,6 @@ var featureNames = [numFeatures]string{
 	FeatureScalarIndexInverted:      "scalar_index_type=INVERTED",
 	FeatureScalarIndexRtree:         "scalar_index_type=RTREE",
 	FeatureScalarIndexNgram:         "scalar_index_type=NGRAM",
-	FeatureScalarIndexJSONFlat:      "scalar_index_type=json_flat",
 	FeatureScalarIndexFmindex:       "scalar_index_type=FMINDEX",
 	FeatureFilterIndexDeclined:      "filter_index_declined",
 	FeatureExprCacheHit:             "expr_cache_hit",

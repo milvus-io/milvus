@@ -87,7 +87,7 @@ class PhyMvccNode : public Operator {
                     started - submit_time);
                 milvus::monitor::QueryStageTimer run_timer(
                     milvus::monitor::QueryStage::MvccPrefetchRun);
-                self->segment_->prefetch_chunks(op_context, TimestampFieldID);
+                self->segment_->PrefetchTimestamps(op_context);
             }));
     }
 

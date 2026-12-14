@@ -18,7 +18,7 @@
 
 #include <algorithm>
 #include <limits>
-#include <string>
+#include <string_view>
 #include <utility>
 
 #include "common/EasyAssert.h"
@@ -54,12 +54,6 @@ SealedValidity(const std::shared_ptr<const std::vector<size_t>>& null_offsets,
                count);
     return SharedValidityBitmap::FromValidatedNullOffsets(
         static_cast<size_t>(count), *null_offsets);
-}
-
-std::string
-OwnString(std::string_view value) {
-    return value.empty() ? std::string{}
-                         : std::string(value.data(), value.size());
 }
 
 }  // namespace
@@ -182,8 +176,9 @@ TextIndexReader::TextIndexReader(
                       nullptr) {
 }
 
-TextIndex::TextIndex(std::shared_ptr<const TextIndexStorage> storage)
-    : storage_(std::move(storage)) {
+TextIndex::TextIndex(std::shared_ptr<const TextIndexStorage> storage,
+                     Domain domain)
+    : storage_(std::move(storage)), domain_(domain) {
     AssertInfo(
         std::get<std::shared_ptr<const TextIndexStorage>>(storage_) != nullptr,
         "text index requires storage");
@@ -192,7 +187,8 @@ TextIndex::TextIndex(std::shared_ptr<const TextIndexStorage> storage)
 TextIndex::TextIndex(
     std::shared_ptr<cachinglayer::CacheSlot<TextIndexStorage>> slot,
     IndexMetadata metadata)
-    : storage_(CachedStorage{std::move(slot), metadata}) {
+    : storage_(CachedStorage{std::move(slot), metadata}),
+      domain_(metadata.domain) {
     AssertInfo(std::get<CachedStorage>(storage_).slot != nullptr,
                "text index requires a cache slot");
     AssertInfo(!metadata.count || *metadata.count >= 0,
@@ -234,10 +230,11 @@ TextIndex::Metadata() const {
         return cached->metadata;
     const auto& storage =
         *std::get<std::shared_ptr<const TextIndexStorage>>(storage_);
-    return {ReaderCaps{.text_match = true},
-            Domain::Row,
-            storage.value_type_,
-            storage.count_};
+    return {
+        ReaderCaps{.text_match = true, .nested = domain_ == Domain::Element},
+        domain_,
+        storage.value_type_,
+        storage.count_};
 }
 
 IIndexReaderBasePtr
@@ -304,7 +301,7 @@ TextIndexReader::Caps() const {
 
 Domain
 TextIndexReader::CoordDomain() const {
-    return Domain::Row;
+    return index_->Metadata().domain;
 }
 
 int64_t
@@ -324,7 +321,7 @@ TextIndexReader::MatchQuery(std::string_view query,
                             uint32_t min_should_match) const {
     const auto& storage = GetStorage();
     TargetBitmap bitset(static_cast<size_t>(storage->count_));
-    storage->engine_->match_query(OwnString(query), min_should_match, &bitset);
+    storage->engine_->match_query(query, min_should_match, &bitset);
     return bitset;
 }
 
@@ -332,7 +329,7 @@ TargetBitmap
 TextIndexReader::PhraseMatchQuery(std::string_view query, uint32_t slop) const {
     const auto& storage = GetStorage();
     TargetBitmap bitset(static_cast<size_t>(storage->count_));
-    storage->engine_->phrase_match_query(OwnString(query), slop, &bitset);
+    storage->engine_->phrase_match_query(query, slop, &bitset);
     return bitset;
 }
 
@@ -341,8 +338,7 @@ TextIndexReader::FuzzyMatchQuery(std::string_view query,
                                  uint32_t max_edit_distance) const {
     const auto& storage = GetStorage();
     TargetBitmap bitset(static_cast<size_t>(storage->count_));
-    storage->engine_->fuzzy_match_query(
-        OwnString(query), max_edit_distance, &bitset);
+    storage->engine_->fuzzy_match_query(query, max_edit_distance, &bitset);
     return bitset;
 }
 

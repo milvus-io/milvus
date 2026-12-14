@@ -403,7 +403,6 @@ func (t *L0CompactionTask) SelectFlushedSegment() ([]*meta.SegmentInfo, []*datap
 			CollectionID:        info.GetCollectionID(),
 			PartitionID:         info.GetPartitionID(),
 			IsSorted:            info.GetIsSorted(),
-			IsSortedByNamespace: info.GetIsSortedByNamespace(),
 			Manifest:            info.GetManifestPath(),
 			CommitTimestamp:     info.GetCommitTimestamp(),
 		})
@@ -438,16 +437,15 @@ func (t *L0CompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, err
 			return nil, merr.WrapErrSegmentNotFound(segID)
 		}
 		plan.SegmentBinlogs = append(plan.SegmentBinlogs, &datapb.CompactionSegmentBinlogs{
-			SegmentID:           segID,
-			CollectionID:        segInfo.GetCollectionID(),
-			PartitionID:         segInfo.GetPartitionID(),
-			Level:               segInfo.GetLevel(),
-			InsertChannel:       segInfo.GetInsertChannel(),
-			Deltalogs:           segInfo.GetDeltalogs(),
-			IsSorted:            segInfo.GetIsSorted(),
-			IsSortedByNamespace: segInfo.GetIsSortedByNamespace(),
-			Manifest:            segInfo.GetManifestPath(),
-			CommitTimestamp:     segInfo.GetCommitTimestamp(),
+			SegmentID:       segID,
+			CollectionID:    segInfo.GetCollectionID(),
+			PartitionID:     segInfo.GetPartitionID(),
+			Level:           segInfo.GetLevel(),
+			InsertChannel:   segInfo.GetInsertChannel(),
+			Deltalogs:       segInfo.GetDeltalogs(),
+			IsSorted:        segInfo.GetIsSorted(),
+			Manifest:        segInfo.GetManifestPath(),
+			CommitTimestamp: segInfo.GetCommitTimestamp(),
 		})
 		segments = append(segments, segInfo)
 	}
@@ -462,6 +460,10 @@ func (t *L0CompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, err
 		log.Info(context.TODO(), "l0Compaction available non-L0 Segments is empty, will fast finish",
 			mlog.Any("target position", taskProto.GetPos()))
 		return plan, nil
+	}
+
+	if err := meta.WrapPluginContext(taskProto.GetCollectionID(), taskProto.GetSchema().GetProperties(), plan); err != nil {
+		return nil, err
 	}
 
 	segments = append(segments, flushedSegments...)
@@ -479,9 +481,6 @@ func (t *L0CompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, err
 		mlog.Any("target segments count", len(flushedSegBinlogs)),
 		mlog.Any("PreAllocatedLogIDs", logIDRange))
 
-	if err := meta.WrapPluginContext(taskProto.GetCollectionID(), taskProto.GetSchema().GetProperties(), plan); err != nil {
-		return nil, err
-	}
 	return plan, nil
 }
 

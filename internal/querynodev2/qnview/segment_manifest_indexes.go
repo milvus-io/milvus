@@ -3,7 +3,6 @@ package qnview
 import (
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/segmentutil"
-	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -26,65 +25,29 @@ func resolveQueryViewManifestIndexes(info *querypb.SegmentLoadInfo, metadata *qu
 		artifacts[id] = task
 	}
 
-	requested := make(map[int64]*datapb.SegmentIndexSummary)
-	seen := make(map[int64]struct{})
-	for _, summary := range metadata.GetSummaries() {
-		id := summary.GetIndexId()
-		definition := selected[id]
-		if definition == nil {
-			continue
-		}
-		_, duplicate := seen[id]
-		if duplicate || summary.GetBuildId() <= 0 || summary.GetFieldId() != definition.GetFieldID() {
-			return nil, merr.WrapErrDataIntegrityMsg("invalid summary for segment %d index %d", info.GetSegmentID(), id)
-		}
-		seen[id] = struct{}{}
-		if artifacts[id].GetBuildID() == summary.GetBuildId() {
-			continue
-		}
-		if summary.GetHasArtifact() {
-			delete(artifacts, id)
-			requested[id] = summary
-			continue
-		}
-		rows := info.GetNumOfRows()
-		if summary.NumRows != nil {
-			rows = summary.GetNumRows()
-		}
-		artifacts[id] = &indexpb.IndexFilePathInfo{
-			IndexID: id, BuildID: summary.GetBuildId(), IndexVersion: summary.GetIndexVersion(),
-			IndexType: summary.GetIndexType(), MemSize: summary.GetMemSize(), NumRows: rows,
-			CurrentIndexVersion:       summary.GetVectorEngineVersion(),
-			CurrentScalarIndexVersion: summary.GetScalarEngineVersion(),
-			IndexStorePathVersion:     indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED,
-		}
-	}
-
-	if len(requested) != 0 {
+	if len(selected) != 0 {
 		entries, err := manifest.Indexes()
 		if err != nil {
 			return nil, merr.Wrapf(err, "read index artifacts for segment %d", info.GetSegmentID())
 		}
+		seen := make(map[int64]struct{}, len(entries))
 		for _, entry := range entries {
 			id := entry.IndexID
-			summary := requested[id]
-			if summary == nil {
+			definition := selected[id]
+			if definition == nil {
 				continue
 			}
-			if artifacts[id] != nil || entry.BuildID != summary.GetBuildId() ||
-				entry.FieldID != summary.GetFieldId() || entry.IndexVersion != summary.GetIndexVersion() {
-				return nil, merr.WrapErrDataIntegrityMsg("manifest index identity disagrees with summary for segment %d index %d", info.GetSegmentID(), id)
+			if _, duplicate := seen[id]; duplicate || entry.BuildID <= 0 || entry.FieldID != definition.GetFieldID() {
+				return nil, merr.WrapErrDataIntegrityMsg("invalid manifest index identity for segment %d index %d", info.GetSegmentID(), id)
 			}
+			seen[id] = struct{}{}
 			artifact, valid := packed.ManifestIndexFilePathInfoForSegment(rootPath, info.GetManifestPath(),
 				info.GetCollectionID(), info.GetPartitionID(), info.GetSegmentID(), entry)
 			if !valid {
-				return nil, merr.WrapErrDataIntegrityMsg("invalid manifest index for segment %d index %d", info.GetSegmentID(), id)
+				return nil, merr.WrapErrDataIntegrityMsg("invalid manifest index files for segment %d index %d", info.GetSegmentID(), id)
 			}
-			artifacts[id] = artifact
-		}
-		for id, summary := range requested {
-			if artifacts[id] == nil {
-				return nil, merr.WrapErrDataIntegrityMsg("manifest missing summary build %d for segment %d", summary.GetBuildId(), info.GetSegmentID())
+			if artifacts[id].GetBuildID() < entry.BuildID {
+				artifacts[id] = artifact
 			}
 		}
 	}

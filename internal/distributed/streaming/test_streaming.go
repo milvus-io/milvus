@@ -21,7 +21,6 @@ package streaming
 import (
 	"context"
 
-	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/types/known/anypb"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -100,14 +99,6 @@ func (n *noopBalancer) DefreezeNodeIDs(ctx context.Context, nodeIDs []int64) err
 }
 
 type noopLocal struct{}
-
-func (n *noopLocal) GetLatestMVCCTimestampIfLocal(ctx context.Context, vchannel string) (uint64, error) {
-	return 0, errors.New("not implemented")
-}
-
-func (n *noopLocal) PrepareReleaseManualFlushIfLocal(ctx context.Context, collectionID int64, vchannel string, releaseSegmentIDs []int64) (bool, error) {
-	return false, getExpectErr()
-}
 
 func (n *noopLocal) GetMetricsIfLocal(ctx context.Context) (*types.StreamingNodeMetrics, error) {
 	return &types.StreamingNodeMetrics{}, nil
@@ -238,16 +229,6 @@ func (n *noopWALAccesser) GetReplicateCheckpoint(ctx context.Context, channelNam
 
 func (n *noopWALAccesser) UpdateReplicateConfiguration(ctx context.Context, req *milvuspb.UpdateReplicateConfigurationRequest) error {
 	return nil
-}
-
-func (n *noopWALAccesser) ForwardService() ForwardService {
-	return &noopForwardService{}
-}
-
-type noopForwardService struct{}
-
-func (n *noopForwardService) ForwardLegacyProxy(ctx context.Context, request any, opts ...ForwardOption) (any, error) {
-	return nil, ErrForwardDisabled
 }
 
 type noopScanner struct{}
