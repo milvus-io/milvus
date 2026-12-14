@@ -1400,9 +1400,10 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 	var manifestPath string
 	var manifestDelta *datapb.SegmentManifestDelta
 	var columnGroupEntries []packed.ColumnGroupEntry
-	if describer, ok := writerOutput.(interface {
+	describer, hasDescriptors := writerOutput.(interface {
 		ColumnGroupEntries() ([]packed.ColumnGroupEntry, error)
-	}); ok {
+	})
+	if hasDescriptors {
 		columnGroupEntries, err = describer.ColumnGroupEntries()
 		if err != nil {
 			return nil, merr.Wrap(err, "read schema bump column group descriptors")
@@ -1410,6 +1411,9 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 	}
 
 	if t.plan.GetEnableManifestDelta() {
+		if !hasDescriptors {
+			return nil, merr.WrapErrServiceInternalMsg("schema bump materialization writer output does not expose column group entries")
+		}
 		if len(columnGroupEntries) == 0 {
 			return nil, merr.WrapErrServiceInternalMsg("schema bump materialization produced no column groups, planID = %d, segmentID = %d", t.GetPlanID(), segmentID)
 		}
