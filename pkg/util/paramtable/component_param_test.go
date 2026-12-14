@@ -34,6 +34,41 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 )
 
+func TestKnowhereFetchThreadPoolSize(t *testing.T) {
+	patch := mockey.Mock(hardware.GetCPUNum).Return(2).Build()
+	defer patch.UnPatch()
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true), Files(nil))
+	t.Cleanup(base.mgr.Close)
+	params := &ComponentParam{}
+	params.Init(base)
+	size := &params.QueryNodeCfg.KnowhereFetchThreadPoolSize
+	limit := &params.QueryNodeCfg.KnowhereFetchThreadPoolMaxSize
+	assert.EqualValues(t, 100, limit.GetAsUint32())
+	assert.EqualValues(t, 32, size.GetAsUint32())
+
+	for _, tc := range []struct {
+		ratio, limit string
+		want         uint32
+	}{
+		{"40", "100", 80},
+		{"64", "200", 128},
+		{"64", "12", 12},
+		{"1e100", "250", 250},
+		{"1.75", "250", 3},
+		{"0.1", "250", 1},
+		{"0", "250", 2},
+		{"NaN", "250", 2},
+		{"+Inf", "250", 2},
+		{"64", "0", 100},
+		{"64", "-1", 100},
+		{"64", "4294967296", 100},
+	} {
+		require.NoError(t, params.Save(size.Key, tc.ratio))
+		require.NoError(t, params.Save(limit.Key, tc.limit))
+		assert.Equal(t, tc.want, size.GetAsUint32(), "ratio=%s limit=%s", tc.ratio, tc.limit)
+	}
+}
+
 func TestSearchFanoutPoolSizeRatio(t *testing.T) {
 	params := &ComponentParam{}
 	base := NewBaseTable(SkipRemote(true))
