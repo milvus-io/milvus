@@ -25,11 +25,6 @@
 
 namespace milvus::segcore {
 
-// Estimates one loader batch from metadata only. Runtime limits are read once;
-// all per-segment and batch arithmetic runs without holding a global lock.
-proto::cgo::BatchLoadResourceResponse
-EstimateSegmentResources(const proto::cgo::BatchLoadResourceRequest& request);
-
 // Native estimate; protobuf conversion belongs to the stateless API boundary.
 struct SegmentResourceUsage {
     uint64_t max_memory_bytes{0};
@@ -44,6 +39,10 @@ struct SegmentResourceUsage {
     bool
     operator==(const SegmentResourceUsage&) const = default;
 };
+
+// Stateless estimates are independent. The Go pacer aggregates concurrent loads.
+std::vector<SegmentResourceUsage>
+EstimateSegmentResources(const proto::cgo::BatchLoadResourceRequest& request);
 
 // Node-wide allowance for concurrent streamed reads.
 CLoadResourceUsage

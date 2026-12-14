@@ -39,7 +39,15 @@ EstimateSegmentResourcesFromSerializedInfo(const uint8_t* serialized_request,
         AssertInfo(
             request.ParseFromArray(serialized_request, static_cast<int>(len)),
             "failed to parse resource estimate request");
-        auto response = milvus::segcore::EstimateSegmentResources(request);
+        milvus::proto::cgo::BatchLoadResourceResponse response;
+        response.mutable_segments()->Reserve(request.segments_size());
+        for (const auto& usage :
+             milvus::segcore::EstimateSegmentResources(request)) {
+            auto* segment = response.add_segments();
+            segment->set_final_memory_bytes(usage.final_memory_bytes);
+            segment->set_final_disk_bytes(usage.final_disk_bytes);
+            segment->set_timestamp_memory_bytes(usage.timestamp_memory_bytes);
+        }
         AssertInfo(reinterpret_cast<milvus::ProtoLayout*>(output)
                        ->SerializeAndHoldProto(response),
                    "failed to serialize resource estimate response");

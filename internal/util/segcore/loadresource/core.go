@@ -69,7 +69,7 @@ func estimateCoreResources(ctx context.Context, schemas []*schemapb.CollectionSc
 	if err := proto.Unmarshal(unsafe.Slice((*byte)(layout.blob), int(layout.size)), result); err != nil {
 		return nil, err
 	}
-	if len(result.GetSegments()) != len(loadInfos) || result.GetTotal() == nil {
+	if len(result.GetSegments()) != len(loadInfos) {
 		return nil, merr.WrapErrServiceInternalMsg("segcore returned an incomplete segment resource estimate")
 	}
 	return result, nil

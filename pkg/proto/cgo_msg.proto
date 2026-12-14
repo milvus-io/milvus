@@ -104,17 +104,12 @@ message BatchLoadResourceRequest {
 message CoreResourceUsage {
   uint64 final_memory_bytes = 1;
   uint64 final_disk_bytes = 2;
-  uint64 max_memory_bytes = 3;
-  uint64 max_disk_bytes = 4;
+  reserved 3, 4, 6 to 8;
   // Timestamp structures are not evictable; the other costs above are.
   uint64 timestamp_memory_bytes = 5;
-  // Raw bytes eligible for an interim index; Go applies the build factor.
-  uint64 interim_index_bytes = 6;
-  repeated uint64 field_gpu_memory_bytes = 7;
-  uint64 mmap_field_count = 8;
 }
 
 message BatchLoadResourceResponse {
   repeated CoreResourceUsage segments = 1;
-  CoreResourceUsage total = 2;
+  reserved 2;
 }

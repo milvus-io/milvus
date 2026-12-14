@@ -928,7 +928,7 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                     SaturatingAdd(usage.final_memory_bytes, resident);
             }
         }
-        if (deferred) {
+        if (deferred || request.final_only()) {
             continue;
         }
         if (mmap) {
@@ -1027,31 +1027,6 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
     return result;
 }
 
-void
-Accumulate(const SegmentEstimate& source, SegmentEstimate& total) {
-    const auto& usage = source.usage;
-    auto& target = total.usage;
-    // Go consumes only batch peaks; final usage and ancillary costs are
-    // consumed per segment. Do not duplicate them (especially GPU arrays).
-    target.max_memory_bytes =
-        SaturatingAdd(target.max_memory_bytes, usage.max_memory_bytes);
-    target.max_disk_bytes =
-        SaturatingAdd(target.max_disk_bytes, usage.max_disk_bytes);
-    total.read_scratch.Include(source.read_scratch.total,
-                               source.read_scratch.largest_task);
-    total.offset_scratch.Include(source.offset_scratch.total,
-                                 source.offset_scratch.largest_task);
-    total.sync_mmap_writer_tasks = SaturatingAdd(total.sync_mmap_writer_tasks,
-                                                 source.sync_mmap_writer_tasks);
-    total.async_mmap_writer_tasks = SaturatingAdd(
-        total.async_mmap_writer_tasks, source.async_mmap_writer_tasks);
-}
-
-struct BatchResourceEstimate {
-    std::vector<Usage> segments;
-    Usage total;
-};
-
 uint64_t
 ReadWorkers(bool async_load, uint64_t sync_workers, uint64_t slots) {
     const auto workers =
@@ -1059,16 +1034,8 @@ ReadWorkers(bool async_load, uint64_t sync_workers, uint64_t slots) {
     return slots == 0 ? workers : std::min(workers, slots);
 }
 
-// Optionally capture the execution profile for a single prepared segment.
-BatchResourceEstimate
-EstimateSegmentResourcesImpl(
-    const proto::cgo::BatchLoadResourceRequest& request,
-    LoadDiffResourceEstimate* profile = nullptr,
-    const ProjectionSources* projection_sources = nullptr) {
-    BatchResourceEstimate response;
-    if (request.segments().empty()) {
-        return response;
-    }
+RuntimeLimits
+GetRuntimeLimits(const proto::cgo::BatchLoadResourceRequest& request) {
     RuntimeLimits limits{};
     if (!request.final_only()) {
         auto& admission = storage::LoadAdmissionController::GetInstance();
@@ -1113,46 +1080,36 @@ EstimateSegmentResourcesImpl(
         limits.field_batch_target =
             std::min(limits.field_batch_target, limits.budget);
     }
-    response.segments.reserve(request.segments_size());
-    SegmentEstimate total;
-    for (const auto& input : request.segments()) {
-        auto estimate = EstimateSegment(
-            input, request, limits, profile != nullptr, projection_sources);
-        Accumulate(estimate, total);
-        const auto private_memory = estimate.PrivateMemory(limits);
-        if (profile != nullptr) {
-            // Offset scratch and writer buffers are bounded within each plan.
-            // Only streamed reads share an allowance across admissions.
-            const auto& usage = estimate.usage;
-            profile->profile.added_usage = {usage.final_memory_bytes,
-                                            usage.final_disk_bytes};
-            profile->profile.private_overhead = {
-                private_memory - usage.final_memory_bytes,
-                usage.max_disk_bytes - usage.final_disk_bytes};
-            profile->profile.shared_overhead = {estimate.read_scratch.total, 0};
-        }
-        estimate.usage.max_memory_bytes = SaturatingAdd(
-            private_memory, estimate.read_scratch.Peak(limits, true));
-        response.segments.push_back(std::move(estimate.usage));
-    }
-    total.usage.max_memory_bytes = SaturatingAdd(
-        total.PrivateMemory(limits), total.read_scratch.Peak(limits, true));
-    response.total = std::move(total.usage);
-    return response;
+    return limits;
 }
 
-void
-WriteResourceUsage(const Usage& source, proto::cgo::CoreResourceUsage& target) {
-    target.set_max_memory_bytes(source.max_memory_bytes);
-    target.set_max_disk_bytes(source.max_disk_bytes);
-    target.set_final_memory_bytes(source.final_memory_bytes);
-    target.set_final_disk_bytes(source.final_disk_bytes);
-    target.set_timestamp_memory_bytes(source.timestamp_memory_bytes);
-    target.set_interim_index_bytes(source.interim_index_bytes);
-    target.set_mmap_field_count(source.mmap_field_count);
-    target.mutable_field_gpu_memory_bytes()->Assign(
-        source.field_gpu_memory_bytes.begin(),
-        source.field_gpu_memory_bytes.end());
+Usage
+EstimateSegmentResourcesImpl(
+    const proto::cgo::SegmentLoadResources& input,
+    const proto::cgo::BatchLoadResourceRequest& request,
+    const RuntimeLimits& limits,
+    LoadDiffResourceEstimate* profile = nullptr,
+    const ProjectionSources* projection_sources = nullptr) {
+    auto estimate = EstimateSegment(
+        input, request, limits, profile != nullptr, projection_sources);
+    if (request.final_only()) {
+        return std::move(estimate.usage);
+    }
+    const auto private_memory = estimate.PrivateMemory(limits);
+    if (profile != nullptr) {
+        // Offset scratch and writer buffers are bounded within each plan.
+        // Only streamed reads share an allowance across admissions.
+        const auto& usage = estimate.usage;
+        profile->profile.added_usage = {usage.final_memory_bytes,
+                                        usage.final_disk_bytes};
+        profile->profile.private_overhead = {
+            private_memory - usage.final_memory_bytes,
+            usage.max_disk_bytes - usage.final_disk_bytes};
+        profile->profile.shared_overhead = {estimate.read_scratch.total, 0};
+    }
+    estimate.usage.max_memory_bytes =
+        SaturatingAdd(private_memory, estimate.read_scratch.Peak(limits, true));
+    return std::move(estimate.usage);
 }
 
 }  // namespace
@@ -1181,19 +1138,15 @@ SharedLoadOverheadLimit() {
     return {budget == 0 ? bytes : std::min(bytes, budget), 0};
 }
 
-proto::cgo::BatchLoadResourceResponse
+std::vector<SegmentResourceUsage>
 EstimateSegmentResources(const proto::cgo::BatchLoadResourceRequest& request) {
-    const auto estimate = EstimateSegmentResourcesImpl(request);
-    proto::cgo::BatchLoadResourceResponse response;
-    if (estimate.segments.empty()) {
-        return response;
+    std::vector<SegmentResourceUsage> result;
+    result.reserve(request.segments_size());
+    const auto limits = GetRuntimeLimits(request);
+    for (const auto& input : request.segments()) {
+        result.push_back(EstimateSegmentResourcesImpl(input, request, limits));
     }
-    response.mutable_segments()->Reserve(estimate.segments.size());
-    for (const auto& segment : estimate.segments) {
-        WriteResourceUsage(segment, *response.add_segments());
-    }
-    WriteResourceUsage(estimate.total, *response.mutable_total());
-    return response;
+    return result;
 }
 
 LoadDiffResourceEstimate
@@ -1544,9 +1497,11 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
     }
     LoadDiffResourceEstimate profile;
     auto& result = profile.resources;
-    result =
-        EstimateSegmentResourcesImpl(loading, &profile, &projection_sources)
-            .segments.front();
+    result = EstimateSegmentResourcesImpl(*input,
+                                          loading,
+                                          GetRuntimeLimits(loading),
+                                          &profile,
+                                          &projection_sources);
     // The plan already decided which interim indexes need construction.
     std::unordered_set<int64_t> interim_fields;
     for (const auto& ids : diff.interim_indexes_to_build) {

@@ -84,21 +84,19 @@ func TestManifestScalarRawIndexEstimates(t *testing.T) {
 				ManifestPath:   manifest,
 				IndexInfos:     []*querypb.FieldIndexInfo{{FieldID: 100, NumRows: 10, IndexSize: 128, IndexFilePaths: []string{"scalar.idx"}, IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "STL_SORT"}}}},
 			}
-			estimate := func() (uint64, uint64) {
-				peak, err := estimateCoreResources(context.Background(), []*schemapb.CollectionSchema{schema}, []*querypb.SegmentLoadInfo{info}, false, true, false, false, nil)
-				require.NoError(t, err)
+			estimate := func() uint64 {
 				final, err := EstimateSegmentFinalResource(context.Background(), schema, info, SegmentFinalEstimateOptions{MmapScalarField: true}, nil)
 				require.NoError(t, err)
-				return peak.GetTotal().GetMaxDiskBytes(), final.DiskBytes
+				return final.DiskBytes
 			}
-			indexPeak, indexFinal := estimate()
+			indexFinal := estimate()
 			info.BinlogPaths = []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{MemorySize: 4096, EntriesNum: 10}}}}
-			peak, final := estimate()
+			final := estimate()
 			var raw uint64
 			if manifest != "" {
 				raw = 4096
 			}
-			require.Equal(t, indexPeak+raw, peak)
+
 			require.Equal(t, indexFinal+raw, final)
 		})
 	}
@@ -148,23 +146,20 @@ func TestBM25RawGroupEstimates(t *testing.T) {
 				}
 				info.IndexInfos = []*querypb.FieldIndexInfo{idx}
 			}
-			estimate := func() (uint64, uint64) {
-				peak, err := estimateCoreResources(context.Background(), []*schemapb.CollectionSchema{schema}, []*querypb.SegmentLoadInfo{info}, true, true, tc.prefer, false, nil)
-				require.NoError(t, err)
+			estimate := func() uint64 {
 				final, err := EstimateSegmentFinalResource(context.Background(), schema, info, SegmentFinalEstimateOptions{
 					MmapVectorField: true, MmapScalarField: true, PreferFieldDataWhenIndexHasRawData: tc.prefer,
 				}, nil)
 				require.NoError(t, err)
-				return peak.GetTotal().GetMaxDiskBytes(), final.DiskBytes
+				return final.DiskBytes
 			}
-			indexPeak, indexFinal := estimate()
+			indexFinal := estimate()
 			info.BinlogPaths = []*datapb.FieldBinlog{{
 				FieldID:     tc.groupID,
 				ChildFields: tc.children,
 				Binlogs:     []*datapb.Binlog{{MemorySize: rawBytes, EntriesNum: 10}},
 			}}
-			peak, final := estimate()
-			require.Equal(t, indexPeak+tc.wantDisk, peak)
+			final := estimate()
 			require.Equal(t, indexFinal+tc.wantDisk, final)
 		})
 	}
@@ -397,7 +392,7 @@ func TestEstimateSegmentFinalResourceSkipsDroppedFields(t *testing.T) {
 	})
 }
 
-func TestEstimateCoreResourcesSkipsCAGRAGPUMemoryWhenAdaptForCPU(t *testing.T) {
+func TestIndexEstimatePreservesCAGRAAdaptForCPU(t *testing.T) {
 	paramtable.Init()
 
 	schema := &schemapb.CollectionSchema{
@@ -431,10 +426,6 @@ func TestEstimateCoreResourcesSkipsCAGRAGPUMemoryWhenAdaptForCPU(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, metric.L2, info.GetIndexParams()[common.MetricTypeKey])
 	require.Equal(t, "true", info.GetIndexParams()["adapt_for_cpu"])
-	usage, err := estimateCoreResources(context.Background(), []*schemapb.CollectionSchema{schema}, []*querypb.SegmentLoadInfo{loadInfo}, false, false, false, false, nil)
-
-	require.NoError(t, err)
-	require.Empty(t, usage.GetSegments()[0].GetFieldGpuMemoryBytes())
 }
 
 func TestAncillaryKeepsMilvusTableRealPKEager(t *testing.T) {
@@ -828,13 +819,13 @@ func TestEstimateCoreResourcesUsesOneCoreCall(t *testing.T) {
 		{SegmentID: 2, BinlogPaths: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{MemorySize: 160, LogSize: 160, EntriesNum: 20}}}}, Statslogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 40}}}}},
 	}
 	calls := 0
-	core, err := estimateCoreResources(context.Background(), []*schemapb.CollectionSchema{schema, schema}, infos, false, false, false, false, func(fn func() error) error { calls++; return fn() })
+	core, err := estimateCoreResources(context.Background(), []*schemapb.CollectionSchema{schema, schema}, infos, false, false, false, true, func(fn func() error) error { calls++; return fn() })
 	require.NoError(t, err)
 	require.Equal(t, 1, calls)
 	segments := core.GetSegments()
 	require.Len(t, segments, 2)
-	require.LessOrEqual(t, core.GetTotal().GetMaxMemoryBytes(), segments[0].GetMaxMemoryBytes()+segments[1].GetMaxMemoryBytes())
-	require.GreaterOrEqual(t, core.GetTotal().GetMaxMemoryBytes(), uint64(80+160))
+	require.EqualValues(t, 80, segments[0].GetFinalMemoryBytes())
+	require.EqualValues(t, 160, segments[1].GetFinalMemoryBytes())
 }
 
 func TestEstimateCoreResourcesValidatesInput(t *testing.T) {
