@@ -235,10 +235,19 @@ func (b *coordinatorBroker) HasCollection(ctx context.Context, collectionID int6
 	return err == nil, err
 }
 
+const defaultSnapshotDDLTimeout = 60 * time.Second
+
+func ensureDDLDeadline(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, ok := ctx.Deadline(); ok {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, defaultSnapshotDDLTimeout)
+}
+
 // CreateCollection creates a new collection via RootCoord.
 // Used by DataCoord-driven snapshot restore.
 func (b *coordinatorBroker) CreateCollection(ctx context.Context, req *milvuspb.CreateCollectionRequest) error {
-	ctx, cancel := context.WithTimeout(ctx, paramtable.Get().QueryCoordCfg.BrokerTimeout.GetAsDuration(time.Millisecond))
+	ctx, cancel := ensureDDLDeadline(ctx)
 	defer cancel()
 	log := mlog.With(
 		mlog.FieldDbName(req.GetDbName()),
@@ -265,7 +274,7 @@ func (b *coordinatorBroker) CreateCollection(ctx context.Context, req *milvuspb.
 // CreatePartition creates a new partition via RootCoord.
 // Used by DataCoord-driven snapshot restore.
 func (b *coordinatorBroker) CreatePartition(ctx context.Context, req *milvuspb.CreatePartitionRequest) error {
-	ctx, cancel := context.WithTimeout(ctx, paramtable.Get().QueryCoordCfg.BrokerTimeout.GetAsDuration(time.Millisecond))
+	ctx, cancel := ensureDDLDeadline(ctx)
 	defer cancel()
 	log := mlog.With(
 		mlog.FieldDbName(req.GetDbName()),
@@ -293,7 +302,7 @@ func (b *coordinatorBroker) CreatePartition(ctx context.Context, req *milvuspb.C
 // DropCollection drops a collection via RootCoord.
 // Used for rollback when snapshot restore fails.
 func (b *coordinatorBroker) DropCollection(ctx context.Context, dbName, collectionName string) error {
-	ctx, cancel := context.WithTimeout(ctx, paramtable.Get().QueryCoordCfg.BrokerTimeout.GetAsDuration(time.Millisecond))
+	ctx, cancel := ensureDDLDeadline(ctx)
 	defer cancel()
 	log := mlog.With(
 		mlog.FieldDbName(dbName),
