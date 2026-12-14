@@ -87,23 +87,23 @@ planning. Scoped barrier production and delivery have their own WAL tests; these
 checks do not prove production Proxy/QN integration or cluster-level recovery.
 
 Key source paths:
-`internal/streamingnode/server/wal/snview/{query_lease,query_task_provider}.go`,
-`internal/streamingnode/server/viewquery/`,
+`internal/streamingnode/server/wal/snview/{query_lease,pinned_segments}.go`,
+`internal/views/viewquery/framework.go`,
 `internal/streamingnode/server/wal/vchannel/queryresource/read_schema.go`,
 `internal/views/viewerror/rpc_error.go`.
 
 ## Physical row statistics
 
-`TaskProvider.Statistics` is a lightweight resource operation. It acquires the
+`Framework.StatisticsOnView` calls `CountRows` with the node’s `SegmentHandleProvider`. It acquires the
 requested View and partition scope, waits for visibility, retains the concrete
 segment handles, samples their existing `RowNum`, and releases every handle on
 success, cancellation or error. It needs no query scheduler or expression plan.
-The QN provider reads `ReadableSealedSegment.QuerySegment()` so it uses the
+The QN provider uses `OpenScope` and `Pin` to retain the handles. It reads `ReadableSealedSegment.QuerySegment()` so it uses the
 same pinned ReadState as queries, never a new SegmentID lookup or a base's latest
 state. It waits for Transform on the exact registrations behind those handles. The RPC adapter is `StatisticsOnView`; errors use the existing status
 conversion and successful responses contain only `row_count`.
 
-SN invokes this operation while selecting the statistics View and returns the
+SN Phase 1 calls `SNQueryViewHandler.Statistics`, which also uses `CountRows`, while selecting the statistics View and returns the
 result in `GetQueryPlanResponse.growing_inline_response.statistics_response`.
 The client consumes that response before QN dispatch and discards it together
 with partial QN results on a shard retry. QueryPlan stays reusable without
@@ -153,8 +153,15 @@ Filter-first orchestration resides in QueryViewClient and uses the same View,
 Schema, MVCC and selection in both rounds; workers do not replan or call peers.
 See the [client flow](query_client.md#filter-first-ann-search).
 
-> The following sections describe the QueryNode execution and resource binding
-> added by this PR; see the [extraction boundary](../querynode_extraction.md).
+Phase 2 Search and Query enter `NewFramework` on both node roles. The
+framework opens a versioned read scope, applies local selection, pins the reads
+and releases the topology lease. SQScheduler dispatches native segment scans,
+reduction, reranking and output reads. See [SQScheduler](sq_scheduler.md) for
+admission, batching, cancellation and ownership.
+
+> The following sections record the first implementation and its task-provider
+> interfaces for historical reference. The current execution entry points are
+> described above. See also the [extraction boundary](../querynode_extraction.md).
 
 # Query Execution Node-Side Design
 

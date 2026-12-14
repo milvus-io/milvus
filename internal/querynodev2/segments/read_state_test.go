@@ -71,7 +71,7 @@ func (suite *SegmentSuite) TestViewReadStateArrowSurvivesAdopt() {
 	retrieve := func(segment Segment, useArrow bool) *segcorepb.RetrieveResults {
 		suite.Require().NoError(params.Save(key, strconv.FormatBool(useArrow)))
 		selected := []Segment{segment}
-		results, err := RetrieveSelectedSegments(ctx, plan, req, selected)
+		results, err := retrievePinnedForTest(ctx, plan, req, selected)
 		suite.Require().NoError(err)
 		defer ReleaseRecords(results)
 		suite.Require().Len(results, 1)

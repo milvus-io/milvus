@@ -235,6 +235,11 @@ func TestQueryNodeService(t *testing.T) {
 
 func TestRetiredQueryNodeRPCs(t *testing.T) {
 	node := &QueryNode{}
+	t.Run("ClearReadTaskQueue", func(t *testing.T) {
+		resp, err := node.ClearReadTaskQueue(t.Context(), nil)
+		require.NoError(t, err)
+		require.ErrorIs(t, merr.Error(resp.GetStatus()), merr.ErrServiceUnimplemented)
+	})
 	t.Run("WatchDmChannels", func(t *testing.T) {
 		resp, err := node.WatchDmChannels(t.Context(), nil)
 		require.NoError(t, err)
