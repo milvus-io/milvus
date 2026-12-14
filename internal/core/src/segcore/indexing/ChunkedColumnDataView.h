@@ -23,12 +23,11 @@
 
 namespace milvus {
 
-class ChunkedColumnInterface;
+class ChunkStorage;
 
 namespace segcore {
 
-using ChunkedColumnResolver =
-    std::function<std::shared_ptr<ChunkedColumnInterface>()>;
+using ChunkedColumnResolver = std::function<std::shared_ptr<ChunkStorage>()>;
 
 // Creates logical-row data views whose chunk pins live for one search scope.
 storage::VectorDataViewScope
