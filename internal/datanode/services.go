@@ -1014,6 +1014,11 @@ func (node *DataNode) CreateTask(ctx context.Context, request *workerpb.CreateTa
 		if err := proto.Unmarshal(request.GetPayload(), req); err != nil {
 			return invalidTaskPayload("copy segment", err), nil
 		}
+		if len(req.GetPluginContext()) > 0 {
+			if err := hookutil.RegisterEZsFromPluginContext(req.GetPluginContext()); err != nil {
+				return merr.Status(err), nil
+			}
+		}
 		// ExternalCopySegment is authoritative for new coordinators. The payload
 		// fallback preserves old DataCoord -> new DataNode rolling upgrades, where
 		// external restores still use the legacy CopySegment task type.

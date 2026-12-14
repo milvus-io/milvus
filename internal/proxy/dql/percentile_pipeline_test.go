@@ -11,6 +11,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/agg"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
+	"github.com/milvus-io/milvus/internal/util/querymeter"
 	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/reduce/orderby"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
@@ -169,5 +170,5 @@ func TestPercentileReadUsageIncludesRescan(t *testing.T) {
 	require.True(t, legacy.lastQuery.Req.GetCollectQueryReadUsage())
 	require.EqualValues(t, 8, task.ReadUsage().GetValidityBits()[101])
 	require.Equal(t, []float64{4}, task.result.GetFieldsData()[0].GetScalars().GetDoubleData().GetData())
-	require.EqualValues(t, 89, task.UsageBytes()) // 80 read + 1 validity + 8 response.
+	require.Equal(t, querymeter.ReadBytes{Queried: 81, Returned: 8}, task.UsageBytes())
 }
