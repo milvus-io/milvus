@@ -1576,8 +1576,8 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
         mode = request.config.getoption("--struct-storage-mode")
         if source_type == "binlog" and mode != "v2":
             pytest.skip("Binlog import requires --struct-storage-mode=v2 with sort compaction enabled")
-        if source_type == "snapshot" and mode in ("v2", "v3-gsf"):
-            pytest.skip("Snapshot import requires Storage V3 with growing-source flush disabled")
+        if source_type == "snapshot" and mode == "v2":
+            pytest.skip("Snapshot import requires Storage V3")
 
         client = self._client()
         source = cf.gen_collection_name_by_testcase_name()
