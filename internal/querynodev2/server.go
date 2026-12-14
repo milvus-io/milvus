@@ -383,28 +383,48 @@ func (node *QueryNode) Init() error {
 		)
 
 		mlog.Info(node.ctx, "queryNode init scheduler", mlog.String("policy", schedulePolicy))
+		sessionProbeCooldown := max(
+			paramtable.Get().QueryNodeGrpcClientCfg.MinSessionCheckInterval.GetAsDuration(time.Millisecond),
+			time.Second,
+		)
+		sessionProbeTimeout := paramtable.Get().EtcdCfg.RequestTimeout.GetAsDuration(time.Millisecond)
+		if sessionProbeTimeout <= 0 {
+			sessionProbeTimeout = 5 * time.Second
+		}
+		getQueryNodeSession := func(ctx context.Context, nodeID int64) (*sessionutil.Session, bool, error) {
+			role := fmt.Sprintf("%s-%d", typeutil.QueryNodeRole, nodeID)
+			sessions, _, err := node.session.GetSessions(ctx, role)
+			if err != nil {
+				return nil, false, err
+			}
+			sess, ok := sessions[role]
+			return sess, ok && sess.ServerID == nodeID, nil
+		}
 		node.clusterManager = cluster.NewWorkerManager(func(ctx context.Context, nodeID int64) (cluster.Worker, error) {
 			if nodeID == node.GetNodeID() {
 				return NewLocalWorker(node), nil
 			}
 
-			sessions, _, err := node.session.GetSessions(node.ctx, typeutil.QueryNodeRole)
+			lookupCtx, cancel := context.WithTimeout(node.ctx, sessionProbeTimeout)
+			defer cancel()
+			sess, ok, err := getQueryNodeSession(lookupCtx, nodeID)
 			if err != nil {
 				return nil, err
 			}
-
-			addr := ""
-			for _, session := range sessions {
-				if session.ServerID == nodeID {
-					addr = session.Address
-					break
-				}
+			if !ok || sess.Address == "" {
+				return nil, merr.WrapErrNodeNotFound(nodeID, "querynode session not found")
 			}
 
 			return cluster.NewPoolingRemoteWorker(func() (types.QueryNodeClient, error) {
-				return grpcquerynodeclient.NewClient(node.ctx, addr, nodeID)
+				return grpcquerynodeclient.NewClient(node.ctx, sess.Address, nodeID)
 			})
-		})
+		},
+			cluster.WithLocalNodeID(node.GetNodeID()),
+			cluster.WithSessionChecker(node.ctx, func(ctx context.Context, nodeID int64) (bool, error) {
+				_, ok, err := getQueryNodeSession(ctx, nodeID)
+				return ok, err
+			}, sessionProbeCooldown, sessionProbeTimeout),
+		)
 		node.delegators = typeutil.NewConcurrentMap[string, delegator.ShardDelegator]()
 		node.channelOperations = newChannelOperations()
 		node.manager = segments.NewManager()

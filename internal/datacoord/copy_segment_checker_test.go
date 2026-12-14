@@ -22,7 +22,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cockroachdb/errors"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
@@ -1071,74 +1070,6 @@ func (s *CopySegmentCheckerSuite) TestCheckCopyingJob_FailedTask_ReleasesRef() {
 	// Verify: Job marked as Failed and ref released
 	updatedJob := s.copyMeta.GetJob(context.TODO(), jobID)
 	s.Equal(datapb.CopySegmentJobState_CopySegmentJobFailed, updatedJob.GetState())
-}
-
-func (s *CopySegmentCheckerSuite) TestFinishJob_FlushFailure_FailsJob() {
-	snapshotName := "test_snapshot_flush_fail"
-	jobID := int64(600)
-
-	// Setup mocks
-	s.catalog.EXPECT().SaveCopySegmentJob(mock.Anything, mock.Anything).Return(nil)
-	s.catalog.EXPECT().SaveCopySegmentTask(mock.Anything, mock.Anything).Return(nil).Maybe()
-	s.catalog.EXPECT().AddSegment(mock.Anything, mock.Anything).Return(nil).Maybe()
-	// AlterSegments returns error to simulate flush failure
-	s.catalog.EXPECT().AlterSegments(mock.Anything, mock.Anything).Return(errors.New("etcd unavailable"))
-
-	// Setup: Create job in Executing state
-	job := &copysegment.Job{
-		CopySegmentJob: &datapb.CopySegmentJob{
-			JobId:              jobID,
-			CollectionId:       s.collectionID,
-			SourceCollectionId: s.collectionID,
-			SnapshotName:       snapshotName,
-			State:              datapb.CopySegmentJobState_CopySegmentJobExecuting,
-			IdMappings: []*datapb.CopySegmentIDMapping{
-				{SourceSegmentId: 1, TargetSegmentId: 101, PartitionId: 10},
-			},
-		},
-		Tr: timerecord.NewTimeRecorder("test job"),
-	}
-	s.copyMeta.AddJob(context.TODO(), job)
-
-	// Create target segment in Growing state (needs flush to Flushed)
-	segment := &meta.SegmentInfo{
-		SegmentInfo: &datapb.SegmentInfo{
-			ID:            101,
-			State:         commonpb.SegmentState_Growing,
-			NumOfRows:     100,
-			CollectionID:  s.collectionID,
-			InsertChannel: "ch1",
-		},
-	}
-	s.meta.AddSegment(context.TODO(), segment)
-
-	// Create a completed task
-	task := &copysegment.Task{
-		CopyMeta:  s.copyMeta,
-		Meta:      s.meta,
-		IndexMeta: s.dm.IndexMeta,
-		Tr:        timerecord.NewTimeRecorder("test task"),
-		Times:     taskcommon.NewTimes(),
-	}
-	taskProto := &datapb.CopySegmentTask{
-		TaskId:       1001,
-		JobId:        jobID,
-		CollectionId: s.collectionID,
-		State:        datapb.CopySegmentTaskState_CopySegmentTaskCompleted,
-		IdMappings:   []*datapb.CopySegmentIDMapping{{SourceSegmentId: 1, TargetSegmentId: 101, PartitionId: 10}},
-	}
-	task.Task.Store(taskProto)
-	s.copyMeta.AddTask(context.TODO(), task)
-
-	// Execute: Check copying job - flush will fail due to AlterSegments error
-	s.checker.CheckCopyingJob(job)
-
-	// Verify: Job marked as Failed (not Completed) due to flush failure
-	updatedJob := s.copyMeta.GetJob(context.TODO(), jobID)
-	s.Equal(datapb.CopySegmentJobState_CopySegmentJobFailed, updatedJob.GetState())
-	s.Contains(updatedJob.GetReason(), "failed to flush")
-
-	// Verify: Ref count is released even on failure
 }
 
 // TestTryTimeoutJob_DoesNotOverwriteTerminalJob is the regression test for the

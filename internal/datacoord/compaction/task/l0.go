@@ -42,6 +42,11 @@ import (
 
 var _ CompactionTask = (*L0CompactionTask)(nil)
 
+type restoreAwareCompactionMeta interface {
+	IsCollectionRestoring(collectionID int64) bool
+	IsL0CompactionInvalidatedByRestore(collectionID int64, startTimeSec int64) bool
+}
+
 type L0CompactionTask struct {
 	taskProto atomic.Value // *datapb.CompactionTask
 
@@ -206,6 +211,16 @@ func (t *L0CompactionTask) QueryTaskOnWorker(cluster session.Cluster) {
 	}
 	switch result.GetState() {
 	case datapb.CompactionTaskState_completed:
+		taskProto := t.GetTaskProto()
+		if m, ok := t.meta.(restoreAwareCompactionMeta); ok &&
+			m.IsL0CompactionInvalidatedByRestore(taskProto.GetCollectionID(), taskProto.GetStartTime()) {
+			err := merr.WrapErrServiceNotReadyMsg("collection %d restore overlaps L0 compaction plan, aborting", taskProto.GetCollectionID())
+			log.Warn(context.TODO(), "l0CompactionTask aborted due to overlapping snapshot restore", mlog.Err(err))
+			if saveErr := t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_failed), setFailReason(err.Error())); saveErr != nil {
+				log.Warn(context.TODO(), "update l0 compaction task meta failed", mlog.Err(saveErr))
+			}
+			return
+		}
 		err = t.meta.ValidateSegmentStateBeforeCompleteCompactionMutation(t.GetTaskProto())
 		if err != nil {
 			t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_failed), setFailReason(err.Error()))
@@ -400,6 +415,9 @@ func (t *L0CompactionTask) SelectFlushedSegment() ([]*meta.SegmentInfo, []*datap
 
 func (t *L0CompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, error) {
 	taskProto := t.taskProto.Load().(*datapb.CompactionTask)
+	if m, ok := t.meta.(restoreAwareCompactionMeta); ok && m.IsCollectionRestoring(taskProto.GetCollectionID()) {
+		return nil, merr.WrapErrServiceNotReadyMsg("collection %d has an active restore job, deferring L0 compaction", taskProto.GetCollectionID())
+	}
 	compactionParams, err := compaction.GenerateJSONParams(taskProto.GetSchema())
 	if err != nil {
 		return nil, err

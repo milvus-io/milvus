@@ -1187,12 +1187,11 @@ func (v *ParserVisitor) VisitPhraseMatch(ctx *parser.PhraseMatchContext) interfa
 	}
 	var slop int64 = 0
 	if ctx.Expr(1) != nil {
-		slopExpr := ctx.Expr(1).Accept(v)
-		slopValueExpr := getValueExpr(slopExpr)
-		if slopValueExpr == nil || slopValueExpr.GetValue() == nil {
+		slopValue := getGenericValue(ctx.Expr(1).Accept(v))
+		if !IsInteger(slopValue) {
 			return merr.WrapErrParameterInvalidMsg("\"slop\" should be a const integer expression with \"uint32\" value. \"slop\" expression passed: %s", ctx.Expr(1).GetText())
 		}
-		slop = slopValueExpr.GetValue().GetInt64Val()
+		slop = slopValue.GetInt64Val()
 		if slop < 0 {
 			return merr.WrapErrParameterInvalidMsg("\"slop\" should not be a negative interger. \"slop\" passed: %s", ctx.Expr(1).GetText())
 		}

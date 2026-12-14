@@ -23,11 +23,19 @@ type LobFileInfo struct {
 	ValidRows     int64  // number of valid (non-deleted) rows
 	FileSizeBytes int64  // size of the LOB file in bytes
 }
+type NativeColumnGroupInfo struct {
+	FieldIDs []int64  // sorted numeric Milvus field IDs parsed from column names
+	Format   string   // trimmed physical storage format (e.g. "parquet", "vortex", "lance")
+	Files    []string // resolved column file paths matching ColumnFiles entries
+}
 
 type NativeManifestFiles struct {
-	ManifestFile string
-	ColumnFiles  []string
-	DeltaFiles   []string
-	StatsFiles   []string
-	LobFiles     []LobFileInfo
+	ManifestFile  string
+	ColumnFiles   []string
+	DeltaFiles    []string
+	StatsFiles    []string
+	LobFiles      []LobFileInfo
+	ColumnGroups  []NativeColumnGroupInfo
+	DeltaNumRows  int64
+	StatsBlobSize int64
 }
