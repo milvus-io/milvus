@@ -54,6 +54,7 @@
 #include <vector>
 #include "milvus-storage/ffi_internal/bridge.h"
 #include "futures/future_c.h"
+#include "segcore/Collection.h"
 #include "segcore/segment_c.h"
 #include "segcore/default_fs.h"
 #include "segcore/external_utils_c.h"
@@ -5952,18 +5953,16 @@ TEST(LazyManifest, OrdinaryStructAddedChildRequiresRefreshedManifest) {
     auto manifest_guard =
         folly::makeGuard([&] { loon_manifest_destroy(c_manifest); });
     const auto load_blob = info.SerializeAsString();
-    const auto schema_blob = source.SerializeAsString();
+    milvus::segcore::Collection collection(new_schema);
+    const int64_t fields[] = {100, 201, 202, 203};
     auto* future = AsyncPrepareSegmentLoadPlan(
         &segment,
         reinterpret_cast<const uint8_t*>(load_blob.data()),
         load_blob.size(),
-        schema_blob.data(),
-        schema_blob.size(),
-        source.version(),
         c_manifest,
-        nullptr,
-        nullptr,
-        0);
+        &collection,
+        fields,
+        std::size(fields));
     auto future_guard = folly::makeGuard([&] { future_destroy(future); });
     while (!future_is_ready(future)) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));

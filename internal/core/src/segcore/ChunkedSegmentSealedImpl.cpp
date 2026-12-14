@@ -9637,8 +9637,7 @@ ChunkedSegmentSealedImpl::PrepareLoadPlan(
     milvus::OpContext* op_ctx,
     const proto::segcore::SegmentLoadInfo* target,
     SealedFieldLayoutPtr fields,
-    ManifestFieldMetadata metadata,
-    bool inherit_index_meta) {
+    ManifestFieldMetadata metadata) {
     AssertInfo(target == nullptr || target->segmentid() == id_,
                "load plan target belongs to another segment");
     // Copy only metadata/readiness under the lock. Admission must not keep the
@@ -9661,10 +9660,6 @@ ChunkedSegmentSealedImpl::PrepareLoadPlan(
         ThrowInfo(kCollectionSchemaVersionNotReady,
                   "stale load plan schema for segment {}",
                   id_);
-    }
-    if (inherit_index_meta && fields && !fields->index_meta()) {
-        // Schema-only reopens inherit metadata from the captured generation.
-        fields = fields->WithIndexMeta(current_fields->index_meta());
     }
     auto [next, layout] = SegmentLoadInfo::PrepareForLoad(
         target ? *target : current_info->GetProto(),

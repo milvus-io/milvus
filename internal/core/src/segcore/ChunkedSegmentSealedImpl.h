@@ -434,8 +434,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     PrepareLoadPlan(milvus::OpContext* op_ctx,
                     const proto::segcore::SegmentLoadInfo* target = nullptr,
                     SealedFieldLayoutPtr fields = nullptr,
-                    ManifestFieldMetadata metadata = {},
-                    bool inherit_index_meta = false);
+                    ManifestFieldMetadata metadata = {});
 
     /**
      * @brief Execute once under the segment update lock.

@@ -336,9 +336,6 @@ CFuture*
 AsyncPrepareSegmentLoadPlan(CSegmentInterface c_segment,
                             const uint8_t* load_blob,
                             int64_t load_length,
-                            const void* schema_blob,
-                            int64_t schema_length,
-                            uint64_t schema_version,
                             const void* manifest,
                             CCollection collection,
                             const int64_t* load_fields,
@@ -353,26 +350,16 @@ AsyncPrepareSegmentLoadPlan(CSegmentInterface c_segment,
             info.emplace();
             AssertInfo(info->ParseFromArray(load_blob, load_length),
                        "unmarshal load plan info failed");
-            if (collection != nullptr) {
-                auto* col =
-                    static_cast<milvus::segcore::Collection*>(collection);
-                std::vector<int64_t> selected_fields;
-                if (field_count > 0) {
-                    selected_fields.assign(load_fields,
-                                           load_fields + field_count);
-                }
-                fields = col->GetSealedFieldLayout(milvus::segcore::LoadScope(
-                    selected_fields,
-                    std::vector<int64_t>(info->field_hints().begin(),
-                                         info->field_hints().end())));
-            } else {
-                auto schema = ParseReopenSchema(
-                    schema_blob, schema_length, schema_version);
-                fields =
-                    std::make_shared<const milvus::segcore::SealedFieldLayout>(
-                        schema,
-                        milvus::segcore::LoadScope::FromLegacySchema(*schema));
+            AssertInfo(collection != nullptr, "missing reopen collection");
+            auto* col = static_cast<milvus::segcore::Collection*>(collection);
+            std::vector<int64_t> selected_fields;
+            if (field_count > 0) {
+                selected_fields.assign(load_fields, load_fields + field_count);
             }
+            fields = col->GetSealedFieldLayout(milvus::segcore::LoadScope(
+                selected_fields,
+                std::vector<int64_t>(info->field_hints().begin(),
+                                     info->field_hints().end())));
             metadata = ImportManifestFieldMetadata(manifest);
         }
     } catch (...) {
@@ -385,7 +372,6 @@ AsyncPrepareSegmentLoadPlan(CSegmentInterface c_segment,
          info = std::move(info),
          fields = std::move(fields),
          metadata = std::move(metadata),
-         inherit_index_meta = collection == nullptr,
          error](folly::CancellationToken token) -> Plan* {
             if (error) {
                 std::rethrow_exception(error);
@@ -396,11 +382,8 @@ AsyncPrepareSegmentLoadPlan(CSegmentInterface c_segment,
             AssertInfo(segment != nullptr, "load plan requires sealed segment");
             milvus::OpContext ctx(token);
             return segment
-                ->PrepareLoadPlan(&ctx,
-                                  info ? &*info : nullptr,
-                                  fields,
-                                  metadata,
-                                  inherit_index_meta)
+                ->PrepareLoadPlan(
+                    &ctx, info ? &*info : nullptr, fields, metadata)
                 .release();
         },
         milvus::futures::PoolType::kLoad);

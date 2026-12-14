@@ -124,17 +124,13 @@ typedef struct {
 } CSegmentLoadEstimate;
 
 // The caller pins segment until all futures finish and releases the plan.
-// Null load_blob prepares initial Load; otherwise schema is the reopen target.
+// Null load_blob prepares initial Load; otherwise collection supplies the reopen layout.
 // manifest is borrowed only during this call to import its column groups.
-// A non-null collection supplies the exact reopen field scope; the caller keeps
-// it alive through execution. Input field lists are copied during this call.
+// Keep the collection alive through execution. Field lists are copied here.
 CFuture*
 AsyncPrepareSegmentLoadPlan(CSegmentInterface segment,
                             const uint8_t* load_blob,
                             int64_t load_length,
-                            const void* schema_blob,
-                            int64_t schema_length,
-                            uint64_t schema_version,
                             const void* manifest,
                             CCollection collection,
                             const int64_t* load_fields,

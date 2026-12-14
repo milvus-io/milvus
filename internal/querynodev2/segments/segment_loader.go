@@ -615,8 +615,8 @@ func (loader *segmentLoader) LoadSegment(ctx context.Context,
 	}
 	defer local.Unpin()
 	// NewSegment captured load info after PrepareSegmentLoadInfo injected local parameters.
-	schema, version := collection.SchemaAndSegcoreVersion()
-	plan, err := segcore.PrepareSegmentLoadPlan(ctx, local.csegment, schema, version, loadInfo, true)
+	schema := collection.Schema()
+	plan, err := segcore.PrepareSegmentLoadPlan(ctx, local.csegment, schema, loadInfo)
 	if err != nil {
 		return nil, err
 	}

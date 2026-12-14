@@ -32,7 +32,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/cgo"
-	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -53,23 +52,21 @@ type SegmentLoadPlan struct {
 	NativeLoading loadresource.SegmentResourceUsage
 }
 
-// PrepareSegmentLoadPlan performs cancellable metadata I/O before admission.
-// initial selects initial Load rather than Reopen; schemaVersion is the native
-// collection schema version associated with schema.
-func PrepareSegmentLoadPlan(ctx context.Context, segment CSegment, schema *schemapb.CollectionSchema, schemaVersion uint64, info *querypb.SegmentLoadInfo, initial bool) (*SegmentLoadPlan, error) {
-	return prepareSegmentLoadPlan(ctx, segment, schema, schemaVersion, info, initial, nil)
+// PrepareSegmentLoadPlan uses the layout captured by NewSegment for initial load.
+// The schema is used only for the resource estimate.
+func PrepareSegmentLoadPlan(ctx context.Context, segment CSegment, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) (*SegmentLoadPlan, error) {
+	return prepareSegmentLoadPlan(ctx, segment, schema, info, nil)
 }
 
 // PrepareReadStateLoadPlan captures the same immutable collection scope as Reopen.
 // The caller keeps the collection and private segment alive through execution.
 func PrepareReadStateLoadPlan(ctx context.Context, segment CSegment, req *ReopenRequest) (*SegmentLoadPlan, error) {
-	return prepareSegmentLoadPlan(ctx, segment, req.Collection.Schema(), 0, req.LoadInfo, false, req)
+	return prepareSegmentLoadPlan(ctx, segment, req.Collection.Schema(), req.LoadInfo, req)
 }
 
-func prepareSegmentLoadPlan(ctx context.Context, segment CSegment, schema *schemapb.CollectionSchema, schemaVersion uint64, info *querypb.SegmentLoadInfo, initial bool, scope *ReopenRequest) (*SegmentLoadPlan, error) {
-	var loadBlob, schemaBlob []byte
+func prepareSegmentLoadPlan(ctx context.Context, segment CSegment, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, scope *ReopenRequest) (*SegmentLoadPlan, error) {
+	var loadBlob []byte
 	var loadPtr *C.uint8_t
-	var schemaPtr unsafe.Pointer
 	var manifest *packed.LoadManifest
 	var collection C.CCollection
 	var loadFields *C.int64_t
@@ -81,8 +78,7 @@ func prepareSegmentLoadPlan(ctx context.Context, segment CSegment, schema *schem
 			loadFields = (*C.int64_t)(unsafe.Pointer(&scope.LoadFields[0]))
 		}
 		defer runtime.KeepAlive(scope)
-	}
-	if !initial {
+
 		if info != nil {
 			info.EstimatedBytesPerRow = loadresource.EstimateBytesPerRow(schema, info)
 			manifest = packed.LoadManifestFromContext(ctx, info.GetManifestPath())
@@ -91,32 +87,20 @@ func prepareSegmentLoadPlan(ctx context.Context, segment CSegment, schema *schem
 		if err != nil {
 			return nil, err
 		}
-		if scope != nil {
-			converted.FieldHints = scope.FieldHints
-		}
+		converted.FieldHints = scope.FieldHints
 		loadBlob, err = proto.Marshal(converted)
 		if err != nil {
 			return nil, err
 		}
-		if scope == nil {
-			schemaBlob, err = schemautil.MarshalCollectionSchemaForNative(schema)
-			if err != nil {
-				return nil, err
-			}
-		}
-		if len(loadBlob) == 0 || (scope == nil && len(schemaBlob) == 0) {
+		if len(loadBlob) == 0 {
 			return nil, merr.WrapErrServiceInternalMsg("empty load plan metadata")
 		}
 		loadPtr = (*C.uint8_t)(unsafe.Pointer(&loadBlob[0]))
-		if len(schemaBlob) > 0 {
-			schemaPtr = unsafe.Pointer(&schemaBlob[0])
-		}
 	}
 	defer runtime.KeepAlive(loadBlob)
-	defer runtime.KeepAlive(schemaBlob)
 	defer runtime.KeepAlive(manifest)
 	future := cgo.Async(ctx, func() cgo.CFuturePtr {
-		return cgo.CFuturePtr(C.AsyncPrepareSegmentLoadPlan(C.CSegmentInterface(segment.RawPointer()), loadPtr, C.int64_t(len(loadBlob)), schemaPtr, C.int64_t(len(schemaBlob)), C.uint64_t(schemaVersion), manifest.Native(), collection, loadFields, fieldCount))
+		return cgo.CFuturePtr(C.AsyncPrepareSegmentLoadPlan(C.CSegmentInterface(segment.RawPointer()), loadPtr, C.int64_t(len(loadBlob)), manifest.Native(), collection, loadFields, fieldCount))
 	}, cgo.WithName("prepare-segment-load-plan"))
 	defer future.Release()
 	ptr, err := future.BlockAndLeakyGet()

@@ -66,7 +66,9 @@ func TestExternalRowEstimateBeforeNativeConversion(t *testing.T) {
 			case "create":
 				_, err = CreateCSegment(&CreateCSegmentRequest{Collection: collection, LoadInfo: info})
 			case "prepared_reopen":
-				_, err = PrepareSegmentLoadPlan(context.Background(), nil, schema, 0, info, false)
+				_, err = PrepareReadStateLoadPlan(context.Background(), nil, &ReopenRequest{
+					Collection: collection, LoadInfo: info, LoadFields: []int64{100},
+				})
 			case "legacy_reopen":
 				err = (&cSegmentImpl{}).Reopen(context.Background(), &ReopenRequest{Collection: collection, LoadInfo: info})
 			}
@@ -105,7 +107,7 @@ func TestPreparedPlanNativeResourceProfile(t *testing.T) {
 	defer segment.Release()
 	for _, tiered := range []string{"false", "true"} {
 		require.NoError(t, params.Save(key, tiered))
-		plan, err := PrepareSegmentLoadPlan(context.Background(), segment, schema, 0, info, true)
+		plan, err := PrepareSegmentLoadPlan(context.Background(), segment, schema, info)
 		require.NoError(t, err)
 		require.False(t, plan.HasIndexLoads)
 		require.Equal(t, loadresource.LoadResource{MemorySize: 80}, plan.AddedUsage, "V1 read buffers are private overhead even when tiered eviction is enabled")
@@ -126,7 +128,7 @@ func TestPreparedPlanNativeResourceProfile(t *testing.T) {
 		defer v2Segment.Release()
 		for _, tiered := range []string{"false", "true"} {
 			require.NoError(t, params.Save(key, tiered))
-			plan, err := PrepareSegmentLoadPlan(t.Context(), v2Segment, schema, 0, v2, true)
+			plan, err := PrepareSegmentLoadPlan(t.Context(), v2Segment, schema, v2)
 			require.NoError(t, err)
 			plan.Close()
 			require.Equal(t, loadresource.LoadResource{MemorySize: 80}, plan.AddedUsage)
@@ -150,7 +152,7 @@ func TestPreparedPlanNativeResourceProfile(t *testing.T) {
 		}).Build()
 		defer patch.UnPatch()
 		require.NoError(t, params.Save(key, "false"))
-		plan, err := PrepareSegmentLoadPlan(t.Context(), segment, schema, 0, info, true)
+		plan, err := PrepareSegmentLoadPlan(t.Context(), segment, schema, info)
 		require.NoError(t, err)
 		defer plan.Close()
 		require.NoError(t, params.Save(key, "true"))
@@ -161,7 +163,9 @@ func TestPreparedPlanNativeResourceProfile(t *testing.T) {
 		IndexFilePaths: []string{"/must/not/read/index"},
 		IndexParams:    []*commonpb.KeyValuePair{{Key: "index_type", Value: "INVERTED"}},
 	}}
-	indexed, err := PrepareSegmentLoadPlan(context.Background(), segment, schema, 0, info, false)
+	indexed, err := PrepareReadStateLoadPlan(context.Background(), segment, &ReopenRequest{
+		Collection: collection, LoadInfo: info, LoadFields: []int64{100},
+	})
 	require.NoError(t, err)
 	defer indexed.Close()
 	require.True(t, indexed.HasIndexLoads)
@@ -179,13 +183,17 @@ func TestPreparedPlanNativeResourceProfile(t *testing.T) {
 		jsonSegment, err := CreateCSegment(&CreateCSegmentRequest{Collection: jsonCollection, SegmentID: 100, SegmentType: SegmentTypeSealed, LoadInfo: jsonInfo})
 		require.NoError(t, err)
 		defer jsonSegment.Release()
-		baseline, err := PrepareSegmentLoadPlan(context.Background(), jsonSegment, jsonSchema, 0, jsonInfo, false)
+		baseline, err := PrepareReadStateLoadPlan(context.Background(), jsonSegment, &ReopenRequest{
+			Collection: jsonCollection, LoadInfo: jsonInfo, LoadFields: []int64{100, 101},
+		})
 		require.NoError(t, err)
 		defer baseline.Close()
 		jsonInfo.JsonKeyStatsLogs = map[int64]*datapb.JsonKeyStats{101: {FieldID: 101, Version: 1, BuildID: 1, MemorySize: 1000, LogSize: 100, Files: []string{"/must/not/read/json_stats"}, JsonKeyStatsDataFormat: common.JSONStatsDataFormatVersion}}
 		factor := params.QueryNodeCfg.JSONKeyStatsExpansionFactor.SwapTempValue("1.5")
 		defer params.QueryNodeCfg.JSONKeyStatsExpansionFactor.SwapTempValue(factor)
-		plan, err := PrepareSegmentLoadPlan(context.Background(), jsonSegment, jsonSchema, 0, jsonInfo, false)
+		plan, err := PrepareReadStateLoadPlan(context.Background(), jsonSegment, &ReopenRequest{
+			Collection: jsonCollection, LoadInfo: jsonInfo, LoadFields: []int64{100, 101},
+		})
 		require.NoError(t, err)
 		defer plan.Close()
 		require.EqualValues(t, 1500, plan.NativeLoading.MemoryBytes+plan.NativeLoading.DiskBytes-baseline.NativeLoading.MemoryBytes-baseline.NativeLoading.DiskBytes)

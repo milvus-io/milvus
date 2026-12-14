@@ -4077,7 +4077,7 @@ TEST(PreparedSegmentLoadPlanTest, StalePlanDoesNotReadPayload) {
     EXPECT_THROW(sealed->ExecuteLoadPlan(nullptr, *plan), SegcoreError);
 }
 
-TEST(PreparedSegmentLoadPlanTest, ReopenPreservesCapturedIndexMetadata) {
+TEST(PreparedSegmentLoadPlanTest, ReopenUsesTargetLayoutIndexMetadata) {
     using namespace milvus;
     using namespace milvus::segcore;
     auto schema = std::make_shared<Schema>();
@@ -4107,12 +4107,6 @@ TEST(PreparedSegmentLoadPlanTest, ReopenPreservesCapturedIndexMetadata) {
         schema, LoadScope::FromLegacySchema(*schema));
     auto empty_plan = sealed->PrepareLoadPlan(nullptr, &info, layout);
     EXPECT_EQ(empty_plan->fields->index_meta(), nullptr);
-
-    auto plan = sealed->PrepareLoadPlan(nullptr, &info, layout, {}, true);
-    ASSERT_EQ(plan->fields->index_meta(), indexes);
-    EXPECT_EQ(
-        plan->fields->index_meta()->GetFieldIndexMeta(pk).GetIndexParams(),
-        indexes->GetFieldIndexMeta(pk).GetIndexParams());
 
     auto explicit_indexes = std::make_shared<CollectionIndexMeta>(
         2048, std::map<FieldId, FieldIndexMeta>{});
