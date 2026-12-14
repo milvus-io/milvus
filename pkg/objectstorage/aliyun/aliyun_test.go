@@ -489,11 +489,65 @@ func TestCredentialProvider_Retrieve_Fallback(t *testing.T) {
 		}
 	})
 
+	t.Run("retries once when session rotates mid-read", func(t *testing.T) {
+		c := new(CredentialProvider)
+		mockAliyunCreds := mocks.NewCredential(t)
+		c.aliyunCreds = mockAliyunCreds
+
+		oldAK := "STS.SESSION_A"
+		newAK := "STS.SESSION_B"
+		newSK := "SK.SESSION_B"
+		newTok := "TOK.SESSION_B"
+
+		// Attempt 1: GetAccessKeyId returns old session A after failed refresh,
+		// then GetAccessKeySecret/GetSecurityToken succeed on session B, and
+		// verification GetAccessKeyId observes session B -> triggers single retry.
+		mockAliyunCreds.EXPECT().GetAccessKeyId().Return(&oldAK, nil).Once()
+		mockAliyunCreds.EXPECT().GetAccessKeySecret().Return(&newSK, nil).Once()
+		mockAliyunCreds.EXPECT().GetSecurityToken().Return(&newTok, nil).Once()
+		mockAliyunCreds.EXPECT().GetAccessKeyId().Return(&newAK, nil).Once()
+
+		// Attempt 2: consistent session B snapshot.
+		mockAliyunCreds.EXPECT().GetAccessKeyId().Return(&newAK, nil).Once()
+		mockAliyunCreds.EXPECT().GetAccessKeySecret().Return(&newSK, nil).Once()
+		mockAliyunCreds.EXPECT().GetSecurityToken().Return(&newTok, nil).Once()
+		mockAliyunCreds.EXPECT().GetAccessKeyId().Return(&newAK, nil).Once()
+
+		ret, err := c.Retrieve()
+		require.NoError(t, err)
+		assert.Equal(t, newAK, ret.AccessKeyID)
+		assert.Equal(t, newSK, ret.SecretAccessKey)
+		assert.Equal(t, newTok, ret.SessionToken)
+		assert.Equal(t, newAK, c.akCache)
+	})
+
+	t.Run("returns retryable error when session keeps rotating", func(t *testing.T) {
+		c := new(CredentialProvider)
+		mockAliyunCreds := mocks.NewCredential(t)
+		c.aliyunCreds = mockAliyunCreds
+
+		ak1, ak2, ak3, ak4 := "AK1", "AK2", "AK3", "AK4"
+		mockAliyunCreds.EXPECT().GetAccessKeyId().Return(&ak1, nil).Once()
+		mockAliyunCreds.EXPECT().GetAccessKeySecret().Return(&sk, nil).Once()
+		mockAliyunCreds.EXPECT().GetSecurityToken().Return(&token, nil).Once()
+		mockAliyunCreds.EXPECT().GetAccessKeyId().Return(&ak2, nil).Once()
+
+		mockAliyunCreds.EXPECT().GetAccessKeyId().Return(&ak3, nil).Once()
+		mockAliyunCreds.EXPECT().GetAccessKeySecret().Return(&sk, nil).Once()
+		mockAliyunCreds.EXPECT().GetSecurityToken().Return(&token, nil).Once()
+		mockAliyunCreds.EXPECT().GetAccessKeyId().Return(&ak4, nil).Once()
+
+		_, err := c.Retrieve()
+		require.Error(t, err)
+		assert.ErrorIs(t, err, merr.ErrServiceUnavailable)
+		assert.True(t, merr.IsRetryableErr(err))
+	})
+
 	t.Run("ok", func(t *testing.T) {
 		c := new(CredentialProvider)
 		mockAliyunCreds := mocks.NewCredential(t)
 		c.aliyunCreds = mockAliyunCreds
-		mockAliyunCreds.EXPECT().GetAccessKeyId().Return(&ak, nil).Times(1)
+		mockAliyunCreds.EXPECT().GetAccessKeyId().Return(&ak, nil).Times(2)
 		mockAliyunCreds.EXPECT().GetAccessKeySecret().Return(&sk, nil).Times(1)
 		mockAliyunCreds.EXPECT().GetSecurityToken().Return(&token, nil).Times(1)
 		ret, err := c.Retrieve()
