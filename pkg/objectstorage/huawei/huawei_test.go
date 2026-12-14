@@ -516,8 +516,32 @@ func TestHuaweiCredentialProvider_ClassifyIAMError(t *testing.T) {
 			retryable: true,
 		},
 		{
+			name:      "400 bad request is permanent invalid credentials",
+			iamErr:    &sdkerr.ServiceResponseError{StatusCode: http.StatusBadRequest, ErrorCode: "IAM.0005", ErrorMessage: "bad request"},
+			wantErr:   merr.ErrIoInvalidCredentials,
+			retryable: false,
+		},
+		{
+			name:      "408 request timeout is retryable service unavailable",
+			iamErr:    &sdkerr.ServiceResponseError{StatusCode: http.StatusRequestTimeout, ErrorCode: "IAM.0006", ErrorMessage: "request timeout"},
+			wantErr:   merr.ErrServiceUnavailable,
+			retryable: true,
+		},
+		{
 			name:      "503 unavailable is retryable service unavailable",
 			iamErr:    &sdkerr.ServiceResponseError{StatusCode: http.StatusServiceUnavailable, ErrorCode: "IAM.0004", ErrorMessage: "unavailable"},
+			wantErr:   merr.ErrServiceUnavailable,
+			retryable: true,
+		},
+		{
+			name:      "status 0 mid-body drop is retryable service unavailable",
+			iamErr:    &sdkerr.ServiceResponseError{StatusCode: 0, ErrorMessage: "unexpected EOF"},
+			wantErr:   merr.ErrServiceUnavailable,
+			retryable: true,
+		},
+		{
+			name:      "200 decode error is retryable service unavailable",
+			iamErr:    &sdkerr.ServiceResponseError{StatusCode: http.StatusOK, ErrorMessage: "failed to unmarshal response"},
 			wantErr:   merr.ErrServiceUnavailable,
 			retryable: true,
 		},
