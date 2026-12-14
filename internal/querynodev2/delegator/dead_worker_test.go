@@ -38,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/delegator/deletebuffer"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/grpcclient"
 	"github.com/milvus-io/milvus/pkg/v2/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v2/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v2/proto/querypb"
@@ -690,5 +691,211 @@ func TestApplyDelete_StopsRetryingOnConnectionClosing(t *testing.T) {
 		}
 		failed := sd.applyDeleteBatch(context.Background(), 84, worker, []*DeleteData{&delData}, entries, querypb.DataScope_Historical)
 		assert.Empty(t, failed)
+	})
+}
+
+func TestHandleWorkerReadError_ProbesTransportErrorEvenWhenCtxCanceled(t *testing.T) {
+	paramtable.Init()
+	paramtable.SetNodeID(75)
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	// Explicit transport/dial/missing-node errors must still trigger a probe even
+	// when Proxy hedging canceled ctx concurrently.
+	assert.True(t, shouldProbeWorkerOffline(canceledCtx, status.Error(codes.Unavailable, "dial tcp 10.0.0.84:21123: i/o timeout")))
+	assert.True(t, shouldProbeWorkerOffline(canceledCtx, grpcclient.ErrConnect))
+	assert.True(t, shouldProbeWorkerOffline(canceledCtx, merr.WrapErrNodeNotFound(84)))
+	assert.True(t, shouldProbeWorkerOffline(canceledCtx, grpc.ErrClientConnClosing))
+
+	// Pure cancellations and canceled deadline errors must still not probe.
+	assert.False(t, shouldProbeWorkerOffline(canceledCtx, context.Canceled))
+	assert.False(t, shouldProbeWorkerOffline(canceledCtx, status.Error(codes.Canceled, "context canceled")))
+	assert.False(t, shouldProbeWorkerOffline(canceledCtx, context.DeadlineExceeded))
+	assert.False(t, shouldProbeWorkerOffline(canceledCtx, status.Error(codes.DeadlineExceeded, "deadline exceeded")))
+
+	// End-to-end: hedging-canceled read with codes.Unavailable still evicts dead worker 84.
+	var deadStopped atomic.Bool
+	deadWorker := cluster.NewMockWorker(t)
+	deadWorker.EXPECT().IsHealthy().Return(true)
+	deadWorker.EXPECT().Stop().Run(func() { deadStopped.Store(true) }).Once()
+
+	mgr := cluster.NewWorkerManager(
+		func(_ context.Context, nodeID int64) (cluster.Worker, error) {
+			if nodeID == 84 {
+				return deadWorker, nil
+			}
+			return nil, merr.WrapErrNodeNotFound(nodeID)
+		},
+		cluster.WithLocalNodeID(75),
+		cluster.WithSessionChecker(context.Background(), func(_ context.Context, nodeID int64) (bool, error) {
+			return nodeID != 84, nil
+		}, time.Millisecond, time.Second),
+	)
+	_, err := mgr.GetWorker(context.Background(), 84)
+	require.NoError(t, err)
+
+	qv := NewChannelQueryView(nil, map[int64]int64{1: 100}, []int64{10}, 100)
+	dist := NewDistribution("ch-hedge-cancel", qv)
+	dist.AddDistributions(SegmentEntry{SegmentID: 1, PartitionID: 10, NodeID: 84, Version: 1})
+	dist.SyncTargetVersion(&querypb.SyncAction{
+		TargetVersion:         100,
+		SealedInTarget:        []int64{1},
+		SealedSegmentRowCount: map[int64]int64{1: 100},
+	}, []int64{10})
+	require.True(t, dist.Serviceable())
+
+	sd := &shardDelegator{
+		vchannelName:  "ch-hedge-cancel",
+		distribution:  dist,
+		workerManager: mgr,
+	}
+
+	sd.handleWorkerReadError(
+		canceledCtx,
+		querypb.DataScope_Historical,
+		84,
+		status.Error(codes.Unavailable, "connection error: dial tcp 10.0.0.84:21123: i/o timeout"),
+	)
+
+	require.Eventually(t, func() bool {
+		return deadStopped.Load() && !dist.Serviceable()
+	}, 2*time.Second, 5*time.Millisecond)
+	assert.True(t, dist.sealedSegments[1].Offline)
+}
+
+func TestUpdateSchema_HandlesErrConnectAgainstDeadAndLiveWorkers(t *testing.T) {
+	paramtable.Init()
+	paramtable.SetNodeID(75)
+
+	newTestDelegator := func(t *testing.T, mgr cluster.Manager) (*shardDelegator, *distribution, *schemapb.CollectionSchema) {
+		t.Helper()
+		qv := NewChannelQueryView(nil, map[int64]int64{1: 100, 2: 100}, []int64{10}, 100)
+		dist := NewDistribution("ch-update-schema-errconnect", qv)
+		dist.AddDistributions(
+			SegmentEntry{SegmentID: 1, PartitionID: 10, NodeID: 84, Version: 1},
+			SegmentEntry{SegmentID: 2, PartitionID: 10, NodeID: 85, Version: 1},
+		)
+		dist.SyncTargetVersion(&querypb.SyncAction{
+			TargetVersion:         100,
+			SealedInTarget:        []int64{1, 2},
+			SealedSegmentRowCount: map[int64]int64{1: 100, 2: 100},
+		}, []int64{10})
+
+		oldSchema := newFunctionRuntimeTestSchema()
+		newSchema := newFunctionRuntimeTestSchema()
+		newSchema.Version = 1
+		sd := &shardDelegator{
+			collectionID:               1000,
+			vchannelName:               "ch-update-schema-errconnect",
+			collection:                 segments.NewCollectionWithoutSegcoreForTest(1000, oldSchema),
+			lifetime:                   lifetime.NewLifetime(lifetime.Working),
+			distribution:               dist,
+			workerManager:              mgr,
+			deleteBuffer:               deletebuffer.NewListDeleteBuffer[*deletebuffer.Item](0, 0, []string{"75", "ch-update-schema-errconnect"}),
+			latestRequiredMVCCTimeTick: ubatomic.NewUint64(0),
+		}
+		t.Cleanup(sd.Close)
+		return sd, dist, newSchema
+	}
+
+	t.Run("dead_worker_err_connect_evicts_and_skips_on_retry", func(t *testing.T) {
+		var deadStopped atomic.Bool
+		var deadSessionGone atomic.Bool
+
+		deadWorker := cluster.NewMockWorker(t)
+		deadWorker.EXPECT().IsHealthy().Return(true)
+		deadWorker.EXPECT().Stop().Run(func() { deadStopped.Store(true) }).Once()
+		deadWorker.EXPECT().UpdateSchema(mock.Anything, mock.AnythingOfType("*querypb.UpdateSchemaRequest")).Return(nil, grpcclient.ErrConnect)
+
+		liveWorker := cluster.NewMockWorker(t)
+		liveWorker.EXPECT().IsHealthy().Return(true)
+		liveWorker.EXPECT().UpdateSchema(mock.Anything, mock.AnythingOfType("*querypb.UpdateSchemaRequest")).Return(merr.Success(), nil).Once()
+
+		localWorker := cluster.NewMockWorker(t)
+		localWorker.EXPECT().IsHealthy().Return(true)
+		localWorker.EXPECT().UpdateSchema(mock.Anything, mock.AnythingOfType("*querypb.UpdateSchemaRequest")).Return(merr.Success(), nil).Once()
+
+		mgr := cluster.NewWorkerManager(
+			func(_ context.Context, nodeID int64) (cluster.Worker, error) {
+				switch nodeID {
+				case 75:
+					return localWorker, nil
+				case 84:
+					if deadSessionGone.Load() {
+						return nil, merr.WrapErrNodeNotFound(84)
+					}
+					return deadWorker, nil
+				case 85:
+					return liveWorker, nil
+				default:
+					return nil, merr.WrapErrNodeNotFound(nodeID)
+				}
+			},
+			cluster.WithLocalNodeID(75),
+			cluster.WithSessionChecker(context.Background(), func(_ context.Context, nodeID int64) (bool, error) {
+				return nodeID != 84, nil
+			}, time.Millisecond, time.Second),
+		)
+
+		// Pre-cache dead worker 84 before its session disappears.
+		_, err := mgr.GetWorker(context.Background(), 84)
+		require.NoError(t, err)
+		deadSessionGone.Store(true)
+
+		sd, dist, newSchema := newTestDelegator(t, mgr)
+		err = sd.UpdateSchema(context.Background(), newSchema, 100)
+		require.NoError(t, err)
+		assert.False(t, dist.Serviceable())
+		assert.True(t, dist.sealedSegments[1].Offline)
+		assert.False(t, dist.sealedSegments[2].Offline)
+		require.Eventually(t, deadStopped.Load, 2*time.Second, 5*time.Millisecond)
+	})
+
+	t.Run("live_worker_transient_err_connect_retries_without_evicting", func(t *testing.T) {
+		var attempts atomic.Int32
+		flakyLiveWorker := cluster.NewMockWorker(t)
+		flakyLiveWorker.EXPECT().IsHealthy().Return(true)
+		flakyLiveWorker.EXPECT().UpdateSchema(mock.Anything, mock.AnythingOfType("*querypb.UpdateSchemaRequest")).RunAndReturn(func(_ context.Context, _ *querypb.UpdateSchemaRequest) (*commonpb.Status, error) {
+			if attempts.Add(1) == 1 {
+				return nil, grpcclient.ErrConnect
+			}
+			return merr.Success(), nil
+		}).Twice()
+
+		liveWorker := cluster.NewMockWorker(t)
+		liveWorker.EXPECT().IsHealthy().Return(true)
+		liveWorker.EXPECT().UpdateSchema(mock.Anything, mock.AnythingOfType("*querypb.UpdateSchemaRequest")).Return(merr.Success(), nil).Once()
+
+		localWorker := cluster.NewMockWorker(t)
+		localWorker.EXPECT().IsHealthy().Return(true)
+		localWorker.EXPECT().UpdateSchema(mock.Anything, mock.AnythingOfType("*querypb.UpdateSchemaRequest")).Return(merr.Success(), nil).Once()
+
+		mgr := cluster.NewWorkerManager(
+			func(_ context.Context, nodeID int64) (cluster.Worker, error) {
+				switch nodeID {
+				case 75:
+					return localWorker, nil
+				case 84:
+					return flakyLiveWorker, nil
+				case 85:
+					return liveWorker, nil
+				default:
+					return nil, merr.WrapErrNodeNotFound(nodeID)
+				}
+			},
+			cluster.WithLocalNodeID(75),
+			cluster.WithSessionChecker(context.Background(), func(_ context.Context, _ int64) (bool, error) {
+				return true, nil
+			}, time.Millisecond, time.Second),
+		)
+
+		sd, dist, newSchema := newTestDelegator(t, mgr)
+		err := sd.UpdateSchema(context.Background(), newSchema, 100)
+		require.NoError(t, err)
+		assert.Equal(t, int32(2), attempts.Load())
+		assert.True(t, dist.Serviceable())
+		assert.False(t, dist.sealedSegments[1].Offline)
+		assert.False(t, dist.sealedSegments[2].Offline)
 	})
 }

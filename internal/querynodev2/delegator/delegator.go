@@ -367,20 +367,33 @@ func workerReadContext(ctx context.Context) context.Context {
 	return grpcclient.WithFailFastOnOverload(grpcclient.WithFailFastOnConnectionError(retry.WithMaxAttemptsContext(ctx, 2)))
 }
 
+const (
+	updateSchemaWorkerRetryCount          = 5
+	updateSchemaWorkerRetryInitialBackoff = 500 * time.Millisecond
+	updateSchemaWorkerRetryMaxBackoff     = time.Minute
+)
+
 // shouldProbeWorkerOffline reports whether err is a transport/timeout/missing-node
 // failure that warrants an asynchronous session check for the target worker.
-// Caller cancellation and worker-returned Milvus application errors (such as
-// overload refusals or InputError) mean the worker is alive or the RPC was aborted
-// locally, so they never trigger a session probe.
+// Explicit remote transport/dial/missing-node failures always trigger a probe
+// even if the caller context was concurrently canceled (for example, by Proxy
+// hedged reads succeeding on another replica). Pure caller cancellations and
+// worker-returned Milvus application errors never trigger a session probe.
 func shouldProbeWorkerOffline(ctx context.Context, err error) bool {
-	if err == nil || errors.Is(ctx.Err(), context.Canceled) {
+	if err == nil {
 		return false
 	}
-	return errors.Is(err, grpcclient.ErrConnect) ||
-		errors.Is(err, context.DeadlineExceeded) ||
+	if errors.Is(err, grpcclient.ErrConnect) ||
 		errors.Is(err, merr.ErrNodeNotFound) ||
 		grpcclient.IsConnectionClosingErr(err) ||
-		funcutil.IsGrpcErr(err, codes.Unavailable, codes.DeadlineExceeded)
+		funcutil.IsGrpcErr(err, codes.Unavailable) {
+		return true
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return false
+	}
+	return errors.Is(err, context.DeadlineExceeded) ||
+		funcutil.IsGrpcErr(err, codes.DeadlineExceeded)
 }
 
 func (sd *shardDelegator) markNodeOffline(nodeID int64) {
@@ -886,7 +899,9 @@ func (sd *shardDelegator) GetStatistics(ctx context.Context, req *querypb.GetSta
 
 	results, err := executeSubTasks(ctx, tasks, NewRowCountBasedEvaluator(sealedRowCount), func(ctx context.Context, req *querypb.GetStatisticsRequest, worker cluster.Worker) (*internalpb.GetStatisticsResponse, error) {
 		ctx = retry.WithMaxAttemptsContext(ctx, 1)
-		return worker.GetStatistics(ctx, req)
+		resp, err := worker.GetStatistics(ctx, req)
+		sd.handleWorkerReadError(ctx, req.GetScope(), req.GetReq().GetBase().GetTargetID(), err)
+		return resp, err
 	}, "GetStatistics", log)
 	if err != nil {
 		log.Warn("Delegator get statistics failed", zap.Error(err))
@@ -1305,34 +1320,63 @@ func (sd *shardDelegator) UpdateSchema(ctx context.Context, schema *schemapb.Col
 
 	_, err = executeSubTasks(ctx, tasks, nil, func(ctx context.Context, req *querypb.UpdateSchemaRequest, worker cluster.Worker) (*StatusWrapper, error) {
 		targetID := req.GetBase().GetTargetID()
-		rpcCtx := retry.WithMaxAttemptsContext(ctx, 1)
-		status, err := worker.UpdateSchema(rpcCtx, req)
-		checkErr := merr.CheckRPCCall(status, err)
-		if checkErr == nil || targetID == paramtable.GetNodeID() {
-			return (*StatusWrapper)(status), err
-		}
-		if grpcclient.IsConnectionClosingErr(checkErr) && ctx.Err() == nil {
-			freshWorker, getErr := sd.workerManager.GetWorker(ctx, targetID)
-			if getErr == nil {
-				status, err = freshWorker.UpdateSchema(rpcCtx, req)
-				checkErr = merr.CheckRPCCall(status, err)
-				if checkErr == nil {
-					return (*StatusWrapper)(status), err
+		var status *commonpb.Status
+		refreshWorker := false
+		err := retry.Handle(ctx, func() (bool, error) {
+			if refreshWorker && targetID != paramtable.GetNodeID() {
+				freshWorker, getErr := sd.workerManager.GetWorker(ctx, targetID)
+				if getErr != nil {
+					if errors.Is(getErr, merr.ErrNodeNotFound) {
+						sd.markNodeOffline(targetID)
+						status = merr.Success()
+						return false, nil
+					}
+					return true, getErr
 				}
-			} else {
-				checkErr = getErr
+				worker = freshWorker
+				refreshWorker = false
 			}
-		}
-		switch {
-		case grpcclient.IsServerIDMismatchErr(checkErr):
-			sd.evictWorker(targetID)
-			return (*StatusWrapper)(merr.Success()), nil
-		case errors.Is(checkErr, merr.ErrNodeNotFound):
-			sd.markNodeOffline(targetID)
-			return (*StatusWrapper)(merr.Success()), nil
-		default:
-			return (*StatusWrapper)(status), err
-		}
+			rpcCtx := retry.WithMaxAttemptsContext(ctx, 1)
+			var err error
+			status, err = worker.UpdateSchema(rpcCtx, req)
+			err = merr.CheckRPCCall(status, err)
+			if err == nil || targetID == paramtable.GetNodeID() {
+				return false, err
+			}
+			if grpcclient.IsConnectionClosingErr(err) && ctx.Err() == nil {
+				freshWorker, getErr := sd.workerManager.GetWorker(ctx, targetID)
+				if getErr == nil {
+					worker = freshWorker
+					return true, err
+				}
+				err = getErr
+			}
+			switch {
+			case grpcclient.IsServerIDMismatchErr(err):
+				sd.evictWorker(targetID)
+			case errors.Is(err, merr.ErrNodeNotFound):
+				sd.markNodeOffline(targetID)
+			default:
+				if shouldProbeWorkerOffline(ctx, err) {
+					// Probe the worker session asynchronously and re-fetch on the next retry.
+					// Once etcd confirms the session is gone, GetWorker returns ErrNodeNotFound
+					// and this worker is marked offline and skipped; while its lease is still
+					// alive it cannot be distinguished from a live partitioned node and keeps
+					// retrying per existing contract.
+					sd.handleWorkerReadError(ctx, querypb.DataScope_Historical, targetID, err)
+					refreshWorker = true
+					return true, err
+				}
+				return false, err
+			}
+			status = merr.Success()
+			return false, nil
+		},
+			retry.Attempts(updateSchemaWorkerRetryCount+1),
+			retry.Sleep(updateSchemaWorkerRetryInitialBackoff),
+			retry.MaxSleepTime(updateSchemaWorkerRetryMaxBackoff),
+		)
+		return (*StatusWrapper)(status), err
 	}, "UpdateSchema", log)
 
 	return err

@@ -117,12 +117,19 @@ func WithFailFastOnOverload(ctx context.Context) context.Context {
 	return context.WithValue(ctx, failFastOnOverloadKey{}, true)
 }
 
+// ConnectErrorSetter is implemented by clients that expose a callback for
+// background shared dial failures.
+type ConnectErrorSetter interface {
+	SetOnConnectError(fn func(error))
+}
+
 // connectionAttempt publishes one dial result to all concurrent waiters.
 type connectionAttempt[T GrpcComponent] struct {
-	done    chan struct{}
-	cancel  context.CancelFunc
-	wrapper *clientConnWrapper[T]
-	err     error
+	done     chan struct{}
+	finished chan struct{}
+	cancel   context.CancelFunc
+	wrapper  *clientConnWrapper[T]
+	err      error
 }
 
 // ClientBase is a base of grpc client
@@ -140,12 +147,13 @@ type ClientBase[T interface {
 	internalTLSServerName string
 
 	// conn                   *grpc.ClientConn
-	grpcClientMtx sync.RWMutex
-	connecting    *connectionAttempt[T]
-	closed        bool
-	closedCh      chan struct{}
-	role          string
-	isNode        bool // pre-calculated is node flag
+	grpcClientMtx  sync.RWMutex
+	connecting     *connectionAttempt[T]
+	onConnectError func(error)
+	closed         bool
+	closedCh       chan struct{}
+	role           string
+	isNode         bool // pre-calculated is node flag
 
 	ClientMaxSendSize      int
 	ClientMaxRecvSize      int
@@ -273,7 +281,7 @@ func (c *ClientBase[T]) GetGrpcClient(ctx context.Context) (*clientConnWrapper[T
 		// caller that first noticed the missing connection. Keep context values
 		// for tracing, but give the dial its own cancellation lifetime.
 		dialCtx, cancel := context.WithCancel(context.WithoutCancel(ctx)) //nolint:gosec // G118: cancel is stored in pending.cancel and invoked by finishConnectionAttempt and Close.
-		pending = &connectionAttempt[T]{done: make(chan struct{}), cancel: cancel}
+		pending = &connectionAttempt[T]{done: make(chan struct{}), finished: make(chan struct{}), cancel: cancel}
 		c.connecting = pending
 		go c.finishConnectionAttempt(dialCtx, pending)
 	}
@@ -299,12 +307,29 @@ func (c *ClientBase[T]) GetGrpcClient(ctx context.Context) (*clientConnWrapper[T
 	}
 }
 
+// SetOnConnectError registers an optional callback invoked when a background
+// shared connection attempt fails while the client is still open. The closed
+// check is best-effort because the callback runs after releasing grpcClientMtx;
+// callbacks must be non-blocking, idempotent, and shutdown-safe.
+func (c *ClientBase[T]) SetOnConnectError(fn func(error)) {
+	c.grpcClientMtx.Lock()
+	defer c.grpcClientMtx.Unlock()
+	c.onConnectError = fn
+}
+
 func (c *ClientBase[T]) finishConnectionAttempt(ctx context.Context, pending *connectionAttempt[T]) {
+	defer func() {
+		if pending.finished != nil {
+			close(pending.finished)
+		}
+	}()
 	// Network I/O stays outside the state lock, and every caller waits using
 	// its own context. Close cancels this shared dial.
 	err := c.connect(ctx)
 	pending.cancel()
 	c.grpcClientMtx.Lock()
+	closed := c.closed
+	onConnectError := c.onConnectError
 	if err == nil && c.grpcClient == nil {
 		// Close/reset may win after connect publishes but before we return.
 		err = grpc.ErrClientConnClosing
@@ -314,6 +339,9 @@ func (c *ClientBase[T]) finishConnectionAttempt(ctx context.Context, pending *co
 	pending.wrapper = c.grpcClient
 	close(pending.done)
 	c.grpcClientMtx.Unlock()
+	if err != nil && !closed && onConnectError != nil {
+		onConnectError(err)
+	}
 }
 
 func (c *ClientBase[T]) resetConnection(wrapper *clientConnWrapper[T], forceReset bool) {
