@@ -11,6 +11,8 @@ import (
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/milvus-io/milvus/pkg/v2/util/merr"
 )
 
 // mockIAMClient implements iamTokenCreator for unit tests.
@@ -300,6 +302,8 @@ func TestHuaweiCredentialProvider_RetrieveCooldown(t *testing.T) {
 		_, err := c.Retrieve()
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "cooldown")
+		assert.ErrorIs(t, err, merr.ErrServiceUnavailable)
+		assert.True(t, merr.IsRetryableErr(err))
 	})
 
 	t.Run("returns error during cooldown when cached creds already expired", func(t *testing.T) {
@@ -319,6 +323,8 @@ func TestHuaweiCredentialProvider_RetrieveCooldown(t *testing.T) {
 		_, err := c.Retrieve()
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "cooldown")
+		assert.ErrorIs(t, err, merr.ErrServiceUnavailable)
+		assert.True(t, merr.IsRetryableErr(err))
 	})
 }
 
@@ -361,6 +367,8 @@ func TestHuaweiCredentialProvider_Retrieve_STSError_NoCachedCreds(t *testing.T) 
 	_, err := c.Retrieve()
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to create temporary access key")
+	assert.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	assert.True(t, merr.IsRetryableErr(err))
 	assert.True(t, c.lastReloadFailed)
 }
 
