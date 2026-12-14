@@ -36,11 +36,6 @@ func TestReopenPhysicalReads(t *testing.T) {
 		require.Equal(t, mem, u.MemoryBytes)
 		require.Equal(t, disk, u.DiskBytes)
 	}
-	missing := func(a ReopenActions) {
-		t.Helper()
-		_, _, err := EstimateReopenResource(t.Context(), schema, info, a, opts, nil)
-		require.ErrorIs(t, err, merr.ErrServiceNotReady)
-	}
 	check(ReopenActions{}, 0, 0, false)
 	check(ReopenActions{Fallback: "derived"}, 0, 0, true)
 	opts.TieredEvictionEnabled = true
@@ -53,14 +48,14 @@ func TestReopenPhysicalReads(t *testing.T) {
 	check(ReopenActions{Binlogs: []int64{102}}, 4096, 4096, false)
 	check(ReopenActions{Binlogs: []int64{100}}, 0, 0, true)
 	large.Binlogs[0].MemorySize = 0
-	missing(ReopenActions{Binlogs: []int64{102}})
+	check(ReopenActions{Binlogs: []int64{102}}, 0, 0, true)
 	large.Binlogs[0].MemorySize = 4096
 	info.BinlogPaths = append(info.BinlogPaths, small)
 	check(ReopenActions{Binlogs: []int64{20}}, 0, 0, true)
 	info.Deltalogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 12, LogSize: 12}}}}
 	check(ReopenActions{}, 48, 0, false)
 	info.Deltalogs[0].Binlogs[0].MemorySize = 0
-	missing(ReopenActions{})
+	check(ReopenActions{}, 0, 0, true)
 	group := &datapb.ColumnGroupStatistics{GroupId: 73, FieldIds: []int64{101, 100}, MemorySize: 50}
 	info = &querypb.SegmentLoadInfo{StorageVersion: storage.StorageV3, ManifestPath: "manifest", Stats: &datapb.Statistics{
 		DeltaBinlogSize: 12, LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{
@@ -72,7 +67,7 @@ func TestReopenPhysicalReads(t *testing.T) {
 	check(ReopenActions{Groups: [][]int64{{100}}}, 0, 0, true)
 	check(ReopenActions{Groups: [][]int64{{}}}, 0, 0, true)
 	group.MemorySize = 0
-	missing(ReopenActions{Groups: [][]int64{{100, 101}}})
+	check(ReopenActions{Groups: [][]int64{{100, 101}}}, 0, 0, true)
 	group.MemorySize = 50
 	info.Stats.LoadResource.ColumnGroups[0] = group
 	check(ReopenActions{Groups: [][]int64{{100, 101}}}, 0, 0, true)
@@ -106,11 +101,13 @@ func TestReopenReplacementPeak(t *testing.T) {
 		require.ErrorIs(t, err, failure)
 		failure = nil
 		peak = IndexResourceUsage{}
-		_, _, err = run()
-		require.ErrorIs(t, err, merr.ErrServiceNotReady)
+		_, reason, err = run()
+		require.NoError(t, err)
+		require.Equal(t, "missing index peak", reason)
 		index.IndexSize = 0
-		_, _, err = run()
-		require.ErrorIs(t, err, merr.ErrServiceNotReady)
+		_, reason, err = run()
+		require.NoError(t, err)
+		require.Equal(t, "missing index size", reason)
 		index.IndexSize = 200
 		index.IndexVersion++
 		_, reason, _ = run()

@@ -5874,8 +5874,8 @@ Hot-updatable; a change only affects growing segments created afterwards.`,
 	p.ReopenResourceEstimateMode = ParamItem{
 		Key:          "queryNode.reopenResourceEstimateMode",
 		Version:      "3.0.0",
-		DefaultValue: "full",
-		Doc:          "Admission for reusable sealed QueryView reads: full, compare (log both, reserve full), or incremental. Unknown modes use full.",
+		DefaultValue: "incremental",
+		Doc:          "Sealed QueryView reopen admission. Incremental reserves new resources, compare logs both estimates and reserves full, full uses ordinary load admission. Unknown modes and unsupported inputs use full.",
 		Export:       true,
 	}
 	p.ReopenResourceEstimateMode.Init(base.mgr)

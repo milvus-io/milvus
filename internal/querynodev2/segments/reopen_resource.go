@@ -8,7 +8,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -78,10 +77,6 @@ func (loader *segmentLoader) PrepareReopen(ctx context.Context, local *LocalSegm
 }
 
 func (loader *segmentLoader) reopenUsage(ctx context.Context, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, actions loadresource.ReopenActions, mode string, metadata uint64, elapsed time.Duration) (*ResourceUsage, error) {
-	if manifest := packed.LoadManifestFromContext(ctx, info.GetManifestPath()); manifest != nil && len(manifest.DeltaPaths()) > 0 &&
-		(info.GetStats().GetDeltaBinlogSize() <= 0 || info.GetStats().GetLoadResource() == nil || len(info.GetBinlogPaths()) > 0) {
-		return nil, merr.WrapErrServiceNotReadyMsg("missing manifest delta size for segment %d", info.GetSegmentID())
-	}
 	options := loadresource.DefaultSegmentLoadingEstimateOptions()
 	estimate, reason, err := loadresource.EstimateReopenResource(ctx, schema, info, actions, options, func(fn func() error) error {
 		_, err := GetDynamicPool().Submit(func() (any, error) { return nil, fn() }).Await()
@@ -100,9 +95,6 @@ func (loader *segmentLoader) reopenUsage(ctx context.Context, schema *schemapb.C
 	full, _, err := loader.estimateSegmentLoadingResourceUsageWithSchema(ctx, schema, info)
 	if err != nil {
 		return nil, err
-	}
-	if reason != "" && full.MemorySize == 0 && full.DiskSize == 0 {
-		return nil, merr.WrapErrServiceNotReadyMsg("missing full reopen estimate for segment %d", info.GetSegmentID())
 	}
 	mlog.RatedInfo(ctx, 1, "sealed reopen resource estimates", mlog.FieldSegmentID(info.GetSegmentID()),
 		mlog.String("mode", mode), mlog.String("fallback", reason), mlog.Duration("planning", elapsed),

@@ -58,14 +58,14 @@ func EstimateReopenResource(ctx context.Context, schema *schemapb.CollectionSche
 			return SegmentResourceUsage{}, "unknown index", nil
 		}
 		if match.GetIndexSize() <= 0 {
-			return SegmentResourceUsage{}, "", merr.WrapErrServiceNotReadyMsg("missing reopen index size for build %d", action.Build)
+			return SegmentResourceUsage{}, "missing index size", nil
 		}
 		peak, err := EstimateIndexLoadResourceWithRunner(ctx, field, info, match, runner)
 		if err != nil {
 			return SegmentResourceUsage{}, "", err
 		}
 		if peak.MaxMemoryBytes == 0 && peak.MaxDiskBytes == 0 {
-			return SegmentResourceUsage{}, "", merr.WrapErrServiceNotReadyMsg("missing reopen index peak for build %d", action.Build)
+			return SegmentResourceUsage{}, "missing index peak", nil
 		}
 		if !addPeak(&usage, peak.MaxMemoryBytes, peak.MaxDiskBytes) {
 			return SegmentResourceUsage{}, "", merr.WrapErrServiceInternalMsg("reopen index peak overflow")
@@ -88,7 +88,7 @@ func EstimateReopenResource(ctx context.Context, schema *schemapb.CollectionSche
 			}
 		}
 		if match != nil && !hasReopenSizes(match) {
-			return SegmentResourceUsage{}, "", merr.WrapErrServiceNotReadyMsg("missing reopen binlog size for field %d", id)
+			return SegmentResourceUsage{}, "missing binlog size", nil
 		}
 		// Legacy packed groups use a system-range ID even when the file
 		// contains user fields. Only Segcore has resolved the child layout.
@@ -123,7 +123,7 @@ func EstimateReopenResource(ctx context.Context, schema *schemapb.CollectionSche
 			}
 		}
 		if len(logs) == 0 || (match != nil && !hasReopenSizes(match)) {
-			return SegmentResourceUsage{}, "", merr.WrapErrServiceNotReadyMsg("missing reopen column group size for fields %v", fields)
+			return SegmentResourceUsage{}, "missing column group size", nil
 		}
 		if !chargeReopenColumn(&usage, schema, match, options) {
 			return SegmentResourceUsage{}, "unknown column group size", nil
@@ -132,7 +132,7 @@ func EstimateReopenResource(ctx context.Context, schema *schemapb.CollectionSche
 	// QueryView replays historical deltas even on metadata-only transitions.
 	for _, delta := range deltas {
 		if !hasReopenSizes(delta) {
-			return SegmentResourceUsage{}, "", merr.WrapErrServiceNotReadyMsg("missing reopen delta size for segment %d", info.GetSegmentID())
+			return SegmentResourceUsage{}, "missing delta size", nil
 		}
 		size := loadingFieldBinlogMemorySize(delta)
 		factor := float64(2)

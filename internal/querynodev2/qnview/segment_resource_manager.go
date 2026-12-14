@@ -630,40 +630,27 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 			return selected[index.GetIndexID()] == nil
 		})
 	}
+	var reopen ReopenPreparation
+	if planner, ok := m.estimator.(ReopenResourceEstimator); ok {
+		reopen = planner.ReopenPreparation(ctx, info, collection)
+	}
 	var base *segmentBase
 	var reuse segments.ReadState
-	// Normal sealed same-ID additive manifests preserve the row domain. External
-	// snapshots may replace it, so they require the same manifest revision to share.
-	m.mu.Lock()
-	for _, candidate := range r.bases {
-		sameManifest := info.GetManifestPath() != "" && packed.SameManifestPath(candidate.snapshot.LoadInfo.GetManifestPath(), info.GetManifestPath())
-		if candidate.segment.TransformStartAfterTimeTick() <= info.GetTransformStartAfterTimetick() && (sameManifest || (!typeutil.IsExternalCollection(collection.Schema()) && candidate.snapshot.LoadInfo.GetNumOfRows() == info.GetNumOfRows())) {
-			base = candidate
-			break
-		}
-	}
-	if base != nil {
-		for _, read := range r.reads {
-			if read.base == base {
-				reuse = read.read
+	if reopen != nil {
+		var release func()
+		base, reuse, release = r.selectBase(info, collection, true)
+		if release != nil {
+			defer release()
+			started := time.Now()
+			read, handled, err := reopen(base.segment, reuse)
+			if handled {
+				timing.onLoaded = time.Since(started)
+				segmentOnLoaded.Observe(timing.onLoaded, stage.Outcome(err))
+				if err != nil {
+					return nil, err
+				}
+				return &preparedSegmentRead{schema: b.view.req.Meta.GetSchemaVersion(), load: b.view.req.Meta.GetLoadInfoVersion(), manifest: snapshotManifestVersion(snapshot), base: base, read: read}, nil
 			}
-		}
-	}
-	if reuse != nil {
-		defer reuse.RetainReadState()()
-	}
-	m.mu.Unlock()
-
-	if planner, ok := m.estimator.(ReopenResourceEstimator); ok && reuse != nil {
-		started := time.Now()
-		read, handled, err := planner.TryReopen(ctx, base.segment, reuse, info, collection)
-		if handled {
-			timing.onLoaded = time.Since(started)
-			segmentOnLoaded.Observe(timing.onLoaded, stage.Outcome(err))
-			if err != nil {
-				return nil, err
-			}
-			return &preparedSegmentRead{schema: b.view.req.Meta.GetSchemaVersion(), load: b.view.req.Meta.GetLoadInfoVersion(), manifest: snapshotManifestVersion(snapshot), base: base, read: read}, nil
 		}
 	}
 	if m.estimator != nil {
@@ -682,6 +669,9 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 				segmentUnreserve.Observe(timing.releaseResource, stage.Success)
 			}()
 		}
+	}
+	if reopen == nil {
+		base, reuse, _ = r.selectBase(info, collection, false)
 	}
 	if base == nil {
 		physicalLoadDetail := &segments.PhysicalLoadTiming{}
@@ -713,6 +703,35 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 		return nil, err
 	}
 	return &preparedSegmentRead{schema: b.view.req.Meta.GetSchemaVersion(), load: b.view.req.Meta.GetLoadInfoVersion(), manifest: snapshotManifestVersion(snapshot), base: base, read: read}, nil
+}
+
+// The reconcile operation protects the base and ordinary read preparation.
+// Only deferred admission needs an additional reference across planning.
+func (r *segmentResource) selectBase(info *querypb.SegmentLoadInfo, collection CollectionRuntime, retain bool) (*segmentBase, segments.ReadState, func()) {
+	var base *segmentBase
+	var reuse segments.ReadState
+	// Normal sealed same-ID additive manifests preserve the row domain. External
+	// snapshots may replace it, so they require the same manifest revision to share.
+	r.manager.mu.Lock()
+	defer r.manager.mu.Unlock()
+	for _, candidate := range r.bases {
+		sameManifest := info.GetManifestPath() != "" && packed.SameManifestPath(candidate.snapshot.LoadInfo.GetManifestPath(), info.GetManifestPath())
+		if candidate.segment.TransformStartAfterTimeTick() <= info.GetTransformStartAfterTimetick() && (sameManifest || (!typeutil.IsExternalCollection(collection.Schema()) && candidate.snapshot.LoadInfo.GetNumOfRows() == info.GetNumOfRows())) {
+			base = candidate
+			break
+		}
+	}
+	if base != nil {
+		for _, read := range r.reads {
+			if read.base == base {
+				reuse = read.read
+			}
+		}
+	}
+	if retain && reuse != nil {
+		return base, reuse, reuse.RetainReadState()
+	}
+	return base, reuse, nil
 }
 
 func (r *segmentResource) catchup(base *segmentBase) {

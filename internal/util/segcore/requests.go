@@ -126,6 +126,9 @@ func (req *cLoadFieldDataRequest) Release() {
 }
 
 type ReopenRequest struct {
+	// Optional output for the successor's metadata budget, including when
+	// admission is enabled after this read was prepared in full mode.
+	LoadInfoBytes *uint64
 	// Admit is called once between native planning and execution on a
 	// private QueryView fork. Returning an error discards the plan.
 	Admit func(loadresource.ReopenActions) error

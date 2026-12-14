@@ -655,32 +655,43 @@ func TestSealedLoadAndReopenUsePreparedManifest(t *testing.T) {
 			read, err := segcore.PinSealedReadState(segment)
 			require.NoError(t, err)
 			defer read.Release()
+			var sourceBytes uint64
 			before = readCount(t, "manifest_reopen")
-			require.NoError(t, read.Reopen(tc.ctx, &segcore.ReopenRequest{Collection: collection, LoadInfo: info, LoadFields: []int64{100}}))
-			require.Equal(t, before+tc.reads, readCount(t, "manifest_reopen"))
-			assertEqualCount(t, collection, read, 5)
-			req := &segcore.ReopenRequest{Collection: collection, LoadInfo: info, LoadFields: []int64{100}}
-			req.Admit = func(actions loadresource.ReopenActions) error {
-				require.Empty(t, actions.Fallback)
-				require.Empty(t, actions.Indexes)
-				require.Empty(t, actions.Binlogs)
-				require.Empty(t, actions.Groups)
-				return merr.ErrSegmentRequestResourceFailed
-			}
-			require.ErrorIs(t, read.Reopen(tc.ctx, req), merr.ErrSegmentRequestResourceFailed)
-			// Replace the baseline with the same segment ID, schema and commit
-			// timestamp between the two futures. The admitted diff must not run.
-			req.Admit = func(loadresource.ReopenActions) error {
-				return read.Reopen(tc.ctx, &segcore.ReopenRequest{Collection: collection, LoadInfo: info, LoadFields: []int64{100}})
-			}
-			require.ErrorIs(t, read.Reopen(tc.ctx, req), merr.ErrServiceNotReady)
-			canceled, cancel := context.WithCancel(tc.ctx)
-			defer cancel()
-			req.Admit = func(loadresource.ReopenActions) error { cancel(); return nil }
-			require.ErrorIs(t, read.Reopen(canceled, req), context.Canceled)
-			req.Admit = func(loadresource.ReopenActions) error { return nil }
-			require.NoError(t, read.Reopen(tc.ctx, req))
-			assertEqualCount(t, collection, read, 5)
+			require.NoError(t, read.Reopen(tc.ctx, &segcore.ReopenRequest{Collection: collection, LoadInfo: info, LoadFields: []int64{100}, LoadInfoBytes: &sourceBytes}))
+			t.Run("full", func(t *testing.T) {
+				require.ErrorIs(t, read.Reopen(tc.ctx, nil), merr.ErrParameterInvalid)
+				require.ErrorIs(t, read.Reopen(tc.ctx, &segcore.ReopenRequest{}), merr.ErrParameterInvalid)
+				require.ErrorIs(t, read.Reopen(tc.ctx, &segcore.ReopenRequest{LoadInfo: info}), merr.ErrServiceInternal)
+				require.Positive(t, sourceBytes)
+				require.Equal(t, before+tc.reads, readCount(t, "manifest_reopen"))
+				assertEqualCount(t, collection, read, 5)
+			})
+			t.Run("planned", func(t *testing.T) {
+				var plannedBytes uint64
+				req := &segcore.ReopenRequest{Collection: collection, LoadInfo: info, LoadFields: []int64{100}, LoadInfoBytes: &plannedBytes}
+				req.Admit = func(actions loadresource.ReopenActions) error {
+					require.Empty(t, actions.Fallback)
+					require.Empty(t, actions.Indexes)
+					require.Empty(t, actions.Binlogs)
+					require.Empty(t, actions.Groups)
+					return merr.ErrSegmentRequestResourceFailed
+				}
+				require.ErrorIs(t, read.Reopen(tc.ctx, req), merr.ErrSegmentRequestResourceFailed)
+				// Replace the baseline with the same segment ID, schema and commit
+				// timestamp between the two futures. The admitted diff must not run.
+				req.Admit = func(loadresource.ReopenActions) error {
+					return read.Reopen(tc.ctx, &segcore.ReopenRequest{Collection: collection, LoadInfo: info, LoadFields: []int64{100}})
+				}
+				require.ErrorIs(t, read.Reopen(tc.ctx, req), merr.ErrServiceNotReady)
+				canceled, cancel := context.WithCancel(tc.ctx)
+				defer cancel()
+				req.Admit = func(loadresource.ReopenActions) error { cancel(); return nil }
+				require.ErrorIs(t, read.Reopen(canceled, req), context.Canceled)
+				req.Admit = func(loadresource.ReopenActions) error { return nil }
+				require.NoError(t, read.Reopen(tc.ctx, req))
+				require.Equal(t, sourceBytes, plannedBytes)
+				assertEqualCount(t, collection, read, 5)
+			})
 		})
 	}
 }

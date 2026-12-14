@@ -535,7 +535,7 @@ func TestSegmentResourceConcurrentViewPreparationPreservesSharedMetadata(t *test
 
 type reopenTestEstimator struct{ resourceTestEstimator }
 
-func (*reopenTestEstimator) TryReopen(context.Context, TransformSegment, segments.ReadState, *querypb.SegmentLoadInfo, CollectionRuntime) (segments.ReadState, bool, error) {
+func (*reopenTestEstimator) ReopenPreparation(context.Context, *querypb.SegmentLoadInfo, CollectionRuntime) ReopenPreparation {
 	panic("unpatched")
 }
 
@@ -550,13 +550,13 @@ func TestSegmentResourceReopenRetry(t *testing.T) {
 			return nil, nil
 		}).Build()
 		seen := make(chan segments.ReadState, 2)
-		mockey.Mock((*reopenTestEstimator).TryReopen).To(func(_ *reopenTestEstimator, _ context.Context, _ TransformSegment, reuse segments.ReadState, _ *querypb.SegmentLoadInfo, _ CollectionRuntime) (segments.ReadState, bool, error) {
+		mockey.Mock((*reopenTestEstimator).ReopenPreparation).Return(ReopenPreparation(func(_ TransformSegment, reuse segments.ReadState) (segments.ReadState, bool, error) {
 			seen <- reuse
 			if attempts.Add(1) == 1 {
 				return nil, true, merr.WrapErrServiceNotReadyMsg("stale plan")
 			}
 			return &resourceTestRead{}, true, nil
-		}).Build()
+		})).Build()
 		old := f.acquire(1, 1, 1)
 		f.await(t, 1)
 		f.manager.mu.Lock()
@@ -573,5 +573,47 @@ func TestSegmentResourceReopenRetry(t *testing.T) {
 		f.drop(t, old)
 		f.drop(t, next)
 		require.EqualValues(t, 1, f.releases.Load())
+	})
+}
+
+type admissionOrderSegment struct{ TransformSegment }
+
+func (*admissionOrderSegment) TransformStartAfterTimeTick() uint64 { panic("unpatched") }
+
+func TestSegmentResourceFullAdmissionOrder(t *testing.T) {
+	mockey.PatchConvey("full admission precedes selection and never retains the source", t, func() {
+		estimator := &reopenTestEstimator{}
+		manager := &SegmentResourceManager{loader: &resourceTestLoader{}, estimator: estimator}
+		snapshot := resourceSnapshot(1, 1000, 1)
+		base := &segmentBase{segment: &admissionOrderSegment{}, snapshot: snapshot}
+		source := &resourceTestRead{}
+		r := &segmentResource{manager: manager, bases: []*segmentBase{base}, reads: []*preparedSegmentRead{{base: base, read: source}}}
+		b := &segmentBinding{view: &viewResources{}}
+		collection := &fakeCollectionRuntimeGuard{schema: &schemapb.CollectionSchema{}}
+		var order []string
+		var failure error
+		mockey.Mock((*reopenTestEstimator).ReopenPreparation).Return(nil).Build()
+		mockey.Mock((*resourceTestEstimator).Reserve).To(func(*resourceTestEstimator, context.Context, *querypb.SegmentLoadInfo, CollectionRuntime) (ResourceReservation, error) {
+			order = append(order, "reserve")
+			if failure != nil {
+				return nil, failure
+			}
+			return &resourceTestReservation{}, nil
+		}).Build()
+		mockey.Mock((*resourceTestReservation).Release).To(func(*resourceTestReservation) { order = append(order, "release") }).Build()
+		mockey.Mock((*admissionOrderSegment).TransformStartAfterTimeTick).To(func(*admissionOrderSegment) uint64 { order = append(order, "select"); return 50 }).Build()
+		mockey.Mock((*resourceTestLoader).PrepareReadState).To(func(_ *resourceTestLoader, _ context.Context, _ TransformSegment, reuse segments.ReadState, _ CollectionRuntime, _ SegmentLoadInfoSnapshot) (segments.ReadState, error) {
+			require.Same(t, source, reuse)
+			order = append(order, "prepare")
+			return &resourceTestRead{}, nil
+		}).Build()
+		_, err := r.prepare(t.Context(), b, collection, snapshot)
+		require.NoError(t, err)
+		require.Equal(t, []string{"reserve", "select", "prepare", "release"}, order)
+		order = nil
+		failure = merr.ErrSegmentRequestResourceFailed
+		_, err = r.prepare(t.Context(), b, collection, snapshot)
+		require.ErrorIs(t, err, failure)
+		require.Equal(t, []string{"reserve"}, order)
 	})
 }

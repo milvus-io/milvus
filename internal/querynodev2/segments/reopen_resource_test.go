@@ -11,7 +11,6 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments/state"
-	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -35,6 +34,8 @@ func TestReopenAdmissionAndCleanup(t *testing.T) {
 		{"no-op", "incremental", 0, nil},
 		{"comparison reserves full", "compare", mib, merr.ErrSegmentRequestResourceFailed},
 		{"unknown plan", "incremental", mib, merr.ErrSegmentRequestResourceFailed},
+		{"legacy index size", "incremental", 0, merr.ErrSegmentRequestResourceFailed},
+		{"legacy index size compare", "compare", 0, merr.ErrSegmentRequestResourceFailed},
 		{"planning failure", "incremental", 0, merr.ErrServiceInternal},
 		{"execution failure", "incremental", mib, merr.ErrServiceNotReady},
 		{"delta failure", "incremental", mib, merr.ErrServiceUnavailable},
@@ -154,15 +155,15 @@ type reopenTestNative struct{ segcore.CSegment }
 func (*reopenTestNative) Release()                                             { panic("unpatched") }
 func (*reopenTestNative) Reopen(context.Context, *segcore.ReopenRequest) error { panic("unpatched") }
 
-func TestReopenMissingManifestDeltaBudget(t *testing.T) {
-	manifest := &packed.LoadManifest{}
-	defer mockey.Mock(packed.LoadManifestFromContext).Return(manifest).Build().UnPatch()
-	defer mockey.Mock((*packed.LoadManifest).DeltaPaths).Return([]string{"delta"}).Build().UnPatch()
-	info := &querypb.SegmentLoadInfo{ManifestPath: "manifest", SegmentID: 1}
+func TestReopenFallbackPreservesFullEstimate(t *testing.T) {
+	paramtable.Init()
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}}}
 	loader := &segmentLoader{}
-	for _, stats := range []*datapb.Statistics{nil, {DeltaBinlogSize: 1}, {LoadResource: &datapb.LoadResourceStatistics{}}} {
-		info.Stats = stats
-		_, err := loader.reopenUsage(t.Context(), &schemapb.CollectionSchema{}, info, loadresource.ReopenActions{}, "incremental", 1, 0)
-		require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	info := &querypb.SegmentLoadInfo{SegmentID: 1}
+	for _, mode := range []string{"compare", "incremental"} {
+		usage, err := loader.reopenUsage(t.Context(), schema, info, loadresource.ReopenActions{Fallback: "unsupported"}, mode, 1, 0)
+		require.NoError(t, err)
+		require.Zero(t, usage.MemorySize)
+		require.Zero(t, usage.DiskSize)
 	}
 }

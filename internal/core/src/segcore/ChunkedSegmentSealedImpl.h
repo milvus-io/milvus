@@ -2335,19 +2335,21 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     RecordTextIndexCreated(SegmentLoadInfo& segment_load_info,
                            FieldId field_id);
 
-    ReopenPlan
-    PlanReopenLocked(
-        milvus::OpContext* op_ctx,
-        const milvus::proto::segcore::SegmentLoadInfo& info,
-        SealedFieldLayoutPtr fields,
-        ManifestFieldMetadata metadata,
-        const std::shared_ptr<const PublishedSegmentState>& current);
+    template <bool PlanOnly>
+    auto
+    ReopenLocked(milvus::OpContext* op_ctx,
+                 const milvus::proto::segcore::SegmentLoadInfo& info,
+                 SealedFieldLayoutPtr fields,
+                 ManifestFieldMetadata metadata);
 
     void
-    ApplyReopenPlanLocked(
+    ApplyReopenDiffLocked(
         milvus::OpContext* op_ctx,
-        ReopenPlan& plan,
-        const std::shared_ptr<const PublishedSegmentState>& current);
+        const std::shared_ptr<const PublishedSegmentState>& current,
+        SegmentLoadInfo& target,
+        const SealedFieldLayoutPtr& fields,
+        LoadDiff& diff,
+        bool has_schema_update);
 
     void
     PrepareLoadDiffForReopen(

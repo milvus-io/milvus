@@ -5,7 +5,6 @@ import (
 	"sync/atomic"
 
 	"github.com/apache/arrow/go/v17/arrow"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -110,8 +109,11 @@ func (s *LocalSegment) prepareReadState(ctx context.Context, reuse ReadState, in
 			return nil, err
 		}
 	}
-	read.loadInfoBytes = uint64(proto.Size(info))
-	if err := native.Reopen(ctx, &segcore.ReopenRequest{Admit: admit, LoadInfo: info, Collection: collection.GetCCollection(), LoadFields: collection.loadFields.Collect(), FieldHints: collection.fieldHints}); err != nil {
+	if err := native.Reopen(ctx, &segcore.ReopenRequest{
+		Admit: admit, LoadInfo: info, Collection: collection.GetCCollection(),
+		LoadFields: collection.loadFields.Collect(), FieldHints: collection.fieldHints,
+		LoadInfoBytes: &read.loadInfoBytes,
+	}); err != nil {
 		read.ReleaseReadState()
 		return nil, err
 	}

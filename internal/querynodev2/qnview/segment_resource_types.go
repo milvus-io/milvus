@@ -148,8 +148,11 @@ type ResourceReservation interface {
 	Release()
 }
 
-// ReopenResourceEstimator owns planning, admission and preparation as one
-// operation. An unsupported request returns handled=false before any work.
+// ReopenPreparation captures one admission decision for the whole operation.
+// It runs only on a retained read. A non-local segment can decline before work.
+type ReopenPreparation func(TransformSegment, segments.ReadState) (read segments.ReadState, handled bool, err error)
+
 type ReopenResourceEstimator interface {
-	TryReopen(context.Context, TransformSegment, segments.ReadState, *querypb.SegmentLoadInfo, CollectionRuntime) (read segments.ReadState, handled bool, err error)
+	// A nil preparation keeps the original reserve-before-selection path.
+	ReopenPreparation(context.Context, *querypb.SegmentLoadInfo, CollectionRuntime) ReopenPreparation
 }

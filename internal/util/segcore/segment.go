@@ -470,6 +470,9 @@ func (s *cSegmentImpl) Reopen(ctx context.Context, req *ReopenRequest) error {
 		return merr.WrapErrServiceInternalMsg("reopen load info blob is empty")
 	}
 
+	if req.LoadInfoBytes != nil {
+		*req.LoadInfoBytes = uint64(len(loadInfoBlob))
+	}
 	if req.Admit != nil {
 		return s.reopenWithPlan(ctx, req, loadInfoBlob, manifest)
 	}

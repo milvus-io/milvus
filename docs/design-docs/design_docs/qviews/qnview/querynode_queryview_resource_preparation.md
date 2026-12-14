@@ -314,6 +314,22 @@ field metadata while preparing columns and interim indexes. A newly added field
 need not exist in the previously published ReadState, which remains unchanged
 until preparation succeeds and the new state is published.
 
+QueryNode reads `queryNode.reopenResourceEstimateMode` once per preparation.
+The default, `incremental`, pins a reusable sealed ReadState and reserves the
+new index peaks, physical column reads and historical delete replay identified
+for its private fork. Planning metadata is reserved separately. Execution
+checks that the fork still has the same published state before applying the
+admitted diff. Removing an old resource gives no credit during preparation.
+
+`compare` logs the two estimates and uses full admission for execution.
+`full` reserves before selecting the base and uses the ordinary single-call
+Reopen without a planning reservation or an additional read reference. The
+serialized native request length is retained for subsequent mode changes.
+Unknown modes, unsupported load scopes and manifests without the necessary
+statistics use ordinary admission. If a missing size or ambiguous mapping
+is discovered during planning, execution uses the full estimate. Actual
+load failures and admission limits still apply.
+
 CCollection bindings share one immutable native Schema per
 `(CollectionID, SchemaVersion)`. Each LoadInfoVersion has independent immutable
 index metadata. Published schema content cannot change through another mutable
