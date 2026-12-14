@@ -224,6 +224,37 @@ func TestSingleflightGoexit(t *testing.T) {
 	}
 }
 
+func TestSingleflightOverlappingDeadlines(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var sf Singleflight[int, string]
+		stopped := make(chan struct{})
+		first, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		go func() {
+			_, err, shared := sf.DoContext(first, "key", func(work context.Context) (int, error) {
+				defer close(stopped)
+				<-work.Done()
+				return 0, work.Err()
+			})
+			if !shared || !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("first caller got shared=%v, err=%v", shared, err)
+			}
+		}()
+		synctest.Wait()
+
+		second, cancelSecond := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancelSecond()
+		_, err, shared := sf.DoContext(second, "key", func(context.Context) (int, error) {
+			t.Error("second caller started another fetch")
+			return 0, nil
+		})
+		if !shared || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("second caller got shared=%v, err=%v", shared, err)
+		}
+		<-stopped
+	})
+}
+
 func TestSingleflightCallerDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var sf Singleflight[int, string]
