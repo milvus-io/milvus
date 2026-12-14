@@ -132,10 +132,9 @@ func DecompressBinLogs(s *datapb.SegmentInfo) error {
 	if err != nil {
 		return err
 	}
-	// V3 segments store delta data in the manifest; Deltalogs entries are
-	// pathless summary placeholders for compaction triggers — skip V1 path
-	// reconstruction which would generate wrong paths.
-	if s.GetManifestPath() == "" {
+	// A V2 manifest is an ordinary object key. Its deltas still use log IDs.
+	// V3 manifest deltas only have summary placeholders in SegmentInfo.
+	if s.GetManifestPath() == "" || s.GetStorageVersion() == storage.StorageV2 {
 		err = DecompressBinLog(storage.DeleteBinlog, collectionID, partitionID, segmentID, s.GetDeltalogs())
 		if err != nil {
 			return err

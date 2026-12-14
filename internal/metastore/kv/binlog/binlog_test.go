@@ -190,6 +190,28 @@ func getSegment(rootPath string, collectionID, partitionID, segmentID, fieldID i
 	}
 }
 
+func TestDecompressDeltaWithManifest(t *testing.T) {
+	paramtable.Init()
+	for _, tc := range []struct {
+		version, logID int64
+		want           string
+	}{
+		{0, 7, ""},
+		{storage.StorageV2, 7, metautil.BuildDeltaLogPath(GetRootPath(), 1, 2, 3, 7)},
+		{storage.StorageV3, 7, ""},
+		{storage.StorageV3, 0, ""},
+	} {
+		logs := []*datapb.Binlog{{LogID: tc.logID}, {LogPath: "already/expanded/8"}}
+		segment := &datapb.SegmentInfo{
+			CollectionID: 1, PartitionID: 2, ID: 3, StorageVersion: tc.version, ManifestPath: "manifest",
+			Deltalogs: []*datapb.FieldBinlog{{Binlogs: logs}},
+		}
+		assert.NoError(t, DecompressBinLogs(segment))
+		assert.Equal(t, tc.want, logs[0].LogPath, "storage version %d", tc.version)
+		assert.Equal(t, "already/expanded/8", logs[1].LogPath)
+	}
+}
+
 func TestBinlog_Compress(t *testing.T) {
 	paramtable.Init()
 	rootPath := paramtable.Get().MinioCfg.RootPath.GetValue()
