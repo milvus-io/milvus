@@ -18,14 +18,18 @@ package datacoord
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
 
 	"golang.org/x/sync/errgroup"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datacoord/backfillstats"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/json"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -421,7 +425,7 @@ func (s *Server) classifyBackfillSegments(ctx context.Context, result *BackfillR
 			// have not started yet and record them as failed below.
 			res := classifySegmentResult{segIDStr: segIDStr}
 			if gCtx.Err() == nil {
-				res = s.classifyOneBackfillSegment(gCtx, bucket, result, segIDStr, validFields)
+				res = s.classifyOneBackfillSegment(gCtx, bucket, result, segIDStr, validFields, coll.Schema)
 				res.segIDStr = segIDStr
 			} else {
 				res.err = gCtx.Err()
@@ -493,7 +497,7 @@ func inferKindFromSegIDStr(result *BackfillResult, segIDStr string) string {
 // state mutated, so it is safe to run concurrently under bounded concurrency.
 // validFields is the schema's backfillable field-ID set; nil disables the
 // schema-column check (see checkBackfillOpColumns).
-func (s *Server) classifyOneBackfillSegment(ctx context.Context, bucket string, result *BackfillResult, segIDStr string, validFields map[int64]struct{}) classifySegmentResult {
+func (s *Server) classifyOneBackfillSegment(ctx context.Context, bucket string, result *BackfillResult, segIDStr string, validFields map[int64]struct{}, schema *schemapb.CollectionSchema) classifySegmentResult {
 	entry := result.Segments[segIDStr]
 	segID, perr := strconv.ParseInt(segIDStr, 10, 64)
 	if perr != nil {
@@ -502,6 +506,11 @@ func (s *Server) classifyOneBackfillSegment(ctx context.Context, bucket string, 
 		}}
 	}
 
+	if result.StatsContractVersion != 0 || entry.WriteStats != nil {
+		if result.StatsContractVersion != 1 || entry.WriteStats == nil || !entry.IsV3Delta() || entry.Version > 0 || result.SchemaVersion <= 0 {
+			return classifySegmentResult{status: &datapb.CommitBackfillResultSegmentStatus{SegmentId: segID, Kind: inferKind(&entry), Reason: "stats contract version 1 requires schemaVersion, a V3 delta and writeStats"}}
+		}
+	}
 	segInfo := s.meta.GetSegment(ctx, segID)
 	if segInfo == nil {
 		return classifySegmentResult{status: &datapb.CommitBackfillResultSegmentStatus{
@@ -607,13 +616,27 @@ func (s *Server) classifyOneBackfillSegment(ctx context.Context, bucket string, 
 		// against and the commit re-validates it under the manifest lock, so a
 		// concurrent writer cannot race the omission into silently skipping a
 		// conflicting operation.
-		updates, alreadyApplied, omitted, err := s.deltaOpsToManifestUpdates(ctx, segInfo, basePath, &entry)
+		existing, err := packed.ReadManifestColumnGroups(segInfo.GetManifestPath(), meta.CreateStorageConfig())
 		if err != nil {
-			return classifySegmentResult{status: &datapb.CommitBackfillResultSegmentStatus{
-				SegmentId: segID, Ok: false, Kind: "v3", Reason: err.Error(),
-			}}
+			return classifySegmentResult{status: &datapb.CommitBackfillResultSegmentStatus{SegmentId: segID, Kind: "v3", Reason: merr.Wrap(err, "read segment manifest for backfill delta replay check").Error()}}
 		}
+		updates, alreadyApplied, omitted, err := deltaOpsToManifestUpdates(existing, basePath, &entry)
+		var projection *datapb.Statistics
+		if err == nil && entry.WriteStats != nil {
+			projection, err = projectDeltaBackfillStats(segInfo, existing, basePath, &entry, currentVer, alreadyApplied, omitted, schema)
+		}
+		if err != nil {
+			return classifySegmentResult{status: &datapb.CommitBackfillResultSegmentStatus{SegmentId: segID, Kind: "v3", Reason: err.Error()}}
+		}
+
 		if alreadyApplied {
+			if projection != nil {
+				latest := s.meta.GetSegment(ctx, segID)
+				if latest == nil || !meta.IsSegmentHealthy(latest) || latest.GetManifestPath() != segInfo.GetManifestPath() ||
+					latest.GetNumOfRows() != entry.RowCount || !sameBackfillInsertStats(latest.GetStats(), projection) {
+					return classifySegmentResult{status: &datapb.CommitBackfillResultSegmentStatus{SegmentId: segID, Kind: "v3", Reason: "segment changed while verifying backfill statistics replay"}}
+				}
+			}
 			return classifySegmentResult{unit: &backfillCommitUnit{
 				segmentID:      segID,
 				kind:           "v3",
@@ -635,7 +658,31 @@ func (s *Server) classifyOneBackfillSegment(ctx context.Context, bucket string, 
 				}},
 			},
 		}
-		if omitted {
+		if projection != nil {
+			unit.commit.CatalogMutation.Operators = append(unit.commit.CatalogMutation.Operators, func(pack *meta.UpdateSegmentPack) bool {
+				current := pack.Get(segID)
+				if current == nil {
+					return pack.Fail(merr.WrapErrSegmentNotFound(segID))
+				}
+				if current.GetNumOfRows() != entry.RowCount || !sameBackfillInsertStats(segInfo.GetStats(), current.GetStats()) {
+					return pack.Fail(merr.WrapErrDataIntegrityMsg("segment %d insert statistics changed during backfill", segID))
+				}
+				backfillstats.Install(current.SegmentInfo, projection)
+				// Load estimation prefers cached binlogs to LoadResource. V3
+				// readers can obtain the authoritative layout from the manifest.
+				current.Binlogs = nil
+				return true
+			})
+			// The pinned pre-check proved each add absent. A drop on an absent
+			// column is a manifest no-op, but retracts any stale (including
+			// artifact-free) build for it under the same locks as a replace.
+			for _, op := range entry.Ops {
+				if op.Type == "add" {
+					updates.DropColumns = append(updates.DropColumns, op.Columns...)
+				}
+			}
+		}
+		if omitted || projection != nil {
 			unit.commit.InspectedManifest = segInfo.GetManifestPath()
 		}
 		// A replace's DropColumns strips the replaced column's index entries
@@ -726,11 +773,7 @@ func (s *Server) classifyOneBackfillSegment(ctx context.Context, bucket string, 
 // the caller must then pin the inspected manifest pointer (InspectedManifest)
 // so the commit re-validates the omission under the manifest lock instead of
 // trusting this unlocked read.
-func (s *Server) deltaOpsToManifestUpdates(ctx context.Context, segInfo *meta.SegmentInfo, basePath string, entry *BackfillSegment) (updates *packed.ManifestUpdates, alreadyApplied bool, omitted bool, err error) {
-	existing, err := packed.ReadManifestColumnGroups(segInfo.GetManifestPath(), meta.CreateStorageConfig())
-	if err != nil {
-		return nil, false, false, merr.Wrap(err, "read segment manifest for backfill delta replay check")
-	}
+func deltaOpsToManifestUpdates(existing []packed.ColumnGroupEntry, basePath string, entry *BackfillSegment) (updates *packed.ManifestUpdates, alreadyApplied bool, omitted bool, err error) {
 	remaining := &BackfillSegment{}
 	allApplied := true
 	for i := range entry.Ops {
@@ -755,6 +798,76 @@ func (s *Server) deltaOpsToManifestUpdates(ctx context.Context, segInfo *meta.Se
 		return nil, false, false, err
 	}
 	return updates, false, omitted, nil
+}
+
+// projectDeltaBackfillStats checks the immutable source and computes absolute totals
+// before entering the catalog transaction. Partial legacy replays need repair.
+func projectDeltaBackfillStats(segment *meta.SegmentInfo, existing []packed.ColumnGroupEntry, basePath string, entry *BackfillSegment, currentVersion int64, applied, omitted bool, schema *schemapb.CollectionSchema) (*datapb.Statistics, error) {
+	if entry.RowCount != segment.GetNumOfRows() || entry.WriteStats.BaseVersion <= 0 {
+		return nil, merr.WrapErrParameterInvalidMsg("backfill statistics require the source revision and full segment row count")
+	}
+	if (applied && entry.WriteStats.BaseVersion >= currentVersion) || (!applied && (omitted || entry.WriteStats.BaseVersion != currentVersion)) {
+		return nil, meta.StaleSegmentManifestError(segment.GetID(), packed.MarshalManifestPath(basePath, entry.WriteStats.BaseVersion), segment.GetManifestPath())
+	}
+	all, err := opsToManifestUpdates(entry, basePath)
+	if err != nil {
+		return nil, err
+	}
+	projection, err := entry.WriteStats.Project(segment.GetStats(), existing, all.ColumnGroups, entry.RowCount)
+	if err != nil {
+		return nil, err
+	}
+	if schema == nil {
+		return nil, merr.WrapErrDataIntegrityMsg("cannot validate backfill statistics without the collection schema")
+	}
+	for _, group := range entry.WriteStats.Groups {
+		id := group.FieldIDs[0]
+		pos := slices.IndexFunc(schema.GetFields(), func(f *schemapb.FieldSchema) bool { return f.GetFieldID() == id })
+		if pos < 0 {
+			return nil, merr.WrapErrParameterInvalidMsg("unknown backfill field %d", id)
+		}
+		field := schema.GetFields()[pos]
+		if !field.GetNullable() && projection.GetNullCounts()[id] != 0 {
+			return nil, merr.WrapErrParameterInvalidMsg("non-nullable backfill field %d reports null rows", id)
+		}
+		_, hasElements := projection.GetValidElementCounts()[id]
+		isArray := field.GetDataType() == schemapb.DataType_ArrayOfVector
+		if (hasElements && !isArray) || (!hasElements && isArray && field.GetElementNullable()) {
+			return nil, merr.WrapErrParameterInvalidMsg("validElementCount disagrees with type or nullability of backfill field %d", id)
+		}
+	}
+	if applied {
+		// File properties and format are part of a measured output, even
+		// when the legacy replay check recognizes its paths and row ranges.
+		byColumn := make(map[string]packed.ColumnGroupEntry, len(existing))
+		for _, g := range existing {
+			if len(g.Columns) == 1 {
+				byColumn[g.Columns[0]] = g
+			}
+		}
+		for _, group := range all.ColumnGroups {
+			current := byColumn[group.Columns[0]]
+			if current.Format != group.Format || len(current.Files) != len(group.Files) {
+				return nil, merr.WrapErrParameterInvalidMsg("replayed backfill group %v differs from published descriptors", group.Columns)
+			}
+			for i, f := range current.Files {
+				incoming := group.Files[i]
+				if f.Path != incoming.Path || f.StartIndex != incoming.StartIndex || f.EndIndex != incoming.EndIndex || !maps.Equal(f.Properties, incoming.Properties) {
+					return nil, merr.WrapErrParameterInvalidMsg("replayed backfill file %q differs from its published descriptor", incoming.Path)
+				}
+			}
+		}
+	}
+	if applied && !sameBackfillInsertStats(segment.GetStats(), projection) {
+		return nil, merr.WrapErrParameterInvalidMsg("replayed backfill statistics disagree with published data for segment %d", segment.GetID())
+	}
+	return projection, nil
+}
+
+func sameBackfillInsertStats(a, b *datapb.Statistics) bool {
+	return a.GetInsertBinlogSize() == b.GetInsertBinlogSize() && a.GetInsertBinlogCount() == b.GetInsertBinlogCount() &&
+		maps.Equal(a.GetNullCounts(), b.GetNullCounts()) && maps.Equal(a.GetValidElementCounts(), b.GetValidElementCounts()) &&
+		slices.Equal(a.GetFormats(), b.GetFormats()) && proto.Equal(a.GetLoadResource(), b.GetLoadResource())
 }
 
 // opState classifies an op against the column groups already present in the
