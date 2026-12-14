@@ -219,6 +219,10 @@ func (s *Server) CommitBackfillResult(ctx context.Context, req *datapb.CommitBac
 						mu.Unlock()
 						return nil
 					}
+					select {
+					case meta.GetBuildIndexChSingleton() <- unit.segmentID:
+					default:
+					}
 					mu.Lock()
 					appendUnitStatuses(&statuses, []backfillCommitUnit{unit}, true, "")
 
@@ -789,8 +793,19 @@ func projectDeltaBackfillStats(segment *meta.SegmentInfo, existing []packed.Colu
 	if entry.RowCount != segment.GetNumOfRows() || entry.WriteStats.BaseVersion <= 0 {
 		return nil, merr.WrapErrParameterInvalidMsg("backfill statistics require the source revision and full segment row count")
 	}
-	if (applied && entry.WriteStats.BaseVersion >= currentVersion) || (!applied && (omitted || entry.WriteStats.BaseVersion != currentVersion)) {
-		return nil, staleSegmentManifestError(segment.GetID(), packed.MarshalManifestPath(basePath, entry.WriteStats.BaseVersion), segment.GetManifestPath())
+	sourceVersion := entry.WriteStats.BaseVersion
+	sourcePath := packed.MarshalManifestPath(basePath, sourceVersion)
+	if sourceVersion > currentVersion || (applied && sourceVersion == currentVersion) || omitted {
+		return nil, staleSegmentManifestError(segment.GetID(), sourcePath, segment.GetManifestPath())
+	}
+	if !applied && sourceVersion < currentVersion {
+		source, err := packed.ReadManifestColumnGroups(sourcePath, meta.CreateStorageConfig())
+		if err != nil {
+			return nil, merr.Wrap(err, "read backfill source manifest for rebase")
+		}
+		if !sameBackfillTargets(source, existing, entry.Ops) {
+			return nil, staleSegmentManifestError(segment.GetID(), sourcePath, segment.GetManifestPath())
+		}
 	}
 	all, err := opsToManifestUpdates(entry, basePath)
 	if err != nil {
@@ -830,14 +845,8 @@ func projectDeltaBackfillStats(segment *meta.SegmentInfo, existing []packed.Colu
 		}
 		for _, group := range all.ColumnGroups {
 			current := byColumn[group.Columns[0]]
-			if current.Format != group.Format || len(current.Files) != len(group.Files) {
+			if !sameBackfillGroup(current, group) {
 				return nil, merr.WrapErrParameterInvalidMsg("replayed backfill group %v differs from published descriptors", group.Columns)
-			}
-			for i, f := range current.Files {
-				incoming := group.Files[i]
-				if f.Path != incoming.Path || f.StartIndex != incoming.StartIndex || f.EndIndex != incoming.EndIndex || !maps.Equal(f.Properties, incoming.Properties) {
-					return nil, merr.WrapErrParameterInvalidMsg("replayed backfill file %q differs from its published descriptor", incoming.Path)
-				}
 			}
 		}
 	}
@@ -845,6 +854,35 @@ func projectDeltaBackfillStats(segment *meta.SegmentInfo, existing []packed.Colu
 		return nil, merr.WrapErrParameterInvalidMsg("replayed backfill statistics disagree with published data for segment %d", segment.GetID())
 	}
 	return projection, nil
+}
+
+// In-place changes preserve the segment row set. Compare the complete physical
+// group of each target column so unrelated manifest publications can rebase.
+func sameBackfillTargets(source, current []packed.ColumnGroupEntry, ops []BackfillManifestOp) bool {
+	targets := make(map[string]struct{})
+	for _, op := range ops {
+		for _, col := range op.Columns {
+			targets[col] = struct{}{}
+		}
+	}
+	selectTargets := func(groups []packed.ColumnGroupEntry) map[string]packed.ColumnGroupEntry {
+		byColumn := make(map[string]packed.ColumnGroupEntry)
+		for _, g := range groups {
+			for _, col := range g.Columns {
+				if _, ok := targets[col]; ok {
+					byColumn[col] = g
+				}
+			}
+		}
+		return byColumn
+	}
+	return maps.EqualFunc(selectTargets(source), selectTargets(current), sameBackfillGroup)
+}
+
+func sameBackfillGroup(a, b packed.ColumnGroupEntry) bool {
+	return a.Format == b.Format && slices.Equal(a.Columns, b.Columns) && slices.EqualFunc(a.Files, b.Files, func(x, y packed.ColumnGroupFileEntry) bool {
+		return x.Path == y.Path && x.StartIndex == y.StartIndex && x.EndIndex == y.EndIndex && maps.Equal(x.Properties, y.Properties)
+	})
 }
 
 func sameBackfillInsertStats(a, b *datapb.Statistics) bool {
