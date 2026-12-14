@@ -72,6 +72,20 @@ TEST(JsonStatsArrowBuilderTest, PreservesArrowOutOfMemory) {
     EXPECT_EQ(storage::ArrowStatusToErrorCode(status), MemAllocateFailed);
 }
 
+TEST(JsonStatsArrowBuilderTest, AppendsEmptyStringAsValue) {
+    auto builder = std::make_shared<arrow::StringBuilder>();
+    ASSERT_TRUE(AppendJsonStatsValueToBuilder("", builder).ok());
+    ASSERT_TRUE(builder->AppendNull().ok());
+
+    std::shared_ptr<arrow::Array> array;
+    ASSERT_TRUE(builder->Finish(&array).ok());
+    auto strings = std::static_pointer_cast<arrow::StringArray>(array);
+    ASSERT_EQ(strings->length(), 2);
+    EXPECT_TRUE(strings->IsValid(0));
+    EXPECT_EQ(strings->GetString(0), "");
+    EXPECT_TRUE(strings->IsNull(1));
+}
+
 TEST(JsonStatsArrowBuilderTest, PreservesUnsupportedType) {
     auto builder = std::make_shared<arrow::Date32Builder>();
     try {

@@ -101,6 +101,9 @@ struct TableStatsInfo {
     std::map<JsonKey, JsonKeyLayoutType> column_map;
 };
 
+// Appends a present JSON value to `builder`. An empty `value` is a real empty
+// string, not a missing key: a missing key must be appended as null by the
+// caller, so that `"key": ""` stays distinct from a row without the key.
 arrow::Status
 AppendJsonStatsValueToBuilder(
     const std::string& value,
@@ -212,8 +215,13 @@ class JsonStatsParquetWriter {
     void
     Init(ParquetWriteContext context);
 
+    // Appends a present value of `key`; an empty `value` is an empty string.
     void
     AppendValue(const std::string& key, const std::string& value);
+
+    // Appends null for `key`: the row does not have this key.
+    void
+    AppendNullValue(const std::string& key);
 
     void
     AppendRow(const std::map<std::string, std::string>& row_data);

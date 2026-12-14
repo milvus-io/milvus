@@ -212,6 +212,21 @@ JsonStatsParquetWriter::AppendValue(const std::string& key,
 }
 
 void
+JsonStatsParquetWriter::AppendNullValue(const std::string& key) {
+    auto it = builders_map_.find(key);
+    if (it == builders_map_.end()) {
+        ThrowInfo(
+            ErrorCode::UnexpectedError, "builder for key {} not found", key);
+    }
+
+    auto status = it->second->AppendNull();
+    if (!status.ok()) {
+        ThrowInfo(milvus::storage::ArrowStatusToErrorCode(status),
+                  "failed to append null data to builder");
+    }
+}
+
+void
 JsonStatsParquetWriter::AppendRow(
     const std::map<std::string, std::string>& row_data) {
     for (const auto& [key, value] : row_data) {
@@ -306,10 +321,6 @@ AppendJsonStatsValueToBuilder(
     const std::string& value,
     const std::shared_ptr<arrow::ArrayBuilder>& builder) {
     auto type_id = builder->type()->id();
-
-    if (value.empty()) {
-        return builder->AppendNull();
-    }
 
     arrow::Status ast;
     try {

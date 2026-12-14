@@ -33,6 +33,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <random>
 #include <set>
 #include <string>
@@ -859,6 +860,68 @@ TEST(JsonStatsMaterializeTest,
     ASSERT_NE(parallel.parquet.table, nullptr);
     EXPECT_EQ(parallel.parquet.table->num_rows(), 1);
     ExpectMaterializeSnapshotsEqual(legacy, parallel, true);
+}
+
+// A present key whose value is "" must be stored as an empty string, and only a
+// missing key as null; otherwise `== ""` and exists() miss those rows on the
+// JSON stats path (issue #55363).
+TEST(JsonStatsMaterializeTest, EmptyStringIsValueAndMissingKeyIsNull) {
+    std::map<JsonKey, JsonKeyLayoutType> key_types = {
+        {JsonKey("/text", JSONType::STRING), JsonKeyLayoutType::TYPED_NOT_ALL},
+        {JsonKey("/int", JSONType::INT64), JsonKeyLayoutType::TYPED_NOT_ALL},
+    };
+    std::vector<FieldDataPtr> field_datas = {
+        CreateMaterializeJsonFieldData({
+            R"({"text":"","int":1})",
+            R"({"text":"x","int":2})",
+            R"({"int":3})",
+            R"({"text":""})",
+            "",
+        }),
+        CreateNullableMaterializeJsonFieldData({R"({"text":"","int":6})"},
+                                               {false}),
+    };
+    auto row_ranges = CreateJsonStatsRowRanges(field_datas, 6);
+
+    // nullopt: the row does not have the key
+    const std::vector<std::optional<std::string>> expected_text = {
+        "", "x", std::nullopt, "", std::nullopt, std::nullopt};
+    const std::vector<std::optional<int64_t>> expected_int = {
+        1, 2, 3, std::nullopt, std::nullopt, std::nullopt};
+
+    for (bool parallel : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << "parallel=" << parallel);
+        auto snapshot =
+            BuildMaterializeSnapshot(row_ranges, key_types, {}, true, parallel);
+        const auto& table = snapshot.parquet.table;
+        ASSERT_NE(table, nullptr);
+        ASSERT_EQ(table->num_rows(), 6);
+
+        auto text_column = table->GetColumnByName(
+            JsonKey("/text", JSONType::STRING).ToColumnName());
+        auto int_column = table->GetColumnByName(
+            JsonKey("/int", JSONType::INT64).ToColumnName());
+        ASSERT_NE(text_column, nullptr);
+        ASSERT_NE(int_column, nullptr);
+        ASSERT_EQ(text_column->num_chunks(), 1);
+        ASSERT_EQ(int_column->num_chunks(), 1);
+        auto text =
+            std::static_pointer_cast<arrow::StringArray>(text_column->chunk(0));
+        auto ints =
+            std::static_pointer_cast<arrow::Int64Array>(int_column->chunk(0));
+
+        for (int64_t row = 0; row < 6; ++row) {
+            SCOPED_TRACE(::testing::Message() << "row=" << row);
+            ASSERT_EQ(text->IsValid(row), expected_text[row].has_value());
+            if (expected_text[row].has_value()) {
+                EXPECT_EQ(text->GetString(row), *expected_text[row]);
+            }
+            ASSERT_EQ(ints->IsValid(row), expected_int[row].has_value());
+            if (expected_int[row].has_value()) {
+                EXPECT_EQ(ints->Value(row), *expected_int[row]);
+            }
+        }
+    }
 }
 
 TEST(JsonStatsMaterializeTest, ParallelMatchesLegacyForEmptyInput) {

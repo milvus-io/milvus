@@ -1143,9 +1143,9 @@ JsonKeyStats::ParseJsonForBuildStats(
 
 void
 JsonKeyStats::BuildKeyStatsForNullRow() {
-    // add empty value for column keys that not hit
+    // a null row has none of the column keys
     for (const auto& key : column_keys_) {
-        parquet_writer_->AppendValue(key.ToColumnName(), "");
+        parquet_writer_->AppendNullValue(key.ToColumnName());
     }
 
     // add an empty BSON document to the shared column
@@ -1190,10 +1190,11 @@ JsonKeyStats::BuildKeyStatsForRow(std::string_view json_str, uint32_t row_id) {
         }
         hit_keys.insert(key);
     }
-    // add empty value for column keys that not hit
+    // column keys that this row does not have are null, never "": an empty
+    // string is a real value of a present key
     for (const auto& key : column_keys_) {
         if (hit_keys.find(key) == hit_keys.end()) {
-            parquet_writer_->AppendValue(key.ToColumnName(), "");
+            parquet_writer_->AppendNullValue(key.ToColumnName());
         }
     }
 
