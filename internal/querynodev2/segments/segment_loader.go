@@ -116,22 +116,6 @@ func logicalResourceEstimateFactor() resourceEstimateFactor {
 	}
 }
 
-func estimateTantivyValidityBitmapBytes(numRows int64) uint64 {
-	if numRows <= 0 {
-		return 0
-	}
-
-	// TextIndexStats does not carry the null count, so admission reserves the
-	// full word-aligned bitmap conservatively. All-valid indexes charge zero
-	// actual bitmap bytes after loading.
-	const (
-		bitsPerWord  = uint64(64)
-		bytesPerWord = uint64(8)
-	)
-	words := (uint64(numRows)-1)/bitsPerWord + 1
-	return words * bytesPerWord
-}
-
 func NewLoader(
 	ctx context.Context,
 	manager *Manager,

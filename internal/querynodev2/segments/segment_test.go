@@ -298,7 +298,7 @@ func TestCompactLoadInfoForRuntimeCachesResourceUsage(t *testing.T) {
 		},
 	}
 	expectedUsage := uint64(4096 + 100*2 + 50*3)
-	expectedUsage += estimateTantivyValidityBitmapBytes(loadInfo.GetNumOfRows())
+	expectedUsage += expectedTantivyValidityBitmapBytes(loadInfo.GetNumOfRows())
 
 	fallbackSegment := &baseSegment{
 		collection:         NewTestCollection(loadInfo.GetCollectionID(), querypb.LoadType_LoadCollection, schema),
