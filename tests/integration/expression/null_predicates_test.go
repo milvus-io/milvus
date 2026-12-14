@@ -49,8 +49,10 @@ func (s *ExpressionSuite) checkNullPredicates(ctx context.Context) {
 		{Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 		{Name: "vec", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: "dim", Value: "4"}}},
 		{Name: "doc", DataType: schemapb.DataType_JSON, Nullable: true},
-		{Name: "arr", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64, Nullable: true, ElementNullable: true,
-			TypeParams: []*commonpb.KeyValuePair{{Key: "max_capacity", Value: "2"}}},
+		{
+			Name: "arr", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64, Nullable: true, ElementNullable: true,
+			TypeParams: []*commonpb.KeyValuePair{{Key: "max_capacity", Value: "2"}},
+		},
 	}})
 	require.NoError(err)
 	require.NoError(merr.CheckRPCCall(client.CreateCollection(ctx, &milvuspb.CreateCollectionRequest{
@@ -71,8 +73,10 @@ func (s *ExpressionSuite) checkNullPredicates(ctx context.Context) {
 	}
 	load()
 	// Row 1 is SQL NULL in both columns. The wire format omits null rows and null elements.
-	docs := []string{`null`, `{}`, `{"a":null}`, `{"a":""}`, `{"a":[]}`, `{"a":{}}`,
-		`{"a":[null,{}]}`, `{"a":{"0":null}}`, `{"a":1}`, `{"a":"abc"}`, `{"a":"xyz"}`}
+	docs := []string{
+		`null`, `{}`, `{"a":null}`, `{"a":""}`, `{"a":[]}`, `{"a":{}}`,
+		`{"a":[null,{}]}`, `{"a":{"0":null}}`, `{"a":1}`, `{"a":"abc"}`, `{"a":"xyz"}`,
+	}
 	n := len(docs) + 1
 	valid := make([]bool, n)
 	jsonData := &schemapb.JSONArray{}

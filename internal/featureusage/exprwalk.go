@@ -133,7 +133,7 @@ func CollectExprFeatures(expr *planpb.Expr, set *FeatureSet) {
 		case planpb.NullExpr_IsNotNull, planpb.NullExpr_SubscriptIsNotNull:
 			set.Set(FeatureIsNotNull)
 		case planpb.NullExpr_IsJsonNull:
-			set.Set(FeatureIsJsonNull)
+			set.Set(FeatureIsJSONNull)
 		}
 	case *planpb.Expr_GisfunctionFilterExpr:
 		markColumn(e.GisfunctionFilterExpr.GetColumnInfo(), set)

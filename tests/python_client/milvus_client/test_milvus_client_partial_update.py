@@ -2392,10 +2392,11 @@ class TestMilvusClientPartialUpdateValid(TestMilvusClientV2Base):
         assert res[0]["tag"] is None
         assert res[0]["category"] == "seed_category"
 
-        # Verify filter behavior on null dynamic field
-        res_null = self.query(client, collection_name, filter="tag is null", output_fields=["tag"])[0]
-        assert len(res_null) >= 1
-        assert any(r[default_primary_key_field_name] == 1 for r in res_null)
+        # The update keeps the dynamic key present with an explicit JSON null.
+        res_json_null = self.query(client, collection_name, filter="tag is json_null", output_fields=["tag"])[0]
+        assert [row[default_primary_key_field_name] for row in res_json_null] == [1]
+        res_sql_null = self.query(client, collection_name, filter="tag is null", output_fields=["tag"])[0]
+        assert len(res_sql_null) == 0
 
         self.drop_collection(client, collection_name)
 

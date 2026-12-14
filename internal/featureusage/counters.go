@@ -279,7 +279,7 @@ const (
 	// search chain it is a scan-stage transform, not a reranker, so it does
 	// not count under reranker=*.
 	FeatureQueryFunctionChains
-	FeatureIsJsonNull
+	FeatureIsJSONNull
 	numFeatures // must be last
 )
 
@@ -354,7 +354,7 @@ var featureNames = [numFeatures]string{
 	FeatureExists:             "exists",
 	FeatureIsNull:             "is_null",
 	FeatureIsNotNull:          "is_not_null",
-	FeatureIsJsonNull:         "is_json_null",
+	FeatureIsJSONNull:         "is_json_null",
 	FeatureJSONContains:       "json_contains",
 	FeatureJSONIdentifier:     "json_path",
 	FeatureArrayContains:      "array_contains",

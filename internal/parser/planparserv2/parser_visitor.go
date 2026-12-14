@@ -2873,6 +2873,7 @@ func nullPredicate(column *planpb.ColumnInfo, op planpb.NullExpr_NullOp) *ExprWi
 	}
 }
 
+//nolint:revive // Match the method name in the generated ANTLR visitor.
 func (v *ParserVisitor) VisitIsJsonNull(ctx *parser.IsJsonNullContext) interface{} {
 	path := ctx.JSONIdentifier()
 	if path != nil {
