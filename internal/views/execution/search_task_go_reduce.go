@@ -137,7 +137,7 @@ func resolveGroupByOptions(segDFs []*chain.DataFrame, results []*segments.Search
 }
 
 // executeGoReduce only performs cross-segment reduction. L1 rerank, late
-// materialization, and result encoding are separate stages in Search.Execute.
+// materialization, and result encoding are separate view search stages.
 func (t *Search) executeGoReduce(
 	segDFs []*chain.DataFrame,
 	topK int64,
@@ -228,54 +228,6 @@ func (t *Search) marshalReducedResult(
 	searchResultData.TopK = t.originTopks[i]
 	searchResultData.AllSearchCount = allSearchCount
 	return searchResultData, nil
-}
-
-func (t *Search) executeFastReduce(req *segcore.SearchRequest, results []*segments.SearchResult, metricType string, tr *timerecord.TimeRecorder, relatedDataSize int64) error {
-	fastReduceTimer := taskFastReduce.Begin()
-	reduced, err := segcore.ReduceSearchResultsFast(t.ctx, req.Plan(), req.PlaceholderGroup(), results, t.originNqs, t.originTopks)
-	fastReduceTimer.End(err)
-	if err != nil {
-		return err
-	}
-	var q, row int64
-	for i, nq := range t.originNqs {
-		if err := t.ctx.Err(); err != nil {
-			return err
-		}
-		topks := reduced.Topks[q : q+nq : q+nq]
-		end := row
-		for _, k := range topks {
-			end += k
-		}
-		data := &schemapb.SearchResultData{
-			NumQueries:     nq,
-			TopK:           t.originTopks[i],
-			Topks:          topks,
-			Scores:         reduced.Scores[row:end:end],
-			Ids:            &schemapb.IDs{},
-			FieldsData:     []*schemapb.FieldData{},
-			AllSearchCount: reduced.AllSearchCount,
-		}
-		if reduced.IsStringPK {
-			data.Ids.IdField = &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: reduced.StrIDs[row:end:end]}}
-		} else {
-			data.Ids.IdField = &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: reduced.Int64IDs[row:end:end]}}
-		}
-		if reduced.ElementLevel && row < end {
-			data.ElementIndices = &schemapb.LongArray{Data: reduced.ElementIndices[row:end:end]}
-		}
-		if reduced.HasTargetEntries {
-			if err := lateMaterializeOutputFieldsOrdered(t.ctx, results, req.Plan(), reduced.SegIndices[row:end], reduced.SegOffsets[row:end], data); err != nil {
-				return err
-			}
-		}
-		if err := t.encodeAndAssignReducedResult(i, data, metricType, tr, relatedDataSize); err != nil {
-			return err
-		}
-		row = end
-		q += nq
-	}
-	return nil
 }
 
 func (t *Search) encodeAndAssignReducedResult(
