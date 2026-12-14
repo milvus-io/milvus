@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
+	"github.com/milvus-io/milvus/internal/datacoord/taskresource"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/metastore"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
@@ -48,6 +49,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 )
 
@@ -1473,6 +1475,17 @@ func (s *indexTaskSuite) TestCreateTaskOnWorkerNullableVectorEffectiveRows() {
 			}
 		})
 	}
+}
+
+func TestSetJobInfo_EmptyResultWithoutCollectionHandler(t *testing.T) {
+	paramtable.Init()
+	it, _ := newNoRawDataIndexTask(t, 1, true)
+	taskresource.DropFixtureSchema(it.meta)
+	it.handler = nil
+
+	err := it.SetJobInfo(&workerpb.IndexTaskInfo{BuildID: it.BuildID, State: commonpb.IndexState_Finished})
+	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	require.Equal(t, taskcommon.Init, it.GetTaskState())
 }
 
 func (s *indexTaskSuite) TestSetJobInfo() {

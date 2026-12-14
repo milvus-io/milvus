@@ -2574,6 +2574,24 @@ func TestServer_GetIndexStatistics(t *testing.T) {
 	})
 }
 
+func TestServer_DropIndex_MissingMetadataAfterLock(t *testing.T) {
+	im := newReadinessIndexMeta(1, map[int64]*model.Index{
+		10: {CollectionID: 1, IndexID: 10, IndexName: "existing"},
+	}, nil)
+	s := &Server{ctx: t.Context(), ddl: &ddl.Callbacks{}, domainMetas: domainMetas{indexMeta: im}}
+	s.UpdateStateCode(commonpb.StateCode_Healthy)
+	defer mockey.Mock((*ddl.Callbacks).StartBroadcastWithCollectionID).Return(&noRawDataCreateIndexBroadcast{}, nil).Build().UnPatch()
+	defer mockey.Mock((*noRawDataCreateIndexBroadcast).Close).Return().Build().UnPatch()
+	send := mockey.Mock((*noRawDataCreateIndexBroadcast).Broadcast).Return(nil, nil).Build()
+	defer send.UnPatch()
+
+	status, err := s.DropIndex(t.Context(), &indexpb.DropIndexRequest{CollectionID: 1, IndexName: "missing"})
+	require.NoError(t, merr.CheckRPCCall(status, err))
+	status, err = s.DropIndex(t.Context(), &indexpb.DropIndexRequest{CollectionID: 1, IndexName: "existing"})
+	require.ErrorIs(t, merr.CheckRPCCall(status, err), merr.ErrServiceNotReady)
+	require.Zero(t, send.Times())
+}
+
 func TestServer_DropIndex(t *testing.T) {
 	initStreamingSystem(t)
 	var (
