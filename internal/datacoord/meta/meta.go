@@ -3745,10 +3745,14 @@ func (m *Meta) DropSegmentsOfPartition(ctx context.Context, partitionIDs []int64
 	return m.DropPartitionSegmentsInChannel(ctx, "", partitionIDs)
 }
 
-// DropPartitionSegmentsInChannel runs at AckAll, after earlier CommitImports
-// have published. Uncommitted imports must also leave the dropped partition.
 func (m *Meta) DropPartitionSegmentsInChannel(ctx context.Context, channel string, partitionIDs []int64) error {
-	return m.retireSegments(channel, func(seg *SegmentInfo) bool {
+	return m.DropPartitionSegmentsAt(ctx, channel, partitionIDs, 0)
+}
+
+// DropPartitionSegmentsAt runs at AckAll after earlier CommitImports publish.
+// Uncommitted imports also leave the partition. Legacy cleanup has no local cut.
+func (m *Meta) DropPartitionSegmentsAt(ctx context.Context, channel string, partitionIDs []int64, tick uint64) error {
+	return m.retireSegments(channel, tick, func(seg *SegmentInfo) bool {
 		return Contains(partitionIDs, seg.PartitionID)
 	}, func(segments []*datapb.SegmentInfo) error {
 		actions := make([]metastore.UpdateAction, 0, len(segments))
@@ -3777,10 +3781,11 @@ func (m *Meta) GetFileResources(ctx context.Context, resourceIDs ...int64) ([]*i
 
 // TruncateChannelByTime retires the prefix through this VChannel's local cut.
 func (m *Meta) TruncateChannelByTime(ctx context.Context, vChannel string, flushTs uint64) error {
-	return m.retireSegments(vChannel, func(seg *SegmentInfo) bool {
+	return m.retireSegments(vChannel, flushTs, func(seg *SegmentInfo) bool {
 		// A newly registered Growing segment can still lack a position at AckAll.
 		ts := SegmentEffectiveDmlTs(seg.SegmentInfo)
-		return IsSegmentHealthy(seg) && (ts > 0 || seg.GetState() != commonpb.SegmentState_Growing) && ts <= flushTs &&
+		return (IsSegmentHealthy(seg) || seg.GetState() == commonpb.SegmentState_Dropped) &&
+			(ts > 0 || seg.GetState() != commonpb.SegmentState_Growing) && ts <= flushTs &&
 			!m.isInFlightImportSegment(seg)
 	}, func(segments []*datapb.SegmentInfo) error {
 		if err := metastore.AlterSegments(ctx, m.Catalog, segments); err != nil {
@@ -3809,13 +3814,13 @@ func (m *Meta) isInFlightImportSegment(seg *SegmentInfo) bool {
 
 // Recheck the predicate under segment writer locks to account for concurrent
 // compaction output and newly staged imports.
-func (m *Meta) retireSegments(channel string, matches func(*SegmentInfo) bool, save func([]*datapb.SegmentInfo) error) error {
+func (m *Meta) retireSegments(channel string, tick uint64, matches func(*SegmentInfo) bool, save func([]*datapb.SegmentInfo) error) error {
 	locks := newSegmentLockSet(m.GetSegmentLocks())
 	defer locks.release()
 	selected := lockSelection(locks, func() []int64 {
 		var ids []int64
 		m.Segments.RangeReused(func(seg *SegmentInfo) bool {
-			if seg.GetState() == commonpb.SegmentState_Dropped || !matches(seg) {
+			if (seg.GetState() == commonpb.SegmentState_Dropped && !needsL0Invalidation(seg, tick)) || !matches(seg) {
 				return true
 			}
 			ids = append(ids, seg.ID)
@@ -3830,7 +3835,12 @@ func (m *Meta) retireSegments(channel string, matches func(*SegmentInfo) bool, s
 	segments := make([]*datapb.SegmentInfo, 0, len(selected))
 	for _, id := range selected {
 		seg := m.Segments.GetSegment(id).Clone()
-		UpdateSegState(seg, commonpb.SegmentState_Dropped)
+		if needsL0Invalidation(seg, tick) {
+			seg.L0InvalidatedAtTimetick = tick
+		}
+		if seg.GetState() != commonpb.SegmentState_Dropped {
+			UpdateSegState(seg, commonpb.SegmentState_Dropped)
+		}
 		updates = append(updates, seg)
 		segments = append(segments, seg.SegmentInfo)
 	}
@@ -3857,4 +3867,16 @@ func writeUntilDone(ctx context.Context, write func(context.Context, ...metastor
 func retryUntilDone(ctx context.Context, fn func() error) error {
 	return retry.Do(ctx, fn, retry.AttemptAlways(), retry.MaxSleepTime(10*time.Second),
 		retry.RetryErr(func(error) bool { return true }))
+}
+
+// Compaction can retire a delete batch while an older pinned manifest still
+// needs it. Never give an unrelated, already dropped L0 a new visibility window.
+func needsL0Invalidation(seg *SegmentInfo, tick uint64) bool {
+	if tick == 0 || seg.GetLevel() != datapb.SegmentLevel_L0 || seg.GetIsImporting() || seg.GetState() == commonpb.SegmentState_Importing {
+		return false
+	}
+	if prior := seg.GetL0InvalidatedAtTimetick(); prior != 0 {
+		return tick < prior
+	}
+	return seg.GetState() != commonpb.SegmentState_Dropped || seg.GetCompacted()
 }

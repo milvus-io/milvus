@@ -56,6 +56,20 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+func TestMixCoordNotifyDropPartitionLocalCut(t *testing.T) {
+	server := &datacoord.Server{}
+	mix := &mixCoordImpl{datacoordServer: server}
+	patch := mockey.Mock((*datacoord.Server).NotifyDropPartition).To(func(_ context.Context, channel string, collectionID int64, partitions []int64, tick uint64) error {
+		require.Equal(t, "p_7v0", channel)
+		require.EqualValues(t, 7, collectionID)
+		require.Equal(t, []int64{9}, partitions)
+		require.EqualValues(t, 120, tick)
+		return merr.ErrServiceNotReady
+	}).Build()
+	defer patch.UnPatch()
+	require.ErrorIs(t, mix.NotifyDropPartition(t.Context(), "p_7v0", 7, []int64{9}, 120), merr.ErrServiceNotReady)
+}
+
 func TestMixCoordCreateCollectionDataViewPreservesSchemaVersion(t *testing.T) {
 	ctx := t.Context()
 	server := &datacoord.Server{}

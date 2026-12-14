@@ -29,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
+	"github.com/milvus-io/milvus/internal/metastore"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/rootcoord"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
@@ -100,7 +101,10 @@ func TestSnapshotGenerationDropRetry(t *testing.T) {
 		require.ErrorIs(t, cb.DropSnapshotV2AckCallback(t.Context(), snapshotGenerationDropResult(9001)), merr.ErrSnapshotPinned)
 		_, _, _, err = m.UnpinSnapshot(t.Context(), 77)
 		require.NoError(t, err)
-		patch := mockey.Mock((*kvdatacoord.Catalog).SaveSnapshot).Return(merr.ErrServiceUnavailable).Build()
+		patch := mockey.Mock((*kvdatacoord.Catalog).Update).When(func(_ context.Context, actions ...metastore.UpdateAction) bool {
+			_, ok := actions[0].Entry.(*datapb.SnapshotInfo)
+			return ok && actions[0].Type != metastore.ActionDelete
+		}).Return(merr.ErrServiceUnavailable).Build()
 		require.ErrorIs(t, cb.DropSnapshotV2AckCallback(t.Context(), snapshotGenerationDropResult(9001)), merr.ErrServiceUnavailable)
 		patch.UnPatch()
 		require.NoError(t, cb.DropSnapshotV2AckCallback(t.Context(), snapshotGenerationDropResult(9001)))

@@ -114,7 +114,7 @@ func TestL0PublicationRetiresInputsAfterEveryV3Target(t *testing.T) {
 				}
 				segments := append(inputs, targets...)
 				for _, segment := range segments {
-					require.NoError(t, catalog.AddSegment(ctx, segment))
+					require.NoError(t, catalog.Update(ctx, metastore.AddSegment(segment)...))
 				}
 				for _, target := range targets {
 					target.ManifestPath = "new-" + strconv.FormatInt(target.ID, 10)
@@ -135,14 +135,14 @@ func TestL0PublicationRetiresInputsAfterEveryV3Target(t *testing.T) {
 					}
 					return nil
 				}).Build()
-				err := catalog.AlterSegments(ctx, segments)
+				err := metastore.AlterSegments(ctx, catalog, segments)
 				if failureAt == 0 {
 					require.NoError(t, err)
 				} else {
 					require.ErrorIs(t, err, failure)
 				}
 				read := func(id int64) *datapb.SegmentInfo {
-					data, err := kv.Load(ctx, buildSegmentPath(100, 1, id))
+					data, err := kv.Load(ctx, fmt.Sprintf("datacoord-meta/s/100/1/%v", id))
 					require.NoError(t, err)
 					segment := &datapb.SegmentInfo{}
 					require.NoError(t, proto.Unmarshal([]byte(data), segment))
@@ -156,7 +156,7 @@ func TestL0PublicationRetiresInputsAfterEveryV3Target(t *testing.T) {
 					}
 				}
 				write.UnPatch()
-				require.NoError(t, catalog.AlterSegments(ctx, segments))
+				require.NoError(t, metastore.AlterSegments(ctx, catalog, segments))
 				for _, input := range inputs {
 					require.True(t, read(input.ID).GetCompacted())
 				}

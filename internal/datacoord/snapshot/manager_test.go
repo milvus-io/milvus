@@ -1873,7 +1873,7 @@ func TestCanceledRestoreReleasesPermanentPin(t *testing.T) {
 		}, nil, nil, nil)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, 1, cleanup.Times())
-	stored, err := meta.catalog.ListSnapshots(t.Context())
+	stored, err := metastore.ListValues[*datapb.SnapshotInfo](t.Context(), meta.catalog, metastore.SnapshotType, nil)
 	require.NoError(t, err)
 	require.Len(t, stored, 1)
 	require.Empty(t, stored[0].GetPinIds())

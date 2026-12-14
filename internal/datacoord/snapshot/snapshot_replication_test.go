@@ -27,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/datacoord/copysegment"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/metastore"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -58,7 +59,7 @@ func TestReplicatedSnapshotIdentityAndReadiness(t *testing.T) {
 		}
 		require.Zero(t, allocated.Times())
 		require.Equal(t, 1, generated.Times(), "replay must reuse the committed snapshot")
-		persisted, err := m.catalog.ListSnapshots(t.Context())
+		persisted, err := metastore.ListValues[*datapb.SnapshotInfo](t.Context(), m.catalog, metastore.SnapshotType, nil)
 		require.NoError(t, err)
 		require.Len(t, persisted, 1)
 		require.EqualValues(t, 9001, persisted[0].GetId())
@@ -95,7 +96,7 @@ func TestReplicatedRestorePinPersistence(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, 1, active)
 			}
-			persisted, err := m.catalog.ListSnapshots(t.Context())
+			persisted, err := metastore.ListValues[*datapb.SnapshotInfo](t.Context(), m.catalog, metastore.SnapshotType, nil)
 			require.NoError(t, err)
 			require.Equal(t, []int64{77}, persisted[0].GetPinIds())
 			require.Empty(t, persisted[0].GetPinExpireAtMs())
@@ -117,7 +118,7 @@ func TestReplicatedRestorePinSaveFailure(t *testing.T) {
 	mockey.PatchConvey("failed persistence cannot publish or lose a pin", t, func() {
 		m := NewReplicaSnapshotTestMeta(t)
 		require.NoError(t, m.SaveSnapshot(t.Context(), ReplicaSnapshotTestData()))
-		patch := mockey.Mock((*kvdatacoord.Catalog).SaveSnapshot).Return(merr.ErrServiceUnavailable).Build()
+		patch := mockey.Mock((*kvdatacoord.Catalog).Update).When(savesSnapshot).Return(merr.ErrServiceUnavailable).Build()
 		_, err := m.ensureRestorePin(t.Context(), 100, "snapshot", 77)
 		require.ErrorIs(t, err, merr.ErrServiceUnavailable)
 		pinned, err := m.HasActivePins(t.Context(), 100, "snapshot")

@@ -371,8 +371,9 @@ func TestLOBGCSnapshotManifestRevision(t *testing.T) {
 		},
 	})
 	require.NoError(t, err)
-	defer mockey.Mock((*kvcatalog.Catalog).ListSnapshots).Return([]*datapb.SnapshotInfo{info}, nil).Build().UnPatch()
-	sm, err := snapshot.NewSnapshotMeta(ctx, &kvcatalog.Catalog{}, cm)
+	catalog := kvcatalog.NewCatalog(meta.NewMetaMemoryKV(), "")
+	require.NoError(t, catalog.Update(ctx, metastore.SaveSnapshot(info)))
+	sm, err := snapshot.NewSnapshotMeta(ctx, catalog, cm)
 	require.NoError(t, err)
 	t.Cleanup(sm.Close)
 	pool := conc.NewPool[struct{}](1)
@@ -396,8 +397,6 @@ func TestLOBGCSnapshotManifestRevision(t *testing.T) {
 	require.FileExists(t, oldFile.Path)
 	require.NoFileExists(t, newFile.Path, "post-snapshot revision is also unreferenced by live segments")
 
-	defer mockey.Mock((*kvcatalog.Catalog).SaveSnapshot).Return(nil).Build().UnPatch()
-	defer mockey.Mock((*kvcatalog.Catalog).DropSnapshot).Return(nil).Build().UnPatch()
 	require.NoError(t, sm.DropSnapshot(ctx, 1, "before"))
 	gc.recycleUnusedLOBFiles(ctx)
 	require.NoFileExists(t, oldFile.Path)

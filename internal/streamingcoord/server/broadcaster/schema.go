@@ -10,8 +10,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
-	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 // SchemaTarget is a snapshot of the earliest unfinished durable schema
@@ -33,60 +31,14 @@ type SchemaTarget struct {
 // Read only the header: completed tasks need not have their bodies decoded
 // during recovery.
 func schemaTargetCollectionID(msg message.BroadcastMutableMessage) int64 {
-	switch msg.MessageTypeWithVersion() {
-	case message.MessageTypeCreateSnapshotV2:
-		if message.IsAckBarrier(msg) {
-			return message.MustAsBroadcastCreateSnapshotMessageV2(msg).Header().GetCollectionId()
-		}
-	case message.MessageTypeCreateCollectionV1:
-		return message.MustAsMutableCreateCollectionMessageV1(msg).Header().GetCollectionId()
-	case message.MessageTypeRestoreSnapshotV2:
-		return message.MustAsMutableRestoreSnapshotMessageV2(msg).Header().GetCollectionId()
-	case message.MessageTypeAlterCollectionV2:
-		alter, err := message.AsMutableAlterCollectionMessageV2(msg)
-		if err == nil && messageutil.IsSchemaChange(alter.Header()) {
-			return alter.Header().GetCollectionId()
-		}
+	if msg.MessageTypeWithVersion() != message.MessageTypeAlterCollectionV2 {
+		return 0
 	}
-	return 0
-}
-
-// A following DropPartition or Truncate on a fast replica shard must not
-// retire L0 before the earlier snapshot has assembled all shards. The same
-// ordered business ACKs protect collection creation and restore publication.
-func (i *schemaTaskIndex) checkShardPredecessors(msg message.ImmutableMessage) error {
-	var id int64
-	switch msg.MessageTypeWithVersion() {
-	case message.MessageTypeDropPartitionV1:
-		if msg.BroadcastHeader().AckMode == message.BroadcastAckModeNone {
-			return nil
-		}
-		id = message.MustAsImmutableDropPartitionMessageV1(msg).Header().GetCollectionId()
-	case message.MessageTypeTruncateCollectionV2:
-		id = message.MustAsImmutableTruncateCollectionMessageV2(msg).Header().GetCollectionId()
-	default:
-		return nil
+	alter, err := message.AsMutableAlterCollectionMessageV2(msg)
+	if err != nil || !messageutil.IsSchemaChange(alter.Header()) {
+		return 0
 	}
-	i.mu.RLock()
-	defer i.mu.RUnlock()
-	for _, ticks := range i.predecessors[id] {
-		if tick := ticks[msg.VChannel()]; tick != 0 && tick < msg.TimeTick() {
-			return merr.WrapErrServiceNotReadyMsg("collection %d has an earlier pending DDL on %s", id, msg.VChannel())
-		}
-	}
-	return nil
-}
-
-// businessAckTimeTicks excludes the control channel, including control-only
-// legacy Restores that do not create a collection.
-func (b *broadcastTask) businessAckTimeTicks() map[string]uint64 {
-	ticks := make(map[string]uint64)
-	for i, channel := range b.header().VChannels {
-		if tick := b.task.AckedCheckpoints[i].GetTimeTick(); !funcutil.IsControlChannel(channel) && tick != 0 {
-			ticks[channel] = tick
-		}
-	}
-	return ticks
+	return alter.Header().GetCollectionId()
 }
 
 // schemaTaskIndex contains only successfully persisted task snapshots. Code
@@ -98,9 +50,8 @@ func (b *broadcastTask) businessAckTimeTicks() map[string]uint64 {
 // earliest unfinished ID, including on secondaries with several pending ALTERs.
 // ACK arrival order and missing control-channel checkpoints do not change order.
 type schemaTaskIndex struct {
-	mu           sync.RWMutex
-	collections  map[int64]*collectionSchemaTasks
-	predecessors map[int64]map[uint64]map[string]uint64 // collection -> broadcast -> shard ACK
+	mu          sync.RWMutex
+	collections map[int64]*collectionSchemaTasks
 }
 
 type collectionSchemaTasks struct {
@@ -109,10 +60,7 @@ type collectionSchemaTasks struct {
 }
 
 func newSchemaTaskIndex() *schemaTaskIndex {
-	return &schemaTaskIndex{
-		collections:  make(map[int64]*collectionSchemaTasks),
-		predecessors: make(map[int64]map[uint64]map[string]uint64),
-	}
+	return &schemaTaskIndex{collections: make(map[int64]*collectionSchemaTasks)}
 }
 
 // update is called with the task lock held after a successful catalog save, or
@@ -120,29 +68,6 @@ func newSchemaTaskIndex() *schemaTaskIndex {
 func (i *schemaTaskIndex) update(task *broadcastTask) {
 	collectionID := task.schemaCollectionID
 	if collectionID == 0 {
-		return
-	}
-	if task.messageTypeWithVersion != message.MessageTypeAlterCollectionV2 {
-		var ticks map[string]uint64
-		if task.task.State == streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED {
-			ticks = task.businessAckTimeTicks()
-		}
-		i.mu.Lock()
-		defer i.mu.Unlock()
-		id := task.header().BroadcastID
-		pending := i.predecessors[collectionID]
-		if len(ticks) == 0 {
-			delete(pending, id)
-			if len(pending) == 0 {
-				delete(i.predecessors, collectionID)
-			}
-		} else {
-			if pending == nil {
-				pending = make(map[uint64]map[string]uint64)
-				i.predecessors[collectionID] = pending
-			}
-			pending[id] = ticks
-		}
 		return
 	}
 	snapshot := task.pendingSchemaTarget()
@@ -190,7 +115,7 @@ func (b *broadcastTask) pendingSchemaTarget() *SchemaTarget {
 		CollectionID: b.schemaCollectionID,
 		BroadcastID:  b.header().BroadcastID,
 		Schema:       b.schemaForTarget,
-		TimeTicks:    b.businessAckTimeTicks(),
+		TimeTicks:    businessAckTimeTicks(b),
 	}
 }
 

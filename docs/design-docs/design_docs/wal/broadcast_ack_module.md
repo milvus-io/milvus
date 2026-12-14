@@ -65,6 +65,17 @@ keys while keeping the same VChannel. Even an empty local ManualFlush behind a
 DropCollection on that VChannel waits for the Drop's consuming ACK. Coordinator
 resource keys still govern broadcast admission and callback scheduling.
 
+### Coordinator invariant
+
+Business ACKs persist each VChannel's local position in FIFO order. A later
+ACK can finish before an earlier task receives its slow shard or finishes
+AckAll. A snapshot can wait for an earlier Restore to publish the collection
+before pinning. It retains the selected version and files through AckAll.
+
+ControlChannel order and ResourceKey conflicts govern AckAll. It joins the
+durable shard results and publishes business metadata. This split applies on
+both primary and replica, even when their shard delivery schedules differ.
+
 ## 4. ACK execution and retry
 
 Preparing a frozen snapshot queues ready ACKs through bounded replay. Activation
@@ -260,6 +271,8 @@ retiring data. They visit only business channels from the persisted ACKs.
 DataCoord repeats selection under the segment writer locks shared with
 compaction, saves the changes to the catalog and then publishes them in
 memory. Retries preserve the original retirement time of dropped segments.
+Both DDLs record the earliest local invalidation on affected L0 batches,
+including compacted inputs. See [Snapshot selection](snapshot.md).
 
 Truncate passes each shard's own inclusive TimeTick to `DropSegmentsByTime`.
 `TruncateChannelByTime` compares the commit timestamp when present, otherwise
@@ -271,7 +284,7 @@ is still zero. Those members stay protected through publication or abort.
 After retirement, Truncate refreshes the DataView, waits for serving QueryView
 handoff and records the shard boundaries, clearing any legacy truncating property.
 
-DropPartition calls `NotifyDropPartition` for each business shard. It retires
+DropPartition passes each business shard’s TimeTick to `NotifyDropPartition`. It retires
 the entire target partition, including uncommitted imports, then marks it
 Dropping at the CChannel TimeTick, schedules its tombstone and expires caches.
 Legacy NONE tasks also use this AckAll path. Neither operation waits for WAL

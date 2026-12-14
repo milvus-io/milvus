@@ -315,6 +315,5 @@ which supersedes the deprecated `ack_sync_up` bool and supplies two-way Flush is
 
 BroadcastAck queues callbacks in VChannel order, with an independent CChannel
 lane. PChannel-level requests additionally order all local business shards. ACK
-RPC waiting/retry never holds a NodeScheduler worker. The coordinator performs
-shard effects in AckOnce and final collection effects in CChannel/ResourceKey
-order; see [Broadcast Ack](broadcast_ack_module.md).
+RPC waiting/retry never holds a NodeScheduler worker. The coordinator persists
+shard ACKs and runs AckAll in CChannel/ResourceKey order. See [Broadcast Ack](broadcast_ack_module.md).

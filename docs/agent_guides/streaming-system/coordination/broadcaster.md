@@ -316,6 +316,10 @@ upgrades auto compaction still honors `CollectionOnTruncatingKey` and AckAll
 clears that legacy property.
 
 BARRIER business copies pin the DataView before saving the ACK. Recovery must
-reacquire every recorded version for unfinished tasks, regardless of message
-type. Legacy checkpoints with no version retain only the original cut.
+reacquire each unfinished shard’s recorded version. CreateSnapshot can replay
+without the reader after a confirmed collection drop or publication of the same
+snapshot generation. Legacy checkpoints with no version retain only the original cut.
 See the [DataView pin and recovery contract](../../../design-docs/design_docs/wal/broadcast_ack_module.md#coordinator-dataview-pins).
+
+CreateSnapshot reads pinned StorageV3 bases and L0 at each local cut.
+See [Snapshot selection](../../../design-docs/design_docs/wal/snapshot.md).

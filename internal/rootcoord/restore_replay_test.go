@@ -20,8 +20,10 @@ import (
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/util/proxyutil"
 	qvresource "github.com/milvus-io/milvus/internal/views/coord/resource"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -116,7 +118,7 @@ func TestRestoreReplayDropCollection(t *testing.T) {
 }
 
 func TestRestoreReplayDropPartition(t *testing.T) {
-	for _, mode := range []message.BroadcastAckMode{message.BroadcastAckModeSyncUp, message.BroadcastAckModeNone} {
+	for _, mode := range []message.BroadcastAckMode{message.BroadcastAckModeBarrier, message.BroadcastAckModeSyncUp, message.BroadcastAckModeNone} {
 		t.Run(mode.String(), func(t *testing.T) {
 			mockey.PatchConvey("shard retirement and metadata commit both wait for publication", t, func() {
 				ctx := t.Context()
@@ -125,32 +127,23 @@ func TestRestoreReplayDropPartition(t *testing.T) {
 				raw := message.NewDropPartitionMessageBuilderV1().WithHeader(&message.DropPartitionMessageHeader{CollectionId: 100, PartitionId: 102}).
 					WithBody(&message.DropPartitionRequest{PartitionName: "p"}).
 					WithBroadcast(append(channels, control), message.OptBuildBroadcastAckMode(mode)).MustBuildBroadcast().WithBroadcastID(12)
-				once := func(ch string) error {
-					return cb.dropPartitionV1AckOnceCallback(ctx, message.AckResultDropPartitionMessageV1{
-						Message: message.MustAsImmutableDropPartitionMessageV1(replicatedShard(raw, ch, 201)),
-					})
-				}
+				dc, err := meta.NewMemoryMeta(t)
+				require.NoError(t, err)
 				all := message.BroadcastResultDropPartitionMessageV1{
 					Message: message.MustAsBroadcastDropPartitionMessageV1(replicatedShard(raw, control, 200).IntoBroadcastMutableMessage()),
 					Results: map[string]*message.AppendResult{control: {TimeTick: 200}, channels[0]: {TimeTick: 201}, channels[1]: {TimeTick: 202}},
 				}
-				dc, err := meta.NewMemoryMeta(t)
-				require.NoError(t, err)
 				for i, name := range channels {
 					require.NoError(t, dc.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
 						ID: int64(300 + i), CollectionID: 100, PartitionID: 102, InsertChannel: name, State: commonpb.SegmentState_Flushed, IsImporting: true,
 					})))
 				}
-				notify := mockey.Mock((*restoreReplayCoord).NotifyDropPartition).To(func(_ *restoreReplayCoord, ctx context.Context, ch string, id int64, partitions []int64) error {
+				notify := mockey.Mock((*restoreReplayCoord).NotifyDropPartition).To(func(_ *restoreReplayCoord, ctx context.Context, ch string, id int64, partitions []int64, tick uint64) error {
 					require.EqualValues(t, 100, id)
-					return dc.DropPartitionSegmentsInChannel(ctx, ch, partitions)
+					require.Contains(t, channels, ch)
+					require.Equal(t, all.Results[ch].TimeTick, tick)
+					return dc.DropPartitionSegmentsAt(ctx, ch, partitions, tick)
 				}).Build()
-				require.NoError(t, once(control))
-				if mode == message.BroadcastAckModeNone {
-					require.NoError(t, once(channels[0]))
-				} else {
-					require.ErrorIs(t, once(channels[0]), merr.ErrServiceNotReady)
-				}
 				require.ErrorIs(t, cb.dropPartitionV1AckCallback(ctx, all), merr.ErrServiceNotReady)
 				require.ErrorIs(t, mt.DropPartition(ctx, 100, 102, 200), merr.ErrServiceNotReady)
 				require.Zero(t, notify.Times())
@@ -158,15 +151,14 @@ func TestRestoreReplayDropPartition(t *testing.T) {
 				require.Equal(t, commonpb.SegmentState_Flushed, dc.GetSegment(ctx, 300).GetState())
 				require.NoError(t, dc.UpdateSegmentsInfo(ctx, meta.UpdateIsImporting(300, false), meta.UpdateIsImporting(301, false)))
 				require.NoError(t, cb.CompleteRestoreCollection(ctx, 100))
-				require.NoError(t, once(channels[0]))
-				if mode != message.BroadcastAckModeNone {
-					require.Equal(t, commonpb.SegmentState_Dropped, dc.GetSegment(ctx, 300).GetState())
+				// Even a versioned legacy checkpoint must retire its shard at AckAll.
+				if mode == message.BroadcastAckModeBarrier {
+					all.Results[channels[0]].AckDataVersion = &viewpb.DataVersion{CompactVersion: 1}
 				}
-				require.Equal(t, commonpb.SegmentState_Flushed, dc.GetSegment(ctx, 301).GetState())
-				// The second shard ACK was already persisted by an older binary.
-				for range 2 {
-					require.NoError(t, cb.dropPartitionV1AckCallback(ctx, all))
-				}
+				require.NoError(t, cb.dropPartitionV1AckCallback(ctx, all))
+				require.Equal(t, 2, notify.Times())
+				require.NoError(t, cb.dropPartitionV1AckCallback(ctx, all))
+				require.Equal(t, 4, notify.Times())
 				for _, id := range []int64{300, 301} {
 					require.Equal(t, commonpb.SegmentState_Dropped, dc.GetSegment(ctx, id).GetState())
 				}
@@ -179,7 +171,7 @@ func TestRestoreReplayDropPartition(t *testing.T) {
 }
 
 func TestRestoreReplayTruncate(t *testing.T) {
-	mockey.PatchConvey("the fast shard applies its original cut before the slow shard", t, func() {
+	mockey.PatchConvey("AckAll applies both local cuts after restore publication", t, func() {
 		ctx := t.Context()
 		cb, mt, channels := replaySnapshotRestoreTarget(t)
 		control := funcutil.GetControlChannel("replica")
@@ -205,6 +197,7 @@ func TestRestoreReplayTruncate(t *testing.T) {
 		}
 		drop := mockey.Mock((*restoreReplayCoord).DropSegmentsByTime).To(func(_ *restoreReplayCoord, ctx context.Context, id int64, cuts map[string]uint64) error {
 			require.EqualValues(t, 100, id)
+			require.Equal(t, map[string]uint64{channels[0]: 201, channels[1]: 202}, cuts)
 			for ch, cut := range cuts {
 				require.NoError(t, dc.TruncateChannelByTime(ctx, ch, cut))
 			}
@@ -212,20 +205,49 @@ func TestRestoreReplayTruncate(t *testing.T) {
 		}).Build()
 		refresh := mockey.Mock((*qvresource.Resources).Refresh).Return(nil).Build()
 		require.NoError(t, once(control, 200))
-		require.ErrorIs(t, once(channels[0], 201), merr.ErrServiceNotReady)
+		// The BARRIER's DataView pin checks publication before invoking AckOnce.
 		require.ErrorIs(t, cb.truncateCollectionV2AckCallback(ctx, all), merr.ErrServiceNotReady)
 		require.Zero(t, drop.Times()+refresh.Times())
 		require.NoError(t, cb.CompleteRestoreCollection(ctx, 100))
 		require.NoError(t, once(channels[0], 201))
+		require.Equal(t, "1", common.CloneKeyValuePairs(mt.collID2Meta[100].Properties).ToMap()[common.CollectionOnTruncatingKey])
+		require.Zero(t, drop.Times())
+		all.Results[channels[0]].AckDataVersion = &viewpb.DataVersion{CompactVersion: 1}
+		require.Equal(t, commonpb.SegmentState_Flushed, dc.GetSegment(ctx, 300).GetState())
+		require.NoError(t, cb.truncateCollectionV2AckCallback(ctx, all))
+		require.Equal(t, 1, drop.Times())
 		require.Equal(t, commonpb.SegmentState_Dropped, dc.GetSegment(ctx, 300).GetState())
-		require.Equal(t, commonpb.SegmentState_Flushed, dc.GetSegment(ctx, 301).GetState())
-		require.Equal(t, commonpb.SegmentState_Flushed, dc.GetSegment(ctx, 302).GetState())
-		require.NoError(t, once(channels[1], 202))
-		for range 2 {
-			require.NoError(t, cb.truncateCollectionV2AckCallback(ctx, all))
-		}
+		all.Results[channels[1]].AckDataVersion = &viewpb.DataVersion{CompactVersion: 2}
+		require.NoError(t, cb.truncateCollectionV2AckCallback(ctx, all))
+		require.Equal(t, 2, drop.Times())
 		require.Equal(t, commonpb.SegmentState_Dropped, dc.GetSegment(ctx, 301).GetState())
 		require.Equal(t, commonpb.SegmentState_Flushed, dc.GetSegment(ctx, 302).GetState())
 		require.EqualValues(t, 201, mt.collID2Meta[100].ShardInfos[channels[0]].LastTruncateTimeTick)
+		view, _ := mt.CollectionSource().GetCollection(100)
+		require.Equal(t, map[string]uint64{channels[0]: 201, channels[1]: 202}, view.LastTruncateTimeTicks)
+	})
+}
+
+func TestRestoreReplayLegacyReplicaTruncatePublication(t *testing.T) {
+	mockey.PatchConvey("SYNC_UP retains the compaction flag and waits for actual replica publication", t, func() {
+		ctx := t.Context()
+		cb, mt, channels := replaySnapshotRestoreTarget(t)
+		once := func(id int64) error {
+			raw := message.NewTruncateCollectionMessageBuilderV2().
+				WithHeader(&message.TruncateCollectionMessageHeader{CollectionId: id}).
+				WithBody(&message.TruncateCollectionMessageBody{}).
+				WithBroadcast(channels, message.OptBuildBroadcastAckSyncUp()).MustBuildBroadcast().WithBroadcastID(21)
+			return cb.truncateCollectionV2AckOnceCallback(ctx, message.AckResultTruncateCollectionMessageV2{
+				Message: message.MustAsImmutableTruncateCollectionMessageV2(replicatedShard(raw, channels[0], 201)),
+			})
+		}
+		drop := mockey.Mock((*restoreReplayCoord).DropSegmentsByTime).Return(nil).Build()
+		require.ErrorIs(t, once(101), merr.ErrServiceNotReady)
+		require.ErrorIs(t, once(100), merr.ErrServiceNotReady)
+		require.Zero(t, drop.Times())
+		require.NoError(t, cb.CompleteRestoreCollection(ctx, 100))
+		require.NoError(t, once(100))
+		require.Zero(t, drop.Times())
+		require.Equal(t, "1", common.CloneKeyValuePairs(mt.collID2Meta[100].Properties).ToMap()[common.CollectionOnTruncatingKey])
 	})
 }

@@ -61,12 +61,12 @@ See [Broadcast ACK module](broadcast_ack_module.md) for lane ordering and retry.
 
 ## DataView references
 
-CreateSnapshot, TruncateCollection and DropPartition select BARRIER on each business VChannel.
+CreateSnapshot selects BARRIER on each business VChannel.
 Every BARRIER business ACK pins a local DataView for the collection identified
 by its VChannel. Control copies and PChannel-level broadcasts skip pinning. The
 checkpoint persists the local version with the ACK. Retry after an uncertain
 save retains the same pin. MixCoord restores exact references before GC starts.
-Successful AckAll releases them before TOMBSTONE persistence. Each cluster
+Pins survive AckAll retries until TOMBSTONE is durable. Each cluster
 selects its own cuts and versions. CreateSnapshot AckAll reads the pinned StorageV3 bases
 and overlapping L0 inputs as described in [Snapshot selection](snapshot.md).
 

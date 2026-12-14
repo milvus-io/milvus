@@ -295,7 +295,7 @@ func TestCrossingSegmentWritesDoNotDeadlock(t *testing.T) {
 
 var shardRetirements = map[string]func(context.Context, *Meta) error{
 	"DropPartition": func(ctx context.Context, m *Meta) error {
-		return m.DropPartitionSegmentsInChannel(ctx, "ch-0", []int64{10})
+		return m.DropPartitionSegmentsAt(ctx, "ch-0", []int64{10}, 100)
 	},
 	"Truncate": func(ctx context.Context, m *Meta) error {
 		return m.TruncateChannelByTime(ctx, "ch-0", 100)
@@ -542,6 +542,58 @@ func TestDropPartitionAckAllRetiresUncommittedImports(t *testing.T) {
 	require.NoError(t, m.DropPartitionSegmentsInChannel(ctx, "ch-0", []int64{10}))
 	require.Equal(t, commonpb.SegmentState_Dropped, m.GetSegment(ctx, 1).GetState())
 	require.Equal(t, commonpb.SegmentState_Dropped, m.GetSegment(ctx, 2).GetState())
+}
+
+func TestSnapshotL0RetirementRecovery(t *testing.T) {
+	for name, retire := range shardRetirements {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			segments := make([]*datapb.SegmentInfo, 0, 6)
+			for id := int64(1); id <= 6; id++ {
+				s := flushedTestSegment(id, 10)
+				s.Level, s.Deltalogs, s.Binlogs = datapb.SegmentLevel_L0, s.Binlogs, nil
+				switch id {
+				case 2:
+					s.State, s.Compacted, s.DroppedAt = commonpb.SegmentState_Dropped, true, 7
+				case 3:
+					s.State = commonpb.SegmentState_Dropped
+				case 4:
+					s.InsertChannel = "other"
+				case 5:
+					s.IsImporting = true
+				case 6:
+					s.State = commonpb.SegmentState_Importing
+				}
+				segments = append(segments, s)
+			}
+			m, catalog := newSegmentLockTestMeta(t, segments...)
+			require.NoError(t, retire(ctx, m))
+			require.NoError(t, retire(ctx, m))
+			require.NoError(t, m.TruncateChannelByTime(ctx, "ch-0", 120))
+			require.EqualValues(t, 1, catalog.writes.Load(), "replay must preserve the first invalidation")
+			require.NoError(t, m.TruncateChannelByTime(ctx, "ch-0", 90))
+			require.EqualValues(t, 2, catalog.writes.Load(), "an earlier legacy cut wins")
+			stored, err := catalog.ListSegments(ctx, 100)
+			require.NoError(t, err)
+			require.Len(t, stored, len(segments))
+			for _, s := range stored {
+				require.NotEmpty(t, s.GetDeltalogs())
+				if s.ID <= 2 {
+					require.EqualValues(t, 90, s.GetL0InvalidatedAtTimetick())
+					require.Equal(t, commonpb.SegmentState_Dropped, s.State)
+				} else {
+					require.Zero(t, s.GetL0InvalidatedAtTimetick())
+				}
+				if s.ID == 2 {
+					require.EqualValues(t, 7, s.DroppedAt)
+					require.True(t, s.Compacted)
+				}
+				if s.ID == 4 {
+					require.Equal(t, commonpb.SegmentState_Flushed, s.State)
+				}
+			}
+		})
+	}
 }
 
 func TestDropPartitionRetirementScopeAndReplay(t *testing.T) {

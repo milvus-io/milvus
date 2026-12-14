@@ -512,6 +512,10 @@ message SegmentInfo {
   // Persisted atomically with manifest_path so crash recovery recognizes an applied
   // refresh patch even if a subsequent index or stats commit advances manifest_path.
   int64 last_external_refresh_job_id = 45;
+  // First TruncateCollection or DropPartition invalidating this L0 on its
+  // local insert_channel. Zero means no recorded DDL cut. Compaction alone
+  // does not invalidate deletes needed by an older manifest.
+  uint64 l0_invalidated_at_timetick = 46;
 }
 
 // Completed index inventory. File ownership remains in the pinned manifest.

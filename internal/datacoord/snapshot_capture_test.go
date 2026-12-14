@@ -71,14 +71,14 @@ func TestSnapshotPartitionDropIsShardLocal(t *testing.T) {
 	for id, ch := range map[int64]string{1: "v1", 2: "v2"} {
 		require.NoError(t, m.AddSegment(t.Context(), meta.NewSegmentInfo(&datapb.SegmentInfo{ID: id, CollectionID: 100, PartitionID: 7, InsertChannel: ch, State: commonpb.SegmentState_Flushed})))
 	}
-	require.NoError(t, server.NotifyDropPartition(t.Context(), "v1", 100, []int64{7}))
+	require.NoError(t, server.NotifyDropPartition(t.Context(), "v1", 100, []int64{7}, 100))
 	require.Equal(t, commonpb.SegmentState_Dropped, m.GetSegment(t.Context(), 1).GetState())
 	require.Equal(t, commonpb.SegmentState_Flushed, m.GetSegment(t.Context(), 2).GetState(), "another shard may still be capturing its earlier snapshot")
-	require.NoError(t, server.NotifyDropPartition(t.Context(), "v1", 100, []int64{7}))
-	require.NoError(t, server.NotifyDropPartition(t.Context(), "v2", 100, []int64{7}))
+	require.NoError(t, server.NotifyDropPartition(t.Context(), "v1", 100, []int64{7}, 100))
+	require.NoError(t, server.NotifyDropPartition(t.Context(), "v2", 100, []int64{7}, 100))
 	require.Equal(t, commonpb.SegmentState_Dropped, m.GetSegment(t.Context(), 2).GetState())
 	server.UpdateStateCode(commonpb.StateCode_Abnormal)
-	require.Error(t, server.NotifyDropPartition(t.Context(), "v1", 100, []int64{7}))
+	require.Error(t, server.NotifyDropPartition(t.Context(), "v1", 100, []int64{7}, 100))
 }
 
 func TestSnapshotRecipeExcludesDroppingPartitions(t *testing.T) {

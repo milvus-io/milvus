@@ -15,7 +15,7 @@ All broadcast messages implicitly carry **SharedCluster** via the Broadcaster.
 | CreateIndex | Broadcast: CChannel | No | SharedDBName + ExclusiveCollectionName |
 | AlterIndex | Broadcast: CChannel | No | SharedDBName + ExclusiveCollectionName |
 | DropIndex | Broadcast: CChannel | No | SharedDBName + ExclusiveCollectionName |
-| CreateSnapshot | Broadcast: All Collection VChannels + CChannel (AckSyncUp) | Yes | SharedDBName + ExclusiveCollectionName + ExclusiveSnapshotName |
+| CreateSnapshot | Broadcast: All Collection VChannels + CChannel (BARRIER) | Yes | SharedDBName + ExclusiveCollectionName + ExclusiveSnapshotName |
 | DropSnapshot | Broadcast: CChannel | No | ExclusiveSnapshotName |
 | RestoreSnapshot | Broadcast: target VChannels + CChannel (AckSyncUp); legacy CChannel-only | Yes for target creation | SharedDBName + ExclusiveCollectionName + SharedSnapshotName (local source) |
 | DropSnapshotsByCollection | Broadcast: CChannel | No | SharedDBName + SharedCollectionName |
@@ -41,7 +41,7 @@ All broadcast messages implicitly carry **SharedCluster** via the Broadcaster.
 - **TruncateCollection**: Flushes earlier growing segments. Compaction checks the broadcaster for active truncates. There is no AckOnce callback. AckAll retires the prefix through each business VChannel's saved local WAL timestamp, waits for QueryView handoff and records each shard's boundary.
 - **CreatePartition** / **DropPartition**: Creates or drops a partition. DropPartition seals and flushes all earlier growing segments of the collection on each VChannel. AckAll retires only the requested partition on each business shard and marks the partition Dropping.
 - **CreateIndex** / **AlterIndex** / **DropIndex**: Manages indexes on a collection's field. CChannel-only.
-- **CreateSnapshot**: Broadcasts to all collection VChannels plus CChannel with AckSyncUp. The primary allocates SnapshotID before broadcast; replicas reuse it while generating their own local storage snapshot. Flushes earlier L1/L0 data and uses each receiving business channel's message position as the snapshot cut. A callback waits for an earlier asynchronous Restore to make the collection available.
+- **CreateSnapshot**: Broadcasts to all collection VChannels plus CChannel with BARRIER. The primary allocates SnapshotID before broadcast; replicas reuse it while generating their own local storage snapshot. Flushes earlier L1/L0 data and uses each receiving business channel's message position as the snapshot cut. A callback waits for an earlier asynchronous Restore to make the collection available.
 - **RestoreSnapshot**: New messages carry the primary's collection, partition, index and Job IDs. Replicas remap the embedded creation channels and install the source pin locally before starting their own copy Job. Collections become available after local restore publication. Empty legacy bodies restore into an already-created target.
 - **DropSnapshot** / **DropSnapshotsByCollection**: CChannel-only snapshot deletion. A replicated DropSnapshot retries while an earlier local restore still holds the source pin.
 - **Import**: Initiates a bulk import job for a collection through its broadcast callback; CChannel is excluded from the job's data-channel list.

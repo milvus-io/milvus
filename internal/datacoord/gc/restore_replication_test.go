@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -46,7 +47,7 @@ import (
 func TestReplicatedSnapshotPendingGCDoesNotDeletePublishedRetry(t *testing.T) {
 	m := snapshot.NewReplicaSnapshotTestMeta(t)
 	stale := &datapb.SnapshotInfo{Id: 9001, CollectionId: 100, Name: "snapshot", State: datapb.SnapshotState_SnapshotStatePending}
-	require.NoError(t, snapshot.SnapshotCatalogForTest(m).SaveSnapshot(t.Context(), stale))
+	require.NoError(t, snapshot.SnapshotCatalogForTest(m).Update(t.Context(), metastore.SaveSnapshot(stale)))
 	// The GC list captured stale before the callback retried and committed.
 	require.NoError(t, m.SaveSnapshot(t.Context(), snapshot.ReplicaSnapshotTestData()))
 	gc := &GarbageCollector{Meta: meta.NewEmptyTestMeta(), Option: GcOption{SnapshotMeta: m, Cli: nil}}
@@ -56,7 +57,7 @@ func TestReplicatedSnapshotPendingGCDoesNotDeletePublishedRetry(t *testing.T) {
 	data, err := m.ReadSnapshotData(t.Context(), 100, "snapshot", false)
 	require.NoError(t, err)
 	require.EqualValues(t, 9001, data.SnapshotInfo.GetId())
-	persisted, err := snapshot.SnapshotCatalogForTest(m).ListSnapshots(t.Context())
+	persisted, err := metastore.ListValues[*datapb.SnapshotInfo](t.Context(), snapshot.SnapshotCatalogForTest(m), metastore.SnapshotType, nil)
 	require.NoError(t, err)
 	require.Len(t, persisted, 1)
 	require.Equal(t, datapb.SnapshotState_SnapshotStateCommitted, persisted[0].GetState())
@@ -69,7 +70,7 @@ func TestReplicatedSnapshotPendingGCRetry(t *testing.T) {
 				m := snapshot.NewReplicaSnapshotTestMeta(t)
 				cli := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
 				pending := &datapb.SnapshotInfo{Id: 9001, CollectionId: 100, Name: "snapshot", State: datapb.SnapshotState_SnapshotStatePending}
-				require.NoError(t, snapshot.SnapshotCatalogForTest(m).SaveSnapshot(t.Context(), pending))
+				require.NoError(t, snapshot.SnapshotCatalogForTest(m).Update(t.Context(), metastore.SaveSnapshot(pending)))
 				manifestDir, metadataPath := snapshotstorage.GetSnapshotPaths(cli.RootPath(), 100, 9001)
 				require.NoError(t, cli.Write(t.Context(), manifestDir+"segment.avro", []byte("manifest")))
 				require.NoError(t, cli.Write(t.Context(), metadataPath, []byte("metadata")))
@@ -80,13 +81,16 @@ func TestReplicatedSnapshotPendingGCRetry(t *testing.T) {
 				case "metadata":
 					patch = mockey.Mock((*storage.LocalChunkManager).Remove).Return(merr.ErrServiceUnavailable).Build()
 				case "catalog":
-					patch = mockey.Mock((*kvdatacoord.Catalog).DropSnapshot).Return(merr.ErrServiceUnavailable).Build()
+					patch = mockey.Mock((*kvdatacoord.Catalog).Update).When(func(_ context.Context, actions ...metastore.UpdateAction) bool {
+						_, ok := actions[0].Entry.(*datapb.SnapshotInfo)
+						return ok && actions[0].Type == metastore.ActionDelete
+					}).Return(merr.ErrServiceUnavailable).Build()
 				}
 				gc := &GarbageCollector{Meta: meta.NewEmptyTestMeta(), Option: GcOption{SnapshotMeta: m, Cli: cli}}
 				// Exercise the real sweep as well as retrying the failed entry.
 				mockey.Mock((*snapshot.SnapshotMeta).GetPendingSnapshots).Return([]*datapb.SnapshotInfo{pending}, nil).Build()
 				gc.recycleSnapshots(t.Context(), nil)
-				persisted, err := snapshot.SnapshotCatalogForTest(m).ListSnapshots(t.Context())
+				persisted, err := metastore.ListValues[*datapb.SnapshotInfo](t.Context(), snapshot.SnapshotCatalogForTest(m), metastore.SnapshotType, nil)
 				require.NoError(t, err)
 				if patch != nil {
 					require.Len(t, persisted, 1, "failed cleanup must retain its durable retry record")
@@ -97,7 +101,7 @@ func TestReplicatedSnapshotPendingGCRetry(t *testing.T) {
 				} else {
 					require.Empty(t, persisted)
 				}
-				persisted, err = snapshot.SnapshotCatalogForTest(m).ListSnapshots(t.Context())
+				persisted, err = metastore.ListValues[*datapb.SnapshotInfo](t.Context(), snapshot.SnapshotCatalogForTest(m), metastore.SnapshotType, nil)
 				require.NoError(t, err)
 				require.Empty(t, persisted)
 				exists, err := cli.Exist(t.Context(), metadataPath)
@@ -130,7 +134,7 @@ func TestRestoreTargetSurvivesGCWhilePublicationRetries(t *testing.T) {
 	_, err = snapshot.EnsureRestorePinByIDForTest(snapshots, ctx, 100, "snapshot", 42, 9001)
 	require.NoError(t, err)
 
-	views := dataview.NewManager(m.Catalog.(dataview.Catalog), nil)
+	views := dataview.NewManager(m.Catalog, nil)
 	m.DataViewManager = views
 	_, err = views.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{CollectionID: 200, VChannels: []string{"p_200v0"}})
 	require.NoError(t, err)
@@ -156,9 +160,10 @@ func TestRestoreTargetSurvivesGCWhilePublicationRetries(t *testing.T) {
 	defer mockey.Mock((*restoreGCTarget).IsCollectionDropped).Return(false, nil).Build().UnPatch()
 	defer mockey.Mock((*restoreGCTarget).CompleteRestoreCollection).Return(nil).Build().UnPatch()
 	checker := &copysegment.Checker{Ctx: ctx, Meta: m, CopyMeta: copies, CollectionRestorer: &restoreGCTarget{}}
-	fail := mockey.Mock((*kvdatacoord.Catalog).SaveCopySegmentJob).When(
-		func(_ *kvdatacoord.Catalog, _ context.Context, j *datapb.CopySegmentJob) bool {
-			return j.GetState() == datapb.CopySegmentJobState_CopySegmentJobCompleted
+	fail := mockey.Mock((*kvdatacoord.Catalog).Update).When(
+		func(_ context.Context, actions ...metastore.UpdateAction) bool {
+			job, ok := actions[0].Entry.(*datapb.CopySegmentJob)
+			return ok && job.GetState() == datapb.CopySegmentJobState_CopySegmentJobCompleted
 		}).Return(merr.ErrServiceUnavailable).Build()
 	copysegment.CheckCopyingJobForTest(checker, job)
 	assert.Equal(t, 1, fail.MockTimes())
@@ -230,12 +235,12 @@ func TestRestoreCollectionGCUsesLifecycleState(t *testing.T) {
 			m.AddCollection(&meta.CollectionInfo{ID: 100, State: state})
 			m.Segments = meta.NewSegmentsInfo(m.MetaStore)
 			channel := "pchan_100v0"
-			require.NoError(t, catalog.SaveChannelCheckpoint(t.Context(), channel, &msgpb.MsgPosition{ChannelName: channel, Timestamp: 123}))
+			require.NoError(t, catalog.Update(t.Context(), metastore.SaveChannelCheckpoint(channel, &msgpb.MsgPosition{ChannelName: channel, Timestamp: 123})))
 			collector := NewGarbageCollector(m, meta.NewMockHandlerWithMeta(m), GcTestDomainOption(&snapshot.SnapshotTestMetas{SnapshotMeta: snapshots}, GcOption{}))
 			collector.recycleSnapshots(t.Context(), nil)
 			collector.RecycleChannelCPMeta(t.Context(), nil)
 			_, snapshotRetained := snapshots.SnapshotID2Info.Get(int64(9001))
-			checkpoints, err := catalog.ListChannelCheckpoint(t.Context())
+			checkpoints, err := metastore.ListChannelCheckpoints(t.Context(), catalog)
 			require.NoError(t, err)
 			if state == etcdpb.CollectionState_CollectionDropping {
 				require.False(t, snapshotRetained)

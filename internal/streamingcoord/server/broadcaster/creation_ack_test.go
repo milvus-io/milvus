@@ -25,9 +25,14 @@ func TestShardAckAdvancesIndependentlyOfReplicatedAckAll(t *testing.T) {
 	header := &message.CreateCollectionMessageHeader{CollectionId: 1}
 	body := &message.CreateCollectionRequest{CollectionID: 1, VirtualChannelNames: []string{fast, slow}}
 	for _, creation := range []message.BroadcastMutableMessage{
+		message.NewCreateSnapshotMessageBuilderV2().WithHeader(&message.CreateSnapshotMessageHeader{CollectionId: 1, SnapshotId: 2}).WithBody(&message.CreateSnapshotMessageBody{}).
+			WithBroadcast(channels, message.OptBuildBroadcastAckBarrier()).MustBuildBroadcast(),
 		message.NewCreateIndexMessageBuilderV2().WithHeader(&message.CreateIndexMessageHeader{CollectionId: 1}).WithBody(&message.CreateIndexMessageBody{}).
 			WithBroadcast(channels, message.OptBuildBroadcastAckBarrier()).MustBuildBroadcast(),
 		message.NewCreateCollectionMessageBuilderV1().WithHeader(header).WithBody(body).
+			WithBroadcast(channels, message.OptBuildBroadcastAckSyncUp()).MustBuildBroadcast(),
+		message.NewRestoreSnapshotMessageBuilderV2().WithHeader(&message.RestoreSnapshotMessageHeader{CollectionId: 1}).
+			WithBody(&message.RestoreSnapshotMessageBody{CollectionHeader: header, Collection: body}).
 			WithBroadcast(channels, message.OptBuildBroadcastAckSyncUp()).MustBuildBroadcast(),
 	} {
 		t.Run(creation.MessageType().String(), func(t *testing.T) {

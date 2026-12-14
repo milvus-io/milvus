@@ -63,10 +63,29 @@ Let A be the shard's pinned `CompactedTransformStartAfterTimeTick`. Include L0
 deltalogs starting before the local cut whose effective end exceeds A or is
 unknown. Import commit timestamps override physical positions. The WAL barrier
 separates the suffix. A batch may overlap deletes already in a base manifest.
-Keep compacted L0 inputs even after retirement. Exclude unpublished imports,
-ordinary dropped inputs and partitions outside the snapshot, and retain
-all-partition deletes. On replicas, subsequent DropPartition and Truncate
-shard ACKs wait for earlier acknowledged snapshots on that shard to finish.
+Keep compacted L0 inputs even after retirement. Exclude unpublished imports
+and partitions outside the snapshot, and retain all-partition deletes.
+
+TruncateCollection and DropPartition retire segments in ordered AckAll.
+SegmentMeta persists the earliest local WAL invalidation TimeTick
+in `l0_invalidated_at_timetick` with the drop, including for already compacted
+L0. A batch with that marker is eligible only for cuts strictly before it.
+A replay cannot move the marker forward or reset the physical GC timestamp.
+Zero retains the historical rule that only compacted Dropped batches can
+contribute. An ordinary previously dropped batch never gains a new interval.
+The marker and the cut belong to the same original local VChannel. Source
+replication ticks and wall-clock DroppedAt do not order them.
+
+A DropPartition ACK can predate shard retirement. Its callback runs
+after earlier snapshots in AckAll order. A later snapshot may already have
+pinned the stale projection. It excludes partitions confirmed Dropping in
+the ordered collection metadata, and still fails on an unexplained missing
+partition. Similarly, a Truncate ACK can precede shard retirement.
+The collection view carries the last completed Truncate TimeTick for each
+VChannel from RootCoord’s persisted ShardInfos. Snapshot excludes dropped
+bases and compacted L0 entirely within that local prefix, including older
+inputs without an invalidation marker. A later Truncate cannot advance
+this metadata until the snapshot has completed.
 
 The [task reservation](broadcast_gc_assertion.md) protects segment metadata and
 files until durable snapshot references take ownership. An uncertain checkpoint
@@ -95,21 +114,17 @@ expiry must obey the existing retention/replication contract.
 
 ## Replica operations after Restore
 
-A fast business channel can reach DropPartition or Truncate before the
-creation callback has registered the collection. The channel's ordered ACKs
-already include its CreateCollection or Restore checkpoint. The broadcaster
-indexes those durable replica checkpoints by collection ID, broadcast ID and channel, and
-rebuilds the index before accepting ACKs on recovery. A later shard ACK
-retries until the creation callback has durably completed. Control-only
-legacy Restores have no such checkpoint.
+A fast business channel can reach a destructive DDL before CreateCollection
+or Restore has registered the collection. BARRIER preparation retries until
+the local collection is Created and a DataView can be published. This also
+covers the asynchronous copy phase in CollectionRestoring. Truncate guards
+compaction in AckOnce. Both DDLs check restore state in ordered AckAll. CommitImport uses
+the local Job's preparation and commit state. None of these checks inspects
+another task's ACKs or waits for its TOMBSTONE.
 
-The shard callback reads collection state **after** that check. Registration
-can leave the target in `CollectionRestoring` while the copy job runs.
-DropPartition and Truncate then retry before retiring shard data. Their final
-callbacks reconcile older persisted shard ACKs by partition ID or per-channel
-cut. DropCollection, DropIndex and normal Import also wait for publication
-before their first destructive action or job creation. A replay after an
-actual collection removal can still finish its idempotent cleanup.
+The shard can then advance while other tasks still have outstanding final
+callbacks. The broadcaster keeps only the pending schema ALTER index for
+schema readers. See [retirement and replay](broadcast_ack_module.md#truncate-and-partition-drop).
 
 ## Validation
 
