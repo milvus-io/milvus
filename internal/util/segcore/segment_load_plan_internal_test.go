@@ -184,7 +184,7 @@ func TestPreparedPlanNativeResourceProfile(t *testing.T) {
 		}
 	})
 	t.Run("native preparation excludes companion costs", func(t *testing.T) {
-		patch := mockey.Mock(loadresource.EstimateAncillaryLoadingResource).To(func(_ *schemapb.CollectionSchema, _ *querypb.SegmentLoadInfo) loadresource.SegmentResourceUsage {
+		patch := mockey.Mock(loadresource.EstimateAncillaryLoadingResource).To(func(_ *schemapb.CollectionSchema, _ *querypb.SegmentLoadInfo, _ uint64) loadresource.SegmentResourceUsage {
 			t.Fatal("native preparation must not scan companion metadata")
 			return loadresource.SegmentResourceUsage{}
 		}).Build()

@@ -35,6 +35,12 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/logutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/stage"
+)
+
+var (
+	segmentReserve   = stage.New("queryNode", "segment_load", "reserve")
+	segmentUnreserve = stage.New("queryNode", "segment_load", "release_reservation")
 )
 
 // segmentLoadPacer owns admission and immutable in-flight resource snapshots.
@@ -65,13 +71,22 @@ type loadResourceRecord struct {
 // loadAdmission identifies one successful admission, independent of
 // the native plan's lifetime. Cache reservations use the acquisition-time policy.
 type loadAdmission struct {
+	timing *PhysicalLoadTiming
 	pacer  *segmentLoadPacer
 	record loadResourceRecord
 	once   sync.Once
 }
 
 func (r *loadAdmission) Release() {
-	r.once.Do(func() { r.pacer.release(r) })
+	r.once.Do(func() {
+		start := time.Now()
+		r.pacer.release(r)
+		elapsed := time.Since(start)
+		segmentUnreserve.Observe(elapsed, stage.Success)
+		if r.timing != nil {
+			r.timing.ReleaseResource = elapsed
+		}
+	})
 }
 
 // Saturation must reject an overflowing estimate rather than wrap below a limit.

@@ -15,14 +15,14 @@ The existing `segment_load/total` outcome follows the same rule.
 
 ```text
 segment_load_attempt.total
-├── reserve_resource
 ├── physical_load
 │   ├── new_segment
 │   │   └── existing segcore conversion/marshal/NewSegment timers
 │   │       └── manifest_create (its own manifest-call population)
 │   ├── load_segment
+│   │   ├── reserve_resource
 │   │   └── sealed_load
-│   │       ├── sealed_prepare: StartLoadData + separateLoadInfoV2 + preparation
+│   │       ├── sealed_prepare: sealed data preparation
 │   │       │   └── manifest_preload
 │   │       ├── load_pool_queue: Go pool submission → worker entry
 │   │       ├── local_segment_load
@@ -31,13 +31,19 @@ segment_load_attempt.total
 │   │       │       └── manifest_postsync
 │   │       └── sealed_post_load: field index bookkeeping + patchEntryNumber
 │   ├── delta_logs
-│   └── pk_candidate
-├── release_resource
-└── on_loaded: read-state preparation for the view
+│   ├── pk_candidate
+│   └── release_resource
+└── on_loaded: read-state preparation on a reused base
+    ├── reserve_resource
+    └── release_resource
 ```
 
 `physical_load` and its children are reached only when no loaded base of the
-segment can be reused for the requested read.
+segment can be reused for the requested read. The first read is part of
+`physical_load`. Reserve and release measure the single combined admission
+inside the selected branch. A new L0 uses the private read plan directly
+inside `physical_load`. An empty demand skips both measurements. PK loading
+can overlap sealed execution after admission.
 
 Parent stages include children. Small unlisted wrapper, logging and cleanup
 intervals remain in their parents; these Go stages are not an exact partition.

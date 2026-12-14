@@ -41,10 +41,11 @@ type qvPKCandidateSegment interface {
 }
 
 type qvSegmentLoader interface {
-	PrepareReadState(ctx context.Context, segment *segments.LocalSegment, reuse segments.ReadState, info *querypb.SegmentLoadInfo, collection *segments.Collection) (segments.ReadState, error)
+	PinInitialReadState(ctx context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo, collection *segments.Collection) (segments.ReadState, error)
+	PrepareReadState(ctx context.Context, segment qvLoadedSegment, reuse segments.ReadState, info *querypb.SegmentLoadInfo, collection *segments.Collection, loadPK func(lazy bool) error) (segments.ReadState, error)
 	NewSegment(ctx context.Context, collection qnview.CollectionRuntime, info *querypb.SegmentLoadInfo) (qvLoadedSegment, error)
-	LoadSegment(ctx context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo) (segments.LoadResourceReservation, error)
+	LoadSegment(ctx context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo, startPK func(lazy bool)) (segments.LoadResourceReservation, error)
 	LoadDeltaLogs(ctx context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo) error
-	LoadPKCandidate(ctx context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo) error
+	LoadPKCandidate(ctx context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo, lazy bool) error
 	FinalizeLoad(segment qvLoadedSegment) error
 }

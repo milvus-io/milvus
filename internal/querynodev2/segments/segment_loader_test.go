@@ -43,6 +43,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/bloomfilter"
 	"github.com/milvus-io/milvus/internal/util/initcore"
+	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -377,7 +378,7 @@ func (suite *SegmentLoaderSuite) loadSealed(ctx context.Context, infos ...*query
 			return nil, err
 		}
 		suite.T().Cleanup(func() { seg.Release(ctx) })
-		reservation, err := suite.loader.LoadSegment(ctx, seg, prepared)
+		reservation, err := suite.loader.LoadSegment(ctx, seg, prepared, nil)
 		if reservation != nil {
 			reservation.Release()
 		}
@@ -604,7 +605,7 @@ func (suite *SegmentLoaderSuite) TestLoadBloomFilter() {
 		})
 	}
 
-	bfs, err := suite.loader.LoadBloomFilterSetWithSchema(ctx, suite.schema, loadInfos...)
+	bfs, err := suite.loader.LoadBloomFilterSetWithSchema(ctx, suite.schema, false, loadInfos...)
 	suite.NoError(err)
 
 	for _, bf := range bfs {
@@ -646,7 +647,7 @@ func TestLoadSealedBloomFilterOnDemand(t *testing.T) {
 			Binlogs: []*datapb.Binlog{{LogPath: path}},
 		}},
 	}
-	bfs, err := loader.LoadBloomFilterSetWithSchema(ctx, schema, info)
+	bfs, err := loader.LoadBloomFilterSetWithSchema(ctx, schema, true, info)
 	require.NoError(t, err)
 	require.Len(t, bfs, 1)
 	t.Cleanup(bfs[0].Refund)
@@ -659,6 +660,31 @@ func TestLoadSealedBloomFilterOnDemand(t *testing.T) {
 	require.Eventually(t, bfs[0].PkCandidateExist, 5*time.Second, time.Millisecond)
 	require.Equal(t, []bool{true, false}, bfs[0].BatchPkExist(storage.NewBatchLocationsCache(
 		[]storage.PrimaryKey{pk, storage.NewInt64PrimaryKey(43)})))
+}
+
+func TestLoaderSingleAdmissionManifestPK(t *testing.T) {
+	loader := newResourceTestLoader(t, true)
+	dir := t.TempDir()
+	config := &indexpb.StorageConfig{StorageType: "local", RootPath: dir}
+	schema := mock_segcore.GenTestCollectionSchema("sealed-stats", schemapb.DataType_Int64, false)
+	key := fmt.Sprintf("bloom_filter.%d", GetPkField(schema).GetFieldID())
+	pointer, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(dir, packed.ManifestEarliest), config,
+		&packed.ManifestUpdates{Stats: []packed.StatEntry{{Key: key, Files: []string{filepath.Join(dir, "_stats", key, "100")}, Metadata: map[string]string{"memory_size": "37"}}}})
+	require.NoError(t, err)
+	manifest, err := packed.OpenLoadManifest(t.Context(), pointer, config)
+	require.NoError(t, err)
+	defer manifest.Close()
+	ctx := packed.WithLoadManifest(t.Context(), manifest)
+	info := &querypb.SegmentLoadInfo{SegmentID: 1, StorageVersion: storage.StorageV3, ManifestPath: pointer}
+	reserve := mockey.Mock(tryReserveLoadingResource).Return(true).Build()
+	defer reserve.UnPatch()
+	defer mockey.Mock(releaseLoadingResource).Return().Build().UnPatch()
+	a, err := loader.admitNativePlan(ctx, schema, info, &segcore.SegmentLoadPlan{}, eagerPK)
+	require.NoError(t, err)
+	require.NotNil(t, a)
+	defer a.Release()
+	require.EqualValues(t, 74, loader.pacer.reserved.MemorySize)
+	require.Equal(t, 1, reserve.Times())
 }
 
 func TestLazyBloomFilterUsesPreparedV3Manifest(t *testing.T) {
@@ -683,7 +709,7 @@ func TestLazyBloomFilterUsesPreparedV3Manifest(t *testing.T) {
 	require.NoError(t, err)
 	cm := storage.NewLocalChunkManager()
 	loader := &segmentLoader{cm: cm}
-	bfs, err := loader.LoadBloomFilterSetWithSchema(packed.WithLoadManifest(ctx, manifest), schema,
+	bfs, err := loader.LoadBloomFilterSetWithSchema(packed.WithLoadManifest(ctx, manifest), schema, true,
 		&querypb.SegmentLoadInfo{SegmentID: 1, StorageVersion: storage.StorageV3, ManifestPath: pointer})
 	manifest.Close()
 	require.NoError(t, err)
@@ -774,7 +800,7 @@ func TestReleasedV3BloomLoadsFreeWorkersForV2(t *testing.T) {
 	require.NoError(t, writer.GenerateByData(pkFieldID, schemapb.DataType_Int64, &storage.Int64FieldData{Data: []int64{42}}))
 	require.NoError(t, cm.Write(t.Context(), statsPath, writer.GetBuffer()))
 	loader := &segmentLoader{cm: cm}
-	bfs, err := loader.LoadBloomFilterSetWithSchema(t.Context(), schema, infos...)
+	bfs, err := loader.LoadBloomFilterSetWithSchema(t.Context(), schema, true, infos...)
 	require.NoError(t, err)
 	for _, bf := range bfs {
 		t.Cleanup(bf.Refund)
@@ -851,7 +877,7 @@ func (suite *SegmentLoaderSuite) TestLoadWithoutBloomFilter() {
 	suite.Len(segments, 1)
 	suite.False(segments[0].PkCandidateExist())
 
-	bfs, err := suite.loader.LoadBloomFilterSetWithSchema(ctx, suite.schema, loadInfo)
+	bfs, err := suite.loader.LoadBloomFilterSetWithSchema(ctx, suite.schema, false, loadInfo)
 	suite.NoError(err)
 	suite.NotNil(bfs)
 	suite.Len(bfs, 1)
@@ -1186,7 +1212,7 @@ func (suite *SegmentLoaderSuite) TestLoadBloomFilterSetExternalRealPKUsesExterna
 		}).Build()
 	defer patchRead.UnPatch()
 
-	bfs, err := suite.loader.LoadBloomFilterSetWithSchema(ctx, suite.schema, loadInfo)
+	bfs, err := suite.loader.LoadBloomFilterSetWithSchema(ctx, suite.schema, false, loadInfo)
 
 	suite.NoError(err)
 	suite.Len(bfs, 1)
@@ -1213,7 +1239,7 @@ func (suite *SegmentLoaderSuite) TestLoadBloomFilterSetExternalRealPKIgnoresBloo
 		}).Build()
 	defer patchRead.UnPatch()
 
-	bfs, err := suite.loader.LoadBloomFilterSetWithSchema(ctx, suite.schema, loadInfo)
+	bfs, err := suite.loader.LoadBloomFilterSetWithSchema(ctx, suite.schema, false, loadInfo)
 
 	suite.NoError(err)
 	suite.Len(bfs, 1)
@@ -1500,7 +1526,7 @@ func TestConfigureUseTakeForOutput(t *testing.T) {
 	})
 }
 
-func (suite *SegmentLoaderDetailSuite) TestReserveAncillaryLoadResource() {
+func (suite *SegmentLoaderDetailSuite) TestAdmitPlanWithDeltaLogs() {
 	loadInfo := &querypb.SegmentLoadInfo{
 		SegmentID:    100,
 		CollectionID: suite.collectionID,
@@ -1520,7 +1546,7 @@ func (suite *SegmentLoaderDetailSuite) TestReserveAncillaryLoadResource() {
 		paramtable.Get().Save(paramtable.Get().QueryNodeCfg.DeltaDataExpansionRate.Key, "50")
 		defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.DeltaDataExpansionRate.Key)
 
-		resource, err := suite.loader.ReserveAncillaryLoadResourceWithSchema(context.Background(), nil, loadInfo)
+		resource, err := suite.loader.admitNativePlan(context.Background(), nil, loadInfo, &segcore.SegmentLoadPlan{}, skipPK)
 		suite.Require().NoError(err)
 		defer resource.Release()
 		suite.EqualValues(1100000, suite.loader.pacer.reserved.MemorySize)
@@ -1545,7 +1571,7 @@ func (suite *SegmentLoaderDetailSuite) TestReserveAncillaryLoadResource() {
 			DiskSize:   20,
 		})
 
-		resource, err := suite.loader.ReserveAncillaryLoadResourceWithSchema(context.Background(), nil, loadInfo)
+		resource, err := suite.loader.admitNativePlan(context.Background(), nil, loadInfo, &segcore.SegmentLoadPlan{}, skipPK)
 		suite.Require().NoError(err)
 		defer resource.Release()
 		suite.EqualValues(44010, suite.loader.pacer.reserved.MemorySize)
@@ -2146,8 +2172,8 @@ func (suite *SegmentLoaderDetailSuite) TestAncillaryPartialLoadUsesFullMetadata(
 		}
 	}
 
-	fullUsage := loadresource.EstimateAncillaryLoadingResource(schema, newLoadInfo(suite.collectionID))
-	partialUsage := loadresource.EstimateAncillaryLoadingResource(suite.manager.Collection.Get(partialCollectionID).Schema(), newLoadInfo(partialCollectionID))
+	fullUsage := loadresource.EstimateAncillaryLoadingResource(schema, newLoadInfo(suite.collectionID), 0)
+	partialUsage := loadresource.EstimateAncillaryLoadingResource(suite.manager.Collection.Get(partialCollectionID).Schema(), newLoadInfo(partialCollectionID), 0)
 	suite.EqualValues(40, fullUsage.MemoryBytes)
 	suite.Equal(fullUsage, partialUsage)
 }
@@ -2222,7 +2248,7 @@ func TestResolveSegmentEstimateLogs(t *testing.T) {
 		TieredEvictableMemoryCacheRatio: 1,
 		TieredEvictableDiskCacheRatio:   1,
 	}
-	assert.Equal(t, loadresource.EstimateAncillaryLoadingResource(schema, manual), loadresource.EstimateAncillaryLoadingResource(schema, newLoadInfo()))
+	assert.Equal(t, loadresource.EstimateAncillaryLoadingResource(schema, manual, 0), loadresource.EstimateAncillaryLoadingResource(schema, newLoadInfo(), 0))
 	adaptedUsage, err := estimateLogicalResourceUsageOfSegment(schema, newLoadInfo(), factor)
 	assert.NoError(t, err)
 	manualUsage, err := estimateLogicalResourceUsageOfSegment(schema, manual, factor)
@@ -2694,25 +2720,25 @@ func TestLoadBloomFilterSetVarCharBounds(t *testing.T) {
 func TestLoadSegmentValidatesTarget(t *testing.T) {
 	loader := &segmentLoader{}
 	info := &querypb.SegmentLoadInfo{CollectionID: 10, SegmentID: 20}
-	_, err := loader.LoadSegment(t.Context(), nil, info)
+	_, err := loader.LoadSegment(t.Context(), nil, info, nil)
 	require.ErrorIs(t, err, merr.ErrParameterInvalid)
 	segment := &LocalSegment{baseSegment: baseSegment{loadInfo: atomic.NewPointer(info)}}
-	_, err = loader.LoadSegment(t.Context(), segment, info)
+	_, err = loader.LoadSegment(t.Context(), segment, info, nil)
 	require.ErrorIs(t, err, merr.ErrCollectionNotFound)
 }
 
 func TestLoadBloomFilterSetWithEmptyInputs(t *testing.T) {
 	paramtable.Init()
 	loader := &segmentLoader{}
-	candidates, err := loader.LoadBloomFilterSetWithSchema(t.Context(), nil)
+	candidates, err := loader.LoadBloomFilterSetWithSchema(t.Context(), nil, false)
 	require.NoError(t, err)
 	require.Empty(t, candidates)
-	candidates, err = loader.LoadBloomFilterSetWithSchema(t.Context(), milvusTableCollectionSchema(true), &querypb.SegmentLoadInfo{SegmentID: 4})
+	candidates, err = loader.LoadBloomFilterSetWithSchema(t.Context(), milvusTableCollectionSchema(true), false, &querypb.SegmentLoadInfo{SegmentID: 4})
 	require.NoError(t, err)
 	require.Len(t, candidates, 1)
 	require.False(t, candidates[0].PkCandidateExist())
 
-	candidates, err = loader.LoadBloomFilterSetWithSchema(t.Context(), milvusTableCollectionSchema(false), &querypb.SegmentLoadInfo{SegmentID: 4})
+	candidates, err = loader.LoadBloomFilterSetWithSchema(t.Context(), milvusTableCollectionSchema(false), false, &querypb.SegmentLoadInfo{SegmentID: 4})
 	require.ErrorContains(t, err, "missing bloom filter stats")
 	require.Empty(t, candidates)
 }

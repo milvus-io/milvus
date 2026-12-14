@@ -61,29 +61,27 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 type Loader interface {
-	// ReserveAncillaryLoadResourceWithSchema reserves Go companion costs, excluding native plans. The
-	// returned reservation must be released after the load attempt finishes.
-	ReserveAncillaryLoadResourceWithSchema(ctx context.Context, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) (LoadResourceReservation, error)
-
 	// LoadDeltaLogsWithoutResource loads deltalog into the provided segment
 	// when the caller has already reserved loading resources.
 	LoadDeltaLogsWithoutResource(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo) error
 
 	// LoadSegment loads base sealed segment data and blocking index files into
-	// the provided segment without putting it into SegmentManager. The caller must
+	// the provided segment without putting it into SegmentManager. startPK may
+	// launch companion work only after successful admission. The caller must
 	// release a non-nil reservation even on error, after joining companion work
 	// and destroying any failed segment.
-	LoadSegment(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo) (LoadResourceReservation, error)
+	LoadSegment(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo, startPK func(lazy bool)) (LoadResourceReservation, error)
 
 	// PrepareReadState requires the private info returned by PrepareSegmentLoadInfo.
-	PrepareReadState(ctx context.Context, segment *LocalSegment, reuse ReadState, info *querypb.SegmentLoadInfo, collection *Collection) (ReadState, error)
+	PrepareReadState(ctx context.Context, segment *LocalSegment, reuse ReadState, info *querypb.SegmentLoadInfo, collection *Collection, loadPK func(lazy bool) error) (ReadState, error)
 
-	LoadBloomFilterSetWithSchema(ctx context.Context, schema *schemapb.CollectionSchema, infos ...*querypb.SegmentLoadInfo) ([]*pkoracle.BloomFilterSet, error)
+	LoadBloomFilterSetWithSchema(ctx context.Context, schema *schemapb.CollectionSchema, lazy bool, infos ...*querypb.SegmentLoadInfo) ([]*pkoracle.BloomFilterSet, error)
 
 	// GetChunkManager returns the chunk manager for remote storage access.
 	GetChunkManager() storage.ChunkManager
@@ -169,22 +167,12 @@ func configureUseTakeForOutput(loadInfo *querypb.SegmentLoadInfo, schema *schema
 	loadInfo.UseTakeForOutput = paramtable.Get().QueryNodeCfg.InternalCollectionUseTakeForOutput.GetAsBool()
 }
 
-func (loader *segmentLoader) ReserveAncillaryLoadResourceWithSchema(ctx context.Context, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) (LoadResourceReservation, error) {
-	extra := loadresource.EstimateAncillaryLoadingResource(schema, info)
-	usage := &ResourceUsage{MemorySize: extra.MemoryBytes, DiskSize: extra.DiskBytes}
-	admission, err := loader.pacer.Admit(ctx, loader.duf, info.GetSegmentID(), usage)
-	if err != nil {
-		return nil, err
-	}
-	return admission, nil
-}
-
 func (loader *segmentLoader) GetChunkManager() storage.ChunkManager {
 	return loader.cm
 }
 
 // LoadBloomFilterSetWithSchema prepares QueryView PK candidates.
-func (loader *segmentLoader) LoadBloomFilterSetWithSchema(ctx context.Context, schema *schemapb.CollectionSchema, infos ...*querypb.SegmentLoadInfo) ([]*pkoracle.BloomFilterSet, error) {
+func (loader *segmentLoader) LoadBloomFilterSetWithSchema(ctx context.Context, schema *schemapb.CollectionSchema, lazy bool, infos ...*querypb.SegmentLoadInfo) ([]*pkoracle.BloomFilterSet, error) {
 	segmentNum := len(infos)
 	if segmentNum == 0 {
 		mlog.Info(context.TODO(), "no segment to load")
@@ -197,8 +185,7 @@ func (loader *segmentLoader) LoadBloomFilterSetWithSchema(ctx context.Context, s
 	bloomFilterEnabled := paramtable.Get().CommonCfg.BloomFilterEnabled.GetAsBool()
 
 	bfSets := make([]*pkoracle.BloomFilterSet, segmentNum)
-	if bloomFilterEnabled && !isExternalCollection && !isMilvusTableRealPK &&
-		paramtable.Get().QueryNodeCfg.TieredLazyBloomFilterEnabled.GetAsBool() {
+	if lazy && bloomFilterEnabled && !isExternalCollection && !isMilvusTableRealPK {
 		pkFieldID := GetPkField(schema).GetFieldID()
 		for i, info := range infos {
 			bfSets[i] = loader.newLazyBloomFilterSet(ctx, info, pkFieldID)
@@ -230,19 +217,7 @@ func (loader *segmentLoader) LoadBloomFilterSetWithSchema(ctx context.Context, s
 	pkField := GetPkField(schema)
 	pkFieldID := pkField.GetFieldID()
 
-	// Calculate total memory size needed for bloom filters (PK stats)
-	var totalMemorySize int64
-	for _, info := range infos {
-		memSize, _ := packed.NewStatsResolverFromLoadInfo(info).WithLoadManifest(ctx).BloomFilterMemorySize(ctx, pkFieldID)
-		totalMemorySize += memSize
-	}
-
-	release, err := reserveBloomFilterMemory(ctx, totalMemorySize, time.Second)
-	if err != nil {
-		return nil, err
-	}
-	defer release()
-
+	// The QV plan already reserved eager decoding. Lazy reads reserve at first use.
 	mlog.Debug(ctx, "start loading remote...", mlog.Int("segmentNum", segmentNum))
 
 	loadRemoteFunc := func(idx int) error {
@@ -269,7 +244,7 @@ func (loader *segmentLoader) LoadBloomFilterSetWithSchema(ctx context.Context, s
 		return nil
 	}
 
-	err = funcutil.ProcessFuncParallel(segmentNum, segmentNum, loadRemoteFunc, "loadRemoteFunc")
+	err := funcutil.ProcessFuncParallel(segmentNum, segmentNum, loadRemoteFunc, "loadRemoteFunc")
 	if err != nil {
 		// no partial success here
 		mlog.Warn(context.TODO(), "failed to load remote segment", mlog.Err(err))
@@ -580,7 +555,8 @@ func (loader *segmentLoader) loadSealedSegment(ctx context.Context, loadInfo *qu
 func (loader *segmentLoader) LoadSegment(ctx context.Context,
 	seg Segment,
 	loadInfo *querypb.SegmentLoadInfo,
-) (_ LoadResourceReservation, err error) {
+	startPK func(lazy bool),
+) (reservation LoadResourceReservation, err error) {
 	local, ok := seg.(*LocalSegment)
 	if !ok || local == nil {
 		return nil, merr.WrapErrParameterInvalid("LocalSegment", fmt.Sprintf("%T", seg))
@@ -605,6 +581,9 @@ func (loader *segmentLoader) LoadSegment(ctx context.Context,
 	defer func() {
 		if cause := recover(); cause != nil {
 			guard.Done(context.Canceled)
+			if reservation != nil {
+				reservation.Release()
+			}
 			panic(cause)
 		}
 		guard.Done(err)
@@ -617,9 +596,13 @@ func (loader *segmentLoader) LoadSegment(ctx context.Context,
 		return nil, err
 	}
 	defer plan.Close()
-	reservation, err := loader.admitNativePlan(ctx, schema, loadInfo, plan)
+	pk := newBasePKMode(schema)
+	reservation, err = loader.admitNativePlan(ctx, schema, loadInfo, plan, pk)
 	if err != nil {
 		return nil, err
+	}
+	if startPK != nil {
+		startPK(pk == lazyPK)
 	}
 	if err := loader.loadSealedSegment(ctx, loadInfo, local, plan); err != nil {
 		local.ReleaseSegmentData()
@@ -1360,21 +1343,89 @@ func estimatePlanGPUResources(ctx context.Context, schema *schemapb.CollectionSc
 	return sizes, nil
 }
 
-// admitNativePlan excludes companion resources already reserved by the QV owner.
-func (loader *segmentLoader) admitNativePlan(ctx context.Context, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, plan *segcore.SegmentLoadPlan) (*loadAdmission, error) {
+type pkLoadMode int
+
+const (
+	reusePK pkLoadMode = iota
+	skipPK
+	lazyPK
+	eagerPK
+)
+
+// Capture the lazy switch once so admission and the PK worker agree.
+func newBasePKMode(schema *schemapb.CollectionSchema) pkLoadMode {
+	if typeutil.NewStorageColumnResolver(schema).IsMilvusTable() && HasExternalPrimaryKey(schema) {
+		return eagerPK
+	}
+	params := paramtable.Get()
+	if typeutil.IsExternalCollection(schema) || !params.CommonCfg.BloomFilterEnabled.GetAsBool() {
+		return skipPK
+	}
+	if params.QueryNodeCfg.TieredLazyBloomFilterEnabled.GetAsBool() {
+		return lazyPK
+	}
+	return eagerPK
+}
+
+// admitNativePlan admits the native plan and companion work as a single peak.
+func (loader *segmentLoader) admitNativePlan(ctx context.Context, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, plan *segcore.SegmentLoadPlan, pk pkLoadMode) (LoadResourceReservation, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	gpu, err := estimatePlanGPUResources(ctx, schema, info, plan.HasIndexLoads)
 	if err != nil {
 		return nil, err
 	}
-	usage := &ResourceUsage{MemorySize: plan.NativeLoading.MemoryBytes, DiskSize: plan.NativeLoading.DiskBytes, MmapFieldCount: plan.NativeLoading.MmapFieldCount, FieldGpuMemorySize: gpu}
-	usage.SharedOverhead = plan.SharedOverhead
-	return loader.pacer.Admit(ctx, loader.duf, info.GetSegmentID(), usage)
+	var extra uint64
+	if pk == reusePK {
+		extra = loadresource.EstimateDeltaLoadingBytes(schema, info, loadresource.DefaultSegmentLoadingEstimateOptions())
+	} else {
+		var pkPeak uint64
+		if pk == eagerPK {
+			size, err := packed.NewStatsResolverFromLoadInfo(info).WithLoadManifest(ctx).BloomFilterMemorySize(ctx, GetPkField(schema).GetFieldID())
+			if err != nil {
+				return nil, err
+			}
+			// The encoded and decoded PK stats coexist during eager loading.
+			if size > 0 {
+				pkPeak = uint64(size) * 2
+			}
+		}
+		extra = loadresource.EstimateAncillaryLoadingResource(schema, info, pkPeak).MemoryBytes
+	}
+	fixed := addLoadResources(
+		LoadResource{MemorySize: plan.NativeLoading.MemoryBytes, DiskSize: plan.NativeLoading.DiskBytes},
+		LoadResource{MemorySize: extra},
+	)
+	if fixed.IsZero() && plan.SharedOverhead.IsZero() && plan.AddedUsage.IsZero() && len(gpu) == 0 {
+		return nil, ctx.Err()
+	}
+	usage := &ResourceUsage{
+		MemorySize:         fixed.MemorySize,
+		DiskSize:           fixed.DiskSize,
+		MmapFieldCount:     plan.NativeLoading.MmapFieldCount,
+		FieldGpuMemorySize: gpu,
+		SharedOverhead:     plan.SharedOverhead,
+	}
+	start := time.Now()
+	admission, err := loader.pacer.Admit(ctx, loader.duf, info.GetSegmentID(), usage)
+	elapsed := time.Since(start)
+	segmentReserve.Observe(elapsed, stage.Outcome(err))
+	timing := PhysicalLoadTimingFromContext(ctx)
+	if timing != nil {
+		timing.ReserveResource = elapsed
+	}
+	if err != nil {
+		return nil, err
+	}
+	admission.timing = timing
+	return admission, nil
 }
 
-// PrepareReadState keeps native reservations until failed private state is destroyed.
-// The caller reserves Go companion work for the enclosing physical preparation.
-func (loader *segmentLoader) PrepareReadState(ctx context.Context, segment *LocalSegment, reuse ReadState, info *querypb.SegmentLoadInfo, collection *Collection) (ReadState, error) {
-	var reservation *loadAdmission
+// PrepareReadState admits historical deletes with the private plan. Only a
+// new L0 base needs a PK candidate here, since it skips the sealed data load.
+func (loader *segmentLoader) PrepareReadState(ctx context.Context, segment *LocalSegment, reuse ReadState, info *querypb.SegmentLoadInfo, collection *Collection, loadPK func(lazy bool) error) (ReadState, error) {
+	var reservation LoadResourceReservation
 	defer func() {
 		if reservation != nil {
 			reservation.Release()
@@ -1386,8 +1437,20 @@ func (loader *segmentLoader) PrepareReadState(ctx context.Context, segment *Loca
 			return err
 		}
 		defer plan.Close()
-		reservation, err = loader.admitNativePlan(ctx, collection.Schema(), prepared, plan)
+		pk := reusePK
+		if loadPK != nil {
+			pk = newBasePKMode(collection.Schema())
+		}
+		reservation, err = loader.admitNativePlan(ctx, collection.Schema(), prepared, plan, pk)
 		if err != nil {
+			return err
+		}
+		if loadPK != nil {
+			if err := loadPK(pk == lazyPK); err != nil {
+				return err
+			}
+		}
+		if err := loader.LoadDeltaLogsWithoutResource(ctx, segment, prepared); err != nil {
 			return err
 		}
 		return plan.Execute(ctx)

@@ -215,35 +215,52 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 	}, nil
 }
 
-// EstimateAncillaryLoadingResource accounts for stats logs (including PK
-// stats) and delta logs once per QV physical preparation. A new base and
-// its read state can each require a native plan within that reservation.
+// EstimateAncillaryLoadingResource counts PK stats for a new base and delta logs for each prepare.
 //
 // For each plan, EstimateLoadDiffResources in SegmentResourceEstimator.cpp
 // estimates the native actions. PreparedNativeLoadingResource applies tiered
 // eviction and the interim index expansion factor. The loader adds GPU
 // requirements in admitNativePlan. The pacer checks GPU capacity and caps
 // shared overhead across concurrent admissions.
-func EstimateAncillaryLoadingResource(schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) SegmentResourceUsage {
-	return estimateAncillaryLoadingResource(schema, info, DefaultSegmentLoadingEstimateOptions())
+func EstimateAncillaryLoadingResource(schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, pkPeak uint64) SegmentResourceUsage {
+	return estimateAncillaryLoadingResource(schema, info, pkPeak, DefaultSegmentLoadingEstimateOptions())
 }
 
-func estimateAncillaryLoadingResource(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, options SegmentLoadingEstimateOptions) SegmentResourceUsage {
+func estimateAncillaryLoadingResource(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, pkPeak uint64, options SegmentLoadingEstimateOptions) SegmentResourceUsage {
 	var usage SegmentResourceUsage
-	_, deltalogs := ResolveSegmentEstimateLogs(schema, loadInfo)
-	// Stats and deletes are not managed by the evictable caching layer.
-	for _, fieldBinlog := range loadInfo.GetStatslogs() {
-		usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, loadingFieldBinlogMemorySize(fieldBinlog))
+	// The resolver may report the same PK stats as the explicit logs, or
+	// supply their only estimate from the manifest.
+	var pkBytes uint64
+	var pk *schemapb.FieldSchema
+	if pkPeak > 0 {
+		pk, _ = typeutil.GetPrimaryFieldSchema(schema)
 	}
+	for _, fieldBinlog := range loadInfo.GetStatslogs() {
+		size := loadingFieldBinlogMemorySize(fieldBinlog)
+		if pk != nil && pk.GetFieldID() == fieldBinlog.GetFieldID() {
+			pkBytes = addPreparedLoadBytes(pkBytes, size)
+		} else {
+			usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, size)
+		}
+	}
+	usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, max(pkPeak, pkBytes))
+	usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, EstimateDeltaLoadingBytes(schema, loadInfo, options))
+	return usage
+}
+
+// EstimateDeltaLoadingBytes excludes PK stats already held by a reusable base.
+func EstimateDeltaLoadingBytes(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, options SegmentLoadingEstimateOptions) uint64 {
+	_, deltalogs := ResolveSegmentEstimateLogs(schema, loadInfo)
+	var total uint64
 	for _, fieldBinlog := range deltalogs {
 		expansionFactor := float64(2) // Go and C++ delete buffers coexist.
 		memSize := loadingFieldBinlogMemorySize(fieldBinlog)
 		if memSize == loadingFieldBinlogDiskSize(fieldBinlog) {
 			expansionFactor = options.DeltaDataExpansionFactor
 		}
-		usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, scaleLoadBytes(float64(memSize), expansionFactor))
+		total = addPreparedLoadBytes(total, scaleLoadBytes(float64(memSize), expansionFactor))
 	}
-	return usage
+	return total
 }
 
 // PreparedNativeLoadingResource always includes timestamps. With tiered

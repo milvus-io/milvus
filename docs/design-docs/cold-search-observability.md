@@ -58,7 +58,7 @@ cancellation cannot be distinguished from other cancellations at that boundary.
 | QueryNode / load_info | fetch | One segment resource's load-info fetch; includes batching and transport |
 | QueryNode / view_load | prepare | View resources acquired through local readiness; aborted prepares are counted and removed |
 | QueryNode / prepare | collection_runtime, collection_metadata | Collection runtime acquire and metadata load attempt |
-| QueryNode / segment_load | total, reserve, physical_load, release_reservation, on_loaded | One segment read preparation attempt; physical_load only when no reusable base exists; on_loaded prepares the read state |
+| QueryNode / segment_load | total, reserve, physical_load, release_reservation, on_loaded | One segment read preparation attempt; physical_load creates a base and its first read, on_loaded prepares a read on a reused base. Reserve and release are nested in the selected branch |
 | QueryNode / physical_load | new_segment, load_segment, delta, pk | Actually entered phase of one segment load attempt |
 | QueryNode / segment_create | pool_wait, collection_lock_wait, collection_lock_hold, convert_load_info, marshal, cgo_create, commit_timestamp, initialize | Each entered call; cgo wall time is not C++ body time |
 | Storage / manifest | total, properties, transaction_begin, get_manifest, extract_stats_total | Go/FFI calls, not a claim of pure network time; extract_stats_total contains manifest access |

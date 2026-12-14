@@ -127,14 +127,14 @@ func (_c *MockLoader_GetLocalDiskUsage_Call) RunAndReturn(run func() (int64, err
 	return _c
 }
 
-// LoadBloomFilterSetWithSchema provides a mock function with given fields: ctx, schema, infos
-func (_m *MockLoader) LoadBloomFilterSetWithSchema(ctx context.Context, schema *schemapb.CollectionSchema, infos ...*querypb.SegmentLoadInfo) ([]*pkoracle.BloomFilterSet, error) {
+// LoadBloomFilterSetWithSchema provides a mock function with given fields: ctx, schema, lazy, infos
+func (_m *MockLoader) LoadBloomFilterSetWithSchema(ctx context.Context, schema *schemapb.CollectionSchema, lazy bool, infos ...*querypb.SegmentLoadInfo) ([]*pkoracle.BloomFilterSet, error) {
 	_va := make([]interface{}, len(infos))
 	for _i := range infos {
 		_va[_i] = infos[_i]
 	}
 	var _ca []interface{}
-	_ca = append(_ca, ctx, schema)
+	_ca = append(_ca, ctx, schema, lazy)
 	_ca = append(_ca, _va...)
 	ret := _m.Called(_ca...)
 
@@ -144,19 +144,19 @@ func (_m *MockLoader) LoadBloomFilterSetWithSchema(ctx context.Context, schema *
 
 	var r0 []*pkoracle.BloomFilterSet
 	var r1 error
-	if rf, ok := ret.Get(0).(func(context.Context, *schemapb.CollectionSchema, ...*querypb.SegmentLoadInfo) ([]*pkoracle.BloomFilterSet, error)); ok {
-		return rf(ctx, schema, infos...)
+	if rf, ok := ret.Get(0).(func(context.Context, *schemapb.CollectionSchema, bool, ...*querypb.SegmentLoadInfo) ([]*pkoracle.BloomFilterSet, error)); ok {
+		return rf(ctx, schema, lazy, infos...)
 	}
-	if rf, ok := ret.Get(0).(func(context.Context, *schemapb.CollectionSchema, ...*querypb.SegmentLoadInfo) []*pkoracle.BloomFilterSet); ok {
-		r0 = rf(ctx, schema, infos...)
+	if rf, ok := ret.Get(0).(func(context.Context, *schemapb.CollectionSchema, bool, ...*querypb.SegmentLoadInfo) []*pkoracle.BloomFilterSet); ok {
+		r0 = rf(ctx, schema, lazy, infos...)
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).([]*pkoracle.BloomFilterSet)
 		}
 	}
 
-	if rf, ok := ret.Get(1).(func(context.Context, *schemapb.CollectionSchema, ...*querypb.SegmentLoadInfo) error); ok {
-		r1 = rf(ctx, schema, infos...)
+	if rf, ok := ret.Get(1).(func(context.Context, *schemapb.CollectionSchema, bool, ...*querypb.SegmentLoadInfo) error); ok {
+		r1 = rf(ctx, schema, lazy, infos...)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -172,21 +172,22 @@ type MockLoader_LoadBloomFilterSetWithSchema_Call struct {
 // LoadBloomFilterSetWithSchema is a helper method to define mock.On call
 //   - ctx context.Context
 //   - schema *schemapb.CollectionSchema
+//   - lazy bool
 //   - infos ...*querypb.SegmentLoadInfo
-func (_e *MockLoader_Expecter) LoadBloomFilterSetWithSchema(ctx interface{}, schema interface{}, infos ...interface{}) *MockLoader_LoadBloomFilterSetWithSchema_Call {
+func (_e *MockLoader_Expecter) LoadBloomFilterSetWithSchema(ctx interface{}, schema interface{}, lazy interface{}, infos ...interface{}) *MockLoader_LoadBloomFilterSetWithSchema_Call {
 	return &MockLoader_LoadBloomFilterSetWithSchema_Call{Call: _e.mock.On("LoadBloomFilterSetWithSchema",
-		append([]interface{}{ctx, schema}, infos...)...)}
+		append([]interface{}{ctx, schema, lazy}, infos...)...)}
 }
 
-func (_c *MockLoader_LoadBloomFilterSetWithSchema_Call) Run(run func(ctx context.Context, schema *schemapb.CollectionSchema, infos ...*querypb.SegmentLoadInfo)) *MockLoader_LoadBloomFilterSetWithSchema_Call {
+func (_c *MockLoader_LoadBloomFilterSetWithSchema_Call) Run(run func(ctx context.Context, schema *schemapb.CollectionSchema, lazy bool, infos ...*querypb.SegmentLoadInfo)) *MockLoader_LoadBloomFilterSetWithSchema_Call {
 	_c.Call.Run(func(args mock.Arguments) {
-		variadicArgs := make([]*querypb.SegmentLoadInfo, len(args)-2)
-		for i, a := range args[2:] {
+		variadicArgs := make([]*querypb.SegmentLoadInfo, len(args)-3)
+		for i, a := range args[3:] {
 			if a != nil {
 				variadicArgs[i] = a.(*querypb.SegmentLoadInfo)
 			}
 		}
-		run(args[0].(context.Context), args[1].(*schemapb.CollectionSchema), variadicArgs...)
+		run(args[0].(context.Context), args[1].(*schemapb.CollectionSchema), args[2].(bool), variadicArgs...)
 	})
 	return _c
 }
@@ -196,7 +197,7 @@ func (_c *MockLoader_LoadBloomFilterSetWithSchema_Call) Return(_a0 []*pkoracle.B
 	return _c
 }
 
-func (_c *MockLoader_LoadBloomFilterSetWithSchema_Call) RunAndReturn(run func(context.Context, *schemapb.CollectionSchema, ...*querypb.SegmentLoadInfo) ([]*pkoracle.BloomFilterSet, error)) *MockLoader_LoadBloomFilterSetWithSchema_Call {
+func (_c *MockLoader_LoadBloomFilterSetWithSchema_Call) RunAndReturn(run func(context.Context, *schemapb.CollectionSchema, bool, ...*querypb.SegmentLoadInfo) ([]*pkoracle.BloomFilterSet, error)) *MockLoader_LoadBloomFilterSetWithSchema_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -249,9 +250,9 @@ func (_c *MockLoader_LoadDeltaLogsWithoutResource_Call) RunAndReturn(run func(co
 	return _c
 }
 
-// LoadSegment provides a mock function with given fields: ctx, segment, loadInfo
-func (_m *MockLoader) LoadSegment(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo) (LoadResourceReservation, error) {
-	ret := _m.Called(ctx, segment, loadInfo)
+// LoadSegment provides a mock function with given fields: ctx, segment, loadInfo, startPK
+func (_m *MockLoader) LoadSegment(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo, startPK func(bool)) (LoadResourceReservation, error) {
+	ret := _m.Called(ctx, segment, loadInfo, startPK)
 
 	if len(ret) == 0 {
 		panic("no return value specified for LoadSegment")
@@ -259,19 +260,19 @@ func (_m *MockLoader) LoadSegment(ctx context.Context, segment Segment, loadInfo
 
 	var r0 LoadResourceReservation
 	var r1 error
-	if rf, ok := ret.Get(0).(func(context.Context, Segment, *querypb.SegmentLoadInfo) (LoadResourceReservation, error)); ok {
-		return rf(ctx, segment, loadInfo)
+	if rf, ok := ret.Get(0).(func(context.Context, Segment, *querypb.SegmentLoadInfo, func(bool)) (LoadResourceReservation, error)); ok {
+		return rf(ctx, segment, loadInfo, startPK)
 	}
-	if rf, ok := ret.Get(0).(func(context.Context, Segment, *querypb.SegmentLoadInfo) LoadResourceReservation); ok {
-		r0 = rf(ctx, segment, loadInfo)
+	if rf, ok := ret.Get(0).(func(context.Context, Segment, *querypb.SegmentLoadInfo, func(bool)) LoadResourceReservation); ok {
+		r0 = rf(ctx, segment, loadInfo, startPK)
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).(LoadResourceReservation)
 		}
 	}
 
-	if rf, ok := ret.Get(1).(func(context.Context, Segment, *querypb.SegmentLoadInfo) error); ok {
-		r1 = rf(ctx, segment, loadInfo)
+	if rf, ok := ret.Get(1).(func(context.Context, Segment, *querypb.SegmentLoadInfo, func(bool)) error); ok {
+		r1 = rf(ctx, segment, loadInfo, startPK)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -288,13 +289,14 @@ type MockLoader_LoadSegment_Call struct {
 //   - ctx context.Context
 //   - segment Segment
 //   - loadInfo *querypb.SegmentLoadInfo
-func (_e *MockLoader_Expecter) LoadSegment(ctx interface{}, segment interface{}, loadInfo interface{}) *MockLoader_LoadSegment_Call {
-	return &MockLoader_LoadSegment_Call{Call: _e.mock.On("LoadSegment", ctx, segment, loadInfo)}
+//   - startPK func(bool)
+func (_e *MockLoader_Expecter) LoadSegment(ctx interface{}, segment interface{}, loadInfo interface{}, startPK interface{}) *MockLoader_LoadSegment_Call {
+	return &MockLoader_LoadSegment_Call{Call: _e.mock.On("LoadSegment", ctx, segment, loadInfo, startPK)}
 }
 
-func (_c *MockLoader_LoadSegment_Call) Run(run func(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo)) *MockLoader_LoadSegment_Call {
+func (_c *MockLoader_LoadSegment_Call) Run(run func(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo, startPK func(bool))) *MockLoader_LoadSegment_Call {
 	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context), args[1].(Segment), args[2].(*querypb.SegmentLoadInfo))
+		run(args[0].(context.Context), args[1].(Segment), args[2].(*querypb.SegmentLoadInfo), args[3].(func(bool)))
 	})
 	return _c
 }
@@ -304,14 +306,14 @@ func (_c *MockLoader_LoadSegment_Call) Return(_a0 LoadResourceReservation, _a1 e
 	return _c
 }
 
-func (_c *MockLoader_LoadSegment_Call) RunAndReturn(run func(context.Context, Segment, *querypb.SegmentLoadInfo) (LoadResourceReservation, error)) *MockLoader_LoadSegment_Call {
+func (_c *MockLoader_LoadSegment_Call) RunAndReturn(run func(context.Context, Segment, *querypb.SegmentLoadInfo, func(bool)) (LoadResourceReservation, error)) *MockLoader_LoadSegment_Call {
 	_c.Call.Return(run)
 	return _c
 }
 
-// PrepareReadState provides a mock function with given fields: ctx, segment, reuse, info, collection
-func (_m *MockLoader) PrepareReadState(ctx context.Context, segment *LocalSegment, reuse ReadState, info *querypb.SegmentLoadInfo, collection *Collection) (ReadState, error) {
-	ret := _m.Called(ctx, segment, reuse, info, collection)
+// PrepareReadState provides a mock function with given fields: ctx, segment, reuse, info, collection, loadPK
+func (_m *MockLoader) PrepareReadState(ctx context.Context, segment *LocalSegment, reuse ReadState, info *querypb.SegmentLoadInfo, collection *Collection, loadPK func(bool) error) (ReadState, error) {
+	ret := _m.Called(ctx, segment, reuse, info, collection, loadPK)
 
 	if len(ret) == 0 {
 		panic("no return value specified for PrepareReadState")
@@ -319,19 +321,19 @@ func (_m *MockLoader) PrepareReadState(ctx context.Context, segment *LocalSegmen
 
 	var r0 ReadState
 	var r1 error
-	if rf, ok := ret.Get(0).(func(context.Context, *LocalSegment, ReadState, *querypb.SegmentLoadInfo, *Collection) (ReadState, error)); ok {
-		return rf(ctx, segment, reuse, info, collection)
+	if rf, ok := ret.Get(0).(func(context.Context, *LocalSegment, ReadState, *querypb.SegmentLoadInfo, *Collection, func(bool) error) (ReadState, error)); ok {
+		return rf(ctx, segment, reuse, info, collection, loadPK)
 	}
-	if rf, ok := ret.Get(0).(func(context.Context, *LocalSegment, ReadState, *querypb.SegmentLoadInfo, *Collection) ReadState); ok {
-		r0 = rf(ctx, segment, reuse, info, collection)
+	if rf, ok := ret.Get(0).(func(context.Context, *LocalSegment, ReadState, *querypb.SegmentLoadInfo, *Collection, func(bool) error) ReadState); ok {
+		r0 = rf(ctx, segment, reuse, info, collection, loadPK)
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).(ReadState)
 		}
 	}
 
-	if rf, ok := ret.Get(1).(func(context.Context, *LocalSegment, ReadState, *querypb.SegmentLoadInfo, *Collection) error); ok {
-		r1 = rf(ctx, segment, reuse, info, collection)
+	if rf, ok := ret.Get(1).(func(context.Context, *LocalSegment, ReadState, *querypb.SegmentLoadInfo, *Collection, func(bool) error) error); ok {
+		r1 = rf(ctx, segment, reuse, info, collection, loadPK)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -350,13 +352,14 @@ type MockLoader_PrepareReadState_Call struct {
 //   - reuse ReadState
 //   - info *querypb.SegmentLoadInfo
 //   - collection *Collection
-func (_e *MockLoader_Expecter) PrepareReadState(ctx interface{}, segment interface{}, reuse interface{}, info interface{}, collection interface{}) *MockLoader_PrepareReadState_Call {
-	return &MockLoader_PrepareReadState_Call{Call: _e.mock.On("PrepareReadState", ctx, segment, reuse, info, collection)}
+//   - loadPK func(bool) error
+func (_e *MockLoader_Expecter) PrepareReadState(ctx interface{}, segment interface{}, reuse interface{}, info interface{}, collection interface{}, loadPK interface{}) *MockLoader_PrepareReadState_Call {
+	return &MockLoader_PrepareReadState_Call{Call: _e.mock.On("PrepareReadState", ctx, segment, reuse, info, collection, loadPK)}
 }
 
-func (_c *MockLoader_PrepareReadState_Call) Run(run func(ctx context.Context, segment *LocalSegment, reuse ReadState, info *querypb.SegmentLoadInfo, collection *Collection)) *MockLoader_PrepareReadState_Call {
+func (_c *MockLoader_PrepareReadState_Call) Run(run func(ctx context.Context, segment *LocalSegment, reuse ReadState, info *querypb.SegmentLoadInfo, collection *Collection, loadPK func(bool) error)) *MockLoader_PrepareReadState_Call {
 	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context), args[1].(*LocalSegment), args[2].(ReadState), args[3].(*querypb.SegmentLoadInfo), args[4].(*Collection))
+		run(args[0].(context.Context), args[1].(*LocalSegment), args[2].(ReadState), args[3].(*querypb.SegmentLoadInfo), args[4].(*Collection), args[5].(func(bool) error))
 	})
 	return _c
 }
@@ -366,67 +369,7 @@ func (_c *MockLoader_PrepareReadState_Call) Return(_a0 ReadState, _a1 error) *Mo
 	return _c
 }
 
-func (_c *MockLoader_PrepareReadState_Call) RunAndReturn(run func(context.Context, *LocalSegment, ReadState, *querypb.SegmentLoadInfo, *Collection) (ReadState, error)) *MockLoader_PrepareReadState_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
-// ReserveAncillaryLoadResourceWithSchema provides a mock function with given fields: ctx, schema, info
-func (_m *MockLoader) ReserveAncillaryLoadResourceWithSchema(ctx context.Context, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) (LoadResourceReservation, error) {
-	ret := _m.Called(ctx, schema, info)
-
-	if len(ret) == 0 {
-		panic("no return value specified for ReserveAncillaryLoadResourceWithSchema")
-	}
-
-	var r0 LoadResourceReservation
-	var r1 error
-	if rf, ok := ret.Get(0).(func(context.Context, *schemapb.CollectionSchema, *querypb.SegmentLoadInfo) (LoadResourceReservation, error)); ok {
-		return rf(ctx, schema, info)
-	}
-	if rf, ok := ret.Get(0).(func(context.Context, *schemapb.CollectionSchema, *querypb.SegmentLoadInfo) LoadResourceReservation); ok {
-		r0 = rf(ctx, schema, info)
-	} else {
-		if ret.Get(0) != nil {
-			r0 = ret.Get(0).(LoadResourceReservation)
-		}
-	}
-
-	if rf, ok := ret.Get(1).(func(context.Context, *schemapb.CollectionSchema, *querypb.SegmentLoadInfo) error); ok {
-		r1 = rf(ctx, schema, info)
-	} else {
-		r1 = ret.Error(1)
-	}
-
-	return r0, r1
-}
-
-// MockLoader_ReserveAncillaryLoadResourceWithSchema_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'ReserveAncillaryLoadResourceWithSchema'
-type MockLoader_ReserveAncillaryLoadResourceWithSchema_Call struct {
-	*mock.Call
-}
-
-// ReserveAncillaryLoadResourceWithSchema is a helper method to define mock.On call
-//   - ctx context.Context
-//   - schema *schemapb.CollectionSchema
-//   - info *querypb.SegmentLoadInfo
-func (_e *MockLoader_Expecter) ReserveAncillaryLoadResourceWithSchema(ctx interface{}, schema interface{}, info interface{}) *MockLoader_ReserveAncillaryLoadResourceWithSchema_Call {
-	return &MockLoader_ReserveAncillaryLoadResourceWithSchema_Call{Call: _e.mock.On("ReserveAncillaryLoadResourceWithSchema", ctx, schema, info)}
-}
-
-func (_c *MockLoader_ReserveAncillaryLoadResourceWithSchema_Call) Run(run func(ctx context.Context, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo)) *MockLoader_ReserveAncillaryLoadResourceWithSchema_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(context.Context), args[1].(*schemapb.CollectionSchema), args[2].(*querypb.SegmentLoadInfo))
-	})
-	return _c
-}
-
-func (_c *MockLoader_ReserveAncillaryLoadResourceWithSchema_Call) Return(_a0 LoadResourceReservation, _a1 error) *MockLoader_ReserveAncillaryLoadResourceWithSchema_Call {
-	_c.Call.Return(_a0, _a1)
-	return _c
-}
-
-func (_c *MockLoader_ReserveAncillaryLoadResourceWithSchema_Call) RunAndReturn(run func(context.Context, *schemapb.CollectionSchema, *querypb.SegmentLoadInfo) (LoadResourceReservation, error)) *MockLoader_ReserveAncillaryLoadResourceWithSchema_Call {
+func (_c *MockLoader_PrepareReadState_Call) RunAndReturn(run func(context.Context, *LocalSegment, ReadState, *querypb.SegmentLoadInfo, *Collection, func(bool) error) (ReadState, error)) *MockLoader_PrepareReadState_Call {
 	_c.Call.Return(run)
 	return _c
 }

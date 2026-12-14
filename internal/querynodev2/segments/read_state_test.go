@@ -34,7 +34,7 @@ func prepareReadStateForTest(ctx context.Context, local *LocalSegment, reuse Rea
 	})
 }
 
-// Exercise private state preparation instead of a pin-only Go API.
+// Exercise a private reopen with the full collection scope.
 func (suite *SegmentSuite) prepareReadState(local *LocalSegment) (ReadState, error) {
 	var fields []int64
 	for _, field := range typeutil.GetAllFieldSchemas(suite.collection.Schema()) {
@@ -43,6 +43,21 @@ func (suite *SegmentSuite) prepareReadState(local *LocalSegment) (ReadState, err
 	collection := suite.collection.WithLoadScope([]int64{suite.partitionID}, fields, fields)
 	info := proto.Clone(local.LoadInfo()).(*querypb.SegmentLoadInfo)
 	return prepareReadStateForTest(suite.T().Context(), local, nil, info, collection)
+}
+
+func (suite *SegmentSuite) TestInitialReadMatchesSameScopeReopen() {
+	local := suite.sealed.(*LocalSegment)
+	initial, err := local.PinInitialReadState(suite.T().Context(), local.LoadInfo(), suite.collection)
+	suite.Require().NoError(err)
+	defer initial.ReleaseReadState()
+	reopened, err := suite.prepareReadState(local)
+	suite.Require().NoError(err)
+	defer reopened.ReleaseReadState()
+	suite.Equal(reopened.RowNum(), initial.RowNum())
+	for _, field := range typeutil.GetAllFieldSchemas(suite.collection.Schema()) {
+		id := field.GetFieldID()
+		suite.Equal(reopened.HasRawData(id), initial.HasRawData(id), "field %d", id)
+	}
 }
 
 func (suite *SegmentSuite) TestViewReadStatePKCandidate() {

@@ -43,6 +43,11 @@ func TestQueryViewRequiresMaterializedFunctionOutputs(t *testing.T) {
 					info.IndexInfos = append(info.IndexInfos, index.IndexInfo)
 				}
 				require.ErrorIs(t, physical.ValidateQueryViewFields(collection), want)
+				initial, err := physical.PinInitialReadState(t.Context(), info, collection)
+				require.ErrorIs(t, err, want)
+				if initial != nil {
+					initial.ReleaseReadState()
+				}
 				read, err := prepareReadStateForTest(t.Context(), physical, nil, info, collection)
 				require.ErrorIs(t, err, want)
 				if read != nil {
@@ -86,7 +91,7 @@ func (s *readinessNativeSegment) Release() {
 }
 
 func TestLoaderPrepareReadStateAdmissionAndCleanup(t *testing.T) {
-	for _, outcome := range []string{"success", "rejected", "execute_error", "canceled"} {
+	for _, outcome := range []string{"success", "zero", "rejected", "delta_error", "execute_error", "canceled"} {
 		t.Run(outcome, func(t *testing.T) {
 			loader := newResourceTestLoader(t, false)
 			collection := NewCollectionWithoutSegcoreForTest(1, &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
@@ -102,6 +107,11 @@ func TestLoaderPrepareReadStateAdmissionAndCleanup(t *testing.T) {
 				csegment:     native,
 			}
 			plan := &segcore.SegmentLoadPlan{NativeLoading: loadresource.SegmentResourceUsage{MemoryBytes: 10}}
+			want := uint64(10)
+			if outcome == "zero" {
+				plan.NativeLoading.MemoryBytes = 0
+				want = 0
+			}
 			if outcome == "rejected" {
 				plan.NativeLoading.MemoryBytes = 1000
 			}
@@ -112,11 +122,21 @@ func TestLoaderPrepareReadStateAdmissionAndCleanup(t *testing.T) {
 				require.Equal(t, []int64{100}, req.FieldHints)
 				return plan, nil
 			}).Build().UnPatch()
+			delta := mockey.Mock((*segmentLoader).LoadDeltaLogsWithoutResource).To(func(_ *segmentLoader, _ context.Context, s Segment, info *querypb.SegmentLoadInfo) error {
+				require.Same(t, local, s)
+				require.Equal(t, want, loader.pacer.reserved.MemorySize)
+				if outcome == "delta_error" {
+					return context.Canceled
+				}
+				return nil
+			}).Build()
+			defer delta.UnPatch()
 			executed := false
 			defer mockey.Mock((*segcore.SegmentLoadPlan).Execute).To(func(actual *segcore.SegmentLoadPlan, _ context.Context) error {
 				executed = true
 				require.Same(t, plan, actual)
-				require.EqualValues(t, 10, loader.pacer.reserved.MemorySize)
+				require.Equal(t, 1, delta.Times())
+				require.Equal(t, want, loader.pacer.reserved.MemorySize)
 				switch outcome {
 				case "execute_error":
 					return merr.WrapErrServiceNotReadyMsg("test execution")
@@ -129,7 +149,7 @@ func TestLoaderPrepareReadStateAdmissionAndCleanup(t *testing.T) {
 			released := false
 			native.onRelease = func() {
 				released = true
-				if outcome == "execute_error" || outcome == "canceled" {
+				if outcome == "execute_error" || outcome == "canceled" || outcome == "delta_error" {
 					require.EqualValues(t, 10, loader.pacer.reserved.MemorySize, "destroy private state before releasing admission")
 				}
 			}
@@ -137,11 +157,11 @@ func TestLoaderPrepareReadStateAdmissionAndCleanup(t *testing.T) {
 			defer prepareParams.UnPatch()
 			info, err := PrepareSegmentLoadInfo(&querypb.SegmentLoadInfo{SegmentID: 10}, collection.Schema())
 			require.NoError(t, err)
-			read, err := loader.PrepareReadState(t.Context(), local, nil, info, collection)
+			read, err := loader.PrepareReadState(t.Context(), local, nil, info, collection, nil)
 			require.Equal(t, 1, prepareParams.Times())
-			require.Equal(t, outcome != "rejected", executed)
+			require.Equal(t, outcome != "rejected" && outcome != "delta_error", executed)
 			require.Zero(t, loader.pacer.reserved.MemorySize)
-			if outcome == "success" {
+			if outcome == "success" || outcome == "zero" {
 				require.NoError(t, err)
 				require.False(t, released)
 				read.ReleaseReadState()
@@ -173,7 +193,7 @@ func TestLoaderInitialPlanFailureRetainsAdmissionForCleanup(t *testing.T) {
 	}).Build().UnPatch()
 	cleanup := mockey.Mock((*LocalSegment).ReleaseSegmentData).Return().Build()
 	defer cleanup.UnPatch()
-	admission, err := loader.LoadSegment(t.Context(), local, info)
+	admission, err := loader.LoadSegment(t.Context(), local, info, nil)
 	require.Equal(t, 1, cleanup.Times())
 	require.ErrorIs(t, err, context.Canceled)
 	require.NotNil(t, admission)
@@ -197,14 +217,49 @@ func TestLoaderInitialPlanClaimsLoadBeforePrepare(t *testing.T) {
 		return nil, context.Canceled
 	}).Build()
 	defer prepare.UnPatch()
-	_, err := loader.LoadSegment(t.Context(), local, info)
+	_, err := loader.LoadSegment(t.Context(), local, info, nil)
 	require.ErrorIs(t, err, context.Canceled)
 	guard, err := local.StartLoadData()
 	require.NoError(t, err)
 	require.NotNil(t, guard)
 	guard.Done(nil)
-	admission, err := loader.LoadSegment(t.Context(), local, info)
+	admission, err := loader.LoadSegment(t.Context(), local, info, nil)
 	require.NoError(t, err)
 	require.Nil(t, admission)
 	require.Equal(t, 1, prepare.Times())
+}
+
+func TestLoaderSingleAdmission(t *testing.T) {
+	loader := newResourceTestLoader(t, true)
+	var reserved, released []LoadResource
+	defer mockey.Mock(tryReserveLoadingResource).To(func(r LoadResource) bool {
+		reserved = append(reserved, r)
+		return true
+	}).Build().UnPatch()
+	defer mockey.Mock(releaseLoadingResource).To(func(r LoadResource) {
+		released = append(released, r)
+	}).Build().UnPatch()
+	info := &querypb.SegmentLoadInfo{
+		Statslogs: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{MemorySize: 7}}}},
+		Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 3}}}},
+	}
+	plan := &segcore.SegmentLoadPlan{NativeLoading: loadresource.SegmentResourceUsage{MemoryBytes: 10, DiskBytes: 1}}
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, IsPrimaryKey: true}}}
+	for _, mode := range []pkLoadMode{eagerPK, lazyPK, reusePK} {
+		a, err := loader.admitNativePlan(t.Context(), schema, info, plan, mode)
+		require.NoError(t, err)
+		require.Equal(t, 1, loader.pacer.ledger.active)
+		a.Release()
+		require.Zero(t, loader.pacer.reserved)
+	}
+	zero := &segcore.SegmentLoadPlan{}
+	a, err := loader.admitNativePlan(t.Context(), nil, &querypb.SegmentLoadInfo{}, zero, reusePK)
+	require.NoError(t, err)
+	require.Nil(t, a)
+	require.Equal(t, []LoadResource{{MemorySize: 30, DiskSize: 1}, {MemorySize: 23, DiskSize: 1}, {MemorySize: 16, DiskSize: 1}}, reserved)
+	require.Equal(t, reserved, released)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = loader.admitNativePlan(ctx, nil, info, zero, reusePK)
+	require.ErrorIs(t, err, context.Canceled)
 }

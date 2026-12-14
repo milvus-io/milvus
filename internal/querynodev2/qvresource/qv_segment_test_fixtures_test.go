@@ -92,25 +92,6 @@ type fakeQVLoader struct {
 	pkCandidateHook func(context.Context) error
 }
 
-type fakeQVResourceLoader struct {
-	info        *querypb.SegmentLoadInfo
-	reservation segments.LoadResourceReservation
-	err         error
-}
-
-func (l *fakeQVResourceLoader) ReserveAncillaryLoadResourceWithSchema(_ context.Context, _ *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) (segments.LoadResourceReservation, error) {
-	l.info = info
-	return l.reservation, l.err
-}
-
-type fakeQVResourceReservation struct {
-	released bool
-}
-
-func (r *fakeQVResourceReservation) Release() {
-	r.released = true
-}
-
 type fakeQVLoadMetadataProvider struct {
 	partitionIDs []int64
 	loadFields   []int64
@@ -143,8 +124,9 @@ func (l *fakeQVLoader) NewSegment(_ context.Context, _ qnview.CollectionRuntime,
 	return l.segment, l.err
 }
 
-func (l *fakeQVLoader) LoadSegment(ctx context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo) (segments.LoadResourceReservation, error) {
+func (l *fakeQVLoader) LoadSegment(ctx context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo, startPK func(lazy bool)) (segments.LoadResourceReservation, error) {
 	l.mu.Lock()
+	startPK(false)
 	l.loadCalled = true
 	l.infos = append(l.infos, info)
 	hook, err := l.loadSegmentHook, l.err
@@ -163,7 +145,7 @@ func (l *fakeQVLoader) LoadDeltaLogs(_ context.Context, segment qvLoadedSegment,
 	return l.err
 }
 
-func (l *fakeQVLoader) LoadPKCandidate(ctx context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo) error {
+func (l *fakeQVLoader) LoadPKCandidate(ctx context.Context, segment qvLoadedSegment, info *querypb.SegmentLoadInfo, lazy bool) error {
 	l.mu.Lock()
 	l.pkCalled = true
 	l.infos = append(l.infos, info)
@@ -267,6 +249,15 @@ func (s *fakeQVSegment) BatchPkExist(*storage.BatchLocationsCache) []bool {
 
 func (r fakeQVCollectionRuntime) IndexInfos() []*indexpb.IndexInfo { return nil }
 
-func (l *fakeQVLoader) PrepareReadState(ctx context.Context, segment *segments.LocalSegment, reuse segments.ReadState, info *querypb.SegmentLoadInfo, collection *segments.Collection) (segments.ReadState, error) {
+func (l *fakeQVLoader) PinInitialReadState(context.Context, qvLoadedSegment, *querypb.SegmentLoadInfo, *segments.Collection) (segments.ReadState, error) {
+	return nil, l.err
+}
+
+func (l *fakeQVLoader) PrepareReadState(ctx context.Context, segment qvLoadedSegment, reuse segments.ReadState, info *querypb.SegmentLoadInfo, collection *segments.Collection, loadPK func(lazy bool) error) (segments.ReadState, error) {
+	if loadPK != nil {
+		if err := loadPK(false); err != nil {
+			return nil, err
+		}
+	}
 	return nil, l.err
 }

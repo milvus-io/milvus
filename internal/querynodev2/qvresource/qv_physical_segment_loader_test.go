@@ -18,6 +18,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 )
 
@@ -26,7 +27,7 @@ func TestQueryViewPhysicalSegmentLoader_LoadBorrowsCollectionAndWrapsSegment(t *
 	loader := &fakeQVLoader{segment: &fakeQVSegment{id: 10, partitionID: 100}}
 	physical := newQueryViewPhysicalSegmentLoader(segments, loader)
 
-	loaded, err := physical.Load(
+	loaded, _, err := physical.LoadBase(
 		context.Background(),
 		&querypb.SegmentLoadInfo{CollectionID: 1, SegmentID: 10, PartitionID: 100, InsertChannel: "v1", DeltaPosition: &msgpb.MsgPosition{Timestamp: 999}, TransformStartAfterTimetick: 50},
 		fakeQVCollectionRuntime{collectionID: 1, schema: &schemapb.CollectionSchema{Name: "coll"}, schemaVersion: 9},
@@ -43,6 +44,19 @@ func TestQueryViewPhysicalSegmentLoader_LoadBorrowsCollectionAndWrapsSegment(t *
 	assert.Equal(t, int64(100), loaded.PartitionID())
 	assert.Equal(t, "v1", loaded.VChannel())
 	assert.Equal(t, uint64(50), loaded.TransformStartAfterTimeTick())
+}
+
+func TestQueryViewL0UsesPrivatePlanForInitialRead(t *testing.T) {
+	loader := &fakeQVLoader{segment: &fakeQVSegment{id: 10}}
+	physical := newQueryViewPhysicalSegmentLoader(nil, loader)
+	pin := mockey.Mock((*fakeQVLoader).PinInitialReadState).Return(nil, assert.AnError).Build()
+	defer pin.UnPatch()
+	_, _, err := physical.LoadBase(t.Context(), &querypb.SegmentLoadInfo{SegmentID: 10, Level: datapb.SegmentLevel_L0}, fakeQVCollectionRuntime{})
+	require.NoError(t, err)
+	require.True(t, loader.pkCalled)
+	require.False(t, loader.loadCalled)
+	require.True(t, loader.finalized)
+	require.Zero(t, pin.Times())
 }
 
 type testTransformSegmentWrapper struct {
@@ -101,7 +115,7 @@ func TestQueryViewPhysicalSegmentLoaderLoadsPKCandidateWithSegmentData(t *testin
 	}
 	physical := newQueryViewPhysicalSegmentLoader(&fakeQVSegmentManager{}, loader)
 
-	_, err := physical.Load(
+	_, _, err := physical.LoadBase(
 		context.Background(),
 		&querypb.SegmentLoadInfo{CollectionID: 1, SegmentID: 10, PartitionID: 100},
 		fakeQVCollectionRuntime{collectionID: 1},
@@ -131,7 +145,7 @@ func TestQueryViewPhysicalSegmentLoaderFailedLoadReleasesAfterPKCandidateStops(t
 	}
 	physical := newQueryViewPhysicalSegmentLoader(&fakeQVSegmentManager{}, loader)
 
-	_, err := physical.Load(
+	_, _, err := physical.LoadBase(
 		context.Background(),
 		&querypb.SegmentLoadInfo{CollectionID: 1, SegmentID: 10, PartitionID: 100},
 		fakeQVCollectionRuntime{collectionID: 1},
@@ -161,7 +175,7 @@ func TestQueryViewPhysicalSegmentLoaderPKCandidateErrorCancelsSegmentLoad(t *tes
 	}
 	physical := newQueryViewPhysicalSegmentLoader(&fakeQVSegmentManager{}, loader)
 
-	_, err := physical.Load(
+	_, _, err := physical.LoadBase(
 		context.Background(),
 		&querypb.SegmentLoadInfo{CollectionID: 1, SegmentID: 10, PartitionID: 100},
 		fakeQVCollectionRuntime{collectionID: 1},
@@ -208,7 +222,7 @@ func TestPhysicalLoadReservationReleasedAfterCompanionAndCleanup(t *testing.T) {
 				}},
 			}
 			physical := newQueryViewPhysicalSegmentLoader(&fakeQVSegmentManager{}, loader)
-			_, err := physical.Load(context.Background(), &querypb.SegmentLoadInfo{CollectionID: 1, SegmentID: 10}, fakeQVCollectionRuntime{collectionID: 1, schema: &schemapb.CollectionSchema{}})
+			_, _, err := physical.LoadBase(context.Background(), &querypb.SegmentLoadInfo{CollectionID: 1, SegmentID: 10}, fakeQVCollectionRuntime{collectionID: 1, schema: &schemapb.CollectionSchema{}})
 			if fail {
 				require.ErrorIs(t, err, assert.AnError)
 			} else {
