@@ -19,10 +19,8 @@
 
 #include <algorithm>
 #include <atomic>
-#include <array>
 #include <cassert>
 #include <deque>
-#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -63,21 +61,9 @@ class LoadSequenceData final : public folly::RequestData {
     const std::weak_ptr<LoadTaskGroup> group;
 };
 
-// Ordered by priority, then sequence; zero retains the unspecified FIFO group.
-struct LoadGroupKey {
-    int8_t priority;
-    uint64_t sequence;
-
-    bool
-    operator<(const LoadGroupKey& other) const noexcept {
-        return priority != other.priority ? priority > other.priority
-                                          : sequence < other.sequence;
-    }
-};
-
 struct LoadGroupRegistry {
     std::mutex mutex;
-    std::map<LoadGroupKey, std::weak_ptr<LoadTaskGroup>> groups;
+    std::map<uint64_t, std::weak_ptr<LoadTaskGroup>> groups;
 };
 
 // Owns one load's FIFO. Adapters and ready-heap entries keep the group alive;
@@ -87,15 +73,16 @@ struct LoadTaskGroup {
     static constexpr size_t kReady = 1;
     static constexpr size_t kTask = 2;
 
-    LoadTaskGroup(std::shared_ptr<LoadGroupRegistry> registry, LoadGroupKey key)
-        : registry(std::move(registry)), key(key) {
+    LoadTaskGroup(std::shared_ptr<LoadGroupRegistry> registry,
+                  uint64_t sequence)
+        : registry(std::move(registry)), sequence(sequence) {
     }
 
     ~LoadTaskGroup() {
         while (TryDequeue()) {
         }
         std::lock_guard lock(registry->mutex);
-        const auto it = registry->groups.find(key);
+        const auto it = registry->groups.find(sequence);
         // An expired entry may already have been replaced by a new binding.
         if (it != registry->groups.end() && it->second.expired()) {
             registry->groups.erase(it);
@@ -134,7 +121,7 @@ struct LoadTaskGroup {
     }
 
     const std::shared_ptr<LoadGroupRegistry> registry;
-    const LoadGroupKey key;
+    const uint64_t sequence;
 
  private:
     static_assert(std::is_nothrow_move_constructible_v<Task>);
@@ -147,11 +134,7 @@ struct LoadTaskGroup {
     std::atomic<size_t> state{0};
 };
 
-// Keep master's weighted scheduler to simplify future backports. In 3.0,
-// HIGH, MIDDLE and LOW use separate pools, each submitting only MID_PRI.
-// Quota accounting still runs, but weights cannot change the dequeue order
-// within a pool. The smallest sequence wins, with FIFO ties.
-//
+// HIGH, MIDDLE and LOW use separate pools. Each queue orders by sequence.
 // Only groups are sorted. Producers on an already-ready group bypass mutex_;
 // consumers reserve a group under mutex_ and dequeue its FIFO after unlocking.
 class LoadTaskQueue final
@@ -162,32 +145,18 @@ class LoadTaskQueue final
         bool
         operator()(const std::shared_ptr<Group>& left,
                    const std::shared_ptr<Group>& right) const noexcept {
-            return right->key < left->key;
+            return right->sequence < left->sequence;
         }
     };
 
  public:
-    explicit LoadTaskQueue(std::array<size_t, 3> weights = {32, 8, 1})
-        : weights_(weights), remaining_(weights[0]) {
-    }
-
-    void
-    SetWeights(std::array<size_t, 3> weights) {
-        std::lock_guard lock(mutex_);
-        weights_ = weights;
-        next_priority_ = 0;
-        remaining_ = weights_[0];
-    }
-
     ~LoadTaskQueue() override {
         // A queued callable can own its adapter/group. Release callables before
         // dropping ready_ ownership, otherwise discarded work can form a cycle.
-        for (const auto& heap : ready_) {
-            for (const auto& group : heap) {
-                while (auto task = group->TryDequeue()) {
-                }
-                group->state.store(0, std::memory_order_relaxed);
+        for (const auto& group : ready_) {
+            while (auto task = group->TryDequeue()) {
             }
+            group->state.store(0, std::memory_order_relaxed);
         }
     }
 
@@ -195,13 +164,10 @@ class LoadTaskQueue final
     // Reserve heap capacity before publishing a group so add cannot allocate a
     // ready entry after it has already committed the task to the FIFO.
     std::shared_ptr<Group>
-    GetGroup(int8_t priority, uint64_t sequence) {
-        const LoadGroupKey key{
-            priority,
-            sequence == 0 ? std::numeric_limits<uint64_t>::max() : sequence};
+    GetGroup(uint64_t sequence) {
         {
             std::lock_guard lock(registry_->mutex);
-            const auto it = registry_->groups.find(key);
+            const auto it = registry_->groups.find(sequence);
             if (it != registry_->groups.end()) {
                 if (auto group = it->second.lock()) {
                     return group;
@@ -209,9 +175,9 @@ class LoadTaskQueue final
             }
         }
         // Allocate outside both locks; destroy a losing candidate after unlock.
-        auto candidate = std::make_shared<Group>(registry_, key);
+        auto candidate = std::make_shared<Group>(registry_, sequence);
         std::lock_guard registry_lock(registry_->mutex);
-        const auto it = registry_->groups.find(key);
+        const auto it = registry_->groups.find(sequence);
         if (it != registry_->groups.end()) {
             if (auto group = it->second.lock()) {
                 return group;
@@ -220,24 +186,17 @@ class LoadTaskQueue final
         {
             std::lock_guard lock(mutex_);
             const auto capacity = registry_->groups.size() + 1;
-            auto& heap = ready_[PriorityIndex(priority)];
-            if (heap.capacity() < capacity) {
-                heap.reserve(std::max(capacity, heap.capacity() * 2));
+            if (ready_.capacity() < capacity) {
+                ready_.reserve(std::max(capacity, ready_.capacity() * 2));
             }
         }
-        registry_->groups[key] = candidate;
+        registry_->groups[sequence] = candidate;
         return candidate;
     }
 
     folly::BlockingQueueAddResult
     add(Task&& task) override {
-        return addWithPriority(std::move(task), folly::Executor::MID_PRI);
-    }
-
-    folly::BlockingQueueAddResult
-    addWithPriority(Task&& task, int8_t priority) override {
-        // Folly's join poisons must follow ALL pending work, not a weighted
-        // LOW turn; otherwise every worker could exit with real work queued.
+        // Folly's join poisons must follow all pending work.
         if (!task.func_) {
             {
                 std::lock_guard lock(mutex_);
@@ -247,7 +206,7 @@ class LoadTaskQueue final
         }
         uint64_t sequence = 0;
         std::shared_ptr<Group> group;
-        if (task.func_ && task.context_) {
+        if (task.context_) {
             const auto* data = static_cast<const LoadSequenceData*>(
                 task.context_->getContextData(kLoadSequenceToken));
             if (data != nullptr) {
@@ -260,15 +219,13 @@ class LoadTaskQueue final
             // the lock so only the FIFO head needs to compete with the heap.
             {
                 std::lock_guard lock(mutex_);
-                ordinary_[PriorityIndex(priority)].emplace_back(
-                    OpContext{}.sequence_id, std::move(task));
+                ordinary_.emplace_back(OpContext{}.sequence_id,
+                                       std::move(task));
             }
             return available_.post();
         }
-        // A binding from a different executor or priority cannot reuse its group.
-        if (!group || group->registry != registry_ ||
-            group->key.priority != priority) {
-            group = GetGroup(priority, sequence);
+        if (!group || group->registry != registry_) {
+            group = GetGroup(sequence);
         }
         group->Enqueue(std::move(task));
         const auto previous =
@@ -279,19 +236,13 @@ class LoadTaskQueue final
             // Another producer may have published the group, and consumers may
             // already have reserved every task while this producer waited.
             if (state >= Group::kTask && !(state & Group::kReady)) {
-                auto& heap = ready_[PriorityIndex(priority)];
-                heap.push_back(group);
-                std::push_heap(heap.begin(), heap.end(), Later{});
+                ready_.push_back(group);
+                std::push_heap(ready_.begin(), ready_.end(), Later{});
                 group->state.fetch_or(Group::kReady, std::memory_order_release);
             }
         }
         // Every producer completes ready publication before posting a permit.
         return available_.post();
-    }
-
-    uint8_t
-    getNumPriorities() override {
-        return 3;
     }
 
     Task
@@ -314,50 +265,6 @@ class LoadTaskQueue final
     }
 
  private:
-    // Folly forwards signed priorities unchanged to the custom blocking queue.
-    static constexpr size_t
-    PriorityIndex(int8_t priority) noexcept {
-        return priority > folly::Executor::MID_PRI
-                   ? 0
-                   : (priority == folly::Executor::MID_PRI ? 1 : 2);
-    }
-
-    bool
-    HasWork(size_t index) const noexcept {
-        return !ready_[index].empty() || !ordinary_[index].empty();
-    }
-
-    bool
-    Empty() const noexcept {
-        return !HasWork(0) && !HasWork(1) && !HasWork(2);
-    }
-
-    void
-    ResetRoundIfIdle() noexcept {
-        if (Empty()) {
-            next_priority_ = 0;
-            remaining_ = weights_[0];
-        }
-    }
-
-    // Called under mutex_. Empty classes forfeit their quota; idle queues reset
-    // the round so a new burst starts with Urgent. No clock reads or allocation.
-    size_t
-    SelectPriority() noexcept {
-        for (size_t tried = 0; tried < weights_.size(); ++tried) {
-            if (remaining_ != 0 && HasWork(next_priority_)) {
-                --remaining_;
-                return next_priority_;
-            }
-            next_priority_ = (next_priority_ + 1) % weights_.size();
-            remaining_ = weights_[next_priority_];
-        }
-        // The starting class may be the only ready class with an exhausted quota.
-        assert(HasWork(next_priority_));
-        --remaining_;
-        return next_priority_;
-    }
-
     // Atomically clear readiness when reserving the last task. A racing producer
     // must then republish the group under mutex_ before waking another consumer.
     Task
@@ -365,23 +272,19 @@ class LoadTaskQueue final
         std::shared_ptr<Group> group;
         {
             std::lock_guard lock(mutex_);
-            if (Empty()) {
+            if (ready_.empty() && ordinary_.empty()) {
                 assert(stop_tasks_ != 0);
                 --stop_tasks_;
                 return Task();
             }
-            const auto index = SelectPriority();
-            auto& heap = ready_[index];
-            auto& fifo = ordinary_[index];
-            if (!fifo.empty() &&
-                (heap.empty() ||
-                 fifo.front().first < heap.front()->key.sequence)) {
-                auto task = std::move(fifo.front().second);
-                fifo.pop_front();
-                ResetRoundIfIdle();
+            if (!ordinary_.empty() &&
+                (ready_.empty() ||
+                 ordinary_.front().first < ready_.front()->sequence)) {
+                auto task = std::move(ordinary_.front().second);
+                ordinary_.pop_front();
                 return task;
             }
-            group = heap.front();
+            group = ready_.front();
             auto state = group->state.load(std::memory_order_relaxed);
             assert(state >= Group::kTask + Group::kReady &&
                    (state & Group::kReady));
@@ -396,9 +299,8 @@ class LoadTaskQueue final
                                                     std::memory_order_acq_rel,
                                                     std::memory_order_relaxed));
             if (next == 0) {
-                std::pop_heap(heap.begin(), heap.end(), Later{});
-                heap.pop_back();
-                ResetRoundIfIdle();
+                std::pop_heap(ready_.begin(), ready_.end(), Later{});
+                ready_.pop_back();
             }
         }
         // Release task storage and retired groups outside the scheduler lock.
@@ -408,12 +310,9 @@ class LoadTaskQueue final
     const std::shared_ptr<LoadGroupRegistry> registry_ =
         std::make_shared<LoadGroupRegistry>();
     std::mutex mutex_;
-    std::array<size_t, 3> weights_;
-    std::array<std::vector<std::shared_ptr<Group>>, 3> ready_;
-    std::array<std::deque<std::pair<uint64_t, Task>>, 3> ordinary_;
+    std::vector<std::shared_ptr<Group>> ready_;
+    std::deque<std::pair<uint64_t, Task>> ordinary_;
     size_t stop_tasks_{0};
-    size_t next_priority_{0};
-    size_t remaining_{weights_[0]};
     folly::ThrottledLifoSem available_;
 };
 
@@ -426,9 +325,8 @@ class PriorityThreadPoolExecutor final : public folly::CPUThreadPoolExecutor {
     }
 
     std::shared_ptr<LoadTaskGroup>
-    GetGroup(int8_t priority, uint64_t sequence) {
-        return static_cast<LoadTaskQueue*>(getTaskQueue())
-            ->GetGroup(priority, sequence);
+    GetGroup(uint64_t sequence) {
+        return static_cast<LoadTaskQueue*>(getTaskQueue())->GetGroup(sequence);
     }
 };
 
@@ -456,8 +354,7 @@ ScopedLoadSequence::ScopedLoadSequence(const OpContext* context,
     const auto sequence = inherit   ? existing->sequence
                           : context ? context->sequence_id
                                     : OpContext{}.sequence_id;
-    auto group =
-        pool ? pool->GetGroup(folly::Executor::MID_PRI, sequence) : nullptr;
+    auto group = pool && sequence != 0 ? pool->GetGroup(sequence) : nullptr;
     guard_.emplace(kLoadSequenceToken,
                    std::make_unique<LoadSequenceData>(sequence, group));
     group_ = std::move(group);

@@ -13,16 +13,15 @@ copy of the sequence.
 The MIDDLE, HIGH, and LOW thread pools each dequeue the smallest sequence in
 their own queue. Equal sequences are taken in submission order. A task without
 an operation sequence gets a new sequence on enqueue, so those tasks preserve
-FIFO order relative to one another. The queue stores these tasks in a FIFO
-per priority and compares its head with the smallest ready load sequence.
+FIFO order relative to one another. Each pool stores these tasks in one FIFO
+and compares its head with the smallest ready load sequence.
 This avoids allocating a group for every ordinary task. The ordering applies
 to pending work. Different workers can complete tasks in a different order.
 
-Each pool uses the grouped queue from `storage/LoadScheduling.cpp` in #56066.
-The 3.0 adapter submits every task at Folly's `MID_PRI` within its destination
-pool. Only one priority class has work, so the weighted rounds always select
-that class. A heap orders ready groups by sequence. Each group has a concurrent
-FIFO. Workers reserve a task under the scheduler lock and pop it after unlocking.
+Each pool uses the grouped FIFO and task reservation logic from #56066.
+Since 3.0 routes priorities to separate pools, each pool needs only one
+heap of ready groups keyed by sequence. Workers reserve a task under the
+scheduler lock and pop it from the group FIFO after unlocking.
 
 `LoadCellBatchAsync` binds the destination group once per batch submission
 scope. The scope keeps the group alive and Folly request contexts hold weak
