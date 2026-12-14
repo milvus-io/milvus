@@ -5055,7 +5055,10 @@ func formatInt64(intArray []int64) []string {
 	return stringArray
 }
 
-func withRESTDefaultOutputFields(ctx context.Context, c *gin.Context, fields []string) context.Context {
+func withRESTDefaultOutputFields(ctx context.Context, c *gin.Context, schema *schemapb.CollectionSchema, fields []string) context.Context {
+	if schema != nil && !typeutil.IsExternalCollectionNoRawDataMode(schema) {
+		return ctx
+	}
 	if len(fields) != 1 || fields[0] != DefaultOutputFields {
 		return ctx
 	}

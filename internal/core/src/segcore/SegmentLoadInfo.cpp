@@ -317,11 +317,18 @@ SegmentLoadInfo::ConvertFieldIndexInfoToLoadIndexInfo(
         load_index_info.index_params[kv_pair.key()] = kv_pair.value();
     }
 
-    load_index_info.warmup_policy = ResolveIndexWarmupPolicy(
-        IndexParamOrEmpty(load_index_info, index::WARMUP),
-        IsVectorDataType(load_index_info.field_type),
-        *fields,
-        field_id);
+    if (fields->is_no_raw_data_mode()) {
+        load_index_info.warmup_policy = ResolveIndexWarmupPolicy(
+            IndexParamOrEmpty(load_index_info, index::WARMUP),
+            IsVectorDataType(load_index_info.field_type),
+            *fields,
+            field_id);
+    } else if (!fields->ShouldPreload(field_id)) {
+        load_index_info.warmup_policy = "disable";
+    } else {
+        load_index_info.warmup_policy =
+            IndexParamOrEmpty(load_index_info, index::WARMUP);
+    }
 
     // Inject scalar index version into index_params for scalar indexes
     auto scalar_version = field_index_info->current_scalar_index_version();

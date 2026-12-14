@@ -311,15 +311,16 @@ FillRetrieveFieldsOrdered(CSegmentInterface* segments,
                     static_cast<SegmentInternalInterface*>(segments[seg_idx]);
             }
 
-            // Keep each sealed generation pinned from its size estimate
-            // through output materialization.
             int64_t estimated_size = 0;
             for (auto& [segment_index, selected] : segment_fields) {
                 milvus::futures::throwIfCancelled(cancel_token);
-                selected.read_lease =
-                    AcquireSegmentReadLease(selected.segment, cancel_token);
-                if (selected.read_lease) {
-                    selected.snapshot = selected.segment->CaptureReadSnapshot();
+                if (plan->schema_->is_no_raw_data_mode()) {
+                    selected.read_lease =
+                        AcquireSegmentReadLease(selected.segment, cancel_token);
+                    if (selected.read_lease) {
+                        selected.snapshot =
+                            selected.segment->CaptureReadSnapshot();
+                    }
                 }
 
                 AddFieldEstimate(
@@ -338,8 +339,11 @@ FillRetrieveFieldsOrdered(CSegmentInterface* segments,
                 milvus::OpContext op_ctx(cancel_token);
                 op_ctx.runtime_load_priority =
                     milvus::proto::common::LoadPriority::HIGH;
-                // Growing segments have no pinned generation and keep their
-                // capture on the materialization executor.
+                auto local_read_lease =
+                    materialized.read_lease
+                        ? std::shared_ptr<milvus::segcore::SegmentReadLease>{}
+                        : AcquireSegmentReadLease(materialized.segment,
+                                                  cancel_token);
                 auto snapshot =
                     materialized.read_lease
                         ? materialized.snapshot
