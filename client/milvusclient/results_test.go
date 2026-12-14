@@ -299,12 +299,15 @@ func (s *ResultSetSuite) TestSearchResultUnmarshalPointerPK() {
 		}),
 	}
 
-	var receiver []*PtrPKData
+	existingID := int64(99)
+	receiver := []*PtrPKData{{A: &existingID}}
 	err := sr.Unmarshal(&receiver)
 	s.NoError(err)
-	s.Require().Len(receiver, 3)
+	s.Require().Len(receiver, 4)
+	s.Same(&existingID, receiver[0].A)
+	s.Equal(int64(99), existingID)
 
-	for idx, row := range receiver {
+	for idx, row := range receiver[1:] {
 		s.Require().NotNil(row.A)
 		s.Equal(idData[idx], *row.A)
 		s.Equal(vectorData[idx], row.V)
