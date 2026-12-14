@@ -98,6 +98,33 @@ func (r *pinReconciler) RefreshDataView(ctx context.Context, _ int64) (*viewpb.D
 	return r.refresh(ctx)
 }
 
+func TestCollectionPinRejectsInvalidAndStaleRequests(t *testing.T) {
+	var s *Server
+	s = pinServer(t, func() {
+		// Drop and recreate under the same name while the request waits for the DDL guard.
+		s.metaView.(metacache.MetaStore).RemoveCollection(100)
+		replacement := testDescribeCollection(101, []string{pinTestChannel})
+		replacement.Schema.Name = "items"
+		putTestCollection(s, replacement, 1)
+	})
+	check := func(id int64, action querypb.CollectionPinRequest_Action, duration int64, want error) {
+		t.Helper()
+		resp, err := s.CollectionPin(t.Context(), &querypb.CollectionPinRequest{CollectionID: id, Action: action, DurationMs: duration})
+		require.NoError(t, err)
+		require.ErrorIs(t, merr.Error(resp.GetStatus()), want)
+	}
+	s.UpdateStateCode(commonpb.StateCode_Abnormal)
+	check(100, querypb.CollectionPinRequest_Get, 0, merr.ErrServiceNotReady)
+	s.UpdateStateCode(commonpb.StateCode_Healthy)
+	check(0, querypb.CollectionPinRequest_Get, 0, merr.ErrParameterInvalid)
+	check(100, 99, 0, merr.ErrParameterInvalid)
+	check(100, querypb.CollectionPinRequest_Pin, 0, merr.ErrParameterInvalid)
+	check(100, querypb.CollectionPinRequest_Pin, -1, merr.ErrCollectionNotFound)
+	check(100, querypb.CollectionPinRequest_Get, 0, merr.ErrCollectionNotFound)
+	require.Empty(t, s.qviewsRuntime.loadConfigStore.Pins())
+	require.False(t, s.qviewsRuntime.loadConfigStore.Contains(101))
+}
+
 func TestCollectionPinLifecycle(t *testing.T) {
 	s := pinServer(t, nil)
 	enableAutoReleaseForTest(t)

@@ -10,6 +10,28 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
+func TestCollectionPinRevokeRecoveredView(t *testing.T) {
+	view := buildTestView(1)
+	view.Meta.Vchannel = "by-dev-rootcoord-dml_100v0"
+	shard := qviews.ShardID{ReplicaID: view.Meta.ReplicaId, VChannel: view.Meta.Vchannel}
+	view.Meta.Pin = true
+	view.Meta.State = viewpb.QueryViewState_QueryViewStateUp
+	catalog, transport := newMockCatalog(), newMockSyncer()
+	catalog.listed = []*viewpb.QueryViewOfShard{view}
+	registry := newTestRegistry(t, catalog, transport)
+	require.Equal(t, 1, transport.syncViewCount())
+	transport.reset()
+
+	registry.RevokeCachePins(view.Meta.CollectionId)
+	registry.RevokeCachePins(view.Meta.CollectionId)
+	require.NoError(t, registry.flushScheduler.Flush(t.Context()))
+	require.Equal(t, 1, transport.syncViewCount())
+	target := transport.syncedViews[0].View
+	require.Equal(t, testQN1, target.WorkNode())
+	require.False(t, target.IntoProto().GetMeta().GetPin())
+	require.NotNil(t, registry.Get(shard).Stats().UpVersion)
+}
+
 func TestCollectionPinRequiresFreshProofFromEveryOwner(t *testing.T) {
 	view := buildTestView(2)
 	view.Meta.Pin = true
@@ -27,6 +49,9 @@ func TestCollectionPinRequiresFreshProofFromEveryOwner(t *testing.T) {
 		sm.OnNodeStateReported(ack)
 	}
 	report(1, qviews.QueryViewStateReady, 0)
+	duplicate := qnReport(view, 1, qviews.QueryViewStateReady, 1000, 1000).(*qviews.QueryViewAtQueryNode)
+	duplicate.ViewOfQueryNode().PinReady = true
+	require.False(t, sm.matchesPinAssignment(duplicate.ViewOfQueryNode()))
 	report(2, qviews.QueryViewStatePreparing, merr.Code(merr.ErrServiceDiskLimitExceeded))
 	require.Equal(t, merr.Code(merr.ErrServiceDiskLimitExceeded), sm.pinProgress().ErrorCode)
 	require.False(t, sm.pinProgress().Ready)

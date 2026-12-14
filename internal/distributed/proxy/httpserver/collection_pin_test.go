@@ -34,6 +34,18 @@ func TestCollectionPinREST(t *testing.T) {
 	defer params.Save(quota.Key, old)
 	p := &pinProxy{MockProxy: mocks.NewMockProxy(t)}
 	engine := initHTTPServerV2(p, false)
+	checkRejection := func(handler http.Handler, body string, want error) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, versionalV2(CollectionCategory, "pin"), strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		var result struct{ Code int32 }
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &result))
+		require.Equal(t, merr.Code(want), result.Code)
+	}
+	checkRejection(engine, `{"collectionName":"items","partitionNames":["p1"],"duration":"1h"}`, merr.ErrParameterInvalid)
+	checkRejection(initHTTPServerV2(p.MockProxy, false), `{"collectionName":"items","duration":"1h"}`, merr.ErrServiceUnimplemented)
 	for _, tc := range []struct {
 		route, duration string
 		action          querypb.CollectionPinRequest_Action
