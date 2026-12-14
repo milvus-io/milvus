@@ -107,6 +107,47 @@ TEST_F(ThreadPoolTest, OrdersPendingLoadsBySequenceAndPreservesFifoTies) {
     EXPECT_EQ(order, (std::vector<int>{1, 2, 3, 4, 5, 6}));
 }
 
+TEST_F(ThreadPoolTest, MergesUnboundFifoWithSequenceGroups) {
+    using namespace std::chrono_literals;
+    std::vector<int> order;
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    ThreadPool pool(0.25, "mixed_queue", /*order_loads_by_sequence=*/true);
+    auto blocker = pool.Submit([&] {
+        entered.set_value();
+        gate.wait();
+    });
+    auto unblock = folly::makeGuard([&] { release.set_value(); });
+    ASSERT_EQ(entered.get_future().wait_for(5s), std::future_status::ready);
+
+    auto submit = [&](int id) {
+        return pool.Submit([&, id] { order.push_back(id); });
+    };
+    auto first = submit(1);
+    OpContext earlier;
+    auto middle = submit(4);
+    OpContext later;
+    auto last = submit(6);
+    {
+        storage::ScopedLoadSequence bind(&later, &pool);
+        submit(5);
+    }
+    {
+        storage::ScopedLoadSequence bind(&earlier, &pool);
+        submit(2);
+        submit(3);
+    }
+    unblock.dismiss();
+    release.set_value();
+    pool.ShutDown();
+    blocker.get();
+    first.get();
+    middle.get();
+    last.get();
+    EXPECT_EQ(order, (std::vector<int>{1, 2, 3, 4, 5, 6}));
+}
+
 TEST_F(ThreadPoolTest, ConcurrentProducersReuseAndDrainSequenceGroups) {
     OpContext older;
     OpContext newer;

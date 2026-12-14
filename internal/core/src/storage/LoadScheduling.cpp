@@ -21,6 +21,7 @@
 #include <atomic>
 #include <array>
 #include <cassert>
+#include <deque>
 #include <limits>
 #include <map>
 #include <memory>
@@ -254,14 +255,20 @@ class LoadTaskQueue final
                 group = data->group.lock();
             }
         }
-        // Foreign contexts and Folly's shutdown tasks cannot reuse another
-        // executor's group, or an adapter bound to a different priority.
+        if (sequence == 0) {
+            // Ordinary tasks have unique, increasing IDs. Assign them under
+            // the lock so only the FIFO head needs to compete with the heap.
+            {
+                std::lock_guard lock(mutex_);
+                ordinary_[PriorityIndex(priority)].emplace_back(
+                    OpContext{}.sequence_id, std::move(task));
+            }
+            return available_.post();
+        }
+        // A binding from a different executor or priority cannot reuse its group.
         if (!group || group->registry != registry_ ||
             group->key.priority != priority) {
-            // 3.0 also runs ordinary work in these pools. Give unbound tasks
-            // an enqueue-time sequence so later loads cannot starve them.
-            group = GetGroup(priority,
-                             sequence ? sequence : OpContext{}.sequence_id);
+            group = GetGroup(priority, sequence);
         }
         group->Enqueue(std::move(task));
         const auto previous =
@@ -315,12 +322,30 @@ class LoadTaskQueue final
                    : (priority == folly::Executor::MID_PRI ? 1 : 2);
     }
 
+    bool
+    HasWork(size_t index) const noexcept {
+        return !ready_[index].empty() || !ordinary_[index].empty();
+    }
+
+    bool
+    Empty() const noexcept {
+        return !HasWork(0) && !HasWork(1) && !HasWork(2);
+    }
+
+    void
+    ResetRoundIfIdle() noexcept {
+        if (Empty()) {
+            next_priority_ = 0;
+            remaining_ = weights_[0];
+        }
+    }
+
     // Called under mutex_. Empty classes forfeit their quota; idle queues reset
     // the round so a new burst starts with Urgent. No clock reads or allocation.
     size_t
     SelectPriority() noexcept {
         for (size_t tried = 0; tried < weights_.size(); ++tried) {
-            if (remaining_ != 0 && !ready_[next_priority_].empty()) {
+            if (remaining_ != 0 && HasWork(next_priority_)) {
                 --remaining_;
                 return next_priority_;
             }
@@ -328,7 +353,7 @@ class LoadTaskQueue final
             remaining_ = weights_[next_priority_];
         }
         // The starting class may be the only ready class with an exhausted quota.
-        assert(!ready_[next_priority_].empty());
+        assert(HasWork(next_priority_));
         --remaining_;
         return next_priority_;
     }
@@ -340,12 +365,22 @@ class LoadTaskQueue final
         std::shared_ptr<Group> group;
         {
             std::lock_guard lock(mutex_);
-            if (ready_[0].empty() && ready_[1].empty() && ready_[2].empty()) {
+            if (Empty()) {
                 assert(stop_tasks_ != 0);
                 --stop_tasks_;
                 return Task();
             }
-            auto& heap = ready_[SelectPriority()];
+            const auto index = SelectPriority();
+            auto& heap = ready_[index];
+            auto& fifo = ordinary_[index];
+            if (!fifo.empty() &&
+                (heap.empty() ||
+                 fifo.front().first < heap.front()->key.sequence)) {
+                auto task = std::move(fifo.front().second);
+                fifo.pop_front();
+                ResetRoundIfIdle();
+                return task;
+            }
             group = heap.front();
             auto state = group->state.load(std::memory_order_relaxed);
             assert(state >= Group::kTask + Group::kReady &&
@@ -363,11 +398,7 @@ class LoadTaskQueue final
             if (next == 0) {
                 std::pop_heap(heap.begin(), heap.end(), Later{});
                 heap.pop_back();
-                if (ready_[0].empty() && ready_[1].empty() &&
-                    ready_[2].empty()) {
-                    next_priority_ = 0;
-                    remaining_ = weights_[0];
-                }
+                ResetRoundIfIdle();
             }
         }
         // Release task storage and retired groups outside the scheduler lock.
@@ -379,6 +410,7 @@ class LoadTaskQueue final
     std::mutex mutex_;
     std::array<size_t, 3> weights_;
     std::array<std::vector<std::shared_ptr<Group>>, 3> ready_;
+    std::array<std::deque<std::pair<uint64_t, Task>>, 3> ordinary_;
     size_t stop_tasks_{0};
     size_t next_priority_{0};
     size_t remaining_{weights_[0]};

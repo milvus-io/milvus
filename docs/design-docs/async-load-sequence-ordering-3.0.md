@@ -13,8 +13,10 @@ copy of the sequence.
 The MIDDLE, HIGH, and LOW thread pools each dequeue the smallest sequence in
 their own queue. Equal sequences are taken in submission order. A task without
 an operation sequence gets a new sequence on enqueue, so those tasks preserve
-FIFO order relative to one another. The ordering applies to pending work.
-Different workers can complete tasks in a different order.
+FIFO order relative to one another. The queue stores these tasks in a FIFO
+per priority and compares its head with the smallest ready load sequence.
+This avoids allocating a group for every ordinary task. The ordering applies
+to pending work. Different workers can complete tasks in a different order.
 
 Each pool uses the grouped queue from `storage/LoadScheduling.cpp` in #56066.
 The 3.0 adapter submits every task at Folly's `MID_PRI` within its destination
@@ -35,8 +37,9 @@ admission to the transient memory budget.
 When `common.diskWriteNumThreads` is positive, `FileWriteWorkerPool` uses its
 own sequence queue for writes and final flushes. All writers submit at
 `MID_PRI`, so an older LOW load can precede a newer HIGH load. The writer's
-I/O priority still controls buffering and rate limiting. Reconfiguration drains
-accepted work on the retired pool. With the pool disabled, callers write
-directly.
+I/O priority still controls buffering and rate limiting. Changes between
+positive worker counts preserve the executor and its queue. Disabling the pool
+drains accepted work before a subsequent configuration can create a new pool.
+With the pool disabled, callers write directly.
 
 [master]: https://github.com/milvus-io/milvus/pull/56066
