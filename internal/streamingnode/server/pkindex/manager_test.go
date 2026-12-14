@@ -42,3 +42,15 @@ func TestParamsFromConfig(t *testing.T) {
 func TestNewManagerWithoutACommitterPanics(t *testing.T) {
 	assert.Panics(t, func() { NewManager(ManagerConfig{}) })
 }
+
+func TestParamsFromConfigClampsNegativeSizes(t *testing.T) {
+	assert.Zero(t, nonNegativeUint64(-1))
+	assert.Zero(t, nonNegativeUint64(0))
+	assert.Equal(t, uint64(42), nonNegativeUint64(42))
+
+	paramtable.Init()
+	params := paramtable.Get()
+	params.Save(params.StreamingCfg.PKIndexHandoverActiveBytes.Key, "-1")
+	defer params.Reset(params.StreamingCfg.PKIndexHandoverActiveBytes.Key)
+	assert.Zero(t, ParamsFromConfig().ActiveBytes)
+}

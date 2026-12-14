@@ -70,15 +70,22 @@ func ParamsFromConfig() Params {
 	cfg := &paramtable.Get().StreamingCfg
 	grace := paramtable.Get().DataCoordCfg.PKIndexGCGrace.GetAsDuration(time.Second)
 	return Params{
-		MemTableSize:  uint64(cfg.PKIndexMemTableSize.GetAsSize()),
+		MemTableSize:  nonNegativeUint64(cfg.PKIndexMemTableSize.GetAsSize()),
 		ReuploadAfter: grace / 2,
-		ActiveBytes:   uint64(cfg.PKIndexHandoverActiveBytes.GetAsSize()),
-		TailBytes:     uint64(cfg.PKIndexHandoverTailBytes.GetAsSize()),
-		SoftWatermark: uint64(cfg.WALRecoveryTailSoftWatermark.GetAsSize()),
+		ActiveBytes:   nonNegativeUint64(cfg.PKIndexHandoverActiveBytes.GetAsSize()),
+		TailBytes:     nonNegativeUint64(cfg.PKIndexHandoverTailBytes.GetAsSize()),
+		SoftWatermark: nonNegativeUint64(cfg.WALRecoveryTailSoftWatermark.GetAsSize()),
 		BackoffBase:   defaultBackoffBase,
 		MaxBackoff:    cfg.PKIndexHandoverMaxBackoff.GetAsDurationByParse(),
 		StallTimeout:  paramtable.Get().DataNodeCfg.SyncPeriod.GetAsDuration(time.Second),
 	}
+}
+
+func nonNegativeUint64(v int64) uint64 {
+	if v < 0 {
+		return 0
+	}
+	return uint64(v)
 }
 
 // WALTailSnapshot is what the WAL recovery storage knows about its tail when

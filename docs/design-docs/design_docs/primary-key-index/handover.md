@@ -92,7 +92,7 @@ The handover owns the types that it exchanges with the manifest service:
 | Type | Fields |
 |---|---|
 | `ManifestView` | `Version`, `SSTBasePath`, `CheckpointTimeTick`, `SSTs []sst.Info` |
-| `FlushArgs` | `CollectionID`, `VChannel`, `PChannelTerm`, `PKDataType`, `AddSSTs []sst.Info`, `CheckpointTimeTick` |
+| `FlushArgs` | `CollectionID`, `VChannel`, `PChannelTerm`, `AddSSTs []sst.Info`, `CheckpointTimeTick` |
 
 ```go
 type Committer interface {
@@ -100,8 +100,7 @@ type Committer interface {
 }
 ```
 
-- The first `CommitFlush` of a vchannel creates its manifest at version 1
-  with `PKDataType`.
+- The first `CommitFlush` of a vchannel creates its manifest at version 1.
 
 The streaming node does not claim a pchannel. The manifest service fences a
 flush through the pchannel meta of the streaming coordinator: a
@@ -132,7 +131,7 @@ later change (see [Not done in this change](#not-done-in-this-change)):
 |---|---|
 | `ChannelNotAvailable` | `ErrFenced` |
 | `ChannelPKIndexSSTReclaimed` | `ErrSSTReclaimed` |
-| `ServiceInternal`, `ParameterInvalid`, `DataIntegrity` | `ErrRejected` |
+| `ServiceInternal`, `ParameterInvalid`, `DataIntegrity`, `IoPermissionDenied`, `IoBucketNotFound`, `IoInvalidCredentials`, `IoEntityTooLarge` | `ErrRejected` |
 | `ServiceUnavailable`, `ServiceNotReady`, a timeout, a cancel | retryable, unchanged |
 
 The streaming node computes the SST base path of a vchannel itself, with
@@ -160,10 +159,11 @@ WAL would lose the writes before the checkpoint. This change does not inject a
 The pkindex interceptor is a thin shell. It translates WAL events into calls on
 the primary key index:
 
-- Before the downstream append, the interceptor calls
-  `PChannelIndexManager.Decider(vchannel).Decide`. `Decide` returns a
-  `WriteIntent`. A vchannel without an index (it closed between the lookup of
-  the target and the call) gives the on-shutdown error of the streaming node.
+- Before the downstream append, the interceptor looks up the vchannel via
+  `PChannelIndexManager.Lookup(vchannel)` and calls `Decider.Decide`. `Decide`
+  returns a `WriteIntent`. A vchannel without an index (it closed between the
+  lookup of the target and the call) gives the on-shutdown error of the
+  streaming node.
 - After the append, the interceptor calls `WriteIntent.Appended`,
   `WriteIntent.NotAppended` or `WriteIntent.InDoubt`. None of them marks the
   `Index` dirty: the observe does, when it applies the message.
@@ -246,16 +246,18 @@ integration suite of the write path runs without a special binary.
 A handover has three steps. Only one handover of a vchannel runs at a time.
 
 ```
-Prepare (only when the vchannel has no pending request):
-  covered := lastObserved                     read it first, see Coverage
-  if covered <= lastCommittedTimeTick: stop   nothing new is observed
-  RotateGeneration                             freeze the active generation
-  for each frozen generation, newest first:   includes leftovers of failed handovers
-      StageFrozen                             same tables, same IDs on every call
+Prepare (when the vchannel has no staged pending request):
+  if no pending handover exists:
+      covered := lastObserved                     read it first, see Coverage
+      if covered <= lastCommittedTimeTick: stop   nothing new is observed
+      RotateGeneration                             freeze the active generation
+      record {gens, covered, staged=false} as pending right away
+  for each frozen generation in pending.gens:     resumes without rotating again
+      StageFrozen                                  same tables, same IDs on every call
       hard-link each table to <dir>/sst/<id>.sst
-  request := CommitFlushRequest{pk_data_type, add_ssts, checkpoint_time_tick = covered}
-  record it as the pending request at once    no upload yet
-                                              (request is nil when there are no tables)
+  request := CommitFlushRequest{add_ssts, checkpoint_time_tick = covered}
+  record {gens, local, request, covered, staged=true} as pending (no upload yet;
+                                                  request is nil when there are no tables)
 
 Upload (skipped when the request is nil):
   if no upload finished, or the upload is older than grace/2:
@@ -265,25 +267,23 @@ Commit (a retry sends the same pending request, except after ErrSSTReclaimed):
   request is nil:  DropFrozen the generations, lastCommittedTimeTick = covered
   otherwise:       before := installed version
                    CommitFlush(request) → complete manifest
-                   ErrSSTReclaimed: give the tables new IDs, upload, commit
+                   ErrSSTReclaimed: reallocate SST IDs, upload, commit
                                     again at once; a second one fails the step
-                   manifest.version < before or
+                   manifest.version <= 0 or manifest.version < before or
                    manifest.checkpoint < covered:  ErrRejected, keep the generations
                    installIfNewer(manifest, retire the generations)
                    lastCommittedTimeTick = covered, clear the pending request
 ```
 
-`Prepare` does not upload. The `Index` records its result as pending before
-`Upload` starts. So a failed upload keeps the pending request, and the retry
-does not rotate again. If `Prepare` uploaded and a failed upload left no
-pending request, each retry would rotate once more. During a long object
-storage outage, a retry each minute would make about 1440 frozen generations a
-day. Each one is a separate engine database on the read path.
-
-`Prepare` itself can still fail after the rotate, when `StageFrozen` or the
-hard link fails. Then no pending request exists, and the retry rotates again.
-The cause is a local disk error. A disk that keeps failing adds one frozen
-generation at each retry.
+`Prepare` does not upload. The `Index` records `{gens, covered}` as an unstaged
+pending handover immediately after `RotateGeneration`, and publishes the staged
+request before `Upload` starts. So a failed `StageFrozen` (for example an
+`AllocID` RPC failure), link failure, or upload failure keeps the pending
+handover, and the retry resumes via `shouldFlushPending` without rotating
+another generation. Without this, during a long outage or coordinator hiccup a
+retry each minute would make about 1440 frozen generations a day, each a
+separate engine database on the read path, and a size-only trigger would stall
+once `ActiveBytes` dropped to zero after the rotate.
 
 Upload and commit run outside every engine lock (see
 [Locking](core-library.md#locking)).
@@ -750,8 +750,13 @@ interceptor uses the index only when the `Manager` exists.
 - **`LastAcked` for WAL truncation.** `PChannelIndexManager.LastAcked` exists, but the WAL
   recovery storage does not use it. It goes in with recovery, because the
   bound only matters with replay.
-- **Compaction and the view sync after it.** Nothing merges committed tables.
-  Files in `sst/` that leave the committed set are not deleted.
+- **Post-compaction view sync, `sorted_run_id` propagation, and local `sst/` cleanup.**
+  Compaction is now on master (#54363). Once a `Committer` is wired,
+  `CommitFlush` may return a compacted manifest whose outputs (up to
+  `targetFileSize`, 128 MiB) are downloaded synchronously in `installIfNewer`.
+  Periodic manifest sync between handovers, carrying `SSTRef.sorted_run_id`
+  through the adapter/install path, and deleting obsolete local files in `sst/`
+  after tables leave the installed set remain follow-up work.
 - **A sweep of orphan local directories.** When the removal at DropCollection
   fails, or the node stops between the append and the removal, the directory
   of the dropped vchannel stays on disk. A sweep at WAL open can remove the

@@ -27,7 +27,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	pkroot "github.com/milvus-io/milvus/internal/pkindex"
 	"github.com/milvus-io/milvus/internal/pkindex/codec"
 	"github.com/milvus-io/milvus/internal/pkindex/engine"
@@ -96,7 +95,6 @@ func TestHandoverNormal(t *testing.T) {
 	assert.Equal(t, testCollectionID, req.CollectionID)
 	assert.Equal(t, testVChannel, req.VChannel)
 	assert.Equal(t, testTerm, req.PChannelTerm)
-	assert.Equal(t, schemapb.DataType_Int64, req.PKDataType)
 	require.NotEmpty(t, req.AddSSTs)
 
 	for _, ref := range req.AddSSTs {
@@ -134,7 +132,6 @@ func TestFirstHandoverCreatesTheManifest(t *testing.T) {
 	require.True(t, idx.handover(t))
 	reqs := idx.committer.requestList()
 	require.Len(t, reqs, 1)
-	assert.Equal(t, schemapb.DataType_Int64, reqs[0].PKDataType)
 	m := idx.committer.manifest(testVChannel)
 	assert.EqualValues(t, 1, m.Version)
 	assert.Equal(t, idx.sstStore.sstBasePath, m.SSTBasePath)
@@ -279,6 +276,13 @@ func TestHandoverRejectsAManifestThatWentBack(t *testing.T) {
 		installed int64
 		rewrite   func(m ManifestView) ManifestView
 	}{
+		"zero version on first flush": {
+			installed: 0,
+			rewrite: func(m ManifestView) ManifestView {
+				m.Version = 0
+				return m
+			},
+		},
 		"version below the installed one": {installed: 100},
 		"checkpoint below the covered time tick": {rewrite: func(m ManifestView) ManifestView {
 			m.CheckpointTimeTick = 49
@@ -501,8 +505,7 @@ func (ti *testIndex) reclaimAt(id sst.ID) {
 		cur := c.manifests[testVChannel]
 		if cur == nil {
 			cur = &fakeManifest{
-				View:       ManifestView{SSTBasePath: ti.sstStore.sstBasePath},
-				PKDataType: schemapb.DataType_Int64,
+				View: ManifestView{SSTBasePath: ti.sstStore.sstBasePath},
 			}
 			c.manifests[testVChannel] = cur
 		}
@@ -600,4 +603,36 @@ func TestAppliedRetryIsNotReclaimed(t *testing.T) {
 	assert.Equal(t, reqs[0], reqs[1])
 	assert.Zero(t, idx.syncs.Load())
 	assert.EqualValues(t, 50, idx.LastCommittedTimeTick())
+}
+
+// TestReallocateSSTIDsCleansPartialLinksOnError checks that when AllocID fails
+// partway through reallocating multiple SST IDs, hard-links created for the
+// earlier SSTs are removed while the original pending links remain intact.
+func TestReallocateSSTIDsCleansPartialLinksOnError(t *testing.T) {
+	ctx := context.Background()
+	idx := newTestIndex(t)
+	// Create two frozen generations so the pending handover holds 2 SSTs.
+	idx.insert(t, 10, 1, 2)
+	_, err := idx.eng.RotateGeneration(ctx)
+	require.NoError(t, err)
+	idx.insert(t, 20, 3, 4)
+	idx.observed.Store(50)
+
+	p, err := idx.prepare(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, p)
+	require.Len(t, p.request.AddSSTs, 2)
+
+	// 1st AllocID succeeds (nil error), 2nd AllocID fails.
+	firstNewID := sst.ID(idx.nextID.Load() + 1)
+	idx.allocMu.Lock()
+	idx.allocErrs = []error{nil, merr.WrapErrServiceUnavailable("id allocator down")}
+	idx.allocMu.Unlock()
+
+	_, err = idx.reallocateSSTIDs(ctx, p)
+	require.Error(t, err)
+	assert.NoFileExists(t, sstPath(idx.sstStore.dir, firstNewID), "partial new hard-link must be cleaned up on error")
+	for _, ref := range p.request.AddSSTs {
+		assert.FileExists(t, p.local[ref.ID], "original pending links must stay intact")
+	}
 }

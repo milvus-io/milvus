@@ -76,10 +76,9 @@ func (s *handoverSchedule) nextAttempt() time.Time {
 // signals a trigger or the backoff of a failed handover ends. There is no
 // ticker: the persisted TimeTicks of the WAL are the clock of the triggers,
 // and the WAL appends one at least every forced persist interval.
-func (c *PChannelIndexManager) startDriver() {
-	c.driverDone = make(chan struct{})
+func (c *PChannelIndexManager) startDriver(done chan struct{}) {
 	go func() {
-		defer close(c.driverDone)
+		defer close(done)
 		timer := time.NewTimer(time.Hour)
 		if !timer.Stop() {
 			<-timer.C

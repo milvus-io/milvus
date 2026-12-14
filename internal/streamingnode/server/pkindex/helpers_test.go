@@ -130,6 +130,9 @@ type testEnv struct {
 
 	fatalMu sync.Mutex
 	fatals  []error
+
+	allocMu   sync.Mutex
+	allocErrs []error
 }
 
 func defaultTestParams() Params {
@@ -157,9 +160,22 @@ func newTestEnv(t *testing.T, sched nodescheduler.Scheduler) *testEnv {
 	var nextID atomic.Int64
 	nextID.Store(1000)
 	env.mgr = NewManager(ManagerConfig{
-		Root:            env.root,
-		Shared:          shared,
-		AllocID:         func(context.Context) (int64, error) { return nextID.Add(1), nil },
+		Root:   env.root,
+		Shared: shared,
+		AllocID: func(context.Context) (int64, error) {
+			env.allocMu.Lock()
+			if len(env.allocErrs) > 0 {
+				err := env.allocErrs[0]
+				env.allocErrs = env.allocErrs[1:]
+				env.allocMu.Unlock()
+				if err != nil {
+					return 0, err
+				}
+			} else {
+				env.allocMu.Unlock()
+			}
+			return nextID.Add(1), nil
+		},
 		Store:           env.store,
 		StorageRootPath: testStorageRoot,
 		Committer:       env.client,
@@ -338,6 +354,8 @@ type testIndex struct {
 	nextID    atomic.Int64
 	syncFloor atomic.Int64
 	syncs     atomic.Int64
+	allocMu   sync.Mutex
+	allocErrs []error
 	observed  *atomic.Uint64
 	params    atomic.Pointer[Params]
 }
@@ -364,9 +382,22 @@ func openTestIndex(t *testing.T) *testIndex {
 	p := Params{ReuploadAfter: time.Hour, BackoffBase: time.Millisecond, MaxBackoff: 10 * time.Millisecond}
 	ti.params.Store(&p)
 	mgr := NewManager(ManagerConfig{
-		Root:    ti.root,
-		Shared:  ti.shared,
-		AllocID: func(context.Context) (int64, error) { return ti.nextID.Add(1), nil },
+		Root:   ti.root,
+		Shared: ti.shared,
+		AllocID: func(context.Context) (int64, error) {
+			ti.allocMu.Lock()
+			if len(ti.allocErrs) > 0 {
+				err := ti.allocErrs[0]
+				ti.allocErrs = ti.allocErrs[1:]
+				ti.allocMu.Unlock()
+				if err != nil {
+					return 0, err
+				}
+			} else {
+				ti.allocMu.Unlock()
+			}
+			return ti.nextID.Add(1), nil
+		},
 		SyncIDAllocator: func() {
 			ti.syncs.Add(1)
 			if floor := ti.syncFloor.Load(); ti.nextID.Load() < floor {

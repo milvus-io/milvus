@@ -79,9 +79,14 @@ func observeHandoverDuration(stage handoverStage, start time.Time) {
 type pendingHandover struct {
 	// gens are the frozen generations that the handover retires.
 	gens []engine.Generation
+	// staged is true once StageFrozen and linkStaged finished for gens and
+	// local/request are populated. When staged is false, a retry resumes
+	// staging gens without rotating another generation.
+	staged bool
 	// local maps the tables of request to their local SST files.
 	local map[sst.ID]string
-	// request is nil when there is nothing to publish.
+	// request is nil when staged is true and there is nothing to publish, or
+	// while staged is false.
 	request *FlushArgs
 	// covered is the checkpoint that the handover commits.
 	covered uint64
@@ -119,27 +124,29 @@ func (idx *Index) Handover(taskCtx context.Context) (committed bool, err error) 
 	return committed, err
 }
 
-// handover prepares a handover when none is pending, then uploads and commits
-// the pending one. It reports whether a commit succeeded. A pending request
-// without tables only retires its generations.
+// handover prepares a handover when none is pending (or resumes staging a
+// rotated pending handover), then uploads and commits it. It reports whether a
+// commit succeeded. A staged pending request without SSTs only retires its
+// generations.
 func (idx *Index) handover(ctx context.Context) (bool, error) {
 	p := idx.pending.Load()
-	if p == nil {
-		// Clear the flag before the rotate. A write between the clear and
-		// the rotate lands in the frozen generation and sets the flag again,
-		// which only causes one extra handover.
-		idx.dirtyFlag.Store(false)
+	if p == nil || !p.staged {
+		if p == nil {
+			// Clear the flag before the rotate. A write between the clear and
+			// the rotate lands in the frozen generation and sets the flag again,
+			// which only causes one extra handover.
+			idx.dirtyFlag.Store(false)
+		}
 		var err error
 		p, err = idx.prepare(ctx)
 		if err != nil || p == nil {
-			// The writes may still be only in the active generation; the
-			// refreshDirty after this step puts the Index back into the heap.
-			idx.markDirty()
+			if idx.pending.Load() == nil {
+				// The writes may still be only in the active generation; the
+				// refreshDirty after this step puts the Index back into the heap.
+				idx.markDirty()
+			}
 			return false, err
 		}
-		// Record the pending before the upload. A failed upload then keeps
-		// it, and the retry does not rotate again.
-		idx.pending.Store(p)
 	}
 	if p.request == nil {
 		// Nothing to publish: the generations hold no write, so covered is
@@ -196,44 +203,55 @@ func (idx *Index) handover(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
-// prepare freezes the active generation, stages all frozen generations, links
-// the tables, and builds the request. It does not upload: upload does. The
-// caller records the result as pending right away, so a failed upload does not
-// cause a new rotate. The caller calls prepare only when the Index has no
-// pending handover. It returns nil when lastObserved did not move past the
-// last commit.
+// prepare rotates the active generation when no handover is pending, records
+// the rotated generations as an unstaged pending handover right away, then
+// stages all frozen generations, links the SSTs into sst/, and publishes the
+// staged pending handover.
 //
-// On error the generations stay frozen and the caller keeps no pending. A
-// later prepare stages them again under the same table IDs.
+// Recording pending right after RotateGeneration ensures that a failed
+// StageFrozen (for example, an AllocID RPC failure) or linkStaged is retried
+// via shouldFlushPending without rotating another generation even when the
+// active generation is now empty.
 //
-// TODO: a failed StageFrozen or link makes the retry rotate again, so each
-// retry adds one frozen generation. The cause is a local disk error. The
-// design accepts it because such an error is rare, but a disk that keeps
-// failing adds one generation at each retry.
+// It returns nil when no handover is pending and lastObserved did not move
+// past the last commit.
 func (idx *Index) prepare(ctx context.Context) (*pendingHandover, error) {
-	// Read lastObserved before the rotate: the frozen generations then hold
-	// every change with tt <= covered. The changes above covered that the
-	// observe writes between the read and the swap land in the frozen
-	// generation too; a restart replays them again with the same result.
-	covered := idx.ch.LastObserved()
-	// The manifest service treats a flush of the same term whose checkpoint
-	// does not move forward as an applied retry, and does not add its tables.
-	// So wait: the writes stay in the engine, and a later handover covers them.
-	if covered <= idx.LastCommittedTimeTick() {
-		return nil, nil
+	p := idx.pending.Load()
+	var start time.Time
+	if p == nil {
+		// Read lastObserved before the rotate: the frozen generations then hold
+		// every change with tt <= covered. The changes above covered that the
+		// observe writes between the read and the swap land in the frozen
+		// generation too; a restart replays them again with the same result.
+		covered := idx.ch.LastObserved()
+		// The manifest service treats a flush of the same term whose checkpoint
+		// does not move forward as an applied retry, and does not add its tables.
+		// So wait: the writes stay in the engine, and a later handover covers them.
+		if covered <= idx.LastCommittedTimeTick() {
+			return nil, nil
+		}
+		start = time.Now()
+		defer func() { observeHandoverDuration(stagePrepare, start) }()
+		if _, err := idx.eng.RotateGeneration(ctx); err != nil {
+			return nil, wrapStageErr(stagePrepare, err)
+		}
+		// Newest first, with any generations left from earlier handovers.
+		p = &pendingHandover{
+			gens:    idx.eng.FrozenGenerations(),
+			covered: covered,
+		}
+		idx.pending.Store(p)
+	} else {
+		if p.staged {
+			return p, nil
+		}
+		start = time.Now()
+		defer func() { observeHandoverDuration(stagePrepare, start) }()
 	}
 
-	start := time.Now()
-	defer func() { observeHandoverDuration(stagePrepare, start) }()
-
-	if _, err := idx.eng.RotateGeneration(ctx); err != nil {
-		return nil, wrapStageErr(stagePrepare, err)
-	}
-	// Newest first, with the generations that earlier failed handovers left.
-	gens := idx.eng.FrozenGenerations()
 	local := make(map[sst.ID]string)
 	var refs []sst.Info
-	for _, g := range gens {
+	for _, g := range p.gens {
 		staged, err := idx.eng.StageFrozen(ctx, g)
 		if err != nil {
 			return nil, wrapStageErr(stagePrepare, err)
@@ -248,18 +266,23 @@ func (idx *Index) prepare(ctx context.Context) (*pendingHandover, error) {
 		}
 	}
 
-	p := &pendingHandover{gens: gens, local: local, covered: covered}
+	next := &pendingHandover{
+		gens:    p.gens,
+		staged:  true,
+		local:   local,
+		covered: p.covered,
+	}
 	if len(refs) > 0 {
-		p.request = &FlushArgs{
+		next.request = &FlushArgs{
 			CollectionID:       idx.collectionID,
 			VChannel:           idx.vchannel,
 			PChannelTerm:       idx.ch.info.Term,
-			PKDataType:         idx.pkDataType,
 			AddSSTs:            refs,
-			CheckpointTimeTick: covered,
+			CheckpointTimeTick: p.covered,
 		}
 	}
-	return p, nil
+	idx.pending.Store(next)
+	return next, nil
 }
 
 // upload uploads the tables of the pending request p when needed: when no
@@ -307,6 +330,12 @@ func (idx *Index) reallocateSSTIDs(ctx context.Context, p *pendingHandover) (*pe
 	}
 	ssts := make([]sst.Info, 0, len(p.request.AddSSTs))
 	local := make(map[sst.ID]string, len(p.request.AddSSTs))
+	ok := false
+	defer func() {
+		if !ok {
+			idx.sstStore.removeLinks(ctx, local)
+		}
+	}()
 	for _, t := range p.request.AddSSTs {
 		raw, err := cfg.AllocID(ctx)
 		if err != nil {
@@ -325,10 +354,12 @@ func (idx *Index) reallocateSSTIDs(ctx context.Context, p *pendingHandover) (*pe
 	request.AddSSTs = ssts
 	next := &pendingHandover{
 		gens:    p.gens,
+		staged:  true,
 		local:   local,
 		request: &request,
 		covered: p.covered,
 	}
+	ok = true
 	idx.logger.Info(ctx, "primary key index handover reallocated SST IDs after ErrSSTReclaimed",
 		mlog.Int("ssts", len(ssts)), mlog.Uint64("checkpointTimeTick", p.covered))
 	return next, nil
@@ -357,9 +388,9 @@ func (idx *Index) commit(ctx context.Context, p *pendingHandover) error {
 	if err != nil {
 		return wrapStageErr(stageCommit, err)
 	}
-	if m.Version < before || m.CheckpointTimeTick < p.covered {
+	if m.Version <= 0 || m.Version < before || m.CheckpointTimeTick < p.covered {
 		return wrapStageErr(stageCommit, errors.Wrapf(ErrRejected, "vchannel %s: the manifest after the flush has version %d and checkpoint %d, want at least version %d and checkpoint %d",
-			idx.vchannel, m.Version, m.CheckpointTimeTick, before, p.covered))
+			idx.vchannel, m.Version, m.CheckpointTimeTick, max(int64(1), before), p.covered))
 	}
 	if m.SSTBasePath != idx.sstStore.sstBasePath {
 		return wrapStageErr(stageCommit, errors.Wrapf(ErrRejected, "vchannel %s: the manifest has the SST base path %s, the tables are uploaded under %s",

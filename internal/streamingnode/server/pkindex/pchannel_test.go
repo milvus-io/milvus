@@ -20,6 +20,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -302,4 +303,25 @@ func TestManagerApplyIgnoresADroppedIndex(t *testing.T) {
 	closed.Close(ctx)
 	err := ch.Apply(ctx, "v1", Write{Puts: puts(1, 1), TimeTick: 5})
 	require.True(t, errors.Is(err, engine.ErrClosed), "%v", err)
+}
+
+// TestConcurrentStartAndClose exercises racing Start and Close calls under
+// -race to ensure driverDone synchronization is race-free and Close never
+// returns before a started driver exits.
+func TestConcurrentStartAndClose(t *testing.T) {
+	env := newTestEnv(t, syncScheduler{})
+	for i := 0; i < 50; i++ {
+		ch := env.openChannel(0)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			ch.Start()
+		}()
+		go func() {
+			defer wg.Done()
+			ch.Close()
+		}()
+		wg.Wait()
+	}
 }

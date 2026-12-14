@@ -590,3 +590,53 @@ func TestASlowStageDoesNotBlockTheObserve(t *testing.T) {
 	assert.True(t, overlapped, "the stage must still run while the observe calls happen; grow the generation if not")
 	assert.Less(t, worst, 100*time.Millisecond, "an observe call waited for the stage")
 }
+
+// TestSizeTriggerRetriesAfterStageFrozenFailureWithoutExtraRotate checks that
+// when RotateGeneration succeeds under a size-only trigger and StageFrozen
+// fails (e.g. AllocID RPC error), ActiveBytes drops to 0 yet the rotated batch
+// is recorded as pending so the retry resumes staging after backoff with no
+// further writes or ticks and without rotating another generation.
+func TestSizeTriggerRetriesAfterStageFrozenFailureWithoutExtraRotate(t *testing.T) {
+	env := newTestEnv(t, syncScheduler{})
+	env.setParams(func(p *Params) {
+		p.ActiveBytes = 1
+		p.TailBytes = math.MaxUint64
+		p.SoftWatermark = math.MaxUint64
+		p.StallTimeout = 0
+		p.BackoffBase = 5 * time.Millisecond
+		p.MaxBackoff = 50 * time.Millisecond
+	})
+	ch := env.channel(0)
+	idx := env.add(ch, "v0")
+	insert(t, ch, idx, 10, 1, 2)
+	ch.ObserveTimeTick(10, WALTailSnapshot{})
+
+	// Inject one AllocID failure so StageFrozen fails right after RotateGeneration.
+	env.allocMu.Lock()
+	env.allocErrs = []error{merr.WrapErrServiceUnavailable("id allocator down")}
+	env.allocMu.Unlock()
+
+	now := time.Now()
+	next := ch.step(now)
+	assert.True(t, next.IsZero())
+	assert.Zero(t, idx.activeBytes(), "rotate emptied the active generation")
+	assert.True(t, idx.hasPending(), "rotated batch must be recorded as pending before StageFrozen")
+	assert.Len(t, idx.eng.FrozenGenerations(), 1)
+	assert.Zero(t, idx.LastCommittedTimeTick())
+
+	// Before backoff expires, nothing is picked; once backoff expires, pending
+	// retries with no further writes or ObserveTimeTick and without rotating again.
+	picked, retryAt := ch.pickHandovers(now)
+	assert.Empty(t, picked)
+	require.False(t, retryAt.IsZero())
+
+	picked, _ = ch.pickHandovers(retryAt)
+	require.Equal(t, []flushPick{{idx: idx, trigger: flushTriggerPending}}, picked)
+	ch.step(retryAt)
+
+	assert.False(t, idx.hasPending())
+	assert.Empty(t, idx.eng.FrozenGenerations(), "only the single rotated generation existed and retired")
+	assert.EqualValues(t, 10, idx.LastCommittedTimeTick())
+	assert.EqualValues(t, 10, segmentOf(t, idx, 1))
+	assert.Len(t, env.client.requestList(), 1)
+}

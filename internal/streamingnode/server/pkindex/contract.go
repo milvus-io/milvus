@@ -21,7 +21,6 @@ import (
 
 	"github.com/cockroachdb/errors"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	pkroot "github.com/milvus-io/milvus/internal/pkindex"
 	"github.com/milvus-io/milvus/internal/pkindex/sst"
 )
@@ -65,13 +64,11 @@ type ManifestView struct {
 }
 
 // FlushArgs adds SSTs to the manifest of a vchannel and moves its checkpoint
-// to CheckpointTimeTick. The first flush of a vchannel creates its manifest
-// with PKDataType.
+// to CheckpointTimeTick. The first flush of a vchannel creates its manifest.
 type FlushArgs struct {
 	CollectionID       int64
 	VChannel           string
 	PChannelTerm       int64
-	PKDataType         schemapb.DataType
 	AddSSTs            []sst.Info
 	CheckpointTimeTick uint64
 }

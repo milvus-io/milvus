@@ -50,7 +50,7 @@ type PChannelIndexManager struct {
 	lifetime *typeutil.Lifetime
 
 	// driverDone is closed when the driver goroutine exits. It is nil when
-	// the driver does not run.
+	// the driver does not run. Guarded by mu.
 	driverDone chan struct{}
 
 	// lastObserved is the time tick through which the observe of the WAL
@@ -76,8 +76,8 @@ type PChannelIndexManager struct {
 	// happens outside mu.
 	opMu sync.Mutex
 
-	// mu guards indexes, the dirty heap, lastAckedMax, hadIndex, closed and
-	// started.
+	// mu guards indexes, the dirty heap, lastAckedMax, hadIndex, closing,
+	// closed, started and driverDone.
 	mu           sync.Mutex
 	indexes      map[string]*Index
 	dirty        dirtyTracker
@@ -85,6 +85,9 @@ type PChannelIndexManager struct {
 	// hadIndex is set by the first CreateCollection. Before it, LastAcked
 	// has no index to report on.
 	hadIndex bool
+	// closing is set by Close before waiting for driverDone, preventing a
+	// concurrent Start from launching the driver goroutine during shutdown.
+	closing bool
 	// closed is set by Close, when the indexes are detached. LastAcked then
 	// keeps the value of the close: the heap is empty, but the writes of the
 	// closed indexes are not committed.
@@ -133,13 +136,20 @@ func (c *PChannelIndexManager) Start() {
 // not run it and call step by hand.
 func (c *PChannelIndexManager) start(driver bool) {
 	c.mu.Lock()
-	already := c.started
-	c.started = true
-	c.mu.Unlock()
-	if already || !driver {
+	if c.started || c.closing || c.closed {
+		c.mu.Unlock()
 		return
 	}
-	c.startDriver()
+	c.started = true
+	var done chan struct{}
+	if driver {
+		done = make(chan struct{})
+		c.driverDone = done
+	}
+	c.mu.Unlock()
+	if done != nil {
+		c.startDriver(done)
+	}
 }
 
 // CreateCollection opens the Index of a vchannel and returns it, with whether
@@ -453,8 +463,12 @@ func (c *PChannelIndexManager) requestFlush(idx *Index, tt uint64) {
 func (c *PChannelIndexManager) Close() {
 	c.lifetime.SetState(typeutil.LifetimeStateStopped)
 	c.cancel()
-	if c.driverDone != nil {
-		<-c.driverDone
+	c.mu.Lock()
+	c.closing = true
+	driverDone := c.driverDone
+	c.mu.Unlock()
+	if driverDone != nil {
+		<-driverDone
 	}
 	c.lifetime.Wait()
 

@@ -401,3 +401,28 @@ func TestOpenWithoutAllocIDIsCallerBug(t *testing.T) {
 	assert.False(t, errors.Is(err, pkindex.ErrUnavailable))
 	assert.False(t, errors.Is(err, pkindex.ErrIO))
 }
+
+// TestOpenRemovesOrphanStaged1WhenNoGenerationsExist checks that a leftover
+// staged-1 directory on an otherwise empty engine directory is removed during
+// Open rather than being attached to the freshly created gen-1.
+func TestOpenRemovesOrphanStaged1WhenNoGenerationsExist(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	orphanDir := filepath.Join(dir, "staged-1")
+	require.NoError(t, os.MkdirAll(orphanDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(orphanDir, "999.sst"), []byte("stale"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(orphanDir, stagedListName), []byte("999\n"), 0o600))
+
+	e := newTestEngine(t, func(c *Config) { c.Dir = dir })
+	assert.NoDirExists(t, orphanDir, "orphan staged-1 must be removed when gen-1 did not exist on disk")
+
+	require.NoError(t, e.Write(ctx, []Mutation{put(pk(1), 100)}))
+	gen, err := e.RotateGeneration(ctx)
+	require.NoError(t, err)
+	require.Equal(t, Generation(1), gen)
+	staged, err := e.StageFrozen(ctx, gen)
+	require.NoError(t, err)
+	require.Len(t, staged, 1)
+	assert.NotEqualValues(t, 999, staged[0].Info.ID)
+	assert.Equal(t, int64(1), staged[0].Info.NumEntries)
+}

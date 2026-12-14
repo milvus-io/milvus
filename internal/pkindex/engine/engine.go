@@ -223,10 +223,11 @@ func Open(ctx context.Context, cfg Config) (*Engine, error) {
 	// a retirement whose deletion did not finish; its staging becomes an
 	// orphan once the generation is gone, and removeOrphanStaging takes it
 	e.removeRetired(ctx)
-	gens, err := existingGenerations(cfg.Dir)
+	found, err := existingGenerations(cfg.Dir)
 	if err != nil {
 		return nil, err
 	}
+	gens := found
 	if len(gens) == 0 {
 		gens = []Generation{1}
 	}
@@ -244,7 +245,7 @@ func Open(ctx context.Context, cfg Config) (*Engine, error) {
 		opened = append(opened, g)
 	}
 	e.active, e.frozen = opened[0], opened[1:]
-	if err := e.removeOrphanStaging(gens); err != nil {
+	if err := e.removeOrphanStaging(found); err != nil {
 		for _, g := range opened {
 			g.db.Close()
 		}
