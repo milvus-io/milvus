@@ -3975,28 +3975,24 @@ ChunkedSegmentSealedImpl::PrefetchTimestamps(milvus::OpContext* op_ctx) const {
     prefetch_chunks_locked(op_ctx, TimestampFieldID);
 }
 
-// Loads the chunks of a field in runs of about one load batch, so one run
-// holds no more than a load would, and checks cancellation between runs.
+// Size each run by the target cell size. Backends may pin larger units.
 void
 ChunkedSegmentSealedImpl::prewarm_chunks(milvus::OpContext* op_ctx,
-                                         FieldId field_id) const {
-    auto column = get_column(field_id);
-    if (column == nullptr) {
-        return;
-    }
+                                         FieldId field_id,
+                                         const ChunkStorage& column) const {
     const int64_t chunks_per_run =
         std::max<int64_t>(1,
                           FieldDataLoadBatchSplitTargetBytes() /
                               storagev2translator::GetCellTargetSizeBytes());
-    column->Prepare(op_ctx);
-    const auto num_chunks = column->num_chunks();
+    column.Prepare(op_ctx);
+    const auto num_chunks = column.num_chunks();
     for (int64_t begin = 0; begin < num_chunks; begin += chunks_per_run) {
         CheckCancellation(op_ctx, id_, field_id.get(), "Prewarm");
         std::vector<int64_t> chunk_ids(
             std::min(chunks_per_run, num_chunks - begin));
         std::iota(chunk_ids.begin(), chunk_ids.end(), begin);
         std::shared_lock lck(mutex_);
-        column->PrefetchChunks(op_ctx, chunk_ids);
+        column.PrefetchChunks(op_ctx, chunk_ids);
     }
 }
 
@@ -12309,8 +12305,18 @@ ChunkedSegmentSealedImpl::Prewarm(
 
     PinPkIndex(runtime, op_ctx);
     PinTimestampIndex(runtime, op_ctx);
+    // The captured runtime owns the proxies and their groups for this pass.
+    // Only data chunks are shared. JSON statistics and indexes are per field.
+    std::unordered_set<const ChunkedColumnGroup*> warmed_groups;
     for (auto field_id : field_ids) {
-        prewarm_chunks(op_ctx, field_id);
+        // A sibling may skip the chunk loop and its per-batch checks.
+        CheckCancellation(op_ctx, id_, field_id.get(), "Prewarm");
+        auto column = get_column(runtime, field_id);
+        auto* proxy = dynamic_cast<const ProxyChunkColumn*>(column.get());
+        if (column && (proxy == nullptr ||
+                       warmed_groups.insert(proxy->GroupIdentity()).second)) {
+            prewarm_chunks(op_ctx, field_id, *column);
+        }
         GetJsonStats(op_ctx, field_id);
         if (runtime == nullptr) {
             continue;

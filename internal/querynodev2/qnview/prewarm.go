@@ -8,7 +8,20 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
+// Segcore has one prewarm worker per process. Queue here, before borrowing a
+// View or its reads, so a canceled waiter never depends on another native future.
+var nativePrewarmSlot = make(chan struct{}, 1)
+
 func (h *QNQueryViewHandler) Prewarm(ctx context.Context, req *viewpb.PrewarmOnViewRequest) error {
+	select {
+	case nativePrewarmSlot <- struct{}{}:
+		defer func() { <-nativePrewarmSlot }()
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-h.prewarmCtx.Done():
+		return h.prewarmCtx.Err()
+	}
+
 	requestCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(h.prewarmCtx, cancel)

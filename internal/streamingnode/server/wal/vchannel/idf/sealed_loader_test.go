@@ -13,11 +13,10 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
 
 func TestSealedLoadsShareBoundAndAggregate(t *testing.T) {
-	limiter := syncutil.NewSemaphore(2)
+	limiter := newSealedStatsLoadLimiter(2)
 	started := make(chan struct{}, 8)
 	release := make(chan struct{})
 	var active, peak atomic.Int32
@@ -54,7 +53,7 @@ func TestSealedLoadsShareBoundAndAggregate(t *testing.T) {
 		p := NewProvider(nil)
 		p.sealedStatsLoadLimiter = limiter
 		go func() {
-			stats, err := p.loadSealedContributions(context.Background(), resources, nil)
+			stats, err := p.loadSealedContributions(context.Background(), resources, nil, nil)
 			results <- result{stats, err}
 		}()
 	}
@@ -78,7 +77,7 @@ func TestSealedLoadsShareBoundAndAggregate(t *testing.T) {
 }
 
 func TestSealedLoadFailureCancelsSiblings(t *testing.T) {
-	limiter := syncutil.NewSemaphore(2)
+	limiter := newSealedStatsLoadLimiter(2)
 	var calls atomic.Int32
 	bothStarted := make(chan struct{})
 	var once sync.Once
@@ -96,13 +95,13 @@ func TestSealedLoadFailureCancelsSiblings(t *testing.T) {
 	p := NewProvider(nil)
 	p.sealedStatsLoadLimiter = limiter
 	resources := map[int64]*datapb.StreamingNodeBM25Resource{1: {SegmentId: 1}, 2: {SegmentId: 2}, 3: {SegmentId: 3}}
-	stats, err := p.loadSealedContributions(context.Background(), resources, nil)
+	stats, err := p.loadSealedContributions(context.Background(), resources, nil, nil)
 	require.ErrorIs(t, err, failure)
 	require.Nil(t, stats)
 	require.Zero(t, limiter.Current())
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err = p.loadSealedContributions(ctx, resources, nil)
+	_, err = p.loadSealedContributions(ctx, resources, nil, nil)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Zero(t, limiter.Current())
 }

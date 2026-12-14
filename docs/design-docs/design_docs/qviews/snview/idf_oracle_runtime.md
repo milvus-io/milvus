@@ -88,7 +88,11 @@ Changing the lazy setting affects subsequently created field oracles.
 An independent `PrewarmOnView` request can borrow a serving View and start this
 materialization for its exact DataVersion. The attempt ends if the oracle
 advances to a newer target. A prewarm-initiated load at the current target is
-canceled when its last waiter leaves. See
+canceled when its last waiter leaves. Pure prewarm reads share at most half the
+process-wide read limit, rounded down. At a limit of one, a cold background
+attempt is skipped. A query joining a queued prewarm can use the full limit.
+If a resize prevents the remaining reads, the oracle drains admitted work,
+discards the partial aggregate and lets any waiting query retry. See
 [the warmup hint design](../../20260907-load-collection-warmup-hint.md#6-streamingnode-lazy-bm25).
 
 `queryView.idfOracle.sealedStatsLoadConcurrencyRatio` defaults to 4 times CPU cores

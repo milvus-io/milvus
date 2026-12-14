@@ -1647,7 +1647,9 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     prefetch_chunks_locked(milvus::OpContext* op_ctx, FieldId field_id) const;
 
     void
-    prewarm_chunks(milvus::OpContext* op_ctx, FieldId field_id) const;
+    prewarm_chunks(milvus::OpContext* op_ctx,
+                   FieldId field_id,
+                   const ChunkStorage& column) const;
 
     void
     fill_empty_field(const FieldMeta& field_meta,

@@ -214,13 +214,13 @@ type idfDiff struct {
 }
 
 type materializationCall struct {
-	waiters     int
-	warmStarted bool
-	target      qviews.DataVersion
-	ctx         context.Context
-	cancel      context.CancelFunc
-	done        chan struct{}
-	err         error
+	waiters int
+	warm    *warmReadDemand
+	target  qviews.DataVersion
+	ctx     context.Context
+	cancel  context.CancelFunc
+	done    chan struct{}
+	err     error
 }
 
 type oracleRuntime struct {
@@ -316,7 +316,7 @@ func newOracleRuntime(
 	if err != nil {
 		return nil, err
 	}
-	loaded, err := provider.loadSealedContributions(ctx, sealed, r.currentStats)
+	loaded, err := provider.loadSealedContributions(ctx, sealed, r.currentStats, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -461,8 +461,8 @@ func (r *oracleRuntime) ensureMaterialized(ctx context.Context) (retErr error) {
 }
 
 // awaitMaterialization starts the shared materialization of the current target,
-// or joins the running one, and waits for it. retry reports that a newer target
-// canceled it.
+// or joins the running one, and waits for it. Queries retry when a newer
+// target cancels the load or a capacity change discards a partial warm.
 func (r *oracleRuntime) awaitMaterialization(ctx context.Context) (retry bool, err error) {
 	return r.awaitMaterializationAt(ctx, nil)
 }
@@ -504,13 +504,19 @@ func (r *oracleRuntime) awaitMaterializationAt(ctx context.Context, target *qvie
 		}
 		shared := call != nil
 		if call == nil {
+			if target != nil && r.provider.sealedStatsLoadLimiter.Cap() == 1 {
+				r.mu.Unlock()
+				return false, nil
+			}
 			materializationCtx, cancel := context.WithCancel(r.ctx)
 			call = &materializationCall{
-				target:      r.currentVersion,
-				ctx:         materializationCtx,
-				cancel:      cancel,
-				done:        make(chan struct{}),
-				warmStarted: target != nil,
+				target: r.currentVersion,
+				ctx:    materializationCtx,
+				cancel: cancel,
+				done:   make(chan struct{}),
+			}
+			if target != nil {
+				call.warm = &warmReadDemand{}
 			}
 			r.materialization = call
 			go func() {
@@ -519,6 +525,9 @@ func (r *oracleRuntime) awaitMaterializationAt(ctx context.Context, target *qvie
 			}()
 		}
 		call.waiters++
+		if target == nil && call.warm != nil {
+			r.provider.sealedStatsLoadLimiter.changeQueries(call.warm, 1)
+		}
 		r.mu.Unlock()
 
 		if shared && target == nil {
@@ -530,7 +539,10 @@ func (r *oracleRuntime) awaitMaterializationAt(ctx context.Context, target *qvie
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		call.waiters--
-		if call.warmStarted && call.waiters == 0 {
+		if target == nil && call.warm != nil {
+			r.provider.sealedStatsLoadLimiter.changeQueries(call.warm, -1)
+		}
+		if call.warm != nil && call.waiters == 0 {
 			call.cancel()
 		}
 	}()
@@ -543,7 +555,16 @@ func (r *oracleRuntime) awaitMaterializationAt(ctx context.Context, target *qvie
 		}
 		r.mu.RLock()
 		targetChanged := !r.currentVersion.EQ(call.target)
+		closed := r.closed
 		r.mu.RUnlock()
+		if call.err == errNoWarmCapacity {
+			if closed || targetChanged {
+				return targetChanged, context.Canceled
+			}
+			// A query may have joined between the resize and flight cleanup.
+			// Retry it as foreground work. A warm must not follow a new target.
+			return target == nil, nil
+		}
 		return targetChanged, call.err
 	case <-ctx.Done():
 		err := ctx.Err()
@@ -578,7 +599,10 @@ func (r *oracleRuntime) materialize(call *materializationCall) (resultErr error)
 	if err != nil {
 		return err
 	}
-	loaded, err := r.provider.loadSealedContributions(call.ctx, sealed, stats)
+	loaded, err := r.provider.loadSealedContributions(call.ctx, sealed, stats, call.warm)
+	if err == errNoWarmCapacity {
+		return err
+	}
 	if err != nil {
 		return merr.Wrapf(err, "load sealed BM25 stats for data version %s", call.target.String())
 	}
@@ -819,11 +843,11 @@ func (r *oracleRuntime) computeDiff(ctx context.Context, target qviews.DataVersi
 		}
 	}
 	fields := newBM25StatsFromSchema(r.schema, r.fieldIDs)
-	negative, err := r.provider.loadSealedContributions(ctx, removed, fields)
+	negative, err := r.provider.loadSealedContributions(ctx, removed, fields, nil)
 	if err != nil {
 		return nil, err
 	}
-	positive, err := r.provider.loadSealedContributions(ctx, added, fields)
+	positive, err := r.provider.loadSealedContributions(ctx, added, fields, nil)
 	if err != nil {
 		return nil, err
 	}

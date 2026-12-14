@@ -1419,6 +1419,82 @@ TEST_P(TestLazyManifest, PrewarmLoadsLazyColumnsAndPkIndex) {
     EXPECT_TRUE(runtime->timestamp_index_slot->IsCached(0));
 }
 
+TEST_P(TestLazyManifest, PrewarmVisitsEachPhysicalGroupOncePerRequest) {
+    // Count prefetches at the proxy boundary, including redundant cache hits.
+    // Use distinct proxies even for fields backed by the same physical group.
+    class CountingProxy final : public ProxyChunkColumn {
+     public:
+        using ProxyChunkColumn::ProxyChunkColumn;
+
+        void
+        Prepare(OpContext*) const override {
+        }
+
+        int64_t
+        num_chunks() const override {
+            return 1;
+        }
+
+        void
+        PrefetchChunks(OpContext*,
+                       const std::vector<int64_t>& ids) const override {
+            EXPECT_EQ(ids, std::vector<int64_t>{0});
+            ++calls;
+            if (cancel_after_prefetch) {
+                cancel_after_prefetch->requestCancellation();
+            }
+        }
+
+        mutable int calls = 0;
+        folly::CancellationSource* cancel_after_prefetch = nullptr;
+    };
+
+    auto segment = CreateSealedSegment(schema_);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    auto runtime = sealed->TestCloneMutableRuntimeResourceState();
+    auto group = [] {
+        return std::make_shared<ChunkedColumnGroup>(
+            1, 2, [](OpContext*) { return nullptr; });
+    };
+    auto add = [&](FieldId field, std::shared_ptr<ChunkedColumnGroup> owner) {
+        auto proxy = std::make_shared<CountingProxy>(
+            std::move(owner), field, (*schema_)[field]);
+        runtime->fields.insert_or_assign(field, proxy);
+        return proxy;
+    };
+    auto shared = group();
+    auto a = fields.at("string1");
+    auto b = fields.at("string2");
+    auto c = fields.at("int64");
+    auto first = add(a, shared);
+    auto second = add(b, shared);
+    auto distinct = add(c, group());
+    sealed->TestPublishRuntimeResourceState(std::move(runtime));
+
+    sealed->Prewarm(nullptr, {a, b, c});
+    EXPECT_EQ(first->calls, 1);
+    EXPECT_EQ(second->calls, 0);
+    EXPECT_EQ(distinct->calls, 1);
+    sealed->Prewarm(nullptr, {b, a});
+    EXPECT_EQ(first->calls, 1);
+    EXPECT_EQ(second->calls, 1);
+    EXPECT_EQ(distinct->calls, 1);
+
+    // The second field has no chunk loop left to observe cancellation.
+    folly::CancellationSource source;
+    first->cancel_after_prefetch = &source;
+    milvus::OpContext ctx(source.getToken());
+    try {
+        sealed->Prewarm(&ctx, {a, b});
+        FAIL() << "expected cancellation before the sibling field";
+    } catch (const SegcoreError& err) {
+        EXPECT_EQ(err.get_error_code(), ErrorCode::FollyCancel);
+    }
+    EXPECT_EQ(first->calls, 2);
+    EXPECT_EQ(second->calls, 1);
+}
+
 TEST_P(TestLazyManifest, AsyncPrewarmKeepsForegroundLoadAvailable) {
     auto* load_executor = futures::getLoadCPUExecutor();
     auto load_threads = load_executor->numThreads();

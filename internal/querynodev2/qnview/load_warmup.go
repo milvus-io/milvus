@@ -22,49 +22,54 @@ func (m *SegmentResourceManager) Prewarm(ctx context.Context, key qviews.QueryVi
 	if err != nil {
 		return err
 	}
-	type borrowedWarm struct {
-		handle   SealedSegmentHandle
-		prepared *preparedSegmentRead
-		use      *segmentWarmUse
-		ctx      context.Context
-		stop     func() bool
-	}
-	borrowed := make([]borrowedWarm, 0, len(handles))
+	defer func() {
+		for _, handle := range handles {
+			handle.Release()
+		}
+	}()
+
+	// The native calls are serial. Track just the active read under m.mu so
+	// canceling a large request schedules one callback regardless of its size.
+	warmCtx, cancel := context.WithCancel(context.WithoutCancel(ctx)) //nolint:gosec // canceled after other cache consumers drain
+	defer cancel()
+	use := &segmentWarmUse{request: ctx, cancel: cancel}
+	var active *segmentResource
+	stop := context.AfterFunc(ctx, func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if active != nil {
+			active.cancelIdleWarmsLocked()
+		}
+	})
+	defer stop()
+
 	for _, handle := range handles {
 		h := handle.(*resourceSegmentHandle)
 		read := h.readID.read
 		base := read.base
-		warmCtx, cancel := context.WithCancel(context.WithoutCancel(ctx)) //nolint:gosec // canceled after other cache consumers drain
-		use := &segmentWarmUse{request: ctx, cancel: cancel}
 		m.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			m.mu.Unlock()
+			return err
+		}
+		if m.closed {
+			m.mu.Unlock()
+			return context.Canceled
+		}
+		active = h.resource
 		if base.warmUses == nil {
 			base.warmUses = make(map[*segmentWarmUse]struct{})
 		}
 		base.warmUses[use] = struct{}{}
-		h.resource.cancelIdleWarmsLocked()
 		m.mu.Unlock()
-		stop := context.AfterFunc(ctx, func() {
-			m.mu.Lock()
-			h.resource.cancelIdleWarmsLocked()
-			m.mu.Unlock()
-		})
-		borrowed = append(borrowed, borrowedWarm{handle: h, prepared: read, use: use, ctx: warmCtx, stop: stop})
-	}
-	defer func() {
-		for _, warm := range borrowed {
-			warm.stop()
-			m.mu.Lock()
-			delete(warm.prepared.base.warmUses, warm.use)
-			m.mu.Unlock()
-			warm.use.cancel()
-			warm.handle.Release()
-		}
-	}()
-	for _, warm := range borrowed {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := warm.prepared.read.Prewarm(warm.ctx, nil); err != nil {
+
+		err := read.read.Prewarm(warmCtx, nil)
+
+		m.mu.Lock()
+		delete(base.warmUses, use)
+		active = nil
+		m.mu.Unlock()
+		if err != nil {
 			return err
 		}
 	}

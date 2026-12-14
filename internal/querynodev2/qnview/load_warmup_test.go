@@ -2,6 +2,7 @@ package qnview
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -169,15 +170,31 @@ func TestPrewarmHandlerCloseCancelsDuringMigration(t *testing.T) {
 		go func() { warmed <- h.Prewarm(rpcCtx, warmReq) }()
 		call := awaitWarmup(t, warms)
 
+		// A query keeps the running load alive throughout the start of
+		// shutdown. A queued request must still leave without a lease.
+		handles, err := f.manager.AcquireSealedSegmentHandles(rpcCtx, req.Key, req.View, 0)
+		require.NoError(t, err)
+		queued := make(chan error, 1)
+		go func() { queued <- h.Prewarm(rpcCtx, warmReq) }()
 		migrationCtx, cancelMigration := context.WithTimeout(t.Context(), 5*time.Second)
 		closed := make(chan error, 1)
 		go func() { closed <- h.Close(migrationCtx) }()
 		defer func() {
+			handles[0].Release()
 			cancelMigration()
 			cancelRPC()
 			awaitShutdown(t, h.closed)
 		}()
 
+		select {
+		case err := <-queued:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-migrationCtx.Done():
+			t.Fatal("queued request waited for the running read")
+		}
+		require.Empty(t, warmed)
+		require.NoError(t, call.ctx.Err())
+		handles[0].Release()
 		select {
 		case err := <-warmed:
 			require.ErrorIs(t, err, context.Canceled)
@@ -213,5 +230,52 @@ func TestPrewarmNodeCloseCancelsWithoutQueryConsumers(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("node close blocked on prewarm")
 		}
+	})
+}
+
+// Expose AfterFunc registrations instead of allowing context to attach
+// callbacks directly to its private cancelCtx through Value.
+type warmRequestContext struct {
+	context.Context
+	callbacks atomic.Int32
+}
+
+func (*warmRequestContext) Value(any) any { return nil }
+
+func (c *warmRequestContext) AfterFunc(f func()) func() bool {
+	c.callbacks.Add(1)
+	return context.AfterFunc(c.Context, f)
+}
+
+func TestPrewarmCancellationUsesOneCallbackPerRequest(t *testing.T) {
+	mockey.PatchConvey("only the running read needs a cancellation callback", t, func() {
+		f := setupResourceTest(t, nil)
+		warms := recordWarmups(t)
+		req := f.request(1, 1, 1)
+		const count = 128
+		f.ready = make(chan int32, count)
+		p := req.View.Partitions[0]
+		for i := 1; i < count; i++ {
+			p.SegmentIds = append(p.SegmentIds, int64(1000+i))
+			p.SegmentManifestVersions = append(p.SegmentManifestVersions, 1)
+		}
+		f.manager.Acquire(req)
+		for range count {
+			f.await(t, 1)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		request := &warmRequestContext{Context: ctx}
+		done := startWarm(request, f, req)
+		first := awaitWarmup(t, warms)
+		first.done <- nil
+		second := awaitWarmup(t, warms)
+		cancel()
+		require.ErrorIs(t, <-done, context.Canceled)
+		require.ErrorIs(t, second.ctx.Err(), context.Canceled)
+		require.Empty(t, warms)
+		f.drop(t, req)
+		require.EqualValues(t, count, f.releases.Load())
+		require.EqualValues(t, 1, request.callbacks.Load())
 	})
 }

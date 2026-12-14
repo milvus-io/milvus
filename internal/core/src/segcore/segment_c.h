@@ -155,8 +155,8 @@ AsyncSegmentLoad(CTraceContext c_trace, CSegmentInterface c_segment);
 
 /**
  * @brief Async prewarm using Future mechanism with built-in cancellation.
- * Loads the cache cells of the given fields, all fields when field_count is 0,
- * at low priority on the load executor.
+ * Runs on the dedicated single-worker prewarm executor. A zero field_count
+ * selects all loaded fields of the pinned sealed read state.
  */
 CFuture*
 AsyncSegmentPrewarm(CSegmentInterface c_segment,

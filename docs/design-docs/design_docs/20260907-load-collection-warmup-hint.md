@@ -43,17 +43,23 @@ Prewarming is local ephemeral cache work. It is not written to the WAL or replic
 
 ## 5. QueryNode resource ownership
 
-The handler acquires the requested ready View using the same lease as a query. The segment manager then borrows its sealed segment handles and immutable ReadStates. The lease and handles remain held until prewarming returns, so retiring the View cannot destroy those resources or redirect the pass to another generation.
+QueryNode handlers share one process-wide prewarm slot, matching the single native worker. A request waits for the slot before acquiring a View lease or segment handles. Request cancellation and handler shutdown both interrupt this wait. Once admitted, the handler checks the exact requested View is still ready and acquires the same lease as a query. The segment manager borrows that View's sealed segment handles and immutable ReadStates. The slot, lease and handles remain held until the running native future drains. Retiring the View cannot destroy borrowed resources or redirect the pass to another generation.
 
 Each borrowed ReadState is warmed once on a dedicated single-worker native executor. Foreground native Load and Reopen keep their existing executor. Native prewarm futures use the `pool="prewarm"` metric series. The resource manager calls `ReadState.Prewarm` directly; the generic Segment and physical loader contracts are unchanged. The Go ReadState forwards its own native segment pointer to `segcore.PrewarmSealedReadState`, rather than the physical segment's subsequently adopted state. Segcore warms the pinned state's PK/timestamp resources, field chunks, JSON statistics and index readers. A failure ends this request without queuing retries.
 
-A running warm holds an operation reference. Explicit cancellation reaches native/storage work once no live query or other warm request shares the base. Query release rechecks canceled work so it can unwind before destruction. Node shutdown also cancels unshared work. Cancellation is cooperative; slow storage may delay cleanup. Completion releases the pins and does not guarantee permanent cache residency.
+The hint passes an empty field list to select the pinned ReadState's loaded fields. Within that pass, proxies sharing a physical column group prefetch its data once. The retained runtime owns the group objects used for identity. Each field still visits its JSON statistics and indexes, with a cancellation check even when the group has already been visited. A new request starts with an empty set. Chunk batch sizes are estimates and do not bound bytes pinned by a file-based reader.
+
+One cancellation callback tracks the active ReadState as the request processes segments serially. Explicit cancellation reaches native or storage work once no live query or other warm request shares the base. Query release rechecks canceled work, including the final borrower of a merged search. Node shutdown also cancels unshared work. Slow storage may delay cleanup of a running request. Completion releases the pins and does not guarantee permanent cache residency.
 
 ## 6. StreamingNode lazy BM25
 
 The SN handler acquires the exact serving View lease and calls the optional resource-module prewarmer with the request context. Ordinary preparation and Ready notifications never initiate warming.
 
 BM25 prewarming joins or starts materialization for that View's exact DataVersion. Queries and prewarm requests share one load and count their waiters. For the current target, a prewarm-initiated load is canceled when its last waiter leaves.
+
+All providers share a dynamically sized limit of C sealed statistics reads, including decode and merge. Pure prewarm reads can use at most floor(C / 2) slots. Eager preparation, version updates and query reads can use the full limit. A query joining a prewarm immediately makes its queued and running reads foreground work. When the last query leaves, the outstanding reads count against the background budget again. Neither this transition nor a capacity decrease revokes running reads.
+
+At C = 1 a new pure prewarm skips cold materialization. If a resize leaves no background capacity for the remaining segments, the oracle drains admitted reads and discards the partial result. A query that joined during that drain retries as foreground work. Cancellation and target replacement still terminate the old warm.
 
 A newer lazy target cancels the old load, including when queries or prewarm requests are still waiting. The old load stays registered until its reads exit, so View release can wait before the old files become eligible for collection. Prewarm ends at its original target. Live queries retry for the new target after the old read exits. Node shutdown cancels and drains outstanding loads before releasing oracle resources. Storage errors require another explicit request to start new prewarming.
 
@@ -62,3 +68,5 @@ A newer lazy target cancels the old load, including when queries or prewarm requ
 Regression tests cover per-shard Up dispatch before whole-collection readiness, all-replica routing without load mutation, ordinary hinted-load field/index validation, release/reload before the first metadata lookup, admission identity across callback completion and reload, release/reload/shutdown cancellation, one-attempt planning and worker RPC behavior, including fixed SN ownership across assignment changes, immutable QN ReadState borrowing across View replacement, shared-query cancellation protection, and cancellation of superseded SN BM25 reads with queries retrying at the newer DataVersion.
 
 Source tracing covers proxy admission, ordinary load/WAL replay, load-config recovery, automatic placement, manual placement, native ReadState pinning, and QN/SN request routing. No deployment performance claim is made by this change.
+
+Concurrency regressions exercise canceled waiters across QN handlers, cancellation during View migration, callback count across a batch, BM25 contention across providers, a single available permit, and target changes during capacity reduction. Native tests cover physical group reuse within one request, repeated requests and cancellation between sibling fields.
