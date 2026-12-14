@@ -72,7 +72,7 @@ V0 orphan sweep uses the exclusive cluster key when it only knows the BuildID.
 Queued index deletions acquire both guards at execution and recheck durable
 build pins before removing objects. Legacy snapshot creation and AckAll still
 wait for locally admitted index deletions to drain. The task-owned Broadcaster
-guard covers shard revision selection at AckOnce until publication.
+guard covers shard revision selection at the business ACK until publication.
 
 Partition-level LOB files can be shared by multiple segment revisions. For a
 collection with deletion candidates, LOB GC reads the manifest revisions in
@@ -89,20 +89,14 @@ Task completion hands protection over. Local Guard checks cannot protect a
 replicated Task that has not yet arrived: prior to its first ACK, protection
 still relies on WAL barriers and live DataView/checkpoint rules. Capture must
 sample metadata only after its Task Guard is ready. Strict guarantees require
-participating nodes to support this locking, barrier and AckOnce protocol;
+participating nodes to support this locking, barrier and version pinning protocol;
 older GC binaries do not participate merely because the wire field is reused.
 
 ## DataView pins and Snapshot GC
 
-A task's collection reservation protects source files while its DataView refs
-retain the exact per-shard versions, including parents retired after AckOnce.
-DataCoord reconciles its LoadableProjection before pinning. AckOnce verifies
-the selected bases against the same metadata read that freezes active L0 IDs.
-A failed capture releases the tentative pin. A successfully prepared checkpoint
-retains it across uncertain catalog writes.
-
-Pure V3 shards have no private capture objects. Legacy file descriptions for
-unversioned bases remain protected until formal Snapshot publication. MixCoord
-re-pins all retained versions before starting version GC. The task releases
-the references at durable TOMBSTONE, after durable Snapshot references take
-ownership. See [Snapshot cut and shard capture](snapshot.md).
+A task's collection reservation protects segment metadata and source files,
+including L0 inputs retired by compaction between the business ACK and AckAll.
+DataCoord reconciles the loadable projection before pinning. A successful
+preparation retains its reference across uncertain catalog writes. MixCoord
+re-pins persisted versions before version GC. Durable TOMBSTONE releases the
+references after snapshot publication. See [Snapshot selection](snapshot.md).

@@ -1,4 +1,4 @@
-# Snapshot cut and shard capture
+# Snapshot cut and DataView selection
 
 CreateSnapshot uses one replicated WAL broadcast with a primary-allocated
 SnapshotID. Each business VChannel copy defines its own ordered cut. The source
@@ -28,72 +28,56 @@ The barrier does not stop the scanner or DML append. Waiting tasks release
 scheduler capacity. Backlog may eventually trigger the existing WAL/memory
 backpressure. It must not require the global checkpoint to advance.
 
-## Shard AckOnce and globally ordered final callback
+## Per-shard ACK and globally ordered final callback
 
-Business AckOnce callbacks complete in VChannel WAL order. CChannel ACKs progress
-independently and queue final callbacks in CChannel/ResourceKey order. A final
-callback waits for all durable ACKs. A shard callback never waits for its own
-final callback lock. Waiting RPCs do not occupy NodeScheduler workers, so control
-ACKs and pre-cut Flush can always continue. Duplicate same-shard callback attempts
-serialize without holding the BroadcastTask mutex during business IO.
+The primary acquires SharedDBName and ExclusiveCollectionName plus the snapshot
+name key. Before allocating the ID or broadcasting, it checks live base segments
+and the loadable projection for unsupported storage. New snapshots require
+StorageV3 bases with positive manifest revisions. Empty shards and shards with
+only L0 are valid. The checks cover visible metadata at admission. A later
+inconsistent or unsupported pinned base prevents publication.
 
-Import AckOnce waits for local preparation, commits that shard's imported segments
-and publishes DataView before succeeding. Truncate and DropPartition retire only
-the acknowledged shard's data before subsequent shard captures run. Truncate
-also uses Barrier to hold suffix Flush until retirement succeeds. An earlier
-asynchronous Restore must publish its target before capture; this is an explicit
-business prerequisite rather than a generic global callback gate.
+Business ACKs complete in VChannel WAL order. CommitImport publishes the
+shard's imported segments before its ACK. A snapshot waits for a preceding
+asynchronous Restore to publish its target before pinning. The broadcaster
+reconciles DataCoord's loadable projection and pins a collection DataVersion
+for each business channel. It persists that version with the local TimeTick
+and message IDs in the same checkpoint. CChannel schedules the final callback
+in ResourceKey order without pinning data. CreateSnapshot has no business
+AckOnce callback. Duplicate attempts on a shard serialize while other shards
+and the control channel can progress.
 
-## Frozen shard recipe
+## Selecting segments in AckAll
 
-CreateSnapshot and GC both use SharedDBName and ExclusiveCollectionName.
-GC acquires these existing DDL keys through the common
-[Broadcaster resource locker](broadcast_gc_assertion.md). The unfinished Task
-reserves its keys before capture starts, independently of individual shard ACKs.
+For each local cut, read only the matching shard from the pinned DataView.
+Each base is identified by partition, SegmentID and ManifestVersion. A missing
+base or revision fails the operation. A retired parent can still be selected.
+If its manifest advanced, resolve indexes and BuildIDs at the pinned revision.
+Keep finished catalog indexes as explicit files only for unchanged columns
+and IDs absent from that revision. Restore recovers delete statistics from
+the copied files. Collection metadata comes from the ordered final callback.
 
-For each business VChannel, Broadcaster synchronously reconciles DataCoord's
-loadable projection and pins the resulting collection DataVersion. AckOnce takes
-one SegmentMeta snapshot for both loadable base selection and active L0 selection.
-It checks the selected segment IDs, manifest revisions and transform cursors against
-the pinned shard. A mismatch returns ErrServiceNotReady and releases the tentative
-pin. Retry reconciles again. Once Restore has published the collection, capture
-keeps pre-cut L0 segments with deltalogs whose effective start precedes the cut.
-When the shard coverage A and DML position are known, their effective end must
-exceed A. Sorted unique L0 IDs and the local DataVersion commit with the ACK.
+Let A be the shard's pinned `CompactedTransformStartAfterTimeTick`. Include L0
+deltalogs starting before the local cut whose effective end exceeds A or is
+unknown. Import commit timestamps override physical positions. The WAL barrier
+separates the suffix. A batch may overlap deletes already in a base manifest.
+Keep compacted L0 inputs even after retirement. Exclude unpublished imports,
+ordinary dropped inputs and partitions outside the snapshot, and retain
+all-partition deletes. On replicas, subsequent DropPartition and Truncate
+shard ACKs wait for earlier acknowledged snapshots on that shard to finish.
 
-Pure StorageV3 shards use no capture objects. For a shard containing unversioned
-bases, AckOnce holds their index task slots and definitions stable across the
-SegmentMeta read. It writes their frozen file descriptions under the private
-capture path. This preserves the deltalogs visible before suffix Flush resumes.
+The [task reservation](broadcast_gc_assertion.md) protects segment metadata and
+files until durable snapshot references take ownership. An uncertain checkpoint
+write keeps its prepared version. Recovery restores pins and reservations
+before GC, then durable TOMBSTONE releases the task's references. Replay of a
+committed ID is idempotent. A missing pinned version of a live collection
+requires recovery before progress can resume.
 
-**Known limitation (#56601, Summary L0 Materializer).** Mix compaction may retire a parent
-while its replacement is awaiting index completion. Ordinary L0 compaction can
-apply a pre-cut delete to that replacement and retire the input L0. The loadable
-projection can still select the old parent with an unchanged manifest and cursor.
-Capture accepts that parent without waiting for the index. Restoring this snapshot
-can therefore expose a deleted row.
-
-## Final callback and recovery
-
-AckAll reads each pinned shard at its own exact version. A frozen parent or L0
-can already be Dropped. A missing segment is an integrity failure. If a V3
-manifest advanced, use the pinned revision's indexes and BuildIDs. Keep finished
-catalog indexes as explicit files only for unchanged columns and IDs missing
-from that revision. Discard newer delete statistics so restore can recover
-delete counts and bytes from the copied files. For an unchanged revision use
-the catalog index summaries. Merge the frozen
-unversioned descriptions and L0 deltalogs, then populate the collection metadata
-in global callback order. Publish the snapshot and its durable references before
-removing private descriptors from every attempt for that snapshot ID. Repeat
-cleanup on committed replay even when a lost ACK preceded a pure V3 capture.
-Historical BARRIER captures containing a metadata
-path and no DataVersion retain their original whole-shard descriptor semantics.
-
-WAL replay rebuilds unacknowledged Flush barriers. Task ACK metadata and resource reservations are recovered
-before resource GC admission. Replay after a lost ACK reuses the frozen recipe;
-later component snapshots cannot change an already captured Snapshot. Permanent
-data corruption remains a failure requiring intervention; it is not repaired
-by skipping the shard. Snapshot name reuse never changes the captured ID.
+**Boundary of #56601.** When Mix selects a fallback parent, a retained compacted
+L0 overlapping its uncovered range is included even if the replacement has
+already consumed it. Inputs collected before the task acquired its reservation
+cannot be reconstructed by this scan. Index readiness, compaction policy and
+summary materialization remain unchanged.
 
 Old Snapshot WAL messages without Barrier retain their legacy interpretation.
 The deprecated `ack_sync_up` bool is decoded by the common message layer;
@@ -109,7 +93,7 @@ expiry must obey the existing retention/replication contract.
 A fast business channel can reach DropPartition or Truncate before the
 creation callback has registered the collection. The channel's ordered ACKs
 already include its CreateCollection or Restore checkpoint. The broadcaster
-indexes those durable replica checkpoints by collection ID and channel, and
+indexes those durable replica checkpoints by collection ID, broadcast ID and channel, and
 rebuilds the index before accepting ACKs on recovery. A later shard ACK
 retries until the creation callback has durably completed. Control-only
 legacy Restores have no such checkpoint.
@@ -124,18 +108,13 @@ actual collection removal can still finish its idempotent cleanup.
 
 ## Validation
 
-Exercise a delayed pre-cut L1 with an early post-cut L1, Delete-only/empty
-shards, all L0 flush triggers, control/business copies on one PChannel, independent
-PChannels, preceding Import/Restore and concurrent compaction. Inject failure
-before/after capture object writes, Task ACK/Any
-persistence, then restart and run GC. Restore primary and secondary captures
-with different segment layouts and compare logical rows/deletes rather than
-local versions or file hashes.
+Exercise empty and delete-only shards, mixed storage rejection before broadcast,
+historical manifests, L0 overlap and retirement between ACK and AckAll. Cover
+uncertain saves, restart before GC, primary and replica cuts, Restore publication
+and subsequent destructive DDL on a fast shard.
 
-Key packages: `wal/moduleapi`, `wal/recovery`, `wal/vchannel/segment`,
-`wal/vchannel/l0materializer`, `streamingcoord/server/broadcaster`,
-`datacoord/ddl`, `datacoord/snapshot`, `snapshotio/storage`, and the DataCoord KV
-catalog. Any type matching/version conversion belongs to the business decoder;
-unknown types fail explicitly and must not silently trigger recapture. The existing [message ACK](message_ack.md),
-[broadcast ACK](broadcast_ack_module.md) and
-[DataView](../qviews/data_view.md) contracts remain applicable.
+Key packages include `wal/moduleapi`, `wal/recovery`, `wal/vchannel/segment`,
+`wal/vchannel/l0materializer`, `streamingcoord/server/broadcaster`, `datacoord`,
+`datacoord/ddl`, `datacoord/snapshot`, `snapshotio/storage` and the DataCoord KV
+catalog. See [message ACK](message_ack.md), [broadcast ACK](broadcast_ack_module.md)
+and [DataView](../qviews/data_view.md).

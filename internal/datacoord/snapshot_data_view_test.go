@@ -11,7 +11,6 @@ import (
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/anypb"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
@@ -19,9 +18,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
-	"github.com/milvus-io/milvus/internal/datanode/importv2"
 	"github.com/milvus-io/milvus/internal/dataview"
-	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	streamingcatalog "github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
@@ -30,28 +27,33 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/resource"
-	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
-	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/adaptor"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-func anchorFixture(t *testing.T) (*ServerHandler, *datapb.SnapshotShardCapture) {
+func anchorFixture(t *testing.T) (*ServerHandler, *msgpb.MsgPosition) {
 	t.Helper()
 	m := compactionAdmissionMeta(t)
 	m.ChunkManager = storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
 	s := &Server{meta: m, domainMetas: domainMetas{indexMeta: m.IndexCatalog.(*index.IndexMeta)}, dataViewManager: m.DataViewManager}
 	s.UpdateStateCode(commonpb.StateCode_Healthy)
 	s.SetCollectionDroppedChecker(func(context.Context, int64) (bool, error) { return false, nil })
-	return &ServerHandler{s: s}, &datapb.SnapshotShardCapture{SnapshotId: 42, CollectionId: 1, Vchannel: "v1", LocalCut: &msgpb.MsgPosition{ChannelName: "v1", Timestamp: 100}}
+	m.AddCollection(&meta.CollectionInfo{ID: 1, Schema: readinessVectorSchema(), VChannelNames: []string{"v1"}, Partitions: []int64{1}, PartitionIDsByName: map[string]int64{"p": 1}})
+	return &ServerHandler{s: s}, &msgpb.MsgPosition{ChannelName: "v1", Timestamp: 100}
+}
+
+func snapshotAt(t *testing.T, h *ServerHandler, cut *msgpb.MsgPosition, version *viewpb.DataVersion) (*snapshotstorage.SnapshotData, error) {
+	t.Helper()
+	return h.GenSnapshotFromDataViews(t.Context(), 1, []*msgpb.MsgPosition{cut}, map[string]*viewpb.DataVersion{cut.ChannelName: version})
 }
 
 func anchorL0(id int64, start, end uint64) *meta.SegmentInfo {
@@ -68,36 +70,25 @@ func TestSnapshotAnchorL0PublicationInterleavings(t *testing.T) {
 	v, release, err := h.s.PinLatest(t.Context(), 1)
 	require.NoError(t, err)
 	defer release()
-	capture := proto.CloneOf(c)
-	data, err := h.CaptureDataViewShard(t.Context(), capture, v)
+	result, err := snapshotAt(t, h, c, v)
 	require.NoError(t, err)
-	require.Nil(t, data)
-	require.Equal(t, []int64{2}, capture.L0SegmentIds)
-	result := &snapshotstorage.SnapshotData{}
-	require.NoError(t, h.ReadDataViewShard(t.Context(), capture, v, result))
-	require.ElementsMatch(t, []int64{1, 2}, result.SegmentIDs)
+	require.Equal(t, []int64{1, 2}, result.SegmentIDs)
 	require.Equal(t, parent.ManifestPath, result.Segments[0].ManifestPath)
+	admissionRetire(m, 2)
+	result, err = snapshotAt(t, h, c, v)
+	require.NoError(t, err)
+	require.Equal(t, []int64{1, 2}, result.SegmentIDs, "retired L0 must survive until AckAll")
 	updated := parent.Clone()
 	updated.ManifestPath = packed.MarshalManifestPath("base", 2)
 	updated.TransformStartAfterTimetick = 80
-	retired := m.GetSegment(t.Context(), 2).Clone()
-	retired.State = commonpb.SegmentState_Dropped
-	m.Segments.PublishSegments([]*meta.SegmentInfo{updated, retired})
-	// Pin preceded the atomic SegmentMeta change, but the shard scan follows it.
-	_, err = h.CaptureDataViewShard(t.Context(), proto.CloneOf(c), v)
-	require.ErrorIs(t, err, merr.ErrServiceNotReady)
-	// The mutation is visible while the async DataView worker has not run.
-	_, stale := admissionView(t, m)
-	require.True(t, proto.Equal(v, stale))
+	m.Segments.SetSegment(1, updated)
 	fresh, release2, err := h.s.PinLatest(t.Context(), 1)
 	require.NoError(t, err)
 	defer release2()
 	require.False(t, proto.Equal(v, fresh))
-	next := proto.CloneOf(c)
-	data, err = h.CaptureDataViewShard(t.Context(), next, fresh)
+	result, err = snapshotAt(t, h, c, fresh)
 	require.NoError(t, err)
-	require.Nil(t, data)
-	require.Empty(t, next.L0SegmentIds)
+	require.Equal(t, []int64{1}, result.SegmentIDs)
 	// Reacquisition during recovery keeps the old version past the first sweep.
 	exact, err := h.s.PinExact(t.Context(), 1, v)
 	require.NoError(t, err)
@@ -137,9 +128,6 @@ func TestSnapshotAnchorOldManifestAndDroppedInputs(t *testing.T) {
 	v, release, err := h.s.PinLatest(t.Context(), 1)
 	require.NoError(t, err)
 	defer release()
-	data, err := h.CaptureDataViewShard(t.Context(), c, v)
-	require.NoError(t, err)
-	require.Nil(t, data)
 	entry.BuildID = 57
 	entry.Path = "57/1"
 	postCutDelete := filepath.Join(base, "delta", "post-cut")
@@ -171,9 +159,10 @@ func TestSnapshotAnchorOldManifestAndDroppedInputs(t *testing.T) {
 	updated.Compacted = true
 	l0 := m.GetSegment(t.Context(), 2).Clone()
 	l0.State = commonpb.SegmentState_Dropped
+	l0.Compacted = true
 	m.Segments.PublishSegments([]*meta.SegmentInfo{updated, l0, admissionSegment(7, 1), anchorL0(8, 150, 160)})
-	result := &snapshotstorage.SnapshotData{}
-	require.NoError(t, h.ReadDataViewShard(t.Context(), c, v, result))
+	result, err := snapshotAt(t, h, c, v)
+	require.NoError(t, err)
 	require.ElementsMatch(t, []int64{1, 2}, result.SegmentIDs)
 	require.Equal(t, []int64{56}, result.BuildIDs)
 	require.True(t, result.IndexFilesFromManifest)
@@ -204,7 +193,7 @@ func TestSnapshotAnchorOldManifestAndDroppedInputs(t *testing.T) {
 		require.Equal(t, "HNSW", files[0].IndexType)
 		require.Equal(t, []string{filepath.Join(cfg.RootPath, "index_files/59/1/1/1/index.bin")}, files[0].IndexFilePaths)
 		result.SnapshotInfo = &datapb.SnapshotInfo{Id: 42, CollectionId: 1, Name: "historical"}
-		require.NoError(t, h.PopulateSnapshotMetadata(t.Context(), result))
+
 		sm, err := snapshot.NewSnapshotMeta(t.Context(), m.Catalog, m.ChunkManager)
 		require.NoError(t, err)
 		defer sm.LoaderCancel()
@@ -266,152 +255,113 @@ func TestSnapshotAnchorOldManifestAndDroppedInputs(t *testing.T) {
 	require.Error(t, h.appendSnapshotBase(t.Context(), missing, newer.SegmentInfo, revision+9, nil, nil))
 	require.Empty(t, missing.Segments)
 	m.Segments.SetSegment(1, newer)
-	require.Error(t, h.ReadDataViewShard(t.Context(), c, v, &snapshotstorage.SnapshotData{}))
-}
-
-func TestSnapshotAnchorUnversionedDeletesFrozen(t *testing.T) {
-	h, c := anchorFixture(t)
-	m := h.s.meta
-	root := m.ChunkManager.RootPath()
-	defer mockey.Mock(binlog.GetRootPath).Return(root).Build().UnPatch()
-	src := admissionSegment(1)
-	src.StorageVersion = storage.StorageV2
-	src.ManifestPath = filepath.Join(root, "insert_log/1/1/1/_metadata/manifest.json")
-	src.Binlogs[0].Binlogs[0].LogPath = filepath.Join(root, "insert_log/1/1/1/1/1")
-	src.Binlogs[0].Binlogs[0].EntriesNum = src.NumOfRows
-	src.Deltalogs = anchorL0(7, 60, 70).Deltalogs
-	src.Deltalogs[0].Binlogs[0].EntriesNum = 1
-	m.Segments.SetSegment(1, src)
-	v, release, err := h.s.PinLatest(t.Context(), 1)
-	require.NoError(t, err)
-	defer release()
-	data, err := h.CaptureDataViewShard(t.Context(), c, v)
-	require.NoError(t, err)
-	require.Len(t, data.Segments, 1)
-	// The normal L0 commit operator appends a post-cut delete to the live base.
-	require.NoError(t, m.UpdateSegmentsInfo(t.Context(), meta.AddL0DeltalogsOperator(1, anchorL0(8, 150, 160).GetDeltalogs())))
-	live := m.GetSegment(t.Context(), 1).GetDeltalogs()[0].Binlogs
-	require.Len(t, live, 2)
-	require.EqualValues(t, 8, live[1].LogID)
-	require.NoError(t, h.ReadDataViewShard(t.Context(), c, v, data))
-	desc := data.Segments[0]
-	require.Len(t, desc.Deltalogs, 1)
-	require.Len(t, desc.Deltalogs[0].Binlogs, 1)
-	delta := metautil.BuildDeltaLogPath(root, 1, 1, 1, 7)
-	t.Run("frozen delta", func(t *testing.T) {
-		require.Equal(t, delta, desc.Deltalogs[0].Binlogs[0].LogPath)
-		require.Empty(t, src.Deltalogs[0].Binlogs[0].LogPath)
-	})
-	require.Equal(t, src.ManifestPath, data.Segments[0].ManifestPath)
-	require.Equal(t, src.ManifestPath, data.StorageManifests[0].Manifest)
-	require.Equal(t, src.Binlogs[0].Binlogs[0].LogPath, data.Segments[0].Binlogs[0].Binlogs[0].LogPath)
-	t.Run("copy and expand the target delta", func(t *testing.T) {
-		ctx, cm := t.Context(), m.ChunkManager
-		codec := storage.NewDeleteCodec()
-		blob, err := codec.Serialize(1, 1, 1, storage.NewDeleteData([]storage.PrimaryKey{storage.NewInt64PrimaryKey(42)}, []uint64{70}))
-		require.NoError(t, err)
-		require.NoError(t, cm.Write(ctx, delta, blob.Value))
-		require.NoError(t, cm.Write(ctx, desc.ManifestPath, []byte("{}")))
-		require.NoError(t, cm.Write(ctx, desc.Binlogs[0].Binlogs[0].LogPath, []byte("data")))
-		cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: root}
-		result, _, err := importv2.CopySegmentAndIndexFiles(ctx, make(chan struct{}, 1), cm, cfg, cfg, storage.NewObjectStore(cm), "", "",
-			&datapb.CopySegmentSource{
-				CollectionId: 1, PartitionId: 1, SegmentId: 1, StorageVersion: desc.StorageVersion,
-				ManifestPath: desc.ManifestPath, InsertBinlogs: desc.Binlogs, DeltaBinlogs: desc.Deltalogs,
-			},
-			&datapb.CopySegmentTarget{CollectionId: 1, PartitionId: 1, SegmentId: 9, TargetRootPath: root}, nil)
-		require.NoError(t, err)
-		target := admissionSegment(9)
-		target.StorageVersion, target.ManifestPath = desc.StorageVersion, result.ManifestPath
-		target.Binlogs, target.Deltalogs = result.Binlogs, result.Deltalogs
-		require.Len(t, target.Deltalogs, 1)
-		require.Len(t, target.Deltalogs[0].Binlogs, 1)
-		require.EqualValues(t, 7, target.Deltalogs[0].Binlogs[0].LogID)
-		require.Empty(t, target.Deltalogs[0].Binlogs[0].LogPath)
-		m.Segments.SetSegment(9, target)
-		infos, _, err := h.s.GetQueryViewSegmentLoadInfos(ctx, 1, []int64{9}, types.QueryViewIndexResolveLocally)
-		require.NoError(t, err)
-		require.Len(t, infos, 1)
-		load := infos[0].GetLoadInfo()
-		require.NotNil(t, load)
-		require.EqualValues(t, storage.StorageV2, load.StorageVersion)
-		require.Empty(t, load.ManifestPath)
-		require.Equal(t, filepath.Join(root, "insert_log/1/1/9/_metadata/manifest.json"), m.GetSegment(ctx, 9).ManifestPath)
-		require.Len(t, load.Deltalogs, 1)
-		require.Len(t, load.Deltalogs[0].Binlogs, 1)
-		path := load.Deltalogs[0].Binlogs[0].LogPath
-		require.Equal(t, metautil.BuildDeltaLogPath(root, 1, 1, 9, 7), path)
-		raw, err := cm.Read(ctx, path)
-		require.NoError(t, err)
-		_, _, deletes, err := codec.Deserialize([]*storage.Blob{{Value: raw}})
-		require.NoError(t, err)
-		require.Equal(t, []uint64{70}, deletes.DeleteTimestamps())
-		require.Equal(t, storage.NewInt64PrimaryKey(42), deletes.DeletePks().Get(0))
-	})
-	require.ErrorIs(t, h.ReadDataViewShard(t.Context(), c, v, &snapshotstorage.SnapshotData{}), merr.ErrDataIntegrity)
-	bad := src.Clone()
-	bad.StorageVersion = storage.StorageV3
-	m.Segments.SetSegment(1, bad)
-	_, _, err = h.s.PinLatest(t.Context(), 1)
+	_, err = snapshotAt(t, h, c, v)
 	require.Error(t, err)
 }
 
-func TestSnapshotAnchorEmptyAndImportOnlyShards(t *testing.T) {
-	h, c := anchorFixture(t)
+func TestSnapshotAnchorL0Window(t *testing.T) {
+	h, cut := anchorFixture(t)
 	m := h.s.meta
-	_, err := m.DataViewManager.OnCreateCollection(t.Context(), dataview.CreateCollectionDataViewEvent{CollectionID: 2, VChannels: []string{"a", "b"}, TransformStarts: map[string]uint64{"a": 50, "b": 50}})
+	v, release, err := h.s.PinLatest(t.Context(), 1)
 	require.NoError(t, err)
-	c.CollectionId = 2
-	c.Vchannel = "a"
-	v1, free1, err := h.s.PinLatest(t.Context(), 2)
+	defer release()
+	result, err := snapshotAt(t, h, cut, v)
+	require.NoError(t, err)
+	require.Empty(t, result.Segments)
+	for id := int64(1); id <= 12; id++ {
+		seg := anchorL0(id, 40, 80)
+		switch id {
+		case 1:
+			seg.State = commonpb.SegmentState_Dropped
+		case 2:
+			seg.State = commonpb.SegmentState_Importing
+		case 3:
+			seg.IsImporting = true
+		case 4:
+			seg.PartitionID = 2
+			seg.State = commonpb.SegmentState_Dropped
+			seg.Compacted = true
+		case 5:
+			seg.CommitTimestamp = 100
+		case 6:
+			seg.CommitTimestamp = 50
+		case 7:
+			seg.InsertChannel = "other"
+		case 8:
+			seg.Deltalogs = nil
+		case 9:
+			seg.PartitionID = common.AllPartitionsID
+		case 10:
+			seg.DmlPosition = nil
+		case 11:
+			seg.State = commonpb.SegmentState_Dropped
+			seg.Compacted = true
+		case 12:
+			seg.CommitTimestamp = 90
+		}
+		m.Segments.SetSegment(id, seg)
+	}
+	require.NoError(t, h.s.validateSnapshotBases(t.Context(), 1))
+	result, err = snapshotAt(t, h, cut, v)
+	require.NoError(t, err)
+	require.Equal(t, []int64{9, 10, 11, 12}, result.SegmentIDs)
+	m.Segments.SetSegment(13, anchorL0(13, 80, 110))
+	_, err = snapshotAt(t, h, cut, v)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+}
+
+func TestSnapshotAnchorEmptyAndImportOnlyShards(t *testing.T) {
+	h, cut := anchorFixture(t)
+	ctx, m := t.Context(), h.s.meta
+	_, err := m.DataViewManager.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{CollectionID: 2, VChannels: []string{"a", "b"}, TransformStarts: map[string]uint64{"a": 50, "b": 50}})
+	require.NoError(t, err)
+	coll := &meta.CollectionInfo{ID: 2, Schema: readinessVectorSchema(), VChannelNames: []string{"a", "b"}, Partitions: []int64{1}, State: etcdpb.CollectionState_CollectionRestoring}
+	m.AddCollection(coll)
+	_, _, err = h.s.PinLatest(ctx, 2)
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	published := *coll
+	published.State = etcdpb.CollectionState_CollectionCreated
+	m.AddCollection(&published)
+	v1, free1, err := h.s.PinLatest(ctx, 2)
 	require.NoError(t, err)
 	defer free1()
-	data, err := h.CaptureDataViewShard(t.Context(), c, v1)
-	require.NoError(t, err)
-	require.Nil(t, data)
-	imported := admissionSegment(22)
-	imported.CollectionID = 2
-	imported.InsertChannel = "b"
-	imported.CommitTimestamp = 80
-	imported.TransformStartAfterTimetick = 80
-	imported.ManifestPath = packed.MarshalManifestPath("imported", 1)
-	imported.StorageVersion = storage.StorageV3
-	m.Segments.SetSegment(22, imported)
-	c.Vchannel = "b"
-	v2, free2, err := h.s.PinLatest(t.Context(), 2)
+	for id, ch := range map[int64]string{21: "a", 22: "b"} {
+		imported := admissionSegment(id)
+		imported.CollectionID = 2
+		imported.InsertChannel = ch
+		imported.CommitTimestamp = 80
+		imported.TransformStartAfterTimetick = 80
+		imported.ManifestPath = packed.MarshalManifestPath("imported", 1)
+		imported.StorageVersion = storage.StorageV3
+		m.Segments.SetSegment(id, imported)
+	}
+	v2, free2, err := h.s.PinLatest(ctx, 2)
 	require.NoError(t, err)
 	defer free2()
 	require.False(t, proto.Equal(v1, v2))
-	data, err = h.CaptureDataViewShard(t.Context(), c, v2)
+	positions := []*msgpb.MsgPosition{{ChannelName: "a", Timestamp: 70}, {ChannelName: "b", Timestamp: 90}}
+	result, err := h.GenSnapshotFromDataViews(ctx, 2, positions, map[string]*viewpb.DataVersion{"a": v1, "b": v2})
 	require.NoError(t, err)
-	require.Nil(t, data)
-	result := &snapshotstorage.SnapshotData{}
-	require.NoError(t, h.ReadDataViewShard(t.Context(), c, v2, result))
 	require.Equal(t, []int64{22}, result.SegmentIDs)
-	c.Vchannel = "a"
-	empty := &snapshotstorage.SnapshotData{}
-	require.NoError(t, h.ReadDataViewShard(t.Context(), c, v1, empty))
-	require.Empty(t, empty.SegmentIDs)
-	c.Vchannel = "missing"
-	_, err = h.CaptureDataViewShard(t.Context(), c, v2)
+	require.EqualValues(t, 70, result.SnapshotInfo.CreateTs)
+	_, err = h.GenSnapshotFromDataViews(ctx, 2, positions[:1], nil)
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
-	_, err = h.CaptureDataViewShard(t.Context(), c, &viewpb.DataVersion{CompactVersion: 999})
+	cut.ChannelName = "missing"
+	_, err = snapshotAt(t, h, cut, v1)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	_, err = snapshotAt(t, h, cut, &viewpb.DataVersion{CompactVersion: 999})
 	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 }
 
 func TestSnapshotRecoveredAnchorSurvivesFirstGC(t *testing.T) {
-	h, c := anchorFixture(t)
+	h, _ := anchorFixture(t)
 	ctx, m := t.Context(), h.s.meta
 	id := rmq.NewRmqID(10)
-	c.LocalCut.MsgID = adaptor.MustGetMQWrapperIDFromMessage(id).Serialize()
-	c.LocalCut.WALName = commonpb.WALName(id.WALName())
 	parent := admissionSegment(1)
 	parent.ManifestPath = packed.MarshalManifestPath(filepath.Join(m.ChunkManager.RootPath(), "insert_log/1/1/1"), 1)
 	parent.StorageVersion = storage.StorageV3
 	m.Segments.SetSegment(1, parent)
 	version, release, err := h.s.PinLatest(ctx, 1)
-	require.NoError(t, err)
-	_, err = h.CaptureDataViewShard(ctx, c, version)
 	require.NoError(t, err)
 	release()
 	// Publish a newer view so a retention-one sweep can remove the durable ACK's version.
@@ -431,9 +381,7 @@ func TestSnapshotRecoveredAnchorSurvivesFirstGC(t *testing.T) {
 		AckedCheckpoints: make([]*streamingpb.AckedCheckpoint, 2), AckedVchannelBitmap: make([]byte, 2),
 	}
 	i := slices.Index(msg.BroadcastHeader().VChannels, "v1")
-	recipe, err := anypb.New(c)
-	require.NoError(t, err)
-	row.AckedCheckpoints[i] = &streamingpb.AckedCheckpoint{MessageId: id.IntoProto(), LastConfirmedMessageId: id.IntoProto(), TimeTick: 100, AckDataVersion: version, AckOnceMeta: recipe}
+	row.AckedCheckpoints[i] = &streamingpb.AckedCheckpoint{MessageId: id.IntoProto(), LastConfirmedMessageId: id.IntoProto(), TimeTick: 100, AckDataVersion: version}
 	row.AckedVchannelBitmap[i] = 1
 	require.NoError(t, catalog.SaveBroadcastTask(ctx, 42, row))
 	registry.ResetRegistration()
@@ -485,22 +433,22 @@ func TestSnapshotAnchorMixedShardAndIntegrityErrors(t *testing.T) {
 	v, release, err := h.s.PinLatest(ctx, 1)
 	require.NoError(t, err)
 	defer release()
-	frozen, err := h.CaptureDataViewShard(ctx, c, v)
+	require.ErrorIs(t, h.s.validateSnapshotBases(ctx, 1), merr.ErrOperationNotSupported)
+	_, err = snapshotAt(t, h, c, v)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	m.Segments.DropSegment(1)
+	require.NoError(t, h.s.validateSnapshotBases(ctx, 1))
+	v2, free, err := h.s.PinLatest(ctx, 1)
 	require.NoError(t, err)
-	require.Equal(t, []int64{1}, frozen.SegmentIDs)
-	c.L0SegmentIds = []int64{999}
-	require.ErrorIs(t, h.ReadDataViewShard(ctx, c, v, frozen), merr.ErrDataIntegrity)
-	require.ElementsMatch(t, []int64{1, 2}, frozen.SegmentIDs)
-	c.L0SegmentIds = nil
-	require.ErrorIs(t, h.ReadDataViewShard(ctx, c, v, frozen), merr.ErrDataIntegrity)
-	frozen.Segments = frozen.Segments[:1]
-	frozen.SegmentIDs = frozen.SegmentIDs[:1]
+	defer free()
 	older := versioned.Clone()
 	older.ManifestPath = packed.MarshalManifestPath("base", 1)
 	m.Segments.SetSegment(2, older)
-	require.ErrorIs(t, h.ReadDataViewShard(ctx, c, v, frozen), merr.ErrDataIntegrity)
+	_, err = snapshotAt(t, h, c, v2)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 	m.Segments.DropSegment(2)
-	require.ErrorIs(t, h.ReadDataViewShard(ctx, c, v, frozen), merr.ErrDataIntegrity)
+	_, err = snapshotAt(t, h, c, v2)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
 }
 
 func TestSnapshotAnchorAcceptsMixFallbackParent(t *testing.T) {
@@ -521,17 +469,53 @@ func TestSnapshotAnchorAcceptsMixFallbackParent(t *testing.T) {
 	child.TransformStartAfterTimetick = 80
 	consumed := anchorL0(2, 60, 80)
 	consumed.State = commonpb.SegmentState_Dropped
+	consumed.Compacted = true
 	m.Segments.PublishSegments([]*meta.SegmentInfo{child, consumed})
 
 	version, release, err := h.s.PinLatest(ctx, 1)
 	require.NoError(t, err)
 	defer release()
-	frozen, err := h.CaptureDataViewShard(ctx, c, version)
+	result, err := snapshotAt(t, h, c, version)
 	require.NoError(t, err)
-	require.Nil(t, frozen)
-	require.Empty(t, c.L0SegmentIds)
-	result := &snapshotstorage.SnapshotData{}
-	require.NoError(t, h.ReadDataViewShard(ctx, c, version, result))
-	require.Equal(t, []int64{1}, result.SegmentIDs)
+	require.Equal(t, []int64{1, 2}, result.SegmentIDs)
 	require.Equal(t, parent.ManifestPath, result.Segments[0].ManifestPath)
+}
+
+func TestSnapshotBarrierRequiresLocalCheckpoint(t *testing.T) {
+	for _, id := range []int64{0, 42} {
+		msg := message.NewCreateSnapshotMessageBuilderV2().
+			WithHeader(&message.CreateSnapshotMessageHeader{CollectionId: 1, SnapshotId: id}).
+			WithBody(&message.CreateSnapshotMessageBody{}).
+			WithBroadcast([]string{"v1"}, message.OptBuildBroadcastAckBarrier(), message.OptBuildBroadcastDataViewAnchor(1)).
+			MustBuildBroadcast()
+		err := (&ddl.Callbacks{}).CreateSnapshotV2AckCallback(t.Context(), message.BroadcastResultCreateSnapshotMessageV2{
+			Message: message.MustAsBroadcastCreateSnapshotMessageV2(msg),
+			Results: map[string]*message.AppendResult{"v1": {TimeTick: 100, LastConfirmedMessageID: rmq.NewRmqID(1)}},
+		})
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+	}
+}
+
+func TestSnapshotAdmissionChecksRetiredFallback(t *testing.T) {
+	h, _ := anchorFixture(t)
+	ctx, m := t.Context(), h.s.meta
+	parent := admissionSegment(1)
+	parent.StorageVersion = storage.StorageV1
+	m.Segments.SetSegment(1, parent)
+	_, release, err := h.s.PinLatest(ctx, 1)
+	require.NoError(t, err)
+	release()
+	admissionRetire(m, 1)
+	child := admissionSegment(2, 1)
+	child.StorageVersion = storage.StorageV3
+	child.ManifestPath = packed.MarshalManifestPath("child", 1)
+	m.Segments.SetSegment(2, child)
+	require.ErrorIs(t, h.s.validateSnapshotBases(ctx, 1), merr.ErrOperationNotSupported)
+	admissionFinishIndexes(m, 2, 10, 11, 12)
+	require.NoError(t, h.s.validateSnapshotBases(ctx, 1))
+	h.s.UpdateStateCode(commonpb.StateCode_Abnormal)
+	require.Error(t, h.s.validateSnapshotBases(ctx, 1))
+	_, release, err = h.s.PinLatest(ctx, 1)
+	require.Error(t, err)
+	require.Nil(t, release)
 }

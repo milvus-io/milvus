@@ -172,12 +172,7 @@ func (s *Server) packQueryViewSegmentLoadInfo(segment *datapb.SegmentInfo, index
 		CommitTimestamp:             segment.GetCommitTimestamp(),
 		TransformStartAfterTimetick: segment.GetTransformStartAfterTimetick(),
 	}
-	// A V2 object key is not a committed manifest pointer. Send the full
-	// binlog snapshot to QueryNode and keep the key in storage metadata.
-	if loadInfo.StorageVersion == storage.StorageV2 && len(loadInfo.BinlogPaths) > 0 {
-		loadInfo.ManifestPath = ""
-	}
-	if loadInfo.ManifestPath == "" {
+	if segment.GetManifestPath() == "" {
 		loadInfo.Statslogs = segment.GetStatslogs()
 		loadInfo.TextStatsLogs = segment.GetTextStatsLogs()
 		loadInfo.Bm25Logs = segment.GetBm25Statslogs()

@@ -448,10 +448,14 @@ func (sm *Manager) CreateSnapshot(
 	compactionProtectionSeconds int64,
 	positions []*msgpb.MsgPosition,
 ) (int64, error) {
-	return sm.CreateSnapshotWithID(ctx, collectionID, name, description, compactionProtectionSeconds, positions, 0)
+	return sm.CreateSnapshotWithID(ctx, collectionID, name, description, compactionProtectionSeconds, positions, 0, nil)
 }
 
-// createSnapshot applies a durable snapshot recipe. A supplied ID belongs to
+type dataViewSnapshotGenerator interface {
+	GenSnapshotFromDataViews(context.Context, int64, []*msgpb.MsgPosition, map[string]*viewpb.DataVersion) (*snapshotstorage.SnapshotData, error)
+}
+
+// CreateSnapshotWithID applies a durable snapshot recipe. A supplied ID belongs to
 // the originating broadcast; only legacy local messages allocate in the callback.
 func (sm *Manager) CreateSnapshotWithID(
 	ctx context.Context,
@@ -460,15 +464,8 @@ func (sm *Manager) CreateSnapshotWithID(
 	compactionProtectionSeconds int64,
 	positions []*msgpb.MsgPosition,
 	snapshotID int64,
+	versions map[string]*viewpb.DataVersion,
 ) (int64, error) {
-	return sm.createSnapshotWithID(ctx, collectionID, name, description, compactionProtectionSeconds, positions, snapshotID, nil, nil)
-}
-
-func (sm *Manager) CreateSnapshotFromCaptures(ctx context.Context, collectionID int64, name, description string, protectionSeconds int64, positions []*msgpb.MsgPosition, snapshotID int64, captures map[string]*datapb.SnapshotShardCapture, versions map[string]*viewpb.DataVersion) (int64, error) {
-	return sm.createSnapshotWithID(ctx, collectionID, name, description, protectionSeconds, positions, snapshotID, captures, versions)
-}
-
-func (sm *Manager) createSnapshotWithID(ctx context.Context, collectionID int64, name, description string, compactionProtectionSeconds int64, positions []*msgpb.MsgPosition, snapshotID int64, captures map[string]*datapb.SnapshotShardCapture, versions map[string]*viewpb.DataVersion) (int64, error) {
 	// Lock to prevent TOCTOU race on snapshot name uniqueness check
 	sm.createSnapshotLocks.Lock(collectionID)
 	defer sm.createSnapshotLocks.Unlock(collectionID)
@@ -484,9 +481,6 @@ func (sm *Manager) createSnapshotWithID(ctx context.Context, collectionID int64,
 	if existing, err := sm.snapshotMeta.GetSnapshot(ctx, collectionID, name); err == nil {
 		if snapshotID != 0 {
 			if existing.GetId() == snapshotID {
-				if captures != nil {
-					return snapshotID, sm.snapshotMeta.releaseCaptures(ctx, snapshotID)
-				}
 				return snapshotID, nil
 			}
 			return 0, merr.WrapErrDataIntegrityMsg("snapshot %s in collection %d has ID %d, expected %d",
@@ -538,11 +532,8 @@ func (sm *Manager) createSnapshotWithID(ctx context.Context, collectionID int64,
 	// Generate snapshot data
 	var snapshotData *snapshotstorage.SnapshotData
 	var err error
-	if captures != nil {
-		snapshotData, err = sm.assembleCaptures(ctx, collectionID, snapshotID, positions, captures, versions)
-		if err == nil {
-			err = sm.handler.(shardSnapshotGenerator).PopulateSnapshotMetadata(ctx, snapshotData)
-		}
+	if versions != nil {
+		snapshotData, err = sm.handler.(dataViewSnapshotGenerator).GenSnapshotFromDataViews(ctx, collectionID, positions, versions)
 	} else {
 		snapshotData, err = sm.handler.GenSnapshot(ctx, collectionID, positions)
 	}
@@ -568,9 +559,6 @@ func (sm *Manager) createSnapshotWithID(ctx context.Context, collectionID int64,
 	}
 
 	mlog.Info(context.TODO(), "snapshot created successfully", mlog.Int64("snapshotID", snapshotID))
-	if captures != nil {
-		return snapshotID, sm.snapshotMeta.releaseCaptures(ctx, snapshotID)
-	}
 	return snapshotID, nil
 }
 

@@ -186,7 +186,12 @@ as before; they are recovery positions, not proof of this Flush's completion.
 
 ## Snapshot API Completion
 
-CreateSnapshot broadcasts with `AckSyncUp` to every collection VChannel plus
+New messages selecting the common `ack_mode = BARRIER` use a bidirectional Flush barrier on each business VChannel
+and a durable [per-shard DataVersion](snapshot.md).
+Their final callback resolves exact anchored revisions and overlapping pre-cut L0 inputs. The
+legacy flow below remains applicable to messages without that mode.
+
+Legacy CreateSnapshot messages used `AckSyncUp` to broadcast to every collection VChannel plus
 CChannel under the existing collection/snapshot resource locks. The append
 interceptor fences segment allocation, and business-channel consuming-side Acks
 wait for earlier L1 final commits and L0 output/registration. L0 treats each

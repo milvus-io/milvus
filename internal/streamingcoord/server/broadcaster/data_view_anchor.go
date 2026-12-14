@@ -6,14 +6,8 @@ import (
 	"slices"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 )
-
-type dataViewPin struct {
-	version *viewpb.DataVersion
-	release func()
-}
 
 // AttachDataViewAnchor runs after DataCoord recovery and before GC or RPC admission.
 func (bm *broadcastTaskManager) AttachDataViewAnchor(ctx context.Context, anchor DataViewAnchor) error {
@@ -42,7 +36,10 @@ func (b *broadcastTask) attachDataViewAnchor(ctx context.Context, anchor DataVie
 		if cp.GetAckDataVersion() == nil || b.dataViewPins[ch] != nil || funcutil.IsControlChannel(ch) {
 			continue
 		}
+		// Recovery precedes RPC admission. PinExact can read storage.
+		b.mu.Unlock()
 		release, err := anchor.PinExact(ctx, h.DataViewCollectionID, cp.AckDataVersion)
+		b.mu.Lock()
 		if err != nil {
 			return err
 		}
@@ -65,8 +62,4 @@ func (b *broadcastTask) releaseDataViewPinsLocked() {
 		release()
 	}
 	clear(b.dataViewPins)
-	for _, pin := range b.pendingAckDataVersion {
-		pin.release()
-	}
-	clear(b.pendingAckDataVersion)
 }

@@ -34,6 +34,8 @@ type SchemaTarget struct {
 // during recovery.
 func schemaTargetCollectionID(msg message.BroadcastMutableMessage) int64 {
 	switch msg.MessageTypeWithVersion() {
+	case message.MessageTypeCreateSnapshotV2:
+		return msg.BroadcastHeader().DataViewCollectionID
 	case message.MessageTypeCreateCollectionV1:
 		return message.MustAsMutableCreateCollectionMessageV1(msg).Header().GetCollectionId()
 	case message.MessageTypeRestoreSnapshotV2:
@@ -47,11 +49,10 @@ func schemaTargetCollectionID(msg message.BroadcastMutableMessage) int64 {
 	return 0
 }
 
-// The replica ACKs a creation on this shard before dispatching its successor.
-// AckAll (and thus collection registration) can still be waiting on another
-// shard. Check before the callback reads metadata: once this entry retires,
-// that read sees the published state or a genuine deletion.
-func (i *schemaTaskIndex) checkShardCreation(msg message.ImmutableMessage) error {
+// A following DropPartition or Truncate on a fast replica shard must not
+// retire L0 before the earlier snapshot has assembled all shards. The same
+// ordered business ACKs protect collection creation and restore publication.
+func (i *schemaTaskIndex) checkShardPredecessors(msg message.ImmutableMessage) error {
 	var id int64
 	switch msg.MessageTypeWithVersion() {
 	case message.MessageTypeDropPartitionV1:
@@ -65,10 +66,11 @@ func (i *schemaTaskIndex) checkShardCreation(msg message.ImmutableMessage) error
 		return nil
 	}
 	i.mu.RLock()
-	tick := i.creations[id][msg.VChannel()]
-	i.mu.RUnlock()
-	if tick != 0 && tick < msg.TimeTick() {
-		return merr.WrapErrServiceNotReadyMsg("collection %d creation is pending on %s", id, msg.VChannel())
+	defer i.mu.RUnlock()
+	for _, ticks := range i.predecessors[id] {
+		if tick := ticks[msg.VChannel()]; tick != 0 && tick < msg.TimeTick() {
+			return merr.WrapErrServiceNotReadyMsg("collection %d has an earlier pending DDL on %s", id, msg.VChannel())
+		}
 	}
 	return nil
 }
@@ -94,9 +96,9 @@ func (b *broadcastTask) businessAckTimeTicks() map[string]uint64 {
 // earliest unfinished ID, including on secondaries with several pending ALTERs.
 // ACK arrival order and missing control-channel checkpoints do not change order.
 type schemaTaskIndex struct {
-	mu          sync.RWMutex
-	collections map[int64]*collectionSchemaTasks
-	creations   map[int64]map[string]uint64 // one creation per collection ID
+	mu           sync.RWMutex
+	collections  map[int64]*collectionSchemaTasks
+	predecessors map[int64]map[uint64]map[string]uint64 // collection -> broadcast -> shard ACK
 }
 
 type collectionSchemaTasks struct {
@@ -106,8 +108,8 @@ type collectionSchemaTasks struct {
 
 func newSchemaTaskIndex() *schemaTaskIndex {
 	return &schemaTaskIndex{
-		collections: make(map[int64]*collectionSchemaTasks),
-		creations:   make(map[int64]map[string]uint64),
+		collections:  make(map[int64]*collectionSchemaTasks),
+		predecessors: make(map[int64]map[uint64]map[string]uint64),
 	}
 }
 
@@ -125,10 +127,19 @@ func (i *schemaTaskIndex) update(task *broadcastTask) {
 		}
 		i.mu.Lock()
 		defer i.mu.Unlock()
+		id := task.header().BroadcastID
+		pending := i.predecessors[collectionID]
 		if len(ticks) == 0 {
-			delete(i.creations, collectionID)
+			delete(pending, id)
+			if len(pending) == 0 {
+				delete(i.predecessors, collectionID)
+			}
 		} else {
-			i.creations[collectionID] = ticks
+			if pending == nil {
+				pending = make(map[uint64]map[string]uint64)
+				i.predecessors[collectionID] = pending
+			}
+			pending[id] = ticks
 		}
 		return
 	}
