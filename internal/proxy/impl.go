@@ -6670,6 +6670,9 @@ func (node *Proxy) RunAnalyzer(ctx context.Context, req *milvuspb.RunAnalyzerReq
 		},
 	}
 	if req.GetCollectionName() == "" {
+		if err := validateInlineAnalyzerParams(req.GetAnalyzerParams()); err != nil {
+			return &milvuspb.RunAnalyzerResponse{Status: merr.Status(merr.WrapErrAsInputError(err))}, nil
+		}
 		request.Source = &streamingpb.StreamingNodeRunAnalyzerRequest_InlineAnalyzer{
 			InlineAnalyzer: &streamingpb.StreamingInlineAnalyzer{AnalyzerParams: req.GetAnalyzerParams()},
 		}
@@ -7324,6 +7327,12 @@ func (node *Proxy) ComputePhraseMatchSlop(ctx context.Context, req *milvuspb.Com
 	tr := timerecord.NewTimeRecorder(method)
 
 	mlog.Debug(ctx, rpcReceived(method))
+
+	if err := validateInlineAnalyzerParams(req.GetAnalyzerParams()); err != nil {
+		return &milvuspb.ComputePhraseMatchSlopResponse{
+			Status: merr.Status(merr.WrapErrAsInputError(err)),
+		}, nil
+	}
 
 	texts := make([][]byte, len(req.GetDataTexts()))
 	for i, text := range req.GetDataTexts() {
