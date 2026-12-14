@@ -42,34 +42,23 @@ template <typename Cell>
 void
 PrefetchColdChunks(cachinglayer::CacheSlot<Cell>& slot,
                    OpContext* ctx,
-                   const std::vector<int64_t>& chunks,
-                   bool speculative = false) {
+                   const std::vector<int64_t>& chunks) {
     if (chunks.empty() ||
         (ctx && ctx->cancellation_token.isCancellationRequested())) {
         return;
     }
-    using Mapping = cachinglayer::CellIdMappingMode;
-    const auto mapping = slot.meta()->cell_id_mapping_mode;
-    if (mapping == Mapping::ALWAYS_ZERO && slot.IsCached(0)) {
+    // The slot maps chunk IDs and claims cold cells without joining another
+    // load. A separate residency check here would race with that claim.
+    if (ctx && ctx->speculative) {
+        slot.PrefetchCells(ctx, chunks);
         return;
     }
-    ScopedPrefetchOpContext prefetch(ctx);
-    if (mapping == Mapping::IDENTICAL) {
-        std::vector<int64_t> cold;
-        for (auto id : chunks) {
-            if (!slot.IsCached(id)) {
-                cold.push_back(id);
-            }
-        }
-        if (!cold.empty()) {
-            cachinglayer::SemiInlineGet(
-                slot.PinCells(prefetch.get(), cold, nullptr, speculative));
-        }
-    } else {
-        // The translator owns custom mappings from chunks to cache cells.
-        cachinglayer::SemiInlineGet(
-            slot.PinCells(prefetch.get(), chunks, nullptr, speculative));
-    }
+    // Synchronous callers (including PK index construction) also issue
+    // optional hints before reading the cells with their demand context.
+    TryPrefetch([&] {
+        ScopedPrefetchOpContext prefetch(ctx);
+        slot.PrefetchCells(prefetch.get(), chunks);
+    });
 }
 
 template <typename Cell, typename Project>
@@ -79,7 +68,7 @@ MakeSlotPrefetchSource(std::shared_ptr<cachinglayer::CacheSlot<Cell>> slot,
     return {
         [slot](int64_t id) { return slot->estimated_cell_bytes(id); },
         [slot](OpContext* ctx, const auto& ids) {
-            PrefetchColdChunks(*slot, ctx, ids, /*speculative=*/true);
+            PrefetchColdChunks(*slot, ctx, ids);
         },
         [slot, project = std::move(project)](
             OpContext* ctx, int64_t id, bool* waited) {

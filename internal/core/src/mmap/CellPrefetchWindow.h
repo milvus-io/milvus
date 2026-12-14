@@ -15,6 +15,7 @@
 // limitations under the License.
 #pragma once
 
+#include <algorithm>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -62,10 +63,26 @@ class CellPrefetchWindow {
     PinWrapper<Chunk*>
     Pin(int64_t position, int64_t cell);
 
+    // Take may already know the exclusive end of a run sharing one pin.
+    PinWrapper<Chunk*>
+    PinRun(int64_t position, int64_t cell, int64_t end);
+    void
+    AdvanceRun(int64_t end) {
+        // Get(i) may jump outside both planned ranges while the same cell
+        // is still pinned. Rebase lookahead without acquiring a second pin.
+        if (end <= current_.begin || (next_.begin >= 0 && end > next_.end)) {
+            PlanRun(end - 1, end);
+        } else if (next_.resume_at >= 0 && end >= next_.resume_at) {
+            PlanNext(std::max(end, next_.end));
+        }
+    }
+
  private:
     struct Batch {
         int64_t begin{-1};
         int64_t end{-1};
+        int64_t last_cell{-1};
+        int64_t resume_at{-1};
         std::unique_ptr<exec::BestEffortPrefetchTask> task;
         bool grew{false};
         bool
@@ -74,7 +91,11 @@ class CellPrefetchWindow {
         }
     };
     Batch
-    Submit(int64_t begin);
+    Submit(int64_t begin, int64_t previous_cell = -1);
+    void
+    PlanRun(int64_t position, int64_t end);
+    void
+    PlanNext(int64_t begin);
     void
     Retire(Batch& batch);
 
@@ -85,6 +106,7 @@ class CellPrefetchWindow {
     Candidate candidate_;
     int64_t initial_bytes_;
     int level_{0};
+    int64_t pinned_cell_{-1};
     Batch current_;
     Batch next_;
     std::vector<std::unique_ptr<exec::BestEffortPrefetchTask>> draining_;

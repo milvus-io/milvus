@@ -22,20 +22,46 @@ message(STATUS "milvus-common version: ${MILVUS-COMMON-VERSION}")
 message(STATUS "Building milvus-common-${MILVUS-COMMON-VERSION} from source")
 message(STATUS ${CMAKE_BUILD_TYPE})
 
+# Defer add_subdirectory until we have patched a private copy. A source
+# override and disconnected builds both bypass FetchContent's PATCH_COMMAND.
 FetchContent_Declare(
         milvus-common
         GIT_REPOSITORY  ${GIT_REPOSITORY}
         GIT_TAG         ${MILVUS-COMMON-VERSION}
-        PATCH_COMMAND   ${CMAKE_COMMAND} -P
-                        ${CMAKE_CURRENT_SOURCE_DIR}/apply-cache-slot-prefetch.cmake
+        SOURCE_SUBDIR   _populate_only
         SOURCE_DIR      ${CMAKE_CURRENT_BINARY_DIR}/milvus-common-src
         BINARY_DIR      ${CMAKE_CURRENT_BINARY_DIR}/milvus-common-build
         DOWNLOAD_DIR    ${THIRDPARTY_DOWNLOAD_PATH} )
 
-FetchContent_GetProperties( milvus-common )
 FetchContent_MakeAvailable( milvus-common )
 
-set( MILVUS_COMMON_INCLUDE_DIR ${milvus-common_SOURCE_DIR}/include CACHE INTERNAL "Path to milvus-common include directory" )
+if(TARGET milvus-common OR NOT EXISTS "${milvus-common_SOURCE_DIR}/CMakeLists.txt")
+    message(FATAL_ERROR "milvus-common requires patchable sources. Set "
+            "FETCHCONTENT_SOURCE_DIR_MILVUS-COMMON to a checkout of ${MILVUS-COMMON-VERSION}.")
+endif()
+
+set(common_patched_dir "${CMAKE_CURRENT_BINARY_DIR}/milvus-common-patched")
+set(common_patch_script "${CMAKE_CURRENT_SOURCE_DIR}/apply-cache-slot-prefetch.cmake")
+file(GLOB_RECURSE common_inputs CONFIGURE_DEPENDS
+     "${milvus-common_SOURCE_DIR}/include/*" "${milvus-common_SOURCE_DIR}/src/*"
+     "${milvus-common_SOURCE_DIR}/test/*")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+             ${common_inputs} "${milvus-common_SOURCE_DIR}/CMakeLists.txt"
+             "${common_patch_script}" "${CMAKE_CURRENT_SOURCE_DIR}/StreamingTranslator.h"
+             "${CMAKE_CURRENT_SOURCE_DIR}/cache-slot.patch"
+             "${CMAKE_CURRENT_SOURCE_DIR}/cache-slot-fixes.patch")
+execute_process(
+    COMMAND "${CMAKE_COMMAND}" "-DSOURCE_DIR=${milvus-common_SOURCE_DIR}"
+            "-DOUTPUT_DIR=${common_patched_dir}" -P "${common_patch_script}"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+    RESULT_VARIABLE patch_result)
+if(NOT patch_result STREQUAL "0")
+    message(FATAL_ERROR "Failed to prepare milvus-common from ${milvus-common_SOURCE_DIR}. "
+            "Use a clean checkout of ${MILVUS-COMMON-VERSION} or unset FETCHCONTENT_SOURCE_DIR_MILVUS-COMMON.")
+endif()
+
+add_subdirectory("${common_patched_dir}" "${milvus-common_BINARY_DIR}")
+set(MILVUS_COMMON_INCLUDE_DIR "${common_patched_dir}/include" CACHE INTERNAL "Path to milvus-common include directory")
 
 # The source-built target does not carry interface include directories (its own
 # CMakeLists uses directory-level include_directories), but every consumer of

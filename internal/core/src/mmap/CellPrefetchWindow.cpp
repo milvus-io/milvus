@@ -57,29 +57,40 @@ CellPrefetchWindow::~CellPrefetchWindow() {
 }
 
 CellPrefetchWindow::Batch
-CellPrefetchWindow::Submit(int64_t begin) {
-    Batch batch{begin, begin};
+CellPrefetchWindow::Submit(int64_t begin, int64_t previous_cell) {
+    Batch batch{begin, begin, previous_cell};
     if (executor_.StopToken().isCancellationRequested() || begin >= count_) {
         return batch;
     }
     std::vector<int64_t> cells;
     std::unordered_set<int64_t> seen;
     int64_t remaining = initial_bytes_ << level_;
+    int64_t last_candidate = -1;
     // Bound planner work even when metadata reports tiny or pruned cells.
     while (batch.end < count_ && batch.end - begin < 256) {
         auto cell = candidate_(batch.end);
-        if (cell >= 0 && seen.insert(cell).second) {
-            auto bytes = std::max<int64_t>(1, source_.estimate(cell));
-            if (!cells.empty() && bytes > remaining)
-                break;
-            cells.push_back(cell);
-            remaining -= std::min(bytes, remaining);
+        // A run can straddle a byte or position boundary. Ignore the rest
+        // of that run, but allow a later revisit after a different cell.
+        if (cell >= 0) {
+            if (cell != batch.last_cell && seen.insert(cell).second) {
+                auto bytes = std::max<int64_t>(1, source_.estimate(cell));
+                if (!cells.empty() && bytes > remaining)
+                    break;
+                cells.push_back(cell);
+                remaining -= std::min(bytes, remaining);
+            }
+            batch.last_cell = cell;
+            last_candidate = batch.end;
         }
         ++batch.end;
         if (!remaining)
             break;
     }
-    if (!cells.empty()) {
+    if (cells.empty() && batch.end < count_) {
+        // Masked positions never reach Get(). Resume when the last actual
+        // candidate is consumed, skipping the already inspected suffix.
+        batch.resume_at = last_candidate < 0 ? batch.end : last_candidate + 1;
+    } else if (!cells.empty()) {
         auto ctx = std::make_shared<ScopedPrefetchOpContext>(ctx_);
         // A started cache fill can have waiters from another request.
         ctx->ctx.cancellation_token = {};
@@ -124,13 +135,34 @@ CellPrefetchWindow::Seek(int64_t position) {
 
 PinWrapper<Chunk*>
 CellPrefetchWindow::Pin(int64_t position, int64_t cell) {
+    return PinRun(position, cell, position + 1);
+}
+
+void
+CellPrefetchWindow::PlanNext(int64_t begin) {
+    // A failed speculative lookup must not be retried on every row.
+    next_.resume_at = -1;
+    TryPrefetch([&] { next_ = Submit(begin, current_.last_cell); });
+}
+
+void
+CellPrefetchWindow::PlanRun(int64_t position, int64_t end) {
     Seek(position);
     if (!current_.Contains(position)) {
-        current_ = Batch{position, position + 1};
+        current_ = Batch{position, end, pinned_cell_};
     }
-    if (next_.begin < 0 && current_.end < count_) {
-        TryPrefetch([&] { next_ = Submit(current_.end); });
+    if (next_.begin < 0) {
+        current_.end = std::max(current_.end, end);
+        if (current_.end < count_) {
+            PlanNext(current_.end);
+        }
     }
+}
+
+PinWrapper<Chunk*>
+CellPrefetchWindow::PinRun(int64_t position, int64_t cell, int64_t end) {
+    pinned_cell_ = cell;
+    PlanRun(position, end);
     bool waited = false;
     auto pin = source_.pin(ctx_, cell, &waited);
     // An unprimed first demand has no prefetch task and cannot tune the window.

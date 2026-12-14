@@ -155,6 +155,135 @@ TEST(CellPrefetchWindowTest, FirstPrimedBatchCanSignalAnIoWait) {
         (std::vector<std::vector<int64_t>>{{0, 1}, {2, 3}, {4, 5, 6, 7}}));
 }
 
+TEST(CellPrefetchWindowTest, TakeLooksPastRepeatedOffsetsAndAllowsRevisits) {
+    auto pool = std::make_shared<folly::CPUThreadPoolExecutor>(1);
+    PrefetchExecutor executor(pool);
+    const std::vector<int64_t> cells{0, 0, 1, 1, -1, 2, 2, 0, 0};
+    std::vector<int64_t> reads;
+    detail::CellPrefetchSource source{
+        [](int64_t) { return 4; },
+        [&](OpContext*, const auto& ids) {
+            reads.insert(reads.end(), ids.begin(), ids.end());
+        },
+        [](OpContext*, int64_t, bool*) { return PinWrapper<Chunk*>{}; }};
+    detail::CellPrefetchWindow window(
+        std::move(source),
+        nullptr,
+        executor,
+        cells.size(),
+        [&](int64_t i) { return cells.at(i); },
+        4);
+    // Only transitions pin a new cell. The queue barrier lets each assertion
+    // observe exactly the hints submitted before the next transition.
+    for (auto i : {0, 2, 5, 7}) {
+        window.Pin(i, cells[i]);
+        executor.Submit([] {}).get(5s);
+        if (i == 0) {
+            EXPECT_EQ(reads, (std::vector<int64_t>{1}));
+        } else if (i == 2) {
+            EXPECT_EQ(reads, (std::vector<int64_t>{1, 2}));
+        } else {
+            EXPECT_EQ(reads, (std::vector<int64_t>{1, 2, 0}));
+        }
+    }
+}
+
+TEST(CellPrefetchWindowTest, TakeSkipsTheTailOfAMultiCellBatch) {
+    auto pool = std::make_shared<folly::CPUThreadPoolExecutor>(1);
+    PrefetchExecutor executor(pool);
+    const std::vector<int64_t> cells{0, 1, 2, 2, -1, 3, 4};
+    std::vector<std::vector<int64_t>> reads;
+    detail::CellPrefetchSource source{
+        [](int64_t) { return 1; },
+        [&](OpContext*, const auto& ids) { reads.push_back(ids); },
+        [](OpContext*, int64_t, bool*) { return PinWrapper<Chunk*>{}; }};
+    detail::CellPrefetchWindow window(
+        std::move(source),
+        nullptr,
+        executor,
+        cells.size(),
+        [&](int64_t i) { return cells.at(i); },
+        2);
+    window.Pin(0, 0);
+    executor.Submit([] {}).get(5s);
+    window.Pin(1, 1);
+    executor.Submit([] {}).get(5s);
+    EXPECT_EQ(reads, (std::vector<std::vector<int64_t>>{{1, 2}, {3, 4}}));
+}
+
+TEST(CellPrefetchWindowTest, TakeResumesBoundedPlanningWithoutRepinning) {
+    auto pool = std::make_shared<folly::CPUThreadPoolExecutor>(1);
+    PrefetchExecutor executor(pool);
+    int inspected = 0;
+    std::vector<int64_t> pins, reads;
+    detail::CellPrefetchSource source{
+        [](int64_t) { return 8; },
+        [&](OpContext*, const auto& ids) {
+            reads.insert(reads.end(), ids.begin(), ids.end());
+        },
+        [&](OpContext*, int64_t id, bool*) {
+            pins.push_back(id);
+            return PinWrapper<Chunk*>{};
+        }};
+    detail::CellPrefetchWindow window(
+        std::move(source),
+        nullptr,
+        executor,
+        802,
+        [&](int64_t i) {
+            ++inspected;
+            return i >= 800 ? 1 : (i > 0 && i % 3 == 0 ? -1 : 0);
+        },
+        4);
+    window.Pin(0, 0);
+    EXPECT_EQ(inspected, 256);
+    for (int i = 1; i < 800; ++i) {
+        if (i % 3 == 0) {
+            continue;
+        }
+        const int before = inspected;
+        window.AdvanceRun(i + 1);
+        ASSERT_LE(inspected - before, 256);
+    }
+    executor.Submit([] {}).get(5s);
+    EXPECT_EQ(inspected, 800);
+    EXPECT_EQ(pins, (std::vector<int64_t>{0}));
+    EXPECT_EQ(reads, (std::vector<int64_t>{1}));
+}
+
+TEST(CellPrefetchWindowTest, TakeJumpsPastQueuedRangeWithoutRepinning) {
+    auto pool = std::make_shared<folly::CPUThreadPoolExecutor>(1);
+    PrefetchExecutor executor(pool);
+    const std::vector<int64_t> cells{0, 1, 0, 2};
+    std::vector<int64_t> pins, reads;
+    detail::CellPrefetchSource source{
+        [](int64_t) { return 1; },
+        [&](OpContext*, const auto& ids) {
+            reads.insert(reads.end(), ids.begin(), ids.end());
+        },
+        [&](OpContext*, int64_t id, bool*) {
+            pins.push_back(id);
+            return PinWrapper<Chunk*>{};
+        }};
+    detail::CellPrefetchWindow window(
+        std::move(source),
+        nullptr,
+        executor,
+        cells.size(),
+        [&](int64_t i) { return cells.at(i); },
+        1);
+    std::promise<void> release;
+    pool->add([gate = release.get_future()] { gate.wait_for(5s); });
+    window.Pin(0, 0);
+    // Jump to the second occurrence of 0. Its successor is 2, and the
+    // outstanding hint for 1 must be retracted before the worker starts.
+    window.AdvanceRun(3);
+    release.set_value();
+    executor.Submit([] {}).get(5s);
+    EXPECT_EQ(pins, (std::vector<int64_t>{0}));
+    EXPECT_EQ(reads, (std::vector<int64_t>{2}));
+}
+
 struct TestCell {
     cachinglayer::ResourceUsage
     CellByteSize() const {

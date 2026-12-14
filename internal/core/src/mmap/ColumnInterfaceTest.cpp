@@ -1835,6 +1835,197 @@ TYPED_TEST(ColumnInterfaceTest, TakeCandidateMaskExcludesCellsBeforePin) {
     }
 }
 
+TYPED_TEST(ColumnInterfaceTest, GroupedTakeLooksPastLongRunsAndMaskedGaps) {
+    ColumnSpec spec{{2, 2, 2},
+                    {{true, false}, {true, true}, {true, false}},
+                    /*nullable=*/true,
+                    DataType::INT32,
+                    /*dense_nullable_payload=*/true};
+    for (const bool masked : {false, true}) {
+        auto fx = TypeParam::Create(spec);
+        std::vector<int64_t> offsets(600, 0);
+        offsets[1] = 1;
+        if (masked) {
+            offsets.insert(offsets.end(), 300, -1);
+        }
+        const int64_t next = offsets.size();
+        offsets.insert(offsets.end(), {5, 4, 0, 1});
+        TargetBitmap candidates(offsets.size(), true);
+        for (int64_t i = 600; i < next; ++i) {
+            candidates[i] = false;
+        }
+        const auto mask = candidates.view();
+        auto take =
+            fx.column->Take(nullptr,
+                            {OffsetView::From(offsets.data(), offsets.size()),
+                             TargetType::Int32,
+                             nullptr,
+                             TakePinPolicy::CurrentCell,
+                             masked ? &mask : nullptr,
+                             42});
+        ASSERT_NE(take, nullptr);
+        for (int64_t i = 0; i < take->Size(); ++i) {
+            if (!candidates[i]) {
+                continue;
+            }
+            if (i == next) {
+                ASSERT_TRUE(fx.fetched->WaitFor({0, 2}));
+                EXPECT_EQ(*fx.pin_requests,
+                          (std::vector<std::vector<int64_t>>{{0}}));
+            }
+            const auto item = take->template Get<int32_t>(i);
+            ASSERT_EQ(item.is_valid, offsets[i] % 2 == 0);
+            ASSERT_EQ(item.value.has_value(), item.is_valid);
+            if (item.is_valid) {
+                EXPECT_EQ(*item.value, offsets[i]);
+            }
+        }
+        EXPECT_EQ(*fx.pin_requests,
+                  (std::vector<std::vector<int64_t>>{{0}, {2}, {0}}));
+        EXPECT_EQ(fx.fetched->Snapshot(),
+                  (std::set<cachinglayer::cid_t>{0, 2}));
+    }
+}
+
+TYPED_TEST(ColumnInterfaceTest, GroupedTakeRewindsWithinTheBorrowedCell) {
+    ColumnSpec spec{{2, 2},
+                    {{true, false}, {true, true}},
+                    /*nullable=*/true,
+                    DataType::INT32,
+                    /*dense_nullable_payload=*/true};
+    auto fx = TypeParam::Create(spec);
+    const int32_t offsets[]{0, -1, 3, 1};
+    TargetBitmap candidates(4, true);
+    candidates[1] = false;
+    const auto mask = candidates.view();
+    auto take = fx.column->Take(nullptr,
+                                {OffsetView::From(offsets, 4),
+                                 TargetType::Int32,
+                                 nullptr,
+                                 TakePinPolicy::CurrentCell,
+                                 &mask,
+                                 42});
+    ASSERT_NE(take, nullptr);
+    // The last row needs no lookahead. Rewinding to the first row reuses
+    // the same pin but now has a different successor, past a masked offset.
+    EXPECT_FALSE(take->template Get<int32_t>(3).is_valid);
+    EXPECT_EQ(fx.fetched->Snapshot(), (std::set<cachinglayer::cid_t>{0}));
+    EXPECT_EQ(take->template Get<int32_t>(0).value, 0);
+    EXPECT_TRUE(fx.fetched->WaitFor({0, 1}));
+    EXPECT_EQ(*fx.pin_requests, (std::vector<std::vector<int64_t>>{{0}}));
+    EXPECT_EQ(take->template Get<int32_t>(2).value, 3);
+    EXPECT_EQ(take->template Get<int32_t>(0).value, 0);
+    EXPECT_EQ(*fx.pin_requests,
+              (std::vector<std::vector<int64_t>>{{0}, {1}, {0}}));
+    const auto own = take->GetOwn();
+    ASSERT_EQ(own.size, 4);
+    EXPECT_EQ(own.values.template data_as<int32_t>()[0], 0);
+    EXPECT_EQ(own.values.template data_as<int32_t>()[2], 3);
+    ASSERT_TRUE(own.validity);
+    EXPECT_FALSE(own.validity[3]);
+}
+
+TYPED_TEST(ColumnInterfaceTest, GroupedTakeNeverCachesAFailedFilterDecision) {
+    ColumnSpec spec{{1, 1}, {}, /*nullable=*/false, DataType::INT32};
+    auto fx = TypeParam::Create(spec);
+    const int64_t offsets[]{0, 1};
+    int attempts = 0;
+    auto filter = std::make_shared<const detail::ColumnFilter>(
+        detail::ColumnFilter::MetricsSource::PreloadedStatistics,
+        [&](int64_t id) {
+            if (id == 0) {
+                return false;
+            }
+            if (++attempts <= 2) {
+                throw SegcoreError(ErrorCode::FileReadFailed, "test filter");
+            }
+            return true;
+        });
+    auto take = fx.column->Take(nullptr,
+                                {OffsetView::From(offsets, 2),
+                                 TargetType::Int32,
+                                 filter,
+                                 TakePinPolicy::CurrentCell,
+                                 nullptr,
+                                 42});
+    ASSERT_NE(take, nullptr);
+    EXPECT_EQ(take->template Get<int32_t>(0).value, 0);
+    EXPECT_EQ(attempts, 1);
+    try {
+        take->template Get<int32_t>(1);
+        FAIL() << "demand should report the filter error";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), ErrorCode::FileReadFailed);
+    }
+    EXPECT_TRUE(take->template Get<int32_t>(1).data_skipped);
+    EXPECT_TRUE(take->template Get<int32_t>(1).data_skipped);
+    EXPECT_EQ(attempts, 3);
+    EXPECT_EQ(*fx.pin_requests, (std::vector<std::vector<int64_t>>{{0}}));
+}
+
+TYPED_TEST(ColumnInterfaceTest, GroupedTakeResumesAfterExactly256Positions) {
+    ColumnSpec spec{{1, 1}, {}, /*nullable=*/false, DataType::INT32};
+    auto fx = TypeParam::Create(spec);
+    std::vector<int64_t> offsets(257, 0);
+    offsets.push_back(1);
+    std::vector<int64_t> decisions;
+    auto filter = std::make_shared<const detail::ColumnFilter>(
+        detail::ColumnFilter::MetricsSource::PreloadedStatistics,
+        [&](int64_t id) {
+            decisions.push_back(id);
+            return false;
+        });
+    auto take =
+        fx.column->Take(nullptr,
+                        {OffsetView::From(offsets.data(), offsets.size()),
+                         TargetType::Int32,
+                         filter,
+                         TakePinPolicy::CurrentCell,
+                         nullptr,
+                         42});
+    ASSERT_NE(take, nullptr);
+    // Filter decisions are synchronous. The next cell at position 257
+    // must be outside the first planning pass, even with a large byte budget.
+    EXPECT_EQ(take->template Get<int32_t>(0).value, 0);
+    EXPECT_EQ(take->template Get<int32_t>(255).value, 0);
+    EXPECT_EQ(decisions, (std::vector<int64_t>{0}));
+    EXPECT_EQ(take->template Get<int32_t>(256).value, 0);
+    EXPECT_EQ(decisions, (std::vector<int64_t>{0, 1}));
+    EXPECT_TRUE(fx.fetched->WaitFor({0, 1}));
+    EXPECT_EQ(*fx.pin_requests, (std::vector<std::vector<int64_t>>{{0}}));
+}
+
+TYPED_TEST(ColumnInterfaceTest, GroupedTakeValidityBypassesTheDataFilter) {
+    ColumnSpec spec{{1, 1},
+                    {{false}, {true}},
+                    /*nullable=*/true,
+                    DataType::INT32,
+                    /*dense_nullable_payload=*/true};
+    auto fx = TypeParam::Create(spec);
+    const int64_t offsets[]{0, 1};
+    int decisions = 0;
+    auto filter = std::make_shared<const detail::ColumnFilter>(
+        detail::ColumnFilter::MetricsSource::PreloadedStatistics,
+        [&](int64_t) {
+            ++decisions;
+            return true;
+        },
+        /*skipped_validity_required=*/false);
+    auto take = fx.column->Take(nullptr,
+                                {OffsetView::From(offsets, 2),
+                                 TargetType::Int32,
+                                 filter,
+                                 TakePinPolicy::CurrentCell,
+                                 nullptr,
+                                 42});
+    ASSERT_NE(take, nullptr);
+    EXPECT_FALSE(take->IsValid(0));
+    EXPECT_TRUE(take->IsValid(1));
+    EXPECT_EQ(decisions, 0);
+    EXPECT_TRUE(take->template Get<int32_t>(1).data_skipped);
+    EXPECT_EQ(decisions, 1);
+}
+
 TYPED_TEST(ColumnInterfaceTest, TakeEmptyCandidateMaskNeverPlansOrPins) {
     for (const auto policy :
          {TakePinPolicy::CurrentCell, TakePinPolicy::Batch}) {
@@ -3299,6 +3490,48 @@ TEST(ColumnInterfaceTest, TakeViewBatchesPreserveOrderAndPinPolicy) {
                       values[offsets[i]]);
         }
     }
+}
+
+TEST(ColumnInterfaceTest, GroupedTakePrefetchStartsAfterTheKnownViewRun) {
+    auto fx = CreateNullableArrayColumn({{10}, {20}});
+    std::vector<int32_t> offsets(600, 0);
+    offsets[1] = 1;
+    offsets[257] = -1;
+    offsets.insert(offsets.end(), {3, 2, 0});
+    TargetBitmap candidates(offsets.size(), true);
+    candidates[257] = false;
+    const auto mask = candidates.view();
+    auto take =
+        fx.column->Take(nullptr,
+                        {OffsetView::From(offsets.data(), offsets.size()),
+                         TargetType::ArrayView,
+                         nullptr,
+                         TakePinPolicy::CurrentCell,
+                         &mask,
+                         42});
+    ASSERT_NE(take, nullptr);
+    TakeBatch batch;
+    int64_t begin = 0;
+    for (const int64_t size : {600, 2, 1}) {
+        ASSERT_TRUE(take->NextBatch(&batch));
+        ASSERT_EQ(batch.size, size);
+        ASSERT_TRUE(batch.validity);
+        if (begin == 0) {
+            ASSERT_TRUE(fx.fetched->WaitFor({0, 1}));
+        }
+        const auto* views = batch.values.data_as<ArrayView>();
+        for (int64_t i = 0; i < size; ++i) {
+            const auto offset = offsets[begin + i];
+            ASSERT_EQ(batch.validity[i], offset == 0 || offset == 2);
+            if (batch.validity[i]) {
+                ASSERT_EQ(views[i].length(), 1);
+                EXPECT_EQ(views[i].get_data_unchecked<int64_t>(0),
+                          offset == 0 ? 10 : 20);
+            }
+        }
+        begin += size;
+    }
+    EXPECT_FALSE(take->NextBatch(&batch));
 }
 
 TEST(ColumnInterfaceTest, TakeViewBatchesPreserveMaskSkipAndValidity) {

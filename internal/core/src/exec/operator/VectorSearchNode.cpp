@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <chrono>
 #include <functional>
+#include <optional>
 #include <ratio>
 #include <utility>
 #include <vector>
@@ -104,9 +105,12 @@ PhyVectorSearchNode::PrefetchAsync(const PrefetchExecutor& pool,
     if (!warm) {
         return;
     }
-    auto ctx = std::make_shared<OpContext>();
+    const auto* parent = query_context_->get_op_context();
+    auto ctx = std::make_shared<OpContext>(
+        token, parent ? std::make_optional(parent->sequence_id) : std::nullopt);
+    ctx->speculative = true;
     auto request_token = token;
-    if (const auto* parent = query_context_->get_op_context()) {
+    if (parent) {
         request_token =
             folly::cancellation_token_merge(token, parent->cancellation_token);
         ctx->runtime_load_priority = parent->runtime_load_priority;
@@ -115,14 +119,14 @@ PhyVectorSearchNode::PrefetchAsync(const PrefetchExecutor& pool,
         ctx->trace_context = parent->trace_context;
         ctx->trace_span = parent->trace_span;
     }
-    auto cold_bytes = query_context_->GetOrCreateVectorPrefetchColdBytes();
+    auto metrics = query_context_->GetOrCreateVectorPrefetchMetrics();
     auto submitted = milvus::monitor::QueryStageClock::now();
     prefetch_task_.Start(
         pool,
         request_token,
         [warm = std::move(warm),
          ctx = std::move(ctx),
-         cold_bytes = std::move(cold_bytes),
+         metrics = std::move(metrics),
          submitted](const auto& cancellation) {
             milvus::monitor::ObserveQueryStage(
                 milvus::monitor::QueryStage::VectorPrefetchQueue,
@@ -131,10 +135,8 @@ PhyVectorSearchNode::PrefetchAsync(const PrefetchExecutor& pool,
                 milvus::monitor::QueryStage::VectorPrefetchRun);
             ctx->cancellation_token = cancellation;
             auto publish = folly::makeGuard([&] {
-                cold_bytes->fetch_add(
-                    ctx->storage_usage.scanned_cold_bytes.load(
-                        std::memory_order_relaxed),
-                    std::memory_order_relaxed);
+                metrics->Publish(ctx->storage_usage.scanned_cold_bytes.load(
+                    std::memory_order_relaxed));
             });
             warm(ctx.get());
         });

@@ -1346,17 +1346,16 @@ TEST_F(RawExprCacheAdapterTest,
         auto dlist = std::make_shared<cachinglayer::internal::DList>(
             false, limit, limit, limit, cachinglayer::EvictionConfig{});
         int load_count = 0;
+        OpContext op_ctx;
         using Storage = index::SortedIndexStorage<std::string_view>;
         auto load = [&](OpContext* load_ctx)
             -> folly::coro::Task<std::unique_ptr<Storage>> {
-            if (load_count == 0) {
-                EXPECT_NE(load_ctx, nullptr);
-                if (load_ctx) {
-                    EXPECT_TRUE(load_ctx->cancellation_token.canBeCancelled());
-                }
-            }
+            EXPECT_EQ(load_ctx->speculative, load_count == 0);
+            EXPECT_FALSE(load_ctx->retain_prefetch_pin);
+            EXPECT_EQ(load_ctx->sequence_id, op_ctx.sequence_id);
             if (++load_count <= failed_loads) {
-                throw std::runtime_error("injected cold scalar read failure");
+                throw SegcoreError(ErrorCode::FileReadFailed,
+                                   "injected cold scalar read failure");
             }
             auto offsets = std::make_shared<const std::vector<int32_t>>(
                 std::initializer_list<int32_t>{0, 1, 0});
@@ -1420,7 +1419,6 @@ TEST_F(RawExprCacheAdapterTest,
             expr::ColumnInfo(field_id, DataType::VARCHAR),
             proto::plan::OpType::Equal,
             value);
-        OpContext op_ctx;
         QueryContext query_context(
             "scalar_index_prefetch", segment.get(), 3, MAX_TIMESTAMP);
         query_context.set_op_context(&op_ctx);
@@ -1435,14 +1433,22 @@ TEST_F(RawExprCacheAdapterTest,
         compiled[0]->WaitPrefetch();
         ASSERT_EQ(expression->GetExecPath(), ExprExecPath::ScalarIndex);
         ASSERT_EQ(load_count, 1);
-        const auto scanned_bytes =
-            op_ctx.storage_usage.scanned_total_bytes.load();
-        EXPECT_EQ(scanned_bytes > 0, failed_loads == 0);
+        EXPECT_FALSE(op_ctx.speculative);
+        EXPECT_FALSE(op_ctx.retain_prefetch_pin);
+        EXPECT_EQ(op_ctx.storage_usage.scanned_total_bytes.load(),
+                  failed_loads == 0 ? 128 : 0);
+        EXPECT_EQ(op_ctx.storage_usage.scanned_cold_bytes.load(),
+                  failed_loads == 0 ? 128 : 0);
 
         EvalCtx eval_context(&exec_context);
         VectorPtr result;
         if (failed_loads == 2) {
-            EXPECT_ANY_THROW(compiled[0]->Eval(eval_context, result));
+            try {
+                compiled[0]->Eval(eval_context, result);
+                FAIL() << "demand must report its own read failure";
+            } catch (const SegcoreError& e) {
+                EXPECT_EQ(e.get_error_code(), ErrorCode::FileReadFailed);
+            }
             EXPECT_EQ(load_count, 2);
             continue;
         }
@@ -1457,11 +1463,12 @@ TEST_F(RawExprCacheAdapterTest,
         EXPECT_TRUE(matches[0]);
         EXPECT_TRUE(matches[2]);
         EXPECT_EQ(load_count, failed_loads == 0 ? 1 : 2);
-        EXPECT_GT(op_ctx.storage_usage.scanned_total_bytes.load(), 0);
-        if (failed_loads == 0) {
-            EXPECT_EQ(op_ctx.storage_usage.scanned_total_bytes.load(),
-                      scanned_bytes);
-        }
+        EXPECT_EQ(op_ctx.storage_usage.scanned_total_bytes.load(), 128);
+        EXPECT_EQ(op_ctx.storage_usage.scanned_cold_bytes.load(), 128);
+        // A retained pin cannot also leave a miss for the next reader.
+        cachinglayer::SemiInlineGet(slot->PinCells(&op_ctx, {0}));
+        EXPECT_EQ(op_ctx.storage_usage.scanned_total_bytes.load(), 256);
+        EXPECT_EQ(op_ctx.storage_usage.scanned_cold_bytes.load(), 128);
     }
 }
 

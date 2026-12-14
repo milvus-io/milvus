@@ -2958,6 +2958,8 @@ class SegmentExpr : public Expr {
             AssertInfo(segcore::SameCaps(entry->caps, selected_reader_->Caps()),
                        "growing index metadata does not match reader caps");
         } else {
+            // The reader outlives path selection. Bind the request for demand
+            // (including retries), and lend it a context only for Prefetch.
             selected_index_reader_ =
                 segment_->CreateIndexReader(op_ctx_, *decision.key);
             if (!selected_index_reader_) {
@@ -3167,6 +3169,19 @@ class SegmentExpr : public Expr {
         }
         if (IsCompareOp(op)) {
             return PredicateReader<std::string_view>() != nullptr;
+        }
+        // FM's count-first guard can pin storage before Prefetch(). Give
+        // that probe a short-lived reader. The selected reader must keep
+        // its request context for evaluation and retries after a failed hint.
+        if (pattern_reader_ && path_resolution_ctx_ &&
+            path_resolution_ctx_->speculative &&
+            selected_index_entry_->family == index::families::kFmIndex) {
+            auto probe = segment_->CreateIndexReader(
+                path_resolution_ctx_, selected_index_entry_->key);
+            const auto* guard =
+                dynamic_cast<const index::IPatternMatchReader*>(probe.get());
+            AssertInfo(guard, "FM cost probe requires a pattern reader");
+            return guard->ShouldUseForOp(ToIndexPatternOp(op), pattern);
         }
         return pattern_reader_ != nullptr &&
                pattern_reader_->ShouldUseForOp(ToIndexPatternOp(op), pattern);
@@ -3539,7 +3554,8 @@ class SegmentExpr : public Expr {
         }
         if (exec_path_ != ExprExecPath::RawData &&
             selected_reader_ != nullptr) {
-            selected_reader_->Prefetch(ctx);
+            auto* pin_ctx = prefetch.BeginRetainedPin();
+            selected_reader_->Prefetch(pin_ctx);
             prefetch.AccountRetainedPin();
         }
         if (exec_path_ == ExprExecPath::RawData) {
@@ -3622,7 +3638,8 @@ class SegmentExpr : public Expr {
         raw_data_prefetch_deferred_ = false;
         TryPrefetch([&] {
             raw_data_prefetch_start_ = current_data_global_pos_;
-            PrefetchRawData(op_ctx_);
+            ScopedPrefetchOpContext prefetch(op_ctx_);
+            PrefetchRawData(prefetch.get());
         });
         raw_prefetch_attempted_ = true;
     }

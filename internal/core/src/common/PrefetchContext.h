@@ -17,11 +17,13 @@
 #pragma once
 
 #include <atomic>
+#include <optional>
 
 #include <folly/CancellationToken.h>
 
 #include "common/OpContext.h"
 #include "log/Log.h"
+#include "monitor/QueryMetrics.h"
 
 namespace milvus {
 
@@ -41,27 +43,23 @@ TryPrefetch(Fn&& fn) {
     return false;
 }
 
-// Warming a cache cell records physical reads even when the consumer skips it.
-// Raw columns and temporary vector readers drop their pins, so the consumer
-// accounts its own logical scan. A reader that keeps its pin calls
-// AccountRetainedPin() to publish the logical bytes before evaluation.
+// Hints share their request's sequence so the first demand pin can claim its
+// own prefetched miss. Physical cold bytes travel up speculative scopes only.
+// The request's logical counters change on demand or a successful retained pin.
 class ScopedPrefetchOpContext {
  public:
     ScopedPrefetchOpContext(milvus::OpContext* parent,
                             const folly::CancellationToken& prefetch_token = {})
-        : parent_(parent),
-          has_context_(parent != nullptr || prefetch_token.canBeCancelled()) {
-        if (!has_context_) {
-            return;
-        }
+        : ctx(prefetch_token,
+              parent ? std::make_optional(parent->sequence_id) : std::nullopt),
+          parent_(parent) {
+        ctx.speculative = true;
         if (parent_ != nullptr) {
             if (parent_->cancellation_token.canBeCancelled() &&
                 prefetch_token.canBeCancelled()) {
                 ctx.cancellation_token = folly::cancellation_token_merge(
                     parent_->cancellation_token, prefetch_token);
-            } else if (prefetch_token.canBeCancelled()) {
-                ctx.cancellation_token = prefetch_token;
-            } else {
+            } else if (!prefetch_token.canBeCancelled()) {
                 ctx.cancellation_token = parent_->cancellation_token;
             }
             ctx.build_id = parent_->build_id;
@@ -71,8 +69,6 @@ class ScopedPrefetchOpContext {
             ctx.pinned_state_owner = parent_->pinned_state_owner;
             ctx.trace_context = parent_->trace_context;
             ctx.trace_span = parent_->trace_span;
-        } else {
-            ctx.cancellation_token = prefetch_token;
         }
     }
 
@@ -81,37 +77,68 @@ class ScopedPrefetchOpContext {
     operator=(const ScopedPrefetchOpContext&) = delete;
 
     ~ScopedPrefetchOpContext() {
-        if (parent_ != nullptr) {
-            const auto cold = ctx.storage_usage.scanned_cold_bytes.load(
-                std::memory_order_relaxed);
-            if (cold > 0) {
-                parent_->storage_usage.scanned_cold_bytes.fetch_add(
-                    cold, std::memory_order_relaxed);
-            }
-        }
+        PublishColdBytes(ctx.storage_usage.scanned_cold_bytes.load(
+            std::memory_order_relaxed));
     }
 
-    // A retained scalar reader serves demand from this same pin.
+    // Keep physical reads for the whole scope. Only the retained reader's
+    // logical counters start fresh, since it can claim a miss from the probe.
+    milvus::OpContext*
+    BeginRetainedPin() {
+        ctx.retained_cold_bytes.store(0, std::memory_order_relaxed);
+        ctx.storage_usage.scanned_total_bytes.store(0,
+                                                    std::memory_order_relaxed);
+        ctx.retain_prefetch_pin = true;
+        return &ctx;
+    }
+
+    // Only called after the reader successfully retained its pin. On failure
+    // the destructor still publishes any physical reads, without a logical scan.
     void
     AccountRetainedPin() {
-        if (parent_) {
-            parent_->storage_usage.scanned_total_bytes.fetch_add(
-                ctx.storage_usage.scanned_total_bytes.exchange(
-                    0, std::memory_order_relaxed),
-                std::memory_order_relaxed);
+        if (!ctx.retain_prefetch_pin) {
+            return;
         }
+        ctx.retain_prefetch_pin = false;
+        if (!parent_ || parent_->speculative) {
+            return;
+        }
+        const auto total = ctx.storage_usage.scanned_total_bytes.load(
+            std::memory_order_relaxed);
+        if (total == 0) {
+            return;
+        }
+        parent_->storage_usage.scanned_total_bytes.fetch_add(
+            total, std::memory_order_relaxed);
+        // CacheSlot claims a miss once, even if a previous hint loaded it
+        // or a concurrent demand pin consumed it before the reader did.
+        parent_->storage_usage.scanned_cold_bytes.fetch_add(
+            ctx.retained_cold_bytes.load(std::memory_order_relaxed),
+            std::memory_order_relaxed);
     }
 
     milvus::OpContext*
     get() noexcept {
-        return has_context_ ? &ctx : nullptr;
+        return &ctx;
     }
 
     milvus::OpContext ctx;
 
  private:
+    void
+    PublishColdBytes(int64_t bytes) {
+        if (bytes <= 0) {
+            return;
+        }
+        if (parent_ && parent_->speculative) {
+            parent_->storage_usage.scanned_cold_bytes.fetch_add(
+                bytes, std::memory_order_relaxed);
+        } else {
+            milvus::monitor::ObservePrefetchColdBytes(bytes);
+        }
+    }
+
     milvus::OpContext* parent_;
-    bool has_context_;
 };
 
 }  // namespace milvus

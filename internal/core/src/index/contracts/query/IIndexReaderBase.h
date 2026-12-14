@@ -49,8 +49,8 @@ class IIndexReaderBase {
     virtual ~IIndexReaderBase() = default;
 
     // Prepare storage with the supplied context or the bound request context.
-    // Callers schedule overlap. Single-cell readers retain the loaded cell for
-    // subsequent operations. Already-resident views need no preparation.
+    // Query readers retain the cell for subsequent operations. A temporary
+    // speculative vector reader only warms the slot for the search reader.
     virtual void
     Prefetch(milvus::OpContext* ctx = nullptr) const {
     }

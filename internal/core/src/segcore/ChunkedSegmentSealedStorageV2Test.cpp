@@ -64,6 +64,7 @@
 #include "common/JsonCastType.h"
 #include "common/LoadInfo.h"
 #include "common/OpContext.h"
+#include "common/PrefetchContext.h"
 #include "common/PrometheusClient.h"
 #include "common/Schema.h"
 #include "common/Span.h"
@@ -4510,12 +4511,16 @@ struct ScanTraffic {
 ScanTraffic
 RunWithStorageUsage(const std::shared_ptr<milvus::plan::PlanNode>& plan,
                     const milvus::segcore::SegmentInternalInterface* segment,
-                    int64_t active_count) {
+                    int64_t active_count,
+                    milvus::OpContext* op_context = nullptr) {
     auto fragment = milvus::plan::PlanFragment(plan);
     auto query_context = std::make_shared<milvus::exec::QueryContext>(
         DEAFULT_QUERY_ID, segment, active_count, MAX_TIMESTAMP);
-    milvus::OpContext op_context;
-    query_context->set_op_context(&op_context);
+    milvus::OpContext local;
+    if (op_context == nullptr) {
+        op_context = &local;
+    }
+    query_context->set_op_context(op_context);
 
     auto row = milvus::query::ExecPlanNodeVisitor::ExecuteTask(fragment,
                                                                query_context);
@@ -4523,7 +4528,7 @@ RunWithStorageUsage(const std::shared_ptr<milvus::plan::PlanNode>& plan,
     BitsetType selected{BitsetTypeView(column->GetRawData(), column->size())};
     selected.flip();
     return {static_cast<int64_t>(selected.count()),
-            op_context.storage_usage.scanned_total_bytes.load()};
+            op_context->storage_usage.scanned_total_bytes.load()};
 }
 
 std::shared_ptr<milvus::plan::PlanNode>
@@ -4909,18 +4914,48 @@ TEST(StorageV2Prefetch, WarmAndDemandChargeOneLogicalScan) {
     ASSERT_EQ(baseline.count, rows);
     ASSERT_GT(baseline.total_bytes, 0);
 
+    for (bool enabled : {false, true}) {
+        DriverPrefetchGuard prefetch(enabled);
+        auto segment = LoadSkipMeasureV2Segment(schema, value, rows, root);
+        OpContext warm;
+        auto column = segment->GetDataScanResources(value).first;
+        const int64_t first_row = 0;
+        ASSERT_FALSE(column->CellsLoaded(&first_row, 1));
+        column->PrefetchFrom(&warm, 0, {});
+        ASSERT_TRUE(column->CellsLoaded(&first_row, 1));
+        column->PrefetchFrom(&warm, 0, {});
+        EXPECT_EQ(warm.storage_usage.scanned_cold_bytes.load(), 0);
+        EXPECT_EQ(warm.storage_usage.scanned_total_bytes.load(), 0);
+        auto result = RunWithStorageUsage(plan, segment.get(), rows, &warm);
+        EXPECT_EQ(result.count, baseline.count);
+        EXPECT_EQ(result.total_bytes, baseline.total_bytes);
+        EXPECT_GT(warm.storage_usage.scanned_cold_bytes.load(), 0);
+        EXPECT_LE(warm.storage_usage.scanned_cold_bytes.load(),
+                  result.total_bytes);
+    }
+
+    // A reader can retain the same cell that its earlier probe loaded.
+    // A different request may read it first without claiming that miss.
     auto segment = LoadSkipMeasureV2Segment(schema, value, rows, root);
-    OpContext warm;
-    segment->GetDataScanResources(value).first->PrefetchFrom(&warm, 0, {});
-    const auto cold = warm.storage_usage.scanned_cold_bytes.load();
-    EXPECT_GT(cold, 0);
-    EXPECT_EQ(warm.storage_usage.scanned_total_bytes.load(), 0);
-    segment->GetDataScanResources(value).first->PrefetchFrom(&warm, 0, {});
-    EXPECT_EQ(warm.storage_usage.scanned_cold_bytes.load(), cold);
-    EXPECT_EQ(warm.storage_usage.scanned_total_bytes.load(), 0);
-    auto result = RunWithStorageUsage(plan, segment.get(), rows);
-    EXPECT_EQ(result.count, baseline.count);
-    EXPECT_EQ(result.total_bytes, baseline.total_bytes);
+    auto column = std::dynamic_pointer_cast<ChunkStorage>(
+        segment->GetDataScanResources(value).first);
+    ASSERT_NE(column, nullptr);
+    OpContext owner, other;
+    ScopedPrefetchOpContext hint(&owner);
+    column->GetChunk(hint.get(), 0);
+    const auto bytes = hint.get()->storage_usage.scanned_cold_bytes.load();
+    ASSERT_GT(bytes, 0);
+    column->GetChunk(&other, 0);
+    EXPECT_EQ(other.storage_usage.scanned_cold_bytes.load(), 0);
+    EXPECT_EQ(other.storage_usage.scanned_total_bytes.load(), bytes);
+    auto retained = column->GetChunk(hint.BeginRetainedPin(), 0);
+    ASSERT_NE(retained.get(), nullptr);
+    hint.AccountRetainedPin();
+    EXPECT_EQ(owner.storage_usage.scanned_cold_bytes.load(), bytes);
+    EXPECT_EQ(owner.storage_usage.scanned_total_bytes.load(), bytes);
+    column->GetChunk(&owner, 0);
+    EXPECT_EQ(owner.storage_usage.scanned_cold_bytes.load(), bytes);
+    EXPECT_EQ(owner.storage_usage.scanned_total_bytes.load(), 2 * bytes);
 }
 
 TEST(SkipIndexPr51441, PrunedCellsAreNotPrefetchedOrPinned) {

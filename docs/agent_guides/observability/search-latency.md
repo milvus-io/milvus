@@ -31,7 +31,7 @@ first use, with no label-map construction on the observation hot path.
 | `vector_prefetch_run` | Time spent warming the vector reader or raw column, including cold storage reads. |
 | `vector_prefetch_wait` | Time the consumer spends completing a submitted warm read that the search needs. A task contributes at most one sample. |
 | `field_prefetch_prepare` | Per whole-field prefetch with a column: `num_chunks()` and chunk-ID construction. Includes lazy proxy/column-group synchronization and first materialization. |
-| `field_prefetch_load` | Per whole-field prefetch: the complete `PrefetchChunks` call. Includes cache admission, existing-load waits, data I/O, conversion and cell publication; warm-cache calls are also counted. |
+| `field_prefetch_load` | Measures the complete whole-field `PrefetchChunks` call, including admission, I/O, conversion and publication of cold cells. Hints skip busy and resident cells. Warm-cache calls still count. |
 | `manifest_reader_open` | Per attempted lazy V3 column-group construction: opening the chunk reader (synchronous `get_chunk_reader()` with its status check, or `OpenChunkReadersAsync` when async loading is enabled). Includes metadata-cache lookup, cold footer reads and format-reader initialization. |
 | `manifest_translator` | Same construction, after reader open: `ManifestGroupTranslator` construction, including row counts, size estimates, cell planning and allocations. These metadata getters operate on the opened reader. |
 | `manifest_cache_slot` | Same construction, after translator construction: cache-slot creation in `ChunkedColumnGroup::EnsureMaterialized`. This lazy path fixes warmup to disabled. |
@@ -66,6 +66,19 @@ fields: `{component="queryNode",operation="search_task",stage="l0_rerank"}` and
 `{component="queryNode",operation="reduce",stage="source_mapping"}`.
 
 ## Interpreting cold reads
+
+When storage usage tracking is enabled, `internal_core_prefetch_cold_bytes_total`
+counts storage bytes attributed to successful speculative loads, including
+published cells whose consumers short-circuit. The subset
+`internal_core_prefetch_late_cold_bytes_total` is reported by vector warmers
+that publish their counters after the segment search samples its result.
+Both use translator storage sizes, not SDK transfer sizes. The response's
+logical miss bytes count the first consumption of a request's own cold load,
+including a prefetched cell. Repeated hits contribute only to the logical
+total. A scalar reader that retains the pin for evaluation counts once
+when it acquires the pin. The existing direct access path for fully warmed,
+non-evictable slots bypasses pin accounting. Do not add the physical
+prefetch counter to response miss bytes.
 
 A normal V3 data file carries `file_size` and `footer_size` in the manifest, so
 reader initialization does not need a HEAD request to discover its size. A cold

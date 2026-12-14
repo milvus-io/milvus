@@ -14,31 +14,41 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <future>
 #include <memory>
+#include <numeric>
 #include <stdexcept>
+#include <vector>
 
 #include <folly/ScopeGuard.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
+#include <folly/executors/ManualExecutor.h>
 #include <gtest/gtest.h>
 
 #include "common/Common.h"
 #include "common/Consts.h"
+#include "common/PrefetchContext.h"
 #include "exec/PrefetchTask.h"
 #include "exec/expression/ExprCache.h"
 #include "index/Families.h"
 #include "index/SingleCellIndexStorageTranslator.h"
 #include "index/vector/VectorIndexReader.h"
+#include "mmap/ChunkedColumn.h"
 #include "expr/ITypeExpr.h"
 #include "query/ExecPlanNodeVisitor.h"
 #include "segcore/SegmentGrowingImpl.h"
 #include "query/Plan.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
+#include "segcore/Utils.h"
+#include "segcore/indexing/InterimSealedIndexTranslator.h"
 #include "storage/PrefetchThreadPool.h"
 #include "test_utils/DataGen.h"
 #include "test_utils/GenExprProto.h"
+#include "test_utils/cachinglayer_test_utils.h"
 #include "test_utils/skip_metrics_test_utils.h"
 #include "test_utils/storage_test_utils.h"
 
@@ -144,6 +154,21 @@ class DriverPrefetchTest : public ::testing::Test {
     Search(const std::string& filter,
            const SegmentInternalInterface* other = nullptr) {
         return Search(*PrepareSearch(filter), other);
+    }
+
+    enum class PauseAt { BeforeReservation, AfterRead };
+    void
+    CheckSharedSingleCellLoad(PauseAt pause);
+
+    void
+    InstallVectorIndex(const IndexKey& key, index::IndexPtr owner) {
+        IndexCapabilityEntry metadata{key};
+        metadata.family = index::families::kVectorMem;
+        metadata.value_type = DataType::VECTOR_FLOAT;
+        auto runtime = segment_->TestCloneMutableRuntimeResourceState();
+        runtime->indexes.Register(std::make_shared<IndexInventory::Entry>(
+            std::move(metadata), std::move(owner)));
+        segment_->TestPublishRuntimeResourceState(std::move(runtime));
     }
 
     SchemaPtr schema_;
@@ -277,19 +302,29 @@ TEST_F(DriverPrefetchTest, VectorWarmReadFailureStillReturnsDemandResults) {
     EXPECT_EQ(warmed.seg_offsets_, baseline.seg_offsets_);
     EXPECT_EQ(warmed.distances_, baseline.distances_);
     EXPECT_EQ(warmed.search_storage_cost_.scanned_remote_bytes,
-              baseline.search_storage_cost_.scanned_remote_bytes +
-                  kPrefetchColdBytes);
+              baseline.search_storage_cost_.scanned_remote_bytes);
+    EXPECT_EQ(warmed.search_storage_cost_.scanned_total_bytes,
+              baseline.search_storage_cost_.scanned_total_bytes);
 }
 
-TEST_F(DriverPrefetchTest, TemporaryVectorReaderChargesOnlyColdBytes) {
+TEST_F(DriverPrefetchTest, TemporaryVectorReaderChargesOnceOnDemand) {
     const cachinglayer::ResourceUsage limit{16 * 1024 * 1024, 0};
     auto dlist = std::make_shared<cachinglayer::internal::DList>(
         false, limit, limit, limit, cachinglayer::EvictionConfig{});
     auto release_segment = folly::makeGuard([&] { segment_.reset(); });
     int loads = 0;
+    OpContext ctx;
     using Engine = index::KnowhereEngine;
-    auto load = [&](OpContext*) -> folly::coro::Task<std::unique_ptr<Engine>> {
+    auto load =
+        [&](OpContext* load_ctx) -> folly::coro::Task<std::unique_ptr<Engine>> {
         ++loads;
+        EXPECT_EQ(load_ctx->speculative, loads <= 2);
+        EXPECT_FALSE(load_ctx->retain_prefetch_pin);
+        EXPECT_EQ(load_ctx->sequence_id, ctx.sequence_id);
+        if (loads == 2) {
+            throw SegcoreError(ErrorCode::FileReadFailed,
+                               "vector index warm read failed");
+        }
         co_return std::make_unique<Engine>(
             DataType::VECTOR_FLOAT,
             DataType::NONE,
@@ -316,24 +351,18 @@ TEST_F(DriverPrefetchTest, TemporaryVectorReaderChargesOnlyColdBytes) {
         true,
         5s,
         5s);
-    auto index = std::make_shared<index::VectorIndex>(
-        slot, DataType::VECTOR_FLOAT, "FLAT", "L2");
     const IndexKey key{field_, IndexIdentity::PreBuiltIndex(1)};
-    IndexCapabilityEntry metadata{key};
-    metadata.family = milvus::index::families::kVectorMem;
-    metadata.value_type = DataType::VECTOR_FLOAT;
-    auto runtime = segment_->TestCloneMutableRuntimeResourceState();
-    runtime->indexes.Register(
-        std::make_shared<IndexInventory::Entry>(std::move(metadata), index));
-    segment_->TestPublishRuntimeResourceState(std::move(runtime));
-    OpContext ctx;
+    InstallVectorIndex(key,
+                       std::make_shared<index::VectorIndex>(
+                           slot, DataType::VECTOR_FLOAT, "FLAT", "L2"));
     auto warm = segment_->ChunkedSegmentSealedImpl::MakeVectorPrefetch(
         field_, segment_->CaptureReadSnapshot());
     ASSERT_TRUE(warm);
     EXPECT_EQ(loads, 0);
     warm(&ctx);
     ASSERT_EQ(loads, 1);
-    EXPECT_EQ(ctx.storage_usage.scanned_cold_bytes.load(), 128);
+    EXPECT_FALSE(ctx.speculative);
+    EXPECT_EQ(ctx.storage_usage.scanned_cold_bytes.load(), 0);
     EXPECT_EQ(ctx.storage_usage.scanned_total_bytes.load(), 0);
     EXPECT_FALSE(segment_->ChunkedSegmentSealedImpl::MakeVectorPrefetch(
         field_, segment_->CaptureReadSnapshot()));
@@ -342,6 +371,100 @@ TEST_F(DriverPrefetchTest, TemporaryVectorReaderChargesOnlyColdBytes) {
     EXPECT_EQ(loads, 1);
     EXPECT_EQ(ctx.storage_usage.scanned_cold_bytes.load(), 128);
     EXPECT_EQ(ctx.storage_usage.scanned_total_bytes.load(), 128);
+    auto next = segment_->CreateIndexReader(&ctx, key);
+    next->Prefetch();
+    EXPECT_EQ(loads, 1);
+    EXPECT_EQ(ctx.storage_usage.scanned_cold_bytes.load(), 128);
+    EXPECT_EQ(ctx.storage_usage.scanned_total_bytes.load(), 256);
+
+    // Eviction between requests invalidates residency. A failed second
+    // hint must leave the slot available to the next demand load.
+    consumer.reset();
+    next.reset();
+    ASSERT_TRUE(slot->ManualEvict(0));
+    EXPECT_FALSE(TryPrefetch([&] { warm(&ctx); }));
+    EXPECT_FALSE(slot->IsCached(0));
+    EXPECT_EQ(ctx.storage_usage.scanned_cold_bytes.load(), 128);
+    EXPECT_EQ(ctx.storage_usage.scanned_total_bytes.load(), 256);
+    auto retry = segment_->CreateIndexReader(&ctx, key);
+    retry->Prefetch();
+    EXPECT_EQ(loads, 3);
+    EXPECT_EQ(ctx.storage_usage.scanned_cold_bytes.load(), 256);
+    EXPECT_EQ(ctx.storage_usage.scanned_total_bytes.load(), 384);
+}
+
+TEST_F(DriverPrefetchTest, InterimIndexPreservesIntentThroughRawChunkLoad) {
+    class FailingRawLoader final : public TestChunkTranslator {
+     public:
+        FailingRawLoader() : TestChunkTranslator({32}, "interim-source", {}) {
+        }
+
+        std::vector<std::pair<cachinglayer::cid_t, std::unique_ptr<Chunk>>>
+        get_cells(OpContext* ctx,
+                  const std::vector<cachinglayer::cid_t>&) override {
+            const bool hint = ++loads == 1;
+            EXPECT_EQ(ctx->speculative, hint);
+            EXPECT_FALSE(ctx->retain_prefetch_pin);
+            if (hint) {
+                stop.requestCancellation();
+                EXPECT_FALSE(ctx->cancellation_token.isCancellationRequested());
+                throw SegcoreError(ErrorCode::FileReadFailed, "warm read");
+            }
+            throw SegcoreError(ErrorCode::DataFormatBroken, "demand read");
+        }
+
+        folly::CancellationSource stop;
+        int loads = 0;
+    };
+
+    const cachinglayer::ResourceUsage limit{16 * 1024 * 1024, 0};
+    cachinglayer::internal::DList list(
+        false, limit, limit, limit, cachinglayer::EvictionConfig{});
+    auto release_segment = folly::makeGuard([&] { segment_.reset(); });
+    auto loader = std::make_unique<FailingRawLoader>();
+    auto* raw = loader.get();
+    auto chunks = std::make_shared<cachinglayer::CacheSlot<Chunk>>(
+        std::move(loader), &list, true, false, true, 5s, 5s);
+    const auto type = knowhere::IndexEnum::INDEX_FAISS_IVFFLAT_CC;
+    auto interim = std::make_unique<InterimSealedIndexTranslator>(
+        std::make_shared<ChunkedColumn>(chunks, (*schema_)[field_]),
+        123,
+        field_.get(),
+        type,
+        "L2",
+        knowhere::Version::GetCurrentVersion().VersionNumber(),
+        Config::object(),
+        8,
+        false,
+        DataType::VECTOR_FLOAT,
+        "disable");
+    auto slot =
+        std::make_shared<cachinglayer::CacheSlot<index::KnowhereEngine>>(
+            std::move(interim), &list, false, false, true, 5s, 5s);
+    const IndexKey key{field_, IndexIdentity::SegmentLocal(1)};
+    InstallVectorIndex(key,
+                       std::make_shared<index::VectorIndex>(
+                           slot, DataType::VECTOR_FLOAT, type, "L2"));
+    auto warm = segment_->ChunkedSegmentSealedImpl::MakeVectorPrefetch(
+        field_, segment_->CaptureReadSnapshot());
+    ASSERT_TRUE(warm);
+    OpContext request(raw->stop.getToken());
+    EXPECT_FALSE(TryPrefetch([&] { warm(&request); }));
+    ASSERT_EQ(raw->loads, 1);
+    EXPECT_TRUE(request.cancellation_token.isCancellationRequested());
+    EXPECT_FALSE(slot->IsCached(0));
+    EXPECT_FALSE(chunks->IsCached(0));
+
+    OpContext demand;
+    auto reader = segment_->CreateIndexReader(&demand, key);
+    try {
+        reader->Prefetch();
+        FAIL() << "expected the raw demand error";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), ErrorCode::DataFormatBroken);
+    }
+    EXPECT_EQ(raw->loads, 2);
+    EXPECT_FALSE(demand.cancellation_token.isCancellationRequested());
 }
 
 class BlockingColumn final : public TestMetricsColumn {
@@ -374,6 +497,30 @@ class BlockingColumn final : public TestMetricsColumn {
     std::shared_future<void> gate_;
 };
 
+// Hold the submitting thread until the worker (and optionally its demand
+// waiter) reaches the intended state. The worker remains free to run.
+class StartBeforeSearchPool : public folly::CPUThreadPoolExecutor {
+ public:
+    StartBeforeSearchPool(std::shared_future<void> started,
+                          const std::atomic<int>& vector_requests)
+        : folly::CPUThreadPoolExecutor(1),
+          started_(std::move(started)),
+          vector_requests_(vector_requests) {
+    }
+
+    void
+    add(folly::Func f) override {
+        folly::CPUThreadPoolExecutor::add(std::move(f));
+        if (vector_requests_ > 0) {
+            EXPECT_EQ(started_.wait_for(5s), std::future_status::ready);
+        }
+    }
+
+ private:
+    std::shared_future<void> started_;
+    const std::atomic<int>& vector_requests_;
+};
+
 TEST_F(DriverPrefetchTest, EmptyFilterReturnsWhileVectorWarmReadIsRunning) {
     auto plan = PrepareSearch("pk < 0");
     std::promise<void> release;
@@ -383,28 +530,6 @@ TEST_F(DriverPrefetchTest, EmptyFilterReturnsWhileVectorWarmReadIsRunning) {
     runtime->fields[field_] = column;
     segment_->TestPublishRuntimeResourceState(std::move(runtime));
     segment_->use_real_vector_prefetch = true;
-
-    class StartBeforeSearchPool : public folly::CPUThreadPoolExecutor {
-     public:
-        StartBeforeSearchPool(std::shared_future<void> started,
-                              const std::atomic<int>& vector_requests)
-            : folly::CPUThreadPoolExecutor(1),
-              started_(std::move(started)),
-              vector_requests_(vector_requests) {
-        }
-
-        void
-        add(folly::Func f) override {
-            folly::CPUThreadPoolExecutor::add(std::move(f));
-            if (vector_requests_ > 0) {
-                started_.wait_for(5s);
-            }
-        }
-
-     private:
-        std::shared_future<void> started_;
-        const std::atomic<int>& vector_requests_;
-    };
 
     auto started = column->entered.get_future().share();
     auto pool = std::make_shared<StartBeforeSearchPool>(
@@ -426,6 +551,150 @@ TEST_F(DriverPrefetchTest, EmptyFilterReturnsWhileVectorWarmReadIsRunning) {
     EXPECT_TRUE(result.seg_offsets_.empty());
     EXPECT_TRUE(column->saw_cancellation);
     EXPECT_EQ(result.search_storage_cost_.scanned_remote_bytes, 0);
+}
+
+void
+DriverPrefetchTest::CheckSharedSingleCellLoad(PauseAt pause) {
+    constexpr int64_t bytes = 32 * 8 * sizeof(float);
+    class GatedTranslator final : public TestChunkTranslator {
+     public:
+        using TestChunkTranslator::TestChunkTranslator;
+
+        cachinglayer::LoadingResourceUsage
+        estimated_loading_usage(
+            const std::vector<cachinglayer::cid_t>& ids) const override {
+            if (pause == PauseAt::BeforeReservation) {
+                Block();
+            }
+            return {{bytes, 0}, {bytes, 0}};
+        }
+
+        int64_t
+        cells_storage_bytes(
+            const std::vector<cachinglayer::cid_t>& ids) const override {
+            return ids.empty() ? 0 : bytes;
+        }
+
+        std::vector<std::pair<cachinglayer::cid_t, std::unique_ptr<Chunk>>>
+        get_cells(OpContext* ctx,
+                  const std::vector<cachinglayer::cid_t>& ids) override {
+            if (++loads == 1) {
+                EXPECT_TRUE(ctx && ctx->speculative);
+                if (pause == PauseAt::AfterRead) {
+                    Block();
+                }
+                // As in V1, check cancellation after the physical read.
+                CheckCancellation(ctx, 123, "single vector cell");
+            }
+            return TestChunkTranslator::get_cells(ctx, ids);
+        }
+
+        void
+        Block() const {
+            entered.set_value();
+            EXPECT_EQ(release.get_future().wait_for(15s),
+                      std::future_status::ready);
+        }
+
+        PauseAt pause;
+        int loads = 0;
+        mutable std::promise<void> entered, release;
+    };
+
+    auto plan = PrepareSearch("pk < 0");
+    std::array<float, 32 * 8> values;
+    std::iota(values.begin(), values.end(), 1.0f);
+    std::vector<std::unique_ptr<Chunk>> chunks;
+    chunks.emplace_back(std::make_unique<FixedWidthChunk>(
+        32,
+        8,
+        reinterpret_cast<char*>(values.data()),
+        sizeof(values),
+        sizeof(float),
+        false,
+        std::make_shared<ChunkMmapGuard>(nullptr, 0, "")));
+    auto loader = std::make_unique<GatedTranslator>(
+        std::vector<int64_t>{32}, "shared-vector-cell", std::move(chunks));
+    loader->pause = pause;
+    auto* gate = loader.get();
+    const cachinglayer::ResourceUsage limit{16 * 1024 * 1024, 0};
+    auto list = std::make_shared<cachinglayer::internal::DList>(
+        true, limit, limit, limit, cachinglayer::EvictionConfig{});
+    auto release_segment = folly::makeGuard([&] { segment_.reset(); });
+    auto slot = std::make_shared<cachinglayer::CacheSlot<Chunk>>(
+        std::move(loader), list.get(), true, true, true, 5s, 5s);
+    auto column = std::make_shared<ChunkedColumn>(slot, (*schema_)[field_]);
+    auto runtime = segment_->TestCloneMutableRuntimeResourceState();
+    runtime->fields[field_] = column;
+    segment_->TestPublishRuntimeResourceState(std::move(runtime));
+    segment_->use_real_vector_prefetch = true;
+
+    ENABLE_DRIVER_PREFETCH.store(false);
+    const auto baseline = Search(*plan);
+    ASSERT_EQ(baseline.unity_topK_, 0);
+    ASSERT_TRUE(baseline.seg_offsets_.empty());
+    ASSERT_EQ(segment_->vector_prefetch_requests, 0);
+    ASSERT_FALSE(slot->IsCached(0));
+    ENABLE_DRIVER_PREFETCH.store(true);
+
+    std::promise<void> joined;
+    auto pool = std::make_shared<StartBeforeSearchPool>(
+        joined.get_future().share(), segment_->vector_prefetch_requests);
+    auto previous = std::exchange(milvus::detail::PrefetchThreadPool(), pool);
+    auto restore = folly::makeGuard(
+        [&] { milvus::detail::PrefetchThreadPool() = previous; });
+    auto search = std::async(std::launch::async, [&] { return Search(*plan); });
+    auto unblock = folly::makeGuard([&] {
+        joined.set_value();
+        gate->release.set_value();
+    });
+    ASSERT_EQ(gate->entered.get_future().wait_for(5s),
+              std::future_status::ready);
+
+    // Drive a different request up to the slot's pending load before A
+    // evaluates the empty filter and cancels its own hint.
+    OpContext demand;
+    folly::ManualExecutor executor;
+    auto pin = slot->PinCells(&demand, {0}).via(&executor);
+    executor.drain();
+    EXPECT_FALSE(pin.isReady());
+    unblock.dismiss();
+    joined.set_value();
+    const auto status = search.wait_for(5s);
+    EXPECT_FALSE(pin.isReady());
+    gate->release.set_value();
+    const auto result = search.get();
+    pool->join();
+    EXPECT_EQ(status, std::future_status::ready);
+    EXPECT_EQ(result.unity_topK_, baseline.unity_topK_);
+    EXPECT_EQ(result.seg_offsets_, baseline.seg_offsets_);
+    EXPECT_EQ(segment_->vector_prefetch_requests, 1);
+    EXPECT_EQ(result.search_storage_cost_.scanned_remote_bytes, 0);
+
+    executor.drain();
+    ASSERT_TRUE(pin.isReady());
+    auto accessor = std::move(pin).get();
+    ASSERT_NE(accessor->get_cell_of(0), nullptr);
+    EXPECT_EQ(demand.storage_usage.scanned_cold_bytes.load(), 0);
+    EXPECT_EQ(demand.storage_usage.scanned_total_bytes.load(), bytes);
+    const int64_t row = 7;
+    std::array<float, 8> out;
+    column->BulkVectorValueAt(&demand, out.data(), &row, sizeof(out), 1);
+    EXPECT_TRUE(std::equal(out.begin(), out.end(), values.begin() + row * 8));
+    EXPECT_EQ(gate->loads, 1);
+    accessor.reset();
+    ASSERT_TRUE(slot->ManualEvict(0));
+    ASSERT_TRUE(cachinglayer::SemiInlineGet(
+        list->ReserveLoadingResourceWithTimeout(limit, 0ms)));
+    list->ReleaseLoadingResource(limit);
+}
+
+TEST_F(DriverPrefetchTest, EmptySearchDoesNotCancelSharedSingleCellLoad) {
+    CheckSharedSingleCellLoad(PauseAt::AfterRead);
+}
+
+TEST_F(DriverPrefetchTest, EmptySearchDoesNotCancelSharedReservation) {
+    CheckSharedSingleCellLoad(PauseAt::BeforeReservation);
 }
 
 TEST_F(DriverPrefetchTest, WriterCanLockDuringWholeColumnAndVectorWarmReads) {

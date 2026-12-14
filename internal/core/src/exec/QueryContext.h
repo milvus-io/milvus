@@ -31,6 +31,7 @@
 #include "common/Exception.h"
 #include "common/StructElementOffsets.h"
 #include "common/OpContext.h"
+#include "monitor/QueryMetrics.h"
 #include "segcore/SegmentInterface.h"
 #include "segcore/Utils.h"
 
@@ -273,20 +274,20 @@ class QueryContext : public Context {
         return op_context_;
     }
 
-    std::shared_ptr<std::atomic<int64_t>>
-    GetOrCreateVectorPrefetchColdBytes() {
-        if (!vector_prefetch_cold_bytes_) {
-            vector_prefetch_cold_bytes_ =
-                std::make_shared<std::atomic<int64_t>>(0);
+    std::shared_ptr<const milvus::monitor::VectorPrefetchMetrics>
+    GetOrCreateVectorPrefetchMetrics() {
+        if (!vector_prefetch_metrics_) {
+            vector_prefetch_metrics_ =
+                std::make_shared<milvus::monitor::VectorPrefetchMetrics>();
         }
-        return vector_prefetch_cold_bytes_;
+        return vector_prefetch_metrics_;
     }
 
-    int64_t
-    GetCompletedVectorPrefetchColdBytes() const {
-        return vector_prefetch_cold_bytes_ ? vector_prefetch_cold_bytes_->load(
-                                                 std::memory_order_relaxed)
-                                           : 0;
+    void
+    MarkSearchResultSampled() const {
+        if (vector_prefetch_metrics_) {
+            vector_prefetch_metrics_->MarkResultSampled();
+        }
     }
 
     int32_t
@@ -437,8 +438,8 @@ class QueryContext : public Context {
 
     // used for save op context
     milvus::OpContext* op_context_{nullptr};
-    // Shared with detached vector warmers. Each publishes its total at completion.
-    std::shared_ptr<std::atomic<int64_t>> vector_prefetch_cold_bytes_;
+    std::shared_ptr<milvus::monitor::VectorPrefetchMetrics>
+        vector_prefetch_metrics_;
 
     int32_t consistency_level_ = 0;
 

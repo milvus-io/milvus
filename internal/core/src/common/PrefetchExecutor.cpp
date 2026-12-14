@@ -17,6 +17,7 @@
 #include "common/PrefetchExecutor.h"
 
 #include <mutex>
+#include <folly/Synchronized.h>
 #include "common/GroupedTaskQueue.h"
 #include "storage/PrefetchThreadPool.h"
 
@@ -36,11 +37,37 @@ struct PendingPrefetch {
 }  // namespace
 
 struct PrefetchExecutor::Dispatcher {
-    using Work = std::shared_ptr<folly::Function<void()>>;
+    enum class State { Pending, Accepted, Rejected };
+    struct Submission {
+        folly::Function<void()> run;
+        State state{State::Pending};
+    };
+    using Work = std::shared_ptr<Submission>;
+
+    // Caller holds mutex. Each accepted callback contributes exactly one
+    // task to the ring, even if it starts before add() returns.
+    void
+    Publish(uint64_t group, const Work& submission) {
+        if (submission->state == State::Pending) {
+            ready.Push(group, submission);
+            submission->state = State::Accepted;
+        }
+    }
 
     Work
-    Pop() {
+    Claim(uint64_t group, const Work& submission) {
         std::lock_guard lock(mutex);
+        if (submission->state == State::Rejected) {
+            return {};
+        }
+        try {
+            Publish(group, submission);
+        } catch (...) {
+            // The worker is already here. If the ring allocation fails,
+            // run this submission without consuming another group's turn.
+            submission->state = State::Accepted;
+            return submission;
+        }
         return ready.Pop();
     }
 
@@ -89,25 +116,49 @@ PrefetchExecutor::Submit(folly::Function<void()> work) const {
             });
         };
     if (!dispatcher_) {
-        pool_->add(std::move(run));
-    } else {
-        auto queued = std::make_shared<folly::Function<void()>>(std::move(run));
-        {
-            std::lock_guard lock(dispatcher_->mutex);
-            dispatcher_->ready.Push(group_, queued);
-        }
-        // The executor may wait for its worker to start before returning.
+        // An executor may enqueue and then throw. Either the callback or
+        // the rejection path takes the work, never both. Run (or release
+        // the captures) after dropping the lock.
+        auto pending =
+            std::make_shared<folly::Synchronized<folly::Func, std::mutex>>(
+                std::move(run));
         try {
-            pool_->add([dispatcher = dispatcher_] {
-                while (auto task = dispatcher->Pop()) {
-                    (*task)();
+            pool_->add([pending] {
+                if (auto execute = pending->exchange({})) {
+                    execute();
                 }
             });
         } catch (...) {
-            std::lock_guard lock(dispatcher_->mutex);
-            if (dispatcher_->ready.Erase(group_, queued)) {
+            if (pending->exchange({})) {
                 throw;
             }
+        }
+    } else {
+        auto submission = std::make_shared<Dispatcher::Submission>();
+        submission->run = std::move(run);
+        // Never expose work to another callback before the pool accepts it.
+        // Otherwise a rejected add() could leave that callback's task stranded.
+        try {
+            pool_->add([dispatcher = dispatcher_, group = group_, submission] {
+                if (auto task = dispatcher->Claim(group, submission)) {
+                    auto execute = std::move(task->run);
+                    execute();
+                }
+            });
+            std::lock_guard lock(dispatcher_->mutex);
+            dispatcher_->Publish(group_, submission);
+        } catch (...) {
+            {
+                std::lock_guard lock(dispatcher_->mutex);
+                if (submission->state == Dispatcher::State::Accepted) {
+                    return future;
+                }
+                submission->state = Dispatcher::State::Rejected;
+            }
+            // add() may have enqueued a callback before throwing. Release
+            // captures outside the lock and make the late callback a no-op.
+            submission->run = nullptr;
+            throw;
         }
     }
     return future;

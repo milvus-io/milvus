@@ -16,7 +16,6 @@
 
 #pragma once
 
-#include <algorithm>
 #include <deque>
 #include <list>
 #include <unordered_map>
@@ -60,25 +59,6 @@ class GroupedTaskQueue {
             ring_.splice(ring_.end(), ring_, ring_.begin());
         }
         return work;
-    }
-
-    bool
-    Erase(const Key& key, const Work& work) {
-        auto group = groups_.find(key);
-        if (group == groups_.end()) {
-            return false;
-        }
-        auto& queue = group->second;
-        const auto position = std::find(queue.begin(), queue.end(), work);
-        if (position == queue.end()) {
-            return false;
-        }
-        queue.erase(position);
-        if (queue.empty()) {
-            ring_.remove(key);
-            groups_.erase(group);
-        }
-        return true;
     }
 
  private:

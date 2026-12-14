@@ -12109,33 +12109,33 @@ ChunkedSegmentSealedImpl::MakeVectorPrefetch(
     }
     return [runtime = std::move(runtime), field_id](OpContext* op_ctx) {
         ScopedPrefetchOpContext prefetch(op_ctx);
-        auto index_reader =
-            CreateIndexReader(prefetch.get(), runtime, field_id);
+        auto* ctx = prefetch.get();
+        if (ctx->cancellation_token.isCancellationRequested()) {
+            return;
+        }
+        auto index_reader = CreateIndexReader(ctx, runtime, field_id);
         if (index_reader) {
             const auto* vector =
                 dynamic_cast<const index::IVectorReader*>(index_reader.get());
             AssertInfo(vector != nullptr, "invalid vector reader");
-            index_reader->Prefetch();
+            index_reader->Prefetch(ctx);
             return;
         }
         auto column = get_column(runtime, field_id);
         if (!column) {
             return;
         }
-        column->Prepare(prefetch.get());
+        column->Prepare(ctx);
         if (column->num_chunks() > 1) {
-            auto source = column->MakeCellPrefetchSource(prefetch.get());
+            auto source = column->MakeCellPrefetchSource(ctx);
             if (source.read) {
-                if (!prefetch.ctx.cancellation_token
-                         .isCancellationRequested()) {
-                    // A started load may be shared by other requests.
-                    prefetch.ctx.cancellation_token = {};
-                    source.read(prefetch.get(), {0});
+                if (!ctx->cancellation_token.isCancellationRequested()) {
+                    source.read(ctx, {0});
                 }
                 return;
             }
         }
-        PrefetchColumn(op_ctx, column);
+        PrefetchColumn(ctx, column);
     };
 }
 }  // namespace milvus::segcore

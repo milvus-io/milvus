@@ -1579,6 +1579,7 @@ SplitSearchResultByNQ(CSearchResult input,
         std::vector<std::unique_ptr<milvus::SearchResult>> parts;
         parts.reserve(count);
         int64_t offset = 0;
+        int64_t pending_misses = 0;
         for (int64_t i = 0; i < count; ++i) {
             AssertInfo(nqs[i] > 0 && nqs[i] <= src.total_nq_ - offset,
                        "invalid NQ slice");
@@ -1617,17 +1618,29 @@ SplitSearchResultByNQ(CSearchResult input,
                                       src.seg_offsets_.begin() + end);
             part->distances_.assign(src.distances_.begin() + begin,
                                     src.distances_.begin() + end);
-            // Attribute the physical scan once, conserving bytes across slices.
+            // Keep the original byte allocation for every NQ slice. Independent
+            // prefix rounding can assign a miss to a slice with zero bytes.
             auto share = [&](int64_t bytes) {
                 auto prefix = [&](int64_t nq) -> int64_t {
                     return static_cast<__int128>(bytes) * nq / src.total_nq_;
                 };
                 return prefix(offset) - prefix(offset - nqs[i]);
             };
-            part->search_storage_cost_.scanned_remote_bytes =
-                share(src.search_storage_cost_.scanned_remote_bytes);
-            part->search_storage_cost_.scanned_total_bytes =
-                share(src.search_storage_cost_.scanned_total_bytes);
+            const auto& cost = src.search_storage_cost_;
+            auto& slice = part->search_storage_cost_;
+            slice.scanned_total_bytes = share(cost.scanned_total_bytes);
+            if (cost.scanned_remote_bytes >= 0 &&
+                cost.scanned_remote_bytes <= cost.scanned_total_bytes) {
+                // Carry overflow to the next slice with room. Each suffix
+                // rounds up, so its total can always cover its own misses.
+                pending_misses += share(cost.scanned_remote_bytes);
+                slice.scanned_remote_bytes =
+                    std::min(pending_misses, slice.scanned_total_bytes);
+                pending_misses -= slice.scanned_remote_bytes;
+            } else {
+                // Preserve legacy counters with no matching logical total.
+                slice.scanned_remote_bytes = share(cost.scanned_remote_bytes);
+            }
             parts.push_back(std::move(part));
         }
         AssertInfo(offset == src.total_nq_, "incomplete NQ slices");
