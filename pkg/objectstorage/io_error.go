@@ -19,7 +19,9 @@ package objectstorage
 import (
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
+	"strings"
 	"syscall"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
@@ -100,6 +102,12 @@ func ToMilvusIoError(fileName string, err error) error {
 		case azureRequestBodyTooLg:
 			return merr.WrapErrIoEntityTooLarge(fileName, err)
 		default:
+			if azErr.StatusCode == http.StatusTooManyRequests {
+				return merr.WrapErrIoTooManyRequests(fileName, err)
+			}
+			if azErr.StatusCode >= http.StatusInternalServerError || azErr.StatusCode == http.StatusRequestTimeout {
+				return merr.WrapErrServiceUnavailableErr(err, "object storage %s", fileName)
+			}
 			return merr.WrapErrIoFailed(fileName, err)
 		}
 	}
@@ -124,6 +132,12 @@ func ToMilvusIoError(fileName string, err error) error {
 		case minioEntityTooLarge, minioMaxMessage:
 			return merr.WrapErrIoEntityTooLarge(fileName, err)
 		default:
+			if minioErr.StatusCode == http.StatusTooManyRequests {
+				return merr.WrapErrIoTooManyRequests(fileName, err)
+			}
+			if minioErr.StatusCode >= http.StatusInternalServerError || minioErr.StatusCode == http.StatusRequestTimeout {
+				return merr.WrapErrServiceUnavailableErr(err, "object storage %s", fileName)
+			}
 			return merr.WrapErrIoFailed(fileName, err)
 		}
 	}
@@ -156,6 +170,9 @@ func ToMilvusIoError(fileName string, err error) error {
 		case http.StatusRequestEntityTooLarge:
 			return merr.WrapErrIoEntityTooLarge(fileName, err)
 		default:
+			if gcsErr.Code >= http.StatusInternalServerError || gcsErr.Code == http.StatusRequestTimeout {
+				return merr.WrapErrServiceUnavailableErr(err, "object storage %s", fileName)
+			}
 			return merr.WrapErrIoFailed(fileName, err)
 		}
 	}
@@ -171,5 +188,30 @@ func ToMilvusIoError(fileName string, err error) error {
 	if errors.Is(err, io.ErrUnexpectedEOF) {
 		return merr.WrapErrIoUnexpectEOF(fileName, err)
 	}
+	if isTransientNetworkError(err) {
+		return merr.WrapErrServiceUnavailableErr(err, "object storage %s", fileName)
+	}
+	if isSTSThrottlingError(err) {
+		return merr.WrapErrIoTooManyRequests(fileName, err)
+	}
 	return merr.WrapErrIoFailed(fileName, err)
+}
+
+func isTransientNetworkError(err error) bool {
+	if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ETIMEDOUT) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+// isSTSThrottlingError matches raw STS rate-limit errors returned by third-party
+// credential providers (such as aliyun/credentials-go or minio-go AWS IAM) before
+// an object storage request reaches the bucket endpoint.
+func isSTSThrottlingError(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "Throttling.User") ||
+		strings.Contains(msg, "Throttling.Api") ||
+		strings.Contains(msg, "ThrottlingException") ||
+		strings.Contains(msg, "RequestLimitExceeded")
 }
