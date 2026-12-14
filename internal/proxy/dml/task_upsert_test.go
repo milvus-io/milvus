@@ -6819,11 +6819,15 @@ func TestUpsertTask_GenNullableFieldData(t *testing.T) {
 					Nullable: true,
 				}
 				result, err := GenNullableFieldData(field, upsertIDSize)
-				assert.NoError(t, err)
-				assert.NotNil(t, result)
+				require.NoError(t, err)
+				require.NotNil(t, result)
 				assert.Equal(t, field.FieldID, result.FieldId)
 				assert.Equal(t, field.Name, result.FieldName)
 				assert.Equal(t, tc.dataType, result.Type)
+				switch tc.dataType {
+				case schemapb.DataType_Int8, schemapb.DataType_Int16, schemapb.DataType_Int32:
+					assert.Equal(t, make([]int32, upsertIDSize), result.GetScalars().GetIntData().GetData())
+				}
 				assert.Equal(t, upsertIDSize, len(typeutil.GetFieldDataValidData(result)))
 				// All ValidData should be false (null)
 				for _, v := range typeutil.GetFieldDataValidData(result) {
