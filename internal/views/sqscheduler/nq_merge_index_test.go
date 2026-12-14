@@ -39,6 +39,7 @@ func indexedSearch(t *testing.T, ids ...int64) *stageRequest {
 		reads.Segments = append(reads.Segments, PinnedSegment{Segment: indexedSegment{id: id}, ReadIdentity: id})
 	}
 	r := newStageRequest(t.Context(), "search", len(ids))
+	r.owner = &SQHandle{}
 	r.search = &scheduledSearch{req: plan, reads: reads}
 	r.search.prepare()
 	return r
@@ -109,12 +110,9 @@ func TestSQDispatchChangingSegmentMembers(t *testing.T) {
 	got := make(chan []*stageTask, 3)
 	mock := mockey.Mock(scanMergedSegment).To(func(_ context.Context, members []*stageTask) ([]error, error) { got <- members; return nil, nil }).Build()
 	defer mock.UnPatch()
-	stages, err := scheduler.submitBatch(h.Payload, groups)
-	require.NoError(t, err)
-	for _, f := range stages {
-		receive(t, f.done)
-		require.NoError(t, f.err)
-	}
+	require.NoError(t, h.Payload.submit(groups))
+	receive(t, h.Payload.run.done)
+	require.NoError(t, h.Payload.run.err)
 	for _, want := range [][]*stageTask{{groups[0].entries[0], groups[1].entries[0]}, {groups[0].entries[1], groups[2].entries[0]}, {groups[1].entries[1], groups[2].entries[1]}} {
 		require.Equal(t, want, receive(t, got))
 	}
@@ -132,16 +130,16 @@ func TestSQMergedExportFailsOnlyItsHandle(t *testing.T) {
 	failure := viewerror.NewViewInvalidated("member export failed")
 	patch := mockey.Mock(scanMergedSegment).Return([]error{failure, nil}, nil).Build()
 	defer patch.UnPatch()
-	var results []*stageRequest
+	var results []*handleExecution
 	for range 2 {
 		h, err := s.BeginSQ(t.Context(), SQInput[SQMeta]{})
 		require.NoError(t, err)
 		defer h.Payload.Close()
 		r := indexedSearch(t, 1)
 		r.ctx = h.Payload.ctx
-		stages, err := s.submitBatch(h.Payload, []*stageRequest{r})
+		err = h.Payload.submit([]*stageRequest{r})
 		require.NoError(t, err)
-		results = append(results, stages[0])
+		results = append(results, h.Payload.run)
 	}
 	resume()
 	require.NoError(t, receive(t, block))
@@ -179,21 +177,21 @@ func TestSQMergedFollowerQueueBudget(t *testing.T) {
 	}).Build().UnPatch()
 	defer release()
 
-	submit := func(requests ...*stageRequest) (*SQHandle, []*stageRequest) {
+	submit := func(requests ...*stageRequest) *SQHandle {
 		begin, err := s.BeginSQ(t.Context(), SQInput[SQMeta]{})
 		require.NoError(t, err)
 		h := begin.Payload
 		for _, r := range requests {
 			r.ctx = h.ctx
 		}
-		stages, err := s.submitBatch(h, requests)
+		err = h.submit(requests)
 		require.NoError(t, err)
-		return h, stages
+		return h
 	}
 	primary := indexedSearch(t, 1)
-	owner, primaryStage := submit(primary)
+	owner := submit(primary)
 	defer owner.Close()
-	expired, expiredStages := submit(indexedSearch(t, 1), indexedSearch(t, 1))
+	expired := submit(indexedSearch(t, 1), indexedSearch(t, 1))
 	defer expired.Close()
 	// Force dispatch to discover expiry while visiting a matching candidate.
 	// The delayed timer cannot remove the expired siblings before this visit.
@@ -203,9 +201,9 @@ func TestSQMergedFollowerQueueBudget(t *testing.T) {
 
 	temporaryConfig(t, &cfg.MaxQueueWait, "300ms")
 	full, partial := indexedSearch(t, 1), indexedSearch(t, 1, 2)
-	fullOwner, fullStage := submit(full)
+	fullOwner := submit(full)
 	defer fullOwner.Close()
-	partialOwner, partialStage := submit(partial)
+	partialOwner := submit(partial)
 	defer partialOwner.Close()
 	unblock()
 	require.NoError(t, receive(t, block))
@@ -214,22 +212,19 @@ func TestSQMergedFollowerQueueBudget(t *testing.T) {
 	require.Same(t, primary.entries[0], members[0])
 	require.Same(t, full.entries[0], members[1])
 	require.Same(t, partial.entries[0], members[2])
-	for _, stage := range expiredStages {
-		receive(t, stage.done)
-		require.ErrorIs(t, stage.err, merr.ErrServiceTooManyRequests)
+	for _, h := range []*SQHandle{expired, partialOwner} {
+		receive(t, h.run.done)
+		require.ErrorIs(t, h.run.err, merr.ErrServiceTooManyRequests)
 	}
-
-	receive(t, partialStage[0].done)
-	require.ErrorIs(t, partialStage[0].err, merr.ErrServiceTooManyRequests)
 	s.mu.Lock()
-	dispatched, timer := fullOwner.dispatched, fullOwner.queueTimer
+	timer := fullOwner.queueTimer
 	live := members[0].running.live
 	s.mu.Unlock()
-	require.False(t, dispatched)
+
 	require.Nil(t, timer)
 	require.Equal(t, 2, live)
 	release()
-	for _, stage := range []*stageRequest{primaryStage[0], fullStage[0]} {
+	for _, stage := range []*handleExecution{owner.run, fullOwner.run} {
 		receive(t, stage.done)
 		require.NoError(t, stage.err)
 	}
@@ -277,14 +272,15 @@ func TestSQMergedScanCancellation(t *testing.T) {
 				}
 			}).Build()
 			defer patch.UnPatch()
-			var logical [2]*stageRequest
-			var physical [2]*stageRequest
+			var logical [2]*handleExecution
+			physical := [2]chan struct{}{make(chan struct{}), make(chan struct{})}
 			for i, h := range []*SQHandle{a.Payload, b.Payload} {
 				r := indexedSearch(t, 1, 2)
 				r.ctx = h.ctx
-				stages, err := s.submitBatch(h, []*stageRequest{r})
+				r.release = func() { close(physical[i]) }
+				err := h.submit([]*stageRequest{r})
 				require.NoError(t, err)
-				logical[i], physical[i] = stages[0], r
+				logical[i] = h.run
 			}
 			unblock()
 			require.NoError(t, receive(t, block))
@@ -306,8 +302,9 @@ func TestSQMergedScanCancellation(t *testing.T) {
 			} else {
 				require.Same(t, failure, logical[1].err)
 			}
+			b.Payload.Close()
 			for _, r := range physical {
-				receive(t, r.done)
+				receive(t, r)
 			}
 			s.mu.Lock()
 			defer s.mu.Unlock()
@@ -359,4 +356,125 @@ func BenchmarkNQSignature(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestSQPollMergedSuccessors(t *testing.T) {
+	setExecutionSlots(t, "1")
+	q := &trackedQueue{handlePendingQueue: newHandlePendingQueue()}
+	s := newSQScheduler(739, q, metrics.QueryNodeSQScheduler)
+	t.Cleanup(s.Close)
+	blocked, gate := make(chan int, 1), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(gate) })
+	defer unblock()
+	blocker := launchRead(s, blockingRead(t.Context(), "query", 1, blocked, gate))
+	receive(t, blocked)
+	scanned := make(chan int, 1)
+	patch := mockey.Mock(scanMergedSegment).To(func(_ context.Context, members []*stageTask) ([]error, error) {
+		scanned <- len(members)
+		return nil, nil
+	}).Build()
+	defer patch.UnPatch()
+	var order []uint64
+	handles := []*SQHandle{newPollHandle(t, s), newPollHandle(t, s), newPollHandle(t, s)}
+	for _, h := range handles {
+		scan := indexedSearch(t, 1)
+		scan.ctx = h.ctx
+		reduce := newStageRequest(h.ctx, "search_reduce", 1)
+		reduce.visit = func(context.Context, int) error { order = append(order, h.rank); return nil }
+		scan.successor = reduce
+		require.NoError(t, h.submit([]*stageRequest{scan}))
+	}
+	unblock()
+	require.NoError(t, receive(t, blocker))
+	require.Equal(t, 3, receive(t, scanned))
+	for _, h := range handles {
+		receive(t, h.run.done)
+		require.NoError(t, h.run.err)
+	}
+	require.Equal(t, []uint64{handles[0].rank, handles[1].rank, handles[2].rank}, order)
+	require.Equal(t, []string{"query", "search", "search", "search", "search_reduce", "search_reduce"}, q.pushes)
+}
+
+func TestSQCancelDuringNQSelection(t *testing.T) {
+	setExecutionSlots(t, "1")
+	s := NewSQScheduler(740, metrics.QueryNodeSQScheduler)
+	t.Cleanup(s.Close)
+	canceled, healthy := newPollHandle(t, s), newPollHandle(t, s)
+	a, b := indexedSearch(t, 1), indexedSearch(t, 1)
+	var find func([]PinnedSegment, int, int64) int
+	lookup := mockey.Mock(findSegment).Origin(&find).To(func(reads []PinnedSegment, hint int, id int64) int {
+		if &reads[0] == &b.search.reads.Segments[0] {
+			canceled.Fail(context.Canceled)
+		}
+		return find(reads, hint, id)
+	}).Build()
+	defer lookup.UnPatch()
+	// While finding B, cancellation also removes the already selected primary A.
+	require.NoError(t, canceled.submit([]*stageRequest{a, b}))
+	receive(t, canceled.run.done)
+	require.ErrorIs(t, canceled.run.err, context.Canceled)
+	r := indexedSearch(t, 1)
+	r.visit = func(context.Context, int) error { return nil }
+	require.NoError(t, healthy.submit([]*stageRequest{r}))
+	receive(t, healthy.run.done)
+	require.NoError(t, healthy.run.err)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	require.Zero(t, s.queue.len())
+	require.Zero(t, s.slots.active)
+}
+
+// The canceled member's provider cannot finish cleanup until the surviving
+// RPC has reduced. Even with one slot this must not block the worker.
+func TestSQPollMergedDrainDoesNotBlockSurvivor(t *testing.T) {
+	setExecutionSlots(t, "1")
+	s := NewSQScheduler(741, metrics.QueryNodeSQScheduler)
+	t.Cleanup(s.Close)
+	a, b := newPollHandle(t, s), newPollHandle(t, s)
+	entered, gate := make(chan int, 1), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(gate) })
+	defer unblock()
+	blocker := launchRead(s, blockingRead(t.Context(), "query", 1, entered, gate))
+	receive(t, entered)
+	scanning, finishScan := make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(finishScan) })
+	defer resume()
+	patch := mockey.Mock(scanMergedSegment).To(func(context.Context, []*stageTask) ([]error, error) {
+		close(scanning)
+		<-finishScan
+		return nil, nil
+	}).Build()
+	defer patch.UnPatch()
+	cleanup, drain := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(drain) })
+	defer release()
+	first, second := indexedSearch(t, 1), indexedSearch(t, 1)
+	first.ctx, second.ctx = a.ctx, b.ctx
+	first.release = func() {
+		close(cleanup)
+		<-drain
+	}
+	second.successor = blockingRead(b.ctx, "search_reduce", 1, entered, closedGate())
+	require.NoError(t, a.submit([]*stageRequest{first}))
+	require.NoError(t, b.submit([]*stageRequest{second}))
+	unblock()
+	require.NoError(t, receive(t, blocker))
+	receive(t, scanning)
+	a.Close()
+	resume()
+	receive(t, cleanup)
+	receive(t, entered)
+	receive(t, b.run.done)
+	require.NoError(t, b.run.err)
+	b.Close()
+	stopped := make(chan struct{})
+	go func() { s.Close(); close(stopped) }()
+	receive(t, s.stop)
+	select {
+	case <-stopped:
+		t.Fatal("shutdown returned before provider cleanup")
+	default:
+	}
+	release()
+	receive(t, stopped)
 }

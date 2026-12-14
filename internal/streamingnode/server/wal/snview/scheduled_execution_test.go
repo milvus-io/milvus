@@ -191,7 +191,12 @@ func TestScheduledGrowingSearchBatch(t *testing.T) {
 			check(read(second), tc.secondID)
 			check(read(blocker), 1)
 			require.Equal(t, tc.scans, scans.Load())
-			require.Zero(t, memberBorrows.Load())
+			if tc.cancel {
+				// The surviving member can return while the canceled member releases its reads outside the scheduler lock.
+				require.Eventually(t, func() bool { return memberBorrows.Load() == 0 }, 5*time.Second, time.Millisecond)
+			} else {
+				require.Zero(t, memberBorrows.Load())
+			}
 			require.Zero(t, blockerBorrows.Load())
 		})
 	}
