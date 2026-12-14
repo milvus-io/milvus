@@ -28,9 +28,12 @@ func runViewSearchStages(t *testing.T, ctx context.Context, collection *segments
 		return ViewFilterResult(parts)
 	}
 	if refine {
+		require.True(t, prepared.Schedule.Refine)
+		require.False(t, prepared.fastReduce)
 		require.NoError(t, SelectViewRefineCandidates(ctx, parts))
 		for _, part := range parts {
 			require.NoError(t, part.Refine(ctx))
+			require.NotNil(t, part.frame)
 		}
 	}
 	return finishViewSearchStages(t, ctx, parts)
