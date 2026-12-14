@@ -196,18 +196,9 @@ func (s *SQScheduler) reserveLocked(head *stageTask) *physicalTask {
 		task.ctx, task.cancel = context.WithCancelCause(context.WithoutCancel(r.ctx))
 	}
 	s.slots.acquire(r.gpu)
-	r.owner.clearQueueBudget()
 	for _, entry := range members {
 		s.queue.remove(entry)
 		task.claim(entry)
-		h := entry.request.owner
-		// Only initial scan followers can still have an active budget.
-		if h.queueTimer != nil {
-			h.initialPending--
-			if h.initialPending == 0 {
-				h.clearQueueBudget()
-			}
-		}
 		s.observeExit(entry.request, 1, "dispatched")
 	}
 	s.observeDepth()
@@ -219,6 +210,16 @@ func (t *physicalTask) claim(e *stageTask) {
 	e.started = time.Now()
 	e.request.active++
 	h := e.request.owner
+	// An inline successor is a primary claim just like a dispatcher pick.
+	// A follower keeps its budget until all initial scans have been claimed.
+	if e == t.members[0] {
+		h.clearQueueBudget()
+	} else if h.queueTimer != nil {
+		h.initialPending--
+		if h.initialPending == 0 {
+			h.clearQueueBudget()
+		}
+	}
 	run := h.run
 	if run.active == 0 {
 		wait := e.started.Sub(run.waitingSince)

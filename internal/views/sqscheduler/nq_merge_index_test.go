@@ -524,3 +524,76 @@ func TestSQPollMergedDrainDoesNotBlockSurvivor(t *testing.T) {
 	release()
 	receive(t, stopped)
 }
+
+// A is still scanning its first segment when the second scan completes.
+// B joined the second scan as a follower. Its reduce can inherit the worker
+// while another branch of B still has an undispatched initial scan.
+func TestSQPollFollowerInlineBudget(t *testing.T) {
+	for _, expired := range []bool{false, true} {
+		t.Run(fmt.Sprintf("expired=%t", expired), func(t *testing.T) {
+			setExecutionSlots(t, "2")
+			cfg := &paramtable.Get().QueryNodeCfg
+			temporaryConfig(t, &cfg.MaxQueueWaitRatio, "1")
+			temporaryConfig(t, &cfg.MaxQueueWait, "1h")
+			s := NewSQScheduler(749, metrics.QueryNodeSQScheduler)
+			t.Cleanup(s.Close)
+			blocker, a, b := newPollHandle(t, s), newPollHandle(t, s), newPollHandle(t, s)
+			entered, gate := make(chan int, 1), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(gate) })
+			defer unblock()
+			require.NoError(t, blocker.submit([]*stageRequest{blockingRead(blocker.ctx, "query", 1, entered, gate)}))
+			receive(t, entered)
+			slow := make(chan struct{})
+			defer close(slow)
+			primary := indexedSearch(t, 1, 2)
+			primary.ctx = a.ctx
+			primary.visit = blockingRead(a.ctx, "search", 1, entered, slow).visit
+			require.NoError(t, a.submit([]*stageRequest{primary}))
+			require.Equal(t, 0, receive(t, entered))
+			follower, other := indexedSearch(t, 2), indexedSearch(t, 1)
+			follower.ctx, other.ctx = b.ctx, b.ctx
+			other.visit = func(context.Context, int) error { return nil }
+			reducing, drain := make(chan int, 1), make(chan struct{})
+			release := sync.OnceFunc(func() { close(drain) })
+			defer release()
+			follower.successor = blockingRead(b.ctx, "search_reduce", 1, reducing, drain)
+			merged := make(chan int, 1)
+			patch := mockey.Mock(scanMergedSegment).To(func(_ context.Context, members []*stageTask) ([]error, error) {
+				s.mu.Lock()
+				if expired {
+					// Delay the timer notification until after the worker checks the budget.
+					b.queueExpires = time.Now()
+				}
+				s.mu.Unlock()
+				merged <- len(members)
+				return nil, nil
+			}).Build()
+			defer patch.UnPatch()
+			require.NoError(t, b.submit([]*stageRequest{follower, other}))
+			unblock()
+			require.Equal(t, 2, receive(t, merged))
+			if expired {
+				select {
+				case <-reducing:
+					t.Fatal("expired follower claimed the slot")
+				case <-b.run.done:
+				case <-time.After(5 * time.Second):
+					t.Fatal("follower did not terminate")
+				}
+				require.ErrorIs(t, b.run.err, merr.ErrServiceTooManyRequests)
+				awaitDepth(t, s, 0)
+				return
+			}
+			receive(t, reducing)
+			s.mu.Lock()
+			timer, expires, pending := b.queueTimer, b.queueExpires, other.entries[0].queued
+			s.mu.Unlock()
+			require.True(t, pending)
+			require.Nil(t, timer)
+			require.True(t, expires.IsZero())
+			release()
+			receive(t, b.run.done)
+			require.NoError(t, b.run.err)
+		})
+	}
+}

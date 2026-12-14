@@ -153,6 +153,15 @@ func (h *SQHandle) advanceLocked(e *stageTask, elapsed time.Duration, err error)
 		return nil
 	}
 
+	// A merged follower may inherit the slot with other initial scans still
+	// queued. Check its budget while cancellation can still retire the old
+	// stage safely, before installing the unpublished successor.
+	if r.successor != nil && !h.queueExpires.IsZero() {
+		h.checkExpiredLocked(time.Now())
+		if h.run.err != nil {
+			return nil
+		}
+	}
 	h.recordLocked(r)
 	if next := r.successor; next != nil {
 		next.owner, next.branch, next.release = h, r.branch, r.release
