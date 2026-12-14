@@ -29,11 +29,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/samber/lo"
-
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
-	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/logutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -74,11 +71,7 @@ type loadAdmission struct {
 }
 
 func (r *loadAdmission) Release() {
-	r.once.Do(func() {
-		if r.pacer != nil {
-			r.pacer.release(r)
-		}
-	})
+	r.once.Do(func() { r.pacer.release(r) })
 }
 
 // Saturation must reject an overflowing estimate rather than wrap below a limit.
@@ -138,12 +131,8 @@ func (p *segmentLoadPacer) release(r *loadAdmission) {
 // Admit checks capacity and registers one admission without a Go wait queue.
 // Estimation and metadata I/O complete before acquiring p.mu.
 // Tiered cache admission retains its existing bounded wait outside p.mu.
-func (p *segmentLoadPacer) Admit(ctx context.Context, duf *diskUsageFetcher, loadingUsage *ResourceUsage, maxSegmentSize uint64, infos ...*querypb.SegmentLoadInfo) (_ *loadAdmission, err error) {
-	if len(infos) == 0 {
-		return &loadAdmission{}, nil
-	}
-	segmentIDs := lo.Map(infos, func(info *querypb.SegmentLoadInfo, _ int) int64 { return info.GetSegmentID() })
-	logger := mlog.With(mlog.Int64s("segmentIDs", segmentIDs))
+func (p *segmentLoadPacer) Admit(ctx context.Context, duf *diskUsageFetcher, segmentID int64, loadingUsage *ResourceUsage) (_ *loadAdmission, err error) {
+	logger := mlog.With(mlog.FieldSegmentID(segmentID))
 	demand := loadDemand{
 		fixed:  LoadResource{MemorySize: loadingUsage.MemorySize, DiskSize: loadingUsage.DiskSize},
 		shared: loadingUsage.SharedOverhead,
@@ -192,8 +181,7 @@ func (p *segmentLoadPacer) Admit(ctx context.Context, duf *diskUsageFetcher, loa
 	}
 
 	if tieredEvictionEnabled && !reservedLoadingResource {
-		memUsage := physicalMemoryUsage + p.reserved.MemorySize
-		diskUsage := uint64(physicalDiskUsage) + p.reserved.DiskSize
+		memUsage, diskUsage := current.MemorySize, current.DiskSize
 		return nil, merr.WrapErrSegmentRequestResourceFailed("memory/disk",
 			fmt.Sprintf("failed to reserve loading resource from caching layer, predictMemUsage = %v MB, predictDiskUsage = %v MB, memUsage = %v MB, diskUsage = %v MB, memoryThresholdFactor = %f, diskThresholdFactor = %f",
 				logutil.ToMB(float64(memUsage+resource.MemorySize)),
@@ -215,7 +203,7 @@ func (p *segmentLoadPacer) Admit(ctx context.Context, duf *diskUsageFetcher, loa
 	next.limits.DiskSize = max(next.limits.DiskSize, limit.DiskSize)
 	next.active++
 	total := next.total.peak(next.limits)
-	if err := p.checkLoadingResource(ctx, logger, loadingUsage, maxSegmentSize, totalMemory, physicalMemoryUsage, physicalDiskUsage, tieredEvictionEnabled, total); err != nil {
+	if err := p.checkLoadingResource(ctx, logger, loadingUsage, totalMemory, physicalMemoryUsage, physicalDiskUsage, tieredEvictionEnabled, total); err != nil {
 		return nil, err
 	}
 
@@ -239,7 +227,6 @@ func (p *segmentLoadPacer) checkLoadingResource(
 	ctx context.Context,
 	logger *mlog.Logger,
 	loadingUsage *ResourceUsage,
-	maxSegmentSize uint64,
 	totalMem uint64,
 	memUsage uint64,
 	localDiskUsage int64,
@@ -258,7 +245,7 @@ func (p *segmentLoadPacer) checkLoadingResource(
 	predictMemUsage, predictDiskUsage := predicted.MemorySize, predicted.DiskSize
 
 	logger.Debug(ctx, "predict memory and disk usage while loading (in MiB)",
-		mlog.Float64("maxSegmentSize(MB)", logutil.ToMB(float64(maxSegmentSize))),
+		mlog.Float64("maxSegmentSize(MB)", logutil.ToMB(float64(loadingUsage.MemorySize))),
 		mlog.Float64("committedMemSize(MB)", logutil.ToMB(float64(p.reserved.MemorySize))),
 		mlog.Float64("memLimit(MB)", logutil.ToMB(float64(totalMem))),
 		mlog.Float64("memUsage(MB)", logutil.ToMB(float64(memUsage))),
@@ -274,7 +261,7 @@ func (p *segmentLoadPacer) checkLoadingResource(
 		if predictMemUsage > uint64(float64(totalMem)*paramtable.Get().QueryNodeCfg.OverloadedMemoryThresholdPercentage.GetAsFloat()) {
 			mlog.Warn(ctx, "load segment failed, OOM if load",
 				mlog.String("resourceType", "Memory"),
-				mlog.Float64("maxSegmentSizeMB", logutil.ToMB(float64(maxSegmentSize))),
+				mlog.Float64("maxSegmentSizeMB", logutil.ToMB(float64(loadingUsage.MemorySize))),
 				mlog.Float64("memUsageMB", logutil.ToMB(float64(memUsage))),
 				mlog.Float64("predictMemUsageMB", logutil.ToMB(float64(predictMemUsage))),
 				mlog.Float64("totalMemMB", logutil.ToMB(float64(totalMem))),

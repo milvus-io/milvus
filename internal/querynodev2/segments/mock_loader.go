@@ -371,16 +371,9 @@ func (_c *MockLoader_PrepareReadState_Call) RunAndReturn(run func(context.Contex
 	return _c
 }
 
-// ReserveAncillaryLoadResourceWithSchema provides a mock function with given fields: ctx, schema, infos
-func (_m *MockLoader) ReserveAncillaryLoadResourceWithSchema(ctx context.Context, schema *schemapb.CollectionSchema, infos ...*querypb.SegmentLoadInfo) (LoadResourceReservation, error) {
-	_va := make([]interface{}, len(infos))
-	for _i := range infos {
-		_va[_i] = infos[_i]
-	}
-	var _ca []interface{}
-	_ca = append(_ca, ctx, schema)
-	_ca = append(_ca, _va...)
-	ret := _m.Called(_ca...)
+// ReserveAncillaryLoadResourceWithSchema provides a mock function with given fields: ctx, schema, info
+func (_m *MockLoader) ReserveAncillaryLoadResourceWithSchema(ctx context.Context, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) (LoadResourceReservation, error) {
+	ret := _m.Called(ctx, schema, info)
 
 	if len(ret) == 0 {
 		panic("no return value specified for ReserveAncillaryLoadResourceWithSchema")
@@ -388,19 +381,19 @@ func (_m *MockLoader) ReserveAncillaryLoadResourceWithSchema(ctx context.Context
 
 	var r0 LoadResourceReservation
 	var r1 error
-	if rf, ok := ret.Get(0).(func(context.Context, *schemapb.CollectionSchema, ...*querypb.SegmentLoadInfo) (LoadResourceReservation, error)); ok {
-		return rf(ctx, schema, infos...)
+	if rf, ok := ret.Get(0).(func(context.Context, *schemapb.CollectionSchema, *querypb.SegmentLoadInfo) (LoadResourceReservation, error)); ok {
+		return rf(ctx, schema, info)
 	}
-	if rf, ok := ret.Get(0).(func(context.Context, *schemapb.CollectionSchema, ...*querypb.SegmentLoadInfo) LoadResourceReservation); ok {
-		r0 = rf(ctx, schema, infos...)
+	if rf, ok := ret.Get(0).(func(context.Context, *schemapb.CollectionSchema, *querypb.SegmentLoadInfo) LoadResourceReservation); ok {
+		r0 = rf(ctx, schema, info)
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).(LoadResourceReservation)
 		}
 	}
 
-	if rf, ok := ret.Get(1).(func(context.Context, *schemapb.CollectionSchema, ...*querypb.SegmentLoadInfo) error); ok {
-		r1 = rf(ctx, schema, infos...)
+	if rf, ok := ret.Get(1).(func(context.Context, *schemapb.CollectionSchema, *querypb.SegmentLoadInfo) error); ok {
+		r1 = rf(ctx, schema, info)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -416,21 +409,14 @@ type MockLoader_ReserveAncillaryLoadResourceWithSchema_Call struct {
 // ReserveAncillaryLoadResourceWithSchema is a helper method to define mock.On call
 //   - ctx context.Context
 //   - schema *schemapb.CollectionSchema
-//   - infos ...*querypb.SegmentLoadInfo
-func (_e *MockLoader_Expecter) ReserveAncillaryLoadResourceWithSchema(ctx interface{}, schema interface{}, infos ...interface{}) *MockLoader_ReserveAncillaryLoadResourceWithSchema_Call {
-	return &MockLoader_ReserveAncillaryLoadResourceWithSchema_Call{Call: _e.mock.On("ReserveAncillaryLoadResourceWithSchema",
-		append([]interface{}{ctx, schema}, infos...)...)}
+//   - info *querypb.SegmentLoadInfo
+func (_e *MockLoader_Expecter) ReserveAncillaryLoadResourceWithSchema(ctx interface{}, schema interface{}, info interface{}) *MockLoader_ReserveAncillaryLoadResourceWithSchema_Call {
+	return &MockLoader_ReserveAncillaryLoadResourceWithSchema_Call{Call: _e.mock.On("ReserveAncillaryLoadResourceWithSchema", ctx, schema, info)}
 }
 
-func (_c *MockLoader_ReserveAncillaryLoadResourceWithSchema_Call) Run(run func(ctx context.Context, schema *schemapb.CollectionSchema, infos ...*querypb.SegmentLoadInfo)) *MockLoader_ReserveAncillaryLoadResourceWithSchema_Call {
+func (_c *MockLoader_ReserveAncillaryLoadResourceWithSchema_Call) Run(run func(ctx context.Context, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo)) *MockLoader_ReserveAncillaryLoadResourceWithSchema_Call {
 	_c.Call.Run(func(args mock.Arguments) {
-		variadicArgs := make([]*querypb.SegmentLoadInfo, len(args)-2)
-		for i, a := range args[2:] {
-			if a != nil {
-				variadicArgs[i] = a.(*querypb.SegmentLoadInfo)
-			}
-		}
-		run(args[0].(context.Context), args[1].(*schemapb.CollectionSchema), variadicArgs...)
+		run(args[0].(context.Context), args[1].(*schemapb.CollectionSchema), args[2].(*querypb.SegmentLoadInfo))
 	})
 	return _c
 }
@@ -440,7 +426,7 @@ func (_c *MockLoader_ReserveAncillaryLoadResourceWithSchema_Call) Return(_a0 Loa
 	return _c
 }
 
-func (_c *MockLoader_ReserveAncillaryLoadResourceWithSchema_Call) RunAndReturn(run func(context.Context, *schemapb.CollectionSchema, ...*querypb.SegmentLoadInfo) (LoadResourceReservation, error)) *MockLoader_ReserveAncillaryLoadResourceWithSchema_Call {
+func (_c *MockLoader_ReserveAncillaryLoadResourceWithSchema_Call) RunAndReturn(run func(context.Context, *schemapb.CollectionSchema, *querypb.SegmentLoadInfo) (LoadResourceReservation, error)) *MockLoader_ReserveAncillaryLoadResourceWithSchema_Call {
 	_c.Call.Return(run)
 	return _c
 }

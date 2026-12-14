@@ -53,7 +53,7 @@ func TestSegmentLoadPacerSharedAdmissionAndRelease(t *testing.T) {
 			for i := 0; i < 2; i++ {
 				usage := profileUsage(110, 400)
 				usage.DiskSize = 10
-				result, err := loader.admitEstimatedLoad(context.Background(), usage, usage.MemorySize, &querypb.SegmentLoadInfo{SegmentID: int64(i + 1)})
+				result, err := loader.pacer.Admit(context.Background(), loader.duf, int64(i+1), usage)
 				require.NoError(t, err)
 				admissions = append(admissions, result)
 				// Admission owns a copy; changing/freeing a plan must not change accounting.
@@ -61,7 +61,7 @@ func TestSegmentLoadPacerSharedAdmissionAndRelease(t *testing.T) {
 			}
 			require.Equal(t, LoadResource{MemorySize: 720, DiskSize: 20}, loader.pacer.reserved)
 			usage := profileUsage(210, 400)
-			_, err := loader.admitEstimatedLoad(context.Background(), usage, usage.MemorySize, &querypb.SegmentLoadInfo{SegmentID: 3})
+			_, err := loader.pacer.Admit(context.Background(), loader.duf, 3, usage)
 			require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
 			require.Equal(t, 2, loader.pacer.ledger.active)
 			require.Equal(t, LoadResource{MemorySize: 720, DiskSize: 20}, loader.pacer.reserved)
@@ -79,7 +79,7 @@ func TestSegmentLoadPacerSharedAdmissionAndRelease(t *testing.T) {
 func TestSegmentLoadPacerLargestTaskReleaseAndLegacyCosts(t *testing.T) {
 	loader := newResourceTestLoader(t, false)
 	admit := func(usage *ResourceUsage) *loadAdmission {
-		result, err := loader.admitEstimatedLoad(context.Background(), usage, usage.MemorySize, &querypb.SegmentLoadInfo{SegmentID: 1})
+		result, err := loader.pacer.Admit(context.Background(), loader.duf, 1, usage)
 		require.NoError(t, err)
 		return result
 	}
@@ -105,10 +105,10 @@ func TestSegmentLoadPacerRetainsLargerLimitsUntilIdle(t *testing.T) {
 	loader := newResourceTestLoader(t, false)
 	limit := mockSharedLimit(t, 200)
 	usage := profileUsage(10, 1000)
-	a, err := loader.admitEstimatedLoad(context.Background(), usage, usage.MemorySize, &querypb.SegmentLoadInfo{SegmentID: 1})
+	a, err := loader.pacer.Admit(context.Background(), loader.duf, 1, usage)
 	require.NoError(t, err)
 	limit.MemorySize = 400
-	b, err := loader.admitEstimatedLoad(context.Background(), usage, usage.MemorySize, &querypb.SegmentLoadInfo{SegmentID: 2})
+	b, err := loader.pacer.Admit(context.Background(), loader.duf, 2, usage)
 	require.NoError(t, err)
 	require.EqualValues(t, 420, loader.pacer.reserved.MemorySize)
 	b.Release()
@@ -118,14 +118,14 @@ func TestSegmentLoadPacerRetainsLargerLimitsUntilIdle(t *testing.T) {
 	require.Zero(t, loader.pacer.ledger.limits)
 }
 
-func TestSegmentLoadPacerBatchCapsMemoryAndDisk(t *testing.T) {
+func TestSegmentLoadPacerCapsMemoryAndDisk(t *testing.T) {
 	loader := newResourceTestLoader(t, false)
 	limit := mockSharedLimit(t, 500)
 	limit.DiskSize = 25
 	usage := profileUsage(200, 800)
 	usage.DiskSize = 50
 	usage.SharedOverhead.DiskSize = 40
-	result, err := loader.admitEstimatedLoad(context.Background(), usage, usage.MemorySize, &querypb.SegmentLoadInfo{SegmentID: 1}, &querypb.SegmentLoadInfo{SegmentID: 2})
+	result, err := loader.pacer.Admit(context.Background(), loader.duf, 1, usage)
 	require.NoError(t, err)
 	require.EqualValues(t, 700, loader.pacer.reserved.MemorySize)
 	require.EqualValues(t, 75, loader.pacer.reserved.DiskSize)
@@ -165,7 +165,7 @@ func TestSegmentLoadPacerConcurrentSharedAdmissions(t *testing.T) {
 		go func() {
 			defer workers.Done()
 			usage := profileUsage(100, 400)
-			result, err := loader.admitEstimatedLoad(context.Background(), usage, usage.MemorySize, &querypb.SegmentLoadInfo{SegmentID: 1})
+			result, err := loader.pacer.Admit(context.Background(), loader.duf, 1, usage)
 			if err != nil {
 				failures <- err
 				return
@@ -196,10 +196,10 @@ func TestSegmentLoadPacerRejectsDemandOverflow(t *testing.T) {
 	mockSharedLimit(t, 100)
 	usage := profileUsage(1, ^uint64(0))
 	info := &querypb.SegmentLoadInfo{SegmentID: 1}
-	a, err := loader.admitEstimatedLoad(context.Background(), usage, usage.MemorySize, info)
+	a, err := loader.pacer.Admit(context.Background(), loader.duf, info.GetSegmentID(), usage)
 	require.NoError(t, err)
 	before := loader.pacer.ledger
-	_, err = loader.admitEstimatedLoad(context.Background(), usage, usage.MemorySize, info)
+	_, err = loader.pacer.Admit(context.Background(), loader.duf, info.GetSegmentID(), usage)
 	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
 	require.Equal(t, before, loader.pacer.ledger)
 	a.Release()

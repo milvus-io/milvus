@@ -98,10 +98,8 @@ type fakeQVResourceLoader struct {
 	err         error
 }
 
-func (l *fakeQVResourceLoader) ReserveAncillaryLoadResourceWithSchema(_ context.Context, _ *schemapb.CollectionSchema, infos ...*querypb.SegmentLoadInfo) (segments.LoadResourceReservation, error) {
-	if len(infos) > 0 {
-		l.info = infos[0]
-	}
+func (l *fakeQVResourceLoader) ReserveAncillaryLoadResourceWithSchema(_ context.Context, _ *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) (segments.LoadResourceReservation, error) {
+	l.info = info
 	return l.reservation, l.err
 }
 

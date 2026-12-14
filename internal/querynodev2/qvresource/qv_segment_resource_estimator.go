@@ -10,7 +10,7 @@ import (
 )
 
 type qvSegmentResourceLoader interface {
-	ReserveAncillaryLoadResourceWithSchema(ctx context.Context, schema *schemapb.CollectionSchema, infos ...*querypb.SegmentLoadInfo) (segments.LoadResourceReservation, error)
+	ReserveAncillaryLoadResourceWithSchema(ctx context.Context, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) (segments.LoadResourceReservation, error)
 }
 
 type queryViewSegmentResourceEstimator struct {

@@ -68,7 +68,7 @@ import (
 type Loader interface {
 	// ReserveAncillaryLoadResourceWithSchema reserves Go companion costs, excluding native plans. The
 	// returned reservation must be released after the load attempt finishes.
-	ReserveAncillaryLoadResourceWithSchema(ctx context.Context, schema *schemapb.CollectionSchema, infos ...*querypb.SegmentLoadInfo) (LoadResourceReservation, error)
+	ReserveAncillaryLoadResourceWithSchema(ctx context.Context, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) (LoadResourceReservation, error)
 
 	// LoadDeltaLogsWithoutResource loads deltalog into the provided segment
 	// when the caller has already reserved loading resources.
@@ -169,21 +169,10 @@ func configureUseTakeForOutput(loadInfo *querypb.SegmentLoadInfo, schema *schema
 	loadInfo.UseTakeForOutput = paramtable.Get().QueryNodeCfg.InternalCollectionUseTakeForOutput.GetAsBool()
 }
 
-// admitEstimatedLoad delegates admission; scheduling and execution stay in the loader.
-func (loader *segmentLoader) admitEstimatedLoad(ctx context.Context, usage *ResourceUsage, maxSegmentSize uint64, infos ...*querypb.SegmentLoadInfo) (*loadAdmission, error) {
-	return loader.pacer.Admit(ctx, loader.duf, usage, maxSegmentSize, infos...)
-}
-
-func (loader *segmentLoader) ReserveAncillaryLoadResourceWithSchema(ctx context.Context, schema *schemapb.CollectionSchema, infos ...*querypb.SegmentLoadInfo) (LoadResourceReservation, error) {
-	usage := &ResourceUsage{}
-	var maxSegmentSize uint64
-	for _, info := range infos {
-		extra := loadresource.EstimateAncillaryLoadingResource(schema, info)
-		total := addLoadResources(LoadResource{MemorySize: usage.MemorySize, DiskSize: usage.DiskSize}, LoadResource{MemorySize: extra.MemoryBytes, DiskSize: extra.DiskBytes})
-		usage.MemorySize, usage.DiskSize = total.MemorySize, total.DiskSize
-		maxSegmentSize = max(maxSegmentSize, extra.MemoryBytes)
-	}
-	admission, err := loader.admitEstimatedLoad(ctx, usage, maxSegmentSize, infos...)
+func (loader *segmentLoader) ReserveAncillaryLoadResourceWithSchema(ctx context.Context, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) (LoadResourceReservation, error) {
+	extra := loadresource.EstimateAncillaryLoadingResource(schema, info)
+	usage := &ResourceUsage{MemorySize: extra.MemoryBytes, DiskSize: extra.DiskBytes}
+	admission, err := loader.pacer.Admit(ctx, loader.duf, info.GetSegmentID(), usage)
 	if err != nil {
 		return nil, err
 	}
@@ -1306,11 +1295,11 @@ func gpuIndexRequiresGpu(indexParams []*commonpb.KeyValuePair) bool {
 }
 
 func checkSegmentGpuMemSize(fieldGpuMemSizeList []uint64, OverloadedMemoryThresholdPercentage float32) error {
+	if len(fieldGpuMemSizeList) == 0 {
+		return nil
+	}
 	gpuInfos, err := hardware.GetAllGPUMemoryInfo()
 	if err != nil {
-		if len(fieldGpuMemSizeList) == 0 {
-			return nil
-		}
 		return err
 	}
 	var usedGpuMem []uint64
@@ -1382,7 +1371,7 @@ func (loader *segmentLoader) admitNativePlan(ctx context.Context, schema *schema
 	}
 	usage := &ResourceUsage{MemorySize: plan.NativeLoading.MemoryBytes, DiskSize: plan.NativeLoading.DiskBytes, MmapFieldCount: plan.NativeLoading.MmapFieldCount, FieldGpuMemorySize: gpu}
 	usage.SharedOverhead = plan.SharedOverhead
-	return loader.admitEstimatedLoad(ctx, usage, usage.MemorySize, info)
+	return loader.pacer.Admit(ctx, loader.duf, info.GetSegmentID(), usage)
 }
 
 // PrepareReadState keeps native reservations until failed private state is destroyed.
