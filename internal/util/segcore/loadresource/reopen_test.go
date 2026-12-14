@@ -63,17 +63,61 @@ func TestReopenPhysicalReads(t *testing.T) {
 		}},
 	}}
 	check(ReopenActions{Groups: [][]int64{{100, 101}}}, 174, 0, false)
-	check(ReopenActions{Groups: [][]int64{{100, 101}, {100, 101}}}, 324, 0, false)
+	// An eager read and multiple lazy projections share one group charge.
+	check(ReopenActions{Groups: [][]int64{{100, 101}, {101, 100}, {100, 101}}}, 174, 0, false)
+	check(ReopenActions{Groups: [][]int64{{102}, {100, 101}, {102}, {101, 100}}}, 4270, 4096, false)
+	require.Equal(t, []int64{101, 100}, group.FieldIds)
+	check(ReopenActions{Groups: [][]int64{{100, 101}, {999}}}, 0, 0, true)
 	check(ReopenActions{Groups: [][]int64{{100}}}, 0, 0, true)
 	check(ReopenActions{Groups: [][]int64{{}}}, 0, 0, true)
 	group.MemorySize = 0
 	check(ReopenActions{Groups: [][]int64{{100, 101}}}, 0, 0, true)
 	group.MemorySize = 50
-	info.Stats.LoadResource.ColumnGroups[0] = group
-	check(ReopenActions{Groups: [][]int64{{100, 101}}}, 0, 0, true)
+	info.Stats.LoadResource.ColumnGroups[0] = &datapb.ColumnGroupStatistics{GroupId: 99, FieldIds: []int64{100, 101}, MemorySize: 70}
+	check(ReopenActions{Groups: [][]int64{{101, 100}, {100, 101}}}, 0, 0, true)
 	require.False(t, addPeak(&SegmentResourceUsage{MemoryBytes: math.MaxUint64}, 1, 0))
 	require.False(t, chargeReopenColumn(&SegmentResourceUsage{}, schema, &datapb.FieldBinlog{FieldID: 888, Binlogs: large.Binlogs}, opts))
 	require.False(t, chargeReopenColumn(&SegmentResourceUsage{}, schema, &datapb.FieldBinlog{FieldID: 100, Binlogs: []*datapb.Binlog{{}}}, opts))
+}
+
+func TestReopenSystemColumnMmap(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, DataType: schemapb.DataType_Int64},
+		{FieldID: 101, DataType: schemapb.DataType_FloatVector},
+	}}
+	for _, tc := range []struct {
+		name           string
+		fields         []int64
+		scalar, vector bool
+		memory, disk   uint64
+	}{
+		{"row ID mapped", []int64{common.RowIDField}, true, false, 64, 64},
+		{"timestamp mapped", []int64{common.TimeStampField}, true, false, 96, 64},
+		{"system mapped", []int64{common.RowIDField, common.TimeStampField}, true, false, 96, 64},
+		{"system heap", []int64{common.RowIDField, common.TimeStampField}, false, true, 160, 0},
+		{"mixed scalar", []int64{common.RowIDField, 100}, true, false, 128, 64},
+		{"mixed vector on heap", []int64{101, common.TimeStampField}, true, false, 160, 64},
+		{"mixed vector mapped", []int64{common.TimeStampField, 101}, false, true, 160, 64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			options := SegmentLoadingEstimateOptions{MmapScalarField: tc.scalar, MmapVectorField: tc.vector}
+			v2 := &querypb.SegmentLoadInfo{StorageVersion: storage.StorageV2, BinlogPaths: []*datapb.FieldBinlog{{
+				FieldID: 20, ChildFields: tc.fields, Binlogs: []*datapb.Binlog{{EntriesNum: 4, MemorySize: 64}},
+			}}}
+			v3 := &querypb.SegmentLoadInfo{StorageVersion: storage.StorageV3, ManifestPath: "manifest", NumOfRows: 4, Stats: &datapb.Statistics{
+				LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{{GroupId: 45, FieldIds: tc.fields, MemorySize: 64}}},
+			}}
+			check := func(info *querypb.SegmentLoadInfo, actions ReopenActions) {
+				t.Helper()
+				usage, reason, err := EstimateReopenResource(t.Context(), schema, info, actions, options, nil)
+				require.NoError(t, err)
+				require.Empty(t, reason)
+				require.Equal(t, SegmentResourceUsage{MemoryBytes: tc.memory, DiskBytes: tc.disk}, usage)
+			}
+			check(v2, ReopenActions{Binlogs: []int64{20}})
+			check(v3, ReopenActions{Groups: [][]int64{tc.fields, tc.fields}})
+		})
+	}
 }
 
 func TestReopenReplacementPeak(t *testing.T) {
@@ -96,6 +140,17 @@ func TestReopenReplacementPeak(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, reason)
 		require.Equal(t, SegmentResourceUsage{MemoryBytes: 500, DiskBytes: 120, FieldGPUMemoryBytes: []uint64{500}}, usage)
+		info.StorageVersion = storage.StorageV3
+		info.ManifestPath = "manifest"
+		info.Stats = &datapb.Statistics{DeltaBinlogSize: 12, LoadResource: &datapb.LoadResourceStatistics{
+			ColumnGroups: []*datapb.ColumnGroupStatistics{{FieldIds: []int64{101}, MemorySize: 50}},
+		}}
+		actions.Groups = [][]int64{{101}, {101}}
+		usage, reason, err = run()
+		require.NoError(t, err)
+		require.Empty(t, reason)
+		// The group contributes 100 bytes, the index 500, and delete replay 24.
+		require.Equal(t, SegmentResourceUsage{MemoryBytes: 624, DiskBytes: 120, FieldGPUMemoryBytes: []uint64{500}}, usage)
 		failure = merr.ErrServiceNotReady
 		_, _, err = run()
 		require.ErrorIs(t, err, failure)

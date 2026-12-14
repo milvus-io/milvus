@@ -5,10 +5,12 @@ import (
 	"path"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/apache/arrow/go/v17/arrow/memory"
+	"github.com/bytedance/mockey"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
@@ -21,6 +23,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/internal/util/cgo"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
@@ -665,6 +668,33 @@ func TestSealedLoadAndReopenUsePreparedManifest(t *testing.T) {
 				require.Positive(t, sourceBytes)
 				require.Equal(t, before+tc.reads, readCount(t, "manifest_reopen"))
 				assertEqualCount(t, collection, read, 5)
+			})
+			t.Run("planning deadline", func(t *testing.T) {
+				req := &segcore.ReopenRequest{Collection: collection, LoadInfo: info, LoadFields: []int64{100}}
+				req.Admit = func(loadresource.ReopenActions) error {
+					t.Fatal("canceled planning reached admission")
+					return nil
+				}
+				expired, stop := context.WithDeadline(tc.ctx, time.Now().Add(-time.Second))
+				defer stop()
+				require.ErrorIs(t, read.Reopen(expired, req), context.DeadlineExceeded)
+
+				ctx, cancel := context.WithTimeout(tc.ctx, time.Hour)
+				defer cancel()
+				want, _ := ctx.Deadline()
+				var got time.Time
+				var async func(context.Context, cgo.CGOAsyncFunction, ...cgo.Opt) cgo.Future
+				// Observe the real planning future without waiting for a timeout.
+				// Cancel after it completes but before the plan can be admitted.
+				defer mockey.Mock(cgo.Async).Origin(&async).To(func(ctx context.Context, f cgo.CGOAsyncFunction, opts ...cgo.Opt) cgo.Future {
+					future := async(ctx, f, opts...)
+					got, _ = future.Context().Deadline()
+					future.BlockUntilReady()
+					cancel()
+					return future
+				}).Build().UnPatch()
+				require.ErrorIs(t, read.Reopen(ctx, req), context.Canceled)
+				require.Equal(t, want, got)
 			})
 			t.Run("planned", func(t *testing.T) {
 				var plannedBytes uint64

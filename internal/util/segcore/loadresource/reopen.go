@@ -108,6 +108,9 @@ func EstimateReopenResource(ctx context.Context, schema *schemapb.CollectionSche
 			slices.Sort(log.GetChildFields())
 		}
 	}
+	// Eager and per-field lazy actions can describe the same physical group.
+	// Only deduplicate after resolving an unambiguous target statistics entry.
+	chargedGroups := make(map[*datapb.FieldBinlog]struct{})
 	for _, fields := range actions.Groups {
 		var match *datapb.FieldBinlog
 		if len(fields) == 0 {
@@ -125,9 +128,13 @@ func EstimateReopenResource(ctx context.Context, schema *schemapb.CollectionSche
 		if len(logs) == 0 || (match != nil && !hasReopenSizes(match)) {
 			return SegmentResourceUsage{}, "missing column group size", nil
 		}
+		if _, charged := chargedGroups[match]; charged {
+			continue
+		}
 		if !chargeReopenColumn(&usage, schema, match, options) {
 			return SegmentResourceUsage{}, "unknown column group size", nil
 		}
+		chargedGroups[match] = struct{}{}
 	}
 	// QueryView replays historical deltas even on metadata-only transitions.
 	for _, delta := range deltas {
@@ -173,12 +180,14 @@ func chargeReopenColumn(usage *SegmentResourceUsage, schema *schemapb.Collection
 		fields = []int64{log.GetFieldID()}
 	}
 	var mmap, heap, timestamp, variable bool
+	var systemFields, userFields bool
 	for _, id := range fields {
 		if id == common.TimeStampField || id == common.RowIDField {
 			timestamp = timestamp || id == common.TimeStampField
-			heap = true
+			systemFields = true
 			continue
 		}
+		userFields = true
 		field := typeutil.GetFieldByID(schema, id)
 		if field == nil || field.GetDataType() == schemapb.DataType_Geometry {
 			return false
@@ -187,6 +196,12 @@ func chargeReopenColumn(usage *SegmentResourceUsage, schema *schemapb.Collection
 		mmap = mmap || mapped
 		heap = heap || !mapped
 		variable = variable || doubleMemoryDataType(field.GetDataType())
+	}
+	if systemFields {
+		// System columns follow scalar mmap. In a mixed group the native
+		// projections can have different policies, so retain the heap margin.
+		mmap = mmap || options.MmapScalarField
+		heap = heap || userFields || !options.MmapScalarField
 	}
 	for _, binlog := range log.GetBinlogs() {
 		if binlog.GetMemorySize() <= 0 || (timestamp && binlog.GetEntriesNum() <= 0) {
