@@ -65,7 +65,7 @@ func TestQueryNodeLoadConfigPublishesNativeLimits(t *testing.T) {
 	enabledKey := pt.QueryNodeCfg.LoadAsyncReadEnabled.Key
 	bytesKey := pt.QueryNodeCfg.LoadTransientBudgetBytes.Key
 	slotsKey := pt.QueryNodeCfg.LoadAdmissionSlots.Key
-	cpuSlots := int64(10 * hardware.GetCPUNum())
+	cpuSlots := int64(20 * hardware.GetCPUNum())
 	expect := func(wantBytes, wantSlots int64) {
 		t.Helper()
 		gotBytes, gotSlots := nativeLoadAdmissionLimits(t)
@@ -215,7 +215,7 @@ func TestQueryNodeLoadConfigInvalidLimitsStayBounded(t *testing.T) {
 		require.NoError(t, pt.Save(pt.QueryNodeCfg.LoadAsyncReadEnabled.Key, enabled))
 		bytes, slots := nativeLoadAdmissionLimits(t)
 		assert.EqualValues(t, paramtable.DefaultLoadTransientBudgetBytes, bytes)
-		assert.EqualValues(t, 10*hardware.GetCPUNum(), slots)
+		assert.EqualValues(t, 20*hardware.GetCPUNum(), slots)
 	}
 }
 

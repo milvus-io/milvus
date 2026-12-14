@@ -1082,9 +1082,9 @@ func TestComponentParam(t *testing.T) {
 
 		assert.False(t, Params.LoadAdmissionSlots.Export)
 		defer params.Reset(Params.LoadAdmissionSlots.Key)
-		assert.Equal(t, int64(10*hardware.GetCPUNum()), Params.LoadAdmissionSlots.GetAsInt64())
+		assert.Equal(t, int64(20*hardware.GetCPUNum()), Params.LoadAdmissionSlots.GetAsInt64())
 		params.Save(Params.LoadAdmissionSlots.Key, "-1")
-		assert.Equal(t, int64(10*hardware.GetCPUNum()), Params.LoadAdmissionSlots.GetAsInt64())
+		assert.Equal(t, int64(20*hardware.GetCPUNum()), Params.LoadAdmissionSlots.GetAsInt64())
 		params.Save(Params.LoadAdmissionSlots.Key, "16")
 		assert.Equal(t, int64(16), Params.LoadAdmissionSlots.GetAsInt64())
 		params.Save(Params.LoadAdmissionSlots.Key, "0")
