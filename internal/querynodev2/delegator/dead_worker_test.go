@@ -38,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/delegator/deletebuffer"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/grpcclient"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -705,5 +706,244 @@ func TestApplyDelete_StopsRetryingOnConnectionClosing(t *testing.T) {
 		}
 		failed := sd.applyDeleteBatch(context.Background(), 84, worker, []*DeleteData{&delData}, entries, querypb.DataScope_Historical)
 		assert.Empty(t, failed)
+	})
+}
+
+func TestHandleWorkerReadError_ProbesTransportErrorEvenWhenCtxCanceled(t *testing.T) {
+	paramtable.Init()
+	paramtable.SetNodeID(75)
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	// Explicit transport/dial/missing-node errors must still trigger a probe even
+	// when Proxy hedging canceled ctx concurrently.
+	assert.True(t, shouldProbeWorkerOffline(canceledCtx, status.Error(codes.Unavailable, "dial tcp 10.0.0.84:21123: i/o timeout")))
+	assert.True(t, shouldProbeWorkerOffline(canceledCtx, grpcclient.ErrConnect))
+	assert.True(t, shouldProbeWorkerOffline(canceledCtx, merr.WrapErrNodeNotFound(84)))
+	assert.True(t, shouldProbeWorkerOffline(canceledCtx, grpc.ErrClientConnClosing))
+
+	// Pure cancellations and canceled deadline errors must still not probe.
+	assert.False(t, shouldProbeWorkerOffline(canceledCtx, context.Canceled))
+	assert.False(t, shouldProbeWorkerOffline(canceledCtx, status.Error(codes.Canceled, "context canceled")))
+	assert.False(t, shouldProbeWorkerOffline(canceledCtx, context.DeadlineExceeded))
+	assert.False(t, shouldProbeWorkerOffline(canceledCtx, status.Error(codes.DeadlineExceeded, "deadline exceeded")))
+
+	// End-to-end: hedging-canceled read with codes.Unavailable still evicts dead worker 84.
+	var deadStopped atomic.Bool
+	deadWorker := cluster.NewMockWorker(t)
+	deadWorker.EXPECT().IsHealthy().Return(true)
+	deadWorker.EXPECT().Stop().Run(func() { deadStopped.Store(true) }).Once()
+
+	mgr := cluster.NewWorkerManager(
+		func(_ context.Context, nodeID int64) (cluster.Worker, error) {
+			if nodeID == 84 {
+				return deadWorker, nil
+			}
+			return nil, merr.WrapErrNodeNotFound(nodeID)
+		},
+		cluster.WithLocalNodeID(75),
+		cluster.WithSessionChecker(context.Background(), func(_ context.Context, nodeID int64) (bool, error) {
+			return nodeID != 84, nil
+		}, time.Millisecond, time.Second),
+	)
+	_, err := mgr.GetWorker(context.Background(), 84)
+	require.NoError(t, err)
+
+	qv := NewChannelQueryView(nil, map[int64]int64{1: 100}, []int64{10}, 100)
+	dist := NewDistribution("ch-hedge-cancel", qv)
+	dist.AddDistributions(SegmentEntry{SegmentID: 1, PartitionID: 10, NodeID: 84, Version: 1})
+	dist.SyncTargetVersion(&querypb.SyncAction{
+		TargetVersion:         100,
+		SealedInTarget:        []int64{1},
+		SealedSegmentRowCount: map[int64]int64{1: 100},
+	}, []int64{10})
+	require.True(t, dist.Serviceable())
+
+	sd := &shardDelegator{
+		vchannelName:  "ch-hedge-cancel",
+		distribution:  dist,
+		workerManager: mgr,
+	}
+
+	sd.handleWorkerReadError(
+		canceledCtx,
+		querypb.DataScope_Historical,
+		84,
+		status.Error(codes.Unavailable, "connection error: dial tcp 10.0.0.84:21123: i/o timeout"),
+	)
+
+	require.Eventually(t, func() bool {
+		return deadStopped.Load() && !dist.Serviceable()
+	}, 2*time.Second, 5*time.Millisecond)
+	assert.True(t, dist.sealedSegments[1].Offline)
+}
+
+func TestUpdateSchema_HandlesErrConnectAgainstDeadAndLiveWorkers(t *testing.T) {
+	paramtable.Init()
+	paramtable.SetNodeID(75)
+
+	newTestDelegator := func(t *testing.T, mgr cluster.Manager) (*shardDelegator, *distribution, *schemapb.CollectionSchema) {
+		t.Helper()
+		qv := NewChannelQueryView(nil, map[int64]int64{1: 100, 2: 100}, []int64{10}, 100)
+		dist := NewDistribution("ch-update-schema-connect", qv)
+		dist.AddDistributions(
+			SegmentEntry{SegmentID: 1, PartitionID: 10, NodeID: 84, Version: 1},
+			SegmentEntry{SegmentID: 2, PartitionID: 10, NodeID: 85, Version: 1},
+		)
+		dist.SyncTargetVersion(&querypb.SyncAction{
+			TargetVersion:         100,
+			SealedInTarget:        []int64{1, 2},
+			SealedSegmentRowCount: map[int64]int64{1: 100, 2: 100},
+		}, []int64{10})
+		require.True(t, dist.Serviceable())
+
+		oldSchema := &schemapb.CollectionSchema{
+			Name:    "test_col",
+			Version: 1,
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			},
+		}
+		newSchema := &schemapb.CollectionSchema{
+			Name:    "test_col",
+			Version: 2,
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				{FieldID: 101, Name: "extra", DataType: schemapb.DataType_Int64, Nullable: true},
+			},
+		}
+
+		sd := &shardDelegator{
+			collectionID:  1000,
+			vchannelName:  "ch-update-schema-connect",
+			collection:    segments.NewCollectionWithoutSegcoreForTest(1000, oldSchema),
+			distribution:  dist,
+			workerManager: mgr,
+			lifetime:      lifetime.NewLifetime(lifetime.Working),
+		}
+		return sd, dist, newSchema
+	}
+
+	t.Run("dead_worker_err_connect_evicts_and_skips_on_retry", func(t *testing.T) {
+		var deadStopped atomic.Bool
+		var sessionGone atomic.Bool
+		sessionGone.Store(true)
+
+		deadWorker := cluster.NewMockWorker(t)
+		deadWorker.EXPECT().IsHealthy().Return(true)
+		deadWorker.EXPECT().Stop().Run(func() { deadStopped.Store(true) }).Once()
+		deadWorker.EXPECT().UpdateSchema(mock.Anything, mock.AnythingOfType("*querypb.UpdateSchemaRequest")).
+			Return(nil, grpcclient.ErrConnect).Once()
+
+		liveWorker := cluster.NewMockWorker(t)
+		liveWorker.EXPECT().IsHealthy().Return(true)
+		liveWorker.EXPECT().UpdateSchema(mock.Anything, mock.AnythingOfType("*querypb.UpdateSchemaRequest")).
+			Return(merr.Success(), nil).Once()
+
+		localWorker := cluster.NewMockWorker(t)
+		localWorker.EXPECT().IsHealthy().Return(true)
+		localWorker.EXPECT().UpdateSchema(mock.Anything, mock.AnythingOfType("*querypb.UpdateSchemaRequest")).
+			Return(merr.Success(), nil).Once()
+
+		var getWorker84Calls atomic.Int32
+		mgr := cluster.NewWorkerManager(
+			func(_ context.Context, nodeID int64) (cluster.Worker, error) {
+				switch nodeID {
+				case 75:
+					return localWorker, nil
+				case 84:
+					// First lookup returns the cached dead worker (not yet evicted).
+					// After ProbeWorkerOffline evicts it, the retry lookup sees session absent.
+					if getWorker84Calls.Add(1) == 1 {
+						return deadWorker, nil
+					}
+					return nil, merr.WrapErrNodeNotFound(nodeID, "querynode session not found")
+				case 85:
+					return liveWorker, nil
+				default:
+					return nil, merr.WrapErrNodeNotFound(nodeID)
+				}
+			},
+			cluster.WithLocalNodeID(75),
+			cluster.WithSessionChecker(context.Background(), func(_ context.Context, nodeID int64) (bool, error) {
+				if nodeID == 84 && sessionGone.Load() {
+					return false, nil
+				}
+				return true, nil
+			}, time.Millisecond, time.Second),
+		)
+		// Pre-populate cache with deadWorker before UpdateSchema runs.
+		_, err := mgr.GetWorker(context.Background(), 84)
+		require.NoError(t, err)
+
+		sd, dist, newSchema := newTestDelegator(t, mgr)
+		collectionManager := segments.NewMockCollectionManager(t)
+		collectionManager.EXPECT().UpdateSchema(int64(1000), newSchema, uint64(100)).Run(func(int64, *schemapb.CollectionSchema, uint64) {
+			sd.collection = segments.NewCollectionWithoutSegcoreForTest(1000, newSchema)
+		}).Return(nil).Once()
+		sd.collectionManager = collectionManager
+
+		err = sd.UpdateSchema(context.Background(), newSchema, 100)
+		require.NoError(t, err)
+		assert.False(t, dist.Serviceable())
+		assert.True(t, dist.sealedSegments[1].Offline)
+		assert.False(t, dist.sealedSegments[2].Offline)
+		require.Eventually(t, deadStopped.Load, time.Second, time.Millisecond)
+	})
+
+	t.Run("live_worker_transient_err_connect_retries_without_evicting", func(t *testing.T) {
+		var calls atomic.Int32
+		flakyWorker := cluster.NewMockWorker(t)
+		flakyWorker.EXPECT().IsHealthy().Return(true)
+		flakyWorker.EXPECT().UpdateSchema(mock.Anything, mock.AnythingOfType("*querypb.UpdateSchemaRequest")).
+			RunAndReturn(func(_ context.Context, _ *querypb.UpdateSchemaRequest) (*commonpb.Status, error) {
+				if calls.Add(1) == 1 {
+					return nil, grpcclient.ErrConnect
+				}
+				return merr.Success(), nil
+			}).Times(2)
+
+		liveWorker := cluster.NewMockWorker(t)
+		liveWorker.EXPECT().IsHealthy().Return(true)
+		liveWorker.EXPECT().UpdateSchema(mock.Anything, mock.AnythingOfType("*querypb.UpdateSchemaRequest")).
+			Return(merr.Success(), nil).Once()
+
+		localWorker := cluster.NewMockWorker(t)
+		localWorker.EXPECT().IsHealthy().Return(true)
+		localWorker.EXPECT().UpdateSchema(mock.Anything, mock.AnythingOfType("*querypb.UpdateSchemaRequest")).
+			Return(merr.Success(), nil).Once()
+
+		mgr := cluster.NewWorkerManager(
+			func(_ context.Context, nodeID int64) (cluster.Worker, error) {
+				switch nodeID {
+				case 75:
+					return localWorker, nil
+				case 84:
+					return flakyWorker, nil
+				case 85:
+					return liveWorker, nil
+				default:
+					return nil, merr.WrapErrNodeNotFound(nodeID)
+				}
+			},
+			cluster.WithLocalNodeID(75),
+			cluster.WithSessionChecker(context.Background(), func(_ context.Context, _ int64) (bool, error) {
+				return true, nil // session is still alive
+			}, time.Millisecond, time.Second),
+		)
+
+		sd, dist, newSchema := newTestDelegator(t, mgr)
+		collectionManager := segments.NewMockCollectionManager(t)
+		collectionManager.EXPECT().UpdateSchema(int64(1000), newSchema, uint64(100)).Run(func(int64, *schemapb.CollectionSchema, uint64) {
+			sd.collection = segments.NewCollectionWithoutSegcoreForTest(1000, newSchema)
+		}).Return(nil).Once()
+		sd.collectionManager = collectionManager
+
+		err := sd.UpdateSchema(context.Background(), newSchema, 100)
+		require.NoError(t, err)
+		assert.Equal(t, int32(2), calls.Load())
+		assert.True(t, dist.Serviceable())
+		assert.False(t, dist.sealedSegments[1].Offline)
 	})
 }
