@@ -10414,6 +10414,8 @@ ChunkedSegmentSealedImpl::LoadColumnGroups(
         op_ctx, segment_load_info.GetPriority());
     std::vector<folly::SemiFuture<folly::Unit>> load_group_futures;
     load_group_futures.reserve(tasks.size());
+    auto futures_guard = folly::makeGuard(
+        [&load_group_futures]() { storage::DrainFutures(load_group_futures); });
     for (auto& task : tasks) {
         const auto policy =
             task.prepared_policy
@@ -11078,6 +11080,8 @@ ChunkedSegmentSealedImpl::LoadBatchFieldData(
         op_ctx, segment_load_info.GetPriority());
     std::vector<folly::SemiFuture<folly::Unit>> load_field_futures;
     load_field_futures.reserve(field_data_to_load.size());
+    auto futures_guard = folly::makeGuard(
+        [&load_field_futures]() { storage::DrainFutures(load_field_futures); });
 
     for (const auto& [field_id, load_field_data_info] : field_data_to_load) {
         // Create local copies to capture in lambda (C++17 compatible)
