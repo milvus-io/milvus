@@ -637,6 +637,40 @@ TEST_F(SegmentResourceEstimatorTest, DiffInterimEstimateFollowsPlannedBuilds) {
               1000);
 }
 
+TEST_F(SegmentResourceEstimatorTest, SplitV2BinlogSharesOnlyResidency) {
+    proto::cgo::BatchLoadResourceRequest request;
+    auto* input = AddFieldSegment(request, proto::schema::Int64, 1000, 10, 2);
+    auto* pk = input->mutable_schema()->mutable_fields(0);
+    pk->set_name("pk");
+    pk->set_is_primary_key(true);
+    auto* field = input->mutable_schema()->add_fields();
+    field->set_fieldid(101);
+    field->set_name("value");
+    field->set_data_type(proto::schema::Int64);
+    auto* source = input->mutable_fields(0);
+    source->set_fieldid(7);
+    source->add_child_fields(100);
+    source->add_child_fields(101);
+    auto schema = Schema::ParseFrom(input->schema());
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    SegmentLoadInfo target(proto::segcore::SegmentLoadInfo{}, layout);
+    LoadDiff diff;
+    diff.binlogs_to_load.emplace_back(std::vector<FieldId>{FieldId(100)},
+                                      *source);
+    diff.binlogs_to_replace.emplace_back(std::vector<FieldId>{FieldId(101)},
+                                         *source);
+    auto estimate = [&] {
+        return EstimateLoadDiffResources(request, target, diff, layout).profile;
+    };
+    const auto profile = estimate();
+    EXPECT_EQ(profile.added_usage.memory_bytes, 1000);
+    EXPECT_EQ(profile.shared_overhead.memory_bytes, 2000);
+    diff.binlogs_to_replace.front().second.mutable_binlogs(0)->set_log_path(
+        "/must/not/read/other");
+    EXPECT_EQ(estimate().added_usage.memory_bytes, 2000);
+}
+
 TEST_F(SegmentResourceEstimatorTest, InterimProjectionsShareSourceAllowance) {
     for (const bool fallback : {false, true}) {
         proto::cgo::BatchLoadResourceRequest request;

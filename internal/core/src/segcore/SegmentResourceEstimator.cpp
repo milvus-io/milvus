@@ -1155,18 +1155,45 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
     };
     add_indexes(diff.indexes_to_load);
     add_indexes(diff.indexes_to_replace);
-    auto add_binlogs = [&](const auto& entries) {
-        for (const auto& [ids, binlog] : entries) {
-            auto* group = input->add_fields();
-            *group = binlog;
-            group->clear_child_fields();
-            for (const auto id : ids) {
-                group->add_child_fields(id.get());
-            }
+    ProjectionSources projection_sources;
+    auto add_binlog = [&](const auto& entry) {
+        const auto& [ids, binlog] = entry;
+        auto* group = input->add_fields();
+        *group = binlog;
+        group->clear_child_fields();
+        for (const auto id : ids) {
+            group->add_child_fields(id.get());
         }
+        return group;
     };
-    add_binlogs(diff.binlogs_to_load);
-    add_binlogs(diff.binlogs_to_replace);
+    // A V2 descriptor may be split between new and replaced children.
+    // Match the original descriptors before charging disjoint projections.
+    using Binlog = proto::segcore::FieldBinlog;
+    std::unordered_map<int64_t, std::pair<const Binlog*, const Binlog*>> loads;
+    const bool split =
+        input->storage_version() == 2 && !diff.binlogs_to_replace.empty();
+    if (split) {
+        loads.reserve(diff.binlogs_to_load.size());
+    }
+    for (const auto& entry : diff.binlogs_to_load) {
+        auto* group = add_binlog(entry);
+        if (split && entry.second.child_fields_size() > 1) {
+            loads.try_emplace(group->fieldid(), &entry.second, group);
+        }
+    }
+    for (const auto& entry : diff.binlogs_to_replace) {
+        auto* group = add_binlog(entry);
+        const auto it = loads.find(group->fieldid());
+        if (it == loads.end()) {
+            continue;
+        }
+        const auto& [source, loaded] = it->second;
+        if (google::protobuf::util::MessageDifferencer::Equals(*source,
+                                                               entry.second)) {
+            projection_sources[loaded] = {source};
+            projection_sources[group] = {source};
+        }
+    }
 
     // Keep whole-group sizes for each reader. Track descriptor identities so
     // disjoint projections can share their persistent allowance.
@@ -1196,7 +1223,6 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
     bool unknown_has_mmap_setting = false;
     bool unknown_explicit_mmap = false;
     bool unknown_vector = false;
-    ProjectionSources projection_sources;
     auto add_groups = [&](const auto& entries) {
         for (const auto& entry : entries) {
             const auto& [group_id, ids] = entry;
@@ -1488,7 +1514,7 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
                 }
                 continue;
             }
-            // Direct binlogs and synthetic fallbacks have no shared identity.
+            // Unshared binlogs and synthetic fallbacks pay their full size.
             for (const auto& log : group.binlogs()) {
                 interim_bytes = SaturatingAdd(
                     interim_bytes,
