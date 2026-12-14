@@ -508,6 +508,7 @@ func TestAncillaryExternalVectorWarmup(t *testing.T) {
 	for _, tc := range []struct {
 		name             string
 		indexFiles       []string
+		hasArtifact      *bool
 		omitIndex        bool
 		fieldPolicy      string
 		indexPolicy      string
@@ -522,6 +523,8 @@ func TestAncillaryExternalVectorWarmup(t *testing.T) {
 		{name: "collection_enables_sync", fieldPolicy: common.WarmupDisable, indexPolicy: common.WarmupDisable, collectionPolicy: common.WarmupSync, wantRawMemory: true},
 		{name: "collection_enables_async", fieldPolicy: common.WarmupDisable, indexPolicy: common.WarmupDisable, collectionPolicy: common.WarmupAsync, wantRawMemory: true},
 		{name: "no_index_ignores_field_sync", fieldPolicy: common.WarmupSync, indexPolicy: common.WarmupDisable},
+		{name: "artifact_without_paths", hasArtifact: proto.Bool(true), fieldPolicy: common.WarmupDisable, indexPolicy: common.WarmupSync},
+		{name: "explicitly_absent_artifact", hasArtifact: proto.Bool(false), indexFiles: []string{"index"}, fieldPolicy: common.WarmupDisable, indexPolicy: common.WarmupSync, wantRawMemory: true},
 		{name: "usable_index_keeps_field_disabled", indexFiles: []string{"index"}, fieldPolicy: common.WarmupDisable, indexPolicy: common.WarmupSync},
 		{name: "usable_index_keeps_field_sync", indexFiles: []string{"index"}, fieldPolicy: common.WarmupSync, indexPolicy: common.WarmupDisable, wantRawMemory: true},
 		{name: "usable_index_uses_field_default", indexFiles: []string{"index"}, indexPolicy: common.WarmupSync},
@@ -561,7 +564,7 @@ func TestAncillaryExternalVectorWarmup(t *testing.T) {
 			}
 			if !tc.omitIndex {
 				loadInfo.IndexInfos = []*querypb.FieldIndexInfo{{
-					FieldID: 102, IndexFilePaths: tc.indexFiles,
+					FieldID: 102, IndexFilePaths: tc.indexFiles, HasArtifact: tc.hasArtifact,
 					IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}, {Key: common.MetricTypeKey, Value: metric.COSINE}},
 				}}
 			}

@@ -330,7 +330,7 @@ func canSkipExternalRawDataLoading(schema *schemapb.CollectionSchema, indexedFie
 func externalRawDataLoadingCanBeSkipped(schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, options SegmentLoadingEstimateOptions) bool {
 	indexedFields := make(map[int64]struct{}, len(info.GetIndexInfos()))
 	for _, index := range info.GetIndexInfos() {
-		if len(index.GetIndexFilePaths()) != 0 {
+		if hasIndexArtifact(index) {
 			indexedFields[index.GetFieldID()] = struct{}{}
 		}
 	}

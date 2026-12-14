@@ -1247,7 +1247,11 @@ SegmentLoadInfo::ComputeInterimIndexes(
         const bool preload =
             getCacheWarmupPolicy(has_warmup ? warmup : "", true, true, true) !=
             CacheWarmupPolicy::CacheWarmupPolicy_Disable;
-        for (const auto& cg : *GetColumnGroups()) {
+        const auto groups = LoadPlanningMetadata();
+        if (!groups) {
+            return;
+        }
+        for (const auto& cg : *groups) {
             if (!cg) {
                 continue;
             }
