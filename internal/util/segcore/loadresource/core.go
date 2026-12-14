@@ -37,6 +37,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -57,7 +58,7 @@ func estimateCoreResources(ctx context.Context, schemas []*schemapb.CollectionSc
 	defer C.ReleaseProtoLayout(layout)
 	var status C.CStatus
 	if err := run(runner, func() error {
-		status = C.EstimateSegmentResourcesFromSerializedInfo((*C.uint8_t)(unsafe.Pointer(&serialized[0])), C.uint64_t(len(serialized)), layout)
+		status = C.EstimateSegmentResourcesFromSerializedInfo((*C.uint8_t)(unsafe.Pointer(&serialized[0])), C.uint64_t(len(serialized)), C.double(paramtable.Get().QueryNodeCfg.StringJSONMemoryFactor.GetAsFloat()), layout)
 		return nil
 	}); err != nil {
 		return nil, err

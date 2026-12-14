@@ -27,6 +27,7 @@
 CStatus
 EstimateSegmentResourcesFromSerializedInfo(const uint8_t* serialized_request,
                                            uint64_t len,
+                                           double string_json_memory_factor,
                                            ProtoLayoutInterface output) {
     SCOPE_CGO_CALL_METRIC();
     try {
@@ -41,8 +42,8 @@ EstimateSegmentResourcesFromSerializedInfo(const uint8_t* serialized_request,
             "failed to parse resource estimate request");
         milvus::proto::cgo::BatchLoadResourceResponse response;
         response.mutable_segments()->Reserve(request.segments_size());
-        for (const auto& usage :
-             milvus::segcore::EstimateSegmentResources(request)) {
+        for (const auto& usage : milvus::segcore::EstimateSegmentResources(
+                 request, string_json_memory_factor)) {
             auto* segment = response.add_segments();
             segment->set_final_memory_bytes(usage.final_memory_bytes);
             segment->set_final_disk_bytes(usage.final_disk_bytes);

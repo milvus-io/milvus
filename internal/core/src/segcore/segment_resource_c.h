@@ -39,6 +39,12 @@ typedef struct {
     CLoadResourceUsage shared_overhead;
 } CLoadResourceProfile;
 
+typedef struct {
+    double text_index_expansion;
+    double json_stats_expansion;
+    double string_json_memory_factor;
+} CSegmentLoadEstimateOptions;
+
 CStatus
 GetSharedLoadOverheadLimit(CLoadResourceUsage* output);
 
@@ -46,6 +52,7 @@ GetSharedLoadOverheadLimit(CLoadResourceUsage* output);
 CStatus
 EstimateSegmentResourcesFromSerializedInfo(const uint8_t* serialized_request,
                                            uint64_t len,
+                                           double string_json_memory_factor,
                                            ProtoLayoutInterface output);
 
 #ifdef __cplusplus

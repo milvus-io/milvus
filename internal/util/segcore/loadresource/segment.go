@@ -74,6 +74,7 @@ type SegmentLoadingEstimateOptions struct {
 	PreferFieldDataWhenIndexHasRawData bool
 	EnableInterimSegmentIndex          bool
 	TempSegmentIndexFactor             float64
+	StringJSONMemoryFactor             float64
 	ExternalRawDataFactor              float64
 	GrowingMmapEnabled                 bool
 }
@@ -90,6 +91,7 @@ func DefaultSegmentLoadingEstimateOptions() SegmentLoadingEstimateOptions {
 		PreferFieldDataWhenIndexHasRawData: queryNodeCfg.PreferFieldDataWhenIndexHasRawData.GetAsBool(),
 		EnableInterimSegmentIndex:          queryNodeCfg.EnableInterminSegmentIndex.GetAsBool(),
 		TempSegmentIndexFactor:             queryNodeCfg.InterimIndexMemExpandRate.GetAsFloat(),
+		StringJSONMemoryFactor:             queryNodeCfg.StringJSONMemoryFactor.GetAsFloat(),
 		ExternalRawDataFactor:              queryNodeCfg.ExternalCollectionRawDataFactor.GetAsFloat(),
 		GrowingMmapEnabled:                 queryNodeCfg.GrowingMmapEnabled.GetAsBool(),
 	}

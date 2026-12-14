@@ -99,7 +99,8 @@ class SegmentResourceEstimatorTest : public ::testing::Test {
                         LoadDiff diff,
                         const SealedFieldLayoutPtr& layout,
                         double text_expansion = 1,
-                        double json_expansion = 1) {
+                        double json_expansion = 1,
+                        double string_json_factor = 1) {
         const auto& input = request.segments(0);
         auto info = target.GetProto();
         info.set_storageversion(input.storage_version());
@@ -114,13 +115,13 @@ class SegmentResourceEstimatorTest : public ::testing::Test {
             SegmentLoadInfo(std::move(info), layout),
             diff,
             layout,
-            text_expansion,
-            json_expansion);
+            {text_expansion, json_expansion, string_json_factor});
     }
 
     // Exercise reader and writer peaks through the same LoadDiff path as QN.
     std::vector<LoadDiffResourceEstimate>
-    EstimateFieldLoads(const proto::cgo::BatchLoadResourceRequest& batch) {
+    EstimateFieldLoads(const proto::cgo::BatchLoadResourceRequest& batch,
+                       double factor = 1) {
         std::vector<LoadDiffResourceEstimate> result;
         result.reserve(batch.segments_size());
         for (const auto& segment : batch.segments()) {
@@ -160,8 +161,8 @@ class SegmentResourceEstimatorTest : public ::testing::Test {
                 }
                 diff.binlogs_to_load.emplace_back(std::move(ids), group);
             }
-            result.push_back(
-                EstimateFixtureDiff(request, target, diff, layout));
+            result.push_back(EstimateFixtureDiff(
+                request, target, diff, layout, 1, 1, factor));
         }
         return result;
     }
@@ -737,7 +738,7 @@ TEST_F(SegmentResourceEstimatorTest, SplitV2BinlogSharesOnlyResidency) {
     auto* field = input->mutable_schema()->add_fields();
     field->set_fieldid(101);
     field->set_name("value");
-    field->set_data_type(proto::schema::Int64);
+    field->set_data_type(proto::schema::JSON);
     auto* source = input->mutable_fields(0);
     source->set_fieldid(7);
     source->add_child_fields(100);
@@ -757,6 +758,13 @@ TEST_F(SegmentResourceEstimatorTest, SplitV2BinlogSharesOnlyResidency) {
     const auto profile = estimate();
     EXPECT_EQ(profile.added_usage.memory_bytes, 1000);
     EXPECT_EQ(profile.shared_overhead.memory_bytes, 2000);
+    auto expanded = [&] {
+        return EstimateFixtureDiff(request, target, diff, layout, 1, 1, 2)
+            .profile.added_usage.memory_bytes;
+    };
+    EXPECT_EQ(expanded(), 2000);
+    std::swap(diff.binlogs_to_load.front(), diff.binlogs_to_replace.front());
+    EXPECT_EQ(expanded(), 2000);
     diff.binlogs_to_replace.front().second.mutable_binlogs(0)->set_log_path(
         "/must/not/read/other");
     EXPECT_EQ(estimate().added_usage.memory_bytes, 2000);
@@ -1101,6 +1109,7 @@ TEST_F(SegmentResourceEstimatorTest, NegativeIndexSizeRejectedAtCBoundary) {
     const auto status = EstimateSegmentResourcesFromSerializedInfo(
         reinterpret_cast<const uint8_t*>(serialized.data()),
         serialized.size(),
+        1,
         output);
     EXPECT_NE(status.error_code, 0);
     if (status.error_msg != nullptr) {
@@ -1986,6 +1995,22 @@ TEST_F(SegmentResourceEstimatorTest, TimestampIsReportedSeparately) {
     EXPECT_EQ(usage.timestamp_memory_bytes, 80);
 }
 
+TEST_F(SegmentResourceEstimatorTest, StringJSONMemoryFactor) {
+    proto::cgo::BatchLoadResourceRequest request;
+    auto* segment = AddFieldSegment(request, proto::schema::VarChar, 1000);
+    EXPECT_EQ(EstimateSegmentResources(request)[0].final_memory_bytes, 1000);
+    EXPECT_EQ(EstimateSegmentResources(request, 1.5)[0].final_memory_bytes,
+              1500);
+    EXPECT_EQ(
+        EstimateFieldLoads(request, 1.5)[0].profile.added_usage.memory_bytes,
+        1500);
+    segment->set_external_collection(true);
+    EXPECT_EQ(EstimateSegmentResources(request, 1.5)[0].final_memory_bytes,
+              2000);
+    request.set_mmap_scalar_field(true);
+    EXPECT_EQ(EstimateSegmentResources(request, 1.5)[0].final_disk_bytes, 1000);
+}
+
 TEST_F(SegmentResourceEstimatorTest, ExternalLazySkipsOnlyEagerFieldCost) {
     proto::cgo::BatchLoadResourceRequest request;
     auto* segment = AddFieldSegment(request, proto::schema::Int64, 1000);
@@ -2050,6 +2075,7 @@ TEST_F(SegmentResourceEstimatorTest, CBoundaryPreservesVectorIndexParameters) {
         const auto status = EstimateSegmentResourcesFromSerializedInfo(
             reinterpret_cast<const uint8_t*>(serialized.data()),
             serialized.size(),
+            1,
             output);
         EXPECT_EQ(status.error_code, 0)
             << (status.error_msg == nullptr ? "" : status.error_msg);
@@ -2074,7 +2100,7 @@ TEST_F(SegmentResourceEstimatorTest,
     auto* output = CreateProtoLayout();
     const uint8_t invalid[] = {0xff};
     const auto status =
-        EstimateSegmentResourcesFromSerializedInfo(invalid, 1, output);
+        EstimateSegmentResourcesFromSerializedInfo(invalid, 1, 1, output);
     EXPECT_NE(status.error_code, 0);
     free(const_cast<char*>(status.error_msg));
     ReleaseProtoLayout(output);

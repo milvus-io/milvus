@@ -402,11 +402,7 @@ EstimatePreparedSegmentLoad(CSegmentLoadPlan handle,
             milvus::segcore::ChunkedSegmentSealedImpl::PreparedLoadPlan*>(
             handle);
         const auto profile = milvus::segcore::EstimateLoadDiffResources(
-            plan.load_info,
-            plan.diff,
-            plan.fields,
-            options.text_index_expansion,
-            options.json_stats_expansion);
+            plan.load_info, plan.diff, plan.fields, options);
         const auto& result = profile.resources;
         *output = {result.timestamp_memory_bytes,
                    result.interim_index_bytes,

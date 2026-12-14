@@ -93,7 +93,7 @@ TextDocumentCount(const FieldMeta& field, int64_t rows) {
 }
 
 uint64_t
-ExpandIndexBytes(uint64_t bytes, double expansion) {
+ExpandBytes(uint64_t bytes, double expansion) {
     if (!std::isfinite(expansion) || expansion <= 0 || expansion == 1) {
         return bytes;
     }
@@ -131,7 +131,7 @@ EstimateJsonStatsActions(const SegmentLoadInfo& target,
         for (const auto& [id, load] : *actions) {
             const auto& stats = target.GetJsonKeyStatsLogs().at(id.get());
             const auto bytes =
-                ExpandIndexBytes(Nonnegative(stats.memory_size()), expansion);
+                ExpandBytes(Nonnegative(stats.memory_size()), expansion);
             LoadResourceRequest cost{};
             if (load->enable_mmap()) {
                 cost.final_disk_cost = cost.max_disk_cost = bytes;
@@ -174,7 +174,7 @@ EstimateTextIndexActions(const google::protobuf::RepeatedPtrField<
         const auto cost = index::ScalarIndexLoadResource(
             DataType::VARCHAR,
             IndexVersion(0),
-            ExpandIndexBytes(Nonnegative(info->index_size()), expansion),
+            ExpandBytes(Nonnegative(info->index_size()), expansion),
             packed ? packed_params : legacy_params,
             info->enable_mmap(),
             TextDocumentCount(fields[id], rows));
@@ -316,7 +316,7 @@ EstimateTextIndexActions(const google::protobuf::RepeatedPtrField<
             }
         }
         // Keep document and reader overhead per index, even for shared sources.
-        const auto artifact_bytes = ExpandIndexBytes(
+        const auto artifact_bytes = ExpandBytes(
             SaturatingAdd(payload, SaturatingMultiply(docs, sizeof(uint32_t))),
             expansion);
         const auto bitmap_bytes = ((docs + 63) / 64) * sizeof(uint64_t);
@@ -525,6 +525,7 @@ using ProjectionSources =
 
 struct DescriptorResidency {
     uint64_t bytes = 0;
+    bool expanded = false;
     std::unordered_set<int64_t> members;
     std::array<std::unordered_set<int64_t>, 2> charged_fields;
 
@@ -572,10 +573,17 @@ struct DescriptorResidency {
     }
 };
 
+bool
+IsStringOrJSON(DataType type) {
+    return type == DataType::STRING || type == DataType::VARCHAR ||
+           type == DataType::JSON;
+}
+
 struct EstimateOptions {
     bool mmap_scalar;
     bool mmap_vector;
     bool prefer_field_data;
+    double string_json_memory_factor;
 };
 
 Usage
@@ -655,7 +663,7 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
         uint64_t vector_array_fields = 0;
         uint64_t vector_array_min_width = std::numeric_limits<uint64_t>::max();
         bool vector_array_nullable = false;
-        bool external_double_memory = false;
+        bool has_string_or_json = false;
     };
     std::optional<FieldInspection> unknown_inspection;
     std::unordered_map<const proto::segcore::FieldBinlog*, DescriptorResidency>
@@ -702,7 +710,7 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                vector_array_fields,
                vector_array_min_width,
                vector_array_nullable,
-               external_double_memory] = inspection;
+               has_string_or_json] = inspection;
         auto inspect = [&](int64_t field_id) {
             const auto it = fields.find(field_id);
             if (it == fields.end()) {
@@ -726,9 +734,7 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
             has_vector = has_vector || IsVector(field);
             has_timestamp = has_timestamp || field_id == 1;
             const auto type = static_cast<DataType>(field.data_type());
-            external_double_memory =
-                external_double_memory || type == DataType::STRING ||
-                type == DataType::VARCHAR || type == DataType::JSON;
+            has_string_or_json = has_string_or_json || IsStringOrJSON(type);
             if (!profile) {
                 return;
             }
@@ -785,22 +791,33 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                                     : (has_vector ? options.mmap_vector
                                                   : options.mmap_scalar));
         const bool external = input.external_collection();
+        const auto factor = external ? 2.0 : options.string_json_memory_factor;
+        const bool expand =
+            has_string_or_json && factor > 1 && std::isfinite(factor);
         uint64_t persistent_bytes = bytes;
+        uint64_t resident = expand ? ExpandBytes(bytes, factor) : bytes;
         if (projection_sources && !external && !unknown_group_fields) {
             const auto found = projection_sources->find(&group);
             if (found != projection_sources->end()) {
-                persistent_bytes = 0;
+                persistent_bytes = resident = 0;
                 for (const auto* source : found->second) {
-                    auto [it, inserted] =
-                        residency.try_emplace(source, *source);
-                    persistent_bytes = SaturatingAdd(
-                        persistent_bytes, it->second.Charge(group, mmap));
+                    auto& descriptor =
+                        residency.try_emplace(source, *source).first->second;
+                    const auto charge = descriptor.Charge(group, mmap);
+                    persistent_bytes = SaturatingAdd(persistent_bytes, charge);
+                    // The first string projection can follow an integer projection
+                    // that already paid the shared descriptor's base cost.
+                    if (!mmap && expand && (charge || !descriptor.expanded)) {
+                        descriptor.expanded = true;
+                        resident = SaturatingAdd(
+                            resident,
+                            ExpandBytes(descriptor.bytes, factor) -
+                                descriptor.bytes);
+                    }
                 }
+                resident = SaturatingAdd(resident, persistent_bytes);
             }
         }
-        // External sampling retains the previous conservative string/JSON factor.
-        const auto resident = SaturatingMultiply(
-            persistent_bytes, external && external_double_memory ? 2u : 1u);
         if (mmap) {
             usage.mmap_field_count = SaturatingAdd(usage.mmap_field_count, 1u);
         }
@@ -998,12 +1015,14 @@ SharedLoadOverheadLimit() {
 }
 
 std::vector<SegmentResourceUsage>
-EstimateSegmentResources(const proto::cgo::BatchLoadResourceRequest& request) {
+EstimateSegmentResources(const proto::cgo::BatchLoadResourceRequest& request,
+                         double string_json_memory_factor) {
     std::vector<SegmentResourceUsage> result;
     const EstimateOptions options{
         request.mmap_scalar_field(),
         request.mmap_vector_field(),
-        request.prefer_field_data_when_index_has_raw_data()};
+        request.prefer_field_data_when_index_has_raw_data(),
+        string_json_memory_factor};
     result.reserve(request.segments_size());
     for (const auto& input : request.segments()) {
         result.push_back(EstimateSegment(input, options));
@@ -1015,8 +1034,7 @@ LoadDiffResourceEstimate
 EstimateLoadDiffResources(const SegmentLoadInfo& target,
                           const LoadDiff& diff,
                           const SealedFieldLayoutPtr& fields,
-                          double text_index_expansion,
-                          double json_stats_expansion) {
+                          CSegmentLoadEstimateOptions options) {
     const auto [scalar_mmap, vector_mmap] = diff.field_mmap_defaults;
     const auto& metadata = target.GetProto();
     const auto& supplied = metadata.binlog_paths().empty()
@@ -1419,13 +1437,15 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
     LoadDiffResourceEstimate profile;
     auto& result = profile.resources;
     // The diff already selected raw projections, including raw-capable indexes.
-    result =
-        EstimateSegment(input,
-                        {scalar_mmap, vector_mmap, /*prefer_field_data=*/true},
-                        GetRuntimeLimits(input.storage_version()),
-                        &profile.profile,
-                        &projection_sources,
-                        default_cell_bytes);
+    result = EstimateSegment(input,
+                             {scalar_mmap,
+                              vector_mmap,
+                              /*prefer_field_data=*/true,
+                              options.string_json_memory_factor},
+                             GetRuntimeLimits(input.storage_version()),
+                             &profile.profile,
+                             &projection_sources,
+                             default_cell_bytes);
     // The plan already decided which interim indexes need construction.
     std::unordered_set<int64_t> interim_fields;
     for (const auto& ids : diff.interim_indexes_to_build) {
@@ -1479,6 +1499,16 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
             // The aggregated projection accounts for one storage mode; unknown
             // mixed projections need the same byte allowance in the other mode.
             if (aggregated_mmap) {
+                if (options.string_json_memory_factor > 1 &&
+                    std::any_of(unknown_group_fields.begin(),
+                                unknown_group_fields.end(),
+                                [&](auto id) {
+                                    return IsStringOrJSON(
+                                        (*fields)[id].get_data_type());
+                                })) {
+                    unknown_bytes = ExpandBytes(
+                        unknown_bytes, options.string_json_memory_factor);
+                }
                 profile.profile.added_usage.memory_bytes = SaturatingAdd(
                     profile.profile.added_usage.memory_bytes, unknown_bytes);
             } else {
@@ -1502,9 +1532,10 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
                              target.GetNumOfRows(),
                              diff,
                              *fields,
-                             text_index_expansion,
+                             options.text_index_expansion,
                              profile);
-    EstimateJsonStatsActions(target, diff, json_stats_expansion, profile);
+    EstimateJsonStatsActions(
+        target, diff, options.json_stats_expansion, profile);
     return profile;
 }
 

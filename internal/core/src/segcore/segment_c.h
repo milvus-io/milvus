@@ -136,11 +136,6 @@ AsyncPrepareSegmentLoadPlan(CSegmentInterface segment,
                             const int64_t* load_fields,
                             int64_t field_count);
 
-typedef struct {
-    double text_index_expansion;
-    double json_stats_expansion;
-} CSegmentLoadEstimateOptions;
-
 // Reads only the prepared plan and returns values with no borrowed buffers.
 CStatus
 EstimatePreparedSegmentLoad(CSegmentLoadPlan plan,

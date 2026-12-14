@@ -39,7 +39,8 @@ struct SegmentResourceUsage {
 
 // Stateless estimates report residency and timestamps without starting load executors.
 std::vector<SegmentResourceUsage>
-EstimateSegmentResources(const proto::cgo::BatchLoadResourceRequest& request);
+EstimateSegmentResources(const proto::cgo::BatchLoadResourceRequest& request,
+                         double string_json_memory_factor = 1);
 
 // Node-wide allowance for concurrent streamed reads.
 CLoadResourceUsage
@@ -60,7 +61,6 @@ LoadDiffResourceEstimate
 EstimateLoadDiffResources(const SegmentLoadInfo& target,
                           const LoadDiff& diff,
                           const SealedFieldLayoutPtr& fields,
-                          double text_index_expansion = 1,
-                          double json_stats_expansion = 1);
+                          CSegmentLoadEstimateOptions options = {});
 
 }  // namespace milvus::segcore
