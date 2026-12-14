@@ -126,14 +126,36 @@ func (s *MaintenanceSuite) TestLoadCollection() {
 
 func (s *MaintenanceSuite) TestLoadPartitionsRefresh() {
 	for _, refresh := range []bool{false, true} {
-		s.mock.EXPECT().LoadPartitions(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, req *milvuspb.LoadPartitionsRequest) (*commonpb.Status, error) {
-			s.Equal(refresh, req.GetRefresh())
-			return merr.Success(), nil
-		}).Once()
+		s.Run(fmt.Sprintf("refresh=%t", refresh), func() {
+			s.resetMock()
+			ctx, cancel := context.WithTimeout(s.T().Context(), 5*time.Second)
+			defer cancel()
 
-		task, err := s.client.LoadPartitions(context.Background(), NewLoadPartitionsOption("books", "p1").WithRefresh(refresh))
-		s.Require().NoError(err)
-		s.Equal(refresh, task.refresh)
+			s.mock.EXPECT().LoadPartitions(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, req *milvuspb.LoadPartitionsRequest) (*commonpb.Status, error) {
+				s.Equal(refresh, req.GetRefresh())
+				return merr.Success(), nil
+			}).Once()
+
+			// An already loaded partition can still be refreshing.
+			s.mock.EXPECT().GetLoadingProgress(mock.Anything, mock.Anything).Return(&milvuspb.GetLoadingProgressResponse{
+				Status: merr.Success(), Progress: 100, RefreshProgress: 50,
+			}, nil).Once()
+			s.mock.EXPECT().GetLoadingProgress(mock.Anything, mock.Anything).Return(&milvuspb.GetLoadingProgressResponse{
+				Status: merr.Success(), Progress: 100, RefreshProgress: 100,
+			}, nil).Maybe()
+
+			opt := NewLoadPartitionsOption("books", "p1").WithRefresh(refresh)
+			opt.interval = time.Millisecond
+			task, err := s.client.LoadPartitions(ctx, opt)
+			s.Require().NoError(err)
+			s.Require().NoError(task.Await(ctx))
+
+			wantPolls := 1
+			if refresh {
+				wantPolls = 2
+			}
+			s.mock.AssertNumberOfCalls(s.T(), "GetLoadingProgress", wantPolls)
+		})
 	}
 }
 
