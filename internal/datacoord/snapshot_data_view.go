@@ -255,7 +255,8 @@ func (h *ServerHandler) rewindSnapshotBase(ctx context.Context, info *datapb.Seg
 	maps.DeleteFunc(tasks, func(_ int64, task *model.SegmentIndex) bool {
 		return task.ManifestPublished || task.IndexState != commonpb.IndexState_Finished
 	})
-	if len(tasks) > 0 || sizes != nil {
+	stats := info.GetStats()
+	if len(tasks) > 0 || stats != nil {
 		before, err := packed.ReadManifestColumnGroups(pinned, cfg)
 		if err != nil {
 			return nil, err
@@ -272,6 +273,15 @@ func (h *ServerHandler) rewindSnapshotBase(ctx context.Context, info *datapb.Seg
 			}
 			maps.DeleteFunc(tasks, func(id int64, _ *model.SegmentIndex) bool { return changed(definitions[id].GetFieldID()) })
 			maps.DeleteFunc(sizes.GetFields(), func(id int64, _ *datapb.FieldLogicalSize) bool { return changed(id) })
+			if stats != nil {
+				// Backfill changes file totals. Recover them from the copied
+				// revision, retaining row statistics only for unchanged fields.
+				stats.InsertBinlogSize, stats.InsertBinlogCount, stats.StatsBinlogSize = 0, 0, 0
+				stats.Formats, stats.LoadResource = nil, nil
+				remove := func(id, _ int64) bool { return changed(id) }
+				maps.DeleteFunc(stats.NullCounts, remove)
+				maps.DeleteFunc(stats.ValidElementCounts, remove)
+			}
 		}
 		if len(sizes.GetFields()) > 0 {
 			info.FieldLogicalSizesManifest = pinned
@@ -280,7 +290,7 @@ func (h *ServerHandler) rewindSnapshotBase(ctx context.Context, info *datapb.Seg
 	info.TextStatsLogs, info.JsonKeyStats, err = packed.ReadManifestStatsPlaceholders(ctx, info.ManifestPath, cfg)
 	// V3 readers resolve the old revision's columns and deltas from its manifest.
 	// Copy restores delete counts and bytes from the files it actually copied.
-	if stats := info.Stats; stats != nil {
+	if stats != nil {
 		stats.DeleteNumRows, stats.DeltaBinlogCount, stats.DeltaBinlogSize = 0, 0, 0
 		stats.DeltaTimestampFrom, stats.DeltaTimestampTo = 0, 0
 	}

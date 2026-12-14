@@ -3714,6 +3714,22 @@ func TestInstallCopySegmentResultPreservesV3Stats(t *testing.T) {
 		}
 	})
 
+	t.Run("rewound columns get file statistics from the pinned copy", func(t *testing.T) {
+		desc := &datapb.SegmentDescription{
+			StorageVersion: storage.StorageV3, NumOfRows: 2000, SegmentLevel: datapb.SegmentLevel_L1,
+			Stats: &datapb.Statistics{TimestampTo: 50, NullCounts: map[int64]int64{5: 0}, ValidElementCounts: map[int64]int64{5: 20}},
+		}
+		mt, copies, task, im := newHarness(RestoredSegmentInfo(desc, 1, 10, 2020, "ch1", 0, ResolveRestoreSegmentStats(desc)))
+		result := &datapb.CopySegmentResult{
+			SegmentId: 2020, ImportedRows: 2000, ManifestPath: packed.MarshalManifestPath("files/insert_log/1/10/2020", 1),
+			Stats: &datapb.Statistics{InsertBinlogSize: 4096, InsertBinlogCount: 1, StatsBinlogSize: 100, Formats: []string{"parquet"}},
+		}
+		require.NoError(t, installCopySegmentResult(ctx, result, task, copies, mt, im, nil, false))
+		want := proto.CloneOf(desc.Stats)
+		proto.Merge(want, result.Stats)
+		require.True(t, proto.Equal(want, mt.GetSegment(ctx, 2020).GetStats()))
+	})
+
 	t.Run("legacy 3.07 restarted snapshot recovers exact physical stats from worker manifest copy", func(t *testing.T) {
 		// Pre-Stats snapshot (preserved == nil) after DataCoord restart: PB binlogs are empty
 		// and PB deltalogs only hold the post-restart delta D2 (20 rows), while the worker read
