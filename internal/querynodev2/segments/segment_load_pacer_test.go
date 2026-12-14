@@ -47,7 +47,7 @@ func profileUsage(private, shared uint64) *ResourceUsage {
 func TestSegmentLoadPacerSharedAdmissionAndRelease(t *testing.T) {
 	for _, first := range []int{0, 1} {
 		t.Run(string(rune('0'+first)), func(t *testing.T) {
-			loader := newResourceTestLoader(t, false, &ResourceUsage{})
+			loader := newResourceTestLoader(t, false)
 			mockSharedLimit(t, 500)
 			var admissions []*loadAdmission
 			for i := 0; i < 2; i++ {
@@ -77,7 +77,7 @@ func TestSegmentLoadPacerSharedAdmissionAndRelease(t *testing.T) {
 }
 
 func TestSegmentLoadPacerLargestTaskReleaseAndLegacyCosts(t *testing.T) {
-	loader := newResourceTestLoader(t, false, &ResourceUsage{})
+	loader := newResourceTestLoader(t, false)
 	admit := func(usage *ResourceUsage) *loadAdmission {
 		result, err := loader.admitEstimatedLoad(context.Background(), usage, usage.MemorySize, &querypb.SegmentLoadInfo{SegmentID: 1})
 		require.NoError(t, err)
@@ -102,7 +102,7 @@ func TestSegmentLoadPacerLargestTaskReleaseAndLegacyCosts(t *testing.T) {
 }
 
 func TestSegmentLoadPacerRetainsLargerLimitsUntilIdle(t *testing.T) {
-	loader := newResourceTestLoader(t, false, &ResourceUsage{})
+	loader := newResourceTestLoader(t, false)
 	limit := mockSharedLimit(t, 200)
 	usage := profileUsage(10, 1000)
 	a, err := loader.admitEstimatedLoad(context.Background(), usage, usage.MemorySize, &querypb.SegmentLoadInfo{SegmentID: 1})
@@ -119,7 +119,7 @@ func TestSegmentLoadPacerRetainsLargerLimitsUntilIdle(t *testing.T) {
 }
 
 func TestSegmentLoadPacerBatchCapsMemoryAndDisk(t *testing.T) {
-	loader := newResourceTestLoader(t, false, &ResourceUsage{})
+	loader := newResourceTestLoader(t, false)
 	limit := mockSharedLimit(t, 500)
 	limit.DiskSize = 25
 	usage := profileUsage(200, 800)
@@ -136,7 +136,7 @@ func TestSegmentLoadPacerBatchCapsMemoryAndDisk(t *testing.T) {
 }
 
 func TestSegmentLoadPacerNativePlanIntegration(t *testing.T) {
-	loader := newResourceTestLoader(t, false, &ResourceUsage{})
+	loader := newResourceTestLoader(t, false)
 	mockSharedLimit(t, 500)
 	plan := &segcore.SegmentLoadPlan{
 		SharedOverhead: LoadResource{MemorySize: 400},
@@ -155,7 +155,7 @@ func TestSegmentLoadPacerNativePlanIntegration(t *testing.T) {
 }
 
 func TestSegmentLoadPacerConcurrentSharedAdmissions(t *testing.T) {
-	loader := newResourceTestLoader(t, false, &ResourceUsage{})
+	loader := newResourceTestLoader(t, false)
 	mockSharedLimit(t, 500)
 	results := make(chan *loadAdmission, 8)
 	failures := make(chan error, 8)
@@ -192,7 +192,7 @@ func TestSegmentLoadPacerConcurrentSharedAdmissions(t *testing.T) {
 }
 
 func TestSegmentLoadPacerRejectsDemandOverflow(t *testing.T) {
-	loader := newResourceTestLoader(t, false, &ResourceUsage{})
+	loader := newResourceTestLoader(t, false)
 	mockSharedLimit(t, 100)
 	usage := profileUsage(1, ^uint64(0))
 	info := &querypb.SegmentLoadInfo{SegmentID: 1}

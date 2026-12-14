@@ -35,10 +35,9 @@ import (
 )
 
 type SegmentResourceUsage struct {
-	MemoryBytes         uint64
-	DiskBytes           uint64
-	MmapFieldCount      int
-	FieldGPUMemoryBytes []uint64
+	MemoryBytes    uint64
+	DiskBytes      uint64
+	MmapFieldCount int
 }
 
 type SegmentFinalEstimateOptions struct {
@@ -73,7 +72,6 @@ func DefaultSegmentFinalEstimateOptions() SegmentFinalEstimateOptions {
 type SegmentLoadingEstimateOptions struct {
 	MmapVectorField                    bool
 	MmapScalarField                    bool
-	MmapJSONStats                      bool
 	DeltaDataExpansionFactor           float64
 	JSONKeyStatsExpansionFactor        float64
 	TextIndexExpansionFactor           float64
@@ -90,7 +88,6 @@ func DefaultSegmentLoadingEstimateOptions() SegmentLoadingEstimateOptions {
 	return SegmentLoadingEstimateOptions{
 		MmapVectorField:                    queryNodeCfg.MmapVectorField.GetAsBool(),
 		MmapScalarField:                    queryNodeCfg.MmapScalarField.GetAsBool(),
-		MmapJSONStats:                      queryNodeCfg.MmapJSONStats.GetAsBool(),
 		DeltaDataExpansionFactor:           queryNodeCfg.DeltaDataExpansionRate.GetAsFloat(),
 		JSONKeyStatsExpansionFactor:        queryNodeCfg.JSONKeyStatsExpansionFactor.GetAsFloat(),
 		TextIndexExpansionFactor:           queryNodeCfg.TextIndexExpansionFactor.GetAsFloat(),
@@ -226,51 +223,8 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 	}, nil
 }
 
-// EstimateSegmentLoadingResource is the single-segment form of the batch estimate.
-func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, options SegmentLoadingEstimateOptions, runner Runner) (SegmentResourceUsage, error) {
-	total, _, err := EstimateSegmentsLoadingResource(ctx, []*schemapb.CollectionSchema{schema}, []*querypb.SegmentLoadInfo{loadInfo}, options, runner)
-	return total, err
-}
-
-// EstimateSegmentsLoadingResource reserves shared field/index scratch once for
-// the entire load request. Per-segment estimates remain independent upper bounds.
-func EstimateSegmentsLoadingResource(ctx context.Context, schemas []*schemapb.CollectionSchema, loadInfos []*querypb.SegmentLoadInfo, options SegmentLoadingEstimateOptions, runner Runner) (SegmentResourceUsage, []SegmentResourceUsage, error) {
-	core, err := estimateCoreResources(ctx, schemas, loadInfos, options.MmapVectorField, options.MmapScalarField, options.PreferFieldDataWhenIndexHasRawData, false, runner, options)
-	if err != nil {
-		return SegmentResourceUsage{}, nil, err
-	}
-	total := SegmentResourceUsage{}
-	if !options.TieredEvictionEnabled {
-		total.MemoryBytes = core.GetTotal().GetMaxMemoryBytes()
-		total.DiskBytes = core.GetTotal().GetMaxDiskBytes()
-	}
-	perSegment := make([]SegmentResourceUsage, len(loadInfos))
-	for i, loadInfo := range loadInfos {
-		estimate := core.GetSegments()[i]
-		extra := estimateSegmentLoadingExtras(schemas[i], loadInfo, options, estimate.GetTimestampMemoryBytes(), estimate.GetInterimIndexBytes(), false)
-		total.MemoryBytes = addPreparedLoadBytes(total.MemoryBytes, extra.MemoryBytes)
-		total.DiskBytes = addPreparedLoadBytes(total.DiskBytes, extra.DiskBytes)
-		usage := extra
-		if !options.TieredEvictionEnabled {
-			usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, estimate.GetMaxMemoryBytes())
-			usage.DiskBytes = addPreparedLoadBytes(usage.DiskBytes, estimate.GetMaxDiskBytes())
-		}
-		usage.MmapFieldCount = int(estimate.GetMmapFieldCount())
-		usage.FieldGPUMemoryBytes = estimate.GetFieldGpuMemoryBytes()
-		total.MmapFieldCount += usage.MmapFieldCount
-		total.FieldGPUMemoryBytes = append(total.FieldGPUMemoryBytes, usage.FieldGPUMemoryBytes...)
-		perSegment[i] = usage
-	}
-	return total, perSegment, nil
-}
-
-// Stats and policy margins are independent of segcore's
-// field/index allocation and shared streaming reservations.
-func estimateSegmentLoadingExtras(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, options SegmentLoadingEstimateOptions, timestampBytes, interimIndexBytes uint64, prepared bool) SegmentResourceUsage {
-	usage := SegmentResourceUsage{MemoryBytes: timestampBytes}
-	if !options.TieredEvictionEnabled && options.EnableInterimSegmentIndex && !options.GrowingMmapEnabled {
-		usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, scaleLoadBytes(float64(interimIndexBytes), options.TempSegmentIndexFactor))
-	}
+func estimateAncillaryLoadingResource(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, options SegmentLoadingEstimateOptions) SegmentResourceUsage {
+	var usage SegmentResourceUsage
 	binlogs, deltalogs := ResolveSegmentEstimateLogs(schema, loadInfo)
 	if typeutil.IsExternalCollection(schema) && loadInfo.GetNumOfRows() > 0 {
 		var fakeBinlogMemSize uint64
@@ -296,28 +250,6 @@ func estimateSegmentLoadingExtras(schema *schemapb.CollectionSchema, loadInfo *q
 	rowCount := uint64(loadInfo.GetNumOfRows())
 	for range len(schema.GetStructArrayFields()) {
 		usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, scaleLoadBytes(float64(rowCount), 44))
-	}
-	// The prepared native plan accounts for text and JSON-stat actions.
-	if options.TieredEvictionEnabled || prepared {
-		return usage
-	}
-	for _, stats := range loadInfo.GetJsonKeyStatsLogs() {
-		size := scaleLoadBytes(float64(stats.GetMemorySize()), options.JSONKeyStatsExpansionFactor)
-		if options.MmapJSONStats {
-			usage.DiskBytes = addPreparedLoadBytes(usage.DiskBytes, size)
-		} else {
-			usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, size)
-		}
-	}
-	validityBitmapBytes := estimateTantivyValidityBitmapBytes(loadInfo.GetNumOfRows())
-	for _, stats := range loadInfo.GetTextStatsLogs() {
-		size := scaleLoadBytes(float64(stats.GetMemorySize()), options.TextIndexExpansionFactor)
-		usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, validityBitmapBytes)
-		if options.MmapScalarField {
-			usage.DiskBytes = addPreparedLoadBytes(usage.DiskBytes, size)
-		} else {
-			usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, size)
-		}
 	}
 	return usage
 }
@@ -528,7 +460,7 @@ func addPreparedLoadBytes(a, b uint64) uint64 {
 // EstimateAncillaryLoadingResource excludes columns/indexes covered by a native
 // plan. Retain conservative stats, delta and policy margins for the whole attempt.
 func EstimateAncillaryLoadingResource(schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) SegmentResourceUsage {
-	return estimateSegmentLoadingExtras(schema, info, DefaultSegmentLoadingEstimateOptions(), 0, 0, true)
+	return estimateAncillaryLoadingResource(schema, info, DefaultSegmentLoadingEstimateOptions())
 }
 
 // Saturate before converting: an out-of-range float-to-uint conversion can wrap.

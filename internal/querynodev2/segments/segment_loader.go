@@ -98,22 +98,12 @@ type LoadResourceReservation interface {
 type LoadResource = loadresource.LoadResource
 
 type resourceEstimateFactor struct {
-	memoryUsageFactor               float64
-	EnableInterminSegmentIndex      bool
-	tempSegmentIndexFactor          float64
 	deltaDataExpansionFactor        float64
 	jsonKeyStatsExpansionFactor     float64
 	textIndexExpansionFactor        float64
 	TieredEvictionEnabled           bool
 	TieredEvictableMemoryCacheRatio float64
 	TieredEvictableDiskCacheRatio   float64
-	// externalRawDataFactor is the peak-memory safety factor for external
-	// segments when tiered eviction is disabled. With tiered eviction enabled,
-	// the caching layer reserves transient loading overhead from the sampled
-	// external row size, so applying this factor in Go would reserve the same
-	// raw-data memory twice. Defaults to 2.0 via paramtable
-	// queryNode.externalCollection.rawDataFactor.
-	externalRawDataFactor float64
 }
 
 func NewLoader(

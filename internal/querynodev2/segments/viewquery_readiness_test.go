@@ -88,7 +88,7 @@ func (s *readinessNativeSegment) Release() {
 func TestLoaderPrepareReadStateAdmissionAndCleanup(t *testing.T) {
 	for _, outcome := range []string{"success", "rejected", "execute_error", "canceled"} {
 		t.Run(outcome, func(t *testing.T) {
-			loader := newResourceTestLoader(t, false, &ResourceUsage{})
+			loader := newResourceTestLoader(t, false)
 			collection := NewCollectionWithoutSegcoreForTest(1, &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 			}})
@@ -150,7 +150,7 @@ func TestLoaderPrepareReadStateAdmissionAndCleanup(t *testing.T) {
 }
 
 func TestLoaderInitialPlanFailureRetainsAdmissionForCleanup(t *testing.T) {
-	loader := newResourceTestLoader(t, false, &ResourceUsage{})
+	loader := newResourceTestLoader(t, false)
 	info := &querypb.SegmentLoadInfo{CollectionID: 1, SegmentID: 10}
 	collection := NewCollectionWithoutSegcoreForTest(1, &schemapb.CollectionSchema{})
 	local := &LocalSegment{

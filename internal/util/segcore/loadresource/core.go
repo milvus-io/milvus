@@ -42,8 +42,8 @@ import (
 
 // estimateCoreResources supplies metadata and resolved local index options to
 // segcore. All field/index size calculations stay on the loading implementation's side.
-func estimateCoreResources(ctx context.Context, schemas []*schemapb.CollectionSchema, loadInfos []*querypb.SegmentLoadInfo, mmapVector, mmapScalar, preferFieldData, finalOnly bool, runner Runner, loadingOptions ...SegmentLoadingEstimateOptions) (*cgopb.BatchLoadResourceResponse, error) {
-	serialized, err := MarshalResourceEstimateRequest(ctx, schemas, loadInfos, mmapVector, mmapScalar, preferFieldData, finalOnly, loadingOptions...)
+func estimateCoreResources(ctx context.Context, schemas []*schemapb.CollectionSchema, loadInfos []*querypb.SegmentLoadInfo, mmapVector, mmapScalar, preferFieldData, finalOnly bool, runner Runner) (*cgopb.BatchLoadResourceResponse, error) {
+	serialized, err := MarshalResourceEstimateRequest(ctx, schemas, loadInfos, mmapVector, mmapScalar, preferFieldData, finalOnly)
 	if err != nil {
 		return nil, err
 	}
@@ -76,8 +76,8 @@ func estimateCoreResources(ctx context.Context, schemas []*schemapb.CollectionSc
 }
 
 // MarshalResourceEstimateRequest builds the stateless estimate input.
-func MarshalResourceEstimateRequest(ctx context.Context, schemas []*schemapb.CollectionSchema, loadInfos []*querypb.SegmentLoadInfo, mmapVector, mmapScalar, preferFieldData, finalOnly bool, loadingOptions ...SegmentLoadingEstimateOptions) ([]byte, error) {
-	return marshalResourceEstimateRequest(ctx, schemas, loadInfos, mmapVector, mmapScalar, preferFieldData, finalOnly, true, loadingOptions...)
+func MarshalResourceEstimateRequest(ctx context.Context, schemas []*schemapb.CollectionSchema, loadInfos []*querypb.SegmentLoadInfo, mmapVector, mmapScalar, preferFieldData, finalOnly bool) ([]byte, error) {
+	return marshalResourceEstimateRequest(ctx, schemas, loadInfos, mmapVector, mmapScalar, preferFieldData, finalOnly, true, DefaultSegmentLoadingEstimateOptions())
 }
 
 // MarshalPreparedResourceEstimateRequest omits indexes already captured by the native plan.
@@ -85,16 +85,12 @@ func MarshalPreparedResourceEstimateRequest(ctx context.Context, schema *schemap
 	return marshalResourceEstimateRequest(ctx, []*schemapb.CollectionSchema{schema}, []*querypb.SegmentLoadInfo{info}, options.MmapVectorField, options.MmapScalarField, options.PreferFieldDataWhenIndexHasRawData, false, false, options)
 }
 
-func marshalResourceEstimateRequest(ctx context.Context, schemas []*schemapb.CollectionSchema, loadInfos []*querypb.SegmentLoadInfo, mmapVector, mmapScalar, preferFieldData, finalOnly, includeIndexes bool, loadingOptions ...SegmentLoadingEstimateOptions) ([]byte, error) {
+func marshalResourceEstimateRequest(ctx context.Context, schemas []*schemapb.CollectionSchema, loadInfos []*querypb.SegmentLoadInfo, mmapVector, mmapScalar, preferFieldData, finalOnly, includeIndexes bool, options SegmentLoadingEstimateOptions) ([]byte, error) {
 	if len(schemas) != len(loadInfos) {
 		return nil, merr.WrapErrServiceInternalMsg("schema and segment counts differ")
 	}
 	if len(loadInfos) == 0 {
 		return nil, nil
-	}
-	options := DefaultSegmentLoadingEstimateOptions()
-	if len(loadingOptions) != 0 {
-		options = loadingOptions[0]
 	}
 	request := &cgopb.BatchLoadResourceRequest{
 		Segments:                           make([]*cgopb.SegmentLoadResources, 0, len(loadInfos)),
