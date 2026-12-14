@@ -174,8 +174,11 @@ func TestLegacySearchPassReports(t *testing.T) {
 				return []*internalpb.SearchResults{r}, nil, nil
 			}).Build().UnPatch()
 
+			checkScan := captureScannedBytes(t, metrics.SearchLabel, req.DbName, req.CollectionName)
 			out, err := node.Search(node.ctx, req)
 			require.NoError(t, err)
+			passes := len(expected)
+			checkScan(passes * (passes + 1) / 2)
 			if tc.recall {
 				require.Equal(t, 4, calls)
 			} else {
@@ -235,6 +238,9 @@ func TestQueryReportsOneUsageValue(t *testing.T) {
 		oldReporter := extension.RequestUsageReporter()
 		extension.SetRequestUsageReporter(reporter)
 		t.Cleanup(func() { extension.SetRequestUsageReporter(oldReporter) })
+		old := Params.QueryNodeCfg.StorageUsageTrackingEnabled.SwapTempValue("true")
+		defer Params.QueryNodeCfg.StorageUsageTrackingEnabled.SwapTempValue(old)
+		checkScan := captureScannedBytes(t, metrics.QueryLabel, request.DbName, request.CollectionName)
 		usageBytes := querymeter.ReadBytes{Queried: 61, Returned: 12}
 		var execErr error
 		var cancel context.CancelFunc
@@ -243,7 +249,7 @@ func TestQueryReportsOneUsageValue(t *testing.T) {
 			if cancel != nil {
 				cancel()
 			}
-			return &queryclient.QueryResponse{Results: &milvuspb.QueryResults{Status: merr.Status(execErr)}, Meta: queryclient.ExecutionMeta{Usage: usageBytes}}, execErr
+			return &queryclient.QueryResponse{Results: &milvuspb.QueryResults{Status: merr.Status(execErr)}, Meta: queryclient.ExecutionMeta{Usage: usageBytes, StorageCost: segcore.StorageCost{ScannedRemoteBytes: 1, ScannedTotalBytes: 4}}}, execErr
 		}).Build()
 
 		response, err := node.Query(t.Context(), request)
@@ -271,6 +277,7 @@ func TestQueryReportsOneUsageValue(t *testing.T) {
 		require.Len(t, reporter.reports, 1)
 		assertReadUsageBytes(t, hookutil.OpTypeQuery, request.GetDbName(), 61, 12)
 
+		checkScan(1)
 		cancel = nil
 		request.QueryParams = []*commonpb.KeyValuePair{{Key: IteratorField, Value: "true"}}
 		queried, returned := float64(61), float64(12)
@@ -495,4 +502,45 @@ func assertReadUsageBytes(t *testing.T, op, db string, queried, returned float64
 	nodeID := paramtable.GetStringNodeID()
 	require.Equal(t, queried, testutil.ToFloat64(metrics.ProxyReadUsageBytes.WithLabelValues(nodeID, op, db, "query")))
 	require.Equal(t, returned, testutil.ToFloat64(metrics.ProxyReadUsageBytes.WithLabelValues(nodeID, op, db, "return")))
+}
+
+func captureScannedBytes(t *testing.T, label, db, collection string) func(int) {
+	id := paramtable.GetStringNodeID()
+	remote := metrics.ProxyScannedRemoteMB.WithLabelValues(id, label, db, collection)
+	total := metrics.ProxyScannedTotalMB.WithLabelValues(id, label, db, collection)
+	beforeRemote, beforeTotal := testutil.ToFloat64(remote), testutil.ToFloat64(total)
+	return func(bytes int) {
+		t.Helper()
+		require.Equal(t, float64(bytes), (testutil.ToFloat64(remote)-beforeRemote)*(1<<20))
+		require.Equal(t, float64(4*bytes), (testutil.ToFloat64(total)-beforeTotal)*(1<<20))
+	}
+}
+
+func TestHybridSearchScannedBytes(t *testing.T) {
+	node := newReadTestProxy()
+	previous := extension.RequestUsageReporter()
+	defer extension.SetRequestUsageReporter(previous)
+	old := Params.QueryNodeCfg.StorageUsageTrackingEnabled.SwapTempValue("true")
+	defer Params.QueryNodeCfg.StorageUsageTrackingEnabled.SwapTempValue(old)
+	defer mockey.Mock((*publicReadTestClient).HybridSearch).To(func(_ context.Context, req *queryclient.HybridSearchRequest) (*queryclient.SearchResponse, error) {
+		out := &queryclient.SearchResponse{Results: &milvuspb.SearchResults{Status: merr.Success()}}
+		require.NotNil(t, req.Options.OnSearchPass)
+		for _, n := range []int64{1, 2} {
+			out.Meta.StorageCost = segcore.StorageCost{ScannedRemoteBytes: n, ScannedTotalBytes: 4 * n}
+			req.Options.OnSearchPass(out.Results, 0, out.Meta.StorageCost, false)
+		}
+		return out, nil
+	}).Build().UnPatch()
+	for _, metered := range []bool{false, true} {
+		extension.SetRequestUsageReporter(nil)
+		if metered {
+			extension.SetRequestUsageReporter(&queryUsageReporter{})
+		}
+		req := retryHybridRequest(t)
+		check := captureScannedBytes(t, metrics.HybridSearchLabel, req.DbName, req.CollectionName)
+		out, err := node.HybridSearch(t.Context(), req)
+		require.NoError(t, err)
+		require.Equal(t, "8", out.Status.ExtraInfo["scanned_total_bytes"])
+		check(3)
+	}
 }

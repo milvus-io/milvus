@@ -195,8 +195,82 @@ func TestStandaloneQueryReadUsage(t *testing.T) {
 	query.Options.ExtraReadFields = nil
 	query.Options.QueryLabel = metrics.UpsertQueryLabel
 	query.ValidateReadSchema = func(*schemautil.SchemaInfo) error { return nil }
-	_, err = c.Query(t.Context(), query)
-	require.NoError(t, err)
+	for _, metered := range []bool{true, false} {
+		query.Options.CollectReadUsage = metered
+		result, err := c.Query(t.Context(), query)
+		require.NoError(t, err)
+		require.Len(t, result.Results.FieldsData[0].GetScalars().GetLongData().Data, 2)
+		require.Equal(t, metered, result.Meta.ReadUsage != nil)
+	}
+}
+
+func TestUpsertPartitionBinding(t *testing.T) {
+	for _, tc := range []struct {
+		name, partition, label string
+		regexp                 bool
+		wantErr                error
+		wantIDs                []int64
+	}{
+		{"invalid", "bad.name", metrics.UpsertQueryLabel, false, merr.ErrParameterInvalid, nil},
+		{"wildcard", ".*", metrics.UpsertQueryLabel, true, merr.ErrParameterInvalid, nil},
+		{"missing", "doesnotexist", metrics.UpsertQueryLabel, false, merr.ErrPartitionNotFound, nil},
+		{"missing_regexp_enabled", "doesnotexist", metrics.UpsertQueryLabel, true, merr.ErrPartitionNotFound, nil},
+		{"exact", "part", metrics.UpsertQueryLabel, true, nil, []int64{77}},
+		{"default", "_default", metrics.UpsertQueryLabel, false, nil, []int64{78}},
+		{"query_regexp", ".*", metrics.QueryLabel, true, nil, []int64{77, 78}},
+		{"query_missing", "doesnotexist", metrics.QueryLabel, false, merr.ErrParameterInvalid, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, m, _, _, _ := queryFixture(t, false)
+			cfg := c.cfg.RuntimeConfig()
+			cfg.PartitionNameRegexp = tc.regexp
+			c.cfg.RuntimeConfig = func() RuntimeConfig { return cfg }
+			c.deps.Metadata = &clusterMetadata{}
+			binds, lookups, scans := 0, 0, 0
+			var scannedIDs []int64
+			defer mockey.Mock((*clusterMetadata).GetCollectionMeta).To(func(context.Context, string, string, int64) (*CollectionMeta, error) {
+				binds++
+				return m.meta, nil
+			}).Build().UnPatch()
+			defer mockey.Mock((*clusterMetadata).GetPartitionsByID).To(func(_ context.Context, col *CollectionMeta) (map[string]int64, []string, error) {
+				lookups++
+				require.Same(t, m.meta, col)
+				return map[string]int64{"part": 77, "_default": 78}, nil, nil
+			}).Build().UnPatch()
+			defer mockey.Mock((*viewQueryClientImpl).queryBatch).To(func(_ context.Context, in *internalpb.RetrieveRequest, _ *schemapb.CollectionSchema, _ bool) ([]*internalpb.RetrieveResults, []ShardPlan, error) {
+				scans++
+				scannedIDs = append([]int64(nil), in.PartitionIDs...)
+				return []*internalpb.RetrieveResults{newTestQueryChunk([]int64{1})}, nil, nil
+			}).Build().UnPatch()
+			req := &QueryRequest{
+				Req:     &milvuspb.QueryRequest{CollectionName: "alias", PartitionNames: []string{tc.partition}, OutputFields: []string{"pk"}},
+				Options: RequestOptions{QueryLabel: tc.label},
+			}
+			if tc.label == metrics.UpsertQueryLabel {
+				req.IDs = &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}}
+			} else {
+				req.Req.Expr = "pk > 0"
+			}
+			_, err := c.Query(t.Context(), req)
+			require.Equal(t, 1, binds)
+			require.ElementsMatch(t, tc.wantIDs, scannedIDs)
+			if tc.wantErr != nil {
+				require.Zero(t, scans)
+				require.ErrorIs(t, err, tc.wantErr)
+				require.Equal(t, merr.InputError, merr.GetErrorType(err))
+				require.ErrorContains(t, err, tc.partition)
+				if tc.label == metrics.UpsertQueryLabel && tc.wantErr == merr.ErrParameterInvalid {
+					require.Zero(t, lookups)
+					require.ErrorContains(t, err, "Invalid partition name")
+					return
+				}
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, 1, scans)
+			}
+			require.Equal(t, 1, lookups)
+		})
+	}
 }
 
 func TestStandaloneQueryPartitionKeyPolicy(t *testing.T) {
@@ -365,7 +439,7 @@ func TestReadScopeColdRefreshAndCancel(t *testing.T) {
 	count := 0
 	wrapped := 0
 	opts := RequestOptions{WrapRetry: func(ctx context.Context, run func(context.Context) error) error { wrapped++; return run(ctx) }}
-	actual, cold, err := readScope(t.Context(), c, "library", "books", 0, nil, opts, func(ctx context.Context, meta *CollectionMeta, first bool) (int, error) {
+	actual, cold, err := readScope(t.Context(), c, "library", "books", 0, nil, opts, true, func(ctx context.Context, meta *CollectionMeta, first bool) (int, error) {
 		count++
 		if first {
 			return 0, merr.ErrQueryViewNotReady
@@ -382,7 +456,7 @@ func TestReadScopeColdRefreshAndCancel(t *testing.T) {
 	require.Equal(t, obs.began, obs.ended)
 	ctx, cancel := context.WithCancelCause(t.Context())
 	cancel(io.ErrClosedPipe)
-	_, _, err = readScope(ctx, c, "library", "books", 0, nil, opts, func(context.Context, *CollectionMeta, bool) (int, error) { panic("unreachable") })
+	_, _, err = readScope(ctx, c, "library", "books", 0, nil, opts, true, func(context.Context, *CollectionMeta, bool) (int, error) { panic("unreachable") })
 	require.ErrorIs(t, err, io.ErrClosedPipe)
 }
 

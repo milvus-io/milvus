@@ -115,7 +115,7 @@ func CompileSearch(ctx context.Context, search *milvuspb.SearchRequest, hybrid *
 	}
 	t := &SearchPlan{
 		SearchRequest: &internalpb.SearchRequest{Base: commonpbutil.NewMsgBase(commonpbutil.WithMsgType(commonpb.MsgType_Search), commonpbutil.WithSourceID(cfg.NodeID), commonpbutil.WithTimeStamp(cfg.Timestamp)), ReqID: cfg.NodeID, IsTopkReduce: cfg.Optimized, IsRecallEvaluation: cfg.GroundTruth, CollectSearchReadUsage: cfg.Options.CollectReadUsage, Username: cfg.Options.Username},
-		request:       search, hybridSubSearches: subs, meta: cfg.Meta, schema: cfg.Meta.Schema, metadata: cfg.Metadata, Analyzer: cfg.Analyzer,
+		request:       search, hybridSubSearches: subs, meta: cfg.Meta, schema: cfg.Meta.Schema, metadata: bindPartitions(cfg.Metadata, cfg.Meta), Analyzer: cfg.Analyzer,
 		Runtime: cfg.Runtime, ClusterID: cfg.ClusterID, ctx: ctx, countFeatures: !cfg.Options.SkipFeatureCount,
 		enableMaterializedView: paramtable.Get().CommonCfg.EnableMaterializedView.GetAsBool(), mustUsePartitionKey: cfg.Options.MustUsePartitionKey,
 	}

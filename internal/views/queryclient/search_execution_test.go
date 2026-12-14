@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"slices"
+	"strconv"
 	"testing"
 
 	"github.com/bytedance/mockey"
@@ -328,7 +329,7 @@ func TestStandaloneSearchRetriesOnlyFailedBranch(t *testing.T) {
 				req.CollectionName = "alias"
 				req.PartitionNames = []string{"part"}
 				defer mockey.Mock((*staticQueryMeta).GetPartitions).To(func(_ *staticQueryMeta, _ context.Context, _, name string) (map[string]int64, error) {
-					if calls > 0 && name == "alias" {
+					if name == "alias" {
 						return map[string]int64{"part": 88}, nil
 					}
 					return map[string]int64{"part": 77}, nil
@@ -475,4 +476,104 @@ func TestSearchUsageOverflowPreservesSuccessfulMetadata(t *testing.T) {
 	r.Meta.ReadUsage = nil
 	require.NoError(t, addSearchRead(r, &internalpb.QueryReadUsage{DataBytes: 9}))
 	require.EqualValues(t, 9, r.Meta.ReadUsage.DataBytes)
+}
+
+func TestHybridSearchNilSubRequest(t *testing.T) {
+	c, req := searchFixture(t)
+	for i := range 2 {
+		subs := []*milvuspb.SearchRequest{req, req}
+		subs[i] = nil
+		var err error
+		require.NotPanics(t, func() {
+			_, err = c.HybridSearch(t.Context(), &HybridSearchRequest{Req: &milvuspb.HybridSearchRequest{Requests: subs}})
+		})
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.Equal(t, merr.InputError, merr.GetErrorType(err))
+		require.ErrorContains(t, err, "requests["+strconv.Itoa(i)+"]")
+	}
+}
+
+func TestSearchProjectedOutputLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		hybrid, inline, pk bool
+	}{
+		{name: "retained"},
+		{name: "hybrid", hybrid: true},
+		{name: "explicit_pk", pk: true},
+		{name: "inline", inline: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, req := searchFixture(t)
+			cfg := c.cfg.RuntimeConfig()
+			c.cfg.RuntimeConfig = func() RuntimeConfig { return cfg }
+			md := c.deps.Metadata.(*staticQueryMeta)
+			schema := proto.CloneOf(md.meta.Schema.CollectionSchema)
+			schema.Fields = append(schema.Fields, &schemapb.FieldSchema{FieldID: 103, Name: "value", DataType: schemapb.DataType_Int64})
+			var err error
+			md.meta.Schema, err = schemautil.NewSchemaInfo(schema)
+			require.NoError(t, err)
+			output := []string{"embedding"}
+			if tc.inline {
+				output = []string{"value"}
+			}
+			if tc.pk {
+				output = append(output, "pk")
+			}
+			req.Nq = 2
+			ph, err := proto.Marshal(&commonpb.PlaceholderGroup{Placeholders: []*commonpb.PlaceholderValue{{Tag: "$0", Type: commonpb.PlaceholderType_FloatVector, Values: [][]byte{make([]byte, 8), make([]byte, 8)}}}})
+			require.NoError(t, err)
+			req.SearchInput = &milvuspb.SearchRequest_PlaceholderGroup{PlaceholderGroup: ph}
+			// Two different queries hit the same row. Requery returns it only once.
+			chunk := func() *internalpb.SearchResults {
+				r := newTestSearchChunk(2, []int64{2, 2}, []float32{1, 1})
+				r.NumQueries, r.ResultData.NumQueries, r.ResultData.Topks = 2, 2, []int64{1, 1}
+				if tc.inline {
+					r.ResultData.FieldsData = []*schemapb.FieldData{shardTestField(103, 7, 7)}
+				}
+				return r
+			}
+			defer mockey.Mock((*viewQueryClientImpl).searchBatch).To(func(context.Context, *internalpb.SearchRequest) ([]*internalpb.SearchResults, []ShardPlan, error) {
+				r := chunk()
+				if tc.hybrid {
+					r.IsAdvanced = true
+					r.SubResults = []*internalpb.SubSearchResults{{MetricType: "IP", TopK: 2, NumQueries: 2, ResultData: r.ResultData}}
+					r.ResultData = nil
+				}
+				return []*internalpb.SearchResults{r}, []ShardPlan{{}}, nil
+			}).Build().UnPatch()
+			defer mockey.Mock((*viewQueryClientImpl).searchStream).To(func(context.Context, *internalpb.SearchRequest, int, []error) ([]searchreducestream.ReduceStream, streamPlans, error) {
+				return []searchreducestream.ReduceStream{&fakeSearchStream{recv: []fakeSearchStreamRecv{{chunk: chunk()}}}}, nil, nil
+			}).Build().UnPatch()
+			defer mockey.Mock((*viewQueryClientImpl).queryRetained).To(func(_ context.Context, q *QueryRequest, _ *CollectionMeta, _ []ShardPlan, _ *planpb.PlanNode, _ uint64, _ []int64) (*QueryResponse, error) {
+				require.False(t, tc.inline)
+				require.Equal(t, []int64{2}, q.IDs.GetIntId().Data)
+				return &QueryResponse{Results: &milvuspb.QueryResults{FieldsData: []*schemapb.FieldData{
+					shardTestField(101, 2),
+					{FieldId: 102, FieldName: "embedding", Type: schemapb.DataType_FloatVector, Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{Dim: 2, Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{Data: []float32{1, 2}}}}}},
+				}}}, nil
+			}).Build().UnPatch()
+			for _, stream := range []bool{false, true} {
+				cfg.EnableReduceStream = stream
+				size := int64(16 * len(output))
+				for _, limit := range []int64{size, size - 1} {
+					cfg.MaxOutputSize = limit
+					var out *SearchResponse
+					if tc.hybrid {
+						out, err = c.HybridSearch(t.Context(), &HybridSearchRequest{Req: &milvuspb.HybridSearchRequest{CollectionName: req.CollectionName, Requests: []*milvuspb.SearchRequest{req}, OutputFields: output, RankParams: []*commonpb.KeyValuePair{{Key: "limit", Value: "2"}}}})
+					} else {
+						req.OutputFields = output
+						out, err = c.Search(t.Context(), &SearchRequest{Req: req})
+					}
+					if limit == size {
+						require.NoError(t, err)
+						require.Len(t, out.Results.Results.FieldsData, len(output))
+					} else {
+						require.ErrorIs(t, err, merr.ErrParameterInvalid)
+						require.ErrorContains(t, err, "maxOutputSize")
+					}
+				}
+			}
+		})
+	}
 }

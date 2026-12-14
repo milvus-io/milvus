@@ -55,6 +55,11 @@ func (c *viewQueryClientImpl) HybridSearch(ctx context.Context, req *HybridSearc
 	if len(req.Req.GetRequests()) == 0 {
 		return nil, merr.WrapErrParameterInvalidMsg("hybrid search requires sub-search requests")
 	}
+	for i, sub := range req.Req.GetRequests() {
+		if sub == nil {
+			return nil, merr.WrapErrParameterInvalidMsg("hybrid search requests[%d] is nil", i)
+		}
+	}
 	return c.executeSearch(ctx, frontend.ConvertHybridSearchToSearch(req.Req), req.Req, req.Options)
 }
 
@@ -112,7 +117,7 @@ func (c *viewQueryClientImpl) executeSearch(ctx context.Context, req *milvuspb.S
 	var frozenTS uint64
 	cold := pkCold
 	run := func(ctx context.Context, optimized, count bool, groundTruthFor int64) (*searchAttempt, error) {
-		attempt, loaded, err := readScope(ctx, c, req.GetDbName(), req.GetCollectionName(), groundTruthFor, req.SearchParams, opts, func(ctx context.Context, m *CollectionMeta, first bool) (*searchAttempt, error) {
+		attempt, loaded, err := readScope(ctx, c, req.GetDbName(), req.GetCollectionName(), groundTruthFor, req.SearchParams, opts, true, func(ctx context.Context, m *CollectionMeta, first bool) (*searchAttempt, error) {
 			ts := frozenTS
 			if ts == 0 {
 				var e error
@@ -223,7 +228,7 @@ type pkInput struct {
 }
 
 func (c *viewQueryClientImpl) readSearchInput(ctx context.Context, req *milvuspb.SearchRequest, opts RequestOptions, cfg RuntimeConfig) (pkInput, bool, error) {
-	return readScope(ctx, c, req.GetDbName(), req.GetCollectionName(), 0, req.SearchParams, opts, func(ctx context.Context, m *CollectionMeta, _ bool) (pkInput, error) {
+	return readScope(ctx, c, req.GetDbName(), req.GetCollectionName(), 0, req.SearchParams, opts, false, func(ctx context.Context, m *CollectionMeta, _ bool) (pkInput, error) {
 		input, err := frontend.PlanSearchByPK(req, m)
 		if err != nil {
 			return pkInput{}, err

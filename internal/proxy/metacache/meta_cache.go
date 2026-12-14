@@ -855,14 +855,19 @@ func (m *MetaCache) GetPartitionsIndex(ctx context.Context, database, collection
 }
 
 func (m *MetaCache) GetPartitionInfos(ctx context.Context, database, collectionName string) (*PartitionInfos, error) {
-	method := "GetPartitionInfo"
 	// See resolvePartitionCollection: entries are keyed by the collection id, so
 	// they have exactly one location and invalidation stales exact id-keys.
 	collection, rpcDB, err := m.resolvePartitionCollection(ctx, database, collectionName)
 	if err != nil {
 		return nil, err
 	}
-	collectionID := collection.CollID
+	return m.GetPartitionInfosByID(ctx, rpcDB, collection.CollID, collection.Schema.IsPartitionKeyCollection())
+}
+
+// GetPartitionInfosByID shares the ID-keyed cache and fill with name-based callers.
+// Partition-key status is fixed at creation and comes from the bound schema.
+func (m *MetaCache) GetPartitionInfosByID(ctx context.Context, rpcDB string, collectionID int64, isPartitionKey bool) (*PartitionInfos, error) {
+	method := "GetPartitionInfo"
 	key := buildPartitionCacheKey(collectionID)
 	m.mu.RLock()
 	cached, ok := m.partitionCache[key]
@@ -878,9 +883,6 @@ func (m *MetaCache) GetPartitionInfos(ctx context.Context, database, collectionN
 	m.fillMu.RLock()
 	defer m.fillMu.RUnlock()
 	partitionsInfo, err, _ := m.sfPartitionCache.Do(key, func() (*PartitionInfos, error) {
-		// Partition-key status is fixed at creation, so the resolved schema answers
-		// it; ShowPartitions stays ID-addressed so a same-name recreate cannot leak in.
-		isPartitionKey := collection.Schema.IsPartitionKeyCollection()
 		fillCtx, cancel := newFillContext(ctx)
 		defer cancel()
 		resp, err := m.showPartitions(fillCtx, rpcDB, "", collectionID)

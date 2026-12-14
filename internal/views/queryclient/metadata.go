@@ -116,11 +116,14 @@ func (m *clusterMetadata) GetPartitions(ctx context.Context, db, name string) (m
 	if err != nil {
 		return nil, err
 	}
+	return m.partitionsByID(ctx, col)
+}
+
+func (m *clusterMetadata) partitionsByID(ctx context.Context, col *CollectionMeta) (map[string]int64, error) {
 	rsp, err := m.mix.ShowPartitions(ctx, &milvuspb.ShowPartitionsRequest{
-		Base:           commonpbutil.NewMsgBase(commonpbutil.WithMsgType(commonpb.MsgType_ShowPartitions)),
-		DbName:         col.DBName,
-		CollectionName: name,
-		CollectionID:   col.CollectionID,
+		Base:         commonpbutil.NewMsgBase(commonpbutil.WithMsgType(commonpb.MsgType_ShowPartitions)),
+		DbName:       col.DBName,
+		CollectionID: col.CollectionID,
 	})
 	if err := merr.CheckRPCCall(rsp, err); err != nil {
 		return nil, err
@@ -140,6 +143,19 @@ func (m *clusterMetadata) GetPartitionsIndex(ctx context.Context, db, name strin
 	if err != nil {
 		return nil, err
 	}
+	return partitionIndex(partitions)
+}
+
+func (m *clusterMetadata) GetPartitionsByID(ctx context.Context, col *CollectionMeta) (map[string]int64, []string, error) {
+	ids, err := m.partitionsByID(ctx, col)
+	if err != nil || !col.Schema.IsPartitionKeyCollection() {
+		return ids, nil, err
+	}
+	index, err := partitionIndex(ids)
+	return ids, index, err
+}
+
+func partitionIndex(partitions map[string]int64) ([]string, error) {
 	names, _, err := typeutil.RearrangePartitionsForPartitionKey(partitions)
 	if err != nil {
 		return nil, merr.Wrap(err, "invalid partition key metadata")

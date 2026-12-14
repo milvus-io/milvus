@@ -36,6 +36,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/chain"
 	chaintypes "github.com/milvus-io/milvus/internal/util/function/chain/types"
 	"github.com/milvus-io/milvus/internal/util/function/models"
+	"github.com/milvus-io/milvus/internal/util/queryutil"
 	"github.com/milvus-io/milvus/internal/util/searchagg"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -1142,7 +1143,51 @@ func (t *SearchPlan) requeryOutputFields() ([]string, error) {
 	return outputFieldNames.Collect(), nil
 }
 
+// checkOutputSize counts the same field payloads that survive endOperator.
+// Gather rows can repeat or run backwards. A nil mapping denotes inline fields
+// already in hit order. The public PK column, when requested, comes from IDs.
+func (p *SearchPlan) checkOutputSize(ids *schemapb.IDs, fields []*schemapb.FieldData, rows []int64) error {
+	limit := p.Runtime.MaxOutputSize
+	if limit <= 0 || (len(p.translatedOutputFields) == 0 && !p.userRequestedPkFieldExplicitly) {
+		return nil
+	}
+	projected := make([]*schemapb.FieldData, 0, len(p.translatedOutputFields))
+	for _, field := range fields {
+		schema := typeutil.GetFieldByID(p.schema.CollectionSchema, field.GetFieldId())
+		if !slices.Contains(p.translatedOutputFields, schema.GetName()) {
+			continue
+		}
+		// Match the gather's treatment of a nullable vector without validity.
+		if schema.GetNullable() && typeutil.IsSupportedNullableVectorType(schema.GetDataType()) && len(typeutil.GetFieldDataValidData(field)) == 0 {
+			continue
+		}
+		projected = append(projected, field)
+	}
+	sizes := queryutil.NewRowSizeCalculator(&internalpb.RetrieveResults{FieldsData: projected})
+	var size int64
+	for i := range typeutil.GetSizeOfIDs(ids) {
+		row := int64(i)
+		if rows != nil {
+			row = rows[i]
+		}
+		size += sizes.RowSize(row)
+		if p.userRequestedPkFieldExplicitly {
+			n, err := queryutil.IDsRowSize(ids, int64(i))
+			if err != nil {
+				return err
+			}
+			size += int64(n)
+		}
+		if size > limit {
+			return merr.WrapErrParameterInvalidMsg("search results exceed the maxOutputSize Limit %d", limit)
+		}
+	}
+	return nil
+}
+
 type organizeOperator struct {
+	// Only the final gather has the winning IDs and user projection.
+	projection         *SearchPlan
 	traceCtx           context.Context
 	primaryFieldSchema *schemapb.FieldSchema
 	schema             *schemapb.CollectionSchema
@@ -1224,7 +1269,7 @@ func (op *organizeOperator) run(ctx context.Context, fields []*schemapb.FieldDat
 			allFieldData[idx] = emptyFields
 			continue
 		}
-		if fieldData, err := PickFieldData(ids, offsets, fields, op.schema, op.collectionID); err != nil {
+		if fieldData, err := pickFieldData(ids, offsets, fields, op.schema, op.collectionID, op.projection); err != nil {
 			return nil, err
 		} else {
 			allFieldData[idx] = fieldData
@@ -1253,6 +1298,10 @@ func resultHasIDs(fields []*schemapb.FieldData, pkField *schemapb.FieldSchema, i
 }
 
 func PickFieldData(ids *schemapb.IDs, pkOffset map[any]int, fields []*schemapb.FieldData, schema *schemapb.CollectionSchema, collectionID int64) ([]*schemapb.FieldData, error) {
+	return pickFieldData(ids, pkOffset, fields, schema, collectionID, nil)
+}
+
+func pickFieldData(ids *schemapb.IDs, pkOffset map[any]int, fields []*schemapb.FieldData, schema *schemapb.CollectionSchema, collectionID int64, projection *SearchPlan) ([]*schemapb.FieldData, error) {
 	// Reorganize Results. The order of query result ids will be altered and differ from queried ids.
 	// We should reorganize query results to keep the order of original queried ids. For example:
 	// ===========================================
@@ -1269,6 +1318,23 @@ func PickFieldData(ids *schemapb.IDs, pkOffset map[any]int, fields []*schemapb.F
 	// v3 v2 v5 v4 v1  (result vectors)
 	// ===========================================
 	size := typeutil.GetSizeOfIDs(ids)
+
+	rowIdxs := make([]int64, 0, size)
+	for i := 0; i < size; i++ {
+		id := typeutil.GetPK(ids, int64(i))
+		offset, ok := pkOffset[id]
+		if !ok {
+			return nil, merr.WrapErrInconsistentRequery(fmt.Sprintf("incomplete query result, missing id %s, len(searchIDs) = %d, len(queryIDs) = %d, collection=%d",
+				id, typeutil.GetSizeOfIDs(ids), len(pkOffset), collectionID))
+		}
+		rowIdxs = append(rowIdxs, int64(offset))
+	}
+
+	if projection != nil {
+		if err := projection.checkOutputSize(ids, fields, rowIdxs); err != nil {
+			return nil, err
+		}
+	}
 
 	// Seed the destination columns, the way the search and query reduce paths
 	// do (search_reduce_util.go, task_query.go). AppendFieldData appends only
@@ -1293,17 +1359,6 @@ func PickFieldData(ids *schemapb.IDs, pkOffset map[any]int, fields []*schemapb.F
 		fieldsData[i] = typeutil.PrepareResultFieldData(fields[i:i+1], rows)[0]
 	}
 	idxComputer := typeutil.NewFieldDataIdxComputerWithSchema(fields, schema)
-
-	rowIdxs := make([]int64, 0, size)
-	for i := 0; i < size; i++ {
-		id := typeutil.GetPK(ids, int64(i))
-		offset, ok := pkOffset[id]
-		if !ok {
-			return nil, merr.WrapErrInconsistentRequery(fmt.Sprintf("incomplete query result, missing id %s, len(searchIDs) = %d, len(queryIDs) = %d, collection=%d",
-				id, typeutil.GetSizeOfIDs(ids), len(pkOffset), collectionID))
-		}
-		rowIdxs = append(rowIdxs, int64(offset))
-	}
 
 	// Gather one column at a time, which gives the same output as
 	// AppendFieldData row by row without its per-row dispatch. A row's data

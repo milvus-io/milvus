@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/reqregistry"
 	"github.com/milvus-io/milvus/internal/proxy/scheduler"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
+	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/views/queryclient"
 	"github.com/milvus-io/milvus/internal/views/queryclient/frontend"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
@@ -109,8 +110,13 @@ func runPublicRead[T readResult](ctx context.Context, node *Proxy, op readOperat
 	var reports legacyReadReports
 	if op.label == metrics.QueryLabel {
 		options.MustUsePartitionKey = Params.ProxyCfg.MustUsePartitionKey.GetAsBool()
-	} else if reporter == nil {
-		options.OnSearchPass = reports.collectSearch
+	} else {
+		options.OnSearchPass = func(result *milvuspb.SearchResults, related int64, cost segcore.StorageCost, groundTruth bool) {
+			op.observeScan(cost)
+			if reporter == nil {
+				reports.collectSearch(result, related, cost, groundTruth)
+			}
+		}
 	}
 	started := time.Now()
 	result, meta, err := run(ctx, client, options)
@@ -143,6 +149,16 @@ func runPublicRead[T readResult](ctx context.Context, node *Proxy, op readOperat
 	return result, status
 }
 
+// Search passes complete independently of final RPC reporting and billing.
+func (op *readOperation) observeScan(cost segcore.StorageCost) {
+	if !Params.QueryNodeCfg.StorageUsageTrackingEnabled.GetAsBool() {
+		return
+	}
+	id, db, collection := paramtable.GetStringNodeID(), op.info.DBName, op.info.CollectionName
+	metrics.ProxyScannedRemoteMB.WithLabelValues(id, op.label, db, collection).Add(float64(cost.ScannedRemoteBytes) / (1024 * 1024))
+	metrics.ProxyScannedTotalMB.WithLabelValues(id, op.label, db, collection).Add(float64(cost.ScannedTotalBytes) / (1024 * 1024))
+}
+
 func (node *Proxy) observeRead(ctx context.Context, op readOperation, meta queryclient.ExecutionMeta, elapsed time.Duration) {
 	id, db, collection := paramtable.GetStringNodeID(), op.info.DBName, op.info.CollectionName
 	rg := extension.QueryResourceGroupFromContext(ctx)
@@ -163,9 +179,8 @@ func (node *Proxy) observeRead(ctx context.Context, op readOperation, meta query
 	if meta.RecallSearchCount > 0 {
 		metrics.ProxyRecallSearchCount.WithLabelValues(id, op.label, db, collection).Add(float64(meta.RecallSearchCount))
 	}
-	if Params.QueryNodeCfg.StorageUsageTrackingEnabled.GetAsBool() {
-		metrics.ProxyScannedRemoteMB.WithLabelValues(id, op.label, db, collection).Add(float64(meta.StorageCost.ScannedRemoteBytes) / (1024 * 1024))
-		metrics.ProxyScannedTotalMB.WithLabelValues(id, op.label, db, collection).Add(float64(meta.StorageCost.ScannedTotalBytes) / (1024 * 1024))
+	if op.label == metrics.QueryLabel {
+		op.observeScan(meta.StorageCost)
 	}
 	if elapsed/time.Duration(max(1, op.info.NQ)) < Params.ProxyCfg.SlowQuerySpanInSeconds.GetAsDuration(time.Second) {
 		return

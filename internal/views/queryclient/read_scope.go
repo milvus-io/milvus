@@ -26,7 +26,7 @@ func (c *viewQueryClientImpl) observer(opts RequestOptions) QueryObserver {
 // readScope binds metadata, readiness and observation to one logical operation.
 // A refresh discards the whole operation, including any retained requery.
 // If expectedID is set, recheck the caller's name on every bind before loading or reading.
-func readScope[T any](ctx context.Context, c *viewQueryClientImpl, db, name string, expectedID int64, params []*commonpb.KeyValuePair, opts RequestOptions, run func(context.Context, *CollectionMeta, bool) (T, error)) (T, bool, error) {
+func readScope[T any](ctx context.Context, c *viewQueryClientImpl, db, name string, expectedID int64, params []*commonpb.KeyValuePair, opts RequestOptions, topLevel bool, run func(context.Context, *CollectionMeta, bool) (T, error)) (T, bool, error) {
 	var zero T
 	if err := frontend.ValidateCollectionName(name); err != nil {
 		return zero, false, err
@@ -95,7 +95,7 @@ func readScope[T any](ctx context.Context, c *viewQueryClientImpl, db, name stri
 			notify(ctx, PhaseReadinessStart, stage.PathDisabled)
 			notify(ctx, PhaseReadinessDone, stage.PathDisabled)
 		}
-		if obs != nil {
+		if topLevel && obs != nil {
 			var done func()
 			ctx, done = obs.BeginAttempt(ctx)
 			defer done()

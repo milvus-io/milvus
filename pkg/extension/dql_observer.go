@@ -55,11 +55,24 @@ func WithDQLObserver(ctx context.Context, observer DQLObserver) context.Context 
 // belong to their caller's attempt and are not counted twice. Call finish even
 // on failure; it is safe to invoke more than once.
 func BeginDQLAttempt(ctx context.Context) (context.Context, func()) {
+	return beginDQLAttempt(ctx, false)
+}
+
+// BeginDQLExecution starts a top-level attempt that executes directly without
+// queueing. Nested reads leave the enclosing attempt and its phase unchanged.
+func BeginDQLExecution(ctx context.Context) (context.Context, func()) {
+	return beginDQLAttempt(ctx, true)
+}
+
+func beginDQLAttempt(ctx context.Context, executing bool) (context.Context, func()) {
 	observer, _ := ctx.Value(dqlObserverKey{}).(DQLObserver)
 	if observer == nil || ctx.Value(dqlAttemptKey{}) != nil {
 		return ctx, func() {}
 	}
 	finish := observer.BeginAttempt()
+	if executing {
+		observer.SetRequestPhase("execute")
+	}
 	attempt := &dqlAttempt{}
 	return context.WithValue(ctx, dqlAttemptKey{}, attempt), func() {
 		attempt.mu.Lock()

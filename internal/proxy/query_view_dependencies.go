@@ -70,6 +70,30 @@ func (h proxyQueryDependencies) GetPartitionsIndex(ctx context.Context, db, name
 	return h.node.GetMetaCache().GetPartitionsIndex(ctx, db, name)
 }
 
+func (h proxyQueryDependencies) GetPartitionsByID(ctx context.Context, col *queryclient.CollectionMeta) (map[string]int64, []string, error) {
+	cache := h.node.GetMetaCache()
+	keyed := col.Schema.IsPartitionKeyCollection()
+	if byID, ok := cache.(interface {
+		GetPartitionInfosByID(context.Context, string, int64, bool) (*partitionInfos, error)
+	}); ok {
+		parts, err := byID.GetPartitionInfosByID(ctx, normalizeDBName(col.DBName), col.CollectionID, keyed)
+		if err != nil {
+			return nil, nil, err
+		}
+		if keyed && parts.IndexedPartitionNames == nil {
+			return nil, nil, merr.WrapErrServiceInternal("partitions not in partition key naming pattern")
+		}
+		return parts.Name2ID, parts.IndexedPartitionNames, nil
+	}
+	// Older injected caches only support the canonical collection name.
+	ids, err := cache.GetPartitions(ctx, col.DBName, col.Name)
+	if err != nil || !keyed {
+		return ids, nil, err
+	}
+	index, err := cache.GetPartitionsIndex(ctx, col.DBName, col.Name)
+	return ids, index, err
+}
+
 func (h proxyQueryDependencies) InvalidateCollection(ctx context.Context, db, name string) {
 	h.node.GetMetaCache().RemoveCollection(ctx, db, name)
 }
@@ -92,7 +116,7 @@ func (h proxyQueryDependencies) EnsureCollectionReady(ctx context.Context, meta 
 }
 
 func (proxyQueryDependencies) BeginAttempt(ctx context.Context) (context.Context, func()) {
-	return extension.BeginDQLAttempt(ctx)
+	return extension.BeginDQLExecution(ctx)
 }
 
 func (proxyQueryDependencies) OnConsistencyResolved(ctx context.Context, level commonpb.ConsistencyLevel) {

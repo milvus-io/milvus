@@ -4337,3 +4337,43 @@ func (m *mockHighlighter) RequiredFieldIDs() []int64 {
 func (m *mockHighlighter) DynamicFieldNames() []string {
 	return m.dynamicFieldNames
 }
+
+func TestSearchProjectedRows(t *testing.T) {
+	p := streamTestPlan(3)
+	schema := testSchema()
+	schema.Fields = append(schema.Fields, &schemapb.FieldSchema{FieldID: 102, Name: "vec", DataType: schemapb.DataType_FloatVector, Nullable: true})
+	p.schema = mustNewSchemaInfo(schema)
+	p.translatedOutputFields = []string{"vec"}
+	p.Runtime.MaxOutputSize = 1
+	ids := testSearchResultIDs(3, 1, 3)
+	rows := []int64{2, 0, 2}
+	vec := &schemapb.FieldData{FieldId: 102, Type: schemapb.DataType_FloatVector, Field: &schemapb.FieldData_Vectors{Vectors: &schemapb.VectorField{Dim: 2, Data: &schemapb.VectorField_FloatVector{FloatVector: &schemapb.FloatArray{}}}}}
+	fields := []*schemapb.FieldData{makeTestInt64Field(101, "val", []int64{1, 2, 3}), vec}
+	require.NoError(t, p.checkOutputSize(ids, fields, rows))
+	vec.ValidData = []bool{false, true, true}
+	vec.GetVectors().GetFloatVector().Data = []float32{1, 2, 3, 4}
+	p.Runtime.MaxOutputSize = 16
+	require.NoError(t, p.checkOutputSize(ids, fields, rows))
+	p.Runtime.MaxOutputSize--
+	require.ErrorIs(t, p.checkOutputSize(ids, fields, rows), merr.ErrParameterInvalid)
+
+	// The order key is hidden. Only the two short PKs on the final page count.
+	schema.Fields[0].DataType = schemapb.DataType_VarChar
+	p.schema = mustNewSchemaInfo(schema)
+	p.translatedOutputFields = nil
+	p.userRequestedPkFieldExplicitly = true
+	p.Offset = 1
+	p.queryInfos = []*planpb.QueryInfo{{GroupByFieldId: -1, RoundDecimal: -1}}
+	p.orderByFields = []OrderByField{{FieldName: "val", OutputFieldName: "val", Ascending: true}}
+	hits := &Candidates{Results: []*milvuspb.SearchResults{{Results: &schemapb.SearchResultData{
+		NumQueries: 1, TopK: 3, Topks: []int64{3}, Ids: testSearchResultStringIDs("bb", "long", "a"), Scores: []float32{3, 2, 1},
+	}}}}
+	fields = []*schemapb.FieldData{multiGroupByTestStringField(100, []string{"long", "a", "bb"}), fields[0]}
+	p.Runtime.MaxOutputSize = 3
+	out, err := runFixtureGraph(t.Context(), p, nil, hits, fields)
+	require.NoError(t, err)
+	require.Equal(t, []string{"a", "bb"}, out.Results.Ids.GetStrId().Data)
+	p.Runtime.MaxOutputSize--
+	_, err = runFixtureGraph(t.Context(), p, nil, hits, fields)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+}

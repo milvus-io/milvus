@@ -373,6 +373,49 @@ func ValidateNoBlobField(schema *schemapb.CollectionSchema) error {
 	return nil
 }
 
+// ID-aware hosts return both views of one immutable partition list. Keep the
+// name-based MetadataProvider contract for hosts without this capability.
+type partitionProviderByID interface {
+	GetPartitionsByID(context.Context, *model.CollectionMeta) (map[string]int64, []string, error)
+}
+
+// boundPartitions is private to one plan. Load lazily so a search without
+// partition routing does not make a metadata RPC. Hybrid subplans share it.
+type boundPartitions struct {
+	model.MetadataProvider
+	provider partitionProviderByID
+	col      *model.CollectionMeta
+	ids      map[string]int64
+	index    []string
+}
+
+func bindPartitions(md model.MetadataProvider, col *model.CollectionMeta) model.MetadataProvider {
+	provider, _ := md.(partitionProviderByID)
+	if provider == nil && col.Name == "" {
+		return md
+	}
+	return &boundPartitions{MetadataProvider: md, provider: provider, col: col}
+}
+
+func (p *boundPartitions) GetPartitions(ctx context.Context, db, _ string) (map[string]int64, error) {
+	if p.provider == nil {
+		return p.MetadataProvider.GetPartitions(ctx, db, p.col.Name)
+	}
+	var err error
+	if p.ids == nil {
+		p.ids, p.index, err = p.provider.GetPartitionsByID(ctx, p.col)
+	}
+	return p.ids, err
+}
+
+func (p *boundPartitions) GetPartitionsIndex(ctx context.Context, db, name string) ([]string, error) {
+	if p.provider == nil {
+		return p.MetadataProvider.GetPartitionsIndex(ctx, db, p.col.Name)
+	}
+	_, err := p.GetPartitions(ctx, db, name)
+	return p.index, err
+}
+
 type PartitionIndexProvider interface {
 	GetPartitionsIndex(context.Context, string, string) ([]string, error)
 }

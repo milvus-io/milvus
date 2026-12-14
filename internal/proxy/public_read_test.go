@@ -26,10 +26,12 @@ import (
 	"github.com/hashicorp/golang-lru/v2/expirable"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/proxy/reqregistry"
 	"github.com/milvus-io/milvus/internal/proxy/scheduler"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
@@ -37,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/queryclient/frontend"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -261,4 +264,126 @@ func TestDirectReadRejectsUninitializedClientAndPreservesCancellation(t *testing
 	_, err = node.admitRead(ctx)
 	require.ErrorIs(t, err, merr.ErrRequestCanceled)
 	require.Zero(t, node.publicReads.Load())
+}
+
+func TestProxyBoundPartitions(t *testing.T) {
+	for _, keyed := range []bool{false, true} {
+		t.Run(map[bool]string{false: "explicit", true: "key"}[keyed], func(t *testing.T) {
+			coord := &MockMixCoordClientInterface{}
+			cache, err := NewMetaCache(coord)
+			require.NoError(t, err)
+			node := &Proxy{}
+			node.setMetaCache(cache)
+			host := proxyQueryDependencies{node}
+			req := retryQueryRequest()
+			req.CollectionName = "alias"
+			req.PartitionNames = []string{"part_0"}
+			if keyed {
+				req.PartitionNames = nil
+				req.Expr = "tenant == 1"
+			}
+			schema, err := newSchemaInfo(&schemapb.CollectionSchema{Name: "original", Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				{FieldID: 101, Name: "tenant", DataType: schemapb.DataType_Int64, IsPartitionKey: keyed},
+				{FieldID: 102, Name: "vector", DataType: schemapb.DataType_FloatVector, TypeParams: []*commonpb.KeyValuePair{{Key: "dim", Value: "4"}}},
+			}})
+			require.NoError(t, err)
+			id := int64(100)
+			defer mockey.Mock((*MetaCache).GetCollectionInfo).To(func(context.Context, string, string, int64) (*collectionInfo, error) {
+				return &collectionInfo{CollID: id, DBName: "db", Schema: schema}, nil
+			}).Build().UnPatch()
+			meta, err := host.GetCollectionMeta(t.Context(), req.DbName, req.CollectionName, 0)
+			require.NoError(t, err)
+			id = 200
+			defer mockey.Mock((*MockMixCoordClientInterface).ShowPartitions).To(func(_ context.Context, in *milvuspb.ShowPartitionsRequest, _ ...grpc.CallOption) (*milvuspb.ShowPartitionsResponse, error) {
+				require.EqualValues(t, 100, in.CollectionID)
+				require.Empty(t, in.CollectionName)
+				require.Equal(t, "db", in.DbName)
+				return &milvuspb.ShowPartitionsResponse{Status: merr.Success(), PartitionNames: []string{"part_0"}, PartitionIDs: []int64{11}, CreatedTimestamps: []uint64{1}, CreatedUtcTimestamps: []uint64{1}}, nil
+			}).Build().UnPatch()
+			plan, err := frontend.BindQuery(t.Context(), &queryclient.QueryRequest{Req: req}, meta, host, queryclient.CurrentRuntimeConfig(), 1, 1, nil, false, nil, nil)
+			require.NoError(t, err)
+			require.Equal(t, []int64{11}, plan.PartitionIDs)
+			search := retrySearchRequest(t)
+			search.CollectionName, search.PartitionNames, search.Dsl = req.CollectionName, req.PartitionNames, req.Expr
+			hybrid := retryHybridRequest(t)
+			hybrid.CollectionName, hybrid.PartitionNames = req.CollectionName, req.PartitionNames
+			hybrid.Requests = []*milvuspb.SearchRequest{search, search}
+			for _, h := range []*milvuspb.HybridSearchRequest{nil, hybrid} {
+				sp, err := frontend.CompileSearch(t.Context(), search, h, frontend.SearchConfig{Meta: meta, Metadata: host, Runtime: queryclient.CurrentRuntimeConfig(), Timestamp: 1})
+				require.NoError(t, err)
+				require.Equal(t, []int64{11}, sp.PartitionIDs)
+				for _, sub := range sp.SubReqs {
+					require.Equal(t, []int64{11}, sub.PartitionIDs)
+				}
+			}
+		})
+	}
+}
+
+type readPhaseRecorder struct{ events []string }
+
+func (r *readPhaseRecorder) BeginAttempt() func() {
+	r.events = append(r.events, "begin")
+	return func() { r.events = append(r.events, "finish") }
+}
+func (r *readPhaseRecorder) SetRequestPhase(phase string) { r.events = append(r.events, phase) }
+
+func TestPublicReadExecutionPhase(t *testing.T) {
+	node, client := newDQLRetryProxy(t, "hot")
+	rec := &readPhaseRecorder{}
+	ctx := extension.WithDQLObserver(node.ctx, rec)
+	attempt := []string{"begin", "execute", "finish"}
+	node.publicReads.Inc()
+	r, err := node.Search(ctx, retrySearchRequest(t))
+	node.publicReads.Dec()
+	require.NoError(t, err)
+	require.ErrorIs(t, merr.Error(r.Status), merr.ErrServiceTooManyRequests)
+	require.Empty(t, rec.events)
+	req := retrySearchRequest(t)
+	req.SearchInput = &milvuspb.SearchRequest_Ids{Ids: retryIDs(1)}
+	req.OutputFields = []string{"vector"}
+	r, err = node.Search(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, merr.Error(r.Status))
+	require.EqualValues(t, 2, client.server.queries.Load())
+	require.Equal(t, attempt, rec.events)
+	rec.events = nil
+	r, err = node.HybridSearch(ctx, retryHybridRequest(t))
+	require.NoError(t, err)
+	require.NoError(t, merr.Error(r.Status))
+	require.Equal(t, attempt, rec.events)
+	rec.events = nil
+	for _, label := range []string{metrics.UpsertQueryLabel, metrics.DeleteQueryLabel} {
+		_, err := client.Query(ctx, &queryclient.QueryRequest{Req: retryQueryRequest(), Options: queryclient.RequestOptions{QueryLabel: label}})
+		require.NoError(t, err)
+	}
+	require.Empty(t, rec.events)
+	mockRetryReadiness(t, 1, func(int) (*commonpb.Status, error) { return merr.Success(), nil })
+	canceled, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var first context.Context
+	var cancelDuringRead bool
+	mockRetryQuery(t, client, func(ctx context.Context, _ *internalpb.RetrieveRequest) error {
+		if first == nil {
+			first = ctx
+			return merr.ErrCollectionNotLoaded
+		}
+		extension.ObserveDQLPhase(first, "execute")
+		if cancelDuringRead {
+			cancel()
+			return context.Canceled
+		}
+		return nil
+	})
+	q, err := node.Query(ctx, retryQueryRequest())
+	require.NoError(t, err)
+	require.NoError(t, merr.Error(q.Status))
+	require.Equal(t, append(attempt, attempt...), rec.events)
+	rec.events = nil
+	cancelDuringRead = true
+	q, err = node.Query(canceled, retryQueryRequest())
+	require.NoError(t, err)
+	require.EqualValues(t, merr.CanceledCode, q.Status.GetCode())
+	require.Equal(t, attempt, rec.events)
 }

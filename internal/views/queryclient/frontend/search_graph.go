@@ -148,6 +148,8 @@ func RunSearch[S any](ctx context.Context, p *SearchPlan, scan func(context.Cont
 		// Identity rank borrows the result. Mutating stages clone their input.
 		return c.Results[0], nil
 	}))
+	// ORDER BY applies pagination after gathering. Only check the winning page.
+	checkAtGather := needFields && !orderBy
 	if needFields || rerank {
 		filled := dag.Port[*milvuspb.SearchResults]("Organize")
 		if p.IsAdvanced && !needFields {
@@ -179,6 +181,9 @@ func RunSearch[S any](ctx context.Context, p *SearchPlan, scan func(context.Cont
 					return dag.Artifact[*milvuspb.SearchResults]{}, err
 				}
 				op.copyFields = true
+				if checkAtGather {
+					op.projection = p
+				}
 				data, err := op.run(ctx, f, []*schemapb.IDs{r.GetResults().GetIds()})
 				if err != nil {
 					return dag.Artifact[*milvuspb.SearchResults]{}, err
@@ -210,6 +215,11 @@ func RunSearch[S any](ctx context.Context, p *SearchPlan, scan func(context.Cont
 	}
 	final := dag.Port[*milvuspb.SearchResults]("Finalize")
 	nodes = append(nodes, dag.Join(final, result, reduced, func(ctx context.Context, r *milvuspb.SearchResults, c *Candidates) (dag.Artifact[*milvuspb.SearchResults], error) {
+		if !checkAtGather && p.aggCtx == nil {
+			if err := p.checkOutputSize(r.GetResults().GetIds(), r.GetResults().GetFieldsData(), nil); err != nil {
+				return dag.Artifact[*milvuspb.SearchResults]{}, err
+			}
+		}
 		r = proto.CloneOf(r)
 		if p.aggCtx == nil {
 			op, err := newEndOperator(p)

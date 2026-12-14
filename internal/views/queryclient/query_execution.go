@@ -38,7 +38,9 @@ func (c *viewQueryClientImpl) Query(ctx context.Context, req *QueryRequest) (*Qu
 	}
 	cfg := c.cfg.RuntimeConfig()
 	var iteratorTimestamp uint64
-	resp, cold, err := readScope(ctx, c, req.Req.GetDbName(), req.Req.GetCollectionName(), 0, req.Req.GetQueryParams(), req.Options, func(ctx context.Context, m *CollectionMeta, first bool) (*QueryResponse, error) {
+	label := req.Options.QueryLabel
+	topLevel := label != metrics.DeleteQueryLabel && label != metrics.UpsertQueryLabel && label != metrics.ReQueryLabel
+	resp, cold, err := readScope(ctx, c, req.Req.GetDbName(), req.Req.GetCollectionName(), 0, req.Req.GetQueryParams(), req.Options, topLevel, func(ctx context.Context, m *CollectionMeta, first bool) (*QueryResponse, error) {
 		attempt := *req
 		if !first && attempt.BarrierMVCCOnRetry != nil {
 			var err error
@@ -208,7 +210,7 @@ func (c *viewQueryClientImpl) scanQuery(ctx context.Context, p *frontend.QueryPl
 			}
 			return empty, c.loadError(ctx, p.CollectionID, p.PartitionIDs, err)
 		}
-		chunk, err := p.ConsumeStream(stream, cfg.MaxOutputSize)
+		chunk, err := p.ConsumeStream(stream, p.MaxOutputSize())
 		closeErr := stream.Close()
 		if err != nil {
 			if closeErr != nil {

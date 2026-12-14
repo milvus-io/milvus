@@ -86,3 +86,17 @@ func TestDQLObserverIgnoresPhasesFromCompletedAttempts(t *testing.T) {
 	require.Equal(t, []string{"queue", "queue", "execute"}, observer.phases)
 	require.EqualValues(t, 2, observer.finishes.Load())
 }
+
+func TestDirectDQLExecution(t *testing.T) {
+	observer := &testDQLObserver{}
+	ctx := WithDQLObserver(t.Context(), observer)
+	outer, done := BeginDQLExecution(ctx)
+	_, innerDone := BeginDQLExecution(outer)
+	innerDone()
+	require.Zero(t, observer.finishes.Load())
+	done()
+	ObserveDQLPhase(outer, "execute")
+	require.EqualValues(t, 1, observer.starts.Load())
+	require.EqualValues(t, 1, observer.finishes.Load())
+	require.Equal(t, []string{"execute"}, observer.phases)
+}

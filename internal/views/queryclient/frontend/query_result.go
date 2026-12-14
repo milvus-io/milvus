@@ -142,6 +142,9 @@ func (t *QueryPlan) streamRowSize(chunk *internalpb.RetrieveResults) func(int64)
 	return queryutil.NewOrderedRowSizeCalculator(projected, chunk.GetComputedResults(), nil).RowSize
 }
 
+// MaxOutputSize is the plan's client limit. Internal reads may be exempt.
+func (t *QueryPlan) MaxOutputSize() int64 { return t.maxOutputSize }
+
 // ConsumeStream materializes the final reduce stream, preserving its exact page and execution metadata.
 func (t *QueryPlan) ConsumeStream(stream queryreducestream.ReduceStream, maxOutputSize int64) (*internalpb.RetrieveResults, error) {
 	output := &internalpb.RetrieveResults{

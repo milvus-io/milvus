@@ -657,7 +657,7 @@ func BindQuery(ctx context.Context, req *model.QueryRequest, colInfo *model.Coll
 		}
 		t.plan = planparserv2.CreateRequeryPlan(pk, req.IDs)
 	}
-	if err := t.bind(ctx, req, colInfo, metadata, runtime, observer, count); err != nil {
+	if err := t.bind(ctx, req, colInfo, bindPartitions(metadata, colInfo), runtime, observer, count); err != nil {
 		return nil, err
 	}
 	return t, nil
@@ -698,8 +698,10 @@ func (t *QueryPlan) bind(ctx context.Context, req *model.QueryRequest, colInfo *
 			"because the mustUsePartitionKey config is true")
 	}
 
+	// Upsert reads target the write partition, even when Query accepts patterns.
+	explicitUpsert := !t.retained && t.QueryLabel == metrics.UpsertQueryLabel && len(t.request.PartitionNames) > 0
 	for _, tag := range t.request.PartitionNames {
-		if err := ValidatePartitionTag(tag, false); err != nil {
+		if err := ValidatePartitionTag(tag, explicitUpsert); err != nil {
 			mlog.Warn(ctx, "invalid partition name", mlog.String("partition name", tag))
 			return err
 		}
@@ -796,8 +798,20 @@ func (t *QueryPlan) bind(ctx context.Context, req *model.QueryRequest, colInfo *
 		return merr.WrapErrParameterInvalidMsg("empty expression should be used with limit")
 	}
 
-	// convert partition names only when requery is false
-	if !t.retained {
+	if explicitUpsert {
+		partitions, err := metadata.GetPartitions(ctx, t.request.GetDbName(), t.request.CollectionName)
+		if err != nil {
+			return err
+		}
+		t.PartitionIDs = make([]int64, len(t.request.PartitionNames))
+		for i, name := range t.request.PartitionNames {
+			id, ok := partitions[name]
+			if !ok {
+				return merr.WrapErrAsInputError(merr.WrapErrPartitionNotFound(name))
+			}
+			t.PartitionIDs[i] = id
+		}
+	} else if !t.retained {
 		partitionNames := t.request.GetPartitionNames()
 		if schema.IsPartitionKeyCollection() {
 			expr, err := exprutil.ParseExprFromPlan(t.plan)

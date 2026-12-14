@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
@@ -16,6 +17,7 @@ import (
 	querynode "github.com/milvus-io/milvus/internal/querynodev2/client/handler"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/schemautil"
+	"github.com/milvus-io/milvus/internal/views/queryclient/frontend"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -188,4 +190,55 @@ func TestStandaloneClusterHandles(t *testing.T) {
 	require.Nil(t, override.deps.AutoLoad)
 	override.Close()
 	require.Equal(t, 2, qn.closed)
+}
+
+func TestStandaloneBoundPartitions(t *testing.T) {
+	for _, keyed := range []bool{false, true} {
+		for _, op := range []string{"query", "search", "hybrid"} {
+			t.Run(op+map[bool]string{true: "_key", false: "_explicit"}[keyed], func(t *testing.T) {
+				c, req := searchFixture(t)
+				schema := proto.CloneOf(c.deps.Metadata.(*staticQueryMeta).meta.Schema.CollectionSchema)
+				req.CollectionName = "alias"
+				req.PartitionNames = []string{"part_0"}
+				req.Dsl = "pk > 0"
+				if keyed {
+					schema.Fields = append(schema.Fields, &schemapb.FieldSchema{FieldID: 103, Name: "tenant", DataType: schemapb.DataType_Int64, IsPartitionKey: true})
+					req.Dsl, req.PartitionNames = "tenant == 1", nil
+				}
+				coord := &clusterTestCoord{col: &milvuspb.DescribeCollectionResponse{Status: merr.Success(), DbName: "library", CollectionID: 100, Schema: schema, VirtualChannelNames: []string{"p_100v0"}}}
+				md := newClusterMetadata(coord, &clusterTestWAL{schemas: &clusterTestSchema{schema: &schemautil.SchemaInfo{CollectionSchema: schema}}})
+				ctx := t.Context()
+				m, err := md.GetCollectionMeta(ctx, req.DbName, req.CollectionName, 0)
+				require.NoError(t, err)
+				coord.col.CollectionID = 200 // alias now points at a different collection
+				calls := 0
+				defer mockey.Mock((*clusterTestCoord).ShowPartitions).To(func(_ context.Context, in *milvuspb.ShowPartitionsRequest, _ ...grpc.CallOption) (*milvuspb.ShowPartitionsResponse, error) {
+					calls++
+					require.Empty(t, in.CollectionName)
+					require.Equal(t, "library", in.DbName)
+					require.EqualValues(t, 100, in.CollectionID)
+					return &milvuspb.ShowPartitionsResponse{Status: merr.Success(), PartitionNames: []string{"part_0"}, PartitionIDs: []int64{77}, CreatedTimestamps: []uint64{1}, CreatedUtcTimestamps: []uint64{1}}, nil
+				}).Build().UnPatch()
+				cfg := c.cfg.RuntimeConfig()
+				if op == "query" {
+					q := &QueryRequest{Req: &milvuspb.QueryRequest{DbName: req.DbName, CollectionName: req.CollectionName, PartitionNames: req.PartitionNames, Expr: req.Dsl}}
+					plan, err := frontend.BindQuery(ctx, q, m, md, cfg, 1, 1, nil, false, nil, nil)
+					require.NoError(t, err)
+					require.Equal(t, []int64{77}, plan.PartitionIDs)
+				} else {
+					var hybrid *milvuspb.HybridSearchRequest
+					if op == "hybrid" {
+						hybrid = &milvuspb.HybridSearchRequest{DbName: req.DbName, CollectionName: req.CollectionName, PartitionNames: req.PartitionNames, Requests: []*milvuspb.SearchRequest{req, req}, RankParams: []*commonpb.KeyValuePair{{Key: "limit", Value: "2"}}}
+					}
+					plan, err := frontend.CompileSearch(ctx, req, hybrid, frontend.SearchConfig{Meta: m, Metadata: md, Runtime: cfg, Timestamp: 1})
+					require.NoError(t, err)
+					require.Equal(t, []int64{77}, plan.PartitionIDs)
+					for _, sub := range plan.SubReqs {
+						require.Equal(t, []int64{77}, sub.PartitionIDs)
+					}
+				}
+				require.Equal(t, 1, calls)
+			})
+		}
+	}
 }

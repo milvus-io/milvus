@@ -8,13 +8,21 @@ Proxy supplies adapters for its MetaCache, timestamp allocator, readiness policy
 
 ExecuteDQL can retry that local rejection independently of errors from a downstream service. Request cancellation follows the original context through readiness, retries and shard execution.
 
+For direct reads, an installed DQL observer receives `execute` once per top-level attempt. Admission rejections and internal reads do not start attempts. A retry starts a fresh attempt after backoff. Direct execution has no queue phase.
+
 ## Planning a public request
 
 The frontend binds the request against the published collection schema. The DAG compiler checks artifact types and dependencies before execution, then retains the nodes reachable from its declared outputs. Each execution owns its values and per-node metadata. A shared ancestor runs once. Query can stream the reduction or consume per-shard batches. A complete primary-key read checks truncation before mutation code can emit writes.
 
+The standalone and Proxy metadata adapters resolve explicit partitions and partition keys by the bound collection ID. One plan shares a single partition map and key index across HybridSearch subrequests. Name-only metadata providers remain supported. A nil HybridSearch subrequest produces an indexed parameter error before conversion.
+
 Search uses the same planner for ordinary Search, HybridSearch and ExplainSearch. The execution graph reduces candidates, fetches retained fields when required by ranking or output projection, applies ranking and highlighting, and assembles the public result. Search-by-PK resolves stored vectors internally. Approximate search may rerun with the limit optimization disabled. The sampling flag on the successful approximate result selects recall evaluation, including when fallback provided that result. Ground truth uses the existing retry and billing rules.
 
+Search and HybridSearch apply `MaxOutputSize` to the projected field payload of flat hits. Repeated hits count separately. The primary key counts only when selected for output. Retained requery checks the winning rows before gathering them, except when ORDER BY still has to select a page. Inline results and ordered pages are checked before final assembly. Earlier reduction limits still protect intermediate allocations. Internal Upsert reads use the same client-side exemption in streaming and batch mode. Worker limits still apply.
+
 Read recovery can refresh a retired view and rebind a collection. Iterator requests keep their fixed snapshot. Retained requery uses the selected plans, schema and MVCC from the candidate-producing read. Result metadata and storage cost describe the successful attempt.
+
+When storage tracking is enabled, Proxy adds the remote and total bytes of every successful Search or HybridSearch pass to its scan counters, even when a later pass fails or the caller cancels. The response carries the storage cost of the returned pass. Query records one scan cost on RPC success.
 
 With `RequestUsageReporter` installed, Proxy reports usage once per successful RPC. Query counts only reads completed in the final successful attempt, including the percentile summary and any successful candidate rescan. Search and HybridSearch accumulate billable reads across attempts. Each successful request counts returned bytes once.
 
@@ -167,6 +175,10 @@ for the original collection ID, rebuilds its plan and reads at a new BarrierMVCC
 If the name resolves to a replacement collection, the request fails before writing.
 Upsert keeps its write schema and rebuilds the query task, read schema and
 channel snapshots. Partial upsert uses the successful read's snapshots for CAS.
+An explicit Upsert read partition must be a valid write partition name and
+match the bound collection's partition map exactly. A missing name returns
+`ErrPartitionNotFound` (200, Input) before scanning. Public Query retains its
+configured partition pattern matching and parameter errors.
 
 With AutoLoad enabled, the read waits until the collection is ready at its current
 load configuration. That includes a loaded collection during a load-requirement
