@@ -19,7 +19,9 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
+	"github.com/milvus-io/milvus/internal/datanode/importv2"
 	"github.com/milvus-io/milvus/internal/dataview"
+	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	streamingcatalog "github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
@@ -28,6 +30,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/resource"
+	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -37,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/adaptor"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/rmq"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -242,10 +246,15 @@ func TestSnapshotAnchorOldManifestAndDroppedInputs(t *testing.T) {
 func TestSnapshotAnchorUnversionedDeletesFrozen(t *testing.T) {
 	h, c := anchorFixture(t)
 	m := h.s.meta
+	root := m.ChunkManager.RootPath()
+	defer mockey.Mock(binlog.GetRootPath).Return(root).Build().UnPatch()
 	src := admissionSegment(1)
 	src.StorageVersion = storage.StorageV2
-	src.ManifestPath = "files/insert_log/1/1/1/_metadata/manifest.json"
-	src.Binlogs[0].Binlogs[0].LogPath = "files/insert_log/1/1/1/1/1"
+	src.ManifestPath = filepath.Join(root, "insert_log/1/1/1/_metadata/manifest.json")
+	src.Binlogs[0].Binlogs[0].LogPath = filepath.Join(root, "insert_log/1/1/1/1/1")
+	src.Binlogs[0].Binlogs[0].EntriesNum = src.NumOfRows
+	src.Deltalogs = anchorL0(7, 60, 70).Deltalogs
+	src.Deltalogs[0].Binlogs[0].EntriesNum = 1
 	m.Segments.SetSegment(1, src)
 	v, release, err := h.s.PinLatest(t.Context(), 1)
 	require.NoError(t, err)
@@ -255,12 +264,64 @@ func TestSnapshotAnchorUnversionedDeletesFrozen(t *testing.T) {
 	require.Len(t, data.Segments, 1)
 	// The normal L0 commit operator appends a post-cut delete to the live base.
 	require.NoError(t, m.UpdateSegmentsInfo(t.Context(), meta.AddL0DeltalogsOperator(1, anchorL0(8, 150, 160).GetDeltalogs())))
-	require.NotEmpty(t, m.GetSegment(t.Context(), 1).GetDeltalogs())
+	live := m.GetSegment(t.Context(), 1).GetDeltalogs()[0].Binlogs
+	require.Len(t, live, 2)
+	require.EqualValues(t, 8, live[1].LogID)
 	require.NoError(t, h.ReadDataViewShard(t.Context(), c, v, data))
-	require.Empty(t, data.Segments[0].GetDeltalogs())
+	desc := data.Segments[0]
+	require.Len(t, desc.Deltalogs, 1)
+	require.Len(t, desc.Deltalogs[0].Binlogs, 1)
+	delta := metautil.BuildDeltaLogPath(root, 1, 1, 1, 7)
+	t.Run("frozen delta", func(t *testing.T) {
+		require.Equal(t, delta, desc.Deltalogs[0].Binlogs[0].LogPath)
+		require.Empty(t, src.Deltalogs[0].Binlogs[0].LogPath)
+	})
 	require.Equal(t, src.ManifestPath, data.Segments[0].ManifestPath)
 	require.Equal(t, src.ManifestPath, data.StorageManifests[0].Manifest)
 	require.Equal(t, src.Binlogs[0].Binlogs[0].LogPath, data.Segments[0].Binlogs[0].Binlogs[0].LogPath)
+	t.Run("copy and expand the target delta", func(t *testing.T) {
+		ctx, cm := t.Context(), m.ChunkManager
+		codec := storage.NewDeleteCodec()
+		blob, err := codec.Serialize(1, 1, 1, storage.NewDeleteData([]storage.PrimaryKey{storage.NewInt64PrimaryKey(42)}, []uint64{70}))
+		require.NoError(t, err)
+		require.NoError(t, cm.Write(ctx, delta, blob.Value))
+		require.NoError(t, cm.Write(ctx, desc.ManifestPath, []byte("{}")))
+		require.NoError(t, cm.Write(ctx, desc.Binlogs[0].Binlogs[0].LogPath, []byte("data")))
+		cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: root}
+		result, _, err := importv2.CopySegmentAndIndexFiles(ctx, make(chan struct{}, 1), cm, cfg, cfg, storage.NewObjectStore(cm), "", "",
+			&datapb.CopySegmentSource{
+				CollectionId: 1, PartitionId: 1, SegmentId: 1, StorageVersion: desc.StorageVersion,
+				ManifestPath: desc.ManifestPath, InsertBinlogs: desc.Binlogs, DeltaBinlogs: desc.Deltalogs,
+			},
+			&datapb.CopySegmentTarget{CollectionId: 1, PartitionId: 1, SegmentId: 9, TargetRootPath: root}, nil)
+		require.NoError(t, err)
+		target := admissionSegment(9)
+		target.StorageVersion, target.ManifestPath = desc.StorageVersion, result.ManifestPath
+		target.Binlogs, target.Deltalogs = result.Binlogs, result.Deltalogs
+		require.Len(t, target.Deltalogs, 1)
+		require.Len(t, target.Deltalogs[0].Binlogs, 1)
+		require.EqualValues(t, 7, target.Deltalogs[0].Binlogs[0].LogID)
+		require.Empty(t, target.Deltalogs[0].Binlogs[0].LogPath)
+		m.Segments.SetSegment(9, target)
+		infos, _, err := h.s.GetQueryViewSegmentLoadInfos(ctx, 1, []int64{9}, types.QueryViewIndexResolveLocally)
+		require.NoError(t, err)
+		require.Len(t, infos, 1)
+		load := infos[0].GetLoadInfo()
+		require.NotNil(t, load)
+		require.EqualValues(t, storage.StorageV2, load.StorageVersion)
+		require.Empty(t, load.ManifestPath)
+		require.Equal(t, filepath.Join(root, "insert_log/1/1/9/_metadata/manifest.json"), m.GetSegment(ctx, 9).ManifestPath)
+		require.Len(t, load.Deltalogs, 1)
+		require.Len(t, load.Deltalogs[0].Binlogs, 1)
+		path := load.Deltalogs[0].Binlogs[0].LogPath
+		require.Equal(t, metautil.BuildDeltaLogPath(root, 1, 1, 9, 7), path)
+		raw, err := cm.Read(ctx, path)
+		require.NoError(t, err)
+		_, _, deletes, err := codec.Deserialize([]*storage.Blob{{Value: raw}})
+		require.NoError(t, err)
+		require.Equal(t, []uint64{70}, deletes.DeleteTimestamps())
+		require.Equal(t, storage.NewInt64PrimaryKey(42), deletes.DeletePks().Get(0))
+	})
 	require.ErrorIs(t, h.ReadDataViewShard(t.Context(), c, v, &snapshotstorage.SnapshotData{}), merr.ErrDataIntegrity)
 	bad := src.Clone()
 	bad.StorageVersion = storage.StorageV3
