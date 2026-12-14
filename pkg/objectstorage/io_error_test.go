@@ -30,12 +30,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-type fakeTimeoutNetErr struct{}
-
-func (fakeTimeoutNetErr) Error() string   { return "i/o timeout" }
-func (fakeTimeoutNetErr) Timeout() bool   { return true }
-func (fakeTimeoutNetErr) Temporary() bool { return true }
-
 func TestToMilvusIoError_TransientClassification(t *testing.T) {
 	const fileName = "files/insert_log/1/2/3/_stats/bloom_filter.100/10"
 
@@ -106,12 +100,6 @@ func TestToMilvusIoError_TransientClassification(t *testing.T) {
 			retryable: true,
 		},
 		{
-			name:      "network timeout",
-			input:     fakeTimeoutNetErr{},
-			wantErr:   merr.ErrServiceUnavailable,
-			retryable: true,
-		},
-		{
 			name:      "connection refused",
 			input:     syscall.ECONNREFUSED,
 			wantErr:   merr.ErrServiceUnavailable,
@@ -120,6 +108,12 @@ func TestToMilvusIoError_TransientClassification(t *testing.T) {
 		{
 			name:      "broken pipe",
 			input:     syscall.EPIPE,
+			wantErr:   merr.ErrServiceUnavailable,
+			retryable: true,
+		},
+		{
+			name:      "etimedout",
+			input:     syscall.ETIMEDOUT,
 			wantErr:   merr.ErrServiceUnavailable,
 			retryable: true,
 		},

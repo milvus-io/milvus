@@ -19,7 +19,6 @@ package objectstorage
 import (
 	"io"
 	"io/fs"
-	"net"
 	"net/http"
 	"strings"
 	"syscall"
@@ -194,11 +193,7 @@ func classifyHTTPStatusError(fileName string, statusCode int, err error) error {
 }
 
 func isTransientNetworkError(err error) bool {
-	if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ETIMEDOUT) {
-		return true
-	}
-	var netErr net.Error
-	return errors.As(err, &netErr) && netErr.Timeout()
+	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ETIMEDOUT)
 }
 
 // isSTSThrottlingError matches raw STS rate-limit errors returned by third-party
