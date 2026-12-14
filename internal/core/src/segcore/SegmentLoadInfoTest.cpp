@@ -716,39 +716,44 @@ TEST_F(SegmentLoadInfoTest,
     EXPECT_TRUE(diff.indexes_to_drop.count(FieldId(101)) > 0);
 }
 
-TEST_F(SegmentLoadInfoTest, OrdinaryIndexConversionResolvesWarmupPrecedence) {
-    auto wire = schema_->ToProto();
+TEST_F(SegmentLoadInfoTest, IndexWarmupPrecedenceByCollectionMode) {
+    auto wire = SourceLocationTestSchema()->ToProto();
+    auto* field = wire.mutable_fields(1);
+    field->set_data_type(proto::schema::FloatVector);
+    auto* dim = field->add_type_params();
+    dim->set_key("dim");
+    dim->set_value("128");
     auto* vector_policy = wire.add_properties();
     vector_policy->set_key(WARMUP_VECTOR_INDEX_KEY);
     vector_policy->set_value("sync");
     auto* scalar_policy = wire.add_properties();
     scalar_policy->set_key(WARMUP_SCALAR_INDEX_KEY);
     scalar_policy->set_value("disable");
-    const auto schema = Schema::ParseFrom(wire);
-    SegmentLoadInfo info(proto_, schema);
-    auto vec = proto_.index_infos(0);
-    auto scalar = proto_.index_infos(1);
-    const auto convert = [&](const auto& index) {
-        return info
-            .ConvertFieldIndexInfoToLoadIndexInfo(&index, proto_.segmentid())
-            .warmup_policy;
-    };
-    SegmentLoadInfo defaults(proto_, schema_);
-    EXPECT_EQ(
-        defaults.ConvertFieldIndexInfoToLoadIndexInfo(&vec, proto_.segmentid())
-            .warmup_policy,
-        "");
-    EXPECT_EQ(convert(vec), "sync");
-    EXPECT_EQ(convert(scalar), "disable");
-    auto* per_index = vec.add_index_params();
-    per_index->set_key(index::WARMUP);
-    per_index->set_value("async");
-    EXPECT_EQ(convert(vec), "async");
-    schema->UpdateLoadFields({102});
-    EXPECT_EQ(convert(vec), "disable");
-    schema->UpdateLoadFields({101, 102});
-    per_index->set_value("");
-    EXPECT_EQ(convert(vec), "sync");
+    for (bool enabled : {false, true}) {
+        SCOPED_TRACE(enabled);
+        wire.mutable_properties(0)->set_value(enabled ? "true" : "false");
+        const auto schema = Schema::ParseFrom(wire);
+        SegmentLoadInfo info(proto_, schema);
+        auto vec = proto_.index_infos(0);
+        const auto& scalar = proto_.index_infos(1);
+        const auto convert = [&](const auto& index) {
+            return info
+                .ConvertFieldIndexInfoToLoadIndexInfo(&index,
+                                                      proto_.segmentid())
+                .warmup_policy;
+        };
+        EXPECT_EQ(convert(vec), enabled ? "sync" : "");
+        EXPECT_EQ(convert(scalar), enabled ? "disable" : "");
+        auto* per_index = vec.add_index_params();
+        per_index->set_key(index::WARMUP);
+        per_index->set_value("async");
+        EXPECT_EQ(convert(vec), "async");
+        schema->UpdateLoadFields({102});
+        EXPECT_EQ(convert(vec), enabled ? "disable" : "async");
+        schema->UpdateLoadFields({101, 102});
+        per_index->set_value("");
+        EXPECT_EQ(convert(vec), enabled ? "sync" : "");
+    }
 }
 
 TEST_F(SegmentLoadInfoTest, NoRawDataReplacesChangedANNBuildIdentity) {

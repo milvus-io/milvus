@@ -257,164 +257,176 @@ FillRetrieveFieldsOrdered(CSegmentInterface* segments,
                     static_cast<SegmentInternalInterface*>(segments[seg_idx]);
             }
 
-            auto estimate_missing_field_bytes =
-                [](const milvus::FieldMeta& fm) {
-                    const auto data_type = fm.get_data_type();
-                    if (milvus::IsVectorDataType(data_type)) {
-                        // Missing nullable vector rows carry validity only.
-                        return static_cast<int64_t>(sizeof(bool));
-                    }
-                    if (!milvus::IsVariableDataType(data_type)) {
-                        return static_cast<int64_t>(fm.get_sizeof());
-                    }
-                    if (fm.default_value().has_value()) {
-                        const auto& val = *fm.default_value();
-                        if (val.has_string_data()) {
-                            return static_cast<int64_t>(
-                                val.string_data().size());
+            if (plan->schema_->is_no_raw_data_mode()) {
+                auto estimate_missing_field_bytes =
+                    [](const milvus::FieldMeta& fm) {
+                        const auto data_type = fm.get_data_type();
+                        if (milvus::IsVectorDataType(data_type)) {
+                            // Missing nullable vector rows carry validity only.
+                            return static_cast<int64_t>(sizeof(bool));
                         }
-                        if (val.has_bytes_data()) {
-                            return static_cast<int64_t>(
-                                val.bytes_data().size());
+                        if (!milvus::IsVariableDataType(data_type)) {
+                            return static_cast<int64_t>(fm.get_sizeof());
+                        }
+                        if (fm.default_value().has_value()) {
+                            const auto& val = *fm.default_value();
+                            if (val.has_string_data()) {
+                                return static_cast<int64_t>(
+                                    val.string_data().size());
+                            }
+                            if (val.has_bytes_data()) {
+                                return static_cast<int64_t>(
+                                    val.bytes_data().size());
+                            }
+                        }
+                        return int64_t{0};
+                    };
+
+                // Keep each sealed generation pinned from its size estimate
+                // through output materialization.
+                const auto max_output_size =
+                    milvus::segcore::SegcoreConfig::get_max_output_size();
+                AssertInfo(max_output_size >= 0, "negative output byte budget");
+                int64_t estimated_size = 0;
+                for (auto& [segment_index, selected] : segment_fields) {
+                    milvus::futures::throwIfCancelled(cancel_token);
+                    selected.read_lease =
+                        AcquireSegmentReadLease(selected.segment, cancel_token);
+                    if (selected.read_lease) {
+                        selected.snapshot =
+                            selected.segment->CaptureReadSnapshot();
+                    }
+
+                    auto segment_schema =
+                        selected.snapshot
+                            ? selected.snapshot->get_schema_snapshot()
+                            : selected.segment->get_schema_snapshot();
+                    std::vector<FieldId> present_fields;
+                    present_fields.reserve(plan->field_ids_.size());
+                    int64_t missing_average_size = 0;
+                    for (auto field_id : plan->field_ids_) {
+                        if (milvus::SystemProperty::Instance().IsSystem(
+                                field_id) ||
+                            (segment_schema != nullptr &&
+                             segment_schema->get_fields().find(field_id) !=
+                                 segment_schema->get_fields().end())) {
+                            present_fields.push_back(field_id);
+                            continue;
+                        }
+                        const auto missing_bytes = estimate_missing_field_bytes(
+                            (*plan->schema_)[field_id]);
+                        if (!milvus::segcore::TryAddOutputSize(
+                                missing_bytes, 1, missing_average_size)) {
+                            ThrowInfo(
+                                milvus::InvalidParameter,
+                                "estimated query output size overflows the "
+                                "byte budget");
                         }
                     }
-                    return int64_t{0};
-                };
 
-            // Keep each sealed generation pinned from its size estimate
-            // through output materialization.
-            const auto max_output_size =
-                milvus::segcore::SegcoreConfig::get_max_output_size();
-            AssertInfo(max_output_size >= 0, "negative output byte budget");
-            int64_t estimated_size = 0;
-            for (auto& [segment_index, selected] : segment_fields) {
-                milvus::futures::throwIfCancelled(cancel_token);
-                selected.read_lease =
-                    AcquireSegmentReadLease(selected.segment, cancel_token);
-                if (selected.read_lease) {
-                    selected.snapshot = selected.segment->CaptureReadSnapshot();
-                }
-
-                auto segment_schema =
-                    selected.snapshot ? selected.snapshot->get_schema_snapshot()
-                                      : selected.segment->get_schema_snapshot();
-                std::vector<FieldId> present_fields;
-                present_fields.reserve(plan->field_ids_.size());
-                int64_t missing_average_size = 0;
-                for (auto field_id : plan->field_ids_) {
-                    if (milvus::SystemProperty::Instance().IsSystem(field_id) ||
-                        (segment_schema != nullptr &&
-                         segment_schema->get_fields().find(field_id) !=
-                             segment_schema->get_fields().end())) {
-                        present_fields.push_back(field_id);
-                        continue;
+                    int64_t average_size = missing_average_size;
+                    if (!present_fields.empty()) {
+                        const auto present_average =
+                            selected.segment->get_fields_avg_size(
+                                present_fields, selected.snapshot);
+                        if (!milvus::segcore::TryAddOutputSize(
+                                present_average, 1, average_size)) {
+                            ThrowInfo(
+                                milvus::InvalidParameter,
+                                "estimated query output size overflows the "
+                                "byte budget");
+                        }
                     }
-                    const auto missing_bytes = estimate_missing_field_bytes(
-                        (*plan->schema_)[field_id]);
                     if (!milvus::segcore::TryAddOutputSize(
-                            missing_bytes, 1, missing_average_size)) {
-                        ThrowInfo(milvus::InvalidParameter,
-                                  "estimated query output size overflows the "
-                                  "byte budget");
+                            average_size,
+                            selected.segment_offsets.size(),
+                            estimated_size)) {
+                        ThrowInfo(
+                            milvus::InvalidParameter,
+                            "estimated query output size overflows the byte "
+                            "budget");
                     }
                 }
-
-                int64_t average_size = missing_average_size;
-                if (!present_fields.empty()) {
-                    const auto present_average =
-                        selected.segment->get_fields_avg_size(
-                            present_fields, selected.snapshot);
-                    if (!milvus::segcore::TryAddOutputSize(
-                            present_average, 1, average_size)) {
-                        ThrowInfo(milvus::InvalidParameter,
-                                  "estimated query output size overflows the "
-                                  "byte budget");
-                    }
+                if (estimated_size > max_output_size) {
+                    ThrowInfo(
+                        milvus::InvalidParameter,
+                        "estimated query output size {} exceeds remaining "
+                        "output byte budget {}",
+                        estimated_size,
+                        max_output_size);
                 }
-                if (!milvus::segcore::TryAddOutputSize(
-                        average_size,
-                        selected.segment_offsets.size(),
-                        estimated_size)) {
-                    ThrowInfo(milvus::InvalidParameter,
-                              "estimated query output size overflows the byte "
-                              "budget");
-                }
-            }
-            if (estimated_size > max_output_size) {
-                ThrowInfo(milvus::InvalidParameter,
-                          "estimated query output size {} exceeds remaining "
-                          "output byte budget {}",
-                          estimated_size,
-                          max_output_size);
             }
 
             auto dynamic_field_id = plan->schema_->get_dynamic_field_id();
 
-            auto materialize_segment =
-                [&, sequence = milvus::OpContext{}.sequence_id](
-                    RetrieveSegmentFields& materialized) {
-                    milvus::OpContext op_ctx(cancel_token, sequence);
-                    op_ctx.runtime_load_priority =
-                        milvus::kUrgentRuntimeLoadPriority;
-                    // Growing segments have no pinned generation and keep their
-                    // capture on the materialization executor.
-                    auto snapshot =
-                        materialized.read_lease
-                            ? materialized.snapshot
-                            : materialized.segment->CaptureReadSnapshot();
-                    auto fetch_one = [&](FieldId field_id,
-                                         milvus::OpContext* field_ctx) {
-                        if (milvus::SystemProperty::Instance().IsSystem(
-                                field_id)) {
-                            auto system_type =
-                                milvus::SystemProperty::Instance()
-                                    .GetSystemFieldType(field_id);
-                            auto count = materialized.segment_offsets.size();
-                            milvus::FixedVector<int64_t> output(count);
-                            materialized.segment->bulk_subscript(
-                                field_ctx,
-                                system_type,
-                                materialized.segment_offsets.data(),
-                                count,
-                                output.data());
-                            auto data_array = std::make_unique<DataArray>();
-                            data_array->set_field_id(field_id.get());
-                            data_array->set_type(
-                                milvus::proto::schema::DataType::Int64);
-                            auto* obj = data_array->mutable_scalars()
-                                            ->mutable_long_data();
-                            auto* raw =
-                                reinterpret_cast<const int64_t*>(output.data());
-                            obj->mutable_data()->Add(raw, raw + count);
-                            return data_array;
-                        }
-                        auto& field_meta = plan->schema_->operator[](field_id);
-                        const std::vector<std::string>* dynamic_field_names =
-                            (dynamic_field_id.has_value() &&
-                             dynamic_field_id.value() == field_id &&
-                             !plan->target_dynamic_fields_.empty())
-                                ? &plan->target_dynamic_fields_
-                                : nullptr;
-                        return milvus::segcore::BulkSubscriptWithSnapshot(
-                            materialized.segment,
-                            snapshot,
+            auto materialize_segment = [&,
+                                        sequence =
+                                            milvus::OpContext{}.sequence_id](
+                                           RetrieveSegmentFields&
+                                               materialized) {
+                milvus::OpContext op_ctx(cancel_token, sequence);
+                op_ctx.runtime_load_priority =
+                    milvus::kUrgentRuntimeLoadPriority;
+                auto local_read_lease =
+                    materialized.read_lease
+                        ? std::shared_ptr<milvus::segcore::SegmentReadLease>{}
+                        : AcquireSegmentReadLease(materialized.segment,
+                                                  cancel_token);
+                auto snapshot =
+                    materialized.read_lease
+                        ? materialized.snapshot
+                        : materialized.segment->CaptureReadSnapshot();
+                auto fetch_one = [&](FieldId field_id,
+                                     milvus::OpContext* field_ctx) {
+                    if (milvus::SystemProperty::Instance().IsSystem(field_id)) {
+                        auto system_type = milvus::SystemProperty::Instance()
+                                               .GetSystemFieldType(field_id);
+                        auto count = materialized.segment_offsets.size();
+                        milvus::FixedVector<int64_t> output(count);
+                        materialized.segment->bulk_subscript(
                             field_ctx,
-                            field_id,
-                            field_meta,
+                            system_type,
                             materialized.segment_offsets.data(),
-                            materialized.segment_offsets.size(),
-                            dynamic_field_names);
-                    };
-                    auto fetched_fields = milvus::segcore::FetchOutputFields(
-                        plan->field_ids_,
-                        materialized.segment->get_segment_id(),
-                        &op_ctx,
-                        fetch_one);
-                    for (auto& fetched : fetched_fields) {
-                        materialized.fields[fetched.field_id] =
-                            std::move(fetched.field_data);
+                            count,
+                            output.data());
+                        auto data_array = std::make_unique<DataArray>();
+                        data_array->set_field_id(field_id.get());
+                        data_array->set_type(
+                            milvus::proto::schema::DataType::Int64);
+                        auto* obj =
+                            data_array->mutable_scalars()->mutable_long_data();
+                        auto* raw =
+                            reinterpret_cast<const int64_t*>(output.data());
+                        obj->mutable_data()->Add(raw, raw + count);
+                        return data_array;
                     }
+                    auto& field_meta = plan->schema_->operator[](field_id);
+                    const std::vector<std::string>* dynamic_field_names =
+                        (dynamic_field_id.has_value() &&
+                         dynamic_field_id.value() == field_id &&
+                         !plan->target_dynamic_fields_.empty())
+                            ? &plan->target_dynamic_fields_
+                            : nullptr;
+                    return milvus::segcore::BulkSubscriptWithSnapshot(
+                        materialized.segment,
+                        snapshot,
+                        field_ctx,
+                        field_id,
+                        field_meta,
+                        materialized.segment_offsets.data(),
+                        materialized.segment_offsets.size(),
+                        dynamic_field_names);
                 };
+                auto fetched_fields = milvus::segcore::FetchOutputFields(
+                    plan->field_ids_,
+                    materialized.segment->get_segment_id(),
+                    &op_ctx,
+                    fetch_one);
+                for (auto& fetched : fetched_fields) {
+                    materialized.fields[fetched.field_id] =
+                        std::move(fetched.field_data);
+                }
+            };
             milvus::segcore::MaterializeOutputSegments(
                 segment_fields, cancel_token, materialize_segment);
 

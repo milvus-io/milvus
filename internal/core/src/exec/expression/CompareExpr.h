@@ -161,6 +161,7 @@ class PhyCompareFilterExpr : public Expr {
           expr_(expr) {
         segment_chunk_reader_.SetSnapshot(snapshot);
         auto schema = segment_chunk_reader_.GetSchemaSnapshot();
+        is_no_raw_data_mode_ = schema->is_no_raw_data_mode();
         auto& left_field_meta = (*schema)[left_field_];
         auto& right_field_meta = (*schema)[right_field_];
         pinned_index_left_ =
@@ -610,6 +611,7 @@ class PhyCompareFilterExpr : public Expr {
  private:
     const FieldId left_field_;
     const FieldId right_field_;
+    bool is_no_raw_data_mode_{false};
     bool is_left_indexed_;
     bool is_right_indexed_;
     bool left_use_index_data_;

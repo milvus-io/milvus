@@ -834,8 +834,8 @@ ChunkedSegmentSealedImpl::LoadVecIndex(LoadIndexInfo& info,
             DropVectorIndexing(*next_runtime, field_id);
             next_runtime->vec_binlog_config.erase(field_id);
         }
-        next_runtime->vector_indexings[field_id] =
-            BuildVectorIndexEntry(metric_type, MakeIndexSlot(info));
+        next_runtime->vector_indexings[field_id] = BuildVectorIndexEntry(
+            *schema_snapshot, metric_type, MakeIndexSlot(info));
         LOG_INFO("Has load vec index done, fieldID:{}. segmentID:{}, ",
                  info.field_id,
                  id_);
@@ -1755,11 +1755,15 @@ ChunkedSegmentSealedImpl::CaptureReaderSnapshot() const {
 }
 
 SealedIndexingEntryPtr
-ChunkedSegmentSealedImpl::BuildVectorIndexEntry(const MetricType& metric_type,
+ChunkedSegmentSealedImpl::BuildVectorIndexEntry(const Schema& schema,
+                                                const MetricType& metric_type,
                                                 IndexSlot indexing) {
     auto entry = std::make_shared<SealedIndexingEntry>();
     entry->metric_type_ = metric_type;
     entry->indexing_ = std::move(indexing);
+    if (schema.is_no_raw_data_mode()) {
+        entry->validation_ = std::make_shared<ServingArtifactValidation>();
+    }
     return entry;
 }
 
@@ -6470,6 +6474,7 @@ CreateTextIndexSlot(
 ChunkedSegmentSealedImpl::TextIndexVariant
 ChunkedSegmentSealedImpl::BuildTextIndexFromFiles(
     milvus::OpContext* op_ctx,
+    const Schema& schema,
     const std::shared_ptr<proto::indexcgo::LoadTextIndexInfo>& info_proto,
     const SegmentLoadInfo& segment_load_info) {
     // Check for cancellation before starting
@@ -6489,16 +6494,24 @@ ChunkedSegmentSealedImpl::BuildTextIndexFromFiles(
     if (CanLazyCreateSealedIndexSlot(
             load_info.field_id, load_info.warmup_policy, /*is_vector=*/false)) {
         load_info.warmup_policy = "disable";
-        return TextIndexSlot(
+        TextIndexSlot slot(
             id_,
             [info_proto, load_info = std::move(load_info)](OpContext* ctx) {
                 return CreateTextIndexSlot(ctx, info_proto, load_info);
             });
+        if (schema.is_no_raw_data_mode()) {
+            slot.EnableServingArtifactValidation();
+        }
+        return slot;
     }
     auto cache_slot = CreateTextIndexSlot(op_ctx, info_proto, load_info);
     CheckCancellation(
         op_ctx, id_, "ChunkedSegmentSealedImpl::BuildTextIndexFromFiles()");
-    return TextIndexSlot(std::move(cache_slot));
+    TextIndexSlot slot(std::move(cache_slot));
+    if (schema.is_no_raw_data_mode()) {
+        slot.EnableServingArtifactValidation();
+    }
+    return slot;
 }
 
 std::shared_ptr<cachinglayer::CacheSlot<index::JsonKeyStats>>
@@ -7919,7 +7932,8 @@ ChunkedSegmentSealedImpl::generate_interim_index(
             } else {
                 auto next_runtime = CloneMutableRuntimeResourceState();
                 next_runtime->vector_indexings[field_id] =
-                    BuildVectorIndexEntry(index_metric,
+                    BuildVectorIndexEntry(*schema_snapshot,
+                                          index_metric,
                                           std::move(interim_index_cache_slot));
                 next_runtime->vec_binlog_config[field_id] =
                     std::shared_ptr<const VecIndexConfig>(
@@ -8787,7 +8801,7 @@ ValidateRequiredServingArtifacts(
         check_cancelled();
         const auto it = runtime.vector_indexings.find(field);
         if (it == runtime.vector_indexings.end() || !it->second ||
-            !it->second->indexing_) {
+            !it->second->indexing_ || !it->second->validation_) {
             ThrowInfo(FieldNotLoaded,
                       "persisted ANN index is not ready for field {}",
                       field.get());
@@ -8854,9 +8868,9 @@ ValidateRequiredServingArtifacts(
                       "text index for field {} is not persisted",
                       field.get());
         }
-        if (!*slot) {
+        if (!*slot || !slot->Validation()) {
             ThrowInfo(FieldNotLoaded,
-                      "persisted text index has no cache slot for field {}",
+                      "persisted text index is not ready for field {}",
                       field.get());
         }
         if (warmup_policy != CacheWarmupPolicy::CacheWarmupPolicy_Sync) {
@@ -10104,12 +10118,13 @@ ChunkedSegmentSealedImpl::LoadBatchTextIndexes(
                                    op_ctx,
                                    field_id = field_id,
                                    info = std::move(load_text_index_info),
+                                   &schema_snapshot,
                                    &segment_load_info,
                                    &committer]() mutable -> void {
             ScopedTextIndexBuildGuard build_guard(*this, field_id);
             build_guard.Register();
-            auto text_index =
-                BuildTextIndexFromFiles(op_ctx, info, segment_load_info);
+            auto text_index = BuildTextIndexFromFiles(
+                op_ctx, *schema_snapshot, info, segment_load_info);
             committer.Commit([field_id, text_index = std::move(text_index)](
                                  RuntimeResourceState& runtime,
                                  PublishedSegmentState&) mutable {

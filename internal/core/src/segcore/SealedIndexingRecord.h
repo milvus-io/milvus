@@ -90,6 +90,11 @@ class SealedIndexSlot {
         return validation_;
     }
 
+    void
+    EnableServingArtifactValidation() {
+        validation_ = std::make_shared<ServingArtifactValidation>();
+    }
+
     const Slot&
     Get(OpContext* ctx) const {
         if (auto* slot = std::get_if<Slot>(&state_)) {
@@ -208,8 +213,7 @@ class SealedIndexSlot {
     };
 
     std::variant<Slot, std::shared_ptr<Pending>> state_;
-    std::shared_ptr<ServingArtifactValidation> validation_ =
-        std::make_shared<ServingArtifactValidation>();
+    std::shared_ptr<ServingArtifactValidation> validation_ = nullptr;
 };
 
 using IndexSlot = SealedIndexSlot<index::IndexBase>;
@@ -217,8 +221,7 @@ using IndexSlot = SealedIndexSlot<index::IndexBase>;
 struct SealedIndexingEntry {
     MetricType metric_type_;
     IndexSlot indexing_;
-    std::shared_ptr<ServingArtifactValidation> validation_ =
-        std::make_shared<ServingArtifactValidation>();
+    std::shared_ptr<ServingArtifactValidation> validation_ = nullptr;
 };
 
 using SealedIndexingEntryPtr = std::shared_ptr<SealedIndexingEntry>;
