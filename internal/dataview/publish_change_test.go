@@ -308,3 +308,81 @@ func TestManagerPublishChangePublishErrorKeepsState(t *testing.T) {
 	require.Equal(t, before, catalog.saveCall)
 	require.NotNil(t, commit)
 }
+
+func TestHandoffMinimumAcrossPublications(t *testing.T) {
+	ctx := t.Context()
+	manager, _ := newTestManager()
+	check := func(s, c, minS, minC int64) {
+		t.Helper()
+		ref, err := manager.Latest(ctx, 1)
+		require.NoError(t, err)
+		defer ref.Deref()
+		requireVersion(t, ref.Version(), s, c)
+		requireVersion(t, ref.DataView().GetMinimumHandoffDataVersion(), minS, minC)
+	}
+	_, err := manager.OnCreateCollection(ctx, CreateCollectionDataViewEvent{CollectionID: 1, VChannels: []string{"v1"}})
+	require.NoError(t, err)
+	check(1, 0, 1, 0)
+	for id := int64(1); id <= 6; id++ {
+		flushAndCommit(t, manager, FlushDataViewEvent{CollectionID: 1, Segments: []LoadableSegment{segment(id, "v1", 10)}})
+	}
+	check(7, 0, 1, 0)
+	imp := ChangeGroupDataViewEvent{CollectionID: 1, NewSegments: []LoadableSegment{segment(7, "v1", 10)}}
+	publishAndCommit(t, manager, imp)
+	check(7, 1, 7, 1)
+	flushAndCommit(t, manager, FlushDataViewEvent{CollectionID: 1, Segments: []LoadableSegment{segment(8, "v1", 10)}})
+	check(8, 0, 7, 1)
+	layout := ChangeGroupDataViewEvent{CollectionID: 1, NewSegments: []LoadableSegment{segment(9, "v1", 10)}, SupersededSegmentIDs: []int64{8}, PreserveHandoffBase: true}
+	publishAndCommit(t, manager, layout)
+	check(8, 1, 7, 1)
+	publishAndCommit(t, manager, imp) // Idempotent import replay preserves the bound.
+	check(8, 1, 7, 1)
+	_, err = manager.RecomputeNow(ctx, 1, projectSegments(segment(9, "v1", 10)))
+	require.NoError(t, err)
+	check(8, 2, 8, 2)
+	_, err = manager.AdvanceSchema(ctx, 1, 2, nil)
+	require.NoError(t, err)
+	check(8, 3, 8, 3)
+}
+
+func TestLegacyDataViewHandoffMinimum(t *testing.T) {
+	ctx := t.Context()
+	catalog := &fakeDataViewCatalog{views: []*viewpb.DataViewOfCollection{{CollectionId: 1, DataVersion: version(7, 3), Shards: []*viewpb.DataViewOfShard{{Vchannel: "v1"}}}}}
+	manager, err := RecoverManager(ctx, catalog, recoverAllCollections, nil, nil, nil)
+	require.NoError(t, err)
+	flushAndCommit(t, manager, FlushDataViewEvent{CollectionID: 1, Segments: []LoadableSegment{segment(1, "v1", 10)}})
+	ref, err := manager.Latest(ctx, 1)
+	require.NoError(t, err)
+	defer ref.Deref()
+	requireVersion(t, ref.DataView().GetMinimumHandoffDataVersion(), 7, 3)
+	requireVersion(t, inheritHandoffMinimumDataVersion(nil, version(1, 0)), 1, 0)
+}
+
+func TestHandoffMinimumAtFirstPublication(t *testing.T) {
+	ctx := t.Context()
+	m, _ := newTestManager()
+	// A rejected bootstrap cannot establish a version or a handoff bound.
+	bootstrap := BootstrapCollectionDataViewEvent{CollectionID: 1, VChannels: []string{"v1"}, Segments: []LoadableSegment{{}}}
+	_, err := m.OnBootstrapCollection(ctx, bootstrap)
+	require.Error(t, err)
+	bootstrap.Segments = nil
+	m.frontierProjector = func(context.Context, int64) (map[string]uint64, error) { return nil, context.DeadlineExceeded }
+	_, err = m.OnBootstrapCollection(ctx, bootstrap)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	m.frontierProjector = func(context.Context, int64) (map[string]uint64, error) { return map[string]uint64{}, nil }
+	_, err = m.OnBootstrapCollection(ctx, bootstrap)
+	require.Error(t, err)
+	state := m.getState(1)
+	require.Nil(t, m.collectionDataViewLocked(state))
+	// A layout-only publication without a base starts at its own version.
+	m.frontierProjector = nil
+	v := publishAndCommit(t, m, ChangeGroupDataViewEvent{CollectionID: 1, NewSegments: []LoadableSegment{segment(1, "v1", 10)}, PreserveHandoffBase: true})
+	requireVersion(t, v, 1, 0)
+	require.Equal(t, protoVersionToStruct(v), m.collectionDataViewLocked(state).MinimumHandoffDataVersion)
+	_, err = m.OnDropCollection(ctx, 1)
+	require.NoError(t, err)
+	require.Nil(t, m.collectionDataViewLocked(state))
+	v, err = m.OnBootstrapCollection(ctx, bootstrap)
+	require.NoError(t, err)
+	require.Nil(t, v)
+}

@@ -1,6 +1,7 @@
 package datacoord
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -10,6 +11,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/dataview"
 	datacoordkv "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func TestPrepareDataViewSchema(t *testing.T) {
@@ -29,4 +31,31 @@ func TestPrepareDataViewSchema(t *testing.T) {
 	require.NoError(t, err)
 	defer ref.Deref()
 	require.EqualValues(t, 3, ref.DataView().GetSchemaVersion())
+}
+
+func TestMaterializingAlterAfterSynchronousFlush(t *testing.T) {
+	s, req := newStreamingFlushTestWithRows(t, 2000)
+	s.UpdateStateCode(commonpb.StateCode_Healthy)
+	status, err := s.SaveBinlogPaths(t.Context(), req)
+	require.NoError(t, merr.CheckRPCCall(status, err))
+	published := s.meta.GetCollection(1).Schema
+	target := &schemapb.CollectionSchema{Version: 1, Functions: []*schemapb.FunctionSchema{{OutputFieldIds: []int64{102}}}}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, s.PrepareDataViewSchema(ctx, 1, published, target), context.Canceled)
+	before, err := s.dataViewManager.Latest(t.Context(), 1)
+	require.NoError(t, err)
+	defer before.Deref()
+	require.Zero(t, before.DataView().GetSchemaVersion())
+	// Model the segment metadata installed by a completed materialization.
+	materialized := s.meta.GetSegment(t.Context(), 1).Clone()
+	materialized.SchemaVersion = target.Version
+	s.meta.Segments.SetSegment(1, materialized)
+	require.NoError(t, s.PrepareDataViewSchema(t.Context(), 1, published, target))
+	after, err := s.dataViewManager.Latest(t.Context(), 1)
+	require.NoError(t, err)
+	defer after.Deref()
+	require.EqualValues(t, 1, after.DataView().GetSchemaVersion())
+	require.Equal(t, []int64{1}, after.DataView().GetShards()[0].GetPartitions()[0].GetSegmentIds())
+	require.Zero(t, before.DataView().GetSchemaVersion())
 }

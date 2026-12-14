@@ -46,9 +46,11 @@ import (
 	"github.com/milvus-io/milvus/internal/util/dependency"
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/util/fileresource"
+	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	internalmetrics "github.com/milvus-io/milvus/internal/util/metrics"
 	"github.com/milvus-io/milvus/internal/util/pathutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/util"
 	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
@@ -280,6 +282,10 @@ func (mr *MilvusRoles) resolveFileResourceMode() fileresource.Mode {
 		modes = append(modes, fileresource.ParseMode(params.CommonCfg.ProxyFileResourceMode.GetValue()))
 	}
 	return fileresource.ResolveMode(modes...)
+}
+
+func (mr *MilvusRoles) shouldInitCipherAtStartup() bool {
+	return mr.Local || mr.EnableQueryNode || mr.EnableStreamingNode || mr.EnableProxy || mr.EnableDataNode
 }
 
 // waitForAllComponentsReady waits for all components to be ready.
@@ -602,6 +608,13 @@ func (mr *MilvusRoles) Run() error {
 	// Initialize streaming service if enabled.
 	if mr.ServerType == typeutil.StandaloneRole || !mr.EnableDataNode {
 		// only datanode does not init streaming service
+		metaKV, closeMetaKV, err := kvfactory.OpenMetaKV()
+		if err != nil {
+			return err
+		}
+		defer closeMetaKV()
+		stopCChannel := cchannel.Register(ctx, metaKV)
+		defer stopCChannel()
 		streaming.Init()
 		defer func() {
 			if err := streaming.Release(); err != nil {
@@ -618,6 +631,12 @@ func (mr *MilvusRoles) Run() error {
 	// role becomes ready must leave its context usable for graceful Stop.
 	if !stopStartupCancellation() || shutdownCtx.Err() != nil {
 		return nil
+	}
+	if mr.shouldInitCipherAtStartup() {
+		// Initialize cipher before starting any component so disk encryption
+		// mounts localStorage.path ahead of component I/O and Proxy fails fast
+		// on invalid cipher config, while pure standby MixCoord stays lazy.
+		hookutil.InitOnceCipher()
 	}
 	local := mr.Local
 	componentFutureMap := make(map[string]*conc.Future[component])

@@ -1166,7 +1166,9 @@ func (gc *GarbageCollector) RecycleDroppedSegments(ctx context.Context, signal <
 
 		gc.ackSignal(signal)
 
-		if _, referenced := protected[segmentID]; referenced {
+		// Pre-seal views can read A as growing even after every sealed view
+		// listing A has expired. Synchronous flushes have no group receipt.
+		if gc.retainedByDataView(segment, protected) {
 			continue
 		}
 
@@ -1203,6 +1205,11 @@ func (gc *GarbageCollector) RecycleDroppedSegments(ctx context.Context, signal <
 
 		gc.RecycleDroppedSegment(ctx, io, segmentID)
 	}
+}
+
+func (gc *GarbageCollector) retainedByDataView(segment *meta.SegmentInfo, protected map[int64]struct{}) bool {
+	_, referenced := protected[segment.GetID()]
+	return referenced || gc.Meta.RetainsGrowingSource(segment.GetCollectionID(), segment.GetSealedAtDataVersion())
 }
 
 // dataViewCompactionProtection retains both the published bases and the

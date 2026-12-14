@@ -38,18 +38,12 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/samber/lo"
 	"github.com/tidwall/gjson"
 	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
-	grpcquerynodeclient "github.com/milvus-io/milvus/internal/distributed/querynode/client"
-	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/featureusage"
-	"github.com/milvus-io/milvus/internal/querynodev2/cluster"
-	"github.com/milvus-io/milvus/internal/querynodev2/delegator"
-	"github.com/milvus-io/milvus/internal/querynodev2/pipeline"
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/registry"
@@ -60,10 +54,8 @@ import (
 	"github.com/milvus-io/milvus/internal/util/dependency"
 	"github.com/milvus-io/milvus/internal/util/fileresource"
 	"github.com/milvus-io/milvus/internal/util/initcore"
-	"github.com/milvus-io/milvus/internal/util/materialize"
 	"github.com/milvus-io/milvus/internal/util/pathutil"
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
-	"github.com/milvus-io/milvus/internal/util/searchutil/scheduler"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/util"
@@ -71,12 +63,9 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
-	"github.com/milvus-io/milvus/pkg/v3/mq/msgdispatcher"
-	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/lifetime"
-	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -110,62 +99,39 @@ type QueryNode struct {
 
 	// internal components
 	queryViewSegments   atomic.Pointer[qnview.SegmentResourceManager]
-	queryViewHandler    atomic.Pointer[qnview.QNQueryViewHandler]
+	queryViewServices   atomic.Pointer[queryViewServices]
 	manager             *segments.Manager
 	collectionMetricsMu sync.Mutex // serializes aggregate-mode entity gauge publications
-	clusterManager      cluster.Manager
-	pipelineManager     pipeline.Manager
-	// Serializes channel watch/unwatch through mutation and delta publication.
-	channelOperations *channelOperations
-	delegators        *typeutil.ConcurrentMap[string, delegator.ShardDelegator]
-	serverID          int64
+	serverID            int64
 
 	// segment loader
 	loader segments.Loader
-
-	// Search/Query
-	scheduler scheduler.Scheduler
 
 	// etcd client
 	etcdCli *clientv3.Client
 	address string
 
-	dispClient msgdispatcher.Client
-	factory    dependency.Factory
+	factory dependency.Factory
 
 	session *sessionutil.Session
-	eventCh <-chan *sessionutil.SessionEvent
 
 	chunkManager storage.ChunkManager
-
-	/*
-		// Pool for search/query
-		knnPool *conc.Pool*/
 
 	// parameter turning hook
 	queryHook optimizers.QueryHook
 
-	// record the last modify ts of segment/channel distribution
-	lastModifyLock   lock.RWMutex
-	lastModifyTs     int64
-	distDeltaTracker *dataDistributionDeltaTracker
-
 	metricsRequest *metricsinfo.MetricsRequest
-
-	// binlogSaver for growing-source segment flush
-	binlogSaver segments.BinlogSaver
 }
 
 // NewQueryNode will return a QueryNode with abnormal state.
 func NewQueryNode(ctx context.Context, factory dependency.Factory) *QueryNode {
 	ctx, cancel := context.WithCancel(ctx)
 	node := &QueryNode{
-		ctx:              ctx,
-		cancel:           cancel,
-		factory:          factory,
-		lifetime:         lifetime.NewLifetime(commonpb.StateCode_Abnormal),
-		metricsRequest:   metricsinfo.NewMetricsRequest(),
-		distDeltaTracker: newDataDistributionDeltaTracker(),
+		ctx:            ctx,
+		cancel:         cancel,
+		factory:        factory,
+		lifetime:       lifetime.NewLifetime(commonpb.StateCode_Abnormal),
+		metricsRequest: metricsinfo.NewMetricsRequest(),
 	}
 
 	return node
@@ -335,8 +301,7 @@ func (node *QueryNode) registerMetricsRequest() {
 
 	node.metricsRequest.RegisterMetricsRequest(metricsinfo.ChannelKey,
 		func(ctx context.Context, req *milvuspb.GetMetricsRequest, jsonReq gjson.Result) (string, error) {
-			collectionID := metricsinfo.GetCollectionIDFromRequest(jsonReq)
-			return getChannelJSON(node, collectionID), nil
+			return "[]", nil
 		})
 	mlog.Info(node.ctx, "register metrics actions finished")
 }
@@ -390,43 +355,9 @@ func (node *QueryNode) Init() error {
 			return
 		}
 
-		schedulePolicy := paramtable.Get().QueryNodeCfg.SchedulePolicyName.GetValue()
-		node.scheduler = scheduler.NewScheduler(
-			schedulePolicy,
-		)
-
-		mlog.Info(node.ctx, "queryNode init scheduler", mlog.String("policy", schedulePolicy))
-		node.clusterManager = cluster.NewWorkerManager(func(ctx context.Context, nodeID int64) (cluster.Worker, error) {
-			if nodeID == node.GetNodeID() {
-				return NewLocalWorker(node), nil
-			}
-
-			sessions, _, err := node.session.GetSessions(node.ctx, typeutil.QueryNodeRole)
-			if err != nil {
-				return nil, err
-			}
-
-			addr := ""
-			for _, session := range sessions {
-				if session.ServerID == nodeID {
-					addr = session.Address
-					break
-				}
-			}
-
-			return cluster.NewPoolingRemoteWorker(func() (types.QueryNodeClient, error) {
-				return grpcquerynodeclient.NewClient(node.ctx, addr, nodeID)
-			})
-		})
-		node.delegators = typeutil.NewConcurrentMap[string, delegator.ShardDelegator]()
-		node.channelOperations = newChannelOperations()
 		node.manager = segments.NewManager()
 		node.loader = segments.NewLoader(node.ctx, node.manager, node.chunkManager)
 		node.manager.SetLoader(node.loader)
-		node.dispClient = msgdispatcher.NewClientWithIncludeSkipWhenSplit(streaming.NewDelegatorMsgstreamFactory(), typeutil.QueryNodeRole, node.GetNodeID())
-		// init pipeline manager
-		node.pipelineManager = pipeline.NewManager(node.manager, node.dispClient, node.delegators)
-
 		fileresource.InitManager(node.chunkManager, fileresource.GetLocalMode())
 
 		err = initcore.InitQueryNode(node.ctx)
@@ -451,23 +382,8 @@ func (node *QueryNode) Init() error {
 // Start mainly start QueryNode's query service.
 func (node *QueryNode) Start() error {
 	node.startOnce.Do(func() {
-		node.scheduler.Start()
-
 		paramtable.SetCreateTime(time.Now())
 		paramtable.SetUpdateTime(time.Now())
-
-		// Materialize does not follow grpc.client.*: without its own codec it
-		// sends raw what Query would compress. Only worth saying when the
-		// proxies route requests to it.
-		if paramtable.Get().ProxyCfg.MaterializeEnabled.GetAsBool() {
-			if bad := materialize.InvalidSettings(); len(bad) > 0 {
-				mlog.Warn(node.ctx, "unrecognized Materialize settings, using the defaults", mlog.Strings("settings", bad))
-			}
-			if paramtable.Get().QueryNodeGrpcClientCfg.CompressionEnabled.GetAsBool() &&
-				materialize.ResolveCodec() == materialize.CodecNone {
-				mlog.Warn(node.ctx, "grpc compression is on but queryNode.materialize.codec is none, Materialize replies will be sent uncompressed")
-			}
-		}
 
 		// execution-path feature counters (see internal/featureusage)
 		featureusage.SetEnabled(paramtable.Get().CommonCfg.FeatureUsageCountersEnabled.GetAsBool())
@@ -552,21 +468,24 @@ func (node *QueryNode) Stop() error {
 		if !canMigrate {
 			cancelMigration()
 		}
-		handler := node.queryViewHandler.Load()
+		views := node.queryViewServices.Load()
 		viewMigrationCtx, finishViews := context.WithCancel(migrationCtx)
 		var queryViews sync.WaitGroup
-		if handler == nil {
+		if views == nil {
 			finishViews()
 		} else {
-			// Share the migration deadline with the legacy path. The handler owns
-			// preparation rejection, migration waiting, and physical resource drain.
+			// The handler rejects new preparations and drains physical resources after migration.
 			queryViews.Go(func() {
 				defer finishViews()
-				if err := handler.Close(migrationCtx); err != nil {
+				err := views.handler.Close(migrationCtx)
+				// Keep Ready views serviceable throughout migration. Once it ends,
+				// cancel queued work before waiting for its pinned reads to drain.
+				views.scheduler.Close()
+				if err != nil {
 					mlog.Info(node.ctx, "query view graceful close interrupted, waiting for local cleanup", mlog.Err(err))
 					// Cancellation ends migration, not native ownership. Join the
 					// same cleanup before allowing segcore to be destroyed.
-					_ = handler.Close(context.WithoutCancel(node.ctx))
+					_ = views.handler.Close(context.WithoutCancel(node.ctx))
 				}
 			})
 		}
@@ -582,24 +501,7 @@ func (node *QueryNode) Stop() error {
 
 		outer:
 			for {
-				var (
-					sealedSegments  = []segments.Segment{}
-					growingSegments = []segments.Segment{}
-					channelNum      = 0
-				)
-				if node.manager != nil {
-					sealedSegments = node.manager.Segment.GetBy(segments.WithType(segments.SegmentTypeSealed), segments.WithoutLevel(datapb.SegmentLevel_L0))
-					growingSegments = node.manager.Segment.GetBy(segments.WithType(segments.SegmentTypeGrowing), segments.WithoutLevel(datapb.SegmentLevel_L0))
-				}
-				if node.pipelineManager != nil {
-					channelNum = node.pipelineManager.Num()
-				}
-				waitCtx := migrationCtx
-				if len(sealedSegments) == 0 && len(growingSegments) == 0 && channelNum == 0 {
-					// Only QueryViews remain. Wake as soon as the handler finishes.
-					waitCtx = viewMigrationCtx
-				}
-				if waitCtx.Err() != nil {
+				if viewMigrationCtx.Err() != nil {
 					break outer
 				}
 
@@ -618,42 +520,17 @@ func (node *QueryNode) Stop() error {
 						mlog.Warn(node.ctx, "migrate data stopped due to no active query node available to accept data",
 							mlog.FieldNodeID(node.GetNodeID()),
 							mlog.Duration("migrateTimeout", migrateTimeout),
-							mlog.Int64s("sealedSegments", lo.Map(sealedSegments, func(s segments.Segment, i int) int64 {
-								return s.ID()
-							})),
-							mlog.Int64s("growingSegments", lo.Map(growingSegments, func(t segments.Segment, i int) int64 {
-								return t.ID()
-							})),
-							mlog.Int("channelNum", channelNum),
 						)
 					}
 					break outer
-				case <-waitCtx.Done():
+				case <-viewMigrationCtx.Done():
 					if migrationCtx.Err() == nil {
 						break outer
 					}
-					mlog.Warn(node.ctx, "migrate data timed out", mlog.Int64("ServerID", node.GetNodeID()),
-						mlog.Int64s("sealedSegments", lo.Map(sealedSegments, func(s segments.Segment, i int) int64 {
-							return s.ID()
-						})),
-						mlog.Int64s("growingSegments", lo.Map(growingSegments, func(t segments.Segment, i int) int64 {
-							return t.ID()
-						})),
-						mlog.Int("channelNum", channelNum),
-					)
+					mlog.Warn(node.ctx, "migrate data timed out", mlog.Int64("ServerID", node.GetNodeID()))
 					break outer
 				case <-time.After(time.Second):
-					metrics.StoppingBalanceSegmentNum.WithLabelValues(fmt.Sprint(node.GetNodeID())).Set(float64(len(sealedSegments)))
-					metrics.StoppingBalanceChannelNum.WithLabelValues(fmt.Sprint(node.GetNodeID())).Set(float64(channelNum))
-					mlog.Info(node.ctx, "migrate data...", mlog.Int64("ServerID", node.GetNodeID()),
-						mlog.Int64s("sealedSegments", lo.Map(sealedSegments, func(s segments.Segment, i int) int64 {
-							return s.ID()
-						})),
-						mlog.Int64s("growingSegments", lo.Map(growingSegments, func(t segments.Segment, i int) int64 {
-							return t.ID()
-						})),
-						mlog.Int("channelNum", channelNum),
-					)
+					mlog.Info(node.ctx, "migrate data...", mlog.Int64("ServerID", node.GetNodeID()))
 				}
 			}
 
@@ -663,34 +540,19 @@ func (node *QueryNode) Stop() error {
 			}
 
 			metrics.StoppingBalanceNodeNum.WithLabelValues().Set(0)
-			metrics.StoppingBalanceSegmentNum.WithLabelValues(fmt.Sprint(node.GetNodeID())).Set(0)
-			metrics.StoppingBalanceChannelNum.WithLabelValues(fmt.Sprint(node.GetNodeID())).Set(0)
 		}
 
 		// Local drain can outlive migration while queries still hold resources.
 		queryViews.Wait()
 		node.UpdateStateCode(commonpb.StateCode_Abnormal)
 		node.lifetime.Wait()
-		if node.scheduler != nil {
-			node.scheduler.Stop()
-		}
-		if node.pipelineManager != nil {
-			node.pipelineManager.Close()
-		}
-
 		if node.session != nil {
 			node.session.Stop()
-		}
-		if node.dispClient != nil {
-			node.dispClient.Close()
-		}
-		if node.manager != nil {
-			node.manager.Segment.Clear(context.Background())
 		}
 
 		node.CloseSegcore()
 
-		// Delay the cancellation of ctx to ensure that the session is automatically recycled after closed the pipeline
+		// Cancel the node context after local resources have drained.
 		node.cancel()
 	})
 	return nil
@@ -704,11 +566,6 @@ func (node *QueryNode) UpdateStateCode(code commonpb.StateCode) {
 // SetEtcdClient assigns parameter client to its member etcdCli
 func (node *QueryNode) SetEtcdClient(client *clientv3.Client) {
 	node.etcdCli = client
-}
-
-// SetBinlogSaver sets the BinlogSaver for growing-source segment flush.
-func (node *QueryNode) SetBinlogSaver(saver segments.BinlogSaver) {
-	node.binlogSaver = saver
 }
 
 func (node *QueryNode) GetAddress() string {

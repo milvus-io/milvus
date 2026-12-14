@@ -3578,7 +3578,16 @@ class TestMilvusClientSnapshotImportIndependent(TestMilvusClientV2Base):
                 else:
                     if self.has_collection(client, source)[0]:
                         if snapshot in self.list_snapshots(client, source, db_name=db_name)[0]:
-                            self.drop_snapshot(client, snapshot, source, db_name=db_name)
+                            # Export completion can precede asynchronous source-pin release.
+                            deadline = time.monotonic() + 60
+                            while True:
+                                try:
+                                    client.drop_snapshot(snapshot, source, db_name=db_name, timeout=30)
+                                    break
+                                except MilvusException as err:
+                                    if err.code != 2601 or time.monotonic() >= deadline:
+                                        raise
+                                    time.sleep(1)
                     for name in (target, source):
                         if self.has_collection(client, name)[0]:
                             self.drop_collection(client, name)

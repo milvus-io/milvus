@@ -28,6 +28,21 @@ pub fn ptr_len_to_str<'a>(ptr: *const u8, len: usize) -> Result<&'a str> {
     Ok(std::str::from_utf8(bytes)?)
 }
 
+/// # Safety
+/// A non-null `ptr` must point to `len` bytes that stay immutable for the returned borrow.
+pub(crate) unsafe fn input_text<'a>(ptr: *const c_char, len: usize) -> Result<&'a str> {
+    if len == 0 {
+        return Ok("");
+    }
+    if ptr.is_null() {
+        return Err(TantivyBindingError::InvalidArgument(
+            "null text pointer with nonzero length".into(),
+        ));
+    }
+    std::str::from_utf8(std::slice::from_raw_parts(ptr.cast(), len))
+        .map_err(|error| TantivyBindingError::InvalidArgument(error.to_string()))
+}
+
 pub fn index_exist(path: &str) -> bool {
     let Ok(dir) = MmapDirectory::open(path) else {
         init_log();

@@ -21,7 +21,6 @@ counter	proxy	search_iterator=v1
 counter	proxy	search_iterator=v2
 counter	proxy	range_search
 counter	proxy	primary_key_search
-counter	proxy	namespace
 counter	proxy	not_return_all_meta
 counter	proxy	deprecated_travel_timestamp
 counter	proxy	group_size
@@ -138,6 +137,7 @@ counter	proxy	query_aggregation=sum
 counter	proxy	query_aggregation=min
 counter	proxy	query_aggregation=max
 counter	proxy	query_aggregation=avg
+counter	proxy	query_aggregation=percentile
 counter	proxy	order_by
 counter	proxy	order_by_fields
 counter	proxy	search_aggregation

@@ -571,6 +571,29 @@ TEST_P(RetrieveOutputFieldsPKTest, RetrieveByOffsetsUsesParallelFieldReads) {
     });
 }
 
+TEST_F(RetrieveOutputFieldsTest, SplitArrowReadsCheckCombinedBudgetBeforeIO) {
+    auto second = std::make_unique<InstrumentedRetrieveSegment>(schema);
+    segment->read_snapshot_captures = 0;
+    CSegmentInterface selected[] = {segment.get(), second.get()};
+    int64_t row_counts[] = {2, 1};
+    auto row_size = segment->get_fields_avg_size(plan->field_ids_);
+    ASSERT_GT(row_size, 0);
+    auto limit = 2 * row_size;
+    for (int i = 0; i < 2; ++i) {
+        auto status = CheckRetrieveFieldBudget(
+            &selected[i], &row_counts[i], 1, plan.get(), limit);
+        ASSERT_EQ(status.error_code, 0) << status.error_msg;
+    }
+    auto status =
+        CheckRetrieveFieldBudget(selected, row_counts, 2, plan.get(), limit);
+    ASSERT_NE(status.error_code, 0);
+    EXPECT_NE(std::string(status.error_msg).find("estimated query output size"),
+              std::string::npos);
+    free(const_cast<char*>(status.error_msg));
+    EXPECT_EQ(segment->read_snapshot_captures.load(), 0);
+    EXPECT_EQ(second->read_snapshot_captures.load(), 0);
+}
+
 TEST_F(RetrieveOutputFieldsTest, OrderedArrowOutputUsesBothPoolsWithOneWorker) {
     AssertCompletesInChild([&] {
         auto* search = milvus::futures::getSearchCPUExecutor();

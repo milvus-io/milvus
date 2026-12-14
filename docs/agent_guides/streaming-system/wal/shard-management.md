@@ -13,7 +13,9 @@ mask semantics. `collection.on.truncating` remains coordinator/DataCoord state.
 The CreateSegment append interceptor sets the encoding SchemaVersion and applies
 the schema's storage format requirements while holding the VChannel lock.
 An asynchronous allocation started before a schema DDL therefore uses the
-schema in effect when its CreateSegment enters the WAL.
+schema in effect when its CreateSegment enters the WAL. During writer handoff,
+Seal wakes inserts waiting for a growing segment. The writer drains appends
+already in the physical WAL before withdrawing its advertisement.
 
 ## Upsert assignment
 
@@ -35,27 +37,32 @@ There is no separate Upsert flags validator. Ordinary CChannel messages skip
 shard effects; the existing PChannel-level exception remains.
 See [Unified Insert and Upsert WAL format](../../../design-docs/design_docs/wal/upsert_message.md).
 
-## Physical record budget
+The shard interceptor writes assigned segment IDs into the header after successful batch assignment. Flush and schema operations write the complete local segment list, including an empty list. The WAL adaptor chunks oversized headers together with the body.
 
-Before charging segment rows/bytes or delete accounting, the shard handler
-checks the message's final encoded properties against the append attempt's
-static property budget via `CheckProperties` (primary replicable DML uses half
-of `PropertiesBudget` so secondary CDC replay with `_rh` and remapped `_vc`
-fits under the full `PropertiesBudget` at the same record budget). For Insert
-V2/Upsert, `AssignSegments` runs this check in its `beforeCommit` callback
-after choosing segment IDs and overwriting the header, before `AllocRowsBatch`
-or `RecordDelete` mutates accounting. Delete and legacy Insert run the same
-check before recording deletes or assigning segments. A rejected DML reaches
-neither accounting nor downstream CAS tracking.
+## Primary key index write path
 
-Flush/schema DDL instead fills the complete local segment list normally, without
-pre-mutation size callbacks. AlterCollection schema changes overwrite source IDs
-even when the local list is empty. Complete headers for AlterCollection,
-SchemaChange, ManualFlush and TruncateCollection must fit one physical record;
-the adaptor panics on a budget violation before entering backend retries. It must
-not return an ordinary size rejection after schema/fence mutations and continue
-serving with state absent from the WAL. Deployment sizing must keep these internal
-headers within the configured budget; panic does not repair persistent oversizing.
+When `InterceptorBuildParam.PKIndexLookup` is non-nil, the shard builder
+installs `InterceptorBuildParam.PKIndexGuard` to resolve per-vchannel
+`dedup.Decider` instances on the write path.
+
+- Transactional `Insert`/`Upsert` and legacy `Insert V1` are rejected as
+  unrecoverable on pkindex-enabled vchannels; intra-batch duplicate primary keys
+  are rejected with `InvalidArgument`.
+- In `handleInsertOrUpsert`, after sizing and before `AssignSegments`,
+  `buildUpsertWithCompanionDeletes` attaches companion delete PKs decided during
+  `PKIndexGuard.Acquire` by calling `message.WithUpsertDeleteEffects` without
+  mutating the original `msg`: `Insert V2` becomes a new `Upsert V2` while
+  keeping field-1 `InsertRows` bytes untouched, and `Upsert V2` appends only
+  keys not already covered by an existing `AllPartitions` delete effect
+  (preserving partition-scoped delete effects and `PartialUpdateCas`).
+  `WithUpsertDeleteEffects` also returns the normalized delete-effect byte size
+  directly, avoiding redundant projection scans.
+- Because the original `msg` is never mutated, any error or `ErrRedo` simply
+  discards the derived message. On dispatch, `shard` records the derived
+  message via `utility.SetAppendResultMessage(ctx, outMsg)` so `timetick`
+  consumes it (`utility.TakeAppendResultMessage`) for `IntoImmutableMessage`
+  (WAB / `QueryMVCC.Publish`), `MVCCManager.UpdateMVCC`, and append metrics.
+  See [Primary Key Index Write Path](../../../design-docs/design_docs/primary-key-index/write-path.md).
 
 ## Seal Policies
 
@@ -89,3 +96,5 @@ decoded sizing. When decoding is needed, admission reuses one body within each
 attempt for function materialization, writeback and partition sizing. This is
 local ownership, not a mutable body cache: redo starts a fresh attempt. Header-only segment assignment
 does not change the rows. Function outputs are encoded only when changed.
+
+Segment sealing and allocation fences are selected by the message-specific append handler. Selecting BARRIER alone does not seal a segment or request an L1/L0 flush. It delays subsequent persistence in scope until the consuming ACK succeeds. See [Broadcast ACK ordering modes](../../../design-docs/design_docs/wal/broadcast_ack_mode.md).

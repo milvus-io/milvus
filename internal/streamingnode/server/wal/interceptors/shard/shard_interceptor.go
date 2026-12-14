@@ -2,7 +2,6 @@ package shard
 
 import (
 	"context"
-	"math"
 
 	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/proto"
@@ -35,6 +34,7 @@ var _ interceptors.InterceptorWithMetrics = (*shardInterceptor)(nil)
 // shardInterceptor is the implementation of shard management interceptor.
 type shardInterceptor struct {
 	shardManager shards.ShardManager
+	pkIndex      *pkIndexAdapter
 	ops          map[message.MessageType]interceptors.AppendInterceptorCall
 }
 
@@ -259,15 +259,6 @@ func (impl *shardInterceptor) handleLegacyInsert(ctx context.Context, msg messag
 			partition.BinarySize = uint64(msg.EstimateSize())
 		}
 	}
-	if budget := interceptors.RecordBudget(ctx); budget > 0 {
-		for _, partition := range header.GetPartitions() {
-			partition.SegmentAssignment = &message.SegmentAssignment{SegmentId: math.MaxInt64}
-		}
-		insertMsg.OverwriteHeader(header)
-		if err := interceptors.CheckProperties(msg, budget); err != nil {
-			return nil, err
-		}
-	}
 	for _, partition := range header.GetPartitions() {
 		req := &shards.AssignSegmentRequest{
 			CollectionID: header.GetCollectionId(),
@@ -323,9 +314,6 @@ func (impl *shardInterceptor) handleDeleteMessage(ctx context.Context, msg messa
 		return nil, status.NewUnrecoverableError(err.Error())
 	}
 
-	if err := interceptors.CheckProperties(msg, interceptors.RecordBudget(ctx)); err != nil {
-		return nil, err
-	}
 	impl.shardManager.RecordDelete(msg.VChannel(), msg.TimeTick(), header.GetRows(), uint64(msg.EstimateSize()))
 	return appendOp(ctx, msg)
 }
@@ -343,8 +331,8 @@ func (impl *shardInterceptor) handleManualFlushMessage(ctx context.Context, msg 
 		// CreateCollection's business-channel ACKs. Its ID is never reused, so a
 		// missing shard here means Drop overtook the flush (including on retry
 		// after WAL recovery). Append an empty best-effort flush for the dropped
-		// collection. It follows normal consuming ACK/resource-key ordering without
-		// an additional dependency on Drop completion. Never synthesize an ACK or
+		// collection. Its consuming ACK follows Drop in the same VChannel lane,
+		// even when a rename changed the collection-name resource key. Never synthesize an ACK or
 		// apply this exception to historical/replicated flushes or other errors.
 		segmentIDs = nil
 	}
@@ -533,14 +521,22 @@ func (u mutableInsertOrUpsert) OverwriteBody(insert *msgpb.InsertRequest) {
 	u.overwriteColumns(columns)
 }
 
-func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (message.MessageID, error) {
+func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg message.MutableMessage, appendOp interceptors.Append) (msgID message.MessageID, err error) {
+	attempt := getPKIndexAttempt(ctx)
+	appendDispatched := false
+	defer func() {
+		if err != nil && !appendDispatched {
+			attempt.markRejectedBeforeAppend()
+		}
+	}()
+
 	// Hold one specialized wrapper through validation, materialization and assignment.
 	mutable := mutableInsertOrUpsert{ctx: ctx}
 	switch msg.MessageType() {
 	case message.MessageTypeInsert:
-		typed, err := message.AsMutableInsertMessageV2(msg)
-		if err != nil {
-			return nil, status.NewUnrecoverableError("invalid Insert V2 header: %v", err)
+		typed, convErr := message.AsMutableInsertMessageV2(msg)
+		if convErr != nil {
+			return nil, status.NewUnrecoverableError("invalid Insert V2 header: %v", convErr)
 		}
 		h := typed.Header()
 		mutable.header = &message.InsertOrUpsertHeader{CollectionId: h.CollectionId, Partitions: h.Partitions, SchemaVersion: h.SchemaVersion}
@@ -567,9 +563,9 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 		}
 		mutable.overwriteHeader = func() { typed.OverwriteHeader(h) }
 	case message.MessageTypeUpsert:
-		typed, err := message.AsMutableUpsertMessageV2(msg)
-		if err != nil {
-			return nil, status.NewUnrecoverableError("invalid Upsert header: %v", err)
+		typed, convErr := message.AsMutableUpsertMessageV2(msg)
+		if convErr != nil {
+			return nil, status.NewUnrecoverableError("invalid Upsert header: %v", convErr)
 		}
 		h := typed.Header()
 		mutable.header = &message.InsertOrUpsertHeader{CollectionId: h.CollectionId, Partitions: h.Partitions, SchemaVersion: h.SchemaVersion, DeleteRows: h.DeleteRows}
@@ -607,6 +603,9 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 	}
 	if err != nil {
 		return nil, insertOrUpsertMetadataError(err)
+	}
+	if err := interceptors.ValidatePreShardWrite(ctx, msg); err != nil {
+		return nil, err
 	}
 	schema := impl.shardManager.GetCollectionSchemaSnapshot(collectionID)
 	if schema == nil {
@@ -694,8 +693,23 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 			return nil, insertOrUpsertSizingError(err)
 		}
 	}
+	outMsg := msg
 	var deleteBytes uint64
-	if header.GetDeleteRows() > 0 {
+	rewritten, pkDeleteBytes, err := impl.pkIndex.buildUpsertWithCompanionDeletes(ctx, msg, readProjection)
+	if err != nil {
+		return nil, err
+	}
+	if rewritten != nil {
+		outMsg = rewritten
+		deleteBytes = pkDeleteBytes
+		upserted := message.MustAsMutableUpsertMessageV2(outMsg)
+		upsertedHeader := upserted.Header()
+		header.DeleteRows = upsertedHeader.DeleteRows
+		mutable.overwriteHeader = func() {
+			upsertedHeader.Partitions = header.Partitions
+			upserted.OverwriteHeader(upsertedHeader)
+		}
+	} else if header.GetDeleteRows() > 0 {
 		body, err := readProjection()
 		if err != nil {
 			return nil, insertOrUpsertBodyDecodeError(ctx, err)
@@ -711,29 +725,27 @@ func (impl *shardInterceptor) handleInsertOrUpsert(ctx context.Context, msg mess
 			requests[index].TxnSession = session
 		}
 	}
-	// Check the final encoded properties once all segment IDs are chosen,
-	// before AssignSegments charges segment accounting or RecordDelete runs.
-	assignments, err := impl.shardManager.AssignSegments(requests, func(segmentIDs []int64) error {
-		for index, segmentID := range segmentIDs {
-			header.Partitions[index].SegmentAssignment = &message.SegmentAssignment{SegmentId: segmentID}
-		}
-		mutable.overwriteHeader()
-		return interceptors.CheckProperties(msg, interceptors.RecordBudget(ctx))
-	})
+	assignments, err := impl.shardManager.AssignSegments(requests)
 	if errors.IsAny(err, shards.ErrTimeTickTooOld, shards.ErrWaitForNewSegment, shards.ErrFencedAssign) {
 		return nil, redo.ErrRedo
 	}
 	if err != nil {
 		return nil, insertOrUpsertMetadataError(err)
 	}
-	for _, assignment := range assignments {
+	for index, assignment := range assignments {
 		defer assignment.Ack()
+		header.Partitions[index].SegmentAssignment = &message.SegmentAssignment{SegmentId: assignment.SegmentID}
 	}
+	mutable.overwriteHeader()
 	if header.GetDeleteRows() > 0 {
 		impl.shardManager.RecordDelete(msg.VChannel(), msg.TimeTick(), header.GetDeleteRows(), deleteBytes)
 	}
 
-	return appendOp(ctx, msg)
+	if rewritten != nil {
+		utility.SetAppendResultMessage(ctx, outMsg)
+	}
+	appendDispatched = true
+	return appendOp(ctx, outMsg)
 }
 
 // Match legacy Insert's terminal metadata classification. Other failures keep

@@ -135,8 +135,19 @@ where `queryNode.scheduler.maxQueueWait` defaults to `1s` and also applies to
 tasks without a deadline). A new task is refused immediately with
 `ErrServiceTooManyRequests` when the next task at the head of the queue (`head`)
 has waited more than half of the new task's limit. Already-expired tasks fail
-as expired rather than overloaded, and tasks waiting beyond their limit by
-dequeue time are refused then (`read_task_queue_duration{outcome="overloaded"}`).
+as expired rather than overloaded.
+
+Load is shed only when a task is queued. A task that was let in runs even if it
+waits past its limit; it is dropped (`read_task_queue_duration{outcome="overloaded"}`)
+only after waiting four times its limit, a backstop for a node that became much
+slower after the task was admitted. Dropping an admitted task earlier wastes
+work: a search fans out one sub-request per shard and fails if any of them
+fails, so by the time a late sub-request is dropped (after about the limit),
+the sub-requests of the other shards have usually already run and their
+results are thrown away. In a QA run with two shards and three saturated
+replicas (#56486), 23% of the sub-tasks QueryNodes executed belonged to
+searches that failed this way. Cancellation and request deadlines are still
+checked when a task leaves the queue.
 
 Tasks whose context carries `DeleteQueryLabel` are exempt from this queue wait
 limit. This protects legacy delete-by-expression QueryStream tasks: another
@@ -178,7 +189,18 @@ so overload refusals propagate back immediately.
 
 **A failed shard stops the others.** `client_impl.go` and `legacy_client.go`
 fan out across shards under `errgroup.WithContext`, canceling sibling shards as
-soon as one fails.
+soon as one fails. The shard-client path (`LBPolicyImpl.Execute`) does the same
+for read-only workloads (the non-QueryView Search, Query and statistics): once
+one channel has failed after its retries, the request fails, so the other
+channels are canceled instead of running to completion. Delete keeps every
+channel running, since stopping one midway would leave its deletes partly
+applied while the request reports another channel's error. A canceled attempt is
+neither retried nor counted against its replica. QueryNodes isolate
+cancellation inside a merged search group from 3.0.7 (and the 2.6 release that
+carries the same fix); during a rolling upgrade from an older version with
+Proxies upgraded before QueryNodes, a cancellation can also fail the other
+requests merged into the same group on an old QueryNode, which then retry like
+any failed attempt, as they already do when a client cancels or times out.
 
 ## Configuration and observability
 

@@ -156,10 +156,6 @@ type PlanExplanation struct {
 	ScoreOption    *ScoreOptionExplanation    `json:"score_option,omitempty"`
 	FunctionChains []FunctionChainExplanation `json:"function_chains,omitempty"`
 	Options        *PlanOptionsExplanation    `json:"options,omitempty"`
-	// Namespace is set whenever the plan carries one, an empty string
-	// included: segcore adds a `$namespace == value` predicate on presence,
-	// so a present empty namespace is not the same plan as an absent one.
-	Namespace *string `json:"namespace,omitempty"`
 	// UnknownNodeCount counts expression nodes, value kinds, and plan node
 	// kinds this version does not recognize, whether they decode as a Go type
 	// this version has no case for or, when the plan comes from a newer
@@ -505,10 +501,6 @@ func ExplainPlan(plan *planpb.PlanNode, schema *typeutil.SchemaHelper, opts *Exp
 		DynamicFields: append([]string{}, plan.GetDynamicFields()...),
 		Scorers:       make([]ScorerExplanation, 0, len(plan.GetScorers())),
 	}
-	if plan.Namespace != nil {
-		namespace := plan.GetNamespace()
-		out.Namespace = &namespace
-	}
 
 	switch node := plan.GetNode().(type) {
 	case *planpb.PlanNode_VectorAnns:
@@ -580,9 +572,6 @@ func (p *PlanExplanation) Text() string {
 		fmt.Fprintf(&b, "plan: %s (%s)\n", p.PlanType, p.Detail)
 	} else {
 		fmt.Fprintf(&b, "plan: %s\n", p.PlanType)
-	}
-	if p.Namespace != nil {
-		fmt.Fprintf(&b, "namespace: %q\n", *p.Namespace)
 	}
 	if vs := p.VectorSearch; vs != nil {
 		fmt.Fprintf(&b, "search: %s (%s) metric=%s topk=%d round_decimal=%d%s\n",

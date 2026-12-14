@@ -43,10 +43,10 @@ Messages transition through three stages:
 
 ## Header vs Body
 
-Every specialized message has a **header** and a **body**, both protobuf. Their storage is different:
+Every specialized message has a **header** and a **body**, both protobuf. New messages store both in the WAL payload.
 
-- `EncodeProto` stores the header as base64 in the `_h` property. Each `AsSpecialized*` call decodes it, and log output decodes it again (`marshalSpecializedHeader`).
-- The body is the payload. `Body()`/`MustBody()` decode it fully. Insert V2 and Upsert also support a projection read that skips ordinary column values. Their shared `InsertRows` carries either explicit `LongArray` RowIDs or a base plus signed deltas; producers choose delta encoding only when smaller and safe from int64 overflow. Upsert delete effects explicitly choose independent PKs or an all-inserted-keys reference, preserving ordered duplicate occurrences. Body and projection readers expand these wire representations into the same logical view; do not infer delete effects from missing keys. When cipher is enabled, only the payload is encrypted.
+- With `_bf="1"`, the wire payload contains the body followed by the raw plaintext header protobuf and its four-byte big-endian length. Readers also accept legacy records with a Base64 header in `_h` and a pure body payload.
+- `Payload()` returns the logical body bytes. `Body()`/`MustBody()` decode it fully. Insert V2 and Upsert also support a projection read that skips ordinary column values. Their shared `InsertRows` carries either explicit `LongArray` RowIDs or a base plus signed deltas; producers choose delta encoding only when smaller and safe from int64 overflow. Upsert delete effects explicitly choose independent PKs or an all-inserted-keys reference, preserving ordered duplicate occurrences. Body and projection readers expand these wire representations into the same logical view; do not infer delete effects from missing keys. When cipher is enabled, only the body bytes are encrypted.
 
 Use these rules to choose where a new field goes:
 
@@ -54,8 +54,8 @@ Use these rules to choose where a new field goes:
 |---|------|--------|-----------------|
 | 1 | Put a field in the header only if the WAL infrastructure must read or write it without a body decode. The WAL infrastructure is the interceptors, RecoveryStorage, the flusher, CDC and the broadcast ack callback dispatch. This includes identity and ownership IDs, values that the WAL assigns during append, and fingerprints or decision facts used for validation. Put the business content that the final consumer applies in the body. | Every access decodes the header. Only a consumer that needs the content decodes the body. | `CreateSegmentMessageHeader.segment_id`, `CommitImportMessageHeader.job_id` (read by the flusher), `RestoreSnapshotMessageHeader.snapshot_fingerprint` |
 | 2 | The header size must not grow with user data volume. A header field must have a constant size, or a small bound set by the system. Put schemas, rows, expressions and file lists in the body. | Each decode of the header costs time in proportion to its size, and each log line of the message contains it. | `ManualFlushMessageHeader.segment_ids` is bounded by the growing segments of one VChannel. The insert rows are in the body. |
-| 3 | Put secrets and user data only in the body. | Cipher encrypts only the payload. The header stays plaintext in the WAL backend and in logs. | `InsertMessageHeader` has only IDs and row counts. |
-| 4 | Put a field that the WAL writes during append in the header. | `OverwriteHeader` encodes one property again. `OverwriteBody` marshals the full body again, and encrypts it again when cipher is enabled. | The shard interceptor fills `flushed_segment_ids` and `segment_ids` with `OverwriteHeader`. |
+| 3 | Put secrets and user data only in the body. | Cipher encrypts only the body. The header stays plaintext in the WAL backend and in logs. | `InsertMessageHeader` has only IDs and row counts. |
+| 4 | Put a field that the WAL writes during append in the header. | `OverwriteHeader` rewrites the plaintext trailer. `OverwriteBody` marshals the full body again, and encrypts it again when cipher is enabled. | The shard interceptor fills `flushed_segment_ids` and `segment_ids` with `OverwriteHeader`. |
 | 5 | Put metadata that applies to many message types in a message property (`properties.go`), not in a specialized header. | A property is readable without the knowledge of the message type. | The idempotency key `_ik` is a property, not a field of `InsertMessageHeader`. |
 
 If rule 1 and rule 2 or rule 3 point to different places, rules 2 and 3 win. Put a small handle (an ID or a fingerprint) in the header and put the full content in the body.

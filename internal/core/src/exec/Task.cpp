@@ -224,7 +224,7 @@ Task::Next(ContinueFuture* future) {
                 tracer::AddEvent(
                     fmt::format("driver_result_produced: driver_id={}, rows={}",
                                 i,
-                                result->childrens()[0]->size()));
+                                result->size()));
                 return result;
             }
 

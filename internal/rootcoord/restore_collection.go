@@ -49,11 +49,10 @@ func (c *Core) PrepareRestoreCollection(ctx context.Context, req *milvuspb.Creat
 	} else {
 		req.NumPartitions = 1
 	}
-	// The stored schema keeps the origin marker of sub-fields added after their
-	// struct: the restored collection reuses the source segments, which lack
-	// those sub-fields, and the sub-field drop rule depends on the marker.
+	// Restored collections reuse the source segments. Keep their stored
+	// GEOMETRY defaults and the origin markers of added struct sub-fields.
 	task := &createCollectionTask{
-		Core: c, Req: req, preserveFieldID: true, allowInternalStructSubFieldParams: true,
+		Core: c, Req: req, preserveFieldID: true, fromSnapshot: true,
 		restoreAnalyzerDefinitions: !external,
 		header:                     &message.CreateCollectionMessageHeader{},
 		body:                       &message.CreateCollectionRequest{DbName: req.GetDbName(), CollectionName: req.GetCollectionName(), CollectionSchema: schema},

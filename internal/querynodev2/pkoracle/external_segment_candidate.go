@@ -52,18 +52,6 @@ func extractSegmentIDFromVirtualPK(virtualPK int64) int64 {
 	return typeutil.ExtractSegmentIDFromVirtualPK(virtualPK)
 }
 
-// MayPkExist checks if the primary key could exist in this segment.
-// For external collections, virtual PK format is (segmentID << 32) | offset,
-// so we determine segment membership by extracting segmentID from the PK.
-func (c *ExternalSegmentCandidate) MayPkExist(lc *storage.LocationsCache) bool {
-	pk := lc.GetPk()
-	if int64Pk, ok := pk.(*storage.Int64PrimaryKey); ok {
-		return extractSegmentIDFromVirtualPK(int64Pk.Value) == c.truncatedSegmentID
-	}
-	// External collections only support int64 virtual PK
-	return false
-}
-
 // BatchPkExist checks if multiple primary keys could exist in this segment.
 func (c *ExternalSegmentCandidate) BatchPkExist(lc *storage.BatchLocationsCache) []bool {
 	pks := lc.PKs()
@@ -97,9 +85,6 @@ func (c *ExternalSegmentCandidate) Type() commonpb.SegmentState {
 func (c *ExternalSegmentCandidate) PkCandidateExist() bool {
 	return true
 }
-
-// UpdatePkCandidate is a no-op for external candidates (virtual PKs are deterministic).
-func (c *ExternalSegmentCandidate) UpdatePkCandidate(_ []storage.PrimaryKey) {}
 
 // Stats returns nil — external candidates have no PK statistics.
 func (c *ExternalSegmentCandidate) Stats() *storage.PkStatistics {

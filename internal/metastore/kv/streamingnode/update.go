@@ -39,6 +39,9 @@ func (c *catalog) SaveRecoverySnapshot(ctx context.Context, pChannelName string,
 	if snapshot == nil {
 		return nil
 	}
+	if snapshot.CleanupRevision != 0 {
+		return c.gcReplicaTombstones(ctx, pChannelName, snapshot)
+	}
 	b := txn.New()
 	// Aggregate every module mutation before adding the checkpoint commit
 	// marker. Closed and tombstoned recovery metadata remains persisted until
@@ -155,7 +158,12 @@ func (c *catalog) SaveRecoverySnapshot(ctx context.Context, pChannelName string,
 		if err := snapshotKV.MultiSave(ctx, map[string]string{key: string(value)}); err != nil {
 			return err
 		}
-		b.CommitRemove(key)
+	}
+	if snapshot.FinishLegacyMigration {
+		if snapshot.ConsumeCheckpoint == nil {
+			return merr.WrapErrServiceInternalMsg("finishing recovery migration requires a checkpoint")
+		}
+		b.CommitRemove(buildWALPrefix(pChannelName) + keyLegacyReplayAnchor)
 	}
 	return txn.Commit(ctx, snapshotKV, b)
 }

@@ -108,8 +108,7 @@ func TestApplyInsertSkipsOutOfScopePartitionWithoutDecodingPayload(t *testing.T)
 			MustBuildMutable().
 			WithTimeTick(timeTick).
 			WithLastConfirmedUseMessageID()
-		props := valid.IntoMessageProto().GetProperties()
-		return message.NewImmutableMesasge(rmq.NewRmqID(int64(timeTick)), []byte{0xff, 0xff, 0xff}, props)
+		return message.WithTestMessageBody(valid, []byte{0xff, 0xff, 0xff}).IntoImmutableMessage(rmq.NewRmqID(int64(timeTick)))
 	}
 
 	makeCorruptUpsert := func(partitionID, segmentID int64, timeTick uint64) message.ImmutableMessage {
@@ -127,8 +126,7 @@ func TestApplyInsertSkipsOutOfScopePartitionWithoutDecodingPayload(t *testing.T)
 			MustBuildMutable().
 			WithTimeTick(timeTick).
 			WithLastConfirmedUseMessageID()
-		props := valid.IntoMessageProto().GetProperties()
-		return message.NewImmutableMesasge(rmq.NewRmqID(int64(timeTick)), []byte{0xff, 0xff, 0xff}, props)
+		return message.WithTestMessageBody(valid, []byte{0xff, 0xff, 0xff}).IntoImmutableMessage(rmq.NewRmqID(int64(timeTick)))
 	}
 
 	// Unloaded partition must be skipped from header alone without decoding or decrypting payload.

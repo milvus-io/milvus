@@ -239,8 +239,12 @@ class QueryContext : public Context {
     }
 
     void
-    set_search_info(const milvus::SearchInfo& search_info) {
+    set_search_info(const milvus::SearchInfo& search_info,
+                    const tracer::TraceContext* trace_ctx = nullptr) {
         search_info_ = search_info;
+        if (trace_ctx != nullptr) {
+            search_info_.trace_ctx_ = *trace_ctx;
+        }
     }
 
     void

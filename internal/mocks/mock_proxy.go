@@ -9878,39 +9878,6 @@ func (_c *MockProxy_SetMixCoordClient_Call) RunAndReturn(run func(types.MixCoord
 	return _c
 }
 
-// SetQueryNodeCreator provides a mock function with given fields: _a0
-func (_m *MockProxy) SetQueryNodeCreator(_a0 func(context.Context, string, int64) (types.QueryNodeClient, error)) {
-	_m.Called(_a0)
-}
-
-// MockProxy_SetQueryNodeCreator_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'SetQueryNodeCreator'
-type MockProxy_SetQueryNodeCreator_Call struct {
-	*mock.Call
-}
-
-// SetQueryNodeCreator is a helper method to define mock.On call
-//   - _a0 func(context.Context , string , int64)(types.QueryNodeClient , error)
-func (_e *MockProxy_Expecter) SetQueryNodeCreator(_a0 interface{}) *MockProxy_SetQueryNodeCreator_Call {
-	return &MockProxy_SetQueryNodeCreator_Call{Call: _e.mock.On("SetQueryNodeCreator", _a0)}
-}
-
-func (_c *MockProxy_SetQueryNodeCreator_Call) Run(run func(_a0 func(context.Context, string, int64) (types.QueryNodeClient, error))) *MockProxy_SetQueryNodeCreator_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(func(context.Context, string, int64) (types.QueryNodeClient, error)))
-	})
-	return _c
-}
-
-func (_c *MockProxy_SetQueryNodeCreator_Call) Return() *MockProxy_SetQueryNodeCreator_Call {
-	_c.Call.Return()
-	return _c
-}
-
-func (_c *MockProxy_SetQueryNodeCreator_Call) RunAndReturn(run func(func(context.Context, string, int64) (types.QueryNodeClient, error))) *MockProxy_SetQueryNodeCreator_Call {
-	_c.Run(run)
-	return _c
-}
-
 // SetRLSPrincipalTags provides a mock function with given fields: _a0, _a1
 func (_m *MockProxy) SetRLSPrincipalTags(_a0 context.Context, _a1 *milvuspb.SetRLSPrincipalTagsRequest) (*commonpb.Status, error) {
 	ret := _m.Called(_a0, _a1)

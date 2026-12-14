@@ -44,10 +44,11 @@ func TestQueryViewAtCoordBuilder(t *testing.T) {
 		CompactedTransformStartAfterTimetick: 12345,
 	}
 	dataView := &viewpb.DataViewOfCollection{
-		CollectionId:  10,
-		SchemaVersion: 7,
-		DataVersion:   &viewpb.DataVersion{StreamingVersion: 2, CompactVersion: 1},
-		Shards:        []*viewpb.DataViewOfShard{shardView},
+		CollectionId:              10,
+		SchemaVersion:             7,
+		MinimumHandoffDataVersion: &viewpb.DataVersion{StreamingVersion: 1, CompactVersion: 5},
+		DataVersion:               &viewpb.DataVersion{StreamingVersion: 2, CompactVersion: 1},
+		Shards:                    []*viewpb.DataViewOfShard{shardView},
 	}
 
 	loadInfoVersion := uint64(7)
@@ -66,6 +67,8 @@ func TestQueryViewAtCoordBuilder(t *testing.T) {
 	assert.Equal(t, DataVersion{StreamingVersion: 2, CompactVersion: 1},
 		NewQueryViewAtCoordBuilder(1, dataView, "v1").DataVersion())
 
+	require.Equal(t, FromProtoDataVersion(dataView.MinimumHandoffDataVersion), FromProtoDataVersion(result.Meta.MinimumHandoffDataVersion))
+	require.Equal(t, FromProtoDataVersion(dataView.MinimumHandoffDataVersion), FromProtoDataVersion(NewQueryViewAtCoordBuilderFromView(result).Build().Meta.MinimumHandoffDataVersion))
 	// Verify meta.
 	assert.Equal(t, int64(10), result.Meta.CollectionId)
 	assert.Equal(t, int64(1), result.Meta.ReplicaId)
@@ -152,4 +155,13 @@ func TestQueryViewBuilderPreservesSegmentTransformStarts(t *testing.T) {
 	result := NewQueryViewAtCoordBuilder(1, view, "v1").SetAssignments(map[int64]map[int64][]int64{100: {1: {20, 10}}}).Build()
 	require.Equal(t, uint64(40), result.Meta.TransformStartAfterTimetick)
 	require.Equal(t, []int64{4, 3}, result.QueryNode[0].Partitions[0].SegmentManifestVersions)
+}
+
+func TestEffectiveHandoffMinimum(t *testing.T) {
+	data := DataVersion{StreamingVersion: 2, CompactVersion: 1}
+	lower := DataVersion{StreamingVersion: 1, CompactVersion: 5}
+	higher := DataVersion{StreamingVersion: 3, CompactVersion: 0}
+	require.Equal(t, data, EffectiveHandoffMinimum(data, DataVersion{}))
+	require.Equal(t, lower, EffectiveHandoffMinimum(data, lower))
+	require.Equal(t, data, EffectiveHandoffMinimum(data, higher))
 }

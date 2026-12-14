@@ -95,20 +95,6 @@ SegcoreSetInterimIndexTargetVersion(const int64_t target_version) {
 }
 
 extern "C" void
-SegcoreSetStorageV3Enabled(const bool value) {
-    milvus::segcore::SegcoreConfig& config =
-        milvus::segcore::SegcoreConfig::default_config();
-    config.set_storage_v3_enabled(value);
-}
-
-extern "C" void
-SegcoreSetEnableGrowingSourceFlush(const bool value) {
-    milvus::segcore::SegcoreConfig& config =
-        milvus::segcore::SegcoreConfig::default_config();
-    config.set_enable_growing_source_flush(value);
-}
-
-extern "C" void
 SegcoreSetEnableGeometryCache(const bool value) {
     milvus::segcore::SegcoreConfig& config =
         milvus::segcore::SegcoreConfig::default_config();
@@ -269,6 +255,34 @@ SegcoreSetGrowingIndexBuildThreadRate(const float value) {
     milvus::segcore::SegcoreConfig& config =
         milvus::segcore::SegcoreConfig::default_config();
     config.set_growing_index_build_thread_rate(value);
+}
+
+extern "C" void
+SegcoreSetEnableAsyncGrowingIndexBuild(const bool value) {
+    milvus::segcore::SegcoreConfig& config =
+        milvus::segcore::SegcoreConfig::default_config();
+    config.set_enable_async_growing_index_build(value);
+}
+
+extern "C" void
+SegcoreSetAsyncGrowingIndexFinalizeBudgetMs(const int64_t value) {
+    milvus::segcore::SegcoreConfig& config =
+        milvus::segcore::SegcoreConfig::default_config();
+    config.set_async_growing_index_finalize_budget_ms(value);
+}
+
+extern "C" void
+SegcoreSetAsyncGrowingIndexCatchupDeadlineMs(const int64_t value) {
+    milvus::segcore::SegcoreConfig& config =
+        milvus::segcore::SegcoreConfig::default_config();
+    config.set_async_growing_index_catchup_deadline_ms(value);
+}
+
+extern "C" void
+SegcoreSetGrowingIndexBuildPoolRatio(const float value) {
+    milvus::segcore::SegcoreConfig& config =
+        milvus::segcore::SegcoreConfig::default_config();
+    config.set_growing_index_build_pool_ratio(value);
 }
 
 extern "C" void

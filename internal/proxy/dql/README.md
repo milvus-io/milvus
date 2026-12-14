@@ -18,14 +18,16 @@ through `QueryRunner`. The graph stays acyclic.
 DQL requests arrive at the proxy's gRPC/REST handlers, which construct a task
 via the exported constructors, enqueue it on the scheduler's `DqQueue`/`DdQueue`,
 and wait for the result. Execution flows through the search/query pipelines
-(`PreExecute -> Execute -> PostExecute`), which fan out to query nodes via the
-shard client, reduce per-shard results, and reconstruct the final response.
+(`PreExecute -> Execute -> PostExecute`), which execute through the
+QueryView client, reduce per-shard results, and reconstruct the final response.
+`ExplainSearch` is the one path that bypasses the scheduler: it builds a
+`SearchTask`, runs only `PreExecute`, and explains the plan it serialized.
 
 ### Tasks
 
 - **`SearchTask`** — a search request (`*milvuspb.SearchRequest`). `NewSearchTask`
   wires the host node (`taskmodel.TaskNode`) and scheduler, derives
-  `MetaCache`/LB policy/shard manager/channel manager from the node, and stores
+  the metadata cache and QueryView client from the node, and stores
   request-specific inputs only.
 - **`QueryTask`** — a query-by-PK / expression request. `NewQueryTask` is also
   used by the upsert requery path (the accepted `dml -> dql` edge).
@@ -56,8 +58,8 @@ host node's `taskmodel.QueryRunner` (`Proxy.ExecuteQuery` in the root package).
 4. **Query-param constants** — the search/query `*Key` constants (in `keys.go`)
    consumed across the proxy.
 5. **Shared util closure** — `util_dql.go` holds the dql-only helpers plus copies
-   of small shared helpers (name/partition-tag validation, guarantee-ts parsing,
-   namespace routing), so DQL does not depend on the root package.
+   of small shared helpers (name/partition-tag validation, guarantee-ts parsing),
+   so DQL does not depend on the root package.
 
 ## Architecture
 
@@ -98,6 +100,9 @@ func NewHybridSearchTask(ctx context.Context, node taskmodel.TaskNode,
     sched *scheduler.TaskScheduler, request *milvuspb.HybridSearchRequest,
     optimizedSearch bool, tr *timerecord.TimeRecorder) (*SearchTask, *milvuspb.SearchRequest)
 
+func ExplainSearch(ctx context.Context, node taskmodel.TaskNode,
+    request *milvuspb.SearchRequest) (*planparserv2.PlanExplanation, error)
+
 func ConvertHybridSearchToSearch(req *milvuspb.HybridSearchRequest) *milvuspb.SearchRequest
 func PickFieldData(ids *schemapb.IDs, pkOffset map[any]int,
     fields []*schemapb.FieldData, schema *schemapb.CollectionSchema,
@@ -107,14 +112,14 @@ func PickFieldData(ids *schemapb.IDs, pkOffset map[any]int,
 ## Host-node contract
 
 Tasks hold a `taskmodel.TaskNode` (implemented by `*Proxy` in the root package)
-and read everything they need through it: `GetMetaCache`, `LBPolicy`, `ShardMgr`,
-`ChMgr`, and `TsoAllocator`. Requery execution goes through the separate
+for metadata and timestamp allocation. The host supplies its QueryView client through
+`ViewQueryClient()`. Requery execution goes through the separate
 `taskmodel.QueryRunner` interface (`Proxy.ExecuteQuery`), whose concrete task
 type is asserted inside the root implementation.
 
 ## Dependency rule
 
-`dql` imports `taskmodel`, `scheduler`, `metacache`, `channelmgr`, `shardclient`,
+`dql` imports `taskmodel`, `scheduler`, `metacache`,
 `fieldvalidator`, `search_agg`, and `accesslog` (all leaf/earlier-extracted
 proxy sub-packages), plus `internal/types`, `agg`, `planparserv2`, `reduce`,
 `segcore`, the function-chain packages, and `pkg/v3`. It never imports the
@@ -127,8 +132,7 @@ proxy sub-packages), plus `internal/types`, `agg`, `planparserv2`, `reduce`,
   `TaskNode`, `QueryRunner`, and the shared value types.
 - **scheduler** (`internal/proxy/scheduler/`): the `DqQueue`/`DdQueue` the DQL
   tasks are enqueued on; the highlighter injects its `*TaskScheduler`.
-- **shardclient / channelmgr / metacache** — shard-leader selection, channel
-  management, and schema/metadata cache used during execution.
+- **queryclient / metacache** — QueryView execution and collection metadata.
 - **proxy root** (`internal/proxy/`): constructs the tasks, implements
   `TaskNode`/`QueryRunner`, and owns `tasks_alias.go` (the only place allowed to
   reference this package). The upsert requery (`task_upsert.go`) consumes

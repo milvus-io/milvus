@@ -28,9 +28,21 @@ func (r *Runtime) addSegment(segment *growingSegment) bool {
 	if _, ok := r.segments[segment.id()]; ok {
 		panic("duplicated growing segment")
 	}
+	r.attachSegmentLocked(segment)
+	return true
+}
+
+func (r *Runtime) attachSegmentLocked(segment *growingSegment) {
 	r.segments[segment.id()] = segment
 	r.segmentIDs = append(r.segmentIDs, segment.id())
-	return true
+	if r.hasTruncateDataVersion {
+		// An attached marker may already be releasable or still waiting for
+		// replay. Either one needs collection on the next growing advance.
+		ready, pending := segment.releaseAt(r.truncateDataVersion, r.growingWatermark.Current())
+		if ready || pending {
+			r.hasPendingRelease.Store(true)
+		}
+	}
 }
 
 func (r *Runtime) getOrCreateSegment(segmentID int64, partitionID int64) *growingSegment {
@@ -243,14 +255,20 @@ func (r *Runtime) markSegmentSealed(segmentID int64, sealedAt qviews.DataVersion
 	segment.markFlushed(0)
 	segment.markSealed(sealedAt)
 
-	var release *growingSegment
 	r.mu.Lock()
-	if r.hasTruncateDataVersion && segment.shouldReleaseAt(r.truncateDataVersion, r.appliedGrowingTimeTick.Load()) {
-		r.removeSegmentMetadataLocked(segmentID)
-		release = segment
+	ready := false
+	if r.hasTruncateDataVersion && r.segments[segmentID] == segment {
+		// Register interest before sampling the watermark, as in Truncate.
+		wasPending := r.hasPendingRelease.Swap(true)
+		var pending bool
+		ready, pending = segment.releaseAt(r.truncateDataVersion, r.growingWatermark.Current())
+		r.hasPendingRelease.Store(wasPending || pending)
+		if ready {
+			r.removeSegmentMetadataLocked(segmentID)
+		}
 	}
 	r.mu.Unlock()
-	if release != nil {
-		release.release()
+	if ready {
+		segment.release()
 	}
 }

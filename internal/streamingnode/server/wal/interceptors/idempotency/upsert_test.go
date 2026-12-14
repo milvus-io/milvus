@@ -244,6 +244,7 @@ func TestInsertOrUpsertResultRejectsMalformedHeader(t *testing.T) {
 	insert := message.NewInsertMessageBuilderV2().WithVChannel("p_1v0").WithHeader(&message.InsertMessageHeaderV2{}).WithBody(&message.InsertMessageBody{}).MustBuildMutable()
 	for _, msg := range []message.MutableMessage{upsert, insert} {
 		properties := msg.Properties().ToRawMap()
+		delete(properties, "_bf")
 		properties["_h"] = "invalid-base64"
 		raw := message.NewMutableMessageBeforeAppend(msg.IntoMessageProto().GetPayload(), properties)
 		_, err := getInsertResultFromInsertMessage(t.Context(), raw)

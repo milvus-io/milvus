@@ -43,6 +43,7 @@
 #include "folly/CancellationToken.h"
 #include "google/protobuf/util/message_differencer.h"
 #include "gtest/gtest.h"
+#include "milvus-storage/common/arrow_util.h"
 #include "milvus-storage/common/config.h"
 #include "mmap/ChunkedColumn.h"
 #include "mmap/ChunkedColumnGroup.h"
@@ -50,6 +51,7 @@
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/InsertRecord.h"
 #include "segcore/SegmentGrowingImpl.h"
+#include "segcore/segment_c.h"
 #include "segcore/Utils.h"
 #include "segcore/storagev2translator/GroupCTMeta.h"
 #include "storage/MmapManager.h"
@@ -418,11 +420,26 @@ RunStorageV3SealedRetrieve(bool enable_mmap,
     load_info.set_insert_channel("nested-array-v3-test");
 
     if (growing) {
+        const auto uncompressed_bytes =
+            milvus_storage::GetArrowArrayMemorySize(nested_array);
+        (*load_info.mutable_field_uncompressed_sizes())[nested_field.get()] =
+            uncompressed_bytes;
         auto segment = segcore::CreateGrowingSegment(
             schema, empty_index_meta, load_info.segmentid());
         segment->SetLoadInfo(load_info);
         milvus::tracer::TraceContext trace_ctx;
         ASSERT_NO_THROW(segment->Load(trace_ctx, nullptr));
+        const int64_t field = nested_field.get();
+        CFieldLogicalSize size{};
+        int64_t read_count = 0;
+        ASSERT_EQ(GetGrowingFieldLogicalSizes(
+                      segment.get(), nullptr, &field, 1, &size, &read_count)
+                      .error_code,
+                  Success);
+        ASSERT_EQ(read_count, 1);
+        EXPECT_EQ(size.payload_bytes, uncompressed_bytes);
+        EXPECT_EQ(size.validity_bits, 0);
+
         const auto arrow_projection = ArrowListToScalarFieldProto(
             *std::static_pointer_cast<arrow::ListArray>(nested_array),
             (*schema)[nested_field].get_array_type_schema());

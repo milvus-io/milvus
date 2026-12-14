@@ -564,3 +564,24 @@ func TestFlushInsertBufferMaterializesMissingBM25Output(t *testing.T) {
 		})
 	})
 }
+
+func TestBuildGrowingInsertDataRejectsInvalidPack(t *testing.T) {
+	schema := testGrowingPackSchema()
+	for _, tc := range []struct {
+		name   string
+		schema *schemapb.CollectionSchema
+		pack   *flushPack
+		want   string
+	}{
+		{"missing primary key", &schemapb.CollectionSchema{}, &flushPack{}, "primary field is not found"},
+		{"empty pack", schema, &flushPack{}, "growing insert pack has no insert messages"},
+		{"nil WAL message", schema, &flushPack{Inserts: []message.ImmutableMessage{nil}}, "nil insert WAL message"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			batches, stats, err := buildGrowingInsertData(context.Background(), tc.schema, tc.pack)
+			require.ErrorContains(t, err, tc.want)
+			require.Empty(t, batches)
+			require.Empty(t, stats)
+		})
+	}
+}

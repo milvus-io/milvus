@@ -2364,99 +2364,6 @@ func TestDescribeCollectionTask_EnableDynamicSchema(t *testing.T) {
 	assert.Equal(t, 2, len(task.result.Schema.Fields))
 }
 
-func TestDescribeCollectionTask_FilterNamespaceField(t *testing.T) {
-	metacache.MockPublishedSchemaForTest(t)
-	mix := NewMixCoordMock()
-	ctx := context.Background()
-	cache, err := initMetaCache(ctx, mix)
-	assert.NoError(t, err)
-	_ = cache
-
-	dbName := ""
-	collectionName := "TestDescribeCollectionTask_FilterNamespaceField"
-
-	schema := &schemapb.CollectionSchema{
-		Name:               collectionName,
-		EnableDynamicField: true,
-		Fields: []*schemapb.FieldSchema{
-			{
-				FieldID:      common.StartOfUserFieldID,
-				Name:         "id",
-				IsPrimaryKey: true,
-				AutoID:       true,
-				DataType:     schemapb.DataType_Int64,
-			},
-			{
-				FieldID:  common.StartOfUserFieldID + 1,
-				Name:     "fvec",
-				DataType: schemapb.DataType_FloatVector,
-				TypeParams: []*commonpb.KeyValuePair{
-					{
-						Key:   common.DimKey,
-						Value: strconv.Itoa(8),
-					},
-				},
-			},
-			{
-				FieldID:         common.StartOfUserFieldID + 2,
-				Name:            common.NamespaceFieldName,
-				IsPartitionKey:  true,
-				DataType:        schemapb.DataType_VarChar,
-				TypeParams:      []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "128"}},
-				IsClusteringKey: false,
-			},
-			{
-				FieldID:   common.StartOfUserFieldID + 3,
-				Name:      common.MetaFieldName,
-				DataType:  schemapb.DataType_JSON,
-				IsDynamic: true,
-			},
-		},
-	}
-
-	mix.SetDescribeCollectionFunc(func(ctx context.Context, request *milvuspb.DescribeCollectionRequest) (*milvuspb.DescribeCollectionResponse, error) {
-		return &milvuspb.DescribeCollectionResponse{
-			Status:       merr.Success(),
-			Schema:       schema,
-			CollectionID: 1,
-		}, nil
-	})
-
-	task := &DescribeCollectionTask{
-		Condition: NewTaskCondition(ctx),
-		DescribeCollectionRequest: &milvuspb.DescribeCollectionRequest{
-			Base: &commonpb.MsgBase{
-				MsgType:   commonpb.MsgType_DescribeCollection,
-				MsgID:     100,
-				Timestamp: 100,
-			},
-			DbName:         dbName,
-			CollectionName: collectionName,
-		},
-		ctx:      ctx,
-		mixCoord: mix,
-	}
-
-	err = task.PreExecute(ctx)
-	assert.NoError(t, err)
-
-	err = task.Execute(ctx)
-	assert.NoError(t, err)
-	assert.Equal(t, commonpb.ErrorCode_Success, task.result.GetStatus().GetErrorCode())
-
-	fieldNames := make(map[string]struct{})
-	for _, f := range task.result.Schema.Fields {
-		fieldNames[f.GetName()] = struct{}{}
-	}
-	_, hasNamespace := fieldNames[common.NamespaceFieldName]
-	assert.False(t, hasNamespace)
-	_, hasMeta := fieldNames[common.MetaFieldName]
-	assert.False(t, hasMeta)
-
-	assert.Equal(t, 2, len(task.result.Schema.Fields))
-	assert.Equal(t, collectionName, task.result.GetCollectionName())
-}
-
 func TestDescribeCollectionTask_FillsNameFromResultWhenQueriedByID(t *testing.T) {
 	ctx := context.Background()
 	mix := NewMixCoordMock()
@@ -3681,6 +3588,1131 @@ func Test_loadCollectionTask_NoVectorField(t *testing.T) {
 		err := newLoadPartitionsTask("with_vector").Execute(ctx)
 		assert.Error(t, err)
 		assert.ErrorIs(t, err, merr.ErrIndexNotFound)
+	})
+}
+
+// Test_loadCollectionTask_Execute_SmallestIndexIDPerField pins the load-config
+// rule: a field may now carry several indexes but the load config still carries a
+// single indexID per field, so it must always be the SMALLEST one (the earliest
+// created) and must stay put across repeated Load calls: DescribeIndex returns the
+// indexes in map order, and a flapping fieldIndexID would re-broadcast the load
+// config and reset an already-loaded collection back to Loading.
+func Test_loadCollectionTask_Execute_SmallestIndexIDPerField(t *testing.T) {
+	const (
+		dbName         = "db"
+		collectionName = "multi_index_collection"
+		collectionID   = UniqueID(100)
+		fieldID        = UniqueID(10)
+		vecFieldID     = UniqueID(11)
+		vecIndexID     = UniqueID(1000)
+		firstIndexID   = UniqueID(1100)
+		secondIndexID  = UniqueID(1200)
+	)
+
+	cache := NewMockCache(t)
+	cache.EXPECT().GetCollectionID(mock.Anything, dbName, collectionName).Return(collectionID, nil)
+	cache.EXPECT().GetCollectionSchema(mock.Anything, dbName, collectionName).Return(
+		mustNewSchemaInfo(&schemapb.CollectionSchema{
+			Name: collectionName,
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: fieldID, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				{FieldID: vecFieldID, Name: "vec", DataType: schemapb.DataType_FloatVector},
+			},
+		}), nil)
+
+	indexInfo := func(fieldID, indexID UniqueID) *indexpb.IndexInfo {
+		return &indexpb.IndexInfo{
+			CollectionID: collectionID,
+			FieldID:      fieldID,
+			IndexID:      indexID,
+			IndexName:    funcutil.GenRandomStr(),
+			State:        commonpb.IndexState_Finished,
+		}
+	}
+
+	// The first field carries two indexes (the second one was created later). The
+	// response is ascending by indexID -- DescribeIndex sorts the infos it returns,
+	// and the load config relies on that order to pick "the field's index" -- so the
+	// same index has to be chosen on every Load call. A choice that changed between
+	// calls would re-broadcast a different load config and reset the collection to
+	// Loading.
+	mixCoord := mocks.NewMockMixCoordClient(t)
+	mixCoord.EXPECT().DescribeIndex(mock.Anything, mock.Anything).RunAndReturn(
+		func(_ context.Context, _ *indexpb.DescribeIndexRequest, _ ...grpc.CallOption) (*indexpb.DescribeIndexResponse, error) {
+			return &indexpb.DescribeIndexResponse{Status: merr.Success(), IndexInfos: []*indexpb.IndexInfo{
+				indexInfo(vecFieldID, vecIndexID),
+				indexInfo(fieldID, firstIndexID),
+				indexInfo(fieldID, secondIndexID),
+			}}, nil
+		}).Times(2)
+
+	loaded := make([]map[int64]int64, 0, 2)
+	mixCoord.EXPECT().LoadCollection(mock.Anything, mock.Anything).RunAndReturn(
+		func(_ context.Context, req *querypb.LoadCollectionRequest, _ ...grpc.CallOption) (*commonpb.Status, error) {
+			loaded = append(loaded, req.GetFieldIndexID())
+			return merr.Success(), nil
+		}).Times(2)
+
+	ctx := context.Background()
+	task := &LoadCollectionTask{
+		baseTask: baseTask{MetaCache: cache},
+		LoadCollectionRequest: &milvuspb.LoadCollectionRequest{
+			Base:           commonpbutil.NewMsgBase(),
+			DbName:         dbName,
+			CollectionName: collectionName,
+		},
+		ctx:      ctx,
+		mixCoord: mixCoord,
+	}
+
+	for i := 0; i < 2; i++ {
+		require.NoError(t, task.Execute(ctx))
+	}
+
+	require.Len(t, loaded, 2)
+	assert.Equal(t, vecIndexID, loaded[0][vecFieldID])
+	for i, fieldIndexIDs := range loaded {
+		assert.Equal(t, firstIndexID, fieldIndexIDs[fieldID],
+			"call %d must take the smallest indexID of the field", i)
+	}
+	assert.Equal(t, loaded[0], loaded[1])
+}
+
+func Test_describeIndexTask_Execute_DynamicFieldFiltering(t *testing.T) {
+	const (
+		dbName         = "db"
+		collectionName = "dyn_collection"
+		collectionID   = UniqueID(200)
+		pkFieldID      = UniqueID(100)
+		vecFieldID     = UniqueID(101)
+		dynFieldID     = UniqueID(102)
+	)
+
+	cache := NewMockCache(t)
+	cache.EXPECT().GetCollectionID(mock.Anything, dbName, collectionName).Return(collectionID, nil).Maybe()
+	cache.EXPECT().GetCollectionSchema(mock.Anything, dbName, collectionName).Return(
+		mustNewSchemaInfo(&schemapb.CollectionSchema{
+			Name:               collectionName,
+			EnableDynamicField: true,
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: pkFieldID, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				{FieldID: vecFieldID, Name: "vec", DataType: schemapb.DataType_FloatVector},
+				{FieldID: dynFieldID, Name: "$meta", DataType: schemapb.DataType_JSON, IsDynamic: true},
+			},
+		}), nil).Maybe()
+
+	allIndexes := []*indexpb.IndexInfo{
+		{
+			CollectionID: collectionID,
+			FieldID:      dynFieldID,
+			IndexID:      2001,
+			IndexName:    "idx_dyn_a",
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: "INVERTED"},
+				{Key: common.JSONPathKey, Value: "/dyn_a"},
+				{Key: common.JSONCastTypeKey, Value: "VARCHAR"},
+			},
+			State: commonpb.IndexState_Finished,
+		},
+		{
+			CollectionID: collectionID,
+			FieldID:      dynFieldID,
+			IndexID:      2002,
+			IndexName:    "idx_dyn_b",
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: "INVERTED"},
+				{Key: common.JSONPathKey, Value: "/dyn_b/nested"},
+				{Key: common.JSONCastTypeKey, Value: "VARCHAR"},
+			},
+			State: commonpb.IndexState_Finished,
+		},
+	}
+
+	runDescribe := func(fieldName string) (*milvuspb.DescribeIndexResponse, error) {
+		mixCoord := mocks.NewMockMixCoordClient(t)
+		mixCoord.EXPECT().DescribeIndex(mock.Anything, mock.Anything).Return(&indexpb.DescribeIndexResponse{
+			Status:     merr.Success(),
+			IndexInfos: append([]*indexpb.IndexInfo(nil), allIndexes...),
+		}, nil).Once()
+		ctx := context.Background()
+		task := &DescribeIndexTask{
+			baseTask: baseTask{MetaCache: cache},
+			DescribeIndexRequest: &milvuspb.DescribeIndexRequest{
+				Base:           commonpbutil.NewMsgBase(),
+				DbName:         dbName,
+				CollectionName: collectionName,
+				FieldName:      fieldName,
+			},
+			ctx:      ctx,
+			mixCoord: mixCoord,
+		}
+		err := task.Execute(ctx)
+		return task.result, err
+	}
+
+	t.Run("dynamic key filters out sibling dynamic keys", func(t *testing.T) {
+		res, err := runDescribe("dyn_a")
+		require.NoError(t, err)
+		require.NoError(t, merr.Error(res.GetStatus()))
+		require.Len(t, res.GetIndexDescriptions(), 1)
+		assert.Equal(t, "idx_dyn_a", res.GetIndexDescriptions()[0].GetIndexName())
+		assert.Equal(t, "dyn_a", res.GetIndexDescriptions()[0].GetFieldName())
+	})
+
+	t.Run("nested dynamic path matches top-level dynamic key", func(t *testing.T) {
+		res, err := runDescribe("dyn_b")
+		require.NoError(t, err)
+		require.NoError(t, merr.Error(res.GetStatus()))
+		require.Len(t, res.GetIndexDescriptions(), 1)
+		assert.Equal(t, "idx_dyn_b", res.GetIndexDescriptions()[0].GetIndexName())
+		assert.Equal(t, "dyn_b", res.GetIndexDescriptions()[0].GetFieldName())
+	})
+
+	t.Run("nested dynamic bracket path matches exact nested index", func(t *testing.T) {
+		res, err := runDescribe("dyn_b['nested']")
+		require.NoError(t, err)
+		require.NoError(t, merr.Error(res.GetStatus()))
+		require.Len(t, res.GetIndexDescriptions(), 1)
+		assert.Equal(t, "idx_dyn_b", res.GetIndexDescriptions()[0].GetIndexName())
+	})
+
+	t.Run("non-existent dynamic key returns empty list", func(t *testing.T) {
+		res, err := runDescribe("non_existent")
+		require.NoError(t, err)
+		require.NoError(t, merr.Error(res.GetStatus()))
+		assert.Empty(t, res.GetIndexDescriptions())
+	})
+
+	t.Run("unindexed scalar field returns empty list when only other fields have indexes", func(t *testing.T) {
+		nonDynCache := NewMockCache(t)
+		nonDynCache.EXPECT().GetCollectionSchema(mock.Anything, dbName, "other_field_indexed").Return(
+			mustNewSchemaInfo(&schemapb.CollectionSchema{
+				Name: "other_field_indexed",
+				Fields: []*schemapb.FieldSchema{
+					{FieldID: pkFieldID, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+					{FieldID: vecFieldID, Name: "vec", DataType: schemapb.DataType_FloatVector},
+					{FieldID: 105, Name: "age", DataType: schemapb.DataType_Int64},
+				},
+			}), nil).Times(2)
+
+		vecOnly := []*indexpb.IndexInfo{{
+			CollectionID: collectionID,
+			FieldID:      vecFieldID,
+			IndexID:      501,
+			IndexName:    "vec",
+			IndexParams:  []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}},
+			State:        commonpb.IndexState_Finished,
+		}}
+
+		// FieldName only (no IndexName): returns success with empty descriptions.
+		mixCoord := mocks.NewMockMixCoordClient(t)
+		mixCoord.EXPECT().DescribeIndex(mock.Anything, mock.Anything).Return(&indexpb.DescribeIndexResponse{
+			Status:     merr.Success(),
+			IndexInfos: vecOnly,
+		}, nil).Once()
+		ctx := context.Background()
+		task := &DescribeIndexTask{
+			baseTask: baseTask{MetaCache: nonDynCache},
+			DescribeIndexRequest: &milvuspb.DescribeIndexRequest{
+				Base:           commonpbutil.NewMsgBase(),
+				DbName:         dbName,
+				CollectionName: "other_field_indexed",
+				FieldName:      "age",
+			},
+			ctx:      ctx,
+			mixCoord: mixCoord,
+		}
+		require.NoError(t, task.Execute(ctx))
+		require.NoError(t, merr.Error(task.result.GetStatus()))
+		assert.Empty(t, task.result.GetIndexDescriptions())
+
+		// Explicit IndexName that does not belong to the requested field still returns ErrIndexNotFound.
+		mixCoordNamed := mocks.NewMockMixCoordClient(t)
+		mixCoordNamed.EXPECT().DescribeIndex(mock.Anything, mock.Anything).Return(&indexpb.DescribeIndexResponse{
+			Status:     merr.Success(),
+			IndexInfos: vecOnly,
+		}, nil).Once()
+		namedTask := &DescribeIndexTask{
+			baseTask: baseTask{MetaCache: nonDynCache},
+			DescribeIndexRequest: &milvuspb.DescribeIndexRequest{
+				Base:           commonpbutil.NewMsgBase(),
+				DbName:         dbName,
+				CollectionName: "other_field_indexed",
+				FieldName:      "age",
+				IndexName:      "vec",
+			},
+			ctx:      ctx,
+			mixCoord: mixCoordNamed,
+		}
+		err := namedTask.Execute(ctx)
+		assert.ErrorIs(t, err, merr.ErrIndexNotFound)
+		assert.ErrorIs(t, merr.Error(namedTask.result.GetStatus()), merr.ErrIndexNotFound)
+	})
+
+	t.Run("non-existent field on non-dynamic collection fails before DescribeIndex RPC", func(t *testing.T) {
+		nonDynCache := NewMockCache(t)
+		nonDynCache.EXPECT().GetCollectionSchema(mock.Anything, dbName, "static_coll").Return(
+			mustNewSchemaInfo(&schemapb.CollectionSchema{
+				Name: "static_coll",
+				Fields: []*schemapb.FieldSchema{
+					{FieldID: pkFieldID, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+					{FieldID: vecFieldID, Name: "vec", DataType: schemapb.DataType_FloatVector},
+				},
+			}), nil).Once()
+		mixCoord := mocks.NewMockMixCoordClient(t)
+		ctx := context.Background()
+		task := &DescribeIndexTask{
+			baseTask: baseTask{MetaCache: nonDynCache},
+			DescribeIndexRequest: &milvuspb.DescribeIndexRequest{
+				Base:           commonpbutil.NewMsgBase(),
+				DbName:         dbName,
+				CollectionName: "static_coll",
+				FieldName:      "no_such_field",
+			},
+			ctx:      ctx,
+			mixCoord: mixCoord,
+		}
+		err := task.Execute(ctx)
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.ErrorIs(t, merr.Error(task.result.GetStatus()), merr.ErrParameterInvalid)
+	})
+}
+
+func Test_AlterIndexTask_VisibleOnLoadedCollectionAndUnambiguousEmptyIndexName(t *testing.T) {
+	const (
+		dbName         = "db"
+		collectionName = "products"
+		collectionID   = UniqueID(300)
+	)
+	cache := NewMockCache(t)
+	cache.EXPECT().GetCollectionID(mock.Anything, dbName, collectionName).Return(collectionID, nil).Maybe()
+	cache.EXPECT().GetCollectionSchema(mock.Anything, dbName, collectionName).Return(
+		mustNewSchemaInfo(&schemapb.CollectionSchema{
+			Name:               collectionName,
+			EnableDynamicField: true,
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector},
+				{FieldID: 102, Name: "age", DataType: schemapb.DataType_Int64},
+				{FieldID: 103, Name: "$meta", DataType: schemapb.DataType_JSON, IsDynamic: true},
+				{FieldID: 104, Name: "meta", DataType: schemapb.DataType_JSON},
+			},
+		}), nil).Maybe()
+
+	t.Run("alter visible=false allowed on loaded collection with explicit index_name; empty index_name rejected", func(t *testing.T) {
+		mixCoord := mocks.NewMockMixCoordClient(t)
+		okTask := &AlterIndexTask{
+			baseTask: baseTask{MetaCache: cache},
+			req: &milvuspb.AlterIndexRequest{
+				DbName:         dbName,
+				CollectionName: collectionName,
+				IndexName:      "title_ngram",
+				ExtraParams:    []*commonpb.KeyValuePair{{Key: common.IndexVisibleKey, Value: "false"}},
+			},
+			ctx:      context.Background(),
+			mixCoord: mixCoord,
+		}
+		require.NoError(t, okTask.PreExecute(context.Background()))
+
+		emptyTask := &AlterIndexTask{
+			baseTask: baseTask{MetaCache: cache},
+			req: &milvuspb.AlterIndexRequest{
+				DbName:         dbName,
+				CollectionName: collectionName,
+				IndexName:      "",
+				ExtraParams:    []*commonpb.KeyValuePair{{Key: common.IndexVisibleKey, Value: "false"}},
+			},
+			ctx:      context.Background(),
+			mixCoord: mixCoord,
+		}
+		err := emptyTask.PreExecute(context.Background())
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Contains(t, err.Error(), "index name is empty")
+	})
+
+	t.Run("alter mmap.enabled still rejected on loaded collection", func(t *testing.T) {
+		mixCoord := mocks.NewMockMixCoordClient(t)
+		mixCoord.EXPECT().ShowLoadCollections(mock.Anything, mock.Anything).Return(&querypb.ShowCollectionsResponse{
+			Status:              merr.Success(),
+			CollectionIDs:       []int64{collectionID},
+			InMemoryPercentages: []int64{100},
+		}, nil).Once()
+		task := &AlterIndexTask{
+			baseTask: baseTask{MetaCache: cache},
+			req: &milvuspb.AlterIndexRequest{
+				DbName:         dbName,
+				CollectionName: collectionName,
+				IndexName:      "title_ngram",
+				ExtraParams:    []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "true"}},
+			},
+			ctx:      context.Background(),
+			mixCoord: mixCoord,
+		}
+		err := task.PreExecute(context.Background())
+		assert.ErrorIs(t, err, merr.ErrCollectionLoaded)
+	})
+
+	t.Run("alter visible with invalid boolean rejected", func(t *testing.T) {
+		mixCoord := mocks.NewMockMixCoordClient(t)
+		task := &AlterIndexTask{
+			baseTask: baseTask{MetaCache: cache},
+			req: &milvuspb.AlterIndexRequest{
+				DbName:         dbName,
+				CollectionName: collectionName,
+				IndexName:      "title_ngram",
+				ExtraParams:    []*commonpb.KeyValuePair{{Key: common.IndexVisibleKey, Value: "not_a_bool"}},
+			},
+			ctx:      context.Background(),
+			mixCoord: mixCoord,
+		}
+		err := task.PreExecute(context.Background())
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+	})
+
+	t.Run("fieldIndexIDByField skips visible=false indexes and picks smallest indexID", func(t *testing.T) {
+		got := fieldIndexIDByField([]*indexpb.IndexInfo{
+			{
+				FieldID:     10,
+				IndexID:     1001,
+				IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexVisibleKey, Value: "false"}},
+			},
+			{
+				FieldID: 10,
+				IndexID: 1005,
+			},
+			{
+				FieldID: 10,
+				IndexID: 1002,
+			},
+			{
+				FieldID:     11,
+				IndexID:     2001,
+				IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexVisibleKey, Value: "false"}},
+			},
+		})
+		assert.Equal(t, map[int64]int64{10: 1002}, got)
+	})
+
+	t.Run("DropIndexTask with field_name and empty index_name resolves unambiguous index via DescribeIndex and uses exact nested path", func(t *testing.T) {
+		allIndexes := []*indexpb.IndexInfo{
+			{CollectionID: collectionID, FieldID: 101, IndexID: 1, IndexName: "vec_idx"},
+			{CollectionID: collectionID, FieldID: 102, IndexID: 2, IndexName: "age_stl"},
+			{
+				CollectionID: collectionID,
+				FieldID:      103,
+				IndexID:      3,
+				IndexName:    "dyn_a_idx",
+				IndexParams:  []*commonpb.KeyValuePair{{Key: common.JSONPathKey, Value: "/dyn_a"}},
+			},
+			{
+				CollectionID: collectionID,
+				FieldID:      103,
+				IndexID:      5,
+				IndexName:    "dyn_a_sub_idx",
+				IndexParams:  []*commonpb.KeyValuePair{{Key: common.JSONPathKey, Value: "/dyn_a/sub"}},
+			},
+		}
+
+		// 1. Field "age" has 1 index (even though collection has 4 indexes total) -> drops "age_stl".
+		mixCoord := mocks.NewMockMixCoordClient(t)
+		mixCoord.EXPECT().DescribeIndex(mock.Anything, &indexpb.DescribeIndexRequest{CollectionID: collectionID}).Return(&indexpb.DescribeIndexResponse{
+			Status:     merr.Success(),
+			IndexInfos: allIndexes,
+		}, nil).Once()
+		mixCoord.EXPECT().DropIndex(mock.Anything, &indexpb.DropIndexRequest{
+			CollectionID: collectionID,
+			IndexName:    "age_stl",
+		}).Return(merr.Success(), nil).Once()
+		dropAge := &DropIndexTask{
+			baseTask:     baseTask{MetaCache: cache},
+			ctx:          context.Background(),
+			collectionID: collectionID,
+			mixCoord:     mixCoord,
+			DropIndexRequest: &milvuspb.DropIndexRequest{
+				DbName:         dbName,
+				CollectionName: collectionName,
+				FieldName:      "age",
+			},
+		}
+		require.NoError(t, dropAge.Execute(context.Background()))
+
+		// 2. Dynamic key "dyn_a" matches exact "/dyn_a" only, NOT child "/dyn_a/sub" -> drops "dyn_a_idx".
+		mixCoordDyn := mocks.NewMockMixCoordClient(t)
+		mixCoordDyn.EXPECT().DescribeIndex(mock.Anything, &indexpb.DescribeIndexRequest{CollectionID: collectionID}).Return(&indexpb.DescribeIndexResponse{
+			Status:     merr.Success(),
+			IndexInfos: allIndexes,
+		}, nil).Once()
+		mixCoordDyn.EXPECT().DropIndex(mock.Anything, &indexpb.DropIndexRequest{
+			CollectionID: collectionID,
+			IndexName:    "dyn_a_idx",
+		}).Return(merr.Success(), nil).Once()
+		dropDyn := &DropIndexTask{
+			baseTask:     baseTask{MetaCache: cache},
+			ctx:          context.Background(),
+			collectionID: collectionID,
+			mixCoord:     mixCoordDyn,
+			DropIndexRequest: &milvuspb.DropIndexRequest{
+				DbName:         dbName,
+				CollectionName: collectionName,
+				FieldName:      "dyn_a",
+			},
+		}
+		require.NoError(t, dropDyn.Execute(context.Background()))
+
+		// 2b. Unindexed parent dynamic key "dyn_parent" does NOT match child "/dyn_parent/leaf" on DropIndex,
+		// whereas filterIndexInfosByField with allowSubPaths=true (DescribeIndex) DOES list child sub-paths.
+		childOnly := []*indexpb.IndexInfo{
+			{
+				CollectionID: collectionID,
+				FieldID:      103,
+				IndexID:      6,
+				IndexName:    "dyn_parent_leaf_idx",
+				IndexParams:  []*commonpb.KeyValuePair{{Key: common.JSONPathKey, Value: "/dyn_parent/leaf"}},
+			},
+		}
+		dynField := &schemapb.FieldSchema{FieldID: 103, Name: "$meta", DataType: schemapb.DataType_JSON, IsDynamic: true}
+		listedSub := filterIndexInfosByField(childOnly, dynField, "/dyn_parent", true)
+		assert.Len(t, listedSub, 1)
+		exactSub := filterIndexInfosByField(childOnly, dynField, "/dyn_parent", false)
+		assert.Empty(t, exactSub)
+
+		mixCoordParent := mocks.NewMockMixCoordClient(t)
+		mixCoordParent.EXPECT().DescribeIndex(mock.Anything, &indexpb.DescribeIndexRequest{CollectionID: collectionID}).Return(&indexpb.DescribeIndexResponse{
+			Status:     merr.Success(),
+			IndexInfos: childOnly,
+		}, nil).Once()
+		dropParent := &DropIndexTask{
+			baseTask:     baseTask{MetaCache: cache},
+			ctx:          context.Background(),
+			collectionID: collectionID,
+			mixCoord:     mixCoordParent,
+			DropIndexRequest: &milvuspb.DropIndexRequest{
+				DbName:         dbName,
+				CollectionName: collectionName,
+				FieldName:      "dyn_parent",
+			},
+		}
+		require.NoError(t, dropParent.Execute(context.Background()))
+		assert.NoError(t, merr.Error(dropParent.result))
+
+		// 3. Field "pk" has 0 indexes -> idempotent no-op without calling mixCoord.DropIndex.
+		mixCoordNoop := mocks.NewMockMixCoordClient(t)
+		mixCoordNoop.EXPECT().DescribeIndex(mock.Anything, &indexpb.DescribeIndexRequest{CollectionID: collectionID}).Return(&indexpb.DescribeIndexResponse{
+			Status:     merr.Success(),
+			IndexInfos: allIndexes,
+		}, nil).Once()
+		dropNoop := &DropIndexTask{
+			baseTask:     baseTask{MetaCache: cache},
+			ctx:          context.Background(),
+			collectionID: collectionID,
+			mixCoord:     mixCoordNoop,
+			DropIndexRequest: &milvuspb.DropIndexRequest{
+				DbName:         dbName,
+				CollectionName: collectionName,
+				FieldName:      "pk",
+			},
+		}
+		require.NoError(t, dropNoop.Execute(context.Background()))
+		assert.NoError(t, merr.Error(dropNoop.result))
+
+		// 3b. Collection with zero indexes (DescribeIndex returns ErrIndexNotFound) -> idempotent no-op.
+		mixCoordEmpty := mocks.NewMockMixCoordClient(t)
+		mixCoordEmpty.EXPECT().DescribeIndex(mock.Anything, &indexpb.DescribeIndexRequest{CollectionID: collectionID}).Return(&indexpb.DescribeIndexResponse{
+			Status: merr.Status(merr.WrapErrIndexNotFound("")),
+		}, nil).Once()
+		dropEmpty := &DropIndexTask{
+			baseTask:     baseTask{MetaCache: cache},
+			ctx:          context.Background(),
+			collectionID: collectionID,
+			mixCoord:     mixCoordEmpty,
+			DropIndexRequest: &milvuspb.DropIndexRequest{
+				DbName:         dbName,
+				CollectionName: collectionName,
+				FieldName:      "age",
+			},
+		}
+		require.NoError(t, dropEmpty.Execute(context.Background()))
+		assert.NoError(t, merr.Error(dropEmpty.result))
+
+		// 4. Field "age" with 2 indexes -> ErrIndexDuplicate.
+		mixCoordDup := mocks.NewMockMixCoordClient(t)
+		mixCoordDup.EXPECT().DescribeIndex(mock.Anything, &indexpb.DescribeIndexRequest{CollectionID: collectionID}).Return(&indexpb.DescribeIndexResponse{
+			Status: merr.Success(),
+			IndexInfos: append(append([]*indexpb.IndexInfo(nil), allIndexes...),
+				&indexpb.IndexInfo{CollectionID: collectionID, FieldID: 102, IndexID: 4, IndexName: "age_bitmap"}),
+		}, nil).Once()
+		dropDup := &DropIndexTask{
+			baseTask:     baseTask{MetaCache: cache},
+			ctx:          context.Background(),
+			collectionID: collectionID,
+			mixCoord:     mixCoordDup,
+			DropIndexRequest: &milvuspb.DropIndexRequest{
+				DbName:         dbName,
+				CollectionName: collectionName,
+				FieldName:      "age",
+			},
+		}
+		err := dropDup.Execute(context.Background())
+		assert.ErrorIs(t, err, merr.ErrIndexDuplicate)
+		assert.ErrorIs(t, merr.Error(dropDup.result), merr.ErrIndexDuplicate)
+
+		// 5a. Root JSON DropIndex(field_name="meta", index_name="") when only meta["a"] exists
+		// must NOT drop meta["a"] (idempotent no-op), while allowSubPaths=true (DescribeIndex) still lists it.
+		metaSubOnly := []*indexpb.IndexInfo{
+			{
+				CollectionID: collectionID,
+				FieldID:      104,
+				IndexID:      10,
+				IndexName:    "meta_a_idx",
+				IndexParams:  []*commonpb.KeyValuePair{{Key: common.JSONPathKey, Value: "/a"}},
+			},
+		}
+		metaField := &schemapb.FieldSchema{FieldID: 104, Name: "meta", DataType: schemapb.DataType_JSON}
+		assert.Len(t, filterIndexInfosByField(metaSubOnly, metaField, "", true), 1)
+		assert.Empty(t, filterIndexInfosByField(metaSubOnly, metaField, "", false))
+
+		mixCoordMetaSubOnly := mocks.NewMockMixCoordClient(t)
+		mixCoordMetaSubOnly.EXPECT().DescribeIndex(mock.Anything, &indexpb.DescribeIndexRequest{CollectionID: collectionID}).Return(&indexpb.DescribeIndexResponse{
+			Status:     merr.Success(),
+			IndexInfos: metaSubOnly,
+		}, nil).Once()
+		dropMetaSubOnly := &DropIndexTask{
+			baseTask:     baseTask{MetaCache: cache},
+			ctx:          context.Background(),
+			collectionID: collectionID,
+			mixCoord:     mixCoordMetaSubOnly,
+			DropIndexRequest: &milvuspb.DropIndexRequest{
+				DbName:         dbName,
+				CollectionName: collectionName,
+				FieldName:      "meta",
+			},
+		}
+		require.NoError(t, dropMetaSubOnly.Execute(context.Background()))
+		assert.NoError(t, merr.Error(dropMetaSubOnly.result))
+
+		// 5b. Root JSON DropIndex(field_name="meta", index_name="") when both root meta and meta["a"] exist
+		// must unambiguously match root meta (not ErrIndexDuplicate).
+		metaRootAndSub := []*indexpb.IndexInfo{
+			{
+				CollectionID: collectionID,
+				FieldID:      104,
+				IndexID:      10,
+				IndexName:    "meta_a_idx",
+				IndexParams:  []*commonpb.KeyValuePair{{Key: common.JSONPathKey, Value: "/a"}},
+			},
+			{
+				CollectionID: collectionID,
+				FieldID:      104,
+				IndexID:      11,
+				IndexName:    "meta_root_idx",
+				IndexParams:  []*commonpb.KeyValuePair{{Key: common.JSONPathKey, Value: ""}},
+			},
+		}
+		assert.Len(t, filterIndexInfosByField(metaRootAndSub, metaField, "", true), 2)
+		mixCoordMetaBoth := mocks.NewMockMixCoordClient(t)
+		mixCoordMetaBoth.EXPECT().DescribeIndex(mock.Anything, &indexpb.DescribeIndexRequest{CollectionID: collectionID}).Return(&indexpb.DescribeIndexResponse{
+			Status:     merr.Success(),
+			IndexInfos: metaRootAndSub,
+		}, nil).Once()
+		mixCoordMetaBoth.EXPECT().DropIndex(mock.Anything, &indexpb.DropIndexRequest{
+			CollectionID: collectionID,
+			IndexName:    "meta_root_idx",
+		}).Return(merr.Success(), nil).Once()
+		dropMetaBoth := &DropIndexTask{
+			baseTask:     baseTask{MetaCache: cache},
+			ctx:          context.Background(),
+			collectionID: collectionID,
+			mixCoord:     mixCoordMetaBoth,
+			DropIndexRequest: &milvuspb.DropIndexRequest{
+				DbName:         dbName,
+				CollectionName: collectionName,
+				FieldName:      "meta",
+			},
+		}
+		require.NoError(t, dropMetaBoth.Execute(context.Background()))
+		assert.NoError(t, merr.Error(dropMetaBoth.result))
+
+		// 5c. Logical JSON flat index alone on meta["price"] resolves via DescribeIndex and is dropped.
+		logicalFlatOnly := []*indexpb.IndexInfo{
+			{
+				CollectionID: collectionID,
+				FieldID:      104,
+				IndexID:      13,
+				IndexName:    "meta_price_flat",
+				IndexParams: []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: "INVERTED"},
+					{Key: common.JSONPathKey, Value: "/price"},
+					{Key: common.JSONCastTypeKey, Value: "JSON"},
+				},
+			},
+		}
+		mixCoordFlatOnly := mocks.NewMockMixCoordClient(t)
+		mixCoordFlatOnly.EXPECT().DescribeIndex(mock.Anything, &indexpb.DescribeIndexRequest{CollectionID: collectionID}).Return(&indexpb.DescribeIndexResponse{
+			Status:     merr.Success(),
+			IndexInfos: logicalFlatOnly,
+		}, nil).Once()
+		mixCoordFlatOnly.EXPECT().DropIndex(mock.Anything, &indexpb.DropIndexRequest{
+			CollectionID: collectionID,
+			IndexName:    "meta_price_flat",
+		}).Return(merr.Success(), nil).Once()
+		dropFlatOnly := &DropIndexTask{
+			baseTask:     baseTask{MetaCache: cache},
+			ctx:          context.Background(),
+			collectionID: collectionID,
+			mixCoord:     mixCoordFlatOnly,
+			DropIndexRequest: &milvuspb.DropIndexRequest{
+				DbName:         dbName,
+				CollectionName: collectionName,
+				FieldName:      `meta["price"]`,
+			},
+		}
+		require.NoError(t, dropFlatOnly.Execute(context.Background()))
+		assert.NoError(t, merr.Error(dropFlatOnly.result))
+
+		// 5d. Ambiguous logical JSON flat + physical DOUBLE index on meta["price"] returns ErrIndexDuplicate
+		// without dropping either index.
+		logicalAndTyped := append(append([]*indexpb.IndexInfo(nil), logicalFlatOnly...), &indexpb.IndexInfo{
+			CollectionID: collectionID,
+			FieldID:      104,
+			IndexID:      14,
+			IndexName:    "meta_price_double",
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: "INVERTED"},
+				{Key: common.JSONPathKey, Value: "/price"},
+				{Key: common.JSONCastTypeKey, Value: "DOUBLE"},
+			},
+		})
+		mixCoordFlatDup := mocks.NewMockMixCoordClient(t)
+		mixCoordFlatDup.EXPECT().DescribeIndex(mock.Anything, &indexpb.DescribeIndexRequest{CollectionID: collectionID}).Return(&indexpb.DescribeIndexResponse{
+			Status:     merr.Success(),
+			IndexInfos: logicalAndTyped,
+		}, nil).Once()
+		dropFlatDup := &DropIndexTask{
+			baseTask:     baseTask{MetaCache: cache},
+			ctx:          context.Background(),
+			collectionID: collectionID,
+			mixCoord:     mixCoordFlatDup,
+			DropIndexRequest: &milvuspb.DropIndexRequest{
+				DbName:         dbName,
+				CollectionName: collectionName,
+				FieldName:      `meta["price"]`,
+			},
+		}
+		err = dropFlatDup.Execute(context.Background())
+		assert.ErrorIs(t, err, merr.ErrIndexDuplicate)
+		assert.ErrorIs(t, merr.Error(dropFlatDup.result), merr.ErrIndexDuplicate)
+
+		// 6. Non-JSON scalar field with a stray json_path param must still match by FieldID
+		// and invoke DataCoord DropIndex (not be silently skipped as a no-op).
+		strayJSONPathOnScalar := []*indexpb.IndexInfo{
+			{
+				CollectionID: collectionID,
+				FieldID:      102,
+				IndexID:      12,
+				IndexName:    "age_stray_json_path",
+				IndexParams: []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: "INVERTED"},
+					{Key: common.JSONPathKey, Value: "/x"},
+				},
+			},
+		}
+		mixCoordStray := mocks.NewMockMixCoordClient(t)
+		mixCoordStray.EXPECT().DescribeIndex(mock.Anything, &indexpb.DescribeIndexRequest{CollectionID: collectionID}).Return(&indexpb.DescribeIndexResponse{
+			Status:     merr.Success(),
+			IndexInfos: strayJSONPathOnScalar,
+		}, nil).Once()
+		mixCoordStray.EXPECT().DropIndex(mock.Anything, &indexpb.DropIndexRequest{
+			CollectionID: collectionID,
+			IndexName:    "age_stray_json_path",
+		}).Return(merr.Success(), nil).Once()
+		dropStray := &DropIndexTask{
+			baseTask:     baseTask{MetaCache: cache},
+			ctx:          context.Background(),
+			collectionID: collectionID,
+			mixCoord:     mixCoordStray,
+			DropIndexRequest: &milvuspb.DropIndexRequest{
+				DbName:         dbName,
+				CollectionName: collectionName,
+				FieldName:      "age",
+			},
+		}
+		require.NoError(t, dropStray.Execute(context.Background()))
+		assert.NoError(t, merr.Error(dropStray.result))
+	})
+
+	t.Run("GetIndexStateTask and GetIndexBuildProgressTask resolve unambiguous field_name via DescribeIndex", func(t *testing.T) {
+		allIndexes := []*indexpb.IndexInfo{
+			{CollectionID: collectionID, FieldID: 101, IndexID: 1, IndexName: "vec_idx"},
+			{CollectionID: collectionID, FieldID: 102, IndexID: 2, IndexName: "age_stl"},
+			{
+				CollectionID: collectionID,
+				FieldID:      104,
+				IndexID:      13,
+				IndexName:    "meta_price_flat",
+				IndexParams: []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: "INVERTED"},
+					{Key: common.JSONPathKey, Value: "/price"},
+					{Key: common.JSONCastTypeKey, Value: "JSON"},
+				},
+			},
+		}
+		mixCoord := mocks.NewMockMixCoordClient(t)
+		mixCoord.EXPECT().DescribeIndex(mock.Anything, &indexpb.DescribeIndexRequest{CollectionID: collectionID}).Return(&indexpb.DescribeIndexResponse{
+			Status:     merr.Success(),
+			IndexInfos: allIndexes,
+		}, nil).Times(4)
+		mixCoord.EXPECT().GetIndexState(mock.Anything, &indexpb.GetIndexStateRequest{
+			CollectionID: collectionID,
+			IndexName:    "age_stl",
+		}).Return(&indexpb.GetIndexStateResponse{
+			Status: merr.Success(),
+			State:  commonpb.IndexState_Finished,
+		}, nil).Once()
+		mixCoord.EXPECT().GetIndexBuildProgress(mock.Anything, &indexpb.GetIndexBuildProgressRequest{
+			CollectionID: collectionID,
+			IndexName:    "age_stl",
+		}).Return(&indexpb.GetIndexBuildProgressResponse{
+			Status:      merr.Success(),
+			TotalRows:   100,
+			IndexedRows: 100,
+		}, nil).Once()
+		mixCoord.EXPECT().GetIndexState(mock.Anything, &indexpb.GetIndexStateRequest{
+			CollectionID: collectionID,
+			IndexName:    "meta_price_flat",
+		}).Return(&indexpb.GetIndexStateResponse{
+			Status: merr.Success(),
+			State:  commonpb.IndexState_Finished,
+		}, nil).Once()
+		mixCoord.EXPECT().GetIndexBuildProgress(mock.Anything, &indexpb.GetIndexBuildProgressRequest{
+			CollectionID: collectionID,
+			IndexName:    "meta_price_flat",
+		}).Return(&indexpb.GetIndexBuildProgressResponse{
+			Status:      merr.Success(),
+			TotalRows:   100,
+			IndexedRows: 100,
+		}, nil).Once()
+
+		stateTask := &GetIndexStateTask{
+			baseTask: baseTask{MetaCache: cache},
+			ctx:      context.Background(),
+			mixCoord: mixCoord,
+			GetIndexStateRequest: &milvuspb.GetIndexStateRequest{
+				DbName:         dbName,
+				CollectionName: collectionName,
+				FieldName:      "age",
+			},
+		}
+		require.NoError(t, stateTask.Execute(context.Background()))
+		assert.Equal(t, commonpb.IndexState_Finished, stateTask.result.GetState())
+
+		progTask := &GetIndexBuildProgressTask{
+			baseTask: baseTask{MetaCache: cache},
+			ctx:      context.Background(),
+			mixCoord: mixCoord,
+			GetIndexBuildProgressRequest: &milvuspb.GetIndexBuildProgressRequest{
+				DbName:         dbName,
+				CollectionName: collectionName,
+				FieldName:      "age",
+			},
+		}
+		require.NoError(t, progTask.Execute(context.Background()))
+		assert.EqualValues(t, 100, progTask.result.GetIndexedRows())
+
+		// Logical JSON flat index resolves cleanly for GetIndexState and GetIndexBuildProgress.
+		flatStateTask := &GetIndexStateTask{
+			baseTask: baseTask{MetaCache: cache},
+			ctx:      context.Background(),
+			mixCoord: mixCoord,
+			GetIndexStateRequest: &milvuspb.GetIndexStateRequest{
+				DbName:         dbName,
+				CollectionName: collectionName,
+				FieldName:      `meta["price"]`,
+			},
+		}
+		require.NoError(t, flatStateTask.Execute(context.Background()))
+		assert.Equal(t, commonpb.IndexState_Finished, flatStateTask.result.GetState())
+
+		flatProgTask := &GetIndexBuildProgressTask{
+			baseTask: baseTask{MetaCache: cache},
+			ctx:      context.Background(),
+			mixCoord: mixCoord,
+			GetIndexBuildProgressRequest: &milvuspb.GetIndexBuildProgressRequest{
+				DbName:         dbName,
+				CollectionName: collectionName,
+				FieldName:      `meta["price"]`,
+			},
+		}
+		require.NoError(t, flatProgTask.Execute(context.Background()))
+		assert.EqualValues(t, 100, flatProgTask.result.GetIndexedRows())
+
+		// Collection with zero indexes (DescribeIndex returns ErrIndexNotFound) surfaces ErrIndexNotFound.
+		mixCoordEmpty := mocks.NewMockMixCoordClient(t)
+		mixCoordEmpty.EXPECT().DescribeIndex(mock.Anything, &indexpb.DescribeIndexRequest{CollectionID: collectionID}).Return(&indexpb.DescribeIndexResponse{
+			Status: merr.Status(merr.WrapErrIndexNotFound("")),
+		}, nil).Twice()
+		emptyState := &GetIndexStateTask{
+			baseTask: baseTask{MetaCache: cache},
+			ctx:      context.Background(),
+			mixCoord: mixCoordEmpty,
+			GetIndexStateRequest: &milvuspb.GetIndexStateRequest{
+				DbName:         dbName,
+				CollectionName: collectionName,
+				FieldName:      "age",
+			},
+		}
+		err := emptyState.Execute(context.Background())
+		assert.ErrorIs(t, err, merr.ErrIndexNotFound)
+		assert.ErrorIs(t, merr.Error(emptyState.result.GetStatus()), merr.ErrIndexNotFound)
+
+		emptyProg := &GetIndexBuildProgressTask{
+			baseTask: baseTask{MetaCache: cache},
+			ctx:      context.Background(),
+			mixCoord: mixCoordEmpty,
+			GetIndexBuildProgressRequest: &milvuspb.GetIndexBuildProgressRequest{
+				DbName:         dbName,
+				CollectionName: collectionName,
+				FieldName:      "age",
+			},
+		}
+		err = emptyProg.Execute(context.Background())
+		assert.ErrorIs(t, err, merr.ErrIndexNotFound)
+		assert.ErrorIs(t, merr.Error(emptyProg.result.GetStatus()), merr.ErrIndexNotFound)
+	})
+
+	t.Run("ARRAY element path tags[0] is rejected across DropIndex, DescribeIndex, GetIndexState, and GetIndexBuildProgress", func(t *testing.T) {
+		arrCollName := "array_element_path_coll"
+		tagsField := &schemapb.FieldSchema{
+			FieldID:     106,
+			Name:        "tags",
+			DataType:    schemapb.DataType_Array,
+			ElementType: schemapb.DataType_VarChar,
+		}
+		structSubField := &schemapb.FieldSchema{
+			FieldID:     108,
+			Name:        "s[k]",
+			DataType:    schemapb.DataType_Array,
+			ElementType: schemapb.DataType_Int64,
+		}
+		arrSchema := mustNewSchemaInfo(&schemapb.CollectionSchema{
+			Name:               arrCollName,
+			EnableDynamicField: true,
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				tagsField,
+				{FieldID: 109, Name: common.MetaFieldName, DataType: schemapb.DataType_JSON, IsDynamic: true},
+			},
+			StructArrayFields: []*schemapb.StructArrayFieldSchema{
+				{
+					FieldID: 107,
+					Name:    "s",
+					Fields:  []*schemapb.FieldSchema{structSubField},
+				},
+			},
+		})
+
+		// Direct guard: filterIndexInfosByField never matches a non-JSON field when targetNestedPath is non-empty.
+		tagsIndexes := []*indexpb.IndexInfo{
+			{CollectionID: collectionID, FieldID: tagsField.FieldID, IndexID: 21, IndexName: "tags_inv"},
+		}
+		assert.Empty(t, filterIndexInfosByField(tagsIndexes, tagsField, "/0", true))
+		assert.Empty(t, filterIndexInfosByField(tagsIndexes, tagsField, "/0", false))
+
+		// Sanity: whole ARRAY field and StructArray sub-field still resolve cleanly with empty nestedPath.
+		resolvedTags, tagsPath, err := resolveTargetField(arrSchema.SchemaHelper, arrCollName, "tags")
+		require.NoError(t, err)
+		assert.Equal(t, tagsField.FieldID, resolvedTags.GetFieldID())
+		assert.Empty(t, tagsPath)
+
+		resolvedSub, subPath, err := resolveTargetField(arrSchema.SchemaHelper, arrCollName, "s[k]")
+		require.NoError(t, err)
+		assert.Equal(t, structSubField.FieldID, resolvedSub.GetFieldID())
+		assert.Empty(t, subPath)
+
+		arrCache := NewMockCache(t)
+		arrCache.EXPECT().GetCollectionID(mock.Anything, dbName, arrCollName).Return(collectionID, nil).Maybe()
+		arrCache.EXPECT().GetCollectionSchema(mock.Anything, dbName, arrCollName).Return(arrSchema, nil).Times(4)
+
+		// Strict mock: none of DropIndex / DescribeIndex / GetIndexState / GetIndexBuildProgress
+		// may invoke MixCoord for an ARRAY element path.
+		mixCoord := mocks.NewMockMixCoordClient(t)
+
+		dropTask := &DropIndexTask{
+			baseTask:     baseTask{MetaCache: arrCache},
+			ctx:          context.Background(),
+			collectionID: collectionID,
+			mixCoord:     mixCoord,
+			DropIndexRequest: &milvuspb.DropIndexRequest{
+				DbName:         dbName,
+				CollectionName: arrCollName,
+				FieldName:      "tags[0]",
+			},
+		}
+		err = dropTask.Execute(context.Background())
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Contains(t, err.Error(), "nested path tags[0] is only supported on JSON fields")
+
+		describeTask := &DescribeIndexTask{
+			baseTask:     baseTask{MetaCache: arrCache},
+			ctx:          context.Background(),
+			collectionID: collectionID,
+			mixCoord:     mixCoord,
+			DescribeIndexRequest: &milvuspb.DescribeIndexRequest{
+				DbName:         dbName,
+				CollectionName: arrCollName,
+				FieldName:      "tags[0]",
+			},
+		}
+		err = describeTask.Execute(context.Background())
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Contains(t, err.Error(), "nested path tags[0] is only supported on JSON fields")
+
+		stateTask := &GetIndexStateTask{
+			baseTask: baseTask{MetaCache: arrCache},
+			ctx:      context.Background(),
+			mixCoord: mixCoord,
+			GetIndexStateRequest: &milvuspb.GetIndexStateRequest{
+				DbName:         dbName,
+				CollectionName: arrCollName,
+				FieldName:      "tags[0]",
+			},
+		}
+		err = stateTask.Execute(context.Background())
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Contains(t, err.Error(), "nested path tags[0] is only supported on JSON fields")
+
+		progTask := &GetIndexBuildProgressTask{
+			baseTask: baseTask{MetaCache: arrCache},
+			ctx:      context.Background(),
+			mixCoord: mixCoord,
+			GetIndexBuildProgressRequest: &milvuspb.GetIndexBuildProgressRequest{
+				DbName:         dbName,
+				CollectionName: arrCollName,
+				FieldName:      "tags[0]",
+			},
+		}
+		err = progTask.Execute(context.Background())
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Contains(t, err.Error(), "nested path tags[0] is only supported on JSON fields")
+	})
+
+	t.Run("parenthesized and padded dynamic keys do not resolve to declared fields", func(t *testing.T) {
+		const (
+			dynCollName    = "paren_dyn_coll"
+			nonDynCollName = "paren_nondyn_coll"
+			dynCollID      = int64(201)
+		)
+		priceField := &schemapb.FieldSchema{FieldID: 101, Name: "price", DataType: schemapb.DataType_Int64}
+		metaField := &schemapb.FieldSchema{FieldID: 102, Name: "meta", DataType: schemapb.DataType_JSON}
+		dynField := &schemapb.FieldSchema{FieldID: 103, Name: common.MetaFieldName, DataType: schemapb.DataType_JSON, IsDynamic: true}
+
+		dynSchema := mustNewSchemaInfo(&schemapb.CollectionSchema{
+			Name:               dynCollName,
+			EnableDynamicField: true,
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				priceField,
+				metaField,
+				dynField,
+			},
+		})
+		nonDynSchema := mustNewSchemaInfo(&schemapb.CollectionSchema{
+			Name:               nonDynCollName,
+			EnableDynamicField: false,
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				priceField,
+				metaField,
+			},
+		})
+
+		for _, tc := range []struct {
+			name     string
+			wantPath string
+		}{
+			{name: "(price)", wantPath: "/(price)"},
+			{name: "((price))", wantPath: "/((price))"},
+			{name: " price ", wantPath: "/ price "},
+			{name: "(meta['a'])", wantPath: "/(meta['a'])"},
+			{name: `+meta["price"]`, wantPath: `/+meta["price"]`},
+			{name: ` meta["price"]`, wantPath: `/ meta["price"]`},
+			{name: `meta["price"] `, wantPath: `/meta["price"] `},
+		} {
+			gotField, gotPath, err := resolveTargetField(dynSchema.SchemaHelper, dynCollName, tc.name)
+			require.NoError(t, err, tc.name)
+			assert.Equal(t, dynField.FieldID, gotField.GetFieldID(), tc.name)
+			assert.Equal(t, tc.wantPath, gotPath, tc.name)
+
+			_, _, err = resolveTargetField(nonDynSchema.SchemaHelper, nonDynCollName, tc.name)
+			assert.ErrorIs(t, err, merr.ErrParameterInvalid, tc.name)
+			assert.Contains(t, err.Error(), "not found", tc.name)
+		}
+
+		// End-to-end: DescribeIndex and DropIndex with field_name="(price)" target only /(price), never declared price.
+		indexes := []*indexpb.IndexInfo{
+			{
+				CollectionID: dynCollID,
+				FieldID:      priceField.FieldID,
+				IndexID:      31,
+				IndexName:    "inv_price",
+				IndexParams:  []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "INVERTED"}},
+			},
+			{
+				CollectionID: dynCollID,
+				FieldID:      dynField.FieldID,
+				IndexID:      32,
+				IndexName:    "idx_paren_price",
+				IndexParams: []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: "INVERTED"},
+					{Key: common.JSONPathKey, Value: "/(price)"},
+					{Key: common.JSONCastTypeKey, Value: "VARCHAR"},
+				},
+			},
+		}
+
+		dynCache := NewMockCache(t)
+		dynCache.EXPECT().GetCollectionID(mock.Anything, dbName, dynCollName).Return(dynCollID, nil).Maybe()
+		dynCache.EXPECT().GetCollectionSchema(mock.Anything, dbName, dynCollName).Return(dynSchema, nil).Times(2)
+
+		mixCoord := mocks.NewMockMixCoordClient(t)
+		mixCoord.EXPECT().DescribeIndex(mock.Anything, &indexpb.DescribeIndexRequest{CollectionID: dynCollID}).Return(&indexpb.DescribeIndexResponse{
+			Status:     merr.Success(),
+			IndexInfos: indexes,
+		}, nil).Times(2)
+		mixCoord.EXPECT().DropIndex(mock.Anything, &indexpb.DropIndexRequest{
+			CollectionID: dynCollID,
+			IndexName:    "idx_paren_price",
+			DropAll:      false,
+		}).Return(merr.Success(), nil).Once()
+
+		describeTask := &DescribeIndexTask{
+			baseTask:     baseTask{MetaCache: dynCache},
+			ctx:          context.Background(),
+			collectionID: dynCollID,
+			mixCoord:     mixCoord,
+			DescribeIndexRequest: &milvuspb.DescribeIndexRequest{
+				DbName:         dbName,
+				CollectionName: dynCollName,
+				FieldName:      "(price)",
+			},
+		}
+		require.NoError(t, describeTask.Execute(context.Background()))
+		require.Len(t, describeTask.result.GetIndexDescriptions(), 1)
+		assert.Equal(t, "idx_paren_price", describeTask.result.GetIndexDescriptions()[0].GetIndexName())
+		assert.Equal(t, "(price)", describeTask.result.GetIndexDescriptions()[0].GetFieldName())
+
+		dropTask := &DropIndexTask{
+			baseTask:     baseTask{MetaCache: dynCache},
+			ctx:          context.Background(),
+			collectionID: dynCollID,
+			mixCoord:     mixCoord,
+			DropIndexRequest: &milvuspb.DropIndexRequest{
+				DbName:         dbName,
+				CollectionName: dynCollName,
+				FieldName:      "(price)",
+			},
+		}
+		require.NoError(t, dropTask.Execute(context.Background()))
+		assert.NoError(t, merr.Error(dropTask.result))
 	})
 }
 
@@ -5565,109 +6597,38 @@ func TestAlterCollectionQueryMode(t *testing.T) {
 	})
 }
 
-func TestCollectionNamespaceShardingEnabledValidation(t *testing.T) {
+func TestCreateCollectionRejectsEnableNamespace(t *testing.T) {
 	metacache.MockPublishedSchemaForTest(t)
 	qc := NewMixCoordMock()
 	ctx := context.Background()
 	_, err := initMetaCache(ctx, qc)
 	assert.NoError(t, err)
-	prefix := "TestNamespaceShardingEnabled"
-
-	getSchemaBytes := func(colName string) []byte {
-		fieldName2Type := map[string]schemapb.DataType{
-			"fvec_field":  schemapb.DataType_FloatVector,
-			"int64_field": schemapb.DataType_Int64,
-		}
-		schema := constructCollectionSchemaByDataType(colName, fieldName2Type, "int64_field", false)
-		marshaledSchema, err := proto.Marshal(schema)
-		assert.NoError(t, err)
-		return marshaledSchema
+	colName := "TestRejectEnableNamespace" + funcutil.GenRandomStr()
+	fieldName2Type := map[string]schemapb.DataType{
+		"fvec_field":  schemapb.DataType_FloatVector,
+		"int64_field": schemapb.DataType_Int64,
 	}
-
-	t.Run("create rejects invalid namespace.sharding.enabled", func(t *testing.T) {
-		colName := prefix + funcutil.GenRandomStr()
-		createTask := &CreateCollectionTask{
-			Condition: NewTaskCondition(ctx),
-			CreateCollectionRequest: &milvuspb.CreateCollectionRequest{
-				Base: &commonpb.MsgBase{
-					MsgID:     UniqueID(uniquegenerator.GetUniqueIntGeneratorIns().GetInt()),
-					Timestamp: Timestamp(time.Now().UnixNano()),
-				},
-				DbName:         "",
-				CollectionName: colName,
-				Schema:         getSchemaBytes(colName),
-				ShardsNum:      1,
-				Properties:     []*commonpb.KeyValuePair{{Key: common.NamespaceShardingEnabledKey, Value: "invalid"}},
-			},
-			ctx:      ctx,
-			mixCoord: qc,
-			result:   nil,
-			schema:   nil,
-		}
-		err := createTask.PreExecute(ctx)
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "invalid namespace.sharding.enabled")
-	})
-
-	t.Run("alter rejects namespace.sharding.enabled", func(t *testing.T) {
-		colName := prefix + funcutil.GenRandomStr()
-		createColReq := &milvuspb.CreateCollectionRequest{
+	schema := constructCollectionSchemaByDataType(colName, fieldName2Type, "int64_field", false)
+	schema.EnableNamespace = true
+	marshaledSchema, err := proto.Marshal(schema)
+	require.NoError(t, err)
+	createTask := &CreateCollectionTask{
+		Condition: NewTaskCondition(ctx),
+		CreateCollectionRequest: &milvuspb.CreateCollectionRequest{
 			Base: &commonpb.MsgBase{
-				MsgType:   commonpb.MsgType_CreateCollection,
-				MsgID:     100,
-				Timestamp: 100,
+				MsgID:     UniqueID(uniquegenerator.GetUniqueIntGeneratorIns().GetInt()),
+				Timestamp: Timestamp(time.Now().UnixNano()),
 			},
-			DbName:         dbName,
+			DbName:         "",
 			CollectionName: colName,
-			Schema:         getSchemaBytes(colName),
+			Schema:         marshaledSchema,
 			ShardsNum:      1,
-		}
-		stats, err := qc.CreateCollection(ctx, createColReq)
-		assert.NoError(t, err)
-		assert.Equal(t, commonpb.ErrorCode_Success, stats.ErrorCode)
-
-		alterTask := &AlterCollectionTask{
-			AlterCollectionRequest: &milvuspb.AlterCollectionRequest{
-				Base:           &commonpb.MsgBase{},
-				CollectionName: colName,
-				Properties:     []*commonpb.KeyValuePair{{Key: common.NamespaceShardingEnabledKey, Value: "true"}},
-			},
-			mixCoord: qc,
-		}
-		err = alterTask.PreExecute(ctx)
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "cannot alter namespace.sharding.enabled")
-	})
-
-	t.Run("alter rejects deleting namespace.sharding.enabled", func(t *testing.T) {
-		colName := prefix + funcutil.GenRandomStr()
-		createColReq := &milvuspb.CreateCollectionRequest{
-			Base: &commonpb.MsgBase{
-				MsgType:   commonpb.MsgType_CreateCollection,
-				MsgID:     101,
-				Timestamp: 101,
-			},
-			DbName:         dbName,
-			CollectionName: colName,
-			Schema:         getSchemaBytes(colName),
-			ShardsNum:      1,
-		}
-		stats, err := qc.CreateCollection(ctx, createColReq)
-		assert.NoError(t, err)
-		assert.Equal(t, commonpb.ErrorCode_Success, stats.ErrorCode)
-
-		alterTask := &AlterCollectionTask{
-			AlterCollectionRequest: &milvuspb.AlterCollectionRequest{
-				Base:           &commonpb.MsgBase{},
-				CollectionName: colName,
-				DeleteKeys:     []string{common.NamespaceShardingEnabledKey},
-			},
-			mixCoord: qc,
-		}
-		err = alterTask.PreExecute(ctx)
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "cannot delete namespace.sharding.enabled")
-	})
+		},
+		ctx:      ctx,
+		mixCoord: qc,
+	}
+	err = createTask.PreExecute(ctx)
+	assert.ErrorIs(t, err, merr.ErrParameterInvalid)
 }
 
 func TestAlterCollectionFieldCheckLoaded(t *testing.T) {
@@ -6397,41 +7358,6 @@ func TestCreateCollectionTaskPreserveFieldIDs(t *testing.T) {
 		}
 	})
 
-	for _, mode := range []string{"", common.NamespaceModePartitionKey} {
-		for _, numPartitions := range []int64{0, 8} {
-			t.Run(fmt.Sprintf("namespace mode %q partitions %d", mode, numPartitions), func(t *testing.T) {
-				schema := baseSchema()
-				schema.EnableNamespace = true
-				schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
-					FieldID: 901, Name: common.NamespaceFieldName, DataType: schemapb.DataType_VarChar,
-				})
-				properties := append(append([]*commonpb.KeyValuePair{}, preserve...),
-					&commonpb.KeyValuePair{Key: common.PartitionKeyIsolationKey, Value: "true"},
-					&commonpb.KeyValuePair{Key: common.NamespaceModeKey, Value: mode})
-				task := newTask(t, schema, properties)
-				task.NumPartitions = numPartitions
-				require.NoError(t, task.PreExecute(ctx))
-				if numPartitions == 0 {
-					require.Equal(t, common.DefaultPartitionsWithPartitionKey, task.NumPartitions)
-				} else {
-					require.Equal(t, numPartitions, task.NumPartitions)
-				}
-				forwarded := &schemapb.CollectionSchema{}
-				require.NoError(t, proto.Unmarshal(task.Schema, forwarded))
-				var forwardedNamespace *schemapb.FieldSchema
-				for _, field := range forwarded.GetFields() {
-					if field.GetName() == common.NamespaceFieldName {
-						forwardedNamespace = field
-					}
-				}
-				require.NotNil(t, forwardedNamespace)
-				require.Equal(t, int64(901), forwardedNamespace.GetFieldID())
-				require.True(t, forwardedNamespace.GetIsPartitionKey(),
-					"forwarded $namespace_id must carry IsPartitionKey=true so RootCoord preserves NumPartitions")
-			})
-		}
-	}
-
 	t.Run("system field stubs ignore extraneous caller role flags", func(t *testing.T) {
 		schema := baseSchema()
 		// A caller-supplied IsPartitionKey=true on $meta must not fool partition-key validation.
@@ -6443,64 +7369,12 @@ func TestCreateCollectionTaskPreserveFieldIDs(t *testing.T) {
 		require.ErrorContains(t, err, "num_partitions should only be specified with partition key field enabled")
 	})
 
-	for _, tc := range []struct {
-		name             string
-		enableNamespace  bool
-		omitNamespaceFld bool
-		mode             string
-		numPartitions    int64
-		userPartitionKey bool
-		wantError        string
-	}{
-		{name: "namespace disabled", wantError: "does not get a namespace field"},
-		{name: "partition namespace mode", enableNamespace: true, mode: common.NamespaceModePartition, wantError: "does not get a namespace field"},
-		{name: "missing namespace field in partition_key mode", enableNamespace: true, omitNamespaceFld: true, numPartitions: 8, wantError: "must include it: name $namespace_id"},
-		{name: "invalid namespace mode", enableNamespace: true, mode: "invalid", wantError: "invalid namespace.mode"},
-		{name: "negative partition count", enableNamespace: true, numPartitions: -1, wantError: "partitions should be greater than 0"},
-		{name: "excess partition count", enableNamespace: true, numPartitions: paramtable.Get().RootCoordCfg.MaxPartitionNum.GetAsInt64() + 1, wantError: "exceeds max configuration"},
-		{name: "explicit partition key conflicts", enableNamespace: true, userPartitionKey: true, wantError: "more than one partition key"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			schema := baseSchema()
-			schema.EnableNamespace = tc.enableNamespace
-			if !tc.omitNamespaceFld {
-				schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
-					FieldID: 901, Name: common.NamespaceFieldName, DataType: schemapb.DataType_VarChar,
-				})
-			}
-			if tc.userPartitionKey {
-				schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
-					FieldID: 902, Name: "tenant", DataType: schemapb.DataType_Int64, IsPartitionKey: true,
-				})
-			}
-			properties := append(append([]*commonpb.KeyValuePair{}, preserve...),
-				&commonpb.KeyValuePair{Key: common.NamespaceModeKey, Value: tc.mode})
-			task := newTask(t, schema, properties)
-			task.NumPartitions = tc.numPartitions
-			err := task.PreExecute(ctx)
-			require.ErrorIs(t, err, merr.ErrParameterInvalid)
-			require.ErrorContains(t, err, tc.wantError)
-		})
-	}
-
-	for _, mode := range []string{"", common.NamespaceModePartition} {
-		t.Run("without hidden namespace field "+mode, func(t *testing.T) {
-			schema := baseSchema()
-			schema.EnableNamespace = mode == common.NamespaceModePartition
-			properties := append(append([]*commonpb.KeyValuePair{}, preserve...),
-				&commonpb.KeyValuePair{Key: common.NamespaceModeKey, Value: mode})
-			require.NoError(t, newTask(t, schema, properties).PreExecute(ctx))
-			if !schema.EnableNamespace {
-				schema.Fields = append(schema.Fields, &schemapb.FieldSchema{
-					FieldID: 902, Name: "tenant", DataType: schemapb.DataType_Int64, IsPartitionKey: true,
-				})
-				properties = append(properties, &commonpb.KeyValuePair{Key: common.PartitionKeyIsolationKey, Value: "true"})
-				task := newTask(t, schema, properties)
-				task.NumPartitions = 8
-				require.NoError(t, task.PreExecute(ctx))
-			}
-		})
-	}
+	t.Run("preserve_field_ids rejects enable_namespace", func(t *testing.T) {
+		schema := baseSchema()
+		schema.EnableNamespace = true
+		err := newTask(t, schema, preserve).PreExecute(ctx)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	})
 
 	t.Run("dynamic field rejected without the property", func(t *testing.T) {
 		err := newTask(t, baseSchema(), nil).PreExecute(ctx)
@@ -8850,17 +9724,32 @@ func TestAlterCollectionSchemaTask_StructSubFieldAdd(t *testing.T) {
 			&commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"})
 		require.NoError(t, preExecute(schema, newField("profile[c]"), nil, ""))
 	})
-	t.Run("milvus table explicit mapping", func(t *testing.T) {
+	t.Run("parquet mapped short child", func(t *testing.T) {
+		schema := structSubFieldDDLTestSchema(true)
+		schema.ExternalSource = "s3://bucket/snapshot"
+		schema.ExternalSpec = `{"format":"parquet"}`
+		schema.StructArrayFields[0].ExternalField = "source"
+		field := newField("profile[c]")
+		field.ExternalField = "c"
+		require.NoError(t, preExecute(schema, field, nil, ""))
+		assert.Equal(t, "source[c]", field.GetExternalField())
+	})
+	t.Run("milvus-table canonical and short child", func(t *testing.T) {
 		schema := structSubFieldDDLTestSchema(true)
 		schema.ExternalSource = "s3://bucket/snapshot"
 		schema.ExternalSpec = `{"format":"milvus-table"}`
-		field := newField("profile[c]")
-		field.ExternalField = "profile[c]"
-		require.NoError(t, preExecute(schema, field, nil, ""))
-		assert.Equal(t, "profile[c]", field.GetExternalField())
+		schema.StructArrayFields[0].ExternalField = "source"
+		canonical := newField("profile[c]")
+		canonical.ExternalField = "source[c]"
+		require.NoError(t, preExecute(schema, canonical, nil, ""))
+		assert.Equal(t, "source[c]", canonical.GetExternalField())
+		short := newField("profile[c]")
+		short.ExternalField = "c"
+		require.ErrorContains(t, preExecute(schema, short, nil, ""), "must map to")
 	})
 	t.Run("milvus table renamed child", func(t *testing.T) {
 		schema := structSubFieldDDLTestSchema(true)
+		schema.StructArrayFields[0].ExternalField = "profile"
 		schema.ExternalSource = "s3://bucket/snapshot"
 		schema.ExternalSpec = `{"format":"milvus-table"}`
 		field := newField("profile[c]")

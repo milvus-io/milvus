@@ -2,17 +2,20 @@ package balancer
 
 import (
 	"context"
+	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/errors"
-	"golang.org/x/sync/errgroup"
 
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/channel"
+	"github.com/milvus-io/milvus/internal/streamingcoord/server/balancer/topology"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/resource"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/discoverer"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/resolver"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -26,8 +29,6 @@ import (
 )
 
 const (
-	versionChecker260 = "<2.6.0-dev"
-	versionChecker265 = "<2.6.6-dev"
 	versionChecker300 = "<3.0.0-beta"
 )
 
@@ -46,10 +47,14 @@ func RecoverBalancer(
 	logger := resource.Resource().Logger().With(mlog.FieldComponent("balancer"), mlog.String("policy", policyBuilder.Name()))
 	policy.SetLogger(logger)
 
-	// Recover the channel view from catalog.
-	manager, err := channel.RecoverChannelManager(ctx, provider.GetInitialChannels()...)
+	controller, err := topology.Recover(ctx, resource.Resource().TopologyCatalog(), resource.Resource().IDAllocator().Allocate)
 	if err != nil {
-		return nil, merr.Wrap(err, "fail to recover channel manager")
+		return nil, merr.Wrap(err, "recover WAL replica topologies")
+	}
+	names := append(slices.Clone(provider.GetInitialChannels()), controller.Channels()...)
+	manager, err := channel.RecoverChannelManager(ctx, names...)
+	if err != nil {
+		return nil, merr.Wrap(err, "recover channel manager")
 	}
 	manager.SetLogger(resource.Resource().Logger().With(mlog.FieldComponent("channel-manager")))
 	ctx, cancel := context.WithCancelCause(context.Background())
@@ -59,24 +64,29 @@ func RecoverBalancer(
 		lifetime:               typeutil.NewLifetime(),
 		provider:               provider,
 		channelMetaManager:     manager,
+		controller:             controller,
+		peers:                  topology.NewPeers(resource.Resource().ReplicaClient().Sync),
 		policy:                 policy,
 		reqCh:                  make(chan *request, 5),
 		backgroundTaskNotifier: syncutil.NewAsyncTaskNotifier[struct{}](),
 		freezeNodes:            typeutil.NewConcurrentSet[int64](),
 		primaryRGChangedCh:     make(chan struct{}, 1),
 	}
+	b.publishDesiredWriters()
 	b.SetLogger(logger)
-	ready260Future, err := b.checkIfAllNodeGreaterThan260AndWatch(ctx)
-	if err != nil {
+	if err := manager.MarkStreamingHasEnabled(ctx); err != nil {
 		return nil, err
 	}
 	b.watchPrimaryResourceGroupChanges()
-	go b.execute(ready260Future)
+	go b.execute()
 	return b, nil
 }
 
 // balancerImpl is a implementation of Balancer.
 type balancerImpl struct {
+	controller     *topology.Controller
+	desiredWriters atomic.Pointer[map[string]int64]
+	peers          *topology.Peers
 	mlog.Binder
 
 	ctx                    context.Context
@@ -186,21 +196,17 @@ func (b *balancerImpl) ConfirmPrimaryResourceGroupReady(ctx context.Context) err
 
 // GetLatestWALLocated returns the server id of the node that the wal of the vChannel is located.
 func (b *balancerImpl) GetLatestWALLocated(ctx context.Context, pchannel string) (int64, bool) {
-	return b.channelMetaManager.GetLatestWALLocated(ctx, pchannel)
+	if id, ok := b.channelMetaManager.GetLatestWALLocated(ctx, pchannel); ok {
+		return id, true
+	}
+	// DataCoord may receive recovery flushes before the writer finishes opening.
+	id := (*b.desiredWriters.Load())[pchannel]
+	return id, id > 0
 }
 
-// WaitUntilWALbasedDDLReady waits until the WAL based DDL is ready.
-func (b *balancerImpl) WaitUntilWALbasedDDLReady(ctx context.Context) error {
-	if b.channelMetaManager.IsStreamingVersionAtLeast(channel.StreamingVersion265) {
-		return nil
-	}
-	if err := b.channelMetaManager.WaitUntilStreamingEnabled(ctx); err != nil {
-		return err
-	}
-	if err := b.blockUntilRoleGreaterThanVersion(ctx, typeutil.StreamingNodeRole, versionChecker265); err != nil {
-		return err
-	}
-	return b.channelMetaManager.MarkStreamingVersion(ctx, channel.StreamingVersion265)
+func (b *balancerImpl) publishDesiredWriters() {
+	desired := b.controller.DesiredWriters()
+	b.desiredWriters.Store(&desired)
 }
 
 // WaitUntilSchemaDropReady waits until every Proxy can attach schema version
@@ -208,9 +214,6 @@ func (b *balancerImpl) WaitUntilWALbasedDDLReady(ctx context.Context) error {
 func (b *balancerImpl) WaitUntilSchemaDropReady(ctx context.Context) error {
 	if b.channelMetaManager.IsStreamingVersionAtLeast(channel.StreamingVersion300) {
 		return nil
-	}
-	if err := b.WaitUntilWALbasedDDLReady(ctx); err != nil {
-		return err
 	}
 	if err := b.blockUntilRoleGreaterThanVersion(ctx, typeutil.ProxyRole, versionChecker300); err != nil {
 		return err
@@ -320,10 +323,11 @@ func (b *balancerImpl) Close() {
 
 	b.backgroundTaskNotifier.Cancel()
 	b.backgroundTaskNotifier.BlockUntilFinish()
+	b.peers.Close()
 }
 
 // execute the balancer.
-func (b *balancerImpl) execute(ready260Future *syncutil.Future[error]) {
+func (b *balancerImpl) execute() {
 	b.Logger().Info(b.backgroundTaskNotifier.Context(), "balancer start to execute")
 	defer func() {
 		b.backgroundTaskNotifier.Finish(struct{}{})
@@ -352,11 +356,6 @@ func (b *balancerImpl) execute(ready260Future *syncutil.Future[error]) {
 		// Wait for next balance trigger.
 		// Maybe trigger by timer or by request.
 		nextTimer, nextBalanceInterval := balanceTimer.NextTimer()
-		var ready260 <-chan struct{}
-		if ready260Future != nil {
-			ready260 = ready260Future.Done()
-		}
-
 		b.Logger().Info(b.backgroundTaskNotifier.Context(), "balance wait", mlog.Duration("nextBalanceInterval", nextBalanceInterval))
 		select {
 		case <-b.backgroundTaskNotifier.Context().Done():
@@ -364,13 +363,6 @@ func (b *balancerImpl) execute(ready260Future *syncutil.Future[error]) {
 		case newReq := <-b.reqCh:
 			newReq.apply(b)
 			b.applyAllRequest()
-		case <-ready260:
-			if err := ready260Future.Get(); err != nil {
-				b.Logger().Warn(b.backgroundTaskNotifier.Context(), "fail to block until all node is greater than 2.6.0", mlog.Err(err))
-				return
-			}
-			b.Logger().Info(b.backgroundTaskNotifier.Context(), "all nodes is greater than 2.6.0, start to open read-write wal")
-			ready260Future = nil
 		case <-nextTimer:
 			// balance triggered by timer.
 		case _, ok := <-nodeChanged:
@@ -381,6 +373,10 @@ func (b *balancerImpl) execute(ready260Future *syncutil.Future[error]) {
 			// trigger the watch update.
 			b.channelMetaManager.TriggerWatchUpdate()
 			// balance triggered by new streaming node changed.
+		case <-b.peers.Changed():
+			// A node reported a new inventory.
+		case <-b.controller.RetryTimer():
+			// Reissue the desired topology while replicas are converging.
 		case <-channelChanged.WaitChan():
 			// balance triggered by channel changed.
 			channelChanged.Sync()
@@ -411,71 +407,6 @@ func (b *balancerImpl) execute(ready260Future *syncutil.Future[error]) {
 		b.Logger().Info(b.backgroundTaskNotifier.Context(), "apply balance success")
 		balanceTimer.DisableBackoff()
 	}
-}
-
-// checkIfAllNodeGreaterThan260AndWatch check if all node is greater than 2.6.0.
-// It will return a future if there's any node with version < 2.6.0,
-// and the future will be set when the all node version is greater than 2.6.0.
-func (b *balancerImpl) checkIfAllNodeGreaterThan260AndWatch(ctx context.Context) (*syncutil.Future[error], error) {
-	f := syncutil.NewFuture[error]()
-	if b.channelMetaManager.IsStreamingEnabledOnce() {
-		// Once the streaming is enabled, we can not check the node version anymore.
-		// because the first channel-assignment is generated after the old node is down.
-		return nil, nil
-	}
-
-	if greaterThan260, err := b.checkIfAllNodeGreaterThan260(ctx); err != nil || greaterThan260 {
-		return nil, err
-	}
-	go func() {
-		err := b.blockUntilAllNodeIsGreaterThan260AtBackground(ctx)
-		f.Set(err)
-	}()
-	return f, nil
-}
-
-// checkIfAllNodeGreaterThan260 check if all node is greater than 2.6.0.
-func (b *balancerImpl) checkIfAllNodeGreaterThan260(ctx context.Context) (bool, error) {
-	expectedRoles := []string{typeutil.ProxyRole, typeutil.DataNodeRole, typeutil.QueryNodeRole}
-	for _, role := range expectedRoles {
-		if greaterThan260, err := b.checkIfRoleGreaterThan260(ctx, role); err != nil || !greaterThan260 {
-			return greaterThan260, err
-		}
-	}
-	b.Logger().Info(ctx, "all nodes is greater than 2.6.0 when checking")
-	return true, b.channelMetaManager.MarkStreamingHasEnabled(ctx)
-}
-
-// checkIfRoleGreaterThan260 check if the role is greater than 2.6.0.
-func (b *balancerImpl) checkIfRoleGreaterThan260(ctx context.Context, role string) (bool, error) {
-	logger := b.Logger().With(mlog.String("role", role))
-	rb := resolver.NewSessionBuilder(resource.Resource().ETCD(),
-		discoverer.OptSDPrefix(sessionutil.GetSessionPrefixByRole(role)),
-		discoverer.OptSDVersionRange(versionChecker260))
-	defer rb.Close()
-
-	r := rb.Resolver()
-	state, err := r.GetLatestState(ctx)
-	if err != nil {
-		logger.Warn(ctx, "fail to get latest state", mlog.Err(err))
-		return false, err
-	}
-	if len(state.Sessions()) > 0 {
-		logger.Info(ctx, "node is not greater than 2.6.0 when checking", mlog.Int("sessionCount", len(state.Sessions())))
-		return false, nil
-	}
-	return true, nil
-}
-
-// blockUntilAllNodeIsGreaterThan260AtBackground block until all node is greater than 2.6.0 at background.
-func (b *balancerImpl) blockUntilAllNodeIsGreaterThan260AtBackground(ctx context.Context) error {
-	expectedRoles := []string{typeutil.ProxyRole, typeutil.DataNodeRole, typeutil.QueryNodeRole}
-	for _, role := range expectedRoles {
-		if err := b.blockUntilRoleGreaterThanVersion(ctx, role, versionChecker260); err != nil {
-			return err
-		}
-	}
-	return b.channelMetaManager.MarkStreamingHasEnabled(ctx)
 }
 
 // blockUntilExpectedInitialStreamingNodeNumReached block until the expected initial streaming node number is reached.
@@ -517,7 +448,6 @@ func (b *balancerImpl) blockUntilExpectedInitialStreamingNodeNumReached(ctx cont
 func (b *balancerImpl) blockUntilRoleGreaterThanVersion(ctx context.Context, role string, versionChecker string) error {
 	logger := b.Logger().With(mlog.String("role", role))
 	logger.Info(ctx, "start to wait that the nodes is greater than version", mlog.String("version", versionChecker))
-	// Check if there's any proxy or data node with version < 2.6.0.
 	rb := resolver.NewSessionBuilder(resource.Resource().ETCD(),
 		discoverer.OptSDPrefix(sessionutil.GetSessionPrefixByRole(role)),
 		discoverer.OptSDVersionRange(versionChecker))
@@ -568,39 +498,67 @@ func (b *balancerImpl) balanceUntilNoChanged(ctx context.Context) error {
 // Return a nil chan to avoid
 // Return a channel to notify the balance trigger again.
 func (b *balancerImpl) balance(ctx context.Context) (bool, error) {
-	b.Logger().Info(ctx, "start to balance")
-	pchannelView := b.channelMetaManager.CurrentPChannelsView()
+	return b.balanceWithTargets(ctx, nil)
+}
 
-	rgName := paramtable.Get().StreamingCfg.PrimaryResourceGroup.GetValue()
-	b.Logger().Info(ctx, "collect all status...", mlog.String("resourceGroupHint", rgName))
-	nodeStatus, err := b.fetchStreamingNodeStatus(ctx, rgName)
+func (b *balancerImpl) balanceWithTargets(ctx context.Context, requested map[types.ChannelID]types.PChannelInfoAssigned) (bool, error) {
+	if err := b.controller.ReloadIfStale(ctx); err != nil {
+		return false, err
+	}
+	b.publishDesiredWriters()
+	// Registrations determine liveness and placement eligibility. Sync reports confirm writer grants.
+	sessions, _, err := resource.Resource().Session().GetSessions(ctx, typeutil.StreamingNodeRole)
 	if err != nil {
 		return false, err
 	}
-
-	// call the balance strategy to generate the expected layout.
-	accessMode := types.AccessModeRO
-	if b.channelMetaManager.IsStreamingEnabledOnce() {
-		accessMode = types.AccessModeRW
+	live := make(map[int64]*types.StreamingNodeInfoWithResourceGroup, len(sessions))
+	eligible := make(map[int64]*types.StreamingNodeInfoWithResourceGroup, len(sessions))
+	for _, s := range sessions {
+		rg := s.GetResourceGroupName()
+		if rg == "" {
+			rg = common.DefaultResourceGroupName
+		}
+		node := &types.StreamingNodeInfoWithResourceGroup{StreamingNodeInfo: types.StreamingNodeInfo{ServerID: s.ServerID, Address: s.Address}, ResourceGroup: rg}
+		live[s.ServerID] = node
+		if !s.Stopping && !b.freezeNodes.Contain(s.ServerID) {
+			eligible[s.ServerID] = node
+		}
 	}
-	currentLayout := generateCurrentLayout(pchannelView, nodeStatus, accessMode)
-	expectedLayout, err := b.policy.Balance(currentLayout)
+	reports := b.peers.Reports()
+	desired, confirmed := b.controller.Writers(live, reports)
+	b.channelMetaManager.ObserveWriters(confirmed)
+	nodeStatus, err := b.fetchStreamingNodeStatus(ctx, paramtable.Get().StreamingCfg.PrimaryResourceGroup.GetValue())
 	if err != nil {
-		return false, merr.Wrap(err, "fail to balance")
+		return false, err
 	}
-
-	b.Logger().Info(ctx, "balance policy generate result success, try to assign...", mlog.Stringer("expectedLayout", expectedLayout))
-	// bookkeeping the meta assignment started.
-	modifiedChannels, err := b.channelMetaManager.AssignPChannels(ctx, expectedLayout.ChannelAssignment)
-	if err != nil {
-		return false, merr.Wrap(err, "fail to assign pchannels")
+	for id := range nodeStatus {
+		if eligible[id] == nil {
+			delete(nodeStatus, id)
+		}
 	}
-
-	if len(modifiedChannels) == 0 {
-		b.Logger().Info(ctx, "no change of balance result need to be applied")
-		return false, nil
+	layout := generateCurrentLayout(b.channelMetaManager.CurrentPChannelsView(), nodeStatus, desired, types.AccessModeRW)
+	next, err := b.policy.Balance(layout)
+	if err == nil {
+		targets := make(map[string]int64, len(next.ChannelAssignment))
+		for id, assigned := range next.ChannelAssignment {
+			targets[id.Name] = assigned.Node.ServerID
+		}
+		for id, route := range requested {
+			if eligible[route.Node.ServerID] == nil || nodeStatus[route.Node.ServerID] == nil {
+				return false, merr.WrapErrServiceUnavailable("requested WAL transfer destination left")
+			}
+			targets[id.Name] = route.Node.ServerID
+		}
+		err = b.controller.Plan(ctx, targets, eligible, live, reports)
+		b.publishDesiredWriters()
+		if err != nil {
+			return false, err
+		}
 	}
-	return true, b.applyBalanceResultToStreamingNode(ctx, modifiedChannels)
+	// Reissue the last durable topology even while no node is eligible for a
+	// new placement. A failed catalog CAS is reloaded before the next send.
+	b.peers.Broadcast(b.ctx, live, b.controller)
+	return false, err
 }
 
 // fetchStreamingNodeStatus fetch the streaming node status.
@@ -644,64 +602,25 @@ func (b *balancerImpl) fetchStreamingNodeStatus(ctx context.Context, rgName stri
 	return nodeStatus, nil
 }
 
-// applyBalanceResultToStreamingNode apply the balance result to streaming node.
-func (b *balancerImpl) applyBalanceResultToStreamingNode(ctx context.Context, modifiedChannels map[types.ChannelID]*channel.PChannelMeta) error {
-	b.Logger().Info(ctx, "balance result need to be applied...", mlog.Int("modifiedChannelCount", len(modifiedChannels)))
-
-	// different channel can be execute concurrently.
-	g, _ := errgroup.WithContext(ctx)
-	opTimeout := paramtable.Get().StreamingCfg.WALBalancerOperationTimeout.GetAsDurationByParse()
-	// generate balance operations and applied them.
-	for _, channel := range modifiedChannels {
-		channel := channel
-		g.Go(func() error {
-			// all history channels should be remove from related nodes.
-			for _, assignment := range channel.AssignHistories() {
-				opCtx, cancel := context.WithTimeout(ctx, opTimeout)
-				defer cancel()
-				err := resource.Resource().StreamingNodeManagerClient().Remove(opCtx, assignment)
-				if errors.Is(err, types.ErrNotAlive) {
-					b.Logger().Warn(ctx, "streaming node of channel is not alive, wal close not confirmed", mlog.String("assignment", assignment.String()))
-					continue
-				}
-				if err != nil {
-					b.Logger().Warn(ctx, "fail to remove channel", mlog.String("assignment", assignment.String()), mlog.Err(err))
-					return err
-				}
-				b.Logger().Info(ctx, "remove channel success", mlog.String("assignment", assignment.String()))
-			}
-			// assign the channel to the target node.
-			opCtx, cancel := context.WithTimeout(ctx, opTimeout)
-			defer cancel()
-			if err := resource.Resource().StreamingNodeManagerClient().Assign(opCtx, channel.CurrentAssignment()); err != nil {
-				b.Logger().Warn(ctx, "fail to assign channel", mlog.String("assignment", channel.CurrentAssignment().String()), mlog.Err(err))
-				return err
-			}
-			b.Logger().Info(ctx, "assign channel success", mlog.String("assignment", channel.CurrentAssignment().String()))
-
-			// bookkeeping the meta assignment done.
-			if err := b.channelMetaManager.AssignPChannelsDone(ctx, []types.ChannelID{channel.ChannelID()}); err != nil {
-				b.Logger().Warn(ctx, "fail to bookkeep pchannel assignment done", mlog.String("assignment", channel.CurrentAssignment().String()))
-				return err
-			}
-			return nil
-		})
-	}
-	// TODO: Current implementation recovery will wait for all node reply,
-	// huge unavaiable time may be caused by this,
-	// should be fixed in future.
-	return g.Wait()
-}
-
-// generateCurrentLayout generate layout from all nodes info and meta.
-func generateCurrentLayout(view *channel.PChannelView, allNodesStatus map[int64]*types.StreamingNodeStatus, accessMode types.AccessMode) (layout CurrentLayout) {
+// generateCurrentLayout combines confirmed writer locations with node capacity and WAL metrics.
+func generateCurrentLayout(view *channel.PChannelView, allNodesStatus map[int64]*types.StreamingNodeStatus, desiredWriters map[string]int64, accessMode types.AccessMode) CurrentLayout {
 	channelsToNodes := make(map[types.ChannelID]int64, len(view.Channels))
 	channels := make(map[channel.ChannelID]types.PChannelInfo, len(view.Channels))
 	expectedAccessMode := make(map[types.ChannelID]types.AccessMode, len(view.Channels))
+	pending := typeutil.NewSet[types.ChannelID]()
 
 	for id, meta := range view.Channels {
 		expectedAccessMode[id] = accessMode
 		channels[id] = meta.ChannelInfo()
+		// Count a handoff against its destination while the old writer is still
+		// serving or the successor has yet to report RW. Other channels may still move.
+		if target := desiredWriters[id.Name]; target != 0 && (!meta.IsAssigned() || target != meta.CurrentServerID()) {
+			if node := allNodesStatus[target]; node != nil && node.IsHealthy() {
+				channelsToNodes[id] = target
+				pending.Insert(id)
+				continue
+			}
+		}
 		if !meta.IsAssigned() {
 			// dead or expired relationship.
 			mlog.Warn(context.TODO(), "channel is not assigned to any server",
@@ -737,6 +656,7 @@ func generateCurrentLayout(view *channel.PChannelView, allNodesStatus map[int64]
 		Stats:              view.Stats,
 		AllNodesInfo:       allNodesInfo,
 		ChannelsToNodes:    channelsToNodes,
+		PendingWriters:     pending,
 		ExpectedAccessMode: expectedAccessMode,
 	}
 }

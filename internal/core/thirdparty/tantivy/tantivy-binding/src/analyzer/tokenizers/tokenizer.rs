@@ -5,8 +5,8 @@ use tantivy::tokenizer::*;
 use tantivy::tokenizer::{TextAnalyzer, TextAnalyzerBuilder};
 
 use super::{
-    CharGroupTokenizer, GrpcTokenizer, IcuTokenizer, JiebaTokenizer, LangIdentTokenizer,
-    LinderaTokenizer, StandardTokenizer, ThaiTokenizer,
+    CharGroupTokenizer, IcuTokenizer, JiebaTokenizer, LangIdentTokenizer, LinderaTokenizer,
+    StandardTokenizer, ThaiTokenizer,
 };
 
 use crate::error::{Result, TantivyBindingError};
@@ -100,6 +100,7 @@ pub fn lindera_builder(
     Ok(TextAnalyzer::builder(tokenizer).dynamic())
 }
 
+#[cfg(not(feature = "analyzer-offline"))]
 pub fn grpc_builder(
     params: Option<&json::Map<String, json::Value>>,
     helper: &mut FileResourcePathHelper,
@@ -109,7 +110,7 @@ pub fn grpc_builder(
             "grpc tokenizer must be customized"
         )));
     }
-    let tokenizer = GrpcTokenizer::from_json(params.unwrap(), helper)?;
+    let tokenizer = super::GrpcTokenizer::from_json(params.unwrap(), helper)?;
     Ok(TextAnalyzer::builder(tokenizer).dynamic())
 }
 
@@ -164,13 +165,37 @@ pub fn get_builder_with_tokenizer(
         "icu" => icu_builder(params_map),
         "thai" => thai_builder(params_map),
         "language_identifier" => lang_ident_builder(params_map, helper, fc),
+        #[cfg(not(feature = "analyzer-offline"))]
         "grpc" => grpc_builder(params_map, helper),
+        #[cfg(feature = "analyzer-offline")]
+        "grpc" => Err(TantivyBindingError::InvalidArgument(
+            "remote gRPC tokenizers are disabled in this offline build".into(),
+        )),
         other => {
             warn!("unsupported tokenizer: {}", other);
             Err(TantivyBindingError::InvalidArgument(format!(
                 "unsupported tokenizer: {}",
                 other
             )))
+        }
+    }
+}
+
+#[cfg(all(test, feature = "analyzer-offline"))]
+#[test]
+fn offline_analyzer_rejects_remote_grpc() {
+    use crate::analyzer::{create_analyzer, validate_analyzer};
+
+    for endpoint in ["http://127.0.0.1:1", "https://127.0.0.1:1"] {
+        let params = json::json!({"tokenizer": {"type": "grpc", "endpoint": endpoint}}).to_string();
+        for result in [
+            validate_analyzer(&params, "").map(|_| ()),
+            create_analyzer(&params, "").map(|_| ()),
+        ] {
+            assert!(matches!(
+                result,
+                Err(TantivyBindingError::InvalidArgument(message)) if message.contains("offline build")
+            ));
         }
     }
 }

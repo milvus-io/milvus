@@ -90,12 +90,12 @@ func TestStructTextIndexSources(t *testing.T) {
 		})
 		require.NotSame(t, st.GetFields()[3], candidates[0])
 	})
-	t.Run("packed V2 inspects only first file footer per column group", func(t *testing.T) {
+	t.Run("packed V2 inspects all file footers per column group", func(t *testing.T) {
 		plugin := &indexcgopb.StoragePluginContext{CollectionId: 1}
 		read := mockey.Mock(packed.GetPackedFileFieldIDs).To(func(paths []string, _ *indexpb.StorageConfig, got *indexcgopb.StoragePluginContext) ([][]int64, error) {
-			require.Equal(t, []string{"first.parquet"}, paths)
+			require.Equal(t, []string{"first.parquet", "second.parquet", "third.parquet"}, paths)
 			require.Equal(t, plugin, got)
-			return [][]int64{{201, 202}}, nil
+			return [][]int64{{201, 202}, {201, 202}, {201, 202}}, nil
 		}).Build()
 		defer read.UnPatch()
 		missing, err := StructTextIndexSources(ctx, schema, TextIndexSource{
@@ -106,10 +106,10 @@ func TestStructTextIndexSources(t *testing.T) {
 		require.Empty(t, missing)
 		require.EqualValues(t, 1, read.Times())
 	})
-	t.Run("packed V2 missing child picks sibling from first file footer", func(t *testing.T) {
+	t.Run("packed V2 missing child picks sibling from column group footers", func(t *testing.T) {
 		read := mockey.Mock(packed.GetPackedFileFieldIDs).To(func(paths []string, _ *indexpb.StorageConfig, _ *indexcgopb.StoragePluginContext) ([][]int64, error) {
-			require.Equal(t, []string{"first.parquet"}, paths)
-			return [][]int64{{202}}, nil
+			require.Equal(t, []string{"first.parquet", "second.parquet"}, paths)
+			return [][]int64{{202}, {202}}, nil
 		}).Build()
 		defer read.UnPatch()
 		missing, err := StructTextIndexSources(ctx, schema, TextIndexSource{
@@ -120,6 +120,117 @@ func TestStructTextIndexSources(t *testing.T) {
 		require.Contains(t, missing, int64(201))
 		require.Equal(t, int64(202), missing[201].GetSiblingFieldSchema().GetFieldID())
 		require.EqualValues(t, 1, read.Times())
+	})
+	t.Run("packed V2 rejects struct text child present in only later files", func(t *testing.T) {
+		read := mockey.Mock(packed.GetPackedFileFieldIDs).To(func(paths []string, _ *indexpb.StorageConfig, _ *indexcgopb.StoragePluginContext) ([][]int64, error) {
+			require.Equal(t, []string{"first.parquet", "second.parquet"}, paths)
+			return [][]int64{{202}, {201, 202}}, nil
+		}).Build()
+		defer read.UnPatch()
+		missing, err := StructTextIndexSources(ctx, schema, TextIndexSource{
+			StorageVersion: storage.StorageV2,
+			InsertLogs:     []*datapb.FieldBinlog{{FieldID: 0, Binlogs: []*datapb.Binlog{{LogPath: "first.parquet"}, {LogPath: "second.parquet"}}}},
+		})
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+		require.Nil(t, missing)
+	})
+	t.Run("packed V2 rejects struct text child missing from later files", func(t *testing.T) {
+		read := mockey.Mock(packed.GetPackedFileFieldIDs).To(func(paths []string, _ *indexpb.StorageConfig, _ *indexcgopb.StoragePluginContext) ([][]int64, error) {
+			require.Equal(t, []string{"first.parquet", "second.parquet"}, paths)
+			return [][]int64{{201, 202}, {202}}, nil
+		}).Build()
+		defer read.UnPatch()
+		missing, err := StructTextIndexSources(ctx, schema, TextIndexSource{
+			StorageVersion: storage.StorageV2,
+			InsertLogs:     []*datapb.FieldBinlog{{FieldID: 0, Binlogs: []*datapb.Binlog{{LogPath: "first.parquet"}, {LogPath: "second.parquet"}}}},
+		})
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+		require.Nil(t, missing)
+	})
+	t.Run("packed V2 allows top-level non-struct field in subset of files", func(t *testing.T) {
+		read := mockey.Mock(packed.GetPackedFileFieldIDs).To(func(paths []string, _ *indexpb.StorageConfig, _ *indexcgopb.StoragePluginContext) ([][]int64, error) {
+			require.Equal(t, []string{"first.parquet", "second.parquet"}, paths)
+			return [][]int64{{202}, {202, 105}}, nil
+		}).Build()
+		defer read.UnPatch()
+		missing, err := StructTextIndexSources(ctx, schema, TextIndexSource{
+			StorageVersion: storage.StorageV2,
+			InsertLogs:     []*datapb.FieldBinlog{{FieldID: 0, Binlogs: []*datapb.Binlog{{LogPath: "first.parquet"}, {LogPath: "second.parquet"}}}},
+		})
+		require.NoError(t, err)
+		require.Contains(t, missing, int64(201))
+		require.Equal(t, int64(202), missing[201].GetSiblingFieldSchema().GetFieldID())
+	})
+	t.Run("packed V2 ignores partial sub-field of unrelated non-text struct", func(t *testing.T) {
+		multiStructSchema := structTextIndexSchema()
+		multiStructSchema.StructArrayFields = append(multiStructSchema.StructArrayFields, &schemapb.StructArrayFieldSchema{
+			FieldID: 300,
+			Name:    "other",
+			Fields: []*schemapb.FieldSchema{{
+				FieldID: 301, Name: "other[id]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64,
+			}},
+		})
+		read := mockey.Mock(packed.GetPackedFileFieldIDs).To(func(paths []string, _ *indexpb.StorageConfig, _ *indexcgopb.StoragePluginContext) ([][]int64, error) {
+			require.Equal(t, []string{"first.parquet", "second.parquet"}, paths)
+			return [][]int64{{202}, {202, 301}}, nil
+		}).Build()
+		defer read.UnPatch()
+		missing, err := StructTextIndexSources(ctx, multiStructSchema, TextIndexSource{
+			StorageVersion: storage.StorageV2,
+			InsertLogs:     []*datapb.FieldBinlog{{FieldID: 0, Binlogs: []*datapb.Binlog{{LogPath: "first.parquet"}, {LogPath: "second.parquet"}}}},
+		})
+		require.NoError(t, err)
+		require.Contains(t, missing, int64(201))
+		require.Equal(t, int64(202), missing[201].GetSiblingFieldSchema().GetFieldID())
+	})
+	t.Run("packed V2 rejects mismatched footer count or empty file inventory", func(t *testing.T) {
+		for _, inventories := range [][][]int64{{{202}}, {{202}, {}}} {
+			read := mockey.Mock(packed.GetPackedFileFieldIDs).To(func(paths []string, _ *indexpb.StorageConfig, _ *indexcgopb.StoragePluginContext) ([][]int64, error) {
+				require.Equal(t, []string{"first.parquet", "second.parquet"}, paths)
+				return inventories, nil
+			}).Build()
+			missing, err := StructTextIndexSources(ctx, schema, TextIndexSource{
+				StorageVersion: storage.StorageV2,
+				InsertLogs:     []*datapb.FieldBinlog{{FieldID: 0, Binlogs: []*datapb.Binlog{{LogPath: "first.parquet"}, {LogPath: "second.parquet"}}}},
+			})
+			read.UnPatch()
+			require.ErrorIs(t, err, merr.ErrDataIntegrity)
+			require.Nil(t, missing)
+		}
+	})
+	t.Run("packed V2 rejects uniform field whose column position shifts across files", func(t *testing.T) {
+		for _, inventories := range [][][]int64{
+			{{201, 202}, {105, 201, 202}},
+			{{105, 202}, {202}},
+		} {
+			read := mockey.Mock(packed.GetPackedFileFieldIDs).To(func(paths []string, _ *indexpb.StorageConfig, _ *indexcgopb.StoragePluginContext) ([][]int64, error) {
+				require.Equal(t, []string{"first.parquet", "second.parquet"}, paths)
+				return inventories, nil
+			}).Build()
+			missing, err := StructTextIndexSources(ctx, schema, TextIndexSource{
+				StorageVersion: storage.StorageV2,
+				InsertLogs:     []*datapb.FieldBinlog{{FieldID: 0, Binlogs: []*datapb.Binlog{{LogPath: "first.parquet"}, {LogPath: "second.parquet"}}}},
+			})
+			read.UnPatch()
+			require.ErrorIs(t, err, merr.ErrDataIntegrity)
+			require.ErrorContains(t, err, "second.parquet")
+			require.Nil(t, missing)
+		}
+	})
+	t.Run("packed V2 rejects duplicate field ID within one file", func(t *testing.T) {
+		read := mockey.Mock(packed.GetPackedFileFieldIDs).To(func(paths []string, _ *indexpb.StorageConfig, _ *indexcgopb.StoragePluginContext) ([][]int64, error) {
+			require.Equal(t, []string{"first.parquet", "second.parquet"}, paths)
+			return [][]int64{{201, 201}, {201}}, nil
+		}).Build()
+		defer read.UnPatch()
+		missing, err := StructTextIndexSources(ctx, schema, TextIndexSource{
+			StorageVersion: storage.StorageV2,
+			InsertLogs:     []*datapb.FieldBinlog{{FieldID: 0, Binlogs: []*datapb.Binlog{{LogPath: "first.parquet"}, {LogPath: "second.parquet"}}}},
+		})
+		require.ErrorIs(t, err, merr.ErrDataIntegrity)
+		require.ErrorContains(t, err, "first.parquet")
+		require.ErrorContains(t, err, "duplicate field 201")
+		require.Nil(t, missing)
 	})
 	t.Run("no physical inventory is an error", func(t *testing.T) {
 		missing, err := StructTextIndexSources(ctx, schema, TextIndexSource{StorageVersion: storage.StorageV2})

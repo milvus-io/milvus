@@ -873,6 +873,13 @@ func (s *mixCoordImpl) HandleAlterWAL(w http.ResponseWriter, req *http.Request) 
 		return
 	}
 
+	if targetWAL == message.WALNameRocksmq && !paramtable.IsStandalone() {
+		logger.Info(req.Context(), "HandleAlterWAL rocksmq is only valid in standalone mode",
+			mlog.String("role", paramtable.GetRole()))
+		http.Error(w, `{"msg": "rocksmq WAL is only valid in standalone mode"}`, http.StatusBadRequest)
+		return
+	}
+
 	// Check if targetWALName is the same as current mq.type
 	// GetValue() will automatically resolve from all config sources including etcd
 	currentMQType := paramtable.Get().MQCfg.Type.GetValue()

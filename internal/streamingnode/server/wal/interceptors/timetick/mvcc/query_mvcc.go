@@ -9,15 +9,17 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/messageutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
 
 func NewQueryMVCCManager(recoveryTimeTick uint64) *QueryMVCCManager {
-	return &QueryMVCCManager{
+	cm := &QueryMVCCManager{
 		through:   recoveryTimeTick,
 		frontiers: make(map[string]QueryVChannelMVCC),
 		pending:   make(map[string]uint64),
-		changed:   make(chan struct{}),
 	}
+	cm.throughNotifier.Advance(recoveryTimeTick)
+	return cm
 }
 
 // QueryMVCCManager owns query snapshots and their freshness bounds. Only ordered
@@ -25,21 +27,23 @@ func NewQueryMVCCManager(recoveryTimeTick uint64) *QueryMVCCManager {
 // callbacks merely raise a minimum prefix for Strong reads; they may run after
 // publication because Acker.Ack precedes the callback.
 type QueryMVCCManager struct {
-	mu         sync.Mutex
-	frontiers  map[string]QueryVChannelMVCC
-	pending    map[string]uint64
-	pendingAll uint64
-	through    uint64
-	changed    chan struct{}
+	mu              sync.RWMutex
+	frontiers       map[string]QueryVChannelMVCC
+	pending         map[string]uint64
+	pendingAll      uint64
+	through         uint64
+	throughNotifier syncutil.WatermarkNotifier
 }
 
 // ApplyRecoveryBarrier runs for live channels before append admission opens.
 // Recovery has consumed the complete prefix through this owner's opening fence.
 func (cm *QueryMVCCManager) ApplyRecoveryBarrier(channel string, tick uint64) {
 	cm.mu.Lock()
-	defer cm.mu.Unlock()
 	cm.frontiers[channel] = QueryVChannelMVCC{GrowingTimetick: tick, TransformingTimetick: tick}
 	cm.through = max(cm.through, tick)
+	published := cm.through
+	cm.mu.Unlock()
+	cm.throughNotifier.Advance(published)
 }
 
 // ObserveAppend records completed, query-relevant writes without changing the
@@ -69,8 +73,8 @@ func (cm *QueryMVCCManager) ObserveAppend(msg message.MutableMessage) {
 // current complete snapshot; a channel whose Create is still pending must first
 // become visible. Strong also covers completed channel and global publications.
 func (cm *QueryMVCCManager) Minimum(channel string, strong bool) uint64 {
-	cm.mu.Lock()
-	defer cm.mu.Unlock()
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
 	minimum := cm.through
 	if _, live := cm.frontiers[channel]; strong || !live {
 		minimum = max(minimum, cm.pending[channel], cm.pendingAll)
@@ -82,8 +86,8 @@ func (cm *QueryMVCCManager) Minimum(channel string, strong bool) uint64 {
 // A ready zero pair denotes an absent channel. The caller's minimum is fixed
 // while waiting, so concurrent writes cannot keep moving the wait target.
 func (cm *QueryMVCCManager) Snapshot(channel string, minimum uint64) (QueryVChannelMVCC, bool) {
-	cm.mu.Lock()
-	defer cm.mu.Unlock()
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
 	return cm.frontiers[channel], cm.through >= minimum
 }
 
@@ -94,8 +98,8 @@ func (cm *QueryMVCCManager) Snapshot(channel string, minimum uint64) (QueryVChan
 // events for that frontier. Otherwise timestamp excludes all later events.
 // A ready zero pair still denotes an absent channel, as with Snapshot.
 func (cm *QueryMVCCManager) SnapshotAt(channel string, timestamp uint64) (QueryVChannelMVCC, bool) {
-	cm.mu.Lock()
-	defer cm.mu.Unlock()
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
 	if cm.through < timestamp {
 		return QueryVChannelMVCC{}, false
 	}
@@ -106,26 +110,22 @@ func (cm *QueryMVCCManager) SnapshotAt(channel string, timestamp uint64) (QueryV
 }
 
 func (cm *QueryMVCCManager) WaitSnapshot(ctx context.Context, channel string, minimum uint64) (QueryVChannelMVCC, error) {
-	for {
-		cm.mu.Lock()
-		snapshot, live := cm.frontiers[channel]
-		ready, changed := cm.through >= minimum, cm.changed
-		cm.mu.Unlock()
-		if err := ctx.Err(); err != nil {
-			return QueryVChannelMVCC{}, err
-		}
-		if ready {
-			if !live {
-				return QueryVChannelMVCC{}, merr.WrapErrChannelNotFound(channel)
-			}
-			return snapshot, nil
-		}
-		select {
-		case <-ctx.Done():
-			return QueryVChannelMVCC{}, ctx.Err()
-		case <-changed:
-		}
+	if err := ctx.Err(); err != nil {
+		return QueryVChannelMVCC{}, err
 	}
+	if _, err := cm.throughNotifier.Wait(ctx, minimum); err != nil {
+		return QueryVChannelMVCC{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return QueryVChannelMVCC{}, err
+	}
+	cm.mu.RLock()
+	snapshot, live := cm.frontiers[channel]
+	cm.mu.RUnlock()
+	if !live {
+		return QueryVChannelMVCC{}, merr.WrapErrChannelNotFound(channel)
+	}
+	return snapshot, nil
 }
 
 // Publish consumes a complete successful ACK prefix before its confirmation is
@@ -134,7 +134,6 @@ func (cm *QueryMVCCManager) WaitSnapshot(ctx context.Context, channel string, mi
 // cancellation, so messages covered by the previous prefix are not reapplied.
 func (cm *QueryMVCCManager) Publish(messages iter.Seq2[message.ImmutableMessage, bool], through uint64, barrierChannels []string) {
 	cm.mu.Lock()
-	defer cm.mu.Unlock()
 	if messages != nil {
 		for msg, insertOnly := range messages {
 			if msg.TimeTick() <= cm.through {
@@ -158,8 +157,9 @@ func (cm *QueryMVCCManager) Publish(messages iter.Seq2[message.ImmutableMessage,
 	if cm.pendingAll <= cm.through {
 		cm.pendingAll = 0
 	}
-	close(cm.changed)
-	cm.changed = make(chan struct{})
+	published := cm.through
+	cm.mu.Unlock()
+	cm.throughNotifier.Advance(published)
 }
 
 func (cm *QueryMVCCManager) applyLocked(msg message.ImmutableMessage, insertOnly bool) {

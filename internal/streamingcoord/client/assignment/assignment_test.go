@@ -11,11 +11,9 @@ import (
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
-	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/mocks/util/streamingutil/service/mock_lazygrpc"
-	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/resolver"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -27,6 +25,21 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+type testSessionResolver struct{ resolver.Resolver }
+
+func (testSessionResolver) GetLatestState(context.Context) (resolver.VersionedState, error) {
+	return resolver.VersionedState{Version: typeutil.VersionInt64(9)}, nil
+}
+
+func (r testSessionResolver) Watch(ctx context.Context, cb func(resolver.VersionedState) error) error {
+	state, _ := r.GetLatestState(ctx)
+	if err := cb(state); err != nil {
+		return err
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
 
 func TestAssignmentService(t *testing.T) {
 	paramtable.Init()
@@ -101,9 +114,8 @@ func TestAssignmentService(t *testing.T) {
 		return resps[k-1], errs[k-1]
 	})
 
-	assignmentService := newAssignmentService(s)
+	assignmentService := NewAssignmentService(s, testSessionResolver{})
 
-	assignmentService.watcher.updateSessions(map[int64]*sessionutil.SessionRaw{1: {Address: "one"}, 2: {Address: "two"}})
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	var finalAssignments *types.VersionedStreamingNodeAssignments
@@ -112,14 +124,11 @@ func TestAssignmentService(t *testing.T) {
 		return nil
 	})
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
-	assert.Len(t, finalAssignments.Assignments[2].Channels, 2)
-
+	assert.EqualValues(t, 9, finalAssignments.Version.Global)
 	assign, err := assignmentService.GetLatestAssignments(ctx)
 	assert.NoError(t, err)
-	assert.Equal(t, finalAssignments.Version, assign.Version)
-	assert.Len(t, assign.Assignments[1].Channels, 2)
-	assert.Equal(t, types.PChannelInfo{Name: "c1", Term: 1, AccessMode: types.AccessModeRW}, assign.Assignments[1].Channels["c1"])
-	assert.NotContains(t, assign.Assignments[1].Channels, "c1-ro")
+	assert.Equal(t, finalAssignments, assign)
+	assert.Empty(t, assign.Assignments, "Coord responses must not publish WAL routes")
 
 	resp, err := assignmentService.UpdateWALBalancePolicy(ctx, &streamingpb.UpdateWALBalancePolicyRequest{})
 	assert.NoError(t, err)
@@ -147,11 +156,11 @@ func TestAssignmentService(t *testing.T) {
 	se = status.AsStreamingError(err)
 	assert.Equal(t, streamingpb.StreamingCode_STREAMING_CODE_ON_SHUTDOWN, se.Code)
 
-	assignmentService.GetLatestAssignments(ctx)
+	_, err = assignmentService.GetLatestAssignments(ctx)
 	se = status.AsStreamingError(err)
 	assert.Equal(t, streamingpb.StreamingCode_STREAMING_CODE_ON_SHUTDOWN, se.Code)
 
-	assignmentService.UpdateWALBalancePolicy(ctx, &streamingpb.UpdateWALBalancePolicyRequest{})
+	_, err = assignmentService.UpdateWALBalancePolicy(ctx, &streamingpb.UpdateWALBalancePolicyRequest{})
 	se = status.AsStreamingError(err)
 	assert.Equal(t, streamingpb.StreamingCode_STREAMING_CODE_ON_SHUTDOWN, se.Code)
 
@@ -303,7 +312,7 @@ func TestGetReplicateConfiguration_FreshRead(t *testing.T) {
 
 		c.EXPECT().AssignmentDiscover(mock.Anything).Return(bgCC, nil)
 
-		assignmentService := newAssignmentService(s)
+		assignmentService := NewAssignmentService(s, testSessionResolver{})
 		defer func() {
 			close(bgDoneCh)
 			assignmentService.Close()
@@ -489,55 +498,6 @@ func TestWatcher_GetLatestReplicateConfiguration(t *testing.T) {
 	})
 }
 
-func TestSessionWriterTermsAndLegacyFallback(t *testing.T) {
-	w := newWatcher()
-	w.Update(types.VersionedStreamingNodeAssignments{
-		Version: typeutil.VersionInt64Pair{Global: 1},
-		Assignments: map[int64]types.StreamingNodeAssignment{
-			1: {Channels: map[string]types.PChannelInfo{"p": {Name: "p", Term: 3}}},
-			2: {Channels: map[string]types.PChannelInfo{"q": {Name: "q", Term: 8}}},
-		},
-	})
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	_, err := w.GetLatestDiscover(ctx)
-	require.ErrorIs(t, err, context.Canceled)
-	sessions := map[int64]*sessionutil.SessionRaw{1: {Address: "old"}, 2: {Address: "new", WAL: &sessionutil.WALRoutes{}}}
-	check := func(owner, term int64) {
-		t.Helper()
-		w.updateSessions(sessions)
-		snapshot, err := w.GetLatestDiscover(t.Context())
-		require.NoError(t, err)
-		var found int
-		for id, node := range snapshot.Assignments {
-			require.NotContains(t, node.Channels, "q", "a capable session must not inherit stale coordinator routes")
-			if ch, ok := node.Channels["p"]; ok {
-				found++
-				require.Equal(t, owner, id)
-				require.Equal(t, term, ch.Term)
-			}
-		}
-		if owner == 0 {
-			require.Zero(t, found)
-		} else {
-			require.Equal(t, 1, found)
-		}
-	}
-	check(1, 3)
-	sessions[2].WAL.WriterTerms = map[string]int64{"p": 4, "": 7, "bad": -1}
-	check(2, 4)
-	sessions[3] = &sessionutil.SessionRaw{Address: "duplicate", WAL: &sessionutil.WALRoutes{WriterTerms: map[string]int64{"p": 4}}}
-	check(0, 0)
-	delete(sessions, 3)
-	check(2, 4)
-	sessions[2].Stopping = true
-	check(0, 0)
-	delete(sessions, 2)
-	check(0, 0)
-	sessions[3] = &sessionutil.SessionRaw{Address: "next", WAL: &sessionutil.WALRoutes{WriterTerms: map[string]int64{"p": 5}}}
-	check(3, 5)
-}
-
 type pausedSessionWatch struct {
 	resolver.Resolver
 	canceled chan struct{}
@@ -548,7 +508,7 @@ func (w *pausedSessionWatch) Watch(ctx context.Context, cb func(resolver.Version
 	<-ctx.Done()
 	close(w.canceled)
 	<-w.resume
-	return cb(resolver.VersionedState{})
+	return cb(resolver.VersionedState{Version: typeutil.VersionInt64(1)})
 }
 
 func TestCloseWaitsForSessionWatch(t *testing.T) {

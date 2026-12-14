@@ -90,7 +90,7 @@ func (m *Meta) LoadableProjection(ctx context.Context, collectionID int64, previ
 			ready[id] = true // Ordinary Flush keeps its existing publication contract.
 			return true
 		}
-		if requireSorted && !segment.GetIsSorted() && !segment.GetIsSortedByNamespace() {
+		if requireSorted && !segment.GetIsSorted() {
 			ready[id] = false
 			return false
 		}

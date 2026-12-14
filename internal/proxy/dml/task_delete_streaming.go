@@ -6,7 +6,6 @@ import (
 
 	"go.opentelemetry.io/otel"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -28,11 +27,6 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 
 	dt.tr = timerecord.NewTimeRecorder(fmt.Sprintf("proxy execute delete %d", dt.ID()))
 
-	var collectionSchema *schemapb.CollectionSchema
-	if dt.req.Namespace != nil || hookutil.IsClusterEncryptionEnabled() {
-		collectionSchema = dt.schema.CollectionSchema
-	}
-
 	result, numRows, err := repackDeleteMessages(
 		ctx, dt.primaryKeys,
 		dt.vChannels, dt.idAllocator,
@@ -40,8 +34,6 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 		dt.req.GetCollectionName(),
 		dt.partitionID, dt.req.GetPartitionName(),
 		dt.req.GetDbName(),
-		dt.req.Namespace,
-		collectionSchema,
 	)
 	if err != nil {
 		return err
@@ -49,7 +41,7 @@ func (dt *DeleteTask) Execute(ctx context.Context) (err error) {
 
 	var ez *message.CipherConfig
 	if hookutil.IsClusterEncryptionEnabled() {
-		ez = hookutil.GetEzByCollProperties(collectionSchema.GetProperties(), dt.collectionID).AsMessageConfig()
+		ez = hookutil.GetEzByCollProperties(dt.schema.CollectionSchema.GetProperties(), dt.collectionID).AsMessageConfig()
 	}
 
 	var msgs []message.MutableMessage

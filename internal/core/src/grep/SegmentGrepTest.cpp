@@ -7,7 +7,11 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 
 #include <gtest/gtest.h>
-#include <thread>
+#include <future>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <folly/ScopeGuard.h>
 #include <numeric>
 #include <limits>
 #include <nlohmann/json.hpp>
@@ -15,7 +19,9 @@
 #include <arrow/filesystem/localfs.h>
 #include <arrow/c/bridge.h>
 #include <arrow/c/abi.h>
+#include "grep/GrepBatchReader.h"
 #include "grep/segment_grep_c.h"
+#include "grep/SegmentGrepTestHooks.h"
 #include "index/contracts/query/INgramReader.h"
 #include "index/contracts/query/INullReader.h"
 #include "exec/expression/ExprIndexIntegrationTestUtils.h"
@@ -23,9 +29,12 @@
 #include "segcore/retrieve_result_export_c.h"
 #include "segcore/test_utils/TextMatchTestUtils.h"
 #include "segcore/arrow_field_utils.h"
+#include "segcore/default_fs.h"
+#include "segcore/TextColumnCache.h"
 #include "milvus-storage/lob_column/lob_column_manager.h"
 #include "milvus-storage/lob_column/lob_column_writer.h"
 #include "milvus-storage/lob_column/lob_reference.h"
+#include "milvus-storage/packed/writer.h"
 
 // Test fixtures export their offsets through the same RecordBatch ABI.
 static CStatus
@@ -87,6 +96,92 @@ ScanGrepByOffsets(void* segment,
 
 namespace milvus::segcore {
 namespace {
+// Hold the first result until the sixth read completes. A synchronous caller
+// cannot finish without the test releasing the gate after its timeout.
+class LookaheadLobReader final
+    : public milvus_storage::lob_column::LobColumnReader {
+ public:
+    using Ref = milvus_storage::lob_column::EncodedRef;
+    using Result = arrow::Result<std::vector<std::string>>;
+
+    explicit LookaheadLobReader(std::shared_ptr<LobColumnReader> reader)
+        : reader_(std::move(reader)) {
+    }
+
+    folly::SemiFuture<Result>
+    ReadBatchAsync(const std::vector<Ref>& refs) override {
+        const auto call = calls++;
+        for (const auto& ref : refs) {
+            rows.push_back(
+                milvus_storage::lob_column::DecodeLOBReference(ref.data)
+                    .row_offset);
+        }
+        return reader_->ReadBatchAsync(refs).deferValue(
+            [this, call](Result result) -> folly::SemiFuture<Result> {
+                if (call == release_on_call) {
+                    sixth_completed = true;
+                    if (cancel)
+                        cancel->requestCancellation();
+                    Release();
+                }
+                if (call == 0) {
+                    return gate_.getSemiFuture().deferValue(
+                        [result = std::move(result)](folly::Unit) mutable {
+                            return std::move(result);
+                        });
+                }
+                return folly::makeSemiFuture(std::move(result));
+            });
+    }
+
+    void
+    Release() {
+        if (!released_.exchange(true))
+            gate_.setValue(folly::unit);
+    }
+
+    arrow::Result<std::vector<uint8_t>>
+    ReadData(const uint8_t* ref, size_t size) override {
+        return reader_->ReadData(ref, size);
+    }
+    arrow::Result<std::vector<std::vector<uint8_t>>>
+    ReadBatchData(const std::vector<Ref>& refs) override {
+        return reader_->ReadBatchData(refs);
+    }
+    arrow::Result<std::shared_ptr<arrow::BinaryArray>>
+    ReadArrowArray(const std::shared_ptr<arrow::BinaryArray>& refs) override {
+        return reader_->ReadArrowArray(refs);
+    }
+    arrow::Result<std::vector<std::vector<uint8_t>>>
+    TakeData(const std::string& file,
+             const std::vector<int32_t>& offsets) override {
+        return reader_->TakeData(file, offsets);
+    }
+    arrow::Status
+    Close() override {
+        return reader_->Close();
+    }
+    bool
+    IsClosed() const override {
+        return reader_->IsClosed();
+    }
+    void
+    ClearCache() override {
+        reader_->ClearCache();
+    }
+
+    size_t calls = 0;
+    size_t release_on_call = 5;
+    std::vector<int32_t> rows;
+    std::atomic<bool> sixth_completed{false};
+    folly::CancellationSource* cancel = nullptr;
+
+ private:
+    std::shared_ptr<LobColumnReader> reader_;
+    folly::Promise<folly::Unit> gate_;
+    std::atomic<bool> released_{false};
+};
+
 struct NgramProbe {
     int queries = 0;
     std::vector<int64_t> input_rows;
@@ -406,6 +501,8 @@ INSTANTIATE_TEST_SUITE_P(SealedAndGrowing,
                                                               DataType::TEXT)));
 
 // The threshold counts matcher inputs, not candidate rows or selected elements.
+// A large match quota keeps the first three rows in one matching group, which
+// may overshoot the soft threshold before it is checked again.
 TEST_P(GrepScanTest, SoftScanThresholdAllowsBatchOvershoot) {
     Load({"miss", "miss", "timeout", "timeout", "timeout"},
          {true, true, true, true, true});
@@ -472,7 +569,9 @@ TEST_P(GrepScanTest, SoftScanThresholdCountsAfterNgramAndAcrossProbe) {
     Load(texts, valid);
     auto probe = AttachNgram(texts, valid);
     options.limit = 2;
-    options.batch_size = 16;
+    // Both VARCHAR (after Probe) and TEXT pack materialized NGRAM candidates
+    // across input windows, so batch_size=1 isolates {1500} and {1800}.
+    options.batch_size = 1;
     // VARCHAR probes 32 rows before indexing. TEXT indexes immediately.
     options.max_scan_rows =
         std::get<1>(GetParam()) == DataType::VARCHAR ? 33 : 1;
@@ -482,6 +581,33 @@ TEST_P(GrepScanTest, SoftScanThresholdCountsAfterNgramAndAcrossProbe) {
     EXPECT_EQ(std::static_pointer_cast<arrow::Int64Array>(result->column(0))
                   ->Value(0),
               1500);
+    EXPECT_EQ(probe->queries, 1);
+}
+
+TEST_P(GrepScanTest, SoftScanThresholdAllowsPackedTextNgramGroupToOvershoot) {
+    if (std::get<0>(GetParam()) || std::get<1>(GetParam()) != DataType::TEXT)
+        GTEST_SKIP()
+            << "sealed TEXT packs NGRAM candidates across input windows";
+    std::vector<std::string> texts(2048, "ordinary");
+    texts[1500] = "timeout";
+    texts[1800] = "timeout";
+    std::vector<bool> valid(texts.size(), true);
+    std::vector<int64_t> offsets(texts.size());
+    std::iota(offsets.begin(), offsets.end(), 0);
+    Load(texts, valid);
+    auto probe = AttachNgram(texts, valid);
+    options.limit = 100;
+    options.batch_size = 16;
+    options.max_scan_rows = 1;
+    // NGRAM packs both candidates into one matching group. The soft threshold
+    // is checked between groups, so both matches survive even with a budget of 1.
+    auto result = Scan(offsets);
+    ASSERT_NE(result, nullptr);
+    ASSERT_EQ(result->num_rows(), 2);
+    auto matches =
+        std::static_pointer_cast<arrow::Int64Array>(result->column(0));
+    EXPECT_EQ(matches->Value(0), 1500);
+    EXPECT_EQ(matches->Value(1), 1800);
     EXPECT_EQ(probe->queries, 1);
 }
 
@@ -631,9 +757,10 @@ TEST_P(GrepScanTest, ContextAndLineLocalAnchorSpans) {
     auto details =
         std::static_pointer_cast<arrow::BinaryArray>(result->column(1));
     EXPECT_EQ(
-        nlohmann::json::parse(details->GetString(0)),
+        details->GetString(0),
         nlohmann::json::parse(
-            R"({"items":[{"type":"context","line_number":1,"text":"starting\n","absolute_offset":0,"starts":[],"ends":[]},{"type":"match","line_number":2,"starts":[0,6],"ends":[5,11],"text":"error error\n","absolute_offset":9},{"type":"context","line_number":3,"text":"working\n","absolute_offset":21,"starts":[],"ends":[]},{"type":"match","line_number":4,"starts":[0],"ends":[5],"text":"error again\n","absolute_offset":29},{"type":"context","line_number":5,"text":"finished","absolute_offset":41,"starts":[],"ends":[]}]})"));
+            R"({"items":[{"type":"context","line_number":1,"text":"starting\n","absolute_offset":0,"starts":[],"ends":[]},{"type":"match","line_number":2,"starts":[0,6],"ends":[5,11],"text":"error error\n","absolute_offset":9},{"type":"context","line_number":3,"text":"working\n","absolute_offset":21,"starts":[],"ends":[]},{"type":"match","line_number":4,"starts":[0],"ends":[5],"text":"error again\n","absolute_offset":29},{"type":"context","line_number":5,"text":"finished","absolute_offset":41,"starts":[],"ends":[]}]})")
+            .dump());
 
     // Absolute anchors use the selected line, independently of reader buffers.
     result = Scan({1}, R"(\Aerror)");
@@ -750,12 +877,11 @@ TEST_P(GrepScanTest, ElementQuotaProbeSwitchesToIndex) {
 }
 
 TEST_P(GrepScanTest, ElementQuotaAvoidsMatchingUnreadSuffix) {
-    Load({"ordinary", "timeout", std::string(1, static_cast<char>(0xff))},
+    Load({"ordinary", "timeout", std::string("timeout\xff")},
          {true, true, true});
     element_counts = {20, 4, 1};
     options.limit = 4;
-    // All texts fit the read batch. Sending the suffix to Rust would fail UTF-8
-    // validation, proving that early exit bounds matching, not just output.
+    // Returning the final match would fail UTF-8 validation.
     auto result = Scan({0, 1, 2});
     ASSERT_EQ(result->num_rows(), 1);
     // With one more element requested, the same suffix must reach the matcher.
@@ -934,10 +1060,12 @@ TEST_P(GrepScanTest, NgramPreservesOffsetValidationAndRefinementLimits) {
                   ->Value(0),
               2);
     options.batch_size = 2;
-    if (std::get<1>(GetParam()) == DataType::VARCHAR) {
-        ASSERT_NE(Scan({2, -1}, "error.*timeout"), nullptr);
-    } else {
+    // VARCHAR Probe can stop before the invalid suffix. TEXT validates the
+    // entire read batch before matching, regardless of the result limit.
+    if (std::get<1>(GetParam()) == DataType::TEXT) {
         Scan({2, -1}, "error.*timeout", UnexpectedError);
+    } else {
+        ASSERT_NE(Scan({2, -1}, "error.*timeout"), nullptr);
     }
     Scan({99}, "absent_phrase", UnexpectedError);
     Scan({-1}, "absent_phrase", UnexpectedError);
@@ -1551,7 +1679,7 @@ TEST_P(GrepScanTest, ConfiguredReadBatchIsIndependentOfLimit) {
 }
 
 TEST_P(GrepScanTest, StopsMatchingInsidePrefetchedBatch) {
-    Load({"timeout", std::string("\xff", 1)}, {true, true});
+    Load({"timeout", "timeout\xff"}, {true, true});
     options.batch_size = 128;
     options.limit = 1;
     auto result = Scan({0, 1});
@@ -1560,6 +1688,19 @@ TEST_P(GrepScanTest, StopsMatchingInsidePrefetchedBatch) {
     // The later prefetched text must not reach the regex engine after limit.
     options.limit = 2;
     Scan({0, 1}, "timeout", DataFormatBroken);
+}
+
+TEST_P(GrepScanTest, PrefetchPreservesEarlyStop) {
+    options.batch_size = 1;
+    options.limit = 1;
+    // Invalid next batch must not fail an already satisfied match limit.
+    auto result = Scan({2, -1});
+    ASSERT_NE(result, nullptr);
+    EXPECT_EQ(result->num_rows(), 1);
+    options.limit = 2;
+    Scan({2, -1}, "timeout", UnexpectedError);
+    options.max_scan_rows = 1;
+    EXPECT_NE(Scan({2, -1}), nullptr);
 }
 
 TEST_P(GrepScanTest, EmptyNullAndMultipleBatches) {
@@ -1650,6 +1791,254 @@ TEST_P(GrepScanTest, SparseAndRepeatedOffsetsAcrossChunkBoundaries) {
     }
 }
 
+TEST_P(GrepScanTest, MixedTextReadWindowResumesAtFirstUnreadRow) {
+    if (std::get<0>(GetParam()) || std::get<1>(GetParam()) != DataType::TEXT)
+        GTEST_SKIP() << "sealed TEXT only";
+
+    const std::string lob = std::string(256, 'x') + "\ntimeout";
+    const std::vector<std::string> texts = {
+        "timeout 0", lob, "", lob, "timeout 4", lob, "timeout 6", lob};
+    ASSERT_NO_FATAL_FAILURE(
+        LoadLobText(texts, {true, true, false, true, true, true, true, true}));
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    const auto state = sealed->ToPublishedState(sealed->CaptureReadSnapshot());
+    std::vector<int64_t> offsets(texts.size());
+    std::iota(offsets.begin(), offsets.end(), 0);
+
+    ChunkedSegmentSealedImpl::TextReadWindow window{2};
+    auto pending = sealed->bulk_subscript_text_views_async_from_state(
+        state, nullptr, FieldId(101), offsets.data(), offsets.size(), &window);
+    EXPECT_EQ(window.rows_read, 5);
+    EXPECT_EQ(window.lob_rows_read, 2);
+    EXPECT_EQ(window.NextReadSize(1024), 5);
+    auto first = std::move(pending).get();
+    ASSERT_EQ(first.payload.values.size(), 5);
+    EXPECT_FALSE(first.validity[2]);
+    EXPECT_EQ(first.payload.values[4], texts[4]);
+
+    options.batch_size = 2;
+    options.limit = texts.size();
+    auto result = Scan(offsets);
+    ASSERT_NE(result, nullptr);
+    options.batch_size = 128;
+    auto reference = Scan(offsets);
+    ASSERT_NE(reference, nullptr);
+    ASSERT_EQ(result->num_rows(), 7);
+    EXPECT_TRUE(result->Equals(*reference));
+}
+
+TEST_P(GrepScanTest, WidensUnorderedDistinctTextOffsets) {
+    if (std::get<0>(GetParam()) || std::get<1>(GetParam()) != DataType::TEXT)
+        GTEST_SKIP() << "sealed TEXT only";
+
+    std::vector<std::string> texts(16, "quiet");
+    for (auto i : {1, 5, 9, 13}) texts[i] = std::string(64, 'x') + "\ntimeout";
+    ASSERT_NO_FATAL_FAILURE(LoadLobText(texts, std::vector<bool>(16, true)));
+    auto cached = GetGlobalTextColumnCache().GetOrCreateReader(
+        lob_files->Path() + "/lobs",
+        std::make_shared<arrow::fs::LocalFileSystem>(),
+        std::make_shared<const milvus_storage::api::Properties>());
+    auto original = cached->reader;
+    auto observed = std::make_shared<LookaheadLobReader>(original);
+    observed->Release();
+    cached->reader = observed;
+    auto restore = folly::makeGuard([&] { cached->reader = original; });
+
+    options.batch_size = 2;
+    options.limit = 16;
+    std::vector<int64_t> offsets(16);
+    std::iota(offsets.begin(), offsets.end(), 0);
+    std::swap(offsets[0], offsets[1]);
+    auto result = Scan(offsets);
+    ASSERT_NE(result, nullptr);
+    ASSERT_EQ(result->num_rows(), 4);
+    // Begin with two rows, then widen only after seeing sparse LOBs.
+    EXPECT_EQ(observed->calls, 3);
+    auto positions =
+        std::static_pointer_cast<arrow::Int64Array>(result->column(0));
+    EXPECT_EQ(positions->Value(0), 0);
+    EXPECT_EQ(positions->Value(3), 13);
+}
+
+TEST_P(GrepScanTest, WidensMixedTextWithLimitElementsThresholdAndNgram) {
+    if (std::get<0>(GetParam()) || std::get<1>(GetParam()) != DataType::TEXT)
+        GTEST_SKIP() << "sealed TEXT only";
+
+    std::vector<std::string> texts(32, "quiet");
+    for (int i = 1; i < 32; i += 4)
+        texts[i] = std::string(64, 'x') + "\ntimeout";
+    ASSERT_NO_FATAL_FAILURE(LoadLobText(texts, std::vector<bool>(32, true)));
+    auto cached = GetGlobalTextColumnCache().GetOrCreateReader(
+        lob_files->Path() + "/lobs",
+        std::make_shared<arrow::fs::LocalFileSystem>(),
+        std::make_shared<const milvus_storage::api::Properties>());
+    auto original = cached->reader;
+    auto observed = std::make_shared<LookaheadLobReader>(original);
+    observed->Release();
+    cached->reader = observed;
+    auto restore = folly::makeGuard([&] { cached->reader = original; });
+
+    std::vector<int64_t> offsets(32);
+    std::iota(offsets.begin(), offsets.end(), 0);
+
+    // 1. Limited scan (limit < size) still widens sparse LOB reads.
+    options.batch_size = 2;
+    options.limit = 6;
+    auto limited = Scan(offsets);
+    ASSERT_NE(limited, nullptr);
+    EXPECT_EQ(observed->calls, 5);
+    options.batch_size = 128;
+    auto limited_ref = Scan(offsets);
+    ASSERT_NE(limited_ref, nullptr);
+    EXPECT_TRUE(limited->Equals(*limited_ref));
+
+    // 2. Element-level scan (elements != nullptr) widens and honors element quota.
+    element_counts.assign(32, 1);
+    element_counts[5] = 2;
+    element_counts[9] = 2;
+    auto calls_before = observed->calls;
+    options.batch_size = 2;
+    options.limit = 5;
+    auto elem_result = Scan(offsets);
+    ASSERT_NE(elem_result, nullptr);
+    EXPECT_EQ(observed->calls - calls_before, 5);
+    options.batch_size = 128;
+    auto elem_ref = Scan(offsets);
+    ASSERT_NE(elem_ref, nullptr);
+    EXPECT_TRUE(elem_result->Equals(*elem_ref));
+    element_counts.clear();
+
+    // 3. Soft max_scan_rows stops within opt.batch_size inside a widened batch.
+    options.batch_size = 2;
+    options.limit = 32;
+    options.max_scan_rows = 7;
+    auto threshold_result = Scan(offsets);
+    ASSERT_NE(threshold_result, nullptr);
+    ASSERT_EQ(threshold_result->num_rows(), 2);
+    auto threshold_pos = std::static_pointer_cast<arrow::Int64Array>(
+        threshold_result->column(0));
+    EXPECT_EQ(threshold_pos->Value(0), 1);
+    EXPECT_EQ(threshold_pos->Value(1), 5);
+    options.max_scan_rows = 0;
+
+    // 4. NGRAM-filtered scan packs candidates and widens across sparse mixed
+    //    candidates, including duplicate offsets, limit < size, and max_scan_rows > 0.
+    AttachNgram(texts, std::vector<bool>(32, true));
+    calls_before = observed->calls;
+    options.batch_size = 2;
+    options.limit = 6;
+    auto ngram_limited = Scan(offsets);
+    ASSERT_NE(ngram_limited, nullptr);
+    EXPECT_EQ(observed->calls - calls_before, 4);
+    EXPECT_TRUE(ngram_limited->Equals(*limited_ref));
+
+    options.batch_size = 2;
+    options.limit = 32;
+    options.max_scan_rows = 3;
+    auto ngram_threshold = Scan(offsets);
+    ASSERT_NE(ngram_threshold, nullptr);
+    EXPECT_GE(ngram_threshold->num_rows(), 3);
+    EXPECT_LT(ngram_threshold->num_rows(), 3 + options.batch_size);
+    options.max_scan_rows = 0;
+
+    std::vector<int64_t> dup_offsets = {5, 1, 5};
+    dup_offsets.insert(dup_offsets.end(), offsets.begin(), offsets.end());
+    options.batch_size = 2;
+    options.limit = 32;
+    auto dup_result = Scan(dup_offsets);
+    ASSERT_NE(dup_result, nullptr);
+    options.batch_size = 128;
+    auto dup_ref = Scan(dup_offsets);
+    ASSERT_NE(dup_ref, nullptr);
+    EXPECT_TRUE(dup_result->Equals(*dup_ref));
+
+    // 5. TextReadWindow::NextReadSize overflow protection and all-NULL view read.
+    ChunkedSegmentSealedImpl::TextReadWindow large_window{512};
+    large_window.rows_read = std::numeric_limits<int64_t>::max() / 4;
+    large_window.lob_rows_read = 1;
+    EXPECT_EQ(large_window.NextReadSize(8192), 8192);
+
+    std::vector<std::string> null_texts(4, "timeout");
+    Load(null_texts, std::vector<bool>(4, false));
+    auto* sealed_null = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    const auto null_state =
+        sealed_null->ToPublishedState(sealed_null->CaptureReadSnapshot());
+    const int64_t null_offsets[] = {0, 1, 2, 3};
+    auto null_views =
+        sealed_null
+            ->bulk_subscript_text_views_async_from_state(
+                null_state, nullptr, FieldId(101), null_offsets, 4)
+            .get();
+    ASSERT_EQ(null_views.payload.values.size(), 4);
+    ASSERT_EQ(null_views.validity.size(), 4);
+    for (size_t i = 0; i < 4; ++i) EXPECT_FALSE(null_views.validity[i]);
+}
+
+TEST_P(GrepScanTest, PacksAndWidensMixedInlineAndLobNgramCandidates) {
+    if (std::get<0>(GetParam()) || std::get<1>(GetParam()) != DataType::TEXT)
+        GTEST_SKIP() << "sealed TEXT only";
+
+    // Mix NGRAM-passing inline false-positives/matches with sparse LOBs.
+    std::vector<std::string> texts(40, "quiet");
+    for (int i : {2, 4, 6, 10, 12, 14, 18, 20, 22, 26, 28, 30})
+        texts[i] = "timebox";  // triggers "tim" trigram in NGRAM, not regex
+    for (int i : {8, 16, 24, 32}) texts[i] = std::string(64, 'x') + "\ntimeout";
+    ASSERT_NO_FATAL_FAILURE(LoadLobText(texts, std::vector<bool>(40, true)));
+    AttachNgram(texts, std::vector<bool>(40, true));
+    auto cached = GetGlobalTextColumnCache().GetOrCreateReader(
+        lob_files->Path() + "/lobs",
+        std::make_shared<arrow::fs::LocalFileSystem>(),
+        std::make_shared<const milvus_storage::api::Properties>());
+    auto original = cached->reader;
+    auto observed = std::make_shared<LookaheadLobReader>(original);
+    observed->Release();
+    cached->reader = observed;
+    auto restore = folly::makeGuard([&] { cached->reader = original; });
+
+    std::vector<int64_t> offsets(40);
+    std::iota(offsets.begin(), offsets.end(), 0);
+    options.batch_size = 2;
+    options.limit = 40;
+    auto result = Scan(offsets);
+    ASSERT_NE(result, nullptr);
+    EXPECT_LT(observed->calls, 4u);
+    options.batch_size = 128;
+    auto ref = Scan(offsets);
+    ASSERT_NE(ref, nullptr);
+    EXPECT_TRUE(result->Equals(*ref));
+}
+
+TEST_P(GrepScanTest, TextReadWindowBoundsInlineBytes) {
+    if (std::get<0>(GetParam()) || std::get<1>(GetParam()) != DataType::TEXT)
+        GTEST_SKIP() << "sealed TEXT only";
+
+    // Each encoded inline value occupies exactly 64 KiB including its tag.
+    std::vector<std::string> texts(130, std::string(65535, 'x'));
+    texts.back() = "timeout";
+    Load(texts, std::vector<bool>(texts.size(), true));
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    const auto state = sealed->ToPublishedState(sealed->CaptureReadSnapshot());
+    std::vector<int64_t> offsets(texts.size());
+    std::iota(offsets.begin(), offsets.end(), 0);
+
+    ChunkedSegmentSealedImpl::TextReadWindow window{2};
+    auto pending = sealed->bulk_subscript_text_views_async_from_state(
+        state, nullptr, FieldId(101), offsets.data(), offsets.size(), &window);
+    EXPECT_EQ(window.rows_read, 128);
+    EXPECT_EQ(window.lob_rows_read, 0);
+    EXPECT_EQ(window.NextReadSize(1024), 2);
+    EXPECT_EQ(std::move(pending).get().payload.values.size(), 128);
+
+    options.batch_size = 2;
+    options.limit = texts.size();
+    auto result = Scan(offsets);
+    ASSERT_NE(result, nullptr);
+    ASSERT_EQ(result->num_rows(), 1);
+    EXPECT_EQ(std::static_pointer_cast<arrow::Int64Array>(result->column(0))
+                  ->Value(0),
+              129);
+}
+
 TEST_P(GrepScanTest, MixedInlineAndFileTextPreservesOrder) {
     if (std::get<0>(GetParam()) || std::get<1>(GetParam()) != DataType::TEXT) {
         GTEST_SKIP() << "sealed internal TEXT only";
@@ -1691,6 +2080,17 @@ TEST_P(GrepScanTest, MixedInlineAndFileTextPreservesOrder) {
         ->SetTextLobPathForTesting(FieldId(101), lob.lob_base_path);
     options.limit = 100;
     auto raw = Scan({4, 1, 0, 3, 2, 4});
+    for (auto batch_size : {1, 2, 128}) {
+        options.batch_size = batch_size;
+        auto pipelined = Scan({4, 1, 0, 3, 2, 4});
+        ASSERT_NE(pipelined, nullptr);
+        EXPECT_TRUE(pipelined->Equals(*raw));
+        options.limit = 1;
+        auto limited = Scan({1, 1, 0, 4});
+        ASSERT_NE(limited, nullptr);
+        EXPECT_EQ(limited->num_rows(), 1);
+        options.limit = 100;
+    }
     auto probe = AttachNgram(texts, {true, true, true, false, true});
     for (auto batch_size : {1, 2, 128}) {
         options.batch_size = batch_size;
@@ -1733,16 +2133,18 @@ TEST_P(GrepScanTest, NgramSkipsRejectedLobReadsAndEmptyCandidates) {
          false);
     auto probe = AttachNgram({"timeout", "ordinary"}, {true, true});
     options.limit = 100;
-    options.batch_size = 128;
-    auto hit = Scan({1, 0, 1, 0}, "timeout");
-    ASSERT_NE(hit, nullptr);
-    ASSERT_EQ(hit->num_rows(), 2);
-    auto positions =
-        std::static_pointer_cast<arrow::Int64Array>(hit->column(0));
-    EXPECT_EQ(positions->Value(0), 1);
-    EXPECT_EQ(positions->Value(1), 3);
-    ASSERT_EQ(Scan({1, 0, 1}, "absent_phrase")->num_rows(), 0);
-    EXPECT_EQ(probe->queries, 2);
+    for (auto batch_size : {1, 2, 128}) {
+        options.batch_size = batch_size;
+        auto hit = Scan({1, 0, 1, 0}, "timeout");
+        ASSERT_NE(hit, nullptr);
+        ASSERT_EQ(hit->num_rows(), 2);
+        auto positions =
+            std::static_pointer_cast<arrow::Int64Array>(hit->column(0));
+        EXPECT_EQ(positions->Value(0), 1);
+        EXPECT_EQ(positions->Value(1), 3);
+        ASSERT_EQ(Scan({1, 0, 1}, "absent_phrase")->num_rows(), 0);
+    }
+    EXPECT_EQ(probe->queries, 6);
     // A true condition cannot prune the missing file and must propagate its read failure.
     ArrowSchema schema{};
     ArrowArray array{};
@@ -1765,6 +2167,442 @@ TEST_P(GrepScanTest, NgramSkipsRejectedLobReadsAndEmptyCandidates) {
     EXPECT_EQ(schema.release, nullptr);
     EXPECT_EQ(array.release, nullptr);
     free(const_cast<char*>(status.error_msg));
+}
+
+TEST_P(GrepScanTest, TextLookaheadRunsBeforeFirstBatchWithLimitOrThreshold) {
+    if (std::get<0>(GetParam()) || std::get<1>(GetParam()) != DataType::TEXT)
+        GTEST_SKIP() << "sealed TEXT async reads";
+    std::vector<std::string> texts;
+    for (int i = 0; i < 21; ++i) {
+        texts.push_back(std::string(4096, 'x') +
+                        (i % 3 == 0 ? "\ntimeout" : "\nquiet"));
+    }
+    std::vector<int64_t> offsets(texts.size());
+    std::iota(offsets.begin(), offsets.end(), 0);
+    for (bool indexed : {false, true}) {
+        SCOPED_TRACE(indexed);
+        LoadLobText(texts, std::vector<bool>(texts.size(), true));
+        if (indexed)
+            AttachNgram(texts, std::vector<bool>(texts.size(), true));
+        for (int stop : {0, 1, 2}) {
+            SCOPED_TRACE(stop);  // match limit, scan threshold, cancellation
+            options.batch_size = 1;
+            options.limit = stop == 0 ? 1 : 100;
+            options.max_scan_rows = stop == 1 ? 1 : 0;
+            folly::CancellationSource cancel;
+            auto cached = GetGlobalTextColumnCache().GetOrCreateReader(
+                lob_files->Path() + "/lobs",
+                std::make_shared<arrow::fs::LocalFileSystem>(),
+                std::make_shared<const milvus_storage::api::Properties>());
+            auto original = cached->reader;
+            auto observed = std::make_shared<LookaheadLobReader>(original);
+            observed->release_on_call = stop == 0 ? 1 : stop == 1 ? 0 : 5;
+            observed->cancel = stop == 2 ? &cancel : nullptr;
+            cached->reader = observed;
+            auto restore =
+                folly::makeGuard([&] { cached->reader = std::move(original); });
+            auto task = std::async(std::launch::async, [&] {
+                return Scan(offsets,
+                            "timeout",
+                            stop == 2 ? FollyCancel : Success,
+                            observed->cancel);
+            });
+            const auto status = task.wait_for(std::chrono::seconds(10));
+            // Always unblock a broken/synchronous implementation before join.
+            observed->Release();
+            auto result = task.get();
+            EXPECT_EQ(status, std::future_status::ready);
+            EXPECT_TRUE(observed->sixth_completed.load());
+            if (stop == 0) {
+                // Small limit (<= batch_size) issues at most 1 lookahead batch.
+                EXPECT_EQ(observed->calls, 2);
+                const std::vector<int32_t> expected =
+                    indexed ? std::vector<int32_t>{0, 3}
+                            : std::vector<int32_t>{0, 1};
+                EXPECT_EQ(observed->rows, expected);
+            } else if (stop == 1) {
+                // Batch 0 already covers max_scan_rows=1; no lookahead is sent.
+                EXPECT_EQ(observed->calls, 1);
+                EXPECT_EQ(observed->rows, (std::vector<int32_t>{0}));
+            } else {
+                EXPECT_EQ(observed->calls, 6);
+                const std::vector<int32_t> expected =
+                    indexed ? std::vector<int32_t>{0, 3, 6, 9, 12, 15}
+                            : std::vector<int32_t>{0, 1, 2, 3, 4, 5};
+                EXPECT_EQ(observed->rows, expected);
+            }
+            if (stop == 2) {
+                EXPECT_EQ(result, nullptr);
+            } else {
+                ASSERT_NE(result, nullptr);
+                ASSERT_EQ(result->num_rows(), 1);
+                EXPECT_EQ(std::static_pointer_cast<arrow::Int64Array>(
+                              result->column(0))
+                              ->Value(0),
+                          0);
+            }
+        }
+    }
+}
+
+TEST_P(GrepScanTest, DefaultFilledTextWithoutLobPath) {
+    if (std::get<0>(GetParam()) || std::get<1>(GetParam()) != DataType::TEXT)
+        GTEST_SKIP() << "sealed TEXT only";
+
+    // A pre-TEXT segment has no manifest or TEXT binlog. Schema evolution
+    // must fill the new column with NULLs without requiring a LOB directory.
+    auto old_schema = std::make_shared<Schema>();
+    old_schema->AddField(FieldMeta((*schema)[FieldId(100)]));
+    old_schema->set_primary_field_id(FieldId(100));
+    auto directory = storage::LocalDirectory::CreateOwned(
+        TestLocalPath, "grep-legacy-v2-XXXXXX", "Grep legacy V2 test");
+    const auto path = directory->Path() + "/0/0";
+    auto fs = GetDefaultArrowFileSystem();
+    ASSERT_TRUE(fs->CreateDir(directory->Path() + "/0").ok());
+    auto arrow_schema = old_schema->ConvertToArrowSchema();
+    std::vector<std::shared_ptr<arrow::Array>> arrays;
+    std::vector<int> group;
+    for (int i = 0; i < arrow_schema->num_fields(); ++i) {
+        arrow::Int64Builder builder;
+        ASSERT_TRUE(builder.AppendValues({0, 1, 2, 3}).ok());
+        arrays.push_back(builder.Finish().ValueOrDie());
+        group.push_back(i);
+    }
+    std::vector<std::string> paths{path};
+    std::vector<std::vector<int>> groups{group};
+    milvus_storage::StorageConfig storage_config;
+    auto writer = milvus_storage::PackedRecordBatchWriter::Make(
+        fs,
+        paths,
+        arrow_schema,
+        storage_config,
+        groups,
+        16 * 1024 * 1024,
+        ::parquet::default_writer_properties());
+    ASSERT_TRUE(writer.ok()) << writer.status();
+    ASSERT_TRUE(writer.ValueOrDie()
+                    ->Write(arrow::RecordBatch::Make(arrow_schema, 4, arrays))
+                    .ok());
+    ASSERT_TRUE(writer.ValueOrDie()->Close().ok());
+    LoadFieldDataInfo info;
+    info.storage_version = 2;
+    info.field_infos.emplace(
+        0, FieldBinlogInfo{0, 4, {4}, {96}, false, "", {path}});
+    segment.reset();
+    binlogs = std::move(directory);
+    segment = CreateSealedSegment(old_schema, empty_index_meta);
+    segment->LoadFieldData(info);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    sealed->Reopen(schema);
+    const auto state = sealed->ToPublishedState(sealed->CaptureReadSnapshot());
+    ASSERT_FALSE(state->load_info->HasManifestPath());
+    ASSERT_EQ(state->runtime->text_lob_paths.count(FieldId(101)), 0);
+    ASSERT_TRUE(sealed->HasFieldData(FieldId(101)));
+
+    const int64_t offsets[] = {0, 1, 2, 3};
+    ChunkedSegmentSealedImpl::TextReadWindow window{4};
+    auto batch = sealed
+                     ->bulk_subscript_text_views_async_from_state(
+                         state, nullptr, FieldId(101), offsets, 4, &window)
+                     .get();
+    EXPECT_EQ(batch.validity, (std::vector<uint8_t>{0, 0, 0, 0}));
+    EXPECT_EQ(batch.payload.values.size(), 4);
+    EXPECT_EQ(window.rows_read, 4);
+    EXPECT_EQ(window.lob_rows_read, 0);
+
+    options.batch_size = 2;
+    auto result = Scan({0, 1, 2, 3}, ".*");
+    ASSERT_NE(result, nullptr);
+    EXPECT_EQ(result->num_rows(), 0);
+}
+
+TEST_P(GrepScanTest, LobReferenceWithoutLobPathStillFails) {
+    if (std::get<0>(GetParam()) || std::get<1>(GetParam()) != DataType::TEXT)
+        GTEST_SKIP() << "sealed TEXT only";
+
+    const uint8_t uuid[16] = {};
+    const auto ref = milvus_storage::lob_column::EncodeLOBReference(uuid, 0);
+    auto data = text_test::DataGen(schema, 1);
+    data.raw_->mutable_fields_data(1)
+        ->mutable_scalars()
+        ->mutable_string_data()
+        ->set_data(
+            0,
+            std::string(reinterpret_cast<const char*>(ref.data()), ref.size()));
+    segment.reset();
+    binlogs = data.binlogs;
+    segment = text_test::CreateSealedWithFieldDataLoaded(schema, data);
+    const auto state = ChunkedSegmentSealedImpl::ToPublishedState(
+        segment->CaptureReadSnapshot());
+    ASSERT_EQ(state->runtime->text_lob_paths.count(FieldId(101)), 0);
+    Scan({0},
+         "timeout",
+         ErrorCode::UnexpectedError,
+         nullptr,
+         {"TEXT field 101 has no LOB path"});
+}
+
+TEST_P(GrepScanTest, AllInlineTextViewsAreZeroCopyAndOutliveOffsets) {
+    if (std::get<0>(GetParam()) || std::get<1>(GetParam()) != DataType::TEXT)
+        GTEST_SKIP() << "sealed TEXT only";
+
+    const std::vector<std::string> texts = {
+        "inline row 0 timeout",
+        "",
+        "inline row 2 quiet",
+        "inline row 3 timeout",
+    };
+    const std::vector<bool> validity = {true, true, false, true};
+    ASSERT_NO_FATAL_FAILURE(LoadLobText(texts, validity));
+
+    auto cached = GetGlobalTextColumnCache().GetOrCreateReader(
+        lob_files->Path() + "/lobs",
+        std::make_shared<arrow::fs::LocalFileSystem>(),
+        std::make_shared<const milvus_storage::api::Properties>());
+    auto original = cached->reader;
+    auto observed = std::make_shared<LookaheadLobReader>(original);
+    observed->Release();
+    cached->reader = observed;
+    auto restore =
+        folly::makeGuard([&] { cached->reader = std::move(original); });
+
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    const auto state = sealed->ToPublishedState(sealed->CaptureReadSnapshot());
+    TextReadBatch views;
+    ChunkedSegmentSealedImpl::TextReadWindow window{4};
+    {
+        auto offsets = std::make_unique<std::vector<int64_t>>(
+            std::initializer_list<int64_t>{3, 1, 2, 0});
+        views = sealed
+                    ->bulk_subscript_text_views_async_from_state(
+                        state,
+                        nullptr,
+                        FieldId(101),
+                        offsets->data(),
+                        static_cast<int64_t>(offsets->size()),
+                        &window)
+                    .get();
+    }
+    EXPECT_EQ(observed->calls, 0);
+    EXPECT_EQ(window.rows_read, 4);
+    EXPECT_EQ(window.lob_rows_read, 0);
+    ASSERT_EQ(views.payload.values.size(), 4);
+    EXPECT_EQ(views.payload.owners.size(), 1);
+    EXPECT_EQ(views.payload.values[0], texts[3]);
+    EXPECT_EQ(views.payload.values[1], texts[1]);
+    EXPECT_FALSE(views.validity[2]);
+    EXPECT_EQ(views.payload.values[3], texts[0]);
+
+    options.batch_size = 1;
+    options.limit = 1;
+    auto limited = Scan({0, 1, 2, 3});
+    ASSERT_NE(limited, nullptr);
+    ASSERT_EQ(limited->num_rows(), 1);
+    EXPECT_EQ(observed->calls, 0);
+}
+
+TEST_P(GrepScanTest, NgramMaterializationPreservesPositionsAcrossGaps) {
+    if (std::get<0>(GetParam()) || std::get<1>(GetParam()) != DataType::TEXT)
+        GTEST_SKIP() << "sealed TEXT only";
+
+    std::vector<std::string> texts(96, std::string(80, 'x') + " quiet");
+    // False positives precede matches separated by rejected input ranges.
+    for (int i = 0; i < 16; ++i)
+        texts[i] = "end " + std::string(80, 'x') + " timeout";
+    for (auto i : {0, 32, 64})
+        texts[i] = "timeout " + std::string(80, 'x') + " end";
+    const std::vector<bool> valid(texts.size(), true);
+    LoadLobText(texts, valid);
+    auto probe = AttachNgram(texts, valid);
+    options.batch_size = 16;
+    options.limit = 3;
+    std::vector<int64_t> offsets(texts.size());
+    std::iota(offsets.begin(), offsets.end(), 0);
+    auto result = Scan(offsets, "timeout.*end");
+    ASSERT_NE(result, nullptr);
+    ASSERT_EQ(result->num_rows(), 3);
+    EXPECT_EQ(probe->queries, 1);
+    auto positions =
+        std::static_pointer_cast<arrow::Int64Array>(result->column(0));
+    EXPECT_EQ(positions->Value(0), 0);
+    EXPECT_EQ(positions->Value(1), 32);
+    EXPECT_EQ(positions->Value(2), 64);
+}
+
+TEST_P(GrepScanTest, SmallNgramLimitUsesRegularReadBatches) {
+    if (std::get<0>(GetParam()) || std::get<1>(GetParam()) != DataType::TEXT)
+        GTEST_SKIP() << "sealed TEXT only";
+
+    for (int mode : {0, 1, 2}) {
+        SCOPED_TRACE(mode);  // dense LOB, sparse NGRAM, inline prefix
+        std::vector<std::string> texts(96, std::string(80, 'x') + " timeout");
+        if (mode == 1) {
+            for (int i = 0; i < 96; ++i)
+                if (i % 4 != 0)
+                    texts[i] = std::string(80, 'x') + " quiet";
+        } else if (mode == 2) {
+            for (int i = 0; i < 3; ++i) texts[i] = "timeout";
+        }
+        const std::vector<bool> valid(texts.size(), true);
+        LoadLobText(texts, valid);
+        auto probe = AttachNgram(texts, valid);
+        auto cached = GetGlobalTextColumnCache().GetOrCreateReader(
+            lob_files->Path() + "/lobs",
+            std::make_shared<arrow::fs::LocalFileSystem>(),
+            std::make_shared<const milvus_storage::api::Properties>());
+        auto original = cached->reader;
+        auto observed = std::make_shared<LookaheadLobReader>(original);
+        observed->Release();
+        cached->reader = observed;
+        auto restore =
+            folly::makeGuard([&] { cached->reader = std::move(original); });
+        options.batch_size = 16;
+        options.limit = 3;
+        std::vector<int64_t> offsets(texts.size());
+        std::iota(offsets.begin(), offsets.end(), 0);
+        auto result = Scan(offsets);
+        ASSERT_NE(result, nullptr);
+        ASSERT_EQ(result->num_rows(), 3);
+        EXPECT_EQ(probe->queries, 1);
+        EXPECT_EQ(observed->calls, 2);
+        // Dense: two full batches. Sparse: all 24 candidates. Inline prefix:
+        // 13 LOBs in the first batch and 16 in the adaptive lookahead batch.
+        EXPECT_EQ(observed->rows.size(), mode == 0 ? 32 : mode == 1 ? 24 : 29);
+        auto positions =
+            std::static_pointer_cast<arrow::Int64Array>(result->column(0));
+        for (int i = 0; i < 3; ++i)
+            EXPECT_EQ(positions->Value(i), mode == 1 ? 4 * i : i);
+    }
+}
+
+TEST_P(GrepScanTest, SmallNgramLimitPipelinesPartialOrZeroHitBatches) {
+    if (std::get<0>(GetParam()) || std::get<1>(GetParam()) != DataType::TEXT)
+        GTEST_SKIP() << "sealed TEXT only";
+
+    for (bool partial_hit : {true, false}) {
+        SCOPED_TRACE(partial_hit);
+        std::vector<std::string> texts(
+            128, "timeout " + std::string(80, 'x') + " end");
+        // NGRAM admits these wrong-order literals; exact matching proves they miss.
+        if (partial_hit) {
+            for (int i : {2, 3})
+                texts[i] = "end " + std::string(80, 'x') + " timeout";
+        } else {
+            for (int i = 0; i < 16; ++i)
+                texts[i] = "end " + std::string(80, 'x') + " timeout";
+        }
+        const std::vector<bool> valid(texts.size(), true);
+        LoadLobText(texts, valid);
+        auto probe = AttachNgram(texts, valid);
+        auto cached = GetGlobalTextColumnCache().GetOrCreateReader(
+            lob_files->Path() + "/lobs",
+            std::make_shared<arrow::fs::LocalFileSystem>(),
+            std::make_shared<const milvus_storage::api::Properties>());
+        auto original = cached->reader;
+        auto observed = std::make_shared<LookaheadLobReader>(original);
+        observed->Release();
+        cached->reader = observed;
+        auto restore =
+            folly::makeGuard([&] { cached->reader = std::move(original); });
+        options.batch_size = 16;
+        options.limit = 4;
+        options.max_scan_rows = 0;
+        std::vector<int64_t> offsets(texts.size());
+        std::iota(offsets.begin(), offsets.end(), 0);
+        auto result = Scan(offsets, "timeout.*end");
+        ASSERT_NE(result, nullptr);
+        ASSERT_EQ(result->num_rows(), 4);
+        EXPECT_EQ(probe->queries, 1);
+        // A partial-hit first batch fills the quota; its lookahead is drained.
+        // A zero-hit first batch expands lookahead to five batches.
+        EXPECT_EQ(observed->calls, partial_hit ? 2 : 7);
+        EXPECT_EQ(observed->rows.size(), partial_hit ? 2 * 16 : 7 * 16);
+        auto positions =
+            std::static_pointer_cast<arrow::Int64Array>(result->column(0));
+        if (partial_hit) {
+            EXPECT_EQ(positions->Value(0), 0);
+            EXPECT_EQ(positions->Value(1), 1);
+            EXPECT_EQ(positions->Value(2), 4);
+            EXPECT_EQ(positions->Value(3), 5);
+        } else {
+            for (int i = 0; i < 4; ++i) EXPECT_EQ(positions->Value(i), 16 + i);
+            const auto calls_before = observed->calls;
+            const auto rows_before = observed->rows.size();
+            options.max_scan_rows = 1;
+            auto stopped = Scan(offsets, "timeout.*end");
+            ASSERT_NE(stopped, nullptr);
+            EXPECT_EQ(stopped->num_rows(), 0);
+            EXPECT_EQ(observed->calls - calls_before, 1);
+            EXPECT_EQ(observed->rows.size() - rows_before, 16);
+        }
+    }
+}
+
+TEST_P(GrepScanTest, TextReadPipelineAcrossRoutesAndLimits) {
+    if (std::get<0>(GetParam()) || std::get<1>(GetParam()) != DataType::TEXT)
+        GTEST_SKIP() << "sealed TEXT only";
+
+    for (int mode : {0, 1, 2, 3, 4}) {
+        // No index; non-prunable pattern; limit == batch_size; limit > batch_size.
+        // The last mode uses NGRAM with limit < batch_size.
+        SCOPED_TRACE(mode);
+        std::vector<std::string> texts(96, std::string(80, 'x') + " timeout");
+        const std::vector<bool> valid(texts.size(), true);
+        LoadLobText(texts, valid);
+        std::shared_ptr<NgramProbe> probe;
+        if (mode != 0)
+            probe = AttachNgram(texts, valid);
+        auto cached = GetGlobalTextColumnCache().GetOrCreateReader(
+            lob_files->Path() + "/lobs",
+            std::make_shared<arrow::fs::LocalFileSystem>(),
+            std::make_shared<const milvus_storage::api::Properties>());
+        auto original = cached->reader;
+        auto observed = std::make_shared<LookaheadLobReader>(original);
+        observed->Release();
+        cached->reader = observed;
+        auto restore =
+            folly::makeGuard([&] { cached->reader = std::move(original); });
+        options.batch_size = 16;
+        options.limit = mode == 2 ? 16 : mode == 3 ? 17 : 3;
+        std::vector<int64_t> offsets(texts.size());
+        std::iota(offsets.begin(), offsets.end(), 0);
+        auto result = Scan(offsets, mode == 1 ? "^" : "timeout");
+        ASSERT_NE(result, nullptr);
+        EXPECT_EQ(result->num_rows(), options.limit);
+        EXPECT_EQ(observed->calls, mode == 3 ? 6 : 2);
+        EXPECT_EQ(observed->rows.size(), mode == 3 ? 96 : 32);
+        if (probe)
+            EXPECT_EQ(probe->queries, mode >= 2 ? 1 : 0);
+    }
+}
+
+TEST_P(GrepScanTest, SmallLimitExpandsLookaheadOnZeroMatch) {
+    if (std::get<0>(GetParam()) || std::get<1>(GetParam()) != DataType::TEXT)
+        GTEST_SKIP() << "sealed TEXT async reads";
+
+    std::vector<std::string> texts;
+    for (int i = 0; i < 12; ++i) {
+        texts.push_back(std::string(4096, 'x') +
+                        (i >= 6 ? "\ntimeout" : "\nquiet"));
+    }
+    std::vector<int64_t> offsets(texts.size());
+    std::iota(offsets.begin(), offsets.end(), 0);
+    for (bool indexed : {false, true}) {
+        SCOPED_TRACE(indexed);
+        LoadLobText(texts, std::vector<bool>(texts.size(), true));
+        if (indexed)
+            AttachNgram(texts, std::vector<bool>(texts.size(), true));
+
+        options.batch_size = 2;
+        options.limit = 2;
+        auto result = Scan(offsets);
+        ASSERT_NE(result, nullptr);
+        ASSERT_EQ(result->num_rows(), 2);
+        auto positions =
+            std::static_pointer_cast<arrow::Int64Array>(result->column(0));
+        EXPECT_EQ(positions->Value(0), 6);
+        EXPECT_EQ(positions->Value(1), 7);
+    }
 }
 
 TEST_P(GrepScanTest, FileTextFailureStillOccursDuringPrefetch) {
@@ -1802,6 +2640,20 @@ TEST_P(GrepScanTest, FileTextFailureStillOccursDuringPrefetch) {
     Scan({0, 1}, "timeout", expected_error);
     options.batch_size = 1;
     ASSERT_NE(Scan({0, 1}), nullptr);
+    AttachNgram({"timeout", "timeout"}, {true, true});
+    // The failed speculative candidate is ignored after either stopping rule,
+    // but propagates with the same code when its batch is actually needed.
+    ASSERT_NE(Scan({0, 1}), nullptr);
+    options.limit = 100;
+    options.max_scan_rows = 1;
+    ASSERT_NE(Scan({0, 1}), nullptr);
+    options.max_scan_rows = 0;
+    Scan({0, 1}, "timeout", expected_error);
+    options.batch_size = 2;
+    options.limit = 1;
+    // A bad LOB in the consumed batch fails even if an earlier inline row
+    // would satisfy the result limit. Only unconsumed batches are ignored.
+    Scan({0, 1}, "timeout", expected_error);
     // Null LOB references must not cause file reads.
     Load(stored, {true, false}, {}, false);
     options.batch_size = 2;
@@ -1918,17 +2770,189 @@ TEST_P(GrepScanTest, CancellationDuringExecution) {
     std::vector<int64_t> offsets(20000);
     std::iota(offsets.begin(), offsets.end(), 0);
     folly::CancellationSource source;
-    std::thread cancel([&] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        source.requestCancellation();
+    int batches = 0;
+    auto previous = milvus::grep::SetSegmentGrepBatchObserverForTesting([&] {
+        if (++batches == 2) {
+            source.requestCancellation();
+        }
+    });
+    auto restore = folly::makeGuard([&] {
+        milvus::grep::SetSegmentGrepBatchObserverForTesting(
+            std::move(previous));
     });
     Scan(offsets, "timeout", FollyCancel, &source);
-    cancel.join();
+    EXPECT_EQ(batches, 2);
 }
 
-TEST_P(GrepScanTest, PersistedInvalidUtf8IsSystemError) {
-    Load({std::string("\xff", 1)}, {true});
+TEST_P(GrepScanTest, OnlyReturnedDetailsRequireValidUtf8) {
+    Load({"bad\xff\ntimeout", "bad\xff timeout"}, {true, true});
+    auto normal = Scan({0});
+    ASSERT_NE(normal, nullptr);
+    ASSERT_EQ(normal->num_rows(), 1);
+    auto lines = nlohmann::json::parse(
+        std::static_pointer_cast<arrow::BinaryArray>(normal->column(1))
+            ->GetString(0))["items"];
+    ASSERT_EQ(lines.size(), 1);
+    EXPECT_EQ(lines[0]["text"], "timeout");
+    EXPECT_EQ(lines[0]["absolute_offset"], 5);
+    auto miss = Scan({0, 1}, "absent");
+    ASSERT_NE(miss, nullptr);
+    EXPECT_EQ(miss->num_rows(), 0);
+    Scan({0, 1}, "timeout", DataFormatBroken);
+    options.before_context = 1;
     Scan({0}, "timeout", DataFormatBroken);
+    for (uint32_t mode : {1u, 2u}) {
+        options.result_mode = mode;
+        auto summary = Scan({0, 1});
+        ASSERT_NE(summary, nullptr);
+        ASSERT_EQ(summary->num_rows(), 2);
+        auto values =
+            std::static_pointer_cast<arrow::BinaryArray>(summary->column(1));
+        EXPECT_EQ(values->GetString(1), mode == 1 ? R"({"count":1})" : "{}");
+    }
 }
 }  // namespace
 }  // namespace milvus::segcore
+
+namespace milvus::grep {
+TEST(GrepBatchReader, StartsCurrentAndFiveReadAheadBatchesInOrder) {
+    std::array<folly::Promise<int>, 6> promises;
+    std::promise<void> started;
+    size_t submissions = 0;
+    GrepBatchReader<int> reader(
+        [&]() -> std::optional<GrepBatchReader<int>::SubmittedBatch> {
+            if (submissions == promises.size())
+                return std::nullopt;
+            const auto index = submissions++;
+            return GrepBatchReader<int>::SubmittedBatch{
+                folly::makeSemiFuture().deferValue([&, index](folly::Unit) {
+                    auto future = promises[index].getSemiFuture();
+                    if (index == 5)
+                        started.set_value();
+                    return future;
+                }),
+                true};
+        });
+    auto next = std::async(std::launch::async, [&] { return reader.Next(); });
+    const auto status = started.get_future().wait_for(std::chrono::seconds(5));
+    for (int i = 5; i >= 0; --i) promises[i].setValue(i);
+    EXPECT_EQ(status, std::future_status::ready);
+    EXPECT_EQ(next.get(), 0);
+    for (int i = 1; i < 6; ++i) EXPECT_EQ(reader.Next(), i);
+    EXPECT_FALSE(reader.Next());
+}
+
+TEST(GrepBatchReader, CapsLookaheadAtFiveBatches) {
+    for (size_t budget : {size_t{6}, std::numeric_limits<size_t>::max()}) {
+        SCOPED_TRACE(budget);
+        int submissions = 0;
+        GrepBatchReader<int> reader(
+            [&]() -> std::optional<GrepBatchReader<int>::SubmittedBatch> {
+                if (submissions == 10)
+                    return std::nullopt;
+                return GrepBatchReader<int>::SubmittedBatch{
+                    folly::makeSemiFuture(submissions++), true};
+            });
+        EXPECT_EQ(reader.Next(budget), 0);
+        EXPECT_EQ(submissions, 6);
+        EXPECT_EQ(reader.Next(budget), 1);
+        EXPECT_EQ(submissions, 7);
+    }
+}
+
+TEST(GrepBatchReader, DefersSpeculativeFailureAndPreservesTypedErrors) {
+    for (bool consume : {false, true}) {
+        int submissions = 0;
+        GrepBatchReader<int> reader(
+            [&]() -> std::optional<GrepBatchReader<int>::SubmittedBatch> {
+                if (++submissions == 1)
+                    return GrepBatchReader<int>::SubmittedBatch{
+                        folly::makeSemiFuture(1), true};
+                throw SegcoreError(ErrorCode::StorageTransientError,
+                                   "injected timeout");
+            });
+        EXPECT_EQ(reader.Next(), 1);
+        if (consume) {
+            try {
+                reader.Next();
+                FAIL() << "expected storage failure";
+            } catch (const SegcoreError& e) {
+                EXPECT_EQ(e.get_error_code(), ErrorCode::StorageTransientError);
+            }
+        }
+        EXPECT_NO_THROW(reader.Close());
+        EXPECT_FALSE(reader.Next());
+    }
+}
+
+TEST(GrepBatchReader, CloseDrainsOutstandingRead) {
+    folly::Promise<int> pending;
+    int submissions = 0;
+    GrepBatchReader<int> reader(
+        [&]() -> std::optional<GrepBatchReader<int>::SubmittedBatch> {
+            if (submissions == 2)
+                return std::nullopt;
+            if (++submissions == 1)
+                return GrepBatchReader<int>::SubmittedBatch{
+                    folly::makeSemiFuture(1), true};
+            return GrepBatchReader<int>::SubmittedBatch{pending.getSemiFuture(),
+                                                        true};
+        });
+    EXPECT_EQ(reader.Next(), 1);
+    std::promise<void> entering;
+    auto close = std::async(std::launch::async, [&] {
+        entering.set_value();
+        reader.Close();
+    });
+    entering.get_future().wait();
+    EXPECT_EQ(close.wait_for(std::chrono::milliseconds(20)),
+              std::future_status::timeout);
+    pending.setException(
+        SegcoreError(ErrorCode::FollyCancel, "injected cancel"));
+    close.get();
+    EXPECT_FALSE(reader.Next());
+    EXPECT_EQ(submissions, 2);
+}
+
+TEST(GrepBatchReader, StopsLookaheadWhenBatchDisallowsMore) {
+    int submissions = 0;
+    GrepBatchReader<int> reader(
+        [&]() -> std::optional<GrepBatchReader<int>::SubmittedBatch> {
+            if (submissions == 3)
+                return std::nullopt;
+            const int value = submissions++;
+            return GrepBatchReader<int>::SubmittedBatch{
+                folly::makeSemiFuture(value), false};
+        });
+    EXPECT_EQ(reader.Next(), 0);
+    EXPECT_EQ(submissions, 1);
+    EXPECT_EQ(reader.Next(), 1);
+    EXPECT_EQ(submissions, 2);
+    EXPECT_EQ(reader.Next(), 2);
+    EXPECT_EQ(submissions, 3);
+    EXPECT_FALSE(reader.Next());
+}
+
+TEST(GrepBatchReader, RespectsDynamicPrefetchBudget) {
+    int submissions = 0;
+    GrepBatchReader<int> reader(
+        [&]() -> std::optional<GrepBatchReader<int>::SubmittedBatch> {
+            if (submissions == 6)
+                return std::nullopt;
+            const int value = submissions++;
+            return GrepBatchReader<int>::SubmittedBatch{
+                folly::makeSemiFuture(value), true};
+        });
+    EXPECT_EQ(reader.Next(1), 0);
+    EXPECT_EQ(submissions, 2);
+    EXPECT_EQ(reader.Next(0), 1);
+    EXPECT_EQ(submissions, 2);
+    EXPECT_EQ(reader.Next(0), 2);
+    EXPECT_EQ(submissions, 3);
+    EXPECT_EQ(reader.Next(5), 3);
+    EXPECT_EQ(submissions, 6);
+    EXPECT_EQ(reader.Next(), 4);
+    EXPECT_EQ(reader.Next(), 5);
+    EXPECT_FALSE(reader.Next());
+}
+}  // namespace milvus::grep

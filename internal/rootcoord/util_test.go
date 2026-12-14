@@ -33,7 +33,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/pkg/v3/common"
-	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -47,42 +47,6 @@ func TestCheckTimeTickLagExceededUsesConnectedDataNodeMetrics(t *testing.T) {
 		Return([]metricsinfo.DataNodeInfos{}, nil).Once()
 
 	require.NoError(t, CheckTimeTickLagExceeded(context.Background(), mixCoord, time.Second))
-}
-
-func Test_EncodeMsgPositions(t *testing.T) {
-	mp := &msgstream.MsgPosition{
-		ChannelName: "test",
-		MsgID:       []byte{1, 2, 3},
-	}
-
-	str, err := EncodeMsgPositions([]*msgstream.MsgPosition{})
-	assert.Empty(t, str)
-	assert.NoError(t, err)
-
-	mps := []*msgstream.MsgPosition{mp}
-	str, err = EncodeMsgPositions(mps)
-	assert.NotEmpty(t, str)
-	assert.NoError(t, err)
-}
-
-func Test_DecodeMsgPositions(t *testing.T) {
-	mp := &msgstream.MsgPosition{
-		ChannelName: "test",
-		MsgID:       []byte{1, 2, 3},
-	}
-
-	str, err := EncodeMsgPositions([]*msgstream.MsgPosition{mp})
-	assert.NoError(t, err)
-
-	mpOut := make([]*msgstream.MsgPosition, 1)
-	err = DecodeMsgPositions(str, &mpOut)
-	assert.NoError(t, err)
-
-	err = DecodeMsgPositions("", &mpOut)
-	assert.NoError(t, err)
-
-	err = DecodeMsgPositions("null", &mpOut)
-	assert.NoError(t, err)
 }
 
 func Test_getTravelTs(t *testing.T) {
@@ -1031,4 +995,25 @@ func TestValidateLocalFormat(t *testing.T) {
 			assert.ErrorContains(t, err, test.errorText)
 		})
 	}
+}
+
+func TestCheckFieldSchemaValidatesEveryGeometryDefault(t *testing.T) {
+	field := func(name, wkt string) *schemapb.FieldSchema {
+		return &schemapb.FieldSchema{
+			Name: name, DataType: schemapb.DataType_Geometry, Nullable: true,
+			DefaultValue: &schemapb.ValueField{Data: &schemapb.ValueField_StringData{StringData: wkt}},
+		}
+	}
+	first := field("first", "POINT (1 1)")
+	require.NoError(t, checkFieldSchema([]*schemapb.FieldSchema{first, field("second", "MULTIPOINT Z EMPTY")}))
+	err := checkFieldSchema([]*schemapb.FieldSchema{first, field("second", "invalid WKT")})
+	require.ErrorContains(t, err, "invalid default value for geometry field")
+
+	emptyDefault := &schemapb.FieldSchema{
+		Name: "trailing_scalar", DataType: schemapb.DataType_Int32, Nullable: true,
+		DefaultValue: &schemapb.ValueField{},
+	}
+	err = checkFieldSchema([]*schemapb.FieldSchema{first, emptyDefault})
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.ErrorContains(t, err, "unsupported or empty default value for field trailing_scalar")
 }

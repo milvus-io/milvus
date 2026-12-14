@@ -39,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	walpoint "github.com/milvus-io/milvus/internal/streamingnode/server/wal/failpoint"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	upsertfixture "github.com/milvus-io/milvus/pkg/v3/streaming/util/message/testutils"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/tests/integration/cluster"
@@ -165,6 +166,22 @@ func (s *UpsertWALCDCSuite) TestReplicationAndSwitchover() {
 	s.assertRows(ctx, c, 11, 1, 0)
 	s.assertRows(ctx, c, 11, 2, 1)
 	s.replicatedRows(ctx, target.MilvusClient, c, 1, 2)
+	// The public partial update produces one autocommit CAS Upsert. The
+	// secondary applies the primary's decided effects without checking its
+	// source term or read timestamp against the secondary's local history.
+	fields := upsertfixture.Insert(message.MustAsMutableUpsertMessageV2(c.upsert(11, 21)).MustBody()).GetFieldsData()
+	for _, column := range fields {
+		for _, field := range c.schema.GetFields() {
+			if column.GetFieldId() == field.GetFieldID() {
+				column.FieldName = field.GetName()
+			}
+		}
+	}
+	updated, err := s.Cluster.MilvusClient.Upsert(ctx, &milvuspb.UpsertRequest{
+		CollectionName: c.name, NumRows: 1, FieldsData: fields, PartialUpdate: true,
+	})
+	s.Require().NoError(merr.CheckRPCCall(updated, err))
+	s.replicatedRows(ctx, target.MilvusClient, c, 2, 21)
 	targetNodes := target.GetAllStreamingNodes()
 	s.Require().Len(targetNodes, 1)
 	prefixDir := s.T().TempDir()
@@ -193,7 +210,7 @@ func (s *UpsertWALCDCSuite) TestReplicationAndSwitchover() {
 	_ = targetNodes[0].Kill()
 	s.Require().NoError(os.Remove(targetControl))
 	target.AddStreamingNode()
-	s.replicatedRows(ctx, target.MilvusClient, c, 2, 3)
+	s.replicatedRows(ctx, target.MilvusClient, c, 21, 3)
 	// Stop the sender after the next receiving body becomes durable. Local Flush
 	// must abort that prefix, and replay must rebuild it from Begin after resume.
 	targetNodes = target.GetAllStreamingNodes()

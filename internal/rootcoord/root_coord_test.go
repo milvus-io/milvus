@@ -55,6 +55,7 @@ import (
 	kvfactory "github.com/milvus-io/milvus/internal/util/dependency/kv"
 	"github.com/milvus-io/milvus/internal/util/proxyutil"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	balancercache "github.com/milvus-io/milvus/internal/views/coord/balancer/cache"
 	"github.com/milvus-io/milvus/internal/views/coord/coordview"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
@@ -86,6 +87,48 @@ func TestMain(m *testing.M) {
 	rand.Seed(time.Now().UnixNano())
 	code := m.Run()
 	os.Exit(code)
+}
+
+func TestCoreInitWithEtcd(t *testing.T) {
+	// This fresh metadata store has no schema broadcasts to recover.
+	pending := mockey.Mock(broadcast.GetPendingSchemaFileResources).Return(nil).Build()
+	defer pending.UnPatch()
+	client := newIsolatedEtcdClient(t)
+	storageType := Params.CommonCfg.StorageType.SwapTempValue("local")
+	defer Params.CommonCfg.StorageType.SwapTempValue(storageType)
+	path := Params.LocalStorageCfg.Path.SwapTempValue(t.TempDir())
+	defer Params.LocalStorageCfg.Path.SwapTempValue(path)
+
+	core, err := NewCore(t.Context())
+	require.NoError(t, err)
+	defer core.cancel()
+	core.SetEtcdClient(client)
+	require.NoError(t, core.Init())
+	require.NotNil(t, core.scheduler)
+	require.NotNil(t, core.storage)
+	_, err = core.CollectionSource()
+	require.NoError(t, err)
+}
+
+func TestCoreInitStopsBeforeScheduling(t *testing.T) {
+	for failure, name := range []string{"ID allocator", "TSO allocator", "metadata"} {
+		t.Run(name, func(t *testing.T) {
+			core, err := NewCore(t.Context())
+			require.NoError(t, err)
+			defer core.cancel()
+			mockey.PatchConvey("propagate startup failure", t, func() {
+				for i, step := range []func(*Core, context.Context) error{(*Core).initIDAllocator, (*Core).initTSOAllocator, (*Core).initMetaTable} {
+					if i == failure {
+						mockey.Mock(step).Return(context.DeadlineExceeded).Build()
+						break
+					}
+					mockey.Mock(step).Return(nil).Build()
+				}
+				require.ErrorIs(t, core.initInternal(), context.DeadlineExceeded)
+				require.Nil(t, core.scheduler)
+			})
+		})
+	}
 }
 
 func TestIsCollectionDropped(t *testing.T) {
@@ -263,20 +306,22 @@ func initStreamingSystemAndCore(t *testing.T) *Core {
 	})
 
 	wal := mock_streaming.NewMockWALAccesser(t)
-	wal.EXPECT().ControlChannel().Return(funcutil.GetControlChannel("by-dev-rootcoord-dml_0")).Maybe()
 	streaming.SetWALForTest(wal)
 
+	controlChannel := funcutil.GetControlChannel("by-dev-rootcoord-dml_0")
+	lookup := mockey.Mock(cchannel.Get).Return(controlChannel, nil).Build()
+	t.Cleanup(func() { lookup.UnPatch() })
 	core.session = sessionutil.NewSessionWithEtcd(t.Context(), path, kv)
 	var timeTickMu sync.Mutex
 	var lastTimeTick uint64
 	bapi := mock_broadcaster.NewMockBroadcastAPI(t)
 	bapi.EXPECT().Broadcast(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, msg message.BroadcastMutableMessage) (*types.BroadcastAppendResult, error) {
 		if msg.MessageType() == message.MessageTypeAlterCollection {
-			require.True(t, msg.BroadcastHeader().AckSyncUp, "schema updates must reach SN history before cache invalidation")
+			require.Equal(t, message.BroadcastAckModeSyncUp, msg.BroadcastHeader().AckMode, "schema updates must reach SN history before cache invalidation")
 		}
 		// Stamp the header the way the real broadcaster does, control channel included.
 		msg = msg.OverwriteBroadcastHeader(1)
-		msg = message.WithBroadcastControlChannel(msg, streaming.WAL().ControlChannel())
+		msg = message.WithBroadcastControlChannel(msg, controlChannel)
 		// A WAL assigns strictly increasing time ticks. Two broadcasts in the same
 		// millisecond would otherwise share one, and the second ALTER is then
 		// taken for a replay of the first and skipped.
@@ -335,7 +380,6 @@ func initStreamingSystemAndCore(t *testing.T) *Core {
 		}
 		return vchannels, nil
 	}).Maybe()
-	b.EXPECT().WaitUntilWALbasedDDLReady(mock.Anything).Return(nil).Maybe()
 	b.EXPECT().WaitUntilSchemaDropReady(mock.Anything).Return(nil).Maybe()
 	b.EXPECT().WatchChannelAssignments(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, callback balancer.WatchChannelAssignmentsCallback) error {
 		<-ctx.Done()
@@ -1038,7 +1082,6 @@ func TestRootCoord_AllocID(t *testing.T) {
 }
 
 func TestRootCoord_UpdateChannelTimeTick(t *testing.T) {
-	useStreamingBootstrap(t)
 	t.Run("not healthy", func(t *testing.T) {
 		ctx := context.Background()
 		c := newTestCore(withAbnormalCode())
@@ -1055,14 +1098,9 @@ func TestRootCoord_UpdateChannelTimeTick(t *testing.T) {
 		assert.NotEqual(t, commonpb.ErrorCode_Success, resp.GetErrorCode())
 	})
 
-	t.Run("invalid msg", func(t *testing.T) {
-		defer cleanTestEnv()
-
-		ticker := newRocksMqTtSynchronizer()
-
+	t.Run("legacy channel payload is ignored", func(t *testing.T) {
 		ctx := context.Background()
-		c := newTestCore(withHealthyCode(),
-			withTtSynchronizer(ticker))
+		c := newTestCore(withHealthyCode())
 
 		// the length of channel names & timestamps mismatch.
 		resp, err := c.UpdateChannelTimeTick(ctx, &internalpb.ChannelTimeTickMsg{
@@ -1073,22 +1111,16 @@ func TestRootCoord_UpdateChannelTimeTick(t *testing.T) {
 			Timestamps:   []uint64{},
 		})
 		assert.NoError(t, err)
-		assert.NotEqual(t, commonpb.ErrorCode_Success, resp.GetErrorCode())
+		assert.Equal(t, commonpb.ErrorCode_Success, resp.GetErrorCode())
 	})
 
 	t.Run("normal case", func(t *testing.T) {
-		defer cleanTestEnv()
-
 		source := int64(20220824)
 		ts := Timestamp(100)
 		defaultTs := Timestamp(101)
 
-		ticker := newRocksMqTtSynchronizer()
-		ticker.addSession(&sessionutil.Session{SessionRaw: sessionutil.SessionRaw{ServerID: source}})
-
 		ctx := context.Background()
-		c := newTestCore(withHealthyCode(),
-			withTtSynchronizer(ticker))
+		c := newTestCore(withHealthyCode())
 
 		resp, err := c.UpdateChannelTimeTick(ctx, &internalpb.ChannelTimeTickMsg{
 			Base: &commonpb.MsgBase{
@@ -1373,68 +1405,6 @@ func TestCore_Rbac(t *testing.T) {
 		assert.NoError(t, err)
 		assert.NotEqual(t, commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
 	}
-}
-
-func TestCore_sendMinDdlTsAsTt(t *testing.T) {
-	useStreamingBootstrap(t)
-	ticker := newRocksMqTtSynchronizer()
-	ddlManager := newMockDdlTsLockManager()
-	ddlManager.GetMinDdlTsFunc = func() Timestamp {
-		return 100
-	}
-	sched := newMockScheduler()
-	sched.GetMinDdlTsFunc = func() Timestamp {
-		return 100
-	}
-	c := newTestCore(
-		withTtSynchronizer(ticker),
-		withDdlTsLockManager(ddlManager),
-		withScheduler(sched))
-
-	c.UpdateStateCode(commonpb.StateCode_Healthy)
-
-	c.sendMinDdlTsAsTt() // no session.
-	ticker.addSession(&sessionutil.Session{SessionRaw: sessionutil.SessionRaw{ServerID: TestRootCoordID}})
-	c.sendMinDdlTsAsTt()
-	sched.GetMinDdlTsFunc = func() Timestamp {
-		return typeutil.ZeroTimestamp
-	}
-	c.sendMinDdlTsAsTt() // zero ts
-	sched.GetMinDdlTsFunc = func() Timestamp {
-		return typeutil.MaxTimestamp
-	}
-	ddlManager.GetMinDdlTsFunc = func() Timestamp {
-		return typeutil.MaxTimestamp
-	}
-	c.sendMinDdlTsAsTt()
-}
-
-func TestCore_startTimeTickLoop(t *testing.T) {
-	useStreamingBootstrap(t)
-	ticker := newRocksMqTtSynchronizer()
-	ticker.addSession(&sessionutil.Session{SessionRaw: sessionutil.SessionRaw{ServerID: TestRootCoordID}})
-	ddlManager := newMockDdlTsLockManager()
-	ddlManager.GetMinDdlTsFunc = func() Timestamp {
-		return 100
-	}
-	sched := newMockScheduler()
-	sched.GetMinDdlTsFunc = func() Timestamp {
-		return 100
-	}
-	c := newTestCore(
-		withTtSynchronizer(ticker),
-		withDdlTsLockManager(ddlManager),
-		withScheduler(sched))
-	ctx, cancel := context.WithCancel(context.Background())
-	c.ctx = ctx
-	paramtable.Get().Save(Params.ProxyCfg.TimeTickInterval.Key, "1")
-	c.wg.Add(1)
-	c.UpdateStateCode(commonpb.StateCode_Initializing)
-	go c.startTimeTickLoop()
-
-	time.Sleep(time.Millisecond * 4)
-	cancel()
-	c.wg.Wait()
 }
 
 // make sure the main functions work well when EnableActiveStandby=true
@@ -2049,6 +2019,7 @@ func TestRootCoord_ServerExist(t *testing.T) {
 }
 
 func TestRootCoord_AddFileResource(t *testing.T) {
+	const defaultMaxFileSize int64 = 256 * 1024 * 1024
 	oldRoot := Params.CommonCfg.FileResourceAllowedPath.SwapTempValue("/path")
 	t.Cleanup(func() { Params.CommonCfg.FileResourceAllowedPath.SwapTempValue(oldRoot) })
 	t.Run("not healthy", func(t *testing.T) {
@@ -2111,11 +2082,12 @@ func TestRootCoord_AddFileResource(t *testing.T) {
 		assert.NotEqual(t, commonpb.ErrorCode_Success, resp.GetErrorCode())
 	})
 
-	t.Run("zero size limit uses safe default", func(t *testing.T) {
+	t.Run("zero size limit accepts files above the default", func(t *testing.T) {
 		Params.Save(Params.CommonCfg.FileResourceMaxFileSize.Key, "0")
 		defer Params.Reset(Params.CommonCfg.FileResourceMaxFileSize.Key)
 
 		storageMock := mock_storage.NewMockChunkManager(t)
+		storageMock.EXPECT().Size(mock.Anything, "/path/to/file").Return(defaultMaxFileSize+1, nil).Once()
 
 		tsoAllocator := newMockTsoAllocator()
 		tsoAllocator.GenerateTSOF = func(count uint32) (uint64, error) {
@@ -2135,12 +2107,9 @@ func TestRootCoord_AddFileResource(t *testing.T) {
 		assert.Equal(t, commonpb.ErrorCode_Success, resp.GetErrorCode())
 	})
 
-	t.Run("file size at limit", func(t *testing.T) {
-		Params.Save(Params.CommonCfg.FileResourceMaxFileSize.Key, "100")
-		defer Params.Reset(Params.CommonCfg.FileResourceMaxFileSize.Key)
-
+	t.Run("file size at default limit", func(t *testing.T) {
 		storageMock := mock_storage.NewMockChunkManager(t)
-		storageMock.EXPECT().Size(mock.Anything, mock.Anything).Return(int64(100), nil)
+		storageMock.EXPECT().Size(mock.Anything, mock.Anything).Return(defaultMaxFileSize, nil)
 
 		tsoAllocator := newMockTsoAllocator()
 		tsoAllocator.GenerateTSOF = func(count uint32) (uint64, error) {
@@ -2161,12 +2130,9 @@ func TestRootCoord_AddFileResource(t *testing.T) {
 		assert.Equal(t, commonpb.ErrorCode_Success, resp.GetErrorCode())
 	})
 
-	t.Run("file size exceeds limit", func(t *testing.T) {
-		Params.Save(Params.CommonCfg.FileResourceMaxFileSize.Key, "100")
-		defer Params.Reset(Params.CommonCfg.FileResourceMaxFileSize.Key)
-
+	t.Run("file size exceeds default limit", func(t *testing.T) {
 		storageMock := mock_storage.NewMockChunkManager(t)
-		storageMock.EXPECT().Size(mock.Anything, mock.Anything).Return(int64(101), nil)
+		storageMock.EXPECT().Size(mock.Anything, mock.Anything).Return(defaultMaxFileSize+1, nil)
 
 		meta := mockrootcoord.NewIMetaTable(t)
 		meta.EXPECT().FindFileResource(mock.Anything, mock.Anything).Return(nil)
@@ -2255,7 +2221,7 @@ func TestRootCoord_AddFileResource(t *testing.T) {
 	})
 
 	t.Run("negative file size", func(t *testing.T) {
-		Params.Save(Params.CommonCfg.FileResourceMaxFileSize.Key, "100")
+		Params.Save(Params.CommonCfg.FileResourceMaxFileSize.Key, "0")
 		defer Params.Reset(Params.CommonCfg.FileResourceMaxFileSize.Key)
 
 		storageMock := mock_storage.NewMockChunkManager(t)

@@ -35,6 +35,7 @@ import (
 	importcommon "github.com/milvus-io/milvus/internal/util/importutilv2/common"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -692,7 +693,7 @@ func multiReadWithRetry(ctx context.Context, cm storage.ChunkManager, attempts u
 		if e == nil {
 			return false, nil
 		}
-		e = storage.ToMilvusIoError(representative, e)
+		e = objectstorage.ToMilvusIoError(representative, e)
 		if merr.IsNonRetryableErr(e) {
 			return false, e
 		}
