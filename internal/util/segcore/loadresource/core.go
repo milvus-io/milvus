@@ -129,7 +129,7 @@ func MarshalResourceEstimateRequest(ctx context.Context, schemas []*schemapb.Col
 				mlog.Info(ctx, "skip index for dropped field", mlog.Int64("fieldID", index.GetFieldID()), mlog.String("name", schema.GetName()))
 				continue
 			}
-			info, err := buildCLoadIndexInfo(field, loadInfo, index)
+			info, err := buildCLoadIndexInfo(field, index)
 			if err != nil {
 				return nil, merr.Wrapf(err, "prepare index resource estimate, collection %d, segment %d, indexBuildID %d", loadInfo.GetCollectionID(), loadInfo.GetSegmentID(), index.GetBuildID())
 			}

@@ -55,10 +55,13 @@ func TestResourceEstimateRequestUsesIndexArtifact(t *testing.T) {
 	require.NoError(t, err)
 	var request cgopb.BatchLoadResourceRequest
 	require.NoError(t, proto.Unmarshal(serialized, &request))
-	require.Len(t, request.GetSegments()[0].GetIndexes(), 2)
-	require.EqualValues(t, 1, request.GetSegments()[0].GetIndexes()[0].GetIndexID())
-	require.Empty(t, request.GetSegments()[0].GetIndexes()[0].GetIndexFiles())
-	require.EqualValues(t, 3, request.GetSegments()[0].GetIndexes()[1].GetIndexID())
+	indexes := request.GetSegments()[0].GetIndexes()
+	require.Len(t, indexes, 2)
+	require.EqualValues(t, 100, indexes[0].GetField().GetFieldID())
+	require.EqualValues(t, 102, indexes[1].GetField().GetFieldID())
+	require.Empty(t, indexes[0].GetIndexFiles())
+	require.Empty(t, indexes[1].GetIndexFiles())
+	require.Equal(t, []string{"legacy"}, info.IndexInfos[2].GetIndexFilePaths())
 }
 
 func TestEstimateTantivyValidityBitmapBytesWordAligned(t *testing.T) {
@@ -422,7 +425,7 @@ func TestIndexEstimatePreservesCAGRAAdaptForCPU(t *testing.T) {
 		},
 	}
 
-	info, err := buildCLoadIndexInfo(schema.Fields[1], loadInfo, loadInfo.IndexInfos[0])
+	info, err := buildCLoadIndexInfo(schema.Fields[1], loadInfo.IndexInfos[0])
 	require.NoError(t, err)
 	require.Equal(t, metric.L2, info.GetIndexParams()[common.MetricTypeKey])
 	require.Equal(t, "true", info.GetIndexParams()["adapt_for_cpu"])

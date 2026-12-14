@@ -1354,7 +1354,7 @@ func estimatePlanGPUResources(ctx context.Context, schema *schemapb.CollectionSc
 		if err != nil {
 			continue
 		} // Dropped fields are not loaded.
-		usage, err := loadresource.EstimateIndexLoadResource(ctx, field, info, index)
+		usage, err := loadresource.EstimateIndexLoadResource(ctx, field, index)
 		if err != nil {
 			return nil, err
 		}
