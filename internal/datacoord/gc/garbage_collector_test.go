@@ -2929,8 +2929,8 @@ func TestGarbageCollector_recycleDroppedSegments_NoIndexCollection(t *testing.T)
 			handler.EXPECT().ListLoadedSegments(mock.Anything).Return(nil, nil).Once()
 
 			recycled := make([]int64, 0, 1)
-			mockRecycle := mockey.Mock((*GarbageCollector).RecycleDroppedSegment).
-				To(func(_ *GarbageCollector, _ context.Context, _ *packed.ManifestIOContext, segmentID int64) {
+			mockRecycle := mockey.Mock((*GarbageCollector).recycleDroppedSegment).
+				To(func(_ *GarbageCollector, _ context.Context, _ *packed.ManifestIOContext, segmentID int64, _ l0Frontiers) {
 					recycled = append(recycled, segmentID)
 				}).Build()
 			defer mockRecycle.UnPatch()
@@ -2993,8 +2993,8 @@ func TestGarbageCollector_recycleDroppedSegments_LoadedSegments(t *testing.T) {
 			handler.EXPECT().ListLoadedSegments(mock.Anything).Return(test.loaded, test.err).Once()
 
 			var recycled []int64
-			mockRecycle := mockey.Mock((*GarbageCollector).RecycleDroppedSegment).
-				To(func(_ *GarbageCollector, _ context.Context, _ *packed.ManifestIOContext, segmentID int64) {
+			mockRecycle := mockey.Mock((*GarbageCollector).recycleDroppedSegment).
+				To(func(_ *GarbageCollector, _ context.Context, _ *packed.ManifestIOContext, segmentID int64, _ l0Frontiers) {
 					recycled = append(recycled, segmentID)
 				}).Build()
 			defer mockRecycle.UnPatch()

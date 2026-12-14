@@ -505,17 +505,8 @@ func (sm *Manager) CreateSnapshotWithID(
 	// the freshly-created snapshot immediately broken.
 	collectionGC, orphanGC := sm.snapshotMeta.SetSnapshotPending(collectionID)
 	defer sm.snapshotMeta.ClearSnapshotPending(collectionID)
-	for _, drained := range [...]<-chan struct{}{collectionGC, orphanGC} {
-		if drained == nil {
-			continue
-		}
-		select {
-		case <-ctx.Done():
-		case <-drained:
-		}
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
+	if err := waitForSnapshotFiles(ctx, collectionGC, orphanGC); err != nil {
+		return 0, err
 	}
 
 	// Allocate snapshot ID

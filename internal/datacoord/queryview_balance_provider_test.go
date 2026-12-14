@@ -16,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -163,17 +164,17 @@ func TestBroadcastDataViewsProtectExactVersionThroughGC(t *testing.T) {
 		source := s.BroadcastDataViews()
 		coll := &meta.CollectionInfo{State: etcdpb.CollectionState_CollectionCreating}
 		mockey.Mock((*meta.Meta).GetCollection).Return(coll).Build()
-		_, err = source.Refresh(ctx, 1)
+		_, err = source.Pin(ctx, message.MessageTypeTruncateCollectionV2, 1, nil)
 		require.ErrorIs(t, err, merr.ErrServiceNotReady)
 		coll.State = etcdpb.CollectionState_CollectionCreated
-		pin, err := source.Refresh(ctx, 1)
+		pin, err := source.Pin(ctx, message.MessageTypeTruncateCollectionV2, 1, nil)
 		require.NoError(t, err)
 		version := pin.Version()
 		segments = nil
 		_, err = s.RefreshDataView(ctx, 1)
 		require.NoError(t, err)
 		require.NoError(t, manager.GarbageCollect(ctx, 1, 1))
-		recovered, err := source.Get(ctx, 1, version)
+		recovered, err := source.Pin(ctx, message.MessageTypeTruncateCollectionV2, 1, version)
 		require.NoError(t, err)
 		require.NotNil(t, recovered)
 		pin.Deref()
@@ -181,7 +182,7 @@ func TestBroadcastDataViewsProtectExactVersionThroughGC(t *testing.T) {
 		require.Equal(t, []int64{10}, recovered.DataView().Shards[0].Partitions[0].SegmentIds)
 		recovered.Deref()
 		require.NoError(t, manager.GarbageCollect(ctx, 1, 1))
-		missing, err := source.Get(ctx, 1, version)
+		missing, err := source.Pin(ctx, message.MessageTypeTruncateCollectionV2, 1, version)
 		require.NoError(t, err)
 		require.Nil(t, missing)
 	})

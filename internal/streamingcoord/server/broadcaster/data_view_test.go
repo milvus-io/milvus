@@ -41,7 +41,10 @@ func (r *testDataViewRef) DataView() *viewpb.DataViewOfCollection {
 func (r *testDataViewRef) Deref() { r.source.released++ }
 
 func (a *testViewProvider) source() DataViewSource {
-	return DataViewSource{DataViewRefProvider: a, Refresh: func(_ context.Context, id int64) (qviews.DataViewRef, error) {
+	return DataViewSource{Pin: func(ctx context.Context, _ message.MessageTypeWithVersion, id int64, v *viewpb.DataVersion) (qviews.DataViewRef, error) {
+		if v != nil {
+			return a.Get(ctx, id, v)
+		}
 		a.refreshed = append(a.refreshed, id)
 		a.next++
 		return &testDataViewRef{source: a, version: &viewpb.DataVersion{CompactVersion: a.next}}, nil

@@ -36,12 +36,10 @@ import (
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
-	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
-	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -440,22 +438,23 @@ func TestLOBGCSnapshotHandoff(t *testing.T) {
 	file := path.Join(cm.RootPath(), "insert_log/1/2/lobs/101/_data/a.vx")
 	candidates := []*storage.ChunkObjectInfo{{FilePath: file}}
 	require.NoError(t, cm.Write(ctx, file, []byte("data")))
-	capturing := true
-	released := 0
-	patchGCResourceKeys(t, func(_ context.Context, keys ...message.ResourceKey) (broadcaster.Guard, error) {
-		assert.Equal(t, []message.ResourceKey{message.NewSharedDBNameResourceKey("db"), message.NewExclusiveCollectionNameResourceKey("db", "coll")}, keys)
-		if capturing {
-			return nil, context.DeadlineExceeded
-		}
-		snapshot.InsertTestSnapshot(sm, &datapb.SnapshotInfo{Id: 9, CollectionId: 1, Name: "at-handoff"}, nil, nil)
-		return testResourceGuard(func() { released++ }), nil
-	})
+	release, err := sm.PinSnapshotFiles(ctx, 1)
+	require.NoError(t, err)
 	lob.removeOrphanLOBFiles(ctx, candidates)
 	require.FileExists(t, file)
-	capturing = false
-	lob.removeOrphanLOBFiles(ctx, candidates)
+	occupied := make(chan struct{})
+	pool.Submit(func() (struct{}, error) { <-occupied; return struct{}{}, nil })
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		lob.removeOrphanLOBFiles(ctx, candidates)
+	}()
+	require.Eventually(t, func() bool { return pool.Waiting() > 0 }, time.Second, 5*time.Millisecond)
+	snapshot.InsertTestSnapshot(sm, &datapb.SnapshotInfo{Id: 9, CollectionId: 1, Name: "at-handoff"}, nil, nil)
+	release()
+	close(occupied)
+	<-done
 	require.FileExists(t, file, "snapshot published after scan")
-	require.Equal(t, 1, released)
 
 	// Its snapshot object is unreadable on the next sweep. Other collections
 	// must still reclaim their own unreferenced files.

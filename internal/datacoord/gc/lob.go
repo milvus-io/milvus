@@ -363,7 +363,7 @@ func (lobCtx *lobGCContext) removeOrphanLOBFiles(ctx context.Context, orphanFile
 			continue
 		}
 		future := lobCtx.gc.Option.RemoveObjectPool.Submit(func() (struct{}, error) {
-			ctx, release, ok := lobCtx.gc.beginResourceGC(ctx, collectionID)
+			release, ok := lobCtx.gc.guardIndexGC(collectionID)
 			if !ok {
 				return struct{}{}, nil
 			}

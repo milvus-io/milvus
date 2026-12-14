@@ -26,8 +26,9 @@ func IsBroadcastTaskNotCreated(err error) bool {
 // DataViewSource supplies local refs for business ACKs and exact recovery.
 // CheckMissing decides whether replay can proceed without a collected version.
 type DataViewSource struct {
-	qviews.DataViewRefProvider
-	Refresh      func(context.Context, int64) (qviews.DataViewRef, error)
+	// A nil version requests a fresh publication. Recovery always passes the
+	// checkpoint's exact version. The source owns message-specific ref lifetime.
+	Pin          func(context.Context, message.MessageTypeWithVersion, int64, *viewpb.DataVersion) (qviews.DataViewRef, error)
 	CheckMissing func(context.Context, message.BroadcastMutableMessage, int64, *viewpb.DataVersion) error
 }
 

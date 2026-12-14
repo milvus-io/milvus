@@ -551,6 +551,7 @@ func TestSnapshotL0RetirementRecovery(t *testing.T) {
 			segments := make([]*datapb.SegmentInfo, 0, 6)
 			for id := int64(1); id <= 6; id++ {
 				s := flushedTestSegment(id, 10)
+				s.DmlPosition.Timestamp = 80 // Before both the original and replayed cuts.
 				s.Level, s.Deltalogs, s.Binlogs = datapb.SegmentLevel_L0, s.Binlogs, nil
 				switch id {
 				case 2:
@@ -573,7 +574,7 @@ func TestSnapshotL0RetirementRecovery(t *testing.T) {
 			require.EqualValues(t, 1, catalog.writes.Load(), "replay must preserve the first invalidation")
 			require.NoError(t, m.TruncateChannelByTime(ctx, "ch-0", 90))
 			require.EqualValues(t, 2, catalog.writes.Load(), "an earlier legacy cut wins")
-			stored, err := catalog.ListSegments(ctx, 100)
+			stored, err := metastore.ListSegments(ctx, catalog, 100, "")
 			require.NoError(t, err)
 			require.Len(t, stored, len(segments))
 			for _, s := range stored {

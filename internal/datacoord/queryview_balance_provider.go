@@ -2,6 +2,7 @@ package datacoord
 
 import (
 	"context"
+	"sync"
 
 	"github.com/cockroachdb/errors"
 
@@ -62,10 +63,43 @@ func (s *Server) missingDataViewError(ctx context.Context, collectionID int64) e
 // BroadcastDataViews binds ACK preparation and restart recovery to the same manager.
 func (s *Server) BroadcastDataViews() broadcaster.DataViewSource {
 	return broadcaster.DataViewSource{
-		DataViewRefProvider: s.dataViewManager,
-		Refresh:             s.refreshBroadcastDataView,
-		CheckMissing:        s.checkMissingBroadcastDataView,
+		Pin:          s.pinBroadcastDataView,
+		CheckMissing: s.checkMissingBroadcastDataView,
 	}
+}
+
+// A snapshot may read a historical manifest long after the segment has
+// advanced. Keep its local file protection exactly as long as the ACK ref.
+type snapshotDataViewRef struct {
+	dataview.DataViewRef
+	release func()
+}
+
+func (r *snapshotDataViewRef) Deref() { r.release() }
+
+func (s *Server) pinBroadcastDataView(ctx context.Context, kind message.MessageTypeWithVersion, collectionID int64, version *viewpb.DataVersion) (dataview.DataViewRef, error) {
+	acquire := func() (dataview.DataViewRef, error) {
+		if version != nil {
+			return s.dataViewManager.Get(ctx, collectionID, version)
+		}
+		return s.refreshBroadcastDataView(ctx, collectionID)
+	}
+	if kind != message.MessageTypeCreateSnapshotV2 {
+		return acquire()
+	}
+	release, err := s.snapshotMeta.PinSnapshotFiles(ctx, collectionID)
+	if err != nil {
+		return nil, err
+	}
+	ref, err := acquire()
+	if err != nil || ref == nil {
+		release()
+		return nil, err
+	}
+	return &snapshotDataViewRef{DataViewRef: ref, release: sync.OnceFunc(func() {
+		ref.Deref()
+		release()
+	})}, nil
 }
 
 func (s *Server) refreshBroadcastDataView(ctx context.Context, collectionID int64) (dataview.DataViewRef, error) {

@@ -178,11 +178,6 @@ func TestRestoreReplayTruncate(t *testing.T) {
 		raw := message.NewTruncateCollectionMessageBuilderV2().WithHeader(&message.TruncateCollectionMessageHeader{CollectionId: 100}).
 			WithBody(&message.TruncateCollectionMessageBody{}).
 			WithBroadcast(append(channels, control), message.OptBuildBroadcastAckBarrier()).MustBuildBroadcast().WithBroadcastID(13)
-		once := func(ch string, tick uint64) error {
-			return cb.truncateCollectionV2AckOnceCallback(ctx, message.AckResultTruncateCollectionMessageV2{
-				Message: message.MustAsImmutableTruncateCollectionMessageV2(replicatedShard(raw, ch, tick)),
-			})
-		}
 		all := message.BroadcastResultTruncateCollectionMessageV2{
 			Message: message.MustAsBroadcastTruncateCollectionMessageV2(replicatedShard(raw, control, 200).IntoBroadcastMutableMessage()),
 			Results: map[string]*message.AppendResult{control: {TimeTick: 200}, channels[0]: {TimeTick: 201}, channels[1]: {TimeTick: 202}},
@@ -204,13 +199,10 @@ func TestRestoreReplayTruncate(t *testing.T) {
 			return nil
 		}).Build()
 		refresh := mockey.Mock((*qvresource.Resources).Refresh).Return(nil).Build()
-		require.NoError(t, once(control, 200))
-		// The BARRIER's DataView pin checks publication before invoking AckOnce.
 		require.ErrorIs(t, cb.truncateCollectionV2AckCallback(ctx, all), merr.ErrServiceNotReady)
 		require.Zero(t, drop.Times()+refresh.Times())
 		require.NoError(t, cb.CompleteRestoreCollection(ctx, 100))
-		require.NoError(t, once(channels[0], 201))
-		require.Equal(t, "1", common.CloneKeyValuePairs(mt.collID2Meta[100].Properties).ToMap()[common.CollectionOnTruncatingKey])
+		require.Empty(t, common.CloneKeyValuePairs(mt.collID2Meta[100].Properties).ToMap()[common.CollectionOnTruncatingKey])
 		require.Zero(t, drop.Times())
 		all.Results[channels[0]].AckDataVersion = &viewpb.DataVersion{CompactVersion: 1}
 		require.Equal(t, commonpb.SegmentState_Flushed, dc.GetSegment(ctx, 300).GetState())
@@ -229,25 +221,26 @@ func TestRestoreReplayTruncate(t *testing.T) {
 }
 
 func TestRestoreReplayLegacyReplicaTruncatePublication(t *testing.T) {
-	mockey.PatchConvey("SYNC_UP retains the compaction flag and waits for actual replica publication", t, func() {
+	mockey.PatchConvey("SYNC_UP retires data only after replica publication and clears the legacy guard", t, func() {
 		ctx := t.Context()
 		cb, mt, channels := replaySnapshotRestoreTarget(t)
-		once := func(id int64) error {
-			raw := message.NewTruncateCollectionMessageBuilderV2().
-				WithHeader(&message.TruncateCollectionMessageHeader{CollectionId: id}).
-				WithBody(&message.TruncateCollectionMessageBody{}).
-				WithBroadcast(channels, message.OptBuildBroadcastAckSyncUp()).MustBuildBroadcast().WithBroadcastID(21)
-			return cb.truncateCollectionV2AckOnceCallback(ctx, message.AckResultTruncateCollectionMessageV2{
-				Message: message.MustAsImmutableTruncateCollectionMessageV2(replicatedShard(raw, channels[0], 201)),
-			})
+		raw := message.NewTruncateCollectionMessageBuilderV2().
+			WithHeader(&message.TruncateCollectionMessageHeader{CollectionId: 100}).
+			WithBody(&message.TruncateCollectionMessageBody{}).
+			WithBroadcast(channels, message.OptBuildBroadcastAckSyncUp()).MustBuildBroadcast().WithBroadcastID(21)
+		all := message.BroadcastResultTruncateCollectionMessageV2{
+			Message: message.MustAsBroadcastTruncateCollectionMessageV2(replicatedShard(raw, channels[0], 201).IntoBroadcastMutableMessage()),
+			Results: map[string]*message.AppendResult{channels[0]: {TimeTick: 201}, channels[1]: {TimeTick: 202}},
 		}
 		drop := mockey.Mock((*restoreReplayCoord).DropSegmentsByTime).Return(nil).Build()
-		require.ErrorIs(t, once(101), merr.ErrServiceNotReady)
-		require.ErrorIs(t, once(100), merr.ErrServiceNotReady)
+		mockey.Mock((*qvresource.Resources).Refresh).Return(nil).Build()
+		require.ErrorIs(t, cb.truncateCollectionV2AckCallback(ctx, all), merr.ErrServiceNotReady)
 		require.Zero(t, drop.Times())
 		require.NoError(t, cb.CompleteRestoreCollection(ctx, 100))
-		require.NoError(t, once(100))
-		require.Zero(t, drop.Times())
+		require.NoError(t, mt.BeginTruncateCollection(ctx, 100))
 		require.Equal(t, "1", common.CloneKeyValuePairs(mt.collID2Meta[100].Properties).ToMap()[common.CollectionOnTruncatingKey])
+		require.NoError(t, cb.truncateCollectionV2AckCallback(ctx, all))
+		require.Equal(t, 1, drop.Times())
+		require.Empty(t, common.CloneKeyValuePairs(mt.collID2Meta[100].Properties).ToMap()[common.CollectionOnTruncatingKey])
 	})
 }
