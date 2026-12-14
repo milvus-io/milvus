@@ -1558,17 +1558,33 @@ func TestFastReduceMatchesArrow(t *testing.T) {
 				defer ts.Cleanup()
 				ctx := t.Context()
 				task := &Search{ctx: ctx, nq: 3, topk: 8, originNqs: []int64{1, 2}, originTopks: []int64{3, 8}, others: []*Search{{}}}
-				var fastResults []*segcore.SearchResult
-				for _, segment := range ts.Segments {
-					res, err := segment.Search(ctx, ts.SearchReq)
-					require.NoError(t, err)
-					defer res.Release()
-					fastResults = append(fastResults, res)
-				}
 				req := ts.SearchReq
-				tr := timerecord.NewTimeRecorder("fast-reduce-parity")
+				task.tr = timerecord.NewTimeRecorder("fast-reduce-parity")
 				require.False(t, req.Plan().HasGroupBy())
-				require.NoError(t, task.executeFastReduce(req, fastResults, req.Plan().GetMetricType(), tr, 0))
+				prepared := &PreparedViewSearch{search: task, request: req, fastReduce: true}
+				parts := make([]*ViewSearchPart, len(ts.Segments))
+				for i, segment := range ts.Segments {
+					parts[i] = &ViewSearchPart{}
+					defer parts[i].Release()
+					require.NoError(t, parts[i].Scan(ctx, prepared, []segments.Segment{segment}, false))
+					require.Nil(t, parts[i].frame)
+				}
+				hits, err := ReduceViewSearch(ctx, parts)
+				require.NoError(t, err)
+				defer hits.Release()
+				require.False(t, hits.NeedsRerank())
+				if len(fields) == 0 {
+					require.Zero(t, hits.FetchCount())
+				} else {
+					require.Positive(t, hits.FetchCount())
+					for i := range hits.FetchCount() {
+						require.NoError(t, hits.Fetch(ctx, i))
+					}
+					require.NoError(t, hits.AssembleFields(ctx))
+				}
+				outputs, err := hits.Results(ctx)
+				require.NoError(t, err)
+				require.Len(t, outputs, 2)
 				count, err := segcore.PrepareSearchResultsForExport(ctx, req.Plan(), req.PlaceholderGroup(), ts.SearchResults, task.originNqs, task.originTopks)
 				require.NoError(t, err)
 				dfs, err := task.exportSearchResultsAsArrow(ts.SearchResults, req.Plan(), nil)
@@ -1584,7 +1600,7 @@ func TestFastReduceMatchesArrow(t *testing.T) {
 					want, err := task.marshalReducedResult(i, reduced, count)
 					require.NoError(t, err)
 					require.NoError(t, lateMaterializeOutputFields(ctx, ts.SearchResults, req.Plan(), reduced.Sources, want))
-					result := task.subTaskAt(i).result
+					result := outputs[i]
 					got := result.GetResultData()
 					if got == nil {
 						got = &schemapb.SearchResultData{}
@@ -1598,57 +1614,47 @@ func TestFastReduceMatchesArrow(t *testing.T) {
 	}
 }
 
-func TestExecuteFastReduceEmptySliceAndFailures(t *testing.T) {
-	task := &Search{ctx: t.Context(), originNqs: []int64{1, 1}, originTopks: []int64{2, 1}, others: []*Search{{}}}
-	req := &segcore.SearchRequest{}
+func TestViewFastReduceEmptySliceAndFailures(t *testing.T) {
+	task := &Search{ctx: t.Context(), originNqs: []int64{1, 1}, originTopks: []int64{2, 1}}
+	prepared := &PreparedViewSearch{search: task, request: &segcore.SearchRequest{}, fastReduce: true}
+	parts := []*ViewSearchPart{{PreparedViewSearch: prepared}, {PreparedViewSearch: prepared}}
+	size := mockey.Mock(segments.GetSegmentRelatedDataSize).Return(int64(42)).Build()
+	defer size.UnPatch()
 	reduced := &segcore.FastReduceResult{IsStringPK: true, ElementLevel: true, HasTargetEntries: true, Topks: []int64{0, 1}, Scores: []float32{1}, StrIDs: []string{"p"}, ElementIndices: []int64{2}, SegIndices: []int32{1}, SegOffsets: []int64{3}, AllSearchCount: 3}
-	tr := timerecord.NewTimeRecorder("fast-reduce")
 	reduce := mockey.Mock(segcore.ReduceSearchResultsFast).Return(reduced, nil).Build()
 	defer reduce.UnPatch()
-	var slices []*schemapb.SearchResultData
-	fill := mockey.Mock(lateMaterializeOutputFieldsOrdered).To(func(_ context.Context, _ []*segments.SearchResult, _ *segcore.SearchPlan, seg []int32, offsets []int64, data *schemapb.SearchResultData) error {
-		require.Len(t, seg, len(data.Scores))
-		require.Len(t, offsets, len(data.Scores))
-		data.FieldsData = []*schemapb.FieldData{{FieldId: 103}}
-		return nil
-	}).Build()
-	defer fill.UnPatch()
-	encode := mockey.Mock((*Search).encodeAndAssignReducedResult).To(func(_ *Search, _ int, data *schemapb.SearchResultData, _ string, _ *timerecord.TimeRecorder, _ int64) error {
-		slices = append(slices, proto.Clone(data).(*schemapb.SearchResultData))
-		return nil
-	}).Build()
-	defer encode.UnPatch()
-	require.NoError(t, task.executeFastReduce(req, nil, "IP", tr, 0))
-	require.Len(t, slices, 2)
-	require.NotNil(t, slices[0].Ids.GetStrId())
-	require.Nil(t, slices[0].ElementIndices)
-	require.Len(t, slices[0].FieldsData, 1)
-	require.Equal(t, []int64{2}, slices[1].GetElementIndices().GetData())
-	encode.Return(context.Canceled)
-	require.ErrorIs(t, task.executeFastReduce(req, nil, "IP", tr, 0), context.Canceled)
-	fill.Return(context.Canceled)
-	require.ErrorIs(t, task.executeFastReduce(req, nil, "IP", tr, 0), context.Canceled)
-	reduce.Return(nil, context.Canceled)
-	require.ErrorIs(t, task.executeFastReduce(req, nil, "IP", tr, 0), context.Canceled)
-}
-
-func TestExecuteFastReduceCanceledBetweenSlices(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	task := &Search{ctx: ctx, originNqs: []int64{1, 1}, originTopks: []int64{1, 1}}
-	reduced := &segcore.FastReduceResult{Topks: []int64{0, 0}}
-	reduce := mockey.Mock(segcore.ReduceSearchResultsFast).Return(reduced, nil).Build()
-	defer reduce.UnPatch()
-	encode := mockey.Mock((*Search).encodeAndAssignReducedResult).To(func(_ *Search, i int, _ *schemapb.SearchResultData, _ string, _ *timerecord.TimeRecorder, _ int64) error {
-		require.Zero(t, i)
+	fill := mockey.Mock(lateMaterializeOutputFieldsOrdered).To(func(_ context.Context, _ []*segments.SearchResult, _ *segcore.SearchPlan, seg []int32, offsets []int64, data *schemapb.SearchResultData) error {
+		require.Empty(t, seg)
+		require.Empty(t, offsets)
+		data.FieldsData = []*schemapb.FieldData{{FieldId: 103}}
 		cancel()
 		return nil
 	}).Build()
-	defer encode.UnPatch()
+	defer fill.UnPatch()
 
-	err := task.executeFastReduce(&segcore.SearchRequest{}, nil, "IP", timerecord.NewTimeRecorder("cancel"), 0)
+	_, err := ReduceViewSearch(ctx, parts)
 	require.ErrorIs(t, err, context.Canceled)
-	require.Equal(t, 1, encode.Times())
+	require.Equal(t, 1, fill.Times())
+	hits, err := ReduceViewSearch(t.Context(), parts)
+	require.NoError(t, err)
+	require.EqualValues(t, 84, hits.relatedDataSize)
+	require.EqualValues(t, 3, hits.count)
+	require.NotNil(t, hits.outputs[0].Ids.GetStrId())
+	require.Nil(t, hits.outputs[0].ElementIndices)
+	require.Len(t, hits.Fields(0), 1)
+	require.Empty(t, hits.Fields(1))
+	require.Equal(t, []int64{2}, hits.outputs[1].GetElementIndices().GetData())
+	require.Equal(t, []int{1}, hits.segments)
+	require.Equal(t, []viewHit{{member: 1, row: 0, offset: 3}}, hits.rows[1])
+	require.Equal(t, 2, fill.Times())
+	fill.Return(context.Canceled)
+	_, err = ReduceViewSearch(t.Context(), parts)
+	require.ErrorIs(t, err, context.Canceled)
+	reduce.Return(nil, context.DeadlineExceeded)
+	_, err = ReduceViewSearch(t.Context(), parts)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
 func TestFastReduceEqualPKSourceFields(t *testing.T) {
@@ -1733,7 +1739,7 @@ func TestFastReduceGrowingVectorArrayMatchesArrow(t *testing.T) {
 	require.NoError(t, err)
 	plan, err := proto.Marshal(&planpb.PlanNode{Node: &planpb.PlanNode_VectorAnns{VectorAnns: &planpb.VectorANNS{
 		FieldId: vectorID, VectorType: planpb.VectorType_EmbListFloatVector, PlaceholderTag: "$0",
-		QueryInfo: &planpb.QueryInfo{Topk: 3, MetricType: "L2", SearchParams: "{}", RoundDecimal: -1, SearchTopkRatio: 2, RefineTopkRatio: 2},
+		QueryInfo: &planpb.QueryInfo{Topk: 3, MetricType: "L2", SearchParams: "{}", RoundDecimal: -1},
 	}}, OutputFieldIds: []int64{pkID}})
 	require.NoError(t, err)
 	placeholder, err := proto.Marshal(&commonpb.PlaceholderGroup{Placeholders: []*commonpb.PlaceholderValue{{
@@ -1751,12 +1757,15 @@ func TestFastReduceGrowingVectorArrayMatchesArrow(t *testing.T) {
 	defer arrowInput.Release()
 	arrowInputs := []*segcore.SearchResult{arrowInput}
 	task := &Search{ctx: ctx, nq: 1, topk: 3, originNqs: []int64{1}, originTopks: []int64{3}}
-	require.NoError(t, task.executeFastReduce(req, []*segcore.SearchResult{fastInput}, "L2", timerecord.NewTimeRecorder("elements"), 0))
-	got := task.result.GetResultData()
-	if got == nil {
-		got = &schemapb.SearchResultData{}
-		require.NoError(t, proto.Unmarshal(task.result.GetSlicedBlob(), got))
+	task.tr = timerecord.NewTimeRecorder("elements")
+	part := &ViewSearchPart{
+		PreparedViewSearch: &PreparedViewSearch{search: task, request: req, fastReduce: true},
+		result:             fastInput, segment: segments.NewGrowingSegmentForViewQuery(segments.ViewQueryGrowingSegmentInfo{}, segment),
 	}
+	result := finishViewSearchStages(t, ctx, []*ViewSearchPart{part})
+	decoded, err := segments.DecodeSearchResults(ctx, []*internalpb.SearchResults{result})
+	require.NoError(t, err)
+	got := decoded[0]
 	require.Equal(t, []int64{7, 9, 7}, got.GetIds().GetIntId().GetData())
 	require.Equal(t, []int64{1, 0, 0}, got.GetElementIndices().GetData())
 	count, err := segcore.PrepareSearchResultsForExport(ctx, req.Plan(), req.PlaceholderGroup(), arrowInputs, task.originNqs, task.originTopks)

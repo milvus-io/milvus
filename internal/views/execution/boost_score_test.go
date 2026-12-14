@@ -850,17 +850,19 @@ func largeSearchPlan(tb testing.TB) []byte {
 func TestScanSearchPlan(t *testing.T) {
 	fields := (&planpb.PlanNode{}).ProtoReflect().Descriptor().Fields()
 	for name, num := range map[protoreflect.Name]protoreflect.FieldNumber{
+		"vector_anns": planNodeFieldVectorAnns, "predicates": planNodeFieldPredicates, "query": planNodeFieldQuery,
 		"scorers": planNodeFieldScorers, "score_option": planNodeFieldScoreOption, "querynode_function_chains": planNodeFieldQuerynodeFunctionChains,
 	} {
 		require.Equal(t, num, fields.ByName(name).Number())
 	}
+	require.EqualValues(t, vectorAnnsFieldQueryInfo, (&planpb.VectorANNS{}).ProtoReflect().Descriptor().Fields().ByName("query_info").Number())
 	wrongType := protowire.AppendVarint(protowire.AppendTag(nil, planNodeFieldQuerynodeFunctionChains, protowire.VarintType), 1)
 	for _, blob := range [][]byte{nil, {}, largeSearchPlan(t), wrongType} {
 		allocations := testing.AllocsPerRun(100, func() {
 			plan, err := extractPlanWithScorers(blob)
-			found, scanErr := HasQueryNodeFunctionChains(blob)
-			if plan != nil || err != nil || found || scanErr != nil {
-				t.Fatal("unexpected search plan fields", plan, err, found, scanErr)
+			scorers, info, scanErr := scanSearchPlan(blob, true)
+			if plan != nil || err != nil || scorers != nil || info != nil || scanErr != nil {
+				t.Fatal("unexpected search plan fields", plan, err, scorers, info, scanErr)
 			}
 		})
 		require.Zero(t, allocations)
@@ -876,20 +878,48 @@ func TestScanSearchPlan(t *testing.T) {
 	require.NoError(t, err)
 	proto.Merge(first, second)
 	require.True(t, proto.Equal(first, actual))
-	found, err := HasQueryNodeFunctionChains(blob)
-	require.NoError(t, err)
-	require.True(t, found)
+	require.True(t, searchSchedule(1, actual, nil).Separate)
 	oversized := protowire.AppendTag(nil, protowire.MaxValidNumber+1, protowire.VarintType)
 	oversized = protowire.AppendVarint(oversized, 0)
 	for _, bad := range [][]byte{{0x80}, {0x0a, 2, 1}, {0x32, 2}, {0x0c}, oversized} {
 		require.Error(t, proto.Unmarshal(bad, &planpb.PlanNode{}))
 		_, err = extractPlanWithScorers(bad)
 		require.Error(t, err)
-		_, err = HasQueryNodeFunctionChains(bad)
+		_, _, err = scanSearchPlan(bad, true)
 		require.Error(t, err)
 	}
 	_, err = extractPlanWithScorers([]byte{0x32, 1, 0xff})
 	require.Error(t, err)
+}
+
+func TestSearchScheduleFromWire(t *testing.T) {
+	encode := func(info *planpb.QueryInfo) []byte {
+		t.Helper()
+		blob, err := proto.Marshal(&planpb.PlanNode{Node: &planpb.PlanNode_VectorAnns{VectorAnns: &planpb.VectorANNS{QueryInfo: info}}})
+		require.NoError(t, err)
+		return blob
+	}
+	blob := append(largeSearchPlan(t), encode(&planpb.QueryInfo{SearchTopkRatio: 2, StrictGroupSize: true})...)
+	blob = append(blob, encode(&planpb.QueryInfo{RefineTopkRatio: 3, GroupSize: 2})...)
+	plan, info, err := scanSearchPlan(blob, true)
+	require.NoError(t, err)
+	require.Nil(t, plan)
+	require.Equal(t, SearchSchedule{Refine: true, Separate: true}, searchSchedule(1, plan, info))
+	require.Equal(t, SearchSchedule{Refine: true}, searchSchedule(2, plan, info))
+	info.GroupSize = 1
+	require.False(t, searchSchedule(1, plan, info).Separate)
+	info.SearchIteratorV2Info = &planpb.SearchIteratorV2Info{}
+	require.True(t, searchSchedule(1, plan, info).Separate)
+
+	replacement, err := proto.Marshal(&planpb.PlanNode{Node: &planpb.PlanNode_Query{Query: &planpb.QueryPlanNode{}}})
+	require.NoError(t, err)
+	_, info, err = scanSearchPlan(append(blob, replacement...), true)
+	require.NoError(t, err)
+	require.Nil(t, info)
+	for _, bad := range [][]byte{{0x0a, 1, 0xff}, {0x0a, 3, 0x22, 1, 0xff}} {
+		_, _, err = scanSearchPlan(bad, true)
+		require.Error(t, err)
+	}
 }
 
 func BenchmarkExtractPlanWithScorers(b *testing.B) {

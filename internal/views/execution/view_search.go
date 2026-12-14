@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/apache/arrow/go/v17/arrow"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
@@ -19,9 +20,27 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+// SearchSchedule describes the scan constraints of a prepared logical request.
+type SearchSchedule struct {
+	Refine   bool
+	Separate bool
+}
+
+func searchSchedule(nq int64, plan *planpb.PlanNode, info *planpb.QueryInfo) SearchSchedule {
+	// Iterator V2 requires NQ=1. Strict grouping changes strategy at NQ=1.
+	return SearchSchedule{
+		Refine: info.GetSearchTopkRatio() > 0 && info.GetRefineTopkRatio() > 0,
+		Separate: info.GetSearchIteratorV2Info() != nil ||
+			(nq == 1 && info.GetStrictGroupSize() && info.GetGroupSize() > 1) ||
+			len(plan.GetQuerynodeFunctionChains()) > 0,
+	}
+}
+
 // PreparedViewSearch owns the native plan and placeholders for one logical search.
 // Physical NQ batches borrow these inputs without mutating their plans or vectors.
 type PreparedViewSearch struct {
+	Schedule        SearchSchedule
+	fastReduce      bool
 	search          *Search
 	request         *segcore.SearchRequest
 	chains          *preparedQueryNodeFunctionChains
@@ -141,8 +160,17 @@ func (t *Search) prepareSegmentSearch(selected []segments.Segment) (_ *PreparedV
 	filterOnly := req.FilterOnly()
 	collect := selected != nil && t.req.GetReq().GetCollectSearchReadUsage()
 	var plan *planpb.PlanNode
+	var info *planpb.QueryInfo
 	if !filterOnly || collect {
-		plan, err = extractPlanWithScorers(t.req.GetReq().GetSerializedExprPlan())
+		blob := t.req.GetReq().GetSerializedExprPlan()
+		if collect {
+			// Metering needs all predicate references, including repeated fields.
+			plan = &planpb.PlanNode{}
+			err = proto.Unmarshal(blob, plan)
+			info = plan.GetVectorAnns().GetQueryInfo()
+		} else {
+			plan, info, err = scanSearchPlan(blob, true)
+		}
 		if err != nil {
 			if filterOnly {
 				return nil, merr.Wrap(err, "parse search plan for read metering")
@@ -155,6 +183,10 @@ func (t *Search) prepareSegmentSearch(selected []segments.Segment) (_ *PreparedV
 		if err != nil {
 			return nil, err
 		}
+		prepared.Schedule = searchSchedule(t.nq, plan, info)
+		// Refinement must stay in a scan/refine slot (possibly a GPU slot).
+		// Its prepared candidates cannot go through native PreReduce a second time.
+		prepared.fastReduce = !prepared.Schedule.Refine && prepared.chains.l0 == nil && prepared.chains.l1 == nil && !req.Plan().HasGroupBy()
 	}
 	if collect {
 		fields := querymeter.SearchFieldIDs(plan, filterOnly)
@@ -200,6 +232,10 @@ func (p *ViewSearchPart) Scan(ctx context.Context, prepared *PreparedViewSearch,
 func (p *ViewSearchPart) finishScan(ctx context.Context, deferExport bool) error {
 	if deferExport || p.request.FilterOnly() {
 		return nil
+	}
+	if p.fastReduce {
+		// Keep the raw native result and its read lease for the reduce worker.
+		return ctx.Err()
 	}
 	var err error
 	p.count, err = prepareViewCandidates(ctx, []*ViewSearchPart{p}, segcore.PrepareAll)
@@ -294,16 +330,23 @@ func ReduceViewSearch(ctx context.Context, parts []*ViewSearchPart) (*ViewSearch
 	t := p.search
 	t.ctx = ctx
 	hits := &ViewSearchHits{parts: parts, outputs: make([]*schemapb.SearchResultData, len(t.originNqs)), rows: make([][]viewHit, len(parts)), fields: make([][]*schemapb.FieldData, len(parts))}
-	frames := make([]*chain.DataFrame, len(parts))
 	results := make([]*segments.SearchResult, len(parts))
-	var count int64
 	for i, part := range parts {
-		frames[i], results[i] = part.frame, part.result
+		results[i] = part.result
 		hits.relatedDataSize += segments.GetSegmentRelatedDataSize(part.segment)
-		count += part.count
+	}
+	if p.fastReduce && p.frame == nil {
+		if err := hits.reduceFast(results); err != nil {
+			return nil, err
+		}
+		return hits, nil
+	}
+	frames := make([]*chain.DataFrame, len(parts))
+	for i, part := range parts {
+		frames[i] = part.frame
+		hits.count += part.count
 	}
 	groupBy := resolveGroupByOptions(frames, results)
-	hits.count = count
 	nqOffset := 0
 	for i, nq := range t.originNqs {
 		// Each logical request reduces its own slice with its requested TopK.
@@ -333,6 +376,67 @@ func ReduceViewSearch(ctx context.Context, parts []*ViewSearchPart) (*ViewSearch
 	return hits, nil
 }
 
+func (hits *ViewSearchHits) reduceFast(results []*segments.SearchResult) error {
+	p := hits.parts[0]
+	t, req := p.search, p.request
+	fastReduceTimer := taskFastReduce.Begin()
+	reduced, err := segcore.ReduceSearchResultsFast(t.ctx, req.Plan(), req.PlaceholderGroup(), results, t.originNqs, t.originTopks)
+	fastReduceTimer.End(err)
+	if err != nil {
+		return err
+	}
+	hits.count = reduced.AllSearchCount
+	var q, row int64
+	for i, nq := range t.originNqs {
+		if err := t.ctx.Err(); err != nil {
+			return err
+		}
+		topks := reduced.Topks[q : q+nq : q+nq]
+		end := row
+		for _, k := range topks {
+			end += k
+		}
+		data := &schemapb.SearchResultData{
+			NumQueries:     nq,
+			TopK:           t.originTopks[i],
+			Topks:          topks,
+			Scores:         reduced.Scores[row:end:end],
+			Ids:            &schemapb.IDs{},
+			FieldsData:     []*schemapb.FieldData{},
+			AllSearchCount: reduced.AllSearchCount,
+		}
+		if reduced.IsStringPK {
+			data.Ids.IdField = &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: reduced.StrIDs[row:end:end]}}
+		} else {
+			data.Ids.IdField = &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: reduced.Int64IDs[row:end:end]}}
+		}
+		if reduced.ElementLevel && row < end {
+			data.ElementIndices = &schemapb.LongArray{Data: reduced.ElementIndices[row:end:end]}
+		}
+		hits.outputs[i] = data
+		if reduced.HasTargetEntries {
+			for j := row; j < end; j++ {
+				hits.addRow(int(reduced.SegIndices[j]), viewHit{member: i, row: int(j - row), offset: reduced.SegOffsets[j]})
+			}
+			if row == end {
+				if err := lateMaterializeOutputFieldsOrdered(t.ctx, results[:1], req.Plan(), nil, nil, data); err != nil {
+					return err
+				}
+			}
+		}
+		row = end
+		q += nq
+	}
+	return nil
+}
+
+func (hits *ViewSearchHits) addRow(segment int, hit viewHit) {
+	if len(hits.rows[segment]) == 0 {
+		hits.segments = append(hits.segments, segment)
+	}
+	hits.rows[segment] = append(hits.rows[segment], hit)
+}
+
 func (hits *ViewSearchHits) storeOutput(i int, reduced *mergeResult) error {
 	p := hits.parts[0]
 	t := p.search
@@ -353,10 +457,7 @@ func (hits *ViewSearchHits) storeOutput(i int, reduced *mergeResult) error {
 		row := 0
 		for _, perNQ := range reduced.Sources {
 			for _, src := range perNQ {
-				if len(hits.rows[src.InputIdx]) == 0 {
-					hits.segments = append(hits.segments, src.InputIdx)
-				}
-				hits.rows[src.InputIdx] = append(hits.rows[src.InputIdx], viewHit{member: i, row: row, offset: src.SegOffset})
+				hits.addRow(src.InputIdx, viewHit{member: i, row: row, offset: src.SegOffset})
 				row++
 			}
 		}

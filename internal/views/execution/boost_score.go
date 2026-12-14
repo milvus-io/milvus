@@ -52,6 +52,10 @@ func extractPlanScorers(serializedPlan []byte) ([]*planpb.ScoreFunction, error) 
 }
 
 const (
+	planNodeFieldVectorAnns              = 1
+	planNodeFieldPredicates              = 2
+	planNodeFieldQuery                   = 4
+	vectorAnnsFieldQueryInfo             = 4
 	planNodeFieldScorers                 = 6
 	planNodeFieldScoreOption             = 8
 	planNodeFieldQuerynodeFunctionChains = 10
@@ -70,7 +74,7 @@ func visitPlanFields(data []byte, visit func(protowire.Number, []byte) error) er
 			return protowire.ParseError(-2) // invalid field number
 		}
 		data = data[n:]
-		if typ == protowire.BytesType && (num == planNodeFieldScorers || num == planNodeFieldScoreOption || num == planNodeFieldQuerynodeFunctionChains) {
+		if typ == protowire.BytesType {
 			value, size := protowire.ConsumeBytes(data)
 			if size < 0 {
 				return protowire.ParseError(size)
@@ -91,8 +95,37 @@ func visitPlanFields(data []byte, visit func(protowire.Number, []byte) error) er
 }
 
 func extractPlanWithScorers(serializedPlan []byte) (*planpb.PlanNode, error) {
+	plan, _, err := scanSearchPlan(serializedPlan, false)
+	return plan, err
+}
+
+// scanSearchPlan decodes reranking inputs and, for view searches, scheduling
+// metadata. In particular, VectorANNS.predicates is skipped as a single field.
+func scanSearchPlan(serializedPlan []byte, withQueryInfo bool) (*planpb.PlanNode, *planpb.QueryInfo, error) {
 	var plan *planpb.PlanNode
+	var info *planpb.QueryInfo
 	err := visitPlanFields(serializedPlan, func(num protowire.Number, value []byte) error {
+		switch num {
+		case planNodeFieldVectorAnns:
+			if !withQueryInfo {
+				return nil
+			}
+			return visitPlanFields(value, func(field protowire.Number, data []byte) error {
+				if field != vectorAnnsFieldQueryInfo {
+					return nil
+				}
+				if info == nil {
+					info = &planpb.QueryInfo{}
+				}
+				return proto.UnmarshalOptions{Merge: true}.Unmarshal(data, info)
+			})
+		case planNodeFieldPredicates, planNodeFieldQuery:
+			info = nil // A different oneof member replaces vector_anns.
+			return nil
+		case planNodeFieldScorers, planNodeFieldScoreOption, planNodeFieldQuerynodeFunctionChains:
+		default:
+			return nil
+		}
 		if plan == nil {
 			plan = &planpb.PlanNode{}
 		}
@@ -113,18 +146,9 @@ func extractPlanWithScorers(serializedPlan []byte) (*planpb.PlanNode, error) {
 		}
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return plan, nil
-}
-
-func HasQueryNodeFunctionChains(serializedPlan []byte) (bool, error) {
-	found := false
-	err := visitPlanFields(serializedPlan, func(num protowire.Number, _ []byte) error {
-		found = found || num == planNodeFieldQuerynodeFunctionChains
-		return nil
-	})
-	return found, err
+	return plan, info, nil
 }
 
 func functionModeToScoreCombineMode(mode planpb.FunctionMode) (string, error) {
