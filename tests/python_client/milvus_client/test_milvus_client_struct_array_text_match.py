@@ -140,7 +140,7 @@ class TestMilvusClientStructArrayTextMatch(TestMilvusClientV2Base):
                 ('MATCH_MOST(reviews, TEXT_MATCH($[body], "york"), threshold=0)', {3}),
                 ('MATCH_EXACT(reviews, TEXT_MATCH_FUZZY($[body], "mlivus", max_edit_distance=2), threshold=1)', {5}),
                 ('MATCH_ANY(reviews, PHRASE_MATCH($[body], "new york", 1) && $[lang] == "en")', {1, 5, 6}),
-                ('MATCH_ANY(reviews, $[body] IS NULL)', {5}),
+                ("MATCH_ANY(reviews, $[body] IS NULL)", {5}),
             ]
             for expr, expected_pks in checks:
                 res = client.query(coll_name, filter=expr, output_fields=["pk"], consistency_level="Strong")
@@ -166,7 +166,9 @@ class TestMilvusClientStructArrayTextMatch(TestMilvusClientV2Base):
                     assert off is not None, f"{stage} hints={hints} missing element offset in hit={h}"
                     raw_hits.append((h["entity"]["pk"], int(off)))
                 assert len(raw_hits) == len(set(raw_hits)), f"{stage} hints={hints} duplicate hits={raw_hits}"
-                assert sorted(raw_hits) == expected_hits, f"{stage} hints={hints} want={expected_hits} got={sorted(raw_hits)}"
+                assert sorted(raw_hits) == expected_hits, (
+                    f"{stage} hints={hints} want={expected_hits} got={sorted(raw_hits)}"
+                )
 
         assert_queries("growing")
         client.flush(coll_name)
@@ -210,7 +212,12 @@ class TestMilvusClientStructArrayTextMatch(TestMilvusClientV2Base):
             client,
             coll_name,
             [
-                {"pk": 1, "headline": "harbor cruise guide", "embedding": _vec(1), "reviews": [{"body": "new york harbor"}]},
+                {
+                    "pk": 1,
+                    "headline": "harbor cruise guide",
+                    "embedding": _vec(1),
+                    "reviews": [{"body": "new york harbor"}],
+                },
                 {"pk": 2, "headline": "harbor train map", "embedding": _vec(2), "reviews": [{"body": "tokyo station"}]},
             ],
         )
