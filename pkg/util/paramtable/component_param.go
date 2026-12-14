@@ -521,7 +521,8 @@ type commonConfig struct {
 	FileResourceCacheTTL        ParamItem `refreshable:"false"`
 
 	// group by
-	GroupByMaxGroups ParamItem `refreshable:"false"`
+	PercentileBuckets ParamItem `refreshable:"true"`
+	GroupByMaxGroups  ParamItem `refreshable:"false"`
 }
 
 // TalonNamespace returns the cloud namespace shared by Talon reads and prewarming.
@@ -2114,8 +2115,8 @@ If enabled, IPv6 ULA/global addresses will be prioritized ahead of IPv4.`,
 	p.FileResourceMaxFileSize = ParamItem{
 		Key:          "common.fileResource.maxFileSize",
 		Version:      "3.0",
-		DefaultValue: "64m",
-		Doc:          "Maximum bytes accepted by a new AddFileResource registration, including actual reads. Existing registrations are not rechecked; must be positive.",
+		DefaultValue: "256m",
+		Doc:          "Maximum bytes accepted per new file resource, checked against both the reported size and actual reads. Set to 0 for unlimited size.",
 		Export:       true,
 		Formatter: func(v string) string {
 			value := strings.ToLower(v)
@@ -2141,8 +2142,8 @@ If enabled, IPv6 ULA/global addresses will be prioritized ahead of IPv4.`,
 				multiplier = 1024
 			}
 			size, err := strconv.ParseInt(value, 10, 64)
-			if err != nil || size <= 0 || size > math.MaxInt64/multiplier {
-				return "64m"
+			if err != nil || size < 0 || size > math.MaxInt64/multiplier {
+				return p.FileResourceMaxFileSize.DefaultValue
 			}
 			return v
 		},
@@ -2195,6 +2196,8 @@ If enabled, IPv6 ULA/global addresses will be prioritized ahead of IPv4.`,
 		},
 	}
 	p.GroupByMaxGroups.Init(base.mgr)
+	p.PercentileBuckets = ParamItem{Key: "common.percentile.defaultBuckets", Version: "3.1.0", DefaultValue: "1024", Doc: "Equal-depth summary buckets per segment, group and input field.", Export: true}
+	p.PercentileBuckets.Init(base.mgr)
 }
 
 type gpuConfig struct {
@@ -2876,6 +2879,8 @@ type proxyConfig struct {
 	EnableAutoLoad                    ParamItem `refreshable:"true"`
 	DDLConcurrency                    ParamItem `refreshable:"true"`
 	DCLConcurrency                    ParamItem `refreshable:"true"`
+	ExecuteDQLMaxTaskNum              ParamItem `refreshable:"false"`
+	ExecuteDQLMaxConcurrencyPerTask   ParamItem `refreshable:"true"`
 	ShardLeaderCacheInterval          ParamItem `refreshable:"false"`
 	ReplicaSelectionPolicy            ParamItem `refreshable:"true"`
 	LatencyWeightedDecay              ParamItem `refreshable:"true"`
@@ -2898,6 +2903,8 @@ type proxyConfig struct {
 	ResolveAliasForPrivilege          ParamItem `refreshable:"true"`
 	MaxVarCharLength                  ParamItem `refreshable:"false"`
 	MaxTextLength                     ParamItem `refreshable:"false"`
+	EnableBlobType                    ParamItem `refreshable:"false"`
+	MaxBlobLength                     ParamItem `refreshable:"false"`
 	MaxArrayCapacity                  ParamItem `refreshable:"true"`
 	MaxIndexParamsSize                ParamItem `refreshable:"true"`
 	MaxResultEntries                  ParamItem `refreshable:"true"`
@@ -3215,6 +3222,25 @@ func (p *proxyConfig) init(base *BaseTable) {
 		Export:       true,
 	}
 	p.DCLConcurrency.Init(base.mgr)
+
+	p.ExecuteDQLMaxTaskNum = ParamItem{
+		Key:          "proxy.executeDQL.maxTaskNum",
+		Version:      "3.1.0",
+		DefaultValue: "64",
+		Formatter:    positiveProxyLimitFormatter("64"),
+		Doc:          "The maximum number of concurrent workers and waiting batches in the ExecuteDQL scheduler queue.",
+		Export:       true,
+	}
+	p.ExecuteDQLMaxTaskNum.Init(base.mgr)
+
+	p.ExecuteDQLMaxConcurrencyPerTask = ParamItem{
+		Key:          "proxy.executeDQL.maxConcurrencyPerTask",
+		Version:      "3.1.0",
+		DefaultValue: "16",
+		Doc:          "Maximum number of active Search items per ExecuteDQL batch, capped by proxy.executeDQL.maxTaskNum. Values below 1 use 1.",
+		Export:       true,
+	}
+	p.ExecuteDQLMaxConcurrencyPerTask.Init(base.mgr)
 
 	p.GinLogging = ParamItem{
 		Key:          "proxy.ginLogging",
@@ -3561,6 +3587,24 @@ please adjust in embedded Milvus: false`,
 		Doc:          "maximum number of characters for a row of the text field",
 	}
 	p.MaxTextLength.Init(base.mgr)
+
+	p.EnableBlobType = ParamItem{
+		Key:          "proxy.enableBlobType",
+		Version:      "3.1.0",
+		DefaultValue: "false",
+		Doc:          "Experimental: allow BLOB fields in collection schemas",
+		Export:       false,
+	}
+	p.EnableBlobType.Init(base.mgr)
+
+	p.MaxBlobLength = ParamItem{
+		Key:          "proxy.maxBlobLength",
+		Version:      "3.1.0",
+		DefaultValue: strconv.Itoa(65535), // 64K
+		Doc:          "Experimental: upper bound in bytes for the max_length of a BLOB field",
+		Export:       false,
+	}
+	p.MaxBlobLength.Init(base.mgr)
 
 	p.MaxArrayCapacity = ParamItem{
 		Key:          "proxy.maxArrayCapacity",
@@ -4915,6 +4959,7 @@ type queryNodeConfig struct {
 	SchedulePolicyName                    ParamItem `refreshable:"false"`
 	SchedulePolicyTaskQueueExpire         ParamItem `refreshable:"true"`
 	SchedulePolicyTaskDeadlineAdvance     ParamItem `refreshable:"true"`
+	SchedulePolicyTaskCleanupInterval     ParamItem `refreshable:"true"`
 	SchedulePolicyEnableCrossUserGrouping ParamItem `refreshable:"true"`
 	SchedulePolicyMaxPendingTaskPerUser   ParamItem `refreshable:"true"`
 
@@ -6374,6 +6419,15 @@ user-task-polling:
 		Export:       true,
 	}
 	p.SchedulePolicyTaskDeadlineAdvance.Init(base.mgr)
+	p.SchedulePolicyTaskCleanupInterval = ParamItem{
+		Key:          "queryNode.scheduler.scheduleReadPolicy.taskCleanupInterval",
+		Version:      "3.1.0",
+		DefaultValue: "1ms",
+		Doc:          "Minimum interval between two scans for expired queued query node read tasks when the queue is full. It supports duration strings such as 1ms and 500us. A bare number is interpreted as milliseconds for compatibility. Set 0 to scan on every incoming request.",
+		Formatter:    formatDurationWithMillisecondFallback,
+		Export:       true,
+	}
+	p.SchedulePolicyTaskCleanupInterval.Init(base.mgr)
 	p.SchedulePolicyEnableCrossUserGrouping = ParamItem{
 		Key:          "queryNode.scheduler.scheduleReadPolicy.enableCrossUserGrouping",
 		Version:      "2.3.0",
@@ -7038,12 +7092,21 @@ type dataCoordConfig struct {
 	LevelZeroCompactionForceSelectAll        ParamItem `refreshable:"true"`
 
 	// Garbage Collection
-	EnableGarbageCollection                ParamItem `refreshable:"false"`
-	GCInterval                             ParamItem `refreshable:"false"`
-	PKIndexGCInterval                      ParamItem `refreshable:"false"`
-	PKIndexGCGrace                         ParamItem `refreshable:"false"`
-	PKIndexManifestRetainVersions          ParamItem `refreshable:"false"`
-	PKIndexManifestRetainDuration          ParamItem `refreshable:"false"`
+	EnableGarbageCollection       ParamItem `refreshable:"false"`
+	GCInterval                    ParamItem `refreshable:"false"`
+	PKIndexGCInterval             ParamItem `refreshable:"false"`
+	PKIndexGCGrace                ParamItem `refreshable:"false"`
+	PKIndexManifestRetainVersions ParamItem `refreshable:"false"`
+	PKIndexManifestRetainDuration ParamItem `refreshable:"false"`
+
+	PKIndexCompactionL0Trigger             ParamItem `refreshable:"true"`
+	PKIndexCompactionMinMergeRuns          ParamItem `refreshable:"true"`
+	PKIndexCompactionSizeRatio             ParamItem `refreshable:"true"`
+	PKIndexCompactionSpaceAmpRatio         ParamItem `refreshable:"true"`
+	PKIndexCompactionMaxInputBytes         ParamItem `refreshable:"true"`
+	PKIndexCompactionMaxInputTables        ParamItem `refreshable:"true"`
+	PKIndexCompactionMaxConcurrent         ParamItem `refreshable:"true"`
+	PKIndexCompactionTargetFileSize        ParamItem `refreshable:"true"`
 	GCMissingTolerance                     ParamItem `refreshable:"false"`
 	GCDropTolerance                        ParamItem `refreshable:"false"`
 	GCRemoveConcurrent                     ParamItem `refreshable:"false"`
@@ -7129,6 +7192,7 @@ type dataCoordConfig struct {
 
 	ClusteringCompactionSlotUsage        ParamItem `refreshable:"true"`
 	MixCompactionSlotUsage               ParamItem `refreshable:"true"`
+	PKIndexCompactionSlotUsage           ParamItem `refreshable:"false"`
 	L0DeleteCompactionSlotUsage          ParamItem `refreshable:"true"`
 	BumpSchemaVersionCompactionSlotUsage ParamItem `refreshable:"true"`
 	IndexTaskSlotUsage                   ParamItem `refreshable:"true"`
@@ -8153,6 +8217,78 @@ Migrated indexes remain readable when backfill is disabled. Historical local art
 	}
 	p.PKIndexManifestRetainDuration.Init(base.mgr)
 
+	p.PKIndexCompactionL0Trigger = ParamItem{
+		Key:          "dataCoord.pkindex.compaction.l0Trigger",
+		Version:      "3.1.0-beta",
+		DefaultValue: "4",
+		Doc:          "Number of flushed (L0) tables of a vchannel that triggers their merge into a run.",
+		Export:       true,
+	}
+	p.PKIndexCompactionL0Trigger.Init(base.mgr)
+
+	p.PKIndexCompactionMinMergeRuns = ParamItem{
+		Key:          "dataCoord.pkindex.compaction.minMergeRuns",
+		Version:      "3.1.0-beta",
+		DefaultValue: "4",
+		Doc:          "Minimum number of consecutive runs of similar size that merge into one run.",
+		Export:       true,
+	}
+	p.PKIndexCompactionMinMergeRuns.Init(base.mgr)
+
+	p.PKIndexCompactionSizeRatio = ParamItem{
+		Key:          "dataCoord.pkindex.compaction.sizeRatio",
+		Version:      "3.1.0-beta",
+		DefaultValue: "4.0",
+		Doc:          "Runs merge together only when the largest is at most this many times the smallest.",
+		Export:       true,
+	}
+	p.PKIndexCompactionSizeRatio.Init(base.mgr)
+
+	p.PKIndexCompactionSpaceAmpRatio = ParamItem{
+		Key:          "dataCoord.pkindex.compaction.spaceAmpRatio",
+		Version:      "3.1.0-beta",
+		DefaultValue: "1.0",
+		Doc:          "All tables merge into one run when the bytes outside the oldest run reach this many times the oldest run.",
+		Export:       true,
+	}
+	p.PKIndexCompactionSpaceAmpRatio.Init(base.mgr)
+
+	p.PKIndexCompactionMaxInputBytes = ParamItem{
+		Key:          "dataCoord.pkindex.compaction.maxInputBytes",
+		Version:      "3.1.0-beta",
+		DefaultValue: "8589934592",
+		Doc:          "Maximum input bytes of one compaction of a flushed-table merge or a size-tiered merge, unit: byte.",
+		Export:       true,
+	}
+	p.PKIndexCompactionMaxInputBytes.Init(base.mgr)
+
+	p.PKIndexCompactionMaxInputTables = ParamItem{
+		Key:          "dataCoord.pkindex.compaction.maxInputTables",
+		Version:      "3.1.0-beta",
+		DefaultValue: "64",
+		Doc:          "Maximum number of flushed tables in one compaction.",
+		Export:       true,
+	}
+	p.PKIndexCompactionMaxInputTables.Init(base.mgr)
+
+	p.PKIndexCompactionMaxConcurrent = ParamItem{
+		Key:          "dataCoord.pkindex.compaction.maxConcurrent",
+		Version:      "3.1.0-beta",
+		DefaultValue: "16",
+		Doc:          "Maximum number of compaction tasks in flight across all vchannels.",
+		Export:       true,
+	}
+	p.PKIndexCompactionMaxConcurrent.Init(base.mgr)
+
+	p.PKIndexCompactionTargetFileSize = ParamItem{
+		Key:          "dataCoord.pkindex.compaction.targetFileSize",
+		Version:      "3.1.0-beta",
+		DefaultValue: "134217728",
+		Doc:          "An output table is closed when its entries reach this many bytes, unit: byte. Positive values below 1 MiB are raised to 1 MiB.",
+		Export:       true,
+	}
+	p.PKIndexCompactionTargetFileSize.Init(base.mgr)
+
 	p.GCScanIntervalInHour = ParamItem{
 		Key:          "dataCoord.gc.scanInterval",
 		Version:      "2.4.0",
@@ -9094,6 +9230,15 @@ re-ingesting. A job that timed out before applying carries 0 and left the collec
 	}
 	p.MixCompactionSlotUsage.Init(base.mgr)
 
+	p.PKIndexCompactionSlotUsage = ParamItem{
+		Key:          "dataCoord.slot.pkindexCompactionUsage",
+		Version:      "3.1.0-beta",
+		DefaultValue: "4",
+		Doc:          "The slot usage of a primary key index compaction task.",
+		Export:       true,
+	}
+	p.PKIndexCompactionSlotUsage.Init(base.mgr)
+
 	p.L0DeleteCompactionSlotUsage = ParamItem{
 		Key:          "dataCoord.slot.l0DeleteCompactionUsage",
 		Version:      "2.4.6",
@@ -9400,6 +9545,10 @@ re-ingesting. A job that timed out before applying carries 0 and left the collec
 // /////////////////////////////////////////////////////////////////////////////
 // --- datanode ---
 type dataNodeConfig struct {
+	PKIndexCompactionTerminalTaskTTL ParamItem `refreshable:"false"`
+	PKIndexCompactionParallelism     ParamItem `refreshable:"false"`
+	PKIndexCompactionDiskMargin      ParamItem `refreshable:"false"`
+
 	FlowGraphMaxQueueLength           ParamItem `refreshable:"false"`
 	FlowGraphMaxParallelism           ParamItem `refreshable:"false"`
 	MaxParallelSyncTaskNum            ParamItem `refreshable:"false"`
@@ -9498,6 +9647,33 @@ type dataNodeConfig struct {
 }
 
 func (p *dataNodeConfig) init(base *BaseTable) {
+	p.PKIndexCompactionTerminalTaskTTL = ParamItem{
+		Key:          "dataNode.pkindex.compaction.terminalTaskTTL",
+		Version:      "3.1.0-beta",
+		DefaultValue: "600",
+		Doc:          "A finished or failed compaction task that no coordinator queried for this time is deleted, unit: second.",
+		Export:       true,
+	}
+	p.PKIndexCompactionTerminalTaskTTL.Init(base.mgr)
+
+	p.PKIndexCompactionParallelism = ParamItem{
+		Key:          "dataNode.pkindex.compaction.parallelism",
+		Version:      "3.1.0-beta",
+		DefaultValue: "4",
+		Doc:          "Maximum number of compaction tasks that run at once on one node.",
+		Export:       true,
+	}
+	p.PKIndexCompactionParallelism.Init(base.mgr)
+
+	p.PKIndexCompactionDiskMargin = ParamItem{
+		Key:          "dataNode.pkindex.compaction.diskMargin",
+		Version:      "3.1.0-beta",
+		DefaultValue: "1073741824",
+		Doc:          "A task is accepted only when the free local disk covers twice its input bytes plus this margin, unit: byte.",
+		Export:       true,
+	}
+	p.PKIndexCompactionDiskMargin.Init(base.mgr)
+
 	p.FlowGraphMaxQueueLength = ParamItem{
 		Key:          "dataNode.dataSync.flowGraph.maxQueueLength",
 		Version:      "2.0.0",

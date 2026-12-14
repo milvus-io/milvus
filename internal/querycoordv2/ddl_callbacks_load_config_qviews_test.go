@@ -63,7 +63,7 @@ func TestLoadCollectionBroadcastsLoadConfigToControlChannel(t *testing.T) {
 	require.NotNil(t, captured)
 	// The broadcaster resolves an empty target list to the control channel.
 	assert.Empty(t, captured.BroadcastHeader().VChannels)
-	assert.False(t, captured.BroadcastHeader().AckSyncUp)
+	assert.Equal(t, message.BroadcastAckModeNone, captured.BroadcastHeader().AckMode)
 	catalog.AssertNotCalled(t, "SaveCollection", mock.Anything, mock.Anything)
 }
 
@@ -86,7 +86,7 @@ func TestLoadPartitionsBroadcastsLoadConfigToControlChannel(t *testing.T) {
 	require.NotNil(t, captured)
 	// The broadcaster resolves an empty target list to the control channel.
 	assert.Empty(t, captured.BroadcastHeader().VChannels)
-	assert.False(t, captured.BroadcastHeader().AckSyncUp)
+	assert.Equal(t, message.BroadcastAckModeNone, captured.BroadcastHeader().AckMode)
 }
 
 func TestReleaseCollectionUsesQViewsLoadConfigAsLoadedSource(t *testing.T) {
@@ -117,7 +117,7 @@ func TestReleaseCollectionUsesQViewsLoadConfigAsLoadedSource(t *testing.T) {
 	require.NotNil(t, captured)
 	// The broadcaster resolves an empty target list to the control channel.
 	assert.Empty(t, captured.BroadcastHeader().VChannels)
-	assert.False(t, captured.BroadcastHeader().AckSyncUp)
+	assert.Equal(t, message.BroadcastAckModeNone, captured.BroadcastHeader().AckMode)
 }
 
 func TestReleasePartitionsDropLoadConfigBroadcastsToControlChannel(t *testing.T) {
@@ -145,7 +145,7 @@ func TestReleasePartitionsDropLoadConfigBroadcastsToControlChannel(t *testing.T)
 	require.NotNil(t, captured)
 	// The broadcaster resolves an empty target list to the control channel.
 	assert.Empty(t, captured.BroadcastHeader().VChannels)
-	assert.False(t, captured.BroadcastHeader().AckSyncUp)
+	assert.Equal(t, message.BroadcastAckModeNone, captured.BroadcastHeader().AckMode)
 }
 
 func newLoadConfigQViewsServer(t *testing.T, configure ...func(*loadmgr.LoadConfigStoreDependencies)) (*Server, *metastoremocks.QueryCoordCatalog, *meta.MockBroker) {

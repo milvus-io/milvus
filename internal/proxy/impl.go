@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -168,18 +167,6 @@ func (node *Proxy) InvalidateCollectionMetaCache(ctx context.Context, request *p
 	collectionID := request.CollectionID
 	msgType := request.GetBase().GetMsgType()
 	var aliasName []string
-	// The shard leader cache is keyed by the cluster-unique collection id (issue #51533), so an
-	// alias/collection name is no longer a cache key. Evicting the affected collection id covers
-	// every name/alias that resolves to it; alias repoints and renames don't move a collection's
-	// shard leaders, so for those this is a harmless best-effort refresh. The names argument is
-	// kept only so the call sites (which still pass alias names for the meta-cache path) are
-	// untouched.
-	deprecateShardCaches := func(names ...string) {
-		if collectionID != UniqueID(0) {
-			node.shardMgr.InvalidateShardLeaderCache([]int64{collectionID})
-		}
-	}
-
 	if node.GetMetaCache() != nil {
 		switch msgType {
 		case commonpb.MsgType_DropCollection, commonpb.MsgType_RenameCollection, commonpb.MsgType_DropAlias, commonpb.MsgType_AlterAlias, commonpb.MsgType_CreateAlias:
@@ -187,7 +174,6 @@ func (node *Proxy) InvalidateCollectionMetaCache(ctx context.Context, request *p
 				msgType == commonpb.MsgType_AlterAlias || msgType == commonpb.MsgType_DropAlias
 			aliasName = node.GetMetaCache().InvalidateCollectionMeta(
 				ctx, request.GetDbName(), collectionName, collectionID, aliasOperation)
-			deprecateShardCaches(append(aliasName, collectionName)...)
 			if aliasOperation && collectionName != "" {
 				if request.CollectionID == UniqueID(0) && msgType != commonpb.MsgType_DropAlias {
 					// An alias-DDL broadcast with no target id (id==0) means
@@ -212,7 +198,6 @@ func (node *Proxy) InvalidateCollectionMetaCache(ctx context.Context, request *p
 			// All the request from query use collectionID
 			if request.CollectionID != UniqueID(0) {
 				aliasName = node.GetMetaCache().InvalidateCollectionMeta(ctx, request.GetDbName(), "", collectionID, false)
-				deprecateShardCaches(aliasName...)
 			}
 			mlog.Info(ctx, "complete to invalidate collection meta cache", mlog.String("type", request.GetBase().GetMsgType().String()))
 		case commonpb.MsgType_CreatePartition, commonpb.MsgType_DropPartition:
@@ -227,18 +212,15 @@ func (node *Proxy) InvalidateCollectionMetaCache(ctx context.Context, request *p
 			node.GetMetaCache().RemovePartition(ctx, request.GetDbName(), collectionID, collectionName, request.GetPartitionName())
 			mlog.Info(ctx, "complete to invalidate collection meta cache", mlog.String("type", request.GetBase().GetMsgType().String()))
 		case commonpb.MsgType_DropDatabase:
-			node.shardMgr.RemoveDatabase(request.GetDbName())
 			node.GetMetaCache().RemoveDatabase(ctx, request.GetDbName())
 		case commonpb.MsgType_AlterDatabase:
 			node.GetMetaCache().RemoveDatabaseInfo(ctx, request.GetDbName())
 		case commonpb.MsgType_AlterCollection, commonpb.MsgType_AlterCollectionField:
 			aliasName = node.GetMetaCache().InvalidateCollectionMeta(ctx, request.GetDbName(), collectionName, collectionID, false)
-			deprecateShardCaches(append(aliasName, collectionName)...)
 			mlog.Info(ctx, "complete to invalidate collection meta cache", mlog.String("type", request.GetBase().GetMsgType().String()))
 		default:
 			mlog.Warn(ctx, "receive unexpected msgType of invalidate collection meta cache", mlog.String("msgType", request.GetBase().GetMsgType().String()))
 			aliasName = node.GetMetaCache().InvalidateCollectionMeta(ctx, request.GetDbName(), collectionName, collectionID, false)
-			deprecateShardCaches(append(aliasName, collectionName)...)
 		}
 	}
 	switch msgType {
@@ -258,21 +240,15 @@ func (node *Proxy) InvalidateCollectionMetaCache(ctx context.Context, request *p
 	return merr.Success(), nil
 }
 
-// InvalidateCollectionMetaCache invalidate the meta cache of specific collection.
+// InvalidateShardLeaderCache acknowledges invalidations from older coordinators.
 func (node *Proxy) InvalidateShardLeaderCache(ctx context.Context, request *proxypb.InvalidateShardLeaderCacheRequest) (*commonpb.Status, error) {
 	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
 		return merr.Status(err), nil
 	}
 	ctx = logutil.WithModule(ctx, moduleName)
 
-	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-InvalidateShardLeaderCache")
+	_, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-InvalidateShardLeaderCache")
 	defer sp.End()
-	mlog.Info(ctx, "received request to invalidate shard leader cache", mlog.Int64s("collectionIDs", request.GetCollectionIDs()))
-
-	node.shardMgr.InvalidateShardLeaderCache(request.GetCollectionIDs())
-
-	mlog.Info(ctx, "complete to invalidate shard leader cache", mlog.Int64s("collectionIDs", request.GetCollectionIDs()))
-
 	return merr.Success(), nil
 }
 
@@ -2409,10 +2385,7 @@ func (node *Proxy) Insert(ctx context.Context, request *milvuspb.InsertRequest) 
 		hookutil.SuccessCntKey:      successCnt,
 		hookutil.FailCntKey:         len(it.Result().ErrIndex),
 	}
-	if usageReporter != nil {
-		report[hookutil.WriteBytesKey] = it.WriteBytes()
-	}
-	reportMutationUsage(ctx, it.Result().GetStatus(), usageReporter, hookutil.OpTypeInsert, dbName, report)
+	reportMutationUsage(ctx, it.Result().GetStatus(), usageReporter, hookutil.OpTypeInsert, dbName, report, mutationUsage{writeBytes: it.WriteBytes()})
 	metrics.ProxyInsertVectors.
 		WithLabelValues(nodeID, dbName, collectionName).
 		Add(float64(successCnt))
@@ -2456,7 +2429,7 @@ func (node *Proxy) Delete(ctx context.Context, request *milvuspb.DeleteRequest) 
 		limiter, _ = node.GetRateLimiter()
 	}
 
-	dr := NewDeleteRunner(node, request, node.GetMetaCache(), node.rowIDAllocator, node.tsoAllocator, node.sched.DmQueue, node.lbPolicy, limiter)
+	dr := NewDeleteRunner(node, request, node.GetMetaCache(), node.rowIDAllocator, node.tsoAllocator, node.sched.DmQueue, limiter)
 	dr.SetViewQueryClient(node.viewQueryClient)
 	usageReporter := extension.RequestUsageReporter()
 	if usageReporter != nil {
@@ -2495,15 +2468,14 @@ func (node *Proxy) Delete(ctx context.Context, request *milvuspb.DeleteRequest) 
 
 	collectionName := request.CollectionName
 	report := map[string]any{hookutil.SuccessCntKey: successCnt}
+	var usage mutationUsage
 	if usageReporter != nil {
-		report[hookutil.WriteBytesKey] = dr.WriteBytes()
-		if readBytes, metered := dr.QueryReadBytes(); metered {
-			report[hookutil.BytesKey] = readBytes
-		}
+		usage.writeBytes = dr.WriteBytes()
+		usage.queryBytes, usage.hasQuery = dr.QueryReadBytes()
 	} else {
 		report[hookutil.RelatedCntKey] = dr.AllQueryCnt()
 	}
-	reportMutationUsage(ctx, dr.Result().GetStatus(), usageReporter, hookutil.OpTypeDelete, dbName, report)
+	reportMutationUsage(ctx, dr.Result().GetStatus(), usageReporter, hookutil.OpTypeDelete, dbName, report, usage)
 
 	if Params.QueryNodeCfg.StorageUsageTrackingEnabled.GetAsBool() {
 		metrics.ProxyScannedRemoteMB.WithLabelValues(nodeID, metrics.DeleteLabel, dbName, collectionName).Add(float64(dr.ScannedRemoteBytes()) / 1024 / 1024)
@@ -2626,13 +2598,12 @@ func (node *Proxy) Upsert(ctx context.Context, request *milvuspb.UpsertRequest) 
 		hookutil.SuccessCntKey:      it.Result().UpsertCnt,
 		hookutil.FailCntKey:         len(it.Result().ErrIndex),
 	}
+	var usage mutationUsage
 	if usageReporter != nil {
-		report[hookutil.WriteBytesKey] = it.WriteBytes()
-		if readBytes, metered := it.QueryReadBytes(); metered {
-			report[hookutil.BytesKey] = readBytes
-		}
+		usage.writeBytes = it.WriteBytes()
+		usage.queryBytes, usage.hasQuery = it.QueryReadBytes()
 	}
-	reportMutationUsage(ctx, it.Result().GetStatus(), usageReporter, hookutil.OpTypeUpsert, dbName, report)
+	reportMutationUsage(ctx, it.Result().GetStatus(), usageReporter, hookutil.OpTypeUpsert, dbName, report, usage)
 	SetStorageCost(it.Result().GetStatus(), it.StorageCost())
 	if Params.QueryNodeCfg.StorageUsageTrackingEnabled.GetAsBool() {
 		metrics.ProxyScannedRemoteMB.WithLabelValues(nodeID, metrics.UpsertLabel, dbName, collectionName).Add(float64(it.StorageCost().ScannedRemoteBytes) / 1024 / 1024)
@@ -2666,8 +2637,8 @@ func GetCollectionRateSubLabel(req any) string {
 
 // Search searches the most similar records of requests.
 func (node *Proxy) Search(ctx context.Context, request *milvuspb.SearchRequest) (retResp *milvuspb.SearchResults, retErr error) {
-	// Register the request before anything else so that it is listable and
-	// cancellable for its whole lifetime, including the retries below.
+	// Register before the retry loop, or reuse the owning ExecuteDQL's entry.
+	// A child gets no entry to finish or unregister independently of its batch.
 	ctx, entry := node.registerRequest(ctx, searchRequestInfo(request))
 	defer node.unregisterRequest(entry)
 
@@ -3223,55 +3194,6 @@ type searchByPKPreflight struct {
 	collectionInfo *collectionInfo
 }
 
-// copySearchRequestForAttempt isolates the fields mutated while preparing a
-// search attempt without copying immutable vector payloads.
-func copySearchRequestForAttempt(request *milvuspb.SearchRequest) *milvuspb.SearchRequest {
-	if request == nil {
-		return nil
-	}
-	copied := &milvuspb.SearchRequest{
-		Base:                  request.GetBase(),
-		DbName:                request.GetDbName(),
-		CollectionName:        request.GetCollectionName(),
-		PartitionNames:        request.GetPartitionNames(),
-		Dsl:                   request.GetDsl(),
-		SearchInput:           request.GetSearchInput(),
-		DslType:               request.GetDslType(),
-		OutputFields:          request.GetOutputFields(),
-		SearchParams:          slices.Clone(request.GetSearchParams()),
-		TravelTimestamp:       request.GetTravelTimestamp(),
-		GuaranteeTimestamp:    request.GetGuaranteeTimestamp(),
-		Nq:                    request.GetNq(),
-		NotReturnAllMeta:      request.GetNotReturnAllMeta(),
-		ConsistencyLevel:      request.GetConsistencyLevel(),
-		UseDefaultConsistency: request.GetUseDefaultConsistency(),
-		SearchByPrimaryKeys:   request.GetSearchByPrimaryKeys(),
-		ExprTemplateValues:    request.GetExprTemplateValues(),
-		FunctionScore:         request.GetFunctionScore(),
-		Namespace:             request.Namespace,
-		Highlighter:           request.GetHighlighter(),
-		SearchAggregation:     request.GetSearchAggregation(),
-		FunctionChains:        request.GetFunctionChains(),
-	}
-	for _, subRequest := range request.GetSubReqs() {
-		if subRequest == nil {
-			copied.SubReqs = append(copied.SubReqs, nil)
-			continue
-		}
-		copied.SubReqs = append(copied.SubReqs, &milvuspb.SubSearchRequest{
-			Dsl:                subRequest.GetDsl(),
-			PlaceholderGroup:   subRequest.GetPlaceholderGroup(),
-			DslType:            subRequest.GetDslType(),
-			SearchParams:       slices.Clone(subRequest.GetSearchParams()),
-			Nq:                 subRequest.GetNq(),
-			ExprTemplateValues: subRequest.GetExprTemplateValues(),
-			Namespace:          subRequest.Namespace,
-			FunctionChains:     subRequest.GetFunctionChains(),
-		})
-	}
-	return copied
-}
-
 func (node *Proxy) preflightSearchByPK(ctx context.Context, request *milvuspb.SearchRequest) (*searchByPKPreflight, error) {
 	ids := request.GetIds()
 	if ids == nil || typeutil.GetSizeOfIDs(ids) == 0 {
@@ -3311,7 +3233,7 @@ func (node *Proxy) prepareSearchByPKAttempt(ctx context.Context, request *milvus
 	if err != nil || preflight == nil {
 		return request, preflight, err
 	}
-	return copySearchRequestForAttempt(request), preflight, nil
+	return proto.CloneOf(request), preflight, nil
 }
 
 // transformSearchByPK rewrites an ID search after its non-mutating preflight.
@@ -3773,7 +3695,7 @@ func (node *Proxy) Query(ctx context.Context, request *milvuspb.QueryRequest) (r
 	reporter := extension.RequestUsageReporter()
 	collectUsage := reporter != nil && node.viewQueryClient != nil
 	var result *milvuspb.QueryResults
-	var usageBytes int64
+	var usageBytes querymeter.ReadBytes
 	err := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), request.GetQueryParams(), func(ctx context.Context) (bool, error) {
 		var err error
 		result, usageBytes, err = node.executeQuery(ctx, request, collectUsage)
@@ -3793,20 +3715,12 @@ func (node *Proxy) Query(ctx context.Context, request *milvuspb.QueryRequest) (r
 		if err := ctx.Err(); err != nil {
 			return &milvuspb.QueryResults{Status: merr.Status(err)}, nil
 		}
-		username := GetCurUserFromContextOrDefault(ctx)
-		value := reporter.Report(map[string]any{
-			hookutil.OpTypeKey:   hookutil.OpTypeQuery,
-			hookutil.DatabaseKey: request.GetDbName(),
-			hookutil.UsernameKey: username,
-			hookutil.BytesKey:    usageBytes,
-		})
-		SetReportValue(result.GetStatus(), value)
-		metrics.ProxyReportValue.WithLabelValues(paramtable.GetStringNodeID(), hookutil.OpTypeQuery, request.GetDbName(), username).Add(float64(value))
+		reportReadUsage(ctx, result.GetStatus(), reporter, hookutil.OpTypeQuery, request.GetDbName(), usageBytes)
 	}
 	return result, nil
 }
 
-func (node *Proxy) executeQuery(ctx context.Context, request *milvuspb.QueryRequest, collectUsage bool) (*milvuspb.QueryResults, int64, error) {
+func (node *Proxy) executeQuery(ctx context.Context, request *milvuspb.QueryRequest, collectUsage bool) (*milvuspb.QueryResults, querymeter.ReadBytes, error) {
 	ctx, finishAttempt := extension.BeginDQLAttempt(ctx)
 	defer finishAttempt()
 	qt := NewQueryTask(ctx, node, request, nil, &internalpb.RetrieveRequest{
@@ -3823,7 +3737,7 @@ func (node *Proxy) executeQuery(ctx context.Context, request *milvuspb.QueryRequ
 	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
 		return &milvuspb.QueryResults{
 			Status: merr.Status(err),
-		}, 0, nil
+		}, querymeter.ReadBytes{}, nil
 	}
 
 	ctx, sp := otel.Tracer(typeutil.ProxyRole).Start(ctx, "Proxy-Query")
@@ -3849,7 +3763,7 @@ func (node *Proxy) executeQuery(ctx context.Context, request *milvuspb.QueryRequ
 	}
 
 	if err != nil || !merr.Ok(res.Status) {
-		return res, 0, err
+		return res, querymeter.ReadBytes{}, err
 	}
 
 	mlog.Debug(ctx, rpcDone(method))
@@ -3876,7 +3790,7 @@ func (node *Proxy) executeQuery(ctx context.Context, request *milvuspb.QueryRequ
 		r, _ := protojson.Marshal(res)
 		mlog.Debug(ctx, "Count result", mlog.String("result", string(r)))
 	}
-	return res, 0, nil
+	return res, querymeter.ReadBytes{}, nil
 }
 
 // CreateAlias create alias for collection, then you can search the collection with alias.

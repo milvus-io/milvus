@@ -48,7 +48,7 @@ func TestStatisticsUsesPinnedReadStateAndPartitionScope(t *testing.T) {
 
 		ctx, cancel := context.WithCancel(t.Context())
 		mgr.beforeQuery = cancel
-		_, err = h.Statistics(ctx, &viewpb.StatisticsOnViewRequest{
+		_, err = server.StatisticsOnView(ctx, &viewpb.StatisticsOnViewRequest{
 			ShardId: view.ShardID().IntoProto(), Version: view.QueryViewKey().QueryViewVersion.IntoProto(),
 			Mvcc: &viewpb.QueryPlanMVCC{},
 		})

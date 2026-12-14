@@ -271,6 +271,9 @@ type walMaterializeTask struct {
 }
 
 func (t *walMaterializeTask) Execute(ctx context.Context) error {
+	if !t.owner.runtime.FlushBarrier.Allows(t.owner.vchannel, t.through) {
+		return nodescheduler.ErrDelay
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.done {

@@ -17,64 +17,6 @@ func (_m *MockChannelsMgr) EXPECT() *MockChannelsMgr_Expecter {
 	return &MockChannelsMgr_Expecter{mock: &_m.Mock}
 }
 
-// GetChannels provides a mock function with given fields: collectionID
-func (_m *MockChannelsMgr) GetChannels(collectionID int64) ([]string, error) {
-	ret := _m.Called(collectionID)
-
-	if len(ret) == 0 {
-		panic("no return value specified for GetChannels")
-	}
-
-	var r0 []string
-	var r1 error
-	if rf, ok := ret.Get(0).(func(int64) ([]string, error)); ok {
-		return rf(collectionID)
-	}
-	if rf, ok := ret.Get(0).(func(int64) []string); ok {
-		r0 = rf(collectionID)
-	} else {
-		if ret.Get(0) != nil {
-			r0 = ret.Get(0).([]string)
-		}
-	}
-
-	if rf, ok := ret.Get(1).(func(int64) error); ok {
-		r1 = rf(collectionID)
-	} else {
-		r1 = ret.Error(1)
-	}
-
-	return r0, r1
-}
-
-// MockChannelsMgr_GetChannels_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'GetChannels'
-type MockChannelsMgr_GetChannels_Call struct {
-	*mock.Call
-}
-
-// GetChannels is a helper method to define mock.On call
-//   - collectionID int64
-func (_e *MockChannelsMgr_Expecter) GetChannels(collectionID interface{}) *MockChannelsMgr_GetChannels_Call {
-	return &MockChannelsMgr_GetChannels_Call{Call: _e.mock.On("GetChannels", collectionID)}
-}
-
-func (_c *MockChannelsMgr_GetChannels_Call) Run(run func(collectionID int64)) *MockChannelsMgr_GetChannels_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].(int64))
-	})
-	return _c
-}
-
-func (_c *MockChannelsMgr_GetChannels_Call) Return(_a0 []string, _a1 error) *MockChannelsMgr_GetChannels_Call {
-	_c.Call.Return(_a0, _a1)
-	return _c
-}
-
-func (_c *MockChannelsMgr_GetChannels_Call) RunAndReturn(run func(int64) ([]string, error)) *MockChannelsMgr_GetChannels_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
 // GetVChannels provides a mock function with given fields: collectionID
 func (_m *MockChannelsMgr) GetVChannels(collectionID int64) ([]string, error) {
 	ret := _m.Called(collectionID)

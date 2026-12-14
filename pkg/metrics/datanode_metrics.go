@@ -431,6 +431,14 @@ var (
 			Buckets:   indexBucket,
 		}, []string{nodeIDLabelName, "stage"})
 
+	DataNodePKIndexCompactionRunning = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataNodeRole,
+			Name:      "pkindex_compaction_running",
+			Help:      "number of primary key index compaction tasks running on the node",
+		}, []string{nodeIDLabelName})
+
 	DataNodeTaskResource = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
@@ -554,6 +562,8 @@ func registerDataNodeOnce(registry *prometheus.Registry) {
 	registry.MustRegister(DataNodeImportV3ReshardBytes)
 	registry.MustRegister(DataNodeImportV3ReshardRows)
 	registry.MustRegister(DataNodeImportV3ReshardStageLatency)
+	registry.MustRegister(DataNodePKIndexCompactionRunning)
+
 	registry.MustRegister(DataNodeTaskResource)
 	registry.MustRegister(&dataNodePoolMetricsCollector{})
 	// DataNode runs the C++ core (index build / analyze via cgo), so it produces

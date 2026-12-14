@@ -44,7 +44,7 @@ func TestAggregatePartialAcrossEmptyShard(t *testing.T) {
 			outputMap, err := agg.NewAggregationFieldMap([]string{tc.op + "(pk)"}, nil, operators)
 			require.NoError(t, err)
 			request := &queryclient.LegacyQueryRequest{Schema: schema, Req: &internalpb.RetrieveRequest{Aggregates: agg.AggregatesToPB(operators)}}
-			pipeline, err := dql.NewQueryPipeline(schema, -1, 0, reduce.IReduceNoOrder, nil, nil, request.Req.Aggregates, outputMap, nil)
+			pipeline, err := dql.NewQueryPipeline(schema, -1, 0, reduce.IReduceNoOrder, nil, nil, request.Req.Aggregates, outputMap, nil, nil)
 			require.NoError(t, err)
 			plans := []queryclient.ShardPlan{
 				{ShardID: qviews.ShardID{VChannel: "empty_1v0", ReplicaID: 1}, Mvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 100}, ExecutionSummary: &viewpb.ExecutionSummary{GlobalOptimizer: &viewpb.GlobalOptimizerExecutionSummary{Flags: 1 << viewpb.GlobalOptimizerExecutionSummary_PrunedByScalarFiltering}}},

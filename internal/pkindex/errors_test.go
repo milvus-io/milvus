@@ -103,3 +103,44 @@ func TestToMerrUncategorized(t *testing.T) {
 	assert.Contains(t, got.Error(), "generation 7")
 	assert.Contains(t, got.Error(), "not frozen")
 }
+
+func TestMarkRemoteExemptsPermanentErrors(t *testing.T) {
+	permanent := []struct {
+		name string
+		err  error
+		want error
+	}{
+		{"permission_denied", merr.WrapErrIoPermissionDenied("k", errors.New("denied")), merr.ErrIoPermissionDenied},
+		{"bucket_not_found", merr.WrapErrIoBucketNotFound("b", errors.New("missing")), merr.ErrIoBucketNotFound},
+		{"invalid_credentials", merr.WrapErrIoInvalidCredentials("k", errors.New("bad creds")), merr.ErrIoInvalidCredentials},
+		{"entity_too_large", merr.WrapErrIoEntityTooLarge("k", errors.New("too large")), merr.ErrIoEntityTooLarge},
+		{"invalid_argument", merr.WrapErrIoInvalidArgument("k", errors.New("bad arg")), merr.ErrIoInvalidArgument},
+		{"invalid_range", merr.WrapErrIoInvalidRange("k", errors.New("bad range")), merr.ErrIoInvalidRange},
+		{"parameter_invalid", merr.WrapErrParameterInvalidMsg("unsupported TLS version"), merr.ErrParameterInvalid},
+		{"parameter_missing", merr.WrapErrParameterMissingMsg("SPN requires env"), merr.ErrParameterMissing},
+	}
+	for _, tc := range permanent {
+		t.Run(tc.name, func(t *testing.T) {
+			got := MarkRemote(tc.err, "op")
+			require.False(t, errors.Is(got, ErrUnavailable), "permanent error must not be marked ErrUnavailable")
+			require.True(t, errors.Is(got, tc.want))
+			assert.Equal(t, merr.Code(tc.want), merr.Code(ToMerr(got)))
+		})
+	}
+
+	// Transient/generic errors and ErrServiceInternal stay marked ErrUnavailable.
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"plain_error", errors.New("connection reset")},
+		{"io_failed", merr.WrapErrIoFailedReason("transient")},
+		{"service_internal", merr.WrapErrServiceInternalMsg("internal")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := MarkRemote(tc.err, "op")
+			require.True(t, errors.Is(got, ErrUnavailable))
+			assert.Equal(t, merr.Code(merr.ErrServiceUnavailable), merr.Code(ToMerr(got)))
+		})
+	}
+}

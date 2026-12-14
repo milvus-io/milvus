@@ -225,6 +225,7 @@ func TestManagerBootstrapCollection(t *testing.T) {
 	require.NoError(t, err)
 	defer ref.Deref()
 	view := ref.DataView()
+	requireVersion(t, view.GetMinimumHandoffDataVersion(), 1, 0)
 	require.Len(t, view.GetShards(), 2)
 	require.Equal(t, []int64{10, 20}, view.GetShards()[0].GetPartitions()[0].GetSegmentIds())
 	require.Equal(t, int64(100), view.GetShards()[0].GetPartitions()[0].GetPartitionId())
