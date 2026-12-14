@@ -2493,6 +2493,7 @@ func buildRESTSearchResponse(ctx context.Context, response *milvuspb.SearchResul
 	}
 	return body, true
 }
+
 func (h *HandlersV2) advancedSearch(ctx context.Context, c *gin.Context, anyReq any, dbName string) (interface{}, error) {
 	vectorEncoding, err := parseFloatVectorEncoding(c.Request.Header)
 	if err != nil {
