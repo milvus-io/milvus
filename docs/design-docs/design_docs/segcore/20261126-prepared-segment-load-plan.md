@@ -47,8 +47,10 @@ a validity bitmap, but no vector payload. Struct sub-fields with existing elemen
 offsets retain conservative sizing until those element counts are available to
 planning.
 
-Prepared plans count text indexes scheduled for loading, replacement, or
-local construction. Persisted indexes use artifact metadata and the mmap policy
+Prepared plans exclude persisted scalar, vector, and text index payloads when
+execution only registers a factory for first access. Disabling warmup alone
+does not exclude an index. The estimate still covers local text index builds.
+Persisted indexes use artifact metadata and the mmap policy
 captured by the diff. For StructArray fields the bitmap estimate uses parent
 rows multiplied by the configured maximum element count per row. Local builds
 use source sizes to estimate the output and reserve one Tantivy writer per
@@ -183,7 +185,7 @@ Native preparation is queued at HIGH priority on the existing load CPU executor;
 
 A lazy projection in LoadDiff alone is not a guarantee of deferred payload reads. Preparation resolves effective warmup using the same helper as execution and records exact internal V3 projections that can defer payload reads. Execution preserves those decisions across warmup, lazy-load, and local-format configuration changes; subsequent queries materialize the lazy column with warmup disabled.
 
-Only these prepared deferred projections omit payload costs from `loading`. They retain a metadata/proxy allowance (including schema metadata), rather than reporting zero memory. Vortex, struct-array offset construction, pending text/interim index builds, and unresolved projections remain conservatively charged. Async warmup and index loading retain their existing estimates and budget lifetime; this change does not extend reservations to asynchronous completion.
+Only these prepared deferred column projections omit column payload costs from `loading`. They retain a metadata/proxy allowance (including schema metadata), rather than reporting zero memory. Vortex, struct-array offset construction, pending text/interim index builds, and unresolved projections remain conservatively charged. Async warmup and eager index loading retain their existing estimates and budget lifetime; this change does not extend reservations to asynchronous completion.
 
 When supplied size metadata cannot identify a column group, field membership is used when available. Unmatched projections share one whole-input fallback instead of each copying every supplied binlog.
 

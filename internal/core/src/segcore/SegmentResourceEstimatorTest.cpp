@@ -287,6 +287,59 @@ TEST_F(SegmentResourceEstimatorTest, TextDiffChargesNewReaderAndElementBitmap) {
     }
 }
 
+TEST_F(SegmentResourceEstimatorTest, DiffSkipsOnlyLazyIndexSlots) {
+    proto::cgo::BatchLoadResourceRequest request;
+    auto* input = AddFieldSegment(request, proto::schema::FloatVector, 1024);
+    auto* dim = input->mutable_schema()->mutable_fields(0)->add_type_params();
+    dim->set_key("dim");
+    dim->set_value("4");
+    auto* pk = input->mutable_schema()->add_fields();
+    pk->set_fieldid(101);
+    pk->set_name("pk");
+    pk->set_data_type(proto::schema::Int64);
+    pk->set_is_primary_key(true);
+    auto* field = input->mutable_schema()->add_fields();
+    field->set_fieldid(102);
+    field->set_name("description");
+    field->set_data_type(proto::schema::VarChar);
+    auto* length = field->add_type_params();
+    length->set_key("max_length");
+    length->set_value("1024");
+    auto schema = Schema::ParseFrom(input->schema());
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    SegmentLoadInfo target(proto::segcore::SegmentLoadInfo{}, layout);
+    LoadDiff diff;
+    auto& scalar = diff.indexes_to_load[FieldId(101)].emplace_back();
+    scalar.schema = *pk;
+    scalar.index_params = {{"index_type", "INVERTED"}};
+    scalar.index_size = 1024;
+    scalar.warmup_policy = "disable";
+    auto peak = [&] {
+        return PrivatePeak(
+            EstimateLoadDiffResources(request, target, diff, layout).profile);
+    };
+    const auto eager = peak();
+    EXPECT_GT(eager.memory_bytes, 0);
+
+    auto& vector = diff.indexes_to_replace[FieldId(100)].emplace_back();
+    vector.schema = input->schema().fields(0);
+    vector.index_params = {{"index_type", "FLAT"}, {"metric_type", "L2"}};
+    vector.index_size = 1024;
+    vector.use_lazy_slot = true;
+    auto text = std::make_shared<proto::indexcgo::LoadTextIndexInfo>();
+    text->set_index_size(1024);
+    diff.text_indexes_to_load[FieldId(102)] = {text, true};
+    const auto mixed = peak();
+    EXPECT_EQ(mixed.memory_bytes, eager.memory_bytes);
+    EXPECT_EQ(mixed.disk_bytes, eager.disk_bytes);
+
+    scalar.use_lazy_slot = true;
+    const auto lazy = peak();
+    EXPECT_EQ(lazy.memory_bytes, 0);
+    EXPECT_EQ(lazy.disk_bytes, 0);
+}
+
 TEST_F(SegmentResourceEstimatorTest, TextBuildSharesGroupPayloadOnly) {
     for (bool mixed_mmap : {false, true}) {
         proto::cgo::BatchLoadResourceRequest request;

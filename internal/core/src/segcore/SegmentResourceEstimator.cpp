@@ -202,6 +202,9 @@ EstimateTextIndexActions(const proto::cgo::SegmentLoadResources& input,
         {index::INDEX_TYPE, index::INVERTED_INDEX_TYPE},
         {index::SCALAR_INDEX_ENGINE_VERSION, "3"}};
     for (const auto& [id, action] : diff.text_indexes_to_load) {
+        if (action.lazy) {
+            continue;
+        }
         const auto& info = action.info;
         const bool packed =
             info->files_size() == 1 && info->files(0).ends_with(".v3");
@@ -1085,6 +1088,9 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
     auto add_indexes = [&](const auto& indexes) {
         for (const auto& [id, entries] : indexes) {
             for (const auto& index : entries) {
+                if (index.use_lazy_slot) {
+                    continue;
+                }
                 auto* info = input->add_indexes();
                 *info->mutable_field() = index.schema;
                 info->set_enable_mmap(index.enable_mmap);
