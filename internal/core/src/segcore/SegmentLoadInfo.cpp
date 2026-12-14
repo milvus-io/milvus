@@ -69,6 +69,12 @@ LoadDiffInputState::Capture(const PublishedSegmentState* snapshot) {
         }
     }
     if (snapshot->runtime) {
+        for (const auto& [name, offsets] :
+             snapshot->runtime->struct_to_element_offsets) {
+            if (offsets) {
+                input.ready_struct_offsets.insert(name);
+            }
+        }
         for (const auto& [field, column] : snapshot->runtime->fields) {
             input.stored_fields.insert(field);
         }

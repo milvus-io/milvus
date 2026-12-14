@@ -118,7 +118,7 @@ typedef struct {
     uint64_t timestamp_memory_bytes;
     uint64_t interim_index_bytes;
     uint64_t mmap_field_count;
-    uint64_t local_text_build_memory_bytes;
+    uint64_t non_evictable_memory_bytes;
     CLoadResourceProfile profile;
     bool has_index_loads;
 } CSegmentLoadEstimate;

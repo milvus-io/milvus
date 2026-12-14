@@ -85,12 +85,16 @@ struct LoadDiffInputState {
     std::unordered_set<FieldId> interim_raw_fields;
     std::unordered_set<FieldId> interim_index_fields;
     std::unordered_set<FieldId> stored_fields;
+    std::unordered_set<std::string> ready_struct_offsets;
     std::vector<IndexKey> text_indexes;
 
     static LoadDiffInputState
     Capture(const PublishedSegmentState* snapshot);
 };
 
+// Each parent shares one offset table across all its children.
+using StructOffsetBuilds =
+    std::unordered_map<std::string, std::vector<FieldId>>;
 using BinlogLoadPolicies = std::map<std::vector<FieldId>, FieldLoadPolicy>;
 struct ColumnGroupLoadPolicy {
     FieldLoadPolicy fields;
@@ -154,6 +158,7 @@ struct LoadDiff {
     // Final physical formats and logical fields used by struct-offset updates.
     std::vector<VortexColumnGroupLocalFormat> column_group_formats;
     std::unordered_set<FieldId> loaded_column_fields;
+    StructOffsetBuilds struct_offsets_to_build;
 
     // Lazy projections whose payload is not consumed by another load action.
     DeferredColumnGroups deferred_column_groups;
@@ -222,9 +227,9 @@ struct LoadDiff {
 
     [[nodiscard]] bool
     HasChanges() const {
-        return !indexes_to_load.empty() || !indexes_to_replace.empty() ||
-               !binlogs_to_load.empty() || !binlogs_to_replace.empty() ||
-               !column_groups_to_load.empty() ||
+        return !struct_offsets_to_build.empty() || !indexes_to_load.empty() ||
+               !indexes_to_replace.empty() || !binlogs_to_load.empty() ||
+               !binlogs_to_replace.empty() || !column_groups_to_load.empty() ||
                !column_groups_to_replace.empty() ||
                !column_groups_to_lazyload.empty() ||
                !column_groups_to_lazyreplace.empty() ||

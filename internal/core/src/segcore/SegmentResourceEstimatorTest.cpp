@@ -308,7 +308,7 @@ TEST_F(SegmentResourceEstimatorTest, TextDiffChargesNewReaderAndElementBitmap) {
             EXPECT_GE(PrivatePeak(estimate.profile).memory_bytes,
                       resident + (mmap ? 0 : 1500));
             EXPECT_EQ(PrivatePeak(estimate.profile).disk_bytes, 1500);
-            EXPECT_EQ(estimate.local_text_build_memory_bytes, 0);
+            EXPECT_EQ(estimate.non_evictable_memory_bytes, 0);
         }
     }
 }
@@ -457,7 +457,7 @@ TEST_F(SegmentResourceEstimatorTest,
     constexpr auto scratch = tantivy::DEFAULT_OVERALL_MEMORY_BUDGET_IN_BYTES;
     constexpr auto payload = 1000u + 100u * sizeof(uint32_t);
     constexpr auto resident = 2 * (index::kScalarIndexFixedResidentBytes + 16u);
-    EXPECT_EQ(estimate.local_text_build_memory_bytes, scratch);
+    EXPECT_EQ(estimate.non_evictable_memory_bytes, scratch);
     EXPECT_EQ(estimate.profile.added_usage.memory_bytes, resident + payload);
     EXPECT_EQ(estimate.profile.private_overhead.memory_bytes, scratch + 2000);
     EXPECT_EQ(PrivatePeak(estimate.profile).disk_bytes, payload);

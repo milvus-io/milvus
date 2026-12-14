@@ -51,8 +51,9 @@ SharedLoadOverheadLimit();
 struct LoadDiffResourceEstimate {
     SegmentResourceUsage resources;
     CLoadResourceProfile profile{};
-    // Local build scratch is incurred before the tiered cache owns the reader.
-    uint64_t local_text_build_memory_bytes{0};
+    // Subset of added usage and private scratch retained by tiered admission.
+    // Includes shared struct offsets and the local text writer.
+    uint64_t non_evictable_memory_bytes{0};
 };
 
 // Estimates only actions in diff, without estimating whole-target occupancy.

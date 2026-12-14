@@ -2101,11 +2101,10 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         RuntimeResourceState& runtime,
         const SealedFieldLayoutPtr& schema_snapshot,
         const SegmentLoadInfo& segment_load_info,
-        const std::unordered_set<FieldId>& affected_fields,
+        const StructOffsetBuilds& builds,
         milvus::OpContext* op_ctx,
         const std::unordered_set<FieldId>& newly_loaded_fields = {},
-        const std::unordered_set<FieldId>& excluded_fields = {},
-        bool rebuild_all = false);
+        const std::unordered_set<FieldId>& excluded_fields = {});
 
     void
     RegisterStructElementOffsetsForField(const FieldMeta& field_meta,
@@ -2780,9 +2779,10 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     LoadDiff
     TestPrepareLoadActions(const SegmentLoadInfo& info,
                            LoadDiff& diff,
-                           const TestFieldLayout& fields) const {
+                           const TestFieldLayout& fields,
+                           const LoadDiffInputState& existing = {}) const {
         auto prepared = diff;
-        PrepareLoadActions(info, prepared, fields);
+        PrepareLoadActions(info, prepared, fields, existing);
         return prepared;
     }
 

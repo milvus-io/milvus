@@ -271,6 +271,7 @@ EstimateTextIndexActions(const google::protobuf::RepeatedPtrField<
         }
     }
     uint64_t retained_source_memory = 0;
+    uint64_t writer_peak = 0;
     std::unordered_set<const proto::segcore::FieldBinlog*> charged[2];
     for (const auto& [id, build] : diff.text_indexes_to_create) {
         const auto& field = fields[id];
@@ -340,14 +341,15 @@ EstimateTextIndexActions(const google::protobuf::RepeatedPtrField<
                                   : field.is_nullable();
         const auto null_offsets =
             nullable ? SaturatingMultiply(docs, 2 * sizeof(size_t)) : 0;
-        estimate.local_text_build_memory_bytes = std::max(
-            estimate.local_text_build_memory_bytes,
+        writer_peak = std::max(
+            writer_peak,
             SaturatingAdd(tantivy::DEFAULT_OVERALL_MEMORY_BUDGET_IN_BYTES,
                           null_offsets));
     }
 
-    const auto scratch = SaturatingAdd(estimate.local_text_build_memory_bytes,
-                                       retained_source_memory);
+    estimate.non_evictable_memory_bytes =
+        SaturatingAdd(estimate.non_evictable_memory_bytes, writer_peak);
+    const auto scratch = SaturatingAdd(writer_peak, retained_source_memory);
     estimate.profile.private_overhead.memory_bytes =
         SaturatingAdd(estimate.profile.private_overhead.memory_bytes, scratch);
 }
@@ -1597,6 +1599,19 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
                              profile);
     EstimateJsonStatsActions(
         target, diff, options.json_stats_expansion, profile);
+    if (!diff.struct_offsets_to_build.empty()) {
+        // One uint32 per row and per element. Without element counts, assume
+        // ten elements per row, matching the previous Go admission estimate.
+        constexpr uint64_t bytes_per_row = sizeof(uint32_t) * (1 + 10);
+        const auto bytes = SaturatingMultiply(
+            SaturatingMultiply(Nonnegative(target.GetNumOfRows()),
+                               bytes_per_row),
+            diff.struct_offsets_to_build.size());
+        auto& added = profile.profile.added_usage.memory_bytes;
+        added = SaturatingAdd(added, bytes);
+        profile.non_evictable_memory_bytes =
+            SaturatingAdd(profile.non_evictable_memory_bytes, bytes);
+    }
     return profile;
 }
 

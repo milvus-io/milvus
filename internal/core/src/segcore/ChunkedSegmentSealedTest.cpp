@@ -89,6 +89,7 @@
 #include "segcore/Collection.h"
 #include "segcore/segment_c.h"
 #include "segcore/SegcoreConfig.h"
+#include "segcore/SegmentResourceEstimator.h"
 #include "segcore/SegmentSealed.h"
 #include "segcore/Types.h"
 #include "segcore/Utils.h"
@@ -2259,6 +2260,40 @@ TEST(test_chunk_segment, ReopenSharesCachedColumnGroupsForSameManifest) {
     EXPECT_NE(next_groups, groups);
     EXPECT_EQ(first->TestGetLoadInfoSnapshot()->GetCachedColumnGroups(),
               groups);
+}
+
+TEST(test_chunk_segment, PlanStructOffsetsOncePerChangedParent) {
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto label =
+        schema->AddDebugArrayField("items[label]", DataType::INT64, true);
+    schema->AddDebugArrayField("items[score]", DataType::INT32, true);
+    auto segment = segcore::CreateSealedSegment(schema);
+    auto* sealed =
+        dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    auto layout = sealed->TestGetPublishedStateSnapshot()->fields;
+    proto::segcore::SegmentLoadInfo info;
+    info.set_num_of_rows(5);
+    segcore::SegmentLoadInfo target(info, layout);
+    segcore::LoadDiff diff;
+    segcore::LoadDiffInputState existing;
+    existing.fields = layout;
+    auto check = [&](uint64_t bytes) {
+        const auto prepared =
+            sealed->TestPrepareLoadActions(target, diff, schema, existing);
+        const auto estimate =
+            segcore::EstimateLoadDiffResources(target, prepared, layout);
+        EXPECT_EQ(estimate.profile.added_usage.memory_bytes, bytes);
+        EXPECT_EQ(estimate.non_evictable_memory_bytes, bytes);
+        EXPECT_EQ(estimate.profile.private_overhead.memory_bytes, 0);
+    };
+    check(5 * 44);
+    existing.ready_struct_offsets.insert("items");
+    check(0);
+    diff.loaded_column_fields.insert(label);
+    check(5 * 44);
 }
 
 TEST(test_chunk_segment, ReadStateLoadScopeReleasesStructOffsets) {

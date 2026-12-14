@@ -218,8 +218,7 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 // EstimateAncillaryLoadingResource covers the first of two reservation stages
 // for QV sealed segment loads.
 //
-//  1. Go reserves stats logs, delta logs
-//     and struct array offsets once for the entire physical preparation.
+//  1. Go reserves stats logs and delta logs once for the entire physical preparation.
 //  2. For each prepared LoadPlan, EstimateLoadDiffResources in
 //     SegmentResourceEstimator.cpp estimates raw fields, indexes, timestamps,
 //     interim indexes, JSON stats, text indexes, and both private and shared overhead.
@@ -245,20 +244,16 @@ func estimateAncillaryLoadingResource(schema *schemapb.CollectionSchema, loadInf
 		}
 		usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, scaleLoadBytes(float64(memSize), expansionFactor))
 	}
-	rowCount := uint64(loadInfo.GetNumOfRows())
-	for range len(schema.GetStructArrayFields()) {
-		usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, scaleLoadBytes(float64(rowCount), 44))
-	}
 	return usage
 }
 
 // PreparedNativeLoadingResource applies tiered eviction policy to private costs.
 // The pacer accounts for shared overhead across concurrent loads separately.
-func PreparedNativeLoadingResource(added, privateOverhead LoadResource, timestamp, interim, localTextBuildMemory uint64, mmapCount int, options SegmentLoadingEstimateOptions) SegmentResourceUsage {
+func PreparedNativeLoadingResource(added, privateOverhead LoadResource, timestamp, interim, nonEvictableMemory uint64, mmapCount int, options SegmentLoadingEstimateOptions) SegmentResourceUsage {
 	usage := SegmentResourceUsage{MemoryBytes: timestamp, MmapFieldCount: mmapCount}
 	if options.TieredEvictionEnabled {
-		// The cache admits reader cells, but the local writer runs first.
-		usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, localTextBuildMemory)
+		// The cache does not own struct offsets or the local text writer.
+		usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, nonEvictableMemory)
 		return usage
 	}
 	usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, addPreparedLoadBytes(added.MemorySize, privateOverhead.MemorySize))

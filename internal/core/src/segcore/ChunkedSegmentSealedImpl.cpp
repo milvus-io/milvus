@@ -8408,16 +8408,10 @@ ChunkedSegmentSealedImpl::load_field_data_common(
     });
 }
 
-void
-ChunkedSegmentSealedImpl::InvalidateStaleStructElementOffsets(
-    const SealedFieldLayoutPtr& current_schema,
-    const SealedFieldLayoutPtr& target_schema,
-    RuntimeResourceState& runtime) {
-    if (runtime.struct_to_element_offsets.empty() &&
-        runtime.struct_element_offsets_map.empty()) {
-        return;
-    }
-
+namespace {
+std::unordered_set<std::string>
+StaleStructOffsets(const SealedFieldLayoutPtr& current_schema,
+                   const SealedFieldLayoutPtr& target_schema) {
     std::unordered_set<std::string> affected_structs;
     for (auto field_id : current_schema->get_field_ids()) {
         const auto current_name =
@@ -8443,6 +8437,40 @@ ChunkedSegmentSealedImpl::InvalidateStaleStructElementOffsets(
             affected_structs.insert(*target_name);
         }
     }
+    return affected_structs;
+}
+
+StructOffsetBuilds
+PlanStructOffsets(const SealedFieldLayoutPtr& schema,
+                  const auto& affected,
+                  const auto& reusable) {
+    StructOffsetBuilds builds;
+    for (auto id : schema->get_field_ids()) {
+        if (auto name = GetStructNameForArrayField((*schema)[id])) {
+            builds[*name].push_back(id);
+        }
+    }
+    std::erase_if(builds, [&](const auto& entry) {
+        const auto& [name, children] = entry;
+        return reusable(name) &&
+               std::none_of(children.begin(), children.end(), affected);
+    });
+    return builds;
+}
+}  // namespace
+
+void
+ChunkedSegmentSealedImpl::InvalidateStaleStructElementOffsets(
+    const SealedFieldLayoutPtr& current_schema,
+    const SealedFieldLayoutPtr& target_schema,
+    RuntimeResourceState& runtime) {
+    if (runtime.struct_to_element_offsets.empty() &&
+        runtime.struct_element_offsets_map.empty()) {
+        return;
+    }
+
+    const auto affected_structs =
+        StaleStructOffsets(current_schema, target_schema);
     for (const auto& name : affected_structs) {
         runtime.struct_to_element_offsets.erase(name);
     }
@@ -8515,32 +8543,13 @@ ChunkedSegmentSealedImpl::BuildStructElementOffsets(
     RuntimeResourceState& runtime,
     const SealedFieldLayoutPtr& schema_snapshot,
     const SegmentLoadInfo& segment_load_info,
-    const std::unordered_set<FieldId>& affected_fields,
+    const StructOffsetBuilds& builds,
     milvus::OpContext* op_ctx,
     const std::unordered_set<FieldId>& newly_loaded_fields,
-    const std::unordered_set<FieldId>& excluded_fields,
-    bool rebuild_all) {
-    // TODO(plan): Plan struct-offset rebuilds and source fields from captured inventory and target metadata.
-    std::unordered_map<std::string, std::vector<FieldId>> struct_fields;
-    std::unordered_set<std::string> affected_structs;
-    for (auto field_id : schema_snapshot->get_field_ids()) {
-        auto name = GetStructNameForArrayField((*schema_snapshot)[field_id]);
-        if (!name) {
-            continue;
-        }
-        struct_fields[*name].push_back(field_id);
-        if (affected_fields.count(field_id) > 0) {
-            affected_structs.insert(*name);
-        }
-    }
-
+    const std::unordered_set<FieldId>& excluded_fields) {
     try {
-        for (const auto& [name, field_ids] : struct_fields) {
-            if (!rebuild_all && affected_structs.count(name) == 0 &&
-                runtime.struct_to_element_offsets.count(name) > 0) {
-                continue;
-            }
-
+        for (const auto& [name, field_ids] : builds) {
+            // TODO(plan): Select the source child from the post-load column inventory.
             std::shared_ptr<StructElementOffsetsSealed> offsets;
             auto source = SelectStructElementOffsetsSource(runtime,
                                                            *schema_snapshot,
@@ -8832,6 +8841,30 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
     }
     PrepareColumnGroupActions(
         segment_load_info, diff, schema_snapshot, existing, config);
+
+    // Default fills and mark-only fields both affect offsets, so plan before
+    // partitioning them. Re-adding a same-name struct invalidates the old table.
+    const bool rebuild_all =
+        diff.load_external_manifest && diff.manifest_updated;
+    std::unordered_set<std::string> stale;
+    if (!rebuild_all && !existing.ready_struct_offsets.empty() &&
+        existing.fields && existing.fields != schema_snapshot) {
+        stale = StaleStructOffsets(existing.fields, schema_snapshot);
+    }
+    const std::unordered_set<FieldId> defaults(
+        diff.fields_to_fill_default.begin(), diff.fields_to_fill_default.end());
+    diff.struct_offsets_to_build = PlanStructOffsets(
+        schema_snapshot,
+        [&](FieldId id) {
+            return diff.loaded_column_fields.contains(id) ||
+                   diff.field_data_to_drop.contains(id) ||
+                   defaults.contains(id);
+        },
+        [&](const std::string& name) {
+            return !rebuild_all &&
+                   existing.ready_struct_offsets.contains(name) &&
+                   !stale.contains(name);
+        });
 
     if (diff.fields_to_fill_default.empty()) {
         return;
@@ -9205,27 +9238,23 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
                            diff.binlog_policies);
     }
 
-    auto affected_fields = diff.loaded_column_fields;
-    auto loaded_fields = diff.loaded_column_fields;
-    affected_fields.insert(diff.field_data_to_drop.begin(),
-                           diff.field_data_to_drop.end());
-    std::unordered_set<FieldId> excluded_fields(
-        diff.fields_to_fill_default.begin(), diff.fields_to_fill_default.end());
-    excluded_fields.insert(diff.default_fields_to_mark_only.begin(),
-                           diff.default_fields_to_mark_only.end());
-    affected_fields.insert(excluded_fields.begin(), excluded_fields.end());
-    committer.Commit(
-        [&](RuntimeResourceState& runtime, PublishedSegmentState&) {
-            BuildStructElementOffsets(
-                runtime,
-                schema_snapshot,
-                segment_load_info,
-                affected_fields,
-                op_ctx,
-                loaded_fields,
-                excluded_fields,
-                diff.load_external_manifest && diff.manifest_updated);
-        });
+    if (!diff.struct_offsets_to_build.empty()) {
+        std::unordered_set<FieldId> excluded_fields(
+            diff.fields_to_fill_default.begin(),
+            diff.fields_to_fill_default.end());
+        excluded_fields.insert(diff.default_fields_to_mark_only.begin(),
+                               diff.default_fields_to_mark_only.end());
+        committer.Commit(
+            [&](RuntimeResourceState& runtime, PublishedSegmentState&) {
+                BuildStructElementOffsets(runtime,
+                                          schema_snapshot,
+                                          segment_load_info,
+                                          diff.struct_offsets_to_build,
+                                          op_ctx,
+                                          diff.loaded_column_fields,
+                                          excluded_fields);
+            });
+    }
 
     milvus::monitor::SegmentLoadTiming::SwitchTo(
         timing, milvus::monitor::SegmentLoadPhase::TextIndexes);
@@ -9874,10 +9903,16 @@ ChunkedSegmentSealedImpl::FillDefaultValueFields(
 
     std::unordered_set<FieldId> fields_to_fill(field_ids.begin(),
                                                field_ids.end());
+    const auto builds = PlanStructOffsets(
+        schema_snapshot,
+        [&](FieldId id) { return fields_to_fill.contains(id); },
+        [&](const std::string& name) {
+            return target_runtime->struct_to_element_offsets.contains(name);
+        });
     BuildStructElementOffsets(*target_runtime,
                               schema_snapshot,
                               segment_load_info,
-                              fields_to_fill,
+                              builds,
                               nullptr,
                               {},
                               fields_to_fill);

@@ -407,7 +407,7 @@ EstimatePreparedSegmentLoad(CSegmentLoadPlan handle,
         *output = {result.timestamp_memory_bytes,
                    result.interim_index_bytes,
                    result.mmap_field_count,
-                   profile.local_text_build_memory_bytes,
+                   profile.non_evictable_memory_bytes,
                    profile.profile,
                    !plan.diff.indexes_to_load.empty() ||
                        !plan.diff.indexes_to_replace.empty()};
