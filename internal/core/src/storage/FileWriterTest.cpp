@@ -143,6 +143,40 @@ TEST_F(FileWriterTest, WriterDrainsPendingLoadsBySequenceWhenDisabled) {
     EXPECT_EQ(order, (std::vector<int>{1, 2, 3}));
 }
 
+TEST_F(FileWriterTest, ResizePreservesPendingSequenceWrites) {
+    using namespace std::chrono_literals;
+    if (std::thread::hardware_concurrency() < 2) {
+        GTEST_SKIP();
+    }
+    std::promise<void> entered;
+    std::promise<void> release;
+    std::promise<void> pending;
+    auto gate = release.get_future().share();
+    FileWriteWorkerPool writer;
+    writer.SetWorker(1);
+    ASSERT_TRUE(writer.AddTask([&] {
+        entered.set_value();
+        gate.wait();
+    }));
+    auto unblock = folly::makeGuard([&] { release.set_value(); });
+    ASSERT_EQ(entered.get_future().wait_for(5s), std::future_status::ready);
+    ASSERT_TRUE(writer.AddTask([&] { pending.set_value(); }));
+
+    // A new worker must pick up work queued before the resize, without
+    // waiting for the blocked worker or moving submissions to a new pool.
+    auto resize = std::async(std::launch::async, [&] {
+        writer.SetWorker(1);
+        writer.SetWorker(2);
+    });
+    EXPECT_EQ(pending.get_future().wait_for(5s), std::future_status::ready);
+    unblock.dismiss();
+    release.set_value();
+    resize.get();
+    writer.SetWorker(1);
+    writer.SetWorker(0);
+    EXPECT_FALSE(writer.HasPool());
+}
+
 TEST_F(FileWriterTest, SequenceWriterFallsBackAfterPoolDisabled) {
     auto& pool = FileWriteWorkerPool::GetInstance();
     pool.SetWorker(1);

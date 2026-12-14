@@ -25,6 +25,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -375,23 +376,43 @@ class FileWriteWorkerPool {
                 std::thread::hardware_concurrency());
             nr_worker = std::thread::hardware_concurrency();
         }
-        std::unique_ptr<folly::CPUThreadPoolExecutor> old_executor;
-        {
-            std::lock_guard<std::mutex> lock(executor_mutex_);
-            std::unique_ptr<folly::CPUThreadPoolExecutor> next;
-            if (nr_worker > 0) {
-                const auto threads = static_cast<size_t>(nr_worker);
-                next = MakeLoadPriorityExecutor(
-                    {threads, threads},
-                    std::make_shared<folly::NamedThreadFactory>(
-                        "MILVUS_FL_WR_"));
+        // Serialize configuration changes, but do not block submissions
+        // while Folly waits for workers to retire.
+        std::lock_guard configure_lock(configure_mutex_);
+        const auto threads = static_cast<size_t>(nr_worker);
+        if (threads == 0) {
+            std::unique_ptr<folly::CPUThreadPoolExecutor> retired;
+            {
+                std::lock_guard lock(executor_mutex_);
+                retired = std::move(executor_);
             }
-            old_executor = std::exchange(executor_, std::move(next));
-        }
-        // Write and Finish wait on promises owned by accepted tasks. Drain
-        // the retired pool outside the lock while new submissions proceed.
-        if (old_executor) {
-            old_executor->join();
+            if (retired) {
+                retired->join();
+            }
+        } else if (!executor_) {
+            auto next = MakeLoadPriorityExecutor(
+                {threads, threads},
+                std::make_shared<folly::NamedThreadFactory>("MILVUS_FL_WR_"));
+            std::lock_guard lock(executor_mutex_);
+            executor_ = std::move(next);
+        } else {
+            // Keep one queue across resizes, including pending writes.
+            const auto previous = executor_->numThreads();
+            if (previous == threads) {
+                return;
+            }
+            try {
+                executor_->setNumThreads(threads);
+            } catch (...) {
+                try {
+                    executor_->setNumThreads(previous);
+                } catch (const std::exception& error) {
+                    LOG_ERROR("Failed to restore writer thread count to {}: {}",
+                              previous,
+                              error.what());
+                }
+                throw;
+            }
         }
         LOG_INFO("Set the number of write worker to {}", nr_worker);
     }
@@ -420,6 +441,7 @@ class FileWriteWorkerPool {
 
  private:
     std::unique_ptr<folly::CPUThreadPoolExecutor> executor_;
+    std::mutex configure_mutex_;
     mutable std::mutex executor_mutex_;
 };
 
