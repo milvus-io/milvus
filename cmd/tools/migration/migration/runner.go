@@ -49,12 +49,22 @@ func (r *Runner) watchByPrefix(prefix string) {
 	_, revision, err := r.session.GetSessions(r.ctx, prefix)
 	fn := func() { r.Stop() }
 	console.AbnormalExitIf(err, r.backupFinished.Load(), console.AddCallbacks(fn))
-	watcher := r.session.WatchServices(prefix, revision, nil)
+	rewatch := func(sessions map[string]*sessionutil.Session) error {
+		msg := fmt.Sprintf("session watch re-established, exit migration, prefix: %s, num of alive sessions: %d", prefix, len(sessions))
+		console.AbnormalExit(r.backupFinished.Load(), msg, console.AddCallbacks(fn))
+		return nil
+	}
+	watcher := r.session.WatchServices(prefix, revision, rewatch)
 	for {
 		select {
 		case <-r.ctx.Done():
 			return
-		case event := <-watcher.EventChannel():
+		case event, ok := <-watcher.EventChannel():
+			if !ok {
+				msg := fmt.Sprintf("session watch channel closed, exit migration, prefix: %s", prefix)
+				console.AbnormalExit(r.backupFinished.Load(), msg, console.AddCallbacks(fn))
+				return
+			}
 			msg := fmt.Sprintf("session up/down, exit migration, event type: %s, session: %s", event.EventType.String(), event.Session.String())
 			console.AbnormalExit(r.backupFinished.Load(), msg, console.AddCallbacks(fn))
 		}

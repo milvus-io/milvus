@@ -559,19 +559,23 @@ func TestProxyWatcher_RecoveryPermissionDenied(t *testing.T) {
 
 func TestProxyWatcher_RecoveryUnknownNonTimeoutAborts(t *testing.T) {
 	paramtable.Init()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	t.Cleanup(cancel)
 	cli, service := newProxyRecoveryClient(t, func(context.Context, int32) (*etcdserverpb.RangeResponse, error) {
 		return nil, status.Error(codes.Unknown, "unexpected server error")
 	})
 	p := NewProxyWatcher(cli)
 	t.Cleanup(p.Stop)
-	err := p.WatchProxy(context.Background())
+	err := p.WatchProxy(ctx)
+	require.NoError(t, ctx.Err())
 	require.Error(t, err)
 	require.Equal(t, codes.Unknown, status.Code(err))
 	require.EqualValues(t, 1, service.rangeCalls.Load(), "unmatched codes.Unknown must return without retry")
 
 	events := make(chan clientv3.WatchResponse, 1)
 	events <- clientv3.WatchResponse{CompactRevision: 1}
-	require.Panics(t, func() { p.startWatchEtcd(context.Background(), events) })
+	require.Panics(t, func() { p.startWatchEtcd(ctx, events) })
+	require.NoError(t, ctx.Err())
 	require.EqualValues(t, 2, service.rangeCalls.Load(), "unmatched codes.Unknown must not be retried")
 }
 
