@@ -187,7 +187,7 @@ func (p *HuaweiCredentialProvider) Retrieve() (minioCred.Value, error) {
 			return p.credentials, nil
 		}
 		mlog.Warn(context.TODO(), "HuaweiCloud credential provider: in cooldown after failure, no valid cached credentials available")
-		return minioCred.Value{}, merr.WrapErrServiceInternalMsg("STS refresh in cooldown, no valid cached credentials available")
+		return minioCred.Value{}, merr.WrapErrServiceUnavailableMsg("STS refresh in cooldown, no valid cached credentials available")
 	}
 
 	durationSeconds := int32(2 * 60 * 60) // 2 hours, matching C++ layer's duration
@@ -221,7 +221,7 @@ func (p *HuaweiCredentialProvider) Retrieve() (minioCred.Value, error) {
 			mlog.Int64("sts_success", p.stsSuccessCount.Load()),
 			mlog.Int64("sts_failure", p.stsFailureCount.Load()),
 			mlog.Err(err))
-		return minioCred.Value{}, errors.Wrap(err, "failed to create temporary access key")
+		return minioCred.Value{}, merr.WrapErrServiceUnavailableErr(err, "failed to create temporary access key")
 	}
 
 	if response.Credential == nil ||
