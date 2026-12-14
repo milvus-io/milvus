@@ -24,7 +24,9 @@ from utils.util_log import test_log
 
 DIM = 128
 ROWS = 100_000
-NQ = 16_384
+INDEXED_ROWS = 60_000
+INDEXED_BM25_ROWS = 50_000
+NQ = 12_288
 TOPK = 10
 
 
@@ -135,6 +137,15 @@ def management_records(operator, *, owning_proxy_id=None, **filters):
     return validate_management_records(result, owning_proxy_id=owning_proxy_id)
 
 
+def _assert_unique_request_ids(request_ids):
+    """Check each List snapshot before filtering rows or polling again."""
+    seen = set()
+    for request_id in request_ids:
+        assert isinstance(request_id, str) and request_id, request_id
+        assert request_id not in seen, f"Duplicate request ID in List: {request_id}"
+        seen.add(request_id)
+
+
 def validate_management_records(result, *, owning_proxy_id=None):
     nodes = result.node_results
     assert result.complete and nodes, result
@@ -144,6 +155,7 @@ def validate_management_records(result, *, owning_proxy_id=None):
     if owning_proxy_id is not None:
         assert_running_request_owner_answer(result, owning_proxy_id)
     assert all(row.proxy_id in node_ids for row in result.requests), result
+    _assert_unique_request_ids(row.request_id for row in result.requests)
     return result.requests
 
 
@@ -156,14 +168,17 @@ def wait_for_requests(operator, collection, calls, request_type="Search"):
             for row in management_records(operator, collection_name=collection)
             if row.type == request_type and row.expr in calls
         ]
-        assert all(row.collection_name == collection for row in matches), (collection, matches)
-        if {row.expr for row in matches} == calls.keys():
-            assert len(matches) == len(calls), matches
-            return {row.expr: row for row in matches}
+        # A call can finish while List is in flight, even when its snapshot still contains the row.
         for call in calls.values():
             if call.done():
                 call.result()
-                pytest.fail(f"{request_type} completed before List captured all expected requests")
+                pytest.fail(f"{request_type} completed before List returned all expected requests")
+        for row in matches:
+            assert row.collection_name == collection, (collection, row)
+            assert row.state in {"Queued", "Running"} and row.cancellable, row
+        if {row.expr for row in matches} == calls.keys():
+            assert len(matches) == len(calls), matches
+            return {row.expr: row for row in matches}
         sleep(0.02)
     pytest.fail("List did not capture all expected requests within 30 seconds")
 
@@ -196,6 +211,14 @@ def post_running_requests_rest(uri, path, *, json, **options):
 
 
 def management_call(transport, uri, token, action, *, collection="", user="", ids=(), reason="", db=""):
+    def check_list_filters(rows):
+        if action == "list":
+            _assert_unique_request_ids(row["id"] for row in rows)
+            for row in rows:
+                for field, expected in (("collection", collection), ("db", db), ("user", user)):
+                    if expected:
+                        assert row[field] == expected, ("List filter mismatch", field, expected, row)
+
     if transport == "go":
         worker = environ.get("MILVUS_RUNNING_REQUEST_GO_MANAGEMENT")
         if not worker:
@@ -227,6 +250,7 @@ def management_call(transport, uri, token, action, *, collection="", user="", id
             )
             for row in data[rows_key] or []
         ]
+        check_list_filters(rows)
         nodes = data["NodeResults"]
         assert nodes and all(node["Err"] is None and node["Unimplemented"] is False for node in nodes), nodes
         assert all(type(node["NodeID"]) is int and node["NodeID"] > 0 for node in nodes), nodes
@@ -288,6 +312,14 @@ def management_call(transport, uri, token, action, *, collection="", user="", id
         } <= row.keys(), row
         assert isinstance(row["requestId"], str) and row["requestId"], row
         assert type(row["proxyId"]) is int and row["proxyId"] > 0, row
+        for field in ("dbName", "collectionName", "user", "clientAddr", "expr", "traceId"):
+            assert isinstance(row[field], str), (field, row)
+        assert row["type"] in {"Search", "HybridSearch", "Query"}, row
+        assert row["state"] in {"Queued", "Running", "Canceling"}, row
+        assert row["cancellable"] is True, row
+        for field in ("nq", "topk", "startTimeMs", "queuedMs", "elapsedMs"):
+            assert type(row[field]) is int, (field, row)
+        assert row["queuedMs"] >= 0 and row["elapsedMs"] >= 0, row
         assert isinstance(row["taskIds"], list), row
         assert all(type(task) is int and 0 < task < 2**63 for task in row["taskIds"]), row
     rows = [
@@ -307,6 +339,7 @@ def management_call(transport, uri, token, action, *, collection="", user="", id
         )
         for row in data[key] or []
     ]
+    check_list_filters(rows)
     nodes = data["nodeResults"]
     assert nodes and all(
         {"nodeId", "code", "message", "unimplemented"} <= node.keys()
@@ -385,8 +418,7 @@ def dql_rpc_attempts(*clients):
 # External Parquet collections
 
 
-def prepare_running_request_external_collection(request, management_clients, minio_env, kind):
-    app, _ = management_clients
+def prepare_running_request_external_collection(request, app, minio_env, kind):
     minio, config = minio_env
     collection = f"running_requests_external_{uuid4().hex}"
     dim = 512 if kind == "Query" else 128
@@ -442,8 +474,14 @@ def prepare_running_request_external_collection(request, management_clients, min
 # Specialized schemas, StructArray fields, and indexes
 
 
-def prepare_running_request_schema_collection(request, management_clients, variant):
-    app, _ = management_clients
+def _insert_schema_batch(app, collection, rows):
+    result = app.insert(collection, rows, timeout=60)
+    assert result["insert_count"] == len(rows), (
+        f"{collection} batch starting at ID {rows[0]['id']}: expected {len(rows)}, insert_count={result['insert_count']}"
+    )
+
+
+def prepare_running_request_schema_collection(request, app, variant):
     collection = f"running_requests_schema_{uuid4().hex}"
     schema = app.create_schema(auto_id=False, enable_dynamic_field=False)
     schema.add_field("id", DataType.INT64, is_primary=True)
@@ -452,13 +490,13 @@ def prepare_running_request_schema_collection(request, management_clients, varia
         schema.add_field("extra", DataType.INT64, nullable=True)
     request.addfinalizer(lambda: app.drop_collection(collection, timeout=60))
     app.create_collection(collection, schema=schema, consistency_level="Strong", timeout=60)
-    vectors = np.random.default_rng(1315).random((40_000, 128), dtype=np.float32)
+    vectors = np.random.default_rng(1315).random((32_000, 128), dtype=np.float32)
     for start in range(0, len(vectors), 1000):
         rows = [{"id": i, "vector": vectors[i].tolist()} for i in range(start, start + 1000)]
         if variant == "nullable":
             for row in rows:
                 row["extra"] = None if row["id"] % 2 == 0 else row["id"]
-        app.insert(collection, rows, timeout=60)
+        _insert_schema_batch(app, collection, rows)
     app.flush(collection, timeout=120)
     return collection, vectors
 
@@ -466,7 +504,7 @@ def prepare_running_request_schema_collection(request, management_clients, varia
 def load_running_request_schema_collection(app, collection, variant):
     if variant == "mmap":
         app.alter_collection_properties(collection, {"mmap.enabled": True}, timeout=30)
-        properties = app.describe_collection(collection)["properties"]
+        properties = app.describe_collection(collection, timeout=30)["properties"]
         assert str(properties.get("mmap.enabled")).lower() == "true", properties
     indexes = app.prepare_index_params()
     indexes.add_index("vector", index_type="FLAT", metric_type="L2")
@@ -478,8 +516,7 @@ STRUCT_ROWS = 20_000
 STRUCT_DIM = 32
 
 
-def prepare_running_request_struct_collection(request, management_clients):
-    app, _ = management_clients
+def prepare_running_request_struct_collection(request, app):
     collection = f"running_requests_struct_{uuid4().hex}"
     schema = app.create_schema(auto_id=False, enable_dynamic_field=False)
     schema.add_field("id", DataType.INT64, is_primary=True)
@@ -491,14 +528,15 @@ def prepare_running_request_struct_collection(request, management_clients):
     app.create_collection(collection, schema=schema, consistency_level="Strong", timeout=90)
     embeddings = np.random.default_rng(1313).random((STRUCT_ROWS, 2, STRUCT_DIM)).astype(np.float32)
     for start in range(0, STRUCT_ROWS, 1000):
-        app.insert(
-            collection,
-            [
-                {"id": i, "chunks": [{"value": i % 2, "embedding": vector.tolist()} for vector in embeddings[i]]}
-                for i in range(start, start + 1000)
-            ],
-            timeout=60,
-        )
+        rows = [
+            {"id": i, "chunks": [{"value": i % 2, "embedding": vector.tolist()} for vector in embeddings[i]]}
+            for i in range(start, start + 1000)
+        ]
+        if start == 0:
+            # The REST control reads IDs 0 through 2. Make MATCH_ANY depend on opposite chunks for IDs 0 and 2.
+            rows[0]["chunks"][1]["value"] = 1
+            rows[2]["chunks"][0]["value"] = 1
+        _insert_schema_batch(app, collection, rows)
     app.flush(collection, timeout=120)
     indexes = app.prepare_index_params()
     indexes.add_index(
@@ -529,7 +567,8 @@ def assert_struct_query_rows(rows, expected_ids, embeddings):
     assert sorted(ids) == expected_ids
     for pk, row in zip(ids, rows):
         chunks = row["chunks"]
-        assert len(chunks) == 2 and all(int64_value(item["value"]) == 0 for item in chunks), pk
+        expected_values = {0: [0, 1], 2: [1, 0]}.get(pk, [0, 0])
+        assert [int64_value(item["value"]) for item in chunks] == expected_values, pk
         actual = np.asarray([item["embedding"] for item in chunks])
         assert actual.shape == embeddings[pk].shape and actual.dtype.kind in "fi", pk
         np.testing.assert_array_equal(actual.astype(np.float32), embeddings[pk], err_msg=f"StructArray ID {pk}")
@@ -561,7 +600,8 @@ def indexed_search(request, indexed_searches):
 
 def prepare_indexed_search(path, resources, target, operator):
     collection = f"running_t13_{path}_{uuid4().hex[:12]}"
-    nq = 8192
+    nq = 4096 if path == "bm25" else 5120
+    row_count = INDEXED_BM25_ROWS if path == "bm25" else INDEXED_ROWS
     schema = target.create_schema(auto_id=False)
     schema.add_field("id", DataType.INT64, is_primary=True)
     rng = np.random.default_rng(13)
@@ -599,9 +639,10 @@ def prepare_indexed_search(path, resources, target, operator):
     resources.callback(target.drop_collection, collection, timeout=30)
     target.create_collection(collection, schema=schema, consistency_level="Strong", timeout=120)
     input_field = "text" if path == "bm25" else "vector"
-    for first in range(0, ROWS, 5000):
-        data = samples(min(5000, ROWS - first))
-        target.insert(collection, [{"id": first + i, input_field: value} for i, value in enumerate(data)], timeout=60)
+    for first in range(0, row_count, 5000):
+        data = samples(min(5000, row_count - first))
+        rows = [{"id": first + i, input_field: value} for i, value in enumerate(data)]
+        _insert_schema_batch(target, collection, rows)
     target.flush(collection, timeout=120)
     indexes = target.prepare_index_params()
     indexes.add_index("vector", index_type=index, metric_type=metric, params={"nlist": 64} if path == "ivf" else {})
@@ -612,6 +653,10 @@ def prepare_indexed_search(path, resources, target, operator):
         path,
         segments,
     )
+    # Replicas share a segment ID. The indexed segments must cover the full insert-only workload.
+    rows_by_segment = {segment.segment_id: segment.num_rows for segment in segments}
+    assert len(rows_by_segment) == len(segments), (path, segments)
+    assert sum(rows_by_segment.values()) == row_count, (path, row_count, rows_by_segment)
 
     def invoke(client, data, *, filter_expr="", limit=TOPK):
         return client.search(
