@@ -166,6 +166,9 @@ their own defaults without mutating or forwarding a worker-private request.
 QueryNode and segcore then resolve the effective properties:
 
 - Field data uses field `evictable` or scalar/vector field defaults.
+- When a vector field has no usable index, its raw vectors follow the vector
+  index warmup policy because search uses them directly. Their eviction policy
+  follows the field's `evictable` setting or the `evictable.vectorField` defaults.
 - Index data uses index `evictable` or scalar/vector index defaults.
 - JSON stats and text stats follow scalar field evictable settings.
 - Final resource estimates count non-evictable resources as resident.
