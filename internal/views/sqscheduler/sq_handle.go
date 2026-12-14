@@ -1,6 +1,7 @@
 package sqscheduler
 
 import (
+	"container/list"
 	"context"
 	"time"
 
@@ -60,6 +61,8 @@ type SQHandle struct {
 	queueExpires   time.Time
 	queueTimer     *time.Timer
 	initialPending int
+	admission      *admissionQueue
+	waiter         *list.Element
 }
 
 // Future reads only the published result. Canceled physical work may still drain.
@@ -73,13 +76,9 @@ type handleExecution struct {
 	observation  SQObservation
 }
 
-func (h *SQHandle) startQueueBudget(now time.Time) {
-	expires := queueDeadline(h.ctx, now)
-	if expires.IsZero() || h.initialPending == 0 {
-		return
-	}
-	h.queueExpires = expires
-	h.queueTimer = time.AfterFunc(time.Until(expires), h.notify)
+func (h *SQHandle) leaveAdmission() {
+	h.admission.waiting.Remove(h.waiter)
+	h.admission, h.waiter = nil, nil
 }
 
 func (h *SQHandle) notify() {
@@ -211,6 +210,9 @@ func (h *SQHandle) retireLocked(r *stageRequest) {
 }
 
 func (h *SQHandle) finishLocked() {
+	if h.admission != nil {
+		h.leaveAdmission()
+	}
 	h.clearQueueBudget()
 	h.run.stopCancel()
 	h.run.remaining = 0

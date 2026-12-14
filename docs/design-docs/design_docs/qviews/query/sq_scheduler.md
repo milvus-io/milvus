@@ -109,10 +109,16 @@ For each primary scan the dispatcher visits groups in bucket admission order, up
 
 ## Queue time budgets, cancellation and cleanup
 
+When Phase 2 RPC admission is full, the Framework asks the scheduler to clean up handles still waiting for their first claim. It removes canceled and expired handles and returns `DeadlineExceeded` to those within `queryNode.scheduler.scheduleReadPolicy.taskDeadlineAdvance` of their RPC deadline (default 50 ms). A zero advance preserves the actual deadline. Cleanup scans are spaced by `taskCleanupInterval` (default 1 ms, zero allows every attempt). Requests preparing reads, already running or sending results retain their RPC slots. Admission rechecks capacity after cleanup and refuses the incoming RPC if the limit still holds.
+
 `queryNode.scheduler.maxQueueWaitRatio` defaults to 0.15. A nonpositive ratio disables the additional queue time budget. `maxQueueWait` defaults to 1 s and applies only when the ratio is enabled. The handle's first initial scan submission starts one budget shared by all its segments and Hybrid subqueries. View and MVCC waits and plan preparation precede submission. The scheduler uses the earliest applicable limit.
 
 - If the RPC has a deadline, multiply its remaining time by `min(maxQueueWaitRatio, 1)`.
 - If `maxQueueWait > 0`, also cap the wait at that duration.
+
+Before publishing the initial scans, the scheduler refuses a submission with `TooManyRequests` if sustained wait exceeds half of its budget. Each resource class tracks handles waiting for their first claim in submission order. A handle that can start on either class uses the CPU queue. The estimate is the minimum of the current head's wait and the shortest wait to first claim observed over `queryNode.scheduler.queueWaitSustainWindow` (default 100 ms). A monotonic deque maintains this minimum in amortized constant time. An empty queue contributes zero at the start of a burst. With no recent observations or a zero window, only the current head counts.
+
+Each handle contributes one dispatch sample, including a first claim in a merged scan. Extra segments of running handles and later stage waits do not enter this estimate. Disabling the queue budget also disables early refusal. RPC capacity and cancellation still apply.
 
 If neither limit applies, the request context governs cancellation. For example, with 800 ms remaining, a ratio of 0.25 and a cap of 1 s, the initial scan has a 200 ms queue budget. The first dispatch as a primary ends the budget for the whole handle. Remaining segments, subqueries and later stages may wait for slots under the RPC deadline and caller cancellation. A handle that participates only as an NQ-batched follower keeps its budget until all its initial segments have dispatched. If the budget expires with initial segments still queued, the handle fails with `TooManyRequests`. A shared scan continues for its surviving members.
 

@@ -1639,6 +1639,15 @@ func TestComponentParam(t *testing.T) {
 		assert.NoError(t, params.Save(Params.MaxDeadlineMergeGap.Key, "100"))
 		assert.Equal(t, 100*time.Millisecond, Params.MaxDeadlineMergeGap.GetAsDurationByParse())
 		assert.Equal(t, "fifo", Params.SchedulePolicyName.GetValue())
+		window := &Params.QueueWaitSustainWindow
+		assert.Equal(t, "queryNode.scheduler.queueWaitSustainWindow", window.Key)
+		assert.Equal(t, 100*time.Millisecond, window.GetAsDurationByParse())
+		defer params.Reset(window.Key)
+		for raw, want := range map[string]time.Duration{"40": 40 * time.Millisecond, "500us": 500 * time.Microsecond, "0": 0} {
+			assert.NoError(t, params.Save(window.Key, raw))
+			assert.Equal(t, want, window.GetAsDurationByParse())
+		}
+
 		assert.Equal(t, 50*time.Millisecond, Params.SchedulePolicyTaskDeadlineAdvance.GetAsDurationByParse())
 		defer params.Reset(Params.SchedulePolicyTaskDeadlineAdvance.Key)
 		assert.NoError(t, params.Save(Params.SchedulePolicyTaskDeadlineAdvance.Key, "100ms"))

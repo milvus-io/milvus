@@ -180,6 +180,26 @@ func TestFrameworkRPCAdmission(t *testing.T) {
 	require.Zero(t, server.activeRPCs.Load())
 }
 
+func TestFrameworkFullTriggersCleanup(t *testing.T) {
+	cfg := &paramtable.Get().QueryNodeCfg.MaxUnsolvedQueueSize
+	old := cfg.SwapTempValue("1")
+	defer cfg.SwapTempValue(old)
+	server := newTestFramework(t, nil)
+	require.NotNil(t, server.onFull)
+	cleanup := server.onFull
+	runs := 0
+	server.onFull = func() { runs++; cleanup() }
+	require.NoError(t, server.enterRPC())
+	require.Zero(t, runs)
+	require.ErrorIs(t, server.enterRPC(), merr.ErrServiceTooManyRequests)
+	require.Equal(t, 1, runs)
+	require.EqualValues(t, 1, server.activeRPCs.Load())
+	server.onFull = func() { server.activeRPCs.Add(-1) }
+	require.NoError(t, server.enterRPC())
+	require.EqualValues(t, 1, server.activeRPCs.Load())
+	server.activeRPCs.Add(-1)
+}
+
 func TestFrameworkQueryCanceledBeforeScan(t *testing.T) {
 	scheduler := sqscheduler.NewSQScheduler(1, metrics.QueryNodeSQScheduler)
 	defer scheduler.Close()

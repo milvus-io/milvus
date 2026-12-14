@@ -24,6 +24,9 @@ type SQScheduler struct {
 	queue         pendingQueue
 	handles       map[*SQHandle]struct{}
 	slots         executionSlots
+	cpuAdmission  admissionQueue
+	gpuAdmission  admissionQueue
+	lastCleanup   time.Time
 	canceled      chan *SQHandle
 	stop          chan struct{}
 	closed        bool
@@ -215,9 +218,15 @@ func (t *physicalTask) claim(e *stageTask) {
 	e.running = t
 	e.started = time.Now()
 	e.request.active++
-	run := e.request.owner.run
+	h := e.request.owner
+	run := h.run
 	if run.active == 0 {
-		run.observation.HandleQueueDuration += e.started.Sub(run.waitingSince)
+		wait := e.started.Sub(run.waitingSince)
+		run.observation.HandleQueueDuration += wait
+		if h.admission != nil {
+			h.admission.record(e.started, wait)
+			h.leaveAdmission()
+		}
 	}
 	run.active++
 }

@@ -48,12 +48,33 @@ func (h *SQHandle) submit(requests []*stageRequest) error {
 	if h.run != nil || len(requests) == 0 {
 		return invalidStage()
 	}
+	now := time.Now()
+	if deadline, ok := h.ctx.Deadline(); ok && !now.Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	expires := queueDeadline(h.ctx, now)
+	// A mixed handle can start on a CPU slot even when the GPU is full.
+	var admission *admissionQueue
+	for _, r := range requests {
+		if len(r.entries) == 0 {
+			continue
+		}
+		if !r.gpu {
+			admission = &s.cpuAdmission
+			break
+		}
+		admission = &s.gpuAdmission
+	}
+	if admission != nil {
+		if err := admission.admit(h, now, expires); err != nil {
+			return err
+		}
+	}
 	s.sequence++
 	h.rank = s.sequence
 	h.run = &handleExecution{done: make(chan struct{}), remaining: len(requests)}
 	h.run.stopCancel = context.AfterFunc(h.ctx, h.notify)
 	h.stages = make([]*stageRequest, len(requests))
-	now := time.Now()
 	for i, r := range requests {
 		r.owner, r.branch, r.enqueued = h, i, now
 		if len(r.entries) == 0 {
@@ -70,7 +91,10 @@ func (h *SQHandle) submit(requests []*stageRequest) error {
 		return nil
 	}
 	h.run.waitingSince = now
-	h.startQueueBudget(now)
+	if !expires.IsZero() {
+		h.queueExpires = expires
+		h.queueTimer = time.AfterFunc(time.Until(expires), h.notify)
+	}
 	s.observeDepth()
 	s.changed.Signal()
 	return nil
