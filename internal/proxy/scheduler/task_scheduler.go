@@ -233,8 +233,16 @@ func (queue *BaseTaskQueue) getTaskByReqID(reqID taskmodel.UniqueID) taskmodel.T
 }
 
 func (queue *BaseTaskQueue) Enqueue(t taskmodel.Task) error {
-	_, err := queue.enqueue(t)
-	return err
+	element, err := queue.enqueue(t)
+	if err != nil {
+		return err
+	}
+	if remover, ok := t.(interface{ SetOnContextDone(func()) }); ok {
+		remover.SetOnContextDone(func() {
+			queue.removeUnissuedTask(element)
+		})
+	}
+	return nil
 }
 
 func (queue *BaseTaskQueue) enqueue(t taskmodel.Task) (*list.Element, error) {
@@ -494,7 +502,7 @@ func (queue *DqTaskQueue) Enqueue(t taskmodel.Task) error {
 	if t.IsSubTask() {
 		lane = queue.subTasks
 	}
-	element, err := lane.enqueue(t)
+	err := lane.Enqueue(t)
 	if err != nil {
 		if lane == queue.BaseTaskQueue && isDQLAdmissionTask(t) && IsAdmissionQueueFull(err) {
 			if rejected, ok := t.TraceCtx().Value(dqlAdmissionKey{}).(*atomic.Bool); ok {
@@ -502,12 +510,6 @@ func (queue *DqTaskQueue) Enqueue(t taskmodel.Task) error {
 			}
 		}
 		return err
-	}
-
-	if remover, ok := t.(interface{ SetOnContextDone(func()) }); ok {
-		remover.SetOnContextDone(func() {
-			lane.removeUnissuedTask(element)
-		})
 	}
 	return nil
 }
