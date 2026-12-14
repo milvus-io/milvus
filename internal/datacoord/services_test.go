@@ -5116,6 +5116,53 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		assert.Contains(t, resp.GetSegmentStatuses()[0].GetReason(), "not greater than current")
 	})
 
+	t.Run("v3_measured_replace_replays_after_null_count_pruning", func(t *testing.T) {
+		ctx := t.Context()
+		root := t.TempDir()
+		setSegmentChangeTestParam(t, &Params.CommonCfg.StorageType, "local")
+		setSegmentChangeTestParam(t, &Params.LocalStorageCfg.Path, root)
+		base := path.Join(root, "seg804")
+		original, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, packed.ManifestEarliest), meta.CreateStorageConfig(), &packed.ManifestUpdates{ColumnGroups: []packed.ColumnGroupEntry{{
+			Columns: []string{"105"}, Format: "parquet", Files: []packed.ColumnGroupFileEntry{{Path: path.Join(base, "_data", "old.parquet"), EndIndex: 10}},
+		}}})
+		require.NoError(t, err)
+		m, _, err := index.NewMemoryMetaWithIndex(t)
+		require.NoError(t, err)
+		m.AddCollection(&meta.CollectionInfo{ID: 100, Schema: &schemapb.CollectionSchema{Version: 7, Fields: []*schemapb.FieldSchema{
+			{FieldID: 105, Name: "v", DataType: schemapb.DataType_FloatVector},
+		}}})
+		require.NoError(t, m.AddSegment(ctx, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+			ID: 804, CollectionID: 100, State: commonpb.SegmentState_Flushed, StorageVersion: storage.StorageV3, NumOfRows: 10, ManifestPath: original,
+			Stats: &datapb.Statistics{InsertBinlogCount: 1, InsertBinlogSize: 400, LoadResource: &datapb.LoadResourceStatistics{
+				ColumnGroups: []*datapb.ColumnGroupStatistics{{GroupId: 7, FieldIds: []int64{105}, MemorySize: 400}},
+			}},
+		}}))
+		result := fmt.Sprintf(`{"success":true,"collectionId":100,"schemaVersion":7,"statsContractVersion":1,"segments":{"804":{"rowCount":10,
+            "ops":[{"type":"replace","columns":["105"],"format":"parquet","files":[{"path":%[1]q,"endIndex":10}]}],
+            "writeStats":{"baseVersion":1,"groups":[{"fieldIds":[105],"format":"parquet","files":[{"path":%[1]q,"endIndex":10,"memorySize":800,"fields":{"105":{"nullCount":0}}}]}]}}}}`, path.Join(base, "_data", "new.parquet"))
+		server := newServerForCommit(t, m, nil, []byte(result))
+		req := &datapb.CommitBackfillResultRequest{ResultPath: "result.json"}
+		resp, err := server.CommitBackfillResult(ctx, req)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, resp.GetCommittedSegments(), "%v", resp.GetSegmentStatuses())
+		seg := m.GetSegment(ctx, 804)
+		published := seg.GetManifestPath()
+		require.NotEqual(t, original, published)
+		require.NotContains(t, seg.GetStats().GetNullCounts(), int64(105))
+		resp, err = server.CommitBackfillResult(ctx, req)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, resp.GetCommittedSegments(), "%v", resp.GetSegmentStatuses())
+		seg = m.GetSegment(ctx, 804)
+		require.Equal(t, published, seg.GetManifestPath())
+		require.EqualValues(t, 800, seg.GetStats().GetInsertBinlogSize())
+
+		invalid := strings.Replace(result, `"nullCount":0`, `"nullCount":1`, 1)
+		resp, err = newServerForCommit(t, m, nil, []byte(invalid)).CommitBackfillResult(ctx, req)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, resp.GetFailedSegments())
+		require.Contains(t, resp.GetSegmentStatuses()[0].GetReason(), "non-nullable backfill field 105 reports null rows")
+	})
+
 	t.Run("v3_measured_add_retires_fake_finished_nullable_index", func(t *testing.T) {
 		ctx := context.Background()
 		localRoot := t.TempDir()

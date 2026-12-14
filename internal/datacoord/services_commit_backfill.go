@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/backfillstats"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/json"
+	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -841,6 +842,11 @@ func projectDeltaBackfillStats(segment *meta.SegmentInfo, existing []packed.Colu
 		field := schema.GetFields()[pos]
 		if !field.GetNullable() && projection.GetNullCounts()[id] != 0 {
 			return nil, merr.WrapErrParameterInvalidMsg("non-nullable backfill field %d reports null rows", id)
+		}
+		// The original commit may have stored this zero explicitly or metacache
+		// may have pruned it. Match the representation read for this replay.
+		if _, stored := segment.GetStats().GetNullCounts()[id]; applied && !stored && !segment.GetIsImporting() && metacache.CanPruneNullCount(field) {
+			delete(projection.NullCounts, id)
 		}
 		_, hasElements := projection.GetValidElementCounts()[id]
 		isArray := field.GetDataType() == schemapb.DataType_ArrayOfVector
