@@ -16,6 +16,17 @@ an operation sequence gets a new sequence on enqueue, so those tasks preserve
 FIFO order relative to one another. The ordering applies to pending work.
 Different workers can complete tasks in a different order.
 
+Each pool uses the grouped queue from `storage/LoadScheduling.cpp` in #56066.
+The 3.0 adapter submits every task at Folly's `MID_PRI` within its destination
+pool. Only one priority class has work, so the weighted rounds always select
+that class. A heap orders ready groups by sequence. Each group has a concurrent
+FIFO. Workers reserve a task under the scheduler lock and pop it after unlocking.
+
+`LoadCellBatchAsync` binds the destination group once per batch submission
+scope. The scope keeps the group alive and Folly request contexts hold weak
+references. When a worker submits to a different pool or the group has expired,
+the destination looks up the sequence in its own registry.
+
 The existing HIGH and LOW routing determines which reader pool handles a task.
 Search continues to route demand reads to HIGH. MIDDLE tasks and the reads they
 wait for use independent worker pools. The sequence queue orders tasks after

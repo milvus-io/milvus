@@ -16,12 +16,14 @@
 
 #pragma once
 
+#include <memory>
 #include <optional>
 
 #include <folly/io/async/Request.h>
 
 namespace milvus {
 struct OpContext;
+class ThreadPool;
 
 namespace storage {
 
@@ -30,9 +32,14 @@ namespace storage {
 // or starts a new sequence when there is none.
 class ScopedLoadSequence {
  public:
-    explicit ScopedLoadSequence(const OpContext* context);
+    // Supply the destination for a batch to bind its queue group once.
+    explicit ScopedLoadSequence(const OpContext* context,
+                                const ThreadPool* destination = nullptr);
 
  private:
+    // Keep the queue-private group alive while submitting. Captured Folly
+    // contexts hold only weak references to avoid a cycle through the FIFO.
+    std::shared_ptr<void> group_;
     std::optional<folly::ShallowCopyRequestContextScopeGuard> guard_;
 };
 

@@ -37,6 +37,9 @@
 #include "log/Log.h"
 
 namespace milvus {
+namespace storage {
+class ScopedLoadSequence;
+}
 
 const int DEFAULT_CPU_NUM = 1;
 
@@ -246,6 +249,7 @@ class ThreadPool {
                prometheus::Histogram* execute_duration);
 
  private:
+    friend class storage::ScopedLoadSequence;
     friend struct ThreadPoolsTestAccess;
     friend class ThreadPoolTest_WorkerSpawnFailureDoesNotFailQueuedTask_Test;
 
