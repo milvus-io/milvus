@@ -1,5 +1,7 @@
 #pragma once
 
+#include <memory>
+
 #include "tantivy-binding.h"
 #include "rust-binding.h"
 #include "rust-hashmap.h"
@@ -45,10 +47,7 @@ struct Tokenizer {
 
     std::unique_ptr<TokenStream>
     CreateTokenStream(std::string&& text) {
-        auto shared_text = std::make_shared<std::string>(std::move(text));
-        auto token_stream =
-            tantivy_create_token_stream(ptr_, shared_text->c_str());
-        return std::make_unique<TokenStream>(token_stream, shared_text);
+        return std::make_unique<TokenStream>(ptr_, std::move(text));
     }
 
     std::unique_ptr<Tokenizer>
@@ -57,13 +56,9 @@ struct Tokenizer {
         return std::make_unique<milvus::tantivy::Tokenizer>(newptr);
     }
 
-    // CreateTokenStreamCopyText will copy the text and then create token stream based on the text.
     std::unique_ptr<TokenStream>
     CreateTokenStreamCopyText(const std::string& text) {
-        auto shared_text = std::make_shared<std::string>(text);
-        auto token_stream =
-            tantivy_create_token_stream(ptr_, shared_text->c_str());
-        return std::make_unique<TokenStream>(token_stream, shared_text);
+        return CreateTokenStream(std::string(text));
     }
 
  private:

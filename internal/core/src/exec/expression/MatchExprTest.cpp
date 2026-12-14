@@ -5516,6 +5516,24 @@ TEST_P(MatchExprStructText, QuantifiesTextDocumentsOnGrowingAndSealed) {
     }
 }
 
+namespace {
+
+// Growing text indexes commit inserted rows on a wall-clock interval, which a
+// slow build can exceed at any point. Tests of uncommitted rows use an interval
+// longer than any test run and commit explicitly.
+constexpr int64_t kTextCommitAfterTestMs = 60 * 60 * 1000;
+
+SegmentGrowingPtr
+CreateGrowingSegmentWithTextCommitInterval(const SchemaPtr& schema,
+                                           int64_t interval_ms) {
+    ScopedSegcoreConfigRestore restore;
+    SegcoreConfig::default_config().set_growing_text_commit_interval_ms(
+        interval_ms);
+    return CreateGrowingSegment(schema, empty_index_meta);
+}
+
+}  // namespace
+
 TEST_P(MatchExprStructText, UncommittedGrowingTextRowsStayUnknownUnderMatch) {
     const auto previous = EXEC_EVAL_EXPR_BATCH_SIZE.exchange(2);
     auto restore =
@@ -5571,10 +5589,11 @@ TEST_P(MatchExprStructText, UncommittedGrowingTextRowsStayUnknownUnderMatch) {
         return insert;
     };
 
-    auto growing = CreateGrowingSegment(schema, empty_index_meta);
+    auto growing = CreateGrowingSegmentWithTextCommitInterval(
+        schema, kTextCommitAfterTestMs);
 
-    // Batch 1 (2 rows, 2 elements): force commit and reset commit clock so
-    // the next batch stays uncommitted within the 200ms growing window.
+    // Batch 1 (2 rows, 2 elements): committed explicitly. The commit interval
+    // keeps the next batch uncommitted until Phase B commits it.
     std::vector<int64_t> ids1{0, 1};
     std::vector<Timestamp> ts1{0, 1};
     auto insert1 = make_insert(ids1, {{"alpha"}, {"new york"}}, {{1}, {1}});
@@ -5614,8 +5633,8 @@ TEST_P(MatchExprStructText, UncommittedGrowingTextRowsStayUnknownUnderMatch) {
     };
 
     ScopedSchemaHandle handle(*schema);
-    // Phase A: within the 200ms commit window, uncommitted rows 2 & 3 must stay
-    // UNKNOWN (value=false, valid=false) and never false-positive.
+    // Phase A: uncommitted rows 2 & 3 must stay UNKNOWN (value=false,
+    // valid=false) and never false-positive.
     for (const auto& [query, expected] : cases) {
         SCOPED_TRACE("uncommitted: " + query);
         auto bytes = handle.Parse(query);
@@ -5647,9 +5666,13 @@ TEST_P(MatchExprStructText, UncommittedGrowingTextRowsStayUnknownUnderMatch) {
     }
     ASSERT_EQ(growing->GetTextIndex(nullptr, body).get()->Count(), 2);
 
-    // Phase B: after the 200ms interval passes, commit/reload makes all 5
-    // elements visible and all rows definite.
-    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    // Phase B: commit/reload makes all 5 elements visible and all rows
+    // definite.
+    {
+        auto idx = growing->GetTextIndex(nullptr, body);
+        idx.get()->Commit();
+        idx.get()->Reload();
+    }
     for (size_t idx_case = 0; idx_case < cases.size(); ++idx_case) {
         const auto& [query, expected] = cases[idx_case];
         SCOPED_TRACE("committed: " + query);
@@ -5735,10 +5758,11 @@ TEST_P(MatchExprStructText,
         return insert;
     };
 
-    // Each uncommitted sub-phase uses a fresh segment so all queries run well
-    // inside the 200ms growing text-index commit window even under ASAN/CI load.
+    // Each uncommitted sub-phase uses a fresh segment. Rows 2-4 stay
+    // uncommitted until the test commits them.
     auto make_uncommitted_growing = [&]() {
-        auto seg = CreateGrowingSegment(schema, empty_index_meta);
+        auto seg = CreateGrowingSegmentWithTextCommitInterval(
+            schema, kTextCommitAfterTestMs);
         std::vector<int64_t> ids1{0, 1};
         std::vector<Timestamp> ts1{0, 1};
         auto insert1 = make_insert(ids1, {{"alpha"}, {"needle"}}, {{0}, {1}});
@@ -5971,7 +5995,11 @@ TEST_P(MatchExprStructText,
         ASSERT_EQ(growing->GetTextIndex(nullptr, body).get()->Count(), 2);
     }
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    {
+        auto idx = growing->GetTextIndex(nullptr, body);
+        idx.get()->Commit();
+        idx.get()->Reload();
+    }
 
     for (size_t idx_case = 0; idx_case < compound_cases.size(); ++idx_case) {
         const auto& tc = compound_cases[idx_case];

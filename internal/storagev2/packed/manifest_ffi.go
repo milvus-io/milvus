@@ -165,6 +165,12 @@ func CreateManifestForSegment(
 	fragments []Fragment,
 	storageConfig *indexpb.StorageConfig,
 ) (string, error) {
+	return createManifestForSegment(context.Background(), basePath, columns, format, fragments, storageConfig, nil)
+}
+
+func createManifestForSegment(ctx context.Context, basePath string, columns []string, format string, fragments []Fragment,
+	storageConfig *indexpb.StorageConfig, structBindings map[string]string,
+) (string, error) {
 	if len(fragments) == 0 {
 		return "", merr.WrapErrServiceInternalMsg("fragments cannot be empty")
 	}
@@ -183,6 +189,9 @@ func CreateManifestForSegment(
 	}
 	defer C.loon_properties_free(cProperties)
 
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	// Convert base path to C string
 	cBasePath := C.CString(basePath)
 	defer C.free(unsafe.Pointer(cBasePath))
@@ -192,7 +201,9 @@ func CreateManifestForSegment(
 	// The open reads the manifest revision from storage and blocks the calling
 	// goroutine's OS thread; bound it process-wide like every other blocking
 	// manifest FFI call so concurrent commits cannot explode thread count.
-	acquireManifestFFI(context.Background())
+	if err := acquireManifestFFI(ctx); err != nil {
+		return "", err
+	}
 	result := C.loon_transaction_begin(cBasePath, cProperties, C.int64_t(0), C.LOON_TRANSACTION_RESOLVE_OVERWRITE /* resolve_id */, getRetryLimit() /* retry_limit */, &transactionHandle)
 	releaseManifestFFI()
 	if err := HandleLoonFFIResult(result); err != nil {
@@ -206,11 +217,19 @@ func CreateManifestForSegment(
 		return "", merr.WrapErrStorage(err, "loon_transaction_append_files failed")
 	}
 
+	if len(structBindings) > 0 {
+		if err := UpdateTransactionStat(transactionHandle, ExternalStructBindingsStatKey, nil, structBindings); err != nil {
+			return "", merr.WrapErrStorage(err, "write external Struct bindings")
+		}
+	}
+
 	// Commit transaction
 	var committedVersion C.int64_t
 	// The commit writes the manifest revision and blocks the calling
 	// goroutine's OS thread; bound it process-wide like the open above.
-	acquireManifestFFI(context.Background())
+	if err := acquireManifestFFI(ctx); err != nil {
+		return "", err
+	}
 	result = C.loon_transaction_commit(transactionHandle, &committedVersion)
 	releaseManifestFFI()
 	if err := HandleLoonFFIResult(result); err != nil {
@@ -446,7 +465,7 @@ func createColumnGroups(
 			C.free(unsafe.Pointer(cValues[j]))
 		}
 		if err := HandleLoonFFIResult(result); err != nil {
-			return nil, merr.Wrap(err, "loon_properties_create for fragment failed")
+			return nil, merr.WrapErrStorage(err, "loon_properties_create for fragment failed")
 		}
 	}
 
@@ -482,7 +501,7 @@ func createColumnGroups(
 	)
 
 	if err := HandleLoonFFIResult(result); err != nil {
-		return nil, merr.Wrap(err, "loon_column_groups_create failed")
+		return nil, merr.WrapErrStorage(err, "loon_column_groups_create failed")
 	}
 
 	return outColumnGroups, nil
@@ -593,15 +612,93 @@ func ManifestMissingColumns(
 	if len(columns) == 0 {
 		return nil, nil
 	}
-
-	required := make(map[string]struct{}, len(columns))
-	for _, column := range columns {
-		required[column] = struct{}{}
-	}
-
 	groups, err := readColumnGroupsFromManifest(manifestPath, storageConfig)
 	if err != nil {
 		return nil, err
+	}
+	return missingColumnsInGroups(groups, columns), nil
+}
+
+// ManifestMissingColumnsAndStructBindings inspects one manifest revision for
+// both absent physical columns and missing ordinary external Struct bindings.
+func ManifestMissingColumnsAndStructBindings(
+	ctx context.Context,
+	manifestPath string,
+	storageConfig *indexpb.StorageConfig,
+	columns []string,
+	expectedBindings map[string]string,
+	hasAddedStructChild bool,
+) ([]string, bool, error) {
+	if len(columns) == 0 && len(expectedBindings) == 0 {
+		return nil, false, nil
+	}
+	manifest, err := getManifestHandleWithExtfs(ctx, manifestPath, storageConfig, ExternalSpecContext{})
+	if err != nil {
+		return nil, false, err
+	}
+	if manifest == nil {
+		return nil, false, merr.WrapErrServiceInternalMsg("reading manifest %s returned nil", manifestPath)
+	}
+	defer C.loon_manifest_destroy(manifest)
+
+	var missing []string
+	if len(columns) > 0 {
+		groups, err := decodeManifestColumnGroups(manifestPath, manifest)
+		if err != nil {
+			return nil, false, err
+		}
+		missing = missingColumnsInGroups(groups, columns)
+	}
+	var missingBindings bool
+	if len(expectedBindings) > 0 {
+		stats, err := decodeManifestStats(manifest, manifestPath)
+		if err != nil {
+			return nil, false, err
+		}
+		missingBindings = hasMissingStructBindings(stats, expectedBindings, hasAddedStructChild)
+	}
+	return missing, missingBindings, nil
+}
+
+// readOrdinaryExternalRefreshFragments opens one manifest revision once to
+// extract its fragments, missing physical columns, and whether ordinary
+// external Struct bindings need patching, avoiding a second manifest open per
+// retained segment even after DataCoord restart strips fake binlogs.
+func readOrdinaryExternalRefreshFragments(
+	ctx context.Context,
+	manifestPath string,
+	config *indexpb.StorageConfig,
+	columns []string,
+	expectedBindings map[string]string,
+	hasAddedStructChild bool,
+) ([]Fragment, []string, bool, error) {
+	manifest, err := getManifestHandleWithExtfs(ctx, manifestPath, config, ExternalSpecContext{})
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if manifest == nil {
+		return nil, nil, false, merr.WrapErrServiceInternalMsg("reading manifest %s returned nil", manifestPath)
+	}
+	defer C.loon_manifest_destroy(manifest)
+
+	groups, err := decodeManifestColumnGroups(manifestPath, manifest)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	stats, err := decodeManifestStats(manifest, manifestPath)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	return projectManifestFragments(groups, columns),
+		missingColumnsInGroups(groups, columns),
+		hasMissingStructBindings(stats, expectedBindings, hasAddedStructChild),
+		nil
+}
+
+func missingColumnsInGroups(groups []manifestColumnGroup, columns []string) []string {
+	required := make(map[string]struct{}, len(columns))
+	for _, column := range columns {
+		required[column] = struct{}{}
 	}
 	for _, group := range groups {
 		for _, column := range group.Columns {
@@ -615,7 +712,7 @@ func ManifestMissingColumns(
 			delete(required, column)
 		}
 	}
-	return missing, nil
+	return missing
 }
 
 // readMilvusTableRefreshFragments uses the same revision for fragment identity
@@ -1107,55 +1204,77 @@ func AppendSegmentManifestColumns(
 	fragments []Fragment,
 	storageConfig *indexpb.StorageConfig,
 ) (string, error) {
+	return PatchExternalSegmentManifest(ctx, oldManifestPath, format, columns, fragments, nil, storageConfig)
+}
+
+func PatchExternalSegmentManifest(ctx context.Context, oldManifestPath, format string, columns []string,
+	fragments []Fragment, structBindings map[string]string, storageConfig *indexpb.StorageConfig,
+) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if len(columns) == 0 {
-		return oldManifestPath, nil
+	updates := &ManifestUpdates{}
+	if len(structBindings) > 0 {
+		updates.Stats = []StatEntry{{Key: ExternalStructBindingsStatKey, Metadata: structBindings}}
 	}
-	if len(fragments) == 0 {
-		return "", merr.WrapErrServiceInternalMsg("fragments cannot be empty")
+	if len(columns) > 0 {
+		groups, err := missingColumnGroups(oldManifestPath, format, columns, fragments, storageConfig)
+		if err != nil {
+			return "", err
+		}
+		if groups != nil {
+			defer groups.Destroy()
+			updates.NewFiles = groups
+		}
 	}
-
-	existingGroups, err := readColumnGroupsFromManifest(oldManifestPath, storageConfig)
-	if err != nil {
-		return "", merr.Wrap(err, "failed to read manifest column groups")
-	}
-
-	columns, err = columnsToAppend(existingGroups, columns, fragments)
-	if err != nil {
-		return "", err
-	}
-	if len(columns) == 0 {
-		return oldManifestPath, nil
-	}
-
 	basePath, version, err := UnmarshalManifestPath(oldManifestPath)
 	if err != nil {
 		return "", merr.Wrap(err, "failed to parse manifest path")
 	}
+	// Use OVERWRITE from the catalog-authoritative base revision so unpublished
+	// orphan revisions in object storage never block refresh; DataCoord enforces
+	// exact base-manifest CAS before publishing the patched segment to catalog.
+	return CommitManifestUpdates(basePath, version, storageConfig, updates)
+}
+
+func missingColumnGroups(oldManifestPath, format string, columns []string, fragments []Fragment, storageConfig *indexpb.StorageConfig) (*ColumnGroups, error) {
+	if len(fragments) == 0 {
+		return nil, merr.WrapErrServiceInternalMsg("fragments cannot be empty")
+	}
+
+	existingGroups, err := readColumnGroupsFromManifest(oldManifestPath, storageConfig)
+	if err != nil {
+		return nil, merr.Wrap(err, "failed to read manifest column groups")
+	}
+
+	columns, err = columnsToAppend(existingGroups, columns, fragments)
+	if err != nil {
+		return nil, err
+	}
+	if len(columns) == 0 {
+		return nil, nil
+	}
 
 	columnGroups, err := createColumnGroups(columns, format, fragments)
 	if err != nil {
-		return "", merr.Wrap(err, "failed to create column groups")
+		return nil, merr.Wrap(err, "failed to create column groups")
 	}
 	if columnGroups == nil {
-		return "", merr.WrapErrServiceInternalMsg("loon_column_groups_create returned nil column groups")
+		return nil, merr.WrapErrServiceInternalMsg("loon_column_groups_create returned nil column groups")
 	}
 
 	newFiles := &ColumnGroups{
 		cColumnGroups:      columnGroups,
 		addNewColumnGroups: true,
 	}
-	defer newFiles.Destroy()
 
 	if columnGroups.column_group_array == nil && columnGroups.num_of_column_groups > 0 {
-		return "", merr.WrapErrServiceInternalMsg("column_group_array is nil but num_of_column_groups is %d", columnGroups.num_of_column_groups)
+		count := columnGroups.num_of_column_groups
+		newFiles.Destroy()
+		return nil, merr.WrapErrServiceInternalMsg("column_group_array is nil but num_of_column_groups is %d", count)
 	}
 
-	return CommitManifestUpdates(basePath, version, storageConfig, &ManifestUpdates{
-		NewFiles: newFiles,
-	})
+	return newFiles, nil
 }
 
 func formatSetString(formats map[string]struct{}) string {

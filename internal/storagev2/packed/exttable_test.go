@@ -262,36 +262,22 @@ func TestColumnsToAppend_DeduplicatesDuplicateRequestedMissingColumns(t *testing
 	assert.Equal(t, []string{"score", "id"}, columns)
 }
 
-func TestAppendSegmentManifestColumnsUsesCommitManifestUpdates(t *testing.T) {
-	ctx := context.Background()
-	config := &indexpb.StorageConfig{StorageType: "local"}
-	oldManifestPath := MarshalManifestPath("segment", 3)
-	fragments := []Fragment{{FilePath: "a.parquet", StartRow: 0, EndRow: 10, RowCount: 10}}
-
-	mockRead := mockey.Mock(readColumnGroupsFromManifest).Return(nil, nil).Build()
-	defer mockRead.UnPatch()
-
-	var gotBasePath string
-	var gotVersion int64
-	var gotAddNewColumnGroups bool
-	mockCommit := mockey.Mock(CommitManifestUpdates).
-		To(func(basePath string, baseVersion int64, storageConfig *indexpb.StorageConfig, updates *ManifestUpdates) (string, error) {
-			gotBasePath = basePath
-			gotVersion = baseVersion
-			cgs, ok := updates.NewFiles.(*ColumnGroups)
-			require.True(t, ok)
-			require.NotNil(t, cgs.cColumnGroups)
-			gotAddNewColumnGroups = cgs.addNewColumnGroups
-			return MarshalManifestPath(basePath, baseVersion+1), nil
-		}).Build()
-	defer mockCommit.UnPatch()
-
-	got, err := AppendSegmentManifestColumns(ctx, oldManifestPath, "parquet", []string{"score"}, fragments, config)
+func TestAppendSegmentManifestColumnsPreservesExistingColumnGroup(t *testing.T) {
+	config := manifestTestStorageConfig(t)
+	base := filepath.Join(config.RootPath, "segment")
+	fragments := []Fragment{{FilePath: filepath.Join(config.RootPath, "a.parquet"), EndRow: 10, RowCount: 10}}
+	initial, err := CreateManifestForSegment(base, []string{"id"}, "parquet", fragments, config)
 	require.NoError(t, err)
-	assert.Equal(t, MarshalManifestPath("segment", 4), got)
-	assert.Equal(t, "segment", gotBasePath)
-	assert.Equal(t, int64(3), gotVersion)
-	assert.True(t, gotAddNewColumnGroups)
+
+	next, err := AppendSegmentManifestColumns(t.Context(), initial, "parquet", []string{"score"}, fragments, config)
+	require.NoError(t, err)
+	require.Equal(t, MarshalManifestPath(base, 2), next)
+	groups, err := readColumnGroupsFromManifest(next, config)
+	require.NoError(t, err)
+	require.Len(t, groups, 2)
+	require.Equal(t, []string{"id"}, groups[0].Columns)
+	require.Equal(t, []string{"score"}, groups[1].Columns)
+	require.Equal(t, groups[0].Fragments, groups[1].Fragments)
 }
 
 func TestAppendSegmentManifestColumnsValidationPaths(t *testing.T) {
@@ -2836,6 +2822,25 @@ func TestMakePropertiesFromStorageConfig_AllFields(t *testing.T) {
 	assert.NotNil(t, props)
 	defer FreeProperties(props)
 	assert.Equal(t, "237", loonPropertyString(props, PropertyFSMaxConnections))
+	assert.Equal(t, "false", loonPropertyString(props, PropertyFSAzureForceFlatNamespace))
+}
+
+func TestMakePropertiesFromStorageConfig_AzureForceFlatNamespace(t *testing.T) {
+	params := paramtable.Get()
+	params.Save(params.MinioCfg.AzureForceFlatNamespace.Key, "true")
+	defer params.Reset(params.MinioCfg.AzureForceFlatNamespace.Key)
+
+	props, err := MakePropertiesFromStorageConfig(&indexpb.StorageConfig{
+		Address:       "core.windows.net",
+		AccessKeyID:   "account",
+		BucketName:    "container",
+		RootPath:      "files",
+		StorageType:   "remote",
+		CloudProvider: "azure",
+	}, nil)
+	require.NoError(t, err)
+	defer FreeProperties(props)
+	assert.Equal(t, "true", loonPropertyString(props, PropertyFSAzureForceFlatNamespace))
 }
 
 // An unset MaxConnections must leave the key absent, not emit "0".

@@ -167,6 +167,8 @@ minio:
   # The maximum number of objects requested per batch in minio ListObjects rpc, 
   # 0 means using oss client by default, decrease these configuration if ListObjects timeout
   listObjectsMaxKeys: 0
+  azure:
+    forceFlatNamespace: false # Azure only. Treat storage accounts as flat namespace accounts (Hierarchical Namespace disabled) without checking, so Milvus uses only the Blob endpoint and never calls the DFS endpoint (<account>.dfs.core.windows.net). It applies to every Azure account Milvus accesses, including external tables. Enable it when the DFS endpoint is not reachable, for example with a private endpoint only for blob. Do not enable it for storage accounts with Hierarchical Namespace. Requires restart.
   multipartCopyThreshold: 1073741824 # Object size threshold in bytes for switching from a single CopyObject request to multipart copy. Objects at or above the threshold use multipart copy (minimum 10 MiB). Default is 1 GiB (1073741824 bytes). Must be a positive integer; invalid values fall back to the default. Single CopyObject requests remain capped at 5 GiB regardless of this threshold. Changes apply to subsequent copies, not copies already in progress. Does not apply to GCP or Azure.
 
 # Milvus supports four message queues (MQ): rocksmq (based on RocksDB), Pulsar, Kafka, and Woodpecker.
@@ -651,6 +653,17 @@ queryNode:
       subDim: 4 # interim index sub dim, recommend to (subDim % vector dim == 0)
       refineRatio: 4.5 # interim index parameters, should set to be >= 1.0
       indexBuildRatio: 0.1 # the ratio of building interim index rows count with max row count of a flush segment, should set to be < 1.0
+      # build the first growing interim index in a background pool instead of on the insert path.
+      # Hot-updatable; a change only affects growing segments created afterwards.
+      # Set true to enable the asynchronous build; false keeps the legacy synchronous build.
+      asyncGrowingBuild: false
+      # maximum estimated time in milliseconds allowed for the final locked catch-up of an async growing interim index.
+      # Hot-updatable; a change only affects growing segments created afterwards.
+      asyncGrowingFinalizeBudgetMs: 20
+      # maximum total time in milliseconds for async growing interim-index catch-up after the first build.
+      # When the deadline expires before the final gap fits the finalize budget, the unpublished index is discarded and the segment permanently falls back to raw search.
+      # Hot-updatable; a change only affects growing segments created afterwards.
+      asyncGrowingCatchupDeadlineMs: 30000
       refineQuantType: NONE # Data representation of SCANN_DVR index, options: 'NONE', 'FLOAT16', 'BFLOAT16' and 'UINT8'
       refineWithQuant: true # whether to use refineQuantType to refine for faster but loss a little precision
       denseVectorIndexType: IVF_FLAT_CC # Dense vector intermin index type
@@ -729,10 +742,11 @@ queryNode:
     # The share of the time a read task has left when it is queued that it may wait in the queue.
     # A task that would wait longer is refused as too many requests when it is queued, so that the Proxy can turn to another replica.
     # Once let in, a task runs even if it waits past this limit; it is dropped only after waiting four times the limit.
-    # Without another eligible replica, a refusal is returned to the caller. Delete-by-expression is exempt from this wait limit; queue capacity and deadlines still apply.
+    # Without another eligible replica, a refusal is returned to the caller. Tasks labeled DeleteQueryLabel or ReQueryLabel are exempt from this wait limit; queue capacity and deadlines still apply.
     # 0 disables the limit: a task waits until it is executed or its deadline passes.
     maxQueueWaitRatio: 0.15
     maxQueueWait: 1s # The longest a read task may wait in the queue when maxQueueWaitRatio is positive, whatever its deadline, and what a task without a deadline may wait. It supports duration strings such as 500ms and 1s.
+    queueWaitSustainWindow: 100ms # How long the queue wait must stay above half of a read task's queue wait limit before the task is refused when it is queued. Admission judges by the shortest wait seen over this trailing window and the wait of the task at the head of the queue, so that a short burst that drains quickly does not refuse healthy requests. 0 judges by the wait of the task at the head of the queue alone. It supports duration strings such as 50ms and 100ms. A bare number is interpreted as milliseconds.
     # maxReadConcurrentRatio is the concurrency ratio of read task (search task and query task).
     # Max read concurrency would be the value of hardware.GetCPUNum * maxReadConcurrentRatio.
     # It defaults to 2.0, which means max read concurrency would be the value of hardware.GetCPUNum * 2.

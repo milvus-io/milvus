@@ -84,6 +84,15 @@ class LoonFFIPropertiesSingleton {
     uint32_t
     GetS3CrtQueueSizes() const;
 
+    // minio.azure.forceFlatNamespace: Azure filesystems skip the DFS
+    // Hierarchical Namespace check and use only the Blob endpoint.
+    void
+    SetAzureForceFlatNamespace(bool enabled);
+
+    // Job messages do not carry this node-local option.
+    bool
+    GetAzureForceFlatNamespace() const;
+
     void
     SetExternalIopsConfig(uint32_t initial_rate, uint32_t max_rate);
 
@@ -135,6 +144,7 @@ class LoonFFIPropertiesSingleton {
     mutable std::shared_mutex config_mutex_;
     ArrowReaderLimits arrow_reader_limits_{};
     uint32_t s3_crt_queue_sizes_ = 125;
+    bool azure_force_flat_namespace_ = false;
     ExternalIopsConfig external_iops_config_{};
     std::atomic<int64_t> index_build_read_window_bytes_{0};
 };

@@ -1116,6 +1116,13 @@ func TestComponentParam(t *testing.T) {
 		nprobe = Params.InterimIndexNProbe.GetAsInt64()
 		assert.Equal(t, int64(16), nprobe)
 
+		assert.Equal(t, false, Params.InterimIndexAsyncBuild.GetAsBool())
+		assert.Equal(t, "queryNode.segcore.interimIndex.asyncGrowingBuild", Params.InterimIndexAsyncBuild.Key)
+		assert.Equal(t, int64(20), Params.InterimIndexAsyncFinalizeBudgetMs.GetAsInt64())
+		assert.Equal(t, "queryNode.segcore.interimIndex.asyncGrowingFinalizeBudgetMs", Params.InterimIndexAsyncFinalizeBudgetMs.Key)
+		assert.Equal(t, int64(30000), Params.InterimIndexAsyncCatchupDeadlineMs.GetAsInt64())
+		assert.Equal(t, "queryNode.segcore.interimIndex.asyncGrowingCatchupDeadlineMs", Params.InterimIndexAsyncCatchupDeadlineMs.Key)
+
 		params.Remove("queryNode.segcore.growing.nlist")
 		params.Remove("queryNode.segcore.growing.nprobe")
 		params.Save("queryNode.segcore.chunkRows", "64")
@@ -1886,6 +1893,27 @@ func TestSnapshotCopyConcurrency(t *testing.T) {
 				}
 				assert.Equal(t, want, tc.cfg.GetAsInt64())
 			}
+		})
+	}
+}
+
+func TestStorageRuntimeThreadPoolsRequireRestart(t *testing.T) {
+	params := &ComponentParam{}
+	params.Init(NewBaseTable(SkipRemote(true)))
+	for _, item := range []*ParamItem{
+		&params.CommonCfg.ArrowCPUThreadPoolCoefficient,
+		&params.CommonCfg.ArrowCPUThreadPoolMaxCapacity,
+		&params.CommonCfg.ArrowIOThreadPoolCoefficient,
+		&params.CommonCfg.ArrowIOThreadPoolMaxCapacity,
+	} {
+		t.Run(item.Key, func(t *testing.T) {
+			initial := item.GetValue()
+			params.baseTable.mgr.OnEvent(&config.Event{
+				EventType: config.UpdateType,
+				Key:       item.Key,
+				Value:     "7",
+			})
+			assert.Equal(t, initial, item.GetValue())
 		})
 	}
 }

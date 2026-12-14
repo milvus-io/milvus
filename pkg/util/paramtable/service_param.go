@@ -1908,6 +1908,8 @@ type MinioConfig struct {
 	ListObjectsMaxKeys ParamItem `refreshable:"true"`
 	UseCRC32C          ParamItem `refreshable:"false"`
 
+	AzureForceFlatNamespace ParamItem `refreshable:"false"`
+
 	MultipartCopyThreshold    ParamItem `refreshable:"true"`
 	MultipartCopyPartSize     ParamItem `refreshable:"true"`
 	DisableAWSChunkedEncoding ParamItem `refreshable:"false"`
@@ -2227,6 +2229,23 @@ Leave it empty if you want to use AWS default endpoint`,
 		Export:       true,
 	}
 	p.UseCRC32C.Init(base.mgr)
+
+	p.AzureForceFlatNamespace = ParamItem{
+		Key:          "minio.azure.forceFlatNamespace",
+		Version:      "3.0.8",
+		DefaultValue: "false",
+		Doc: "Azure only. Treat storage accounts as flat namespace accounts (Hierarchical Namespace disabled) " +
+			"without checking, so Milvus uses only the Blob endpoint and never calls the DFS endpoint " +
+			"(<account>.dfs.core.windows.net). It applies to every Azure account Milvus accesses, including " +
+			"external tables. Enable it when the DFS endpoint is not reachable, for example with a private " +
+			"endpoint only for blob. Do not enable it for storage accounts with Hierarchical Namespace. " +
+			"Requires restart.",
+		// C++ reads it once at startup (InitAzureForceFlatNamespace); freeze it so
+		// the Go builders cannot see a different runtime value.
+		Forbidden: true,
+		Export:    true,
+	}
+	p.AzureForceFlatNamespace.Init(base.mgr)
 }
 
 // profile config

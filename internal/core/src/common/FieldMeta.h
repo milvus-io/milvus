@@ -119,6 +119,8 @@ class FieldMeta {
           element_type_(element_type),
           nullable_(nullable),
           element_nullable_(element_nullable),
+          is_added_struct_sub_field_(
+              type_params.count(kAddedStructSubFieldKey) != 0),
           default_value_(std::move(default_value)),
           external_field_mapping_(std::move(external_field_mapping)),
           type_schema_(std::move(type_schema)),
@@ -194,13 +196,15 @@ class FieldMeta {
               std::optional<knowhere::MetricType> metric_type,
               bool nullable,
               bool element_nullable,
-              std::string external_field_mapping = "")
+              std::string external_field_mapping = "",
+              bool is_added_struct_sub_field = false)
         : name_(std::move(name)),
           id_(id),
           type_(type),
           nullable_(nullable),
           element_type_(element_type),
           element_nullable_(element_nullable),
+          is_added_struct_sub_field_(is_added_struct_sub_field),
           vector_info_(VectorInfo{dim, std::move(metric_type)}),
           external_field_mapping_(std::move(external_field_mapping)) {
         Assert(type_ == DataType::VECTOR_ARRAY);
@@ -407,6 +411,11 @@ class FieldMeta {
         external_field_mapping_ = external_field;
     }
 
+    bool
+    is_added_struct_sub_field() const {
+        return is_added_struct_sub_field_;
+    }
+
     milvus::proto::schema::FieldSchema
     ToProto() const;
 
@@ -445,6 +454,9 @@ class FieldMeta {
     static void
     ValidateArrayLeafType(DataType leaf_type, const std::string& field_name);
 
+    static constexpr const char* kAddedStructSubFieldKey =
+        "__struct_sub_field_added__";
+
     struct VectorInfo {
         int64_t dim_;
         std::optional<knowhere::MetricType> metric_type_;
@@ -461,6 +473,7 @@ class FieldMeta {
     DataType element_type_ = DataType::NONE;
     bool nullable_;
     bool element_nullable_ = false;
+    bool is_added_struct_sub_field_ = false;
     std::optional<DefaultValueType> default_value_;
     std::optional<VectorInfo> vector_info_;
     std::optional<StringInfo> string_info_;

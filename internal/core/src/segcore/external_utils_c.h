@@ -53,6 +53,11 @@ SampleExternalSegmentFieldSizes(const char* manifest_path,
                                 CProto collection_schema,
                                 CFieldMemSizeList* out);
 
+CStatus
+ValidateExternalStructColumnGroups(const LoonColumnGroups* column_groups,
+                                   const LoonProperties* properties,
+                                   CProto collection_schema);
+
 void
 FreeCFieldMemSizeList(CFieldMemSizeList* list);
 

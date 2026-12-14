@@ -925,7 +925,7 @@ func (s *RefreshExternalCollectionTaskSuite) TestOrganizeSegments_MilvusTableL0R
 		Return(nil, nil).Build()
 	defer mockSourceDeltas.UnPatch()
 
-	appendColumns := mockey.Mock(packed.AppendSegmentManifestColumns).
+	appendColumns := mockey.Mock(packed.PatchExternalSegmentManifest).
 		Return("", merr.WrapErrServiceInternalMsg("generic append cannot import source manifests")).Build()
 	defer appendColumns.UnPatch()
 	sample := mockey.Mock(packed.SampleExternalFieldSizes).

@@ -1287,6 +1287,46 @@ TEST(test_chunk_segment,
     EXPECT_EQ(read->GetStructElementOffsets(label), offsets);
 }
 
+TEST(test_chunk_segment, SealedReopenRebuildsAfterTextStatsAreRemoved) {
+    auto schema = std::make_shared<Schema>();
+    const auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    std::map<std::string, std::string> params{{WARMUP_KEY, "disable"}};
+    const auto text = schema->AddDebugVarcharField(FieldName("text"),
+                                                   DataType::VARCHAR,
+                                                   65536,
+                                                   /*nullable=*/false,
+                                                   /*enable_match=*/true,
+                                                   /*enable_analyzer=*/true,
+                                                   params,
+                                                   std::nullopt);
+    schema = Schema::ParseFrom(schema->ToProto());
+    auto data = segcore::DataGen(schema, 2);
+    auto segment = CreateSealedWithFieldDataLoaded(schema, data);
+    auto& sealed = static_cast<segcore::ChunkedSegmentSealedImpl&>(*segment);
+    proto::segcore::SegmentLoadInfo load_info;
+    load_info.set_segmentid(sealed.get_segment_id());
+    load_info.set_num_of_rows(2);
+    sealed.SetLoadInfo(load_info);
+    sealed.CreateTextIndex(text);
+    ASSERT_TRUE(sealed.TestGetLoadInfoSnapshot()->HasTextIndexCreated(text));
+
+    auto persisted = load_info;
+    auto& stats = (*persisted.mutable_textstatslogs())[text.get()];
+    stats.set_fieldid(text.get());
+    stats.set_buildid(5001);
+    // Cache warmup is disabled, so no index file is read during Reopen.
+    stats.add_files("unused-lazy-text-index");
+    sealed.Reopen(nullptr, persisted);
+    ASSERT_FALSE(sealed.TestGetLoadInfoSnapshot()->HasTextIndexCreated(text));
+
+    sealed.Reopen(nullptr, load_info);
+    EXPECT_TRUE(sealed.TestGetLoadInfoSnapshot()->HasTextIndexCreated(text));
+    const auto reader = sealed.GetTextIndex(nullptr, text);
+    ASSERT_NE(reader.get(), nullptr);
+    EXPECT_EQ(reader.get()->IsNotNull().count(), 2);
+}
+
 TEST(test_chunk_segment, StructOffsetsFromNullableVectorChunks) {
     auto schema = std::make_shared<Schema>();
     auto vector = schema->AddDebugVectorArrayField(

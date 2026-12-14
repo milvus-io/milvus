@@ -45,8 +45,8 @@ SegmentLoadInfo::GetColumnGroups() const {
         return nullptr;
     }
     // return cached result if exists
-    if (column_groups_ != nullptr) {
-        return column_groups_;
+    if (manifest_metadata_.groups) {
+        return manifest_metadata_.groups;
     }
     auto properties =
         milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
@@ -54,9 +54,10 @@ SegmentLoadInfo::GetColumnGroups() const {
                 {.talon_stage = milvus::storage::kTalonStageManifest});
 
     auto loon_manifest = ::GetLoonManifest(manifest_path, properties);
-    column_groups_ = std::make_shared<milvus_storage::api::ColumnGroups>(
-        loon_manifest->columnGroups());
-    return column_groups_;
+    manifest_metadata_ = {std::make_shared<milvus_storage::api::ColumnGroups>(
+                              loon_manifest->columnGroups()),
+                          ReadExternalStructBindings(*loon_manifest)};
+    return manifest_metadata_.groups;
 }
 
 void
@@ -74,7 +75,7 @@ SegmentLoadInfo::BindManifestFields() {
 // Looks up a storage column in the cached manifest column groups only.
 bool
 SegmentLoadInfo::HasManifestColumn(const std::string& column_name) const {
-    auto column_groups = column_groups_;
+    auto column_groups = manifest_metadata_.groups;
     if (column_groups == nullptr) {
         return false;
     }
@@ -890,6 +891,20 @@ JsonStatsFilesEqual(const proto::segcore::JsonKeyStats& lhs,
 }
 
 bool
+TextStatsLoadIdentityEqual(const proto::segcore::TextIndexStats& lhs,
+                           const proto::segcore::TextIndexStats& rhs) {
+    return lhs.buildid() == rhs.buildid() && lhs.version() == rhs.version() &&
+           lhs.base_path() == rhs.base_path() &&
+           lhs.memory_size() == rhs.memory_size() &&
+           lhs.current_scalar_index_version() ==
+               rhs.current_scalar_index_version() &&
+           std::equal(lhs.files().begin(),
+                      lhs.files().end(),
+                      rhs.files().begin(),
+                      rhs.files().end());
+}
+
+bool
 JsonStatsLoadIdentityEqual(const proto::segcore::JsonKeyStats& lhs,
                            const proto::segcore::JsonKeyStats& rhs) {
     return lhs.version() == rhs.version() && lhs.buildid() == rhs.buildid() &&
@@ -906,24 +921,9 @@ JsonStatsLoadIdentityEqual(const proto::segcore::JsonKeyStats& lhs,
 void
 SegmentLoadInfo::ComputeDiffTextIndexes(LoadDiff& diff,
                                         SegmentLoadInfo& new_info) {
-    // Build current text indexed fields (fields with loaded text index stats)
-    std::set<FieldId> current_text_indexed;
-    for (const auto& [field_id, stats] : GetTextStatsLogs()) {
-        if (HasFieldInSchema(FieldId(field_id))) {
-            current_text_indexed.insert(FieldId(field_id));
-        }
-    }
-    // Also include text indexes created from raw data
-    for (const auto& field_id : created_text_indexes_) {
-        current_text_indexed.insert(field_id);
-    }
-
-    // Build new text indexed info (like Go textIndexedInfo)
-    // Keep higher version if duplicate field_id
-    std::unordered_map<FieldId, const proto::segcore::TextIndexStats*>
-        new_text_indexed;
+    std::unordered_set<FieldId> new_text_indexed;
     for (const auto& [field_id, stats] : new_info.GetTextStatsLogs()) {
-        auto fid = FieldId(field_id);
+        const auto fid = FieldId(field_id);
         if (!new_info.HasFieldInSchema(fid)) {
             continue;
         }
@@ -931,20 +931,13 @@ SegmentLoadInfo::ComputeDiffTextIndexes(LoadDiff& diff,
         if (field_meta.is_array_text_field() && !field_meta.enable_match()) {
             continue;
         }
-        auto it = new_text_indexed.find(fid);
-        if (it == new_text_indexed.end() ||
-            stats.version() > it->second->version()) {
-            new_text_indexed[fid] = &stats;
-        }
-    }
-
-    // Find text indexes to load: in new_info but not in current
-    // Convert TextIndexStats -> LoadTextIndexInfo using new_info's context
-    for (const auto& [field_id, stats] : new_text_indexed) {
-        if (current_text_indexed.find(field_id) == current_text_indexed.end()) {
-            diff.text_indexes_to_load[field_id] =
-                new_info.ConvertTextIndexStatsToLoadTextIndexInfo(*stats,
-                                                                  field_id);
+        new_text_indexed.insert(fid);
+        const auto* current =
+            HasFieldInSchema(fid) ? GetTextStatsLog(field_id) : nullptr;
+        if (current == nullptr || HasTextIndexCreated(fid) ||
+            !TextStatsLoadIdentityEqual(*current, stats)) {
+            diff.text_indexes_to_load[fid] =
+                new_info.ConvertTextIndexStatsToLoadTextIndexInfo(stats, fid);
         }
     }
 
@@ -1155,7 +1148,7 @@ SegmentLoadInfo::GetLoadDiff() {
         } else {
             // set mock path for null check
             empty_info.info_.set_manifest_path("mocked manifest path");
-            empty_info.column_groups_ =
+            empty_info.manifest_metadata_.groups =
                 std::make_shared<milvus_storage::api::ColumnGroups>();
             empty_info.ComputeDiffColumnGroups(diff, *this);
         }

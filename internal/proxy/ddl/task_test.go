@@ -8497,17 +8497,32 @@ func TestAlterCollectionSchemaTask_StructSubFieldAdd(t *testing.T) {
 			&commonpb.KeyValuePair{Key: common.EnableMatchKey, Value: "true"})
 		require.NoError(t, preExecute(schema, newField("profile[c]"), nil, ""))
 	})
-	t.Run("milvus table explicit mapping", func(t *testing.T) {
+	t.Run("parquet mapped short child", func(t *testing.T) {
+		schema := structSubFieldDDLTestSchema(true)
+		schema.ExternalSource = "s3://bucket/snapshot"
+		schema.ExternalSpec = `{"format":"parquet"}`
+		schema.StructArrayFields[0].ExternalField = "source"
+		field := newField("profile[c]")
+		field.ExternalField = "c"
+		require.NoError(t, preExecute(schema, field, nil, ""))
+		assert.Equal(t, "source[c]", field.GetExternalField())
+	})
+	t.Run("milvus-table canonical and short child", func(t *testing.T) {
 		schema := structSubFieldDDLTestSchema(true)
 		schema.ExternalSource = "s3://bucket/snapshot"
 		schema.ExternalSpec = `{"format":"milvus-table"}`
-		field := newField("profile[c]")
-		field.ExternalField = "profile[c]"
-		require.NoError(t, preExecute(schema, field, nil, ""))
-		assert.Equal(t, "profile[c]", field.GetExternalField())
+		schema.StructArrayFields[0].ExternalField = "source"
+		canonical := newField("profile[c]")
+		canonical.ExternalField = "source[c]"
+		require.NoError(t, preExecute(schema, canonical, nil, ""))
+		assert.Equal(t, "source[c]", canonical.GetExternalField())
+		short := newField("profile[c]")
+		short.ExternalField = "c"
+		require.ErrorContains(t, preExecute(schema, short, nil, ""), "must map to")
 	})
 	t.Run("milvus table renamed child", func(t *testing.T) {
 		schema := structSubFieldDDLTestSchema(true)
+		schema.StructArrayFields[0].ExternalField = "profile"
 		schema.ExternalSource = "s3://bucket/snapshot"
 		schema.ExternalSpec = `{"format":"milvus-table"}`
 		field := newField("profile[c]")

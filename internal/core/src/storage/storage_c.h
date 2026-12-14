@@ -38,6 +38,9 @@ CStatus
 InitS3CrtQueueSizes(uint32_t crt_queue_sizes);
 
 CStatus
+InitAzureForceFlatNamespace(bool enabled);
+
+CStatus
 InitMmapManager(CMmapConfig c_mmap_config);
 
 void
@@ -48,6 +51,11 @@ ResizeTheadPool(int64_t priority, float ratio);
 
 CStatus
 InitDiskFileWriterConfig(CDiskWriteConfig c_disk_write_config);
+
+// Configure process-wide Arrow CPU/IO pools and the shared storage Tokio
+// runtime. The caller must invoke this once before the first Rust bridge use.
+CStatus
+InitStorageRuntime(int cpu_threads, int io_threads);
 
 CStatus
 InitArrowReaderConfig(CArrowReaderConfig c_arrow_reader_config);
