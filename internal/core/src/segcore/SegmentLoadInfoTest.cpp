@@ -753,7 +753,7 @@ TEST_F(SegmentLoadInfoTest, IndexEncryptionSurvivesConversionAndCopies) {
     }
 }
 
-TEST_F(SegmentLoadInfoTest, OrdinaryIndexConversionResolvesWarmupPrecedence) {
+TEST_F(SegmentLoadInfoTest, IndexConversionWarmupByCollectionMode) {
     auto wire = schema_->ToProto();
     auto* vector_policy = wire.add_properties();
     vector_policy->set_key(WARMUP_VECTOR_INDEX_KEY);
@@ -761,10 +761,14 @@ TEST_F(SegmentLoadInfoTest, OrdinaryIndexConversionResolvesWarmupPrecedence) {
     auto* scalar_policy = wire.add_properties();
     scalar_policy->set_key(WARMUP_SCALAR_INDEX_KEY);
     scalar_policy->set_value("disable");
-    const auto schema = Schema::ParseFrom(wire);
-    const auto preloaded = LoadFieldsFor(schema);
-    const auto unhinted =
-        std::make_shared<const SealedFieldLayout>(schema, LoadScope({101}));
+    auto external = SourceLocationTestSchema()->ToProto();
+    *external.mutable_fields(1) = wire.fields(1);
+    external.mutable_fields(1)->set_external_field("embedding");
+    const auto no_policy = LoadFieldsFor(Schema::ParseFrom(external));
+    external.mutable_properties()->MergeFrom(wire.properties());
+    const auto no_raw_data = Schema::ParseFrom(external);
+    external.mutable_properties(0)->set_value("false");
+
     SegmentLoadInfo info(proto_, schema_);
     auto vec = proto_.index_infos(0);
     auto scalar = proto_.index_infos(1);
@@ -775,16 +779,33 @@ TEST_F(SegmentLoadInfoTest, OrdinaryIndexConversionResolvesWarmupPrecedence) {
                 &index, proto_.segmentid(), fields)
             .warmup_policy;
     };
-    EXPECT_EQ(convert(vec, LoadFieldsFor(schema_)), "");
+    const auto unhinted = [](const SchemaPtr& schema) {
+        return std::make_shared<const SealedFieldLayout>(schema,
+                                                         LoadScope({101}));
+    };
+    const auto preloaded = LoadFieldsFor(no_raw_data);
+    EXPECT_EQ(convert(vec, no_policy), "");
     EXPECT_EQ(convert(vec, preloaded), "sync");
     EXPECT_EQ(convert(scalar, preloaded), "disable");
+    const auto internal = Schema::ParseFrom(wire);
+    const auto ordinary_external = Schema::ParseFrom(external);
+    for (const auto& schema : {internal, ordinary_external}) {
+        EXPECT_EQ(convert(vec, LoadFieldsFor(schema)), "");
+        EXPECT_EQ(convert(scalar, LoadFieldsFor(schema)), "");
+        EXPECT_EQ(convert(vec, unhinted(schema)), "disable");
+    }
     auto* per_index = vec.add_index_params();
     per_index->set_key(index::WARMUP);
     per_index->set_value("async");
     EXPECT_EQ(convert(vec, preloaded), "async");
-    EXPECT_EQ(convert(vec, unhinted), "disable");
+    EXPECT_EQ(convert(vec, unhinted(no_raw_data)), "disable");
+    for (const auto& schema : {internal, ordinary_external}) {
+        EXPECT_EQ(convert(vec, LoadFieldsFor(schema)), "async");
+        EXPECT_EQ(convert(vec, unhinted(schema)), "disable");
+    }
     per_index->set_value("");
     EXPECT_EQ(convert(vec, preloaded), "sync");
+    EXPECT_EQ(convert(vec, LoadFieldsFor(internal)), "");
 }
 TEST_F(SegmentLoadInfoTest, BuildCacheDefersFileAwareResourceEstimate) {
     proto::segcore::SegmentLoadInfo proto;

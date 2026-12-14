@@ -8723,18 +8723,22 @@ func TestNoRawDataRESTDefaultOutputFieldProvenance(t *testing.T) {
 	quota := paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key
 	paramtable.Get().Save(quota, "false")
 	defer paramtable.Get().Reset(quota)
-	schema := generateCollectionSchema(schemapb.DataType_Int64, false, true)
-	desc := mockey.Mock((*noRawDataProjectionRESTProxy).DescribeCollection).
-		Return(&milvuspb.DescribeCollectionResponse{Status: merr.Success(), Schema: schema}, nil).Build()
-	defer desc.UnPatch()
+	ordinary := generateCollectionSchema(schemapb.DataType_Int64, false, true)
+	external := generateCollectionSchema(schemapb.DataType_Int64, false, false)
+	for _, field := range external.Fields {
+		field.ExternalField = field.Name
+	}
+	noRawData := proto.CloneOf(external)
+	noRawData.Properties = []*commonpb.KeyValuePair{{Key: common.ExternalCollectionNoRawDataModeKey, Value: "true"}}
 
 	proxy := &noRawDataProjectionRESTProxy{}
 	v1Handler, v2Handler := initHTTPServer(proxy, false), initHTTPServerV2(proxy, false)
 	for _, route := range []struct {
 		path, input string
 		handler     http.Handler
+		noSchema    bool
 	}{
-		{path: versional(VectorQueryPath), input: `"filter":"book_id > 0"`, handler: v1Handler},
+		{path: versional(VectorQueryPath), input: `"filter":"book_id > 0"`, handler: v1Handler, noSchema: true},
 		{path: versional(VectorGetPath), input: `"id":1`, handler: v1Handler},
 		{path: versionalV2(EntityCategory, QueryAction), input: `"filter":"book_id > 0"`, handler: v2Handler},
 		{path: versionalV2(EntityCategory, GetAction), input: `"id":1`, handler: v2Handler},
@@ -8742,17 +8746,23 @@ func TestNoRawDataRESTDefaultOutputFieldProvenance(t *testing.T) {
 		t.Run(route.path, func(t *testing.T) {
 			for _, projection := range []struct {
 				name, body string
+				schema     *schemapb.CollectionSchema
 				defaulted  bool
 				wantFields []string
 			}{
-				{name: "omitted", defaulted: true, wantFields: []string{"*"}},
-				{name: "explicit wildcard", body: `,"outputFields":["*"]`, wantFields: []string{"*"}},
-				{name: "uppercase explicit wildcard", body: `,"OutputFields":["*"]`, wantFields: []string{"*"}},
-				{name: "explicit locator", body: `,"outputFields":["__source_location__"]`, wantFields: []string{common.SourceLocationFieldName}},
-				{name: "explicit empty", body: `,"outputFields":[]`},
-				{name: "explicit null", body: `,"outputFields":null`},
+				{name: "ordinary omitted", schema: ordinary, defaulted: route.noSchema, wantFields: []string{"*"}},
+				{name: "external omitted", schema: external, defaulted: route.noSchema, wantFields: []string{"*"}},
+				{name: "omitted", schema: noRawData, defaulted: true, wantFields: []string{"*"}},
+				{name: "explicit wildcard", schema: noRawData, body: `,"outputFields":["*"]`, wantFields: []string{"*"}},
+				{name: "uppercase explicit wildcard", schema: noRawData, body: `,"OutputFields":["*"]`, wantFields: []string{"*"}},
+				{name: "explicit locator", schema: noRawData, body: `,"outputFields":["__source_location__"]`, wantFields: []string{common.SourceLocationFieldName}},
+				{name: "explicit empty", schema: noRawData, body: `,"outputFields":[]`},
+				{name: "explicit null", schema: noRawData, body: `,"outputFields":null`},
 			} {
 				t.Run(projection.name, func(t *testing.T) {
+					desc := mockey.Mock((*noRawDataProjectionRESTProxy).DescribeCollection).
+						Return(&milvuspb.DescribeCollectionResponse{Status: merr.Success(), Schema: projection.schema}, nil).Build()
+					defer desc.UnPatch()
 					var queryRequest *milvuspb.QueryRequest
 					var defaulted bool
 					query := mockey.Mock((*noRawDataProjectionRESTProxy).Query).To(

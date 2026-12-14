@@ -1264,6 +1264,11 @@ func (s *Server) DropIndex(ctx context.Context, req *indexpb.DropIndexRequest) (
 	}
 	defer broadcaster.Close()
 
+	indexes := s.indexMeta.GetIndexesForCollection(req.GetCollectionID(), req.GetIndexName())
+	if len(indexes) == 0 {
+		mlog.Info(ctx, fmt.Sprintf("there is no index on collection: %d with the index name: %s", req.CollectionID, req.IndexName))
+		return merr.Success(), nil
+	}
 	if s.meta == nil {
 		return merr.Status(merr.WrapErrServiceNotReadyMsg("collection %d metadata is unavailable", req.GetCollectionID())), nil
 	}
@@ -1275,11 +1280,6 @@ func (s *Server) DropIndex(ctx context.Context, req *indexpb.DropIndexRequest) (
 		return merr.Status(err), nil
 	}
 
-	indexes := s.indexMeta.GetIndexesForCollection(req.GetCollectionID(), req.GetIndexName())
-	if len(indexes) == 0 {
-		mlog.Info(ctx, fmt.Sprintf("there is no index on collection: %d with the index name: %s", req.CollectionID, req.IndexName))
-		return merr.Success(), nil
-	}
 	if !req.GetDropAll() && len(indexes) > 1 {
 		mlog.Warn(ctx, msgAmbiguousIndexName())
 		err := merr.WrapErrIndexDuplicate(req.GetIndexName())

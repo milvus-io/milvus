@@ -1715,7 +1715,7 @@ func (h *HandlersV2) query(ctx context.Context, c *gin.Context, anyReq any, dbNa
 	}
 	resp, err := h.wrapperProxyWithLimit(ctx, c, req, h.checkAuth, false, "/milvus.proto.milvus.MilvusService/Query", true, h.proxy, func(reqCtx context.Context, req any) (interface{}, error) {
 		queryReq := req.(*milvuspb.QueryRequest)
-		return h.proxy.Query(withRESTDefaultOutputFields(reqCtx, c, queryReq.GetOutputFields()), queryReq)
+		return h.proxy.Query(withRESTDefaultOutputFields(reqCtx, c, collSchema, queryReq.GetOutputFields()), queryReq)
 	})
 	if err == nil {
 		queryResp := resp.(*milvuspb.QueryResults)
@@ -1793,7 +1793,7 @@ func (h *HandlersV2) get(ctx context.Context, c *gin.Context, anyReq any, dbName
 	c.Set(ContextRequest, req)
 	resp, err := h.wrapperProxyWithLimit(ctx, c, req, h.checkAuth, false, "/milvus.proto.milvus.MilvusService/Query", true, h.proxy, func(reqCtx context.Context, req any) (interface{}, error) {
 		queryReq := req.(*milvuspb.QueryRequest)
-		return h.proxy.Query(withRESTDefaultOutputFields(reqCtx, c, queryReq.GetOutputFields()), queryReq)
+		return h.proxy.Query(withRESTDefaultOutputFields(reqCtx, c, collSchema, queryReq.GetOutputFields()), queryReq)
 	})
 	if err == nil {
 		queryResp := resp.(*milvuspb.QueryResults)
