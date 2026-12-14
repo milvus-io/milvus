@@ -46,12 +46,6 @@ func asSpecializedMutableMessage[H proto.Message, B proto.Message](msg BasicMess
 		return nil, merr.WrapErrParameterInvalidMsg("message type do not match specialized header")
 	}
 
-	// Get the specialized header from the message.
-	val, ok := underlying.properties.Get(messageHeader)
-	if !ok {
-		return nil, merr.WrapErrServiceInternalMsg("lost specialized header, %s", msgType.String())
-	}
-
 	// Decode the specialized header.
 	// Must be pointer type.
 	t := reflect.TypeOf(header)
@@ -59,8 +53,8 @@ func asSpecializedMutableMessage[H proto.Message, B proto.Message](msg BasicMess
 	header = reflect.New(t.Elem()).Interface().(H)
 
 	// must be a pointer to a proto message
-	if err := DecodeProto(val, header); err != nil {
-		return nil, errors.Wrap(err, "failed to decode specialized header")
+	if err := readMessageHeader(underlying, header); err != nil {
+		return nil, merr.Wrap(err, "failed to decode specialized header")
 	}
 	return &specializedMutableMessageImpl[H, B]{
 		header:      header,
@@ -106,20 +100,14 @@ func asSpecializedImmutableMessage[H proto.Message, B proto.Message](msg Immutab
 		return nil, merr.WrapErrParameterInvalidMsg("message type do not match specialized header")
 	}
 
-	// Get the specialized header from the message.
-	val, ok := underlying.properties.Get(messageHeader)
-	if !ok {
-		return nil, merr.WrapErrServiceInternalMsg("lost specialized header, %s", msgType.String())
-	}
-
 	// Decode the specialized header.
 	// Must be pointer type.
 	t := reflect.TypeOf(header)
 	header = reflect.New(t.Elem()).Interface().(H)
 
 	// must be a pointer to a proto message
-	if err := DecodeProto(val, header); err != nil {
-		return nil, errors.Wrap(err, "failed to decode specialized header")
+	if err := readMessageHeader(underlying, header); err != nil {
+		return nil, merr.Wrap(err, "failed to decode specialized header")
 	}
 	return &specializedImmutableMessageImpl[H, B]{
 		header:               header,
@@ -193,11 +181,7 @@ func (m *specializedMutableMessageImpl[H, B]) MustBody() B {
 // OverwriteMessageHeader overwrites the message header.
 func (m *specializedMutableMessageImpl[H, B]) OverwriteHeader(header H) {
 	m.header = header
-	newHeader, err := EncodeProto(m.header)
-	if err != nil {
-		panic(fmt.Sprintf("failed to encode insert header, there's a bug, %+v, %s", m.header, err.Error()))
-	}
-	m.properties.Set(messageHeader, newHeader)
+	m.overwriteHeader(header)
 }
 
 // OverwriteBody overwrites the message body.
@@ -206,30 +190,9 @@ func (m *specializedMutableMessageImpl[H, B]) OverwriteBody(body B) {
 	if err != nil {
 		panic(fmt.Sprintf("failed to marshal specialized body, %s", err.Error()))
 	}
-	if ch := m.cipherHeader(); ch != nil {
-		cipher := mustGetCipher()
-		encryptor, safeKey, err := cipher.GetEncryptor(ch.EzId, ch.CollectionId)
-		if err != nil {
-			panic(fmt.Sprintf("failed to get encryptor when overwriting specialized body, %s", err.Error()))
-		}
-		payloadBytes := len(payload)
-		payload, err = encryptor.Encrypt(payload)
-		if err != nil {
-			panic(fmt.Sprintf("failed to encrypt overwritten specialized body, %s", err.Error()))
-		}
-		cipherHeader, err := EncodeProto(&messagespb.CipherHeader{
-			EzId:         ch.EzId,
-			CollectionId: ch.CollectionId,
-			SafeKey:      safeKey,
-			PayloadBytes: int64(payloadBytes),
-		})
-		if err != nil {
-			panic(fmt.Sprintf("failed to encode overwritten specialized body cipher header, %s", err.Error()))
-		}
-		m.properties.Set(messageCipherHeader, cipherHeader)
+	if err := m.replaceUpsertPayload(payload); err != nil {
+		panic(err)
 	}
-	m.payload = payload
-	m.insertOrUpsertProjectionCache = nil
 }
 
 // BroadcastMessage returns the broadcast message.

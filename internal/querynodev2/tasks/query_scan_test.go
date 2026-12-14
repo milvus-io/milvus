@@ -32,6 +32,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/internal/views/execution"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -83,6 +84,7 @@ func testRealQueryTask(t *testing.T, enableScan bool) {
 	chainName := "scan"
 	outputName := "matches"
 	exportColumns := []string{outputName}
+	staged := false
 	run := func(arguments string, withChain bool) (*internalpb.RetrieveResults, error) {
 		query := &planpb.QueryPlanNode{Limit: queryLimit}
 		p := &planpb.PlanNode{Node: &planpb.PlanNode_Query{Query: query}, OutputFieldIds: []int64{100, textFieldID, 1}}
@@ -94,7 +96,37 @@ func testRealQueryTask(t *testing.T, enableScan bool) {
 		data, err := proto.Marshal(p)
 		require.NoError(t, err)
 		req := &querypb.QueryRequest{Req: &internalpb.RetrieveRequest{Base: &commonpb.MsgBase{}, CollectionID: 100, PartitionIDs: []int64{10}, SerializedExprPlan: data, MvccTimestamp: typeutil.MaxTimestamp, Limit: queryLimit, OutputFieldsId: []int64{100, textFieldID, 1}}, SegmentIDs: segmentIDs, Scope: querypb.DataScope_Streaming}
-		task := NewQueryTask(ctx, collection, manager, req)
+		if staged {
+			selected := make([]segments.Segment, len(segmentIDs))
+			for i, id := range segmentIDs {
+				selected[i] = manager.Segment.Get(id)
+			}
+			q, err := execution.PrepareViewQuery(ctx, collection, req, selected)
+			if err != nil {
+				return nil, err
+			}
+			defer q.Release()
+			for i := range selected {
+				if err = q.Scan(ctx, i); err != nil {
+					return nil, err
+				}
+			}
+			if err = q.Reduce(ctx); err != nil {
+				return nil, err
+			}
+			if q.Output != nil && q.Output.Fields != nil {
+				for i := range q.Output.Fields.Count() {
+					if err = q.Output.Fields.Fetch(ctx, i); err != nil {
+						return nil, err
+					}
+				}
+			}
+			return q.Finish(ctx)
+		}
+		selected, err := manager.Segment.GetAndPin(segmentIDs, segments.WithType(segments.SegmentTypeGrowing))
+		require.NoError(t, err)
+		defer manager.Segment.Unpin(selected)
+		task := NewQueryTaskOnSegments(ctx, collection, selected, req)
 		if err = task.PreExecute(); err != nil {
 			task.scheduleSpan.End()
 			return nil, err
@@ -125,6 +157,21 @@ func testRealQueryTask(t *testing.T, enableScan bool) {
 		}
 		t.Fatal("text output field is missing")
 	}
+	t.Run("staged execution matches full task", func(t *testing.T) {
+		queryLimit = 3
+		defer func() { queryLimit = 1; staged = false }()
+		for _, arguments := range []string{"-e timeout", "-e no_matches"} {
+			staged = false
+			want, err := run(arguments, enableScan)
+			require.NoError(t, err)
+			staged = true
+			got, err := run(arguments, enableScan)
+			require.NoError(t, err)
+			// Service time varies across executions.
+			got.CostAggregation.ServiceTime = want.CostAggregation.ServiceTime
+			require.True(t, proto.Equal(want, got), "want %v, got %v", want, got)
+		}
+	})
 	if !enableScan {
 		for _, arrowPath := range []string{"false", "true"} {
 			t.Run("transport_arrow="+arrowPath, func(t *testing.T) {
@@ -344,19 +391,29 @@ func testRealQueryTask(t *testing.T, enableScan bool) {
 	capItem := &paramtable.Get().FunctionCfg.GrepMaxScanRows
 	oldCap := capItem.GetValue()
 	defer paramtable.Get().Save(capItem.Key, oldCap)
-	require.NoError(t, paramtable.Get().Save(capItem.Key, "1"))
-	capped, err := run("-e timeout", true)
-	require.NoError(t, err)
-	// A soft threshold does not truncate candidates before the first batch.
-	require.Equal(t, []int64{20}, capped.GetIds().GetIntId().GetData())
 	batchItem := &paramtable.Get().FunctionCfg.GrepBatchSize
 	oldBatch := batchItem.GetValue()
 	defer paramtable.Get().Save(batchItem.Key, oldBatch)
-	require.NoError(t, paramtable.Get().Save(batchItem.Key, "1"))
-	capped, err = run("-e timeout", true)
-	require.NoError(t, err)
-	require.Zero(t, typeutil.GetSizeOfIDs(capped.GetIds()))
-	require.False(t, capped.GetHasMoreResult())
+	for _, batchSize := range []string{"128", "1"} {
+		t.Run("scan threshold batchSize="+batchSize, func(t *testing.T) {
+			require.NoError(t, paramtable.Get().Save(batchItem.Key, batchSize))
+			require.NoError(t, paramtable.Get().Save(capItem.Key, "1"))
+			capped, err := run("-e timeout", true)
+			require.NoError(t, err)
+			// Query limit 1 bounds each matching group to one row. The first
+			// nonmatch exhausts the scan budget, even within a larger read batch.
+			require.Zero(t, typeutil.GetSizeOfIDs(capped.GetIds()))
+			require.False(t, capped.GetHasMoreResult())
+
+			// A budget covering all candidates lets matching continue past the
+			// first nonmatch; Query limit caps matches, not scanned rows.
+			require.NoError(t, paramtable.Get().Save(capItem.Key, "3"))
+			result, err := run("-e timeout", true)
+			require.NoError(t, err)
+			require.Equal(t, []int64{20}, result.GetIds().GetIntId().GetData())
+			assertText(t, result, "timeout twenty")
+		})
+	}
 	require.NoError(t, paramtable.Get().Save(batchItem.Key, oldBatch))
 	for _, value := range []string{"bad", "-1", "9223372036854775808", ""} {
 		t.Run("invalid maxScanRows="+value, func(t *testing.T) {

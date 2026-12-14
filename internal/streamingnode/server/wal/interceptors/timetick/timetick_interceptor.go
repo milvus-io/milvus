@@ -60,11 +60,12 @@ func (impl *timeTickAppendInterceptor) DoAppend(ctx context.Context, msg message
 }
 
 func (impl *timeTickAppendInterceptor) doAppend(ctx context.Context, msg message.MutableMessage, append interceptors.Append) (msgID message.MessageID, err error) {
+	finalMsg := msg
 	cm := impl.operator.MVCCManager()
 	defer func() {
 		if err == nil {
 			// the cursor manager should beready since the timetick interceptor is ready.
-			cm.UpdateMVCC(msg)
+			cm.UpdateMVCC(finalMsg)
 		}
 	}()
 
@@ -149,7 +150,7 @@ func (impl *timeTickAppendInterceptor) doAppend(ctx context.Context, msg message
 	if txnSession != nil {
 		ctx = txn.WithTxnSession(ctx, txnSession)
 	}
-	if immutableMsg, err = impl.appendMsg(ctx, msg, append); err != nil {
+	if finalMsg, immutableMsg, err = impl.appendMsg(ctx, msg, append); err != nil {
 		return nil, err
 	}
 	return immutableMsg.MessageID(), nil
@@ -244,14 +245,21 @@ func (impl *timeTickAppendInterceptor) appendMsg(
 	ctx context.Context,
 	msg message.MutableMessage,
 	append func(context.Context, message.MutableMessage) (message.MessageID, error),
-) (message.ImmutableMessage, error) {
+) (message.MutableMessage, message.ImmutableMessage, error) {
 	msgID, err := append(ctx, msg)
+	rewritten := utility.TakeAppendResultMessage(ctx)
 	if err != nil {
-		return nil, err
+		return msg, nil, err
+	}
+	if rewritten != nil {
+		msg = rewritten
+		if m := utility.GetAppendMetrics(ctx); m != nil {
+			m.SetMessage(rewritten)
+		}
 	}
 	immutableMsg := msg.IntoImmutableMessage(msgID)
 	utility.ReplaceAppendResultTimeTick(ctx, immutableMsg.TimeTick())
 	utility.ReplaceAppendResultLastConfirmedMessageID(ctx, immutableMsg.LastConfirmedMessageID())
 	utility.ReplaceAppendResultTxnContext(ctx, immutableMsg.TxnContext())
-	return immutableMsg, nil
+	return msg, immutableMsg, nil
 }

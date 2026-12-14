@@ -93,5 +93,5 @@ func ClearReplicateHeader(msg MutableMessage) MutableMessage {
 	}
 	raw := msg.Properties().ToRawMap()
 	delete(raw, messageReplicateMesssageHeader)
-	return NewMutableMessageBeforeAppend(msg.Payload(), raw)
+	return NewMutableMessageBeforeAppend(msg.IntoMessageProto().Payload, raw)
 }

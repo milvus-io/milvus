@@ -250,6 +250,7 @@ IndexEntryEncryptedLocalWriter::Finish() {
     for (const auto& s : meta_dir.slices) {
         meta_entry_size += s.size;
     }
+    const uint32_t meta_size_u32 = ToV3FooterSize(meta_entry_size, "meta");
 
     // Build Directory Table JSON
     nlohmann::json dir_json;
@@ -272,6 +273,7 @@ IndexEntryEncryptedLocalWriter::Finish() {
     dir_json["__ez_id__"] = std::to_string(ez_id_);
 
     auto dir_str = dir_json.dump();
+    const uint32_t dir_size_u32 = ToV3FooterSize(dir_str.size(), "directory");
     auto written = ::write(local_fd_, dir_str.data(), dir_str.size());
     if (!(written == static_cast<ssize_t>(dir_str.size()))) {
         ThrowInfo(ErrorCode::FileWriteFailed,
@@ -281,8 +283,6 @@ IndexEntryEncryptedLocalWriter::Finish() {
     // Write 32-byte Footer
     uint8_t footer[MILVUS_V3_FOOTER_SIZE] = {};
     uint16_t version = MILVUS_V3_FORMAT_VERSION;
-    uint32_t meta_size_u32 = static_cast<uint32_t>(meta_entry_size);
-    uint32_t dir_size_u32 = static_cast<uint32_t>(dir_str.size());
 
     milvus::fastmem::FastMemcpy(footer + 0, &version, sizeof(uint16_t));
     milvus::fastmem::FastMemcpy(footer + 24, &meta_size_u32, sizeof(uint32_t));

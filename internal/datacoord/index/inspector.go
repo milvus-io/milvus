@@ -223,7 +223,7 @@ func (i *IndexInspector) getUnIndexTaskSegments(ctx context.Context, filters ...
 		if segment.GetLevel() == datapb.SegmentLevel_L0 {
 			return false
 		}
-		if sortCompactionEnabled && !segment.GetIsSorted() && !segment.GetIsSortedByNamespace() {
+		if sortCompactionEnabled && !segment.GetIsSorted() {
 			isExternal, ok := externalCollections[segment.CollectionID]
 			if !ok {
 				isExternal = i.isExternalCollection(segment.CollectionID)
@@ -306,14 +306,14 @@ func (i *IndexInspector) canCreateIndexForSegmentNow(segment *meta.SegmentInfo) 
 	if segment.GetLevel() == datapb.SegmentLevel_L0 {
 		return false
 	}
-	if meta.EnableSortCompaction() && !segment.GetIsSorted() && !segment.GetIsSortedByNamespace() && !i.isExternalCollection(segment.CollectionID) {
+	if meta.EnableSortCompaction() && !segment.GetIsSorted() && !i.isExternalCollection(segment.CollectionID) {
 		return false
 	}
 	return true
 }
 
 func (i *IndexInspector) createIndexesForSegment(ctx context.Context, segment *meta.SegmentInfo) error {
-	if meta.EnableSortCompaction() && !segment.GetIsSorted() && !segment.GetIsSortedByNamespace() && !i.isExternalCollection(segment.CollectionID) {
+	if meta.EnableSortCompaction() && !segment.GetIsSorted() && !i.isExternalCollection(segment.CollectionID) {
 		mlog.Debug(ctx, "segment is not sorted by pk, skip create indexes", mlog.FieldSegmentID(segment.GetID()))
 		return nil
 	}
@@ -363,19 +363,20 @@ func (i *IndexInspector) CanCreateIndexForSegment(ctx context.Context, segment *
 	if index.IsDeleted || classifyIndex(collection.Schema, index) != indexPhysical {
 		return nil, false
 	}
-	// Function outputs are materialized by schema-bump reconciliation, which
-	// advances the segment schema version. A segment behind the collection schema
-	// version may lack them, so defer the whole segment until it catches up.
-	if len(collection.Schema.GetFunctions()) > 0 &&
+	field := typeutil.GetFieldByID(collection.Schema, index.FieldID)
+	if field == nil {
+		mlog.Warn(ctx, "indexed field not found in cached collection schema, defer index build",
+			mlog.FieldSegmentID(segment.ID), mlog.FieldFieldID(index.FieldID), mlog.FieldIndexID(index.IndexID))
+		return nil, false
+	}
+	// Keep the schema-version gate for function outputs.
+	// Create/alter schema paths normalize FieldSchema.IsFunctionOutput.
+	// Ordinary fields retain the existing index-build path.
+	if typeutil.IsFunctionOutputField(collection.Schema, field) &&
 		segment.GetSchemaVersion() < collection.Schema.GetVersion() {
 		mlog.Debug(ctx, "segment schema behind collection, function outputs may be unmaterialized, defer index build",
 			mlog.FieldSegmentID(segment.ID), mlog.FieldFieldID(index.FieldID), mlog.FieldIndexID(index.IndexID),
 			mlog.Int32("segmentSchemaVersion", segment.GetSchemaVersion()), mlog.Int32("collectionSchemaVersion", collection.Schema.GetVersion()))
-		return nil, false
-	}
-	if typeutil.GetFieldByID(collection.Schema, index.FieldID) == nil {
-		mlog.Warn(ctx, "indexed field not found in cached collection schema, defer index build",
-			mlog.FieldSegmentID(segment.ID), mlog.FieldFieldID(index.FieldID), mlog.FieldIndexID(index.IndexID))
 		return nil, false
 	}
 	return collection, true

@@ -33,19 +33,25 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/json"
 	mockkv "github.com/milvus-io/milvus/internal/kv/mocks"
+	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -161,6 +167,12 @@ func TestMeta_ScalarAutoIndex(t *testing.T) {
 		UserIndexParams: userIndexParams,
 	}
 
+	paramtable.Init()
+	origGate := paramtable.Get().DataCoordCfg.MultiScalarIndexEnable.SwapTempValue("true")
+	t.Cleanup(func() {
+		paramtable.Get().DataCoordCfg.MultiScalarIndexEnable.SwapTempValue(origGate)
+	})
+
 	t.Run("user index params consistent", func(t *testing.T) {
 		m.Indexes[collID] = map[UniqueID]*model.Index{
 			indexID: {
@@ -177,9 +189,10 @@ func TestMeta_ScalarAutoIndex(t *testing.T) {
 				UserIndexParams: userIndexParams,
 			},
 		}
-		tmpIndexID, err := m.CanCreateIndex(req, false)
+		gotID, gotName, err := m.PlanCreateIndex(context.Background(), req, "f100", false, false)
 		assert.ErrorIs(t, err, ErrIndexOperationIgnored)
-		assert.Zero(t, tmpIndexID)
+		assert.Equal(t, indexID, gotID)
+		assert.Equal(t, indexName, gotName)
 	})
 
 	t.Run("user index params not consistent", func(t *testing.T) {
@@ -198,13 +211,17 @@ func TestMeta_ScalarAutoIndex(t *testing.T) {
 				UserIndexParams: userIndexParams,
 			},
 		}
-		req.UserIndexParams = append(req.UserIndexParams, &commonpb.KeyValuePair{Key: "bitmap_cardinality_limit", Value: "1000"})
-		tmpIndexID, err := m.CanCreateIndex(req, false)
+		req.IndexParams = append(append([]*commonpb.KeyValuePair(nil), indexParams...),
+			&commonpb.KeyValuePair{Key: common.BitmapCardinalityLimitKey, Value: "1000"})
+		req.UserIndexParams = append(req.UserIndexParams, &commonpb.KeyValuePair{Key: common.BitmapCardinalityLimitKey, Value: "1000"})
+		tmpIndexID, _, err := m.PlanCreateIndex(context.Background(), req, "f100", false, false)
 		assert.Error(t, err)
 		assert.Equal(t, int64(0), tmpIndexID)
 
-		req.UserIndexParams = append(req.UserIndexParams, &commonpb.KeyValuePair{Key: "bitmap_cardinality_limit", Value: "500"})
-		tmpIndexID, err = m.CanCreateIndex(req, false)
+		req.IndexParams = append(append([]*commonpb.KeyValuePair(nil), indexParams...),
+			&commonpb.KeyValuePair{Key: common.BitmapCardinalityLimitKey, Value: "500"})
+		req.UserIndexParams = append(req.UserIndexParams, &commonpb.KeyValuePair{Key: common.BitmapCardinalityLimitKey, Value: "500"})
+		tmpIndexID, _, err = m.PlanCreateIndex(context.Background(), req, "f100", false, false)
 		assert.Error(t, err)
 		assert.Equal(t, int64(0), tmpIndexID)
 	})
@@ -246,16 +263,13 @@ func TestMeta_ScalarAutoIndex(t *testing.T) {
 				UserIndexParams: userIndexParams,
 			},
 		}
-		tmpIndexID, err := m.CanCreateIndex(req, false)
+		gotID, gotName, err := m.PlanCreateIndex(context.Background(), req, "f100", false, false)
 		assert.ErrorIs(t, err, ErrIndexOperationIgnored)
-		assert.Zero(t, tmpIndexID)
-		newIndexParams := req.GetIndexParams()
-		assert.Equal(t, len(newIndexParams), 1)
-		assert.Equal(t, newIndexParams[0].Key, common.IndexTypeKey)
-		assert.Equal(t, newIndexParams[0].Value, "INVERTED")
+		assert.Equal(t, indexID, gotID)
+		assert.Equal(t, indexName, gotName)
 	})
 
-	t.Run("ngram index param rewrite", func(t *testing.T) {
+	t.Run("ngram autoindex idempotency without mutating req", func(t *testing.T) {
 		m.Indexes[collID] = map[UniqueID]*model.Index{
 			indexID: {
 				CollectionID: collID,
@@ -280,20 +294,102 @@ func TestMeta_ScalarAutoIndex(t *testing.T) {
 			UserIndexParams: userIndexParams,
 		}
 
-		indexID, err := m.CanCreateIndex(ngramReq, false)
+		gotID, gotName, err := m.PlanCreateIndex(context.Background(), ngramReq, "f100", false, false)
 		assert.ErrorIs(t, err, ErrIndexOperationIgnored)
-		assert.Zero(t, indexID)
+		assert.Equal(t, indexID, gotID)
+		assert.Equal(t, indexName, gotName)
 		require.Len(t, ngramReq.GetIndexParams(), 1)
-		assert.Equal(t, "NGRAM", ngramReq.GetIndexParams()[0].GetValue())
+		assert.Equal(t, "HYBRID", ngramReq.GetIndexParams()[0].GetValue())
+	})
+
+	t.Run("vector index retry with enable=true in UserIndexParams stays idempotent", func(t *testing.T) {
+		vecIdx := &model.Index{
+			CollectionID: collID,
+			FieldID:      fieldID,
+			IndexID:      indexID,
+			IndexName:    "vec_idx",
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: "HNSW"},
+				{Key: common.MetricTypeKey, Value: "L2"},
+			},
+			UserIndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: "HNSW"},
+				{Key: common.MetricTypeKey, Value: "L2"},
+			},
+		}
+		m.Indexes[collID] = map[UniqueID]*model.Index{indexID: vecIdx}
+
+		retryReq := &indexpb.CreateIndexRequest{
+			CollectionID: collID,
+			FieldID:      fieldID,
+			IndexName:    "vec_idx",
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: "HNSW"},
+				{Key: common.MetricTypeKey, Value: "L2"},
+				{Key: common.IndexVisibleKey, Value: "true"},
+			},
+			UserIndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: "HNSW"},
+				{Key: common.MetricTypeKey, Value: "L2"},
+				{Key: common.IndexVisibleKey, Value: "true"},
+			},
+		}
+		assert.True(t, checkParams(context.Background(), vecIdx, retryReq))
+		_, gotName, err := m.PlanCreateIndex(context.Background(), retryReq, "vec", true, false)
+		assert.ErrorIs(t, err, ErrIndexOperationIgnored)
+		assert.Equal(t, "vec_idx", gotName)
+	})
+
+	t.Run("dynamic json distinct paths do not overwrite json_path on autoindex", func(t *testing.T) {
+		idxA := &model.Index{
+			CollectionID: collID,
+			FieldID:      fieldID,
+			IndexID:      indexID,
+			IndexName:    "$meta/a",
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: "INVERTED"},
+				{Key: common.JSONPathKey, Value: "/a"},
+				{Key: common.JSONCastTypeKey, Value: "VARCHAR"},
+			},
+			IsAutoIndex:     true,
+			UserIndexParams: userIndexParams,
+		}
+		m.Indexes[collID] = map[UniqueID]*model.Index{indexID: idxA}
+
+		reqB := &indexpb.CreateIndexRequest{
+			CollectionID: collID,
+			FieldID:      fieldID,
+			IndexName:    "$meta/b",
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: "HYBRID"},
+				{Key: common.JSONPathKey, Value: "/b"},
+				{Key: common.JSONCastTypeKey, Value: "VARCHAR"},
+			},
+			IsAutoIndex:     true,
+			UserIndexParams: userIndexParams,
+		}
+
+		keyA, okA := normalizeScalarBuildKey(idxA.IndexParams, true)
+		keyB, okB := normalizeScalarBuildKey(reqB.GetIndexParams(), true)
+		assert.True(t, okA && okB && keyA != keyB)
+		assert.Nil(t, findScalarAutoIndexDrift([]*model.Index{idxA}, reqB))
+		gotPath, err := GetIndexParam(reqB.GetIndexParams(), common.JSONPathKey)
+		require.NoError(t, err)
+		assert.Equal(t, "/b", gotPath)
+
+		gotID, gotName, err := m.PlanCreateIndex(context.Background(), reqB, "$meta/b", false, true)
+		require.NoError(t, err)
+		assert.Zero(t, gotID)
+		assert.Equal(t, "$meta/b", gotName)
 	})
 }
 
-// TestMeta_CanCreateIndex_BoundAutoIndexEquivalence: the add-function-field DDL
+// TestMeta_PlanCreateIndex_BoundAutoIndexEquivalence: the add-function-field DDL
 // persists an AutoIndex-resolved bound index in the create_index convention
 // (UserIndexParams = AUTOINDEX + final metric); a later create_index(AUTOINDEX)
 // on the same field must dedupe as idempotent instead of hitting the
 // one-distinct-index-per-field conflict.
-func TestMeta_CanCreateIndex_BoundAutoIndexEquivalence(t *testing.T) {
+func TestMeta_PlanCreateIndex_BoundAutoIndexEquivalence(t *testing.T) {
 	catalog := catalogmocks.NewDataCoordCatalog(t)
 	catalog.On("CreateIndex", mock.Anything, mock.Anything).Return(nil)
 	m := NewSegmentIndexMeta(catalog)
@@ -332,9 +428,10 @@ func TestMeta_CanCreateIndex_BoundAutoIndexEquivalence(t *testing.T) {
 		IsAutoIndex:                      false,
 		UserAutoindexMetricTypeSpecified: true,
 	}
-	tmpIndexID, err := m.CanCreateIndex(req, false)
+	gotID, gotName, err := m.PlanCreateIndex(context.Background(), req, "sparse", true, false)
 	assert.ErrorIs(t, err, ErrIndexOperationIgnored)
-	assert.Zero(t, tmpIndexID)
+	assert.Equal(t, UniqueID(10), gotID)
+	assert.Equal(t, "sparse", gotName)
 
 	// A different explicit index on the same field remains a conflict.
 	conflictReq := &indexpb.CreateIndexRequest{
@@ -350,13 +447,13 @@ func TestMeta_CanCreateIndex_BoundAutoIndexEquivalence(t *testing.T) {
 			{Key: common.MetricTypeKey, Value: "IP"},
 		},
 	}
-	tmpIndexID, err = m.CanCreateIndex(conflictReq, false)
+	tmpIndexID, _, err := m.PlanCreateIndex(context.Background(), conflictReq, "sparse", true, false)
 	assert.Error(t, err)
 	assert.NotErrorIs(t, err, ErrIndexOperationIgnored)
 	assert.Zero(t, tmpIndexID)
 }
 
-func TestMeta_CanCreateIndex(t *testing.T) {
+func TestMeta_PlanCreateIndex(t *testing.T) {
 	var (
 		collID = UniqueID(1)
 		// partID     = UniqueID(2)
@@ -423,44 +520,46 @@ func TestMeta_CanCreateIndex(t *testing.T) {
 	}
 
 	t.Run("can create index", func(t *testing.T) {
-		tmpIndexID, err := m.CanCreateIndex(req, false)
+		tmpIndexID, gotName, err := m.PlanCreateIndex(context.Background(), req, "vec", true, false)
 		assert.NoError(t, err)
 		assert.Equal(t, int64(0), tmpIndexID)
+		assert.Equal(t, indexName, gotName)
 
 		err = m.CreateIndex(context.TODO(), indexModel)
 		assert.NoError(t, err)
 
-		tmpIndexID, err = m.CanCreateIndex(req, false)
+		tmpIndexID, gotName, err = m.PlanCreateIndex(context.Background(), req, "vec", true, false)
 		assert.ErrorIs(t, err, ErrIndexOperationIgnored)
-		assert.Zero(t, tmpIndexID)
+		assert.Equal(t, indexID, tmpIndexID)
+		assert.Equal(t, indexName, gotName)
 	})
 
 	t.Run("params not consistent", func(t *testing.T) {
 		req.TypeParams = append(req.TypeParams, &commonpb.KeyValuePair{Key: "primary_key", Value: "false"})
-		tmpIndexID, err := m.CanCreateIndex(req, false)
+		tmpIndexID, _, err := m.PlanCreateIndex(context.Background(), req, "vec", true, false)
 		assert.Error(t, err)
 		assert.Equal(t, int64(0), tmpIndexID)
 
 		req.TypeParams = []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "64"}}
-		tmpIndexID, err = m.CanCreateIndex(req, false)
+		tmpIndexID, _, err = m.PlanCreateIndex(context.Background(), req, "vec", true, false)
 		assert.Error(t, err)
 		assert.Equal(t, int64(0), tmpIndexID)
 
 		req.TypeParams = typeParams
 		req.UserIndexParams = append(indexParams, &commonpb.KeyValuePair{Key: "metrics_type", Value: "L2"})
-		tmpIndexID, err = m.CanCreateIndex(req, false)
+		tmpIndexID, _, err = m.PlanCreateIndex(context.Background(), req, "vec", true, false)
 		assert.Error(t, err)
 		assert.Equal(t, int64(0), tmpIndexID)
 
 		req.IndexParams = []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}}
 		req.UserIndexParams = req.IndexParams
-		tmpIndexID, err = m.CanCreateIndex(req, false)
+		tmpIndexID, _, err = m.PlanCreateIndex(context.Background(), req, "vec", true, false)
 		assert.Error(t, err)
 		assert.Equal(t, int64(0), tmpIndexID)
 
 		req.IndexParams = []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "FLAT"}, {Key: common.MetricTypeKey, Value: "COSINE"}}
 		req.UserIndexParams = req.IndexParams
-		tmpIndexID, err = m.CanCreateIndex(req, false)
+		tmpIndexID, _, err = m.PlanCreateIndex(context.Background(), req, "vec", true, false)
 		assert.Error(t, err)
 		assert.Equal(t, int64(0), tmpIndexID)
 
@@ -469,118 +568,137 @@ func TestMeta_CanCreateIndex(t *testing.T) {
 		req.IndexParams = []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "FLAT"}, {Key: common.MetricTypeKey, Value: "COSINE"}}
 		req.UserIndexParams = []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "AUTOINDEX"}, {Key: common.MetricTypeKey, Value: "COSINE"}}
 		req.UserAutoindexMetricTypeSpecified = false
-		tmpIndexID, err = m.CanCreateIndex(req, false)
+		tmpIndexID, _, err = m.PlanCreateIndex(context.Background(), req, "vec", true, false)
 		assert.ErrorIs(t, err, ErrIndexOperationIgnored)
-		assert.Zero(t, tmpIndexID)
-		// req should follow the meta
-		assert.Equal(t, "L2", req.GetUserIndexParams()[1].Value)
-		assert.Equal(t, "L2", req.GetIndexParams()[1].Value)
+		assert.Equal(t, indexID, tmpIndexID)
+		// CheckParams does not mutate req in place.
+		assert.Equal(t, "COSINE", req.GetUserIndexParams()[1].Value)
+		assert.Equal(t, "COSINE", req.GetIndexParams()[1].Value)
 
 		// if autoindex specify metric type, so the index param change is from user, return error
 		req.IndexParams = []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "FLAT"}, {Key: common.MetricTypeKey, Value: "COSINE"}}
 		req.UserIndexParams = []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "AUTOINDEX"}, {Key: common.MetricTypeKey, Value: "COSINE"}}
 		req.UserAutoindexMetricTypeSpecified = true
-		tmpIndexID, err = m.CanCreateIndex(req, false)
+		tmpIndexID, _, err = m.PlanCreateIndex(context.Background(), req, "vec", true, false)
 		assert.Error(t, err)
 		assert.Equal(t, int64(0), tmpIndexID)
 
 		req.IndexParams = indexParams
 		req.UserIndexParams = indexParams
 		req.FieldID++
-		tmpIndexID, err = m.CanCreateIndex(req, false)
+		tmpIndexID, _, err = m.PlanCreateIndex(context.Background(), req, "vec", true, false)
 		assert.Error(t, err)
 		assert.Equal(t, int64(0), tmpIndexID)
 	})
 
-	t.Run("multiple indexes", func(t *testing.T) {
+	t.Run("multiple vector indexes on one field rejected", func(t *testing.T) {
 		req.IndexName = "_default_idx_2"
 		req.FieldID = fieldID
-		tmpIndexID, err := m.CanCreateIndex(req, false)
-		assert.Error(t, err)
+		tmpIndexID, _, err := m.PlanCreateIndex(context.Background(), req, "vec", true, false)
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
 		assert.Equal(t, int64(0), tmpIndexID)
 	})
 
 	t.Run("index has been deleted", func(t *testing.T) {
 		m.Indexes[collID][indexID].IsDeleted = true
-		tmpIndexID, err := m.CanCreateIndex(req, false)
+		tmpIndexID, gotName, err := m.PlanCreateIndex(context.Background(), req, "vec", true, false)
 		assert.NoError(t, err)
 		assert.Equal(t, int64(0), tmpIndexID)
+		assert.Equal(t, req.GetIndexName(), gotName)
 	})
 }
 
-func TestMeta_HasSameReq(t *testing.T) {
+func TestMeta_PlanCreateIndex_NameUniqueness(t *testing.T) {
+	paramtable.Init()
+	origGate := paramtable.Get().DataCoordCfg.MultiScalarIndexEnable.SwapTempValue("true")
+	t.Cleanup(func() {
+		paramtable.Get().DataCoordCfg.MultiScalarIndexEnable.SwapTempValue(origGate)
+	})
+
 	var (
-		collID = UniqueID(1)
-		// partID     = UniqueID(2)
-		indexID    = UniqueID(10)
-		fieldID    = UniqueID(100)
-		indexName  = "_default_idx"
-		typeParams = []*commonpb.KeyValuePair{
-			{
-				Key:   common.DimKey,
-				Value: "128",
-			},
-			{
-				Key:   common.MmapEnabledKey,
-				Value: "true",
-			},
-		}
-		indexParams = []*commonpb.KeyValuePair{
-			{
-				Key:   common.IndexTypeKey,
-				Value: "FLAT",
-			},
-		}
+		collID  = UniqueID(1)
+		fieldID = UniqueID(100)
+		indexID = UniqueID(10)
 	)
 
-	m := NewSegmentIndexMeta(catalogmocks.NewDataCoordCatalog(t))
+	catalog := catalogmocks.NewDataCoordCatalog(t)
+	catalog.EXPECT().CreateIndex(mock.Anything, mock.Anything).Return(nil).Maybe()
+	// NewIndexMeta loads the meta cache, which asks the catalog for its snapshot.
+	catalog.EXPECT().ListIndexes(mock.Anything).Return([]*model.Index{}, nil).Maybe()
+	catalog.EXPECT().ListChannelCheckpoint(mock.Anything).Return(map[string]*msgpb.MsgPosition{}, nil).Maybe()
+	catalog.EXPECT().List(mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(metastore.ListResult{}, nil).Maybe()
 
-	req := &indexpb.CreateIndexRequest{
+	m, err := NewIndexMeta(context.Background(), catalog, nil)
+	require.NoError(t, err)
+	indexParams := []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "INVERTED"}}
+	stored := &model.Index{
 		CollectionID:    collID,
 		FieldID:         fieldID,
-		IndexName:       indexName,
-		TypeParams:      typeParams,
+		IndexID:         indexID,
+		IndexName:       "scalar_idx",
 		IndexParams:     indexParams,
-		Timestamp:       0,
-		IsAutoIndex:     false,
 		UserIndexParams: indexParams,
 	}
+	require.NoError(t, m.CreateIndex(context.Background(), stored))
 
-	t.Run("no indexes", func(t *testing.T) {
-		has, _ := m.HasSameReq(req)
-		assert.False(t, has)
-	})
-
-	t.Run("has same req", func(t *testing.T) {
-		m.Indexes[collID] = map[UniqueID]*model.Index{
-			indexID: {
-				TenantID:        "",
-				CollectionID:    collID,
-				FieldID:         fieldID,
-				IndexID:         indexID,
-				IndexName:       indexName,
-				IsDeleted:       false,
-				CreateTime:      10,
-				TypeParams:      typeParams,
-				IndexParams:     indexParams,
-				IsAutoIndex:     false,
-				UserIndexParams: indexParams,
-			},
+	t.Run("another name with distinct definition on the same field is a new index", func(t *testing.T) {
+		distinctParams := []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "BITMAP"}}
+		req := &indexpb.CreateIndexRequest{
+			CollectionID:    collID,
+			FieldID:         fieldID,
+			IndexName:       "_default_idx_2",
+			IndexParams:     distinctParams,
+			UserIndexParams: distinctParams,
 		}
-		has, _ := m.HasSameReq(req)
-		assert.True(t, has)
+		tmpIndexID, gotName, err := m.PlanCreateIndex(context.Background(), req, "f100", false, false)
+		assert.NoError(t, err)
+		assert.Equal(t, int64(0), tmpIndexID)
+		assert.Equal(t, "_default_idx_2", gotName)
 	})
 
-	t.Run("params not consistent", func(t *testing.T) {
-		req.TypeParams = []*commonpb.KeyValuePair{{}}
-		has, _ := m.HasSameReq(req)
-		assert.False(t, has)
+	t.Run("same name on the same field with different params conflicts", func(t *testing.T) {
+		req := &indexpb.CreateIndexRequest{
+			CollectionID:    collID,
+			FieldID:         fieldID,
+			IndexName:       stored.IndexName,
+			IndexParams:     []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "STL_SORT"}},
+			UserIndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "STL_SORT"}},
+		}
+		tmpIndexID, _, err := m.PlanCreateIndex(context.Background(), req, "f100", false, false)
+		assert.Error(t, err)
+		assert.NotErrorIs(t, err, ErrIndexOperationIgnored)
+		assert.Equal(t, merr.Code(merr.ErrParameterInvalid), merr.Code(err))
+		assert.Contains(t, err.Error(), "index name is already used by another index in this collection")
+		assert.Equal(t, int64(0), tmpIndexID)
 	})
 
-	t.Run("index has been deleted", func(t *testing.T) {
-		m.Indexes[collID][indexID].IsDeleted = true
-		has, _ := m.HasSameReq(req)
-		assert.False(t, has)
+	t.Run("same name on another field conflicts", func(t *testing.T) {
+		req := &indexpb.CreateIndexRequest{
+			CollectionID:    collID,
+			FieldID:         fieldID + 1,
+			IndexName:       stored.IndexName,
+			IndexParams:     indexParams,
+			UserIndexParams: indexParams,
+		}
+		tmpIndexID, _, err := m.PlanCreateIndex(context.Background(), req, "f101", false, false)
+		assert.Error(t, err)
+		assert.NotErrorIs(t, err, ErrIndexOperationIgnored)
+		assert.Contains(t, err.Error(), "index name is already used by another index in this collection")
+		assert.Equal(t, int64(0), tmpIndexID)
+	})
+
+	t.Run("same name, same field, same params is an idempotent replay", func(t *testing.T) {
+		req := &indexpb.CreateIndexRequest{
+			CollectionID:    collID,
+			FieldID:         fieldID,
+			IndexName:       stored.IndexName,
+			IndexParams:     indexParams,
+			UserIndexParams: indexParams,
+		}
+		tmpIndexID, gotName, err := m.PlanCreateIndex(context.Background(), req, "f100", false, false)
+		assert.ErrorIs(t, err, ErrIndexOperationIgnored)
+		assert.Equal(t, indexID, tmpIndexID)
+		assert.Equal(t, stored.IndexName, gotName)
 	})
 }
 
@@ -2041,9 +2159,9 @@ func TestRemoveSegmentIndexConcurrentCreateDifferentIndex(t *testing.T) {
 
 	// Dropping a definition allows a new index on the same field before GC
 	// removes the old segment record. The new index has different IDs.
-	indexID, err := m.CanCreateIndex(&indexpb.CreateIndexRequest{
+	indexID, _, err := m.PlanCreateIndex(context.Background(), &indexpb.CreateIndexRequest{
 		CollectionID: 1, FieldID: 100, IndexName: "idx",
-	}, false)
+	}, "f100", false, false)
 	require.NoError(t, err)
 	require.Zero(t, indexID)
 	definition = model.CloneIndex(definition)
@@ -2470,7 +2588,7 @@ func TestCheckParams(t *testing.T) {
 				{Key: common.IndexTypeKey, Value: "HNSW"},
 			},
 		}
-		assert.True(t, checkParams(fieldIndex, req))
+		assert.True(t, checkParams(context.Background(), fieldIndex, req))
 	})
 
 	t.Run("same params with warmup in request only", func(t *testing.T) {
@@ -2499,7 +2617,7 @@ func TestCheckParams(t *testing.T) {
 		}
 		// Before fix: this would return false because len(metaTypeParams) != len(reqTypeParams)
 		// After fix: this should return true because WarmupKey is filtered from both
-		assert.True(t, checkParams(fieldIndex, req))
+		assert.True(t, checkParams(context.Background(), fieldIndex, req))
 	})
 
 	t.Run("same params with warmup in different order", func(t *testing.T) {
@@ -2522,7 +2640,7 @@ func TestCheckParams(t *testing.T) {
 				{Key: common.MetricTypeKey, Value: "L2"},
 			},
 		}
-		assert.True(t, checkParams(fieldIndex, req))
+		assert.True(t, checkParams(context.Background(), fieldIndex, req))
 	})
 
 	t.Run("different params", func(t *testing.T) {
@@ -2544,7 +2662,7 @@ func TestCheckParams(t *testing.T) {
 				{Key: common.IndexTypeKey, Value: "HNSW"},
 			},
 		}
-		assert.False(t, checkParams(fieldIndex, req))
+		assert.False(t, checkParams(context.Background(), fieldIndex, req))
 	})
 
 	t.Run("mmap enabled should be ignored", func(t *testing.T) {
@@ -2567,7 +2685,7 @@ func TestCheckParams(t *testing.T) {
 				{Key: common.IndexTypeKey, Value: "HNSW"},
 			},
 		}
-		assert.True(t, checkParams(fieldIndex, req))
+		assert.True(t, checkParams(context.Background(), fieldIndex, req))
 	})
 }
 
@@ -3266,11 +3384,10 @@ func TestGetIndexesForCollection_SharesCanonicalParams(t *testing.T) {
 	assert.Equal(t, len(a[0].IndexParams), cap(a[0].IndexParams))
 }
 
-// TestCanCreateIndex_AutoIndexRewriteDoesNotAlias pins that when checkParams
-// rewrites an auto-index request's IndexParams from the stored (shared,
-// read-only) list, the request gets its own elements: writing them leaves the
-// stored params untouched.
-func TestCanCreateIndex_AutoIndexRewriteDoesNotAlias(t *testing.T) {
+// TestPlanCreateIndex_AutoIndexDriftDoesNotAlias pins that when PlanCreateIndex
+// matches a drifted scalar auto-index request against the stored (shared,
+// read-only) definition, it leaves the stored params unaliased and untouched.
+func TestPlanCreateIndex_AutoIndexDriftDoesNotAlias(t *testing.T) {
 	m := NewSegmentIndexMeta(catalogmocks.NewDataCoordCatalog(t))
 	m.updateCollectionIndex(&model.Index{
 		CollectionID:    1,
@@ -3292,10 +3409,11 @@ func TestCanCreateIndex_AutoIndexRewriteDoesNotAlias(t *testing.T) {
 		UserIndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: common.AutoIndexName}},
 	}
 	// A request that matches the stored index is reported as ignored.
-	_, err := m.CanCreateIndex(req, false)
+	idxID, idxName, err := m.PlanCreateIndex(context.Background(), req, "c3-rewrite", false, false)
 	require.ErrorIs(t, err, ErrIndexOperationIgnored)
+	assert.Equal(t, int64(10), idxID)
+	assert.Equal(t, "c3-rewrite", idxName)
 	require.Len(t, req.GetIndexParams(), 1)
-	assert.Equal(t, "INVERTED", req.GetIndexParams()[0].GetValue(), "the request takes the stored params")
 	assert.NotSame(t, stored.IndexParams[0], req.GetIndexParams()[0])
 
 	for i := range req.IndexParams {
@@ -3303,4 +3421,667 @@ func TestCanCreateIndex_AutoIndexRewriteDoesNotAlias(t *testing.T) {
 	}
 	assert.Equal(t, "INVERTED", stored.IndexParams[0].GetValue())
 	assert.Equal(t, "INVERTED", m.GetIndexParams(1, 10)[0].GetValue())
+}
+
+func TestIndexMeta_NestedParamsAndVisibleConflictAndRestoredPolicy(t *testing.T) {
+	t.Run("DeleteParams removes keys inside nested params JSON", func(t *testing.T) {
+		userParams := []*commonpb.KeyValuePair{
+			{Key: common.ParamsKey, Value: `{"index_type":"INVERTED","visible":"false"}`},
+		}
+		cleaned := DeleteParams(userParams, []string{common.IndexVisibleKey})
+		val, err := GetIndexParam(cleaned, common.ParamsKey)
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"index_type":"INVERTED"}`, val)
+	})
+
+	t.Run("PlanCreateIndex preserves existing visible when omitted and rejects explicit opposite visible", func(t *testing.T) {
+		paramtable.Init()
+		pt := paramtable.Get()
+		pt.Save(pt.DataCoordCfg.MultiScalarIndexEnable.Key, "true")
+		defer pt.Reset(pt.DataCoordCfg.MultiScalarIndexEnable.Key)
+
+		hiddenIdx := &model.Index{
+			CollectionID: 10,
+			FieldID:      101,
+			IndexID:      100,
+			IndexName:    "str_inv",
+			TypeParams: []*commonpb.KeyValuePair{
+				{Key: common.MaxLengthKey, Value: "64"},
+			},
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: indexparamcheck.IndexINVERTED},
+				{Key: common.IndexVisibleKey, Value: "false"},
+			},
+			UserIndexParams: []*commonpb.KeyValuePair{
+				{Key: common.ParamsKey, Value: `{"index_type":"INVERTED","visible":"false"}`},
+			},
+		}
+		hiddenVisible, _ := common.IsIndexVisible(hiddenIdx.IndexParams...)
+		assert.False(t, hiddenVisible)
+
+		m := &IndexMeta{
+			Indexes: map[UniqueID]map[UniqueID]*model.Index{
+				10: {100: hiddenIdx},
+			},
+		}
+
+		// Omitted visible on hidden index (unnamed and same-name) is idempotent and leaves visible=false untouched.
+		for _, reqName := range []string{"", "str_inv"} {
+			gotID, gotName, err := m.PlanCreateIndex(context.Background(), &indexpb.CreateIndexRequest{
+				CollectionID: 10,
+				FieldID:      101,
+				IndexName:    reqName,
+				TypeParams: []*commonpb.KeyValuePair{
+					{Key: common.MaxLengthKey, Value: "128"},
+				},
+				IndexParams: []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: indexparamcheck.IndexINVERTED},
+				},
+			}, "str", false, false)
+			require.ErrorIs(t, err, ErrIndexOperationIgnored)
+			assert.Equal(t, UniqueID(100), gotID)
+			assert.Equal(t, "str_inv", gotName)
+			stillVisible, _ := common.IsIndexVisible(hiddenIdx.IndexParams...)
+			assert.False(t, stillVisible)
+		}
+
+		// Explicit visible=true on hidden index fails with ErrParameterInvalid.
+		conflictReq := &indexpb.CreateIndexRequest{
+			CollectionID: 10,
+			FieldID:      101,
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: indexparamcheck.IndexINVERTED},
+				{Key: common.IndexVisibleKey, Value: "true"},
+			},
+		}
+		_, _, err := m.PlanCreateIndex(context.Background(), conflictReq, "str", false, false)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Contains(t, err.Error(), "use AlterIndex to change visible")
+
+		// Same-visible retry after AlterCollectionField changed max_length or arbitrary TypeParams stays idempotent.
+		sameVisibleReq := &indexpb.CreateIndexRequest{
+			CollectionID: 10,
+			FieldID:      101,
+			IndexName:    "str_inv",
+			TypeParams: []*commonpb.KeyValuePair{
+				{Key: common.MaxLengthKey, Value: "128"},
+				{Key: "future_schema_type_param", Value: "anything"},
+			},
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: indexparamcheck.IndexINVERTED},
+				{Key: common.IndexVisibleKey, Value: "false"},
+			},
+		}
+		_, gotName, err := m.PlanCreateIndex(context.Background(), sameVisibleReq, "str", false, false)
+		require.ErrorIs(t, err, ErrIndexOperationIgnored)
+		assert.Equal(t, "str_inv", gotName)
+
+		// Distinct name with same scalar definition is still blocked even if visible differs.
+		dupNameReq := &indexpb.CreateIndexRequest{
+			CollectionID: 10,
+			FieldID:      101,
+			IndexName:    "str_inv_2",
+			TypeParams: []*commonpb.KeyValuePair{
+				{Key: common.MaxLengthKey, Value: "128"},
+			},
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: indexparamcheck.IndexINVERTED},
+				{Key: common.IndexVisibleKey, Value: "true"},
+			},
+		}
+		_, _, err = m.PlanCreateIndex(context.Background(), dupNameReq, "str", false, false)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Contains(t, err.Error(), "same definition")
+
+		// Explicit visible=false on an existing visible index fails with ErrParameterInvalid.
+		visibleIdx := &model.Index{
+			CollectionID: 10,
+			FieldID:      102,
+			IndexID:      200,
+			IndexName:    "str_vis",
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: indexparamcheck.IndexINVERTED},
+			},
+		}
+		vis, _ := common.IsIndexVisible(visibleIdx.IndexParams...)
+		assert.True(t, vis)
+		m.Indexes[10][200] = visibleIdx
+
+		hideReq := &indexpb.CreateIndexRequest{
+			CollectionID: 10,
+			FieldID:      102,
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: indexparamcheck.IndexINVERTED},
+				{Key: common.IndexVisibleKey, Value: "false"},
+			},
+		}
+		_, _, err = m.PlanCreateIndex(context.Background(), hideReq, "str_vis", false, false)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Contains(t, err.Error(), "use AlterIndex to change visible")
+	})
+
+	t.Run("FMINDEX default fill, NGRAM integer normalization, and HYBRID build key in normalizeScalarBuildKey", func(t *testing.T) {
+		sameScalarDef := func(idx *model.Index, req *indexpb.CreateIndexRequest) bool {
+			k1, ok1 := normalizeScalarBuildKey(idx.IndexParams, false)
+			k2, ok2 := normalizeScalarBuildKey(req.GetIndexParams(), false)
+			return ok1 && ok2 && k1 == k2
+		}
+
+		fmDefault := &model.Index{
+			FieldID:     101,
+			TypeParams:  []*commonpb.KeyValuePair{{Key: "custom_schema_prop", Value: "v1"}},
+			IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: indexparamcheck.IndexFMINDEX}},
+		}
+		fmExplicit := &indexpb.CreateIndexRequest{
+			FieldID:    101,
+			TypeParams: []*commonpb.KeyValuePair{{Key: "custom_schema_prop", Value: "v2"}},
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: indexparamcheck.IndexFMINDEX},
+				{Key: indexparamcheck.FmSaSampleRateKey, Value: "08"},
+				{Key: indexparamcheck.FmBlockBytesKey, Value: "64"},
+			},
+		}
+		assert.True(t, sameScalarDef(fmDefault, fmExplicit))
+
+		ngramIdx := &model.Index{
+			FieldID: 101,
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: indexparamcheck.IndexNGRAM},
+				{Key: indexparamcheck.MinGramKey, Value: "2"},
+				{Key: indexparamcheck.MaxGramKey, Value: "3"},
+			},
+		}
+		ngramPadded := &indexpb.CreateIndexRequest{
+			FieldID: 101,
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: indexparamcheck.IndexNGRAM},
+				{Key: indexparamcheck.MinGramKey, Value: "02"},
+				{Key: indexparamcheck.MaxGramKey, Value: "03"},
+			},
+		}
+		assert.True(t, sameScalarDef(ngramIdx, ngramPadded))
+
+		hybridA := &model.Index{
+			FieldID: 101,
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: indexparamcheck.IndexHybrid},
+				{Key: common.BitmapCardinalityLimitKey, Value: "0500"},
+				{Key: common.HybridLowCardinalityIndexTypeKey, Value: indexparamcheck.IndexBitmap},
+				{Key: common.HybridHighCardinalityIndexTypeKey, Value: indexparamcheck.IndexTrie},
+			},
+		}
+		hybridSame := &indexpb.CreateIndexRequest{
+			FieldID: 101,
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: indexparamcheck.IndexHybrid},
+				{Key: common.BitmapCardinalityLimitKey, Value: "500"},
+				{Key: common.HybridLowCardinalityIndexTypeKey, Value: indexparamcheck.IndexBitmap},
+				{Key: common.HybridHighCardinalityIndexTypeKey, Value: indexparamcheck.IndexTRIE},
+			},
+		}
+		hybridDiffThreshold := &indexpb.CreateIndexRequest{
+			FieldID: 101,
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: indexparamcheck.IndexHybrid},
+				{Key: common.BitmapCardinalityLimitKey, Value: "1000"},
+				{Key: common.HybridLowCardinalityIndexTypeKey, Value: indexparamcheck.IndexBitmap},
+				{Key: common.HybridHighCardinalityIndexTypeKey, Value: indexparamcheck.IndexTRIE},
+			},
+		}
+		assert.True(t, sameScalarDef(hybridA, hybridSame))
+		assert.False(t, sameScalarDef(hybridA, hybridDiffThreshold))
+
+		trieUpper := &model.Index{
+			FieldID:     101,
+			IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: indexparamcheck.IndexTRIE}},
+		}
+		trieAlias := &indexpb.CreateIndexRequest{
+			FieldID:     101,
+			IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: indexparamcheck.IndexTrie}},
+		}
+		assert.True(t, sameScalarDef(trieUpper, trieAlias))
+		marisaLegacy := &indexpb.CreateIndexRequest{
+			FieldID:     101,
+			IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "marisa-trie"}},
+		}
+		assert.False(t, sameScalarDef(trieUpper, marisaLegacy))
+
+		sortCanonical := &model.Index{
+			FieldID:     101,
+			IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: indexparamcheck.IndexSTLSORT}},
+		}
+		sortLegacy := &indexpb.CreateIndexRequest{
+			FieldID:     101,
+			IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "Asceneding"}},
+		}
+		assert.False(t, sameScalarDef(sortCanonical, sortLegacy))
+	})
+
+	t.Run("Permanent InputErrors take precedence over pending multi-scalar gate in PlanCreateIndex and ValidateRestoredIndexes", func(t *testing.T) {
+		paramtable.Init()
+		origGate := paramtable.Get().DataCoordCfg.MultiScalarIndexEnable.SwapTempValue("auto")
+		defer paramtable.Get().DataCoordCfg.MultiScalarIndexEnable.SwapTempValue(origGate)
+
+		m := &IndexMeta{
+			Indexes: map[UniqueID]map[UniqueID]*model.Index{
+				10: {
+					100: {
+						CollectionID: 10,
+						FieldID:      101,
+						IndexID:      100,
+						IndexName:    "title",
+						IndexParams:  []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: indexparamcheck.IndexINVERTED}},
+					},
+					200: {
+						CollectionID: 10,
+						FieldID:      102,
+						IndexID:      200,
+						IndexName:    "other_field_idx",
+						IndexParams:  []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: indexparamcheck.IndexSTLSORT}},
+					},
+				},
+			},
+		}
+
+		// 1. Duplicate scalar definition under a new name -> ErrParameterInvalid (not ErrServiceNotReady).
+		_, _, err := m.PlanCreateIndex(context.Background(), &indexpb.CreateIndexRequest{
+			CollectionID: 10,
+			FieldID:      101,
+			IndexName:    "title_dup",
+			IndexParams:  []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: indexparamcheck.IndexINVERTED}},
+		}, "title", false, false)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Contains(t, err.Error(), "same definition")
+
+		// 2. Unnamed request colliding with derived base name "title" -> ErrParameterInvalid.
+		_, _, err = m.PlanCreateIndex(context.Background(), &indexpb.CreateIndexRequest{
+			CollectionID: 10,
+			FieldID:      101,
+			IndexParams:  []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: indexparamcheck.IndexBitmap}},
+		}, "title", false, false)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Contains(t, err.Error(), "specify index_name explicitly")
+
+		// 3. Explicit name colliding with another field's index -> ErrParameterInvalid.
+		_, _, err = m.PlanCreateIndex(context.Background(), &indexpb.CreateIndexRequest{
+			CollectionID: 10,
+			FieldID:      101,
+			IndexName:    "other_field_idx",
+			IndexParams:  []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: indexparamcheck.IndexBitmap}},
+		}, "title", false, false)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Contains(t, err.Error(), "already used by another index")
+
+		// 4. ValidateRestoredIndexes checks permanent errors across all fields deterministically before gate.
+		schema := &schemapb.CollectionSchema{
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 101, Name: "valid_multi", DataType: schemapb.DataType_Int64},
+				{FieldID: 202, Name: "dup_multi", DataType: schemapb.DataType_VarChar},
+			},
+		}
+		err = ValidateRestoredIndexes(schema, []*indexpb.IndexInfo{
+			{FieldID: 101, IndexName: "valid_1", IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: indexparamcheck.IndexINVERTED}}},
+			{FieldID: 101, IndexName: "valid_2", IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: indexparamcheck.IndexSTLSORT}}},
+			{FieldID: 202, IndexName: "dup_1", IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: indexparamcheck.IndexTRIE}}},
+			{FieldID: 202, IndexName: "dup_2", IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: indexparamcheck.IndexTrie}}},
+		})
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Contains(t, err.Error(), "duplicate scalar index definition")
+	})
+
+	t.Run("AutoIndex drift strips JSON canonical triple and skips ambiguous unnamed multi-AutoIndex", func(t *testing.T) {
+		paramtable.Init()
+		origGate := paramtable.Get().DataCoordCfg.MultiScalarIndexEnable.SwapTempValue("true")
+		defer paramtable.Get().DataCoordCfg.MultiScalarIndexEnable.SwapTempValue(origGate)
+
+		m := &IndexMeta{
+			Indexes: map[UniqueID]map[UniqueID]*model.Index{
+				10: {
+					100: {
+						CollectionID: 10,
+						FieldID:      103,
+						IndexID:      100,
+						IndexName:    "$meta/dyn_a",
+						IsAutoIndex:  true,
+						IndexParams: []*commonpb.KeyValuePair{
+							{Key: common.IndexTypeKey, Value: indexparamcheck.IndexINVERTED},
+							{Key: common.JSONPathKey, Value: "/dyn_a"},
+							{Key: common.JSONCastTypeKey, Value: "VARCHAR"},
+						},
+						UserIndexParams: []*commonpb.KeyValuePair{
+							{Key: common.IndexTypeKey, Value: common.AutoIndexName},
+							{Key: common.JSONCastTypeKey, Value: "varchar"},
+						},
+					},
+				},
+			},
+		}
+
+		// Retry via explicit nested params JSON after ScalarJSONIndexType drifted INVERTED -> HYBRID.
+		driftRetry := &indexpb.CreateIndexRequest{
+			CollectionID: 10,
+			FieldID:      103,
+			IsAutoIndex:  true,
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: indexparamcheck.IndexHybrid},
+				{Key: common.JSONPathKey, Value: "/dyn_a"},
+				{Key: common.JSONCastTypeKey, Value: "VARCHAR"},
+			},
+			UserIndexParams: []*commonpb.KeyValuePair{
+				{Key: common.ParamsKey, Value: `{"index_type": "AUTOINDEX", "json_path": "dyn_a", "json_cast_type": "VARCHAR"}`},
+			},
+		}
+		gotID, gotName, err := m.PlanCreateIndex(context.Background(), driftRetry, "$meta/dyn_a", false, true)
+		require.ErrorIs(t, err, ErrIndexOperationIgnored)
+		assert.Equal(t, UniqueID(100), gotID)
+		assert.Equal(t, "$meta/dyn_a", gotName)
+
+		// Add a second AutoIndex on the same (field, json_path) with a different cast type:
+		// retrying the unnamed VARCHAR request after drift must still match the unique VARCHAR AutoIndex,
+		// while a non-matching INT64 request must fail.
+		m.Indexes[10][101] = &model.Index{
+			CollectionID: 10,
+			FieldID:      103,
+			IndexID:      101,
+			IndexName:    "dyn_a_double_auto",
+			IsAutoIndex:  true,
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: indexparamcheck.IndexINVERTED},
+				{Key: common.JSONPathKey, Value: "/dyn_a"},
+				{Key: common.JSONCastTypeKey, Value: "DOUBLE"},
+			},
+			UserIndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: common.AutoIndexName},
+				{Key: common.JSONCastTypeKey, Value: "DOUBLE"},
+			},
+		}
+		gotID, gotName, err = m.PlanCreateIndex(context.Background(), driftRetry, "$meta/dyn_a", false, true)
+		require.ErrorIs(t, err, ErrIndexOperationIgnored)
+		assert.Equal(t, UniqueID(100), gotID)
+		assert.Equal(t, "$meta/dyn_a", gotName)
+
+		_, _, err = m.PlanCreateIndex(context.Background(), &indexpb.CreateIndexRequest{
+			CollectionID: 10,
+			FieldID:      103,
+			IsAutoIndex:  true,
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: indexparamcheck.IndexSTLSORT},
+				{Key: common.JSONPathKey, Value: "/dyn_a"},
+				{Key: common.JSONCastTypeKey, Value: "INT64"},
+			},
+			UserIndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: common.AutoIndexName},
+				{Key: common.JSONCastTypeKey, Value: "INT64"},
+			},
+		}, "$meta/dyn_a", false, true)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+
+		// Add another VARCHAR AutoIndex that also matches drift: ambiguous unnamed retry must not guess.
+		m.Indexes[10][102] = &model.Index{
+			CollectionID: 10,
+			FieldID:      103,
+			IndexID:      102,
+			IndexName:    "dyn_a_varchar_auto_2",
+			IsAutoIndex:  true,
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: indexparamcheck.IndexTRIE},
+				{Key: common.JSONPathKey, Value: "/dyn_a"},
+				{Key: common.JSONCastTypeKey, Value: "VARCHAR"},
+			},
+			UserIndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: common.AutoIndexName},
+				{Key: common.JSONCastTypeKey, Value: "VARCHAR"},
+			},
+		}
+		_, _, err = m.PlanCreateIndex(context.Background(), driftRetry, "$meta/dyn_a", false, true)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	})
+
+	t.Run("unnamed AutoIndex drift beats named sibling with the new default type", func(t *testing.T) {
+		paramtable.Init()
+		origGate := paramtable.Get().DataCoordCfg.MultiScalarIndexEnable.SwapTempValue("true")
+		defer paramtable.Get().DataCoordCfg.MultiScalarIndexEnable.SwapTempValue(origGate)
+
+		m := &IndexMeta{
+			Indexes: map[UniqueID]map[UniqueID]*model.Index{
+				10: {
+					200: {
+						CollectionID: 10,
+						FieldID:      102,
+						IndexID:      200,
+						IndexName:    "age",
+						IsAutoIndex:  true,
+						IndexParams: []*commonpb.KeyValuePair{
+							{Key: common.IndexTypeKey, Value: indexparamcheck.IndexHybrid},
+							{Key: common.IndexVisibleKey, Value: "false"},
+						},
+						UserIndexParams: []*commonpb.KeyValuePair{
+							{Key: common.IndexTypeKey, Value: common.AutoIndexName},
+							{Key: common.IndexVisibleKey, Value: "false"},
+						},
+					},
+					201: {
+						CollectionID: 10,
+						FieldID:      102,
+						IndexID:      201,
+						IndexName:    "inv",
+						IsAutoIndex:  false,
+						IndexParams: []*commonpb.KeyValuePair{
+							{Key: common.IndexTypeKey, Value: indexparamcheck.IndexINVERTED},
+						},
+						UserIndexParams: []*commonpb.KeyValuePair{
+							{Key: common.IndexTypeKey, Value: indexparamcheck.IndexINVERTED},
+						},
+					},
+				},
+			},
+		}
+
+		// Replay original unnamed AUTOINDEX(visible=false) after scalar AutoIndex default drifted HYBRID -> INVERTED.
+		// Must match the original AutoIndex (200) rather than the named INVERTED sibling (201, visible=true).
+		replay := &indexpb.CreateIndexRequest{
+			CollectionID: 10,
+			FieldID:      102,
+			IsAutoIndex:  true,
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: indexparamcheck.IndexINVERTED},
+				{Key: common.IndexVisibleKey, Value: "false"},
+			},
+			UserIndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: common.AutoIndexName},
+				{Key: common.IndexVisibleKey, Value: "false"},
+			},
+		}
+		gotID, gotName, err := m.PlanCreateIndex(context.Background(), replay, "age", false, false)
+		require.ErrorIs(t, err, ErrIndexOperationIgnored)
+		assert.Equal(t, UniqueID(200), gotID)
+		assert.Equal(t, "age", gotName)
+	})
+
+	t.Run("filterIndexParams canonicalizes JSON whitespace and key order", func(t *testing.T) {
+		excludeConfig := func(k string, _ any) bool {
+			return indexparams.IsConfigableIndexParam(k)
+		}
+		filteredA := filterIndexParams([]*commonpb.KeyValuePair{
+			{Key: common.ParamsKey, Value: `{ "b" : 2 , "a" : 1 }`},
+		}, excludeConfig)
+		filteredB := filterIndexParams([]*commonpb.KeyValuePair{
+			{Key: common.ParamsKey, Value: `{"a":1,"b":2,"mmap.enabled":"true"}`},
+		}, excludeConfig)
+		require.Len(t, filteredA, 1)
+		require.Len(t, filteredB, 1)
+		assert.Equal(t, `{"a":1,"b":2}`, filteredA[0].GetValue())
+		assert.Equal(t, filteredA[0].GetValue(), filteredB[0].GetValue())
+
+		// Vector index idempotency succeeds regardless of nested JSON formatting in UserIndexParams.
+		vecStored := &model.Index{
+			TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "8"}},
+			UserIndexParams: []*commonpb.KeyValuePair{
+				{Key: common.ParamsKey, Value: `{"M": 16, "efConstruction": 200}`},
+			},
+		}
+		vecRetry := &indexpb.CreateIndexRequest{
+			TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "8"}},
+			UserIndexParams: []*commonpb.KeyValuePair{
+				{Key: common.ParamsKey, Value: `{"efConstruction":200,"M":16}`},
+			},
+		}
+		assert.True(t, checkParams(context.Background(), vecStored, vecRetry))
+	})
+
+	t.Run("NGRAM build key matches leading zeros but not unbuildable legacy leading plus", func(t *testing.T) {
+		kZero, ok := normalizeScalarBuildKey([]*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: indexparamcheck.IndexNGRAM},
+			{Key: indexparamcheck.MinGramKey, Value: "02"},
+			{Key: indexparamcheck.MaxGramKey, Value: "04"},
+		}, false)
+		require.True(t, ok)
+		kCanon, ok := normalizeScalarBuildKey([]*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: indexparamcheck.IndexNGRAM},
+			{Key: indexparamcheck.MinGramKey, Value: "2"},
+			{Key: indexparamcheck.MaxGramKey, Value: "4"},
+		}, false)
+		require.True(t, ok)
+		kPlus, ok := normalizeScalarBuildKey([]*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: indexparamcheck.IndexNGRAM},
+			{Key: indexparamcheck.MinGramKey, Value: "+2"},
+			{Key: indexparamcheck.MaxGramKey, Value: "4"},
+		}, false)
+		require.True(t, ok)
+		assert.Equal(t, kCanon, kZero)
+		assert.NotEqual(t, kCanon, kPlus)
+
+		// Same-name retry with min_gram="2" must not silently match a stored legacy min_gram="+2".
+		m := &IndexMeta{
+			Indexes: map[UniqueID]map[UniqueID]*model.Index{
+				10: {
+					100: {
+						CollectionID: 10,
+						FieldID:      101,
+						IndexID:      100,
+						IndexName:    "ngram_legacy",
+						IndexParams: []*commonpb.KeyValuePair{
+							{Key: common.IndexTypeKey, Value: indexparamcheck.IndexNGRAM},
+							{Key: indexparamcheck.MinGramKey, Value: "+2"},
+							{Key: indexparamcheck.MaxGramKey, Value: "4"},
+						},
+					},
+				},
+			},
+		}
+		_, _, err := m.PlanCreateIndex(context.Background(), &indexpb.CreateIndexRequest{
+			CollectionID: 10,
+			FieldID:      101,
+			IndexName:    "ngram_legacy",
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: indexparamcheck.IndexNGRAM},
+				{Key: indexparamcheck.MinGramKey, Value: "2"},
+				{Key: indexparamcheck.MaxGramKey, Value: "4"},
+			},
+		}, "ngram_legacy", false, false)
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, ErrIndexOperationIgnored)
+		assert.Contains(t, err.Error(), "index name is already used by another index in this collection")
+	})
+
+	t.Run("non-JSON scalar build key ignores stray json_* params in PlanCreateIndex and ValidateRestoredIndexes", func(t *testing.T) {
+		paramtable.Init()
+		orig := Params.DataCoordCfg.MultiScalarIndexEnable.SwapTempValue("true")
+		defer Params.DataCoordCfg.MultiScalarIndexEnable.SwapTempValue(orig)
+
+		m := &IndexMeta{
+			Indexes: map[UniqueID]map[UniqueID]*model.Index{
+				10: {
+					100: {
+						CollectionID: 10,
+						FieldID:      101,
+						IndexID:      100,
+						IndexName:    "int_inv_a",
+						IndexParams: []*commonpb.KeyValuePair{
+							{Key: common.IndexTypeKey, Value: indexparamcheck.IndexINVERTED},
+						},
+					},
+				},
+			},
+		}
+		_, _, err := m.PlanCreateIndex(context.Background(), &indexpb.CreateIndexRequest{
+			CollectionID: 10,
+			FieldID:      101,
+			IndexName:    "int_inv_b",
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: indexparamcheck.IndexINVERTED},
+				{Key: common.JSONPathKey, Value: "/foo"},
+				{Key: common.JSONCastTypeKey, Value: "VARCHAR"},
+				{Key: common.JSONCastFunctionKey, Value: "STRING_TO_DOUBLE"},
+			},
+		}, "int_inv_b", false, false)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Contains(t, err.Error(), "already has index \"int_inv_a\" with the same definition")
+
+		schema := &schemapb.CollectionSchema{
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 101, Name: "int_f", DataType: schemapb.DataType_Int64},
+			},
+		}
+		err = ValidateRestoredIndexes(schema, []*indexpb.IndexInfo{
+			{
+				FieldID:   101,
+				IndexName: "int_inv_a",
+				IndexParams: []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: indexparamcheck.IndexINVERTED},
+				},
+			},
+			{
+				FieldID:   101,
+				IndexName: "int_inv_b",
+				IndexParams: []*commonpb.KeyValuePair{
+					{Key: common.IndexTypeKey, Value: indexparamcheck.IndexINVERTED},
+					{Key: common.JSONPathKey, Value: "/foo"},
+				},
+			},
+		})
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Contains(t, err.Error(), "has duplicate scalar index definition")
+	})
+
+	t.Run("JSON NGRAM build key ignores legacy inapplicable json_cast_function", func(t *testing.T) {
+		paramtable.Init()
+		orig := Params.DataCoordCfg.MultiScalarIndexEnable.SwapTempValue("true")
+		defer Params.DataCoordCfg.MultiScalarIndexEnable.SwapTempValue(orig)
+
+		m := &IndexMeta{
+			Indexes: map[UniqueID]map[UniqueID]*model.Index{
+				10: {
+					100: {
+						CollectionID: 10,
+						FieldID:      102,
+						IndexID:      100,
+						IndexName:    "legacy_ngram",
+						IndexParams: []*commonpb.KeyValuePair{
+							{Key: common.IndexTypeKey, Value: indexparamcheck.IndexNGRAM},
+							{Key: common.JSONPathKey, Value: "/a"},
+							{Key: common.JSONCastTypeKey, Value: "VARCHAR"},
+							{Key: common.JSONCastFunctionKey, Value: "STRING_TO_DOUBLE"},
+							{Key: indexparamcheck.MinGramKey, Value: "2"},
+							{Key: indexparamcheck.MaxGramKey, Value: "3"},
+						},
+					},
+				},
+			},
+		}
+		_, _, err := m.PlanCreateIndex(context.Background(), &indexpb.CreateIndexRequest{
+			CollectionID: 10,
+			FieldID:      102,
+			IndexName:    "n2",
+			IndexParams: []*commonpb.KeyValuePair{
+				{Key: common.IndexTypeKey, Value: indexparamcheck.IndexNGRAM},
+				{Key: common.JSONPathKey, Value: "/a"},
+				{Key: common.JSONCastTypeKey, Value: "VARCHAR"},
+				{Key: indexparamcheck.MinGramKey, Value: "2"},
+				{Key: indexparamcheck.MaxGramKey, Value: "3"},
+			},
+		}, "n2", false, true)
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		assert.Contains(t, err.Error(), "already has index \"legacy_ngram\" with the same definition")
+	})
 }

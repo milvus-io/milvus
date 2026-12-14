@@ -170,23 +170,19 @@ func (suite *SearchSuite) TestSearchSealed() {
 	searchReq, err := mock_segcore.GenSearchPlanAndRequests(suite.collection.GetCCollection(), []int64{suite.sealed.ID()}, mock_segcore.IndexFaissIDMap, nq)
 	suite.NoError(err)
 
-	_, segments, err := SearchHistorical(ctx, suite.manager, searchReq, suite.collectionID, nil, []int64{suite.sealed.ID()})
+	results, err := SearchSelectedSegments(ctx, searchReq, []Segment{suite.sealed})
 	suite.NoError(err)
-	suite.manager.Segment.Unpin(segments)
+	DeleteSearchResults(results)
 }
 
 func (suite *SearchSuite) TestSearchGrowing() {
 	searchReq, err := mock_segcore.GenSearchPlanAndRequests(suite.collection.GetCCollection(), []int64{suite.growing.ID()}, mock_segcore.IndexFaissIDMap, 1)
 	suite.NoError(err)
 
-	res, segments, err := SearchStreaming(context.TODO(), suite.manager, searchReq,
-		suite.collectionID,
-		[]int64{suite.partitionID},
-		[]int64{suite.growing.ID()},
-	)
+	res, err := SearchSelectedSegments(context.TODO(), searchReq, []Segment{suite.growing})
 	suite.NoError(err)
 	suite.Len(res, 1)
-	suite.manager.Segment.Unpin(segments)
+	DeleteSearchResults(res)
 }
 
 // setNonMatchingWorkerCandidate installs stats for a segment containing only PK 0.
@@ -251,7 +247,7 @@ func (suite *SearchSuite) TestSearchWithFilter() {
 	segIDs := []int64{1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009}
 
 	// Segment pruning by PK filter now happens at the delegator layer (before RPC).
-	// SearchHistorical receives only the segments assigned to it and searches all of them.
+	// SearchSelectedSegments receives only the segments assigned to it and searches all of them.
 	for _, candidateCount := range []int{1, len(segIDs)} {
 		suite.Run(fmt.Sprintf("SearchAllSegmentsWith%dCandidates", candidateCount), func() {
 			for _, segmentID := range segIDs[:candidateCount] {
@@ -262,18 +258,18 @@ func (suite *SearchSuite) TestSearchWithFilter() {
 			searchReq, err := mock_segcore.GenSearchPlanAndRequestsWithNoMatchPKPredicate(suite.collection.GetCCollection(), segIDs, 1, 1)
 			suite.NoError(err)
 
-			res, segments, err := SearchHistorical(ctx, suite.manager, searchReq,
-				suite.collectionID,
-				[]int64{suite.partitionID},
-				segIDs,
-			)
+			selected, err := suite.manager.Segment.GetAndPin(segIDs)
+			suite.Require().NoError(err)
+
+			defer suite.manager.Segment.Unpin(selected)
+
+			res, err := SearchSelectedSegments(ctx, searchReq, selected)
 			suite.NoError(err)
-			suite.Len(segments, 10)
+			suite.Len(selected, 10)
 			suite.Len(res, len(segIDs))
 			for _, result := range res {
 				suite.NotNil(result)
 			}
-			suite.manager.Segment.Unpin(segments)
 			DeleteSearchResults(res)
 		})
 	}
@@ -338,14 +334,13 @@ func (suite *SearchSuite) TestSearchStreamingWithFilterDoesNotPruneGrowing() {
 	searchReq, err := mock_segcore.GenSearchPlanAndRequestsWithNoMatchPKPredicate(suite.collection.GetCCollection(), growingSegIDs, 1, 1)
 	suite.NoError(err)
 
-	res, segments, err := SearchStreaming(ctx, suite.manager, searchReq,
-		suite.collectionID,
-		[]int64{suite.partitionID},
-		growingSegIDs,
-	)
+	selected, err := suite.manager.Segment.GetAndPin(growingSegIDs)
+	suite.Require().NoError(err)
+
+	res, err := SearchSelectedSegments(ctx, searchReq, selected)
+	suite.manager.Segment.Unpin(selected)
 	suite.NoError(err)
-	suite.Len(segments, 10)
-	suite.manager.Segment.Unpin(segments)
+	suite.Len(selected, 10)
 	DeleteSearchResults(res)
 
 	for _, segID := range growingSegIDs {

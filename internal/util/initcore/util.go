@@ -196,6 +196,13 @@ func InitStorageRuntime() error {
 			mlog.Info(context.TODO(), "storage runtime configured",
 				mlog.Int("cpuThreads", cpuThreads), mlog.Int("ioThreads", ioThreads))
 		}
+		if initStorageRuntimeErr == nil {
+			// Node-local, like the CRT queue sizes: every process publishes it before
+			// building storage properties, because job messages do not carry it.
+			forceFlat := paramtable.Get().MinioCfg.AzureForceFlatNamespace.GetAsBool()
+			status = C.InitAzureForceFlatNamespace(C.bool(forceFlat))
+			initStorageRuntimeErr = HandleCStatus(&status, "configure Azure flat namespace failed")
+		}
 	})
 	return initStorageRuntimeErr
 }

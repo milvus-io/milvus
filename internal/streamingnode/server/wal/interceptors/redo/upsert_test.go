@@ -42,7 +42,7 @@ func (s *upsertReadyShard) WaitUntilGrowingSegmentReady(key shards.PartitionUniq
 
 func TestUpsertWaitsForTargetPartition(t *testing.T) {
 	s := &upsertReadyShard{}
-	r := &redoAppendInterceptor{shardManager: s, gracefulStop: make(chan struct{})}
+	r := &redoAppendInterceptor{shardManager: s, writerDone: make(chan struct{})}
 	msg := message.NewUpsertMessageBuilderV2().WithVChannel("p_10v0").
 		WithHeader(&message.UpsertMessageHeader{CollectionId: 10, Partitions: []*message.PartitionSegmentAssignment{{PartitionId: 20}}}).
 		WithBody(&message.UpsertMessageBody{}).MustBuildMutable()
@@ -52,7 +52,7 @@ func TestUpsertWaitsForTargetPartition(t *testing.T) {
 
 func TestInsertV2WaitsForEveryTargetPartition(t *testing.T) {
 	s := &upsertReadyShard{}
-	r := &redoAppendInterceptor{shardManager: s, gracefulStop: make(chan struct{})}
+	r := &redoAppendInterceptor{shardManager: s, writerDone: make(chan struct{})}
 	msg := message.NewInsertMessageBuilderV2().WithVChannel("p_10v0").
 		WithHeader(&message.InsertMessageHeaderV2{CollectionId: 10, Partitions: []*message.PartitionSegmentAssignment{{PartitionId: 20}, {PartitionId: 30}}}).
 		WithBody(&message.InsertMessageBody{}).MustBuildMutable()
@@ -68,7 +68,7 @@ func TestRowWriteWaitReleasesAdmissionForEveryPartition(t *testing.T) {
 			t.Run(fmt.Sprintf("upsert=%t/fail_second_wait=%t", upsert, failSecondWait), func(t *testing.T) {
 				ready := []chan struct{}{make(chan struct{}), make(chan struct{})}
 				s := &blockingReadyShard{ready: ready}
-				r := &redoAppendInterceptor{shardManager: s, gracefulStop: make(chan struct{})}
+				r := &redoAppendInterceptor{shardManager: s, writerDone: make(chan struct{})}
 				partitions := []*message.PartitionSegmentAssignment{{PartitionId: 20}, {PartitionId: 30}}
 				var msg message.MutableMessage
 				if upsert {

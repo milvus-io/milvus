@@ -416,7 +416,6 @@ func TestSearchTaskExecuteUsesQueryViewLegacyClient(t *testing.T) {
 		return true
 	})
 	require.ElementsMatch(t, []int64{202}, sourceIDs)
-	require.Zero(t, task.queryChannelsNode.Len())
 }
 
 func TestQueryViewRecordsFinalReadFrontiersIncludingEmptyShards(t *testing.T) {
@@ -1340,5 +1339,14 @@ func TestQueryTaskDoesNotRetryNonRetryableStreamError(t *testing.T) {
 			require.Equal(t, 1, stream.closeCalls)
 			require.Empty(t, task.resultBuf.Collect())
 		})
+	}
+}
+
+func TestMissingViewQueryClient(t *testing.T) {
+	ctx := t.Context()
+	for _, execute := range []func(context.Context) error{(&SearchTask{}).Execute, (&QueryTask{}).Execute, (&GetStatisticsTask{}).getStatisticsFromQueryNode} {
+		err := execute(ctx)
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+		require.ErrorContains(t, err, "view query client is not initialized")
 	}
 }

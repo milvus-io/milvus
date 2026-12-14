@@ -2,7 +2,6 @@ package rootcoord
 
 import (
 	"context"
-	"strings"
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
@@ -11,11 +10,11 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/cchannel"
 	qvresource "github.com/milvus-io/milvus/internal/views/coord/resource"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -51,14 +50,6 @@ func (c *Core) broadcastAlterCollectionForAlterCollection(ctx context.Context, r
 
 	if hookutil.ContainsCipherProperties(req.GetProperties(), req.GetDeleteKeys()) {
 		return merr.WrapErrParameterInvalidMsg("can not alter cipher related properties")
-	}
-
-	if err := common.ValidateNamespaceShardingEnabledNotAltered(req.GetProperties(), req.GetDeleteKeys()); err != nil {
-		return err
-	}
-
-	if err := validateNamespaceModeImmutable(req.GetProperties(), req.GetDeleteKeys()); err != nil {
-		return err
 	}
 
 	if funcutil.SliceContain(req.GetDeleteKeys(), common.EnableDynamicSchemaKey) {
@@ -226,26 +217,6 @@ func validateReservedCollectionProperties(properties []*commonpb.KeyValuePair, d
 	}
 	if funcutil.SliceContain(deleteKeys, common.MaxFieldIDKey) {
 		return merr.WrapErrParameterInvalidMsg("cannot delete reserved collection property %s", common.MaxFieldIDKey)
-	}
-	return nil
-}
-
-func validateNamespaceModeImmutable(properties []*commonpb.KeyValuePair, deleteKeys []string) error {
-	for _, prop := range properties {
-		if prop.GetKey() == common.NamespaceModeKey {
-			return merr.WrapErrParameterInvalidMsg("cannot alter %s via alter_collection_properties; namespace mode is immutable after collection creation", common.NamespaceModeKey)
-		}
-		if strings.EqualFold(prop.GetKey(), common.NamespaceModeKey) {
-			return merr.WrapErrParameterInvalidMsg("invalid property key %q, did you mean %q?", prop.GetKey(), common.NamespaceModeKey)
-		}
-	}
-	for _, key := range deleteKeys {
-		if key == common.NamespaceModeKey {
-			return merr.WrapErrParameterInvalidMsg("cannot delete %s; namespace mode is immutable after collection creation", common.NamespaceModeKey)
-		}
-		if strings.EqualFold(key, common.NamespaceModeKey) {
-			return merr.WrapErrParameterInvalidMsg("invalid property key %q, did you mean %q?", key, common.NamespaceModeKey)
-		}
 	}
 	return nil
 }
@@ -545,6 +516,10 @@ func (c *DDLCallback) applyBoundFieldIndexesInline(ctx context.Context, result m
 		return nil
 	}
 
+	controlChannel, err := cchannel.Get(ctx)
+	if err != nil {
+		return err
+	}
 	controlChannelResult := result.GetControlChannelResult()
 	for _, fieldIndex := range boundFieldIndexes {
 		indexInfo := fieldIndex.GetIndexInfo()
@@ -565,12 +540,12 @@ func (c *DDLCallback) applyBoundFieldIndexesInline(ctx context.Context, result m
 			WithBody(&message.CreateIndexMessageBody{
 				FieldIndex: fieldIndex,
 			}).
-			WithBroadcast([]string{streaming.WAL().ControlChannel()}).
+			WithBroadcast([]string{controlChannel}).
 			MustBuildBroadcast().
 			WithBroadcastID(result.Message.BroadcastHeader().BroadcastID)
 
 		if err := registry.CallMessageAckCallback(ctx, createIndexMsg, map[string]*message.AppendResult{
-			streaming.WAL().ControlChannel(): controlChannelResult,
+			controlChannel: controlChannelResult,
 		}); err != nil {
 			return merr.Wrap(err, "failed to apply bound field index")
 		}
@@ -619,6 +594,10 @@ func (c *DDLCallback) cascadeDropFieldIndexesInline(ctx context.Context, result 
 		return nil
 	}
 
+	controlChannel, err := cchannel.Get(ctx)
+	if err != nil {
+		return err
+	}
 	controlChannelResult := result.GetControlChannelResult()
 	dropIndexMsg := message.NewDropIndexMessageBuilderV2().
 		WithHeader(&message.DropIndexMessageHeader{
@@ -626,12 +605,12 @@ func (c *DDLCallback) cascadeDropFieldIndexesInline(ctx context.Context, result 
 			IndexIds:     indexIDs,
 		}).
 		WithBody(&message.DropIndexMessageBody{}).
-		WithBroadcast([]string{streaming.WAL().ControlChannel()}).
+		WithBroadcast([]string{controlChannel}).
 		MustBuildBroadcast().
 		WithBroadcastID(result.Message.BroadcastHeader().BroadcastID)
 
 	if err := registry.CallMessageAckCallback(ctx, dropIndexMsg, map[string]*message.AppendResult{
-		streaming.WAL().ControlChannel(): controlChannelResult,
+		controlChannel: controlChannelResult,
 	}); err != nil {
 		return errors.Wrap(err, "failed to cascade drop field indexes")
 	}

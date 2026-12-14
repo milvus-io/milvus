@@ -47,7 +47,7 @@ func TestExternalRefreshBroadcastFences(t *testing.T) {
 		mockey.Mock((*embeddedBroadcastAPI).Broadcast).To(func(_ *embeddedBroadcastAPI, _ context.Context, msg message.BroadcastMutableMessage) (*types.BroadcastAppendResult, error) {
 			calls++
 			require.ElementsMatch(t, []string{"v1", "v2"}, msg.BroadcastHeader().VChannels)
-			require.True(t, msg.BroadcastHeader().AckSyncUp)
+			require.Equal(t, message.BroadcastAckModeSyncUp, msg.BroadcastHeader().AckMode)
 			return &types.BroadcastAppendResult{}, broadcastErr
 		}).Build()
 		server := &Server{handler: &ServerHandler{}, allocator: &refreshBroadcastAllocator{}, externalCollectionRefreshManager: &externalrefresh.Manager{}}

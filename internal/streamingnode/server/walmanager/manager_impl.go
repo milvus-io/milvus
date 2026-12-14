@@ -2,9 +2,8 @@ package walmanager
 
 import (
 	"context"
-	"sync"
-	"time"
 
+	"github.com/milvus-io/milvus/internal/metastore/kv/streamingcoord"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/adaptor"
@@ -16,6 +15,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/replicate"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick"
+	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
@@ -26,13 +26,11 @@ var errWALManagerClosed = status.NewOnShutdownError("wal manager is closed")
 
 // OpenManager create a WAL Manager, which now uses dynamic opener that can handle multiple WALNames at runtime.
 // The specific WALName will be determined when opening each channel based on checkpoint's MessageID.WALName
-func OpenManager(publish func(context.Context, map[string]int64) error) (Manager, error) {
+func OpenManager() (*managerImpl, error) {
 	resource.Resource().Logger().Info(context.TODO(), "open wal manager with dynamic opener")
 	// Create dynamic opener directly with interceptors
 	opener := adaptor.NewOpenerAdaptor(newInterceptorBuilders())
-	m := newManager(opener)
-	m.startPublishing(publish)
-	return m, nil
+	return newManager(opener), nil
 }
 
 // newInterceptorBuilders keeps shard validation ahead of partial-update write
@@ -68,9 +66,8 @@ func newManager(opener wal.Opener) *managerImpl {
 
 // All management operation for a wal will be serialized with order of term.
 type managerImpl struct {
-	publisher    sync.WaitGroup
-	routeChanged chan struct{}
-	lifetime     *typeutil.GenericLifetime[managerState]
+	replicas *ReplicaControl
+	lifetime *typeutil.GenericLifetime[managerState]
 
 	wltMap        *typeutil.ConcurrentMap[string, *walLifetime]
 	opener        wal.Opener // wal allocator
@@ -79,41 +76,25 @@ type managerImpl struct {
 	cancelOpening context.CancelFunc // cancels openingCtx.
 }
 
-func (m *managerImpl) startPublishing(publish func(context.Context, map[string]int64) error) {
-	m.routeChanged = make(chan struct{}, 1)
-	m.publisher.Go(func() { m.publishRoutes(publish) })
+// EnableReplicaControl binds the node's inventory to its leased registration.
+func (m *managerImpl) EnableReplicaControl(session *sessionutil.Session, catalog *streamingcoord.ReplicaTopologyCatalog) *ReplicaControl {
+	m.replicas = newReplicaControl(session.ServerID, m.opener, session.SetWALAdvertisement)
+	m.replicas.authority = catalog.Get
+	m.replicas.sessions = session.GetSessions
+	m.replicas.peers = resource.Resource().ReplicaClient()
+	return m.replicas
 }
 
-// publishRoutes coalesces WAL transitions. On failure it takes a fresh snapshot
-// before retrying, so an etcd outage cannot serialize or stall WAL handoff.
-func (m *managerImpl) publishRoutes(publish func(context.Context, map[string]int64) error) {
-	for {
-		select {
-		case <-m.openingCtx.Done():
-			return
-		case <-m.routeChanged:
-		}
-		for {
-			terms := make(map[string]int64)
-			m.wltMap.Range(func(name string, lifetime *walLifetime) bool {
-				// Ownership lasts until removal, even if the writer starts rejecting requests.
-				if w := lifetime.GetWAL(); w != nil && w.Channel().AccessMode == types.AccessModeRW {
-					terms[name] = w.Channel().Term
-				}
-				return true
-			})
-			err := publish(m.openingCtx, terms)
-			if err == nil {
-				break
-			}
-			m.logger.Warn(m.openingCtx, "failed to publish WAL session routes", mlog.Err(err))
-			select {
-			case <-m.openingCtx.Done():
-				return
-			case <-time.After(time.Second):
-			}
+func (m *managerImpl) localWAL(name string) wal.WAL {
+	if m.replicas != nil {
+		if w := m.replicas.lookup(name); w != nil {
+			return w
 		}
 	}
+	if lt, ok := m.wltMap.Get(name); ok {
+		return lt.GetWAL()
+	}
+	return nil
 }
 
 // Open opens a wal instance for the channel on this Manager.
@@ -161,12 +142,16 @@ func (m *managerImpl) GetAvailableWAL(channel types.PChannelInfo) (wal.WAL, erro
 	}
 	defer m.lifetime.Done()
 
-	l := m.getWALLifetime(channel.Name).GetWAL()
+	l := m.localWAL(channel.Name)
 	if l == nil || !l.IsAvailable() {
 		return nil, status.NewChannelNotExist(channel.Name)
 	}
 
-	currentTerm := l.Channel().Term
+	local := l.Channel()
+	if channel.WALReplicaID != 0 && (local.WALReplicaID != channel.WALReplicaID || local.AccessMode != channel.AccessMode) {
+		return nil, status.NewChannelNotExist(channel.Name)
+	}
+	currentTerm := local.Term
 	if currentTerm != channel.Term {
 		return nil, status.NewUnmatchedChannelTerm(channel.Name, channel.Term, currentTerm)
 	}
@@ -182,7 +167,7 @@ func (m *managerImpl) GetAvailableRawWALByPChannel(pchannel string) (wal.WAL, er
 	}
 	defer m.lifetime.Done()
 
-	l := m.getWALLifetime(pchannel).GetWAL()
+	l := m.localWAL(pchannel)
 	if l == nil || !l.IsAvailable() {
 		return nil, status.NewChannelNotExist(pchannel)
 	}
@@ -202,6 +187,11 @@ func (m *managerImpl) Metrics() (*types.StreamingNodeMetrics, error) {
 		}
 		return true
 	})
+	if m.replicas != nil {
+		for _, instance := range m.replicas.instances() {
+			metrics[instance.Channel().ChannelID()] = instance.Metrics()
+		}
+	}
 	return &types.StreamingNodeMetrics{
 		WALMetrics: metrics,
 	}, nil
@@ -212,13 +202,15 @@ func (m *managerImpl) Close() {
 	m.lifetime.SetState(managerRemoveable)
 	// Cancel the in-progress wal open operations, so the Open calls waiting for them can return.
 	m.cancelOpening()
-	m.publisher.Wait()
 	m.lifetime.Wait()
 	// close all underlying walLifetime.
 	m.wltMap.Range(func(channel string, wlt *walLifetime) bool {
 		wlt.Close()
 		return true
 	})
+	if m.replicas != nil {
+		m.replicas.Close()
+	}
 	m.lifetime.SetState(managerStopped)
 	m.lifetime.Wait()
 
@@ -233,7 +225,7 @@ func (m *managerImpl) getWALLifetime(channel string) *walLifetime {
 	}
 
 	// Perform a cas here.
-	newWLT := newWALLifetime(m.openingCtx, m.opener, channel, m.logger, m.routeChanged)
+	newWLT := newWALLifetime(m.openingCtx, m.opener, channel, m.logger)
 	wlt, loaded := m.wltMap.GetOrInsert(channel, newWLT)
 	// if loaded, lifetime is exist, close the redundant lifetime.
 	if loaded {

@@ -179,10 +179,8 @@ func mergeSortMultipleSegments(ctx context.Context,
 	}
 
 	res := writer.GetCompactionSegments()
-	isNamespaceSorted := common.UsesNamespacePartitionKey(plan.GetSchema())
 	for _, seg := range res {
-		seg.IsSorted = !isNamespaceSorted
-		seg.IsSortedByNamespace = isNamespaceSorted
+		seg.IsSorted = true
 	}
 	lineage.finish(res)
 

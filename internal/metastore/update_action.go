@@ -19,7 +19,6 @@ package metastore
 import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
@@ -139,18 +138,6 @@ type PartitionStatsVersionEntry struct {
 	PartitionID  int64
 	VChannel     string
 	Version      int64
-}
-
-// ReplicaEntry targets a single replica's upsert.
-type ReplicaEntry struct {
-	Replica *querypb.Replica
-}
-
-// ReplicaKeyEntry targets a single replica's kv record for removal, by the
-// same (collectionID, replicaID) key SaveReplica/ReleaseReplica encode.
-type ReplicaKeyEntry struct {
-	CollectionID int64
-	ReplicaID    int64
 }
 
 // DataViewEntry targets a persisted DataView snapshot. An ActionAdd writes the
@@ -366,14 +353,4 @@ func SavePartitionStatsVersion(collectionID, partitionID int64, vchannel string,
 		VChannel:     vchannel,
 		Version:      version,
 	}}
-}
-
-// SaveReplica returns an UpdateAction that persists r as a replica upsert.
-func SaveReplica(r *querypb.Replica) UpdateAction {
-	return UpdateAction{Type: ActionUpdate, Entry: ReplicaEntry{Replica: r}}
-}
-
-// ReleaseReplica returns an UpdateAction that removes a replica's kv record.
-func ReleaseReplica(collectionID, replicaID int64) UpdateAction {
-	return UpdateAction{Type: ActionDelete, Entry: ReplicaKeyEntry{CollectionID: collectionID, ReplicaID: replicaID}}
 }

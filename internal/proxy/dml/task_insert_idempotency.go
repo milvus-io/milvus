@@ -22,7 +22,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -52,11 +51,6 @@ func (it *InsertTask) prepareIdempotencyKey(collectionProperties []*commonpb.Key
 
 func (it *InsertTask) reassignAutoIDForIdempotencyIfNeeded(ctx context.Context, excludeAutoIDPrimary bool, primaryFieldSchema *schemapb.FieldSchema) error {
 	if !it.idempotencyEnabled || !excludeAutoIDPrimary {
-		return nil
-	}
-	// Namespace partition-key mode routes the WAL shard by namespace, not by the
-	// generated primary key, so PK-hash-stable auto IDs buy nothing here.
-	if dql.NamespacePartitionKeyModeEnabled(it.schema) && it.insertMsg.Namespace != nil {
 		return nil
 	}
 

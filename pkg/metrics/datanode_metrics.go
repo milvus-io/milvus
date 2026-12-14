@@ -141,18 +141,6 @@ var (
 			segmentLevelLabelName,
 		})
 
-	DataNodeGrowingSourceSyncFailureCount = newCollectionVChannelGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: milvusNamespace,
-			Subsystem: typeutil.DataNodeRole,
-			Name:      "growing_source_sync_failure_count",
-			Help:      "consecutive failure count of growing-source source sync",
-		}, []string{
-			nodeIDLabelName,
-			collectionIDLabelName,
-			channelNameLabelName,
-		}, collectionGaugeAggregateDisabled)
-
 	DataNodeAutoFlushBufferCount = prometheus.NewCounterVec( // TODO: arguably
 		prometheus.CounterOpts{
 			Namespace: milvusNamespace,
@@ -443,6 +431,14 @@ var (
 			Buckets:   indexBucket,
 		}, []string{nodeIDLabelName, "stage"})
 
+	DataNodePKIndexCompactionRunning = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataNodeRole,
+			Name:      "pkindex_compaction_running",
+			Help:      "number of primary key index compaction tasks running on the node",
+		}, []string{nodeIDLabelName})
+
 	DataNodeTaskResource = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
@@ -534,7 +530,6 @@ func registerDataNodeOnce(registry *prometheus.Registry) {
 	registry.MustRegister(DataNodeAutoFlushBufferCount)
 	registry.MustRegister(DataNodeSave2StorageLatency)
 	registry.MustRegister(DataNodeFlushBufferCount)
-	registry.MustRegister(DataNodeGrowingSourceSyncFailureCount)
 	registry.MustRegister(DataNodeFlushReqCounter)
 	registry.MustRegister(DataNodeFlushedSize)
 	registry.MustRegister(DataNodeFlushedRows)
@@ -567,6 +562,8 @@ func registerDataNodeOnce(registry *prometheus.Registry) {
 	registry.MustRegister(DataNodeImportV3ReshardBytes)
 	registry.MustRegister(DataNodeImportV3ReshardRows)
 	registry.MustRegister(DataNodeImportV3ReshardStageLatency)
+	registry.MustRegister(DataNodePKIndexCompactionRunning)
+
 	registry.MustRegister(DataNodeTaskResource)
 	registry.MustRegister(&dataNodePoolMetricsCollector{})
 	// DataNode runs the C++ core (index build / analyze via cgo), so it produces

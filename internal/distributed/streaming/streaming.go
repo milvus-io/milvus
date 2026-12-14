@@ -184,9 +184,6 @@ type WALAccesser interface {
 	// SchemaClient returns schema access backed by streaming discovery.
 	SchemaClient() SchemaClient
 
-	// ForwardService returns the forward service of the wal.
-	ForwardService() ForwardService
-
 	// Replicate returns the replicate service of the wal.
 	Replicate() ReplicateService
 
@@ -225,14 +222,6 @@ type WALAccesser interface {
 }
 
 type Local interface {
-	// GetLatestMVCCTimestampIfLocal gets the latest mvcc timestamp of the vchannel.
-	// If the wal is located at remote, it will return 0, error.
-	GetLatestMVCCTimestampIfLocal(ctx context.Context, vchannel string) (uint64, error)
-
-	// PrepareReleaseManualFlushIfLocal prepares process-local release handoff.
-	// If the wal is located at remote, it will return false, error.
-	PrepareReleaseManualFlushIfLocal(ctx context.Context, collectionID int64, vchannel string, releaseSegmentIDs []int64) (bool, error)
-
 	// GetMetricsIfLocal gets the metrics of the local wal.
 	// It will only return the metrics of the local wal but not the remote wal.
 	GetMetricsIfLocal(ctx context.Context) (*types.StreamingNodeMetrics, error)

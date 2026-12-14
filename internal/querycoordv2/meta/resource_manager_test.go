@@ -1142,6 +1142,19 @@ func createTestResourceManager(t *testing.T) *ResourceManager {
 	return manager
 }
 
+func TestTransferNodePreservesExistingMembership(t *testing.T) {
+	manager := createTestResourceManager(t)
+	ctx := t.Context()
+	const nodeID = 101
+	require.NoError(t, manager.transferNode(ctx, DefaultResourceGroupName, nodeID))
+
+	require.ErrorIs(t, manager.transferNode(ctx, "missing", nodeID), merr.ErrResourceGroupNotFound)
+	require.NoError(t, manager.transferNode(ctx, DefaultResourceGroupName, nodeID))
+	nodes, err := manager.GetNodes(ctx, DefaultResourceGroupName)
+	require.NoError(t, err)
+	require.Equal(t, []int64{nodeID}, nodes)
+}
+
 // TestResourceManager_handleNodeUp tests the private handleNodeUp method
 func TestResourceManager_handleNodeUp(t *testing.T) {
 	// Arrange
@@ -1620,37 +1633,6 @@ func (suite *ResourceManagerSuite) TestTransferNodesOnRGSwap_NodeIDMapConsistenc
 	for _, node := range suite.manager.GetResourceGroup(ctx, DefaultResourceGroupName).GetNodes() {
 		suite.Fail("default RG should have no nodes, but found node %d", node)
 	}
-}
-
-func (suite *ResourceManagerSuite) TestGetResourceGroups() {
-	ctx := suite.ctx
-	suite.manager.AddResourceGroup(ctx, "rg1", newResourceGroupConfig(2, 2))
-	suite.manager.AddResourceGroup(ctx, "rg2", newResourceGroupConfig(3, 3))
-	for i := int64(1); i <= 5; i++ {
-		suite.manager.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
-			NodeID:   i,
-			Address:  "localhost",
-			Hostname: "localhost",
-		}))
-		suite.manager.HandleNodeUp(ctx, i)
-	}
-
-	// Get multiple RGs.
-	rgs, err := suite.manager.GetResourceGroups(ctx, []string{"rg1", "rg2"})
-	suite.NoError(err)
-	suite.Len(rgs, 2)
-	suite.NotNil(rgs["rg1"])
-	suite.NotNil(rgs["rg2"])
-	suite.Equal(int32(2), rgs["rg1"].GetConfig().GetRequests().GetNodeNum())
-	suite.Equal(int32(3), rgs["rg2"].GetConfig().GetRequests().GetNodeNum())
-
-	// Snapshots should have correct nodes.
-	suite.Equal(2, rgs["rg1"].NodeNum())
-	suite.Equal(3, rgs["rg2"].NodeNum())
-
-	// Non-existent RG should return error.
-	_, err = suite.manager.GetResourceGroups(ctx, []string{"rg1", "nonexistent"})
-	suite.Error(err)
 }
 
 func (suite *ResourceManagerSuite) TestSetupInMemResourceGroup_NodeIDMapCleanup() {

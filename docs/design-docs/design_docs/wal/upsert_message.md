@@ -4,7 +4,7 @@
 
 The write-ahead log (WAL) uses Insert V2 for ordinary Insert and Upsert for Upsert and partial update. The message types have distinct headers and bodies, with a shared nested InsertRows encoding. Ordinary Insert carries rows without delete effects. Upsert and partial update carry prepared rows and the producer's explicit delete effects. Consumers do not consult a local primary key (PK) index to infer replacements. This format does not enable PRIMARY_KEY indexes or implement their decision algorithm.
 
-An autocommit write is one logical WAL record with one MessageID and one final visibility TimeTick. Its rows and delete effects use that TimeTick. Backend chunking preserves this logical identity. Routing creates one logical message per nonempty VChannel group. Local compare-and-swap (CAS) writes keep the existing per-VChannel transaction wrapper even for a single body. There is no cross-VChannel atomicity.
+An autocommit write is one logical WAL record with one MessageID and one final visibility TimeTick. Its rows and delete effects use that TimeTick. Backend chunking preserves this logical identity. Routing creates one logical message per nonempty VChannel group. A single local compare-and-swap (CAS) Upsert also uses autocommit; see [CAS autocommit Upsert](partial_update_autocommit.md). There is no cross-VChannel atomicity.
 
 Logical WAL identity and visibility do not imply an in-memory transaction around native execution. Consumers apply rows and deletes through their existing execution paths. There is no rollback of partially completed native mutations. An execution failure stops progress rather than publishing completion for the failed operation.
 
@@ -113,13 +113,18 @@ Each partition's `binary_size` describes its own selected rows, including PK and
 
 ## Transaction and retry
 
-Local CAS writes retain the existing transaction wrapper even when only one body is needed. The normal producer sequence is:
+A single local CAS Upsert uses one autocommit append. Its exclusive row locks
+cover validation, append and version publication. An ambiguous producer response
+stops resend and reports an unknown write outcome; see
+[CAS autocommit Upsert](partial_update_autocommit.md). Multi-message groups
+retain the transaction protocol below, and StreamingNode retains legacy CAS
+Insert transaction admission for 3.0 upgrade compatibility:
 
 1. Wait for Begin to succeed.
 2. Send bodies and wait for every body to succeed.
 3. Send Commit.
 
-An Upsert is one successful logical body regardless of its partition count, effects, or backend chunks. The producer guarantees that Begin, bodies, and Commit use the same VChannel. TimeTick relies on this contract without an Upsert-specific membership check. Collection ownership and body identity are checked during shard admission. Commit does not retain and revalidate complete Begin/body messages.
+Within a transaction, an Upsert is one successful logical body regardless of its partition count, effects, or backend chunks. The producer guarantees that Begin, bodies, and Commit use the same VChannel. TimeTick relies on this contract without an Upsert-specific membership check. Collection ownership and body identity are checked during shard admission. Commit does not retain and revalidate complete Begin/body messages.
 
 A nonzero `body_cnt` must equal successful logical body appends. Zero keeps the existing compatibility behavior for all message types, including Upsert. A new empty transaction is still rejected. Sessions retain counts, state, in-flight admission, and a lightweight effects classification. Upsert without deletes is insert-only. Upsert with explicit deletes requires Transform consumption. Recovery rebuilds the same counts and classification from durable bodies.
 
@@ -191,7 +196,7 @@ Deployment first upgrades readers through the prerequisite latest 3.0 release wi
 
 During a mixed 3.0/3.1 rollout, a new Proxy can encounter an old SN that lacks the new append handlers or chunk writer. Such writes may fail, wait or time out until the owner is upgraded or reassigned; reader-only backport support does not guarantee successful mixed-version appends. Existing retries are not a substitute for reader compatibility. No new version probe, config propagation wait, retry policy or format fallback is added.
 
-Local CAS writes still use their existing transaction wrapper, even with one body. Ordinary writes no longer need a transaction solely because of size or partition grouping. Historical and replicated transactions remain readable. No cross-VChannel atomicity is introduced.
+Single-body local CAS Upsert uses autocommit. Multi-message groups retain their existing transaction wrapper, and StreamingNode retains legacy CAS Insert transaction support for 3.0 upgrade compatibility. Ordinary writes no longer need a transaction solely because of size or partition grouping. Historical and replicated transactions remain readable. No cross-VChannel atomicity is introduced.
 
 ## Validation requirements
 
@@ -201,7 +206,7 @@ Trace redo, accounting failure, cancellation, unknown append outcomes, duplicate
 
 Check decode/decrypt/conversion/apply failures at actual consumers and prove that later work cannot advance past a failed completion. Verify row-only versus delete-bearing frontier classification. Test CDC receiving-prefix replay, receiver restart, and switchover separately from local persistence.
 
-Confirm legacy history reads, unconditional Insert V2/Upsert generation, no size-induced transaction controls, retained CAS transactions, and physical chunk identity across retries. Simulated session switching and compile-only checks do not establish a real mixed-version rollout or CDC acceptance.
+Confirm legacy history reads, unconditional Insert V2/Upsert generation, no size-induced transaction controls, single-Upsert CAS autocommit, retained multi-message CAS transactions, and physical chunk identity across retries. Simulated session switching and compile-only checks do not establish a real mixed-version rollout or CDC acceptance.
 
 Projection tests must prove ordinary column values are not decoded. Encoding tests must compare complete nested payloads and properties, and verify one logical message per VChannel despite physical chunking. Benchmarks should measure projection, Proxy encoding, scatter, allocations, and WAL bytes under stated encryption and function-materialization conditions. Do not infer end-to-end throughput from isolated encoder results.
 

@@ -574,9 +574,9 @@ func TestAsInsertRowsReaderReusesSpecializedMessage(t *testing.T) {
 			require.True(t, ok)
 			tc.checkType(t, impl.msg)
 
-			// Corrupt the raw header property after specialization: ReadRows must
-			// reuse the cached specialized message without decoding _h again.
-			impl.msg.Properties().ToRawMap()["_h"] = "corrupted-header"
+			// Corrupt the protobuf header after specialization, keeping the frame valid.
+			wire := impl.msg.IntoMessageProto().Payload
+			wire[len(impl.msg.Payload())] = 0xff
 			for range 2 {
 				req, err := reader.ReadRows(t.Context(), schema, tc.selection)
 				require.NoError(t, err)

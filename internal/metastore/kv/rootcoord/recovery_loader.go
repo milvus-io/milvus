@@ -19,7 +19,10 @@ package rootcoord
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -27,9 +30,11 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	pb "github.com/milvus-io/milvus/pkg/v3/proto/etcdpb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -67,11 +72,19 @@ func (kc *Catalog) ListCollectionsForRecovery(
 	// second collection with the same ID is kept in duplicates.
 	targets := make(map[int64]*model.Collection)
 	duplicates := make(map[int64][]*model.Collection)
+	legacyNamespaceCollections := make(map[int64]string)
 	numCollections := 0
 	addCollection := func(dbID int64, value []byte) error {
-		collection, childMetaStoredSeparately, err := kc.decodeCollection(ctx, value, ts)
+		collection, childMetaStoredSeparately, enableNamespace, err := kc.decodeCollection(ctx, value, ts)
 		if err != nil {
 			return err
+		}
+		if enableNamespace &&
+			collection.State != pb.CollectionState_CollectionDropped &&
+			collection.State != pb.CollectionState_CollectionDropping {
+			legacyNamespaceCollections[collection.CollectionID] = fmt.Sprintf(
+				"db=%d/%s(id=%d)", collection.DBID, collection.Name, collection.CollectionID,
+			)
 		}
 		if childMetaStoredSeparately {
 			collection.Partitions = make([]*model.Partition, 0)
@@ -108,6 +121,23 @@ func (kc *Catalog) ListCollectionsForRecovery(
 	})
 	if err != nil {
 		return nil, err
+	}
+	if len(legacyNamespaceCollections) > 0 {
+		ids := make([]int64, 0, len(legacyNamespaceCollections))
+		for id := range legacyNamespaceCollections {
+			ids = append(ids, id)
+		}
+		slices.Sort(ids)
+		descriptions := make([]string, 0, len(ids))
+		for _, id := range ids {
+			descriptions = append(descriptions, legacyNamespaceCollections[id])
+		}
+		mlog.Error(ctx, "found legacy enable_namespace collections during recovery",
+			mlog.Strings("collections", descriptions))
+		return nil, retry.Unrecoverable(merr.WrapErrServiceInternalMsg(
+			"collection namespace feature has been removed, found legacy enable_namespace=true collections: [%s]; downgrade to the previous Milvus version to export data and drop these collections before upgrading",
+			strings.Join(descriptions, ", "),
+		))
 	}
 	if len(targets) > 0 {
 		if err := attachRecoveryChildMetadata(ctx, walker, targets, duplicates); err != nil {

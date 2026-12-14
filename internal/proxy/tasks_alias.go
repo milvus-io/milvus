@@ -142,6 +142,7 @@ const (
 var (
 	NewSearchTask                            = dql.NewSearchTask
 	NewHybridSearchTask                      = dql.NewHybridSearchTask
+	ExplainSearch                            = dql.ExplainSearch
 	NewQueryTask                             = dql.NewQueryTask
 	NewGetStatisticsTask                     = dql.NewGetStatisticsTask
 	NewGetCollectionStatisticsTask           = dql.NewGetCollectionStatisticsTask

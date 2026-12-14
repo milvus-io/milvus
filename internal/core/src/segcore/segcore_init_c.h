@@ -33,12 +33,6 @@ CStatus
 SegcoreSetInterimIndexTargetVersion(const int64_t target_version);
 
 void
-SegcoreSetStorageV3Enabled(const bool);
-
-void
-SegcoreSetEnableGrowingSourceFlush(const bool);
-
-void
 SegcoreSetEnableGeometryCache(const bool);
 
 void
@@ -72,6 +66,21 @@ SegcoreSetIndexBuildRatio(const float);
 
 void
 SegcoreSetGrowingIndexBuildThreadRate(const float);
+
+void
+SegcoreSetEnableAsyncGrowingIndexBuild(const bool value);
+
+void
+SegcoreSetAsyncGrowingIndexFinalizeBudgetMs(const int64_t value);
+
+void
+SegcoreSetAsyncGrowingIndexCatchupDeadlineMs(const int64_t value);
+
+// One-shot, not hot-updatable: the async growing-index build pool is a
+// function-local static sized from this ratio when the first async build
+// runs. Calls after that first construction have no effect on pool capacity.
+void
+SegcoreSetGrowingIndexBuildPoolRatio(const float value);
 
 CStatus
 SegcoreSetDenseVectorInterminIndexRefineQuantType(const char*);

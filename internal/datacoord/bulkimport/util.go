@@ -276,7 +276,7 @@ func AssignSegments(job ImportJob, task ImportTask, alloc allocator.Allocator, m
 		for size > 0 {
 			segmentInfo, err := AllocImportSegment(ctx, alloc, mt,
 				task.GetJobID(), task.GetTaskID(), task.GetCollectionID(),
-				partitionID, vchannel, job.GetDataTs(), segmentLevel, storageVersion, 0)
+				partitionID, vchannel, job.GetDataTs(), segmentLevel, storageVersion, job.GetSchema().GetVersion())
 			if err != nil {
 				return err
 			}

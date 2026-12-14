@@ -403,7 +403,6 @@ func (t *L0CompactionTask) SelectFlushedSegment() ([]*meta.SegmentInfo, []*datap
 			CollectionID:        info.GetCollectionID(),
 			PartitionID:         info.GetPartitionID(),
 			IsSorted:            info.GetIsSorted(),
-			IsSortedByNamespace: info.GetIsSortedByNamespace(),
 			Manifest:            info.GetManifestPath(),
 			CommitTimestamp:     info.GetCommitTimestamp(),
 		})
@@ -438,16 +437,15 @@ func (t *L0CompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, err
 			return nil, merr.WrapErrSegmentNotFound(segID)
 		}
 		plan.SegmentBinlogs = append(plan.SegmentBinlogs, &datapb.CompactionSegmentBinlogs{
-			SegmentID:           segID,
-			CollectionID:        segInfo.GetCollectionID(),
-			PartitionID:         segInfo.GetPartitionID(),
-			Level:               segInfo.GetLevel(),
-			InsertChannel:       segInfo.GetInsertChannel(),
-			Deltalogs:           segInfo.GetDeltalogs(),
-			IsSorted:            segInfo.GetIsSorted(),
-			IsSortedByNamespace: segInfo.GetIsSortedByNamespace(),
-			Manifest:            segInfo.GetManifestPath(),
-			CommitTimestamp:     segInfo.GetCommitTimestamp(),
+			SegmentID:       segID,
+			CollectionID:    segInfo.GetCollectionID(),
+			PartitionID:     segInfo.GetPartitionID(),
+			Level:           segInfo.GetLevel(),
+			InsertChannel:   segInfo.GetInsertChannel(),
+			Deltalogs:       segInfo.GetDeltalogs(),
+			IsSorted:        segInfo.GetIsSorted(),
+			Manifest:        segInfo.GetManifestPath(),
+			CommitTimestamp: segInfo.GetCommitTimestamp(),
 		})
 		segments = append(segments, segInfo)
 	}

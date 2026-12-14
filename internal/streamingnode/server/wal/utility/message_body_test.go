@@ -42,7 +42,7 @@ func newBodyTestDelete() message.MutableMessage {
 }
 
 func corruptBody(msg message.MutableMessage) message.MutableMessage {
-	return message.NewMutableMessageBeforeAppend([]byte{0xff}, msg.Properties().ToRawMap())
+	return message.WithTestMessageBody(msg, []byte{0xff})
 }
 
 func TestDecodeLegacyInsertBody(t *testing.T) {

@@ -56,7 +56,6 @@ type requestFeatureSource interface {
 	GetGuaranteeTimestamp() uint64
 	GetNotReturnAllMeta() bool
 	GetTravelTimestamp() uint64
-	GetNamespace() string
 }
 
 // collectCommonRequestFeatures marks the features present on every read
@@ -85,9 +84,6 @@ func collectCommonRequestFeatures(r requestFeatureSource, set *featureusage.Feat
 	// clients still send the removed field.
 	if r.GetTravelTimestamp() > 0 {
 		set.Set(featureusage.FeatureDeprecatedTravelTimestamp)
-	}
-	if r.GetNamespace() != "" {
-		set.Set(featureusage.FeatureNamespace)
 	}
 }
 

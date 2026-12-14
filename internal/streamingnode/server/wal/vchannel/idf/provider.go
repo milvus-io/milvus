@@ -128,7 +128,12 @@ func (r *Runtime) Prepare(ctx context.Context, view walview.VChannelWALView) err
 		return context.Canceled
 	}
 	r.cond = sync.NewCond(&r.mu)
-	r.view = walview.VChannelWALView{CaptureQueryView: view.CaptureQueryView, RuntimeContext: view.RuntimeContext, ResourceEventBarrier: view.ResourceEventBarrier}
+	r.view = walview.VChannelWALView{
+		CaptureQueryView:            view.CaptureQueryView,
+		CaptureQueryViewWithContext: view.CaptureQueryViewWithContext,
+		RuntimeContext:              view.RuntimeContext,
+		ResourceEventBarrier:        view.ResourceEventBarrier,
+	}
 	r.minDataVersion = view.SegmentSnapshot.DataVersion
 	r.fields = make(map[fieldKey]*fieldResource)
 	return nil

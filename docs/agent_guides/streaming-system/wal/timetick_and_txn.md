@@ -52,10 +52,7 @@ The WriteAheadBuffer (WAB) queues every MVCCBarrier, including volatile
 barriers, behind its ordered data prefix. Only ordinary volatile TimeTicks may
 coalesce into the latest confirmation. The inspector retains pending scoped
 requests only; it does not keep carrying scopes from previously published barriers.
-Each MVCCBarrier carries all pending scopes in one message. Its Properties must
-fit a single physical WAL record. A budget rejection at final append is a
-should-not-happen invariant violation and panics; scopes are never split into batches. Volatile barriers bypass physical
-checks and append, so this invariant does not constrain their size. Other
+Each MVCCBarrier carries all pending scopes in one message. The persisted header can span physical chunks. Volatile barriers bypass physical append. Other
 send failures retain the existing retry path and complete no scoped waiters.
 
 RecoveryStorage acknowledges a complete consumed prefix after observing a
@@ -192,11 +189,18 @@ publish results; session cleanup and scoped abort do not remove committed result
 Either limit at zero disables retention. Duplicate requests do not renew the age.
 Tombstones retain neither transaction bodies nor active-session references and do
 not pin LCMID. Startup recovery reconstructs native Commit results from complete
-transactions in its replay range, preserving their original age. Records before
-the checkpoint are not restored: this is best-effort retention, not a durable
-exactly-once window. CDC keeps its source-checkpoint deduplication.
+transactions read from the physical restart anchor, even when the logical checkpoint
+already covers their data effects. The replica scanner retains these results before
+buffer truncation and hands the new writer a copy at its startup barrier. The
+original Commit TimeTick governs expiry across promotion and restart. CDC keeps
+its source-checkpoint deduplication.
 
 ### Definite pre-commit outcome retention
+
+Single local CAS Upsert messages use autocommit and have no transaction outcome
+record. An ambiguous append response stops producer resend and maps to
+`ErrServiceWriteOutcomeUnknown`; only definite admission rejections retain their
+retry behavior. See [CAS autocommit Upsert](../../../design-docs/design_docs/wal/partial_update_autocommit.md).
 
 Expiration immediately rejects new requests, but already admitted bodies retain
 their session, cleanup references and LCMID pin until they finish. Their delayed
@@ -228,7 +232,7 @@ absent after recovery, the server still returns NotFound. This bounded improveme
 does not authorize the producer to reinterpret NotFound or a transport failure as
 expiration.
 
-Transport failures only retry the same message; the producer never infers a
+For transactional messages, transport failures only retry the same message; the producer never infers a
 transaction outcome from a connection error. The server returns TransactionExpired
 only for a definite pre-commit expiration or rejection, allowing the existing
 whole-transaction retry, including CAS retry restrictions. A missing session
@@ -241,7 +245,7 @@ result in duplicate data. The error includes the VChannel of the corresponding
 failed append response, using the original message order preserved by AppendMessages.
 An unknown outcome takes precedence over another shard's rejection, including a
 CAS conflict; it cannot authorize whole-request replay. Plain UNRECOVERABLE,
-transport errors and explicit expiration are not reclassified based on text or
+transactional transport errors and explicit expiration are not reclassified based on text or
 connection history. This applies to missing body/rollback
 sessions as well; Begin admission is unchanged. An admitted or committed session
 returns InvalidTransactionState even after its lease elapses. Missing history does

@@ -52,7 +52,7 @@ func TestWideScalarProjectionCacheAcrossSegmentSelections(t *testing.T) {
 			defer cipher.UnPatch()
 			decryptor := mockey.Mock((*mockCipher).GetDecryptor).Return(&mockDecryptor{}, nil).Build()
 			defer decryptor.UnPatch()
-			raw := NewImmutableMesasge(nil, []byte("encrypted WAL payload"), mutable.Properties().ToRawMap())
+			raw := NewImmutableMesasge(nil, appendHeaderTrailer([]byte("encrypted WAL payload"), messageParts(mutable).headerBytes), mutable.Properties().ToRawMap())
 			first, err := ReadInsertOrUpsertRowSelections(t.Context(), raw)
 			require.NoError(t, err)
 			second, err := ReadInsertOrUpsertRowSelections(t.Context(), raw)

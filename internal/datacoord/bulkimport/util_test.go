@@ -197,6 +197,7 @@ func TestImportUtil_NewImportTasks(t *testing.T) {
 			JobID:        1,
 			CollectionID: 2,
 			Schema: &schemapb.CollectionSchema{
+				Version: 3,
 				Fields: []*schemapb.FieldSchema{
 					{
 						FieldID:      100,
@@ -213,7 +214,11 @@ func TestImportUtil_NewImportTasks(t *testing.T) {
 		id := rand.Int63()
 		return id, id + n, nil
 	})
-	alloc.EXPECT().AllocID(mock.Anything).Return(rand.Int63(), nil)
+	var segmentID int64
+	alloc.EXPECT().AllocID(mock.Anything).RunAndReturn(func(context.Context) (int64, error) {
+		segmentID++
+		return segmentID, nil
+	})
 	alloc.EXPECT().AllocTimestamp(mock.Anything).Return(rand.Uint64(), nil)
 
 	catalog := mocks.NewDataCoordCatalog(t)
@@ -242,6 +247,9 @@ func TestImportUtil_NewImportTasks(t *testing.T) {
 	for _, task := range tasks {
 		segmentIDs := task.(*Task).GetSegmentIDs()
 		assert.Equal(t, 3, len(segmentIDs))
+		for _, id := range segmentIDs {
+			assert.Equal(t, job.GetSchema().GetVersion(), mt.GetSegment(t.Context(), id).GetSchemaVersion())
+		}
 	}
 }
 
@@ -1853,6 +1861,8 @@ func TestValidateImportFilePaths(t *testing.T) {
 		// The node-local cache subtree is at the storage root under
 		// storageType=local, so it is denied there.
 		{"local cache dir", "/var/lib/milvus/data", "/var/lib/milvus/data/cache/1/local_chunk/x", nil, true, "local"},
+		{"pkindex compaction scratch", "/var/lib/milvus/data", "/var/lib/milvus/data/pk_index/_compaction/batch.csv", nil, true, "local"},
+		{"former pkindex scratch is caller-owned", "/var/lib/milvus/data", "/var/lib/milvus/data/pkindex_compaction/batch.csv", nil, false, "local"},
 
 		// Everything segcore writes lives INSIDE that subtree, because its
 		// ChunkManager is initialized with pathutil.GetPath(LocalChunkPath, nodeID)

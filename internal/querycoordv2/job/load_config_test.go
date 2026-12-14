@@ -12,9 +12,9 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/metacache"
 	"github.com/milvus-io/milvus/internal/querycoordv2/meta"
-	"github.com/milvus-io/milvus/internal/querycoordv2/session"
 	ext "github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -34,7 +34,7 @@ func TestGenerateAlterLoadConfigMessageUsesControlChannelWithoutAckSyncUp(t *tes
 	require.NoError(t, err)
 	require.NotNil(t, msg)
 	assert.Empty(t, msg.BroadcastHeader().VChannels)
-	assert.False(t, msg.BroadcastHeader().AckSyncUp)
+	assert.Equal(t, message.BroadcastAckModeNone, msg.BroadcastHeader().AckMode)
 }
 
 // These two tests pin the reconciliation the load-placement seam upstream of
@@ -50,9 +50,19 @@ func replicaIn(id int64, collectionID int64, rgName string) *meta.Replica {
 	})
 }
 
+func TestGenerateAlterLoadConfigMessagePropagatesAllocationFailure(t *testing.T) {
+	req := &AlterLoadConfigRequest{
+		IDAllocator: func() (int64, error) { return 0, merr.ErrServiceNotReady },
+		Expected:    ExpectedLoadConfig{ExpectedReplicaNumber: map[string]int{"rg": 1}},
+	}
+	msg, err := GenerateAlterLoadConfigMessage(t.Context(), req)
+	require.ErrorIs(t, err, merr.ErrServiceNotReady)
+	require.Nil(t, msg)
+}
+
 func TestGenerateReplicasAllocatesNewIDWhenChangingGroup(t *testing.T) {
 	req := &AlterLoadConfigRequest{
-		Meta: meta.NewMeta(func() (int64, error) { return 99, nil }, nil, session.NewNodeManager(), metacache.NewMetaStore(nil)),
+		IDAllocator: func() (int64, error) { return 99, nil },
 		Current: CurrentLoadConfig{
 			Replicas: map[int64]*meta.Replica{1: replicaIn(1, 7, "rg_0")},
 		},
@@ -61,7 +71,7 @@ func TestGenerateReplicasAllocatesNewIDWhenChangingGroup(t *testing.T) {
 		},
 	}
 
-	got, err := req.generateReplicas(context.Background())
+	got, err := req.generateReplicas()
 	require.NoError(t, err)
 
 	require.Len(t, got, 1)
@@ -73,9 +83,8 @@ func TestGenerateReplicasAllocatesNewIDWhenChangingGroup(t *testing.T) {
 // rg_1 gets a newly allocated one, so the record describes a placement that
 // grew rather than one that moved.
 func TestGenerateReplicasAddsWhenEveryResourceGroupIsNamed(t *testing.T) {
-	m := meta.NewMeta(func() (int64, error) { return 99, nil }, nil, session.NewNodeManager(), metacache.NewMetaStore(nil))
 	req := &AlterLoadConfigRequest{
-		Meta: m,
+		IDAllocator: func() (int64, error) { return 99, nil },
 		Current: CurrentLoadConfig{
 			Replicas: map[int64]*meta.Replica{1: replicaIn(1, 7, "rg_0")},
 		},
@@ -84,7 +93,7 @@ func TestGenerateReplicasAddsWhenEveryResourceGroupIsNamed(t *testing.T) {
 		},
 	}
 
-	got, err := req.generateReplicas(context.Background())
+	got, err := req.generateReplicas()
 	require.NoError(t, err)
 
 	require.Len(t, got, 2)

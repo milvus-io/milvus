@@ -25,9 +25,10 @@ func TestQueryRuntimeAdvanceRejectsNonMonotonicWatermark(t *testing.T) {
 	})
 }
 
-func TestQueryRuntimeCloseRejectsLiveEvents(t *testing.T) {
+func TestClosedQueryRuntimeRejectsInitializationAndLiveEvents(t *testing.T) {
 	runtime := NewQueryRuntime(&recordingModule{})
 	runtime.Close()
+	require.ErrorIs(t, runtime.Initialize(t.Context(), walview.VChannelWALView{}), context.Canceled)
 	require.False(t, runtime.ObserveEvent(context.Background(), walview.VChannelResourceEvent{}))
 }
 
@@ -224,4 +225,55 @@ func TestQueryRuntimeBarrierFollowsObservedEvents(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	require.ErrorIs(t, captured.ResourceEventBarrier(ctx), context.Canceled)
+}
+
+func TestPrepareQueryViewStreamingVersion(t *testing.T) {
+	runtime := NewQueryRuntime(&recordingModule{})
+	defer runtime.Close()
+	require.NoError(t, (*QueryRuntime)(nil).PrepareQueryView(t.Context()))
+	require.ErrorIs(t, runtime.PrepareQueryViewForVersion(t.Context(), 42), context.Canceled)
+	var versions []int64
+	view := testWALView(1, "ch", qviews.DataVersion{})
+	view.SyncShardAssignments = func(_ context.Context, version int64, _ func(walview.VChannelResourceEvent) bool) error {
+		versions = append(versions, version)
+		return nil
+	}
+	require.NoError(t, runtime.Initialize(t.Context(), view))
+	require.NoError(t, runtime.PrepareQueryView(t.Context()))
+	require.NoError(t, runtime.PrepareQueryViewForVersion(t.Context(), 42))
+	require.Equal(t, []int64{0, 42}, versions)
+}
+
+func TestQueryRuntimeCancelBlockedObserver(t *testing.T) {
+	runtime := NewQueryRuntime(&recordingModule{})
+	defer runtime.Close()
+	runtime.pendingLimit = 1
+	event := walview.VChannelResourceEvent{QueryBarrier: &walview.QueryBarrierEvent{TimeTick: 1}}
+	require.True(t, runtime.ObserveEvent(t.Context(), event))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	accepted := make(chan bool, 1)
+	go func() { accepted <- runtime.ObserveEvent(ctx, event) }()
+	select {
+	case <-accepted:
+		t.Fatal("full queue accepted an event")
+	case <-time.After(20 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case ok := <-accepted:
+		require.False(t, ok)
+	case <-time.After(time.Second):
+		t.Fatal("canceled observer is still waiting")
+	}
+	require.Len(t, runtime.pending, 1)
+}
+
+func TestCanceledInitializationLeavesRuntimeUnprepared(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	runtime := NewQueryRuntime()
+	defer runtime.Close()
+	require.ErrorIs(t, runtime.Initialize(ctx, walview.VChannelWALView{}), context.Canceled)
+	require.ErrorIs(t, runtime.PrepareQueryViewForVersion(t.Context(), 10), context.Canceled)
 }

@@ -33,7 +33,6 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/pkg/v3/common"
-	"github.com/milvus-io/milvus/pkg/v3/mq/msgstream"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -48,42 +47,6 @@ func TestCheckTimeTickLagExceededUsesConnectedDataNodeMetrics(t *testing.T) {
 		Return([]metricsinfo.DataNodeInfos{}, nil).Once()
 
 	require.NoError(t, CheckTimeTickLagExceeded(context.Background(), mixCoord, time.Second))
-}
-
-func Test_EncodeMsgPositions(t *testing.T) {
-	mp := &msgstream.MsgPosition{
-		ChannelName: "test",
-		MsgID:       []byte{1, 2, 3},
-	}
-
-	str, err := EncodeMsgPositions([]*msgstream.MsgPosition{})
-	assert.Empty(t, str)
-	assert.NoError(t, err)
-
-	mps := []*msgstream.MsgPosition{mp}
-	str, err = EncodeMsgPositions(mps)
-	assert.NotEmpty(t, str)
-	assert.NoError(t, err)
-}
-
-func Test_DecodeMsgPositions(t *testing.T) {
-	mp := &msgstream.MsgPosition{
-		ChannelName: "test",
-		MsgID:       []byte{1, 2, 3},
-	}
-
-	str, err := EncodeMsgPositions([]*msgstream.MsgPosition{mp})
-	assert.NoError(t, err)
-
-	mpOut := make([]*msgstream.MsgPosition, 1)
-	err = DecodeMsgPositions(str, &mpOut)
-	assert.NoError(t, err)
-
-	err = DecodeMsgPositions("", &mpOut)
-	assert.NoError(t, err)
-
-	err = DecodeMsgPositions("null", &mpOut)
-	assert.NoError(t, err)
 }
 
 func Test_getTravelTs(t *testing.T) {

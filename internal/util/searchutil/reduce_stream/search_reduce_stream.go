@@ -186,10 +186,7 @@ func decodeChunk(chunk *internalpb.SearchResults, nq, topK int64) (*schemapb.Sea
 	if data.GetTopK() != topK {
 		return nil, merr.WrapErrServiceInternalMsg("Search Chunk data topK %d does not match request topK %d", data.GetTopK(), topK)
 	}
-	if len(data.GetTopks()) != int(nq) {
-		return nil, merr.WrapErrServiceInternalMsg("Search Chunk has %d per-query hit counts, expected %d", len(data.GetTopks()), nq)
-	}
-	return data, nil
+	return reduce.NormalizeSearchResultTopks(data, nq)
 }
 
 // SplitSearchResult splits one complete Search result into query-major Chunks.

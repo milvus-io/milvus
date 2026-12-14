@@ -202,9 +202,6 @@ type ProxyComponent interface {
 	// `mixCoord` is a client of mix coordinator.
 	SetMixCoordClient(rootCoord MixCoordClient)
 
-	// SetQueryNodeCreator set QueryNode client creator func for Proxy
-	SetQueryNodeCreator(func(ctx context.Context, addr string, nodeID int64) (QueryNodeClient, error))
-
 	// GetRateLimiter returns the rateLimiter in Proxy
 	GetRateLimiter() (Limiter, error)
 

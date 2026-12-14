@@ -12,9 +12,8 @@ Persists WAL consumer state to the catalog (etcd) and object storage. The author
 
 ## Recovery Flow
 
-Recovery magic 2 commits the global recovery checkpoint, segment assignments and aligned collection schemas.
-After legacy-format migration and metadata validation, before module creation
-and WAL replay, older checkpoints fetch each active collection through
+Magic 2 identifies a confirmed global recovery checkpoint. Each migrated VChannel and segment assignment also carries its own recovery version.
+During legacy migration, the writer validates component metadata and fetches each active collection with a legacy VChannel record through
 `DescribeCollectionInternal`. The last retained NORMAL schema with the same
 SchemaVersion is replaced with an owned copy of the complete Coord schema,
 including fields, functions, TTL and the field-ID watermark;
@@ -22,8 +21,7 @@ including fields, functions, TTL and the field-ID watermark;
 timestamps are retained. If no matching version exists, history is unchanged;
 WAL replay supplies newer versions. This directly repairs schema
 updates that older nodes missed, including legacy property-only TTL changes.
-The writer saves aligned schemas and reconciled assignments before publishing
-magic 2. All readers of this format follow durable WAL links. Fresh PChannels
+The writer saves aligned schemas, unfinished assignments and tombstones for retired original segments before replay. When opening from v1, the fenced writer appends a PChannel-local, unreplicable FlushAll before its startup RecoveryBarrier. Replay closes old growing allocations and schedules pending L1, L0 and WALSummary work even on an idle channel. The resulting allocation snapshot excludes those closing segments. This FlushAll uses no coordinator broadcast. Normal persistence publishes magic 2 at the first confirmed WAL prefix and removes the inclusive migration seek atomically. All readers of this format follow durable WAL links. Fresh PChannels
 initialize at magic 2. See [AlterWAL](../../../design-docs/design_docs/wal/alter-wal.md).
 
 This upgrade uses an ordinary Describe snapshot, without an additional
@@ -49,16 +47,16 @@ filter runs after ordering and transaction assembly; raw transaction fragments
 before the checkpoint remain available to assemble commits beyond it. The exact
 RecoveryBarrier is still recognized independently of this observation filter.
 
-Legacy DataCoord seek timestamps are inclusive replay positions, not completed
-prefixes. Migration preserves the safe physical MessageID but publishes the
-final V2 checkpoint with TimeTick zero. Replay therefore includes the legacy
-boundary, even if the process restarts immediately after migration commits.
-Component checkpoints and the independent control frontier retain their existing
-values and provide deduplication. If publication spans multiple transactions, the writer retains the inclusive
-seek in the PChannel catalog key `legacy-replay-anchor` before deleting any
-allocation that will be recreated by replay. The V1 checkpoint keeps its original
-position. A retry caps its new seek at the saved anchor. The final transaction
-publishes V2 and removes the anchor together. The single writer opens its scanner from the published position.
+The legacy DataCoord seek is inclusive. Before changing component records the
+writer saves its physical position in the PChannel catalog key
+`legacy-replay-anchor`. Only the writer's private replay cursor starts with a
+zero TimeTick, so it consumes the boundary record. Component checkpoints and
+the independent control frontier provide deduplication. The cluster still sees
+the original v1 checkpoint. If the writer stops after appending FlushAll, the
+next v1 attempt may append another one. Replay preserves the first closing
+boundary of each segment and skips segments whose final commit completed.
+Normal persistence publishes the acknowledged v2 checkpoint and removes the
+anchor atomically. RO and client appends wait for that commit.
 
 WAL append cancellation ends the writer lifecycle and requires this recovery flow
 before writes resume. It does not prove that the interrupted record was absent.

@@ -21,13 +21,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
 	"github.com/milvus-io/milvus/internal/dataview"
+	kvcatalog "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 )
 
 // seedStagedInspectorMeta builds a meta with one STAGED group whose member
@@ -35,6 +40,10 @@ import (
 // default config (no index on the collection, no text/JSON stats). The member
 // can be mutated via opts to force a specific not-ready condition.
 func seedStagedInspectorMeta(t *testing.T, memberOpts ...func(*meta.SegmentInfo)) (*meta.Meta, *model.SegmentChangeGroup) {
+	return seedStagedInspectorGroup(t, nil, memberOpts...)
+}
+
+func seedStagedInspectorGroup(t *testing.T, configure func(*model.SegmentChangeGroup), memberOpts ...func(*meta.SegmentInfo)) (*meta.Meta, *model.SegmentChangeGroup) {
 	t.Helper()
 	m, err := meta.NewMemoryMeta(t)
 	require.NoError(t, err)
@@ -55,6 +64,9 @@ func seedStagedInspectorMeta(t *testing.T, memberOpts ...func(*meta.SegmentInfo)
 	group := &model.SegmentChangeGroup{
 		GroupID: 1, Source: model.SegmentChangeSourceMixCompaction, CollectionID: 10, PartitionID: 100,
 		State: model.SegmentChangeStateStaged, NewSegmentIDs: []int64{1001}, CreateTS: time.Now().Unix(),
+	}
+	if configure != nil {
+		configure(group)
 	}
 	require.NoError(t, m.AddSegmentChangeGroup(ctx, group))
 	return m, group
@@ -197,11 +209,10 @@ func TestSegmentChangeInspector_NilMetaNoop(t *testing.T) {
 }
 
 func TestSegmentChangeInspector_CheckAllGroups(t *testing.T) {
-	m, group := seedStagedInspectorMeta(t)
+	m, _ := seedStagedInspectorMeta(t)
 	i := newSegmentChangeInspector(context.Background(), m, meta.NewMockAllocator(t))
 	i.checkAllGroups(context.Background())
-	require.Equal(t, model.SegmentChangeStateReady, m.GetSegmentChangeGroup(context.Background(), 10, 1).State)
-	_ = group
+	require.Equal(t, model.SegmentChangeStateCommitted, m.GetSegmentChangeGroup(context.Background(), 10, 1).State)
 }
 
 func TestSegmentChangeInspector_FailFastSkipsWaitingMembers(t *testing.T) {
@@ -265,4 +276,104 @@ func TestSegmentChangeInspector_UnconvergeableNoFootprint(t *testing.T) {
 	got := m.GetSegmentChangeGroup(ctx, 10, 1)
 	require.Equal(t, model.SegmentChangeStateFailed, got.State)
 	require.Contains(t, got.FailReason, "publish failed")
+}
+
+// Both intervals are deliberately long: publication after the fence arrives
+// must be driven by the committed metadata notification, not a timer.
+func TestSegmentChangeInspector_NotificationPublishesAfterWALFence(t *testing.T) {
+	setSegmentChangeTestParam(t, &Params.DataCoordCfg.TaskCheckInterval, "3600")
+	setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentChangeCheckInterval, "3600")
+	m, _ := seedStagedInspectorGroup(t, func(g *model.SegmentChangeGroup) {
+		g.Source = model.SegmentChangeSourceImportJob
+		g.SourceJobID = 1000
+		g.VChannel = "ch-1"
+		g.AwaitCommitFence = true
+	})
+	m.TakeSegmentChangeNotifications() // recovery must not depend on registration notifications
+	i := newSegmentChangeInspector(t.Context(), m, meta.NewMockAllocator(t))
+	i.Start()
+	defer i.Stop()
+	require.Eventually(t, func() bool { return m.GetSegmentChangeGroup(t.Context(), 10, 1).State == model.SegmentChangeStateReady }, 5*time.Second, time.Millisecond)
+	require.True(t, m.GetSegment(t.Context(), 1001).GetIsInvisible(), "READY cannot bypass a missing WAL fence")
+	g := m.GetSegmentChangeGroup(t.Context(), 10, 1)
+	g.CommitTS = 200
+	require.NoError(t, m.UpdateSegmentChangeGroup(t.Context(), g))
+	require.Eventually(t, func() bool {
+		return m.GetSegmentChangeGroup(t.Context(), 10, 1).State == model.SegmentChangeStateCommitted
+	}, 5*time.Second, time.Millisecond)
+	require.False(t, m.GetSegment(t.Context(), 1001).GetIsInvisible())
+}
+
+func TestSegmentChangeInspector_FailedReadyWriteCannotPublish(t *testing.T) {
+	m, _ := seedStagedInspectorMeta(t)
+	i := newSegmentChangeInspector(t.Context(), m, meta.NewMockAllocator(t))
+	failure := mockey.Mock((*kvcatalog.Catalog).Update).Return(context.DeadlineExceeded).Build()
+	defer failure.UnPatch()
+	i.checkGroup(t.Context(), 1)
+	require.Equal(t, model.SegmentChangeStateStaged, m.GetSegmentChangeGroup(t.Context(), 10, 1).State)
+	require.True(t, m.GetSegment(t.Context(), 1001).GetIsInvisible())
+}
+
+func TestSegmentChangeInspector_RetriesSnapshotProtectionWithoutFullScan(t *testing.T) {
+	setSegmentChangeTestParam(t, &Params.DataCoordCfg.TaskCheckInterval, "3600")
+	setSegmentChangeTestParam(t, &Params.DataCoordCfg.SegmentChangeCheckInterval, "1")
+	m, _ := seedStagedInspectorMeta(t)
+	protection := snapshot.CreateTestSnapshotMetaLoaded(t)
+	m.CompactionProtection = protection
+	protection.SetSnapshotPending(10)
+	i := newSegmentChangeInspector(t.Context(), m, meta.NewMockAllocator(t))
+	i.Start()
+	defer i.Stop()
+	require.Eventually(t, func() bool { return m.GetSegmentChangeGroup(t.Context(), 10, 1).State == model.SegmentChangeStateReady }, 5*time.Second, time.Millisecond)
+	require.True(t, m.GetSegment(t.Context(), 1001).GetIsInvisible())
+	protection.ClearSnapshotPending(10)
+	require.Eventually(t, func() bool {
+		return m.GetSegmentChangeGroup(t.Context(), 10, 1).State == model.SegmentChangeStateCommitted
+	}, 5*time.Second, time.Millisecond)
+}
+
+func TestSegmentChangeInspector_IndexCompletionWakesGroup(t *testing.T) {
+	setSegmentChangeTestParam(t, &Params.DataCoordCfg.MinSegmentNumRowsToEnableIndex, "1")
+	m, _ := seedStagedInspectorMeta(t)
+	im := newReadinessIndexMeta(10, map[int64]*model.Index{7: {CollectionID: 10, FieldID: 2, IndexID: 7}}, nil)
+	m.IndexCatalog = im
+	segmentIndex := &model.SegmentIndex{CollectionID: 10, PartitionID: 100, SegmentID: 1001, IndexID: 7, BuildID: 77, IndexState: commonpb.IndexState_InProgress}
+	require.NoError(t, im.AddSegmentIndex(t.Context(), segmentIndex))
+	i := newSegmentChangeInspector(t.Context(), m, meta.NewMockAllocator(t))
+	i.checkGroup(t.Context(), 1)
+	require.Equal(t, model.SegmentChangeStateStaged, m.GetSegmentChangeGroup(t.Context(), 10, 1).State)
+	m.TakeSegmentChangeNotifications()
+	task := index.NewIndexBuildTask(segmentIndex, 1, m, im, nil, nil, nil)
+	require.NoError(t, task.UpdateStateWithMeta(indexpb.JobState_JobStateFinished, ""))
+	i.checkNotifiedGroups(t.Context())
+	require.Equal(t, model.SegmentChangeStateCommitted, m.GetSegmentChangeGroup(t.Context(), 10, 1).State)
+}
+
+func TestSegmentChangeInspector_PredecessorCommitWakesReadySuccessor(t *testing.T) {
+	m, first := seedStagedInspectorGroup(t, func(g *model.SegmentChangeGroup) {
+		g.Source = model.SegmentChangeSourceImportJob
+		g.SourceJobID = 1000
+		g.VChannel = "ch-1"
+		g.AwaitCommitFence = true
+		g.CommitTS = 200
+	})
+	member := m.GetSegment(t.Context(), 1001).Clone()
+	member.ID = 1002
+	require.NoError(t, m.AddSegment(t.Context(), member))
+	second := first.Clone()
+	second.GroupID = 2
+	second.NewSegmentIDs = []int64{1002}
+	second.PreviousGroupID = first.GroupID
+	second.SubgroupOrdinal = 1
+	require.NoError(t, m.AddSegmentChangeGroup(t.Context(), second))
+	i := newSegmentChangeInspector(t.Context(), m, meta.NewMockAllocator(t))
+	i.checkGroup(t.Context(), 2)
+	require.Equal(t, model.SegmentChangeStateReady, m.GetSegmentChangeGroup(t.Context(), 10, 2).State)
+	require.True(t, m.GetSegment(t.Context(), 1002).GetIsInvisible())
+	m.TakeSegmentChangeNotifications()
+	i.checkGroup(t.Context(), 1)
+	require.Equal(t, model.SegmentChangeStateCommitted, m.GetSegmentChangeGroup(t.Context(), 10, 1).State)
+	// No timer or full scan: committing the predecessor must enqueue the child.
+	i.checkNotifiedGroups(t.Context())
+	require.Equal(t, model.SegmentChangeStateCommitted, m.GetSegmentChangeGroup(t.Context(), 10, 2).State)
 }

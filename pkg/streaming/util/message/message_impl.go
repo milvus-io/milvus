@@ -10,9 +10,10 @@ import (
 )
 
 type messageImpl struct {
-	insertOrUpsertProjectionCache *bodyCacheSlot
-	payload                       []byte
-	properties                    propertiesImpl
+	insertOrUpsertProjectionCache       *bodyCacheSlot
+	wirePayload, headerBytes, bodyBytes []byte
+	framed, sharedWire                  bool
+	properties                          propertiesImpl
 }
 
 // MessageType returns the type of message.
@@ -58,14 +59,17 @@ func (m *messageImpl) decodePayload(ctx context.Context) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if err := ValidateMessageFrame(m); err != nil {
+		return nil, err
+	}
 	ch, err := m.decodeCipherHeader()
 	if err != nil {
 		return nil, err
 	}
 	if ch != nil {
-		return decryptPayloadWithRetry(ctx, ch.EzId, ch.CollectionId, ch.SafeKey, m.payload)
+		return decryptPayloadWithRetry(ctx, ch.EzId, ch.CollectionId, ch.SafeKey, m.bodyBytes)
 	}
-	return m.payload, nil
+	return m.bodyBytes, nil
 }
 
 // Properties returns the message properties.
@@ -90,8 +94,9 @@ func (m *messageImpl) IsPChannelLevel() bool {
 
 // IntoMessageProto converts the message to a protobuf message.
 func (m *messageImpl) IntoMessageProto() *messagespb.Message {
+	m.wirePayload = m.serializedPayload()
 	return &messagespb.Message{
-		Payload:    m.payload,
+		Payload:    m.wirePayload,
 		Properties: m.properties.ToRawMap(),
 	}
 }
@@ -100,10 +105,10 @@ func (m *messageImpl) IntoMessageProto() *messagespb.Message {
 func (m *messageImpl) EstimateSize() int {
 	if ch := m.cipherHeader(); ch != nil {
 		// if it's a cipher message, we need to estimate the size of payload before encryption.
-		return int(ch.PayloadBytes) + m.properties.EstimateSize()
+		return int(ch.PayloadBytes) + m.wireSize() - len(m.bodyBytes) + m.properties.EstimateSize()
 	}
 	// TODO: more accurate size estimation.
-	return len(m.payload) + m.properties.EstimateSize()
+	return m.wireSize() + m.properties.EstimateSize()
 }
 
 // WithBarrierTimeTick sets the barrier time tick of current message.
@@ -264,15 +269,11 @@ func (m *messageImpl) OverwriteBroadcastHeader(id uint64, rks ...ResourceKey) Br
 
 // IntoImmutableMessage converts current message to immutable message.
 func (m *messageImpl) IntoImmutableMessage(id MessageID) ImmutableMessage {
-	// payload and id is always immutable, so we only clone the prop here is ok.
-	prop := m.properties.Clone()
+	m.sharedWire = true
 	return &immutableMessageImpl{
-		id:        id,
-		bodyCache: newBodyCacheSlot(),
-		messageImpl: messageImpl{
-			payload:    m.payload,
-			properties: prop,
-		},
+		id:          id,
+		bodyCache:   newBodyCacheSlot(),
+		messageImpl: m.cloneParts(),
 	}
 }
 
@@ -416,9 +417,10 @@ func (m *messageImpl) SplitIntoMutableMessage() []MutableMessage {
 
 	vchannelExist := make(map[string]struct{}, len(vchannels))
 	msgs := make([]MutableMessage, 0, len(vchannels))
+	wire := m.serializedPayload()
 	for _, vchannel := range vchannels {
-		newPayload := make([]byte, len(m.payload))
-		copy(newPayload, m.payload)
+		newPayload := make([]byte, len(wire))
+		copy(newPayload, wire)
 
 		newProperties := make(propertiesImpl, len(m.properties))
 		for key, val := range m.properties {
@@ -428,10 +430,7 @@ func (m *messageImpl) SplitIntoMutableMessage() []MutableMessage {
 		if _, ok := vchannelExist[vchannel]; ok {
 			panic("there's a bug in the message codes, duplicate vchannel in broadcast message")
 		}
-		msgs = append(msgs, &messageImpl{
-			payload:    newPayload,
-			properties: newProperties,
-		})
+		msgs = append(msgs, NewMutableMessageBeforeAppend(newPayload, newProperties))
 		vchannelExist[vchannel] = struct{}{}
 	}
 	return msgs
@@ -442,11 +441,10 @@ func CloneMutableMessage(msg MutableMessage) MutableMessage {
 	if msg == nil {
 		return nil
 	}
-	inner := msg.(*messageImpl)
-	return &messageImpl{
-		payload:    inner.payload,
-		properties: inner.properties.Clone(),
-	}
+	inner := messageParts(msg)
+	inner.sharedWire = true
+	clone := inner.cloneParts()
+	return &clone
 }
 
 type immutableMessageImpl struct {
@@ -496,12 +494,9 @@ func (m *immutableMessageImpl) cloneForTxnBody(timetick uint64, LastConfirmedMes
 func (m *immutableMessageImpl) clone() *immutableMessageImpl {
 	// payload and message id is always immutable, so we only clone the prop here is ok.
 	return &immutableMessageImpl{
-		id:        m.id,
-		bodyCache: m.bodyCache,
-		messageImpl: messageImpl{
-			payload:    m.payload,
-			properties: m.properties.Clone(),
-		},
+		id:          m.id,
+		bodyCache:   m.bodyCache,
+		messageImpl: m.cloneParts(),
 	}
 }
 
@@ -522,7 +517,7 @@ func (m *immutableMessageImpl) overwriteLastConfirmedMessageID(id MessageID) {
 func (m *immutableMessageImpl) IntoImmutableMessageProto() *commonpb.ImmutableMessage {
 	return &commonpb.ImmutableMessage{
 		Id:         m.id.IntoProto(),
-		Payload:    m.payload,
+		Payload:    m.serializedPayload(),
 		Properties: m.properties.ToRawMap(),
 	}
 }
@@ -537,10 +532,8 @@ func (m *immutableMessageImpl) IntoBroadcastMutableMessage() BroadcastMutableMes
 	if !m.properties.Exist(messageBroadcastHeader) {
 		panic("the message is not generated by broadcast message")
 	}
-	return &messageImpl{
-		payload:    m.payload,
-		properties: m.properties.Clone(),
-	}
+	clone := m.cloneParts()
+	return &clone
 }
 
 // immutableTxnMessageImpl is a immutable transaction message.
@@ -583,4 +576,9 @@ func (m *immutableTxnMessageImpl) Commit() ImmutableMessage {
 // Size returns the number of messages in the transaction message.
 func (m *immutableTxnMessageImpl) Size() int {
 	return len(m.messages)
+}
+
+// IntoMessageProto can be called concurrently by WAB readers.
+func (m *immutableMessageImpl) IntoMessageProto() *messagespb.Message {
+	return &messagespb.Message{Payload: m.serializedPayload(), Properties: m.properties.ToRawMap()}
 }

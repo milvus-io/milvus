@@ -2,6 +2,8 @@ package utility
 
 import (
 	"container/heap"
+	"maps"
+	"slices"
 	"sync"
 
 	"google.golang.org/protobuf/proto"
@@ -51,6 +53,14 @@ func NewTxnTombstones() *TxnTombstones {
 	return &TxnTombstones{entries: make(map[txnTombstoneKey]*TxnTombstone)}
 }
 
+// Snapshot hands a writer its own retention window at the recovery barrier.
+// Add and Get clone results, so only the map and eviction heap need copying.
+func (t *TxnTombstones) Snapshot() *TxnTombstones {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return &TxnTombstones{entries: maps.Clone(t.entries), oldest: slices.Clone(t.oldest), timeTick: t.timeTick}
+}
+
 // Add publishes an immutable copy. Repeated commits never renew retention.
 func (t *TxnTombstones) Add(result *TxnTombstone) {
 	t.mu.Lock()
@@ -97,9 +107,8 @@ func (t *TxnTombstones) advance(timeTick uint64) {
 	}
 }
 
-// Observe reconstructs native Commit results only from complete transactions
-// seen during startup. CDC retains its own source-checkpoint deduplication.
-// Results before the replay floor are deliberately outside this best-effort cache.
+// Observe reconstructs native Commit results from complete WAL transactions.
+// CDC retains its own source-checkpoint deduplication.
 func (t *TxnTombstones) Observe(msg message.ImmutableMessage) {
 	t.Advance(msg.TimeTick())
 	transaction, ok := msg.(message.ImmutableTxnMessage)

@@ -568,7 +568,7 @@ func TestUpsertPackingDeleteQuota(t *testing.T) {
 					wire := &message.UpsertMessageBody{}
 					// Inspect compaction before normalization for the plaintext case.
 					if !encrypted {
-						require.NoError(t, proto.Unmarshal(unlimited[0].IntoMessageProto().Payload, wire))
+						require.NoError(t, proto.Unmarshal(unlimited[0].Payload(), wire))
 						require.NotNil(t, wire.DeleteEffects[0].GetAllInsertedKeys())
 					}
 					firstTwo, err := idsByOffsets(keys, []int{0, 1})

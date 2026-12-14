@@ -345,15 +345,18 @@ func TestFetchFieldsDataOperatorArrowCompatibility(t *testing.T) {
 }
 
 func TestFetchFieldsAsRecordReleasesLocalPins(t *testing.T) {
-	local, failed := &LocalSegment{}, &LocalSegment{}
-	sn := &viewQueryGrowingSegment{}
+	// The mocked native fill receives a valid handle after pinning.
+	native := struct{ segcore.CSegment }{}
+	local, failed := &LocalSegment{csegment: native}, &LocalSegment{}
+	sn := &viewQueryGrowingSegment{csegment: native}
 	for _, tc := range []struct {
 		name                         string
 		segments                     []Segment
 		wantPin, wantUnpin, wantFill int
 	}{
 		{"sn", []Segment{sn}, 0, 0, 1},
-		{"sealed_read_state", []Segment{&sealedReadState{}}, 0, 0, 1},
+		{"sealed_read_state", []Segment{&sealedReadState{native: native}}, 0, 0, 1},
+		{"missing_read_state", []Segment{&sealedReadState{}}, 0, 0, 0},
 		{"mixed_fill_failure", []Segment{sn, local}, 1, 1, 1},
 		{"partial_pin_failure", []Segment{local, sn, failed}, 2, 1, 0},
 		{"unsupported_segment", []Segment{local, nil}, 1, 1, 0},

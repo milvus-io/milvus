@@ -193,7 +193,7 @@ func TestFastAckResolvesCallbackOutsideTaskLock(t *testing.T) {
 	commitMsg := message.NewTruncateCollectionMessageBuilderV2().
 		WithHeader(&message.TruncateCollectionMessageHeader{CollectionId: 10}).
 		WithBody(&message.TruncateCollectionMessageBody{}).
-		WithBroadcast([]string{"v1"}).
+		WithBroadcast([]string{"v1"}, message.OptBuildBroadcastAckMode(message.BroadcastAckModeNone)).
 		MustBuildBroadcast().
 		WithBroadcastID(104)
 	task := newBroadcastTaskFromBroadcastMessage(commitMsg, metrics, ackScheduler)
@@ -236,23 +236,27 @@ func TestFastAckWithAckSyncUpDoesNotWaitForCallback(t *testing.T) {
 	registry.ResetRegistration()
 	paramtable.Init()
 
-	metrics := newBroadcasterMetrics()
-	ackScheduler := newAckCallbackScheduler(mlog.With())
-	dropMsg := message.NewTruncateCollectionMessageBuilderV2().
-		WithHeader(&message.TruncateCollectionMessageHeader{}).
-		WithBody(&message.TruncateCollectionMessageBody{}).
-		WithBroadcast([]string{"v1"}, message.OptBuildBroadcastAckSyncUp()).
-		MustBuildBroadcast().
-		WithBroadcastID(105)
-	task := newBroadcastTaskFromBroadcastMessage(dropMsg, metrics, ackScheduler)
+	for _, mode := range []message.BroadcastAckMode{message.BroadcastAckModeSyncUp, message.BroadcastAckModeBarrier} {
+		t.Run(mode.String(), func(t *testing.T) {
+			metrics := newBroadcasterMetrics()
+			ackScheduler := newAckCallbackScheduler(mlog.With())
+			dropMsg := message.NewTruncateCollectionMessageBuilderV2().
+				WithHeader(&message.TruncateCollectionMessageHeader{}).
+				WithBody(&message.TruncateCollectionMessageBody{}).
+				WithBroadcast([]string{"v1"}, message.OptBuildBroadcastAckMode(mode)).
+				MustBuildBroadcast().
+				WithBroadcastID(105)
+			task := newBroadcastTaskFromBroadcastMessage(dropMsg, metrics, ackScheduler)
 
-	done := make(chan error, 1)
-	go func() { done <- task.FastAck(context.Background(), nil) }()
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(time.Second):
-		t.Fatal("AckSyncUp FastAck waited for an ack-once callback it must not use")
+			done := make(chan error, 1)
+			go func() { done <- task.FastAck(context.Background(), nil) }()
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case <-time.After(time.Second):
+				t.Fatal("FastAck waited for an ack-once callback it must not use")
+			}
+		})
 	}
 }
 

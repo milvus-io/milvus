@@ -89,23 +89,12 @@ func extractPKsFromCASInsertWithContext(
 ) (primarykey.Keys, casInsertScope, string, error) {
 	switch msg.MessageType() {
 	case message.MessageTypeUpsert:
-		header, err := message.ReadInsertOrUpsertHeader(msg)
-		if err != nil {
-			return primarykey.Keys{}, casInsertScope{}, "", status.RowWriteDecodeError(ctx, err)
-		}
-		body, err := message.ReadInsertOrUpsertProjection(ctx, msg)
-		if err != nil {
-			return primarykey.Keys{}, casInsertScope{}, "", status.RowWriteDecodeError(ctx, err)
-		}
-		keys, err := extractPKsFromInsertOrUpsertProjection(header, body, descriptorGetter)
+		write, err := extractCASUpsert(ctx, msg, descriptorGetter)
 		if err != nil {
 			return primarykey.Keys{}, casInsertScope{}, "", err
 		}
-		encoded, err := message.EncodeProto(body.GetPartialUpdateCas())
-		if body.GetPartialUpdateCas() == nil {
-			return primarykey.Keys{}, casInsertScope{}, "", status.NewUnrecoverableError("partial update CAS proof is missing")
-		}
-		return keys, casInsertScope{collectionID: header.GetCollectionId(), schemaVersion: header.GetSchemaVersion()}, encoded, err
+		encoded, err := message.EncodeProto(write.proof)
+		return write.pks, write.scope, encoded, err
 	case message.MessageTypeInsert:
 		if msg.Version() == message.VersionV2 {
 			return primarykey.Keys{}, casInsertScope{}, "", status.NewUnrecoverableError("Insert V2 has no partial update CAS proof")

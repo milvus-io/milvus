@@ -17,6 +17,7 @@
 #include <string_view>
 #include <unordered_map>
 
+#include "common/FieldMeta.h"
 #include "common/type_c.h"
 #include "milvus-storage/column_groups.h"
 #include "milvus-storage/ffi_c.h"
@@ -118,6 +119,23 @@ std::shared_ptr<milvus_storage::api::Manifest>
 GetLoonManifest(
     const std::string& path,
     const std::shared_ptr<const milvus_storage::api::Properties>& properties);
+
+inline constexpr const char* kExternalStructBindingsStatKey =
+    "external.struct_bindings";
+
+struct ExternalStructBindings {
+    std::unordered_map<int64_t, std::string> field_bindings;
+};
+
+std::shared_ptr<const ExternalStructBindings>
+ReadExternalStructBindings(const milvus_storage::api::Manifest& manifest);
+std::shared_ptr<const ExternalStructBindings>
+ReadExternalStructBindings(const LoonManifest& manifest);
+
+bool
+IsOrdinaryExternalStructChildBound(const milvus::FieldMeta& field,
+                                   bool ordinary_child,
+                                   const ExternalStructBindings* bindings);
 
 // Immutable source-to-target column bindings persisted by milvus-table.
 struct MilvusTableFieldIdMapping {

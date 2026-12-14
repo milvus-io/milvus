@@ -78,6 +78,7 @@ func newSegmentView(
 // entries and Statistics owned by the SegmentView, as on the flush path.
 func cloneSegmentMetaState(meta *streamingpb.SegmentAssignmentMeta) *streamingpb.SegmentAssignmentMeta {
 	cloned := &streamingpb.SegmentAssignmentMeta{
+		RecoveryVersion:     meta.RecoveryVersion,
 		CollectionId:        meta.CollectionId,
 		PartitionId:         meta.PartitionId,
 		SegmentId:           meta.SegmentId,
@@ -121,7 +122,7 @@ func shouldRetryRecoveredFinalCommit(meta *streamingpb.SegmentAssignmentMeta) bo
 }
 
 func newSegmentViewFromCreateSegmentMessage(msg message.ImmutableCreateSegmentMessageV2, schema *schemapb.CollectionSchema, configs ...runtimeConfig) *SegmentView {
-	meta := newSegmentAssignmentMetaFromCreateSegmentMessage(msg)
+	meta := NewSegmentAssignmentMetaFromCreateSegmentMessage(msg)
 	// Older CreateSegment messages did not carry an encoding version. Preserve
 	// the schema selected by the WAL timetick in the first durable snapshot so
 	// subsequent native recovery does not reinterpret an absent version as zero.
@@ -142,10 +143,11 @@ func NewSegmentViewFromCreateSegmentMessageWithConfig(msg message.ImmutableCreat
 	return newSegmentViewFromCreateSegmentMessage(msg, schema, runtimeConfigFromViewConfig(config))
 }
 
-func newSegmentAssignmentMetaFromCreateSegmentMessage(msg message.ImmutableCreateSegmentMessageV2) *streamingpb.SegmentAssignmentMeta {
+func NewSegmentAssignmentMetaFromCreateSegmentMessage(msg message.ImmutableCreateSegmentMessageV2) *streamingpb.SegmentAssignmentMeta {
 	header := msg.Header()
 	now := tsoutil.PhysicalTime(msg.TimeTick()).Unix()
 	return &streamingpb.SegmentAssignmentMeta{
+		RecoveryVersion:    streamingpb.RecoveryMagicRecoveryStorageV2,
 		CollectionId:       header.CollectionId,
 		PartitionId:        header.PartitionId,
 		SegmentId:          header.SegmentId,
@@ -195,6 +197,7 @@ type SegmentView struct {
 	// pendingDirtySnapshot is the stable in-flight catalog view returned by
 	// ConsumeDirtyAndGetSnapshot and cleared by MarkSnapshotPersisted.
 	pendingDirtySnapshot *streamingpb.SegmentAssignmentMeta
+	publicationChanged   chan struct{}
 
 	// lifecycle commits data-side segment state to the coordinator after object
 	// storage output is ready.
@@ -246,7 +249,8 @@ type SegmentView struct {
 func (s *SegmentView) Registered() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.durableMeta.GetCheckpointTimeTick() >= s.createSegmentTimeTick
+	return s.durableMeta.GetState() == streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_SEALED ||
+		s.durableMeta.GetCheckpointTimeTick() >= s.createSegmentTimeTick
 }
 
 func (s *SegmentView) ID() int64 {
@@ -294,14 +298,14 @@ func (s *SegmentView) shouldObserveLocked(timetick uint64) bool {
 // shouldObserveCreateSegmentLocked filters a create segment message for an
 // already-tracked view: the message must be a new observation (the WAL
 // delivers in timetick order, so anything at or below the observation
-// watermark is a duplicate delivery) and the segment must still be live (a
-// tombstoned segment no longer accepts any create observation). An
+// watermark is a duplicate delivery) and the allocation must still be
+// growing. An inherited sealed segment is already registered in DataCoord. An
 // unrecoverable segment does not reject here: the entry points poison the
 // incoming message instead (see ObserveCreateSegmentMessageV2), so this
 // predicate stays a pure lifecycle/watermark test.
 func (s *SegmentView) shouldObserveCreateSegmentLocked(timetick uint64) bool {
 	return s.closingTimeTick == 0 && timetick > s.meta.GetCheckpointTimeTick() &&
-		s.meta.GetState() != streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_TOMBSTONED
+		s.meta.GetState() == streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_GROWING
 }
 
 // shouldObserveInsertLocked filters an insert batch for the pending buffer:
@@ -603,6 +607,32 @@ func (info *SegmentView) MarkSnapshotPersisted(snapshot *streamingpb.SegmentAssi
 		info.pendingDirtySnapshot = nil
 	}
 	info.dirty = !proto.Equal(info.durableMeta, snapshot)
+	if info.publicationChanged != nil && finalCommitDoneFromMeta(snapshot) {
+		close(info.publicationChanged)
+		info.publicationChanged = nil
+	}
+}
+
+// PublicationWait captures a final commit already in flight for this View.
+// A later Flush cannot have published into an already allocated DataView.
+func (s *SegmentView) PublicationWait(required int64) (<-chan struct{}, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if (s.closingTimeTick == 0 && !s.finalCommitDone.Load()) || s.meta.GetSealedAtDataVersion().GetStreamingVersion() > required {
+		return nil, nil
+	}
+	if s.finalCommitDone.Load() && !s.dirty && s.pendingDirtySnapshot == nil {
+		return nil, nil
+	}
+	if !s.finalCommitDone.Load() {
+		if err := s.unrecoverableErr(); err != nil {
+			return nil, err
+		}
+	}
+	if s.publicationChanged == nil {
+		s.publicationChanged = make(chan struct{})
+	}
+	return s.publicationChanged, nil
 }
 
 // NotifyDataUpdated reports data changes to the owning module. Must not be
@@ -681,9 +711,10 @@ func (info *SegmentView) ResumePendingRecovery() {
 	// Legacy allocation metadata can retire before the flusher finishes. Keep
 	// the recovered view sealed while replay fills its missing tail; only the
 	// recovery barrier may submit the final commit without another WAL Flush.
-	if info.meta.GetState() == streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_SEALED {
+	if info.meta.GetState() == streamingpb.SegmentAssignmentState_SEGMENT_ASSIGNMENT_STATE_SEALED &&
+		info.closingTimeTick == 0 && info.meta.GetCheckpointTimeTick() != 0 {
 		info.closingTimeTick = info.meta.GetCheckpointTimeTick()
-		if info.newCommitL1SegmentTaskLocked(info.meta.GetCheckpointTimeTick()) != nil {
+		if info.newCommitL1SegmentTaskLocked(info.closingTimeTick) != nil {
 			info.maybeSubmitNextLocked()
 		}
 	}

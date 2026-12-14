@@ -141,9 +141,9 @@ func (_c *MockShardManager_AssignSegment_Call) RunAndReturn(run func(*shards.Ass
 	return _c
 }
 
-// AssignSegments provides a mock function with given fields: requests, beforeCommit
-func (_m *MockShardManager) AssignSegments(requests []*shards.AssignSegmentRequest, beforeCommit func([]int64) error) ([]*shards.AssignSegmentResult, error) {
-	ret := _m.Called(requests, beforeCommit)
+// AssignSegments provides a mock function with given fields: requests
+func (_m *MockShardManager) AssignSegments(requests []*shards.AssignSegmentRequest) ([]*shards.AssignSegmentResult, error) {
+	ret := _m.Called(requests)
 
 	if len(ret) == 0 {
 		panic("no return value specified for AssignSegments")
@@ -151,19 +151,19 @@ func (_m *MockShardManager) AssignSegments(requests []*shards.AssignSegmentReque
 
 	var r0 []*shards.AssignSegmentResult
 	var r1 error
-	if rf, ok := ret.Get(0).(func([]*shards.AssignSegmentRequest, func([]int64) error) ([]*shards.AssignSegmentResult, error)); ok {
-		return rf(requests, beforeCommit)
+	if rf, ok := ret.Get(0).(func([]*shards.AssignSegmentRequest) ([]*shards.AssignSegmentResult, error)); ok {
+		return rf(requests)
 	}
-	if rf, ok := ret.Get(0).(func([]*shards.AssignSegmentRequest, func([]int64) error) []*shards.AssignSegmentResult); ok {
-		r0 = rf(requests, beforeCommit)
+	if rf, ok := ret.Get(0).(func([]*shards.AssignSegmentRequest) []*shards.AssignSegmentResult); ok {
+		r0 = rf(requests)
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).([]*shards.AssignSegmentResult)
 		}
 	}
 
-	if rf, ok := ret.Get(1).(func([]*shards.AssignSegmentRequest, func([]int64) error) error); ok {
-		r1 = rf(requests, beforeCommit)
+	if rf, ok := ret.Get(1).(func([]*shards.AssignSegmentRequest) error); ok {
+		r1 = rf(requests)
 	} else {
 		r1 = ret.Error(1)
 	}
@@ -178,14 +178,13 @@ type MockShardManager_AssignSegments_Call struct {
 
 // AssignSegments is a helper method to define mock.On call
 //   - requests []*shards.AssignSegmentRequest
-//   - beforeCommit func([]int64) error
-func (_e *MockShardManager_Expecter) AssignSegments(requests interface{}, beforeCommit interface{}) *MockShardManager_AssignSegments_Call {
-	return &MockShardManager_AssignSegments_Call{Call: _e.mock.On("AssignSegments", requests, beforeCommit)}
+func (_e *MockShardManager_Expecter) AssignSegments(requests interface{}) *MockShardManager_AssignSegments_Call {
+	return &MockShardManager_AssignSegments_Call{Call: _e.mock.On("AssignSegments", requests)}
 }
 
-func (_c *MockShardManager_AssignSegments_Call) Run(run func(requests []*shards.AssignSegmentRequest, beforeCommit func([]int64) error)) *MockShardManager_AssignSegments_Call {
+func (_c *MockShardManager_AssignSegments_Call) Run(run func(requests []*shards.AssignSegmentRequest)) *MockShardManager_AssignSegments_Call {
 	_c.Call.Run(func(args mock.Arguments) {
-		run(args[0].([]*shards.AssignSegmentRequest), args[1].(func([]int64) error))
+		run(args[0].([]*shards.AssignSegmentRequest))
 	})
 	return _c
 }
@@ -195,7 +194,7 @@ func (_c *MockShardManager_AssignSegments_Call) Return(_a0 []*shards.AssignSegme
 	return _c
 }
 
-func (_c *MockShardManager_AssignSegments_Call) RunAndReturn(run func([]*shards.AssignSegmentRequest, func([]int64) error) ([]*shards.AssignSegmentResult, error)) *MockShardManager_AssignSegments_Call {
+func (_c *MockShardManager_AssignSegments_Call) RunAndReturn(run func([]*shards.AssignSegmentRequest) ([]*shards.AssignSegmentResult, error)) *MockShardManager_AssignSegments_Call {
 	_c.Call.Return(run)
 	return _c
 }

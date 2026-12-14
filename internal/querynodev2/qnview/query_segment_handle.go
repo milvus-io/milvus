@@ -11,6 +11,20 @@ type SealedSegmentHandle interface {
 	Release()
 }
 
+// SegmentReadIdentity identifies one immutable prepared read and its scoped
+// collection. It is comparable and is valid while the caller owns the handle.
+type SegmentReadIdentity struct {
+	read       *preparedSegmentRead
+	Collection *segments.Collection
+}
+
+func SearchReadIdentity(handle SealedSegmentHandle) SegmentReadIdentity {
+	if h, ok := handle.(*resourceSegmentHandle); ok {
+		return h.readID
+	}
+	return SegmentReadIdentity{}
+}
+
 // viewSchemaSegment binds query planning to the view's immutable schema while
 // sharing the physical segment and its continuously applied transform log.
 type viewSchemaSegment struct {

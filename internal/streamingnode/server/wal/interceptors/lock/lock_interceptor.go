@@ -21,14 +21,24 @@ type lockAppendInterceptor struct {
 	buildParam *interceptors.InterceptorBuildParam
 }
 
-func (r *lockAppendInterceptor) DoAppend(ctx context.Context, msg message.MutableMessage, append interceptors.Append) (message.MessageID, error) {
+func (r *lockAppendInterceptor) DoAppend(ctx context.Context, msg message.MutableMessage, append interceptors.Append) (msgID message.MessageID, err error) {
 	if msg.MessageType() == message.MessageTypeAlterWAL && r.buildParam != nil {
 		r.buildParam.TimeTickSyncMu.Lock()
 		defer r.buildParam.TimeTickSyncMu.Unlock()
 	}
 	unlock := r.acquireLockGuard(msg)
 	defer unlock()
-	ctx = interceptors.PrepareRecordBudget(ctx)
+
+	// Primary-key-index admission runs under the shard lifecycle lock and before
+	// RowLock and TimeTick, so same-PK writers are serialized FIFO before
+	// timestamp allocation and a WaitRequiredError exits before RowLock is touched.
+	if pkGuard := r.pkIndexGuard(); pkGuard != nil && msg.ReplicateHeader() == nil {
+		var releasePK func(error)
+		if ctx, releasePK, err = pkGuard.Acquire(ctx, msg); err != nil {
+			return nil, err
+		}
+		defer func() { releasePK(err) }()
+	}
 
 	// Row locks are taken under the shard lifecycle lock and before TimeTick
 	// allocates the write timestamp, so a later lock holder always receives a
@@ -38,14 +48,13 @@ func (r *lockAppendInterceptor) DoAppend(ctx context.Context, msg message.Mutabl
 	// and must reach it before any partial-update admission check.
 	if rowLock := r.rowLock(); rowLock != nil && msg.ReplicateHeader() == nil {
 		var release func()
-		var err error
 		if ctx, release, err = rowLock.Acquire(ctx, msg); err != nil {
 			return nil, err
 		}
 		defer release()
 	}
 
-	msgID, err := append(ctx, msg)
+	msgID, err = append(ctx, msg)
 	if err != nil || !msg.MessageType().IsExclusiveRequired() {
 		return msgID, err
 	}
@@ -63,6 +72,13 @@ func (r *lockAppendInterceptor) DoAppend(ctx context.Context, msg message.Mutabl
 		r.txnManager.FailTxnAtVChannel(vchannel, msg.TimeTick())
 	}
 	return msgID, nil
+}
+
+func (r *lockAppendInterceptor) pkIndexGuard() interceptors.WriteGuard {
+	if r.buildParam == nil {
+		return nil
+	}
+	return r.buildParam.PKIndexGuard
 }
 
 func (r *lockAppendInterceptor) rowLock() interceptors.MessageRowLock {

@@ -1019,6 +1019,81 @@ class MatchExprCandidateTest : public ::testing::TestWithParam<bool> {
     int64_t saved_batch_size_;
 };
 
+TEST_P(MatchExprCandidateTest, ConstantPredicatesSkipElementEvaluation) {
+    exec::QueryContext query(
+        "constant_match", segment_.get(), kRows, MAX_TIMESTAMP);
+    exec::ExecContext exec(&query);
+    for (bool value : {false, true}) {
+        expr::TypedExprPtr predicate = std::make_shared<expr::AlwaysTrueExpr>();
+        if (!value) {
+            predicate = std::make_shared<expr::LogicalUnaryExpr>(
+                expr::LogicalUnaryExpr::OpType::LogicalNot, predicate);
+        }
+        data_ = TargetBitmap(starts_.back(), value);
+        valid_.set();
+        for (auto type : types_) {
+            for (int threshold : {0, 1, 2}) {
+                auto child = std::make_shared<IndexLikeMatchElementExpr>(
+                    starts_, data_, valid_, 5);
+                auto logical = std::make_shared<expr::MatchExpr>(
+                    "struct_array", type, threshold, predicate);
+                exec::PhyMatchFilterExpr match({child},
+                                               logical,
+                                               "constant_match",
+                                               nullptr,
+                                               segment_.get(),
+                                               kRows,
+                                               5);
+                exec::EvalCtx ctx(&exec);
+                exec::OffsetVector offsets{6, 2, 1, 2, 0};
+                ctx.set_offset_input(&offsets);
+                TargetBitmap mask(offsets.size(), true);
+                mask[1] = false;
+                ctx.set_bitmap_input(mask.clone());
+                VectorPtr output;
+                match.Eval(ctx, output);
+                Check(output, offsets, mask, type, threshold);
+                EXPECT_FALSE(bool(TargetBitmapView(
+                    std::static_pointer_cast<ColumnVector>(output)
+                        ->GetRawData(),
+                    offsets.size())[1]));
+                ctx.set_offset_input(nullptr);
+                ctx.set_bitmap_input(TargetBitmap{});
+                for (int64_t start = 0; start < kRows; start += 5) {
+                    exec::OffsetVector rows(
+                        std::min<int64_t>(5, kRows - start));
+                    std::iota(rows.begin(), rows.end(), start);
+                    match.Eval(ctx, output);
+                    Check(output, rows, {}, type, threshold);
+                }
+                match.Eval(ctx, output);
+                EXPECT_EQ(output, nullptr);
+                EXPECT_TRUE(child->calls.empty());
+                EXPECT_EQ(child->waits, 0);
+            }
+        }
+    }
+}
+
+TEST_P(MatchExprCandidateTest, OuterNotPreservesNullParentsOnZeroHits) {
+    ScopedSchemaHandle handle(*schema_);
+    auto bytes = handle.Parse(
+        "not match_any(struct_array, $[sub_int] == 2 && $[sub_int] == 3)");
+    auto plan = CreateRetrievePlanByExpr(schema_, bytes.data(), bytes.size());
+    auto node = plan->plan_node_->plannodes_->sources().front();
+    exec::OffsetVector rows{6, 2, 1, 11, 0, 6};
+    auto output = test::gen_filter_res(
+        node.get(), segment_.get(), kRows, MAX_TIMESTAMP, &rows);
+    ASSERT_EQ(output->size(), rows.size());
+    TargetBitmapView hits(output->GetRawData(), output->size());
+    TargetBitmapView valid(output->GetValidRawData(), output->size());
+    for (size_t i = 0; i < rows.size(); ++i) {
+        EXPECT_EQ(bool(valid[i]), RowValid(rows[i]));
+        if (valid[i])
+            EXPECT_TRUE(hits[i]);
+    }
+}
+
 TEST_P(MatchExprCandidateTest, SequentialEmptySkippedAndDenseBatches) {
     for (auto type : types_) {
         for (int64_t threshold : {0, 1, 2, 4}) {
@@ -5373,6 +5448,14 @@ TEST_P(MatchExprStructText, QuantifiesTextDocumentsOnGrowingAndSealed) {
             segment = std::move(growing);
         }
         const std::vector<std::pair<std::string, std::vector<bool>>> cases{
+            {R"(match_any(reviews, $[body] == "new" && $[body] == "york"))",
+             {false, false, false, false, false}},
+            {R"(match_any(reviews, $[body] == "new" || $[body] == "york"))",
+             {true, false, false, false, false}},
+            {R"(match_all(reviews, $[body] >= "new" && $[body] < "z"))",
+             {true, true, true, !GetParam(), true}},
+            {R"(match_all(reviews, not ($[body] == "new" && $[body] == "york")))",
+             {true, true, true, !GetParam(), true}},
             {R"(match_any(reviews, phrase_match($[body], "new york", 99)))",
              {false, true, false, true, false}},
             {R"(match_all(reviews, text_match($[body], "new")))",
@@ -5417,6 +5500,24 @@ TEST_P(MatchExprStructText, QuantifiesTextDocumentsOnGrowingAndSealed) {
 INSTANTIATE_TEST_SUITE_P(StorageFormats,
                          MatchExprStructText,
                          ::testing::Bool());
+
+namespace {
+
+// Growing text indexes commit inserted rows on a wall-clock interval, which a
+// slow build can exceed at any point. Tests of uncommitted rows use an interval
+// longer than any test run; 0 commits every insert.
+constexpr int64_t kTextCommitAfterTestMs = 60 * 60 * 1000;
+
+SegmentGrowingPtr
+CreateGrowingSegmentWithTextCommitInterval(const SchemaPtr& schema,
+                                           int64_t interval_ms) {
+    ScopedSegcoreConfigRestore restore;
+    SegcoreConfig::default_config().set_growing_text_commit_interval_ms(
+        interval_ms);
+    return CreateGrowingSegment(schema, empty_index_meta);
+}
+
+}  // namespace
 
 TEST_P(MatchExprStructText, UncommittedGrowingTextRowsStayUnknownUnderMatch) {
     const auto previous = EXEC_EVAL_EXPR_BATCH_SIZE.exchange(2);
@@ -5478,25 +5579,33 @@ TEST_P(MatchExprStructText, UncommittedGrowingTextRowsStayUnknownUnderMatch) {
         return generated;
     };
 
-    auto growing = CreateGrowingSegment(schema, empty_index_meta);
-    auto batch1 = make_batch(0, {{"alpha"}, {"new york"}});
-    growing->PreInsert(2);
-    growing->Insert(0,
+    // Batch 1 is committed; batch 2 stays uncommitted unless the segment
+    // commits every insert.
+    auto make_growing = [&](int64_t commit_interval_ms) {
+        auto seg = CreateGrowingSegmentWithTextCommitInterval(
+            schema, commit_interval_ms);
+        auto batch1 = make_batch(0, {{"alpha"}, {"new york"}});
+        seg->PreInsert(2);
+        seg->Insert(0,
                     2,
                     batch1.row_ids_.data(),
                     batch1.timestamps_.data(),
                     batch1.SharedRaw());
-    // First pin commits batch 1 and starts the 200ms growing commit interval.
-    ASSERT_EQ(growing->PinGrowingIndex(nullptr, body).CoveredRowEnd(), 2);
+        // The first pin commits batch 1.
+        EXPECT_EQ(seg->PinGrowingIndex(nullptr, body).CoveredRowEnd(), 2);
 
-    auto batch2 = make_batch(2, {{"new york"}, {"new york", "x"}});
-    growing->PreInsert(2);
-    growing->Insert(2,
+        auto batch2 = make_batch(2, {{"new york"}, {"new york", "x"}});
+        seg->PreInsert(2);
+        seg->Insert(2,
                     2,
                     batch2.row_ids_.data(),
                     batch2.timestamps_.data(),
                     batch2.SharedRaw());
-    ASSERT_EQ(growing->PinGrowingIndex(nullptr, body).CoveredRowEnd(), 2);
+        EXPECT_EQ(seg->PinGrowingIndex(nullptr, body).CoveredRowEnd(),
+                  commit_interval_ms == 0 ? 4 : 2);
+        return seg;
+    };
+    auto growing = make_growing(kTextCommitAfterTestMs);
 
     ScopedSchemaHandle handle(*schema);
     struct Expectation {
@@ -5568,7 +5677,7 @@ TEST_P(MatchExprStructText, UncommittedGrowingTextRowsStayUnknownUnderMatch) {
     }
     ASSERT_EQ(growing->PinGrowingIndex(nullptr, body).CoveredRowEnd(), 2);
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    growing = make_growing(0);
     ASSERT_EQ(growing->PinGrowingIndex(nullptr, body).CoveredRowEnd(), 4);
 
     for (const auto& tc : cases) {
@@ -5596,6 +5705,345 @@ TEST_P(MatchExprStructText, UncommittedGrowingTextRowsStayUnknownUnderMatch) {
                                offset_batch->size());
         for (size_t i = 0; i < offsets.size(); ++i) {
             const auto row = offsets[i];
+            EXPECT_EQ(bool(values[i]), tc.committed[row]);
+            EXPECT_TRUE(bool(valid[i]));
+        }
+    }
+}
+
+TEST_P(MatchExprStructText,
+       UncommittedGrowingEmptyArraysAndCompoundPredicates) {
+    const auto previous = EXEC_EVAL_EXPR_BATCH_SIZE.exchange(16);
+    auto restore =
+        folly::makeGuard([&] { EXEC_EVAL_EXPR_BATCH_SIZE.store(previous); });
+    auto schema = std::make_shared<Schema>();
+    const auto pk = schema->AddDebugField("id", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    const auto score =
+        schema->AddDebugArrayField("reviews[score]", DataType::INT32, false);
+    const FieldId body(220);
+    proto::schema::FieldSchema field;
+    field.set_fieldid(body.get());
+    field.set_name("reviews[body]");
+    field.set_data_type(proto::schema::DataType::Array);
+    field.set_element_type(proto::schema::DataType::VarChar);
+    field.set_element_nullable(GetParam());
+    for (const char* key :
+         {"enable_match", "enable_analyzer", "__array_text_match__"}) {
+        auto* param = field.add_type_params();
+        param->set_key(key);
+        param->set_value("true");
+    }
+    schema->AddField(FieldMeta::ParseFrom(field));
+
+    auto make_batch =
+        [&](int64_t start_id,
+            const std::vector<std::vector<std::pair<std::string, int32_t>>>&
+                rows) {
+            const int64_t count = static_cast<int64_t>(rows.size());
+            std::vector<int64_t> ids(count);
+            std::iota(ids.begin(), ids.end(), start_id);
+            std::vector<proto::schema::ScalarField> bodies(count),
+                scores(count);
+            for (int64_t i = 0; i < count; ++i) {
+                auto* strings = bodies[i].mutable_string_data();
+                auto* integers = scores[i].mutable_int_data();
+                for (const auto& [text, sc] : rows[i]) {
+                    if (GetParam()) {
+                        bodies[i].add_valid_data(true);
+                    }
+                    strings->add_data(text);
+                    integers->add_data(sc);
+                }
+            }
+            auto insert = std::make_unique<InsertRecordProto>();
+            insert->set_num_rows(count);
+            auto* fields = insert->mutable_fields_data();
+            fields->AddAllocated(
+                CreateDataArrayFrom(ids.data(), nullptr, count, (*schema)[pk])
+                    .release());
+            fields->AddAllocated(
+                CreateDataArrayFrom(
+                    bodies.data(), nullptr, count, (*schema)[body])
+                    .release());
+            fields->AddAllocated(
+                CreateDataArrayFrom(
+                    scores.data(), nullptr, count, (*schema)[score])
+                    .release());
+            GeneratedData generated(std::move(insert));
+            generated.schema_ = schema;
+            generated.row_ids_ = ids;
+            generated.timestamps_.assign(ids.begin(), ids.end());
+            return generated;
+        };
+
+    // Each sub-phase uses a fresh segment. Rows 2-4 stay uncommitted unless the
+    // segment commits every insert.
+    auto make_growing = [&](int64_t commit_interval_ms) {
+        auto seg = CreateGrowingSegmentWithTextCommitInterval(
+            schema, commit_interval_ms);
+        auto batch1 = make_batch(0, {{{"alpha", 0}}, {{"needle", 1}}});
+        seg->PreInsert(2);
+        seg->Insert(0,
+                    2,
+                    batch1.row_ids_.data(),
+                    batch1.timestamps_.data(),
+                    batch1.SharedRaw());
+        EXPECT_EQ(seg->PinGrowingIndex(nullptr, body).CoveredRowEnd(), 2);
+
+        // Uncommitted tail rows:
+        // row 2: reviews=[] (empty non-null array)
+        // row 3: reviews=[{body:"needle", score:1}] (1 element, all score=1)
+        // row 4: reviews=[{body:"other", score:0}, {body:"needle", score:1}]
+        auto batch2 =
+            make_batch(2, {{}, {{"needle", 1}}, {{"other", 0}, {"needle", 1}}});
+        seg->PreInsert(3);
+        seg->Insert(2,
+                    3,
+                    batch2.row_ids_.data(),
+                    batch2.timestamps_.data(),
+                    batch2.SharedRaw());
+        EXPECT_EQ(seg->PinGrowingIndex(nullptr, body).CoveredRowEnd(),
+                  commit_interval_ms == 0 ? 5 : 2);
+        return seg;
+    };
+
+    ScopedSchemaHandle handle(*schema);
+    const exec::OffsetVector single_empty{2};
+    const exec::OffsetVector tail_offsets{2, 3, 4};
+
+    // 1. Empty array row 2 must evaluate identically whether alone or alongside
+    // non-empty uncommitted rows across sequential, candidate-filtered, and
+    // offset-input paths.
+    struct EmptyPeerCase {
+        std::string solo_query;
+        std::string pair_query;
+        std::string raw_query;
+        bool expected;
+    };
+    const std::vector<EmptyPeerCase> empty_cases{
+        {R"(id == 2 && match_exact(reviews, text_match($[body], "needle"), threshold=0))",
+         R"(id in [2, 3] && match_exact(reviews, text_match($[body], "needle"), threshold=0))",
+         R"(match_exact(reviews, text_match($[body], "needle"), threshold=0))",
+         true},
+        {R"(id == 2 && match_all(reviews, text_match($[body], "needle")))",
+         R"(id in [2, 3] && match_all(reviews, text_match($[body], "needle")))",
+         R"(match_all(reviews, text_match($[body], "needle")))",
+         true},
+        {R"(id == 2 && not match_any(reviews, text_match($[body], "needle")))",
+         R"(id in [2, 3] && not match_any(reviews, text_match($[body], "needle")))",
+         R"(not match_any(reviews, text_match($[body], "needle")))",
+         true},
+        {R"(id == 2 && match_most(reviews, text_match($[body], "needle"), threshold=0))",
+         R"(id in [2, 3] && match_most(reviews, text_match($[body], "needle"), threshold=0))",
+         R"(match_most(reviews, text_match($[body], "needle"), threshold=0))",
+         true},
+        {R"(id == 2 && match_any(reviews, text_match($[body], "needle")))",
+         R"(id in [2, 3] && match_any(reviews, text_match($[body], "needle")))",
+         R"(match_any(reviews, text_match($[body], "needle")))",
+         false},
+    };
+    {
+        auto empty_growing = make_growing(kTextCommitAfterTestMs);
+        for (const auto& ec : empty_cases) {
+            SCOPED_TRACE(ec.raw_query);
+            auto solo_bytes = handle.Parse(ec.solo_query);
+            auto solo_plan = CreateRetrievePlanByExpr(
+                schema, solo_bytes.data(), solo_bytes.size());
+            auto solo_hits = ExecuteQueryExpr(
+                solo_plan->plan_node_->plannodes_->sources().front(),
+                empty_growing.get(),
+                5,
+                MAX_TIMESTAMP);
+            ASSERT_EQ(solo_hits.size(), 5);
+            EXPECT_EQ(bool(solo_hits[2]), ec.expected);
+
+            auto pair_bytes = handle.Parse(ec.pair_query);
+            auto pair_plan = CreateRetrievePlanByExpr(
+                schema, pair_bytes.data(), pair_bytes.size());
+            auto pair_hits = ExecuteQueryExpr(
+                pair_plan->plan_node_->plannodes_->sources().front(),
+                empty_growing.get(),
+                5,
+                MAX_TIMESTAMP);
+            ASSERT_EQ(pair_hits.size(), 5);
+            EXPECT_EQ(bool(pair_hits[2]), ec.expected);
+
+            auto raw_bytes = handle.Parse(ec.raw_query);
+            auto raw_plan = CreateRetrievePlanByExpr(
+                schema, raw_bytes.data(), raw_bytes.size());
+            auto raw_node = raw_plan->plan_node_->plannodes_->sources().front();
+
+            auto solo_offset_vec = test::gen_filter_res(
+                raw_node.get(),
+                empty_growing.get(),
+                5,
+                MAX_TIMESTAMP,
+                const_cast<exec::OffsetVector*>(&single_empty));
+            ASSERT_EQ(solo_offset_vec->size(), 1);
+            TargetBitmapView solo_vals(solo_offset_vec->GetRawData(), 1);
+            TargetBitmapView solo_valid(solo_offset_vec->GetValidRawData(), 1);
+            EXPECT_EQ(bool(solo_vals[0]), ec.expected);
+            EXPECT_TRUE(bool(solo_valid[0]));
+
+            auto batch_offset_vec = test::gen_filter_res(
+                raw_node.get(),
+                empty_growing.get(),
+                5,
+                MAX_TIMESTAMP,
+                const_cast<exec::OffsetVector*>(&tail_offsets));
+            ASSERT_EQ(batch_offset_vec->size(), tail_offsets.size());
+            TargetBitmapView batch_vals(batch_offset_vec->GetRawData(),
+                                        tail_offsets.size());
+            TargetBitmapView batch_valid(batch_offset_vec->GetValidRawData(),
+                                         tail_offsets.size());
+            EXPECT_EQ(bool(batch_vals[0]), ec.expected);
+            EXPECT_TRUE(bool(batch_valid[0]));
+        }
+        ASSERT_EQ(empty_growing->PinGrowingIndex(nullptr, body).CoveredRowEnd(),
+                  2);
+    }
+
+    // 2. Compound OR/AND and pure-text three-valued semantics across all 5
+    // quantifiers (for both sequential and offset execution, across small and
+    // full batch sizes).
+    struct Expectation {
+        std::string query;
+        std::vector<bool> uncommitted;
+        std::vector<bool> uncommitted_valid;
+        std::vector<bool> committed;
+    };
+    const std::vector<Expectation> compound_cases{
+        {R"(match_any(reviews, text_match($[body], "nonexistent") || $[score] == 1))",
+         {false, true, false, true, true},
+         {true, true, true, true, true},
+         {false, true, false, true, true}},
+        {R"(match_any(reviews, $[score] == 1 || text_match($[body], "nonexistent")))",
+         {false, true, false, true, true},
+         {true, true, true, true, true},
+         {false, true, false, true, true}},
+        {R"(match_all(reviews, text_match($[body], "nonexistent") || $[score] == 1))",
+         {false, true, true, true, false},
+         {true, true, true, true, false},
+         {false, true, true, true, false}},
+        {R"(match_exact(reviews, text_match($[body], "nonexistent") || $[score] == 1, threshold=1))",
+         {false, true, false, true, false},
+         {true, true, true, true, false},
+         {false, true, false, true, true}},
+        {R"(match_least(reviews, text_match($[body], "nonexistent") || $[score] == 1, threshold=1))",
+         {false, true, false, true, true},
+         {true, true, true, true, true},
+         {false, true, false, true, true}},
+        {R"(match_least(reviews, text_match($[body], "nonexistent") || $[score] == 1, threshold=2))",
+         {false, false, false, false, false},
+         {true, true, true, true, false},
+         {false, false, false, false, false}},
+        {R"(match_most(reviews, text_match($[body], "nonexistent") || $[score] == 1, threshold=0))",
+         {true, false, true, false, false},
+         {true, true, true, true, true},
+         {true, false, true, false, false}},
+        {R"(match_any(reviews, $[score] == 999 && text_match($[body], "needle")))",
+         {false, false, false, false, false},
+         {true, true, true, true, true},
+         {false, false, false, false, false}},
+        {R"(not match_any(reviews, $[score] == 999 && text_match($[body], "needle")))",
+         {true, true, true, true, true},
+         {true, true, true, true, true},
+         {true, true, true, true, true}},
+        {R"(match_all(reviews, $[score] == 999 && text_match($[body], "needle")))",
+         {false, false, true, false, false},
+         {true, true, true, true, true},
+         {false, false, true, false, false}},
+        {R"(match_exact(reviews, $[score] == 999 && text_match($[body], "needle"), threshold=0))",
+         {true, true, true, true, true},
+         {true, true, true, true, true},
+         {true, true, true, true, true}},
+        {R"(match_any(reviews, text_match($[body], "needle")))",
+         {false, true, false, false, false},
+         {true, true, true, false, false},
+         {false, true, false, true, true}},
+        {R"(not match_any(reviews, text_match($[body], "needle")))",
+         {true, false, true, false, false},
+         {true, true, true, false, false},
+         {true, false, true, false, false}},
+        {R"(match_exact(reviews, text_match($[body], "needle"), threshold=2))",
+         {false, false, false, false, false},
+         {true, true, true, true, false},
+         {false, false, false, false, false}},
+        {R"(match_most(reviews, text_match($[body], "needle"), threshold=1))",
+         {true, true, true, true, false},
+         {true, true, true, true, false},
+         {true, true, true, true, true}},
+    };
+
+    const exec::OffsetVector all_offsets{4, 3, 2, 1, 0};
+    SegmentGrowingPtr growing;
+    for (const int64_t batch_sz : {int64_t(16), int64_t(2)}) {
+        growing = make_growing(kTextCommitAfterTestMs);
+        const auto saved_bs = EXEC_EVAL_EXPR_BATCH_SIZE.exchange(batch_sz);
+        auto bs_guard = folly::makeGuard(
+            [&] { EXEC_EVAL_EXPR_BATCH_SIZE.store(saved_bs); });
+        for (const auto& tc : compound_cases) {
+            SCOPED_TRACE(
+                fmt::format("batch_sz={} query={}", batch_sz, tc.query));
+            auto bytes = handle.Parse(tc.query);
+            auto plan =
+                CreateRetrievePlanByExpr(schema, bytes.data(), bytes.size());
+            auto node = plan->plan_node_->plannodes_->sources().front();
+            auto hits = ExecuteQueryExpr(node, growing.get(), 5, MAX_TIMESTAMP);
+            ASSERT_EQ(hits.size(), 5);
+            for (int64_t i = 0; i < 5; ++i) {
+                EXPECT_EQ(bool(hits[i]), tc.uncommitted[i]);
+            }
+
+            auto offset_batch = test::gen_filter_res(
+                node.get(),
+                growing.get(),
+                5,
+                MAX_TIMESTAMP,
+                const_cast<exec::OffsetVector*>(&all_offsets));
+            ASSERT_EQ(offset_batch->size(), all_offsets.size());
+            TargetBitmapView values(offset_batch->GetRawData(),
+                                    offset_batch->size());
+            TargetBitmapView valid(offset_batch->GetValidRawData(),
+                                   offset_batch->size());
+            for (size_t i = 0; i < all_offsets.size(); ++i) {
+                const auto row = all_offsets[i];
+                EXPECT_EQ(bool(values[i]), tc.uncommitted[row]);
+                EXPECT_EQ(bool(valid[i]), tc.uncommitted_valid[row]);
+            }
+        }
+        ASSERT_EQ(growing->PinGrowingIndex(nullptr, body).CoveredRowEnd(), 2);
+    }
+
+    growing = make_growing(0);
+    ASSERT_EQ(growing->PinGrowingIndex(nullptr, body).CoveredRowEnd(), 5);
+
+    for (const auto& tc : compound_cases) {
+        SCOPED_TRACE(tc.query);
+        auto bytes = handle.Parse(tc.query);
+        auto plan =
+            CreateRetrievePlanByExpr(schema, bytes.data(), bytes.size());
+        auto node = plan->plan_node_->plannodes_->sources().front();
+        auto hits = ExecuteQueryExpr(node, growing.get(), 5, MAX_TIMESTAMP);
+        ASSERT_EQ(hits.size(), 5);
+        for (int64_t i = 0; i < 5; ++i) {
+            EXPECT_EQ(bool(hits[i]), tc.committed[i]);
+        }
+
+        auto offset_batch =
+            test::gen_filter_res(node.get(),
+                                 growing.get(),
+                                 5,
+                                 MAX_TIMESTAMP,
+                                 const_cast<exec::OffsetVector*>(&all_offsets));
+        ASSERT_EQ(offset_batch->size(), all_offsets.size());
+        TargetBitmapView values(offset_batch->GetRawData(),
+                                offset_batch->size());
+        TargetBitmapView valid(offset_batch->GetValidRawData(),
+                               offset_batch->size());
+        for (size_t i = 0; i < all_offsets.size(); ++i) {
+            const auto row = all_offsets[i];
             EXPECT_EQ(bool(values[i]), tc.committed[row]);
             EXPECT_TRUE(bool(valid[i]));
         }

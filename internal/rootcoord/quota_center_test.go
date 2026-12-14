@@ -58,7 +58,7 @@ func TestQuotaCenter(t *testing.T) {
 	paramtable.Init()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	core, err := NewCore(ctx, nil)
+	core, err := NewCore(ctx)
 	assert.NoError(t, err)
 	core.tsoAllocator = newMockTsoAllocator()
 
@@ -1531,7 +1531,7 @@ func (s *QuotaCenterSuite) SetupSuite() {
 	paramtable.Init()
 
 	var err error
-	s.core, err = NewCore(context.Background(), nil)
+	s.core, err = NewCore(context.Background())
 
 	s.Require().NoError(err)
 }
@@ -1832,7 +1832,7 @@ func TestResetAllCurrentRates(t *testing.T) {
 	qc := mocks.NewMixCoord(t)
 	meta := mockrootcoord.NewIMetaTable(t)
 	pcm := proxyutil.NewMockProxyClientManager(t)
-	core, _ := NewCore(ctx, nil)
+	core, _ := NewCore(ctx)
 	core.tsoAllocator = newMockTsoAllocator()
 
 	meta.EXPECT().GetCollectionByIDWithMaxTs(mock.Anything, mock.Anything).Return(nil, errors.New("mock error"))
@@ -1866,7 +1866,7 @@ func TestResetAllCurrentRates(t *testing.T) {
 func newQuotaCenterForTesting(t *testing.T, ctx context.Context, meta IMetaTable) *QuotaCenter {
 	qc := mocks.NewMixCoord(t)
 	pcm := proxyutil.NewMockProxyClientManager(t)
-	core, _ := NewCore(ctx, nil)
+	core, _ := NewCore(ctx)
 	core.tsoAllocator = newMockTsoAllocator()
 	quotaCenter := NewQuotaCenter(pcm, qc, core.tsoAllocator, meta)
 	quotaCenter.rateLimiter.GetRootLimiters().GetLimiters().Insert(internalpb.RateType_DMLInsert, ratelimitutil.NewLimiter(500, 500))
@@ -1936,7 +1936,7 @@ func TestCheckDiskQuota(t *testing.T) {
 		qc := mocks.NewMixCoord(t)
 		meta := mockrootcoord.NewIMetaTable(t)
 		pcm := proxyutil.NewMockProxyClientManager(t)
-		core, _ := NewCore(ctx, nil)
+		core, _ := NewCore(ctx)
 		core.tsoAllocator = newMockTsoAllocator()
 		quotaCenter := NewQuotaCenter(pcm, qc, core.tsoAllocator, meta)
 
@@ -2098,7 +2098,7 @@ func TestTORequestLimiter(t *testing.T) {
 	qc := mocks.NewMixCoord(t)
 	meta := mockrootcoord.NewIMetaTable(t)
 	pcm := proxyutil.NewMockProxyClientManager(t)
-	core, _ := NewCore(ctx, nil)
+	core, _ := NewCore(ctx)
 	core.tsoAllocator = newMockTsoAllocator()
 
 	quotaCenter := NewQuotaCenter(pcm, qc, core.tsoAllocator, meta)
@@ -2129,7 +2129,7 @@ func TestDatabaseForceDenyDDL(t *testing.T) {
 		qc := mocks.NewMixCoord(t)
 		meta := mockrootcoord.NewIMetaTable(t)
 		pcm := proxyutil.NewMockProxyClientManager(t)
-		core, _ := NewCore(ctx, nil)
+		core, _ := NewCore(ctx)
 		core.tsoAllocator = newMockTsoAllocator()
 
 		quotaCenter := NewQuotaCenter(pcm, qc, core.tsoAllocator, meta)

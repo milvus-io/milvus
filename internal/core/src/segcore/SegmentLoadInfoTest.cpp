@@ -9,6 +9,7 @@
 // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
+#include <folly/ScopeGuard.h>
 #include <gtest/gtest.h>
 #include <stdint.h>
 #include <algorithm>
@@ -1937,6 +1938,64 @@ TEST_F(SegmentLoadInfoTest, ComputeDiffTextIndexCreatedFromRawData) {
     EXPECT_TRUE(diff.text_indexes_to_create.count(FieldId(102)) == 0);
     // Field 102 should NOT be in text_indexes_to_load (no stats in new)
     EXPECT_TRUE(diff.text_indexes_to_load.empty());
+}
+
+TEST_F(SegmentLoadInfoTest, ComputeDiffTextIndexReplacesLocalReader) {
+    auto schema = CreateSchemaWithTextMatchField();
+    const FieldId field_id(102);
+    proto::segcore::SegmentLoadInfo proto;
+    proto.set_segmentid(100);
+    proto.set_num_of_rows(1000);
+    SegmentLoadInfo current(proto, schema);
+    current.SetTextIndexCreated(field_id);
+
+    auto& stats = (*proto.mutable_textstatslogs())[field_id.get()];
+    stats.set_fieldid(field_id.get());
+    stats.set_buildid(5001);
+    stats.add_files("/path/to/text_index");
+    SegmentLoadInfo target(proto, schema);
+    const auto diff = current.ComputeDiff(target, LoadFieldsFor(schema));
+
+    ASSERT_EQ(diff.text_indexes_to_load.count(field_id), 1);
+    EXPECT_EQ(diff.text_indexes_to_load.at(field_id)->buildid(), 5001);
+    EXPECT_TRUE(diff.text_indexes_to_create.empty());
+}
+
+TEST_F(SegmentLoadInfoTest, ComputeDiffReloadsChangedTextStats) {
+    auto schema = CreateSchemaWithTextMatchField();
+    const FieldId field_id(102);
+    proto::segcore::SegmentLoadInfo proto;
+    proto.set_segmentid(100);
+    proto.set_num_of_rows(1000);
+    auto& stats = (*proto.mutable_textstatslogs())[field_id.get()];
+    stats.set_fieldid(field_id.get());
+    stats.set_buildid(5001);
+    stats.set_version(1);
+    stats.set_base_path("/path/to/old");
+    stats.add_files("text_index");
+    SegmentLoadInfo current(proto, schema);
+
+    for (const auto replacement : {
+             +[](proto::segcore::TextIndexStats& stats) {
+                 stats.set_buildid(5002);
+             },
+             +[](proto::segcore::TextIndexStats& stats) {
+                 stats.set_version(2);
+             },
+             +[](proto::segcore::TextIndexStats& stats) {
+                 stats.set_files(0, "new");
+             },
+             +[](proto::segcore::TextIndexStats& stats) {
+                 stats.set_base_path("/new");
+             },
+         }) {
+        auto target_proto = proto;
+        replacement((*target_proto.mutable_textstatslogs())[field_id.get()]);
+        SegmentLoadInfo target(target_proto, schema);
+        const auto diff = current.ComputeDiff(target, LoadFieldsFor(schema));
+        EXPECT_EQ(diff.text_indexes_to_load.count(field_id), 1);
+        EXPECT_TRUE(diff.text_indexes_to_create.empty());
+    }
 }
 
 TEST_F(SegmentLoadInfoTest, ComputeDiffTextIndexCreateForUnindexed) {
@@ -4283,6 +4342,124 @@ AddScalarIndex(proto::segcore::SegmentLoadInfo& proto,
 
 }  // namespace
 
+TEST_F(SegmentLoadInfoTest, SparseColumnRequiresRawDataUntilBM25IndexExists) {
+    const auto ordinary =
+        schema_->AddDebugField("ordinary_sparse",
+                               DataType::VECTOR_SPARSE_U32_F32,
+                               0,
+                               knowhere::metric::BM25);
+    auto collection = schema_->ToProto();
+    const FieldId sparse(200);
+    auto* output = collection.add_fields();
+    output->set_fieldid(sparse.get());
+    output->set_name("bm25_output");
+    output->set_data_type(proto::schema::SparseFloatVector);
+    output->set_is_function_output(true);
+    auto* function = collection.add_functions();
+    function->set_type(proto::schema::BM25);
+    function->add_output_field_ids(sparse.get());
+    schema_ = Schema::ParseFrom(collection);
+    const auto fields = LoadFieldsFor(schema_);
+    const auto group = MakeColumnGroups({{{sparse.get()}, {"/cg/sparse"}},
+                                         {{ordinary.get()}, {"/cg/ordinary"}}});
+    auto proto = MakeManifestProto("/manifest/new");
+    auto* index = proto.add_index_infos();
+    index->set_fieldid(sparse.get());
+    index->set_indexid(6001);
+    auto* type = index->add_index_params();
+    type->set_key("index_type");
+    type->set_value("SPARSE_WAND");
+    auto* metric = index->add_index_params();
+    metric->set_key("metric_type");
+    metric->set_value("BM25");
+
+    SegmentLoadInfo empty(MakeManifestProto("/manifest/old"), fields);
+    empty.SetColumnGroupsForTesting(MakeColumnGroups({}));
+    SegmentLoadInfo unbuilt(proto, fields);
+    unbuilt.SetColumnGroupsForTesting(group);
+    auto cold = empty.ComputeDiff(unbuilt, fields);
+    EXPECT_TRUE(
+        ColumnGroupFieldPresent(cold.column_groups_to_load, sparse.get()));
+
+    index->add_index_file_paths("/idx/sparse");
+    auto* other = proto.add_index_infos();
+    other->CopyFrom(*index);
+    other->set_fieldid(ordinary.get());
+    other->set_indexid(6002);
+    SegmentLoadInfo indexed(proto, fields);
+    indexed.SetColumnGroupsForTesting(group);
+    EXPECT_FALSE(indexed.FieldIndexHasRawData(sparse));
+    auto with_index = empty.ComputeDiff(indexed, fields);
+    EXPECT_FALSE(ColumnGroupFieldPresent(with_index.column_groups_to_load,
+                                         sparse.get()));
+    EXPECT_FALSE(ColumnGroupFieldPresent(with_index.column_groups_to_lazyload,
+                                         sparse.get()));
+
+    EXPECT_TRUE(ColumnGroupFieldPresent(with_index.column_groups_to_load,
+                                        ordinary.get()));
+
+    index->clear_index_file_paths();
+    SegmentLoadInfo without_index(proto, fields);
+    without_index.SetColumnGroupsForTesting(group);
+    indexed.CompactRuntimeInfoForManifest();
+    auto restore = indexed.ComputeDiff(without_index, fields);
+    EXPECT_TRUE(ColumnGroupFieldPresent(restore.column_groups_to_replace,
+                                        sparse.get()));
+
+    proto.clear_manifest_path();
+    proto.set_storageversion(2);
+    auto* binlog = proto.add_binlog_paths();
+    binlog->set_fieldid(7);
+    binlog->add_child_fields(sparse.get());
+    binlog->add_binlogs()->set_log_path("/binlog/sparse");
+    for (bool shared : {false, true}) {
+        if (shared) {
+            binlog->add_child_fields(ordinary.get());
+        }
+        SegmentLoadInfo raw(proto, fields);
+        auto built_proto = proto;
+        built_proto.mutable_index_infos(0)->add_index_file_paths("/idx/sparse");
+        SegmentLoadInfo built(built_proto, fields);
+        const auto diff = raw.ComputeDiff(built, fields);
+        EXPECT_EQ(diff.field_data_to_drop.contains(sparse), !shared);
+        EXPECT_FALSE(diff.field_data_to_drop.contains(ordinary));
+    }
+}
+
+TEST_F(SegmentLoadInfoTest,
+       RemovingIndexKeepsPreferredRawColumnInBinlogAndManifest) {
+    auto& config = SegcoreConfig::default_config();
+    const auto prefer = config.get_prefer_field_data_when_index_has_raw_data();
+    auto restore = folly::makeGuard(
+        [&] { config.set_prefer_field_data_when_index_has_raw_data(prefer); });
+    config.set_prefer_field_data_when_index_has_raw_data(true);
+
+    const auto fields = LoadFieldsFor(schema_);
+    const auto vec = FieldId(101);
+    proto_.mutable_index_infos(0)->mutable_index_params(0)->set_value(
+        knowhere::IndexEnum::INDEX_FAISS_IVFFLAT);
+    for (bool manifest : {true, false}) {
+        if (!manifest) {
+            proto_.clear_manifest_path();
+        }
+        auto next = proto_;
+        next.clear_index_infos();
+        SegmentLoadInfo current(proto_, fields);
+        SegmentLoadInfo target(next, fields);
+        ASSERT_TRUE(current.FieldIndexHasRawData(vec));
+        if (manifest) {
+            auto groups = MakeColumnGroups({{{vec.get()}, {"/cg/vector"}}});
+            current.SetColumnGroupsForTesting(groups);
+            target.SetColumnGroupsForTesting(groups);
+        }
+        const auto diff = current.ComputeDiff(target, fields);
+        EXPECT_TRUE(diff.indexes_to_drop.contains(vec));
+        EXPECT_TRUE(diff.binlogs_to_replace.empty());
+        EXPECT_TRUE(diff.column_groups_to_replace.empty());
+        EXPECT_TRUE(diff.column_groups_to_lazyreplace.empty());
+    }
+}
+
 TEST_F(SegmentLoadInfoTest,
        ComputeDiffColumnGroupDoesNotSkipScalarRawDataIndex) {
     // The skip is vector-only. A scalar field (108, INT64) with a raw-data
@@ -4525,6 +4702,49 @@ TEST(SealedFieldLayoutTest, EmptyPreloadsKeepSelectedFieldsOnDemand) {
     EXPECT_EQ(lazy.WarmupPolicy(id, false, false).second, "disable");
     SealedFieldLayout legacy(schema, LoadScope::FromLegacySchema(*schema));
     EXPECT_TRUE(legacy.ShouldLoadField(id));
+}
+
+TEST(SealedFieldLayoutTest, ExternalStructBindingUsesIdentityAndOrigin) {
+    proto::schema::FieldSchema field;
+    field.set_fieldid(103);
+    field.set_name("items[b]");
+    field.set_external_field("source[b]");
+    field.set_data_type(proto::schema::DataType::ArrayOfVector);
+    field.set_element_type(proto::schema::DataType::FloatVector);
+    auto dim = field.add_type_params();
+    dim->set_key("dim");
+    dim->set_value("2");
+    auto original = FieldMeta::ParseFrom(field);
+    EXPECT_TRUE(IsOrdinaryExternalStructChildBound(original, true, nullptr));
+    auto marker = field.add_type_params();
+    marker->set_key("__struct_sub_field_added__");
+    marker->set_value("true");
+    auto added = FieldMeta::ParseFrom(field);
+    EXPECT_TRUE(
+        FieldMeta::ParseFrom(added.ToProto()).is_added_struct_sub_field());
+    EXPECT_FALSE(IsOrdinaryExternalStructChildBound(added, true, nullptr));
+    EXPECT_TRUE(IsOrdinaryExternalStructChildBound(added, false, nullptr));
+
+    milvus_storage::api::Manifest manifest;
+    EXPECT_FALSE(ReadExternalStructBindings(manifest));
+    auto& entries = manifest.stats()[kExternalStructBindingsStatKey].metadata;
+    entries["103"] = "source[a]";
+    EXPECT_FALSE(IsOrdinaryExternalStructChildBound(
+        added, true, ReadExternalStructBindings(manifest).get()));
+    entries["103"] = "source[b]";
+    EXPECT_TRUE(IsOrdinaryExternalStructChildBound(
+        added, true, ReadExternalStructBindings(manifest).get()));
+    for (const auto& key :
+         {"-1", "103x", "0103", "9223372036854775808", "104"}) {
+        entries[key] = std::string_view(key) == "104" ? "" : "source[b]";
+        try {
+            (void)ReadExternalStructBindings(manifest);
+            FAIL() << "accepted invalid binding " << key;
+        } catch (const SegcoreError& err) {
+            EXPECT_EQ(err.get_error_code(), DataFormatBroken);
+        }
+        entries.erase(key);
+    }
 }
 
 TEST(SealedFieldLayoutTest, OrdinaryStructProjectionRespectsLoadScope) {

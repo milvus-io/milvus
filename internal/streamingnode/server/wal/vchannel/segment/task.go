@@ -143,6 +143,9 @@ type flushL1BufferTask struct {
 func (t *flushL1BufferTask) timeTick() uint64 { return t.timetick }
 
 func (t *flushL1BufferTask) Execute(ctx context.Context) error {
+	if !t.segment.runtime.FlushBarrier.Allows(t.segment.vchannel, t.timetick) {
+		return nodescheduler.ErrDelay
+	}
 	return t.execute(ctx, func(ctx context.Context) error {
 		return t.segment.FlushInsertChunk(ctx, t.timetick)
 	})
@@ -157,6 +160,9 @@ type commitL1SegmentTask struct {
 func (t *commitL1SegmentTask) timeTick() uint64 { return t.timetick }
 
 func (t *commitL1SegmentTask) Execute(ctx context.Context) error {
+	if !t.segment.runtime.FlushBarrier.Allows(t.segment.vchannel, max(t.flushTimeTick, t.timetick)) {
+		return nodescheduler.ErrDelay
+	}
 	return t.execute(ctx, func(ctx context.Context) error {
 		segment := t.segment
 		segment.mu.Lock()
@@ -348,6 +354,10 @@ func (s *SegmentView) markUnrecoverable(ctx context.Context, err error) {
 	// Store: the stored error is this very sweep, not a prior one.
 	reentrant := s.unrecoverableErr() != nil
 	s.unrecoverableError.Store(&err)
+	if s.publicationChanged != nil {
+		close(s.publicationChanged)
+		s.publicationChanged = nil
+	}
 	// Poison every retained message: mark it unrecoverable and release the
 	// handle so nothing is pinned in memory, yet nothing is silently dropped.
 	poisoned := s.collectAllPendingLocked()

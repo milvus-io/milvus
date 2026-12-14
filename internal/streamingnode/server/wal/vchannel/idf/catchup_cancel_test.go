@@ -67,11 +67,12 @@ func TestIDFOracleSkipsOutOfScopePartitionWithoutDecodingPayload(t *testing.T) {
 			MustBuildMutable().
 			WithTimeTick(10).
 			WithLastConfirmedUseMessageID()
-		props := valid.IntoMessageProto().GetProperties()
+		wire := valid.IntoMessageProto()
+		payload := append([]byte{0xff, 0xff, 0xff}, wire.GetPayload()[len(valid.Payload()):]...)
 		return message.NewImmutableMesasge(
 			bm25Insert(t, 20, 2).MessageID(),
-			[]byte{0xff, 0xff, 0xff},
-			props,
+			payload,
+			wire.GetProperties(),
 		)
 	}
 

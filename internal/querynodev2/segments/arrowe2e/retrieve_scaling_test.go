@@ -62,10 +62,9 @@ func (f *fixture) timeRetrieveOnly(t *testing.T, node *planpb.PlanNode) (time.Du
 	req := f.request(node)
 
 	t0 := time.Now()
-	results, pinned, err := segments.Retrieve(ctx, f.manager, plan, req)
+	results, err := segments.RetrieveSelectedSegments(ctx, plan, req, f.segs)
 	d := time.Since(t0)
 	require.NoError(t, err)
-	defer f.manager.Segment.Unpin(pinned)
 	defer segments.ReleaseRecords(results)
 
 	records, rows := 0, 0

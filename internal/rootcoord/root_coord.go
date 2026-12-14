@@ -37,7 +37,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/allocator"
-	"github.com/milvus-io/milvus/internal/coordinator/snmanager"
 	"github.com/milvus-io/milvus/internal/featureusage"
 	etcdkv "github.com/milvus-io/milvus/internal/kv/etcd"
 	"github.com/milvus-io/milvus/internal/kv/tikv"
@@ -52,7 +51,6 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	tso2 "github.com/milvus-io/milvus/internal/tso"
 	"github.com/milvus-io/milvus/internal/types"
-	"github.com/milvus-io/milvus/internal/util/dependency"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
 	"github.com/milvus-io/milvus/internal/util/proxyutil"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
@@ -132,16 +130,15 @@ type metaKVCreator func() kv.MetaKv
 
 // Core root coordinator core
 type Core struct {
-	ctx              context.Context
-	cancel           context.CancelFunc
-	wg               sync.WaitGroup
-	etcdCli          *clientv3.Client
-	tikvCli          *txnkv.Client
-	address          string
-	meta             IMetaTable
-	scheduler        IScheduler
-	broker           Broker
-	ddlTsLockManager DdlTsLockManager
+	ctx       context.Context
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+	etcdCli   *clientv3.Client
+	tikvCli   *txnkv.Client
+	address   string
+	meta      IMetaTable
+	scheduler IScheduler
+	broker    Broker
 
 	metaKVCreator metaKVCreator
 
@@ -150,8 +147,6 @@ type Core struct {
 	proxyClientManager proxyutil.ProxyClientManagerInterface
 
 	metricsCacheManager *metricsinfo.MetricsCacheManager
-
-	chanTimeTick *timetickSync
 
 	idAllocator  allocator.Interface
 	tsoAllocator tso2.Allocator
@@ -165,8 +160,6 @@ type Core struct {
 	initOnce  sync.Once
 	startOnce sync.Once
 	session   sessionutil.SessionInterface
-
-	factory dependency.Factory
 
 	activateFunc func() error
 
@@ -192,13 +185,12 @@ type FileResourceObserver interface {
 // --------------------- function --------------------------
 
 // NewCore creates a new rootcoord core
-func NewCore(c context.Context, factory dependency.Factory) (*Core, error) {
+func NewCore(c context.Context) (*Core, error) {
 	ctx, cancel := context.WithCancel(c)
 	rand.Seed(time.Now().UnixNano())
 	core := &Core{
 		ctx:            ctx,
 		cancel:         cancel,
-		factory:        factory,
 		metricsRequest: metricsinfo.NewMetricsRequest(),
 	}
 
@@ -313,83 +305,6 @@ func (c *Core) addProxyClient(session *sessionutil.Session) {
 	c.proxyClientManager.AddProxyClient(session)
 	if c.fileResourceObserver != nil && !c.fileResourceObserver.IsEmpty() {
 		c.fileResourceObserver.Notify()
-	}
-}
-
-func (c *Core) sendTimeTick(t Timestamp, reason string) error {
-	pc := c.chanTimeTick.listDmlChannels()
-	pt := make([]uint64, len(pc))
-	for i := 0; i < len(pt); i++ {
-		pt[i] = t
-	}
-	ttMsg := internalpb.ChannelTimeTickMsg{
-		Base: commonpbutil.NewMsgBase(
-			commonpbutil.WithMsgType(commonpb.MsgType_TimeTick),
-			commonpbutil.WithTimeStamp(t),
-			commonpbutil.WithSourceID(ddlSourceID),
-		),
-		ChannelNames:     pc,
-		Timestamps:       pt,
-		DefaultTimestamp: t,
-	}
-	return c.chanTimeTick.updateTimeTick(&ttMsg, reason)
-}
-
-func (c *Core) sendMinDdlTsAsTt() {
-	code := c.GetStateCode()
-	if code != commonpb.StateCode_Healthy {
-		mlog.Warn(context.TODO(), "rootCoord is not healthy, skip send timetick")
-		return
-	}
-	minBgDdlTs := c.ddlTsLockManager.GetMinDdlTs()
-	minNormalDdlTs := c.scheduler.GetMinDdlTs()
-	minDdlTs := funcutil.Min(minBgDdlTs, minNormalDdlTs)
-
-	// zero	-> ddlTsLockManager and scheduler not started.
-	if minDdlTs == typeutil.ZeroTimestamp {
-		mlog.Warn(context.TODO(), "zero ts was met, this should be only occurred in starting state", mlog.Uint64("minBgDdlTs", minBgDdlTs), mlog.Uint64("minNormalDdlTs", minNormalDdlTs))
-		return
-	}
-
-	// max	-> abnormal case, impossible.
-	if minDdlTs == typeutil.MaxTimestamp {
-		mlog.Warn(context.TODO(), "ddl ts is abnormal, max ts was met", mlog.Uint64("minBgDdlTs", minBgDdlTs), mlog.Uint64("minNormalDdlTs", minNormalDdlTs))
-		return
-	}
-
-	if err := c.sendTimeTick(minDdlTs, "timetick loop"); err != nil {
-		mlog.Warn(context.TODO(), "failed to send timetick", mlog.Err(err))
-	}
-}
-
-func (c *Core) startTimeTickLoop() {
-	defer c.wg.Done()
-
-	streamingNotifier := snmanager.NewStreamingReadyNotifier()
-	defer streamingNotifier.Release()
-
-	if err := snmanager.StaticStreamingNodeManager.RegisterStreamingEnabledListener(c.ctx, streamingNotifier); err != nil {
-		mlog.Info(context.TODO(), "register streaming enabled listener failed", mlog.Err(err))
-		return
-	}
-	if streamingNotifier.IsReady() {
-		mlog.Info(context.TODO(), "streaming service has been enabled, ddl timetick from rootcoord should not start")
-		return
-	}
-
-	ticker := time.NewTicker(Params.ProxyCfg.TimeTickInterval.GetAsDuration(time.Millisecond))
-	defer ticker.Stop()
-	for {
-		select {
-		case <-streamingNotifier.Ready():
-			mlog.Info(context.TODO(), "streaming service has been enabled, ddl timetick from rootcoord should stop")
-			return
-		case <-c.ctx.Done():
-			mlog.Info(context.TODO(), "rootcoord's timetick loop quit!")
-			return
-		case <-ticker.C:
-			c.sendMinDdlTsAsTt()
-		}
 	}
 }
 
@@ -571,23 +486,16 @@ func (c *Core) initInternal() error {
 
 	c.scheduler = newScheduler(c.ctx, c.idAllocator, c.tsoAllocator)
 
-	c.factory.Init(Params)
-	chanMap := c.meta.ListCollectionPhysicalChannels(c.ctx)
-	c.chanTimeTick = newTimeTickSync(initCtx, c.ctx, c.session.GetServerID(), c.factory, chanMap)
-	mlog.Info(context.TODO(), "create TimeTick sync done")
-
 	c.proxyClientManager = proxyutil.NewProxyClientManager(c.proxyCreator)
 
 	c.broker = newServerBroker(c)
-	c.ddlTsLockManager = newDdlTsLockManager(c.tsoAllocator)
 
 	c.proxyWatcher = proxyutil.NewProxyWatcher(
 		c.etcdCli,
-		c.chanTimeTick.initSessions,
 		c.setProxyClients,
 	)
-	c.proxyWatcher.AddSessionFunc(c.chanTimeTick.addSession, c.addProxyClient)
-	c.proxyWatcher.DelSessionFunc(c.chanTimeTick.delSession, c.proxyClientManager.DelProxyClient)
+	c.proxyWatcher.AddSessionFunc(c.addProxyClient)
+	c.proxyWatcher.DelSessionFunc(c.proxyClientManager.DelProxyClient)
 	mlog.Info(context.TODO(), "init proxy manager done")
 
 	c.metricsCacheManager = metricsinfo.NewMetricsCacheManager()
@@ -639,7 +547,6 @@ func (c *Core) registerMetricsRequest() {
 func (c *Core) Init() error {
 	var initError error
 	c.registerMetricsRequest()
-	c.factory.Init(Params)
 	c.initKVCreator()
 
 	c.initOnce.Do(func() {
@@ -836,10 +743,8 @@ func (c *Core) startInternal() error {
 }
 
 func (c *Core) startServerLoop() {
-	c.wg.Add(3)
+	c.wg.Add(1)
 	go c.tsLoop()
-	go c.startTimeTickLoop()
-	go c.chanTimeTick.startWatch(&c.wg)
 }
 
 // Start starts RootCoord.
@@ -1907,16 +1812,9 @@ func (c *Core) UpdateChannelTimeTick(ctx context.Context, in *internalpb.Channel
 		mlog.Warn(context.TODO(), "failed to updateTimeTick because rootcoord is not healthy", mlog.Err(err))
 		return merr.Status(err), nil
 	}
-	if in.Base.MsgType != commonpb.MsgType_TimeTick {
-		mlog.Warn(context.TODO(), "failed to updateTimeTick because base messasge is not timetick, state", mlog.Any("base message type", in.Base.MsgType))
-		return merr.Status(merr.WrapErrParameterInvalid(commonpb.MsgType_TimeTick.String(), in.Base.MsgType.String(), "invalid message type")), nil
-	}
-	err := c.chanTimeTick.updateTimeTick(in, "gRPC")
-	if err != nil {
-		mlog.Warn(context.TODO(), "failed to updateTimeTick",
-			mlog.String("role", typeutil.RootCoordRole),
-			mlog.Err(err))
-		return merr.Status(err), nil
+	if in.GetBase().GetMsgType() != commonpb.MsgType_TimeTick {
+		mlog.Warn(context.TODO(), "failed to updateTimeTick because base messasge is not timetick, state", mlog.Any("base message type", in.GetBase().GetMsgType()))
+		return merr.Status(merr.WrapErrParameterInvalid(commonpb.MsgType_TimeTick.String(), in.GetBase().GetMsgType().String(), "invalid message type")), nil
 	}
 	return merr.Success(), nil
 }

@@ -2,6 +2,7 @@ package querycoordv2
 
 import (
 	"context"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -76,6 +77,10 @@ func TestReleasePartitionsWaitsForHandoff(t *testing.T) {
 				require.ErrorIs(t, <-done, merr.ErrServiceUnavailable)
 				return
 			}
+			// Node reports must acknowledge the configuration published by the broadcast.
+			require.Eventually(t, func() bool {
+				return slices.Equal(store.GetConfig(1).PartitionIDs, cfg.PartitionIDs)
+			}, 5*time.Second, 5*time.Millisecond)
 			assertReadinessBlocked(t, done)
 			require.False(t, closed.Load(), "handoff must retain collection serialization")
 			up("v0", 1)

@@ -31,7 +31,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/proxy/fieldvalidator"
 	"github.com/milvus-io/milvus/internal/util/function/embedding"
 	"github.com/milvus-io/milvus/internal/util/function/models"
@@ -52,26 +51,6 @@ func ErrWithLog(logger *mlog.Logger, msg string, err error) error {
 	}
 	mlog.Warn(context.TODO(), msg, mlog.Err(err))
 	return wrapErr
-}
-
-// resolveNamespacePartitionName resolves the partition name for a namespace
-// when partition-mode namespacing is active.
-func resolveNamespacePartitionName(schema *schemapb.CollectionSchema, namespace *string, partitionName string) (string, bool, error) {
-	if err := common.CheckNamespace(schema, namespace); err != nil {
-		return "", false, err
-	}
-	if !dql.NamespacePartitionModeEnabled(schema) {
-		return partitionName, false, nil
-	}
-
-	namespacePartitionName := *namespace
-	if err := dql.ValidatePartitionTag(namespacePartitionName, true); err != nil {
-		return "", true, err
-	}
-	if partitionName != "" && partitionName != namespacePartitionName {
-		return "", true, merr.WrapErrParameterInvalidMsg("partition name %q mismatches namespace %q", partitionName, namespacePartitionName)
-	}
-	return namespacePartitionName, true, nil
 }
 
 // parsePrimaryFieldData2IDs get IDs to fill grpc result, for example insert request, delete request etc.
@@ -702,73 +681,6 @@ func checkDynamicFieldData(schema *schemapb.CollectionSchema, insertMsg *msgstre
 	return doCheckDynamicFieldData(schema, insertMsg, false)
 }
 
-func addNamespaceData(schema *schemapb.CollectionSchema, insertMsg *msgstream.InsertMsg) error {
-	partitionName, namespaceAsPartition, err := resolveNamespacePartitionName(schema, insertMsg.Namespace, insertMsg.GetPartitionName())
-	if err != nil {
-		return err
-	}
-	if !schema.GetEnableNamespace() {
-		return nil
-	}
-	if namespaceAsPartition {
-		insertMsg.PartitionName = partitionName
-		return nil
-	}
-
-	// check namespace field exists
-	namespaceField := typeutil.GetFieldByName(schema, common.NamespaceFieldName)
-	if namespaceField == nil {
-		return merr.WrapErrParameterInvalidMsg("namespace field not found")
-	}
-
-	// If namespace field data is already present, validate it instead of rejecting outright.
-	for _, fieldData := range insertMsg.FieldsData {
-		if fieldData.FieldId == namespaceField.FieldID {
-			ns := ""
-			if insertMsg.Namespace != nil {
-				ns = *insertMsg.Namespace
-			}
-			scalars := fieldData.GetScalars()
-			if scalars == nil {
-				return merr.WrapErrParameterInvalidMsg("invalid namespace field data layout")
-			}
-			strData := scalars.GetStringData()
-			if strData == nil {
-				return merr.WrapErrParameterInvalidMsg("invalid namespace field data layout")
-			}
-			for _, v := range strData.GetData() {
-				if v != ns {
-					return merr.WrapErrParameterInvalidMsg("namespace field value %q mismatches namespace %q", v, ns)
-				}
-			}
-			// Values are consistent with the namespace; nothing more to do.
-			return nil
-		}
-	}
-
-	// set namespace field data
-	namespaceData := make([]string, insertMsg.NRows())
-	namespace := *insertMsg.Namespace
-	for i := range namespaceData {
-		namespaceData[i] = namespace
-	}
-	insertMsg.FieldsData = append(insertMsg.FieldsData, &schemapb.FieldData{
-		FieldName: namespaceField.Name,
-		FieldId:   namespaceField.FieldID,
-		Type:      namespaceField.DataType,
-		Field: &schemapb.FieldData_Scalars{
-			Scalars: &schemapb.ScalarField{
-				Data: &schemapb.ScalarField_StringData{
-					StringData: &schemapb.StringArray{
-						Data: namespaceData,
-					},
-				},
-			},
-		},
-	})
-	return nil
-}
-
 func genFunctionFields(ctx context.Context, insertMsg *msgstream.InsertMsg, schema *schemaInfo, partialUpdate bool) error {
 	functions := schema.GetFunctions()
 	allowNonBM25Outputs := common.GetCollectionAllowInsertNonBM25FunctionOutputs(schema.Properties)
@@ -819,14 +731,6 @@ func getPartitionKeyFieldData(fieldSchema *schemapb.FieldSchema, insertMsg *msgs
 	}
 
 	return nil, merr.WrapErrParameterInvalidMsg("partition key not specify when insert")
-}
-
-func assignChannelsByNamespace(namespace string, channelNames []string, insertMsg *msgstream.InsertMsg) (map[string][]int, error) {
-	if len(channelNames) == 0 {
-		return nil, merr.WrapErrServiceInternalMsg("no virtual channels available for namespace sharding")
-	}
-	channelID := typeutil.HashNamespace2Channels(namespace, channelNames)
-	return assignChannelsByChannel(channelID, channelNames, insertMsg), nil
 }
 
 // check whether insertMsg has all fields in schema
@@ -1174,22 +1078,6 @@ func GetFunctionOutputFields(collSchema *schemapb.CollectionSchema) []string {
 		fields = append(fields, fSchema.OutputFieldNames...)
 	}
 	return fields
-}
-
-func assignChannelsByChannel(channelID uint32, channelNames []string, insertMsg *msgstream.InsertMsg) map[string][]int {
-	insertMsg.HashValues = make([]uint32, insertMsg.NumRows)
-	for i := range insertMsg.HashValues {
-		insertMsg.HashValues[i] = channelID
-	}
-
-	channelName := channelNames[channelID]
-	channel2RowOffsets := map[string][]int{
-		channelName: make([]int, 0, insertMsg.NRows()),
-	}
-	for i := range insertMsg.HashValues {
-		channel2RowOffsets[channelName] = append(channel2RowOffsets[channelName], i)
-	}
-	return channel2RowOffsets
 }
 
 func hasDuplicates[T comparable](ids []T) bool {

@@ -38,6 +38,7 @@ import (
 	"unsafe"
 
 	"github.com/milvus-io/milvus/internal/util/pathutil"
+	"github.com/milvus-io/milvus/pkg/v3/config"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -95,7 +96,7 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 	C.SegcoreSetMaxGroupByGroups(cMaxGroupByGroups)
 
 	SyncPreferFieldDataWhenIndexHasRawData(ctx, paramtable.Get())
-	SyncEnableGrowingSourceFlush(ctx, paramtable.Get())
+	SyncAsyncGrowingIndexBuild(ctx, paramtable.Get())
 
 	cKnowhereThreadPoolSize := C.uint32_t(paramtable.Get().QueryNodeCfg.KnowhereThreadPoolSize.GetAsUint32())
 	C.SegcoreSetKnowhereSearchThreadPoolNum(cKnowhereThreadPoolSize)
@@ -138,6 +139,9 @@ func doInitQueryNodeOnce(ctx context.Context) error {
 	mlog.Info(ctx, "set up knowhere build pool size", mlog.Uint32("pool_size", knowhereBuildPoolSize))
 	cKnowhereBuildPoolSize := C.uint32_t(knowhereBuildPoolSize)
 	C.SegcoreSetKnowhereBuildThreadPoolNum(cKnowhereBuildPoolSize)
+
+	cGrowingBuildPoolRatio := C.float(paramtable.Get().QueryNodeCfg.InterimIndexBuildParallelRate.GetAsFloat())
+	C.SegcoreSetGrowingIndexBuildPoolRatio(cGrowingBuildPoolRatio)
 
 	cExprBatchSize := C.int64_t(paramtable.Get().QueryNodeCfg.ExprEvalBatchSize.GetAsInt64())
 	C.SetDefaultExprEvalBatchSize(cExprBatchSize)
@@ -282,15 +286,35 @@ func SyncPreferFieldDataWhenIndexHasRawData(ctx context.Context, params *paramta
 	}
 }
 
-// SyncEnableGrowingSourceFlush pushes the effective growing-source flush switch
-// into segcore so growing segments only retain raw chunks when the Go flush path
-// may later persist them through StorageV3 FlushGrowingSegmentData.
-func SyncEnableGrowingSourceFlush(ctx context.Context, params *paramtable.ComponentParam) {
-	storageV3Enabled := params.CommonCfg.UseLoonFFI.GetAsBool()
-	v := storageV3Enabled && params.CommonCfg.EnableGrowingSourceFlush.GetAsBool()
-	C.SegcoreSetStorageV3Enabled(C.bool(storageV3Enabled))
-	C.SegcoreSetEnableGrowingSourceFlush(C.bool(v))
-	if v {
-		mlog.Info(ctx, "enableGrowingSourceFlush=true: growing segments retain raw field chunks for StorageV3 growing-source flush")
-	}
+// SyncAsyncGrowingIndexBuild pushes the async growing-index first-build switch
+// into segcore and registers hot-update watchers. Each growing segment captures
+// the settings at construction, including for fields staged during schema reopen.
+func SyncAsyncGrowingIndexBuild(ctx context.Context, params *paramtable.ComponentParam) {
+	registerConfigWatcherWithCatchUp(func(syncConfig func()) {
+		params.Watch(params.QueryNodeCfg.InterimIndexAsyncBuild.Key,
+			config.NewHandler("qn.segcore.asyncGrowingBuild", func(evt *config.Event) {
+				syncConfig()
+				mlog.Info(ctx, "asyncGrowingBuild updated, affects growing segments created afterwards",
+					mlog.Bool("value", params.QueryNodeCfg.InterimIndexAsyncBuild.GetAsBool()))
+			}))
+		params.Watch(params.QueryNodeCfg.InterimIndexAsyncFinalizeBudgetMs.Key,
+			config.NewHandler("qn.segcore.asyncGrowingFinalizeBudgetMs", func(evt *config.Event) {
+				syncConfig()
+				mlog.Info(ctx, "asyncGrowingFinalizeBudgetMs updated, affects growing segments created afterwards",
+					mlog.Int64("value", params.QueryNodeCfg.InterimIndexAsyncFinalizeBudgetMs.GetAsInt64()))
+			}))
+		params.Watch(params.QueryNodeCfg.InterimIndexAsyncCatchupDeadlineMs.Key,
+			config.NewHandler("qn.segcore.asyncGrowingCatchupDeadlineMs", func(evt *config.Event) {
+				syncConfig()
+				mlog.Info(ctx, "asyncGrowingCatchupDeadlineMs updated, affects growing segments created afterwards",
+					mlog.Int64("value", params.QueryNodeCfg.InterimIndexAsyncCatchupDeadlineMs.GetAsInt64()))
+			}))
+	}, func() {
+		C.SegcoreSetEnableAsyncGrowingIndexBuild(
+			C.bool(params.QueryNodeCfg.InterimIndexAsyncBuild.GetAsBool()))
+		C.SegcoreSetAsyncGrowingIndexFinalizeBudgetMs(
+			C.int64_t(params.QueryNodeCfg.InterimIndexAsyncFinalizeBudgetMs.GetAsInt64()))
+		C.SegcoreSetAsyncGrowingIndexCatchupDeadlineMs(
+			C.int64_t(params.QueryNodeCfg.InterimIndexAsyncCatchupDeadlineMs.GetAsInt64()))
+	})
 }

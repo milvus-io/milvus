@@ -1,0 +1,467 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package adaptor_test
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/pkindex/dedup"
+	"github.com/milvus-io/milvus/internal/pkindex/engine"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/idempotency"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/lock"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/partialupdate"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/redo"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/replicate"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/registry"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	msgadaptor "github.com/milvus-io/milvus/pkg/v3/streaming/util/message/adaptor"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/options"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
+)
+
+type chainMemoryEngine struct {
+	mu   sync.RWMutex
+	data map[string][]byte
+}
+
+func (e *chainMemoryEngine) MultiGet(_ context.Context, keys [][]byte) ([][]byte, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	values := make([][]byte, len(keys))
+	for i, key := range keys {
+		if value, ok := e.data[string(key)]; ok {
+			values[i] = value
+		}
+	}
+	return values, nil
+}
+
+func (e *chainMemoryEngine) Write(_ context.Context, muts []engine.Mutation) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, mut := range muts {
+		if mut.Delete {
+			delete(e.data, string(mut.Key))
+			continue
+		}
+		e.data[string(mut.Key)] = append([]byte(nil), mut.Value...)
+	}
+	return nil
+}
+
+type chainPKIndexLookup struct {
+	mu      sync.RWMutex
+	targets map[string]interceptors.PKIndexTarget
+}
+
+func newChainPKIndexLookup(vchannel string, dt schemapb.DataType) *chainPKIndexLookup {
+	eng := &chainMemoryEngine{data: make(map[string][]byte)}
+	return &chainPKIndexLookup{
+		targets: map[string]interceptors.PKIndexTarget{
+			vchannel: {
+				Decider:    dedup.New(vchannel, eng, dedup.Config{}),
+				PKDataType: dt,
+			},
+		},
+	}
+}
+
+func (l *chainPKIndexLookup) Lookup(vchannel string) (interceptors.PKIndexTarget, bool) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	t, ok := l.targets[vchannel]
+	return t, ok
+}
+
+func (l *chainPKIndexLookup) closeAll() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, t := range l.targets {
+		t.Decider.Close()
+	}
+}
+
+type pkLookupInjectingBuilder struct {
+	lookup interceptors.PKIndexLookup
+	inner  interceptors.InterceptorBuilder
+}
+
+func (b pkLookupInjectingBuilder) Build(param *interceptors.InterceptorBuildParam) interceptors.Interceptor {
+	param.PKIndexLookup = b.lookup
+	return b.inner.Build(param)
+}
+
+func openPKIndexTestWAL(t *testing.T, pchannel, vchannel string) wal.WAL {
+	t.Helper()
+	walimplstest.Reset()
+	initResourceForTest(t)
+
+	lookup := newChainPKIndexLookup(vchannel, schemapb.DataType_Int64)
+	t.Cleanup(lookup.closeAll)
+
+	prevWAL := message.GetDefaultWALName()
+	message.RegisterDefaultWALName(message.WALNameTest)
+	t.Cleanup(func() { message.RegisterDefaultWALName(prevWAL) })
+
+	opener, err := registry.MustGetBuilder(
+		message.WALNameTest,
+		idempotency.NewInterceptorBuilder(),
+		redo.NewInterceptorBuilder(),
+		lock.NewInterceptorBuilder(),
+		replicate.NewInterceptorBuilder(),
+		timetick.NewInterceptorBuilder(),
+		pkLookupInjectingBuilder{lookup: lookup, inner: shard.NewInterceptorBuilder()},
+		partialupdate.NewInterceptorBuilder(),
+	).Build()
+	require.NoError(t, err)
+	t.Cleanup(func() { opener.Close() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	w, err := opener.Open(ctx, &wal.OpenOption{
+		Channel:        types.PChannelInfo{Name: pchannel, Term: 1},
+		DisableFlusher: true,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { w.Close() })
+	return w
+}
+
+func pkChainSchema() *schemapb.CollectionSchema {
+	return &schemapb.CollectionSchema{
+		Name:    "pk_chain_col",
+		Version: 0,
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true, AutoID: false},
+			{FieldID: 101, Name: "val", DataType: schemapb.DataType_Int64},
+		},
+	}
+}
+
+func pkChainInsertV2(vchannel string, colID, partID int64, pks, vals []int64, idemKey ...message.IdempotencyKey) message.MutableMessage {
+	rowIDs := make([]int64, len(pks))
+	for i := range pks {
+		rowIDs[i] = int64(10000 + i)
+	}
+	var rowMapping *messagespb.RequestRowMapping
+	if len(idemKey) > 0 && idemKey[0] != "" {
+		offsets := make([]uint32, len(pks))
+		for i := range pks {
+			offsets[i] = uint32(i)
+		}
+		rowMapping = &messagespb.RequestRowMapping{RowOffsets: offsets}
+	}
+	builder := message.NewInsertMessageBuilderV2().
+		WithVChannel(vchannel).
+		WithHeader(&message.InsertMessageHeaderV2{
+			CollectionId:  colID,
+			Partitions:    []*message.PartitionSegmentAssignment{{PartitionId: partID, Rows: uint64(len(pks))}},
+			SchemaVersion: proto.Int32(0),
+		}).
+		WithBody(&message.InsertMessageBody{
+			Rows: &message.InsertRows{
+				PrimaryKeys:       &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: pks}}},
+				RowIdsEncoding:    &message.InsertRows_RowIds{RowIds: &schemapb.LongArray{Data: rowIDs}},
+				RequestRowMapping: rowMapping,
+				Columns: []*schemapb.FieldData{{
+					FieldId: 101,
+					Type:    schemapb.DataType_Int64,
+					Field: &schemapb.FieldData_Scalars{
+						Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: vals}}},
+					},
+				}},
+			},
+		})
+	if len(idemKey) > 0 && idemKey[0] != "" {
+		builder = builder.WithIdempotencyKey(idemKey[0])
+	}
+	return builder.MustBuildMutable()
+}
+
+func readWALMessages(t *testing.T, ctx context.Context, w wal.WAL, vchannel string, want int) []message.ImmutableMessage {
+	t.Helper()
+	var msgs []message.ImmutableMessage
+	done := make(chan struct{})
+	scanner, err := w.Read(ctx, wal.ReadOption{
+		VChannel:      vchannel,
+		DeliverPolicy: options.DeliverPolicyAll(),
+		MessageFilter: []options.DeliverFilter{options.DeliverFilterMessageType(message.MessageTypeInsert, message.MessageTypeUpsert)},
+		MesasgeHandler: msgadaptor.ChanMessageHandler(func() chan message.ImmutableMessage {
+			ch := make(chan message.ImmutableMessage, 32)
+			go func() {
+				defer close(done)
+				for m := range ch {
+					if m.MessageType() != message.MessageTypeInsert && m.MessageType() != message.MessageTypeUpsert {
+						continue
+					}
+					msgs = append(msgs, m)
+					if len(msgs) >= want {
+						return
+					}
+				}
+			}()
+			return ch
+		}()),
+	})
+	require.NoError(t, err)
+	select {
+	case <-done:
+		scanner.Close()
+	case <-ctx.Done():
+		scanner.Close()
+		<-done
+		t.Fatalf("timed out waiting for %d messages, got %d", want, len(msgs))
+	}
+	return msgs
+}
+
+func TestPKIndexChainInsertPromotionUpsertMergeAndQueryMVCC(t *testing.T) {
+	const (
+		pchannel = "pk-chain-p0"
+		vchannel = "pk-chain-p0_1v0"
+		colID    = int64(1)
+		partID   = int64(10)
+	)
+	w := openPKIndexTestWAL(t, pchannel, vchannel)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// Create collection.
+	createMsg := message.NewCreateCollectionMessageBuilderV1().
+		WithVChannel(vchannel).
+		WithHeader(&messagespb.CreateCollectionMessageHeader{CollectionId: colID, PartitionIds: []int64{partID}}).
+		WithBody(&msgpb.CreateCollectionRequest{CollectionName: "pk_chain_col", CollectionSchema: pkChainSchema()}).
+		MustBuildMutable()
+	_, err := w.Append(ctx, createMsg)
+	require.NoError(t, err)
+
+	inspector := resource.Resource().TimeTickInspector()
+	mvccMgr := inspector.MustGetOperator(w.Channel()).MVCCManager()
+	waitQueryMVCC := func(minTT uint64) uint64 {
+		var transformTT uint64
+		require.Eventually(t, func() bool {
+			inspector.TriggerSync(w.Channel(), true)
+			snap, ready := mvccMgr.QueryMVCC().Snapshot(vchannel, minTT)
+			if !ready {
+				return false
+			}
+			transformTT = snap.TransformingTimetick
+			return true
+		}, 10*time.Second, 10*time.Millisecond)
+		return transformTT
+	}
+
+	// 1. Insert V2 of brand-new keys [1, 2] stays Insert V2; does not advance TransformingTimetick past res1.
+	res1, err := w.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{1, 2}, []int64{10, 20}))
+	require.NoError(t, err)
+	transformAfterInsert := waitQueryMVCC(res1.TimeTick)
+	assert.Less(t, transformAfterInsert, res1.TimeTick, "pure Insert V2 must not advance TransformingTimetick")
+
+	// 2. Insert V2 of overlapping key 2 and new key 3 derives an Upsert V2 without mutating the original message.
+	// TimeTick consumes the derived Upsert V2 via ExtraAppendResult for Acker.Ack (WAB + QueryMVCC) and UpdateMVCC.
+	msg2 := pkChainInsertV2(vchannel, colID, partID, []int64{2, 3}, []int64{21, 31})
+	res2, err := w.Append(ctx, msg2)
+	require.NoError(t, err)
+	assert.Equal(t, message.MessageTypeInsert, msg2.MessageType(), "caller's original Insert V2 must remain untouched")
+	transformAfterPromoted := waitQueryMVCC(res2.TimeTick)
+	assert.GreaterOrEqual(t, transformAfterPromoted, res2.TimeTick, "promoted Upsert V2 must advance TransformingTimetick")
+
+	// 3. Intra-batch duplicate PK is rejected with InvalidArgument.
+	_, err = w.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{9, 9}, []int64{90, 91}))
+	require.Error(t, err)
+	assert.True(t, status.AsStreamingError(err).IsInvalidArgument())
+
+	// 4. Transactional Insert V2 and legacy Insert V1 are rejected as unrecoverable.
+	txnMsg := pkChainInsertV2(vchannel, colID, partID, []int64{10}, []int64{100}).WithTxnContext(message.TxnContext{TxnID: 1})
+	_, err = w.Append(ctx, txnMsg)
+	require.Error(t, err)
+	assert.True(t, status.AsStreamingError(err).IsUnrecoverable())
+
+	legacyV1 := message.NewInsertMessageBuilderV1().
+		WithVChannel(vchannel).
+		WithHeader(&messagespb.InsertMessageHeader{CollectionId: colID, Partitions: []*messagespb.PartitionSegmentAssignment{{PartitionId: partID, Rows: 1}}}).
+		WithBody(&msgpb.InsertRequest{}).
+		MustBuildMutable()
+	_, err = w.Append(ctx, legacyV1)
+	require.Error(t, err)
+	assert.True(t, status.AsStreamingError(err).IsUnrecoverable())
+
+	// 5. Idempotency retry on a promoted Insert V2 returns the original AppendResult without duplicating writes.
+	idemKey := message.NewCollectionScopedIdempotencyKey(colID, "pkindex-idem-1")
+	res3a, err := w.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{3}, []int64{32}, idemKey))
+	require.NoError(t, err)
+	res3b, err := w.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{3}, []int64{32}, idemKey))
+	require.NoError(t, err)
+	assert.Equal(t, res3a.MessageID, res3b.MessageID)
+	assert.Equal(t, res3a.TimeTick, res3b.TimeTick)
+
+	// 6. Upsert V2 with a single-partition delete effect for [1] keeps it AND appends AllPartitions [1].
+	partEffect := &messagespb.UpsertDeleteEffect{
+		Scope:     &messagespb.UpsertDeleteEffect_PartitionId{PartitionId: partID},
+		KeySource: &messagespb.UpsertDeleteEffect_PrimaryKeys{PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1}}}}},
+	}
+	upsertMsg := message.NewUpsertMessageBuilderV2().
+		WithVChannel(vchannel).
+		WithHeader(&message.UpsertMessageHeader{
+			CollectionId:  colID,
+			Partitions:    []*message.PartitionSegmentAssignment{{PartitionId: partID, Rows: 2}},
+			SchemaVersion: proto.Int32(0),
+			DeleteRows:    1,
+		}).
+		WithBody(&message.UpsertMessageBody{
+			Rows: &message.InsertRows{
+				PrimaryKeys:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 4}}}},
+				RowIdsEncoding: &message.InsertRows_RowIds{RowIds: &schemapb.LongArray{Data: []int64{20001, 20002}}},
+				Columns: []*schemapb.FieldData{{
+					FieldId: 101,
+					Type:    schemapb.DataType_Int64,
+					Field: &schemapb.FieldData_Scalars{
+						Scalars: &schemapb.ScalarField{Data: &schemapb.ScalarField_LongData{LongData: &schemapb.LongArray{Data: []int64{11, 41}}}},
+					},
+				}},
+			},
+			DeleteEffects: []*messagespb.UpsertDeleteEffect{partEffect},
+		}).
+		MustBuildMutable()
+	res4, err := w.Append(ctx, upsertMsg)
+	require.NoError(t, err)
+	assert.Greater(t, res4.TimeTick, res3a.TimeTick)
+
+	// Verify exact messages persisted in the WAL/WAB.
+	persisted := readWALMessages(t, ctx, w, vchannel, 4)
+	require.Len(t, persisted, 4)
+
+	// Msg 0: Insert V2 (no duplicates).
+	assert.Equal(t, res1.MessageID, persisted[0].MessageID())
+	assert.Equal(t, message.MessageTypeInsert, persisted[0].MessageType())
+	assert.Equal(t, message.VersionV2, persisted[0].Version())
+
+	// Msg 1: Promoted Upsert V2 with AllPartitions delete [2].
+	assert.Equal(t, res2.MessageID, persisted[1].MessageID())
+	assert.Equal(t, message.MessageTypeUpsert, persisted[1].MessageType())
+	u1 := message.MustAsImmutableUpsertMessageV2(persisted[1])
+	assert.Equal(t, uint64(1), u1.Header().GetDeleteRows())
+	b1, err := u1.Body(ctx)
+	require.NoError(t, err)
+	require.Len(t, b1.GetDeleteEffects(), 1)
+	assert.NotNil(t, b1.GetDeleteEffects()[0].GetAllPartitions())
+	assert.Equal(t, []int64{2}, b1.GetDeleteEffects()[0].GetPrimaryKeys().GetIntId().GetData())
+	assert.Equal(t, []int64{21, 31}, b1.GetRows().GetColumns()[0].GetScalars().GetLongData().GetData())
+
+	// Msg 2: Idempotent promoted Upsert V2 with AllPartitions delete [3].
+	assert.Equal(t, res3a.MessageID, persisted[2].MessageID())
+	assert.Equal(t, message.MessageTypeUpsert, persisted[2].MessageType())
+	u2 := message.MustAsImmutableUpsertMessageV2(persisted[2])
+	assert.Equal(t, uint64(1), u2.Header().GetDeleteRows())
+
+	// Msg 3: Upsert V2 preserving partition-scoped [1] + appending AllPartitions [1].
+	assert.Equal(t, res4.MessageID, persisted[3].MessageID())
+	assert.Equal(t, message.MessageTypeUpsert, persisted[3].MessageType())
+	u3 := message.MustAsImmutableUpsertMessageV2(persisted[3])
+	assert.Equal(t, uint64(2), u3.Header().GetDeleteRows())
+	b3, err := u3.Body(ctx)
+	require.NoError(t, err)
+	require.Len(t, b3.GetDeleteEffects(), 2)
+	assert.Equal(t, partID, b3.GetDeleteEffects()[0].GetPartitionId())
+	assert.NotNil(t, b3.GetDeleteEffects()[1].GetAllPartitions())
+	assert.Equal(t, []int64{1}, b3.GetDeleteEffects()[1].GetPrimaryKeys().GetIntId().GetData())
+}
+
+func TestPKIndexChainConcurrentSamePKAndFlush(t *testing.T) {
+	const (
+		pchannel = "pk-chain-conc-p0"
+		vchannel = "pk-chain-conc-p0_1v0"
+		colID    = int64(1)
+		partID   = int64(10)
+		writers  = 8
+	)
+	w := openPKIndexTestWAL(t, pchannel, vchannel)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	createMsg := message.NewCreateCollectionMessageBuilderV1().
+		WithVChannel(vchannel).
+		WithHeader(&messagespb.CreateCollectionMessageHeader{CollectionId: colID, PartitionIds: []int64{partID}}).
+		WithBody(&msgpb.CreateCollectionRequest{CollectionName: "pk_chain_col", CollectionSchema: pkChainSchema()}).
+		MustBuildMutable()
+	_, err := w.Append(ctx, createMsg)
+	require.NoError(t, err)
+
+	// All writers concurrently write the exact same PK=42 while a ManualFlush runs concurrently.
+	var wg sync.WaitGroup
+	errs := make(chan error, writers+1)
+	for i := 0; i < writers; i++ {
+		wg.Add(1)
+		go func(v int64) {
+			defer wg.Done()
+			_, err := w.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{42}, []int64{v}))
+			errs <- err
+		}(int64(i))
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		flushMsg := message.NewManualFlushMessageBuilderV2().
+			WithVChannel(vchannel).
+			WithHeader(&message.ManualFlushMessageHeader{CollectionId: colID}).
+			WithBody(&message.ManualFlushMessageBody{}).
+			MustBuildMutable()
+		_, err := w.Append(ctx, flushMsg)
+		errs <- err
+	}()
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+
+	// Exactly 1 message (the earliest) stayed Insert V2; the remaining writers-1 were promoted to Upsert V2.
+	persisted := readWALMessages(t, ctx, w, vchannel, writers)
+	require.Len(t, persisted, writers)
+	insertCount := 0
+	upsertCount := 0
+	for i, m := range persisted {
+		if m.MessageType() == message.MessageTypeInsert {
+			insertCount++
+			assert.Equal(t, 0, i, "only the first write of key 42 may stay Insert V2")
+		} else {
+			require.Equal(t, message.MessageTypeUpsert, m.MessageType())
+			upsertCount++
+			u := message.MustAsImmutableUpsertMessageV2(m)
+			assert.Equal(t, uint64(1), u.Header().GetDeleteRows())
+		}
+	}
+	assert.Equal(t, 1, insertCount)
+	assert.Equal(t, writers-1, upsertCount)
+}

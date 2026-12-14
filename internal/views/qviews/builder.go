@@ -16,6 +16,8 @@ func NewQueryViewAtCoordBuilderFromView(view *viewpb.QueryViewOfShard) *QueryVie
 	b := &QueryViewAtCoordBuilder{
 		collectionID: m.GetCollectionId(), replicaID: m.GetReplicaId(), vchannel: m.GetVchannel(),
 		dataVersion: FromProtoDataVersion(m.GetVersion().GetDataVersion()), queryVersion: m.GetVersion().GetQueryVersion(),
+		minimumHandoffDataVersion:   FromProtoDataVersion(m.GetMinimumHandoffDataVersion()),
+		requiredStreamingVersion:    m.GetRequiredStreamingVersion(),
 		transformStartAfterTimetick: m.GetTransformStartAfterTimetick(),
 		loadInfoVersion:             m.GetLoadInfoVersion(), schemaVersion: m.GetSchemaVersion(),
 		assignments: make(map[int64]map[int64][]int64), segmentManifestVersions: make(map[int64]int64),
@@ -52,7 +54,9 @@ type QueryViewAtCoordBuilder struct {
 	replicaID                   int64
 	vchannel                    string
 	dataVersion                 DataVersion
+	minimumHandoffDataVersion   DataVersion
 	queryVersion                int64
+	requiredStreamingVersion    int64
 	transformStartAfterTimetick uint64
 	loadInfoVersion             uint64
 	schemaVersion               int32
@@ -89,6 +93,8 @@ func NewQueryViewAtCoordBuilder(replicaID int64, dataView *viewpb.DataViewOfColl
 		replicaID:                   replicaID,
 		vchannel:                    vchannel,
 		dataVersion:                 FromProtoDataVersion(dataView.DataVersion),
+		minimumHandoffDataVersion:   FromProtoDataVersion(dataView.GetMinimumHandoffDataVersion()),
+		requiredStreamingVersion:    shardView.GetRequiredStreamingVersion(),
 		transformStartAfterTimetick: min(shardView.GetGrowingTransformStartAfterTimetick(), shardView.GetCompactedTransformStartAfterTimetick()),
 		queryVersion:                1,
 		assignments:                 make(map[int64]map[int64][]int64),
@@ -103,7 +109,9 @@ func NewQueryViewAtCoordBuilder(replicaID int64, dataView *viewpb.DataViewOfColl
 type QueryViewBuilderMetadata struct {
 	CollectionID                int64
 	DataVersion                 DataVersion
+	MinimumHandoffDataVersion   DataVersion
 	SchemaVersion               int32
+	RequiredStreamingVersion    int64
 	TransformStartAfterTimetick uint64
 	SegmentManifestVersions     map[int64]int64
 	PartitionStatsVersions      map[int64]int64
@@ -115,6 +123,8 @@ func NewQueryViewAtCoordBuilderFromMetadata(id ShardID, metadata QueryViewBuilde
 	return &QueryViewAtCoordBuilder{
 		collectionID: metadata.CollectionID, replicaID: id.ReplicaID, vchannel: id.VChannel,
 		dataVersion: metadata.DataVersion, queryVersion: 1, schemaVersion: metadata.SchemaVersion,
+		minimumHandoffDataVersion:   metadata.MinimumHandoffDataVersion,
+		requiredStreamingVersion:    metadata.RequiredStreamingVersion,
 		transformStartAfterTimetick: metadata.TransformStartAfterTimetick,
 		segmentManifestVersions:     metadata.SegmentManifestVersions,
 		partitionStatsVersions:      metadata.PartitionStatsVersions,
@@ -172,9 +182,13 @@ func (b *QueryViewAtCoordBuilder) Build() *viewpb.QueryViewOfShard {
 			QueryVersion: b.queryVersion,
 		},
 		State:                       viewpb.QueryViewState_QueryViewStatePreparing,
+		RequiredStreamingVersion:    b.requiredStreamingVersion,
 		TransformStartAfterTimetick: b.transformStartAfterTimetick,
 		LoadInfoVersion:             b.loadInfoVersion,
 		SchemaVersion:               b.schemaVersion,
+	}
+	if b.minimumHandoffDataVersion != (DataVersion{}) {
+		meta.MinimumHandoffDataVersion = b.minimumHandoffDataVersion.IntoProto()
 	}
 	if b.control != nil {
 		meta.Control = proto.Clone(b.control).(*viewpb.QueryViewControl)
