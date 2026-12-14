@@ -98,5 +98,6 @@ A task's collection reservation protects segment metadata and source files,
 including L0 inputs retired by compaction between the business ACK and AckAll.
 DataCoord reconciles the loadable projection before pinning. A successful
 preparation retains its reference across uncertain catalog writes. MixCoord
-re-pins persisted versions before version GC. Durable TOMBSTONE releases the
-references after snapshot publication. See [Snapshot selection](snapshot.md).
+restores exact references before version GC. AckAll releases the references
+on success. The collection reservation still guards `recycleDataViews` and
+segment deletion until durable TOMBSTONE. See [Snapshot selection](snapshot.md).

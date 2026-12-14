@@ -47,7 +47,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -452,7 +451,7 @@ func (sm *Manager) CreateSnapshot(
 }
 
 type dataViewSnapshotGenerator interface {
-	GenSnapshotFromDataViews(context.Context, int64, []*msgpb.MsgPosition, map[string]*viewpb.DataVersion) (*snapshotstorage.SnapshotData, error)
+	GenSnapshotFromDataViews(context.Context, int64, []*msgpb.MsgPosition, map[string]*message.AppendResult) (*snapshotstorage.SnapshotData, error)
 }
 
 // CreateSnapshotWithID applies a durable snapshot recipe. A supplied ID belongs to
@@ -464,7 +463,7 @@ func (sm *Manager) CreateSnapshotWithID(
 	compactionProtectionSeconds int64,
 	positions []*msgpb.MsgPosition,
 	snapshotID int64,
-	versions map[string]*viewpb.DataVersion,
+	acks map[string]*message.AppendResult,
 ) (int64, error) {
 	// Lock to prevent TOCTOU race on snapshot name uniqueness check
 	sm.createSnapshotLocks.Lock(collectionID)
@@ -532,8 +531,8 @@ func (sm *Manager) CreateSnapshotWithID(
 	// Generate snapshot data
 	var snapshotData *snapshotstorage.SnapshotData
 	var err error
-	if versions != nil {
-		snapshotData, err = sm.handler.(dataViewSnapshotGenerator).GenSnapshotFromDataViews(ctx, collectionID, positions, versions)
+	if acks != nil {
+		snapshotData, err = sm.handler.(dataViewSnapshotGenerator).GenSnapshotFromDataViews(ctx, collectionID, positions, acks)
 	} else {
 		snapshotData, err = sm.handler.GenSnapshot(ctx, collectionID, positions)
 	}

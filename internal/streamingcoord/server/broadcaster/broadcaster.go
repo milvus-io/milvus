@@ -6,6 +6,7 @@ import (
 	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 )
@@ -23,9 +24,11 @@ func IsBroadcastTaskNotCreated(err error) bool {
 }
 
 // DataViewSource supplies local refs for business ACKs and exact recovery.
+// CheckMissing decides whether replay can proceed without a collected version.
 type DataViewSource struct {
 	qviews.DataViewRefProvider
-	Refresh func(context.Context, int64) (qviews.DataViewRef, error)
+	Refresh      func(context.Context, int64) (qviews.DataViewRef, error)
+	CheckMissing func(context.Context, message.BroadcastMutableMessage, int64, *viewpb.DataVersion) error
 }
 
 type Broadcaster interface {

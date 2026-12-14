@@ -58,11 +58,21 @@ func (a *testViewProvider) Get(_ context.Context, id int64, v *viewpb.DataVersio
 }
 
 func TestDataViewSourceAckRecovery(t *testing.T) {
+	for _, msg := range []message.BroadcastMutableMessage{
+		message.NewCreateIndexMessageBuilderV2().WithHeader(&message.CreateIndexMessageHeader{CollectionId: 7}).WithBody(&message.CreateIndexMessageBody{}).WithBroadcast([]string{"p_7v0", "x_vcchan"}, message.OptBuildBroadcastAckBarrier()).MustBuildBroadcast().WithBroadcastID(42),
+		message.NewCreateSnapshotMessageBuilderV2().WithHeader(&message.CreateSnapshotMessageHeader{CollectionId: 7, SnapshotId: 42}).WithBody(&message.CreateSnapshotMessageBody{}).WithBroadcast([]string{"p_7v0", "x_vcchan"}, message.OptBuildBroadcastAckBarrier()).MustBuildBroadcast().WithBroadcastID(42),
+	} {
+		t.Run(msg.MessageType().String(), func(t *testing.T) {
+			testDataViewSourceAckRecovery(t, msg)
+		})
+	}
+}
+
+func testDataViewSourceAckRecovery(t *testing.T, msg message.BroadcastMutableMessage) {
 	paramtable.Init()
 	registry.ResetRegistration()
 	t.Cleanup(registry.ResetRegistration)
 	resource.InitForTest(resource.OptStreamingCatalog(&schemaTestCatalog{}))
-	msg := message.NewCreateIndexMessageBuilderV2().WithHeader(&message.CreateIndexMessageHeader{CollectionId: 7}).WithBody(&message.CreateIndexMessageBody{}).WithBroadcast([]string{"p_7v0", "x_vcchan"}, message.OptBuildBroadcastAckBarrier()).MustBuildBroadcast().WithBroadcastID(42)
 	scheduler := newAckCallbackScheduler(mlog.With())
 	task := newBroadcastTaskFromBroadcastMessage(msg, newBroadcasterMetrics(), scheduler)
 	task.SetLogger(mlog.With())
@@ -120,7 +130,11 @@ func TestDataViewSourceAckRecovery(t *testing.T) {
 	local := transport.WithTimeTick(500).WithLastConfirmed(id).IntoImmutableMessage(id)
 	peerMessage := local.IntoBroadcastMutableMessage()
 	require.Equal(t, msg.Payload(), peerMessage.Payload())
-	require.EqualValues(t, 7, message.MustAsBroadcastCreateIndexMessageV2(peerMessage).Header().CollectionId)
+	if msg.MessageType() == message.MessageTypeCreateSnapshot {
+		require.EqualValues(t, 7, message.MustAsBroadcastCreateSnapshotMessageV2(peerMessage).Header().CollectionId)
+	} else {
+		require.EqualValues(t, 7, message.MustAsBroadcastCreateIndexMessageV2(peerMessage).Header().CollectionId)
+	}
 	require.EqualValues(t, 100, local.ReplicateHeader().TimeTick)
 	replica := newBroadcastTaskFromBroadcastMessage(peerMessage, newBroadcasterMetrics(), scheduler)
 	replica.SetLogger(mlog.With())
@@ -175,15 +189,29 @@ func TestDataViewRefHeldUntilDurableTombstone(t *testing.T) {
 }
 
 func TestDataViewRefAckAllRetries(t *testing.T) {
+	for _, msg := range []message.BroadcastMutableMessage{
+		message.NewCreateIndexMessageBuilderV2().
+			WithHeader(&message.CreateIndexMessageHeader{CollectionId: 7}).
+			WithBody(&message.CreateIndexMessageBody{}).
+			WithBroadcast([]string{"p_7v0", "q_7v1", "x_vcchan"}, message.OptBuildBroadcastAckBarrier()).
+			MustBuildBroadcast().WithBroadcastID(42),
+		message.NewCreateSnapshotMessageBuilderV2().
+			WithHeader(&message.CreateSnapshotMessageHeader{CollectionId: 7, SnapshotId: 42}).
+			WithBody(&message.CreateSnapshotMessageBody{}).
+			WithBroadcast([]string{"p_7v0", "q_7v1", "x_vcchan"}, message.OptBuildBroadcastAckBarrier()).
+			MustBuildBroadcast().WithBroadcastID(42),
+	} {
+		t.Run(msg.MessageType().String(), func(t *testing.T) {
+			testDataViewRefAckAllRetries(t, msg)
+		})
+	}
+}
+
+func testDataViewRefAckAllRetries(t *testing.T, msg message.BroadcastMutableMessage) {
 	paramtable.Init()
 	registry.ResetRegistration()
 	t.Cleanup(registry.ResetRegistration)
 	resource.InitForTest(resource.OptStreamingCatalog(&schemaTestCatalog{}))
-	msg := message.NewCreateIndexMessageBuilderV2().
-		WithHeader(&message.CreateIndexMessageHeader{CollectionId: 7}).
-		WithBody(&message.CreateIndexMessageBody{}).
-		WithBroadcast([]string{"p_7v0", "q_7v1", "x_vcchan"}, message.OptBuildBroadcastAckBarrier()).
-		MustBuildBroadcast().WithBroadcastID(42)
 	scheduler := newAckCallbackScheduler(mlog.With())
 	defer scheduler.notifier.Cancel()
 	task := newBroadcastTaskFromBroadcastMessage(msg, newBroadcasterMetrics(), scheduler)
@@ -216,12 +244,12 @@ func TestDataViewRefAckAllRetries(t *testing.T) {
 		require.NoError(t, task.Ack(t.Context(), schemaTestAck(msg, ch, 100)))
 	}
 	attempts := 0
-	registry.RegisterCreateIndexV2AckCallback(func(_ context.Context, r message.BroadcastResultCreateIndexMessageV2) error {
+	callback := func(_ context.Context, results map[string]*message.AppendResult) error {
 		attempts++
 		require.Zero(t, provider.released)
-		require.Nil(t, r.Results["x_vcchan"].DataView)
+		require.Nil(t, results["x_vcchan"].DataView)
 		for i, ch := range []string{"p_7v0", "q_7v1"} {
-			ack := r.Results[ch]
+			ack := results[ch]
 			require.EqualValues(t, i+1, ack.AckDataVersion.CompactVersion)
 			require.True(t, proto.Equal(ack.AckDataVersion, ack.DataView().DataVersion))
 		}
@@ -229,6 +257,12 @@ func TestDataViewRefAckAllRetries(t *testing.T) {
 			return merr.ErrServiceUnavailable
 		}
 		return nil
+	}
+	registry.RegisterCreateIndexV2AckCallback(func(ctx context.Context, r message.BroadcastResultCreateIndexMessageV2) error {
+		return callback(ctx, r.Results)
+	})
+	registry.RegisterCreateSnapshotV2AckCallback(func(ctx context.Context, r message.BroadcastResultCreateSnapshotMessageV2) error {
+		return callback(ctx, r.Results)
 	})
 	require.NoError(t, scheduler.executeAckCallback(task, scheduler.rkLocker.Lock()))
 	require.Equal(t, 2, attempts)
@@ -247,15 +281,29 @@ func TestDataViewRefAckAllRetries(t *testing.T) {
 }
 
 func TestDataViewRefRecoveryWaitsForAttachAndReleasesOnClose(t *testing.T) {
+	for _, msg := range []message.BroadcastMutableMessage{
+		message.NewCreateIndexMessageBuilderV2().
+			WithHeader(&message.CreateIndexMessageHeader{CollectionId: 7}).
+			WithBody(&message.CreateIndexMessageBody{}).
+			WithBroadcast([]string{"p_7v0"}, message.OptBuildBroadcastAckBarrier()).
+			MustBuildBroadcast().WithBroadcastID(42),
+		message.NewCreateSnapshotMessageBuilderV2().
+			WithHeader(&message.CreateSnapshotMessageHeader{CollectionId: 7, SnapshotId: 42}).
+			WithBody(&message.CreateSnapshotMessageBody{}).
+			WithBroadcast([]string{"p_7v0"}, message.OptBuildBroadcastAckBarrier()).
+			MustBuildBroadcast().WithBroadcastID(42),
+	} {
+		t.Run(msg.MessageType().String(), func(t *testing.T) {
+			testDataViewRefRecoveryWaitsForAttachAndReleasesOnClose(t, msg)
+		})
+	}
+}
+
+func testDataViewRefRecoveryWaitsForAttachAndReleasesOnClose(t *testing.T, msg message.BroadcastMutableMessage) {
 	paramtable.Init()
 	registry.ResetRegistration()
 	t.Cleanup(registry.ResetRegistration)
 	resource.InitForTest(resource.OptStreamingCatalog(&schemaTestCatalog{}))
-	msg := message.NewCreateIndexMessageBuilderV2().
-		WithHeader(&message.CreateIndexMessageHeader{CollectionId: 7}).
-		WithBody(&message.CreateIndexMessageBody{}).
-		WithBroadcast([]string{"p_7v0"}, message.OptBuildBroadcastAckBarrier()).
-		MustBuildBroadcast().WithBroadcastID(42)
 	id := schemaTestAck(msg, "p_7v0", 100).MessageID().IntoProto()
 	row := &streamingpb.BroadcastTask{
 		Message: msg.IntoMessageProto(), State: streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_REPLICATED,
@@ -263,14 +311,20 @@ func TestDataViewRefRecoveryWaitsForAttachAndReleasesOnClose(t *testing.T) {
 		AckedVchannelBitmap: []byte{1},
 	}
 	seen := make(chan int64, 1)
-	registry.RegisterCreateIndexV2AckCallback(func(ctx context.Context, r message.BroadcastResultCreateIndexMessageV2) error {
+	callback := func(ctx context.Context, results map[string]*message.AppendResult) error {
 		var version int64
-		if read := r.Results["p_7v0"].DataView; read != nil {
+		if read := results["p_7v0"].DataView; read != nil {
 			version = read().DataVersion.CompactVersion
 		}
 		seen <- version
 		<-ctx.Done()
 		return ctx.Err()
+	}
+	registry.RegisterCreateIndexV2AckCallback(func(ctx context.Context, r message.BroadcastResultCreateIndexMessageV2) error {
+		return callback(ctx, r.Results)
+	})
+	registry.RegisterCreateSnapshotV2AckCallback(func(ctx context.Context, r message.BroadcastResultCreateSnapshotMessageV2) error {
+		return callback(ctx, r.Results)
 	})
 	bm := newBroadcastTaskManager([]*streamingpb.BroadcastTask{row})
 	closeBM := sync.OnceFunc(bm.Close)

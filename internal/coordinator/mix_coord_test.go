@@ -318,6 +318,7 @@ func TestMixCoordInitializesBeforeStartingDataAndQueryCoord(t *testing.T) {
 		}).Build()
 		mockey.Mock(broadcast.AttachDataViews).To(func(_ context.Context, source broadcaster.DataViewSource) error {
 			assert.NotNil(t, source.Refresh)
+			assert.NotNil(t, source.CheckMissing)
 			assert.EqualValues(t, 1, initialized.Load())
 			initialized.Add(1)
 			return nil

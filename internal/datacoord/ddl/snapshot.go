@@ -27,7 +27,6 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
-	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/adaptor"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -45,23 +44,20 @@ func (c *Callbacks) CreateSnapshotV2AckCallback(ctx context.Context, result mess
 	)
 	log.Info(ctx, "createSnapshotV2AckCallback received")
 
-	var versions map[string]*viewpb.DataVersion
+	var acks map[string]*message.AppendResult
 	if message.IsAckBarrier(result.Message) {
 		if header.GetSnapshotId() == 0 {
 			return merr.WrapErrDataIntegrityMsg("snapshot barrier has no ID")
 		}
-		versions = make(map[string]*viewpb.DataVersion)
+		acks = result.Results
 	}
 	positions := make([]*msgpb.MsgPosition, 0, len(result.Results))
 	for channel, fence := range result.Results {
 		if funcutil.IsControlChannel(channel) {
 			continue
 		}
-		if versions != nil {
-			if fence.AckDataVersion == nil {
-				return merr.WrapErrDataIntegrityMsg("snapshot shard %s has no pinned DataVersion", channel)
-			}
-			versions[channel] = fence.AckDataVersion
+		if acks != nil && fence.AckDataVersion == nil {
+			return merr.WrapErrDataIntegrityMsg("snapshot shard %s has no pinned DataVersion", channel)
 		}
 		positions = append(positions, &msgpb.MsgPosition{
 			ChannelName: channel,
@@ -75,7 +71,7 @@ func (c *Callbacks) CreateSnapshotV2AckCallback(ctx context.Context, result mess
 	var err error
 	if header.GetSnapshotId() != 0 {
 		snapshotID, err = c.SnapshotManager.(*snapshot.Manager).CreateSnapshotWithID(ctx, header.CollectionId,
-			header.Name, header.Description, header.CompactionProtectionSeconds, positions, header.GetSnapshotId(), versions)
+			header.Name, header.Description, header.CompactionProtectionSeconds, positions, header.GetSnapshotId(), acks)
 	} else {
 		snapshotID, err = c.SnapshotManager.CreateSnapshot(ctx, header.CollectionId, header.Name, header.Description, header.CompactionProtectionSeconds, positions)
 	}
