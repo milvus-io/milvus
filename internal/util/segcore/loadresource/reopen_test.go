@@ -76,8 +76,8 @@ func TestReopenPhysicalReads(t *testing.T) {
 	group.MemorySize = 0
 	check(ReopenActions{Groups: [][]int64{{100, 101}}}, 0, 0, true)
 	group.MemorySize = 50
-	info.Stats.LoadResource.ColumnGroups[0] = group
-	check(ReopenActions{Groups: [][]int64{{100, 101}}}, 0, 0, true)
+	info.Stats.LoadResource.ColumnGroups[0] = &datapb.ColumnGroupStatistics{GroupId: 99, FieldIds: []int64{100, 101}, MemorySize: 70}
+	check(ReopenActions{Groups: projections}, 0, 0, true)
 	require.False(t, addPeak(&SegmentResourceUsage{MemoryBytes: math.MaxUint64}, 1, 0))
 	require.False(t, chargeReopenColumn(&SegmentResourceUsage{}, schema, &datapb.FieldBinlog{FieldID: 888, Binlogs: large.Binlogs}, opts))
 	require.False(t, chargeReopenColumn(&SegmentResourceUsage{}, schema, &datapb.FieldBinlog{FieldID: 100, Binlogs: []*datapb.Binlog{{}}}, opts))
@@ -103,6 +103,17 @@ func TestReopenReplacementPeak(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, reason)
 		require.Equal(t, SegmentResourceUsage{MemoryBytes: 500, DiskBytes: 120, FieldGPUMemoryBytes: []uint64{500}}, usage)
+		info.StorageVersion = storage.StorageV3
+		info.ManifestPath = "manifest"
+		info.Stats = &datapb.Statistics{DeltaBinlogSize: 12, LoadResource: &datapb.LoadResourceStatistics{
+			ColumnGroups: []*datapb.ColumnGroupStatistics{{FieldIds: []int64{101}, MemorySize: 50}},
+		}}
+		actions.Groups = [][]int64{{101}, {101}}
+		usage, reason, err = run()
+		require.NoError(t, err)
+		require.Empty(t, reason)
+		// One group and the new index. In-place reopen keeps the existing deletes.
+		require.Equal(t, SegmentResourceUsage{MemoryBytes: 600, DiskBytes: 120, FieldGPUMemoryBytes: []uint64{500}}, usage)
 		failure = merr.ErrServiceNotReady
 		_, _, err = run()
 		require.ErrorIs(t, err, failure)
@@ -128,8 +139,10 @@ func TestReopenReplacementPeak(t *testing.T) {
 
 func TestReopenSystemGroup(t *testing.T) {
 	group := &datapb.ColumnGroupStatistics{FieldIds: []int64{common.RowIDField, common.TimeStampField}, MemorySize: 64}
-	info := &querypb.SegmentLoadInfo{StorageVersion: storage.StorageV3, ManifestPath: "m", NumOfRows: 4,
-		Stats: &datapb.Statistics{LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{group}}}}
+	info := &querypb.SegmentLoadInfo{
+		StorageVersion: storage.StorageV3, ManifestPath: "m", NumOfRows: 4,
+		Stats: &datapb.Statistics{LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{group}}},
+	}
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, DataType: schemapb.DataType_FloatVector}}}
 	check := func(opts SegmentLoadingEstimateOptions, mem, disk uint64) {
 		t.Helper()
