@@ -1,11 +1,14 @@
 package huawei
 
 import (
+	"context"
+	"net/http"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/cockroachdb/errors"
+	"github.com/huaweicloud/huaweicloud-sdk-go-v3/core/sdkerr"
 	"github.com/huaweicloud/huaweicloud-sdk-go-v3/services/iam/v3/model"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
@@ -434,4 +437,67 @@ func TestHuaweiCredentialProvider_Retrieve_CacheHitAfterSuccess(t *testing.T) {
 	// Second call: expiration is 2h away, well past the 3min grace — should hit cache
 	_, err = c.Retrieve()
 	require.NoError(t, err)
+}
+
+func TestHuaweiCredentialProvider_ClassifyIAMError(t *testing.T) {
+	cases := []struct {
+		name      string
+		iamErr    error
+		wantErr   error
+		retryable bool
+	}{
+		{
+			name:      "401 unauthorized is permanent invalid credentials",
+			iamErr:    &sdkerr.ServiceResponseError{StatusCode: http.StatusUnauthorized, ErrorCode: "IAM.0001", ErrorMessage: "unauthorized"},
+			wantErr:   merr.ErrIoInvalidCredentials,
+			retryable: false,
+		},
+		{
+			name:      "403 forbidden is permanent permission denied",
+			iamErr:    &sdkerr.ServiceResponseError{StatusCode: http.StatusForbidden, ErrorCode: "IAM.0002", ErrorMessage: "agency denied"},
+			wantErr:   merr.ErrIoPermissionDenied,
+			retryable: false,
+		},
+		{
+			name:      "429 throttled is retryable too many requests",
+			iamErr:    &sdkerr.ServiceResponseError{StatusCode: http.StatusTooManyRequests, ErrorCode: "IAM.0003", ErrorMessage: "throttled"},
+			wantErr:   merr.ErrIoTooManyRequests,
+			retryable: true,
+		},
+		{
+			name:      "503 unavailable is retryable service unavailable",
+			iamErr:    &sdkerr.ServiceResponseError{StatusCode: http.StatusServiceUnavailable, ErrorCode: "IAM.0004", ErrorMessage: "unavailable"},
+			wantErr:   merr.ErrServiceUnavailable,
+			retryable: true,
+		},
+		{
+			name:      "timeout does not leak context deadline exceeded",
+			iamErr:    context.DeadlineExceeded,
+			wantErr:   merr.ErrServiceUnavailable,
+			retryable: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &HuaweiCredentialProvider{
+				inited:    true,
+				iamClient: &mockIAMClient{err: tc.iamErr},
+			}
+
+			_, err := c.Retrieve()
+			require.Error(t, err)
+			assert.ErrorIs(t, err, tc.wantErr)
+			assert.Equal(t, tc.retryable, merr.IsRetryableErr(err))
+			assert.False(t, errors.Is(err, context.DeadlineExceeded))
+
+			// Cooldown must preserve the last failure's error classification.
+			_, err = c.Retrieve()
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "cooldown")
+			assert.ErrorIs(t, err, tc.wantErr)
+			assert.Equal(t, tc.retryable, merr.IsRetryableErr(err))
+			assert.False(t, errors.Is(err, context.DeadlineExceeded))
+		})
+	}
 }
