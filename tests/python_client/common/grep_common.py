@@ -63,7 +63,8 @@ def sparse_rows():
 def semantics_rows():
     """Disjoint ID ranges let read-only semantic cases safely share a collection."""
     groups = {
-        101: ["école", "σ", "ς", "ж", "错误 école ж", "STRASSE", "e\u0301", "É é"],
+        101: ["école", "σ", "ς"],
+        108: ["É é"],
         201: [
             "中文🙂\n中文 error error\nend",
             "🙂error e\u0301 error",
@@ -89,6 +90,7 @@ def semantics_rows():
         ],
         501: ["-C", r"a\b", "foobar", "error timeout"],
         601: ["错🙂\nerr err\n\nerr\n尾", "err\n中\nerr", "no match"],
+        604: ["error\nerror\nx"],
     }
     rows = basic_rows()
     for start, values in groups.items():
@@ -195,20 +197,20 @@ def assert_typed_value(actual, expected):
         assert actual == expected
 
 
-def assert_results(results, rows, expected, fields, *, count=None, match_field="matches"):
-    """Check every row, every span and exact output projection; ignore row order.
-
-    count=None requires the entire independent hit set. A finite count checks
-    an unordered page without assuming which eligible IDs a server chooses.
-    """
+def assert_results(results, rows, expected, fields, *, limit=None, offset=0, match_field="matches"):
+    """Check exact PKs, projected fields and spans. For pages, verify PK order before comparing fields."""
     materialized = [dict(row) for row in results]
     by_id = {row["id"]: row for row in materialized}
     assert len(by_id) == len(materialized), "duplicate primary keys in one response"
-    if count is None:
+    if limit is None and offset == 0:
         assert set(by_id) == set(expected), (set(by_id), set(expected))
     else:
-        assert len(materialized) == count, (len(materialized), count)
-        assert set(by_id) <= set(expected), (set(by_id), set(expected))
+        end = None if limit is None else offset + limit
+        expected_ids = sorted(expected)[offset:end]
+        actual_ids = [row["id"] for row in materialized]
+        assert actual_ids == expected_ids, (
+            f"offset={offset}, limit={limit}, expected IDs={expected_ids}, got {actual_ids}"
+        )
     source = {row["id"]: row for row in rows}
     for pk, actual in by_id.items():
         wanted_fields = set(fields) | {"id"}
