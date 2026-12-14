@@ -358,6 +358,52 @@ func BenchmarkNQSignature(b *testing.B) {
 	}
 }
 
+func TestSQPollPrimaryKeepsSlotAfterMergedScan(t *testing.T) {
+	setExecutionSlots(t, "1")
+	q := &trackedQueue{handlePendingQueue: newHandlePendingQueue()}
+	s := newSQScheduler(746, q, metrics.QueryNodeSQScheduler)
+	t.Cleanup(s.Close)
+	a, b := newPollHandle(t, s), newPollHandle(t, s)
+	first, resume := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	defer unblock()
+	var order []string
+	primary, follower := indexedSearch(t, 1, 2, 3), indexedSearch(t, 2)
+	primary.ctx, follower.ctx = a.ctx, b.ctx
+	primary.visit = func(_ context.Context, i int) error {
+		if i == 0 {
+			close(first)
+			<-resume
+		}
+		order = append(order, "scan")
+		return nil
+	}
+	follower.successor = newStageRequest(b.ctx, "search_reduce", 1)
+	follower.successor.visit = func(context.Context, int) error {
+		order = append(order, "reduce")
+		return nil
+	}
+	patch := mockey.Mock(scanMergedSegment).To(func(context.Context, []*stageTask) ([]error, error) {
+		order = append(order, "merged")
+		return nil, nil
+	}).Build()
+	defer patch.UnPatch()
+	require.NoError(t, a.submit([]*stageRequest{primary}))
+	receive(t, first)
+	require.NoError(t, b.submit([]*stageRequest{follower}))
+	unblock()
+	receive(t, a.run.done)
+	receive(t, b.run.done)
+	require.NoError(t, a.run.err)
+	require.NoError(t, b.run.err)
+	require.Equal(t, []string{"scan", "merged", "scan", "reduce"}, order)
+	require.Equal(t, 2, q.dispatches)
+	require.Equal(t, []string{"search", "search", "search_reduce"}, q.pushes)
+	wait := follower.entries[0].started.Sub(follower.enqueued)
+	wait += follower.successor.entries[0].started.Sub(b.run.waitingSince)
+	require.Equal(t, wait, b.run.observation.HandleQueueDuration)
+}
+
 func TestSQPollMergedSuccessors(t *testing.T) {
 	setExecutionSlots(t, "1")
 	q := &trackedQueue{handlePendingQueue: newHandlePendingQueue()}

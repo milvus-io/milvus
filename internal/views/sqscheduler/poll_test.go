@@ -1,6 +1,8 @@
 package sqscheduler
 
 import (
+	"context"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -14,8 +16,17 @@ import (
 
 type trackedQueue struct {
 	*handlePendingQueue
-	pushes []string
-	first  []int
+	pushes     []string
+	first      []int
+	dispatches int
+}
+
+func (q *trackedQueue) peek(gpuAvailable bool) *stageTask {
+	head := q.handlePendingQueue.peek(gpuAvailable)
+	if head != nil {
+		q.dispatches++
+	}
+	return head
 }
 
 func (q *trackedQueue) push(r *stageRequest) {
@@ -30,6 +41,68 @@ func newPollHandle(t *testing.T, s *SQScheduler) *SQHandle {
 	require.NoError(t, err)
 	t.Cleanup(begin.Payload.Close)
 	return begin.Payload
+}
+
+func TestSQPollKeepsPendingWork(t *testing.T) {
+	for _, slots := range []int{1, 4} {
+		t.Run(strconv.Itoa(slots), func(t *testing.T) {
+			setExecutionSlots(t, strconv.Itoa(slots))
+			q := &trackedQueue{handlePendingQueue: newHandlePendingQueue()}
+			s := newSQScheduler(744, q, metrics.QueryNodeSQScheduler)
+			t.Cleanup(s.Close)
+			h := newPollHandle(t, s)
+			const width = 32
+			entered, gate := make(chan int, 2*width), make(chan struct{})
+			release := sync.OnceFunc(func() { close(gate) })
+			defer release()
+			a := blockingRead(h.ctx, "search", width, entered, gate)
+			b := blockingRead(h.ctx, "search", width, entered, gate)
+			require.NoError(t, h.submit([]*stageRequest{a, b}))
+			for range slots {
+				receive(t, entered)
+			}
+			s.mu.Lock()
+			wait := h.run.observation.HandleQueueDuration
+			lanes, pending := q.cpu.Len(), q.len()
+			s.mu.Unlock()
+			require.Equal(t, 1, lanes)
+			require.Equal(t, 2*width-slots, pending)
+			release()
+			receive(t, h.run.done)
+			require.NoError(t, h.run.err)
+			require.Equal(t, wait, h.run.observation.HandleQueueDuration)
+			require.Greater(t, h.run.observation.QueueDuration, wait)
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			require.Equal(t, slots, q.dispatches)
+			require.Equal(t, []string{"search", "search"}, q.pushes)
+			require.Zero(t, q.cpu.Len())
+			require.Zero(t, q.len())
+			require.Zero(t, h.run.active)
+			for _, r := range []*stageRequest{a, b} {
+				for _, e := range r.entries {
+					require.False(t, e.started.IsZero())
+				}
+			}
+		})
+	}
+}
+
+func TestSQPollCanceledBeforeFirstClaim(t *testing.T) {
+	setExecutionSlots(t, "1")
+	s := NewSQScheduler(745, metrics.QueryNodeSQScheduler)
+	t.Cleanup(s.Close)
+	busy, h := newPollHandle(t, s), newPollHandle(t, s)
+	entered, gate := make(chan int, 1), make(chan struct{})
+	defer close(gate)
+	require.NoError(t, busy.submit([]*stageRequest{blockingRead(busy.ctx, "query", 1, entered, gate)}))
+	receive(t, entered)
+	require.NoError(t, h.submit([]*stageRequest{blockingRead(h.ctx, "query", 2, entered, gate)}))
+	h.Fail(context.Canceled)
+	receive(t, h.run.done)
+	require.ErrorIs(t, h.run.err, context.Canceled)
+	require.Positive(t, h.run.observation.HandleQueueDuration)
+	require.Zero(t, h.run.observation.ExecutionDuration)
 }
 
 func TestSQPollSerialAndParallelSuccessors(t *testing.T) {
@@ -77,23 +150,29 @@ func TestSQPollGPUHandoff(t *testing.T) {
 	receive(t, entered)
 	ready := make(chan int, 1)
 	selectStage := blockingRead(h.ctx, "refine_selection", 1, ready, closedGate())
-	gpu := blockingRead(h.ctx, "local_refine", 1, make(chan int, 1), closedGate())
+	gpu := blockingRead(h.ctx, "local_refine", 2, make(chan int, 2), closedGate())
 	gpu.gpu = true
 	reduce := blockingRead(h.ctx, "search_reduce", 1, entered, closedGate())
 	selectStage.successor = gpu
 	gpu.successor = reduce
 	require.NoError(t, h.submit([]*stageRequest{selectStage}))
 	receive(t, ready)
-	awaitDepth(t, s, 1)
+	awaitDepth(t, s, 2)
 	s.mu.Lock()
 	slots := s.slots
+	firstWait, waitingSince := h.run.observation.HandleQueueDuration, h.run.waitingSince
+	active := h.run.active
 	s.mu.Unlock()
+	require.Zero(t, active)
+	require.True(t, waitingSince.After(selectStage.entries[0].started))
 	require.Equal(t, 1, slots.active)
 	require.Equal(t, 1, slots.gpuActive)
 	release()
 	receive(t, h.run.done)
 	require.NoError(t, h.run.err)
+	require.Equal(t, firstWait+gpu.entries[0].started.Sub(waitingSince), h.run.observation.HandleQueueDuration)
 	require.Equal(t, []string{"search", "refine_selection", "local_refine"}, q.pushes)
+	require.Equal(t, 3, q.dispatches) // The GPU worker keeps the second refine task.
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	require.Zero(t, s.slots)

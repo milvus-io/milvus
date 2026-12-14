@@ -81,7 +81,9 @@ func (s *SQScheduler) commitPoll(task *physicalTask, start time.Time, err error,
 		if ready == nil {
 			continue
 		}
-		if local == nil && s.slots.available(ready.gpu) {
+		// A follower can inherit the slot only when the primary has no work.
+		if local == nil && s.slots.available(ready.gpu) &&
+			(ready.owner == primary.owner || primary.owner.pendingLocked() == nil) {
 			local = s.claimLocalLocked(ready)
 		}
 		if ready.first < len(ready.entries) {
@@ -92,6 +94,26 @@ func (s *SQScheduler) commitPoll(task *physicalTask, start time.Time, err error,
 	}
 	if published {
 		s.observeDepth()
+	}
+	// A stage can still have unclaimed segments, or another branch may be
+	// runnable. Reuse the dispatcher's claim path, including NQ matching.
+	for local == nil {
+		head := primary.owner.pendingLocked()
+		if head == nil {
+			break
+		}
+		// A canceled NQ member can invalidate the selection. Its entries
+		// have been removed, so retry with the remaining work.
+		local = s.reserveLocked(head)
+	}
+	// Retire the old claims after the handoff. Inline work never starts a
+	// wait interval, even when the last worker switches stages.
+	for _, e := range task.members {
+		run := e.request.owner.run
+		run.active--
+		if run.active == 0 && run.remaining != 0 {
+			run.waitingSince = time.Now()
+		}
 	}
 	if local == nil {
 		s.observeActive()

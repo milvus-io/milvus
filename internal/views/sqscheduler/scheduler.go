@@ -145,7 +145,6 @@ func (s *SQScheduler) dispatchLoop() {
 		if task == nil {
 			continue
 		}
-		s.slots.acquire(head.request.gpu)
 		s.observeActive()
 		s.wg.Add(1)
 		go s.executeTask(task)
@@ -193,6 +192,7 @@ func (s *SQScheduler) reserveLocked(head *stageTask) *physicalTask {
 	if len(members) > 1 {
 		task.ctx, task.cancel = context.WithCancelCause(context.WithoutCancel(r.ctx))
 	}
+	s.slots.acquire(r.gpu)
 	r.owner.clearQueueBudget()
 	for _, entry := range members {
 		s.queue.remove(entry)
@@ -215,6 +215,11 @@ func (t *physicalTask) claim(e *stageTask) {
 	e.running = t
 	e.started = time.Now()
 	e.request.active++
+	run := e.request.owner.run
+	if run.active == 0 {
+		run.observation.HandleQueueDuration += e.started.Sub(run.waitingSince)
+	}
+	run.active++
 }
 
 func (s *SQScheduler) Close() {

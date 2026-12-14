@@ -26,7 +26,22 @@ type handleLane struct {
 	owner  *SQHandle
 }
 
-func (l *handleLane) head() *stageRequest { return l.stages.Front().Value.(*stageRequest) }
+func (l *handleLane) head() *stageTask {
+	r := l.stages.Front().Value.(*stageRequest)
+	return r.entries[r.first]
+}
+
+// The worker already owns this handle. Its unclaimed work remains visible to
+// the dispatcher until either path removes it under scheduler.mu.
+func (h *SQHandle) pendingLocked() *stageTask {
+	if h.cpu.stages.Len() > 0 && h.scheduler.slots.available(false) {
+		return h.cpu.head()
+	}
+	if h.gpu.stages.Len() > 0 && h.scheduler.slots.available(true) {
+		return h.gpu.head()
+	}
+	return nil
+}
 
 type queuePosition struct {
 	first   int
@@ -93,8 +108,7 @@ func (q *handlePendingQueue) peek(gpuAvailable bool) *stageTask {
 	if lane == nil {
 		return nil
 	}
-	r := lane.head()
-	return r.entries[r.first]
+	return lane.head()
 }
 
 func (q *handlePendingQueue) remove(task *stageTask) bool {

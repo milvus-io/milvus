@@ -10,8 +10,11 @@ import (
 type SQInput[T any] struct{ Payload T }
 
 type SQObservation struct {
-	QueueDuration     time.Duration
-	ExecutionDuration time.Duration
+	// HandleQueueDuration counts wall time with no claimed work after submission.
+	// QueueDuration and ExecutionDuration sum individual task intervals.
+	HandleQueueDuration time.Duration
+	QueueDuration       time.Duration
+	ExecutionDuration   time.Duration
 }
 
 type SQOutput[T any] struct {
@@ -61,11 +64,13 @@ type SQHandle struct {
 
 // Future reads only the published result. Canceled physical work may still drain.
 type handleExecution struct {
-	done        chan struct{}
-	remaining   int
-	stopCancel  func() bool
-	err         error
-	observation SQObservation
+	done         chan struct{}
+	remaining    int
+	active       int       // logical claims across all branches, including batch members
+	waitingSince time.Time // valid while active == 0 and the execution is pending
+	stopCancel   func() bool
+	err          error
+	observation  SQObservation
 }
 
 func (h *SQHandle) startQueueBudget(now time.Time) {
@@ -151,6 +156,9 @@ func (h *SQHandle) terminateLocked(err error) {
 	outcome := queueOutcome(run.err)
 	s := h.scheduler
 	now := time.Now()
+	if run.active == 0 {
+		run.observation.HandleQueueDuration += now.Sub(run.waitingSince)
+	}
 	for _, r := range h.stages {
 		if r == nil {
 			continue

@@ -69,6 +69,7 @@ func (h *SQHandle) submit(requests []*stageRequest) error {
 		h.finishLocked()
 		return nil
 	}
+	h.run.waitingSince = now
 	h.startQueueBudget(now)
 	s.observeDepth()
 	s.changed.Signal()

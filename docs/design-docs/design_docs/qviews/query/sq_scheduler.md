@@ -62,14 +62,16 @@ Each worker calls [SQHandle.Poll](../../../../../internal/views/sqscheduler/poll
 | Decision | Worker action |
 | --- | --- |
 | `PollStop` | Return the slot. Sibling tasks may still be running, or the next task may need unavailable capacity. |
-| `PollContinue` | Run the reserved successor immediately. For example, the last segment can run `search_reduce` without a queue round trip. |
-| `PollRequestSchedule` | Wake the dispatcher for additional ready work and continue with one reserved successor. |
+| `PollContinue` | Run the next claimed task on this worker. It may be another segment, another branch or a successor such as `search_reduce`. |
+| `PollRequestSchedule` | Keep one claim and wake the dispatcher for newly published parallel work. |
 
-The handle chooses the next stage. The scheduler commits the handoff under its lock, checking slot limits, reserving at most one eligible task locally and publishing all remaining work together. No other worker can claim that local task. A GPU scan releases its GPU slot before CPU reduction. A CPU stage that needs a busy GPU queues its successor and yields. Workers never wait for siblings or capacity while holding a slot.
+The handle chooses the next stage. Under the scheduler lock the worker reserves an eligible successor, or claims pending work from the same handle using the usual NQ matching and cancellation checks. A shared scan gives the primary handle first choice of the slot. Other members can use the dispatcher for their next stages. A GPU scan releases its GPU slot before CPU reduction. A CPU stage that needs a busy GPU queues its successor. The worker yields when no eligible work remains or the slot limit has shrunk.
+
+Only the last return from a stage publishes its successor. Any tasks left after the local claim remain available to other workers. A handle enters a resource heap only when its list of ready stages for that class changes from empty to nonempty. Concurrent polls remove claims from that same list under the lock, so they cannot dispatch a task twice or insert duplicate heap entries.
 
 ### Progress and shutdown
 
-- With one execution slot, the worker claims one task, publishes any siblings and keeps polling. If its stage still has outstanding tasks when it returns, it releases the slot. Only the last return advances the branch.
+- With one execution slot, a worker can drain all runnable segments and branches of a handle in one dispatch. Workers never wait for siblings or capacity while holding a slot.
 - The dispatcher checks eligibility under the same lock used for publication and slot accounting. Submission, extra ready tasks, slot release, GPU-to-CPU handoff and capacity changes wake it to check again.
 - Only the RPC waits on the future. On shutdown, the scheduler stops admission, cancels handles and wakes the dispatcher before unlocking and joining workers. Each RPC must close its handle. Close releases finished branches outside the lock. If a physical task outlives its handle, shutdown also joins its deferred provider cleanup. A slow cleanup cannot hold a slot needed by a surviving NQ member.
 
@@ -120,7 +122,9 @@ The topology lease covers local optimization and pinning. After successful submi
 
 ## Observability and verification
 
-`SQInput[T].Payload` and `SQOutput[T].Payload` carry request and result data. The output also includes an `Observation`. Its `QueueDuration` and `ExecutionDuration` sum the queue and execution intervals observed by the handle across its tasks. Intervals from parallel segments can overlap, so the sum can exceed the RPC's wall-clock duration.
+`SQInput[T].Payload` and `SQOutput[T].Payload` carry request and result data. The output also includes an `Observation`. Its `HandleQueueDuration` counts wall time from submission to logical completion or cancellation during which no task of the handle held an SQ slot. A shared scan counts for every member. Inline handoffs keep the clock paused. If all workers leave and work remains, the clock resumes until the next claim. View preparation precedes this interval. This measurement leaves the initial queue budget unchanged.
+
+`QueueDuration` and `ExecutionDuration` sum the queue and execution intervals across individual tasks. Intervals from parallel segments can overlap, so the sum can exceed the RPC's wall-clock duration.
 
 | Metric suffix | Interpretation |
 | --- | --- |
