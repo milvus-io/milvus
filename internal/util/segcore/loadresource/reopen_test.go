@@ -64,7 +64,13 @@ func TestReopenPhysicalReads(t *testing.T) {
 		}},
 	}}
 	check(ReopenActions{Groups: [][]int64{{100, 101}}}, 150, 0, false)
-	check(ReopenActions{Groups: [][]int64{{100, 101}, {100, 101}}}, 300, 0, false)
+	projections := [][]int64{{101, 100}}
+	for range 20 {
+		projections = append(projections, []int64{100, 101})
+	}
+	check(ReopenActions{Groups: projections}, 150, 0, false)
+	check(ReopenActions{Groups: append(projections, []int64{102})}, 4246, 4096, false)
+	require.Equal(t, []int64{101, 100}, group.GetFieldIds())
 	check(ReopenActions{Groups: [][]int64{{100}}}, 0, 0, true)
 	check(ReopenActions{Groups: [][]int64{{}}}, 0, 0, true)
 	group.MemorySize = 0
@@ -118,4 +124,81 @@ func TestReopenReplacementPeak(t *testing.T) {
 		_, reason, _ = run()
 		require.NotEmpty(t, reason)
 	})
+}
+
+func TestReopenSystemGroup(t *testing.T) {
+	group := &datapb.ColumnGroupStatistics{FieldIds: []int64{common.RowIDField, common.TimeStampField}, MemorySize: 64}
+	info := &querypb.SegmentLoadInfo{StorageVersion: storage.StorageV3, ManifestPath: "m", NumOfRows: 4,
+		Stats: &datapb.Statistics{LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{group}}}}
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, DataType: schemapb.DataType_FloatVector}}}
+	check := func(opts SegmentLoadingEstimateOptions, mem, disk uint64) {
+		t.Helper()
+		usage, reason, err := EstimateReopenResource(t.Context(), schema, info, ReopenActions{Groups: [][]int64{group.FieldIds}}, opts, nil)
+		require.NoError(t, err)
+		require.Empty(t, reason)
+		require.Equal(t, SegmentResourceUsage{MemoryBytes: mem, DiskBytes: disk}, usage)
+	}
+	check(SegmentLoadingEstimateOptions{MmapVectorField: true}, 160, 0)
+	check(SegmentLoadingEstimateOptions{MmapScalarField: true}, 96, 64)
+	group.FieldIds = append(group.FieldIds, 100)
+	check(SegmentLoadingEstimateOptions{MmapVectorField: true}, 160, 64)
+	check(SegmentLoadingEstimateOptions{MmapScalarField: true}, 160, 64)
+}
+
+func TestReopenV1Columns(t *testing.T) {
+	field := &schemapb.FieldSchema{FieldID: 100, DataType: schemapb.DataType_Bool, Nullable: true}
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{field}}
+	b := &datapb.Binlog{EntriesNum: 8 << 20, MemorySize: 2 << 20}
+	log := &datapb.FieldBinlog{FieldID: 100, Binlogs: []*datapb.Binlog{b}}
+	info := &querypb.SegmentLoadInfo{StorageVersion: storage.StorageV1, BinlogPaths: []*datapb.FieldBinlog{log}}
+	opts := SegmentLoadingEstimateOptions{}
+	run := func() (SegmentResourceUsage, string, error) {
+		return EstimateReopenResource(t.Context(), schema, info, ReopenActions{Binlogs: []int64{100}}, opts, nil)
+	}
+	check := func(mem, disk uint64) {
+		t.Helper()
+		usage, reason, err := run()
+		require.NoError(t, err)
+		require.Empty(t, reason)
+		require.Equal(t, SegmentResourceUsage{MemoryBytes: mem, DiskBytes: disk}, usage)
+	}
+	check(11<<20, 0)
+	info.StorageVersion = 1 // persisted V1 alias
+	opts.MmapScalarField = true
+	check(2<<20, 9<<20)
+	b.EntriesNum, b.MemorySize = 9, 4
+	check(4, 11)
+	field.Nullable = false
+	b.MemorySize = 2
+	check(2, 9)
+	b.MemorySize = 16
+	check(16, 16)
+	b.EntriesNum = 0
+	_, reason, err := run()
+	require.NoError(t, err)
+	require.Equal(t, "missing V1 row count", reason)
+
+	field.DataType, field.IsPrimaryKey = schemapb.DataType_Int64, true
+	b.EntriesNum, b.MemorySize = 10, 80
+	info.StorageVersion = storage.StorageV1
+	check(80+320, 80)
+	info.IsSorted = true
+	check(80+160, 80)
+	opts.MmapScalarField = false
+	field.DataType = schemapb.DataType_VarChar
+	check(240, 0)
+	info.IsSorted = false
+	check(240+80+480, 0)
+	log.Binlogs = append(log.Binlogs, &datapb.Binlog{EntriesNum: 2, MemorySize: 10})
+	check(800+40+96, 0)
+	info.StorageVersion = storage.StorageV2
+	check(270, 0)
+	info.StorageVersion = storage.StorageV1
+	field.IsPrimaryKey = false
+	check(270, 0)
+	field.IsPrimaryKey = true
+	require.False(t, chargeV1Extra(&SegmentResourceUsage{MemoryBytes: math.MaxUint64}, field, b, false, opts))
+	b.EntriesNum = math.MaxInt64
+	_, _, err = run()
+	require.Error(t, err)
 }

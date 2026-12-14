@@ -98,6 +98,22 @@ func EstimateReopenResource(ctx context.Context, schema *schemapb.CollectionSche
 		if info.GetManifestPath() != "" || !chargeReopenColumn(&usage, schema, match, options) {
 			return SegmentResourceUsage{}, "unknown binlog", nil
 		}
+		// V1 (including its persisted alias) loads one field per binlog.
+		if info.GetStorageVersion() >= storage.StorageV2 {
+			continue
+		}
+		field := typeutil.GetFieldByID(schema, id)
+		if field.GetDataType() != schemapb.DataType_Bool && !field.GetIsPrimaryKey() {
+			continue
+		}
+		for _, b := range match.GetBinlogs() {
+			if b.GetEntriesNum() <= 0 {
+				return SegmentResourceUsage{}, "missing V1 row count", nil
+			}
+			if !chargeV1Extra(&usage, field, b, info.GetIsSorted(), options) {
+				return SegmentResourceUsage{}, "", merr.WrapErrServiceInternalMsg("reopen V1 peak overflow")
+			}
+		}
 	}
 	if len(actions.Groups) != 0 {
 		// ResolveSegmentEstimateLogs owns these copies for V3 manifests.
@@ -108,6 +124,9 @@ func EstimateReopenResource(ctx context.Context, schema *schemapb.CollectionSche
 			slices.Sort(log.GetChildFields())
 		}
 	}
+	// Eager and per-field lazy actions can describe the same physical group.
+	// Only deduplicate after resolving an unambiguous target statistics entry.
+	chargedGroups := make(map[*datapb.FieldBinlog]struct{})
 	for _, fields := range actions.Groups {
 		var match *datapb.FieldBinlog
 		if len(fields) == 0 {
@@ -125,9 +144,13 @@ func EstimateReopenResource(ctx context.Context, schema *schemapb.CollectionSche
 		if len(logs) == 0 || (match != nil && !hasReopenSizes(match)) {
 			return SegmentResourceUsage{}, "missing column group size", nil
 		}
+		if _, charged := chargedGroups[match]; charged {
+			continue
+		}
 		if !chargeReopenColumn(&usage, schema, match, options) {
 			return SegmentResourceUsage{}, "unknown column group size", nil
 		}
+		chargedGroups[match] = struct{}{}
 	}
 	// Ordinary in-place reopen retains its delete state. External refreshes
 	// that can replay deltas go through the original full path.
@@ -160,12 +183,14 @@ func chargeReopenColumn(usage *SegmentResourceUsage, schema *schemapb.Collection
 		fields = []int64{log.GetFieldID()}
 	}
 	var mmap, heap, timestamp, variable bool
+	var systemFields, userFields bool
 	for _, id := range fields {
 		if id == common.TimeStampField || id == common.RowIDField {
 			timestamp = timestamp || id == common.TimeStampField
-			heap = true
+			systemFields = true
 			continue
 		}
+		userFields = true
 		field := typeutil.GetFieldByID(schema, id)
 		if field == nil || field.GetDataType() == schemapb.DataType_Geometry {
 			return false
@@ -178,6 +203,12 @@ func chargeReopenColumn(usage *SegmentResourceUsage, schema *schemapb.Collection
 		mmap = mmap || mapped
 		heap = heap || !mapped
 		variable = variable || doubleMemoryDataType(field.GetDataType())
+	}
+	if systemFields {
+		// System columns follow scalar mmap. In a mixed group the native
+		// projections can have different policies, so retain the heap margin.
+		mmap = mmap || options.MmapScalarField
+		heap = heap || userFields || !options.MmapScalarField
 	}
 	for _, binlog := range log.GetBinlogs() {
 		if binlog.GetMemorySize() <= 0 || (timestamp && binlog.GetEntriesNum() <= 0) {
@@ -195,4 +226,41 @@ func chargeReopenColumn(usage *SegmentResourceUsage, schema *schemapb.Collection
 		}
 	}
 	return true
+}
+
+// chargeV1Extra adds allocations beyond the decode and resident bytes already
+// charged for a V1 Boolean or primary-key column.
+func chargeV1Extra(usage *SegmentResourceUsage, field *schemapb.FieldSchema, b *datapb.Binlog, sorted bool, options SegmentLoadingEstimateOptions) bool {
+	rows := uint64(b.GetEntriesNum())
+	size := uint64(b.GetMemorySize())
+	if field.GetDataType() == schemapb.DataType_Bool {
+		// Arrow bit-packs values, whereas ChunkWriter stores a bool per row.
+		resident := rows
+		if field.GetNullable() {
+			resident += (rows + 7) / 8
+		}
+		extra := max(resident, size) - size
+		if isLoadingDataMmapEnabled(field, options) {
+			return addPeak(usage, 0, extra)
+		}
+		return addPeak(usage, extra, 0)
+	}
+
+	// BuildPkIndexSlot eagerly pins the V1 index. PkIndexTranslator holds
+	// all_pks alongside offset2pk and an unsorted key/offset array.
+	var perRow uint64
+	if field.GetDataType() == schemapb.DataType_Int64 {
+		perRow = 8 + 8
+		if !sorted {
+			perRow += 16 // aligned pair<int64_t, int32_t>
+		}
+	} else if !sorted {
+		// Unsorted VARCHAR owns the string payload in addition to the
+		// std::string and offset budget used by estimate_pk_index_bytes.
+		perRow = 32 + 16
+		if !addPeak(usage, size, 0) {
+			return false
+		}
+	}
+	return perRow == 0 || (rows <= math.MaxUint64/perRow && addPeak(usage, rows*perRow, 0))
 }

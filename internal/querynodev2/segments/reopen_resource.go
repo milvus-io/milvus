@@ -140,13 +140,12 @@ func (item *plannedReopen) prepare(ctx context.Context, info *querypb.SegmentLoa
 		return err
 	}
 	item.req.LoadInfo = target
-	planCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	plan, err := item.planner.PlanReopen(planCtx, &item.req)
+	// Planning shares the load executor. Queueing must respect the caller's deadline.
+	plan, err := item.planner.PlanReopen(ctx, &item.req)
 	if err != nil {
 		return err
 	}
-	if err := planCtx.Err(); err != nil {
+	if err := ctx.Err(); err != nil {
 		plan.Release()
 		return err
 	}

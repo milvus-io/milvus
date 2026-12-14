@@ -3,6 +3,7 @@ package segments
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
@@ -45,6 +46,7 @@ func TestReopenBatchAdmission(t *testing.T) {
 		{"estimate_error", "incremental", 0, false},
 		{"overflow", "incremental", 0, false},
 		{"cancel_planning", "incremental", 0, false},
+		{"cancel_after_plan", "incremental", 0, false},
 		{"cancel_execution", "incremental", 0, false},
 		{"stale_collection", "incremental", 0, false},
 		{"unsupported", "incremental", 0, true},
@@ -138,6 +140,28 @@ func TestReopenBatchAdmission(t *testing.T) {
 			defer reservation.UnPatch()
 			refund := mockey.Mock((*segmentLoader).freeRequestResource).To(func(*segmentLoader, requestResourceResult) { refunds++ }).Build()
 			defer refund.UnPatch()
+			if tt.name == "cancel_after_plan" {
+				request, stop := context.WithTimeout(ctx, 2*time.Minute)
+				defer stop()
+				ctx = request
+				plan := mockey.Mock(mockey.GetMethod(locals[0].csegment, "PlanReopen")).To(func(got context.Context, _ *segcore.ReopenRequest) (*segcore.ReopenPlan, error) {
+					want, _ := request.Deadline()
+					deadline, ok := got.Deadline()
+					require.True(t, ok)
+					require.Equal(t, want, deadline)
+					cancel()
+					return &segcore.ReopenPlan{}, nil
+				}).Build()
+				defer plan.UnPatch()
+				release := mockey.Mock((*segcore.ReopenPlan).Release).Return().Build()
+				defer release.UnPatch()
+				require.ErrorIs(t, loader.ReopenSegments(ctx, infos), context.Canceled)
+				require.Equal(t, 1, release.Times())
+				require.Equal(t, 1, requests)
+				require.Equal(t, requests, refunds)
+				require.Zero(t, estimate.Times())
+				return
+			}
 			err := loader.ReopenSegments(ctx, infos)
 			switch tt.name {
 			case "cancel_planning", "cancel_execution":
