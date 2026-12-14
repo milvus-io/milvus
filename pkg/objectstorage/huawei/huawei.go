@@ -19,9 +19,11 @@ package huawei
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/cockroachdb/errors"
@@ -29,6 +31,7 @@ import (
 	"github.com/huaweicloud/huaweicloud-sdk-go-v3/core/auth/provider"
 	"github.com/huaweicloud/huaweicloud-sdk-go-v3/core/config"
 	"github.com/huaweicloud/huaweicloud-sdk-go-v3/core/region"
+	"github.com/huaweicloud/huaweicloud-sdk-go-v3/core/sdkerr"
 	iam "github.com/huaweicloud/huaweicloud-sdk-go-v3/services/iam/v3"
 	"github.com/huaweicloud/huaweicloud-sdk-go-v3/services/iam/v3/model"
 	iamRegion "github.com/huaweicloud/huaweicloud-sdk-go-v3/services/iam/v3/region"
@@ -94,6 +97,7 @@ type HuaweiCredentialProvider struct {
 	refreshMu            sync.RWMutex // serializes STS refresh calls; RLock for IsExpired, Lock for Retrieve
 	lastReloadFailed     bool
 	lastFailedReloadTime time.Time
+	lastError            error
 	stsSuccessCount      atomic.Int64
 	stsFailureCount      atomic.Int64
 }
@@ -187,7 +191,7 @@ func (p *HuaweiCredentialProvider) Retrieve() (minioCred.Value, error) {
 			return p.credentials, nil
 		}
 		mlog.Warn(context.TODO(), "HuaweiCloud credential provider: in cooldown after failure, no valid cached credentials available")
-		return minioCred.Value{}, merr.WrapErrServiceUnavailableMsg("STS refresh in cooldown, no valid cached credentials available")
+		return minioCred.Value{}, p.cooldownError()
 	}
 
 	durationSeconds := int32(2 * 60 * 60) // 2 hours, matching C++ layer's duration
@@ -206,9 +210,11 @@ func (p *HuaweiCredentialProvider) Retrieve() (minioCred.Value, error) {
 
 	response, err := p.iamClient.CreateTemporaryAccessKeyByToken(request)
 	if err != nil {
+		classified := classifyHuaweiIAMError(err)
 		p.stsFailureCount.Add(1)
 		p.lastReloadFailed = true
 		p.lastFailedReloadTime = time.Now()
+		p.lastError = classified
 		if p.hasValidCachedCredentials() {
 			mlog.Warn(context.TODO(), "HuaweiCloud credential provider: STS refresh failed, falling back to cached credentials",
 				mlog.Time("cached_expiration", p.expiration),
@@ -221,14 +227,16 @@ func (p *HuaweiCredentialProvider) Retrieve() (minioCred.Value, error) {
 			mlog.Int64("sts_success", p.stsSuccessCount.Load()),
 			mlog.Int64("sts_failure", p.stsFailureCount.Load()),
 			mlog.Err(err))
-		return minioCred.Value{}, merr.WrapErrServiceUnavailableErr(err, "failed to create temporary access key")
+		return minioCred.Value{}, classified
 	}
 
 	if response.Credential == nil ||
 		response.Credential.Access == "" || response.Credential.Secret == "" || response.Credential.Securitytoken == "" {
+		incompleteErr := merr.WrapErrServiceInternalMsg("incomplete credential returned from Huawei Cloud (missing ak/sk/token)")
 		p.stsFailureCount.Add(1)
 		p.lastReloadFailed = true
 		p.lastFailedReloadTime = time.Now()
+		p.lastError = incompleteErr
 		if p.hasValidCachedCredentials() {
 			mlog.Warn(context.TODO(), "HuaweiCloud credential provider: STS returned incomplete credentials, falling back to cached credentials",
 				mlog.Time("cached_expiration", p.expiration),
@@ -239,11 +247,12 @@ func (p *HuaweiCredentialProvider) Retrieve() (minioCred.Value, error) {
 		mlog.Warn(context.TODO(), "HuaweiCloud credential provider: STS returned nil or incomplete credentials",
 			mlog.Int64("sts_success", p.stsSuccessCount.Load()),
 			mlog.Int64("sts_failure", p.stsFailureCount.Load()))
-		return minioCred.Value{}, merr.WrapErrServiceInternalMsg("incomplete credential returned from Huawei Cloud (missing ak/sk/token)")
+		return minioCred.Value{}, incompleteErr
 	}
 
 	expiration, err := time.Parse(time.RFC3339, response.Credential.ExpiresAt)
 	if err != nil {
+		parseErr := errors.Wrap(err, "failed to parse expiration time")
 		p.stsFailureCount.Add(1)
 		mlog.Warn(context.TODO(), "HuaweiCloud credential provider: failed to parse expiration time",
 			mlog.String("expires_at", response.Credential.ExpiresAt),
@@ -252,10 +261,11 @@ func (p *HuaweiCredentialProvider) Retrieve() (minioCred.Value, error) {
 			mlog.Err(err))
 		p.lastReloadFailed = true
 		p.lastFailedReloadTime = time.Now()
+		p.lastError = parseErr
 		if p.hasValidCachedCredentials() {
 			return p.credentials, nil
 		}
-		return minioCred.Value{}, errors.Wrap(err, "failed to parse expiration time")
+		return minioCred.Value{}, parseErr
 	}
 
 	p.stsSuccessCount.Add(1)
@@ -270,6 +280,7 @@ func (p *HuaweiCredentialProvider) Retrieve() (minioCred.Value, error) {
 	p.credentials = credentials
 	p.expiration = expiration
 	p.lastReloadFailed = false
+	p.lastError = nil
 
 	akPrefix := response.Credential.Access
 	if len(akPrefix) > 4 {
@@ -295,4 +306,33 @@ func (p *HuaweiCredentialProvider) Retrieve() (minioCred.Value, error) {
 // comparison + lock/unlock).
 func (p *HuaweiCredentialProvider) IsExpired() bool {
 	return true
+}
+
+func (p *HuaweiCredentialProvider) cooldownError() error {
+	if p.lastError != nil {
+		return merr.Wrap(p.lastError, "huawei STS refresh in cooldown")
+	}
+	return merr.WrapErrServiceUnavailableMsg("STS refresh in cooldown, no valid cached credentials available")
+}
+
+func classifyHuaweiIAMError(err error) error {
+	var respErr *sdkerr.ServiceResponseError
+	if errors.As(err, &respErr) {
+		switch {
+		case respErr.StatusCode == http.StatusTooManyRequests:
+			return merr.WrapErrIoTooManyRequests("huawei-iam", err)
+		case respErr.StatusCode == http.StatusUnauthorized:
+			return merr.WrapErrIoInvalidCredentials("huawei-iam", err)
+		case respErr.StatusCode == http.StatusForbidden:
+			return merr.WrapErrIoPermissionDenied("huawei-iam", err)
+		case respErr.StatusCode >= http.StatusInternalServerError, respErr.StatusCode == http.StatusRequestTimeout:
+			return merr.WrapErrServiceUnavailableMsg("failed to create temporary access key: %v", err)
+		default:
+			return merr.WrapErrIoInvalidCredentials("huawei-iam", err)
+		}
+	}
+	if errors.Is(err, syscall.ECONNRESET) {
+		return merr.WrapErrIoTooManyRequests("huawei-iam", err)
+	}
+	return merr.WrapErrServiceUnavailableMsg("failed to create temporary access key: %v", err)
 }

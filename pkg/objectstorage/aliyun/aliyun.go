@@ -135,6 +135,7 @@ type CredentialProvider struct {
 	refreshMu            sync.Mutex
 	credentials          minioCred.Value
 	expiration           time.Time
+	forceRefresh         bool
 	lastReloadFailed     bool
 	lastFailedReloadTime time.Time
 	lastError            error
@@ -228,6 +229,29 @@ func NewCredentialProvider() (minioCred.Provider, error) {
 	return &CredentialProvider{aliyunCreds: aliyunCreds}, nil
 }
 
+// InvalidateCachedCredentials marks cached OIDC providers for refresh on the
+// next Retrieve call (e.g. after an IAM 403 client rebuild) while preserving
+// still-valid cached credentials as fallback if the refresh fails transiently.
+func InvalidateCachedCredentials() {
+	globalOIDCProvidersMu.Lock()
+	providers := make([]*CredentialProvider, 0, len(globalOIDCProviders))
+	for _, p := range globalOIDCProviders {
+		providers = append(providers, p)
+	}
+	globalOIDCProvidersMu.Unlock()
+	for _, p := range providers {
+		p.Invalidate()
+	}
+}
+
+// Invalidate forces the next Retrieve call to refresh credentials from STS.
+func (c *CredentialProvider) Invalidate() {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+	c.forceRefresh = true
+	c.lastReloadFailed = false
+}
+
 func (c *CredentialProvider) now() time.Time {
 	if c.nowFunc != nil {
 		return c.nowFunc().UTC()
@@ -284,7 +308,7 @@ func (c *CredentialProvider) Retrieve() (minioCred.Value, error) {
 func (c *CredentialProvider) retrieveOIDCLocked() (minioCred.Value, error) {
 	now := c.now()
 
-	if c.hasValidCachedCredentials(now) && now.Before(c.expiration.Add(-expirationGracePeriod)) {
+	if !c.forceRefresh && c.hasValidCachedCredentials(now) && now.Before(c.expiration.Add(-expirationGracePeriod)) {
 		return c.credentials, nil
 	}
 
@@ -300,11 +324,12 @@ func (c *CredentialProvider) retrieveOIDCLocked() (minioCred.Value, error) {
 
 	creds, expiration, err := c.fetchOIDCCredentials(now)
 	if err != nil {
+		after := c.now()
 		c.stsFailureCount.Add(1)
 		c.lastReloadFailed = true
-		c.lastFailedReloadTime = now
+		c.lastFailedReloadTime = after
 		c.lastError = err
-		if c.hasValidCachedCredentials(now) {
+		if c.hasValidCachedCredentials(after) {
 			mlog.Warn(context.TODO(), "Aliyun credential provider: STS refresh failed, falling back to cached credentials",
 				mlog.Time("cached_expiration", c.expiration),
 				mlog.Int64("sts_success", c.stsSuccessCount.Load()),
@@ -326,6 +351,7 @@ func (c *CredentialProvider) retrieveOIDCLocked() (minioCred.Value, error) {
 	c.credentials = creds
 	c.akCache = creds.AccessKeyID
 	c.expiration = expiration
+	c.forceRefresh = false
 	c.lastReloadFailed = false
 	c.lastError = nil
 
@@ -386,7 +412,7 @@ func (c *CredentialProvider) fetchOIDCCredentials(now time.Time) (minioCred.Valu
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxSTSResponseBytes))
 	if err != nil {
-		return minioCred.Value{}, time.Time{}, merr.WrapErrServiceUnavailableErr(err, "failed to read Aliyun STS response")
+		return minioCred.Value{}, time.Time{}, classifySTSNetworkError(err)
 	}
 
 	if resp.StatusCode != http.StatusOK {
@@ -414,7 +440,7 @@ func (c *CredentialProvider) fetchOIDCCredentials(now time.Time) (minioCred.Valu
 		return minioCred.Value{}, time.Time{}, merr.WrapErrServiceUnavailableErr(err, "failed to parse Aliyun STS expiration %q", expStr)
 	}
 	expiration = expiration.UTC()
-	if !expiration.After(now) {
+	if !expiration.After(c.now()) {
 		return minioCred.Value{}, time.Time{}, merr.WrapErrServiceUnavailableMsg("aliyun STS returned already-expired credentials (%s)", expiration.Format(time.RFC3339))
 	}
 
@@ -432,52 +458,38 @@ func (c *CredentialProvider) retrieveFallbackLocked() (minioCred.Value, error) {
 		return minioCred.Value{}, merr.WrapErrIoInvalidCredentials("aliyun-sts", errors.New("aliyun credential provider is not initialized"))
 	}
 
-	now := c.now()
-	if c.isInCooldown(now) {
+	if c.isInCooldown(c.now()) {
 		return minioCred.Value{}, c.cooldownError()
+	}
+
+	recordFailure := func(classified error) error {
+		c.lastReloadFailed = true
+		c.lastFailedReloadTime = c.now()
+		c.lastError = classified
+		return classified
 	}
 
 	ret := minioCred.Value{}
 	ak, err := c.aliyunCreds.GetAccessKeyId()
 	if err != nil {
-		classified := classifyFallbackSTSError(errors.Wrap(err, "failed to get access key id from aliyun credential"))
-		c.lastReloadFailed = true
-		c.lastFailedReloadTime = now
-		c.lastError = classified
-		return ret, classified
+		return ret, recordFailure(classifyFallbackSTSError(errors.Wrap(err, "failed to get access key id from aliyun credential")))
 	}
 	if ak == nil || strings.TrimSpace(*ak) == "" {
-		classified := merr.WrapErrServiceUnavailableMsg("aliyun credential returned empty access key id")
-		c.lastReloadFailed = true
-		c.lastFailedReloadTime = now
-		c.lastError = classified
-		return ret, classified
+		return ret, recordFailure(merr.WrapErrServiceUnavailableMsg("aliyun credential returned empty access key id"))
 	}
 	ret.AccessKeyID = *ak
 
 	sk, err := c.aliyunCreds.GetAccessKeySecret()
 	if err != nil {
-		classified := classifyFallbackSTSError(errors.Wrap(err, "failed to get access key secret from aliyun credential"))
-		c.lastReloadFailed = true
-		c.lastFailedReloadTime = now
-		c.lastError = classified
-		return minioCred.Value{}, classified
+		return minioCred.Value{}, recordFailure(classifyFallbackSTSError(errors.Wrap(err, "failed to get access key secret from aliyun credential")))
 	}
 	if sk == nil || strings.TrimSpace(*sk) == "" {
-		classified := merr.WrapErrServiceUnavailableMsg("aliyun credential returned empty access key secret")
-		c.lastReloadFailed = true
-		c.lastFailedReloadTime = now
-		c.lastError = classified
-		return minioCred.Value{}, classified
+		return minioCred.Value{}, recordFailure(merr.WrapErrServiceUnavailableMsg("aliyun credential returned empty access key secret"))
 	}
 
 	securityToken, err := c.aliyunCreds.GetSecurityToken()
 	if err != nil {
-		classified := classifyFallbackSTSError(errors.Wrap(err, "failed to get security token from aliyun credential"))
-		c.lastReloadFailed = true
-		c.lastFailedReloadTime = now
-		c.lastError = classified
-		return minioCred.Value{}, classified
+		return minioCred.Value{}, recordFailure(classifyFallbackSTSError(errors.Wrap(err, "failed to get security token from aliyun credential")))
 	}
 	ret.SecretAccessKey = *sk
 	c.akCache = *ak
@@ -510,7 +522,10 @@ func classifySTSNetworkError(err error) error {
 	if errors.Is(err, syscall.ECONNRESET) {
 		return merr.WrapErrIoTooManyRequests("aliyun-sts", err)
 	}
-	return merr.WrapErrServiceUnavailableErr(err, "aliyun STS network error")
+	// Do not retain the underlying http.Client error chain: internal timeouts
+	// satisfy errors.Is(err, context.DeadlineExceeded) even though STS uses
+	// context.Background(), which would otherwise abort downstream retries.
+	return merr.WrapErrServiceUnavailableMsg("aliyun STS network error: %v", err)
 }
 
 func classifySTSHTTPError(statusCode int, body []byte) error {
@@ -558,6 +573,7 @@ func classifyFallbackSTSError(err error) error {
 		strings.Contains(msg, "RequestLimitExceeded") ||
 		strings.Contains(msg, "TooManyRequests") ||
 		strings.Contains(msg, "httpStatus: 429") ||
+		strings.Contains(msg, "connection reset") ||
 		errors.Is(err, syscall.ECONNRESET) {
 		return merr.WrapErrIoTooManyRequests("aliyun-sts", err)
 	}
@@ -566,8 +582,12 @@ func classifyFallbackSTSError(err error) error {
 		errors.Is(err, syscall.ECONNREFUSED) ||
 		errors.Is(err, syscall.EPIPE) ||
 		errors.Is(err, syscall.ETIMEDOUT) ||
-		strings.Contains(msg, "httpStatus: 5") {
-		return merr.WrapErrServiceUnavailableErr(err, "aliyun credential refresh temporarily unavailable")
+		strings.Contains(msg, "httpStatus: 5") ||
+		strings.Contains(msg, "connection refused") ||
+		strings.Contains(msg, "i/o timeout") ||
+		strings.Contains(msg, "Client.Timeout") ||
+		strings.Contains(msg, "broken pipe") {
+		return merr.WrapErrServiceUnavailableMsg("aliyun credential refresh temporarily unavailable: %v", err)
 	}
 	return err
 }
