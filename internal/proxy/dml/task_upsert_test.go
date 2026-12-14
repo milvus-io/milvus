@@ -6749,8 +6749,10 @@ func TestPartialUpsertOmittedSmallIntegers(t *testing.T) {
 		Fields: []*schemapb.FieldSchema{
 			{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 			{FieldID: 101, Name: "rating", DataType: schemapb.DataType_Int8, Nullable: true},
-			{FieldID: 102, Name: "level", DataType: schemapb.DataType_Int16,
-				DefaultValue: &schemapb.ValueField{Data: &schemapb.ValueField_IntData{IntData: 300}}},
+			{
+				FieldID: 102, Name: "level", DataType: schemapb.DataType_Int16,
+				DefaultValue: &schemapb.ValueField{Data: &schemapb.ValueField_IntData{IntData: 300}},
+			},
 		},
 	})
 	fields := []*schemapb.FieldData{partialUpdateCASPKFieldData([]int64{1, 2})}
