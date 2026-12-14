@@ -5,6 +5,8 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+
+	"github.com/milvus-io/milvus/pkg/v3/common"
 )
 
 type Function struct {
@@ -24,18 +26,21 @@ type Function struct {
 }
 
 func (f *Function) Clone() *Function {
+	if f == nil {
+		return nil
+	}
 	return &Function{
 		Name:        f.Name,
 		ID:          f.ID,
 		Description: f.Description,
 		Type:        f.Type,
 
-		InputFieldIDs:   f.InputFieldIDs,
-		InputFieldNames: f.InputFieldNames,
+		InputFieldIDs:   slices.Clone(f.InputFieldIDs),
+		InputFieldNames: slices.Clone(f.InputFieldNames),
 
-		OutputFieldIDs:   f.OutputFieldIDs,
-		OutputFieldNames: f.OutputFieldNames,
-		Params:           f.Params,
+		OutputFieldIDs:   slices.Clone(f.OutputFieldIDs),
+		OutputFieldNames: slices.Clone(f.OutputFieldNames),
+		Params:           common.CloneKeyValuePairs(f.Params),
 	}
 }
 
@@ -47,15 +52,18 @@ func (f *Function) Equal(other Function) bool {
 		slices.Equal(f.InputFieldIDs, other.InputFieldIDs) &&
 		slices.Equal(f.OutputFieldNames, other.OutputFieldNames) &&
 		slices.Equal(f.OutputFieldIDs, other.OutputFieldIDs) &&
-		slices.Equal(f.Params, other.Params)
+		checkParamsEqual(f.Params, other.Params)
 }
 
 func CloneFunctions(functions []*Function) []*Function {
+	if functions == nil {
+		return nil
+	}
 	clone := make([]*Function, len(functions))
 	for i, function := range functions {
 		clone[i] = function.Clone()
 	}
-	return functions
+	return clone
 }
 
 func MarshalFunctionModel(function *Function) *schemapb.FunctionSchema {
