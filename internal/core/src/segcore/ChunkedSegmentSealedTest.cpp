@@ -3728,7 +3728,6 @@ TEST(test_chunk_segment, VortexElementNullableArrayOutput) {
                                                  std::to_string(field.get()),
                                                  properties,
                                                  column_group);
-    ASSERT_EQ(column->GetLocalFormat(), ColumnInterface::LocalFormat::Vortex);
 
     auto current = sealed->TestGetPublishedStateSnapshot();
     auto runtime = sealed->TestCloneMutableRuntimeResourceState();

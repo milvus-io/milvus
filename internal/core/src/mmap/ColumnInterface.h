@@ -30,11 +30,6 @@ struct OpContext;
 // Query columns use segment row offsets; physical layout and pins belong to the backend.
 class ColumnInterface {
  public:
-    enum class LocalFormat {
-        Raw,
-        Vortex,
-    };
-
     using TargetType = milvus::TargetType;
     using ValueView = milvus::ValueView;
     using ScanBatch = milvus::ScanBatch;
@@ -58,7 +53,7 @@ class ColumnInterface {
 
     // Request-local random reads of scalar rows as offsets become known.
     // The Column and OpContext outlive this single-threaded getter. A missing
-    // value means NULL. Only Cache permits borrowing, until getter destruction.
+    // value means NULL. Borrowed views remain valid until getter destruction.
     template <typename T>
     class Getter {
      public:
@@ -96,7 +91,9 @@ class ColumnInterface {
         Access access_;
     };
 
-    enum class GetterPinPolicy { Cache, Transient };
+    // Auto lets the column retain decoded data or copy individual scalars.
+    // Transient only allows GetOwn(). Cache retains sources across reads.
+    enum class GetterPinPolicy { Cache, Transient, Auto };
     // Reject incompatible column/target pairs at open, even if no row is read.
     template <typename T>
     Getter<T>
@@ -159,11 +156,6 @@ class ColumnInterface {
     virtual bool
     IsInMultiFieldColumnGroup() const {
         return false;
-    }
-
-    virtual LocalFormat
-    GetLocalFormat() const {
-        return LocalFormat::Raw;
     }
 
     virtual bool

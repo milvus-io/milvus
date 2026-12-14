@@ -74,11 +74,6 @@ class VortexColumn final : public ChunkStorage {
     bool
     IsInMultiFieldColumnGroup() const override;
 
-    LocalFormat
-    GetLocalFormat() const override {
-        return LocalFormat::Vortex;
-    }
-
     bool
     SupportsScanPushdown(const ScanOptions& options) const override;
 

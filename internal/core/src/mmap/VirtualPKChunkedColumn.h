@@ -292,10 +292,10 @@ class VirtualPKChunkedColumn : public ChunkStorage {
     }
 
  private:
-    std::optional<DataType>
-    GetDefaultScanDataType() const override {
-        return DataType::INT64;
-    }
+    void
+    InitGetter(OpContext* ctx,
+               GetterPinPolicy policy,
+               AnyGetter getter) const override;
 
     bool
     ShouldSkipData(const detail::ColumnFilterPtr& filter) const;
