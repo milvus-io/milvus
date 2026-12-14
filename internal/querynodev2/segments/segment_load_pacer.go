@@ -131,7 +131,10 @@ func (p *segmentLoadPacer) release(r *loadAdmission) {
 // Admit checks capacity and registers one admission without a Go wait queue.
 // Estimation and metadata I/O complete before acquiring p.mu.
 // Tiered cache admission retains its existing bounded wait outside p.mu.
-func (p *segmentLoadPacer) Admit(ctx context.Context, duf *diskUsageFetcher, segmentID int64, loadingUsage *ResourceUsage) (_ *loadAdmission, err error) {
+func (p *segmentLoadPacer) Admit(ctx context.Context, duf *diskUsageFetcher, segmentID int64, loadingUsage *ResourceUsage) (*loadAdmission, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	logger := mlog.With(mlog.FieldSegmentID(segmentID))
 	demand := loadDemand{
 		fixed:  LoadResource{MemorySize: loadingUsage.MemorySize, DiskSize: loadingUsage.DiskSize},
@@ -139,6 +142,7 @@ func (p *segmentLoadPacer) Admit(ctx context.Context, duf *diskUsageFetcher, seg
 	}
 	var limit LoadResource
 	if !demand.shared.IsZero() {
+		var err error
 		limit, err = loadresource.GetSharedLoadOverheadLimit()
 		if err != nil {
 			return nil, err
@@ -150,16 +154,21 @@ func (p *segmentLoadPacer) Admit(ctx context.Context, duf *diskUsageFetcher, seg
 	}
 	tieredEvictionEnabled := paramtable.Get().QueryNodeCfg.TieredEvictionEnabled.GetAsBool()
 	record := loadResourceRecord{resource: resource, demand: demand}
-	reservedLoadingResource := false
+	committed := false
 	if tieredEvictionEnabled {
-		reservedLoadingResource = tryReserveLoadingResource(resource)
-	}
-	record.cacheReserved = reservedLoadingResource
-	defer func() {
-		if reservedLoadingResource && err != nil {
-			releaseLoadingResource(resource)
+		record.cacheReserved = tryReserveLoadingResource(resource)
+		if record.cacheReserved {
+			// Until the admission takes ownership, unwind even on panic.
+			defer func() {
+				if !committed {
+					releaseLoadingResource(resource)
+				}
+			}()
 		}
-	}()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -180,7 +189,7 @@ func (p *segmentLoadPacer) Admit(ctx context.Context, duf *diskUsageFetcher, seg
 		return nil, merr.WrapErrServiceDiskLimitExceeded(float32(current.DiskSize), float32(diskCap))
 	}
 
-	if tieredEvictionEnabled && !reservedLoadingResource {
+	if tieredEvictionEnabled && !record.cacheReserved {
 		memUsage, diskUsage := current.MemorySize, current.DiskSize
 		return nil, merr.WrapErrSegmentRequestResourceFailed("memory/disk",
 			fmt.Sprintf("failed to reserve loading resource from caching layer, predictMemUsage = %v MB, predictDiskUsage = %v MB, memUsage = %v MB, diskUsage = %v MB, memoryThresholdFactor = %f, diskThresholdFactor = %f",
@@ -207,17 +216,21 @@ func (p *segmentLoadPacer) Admit(ctx context.Context, duf *diskUsageFetcher, seg
 		return nil, err
 	}
 
-	reservation := &loadAdmission{pacer: p, record: record}
-	p.ledger = next
-	p.reserved = total
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	mlog.Debug(ctx, "request resource for loading segments (unit in MiB)",
 		mlog.Float64("memory", logutil.ToMB(float64(resource.MemorySize))),
-		mlog.Float64("committedMemory", logutil.ToMB(float64(p.reserved.MemorySize))),
+		mlog.Float64("committedMemory", logutil.ToMB(float64(total.MemorySize))),
 		mlog.Float64("disk", logutil.ToMB(float64(resource.DiskSize))),
-		mlog.Float64("committedDisk", logutil.ToMB(float64(p.reserved.DiskSize))),
+		mlog.Float64("committedDisk", logutil.ToMB(float64(total.DiskSize))),
 	)
 
+	reservation := &loadAdmission{pacer: p, record: record}
+	p.ledger = next
+	p.reserved = total
+	committed = true
 	return reservation, nil
 }
 

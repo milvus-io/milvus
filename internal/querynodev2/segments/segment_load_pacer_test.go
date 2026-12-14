@@ -205,3 +205,57 @@ func TestSegmentLoadPacerRejectsDemandOverflow(t *testing.T) {
 	a.Release()
 	require.Zero(t, loader.pacer.ledger)
 }
+
+func TestSegmentLoadPacerCacheRollback(t *testing.T) {
+	for _, stage := range []string{"already canceled", "canceled during reserve", "canceled during sampling", "panic during sampling"} {
+		t.Run(stage, func(t *testing.T) {
+			loader := newResourceTestLoader(t, true)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if stage == "already canceled" {
+				cancel()
+			}
+			reserves, releases := 0, 0
+			defer mockey.Mock(tryReserveLoadingResource).To(func(LoadResource) bool {
+				reserves++
+				if stage == "canceled during reserve" {
+					cancel()
+				}
+				return true
+			}).Build().UnPatch()
+			defer mockey.Mock(releaseLoadingResource).To(func(resource LoadResource) {
+				require.Equal(t, LoadResource{MemorySize: 40}, resource)
+				releases++
+			}).Build().UnPatch()
+			defer mockey.Mock((*diskUsageFetcher).GetDiskUsage).To(func(*diskUsageFetcher) (int64, error) {
+				switch stage {
+				case "panic during sampling":
+					panic("disk sampling failed")
+				case "canceled during sampling":
+					cancel()
+				default:
+					t.Fatal("unexpected disk sampling after cancellation")
+				}
+				return 0, nil
+			}).Build().UnPatch()
+			admit := func() {
+				a, err := loader.pacer.Admit(ctx, loader.duf, 1, profileUsage(40, 0))
+				require.ErrorIs(t, err, context.Canceled)
+				require.Nil(t, a)
+			}
+			if stage == "panic during sampling" {
+				require.PanicsWithValue(t, "disk sampling failed", admit)
+			} else {
+				admit()
+			}
+			if stage == "already canceled" {
+				require.Zero(t, reserves)
+			} else {
+				require.Equal(t, 1, reserves)
+			}
+			require.Equal(t, reserves, releases)
+			require.Zero(t, loader.pacer.ledger)
+			require.Zero(t, loader.pacer.reserved)
+		})
+	}
+}
