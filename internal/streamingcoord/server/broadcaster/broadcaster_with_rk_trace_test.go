@@ -147,6 +147,14 @@ func buildTestBroadcastMessageForTrace(t *testing.T) message.BroadcastMutableMes
 	return msg.OverwriteBroadcastHeader(0)
 }
 
+func buildTestLockGuards(keys ...message.ResourceKey) *lockGuards {
+	guards := &lockGuards{}
+	for _, key := range keys {
+		guards.append(&lockGuard{key: key})
+	}
+	return guards
+}
+
 func assertSpanAttribute(t *testing.T, attrs []attribute.KeyValue, key string, value string) {
 	t.Helper()
 	for _, attr := range attrs {
