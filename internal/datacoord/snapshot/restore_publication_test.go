@@ -57,7 +57,7 @@ func TestRestorePublishesCompleteDataViewBeforeCollectionAndJob(t *testing.T) {
 		job.RestoreCompactionPlans = map[string]int64{"ch1/-1": 77}
 		require.NoError(t, copies.AddJob(ctx, job))
 		require.NoError(t, copies.UpdateTask(ctx, task.GetTaskId(), copysegment.UpdateCopyTaskState(datapb.CopySegmentTaskState_CopySegmentTaskCompleted)))
-		m.DataViewManager = dataview.NewManager(m.Catalog.(dataview.Catalog), nil)
+		m.DataViewManager = dataview.NewManager(m.Catalog, nil)
 		_, err = m.DataViewManager.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{CollectionID: 100, VChannels: []string{"ch1"}})
 		require.NoError(t, err)
 		complete := mockey.Mock((*rootcoord.Core).CompleteRestoreCollection).To(func(_ *rootcoord.Core, _ context.Context, id int64) error {

@@ -81,7 +81,7 @@ func (h *ServerHandler) GenSnapshotFromDataViews(ctx context.Context, collection
 	populateSnapshotMetadata(data, coll, h.s.indexMeta.GetIndexesForCollection(collectionID, ""))
 	for _, pos := range positions {
 		info.CreateTs = min(info.CreateTs, int64(pos.Timestamp))
-		if err := h.readSnapshotShard(ctx, data, pos, acks[pos.ChannelName]); err != nil {
+		if err := h.readSnapshotShard(ctx, data, pos, acks[pos.ChannelName], coll); err != nil {
 			return nil, err
 		}
 	}
@@ -90,7 +90,7 @@ func (h *ServerHandler) GenSnapshotFromDataViews(ctx context.Context, collection
 	return data, nil
 }
 
-func (h *ServerHandler) readSnapshotShard(ctx context.Context, data *snapshotstorage.SnapshotData, cut *msgpb.MsgPosition, ack *message.AppendResult) error {
+func (h *ServerHandler) readSnapshotShard(ctx context.Context, data *snapshotstorage.SnapshotData, cut *msgpb.MsgPosition, ack *message.AppendResult, coll *meta.CollectionInfo) error {
 	if ack == nil || ack.DataView == nil {
 		return merr.WrapErrDataIntegrityMsg("missing DataView for snapshot shard %s", cut.ChannelName)
 	}
@@ -98,18 +98,23 @@ func (h *ServerHandler) readSnapshotShard(ctx context.Context, data *snapshotsto
 		if shard.GetVchannel() != cut.ChannelName {
 			continue
 		}
-		if err := h.appendSnapshotBases(ctx, data, shard); err != nil {
+		if err := h.appendSnapshotBases(ctx, data, shard, coll); err != nil {
 			return err
 		}
-		return h.appendSnapshotL0(ctx, data, cut, shard.GetCompactedTransformStartAfterTimetick())
+		return h.appendSnapshotL0(ctx, data, cut, shard.GetCompactedTransformStartAfterTimetick(), coll.LastTruncateTimeTicks[cut.ChannelName])
 	}
 	return merr.WrapErrDataIntegrityMsg("pinned DataView has no shard %s", cut.ChannelName)
 }
 
-func (h *ServerHandler) appendSnapshotBases(ctx context.Context, data *snapshotstorage.SnapshotData, shard *viewpb.DataViewOfShard) error {
+func (h *ServerHandler) appendSnapshotBases(ctx context.Context, data *snapshotstorage.SnapshotData, shard *viewpb.DataViewOfShard, coll *meta.CollectionInfo) error {
 	collectionID := data.SnapshotInfo.CollectionId
 	for _, part := range shard.Partitions {
 		if !slices.Contains(data.SnapshotInfo.PartitionIds, part.PartitionId) && len(part.SegmentIds) > 0 {
+			// A legacy DropPartition checkpoint can leave the old bases in
+			// this pin until the earlier, globally ordered AckAll repairs it.
+			if slices.Contains(coll.DroppingPartitions, part.PartitionId) {
+				continue
+			}
 			return merr.WrapErrDataIntegrityMsg("snapshot shard %s references missing partition %d", shard.Vchannel, part.PartitionId)
 		}
 		infos := make(map[int64]*datapb.SegmentInfo, len(part.SegmentIds))
@@ -126,6 +131,9 @@ func (h *ServerHandler) appendSnapshotBases(ctx context.Context, data *snapshots
 			if info == nil || info.CollectionID != collectionID || info.InsertChannel != shard.Vchannel || info.PartitionID != part.PartitionId || info.Level == datapb.SegmentLevel_L0 {
 				return merr.WrapErrDataIntegrityMsg("missing snapshot base %d in shard %s partition %d", id, shard.Vchannel, part.PartitionId)
 			}
+			if retiredByTruncate(info, coll.LastTruncateTimeTicks[shard.Vchannel]) {
+				continue
+			}
 			if err := h.appendSnapshotBase(ctx, data, info, part.SegmentManifestVersions[i], definitions, tasks[id]); err != nil {
 				return err
 			}
@@ -134,13 +142,32 @@ func (h *ServerHandler) appendSnapshotBases(ctx context.Context, data *snapshots
 	return nil
 }
 
+// An older coordinator could ACK Truncate before retiring its prefix. The
+// ordered collection metadata includes the completed cut by Snapshot AckAll,
+// even for an older pinned projection or a compacted L0 without a DDL marker.
+func retiredByTruncate(seg *datapb.SegmentInfo, tick uint64) bool {
+	return tick != 0 && seg.GetState() == commonpb.SegmentState_Dropped &&
+		meta.SegmentEffectiveDmlTs(seg) <= tick && meta.SegmentEffectiveTs(seg) <= tick
+}
+
 // The barrier splits L0 batches at the cut. A batch may overlap the pinned
 // manifest's coverage. Compaction can retire it after the ACK, while the task's
 // collection resource key keeps both its metadata and its files alive.
-func (h *ServerHandler) appendSnapshotL0(ctx context.Context, data *snapshotstorage.SnapshotData, cut *msgpb.MsgPosition, covered uint64) error {
+func (h *ServerHandler) appendSnapshotL0(ctx context.Context, data *snapshotstorage.SnapshotData, cut *msgpb.MsgPosition, covered, truncated uint64) error {
 	segments := h.s.meta.SelectSegments(ctx, meta.WithCollection(data.SnapshotInfo.CollectionId), meta.WithChannel(cut.ChannelName), meta.SegmentFilterFunc(func(seg *meta.SegmentInfo) bool {
-		if seg.GetLevel() != datapb.SegmentLevel_L0 || len(seg.GetDeltalogs()) == 0 || seg.GetIsImporting() || seg.GetState() == commonpb.SegmentState_Importing ||
-			(seg.GetState() == commonpb.SegmentState_Dropped && !seg.GetCompacted()) {
+		if seg.GetLevel() != datapb.SegmentLevel_L0 || len(seg.GetDeltalogs()) == 0 || seg.GetIsImporting() || seg.GetState() == commonpb.SegmentState_Importing {
+			return false
+		}
+		if retiredByTruncate(seg.SegmentInfo, truncated) {
+			return false
+		}
+		// A later DDL can retire this L0 before AckAll, including a batch
+		// already compacted into a newer manifest. Compare only local WAL ticks.
+		if until := seg.GetL0InvalidatedAtTimetick(); until != 0 {
+			if cut.Timestamp >= until {
+				return false
+			}
+		} else if seg.GetState() == commonpb.SegmentState_Dropped && !seg.GetCompacted() {
 			return false
 		}
 		if seg.PartitionID != common.AllPartitionsID && !slices.Contains(data.SnapshotInfo.PartitionIds, seg.PartitionID) {

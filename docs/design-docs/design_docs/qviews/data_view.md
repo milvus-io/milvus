@@ -12,7 +12,7 @@ between those owners are described below.
 
 Unfinished BARRIER broadcasts retain exact DataView references per business shard.
 CreateSnapshot pins the reconciled DataVersion per business VChannel until
-AckAll succeeds. Recovery re-pins before version GC. AckAll selects StorageV3
+TOMBSTONE is durable. Recovery re-pins before version GC. AckAll selects StorageV3
 bases at their pinned manifest revisions and uses the shard's compacted
 transform frontier to include overlapping L0 deletes. See [Snapshot selection](../wal/snapshot.md).
 

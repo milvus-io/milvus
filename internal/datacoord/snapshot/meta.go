@@ -1826,7 +1826,7 @@ func (sm *SnapshotMeta) ensureRestorePinByID(ctx context.Context, collectionID i
 		updated.PinIds = append(updated.PinIds, pinID)
 	}
 	delete(updated.PinExpireAtMs, pinID)
-	if err := sm.catalog.SaveSnapshot(ctx, updated); err != nil {
+	if err := sm.catalog.Update(ctx, metastore.SaveSnapshot(updated)); err != nil {
 		return 0, err
 	}
 	sm.pinMu.Lock()

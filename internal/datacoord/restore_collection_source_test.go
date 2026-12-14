@@ -27,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metacache"
+	"github.com/milvus-io/milvus/internal/metastore"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
@@ -45,7 +46,7 @@ func TestRestoreCollectionDataViewRecoveryFromSource(t *testing.T) {
 			require.NoError(t, kv.Save(t.Context(), kvdatacoord.MetaPrefix+"/index-metadata-mode", "legacy"))
 			catalog := kvdatacoord.NewCatalog(kv, "")
 			channel := "target_100v0"
-			require.NoError(t, catalog.SaveChannelCheckpoint(t.Context(), channel, &msgpb.MsgPosition{ChannelName: channel, Timestamp: 123}))
+			require.NoError(t, catalog.Update(t.Context(), metastore.SaveChannelCheckpoint(channel, &msgpb.MsgPosition{ChannelName: channel, Timestamp: 123})))
 			store := metacache.NewMetaStore(catalog)
 			store.PutCollection(&meta.CollectionInfo{ID: 100, State: etcdpb.CollectionState_CollectionRestoring, VChannelNames: []string{channel}})
 			if persisted {

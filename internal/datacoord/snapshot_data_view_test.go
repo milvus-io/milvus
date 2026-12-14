@@ -388,7 +388,7 @@ func TestSnapshotRecoveredAnchorSurvivesFirstGC(t *testing.T) {
 	require.NoError(t, err)
 	closeBC := sync.OnceFunc(bc.Close)
 	t.Cleanup(closeBC)
-	manager, err := dataview.RecoverManager(ctx, m.Catalog.(dataview.Catalog), func(context.Context, int64) (bool, error) { return true, nil }, m.LoadableProjection, []int64{1}, map[int64][]string{1: {admissionChannel}})
+	manager, err := dataview.RecoverManager(ctx, m.Catalog, func(context.Context, int64) (bool, error) { return true, nil }, m.LoadableProjection, []int64{1}, map[int64][]string{1: {admissionChannel}})
 	require.NoError(t, err)
 	h.s.dataViewManager = manager
 	sm, err := snapshot.NewSnapshotMeta(ctx, m.Catalog, m.ChunkManager)
@@ -540,7 +540,7 @@ func TestSnapshotAnchorAcceptsMixFallbackParent(t *testing.T) {
 	require.Equal(t, parent.ManifestPath, result.Segments[0].ManifestPath)
 }
 
-func TestTruncateReplaysAfterDataViewGC(t *testing.T) {
+func TestLegacyTruncateRejectsMissingDataView(t *testing.T) {
 	h, _ := anchorFixture(t)
 	ctx := t.Context()
 	ref, err := h.s.refreshBroadcastDataView(ctx, 1)
@@ -571,24 +571,10 @@ func TestTruncateReplaysAfterDataViewGC(t *testing.T) {
 	resource.InitForTest(resource.OptStreamingCatalog(catalog))
 	registry.ResetRegistration()
 	t.Cleanup(registry.ResetRegistration)
-	seen := make(chan *message.AppendResult, 1)
-	registry.RegisterTruncateCollectionV2AckCallback(func(_ context.Context, r message.BroadcastResultTruncateCollectionMessageV2) error {
-		ack := *r.Results[admissionChannel]
-		seen <- &ack
-		return nil
-	})
 	bc, err := broadcaster.RecoverBroadcaster(ctx)
 	require.NoError(t, err)
 	defer bc.Close()
-	require.NoError(t, bc.AttachDataViews(ctx, h.s.BroadcastDataViews()))
-	select {
-	case ack := <-seen:
-		require.EqualValues(t, 100, ack.TimeTick)
-		require.True(t, proto.Equal(version, ack.AckDataVersion))
-		require.Nil(t, ack.DataView)
-	case <-time.After(5 * time.Second):
-		t.Fatal("Truncate replay did not run")
-	}
+	require.ErrorIs(t, bc.AttachDataViews(ctx, h.s.BroadcastDataViews()), merr.ErrDataIntegrity)
 }
 
 func TestSnapshotBarrierRequiresLocalCheckpoint(t *testing.T) {
@@ -628,4 +614,199 @@ func TestSnapshotAdmissionChecksRetiredFallback(t *testing.T) {
 	ref, err = h.s.refreshBroadcastDataView(ctx, 1)
 	require.Error(t, err)
 	require.Nil(t, ref)
+}
+
+func TestSnapshotShardRetirementOrder(t *testing.T) {
+	for _, op := range []string{"DropPartition", "Truncate"} {
+		t.Run(op, func(t *testing.T) {
+			h, cut := anchorFixture(t)
+			ctx, m := t.Context(), h.s.meta
+			parent := admissionSegment(1)
+			parent.ManifestPath = packed.MarshalManifestPath("base", 1)
+			parent.StorageVersion = storage.StorageV3
+			m.Segments.SetSegment(1, parent)
+			for id := int64(2); id <= 5; id++ {
+				seg := anchorL0(id, 60, 80)
+				switch id {
+				case 3:
+					seg.State, seg.Compacted = commonpb.SegmentState_Dropped, true
+				case 4:
+					seg.State = commonpb.SegmentState_Dropped // unrelated legacy drop
+				case 5:
+					seg.PartitionID = common.AllPartitionsID
+				}
+				require.NoError(t, m.AddSegment(ctx, seg))
+			}
+			before, err := h.s.refreshBroadcastDataView(ctx, 1)
+			require.NoError(t, err)
+			defer before.Deref()
+			primary, err := snapshotAt(t, h, cut, before)
+			require.NoError(t, err)
+			require.Equal(t, []int64{1, 2, 3, 5}, primary.SegmentIDs)
+
+			// Replaying retirement must preserve the earlier snapshot cut.
+			for range 2 {
+				if op == "Truncate" {
+					require.NoError(t, h.s.DropSegmentsByTime(ctx, 1, map[string]uint64{admissionChannel: 120}))
+				} else {
+					raw := message.NewDropPartitionMessageBuilderV1().
+						WithHeader(&message.DropPartitionMessageHeader{CollectionId: 1, PartitionId: 1}).
+						WithBody(&message.DropPartitionRequest{}).
+						WithBroadcast([]string{admissionChannel}, message.OptBuildBroadcastAckBarrier()).
+						MustBuildBroadcast().WithBroadcastID(51)
+					require.NoError(t, h.s.NotifyDropPartition(ctx, admissionChannel, 1, []int64{1}, 120))
+					require.ErrorIs(t, h.s.checkMissingBroadcastDataView(ctx, raw, 1, before.Version()), merr.ErrDataIntegrity)
+				}
+			}
+			for _, id := range []int64{2, 3} {
+				require.EqualValues(t, 120, m.GetSegment(ctx, id).GetL0InvalidatedAtTimetick())
+			}
+			recovered, err := h.s.DataViewProvider().Get(ctx, 1, before.Version())
+			require.NoError(t, err)
+			defer recovered.Deref()
+			replica, err := snapshotAt(t, h, cut, recovered)
+			require.NoError(t, err)
+			require.Equal(t, primary.SegmentIDs, replica.SegmentIDs)
+			for i, segment := range primary.Segments {
+				require.True(t, proto.Equal(segment, replica.Segments[i]))
+			}
+			after, err := h.s.refreshBroadcastDataView(ctx, 1)
+			require.NoError(t, err)
+			defer after.Deref()
+			// Even before the partition metadata changes, the later cut
+			// cannot reuse the retired deletes, including compacted L0.
+			cut.Timestamp = 130
+			later, err := snapshotAt(t, h, cut, after)
+			require.NoError(t, err)
+			if op == "Truncate" {
+				require.Empty(t, later.SegmentIDs)
+			} else {
+				require.Equal(t, []int64{5}, later.SegmentIDs)
+			}
+		})
+	}
+}
+
+func TestSnapshotAfterLegacyDropPartitionRepair(t *testing.T) {
+	h, cut := anchorFixture(t)
+	ctx, m := t.Context(), h.s.meta
+	base := admissionSegment(1)
+	base.StorageVersion, base.ManifestPath = storage.StorageV3, packed.MarshalManifestPath("base", 1)
+	m.Segments.PublishSegments([]*meta.SegmentInfo{base, anchorL0(2, 60, 80)})
+	// A versionless DropPartition ACK did not retire its shard. The later
+	// snapshot has already pinned this stale projection when Drop.AckAll runs.
+	ref, err := h.s.refreshBroadcastDataView(ctx, 1)
+	require.NoError(t, err)
+	defer ref.Deref()
+	require.NoError(t, h.s.NotifyDropPartition(ctx, admissionChannel, 1, []int64{1}, 80))
+	coll := *m.GetCollection(1)
+	coll.Partitions, coll.DroppingPartitions = []int64{2}, []int64{1}
+	m.AddCollection(&coll)
+	result, err := snapshotAt(t, h, cut, ref)
+	require.NoError(t, err)
+	require.Empty(t, result.SegmentIDs)
+	require.Equal(t, []int64{2}, result.SnapshotInfo.PartitionIds)
+	unknown := coll
+	unknown.DroppingPartitions = nil
+	m.AddCollection(&unknown)
+	_, err = snapshotAt(t, h, cut, ref)
+	require.ErrorIs(t, err, merr.ErrDataIntegrity)
+}
+
+func TestSnapshotAfterLegacyTruncateRepair(t *testing.T) {
+	h, cut := anchorFixture(t)
+	ctx, m := t.Context(), h.s.meta
+	base := admissionSegment(1)
+	base.StorageVersion, base.ManifestPath = storage.StorageV3, packed.MarshalManifestPath("base", 1)
+	base.DmlPosition = &msgpb.MsgPosition{Timestamp: 70}
+	delta := anchorL0(2, 60, 70)
+	delta.State, delta.Compacted = commonpb.SegmentState_Dropped, true
+	imported := anchorL0(3, 60, 70)
+	imported.CommitTimestamp = 90
+	imported.State, imported.Compacted = commonpb.SegmentState_Dropped, true
+	m.Segments.PublishSegments([]*meta.SegmentInfo{base, delta, imported})
+	ref, err := h.s.refreshBroadcastDataView(ctx, 1)
+	require.NoError(t, err)
+	defer ref.Deref()
+	// The pre-upgrade callback retired only healthy inputs and saved no L0
+	// invalidation. Its final callback published a cut after the later pin.
+	base = base.Clone()
+	base.State = commonpb.SegmentState_Dropped
+	m.Segments.SetSegment(1, base)
+	coll := *m.GetCollection(1)
+	coll.LastTruncateTimeTicks = map[string]uint64{admissionChannel: 80, "other": 95}
+	m.AddCollection(&coll)
+	result, err := snapshotAt(t, h, cut, ref)
+	require.NoError(t, err)
+	require.Equal(t, []int64{3}, result.SegmentIDs)
+}
+
+func TestSnapshotDelayedShardWithReplicatedDrop(t *testing.T) {
+	h, _ := anchorFixture(t)
+	ctx, m := t.Context(), h.s.meta
+	const fast, slow, control = "p_2v0", "q_2v1", "x_vcchan"
+	channels := []string{fast, slow, control}
+	_, err := m.DataViewManager.OnCreateCollection(ctx, dataview.CreateCollectionDataViewEvent{
+		CollectionID: 2, VChannels: channels[:2], TransformStarts: map[string]uint64{fast: 50, slow: 50},
+	})
+	require.NoError(t, err)
+	for i, ch := range channels[:2] {
+		seg := anchorL0(int64(21+i), 60, 70)
+		seg.CollectionID, seg.InsertChannel = 2, ch
+		require.NoError(t, m.AddSegment(ctx, seg))
+	}
+	sm, err := snapshot.NewSnapshotMeta(ctx, m.Catalog, m.ChunkManager)
+	require.NoError(t, err)
+	defer sm.Close()
+	h.s.snapshotMeta = sm
+	h.s.snapshotManager = snapshot.NewSnapshotManager(m, sm, nil, nil, h, nil, nil, nil)
+	registry.ResetRegistration()
+	defer registry.ResetRegistration()
+	RegisterDDLCallbacks(h.s)
+	resource.InitForTest(resource.OptStreamingCatalog(streamingcatalog.NewCataLog(meta.NewMetaMemoryKV())))
+	bc, err := broadcaster.RecoverBroadcaster(ctx)
+	require.NoError(t, err)
+	defer bc.Close()
+	require.NoError(t, bc.AttachDataViews(ctx, h.s.BroadcastDataViews()))
+	key := message.NewExclusiveCollectionNameResourceKey("db", "c")
+	snap := message.NewCreateSnapshotMessageBuilderV2().
+		WithHeader(&message.CreateSnapshotMessageHeader{CollectionId: 2, SnapshotId: 42, Name: "before"}).
+		WithBody(&message.CreateSnapshotMessageBody{}).WithBroadcast(channels, message.OptBuildBroadcastAckBarrier()).
+		MustBuildBroadcast().OverwriteBroadcastHeader(42, key)
+	drop := message.NewDropPartitionMessageBuilderV1().
+		WithHeader(&message.DropPartitionMessageHeader{CollectionId: 2, PartitionId: 1}).
+		WithBody(&message.DropPartitionRequest{}).WithBroadcast(channels, message.OptBuildBroadcastAckSyncUp()).
+		MustBuildBroadcast().OverwriteBroadcastHeader(43, key)
+	ack := func(msg message.BroadcastMutableMessage, ch string, tick uint64) error {
+		id := rmq.NewRmqID(int64(tick))
+		part := msg.SplitIntoMutableMessage()[slices.Index(msg.BroadcastHeader().VChannels, ch)]
+		return bc.Ack(ctx, part.WithReplicateHeader(&message.ReplicateHeader{
+			ClusterID: "primary", MessageID: id, LastConfirmedMessageID: id, TimeTick: tick + 1000,
+		}).WithTimeTick(tick).WithLastConfirmed(id).IntoImmutableMessage(id))
+	}
+	require.ErrorIs(t, ack(snap, fast, 100), merr.ErrServiceNotReady)
+	coll := &meta.CollectionInfo{
+		ID: 2, Schema: readinessVectorSchema(), VChannelNames: channels[:2], Partitions: []int64{1},
+		PartitionIDsByName: map[string]int64{"p": 1}, State: etcdpb.CollectionState_CollectionRestoring,
+	}
+	m.AddCollection(coll)
+	require.ErrorIs(t, ack(snap, fast, 100), merr.ErrServiceNotReady)
+	published := *coll
+	published.State = etcdpb.CollectionState_CollectionCreated
+	m.AddCollection(&published)
+	require.NoError(t, ack(snap, fast, 100))
+	require.NoError(t, ack(snap, control, 101))
+	require.NoError(t, ack(drop, fast, 120))
+	require.Zero(t, m.GetSegment(ctx, 21).GetL0InvalidatedAtTimetick(), "DropPartition must wait for AckAll")
+	require.Equal(t, commonpb.SegmentState_Flushed, m.GetSegment(ctx, 22).GetState())
+	_, err = sm.GetSnapshot(ctx, 2, "before")
+	require.ErrorIs(t, err, merr.ErrSnapshotNotFound)
+	require.NoError(t, ack(snap, slow, 99))
+	require.Eventually(t, func() bool {
+		info, err := sm.GetSnapshot(ctx, 2, "before")
+		return err == nil && info.GetState() == datapb.SnapshotState_SnapshotStateCommitted
+	}, 5*time.Second, 10*time.Millisecond)
+	data, err := sm.ReadSnapshotDataByID(ctx, 2, "before", true, 42)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []int64{21, 22}, data.SegmentIDs)
 }

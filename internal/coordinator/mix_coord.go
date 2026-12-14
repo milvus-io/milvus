@@ -1445,8 +1445,8 @@ func (s *mixCoordImpl) AllocSegment(ctx context.Context, req *datapb.AllocSegmen
 	return s.datacoordServer.AllocSegment(ctx, req)
 }
 
-func (s *mixCoordImpl) NotifyDropPartition(ctx context.Context, channel string, collectionID int64, partitionIDs []int64) error {
-	return s.datacoordServer.NotifyDropPartition(ctx, channel, collectionID, partitionIDs)
+func (s *mixCoordImpl) NotifyDropPartition(ctx context.Context, channel string, collectionID int64, partitionIDs []int64, tick uint64) error {
+	return s.datacoordServer.NotifyDropPartition(ctx, channel, collectionID, partitionIDs, tick)
 }
 
 // RegisterStreamingCoordGRPCService registers the grpc service of streaming coordinator.

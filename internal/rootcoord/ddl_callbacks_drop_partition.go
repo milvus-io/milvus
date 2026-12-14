@@ -93,11 +93,11 @@ func (c *DDLCallback) dropPartitionV1AckCallback(ctx context.Context, result mes
 	body := result.Message.MustBody()
 
 	// Retire each business shard after earlier CommitImport callbacks publish.
-	for vchannel := range result.Results {
+	for vchannel, ack := range result.Results {
 		if funcutil.IsControlChannel(vchannel) {
 			continue
 		}
-		if err := c.mixCoord.NotifyDropPartition(ctx, vchannel, header.CollectionId, []int64{header.PartitionId}); err != nil {
+		if err := c.mixCoord.NotifyDropPartition(ctx, vchannel, header.CollectionId, []int64{header.PartitionId}, ack.TimeTick); err != nil {
 			return err
 		}
 	}

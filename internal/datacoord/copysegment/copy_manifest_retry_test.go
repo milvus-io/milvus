@@ -26,6 +26,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/internal/metastore"
 	kvdatacoord "github.com/milvus-io/milvus/internal/metastore/kv/datacoord"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
@@ -61,14 +62,15 @@ func TestRestoreCopyReplayPreservesNewerManifest(t *testing.T) {
 					if failure == "text index metadata" {
 						patch = mockey.Mock((*meta.Meta).UpdateSegment).Return(merr.ErrServiceUnavailable).Build()
 					} else {
-						var original func(*kvdatacoord.Catalog, context.Context, *datapb.CopySegmentTask) error
-						patch = mockey.Mock((*kvdatacoord.Catalog).SaveCopySegmentTask).Origin(&original).To(
-							func(c *kvdatacoord.Catalog, ctx context.Context, record *datapb.CopySegmentTask) error {
-								if record.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskCompleted {
-									return merr.ErrServiceUnavailable
+						patch = mockey.Mock((*kvdatacoord.Catalog).Update).When(
+							func(_ context.Context, actions ...metastore.UpdateAction) bool {
+								for _, action := range actions {
+									if task, ok := action.Entry.(*datapb.CopySegmentTask); ok && task.GetState() == datapb.CopySegmentTaskState_CopySegmentTaskCompleted {
+										return true
+									}
 								}
-								return original(c, ctx, record)
-							}).Build()
+								return false
+							}).Return(merr.ErrServiceUnavailable).Build()
 					}
 					require.ErrorIs(t, SyncCopySegmentTask(ctx, task, response, copies, m, nil), merr.ErrServiceUnavailable)
 					patch.UnPatch()

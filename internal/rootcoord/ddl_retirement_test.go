@@ -106,14 +106,14 @@ func TestDropPartitionAckAllReplay(t *testing.T) {
 					})))
 				}
 				var notifyErr error
-				notify := mockey.Mock((*retirementCoord).NotifyDropPartition).To(func(_ *retirementCoord, ctx context.Context, ch string, id int64, partitions []int64) error {
+				notify := mockey.Mock((*retirementCoord).NotifyDropPartition).To(func(_ *retirementCoord, ctx context.Context, ch string, id int64, partitions []int64, tick uint64) error {
 					require.EqualValues(t, 100, id)
 					require.Contains(t, channels, ch)
 					require.Equal(t, []int64{102}, partitions)
 					if notifyErr != nil {
 						return notifyErr
 					}
-					return dc.DropPartitionSegmentsInChannel(ctx, ch, partitions)
+					return dc.DropPartitionSegmentsAt(ctx, ch, partitions, tick)
 				}).Build()
 				require.ErrorIs(t, cb.dropPartitionV1AckCallback(ctx, all), merr.ErrServiceNotReady)
 				require.ErrorIs(t, mt.DropPartition(ctx, 100, 102, 200), merr.ErrServiceNotReady)
@@ -229,8 +229,8 @@ func TestDropPartitionAfterReplicatedCommitImport(t *testing.T) {
 		require.EqualValues(t, 199, dc.GetSegment(ctx, 300).GetCommitTimestamp())
 		require.False(t, dc.GetSegment(ctx, 300).GetIsInvisible())
 
-		mockey.Mock((*retirementCoord).NotifyDropPartition).To(func(ctx context.Context, ch string, _ int64, partitions []int64) error {
-			return dc.DropPartitionSegmentsInChannel(ctx, ch, partitions)
+		mockey.Mock((*retirementCoord).NotifyDropPartition).To(func(ctx context.Context, ch string, _ int64, partitions []int64, tick uint64) error {
+			return dc.DropPartitionSegmentsAt(ctx, ch, partitions, tick)
 		}).Build()
 		require.NoError(t, cb.dropPartitionV1AckCallback(ctx, message.BroadcastResultDropPartitionMessageV1{
 			Message: message.MustAsBroadcastDropPartitionMessageV1(replicatedShard(drop, control, 200).IntoBroadcastMutableMessage()),

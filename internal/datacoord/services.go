@@ -2226,7 +2226,7 @@ func (s *Server) ListImports(ctx context.Context, req *internalpb.ListImportsReq
 }
 
 // NotifyDropPartition notifies DataCoord to drop segments of specified partition
-func (s *Server) NotifyDropPartition(ctx context.Context, channel string, collectionID int64, partitionIDs []int64) error {
+func (s *Server) NotifyDropPartition(ctx context.Context, channel string, collectionID int64, partitionIDs []int64, tick uint64) error {
 	if err := merr.CheckHealthy(s.GetStateCode()); err != nil {
 		return err
 	}
@@ -2234,7 +2234,7 @@ func (s *Server) NotifyDropPartition(ctx context.Context, channel string, collec
 		mlog.String("channelname", channel),
 		mlog.FieldCollectionID(collectionID),
 		mlog.Any("partitionID", partitionIDs))
-	if err := s.meta.DropPartitionSegmentsInChannel(ctx, channel, partitionIDs); err != nil {
+	if err := s.meta.DropPartitionSegmentsAt(ctx, channel, partitionIDs, tick); err != nil {
 		return err
 	}
 	// The SegmentMeta mutation is committed (segments Dropped); reconcile the
