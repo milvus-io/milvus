@@ -325,10 +325,12 @@ func classifyHuaweiIAMError(err error) error {
 			return merr.WrapErrIoInvalidCredentials("huawei-iam", err)
 		case respErr.StatusCode == http.StatusForbidden:
 			return merr.WrapErrIoPermissionDenied("huawei-iam", err)
-		case respErr.StatusCode >= http.StatusInternalServerError, respErr.StatusCode == http.StatusRequestTimeout:
-			return merr.WrapErrServiceUnavailableMsg("failed to create temporary access key: %v", err)
-		default:
+		case respErr.StatusCode >= http.StatusBadRequest && respErr.StatusCode < http.StatusInternalServerError && respErr.StatusCode != http.StatusRequestTimeout:
 			return merr.WrapErrIoInvalidCredentials("huawei-iam", err)
+		default:
+			// Includes 5xx, 408, status 0 (connection drop while reading response body),
+			// and 2xx/3xx decode failures.
+			return merr.WrapErrServiceUnavailableMsg("failed to create temporary access key: %v", err)
 		}
 	}
 	if errors.Is(err, syscall.ECONNRESET) {
