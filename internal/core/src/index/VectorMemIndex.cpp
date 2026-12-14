@@ -292,6 +292,9 @@ VectorMemIndex<T>::VectorIterators(const milvus::DatasetPtr dataset,
 template <typename T>
 IndexStatsPtr
 VectorMemIndex<T>::Upload(const Config& config) {
+    if (below_min_effective_rows_) {
+        return IndexStats::New(0, {});
+    }
     auto binary_set = Serialize(config);
     file_manager_->AddFile(binary_set);
 
@@ -530,8 +533,10 @@ VectorMemIndex<T>::Prepare(const Config& config) {
     LOG_INFO("start build memory index, build_id: {}",
              config.value("build_id", "unknown"));
     build_input_ = std::make_unique<PreparedVectorInput>();
+    below_min_effective_rows_ = false;
     auto& build_config = build_input_->config;
     build_config = config;
+    build_config.erase(MIN_EFFECTIVE_ROWS_KEY);
     build_config.erase(INSERT_FILES_KEY);
     build_config.erase(VEC_OPT_FIELDS);
     auto manifest =
@@ -560,20 +565,77 @@ VectorMemIndex<T>::Prepare(const Config& config) {
     auto field_datas = file_manager_->CacheRawDataToMemory(config);
     LOG_INFO("CacheRawDataToMemory success, build_id: {}",
              config.value("build_id", "unknown"));
-    auto opt_fields = GetValueFromConfig<OptFieldT>(config, VEC_OPT_FIELDS);
-    std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>> scalar_info;
-    auto is_partition_key_isolation =
-        GetValueFromConfig<bool>(config, "partition_key_isolation");
-    if (opt_fields.has_value() &&
-        index_.IsAdditionalScalarSupported(
-            is_partition_key_isolation.value_or(false))) {
-        scalar_info = file_manager_->CacheOptFieldToMemory(config);
+    bool nullable = false;
+    int64_t total_valid_rows = 0;
+    int64_t total_num_rows = 0;
+    for (const auto& data : field_datas) {
+        auto num_rows = data->get_num_rows();
+        auto valid_rows = data->get_valid_rows();
+        total_valid_rows += valid_rows;
+        total_num_rows += num_rows;
+        if (data->IsNullable()) {
+            nullable = true;
+        }
     }
-
     const bool vector_array = elem_type_ != DataType::NONE;
     const bool embedding_list =
         vector_array &&
         knowhere::get_el_metric_type(GetMetricType()).has_value();
+    const bool use_scalar_info =
+        config.contains(VEC_OPT_FIELDS) &&
+        index_.IsAdditionalScalarSupported(
+            GetValueFromConfig<bool>(config, "partition_key_isolation")
+                .value_or(false));
+    const bool align_partition_keys =
+        use_scalar_info && !vector_array &&
+        (nullable || build_context_.fieldDataMeta.field_schema.nullable());
+    int64_t missing_prefix = 0;
+    if (config.contains(MIN_EFFECTIVE_ROWS_KEY) || align_partition_keys) {
+        const auto expected_rows =
+            GetValueFromConfig<int64_t>(config, INDEX_NUM_ROWS_KEY)
+                .value_or(total_num_rows);
+        if (total_num_rows > expected_rows) {
+            ThrowInfo(DataFormatBroken,
+                      "decoded more than {} vector rows",
+                      expected_rows);
+        }
+        if (total_valid_rows <
+            config.value(MIN_EFFECTIVE_ROWS_KEY, int64_t{0})) {
+            below_min_effective_rows_ = true;
+            return;
+        }
+        missing_prefix = expected_rows - total_num_rows;
+        // Partition keys cover the full segment, including the unwritten prefix.
+        nullable |= missing_prefix > 0 || align_partition_keys;
+        total_num_rows = expected_rows;
+    }
+    auto& valid_data = build_input_->valid_data;
+    if (nullable && (!vector_array || embedding_list)) {
+        valid_data.reset(new bool[total_num_rows]);
+        std::fill_n(valid_data.get(), missing_prefix, false);
+        int64_t chunk_offset = missing_prefix;
+        for (const auto& data : field_datas) {
+            auto rows = data->get_num_rows();
+            // Copy valid data from FieldData (bitmap format to bool array)
+            auto src_bitmap = data->ValidData();
+            for (int64_t i = 0; i < rows; ++i) {
+                valid_data[chunk_offset + i] =
+                    !data->IsNullable() ||
+                    ((src_bitmap[i >> 3] >> (i & 7)) & 1);
+            }
+            chunk_offset += rows;
+        }
+    }
+    std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>> scalar_info;
+    if (use_scalar_info) {
+        std::optional<std::span<const bool>> vector_validity;
+        if (align_partition_keys) {
+            vector_validity.emplace(valid_data.get(), total_num_rows);
+        }
+        scalar_info =
+            file_manager_->CacheOptFieldToMemory(config, vector_validity);
+    }
+
     const bool element_nullable =
         vector_array &&
         file_manager_->GetFieldDataMeta().field_schema.element_nullable();
@@ -680,33 +742,6 @@ VectorMemIndex<T>::Prepare(const Config& config) {
         return;
     }
 
-    bool nullable = false;
-    int64_t total_valid_rows = 0;
-    int64_t total_num_rows = 0;
-    for (const auto& data : field_datas) {
-        auto num_rows = data->get_num_rows();
-        auto valid_rows = data->get_valid_rows();
-        total_valid_rows += valid_rows;
-        total_num_rows += num_rows;
-        if (data->IsNullable()) {
-            nullable = true;
-        }
-    }
-    auto& valid_data = build_input_->valid_data;
-    if (nullable) {
-        valid_data.reset(new bool[total_num_rows]);
-        int64_t chunk_offset = 0;
-        for (const auto& data : field_datas) {
-            auto rows = data->get_num_rows();
-            // Copy valid data from FieldData (bitmap format to bool array)
-            auto src_bitmap = data->ValidData();
-            for (int64_t i = 0; i < rows; ++i) {
-                valid_data[chunk_offset + i] =
-                    (src_bitmap[i >> 3] >> (i & 7)) & 1;
-            }
-            chunk_offset += rows;
-        }
-    }
     auto make_dataset = [&](int64_t rows,
                             int64_t dim,
                             const void* tensor,

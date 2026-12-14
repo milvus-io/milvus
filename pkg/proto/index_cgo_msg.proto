@@ -133,6 +133,8 @@ message BuildIndexInfo {
   string external_source = 33;
   string external_spec = 34;
   StructTextIndexSource struct_text_source = 35;
+  // Minimum decoded non-null rows for an ordinary vector build. Zero disables the check.
+  int64 min_effective_rows = 36;
 }
 
 message StoragePluginContext {

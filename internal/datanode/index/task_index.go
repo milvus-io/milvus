@@ -364,6 +364,7 @@ func (it *indexBuildTask) createBuilder(ctx context.Context) error {
 		CurrentIndexVersion:       it.req.GetCurrentIndexVersion(),
 		CurrentScalarIndexVersion: it.req.GetCurrentScalarIndexVersion(),
 		NumRows:                   it.req.GetNumRows(),
+		MinEffectiveRows:          it.req.GetMinEffectiveRows(),
 		Dim:                       it.req.GetDim(),
 		IndexFilePrefix:           it.req.GetIndexFilePrefix(),
 		InsertFiles:               it.req.GetDataPaths(),
