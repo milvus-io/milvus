@@ -23,13 +23,13 @@
 #include <utility>
 
 #include "common/EasyAssert.h"
-#include "mmap/ChunkedColumnInterface.h"
+#include "mmap/ChunkStorage.h"
 
 namespace milvus::segcore {
 namespace {
 
 struct ChunkedColumnDataViewState {
-    std::shared_ptr<ChunkedColumnInterface> column;
+    std::shared_ptr<ChunkStorage> column;
     milvus::OpContext* op_ctx;
     std::mutex mutex;
     std::unordered_map<int64_t, cachinglayer::PinWrapper<Chunk*>> pins;
