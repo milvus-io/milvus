@@ -261,18 +261,30 @@ func TestSnapshotAnchorCleansUnacknowledgedAttempts(t *testing.T) {
 	require.FileExists(t, lost.MetadataPath)
 	require.NoError(t, publish())
 	require.NoFileExists(t, lost.MetadataPath)
+	require.NoDirExists(t, sm.captureRoot(42))
 	require.NoError(t, cm.Write(ctx, lost.MetadataPath, nil))
 	_, err = m.CreateSnapshotWithID(ctx, 1, "snap", "", 0, nil, 42)
 	require.NoError(t, err)
 	require.FileExists(t, lost.MetadataPath)
-	fail := mockey.Mock((*storage.LocalChunkManager).RemoveWithPrefix).Return(merr.ErrServiceUnavailable).Build()
+	fail := mockey.Mock((*storage.LocalChunkManager).Remove).Return(merr.ErrServiceUnavailable).Build()
 	err = publish()
 	fail.UnPatch()
 	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	require.FileExists(t, lost.MetadataPath)
 	require.NoError(t, publish())
 	require.NoFileExists(t, lost.MetadataPath)
+	require.NoDirExists(t, sm.captureRoot(42))
 	require.NoError(t, publish())
 	require.FileExists(t, neighbor)
+}
+
+func TestSnapshotCaptureRemotePrefix(t *testing.T) {
+	sm := &SnapshotMeta{chunkManager: storage.NewRemoteChunkManagerForTesting(nil, "bucket", "files")}
+	defer mockey.Mock((*storage.RemoteChunkManager).RemoveWithPrefix).To(func(_ context.Context, prefix string) error {
+		require.Equal(t, "files/snapshot-captures/42/", prefix)
+		return merr.ErrServiceUnavailable
+	}).Build().UnPatch()
+	require.ErrorIs(t, sm.releaseCaptures(t.Context(), 42), merr.ErrServiceUnavailable)
 }
 
 func TestSnapshotAnchorObjectLifetime(t *testing.T) {
