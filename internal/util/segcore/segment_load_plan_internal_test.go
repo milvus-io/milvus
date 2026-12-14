@@ -78,6 +78,14 @@ func TestExternalRowEstimateBeforeNativeConversion(t *testing.T) {
 	}
 }
 
+func TestPreparedReadStateRejectsMissingMetadata(t *testing.T) {
+	for _, req := range []*ReopenRequest{nil, {Collection: &CCollection{}}, {LoadInfo: &querypb.SegmentLoadInfo{}}} {
+		plan, err := PrepareReadStateLoadPlan(t.Context(), nil, req)
+		require.Error(t, err)
+		require.Nil(t, plan)
+	}
+}
+
 func TestPreparedEstimateColumnGroups(t *testing.T) {
 	info := &querypb.SegmentLoadInfo{
 		StorageVersion: 3, ManifestPath: "manifest", NumOfRows: 10,
@@ -131,7 +139,7 @@ func TestPreparedPlanNativeResourceProfile(t *testing.T) {
 	defer segment.Release()
 	for _, tiered := range []string{"false", "true"} {
 		require.NoError(t, params.Save(key, tiered))
-		plan, err := PrepareSegmentLoadPlan(context.Background(), segment, schema, info)
+		plan, err := PrepareSegmentLoadPlan(context.Background(), segment)
 		require.NoError(t, err)
 		require.False(t, plan.HasIndexLoads)
 		require.Equal(t, loadresource.LoadResource{MemorySize: 80}, plan.AddedUsage, "V1 read buffers are private overhead even when tiered eviction is enabled")
@@ -152,7 +160,7 @@ func TestPreparedPlanNativeResourceProfile(t *testing.T) {
 		defer v2Segment.Release()
 		for _, tiered := range []string{"false", "true"} {
 			require.NoError(t, params.Save(key, tiered))
-			plan, err := PrepareSegmentLoadPlan(t.Context(), v2Segment, schema, v2)
+			plan, err := PrepareSegmentLoadPlan(t.Context(), v2Segment)
 			require.NoError(t, err)
 			plan.Close()
 			require.Equal(t, loadresource.LoadResource{MemorySize: 80}, plan.AddedUsage)
@@ -176,7 +184,7 @@ func TestPreparedPlanNativeResourceProfile(t *testing.T) {
 		}).Build()
 		defer patch.UnPatch()
 		require.NoError(t, params.Save(key, "false"))
-		plan, err := PrepareSegmentLoadPlan(t.Context(), segment, schema, info)
+		plan, err := PrepareSegmentLoadPlan(t.Context(), segment)
 		require.NoError(t, err)
 		defer plan.Close()
 		require.NoError(t, params.Save(key, "true"))

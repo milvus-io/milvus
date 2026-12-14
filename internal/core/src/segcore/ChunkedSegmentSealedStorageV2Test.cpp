@@ -97,6 +97,7 @@
 #include "plan/PlanNode.h"
 #include "query/ExecPlanNodeVisitor.h"
 #include "query/PlanImpl.h"
+#include "segcore/SegmentResourceEstimator.h"
 #include "segcore/ChunkedSegmentSealedImpl.h"
 #include "segcore/SegcoreConfig.h"
 #include "storage/LoadConfig.h"
@@ -3220,11 +3221,30 @@ TEST(LazyManifest, ExternalMappedColumnsStayColdUntilRead) {
         info.set_num_of_rows(rows);
         info.set_storageversion(STORAGE_V3);
         info.set_manifest_path(data.ManifestPathJson());
+        auto* sample = info.add_binlog_paths();
+        sample->set_fieldid(number.get());
+        sample->add_binlogs()->set_memory_size(4096);
         segment->SetLoadInfo(info);
-        milvus::tracer::TraceContext trace_ctx;
-        ASSERT_NO_THROW(segment->Load(trace_ctx, nullptr));
         auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
         ASSERT_NE(sealed, nullptr);
+        auto plan = sealed->PrepareLoadPlan(nullptr);
+        auto estimate = [](const auto& prepared) {
+            return EstimateLoadDiffResources(
+                       prepared.load_info, prepared.diff, prepared.fields)
+                .profile.added_usage;
+        };
+        {
+            policies.scalarFieldCacheWarmupPolicy =
+                CacheWarmupPolicy::CacheWarmupPolicy_Sync;
+            CacheWarmupPolicyGuard enabled(policies);
+            auto eager = sealed->PrepareLoadPlan(nullptr);
+            const auto hot = estimate(*eager);
+            EXPECT_GE(hot.memory_bytes + hot.disk_bytes, 4096);
+            const auto cold = estimate(*plan);
+            EXPECT_EQ(cold.memory_bytes + cold.disk_bytes, 0);
+        }
+        milvus::tracer::TraceContext trace_ctx;
+        ASSERT_NO_THROW(segment->Load(trace_ctx, nullptr));
         auto state = sealed->TestGetPublishedStateSnapshot();
         auto number_column = std::dynamic_pointer_cast<ProxyChunkColumn>(
             state->runtime->fields.at(number));

@@ -55,10 +55,9 @@ struct LoadDiffResourceEstimate {
 };
 
 // Estimates only actions in diff, without estimating whole-target occupancy.
-// Input must describe exactly one segment. No field/index payload is read.
+// All metadata comes from the prepared plan. No field/index payload is read.
 LoadDiffResourceEstimate
-EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
-                          const SegmentLoadInfo& target,
+EstimateLoadDiffResources(const SegmentLoadInfo& target,
                           const LoadDiff& diff,
                           const SealedFieldLayoutPtr& fields,
                           double text_index_expansion = 1,

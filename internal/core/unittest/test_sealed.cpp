@@ -5347,11 +5347,8 @@ TEST(SealedSegmentLoad, PreparedRawGroupMatchesEstimate) {
     config.set_prefer_field_data_when_index_has_raw_data(true);
     auto retained = sealed->PrepareLoadPlan(nullptr);
     ASSERT_EQ(retained->diff.binlogs_to_load.size(), 2);
-    proto::cgo::BatchLoadResourceRequest request;
-    request.add_segments()->set_storage_version(1);
-    auto estimate = [&](const auto& plan) {
-        return EstimateLoadDiffResources(
-                   request, plan.load_info, plan.diff, plan.fields)
+    auto estimate = [](const auto& plan) {
+        return EstimateLoadDiffResources(plan.load_info, plan.diff, plan.fields)
             .profile.added_usage;
     };
     const auto without_raw = estimate(*skipped);

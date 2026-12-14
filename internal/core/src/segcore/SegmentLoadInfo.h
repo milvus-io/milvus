@@ -149,7 +149,7 @@ struct LoadDiff {
     ColumnGroupLoadPolicies column_group_policies;
     DefaultFieldLoadPolicies default_field_policies;
     // Used by the metadata estimator with the same per-field overrides.
-    std::optional<std::pair<bool, bool>> field_mmap_defaults;
+    std::pair<bool, bool> field_mmap_defaults{};
 
     // Final physical formats and logical fields used by struct-offset updates.
     std::vector<VortexColumnGroupLocalFormat> column_group_formats;

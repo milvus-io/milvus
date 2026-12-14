@@ -1637,12 +1637,6 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                             const SegmentLoadInfo& segment_load_info,
                             const SealedFieldLayoutPtr& schema_snapshot) const;
 
-    bool
-    CanUseLazyManifestColumnGroup(
-        const std::unordered_map<FieldId, FieldMeta>& field_metas,
-        const SegmentLoadInfo& segment_load_info,
-        const SealedFieldLayoutPtr& schema_snapshot) const;
-
     [[nodiscard]] std::vector<ManifestLoadTask>
     StageManifestLoadTasks(
         const std::shared_ptr<milvus_storage::api::Reader>& reader,

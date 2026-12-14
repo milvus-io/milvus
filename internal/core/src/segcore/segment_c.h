@@ -136,14 +136,15 @@ AsyncPrepareSegmentLoadPlan(CSegmentInterface segment,
                             const int64_t* load_fields,
                             int64_t field_count);
 
-// Reads plan metadata only. request is the existing single-segment estimate
-// protobuf; the returned resource values own no borrowed buffers.
+typedef struct {
+    double text_index_expansion;
+    double json_stats_expansion;
+} CSegmentLoadEstimateOptions;
+
+// Reads only the prepared plan and returns values with no borrowed buffers.
 CStatus
 EstimatePreparedSegmentLoad(CSegmentLoadPlan plan,
-                            const uint8_t* request,
-                            uint64_t length,
-                            double text_index_expansion,
-                            double json_stats_expansion,
+                            CSegmentLoadEstimateOptions options,
                             CSegmentLoadEstimate* result);
 
 // Future returns a bool: false means stale, with no payload load started.

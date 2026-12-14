@@ -29,11 +29,9 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/cgo"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
-	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
@@ -53,18 +51,20 @@ type SegmentLoadPlan struct {
 }
 
 // PrepareSegmentLoadPlan uses the layout captured by NewSegment for initial load.
-// The schema is used only for the resource estimate.
-func PrepareSegmentLoadPlan(ctx context.Context, segment CSegment, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) (*SegmentLoadPlan, error) {
-	return prepareSegmentLoadPlan(ctx, segment, schema, info, nil)
+func PrepareSegmentLoadPlan(ctx context.Context, segment CSegment) (*SegmentLoadPlan, error) {
+	return prepareSegmentLoadPlan(ctx, segment, nil)
 }
 
 // PrepareReadStateLoadPlan captures the same immutable collection scope as Reopen.
 // The caller keeps the collection and private segment alive through execution.
 func PrepareReadStateLoadPlan(ctx context.Context, segment CSegment, req *ReopenRequest) (*SegmentLoadPlan, error) {
-	return prepareSegmentLoadPlan(ctx, segment, req.Collection.Schema(), req.LoadInfo, req)
+	if req == nil || req.Collection == nil || req.LoadInfo == nil {
+		return nil, merr.WrapErrServiceInternalMsg("read state load plan requires collection and load info")
+	}
+	return prepareSegmentLoadPlan(ctx, segment, req)
 }
 
-func prepareSegmentLoadPlan(ctx context.Context, segment CSegment, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, scope *ReopenRequest) (*SegmentLoadPlan, error) {
+func prepareSegmentLoadPlan(ctx context.Context, segment CSegment, scope *ReopenRequest) (*SegmentLoadPlan, error) {
 	var loadBlob []byte
 	var loadPtr *C.uint8_t
 	var manifest *packed.LoadManifest
@@ -72,6 +72,7 @@ func prepareSegmentLoadPlan(ctx context.Context, segment CSegment, schema *schem
 	var loadFields *C.int64_t
 	var fieldCount C.int64_t
 	if scope != nil {
+		schema, info := scope.Collection.Schema(), scope.LoadInfo
 		collection = scope.Collection.rawPointer()
 		fieldCount = C.int64_t(len(scope.LoadFields))
 		if len(scope.LoadFields) > 0 {
@@ -79,10 +80,8 @@ func prepareSegmentLoadPlan(ctx context.Context, segment CSegment, schema *schem
 		}
 		defer runtime.KeepAlive(scope)
 
-		if info != nil {
-			info.EstimatedBytesPerRow = loadresource.EstimateBytesPerRow(schema, info)
-			manifest = packed.LoadManifestFromContext(ctx, info.GetManifestPath())
-		}
+		info.EstimatedBytesPerRow = loadresource.EstimateBytesPerRow(schema, info)
+		manifest = packed.LoadManifestFromContext(ctx, info.GetManifestPath())
 		converted, err := convertToSegcoreSegmentLoadInfo(info, manifest, packed.ManifestReadReopen)
 		if err != nil {
 			return nil, err
@@ -110,13 +109,11 @@ func prepareSegmentLoadPlan(ctx context.Context, segment CSegment, schema *schem
 	}
 	plan := &SegmentLoadPlan{handle: C.CSegmentLoadPlan(ptr)}
 	options := loadresource.DefaultSegmentLoadingEstimateOptions()
-	request, err := loadresource.MarshalPreparedResourceEstimateRequest(ctx, schema, info, options)
-	if err != nil {
-		plan.Close()
-		return nil, err
-	}
 	var estimate C.CSegmentLoadEstimate
-	status := C.EstimatePreparedSegmentLoad(plan.handle, (*C.uint8_t)(unsafe.Pointer(&request[0])), C.uint64_t(len(request)), C.double(options.TextIndexExpansionFactor), C.double(options.JSONKeyStatsExpansionFactor), &estimate)
+	status := C.EstimatePreparedSegmentLoad(plan.handle, C.CSegmentLoadEstimateOptions{
+		text_index_expansion: C.double(options.TextIndexExpansionFactor),
+		json_stats_expansion: C.double(options.JSONKeyStatsExpansionFactor),
+	}, &estimate)
 	if err := ConsumeCStatusIntoError(&status); err != nil {
 		plan.Close()
 		return nil, err

@@ -393,30 +393,20 @@ AsyncPrepareSegmentLoadPlan(CSegmentInterface c_segment,
 
 CStatus
 EstimatePreparedSegmentLoad(CSegmentLoadPlan handle,
-                            const uint8_t* request,
-                            uint64_t length,
-                            double text_index_expansion,
-                            double json_stats_expansion,
+                            CSegmentLoadEstimateOptions options,
                             CSegmentLoadEstimate* output) {
     try {
         AssertInfo(handle && output, "load plan or estimate output is null");
         *output = {};
-        AssertInfo(
-            request != nullptr && length <= std::numeric_limits<int>::max(),
-            "invalid load plan estimate protobuf length");
-        milvus::proto::cgo::BatchLoadResourceRequest input;
-        AssertInfo(input.ParseFromArray(request, static_cast<int>(length)),
-                   "parse load plan estimate request failed");
         const auto& plan = *static_cast<
             milvus::segcore::ChunkedSegmentSealedImpl::PreparedLoadPlan*>(
             handle);
-        const auto profile =
-            milvus::segcore::EstimateLoadDiffResources(input,
-                                                       plan.load_info,
-                                                       plan.diff,
-                                                       plan.fields,
-                                                       text_index_expansion,
-                                                       json_stats_expansion);
+        const auto profile = milvus::segcore::EstimateLoadDiffResources(
+            plan.load_info,
+            plan.diff,
+            plan.fields,
+            options.text_index_expansion,
+            options.json_stats_expansion);
         const auto& result = profile.resources;
         *output = {result.timestamp_memory_bytes,
                    result.interim_index_bytes,

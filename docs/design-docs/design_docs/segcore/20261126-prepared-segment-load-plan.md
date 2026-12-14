@@ -27,7 +27,9 @@ Go adds ancillary costs and GPU requirements
              Release the reservation after load subtasks finish and cleanup completes
 ```
 
-Preparation and estimation form one logical operation. The Go wrapper may implement this with asynchronous preparation followed by a computation-only C API call. The internal estimation protobuf remains separate from persisted metadata. C++ estimation results use native structs; only the stateless estimation API converts them to a protobuf response. Prepared plans return their numeric resource summary through the existing C struct.
+After asynchronous preparation, Go calls `EstimatePreparedSegmentLoad(plan, options, &estimate)` with the text index and JSON stats expansion factors. C++ reads the captured layout, storage version, binlogs and LoadDiff directly from the plan. Only stateless estimates use `BatchLoadResourceRequest`.
+
+For internal V3 segments without binlogs, Go includes column group sizes and field IDs in `SegmentLoadInfo.estimate_column_groups` at creation or reopen. These statistics never become file paths and are discarded when the manifest load metadata is compacted. External estimates omit the sampled payload only when every planned projection can stay cold, including during index and struct offset construction.
 
 ## Resource Semantics
 

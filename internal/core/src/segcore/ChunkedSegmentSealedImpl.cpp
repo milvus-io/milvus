@@ -7922,18 +7922,6 @@ ChunkedSegmentSealedImpl::CanUseLazyManifestField(
 }
 
 bool
-ChunkedSegmentSealedImpl::CanUseLazyManifestColumnGroup(
-    const std::unordered_map<FieldId, FieldMeta>& field_metas,
-    const SegmentLoadInfo& segment_load_info,
-    const SealedFieldLayoutPtr& schema_snapshot) const {
-    return std::all_of(
-        field_metas.begin(), field_metas.end(), [&](const auto& entry) {
-            return CanUseLazyManifestField(
-                entry.first, entry.second, segment_load_info, schema_snapshot);
-        });
-}
-
-bool
 ChunkedSegmentSealedImpl::ShouldBuildInterimIndexes() const {
     return segcore_config_.get_enable_interim_segment_index() &&
            !storage::MmapManager::GetInstance()
@@ -9015,18 +9003,26 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupPolicies(
                 ids, segment_load_info, schema_snapshot, config, eager, vortex);
             policy.timestamp_warmup_policy =
                 WarmupPolicyToString(getCacheWarmupPolicy("", false, false));
-            const bool lazy =
+            const bool allow_proxy =
                 !vortex && segcore_config_.get_lazy_column_group_enabled() &&
                 segment_load_info.GetStorageVersion() == STORAGE_V3 &&
-                segment_load_info.HasManifestPath() &&
+                segment_load_info.HasManifestPath();
+            // External readers can stay cold without an internal lazy proxy.
+            const bool external_cold = diff.load_external_manifest && !eager;
+            const bool can_defer =
+                (allow_proxy || external_cold) &&
                 policy.warmup_policy == "disable" &&
-                CanUseLazyManifestColumnGroup(
-                    schema_snapshot->get_field_metas(ids),
-                    segment_load_info,
-                    schema_snapshot);
+                std::all_of(ids.begin(), ids.end(), [&](auto id) {
+                    return CanUseLazyManifestField(id,
+                                                   (*schema_snapshot)[id],
+                                                   segment_load_info,
+                                                   schema_snapshot);
+                });
+            const bool lazy = allow_proxy && can_defer;
+            const bool deferred =
+                diff.load_external_manifest ? external_cold && can_defer : lazy;
             // Building indexes or struct offsets can read even a lazy column.
-            if (lazy && !diff.load_external_manifest &&
-                std::none_of(ids.begin(), ids.end(), [&](auto id) {
+            if (deferred && std::none_of(ids.begin(), ids.end(), [&](auto id) {
                     const auto type = (*schema_snapshot)[id].get_data_type();
                     return consumed_fields.contains(id) ||
                            type == DataType::ARRAY ||

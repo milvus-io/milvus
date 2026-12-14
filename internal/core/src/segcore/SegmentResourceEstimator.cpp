@@ -60,44 +60,6 @@ namespace {
 using Field = proto::schema::FieldSchema;
 using Usage = SegmentResourceUsage;
 
-// A Go lazy shortcut is valid only for the metadata and policies captured by
-// this plan. On a mismatch retain the raw-data budget instead of guessing.
-bool
-ExternalLazyEstimateMatchesPlan(const proto::schema::CollectionSchema& proto,
-                                const SealedFieldLayout& fields) {
-    const auto schema = Schema::ParseFrom(proto);
-    if (schema->get_external_source() != fields.get_external_source() ||
-        schema->get_external_spec() != fields.get_external_spec() ||
-        schema->get_primary_field_id() != fields.get_primary_field_id()) {
-        return false;
-    }
-    for (bool vector : {false, true}) {
-        for (bool index : {false, true}) {
-            if (schema->CollectionWarmupPolicy(vector, index) !=
-                fields.CollectionWarmupPolicy(vector, index)) {
-                return false;
-            }
-        }
-    }
-    // Go supplies the full schema, while a QV may select only a subset.
-    for (const auto id : fields.get_field_ids()) {
-        const auto it = schema->get_fields().find(id);
-        if (it == schema->get_fields().end() ||
-            schema->IsExternalDataField(id) != fields.IsExternalDataField(id) ||
-            schema->is_function_output(id) != fields.is_function_output(id) ||
-            !google::protobuf::util::MessageDifferencer::Equals(
-                it->second.ToProto(), fields[id].ToProto())) {
-            return false;
-        }
-        const bool vector = IsVectorDataType(fields[id].get_data_type());
-        if (schema->WarmupPolicy(id, vector, false) !=
-            fields.WarmupPolicy(id, vector, false)) {
-            return false;
-        }
-    }
-    return true;
-}
-
 uint64_t
 Nonnegative(int64_t value) {
     AssertInfo(value >= 0, "negative field resource metadata: {}", value);
@@ -182,7 +144,8 @@ EstimateJsonStatsActions(const SegmentLoadInfo& target,
 }
 
 void
-EstimateTextIndexActions(const proto::cgo::SegmentLoadResources& input,
+EstimateTextIndexActions(const google::protobuf::RepeatedPtrField<
+                             proto::segcore::FieldBinlog>& sources_by_group,
                          const proto::cgo::SegmentLoadResources& loading,
                          bool scalar_mmap,
                          bool vector_mmap,
@@ -228,7 +191,7 @@ EstimateTextIndexActions(const proto::cgo::SegmentLoadResources& input,
         std::vector<std::pair<const proto::segcore::FieldBinlog*, uint64_t>>>
         sources;
     sources.reserve(diff.text_indexes_to_create.size());
-    for (const auto& group : input.fields()) {
+    for (const auto& group : sources_by_group) {
         uint64_t bytes = 0;
         for (const auto& log : group.binlogs()) {
             bytes = SaturatingAdd(
@@ -293,7 +256,7 @@ EstimateTextIndexActions(const proto::cgo::SegmentLoadResources& input,
         }
     }
     std::unordered_set<const proto::segcore::FieldBinlog*> charged_sources;
-    for (const auto& group : input.fields()) {
+    for (const auto& group : sources_by_group) {
         const bool covered =
             group.child_fields().empty()
                 ? loaded_heap_fields.contains(FieldId(group.fieldid()))
@@ -609,9 +572,15 @@ struct DescriptorResidency {
     }
 };
 
+struct EstimateOptions {
+    bool mmap_scalar;
+    bool mmap_vector;
+    bool prefer_field_data;
+};
+
 Usage
 EstimateSegment(const proto::cgo::SegmentLoadResources& input,
-                const proto::cgo::BatchLoadResourceRequest& request,
+                const EstimateOptions& options,
                 const RuntimeLimits& limits = {},
                 CLoadResourceProfile* profile = nullptr,
                 const ProjectionSources* projection_sources = nullptr,
@@ -622,7 +591,7 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
         GetBoolFromRepeatedKVs(input.schema().properties(), "mmap.enabled");
     std::unordered_set<int64_t> skip_fields;
     std::unordered_set<int64_t> bm25_outputs;
-    if (!request.prefer_field_data_when_index_has_raw_data()) {
+    if (!options.prefer_field_data) {
         skip_fields.reserve(input.indexes_size());
         std::unordered_set<std::string_view> bm25_output_names;
         for (const auto& function : input.schema().functions()) {
@@ -662,11 +631,10 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                 std::max(resource.max_disk_cost, resource.final_disk_cost));
         }
         const auto field_id = info.field().fieldid();
-        if (resource.has_raw_data &&
-            !request.prefer_field_data_when_index_has_raw_data() &&
+        if (resource.has_raw_data && !options.prefer_field_data &&
             (IsVector(info.field()) || !input.has_manifest())) {
             skip_fields.insert(field_id);
-        } else if (!request.prefer_field_data_when_index_has_raw_data() &&
+        } else if (!options.prefer_field_data &&
                    fields.at(field_id)->is_function_output() &&
                    IsVector(info.field()) && bm25_outputs.contains(field_id)) {
             skip_fields.insert(field_id);
@@ -750,10 +718,9 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
             }
             any_field_mmap =
                 any_field_mmap ||
-                (field_mmap.first
-                     ? field_mmap.second
-                     : (IsVector(field) ? request.mmap_vector_field()
-                                        : request.mmap_scalar_field()));
+                (field_mmap.first ? field_mmap.second
+                                  : (IsVector(field) ? options.mmap_vector
+                                                     : options.mmap_scalar));
             has_mmap_setting = has_mmap_setting || field_mmap.first;
             mmap_enabled = mmap_enabled || field_mmap.second;
             has_vector = has_vector || IsVector(field);
@@ -814,10 +781,9 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
         const bool mmap =
             unknown_group_fields
                 ? any_field_mmap
-                : (has_mmap_setting
-                       ? mmap_enabled
-                       : (has_vector ? request.mmap_vector_field()
-                                     : request.mmap_scalar_field()));
+                : (has_mmap_setting ? mmap_enabled
+                                    : (has_vector ? options.mmap_vector
+                                                  : options.mmap_scalar));
         const bool external = input.external_collection();
         uint64_t persistent_bytes = bytes;
         if (projection_sources && !external && !unknown_group_fields) {
@@ -1034,45 +1000,44 @@ SharedLoadOverheadLimit() {
 std::vector<SegmentResourceUsage>
 EstimateSegmentResources(const proto::cgo::BatchLoadResourceRequest& request) {
     std::vector<SegmentResourceUsage> result;
+    const EstimateOptions options{
+        request.mmap_scalar_field(),
+        request.mmap_vector_field(),
+        request.prefer_field_data_when_index_has_raw_data()};
     result.reserve(request.segments_size());
     for (const auto& input : request.segments()) {
-        result.push_back(EstimateSegment(input, request));
+        result.push_back(EstimateSegment(input, options));
     }
     return result;
 }
 
 LoadDiffResourceEstimate
-EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
-                          const SegmentLoadInfo& target,
+EstimateLoadDiffResources(const SegmentLoadInfo& target,
                           const LoadDiff& diff,
                           const SealedFieldLayoutPtr& fields,
                           double text_index_expansion,
                           double json_stats_expansion) {
-    AssertInfo(request.segments_size() == 1,
-               "load plan estimate requires exactly one segment");
-    const bool scalar_mmap = diff.field_mmap_defaults
-                                 ? diff.field_mmap_defaults->first
-                                 : request.mmap_scalar_field();
-    const bool vector_mmap = diff.field_mmap_defaults
-                                 ? diff.field_mmap_defaults->second
-                                 : request.mmap_vector_field();
-    const auto& supplied_segment = request.segments(0);
-    proto::cgo::BatchLoadResourceRequest loading;
-    loading.set_mmap_vector_field(vector_mmap);
-    loading.set_mmap_scalar_field(scalar_mmap);
-    // The diff already selected raw projections; do not re-derive skip rules
-    // from the subset of indexes that happens to be replaced in this load.
-    loading.set_prefer_field_data_when_index_has_raw_data(true);
-    auto* input = loading.add_segments();
-    input->set_storage_version(supplied_segment.storage_version());
-    input->set_external_collection(supplied_segment.external_collection());
-    input->set_has_manifest(target.HasManifestPath());
-    input->set_external_lazy_load(
-        supplied_segment.external_lazy_load() &&
-        (!diff.load_external_manifest || diff.column_groups_to_load.empty()) &&
-        ExternalLazyEstimateMatchesPlan(supplied_segment.schema(), *fields));
+    const auto [scalar_mmap, vector_mmap] = diff.field_mmap_defaults;
+    const auto& metadata = target.GetProto();
+    const auto& supplied = metadata.binlog_paths().empty()
+                               ? metadata.estimate_column_groups()
+                               : metadata.binlog_paths();
+    proto::cgo::SegmentLoadResources input;
+    input.set_storage_version(target.GetStorageVersion());
+    input.set_external_collection(fields->is_external_collection());
+    input.set_has_manifest(target.HasManifestPath());
+    // External size samples describe the whole segment. Charge them unless
+    // every physical projection can defer reading its payload.
+    input.set_external_lazy_load(
+        diff.load_external_manifest && diff.column_groups_to_load.empty() &&
+        !diff.column_groups_to_lazyload.empty() &&
+        std::all_of(diff.column_groups_to_lazyload.begin(),
+                    diff.column_groups_to_lazyload.end(),
+                    [&](const auto& group) {
+                        return diff.deferred_column_groups.contains(group);
+                    }));
     // Use the captured layout, not a later Go collection schema snapshot.
-    auto* schema = input->mutable_schema();
+    auto* schema = input.mutable_schema();
     schema->mutable_fields()->Reserve(fields->get_field_ids().size());
     for (const auto id : fields->get_field_ids()) {
         auto* field = schema->add_fields();
@@ -1091,7 +1056,7 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
                 if (index.use_lazy_slot) {
                     continue;
                 }
-                auto* info = input->add_indexes();
+                auto* info = input.add_indexes();
                 *info->mutable_field() = index.schema;
                 info->set_enable_mmap(index.enable_mmap);
                 info->set_index_engine_version(index.index_engine_version);
@@ -1111,12 +1076,26 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
     };
     add_indexes(diff.indexes_to_load);
     add_indexes(diff.indexes_to_replace);
+    // A descriptor may serve several projections. Leave paths and other file
+    // metadata in the plan and copy only the numbers used by EstimateSegment.
+    using Binlog = proto::segcore::FieldBinlog;
+    auto append_sizes = [](Binlog& dst, const Binlog& src) {
+        if (dst.binlogs().empty()) {
+            dst.mutable_binlogs()->Reserve(src.binlogs_size());
+        }
+        for (const auto& log : src.binlogs()) {
+            auto* size = dst.add_binlogs();
+            size->set_entries_num(log.entries_num());
+            size->set_memory_size(log.memory_size());
+            size->set_log_size(log.log_size());
+        }
+    };
     ProjectionSources projection_sources;
     auto add_binlog = [&](const auto& entry) {
         const auto& [ids, binlog] = entry;
-        auto* group = input->add_fields();
-        *group = binlog;
-        group->clear_child_fields();
+        auto* group = input.add_fields();
+        group->set_fieldid(binlog.fieldid());
+        append_sizes(*group, binlog);
         for (const auto id : ids) {
             group->add_child_fields(id.get());
         }
@@ -1124,10 +1103,9 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
     };
     // A V2 descriptor may be split between new and replaced children.
     // Match the original descriptors before charging disjoint projections.
-    using Binlog = proto::segcore::FieldBinlog;
     std::unordered_map<int64_t, std::pair<const Binlog*, const Binlog*>> loads;
     const bool split =
-        input->storage_version() == 2 && !diff.binlogs_to_replace.empty();
+        input.storage_version() == 2 && !diff.binlogs_to_replace.empty();
     if (split) {
         loads.reserve(diff.binlogs_to_load.size());
     }
@@ -1153,13 +1131,13 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
 
     // Keep whole-group sizes for each reader. Track descriptor identities so
     // disjoint projections can share their persistent allowance.
-    const auto& supplied = supplied_segment.fields();
     std::unordered_map<int64_t, const proto::segcore::FieldBinlog*>
         groups_by_id;
-    if (!diff.column_groups_to_load.empty() ||
-        !diff.column_groups_to_replace.empty() ||
-        !diff.column_groups_to_lazyload.empty() ||
-        !diff.column_groups_to_lazyreplace.empty()) {
+    if (!diff.load_external_manifest &&
+        (!diff.column_groups_to_load.empty() ||
+         !diff.column_groups_to_replace.empty() ||
+         !diff.column_groups_to_lazyload.empty() ||
+         !diff.column_groups_to_lazyreplace.empty())) {
         groups_by_id.reserve(supplied.size());
         for (const auto& group : supplied) {
             // Preserve the first matching descriptor for duplicate IDs.
@@ -1265,9 +1243,7 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
                 descriptors.reserve(matched_groups.size());
                 for (const auto i : matched_groups) {
                     descriptors.push_back(&supplied.Get(i));
-                    for (const auto& log : supplied.Get(i).binlogs()) {
-                        *fallback.add_binlogs() = log;
-                    }
+                    append_sizes(fallback, supplied.Get(i));
                 }
                 if (covered.size() != ids.size() && !supplied.empty()) {
                     unknown_group_fields.insert(
@@ -1312,15 +1288,17 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
                     log->set_memory_size(std::min<uint64_t>(
                         bytes, std::numeric_limits<int64_t>::max()));
                 }
-                source = &fallback;
             }
-            auto* group = input->add_fields();
-            *group = *source;
+            auto* group = input.add_fields();
+            if (source) {
+                append_sizes(*group, *source);
+            } else {
+                group->Swap(&fallback);
+            }
             if (!descriptors.empty()) {
                 projection_sources.emplace(group, std::move(descriptors));
             }
             group->set_fieldid(group_id);
-            group->clear_child_fields();
             for (const auto id : ids) {
                 group->add_child_fields(id.get());
             }
@@ -1336,10 +1314,10 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
     if (!unknown_group_fields.empty()) {
         // Unknown group membership shares one conservative whole-input fallback,
         // rather than charging every supplied binlog for every missing group.
-        auto* group = input->add_fields();
+        auto* group = input.add_fields();
         for (const auto& candidate : supplied) {
+            append_sizes(*group, candidate);
             for (const auto& log : candidate.binlogs()) {
-                *group->add_binlogs() = log;
                 unknown_bytes = SaturatingAdd(
                     unknown_bytes,
                     Nonnegative(log.memory_size() != 0 ? log.memory_size()
@@ -1356,13 +1334,20 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
     }
     if (diff.load_external_manifest) {
         projection_sources.clear();
-        *input->mutable_fields() = supplied;
+        input.clear_fields();
+        input.mutable_fields()->Reserve(supplied.size());
+        for (const auto& source : supplied) {
+            auto* group = input.add_fields();
+            group->set_fieldid(source.fieldid());
+            *group->mutable_child_fields() = source.child_fields();
+            append_sizes(*group, source);
+        }
     }
     std::vector<uint64_t> default_cell_bytes;
     default_cell_bytes.reserve(diff.fields_to_fill_default.size());
     for (const auto id : diff.fields_to_fill_default) {
         const auto& field = (*fields)[id];
-        auto* group = input->add_fields();
+        auto* group = input.add_fields();
         group->set_fieldid(id.get());
         auto* log = group->add_binlogs();
         log->set_entries_num(target.GetNumOfRows());
@@ -1433,12 +1418,14 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
     }
     LoadDiffResourceEstimate profile;
     auto& result = profile.resources;
-    result = EstimateSegment(*input,
-                             loading,
-                             GetRuntimeLimits(input->storage_version()),
-                             &profile.profile,
-                             &projection_sources,
-                             default_cell_bytes);
+    // The diff already selected raw projections, including raw-capable indexes.
+    result =
+        EstimateSegment(input,
+                        {scalar_mmap, vector_mmap, /*prefer_field_data=*/true},
+                        GetRuntimeLimits(input.storage_version()),
+                        &profile.profile,
+                        &projection_sources,
+                        default_cell_bytes);
     // The plan already decided which interim indexes need construction.
     std::unordered_set<int64_t> interim_fields;
     for (const auto& ids : diff.interim_indexes_to_build) {
@@ -1450,7 +1437,7 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
     std::unordered_map<const proto::segcore::FieldBinlog*, DescriptorResidency>
         interim_sources;
     interim_sources.reserve(projection_sources.size());
-    for (const auto& group : input->fields()) {
+    for (const auto& group : input.fields()) {
         const bool builds_interim =
             group.child_fields().empty()
                 ? interim_fields.contains(group.fieldid())
@@ -1502,14 +1489,14 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
     }
     if (deferred_metadata_bytes != 0) {
         // Field names/type parameters are copied into lazy translator contexts.
-        deferred_metadata_bytes = SaturatingAdd(
-            deferred_metadata_bytes,
-            SaturatingMultiply(supplied_segment.schema().ByteSizeLong(), 2u));
+        deferred_metadata_bytes =
+            SaturatingAdd(deferred_metadata_bytes,
+                          SaturatingMultiply(schema->ByteSizeLong(), 2u));
         profile.profile.added_usage.memory_bytes = SaturatingAdd(
             profile.profile.added_usage.memory_bytes, deferred_metadata_bytes);
     }
-    EstimateTextIndexActions(supplied_segment,
-                             *input,
+    EstimateTextIndexActions(supplied,
+                             input,
                              scalar_mmap,
                              vector_mmap,
                              target.GetNumOfRows(),
