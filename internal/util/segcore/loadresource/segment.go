@@ -19,17 +19,12 @@ package loadresource
 import (
 	"context"
 	"math"
-	"strconv"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/common"
-	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
-	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
-	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -401,37 +396,6 @@ func applyTieredRatio(value uint64, enabled bool, ratio float64) uint64 {
 		return value
 	}
 	return uint64(math.Ceil(float64(value) * ratio))
-}
-
-func gpuIndexRequiresGpu(indexParams []*commonpb.KeyValuePair) bool {
-	indexParamMap := funcutil.KeyValuePair2Map(indexParams)
-	indexType := indexParamMap[common.IndexTypeKey]
-
-	switch indexType {
-	case "GPU_CAGRA", "GPU_CUVS_CAGRA":
-	case "GPU_BRUTE_FORCE", "GPU_CUVS_BRUTE_FORCE",
-		"GPU_IVF_FLAT", "GPU_CUVS_IVF_FLAT",
-		"GPU_IVF_PQ", "GPU_CUVS_IVF_PQ":
-		return true
-	default:
-		return false
-	}
-
-	err := indexparams.AppendPrepareLoadParams(paramtable.Get(), indexParamMap)
-	if err != nil {
-		mlog.Warn(context.TODO(), "failed to append prepare load params for gpu index resource check",
-			mlog.String("indexType", indexType),
-			mlog.Err(err))
-	}
-
-	adaptForCPU, ok := indexParamMap["adapt_for_cpu"]
-	if ok {
-		enabled, err := strconv.ParseBool(adaptForCPU)
-		if err == nil && enabled {
-			return false
-		}
-	}
-	return true
 }
 
 // PreparedNativeLoadingResource applies tiered policy to private costs. Go companion

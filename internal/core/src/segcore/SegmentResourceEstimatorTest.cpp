@@ -1786,7 +1786,6 @@ TEST_F(SegmentResourceEstimatorTest, ReportsCostsPerSegment) {
     const auto result = EstimateSegmentResources(request);
     EXPECT_EQ(result[0].final_disk_bytes, 1024);
     EXPECT_EQ(result[0].mmap_field_count, 1);
-    EXPECT_EQ(result[0].interim_index_bytes, 1024);
     EXPECT_EQ(result[1].timestamp_memory_bytes, 80);
 }
 

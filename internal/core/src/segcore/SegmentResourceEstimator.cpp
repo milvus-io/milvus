@@ -18,7 +18,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
@@ -43,7 +42,6 @@
 #include "index/LoadResource.h"
 #include "index/Meta.h"
 #include "mmap/ChunkedColumnGroup.h"
-#include "knowhere/index/index_factory.h"
 #include "segcore/memory_planner.h"
 #include "segcore/storagev1translator/DefaultValueChunkTranslator.h"
 #include "storage/AsyncLoadExecutor.h"
@@ -405,37 +403,6 @@ HasOffsets(const Field& field) {
            type == DataType::GEOMETRY;
 }
 
-bool
-SupportsInterimIndex(const Field& field) {
-    const auto type = static_cast<DataType>(field.data_type());
-    return type == DataType::VECTOR_FLOAT ||
-           type == DataType::VECTOR_SPARSE_U32_F32 ||
-           type == DataType::VECTOR_FLOAT16 ||
-           type == DataType::VECTOR_BFLOAT16;
-}
-
-bool
-IndexRequiresGpu(const std::string& type, std::string_view adapt_for_cpu) {
-    if (type == "GPU_CAGRA" || type == "GPU_CUVS_CAGRA") {
-        if (!adapt_for_cpu.empty()) {
-            std::string value(adapt_for_cpu);
-            std::transform(
-                value.begin(), value.end(), value.begin(), [](unsigned char c) {
-                    return std::tolower(c);
-                });
-            if (value == "true" || value == "1" || value == "t") {
-                return false;
-            }
-        }
-        return true;
-    }
-    // Keep this feature-only Knowhere boundary non-throwing.
-    static_assert(noexcept(knowhere::IndexFactory::Instance().FeatureCheck(
-        type, knowhere::feature::GPU)));
-    return knowhere::IndexFactory::Instance().FeatureCheck(
-        type, knowhere::feature::GPU);
-}
-
 // Pointer capacity is at most twice the number of physical vectors. With
 // missing dimension/type metadata retain the one-byte-vector upper estimate.
 uint64_t
@@ -665,22 +632,20 @@ struct DescriptorResidency {
     }
 };
 
-SegmentEstimate
+Usage
 EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                 const proto::cgo::BatchLoadResourceRequest& request,
                 const RuntimeLimits& limits,
-                bool prepared,
-                const ProjectionSources* projection_sources) {
+                CLoadResourceProfile* profile = nullptr,
+                const ProjectionSources* projection_sources = nullptr) {
     AssertInfo(input.has_schema(), "resource estimate schema is missing");
     const auto fields = FieldsById(input.schema());
     const auto collection_mmap =
         GetBoolFromRepeatedKVs(input.schema().properties(), "mmap.enabled");
-    std::unordered_set<int64_t> indexed_fields;
     std::unordered_set<int64_t> skip_fields;
-    indexed_fields.reserve(input.indexes_size());
-    skip_fields.reserve(input.indexes_size());
     std::unordered_set<int64_t> bm25_outputs;
     if (!request.prefer_field_data_when_index_has_raw_data()) {
+        skip_fields.reserve(input.indexes_size());
         std::unordered_set<std::string_view> bm25_output_names;
         for (const auto& function : input.schema().functions()) {
             if (function.type() == proto::schema::BM25) {
@@ -717,25 +682,6 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
             usage.max_disk_bytes,
             std::max(resource.max_disk_cost, resource.final_disk_cost));
         const auto field_id = info.field().fieldid();
-        indexed_fields.insert(field_id);
-        if (!prepared) {
-            const std::string* index_type = nullptr;
-            std::string_view adapt_for_cpu;
-            // Protobuf map hashing may use different Abseil seeds across shared libraries.
-            for (const auto& [key, value] : info.index_params()) {
-                if (key == "index_type") {
-                    index_type = &value;
-                } else if (key == "adapt_for_cpu") {
-                    adapt_for_cpu = value;
-                }
-            }
-            AssertInfo(index_type != nullptr, "index type is missing");
-            if (IsVector(info.field()) &&
-                IndexRequiresGpu(*index_type, adapt_for_cpu)) {
-                usage.field_gpu_memory_bytes.push_back(
-                    resource.max_memory_cost);
-            }
-        }
         if (resource.has_raw_data &&
             !request.prefer_field_data_when_index_has_raw_data() &&
             (IsVector(info.field()) || !input.has_manifest())) {
@@ -751,12 +697,10 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
         bool any_field_mmap = false;
         bool has_live_field = false;
         bool all_skipped = true;
-        bool all_indexed = true;
         bool has_mmap_setting = false;
         bool mmap_enabled = false;
         bool has_vector = false;
         bool has_timestamp = false;
-        bool supports_interim = false;
         bool has_array = false;
         uint64_t offset_bytes_per_row = 0;
         bool has_sparse = false;
@@ -793,12 +737,10 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
         auto& [any_field_mmap,
                has_live_field,
                all_skipped,
-               all_indexed,
                has_mmap_setting,
                mmap_enabled,
                has_vector,
                has_timestamp,
-               supports_interim,
                has_array,
                offset_bytes_per_row,
                has_sparse,
@@ -814,7 +756,6 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
             const auto& field = *it->second;
             has_live_field = true;
             all_skipped = all_skipped && skip_fields.count(field_id) != 0;
-            all_indexed = all_indexed && indexed_fields.count(field_id) != 0;
             auto field_mmap =
                 GetBoolFromRepeatedKVs(field.type_params(), "mmap.enabled");
             if (!field_mmap.first) {
@@ -830,7 +771,6 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
             mmap_enabled = mmap_enabled || field_mmap.second;
             has_vector = has_vector || IsVector(field);
             has_timestamp = has_timestamp || field_id == 1;
-            supports_interim = supports_interim || SupportsInterimIndex(field);
             has_array = has_array || static_cast<DataType>(field.data_type()) ==
                                          DataType::ARRAY;
             const auto type = static_cast<DataType>(field.data_type());
@@ -863,7 +803,6 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                 }
                 has_live_field = true;
                 all_skipped = false;
-                all_indexed = false;
                 has_timestamp = true;
                 unknown_inspection = inspection;
             }
@@ -880,10 +819,6 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
         if (has_timestamp) {
             usage.timestamp_memory_bytes = SaturatingAdd(
                 usage.timestamp_memory_bytes, SaturatingMultiply(rows, 8u));
-        }
-        if (!all_indexed && supports_interim && !input.external_lazy_load()) {
-            usage.interim_index_bytes =
-                SaturatingAdd(usage.interim_index_bytes, bytes);
         }
         // Match the loader: one explicit true maps the whole column group.
         // With no explicit setting, any vector selects the vector default.
@@ -917,7 +852,7 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
         // Stateless estimates include eventual residency. A prepared diff
         // must not count deferred external payload as a new allocation.
         const bool deferred = external && input.external_lazy_load();
-        if (!deferred || !prepared) {
+        if (!deferred || profile == nullptr) {
             if (mmap) {
                 usage.final_disk_bytes =
                     SaturatingAdd(usage.final_disk_bytes, persistent_bytes);
@@ -1024,7 +959,22 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
             tasks = SaturatingAdd(tasks, rows != 0 ? rows : bytes);
         }
     }
-    return result;
+    if (request.final_only()) {
+        return usage;
+    }
+    const auto private_memory = result.PrivateMemory(limits);
+    if (profile != nullptr) {
+        // Only streamed reads share an allowance across admissions.
+        profile->added_usage = {usage.final_memory_bytes,
+                                usage.final_disk_bytes};
+        profile->private_overhead = {
+            private_memory - usage.final_memory_bytes,
+            usage.max_disk_bytes - usage.final_disk_bytes};
+        profile->shared_overhead = {result.read_scratch.total, 0};
+    }
+    usage.max_memory_bytes =
+        SaturatingAdd(private_memory, result.read_scratch.Peak(limits, true));
+    return usage;
 }
 
 uint64_t
@@ -1083,35 +1033,6 @@ GetRuntimeLimits(const proto::cgo::BatchLoadResourceRequest& request) {
     return limits;
 }
 
-Usage
-EstimateSegmentResourcesImpl(
-    const proto::cgo::SegmentLoadResources& input,
-    const proto::cgo::BatchLoadResourceRequest& request,
-    const RuntimeLimits& limits,
-    LoadDiffResourceEstimate* profile = nullptr,
-    const ProjectionSources* projection_sources = nullptr) {
-    auto estimate = EstimateSegment(
-        input, request, limits, profile != nullptr, projection_sources);
-    if (request.final_only()) {
-        return std::move(estimate.usage);
-    }
-    const auto private_memory = estimate.PrivateMemory(limits);
-    if (profile != nullptr) {
-        // Offset scratch and writer buffers are bounded within each plan.
-        // Only streamed reads share an allowance across admissions.
-        const auto& usage = estimate.usage;
-        profile->profile.added_usage = {usage.final_memory_bytes,
-                                        usage.final_disk_bytes};
-        profile->profile.private_overhead = {
-            private_memory - usage.final_memory_bytes,
-            usage.max_disk_bytes - usage.final_disk_bytes};
-        profile->profile.shared_overhead = {estimate.read_scratch.total, 0};
-    }
-    estimate.usage.max_memory_bytes =
-        SaturatingAdd(private_memory, estimate.read_scratch.Peak(limits, true));
-    return std::move(estimate.usage);
-}
-
 }  // namespace
 
 CLoadResourceUsage
@@ -1144,7 +1065,7 @@ EstimateSegmentResources(const proto::cgo::BatchLoadResourceRequest& request) {
     result.reserve(request.segments_size());
     const auto limits = GetRuntimeLimits(request);
     for (const auto& input : request.segments()) {
-        result.push_back(EstimateSegmentResourcesImpl(input, request, limits));
+        result.push_back(EstimateSegment(input, request, limits));
     }
     return result;
 }
@@ -1497,11 +1418,11 @@ EstimateLoadDiffResources(const proto::cgo::BatchLoadResourceRequest& request,
     }
     LoadDiffResourceEstimate profile;
     auto& result = profile.resources;
-    result = EstimateSegmentResourcesImpl(*input,
-                                          loading,
-                                          GetRuntimeLimits(loading),
-                                          &profile,
-                                          &projection_sources);
+    result = EstimateSegment(*input,
+                             loading,
+                             GetRuntimeLimits(loading),
+                             &profile.profile,
+                             &projection_sources);
     // The plan already decided which interim indexes need construction.
     std::unordered_set<int64_t> interim_fields;
     for (const auto& ids : diff.interim_indexes_to_build) {

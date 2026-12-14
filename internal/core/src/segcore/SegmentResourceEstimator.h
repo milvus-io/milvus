@@ -34,7 +34,6 @@ struct SegmentResourceUsage {
     uint64_t timestamp_memory_bytes{0};
     uint64_t interim_index_bytes{0};
     uint64_t mmap_field_count{0};
-    std::vector<uint64_t> field_gpu_memory_bytes;
 
     bool
     operator==(const SegmentResourceUsage&) const = default;
