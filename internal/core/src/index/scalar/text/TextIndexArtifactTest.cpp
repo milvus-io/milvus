@@ -81,7 +81,7 @@ CheckCachedText() {
                                 storage::AsyncIndexEntryReader>(
                                 folly::coro::blockingWait(
                                     folly::coro::co_withExecutor(
-                                        storage::ResolveAsyncLoadExecutor(
+                                        storage::ResolveLoadExecutor(
                                             {},
                                             proto::common::LoadPriority::HIGH),
                                         storage::AsyncIndexEntryReader::Open(
@@ -352,6 +352,27 @@ TEST(TextIndexArtifactTest, PackedStorageAccountsNullableHeapAndMmap) {
         const auto* text = dynamic_cast<const ITextMatchReader*>(reader.get());
         ASSERT_NE(text, nullptr);
         EXPECT_EQ(text->MatchQuery("alpha", 1).count(), 2);
+    }
+}
+
+TEST(TextIndexArtifactTest, WhitespaceDistinguishesNulFromPrefixAndEscape) {
+    using namespace std::string_literals;
+    milvus::tantivy::TantivyIndexWrapper index("text",
+                                               true,
+                                               "",
+                                               TANTIVY_INDEX_LATEST_VERSION,
+                                               "milvus_tokenizer",
+                                               R"({"tokenizer":"whitespace"})");
+    const std::vector<std::string> docs = {
+        "alpha\0gamma"s, "alpha", R"(alpha\0gamma)"};
+    index.add_data(docs.data(), docs.size(), 0);
+    index.commit();
+    const auto reader = index.create_snapshot_reader(SetBitsetSealed);
+    for (size_t i = 0; i < docs.size(); ++i) {
+        TargetBitmap hits(docs.size());
+        reader->match_query(docs[i], 1, &hits);
+        ASSERT_EQ(hits.count(), 1);
+        EXPECT_TRUE(hits[i]);
     }
 }
 

@@ -22,11 +22,13 @@ type prewarmModule struct {
 	warmed chan *viewpb.QueryViewMeta
 }
 
-func (m *prewarmModule) NewRuntime() (queryresource.QueryRuntimeModule, error)       { return m, nil }
-func (*prewarmModule) Prepare(context.Context, walview.VChannelWALView) error        { return nil }
-func (*prewarmModule) ApplyLiveEvent(context.Context, walview.VChannelResourceEvent) {}
-func (*prewarmModule) Advance(qviews.DataVersion)                                    {}
-func (*prewarmModule) Close()                                                        {}
+func (m *prewarmModule) NewRuntime() (queryresource.QueryRuntimeModule, error) { return m, nil }
+func (*prewarmModule) Prepare(context.Context, walview.VChannelWALView) error  { return nil }
+func (*prewarmModule) ApplyLiveEvent(context.Context, walview.VChannelResourceEvent) error {
+	return nil
+}
+func (*prewarmModule) Advance(qviews.DataVersion) {}
+func (*prewarmModule) Close()                     {}
 func (m *prewarmModule) BindView(meta *viewpb.QueryViewMeta) queryresource.QueryViewResource {
 	return &prewarmResource{module: m, meta: meta}
 }
@@ -59,10 +61,8 @@ func TestPChannelRecoveryManagerPrewarm(t *testing.T) {
 	defer resources.Close()
 	manager := &PChannelRecoveryManager{modules: typeutil.NewConcurrentMap[string, *VChannelRecoveryModule]()}
 	manager.modules.Insert("v1", &VChannelRecoveryModule{queryResources: resources})
-	// This is the concrete manager injected into SNQueryViewHandler in production.
-	var warmer interface {
-		Prewarm(context.Context, qviews.QueryViewKey) error
-	} = manager
+	replica := &ReplicaQueries{active: typeutil.NewConcurrentMap[string, *queryChannel]()}
+	replica.active.Insert("v1", &queryChannel{resources: resources})
 	meta := &viewpb.QueryViewMeta{
 		Vchannel: "v1", ReplicaId: 1,
 		Version: &viewpb.QueryViewVersion{QueryVersion: 1, DataVersion: &viewpb.DataVersion{StreamingVersion: 1}},
@@ -77,16 +77,23 @@ func TestPChannelRecoveryManagerPrewarm(t *testing.T) {
 		t.Fatal("view not ready")
 	}
 	require.Empty(t, warmed, "preparing a View must not trigger prewarm")
-	require.NoError(t, warmer.Prewarm(t.Context(), key))
-	require.True(t, proto.Equal(meta, <-warmed))
 	canceled, cancel := context.WithCancel(t.Context())
 	cancel()
-	require.ErrorIs(t, warmer.Prewarm(canceled, key), context.Canceled)
-	require.Empty(t, warmed)
-	missing := key
-	missing.QueryViewVersion.QueryVersion++
-	require.True(t, viewerror.AsViewError(warmer.Prewarm(t.Context(), missing)).IsViewInvalidated())
-	missing = key
-	missing.ShardID.VChannel = "missing"
-	require.True(t, viewerror.AsViewError(warmer.Prewarm(t.Context(), missing)).IsViewInvalidated())
+	type prewarmer interface {
+		Prewarm(context.Context, qviews.QueryViewKey) error
+	}
+	for name, warmer := range map[string]prewarmer{"recovery": manager, "replica": replica} {
+		t.Run(name, func(t *testing.T) {
+			require.NoError(t, warmer.Prewarm(t.Context(), key))
+			require.True(t, proto.Equal(meta, <-warmed))
+			require.ErrorIs(t, warmer.Prewarm(canceled, key), context.Canceled)
+			require.Empty(t, warmed)
+			missing := key
+			missing.QueryViewVersion.QueryVersion++
+			require.True(t, viewerror.AsViewError(warmer.Prewarm(t.Context(), missing)).IsViewInvalidated())
+			missing = key
+			missing.ShardID.VChannel = "missing"
+			require.True(t, viewerror.AsViewError(warmer.Prewarm(t.Context(), missing)).IsViewInvalidated())
+		})
+	}
 }

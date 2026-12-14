@@ -209,14 +209,9 @@ load batch written into a growing chunk and read rows as `ArrayValueView`;
 vector Arrays are stored per
 batch as well and read as `VectorArrayView` (see
 [Recursive Array Columnar Layout](./20260724-recursive-array-struct-column-layout.md#growing-segments)).
-The growing-source flush
-path (`FlushGrowingSegmentData`/`AllowGrowingSourceFlush`) does not write
-these formats. It is in use when `common.storage.enableGrowingSourceFlush`
-is on and StorageV3 (`common.storage.useLoonFFI`) is enabled; then the proxy
-rejects create collection, add struct field and add struct sub-field
-requests that carry an element-nullable or nested Array field. An added
-struct sub-field is always element-nullable, so adding one is always rejected
-in that configuration. The check runs only on these DDL requests.
+
+V2/V3 persist these native Array layouts through the storage writers. V1
+insert binlogs do not support element-nullable or nested Array fields.
 
 ## Upsert
 
@@ -357,9 +352,7 @@ including sub-fields added to an existing struct.
   CreateIndex rejects them.
 - MAX_SIM-family metrics, emb-list indexes and EmbeddingList search on
   element-nullable vector Arrays; these are out of scope for this project.
-- Binlog import (backup restore) and snapshot-source import into a collection
-  with any element-nullable (scalar or vector) or nested Array field, and
-  NumPy import into a collection with any struct field; see
+- NumPy import into a collection with any struct field; see
   [Bulk Import](#bulk-import).
 - Struct fields in external collections; an external collection rejects
   every struct field, so element-nullable and nested Array sub-fields are not
@@ -432,12 +425,10 @@ V2 and Import V3 use the same readers and the same DataNode post-processing.
   when their values are valid.
 - Capacity limits count logical elements, null elements included.
 
+Binlog (backup restore) and snapshot-source imports accept element-nullable and nested Array targets, including added or dropped struct sub-fields. Imports read source columns by physical field ID and rewrite rows with target writers; they do not copy the source binlogs unchanged. See [backup and restore](./20260306-struct.md#backup-and-restore) for the storage paths and missing-column rules.
+
 ### Unsupported import paths
 
-- Binlog import (backup restore) and snapshot-source import into a collection
-  with an element-nullable or nested Array field are rejected with
-  ParameterInvalid before the job is accepted: they copy source binlogs and
-  cannot produce the new layout.
 - NumPy has one file per top-level field and no form for a struct field. A
   NumPy import into a collection with any struct field is rejected with
   ImportFailed, including collections whose struct sub-fields are neither

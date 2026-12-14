@@ -209,6 +209,10 @@ func (v *ValidateUtil) Validate(data []*schemapb.FieldData, helper *typeutil.Sch
 			if err := v.checkJSONFieldData(field, fieldSchema); err != nil {
 				return err
 			}
+		case schemapb.DataType_Blob:
+			if err := v.checkBlobFieldData(field, fieldSchema); err != nil {
+				return err
+			}
 		case schemapb.DataType_Int8, schemapb.DataType_Int16, schemapb.DataType_Int32:
 			if err := v.checkIntegerFieldData(field, fieldSchema); err != nil {
 				return err
@@ -600,6 +604,12 @@ func FillWithNullValue(field *schemapb.FieldData, fieldSchema *schemapb.FieldSch
 		return nil
 	}
 
+	// A BLOB column may omit the bytes_data wrapper when every row is NULL;
+	// give it an empty one so it is filled like any other BLOB column.
+	if scalars := field.GetScalars(); typeutil.IsBlobType(fieldSchema.GetDataType()) && scalars != nil && scalars.GetData() == nil {
+		scalars.Data = &schemapb.ScalarField_BytesData{BytesData: &schemapb.BytesArray{}}
+	}
+
 	switch field.Field.(type) {
 	case *schemapb.FieldData_Scalars:
 		switch sd := field.GetScalars().GetData().(type) {
@@ -651,6 +661,15 @@ func FillWithNullValue(field *schemapb.FieldData, fieldSchema *schemapb.FieldSch
 
 		case *schemapb.ScalarField_JsonData:
 			sd.JsonData.Data, err = fillWithNullValueImpl(sd.JsonData.Data, validData)
+			if err != nil {
+				return err
+			}
+
+		case *schemapb.ScalarField_BytesData:
+			if sd.BytesData == nil {
+				sd.BytesData = &schemapb.BytesArray{}
+			}
+			sd.BytesData.Data, err = fillWithNullValueImpl(sd.BytesData.Data, validData)
 			if err != nil {
 				return err
 			}
@@ -1041,6 +1060,39 @@ func (v *ValidateUtil) checkVarCharFieldData(field *schemapb.FieldData, fieldSch
 		return nil
 	}
 
+	return nil
+}
+
+func (v *ValidateUtil) checkBlobFieldData(field *schemapb.FieldData, fieldSchema *schemapb.FieldSchema) error {
+	// Check the payload type even for a nullable field: a wrong oneof would
+	// otherwise reach FillWithNullValue and fail with an unrelated error.
+	if field.GetField() != nil {
+		var got any = field.GetField()
+		_, isScalars := got.(*schemapb.FieldData_Scalars)
+		if isScalars {
+			got = field.GetScalars().GetData()
+		}
+		if _, isBytes := got.(*schemapb.ScalarField_BytesData); !isBytes && (!isScalars || got != nil) {
+			msg := fmt.Sprintf("blob field '%v' is illegal, array type mismatch", field.GetFieldName())
+			return merr.WrapErrParameterInvalid("need bytes array", fmt.Sprintf("got %T", got), msg)
+		}
+	}
+	bytesArr := field.GetScalars().GetBytesData().GetData()
+	if bytesArr == nil && !fieldSchema.GetNullable() {
+		msg := fmt.Sprintf("blob field '%v' is illegal, array type mismatch", field.GetFieldName())
+		return merr.WrapErrParameterInvalid("need bytes array", "got nil", msg)
+	}
+
+	if v.checkMaxLen {
+		maxLength, err := parameterutil.GetMaxLength(fieldSchema)
+		if err != nil {
+			return err
+		}
+		if i, ok := verifyLengthPerRow(bytesArr, maxLength); !ok {
+			return merr.WrapErrParameterInvalidMsg("length of blob field %s exceeds max length, row number: %d, length: %d, max length: %d",
+				fieldSchema.GetName(), i, len(bytesArr[i]), maxLength)
+		}
+	}
 	return nil
 }
 

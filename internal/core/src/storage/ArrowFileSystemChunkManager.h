@@ -38,8 +38,7 @@ class ArrowFileSystemChunkManager : public ChunkManager {
 
     ArrowFileSystemChunkManager(milvus_storage::ArrowFileSystemPtr fs,
                                 std::string bucket_name,
-                                std::string root_path,
-                                bool check_connection = true);
+                                std::string root_path);
 
     virtual ~ArrowFileSystemChunkManager() = default;
 

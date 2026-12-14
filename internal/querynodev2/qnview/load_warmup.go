@@ -23,21 +23,24 @@ func (m *SegmentResourceManager) Prewarm(ctx context.Context, key qviews.QueryVi
 		return err
 	}
 	type borrowedWarm struct {
-		handle *resourceSegmentHandle
-		use    *segmentWarmUse
-		ctx    context.Context
-		stop   func() bool
+		handle   SealedSegmentHandle
+		prepared *preparedSegmentRead
+		use      *segmentWarmUse
+		ctx      context.Context
+		stop     func() bool
 	}
 	borrowed := make([]borrowedWarm, 0, len(handles))
 	for _, handle := range handles {
 		h := handle.(*resourceSegmentHandle)
+		read := h.readID.read
+		base := read.base
 		warmCtx, cancel := context.WithCancel(context.WithoutCancel(ctx)) //nolint:gosec // canceled after other cache consumers drain
 		use := &segmentWarmUse{request: ctx, cancel: cancel}
 		m.mu.Lock()
-		if h.base.warmUses == nil {
-			h.base.warmUses = make(map[*segmentWarmUse]struct{})
+		if base.warmUses == nil {
+			base.warmUses = make(map[*segmentWarmUse]struct{})
 		}
-		h.base.warmUses[use] = struct{}{}
+		base.warmUses[use] = struct{}{}
 		h.resource.cancelIdleWarmsLocked()
 		m.mu.Unlock()
 		stop := context.AfterFunc(ctx, func() {
@@ -45,13 +48,13 @@ func (m *SegmentResourceManager) Prewarm(ctx context.Context, key qviews.QueryVi
 			h.resource.cancelIdleWarmsLocked()
 			m.mu.Unlock()
 		})
-		borrowed = append(borrowed, borrowedWarm{handle: h, use: use, ctx: warmCtx, stop: stop})
+		borrowed = append(borrowed, borrowedWarm{handle: h, prepared: read, use: use, ctx: warmCtx, stop: stop})
 	}
 	defer func() {
 		for _, warm := range borrowed {
 			warm.stop()
 			m.mu.Lock()
-			delete(warm.handle.base.warmUses, warm.use)
+			delete(warm.prepared.base.warmUses, warm.use)
 			m.mu.Unlock()
 			warm.use.cancel()
 			warm.handle.Release()
@@ -61,7 +64,7 @@ func (m *SegmentResourceManager) Prewarm(ctx context.Context, key qviews.QueryVi
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := warm.handle.read.Prewarm(warm.ctx, nil); err != nil {
+		if err := warm.prepared.read.Prewarm(warm.ctx, nil); err != nil {
 			return err
 		}
 	}

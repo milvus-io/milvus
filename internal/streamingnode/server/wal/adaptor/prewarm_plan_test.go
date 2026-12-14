@@ -3,6 +3,7 @@ package adaptor
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
@@ -13,6 +14,77 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+func TestPrewarmStopsAtWriterHandoff(t *testing.T) {
+	for _, phase := range []string{"plan", "execute"} {
+		t.Run(phase, func(t *testing.T) {
+			writer, retire := context.WithCancel(t.Context())
+			defer retire()
+			handler := &snview.SNQueryViewHandler{}
+			w := &walAdaptorImpl{
+				roWALAdaptorImpl: &roWALAdaptorImpl{availableCtx: t.Context(), lifetime: typeutil.NewLifetime()},
+				writerCtx:        writer,
+				queryViewHandler: handler,
+			}
+			entered := make(chan struct{})
+			wait := func(ctx context.Context) error {
+				close(entered)
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			defer mockey.Mock((*walAdaptorImpl).queryViewTaskHandler).Return(handler, nil).Build().UnPatch()
+			defer mockey.Mock((*snview.SNQueryViewHandler).AcquireUpView).To(func(_ *snview.SNQueryViewHandler, ctx context.Context, _ qviews.ShardID, _ qviews.QueryViewVersion) (*snview.QueryViewLease, error) {
+				return nil, wait(ctx)
+			}).Build().UnPatch()
+			defer mockey.Mock((*snview.SNQueryViewHandler).Prewarm).To(func(_ *snview.SNQueryViewHandler, ctx context.Context, _ *viewpb.PrewarmOnViewRequest) error {
+				return wait(ctx)
+			}).Build().UnPatch()
+			shard := &viewpb.ShardID{Vchannel: "p_100v0", ReplicaId: 3}
+			version := &viewpb.QueryViewVersion{QueryVersion: 9}
+			run := func() error {
+				if phase == "plan" {
+					_, err := w.GetPrewarmPlan(t.Context(), &viewpb.GetPrewarmPlanRequest{ShardId: shard, Version: version, LoadInfoVersion: 7})
+					return err
+				}
+				return w.Prewarm(t.Context(), &viewpb.PrewarmOnViewRequest{ShardId: shard, Version: version})
+			}
+			done := make(chan error, 1)
+			go func() { done <- run() }()
+			select {
+			case <-entered:
+			case err := <-done:
+				t.Fatalf("prewarm exited before handoff: %v", err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("prewarm did not enter the writer")
+			}
+			w.lifetime.SetState(typeutil.LifetimeStateStopped)
+			drained := make(chan struct{})
+			go func() {
+				w.lifetime.Wait()
+				close(drained)
+			}()
+			select {
+			case <-drained:
+				t.Fatal("WAL drained while prewarm still held the writer")
+			case <-time.After(20 * time.Millisecond):
+			}
+			retire()
+			select {
+			case err := <-done:
+				require.True(t, viewerror.AsViewError(err).IsOnShutdown())
+			case <-time.After(5 * time.Second):
+				t.Fatal("prewarm did not stop at writer handoff")
+			}
+			require.NoError(t, w.availableCtx.Err(), "the physical replica is still serving reads")
+			select {
+			case <-drained:
+			case <-time.After(5 * time.Second):
+				t.Fatal("prewarm did not release WAL lifetime")
+			}
+			require.True(t, viewerror.AsViewError(run()).IsOnShutdown())
+		})
+	}
+}
 
 func TestPrewarmPlanBorrowsExactTopologyWithoutQueryResources(t *testing.T) {
 	for _, changed := range []bool{false, true} {

@@ -63,7 +63,7 @@ func (suite *RetrieveSuite) TestViewQueryGrowingArrowMatchesProto() {
 
 	retrieve := func(useArrow bool) *segcorepb.RetrieveResults {
 		suite.Require().NoError(params.Save(key, strconv.FormatBool(useArrow)))
-		results, err := RetrieveSelectedSegments(suite.ctx, plan, req, selected)
+		results, err := retrievePinnedForTest(suite.ctx, plan, req, selected)
 		suite.Require().NoError(err)
 		defer ReleaseRecords(results)
 		suite.Require().Len(results, 1)

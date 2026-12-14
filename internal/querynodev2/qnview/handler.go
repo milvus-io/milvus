@@ -71,7 +71,7 @@ func NewQNQueryViewHandler(segMgr SegmentManager) *QNQueryViewHandler {
 	return &QNQueryViewHandler{
 		shards:         make(map[qviews.ShardID]*qnShardView),
 		segMgr:         segMgr,
-		localOptimizer: optimizer.NewNoopLocalOptimizer(),
+		localOptimizer: localOptimizer{segMgr: segMgr},
 		prewarmCtx:     prewarmCtx,
 		cancelPrewarm:  cancelPrewarm,
 		closing:        make(chan struct{}),

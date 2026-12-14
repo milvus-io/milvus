@@ -141,28 +141,6 @@ var (
 			segmentLevelLabelName,
 		}, collectionGaugeAggregateDisabled)
 
-	QueryNodeGrowingSourceRetainedBytes = newVChannelGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: milvusNamespace,
-			Subsystem: typeutil.QueryNodeRole,
-			Name:      "growing_source_retained_bytes",
-			Help:      "estimated bytes of growing-source segments retained for release handoff",
-		}, []string{
-			nodeIDLabelName,
-			channelNameLabelName,
-		}, collectionGaugeAggregateDisabled)
-
-	QueryNodeGrowingSourceRetainedSegments = newVChannelGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: milvusNamespace,
-			Subsystem: typeutil.QueryNodeRole,
-			Name:      "growing_source_retained_segments",
-			Help:      "number of growing-source segments retained for release handoff",
-		}, []string{
-			nodeIDLabelName,
-			channelNameLabelName,
-		}, collectionGaugeAggregateDisabled)
-
 	QueryNodeNumDmlChannels = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Namespace: milvusNamespace,
@@ -377,16 +355,7 @@ var (
 			nodeIDLabelName,
 		})
 
-	QueryNodeSearchGroupNQ = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: milvusNamespace,
-			Subsystem: typeutil.QueryNodeRole,
-			Name:      "search_group_nq",
-			Help:      "the number of queries of each grouped search task",
-			Buckets:   buckets,
-		}, []string{
-			nodeIDLabelName,
-		})
+	QueryNodeSearchGroupNQ = QueryNodeSQScheduler.SearchGroupNQ
 
 	QueryNodeSearchNQ = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
@@ -434,16 +403,7 @@ var (
 			fieldIDLabelName,
 		})
 
-	QueryNodeSearchGroupSize = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{
-			Namespace: milvusNamespace,
-			Subsystem: typeutil.QueryNodeRole,
-			Name:      "search_group_size",
-			Help:      "the number of tasks of each grouped search task",
-			Buckets:   buckets,
-		}, []string{
-			nodeIDLabelName,
-		})
+	QueryNodeSearchGroupSize = QueryNodeSQScheduler.SearchGroupSize
 
 	QueryNodeSearchHitSegmentNum = newCollectionHistogramVec(
 		prometheus.HistogramOpts{
@@ -668,14 +628,6 @@ var (
 			Subsystem: typeutil.QueryNodeRole,
 			Name:      "stopping_balance_channel_num",
 			Help:      "the number of channel which executing stopping balance",
-		}, []string{nodeIDLabelName})
-
-	StoppingBalanceSegmentNum = prometheus.NewGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: milvusNamespace,
-			Subsystem: typeutil.QueryNodeRole,
-			Name:      "stopping_balance_segment_num",
-			Help:      "the number of segment which executing stopping balance",
 		}, []string{nodeIDLabelName})
 
 	QueryNodeLoadSegmentConcurrency = prometheus.NewGaugeVec(
@@ -1008,8 +960,6 @@ func RegisterQueryNode(registry *prometheus.Registry) {
 	registry.MustRegister(QueryNodeNumCollections)
 	registry.MustRegister(QueryNodeNumPartitions)
 	registry.MustRegister(QueryNodeNumSegments)
-	registry.MustRegister(QueryNodeGrowingSourceRetainedBytes)
-	registry.MustRegister(QueryNodeGrowingSourceRetainedSegments)
 	registry.MustRegister(QueryNodeNumDmlChannels)
 	registry.MustRegister(QueryNodeNumDeltaChannels)
 	registry.MustRegister(QueryNodeSQCount)
@@ -1028,9 +978,8 @@ func RegisterQueryNode(registry *prometheus.Registry) {
 	registry.MustRegister(QueryNodeReadTaskExecuteDuration)
 	registry.MustRegister(QueryNodeReadTaskConcurrency)
 	registry.MustRegister(QueryNodeEstimateCPUUsage)
-	registry.MustRegister(QueryNodeSearchGroupNQ)
+	QueryNodeSQScheduler.register(registry)
 	registry.MustRegister(QueryNodeSearchNQ)
-	registry.MustRegister(QueryNodeSearchGroupSize)
 	registry.MustRegister(QueryNodeEvictedReadReqCount)
 	registry.MustRegister(QueryNodeSearchGroupTopK)
 	registry.MustRegister(QueryNodeSearchTopK)
@@ -1052,7 +1001,6 @@ func RegisterQueryNode(registry *prometheus.Registry) {
 	registry.MustRegister(QueryNodeWaitProcessingMsgCount)
 	registry.MustRegister(StoppingBalanceNodeNum)
 	registry.MustRegister(StoppingBalanceChannelNum)
-	registry.MustRegister(StoppingBalanceSegmentNum)
 	registry.MustRegister(QueryNodeLoadSegmentConcurrency)
 	registry.MustRegister(QueryNodeLoadIndexLatency)
 	registry.MustRegister(QueryNodeSegmentAccessTotal)

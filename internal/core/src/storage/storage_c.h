@@ -38,6 +38,9 @@ CStatus
 InitS3CrtQueueSizes(uint32_t crt_queue_sizes);
 
 CStatus
+InitAzureForceFlatNamespace(bool enabled);
+
+CStatus
 InitMmapManager(CMmapConfig c_mmap_config);
 
 void

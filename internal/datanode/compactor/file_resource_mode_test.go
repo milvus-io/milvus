@@ -105,7 +105,7 @@ func TestCreateTextIndexUsesActualFileResourceMode(t *testing.T) {
 			require.Equal(t, testCase.expectDownloads, manager.downloads)
 			require.Equal(t, testCase.expectDownloads, manager.releases)
 			if testCase.expectExtraInfo {
-				require.JSONEq(t, `{"resource_map":{"dict":7},"storage_name":"storage-root"}`, captured.GetAnalyzerExtraInfo())
+				require.JSONEq(t, `{"resource_map":{"dict":7},"storage_name":"storage-root","check_file_access":false}`, captured.GetAnalyzerExtraInfo())
 			} else {
 				require.Empty(t, captured.GetAnalyzerExtraInfo())
 			}

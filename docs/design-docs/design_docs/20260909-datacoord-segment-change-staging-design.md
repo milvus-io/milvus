@@ -726,7 +726,7 @@ audit/observability. No view path walks lineage anymore.
 | mix/sort: `IsInvisible=false` + view lineage fallback | outputs `IsInvisible=true` enter a group; published as a whole by `publishGroup` after index convergence (replacing the PR's `recomputeDataView`) |
 | import: `IsImporting=true` + visible right after commit (`ddl_callbacks_import.go` / `import_checker.go`) | import segments stay `IsImporting` (invisible); sort→stats→index convergence then `publishGroup` makes them visible at once (`HandleCommitVchannel`'s `recomputeDataView` replaced by atomic publish) |
 | backfill: BatchUpdateManifest broadcast per segment (`services_commit_backfill.go`) | result/updated segments grouped; published as a whole after the schema fence passes |
-| streaming flush | existing `PrepareFlush` + `UpdateSegmentsInfoAndDataView` (`streaming_version` +1); staging does not intervene; `SOURCE_STREAMING_FLUSH` is only a trivial-group abstraction |
+| streaming flush | existing `PrepareFlush` + `UpdateSegmentsInfoAndDataView` (`streaming_version` +1); staging does not intervene |
 | DataView `Recompute` (the PR's default batch publication) | downgraded to convergence/repair: old-data bootstrap, crash reconciliation, fallback for paths not yet staged |
 
 ### Failure and Reclamation
@@ -747,25 +747,19 @@ audit/observability. No view path walks lineage anymore.
 
 ### 6.1 Ordinary streaming flush (sort compaction enabled)
 
-Today (master + #52537): `SaveBinlogPaths` sets `IsInvisible=true` on flushed
-non-L0 segments **and** publishes them into DataView (advancing
-`streaming_version`) — the "invisible-while-published" contradiction window.
+An ordinary nonempty Flush publishes its original segment A through
+`PrepareFlush` and `UpdateSegmentsInfoAndDataView`. The same transaction
+binds A to its seal version. The shard records that streaming version as
+its required WAL handoff watermark. Flush retries return the seal version.
 
-After staging:
+When sort compaction is enabled, A can be marked `IsInvisible` for offline
+preparation while its seal binding keeps it in the published DataView.
+With batch staging enabled, the sort output B replaces A once ready and
+advances `compact_version`. GC protects A for retained pre-seal views
+that can still read its growing representation.
 
-- sort compaction **disabled**: the original `PrepareFlush` path, member visible
-  immediately (`SOURCE_STREAMING_FLUSH` trivial semantics, `streaming_version`
-  +1); staging does not intervene.
-- sort compaction **enabled**: preserve the existing synchronous publication
-  and `sealed_at_data_version` binding. The raw flush remains "awaiting sort"
-  (`IsInvisible=true`, no group); its sorted output enters a group that retires
-  the raw input only on publish. `loadableProjection` retains raw invisible
-  segments with a durable seal binding so an unrelated recompute cannot remove
-  the already-published input while sorting/indexing proceeds. The output
-  replaces it by advancing `compact_version`, not `streaming_version`.
-- Deferring the raw flush's first publication remains a separate handoff change
-  requiring `transform_start_after_timetick`; this implementation selects the
-  compatibility branch of O1 and does not defer the SN handshake.
+Performing physical PK sorting or building the segment-local PK lookup
+index on StreamingNode during Flush is follow-up work (see #56369).
 
 ### 6.2 L0 — never staged
 

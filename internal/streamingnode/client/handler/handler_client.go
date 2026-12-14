@@ -31,10 +31,8 @@ import (
 )
 
 var (
-	_                           HandlerClient = (*handlerClientImpl)(nil)
-	ErrClientClosed                           = errors.New("handler client is closed")
-	ErrClientAssignmentNotReady               = errors.New("handler client assignment not ready")
-	ErrReadOnlyWAL                            = errors.New("wal is read only")
+	_               HandlerClient = (*handlerClientImpl)(nil)
+	ErrClientClosed               = errors.New("handler client is closed")
 )
 
 type (
@@ -85,20 +83,12 @@ type HandlerClient interface {
 	// ValidateAnalyzer prepares file resources and validates configs without a collection.
 	ValidateAnalyzer(context.Context, *streamingpb.StreamingNodeValidateAnalyzerRequest) (*streamingpb.StreamingNodeValidateAnalyzerResponse, error)
 
-	// GetLatestMVCCTimestampIfLocal gets the latest mvcc timestamp of the vchannel.
-	// If the wal is located at remote, it will return 0, error.
-	GetLatestMVCCTimestampIfLocal(ctx context.Context, vchannel string) (uint64, error)
-
 	// GetReplicateCheckpoint returns the WAL checkpoint that will be used to create scanner.
 	GetReplicateCheckpoint(ctx context.Context, channelName string) (*wal.ReplicateCheckpoint, error)
 
 	// GetSalvageCheckpoint returns all salvage checkpoints captured during force promote.
 	// Returns an empty slice if no force promote has occurred.
 	GetSalvageCheckpoint(ctx context.Context, channelName string) ([]*wal.ReplicateCheckpoint, error)
-
-	// PrepareReleaseManualFlushIfLocal prepares process-local release handoff.
-	// If the wal is located at remote, it will return false, error.
-	PrepareReleaseManualFlushIfLocal(ctx context.Context, collectionID int64, vchannel string, releaseSegmentIDs []int64) (bool, error)
 
 	// GetWALMetricsIfLocal gets the metrics of the local wal.
 	// It will only return the metrics of the local wal but not the remote wal.

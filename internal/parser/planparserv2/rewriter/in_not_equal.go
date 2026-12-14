@@ -2,6 +2,7 @@ package rewriter
 
 import (
 	"math"
+	"slices"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
@@ -45,51 +46,108 @@ func genericScalarKey(value *planpb.GenericValue) (scalarValueKey, bool) {
 }
 
 type inNotEqualGroup struct {
-	col      *planpb.ColumnInfo
-	termIdxs []int
-	term     *planpb.TermExpr
-	neqIdxs  []int
-	neqVals  []*planpb.GenericValue
+	col             *planpb.ColumnInfo
+	termIdxs        []int
+	term            *planpb.TermExpr
+	equal           *planpb.UnaryRangeExpr
+	equalIdx        int
+	exclusions      []exclusionOperand
+	exclusionValues []*planpb.GenericValue
+	hasNotIn        bool
 }
 
-func collectInNotEqualGroups(parts []*planpb.Expr) map[string]*inNotEqualGroup {
+type exclusionOperand struct {
+	index    int
+	valueEnd int
+}
+
+func collectInNotEqualGroups(parts []*planpb.Expr, op planpb.BinaryExpr_BinaryOp) map[string]*inNotEqualGroup {
 	groups := make(map[string]*inNotEqualGroup)
+	hasSupportedExclusions := false
 	for i, part := range parts {
-		if term := part.GetTermExpr(); term != nil && !term.GetIsInField() {
-			key, ok := termGroupKey(term)
-			if !ok {
+		var col *planpb.ColumnInfo
+		var term *planpb.TermExpr
+		var exclusions []*planpb.GenericValue
+		var notIn bool
+		var key string
+		var ok bool
+		switch node := part.GetExpr().(type) {
+		case *planpb.Expr_TermExpr:
+			term = node.TermExpr
+			if term.GetIsInField() {
 				continue
 			}
-			group := groups[key]
-			if group == nil {
-				group = &inNotEqualGroup{col: term.GetColumnInfo()}
-				groups[key] = group
+			col = term.GetColumnInfo()
+			key, ok = termGroupKey(term)
+		case *planpb.Expr_UnaryRangeExpr:
+			predicate := node.UnaryRangeExpr
+			if predicate.GetOp() != planpb.OpType_NotEqual {
+				continue
 			}
+			col = predicate.GetColumnInfo()
+			exclusions = []*planpb.GenericValue{predicate.GetValue()}
+			key, ok = valueGroupKey(col, predicate.GetValue())
+		case *planpb.Expr_UnaryExpr:
+			// The parser represents a multi-value NOT IN as NOT(TermExpr).
+			if node.UnaryExpr.GetOp() != planpb.UnaryExpr_Not {
+				continue
+			}
+			excludedTerm := node.UnaryExpr.GetChild().GetTermExpr()
+			col = excludedTerm.GetColumnInfo()
+			if excludedTerm.GetIsInField() || !supportsSetAndPointRangeRewrite(col) {
+				continue
+			}
+			key, ok = termGroupKey(excludedTerm)
+			exclusions = excludedTerm.GetValues()
+			notIn = true
+		default:
+			continue
+		}
+		if !ok {
+			continue
+		}
+		group := groups[key]
+		if group == nil {
+			group = &inNotEqualGroup{col: col}
+			groups[key] = group
+		}
+		if term != nil {
 			group.termIdxs = append(group.termIdxs, i)
 			group.term = term
-		} else if unary := part.GetUnaryRangeExpr(); unary != nil && unary.GetOp() == planpb.OpType_NotEqual {
-			key, ok := valueGroupKey(unary.GetColumnInfo(), unary.GetValue())
-			if !ok {
+		} else {
+			if len(group.exclusionValues) == 0 {
+				// Borrow the first list without letting subsequent appends modify it.
+				group.exclusionValues = slices.Clip(exclusions)
+			} else {
+				group.exclusionValues = append(group.exclusionValues, exclusions...)
+			}
+			group.exclusions = append(group.exclusions, exclusionOperand{index: i, valueEnd: len(group.exclusionValues)})
+			group.hasNotIn = group.hasNotIn || notIn
+			hasSupportedExclusions = hasSupportedExclusions || supportsSetAndPointRangeRewrite(col)
+		}
+	}
+	if hasSupportedExclusions {
+		// An equality is a singleton inclusion, including an IN normalized by
+		// the visitor. OR can subtract it along with an explicit IN.
+		for i, part := range parts {
+			equal := part.GetUnaryRangeExpr()
+			col := equal.GetColumnInfo()
+			if equal.GetOp() != planpb.OpType_Equal || !supportsSetAndPointRangeRewrite(col) || !valueMatchesType(col, col.GetDataType(), equal.GetValue()) {
 				continue
 			}
+			key, ok := valueGroupKey(col, equal.GetValue())
 			group := groups[key]
-			if group == nil {
-				group = &inNotEqualGroup{col: unary.GetColumnInfo()}
-				groups[key] = group
+			if ok && group != nil && len(group.exclusions) > 0 && group.equal == nil &&
+				(len(group.termIdxs) == 0 || (op == planpb.BinaryExpr_LogicalOr && group.hasNotIn)) {
+				group.equal = equal
+				group.equalIdx = i
 			}
-			group.neqIdxs = append(group.neqIdxs, i)
-			group.neqVals = append(group.neqVals, unary.GetValue())
 		}
 	}
 	return groups
 }
 
-func canCombineInNotEqual(group *inNotEqualGroup) bool {
-	// Nullable/missing-path intersections can leave multiple IN constraints.
-	// Do not consume them while inspecting only the last one's values.
-	if len(group.termIdxs) != 1 || len(group.neqIdxs) == 0 {
-		return false
-	}
+func canCombineInNotEqual(group *inNotEqualGroup, included []*planpb.GenericValue) bool {
 	col := group.col
 	if col.GetDataType() == schemapb.DataType_Float ||
 		(col.GetIsElementLevel() && effectiveDataType(col) == schemapb.DataType_Float) {
@@ -97,8 +155,8 @@ func canCombineInNotEqual(group *inNotEqualGroup) bool {
 		// float64 values here could remove the wrong values or predicates.
 		return false
 	}
-	kind := valueCase(group.term.GetValues()[0])
-	for _, values := range [][]*planpb.GenericValue{group.term.GetValues(), group.neqVals} {
+	kind := valueCase(included[0])
+	for _, values := range [][]*planpb.GenericValue{included, group.exclusionValues} {
 		for _, value := range values {
 			if valueCaseWithNil(value) != kind || !canRewriteNotEqual(col, value) {
 				return false
@@ -112,6 +170,58 @@ func canCombineInNotEqual(group *inNotEqualGroup) bool {
 	return true
 }
 
+func newNotInExpr(col *planpb.ColumnInfo, values []*planpb.GenericValue) *planpb.Expr {
+	if len(values) == 1 {
+		return newUnaryRangeExpr(col, planpb.OpType_NotEqual, values[0])
+	}
+	return notExpr(newTermExpr(col, values))
+}
+
+// OR of exclusions excludes only values common to every exclusion list.
+// An included value makes that value eligible even if every list excludes it.
+func combineOrWithNotIn(group *inNotEqualGroup) *planpb.Expr {
+	if !canBuildTermExpr(group.exclusionValues...) || !valueMatchesType(group.col, group.col.GetDataType(), group.exclusionValues[0]) {
+		return nil
+	}
+	kind := valueCase(group.exclusionValues[0])
+	lists := make([][]*planpb.GenericValue, 0, len(group.exclusions))
+	start := 0
+	for _, operand := range group.exclusions {
+		lists = append(lists, group.exclusionValues[start:operand.valueEnd])
+		start = operand.valueEnd
+	}
+	excluded, ok := intersectSortedTermValues(lists)
+	if !ok {
+		return nil
+	}
+	if included := group.term.GetValues(); len(excluded) != 0 && (len(included) != 0 || group.equal != nil) {
+		if len(included) != 0 && valueCase(included[0]) != kind {
+			return nil
+		}
+		difference := make([]*planpb.GenericValue, 0, len(excluded))
+		j := 0
+		for _, value := range excluded {
+			if group.equal != nil && equalsGeneric(group.equal.GetValue(), value) {
+				continue
+			}
+			for j < len(included) && compareSortedTermValue(kind, included[j], value) < 0 {
+				j++
+			}
+			if j == len(included) || !equalsGeneric(included[j], value) {
+				difference = append(difference, value)
+			}
+		}
+		excluded = difference
+	}
+	if len(excluded) == 0 {
+		if canFoldPredicateToBoolConstant(group.col) {
+			return newAlwaysTrueExpr()
+		}
+		return nil
+	}
+	return newNotInExpr(group.col, excluded)
+}
+
 func (v *visitor) combineAndInWithNotEqual(parts []*planpb.Expr) []*planpb.Expr {
 	return combineInNotEqual(parts, planpb.BinaryExpr_LogicalAnd)
 }
@@ -121,35 +231,79 @@ func (v *visitor) combineOrInWithNotEqual(parts []*planpb.Expr) []*planpb.Expr {
 }
 
 // Build the exclusion set once and scan each IN list once: expected O(M+K)
-// membership work for M IN values and K != values, using O(K) extra space.
+// membership work for M IN values and K excluded values, using O(K) extra space.
 func combineInNotEqual(parts []*planpb.Expr, op planpb.BinaryExpr_BinaryOp) []*planpb.Expr {
-	groups := collectInNotEqualGroups(parts)
+	groups := collectInNotEqualGroups(parts, op)
 	removed := make([]bool, len(parts))
 	replacements := make(map[int]*planpb.Expr)
 	changed := false
 	for _, group := range groups {
-		if !canCombineInNotEqual(group) {
+		// Nullable/missing-path intersections can leave multiple IN constraints.
+		// Do not consume them while inspecting only the last one's values.
+		if len(group.exclusions) == 0 || len(group.termIdxs) > 1 {
+			continue
+		}
+		if group.hasNotIn && op == planpb.BinaryExpr_LogicalOr {
+			if len(group.termIdxs) == 0 && group.equal == nil && len(group.exclusions) == 1 {
+				continue
+			}
+			replacement := combineOrWithNotIn(group)
+			if replacement == nil {
+				continue
+			}
+			replacements[group.exclusions[0].index] = replacement
+			for _, operand := range group.exclusions {
+				removed[operand.index] = true
+			}
+			if len(group.termIdxs) == 1 {
+				removed[group.termIdxs[0]] = true
+			}
+			if group.equal != nil {
+				removed[group.equalIdx] = true
+			}
+			changed = true
+			continue
+		}
+		if len(group.termIdxs) == 0 && group.equal == nil {
+			if group.hasNotIn && len(group.exclusions) > 1 &&
+				canBuildTermExpr(group.exclusionValues...) && valueMatchesType(group.col, group.col.GetDataType(), group.exclusionValues[0]) {
+				// Multiple exclusions already required a copy of the first list.
+				values := sortGenericValues(group.exclusionValues)
+				replacements[group.exclusions[0].index] = newNotInExpr(group.col, values)
+				for _, operand := range group.exclusions {
+					removed[operand.index] = true
+				}
+				changed = true
+			}
+			continue
+		}
+		termIdx := group.equalIdx
+		values := group.term.GetValues()
+		if len(group.termIdxs) == 1 {
+			termIdx = group.termIdxs[0]
+		} else {
+			values = []*planpb.GenericValue{group.equal.GetValue()}
+		}
+		if !canCombineInNotEqual(group, values) {
 			continue
 		}
 		// A single != already needs only one comparison per IN value.
 		// Avoid hashing overhead for that common case.
-		single := len(group.neqVals) == 1
+		single := len(group.exclusionValues) == 1
 		var exclusions map[scalarValueKey]struct{}
 		if !single {
-			exclusions = make(map[scalarValueKey]struct{}, len(group.neqVals))
-			for _, value := range group.neqVals {
+			exclusions = make(map[scalarValueKey]struct{}, len(group.exclusionValues))
+			for _, value := range group.exclusionValues {
 				key, _ := genericScalarKey(value)
 				exclusions[key] = struct{}{}
 			}
 		}
-		termIdx := group.termIdxs[0]
-		values := group.term.GetValues()
 		if op == planpb.BinaryExpr_LogicalAnd {
 			filtered := make([]*planpb.GenericValue, 0, len(values))
 			for _, value := range values {
 				excluded := false
 				if single {
-					excluded = equalsGeneric(value, group.neqVals[0])
+					excluded = equalsGeneric(value, group.exclusionValues[0])
 				} else {
 					key, _ := genericScalarKey(value)
 					_, excluded = exclusions[key]
@@ -171,7 +325,7 @@ func combineInNotEqual(parts []*planpb.Expr, op planpb.BinaryExpr_BinaryOp) []*p
 			for _, value := range values {
 				found := false
 				if single {
-					found = equalsGeneric(value, group.neqVals[0])
+					found = equalsGeneric(value, group.exclusionValues[0])
 				} else {
 					key, _ := genericScalarKey(value)
 					_, found = exclusions[key]
@@ -192,8 +346,8 @@ func combineInNotEqual(parts []*planpb.Expr, op planpb.BinaryExpr_BinaryOp) []*p
 			}
 			replacements[termIdx] = newAlwaysTrueExpr()
 		}
-		for _, i := range group.neqIdxs {
-			removed[i] = true
+		for _, operand := range group.exclusions {
+			removed[operand.index] = true
 		}
 		changed = true
 	}

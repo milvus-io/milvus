@@ -24,7 +24,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/proxy/channelmgr"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
-	"github.com/milvus-io/milvus/internal/proxy/shardclient"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 )
@@ -37,8 +36,6 @@ import (
 type TaskNode interface {
 	GetMetaCache() metacache.Cache
 	MixCoord() types.MixCoordClient
-	LBPolicy() shardclient.LBPolicy
-	ShardMgr() shardclient.ShardClientMgr
 	ChMgr() channelmgr.ChannelsMgr
 	TsoAllocator() TsoAllocator
 	CheckClusterPrivilege(ctx context.Context, req interface{}, fullMethod string, objectPrivilege string) error

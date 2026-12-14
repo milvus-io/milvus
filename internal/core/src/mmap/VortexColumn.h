@@ -29,7 +29,7 @@
 #include "common/Json.h"
 #include "common/Types.h"
 #include "common/bson_view.h"
-#include "mmap/ChunkedColumnInterface.h"
+#include "mmap/ChunkStorage.h"
 #include "mmap/VortexColumnGroup.h"
 #include "milvus-storage/format/vortex/vortex_format_reader.h"
 #include "milvus-storage/format/vortex/vortex_planner.h"
@@ -47,7 +47,7 @@ class VortexDataBatchReader;
 class VortexRowIdScanCursor;
 class VortexScanCursor;
 
-class VortexColumn final : public ChunkedColumnInterface {
+class VortexColumn final : public ChunkStorage {
     friend class VortexDataBatchReader;
     friend class VortexRowIdScanCursor;
     friend class VortexScanCursor;
@@ -202,19 +202,6 @@ class VortexColumn final : public ChunkedColumnInterface {
                       int64_t dim) override;
 
     void
-    BulkRawBsonAt(milvus::OpContext* op_ctx,
-                  std::function<void(BsonView, uint32_t, uint32_t)> fn,
-                  const uint32_t* row_offsets,
-                  const uint32_t* value_offsets,
-                  int64_t count) const override;
-
-    void
-    BulkArrayValueAt(milvus::OpContext* op_ctx,
-                     std::function<void(ScalarFieldProto&&, size_t)> fn,
-                     const int64_t* offsets,
-                     int64_t count) const override;
-
-    void
     BulkVectorArrayAt(milvus::OpContext* op_ctx,
                       std::function<void(VectorFieldProto&&, size_t)> fn,
                       const int64_t* offsets,
@@ -222,6 +209,11 @@ class VortexColumn final : public ChunkedColumnInterface {
 
     ScanResult
     Scan(milvus::OpContext* op_ctx, const ScanOptions& options) const override;
+
+    void
+    ReadArrayLengths(OpContext* ctx,
+                     const ArrayLengthRows& rows,
+                     const ArrayLengthConsumer& consume) const override;
 
     TakeResultPtr
     Take(milvus::OpContext* op_ctx, TakeOptions options) const override;
@@ -232,6 +224,11 @@ class VortexColumn final : public ChunkedColumnInterface {
     const PlannerState&
     Planner() const;
 
+    std::optional<DataType>
+    GetDefaultScanDataType() const override {
+        return data_type_;
+    }
+
     // Same contract as ChunkedArrayColumn: the legacy ArrayView of a field
     // with null elements is not served.
     void
@@ -239,11 +236,6 @@ class VortexColumn final : public ChunkedColumnInterface {
 
     void
     RejectNullableArrayElements() const;
-
-    // Take without ValidateArrayViewTarget, for output paths such as
-    // BulkArrayValueAt that the raw column also serves for such fields.
-    TakeResultPtr
-    TakeUnchecked(milvus::OpContext* op_ctx, TakeOptions options) const;
 
     struct FileState {
         bool direct_data_scan = false;

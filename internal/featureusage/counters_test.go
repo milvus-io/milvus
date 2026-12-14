@@ -159,19 +159,19 @@ func TestCountersTimestampStoredAtMostOncePerSecond(t *testing.T) {
 	c := newCountersWithClock(func() int64 { clockReads++; return 5 })
 	// Observe stores by wrapping: after the first hit the stored second equals
 	// the clock, so subsequent hits in the same second must not store again.
-	c.Hit(FeatureNamespace)
-	first := c.slots[FeatureNamespace].lastUsedAt.Load()
+	c.Hit(FeatureRangeSearch)
+	first := c.slots[FeatureRangeSearch].lastUsedAt.Load()
 	for i := 0; i < 100; i++ {
-		before := c.slots[FeatureNamespace].lastUsedAt.Load()
-		c.Hit(FeatureNamespace)
-		if c.slots[FeatureNamespace].lastUsedAt.Load() != before {
+		before := c.slots[FeatureRangeSearch].lastUsedAt.Load()
+		c.Hit(FeatureRangeSearch)
+		if c.slots[FeatureRangeSearch].lastUsedAt.Load() != before {
 			stores++
 		}
 	}
 	assert.EqualValues(t, 5, first)
 	assert.Equal(t, 0, stores, "same-second hits must not re-store the timestamp")
 	assert.Equal(t, 101, clockReads)
-	assert.EqualValues(t, 101, c.slots[FeatureNamespace].value.Load())
+	assert.EqualValues(t, 101, c.slots[FeatureRangeSearch].value.Load())
 }
 
 // A hit whose clock read happened before a later hit stored its second must
@@ -183,10 +183,10 @@ func TestCountersTimestampNeverMovesBackwards(t *testing.T) {
 	c := newCountersWithClock(func() int64 { v := seconds[i]; i++; return v })
 	want := []int64{9, 9, 9, 12, 12}
 	for n := range seconds {
-		c.Hit(FeatureNamespace)
-		assert.EqualValues(t, want[n], c.slots[FeatureNamespace].lastUsedAt.Load(), "after hit %d", n)
+		c.Hit(FeatureRangeSearch)
+		assert.EqualValues(t, want[n], c.slots[FeatureRangeSearch].lastUsedAt.Load(), "after hit %d", n)
 	}
-	assert.EqualValues(t, len(seconds), c.slots[FeatureNamespace].value.Load(), "every hit still counts")
+	assert.EqualValues(t, len(seconds), c.slots[FeatureRangeSearch].value.Load(), "every hit still counts")
 }
 
 // Under contention from many goroutines with interleaved clock reads, the

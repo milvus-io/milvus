@@ -50,8 +50,8 @@ func getFMIndexBuildParam(indexParams []*commonpb.KeyValuePair, key string, defa
 func EstimateFMIndexBuildPeakBytes(fieldSize, numRows int64, indexParams []*commonpb.KeyValuePair) int64 {
 	fieldSize = max(fieldSize, 0)
 	numRows = max(numRows, 0)
-	saSampleRate := getFMIndexBuildParam(indexParams, indexparamcheck.FmSaSampleRateKey, fmIndexDefaultSASampleRate)
-	blockBytes := getFMIndexBuildParam(indexParams, indexparamcheck.FmBlockBytesKey, fmIndexDefaultBlockBytes)
+	saSampleRate := getFMIndexBuildParam(indexParams, indexparamcheck.FmSaSampleRateKey, int64(indexparamcheck.FmSaSampleRateDefault))
+	blockBytes := getFMIndexBuildParam(indexParams, indexparamcheck.FmBlockBytesKey, int64(indexparamcheck.FmBlockBytesDefault))
 
 	// One separator per row and one trailing sentinel are appended to the text.
 	textSymbols := meta.SaturatingAdd(fieldSize, numRows, 1)
@@ -139,10 +139,8 @@ func CalculateIndexTaskSlot(fieldSize, numRows int64, indexParams []*commonpb.Ke
 }
 
 const (
-	fmIndexDefaultSASampleRate = int64(8)
-	fmIndexDefaultBlockBytes   = int64(64)
-	fmIndexSuffixArrayExtra    = int64(6144)
-	bytesPerWorkerMemoryUnit   = int64(8 * 1024 * 1024 * 1024)
+	fmIndexSuffixArrayExtra  = int64(6144)
+	bytesPerWorkerMemoryUnit = int64(8 * 1024 * 1024 * 1024)
 )
 
 func memoryTaskSlots(peakBytes int64) int64 {

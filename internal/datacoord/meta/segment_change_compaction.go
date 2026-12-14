@@ -197,7 +197,7 @@ func (m *Meta) canSortGroupMemberLocked(id int64) bool {
 	g := m.segmentChangeGroups[m.stagedSegmentToGroup[id]]
 	seg := m.Segments.GetSegment(id)
 	return g != nil && g.State == model.SegmentChangeStateStaged && seg != nil && IsFlushState(seg.GetState()) &&
-		seg.GetIsInvisible() && !seg.GetIsImporting() && !seg.GetIsSorted() && !seg.GetIsSortedByNamespace() && !isEmptySegmentChangeOutput(seg)
+		seg.GetIsInvisible() && !seg.GetIsImporting() && !seg.GetIsSorted() && !isEmptySegmentChangeOutput(seg)
 }
 
 func (m *Meta) GroupSortCandidates(collectionID int64) map[int64]bool {

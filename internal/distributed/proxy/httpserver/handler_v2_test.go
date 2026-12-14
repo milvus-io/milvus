@@ -2143,6 +2143,57 @@ func TestCreateIndex(t *testing.T) {
 	}
 }
 
+func TestCreateIndexSuccessHints(t *testing.T) {
+	paramtable.Init()
+	require.NoError(t, paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false"))
+	t.Cleanup(func() { paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key) })
+
+	for _, collectionCreate := range []bool{false, true} {
+		for _, withHints := range []bool{false, true} {
+			t.Run(fmt.Sprintf("collection=%t/hints=%t", collectionCreate, withHints), func(t *testing.T) {
+				mp := mocks.NewMockProxy(t)
+				mp.EXPECT().CreateIndex(mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, req *milvuspb.CreateIndexRequest) (*commonpb.Status, error) {
+					if withHints {
+						return merr.Success("JSON flat index ignored"), nil
+					}
+					return merr.Success(), nil
+				}).Twice()
+				body := map[string]interface{}{
+					"collectionName": DefaultCollectionName,
+					"indexParams": []map[string]interface{}{
+						{"fieldName": "metadata", "indexName": "metadata_flat", "indexType": "INVERTED", "params": map[string]string{"json_cast_type": "JSON"}},
+						{"fieldName": "attributes", "indexName": "attributes_flat", "indexType": "INVERTED", "params": map[string]string{"json_cast_type": "JSON"}},
+					},
+				}
+				path := versionalV2(IndexCategory, CreateAction)
+				if collectionCreate {
+					path = versionalV2(CollectionCategory, CreateAction)
+					mp.EXPECT().CreateCollection(mock.Anything, mock.Anything).Return(merr.Success(), nil).Once()
+					mp.EXPECT().LoadCollection(mock.Anything, mock.Anything).Return(merr.Success(), nil).Once()
+					body["schema"] = map[string]interface{}{"fields": []map[string]interface{}{
+						{"fieldName": "id", "dataType": "Int64", "isPrimary": true},
+						{"fieldName": "vector", "dataType": "FloatVector", "elementTypeParams": map[string]int{"dim": 2}},
+						{"fieldName": "metadata", "dataType": "JSON"},
+						{"fieldName": "attributes", "dataType": "JSON"},
+					}}
+				}
+				payload, err := json.Marshal(body)
+				require.NoError(t, err)
+				w := httptest.NewRecorder()
+				initHTTPServerV2(mp, false).ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, bytes.NewReader(payload)))
+				require.Equal(t, http.StatusOK, w.Code)
+				require.Equal(t, int64(0), gjson.GetBytes(w.Body.Bytes(), HTTPReturnCode).Int())
+				message := gjson.GetBytes(w.Body.Bytes(), HTTPReturnMessage)
+				if withHints {
+					assert.Equal(t, `field "metadata", index "metadata_flat": JSON flat index ignored; field "attributes", index "attributes_flat": JSON flat index ignored`, message.String())
+				} else {
+					assert.False(t, message.Exists())
+				}
+			})
+		}
+	}
+}
+
 func TestCompact(t *testing.T) {
 	paramtable.Init()
 	// disable rate limit
@@ -2666,6 +2717,49 @@ func TestDescribeIndexWithWarmup(t *testing.T) {
 	assert.Equal(t, 1, len(data))
 	indexInfo := data[0].(map[string]any)
 	assert.Equal(t, "sync", indexInfo["warmup"])
+}
+
+func TestIndexAPIsRequireIndexName(t *testing.T) {
+	paramtable.Init()
+	paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false")
+	defer paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key)
+
+	mp := mocks.NewMockProxy(t)
+	testEngine := initHTTPServerV2(mp, false)
+
+	postJSON := func(path, body string) map[string]any {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader([]byte(body)))
+		w := httptest.NewRecorder()
+		testEngine.ServeHTTP(w, req)
+		assert.Equal(t, http.StatusOK, w.Code)
+		var out map[string]any
+		assert.NoError(t, json.Unmarshal(w.Body.Bytes(), &out))
+		return out
+	}
+
+	// REST v2 describe/drop/alter_properties/drop_properties all require explicit indexName.
+	for _, tc := range []struct {
+		action string
+		body   string
+	}{
+		{action: DescribeAction, body: `{"collectionName":"coll_a"}`},
+		{action: DropAction, body: `{"collectionName":"coll_a"}`},
+		{action: AlterPropertiesAction, body: `{"collectionName":"coll_a","properties":{"visible":false}}`},
+		{action: DropPropertiesAction, body: `{"collectionName":"coll_a","propertyKeys":["visible"]}`},
+	} {
+		resp := postJSON(versionalV2(IndexCategory, tc.action), tc.body)
+		assert.NotEqual(t, float64(0), resp["code"], "action=%s", tc.action)
+	}
+
+	// Explicit indexName succeeds for alter_properties with visible=false.
+	mp.EXPECT().AlterIndex(mock.Anything, mock.MatchedBy(func(req *milvuspb.AlterIndexRequest) bool {
+		return req.GetCollectionName() == "coll_a" && req.GetIndexName() == "idx_age" &&
+			len(req.GetExtraParams()) == 1 && req.GetExtraParams()[0].GetKey() == common.IndexVisibleKey &&
+			req.GetExtraParams()[0].GetValue() == "false"
+	})).Return(commonSuccessStatus, nil).Once()
+	alterResp := postJSON(versionalV2(IndexCategory, AlterPropertiesAction),
+		`{"collectionName":"coll_a","indexName":"idx_age","properties":{"visible":false}}`)
+	assert.Equal(t, float64(0), alterResp["code"])
 }
 
 func TestCollectionFieldProperties(t *testing.T) {
@@ -4874,6 +4968,39 @@ func TestMethodDelete(t *testing.T) {
 				assert.Equal(t, testcase.errMsg, returnBody.Message)
 			}
 			fmt.Println(w.Body.String())
+		})
+	}
+}
+
+func TestDropRoleForce(t *testing.T) {
+	paramtable.Init()
+	// disable rate limit
+	paramtable.Get().Save(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key, "false")
+	defer paramtable.Get().Reset(paramtable.Get().QuotaConfig.QuotaAndLimitsEnabled.Key)
+
+	testCases := []struct {
+		name      string
+		body      string
+		forceDrop bool
+	}{
+		{name: "default", body: `{"roleName": "r1"}`, forceDrop: false},
+		{name: "force false", body: `{"roleName": "r1", "force": false}`, forceDrop: false},
+		{name: "force true", body: `{"roleName": "r1", "force": true}`, forceDrop: true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			mp := mocks.NewMockProxy(t)
+			mp.EXPECT().DropRole(mock.Anything, mock.MatchedBy(func(req *milvuspb.DropRoleRequest) bool {
+				return req.GetRoleName() == "r1" && req.GetForceDrop() == tc.forceDrop
+			})).Return(commonSuccessStatus, nil).Once()
+			testEngine := initHTTPServerV2(mp, false)
+			req := httptest.NewRequest(http.MethodPost, versionalV2(RoleCategory, DropAction), bytes.NewReader([]byte(tc.body)))
+			w := httptest.NewRecorder()
+			testEngine.ServeHTTP(w, req)
+			assert.Equal(t, http.StatusOK, w.Code)
+			returnBody := &ReturnErrMsg{}
+			assert.NoError(t, json.Unmarshal(w.Body.Bytes(), returnBody))
+			assert.EqualValues(t, 0, returnBody.Code)
 		})
 	}
 }
@@ -7324,9 +7451,7 @@ func TestCommitImportJob(t *testing.T) {
 		defer paramtable.Get().Reset(proxy.Params.CommonCfg.AuthorizationEnabled.Key)
 
 		mp := mocks.NewMockProxy(t)
-		mp.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(&internalpb.GetImportProgressResponse{
-			Status: merr.Status(merr.WrapErrPrivilegeNotPermitted("not allowed to access import job")),
-		}, nil).Once()
+		mp.EXPECT().CommitImport(mock.Anything, mock.Anything).Return(merr.Status(merr.WrapErrPrivilegeNotPermitted("not allowed to access import job")), nil).Once()
 		testEngine := initHTTPServerV2(mp, true)
 		req := httptest.NewRequest(http.MethodPost, versionalV2(ImportJobCategory, CommitAction), bytes.NewReader([]byte(`{"jobId": "123"}`)))
 		req.SetBasicAuth("test", "test")
@@ -7340,15 +7465,14 @@ func TestCommitImportJob(t *testing.T) {
 		assert.Nil(t, err)
 		assert.Equal(t, merr.Code(merr.ErrPrivilegeNotPermitted), returnBody.Code)
 		assert.Contains(t, returnBody.Message, "not allowed to access import job")
-		mp.AssertNotCalled(t, "CommitImport", mock.Anything, mock.Anything)
 	})
 
-	t.Run("authorization enabled returns get progress error", func(t *testing.T) {
+	t.Run("authorization enabled returns coordinator error", func(t *testing.T) {
 		paramtable.Get().Save(proxy.Params.CommonCfg.AuthorizationEnabled.Key, "true")
 		defer paramtable.Get().Reset(proxy.Params.CommonCfg.AuthorizationEnabled.Key)
 
 		mp := mocks.NewMockProxy(t)
-		mp.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(nil, merr.ErrImportFailed).Once()
+		mp.EXPECT().CommitImport(mock.Anything, mock.Anything).Return(nil, merr.ErrImportFailed).Once()
 		testEngine := initHTTPServerV2(mp, true)
 		req := httptest.NewRequest(http.MethodPost, versionalV2(ImportJobCategory, CommitAction), bytes.NewReader([]byte(`{"jobId": "123"}`)))
 		req.SetBasicAuth(util.UserRoot, getDefaultRootPassword())
@@ -7361,7 +7485,6 @@ func TestCommitImportJob(t *testing.T) {
 		err := json.Unmarshal(w.Body.Bytes(), returnBody)
 		assert.Nil(t, err)
 		assert.Equal(t, merr.Code(merr.ErrImportFailed), returnBody.Code)
-		mp.AssertNotCalled(t, "CommitImport", mock.Anything, mock.Anything)
 	})
 
 	t.Run("authorization enabled allows root", func(t *testing.T) {
@@ -7369,11 +7492,10 @@ func TestCommitImportJob(t *testing.T) {
 		defer paramtable.Get().Reset(proxy.Params.CommonCfg.AuthorizationEnabled.Key)
 
 		mp := mocks.NewMockProxy(t)
-		mp.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(&internalpb.GetImportProgressResponse{
-			Status:         &StatusSuccess,
-			CollectionName: DefaultCollectionName,
-		}, nil).Once()
-		mp.EXPECT().CommitImport(mock.Anything, mock.Anything).Return(commonSuccessStatus, nil).Once()
+		mp.EXPECT().CommitImport(mock.MatchedBy(func(ctx context.Context) bool {
+			user, err := proxy.GetCurUserFromContext(ctx)
+			return err == nil && user == util.UserRoot
+		}), mock.Anything).Return(commonSuccessStatus, nil).Once()
 		testEngine := initHTTPServerV2(mp, true)
 		req := httptest.NewRequest(http.MethodPost, versionalV2(ImportJobCategory, CommitAction), bytes.NewReader([]byte(`{"jobId": "123"}`)))
 		req.SetBasicAuth(util.UserRoot, getDefaultRootPassword())
@@ -7497,9 +7619,7 @@ func TestAbortImportJob(t *testing.T) {
 		defer paramtable.Get().Reset(proxy.Params.CommonCfg.AuthorizationEnabled.Key)
 
 		mp := mocks.NewMockProxy(t)
-		mp.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(&internalpb.GetImportProgressResponse{
-			Status: merr.Status(merr.WrapErrPrivilegeNotPermitted("not allowed to access import job")),
-		}, nil).Once()
+		mp.EXPECT().AbortImport(mock.Anything, mock.Anything).Return(merr.Status(merr.WrapErrPrivilegeNotPermitted("not allowed to access import job")), nil).Once()
 		testEngine := initHTTPServerV2(mp, true)
 		req := httptest.NewRequest(http.MethodPost, versionalV2(ImportJobCategory, AbortAction), bytes.NewReader([]byte(`{"jobId": "123"}`)))
 		req.SetBasicAuth("test", "test")
@@ -7513,15 +7633,14 @@ func TestAbortImportJob(t *testing.T) {
 		assert.Nil(t, err)
 		assert.Equal(t, merr.Code(merr.ErrPrivilegeNotPermitted), returnBody.Code)
 		assert.Contains(t, returnBody.Message, "not allowed to access import job")
-		mp.AssertNotCalled(t, "AbortImport", mock.Anything, mock.Anything)
 	})
 
-	t.Run("authorization enabled returns get progress error", func(t *testing.T) {
+	t.Run("authorization enabled returns coordinator error", func(t *testing.T) {
 		paramtable.Get().Save(proxy.Params.CommonCfg.AuthorizationEnabled.Key, "true")
 		defer paramtable.Get().Reset(proxy.Params.CommonCfg.AuthorizationEnabled.Key)
 
 		mp := mocks.NewMockProxy(t)
-		mp.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(nil, merr.ErrImportFailed).Once()
+		mp.EXPECT().AbortImport(mock.Anything, mock.Anything).Return(nil, merr.ErrImportFailed).Once()
 		testEngine := initHTTPServerV2(mp, true)
 		req := httptest.NewRequest(http.MethodPost, versionalV2(ImportJobCategory, AbortAction), bytes.NewReader([]byte(`{"jobId": "123"}`)))
 		req.SetBasicAuth(util.UserRoot, getDefaultRootPassword())
@@ -7534,7 +7653,6 @@ func TestAbortImportJob(t *testing.T) {
 		err := json.Unmarshal(w.Body.Bytes(), returnBody)
 		assert.Nil(t, err)
 		assert.Equal(t, merr.Code(merr.ErrImportFailed), returnBody.Code)
-		mp.AssertNotCalled(t, "AbortImport", mock.Anything, mock.Anything)
 	})
 
 	t.Run("authorization enabled allows root", func(t *testing.T) {
@@ -7542,11 +7660,10 @@ func TestAbortImportJob(t *testing.T) {
 		defer paramtable.Get().Reset(proxy.Params.CommonCfg.AuthorizationEnabled.Key)
 
 		mp := mocks.NewMockProxy(t)
-		mp.EXPECT().GetImportProgress(mock.Anything, mock.Anything).Return(&internalpb.GetImportProgressResponse{
-			Status:         &StatusSuccess,
-			CollectionName: DefaultCollectionName,
-		}, nil).Once()
-		mp.EXPECT().AbortImport(mock.Anything, mock.Anything).Return(commonSuccessStatus, nil).Once()
+		mp.EXPECT().AbortImport(mock.MatchedBy(func(ctx context.Context) bool {
+			user, err := proxy.GetCurUserFromContext(ctx)
+			return err == nil && user == util.UserRoot
+		}), mock.Anything).Return(commonSuccessStatus, nil).Once()
 		testEngine := initHTTPServerV2(mp, true)
 		req := httptest.NewRequest(http.MethodPost, versionalV2(ImportJobCategory, AbortAction), bytes.NewReader([]byte(`{"jobId": "123"}`)))
 		req.SetBasicAuth(util.UserRoot, getDefaultRootPassword())

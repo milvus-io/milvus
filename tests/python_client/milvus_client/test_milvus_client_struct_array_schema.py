@@ -409,14 +409,18 @@ class TestMilvusClientStructArraySchemaValidation(StructArrayTestBase):
         self.assert_rows(client, name, model)
 
     @pytest.mark.tags(CaseLabel.L1)
-    @pytest.mark.parametrize("property_name", ["enable_match", "enable_analyzer"])
+    @pytest.mark.parametrize(
+        "analyzer,match,accepted",
+        [(True, True, True), (True, False, True), (False, True, False), (False, False, True)],
+    )
     @pytest.mark.parametrize("entrance", ["create", "add"])
-    def test_struct_text_features_rejected_with_false_control(self, property_name, entrance):
-        """
-        target: reject text-match/analyzer features on struct children at Create and Add
-        method: alter a valid wire schema after SDK serialization and retry with explicit false
-        expected: specific server rejection, unchanged collection state and successful false control
-        """
+    def test_struct_varchar_text_options(self, analyzer, match, accepted, entrance):
+        """Create and Add both require an analyzer when text matching is enabled."""
+
+        def set_options(field):
+            field.type_params.add(key="enable_analyzer", value=str(analyzer).lower())
+            field.type_params.add(key="enable_match", value=str(match).lower())
+
         client = self._client()
         if entrance == "add":
             name, schema = self.create_struct_collection(client, nullable_children())
@@ -431,13 +435,14 @@ class TestMilvusClientStructArraySchemaValidation(StructArrayTestBase):
             )
             request = Prepare.alter_collection_schema_request(name, field_schema=field)
             field = request.action.add_request.field_infos[0].field_schema
-            field.type_params.add(key=property_name, value="true")
+            set_options(field)
             status = client._get_connection()._stub.AlterCollectionSchema(request, timeout=30).alter_status
-            assert status.code == 1100 and property_name in status.reason, status
-            assert client.describe_collection(name) == before
-            self.assert_rows(client, name, model)
-            field.type_params[-1].value = "false"
-            check_status(client._get_connection()._stub.AlterCollectionSchema(request, timeout=30).alter_status)
+            if not accepted:
+                assert status.code == 1100 and "enable_match" in status.reason, status
+                assert client.describe_collection(name) == before
+                self.assert_rows(client, name, model)
+                return
+            check_status(status)
             for row in model.values():
                 for element in row["clips"] or []:
                     element["text"] = None
@@ -461,16 +466,16 @@ class TestMilvusClientStructArraySchemaValidation(StructArrayTestBase):
             request = Prepare.create_collection_request(name, schema)
             wire = schema_pb2.CollectionSchema.FromString(request.schema)
             field = wire.struct_array_fields[0].fields[0]
-            field.type_params.add(key=property_name, value="true")
+            set_options(field)
             request.schema = wire.SerializeToString()
             try:
                 status = client._get_connection()._stub.CreateCollection(request, timeout=30)
-                assert status.code == 1100 and property_name in status.reason, status
-                assert not client.has_collection(name)
-                field.type_params[-1].value = "false"
-                request.schema = wire.SerializeToString()
-                check_status(client._get_connection()._stub.CreateCollection(request, timeout=30))
-                assert client.has_collection(name)
+                if accepted:
+                    check_status(status)
+                    assert client.has_collection(name)
+                else:
+                    assert status.code == 1100 and "enable_match" in status.reason, status
+                    assert not client.has_collection(name)
             finally:
                 client.drop_collection(name)
 

@@ -3,6 +3,7 @@ package queryclient
 import (
 	"context"
 	"sync"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
@@ -10,11 +11,13 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	queryreducestream "github.com/milvus-io/milvus/internal/util/queryutil/reduce_stream"
 	searchreducestream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/views/queryclient/resolver"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -94,6 +97,8 @@ type LegacyQueryRequest struct {
 	// Plans binds an internal requery to the original Search attempt. Non-nil
 	// (including empty) never resolves a new schema, view or MVCC.
 	Plans []ShardPlan
+	// Candidate reads preserve each shard's planned predicate and TTL.
+	PercentileCandidates bool
 }
 
 type LegacyQueryResult struct {
@@ -180,13 +185,9 @@ func (c *legacyClient) MaxRetries() int {
 
 func (c *legacyClient) Search(ctx context.Context, req *LegacySearchRequest) (result *LegacySearchResult, err error) {
 	defer func() { err = ToMilvusError(err) }()
-	// Adaptive attempts buffer results until a winner is selected. Streaming
-	// does not yet implement the same selection and feedback lifecycle.
 	if req.AllowStreaming {
-		cfg := c.shardClient.replicaSelectionConfig()
-		if !cfg.LatencyWeighted && !cfg.HedgeEnabled {
-			return c.searchStream(ctx, req, req.ReduceStreamChunkBytes)
-		}
+		c.shardClient.selection.maybeCleanup(time.Now())
+		return c.searchStream(ctx, req, req.ReduceStreamChunkBytes)
 	}
 
 	vchannels, err := c.shardResolver.ResolveVChannels(ctx, req.Req.CollectionID)
@@ -347,10 +348,8 @@ func (c *legacyClient) Query(ctx context.Context, req *LegacyQueryRequest) (resu
 		return c.queryRetainedPlans(ctx, req)
 	}
 	if req.AllowStreaming {
-		cfg := c.shardClient.replicaSelectionConfig()
-		if !cfg.LatencyWeighted && !cfg.HedgeEnabled {
-			return c.queryStream(ctx, req, req.ReduceStreamChunkBytes)
-		}
+		c.shardClient.selection.maybeCleanup(time.Now())
+		return c.queryStream(ctx, req, req.ReduceStreamChunkBytes)
 	}
 	vchannels, err := c.shardResolver.ResolveVChannels(ctx, req.Req.CollectionID)
 	if err != nil {
@@ -507,21 +506,34 @@ func (c *legacyQueryCollector) Finish() (*internalpb.RetrieveResults, error) {
 // Requery failure aborts the whole parent operation. Retrying Phase 1 here would
 // mix its old reduced search results with a new schema or data snapshot.
 func (c *legacyClient) queryRetainedPlans(ctx context.Context, req *LegacyQueryRequest) (*LegacyQueryResult, error) {
+	bases := make([]*internalpb.RetrieveRequest, len(req.Plans))
+	for i, plan := range req.Plans {
+		if len(plan.WorkNodes) == 0 {
+			continue
+		}
+		base, err := req.retainedRequest(plan)
+		if err != nil {
+			return nil, err
+		}
+		bases[i] = base
+	}
 	collector := newLegacyQueryCollector()
 	group, groupCtx := errgroup.WithContext(ctx)
-	for _, plan := range req.Plans {
+	for i, plan := range req.Plans {
+		base := bases[i]
+		executionCtx := contextutil.WithQueryWALReplica(groupCtx, plan.walReplica)
 		for _, node := range plan.WorkNodes {
 			group.Go(func() error {
-				request := proto.Clone(req.Req).(*internalpb.RetrieveRequest)
+				request := proto.Clone(base).(*internalpb.RetrieveRequest)
 				request.MvccTimestamp = legacyMVCCForNode(plan.Mvcc, node)
-				response, err := c.shardClient.queryServiceClient.QueryOnView(groupCtx, node, &viewpb.QueryOnViewRequest{
+				response, err := c.shardClient.queryServiceClient.QueryOnView(executionCtx, node, &viewpb.QueryOnViewRequest{
 					SegmentSelection: qviews.WorkNodeSelection(&viewpb.QueryPlan{WorkNodes: plan.Selections}, node).GetSegmentSelection(),
 					LegacyReq:        request, ShardId: plan.ShardID.IntoProto(), Version: plan.Version, Mvcc: plan.Mvcc,
 				})
 				if err != nil {
 					return err
 				}
-				if isEmptySuccessfulQueryResponse(response) {
+				if !request.GetCollectQueryReadUsage() && isEmptySuccessfulQueryResponse(response) {
 					return nil
 				}
 				return collector.Add(plan.ShardID, response)
@@ -536,4 +548,33 @@ func (c *legacyClient) queryRetainedPlans(ctx context.Context, req *LegacyQueryR
 		return nil, err
 	}
 	return &LegacyQueryResult{Results: results, Plans: req.Plans}, nil
+}
+
+// Prepare the worker payload before dispatch so a failed decode cannot leave
+// workers from another shard running. Search refills already contain a PK plan.
+func (req *LegacyQueryRequest) retainedRequest(plan ShardPlan) (*internalpb.RetrieveRequest, error) {
+	if !req.PercentileCandidates {
+		return req.Req, nil
+	}
+	if plan.plannedRetrieve == nil {
+		return nil, merr.WrapErrServiceInternalMsg("missing planned percentile request")
+	}
+	base := proto.Clone(plan.plannedRetrieve).(*internalpb.RetrieveRequest)
+	expr := &planpb.PlanNode{}
+	if err := proto.Unmarshal(base.SerializedExprPlan, expr); err != nil {
+		return nil, merr.Wrap(err, "decode retained percentile plan")
+	}
+	query := expr.GetQuery()
+	query.Aggregates = req.Req.Aggregates
+	query.OrderByFields = nil
+	query.Limit = -1
+	payload, err := proto.Marshal(expr)
+	if err != nil {
+		return nil, err
+	}
+	base.SerializedExprPlan = payload
+	base.Aggregates = query.Aggregates
+	base.OrderByFields = nil
+	base.Limit = -1
+	return base, nil
 }

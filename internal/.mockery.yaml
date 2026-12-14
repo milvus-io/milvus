@@ -10,17 +10,12 @@ packages:
     interfaces:
       WALAccesser:
       ReplicateService:
-      Utility:
       Broadcast:
       Local:
       Scanner:
   github.com/milvus-io/milvus/internal/rootcoord/tombstone:
     interfaces:
       TombstoneSweeper:
-  github.com/milvus-io/milvus/internal/pkindex/engine:
-    interfaces:
-      RW:
-      Lifecycle:
   github.com/milvus-io/milvus/internal/datacoord/pkindex/client:
     interfaces:
       Client:
@@ -31,16 +26,11 @@ packages:
     interfaces:
       Broadcaster:
       BroadcastAPI:
-      AppendOperator:
-      Watcher:
   github.com/milvus-io/milvus/internal/streamingcoord/client:
     interfaces:
       Client:
       BroadcastService:
       AssignmentService:
-  github.com/milvus-io/milvus/internal/streamingcoord/client/broadcast:
-    interfaces:
-      Watcher:
   github.com/milvus-io/milvus/internal/streamingnode/client/manager:
     interfaces:
       ManagerClient:
@@ -58,16 +48,12 @@ packages:
       Consumer:
   github.com/milvus-io/milvus/internal/streamingnode/server/wal:
     interfaces:
-      OpenerBuilder:
       Opener:
       Scanner:
       WAL:
   github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors:
     interfaces:
-      Interceptor:
       InterceptorWithReady:
-      InterceptorWithMetrics:
-      InterceptorBuilder:
   github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/replicate/replicates:
     interfaces:
       ReplicatesManager:
@@ -95,7 +81,6 @@ packages:
       Manager:
   github.com/milvus-io/milvus/internal/metastore:
     interfaces:
-      ReplicationCatalog:
       StreamingCoordCataLog:
       StreamingNodeCataLog:
   github.com/milvus-io/milvus/internal/util/segcore:
@@ -107,7 +92,6 @@ packages:
   github.com/milvus-io/milvus/internal/util/streamingutil/service/discoverer:
     interfaces:
       Discoverer:
-      AssignmentDiscoverWatcher:
   github.com/milvus-io/milvus/internal/util/streamingutil/service/lazygrpc:
     interfaces:
       Service:
@@ -121,9 +105,6 @@ packages:
   github.com/milvus-io/milvus/internal/util/pipeline:
     interfaces:
       LastestMVCCTimeTickGetter:
-  github.com/milvus-io/milvus/internal/flushcommon/util:
-    interfaces:
-      MsgHandler:
   google.golang.org/grpc/resolver:
     interfaces:
       ClientConn:

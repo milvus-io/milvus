@@ -104,7 +104,7 @@ func TestOracleConcurrentInsertDoesNotInvalidateRefresh(t *testing.T) {
 	resources := []*datapb.StreamingNodeBM25Resource{resource(20, 2)}
 	mockViewResources(t, r, &version, &resources)
 	r.barrier = func(ctx context.Context) error {
-		r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: bm25Insert(t, 21, 6)})
+		require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: bm25Insert(t, 21, 6)}))
 		return nil
 	}
 	require.NoError(t, r.PrepareDataVersion(context.Background(), version))
@@ -116,7 +116,7 @@ func TestOracleConcurrentInsertDoesNotInvalidateRefresh(t *testing.T) {
 func TestOracleWaitsForSealBeforeCompactionHandoff(t *testing.T) {
 	r, resource := newTestOracle(t)
 	ctx := context.Background()
-	r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: bm25Insert(t, 20, 2)})
+	require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: bm25Insert(t, 20, 2)}))
 	r.growingStore.markFlushed(20)
 	version := qviews.DataVersion{StreamingVersion: 11, CompactVersion: 1}
 	resources := []*datapb.StreamingNodeBM25Resource{resource(30, 2)}
@@ -169,7 +169,7 @@ func TestOracleRefreshOnlyFetchesRequestedView(t *testing.T) {
 	}).Build()
 	defer patch.UnPatch()
 	defer r.Close()
-	r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{SegmentSealed: &walview.SegmentSealedEvent{SegmentID: 20, SealedAtDataVersion: qviews.DataVersion{StreamingVersion: 12}}})
+	require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{SegmentSealed: &walview.SegmentSealedEvent{SegmentID: 20, SealedAtDataVersion: qviews.DataVersion{StreamingVersion: 12}}}))
 	require.Equal(t, int32(0), calls.Load())
 	require.ErrorIs(t, r.PrepareDataVersion(ctx, target), context.DeadlineExceeded)
 	require.NoError(t, r.PrepareDataVersion(ctx, target))
@@ -255,11 +255,11 @@ func TestOracleRefreshRejectsPartialDeltaAndCancelledBarrier(t *testing.T) {
 func TestOracleManualFlushWaitsForFinalCommit(t *testing.T) {
 	r, resource := newTestOracle(t)
 	ctx := context.Background()
-	r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: bm25Insert(t, 20, 2)})
+	require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: bm25Insert(t, 20, 2)}))
 	r.growingStore.registerSegment(21, 10, 200)
 	r.growingStore.registerSegment(22, 10, 100)
 	flushed := message.NewManualFlushMessageBuilderV2().WithVChannel("v1").WithHeader(&message.ManualFlushMessageHeader{}).WithBody(&message.ManualFlushMessageBody{}).MustBuildMutable().WithTimeTick(200).WithLastConfirmedUseMessageID().IntoImmutableMessage(rmq.NewRmqID(200))
-	r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: flushed})
+	require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: flushed}))
 	require.NotContains(t, r.growingStore.segments, int64(22), "empty segments do not publish a sealed DataVersion")
 	require.True(t, r.growingStore.segments[20].flushed)
 	require.False(t, r.growingStore.segments[21].flushed)
@@ -286,7 +286,7 @@ func TestOraclePreservesResolvedEmptyPartitionScope(t *testing.T) {
 			expected = 1
 		}
 		require.Equal(t, expected, r.currentStats[102].NumRow())
-		r.ApplyLiveEvent(context.Background(), walview.VChannelResourceEvent{Message: bm25Insert(t, 30, 2)})
+		require.NoError(t, r.ApplyLiveEvent(context.Background(), walview.VChannelResourceEvent{Message: bm25Insert(t, 30, 2)}))
 		// bm25Insert uses partition 10.
 		require.Equal(t, expected*2, r.currentStats[102].NumRow())
 		version := qviews.DataVersion{StreamingVersion: 11}
@@ -309,16 +309,16 @@ func TestLazyOracleWaitsForCompactedGrowingFinalCommit(t *testing.T) {
 	}, nil, true)
 	require.NoError(t, err)
 	defer r.Close()
-	r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: bm25Insert(t, 20, 2)})
+	require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{Message: bm25Insert(t, 20, 2)}))
 	r.growingStore.markFlushed(20)
 	resources := []*datapb.StreamingNodeBM25Resource{resource(30, 2)}
 	mockViewResources(t, r, &version, &resources)
 	_, _, err = r.BuildIDF(ctx, version, 102, nil)
 	require.Error(t, err)
 	require.Nil(t, r.currentStats)
-	r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{SegmentSealed: &walview.SegmentSealedEvent{
+	require.NoError(t, r.ApplyLiveEvent(ctx, walview.VChannelResourceEvent{SegmentSealed: &walview.SegmentSealedEvent{
 		SegmentID: 20, SealedAtDataVersion: qviews.DataVersion{StreamingVersion: 11},
-	}})
+	}}))
 	_, avg, err := r.BuildIDF(ctx, version, 102, nil)
 	require.NoError(t, err)
 	require.Equal(t, float64(2), avg)

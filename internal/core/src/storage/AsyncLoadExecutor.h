@@ -16,10 +16,15 @@
 
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include "folly/Executor.h"
-#include "pb/common.pb.h"
 
 namespace milvus::storage {
+
+// Process-wide pool for coroutine roots; window work uses bindings from LoadScheduling.
+[[nodiscard]] folly::Executor::KeepAlive<>
+GetDefaultAsyncLoadExecutor();
 
 // Configures workers without creating an unused executor. Positive values only.
 // Resizes the existing pool in place; call from a configuration thread because
@@ -31,11 +36,8 @@ SetAsyncLoadThreadPoolSize(int threads);
 [[nodiscard]] int
 GetAsyncLoadThreadPoolSize();
 
-// Returns a priority-aware keep-alive for the supplied executor, or for the
-// process-wide async-load executor when executor is empty.
-// Default Linux workers use nice 19 independently of their HIGH/LOW task queue.
-[[nodiscard]] folly::Executor::KeepAlive<>
-ResolveAsyncLoadExecutor(folly::Executor::KeepAlive<> executor,
-                         milvus::proto::common::LoadPriority load_priority);
+// Updates only the existing default pool; used by the shared weight setter.
+void
+SetAsyncLoadExecutorWeights(std::array<size_t, 3> weights);
 
 }  // namespace milvus::storage

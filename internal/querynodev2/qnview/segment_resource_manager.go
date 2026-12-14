@@ -383,6 +383,7 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 				if !b.refreshSnapshot {
 					snapshot.LoadInfo = proto.Clone(snapshot.LoadInfo).(*querypb.SegmentLoadInfo)
 					snapshot.ManifestIndexes = typeutil.Clone(snapshot.ManifestIndexes)
+					snapshot.LiveIndexIDs = maps.Clone(snapshot.LiveIndexIDs)
 					r.snapshot = &snapshot
 					if b.manifest == 0 {
 						b.snapshot = r.snapshot
@@ -459,12 +460,12 @@ func (r *segmentResource) reconcile(schedulerCtx context.Context) error {
 	}
 }
 
-// Complete compatible reads are published before selecting another operation.
-// Choose the highest-priority eligible binding; periodically use the rotating
-// cursor to preserve progress for lower priorities. Blocked bindings do not compete.
-func (r *segmentResource) nextBindingLocked() (*segmentBinding, time.Time) {
+// Publish compatible reads once both preparation and catch-up are complete.
+func (r *segmentResource) publishReadyLocked() {
+	if r.closing {
+		return
+	}
 	m := r.manager
-	var retryAt time.Time
 	for _, b := range r.bindings {
 		if b.view.collection == nil || b.view.buffer == nil || b.view.failed {
 			continue
@@ -490,6 +491,15 @@ func (r *segmentResource) nextBindingLocked() (*segmentBinding, time.Time) {
 			}
 		}
 	}
+}
+
+// Complete compatible reads are published before selecting another operation.
+// Choose the highest-priority eligible binding; periodically use the rotating
+// cursor to preserve progress for lower priorities. Blocked bindings do not compete.
+func (r *segmentResource) nextBindingLocked() (*segmentBinding, time.Time) {
+	r.publishReadyLocked()
+	m := r.manager
+	var retryAt time.Time
 	selected := -1
 	for n := 0; n < len(r.bindings); n++ {
 		i := (r.cursor + n) % len(r.bindings)
@@ -544,7 +554,8 @@ func readMatchesBinding(read *preparedSegmentRead, b *segmentBinding) bool {
 	if b.manifest == 0 {
 		if read.snapshot == nil || b.snapshot == nil ||
 			!proto.Equal(read.snapshot.LoadInfo, b.snapshot.LoadInfo) ||
-			!proto.Equal(read.snapshot.ManifestIndexes, b.snapshot.ManifestIndexes) {
+			!proto.Equal(read.snapshot.ManifestIndexes, b.snapshot.ManifestIndexes) ||
+			!maps.Equal(read.snapshot.LiveIndexIDs, b.snapshot.LiveIndexIDs) {
 			return false
 		}
 	}
@@ -597,6 +608,9 @@ func (r *segmentResource) prepare(ctx context.Context, b *segmentBinding, collec
 	}
 	selected := make(map[int64]*indexpb.IndexInfo, len(collection.IndexInfos()))
 	for _, index := range collection.IndexInfos() {
+		if snapshot.ManifestIndexes != nil && !snapshot.LiveIndexIDs.Contain(index.GetIndexID()) {
+			continue
+		}
 		selected[index.GetIndexID()] = index
 	}
 	if snapshot.ManifestIndexes != nil {
@@ -695,21 +709,32 @@ func (r *segmentResource) catchup(base *segmentBase) {
 		err = reg.WaitCatchup(base.ctx)
 	}
 	m := r.manager
-	m.mu.Lock()
-	base.registration, base.catchupErr = reg, err
-	base.caughtUp, base.catchupRunning = err == nil, false
-	r.wakeLocked()
-	m.mu.Unlock()
 	if err == nil {
+		// OnFailure can replay a terminal error before returning.
 		reg.OnFailure(func(err error) {
 			m.mu.Lock()
 			if base.ctx.Err() == nil {
 				base.catchupErr = err
-				r.wakeLocked()
+				if !base.catchupRunning {
+					r.wakeLocked()
+				}
 			}
 			m.mu.Unlock()
 		})
 	}
+	m.mu.Lock()
+	base.registration = reg
+	if err != nil {
+		base.catchupErr = err
+	}
+	base.caughtUp = base.catchupErr == nil && base.ctx.Err() == nil
+	base.catchupRunning = false
+	if base.caughtUp {
+		// Catch-up can publish an already prepared read without waiting for a worker.
+		r.publishReadyLocked()
+	}
+	r.wakeLocked()
+	m.mu.Unlock()
 }
 
 // closeLocked closes a resource nothing binds or queries any more. It does not

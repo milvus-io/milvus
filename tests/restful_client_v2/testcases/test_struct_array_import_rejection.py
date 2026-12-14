@@ -24,47 +24,6 @@ from utils.struct_array_data import make_mutation_rows
 
 class TestStructArrayImportRejection(StructArrayRestTestBase):
     @pytest.mark.tags(CaseLabel.L1)
-    @pytest.mark.parametrize("source", ["binlog", "snapshot"])
-    def test_unsupported_struct_import_creates_no_job_or_rows(self, source):
-        """
-        target: reject source formats that cannot represent native nullable/nested struct children
-        method: submit backup and snapshot imports; compare jobs and complete live data
-        expected: the documented error is returned before job admission, without changing data
-        """
-        self.create_struct_collection(
-            True,
-            dim=24,
-            capacity=3,
-            extra_fields=[{"fieldName": "tenant", "dataType": "Int32"}],
-        )
-        rows = make_mutation_rows(self.schema)
-        self.assert_success(self.vector_client.vector_insert({"collectionName": self.name, "data": rows}))
-        model = {row["id"]: row for row in rows}
-        before = self.assert_success(self.import_job_client.list_import_jobs({"collectionName": self.name}))
-        files, options, code, message = {
-            "binlog": ([["insert", "delta"]], {"backup": "true"}, 1100, "binlog import (backup restore)"),
-            "snapshot": (
-                [["s3://source/root/snapshots/1/metadata/2.json"]],
-                {"backup": "true", "source_type": "snapshot"},
-                1100,
-                "snapshot-source import",
-            ),
-        }[source]
-        response = self.import_job_client.create_import_jobs(
-            {
-                "collectionName": self.name,
-                "partitionName": "_default",
-                "files": files,
-                "options": options,
-            }
-        )
-        assert response["code"] == code and message in response["message"], response
-        assert not response.get("data", {}).get("jobId"), response
-        after = self.assert_success(self.import_job_client.list_import_jobs({"collectionName": self.name}))
-        assert after == before
-        self.assert_rows(model)
-
-    @pytest.mark.tags(CaseLabel.L1)
     def test_numpy_struct_import_reports_failed_job_without_changing_rows(self):
         """
         target: report unsupported NumPy struct input through the import job

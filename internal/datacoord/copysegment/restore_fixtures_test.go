@@ -33,6 +33,10 @@ func (*restoreSnapshotSource) UnpinSnapshot(context.Context, int64) (int64, stri
 	panic("UnpinSnapshot must be patched")
 }
 
+func (*restoreSnapshotSource) IsPinActive(int64) bool {
+	panic("IsPinActive must be patched")
+}
+
 type restoreCollectionTarget struct{}
 
 func (*restoreCollectionTarget) IsCollectionDropped(context.Context, int64) (bool, error) {

@@ -105,7 +105,7 @@ TEST(SparseVortexFileSystemTest, DisjointWritesPreserveCachedReads) {
 }
 
 bool
-IsScanRowValid(const ChunkedColumnInterface::ScanBatch& batch, int64_t offset) {
+IsScanRowValid(const ColumnInterface::ScanBatch& batch, int64_t offset) {
     return !batch.validity || batch.validity[offset];
 }
 
@@ -302,8 +302,8 @@ WriteVortexBatches(
 
 std::vector<int32_t>
 CollectIntScanValues(VortexColumn& column, int64_t start, int64_t length) {
-    auto options = ChunkedColumnInterface::ScanOptions::ForData(
-        start, ChunkedColumnInterface::TargetType::Int32);
+    auto options = ColumnInterface::ScanOptions::ForData(
+        start, ColumnInterface::TargetType::Int32);
 
     auto result = column.Scan(nullptr, options);
     EXPECT_NE(result, nullptr);
@@ -314,11 +314,10 @@ CollectIntScanValues(VortexColumn& column, int64_t start, int64_t length) {
 
     int64_t processed = 0;
     while (processed < length) {
-        ChunkedColumnInterface::ScanBatch batch;
-        EXPECT_TRUE(
-            result->Next(length - processed,
-                         ChunkedColumnInterface::ScanReadMode::DataAndValidity,
-                         &batch));
+        ColumnInterface::ScanBatch batch;
+        EXPECT_TRUE(result->Next(length - processed,
+                                 ColumnInterface::ScanReadMode::DataAndValidity,
+                                 &batch));
         const auto* data = batch.values.data_as<int32_t>();
         values.insert(values.end(), data, data + batch.size);
         processed += batch.size;
@@ -328,8 +327,8 @@ CollectIntScanValues(VortexColumn& column, int64_t start, int64_t length) {
 
 std::vector<std::string>
 CollectStringScanValues(VortexColumn& column, int64_t start, int64_t length) {
-    auto options = ChunkedColumnInterface::ScanOptions::ForData(
-        start, ChunkedColumnInterface::TargetType::StringView);
+    auto options = ColumnInterface::ScanOptions::ForData(
+        start, ColumnInterface::TargetType::StringView);
 
     auto result = column.Scan(nullptr, options);
     EXPECT_NE(result, nullptr);
@@ -340,11 +339,10 @@ CollectStringScanValues(VortexColumn& column, int64_t start, int64_t length) {
 
     int64_t processed = 0;
     while (processed < length) {
-        ChunkedColumnInterface::ScanBatch batch;
-        EXPECT_TRUE(
-            result->Next(length - processed,
-                         ChunkedColumnInterface::ScanReadMode::DataAndValidity,
-                         &batch));
+        ColumnInterface::ScanBatch batch;
+        EXPECT_TRUE(result->Next(length - processed,
+                                 ColumnInterface::ScanReadMode::DataAndValidity,
+                                 &batch));
         const auto* data = batch.values.data_as<std::string_view>();
         for (int64_t i = 0; i < batch.size; ++i) {
             values.emplace_back(data[i]);
@@ -356,7 +354,7 @@ CollectStringScanValues(VortexColumn& column, int64_t start, int64_t length) {
 
 std::vector<int64_t>
 CollectFilteredRowIdPayload(VortexColumn& column,
-                            const ChunkedColumnInterface::ScanOptions& options,
+                            const ColumnInterface::ScanOptions& options,
                             int64_t length) {
     auto result = column.Scan(nullptr, options);
     EXPECT_NE(result, nullptr);
@@ -365,9 +363,9 @@ CollectFilteredRowIdPayload(VortexColumn& column,
         return row_ids;
     }
 
-    ChunkedColumnInterface::ScanBatch batch;
+    ColumnInterface::ScanBatch batch;
     EXPECT_TRUE(result->Next(
-        length, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        length, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
     EXPECT_TRUE(batch.values.empty());
     EXPECT_EQ(batch.size, static_cast<int64_t>(batch.row_ids.size()));
     for (size_t i = 0; i < batch.row_ids.size(); ++i) {
@@ -409,17 +407,17 @@ IsVortexStringPushdownType(DataType type) {
 void
 CheckNullableFilteredScanReturnsValidity(VortexColumn& column, DataType type) {
     const auto value = StringValue(ExpectedString(type, 8));
-    auto options = ChunkedColumnInterface::ScanOptions::ForUnary(
+    auto options = ColumnInterface::ScanOptions::ForUnary(
         0, proto::plan::OpType::Equal, value);
     EXPECT_TRUE(column.SupportsScanPushdown(options));
     auto scan_result = column.Scan(nullptr, options);
     ASSERT_NE(scan_result, nullptr);
 
     std::vector<int64_t> row_ids;
-    ChunkedColumnInterface::ScanBatch scan_batch;
+    ColumnInterface::ScanBatch scan_batch;
     ASSERT_TRUE(
         scan_result->Next(kNullableRows,
-                          ChunkedColumnInterface::ScanReadMode::DataAndValidity,
+                          ColumnInterface::ScanReadMode::DataAndValidity,
                           &scan_batch));
     EXPECT_TRUE(scan_batch.values.empty());
     EXPECT_EQ(scan_batch.size, static_cast<int64_t>(scan_batch.row_ids.size()));
@@ -436,7 +434,7 @@ CheckNullableFilteredScanReturnsValidity(VortexColumn& column, DataType type) {
     }
     EXPECT_EQ(row_ids, (std::vector<int64_t>{1, 5, 8, 9, 13}));
 
-    auto offset_options = ChunkedColumnInterface::ScanOptions::ForUnary(
+    auto offset_options = ColumnInterface::ScanOptions::ForUnary(
         3, proto::plan::OpType::Equal, value);
     EXPECT_EQ(CollectFilteredRowIdPayload(column, offset_options, 10),
               (std::vector<int64_t>{5, 8, 9}));
@@ -750,33 +748,33 @@ WriteNullableVortexFile(const std::string& path,
     return info;
 }
 
-ChunkedColumnInterface::TargetType
+ColumnInterface::TargetType
 TargetTypeForDataType(DataType type) {
     switch (type) {
         case DataType::BOOL:
-            return ChunkedColumnInterface::TargetType::Bool;
+            return ColumnInterface::TargetType::Bool;
         case DataType::INT8:
-            return ChunkedColumnInterface::TargetType::Int8;
+            return ColumnInterface::TargetType::Int8;
         case DataType::INT16:
-            return ChunkedColumnInterface::TargetType::Int16;
+            return ColumnInterface::TargetType::Int16;
         case DataType::INT32:
-            return ChunkedColumnInterface::TargetType::Int32;
+            return ColumnInterface::TargetType::Int32;
         case DataType::INT64:
         case DataType::TIMESTAMPTZ:
-            return ChunkedColumnInterface::TargetType::Int64;
+            return ColumnInterface::TargetType::Int64;
         case DataType::FLOAT:
-            return ChunkedColumnInterface::TargetType::Float;
+            return ColumnInterface::TargetType::Float;
         case DataType::DOUBLE:
-            return ChunkedColumnInterface::TargetType::Double;
+            return ColumnInterface::TargetType::Double;
         case DataType::JSON:
-            return ChunkedColumnInterface::TargetType::Json;
+            return ColumnInterface::TargetType::Json;
         case DataType::STRING:
         case DataType::VARCHAR:
         case DataType::TEXT:
         case DataType::GEOMETRY:
-            return ChunkedColumnInterface::TargetType::StringView;
+            return ColumnInterface::TargetType::StringView;
         case DataType::ARRAY:
-            return ChunkedColumnInterface::TargetType::ArrayView;
+            return ColumnInterface::TargetType::ArrayView;
         default:
             ThrowInfo(DataTypeInvalid,
                       "unsupported test data type {}",
@@ -815,18 +813,17 @@ MakeNullableColumn(
 
 void
 CheckNoDataScan(VortexColumn& column) {
-    auto options = ChunkedColumnInterface::ScanOptions::ForData(
-        0, ChunkedColumnInterface::TargetType::None);
+    auto options = ColumnInterface::ScanOptions::ForData(
+        0, ColumnInterface::TargetType::None);
 
     auto result = column.Scan(nullptr, options);
     ASSERT_NE(result, nullptr);
     int64_t seen = 0;
     while (seen < kNullableRows) {
-        ChunkedColumnInterface::ScanBatch batch;
-        ASSERT_TRUE(
-            result->Next(kNullableRows - seen,
-                         ChunkedColumnInterface::ScanReadMode::ValidityOnly,
-                         &batch));
+        ColumnInterface::ScanBatch batch;
+        ASSERT_TRUE(result->Next(kNullableRows - seen,
+                                 ColumnInterface::ScanReadMode::ValidityOnly,
+                                 &batch));
         EXPECT_TRUE(batch.values.empty());
         for (int64_t i = 0; i < batch.size; ++i) {
             const auto row = batch.row_id_start + i;
@@ -838,14 +835,12 @@ CheckNoDataScan(VortexColumn& column) {
 
     auto all_valid_cursor =
         column.Scan(nullptr,
-                    ChunkedColumnInterface::ScanOptions::ForData(
-                        2, ChunkedColumnInterface::TargetType::None));
+                    ColumnInterface::ScanOptions::ForData(
+                        2, ColumnInterface::TargetType::None));
     ASSERT_NE(all_valid_cursor, nullptr);
-    ChunkedColumnInterface::ScanBatch all_valid_batch;
+    ColumnInterface::ScanBatch all_valid_batch;
     ASSERT_TRUE(all_valid_cursor->Next(
-        1,
-        ChunkedColumnInterface::ScanReadMode::ValidityOnly,
-        &all_valid_batch));
+        1, ColumnInterface::ScanReadMode::ValidityOnly, &all_valid_batch));
     EXPECT_TRUE(all_valid_batch.values.empty());
     EXPECT_FALSE(all_valid_batch.validity);
     EXPECT_TRUE(IsScanRowValid(all_valid_batch, 0));
@@ -867,8 +862,7 @@ CheckApplyValidDataInChunk(VortexColumn& column) {
 
 template <typename T>
 void
-CheckFixedWidthBatch(DataType type,
-                     const ChunkedColumnInterface::ScanBatch& batch) {
+CheckFixedWidthBatch(DataType type, const ColumnInterface::ScanBatch& batch) {
     const auto* values = batch.values.data_as<T>();
     for (int64_t i = 0; i < batch.size; ++i) {
         const auto row = batch.row_id_start + i;
@@ -899,8 +893,7 @@ CheckFixedWidthBatch(DataType type,
 }
 
 void
-CheckStringLikeBatch(DataType type,
-                     const ChunkedColumnInterface::ScanBatch& batch) {
+CheckStringLikeBatch(DataType type, const ColumnInterface::ScanBatch& batch) {
     if (type == DataType::JSON) {
         const auto* values = batch.values.data_as<Json>();
         for (int64_t i = 0; i < batch.size; ++i) {
@@ -926,7 +919,7 @@ CheckStringLikeBatch(DataType type,
 }
 
 void
-CheckArrayBatch(const ChunkedColumnInterface::ScanBatch& batch) {
+CheckArrayBatch(const ColumnInterface::ScanBatch& batch) {
     const auto* values = batch.values.data_as<ArrayView>();
     for (int64_t i = 0; i < batch.size; ++i) {
         const auto row = batch.row_id_start + i;
@@ -948,19 +941,18 @@ CheckArrayBatch(const ChunkedColumnInterface::ScanBatch& batch) {
 
 void
 CheckDataScan(VortexColumn& column, DataType type) {
-    auto options = ChunkedColumnInterface::ScanOptions::ForData(
-        0, TargetTypeForDataType(type));
+    auto options =
+        ColumnInterface::ScanOptions::ForData(0, TargetTypeForDataType(type));
 
     auto result = column.Scan(nullptr, options);
     ASSERT_NE(result, nullptr);
 
     int64_t seen = 0;
     while (seen < kNullableRows) {
-        ChunkedColumnInterface::ScanBatch batch;
-        ASSERT_TRUE(
-            result->Next(kNullableRows - seen,
-                         ChunkedColumnInterface::ScanReadMode::DataAndValidity,
-                         &batch));
+        ColumnInterface::ScanBatch batch;
+        ASSERT_TRUE(result->Next(kNullableRows - seen,
+                                 ColumnInterface::ScanReadMode::DataAndValidity,
+                                 &batch));
         ASSERT_GT(batch.size, 0);
         EXPECT_TRUE(batch.row_ids.empty());
         switch (type) {
@@ -1007,18 +999,18 @@ CheckDataScan(VortexColumn& column, DataType type) {
         auto skip_file = std::make_shared<const detail::ColumnFilter>(
             detail::ColumnFilter::MetricsSource::PreloadedStatistics,
             [](int64_t cell_id) { return cell_id == 0; });
-        auto filtered_options = ChunkedColumnInterface::ScanOptions::ForData(
+        auto filtered_options = ColumnInterface::ScanOptions::ForData(
             0, TargetTypeForDataType(type));
         filtered_options.filter = std::move(skip_file);
         auto filtered = column.Scan(nullptr, filtered_options);
         ASSERT_NE(filtered, nullptr);
         int64_t filtered_seen = 0;
         while (filtered_seen < kNullableRows) {
-            ChunkedColumnInterface::ScanBatch batch;
-            ASSERT_TRUE(filtered->Next(
-                kNullableRows - filtered_seen,
-                ChunkedColumnInterface::ScanReadMode::DataAndValidity,
-                &batch));
+            ColumnInterface::ScanBatch batch;
+            ASSERT_TRUE(
+                filtered->Next(kNullableRows - filtered_seen,
+                               ColumnInterface::ScanReadMode::DataAndValidity,
+                               &batch));
             EXPECT_TRUE(batch.data_skipped);
             EXPECT_TRUE(batch.values.empty());
             for (int64_t i = 0; i < batch.size; ++i) {
@@ -1037,19 +1029,28 @@ CheckOrderedTake(VortexColumn& column, DataType type, TakePinPolicy policy) {
     while (offsets.size() < 129) {
         offsets.push_back((offsets.size() * 7) % kNullableRows);
     }
-    auto take = column.Take(nullptr,
-                            ChunkedColumnInterface::TakeOptions{
-                                ChunkedColumnInterface::OffsetView::From(
-                                    offsets.data(), offsets.size()),
-                                TargetTypeForDataType(type),
-                                nullptr,
-                                policy});
+    auto take = column.Take(
+        nullptr,
+        ColumnInterface::TakeOptions{
+            ColumnInterface::OffsetView::From(offsets.data(), offsets.size()),
+            TargetTypeForDataType(type),
+            nullptr,
+            policy});
     ASSERT_NE(take, nullptr);
     ASSERT_EQ(take->Size(), static_cast<int64_t>(offsets.size()));
     EXPECT_TRUE(take->IsOwned());
     auto owned = take->GetOwn();
     EXPECT_NE(owned.owner, nullptr);
     EXPECT_EQ(owned.size, static_cast<int64_t>(offsets.size()));
+
+    TakeBatch batch;
+    ASSERT_TRUE(take->NextBatch(&batch));
+    EXPECT_EQ(batch.size, offsets.size());
+    EXPECT_EQ(batch.values.data, owned.values.data);
+    for (int64_t i = 0; i < batch.size; ++i) {
+        EXPECT_EQ(batch.validity[i], ExpectedValid(offsets[i]));
+    }
+    EXPECT_FALSE(take->NextBatch(&batch));
 
     for (int64_t i = 0; i < take->Size(); ++i) {
         const auto row = offsets[i];
@@ -1149,14 +1150,13 @@ CheckOrderedTake(VortexColumn& column, DataType type, TakePinPolicy policy) {
 
     if (type == DataType::JSON) {
         size_t visited_rows = 0;
-        auto json_scan =
-            column.Scan(nullptr,
-                        ChunkedColumnInterface::ScanOptions::ForData(
-                            0, ChunkedColumnInterface::TargetType::Json));
+        auto json_scan = column.Scan(nullptr,
+                                     ColumnInterface::ScanOptions::ForData(
+                                         0, ColumnInterface::TargetType::Json));
         ASSERT_NE(json_scan, nullptr);
-        ChunkedColumnInterface::ScanBatch batch;
+        ColumnInterface::ScanBatch batch;
         while (json_scan->Next(
-            3, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch)) {
+            3, ColumnInterface::ScanReadMode::DataAndValidity, &batch)) {
             const auto* values = batch.values.data_as<Json>();
             for (int64_t i = 0; i < batch.size; ++i) {
                 const auto row = batch.row_id_start + i;
@@ -1171,14 +1171,13 @@ CheckOrderedTake(VortexColumn& column, DataType type, TakePinPolicy policy) {
             }
         }
         EXPECT_EQ(visited_rows, kNullableRows);
-        auto json_take =
-            column.Take(nullptr,
-                        ChunkedColumnInterface::TakeOptions{
-                            ChunkedColumnInterface::OffsetView::From(
-                                offsets.data(), offsets.size()),
-                            ChunkedColumnInterface::TargetType::Json,
-                            nullptr,
-                            policy});
+        auto json_take = column.Take(
+            nullptr,
+            ColumnInterface::TakeOptions{ColumnInterface::OffsetView::From(
+                                             offsets.data(), offsets.size()),
+                                         ColumnInterface::TargetType::Json,
+                                         nullptr,
+                                         policy});
         ASSERT_NE(json_take, nullptr);
         const auto owned_json = json_take->GetOwn();
         json_take.reset();
@@ -1211,14 +1210,13 @@ CheckOrderedTake(VortexColumn& column, DataType type, TakePinPolicy policy) {
         auto skip_file = std::make_shared<const detail::ColumnFilter>(
             detail::ColumnFilter::MetricsSource::PreloadedStatistics,
             [](int64_t cell_id) { return cell_id == 0; });
-        auto filtered =
-            column.Take(nullptr,
-                        ChunkedColumnInterface::TakeOptions{
-                            ChunkedColumnInterface::OffsetView::From(
-                                offsets.data(), offsets.size()),
-                            TargetTypeForDataType(type),
-                            std::move(skip_file),
-                            policy});
+        auto filtered = column.Take(
+            nullptr,
+            ColumnInterface::TakeOptions{ColumnInterface::OffsetView::From(
+                                             offsets.data(), offsets.size()),
+                                         TargetTypeForDataType(type),
+                                         std::move(skip_file),
+                                         policy});
         ASSERT_NE(filtered, nullptr);
         const auto filtered_owned = filtered->GetOwn();
         ASSERT_TRUE(filtered_owned.data_skipped);
@@ -1305,6 +1303,34 @@ CheckCandidateTake(VortexColumn& column,
             }
         }
         EXPECT_FALSE(take->IsOwned());
+        if constexpr (std::is_same_v<T, std::string_view> ||
+                      std::is_same_v<T, Json> || std::is_same_v<T, ArrayView>) {
+            const char* json_bytes = nullptr;
+            if constexpr (std::is_same_v<T, Json>) {
+                const auto first = take->template Get<T>(0);
+                if (first.value)
+                    json_bytes = first.value->data().data();
+            }
+            TakeBatch batch;
+            ASSERT_TRUE(take->NextBatch(&batch));
+            ASSERT_EQ(batch.size, offsets.size());
+            const auto* views = batch.values.template data_as<T>();
+            for (size_t i = 0; i < offsets.size(); i += 3) {
+                const bool valid = !expected.validity || expected.validity[i];
+                EXPECT_EQ(!batch.validity || batch.validity[i], valid);
+                EXPECT_EQ(batch.data_skipped && batch.data_skipped[i], skip);
+                if (valid && !skip)
+                    check_value(views[i],
+                                expected.values.template data_as<T>()[i]);
+            }
+            if constexpr (std::is_same_v<T, Json>) {
+                if (json_bytes)
+                    EXPECT_EQ(views[0].data().data(), json_bytes);
+            }
+            EXPECT_FALSE(take->IsOwned());
+            EXPECT_FALSE(take->NextBatch(&batch));
+            EXPECT_EQ(batch.size, 0);
+        }
         const auto owned = take->GetOwn();
         EXPECT_TRUE(take->IsOwned());
         EXPECT_EQ(take->GetOwn().values.data, owned.values.data);
@@ -1432,11 +1458,11 @@ TEST(VortexColumnTest, MmapScanTakeReloadAndCleanup) {
         const std::vector<int64_t> offsets{15, 0, 15, 8};
         group->ManualEvictCache();
         EXPECT_FALSE(column.CellsLoaded(offsets.data(), offsets.size()));
-        auto take = column.Take(nullptr,
-                                ChunkedColumnInterface::TakeOptions{
-                                    ChunkedColumnInterface::OffsetView::From(
-                                        offsets.data(), offsets.size()),
-                                    ChunkedColumnInterface::TargetType::Int32});
+        auto take = column.Take(
+            nullptr,
+            ColumnInterface::TakeOptions{ColumnInterface::OffsetView::From(
+                                             offsets.data(), offsets.size()),
+                                         ColumnInterface::TargetType::Int32});
         ASSERT_NE(take, nullptr);
         ASSERT_EQ(take->Size(), offsets.size());
         group->ManualEvictCache();
@@ -1489,12 +1515,11 @@ TEST(VortexColumnTest, ScanAndTake) {
 
     column_group->ManualEvictCache();
     EXPECT_FALSE(int_column.CellsLoaded(offsets.data(), offsets.size()));
-    auto take_result =
-        int_column.Take(nullptr,
-                        ChunkedColumnInterface::TakeOptions{
-                            ChunkedColumnInterface::OffsetView::From(
-                                offsets.data(), offsets.size()),
-                            ChunkedColumnInterface::TargetType::Int32});
+    auto take_result = int_column.Take(
+        nullptr,
+        ColumnInterface::TakeOptions{
+            ColumnInterface::OffsetView::From(offsets.data(), offsets.size()),
+            ColumnInterface::TargetType::Int32});
     ASSERT_NE(take_result, nullptr);
     ASSERT_EQ(take_result->Size(), static_cast<int64_t>(offsets.size()));
     EXPECT_TRUE(int_column.CellsLoaded(offsets.data(), offsets.size()));
@@ -1539,12 +1564,11 @@ TEST(VortexColumnTest, ScanAndTake) {
     }
     EXPECT_EQ(strings, (std::vector<std::string>{"v7", "v1", "v7", "v15"}));
 
-    take_result =
-        string_column.Take(nullptr,
-                           ChunkedColumnInterface::TakeOptions{
-                               ChunkedColumnInterface::OffsetView::From(
-                                   offsets.data(), offsets.size()),
-                               ChunkedColumnInterface::TargetType::StringView});
+    take_result = string_column.Take(
+        nullptr,
+        ColumnInterface::TakeOptions{
+            ColumnInterface::OffsetView::From(offsets.data(), offsets.size()),
+            ColumnInterface::TargetType::StringView});
     ASSERT_NE(take_result, nullptr);
     EXPECT_EQ(*take_result->Get<std::string_view>(0).value, "v7");
     EXPECT_EQ(*take_result->Get<std::string_view>(1).value, "v1");
@@ -1581,13 +1605,13 @@ TEST(VortexColumnTest, UnsupportedInt32FilteredScanThrows) {
                             properties,
                             column_group);
 
-    auto unary_options = ChunkedColumnInterface::ScanOptions::ForUnary(
+    auto unary_options = ColumnInterface::ScanOptions::ForUnary(
         3, proto::plan::OpType::GreaterThan, IntValue(80));
     EXPECT_FALSE(int_column.SupportsScanPushdown(unary_options));
     EXPECT_THROW(CollectFilteredRowIdPayload(int_column, unary_options, 10),
                  std::exception);
 
-    auto range_options = ChunkedColumnInterface::ScanOptions::ForBinaryRange(
+    auto range_options = ColumnInterface::ScanOptions::ForBinaryRange(
         2, IntValue(40), false, IntValue(90), true);
     EXPECT_FALSE(int_column.SupportsScanPushdown(range_options));
     EXPECT_THROW(CollectFilteredRowIdPayload(int_column, range_options, 10),
@@ -1743,9 +1767,9 @@ TEST(VortexColumnTest, MultiFileTakeAndScan) {
 
     auto first_take = int_column.Take(
         nullptr,
-        ChunkedColumnInterface::TakeOptions{
-            ChunkedColumnInterface::OffsetView::From(first_file_offset, 1),
-            ChunkedColumnInterface::TargetType::Int32});
+        ColumnInterface::TakeOptions{
+            ColumnInterface::OffsetView::From(first_file_offset, 1),
+            ColumnInterface::TargetType::Int32});
     ASSERT_NE(first_take, nullptr);
     EXPECT_EQ(*first_take->Get<int32_t>(0).value, 0);
     EXPECT_TRUE(int_column.CellsLoaded(first_file_offset, 1));
@@ -1757,12 +1781,30 @@ TEST(VortexColumnTest, MultiFileTakeAndScan) {
 
     std::vector<int64_t> offsets{0, 15, 16, 17, 31, 16};
 
-    auto take_result =
-        int_column.Take(nullptr,
-                        ChunkedColumnInterface::TakeOptions{
-                            ChunkedColumnInterface::OffsetView::From(
-                                offsets.data(), offsets.size()),
-                            ChunkedColumnInterface::TargetType::Int32});
+    {
+        using Policy = ColumnInterface::GetterPinPolicy;
+        for (const auto policy : {Policy::Cache, Policy::Transient}) {
+            EXPECT_THROW(int_column.OpenGetter<double>(nullptr, policy),
+                         SegcoreError);
+        }
+        auto cached = int_column.OpenGetter<int32_t>(nullptr);
+        EXPECT_EQ(cached.Get(17), 170);
+        EXPECT_FALSE(int_column.CellsLoaded(first_file_offset, 1));
+        int_column.ManualEvictCache();
+        EXPECT_EQ(cached.GetOwn(16), 160);
+        EXPECT_FALSE(int_column.CellsLoaded(second_file_offset, 1));
+        EXPECT_EQ(cached.Get(1), 10);
+        auto transient =
+            int_column.OpenGetter<int32_t>(nullptr, Policy::Transient);
+        EXPECT_THROW(transient.Get(31), SegcoreError);
+        EXPECT_EQ(transient.GetOwn(31), 310);
+    }
+
+    auto take_result = int_column.Take(
+        nullptr,
+        ColumnInterface::TakeOptions{
+            ColumnInterface::OffsetView::From(offsets.data(), offsets.size()),
+            ColumnInterface::TargetType::Int32});
     ASSERT_NE(take_result, nullptr);
     ASSERT_EQ(take_result->Size(), static_cast<int64_t>(offsets.size()));
     std::vector<int32_t> taken_values;
@@ -1777,14 +1819,13 @@ TEST(VortexColumnTest, MultiFileTakeAndScan) {
     for (const auto policy :
          {TakePinPolicy::CurrentCell, TakePinPolicy::Batch}) {
         int_column.ManualEvictCache();
-        auto filtered_take =
-            int_column.Take(nullptr,
-                            ChunkedColumnInterface::TakeOptions{
-                                ChunkedColumnInterface::OffsetView::From(
-                                    offsets.data(), offsets.size()),
-                                ChunkedColumnInterface::TargetType::Int32,
-                                skip_second_file,
-                                policy});
+        auto filtered_take = int_column.Take(
+            nullptr,
+            ColumnInterface::TakeOptions{ColumnInterface::OffsetView::From(
+                                             offsets.data(), offsets.size()),
+                                         ColumnInterface::TargetType::Int32,
+                                         skip_second_file,
+                                         policy});
         ASSERT_NE(filtered_take, nullptr);
         for (int64_t i = 0; i < filtered_take->Size(); ++i) {
             const auto item = filtered_take->Get<int32_t>(i);
@@ -1805,26 +1846,26 @@ TEST(VortexColumnTest, MultiFileTakeAndScan) {
     EXPECT_FALSE(int_column.CellsLoaded(second_file_offset, 1));
     auto all_valid_cursor =
         int_column.Scan(nullptr,
-                        ChunkedColumnInterface::ScanOptions::ForData(
-                            14, ChunkedColumnInterface::TargetType::Int32));
+                        ColumnInterface::ScanOptions::ForData(
+                            14, ColumnInterface::TargetType::Int32));
     ASSERT_NE(all_valid_cursor, nullptr);
     EXPECT_FALSE(int_column.CellsLoaded(first_file_offset, 1));
     EXPECT_FALSE(int_column.CellsLoaded(second_file_offset, 1));
-    auto cross_chunk_options = ChunkedColumnInterface::ScanOptions::ForData(
-        14, ChunkedColumnInterface::TargetType::Int32);
+    auto cross_chunk_options = ColumnInterface::ScanOptions::ForData(
+        14, ColumnInterface::TargetType::Int32);
     auto scan_result = int_column.Scan(nullptr, cross_chunk_options);
     ASSERT_NE(scan_result, nullptr);
     EXPECT_FALSE(int_column.CellsLoaded(first_file_offset, 1));
     EXPECT_FALSE(int_column.CellsLoaded(second_file_offset, 1));
 
-    std::vector<ChunkedColumnInterface::ScanBatch> scan_batches;
+    std::vector<ColumnInterface::ScanBatch> scan_batches;
     int64_t processed = 0;
     while (processed < 5) {
-        ChunkedColumnInterface::ScanBatch batch;
-        ASSERT_TRUE(scan_result->Next(
-            5 - processed,
-            ChunkedColumnInterface::ScanReadMode::DataAndValidity,
-            &batch));
+        ColumnInterface::ScanBatch batch;
+        ASSERT_TRUE(
+            scan_result->Next(5 - processed,
+                              ColumnInterface::ScanReadMode::DataAndValidity,
+                              &batch));
         processed += batch.size;
         scan_batches.emplace_back(std::move(batch));
     }
@@ -1845,29 +1886,25 @@ TEST(VortexColumnTest, MultiFileTakeAndScan) {
     EXPECT_EQ(cross_chunk_values,
               (std::vector<int32_t>{140, 150, 160, 170, 180}));
 
-    auto filtered_scan_options = ChunkedColumnInterface::ScanOptions::ForData(
-        14, ChunkedColumnInterface::TargetType::Int32);
+    auto filtered_scan_options = ColumnInterface::ScanOptions::ForData(
+        14, ColumnInterface::TargetType::Int32);
     filtered_scan_options.filter = skip_second_file;
     auto filtered_scan = int_column.Scan(nullptr, filtered_scan_options);
     ASSERT_NE(filtered_scan, nullptr);
-    ChunkedColumnInterface::ScanBatch filtered_batch;
+    ColumnInterface::ScanBatch filtered_batch;
     ASSERT_TRUE(filtered_scan->Next(
-        5,
-        ChunkedColumnInterface::ScanReadMode::DataAndValidity,
-        &filtered_batch));
+        5, ColumnInterface::ScanReadMode::DataAndValidity, &filtered_batch));
     EXPECT_EQ(filtered_batch.row_id_start, 14);
     EXPECT_EQ(filtered_batch.size, 2);
     EXPECT_FALSE(filtered_batch.data_skipped);
     ASSERT_TRUE(filtered_scan->Next(
-        3,
-        ChunkedColumnInterface::ScanReadMode::DataAndValidity,
-        &filtered_batch));
+        3, ColumnInterface::ScanReadMode::DataAndValidity, &filtered_batch));
     EXPECT_EQ(filtered_batch.row_id_start, 16);
     EXPECT_EQ(filtered_batch.size, 3);
     EXPECT_TRUE(filtered_batch.data_skipped);
     EXPECT_TRUE(filtered_batch.values.empty());
 
-    auto filter_options = ChunkedColumnInterface::ScanOptions::ForUnary(
+    auto filter_options = ColumnInterface::ScanOptions::ForUnary(
         14, proto::plan::OpType::GreaterThan, IntValue(160));
     EXPECT_THROW(CollectFilteredRowIdPayload(int_column, filter_options, 6),
                  std::exception);
@@ -2033,27 +2070,25 @@ TEST(VortexColumnTest, CursorOwnedScanReleasesOldFileBeforePinningNextFile) {
 
     folly::CancellationSource cancellation_source;
     OpContext op_ctx(cancellation_source.getToken());
-    auto cursor =
-        column.Scan(&op_ctx,
-                    ChunkedColumnInterface::ScanOptions::ForData(
-                        14,
-                        ChunkedColumnInterface::TargetType::Int32,
-                        ChunkedColumnInterface::ScanPinPolicy::CursorOwned));
+    auto cursor = column.Scan(&op_ctx,
+                              ColumnInterface::ScanOptions::ForData(
+                                  14,
+                                  ColumnInterface::TargetType::Int32,
+                                  ColumnInterface::ScanPinPolicy::CursorOwned));
     ASSERT_NE(cursor, nullptr);
 
     const int64_t first_file_offset[]{14};
     const int64_t second_file_offset[]{16};
-    ChunkedColumnInterface::ScanBatch batch;
+    ColumnInterface::ScanBatch batch;
     ASSERT_TRUE(cursor->Next(
-        2, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch));
+        2, ColumnInterface::ScanReadMode::DataAndValidity, &batch));
     EXPECT_TRUE(column.CellsLoaded(first_file_offset, 1));
     EXPECT_FALSE(column.CellsLoaded(second_file_offset, 1));
     batch = {};
 
     cancellation_source.requestCancellation();
     EXPECT_THROW(
-        cursor->Next(
-            1, ChunkedColumnInterface::ScanReadMode::DataAndValidity, &batch),
+        cursor->Next(1, ColumnInterface::ScanReadMode::DataAndValidity, &batch),
         std::exception);
 
     column.ManualEvictCache();
@@ -2125,11 +2160,11 @@ TEST(VortexColumnTest, MultiFieldColumnsShareColumnGroup) {
     EXPECT_EQ(CollectStringScanValues(string_column, 4, 4),
               (std::vector<std::string>{"v4", "v5", "v6", "v7"}));
 
-    auto string_filter_options = ChunkedColumnInterface::ScanOptions::ForUnary(
+    auto string_filter_options = ColumnInterface::ScanOptions::ForUnary(
         0, proto::plan::OpType::Equal, StringValue("v4"));
     EXPECT_TRUE(string_column.SupportsScanPushdown(string_filter_options));
 
-    auto filter_options = ChunkedColumnInterface::ScanOptions::ForBinaryRange(
+    auto filter_options = ColumnInterface::ScanOptions::ForBinaryRange(
         0, IntValue(30), true, IntValue(60), true);
     EXPECT_FALSE(int_column.SupportsScanPushdown(filter_options));
     EXPECT_THROW(CollectFilteredRowIdPayload(int_column, filter_options, 16),
@@ -2210,26 +2245,25 @@ TEST(VortexColumnTest, RejectsNullRowsForNonNullableField) {
 
     std::vector<int64_t> offsets{0, 1, 2, 3};
     try {
-        column.Take(nullptr,
-                    ChunkedColumnInterface::TakeOptions{
-                        ChunkedColumnInterface::OffsetView::From(
-                            offsets.data(), offsets.size()),
-                        ChunkedColumnInterface::TargetType::Int64});
+        column.Take(
+            nullptr,
+            ColumnInterface::TakeOptions{ColumnInterface::OffsetView::From(
+                                             offsets.data(), offsets.size()),
+                                         ColumnInterface::TargetType::Int64});
         FAIL() << "expected take to reject physical nulls";
     } catch (const SegcoreError& error) {
         EXPECT_EQ(error.get_error_code(), ErrorCode::DataFormatBroken);
     }
 
-    auto cursor =
-        column.Scan(nullptr,
-                    ChunkedColumnInterface::ScanOptions::ForData(
-                        0, ChunkedColumnInterface::TargetType::Int64));
+    auto cursor = column.Scan(nullptr,
+                              ColumnInterface::ScanOptions::ForData(
+                                  0, ColumnInterface::TargetType::Int64));
     ASSERT_NE(cursor, nullptr);
 
-    ChunkedColumnInterface::ScanBatch scan_batch;
+    ColumnInterface::ScanBatch scan_batch;
     try {
         cursor->Next(kNullableRows,
-                     ChunkedColumnInterface::ScanReadMode::DataAndValidity,
+                     ColumnInterface::ScanReadMode::DataAndValidity,
                      &scan_batch);
         FAIL() << "expected physical nulls to be rejected";
     } catch (const SegcoreError& error) {
@@ -2290,31 +2324,31 @@ TEST(VortexColumnTest, PreservesNormalizationForDataScan) {
                                   std::to_string(timestamp_field_id),
                                   properties,
                                   column_group);
-    auto timestamp_scan = timestamp_column.Scan(
-        nullptr,
-        ChunkedColumnInterface::ScanOptions::ForData(
-            0, ChunkedColumnInterface::TargetType::Int64));
+    auto timestamp_scan =
+        timestamp_column.Scan(nullptr,
+                              ColumnInterface::ScanOptions::ForData(
+                                  0, ColumnInterface::TargetType::Int64));
     ASSERT_NE(timestamp_scan, nullptr);
-    ChunkedColumnInterface::ScanBatch timestamp_batch;
-    ASSERT_TRUE(timestamp_scan->Next(
-        1024,
-        ChunkedColumnInterface::ScanReadMode::DataAndValidity,
-        &timestamp_batch));
+    ColumnInterface::ScanBatch timestamp_batch;
+    ASSERT_TRUE(
+        timestamp_scan->Next(1024,
+                             ColumnInterface::ScanReadMode::DataAndValidity,
+                             &timestamp_batch));
     EXPECT_EQ(timestamp_batch.size, 2);
     const auto* timestamp_values = timestamp_batch.values.data_as<int64_t>();
     EXPECT_EQ(timestamp_values[0], timestamp_millis[0] * 1000);
     EXPECT_EQ(timestamp_values[1], timestamp_millis[1] * 1000);
-    EXPECT_FALSE(timestamp_scan->Next(
-        1024,
-        ChunkedColumnInterface::ScanReadMode::DataAndValidity,
-        &timestamp_batch));
+    EXPECT_FALSE(
+        timestamp_scan->Next(1024,
+                             ColumnInterface::ScanReadMode::DataAndValidity,
+                             &timestamp_batch));
     const std::vector<int64_t> timestamp_offsets{1, 0};
     auto timestamp_take = timestamp_column.Take(
         nullptr,
-        ChunkedColumnInterface::TakeOptions{
-            ChunkedColumnInterface::OffsetView::From(timestamp_offsets.data(),
-                                                     timestamp_offsets.size()),
-            ChunkedColumnInterface::TargetType::Int64});
+        ColumnInterface::TakeOptions{
+            ColumnInterface::OffsetView::From(timestamp_offsets.data(),
+                                              timestamp_offsets.size()),
+            ColumnInterface::TargetType::Int64});
     ASSERT_NE(timestamp_take, nullptr);
     ASSERT_EQ(timestamp_take->Size(),
               static_cast<int64_t>(timestamp_offsets.size()));
@@ -2394,10 +2428,10 @@ TEST(VortexColumnTest, PreservesNormalizationForDataScan) {
 
     auto geometry_take = geometry_column.Take(
         nullptr,
-        ChunkedColumnInterface::TakeOptions{
-            ChunkedColumnInterface::OffsetView::From(
-                taken_geometry_offsets.data(), taken_geometry_offsets.size()),
-            ChunkedColumnInterface::TargetType::StringView});
+        ColumnInterface::TakeOptions{
+            ColumnInterface::OffsetView::From(taken_geometry_offsets.data(),
+                                              taken_geometry_offsets.size()),
+            ColumnInterface::TargetType::StringView});
     ASSERT_NE(geometry_take, nullptr);
     ASSERT_EQ(geometry_take->Size(),
               static_cast<int64_t>(taken_geometry_offsets.size()));
@@ -2509,20 +2543,26 @@ ExpectNotImplemented(Fn&& fn, const std::string& what) {
 }
 
 // ArrayValueView rows read back from an ArrayValue built from the output
-// proto of BulkArrayValueAt.
+// proto produced by Take.
 std::vector<ArrayValue>
 BulkArrayValues(const VortexColumn& column,
                 const FieldMeta& field_meta,
                 const std::vector<int64_t>& offsets) {
     std::vector<ArrayValue> values;
-    column.BulkArrayValueAt(
-        nullptr,
-        [&](ScalarFieldProto&& value, size_t i) {
-            EXPECT_EQ(i, values.size());
-            values.emplace_back(value, field_meta.get_array_type_schema());
-        },
-        offsets.data(),
-        offsets.size());
+    auto take = column.Take(nullptr,
+                            {OffsetView::From(offsets.data(), offsets.size()),
+                             TargetType::ArrayValueView});
+    EXPECT_NE(take, nullptr);
+    if (!take) {
+        return values;
+    }
+    const auto items = take->Access<ArrayValueView>();
+    for (int64_t i = 0; i < items.Size(); ++i) {
+        const auto item = items[i];
+        values.emplace_back(
+            item.is_valid ? item.value->output_data() : ScalarFieldProto{},
+            field_meta.get_array_type_schema());
+    }
     EXPECT_EQ(values.size(), offsets.size());
     return values;
 }
@@ -2538,7 +2578,7 @@ CheckArrayValueViewReads(const VortexColumn& column,
                          const std::vector<int64_t>& take_offsets,
                          const std::function<bool(int64_t)>& row_valid,
                          CheckRow&& check_row) {
-    using TargetType = ChunkedColumnInterface::TargetType;
+    using TargetType = ColumnInterface::TargetType;
     const auto rows = static_cast<int64_t>(column.NumRows());
     const auto check = [&](const ArrayValueView& view,
                            bool valid,
@@ -2554,17 +2594,16 @@ CheckArrayValueViewReads(const VortexColumn& column,
         }
     };
 
-    auto cursor = column.Scan(nullptr,
-                              ChunkedColumnInterface::ScanOptions::ForData(
-                                  0, TargetType::ArrayValueView));
+    auto cursor = column.Scan(
+        nullptr,
+        ColumnInterface::ScanOptions::ForData(0, TargetType::ArrayValueView));
     ASSERT_NE(cursor, nullptr);
     int64_t scanned = 0;
     while (scanned < rows) {
-        ChunkedColumnInterface::ScanBatch batch;
-        ASSERT_TRUE(
-            cursor->Next(rows - scanned,
-                         ChunkedColumnInterface::ScanReadMode::DataAndValidity,
-                         &batch));
+        ColumnInterface::ScanBatch batch;
+        ASSERT_TRUE(cursor->Next(rows - scanned,
+                                 ColumnInterface::ScanReadMode::DataAndValidity,
+                                 &batch));
         ASSERT_GT(batch.size, 0);
         ASSERT_EQ(batch.row_id_start, scanned);
         ASSERT_EQ(batch.values.target_type, TargetType::ArrayValueView);
@@ -2578,8 +2617,8 @@ CheckArrayValueViewReads(const VortexColumn& column,
     EXPECT_EQ(scanned, rows);
 
     auto take = column.Take(nullptr,
-                            ChunkedColumnInterface::TakeOptions{
-                                ChunkedColumnInterface::OffsetView::From(
+                            ColumnInterface::TakeOptions{
+                                ColumnInterface::OffsetView::From(
                                     take_offsets.data(), take_offsets.size()),
                                 TargetType::ArrayValueView});
     ASSERT_NE(take, nullptr);
@@ -2724,8 +2763,7 @@ TEST(VortexColumnTest, ElementNullableArrayScanAndTake) {
         EXPECT_EQ(column.IsValid(nullptr, row), row != 2) << row;
     }
 
-    // Output path: served for fields with null elements, as by
-    // ChunkedArrayColumn::BulkArrayValueAt. Repeated and cross-file offsets.
+    // Output preserves null elements, repeated and cross-file offsets.
     const std::vector<int64_t> offsets{5, 0, 2, 3, 1, 4, 0};
     auto values = BulkArrayValues(column, field_meta, offsets);
     for (size_t i = 0; i < offsets.size(); ++i) {
@@ -2737,23 +2775,22 @@ TEST(VortexColumnTest, ElementNullableArrayScanAndTake) {
 
     // The legacy ArrayView cannot carry element validity: rejected with the
     // same error ChunkedArrayColumn raises.
-    const auto take = [&](ChunkedColumnInterface::TargetType target) {
-        column.Take(nullptr,
-                    ChunkedColumnInterface::TakeOptions{
-                        ChunkedColumnInterface::OffsetView::From(
-                            offsets.data(), offsets.size()),
-                        target});
+    const auto take = [&](ColumnInterface::TargetType target) {
+        column.Take(
+            nullptr,
+            ColumnInterface::TakeOptions{ColumnInterface::OffsetView::From(
+                                             offsets.data(), offsets.size()),
+                                         target});
     };
     ExpectNotImplemented(
         [&] {
             column.Scan(nullptr,
-                        ChunkedColumnInterface::ScanOptions::ForData(
-                            0, ChunkedColumnInterface::TargetType::ArrayView));
+                        ColumnInterface::ScanOptions::ForData(
+                            0, ColumnInterface::TargetType::ArrayView));
         },
         "ArrayView scan");
-    ExpectNotImplemented(
-        [&] { take(ChunkedColumnInterface::TargetType::ArrayView); },
-        "ArrayView take");
+    ExpectNotImplemented([&] { take(ColumnInterface::TargetType::ArrayView); },
+                         "ArrayView take");
     ExpectNotImplemented([&] { column.ArrayViews(nullptr, 0, std::nullopt); },
                          "ArrayViews");
     ExpectNotImplemented(
@@ -2858,8 +2895,8 @@ TEST(VortexColumnTest, NestedArrayValidityAtEveryLevel) {
     ExpectNotImplemented(
         [&] {
             column.Scan(nullptr,
-                        ChunkedColumnInterface::ScanOptions::ForData(
-                            0, ChunkedColumnInterface::TargetType::ArrayView));
+                        ColumnInterface::ScanOptions::ForData(
+                            0, ColumnInterface::TargetType::ArrayView));
         },
         "ArrayView scan");
 
@@ -2909,6 +2946,14 @@ TEST(VortexColumnTest, NativeListStructElementOffsets) {
                         std::to_string(field_id),
                         properties,
                         column_group);
+
+    const int32_t selected[]{3, 1, 0, 2, 3};
+    std::vector<int64_t> lengths;
+    column.ReadArrayLengths(
+        nullptr, OffsetView::From(selected, 5), [&](auto batch) {
+            lengths.insert(lengths.end(), batch.begin(), batch.end());
+        });
+    EXPECT_EQ(lengths, (std::vector<int64_t>{3, -1, 2, 0, 3}));
 
     auto offsets =
         StructElementOffsetsSealed::BuildFromColumn(column, field_meta, 4);
@@ -3063,16 +3108,15 @@ TEST(VortexColumnTest, RecursiveArrayUsesExactTargetType) {
 
     auto cursor =
         column.Scan(nullptr,
-                    ChunkedColumnInterface::ScanOptions::ForData(
-                        0, ChunkedColumnInterface::TargetType::ArrayValueView));
+                    ColumnInterface::ScanOptions::ForData(
+                        0, ColumnInterface::TargetType::ArrayValueView));
     ASSERT_NE(cursor, nullptr);
     int64_t scanned = 0;
     while (scanned < 4) {
-        ChunkedColumnInterface::ScanBatch scan_batch;
-        ASSERT_TRUE(
-            cursor->Next(4 - scanned,
-                         ChunkedColumnInterface::ScanReadMode::DataAndValidity,
-                         &scan_batch));
+        ColumnInterface::ScanBatch scan_batch;
+        ASSERT_TRUE(cursor->Next(4 - scanned,
+                                 ColumnInterface::ScanReadMode::DataAndValidity,
+                                 &scan_batch));
         const auto* scanned_values =
             scan_batch.values.data_as<ArrayValueView>();
         for (int64_t i = 0; i < scan_batch.size; ++i) {
@@ -3088,12 +3132,11 @@ TEST(VortexColumnTest, RecursiveArrayUsesExactTargetType) {
     }
 
     const std::vector<int64_t> offsets{3, 2, 0, 1, 3};
-    auto take =
-        column.Take(nullptr,
-                    ChunkedColumnInterface::TakeOptions{
-                        ChunkedColumnInterface::OffsetView::From(
-                            offsets.data(), offsets.size()),
-                        ChunkedColumnInterface::TargetType::ArrayValueView});
+    auto take = column.Take(
+        nullptr,
+        ColumnInterface::TakeOptions{
+            ColumnInterface::OffsetView::From(offsets.data(), offsets.size()),
+            ColumnInterface::TargetType::ArrayValueView});
     ASSERT_NE(take, nullptr);
     for (int64_t i = 0; i < take->Size(); ++i) {
         if (offsets[i] == 3) {
@@ -3137,18 +3180,16 @@ TEST(VortexColumnTest, RecursiveArrayUsesExactTargetType) {
         }
     }
 
-    EXPECT_THROW(
-        column.Scan(nullptr,
-                    ChunkedColumnInterface::ScanOptions::ForData(
-                        0, ChunkedColumnInterface::TargetType::ArrayView)),
-        std::exception);
-    EXPECT_THROW(
-        column.Take(nullptr,
-                    ChunkedColumnInterface::TakeOptions{
-                        ChunkedColumnInterface::OffsetView::From(
-                            offsets.data(), offsets.size()),
-                        ChunkedColumnInterface::TargetType::ArrayView}),
-        std::exception);
+    EXPECT_THROW(column.Scan(nullptr,
+                             ColumnInterface::ScanOptions::ForData(
+                                 0, ColumnInterface::TargetType::ArrayView)),
+                 std::exception);
+    EXPECT_THROW(column.Take(nullptr,
+                             ColumnInterface::TakeOptions{
+                                 ColumnInterface::OffsetView::From(
+                                     offsets.data(), offsets.size()),
+                                 ColumnInterface::TargetType::ArrayView}),
+                 std::exception);
     EXPECT_THROW(column.ArrayViews(nullptr, 0, std::nullopt), std::exception);
     EXPECT_THROW(column.ArrayViewsByOffsets(nullptr, 0, chunk_offsets),
                  std::exception);
@@ -3250,20 +3291,20 @@ TEST(VortexColumnTest, MixedFileRepresentationsNormalizePerFile) {
                                   std::to_string(timestamp_field_id),
                                   properties,
                                   column_group);
-    auto timestamp_scan = timestamp_column.Scan(
-        nullptr,
-        ChunkedColumnInterface::ScanOptions::ForData(
-            0, ChunkedColumnInterface::TargetType::Int64));
+    auto timestamp_scan =
+        timestamp_column.Scan(nullptr,
+                              ColumnInterface::ScanOptions::ForData(
+                                  0, ColumnInterface::TargetType::Int64));
     ASSERT_NE(timestamp_scan, nullptr);
     std::vector<int64_t> scanned_timestamps;
     const auto row_count = static_cast<int64_t>(timestamp_micros.size());
     int64_t processed = 0;
     while (processed < row_count) {
-        ChunkedColumnInterface::ScanBatch batch;
-        ASSERT_TRUE(timestamp_scan->Next(
-            row_count - processed,
-            ChunkedColumnInterface::ScanReadMode::DataAndValidity,
-            &batch));
+        ColumnInterface::ScanBatch batch;
+        ASSERT_TRUE(
+            timestamp_scan->Next(row_count - processed,
+                                 ColumnInterface::ScanReadMode::DataAndValidity,
+                                 &batch));
         EXPECT_EQ(batch.row_id_start, processed);
         const auto* values = batch.values.data_as<int64_t>();
         scanned_timestamps.insert(
@@ -3273,12 +3314,11 @@ TEST(VortexColumnTest, MixedFileRepresentationsNormalizePerFile) {
     EXPECT_EQ(scanned_timestamps, timestamp_micros);
 
     const std::vector<int64_t> offsets{3, 0, 2, 1, 3};
-    auto timestamp_take =
-        timestamp_column.Take(nullptr,
-                              ChunkedColumnInterface::TakeOptions{
-                                  ChunkedColumnInterface::OffsetView::From(
-                                      offsets.data(), offsets.size()),
-                                  ChunkedColumnInterface::TargetType::Int64});
+    auto timestamp_take = timestamp_column.Take(
+        nullptr,
+        ColumnInterface::TakeOptions{
+            ColumnInterface::OffsetView::From(offsets.data(), offsets.size()),
+            ColumnInterface::TargetType::Int64});
     ASSERT_NE(timestamp_take, nullptr);
     ASSERT_EQ(timestamp_take->Size(), static_cast<int64_t>(offsets.size()));
     std::vector<int64_t> taken_timestamps;
@@ -3327,10 +3367,9 @@ TEST(VortexColumnTest, MixedFileRepresentationsNormalizePerFile) {
               geometry_wkb);
     auto geometry_take = geometry_column.Take(
         nullptr,
-        ChunkedColumnInterface::TakeOptions{
-            ChunkedColumnInterface::OffsetView::From(offsets.data(),
-                                                     offsets.size()),
-            ChunkedColumnInterface::TargetType::StringView});
+        ColumnInterface::TakeOptions{
+            ColumnInterface::OffsetView::From(offsets.data(), offsets.size()),
+            ColumnInterface::TargetType::StringView});
     ASSERT_NE(geometry_take, nullptr);
     ASSERT_EQ(geometry_take->Size(), static_cast<int64_t>(offsets.size()));
     std::vector<std::string> taken_geometries;
@@ -3373,18 +3412,17 @@ TEST(VortexColumnTest, RejectsMismatchedTargetType) {
                         properties,
                         column_group);
 
-    auto options = ChunkedColumnInterface::ScanOptions::ForData(
-        0, ChunkedColumnInterface::TargetType::StringView);
+    auto options = ColumnInterface::ScanOptions::ForData(
+        0, ColumnInterface::TargetType::StringView);
     EXPECT_THROW(column.Scan(nullptr, options), std::exception);
 
     const std::vector<int64_t> offsets{0};
-    EXPECT_THROW(
-        column.Take(nullptr,
-                    ChunkedColumnInterface::TakeOptions{
-                        ChunkedColumnInterface::OffsetView::From(
-                            offsets.data(), offsets.size()),
-                        ChunkedColumnInterface::TargetType::StringView}),
-        std::exception);
+    EXPECT_THROW(column.Take(nullptr,
+                             ColumnInterface::TakeOptions{
+                                 ColumnInterface::OffsetView::From(
+                                     offsets.data(), offsets.size()),
+                                 ColumnInterface::TargetType::StringView}),
+                 std::exception);
 
     std::filesystem::remove_all(dir);
 }
@@ -3428,16 +3466,16 @@ TEST(VortexColumnTest, ScanPlansAndPinsOnlyForTheRequestedRange) {
     EXPECT_FALSE(column.CellsLoaded(planned_offsets, 2));
     auto validity_cursor =
         column.Scan(nullptr,
-                    ChunkedColumnInterface::ScanOptions::ForData(
-                        0, ChunkedColumnInterface::TargetType::None));
+                    ColumnInterface::ScanOptions::ForData(
+                        0, ColumnInterface::TargetType::None));
     ASSERT_NE(validity_cursor, nullptr);
     EXPECT_FALSE(column.CellsLoaded(planned_offsets, 2));
 
-    ChunkedColumnInterface::ScanBatch validity_batch;
-    ASSERT_TRUE(validity_cursor->Next(
-        kNullableRows,
-        ChunkedColumnInterface::ScanReadMode::ValidityOnly,
-        &validity_batch));
+    ColumnInterface::ScanBatch validity_batch;
+    ASSERT_TRUE(
+        validity_cursor->Next(kNullableRows,
+                              ColumnInterface::ScanReadMode::ValidityOnly,
+                              &validity_batch));
     EXPECT_TRUE(column.CellsLoaded(first_offset, 1));
     validity_cursor.reset();
     column.ManualEvictCache();
@@ -3448,30 +3486,28 @@ TEST(VortexColumnTest, ScanPlansAndPinsOnlyForTheRequestedRange) {
 
     auto skipped_cursor =
         column.Scan(nullptr,
-                    ChunkedColumnInterface::ScanOptions::ForData(
-                        0, ChunkedColumnInterface::TargetType::None));
+                    ColumnInterface::ScanOptions::ForData(
+                        0, ColumnInterface::TargetType::None));
     ASSERT_NE(skipped_cursor, nullptr);
     skipped_cursor->Seek(kNullableRows);
-    EXPECT_FALSE(
-        skipped_cursor->Next(0,
-                             ChunkedColumnInterface::ScanReadMode::ValidityOnly,
-                             &validity_batch));
+    EXPECT_FALSE(skipped_cursor->Next(
+        0, ColumnInterface::ScanReadMode::ValidityOnly, &validity_batch));
     EXPECT_FALSE(column.CellsLoaded(planned_offsets, 2));
 
     // Use a value outside every row-group zonemap so the predicate plan is
     // deterministically empty. The nullable validity plan must still pin and
     // read the complete range because data and validity share the same Cells.
     const auto predicate = StringValue("zzzzzzzz");
-    const auto row_id_options = ChunkedColumnInterface::ScanOptions::ForUnary(
+    const auto row_id_options = ColumnInterface::ScanOptions::ForUnary(
         0, proto::plan::OpType::Equal, predicate);
     auto row_id_cursor = column.Scan(nullptr, row_id_options);
     ASSERT_NE(row_id_cursor, nullptr);
     EXPECT_FALSE(column.CellsLoaded(planned_offsets, 2));
-    ChunkedColumnInterface::ScanBatch row_id_batch;
-    ASSERT_TRUE(row_id_cursor->Next(
-        kNullableRows,
-        ChunkedColumnInterface::ScanReadMode::DataAndValidity,
-        &row_id_batch));
+    ColumnInterface::ScanBatch row_id_batch;
+    ASSERT_TRUE(
+        row_id_cursor->Next(kNullableRows,
+                            ColumnInterface::ScanReadMode::DataAndValidity,
+                            &row_id_batch));
     // Predicate and validity readers use different plans, but their cell ids
     // are unioned into one pin for this file range.
     EXPECT_TRUE(column.CellsLoaded(planned_offsets, 2));
@@ -3489,15 +3525,13 @@ TEST(VortexColumnTest, ScanPlansAndPinsOnlyForTheRequestedRange) {
 
     auto advancing_row_id_cursor =
         column.Scan(nullptr,
-                    ChunkedColumnInterface::ScanOptions::ForUnary(
+                    ColumnInterface::ScanOptions::ForUnary(
                         0,
                         proto::plan::OpType::Equal,
                         StringValue(ExpectedString(DataType::VARCHAR, 8))));
     ASSERT_NE(advancing_row_id_cursor, nullptr);
     ASSERT_TRUE(advancing_row_id_cursor->Next(
-        4,
-        ChunkedColumnInterface::ScanReadMode::DataAndValidity,
-        &row_id_batch));
+        4, ColumnInterface::ScanReadMode::DataAndValidity, &row_id_batch));
     EXPECT_EQ(row_id_batch.row_ids, (std::vector<int64_t>{1}));
     EXPECT_FALSE(IsScanRowValid(row_id_batch, 0));
     row_id_batch = {};
@@ -3507,9 +3541,7 @@ TEST(VortexColumnTest, ScanPlansAndPinsOnlyForTheRequestedRange) {
 
     advancing_row_id_cursor->Seek(8);
     ASSERT_TRUE(advancing_row_id_cursor->Next(
-        4,
-        ChunkedColumnInterface::ScanReadMode::DataAndValidity,
-        &row_id_batch));
+        4, ColumnInterface::ScanReadMode::DataAndValidity, &row_id_batch));
     EXPECT_EQ(row_id_batch.row_ids, (std::vector<int64_t>{8, 9}));
     EXPECT_TRUE(IsScanRowValid(row_id_batch, 0));
     EXPECT_FALSE(IsScanRowValid(row_id_batch, 1));
@@ -3521,30 +3553,30 @@ TEST(VortexColumnTest, ScanPlansAndPinsOnlyForTheRequestedRange) {
 
     auto result_owned_cursor =
         column.Scan(nullptr,
-                    ChunkedColumnInterface::ScanOptions::ForData(
-                        0, ChunkedColumnInterface::TargetType::None));
+                    ColumnInterface::ScanOptions::ForData(
+                        0, ColumnInterface::TargetType::None));
     ASSERT_NE(result_owned_cursor, nullptr);
-    ChunkedColumnInterface::ScanBatch pin_batch;
+    ColumnInterface::ScanBatch pin_batch;
     ASSERT_TRUE(result_owned_cursor->Next(
-        2, ChunkedColumnInterface::ScanReadMode::ValidityOnly, &pin_batch));
+        2, ColumnInterface::ScanReadMode::ValidityOnly, &pin_batch));
     pin_batch = {};
     column.ManualEvictCache();
     EXPECT_FALSE(column.CellsLoaded(first_offset, 1));
 
-    auto cursor_owned_options = ChunkedColumnInterface::ScanOptions::ForData(
+    auto cursor_owned_options = ColumnInterface::ScanOptions::ForData(
         0,
-        ChunkedColumnInterface::TargetType::None,
-        ChunkedColumnInterface::ScanPinPolicy::CursorOwned);
+        ColumnInterface::TargetType::None,
+        ColumnInterface::ScanPinPolicy::CursorOwned);
     auto cursor_owned = column.Scan(nullptr, cursor_owned_options);
     ASSERT_NE(cursor_owned, nullptr);
     ASSERT_TRUE(cursor_owned->Next(
-        2, ChunkedColumnInterface::ScanReadMode::ValidityOnly, &pin_batch));
+        2, ColumnInterface::ScanReadMode::ValidityOnly, &pin_batch));
     pin_batch = {};
     column.ManualEvictCache();
     EXPECT_TRUE(column.CellsLoaded(first_offset, 1));
 
     ASSERT_TRUE(cursor_owned->Next(
-        2, ChunkedColumnInterface::ScanReadMode::ValidityOnly, &pin_batch));
+        2, ColumnInterface::ScanReadMode::ValidityOnly, &pin_batch));
     pin_batch = {};
     column.ManualEvictCache();
     EXPECT_TRUE(column.CellsLoaded(first_offset, 1));
@@ -3553,7 +3585,7 @@ TEST(VortexColumnTest, ScanPlansAndPinsOnlyForTheRequestedRange) {
     // request. A zero-length request performs no planning or pinning.
     cursor_owned->Seek(kNullableRows);
     EXPECT_FALSE(cursor_owned->Next(
-        0, ChunkedColumnInterface::ScanReadMode::ValidityOnly, &pin_batch));
+        0, ColumnInterface::ScanReadMode::ValidityOnly, &pin_batch));
     column.ManualEvictCache();
     EXPECT_FALSE(column.CellsLoaded(first_offset, 1));
 
@@ -3597,14 +3629,13 @@ TEST(VortexColumnTest, PlannerSkipCellIdsRemainFileScopedAcrossFiles) {
 
     const auto predicate = StringValue(ExpectedString(DataType::VARCHAR, 20));
     auto cursor = column.Scan(nullptr,
-                              ChunkedColumnInterface::ScanOptions::ForUnary(
+                              ColumnInterface::ScanOptions::ForUnary(
                                   0, proto::plan::OpType::Equal, predicate));
     ASSERT_NE(cursor, nullptr);
-    ChunkedColumnInterface::ScanBatch batch;
-    ASSERT_TRUE(
-        cursor->Next(2 * kNullableRows,
-                     ChunkedColumnInterface::ScanReadMode::DataAndValidity,
-                     &batch));
+    ColumnInterface::ScanBatch batch;
+    ASSERT_TRUE(cursor->Next(2 * kNullableRows,
+                             ColumnInterface::ScanReadMode::DataAndValidity,
+                             &batch));
     const auto& rows = batch.row_ids;
     EXPECT_EQ(rows, (std::vector<int64_t>{1, 5, 9, 13, 17, 20, 21, 25, 29}));
 
@@ -3735,6 +3766,31 @@ TEST(VortexColumnTest, NullableAllScalarTypesScanCorrectness) {
 
         ASSERT_EQ(column.NumRows(), kNullableRows);
         ASSERT_TRUE(column.IsNullable());
+        for (const auto policy :
+             {TakePinPolicy::Batch, TakePinPolicy::CurrentCell}) {
+            const int64_t offsets[] = {8, 1, 0, 8, kNullableRows + 1};
+            TargetBitmap mask(5, true);
+            mask[4] = false;
+            const auto mask_view = mask.view();
+            TakeOptions options;
+            options.offsets = OffsetView::From(offsets, 5);
+            options.pin_policy = policy;
+            options.candidate_mask = &mask_view;
+            auto result = column.Take(nullptr, options);
+            ASSERT_NE(result, nullptr);
+            for (int i = 0; i < 4; ++i) {
+                EXPECT_EQ(result->IsValid(i), ExpectedValid(offsets[i]));
+            }
+            EXPECT_THROW(result->IsValid(4), std::exception);
+            auto owned = result->GetOwn();
+            EXPECT_TRUE(owned.values.empty());
+            EXPECT_EQ(owned.size, 5);
+            result.reset();
+            for (int i = 0; i < 4; ++i) {
+                EXPECT_EQ(!owned.validity || owned.validity[i],
+                          ExpectedValid(offsets[i]));
+            }
+        }
         CheckNoDataScan(column);
         CheckApplyValidDataInChunk(column);
         CheckDataScan(column, type);
@@ -3765,17 +3821,33 @@ TEST(VortexColumnTest, NullableAllScalarTypesScanCorrectness) {
             }
         }
         if (type == DataType::STRING) {
-            EXPECT_NO_THROW(column.BulkRawBsonAt(
+            const uint32_t offsets[] = {8, 1, 8, 0};
+            auto result = column.Take(nullptr,
+                                      TakeOptions{OffsetView::From(offsets, 4),
+                                                  TargetType::StringView});
+            ASSERT_NE(result, nullptr);
+            const auto values = result->Access<std::string_view>();
+            for (int i = 0; i < 4; ++i) {
+                EXPECT_EQ(values[i].is_valid, ExpectedValid(offsets[i]));
+                if (ExpectedValid(offsets[i])) {
+                    EXPECT_EQ(*values[i].value,
+                              ExpectedString(type, offsets[i]));
+                }
+            }
+            const auto empty = column.Take(
                 nullptr,
-                [](BsonView, uint32_t, uint32_t) {},
-                nullptr,
-                nullptr,
-                0));
+                TakeOptions{
+                    OffsetView::From(static_cast<const uint32_t*>(nullptr), 0),
+                    TargetType::StringView});
+            ASSERT_NE(empty, nullptr);
+            EXPECT_EQ(empty->Size(), 0);
+            TakeBatch batch;
+            EXPECT_FALSE(empty->NextBatch(&batch));
         }
         if (IsVortexStringPushdownType(type)) {
             CheckNullableFilteredScanReturnsValidity(column, type);
         } else if (type == DataType::TEXT) {
-            auto options = ChunkedColumnInterface::ScanOptions::ForUnary(
+            auto options = ColumnInterface::ScanOptions::ForUnary(
                 0,
                 proto::plan::OpType::Equal,
                 StringValue(ExpectedString(type, 8)));

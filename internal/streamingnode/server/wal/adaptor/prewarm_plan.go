@@ -3,10 +3,10 @@ package adaptor
 import (
 	"context"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -17,15 +17,19 @@ func (w *walAdaptorImpl) GetPrewarmPlan(ctx context.Context, req *viewpb.GetPrew
 		return nil, viewerror.NewOnShutdownError("wal is on shutdown")
 	}
 	defer w.lifetime.Done()
-	ctx, cancel := contextutil.MergeContext(ctx, w.availableCtx)
-	defer cancel()
+	if !w.writeAdmission.Enter() {
+		return nil, viewerror.NewNotPrimaryError("WAL writer was sealed")
+	}
+	defer w.writeAdmission.Leave()
 	if req.GetShardId() == nil || req.GetVersion() == nil || req.GetLoadInfoVersion() == 0 {
 		return nil, viewerror.NewUnknownError("prewarm plan misses shard, version or load configuration")
 	}
 	if w.queryViewHandler == nil {
 		return nil, viewerror.NewViewNotFound("query view handler is unavailable")
 	}
-	lease, err := w.queryViewHandler.AcquireUpView(ctx, qviews.FromProtoShardID(req.ShardId), qviews.FromProtoQueryViewVersion(req.Version))
+	lease, err := whileWALAvailable(ctx, w.queryWriterContext(), func(ctx context.Context) (*snview.QueryViewLease, error) {
+		return w.queryViewHandler.AcquireUpView(ctx, qviews.FromProtoShardID(req.ShardId), qviews.FromProtoQueryViewVersion(req.Version))
+	})
 	if err != nil {
 		return nil, err
 	}

@@ -36,6 +36,14 @@ class BuildInputMaterializer {
     virtual void
     Add(const FieldDataPtr& batch) = 0;
 
+    // Feed missing struct rows directly without materializing synthetic ARRAY
+    // batches or placeholder strings.
+    virtual void
+    AddMissingStructRows(int64_t rows, size_t null_documents) {
+        ThrowInfo(Unsupported,
+                  "materializer does not support missing struct text rows");
+    }
+
     // Scalar materializers do not reserve vector build capacity. Vector
     // materializers delegate reservations to their selected engine.
     virtual bool

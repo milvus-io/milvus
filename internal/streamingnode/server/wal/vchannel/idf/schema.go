@@ -82,7 +82,7 @@ func (b *viewBinding) Prepare(ctx context.Context, loadInfo queryresource.LoadIn
 	if b.resolved {
 		return b.advance(ctx, qviews.FromProtoDataVersion(b.meta.GetVersion().GetDataVersion()))
 	}
-	if base.CaptureQueryView == nil {
+	if base.CaptureQueryView == nil && base.CaptureQueryViewWithContext == nil {
 		return merr.WrapErrServiceInternalMsg("BM25 preparation has no WAL snapshot provider")
 	}
 	target := proto.Clone(b.meta).(*viewpb.QueryViewMeta)
@@ -100,7 +100,7 @@ func (b *viewBinding) Prepare(ctx context.Context, loadInfo queryresource.LoadIn
 	stop := context.AfterFunc(ctx, func() { r.mu.Lock(); stage.err = ctx.Err(); r.cond.Broadcast(); r.mu.Unlock() })
 	defer stop()
 	var view walview.VChannelWALView
-	if !base.CaptureQueryView(target, func(v walview.VChannelWALView) {
+	if !base.Capture(ctx, target, func(v walview.VChannelWALView) {
 		view = v
 		r.mu.Lock()
 		stage.timeTick = v.BaseGrowingTimeTick
@@ -209,7 +209,9 @@ func (b *viewBinding) Prepare(ctx context.Context, loadInfo queryresource.LoadIn
 		r.mu.Unlock()
 		for _, oracle := range next {
 			for _, event := range batch {
-				oracle.ApplyLiveEvent(ctx, event)
+				if err := oracle.ApplyLiveEvent(ctx, event); err != nil {
+					return err
+				}
 			}
 		}
 	}

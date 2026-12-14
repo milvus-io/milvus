@@ -20,48 +20,23 @@ import (
 	"context"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
-	"github.com/milvus-io/milvus/internal/flushcommon/util"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
-	"github.com/milvus-io/milvus/pkg/v3/util/ratelimitutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // getQuotaMetrics returns DataNodeQuotaMetrics.
-func (node *DataNode) getQuotaMetrics() (*metricsinfo.DataNodeQuotaMetrics, error) {
-	var err error
-	rms := make([]metricsinfo.RateMetric, 0)
-	getRateMetric := func(label metricsinfo.RateMetricLabel) {
-		rate, err2 := util.GetRateCollector().Rate(label, ratelimitutil.DefaultAvgDuration)
-		if err2 != nil {
-			err = err2
-			return
-		}
-		rms = append(rms, metricsinfo.RateMetric{
-			Label: label,
-			Rate:  rate,
-		})
-	}
-	getRateMetric(metricsinfo.InsertConsumeThroughput)
-	getRateMetric(metricsinfo.DeleteConsumeThroughput)
-	if err != nil {
-		return nil, err
-	}
-
-	minFGChannel, minFGTt := util.GetRateCollector().GetMinFlowGraphTt()
+func (node *DataNode) getQuotaMetrics() *metricsinfo.DataNodeQuotaMetrics {
 	return &metricsinfo.DataNodeQuotaMetrics{
-		Hms: metricsinfo.HardwareMetrics{},
-		Rms: rms,
-		Fgm: metricsinfo.FlowGraphMetric{
-			MinFlowGraphChannel: minFGChannel,
-			MinFlowGraphTt:      minFGTt,
+		Rms: []metricsinfo.RateMetric{
+			{Label: metricsinfo.InsertConsumeThroughput},
+			{Label: metricsinfo.DeleteConsumeThroughput},
 		},
-		Effect: metricsinfo.NodeEffect{
-			NodeID: node.GetSession().ServerID,
-		},
-	}, nil
+		Fgm:    metricsinfo.FlowGraphMetric{MinFlowGraphTt: typeutil.MaxTimestamp},
+		Effect: metricsinfo.NodeEffect{NodeID: node.GetSession().ServerID},
+	}
 }
 
 func (node *DataNode) getSystemInfoMetrics(ctx context.Context, _ *milvuspb.GetMetricsRequest) (string, error) {
@@ -69,10 +44,7 @@ func (node *DataNode) getSystemInfoMetrics(ctx context.Context, _ *milvuspb.GetM
 	usedMem := hardware.GetUsedMemoryCount()
 	totalMem := hardware.GetMemoryCount()
 
-	quotaMetrics, err := node.getQuotaMetrics()
-	if err != nil {
-		return "", err
-	}
+	quotaMetrics := node.getQuotaMetrics()
 
 	used, total, err := hardware.GetDiskUsage(paramtable.Get().LocalStorageCfg.Path.GetValue())
 	if err != nil {

@@ -10,6 +10,10 @@ import (
 
 // AcquireResource describes a resource acquisition request for a new Preparing view.
 type AcquireResource struct {
+	// Retry rebinds callbacks for a failed acquisition while retaining its read
+	// base. A role change may require the same version to prepare again.
+	Retry bool
+
 	// Key identifies the query view.
 	Key qviews.QueryViewKey
 
@@ -89,4 +93,18 @@ type GrowingSegmentHandle interface {
 	Collection() *segcore.CCollection
 	Segment() segcore.CSegment
 	Release()
+}
+
+// GrowingSearchIdentity identifies a physical segment and the read binding that made it visible.
+type GrowingSearchIdentity struct {
+	Segment    segcore.CSegmentInterface
+	Collection *segcore.CCollection
+	Version    qviews.DataVersion
+}
+
+// A batch may outlive its first RPC. Borrow keeps that handle's full read binding alive.
+type BorrowableGrowingSegmentHandle interface {
+	GrowingSegmentHandle
+	SearchIdentity() GrowingSearchIdentity
+	Borrow() func()
 }

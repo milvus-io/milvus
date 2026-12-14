@@ -96,12 +96,14 @@ func TestLoadCollectionWarmupPartialFieldIndexes(t *testing.T) {
 func TestLoadCollectionWarmupAdmissionVersion(t *testing.T) {
 	paramtable.Init()
 	for _, tc := range []struct {
-		name    string
-		version string
-		want    uint64
-		failure bool
+		name     string
+		version  string
+		want     uint64
+		failure  bool
+		omitHint bool
 	}{
 		{name: "accepted load", version: "42", want: 42},
+		{name: "ordinary load strips internal version", version: "42", want: 42, omitHint: true},
 		{name: "older coordinator"},
 		{name: "malformed metadata", version: "invalid"},
 		{name: "overflow", version: "18446744073709551616"},
@@ -126,15 +128,17 @@ func TestLoadCollectionWarmupAdmissionVersion(t *testing.T) {
 			mix.EXPECT().LoadCollection(mock.Anything, mock.Anything).Return(status, nil).Once()
 			task := &LoadCollectionTask{LoadCollectionRequest: &milvuspb.LoadCollectionRequest{
 				Base: commonpbutil.NewMsgBase(), DbName: "default", CollectionName: "warmup_test",
-				LoadParams: map[string]string{common.WarmupHintKey: "true"},
 			}, mixCoord: mix}
+			if !tc.omitHint {
+				task.LoadParams = map[string]string{common.WarmupHintKey: "true"}
+			}
 			task.MetaCache = cache
 			require.NoError(t, task.PreExecute(t.Context()))
 			require.NoError(t, task.Execute(t.Context()))
 			collectionID, version, requested := task.PrewarmTarget()
 			require.EqualValues(t, 100, collectionID)
 			require.Equal(t, tc.want, version)
-			require.True(t, requested)
+			require.Equal(t, !tc.omitHint, requested)
 			require.Equal(t, map[string]string{"existing": "preserved"}, task.result.GetExtraInfo())
 			require.Equal(t, !tc.failure, task.result.GetErrorCode() == commonpb.ErrorCode_Success)
 		})

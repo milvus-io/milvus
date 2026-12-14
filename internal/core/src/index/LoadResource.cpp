@@ -40,8 +40,9 @@
 #include "nlohmann/json.hpp"
 #include "storage/EntryStreamUtils.h"
 #include "storage/LoadAdmissionController.h"
+#include "storage/ThreadPools.h"
 #include "storage/artifact/FileSource.h"
-#include "storage/AsyncLoadExecutor.h"
+#include "storage/LoadScheduling.h"
 #include "folly/coro/BlockingWait.h"
 #include "folly/coro/WithCancellation.h"
 #include "storage/PluginLoader.h"
@@ -266,10 +267,7 @@ ResolveLegacyHybridIndexType(const std::vector<std::string>& index_files,
         return {};
     }
     try {
-        const auto priority =
-            op_ctx && op_ctx->runtime_load_priority.value_or(0) != 0
-                ? proto::common::LoadPriority::LOW
-                : proto::common::LoadPriority::HIGH;
+        const auto priority = milvus::ResolveLoadPriority(op_ctx);
         auto read_type = [&]() -> folly::coro::Task<std::vector<uint8_t>> {
             storage::LoadOptions options;
             options.op_ctx = op_ctx;
@@ -284,7 +282,8 @@ ResolveLegacyHybridIndexType(const std::vector<std::string>& index_files,
         };
         const auto type =
             folly::coro::blockingWait(folly::coro::co_withExecutor(
-                storage::ResolveAsyncLoadExecutor({}, priority), read_type()));
+                storage::ResolveLoadExecutor({}, op_ctx, priority),
+                read_type()));
         storage::ThrowIfCancelled(token, "inspect legacy hybrid metadata");
         if (type.size() != sizeof(uint8_t)) {
             LOG_WARN(
@@ -430,6 +429,21 @@ ScalarIndexLoadResourceWithOverhead(
                 SaturatingMultiply(index_size_in_bytes, uint64_t{2});
             request.max_disk_cost = 0;
         }
+        request.has_raw_data = false;
+    } else if (index_type == milvus::index::BSI_INDEX_TYPE) {
+        // A bit-sliced index is always loaded on the heap, with or without
+        // mmap: every entry of the file is read into the bitmap it becomes,
+        // so the resident size is at most the file size.
+        // BitSlicedIndex::FromState then validates the loaded state with a
+        // slice walk that holds two row-count bitmaps.
+        request.final_memory_cost = index_size_in_bytes;
+        request.final_disk_cost = 0;
+        request.max_memory_cost = SaturatingAdd(
+            index_size_in_bytes,
+            SaturatingAdd(
+                SaturatingMultiply(ValidityBitmapBytes(num_rows), uint64_t{2}),
+                stream_memory_overhead));
+        request.max_disk_cost = 0;
         request.has_raw_data = false;
     } else if (index_type == milvus::index::BITMAP_INDEX_TYPE) {
         if (mmap_enable) {
@@ -747,7 +761,8 @@ ScalarIndexFileLoadResource(
             .value_or(1);
     const bool use_async_load = context.use_async_load.value_or(
         milvus::storage::LoadAsyncReadEnabled());
-    if (version < 3 && index_params.at(INDEX_TYPE) != FMINDEX_INDEX_TYPE) {
+    if (version < 3 && index_params.at(INDEX_TYPE) != FMINDEX_INDEX_TYPE &&
+        index_params.at(INDEX_TYPE) != BSI_INDEX_TYPE) {
         // Legacy async callers estimate their prepared source directly.
         auto resolved_params = index_params;
         if (resolved_params.at(INDEX_TYPE) == HYBRID_INDEX_TYPE) {
@@ -814,6 +829,10 @@ PackedScalarIndexLoadResource(
         resolved_params["index_type"] = resolved;
     }
     const auto& type = resolved_params.at(INDEX_TYPE);
+    if (type == BSI_INDEX_TYPE) {
+        // Its entries are read into heap bitmaps whatever the request asks.
+        mmap_enable = false;
+    }
     const bool file_stream = type == INVERTED_INDEX_TYPE ||
                              type == NGRAM_INDEX_TYPE ||
                              type == RTREE_INDEX_TYPE;

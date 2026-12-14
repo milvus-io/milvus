@@ -48,7 +48,7 @@ func TestRecoveredPinWaitsForAcceptedBodyAfterExpiration(t *testing.T) {
 	}
 	body := message.CreateTestEmptyInsertMesage(1, nil).WithTimeTick(20).WithLastConfirmed(floor).
 		WithTxnContext(session.TxnContext()).IntoImmutableMessage(walimplstest.NewTestMessageID(40))
-	session.AddNewMessageDoneAndKeepalive(20, message.MessageTypeInsert)
+	session.AddNewMessageDoneAndKeepalive(body)
 	last.AddConfirmedDetails(sortedDetails{&AckDetail{Message: body, TxnSession: session, EndTimestamp: 21}}, 22)
 	require.True(t, body.MessageID().EQ(last.GetLastConfirmedMessageID()), "completion must not renew a terminal transaction's pin")
 	manager.CleanupTxnUntil(22)
@@ -100,7 +100,7 @@ func TestRecoveredAckEntriesFollowActualSessionLifecycle(t *testing.T) {
 			switch finish {
 			case "commit":
 				require.NoError(t, first.AddNewMessage(context.Background(), finishTT))
-				first.AddNewMessageDoneAndKeepalive(finishTT, message.MessageTypeInsert)
+				first.AddNewMessageDoneAndKeepalive(message.CreateTestEmptyInsertMesage(1, nil).WithTimeTick(finishTT).WithLastConfirmed(floor).IntoImmutableMessage(walimplstest.NewTestMessageID(21)))
 				require.NoError(t, first.RequestCommitAndWait(context.Background(), finishTT, 1))
 				first.CommitDone()
 			case "rollback":

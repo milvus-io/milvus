@@ -29,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
+	"github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/metacache"
 	catalogmocks "github.com/milvus-io/milvus/internal/metastore/mocks"
 	"github.com/milvus-io/milvus/internal/metastore/model"
@@ -477,37 +478,28 @@ func (s *indexTaskSuite) TestCreateTaskOnWorkerVectorArrayMissingBinlogOnStaleSc
 		enoughRows = int64(10000)
 	)
 
-	catalog := catalogmocks.NewDataCoordCatalog(s.T())
-	catalog.EXPECT().AlterSegmentIndexes(mock.Anything, mock.Anything).Return(nil)
-
-	mt := &meta.Meta{
-		// A real meta always has a collection cache; task pricing reads it.
-		MetaStore: metacache.NewMetaStore(nil),
-		Segments: meta.NewSegmentsInfoWithSegments(map[int64]*meta.SegmentInfo{
-			s.segID: {
-				SegmentInfo: &datapb.SegmentInfo{
-					ID:            s.segID,
-					CollectionID:  s.collID,
-					PartitionID:   s.partID,
-					InsertChannel: "ch1",
-					NumOfRows:     enoughRows,
-					State:         commonpb.SegmentState_Flushed,
-					MaxRowNum:     enoughRows,
-					Level:         datapb.SegmentLevel_L2,
-					SchemaVersion: 0,
-				},
-			},
-		}),
+	ctx := s.T().Context()
+	mt, dm, err := NewMemoryMetaWithIndex(s.T())
+	s.Require().NoError(err)
+	im := dm.IndexMeta
+	s.Require().True(im.UsesSegmentSummaries())
+	s.Require().NoError(mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: s.segID, CollectionID: s.collID, PartitionID: s.partID,
+		State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L2,
+		StorageVersion: storage.StorageV2, NumOfRows: enoughRows,
+	})))
+	s.Require().NoError(im.CreateIndex(ctx, &model.Index{
+		CollectionID: s.collID, FieldID: s.fieldID, IndexID: s.indexID,
+		IndexParams: []*commonpb.KeyValuePair{
+			{Key: common.IndexTypeKey, Value: "HNSW"},
+			{Key: common.MetricTypeKey, Value: "MAX_SIM_COSINE"},
+		},
+	}))
+	segIndex := &model.SegmentIndex{
+		CollectionID: s.collID, PartitionID: s.partID, SegmentID: s.segID,
+		IndexID: s.indexID, BuildID: s.taskID, NumRows: enoughRows,
 	}
-	im := createIndexMetaWithSegment(catalog, s.collID, s.partID, s.segID, s.indexID, s.fieldID, s.taskID)
-	mt.IndexCatalog = im
-	im.Indexes[s.collID][s.indexID].IndexParams = []*commonpb.KeyValuePair{
-		{Key: common.IndexTypeKey, Value: "HNSW"},
-		{Key: common.MetricTypeKey, Value: "MAX_SIM_COSINE"},
-	}
-	segIndex, ok := im.SegmentBuildInfo.Get(s.taskID)
-	s.True(ok)
-	segIndex.NumRows = enoughRows
+	s.Require().NoError(im.AddSegmentIndex(ctx, segIndex))
 
 	handler := meta.NewNMockHandler(s.T())
 	handler.EXPECT().GetCollection(mock.Anything, s.collID).Return(&meta.CollectionInfo{
@@ -535,6 +527,64 @@ func (s *indexTaskSuite) TestCreateTaskOnWorkerVectorArrayMissingBinlogOnStaleSc
 
 	s.Equal(indexpb.JobState_JobStateFinished, indexpb.JobState(it.IndexState))
 	s.Equal("fake finished index success", it.FailReason)
+	rows, err := mt.Catalog.ListSegmentIndexes(ctx, s.collID)
+	s.Require().NoError(err)
+	s.Require().Len(rows, 1)
+	s.Equal(s.taskID, rows[0].BuildID)
+	s.Equal(commonpb.IndexState_Finished, rows[0].IndexState)
+	s.Empty(rows[0].IndexFileKeys)
+	s.Equal("fake finished index success", rows[0].FailReason)
+}
+
+func (s *indexTaskSuite) TestExternalVectorIndexNeedsWorker() {
+	const rows = int64(10000)
+	for _, tc := range []struct {
+		name          string
+		topLevel      bool
+		schemaVersion int32
+		binlogs       []*datapb.FieldBinlog
+	}{
+		{name: "added child before refresh", schemaVersion: 2, binlogs: []*datapb.FieldBinlog{{ChildFields: []int64{101}}}},
+		{name: "refreshed child after restart and unrelated add", schemaVersion: 3},
+		{name: "nullable top-level vector without null counts", topLevel: true, schemaVersion: 1},
+	} {
+		s.Run(tc.name, func() {
+			ctx := s.T().Context()
+			mt, dm, err := NewMemoryMetaWithIndex(s.T())
+			s.Require().NoError(err)
+			field := &schemapb.FieldSchema{
+				FieldID: 102, Name: "items[vec]", ExternalField: "source[vec]", Nullable: true,
+				DataType: schemapb.DataType_ArrayOfVector, ElementType: schemapb.DataType_FloatVector, ElementNullable: true,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "8"}},
+			}
+			schema := &schemapb.CollectionSchema{Version: tc.schemaVersion, ExternalSpec: `{"format":"parquet"}`}
+			if tc.topLevel {
+				field.Name, field.ExternalField, field.DataType = "vec", "vec", schemapb.DataType_FloatVector
+				field.ElementType, field.ElementNullable = schemapb.DataType_None, false
+				schema.Fields = []*schemapb.FieldSchema{field}
+			} else {
+				schema.StructArrayFields = []*schemapb.StructArrayFieldSchema{{FieldID: 100, Name: "items", ExternalField: "source", Fields: []*schemapb.FieldSchema{field}}}
+			}
+			mt.AddCollection(&meta.CollectionInfo{ID: s.collID, Schema: schema})
+			s.Require().NoError(mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+				ID: s.segID, CollectionID: s.collID, PartitionID: s.partID, NumOfRows: rows, Binlogs: tc.binlogs,
+				State: commonpb.SegmentState_Flushed, Level: datapb.SegmentLevel_L1, StorageVersion: storage.StorageV3,
+				SchemaVersion: tc.schemaVersion - 1, ManifestPath: packed.MarshalManifestPath("segment", 1),
+			})))
+			indexMeta := dm.IndexMeta
+			s.Require().NoError(indexMeta.CreateIndex(ctx, &model.Index{
+				CollectionID: s.collID, FieldID: field.FieldID, IndexID: s.indexID,
+				IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}, {Key: common.MetricTypeKey, Value: "COSINE"}},
+			}))
+			job := &model.SegmentIndex{CollectionID: s.collID, PartitionID: s.partID, SegmentID: s.segID, IndexID: s.indexID, BuildID: s.taskID, NumRows: rows}
+			s.Require().NoError(indexMeta.AddSegmentIndex(ctx, job))
+			build := NewIndexBuildTask(job, 1, mt, indexMeta, meta.NewMockHandlerWithMeta(mt), nil, NewIndexEngineVersionManager())
+			s.Equal(rows, effectiveIndexRows(mt.GetSegment(ctx, s.segID), rows, field, schema))
+			s.False(build.CanCompleteOnCoordinator())
+			s.NotNil(build.prepareForWorker(ctx))
+			s.Equal(task.LocalNeedsWorker, build.CompleteOnCoordinator(ctx, nil))
+		})
+	}
 }
 
 func (s *indexTaskSuite) TestCreateTaskOnWorkerVectorArrayManifestBackedProceeds() {
@@ -978,19 +1028,27 @@ func (s *indexTaskSuite) TestQueryTaskOnWorkerAbortsWhenTargetDropped() {
 		return job
 	}
 
-	s.Run("index dropped", func() {
+	s.Run("index dropped before recovery", func() {
 		catalog := catalogmocks.NewDataCoordCatalog(s.T())
-		catalog.EXPECT().AlterSegmentIndexes(mock.Anything, mock.Anything).Return(nil)
-		it, _ := s.newInProgressTaskWithMeta(catalog)
+		it, mt := s.newInProgressTaskWithMeta(catalog)
 		it.indexMeta.Indexes[s.collID][s.indexID].IsDeleted = true
 
-		// No QueryIndex expectation: the dropped target is detected before
-		// polling the worker, and the job is canceled before meta is written.
-		cluster := session.NewMockCluster(s.T())
-		cluster.EXPECT().DropIndex(int64(1), s.taskID).Return(nil)
-		it.QueryTaskOnWorker(cluster)
+		var recovered *indexBuildTask
+		scheduler := task.NewMockGlobalScheduler(s.T())
+		scheduler.EXPECT().Enqueue(mock.Anything).Run(func(enqueued task.Task) {
+			recovered = enqueued.(*indexBuildTask)
+		}).Once()
+		NewIndexInspector(context.Background(), nil, mt, it.indexMeta, scheduler, nil, nil, nil, nil).reloadFromMeta()
+		s.Require().NotNil(recovered)
 
-		s.Equal(indexpb.JobState_JobStateFailed, indexpb.JobState(it.IndexState))
+		// The scheduler can cancel the recovered job before persisting a
+		// terminal state that makes it eligible for GC.
+		cluster := session.NewMockCluster(s.T())
+		drop := cluster.EXPECT().DropIndex(int64(1), s.taskID).Return(nil).Once()
+		catalog.EXPECT().AlterSegmentIndexes(mock.Anything, mock.Anything).Return(nil).Once().NotBefore(drop)
+		recovered.QueryTaskOnWorker(cluster)
+
+		s.Equal(indexpb.JobState_JobStateFailed, indexpb.JobState(recovered.IndexState))
 		job := assertMetaState(it.indexMeta, commonpb.IndexState_Failed)
 		s.Contains(job.FailReason, "index")
 	})

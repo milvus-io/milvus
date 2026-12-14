@@ -272,6 +272,30 @@ var (
 			statusLabelName,
 		})
 
+	DataCoordPKIndexCompactionTaskNum = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "pkindex_compaction_task_num",
+			Help:      "number of primary key index compaction tasks in flight",
+		})
+
+	DataCoordPKIndexCompactionTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "pkindex_compaction_total",
+			Help:      "number of primary key index compactions that ended, by rule and result",
+		}, []string{"rule", "result"})
+
+	DataCoordPKIndexCompactionBytes = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataCoordRole,
+			Name:      "pkindex_compaction_bytes_total",
+			Help:      "bytes of primary key index tables that compactions read (in) and wrote (out)",
+		}, []string{"direction"})
+
 	DataCoordCompactionLatency = newVChannelHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: milvusNamespace,
@@ -574,32 +598,6 @@ var (
 			Help:      "number of segment index catalog records handled by manifest backfill, by outcome",
 		}, []string{statusLabelName})
 
-	DataCoordManifestIndexRollbackPending = prometheus.NewGauge(prometheus.GaugeOpts{
-		Namespace: milvusNamespace, Subsystem: typeutil.DataCoordRole,
-		Name: "manifest_index_rollback_pending_segments",
-		Help: "number of candidate segments in the current rollback record scan before batch limiting",
-	})
-	DataCoordManifestIndexRollbackPendingRecords = prometheus.NewGauge(prometheus.GaugeOpts{
-		Namespace: milvusNamespace, Subsystem: typeutil.DataCoordRole,
-		Name: "manifest_index_rollback_pending_records",
-		Help: "number of in-memory segment index records still known to lack a catalog row",
-	})
-	DataCoordManifestIndexRollbackReady = prometheus.NewGauge(prometheus.GaugeOpts{
-		Namespace: milvusNamespace, Subsystem: typeutil.DataCoordRole,
-		Name: "manifest_index_rollback_ready",
-		Help: "one after an active complete scan finds no manifest-resident in-memory index records; zero otherwise",
-	})
-	DataCoordManifestIndexRollbackRecords = prometheus.NewCounter(prometheus.CounterOpts{
-		Namespace: milvusNamespace, Subsystem: typeutil.DataCoordRole,
-		Name: "manifest_index_rollback_records_total",
-		Help: "number of segment index records successfully restored to etcd by rollback",
-	})
-	DataCoordManifestIndexRollbackAttempts = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Namespace: milvusNamespace, Subsystem: typeutil.DataCoordRole,
-		Name: "manifest_index_rollback_segments_total",
-		Help: "number of segment rollback attempts by outcome",
-	}, []string{statusLabelName})
-
 	DataCoordSnapshotExportJobLatency = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: milvusNamespace,
@@ -612,6 +610,7 @@ var (
 
 // RegisterDataCoord registers DataCoord metrics
 func RegisterDataCoord(registry *prometheus.Registry) {
+	registry.MustRegister(DataCoordQuotaCacheWork, DataCoordQuotaCachePending)
 	registry.MustRegister(DataCoordNumDataNodes)
 	registry.MustRegister(DataCoordNumSegments)
 	registry.MustRegister(DataCoordNumCollections)
@@ -626,6 +625,9 @@ func RegisterDataCoord(registry *prometheus.Registry) {
 	registry.MustRegister(DataCoordCompactedSegmentSize)
 	registry.MustRegister(DataCoordCompactionTaskNum)
 	registry.MustRegister(DataCoordCompactionLatency)
+	registry.MustRegister(DataCoordPKIndexCompactionTaskNum)
+	registry.MustRegister(DataCoordPKIndexCompactionTotal)
+	registry.MustRegister(DataCoordPKIndexCompactionBytes)
 	registry.MustRegister(ImportJobLatency)
 	registry.MustRegister(ImportTaskLatency)
 	registry.MustRegister(DataCoordSizeStoredL0Segment)
@@ -659,11 +661,6 @@ func RegisterDataCoord(registry *prometheus.Registry) {
 	registry.MustRegister(DataCoordSnapshotExportJobLatency)
 	registry.MustRegister(DataCoordManifestIndexBackfillPending)
 	registry.MustRegister(DataCoordManifestIndexBackfillRecords)
-	registry.MustRegister(DataCoordManifestIndexRollbackPending)
-	registry.MustRegister(DataCoordManifestIndexRollbackPendingRecords)
-	registry.MustRegister(DataCoordManifestIndexRollbackReady)
-	registry.MustRegister(DataCoordManifestIndexRollbackRecords)
-	registry.MustRegister(DataCoordManifestIndexRollbackAttempts)
 	registerStreamingCoord(registry)
 }
 
