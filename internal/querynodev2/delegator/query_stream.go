@@ -24,7 +24,6 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus/internal/util/grpcclient"
 	"github.com/milvus-io/milvus/internal/util/queryutil"
 	qtype "github.com/milvus-io/milvus/internal/util/typeutil"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -65,9 +64,7 @@ func (sd *shardDelegator) reduceQueryStreams(ctx context.Context, req *querypb.Q
 			}
 			stream, err := task.worker.QuerySegmentsReduceStream(workerReadContext(ctx), task.req, streamChunkBytes)
 			if err != nil {
-				if grpcclient.IsServerIDMismatchErr(err) && task.req.GetScope() == querypb.DataScope_Historical {
-					sd.distribution.MarkOfflineSegments(task.req.GetReq().GetBase().GetTargetID(), task.req.GetSegmentIDs())
-				}
+				sd.handleWorkerReadError(ctx, task.req.GetScope(), task.req.GetReq().GetBase().GetTargetID(), err)
 				cancel(err)
 				return err
 			}

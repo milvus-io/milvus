@@ -362,6 +362,9 @@ func (s *DelegatorSuite) TestOrderedReduceStreamFirstChunk() {
 
 func TestDelegatorStreamLateWorkerMismatchAfterSegmentMove(t *testing.T) {
 	paramtable.Init()
+	prevNodeID := paramtable.GetNodeID()
+	paramtable.SetNodeID(1)
+	defer paramtable.SetNodeID(prevNodeID)
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{
 		FieldID: 100, DataType: schemapb.DataType_Int64, IsPrimaryKey: true,
 	}}}
