@@ -281,13 +281,19 @@ func (m *ShardViewManager) statsLocked() *ShardStats {
 		case qviews.QueryViewStateUp:
 			schema := sm.View().GetMeta().GetSchemaVersion()
 			if old, ok := stats.UpBySchema[schema]; !ok || version.GT(old.Version) {
-				stats.UpBySchema[schema] = SchemaUpView{Version: version, LoadInfoVersion: sm.View().GetMeta().GetLoadInfoVersion()}
+				stats.UpBySchema[schema] = SchemaUpView{
+					Version: version, LoadInfoVersion: sm.View().GetMeta().GetLoadInfoVersion(),
+					RequiredNodes: servingNodeIDs(sm.View()),
+				}
 			}
 			if stats.UpVersion == nil || version.GT(*stats.UpVersion) {
 				stats.UpVersion = &version
 				stats.UpLoadInfoVersion = sm.View().GetMeta().GetLoadInfoVersion()
 				stats.UpSchemaVersion = sm.View().GetMeta().GetSchemaVersion()
-				stats.UpNodes = viewNodeIDs(sm.View())
+				stats.UpNodes = stats.UpBySchema[schema].RequiredNodes
+				if len(stats.UpNodes) != len(sm.View().GetQueryNode()) {
+					stats.UpNodes = viewNodeIDs(sm.View()) // Keep the full footprint, including empty partitions.
+				}
 				stats.UpPlacement = viewPlacement(sm)
 			}
 		case qviews.QueryViewStatePreparing, qviews.QueryViewStateReady:
@@ -352,6 +358,20 @@ func viewPlacement(sm *CoordQueryViewStateMachine) *ViewPlacement {
 		}
 	}
 	return p
+}
+
+// The query plan only selects a worker when a partition has sealed segments.
+func servingNodeIDs(view *viewpb.QueryViewOfShard) []int64 {
+	nodes := make([]int64, 0, len(view.GetQueryNode()))
+	for _, node := range view.GetQueryNode() {
+		for _, partition := range node.GetPartitions() {
+			if len(partition.GetSegmentIds()) > 0 {
+				nodes = append(nodes, node.GetNodeId())
+				break
+			}
+		}
+	}
+	return nodes
 }
 
 func viewNodeIDs(view *viewpb.QueryViewOfShard) []int64 {
@@ -521,6 +541,11 @@ func (m *ShardViewManager) addPreparing(ctx context.Context, builder *qviews.Que
 	err = m.validateManualPreparationLocked(view, source, preparation)
 	if err == nil {
 		err = ctx.Err()
+	}
+	// Admission follows both unlocked reference acquisitions. Check the
+	// published placement before allocating a version or preempting a view.
+	if err == nil && !builder.PlacementCurrent() {
+		err = merr.WrapErrServiceUnavailableMsg("placement for shard %s changed during preparation", m.shardID.String())
 	}
 	if err != nil {
 		holdTimer.End(nil)

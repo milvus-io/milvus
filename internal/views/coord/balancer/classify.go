@@ -123,9 +123,8 @@ func classifyShard(snap *planningContext, shardID qviews.ShardID) actionKind {
 }
 
 func eligibleShardNode(snap balanceInput, cfg *loadmgr.LoadConfig, id qviews.ShardID, node int64) bool {
-	n := snap.NodesMap()[node]
 	r := findReplica(cfg, id.ReplicaID)
-	return n != nil && n.Alive && !n.Stopping && r != nil && n.ResourceGroup == r.ResourceGroup
+	return r != nil && snap.GetNode(node).EligibleFor(r.ResourceGroup)
 }
 
 func healthyUp(snap balanceInput, id qviews.ShardID) bool {

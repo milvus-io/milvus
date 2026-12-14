@@ -12,6 +12,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
 	"github.com/milvus-io/milvus/internal/views/coord/resource"
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func TestQueryViewReplicaAllocationWithoutLegacyManager(t *testing.T) {
@@ -45,10 +46,19 @@ func TestQueryViewReplicaManagementWithoutLegacyManager(t *testing.T) {
 	version := s.qviewsRuntime.loadConfigStore.GetConfigVersion(1)
 	s.qviewsRuntime.resources = &resource.Resources{VChannels: func(context.Context, int64) ([]string, error) { return []string{"v0", "v1"}, nil }}
 	v := &qviews.QueryViewVersion{QueryVersion: 1}
+	// These synthetic SN views retain historical membership for the
+	// management DTO. Supply the public read fence normally set by the Registry.
+	public := int32(0)
+	up := func(load uint64, resident ...int64) *coordview.ShardStats {
+		return &coordview.ShardStats{
+			UpVersion: v, UpLoadInfoVersion: load, ResidentNodes: resident, PublishedSchema: &public,
+			UpBySchema: map[int32]coordview.SchemaUpView{public: {Version: *v, LoadInfoVersion: load}},
+		}
+	}
 	stats := map[qviews.ShardID]*coordview.ShardStats{
-		{ReplicaID: 11, VChannel: "v0"}: {UpVersion: v, UpLoadInfoVersion: version, ResidentNodes: []int64{1}},
-		{ReplicaID: 11, VChannel: "v1"}: {UpVersion: v, UpLoadInfoVersion: version, ResidentNodes: []int64{1}},
-		{ReplicaID: 12, VChannel: "v0"}: {UpVersion: v, UpLoadInfoVersion: version, ResidentNodes: []int64{2}},
+		{ReplicaID: 11, VChannel: "v0"}: up(version, 1),
+		{ReplicaID: 11, VChannel: "v1"}: up(version, 1),
+		{ReplicaID: 12, VChannel: "v0"}: up(version, 2),
 	}
 	patch := mockey.Mock((*coordview.ShardViewRegistry).SnapshotForCollection).To(func(*coordview.ShardViewRegistry, int64) *coordview.ShardViewSnapshot {
 		return coordview.NewShardViewSnapshot(1, stats)
@@ -63,9 +73,16 @@ func TestQueryViewReplicaManagementWithoutLegacyManager(t *testing.T) {
 	errors := s.CheckReplicasServiceable(t.Context(), 1)
 	require.Len(t, errors, 1)
 	require.Contains(t, errors, int64(12), "a missing expected shard is not serving")
-	stats[qviews.ShardID{ReplicaID: 12, VChannel: "v1"}] = &coordview.ShardStats{UpVersion: v, UpLoadInfoVersion: version - 1}
+	last := qviews.ShardID{ReplicaID: 12, VChannel: "v1"}
+	stats[last] = up(version - 1)
 	require.Contains(t, s.CheckReplicasServiceable(t.Context(), 1), int64(12), "old load version is not ready")
-	stats[qviews.ShardID{ReplicaID: 12, VChannel: "v1"}].UpLoadInfoVersion = version
+	stats[last] = up(version)
+	other := int32(1)
+	stats[last].PublishedSchema = &other
+	stats[last].UpBySchema[other] = coordview.SchemaUpView{Version: *v, LoadInfoVersion: version}
+	require.ErrorIs(t, s.CheckReplicasServiceable(t.Context(), 1)[12], merr.ErrServiceNotReady)
+	stats[last] = up(version)
+	require.Empty(t, s.CheckReplicasServiceable(t.Context(), 1))
 	loaded, outgoing, incoming := s.qviewsResourceGroupStats("a")
 	require.EqualValues(t, 1, loaded[1])
 	require.Zero(t, outgoing[1])

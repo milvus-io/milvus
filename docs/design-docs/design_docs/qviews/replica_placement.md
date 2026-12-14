@@ -14,8 +14,18 @@ requirements for replicas of the same collection.
 ## 1. Planning Domain and Invariants
 
 Each `(CollectionID, ResourceGroup)` is an independent planning domain. Let N
-be the number of Alive, non-Stopping QueryNodes in that resource group, and R
+be the number of Alive, non-Stopping workers with an
+[effective binding](balancer_cache.md#52-sources) to that resource group, and R
 the desired number of replicas for the collection in that resource group.
+Alive requires a current QC Worker session and a matching resolver route.
+A superseded lease stays excluded even if its replacement disappears first.
+Administrative suspension withdraws a worker from N. Automatic placement,
+manual move destinations and published-schema recovery all use the resulting
+replica targets. The [admission check](balancer_cache.md#7-applying-plans-from-mixed-time-reads)
+revalidates the affected load, ownership and worker eligibility after reference
+acquisition. Existing Up views retain their normal handoff and cleanup
+lifecycle. A manual evacuation may leave unchanged segments on their old
+worker while moving other segments to an eligible destination.
 Different collections may share nodes; there is no global exclusive ownership.
 
 For R > 0, the following quota rules apply, including when N < R:
@@ -27,7 +37,7 @@ For R > 0, the following quota rules apply, including when N < R:
 - Given existing unique ownership, first minimize ownership changes for nodes
   that remain alive and within the domain, then heuristically reduce the number
   of rows that must be loaded.
-- Targets constrain new views. Existing views may remain outside their targets
+- Targets constrain new placements. Existing views may remain outside their targets
   until safe replacement and cleanup complete.
 
 When N < R, the scheduler suspends new placement for excess replicas. Since floor(N/R)=0,

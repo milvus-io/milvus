@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/blang/semver/v4"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"google.golang.org/grpc"
@@ -48,9 +49,20 @@ type ManagerClient interface {
 // NodeInfo is the basic QueryNode identity discovered from session service discovery.
 type NodeInfo struct {
 	ServerID     int64
+	LeaseID      int64
 	Address      string
 	Stopping     bool
 	ServerLabels map[string]string
+}
+
+const workerVersionRange = ">=2.6.0-dev"
+
+var supportsWorker = semver.MustParseRange(workerVersionRange)
+
+// IsWorkerSession applies the same version and embedding rules as discovery
+// to QueryCoord's raw session. Stopping workers may still serve an UpView.
+func IsWorkerSession(s *sessionutil.Session) bool {
+	return s.ServerName == typeutil.QueryNodeRole && supportsWorker(s.Version) && isQueryableQueryNodeSession(&s.SessionRaw)
 }
 
 // NewManagerClient creates a new QueryNode manager client using etcd session discovery.
@@ -59,7 +71,7 @@ func NewManagerClient(etcdCli *clientv3.Client) ManagerClient {
 	rb := resolver.NewSessionBuilder(
 		etcdCli,
 		discoverer.OptSDPrefix(role),
-		discoverer.OptSDVersionRange(">=2.6.0-dev"),
+		discoverer.OptSDVersionRange(workerVersionRange),
 		discoverer.OptSDSessionFilter(isQueryableQueryNodeSession),
 	)
 	dialTimeout := paramtable.Get().QueryNodeGrpcClientCfg.DialTimeout.GetAsDuration(time.Millisecond)

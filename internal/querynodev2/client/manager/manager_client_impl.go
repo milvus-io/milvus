@@ -105,27 +105,21 @@ func (c *managerClientImpl) GetAllQueryNodes(ctx context.Context) (map[int64]*No
 		return nil, err
 	}
 
+	return queryNodes(state), nil
+}
+
+func queryNodes(state resolver.VersionedState) map[int64]*NodeInfo {
 	result := make(map[int64]*NodeInfo, len(state.State.Addresses))
 	for serverID, session := range state.Sessions() {
 		result[serverID] = &NodeInfo{
 			ServerID:     serverID,
+			LeaseID:      session.GetLeaseID(),
 			Address:      session.Address,
 			Stopping:     session.Stopping,
-			ServerLabels: copyServerLabels(session.ServerLabels),
+			ServerLabels: maps.Clone(session.ServerLabels),
 		}
 	}
-	return result, nil
-}
-
-func copyServerLabels(labels map[string]string) map[string]string {
-	if labels == nil {
-		return nil
-	}
-	cp := make(map[string]string, len(labels))
-	for k, v := range labels {
-		cp[k] = v
-	}
-	return cp
+	return result
 }
 
 func (c *managerClientImpl) CreateViewSyncClient(ctx context.Context, queryNodeID int64) (viewpb.ViewSyncServiceClient, error) {
@@ -200,10 +194,7 @@ func (c *managerClientImpl) RegisterQueryNodeListener(ctx context.Context, liste
 }
 
 func (c *managerClientImpl) publishNodeState(state resolver.VersionedState) {
-	next := make(map[int64]*NodeInfo)
-	for id, session := range state.Sessions() {
-		next[id] = &NodeInfo{ServerID: id, Address: session.Address, Stopping: session.Stopping, ServerLabels: copyServerLabels(session.ServerLabels)}
-	}
+	next := queryNodes(state)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for id := range c.nodes {
@@ -215,7 +206,8 @@ func (c *managerClientImpl) publishNodeState(state resolver.VersionedState) {
 	}
 	for id, node := range next {
 		old := c.nodes[id]
-		if old != nil && old.Address == node.Address && old.Stopping == node.Stopping && maps.Equal(old.ServerLabels, node.ServerLabels) {
+		if old != nil && old.LeaseID == node.LeaseID && old.Address == node.Address &&
+			old.Stopping == node.Stopping && maps.Equal(old.ServerLabels, node.ServerLabels) {
 			continue
 		}
 		for _, listener := range c.nodeListeners {

@@ -84,7 +84,7 @@ func TestReliable_NormalFlow(t *testing.T) {
 }
 
 func TestReliable_NodeNotFound_NotifiesQueryNodeLostAsynchronously(t *testing.T) {
-	// Node NOT added to client — IsNodeAlive returns false.
+	// The test directory confirms this ID is absent.
 	setup := newReliableTestSetup(t)
 	defer setup.syncer.Close()
 
@@ -102,9 +102,10 @@ func TestReliable_NodeNotFound_NotifiesQueryNodeLostAsynchronously(t *testing.T)
 		close(secondLostStarted)
 	})
 
+	group := newTestSyncGroup(sv1, sv2)
 	syncReturned := make(chan error, 1)
 	go func() {
-		syncReturned <- setup.syncer.SyncViews(context.Background(), newTestSyncGroup(sv1, sv2))
+		syncReturned <- setup.syncer.SyncViews(context.Background(), group)
 	}()
 
 	select {
@@ -117,15 +118,20 @@ func TestReliable_NodeNotFound_NotifiesQueryNodeLostAsynchronously(t *testing.T)
 	select {
 	case <-firstLostStarted:
 	case <-time.After(time.Second):
-		t.Fatal("OnQueryNodeLost should be notified for unknown query node")
+		t.Fatal("OnQueryNodeLost should be notified for lost query node")
 	}
 
 	select {
 	case <-secondLostStarted:
-		t.Fatal("unknown-node notifications for one node should run in one goroutine")
+		t.Fatal("lost-node notifications for one node should run in one goroutine")
 	case <-time.After(50 * testTimeUnit):
 	}
 
+	// The caller owns this slice again after SyncViews returns. Hold the
+	// first notification while replacing the second entry in its buffer.
+	group.ViewsByNode[sv1.View.WorkNode().Key()][1] = newTestSyncView(2, 3, nil, func(qviews.QueryNode) {
+		t.Error("caller buffer reused by the loss callback")
+	})
 	releaseOnce.Do(func() { close(releaseFirstLost) })
 	select {
 	case <-secondLostStarted:
@@ -216,10 +222,10 @@ func TestReliable_NodeChangedNotifierIsNonBlocking(t *testing.T) {
 	drainStarted := make(chan struct{})
 	releaseDrain := make(chan struct{})
 	var startedOnce sync.Once
-	setup.client.isNodeAliveFn = func(context.Context, qviews.WorkNode) bool {
+	setup.client.isNodeLostFn = func(qviews.WorkNode) bool {
 		startedOnce.Do(func() { close(drainStarted) })
 		<-releaseDrain
-		return true
+		return false
 	}
 
 	notifierReturned := make(chan struct{})
@@ -446,19 +452,15 @@ func TestReliable_NodeChangeDrainCannotInterleaveWithLazyCreation(t *testing.T) 
 	firstAliveEntered := make(chan struct{})
 	releaseFirstAlive := make(chan struct{})
 	var aliveCalls atomic.Int32
-	setup.client.isNodeAliveFn = func(ctx context.Context, node qviews.WorkNode) bool {
+	setup.client.isNodeLostFn = func(node qviews.WorkNode) bool {
 		if aliveCalls.Add(1) == 1 {
 			close(firstAliveEntered)
-			select {
-			case <-releaseFirstAlive:
-			case <-ctx.Done():
-				return false
-			}
-			return true
+			<-releaseFirstAlive
+			return false
 		}
 		setup.client.mu.Lock()
 		defer setup.client.mu.Unlock()
-		return setup.client.aliveNodes[node.Key()]
+		return !setup.client.aliveNodes[node.Key()]
 	}
 
 	var lostCalled atomic.Bool
@@ -473,7 +475,7 @@ func TestReliable_NodeChangeDrainCannotInterleaveWithLazyCreation(t *testing.T) 
 	select {
 	case <-firstAliveEntered:
 	case <-time.After(time.Second):
-		t.Fatal("IsNodeAlive should be called during lazy syncer creation")
+		t.Fatal("IsNodeLost should be called during lazy syncer creation")
 	}
 
 	setup.client.removeNode(node)
@@ -494,7 +496,7 @@ func TestReliable_NodeChangeDrainCannotInterleaveWithLazyCreation(t *testing.T) 
 	case err := <-syncReturned:
 		require.NoError(t, err)
 	case <-time.After(time.Second):
-		t.Fatal("SyncViews should finish after IsNodeAlive is released")
+		t.Fatal("SyncViews should finish after IsNodeLost is released")
 	}
 	assert.True(t, waitForCond(lostCalled.Load, time.Second),
 		"node-change drain should run after lazy syncer creation")

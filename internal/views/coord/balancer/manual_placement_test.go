@@ -233,19 +233,29 @@ func TestManualPlacePartialSubmission(t *testing.T) {
 	require.NoError(t, results[ids[0]].Err)
 	require.False(t, results[ids[1]].Changed)
 	require.ErrorIs(t, results[ids[1]].Err, merr.ErrServiceUnavailable)
-	// The callback can discard a shard whose submission would fail. ManualPlace
-	// does not add a LoadConfig policy gate to these captured snapshots.
+	// The callback can discard a shard whose submission would fail.
 	accepted = 0
 	results, err = b.ManualPlace(t.Context(), PlacementScope{NodeID: 1}, func(builders map[qviews.ShardID]*qviews.QueryViewAtCoordBuilder) error {
 		delete(builders, ids[1])
 		builders[ids[0]].SetAssignments(map[int64]map[int64][]int64{2: {1: {1000}}})
-		c.PublishLoadConfig(1, nil, 2)
 		return nil
 	})
 	require.NoError(t, err)
 	require.Equal(t, 1, accepted)
 	require.Len(t, results, 1)
 	require.Equal(t, qviews.QueryViewStateUp, results[ids[0]].State)
+
+	// An unchanged source snapshot cannot authorize a new destination once
+	// its load has been withdrawn.
+	accepted = 0
+	_, err = b.ManualPlace(t.Context(), PlacementScope{NodeID: 1}, func(builders map[qviews.ShardID]*qviews.QueryViewAtCoordBuilder) error {
+		delete(builders, ids[1])
+		builders[ids[0]].SetAssignments(map[int64]map[int64][]int64{2: {1: {1000}}})
+		c.PublishLoadConfig(1, nil, 2)
+		return nil
+	})
+	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
+	require.Zero(t, accepted)
 }
 
 func TestManualPlacementPreservesReplicaIsolation(t *testing.T) {
@@ -265,7 +275,7 @@ func TestManualPlacementPreservesReplicaIsolation(t *testing.T) {
 	require.Len(t, pl.Nodes[11], 1)
 	require.NotEqual(t, pl.Nodes[10], pl.Nodes[11])
 	before := qviews.NewQueryViewAtCoordBuilder(10, syntheticDataView(c.GetCollection(1).DataView(), c.GetCollection(1).DataView().Shard(id.VChannel)), id.VChannel).
-		SetAssignments(map[int64]map[int64][]int64{pl.Nodes[10][0]: {1: {100}}}).Build()
+		SetAssignments(map[int64]map[int64][]int64{pl.Nodes[10][0]: {1: {100}}}).SetLoadInfoVersion(1).Build()
 	manager := &coordview.ShardViewManager{}
 	for _, patch := range []*mockey.Mocker{
 		mockey.Mock((*coordview.ShardViewRegistry).NodeShards).Return([]qviews.ShardID{id}).Build(),
@@ -279,6 +289,11 @@ func TestManualPlacementPreservesReplicaIsolation(t *testing.T) {
 	}
 	_, err = b.MoveSegmentsAndWait(t.Context(), 1, pl.Nodes[10][0], pl.Nodes[11], []int64{100})
 	require.ErrorIs(t, err, merr.ErrNodeNotFound, "same RG does not allow crossing replica ownership")
+	_, err = b.ManualPlace(t.Context(), PlacementScope{NodeID: pl.Nodes[10][0]}, func(builders map[qviews.ShardID]*qviews.QueryViewAtCoordBuilder) error {
+		builders[id].SetAssignments(map[int64]map[int64][]int64{pl.Nodes[11][0]: {1: {100}}})
+		return nil
+	})
+	require.ErrorIs(t, err, merr.ErrServiceUnavailable, "direct edits must also respect the pinned replica")
 }
 
 func TestManualPlaceEmptySnapshotPolicy(t *testing.T) {

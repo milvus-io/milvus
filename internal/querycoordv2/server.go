@@ -67,15 +67,16 @@ type Server struct {
 	ctx                 context.Context
 	cancel              context.CancelFunc
 	wg                  sync.WaitGroup
+	lifecycleMu         sync.Mutex
+	started             bool
+	stopped             bool
 	status              atomic.Int32
 	etcdCli             *clientv3.Client
 	metaPrefetch        *metaPrefetchKV
 	tikvCli             *txnkv.Client
 	address             string
 	session             sessionutil.SessionInterface
-	sessionWatcher      sessionutil.SessionWatcher
-	sessionWatcherMu    sync.Mutex
-	watchNodesMu        sync.Mutex
+	nodeSessions        nodeSessions
 	kv                  kv.MetaKv
 	idAllocator         func() (int64, error)
 	metricsCacheManager *metricsinfo.MetricsCacheManager
@@ -219,6 +220,11 @@ func (s *Server) SetFileResourceObserver(observer FileResourceObserver) {
 }
 
 func (s *Server) Init() error {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if err := s.ctx.Err(); err != nil {
+		return err
+	}
 	mlog.Info(s.ctx, "QueryCoord start init",
 		mlog.String("meta-root-path", Params.EtcdCfg.MetaRootPath.GetValue()),
 		mlog.String("address", s.address))
@@ -372,9 +378,18 @@ func (s *Server) initObserver() {
 }
 
 func (s *Server) Start() error {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if err := s.ctx.Err(); err != nil {
+		return err
+	}
+	if s.started {
+		return nil
+	}
 	if err := s.startQueryCoord(); err != nil {
 		return err
 	}
+	s.started = true
 	mlog.Info(s.ctx, "QueryCoord started")
 
 	return nil
@@ -382,19 +397,23 @@ func (s *Server) Start() error {
 
 func (s *Server) startQueryCoord() error {
 	mlog.Info(s.ctx, "start querycoord in query view mode")
-	sessions, revision, err := s.session.GetSessions(s.ctx, typeutil.QueryNodeRole)
+	batches, stop, err := sessionutil.WatchServiceBatches(s.ctx, s.etcdCli, Params.EtcdCfg.MetaRootPath.GetValue(), typeutil.QueryNodeRole)
 	if err != nil {
 		return err
 	}
-
-	mlog.Info(s.ctx, "rewatch nodes for query view mode", mlog.Any("sessions", sessions))
-	err = s.rewatchNodes(sessions)
-	if err != nil {
+	// The first list is already queued. Finish installing it before starting
+	// the balancer, then hand sole ownership of the stream to watchNodes.
+	s.applySessionBatch(<-batches)
+	if err := s.ctx.Err(); err != nil {
+		stop()
 		return err
 	}
-
 	s.wg.Add(1)
-	go s.watchNodes(revision)
+	go func() {
+		defer s.wg.Done()
+		defer stop()
+		s.watchNodes(batches)
+	}()
 
 	s.startServerLoop()
 	s.UpdateStateCode(commonpb.StateCode_Healthy)
@@ -403,6 +422,7 @@ func (s *Server) startQueryCoord() error {
 }
 
 func (s *Server) startServerLoop() {
+	s.cluster.Start()
 	mlog.Info(s.ctx, "start resource observer...")
 	if s.resourceObserver != nil {
 		s.resourceObserver.Start()
@@ -417,6 +437,24 @@ func (s *Server) startServerLoop() {
 }
 
 func (s *Server) Stop() error {
+	// Interrupt an initial list or recovery before waiting for ownership of
+	// the runtime. No more session batches may arrive after its sources close.
+	s.cancel()
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if s.stopped {
+		return nil
+	}
+	s.stopped = true
+	s.UpdateStateCode(commonpb.StateCode_Abnormal)
+	s.wg.Wait()
+	if s.cluster != nil {
+		s.cluster.Stop()
+	}
+	if s.resourceObserver != nil {
+		s.resourceObserver.Stop()
+	}
+
 	if s.collectionUsage != nil {
 		mlog.Info(s.ctx, "stop collection usage manager...")
 		s.collectionUsage.close()
@@ -431,26 +469,6 @@ func (s *Server) Stop() error {
 		mlog.Info(s.ctx, "stop query view runtime...")
 		s.qviewsRuntime.stop()
 	}
-
-	mlog.Info(s.ctx, "stop observers...")
-
-	if s.resourceObserver != nil {
-		s.resourceObserver.Stop()
-	}
-
-	if s.cluster != nil {
-		mlog.Info(s.ctx, "stop cluster...")
-		s.cluster.Stop()
-	}
-
-	s.sessionWatcherMu.Lock()
-	if s.sessionWatcher != nil {
-		s.sessionWatcher.Stop()
-	}
-	s.sessionWatcherMu.Unlock()
-
-	s.cancel()
-	s.wg.Wait()
 
 	if s.session != nil {
 		s.session.Stop()
@@ -512,213 +530,28 @@ func (s *Server) SetQueryNodeCreator(f func(ctx context.Context, addr string, no
 	s.queryNodeCreator = f
 }
 
-func (s *Server) watchNodes(revision int64) {
-	defer s.wg.Done()
-
-	s.sessionWatcherMu.Lock()
-	s.sessionWatcher = s.session.WatchServices(typeutil.QueryNodeRole, revision+1, s.rewatchNodes)
-	s.sessionWatcherMu.Unlock()
+func (s *Server) watchNodes(batches <-chan sessionutil.SessionBatch) {
 	for {
 		select {
 		case <-s.ctx.Done():
 			mlog.Info(s.ctx, "stop watching nodes, QueryCoord stopped")
 			return
 
-		case event, ok := <-s.sessionWatcher.EventChannel():
+		case batch, ok := <-batches:
+			if s.ctx.Err() != nil {
+				return
+			}
 			if !ok {
-				// ErrCompacted is handled inside SessionWatcher
-				mlog.Warn(s.ctx, "Session Watcher channel closed", mlog.Int64("serverID", paramtable.GetNodeID()))
-				if s.ctx.Err() == nil {
-					// ctx is still active, meaning this is not a normal shutdown but a genuine watch failure.
-					// Force exit so the process can be restarted by the orchestrator (e.g. K8s).
-					mlog.Error(s.ctx, "force exit due to unexpected session watcher failure")
-					mlog.Cleanup()
-					os.Exit(sessionutil.ExitCodeEtcd)
-				}
+				// SessionWatcher handles recoverable failures internally.
+				mlog.Error(s.ctx, "force exit due to unexpected session watcher failure", mlog.Int64("serverID", paramtable.GetNodeID()))
+				mlog.Cleanup()
+				os.Exit(sessionutil.ExitCodeEtcd)
 				return
 			}
 
-			s.handleSessionEvent(event)
+			s.applySessionBatch(batch)
 		}
 	}
-}
-
-func (s *Server) handleSessionEvent(event *sessionutil.SessionEvent) {
-	s.watchNodesMu.Lock()
-	defer s.watchNodesMu.Unlock()
-
-	nodeID := event.Session.ServerID
-	addr := event.Session.Address
-	log := mlog.With(
-		mlog.FieldNodeID(nodeID),
-		mlog.String("nodeAddr", addr),
-	)
-
-	switch event.EventType {
-	case sessionutil.SessionAddEvent:
-		if addr != "" {
-			var staleNodes []*session.NodeInfo
-			for _, existing := range s.nodeMgr.GetAll() {
-				if existing.Addr() != addr {
-					continue
-				}
-				if existing.ID() > nodeID {
-					log.Warn(s.ctx, "ignore stale node add event sharing same address with newer node",
-						mlog.Int64("existingNodeID", existing.ID()),
-					)
-					s.publishQueryNodeDown(nodeID)
-					return
-				}
-				if existing.ID() < nodeID {
-					staleNodes = append(staleNodes, existing)
-				}
-			}
-			for _, old := range staleNodes {
-				mlog.Warn(s.ctx, "evict stale node sharing same address with new node",
-					mlog.Int64("oldNodeID", old.ID()),
-					mlog.Int64("newNodeID", nodeID),
-					mlog.String("nodeAddr", addr),
-				)
-				s.nodeMgr.Remove(old.ID())
-				s.handleNodeDown(old.ID())
-			}
-		}
-		s.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
-			NodeID:   nodeID,
-			Address:  addr,
-			Hostname: event.Session.HostName,
-			Version:  event.Session.Version,
-			Labels:   event.Session.GetServerLabel(),
-		}))
-		s.handleNodeUp(nodeID)
-		if s.fileResourceObserver != nil && !s.fileResourceObserver.IsEmpty() {
-			s.fileResourceObserver.Notify()
-		}
-
-	case sessionutil.SessionUpdateEvent:
-		if s.nodeMgr.Get(nodeID) == nil {
-			log.Info(s.ctx, "node already removed, skip SessionUpdateEvent")
-			return
-		}
-		log.Info(s.ctx, "stopping the node")
-		s.nodeMgr.Stopping(nodeID)
-		s.handleNodeStopping(nodeID)
-
-	case sessionutil.SessionDelEvent:
-		if s.nodeMgr.Get(nodeID) == nil {
-			s.publishQueryNodeDown(nodeID)
-			log.Info(s.ctx, "node already removed, skip duplicate SessionDelEvent")
-			return
-		}
-		log.Info(s.ctx, "a node down, remove it")
-		s.nodeMgr.Remove(nodeID)
-		s.handleNodeDown(nodeID)
-	}
-}
-
-// dedupSessionsByAddress indexes sessions by ServerID while discarding stale sessions
-// that share the same non-empty Address as a session with a higher ServerID.
-func (s *Server) dedupSessionsByAddress(sessions map[string]*sessionutil.Session) map[int64]*sessionutil.Session {
-	sessionMap := make(map[int64]*sessionutil.Session, len(sessions))
-	latestByAddr := make(map[string]*sessionutil.Session, len(sessions))
-	for _, sess := range sessions {
-		if sess.Address == "" {
-			sessionMap[sess.ServerID] = sess
-			continue
-		}
-		if existing, ok := latestByAddr[sess.Address]; ok {
-			if sess.ServerID > existing.ServerID {
-				mlog.Warn(s.ctx, "rewatch discarding stale session sharing same address with newer session",
-					mlog.Int64("oldNodeID", existing.ServerID),
-					mlog.Int64("newNodeID", sess.ServerID),
-					mlog.String("nodeAddr", sess.Address),
-				)
-				delete(sessionMap, existing.ServerID)
-				latestByAddr[sess.Address] = sess
-				sessionMap[sess.ServerID] = sess
-			} else if sess.ServerID < existing.ServerID {
-				mlog.Warn(s.ctx, "rewatch discarding stale session sharing same address with newer session",
-					mlog.Int64("oldNodeID", sess.ServerID),
-					mlog.Int64("newNodeID", existing.ServerID),
-					mlog.String("nodeAddr", sess.Address),
-				)
-			}
-			continue
-		}
-		latestByAddr[sess.Address] = sess
-		sessionMap[sess.ServerID] = sess
-	}
-	return sessionMap
-}
-
-// rewatchNodes is used to re-watch nodes when querycoord restart or reconnect to etcd
-// Note: may apply same node multiple times, so rewatchNodes must be idempotent.
-// If a newer same-address node shuts down gracefully (revoking its session) while an
-// already-evicted older node's etcd lease is still alive, a reconnect rewatchNodes may
-// transiently re-add the older node; the subsequent SessionDelEvent on lease expiry will
-// remove it cleanly because it is back in nodeMgr.
-func (s *Server) rewatchNodes(sessions map[string]*sessionutil.Session) error {
-	s.watchNodesMu.Lock()
-	defer s.watchNodesMu.Unlock()
-
-	sessionMap := s.dedupSessionsByAddress(sessions)
-
-	// Discovery can already know about a superseded session on startup even
-	// though it was never added to NodeManager.
-	for _, nodeSession := range sessions {
-		if _, keep := sessionMap[nodeSession.ServerID]; !keep {
-			s.publishQueryNodeDown(nodeSession.ServerID)
-		}
-	}
-
-	// first remove all offline nodes
-	for _, node := range s.nodeMgr.GetAll() {
-		nodeSession, ok := sessionMap[node.ID()]
-		if !ok {
-			// node in node manager but session not exist, means it's offline
-			s.nodeMgr.Remove(node.ID())
-			s.handleNodeDown(node.ID())
-		} else {
-			if nodeSession.Stopping && !node.IsStoppingState() {
-				// node in node manager but session is stopping, means it's stopping
-				mlog.Warn(s.ctx, "rewatch found old querynode in stopping state", mlog.FieldNodeID(nodeSession.ServerID))
-				s.nodeMgr.Stopping(node.ID())
-				s.handleNodeStopping(node.ID())
-			}
-			delete(sessionMap, node.ID())
-		}
-	}
-
-	// then add all on new online nodes
-	for _, nodeSession := range sessionMap {
-		nodeInfo := s.nodeMgr.Get(nodeSession.ServerID)
-		if nodeInfo == nil {
-			s.nodeMgr.Add(session.NewNodeInfo(session.ImmutableNodeInfo{
-				NodeID:   nodeSession.GetServerID(),
-				Address:  nodeSession.GetAddress(),
-				Hostname: nodeSession.HostName,
-				Version:  nodeSession.Version,
-				Labels:   nodeSession.GetServerLabel(),
-			}))
-
-			// call handleNodeUp no matter what state new querynode is in
-			// all component need this op so that stopping balance could work correctly
-			s.handleNodeUp(nodeSession.GetServerID())
-
-			if nodeSession.Stopping {
-				mlog.Warn(s.ctx, "rewatch found new querynode in stopping state", mlog.FieldNodeID(nodeSession.ServerID))
-				s.nodeMgr.Stopping(nodeSession.ServerID)
-				s.handleNodeStopping(nodeSession.ServerID)
-			}
-		}
-	}
-
-	// Note: Node manager doesn't persist node list, so after query coord restart, we cannot
-	// update all node statuses in resource manager based on session and node manager's node list.
-	// Therefore, manual status checking of all nodes in resource manager is needed.
-	s.meta.CheckNodesInResourceGroup(s.ctx, s.publishQueryNodeDown)
-
-	return nil
 }
 
 func (s *Server) handleNodeUp(node int64) {
@@ -733,16 +566,9 @@ func (s *Server) handleNodeUp(node int64) {
 }
 
 func (s *Server) handleNodeDown(node int64) {
-	s.publishQueryNodeDown(node)
 	s.meta.HandleNodeDown(context.Background(), node)
 	metrics.QueryCoordLastHeartbeatTimeStamp.DeleteLabelValues(fmt.Sprint(node))
 	s.metricsCacheManager.InvalidateSystemInfoMetrics()
-}
-
-func (s *Server) publishQueryNodeDown(node int64) {
-	if runtime := s.qviewsRuntime; runtime != nil && runtime.nodePublisher != nil {
-		runtime.nodePublisher.PublishNodeDown(node)
-	}
 }
 
 func (s *Server) handleNodeStopping(node int64) {

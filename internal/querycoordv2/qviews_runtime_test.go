@@ -43,6 +43,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/coord/coordview/syncer"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr/loadmgrtest"
+	"github.com/milvus-io/milvus/internal/views/coord/nodeview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -50,6 +51,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
 
 func TestNewQViewsRuntimeRecoversLoadConfigAndQueryViews(t *testing.T) {
@@ -73,11 +75,11 @@ func TestNewQViewsRuntimeRecoversLoadConfigAndQueryViews(t *testing.T) {
 			return func() { detached++ }
 		}).Build(),
 		mockey.Mock((*fakeRuntimeQueryNodeClient).RegisterQueryNodeListener).To(func(_ *fakeRuntimeQueryNodeClient, _ context.Context, listener func(int64, *qnmanager.NodeInfo)) (func(), error) {
-			listener(10, &qnmanager.NodeInfo{ServerID: 10, ServerLabels: map[string]string{sessionutil.LabelResourceGroup: "rg1"}})
+			listener(10, &qnmanager.NodeInfo{ServerID: 10, Address: "worker", ServerLabels: map[string]string{sessionutil.LabelResourceGroup: "rg1"}})
 			return func() { detached++ }, nil
 		}).Build(),
-		mockey.Mock((*fakeRuntimeResourceGroupManager).RegisterResourceGroupListener).To(func(_ *fakeRuntimeResourceGroupManager, listener func(string, []int64)) func() {
-			listener("rg1", []int64{10})
+		mockey.Mock((*fakeRuntimeResourceGroupManager).RegisterResourceGroupListener).To(func(_ *fakeRuntimeResourceGroupManager, listener func(map[string][]int64, map[int64]bool)) func() {
+			listener(map[string][]int64{"rg1": {10}}, nil)
 			return func() { detached++ }
 		}).Build(),
 	} {
@@ -106,6 +108,11 @@ func TestNewQViewsRuntimeRecoversLoadConfigAndQueryViews(t *testing.T) {
 	assert.Contains(t, runtime.shardViewRegistry.Snapshot().StatsMap(), shardID)
 	require.NoError(t, runtime.balanceCache.WaitForReady(ctx))
 	require.Same(t, data, runtime.balanceCache.GetCollection(100).DataView())
+	// Recovery, including cache readiness, runs before QueryCoord.Start.
+	require.Nil(t, runtime.balanceCache.GetNode(10))
+	require.False(t, runtime.nodePublisher.Lookup(10).Lost())
+	runtime.nodePublisher.BeginSessions(1, map[int64]*nodeview.Session{10: {ServerID: 10, Address: "worker", Worker: true, Labels: map[string]string{sessionutil.LabelResourceGroup: "rg1"}}})
+	runtime.nodePublisher.FinishSessions()
 	require.Equal(t, "rg1", runtime.balanceCache.GetNode(10).Info().ResourceGroup)
 	feedbackID := qviews.ShardID{ReplicaID: 1000, VChannel: "p_100v0"}
 	require.Same(t, runtime.viewFeedback, runtime.resources.ViewFeedback)
@@ -202,10 +209,10 @@ func (c *fakeQueryViewCatalog) SaveQueryViews(_ context.Context, views []*viewpb
 
 type fakeRuntimeViewSyncClient struct{}
 
-func (c *fakeRuntimeViewSyncClient) RegisterNodeChangedNotifier(func()) {}
-func (c *fakeRuntimeViewSyncClient) IsNodeAlive(context.Context, qviews.WorkNode) bool {
-	return true
+func (c *fakeRuntimeViewSyncClient) NodeChanges() *syncutil.VersionedListener {
+	return syncutil.NewVersionedNotifier().Listen(syncutil.VersionedListenAtLatest)
 }
+func (c *fakeRuntimeViewSyncClient) IsNodeLost(qviews.WorkNode) bool { return false }
 
 func (c *fakeRuntimeViewSyncClient) OpenSyncStream(context.Context, qviews.WorkNode) (viewpb.ViewSyncService_SyncQueryViewClient, error) {
 	return nil, merr.WrapErrServiceUnavailableMsg("test stream is not connected")
@@ -287,7 +294,7 @@ func (c *fakeRuntimeQueryNodeClient) RegisterQueryNodeListener(context.Context, 
 	return func() {}, nil
 }
 
-func (m *fakeRuntimeResourceGroupManager) RegisterResourceGroupListener(func(string, []int64)) func() {
+func (m *fakeRuntimeResourceGroupManager) RegisterResourceGroupListener(func(map[string][]int64, map[int64]bool)) func() {
 	return func() {}
 }
 

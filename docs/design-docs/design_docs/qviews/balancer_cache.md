@@ -101,7 +101,7 @@ shard contributions included in those totals:
 
 ```text
 NodeEntry
-  ├── topology: NodeID, Alive, Stopping, ResourceGroup
+  ├── topology: NodeID, Generation, Alive, Stopping, ResourceGroup
   ├── UpRowCount, PendingRowCount
   └── ShardID → RowContribution
 ```
@@ -117,6 +117,14 @@ Topology and row contributions have different sources. Their updates merge
 under the node's cache write lock. Removing node membership marks the node
 ineligible but retains contributions until the corresponding views disappear.
 An entry may be reclaimed when both its identity and contributions are absent.
+
+Each entry shares an immutable eligibility record across accounting updates.
+It carries the local QC instance generation. Identical publications reuse the
+record. Leaving and rejoining the same group, losing and regaining a route,
+or replacing the instance produces a new record even if the final group is
+unchanged. An offline entry can retain its historical group for accounting.
+New placements require an alive, non-stopping worker in the requested
+nonempty effective group.
 
 ### 2.3 Secondary indexes
 
@@ -196,7 +204,9 @@ The initial implementation enumerates node keys and calls `GetNode` once per
 node before planning candidates, retaining these immutable references and
 their scalar loads. This O(M) operation does not require a common publication
 time. An RG index is a candidate discovery aid; eligibility is checked against
-the pinned node facts. Changes during discovery are covered by subsequent work.
+the pinned node facts. After publishing replica activity the planner refreshes
+accounting only for workers whose eligibility record still matches the layout
+inputs. A new identity enters planning on a subsequent pass.
 
 The total and the contribution subtracted from it must come from the same
 pinned NodeEntry, not a separately read ShardEntry:
@@ -294,22 +304,94 @@ is insufficient: recovery can initialize previously unknown RowNum without
 advancing that version. Same-source synchronous ordering is the primary
 mechanism; no distributed sequencing protocol is introduced.
 
-Membership notifications followed by full node/RG reads cannot satisfy this
-contract. Source owners must implement `QueryNodeStatePublisher` and `ResourceGroupStatePublisher`
-(or an equivalent synchronous `NodePublisher`) at their commit points;
-`nodeview.QueryNodePublisher` merges these keyed facts and replays them to cache
-subscribers.
-An asynchronous refresh after an unkeyed notification would retain a stale
-cache window. QueryNode discovery waits for its initial resolver state before
-replaying listeners; registration can fail on context cancellation or shutdown.
-The resolver publishes session availability for Balancer and ViewSync.
-QueryCoord invalidates known Worker QN sessions in the Balancer cache before
-unassigning them on deletion, relist, or replacement at the same address.
-The invalidation lasts until resolver removal and survives intervening resolver
-updates and resource-group changes for that session.
-ResourceManager publishes membership at its committed in-memory update point.
-An alive Worker QN without a group can still serve an existing UpView and is
-absent from the placement index.
+QueryCoord consumes one ordered stream of QueryNode sessions. The
+`sessionutil.WatchServiceBatches` entry point puts the first list and each
+reconnect list at revision R in the same queue as the watch from R+1.
+Changes arrive in complete transactions grouped by each key's ModRevision.
+The response header can be ahead of the delivered changes. QueryCoord applies
+all keys together and ignores batches at or below its applied watermark.
+Other SessionWatcher users retain their original relist callback and resume
+revision. Cancellation interrupts a blocked batch send and closes the batch
+stream. QueryCoord waits for its consumer and watcher to exit on shutdown.
+
+QueryCoord retains the raw role, version, address, lease, labels and Stopping
+state. NodeManager exposes the current registrations for administration,
+including older and embedded nodes. Worker eligibility requires the QueryNode
+role, version `>=2.6.0-dev` and neither embedded label (legacy or current).
+For a shared nonempty address the highest ServerID wins. A displaced lease
+stays superseded even if the winner leaves first. A delete or omission from
+a later list releases the record. A new lease starts a new registration.
+This history is local to one QueryCoord process. After restart a lone old
+lease carries no evidence that another process displaced it.
+
+`nodeview.QueryNodePublisher` joins these immutable session decisions with
+the committed ResourceManager updates and the resolver's routes. Both
+subscriptions replay and stream updates synchronously under their source
+locks. A route must match the ServerID, nonempty address and registration
+lease (zero for legacy records without a lease). Resolver labels and Stopping
+flags have no authority over this join. On each QC batch, missing or
+superseded sessions lose availability before a successor becomes visible
+and before RM unassigns them. Changed
+sessions lose placement until RM has checked the installed session facts.
+Membership writes run without the publisher lock.
+
+`Lookup` returns a detached instance record with the QC watermark and a
+process-local generation. A missing session at watermark zero is unknown.
+After the first list, absence proves loss at the recorded revision. A
+superseded session, a missing route and an administrative suspension each
+retain distinct evidence. Repeated identical observations and unrelated
+updates preserve the instance generation. Cache readers consume the
+resulting Worker projection. [ViewSync](syncer.md) uses the same records
+for routing and confirmed loss. Its local change signal also covers a
+first empty list or the removal of a session that had no route. Neither
+case requires an earlier node entry in the Balancer cache.
+
+ResourceManager persists physical membership. After a successful batch save,
+it removes all affected reverse mappings, installs all groups and their reverse
+mappings, then publishes the effective member sets under its write lock.
+QueryNodePublisher applies the entire batch before emitting one final update
+per changed worker. A failed save leaves physical membership unchanged and
+cannot authorize the proposed destination.
+After a session relist, ResourceManager republishes effective membership even
+when the physical bindings are unchanged. It first removes stale physical
+members, then assigns incoming nodes under the same lock. A displaced
+registration in the catalog therefore releases its slot before assignment
+of the new owner. This also completes cold recovery of filtered groups whose
+labels were unavailable during catalog replay.
+
+A worker needs a committed binding that satisfies the group's node filter.
+The default group retains its historical fallback for ordinary label filters.
+All groups, including the default, exclude stopping and embedded instances and
+respect the session's optional `RESOURCE_GROUP` restriction. The label alone
+grants no placement. A changed restriction invalidates an incompatible
+binding. ResourceManager retries admission to the named group until it can
+commit a matching assignment. Group deletion evacuates physical members,
+including those hidden by a filter, under the same write lock. A replayed
+drop that still finds members removes their bindings and queues admission.
+
+ResourceManager publishes explicit suspension changes even for an unbound
+node. It tracks the intent by session ID in memory.
+Repeated Add events, relists, and assignment retries preserve suspension.
+Resume clears the intent and runs normal admission. Session removal or
+replacement discards the intent, and it does not survive a QueryCoord restart.
+
+The `active` state in `ListQueryNode` describes management state only.
+An instance waiting for assignment or an embedded QueryNode can be active
+without being eligible for worker placement. Resume rejects embedded nodes.
+Stopping takes precedence over suspension in the list.
+
+An alive Worker QN without an effective group stays out of the placement
+index. It can still serve an existing UpView and receive cleanup through
+ViewSync. Suspension and filter changes leave its discovery state intact.
+
+For management RPCs, QueryCoord starts `QueryCluster` after installing the
+initial list. Each client belongs to one NodeManager installation. Replacing
+that object, including a reconnection under the same ID, retires its client.
+The last outstanding call closes a retired client. The periodic collector
+checks idle clients against NodeManager, using the configured default period
+whenever `queryCoord.checkNodeSessionInterval` is nonpositive. Shutdown
+rejects late file-resource requests, cancels and joins active calls and
+the collector, then closes the remaining clients.
 
 ### 5.3 DataView ownership and row statistics
 
@@ -336,8 +418,15 @@ until durable final removal.
 Register hooks before source recovery/publication where possible. If runtime
 registration is necessary, the source must provide registration plus initial
 replay with no missing-update window. A separate List followed by registration
-is insufficient. Reconcile starts only after every required source has seeded
-its entries and declared readiness. Unknown/uninitialized is not absence.
+is insufficient. During QueryCoord Init the runtime recovers views and
+subscribes to RM and resolver replay. This allows the cache to finish
+initialization while QC session state is still unknown. No route alone can
+produce an Alive entry. Recovery does not wait for QueryCoord Start.
+
+QueryCoord Start installs the first complete session batch and reconciles
+RM membership before starting the Balancer. Further lists and deltas use
+the same consumer. Canceling its context stops relisting and unblocks a
+producer waiting on a full queue. Shutdown joins the watcher.
 
 `Cache.WaitForReady(ctx)` waits on a one-way channel closed by `MarkReady`.
 The controller may start during recovery, but Reconcile waits before taking
@@ -351,8 +440,8 @@ work. Consuming a wakeup before waiting does not consume those sets. Closing the
 ready channel resumes the waiting reconcile without requiring another balance
 signal. `MarkReady` also requests a full pass; if it ran before the controller
 subscribed, Start's initial full request covers that ordering. The barrier is
-idempotent and wakes all current and future waiters. Callers must only mark it
-ready after all source recovery/replay has completed.
+idempotent and wakes all current and future waiters. It covers runtime source
+replay. The initial QC list has the separate startup ordering described above.
 
 RemoveLoadConfig clears desired state but preserves actual shards for cleanup.
 A desired collection with an unavailable DataView waits/retries; it is not
@@ -387,19 +476,33 @@ only on the next periodic scan.
 
 ## 7. Applying plans from mixed-time reads
 
-Plans retain the relevant source versions/identities. Local pre-apply reads may
-reject obviously superseded plans; unrelated collection or node-load updates
-must not invalidate the whole batch. DataVersion rollback prevention, exact
-DataViewRef acquisition, and existing state-machine invariants remain required.
+Each preparation carries a local placement check. Automatic allocation and
+published-schema recovery check every worker in the proposed allocation.
+Manual operations check every new worker and every worker receiving a segment
+from another node. A source can keep its unchanged segments during evacuation.
+An SN-only allocation has no worker dependency. A replica with zero quota at
+planning still waits for a topology change.
 
-Such a precheck is not an atomic transaction with other managers. Desired
-configuration or node state can change immediately afterwards. This design
-allows temporary stale plans that the next reconcile corrects. It does not
-promise that no old Prepare can be accepted after LoadConfig removal returns.
-That stronger promise would require additional collection-scoped serialization
-between desired-state writes and plan acceptance and is outside this refactor.
-Likewise, a conditional shard-apply API is a possible future refinement, not a
-requirement to change existing preemption policy as part of cache adoption.
+The planner pins the desired LoadConfig, version and planning state for this
+load. Ordinary preparations use that load version. Published recovery keeps
+the source's exact LoadInfoVersion while checking the current desired load
+against the one used for allocation. For each destination the check verifies
+the pinned and current replica ownership and the worker's eligibility record.
+Other nodes, contribution totals and unrelated collection updates can change
+independently. A release and reload detaches the old planning state even if
+the same config and version are replayed.
+
+The balancer checks these inputs before submission. The shard manager repeats
+the check under its lock after acquiring both references and before version
+assignment and preemption. The check reads only published cache snapshots.
+It takes no publisher or ResourceManager locks and performs no I/O. A rejected
+attempt releases its references after unlocking. Automatic and recovery
+paths requeue affected loaded shards. Manual operations return a retriable
+failure and keep the outcomes of previously accepted shards.
+
+This admission check orders the shard transition against observed publications.
+It does not serialize writes across managers. Subsequent changes follow
+normal reconciliation and preserve the priority of an already accepted View.
 
 ## 8. Migration, performance, and verification
 

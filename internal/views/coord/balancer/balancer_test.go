@@ -379,7 +379,7 @@ func TestBalancerApplyDoesNotHoldOtherShardEventsDuringReferenceWait(t *testing.
 	done := make(chan error, 1)
 	var workers sync.WaitGroup
 	workers.Go(func() {
-		done <- controller.apply(t.Context(), nil, &BalancePlan{Prepares: map[qviews.ShardID]*qviews.QueryViewAtCoordBuilder{blockedShard: builder.SetLoadInfoVersion(1)}}, []qviews.ShardID{blockedShard})
+		done <- controller.apply(t.Context(), newPlanningContext(controller.cache), &BalancePlan{Prepares: map[qviews.ShardID]*qviews.QueryViewAtCoordBuilder{blockedShard: builder.SetLoadInfoVersion(1)}}, []qviews.ShardID{blockedShard})
 	})
 	defer func() {
 		release()

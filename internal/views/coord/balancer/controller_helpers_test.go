@@ -24,6 +24,12 @@ func (*stubSyncer) Close() error                                      { panic("m
 
 func emptyRegistry(t *testing.T, syncCallbacks ...func(context.Context, syncer.SyncGroup) error) *coordview.ShardViewRegistry {
 	t.Helper()
+	registry, _ := registryWithRefs(t, nil, syncCallbacks...)
+	return registry
+}
+
+func registryWithRefs(t *testing.T, loads coordview.LoadInfoRefProvider, syncCallbacks ...func(context.Context, syncer.SyncGroup) error) (*coordview.ShardViewRegistry, dataview.Manager) {
+	t.Helper()
 	// Existing placement fixtures use collection 1 at (1,0) or (1,1).
 	// Back their references with a real Manager; row estimates are published separately by each test.
 	patch := mockey.Mock((*datacatalog.Catalog).ListAllDataViews).Return([]*viewpb.DataViewOfCollection{
@@ -49,10 +55,10 @@ func emptyRegistry(t *testing.T, syncCallbacks ...func(context.Context, syncer.S
 	} {
 		t.Cleanup(func() { patch.UnPatch() })
 	}
-	reg, err := coordview.RecoverShardViewRegistryWithDataViews(t.Context(), catalog, &stubSyncer{}, refs)
+	reg, err := coordview.RecoverShardViewRegistryWithDataViews(t.Context(), catalog, &stubSyncer{}, refs, loads)
 	require.NoError(t, err)
 	t.Cleanup(reg.Close)
-	return reg
+	return reg, refs
 }
 
 func addShardWithPreparingView(

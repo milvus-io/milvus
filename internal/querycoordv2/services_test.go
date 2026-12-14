@@ -1365,6 +1365,7 @@ func (suite *ServiceSuite) TestLegacyMetadataMetrics() {
 func (suite *ServiceSuite) TestGetReplicas() {
 	ctx := context.Background()
 	suite.server.qviewsRuntime.streamingCoordClient = streamingcoordclient.NewClient(suite.server.etcdCli)
+	defer suite.server.qviewsRuntime.streamingCoordClient.Close()
 	assignments := &types.VersionedStreamingNodeAssignments{Assignments: map[int64]types.StreamingNodeAssignment{
 		9: {NodeInfo: types.StreamingNodeInfo{ServerID: 9, Address: "sn:9000"}, Channels: map[string]types.PChannelInfo{"p0": {Name: "p0"}}},
 	}}

@@ -17,9 +17,9 @@
 │         ▼                           │ OnQueryNodeLost           │
 │  ┌─────────────────────────────────────────────────────────────┐ │
 │  │                     ReliableSyncer                          │ │
-│  │  • Watches node changes via ViewSyncClient                 │ │
+│  │  • Listens for local QueryCoord updates                    │ │
 │  │  • Seeds SN streams; adds targets on SyncViews                │ │
-│  │  • Drains removed nodes (service discovery)                │ │
+│  │  • Drains Workers confirmed lost by QC                     │ │
 │  │                                                             │ │
 │  │  ┌──────────────────┐ ┌──────────────────┐                 │ │
 │  │  │ resumableSyncer  │ │ resumableSyncer  │ ...             │ │
@@ -38,8 +38,9 @@
 
 **ReliableSyncer**: Top-level component that:
 1. Creates SN/PChannel `resumableSyncer` instances from the initial full cluster channel list, even without pending Views. `SyncViews` creates targets added after that snapshot; QN streams are also created on first `SyncViews`.
-2. Watches node changes via `ViewSyncClient` and drains `resumableSyncer` instances for removed nodes.
-3. Detects QueryNode loss via service discovery (not reconnect timeout).
+2. Listens to the [QueryCoord node publisher](balancer_cache.md) and drains
+   pending Worker commands only after QueryCoord confirms session loss.
+3. Keeps the SN assignment path independent of Worker membership.
 
 **resumableSyncer**: Per-node component that owns a `pendingSyncQueryViews` instance. Runs a single `loop()` goroutine that creates a stream, re-pushes all pending views, and runs send/recv loops in parallel. On stream break, reconnects with exponential backoff.
 
@@ -53,7 +54,9 @@ Pairs a query view with its callbacks:
 
 - **View**: The `QueryViewAtWorkNode` to push. Target node determined by `View.WorkNode()`.
 - **OnSyncResponse**: Invoked when the node sends a real response. Returns `true` when the current node-targeted sync is complete and the entry can be removed from pending; returns `false` to keep monitoring.
-- **OnQueryNodeLost**: Invoked when the target QueryNode is declared lost via service discovery. StreamingNode loss is not a per-view QueryView event; SN availability is handled by the channel assignment layer. The entry is removed from pending after draining.
+- **OnQueryNodeLost** runs after QueryCoord confirms that a target Worker is
+  absent. The drain removes its pending entries before invoking their callbacks.
+  StreamingNode availability remains a channel assignment concern.
 
 ### SyncGroup
 
@@ -66,12 +69,16 @@ Pre-grouped batch: `ViewsByNode map[WorkNodeKey][]SyncView`.
 
 ### ViewSyncClient
 
-Provides service discovery and gRPC stream creation for all work node types. Internally routes to the appropriate backend based on `NodeType`.
+The default implementation borrows the runtime's QueryNode publisher,
+QueryNode manager and StreamingNode handler.
 
-- **RegisterNodeChangedNotifier(func())**: Registers a non-blocking membership-change callback.
-- **IsNodeAlive(ctx, node)**: Local cache lookup checking if a node is alive.
-- **OpenSyncStream(ctx, node)**: Opens a `SyncQueryView` bidirectional stream.
-- **Close()**: Releases resources.
+- `NodeChanges()` returns a local versioned listener. The runtime already
+  subscribes to the QueryNode manager for resolver updates.
+- `IsNodeLost(node)` checks the QueryCoord watermark and that ID's local
+  registration. The check performs no discovery call or upstream lock acquisition.
+- `OpenSyncStream(ctx, node)` waits for a matching Worker route or resolves
+  the SN assignment for a logical PChannel.
+- `Close()` leaves the borrowed clients with their owner.
 
 ### RPC error boundary
 
@@ -159,73 +166,57 @@ On reconnection, `rePush` clears stale `unsent` protos before collecting from `e
 
 ### SyncViews Flow
 
-```
-SyncViews(ctx, group):
-    for each (nodeKey, views) in group.ViewsByNode:
-        rs, closed = getOrCreateSyncer(ctx, nodeKey, views)
-        if closed → return ErrSyncerClosed
-        if rs != nil → rs.Sync(views)
-        else → OnQueryNodeLost(qn) for QN views   // QueryNode not found
-```
+`SyncViews` processes each node's slice under the syncer map lock. A closed
+syncer rejects new submissions. An existing per-node syncer accepts the batch
+directly. On first use, a Worker whose absence is already confirmed gets an
+asynchronous loss notification for a copy of the submitted slice. All other
+targets get a resumable syncer. The loop waits for a route outside the lock,
+so recovery can enqueue work before `Server.Start` installs its initial list.
 
-`getOrCreateSyncer` acquires the lock once and:
-1. Returns existing `resumableSyncer` if found.
-2. Otherwise calls `IsNodeAlive` (local cache lookup, safe under lock).
-3. If alive, creates a new `resumableSyncer` and inserts it into the map.
-4. If not alive, returns nil (views will be drained by caller).
+### Worker routes and loss detection
 
-### QueryNode Loss Detection
+| QueryCoord evidence | Stream and pending commands |
+|---|---|
+| No initial list | Keep pending commands even if an old resolver route is present. |
+| Live session with matching ServerID, address and lease | Use the manager's ID-routed client. Recheck the route after lazy connection acquisition. |
+| Suspension, loss of group membership, or Stopping | Keep the matching stream for existing views and cleanup. |
+| Missing or mismatched route, or superseded session with a live lease | Cancel obsolete attempts. Wait for a valid route or confirmed loss. |
+| Connection failure, timeout or broken stream | Retry with backoff and re-push outstanding commands. |
+| Absent from a complete list or deleted in the ordered QC stream | Detach the Worker syncer and notify outstanding entries of loss. |
 
-QueryNode loss is determined by **service discovery**, not by reconnect timeout. StreamingNode unavailability is handled by the channel assignment layer and is not delivered as a per-view lost callback.
+A route has its own cancellation context. Address or lease replacement,
+supersession and resolver withdrawal cancel it. A Worker stream checks that
+context before sends and after receives so buffered replies from an invalid
+route cannot complete pending work. Reconnection opens a fresh stream.
+Administrative changes alone leave the route context intact.
 
-A notifier registered through `ViewSyncClient.RegisterNodeChangedNotifier`
-performs a non-blocking send to a capacity-one notification channel when
-membership may have changed. A dedicated ReliableSyncer worker serially drains
-that channel and invokes `drainRemovedNodes`; concurrent notifications are
-coalesced while preserving a follow-up pass when a change arrives during an
-active drain:
+The publisher signals its local versioned notifier after the initial list,
+including an empty list, and on session and route changes. This also wakes
+the loss check when a lease disappears after its route was withdrawn. The
+listener coalesces updates and observes another pass when a change arrives
+during a drain. The loss check reads one local registration per active
+Worker and requires no list of discovered nodes or per-ID tombstones.
 
-```
-service discovery callback:
-    non-blocking enqueue to nodeChanged
+SN streams are seeded from
+`channel.GetClusterChannels(channel.OptIncludeUnavailableInReplication()).Channels`,
+including temporarily unassigned PChannels. Later `SyncViews` calls can add
+channels. SN streams keep reconnecting across assignment gaps and idle periods.
 
-node-change worker:
-    wait for nodeChanged
-    drainRemovedNodes():
-        snapshot current syncers
-        for each syncer whose IsNodeAlive is false:
-            remove it if the map entry is unchanged
-        for each removed syncer:
-            Close()
-            DrainPendingIfNodeLost()   // OnQueryNodeLost(qn) for QN pending entries
-```
+### Concurrency and shutdown
 
-Key design decisions:
-- **SN keepalive**: runtime initialization reads `channel.GetClusterChannels(channel.OptIncludeUnavailableInReplication()).Channels` and passes the snapshot to `NewReliableSyncer`. This includes channels without a current owner. Subsequent `SyncViews` adds new PChannels on demand. Existing SN streams keep resuming across idle periods and assignment gaps; shutdown closes them. QN streams remain lazy and the QN membership notifier handles their removal.
-- **No reconnect timeout**: `resumableSyncer` retries indefinitely with backoff until closed.
-- **Separation of concerns**: Stream reconnection (resumableSyncer) is independent of node liveness (service discovery).
-
-### Concurrency
-
-- `syncViewsToNode` holds `s.mu` across syncer lookup, `IsNodeAlive` (a local
-  cache lookup), lazy creation, and `rs.Sync(views)`. This is mutually exclusive
-  with `drainRemovedNodes`, so a node-change drain cannot miss views already
-  accepted by `SyncViews`.
-- If the node is already absent, `syncViewsToNode` returns the affected views
-  and `SyncViews` invokes `OnQueryNodeLost` after releasing `s.mu`, avoiding
-  callback re-entry while the syncer map lock is held.
-
-### Close
-
-```
-Close():
-    set closed = true
-    cancel context
-    wait for node-change worker
-    close all remaining resumableSyncers (no drain — graceful shutdown)
-```
-
-Must only be called during Coordinator shutdown. After Close, the ReliableSyncer cannot be reused — a new instance must be created via Coordinator recovery.
+- `syncViewsToNode` holds `s.mu` across lookup, the local `IsNodeLost` check,
+  creation and enqueue. `drainRemovedNodes` checks and detaches under the
+  same lock. It then closes each detached syncer and drains the pending
+  entries outside the lock.
+- A loss known at enqueue time registers its outstanding callback work
+  before releasing `s.mu`. Notifications for the copied slice run in order
+  outside that lock. The caller can reuse its buffer once `SyncViews` returns.
+- `Close` seals the map, cancels route waits and active attempts, joins
+  the change listener and accepted loss callbacks, then joins remaining
+  per-node loops. Graceful shutdown does not synthesize Worker loss.
+  Concurrent close calls wait for the same completion. The owner closes
+  the Registry and flush scheduler before the syncer and releases discovery
+  clients after it. See [recovery and shutdown](shard_view_management.md#5-recovery-and-shutdown).
 
 ## 6. Key Scenarios
 
@@ -256,17 +247,17 @@ Caller                   ReliableSyncer              Node
   │  callback invoked       │─delete pending[key]       │
 ```
 
-### 6.3 QueryNode Lost (Service Discovery)
+### 6.3 QueryNode Lost (QueryCoord Session Removal)
 
 ```
 Caller                   ReliableSyncer              Node
   │─SyncViews(group)──────►│─pending[key]=sv           │
   │                         │─send(view)───────────────►│
   │                         │                            ╳ node crashes
-  │                         │◄─service discovery: node removed
+  │                         │◄─QC confirms Worker removal
   │                         │─Close resumableSyncer
-  │                         │─DrainPendingIfNodeLost
-  │  OnQueryNodeLost(qn)    │─delete pending[key]
+  │                         │─DrainPendingIfNodeLost removes pending[key]
+  │◄─OnQueryNodeLost(qn)────│
 ```
 
 ### 6.4 OnSyncResponse Returns False (Continue Monitoring)
@@ -297,13 +288,13 @@ Caller                   ReliableSyncer
 
 ```
 reliableSyncer
-├── client ViewSyncClient                           // unified service discovery + stream creation
+├── client ViewSyncClient                           // local Worker lookup and stream creation
 ├── mu sync.Mutex
 ├── resumableSyncers map[WorkNodeKey]*resumableSyncer
 ├── closed bool
 ├── ctx / cancel
-├── nodeChanged chan struct{} (capacity 1)           // coalesced non-blocking notifier
-└── node-change worker: notifications → drainRemovedNodes
+├── closeOnce / drainWG                             // shutdown and callback lifetime
+└── versioned change listener → drainRemovedNodes
 
 resumableSyncer
 ├── node WorkNode
@@ -327,7 +318,8 @@ pendingSyncQueryViews
 internal/views/coord/coordview/
 ├── syncer/
 │   ├── reliable_syncer.go          # ReliableSyncer interface, SyncView, SyncGroup, ViewSyncClient
-│   ├── syncer_impl.go              # reliableSyncer implementation + node watcher
+│   ├── syncer_impl.go              # admission and Worker loss callbacks
+│   ├── view_sync_client.go         # Worker routes and SN assignment
 │   ├── resumable_syncer.go         # Per-node stream with backoff retry
 │   └── pending_sync_query_views.go # Per-node pending view tracker
 └── state_machine.go                # CoordQueryView state machine

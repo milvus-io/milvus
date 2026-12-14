@@ -74,7 +74,7 @@ func (c *CollectionEntry) CanRetireReplicas(reader Reader) bool {
 		n := reader.GetNode(node.ID())
 		for ref := range node.RangeReplicas {
 			if r := c.planning.Replica(ref.ReplicaID); r != nil && ref.Up > 0 &&
-				!n.eligibleFor(r.group) {
+				!n.EligibleFor(r.group) {
 				return false
 			}
 		}
@@ -99,7 +99,7 @@ func (c *CollectionEntry) clearedRetirementBlocker(reader Reader, old, next *Sha
 				continue
 			}
 		}
-		if !reader.GetNode(node).eligibleFor(replica.group) {
+		if !reader.GetNode(node).EligibleFor(replica.group) {
 			return true
 		}
 	}
@@ -135,12 +135,21 @@ type nodeContribution struct {
 // NodeEntry publishes totals and the exact contributions included in them.
 type NodeEntry struct {
 	info          api.BalanceNode
+	eligibility   *api.NodeInfo
 	contributions immutableIndex[nodeContribution]
 	targets       immutableIndex[targetContribution]
 }
 
-func (n *NodeEntry) eligibleFor(group string) bool {
-	return n != nil && n.info.Alive && !n.info.Stopping && n.info.ResourceGroup == group
+// EligibleFor applies to new placements. An online worker without a group
+// can still serve an existing Up view.
+func (n *NodeEntry) EligibleFor(group string) bool {
+	return n != nil && n.info.Alive && !n.info.Stopping && group != "" && n.info.ResourceGroup == group
+}
+
+// SameEligibility compares the immutable publication shared by all accounting
+// updates. Leaving and rejoining the same group creates a fresh publication.
+func (n *NodeEntry) SameEligibility(other *NodeEntry) bool {
+	return other != nil && n.eligibility == other.eligibility
 }
 
 func (n *NodeEntry) Info() *api.BalanceNode { return &n.info }
@@ -205,7 +214,7 @@ func New(config *api.BalanceConfig) *Cache {
 // NodeListener publishes committed node identity/RG facts; nil means removal.
 // Implementations serialize initial replay with all subsequent publications.
 type (
-	NodeListener  func(int64, *api.NodeInfo)
+	NodeListener  = api.NodeListener
 	NodePublisher interface{ RegisterNodeListener(NodeListener) func() }
 )
 
@@ -725,16 +734,19 @@ func (c *Cache) replaceNodeContribution(nodeID int64, id qviews.ShardID, rows No
 func (c *Cache) PublishNode(id int64, info *api.NodeInfo) {
 	slot := c.lockNode(id)
 	next := *slot.value.Load()
+	if (info == nil && next.eligibility == nil) || (info != nil && next.eligibility != nil && *info == *next.eligibility) {
+		c.finishNode(id, slot)
+		return
+	}
 	old := next.info
 	if info == nil {
+		next.eligibility = nil
 		next.info.Alive = false
 		next.info.Stopping = false
 	} else {
+		snapshot := *info
+		next.eligibility = &snapshot
 		next.info.Alive, next.info.Stopping, next.info.ResourceGroup = info.Alive, info.Stopping, info.ResourceGroup
-	}
-	if old == next.info {
-		c.finishNode(id, slot)
-		return
 	}
 	key := idKey(id)
 	c.mu.Lock()
@@ -742,7 +754,7 @@ func (c *Cache) PublishNode(id int64, info *api.NodeInfo) {
 	oldGroup.nodes = oldGroup.nodes.remove(key[:])
 	c.storeGroupLocked(old.ResourceGroup, oldGroup)
 	group := c.groupLocked(next.info.ResourceGroup)
-	if next.info.Alive && !next.info.Stopping && next.info.ResourceGroup != "" {
+	if next.EligibleFor(next.info.ResourceGroup) {
 		group.nodes = group.nodes.set(key[:], id)
 	}
 	c.storeGroupLocked(next.info.ResourceGroup, group)

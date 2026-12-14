@@ -49,6 +49,7 @@ func (b *QueryViewAtCoordBuilder) Assignments() map[int64]map[int64][]int64 {
 
 // QueryViewAtCoordBuilder builds a complete QueryViewOfShard from a DataViewOfCollection.
 type QueryViewAtCoordBuilder struct {
+	placementCheck              func() bool
 	control                     *viewpb.QueryViewControl
 	collectionID                int64
 	replicaID                   int64
@@ -64,6 +65,16 @@ type QueryViewAtCoordBuilder struct {
 	segmentManifestVersions     map[int64]int64
 	streamingNode               *viewpb.QueryViewOfStreamingNode
 	partitionStatsVersions      map[int64]int64
+}
+
+// SetPlacementCheck attaches a coordinator-local admission predicate. It may
+// only read published snapshots. Build never puts it in a View or its metadata.
+func (b *QueryViewAtCoordBuilder) SetPlacementCheck(current func() bool) {
+	b.placementCheck = current
+}
+
+func (b *QueryViewAtCoordBuilder) PlacementCurrent() bool {
+	return b.placementCheck == nil || b.placementCheck()
 }
 
 func NewQueryViewAtCoordBuilder(replicaID int64, dataView *viewpb.DataViewOfCollection, vchannel string) *QueryViewAtCoordBuilder {
