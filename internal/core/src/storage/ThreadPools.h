@@ -47,10 +47,6 @@ PriorityForLoad(const std::string& priority_str) {
     return milvus::proto::common::LoadPriority::HIGH;
 }
 
-// milvus-common carries proto values without depending on milvus-proto.
-static_assert(OpContext::kLowLoadPriority ==
-              static_cast<int32_t>(milvus::proto::common::LoadPriority::LOW));
-
 // Query and async warmup overrides apply only to the current load.
 inline milvus::proto::common::LoadPriority
 ResolveLoadPriority(const milvus::OpContext* ctx,
