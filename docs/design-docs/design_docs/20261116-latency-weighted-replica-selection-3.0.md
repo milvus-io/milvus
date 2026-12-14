@@ -8,13 +8,13 @@ xiaofan-luan, to the 3.0 delegator execution path.
 ## Scope and configuration
 
 Replica selection policy is configured via `proxy.replicaSelectionPolicy`
-(`round_robin`, `look_aside`, or `latency_weighted`; default `look_aside`).
+(`round_robin`, `look_aside`, or `latency_weighted`; default `latency_weighted`).
 `proxy.replicaSelectionPolicy` is refreshable (`refreshable: true`): live changes
 apply to new channel requests, while an in-flight channel request retains the
 policy and accounting owner captured at entry to `ExecuteWithRetry`.
 
 Hedged reads are configured orthogonally under `proxy.hedging` (default
-`enabled: false`) and apply to Search and Query (including Search requery and
+`enabled: true`) and apply to Search and Query (including Search requery and
 query iterator reads) regardless of which `proxy.replicaSelectionPolicy` is
 active. Each channel request sends at most one hedge across all retry rounds,
 keeping speculative hedging orthogonal to `proxy.retryTimesOnReplica` error
@@ -25,11 +25,13 @@ clusters.
 
 | Parameter | Default | Meaning |
 | --- | --- | --- |
-| `proxy.replicaSelectionPolicy` | `look_aside` | Replica selection policy (`round_robin`, `look_aside`, `latency_weighted`); refreshable |
+| `proxy.replicaSelectionPolicy` | `latency_weighted` | Replica selection policy (`round_robin`, `look_aside`, `latency_weighted`); refreshable |
 | `proxy.latencyWeighted.decay` | `10s` | Time constant for successful latency samples and penalties |
 | `proxy.latencyWeighted.minShare` | `0.001` | Minimum selection probability among eligible replicas |
-| `proxy.hedging.enabled` | `false` | Enable hedged Search/Query attempts across replicas, independent of `proxy.replicaSelectionPolicy` |
+| `proxy.hedging.enabled` | `true` | Enable hedged Search/Query attempts across replicas, independent of `proxy.replicaSelectionPolicy` |
 | `proxy.hedging.minDelay` | `200ms` | Minimum wait before looking for a hedge target |
+| `queryNode.scheduler.maxQueueWaitRatio` | `0.15` | Fraction of remaining request time allowed in the read queue; `0` disables the limit |
+| `queryNode.scheduler.maxQueueWait` | `1s` | Maximum queue wait when the ratio is positive, including requests without a deadline |
 
 Internally, `hedgeOutcomes` retains a `0.3` win-rate threshold (`defaultHedgeMinWinRate`) to
 throttle ineffective hedges to a 10% probe rate.
@@ -73,8 +75,8 @@ consumed inside shardclient rather than returned as a wire error.
 The weighted retry path uses request-local exclusions and decaying penalties.
 It neither reads nor writes the legacy channel blacklist, so that blacklist
 does not suppress recovery probes. Existing `look_aside` and `round_robin`
-requests preserve the existing blacklist logic. Retrying starts after 10ms;
-the shared retry options cap subsequent pauses at 20ms. The unscoped leader
+requests preserve the existing blacklist logic. Retrying pauses for 10 ms when an untried replica remains in the captured
+route; otherwise backoff starts at 200 ms and doubles up to 3 s. The unscoped leader
 count remains the retry budget, preserving 3.0's bounded polling behavior for
 a resource group whose replicas are still becoming ready.
 
@@ -103,8 +105,9 @@ The delay is the greater of the minimum delay and the recent p99 of the first
 successful result in an attempt round. This is neither full client latency
 nor the duration of slow losing attempts. The bounded sample ring holds up
 to 1024 observations. It uses observations within ten seconds, retaining at
-least the latest 100 when traffic is sparse. Samples are copied while holding
-the balancer mutex and sorted after releasing it.
+least the latest 100 when traffic is sparse. After warmup, p99 is cached for 250 ms and recomputed using shard-local
+scratch under one of 64 tracker locks. Samples use pointer-free monotonic
+offsets; the hedge-outcome window and idle cleanup use the same clock.
 
 When the delay expires, the main result loop starts an asynchronous candidate
 lookup. The lookup may use the cache or wait for coordinator refresh, but it
@@ -211,7 +214,7 @@ excess traffic into long queue latency. The following behavior bounds the wait o
 answered requests and fail the excess fast:
 
 **QueryNode queue wait limit.** `queryNode.scheduler.maxQueueWaitRatio`
-(default `0`, off; refreshable) limits how long a read task may wait in the
+(default `0.15`; refreshable) limits how long a read task may wait in the
 queue:
 
 ```
@@ -219,7 +222,7 @@ limit = min(maxQueueWait, maxQueueWaitRatio * time left until the deadline)
 ```
 
 `queryNode.scheduler.maxQueueWait` defaults to `1s` (refreshable) and is also
-the limit for a task without a deadline; the intended ratio is `0.1`. A new
+the limit for a task without a deadline. A new
 task is refused immediately with `ErrServiceTooManyRequests` when the task that
 leaves the queue next (`head`) has already waited for more than half of the new
 task's limit. A task whose deadline has passed fails as expired rather than
@@ -295,6 +298,12 @@ so live enabling can use the observed workload latency.
 
 ## Default behavior and retry capability
 
+Latency-weighted selection, hedged reads (`proxy.hedging.enabled=true`), and
+QueryNode queue-wait protection (`queryNode.scheduler.maxQueueWaitRatio=0.15`)
+are enabled by default. Explicit configuration overrides continue to apply. Near
+capacity, the queue limit can return overload refusals for requests that could
+otherwise succeed after a longer wait.
+
 With `maxQueueWaitRatio=0` and `proxy.hedging.enabled=false`, the new queue wait
 limit and concurrent hedging are off. Overload fail-fast and one serial alternate
 attempt are still active, including existing queue-capacity refusals. Compared
@@ -319,3 +328,39 @@ Round-robin hedges use an independent cursor. A hedge selecting the sole
 alternative no longer advances the primary cursor and biases subsequent serial
 requests toward the slow replica. This does not impose deterministic iteration
 order on the candidate map or change LookAside workload accounting.
+
+
+## Delete-by-expression queue wait
+
+QueryStream tasks labeled `DeleteQueryLabel` are exempt from the new queue-wait
+budget. A different worker may already have streamed primary keys and caused
+DeleteTasks before another worker is refused; this workload therefore remains
+ineligible for overload retry. Queue capacity, cancellation, and deadlines
+still apply. This exemption avoids adding wait-budget refusals to delete; it
+does not make delete atomic or remove existing partial-failure behavior.
+
+Ordinary reads still receive overload refusals when their queue budget is
+exceeded. With only one eligible replica, no overload failover is available and
+the refusal reaches the client. Enabling this protection can reject requests
+that previously succeeded after a longer queue wait.
+
+## Retry and discovery boundaries
+
+Weighted retries use a 10 ms pause only when another available untried replica
+is selectable; once all eligible replicas in a round fail or no alternative is
+available, retries fall back to exponential backoff (200 ms to 3 s). Overload
+refusals retain their one-extra-attempt budget and never refresh the leader
+cache for that extra attempt.
+
+A request dispatched with only one eligible (heartbeat-available) replica does
+not arm a hedge timer or subscribe to later replica discovery. A replica that
+joins or recovers while that request is pending can be used by subsequent
+retries or requests, but cannot hedge the already-running attempt. This
+intentional backport performance tradeoff keeps the single-replica path free of
+hedge timer/state overhead and avoids uncoalesced forced leader refreshes when
+the only alternative is heartbeat-unavailable.
+
+Resource-group filtering limits routing candidates, hedges, and latency samples
+used for hedge thresholds. A request scoped to one replica of a multi-replica
+collection still reserves shared balancer in-flight workload and records its
+success latency. The actual one-replica collection shortcut remains unchanged.

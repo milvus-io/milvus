@@ -323,3 +323,15 @@ TEST(UtilIndex, SetBitsetHandlesEmptyInput) {
     EXPECT_EQ(sealed.count(), 0);
     EXPECT_EQ(growing.count(), 0);
 }
+
+TEST(UtilIndex, NestedIndexElementCountLimit) {
+    milvus::index::CheckNestedIndexElementCount(
+        milvus::index::kMaxNestedIndexElements, "test index");
+    try {
+        milvus::index::CheckNestedIndexElementCount(
+            milvus::index::kMaxNestedIndexElements + 1, "test index");
+        FAIL() << "expected Unsupported";
+    } catch (const milvus::SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), milvus::ErrorCode::Unsupported);
+    }
+}

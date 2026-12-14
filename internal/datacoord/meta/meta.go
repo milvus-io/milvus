@@ -90,9 +90,11 @@ type Meta struct {
 	ChannelCPs   *ChannelCPs // vChannel -> channel checkpoint/see position
 	ChunkManager storage.ChunkManager
 
-	IndexCatalog         SegmentIndexCatalog
-	CompactionProtection CompactionProtection
-	Broker               broker.Broker
+	IndexCatalog             SegmentIndexCatalog
+	HasActiveCopySegmentJob  func(collectionID int64) bool
+	HasRestoreCompletedAfter func(collectionID int64, startTimeSec int64) bool
+	CompactionProtection     CompactionProtection
+	Broker                   broker.Broker
 
 	// segmentChangeGroups is the in-memory table of SegmentChangeGroup, keyed by
 	// groupID and guarded by segMu (the group record composes into the same
@@ -263,6 +265,15 @@ func NewMeta(ctx context.Context, catalog metastore.DataCoordCatalog, chunkManag
 	}
 
 	mt.IndexCatalog, mt.CompactionProtection = loadedDomains()
+	if mt.IndexCatalog != nil {
+		mt.IndexCatalog.SetCollectionSchemaGetter(func(collectionID UniqueID) *schemapb.CollectionSchema {
+			collection := mt.GetCollection(collectionID)
+			if collection == nil {
+				return nil
+			}
+			return collection.Schema
+		})
+	}
 
 	// Segment change groups load AFTER segments are in memory: the recovery
 	// index build exempts L0 superseded parents, which requires segment levels
@@ -377,28 +388,36 @@ func (m *Meta) ReloadCollectionsFromRootcoord(ctx context.Context, broker broker
 			return err
 		}
 		for _, collectionID := range collectionsResp.GetCollectionIds() {
-			descResp, err := broker.DescribeCollectionInternal(ctx, collectionID)
-			if err != nil {
+			if err := m.ReloadCollectionFromRootcoord(ctx, broker, collectionID); err != nil {
 				return err
 			}
-			partitionIDs, err := broker.ShowPartitionsInternal(ctx, collectionID)
-			if err != nil {
-				return err
-			}
-			collection := &CollectionInfo{
-				ID:             collectionID,
-				Schema:         descResp.GetSchema(),
-				Partitions:     partitionIDs,
-				StartPositions: descResp.GetStartPositions(),
-				Properties:     funcutil.KeyValuePair2Map(descResp.GetProperties()),
-				CreatedAt:      descResp.GetCreatedTimestamp(),
-				DatabaseName:   descResp.GetDbName(),
-				DatabaseID:     descResp.GetDbId(),
-				VChannelNames:  descResp.GetVirtualChannelNames(),
-			}
-			m.AddCollection(collection)
 		}
 	}
+	return nil
+}
+
+// ReloadCollectionFromRootcoord shares the complete collection cache entry
+// between startup recovery and an on-demand retry for one active collection.
+func (m *Meta) ReloadCollectionFromRootcoord(ctx context.Context, broker broker.Broker, collectionID int64) error {
+	descResp, err := broker.DescribeCollectionInternal(ctx, collectionID)
+	if err != nil {
+		return err
+	}
+	partitionIDs, err := broker.ShowPartitionsInternal(ctx, collectionID)
+	if err != nil {
+		return err
+	}
+	m.AddCollection(&CollectionInfo{
+		ID:             collectionID,
+		Schema:         descResp.GetSchema(),
+		Partitions:     partitionIDs,
+		StartPositions: descResp.GetStartPositions(),
+		Properties:     funcutil.KeyValuePair2Map(descResp.GetProperties()),
+		CreatedAt:      descResp.GetCreatedTimestamp(),
+		DatabaseName:   descResp.GetDbName(),
+		DatabaseID:     descResp.GetDbId(),
+		VChannelNames:  descResp.GetVirtualChannelNames(),
+	})
 	return nil
 }
 
@@ -2944,6 +2963,24 @@ func (m *Meta) IsCollectionCompactionBlocked(collectionID int64) bool {
 	return m.CompactionProtection.IsCollectionCompactionBlocked(collectionID)
 }
 
+// IsCollectionRestoring reports whether a copy job still owns target segments.
+func (m *Meta) IsCollectionRestoring(collectionID int64) bool {
+	return m != nil && m.HasActiveCopySegmentJob != nil && m.HasActiveCopySegmentJob(collectionID)
+}
+
+// IsL0CompactionInvalidatedByRestore reports whether an L0 compaction task's
+// target set may be incomplete because a restore job on collectionID is active
+// or finished at or after startTimeSec (Unix seconds).
+func (m *Meta) IsL0CompactionInvalidatedByRestore(collectionID int64, startTimeSec int64) bool {
+	if m == nil {
+		return false
+	}
+	if m.IsCollectionRestoring(collectionID) {
+		return true
+	}
+	return m.HasRestoreCompletedAfter != nil && m.HasRestoreCompletedAfter(collectionID, startTimeSec)
+}
+
 // GetCompactableSegmentGroupByCollection returns eligible L0 segments grouped by collection.
 // Collections with eligible L1/L2 segments retain an empty entry for the L0
 // policy's active/idle bookkeeping, without collecting those segments.
@@ -2951,7 +2988,6 @@ func (m *Meta) IsCollectionCompactionBlocked(collectionID int64) bool {
 // L0 delete-log compaction, which would cause delta log accumulation and write stalls.
 func (m *Meta) GetCompactableSegmentGroupByCollection() map[int64][]*SegmentInfo {
 	m.SegMu.RLock()
-	defer m.SegMu.RUnlock()
 
 	ret := make(map[int64][]*SegmentInfo)
 	for _, segment := range m.Segments.Segments {
@@ -2966,6 +3002,13 @@ func (m *Meta) GetCompactableSegmentGroupByCollection() map[int64][]*SegmentInfo
 		}
 		if segment.GetLevel() == datapb.SegmentLevel_L0 {
 			ret[collectionID] = append(ret[collectionID], segment)
+		}
+	}
+	m.SegMu.RUnlock()
+	// The restore lookup takes the copy-job lock. Keep it outside SegMu.
+	for id, segments := range ret {
+		if len(segments) != 0 && m.IsCollectionRestoring(id) {
+			ret[id] = nil
 		}
 	}
 	return ret

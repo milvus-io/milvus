@@ -24,5 +24,9 @@ import (
 
 func (c *Callbacks) dropIndexV2Callback(ctx context.Context, result message.BroadcastResultDropIndexMessageV2) error {
 	header := result.Message.Header()
-	return c.IndexMeta.MarkIndexAsDeleted(ctx, header.GetCollectionId(), header.GetIndexIds())
+	if err := c.IndexMeta.MarkIndexAsDeleted(ctx, header.GetCollectionId(), header.GetIndexIds()); err != nil {
+		return err
+	}
+	c.notifyIndexDefinitionsChanged(result.Message.Header().GetCollectionId())
+	return nil
 }

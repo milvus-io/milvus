@@ -449,7 +449,7 @@ type SegmentTask struct {
 	segmentID    typeutil.UniqueID
 	loadPriority commonpb.LoadPriority
 	// for balance segment task, expected load and release execution on the same shard leader
-	shardLeaderID int64
+	shardLeaderID atomic.Int64
 }
 
 // NewSegmentTask creates a SegmentTask with actions,
@@ -484,12 +484,13 @@ func NewSegmentTask(ctx context.Context,
 
 	base := newBaseTask(ctx, timeout, source, collectionID, replica, shard, fmt.Sprintf("SegmentTask-%s-%d", actions[0].Type().String(), segmentID))
 	base.actions = actions
-	return &SegmentTask{
-		baseTask:      base,
-		segmentID:     segmentID,
-		loadPriority:  loadPriority,
-		shardLeaderID: -1,
-	}, nil
+	task := &SegmentTask{
+		baseTask:     base,
+		segmentID:    segmentID,
+		loadPriority: loadPriority,
+	}
+	task.shardLeaderID.Store(-1)
+	return task, nil
 }
 
 func (task *SegmentTask) LoadPriority() commonpb.LoadPriority {
@@ -517,11 +518,11 @@ func (task *SegmentTask) MarshalJSON() ([]byte, error) {
 }
 
 func (task *SegmentTask) ShardLeaderID() int64 {
-	return task.shardLeaderID
+	return task.shardLeaderID.Load()
 }
 
 func (task *SegmentTask) SetShardLeaderID(id int64) {
-	task.shardLeaderID = id
+	task.shardLeaderID.Store(id)
 }
 
 type ChannelTask struct {

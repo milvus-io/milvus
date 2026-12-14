@@ -216,6 +216,11 @@ func Divide(a, b *planpb.GenericValue) (*ExprWithType, error) {
 		ret.expr.GetValueExpr().Value = NewFloat(float64(a.GetInt64Val()) / b.GetFloatVal())
 	} else {
 		// aInt && bInt
+		// Go wraps MinInt64 / -1 back to MinInt64; reject it like the
+		// QueryNode does instead of folding a wrong constant.
+		if a.GetInt64Val() == math.MinInt64 && b.GetInt64Val() == -1 {
+			return nil, merr.WrapErrQueryPlanMsg("integer overflow: %d / -1", a.GetInt64Val())
+		}
 		ret.dataType = schemapb.DataType_Int64
 		ret.expr.GetValueExpr().Value = NewInt(a.GetInt64Val() / b.GetInt64Val())
 	}

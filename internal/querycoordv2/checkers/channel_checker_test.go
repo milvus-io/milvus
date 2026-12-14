@@ -143,6 +143,11 @@ func (suite *ChannelCheckerTestSuite) TestLoadChannel() {
 		channels, nil, nil)
 	checker.targetMgr.UpdateCollectionNextTarget(ctx, int64(1))
 
+	suite.nodeMgr.MarkResourceExhaustion(1, time.Hour)
+	suite.Empty(checker.Check(ctx))
+	suite.NotContains(checker.versionCache, int64(1))
+	suite.nodeMgr.MarkResourceExhaustion(1, 0)
+
 	tasks := checker.Check(context.TODO())
 	suite.Len(tasks, 1)
 	suite.EqualValues(1, tasks[0].ReplicaID())

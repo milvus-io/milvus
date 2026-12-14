@@ -25,6 +25,9 @@ include_directories(
 # Plan parser shared library
 set(PLANPARSER_INCLUDE_DIR ${CMAKE_HOME_DIRECTORY}/output/include)
 set(PLANPARSER_LIB_DIR ${CMAKE_HOME_DIRECTORY}/output/lib)
+# Prefer the source-built milvus-common headers over any leftovers from an
+# earlier installation.
+include_directories(BEFORE SYSTEM ${MILVUS_COMMON_INCLUDE_DIR})
 include_directories(${PLANPARSER_INCLUDE_DIR})
 link_directories(${PLANPARSER_LIB_DIR})
 

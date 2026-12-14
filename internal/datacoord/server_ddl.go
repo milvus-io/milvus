@@ -47,6 +47,7 @@ func newDDLCallbacks(s *Server) *ddl.Callbacks {
 		ExternalCollectionRefreshManager: s.externalCollectionRefreshManager,
 		Broker:                           s.broker,
 		NotifyIndexChan:                  s.notifyIndexChan,
+		IndexDefinitionsChanged:          s.indexDefinitionsChanged,
 		CreateImportJobFromAck:           s.createImportJobFromAck,
 	}}
 }

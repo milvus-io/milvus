@@ -241,8 +241,8 @@ func (cit *CreateIndexTask) parseIndexParams(ctx context.Context) error {
 			}
 
 			if typeutil.IsJSONType(cit.fieldSchema.DataType) && indexType == indexparamcheck.IndexHybrid {
-				// Full JSON cast is only implemented by the inverted JSON
-				// index; HYBRID supports typed JSON path indexes.
+				// Keep logical JSON flat definitions normalized to INVERTED;
+				// HYBRID represents physical typed JSON path indexes.
 				if castType, ok := indexParamsMap[common.JSONCastTypeKey]; ok && strings.EqualFold(castType, "JSON") {
 					indexType = indexparamcheck.IndexINVERTED
 				}
@@ -512,9 +512,8 @@ func (cit *CreateIndexTask) parseIndexParams(ctx context.Context) error {
 		if _, ok := indexParamsMap[k]; ok {
 			continue
 		}
-		// The struct sub-field origin marker is a schema-internal key; keep it
-		// out of index meta, DescribeIndex and the index build parameters.
-		if k == common.StructSubFieldAddedKey {
+		// Keep schema-internal markers out of index metadata and parameters.
+		if k == common.StructSubFieldAddedKey || k == common.ArrayTextMatchKey {
 			continue
 		}
 		cit.newTypeParams = append(cit.newTypeParams, &commonpb.KeyValuePair{Key: k, Value: v})

@@ -35,7 +35,7 @@ func TestHedgeOutcomes(t *testing.T) {
 	r, ok := h.winRate(testEpoch)
 	require.True(t, ok)
 	assert.InDelta(t, 0.1, r, 1e-9)
-	assert.Equal(t, testEpoch, h.lastUsed())
+	assert.True(t, testEpoch.Equal(h.lastUsed()))
 
 	// outcomes older than the window do not count
 	_, ok = h.winRate(testEpoch.Add(hedgeWindow + time.Second))
@@ -56,5 +56,5 @@ func TestHedgeOutcomes(t *testing.T) {
 	h.add(later.Add(time.Second), false)
 	r, _ = h.winRate(later.Add(time.Second))
 	assert.InDelta(t, 1-1.0/hedgeOutcomesCap, r, 1e-9)
-	assert.Equal(t, later.Add(time.Second), h.lastUsed())
+	assert.True(t, later.Add(time.Second).Equal(h.lastUsed()))
 }

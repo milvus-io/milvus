@@ -226,16 +226,17 @@ func (node *Proxy) CheckClusterPrivilege(ctx context.Context, req interface{}, f
 	return CheckClusterPrivilege(ctx, req, fullMethod, objectPrivilege)
 }
 
-// IsDQLQueueFull reports whether the next DQL enqueue would be rejected with
-// TooManyRequests. The REST layer probes it (via interface assertion, like
-// GetMetaCache) to reject search/query before paying for body decoding.
+// IsDQLQueueFull reports whether the main queue would reject a Search or Query
+// with TooManyRequests. REST probes it before decoding the request body.
 func (node *Proxy) IsDQLQueueFull() bool {
 	return node.sched != nil && node.sched.DqQueue.IsFull()
 }
 
 // Register registers proxy at etcd
 func (node *Proxy) Register() error {
-	node.session.Register()
+	if err := node.session.Register(); err != nil {
+		return err
+	}
 	metrics.NumNodes.WithLabelValues(paramtable.GetStringNodeID(), typeutil.ProxyRole).Inc()
 	mlog.Info(node.ctx, "Proxy Register Finished")
 
@@ -250,7 +251,9 @@ func (node *Proxy) initSession() error {
 	if node.session == nil {
 		return merr.WrapErrServiceNotReadyMsg("new session failed, maybe etcd cannot be connected")
 	}
-	node.session.Init(typeutil.ProxyRole, node.address, false)
+	if err := node.session.Init(typeutil.ProxyRole, node.address, false); err != nil {
+		return err
+	}
 	sessionutil.SaveServerInfo(typeutil.ProxyRole, node.session.ServerID)
 	return nil
 }

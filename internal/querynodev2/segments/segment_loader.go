@@ -29,7 +29,6 @@ import (
 	"io"
 	"maps"
 	"math"
-	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,7 +39,7 @@ import (
 	"github.com/samber/lo"
 	"go.opentelemetry.io/otel"
 	"go.uber.org/atomic"
-	"golang.org/x/sync/errgroup"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -68,11 +67,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
-)
-
-const (
-	UsedDiskMemoryRatio      = 4
-	UsedDiskMemoryRatioAisaq = 64
 )
 
 var errRetryTimerNotified = errors.New("retry timer notified")
@@ -129,7 +123,6 @@ func (r *LoadResource) IsZero() bool {
 
 type resourceEstimateFactor struct {
 	memoryUsageFactor               float64
-	memoryIndexUsageFactor          float64
 	EnableInterminSegmentIndex      bool
 	tempSegmentIndexFactor          float64
 	deltaDataExpansionFactor        float64
@@ -234,8 +227,9 @@ func (loader *segmentLoader) Load(ctx context.Context,
 	schema := collection.Schema()
 	hasVirtualPK := typeutil.IsExternalCollection(schema) &&
 		(!typeutil.NewStorageColumnResolver(schema).IsMilvusTable() || !HasExternalPrimaryKey(schema))
-	for _, segment := range segments {
-		configureUseTakeForOutput(segment, collection.Schema())
+	for i, segment := range segments {
+		segments[i] = withoutJSONFlatIndexes(segment, schema)
+		configureUseTakeForOutput(segments[i], schema)
 	}
 	// Filter out loaded & loading segments
 	infos := loader.prepare(ctx, segmentType, segments...)
@@ -404,6 +398,22 @@ func (loader *segmentLoader) prepare(ctx context.Context, segmentType SegmentTyp
 	return infos
 }
 
+// withoutJSONFlatIndexes gives physical consumers a private schema-qualified
+// view while leaving the coordinator's shared metadata intact.
+func withoutJSONFlatIndexes(info *querypb.SegmentLoadInfo, schema *schemapb.CollectionSchema) *querypb.SegmentLoadInfo {
+	for _, index := range info.GetIndexInfos() {
+		if !indexparams.IsJSONFlatIndex(typeutil.GetFieldByID(schema, index.GetFieldID()).GetDataType(), index.GetIndexParams()) {
+			continue
+		}
+		filtered := proto.Clone(info).(*querypb.SegmentLoadInfo)
+		filtered.IndexInfos = lo.Filter(filtered.IndexInfos, func(index *querypb.FieldIndexInfo, _ int) bool {
+			return !indexparams.IsJSONFlatIndex(typeutil.GetFieldByID(schema, index.GetFieldID()).GetDataType(), index.GetIndexParams())
+		})
+		return filtered
+	}
+	return info
+}
+
 func configureUseTakeForOutput(loadInfo *querypb.SegmentLoadInfo, schema *schemapb.CollectionSchema) {
 	if loadInfo == nil {
 		return
@@ -436,6 +446,23 @@ func (loader *segmentLoader) notifyLoadFinish(segments ...*querypb.SegmentLoadIn
 // requestResource requests memory & storage to load segments,
 // returns the memory usage, disk usage and concurrency with the gained memory.
 func (loader *segmentLoader) requestResource(ctx context.Context, infos ...*querypb.SegmentLoadInfo) (_ requestResourceResult, err error) {
+	schemas := make(map[int64]*schemapb.CollectionSchema)
+	infos = lo.Map(infos, func(info *querypb.SegmentLoadInfo, _ int) *querypb.SegmentLoadInfo {
+		if len(info.GetIndexInfos()) == 0 {
+			return info
+		}
+		schema, ok := schemas[info.GetCollectionID()]
+		if !ok {
+			if loader.manager != nil && loader.manager.Collection != nil {
+				if collection := loader.manager.Collection.Get(info.GetCollectionID()); collection != nil {
+					schema = collection.Schema()
+				}
+			}
+			schemas[info.GetCollectionID()] = schema
+		}
+		return withoutJSONFlatIndexes(info, schema)
+	})
+
 	// we need to deal with empty infos case separately,
 	// because the following judgement for requested resources are based on current status and static config
 	// which may block empty-load operations by accident
@@ -933,11 +960,9 @@ func separateLoadInfoV2(loadInfo *querypb.SegmentLoadInfo, schema *schemapb.Coll
 	}
 
 	unindexedTextFields := make(map[int64]struct{})
-	// todo(SpadeA): consider struct fields when index is ready
-	for _, field := range schema.GetFields() {
-		h := typeutil.CreateFieldSchemaHelper(field)
+	for _, field := range typeutil.GetAllFieldSchemas(schema) {
 		_, textIndexExist := textIndexedInfo[field.GetFieldID()]
-		if h.EnableMatch() && !textIndexExist {
+		if typeutil.IsTextMatchEnabled(field) && !textIndexExist {
 			unindexedTextFields[field.GetFieldID()] = struct{}{}
 		}
 	}
@@ -1071,29 +1096,6 @@ func (loader *segmentLoader) LoadSegment(ctx context.Context,
 			segment.UpdateBM25Stats(bm25Stats)
 		}
 	}
-	return nil
-}
-
-func loadSealedSegmentFields(ctx context.Context, collection *Collection, segment *LocalSegment, fields []*datapb.FieldBinlog, rowCount int64) error {
-	runningGroup, _ := errgroup.WithContext(ctx)
-	for _, field := range fields {
-		fieldBinLog := field
-		fieldID := field.FieldID
-		runningGroup.Go(func() error {
-			return segment.LoadFieldData(ctx, fieldID, rowCount, fieldBinLog)
-		})
-	}
-	err := runningGroup.Wait()
-	if err != nil {
-		return err
-	}
-
-	mlog.Info(ctx, "load field binlogs done for sealed segment",
-		mlog.Int64("collection", segment.Collection()),
-		mlog.Int64("segment", segment.ID()),
-		mlog.Int("len(field)", len(fields)),
-		mlog.String("segmentType", segment.Type().String()))
-
 	return nil
 }
 
@@ -1606,15 +1608,6 @@ func (loader *segmentLoader) patchEntryNumber(ctx context.Context, segment *Loca
 	return err
 }
 
-// JoinIDPath joins ids to path format.
-func JoinIDPath(ids ...int64) string {
-	idStr := make([]string, 0, len(ids))
-	for _, id := range ids {
-		idStr = append(idStr, strconv.FormatInt(id, 10))
-	}
-	return path.Join(idStr...)
-}
-
 // After introducing the caching layer's lazy loading and eviction mechanisms, most parts of a segment won't be
 // loaded into memory or disk immediately, even if the segment is marked as LOADED. This means physical resource
 // usage may be very low.
@@ -1710,7 +1703,6 @@ func (loader *segmentLoader) estimateSegmentLoadingResourceUsage(ctx context.Con
 
 	maxFactor := resourceEstimateFactor{
 		memoryUsageFactor:           paramtable.Get().QueryNodeCfg.LoadMemoryUsageFactor.GetAsFloat(),
-		memoryIndexUsageFactor:      paramtable.Get().QueryNodeCfg.MemoryIndexLoadPredictMemoryUsageFactor.GetAsFloat(),
 		EnableInterminSegmentIndex:  paramtable.Get().QueryNodeCfg.EnableInterminSegmentIndex.GetAsBool(),
 		tempSegmentIndexFactor:      paramtable.Get().QueryNodeCfg.InterimIndexMemExpandRate.GetAsFloat(),
 		deltaDataExpansionFactor:    paramtable.Get().QueryNodeCfg.DeltaDataExpansionRate.GetAsFloat(),
@@ -1924,6 +1916,20 @@ func prepareIndexLoadParams(indexInfos []*querypb.FieldIndexInfo) error {
 func (loader *segmentLoader) ReopenSegments(ctx context.Context,
 	loadInfos []*querypb.SegmentLoadInfo,
 ) error {
+	schemas := make(map[int64]*schemapb.CollectionSchema)
+	loadInfos = lo.Map(loadInfos, func(info *querypb.SegmentLoadInfo, _ int) *querypb.SegmentLoadInfo {
+		schema, ok := schemas[info.GetCollectionID()]
+		if !ok {
+			if loader.manager != nil && loader.manager.Collection != nil {
+				if collection := loader.manager.Collection.Get(info.GetCollectionID()); collection != nil {
+					schema = collection.Schema()
+				}
+			}
+			schemas[info.GetCollectionID()] = schema
+		}
+		return withoutJSONFlatIndexes(info, schema)
+	})
+
 	// Filter out LOADING segments only
 	// use None to avoid loaded check
 	infos := loader.prepare(ctx, commonpb.SegmentState_SegmentStateNone, loadInfos...)
@@ -1996,15 +2002,6 @@ func deltaSourceUnchanged(current, incoming *querypb.SegmentLoadInfo) bool {
 		return result
 	}
 	return maps.Equal(sources(current), sources(incoming))
-}
-
-func getBinlogDataDiskSize(fieldBinlog *datapb.FieldBinlog) int64 {
-	fieldSize := int64(0)
-	for _, binlog := range fieldBinlog.Binlogs {
-		fieldSize += binlog.GetLogSize()
-	}
-
-	return fieldSize
 }
 
 func getBinlogDataMemorySize(fieldBinlog *datapb.FieldBinlog) int64 {

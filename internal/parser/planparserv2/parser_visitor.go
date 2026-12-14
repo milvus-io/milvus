@@ -1041,13 +1041,25 @@ func (v *ParserVisitor) VisitRegexNotMatch(ctx *parser.RegexNotMatchContext) int
 // text_match_fuzzy / phrase_match visitors: resolve the field, require a
 // text-match-enabled string column, and parse the query literal or template.
 func (v *ParserVisitor) parseTextMatchOperand(identifier string, queryExpr parser.IExprContext, opName string, argName string) (*planpb.ColumnInfo, *planpb.GenericValue, string, bool, error) {
-	column, err := v.translateIdentifierWithText(identifier, true)
-	if err != nil {
-		return nil, nil, "", false, err
-	}
-	columnInfo := toColumnInfo(column)
-	if !typeutil.IsStringType(column.dataType) {
-		return nil, nil, "", false, merr.WrapErrQueryPlanMsg("%s operation on non-string is unsupported", opName)
+	var columnInfo *planpb.ColumnInfo
+	if isValidStructSubField(identifier) {
+		info, err := v.getColumnInfoFromStructSubField(identifier)
+		if err != nil {
+			return nil, nil, "", false, err
+		}
+		if info.GetElementType() != schemapb.DataType_VarChar {
+			return nil, nil, "", false, merr.WrapErrQueryPlanMsg("%s requires a VarChar struct sub-field", opName)
+		}
+		columnInfo = info
+	} else {
+		column, err := v.translateIdentifierWithText(identifier, true)
+		if err != nil {
+			return nil, nil, "", false, err
+		}
+		if !typeutil.IsStringType(column.dataType) {
+			return nil, nil, "", false, merr.WrapErrQueryPlanMsg("%s operation on non-string is unsupported", opName)
+		}
+		columnInfo = toColumnInfo(column)
 	}
 	if !v.schema.IsFieldTextMatchEnabled(columnInfo.FieldId) {
 		return nil, nil, "", false, merr.WrapErrParameterInvalidMsg("field \"%s\" does not enable match", identifier)
@@ -1064,7 +1076,7 @@ func (v *ParserVisitor) parseTextMatchOperand(identifier string, queryExpr parse
 }
 
 func (v *ParserVisitor) VisitTextMatch(ctx *parser.TextMatchContext) interface{} {
-	identifier := ctx.FieldName().GetText()
+	identifier := ctx.TextField().GetText()
 	columnInfo, value, placeholder, isTemplate, err := v.parseTextMatchOperand(
 		identifier, ctx.Expr(), "text match", "text_match query")
 	if err != nil {
@@ -1103,7 +1115,7 @@ func (v *ParserVisitor) VisitTextMatch(ctx *parser.TextMatchContext) interface{}
 }
 
 func (v *ParserVisitor) VisitTextMatchFuzzy(ctx *parser.TextMatchFuzzyContext) interface{} {
-	identifier := ctx.FieldName().GetText()
+	identifier := ctx.TextField().GetText()
 	columnInfo, value, placeholder, isTemplate, err := v.parseTextMatchOperand(
 		identifier, ctx.Expr(), "text match fuzzy", "text_match_fuzzy query")
 	if err != nil {
@@ -1167,7 +1179,7 @@ func (v *ParserVisitor) VisitTextMatchOption(ctx *parser.TextMatchOptionContext)
 }
 
 func (v *ParserVisitor) VisitPhraseMatch(ctx *parser.PhraseMatchContext) interface{} {
-	identifier := ctx.FieldName().GetText()
+	identifier := ctx.TextField().GetText()
 	columnInfo, value, placeholder, isTemplate, err := v.parseTextMatchOperand(
 		identifier, ctx.Expr(0), "phrase match", "phrase_match query")
 	if err != nil {
@@ -1175,12 +1187,11 @@ func (v *ParserVisitor) VisitPhraseMatch(ctx *parser.PhraseMatchContext) interfa
 	}
 	var slop int64 = 0
 	if ctx.Expr(1) != nil {
-		slopExpr := ctx.Expr(1).Accept(v)
-		slopValueExpr := getValueExpr(slopExpr)
-		if slopValueExpr == nil || slopValueExpr.GetValue() == nil {
+		slopValue := getGenericValue(ctx.Expr(1).Accept(v))
+		if !IsInteger(slopValue) {
 			return merr.WrapErrParameterInvalidMsg("\"slop\" should be a const integer expression with \"uint32\" value. \"slop\" expression passed: %s", ctx.Expr(1).GetText())
 		}
-		slop = slopValueExpr.GetValue().GetInt64Val()
+		slop = slopValue.GetInt64Val()
 		if slop < 0 {
 			return merr.WrapErrParameterInvalidMsg("\"slop\" should not be a negative interger. \"slop\" passed: %s", ctx.Expr(1).GetText())
 		}
@@ -1377,31 +1388,30 @@ func elementFilterPredicateScope(structName string) elementPredicateScope {
 	}
 }
 
-func validateElementPredicateColumn(columnInfo *planpb.ColumnInfo, scope elementPredicateScope) (bool, error) {
+func validateElementPredicateColumn(columnInfo *planpb.ColumnInfo, scope elementPredicateScope) error {
 	if columnInfo == nil {
-		return false, merr.WrapErrParameterInvalidMsg("%s column info is missing", scope.name)
+		return merr.WrapErrParameterInvalidMsg("%s column info is missing", scope.name)
 	}
 	if !columnInfo.GetIsElementLevel() {
-		return false, merr.WrapErrParameterInvalidMsg("%s", scope.rowLevel)
+		return merr.WrapErrParameterInvalidMsg("%s", scope.rowLevel)
 	}
-	return true, nil
+	return nil
 }
 
 // validateElementLevelPredicate checks that the predicate of MATCH_* or
 // element_filter only uses expressions segcore evaluates per element of the
-// current struct. It reports whether every leaf references an element-level
-// field; constant leaves such as true make it false without an error.
-func validateElementLevelPredicate(expr *planpb.Expr, scope elementPredicateScope) (bool, error) {
+// target. Constants are valid in that domain and need no field reference.
+func validateElementLevelPredicate(expr *planpb.Expr, scope elementPredicateScope) error {
 	if expr == nil {
-		return false, merr.WrapErrParameterInvalidMsg("%s is missing", scope.name)
+		return merr.WrapErrParameterInvalidMsg("%s is missing", scope.name)
 	}
 
 	switch realExpr := expr.GetExpr().(type) {
 	case *planpb.Expr_ColumnExpr:
 		if !realExpr.ColumnExpr.GetInfo().GetIsElementLevel() {
-			return false, merr.WrapErrParameterInvalidMsg("%s", scope.rowLevel)
+			return merr.WrapErrParameterInvalidMsg("%s", scope.rowLevel)
 		}
-		return false, merr.WrapErrParameterInvalidMsg("%s", scope.rawColumn)
+		return merr.WrapErrParameterInvalidMsg("%s", scope.rawColumn)
 	case *planpb.Expr_TermExpr:
 		return validateElementPredicateColumn(realExpr.TermExpr.GetColumnInfo(), scope)
 	case *planpb.Expr_UnaryRangeExpr:
@@ -1411,7 +1421,7 @@ func validateElementLevelPredicate(expr *planpb.Expr, scope elementPredicateScop
 	case *planpb.Expr_BinaryArithOpEvalRangeExpr:
 		return validateElementPredicateColumn(realExpr.BinaryArithOpEvalRangeExpr.GetColumnInfo(), scope)
 	case *planpb.Expr_CompareExpr:
-		return false, merr.WrapErrParameterInvalidMsg("column-to-column comparison is not supported inside %s", scope.name)
+		return merr.WrapErrParameterInvalidMsg("column-to-column comparison is not supported inside %s", scope.name)
 	case *planpb.Expr_JsonContainsExpr:
 		return validateElementPredicateColumn(realExpr.JsonContainsExpr.GetColumnInfo(), scope)
 	case *planpb.Expr_NullExpr:
@@ -1425,37 +1435,27 @@ func validateElementLevelPredicate(expr *planpb.Expr, scope elementPredicateScop
 	case *planpb.Expr_UnaryExpr:
 		return validateElementLevelPredicate(realExpr.UnaryExpr.GetChild(), scope)
 	case *planpb.Expr_BinaryExpr:
-		leftElementLevel, err := validateElementLevelPredicate(realExpr.BinaryExpr.GetLeft(), scope)
-		if err != nil {
-			return false, err
+		if err := validateElementLevelPredicate(realExpr.BinaryExpr.GetLeft(), scope); err != nil {
+			return err
 		}
-		rightElementLevel, err := validateElementLevelPredicate(realExpr.BinaryExpr.GetRight(), scope)
-		if err != nil {
-			return false, err
-		}
-		return leftElementLevel && rightElementLevel, nil
+		return validateElementLevelPredicate(realExpr.BinaryExpr.GetRight(), scope)
 	case *planpb.Expr_BinaryArithExpr:
-		leftElementLevel, err := validateElementLevelPredicate(realExpr.BinaryArithExpr.GetLeft(), scope)
-		if err != nil {
-			return false, err
+		if err := validateElementLevelPredicate(realExpr.BinaryArithExpr.GetLeft(), scope); err != nil {
+			return err
 		}
-		rightElementLevel, err := validateElementLevelPredicate(realExpr.BinaryArithExpr.GetRight(), scope)
-		if err != nil {
-			return false, err
-		}
-		return leftElementLevel && rightElementLevel, nil
+		return validateElementLevelPredicate(realExpr.BinaryArithExpr.GetRight(), scope)
 	case *planpb.Expr_CallExpr:
-		return false, merr.WrapErrParameterInvalidMsg("function calls are not supported inside %s", scope.name)
+		return merr.WrapErrParameterInvalidMsg("function calls are not supported inside %s", scope.name)
 	case *planpb.Expr_ValueExpr, *planpb.Expr_AlwaysTrueExpr:
-		return false, nil
+		return nil
 	case *planpb.Expr_ElementFilterExpr:
-		return false, merr.WrapErrParameterInvalidMsg("element_filter is not supported inside %s", scope.name)
+		return merr.WrapErrParameterInvalidMsg("element_filter is not supported inside %s", scope.name)
 	case *planpb.Expr_MatchExpr:
-		return false, merr.WrapErrParameterInvalidMsg("MATCH_* is not supported inside %s", scope.name)
+		return merr.WrapErrParameterInvalidMsg("MATCH_* is not supported inside %s", scope.name)
 	case *planpb.Expr_RandomSampleExpr:
-		return false, merr.WrapErrParameterInvalidMsg("random sample is not supported inside %s", scope.name)
+		return merr.WrapErrParameterInvalidMsg("random sample is not supported inside %s", scope.name)
 	default:
-		return false, merr.WrapErrParameterInvalidMsg("unsupported %s expression", scope.name)
+		return merr.WrapErrParameterInvalidMsg("unsupported %s expression", scope.name)
 	}
 }
 
@@ -1956,13 +1956,34 @@ func (v *ParserVisitor) VisitUnary(ctx *parser.UnaryContext) interface{} {
 	}
 }
 
+// Logical operands must produce predicate bitmaps. Keep deferred constants
+// executable even if balancing moves them into a non-template subtree, while
+// retaining the other operand for template validation.
+func normalizeLogicalOperand(expr *planpb.Expr) *planpb.Expr {
+	value := expr.GetValueExpr().GetValue()
+	if !IsBool(value) {
+		return expr
+	}
+	if value.GetBoolVal() {
+		return alwaysTrueExpr()
+	}
+	return alwaysFalseExpr()
+}
+
+// A bare boolean and a constant comparison both yield a predicate bitmap in
+// the element domain, including when expression optimization is disabled.
+func elementPredicateBitmap(e *ExprWithType) (*planpb.Expr, bool) {
+	predicate := normalizeLogicalOperand(e.expr)
+	return predicate, predicate != e.expr || canBeExecuted(e)
+}
+
 func newLogicalBinaryExpr(leftExpr, rightExpr *ExprWithType, op planpb.BinaryExpr_BinaryOp) *ExprWithType {
 	return &ExprWithType{
 		expr: &planpb.Expr{
 			Expr: &planpb.Expr_BinaryExpr{
 				BinaryExpr: &planpb.BinaryExpr{
-					Left:  leftExpr.expr,
-					Right: rightExpr.expr,
+					Left:  normalizeLogicalOperand(leftExpr.expr),
+					Right: normalizeLogicalOperand(rightExpr.expr),
 					Op:    op,
 				},
 			},
@@ -1972,14 +1993,116 @@ func newLogicalBinaryExpr(leftExpr, rightExpr *ExprWithType, op planpb.BinaryExp
 	}
 }
 
-// VisitLogicalOr apply logical or to two boolean expressions.
-func (v *ParserVisitor) VisitLogicalOr(ctx *parser.LogicalOrContext) interface{} {
-	left := ctx.Expr(0).Accept(v)
-	if err := getError(left); err != nil {
+// andExistingPredicate attaches an outer document predicate without losing
+// conditions already captured by a terminal wrapper, and propagates the
+// combined predicate's template state to that wrapper.
+func andExistingPredicate(leftExpr *ExprWithType, existing *planpb.Expr, wrapperTemplate bool) (*planpb.Expr, bool) {
+	predicate := leftExpr.expr
+	if existing != nil {
+		predicate = newLogicalBinaryExpr(leftExpr, &ExprWithType{
+			expr:     existing,
+			dataType: schemapb.DataType_Bool,
+		}, planpb.BinaryExpr_LogicalAnd).expr
+	}
+	return predicate, wrapperTemplate || predicate.GetIsTemplate()
+}
+
+// validateLogicalOperands owns the type and wrapper-placement rules for both
+// whole chains and pairwise folds. Validate a whole chain before folding can
+// discard operands, and recheck accumulated results with the same rules.
+// Boolean literals do not move a terminal wrapper before another predicate.
+func validateLogicalOperands(operands []interface{}, op planpb.BinaryExpr_BinaryOp) error {
+	name := "or"
+	if op == planpb.BinaryExpr_LogicalAnd {
+		name = "and"
+	}
+	lastPredicate := -1
+	predicateCount := 0
+	for i, operand := range operands {
+		if err := getError(operand); err != nil {
+			return err
+		}
+		if value := getGenericValue(operand); value != nil {
+			if !IsBool(value) {
+				return merr.WrapErrQueryPlanMsg("'%s' can only be used between boolean expressions", name)
+			}
+			continue
+		}
+		expr := getExpr(operand)
+		if expr == nil || !canBeExecuted(expr) {
+			return merr.WrapErrQueryPlanMsg("'%s' can only be used between boolean expressions", name)
+		}
+		lastPredicate = i
+		predicateCount++
+	}
+	for i, operand := range operands {
+		if getGenericValue(operand) != nil {
+			continue
+		}
+		expr := getExpr(operand)
+		if isRandomSampleExpr(expr) {
+			// Boolean literals may fold an OR back to the sampler (or true).
+			// A real predicate beside it still makes an unsupported OR plan.
+			if op == planpb.BinaryExpr_LogicalOr && predicateCount != 1 {
+				return merr.WrapErrQueryPlanMsg("random sample expression cannot be used in logical or expression")
+			}
+			if i != lastPredicate {
+				return merr.WrapErrQueryPlanMsg("random sample expression can only be the last expression in the logical and expression")
+			}
+		}
+		if isElementFilterExpr(expr) {
+			// Only boolean literals may accompany element_filter under OR:
+			// they can fold away without mixing document and element scopes.
+			// Validate here so ParseExprTemplate callers enforce the same rule.
+			if op == planpb.BinaryExpr_LogicalOr && predicateCount != 1 {
+				return merr.WrapErrQueryPlanMsg("element filter expression cannot be used in logical or expression with other predicates; combine document-level predicates with AND")
+			}
+			if i != lastPredicate {
+				return merr.WrapErrQueryPlanMsg("element filter expression can only be the last expression in the logical %s expression", name)
+			}
+		}
+	}
+	return nil
+}
+
+// foldOrOperands folds an OR chain of two or more already-visited operands
+// into a single expression, preserving the original pairwise short-circuit
+// semantics. Operands are folded left-to-right in source order.
+func (v *ParserVisitor) foldOrOperands(operands []interface{}) interface{} {
+	if err := validateLogicalOperands(operands, planpb.BinaryExpr_LogicalOr); err != nil {
 		return err
 	}
-	right := ctx.Expr(1).Accept(v)
-	if err := getError(right); err != nil {
+	if len(operands) == 1 {
+		return operands[0]
+	}
+
+	cur := operands[0]
+	for i := 1; i < len(operands); i++ {
+		cur = v.foldOr2(cur, operands[i])
+	}
+	return cur
+}
+
+// foldAndOperands folds visited operands left-to-right, keeping a terminal
+// random_sample/element_filter last and preserving its document predicate.
+func (v *ParserVisitor) foldAndOperands(operands []interface{}) interface{} {
+	if err := validateLogicalOperands(operands, planpb.BinaryExpr_LogicalAnd); err != nil {
+		return err
+	}
+	if len(operands) == 1 {
+		return operands[0]
+	}
+
+	cur := operands[0]
+	for i := 1; i < len(operands); i++ {
+		cur = v.foldAnd2(cur, operands[i])
+	}
+	return cur
+}
+
+// foldOr2 folds two operands after checking them with the shared logical rules.
+func (v *ParserVisitor) foldOr2(left, right interface{}) interface{} {
+	if err := validateLogicalOperands([]interface{}{left, right}, planpb.BinaryExpr_LogicalOr); err != nil {
 		return err
 	}
 
@@ -2001,11 +2124,10 @@ func (v *ParserVisitor) VisitLogicalOr(ctx *parser.LogicalOrContext) interface{}
 			boolLiteral = rightValue
 			otherExpr = getExpr(left)
 		}
-		if !IsBool(boolLiteral) {
-			return merr.WrapErrQueryPlanMsg("'or' can only be used between boolean expressions")
-		}
 		if boolLiteral.GetBoolVal() {
-			if otherExpr != nil && canBeExecuted(otherExpr) && otherExpr.expr.GetIsTemplate() {
+			// Keep the discarded operand until its template and element scope
+			// have been validated. The rewriter can then fold the constant.
+			if otherExpr.expr.GetIsTemplate() || v.currentStructArrayField != "" {
 				return newLogicalBinaryExpr(getExpr(left), getExpr(right), planpb.BinaryExpr_LogicalOr)
 			}
 			// true or expr → always true
@@ -2015,35 +2137,60 @@ func (v *ParserVisitor) VisitLogicalOr(ctx *parser.LogicalOrContext) interface{}
 			}
 		}
 		// false or expr → expr
-		if otherExpr == nil || !canBeExecuted(otherExpr) {
-			return merr.WrapErrQueryPlanMsg("'or' can only be used between boolean expressions")
-		}
 		return otherExpr
 	}
 
 	leftExpr, rightExpr := getExpr(left), getExpr(right)
-	if isRandomSampleExpr(leftExpr) || isRandomSampleExpr(rightExpr) {
-		return merr.WrapErrQueryPlanMsg("random sample expression cannot be used in logical and expression")
-	}
-
-	if isElementFilterExpr(leftExpr) {
-		return merr.WrapErrQueryPlanMsg("element filter expression can only be the last expression in the logical or expression")
-	}
-
-	if !canBeExecuted(leftExpr) || !canBeExecuted(rightExpr) {
-		return merr.WrapErrQueryPlanMsg("'or' can only be used between boolean expressions")
-	}
 	return newLogicalBinaryExpr(leftExpr, rightExpr, planpb.BinaryExpr_LogicalOr)
 }
 
-// VisitLogicalAnd apply logical and to two boolean expressions.
-func (v *ParserVisitor) VisitLogicalAnd(ctx *parser.LogicalAndContext) interface{} {
-	left := ctx.Expr(0).Accept(v)
-	if err := getError(left); err != nil {
-		return err
+// collectLogicalOperands iteratively flattens a same-operator chain, including
+// parentheses, without crossing mixed AND/OR boundaries. Reverse stack pushes
+// preserve source order and avoid recursion through long logical chains.
+func (v *ParserVisitor) collectLogicalOperands(ctx antlr.ParseTree, op planpb.BinaryExpr_BinaryOp) []interface{} {
+	var operands []interface{}
+	stack := []antlr.ParseTree{ctx}
+	for len(stack) > 0 {
+		node := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		var exprs []parser.IExprContext
+		switch n := node.(type) {
+		case *parser.LogicalOrContext:
+			if op == planpb.BinaryExpr_LogicalOr {
+				exprs = n.AllExpr()
+			}
+		case *parser.LogicalAndContext:
+			if op == planpb.BinaryExpr_LogicalAnd {
+				exprs = n.AllExpr()
+			}
+		case *parser.ParensContext:
+			stack = append(stack, n.Expr())
+			continue
+		}
+		if exprs != nil {
+			for i := len(exprs) - 1; i >= 0; i-- {
+				stack = append(stack, exprs[i])
+			}
+			continue
+		}
+		operands = append(operands, node.Accept(v))
 	}
-	right := ctx.Expr(1).Accept(v)
-	if err := getError(right); err != nil {
+	return operands
+}
+
+// VisitLogicalOr applies logical OR to operands collected in source order.
+func (v *ParserVisitor) VisitLogicalOr(ctx *parser.LogicalOrContext) interface{} {
+	return v.foldOrOperands(v.collectLogicalOperands(ctx, planpb.BinaryExpr_LogicalOr))
+}
+
+// VisitLogicalAnd applies logical AND to operands collected in source order.
+func (v *ParserVisitor) VisitLogicalAnd(ctx *parser.LogicalAndContext) interface{} {
+	return v.foldAndOperands(v.collectLogicalOperands(ctx, planpb.BinaryExpr_LogicalAnd))
+}
+
+// foldAnd2 folds two operands after checking them with the shared logical rules.
+func (v *ParserVisitor) foldAnd2(left, right interface{}) interface{} {
+	if err := validateLogicalOperands([]interface{}{left, right}, planpb.BinaryExpr_LogicalAnd); err != nil {
 		return err
 	}
 
@@ -2065,11 +2212,10 @@ func (v *ParserVisitor) VisitLogicalAnd(ctx *parser.LogicalAndContext) interface
 			boolLiteral = rightValue
 			otherExpr = getExpr(left)
 		}
-		if !IsBool(boolLiteral) {
-			return merr.WrapErrQueryPlanMsg("'and' can only be used between boolean expressions")
-		}
 		if !boolLiteral.GetBoolVal() {
-			if otherExpr != nil && canBeExecuted(otherExpr) && otherExpr.expr.GetIsTemplate() {
+			// Keep the discarded operand until its template and element scope
+			// have been validated. The rewriter can then fold the constant.
+			if otherExpr.expr.GetIsTemplate() || v.currentStructArrayField != "" {
 				return newLogicalBinaryExpr(getExpr(left), getExpr(right), planpb.BinaryExpr_LogicalAnd)
 			}
 			// false and expr → always false
@@ -2079,34 +2225,20 @@ func (v *ParserVisitor) VisitLogicalAnd(ctx *parser.LogicalAndContext) interface
 			}
 		}
 		// true and expr → expr
-		if otherExpr == nil || !canBeExecuted(otherExpr) {
-			return merr.WrapErrQueryPlanMsg("'and' can only be used between boolean expressions")
-		}
 		return otherExpr
 	}
 
 	leftExpr, rightExpr := getExpr(left), getExpr(right)
-	if isRandomSampleExpr(leftExpr) {
-		return merr.WrapErrQueryPlanMsg("random sample expression can only be the last expression in the logical and expression")
-	}
-
-	if isElementFilterExpr(leftExpr) {
-		return merr.WrapErrQueryPlanMsg("element filter expression can only be the last expression in the logical and expression")
-	}
-
-	if !canBeExecuted(leftExpr) || !canBeExecuted(rightExpr) {
-		return merr.WrapErrQueryPlanMsg("'and' can only be used between boolean expressions")
-	}
-
 	if isRandomSampleExpr(rightExpr) {
 		randomSampleExpr := rightExpr.expr.GetRandomSampleExpr()
-		randomSampleExpr.Predicate = leftExpr.expr
+		predicate, isTemplate := andExistingPredicate(leftExpr, randomSampleExpr.GetPredicate(), rightExpr.expr.GetIsTemplate())
+		randomSampleExpr.Predicate = predicate
 		return &ExprWithType{
 			expr: &planpb.Expr{
 				Expr: &planpb.Expr_RandomSampleExpr{
 					RandomSampleExpr: randomSampleExpr,
 				},
-				IsTemplate: leftExpr.expr.GetIsTemplate() || rightExpr.expr.GetIsTemplate(),
+				IsTemplate: isTemplate,
 			},
 			dataType: schemapb.DataType_Bool,
 		}
@@ -2114,13 +2246,14 @@ func (v *ParserVisitor) VisitLogicalAnd(ctx *parser.LogicalAndContext) interface
 	if isElementFilterExpr(rightExpr) {
 		// Similar to RandomSampleExpr, extract doc-level predicate
 		elementFilterExpr := rightExpr.expr.GetElementFilterExpr()
-		elementFilterExpr.Predicate = leftExpr.expr
+		predicate, isTemplate := andExistingPredicate(leftExpr, elementFilterExpr.GetPredicate(), rightExpr.expr.GetIsTemplate())
+		elementFilterExpr.Predicate = predicate
 		return &ExprWithType{
 			expr: &planpb.Expr{
 				Expr: &planpb.Expr_ElementFilterExpr{
 					ElementFilterExpr: elementFilterExpr,
 				},
-				IsTemplate: leftExpr.expr.GetIsTemplate() || rightExpr.expr.GetIsTemplate(),
+				IsTemplate: isTemplate,
 			},
 			dataType: schemapb.DataType_Bool,
 		}
@@ -3396,6 +3529,9 @@ func (v *ParserVisitor) VisitElementFilter(ctx *parser.ElementFilterContext) int
 
 	// Get struct array field name (first parameter)
 	arrayFieldName := ctx.FieldName().GetText()
+	if !v.schema.HasStructArrayField(arrayFieldName) {
+		return merr.WrapErrParameterInvalidMsg("element_filter requires a StructArray target, got %s", arrayFieldName)
+	}
 
 	// Set current context for element expression parsing
 	v.currentStructArrayField = arrayFieldName
@@ -3437,13 +3573,13 @@ func (v *ParserVisitor) VisitElementFilter(ctx *parser.ElementFilterContext) int
 			"element_filter predicate %s is a bare Bool sub-field; write it as a comparison, e.g. %s == true",
 			ctx.Expr().GetText(), ctx.Expr().GetText())
 	}
-	if column := exprWithType.expr.GetColumnExpr(); (column == nil || column.GetInfo().GetIsElementLevel()) &&
-		!canBeExecuted(exprWithType) {
+	predicate, executable := elementPredicateBitmap(exprWithType)
+	if column := predicate.GetColumnExpr(); (column == nil || column.GetInfo().GetIsElementLevel()) && !executable {
 		return merr.WrapErrParameterInvalidMsg(
 			"element_filter predicate must be a boolean expression, got %s of type %s",
 			ctx.Expr().GetText(), exprWithType.dataType.String())
 	}
-	if _, err := validateElementLevelPredicate(exprWithType.expr, elementFilterPredicateScope(arrayFieldName)); err != nil {
+	if err := validateElementLevelPredicate(predicate, elementFilterPredicateScope(arrayFieldName)); err != nil {
 		return err
 	}
 
@@ -3452,7 +3588,7 @@ func (v *ParserVisitor) VisitElementFilter(ctx *parser.ElementFilterContext) int
 		expr: &planpb.Expr{
 			Expr: &planpb.Expr_ElementFilterExpr{
 				ElementFilterExpr: &planpb.ElementFilterExpr{
-					ElementExpr: exprWithType.expr,
+					ElementExpr: predicate,
 					StructName:  arrayFieldName,
 				},
 			},
@@ -3520,9 +3656,13 @@ func (v *ParserVisitor) parseMatchExpr(structArrayFieldName string, exprCtx pars
 		return merr.WrapErrParameterInvalidMsg("nested %s is not supported, already inside match expression for field: %s", funcName, v.currentStructArrayField)
 	}
 
-	// Set current context for element expression parsing
+	if !v.schema.HasStructArrayField(structArrayFieldName) {
+		return merr.WrapErrParameterInvalidMsg("%s requires a StructArray target, got %s", funcName, structArrayFieldName)
+	}
 	v.currentStructArrayField = structArrayFieldName
-	defer func() { v.currentStructArrayField = "" }()
+	defer func() {
+		v.currentStructArrayField = ""
+	}()
 
 	// Parse the predicate expression
 	predicate := exprCtx.Accept(v)
@@ -3534,13 +3674,12 @@ func (v *ParserVisitor) parseMatchExpr(structArrayFieldName string, exprCtx pars
 	if predicateExpr == nil {
 		return merr.WrapErrParameterInvalidMsg("invalid predicate expression in %s: %s", funcName, exprCtx.GetText())
 	}
-
-	isElementLevel, err := validateElementLevelPredicate(predicateExpr.expr, matchPredicateScope)
-	if err != nil {
+	bitmap, executable := elementPredicateBitmap(predicateExpr)
+	if err := validateElementLevelPredicate(bitmap, matchPredicateScope); err != nil {
 		return merr.WrapErrParameterInvalidMsg("invalid predicate expression in %s: %s", funcName, err)
 	}
-	if !isElementLevel {
-		return merr.WrapErrParameterInvalidMsg("predicate expression in %s must use element-level fields", funcName)
+	if !executable {
+		return merr.WrapErrParameterInvalidMsg("predicate expression in %s must be a boolean expression, got %s", funcName, predicateExpr.dataType)
 	}
 
 	// No membership filter may appear inside a MATCH_* element predicate.
@@ -3563,7 +3702,7 @@ func (v *ParserVisitor) parseMatchExpr(structArrayFieldName string, exprCtx pars
 			Expr: &planpb.Expr_MatchExpr{
 				MatchExpr: &planpb.MatchExpr{
 					StructName: structArrayFieldName,
-					Predicate:  predicateExpr.expr,
+					Predicate:  bitmap,
 					MatchType:  matchType,
 					Count:      count,
 				},

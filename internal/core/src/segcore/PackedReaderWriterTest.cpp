@@ -24,6 +24,8 @@
 #include <arrow/status.h>
 #include <arrow/type.h>
 #include <arrow/util/key_value_metadata.h>
+#include <folly/ScopeGuard.h>
+#include <gmock/gmock.h>
 #include <cstdint>
 #include <memory>
 #include <numeric>
@@ -33,10 +35,15 @@
 #include "common/common_type_c.h"
 #include "gtest/gtest.h"
 #include "milvus-storage/common/constants.h"
+#include "milvus-storage/reader.h"
 #include "segcore/column_groups_c.h"
 #include "segcore/packed_reader_c.h"
 #include "segcore/packed_writer_c.h"
+#include "storage/KeyRetriever.h"
+#include "storage/PluginLoader.h"
+#include "storage/loon_ffi/ffi_reader_c.h"
 #include "test_utils/Constants.h"
+#include "test_utils/PlannerCipherPlugin.h"
 
 TEST(CPackedTest, PackedWriterAndReader) {
     std::vector<int64_t> test_data(5);
@@ -141,7 +148,8 @@ namespace {
 void
 WriteInt64File(const std::string& file_path,
                int64_t num_rows,
-               std::shared_ptr<arrow::Schema>* out_schema) {
+               std::shared_ptr<arrow::Schema>* out_schema,
+               CPluginContext* target = nullptr) {
     std::vector<int64_t> values(num_rows);
     std::iota(values.begin(), values.end(), 0);
     arrow::Int64Builder builder;
@@ -155,7 +163,6 @@ WriteInt64File(const std::string& file_path,
                       arrow::key_value_metadata(
                           {milvus_storage::ARROW_FIELD_ID_KEY}, {"100"}))});
     *out_schema = schema;
-    auto batch = arrow::RecordBatch::Make(schema, array->length(), {array});
 
     struct ArrowSchema c_write_schema;
     ASSERT_TRUE(arrow::ExportSchema(*schema, &c_write_schema).ok());
@@ -169,12 +176,12 @@ WriteInt64File(const std::string& file_path,
 
     CPackedWriter writer = nullptr;
     auto status = NewPackedWriter(
-        &c_write_schema, 10 * 1024 * 1024, paths, 1, 0, cgs, &writer, nullptr);
-    ASSERT_EQ(status.error_code, 0);
+        &c_write_schema, 10 * 1024 * 1024, paths, 1, 0, cgs, &writer, target);
+    ASSERT_EQ(status.error_code, 0) << status.error_msg;
 
     struct ArrowArray carray;
     struct ArrowSchema cschema;
-    ASSERT_TRUE(arrow::ExportRecordBatch(*batch, &carray, &cschema).ok());
+    ASSERT_TRUE(arrow::ExportArray(*array, &carray, &cschema).ok());
     struct ArrowArray arrays[] = {carray};
     struct ArrowSchema array_schemas[] = {cschema};
     status = WriteRecordBatch(writer, arrays, array_schemas, &c_origin_schema);
@@ -184,7 +191,223 @@ WriteInt64File(const std::string& file_path,
     FreeCColumnSplits(cgs);
 }
 
+class ParquetFileKey : public milvus::test::PlannerIdentityEncryptor,
+                       public milvus::test::PlannerIdentityDecryptor {
+ public:
+    explicit ParquetFileKey(std::string key = std::string(32, '\0'))
+        : key_(std::move(key)) {
+    }
+    std::string
+    GetKey() const override {
+        return key_;
+    }
+
+ private:
+    std::string key_;
+};
+
+class ImportCipher : public milvus::test::PlannerCipherPlugin {
+ public:
+    using EncryptorResult =
+        std::pair<std::shared_ptr<milvus::storage::plugin::IEncryptor>,
+                  std::string>;
+    MOCK_METHOD(EncryptorResult,
+                GetEncryptorForKeyset,
+                (int64_t, int64_t, const std::string&),
+                (override));
+    MOCK_METHOD(std::shared_ptr<milvus::storage::plugin::IDecryptor>,
+                GetDecryptor,
+                (int64_t, int64_t, const std::string&),
+                (const, override));
+    MOCK_METHOD(std::shared_ptr<milvus::storage::plugin::IDecryptor>,
+                GetDecryptorForKeyset,
+                (int64_t, int64_t, const std::string&, const std::string&),
+                (const, override));
+};
+
+::testing::AssertionResult
+CheckStatus(CStatus status) {
+    if (status.error_code == 0) {
+        return ::testing::AssertionSuccess();
+    }
+    auto failure = ::testing::AssertionFailure() << status.error_msg;
+    free(const_cast<char*>(status.error_msg));
+    return failure;
+}
+
+arrow::Result<int64_t>
+ReadImportFFIFile(const std::string& path,
+                  const std::shared_ptr<arrow::Schema>& schema,
+                  CPluginContext* source) {
+    const char* cols[] = {"int64"};
+    char fmt[] = "parquet", col[] = "int64";
+    char *paths[] = {const_cast<char*>(path.c_str())}, *needed[] = {col};
+    int64_t start = 0, end = 3;
+    LoonColumnGroups* groups = nullptr;
+    auto res = loon_column_groups_create(
+        cols, 1, fmt, paths, &start, &end, nullptr, 1, &groups);
+    auto free_res = folly::makeGuard([&] { loon_ffi_free_result(&res); });
+    if (!loon_ffi_is_success(&res)) {
+        return arrow::Status::Invalid("could not create column group");
+    }
+    auto free_groups =
+        folly::makeGuard([&] { loon_column_groups_destroy(groups); });
+    CStorageConfig config{};
+    config.storage_type = "local";
+    config.root_path = "/";
+    ArrowSchema exported{};
+    ARROW_RETURN_NOT_OK(arrow::ExportSchema(*schema, &exported));
+    CFFIPackedReader reader = nullptr;
+    auto status = NewPackedFFIReaderWithColumnGroups(groups,
+                                                     &exported,
+                                                     needed,
+                                                     1,
+                                                     &reader,
+                                                     config,
+                                                     source,
+                                                     0,
+                                                     nullptr,
+                                                     nullptr);
+    auto close = folly::makeGuard([&] {
+        if (reader) {
+            CloseFFIReader(reader);
+        }
+    });
+    ArrowArrayStream stream{};
+    if (status.error_code == 0) {
+        status = GetFFIReaderStream(reader, 1024, &stream);
+    }
+    if (status.error_code != 0) {
+        auto error = arrow::Status::Invalid(status.error_msg);
+        free(const_cast<char*>(status.error_msg));
+        return error;
+    }
+    ARROW_ASSIGN_OR_RAISE(auto br, arrow::ImportRecordBatchReader(&stream));
+    ARROW_ASSIGN_OR_RAISE(auto batch, br->Next());
+    return batch ? batch->num_rows() : 0;
+}
+
+void
+VerifyPackedFileReadable(std::string& path,
+                         const std::shared_ptr<arrow::Schema>& schema,
+                         CPluginContext* source,
+                         int64_t expected_rows) {
+    char* paths[] = {path.data()};
+    int64_t *ids = nullptr, *counts = nullptr;
+    ASSERT_TRUE(CheckStatus(
+        GetPackedFileFieldIDs(paths, 1, nullptr, source, &ids, &counts)));
+    auto free_footer = folly::makeGuard([&] { free(ids), free(counts); });
+    ASSERT_EQ(counts[0], 1);
+    EXPECT_EQ(ids[0], 100);
+
+    ArrowSchema read_schema{};
+    ASSERT_TRUE(arrow::ExportSchema(*schema, &read_schema).ok());
+    CPackedReader reader = nullptr;
+    ASSERT_TRUE(CheckStatus(NewPackedReader(
+        paths, 1, &read_schema, 1 << 20, false, &reader, source)));
+    auto close_reader = folly::makeGuard([&] { CloseReader(reader); });
+    ArrowArray batch{};
+    ASSERT_TRUE(CheckStatus(ReadNext(reader, &batch, &read_schema)));
+    auto rows = arrow::ImportRecordBatch(&batch, &read_schema);
+    ASSERT_TRUE(rows.ok()) << rows.status();
+    EXPECT_EQ((*rows)->num_rows(), expected_rows);
+
+    auto ffi_rows = ReadImportFFIFile(path, schema, source);
+    ASSERT_TRUE(ffi_rows.ok()) << ffi_rows.status();
+    EXPECT_EQ(*ffi_rows, expected_rows);
+}
+
+class CPackedImportTest : public ::testing::Test {
+ protected:
+    void
+    SetUp() override {
+        int column = 0;
+        AddCColumnSplit(splits, &column, 1);
+        auto& loader = milvus::storage::PluginLoader::GetInstance();
+        previous_cipher_ = loader.getCipherPlugin();
+        loader.unregisterPluginForTest("CipherPlugin");
+    }
+    void
+    TearDown() override {
+        FreeCColumnSplits(splits);
+        auto& loader = milvus::storage::PluginLoader::GetInstance();
+        loader.unregisterPluginForTest("CipherPlugin");
+        if (previous_cipher_) {
+            loader.registerPluginForTest(previous_cipher_);
+        }
+    }
+
+    static constexpr int64_t buffer_size = 1 << 20;
+    CColumnSplits splits = NewCColumnSplits();
+    std::shared_ptr<milvus::storage::plugin::ICipherPlugin> previous_cipher_;
+    std::shared_ptr<arrow::Schema> schema = arrow::schema(
+        {arrow::field("int64",
+                      arrow::int64(),
+                      false,
+                      arrow::key_value_metadata(
+                          {milvus_storage::ARROW_FIELD_ID_KEY}, {"100"}))});
+};
+
 }  // namespace
+
+TEST_F(CPackedImportTest, ImportWriterAndReadersUseTaskKeysets) {
+    auto cipher = std::make_shared<testing::StrictMock<ImportCipher>>();
+    milvus::storage::PluginLoader::GetInstance().registerPluginForTest(cipher);
+    auto dek = std::make_shared<ParquetFileKey>();
+    CPluginContext writer_context{17, 23, "dGFyZ2V0"};
+    CPluginContext reader_context{17, 45, "c291cmNl"};
+    EXPECT_CALL(*cipher, GetEncryptorForKeyset(17, 23, "dGFyZ2V0"))
+        .WillOnce(
+            testing::Return(ImportCipher::EncryptorResult{dek, "target-edek"}));
+    EXPECT_CALL(*cipher,
+                GetDecryptorForKeyset(17, 23, "c291cmNl", "target-edek"))
+        .Times(testing::AtLeast(3))
+        .WillRepeatedly(testing::Return(dek));
+    EXPECT_CALL(*cipher, GetDecryptor(17, 23, "target-edek"))
+        .WillOnce(testing::Return(dek));
+
+    auto path = TestLocalPath + "import_task_keysets";
+    std::shared_ptr<arrow::Schema> written_schema;
+    ASSERT_NO_FATAL_FAILURE(
+        WriteInt64File(path, 3, &written_schema, &writer_context));
+    // Cross-collection restores and same-zone snapshot copies use the footer's
+    // collection ID even when the bound reader context belongs to another one.
+    ASSERT_NO_FATAL_FAILURE(
+        VerifyPackedFileReadable(path, written_schema, &reader_context, 3));
+
+    CPluginContext wrong_zone{29, 45, "b3RoZXI="};
+    auto other_rows = ReadImportFFIFile(path, written_schema, &wrong_zone);
+    ASSERT_FALSE(other_rows.ok());
+    EXPECT_THAT(other_rows.status().ToString(),
+                testing::HasSubstr("file encryption zone 17 does not match "
+                                   "bound keyset zone 29"));
+    // The FFI reader with nullptr skips key retriever setup.
+    EXPECT_FALSE(ReadImportFFIFile(path, written_schema, nullptr).ok());
+
+    char* paths[] = {path.data()};
+    int64_t *file_ids = nullptr, *file_counts = nullptr;
+    auto status = GetPackedFileFieldIDs(
+        paths, 1, nullptr, &wrong_zone, &file_ids, &file_counts);
+    EXPECT_EQ(status.error_code, milvus::ErrorCode::InvalidParameter);
+    EXPECT_FALSE(CheckStatus(status));
+
+    // Only an unbound reader may use the ordinary decryptor.
+    ASSERT_TRUE(CheckStatus(GetPackedFileFieldIDs(
+        paths, 1, nullptr, nullptr, &file_ids, &file_counts)));
+    EXPECT_EQ(file_counts[0], 1);
+    EXPECT_EQ(file_ids[0], 100);
+    free(file_ids);
+    free(file_counts);
+}
+
+TEST_F(CPackedImportTest,
+       PlaintextImportOpensPackedDataAndFooterWithoutCipher) {
+    auto path = TestLocalPath + "plaintext_import_source";
+    std::shared_ptr<arrow::Schema> written_schema;
+    ASSERT_NO_FATAL_FAILURE(WriteInt64File(path, 3, &written_schema));
+    ASSERT_NO_FATAL_FAILURE(
+        VerifyPackedFileReadable(path, written_schema, nullptr, 3));
+}
 
 // The eager mode must return the same rows, in the same order, as the lazy
 // mode. The last mode uses a read buffer smaller than the data, so the reader
@@ -246,4 +469,98 @@ TEST(CPackedTest, PackedReaderEagerPrebuffer) {
         status = CloseReader(reader);
         EXPECT_EQ(status.error_code, 0);
     }
+}
+
+TEST_F(CPackedImportTest, BoundKeysetAllowsDifferentCollectionButRejectsZone) {
+    auto cipher = std::make_shared<testing::StrictMock<ImportCipher>>();
+    milvus::storage::PluginLoader::GetInstance().registerPluginForTest(cipher);
+    auto bound_key = std::make_shared<ParquetFileKey>("bound-file-key");
+    EXPECT_CALL(*cipher, GetDecryptorForKeyset(17, 23, "c291cmNl", "wrapped"))
+        .Times(2)
+        .WillRepeatedly(testing::Return(bound_key));
+    EXPECT_CALL(*cipher, GetDecryptor(testing::_, testing::_, testing::_))
+        .Times(0);
+
+    // Backup import binds only the source zone (collection 0); snapshot copies
+    // can bind the target collection. Both decrypt using the file's collection 23.
+    for (int64_t reader_collection : {0, 45}) {
+        CPluginContext reader_context{17, reader_collection, "c291cmNl"};
+        auto properties = milvus::storage::GetReaderProperties(&reader_context);
+        auto retriever =
+            properties.file_decryption_properties()->key_retriever();
+        EXPECT_EQ(retriever->GetKey(
+                      milvus::storage::EncodeKeyMetadata(17, 23, "wrapped")),
+                  "bound-file-key");
+        try {
+            retriever->GetKey(
+                milvus::storage::EncodeKeyMetadata(18, 23, "wrapped"));
+            FAIL() << "bound reader accepted a mismatched encryption zone";
+        } catch (const milvus::SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(),
+                      milvus::ErrorCode::InvalidParameter);
+            EXPECT_THAT(error.what(),
+                        testing::HasSubstr("file encryption zone 18 does not "
+                                           "match bound keyset zone 17"));
+        }
+    }
+}
+
+TEST_F(CPackedImportTest, ReportsReaderKeysetErrors) {
+    std::string file = TestLocalPath + "rejected-reader.parquet";
+    char* path = file.data();
+
+    // NewPackedWriter rejects a target context without a cipher plugin or with an empty key.
+    auto expect_writer_rejected = [&](CPluginContext* ctx,
+                                      milvus::ErrorCode code) {
+        ArrowSchema c_schema{};
+        ASSERT_TRUE(arrow::ExportSchema(*schema, &c_schema).ok());
+        CPackedWriter writer = nullptr;
+        auto status = NewPackedWriter(
+            &c_schema, buffer_size, &path, 1, 0, splits, &writer, ctx);
+        if (c_schema.release != nullptr) {
+            c_schema.release(&c_schema);
+        }
+        EXPECT_EQ(status.error_code, code);
+        EXPECT_FALSE(CheckStatus(status));
+        EXPECT_EQ(writer, nullptr);
+    };
+    auto expect_reader_rejected = [&](CPluginContext* ctx,
+                                      milvus::ErrorCode code) {
+        ArrowSchema c_schema{};
+        ASSERT_TRUE(arrow::ExportSchema(*schema, &c_schema).ok());
+        CPackedReader reader = nullptr;
+        auto status =
+            NewPackedReader(&path, 1, &c_schema, 1024, 0, &reader, ctx);
+        if (c_schema.release != nullptr) {
+            c_schema.release(&c_schema);
+        }
+        EXPECT_EQ(status.error_code, code);
+        EXPECT_FALSE(CheckStatus(status));
+        EXPECT_EQ(reader, nullptr);
+    };
+    CPluginContext target{17, 45, "dGFyZ2V0"};
+    expect_writer_rejected(&target, milvus::ErrorCode::Unsupported);
+    expect_reader_rejected(&target, milvus::ErrorCode::Unsupported);
+
+    auto cipher = std::make_shared<testing::StrictMock<ImportCipher>>();
+    milvus::storage::PluginLoader::GetInstance().registerPluginForTest(cipher);
+    CPluginContext empty_target{17, 45, ""};
+    expect_writer_rejected(&empty_target, milvus::ErrorCode::InvalidParameter);
+
+    CPluginContext null_key{17, 0, nullptr};
+    CPluginContext empty_key{17, 0, ""};
+    for (auto* ctx : {&null_key, &empty_key}) {
+        expect_reader_rejected(ctx, milvus::ErrorCode::InvalidParameter);
+    }
+
+    CPluginContext bad_key{17, 0, "c291cmNl"};
+    EXPECT_CALL(*cipher, GetDecryptorForKeyset(17, 23, bad_key.key, "wrapped"))
+        .WillOnce(::testing::Throw(std::runtime_error("invalid keyset")))
+        .WillOnce(testing::Return(nullptr));
+    auto retriever = milvus::storage::GetReaderProperties(&bad_key)
+                         .file_decryption_properties()
+                         ->key_retriever();
+    auto meta = milvus::storage::EncodeKeyMetadata(17, 23, "wrapped");
+    EXPECT_THROW(retriever->GetKey(meta), std::runtime_error);
+    EXPECT_THROW(retriever->GetKey(meta), milvus::SegcoreError);
 }

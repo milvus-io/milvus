@@ -555,12 +555,26 @@ func (helper *SchemaHelper) GetStructArrayFieldFromName(fieldName string) *schem
 	return nil
 }
 
+// HasStructArrayField also recognizes older schemas with only flattened children.
+func (helper *SchemaHelper) HasStructArrayField(name string) bool {
+	if helper.GetStructArrayFieldFromName(name) != nil {
+		return true
+	}
+	prefix := name + "["
+	for _, field := range helper.schema.GetFields() {
+		if strings.HasPrefix(field.GetName(), prefix) && strings.HasSuffix(field.GetName(), "]") {
+			return true
+		}
+	}
+	return false
+}
+
 func (helper *SchemaHelper) IsFieldTextMatchEnabled(fieldId int64) bool {
-	sche, err := helper.GetFieldFromID(fieldId)
+	field, err := helper.GetFieldFromID(fieldId)
 	if err != nil {
 		return false
 	}
-	return CreateFieldSchemaHelper(sche).EnableMatch()
+	return IsTextMatchEnabled(field)
 }
 
 func (helper *SchemaHelper) getDefaultJSONField(fieldName string) (*schemapb.FieldSchema, error) {
@@ -2639,8 +2653,8 @@ func GetTotalFieldsNum(schema *schemapb.CollectionSchema) int {
 // GetAllFieldSchemas returns every FieldSchema contained
 // in CollectionSchema, including those under StructArrayField.
 func GetAllFieldSchemas(schema *schemapb.CollectionSchema) []*schemapb.FieldSchema {
-	all := make([]*schemapb.FieldSchema, 0, len(schema.Fields)+5)
-	all = append(all, schema.Fields...)
+	all := make([]*schemapb.FieldSchema, 0, len(schema.GetFields())+5)
+	all = append(all, schema.GetFields()...)
 	for _, structField := range schema.GetStructArrayFields() {
 		all = append(all, structField.Fields...)
 	}
@@ -2683,6 +2697,10 @@ func GetVectorFieldSchemas(schema *schemapb.CollectionSchema) []*schemapb.FieldS
 	}
 
 	return ret
+}
+
+func HasVectorField(schema *schemapb.CollectionSchema) bool {
+	return len(GetVectorFieldSchemas(schema)) > 0
 }
 
 func GetDenseVectorFieldSchemas(schema *schemapb.CollectionSchema) []*schemapb.FieldSchema {
@@ -3411,13 +3429,13 @@ func comparableMilvusTableField(field *schemapb.FieldSchema, sourcePKAsDataField
 	if sourceFunctionOutputAsDataField {
 		clone.IsFunctionOutput = false
 	}
-	if IsStructSubField(field.GetName()) {
-		// Source addition history is internal provenance, not a user field
-		// definition. DescribeCollection strips it from target create input.
-		clone.TypeParams = slices.DeleteFunc(clone.TypeParams, func(kv *commonpb.KeyValuePair) bool {
-			return kv.GetKey() == common.StructSubFieldAddedKey
-		})
-	}
+	// Internal provenance and text-admission markers are absent from the
+	// public schema used to declare the target projection.
+	stripStructAdded := IsStructSubField(field.GetName())
+	clone.TypeParams = slices.DeleteFunc(clone.TypeParams, func(kv *commonpb.KeyValuePair) bool {
+		return kv.GetKey() == common.ArrayTextMatchKey ||
+			(stripStructAdded && kv.GetKey() == common.StructSubFieldAddedKey)
+	})
 	clone.Name = ""
 	clone.ExternalField = ""
 	clone.Description = ""
@@ -3944,6 +3962,25 @@ func ComparePK(pkA, pkB interface{}) bool {
 		return v < pkB.(int64)
 	case string:
 		return v < pkB.(string)
+	}
+	return false
+}
+
+// CompareSearchResultTieKey returns true if entry idxA of dataA orders before
+// entry idxB of dataB by (PK, ElementIndex) when scores are equal.
+func CompareSearchResultTieKey(dataA *schemapb.SearchResultData, idxA int64, dataB *schemapb.SearchResultData, idxB int64) bool {
+	pkA := GetPK(dataA.GetIds(), idxA)
+	pkB := GetPK(dataB.GetIds(), idxB)
+	if ComparePK(pkA, pkB) {
+		return true
+	}
+	if ComparePK(pkB, pkA) {
+		return false
+	}
+	elemsA := dataA.GetElementIndices().GetData()
+	elemsB := dataB.GetElementIndices().GetData()
+	if idxA >= 0 && int(idxA) < len(elemsA) && idxB >= 0 && int(idxB) < len(elemsB) {
+		return elemsA[idxA] < elemsB[idxB]
 	}
 	return false
 }

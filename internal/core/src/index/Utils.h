@@ -27,6 +27,7 @@
 #include <sys/stat.h>
 #include <tuple>
 #include <map>
+#include <limits>
 #include <string>
 #include <boost/algorithm/string.hpp>
 
@@ -276,6 +277,26 @@ void inline SetBitsetGrowing(void* bitset,
                              uintptr_t n) {
     auto* bitmap = static_cast<TargetBitmap*>(bitset);
     SetDocIdBits<false>(bitmap, doc_id, n);
+}
+
+// Nested (element-level) array indexes address elements with int32 ids, and
+// tantivy reserves i32::MAX as its TERMINATED doc id, so a nested index holds
+// at most INT32_MAX - 1 elements.
+inline constexpr int64_t kMaxNestedIndexElements =
+    std::numeric_limits<int32_t>::max() - 1;
+
+// Throws Unsupported if a nested index would hold more than
+// kMaxNestedIndexElements elements.
+inline void
+CheckNestedIndexElementCount(int64_t element_count,
+                             const std::string& index_name) {
+    if (element_count > kMaxNestedIndexElements) {
+        ThrowInfo(Unsupported,
+                  "nested {} supports at most {} array elements, got {}",
+                  index_name,
+                  kMaxNestedIndexElements,
+                  element_count);
+    }
 }
 
 // Get the SSO (Small String Optimization) threshold for std::string.

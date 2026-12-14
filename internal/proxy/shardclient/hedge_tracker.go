@@ -29,6 +29,7 @@ const (
 	// defaultHedgeMinWinRate suppresses speculative hedges when recent win rate
 	// drops below this threshold, keeping hedgeProbeRate probes active.
 	defaultHedgeMinWinRate = 0.3
+	hedgeTrackerShards     = 64
 )
 
 type hedgeConfig struct {
@@ -52,16 +53,21 @@ func loadHedgeConfig() hedgeConfig {
 type keyStats struct {
 	// latency of its requests, for the hedge delay
 	requests latencySamples
-	// outcomes of its hedges, for the hedge win rate
-	hedges hedgeOutcomes
+	// outcomes of its hedges, for the hedge win rate (allocated lazily)
+	hedges *hedgeOutcomes
+}
+
+type hedgeTrackerShard struct {
+	mu      sync.Mutex
+	keys    map[string]*keyStats
+	rng     *rand.Rand
+	scratch []time.Duration
 }
 
 // hedgeTracker manages per-Proxy hedged read timing, win-rate suppression, and
 // concurrent in-flight hedge budget independently of the replica selection policy.
 type hedgeTracker struct {
-	mu   sync.Mutex
-	keys map[string]*keyStats
-	rng  *rand.Rand
+	shards [hedgeTrackerShards]hedgeTrackerShard
 
 	now             func() time.Time
 	cleanupInterval time.Duration
@@ -71,14 +77,35 @@ type hedgeTracker struct {
 	wg        sync.WaitGroup
 }
 
+func hashKeyString(key string) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for i := 0; i < len(key); i++ {
+		h ^= uint64(key[i])
+		h *= prime64
+	}
+	return h
+}
+
 func newHedgeTracker() *hedgeTracker {
-	return &hedgeTracker{
-		keys:            make(map[string]*keyStats),
-		rng:             rand.New(rand.NewSource(time.Now().UnixNano())),
+	t := &hedgeTracker{
 		now:             time.Now,
 		cleanupInterval: statsCleanupInterval,
 		closeCh:         make(chan struct{}),
 	}
+	baseSeed := time.Now().UnixNano()
+	for i := range t.shards {
+		t.shards[i].keys = make(map[string]*keyStats)
+		t.shards[i].rng = rand.New(rand.NewSource(baseSeed + int64(i)))
+	}
+	return t
+}
+
+func (t *hedgeTracker) shardFor(key string) *hedgeTrackerShard {
+	return &t.shards[hashKeyString(key)%hedgeTrackerShards]
 }
 
 func (t *hedgeTracker) Start(ctx context.Context) {
@@ -107,54 +134,60 @@ func (t *hedgeTracker) Close() {
 	t.wg.Wait()
 }
 
-func (t *hedgeTracker) keyLocked(key string) *keyStats {
-	s, ok := t.keys[key]
+func (s *hedgeTrackerShard) keyLocked(key string) *keyStats {
+	st, ok := s.keys[key]
 	if !ok {
-		s = &keyStats{}
-		t.keys[key] = s
+		st = &keyStats{}
+		s.keys[key] = st
 	}
-	return s
+	return st
 }
 
 func (t *hedgeTracker) cleanup() {
-	now := t.now()
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	for k, s := range t.keys {
-		if now.Sub(s.requests.lastUsed()) > statsIdleTimeout && now.Sub(s.hedges.lastUsed()) > statsIdleTimeout {
-			delete(t.keys, k)
+	idleNs := statsIdleTimeout.Nanoseconds()
+	for i := range t.shards {
+		shard := &t.shards[i]
+		shard.mu.Lock()
+		nowNs := t.now().Sub(sampleEpoch).Nanoseconds()
+		for k, s := range shard.keys {
+			reqIdle := len(s.requests.ring) == 0 || nowNs-s.requests.lastUsedNs() > idleNs
+			hedgeIdle := s.hedges == nil || s.hedges.count == 0 || nowNs-s.hedges.lastUsedNs() > idleNs
+			if reqIdle && hedgeIdle {
+				delete(shard.keys, k)
+			}
 		}
+		shard.mu.Unlock()
 	}
 }
 
 // ObserveRequest reports how long a successful channel request of key took
 // until its first result.
 func (t *hedgeTracker) ObserveRequest(key string, latency time.Duration) {
+	shard := t.shardFor(key)
+	shard.mu.Lock()
 	now := t.now()
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.keyLocked(key).requests.add(now, latency)
+	shard.keyLocked(key).requests.add(now, latency)
+	shard.mu.Unlock()
 }
 
 // HedgeDelay returns how long to wait for an attempt of key before hedging:
-// the p99 of the requests of key (see latencySamples.quantile), at least
+// the p99 of the requests of key (see latencySamples.p99), at least
 // hedging.minDelay. It returns false when hedging is off.
 func (t *hedgeTracker) HedgeDelay(key string) (time.Duration, bool) {
 	cfg := loadHedgeConfig()
 	if !cfg.enabled {
 		return 0, false
 	}
-	now := t.now()
-	t.mu.Lock()
-	var samples []time.Duration
-	if s, ok := t.keys[key]; ok {
-		samples = s.requests.snapshot(now)
-	}
-	t.mu.Unlock()
 	delay := cfg.minDelay
-	if q, ok := latencyQuantile(samples, hedgeQuantile); ok && q > delay {
-		delay = q
+	shard := t.shardFor(key)
+	shard.mu.Lock()
+	now := t.now()
+	if s, ok := shard.keys[key]; ok {
+		if q, ok := s.requests.p99(now, &shard.scratch); ok && q > delay {
+			delay = q
+		}
 	}
+	shard.mu.Unlock()
 	return delay, true
 }
 
@@ -162,24 +195,30 @@ func (t *hedgeTracker) HedgeDelay(key string) (time.Duration, bool) {
 // fewer than defaultHedgeMinWinRate of its recent hedges won, only
 // hedgeProbeRate of eligible hedges are sent.
 func (t *hedgeTracker) AllowHedge(key string) bool {
+	shard := t.shardFor(key)
+	shard.mu.Lock()
 	now := t.now()
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	s, ok := t.keys[key]
-	if !ok {
+	defer shard.mu.Unlock()
+	s, ok := shard.keys[key]
+	if !ok || s.hedges == nil {
 		return true
 	}
 	rate, ok := s.hedges.winRate(now)
 	if !ok || rate >= defaultHedgeMinWinRate {
 		return true
 	}
-	return t.rng.Float64() < hedgeProbeRate
+	return shard.rng.Float64() < hedgeProbeRate
 }
 
 // ObserveHedge reports whether a sent hedge of key won.
 func (t *hedgeTracker) ObserveHedge(key string, won bool) {
+	shard := t.shardFor(key)
+	shard.mu.Lock()
 	now := t.now()
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.keyLocked(key).hedges.add(now, won)
+	s := shard.keyLocked(key)
+	if s.hedges == nil {
+		s.hedges = &hedgeOutcomes{}
+	}
+	s.hedges.add(now, won)
+	shard.mu.Unlock()
 }

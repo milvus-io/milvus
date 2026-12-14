@@ -287,6 +287,7 @@ func (g *GetStatisticsTask) getStatisticsFromQueryNode(ctx context.Context) erro
 		CollectionName:    g.collectionName,
 		Nq:                1,
 		Exec:              g.getStatisticsShard,
+		ReadOnly:          true,
 	})
 	if err != nil {
 		return errors.Wrap(err, "failed to statistic")

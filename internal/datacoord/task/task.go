@@ -56,10 +56,11 @@ const (
 )
 
 // CoordinatorTask identifies local completion using cached metadata only.
-// Completion may persist metadata and runs asynchronously with a timeout.
+// Completion may cancel assigned work or persist metadata and runs asynchronously
+// with a timeout, without reserving worker capacity for a new task.
 type CoordinatorTask interface {
 	CanCompleteOnCoordinator() bool
-	CompleteOnCoordinator(context.Context) CoordinatorResult
+	CompleteOnCoordinator(context.Context, session.Cluster) CoordinatorResult
 }
 
 func WrapTaskLog(task Task, fields ...mlog.Field) []mlog.Field {

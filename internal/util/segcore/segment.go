@@ -25,6 +25,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/cgo"
+	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -371,7 +372,7 @@ func (s *cSegmentImpl) Reopen(ctx context.Context, req *ReopenRequest) error {
 		return merr.WrapErrServiceInternalMsg("reopen load info blob is empty")
 	}
 
-	schemaBlob, err := proto.Marshal(req.Schema)
+	schemaBlob, err := schemautil.MarshalCollectionSchemaForNative(req.Schema)
 	if err != nil {
 		return err
 	}

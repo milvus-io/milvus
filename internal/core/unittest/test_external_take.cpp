@@ -3896,6 +3896,32 @@ TEST(InjectExtfsInheritedFields, MaxConnectionsAbsentWhenUnset) {
     EXPECT_EQ(props.count("extfs.42.max_connections"), 0u);
 }
 
+// minio.azure.forceFlatNamespace reaches external sources too, in both variant
+// shapes: a string from the Go FFI path and MakeInternalPropertiesFromStorageConfig,
+// and a bool from StorageV2FSCache.
+TEST(InjectExtfsInheritedFields, AzureForceFlatNamespaceMirrored) {
+    {
+        milvus_storage::api::Properties props;
+        props[PROPERTY_FS_AZURE_FORCE_FLAT_NAMESPACE] = std::string("true");
+
+        ::InjectExternalSpecProperties(props, 42, "s3://my-bucket/key", "");
+
+        EXPECT_EQ(std::get<std::string>(
+                      props.at("extfs.42.azure_force_flat_namespace")),
+                  "true");
+    }
+    {
+        milvus_storage::api::Properties props;
+        props[PROPERTY_FS_AZURE_FORCE_FLAT_NAMESPACE] = true;
+
+        ::InjectExternalSpecProperties(props, 7, "s3://my-bucket/key", "");
+
+        EXPECT_EQ(std::get<std::string>(
+                      props.at("extfs.7.azure_force_flat_namespace")),
+                  "true");
+    }
+}
+
 // Present-but-zero must be treated as unset, in both variant shapes. A
 // producer that leaves MaxConnections at 0 -- a pre-upgrade DataCoord, or
 // common.storageType=local while the external data lives on S3 -- would
@@ -4785,12 +4811,8 @@ TEST(InjectExtfsAllowlist, BrokerFormatCompatibility) {
                         milvus_storage::FilesystemCache::resolve_config(
                             props, "s3://" + address + "/bucket/path");
                     ASSERT_TRUE(config.ok()) << config.status();
-                    const bool talon_supported =
-                        iam || std::string_view(cloud) == "aws";
                     EXPECT_EQ(config->talon_mode,
-                              talon_supported
-                                  ? milvus_storage::TalonMode::Full
-                                  : milvus_storage::TalonMode::Disabled);
+                              milvus_storage::TalonMode::Full);
                 }
                 spec["extfs"].erase("credential_endpoint");
                 milvus_storage::api::Properties props;
@@ -5436,9 +5458,7 @@ TEST(InjectExtfsAllowlist, S3BrokerTargetRoleAcrossClouds) {
             EXPECT_EQ(config->access_key_id, "");
             EXPECT_EQ(config->access_key_value, "");
             EXPECT_EQ(config->talon_mode,
-                      std::string_view(cloud) == "aws"
-                          ? milvus_storage::TalonMode::SmallReads
-                          : milvus_storage::TalonMode::Disabled);
+                      milvus_storage::TalonMode::SmallReads);
         }
         // A target role and the Broker's own identity are different modes.
         auto spec = valid;

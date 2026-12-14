@@ -104,7 +104,7 @@ func NewMixCoordServer(c context.Context, factory dependency.Factory) (*mixCoord
 	ctx, cancel := context.WithCancel(c) //nolint:gosec // cancel is stored below and called in Stop
 	rootCoordServer, _ := rootcoord.NewCore(ctx, factory)
 	queryCoordServer, _ := querycoordv2.NewQueryCoord(c)
-	dataCoordServer := datacoord.CreateServer(c, factory)
+	dataCoordServer := datacoord.CreateServer(c, factory, datacoord.WithIndexDefinitionsChanged(queryCoordServer.IndexDefinitionsChanged))
 
 	return &mixCoordImpl{
 		ctx:              ctx,
@@ -118,7 +118,9 @@ func NewMixCoordServer(c context.Context, factory dependency.Factory) (*mixCoord
 
 // Register register mixcoord at etcd
 func (s *mixCoordImpl) Register() error {
-	s.session.Register()
+	if err := s.session.Register(); err != nil {
+		return err
+	}
 	afterRegister := func() {
 		metrics.NumNodes.WithLabelValues(paramtable.GetStringNodeID(), typeutil.MixCoordRole).Inc()
 		mlog.Info(s.ctx, "MixCoord Register Finished")
@@ -205,8 +207,8 @@ func (s *mixCoordImpl) initInternal() error {
 	s.rootCredentialVerifier = adminauth.NewCachedRootVerifier(s.fetchRootHash)
 	internalhttp.RegisterManagementVerifier(internalhttp.VerifierSlotCoordinator, s.rootCredentialVerifier.Verify)
 
-	// DataCoord and QueryCoord are independent of each other;
-	// both only depend on RootCoord being ready. Initialize and start them in parallel.
+	// Initialize both coordinators in parallel. The first QueryCoord distribution
+	// sync may need segment row counts from a healthy DataCoord.
 	g, _ := errgroup.WithContext(s.ctx)
 	g.Go(func() error {
 		s.datacoordServer.SetFileResourceObserver(s.fileResourceObserver)
@@ -226,13 +228,13 @@ func (s *mixCoordImpl) initInternal() error {
 			mlog.Error(s.ctx, "queryCoord init failed", mlog.Err(err))
 			return err
 		}
-		if err := s.queryCoordServer.Start(); err != nil {
-			mlog.Error(s.ctx, "queryCoord start failed", mlog.Err(err))
-			return err
-		}
 		return nil
 	})
 	if err := g.Wait(); err != nil {
+		return err
+	}
+	if err := s.queryCoordServer.Start(); err != nil {
+		mlog.Error(s.ctx, "queryCoord start failed", mlog.Err(err))
 		return err
 	}
 
@@ -435,12 +437,21 @@ func (s *mixCoordImpl) Stop() error {
 		mlog.Error(s.ctx, "Failed to stop rootCoord", mlog.Err(err))
 	}
 
+	// Created only on activation, so a standby that never became active has none.
+	if s.fileResourceObserver != nil {
+		s.fileResourceObserver.Stop()
+	}
+
+	// Cancel before stopping the session: on a standby, canceling the session
+	// makes ProcessActiveStandBy return context.Canceled, and the goroutine
+	// started in Register only treats that as a shutdown once s.ctx is done.
+	// The session context derives from s.ctx, and the lease is revoked with a
+	// background context, so the session still shuts down cleanly.
+	s.cancel()
+
 	// All coordinators have stopped. Now stop the session.
 	s.session.SetMixCoordMode(false)
 	s.session.Stop()
-
-	s.fileResourceObserver.Stop()
-	s.cancel()
 	return nil
 }
 
@@ -458,7 +469,9 @@ func (s *mixCoordImpl) initStreamingCoord() {
 
 func (s *mixCoordImpl) initSession() error {
 	s.session = sessionutil.NewSession(s.ctx)
-	s.session.Init(typeutil.MixCoordRole, s.address, true)
+	if err := s.session.Init(typeutil.MixCoordRole, s.address, true); err != nil {
+		return err
+	}
 	s.session.SetEnableActiveStandBy(true)
 	// Mark session as MixCoord mode so individual coordinator Stop() calls won't cancel it.
 	// MixCoord owns the session lifecycle and stops it after all coordinators have stopped.

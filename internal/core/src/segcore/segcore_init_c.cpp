@@ -244,6 +244,34 @@ SegcoreSetGrowingIndexBuildThreadRate(const float value) {
 }
 
 extern "C" void
+SegcoreSetEnableAsyncGrowingIndexBuild(const bool value) {
+    milvus::segcore::SegcoreConfig& config =
+        milvus::segcore::SegcoreConfig::default_config();
+    config.set_enable_async_growing_index_build(value);
+}
+
+extern "C" void
+SegcoreSetAsyncGrowingIndexFinalizeBudgetMs(const int64_t value) {
+    milvus::segcore::SegcoreConfig& config =
+        milvus::segcore::SegcoreConfig::default_config();
+    config.set_async_growing_index_finalize_budget_ms(value);
+}
+
+extern "C" void
+SegcoreSetAsyncGrowingIndexCatchupDeadlineMs(const int64_t value) {
+    milvus::segcore::SegcoreConfig& config =
+        milvus::segcore::SegcoreConfig::default_config();
+    config.set_async_growing_index_catchup_deadline_ms(value);
+}
+
+extern "C" void
+SegcoreSetGrowingIndexBuildPoolRatio(const float value) {
+    milvus::segcore::SegcoreConfig& config =
+        milvus::segcore::SegcoreConfig::default_config();
+    config.set_growing_index_build_pool_ratio(value);
+}
+
+extern "C" void
 SegcoreSetKnowhereBuildThreadPoolNum(const uint32_t num_threads) {
     milvus::config::KnowhereInitBuildThreadPool(num_threads);
 }
@@ -339,12 +367,10 @@ ConfigureTieredStorage(const CacheWarmupPolicy scalarFieldCacheWarmupPolicy,
                        const float overloaded_memory_threshold_percentage,
                        const float loading_resource_factor,
                        const float max_disk_usage_percentage,
-                       const char* disk_path,
                        const int64_t loading_timeout_ms,
                        const int64_t warmup_loading_timeout_ms,
                        const bool reject_remote_vector_output,
                        const uint32_t prefetch_pool_threads) {
-    std::string disk_path_str(disk_path);
     milvus::cachinglayer::Manager::ConfigureTieredStorage(
         {scalarFieldCacheWarmupPolicy,
          vectorFieldCacheWarmupPolicy,
@@ -364,7 +390,6 @@ ConfigureTieredStorage(const CacheWarmupPolicy scalarFieldCacheWarmupPolicy,
          cache_cell_unaccessed_survival_time,
          overloaded_memory_threshold_percentage,
          max_disk_usage_percentage,
-         std::move(disk_path_str),
          loading_resource_factor},
         std::chrono::milliseconds(loading_timeout_ms),
         std::chrono::milliseconds(warmup_loading_timeout_ms),

@@ -20,6 +20,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -205,10 +206,10 @@ func TestHedgeTargetStaysInRequestScope(t *testing.T) {
 				})
 			}()
 			if !hasAlternative {
-				// Wait until the lookup has been consumed and rejected before
-				// allowing the primary to finish. A replica in another group
-				// must not be dispatched while the primary is still pending.
-				require.Eventually(t, func() bool { return testutil.ToFloat64(skipped) > before }, 3*time.Second, time.Millisecond)
+				// Without a second eligible replica in the scope, hedging is
+				// bypassed immediately and a replica in another group is never
+				// dispatched while the primary runs.
+				time.Sleep(30 * time.Millisecond)
 				release()
 			}
 			select {
@@ -225,6 +226,7 @@ func TestHedgeTargetStaysInRequestScope(t *testing.T) {
 				require.Equal(t, []int64{2, 3}, visited)
 			} else {
 				require.Equal(t, []int64{2}, visited)
+				require.Zero(t, testutil.ToFloat64(skipped)-before)
 			}
 		})
 	}
@@ -284,4 +286,89 @@ func TestLatencyPolicyScopedRetry(t *testing.T) {
 			require.Zero(t, h.inflight())
 		})
 	}
+}
+
+func TestLatencyWeightedRetryBackoffSplit(t *testing.T) {
+	t.Run("single_replica_exponential_backoff", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := newHedgeHarness(t, 1)
+			h.policy.retryOnReplica = 2
+
+			var timestamps []time.Time
+			err := h.policy.ExecuteWithRetry(context.Background(), ChannelWorkload{
+				Channel: hedgeTestChannel, Nq: 1,
+				Exec: func(_ context.Context, node int64, _ types.QueryNodeClient, _ string) error {
+					require.EqualValues(t, 1, node)
+					timestamps = append(timestamps, time.Now())
+					if len(timestamps) < 3 {
+						return merr.ErrChannelNotAvailable
+					}
+					return nil
+				},
+			})
+			require.NoError(t, err)
+			require.Len(t, timestamps, 3)
+			firstGap := timestamps[1].Sub(timestamps[0])
+			secondGap := timestamps[2].Sub(timestamps[1])
+			require.Equal(t, replicaRecoveryInitialBackoff, firstGap)
+			require.Equal(t, 2*replicaRecoveryInitialBackoff, secondGap)
+		})
+	})
+
+	t.Run("multi_replica_fast_failover_then_round_backoff", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := newHedgeHarness(t, 1, 2)
+			h.policy.retryOnReplica = 1
+
+			var visited []int64
+			var timestamps []time.Time
+			err := h.policy.ExecuteWithRetry(context.Background(), ChannelWorkload{
+				Channel: hedgeTestChannel, Nq: 1,
+				Exec: func(_ context.Context, node int64, _ types.QueryNodeClient, _ string) error {
+					visited = append(visited, node)
+					timestamps = append(timestamps, time.Now())
+					if len(visited) < 3 {
+						return merr.ErrChannelNotAvailable
+					}
+					return nil
+				},
+			})
+			require.NoError(t, err)
+			require.Len(t, visited, 3)
+			require.NotEqual(t, visited[0], visited[1])
+			failoverGap := timestamps[1].Sub(timestamps[0])
+			roundGap := timestamps[2].Sub(timestamps[1])
+			require.Equal(t, latencyWeightedRetryInterval, failoverGap)
+			require.Equal(t, replicaRecoveryInitialBackoff, roundGap)
+		})
+	})
+}
+
+func TestSingleReplicaSkipsWeightedStatsAndHedgeTimer(t *testing.T) {
+	h := newHedgeHarness(t, 1)
+	skipped := metrics.ProxyReplicaHedgeCount.WithLabelValues(paramtable.GetStringNodeID(), hedgeSkippedNoReplica)
+	before := testutil.ToFloat64(skipped)
+
+	err := h.policy.ExecuteWithRetry(context.Background(), ChannelWorkload{
+		Channel:    hedgeTestChannel,
+		Nq:         1,
+		StatsClass: hedgeTestClass,
+		Hedgeable:  true,
+		Exec: func(_ context.Context, node int64, _ types.QueryNodeClient, _ string) error {
+			require.Equal(t, int64(1), node)
+			return nil
+		},
+	})
+	require.NoError(t, err)
+	require.Zero(t, testutil.ToFloat64(skipped)-before)
+
+	bShard := h.balancer.shardFor(hedgeTestKey)
+	bShard.mu.Lock()
+	require.Empty(t, bShard.replicas, "single-replica requests must not retain replica latency state")
+	bShard.mu.Unlock()
+
+	hShard := h.policy.hedging.shardFor(hedgeTestKey)
+	hShard.mu.Lock()
+	require.Empty(t, hShard.keys, "single-replica requests must not retain hedge tracker state")
+	hShard.mu.Unlock()
 }

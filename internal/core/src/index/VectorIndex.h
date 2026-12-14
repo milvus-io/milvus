@@ -299,6 +299,19 @@ class VectorIndex : public IndexBase {
     }
 
     void
+    NormalizeEmptyEmbListOffsets(std::vector<size_t>& offsets) const {
+        if (offsets.size() != 1 || !HasValidData()) {
+            return;
+        }
+        // A legacy singleton plus validity describes empty parent lists,
+        // including historic L2 indexes. A zero-element marker has no bitmap.
+        const auto valid_count = GetValidCount();
+        if (valid_count > 0) {
+            offsets.resize(static_cast<size_t>(valid_count) + 1, 0);
+        }
+    }
+
+    void
     CheckEmptyEmbListIds(const int64_t* ids,
                          int64_t rows,
                          int64_t fallback_list_count) const {

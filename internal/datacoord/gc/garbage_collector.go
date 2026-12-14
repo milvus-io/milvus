@@ -1051,6 +1051,10 @@ func (gc *GarbageCollector) RecycleDroppedSegments(ctx context.Context, signal <
 		}
 
 		log := mlog.With(mlog.Int64("segmentID", segmentID))
+		if gc.Meta.IsCollectionRestoring(segment.GetCollectionID()) {
+			log.Info(ctx, "skip GC of dropped segment during snapshot restore", mlog.FieldCollectionID(segment.GetCollectionID()))
+			continue
+		}
 		segInsertChannel := segment.GetInsertChannel()
 		if loadedSegments.Contain(segmentID) {
 			log.Info(ctx, "skip GC segment since it is loaded", mlog.Int64("segmentID", segmentID))
@@ -2430,7 +2434,7 @@ func (gc *GarbageCollector) recycleSnapshots(ctx context.Context, signal <-chan 
 
 			// Delete manifest directory using RemoveWithPrefix (no list needed)
 			// This removes all segment manifest files: manifests/{snapshot_id}/*.avro
-			if err := gc.Option.Cli.RemoveWithPrefix(ctx, manifestDir); err != nil {
+			if err := gc.Option.Cli.RemoveWithPrefix(ctx, manifestDir+"/"); err != nil {
 				snapshotLog.Warn(ctx, "failed to remove pending snapshot manifest directory", mlog.Err(err))
 				// Keep catalog record for retry in next GC cycle.
 				continue
@@ -2488,15 +2492,15 @@ func (gc *GarbageCollector) recycleSnapshots(ctx context.Context, signal <-chan 
 				mlog.String("metadataPath", metadataPath))
 
 			// Delete manifest directory
-			if err := gc.Option.Cli.RemoveWithPrefix(ctx, manifestDir); err != nil {
+			if err := gc.Option.Cli.RemoveWithPrefix(ctx, manifestDir+"/"); err != nil {
 				snapshotLog.Warn(ctx, "failed to remove deleting snapshot manifest directory", mlog.Err(err))
-				// Continue with metadata and etcd cleanup even if S3 cleanup fails
+				continue
 			}
 
 			// Delete metadata file
-			if err := gc.Option.Cli.Remove(ctx, metadataPath); err != nil {
+			if err := gc.Option.Cli.Remove(ctx, metadataPath); err != nil && !errors.Is(err, merr.ErrIoKeyNotFound) {
 				snapshotLog.Warn(ctx, "failed to remove deleting snapshot metadata file", mlog.Err(err))
-				// Continue with etcd cleanup even if S3 cleanup fails
+				continue
 			}
 
 			// Delete etcd record

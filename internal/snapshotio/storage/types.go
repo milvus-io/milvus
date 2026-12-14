@@ -18,6 +18,7 @@ package storage
 
 import (
 	milvusstorage "github.com/milvus-io/milvus/internal/storage"
+	objectstore "github.com/milvus-io/milvus/pkg/v3/objectstorage/store"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 )
 
@@ -33,7 +34,7 @@ type ResolvedForeignStorage struct {
 	ForeignBucket        string
 	ForeignCM            milvusstorage.ChunkManager
 	ForeignStorageConfig *indexpb.StorageConfig
-	Copier               milvusstorage.CrossBucketCopier
+	TargetStore          objectstore.ObjectStore
 }
 
 const unsupportedServerSideCopyMessage = "server-side cross-bucket copy is unsupported for this provider/endpoint pair; cross-service copy would require streaming (unsupported)"

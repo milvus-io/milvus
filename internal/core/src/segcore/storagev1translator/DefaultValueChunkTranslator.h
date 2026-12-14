@@ -14,6 +14,7 @@
 #include <stdint.h>
 #include <cstddef>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -45,7 +46,8 @@ class DefaultValueChunkTranslator
         const std::string& warmup_policy = "",
         MmapChunkWritebackMode writeback_mode =
             MmapChunkWritebackMode::Disabled,
-        std::shared_ptr<const IStructElementOffsets> struct_offsets = nullptr);
+        std::shared_ptr<const IStructElementOffsets> struct_offsets = nullptr,
+        bool eager_build = true);
     ~DefaultValueChunkTranslator() override;
     size_t
     num_cells() const override;
@@ -89,12 +91,17 @@ class DefaultValueChunkTranslator
                           int64_t num_rows,
                           const std::string& suffix) const;
 
+    void
+    ensure_shared_buffers();
+
     // total rows of this field in the segment
     int64_t total_rows_{0};
 
     // Number of rows in the primary cell (all full-sized cells).
     // The last cell may contain fewer rows.
     int64_t primary_cell_rows_{0};
+
+    std::once_flag shared_buffers_once_;
 
     // Shared chunk buffer for primary cells (all have primary_cell_rows_).
     std::optional<milvus::ChunkBuffer> primary_buffer_;

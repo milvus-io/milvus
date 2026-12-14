@@ -25,6 +25,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "common/EasyAssert.h"
@@ -34,6 +35,7 @@
 #include "index/Utils.h"
 #include "index/VectorIndex.h"
 #include "knowhere/index/index.h"
+#include "knowhere/operands.h"
 
 namespace milvus::index {
 
@@ -188,6 +190,7 @@ GetIdMapOnlyBuildPlan(const DatasetPtr& dataset, bool is_embedding_list) {
     return {dataset->HasIdMapData(), false};
 }
 
+template <typename T>
 inline int64_t
 ResolveDatasetOrConfigDim(const DatasetPtr& dataset,
                           const Config& config,
@@ -196,11 +199,16 @@ ResolveDatasetOrConfigDim(const DatasetPtr& dataset,
     if (dim > 0) {
         return dim;
     }
-    auto config_dim = GetValueFromConfig<int64_t>(config, DIM_KEY);
-    AssertInfo(config_dim.has_value() && config_dim.value() > 0,
-               "dim is missing when {}",
-               context);
-    return config_dim.value();
+    const auto config_dim =
+        GetValueFromConfig<int64_t>(config, DIM_KEY).value_or(-1);
+    if constexpr (std::is_same_v<T, knowhere::sparse_u32_f32>) {
+        // All-null sparse segments have no term IDs from which to infer a dimension.
+        if (config_dim == -1 || config_dim == 0) {
+            return 0;
+        }
+    }
+    AssertInfo(config_dim > 0, "dim is missing when {}", context);
+    return config_dim;
 }
 
 inline constexpr const char* ID_MAP_MMAP_DIR = "id_mapping_mmap";

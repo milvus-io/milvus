@@ -160,7 +160,7 @@ func (st *statsTask) CanCompleteOnCoordinator() bool {
 }
 
 // A failed metadata write leaves the task Init for scheduler retry/backoff.
-func (st *statsTask) CompleteOnCoordinator(ctx context.Context) globalTask.CoordinatorResult {
+func (st *statsTask) CompleteOnCoordinator(ctx context.Context, _ session.Cluster) globalTask.CoordinatorResult {
 	return st.retireObsolete(ctx, st.meta.GetHealthySegment(ctx, st.GetSegmentID()))
 }
 

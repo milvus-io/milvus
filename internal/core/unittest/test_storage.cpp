@@ -10,8 +10,10 @@
 // or implied. See the License for the specific language governing permissions and limitations under the License
 
 #include <arrow/array/builder_primitive.h>
+#include <arrow/io/type_fwd.h>
 #include <arrow/scalar.h>
 #include <arrow/util/byte_size.h>
+#include <arrow/util/thread_pool.h>
 #include <boost/filesystem/path.hpp>
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -114,6 +116,40 @@ get_azure_storage_config() {
                           "",
                           false,
                           100};
+}
+
+TEST(StorageRuntimeDeathTest, ConfiguresBothPoolsAndPreservesFailure) {
+    // Rust runtime configuration is process-wide and cannot be reset.
+    ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    ASSERT_EXIT(
+        {
+            const auto invalid = InitStorageRuntime(0, 3);
+            if (invalid.error_code != milvus::ConfigInvalid) {
+                std::_Exit(1);
+            }
+            std::free(const_cast<char*>(invalid.error_msg));
+
+            const auto status = InitStorageRuntime(2, 3);
+            if (status.error_code != 0 ||
+                arrow::GetCpuThreadPoolCapacity() != 2 ||
+                arrow::io::GetIOThreadPoolCapacity() != 3) {
+                std::_Exit(2);
+            }
+
+            const auto repeated = InitStorageRuntime(4, 5);
+            const bool preserved =
+                repeated.error_code == milvus::UnexpectedError &&
+                std::string(repeated.error_msg)
+                        .find("already been configured") != std::string::npos;
+            std::free(const_cast<char*>(repeated.error_msg));
+            if (!preserved || arrow::GetCpuThreadPoolCapacity() != 2 ||
+                arrow::io::GetIOThreadPoolCapacity() != 3) {
+                std::_Exit(3);
+            }
+            std::_Exit(0);
+        },
+        ::testing::ExitedWithCode(0),
+        "");
 }
 
 class StorageTest : public testing::Test {
@@ -1736,6 +1772,50 @@ TEST_F(StorageUtilTest, CreateArrowScalarFromDefaultValue) {
             FieldName("f"), FieldId(100), DataType::JSON, false, std::nullopt);
         ASSERT_ANY_THROW(CreateArrowScalarFromDefaultValue(unsupport_field));
     }
+}
+
+TEST_F(StorageUtilTest, GeometryDefaultsUseBinaryWkb) {
+    // Little-endian ISO WKB for MULTIPOINT Z EMPTY.
+    const std::string expected("\x01\xec\x03\x00\x00\x00\x00\x00\x00", 9);
+    DefaultValueType value;
+    value.set_bytes_data(expected);
+    FieldMeta field(
+        FieldName("geo"), FieldId(101), DataType::GEOMETRY, true, value);
+    const auto scalar = CreateArrowScalarFromDefaultValue(field);
+    ASSERT_EQ(scalar->type->id(), arrow::Type::BINARY);
+    EXPECT_EQ(static_cast<const arrow::BinaryScalar&>(*scalar).view(),
+              expected);
+
+    const auto data =
+        CreateFieldDataFromDefaultValue(DataType::GEOMETRY, true, 2, value);
+    EXPECT_EQ(data->get_null_count(), 0);
+    for (int i = 0; i < 2; ++i) {
+        EXPECT_EQ(*static_cast<const std::string*>(data->RawValue(i)),
+                  expected);
+    }
+    const auto nulls = CreateFieldDataFromDefaultValue(
+        DataType::GEOMETRY, true, 2, std::nullopt);
+    EXPECT_EQ(nulls->get_null_count(), 2);
+}
+
+TEST_F(StorageUtilTest, RejectsMalformedGeometryDefaultOnBackfill) {
+    DefaultValueType value;
+    value.set_string_data("invalid WKT");
+    FieldMeta field(
+        FieldName("geo"), FieldId(101), DataType::GEOMETRY, true, value);
+    auto expect_data_format_broken = [](const auto& fn) {
+        try {
+            fn();
+            FAIL() << "expected milvus::SegcoreError";
+        } catch (const milvus::SegcoreError& e) {
+            EXPECT_EQ(e.get_error_code(), milvus::ErrorCode::DataFormatBroken);
+        }
+    };
+    expect_data_format_broken(
+        [&] { CreateArrowScalarFromDefaultValue(field); });
+    expect_data_format_broken([&] {
+        CreateFieldDataFromDefaultValue(DataType::GEOMETRY, true, 1, value);
+    });
 }
 
 TEST_F(StorageUtilTest, TestInitArrowFileSystem) {

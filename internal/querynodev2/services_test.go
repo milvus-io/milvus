@@ -20,17 +20,22 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"google.golang.org/protobuf/proto"
@@ -60,11 +65,13 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/etcd"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/lifetime"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
@@ -2772,6 +2779,54 @@ func (suite *ServiceSuite) TestSyncDistribution_Failed() {
 	suite.Equal(commonpb.ErrorCode_NotReadyServe, status.GetErrorCode())
 }
 
+func (suite *ServiceSuite) TestSyncDistribution_UpdateVersionSyncsIndexMeta() {
+	ctx := context.Background()
+	suite.TestWatchDmChannelsInt64()
+	suite.TestLoadSegments_Int64()
+
+	collection := suite.node.manager.Collection.Get(suite.collectionID)
+	indexInfos := lo.Map(collection.GetCCollection().IndexMeta().GetIndexMetas(), func(meta *segcorepb.FieldIndexMeta, i int) *indexpb.IndexInfo {
+		return &indexpb.IndexInfo{CollectionID: suite.collectionID, FieldID: meta.GetFieldID(), IndexID: int64(i + 1), IndexParams: meta.GetIndexParams()}
+	})
+	newFieldID := int64(999)
+	indexInfos = append(indexInfos, &indexpb.IndexInfo{CollectionID: suite.collectionID, FieldID: newFieldID, IndexID: 999})
+	req := &querypb.SyncDistributionRequest{
+		Base:         &commonpb.MsgBase{MsgID: rand.Int63(), TargetID: suite.node.session.ServerID},
+		CollectionID: suite.collectionID,
+		Channel:      suite.vchannel,
+		LoadMeta:     &querypb.LoadMetaInfo{PartitionIDs: suite.partitionIDs, IndexInfoVersion: time.Now().UnixNano()},
+		Actions: []*querypb.SyncAction{{
+			Type:          querypb.SyncType_UpdateVersion,
+			TargetVersion: time.Now().UnixMilli(),
+		}},
+		IndexInfoList: indexInfos,
+	}
+
+	status, err := suite.node.SyncDistribution(ctx, req)
+	suite.NoError(merr.CheckRPCCall(status, err))
+	suite.True(lo.ContainsBy(collection.GetCCollection().IndexMeta().GetIndexMetas(), func(meta *segcorepb.FieldIndexMeta) bool {
+		return meta.GetFieldID() == newFieldID
+	}))
+
+	// DDL publication uses its own action even if there is no next target.
+	req.LoadMeta.IndexInfoVersion++
+	req.Actions = []*querypb.SyncAction{{Type: querypb.SyncType_UpdateIndexMeta}}
+	req.IndexInfoList = nil
+	status, err = suite.node.SyncDistribution(ctx, req)
+	suite.Require().NoError(merr.CheckRPCCall(status, err))
+	suite.Empty(collection.GetCCollection().IndexMeta().GetIndexMetas())
+
+	req.Actions = []*querypb.SyncAction{{Type: querypb.SyncType_UpdateVersion}}
+	// The target version must not move when the workers did not get the list.
+	mockDelegator := delegator.NewMockShardDelegator(suite.T())
+	mockDelegator.EXPECT().SyncIndexMeta(mock.Anything, mock.Anything, mock.Anything).Return(merr.WrapErrServiceUnavailableMsg("mocked"))
+	req.Channel = "test_sync_index_meta"
+	suite.node.delegators.Insert(req.Channel, mockDelegator)
+	defer suite.node.delegators.GetAndRemove(req.Channel)
+	status, err = suite.node.SyncDistribution(ctx, req)
+	suite.Error(merr.CheckRPCCall(status, err))
+}
+
 func (suite *ServiceSuite) TestSyncDistribution_RejectV25Message() {
 	ctx := context.Background()
 	// prepare
@@ -2821,6 +2876,46 @@ func (suite *ServiceSuite) TestSyncDistribution_RejectV25Message() {
 	// (not updated by the v2.5 message)
 	// We verify this indirectly by checking that no segments were marked as excluded
 	suite.Equal(int64(0), shardDelegator.Version())
+}
+
+func TestDeleteBatchWaitsForAllSegments(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Keep the worker goroutines inside the synctest bubble.
+		pool := conc.NewPool[struct{}](2)
+		defer pool.Release()
+		patch := mockey.Mock(segments.GetDeletePool).IncludeCurrentGoRoutine().Return(pool).Build()
+		defer patch.UnPatch()
+
+		first, second := segments.NewMockSegment(t), segments.NewMockSegment(t)
+		first.EXPECT().ID().Return(101)
+		second.EXPECT().ID().Return(102)
+		first.EXPECT().Delete(mock.Anything, mock.Anything, mock.Anything).Return(merr.ErrSegcore).Once()
+		releaseSecond := make(chan struct{})
+		second.EXPECT().Delete(mock.Anything, mock.Anything, mock.Anything).
+			Run(func(context.Context, storage.PrimaryKeys, []uint64) { <-releaseSecond }).
+			Return(merr.ErrSegcore).Once()
+
+		manager := segments.NewMockSegmentManager(t)
+		manager.EXPECT().GetBy(mock.Anything, mock.Anything).Return([]segments.Segment{first, second}).Once()
+		node := &QueryNode{
+			lifetime: lifetime.NewLifetime(commonpb.StateCode_Healthy),
+			manager:  &segments.Manager{Segment: manager},
+		}
+		go func() {
+			synctest.Wait() // The first segment has finished, the second is still in Delete.
+			close(releaseSecond)
+		}()
+		resp, err := node.DeleteBatch(t.Context(), &querypb.DeleteBatchRequest{
+			Scope:       querypb.DataScope_Historical,
+			SegmentIds:  []int64{101, 102},
+			PrimaryKeys: storage.ParsePrimaryKeys2IDs([]storage.PrimaryKey{storage.NewInt64PrimaryKey(7)}),
+			Timestamps:  []uint64{1},
+		})
+		<-releaseSecond
+		require.NoError(t, err)
+		require.NoError(t, merr.Error(resp.GetStatus()))
+		require.ElementsMatch(t, []int64{101, 102}, resp.GetFailedIds())
+	})
 }
 
 func (suite *ServiceSuite) TestDelete_Int64() {
@@ -3037,6 +3132,60 @@ func (suite *ServiceSuite) TestUpdateSchema() {
 	})
 }
 
+func TestRunAnalyzerEmbeddedNUL(t *testing.T) {
+	node := &QueryNode{}
+	const input = "\x00é\x00\x00z\x00"
+	for _, tc := range []struct {
+		params       string
+		tokens       []string
+		starts, ends []int64
+	}{
+		{`{"tokenizer":"standard"}`, []string{"é", "z"}, []int64{1, 5}, []int64{3, 6}},
+		{`{"tokenizer":"whitespace"}`, []string{input}, []int64{0}, []int64{7}},
+	} {
+		for _, detail := range []bool{false, true} {
+			results, err := node.runAnalyzer(&querypb.RunAnalyzerRequest{
+				AnalyzerParams: tc.params, Placeholder: [][]byte{[]byte(input)}, WithDetail: detail, WithHash: true,
+			})
+			require.NoError(t, err)
+			tokens := results[0].GetTokens()
+			require.Len(t, tokens, len(tc.tokens))
+			for i, want := range tc.tokens {
+				require.Equal(t, want, tokens[i].GetToken())
+				require.Equal(t, typeutil.HashString2LessUint32(want), tokens[i].GetHash())
+				if detail {
+					require.Equal(t, tc.starts[i], tokens[i].GetStartOffset())
+					require.Equal(t, tc.ends[i], tokens[i].GetEndOffset())
+					require.Equal(t, int64(i), tokens[i].GetPosition())
+				}
+			}
+		}
+	}
+	_, err := node.runAnalyzer(&querypb.RunAnalyzerRequest{AnalyzerParams: "{}", Placeholder: [][]byte{{'a', 0, 0xff}}})
+	require.ErrorContains(t, err, "invalid utf-8")
+}
+
+func TestComputePhraseMatchSlopEmbeddedNUL(t *testing.T) {
+	node := &QueryNode{}
+	for _, tc := range []struct {
+		query, data string
+		match       bool
+		slop        int64
+	}{
+		{"alpha\x00beta", "alpha middle beta", true, 1},
+		{"beta", "alpha\x00beta", true, 0},
+		{"alpha\x00beta", "alpha", false, -1},
+	} {
+		resp, err := node.computePhraseMatchSlopByParams(&querypb.ComputePhraseMatchSlopRequest{
+			AnalyzerParams: "{}", QueryText: tc.query, DataTexts: []string{tc.data},
+		})
+		require.NoError(t, err)
+		require.NoError(t, merr.Error(resp.GetStatus()))
+		require.Equal(t, []bool{tc.match}, resp.GetIsMatch())
+		require.Equal(t, []int64{tc.slop}, resp.GetSlops())
+	}
+}
+
 func (suite *ServiceSuite) TestRunAnalyzer() {
 	ctx := context.Background()
 	suite.Run("delegator not exist", func() {
@@ -3089,7 +3238,9 @@ func (suite *ServiceSuite) TestRunAnalyzer() {
 func (suite *ServiceSuite) TestValidateAnalyzer() {
 	ctx := context.Background()
 
-	suite.Run("normal validate", func() {
+	suite.Run("validate new and stored definitions together", func() {
+		dictionary := filepath.Join(suite.T().TempDir(), "stop.txt")
+		suite.Require().NoError(os.WriteFile(dictionary, []byte("the\n"), 0o600))
 		req := &querypb.ValidateAnalyzerRequest{
 			AnalyzerInfos: []*querypb.AnalyzerInfo{
 				{
@@ -3097,12 +3248,20 @@ func (suite *ServiceSuite) TestValidateAnalyzer() {
 					Name:   "test_analyzer",
 					Params: `{}`,
 				},
+				{
+					Field: "stored", PreviouslyAdmitted: true,
+					Params: fmt.Sprintf(`{"tokenizer":"standard","filter":[{"type":"stop","stop_words_file":{"type":"local","path":%q}}]}`, dictionary),
+				},
 			},
 		}
 
 		resp, err := suite.node.ValidateAnalyzer(ctx, req)
 		suite.Require().NoError(err)
 		suite.Require().Equal(commonpb.ErrorCode_Success, resp.GetStatus().GetErrorCode())
+		req.AnalyzerInfos[1].PreviouslyAdmitted = false
+		resp, err = suite.node.ValidateAnalyzer(ctx, req)
+		suite.Require().NoError(err)
+		suite.Require().Error(merr.Error(resp.GetStatus()))
 	})
 
 	suite.Run("invalid analyzer params", func() {
@@ -3527,6 +3686,57 @@ func (m *gatedChannelPipelineManager) Add(collectionID int64, channel string) (p
 		return nil, err
 	}
 	return m.Manager.Add(collectionID, channel)
+}
+
+func (suite *ServiceSuite) TestWatchDmChannelsTombstonesOnRetry() {
+	interval := &paramtable.Get().QueryNodeCfg.CleanExcludeSegInterval
+	previous := interval.SwapTempValue("1")
+	defer interval.SwapTempValue(previous)
+
+	started, stopped := make(chan struct{}), make(chan struct{})
+	suite.node.SetTimestampAllocator(func(ctx context.Context) (uint64, error) {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		close(started)
+		<-ctx.Done()
+		close(stopped)
+		return 0, ctx.Err()
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	manager := suite.node.pipelineManager
+	suite.node.pipelineManager = &gatedChannelPipelineManager{
+		Manager: manager,
+		beforeAdd: func() error {
+			select {
+			case <-started:
+				cancel()
+			case <-time.After(10 * time.Second):
+				suite.T().Fatal("watch did not start tombstone maintenance")
+			}
+			return nil
+		},
+	}
+	const retiredID = int64(901)
+	first := suite.channelWatchRequest(100)
+	first.Infos[0].DroppedSegmentIds = []int64{retiredID}
+	status, err := suite.node.WatchDmChannels(ctx, first)
+	suite.Require().Error(merr.CheckRPCCall(status, err))
+	select {
+	case <-stopped:
+	default:
+		suite.T().Fatal("watch returned before stopping its tombstone worker")
+	}
+
+	suite.node.pipelineManager = manager
+	suite.node.SetTimestampAllocator(func(context.Context) (uint64, error) { return 1000, nil })
+	status, err = suite.node.WatchDmChannels(context.Background(), suite.channelWatchRequest(200))
+	suite.Require().NoError(merr.CheckRPCCall(status, err))
+	current, found := suite.node.delegators.Get(suite.vchannel)
+	suite.Require().True(found)
+	suite.True(current.VerifyExcludedSegments(retiredID, 2000))
 }
 
 func (suite *ServiceSuite) TestWatchWaitsForInitialWatchSuccess() {

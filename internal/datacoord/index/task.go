@@ -227,6 +227,15 @@ func (it *indexBuildTask) UpdateTaskVersion(nodeID int64) error {
 }
 
 func (it *indexBuildTask) setJobInfo(result *workerpb.IndexTaskInfo) error {
+	flat, err := it.jsonFlatTarget(context.TODO())
+	if err != nil {
+		return err
+	}
+	if flat {
+		// The polling guard cancels and removes this task before unscheduling it.
+		return nil
+	}
+
 	if err := it.indexMeta.FinishTask(result); err != nil {
 		return err
 	}
@@ -245,12 +254,13 @@ func (it *indexBuildTask) dropAndResetTaskOnWorker(cluster session.Cluster, reas
 	it.resetTask(reason)
 }
 
-// indexBuildPreparation contains only live inputs for a real worker build.
+// indexBuildPreparation captures a live target and the inputs for a physical build.
 type indexBuildPreparation struct {
 	segment     *meta.SegmentInfo
 	segIndex    *model.SegmentIndex
 	indexParams []*commonpb.KeyValuePair
 	indexType   string
+	jsonFlat    bool
 }
 
 // CanCompleteOnCoordinator uses cached metadata only. Schema lookup, request
@@ -263,6 +273,12 @@ func (it *indexBuildTask) CanCompleteOnCoordinator() bool {
 	segment := it.meta.GetSegment(context.TODO(), segIndex.SegmentID)
 	if _, dropped := it.droppedTargetReason(segment, segIndex); dropped {
 		return true
+	}
+	switch it.indexMeta.indexKindByID(segIndex.CollectionID, segIndex.IndexID) {
+	case indexLogicalOnlyJSONFlat:
+		return true
+	case indexUnknown:
+		return false
 	}
 	indexType := meta.GetIndexType(it.indexMeta.GetIndexParams(segIndex.CollectionID, segIndex.IndexID))
 	if isNoTrainIndex(indexType) {
@@ -281,15 +297,18 @@ func (it *indexBuildTask) CanCompleteOnCoordinator() bool {
 		if typeutil.IsVectorArrayType(field.GetDataType()) {
 			return false
 		}
-		rows := effectiveIndexRows(segment, segIndex.NumRows, field)
+		rows := effectiveIndexRows(segment, segIndex.NumRows, field, collection.Schema)
 		return rows < Params.DataCoordCfg.MinSegmentNumRowsToEnableIndex.GetAsInt64()
 	}
 	return false
 }
 
-func (it *indexBuildTask) CompleteOnCoordinator(ctx context.Context) globalTask.CoordinatorResult {
-	if it.prepareForWorker(ctx) != nil {
-		return globalTask.LocalNeedsWorker
+func (it *indexBuildTask) CompleteOnCoordinator(ctx context.Context, cluster session.Cluster) globalTask.CoordinatorResult {
+	if prepared := it.prepareForWorker(ctx); prepared != nil {
+		if !prepared.jsonFlat {
+			return globalTask.LocalNeedsWorker
+		}
+		it.retireJSONFlatTask(ctx, cluster)
 	}
 	switch it.GetTaskState() {
 	case taskcommon.None, taskcommon.Failed, taskcommon.Finished:
@@ -300,10 +319,12 @@ func (it *indexBuildTask) CompleteOnCoordinator(ctx context.Context) globalTask.
 }
 
 // effectiveIndexRows applies the same nullable-vector rule during cached
-// classification and worker preparation. A missing NullCounts entry means the
-// field was added after this segment was flushed, so every row reads as null.
-func effectiveIndexRows(segment *meta.SegmentInfo, rows int64, field *schemapb.FieldSchema) int64 {
-	if !field.GetNullable() || !typeutil.IsVectorType(field.GetDataType()) {
+// classification and worker preparation. A missing NullCounts entry on an
+// internally flushed segment means the field was added after this segment was
+// flushed, so every row reads as null. External segments have no flush-time
+// null counts.
+func effectiveIndexRows(segment *meta.SegmentInfo, rows int64, field *schemapb.FieldSchema, schema *schemapb.CollectionSchema) int64 {
+	if !field.GetNullable() || !typeutil.IsVectorType(field.GetDataType()) || typeutil.IsExternalCollection(schema) {
 		return rows
 	}
 	nullCount, exists := segment.EnsureStats().GetNullCounts()[field.GetFieldID()]
@@ -334,6 +355,15 @@ func (it *indexBuildTask) prepareForWorker(ctx context.Context) *indexBuildPrepa
 		return nil
 	}
 
+	flat, err := it.jsonFlatTarget(ctx)
+	if err != nil {
+		log.Warn(ctx, "defer index task until collection schema is ready", mlog.Err(err))
+		return nil
+	}
+	if flat {
+		return &indexBuildPreparation{segment: segment, segIndex: segIndex, jsonFlat: true}
+	}
+
 	// Handle special cases for certain index types or small segments
 	indexParams := it.indexMeta.GetIndexParams(segIndex.CollectionID, segIndex.IndexID)
 	indexType := meta.GetIndexType(indexParams)
@@ -350,7 +380,7 @@ func (it *indexBuildTask) prepareForWorker(ctx context.Context) *indexBuildPrepa
 		}
 		for _, f := range typeutil.GetAllFieldSchemas(collectionInfo.Schema) {
 			if f.FieldID == fieldID {
-				effectiveRows = effectiveIndexRows(segment, segIndex.NumRows, f)
+				effectiveRows = effectiveIndexRows(segment, segIndex.NumRows, f, collectionInfo.Schema)
 				isVectorArrayIndex = typeutil.IsVectorArrayType(f.GetDataType())
 				isEmbeddingListIndex = isVectorArrayIndex && isEmbeddingListMetric(indexParams)
 				validElements, exact := exactVectorArrayValidElementCount(segment, f)
@@ -440,6 +470,10 @@ func (it *indexBuildTask) CreateTaskOnWorker(nodeID int64, cluster session.Clust
 	ctx := context.TODO()
 	prepared := it.prepareForWorker(ctx)
 	if prepared == nil {
+		return
+	}
+	if prepared.jsonFlat {
+		it.retireJSONFlatTask(ctx, cluster)
 		return
 	}
 	segment, segIndex := prepared.segment, prepared.segIndex
@@ -586,6 +620,11 @@ func estimateVectorArrayElementCount(segment *datapb.SegmentInfo, field *schemap
 
 func isMissingVectorArrayFieldOnStaleSchema(err error, segment *datapb.SegmentInfo, schema *schemapb.CollectionSchema, field *schemapb.FieldSchema) bool {
 	if !errors.Is(err, errVectorArrayFieldBinlogNotFound) || segment == nil || schema == nil || field == nil || segment.GetSchemaVersion() >= schema.GetVersion() {
+		return false
+	}
+	// External Struct bindings can be refreshed in place, and V3 recovery
+	// clears fake binlogs. Only the manifest can establish field presence.
+	if typeutil.IsExternalCollection(schema) {
 		return false
 	}
 	for _, structField := range schema.GetStructArrayFields() {
@@ -820,6 +859,16 @@ func (it *indexBuildTask) QueryTaskOnWorker(cluster session.Cluster) {
 		return
 	}
 
+	flat, err := it.jsonFlatTarget(ctx)
+	if err != nil {
+		log.Warn(ctx, "defer index task until collection schema is ready", mlog.Err(err))
+		return
+	}
+	if flat {
+		it.retireJSONFlatTask(ctx, cluster)
+		return
+	}
+
 	results, err := cluster.QueryIndex(it.NodeID, &workerpb.QueryJobsRequest{
 		ClusterID: Params.CommonCfg.ClusterPrefix.GetValue(),
 		TaskIDs:   []UniqueID{it.BuildID},
@@ -838,7 +887,10 @@ func (it *indexBuildTask) QueryTaskOnWorker(cluster session.Cluster) {
 				log.Info(ctx, "query task index info successfully",
 					mlog.Int64("taskID", it.BuildID), mlog.String("result state", info.GetState().String()),
 					mlog.String("failReason", info.GetFailReason()))
-				it.setJobInfo(info)
+				if err := it.setJobInfo(info); err != nil {
+					log.Warn(ctx, "failed to record index task result, will retry", mlog.Err(err))
+					return
+				}
 			case commonpb.IndexState_Retry, commonpb.IndexState_IndexStateNone:
 				log.Info(ctx, "query task index info successfully",
 					mlog.Int64("taskID", it.BuildID), mlog.String("result state", info.GetState().String()),
@@ -851,6 +903,35 @@ func (it *indexBuildTask) QueryTaskOnWorker(cluster session.Cluster) {
 	}
 	it.UpdateStateWithMeta(indexpb.JobState_JobStateInit, "index is not in info response")
 	// Task not found in results will be return error
+}
+
+func (it *indexBuildTask) jsonFlatTarget(ctx context.Context) (bool, error) {
+	params := it.indexMeta.GetIndexParams(it.CollectionID, it.IndexID)
+	if !indexparams.IsJSONFlatIndex(schemapb.DataType_JSON, params) {
+		return false, nil
+	}
+	var schema *schemapb.CollectionSchema
+	if it.indexMeta.getCollectionSchema != nil {
+		schema = it.indexMeta.getCollectionSchema(it.CollectionID)
+	}
+	if schema == nil {
+		if it.handler == nil {
+			return false, merr.WrapErrServiceNotReadyMsg("collection schema is not ready for index classification")
+		}
+		collection, err := it.handler.GetCollection(ctx, it.CollectionID)
+		if err != nil {
+			return false, err
+		}
+		if collection == nil || collection.Schema == nil {
+			return false, merr.WrapErrServiceNotReadyMsg("collection schema is not ready for index classification")
+		}
+		schema = collection.Schema
+	}
+	kind := classifyIndex(schema, &model.Index{FieldID: it.indexMeta.GetFieldIDByIndexID(it.CollectionID, it.IndexID), IndexParams: params})
+	if kind == indexUnknown {
+		return false, merr.WrapErrServiceNotReadyMsg("index field schema is not visible yet")
+	}
+	return kind == indexLogicalOnlyJSONFlat, nil
 }
 
 const (
@@ -898,6 +979,24 @@ func (it *indexBuildTask) abortForDroppedTarget(ctx context.Context, reason stri
 		mlog.Warn(ctx, "failed to persist aborted index task state, will retry",
 			mlog.Int64("taskID", it.BuildID), mlog.String("reason", reason), mlog.Err(err))
 	}
+}
+
+// retireJSONFlatTask cancels assigned work before removing its pending record.
+// Do not infer "never dispatched" from Unissued: retries may retain a NodeID.
+// Leave failures scheduled for retry; remove the scheduler entry only after
+// catalog deletion and in-memory cleanup succeed. Any unreported uploads are
+// reclaimed by the existing orphan-file GC, including its snapshot guards.
+func (it *indexBuildTask) retireJSONFlatTask(ctx context.Context, cluster session.Cluster) {
+	if it.NodeID != 0 {
+		if err := it.tryDropTaskOnWorker(cluster); err != nil {
+			return
+		}
+	}
+	if err := it.indexMeta.retireJSONFlatTask(ctx, it.BuildID); err != nil {
+		mlog.Warn(ctx, "failed to retire JSON flat task, will retry", mlog.FieldBuildID(it.BuildID), mlog.Err(err))
+		return
+	}
+	it.SetState(indexpb.JobState_JobStateNone, indexparams.JSONFlatIndexDeprecationReason)
 }
 
 func (it *indexBuildTask) tryDropTaskOnWorker(cluster session.Cluster) error {

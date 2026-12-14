@@ -119,6 +119,84 @@ ParseFieldIDMappingJSON(const std::string& text) {
 }
 }  // namespace
 
+namespace {
+void
+AddExternalStructBinding(ExternalStructBindings& bindings,
+                         const std::string& key,
+                         const std::string& path) {
+    const auto id = ParseCanonicalFieldID(key);
+    if (path.empty() || !bindings.field_bindings.emplace(id, path).second) {
+        ThrowInfo(milvus::ErrorCode::DataFormatBroken,
+                  "Invalid external Struct binding for field {}",
+                  id);
+    }
+}
+}  // namespace
+
+std::shared_ptr<const ExternalStructBindings>
+ReadExternalStructBindings(const milvus_storage::api::Manifest& manifest) {
+    const auto& stats = manifest.stats();
+    const auto it = stats.find(kExternalStructBindingsStatKey);
+    if (it == stats.end()) {
+        return nullptr;
+    }
+    auto bindings = std::make_shared<ExternalStructBindings>();
+    for (const auto& [key, path] : it->second.metadata) {
+        AddExternalStructBinding(*bindings, key, path);
+    }
+    return bindings;
+}
+
+std::shared_ptr<const ExternalStructBindings>
+ReadExternalStructBindings(const LoonManifest& manifest) {
+    const auto& stats = manifest.stats;
+    for (size_t i = 0; i < stats.num_stats; ++i) {
+        if (!stats.stat_keys || !stats.stat_keys[i]) {
+            ThrowInfo(milvus::ErrorCode::DataFormatBroken,
+                      "Missing manifest stat key");
+        }
+        if (std::string_view(stats.stat_keys[i]) !=
+            kExternalStructBindingsStatKey) {
+            continue;
+        }
+        if (!stats.stat_metadata_counts) {
+            ThrowInfo(milvus::ErrorCode::DataFormatBroken,
+                      "Missing Struct binding count");
+        }
+        auto bindings = std::make_shared<ExternalStructBindings>();
+        for (size_t j = 0; j < stats.stat_metadata_counts[i]; ++j) {
+            if (!stats.stat_metadata_keys || !stats.stat_metadata_values ||
+                !stats.stat_metadata_keys[i] ||
+                !stats.stat_metadata_values[i] ||
+                !stats.stat_metadata_keys[i][j] ||
+                !stats.stat_metadata_values[i][j]) {
+                ThrowInfo(milvus::ErrorCode::DataFormatBroken,
+                          "Incomplete external Struct binding");
+            }
+            AddExternalStructBinding(*bindings,
+                                     stats.stat_metadata_keys[i][j],
+                                     stats.stat_metadata_values[i][j]);
+        }
+        return bindings;
+    }
+    return nullptr;
+}
+
+bool
+IsOrdinaryExternalStructChildBound(const milvus::FieldMeta& field,
+                                   bool ordinary_child,
+                                   const ExternalStructBindings* bindings) {
+    if (!ordinary_child) {
+        return true;
+    }
+    if (!bindings) {
+        return !field.is_added_struct_sub_field();
+    }
+    const auto it = bindings->field_bindings.find(field.get_id().get());
+    return it != bindings->field_bindings.end() &&
+           it->second == field.get_external_field();
+}
+
 MilvusTableFieldIdMapping
 ParseMilvusTableFieldIdMapping(const std::string& encoded) {
     const auto parsed = ParseFieldIDMappingJSON(encoded);
@@ -500,6 +578,14 @@ MakeInternalPropertiesFromStorageConfig(CStorageConfig c_storage_config) {
         *properties_map,
         PROPERTY_FS_USE_CRC32C_CHECKSUM,
         c_storage_config.use_crc32c_checksum ? "true" : "false");
+    // Node-local, like the CRT queue sizes: job messages do not carry it.
+    milvus_storage::api::SetValue(
+        *properties_map,
+        PROPERTY_FS_AZURE_FORCE_FLAT_NAMESPACE,
+        milvus::storage::LoonFFIPropertiesSingleton::GetInstance()
+                .GetAzureForceFlatNamespace()
+            ? "true"
+            : "false");
 
     const bool is_local =
         c_storage_config.storage_type != nullptr &&
@@ -784,6 +870,9 @@ ExternalFsPropertyKey(const std::string& extfs_prefix,
 static const std::vector<const char*> kExtfsInheritedFsFields = {
     PROPERTY_FS_MAX_CONNECTIONS,
     PROPERTY_FS_S3_CRT_QUEUE_SIZES,
+    // A blocked DFS endpoint is a property of the cluster's network, so
+    // external Azure sources skip the Hierarchical Namespace check too.
+    PROPERTY_FS_AZURE_FORCE_FLAT_NAMESPACE,
 };
 
 // PropertyValueAsString renders a PropertyVariant back to the string form
@@ -1471,13 +1560,7 @@ InjectExternalSpecProperties(
         ARROW_RETURN_NOT_OK(validate_token_lifetime("GCP Bearer credentials"));
     }
 
-    // Talon's S3 broker supports target roles only for AWS. Aliyun and
-    // Tencent target roles are handled by the native filesystem in 3.0.
-    const bool native_target_role =
-        !broker_endpoint.empty() && !use_iam &&
-        (spec_cloud_provider == "aliyun" || spec_cloud_provider == "tencent");
-    const bool origin_only =
-        native_target_role || value("storage_type") == "local";
+    const bool origin_only = value("storage_type") == "local";
     for (const auto* key : {PROPERTY_FS_TALON_MODE,
                             PROPERTY_FS_TALON_OPEN_ONLY,
                             PROPERTY_FS_TALON_SMALL_READ_THRESHOLD,

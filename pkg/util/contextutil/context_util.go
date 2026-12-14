@@ -31,6 +31,18 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
+type localSnapshotRestoreKey struct{}
+
+// WithLocalSnapshotRestore carries snapshot provenance on the in-process DataCoord to RootCoord call.
+func WithLocalSnapshotRestore(ctx context.Context, local bool) context.Context {
+	return context.WithValue(ctx, localSnapshotRestoreKey{}, local)
+}
+
+func IsLocalSnapshotRestore(ctx context.Context) bool {
+	local, _ := ctx.Value(localSnapshotRestoreKey{}).(bool)
+	return local
+}
+
 type ctxTenantKey struct{}
 
 // WithTenantID creates a new context that has tenantID injected.

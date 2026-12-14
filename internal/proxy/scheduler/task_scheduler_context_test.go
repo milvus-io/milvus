@@ -75,18 +75,9 @@ func TestTaskScheduler_QueryLoopContextDoneBeforeExecution(t *testing.T) {
 		t.Run(poolName, func(t *testing.T) {
 			for _, outcome := range []string{"canceled", "deadline exceeded", "live"} {
 				t.Run(outcome, func(t *testing.T) {
-					pools := []*conc.Pool[struct{}]{conc.NewPool[struct{}](1), conc.NewPool[struct{}](1)}
-					t.Cleanup(func() {
-						for _, pool := range pools {
-							pool.Release()
-						}
-					})
-
-					// Keep the actual pools so Waiting proves Submit is blocked before cancellation.
-					nextPool := 0
+					pool := conc.NewPool[struct{}](1)
+					// Keep the actual pool so Waiting proves Submit is blocked before cancellation.
 					poolMock := mockey.MockGeneric(conc.NewPool[struct{}]).To(func(_ int, _ ...conc.PoolOption) *conc.Pool[struct{}] {
-						pool := pools[nextPool]
-						nextPool++
 						return pool
 					}).Build()
 					t.Cleanup(func() { poolMock.UnPatch() })
@@ -101,7 +92,11 @@ func TestTaskScheduler_QueryLoopContextDoneBeforeExecution(t *testing.T) {
 						sched.Close()
 					})
 					sched.wg.Add(1)
-					go sched.queryLoop()
+					lane := sched.DqQueue.BaseTaskQueue
+					if subTask {
+						lane = sched.DqQueue.subTasks
+					}
+					go sched.queryLoop(lane)
 
 					started := make(chan struct{})
 					blockingTask := &queryLoopTestTask{
@@ -133,12 +128,8 @@ func TestTaskScheduler_QueryLoopContextDoneBeforeExecution(t *testing.T) {
 					}
 					require.NoError(t, sched.DqQueue.Enqueue(task))
 
-					pool := pools[0]
-					if subTask {
-						pool = pools[1]
-					}
 					require.Eventually(t, func() bool { return pool.Waiting() == 1 }, 5*time.Second, time.Millisecond)
-					require.True(t, sched.DqQueue.utEmpty())
+					require.True(t, lane.utEmpty())
 
 					var expectedErr error
 					switch outcome {

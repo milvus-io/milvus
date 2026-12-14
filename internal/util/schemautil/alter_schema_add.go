@@ -68,6 +68,21 @@ func (p *AlterSchemaAddPlan) SubFieldName() string {
 	return strings.TrimSuffix(strings.TrimPrefix(p.Field.GetName(), p.StructPath+"["), "]")
 }
 
+// NormalizeExternalStructSubFieldMapping binds a new child to its physical parent.
+// Short child names are accepted only for ordinary external collections;
+// milvus-table requires either empty or canonical parent_ext[child].
+func NormalizeExternalStructSubFieldMapping(parent *schemapb.StructArrayFieldSchema, rawName, extField string, allowShortName bool) (string, error) {
+	parentExt := parent.GetExternalField()
+	if parentExt == "" {
+		parentExt = parent.GetName()
+	}
+	expected := typeutil.ConcatStructFieldName(parentExt, rawName)
+	if extField != "" && (!allowShortName || extField != rawName) && extField != expected {
+		return "", merr.WrapErrParameterInvalidMsg("struct %q child %q must map to %q; external_field=%q", parent.GetName(), rawName, expected, extField)
+	}
+	return expected, nil
+}
+
 func ParseAlterSchemaAddRequest(addRequest *milvuspb.AlterCollectionSchemaRequest_AddRequest) (*AlterSchemaAddPlan, error) {
 	if addRequest == nil {
 		return nil, merr.WrapErrParameterInvalidMsg("add_request is nil")
