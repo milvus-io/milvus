@@ -5002,6 +5002,71 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		assert.Contains(t, resp.GetSegmentStatuses()[0].GetReason(), "not greater than current")
 	})
 
+	t.Run("v3_measured_add_retires_fake_finished_nullable_index", func(t *testing.T) {
+		ctx := context.Background()
+		localRoot := t.TempDir()
+		paramtable.Get().Save(Params.CommonCfg.StorageType.Key, "local")
+		paramtable.Get().Save(Params.LocalStorageCfg.Path.Key, localRoot)
+		defer paramtable.Get().Reset(Params.CommonCfg.StorageType.Key)
+		defer paramtable.Get().Reset(Params.LocalStorageCfg.Path.Key)
+		base := path.Join(localRoot, "seg803")
+		manifest, err := packed.CommitManifestUpdates(base, packed.ManifestEarliest, meta.CreateStorageConfig(), &packed.ManifestUpdates{ColumnGroups: []packed.ColumnGroupEntry{{
+			Columns: []string{"101"}, Format: "parquet", Files: []packed.ColumnGroupFileEntry{{Path: path.Join(base, "_data", "base.parquet"), EndIndex: 100000}},
+		}}})
+		require.NoError(t, err)
+		m, dm, err := index.NewMemoryMetaWithIndex(t)
+		require.NoError(t, err)
+		mockBroker := broker.NewMockBroker(t)
+		mockBroker.EXPECT().DescribeCollectionInternal(mock.Anything, int64(100)).Return(&milvuspb.DescribeCollectionResponse{Status: merr.Success(), Schema: &schemapb.CollectionSchema{Version: 7, Fields: []*schemapb.FieldSchema{{FieldID: 105, Name: "v", DataType: schemapb.DataType_FloatVector, Nullable: true}}}}, nil)
+		require.NoError(t, m.AddSegment(ctx, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+			ID: 803, CollectionID: 100, State: commonpb.SegmentState_Flushed, StorageVersion: storage.StorageV3,
+			NumOfRows: 100000, ManifestPath: manifest, Stats: &datapb.Statistics{InsertBinlogCount: 1, InsertBinlogSize: 4000000, LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{{GroupId: 7, FieldIds: []int64{101}, MemorySize: 4000000}}}},
+		}}))
+		require.NoError(t, dm.IndexMeta.CreateIndex(ctx, &model.Index{CollectionID: 100, FieldID: 105, IndexID: 10, IndexName: "vec"}))
+		require.NoError(t, dm.IndexMeta.AddSegmentIndex(ctx, &model.SegmentIndex{CollectionID: 100, SegmentID: 803, IndexID: 10, BuildID: 500, IndexState: commonpb.IndexState_Finished}))
+		dataFile := path.Join(base, "_data", "vec.parquet")
+		result := fmt.Sprintf(`{"success":true,"collectionId":100,"schemaVersion":7,"statsContractVersion":1,"segments":{"803":{"rowCount":100000,
+            "ops":[{"type":"add","columns":["105"],"format":"parquet","files":[{"path":%[1]q,"endIndex":100000}]}],
+            "writeStats":{"baseVersion":1,"groups":[{"fieldIds":[105],"format":"parquet","files":[{"path":%[1]q,"endIndex":100000,"memorySize":51200000,"fields":{"105":{"nullCount":0}}}]}]}}}}`, dataFile)
+		server := newServerForCommit(t, m, mockBroker, []byte(result))
+		req := &datapb.CommitBackfillResultRequest{ResultPath: "result.json"}
+		var published string
+		for attempt := 0; attempt < 2; attempt++ {
+			resp, err := server.CommitBackfillResult(ctx, req)
+			require.NoError(t, err)
+			require.EqualValues(t, 1, resp.GetCommittedSegments(), "%v", resp.GetSegmentStatuses())
+			seg := m.GetSegment(ctx, 803)
+			require.Equal(t, map[int64]int64{105: 0}, seg.GetStats().GetNullCounts())
+			require.EqualValues(t, 55200000, seg.GetStats().GetInsertBinlogSize())
+			require.EqualValues(t, 2, seg.GetStats().GetInsertBinlogCount())
+			if attempt == 0 {
+				require.Empty(t, dm.IndexMeta.GetSegmentIndexes(100, 803))
+				published = seg.GetManifestPath()
+				require.NotEqual(t, manifest, published)
+				require.NoError(t, dm.IndexMeta.AddSegmentIndex(ctx, &model.SegmentIndex{CollectionID: 100, SegmentID: 803, IndexID: 10, BuildID: 501, IndexState: commonpb.IndexState_InProgress}))
+			} else {
+				require.Equal(t, published, seg.GetManifestPath())
+				require.Len(t, dm.IndexMeta.GetSegmentIndexes(100, 803), 1)
+			}
+		}
+		persisted, err := m.Catalog.ListSegments(ctx, 100)
+		require.NoError(t, err)
+		require.Len(t, persisted, 1)
+		require.Equal(t, published, persisted[0].GetManifestPath())
+		require.Equal(t, map[int64]int64{105: 0}, persisted[0].GetStats().GetNullCounts())
+		require.EqualValues(t, 55200000, persisted[0].GetStats().GetInsertBinlogSize())
+		require.Len(t, persisted[0].GetStats().GetLoadResource().GetColumnGroups(), 2)
+
+		conflicting := strings.Replace(result, `"nullCount":0`, `"nullCount":1`, 1)
+		server = newServerForCommit(t, m, mockBroker, []byte(conflicting))
+		resp, err := server.CommitBackfillResult(ctx, req)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, resp.GetFailedSegments())
+		require.Contains(t, resp.GetSegmentStatuses()[0].GetReason(), "replayed backfill statistics")
+		require.Equal(t, published, m.GetSegment(ctx, 803).GetManifestPath())
+		require.Equal(t, map[int64]int64{105: 0}, m.GetSegment(ctx, 803).GetStats().GetNullCounts())
+	})
+
 	// V3 entry pointing at a V3 segment that has never had a manifest written
 	// (ManifestPath == "") must be rejected at pre-validation.
 	t.Run("v3_rejected_on_empty_manifest_path", func(t *testing.T) {

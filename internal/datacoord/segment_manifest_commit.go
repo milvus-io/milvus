@@ -51,6 +51,7 @@ type SegmentManifestCommit struct {
 	Mutation           ManifestMutation
 	classifiedManifest string
 	entry              *BackfillSegment
+	applyStats         func(*meta.SegmentInfo) error
 }
 
 type preparedBackfillManifest struct {
@@ -58,6 +59,7 @@ type preparedBackfillManifest struct {
 	base          string
 	next          string
 	droppedFields map[int64]struct{}
+	applyStats    func(*meta.SegmentInfo) error
 }
 
 func staleSegmentManifestError(id int64, expected, actual string) error {
@@ -65,7 +67,7 @@ func staleSegmentManifestError(id int64, expected, actual string) error {
 }
 
 func (s *Server) prepareBackfillManifest(ctx context.Context, c SegmentManifestCommit) (preparedBackfillManifest, error) {
-	p := preparedBackfillManifest{segmentID: c.SegmentID}
+	p := preparedBackfillManifest{segmentID: c.SegmentID, applyStats: c.applyStats}
 	if err := ctx.Err(); err != nil {
 		return p, err
 	}
@@ -96,7 +98,7 @@ func (s *Server) prepareBackfillManifest(ctx context.Context, c SegmentManifestC
 			// A writer won between classification and preparation. Re-evaluate
 			// against its revision, including exact replays of a replacement.
 			var applied bool
-			updates, applied, _, err = deltaOpsToManifestUpdates(seg, base, c.entry, c.StorageConfig)
+			updates, applied, _, err = readDeltaOpsToManifestUpdates(seg, base, c.entry, c.StorageConfig)
 			if err != nil {
 				return p, err
 			}
@@ -154,6 +156,11 @@ func (s *Server) publishBackfillManifests(ctx context.Context, prepared []prepar
 			continue
 		}
 		seg := latest.Clone()
+		if p.applyStats != nil {
+			if err := p.applyStats(seg); err != nil {
+				return err
+			}
+		}
 		seg.ManifestPath = p.next
 		for id := range p.droppedFields {
 			delete(seg.TextStatsLogs, id)
