@@ -568,17 +568,6 @@ func (h *ServerHandler) ListLoadedSegments(ctx context.Context) ([]int64, error)
 // - Point-in-time restore for data rollback
 // - Collection cloning to different database/cluster
 func (h *ServerHandler) GenSnapshot(ctx context.Context, collectionID UniqueID, channelSeekPositions []*msgpb.MsgPosition) (*snapshotstorage.SnapshotData, error) {
-	return h.genSnapshot(ctx, collectionID, channelSeekPositions, "")
-}
-
-// GenSnapshotShard captures one acknowledged shard while its WAL Flush barrier
-// still excludes the suffix. SelectSegments clones a coherent metadata frontier;
-// the returned descriptors, rather than the mutable latest DataView, are retained.
-func (h *ServerHandler) GenSnapshotShard(ctx context.Context, collectionID UniqueID, position *msgpb.MsgPosition) (*snapshotstorage.SnapshotData, error) {
-	return h.genSnapshot(ctx, collectionID, []*msgpb.MsgPosition{position}, position.GetChannelName())
-}
-
-func (h *ServerHandler) genSnapshot(ctx context.Context, collectionID UniqueID, channelSeekPositions []*msgpb.MsgPosition, shard string) (*snapshotstorage.SnapshotData, error) {
 	collInfo, err := h.s.meta.GetCollectionOrNotFound(collectionID)
 	if err != nil {
 		return nil, err
@@ -612,9 +601,6 @@ func (h *ServerHandler) genSnapshot(ctx context.Context, collectionID UniqueID, 
 	segmentInfos := make([]*datapb.SegmentInfo, 0, len(candidateSegments))
 	tasks := make(map[int64]map[int64]*model.SegmentIndex, len(candidateSegments))
 	for _, candidate := range candidateSegments {
-		if shard != "" && candidate.GetInsertChannel() != shard {
-			continue
-		}
 		info, records := h.captureSnapshotSegment(ctx, collectionID, candidate.GetID(), physical)
 		if info == nil {
 			return nil, merr.WrapErrServiceNotReadyMsg("snapshot segment %d changed during capture", candidate.GetID())
@@ -661,9 +647,6 @@ func (h *ServerHandler) genSnapshot(ctx context.Context, collectionID UniqueID, 
 	for _, segInfo := range segmentInfos {
 		deltalogs, err := h.GetDeltaLogFromCompactTo(ctx, segInfo.GetID())
 		if err != nil {
-			if shard != "" {
-				return nil, err
-			}
 			mlog.Error(ctx, "get delta logs from compactTo failed when generating snapshot",
 				mlog.FieldCollectionID(collectionID),
 				mlog.Uint64("snapshotTs", snapshotTs),
@@ -698,27 +681,11 @@ func (h *ServerHandler) genSnapshot(ctx context.Context, collectionID UniqueID, 
 
 	data := &snapshotstorage.SnapshotData{
 		SnapshotInfo: &datapb.SnapshotInfo{CollectionId: collectionID, CreateTs: int64(snapshotTs), ChannelSeekPositions: channelSeekPositions},
-		// The private shard descriptor deliberately contains no collection recipe.
-		Collection: &datapb.CollectionDescription{}, Segments: segDescList,
-		SegmentIDs: segmentIDs, BuildIDs: manifestBuildIDs, IndexFilesFromManifest: h.s.indexMeta.UsesSegmentSummaries(),
+		Segments:     segDescList,
+		SegmentIDs:   segmentIDs, BuildIDs: manifestBuildIDs, IndexFilesFromManifest: h.s.indexMeta.UsesSegmentSummaries(),
 	}
-	if shard == "" {
-		populateSnapshotMetadata(data, collInfo, indexes)
-	}
+	populateSnapshotMetadata(data, collInfo, indexes)
 	return data, nil
-}
-
-// PopulateSnapshotMetadata is called under the final CChannel-ordered callback.
-// It does not read or replace the shard data frozen by AckOnce.
-func (h *ServerHandler) PopulateSnapshotMetadata(ctx context.Context, data *snapshotstorage.SnapshotData) error {
-	collectionID := data.SnapshotInfo.GetCollectionId()
-	// get coll info
-	collInfo, err := h.s.meta.GetCollectionOrNotFound(collectionID)
-	if err != nil {
-		return err
-	}
-	populateSnapshotMetadata(data, collInfo, h.s.indexMeta.GetIndexesForCollection(collectionID, ""))
-	return nil
 }
 
 func snapshotIndexInfo(idx *model.Index) *indexpb.IndexInfo {

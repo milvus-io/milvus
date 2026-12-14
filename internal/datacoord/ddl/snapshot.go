@@ -21,14 +21,12 @@ import (
 	"sort"
 
 	"github.com/cockroachdb/errors"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
-	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message/adaptor"
@@ -47,27 +45,23 @@ func (c *Callbacks) CreateSnapshotV2AckCallback(ctx context.Context, result mess
 	)
 	log.Info(ctx, "createSnapshotV2AckCallback received")
 
-	versions := make(map[string]*viewpb.DataVersion)
-	captures := make(map[string]*datapb.SnapshotShardCapture)
+	var versions map[string]*viewpb.DataVersion
+	if message.IsAckBarrier(result.Message) {
+		if header.GetSnapshotId() == 0 {
+			return merr.WrapErrDataIntegrityMsg("snapshot barrier has no ID")
+		}
+		versions = make(map[string]*viewpb.DataVersion)
+	}
 	positions := make([]*msgpb.MsgPosition, 0, len(result.Results))
 	for channel, fence := range result.Results {
 		if funcutil.IsControlChannel(channel) {
 			continue
 		}
-		if metadata := fence.AckOnceMeta; metadata != nil {
-			capture := &datapb.SnapshotShardCapture{}
-			if !metadata.MessageIs(capture) {
-				return merr.Wrapf(merr.ErrServiceUnimplemented, "unsupported Snapshot AckOnce metadata %s", metadata.GetTypeUrl())
+		if versions != nil {
+			if fence.AckDataVersion == nil {
+				return merr.WrapErrDataIntegrityMsg("snapshot shard %s has no pinned DataVersion", channel)
 			}
-			if err := metadata.UnmarshalTo(capture); err != nil {
-				return merr.WrapErrServiceInternalErr(err, "invalid Snapshot AckOnce metadata")
-			}
-			captures[channel] = capture
-		}
-		if fence.AckDataVersion != nil {
 			versions[channel] = fence.AckDataVersion
-		} else if result.Message.BroadcastHeader().DataViewCollectionID > 0 && captures[channel].GetMetadataPath() == "" {
-			return merr.WrapErrDataIntegrityMsg("snapshot shard %s has no anchored version or legacy capture", channel)
 		}
 		positions = append(positions, &msgpb.MsgPosition{
 			ChannelName: channel,
@@ -79,12 +73,9 @@ func (c *Callbacks) CreateSnapshotV2AckCallback(ctx context.Context, result mess
 	sort.Slice(positions, func(i, j int) bool { return positions[i].GetChannelName() < positions[j].GetChannelName() })
 	var snapshotID int64
 	var err error
-	if message.IsAckBarrier(result.Message) {
-		snapshotID, err = c.SnapshotManager.(*snapshot.Manager).CreateSnapshotFromCaptures(ctx, header.CollectionId,
-			header.Name, header.Description, header.CompactionProtectionSeconds, positions, header.GetSnapshotId(), captures, versions)
-	} else if header.GetSnapshotId() != 0 {
+	if header.GetSnapshotId() != 0 {
 		snapshotID, err = c.SnapshotManager.(*snapshot.Manager).CreateSnapshotWithID(ctx, header.CollectionId,
-			header.Name, header.Description, header.CompactionProtectionSeconds, positions, header.GetSnapshotId())
+			header.Name, header.Description, header.CompactionProtectionSeconds, positions, header.GetSnapshotId(), versions)
 	} else {
 		snapshotID, err = c.SnapshotManager.CreateSnapshot(ctx, header.CollectionId, header.Name, header.Description, header.CompactionProtectionSeconds, positions)
 	}
@@ -95,37 +86,6 @@ func (c *Callbacks) CreateSnapshotV2AckCallback(ctx context.Context, result mess
 
 	log.Info(ctx, "snapshot created successfully via DDL callback", mlog.Int64("snapshotID", snapshotID))
 	return nil
-}
-
-// Each business ACK freezes its local shard before SN can resume suffix Flush.
-// CChannel only establishes callback order and has no data to register.
-func (c *Callbacks) CreateSnapshotV2AckOnceCallback(ctx context.Context, result message.AckResultCreateSnapshotMessageV2) (proto.Message, error) {
-	msg := result.Message
-	header := msg.Header()
-	if !message.IsAckBarrier(result.Message) || funcutil.IsControlChannel(msg.VChannel()) {
-		return nil, nil
-	}
-	if header.GetSnapshotId() == 0 {
-		return nil, merr.WrapErrDataIntegrityMsg("captured snapshot has no ID")
-	}
-	position := &msgpb.MsgPosition{
-		ChannelName: msg.VChannel(), Timestamp: msg.TimeTick(),
-		MsgID:   adaptor.MustGetMQWrapperIDFromMessage(msg.LastConfirmedMessageID()).Serialize(),
-		WALName: commonpb.WALName(msg.LastConfirmedMessageID().WALName()),
-	}
-	capture := &datapb.SnapshotShardCapture{
-		SnapshotId: header.GetSnapshotId(), CollectionId: header.GetCollectionId(),
-		Vchannel: msg.VChannel(), LocalCut: position, SourceTimeTick: msg.TimeTick(),
-	}
-	if origin := msg.ReplicateHeader(); origin != nil {
-		capture.SourceClusterId = origin.ClusterID
-		capture.SourceTimeTick = origin.TimeTick
-	}
-	finished, err := c.SnapshotManager.(*snapshot.Manager).CaptureSnapshotShard(ctx, capture, result.AckDataVersion)
-	if err != nil {
-		return nil, err
-	}
-	return finished, nil
 }
 
 // dropSnapshotV2AckCallback handles the callback for DropSnapshot DDL message.

@@ -17,7 +17,6 @@
 package datacoord
 
 import (
-	"context"
 	"fmt"
 	"testing"
 
@@ -25,12 +24,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/snapshot"
-	"github.com/milvus-io/milvus/internal/metastore/model"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
@@ -38,43 +34,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
-
-func TestSnapshotCaptureProjectsOnlyClosedShardAndKeepsDeletes(t *testing.T) {
-	m := meta.NewEmptyTestMeta()
-	m.ChunkManager = storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
-	h := &ServerHandler{s: &Server{meta: m, domainMetas: domainMetas{indexMeta: &index.IndexMeta{}}}}
-	seedCollections(h.s, &meta.CollectionInfo{ID: 200, Schema: meta.NewTestSchema(), ShardsNum: 2, VChannelNames: []string{"v1", "v2"}, Partitions: []int64{1}, PartitionIDsByName: map[string]int64{"default": 1}})
-	for id, channel := range map[int64]string{11: "v1", 12: "v2", 13: "v1", 14: "v1"} {
-		tick := uint64(50)
-		if id == 13 {
-			tick = 150
-		}
-		info := &datapb.SegmentInfo{ID: id, CollectionID: 200, PartitionID: 1, InsertChannel: channel, State: commonpb.SegmentState_Flushed, StartPosition: &msgpb.MsgPosition{ChannelName: channel, Timestamp: tick}}
-		if id == 14 {
-			info.Level = datapb.SegmentLevel_L0
-			info.Deltalogs = []*datapb.FieldBinlog{{FieldID: 1, Binlogs: []*datapb.Binlog{{LogID: id, LogSize: 1}}}}
-		} else {
-			info.Binlogs = []*datapb.FieldBinlog{{FieldID: 1, Binlogs: []*datapb.Binlog{{LogID: id, LogSize: 1}}}}
-		}
-		m.Segments.SetSegment(id, meta.NewSegmentInfo(info))
-	}
-	indexes := mockey.Mock((*index.IndexMeta).GetIndexesForCollection).Return([]*model.Index{}).Build()
-	defer indexes.UnPatch()
-	cut := &msgpb.MsgPosition{ChannelName: "v1", Timestamp: 100}
-	data, err := h.GenSnapshotShard(context.Background(), 200, cut)
-	require.NoError(t, err)
-	var ids []int64
-	for _, s := range data.Segments {
-		ids = append(ids, s.GetSegmentId())
-	}
-	require.ElementsMatch(t, []int64{11, 14}, ids)
-	// Neither another shard nor an already visible suffix may contaminate a
-	// capture. Production's barrier additionally prevents that suffix publish.
-	deltas := mockey.Mock((*ServerHandler).GetDeltaLogFromCompactTo).Return([]*datapb.FieldBinlog(nil), merr.WrapErrServiceUnavailableMsg("delta metadata unavailable")).Build()
-	defer deltas.UnPatch()
-	_, err = h.GenSnapshotShard(t.Context(), 200, cut)
-	require.ErrorIs(t, err, merr.ErrServiceUnavailable)
-}
 
 func TestSnapshotRejectsRenameBeforeNameLock(t *testing.T) {
 	for _, move := range []bool{false, true} {
@@ -123,16 +82,35 @@ func TestSnapshotPartitionDropIsShardLocal(t *testing.T) {
 }
 
 func TestSnapshotRecipeExcludesDroppingPartitions(t *testing.T) {
-	m := meta.NewEmptyTestMeta()
-	h := &ServerHandler{s: &Server{meta: m, domainMetas: domainMetas{indexMeta: &index.IndexMeta{}}}}
 	coll := &meta.CollectionInfo{ID: 200, Schema: meta.NewTestSchema(), Partitions: []int64{1}, DroppingPartitions: []int64{2}, PartitionIDsByName: map[string]int64{"default": 1, "removed": 2}}
-	seedCollections(h.s, coll)
-	indexes := mockey.Mock((*index.IndexMeta).GetIndexesForCollection).Return([]*model.Index{}).Build()
-	defer indexes.UnPatch()
 	data := &snapshotstorage.SnapshotData{SnapshotInfo: &datapb.SnapshotInfo{CollectionId: 200}, Segments: []*datapb.SegmentDescription{{SegmentId: 9}}}
-	require.NoError(t, h.PopulateSnapshotMetadata(t.Context(), data))
+	populateSnapshotMetadata(data, coll, nil)
 	require.Equal(t, []int64{1}, data.SnapshotInfo.PartitionIds)
 	require.Equal(t, map[string]int64{"default": 1}, data.Collection.Partitions)
 	require.Len(t, coll.PartitionIDsByName, 2, "snapshot projection must not mutate shared collection metadata")
 	require.EqualValues(t, 9, data.Segments[0].GetSegmentId())
+}
+
+func TestSnapshotRejectsNonV3BeforeBroadcast(t *testing.T) {
+	h, _ := anchorFixture(t)
+	s := h.s
+	s.handler = &embeddedHandler{}
+	s.snapshotManager = snapshot.NewSnapshotManager(nil, nil, nil, nil, nil, nil, nil, nil)
+	defer mockey.Mock((*snapshot.Manager).GetSnapshot).Return(nil, merr.ErrSnapshotNotFound).Build().UnPatch()
+	defer mockey.Mock((*embeddedHandler).GetCollection).Return(s.meta.GetCollection(1), nil).Build().UnPatch()
+	defer mockey.Mock(broadcast.StartBroadcastWithResourceKeys).Return(&embeddedBroadcastAPI{}, nil).Build().UnPatch()
+	defer mockey.Mock((*embeddedBroadcastAPI).Close).Return().Build().UnPatch()
+	for _, version := range []int64{storage.StorageV1, storage.StorageV2, storage.StorageV3} {
+		base := admissionSegment(1)
+		base.StorageVersion = version
+		s.meta.Segments.SetSegment(1, base)
+		// No allocator is installed. Admission must fail before publishing the DDL.
+		status, err := s.CreateSnapshot(t.Context(), &datapb.CreateSnapshotRequest{CollectionId: 1, Name: "snap"})
+		require.NoError(t, err)
+		if version == storage.StorageV3 {
+			require.ErrorIs(t, merr.Error(status), merr.ErrServiceNotReady)
+		} else {
+			require.ErrorIs(t, merr.Error(status), merr.ErrOperationNotSupported)
+		}
+	}
 }

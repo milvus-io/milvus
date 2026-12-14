@@ -1,6 +1,7 @@
 package datacoord
 
 import (
+	"cmp"
 	"context"
 	"maps"
 	"reflect"
@@ -10,147 +11,114 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
-	"github.com/milvus-io/milvus/internal/dataview"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-type snapshotBase struct {
-	partition, manifest int64
-	cursor              uint64
-}
-
-func snapshotShardBases(view *viewpb.DataViewOfCollection, channel string) (map[int64]snapshotBase, uint64, error) {
-	for _, shard := range view.GetShards() {
-		if shard.GetVchannel() != channel {
+// Reject incompatible live inputs before writing a durable barrier. Check the
+// projection too: an unindexed replacement can still serve its retired parents.
+func (s *Server) validateSnapshotBases(ctx context.Context, collectionID int64) error {
+	hasBases := false
+	for _, seg := range s.meta.MetaStore.GetSegments(collectionID) {
+		if seg.GetLevel() == datapb.SegmentLevel_L0 || seg.GetIsImporting() || seg.GetIsFake() ||
+			seg.GetState() == commonpb.SegmentState_Importing || seg.GetState() == commonpb.SegmentState_Dropped {
 			continue
 		}
-		bases := make(map[int64]snapshotBase)
-		for _, part := range shard.GetPartitions() {
-			for i, id := range part.GetSegmentIds() {
-				bases[id] = snapshotBase{part.PartitionId, part.SegmentManifestVersions[i], part.SegmentTransformStartAfterTimeticks[i]}
-			}
+		if seg.GetStorageVersion() != storage.StorageV3 {
+			return merr.WrapErrOperationNotSupportedMsg("new snapshots require StorageV3, segment %d uses storage version %d", seg.ID, seg.StorageVersion)
 		}
-		return bases, shard.GetCompactedTransformStartAfterTimetick(), nil
+		if meta.IsFlushState(seg.State) && (seg.GetNumOfRows() > 0 || len(seg.Binlogs) > 0 || seg.ManifestPath != "") {
+			base, version, err := packed.UnmarshalManifestPath(seg.ManifestPath)
+			if err != nil || base == "" || version <= 0 {
+				return merr.WrapErrServiceNotReadyMsg("snapshot segment %d has no committed StorageV3 manifest", seg.ID)
+			}
+			hasBases = true
+		}
 	}
-	return nil, 0, merr.WrapErrDataIntegrityMsg("anchored DataView has no shard %s", channel)
-}
-
-func (h *ServerHandler) snapshotView(ctx context.Context, id int64, version *viewpb.DataVersion) (dataview.DataViewRef, error) {
-	ref, err := h.s.dataViewManager.Get(ctx, id, version)
-	if err == nil && ref == nil {
-		return nil, merr.WrapErrDataIntegrityMsg("missing DataView %v for snapshot collection %d", version, id)
+	if !hasBases {
+		return nil
 	}
-	return ref, err
-}
-
-// CaptureDataViewShard runs under the shard Flush barrier. The same SegmentMeta
-// snapshot supplies both base triples and active L0s, including L0 retirement.
-func (h *ServerHandler) CaptureDataViewShard(ctx context.Context, c *datapb.SnapshotShardCapture, version *viewpb.DataVersion) (*snapshotstorage.SnapshotData, error) {
-	ref, err := h.snapshotView(ctx, c.CollectionId, version)
+	ref, err := s.refreshImportDataView(ctx, collectionID)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer ref.Deref()
-	view := ref.DataView()
-	expected, a, err := snapshotShardBases(view, c.Vchannel)
+	for _, shard := range ref.DataView().GetShards() {
+		for _, part := range shard.Partitions {
+			for i, version := range part.SegmentManifestVersions {
+				if version <= 0 {
+					return merr.WrapErrOperationNotSupportedMsg("new snapshots require a versioned StorageV3 base, segment %d has no revision", part.SegmentIds[i])
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// GenSnapshotFromDataViews runs in AckAll order. Each shard uses its own
+// persisted local version and cut, even if other shards have since advanced.
+func (h *ServerHandler) GenSnapshotFromDataViews(ctx context.Context, collectionID int64, positions []*msgpb.MsgPosition, versions map[string]*viewpb.DataVersion) (*snapshotstorage.SnapshotData, error) {
+	coll, err := h.s.meta.GetCollectionOrNotFound(collectionID)
 	if err != nil {
 		return nil, err
 	}
-	var legacyIDs []int64
-	for id, base := range expected {
-		if base.manifest == 0 {
-			legacyIDs = append(legacyIDs, id)
-		}
+	if len(positions) == 0 || len(positions) != len(coll.VChannelNames) {
+		return nil, merr.WrapErrDataIntegrityMsg("incomplete snapshot boundaries for collection %d", collectionID)
 	}
-	var segments []*meta.SegmentInfo
-	var indexes []*model.Index
-	var tasks map[int64]map[int64]*model.SegmentIndex
-	readSegments := func() { segments = h.s.meta.SnapshotProjectionSegments(c.CollectionId) }
-	if len(legacyIDs) == 0 {
-		readSegments()
-	} else {
-		slices.Sort(legacyIDs)
-		indexes, tasks = h.s.indexMeta.CaptureSnapshotIndexes(c.CollectionId, legacyIDs, readSegments)
-	}
-	projected, err := h.s.meta.LoadableProjectionFromSegments(c.CollectionId, view, segments)
-	if err != nil {
-		return nil, err
-	}
-	current := make(map[int64]snapshotBase)
-	for _, base := range projected {
-		if base.VChannel == c.Vchannel {
-			current[base.SegmentID] = snapshotBase{base.PartitionID, base.ManifestVersion, base.TransformStartAfterTimetick}
-		}
-	}
-	if !maps.Equal(current, expected) {
-		return nil, merr.WrapErrServiceNotReadyMsg("snapshot shard %s changed after DataView reconciliation", c.Vchannel)
-	}
-	// Known limitation (#56601, Summary L0 Materializer): Mix may publish a fallback
-	// parent after an L0 was merged into its unindexed replacement and dropped.
-	// The captured parent can then omit those deletes.
-	unversioned := make(map[int64]*datapb.SegmentInfo)
-	for _, seg := range segments {
-		if seg.GetInsertChannel() != c.Vchannel {
-			continue
-		}
-		if base, ok := expected[seg.GetID()]; ok && base.manifest == 0 {
-			unversioned[seg.GetID()] = seg.SegmentInfo
-		}
-		if seg.GetLevel() != datapb.SegmentLevel_L0 || seg.GetState() == commonpb.SegmentState_Dropped ||
-			seg.GetState() == commonpb.SegmentState_Importing || seg.GetIsImporting() ||
-			len(seg.GetDeltalogs()) == 0 || meta.SegmentEffectiveTs(seg.SegmentInfo) >= c.LocalCut.Timestamp {
-			continue
-		}
-		if a > 0 && seg.GetDmlPosition() != nil && meta.SegmentEffectiveDmlTs(seg.SegmentInfo) <= a {
-			continue
-		}
-		c.L0SegmentIds = append(c.L0SegmentIds, seg.GetID())
-	}
-	slices.Sort(c.L0SegmentIds)
-	c.L0SegmentIds = slices.Compact(c.L0SegmentIds)
-	if len(unversioned) == 0 {
-		return nil, nil
-	}
-	data := &snapshotstorage.SnapshotData{SnapshotInfo: &datapb.SnapshotInfo{CollectionId: c.CollectionId, CreateTs: int64(c.LocalCut.Timestamp)}, Collection: &datapb.CollectionDescription{}}
-	definitions := snapshotIndexDefinitions(indexes)
-	for _, id := range legacyIDs {
-		if err := h.appendSnapshotBase(ctx, data, unversioned[id], 0, definitions, tasks[id]); err != nil {
+	info := &datapb.SnapshotInfo{CollectionId: collectionID, ChannelSeekPositions: positions, CreateTs: int64(positions[0].Timestamp)}
+	data := &snapshotstorage.SnapshotData{SnapshotInfo: info}
+	populateSnapshotMetadata(data, coll, h.s.indexMeta.GetIndexesForCollection(collectionID, ""))
+	for _, pos := range positions {
+		info.CreateTs = min(info.CreateTs, int64(pos.Timestamp))
+		if err := h.readSnapshotShard(ctx, data, pos, versions[pos.ChannelName]); err != nil {
 			return nil, err
 		}
 	}
+	slices.Sort(data.BuildIDs)
+	data.BuildIDs = slices.Compact(data.BuildIDs)
 	return data, nil
 }
 
-// ReadDataViewShard completes the captured file inventory from the exact local DataView.
-func (h *ServerHandler) ReadDataViewShard(ctx context.Context, c *datapb.SnapshotShardCapture, version *viewpb.DataVersion, data *snapshotstorage.SnapshotData) error {
-	ref, err := h.snapshotView(ctx, c.CollectionId, version)
+func (h *ServerHandler) readSnapshotShard(ctx context.Context, data *snapshotstorage.SnapshotData, cut *msgpb.MsgPosition, version *viewpb.DataVersion) error {
+	collectionID := data.SnapshotInfo.CollectionId
+	ref, err := h.s.dataViewManager.Get(ctx, collectionID, version)
 	if err != nil {
 		return err
+	}
+	if ref == nil {
+		return merr.WrapErrDataIntegrityMsg("missing DataView %v for snapshot collection %d", version, collectionID)
 	}
 	defer ref.Deref()
-	bases, _, err := snapshotShardBases(ref.DataView(), c.Vchannel)
-	if err != nil {
-		return err
-	}
-	for _, desc := range data.Segments {
-		base, ok := bases[desc.GetSegmentId()]
-		if !ok || base.manifest != 0 || desc.GetChannelName() != c.Vchannel || desc.GetPartitionId() != base.partition {
-			return merr.WrapErrDataIntegrityMsg("unexpected unversioned snapshot segment %d", desc.GetSegmentId())
+	for _, shard := range ref.DataView().GetShards() {
+		if shard.GetVchannel() != cut.ChannelName {
+			continue
 		}
-		delete(bases, desc.GetSegmentId())
+		if err := h.appendSnapshotBases(ctx, data, shard); err != nil {
+			return err
+		}
+		return h.appendSnapshotL0(ctx, data, cut, shard.GetCompactedTransformStartAfterTimetick())
 	}
-	if len(bases) > 0 {
-		ids := slices.Sorted(maps.Keys(bases))
-		infos := make(map[int64]*datapb.SegmentInfo, len(ids))
-		indexes, tasks := h.s.indexMeta.GetQueryViewIndexSnapshot(c.CollectionId, ids, func(id int64, readTasks func()) {
+	return merr.WrapErrDataIntegrityMsg("pinned DataView has no shard %s", cut.ChannelName)
+}
+
+func (h *ServerHandler) appendSnapshotBases(ctx context.Context, data *snapshotstorage.SnapshotData, shard *viewpb.DataViewOfShard) error {
+	collectionID := data.SnapshotInfo.CollectionId
+	for _, part := range shard.Partitions {
+		if !slices.Contains(data.SnapshotInfo.PartitionIds, part.PartitionId) && len(part.SegmentIds) > 0 {
+			return merr.WrapErrDataIntegrityMsg("snapshot shard %s references missing partition %d", shard.Vchannel, part.PartitionId)
+		}
+		infos := make(map[int64]*datapb.SegmentInfo, len(part.SegmentIds))
+		indexes, tasks := h.s.indexMeta.GetQueryViewIndexSnapshot(collectionID, part.SegmentIds, func(id int64, readTasks func()) {
 			defer h.s.meta.LockSegments(id)()
 			if seg := h.s.meta.GetSegment(ctx, id); seg != nil {
 				infos[id] = seg.SegmentInfo
@@ -158,30 +126,45 @@ func (h *ServerHandler) ReadDataViewShard(ctx context.Context, c *datapb.Snapsho
 			}
 		})
 		definitions := snapshotIndexDefinitions(indexes)
-		for _, id := range ids {
-			if bases[id].manifest == 0 {
-				return merr.WrapErrDataIntegrityMsg("missing frozen description for segment %d", id)
-			}
+		for i, id := range part.SegmentIds {
 			info := infos[id]
-			if info == nil || info.GetCollectionID() != c.CollectionId || info.GetInsertChannel() != c.Vchannel {
-				return merr.WrapErrDataIntegrityMsg("missing snapshot base %d in shard %s", id, c.Vchannel)
+			if info == nil || info.CollectionID != collectionID || info.InsertChannel != shard.Vchannel || info.PartitionID != part.PartitionId || info.Level == datapb.SegmentLevel_L0 {
+				return merr.WrapErrDataIntegrityMsg("missing snapshot base %d in shard %s partition %d", id, shard.Vchannel, part.PartitionId)
 			}
-			if err := h.appendSnapshotBase(ctx, data, info, bases[id].manifest, definitions, tasks[id]); err != nil {
+			if err := h.appendSnapshotBase(ctx, data, info, part.SegmentManifestVersions[i], definitions, tasks[id]); err != nil {
 				return err
 			}
 		}
 	}
-	for _, id := range c.L0SegmentIds {
-		seg := h.s.meta.GetSegment(ctx, id)
-		if seg == nil || seg.GetLevel() != datapb.SegmentLevel_L0 || seg.GetCollectionID() != c.CollectionId || seg.GetInsertChannel() != c.Vchannel {
-			return merr.WrapErrDataIntegrityMsg("missing frozen L0 segment %d in shard %s", id, c.Vchannel)
+	return nil
+}
+
+// The barrier splits L0 batches at the cut. A batch may overlap the pinned
+// manifest's coverage. Compaction can retire it after the ACK, while the task's
+// collection resource key keeps both its metadata and its files alive.
+func (h *ServerHandler) appendSnapshotL0(ctx context.Context, data *snapshotstorage.SnapshotData, cut *msgpb.MsgPosition, covered uint64) error {
+	segments := h.s.meta.SelectSegments(ctx, meta.WithCollection(data.SnapshotInfo.CollectionId), meta.WithChannel(cut.ChannelName), meta.SegmentFilterFunc(func(seg *meta.SegmentInfo) bool {
+		if seg.GetLevel() != datapb.SegmentLevel_L0 || len(seg.GetDeltalogs()) == 0 || seg.GetIsImporting() || seg.GetState() == commonpb.SegmentState_Importing ||
+			(seg.GetState() == commonpb.SegmentState_Dropped && !seg.GetCompacted()) {
+			return false
 		}
+		if seg.PartitionID != common.AllPartitionsID && !slices.Contains(data.SnapshotInfo.PartitionIds, seg.PartitionID) {
+			return false
+		}
+		end := meta.SegmentEffectiveDmlTs(seg.SegmentInfo)
+		return meta.SegmentEffectiveTs(seg.SegmentInfo) < cut.Timestamp && (end == 0 || end > covered)
+	}))
+	slices.SortFunc(segments, func(a, b *meta.SegmentInfo) int { return cmp.Compare(a.ID, b.ID) })
+	for _, seg := range segments {
 		info := seg.Clone().SegmentInfo
+		if meta.SegmentEffectiveDmlTs(info) > cut.Timestamp {
+			return merr.WrapErrDataIntegrityMsg("L0 segment %d spans snapshot cut %d", info.ID, cut.Timestamp)
+		}
 		if err := binlog.DecompressBinLogs(info); err != nil {
 			return err
 		}
 		data.Segments = append(data.Segments, h.snapshotDescription(info, nil, false))
-		data.SegmentIDs = append(data.SegmentIDs, id)
+		data.SegmentIDs = append(data.SegmentIDs, info.ID)
 	}
 	return nil
 }
@@ -198,18 +181,19 @@ func (h *ServerHandler) appendSnapshotBase(ctx context.Context, data *snapshotst
 	info := proto.CloneOf(segment)
 	id := info.GetID()
 	var historical []int64
-	if version > 0 {
-		base, current, err := packed.UnmarshalManifestPath(info.GetManifestPath())
-		if err != nil || current < version || base == "" {
-			return merr.WrapErrDataIntegrityMsg("invalid manifest for snapshot segment %d at revision %d", id, version)
+	if version <= 0 || info.StorageVersion != storage.StorageV3 {
+		return merr.WrapErrDataIntegrityMsg("snapshot segment %d requires a committed StorageV3 revision", id)
+	}
+	base, current, err := packed.UnmarshalManifestPath(info.GetManifestPath())
+	if err != nil || current < version || base == "" {
+		return merr.WrapErrDataIntegrityMsg("invalid manifest for snapshot segment %d at revision %d", id, version)
+	}
+	if current > version {
+		historical, err = h.rewindSnapshotBase(ctx, info, packed.MarshalManifestPath(base, version), definitions, tasks)
+		if err != nil {
+			return err
 		}
-		if current > version {
-			historical, err = h.rewindSnapshotBase(ctx, info, packed.MarshalManifestPath(base, version), definitions, tasks)
-			if err != nil {
-				return err
-			}
-			data.IndexFilesFromManifest = true
-		}
+		data.IndexFilesFromManifest = true
 	}
 	files, builds, err := collectSnapshotIndexSummaries(info, definitions, tasks, h.s.meta.ChunkManager.RootPath())
 	if err != nil {
@@ -223,9 +207,6 @@ func (h *ServerHandler) appendSnapshotBase(ctx context.Context, data *snapshotst
 	data.BuildIDs = append(data.BuildIDs, historical...)
 	data.BuildIDs = append(data.BuildIDs, builds...)
 	data.SegmentIDs = append(data.SegmentIDs, id)
-	if info.ManifestPath != "" {
-		data.StorageManifests = append(data.StorageManifests, &datapb.StorageV2SegmentManifest{SegmentId: id, Manifest: info.ManifestPath})
-	}
 	return nil
 }
 

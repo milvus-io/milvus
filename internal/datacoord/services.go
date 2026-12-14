@@ -2381,6 +2381,10 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *datapb.CreateSnapshotR
 		return merr.Status(err), nil
 	}
 
+	if err := s.validateSnapshotBases(ctx, req.GetCollectionId()); err != nil {
+		return merr.Status(err), nil
+	}
+
 	// Business-channel Acks prove L1/L0 persistence through each snapshot fence.
 	// Broadcast CreateSnapshot message via DDL framework
 	// Replicas replay the same snapshot identity; allocation cannot happen in

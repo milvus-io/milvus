@@ -10,6 +10,12 @@ contracts. QueryView placement, SegmentMeta, Balancer, snapshot I/O and physical
 Segment GC have separate owners; the publication and retention interfaces
 between those owners are described below.
 
+Unfinished BARRIER broadcasts retain exact DataView references per business shard.
+CreateSnapshot pins the reconciled DataVersion per business VChannel until
+AckAll succeeds. Recovery re-pins before version GC. AckAll selects StorageV3
+bases at their pinned manifest revisions and uses the shard's compacted
+transform frontier to include overlapping L0 deletes. See [Snapshot selection](../wal/snapshot.md).
+
 ## Model
 
 Every snapshot also carries its supported read `SchemaVersion`. The explicit
