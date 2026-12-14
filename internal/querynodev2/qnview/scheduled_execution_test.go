@@ -35,6 +35,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/sqscheduler/schedulertest"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	framework "github.com/milvus-io/milvus/internal/views/viewquery"
+	"github.com/milvus-io/milvus/internal/views/viewquery/viewquerytest"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -57,6 +58,26 @@ func (s nativeReadable) ID() int64                        { return s.read.ID() }
 func (s nativeReadable) VChannel() string                 { return "v1" }
 func (s nativeReadable) Collection() *segments.Collection { return s.collection }
 func (s nativeReadable) QuerySegment() segments.Segment   { return s.read }
+
+type physicalScan struct{ segment, nq int64 }
+
+type observedSearchSegment struct {
+	segments.Segment
+	before func(physicalScan) error
+}
+
+func (s observedSearchSegment) Search(ctx context.Context, req *segments.SearchRequest) (*segments.SearchResult, error) {
+	if err := s.before(physicalScan{s.ID(), req.GetNumOfQuery()}); err != nil {
+		return nil, err
+	}
+	return s.Segment.Search(ctx, req)
+}
+
+func observeScans(reads *sqscheduler.PinnedSegments, before func(physicalScan) error) {
+	for i, seg := range reads.Segments {
+		reads.Segments[i].Segment = observedSearchSegment{Segment: seg.Segment, before: before}
+	}
+}
 
 type gatedSearchSegment struct {
 	segments.Segment
@@ -656,18 +677,23 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 		require.NoError(t, receive(t, done))
 		require.EqualValues(t, 1, plans.Load())
 	})
+	// The fixture has one execution slot, so callbacks record scans in dispatch order.
+	searchObserved := func(ctx context.Context, v float32, reverse bool, before func(physicalScan) error) (*internalpb.SearchResults, error) {
+		pair := []qnview.SealedSegmentHandle{handles[0], handles[1]}
+		if reverse {
+			pair[0], pair[1] = pair[1], pair[0]
+		}
+		reads := pinnedSealedReads(pair, mvcc.GetTransformingTimetick(), true)
+		observeScans(reads, before)
+		return viewquerytest.Search(ctx, scheduler, reads, &querypb.SearchRequest{Req: schedulertest.FloatANN(t, v)}, mvcc)
+	}
 	t.Run("one combined scan for each physical segment", func(t *testing.T) {
 		plans := trackPlans(t)
-
-		var origin func(context.Context, *segments.SearchRequest, []segments.Segment) ([]*segments.SearchResult, error)
-		var scans atomic.Int64
-		scan := mockey.Mock(segments.SearchSelectedSegments).Origin(&origin).To(func(ctx context.Context, req *segments.SearchRequest, selected []segments.Segment) ([]*segments.SearchResult, error) {
-			if req.GetNumOfQuery() == 2 && len(selected) == 1 {
-				scans.Add(1)
-			}
-			return origin(ctx, req, selected)
-		}).Build()
-		defer scan.UnPatch()
+		var scans []physicalScan
+		record := func(scan physicalScan) error {
+			scans = append(scans, scan)
+			return nil
+		}
 		release := make(chan struct{})
 		started := make(chan int, 1)
 		block := blockQuery(t, started, release)
@@ -679,7 +705,7 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 		var out [2]chan reply
 		for i := range out {
 			out[i] = make(chan reply, 1)
-			go func() { r, e := search(t.Context(), float32(i+1), i == 1); out[i] <- reply{r, e} }()
+			go func() { r, e := searchObserved(t.Context(), float32(i+1), i == 1, record); out[i] <- reply{r, e} }()
 			awaitDepth(t, 2*(i+1))
 		}
 		close(release)
@@ -694,7 +720,7 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 			require.Equal(t, map[string]uint64{"v1": 2}, got.result.GetChannelsMvcc())
 		}
 		require.EqualValues(t, 2, plans.Load())
-		require.EqualValues(t, 2, scans.Load())
+		require.Equal(t, []physicalScan{{1, 2}, {2, 2}}, scans)
 		require.Zero(t, borrows.Load())
 	})
 	for _, tc := range []struct {
@@ -786,14 +812,44 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 		defer resume()
 		block := blockQuery(t, started, gate)
 		receive(t, started)
-		var origin func(context.Context, *segments.SearchRequest, []segments.Segment) ([]*segments.SearchResult, error)
-		type physical struct{ segment, nq int64 }
-		var scans []physical // fixture has one execution slot
-		patch := mockey.Mock(segments.SearchSelectedSegments).Origin(&origin).To(func(ctx context.Context, req *segments.SearchRequest, segs []segments.Segment) ([]*segments.SearchResult, error) {
-			scans = append(scans, physical{segs[0].ID(), req.GetNumOfQuery()})
-			return origin(ctx, req, segs)
-		}).Build()
-		defer patch.UnPatch()
+		var scans []physicalScan
+		run := func(in []sealedSearchInput) (*internalpb.SearchResults, error) {
+			begin, err := scheduler.BeginSQ(t.Context(), sqscheduler.SQInput[sqscheduler.SQMeta]{Payload: sqscheduler.SQMeta{Operation: "search"}})
+			if err != nil {
+				return nil, err
+			}
+			h := begin.Payload
+			defer h.Close()
+			selected := make([]qnview.SealedSegmentHandle, len(in))
+			for i := range in {
+				selected[i] = in[i].Handle
+			}
+			reads := pinnedSealedReads(selected, mvcc.GetTransformingTimetick(), true)
+			req := in[0].Request
+			req.MvccTimestamp = reads.ReadTimestamp
+			plan := &querypb.SearchRequest{Req: req, SegmentIDs: reads.IDs(), DmlChannels: []string{reads.VChannel}, Scope: reads.Scope}
+			// Read usage needs concrete segments. Observe the same pinned reads after metering.
+			prepared, err := execution.PrepareViewSearch(h.Context(), collection, plan, reads.Selected(), scheduler.NodeID())
+			if err != nil {
+				reads.Release()
+				return nil, err
+			}
+			observeScans(reads, func(scan physicalScan) error {
+				scans = append(scans, scan)
+				return nil
+			})
+			future, err := h.SubmitSearches([]sqscheduler.SearchSegmentsInput{{Reads: reads, Plan: plan, Prepared: prepared}}, false)
+			reads.Release()
+			if err != nil {
+				prepared.Release()
+				return nil, err
+			}
+			out, err := future.Await()
+			if err != nil {
+				return nil, err
+			}
+			return out.Payload[0], nil
+		}
 		type reply struct {
 			value *internalpb.SearchResults
 			err   error
@@ -802,7 +858,7 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 		depth := 0
 		for i := range selections {
 			replies[i] = make(chan reply, 1)
-			go func() { v, err := s.Search(t.Context(), selections[i]); replies[i] <- reply{v, err} }()
+			go func() { v, err := run(selections[i]); replies[i] <- reply{v, err} }()
 			depth += len(selections[i])
 			awaitDepth(t, depth)
 		}
@@ -816,7 +872,7 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 			require.NoError(t, err)
 			require.True(t, proto.Equal(expected[i], out[0]), "group %d: %v vs %v", i, expected[i], out[0])
 		}
-		require.Equal(t, []physical{{1, 4}, {2, 2}, {3, 4}}, scans)
+		require.Equal(t, []physicalScan{{1, 4}, {2, 2}, {3, 4}}, scans)
 		require.Zero(t, borrows.Load())
 	})
 	t.Run("cancel a queued member before batching", func(t *testing.T) {
@@ -914,19 +970,18 @@ func TestSQSchedulerNativeSearchAndQuery(t *testing.T) {
 	})
 
 	t.Run("discard partial native results on view failure", func(t *testing.T) {
-		var origin func(context.Context, *segments.SearchRequest, []segments.Segment) ([]*segments.SearchResult, error)
 		cause := viewerror.NewViewInvalidated("view replaced after first segment")
-		scan := mockey.Mock(segments.SearchSelectedSegments).Origin(&origin).To(func(ctx context.Context, req *segments.SearchRequest, selected []segments.Segment) ([]*segments.SearchResult, error) {
-			if selected[0].ID() == 2 {
-				return nil, cause
+		var scans []physicalScan
+		got, err := searchObserved(t.Context(), 1, false, func(scan physicalScan) error {
+			scans = append(scans, scan)
+			if scan.segment == 2 {
+				return cause
 			}
-			return origin(ctx, req, selected)
-		}).Build()
-		defer scan.UnPatch()
-		got, err := search(t.Context(), 1, false)
+			return nil
+		})
 		require.Same(t, cause, err)
 		require.Nil(t, got)
-		require.Equal(t, 2, scan.Times())
+		require.Equal(t, []physicalScan{{1, 1}, {2, 1}}, scans)
 	})
 
 	t.Run("retry the shard across the QN RPC", func(t *testing.T) {
