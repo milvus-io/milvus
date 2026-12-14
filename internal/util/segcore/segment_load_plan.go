@@ -110,6 +110,7 @@ func prepareSegmentLoadPlan(ctx context.Context, segment CSegment, scope *Reopen
 	options := loadresource.DefaultSegmentLoadingEstimateOptions()
 	var estimate C.CSegmentLoadEstimate
 	status := C.EstimatePreparedSegmentLoad(plan.handle, C.CSegmentLoadEstimateOptions{
+		external_raw_data_factor:  C.double(options.ExternalRawDataFactor),
 		string_json_memory_factor: C.double(options.StringJSONMemoryFactor),
 		text_index_expansion:      C.double(options.TextIndexExpansionFactor),
 		json_stats_expansion:      C.double(options.JSONKeyStatsExpansionFactor),

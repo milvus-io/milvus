@@ -1929,71 +1929,6 @@ func TestSeparateLoadInfoV2_MixedExternalAndNormalFields(t *testing.T) {
 	assert.Len(t, loadInfo.IndexInfos, 2)
 }
 
-// ExternalSegmentEstimateSuite tests resource estimation for external table segments
-// with fake binlogs (pre-computed MemorySize from DataNode Take sampling).
-type ExternalSegmentEstimateSuite struct {
-	suite.Suite
-	schema *schemapb.CollectionSchema
-}
-
-func (suite *ExternalSegmentEstimateSuite) SetupSuite() {
-	paramtable.Init()
-	suite.schema = &schemapb.CollectionSchema{
-		Name:           "test_external_estimate",
-		ExternalSource: "s3://bucket/data/",
-		ExternalSpec:   `{"format":"parquet"}`,
-		Fields: []*schemapb.FieldSchema{
-			{FieldID: 100, Name: "__virtual_pk__", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
-			{FieldID: 101, Name: "text", DataType: schemapb.DataType_VarChar, ExternalField: "text_col"},
-			{
-				FieldID: 102, Name: "vec", DataType: schemapb.DataType_FloatVector, ExternalField: "vec_col",
-				TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}},
-			},
-		},
-	}
-}
-
-func (suite *ExternalSegmentEstimateSuite) externalLoadInfo(numRows int64, memorySize int64) *querypb.SegmentLoadInfo {
-	return &querypb.SegmentLoadInfo{
-		SegmentID:      1,
-		CollectionID:   100,
-		NumOfRows:      numRows,
-		StorageVersion: storage.StorageV3,
-		ManifestPath:   `{"ver":1,"base_path":"external/100/segments/1"}`,
-		BinlogPaths: []*datapb.FieldBinlog{
-			{
-				FieldID:     0, // DefaultShortColumnGroupID
-				ChildFields: []int64{100, 101, 102},
-				Binlogs: []*datapb.Binlog{
-					{LogID: 1, EntriesNum: numRows, MemorySize: memorySize, LogSize: memorySize},
-				},
-			},
-		},
-	}
-}
-
-func (suite *ExternalSegmentEstimateSuite) TestExternalRawDataFactor() {
-	info := suite.externalLoadInfo(1000, 100000)
-	cfg := &paramtable.Get().QueryNodeCfg
-	for _, tc := range []struct {
-		factor, tiered string
-		want           uint64
-	}{
-		{"1.5", "false", 50000}, {"2", "true", 0}, {"0.8", "false", 0},
-	} {
-		suite.Run(tc.factor, func() {
-			factor := cfg.ExternalCollectionRawDataFactor.SwapTempValue(tc.factor)
-			defer cfg.ExternalCollectionRawDataFactor.SwapTempValue(factor)
-			tiered := cfg.TieredEvictionEnabled.SwapTempValue(tc.tiered)
-			defer cfg.TieredEvictionEnabled.SwapTempValue(tiered)
-			usage := loadresource.EstimateAncillaryLoadingResource(suite.schema, info)
-			suite.Equal(tc.want, usage.MemoryBytes)
-			suite.Zero(usage.DiskBytes)
-			suite.Zero(info.EstimatedBytesPerRow)
-		})
-	}
-}
-
 func TestGpuIndexRequiresGpuLoadOverride(t *testing.T) {
 	params := paramtable.Get()
 	autoIndexKey := params.AutoIndexConfig.Enable.Key
@@ -2221,7 +2156,6 @@ func TestSegmentLoader(t *testing.T) {
 	suite.Run(t, &SegmentLoaderSuite{})
 	suite.Run(t, &SegmentLoaderDetailSuite{})
 	suite.Run(t, &SegmentLoaderTextIndexEstimateSuite{})
-	suite.Run(t, &ExternalSegmentEstimateSuite{})
 }
 
 func TestResolveSegmentEstimateLogs(t *testing.T) {

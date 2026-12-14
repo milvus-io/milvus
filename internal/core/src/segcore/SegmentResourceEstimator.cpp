@@ -584,6 +584,9 @@ struct EstimateOptions {
     bool mmap_vector;
     bool prefer_field_data;
     double string_json_memory_factor;
+    double external_raw_data_factor{1};
+    bool external_heap{false};
+    bool external_mmap{false};
 };
 
 Usage
@@ -675,6 +678,7 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
     const int reader_count =
         input.fields_size() - static_cast<int>(default_cell_bytes.size());
     uint64_t default_scratch = 0;
+    uint64_t external_bytes = 0;
     for (int i = 0; i < input.fields_size(); ++i) {
         const auto& group = input.fields(i);
         uint64_t bytes = 0;
@@ -790,7 +794,7 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                 : (has_mmap_setting ? mmap_enabled
                                     : (has_vector ? options.mmap_vector
                                                   : options.mmap_scalar));
-        const bool external = input.external_collection();
+        const bool external = input.external_collection() && i < reader_count;
         const auto factor = external ? 2.0 : options.string_json_memory_factor;
         const bool expand =
             has_string_or_json && factor > 1 && std::isfinite(factor);
@@ -818,19 +822,26 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                 resident = SaturatingAdd(resident, persistent_bytes);
             }
         }
-        if (mmap) {
+        // A segment-wide sample cannot apportion bytes across heap and mmap
+        // projections. Reserve both when both modes actually read data.
+        const bool planned =
+            external && (options.external_heap || options.external_mmap);
+        const bool disk = planned ? options.external_mmap : mmap;
+        const bool heap =
+            planned ? options.external_heap : (!mmap || unknown_group_fields);
+        if (disk) {
             usage.mmap_field_count = SaturatingAdd(usage.mmap_field_count, 1u);
         }
         // Stateless estimates include eventual residency. A prepared diff
         // must not count deferred external payload as a new allocation.
         const bool deferred = external && input.external_lazy_load();
         if (!deferred || profile == nullptr) {
-            if (mmap) {
+            if (disk) {
                 usage.final_disk_bytes =
                     SaturatingAdd(usage.final_disk_bytes, persistent_bytes);
             }
             // Unknown groups may also contain heap fields.
-            if (!mmap || unknown_group_fields) {
+            if (heap) {
                 usage.final_memory_bytes =
                     SaturatingAdd(usage.final_memory_bytes, resident);
             }
@@ -838,11 +849,11 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
         if (deferred || !profile) {
             continue;
         }
-        if (mmap) {
+        if (disk) {
             result.max_disk_bytes =
                 SaturatingAdd(result.max_disk_bytes, persistent_bytes);
         }
-        if (!mmap || unknown_group_fields) {
+        if (heap) {
             result.max_memory_bytes =
                 SaturatingAdd(result.max_memory_bytes, resident);
         }
@@ -856,7 +867,11 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                               mmap && cell != 0 ? limits.writer_buffer : 0));
             continue;
         }
-        if (external || bytes == 0) {
+        if (external) {
+            external_bytes = SaturatingAdd(external_bytes, bytes);
+            continue;
+        }
+        if (bytes == 0) {
             continue;
         }
         const auto version = input.storage_version();
@@ -949,6 +964,13 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
     profile->private_overhead = {
         private_memory - usage.final_memory_bytes,
         result.max_disk_bytes - usage.final_disk_bytes};
+    // The sample is the unexpanded payload, even for mmap and string groups.
+    if (external_bytes && options.external_raw_data_factor > 1 &&
+        std::isfinite(options.external_raw_data_factor)) {
+        profile->private_overhead.memory_bytes = SaturatingAdd(
+            profile->private_overhead.memory_bytes,
+            ExpandBytes(external_bytes, options.external_raw_data_factor - 1));
+    }
     profile->shared_overhead = {result.read_scratch, 0};
     return usage;
 }
@@ -1046,14 +1068,24 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
     input.set_has_manifest(target.HasManifestPath());
     // External size samples describe the whole segment. Charge them unless
     // every physical projection can defer reading its payload.
-    input.set_external_lazy_load(
-        diff.load_external_manifest && diff.column_groups_to_load.empty() &&
-        !diff.column_groups_to_lazyload.empty() &&
-        std::all_of(diff.column_groups_to_lazyload.begin(),
-                    diff.column_groups_to_lazyload.end(),
-                    [&](const auto& group) {
-                        return diff.deferred_column_groups.contains(group);
-                    }));
+    EstimateOptions estimate_options{scalar_mmap,
+                                     vector_mmap,
+                                     /*prefer_field_data=*/true,
+                                     options.string_json_memory_factor,
+                                     options.external_raw_data_factor};
+    if (diff.load_external_manifest) {
+        bool reads = false;
+        for (const auto& [key, policy] : diff.column_group_policies) {
+            const auto& [group, ids, eager] = key;
+            if (!eager && diff.deferred_column_groups.contains({group, ids})) {
+                continue;
+            }
+            reads = true;
+            estimate_options.external_heap |= !policy.fields.enable_mmap;
+            estimate_options.external_mmap |= policy.fields.enable_mmap;
+        }
+        input.set_external_lazy_load(!reads);
+    }
     // Use the captured layout, not a later Go collection schema snapshot.
     auto* schema = input.mutable_schema();
     schema->mutable_fields()->Reserve(fields->get_field_ids().size());
@@ -1353,11 +1385,42 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
     if (diff.load_external_manifest) {
         projection_sources.clear();
         input.clear_fields();
+        // Compacted external metadata can retain just the sampled row width.
+        auto add_projection = [&](auto* group) {
+            for (const auto* groups : {&diff.column_groups_to_load,
+                                       &diff.column_groups_to_lazyload,
+                                       &diff.column_groups_to_replace,
+                                       &diff.column_groups_to_lazyreplace}) {
+                for (const auto& entry : *groups) {
+                    if (!diff.deferred_column_groups.contains(entry)) {
+                        for (auto id : entry.second) {
+                            group->add_child_fields(id.get());
+                        }
+                    }
+                }
+            }
+        };
+        if (supplied.empty() && !input.external_lazy_load() &&
+            target.GetEstimatedBytesPerRow() > 0) {
+            auto* group = input.add_fields();
+            add_projection(group);
+            auto* log = group->add_binlogs();
+            log->set_entries_num(target.GetNumOfRows());
+            const auto bytes = SaturatingMultiply(
+                Nonnegative(target.GetNumOfRows()),
+                Nonnegative(target.GetEstimatedBytesPerRow()));
+            log->set_memory_size(
+                std::min<uint64_t>(bytes, std::numeric_limits<int64_t>::max()));
+        }
         input.mutable_fields()->Reserve(supplied.size());
         for (const auto& source : supplied) {
             auto* group = input.add_fields();
             group->set_fieldid(source.fieldid());
             *group->mutable_child_fields() = source.child_fields();
+            if (source.child_fields().empty() &&
+                !fields->has_field(FieldId(source.fieldid()))) {
+                add_projection(group);
+            }
             append_sizes(*group, source);
         }
     }
@@ -1438,10 +1501,7 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
     auto& result = profile.resources;
     // The diff already selected raw projections, including raw-capable indexes.
     result = EstimateSegment(input,
-                             {scalar_mmap,
-                              vector_mmap,
-                              /*prefer_field_data=*/true,
-                              options.string_json_memory_factor},
+                             estimate_options,
                              GetRuntimeLimits(input.storage_version()),
                              &profile.profile,
                              &projection_sources,
@@ -1495,7 +1555,8 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
         result.mmap_field_count =
             SaturatingAdd(result.mmap_field_count,
                           unknown_mmap_count - (aggregated_mmap ? 1u : 0u));
-        if (unknown_heap && unknown_mmap_count != 0) {
+        if (unknown_heap && unknown_mmap_count != 0 &&
+            !input.external_lazy_load()) {
             // The aggregated projection accounts for one storage mode; unknown
             // mixed projections need the same byte allowance in the other mode.
             if (aggregated_mmap) {

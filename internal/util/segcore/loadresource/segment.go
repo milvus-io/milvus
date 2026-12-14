@@ -22,7 +22,6 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
-	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -72,11 +71,9 @@ type SegmentLoadingEstimateOptions struct {
 	TextIndexExpansionFactor           float64
 	TieredEvictionEnabled              bool
 	PreferFieldDataWhenIndexHasRawData bool
-	EnableInterimSegmentIndex          bool
 	TempSegmentIndexFactor             float64
 	StringJSONMemoryFactor             float64
 	ExternalRawDataFactor              float64
-	GrowingMmapEnabled                 bool
 }
 
 func DefaultSegmentLoadingEstimateOptions() SegmentLoadingEstimateOptions {
@@ -89,11 +86,9 @@ func DefaultSegmentLoadingEstimateOptions() SegmentLoadingEstimateOptions {
 		TextIndexExpansionFactor:           queryNodeCfg.TextIndexExpansionFactor.GetAsFloat(),
 		TieredEvictionEnabled:              queryNodeCfg.TieredEvictionEnabled.GetAsBool(),
 		PreferFieldDataWhenIndexHasRawData: queryNodeCfg.PreferFieldDataWhenIndexHasRawData.GetAsBool(),
-		EnableInterimSegmentIndex:          queryNodeCfg.EnableInterminSegmentIndex.GetAsBool(),
 		TempSegmentIndexFactor:             queryNodeCfg.InterimIndexMemExpandRate.GetAsFloat(),
 		StringJSONMemoryFactor:             queryNodeCfg.StringJSONMemoryFactor.GetAsFloat(),
 		ExternalRawDataFactor:              queryNodeCfg.ExternalCollectionRawDataFactor.GetAsFloat(),
-		GrowingMmapEnabled:                 queryNodeCfg.GrowingMmapEnabled.GetAsBool(),
 	}
 }
 
@@ -223,7 +218,7 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 // EstimateAncillaryLoadingResource covers the first of two reservation stages
 // for QV sealed segment loads.
 //
-//  1. Go reserves the external collection loading margin, stats logs, delta logs
+//  1. Go reserves stats logs, delta logs
 //     and struct array offsets once for the entire physical preparation.
 //  2. For each prepared LoadPlan, EstimateLoadDiffResources in
 //     SegmentResourceEstimator.cpp estimates raw fields, indexes, timestamps,
@@ -237,16 +232,7 @@ func EstimateAncillaryLoadingResource(schema *schemapb.CollectionSchema, info *q
 
 func estimateAncillaryLoadingResource(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, options SegmentLoadingEstimateOptions) SegmentResourceUsage {
 	var usage SegmentResourceUsage
-	binlogs, deltalogs := ResolveSegmentEstimateLogs(schema, loadInfo)
-	if typeutil.IsExternalCollection(schema) && loadInfo.GetNumOfRows() > 0 {
-		var fakeBinlogMemSize uint64
-		for _, fb := range binlogs {
-			fakeBinlogMemSize = addPreparedLoadBytes(fakeBinlogMemSize, loadingFieldBinlogMemorySize(fb))
-		}
-		if !externalRawDataLoadingCanBeSkipped(schema, loadInfo, options) && !options.TieredEvictionEnabled && options.ExternalRawDataFactor > 1 {
-			usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, scaleLoadBytes(float64(fakeBinlogMemSize), options.ExternalRawDataFactor-1))
-		}
-	}
+	_, deltalogs := ResolveSegmentEstimateLogs(schema, loadInfo)
 	// Stats and deletes are not managed by the evictable caching layer.
 	for _, fieldBinlog := range loadInfo.GetStatslogs() {
 		usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, loadingFieldBinlogMemorySize(fieldBinlog))
@@ -299,93 +285,6 @@ func (options SegmentFinalEstimateOptions) normalized() SegmentFinalEstimateOpti
 		options.TieredEvictableDiskCacheRatio = 1
 	}
 	return options
-}
-
-func supportInterimIndexDataTypeForLoading(dataType schemapb.DataType) bool {
-	return dataType == schemapb.DataType_FloatVector ||
-		dataType == schemapb.DataType_SparseFloatVector ||
-		dataType == schemapb.DataType_Float16Vector ||
-		dataType == schemapb.DataType_BFloat16Vector
-}
-
-// canSkipExternalRawDataLoading reports whether the loading estimate can omit
-// source raw-data memory. It accounts for warmup and mandatory load-time reads.
-// Keep this conservative check aligned with ChunkedSegmentSealedImpl's
-// resolve_field_data_warmup_policy, CanUseLazyManifestField, Struct offset loading,
-// and generate_interim_index. Unlike segcore, this estimate does not have the full
-// runtime index state: it retains the budget when interim preparation is possible,
-// even if segcore's additional index metadata checks ultimately skip that work.
-func canSkipExternalRawDataLoading(schema *schemapb.CollectionSchema, indexedFields map[int64]struct{}, textStats map[int64]*datapb.TextIndexStats, options SegmentLoadingEstimateOptions) bool {
-	// Struct offsets read a child column before segment publication, even with warmup disabled.
-	if len(schema.GetStructArrayFields()) > 0 {
-		return false
-	}
-	resolver := typeutil.NewStorageColumnResolver(schema)
-	for _, field := range schema.GetFields() {
-		if !resolver.IsSourceDataField(field) {
-			continue
-		}
-		// Local text-index creation reads the source column regardless of warmup.
-		if _, hasTextIndex := textStats[field.GetFieldID()]; !hasTextIndex && typeutil.IsTextMatchEnabled(field) {
-			return false
-		}
-		// Geometry cache construction reads the source column regardless of warmup.
-		if field.GetDataType() == schemapb.DataType_Geometry && paramtable.Get().QueryNodeCfg.EnableGeometryCache.GetAsBool() {
-			return false
-		}
-		if resolver.IsMilvusTable() && field.GetIsPrimaryKey() {
-			// Real-PK milvus-table segments always load the source PK column and
-			// source insert timestamps eagerly so source deltas preserve
-			// delete/reinsert ordering.
-			return false
-		}
-		policy := getFieldWarmupPolicyForLoading(schema, field)
-		if _, hasIndex := indexedFields[field.GetFieldID()]; typeutil.IsVectorType(field.GetDataType()) && !hasIndex {
-			// Interim preparation can read raw vectors even when warmup is disabled.
-			if options.EnableInterimSegmentIndex && !options.GrowingMmapEnabled && supportInterimIndexDataTypeForLoading(field.GetDataType()) {
-				return false
-			}
-			// Without a usable index, segcore warms raw vectors as the search index.
-			var exist bool
-			policy, exist = common.GetWarmupPolicyByKey(common.WarmupVectorIndexKey, schema.GetProperties()...)
-			if !exist {
-				policy = paramtable.Get().QueryNodeCfg.TieredWarmupVectorIndex.GetValue()
-			}
-		}
-		if policy != common.WarmupDisable {
-			return false
-		}
-	}
-	return true
-}
-
-// Resolve usable indexes before deciding whether external raw reads are optional.
-func externalRawDataLoadingCanBeSkipped(schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, options SegmentLoadingEstimateOptions) bool {
-	indexedFields := make(map[int64]struct{}, len(info.GetIndexInfos()))
-	for _, index := range info.GetIndexInfos() {
-		if hasIndexArtifact(index) {
-			indexedFields[index.GetFieldID()] = struct{}{}
-		}
-	}
-	return canSkipExternalRawDataLoading(schema, indexedFields, info.GetTextStatsLogs(), options)
-}
-
-func getFieldWarmupPolicyForLoading(schema *schemapb.CollectionSchema, field *schemapb.FieldSchema) string {
-	policy, exist := common.GetWarmupPolicy(field.GetTypeParams()...)
-	if exist {
-		return policy
-	}
-	key := common.WarmupScalarFieldKey
-	if typeutil.IsVectorType(field.GetDataType()) {
-		key = common.WarmupVectorFieldKey
-	}
-	if policy, exist := common.GetWarmupPolicyByKey(key, schema.GetProperties()...); exist {
-		return policy
-	}
-	if typeutil.IsVectorType(field.GetDataType()) {
-		return paramtable.Get().QueryNodeCfg.TieredWarmupVectorField.GetValue()
-	}
-	return paramtable.Get().QueryNodeCfg.TieredWarmupScalarField.GetValue()
 }
 
 func fieldBinlogMemorySize(fieldBinlog *datapb.FieldBinlog) int64 {

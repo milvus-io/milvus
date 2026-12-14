@@ -43,6 +43,7 @@ typedef struct {
     double text_index_expansion;
     double json_stats_expansion;
     double string_json_memory_factor;
+    double external_raw_data_factor;
 } CSegmentLoadEstimateOptions;
 
 CStatus

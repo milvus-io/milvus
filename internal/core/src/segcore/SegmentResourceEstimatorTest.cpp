@@ -2011,6 +2011,57 @@ TEST_F(SegmentResourceEstimatorTest, StringJSONMemoryFactor) {
     EXPECT_EQ(EstimateSegmentResources(request, 1.5)[0].final_disk_bytes, 1000);
 }
 
+TEST_F(SegmentResourceEstimatorTest, ExternalMarginRequiresRawRead) {
+    auto schema = std::make_shared<Schema>();
+    schema->set_external_source("s3://bucket/data");
+    schema->set_external_spec(R"({"format":"parquet"})");
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    proto::segcore::SegmentLoadInfo info;
+    info.set_storageversion(3);
+    info.set_num_of_rows(10);
+    auto* sample = info.add_estimate_column_groups();
+    sample->set_fieldid(pk.get());
+    sample->add_binlogs()->set_memory_size(1000);
+    SegmentLoadInfo target(std::move(info), layout);
+    LoadDiff diff;
+    diff.load_external_manifest = true;
+    auto estimate = [&](double factor) {
+        return EstimateLoadDiffResources(
+                   target, diff, layout, {1, 1, 1, factor})
+            .profile;
+    };
+    EXPECT_EQ(estimate(2).private_overhead.memory_bytes, 0);
+    diff.column_groups_to_lazyload.emplace_back(0, std::vector<FieldId>{pk});
+    auto& policy = diff.column_group_policies[{0, {pk}, false}];
+    EXPECT_EQ(estimate(1.5).private_overhead.memory_bytes, 500);
+    auto compact = target.GetProto();
+    compact.clear_estimate_column_groups();
+    compact.set_estimated_bytes_per_row(100);
+    const auto fallback =
+        EstimateLoadDiffResources(SegmentLoadInfo(std::move(compact), layout),
+                                  diff,
+                                  layout,
+                                  {1, 1, 1, 1.5});
+    EXPECT_EQ(fallback.profile.added_usage.memory_bytes, 1000);
+    EXPECT_EQ(fallback.profile.private_overhead.memory_bytes, 500);
+    EXPECT_EQ(estimate(0.8).private_overhead.memory_bytes, 0);
+    EXPECT_EQ(estimate(2).added_usage.memory_bytes, 1000);
+    policy.fields.enable_mmap = true;
+    EXPECT_EQ(estimate(2).added_usage.disk_bytes, 1000);
+    EXPECT_EQ(estimate(2).added_usage.memory_bytes, 0);
+    diff.column_group_policies[{1, {pk}, true}] = {};
+    EXPECT_EQ(estimate(2).added_usage.memory_bytes, 1000);
+    EXPECT_EQ(estimate(2).added_usage.disk_bytes, 1000);
+    diff.column_group_policies.erase({1, {pk}, true});
+    EXPECT_EQ(estimate(2).private_overhead.memory_bytes, 1000);
+    diff.deferred_column_groups.insert(diff.column_groups_to_lazyload.front());
+    EXPECT_EQ(estimate(2).private_overhead.memory_bytes, 0);
+    EXPECT_EQ(estimate(2).added_usage.disk_bytes, 0);
+}
+
 TEST_F(SegmentResourceEstimatorTest, ExternalLazySkipsOnlyEagerFieldCost) {
     proto::cgo::BatchLoadResourceRequest request;
     auto* segment = AddFieldSegment(request, proto::schema::Int64, 1000);

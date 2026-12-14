@@ -78,7 +78,6 @@ func estimateCoreResources(ctx context.Context, schemas []*schemapb.CollectionSc
 
 // MarshalResourceEstimateRequest builds the stateless estimate input.
 func MarshalResourceEstimateRequest(ctx context.Context, schemas []*schemapb.CollectionSchema, loadInfos []*querypb.SegmentLoadInfo, mmapVector, mmapScalar, preferFieldData bool) ([]byte, error) {
-	options := DefaultSegmentLoadingEstimateOptions()
 	if len(schemas) != len(loadInfos) {
 		return nil, merr.WrapErrServiceInternalMsg("schema and segment counts differ")
 	}
@@ -115,7 +114,6 @@ func MarshalResourceEstimateRequest(ctx context.Context, schemas []*schemapb.Col
 			segment.Fields = append(segment.Fields, group)
 		}
 
-		segment.ExternalLazyLoad = segment.ExternalCollection && externalRawDataLoadingCanBeSkipped(schema, loadInfo, options)
 		helper, err := typeutil.CreateSchemaHelper(schema)
 		if err != nil {
 			return nil, err
