@@ -66,6 +66,25 @@ func TestProjectAddReplaceAndReplay(t *testing.T) {
 		InsertBinlogSize: 4000000, InsertBinlogCount: 1, Formats: []string{"parquet"},
 		TimestampFrom: 99, DeltaBinlogSize: 90, LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{{GroupId: 500, FieldIds: []int64{101}, MemorySize: 4000000}}},
 	}
+	t.Run("repair missing legacy group on replacement", func(t *testing.T) {
+		legacy := desc("105", "legacy")
+		existing := []packed.ColumnGroupEntry{original, legacy}
+		updated, err := r.Project(base, existing, []packed.ColumnGroupEntry{newData}, rows)
+		require.NoError(t, err)
+		require.EqualValues(t, 2, updated.InsertBinlogCount)
+		require.EqualValues(t, 55200000, updated.InsertBinlogSize)
+		require.Equal(t, map[int64]int64{105: 0}, updated.NullCounts)
+		require.Len(t, updated.LoadResource.ColumnGroups, 2)
+
+		existing = append(existing, desc("107", "unmeasured"))
+		_, err = r.Project(base, existing, []packed.ColumnGroupEntry{newData}, rows)
+		require.ErrorContains(t, err, "measured replacement of this field")
+
+		ambiguous := proto.CloneOf(base)
+		ambiguous.InsertBinlogCount++
+		_, err = r.Project(ambiguous, existing[:2], []packed.ColumnGroupEntry{newData}, rows)
+		require.ErrorContains(t, err, "do not cover")
+	})
 	before := proto.CloneOf(base)
 	updated, err := r.Project(base, []packed.ColumnGroupEntry{original}, []packed.ColumnGroupEntry{newData}, rows)
 	require.NoError(t, err)

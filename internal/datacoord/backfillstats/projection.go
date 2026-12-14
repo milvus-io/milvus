@@ -37,6 +37,23 @@ func (r Report) Project(base *datapb.Statistics, existing, writes []packed.Colum
 	if len(writes) == 0 || len(r.Groups) != len(writes) {
 		return nil, merr.WrapErrParameterInvalidMsg("backfill writeStats must describe every manifest operation")
 	}
+	written := make(map[int64]bool)
+	for _, g := range r.Groups {
+		if len(g.FieldIDs) != 1 {
+			return nil, merr.WrapErrParameterInvalidMsg("backfill statistics require single-field output groups")
+		}
+		id := g.FieldIDs[0]
+		if written[id] {
+			return nil, merr.WrapErrParameterInvalidMsg("duplicate backfill statistics for field %d", id)
+		}
+		written[id] = true
+	}
+	counted := make(map[int64]bool)
+	for _, g := range base.GetLoadResource().GetColumnGroups() {
+		for _, id := range g.GetFieldIds() {
+			counted[id] = true
+		}
+	}
 	layout := make([]storagecommon.ColumnGroup, 0, len(existing))
 	// Only single-field groups can be retired by a measured replacement.
 	oldFilesByField := make(map[int64]int64)
@@ -50,12 +67,24 @@ func (r Report) Project(base *datapb.Statistics, existing, writes []packed.Colum
 			}
 			group.Fields = append(group.Fields, id)
 		}
-		layout = append(layout, group)
 		fileCount := int64(len(g.Files))
-		oldCount += fileCount
 		if len(group.Fields) == 1 {
-			oldFilesByField[group.Fields[0]] = fileCount
+			id := group.Fields[0]
+			if _, duplicate := oldFilesByField[id]; duplicate {
+				return nil, merr.WrapErrDataIntegrityMsg("duplicate manifest group for field %d", id)
+			}
+			oldFilesByField[id] = fileCount
+			if !counted[id] {
+				// A legacy add did not contribute to the persisted totals.
+				// A complete replacement can supply this group's measurements.
+				if !written[id] {
+					return nil, merr.WrapErrDataIntegrityMsg("missing statistics for existing field %d; include a measured replacement of this field using fresh files", id)
+				}
+				continue
+			}
 		}
+		layout = append(layout, group)
+		oldCount += fileCount
 	}
 	layout, err := storagecommon.RestoreColumnGroupLayout(layout, base.GetLoadResource().GetColumnGroups())
 	if err != nil {
@@ -96,18 +125,8 @@ func (r Report) Project(base *datapb.Statistics, existing, writes []packed.Colum
 	for _, g := range layout {
 		formats[g.GroupID] = g.Format
 	}
-	seen := make(map[int64]bool)
-	// Subtract all retired groups before adding new measurements, so the
-	// overflow checks depend only on the final layout and not op order.
-	for _, g := range r.Groups {
-		if len(g.FieldIDs) != 1 {
-			return nil, merr.WrapErrParameterInvalidMsg("backfill statistics require single-field output groups")
-		}
-		id := g.FieldIDs[0]
-		if seen[id] {
-			return nil, merr.WrapErrParameterInvalidMsg("duplicate backfill statistics for field %d", id)
-		}
-		seen[id] = true
+	// Subtract retired groups before adding their replacements.
+	for id := range written {
 		if old := groupsByField[id]; old != nil {
 			if len(old.FieldIds) != 1 {
 				return nil, merr.WrapErrDataIntegrityMsg("replacing field %d in a shared group requires remeasuring the remaining columns", id)

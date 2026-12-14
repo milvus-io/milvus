@@ -5126,6 +5126,13 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 			Columns: []string{"101"}, Format: "parquet", Files: []packed.ColumnGroupFileEntry{{Path: path.Join(base, "_data", "base.parquet"), EndIndex: 100000}},
 		}}})
 		require.NoError(t, err)
+		// Simulate an L0 publication after the writer read revision 1.
+		deltaPath := path.Join(base, "_delta", "del")
+		manifest, err = packed.AddDeltaLogsToManifest(manifest, meta.CreateStorageConfig(), []packed.DeltaLogEntry{{Path: deltaPath, NumEntries: 1}})
+		require.NoError(t, err)
+		notifications := make(chan int64, 4)
+		patch := mockey.Mock(meta.GetBuildIndexChSingleton).Return(notifications).Build()
+		defer patch.UnPatch()
 		m, dm, err := index.NewMemoryMetaWithIndex(t)
 		require.NoError(t, err)
 		m.AddCollection(&meta.CollectionInfo{ID: 100, Schema: &schemapb.CollectionSchema{Version: 7, Fields: []*schemapb.FieldSchema{{FieldID: 105, Name: "v", DataType: schemapb.DataType_FloatVector, Nullable: true}}}})
@@ -5152,10 +5159,16 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 			require.EqualValues(t, 2, seg.GetStats().GetInsertBinlogCount())
 			if attempt == 0 {
 				require.Empty(t, dm.IndexMeta.GetSegmentIndexSummaries(100, 803))
+				require.Len(t, notifications, 1)
+				require.EqualValues(t, 803, <-notifications)
 				published = seg.GetManifestPath()
+				deltas, err := packed.GetDeltaLogPathsFromManifest(published, meta.CreateStorageConfig())
+				require.NoError(t, err)
+				require.Contains(t, deltas, deltaPath)
 				require.NotEqual(t, manifest, published)
 				require.NoError(t, dm.IndexMeta.AddSegmentIndex(ctx, &model.SegmentIndex{CollectionID: 100, SegmentID: 803, IndexID: 10, BuildID: 501, IndexState: commonpb.IndexState_InProgress}))
 			} else {
+				require.Empty(t, notifications)
 				require.Equal(t, published, seg.GetManifestPath())
 				require.Len(t, dm.IndexMeta.GetSegmentIndexSummaries(100, 803), 1)
 			}
@@ -5176,6 +5189,15 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		require.Contains(t, resp.GetSegmentStatuses()[0].GetReason(), "replayed backfill statistics")
 		require.Equal(t, published, m.GetSegment(ctx, 803).GetManifestPath())
 		require.Equal(t, map[int64]int64{105: 0}, m.GetSegment(ctx, 803).GetStats().GetNullCounts())
+		// A replace based on revision 1 cannot overwrite a concurrently added target.
+		stale := strings.NewReplacer(`"type":"add"`, `"type":"replace"`, "vec.parquet", "stale.parquet").Replace(result)
+		server = newServerForCommit(t, m, nil, []byte(stale))
+		resp, err = server.CommitBackfillResult(ctx, req)
+		require.NoError(t, err)
+		require.EqualValues(t, 1, resp.GetFailedSegments())
+		require.Contains(t, resp.GetSegmentStatuses()[0].GetReason(), "stale segment manifest")
+		require.Equal(t, published, m.GetSegment(ctx, 803).GetManifestPath())
+		require.Empty(t, notifications)
 	})
 
 	// V3 entry pointing at a V3 segment that has never had a manifest written
