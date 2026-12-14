@@ -1,3 +1,4 @@
+import json
 import time
 from uuid import uuid4
 
@@ -339,3 +340,419 @@ class TestSnapshotOperations(TestBase):
         rsp = self.collection_client.collection_release(collection_name=external_target_collection)
         assert rsp["code"] == 0, rsp
         self._assert_snapshot_rows(external_target_collection, expected_rows)
+
+    def _wait_export_terminal(self, export_job_id, timeout=180):
+        deadline = time.time() + timeout
+        rsp = None
+        while time.time() < deadline:
+            rsp = self.snapshot_client.get_export_snapshot_state(str(export_job_id))
+            assert rsp["code"] == 0, rsp
+            state = rsp["data"]["state"]
+            if state in ("ExportSnapshotCompleted", "ExportSnapshotFailed"):
+                return rsp
+            time.sleep(2)
+        pytest.fail(f"snapshot export job {export_job_id} did not reach terminal state: {rsp}")
+
+    def _wait_restore_terminal(self, job_id, timeout=180):
+        deadline = time.time() + timeout
+        rsp = None
+        while time.time() < deadline:
+            rsp = self.snapshot_client.get_restore_snapshot_state(str(job_id))
+            assert rsp["code"] == 0, rsp
+            state = rsp["data"]["state"]
+            if state in ("RestoreSnapshotCompleted", "RestoreSnapshotFailed"):
+                return rsp
+            time.sleep(2)
+        pytest.fail(f"snapshot restore job {job_id} did not reach terminal state: {rsp}")
+
+    def _wait_collection_loaded(self, collection_name, timeout=120):
+        rsp = self.collection_client.collection_load(collection_name=collection_name)
+        assert rsp["code"] == 0, rsp
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            rsp = self.collection_client.collection_load_state(collection_name=collection_name)
+            assert rsp["code"] == 0, rsp
+            if rsp["data"]["loadState"] == "LoadStateLoaded":
+                return
+            time.sleep(1)
+        pytest.fail(f"collection {collection_name} did not reach LoadStateLoaded: {rsp}")
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_snapshot_export_and_external_restore_text_and_json_indexes(self):
+        """
+        target: verify snapshot export and external restore rewrite Text Match, BM25, JSON Path, and JSON Flat indexes
+        method: create collection with >1024 rows, enable_match VarChar + BM25, JSON Path (VARCHAR/DOUBLE),
+                and JSON Flat (JSON) indexes -> snapshot -> export -> drop source -> external restore -> query
+        expected: text_match and JSON path/flat filters on the externally restored collection return exact IDs
+        """
+        source_collection = gen_collection_name(prefix="rest_snap_idx_src")
+        external_target_collection = gen_collection_name(prefix="rest_snap_idx_ext_dst")
+        snapshot_name = f"rest_snap_idx_{uuid4().hex}"
+        snapshot_payload = {"collectionName": source_collection, "snapshotName": snapshot_name}
+
+        nb = 1200
+        fields = [
+            {"fieldName": "id", "dataType": "Int64", "isPrimary": True},
+            {"fieldName": "vector", "dataType": "FloatVector", "elementTypeParams": {"dim": "8"}},
+            {
+                "fieldName": "doc_text",
+                "dataType": "VarChar",
+                "elementTypeParams": {
+                    "max_length": "512",
+                    "enable_analyzer": True,
+                    "enable_match": True,
+                },
+            },
+            {"fieldName": "sparse_bm25", "dataType": "SparseFloatVector"},
+            {"fieldName": "meta", "dataType": "JSON", "elementTypeParams": {}},
+        ]
+        functions = [
+            {
+                "name": "doc_text_bm25",
+                "type": "BM25",
+                "inputFieldNames": ["doc_text"],
+                "outputFieldNames": ["sparse_bm25"],
+                "params": {},
+            }
+        ]
+        index_params = [
+            {"fieldName": "vector", "indexName": "idx_vec", "indexType": "IVF_FLAT", "metricType": "L2", "params": {"nlist": 32}},
+            {"fieldName": "sparse_bm25", "indexName": "idx_bm25", "indexType": "SPARSE_INVERTED_INDEX", "metricType": "BM25"},
+            {
+                "fieldName": "meta",
+                "indexName": "idx_meta_cat",
+                "indexType": "INVERTED",
+                "params": {"json_cast_type": "VARCHAR", "json_path": 'meta["category"]'},
+            },
+            {
+                "fieldName": "meta",
+                "indexName": "idx_meta_score",
+                "indexType": "INVERTED",
+                "params": {"json_cast_type": "DOUBLE", "json_path": 'meta["score"]'},
+            },
+            {
+                "fieldName": "meta",
+                "indexName": "idx_meta_nested",
+                "indexType": "INVERTED",
+                "params": {"json_cast_type": "JSON", "json_path": 'meta["nested"]'},
+            },
+        ]
+        rsp = self.collection_client.collection_create(
+            {
+                "collectionName": source_collection,
+                "schema": {
+                    "autoId": False,
+                    "enableDynamicField": False,
+                    "fields": fields,
+                    "functions": functions,
+                },
+                "indexParams": index_params,
+            }
+        )
+        assert rsp["code"] == 0, rsp
+        self.collection_client.name_list.append(("default", external_target_collection))
+
+        categories = ["alpha", "beta", "gamma", "delta"]
+        rows = [
+            {
+                "id": i,
+                "vector": [float((i % 16) + d) / 16.0 for d in range(8)],
+                "doc_text": f"entry {i} {'exporttextneedle' if i % 40 == 5 else f'topic{i % 20}'}",
+                "meta": {
+                    "category": categories[i % len(categories)],
+                    "score": float(i % 100),
+                    "nested": {"tag": "exportflatneedle" if i % 50 == 9 else f"tag{i % 8}"},
+                },
+            }
+            for i in range(nb)
+        ]
+        for start in range(0, nb, 400):
+            batch = rows[start : start + 400]
+            rsp = self.vector_client.vector_insert({"collectionName": source_collection, "data": batch})
+            assert rsp["code"] == 0, rsp
+        self._flush_collection(source_collection)
+
+        # Wait for all indexes to finish building before snapshotting so index files are exported.
+        for idx_name in ("idx_vec", "idx_bm25", "idx_meta_cat", "idx_meta_score", "idx_meta_nested"):
+            deadline = time.time() + 120
+            while time.time() < deadline:
+                idx_rsp = self.index_client.index_describe(source_collection, idx_name)
+                if idx_rsp["code"] == 0 and idx_rsp["data"] and idx_rsp["data"][0].get("indexState") == "Finished":
+                    break
+                time.sleep(1)
+
+        rsp = self.snapshot_client.snapshot_create(snapshot_payload)
+        assert rsp["code"] == 0, rsp
+        self._snapshots_to_cleanup.append(snapshot_payload)
+
+        export_prefix = f"snapshot_export_idx_{uuid4().hex}"
+        self._export_prefixes_to_cleanup.append(export_prefix)
+        rsp = self.snapshot_client.snapshot_export({**snapshot_payload, "targetS3Path": export_prefix})
+        assert rsp["code"] == 0, rsp
+        export_rsp = self._wait_export_terminal(rsp["data"]["jobId"])
+        assert export_rsp["data"]["state"] == "ExportSnapshotCompleted", export_rsp
+        snapshot_metadata_uri = export_rsp["data"]["snapshotMetadataURI"]
+
+        # Drop both source snapshot and collection before external restore.
+        # ExportSnapshotManager unpins asynchronously after marking ExportSnapshotCompleted (#56034),
+        # so retry briefly on code 2601 (active pins exist).
+        drop_deadline = time.time() + 20
+        while True:
+            rsp = self.snapshot_client.snapshot_drop(snapshot_payload)
+            if rsp["code"] == 0:
+                break
+            if rsp["code"] == 2601 and time.time() < drop_deadline:
+                time.sleep(1)
+                continue
+            assert rsp["code"] == 0, rsp
+        self._snapshots_to_cleanup.remove(snapshot_payload)
+        rsp = self.collection_client.collection_drop({"collectionName": source_collection})
+        assert rsp["code"] == 0, rsp
+
+        rsp = self.snapshot_client.snapshot_restore_external(
+            {
+                "targetCollectionName": external_target_collection,
+                "snapshotMetadataURI": snapshot_metadata_uri,
+            }
+        )
+        assert rsp["code"] == 0, rsp
+        restore_rsp = self._wait_restore_terminal(rsp["data"]["jobId"])
+        assert restore_rsp["data"]["state"] == "RestoreSnapshotCompleted", restore_rsp
+
+        self._wait_collection_loaded(external_target_collection)
+
+        expected_text_ids = {i for i in range(nb) if i % 40 == 5}
+        rsp = self.vector_client.vector_query(
+            {
+                "collectionName": external_target_collection,
+                "filter": 'TEXT_MATCH(doc_text, "exporttextneedle")',
+                "outputFields": ["id"],
+                "limit": 200,
+                "consistencyLevel": "Strong",
+            }
+        )
+        assert rsp["code"] == 0, rsp
+        assert {row["id"] for row in rsp["data"]} == expected_text_ids, rsp
+
+        expected_path_ids = {i for i in range(nb) if categories[i % len(categories)] == "gamma" and (i % 100) >= 94}
+        rsp = self.vector_client.vector_query(
+            {
+                "collectionName": external_target_collection,
+                "filter": 'meta["category"] == "gamma" and meta["score"] >= 94',
+                "outputFields": ["id"],
+                "limit": 200,
+                "consistencyLevel": "Strong",
+            }
+        )
+        assert rsp["code"] == 0, rsp
+        assert {row["id"] for row in rsp["data"]} == expected_path_ids, rsp
+
+        expected_flat_ids = {i for i in range(nb) if i % 50 == 9}
+        rsp = self.vector_client.vector_query(
+            {
+                "collectionName": external_target_collection,
+                "filter": 'meta["nested"]["tag"] == "exportflatneedle"',
+                "outputFields": ["id"],
+                "limit": 200,
+                "consistencyLevel": "Strong",
+            }
+        )
+        assert rsp["code"] == 0, rsp
+        assert {row["id"] for row in rsp["data"]} == expected_flat_ids, rsp
+
+    @pytest.mark.tags(CaseLabel.L1)
+    def test_snapshot_external_validation_and_missing_source(self):
+        """
+        target: verify external snapshot URI, endpoint, externalSpec validation, and missing-source error handling
+        method: submit invalid path traversal, malformed externalSpec, conflicting credential modes, and
+                non-existent snapshotMetadataURI requests to export and restore_external endpoints
+        expected: invalid requests are cleanly rejected and missing external snapshot fails without leaking secrets
+        """
+        source_collection = gen_collection_name(prefix="rest_snap_val_src")
+        target_collection = gen_collection_name(prefix="rest_snap_val_dst")
+        snapshot_name = f"rest_snap_val_{uuid4().hex}"
+        snapshot_payload = {"collectionName": source_collection, "snapshotName": snapshot_name}
+
+        rsp = self.collection_client.collection_create(
+            {
+                "collectionName": source_collection,
+                "schema": {
+                    "autoId": False,
+                    "enableDynamicField": False,
+                    "fields": [
+                        {"fieldName": "id", "dataType": "Int64", "isPrimary": True},
+                        {"fieldName": "vector", "dataType": "FloatVector", "elementTypeParams": {"dim": "8"}},
+                    ],
+                },
+                "indexParams": [{"fieldName": "vector", "indexName": "vector", "indexType": "FLAT", "metricType": "L2"}],
+            }
+        )
+        assert rsp["code"] == 0, rsp
+        rsp = self.vector_client.vector_insert(
+            {"collectionName": source_collection, "data": [{"id": 1, "vector": [0.5] * 8}]}
+        )
+        assert rsp["code"] == 0, rsp
+        self._flush_collection(source_collection)
+
+        rsp = self.snapshot_client.snapshot_create(snapshot_payload)
+        assert rsp["code"] == 0, rsp
+        self._snapshots_to_cleanup.append(snapshot_payload)
+
+        # 1. Path traversal in export targetS3Path must be rejected.
+        rsp = self.snapshot_client.snapshot_export(
+            {**snapshot_payload, "targetS3Path": "exports/../../etc/passwd"}
+        )
+        assert rsp["code"] != 0, f"Expected path traversal targetS3Path rejection, got {rsp}"
+
+        # 2. Malformed JSON externalSpec must be rejected.
+        rsp = self.snapshot_client.snapshot_export(
+            {**snapshot_payload, "targetS3Path": "s3://bucket/export", "externalSpec": "{not-valid-json"}
+        )
+        assert rsp["code"] != 0, f"Expected malformed externalSpec rejection, got {rsp}"
+
+        # 3. Conflicting credential modes (use_iam=true with static access keys) must be rejected.
+        conflicting_spec = json.dumps(
+            {
+                "extfs": {
+                    "cloud_provider": "aws",
+                    "region": "us-west-2",
+                    "use_iam": "true",
+                    "access_key_id": "AKIA_CONFLICT_SENTINEL",
+                    "access_key_value": "SECRET_CONFLICT_SENTINEL",
+                }
+            }
+        )
+        rsp = self.snapshot_client.snapshot_export(
+            {**snapshot_payload, "targetS3Path": "s3://bucket/export", "externalSpec": conflicting_spec}
+        )
+        assert rsp["code"] != 0, f"Expected conflicting credential mode rejection, got {rsp}"
+        assert "SECRET_CONFLICT_SENTINEL" not in json.dumps(rsp), rsp
+
+        # 4. Path traversal and unsupported scheme in snapshotMetadataURI must be rejected.
+        for bad_uri in (
+            f"s3://{self.storage_client.bucket_name}/snapshots/../../escape/meta.json",
+            "ftp://example.com/bucket/meta.json",
+        ):
+            rsp = self.snapshot_client.snapshot_restore_external(
+                {"targetCollectionName": target_collection, "snapshotMetadataURI": bad_uri}
+            )
+            assert rsp["code"] != 0, f"Expected rejection for bad URI {bad_uri}, got {rsp}"
+
+        # 5. Missing external snapshot metadata object must fail cleanly (sync error or failed job).
+        missing_uri = f"s3://{self.storage_client.bucket_name}/nonexistent_snapshot_{uuid4().hex}/_snapshot/metadata.json"
+        rsp = self.snapshot_client.snapshot_restore_external(
+            {"targetCollectionName": target_collection, "snapshotMetadataURI": missing_uri}
+        )
+        if rsp["code"] == 0:
+            self.collection_client.name_list.append(("default", target_collection))
+            restore_rsp = self._wait_restore_terminal(rsp["data"]["jobId"])
+            assert restore_rsp["data"]["state"] == "RestoreSnapshotFailed", restore_rsp
+        else:
+            assert rsp.get("message"), rsp
+
+    @pytest.mark.tags(CaseLabel.L2)
+    def test_snapshot_export_failure_sanitizes_credentials_and_corrupt_external_restore_cleans_up(self):
+        """
+        target: verify failed export sanitizes credentials and corrupted external restore triggers copy failure cleanup
+        method: (1) export with bogus bucket and sentinel credentials -> verify failure does not leak credentials;
+                (2) export a 2-segment snapshot -> remove one exported segment data object in MinIO ->
+                restore_external -> verify job fails cleanly and target collection is not left partially restored
+        expected: credential sentinels never appear in failure reason, and corrupt external restore reaches
+                  RestoreSnapshotFailed cleanly via worker failure cleanup path
+        """
+        source_collection = gen_collection_name(prefix="rest_snap_fail_src")
+        corrupt_target_collection = gen_collection_name(prefix="rest_snap_corrupt_dst")
+        snapshot_name = f"rest_snap_fail_{uuid4().hex}"
+        snapshot_payload = {"collectionName": source_collection, "snapshotName": snapshot_name}
+
+        rsp = self.collection_client.collection_create(
+            {
+                "collectionName": source_collection,
+                "schema": {
+                    "autoId": False,
+                    "enableDynamicField": False,
+                    "fields": [
+                        {"fieldName": "id", "dataType": "Int64", "isPrimary": True},
+                        {"fieldName": "vector", "dataType": "FloatVector", "elementTypeParams": {"dim": "8"}},
+                    ],
+                },
+                "indexParams": [{"fieldName": "vector", "indexName": "vector", "indexType": "FLAT", "metricType": "L2"}],
+            }
+        )
+        assert rsp["code"] == 0, rsp
+
+        # Flush two separate segments so one segment can be corrupted while the other remains valid.
+        for batch in (
+            [{"id": i, "vector": [float(i) / 8.0] * 8} for i in range(8)],
+            [{"id": i, "vector": [float(i) / 8.0] * 8} for i in range(8, 16)],
+        ):
+            rsp = self.vector_client.vector_insert({"collectionName": source_collection, "data": batch})
+            assert rsp["code"] == 0, rsp
+            self._flush_collection(source_collection)
+
+        rsp = self.snapshot_client.snapshot_create(snapshot_payload)
+        assert rsp["code"] == 0, rsp
+        self._snapshots_to_cleanup.append(snapshot_payload)
+
+        # Part A: Export targeting a non-existent bucket with sentinel credentials must fail without leaking secrets.
+        bad_spec = json.dumps(
+            {
+                "extfs": {
+                    "cloud_provider": "minio",
+                    "address": self.storage_client.endpoint,
+                    "use_ssl": "false",
+                    "access_key_id": "AKIA_EXPORT_LEAK_SENTINEL",
+                    "access_key_value": "SECRET_EXPORT_LEAK_SENTINEL",
+                }
+            }
+        )
+        rsp = self.snapshot_client.snapshot_export(
+            {
+                **snapshot_payload,
+                "targetS3Path": f"s3://nonexistent-bucket-{uuid4().hex}/export_fail",
+                "externalSpec": bad_spec,
+            }
+        )
+        if rsp["code"] == 0:
+            export_fail_rsp = self._wait_export_terminal(rsp["data"]["jobId"])
+            assert export_fail_rsp["data"]["state"] == "ExportSnapshotFailed", export_fail_rsp
+            serialized = json.dumps(export_fail_rsp)
+        else:
+            serialized = json.dumps(rsp)
+        assert "AKIA_EXPORT_LEAK_SENTINEL" not in serialized, serialized
+        assert "SECRET_EXPORT_LEAK_SENTINEL" not in serialized, serialized
+
+        # Part B: Export valid 2-segment snapshot, corrupt one exported data file in MinIO, and restore.
+        export_prefix = f"snapshot_export_corrupt_{uuid4().hex}"
+        self._export_prefixes_to_cleanup.append(export_prefix)
+        rsp = self.snapshot_client.snapshot_export({**snapshot_payload, "targetS3Path": export_prefix})
+        assert rsp["code"] == 0, rsp
+        export_rsp = self._wait_export_terminal(rsp["data"]["jobId"])
+        assert export_rsp["data"]["state"] == "ExportSnapshotCompleted", export_rsp
+        snapshot_metadata_uri = export_rsp["data"]["snapshotMetadataURI"]
+
+        storage = self.storage_client
+        exported_objects = [
+            obj.object_name
+            for obj in storage.client.list_objects(storage.bucket_name, prefix=export_prefix + "/", recursive=True)
+        ]
+        # Delete a segment insert_log data file (not metadata.json) so CopySegmentTask fails mid-copy.
+        data_objects = [
+            name
+            for name in exported_objects
+            if "/insert_log/" in name and not name.endswith(".json") and not name.endswith(".avro")
+        ]
+        assert data_objects, f"Expected exported segment data objects under {export_prefix}, got {exported_objects}"
+        storage.client.remove_object(storage.bucket_name, data_objects[0])
+
+        self.collection_client.name_list.append(("default", corrupt_target_collection))
+        rsp = self.snapshot_client.snapshot_restore_external(
+            {
+                "targetCollectionName": corrupt_target_collection,
+                "snapshotMetadataURI": snapshot_metadata_uri,
+            }
+        )
+        assert rsp["code"] == 0, rsp
+        restore_rsp = self._wait_restore_terminal(rsp["data"]["jobId"])
+        assert restore_rsp["data"]["state"] == "RestoreSnapshotFailed", restore_rsp
+        assert restore_rsp["data"].get("reason"), restore_rsp
