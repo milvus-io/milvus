@@ -146,6 +146,11 @@ struct LoadTaskGroup {
     std::atomic<size_t> state{0};
 };
 
+// Keep master's weighted scheduler to simplify future backports. In 3.0,
+// HIGH, MIDDLE and LOW use separate pools, each submitting only MID_PRI.
+// Quota accounting still runs, but weights cannot change the dequeue order
+// within a pool. The smallest sequence wins, with FIFO ties.
+//
 // Only groups are sorted. Producers on an already-ready group bypass mutex_;
 // consumers reserve a group under mutex_ and dequeue its FIFO after unlocking.
 class LoadTaskQueue final
