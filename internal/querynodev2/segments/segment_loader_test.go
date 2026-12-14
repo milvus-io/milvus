@@ -202,6 +202,63 @@ func TestFailedLoadRefreshesDiskUsage(t *testing.T) {
 	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
 }
 
+func TestConcurrentFailedLoadsShareDiskScan(t *testing.T) {
+	paramtable.Init()
+	tiered := &paramtable.Get().QueryNodeCfg.TieredEvictionEnabled
+	previous := tiered.SwapTempValue("false")
+	defer tiered.SwapTempValue(previous)
+
+	const failures = 8
+	loader := &segmentLoader{
+		duf:               NewDiskUsageFetcher(t.Context()),
+		committedResource: LoadResource{DiskSize: failures},
+	}
+	scanErr := errors.New("disk scan failed")
+	scans := 0
+	defer mockey.Mock(segcore.GetLocalUsedSize).To(func(string) (int64, error) {
+		scans++
+		return 0, scanErr
+	}).Build().UnPatch()
+
+	// The periodic walk is already in progress when the loads fail.
+	started, resume := make(chan struct{}), make(chan struct{})
+	var workers sync.WaitGroup
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		loader.refreshDiskUsage(func(string) (int64, error) {
+			close(started)
+			<-resume
+			return 10, nil
+		})
+	}()
+	<-started
+	reservation := LoadResource{DiskSize: 1}
+	loadErr := errors.New("load failed")
+	for range failures {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			loader.freeRequestResource(reservation, loadErr)
+		}()
+	}
+	// All releases must wait for a walk that starts after their failures.
+	assert.Eventually(t, func() bool { return loader.duf.scanRequests.Load() == failures+1 }, 10*time.Second, time.Millisecond)
+	loader.mut.Lock()
+	committed := loader.committedResource.DiskSize
+	loader.mut.Unlock()
+	close(resume)
+	workers.Wait()
+
+	require.EqualValues(t, failures, committed)
+	require.Equal(t, 1, scans)
+	require.Zero(t, loader.committedResource)
+	require.Zero(t, loader.pendingDiskReservationBytes)
+	usage, err := loader.GetLocalDiskUsage()
+	require.ErrorIs(t, err, scanErr)
+	require.EqualValues(t, 10, usage)
+}
+
 func TestGetLocalDiskUsage(t *testing.T) {
 	duf := &diskUsageFetcher{
 		usage: atomic.NewInt64(0),
