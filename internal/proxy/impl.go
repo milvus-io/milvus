@@ -49,7 +49,6 @@ import (
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/proxy/accesslog"
 	"github.com/milvus-io/milvus/internal/proxy/connection"
-	"github.com/milvus-io/milvus/internal/proxy/dql"
 	"github.com/milvus-io/milvus/internal/proxy/privilege"
 	"github.com/milvus-io/milvus/internal/proxy/replicate"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
@@ -3214,6 +3213,9 @@ func (node *Proxy) preflightSearchByPK(ctx context.Context, request *milvuspb.Se
 	if err != nil {
 		return nil, err
 	}
+	if err := ValidateNoRawDataSearchPreflight(request, collectionInfo.Schema.CollectionSchema, collectionInfo.Schema.SchemaHelper); err != nil {
+		return nil, err
+	}
 	if requestedCollectionID, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(CollectionID, request.SearchParams); ok {
 		requestedID, err := strconv.ParseInt(requestedCollectionID, 0, 64)
 		if err != nil {
@@ -3224,9 +3226,6 @@ func (node *Proxy) preflightSearchByPK(ctx context.Context, request *milvuspb.Se
 			return nil, merr.WrapErrParameterInvalidMsg(
 				"collection id %d is not consistent with resolved collection %d", requestedID, collectionInfo.CollID)
 		}
-	}
-	if err := dql.ValidateNoRawDataSearchPreflight(request, collectionInfo.Schema.CollectionSchema, collectionInfo.Schema.SchemaHelper); err != nil {
-		return nil, err
 	}
 	return &searchByPKPreflight{
 		collectionInfo: collectionInfo,
