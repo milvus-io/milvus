@@ -86,7 +86,7 @@ func (f *fixture) runTimed(t *testing.T, node *planpb.PlanNode) phases {
 
 	var p phases
 	t0 := time.Now()
-	results, err := segments.RetrieveSelectedSegments(ctx, plan, req, f.segs)
+	results, err := f.retrievePinned(ctx, plan, req)
 	require.NoError(t, err)
 	p.retrieve = time.Since(t0)
 	defer segments.ReleaseRecords(results)

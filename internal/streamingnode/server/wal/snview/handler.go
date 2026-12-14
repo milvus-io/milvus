@@ -9,7 +9,6 @@ import (
 
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
-	"github.com/milvus-io/milvus/internal/views/optimizer"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
@@ -67,17 +66,16 @@ var _ handler.QueryViewHandler = (*SNQueryViewHandler)(nil)
 //     Repeated Down pushes update the callback without renewing the lease.
 //   - Other states: SM handles coord push and responds accordingly.
 type SNQueryViewHandler struct {
-	feedback       viewFeedback
-	replicas       *replicaDirectory
-	mu             sync.Mutex
-	closed         bool
-	ctx            context.Context
-	pchannel       string
-	shards         map[qviews.ShardID]*snShardView
-	catalog        metastore.StreamingNodeCataLog
-	resMgr         StreamingNodeResourceManager
-	localOptimizer optimizer.LocalOptimizer
-	leaseDuration  time.Duration
+	feedback      viewFeedback
+	replicas      *replicaDirectory
+	mu            sync.Mutex
+	closed        bool
+	ctx           context.Context
+	pchannel      string
+	shards        map[qviews.ShardID]*snShardView
+	catalog       metastore.StreamingNodeCataLog
+	resMgr        StreamingNodeResourceManager
+	leaseDuration time.Duration
 	// queriesStopped fails new acquisitions once WAL shutdown starts.
 	queriesStopped bool
 }
@@ -92,14 +90,13 @@ func recoverSNQueryViewHandler(
 	views []*viewpb.QueryViewOfShard,
 ) *SNQueryViewHandler {
 	h := &SNQueryViewHandler{
-		replicas:       newReplicaDirectory(),
-		ctx:            ctx,
-		pchannel:       pchannel,
-		shards:         make(map[qviews.ShardID]*snShardView),
-		catalog:        catalog,
-		resMgr:         resMgr,
-		localOptimizer: optimizer.NewNoopLocalOptimizer(),
-		leaseDuration:  max(0, paramtable.Get().QueryViewCfg.LeaseDuration.GetAsDurationByParse()),
+		replicas:      newReplicaDirectory(),
+		ctx:           ctx,
+		pchannel:      pchannel,
+		shards:        make(map[qviews.ShardID]*snShardView),
+		catalog:       catalog,
+		resMgr:        resMgr,
+		leaseDuration: max(0, paramtable.Get().QueryViewCfg.LeaseDuration.GetAsDurationByParse()),
 	}
 
 	grouped := make(map[qviews.ShardID]map[qviews.QueryViewVersion]*snQueryViewStateMachine)

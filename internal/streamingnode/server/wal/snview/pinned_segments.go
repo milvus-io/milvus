@@ -10,6 +10,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/viewquery"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 )
 
 func (h *SNQueryViewHandler) OpenScope(ctx context.Context, scope viewquery.ReadScope) (_ *viewquery.OpenedReadScope, err error) {
@@ -94,3 +95,9 @@ func pinGrowing(ctx context.Context, scope viewquery.ReadScope, collectionID int
 	}
 	return sqscheduler.NewPinnedSegments(collection, querypb.DataScope_Streaming, scope.MVCC.GetGrowingTimetick(), channel, selected, release), nil
 }
+
+var (
+	queryLease   = stage.New("streamingNode", "query_acquire", "lease")
+	queryVisible = stage.New("streamingNode", "query_acquire", "visibility_wait")
+	queryHandles = stage.New("streamingNode", "query_acquire", "segment_handles")
+)
