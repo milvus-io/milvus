@@ -38,21 +38,26 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
-func TestExternalRowEstimateBeforeNativeConversion(t *testing.T) {
+func TestExternalRowEstimateOnlyOnNativeCopy(t *testing.T) {
+	paramtable.Init()
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, ExternalField: "value", DataType: schemapb.DataType_Int64}}}
 	collection := &CCollection{schema: schema}
 	for _, operation := range []string{"create", "prepared_reopen", "legacy_reopen"} {
 		t.Run(operation, func(t *testing.T) {
 			info := &querypb.SegmentLoadInfo{
-				NumOfRows:   10,
-				BinlogPaths: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 1000}}}},
+				EstimatedBytesPerRow: 73,
+				NumOfRows:            10,
+				BinlogPaths:          []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 1000}}}},
 			}
 			stop := errors.New("stop before native call")
 			called := false
-			patch := mockey.Mock(convertToSegcoreSegmentLoadInfo).To(func(input *querypb.SegmentLoadInfo, manifest *packed.LoadManifest, origin packed.ManifestReadOrigin) (*segcorepb.SegmentLoadInfo, error) {
+			var convert func(*querypb.SegmentLoadInfo, *schemapb.CollectionSchema, *packed.LoadManifest, packed.ManifestReadOrigin) (*segcorepb.SegmentLoadInfo, error)
+			patch := mockey.Mock(convertToSegcoreSegmentLoadInfo).Origin(&convert).To(func(input *querypb.SegmentLoadInfo, captured *schemapb.CollectionSchema, manifest *packed.LoadManifest, origin packed.ManifestReadOrigin) (*segcorepb.SegmentLoadInfo, error) {
 				called = true
 				require.Nil(t, manifest)
-				require.EqualValues(t, 100, input.GetEstimatedBytesPerRow())
+				converted, err := convert(input, captured, manifest, origin)
+				require.NoError(t, err)
+				require.EqualValues(t, 100, converted.GetEstimatedBytesPerRow())
 				if operation == "create" {
 					require.Equal(t, packed.ManifestReadCreate, origin)
 				} else {
@@ -74,6 +79,7 @@ func TestExternalRowEstimateBeforeNativeConversion(t *testing.T) {
 			}
 			require.True(t, called)
 			require.ErrorIs(t, err, stop)
+			require.EqualValues(t, 73, info.GetEstimatedBytesPerRow())
 		})
 	}
 }

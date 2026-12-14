@@ -42,11 +42,13 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/pkoracle"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments/state"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -189,7 +191,7 @@ func cloneMsgPosition(position *msgpb.MsgPosition) *msgpb.MsgPosition {
 // compactSegmentLoadInfoForRuntime retains runtime identity/version metadata,
 // positions, deltalogs, and manifest/resource estimate fields; callers must
 // consume binlog, index, and stats metadata before compaction.
-func compactSegmentLoadInfoForRuntime(loadInfo *querypb.SegmentLoadInfo) *querypb.SegmentLoadInfo {
+func compactSegmentLoadInfoForRuntime(loadInfo *querypb.SegmentLoadInfo, schema *schemapb.CollectionSchema) *querypb.SegmentLoadInfo {
 	if loadInfo == nil {
 		return nil
 	}
@@ -215,7 +217,7 @@ func compactSegmentLoadInfoForRuntime(loadInfo *querypb.SegmentLoadInfo) *queryp
 		DataVersion:          loadInfo.GetDataVersion(),
 		UseTakeForOutput:     loadInfo.GetUseTakeForOutput(),
 		CommitTimestamp:      loadInfo.GetCommitTimestamp(),
-		EstimatedBytesPerRow: loadInfo.GetEstimatedBytesPerRow(),
+		EstimatedBytesPerRow: loadresource.EstimateBytesPerRow(schema, loadInfo),
 	}
 }
 
@@ -232,7 +234,8 @@ func (s *baseSegment) compactLoadInfoForRuntime() {
 		return
 	}
 	loadInfo := s.LoadInfo()
-	usage, err := estimateLogicalResourceUsageOfSegment(s.collection.Schema(), loadInfo, resourceEstimateFactor{
+	schema := s.collection.Schema()
+	usage, err := estimateLogicalResourceUsageOfSegment(schema, loadInfo, resourceEstimateFactor{
 		deltaDataExpansionFactor:        paramtable.Get().QueryNodeCfg.DeltaDataExpansionRate.GetAsFloat(),
 		jsonKeyStatsExpansionFactor:     paramtable.Get().QueryNodeCfg.JSONKeyStatsExpansionFactor.GetAsFloat(),
 		textIndexExpansionFactor:        paramtable.Get().QueryNodeCfg.TextIndexExpansionFactor.GetAsFloat(),
@@ -246,7 +249,7 @@ func (s *baseSegment) compactLoadInfoForRuntime() {
 		return
 	}
 	s.resourceUsageCache.Store(usage)
-	s.loadInfo.Store(compactSegmentLoadInfoForRuntime(loadInfo))
+	s.loadInfo.Store(compactSegmentLoadInfoForRuntime(loadInfo, schema))
 }
 
 func (s *baseSegment) SetPKCandidate(candidate pkoracle.Candidate) {

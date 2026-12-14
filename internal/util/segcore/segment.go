@@ -100,9 +100,8 @@ func CreateCSegmentWithContext(ctx context.Context, req *CreateCSegmentRequest) 
 			}
 		}
 		schema := req.Collection.Schema()
-		req.LoadInfo.EstimatedBytesPerRow = loadresource.EstimateBytesPerRow(schema, req.LoadInfo)
 		convertTimer := segmentConvert.Begin()
-		segLoadInfo, err := convertToSegcoreSegmentLoadInfo(req.LoadInfo, manifest, packed.ManifestReadCreate)
+		segLoadInfo, err := convertToSegcoreSegmentLoadInfo(req.LoadInfo, schema, manifest, packed.ManifestReadCreate)
 		convertTimer.End(err)
 		if err != nil {
 			return nil, merr.Wrap(err, "failed to convert segment load info")
@@ -467,9 +466,8 @@ func (s *cSegmentImpl) Reopen(ctx context.Context, req *ReopenRequest) error {
 	if req.Collection != nil {
 		schema = req.Collection.Schema()
 	}
-	req.LoadInfo.EstimatedBytesPerRow = loadresource.EstimateBytesPerRow(schema, req.LoadInfo)
 	manifest := packed.LoadManifestFromContext(ctx, req.LoadInfo.GetManifestPath())
-	segLoadInfo, err := convertToSegcoreSegmentLoadInfo(req.LoadInfo, manifest, packed.ManifestReadReopen)
+	segLoadInfo, err := convertToSegcoreSegmentLoadInfo(req.LoadInfo, schema, manifest, packed.ManifestReadReopen)
 	if err != nil {
 		return merr.Wrap(err, "failed to convert reopen load info")
 	}
@@ -534,10 +532,10 @@ func (s *cSegmentImpl) SetCommitTimestamp(ts uint64) error {
 // This function is needed because segcorepb.SegmentLoadInfo is a simplified version that doesn't
 // depend on data_coord.proto and excludes fields like start_position, delta_position, and level.
 func ConvertToSegcoreSegmentLoadInfo(src *querypb.SegmentLoadInfo) (*segcorepb.SegmentLoadInfo, error) {
-	return convertToSegcoreSegmentLoadInfo(src, nil, packed.ManifestReadOther)
+	return convertToSegcoreSegmentLoadInfo(src, nil, nil, packed.ManifestReadOther)
 }
 
-func convertToSegcoreSegmentLoadInfo(src *querypb.SegmentLoadInfo, manifest *packed.LoadManifest, origin packed.ManifestReadOrigin) (*segcorepb.SegmentLoadInfo, error) {
+func convertToSegcoreSegmentLoadInfo(src *querypb.SegmentLoadInfo, schema *schemapb.CollectionSchema, manifest *packed.LoadManifest, origin packed.ManifestReadOrigin) (*segcorepb.SegmentLoadInfo, error) {
 	if src == nil {
 		return nil, nil
 	}
@@ -573,7 +571,7 @@ func convertToSegcoreSegmentLoadInfo(src *querypb.SegmentLoadInfo, manifest *pac
 		Priority:             src.GetPriority(),
 		ManifestPath:         src.GetManifestPath(),
 		UseTakeForOutput:     src.GetUseTakeForOutput(),
-		EstimatedBytesPerRow: src.GetEstimatedBytesPerRow(),
+		EstimatedBytesPerRow: loadresource.EstimateBytesPerRow(schema, src),
 		CommitTimestamp:      src.GetCommitTimestamp(),
 	}, nil
 }

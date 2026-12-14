@@ -80,9 +80,8 @@ func prepareSegmentLoadPlan(ctx context.Context, segment CSegment, scope *Reopen
 		}
 		defer runtime.KeepAlive(scope)
 
-		info.EstimatedBytesPerRow = loadresource.EstimateBytesPerRow(schema, info)
 		manifest = packed.LoadManifestFromContext(ctx, info.GetManifestPath())
-		converted, err := convertToSegcoreSegmentLoadInfo(info, manifest, packed.ManifestReadReopen)
+		converted, err := convertToSegcoreSegmentLoadInfo(info, schema, manifest, packed.ManifestReadReopen)
 		if err != nil {
 			return nil, err
 		}

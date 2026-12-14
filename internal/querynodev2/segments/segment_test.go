@@ -223,7 +223,8 @@ func TestCompactSegmentLoadInfoForRuntime(t *testing.T) {
 		CommitTimestamp:      12345,
 	}
 
-	compact := compactSegmentLoadInfoForRuntime(loadInfo)
+	compact := compactSegmentLoadInfoForRuntime(loadInfo, nil)
+	assert.EqualValues(t, 64, compact.GetEstimatedBytesPerRow())
 	assert.Equal(t, loadInfo.GetSegmentID(), compact.GetSegmentID())
 	assert.Equal(t, loadInfo.GetManifestPath(), compact.GetManifestPath())
 	assert.Equal(t, loadInfo.GetDataVersion(), compact.GetDataVersion())
@@ -235,6 +236,12 @@ func TestCompactSegmentLoadInfoForRuntime(t *testing.T) {
 	assert.Empty(t, compact.GetJsonKeyStatsLogs())
 	assert.Empty(t, compact.GetBinlogPaths())
 	assert.Empty(t, compact.GetStatslogs())
+
+	loadInfo.NumOfRows = 8
+	external := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 101, ExternalField: "value"}}}
+	sampled := compactSegmentLoadInfoForRuntime(loadInfo, external)
+	assert.EqualValues(t, 1024, sampled.GetEstimatedBytesPerRow())
+	assert.EqualValues(t, 64, loadInfo.GetEstimatedBytesPerRow())
 
 	loadInfo.StartPosition.ChannelName = "mutated"
 	assert.Equal(t, "ch", compact.GetStartPosition().GetChannelName())
