@@ -177,6 +177,11 @@ class ExecPlanNodeVisitor : public PlanNodeVisitor {
         return enable_expr_cache_;
     }
 
+    void
+    SetClusterSearchHints(ClusterSearchHintsPtr hints) {
+        cluster_hints_ = std::move(hints);
+    }
+
     static RowVectorPtr
     ExecuteTask(plan::PlanFragment& plan,
                 std::shared_ptr<milvus::exec::QueryContext> query_context);
@@ -202,6 +207,7 @@ class ExecPlanNodeVisitor : public PlanNodeVisitor {
     SearchResultOpt search_result_opt_;
     RetrieveResultOpt retrieve_result_opt_;
 
+    ClusterSearchHintsPtr cluster_hints_;
     bool expr_use_pk_index_ = false;
     bool filter_only_ = false;
     std::optional<int64_t> retrieve_candidate_budget_;

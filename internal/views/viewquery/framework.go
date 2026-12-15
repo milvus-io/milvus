@@ -1,16 +1,20 @@
 package viewquery
 
 import (
+	"bytes"
 	"context"
 	"slices"
 
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/util/clusterquery"
 	"github.com/milvus-io/milvus/internal/util/shallowcopy"
 	"github.com/milvus-io/milvus/internal/views/execution"
 	"github.com/milvus-io/milvus/internal/views/optimizer"
 	sq "github.com/milvus-io/milvus/internal/views/sqscheduler"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -120,6 +124,32 @@ func (f *coordinator) search(ctx context.Context, req *viewpb.SearchOnViewReques
 		scope.SchemaVersion = &search.SchemaVersion
 		scope.SkipGrowing = search.IgnoreGrowing
 		scope.Selection = subSelection(req, i)
+		hasClusterHints := !input.GetIsAdvanced() &&
+			!req.ExecutionOptions.GetFilterOnly() &&
+			len(req.GetVectorClusterHints()) > 0
+		var (
+			beforeShape   clusterquery.ProbeShape
+			hadProbeShape bool
+			beforePlan    []byte
+			beforeFieldID int64
+			beforeNq      int64
+			beforeTopk    int64
+			beforeMetric  string
+			beforeIsIter  bool
+			beforeIsAdv   bool
+		)
+		if hasClusterHints {
+			beforeShape, hadProbeShape = clusterquery.RequestProbeShape(search)
+			if hadProbeShape {
+				beforePlan = slices.Clone(search.GetSerializedExprPlan())
+				beforeFieldID = search.GetFieldId()
+				beforeNq = search.GetNq()
+				beforeTopk = search.GetTopk()
+				beforeMetric = search.GetMetricType()
+				beforeIsIter = search.GetIsIterator()
+				beforeIsAdv = search.GetIsAdvanced()
+			}
+		}
 		acquire := workerQueryAcquire.Begin()
 		reads, excluded, err := optimizeAndPin(ctx, f.provider, scope, search, f.optimizer.OptimizeSearch, req.ExecutionOptions.GetFilterOnly())
 		pruned[i] = excluded
@@ -134,6 +164,54 @@ func (f *coordinator) search(ctx context.Context, req *viewpb.SearchOnViewReques
 		}
 		search.MvccTimestamp = reads.ReadTimestamp
 		plan := &querypb.SearchRequest{Req: search, SegmentIDs: reads.IDs(), DmlChannels: []string{reads.VChannel}, Scope: reads.Scope, FilterOnly: req.ExecutionOptions.GetFilterOnly(), EnableExprCache: req.ExecutionOptions.GetEnableExprCache()}
+		if hasClusterHints {
+			probeShapeValid := false
+			if hadProbeShape {
+				unchanged := search.GetFieldId() == beforeFieldID &&
+					search.GetNq() == beforeNq &&
+					search.GetTopk() == beforeTopk &&
+					search.GetMetricType() == beforeMetric &&
+					search.GetIsIterator() == beforeIsIter &&
+					search.GetIsAdvanced() == beforeIsAdv &&
+					bytes.Equal(beforePlan, search.GetSerializedExprPlan())
+				if unchanged {
+					probeShapeValid = true
+				} else if afterShape, ok := clusterquery.RequestProbeShape(search); ok && afterShape == beforeShape {
+					probeShapeValid = true
+				}
+			}
+			nq := search.GetNq()
+			fieldID := search.GetFieldId()
+			rawHints := req.GetVectorClusterHints()
+			for _, pinned := range reads.Segments {
+				seg := pinned.Segment
+				if seg == nil {
+					continue
+				}
+				h := rawHints[seg.ID()]
+				if h == nil {
+					continue
+				}
+				info := seg.LoadInfo()
+				_, countOK := clusterquery.Count(h, nq)
+				valid := probeShapeValid &&
+					info != nil &&
+					countOK &&
+					info.GetClusterGroupId() > 0 &&
+					h.GetClusterGroupId() == info.GetClusterGroupId() &&
+					h.GetFieldId() == fieldID &&
+					h.GetNumRows() == info.GetNumOfRows()
+				if !valid {
+					metrics.ClusterQueryHintSegmentsTotal.WithLabelValues("unconstrained_fallback").Inc()
+					continue
+				}
+				if plan.VectorClusterHints == nil {
+					plan.VectorClusterHints = make(map[int64]*clusteringpb.VectorSegmentSearchHints, len(reads.Segments))
+				}
+				plan.VectorClusterHints[seg.ID()] = h
+				metrics.ClusterQueryHintSegmentsTotal.WithLabelValues(classifySegmentHintMode(h, nq)).Inc()
+			}
+		}
 		var selected []segments.Segment
 		if search.GetCollectSearchReadUsage() {
 			selected = reads.Selected()
@@ -231,4 +309,16 @@ func (f *coordinator) query(ctx context.Context, req *viewpb.QueryOnViewRequest)
 		}
 	}
 	return reduced.Payload.Result(), nil
+}
+
+func classifySegmentHintMode(h *clusteringpb.VectorSegmentSearchHints, nq int64) string {
+	if clusterquery.Empty(h, nq) {
+		return "pruned_empty"
+	}
+	for _, q := range h.GetQueries() {
+		if q.GetMode() == clusteringpb.VectorQueryClusterHint_HINT_MODE_CLUSTER_LIST {
+			return "cluster_list"
+		}
+	}
+	return "unconstrained_fallback"
 }

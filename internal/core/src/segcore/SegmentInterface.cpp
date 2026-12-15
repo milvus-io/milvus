@@ -212,7 +212,8 @@ SegmentInternalInterface::Search(
     bool filter_only,
     bool enable_expr_cache,
     milvus::tracer::SpanPtr trace_span,
-    const tracer::TraceContext* trace_ctx) const {
+    const tracer::TraceContext* trace_ctx,
+    ClusterSearchHintsPtr cluster_hints) const {
     std::shared_lock lck(mutex_);
     milvus::tracer::AddEvent("obtained_segment_lock_mutex");
 
@@ -229,6 +230,7 @@ SegmentInternalInterface::Search(
     visitor.SetReadSchema(plan->schema_);
     visitor.SetFilterOnly(filter_only);
     visitor.SetEnableExprCache(enable_expr_cache);
+    visitor.SetClusterSearchHints(std::move(cluster_hints));
     auto results = std::make_unique<SearchResult>();
     *results = visitor.get_moved_result(*plan->plan_node_);
     results->segment_ = (void*)this;

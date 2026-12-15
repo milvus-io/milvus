@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/dataview"
@@ -17,9 +18,11 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 )
 
 func TestStreamingNodeResourcesRespectDataViewManifest(t *testing.T) {
@@ -107,4 +110,388 @@ func TestQueryViewCollectionIndexInfosResolveExactIDs(t *testing.T) {
 	require.Equal(t, "old", s.GetQueryViewCollectionIndexInfos(1, 100)[0].IndexName)
 	require.Empty(t, s.GetQueryViewCollectionIndexInfos(1, 999))
 	require.Empty(t, s.GetQueryViewCollectionIndexInfos(2, 100))
+}
+
+func TestGetStreamingNodeQueryViewResourcesZeroSegmentsReturnsClusterStats(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	version := &viewpb.DataVersion{StreamingVersion: 3, CompactVersion: 1}
+	ref2 := &clusteringpb.ClusterSnapshotRef{
+		Scope:   &clusteringpb.ClusterScope{CollectionId: 1, PartitionId: 2, Channel: "v1", FieldId: 101},
+		Version: 1,
+		Path:    "files/cluster_snapshot/1/2/v1/101/1/1-uuid2/snapshot",
+	}
+	ref3 := &clusteringpb.ClusterSnapshotRef{
+		Scope:   &clusteringpb.ClusterScope{CollectionId: 1, PartitionId: 3, Channel: "v1", FieldId: 101},
+		Version: 4,
+		Path:    "files/cluster_snapshot/1/3/v1/101/1/4-uuid3/snapshot",
+	}
+	view := &viewpb.DataViewOfCollection{
+		CollectionId: 1,
+		DataVersion:  version,
+		Shards: []*viewpb.DataViewOfShard{{
+			Vchannel: "v1",
+			Partitions: []*viewpb.DataViewOfPartition{
+				{PartitionId: 2, ClusterStats: []*clusteringpb.ClusterSnapshotRef{ref2}},
+				{PartitionId: 3, ClusterStats: []*clusteringpb.ClusterSnapshotRef{ref3}},
+			},
+		}},
+	}
+	patch := mockey.Mock((*catalogkv.Catalog).ListAllDataViews).Return([]*viewpb.DataViewOfCollection{view}, nil).Build()
+	defer patch.UnPatch()
+	manager, err := dataview.RecoverManager(ctx, &catalogkv.Catalog{}, func(context.Context, int64) (bool, error) { return true, nil }, nil, nil, nil)
+	require.NoError(t, err)
+	store := metacache.NewMetaStore(nil)
+	s := &Server{dataViewManager: manager, meta: &meta.Meta{Segments: meta.NewSegmentsInfo(store), MetaStore: store}}
+	s.stateCode.Store(commonpb.StateCode_Healthy)
+
+	// 0-segment view across all partitions still returns all partition ClusterSnapshotRefs.
+	resp, err := s.GetStreamingNodeQueryViewResources(ctx, &datapb.GetStreamingNodeQueryViewResourcesRequest{
+		CollectionId: 1,
+		Vchannel:     "v1",
+		DataVersion:  version,
+	})
+	require.NoError(t, err)
+	require.NoError(t, merr.Error(resp.GetStatus()))
+	require.Empty(t, resp.GetBm25Resources())
+	require.Empty(t, resp.GetClusterResources())
+	require.Len(t, resp.GetClusterStats(), 2)
+	require.EqualValues(t, 2, resp.GetClusterStats()[0].GetScope().GetPartitionId())
+	require.EqualValues(t, 3, resp.GetClusterStats()[1].GetScope().GetPartitionId())
+
+	// Caller mutation must not corrupt in-memory DataView state.
+	resp.ClusterStats[0].Path = "mutated"
+
+	// Partition-filtered 0-segment view returns only matching partition ClusterSnapshotRefs.
+	filtered, err := s.GetStreamingNodeQueryViewResources(ctx, &datapb.GetStreamingNodeQueryViewResourcesRequest{
+		CollectionId: 1,
+		Vchannel:     "v1",
+		DataVersion:  version,
+		PartitionIds: []int64{2},
+	})
+	require.NoError(t, err)
+	require.NoError(t, merr.Error(filtered.GetStatus()))
+	require.Len(t, filtered.GetClusterStats(), 1)
+	require.Equal(t, ref2.GetPath(), filtered.GetClusterStats()[0].GetPath())
+}
+
+func TestGetStreamingNodeQueryViewResourcesClusterResources(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	version := &viewpb.DataVersion{StreamingVersion: 5, CompactVersion: 2}
+	snapRef := &clusteringpb.ClusterSnapshotRef{
+		Scope:   &clusteringpb.ClusterScope{CollectionId: 1, PartitionId: 2, Channel: "v1", FieldId: 101},
+		Version: 7,
+		Path:    "files/cluster_snapshot/1/2/v1/101/1/7-uuid/snapshot",
+	}
+	view := &viewpb.DataViewOfCollection{
+		CollectionId: 1,
+		DataVersion:  version,
+		Shards: []*viewpb.DataViewOfShard{{
+			Vchannel: "v1",
+			Partitions: []*viewpb.DataViewOfPartition{{
+				PartitionId:             2,
+				SegmentIds:              []int64{10, 11, 12, 13, 14},
+				SegmentManifestVersions: []int64{0, 0, 0, 0, 6},
+				ClusterStats:            []*clusteringpb.ClusterSnapshotRef{snapRef},
+			}},
+		}},
+	}
+	patch := mockey.Mock((*catalogkv.Catalog).ListAllDataViews).Return([]*viewpb.DataViewOfCollection{view}, nil).Build()
+	defer patch.UnPatch()
+	manager, err := dataview.RecoverManager(ctx, &catalogkv.Catalog{}, func(context.Context, int64) (bool, error) { return true, nil }, nil, nil, nil)
+	require.NoError(t, err)
+	store := metacache.NewMetaStore(nil)
+	s := &Server{dataViewManager: manager, meta: &meta.Meta{Segments: meta.NewSegmentsInfo(store), MetaStore: store}}
+	s.stateCode.Store(commonpb.StateCode_Healthy)
+
+	// Seg 10: Unclustered L1 segment (cluster_group_id == 0) -> omitted from ClusterResources.
+	s.meta.Segments.SetSegment(10, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 10, CollectionID: 1, PartitionID: 2, InsertChannel: "v1", NumOfRows: 500,
+	}))
+	// Seg 11: V2 normal Vector L2 segment with compressed LogID + LogSize.
+	s.meta.Segments.SetSegment(11, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 11, CollectionID: 1, PartitionID: 2, InsertChannel: "v1", NumOfRows: 1200,
+		ClusterGroupId: 21, ClusterSnapshotVersion: 7,
+		VectorClusterLogs: []*datapb.FieldBinlog{{
+			FieldID: 101,
+			Binlogs: []*datapb.Binlog{{LogID: 8001, LogSize: 4096, EntriesNum: 1200}},
+		}},
+	}))
+	// Seg 12: V2 normal Vector L2 segment with uncompressed LogPath + LogSize.
+	s.meta.Segments.SetSegment(12, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 12, CollectionID: 1, PartitionID: 2, InsertChannel: "v1", NumOfRows: 800,
+		ClusterGroupId: 22, ClusterSnapshotVersion: 6,
+		VectorClusterLogs: []*datapb.FieldBinlog{{
+			FieldID: 101,
+			Binlogs: []*datapb.Binlog{{
+				LogPath: metautil.BuildVectorClusterLogPath("files", 1, 2, 12, 101, 8002),
+				LogSize: 2048,
+			}},
+		}},
+	}))
+	// Seg 13: V2 Scalar or pure-NULL is_special_group L2 segment (0 MCLV).
+	s.meta.Segments.SetSegment(13, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 13, CollectionID: 1, PartitionID: 2, InsertChannel: "v1", NumOfRows: 300,
+		ClusterGroupId: 99, ClusterSnapshotVersion: 7,
+	}))
+	// Seg 14: StorageV3 clustered L2 segment pinned to historical manifest revision 6.
+	s.meta.Segments.SetSegment(14, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 14, CollectionID: 1, PartitionID: 2, InsertChannel: "v1", NumOfRows: 2500,
+		StorageVersion: storage.StorageV3,
+		ManifestPath:   packed.CommittedManifestPath("segments/14", 9, 8192, "remote"),
+		ClusterGroupId: 23, ClusterSnapshotVersion: 7,
+		VectorClusterLogs: []*datapb.FieldBinlog{{
+			FieldID: 101,
+			Binlogs: []*datapb.Binlog{{LogID: 9999, LogSize: 9999}},
+		}},
+	}))
+
+	resp, err := s.GetStreamingNodeQueryViewResources(ctx, &datapb.GetStreamingNodeQueryViewResourcesRequest{
+		CollectionId: 1,
+		Vchannel:     "v1",
+		DataVersion:  version,
+	})
+	require.NoError(t, err)
+	require.NoError(t, merr.Error(resp.GetStatus()))
+	require.Len(t, resp.GetBm25Resources(), 5)
+	require.Len(t, resp.GetClusterStats(), 1)
+	require.EqualValues(t, 7, resp.GetClusterStats()[0].GetVersion())
+
+	got := resp.GetClusterResources()
+	require.Len(t, got, 4)
+
+	require.EqualValues(t, 11, got[0].GetSegmentId())
+	require.EqualValues(t, 2, got[0].GetPartitionId())
+	require.EqualValues(t, 21, got[0].GetClusterGroupId())
+	require.EqualValues(t, 7, got[0].GetClusterSnapshotVersion())
+	require.EqualValues(t, 1200, got[0].GetNumRows())
+	require.EqualValues(t, 8001, got[0].GetMclvLogId())
+	require.EqualValues(t, 4096, got[0].GetMclvFileSize())
+	require.Empty(t, got[0].GetManifestPath())
+
+	require.EqualValues(t, 12, got[1].GetSegmentId())
+	require.EqualValues(t, 22, got[1].GetClusterGroupId())
+	require.EqualValues(t, 6, got[1].GetClusterSnapshotVersion())
+	require.EqualValues(t, 800, got[1].GetNumRows())
+	require.EqualValues(t, 8002, got[1].GetMclvLogId())
+	require.EqualValues(t, 2048, got[1].GetMclvFileSize())
+	require.Empty(t, got[1].GetManifestPath())
+
+	require.EqualValues(t, 13, got[2].GetSegmentId())
+	require.EqualValues(t, 99, got[2].GetClusterGroupId())
+	require.EqualValues(t, 300, got[2].GetNumRows())
+	require.Zero(t, got[2].GetMclvLogId())
+	require.Zero(t, got[2].GetMclvFileSize())
+	require.Empty(t, got[2].GetManifestPath())
+
+	require.EqualValues(t, 14, got[3].GetSegmentId())
+	require.EqualValues(t, 23, got[3].GetClusterGroupId())
+	require.EqualValues(t, 2500, got[3].GetNumRows())
+	require.Zero(t, got[3].GetMclvLogId())
+	require.Zero(t, got[3].GetMclvFileSize())
+	require.Equal(t, packed.MarshalManifestPath("segments/14", 6), got[3].GetManifestPath())
+}
+
+func TestGetStreamingNodeQueryViewResourcesIsolatesMalformedSegmentMCLVWithoutFailingBM25(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	version := &viewpb.DataVersion{StreamingVersion: 8, CompactVersion: 3}
+	snapRef := &clusteringpb.ClusterSnapshotRef{
+		Scope:   &clusteringpb.ClusterScope{CollectionId: 1, PartitionId: 2, Channel: "v1", FieldId: 101},
+		Version: 2,
+		Path:    "files/cluster_snapshot/1/2/v1/101/1/2-uuid/snapshot",
+	}
+	view := &viewpb.DataViewOfCollection{
+		CollectionId: 1,
+		DataVersion:  version,
+		Shards: []*viewpb.DataViewOfShard{{
+			Vchannel: "v1",
+			Partitions: []*viewpb.DataViewOfPartition{{
+				PartitionId:             2,
+				SegmentIds:              []int64{21, 22, 23},
+				SegmentManifestVersions: []int64{0, 0, 0},
+				ClusterStats:            []*clusteringpb.ClusterSnapshotRef{snapRef},
+			}},
+		}},
+	}
+	patch := mockey.Mock((*catalogkv.Catalog).ListAllDataViews).Return([]*viewpb.DataViewOfCollection{view}, nil).Build()
+	defer patch.UnPatch()
+	manager, err := dataview.RecoverManager(ctx, &catalogkv.Catalog{}, func(context.Context, int64) (bool, error) { return true, nil }, nil, nil, nil)
+	require.NoError(t, err)
+	store := metacache.NewMetaStore(nil)
+	s := &Server{dataViewManager: manager, meta: &meta.Meta{Segments: meta.NewSegmentsInfo(store), MetaStore: store}}
+	s.stateCode.Store(commonpb.StateCode_Healthy)
+
+	bm25Logs := []*datapb.FieldBinlog{{FieldID: 200, Binlogs: []*datapb.Binlog{{LogID: 77}}}}
+	// Seg 21: Healthy Vector L2 segment + BM25 stats.
+	s.meta.Segments.SetSegment(21, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 21, CollectionID: 1, PartitionID: 2, InsertChannel: "v1", NumOfRows: 100,
+		Bm25Statslogs:  bm25Logs,
+		ClusterGroupId: 10, ClusterSnapshotVersion: 2,
+		VectorClusterLogs: []*datapb.FieldBinlog{{
+			FieldID: 101,
+			Binlogs: []*datapb.Binlog{{LogID: 9021, LogSize: 1024}},
+		}},
+	}))
+	// Seg 22: Malformed Vector L2 segment with 2 MCLV binlogs (violates single-file invariant).
+	s.meta.Segments.SetSegment(22, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 22, CollectionID: 1, PartitionID: 2, InsertChannel: "v1", NumOfRows: 250,
+		Bm25Statslogs:  bm25Logs,
+		ClusterGroupId: 20, ClusterSnapshotVersion: 2,
+		VectorClusterLogs: []*datapb.FieldBinlog{{
+			FieldID: 101,
+			Binlogs: []*datapb.Binlog{{LogID: 9022, LogSize: 512}, {LogID: 9023, LogSize: 512}},
+		}},
+	}))
+	// Seg 23: Malformed Vector L2 segment with unparseable MCLV LogPath and LogID == 0.
+	s.meta.Segments.SetSegment(23, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 23, CollectionID: 1, PartitionID: 2, InsertChannel: "v1", NumOfRows: 400,
+		Bm25Statslogs:  bm25Logs,
+		ClusterGroupId: 30, ClusterSnapshotVersion: 2,
+		VectorClusterLogs: []*datapb.FieldBinlog{{
+			FieldID: 101,
+			Binlogs: []*datapb.Binlog{{LogPath: "corrupt/not-a-numeric-log-id", LogSize: 768}},
+		}},
+	}))
+
+	resp, err := s.GetStreamingNodeQueryViewResources(ctx, &datapb.GetStreamingNodeQueryViewResourcesRequest{
+		CollectionId: 1,
+		Vchannel:     "v1",
+		DataVersion:  version,
+	})
+	require.NoError(t, err)
+	require.NoError(t, merr.Error(resp.GetStatus()), "malformed single-segment MCLV must not fail shared BM25/Cluster RPC")
+	require.Len(t, resp.GetBm25Resources(), 3)
+	for _, bm25Res := range resp.GetBm25Resources() {
+		require.Len(t, bm25Res.GetBm25Binlogs(), 1)
+	}
+
+	got := resp.GetClusterResources()
+	require.Len(t, got, 3)
+	// Seg 21 stays healthy.
+	require.EqualValues(t, 21, got[0].GetSegmentId())
+	require.EqualValues(t, 10, got[0].GetClusterGroupId())
+	require.EqualValues(t, 100, got[0].GetNumRows())
+	require.EqualValues(t, 9021, got[0].GetMclvLogId())
+	require.EqualValues(t, 1024, got[0].GetMclvFileSize())
+
+	// Seg 22 & Seg 23 emit zero MCLV descriptors so SN isolates ONLY groups 20 and 30 into FallbackGroups.
+	require.EqualValues(t, 22, got[1].GetSegmentId())
+	require.EqualValues(t, 2, got[1].GetPartitionId())
+	require.EqualValues(t, 20, got[1].GetClusterGroupId())
+	require.EqualValues(t, 250, got[1].GetNumRows())
+	require.Zero(t, got[1].GetMclvLogId())
+	require.Zero(t, got[1].GetMclvFileSize())
+
+	require.EqualValues(t, 23, got[2].GetSegmentId())
+	require.EqualValues(t, 2, got[2].GetPartitionId())
+	require.EqualValues(t, 30, got[2].GetClusterGroupId())
+	require.EqualValues(t, 400, got[2].GetNumRows())
+	require.Zero(t, got[2].GetMclvLogId())
+	require.Zero(t, got[2].GetMclvFileSize())
+}
+
+func TestGetStreamingNodeQueryViewResourcesSkipsBM25ForNonBM25Collection(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	version := &viewpb.DataVersion{StreamingVersion: 4, CompactVersion: 2}
+	snapRef := &clusteringpb.ClusterSnapshotRef{
+		Scope:   &clusteringpb.ClusterScope{CollectionId: 1, PartitionId: 2, Channel: "v1", FieldId: 101},
+		Version: 3,
+		Path:    "files/cluster_snapshot/1/2/v1/101/1/3-uuid/snapshot",
+	}
+	view := &viewpb.DataViewOfCollection{
+		CollectionId: 1,
+		DataVersion:  version,
+		Shards: []*viewpb.DataViewOfShard{{
+			Vchannel: "v1",
+			Partitions: []*viewpb.DataViewOfPartition{{
+				PartitionId:             2,
+				SegmentIds:              []int64{31, 32},
+				SegmentManifestVersions: []int64{0, 5},
+				ClusterStats:            []*clusteringpb.ClusterSnapshotRef{snapRef},
+			}},
+		}},
+	}
+	patch := mockey.Mock((*catalogkv.Catalog).ListAllDataViews).Return([]*viewpb.DataViewOfCollection{view}, nil).Build()
+	defer patch.UnPatch()
+	manager, err := dataview.RecoverManager(ctx, &catalogkv.Catalog{}, func(context.Context, int64) (bool, error) { return true, nil }, nil, nil, nil)
+	require.NoError(t, err)
+	store := metacache.NewMetaStore(nil)
+	s := &Server{dataViewManager: manager, meta: &meta.Meta{Segments: meta.NewSegmentsInfo(store), MetaStore: store}}
+	s.stateCode.Store(commonpb.StateCode_Healthy)
+
+	bm25Logs := []*datapb.FieldBinlog{{FieldID: 200, Binlogs: []*datapb.Binlog{{LogID: 88}}}}
+	s.meta.Segments.SetSegment(31, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 31, CollectionID: 1, PartitionID: 2, InsertChannel: "v1", NumOfRows: 100,
+		Bm25Statslogs:  bm25Logs,
+		ClusterGroupId: 10, ClusterSnapshotVersion: 3,
+		VectorClusterLogs: []*datapb.FieldBinlog{{
+			FieldID: 101,
+			Binlogs: []*datapb.Binlog{{LogID: 9031, LogSize: 512}},
+		}},
+	}))
+	s.meta.Segments.SetSegment(32, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 32, CollectionID: 1, PartitionID: 2, InsertChannel: "v1", NumOfRows: 200,
+		StorageVersion: storage.StorageV3,
+		ManifestPath:   packed.CommittedManifestPath("segments/32", 7, 4096, "remote"),
+	}))
+
+	// 1. Non-BM25 collection: Bm25Resources must be skipped completely while ClusterStats and ClusterResources are returned.
+	store.PutCollection(&metacache.CollectionInfo{
+		ID: 1,
+		Schema: &schemapb.CollectionSchema{
+			Name: "vector_only",
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+				{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector},
+			},
+		},
+	})
+	respNoBM25, err := s.GetStreamingNodeQueryViewResources(ctx, &datapb.GetStreamingNodeQueryViewResourcesRequest{
+		CollectionId: 1,
+		Vchannel:     "v1",
+		DataVersion:  version,
+	})
+	require.NoError(t, err)
+	require.NoError(t, merr.Error(respNoBM25.GetStatus()))
+	require.Empty(t, respNoBM25.GetBm25Resources())
+	require.Len(t, respNoBM25.GetClusterStats(), 1)
+	require.Len(t, respNoBM25.GetClusterResources(), 1)
+	require.EqualValues(t, 31, respNoBM25.GetClusterResources()[0].GetSegmentId())
+	require.EqualValues(t, 9031, respNoBM25.GetClusterResources()[0].GetMclvLogId())
+
+	// 2. BM25 collection: full Bm25Resources are built and expanded alongside ClusterStats and ClusterResources.
+	store.PutCollection(&metacache.CollectionInfo{
+		ID: 1,
+		Schema: &schemapb.CollectionSchema{
+			Name: "with_bm25",
+			Fields: []*schemapb.FieldSchema{
+				{FieldID: 100, Name: "pk", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+				{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector},
+				{FieldID: 102, Name: "text", DataType: schemapb.DataType_VarChar},
+				{FieldID: 200, Name: "sparse", DataType: schemapb.DataType_SparseFloatVector},
+			},
+			Functions: []*schemapb.FunctionSchema{{
+				Name:           "bm25_fn",
+				Type:           schemapb.FunctionType_BM25,
+				InputFieldIds:  []int64{102},
+				OutputFieldIds: []int64{200},
+			}},
+		},
+	})
+	respWithBM25, err := s.GetStreamingNodeQueryViewResources(ctx, &datapb.GetStreamingNodeQueryViewResourcesRequest{
+		CollectionId: 1,
+		Vchannel:     "v1",
+		DataVersion:  version,
+	})
+	require.NoError(t, err)
+	require.NoError(t, merr.Error(respWithBM25.GetStatus()))
+	require.Len(t, respWithBM25.GetBm25Resources(), 2)
+	require.Len(t, respWithBM25.GetBm25Resources()[0].GetBm25Binlogs(), 1)
+	require.NotEmpty(t, respWithBM25.GetBm25Resources()[0].GetBm25Binlogs()[0].GetBinlogs()[0].GetLogPath())
+	require.Equal(t, packed.MarshalManifestPath("segments/32", 5), respWithBM25.GetBm25Resources()[1].GetManifestPath())
+	require.Len(t, respWithBM25.GetClusterStats(), 1)
+	require.Len(t, respWithBM25.GetClusterResources(), 1)
 }
