@@ -1,0 +1,115 @@
+package loadresource
+
+import (
+	"math"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+)
+
+func TestReopenDeleteReplay(t *testing.T) {
+	pk := &schemapb.FieldSchema{FieldID: 100, DataType: schemapb.DataType_Int64, IsPrimaryKey: true}
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{pk}}
+	base := &querypb.SegmentLoadInfo{NumOfRows: 1000000}
+	info := &querypb.SegmentLoadInfo{StorageVersion: storage.StorageV2, IsSorted: true}
+	opts := SegmentLoadingEstimateOptions{DeltaDataExpansionFactor: 4}
+	check := func(want uint64) {
+		t.Helper()
+		usage, reason, err := EstimateReopenResource(t.Context(), schema, info, ReopenActions{ReplayBase: base}, opts, nil)
+		require.NoError(t, err)
+		require.Empty(t, reason)
+		require.Equal(t, SegmentResourceUsage{MemoryBytes: want}, usage)
+	}
+	check(0) // No cold PK build without replay.
+	info.Deltalogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{
+		{EntriesNum: 2, MemorySize: 32}, {EntriesNum: 3, MemorySize: 48},
+	}}}
+	check(5*96 + 24000000) // One cold build on the unsorted physical base.
+	base.IsSorted = true
+	check(5 * 96)
+	stats := &datapb.Statistics{DeleteNumRows: 5000000, DeltaBinlogSize: 80000000, LoadResource: &datapb.LoadResourceStatistics{}}
+	info = &querypb.SegmentLoadInfo{StorageVersion: storage.StorageV3, ManifestPath: "manifest", Stats: stats}
+	check(480000000)
+	base.IsSorted = false
+	check(504000000)
+	stats.DeleteNumRows, stats.DeltaBinlogSize = 0, 0
+	check(0)
+
+	pk.DataType = schemapb.DataType_VarChar
+	pk.TypeParams = []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "4096"}}
+	base.IsSorted = true
+	stats.DeleteNumRows, stats.DeltaBinlogSize = 10, 130
+	check(128*10 + 4*130)
+	stats.DeltaBinlogSize = 40120
+	check(128*10 + 4*40120)
+	base.IsSorted = false
+	stats.LoadResource.ColumnGroups = []*datapb.ColumnGroupStatistics{{FieldIds: []int64{100, 101}, MemorySize: 30000000}}
+	check(128*10 + 4*40120 + 64000000 + 30000000)
+
+	// Legacy compressed sizes cannot bound the PK or delete strings.
+	log := &datapb.Binlog{EntriesNum: 2, MemorySize: 12, LogSize: 12}
+	info = &querypb.SegmentLoadInfo{
+		StorageVersion: storage.StorageV2,
+		Deltalogs:      []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{log}}},
+		BinlogPaths: []*datapb.FieldBinlog{
+			{FieldID: 101}, {FieldID: 100, Binlogs: []*datapb.Binlog{{MemorySize: 32, LogSize: 32}}},
+		},
+	}
+	check(128*2 + 4*4096*2 + 64000000 + 4096000000)
+}
+
+func TestReopenDeleteFallbackAndOverflow(t *testing.T) {
+	pk := &schemapb.FieldSchema{FieldID: 100, DataType: schemapb.DataType_Int64, IsPrimaryKey: true}
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{pk}}
+	info := &querypb.SegmentLoadInfo{StorageVersion: storage.StorageV3, ManifestPath: "manifest"}
+	opts := SegmentLoadingEstimateOptions{}
+	check := func(overflow bool) {
+		t.Helper()
+		usage, reason, err := EstimateReopenResource(t.Context(), schema, info, ReopenActions{}, opts, nil)
+		require.Zero(t, usage)
+		if overflow {
+			require.ErrorIs(t, err, merr.ErrServiceInternal)
+		} else {
+			require.NoError(t, err)
+			require.NotEmpty(t, reason)
+		}
+	}
+	check(false)
+	info.Stats = &datapb.Statistics{DeleteNumRows: 1, LoadResource: &datapb.LoadResourceStatistics{}}
+	check(false)
+	info.Stats.DeleteNumRows, info.Stats.DeltaBinlogSize = 0, 16
+	check(false)
+	log := &datapb.Binlog{EntriesNum: 1, MemorySize: 16}
+	info = &querypb.SegmentLoadInfo{StorageVersion: storage.StorageV2, Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{log}}}}
+	check(false) // Missing physical row count.
+	info.NumOfRows = math.MaxInt64
+	check(true)
+	info.NumOfRows = 100
+	log.EntriesNum = math.MaxInt64
+	check(true)
+	log.EntriesNum = 1
+	log.LogSize = log.MemorySize
+	opts.DeltaDataExpansionFactor = math.MaxFloat64
+	check(true)
+	opts.DeltaDataExpansionFactor = 2
+	pk.IsPrimaryKey = false
+	check(false)
+	pk.IsPrimaryKey, pk.DataType = true, schemapb.DataType_VarChar
+	check(false)
+	log.LogSize = 0
+	check(false)
+	log.MemorySize = math.MaxInt64
+	check(true)
+	log.MemorySize = 16
+	pk.TypeParams = []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "32"}}
+	info.NumOfRows = math.MaxInt64
+	check(true)
+}

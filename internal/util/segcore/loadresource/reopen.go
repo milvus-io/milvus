@@ -21,6 +21,10 @@ type ReopenActions struct {
 	Binlogs  []int64
 	Groups   [][]int64
 	Fallback string
+
+	// Delete replay runs on the physical segment before publishing the fork.
+	// This metadata is supplied locally, never by the native plan.
+	ReplayBase *querypb.SegmentLoadInfo `json:"-"`
 }
 
 type ReopenIndex struct {
@@ -136,20 +140,8 @@ func EstimateReopenResource(ctx context.Context, schema *schemapb.CollectionSche
 		}
 		chargedGroups[match] = struct{}{}
 	}
-	// QueryView replays historical deltas even on metadata-only transitions.
-	for _, delta := range deltas {
-		if !hasReopenSizes(delta) {
-			return SegmentResourceUsage{}, "missing delta size", nil
-		}
-		size := loadingFieldBinlogMemorySize(delta)
-		factor := float64(2)
-		if size == loadingFieldBinlogDiskSize(delta) {
-			factor = max(factor, options.DeltaDataExpansionFactor)
-		}
-		peak := math.Ceil(float64(size) * factor)
-		if size <= 0 || peak >= math.MaxUint64 || !addPeak(&usage, uint64(peak), 0) {
-			return SegmentResourceUsage{}, "", merr.WrapErrServiceInternalMsg("reopen delta peak overflow")
-		}
+	if reason, err := chargeReopenDeletes(&usage, schema, info, actions.ReplayBase, logs, deltas, options); reason != "" || err != nil {
+		return SegmentResourceUsage{}, reason, err
 	}
 	return usage, "", nil
 }
@@ -168,69 +160,5 @@ func addPeak(usage *SegmentResourceUsage, memory, disk uint64) bool {
 	}
 	usage.MemoryBytes += memory
 	usage.DiskBytes += disk
-	return true
-}
-
-func chargeReopenColumn(usage *SegmentResourceUsage, schema *schemapb.CollectionSchema, log *datapb.FieldBinlog, options SegmentLoadingEstimateOptions) bool {
-	if len(log.GetBinlogs()) == 0 {
-		return false
-	}
-	fields := log.GetChildFields()
-	if len(fields) == 0 {
-		fields = []int64{log.GetFieldID()}
-	}
-	var mmap, heap, timestamp, variable bool
-	var systemFields, userFields bool
-	var heapArrays, mappedArrays reopenArrayLayout
-	for _, id := range fields {
-		if id == common.TimeStampField || id == common.RowIDField {
-			timestamp = timestamp || id == common.TimeStampField
-			systemFields = true
-			continue
-		}
-		userFields = true
-		field := typeutil.GetFieldByID(schema, id)
-		if field == nil || field.GetDataType() == schemapb.DataType_Geometry {
-			return false
-		}
-		mapped := isLoadingDataMmapEnabled(field, options)
-		if field.GetDataType() == schemapb.DataType_Array {
-			layout := &heapArrays
-			if mapped {
-				layout = &mappedArrays
-			}
-			if !layout.add(field) {
-				return false
-			}
-			continue
-		}
-		mmap = mmap || mapped
-		heap = heap || !mapped
-		variable = variable || doubleMemoryDataType(field.GetDataType())
-	}
-	if systemFields {
-		// System columns follow scalar mmap. In a mixed group the native
-		// projections can have different policies, so retain the heap margin.
-		mmap = mmap || options.MmapScalarField
-		heap = heap || userFields || !options.MmapScalarField
-	}
-	for _, binlog := range log.GetBinlogs() {
-		if binlog.GetMemorySize() <= 0 || (timestamp && binlog.GetEntriesNum() <= 0) {
-			return false
-		}
-		size := uint64(binlog.GetMemorySize())
-		// Allow one full decode buffer in addition to the resident column.
-		// Mixed groups can allocate both mmap files and heap storage.
-		if !addPeak(usage, size, 0) || (heap && !addPeak(usage, size, 0)) ||
-			(mmap && !addPeak(usage, 0, size)) || (variable && !addPeak(usage, size, 0)) {
-			return false
-		}
-		if !heapArrays.charge(usage, binlog, false) || !mappedArrays.charge(usage, binlog, true) {
-			return false
-		}
-		if timestamp && (binlog.GetEntriesNum() > math.MaxUint64/8 || !addPeak(usage, uint64(binlog.GetEntriesNum())*8, 0)) {
-			return false
-		}
-	}
 	return true
 }

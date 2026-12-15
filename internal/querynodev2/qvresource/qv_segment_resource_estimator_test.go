@@ -90,17 +90,30 @@ func TestQueryViewReopenMissingManifestStats(t *testing.T) {
 	info := &querypb.SegmentLoadInfo{ManifestPath: "manifest", SegmentID: 1}
 	manifest := &packed.LoadManifest{}
 	defer mockey.Mock(packed.LoadManifestFromContext).Return(manifest).Build().UnPatch()
-	defer mockey.Mock((*packed.LoadManifest).DeltaPaths).Return([]string{"delta"}).Build().UnPatch()
+	var paths []string
+	defer mockey.Mock((*packed.LoadManifest).DeltaPaths).To(func(*packed.LoadManifest) []string { return paths }).Build().UnPatch()
 	resource := &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{{FieldIds: []int64{100}, MemorySize: 25}}}
 	for _, mode := range []string{"compare", "incremental"} {
 		t.Run(mode, func(t *testing.T) {
 			previous := cfg.ReopenResourceEstimateMode.SwapTempValue(mode)
 			defer cfg.ReopenResourceEstimateMode.SwapTempValue(previous)
-			for _, stats := range []*datapb.Statistics{nil, {DeltaBinlogSize: 1}, {LoadResource: resource}, {DeltaBinlogSize: 1, LoadResource: &datapb.LoadResourceStatistics{}}} {
+			paths = []string{"delta"}
+			for _, stats := range []*datapb.Statistics{
+				nil,
+				{DeltaBinlogSize: 1},
+				{LoadResource: resource},
+				{DeltaBinlogSize: 1, LoadResource: &datapb.LoadResourceStatistics{}},
+				{DeltaBinlogSize: 16, LoadResource: resource},
+				{DeleteNumRows: 1, LoadResource: resource},
+			} {
 				info.Stats = stats
 				require.Nil(t, estimator.ReopenPreparation(t.Context(), info, runtime))
 			}
-			info.Stats = &datapb.Statistics{DeltaBinlogSize: 1, LoadResource: resource}
+			info.Stats = &datapb.Statistics{DeltaBinlogSize: 16, DeleteNumRows: 1, LoadResource: resource}
+			require.NotNil(t, estimator.ReopenPreparation(t.Context(), info, runtime))
+			paths = nil
+			require.Nil(t, estimator.ReopenPreparation(t.Context(), info, runtime))
+			info.Stats = &datapb.Statistics{LoadResource: resource}
 			require.NotNil(t, estimator.ReopenPreparation(t.Context(), info, runtime))
 		})
 	}

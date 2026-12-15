@@ -45,8 +45,15 @@ func (e *queryViewSegmentResourceEstimator) ReopenPreparation(ctx context.Contex
 		// statistics. Admit them exactly as ordinary loads, even in compare mode.
 		manifest := packed.LoadManifestFromContext(ctx, path)
 		stats := info.GetStats()
-		if manifest == nil || len(info.GetBinlogPaths()) != 0 || len(stats.GetLoadResource().GetColumnGroups()) == 0 ||
-			(len(manifest.DeltaPaths()) > 0 && stats.GetDeltaBinlogSize() <= 0) {
+		if manifest == nil || len(info.GetBinlogPaths()) != 0 || len(stats.GetLoadResource().GetColumnGroups()) == 0 {
+			return nil
+		}
+		paths := manifest.DeltaPaths()
+		if len(paths) > 0 {
+			if stats.GetDeltaBinlogSize() <= 0 || stats.GetDeleteNumRows() <= 0 {
+				return nil
+			}
+		} else if stats.GetDeltaBinlogSize() != 0 || stats.GetDeleteNumRows() != 0 || stats.GetDeltaBinlogCount() != 0 {
 			return nil
 		}
 	}

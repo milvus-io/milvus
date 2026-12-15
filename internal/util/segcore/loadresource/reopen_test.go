@@ -52,20 +52,21 @@ func TestReopenPhysicalReads(t *testing.T) {
 	large.Binlogs[0].MemorySize = 4096
 	info.BinlogPaths = append(info.BinlogPaths, small)
 	check(ReopenActions{Binlogs: []int64{20}}, 0, 0, true)
-	info.Deltalogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 12, LogSize: 12}}}}
-	check(ReopenActions{}, 48, 0, false)
+	info.IsSorted = true
+	info.Deltalogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{EntriesNum: 1, MemorySize: 32, LogSize: 32}}}}
+	check(ReopenActions{}, 128, 0, false)
 	info.Deltalogs[0].Binlogs[0].MemorySize = 0
 	check(ReopenActions{}, 0, 0, true)
 	group := &datapb.ColumnGroupStatistics{GroupId: 73, FieldIds: []int64{101, 100}, MemorySize: 50}
-	info = &querypb.SegmentLoadInfo{StorageVersion: storage.StorageV3, ManifestPath: "manifest", Stats: &datapb.Statistics{
-		DeltaBinlogSize: 12, LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{
+	info = &querypb.SegmentLoadInfo{StorageVersion: storage.StorageV3, IsSorted: true, ManifestPath: "manifest", Stats: &datapb.Statistics{
+		DeltaBinlogSize: 16, DeleteNumRows: 1, LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{
 			{GroupId: 0, FieldIds: []int64{102}, MemorySize: 4096}, group,
 		}},
 	}}
-	check(ReopenActions{Groups: [][]int64{{100, 101}}}, 174, 0, false)
+	check(ReopenActions{Groups: [][]int64{{100, 101}}}, 246, 0, false)
 	// An eager read and multiple lazy projections share one group charge.
-	check(ReopenActions{Groups: [][]int64{{100, 101}, {101, 100}, {100, 101}}}, 174, 0, false)
-	check(ReopenActions{Groups: [][]int64{{102}, {100, 101}, {102}, {101, 100}}}, 4270, 4096, false)
+	check(ReopenActions{Groups: [][]int64{{100, 101}, {101, 100}, {100, 101}}}, 246, 0, false)
+	check(ReopenActions{Groups: [][]int64{{102}, {100, 101}, {102}, {101, 100}}}, 4342, 4096, false)
 	require.Equal(t, []int64{101, 100}, group.FieldIds)
 	check(ReopenActions{Groups: [][]int64{{100, 101}, {999}}}, 0, 0, true)
 	check(ReopenActions{Groups: [][]int64{{100}}}, 0, 0, true)
@@ -95,7 +96,7 @@ func TestReopenSystemColumnMmap(t *testing.T) {
 		{"timestamp mapped", []int64{common.TimeStampField}, true, false, 96, 64},
 		{"system mapped", []int64{common.RowIDField, common.TimeStampField}, true, false, 96, 64},
 		{"system heap", []int64{common.RowIDField, common.TimeStampField}, false, true, 160, 0},
-		{"mixed scalar", []int64{common.RowIDField, 100}, true, false, 128, 64},
+		{"mixed scalar", []int64{common.RowIDField, 100}, true, false, 64, 64},
 		{"mixed vector on heap", []int64{101, common.TimeStampField}, true, false, 160, 64},
 		{"mixed vector mapped", []int64{common.TimeStampField, 101}, false, true, 160, 64},
 	} {
@@ -140,17 +141,19 @@ func TestReopenReplacementPeak(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, reason)
 		require.Equal(t, SegmentResourceUsage{MemoryBytes: 500, DiskBytes: 120, FieldGPUMemoryBytes: []uint64{500}}, usage)
+		schema.Fields = append(schema.Fields, &schemapb.FieldSchema{FieldID: 100, IsPrimaryKey: true, DataType: schemapb.DataType_Int64})
+		info.IsSorted = true
 		info.StorageVersion = storage.StorageV3
 		info.ManifestPath = "manifest"
-		info.Stats = &datapb.Statistics{DeltaBinlogSize: 12, LoadResource: &datapb.LoadResourceStatistics{
+		info.Stats = &datapb.Statistics{DeltaBinlogSize: 16, DeleteNumRows: 1, LoadResource: &datapb.LoadResourceStatistics{
 			ColumnGroups: []*datapb.ColumnGroupStatistics{{FieldIds: []int64{101}, MemorySize: 50}},
 		}}
 		actions.Groups = [][]int64{{101}, {101}}
 		usage, reason, err = run()
 		require.NoError(t, err)
 		require.Empty(t, reason)
-		// The group contributes 100 bytes, the index 500, and delete replay 24.
-		require.Equal(t, SegmentResourceUsage{MemoryBytes: 624, DiskBytes: 120, FieldGPUMemoryBytes: []uint64{500}}, usage)
+		// The group contributes 100 bytes, the index 500, and delete replay 96.
+		require.Equal(t, SegmentResourceUsage{MemoryBytes: 696, DiskBytes: 120, FieldGPUMemoryBytes: []uint64{500}}, usage)
 		failure = merr.ErrServiceNotReady
 		_, _, err = run()
 		require.ErrorIs(t, err, failure)

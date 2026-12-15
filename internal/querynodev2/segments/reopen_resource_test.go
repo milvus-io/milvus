@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/bytedance/mockey"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/atomic"
 	"google.golang.org/protobuf/proto"
@@ -13,8 +15,10 @@ import (
 	"github.com/milvus-io/milvus/internal/querynodev2/segments/state"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
+	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -32,6 +36,8 @@ func TestReopenAdmissionAndCleanup(t *testing.T) {
 		{"small replacement", "incremental", mib, nil},
 		{"equal size large replacement", "incremental", 10 * mib, merr.ErrSegmentRequestResourceFailed},
 		{"no-op", "incremental", 0, nil},
+		{"delete replay limit", "incremental", 0, merr.ErrSegmentRequestResourceFailed},
+		{"cold PK limit", "incremental", 0, merr.ErrSegmentRequestResourceFailed},
 		{"comparison reserves full", "compare", mib, merr.ErrSegmentRequestResourceFailed},
 		{"unknown plan", "incremental", mib, merr.ErrSegmentRequestResourceFailed},
 		{"legacy index size", "incremental", 0, merr.ErrSegmentRequestResourceFailed},
@@ -66,6 +72,14 @@ func TestReopenAdmissionAndCleanup(t *testing.T) {
 				SegmentID: 10, CollectionID: 1, NumOfRows: 10,
 				BinlogPaths: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{MemorySize: 20 * int64(mib)}}}},
 				IndexInfos:  []*querypb.FieldIndexInfo{{FieldID: 100, IndexID: 1, BuildID: 2, IndexVersion: 3, IndexSize: int64(tc.peak), IndexFilePaths: []string{"index"}}},
+			}
+			switch tc.name {
+			case "delete replay limit":
+				info.IsSorted = true
+				info.Deltalogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{EntriesNum: 100000, MemorySize: 1600000}}}}
+			case "cold PK limit":
+				info.NumOfRows = 1000000
+				info.Deltalogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{EntriesNum: 1, MemorySize: 16}}}}
 			}
 			original := proto.Clone(info)
 			local := &LocalSegment{baseSegment: baseSegment{loadInfo: atomic.NewPointer(info)}, ptrLock: state.NewLoadStateLock(state.LoadStateDataLoaded)}
@@ -112,7 +126,7 @@ func TestReopenAdmissionAndCleanup(t *testing.T) {
 					return tc.want
 				}
 				actions := loadresource.ReopenActions{Indexes: []loadresource.ReopenIndex{{Field: 100, Index: 1, Build: 2, Version: 3}}}
-				if tc.name == "no-op" {
+				if tc.name == "no-op" || tc.name == "delete replay limit" || tc.name == "cold PK limit" {
 					actions = loadresource.ReopenActions{}
 				}
 				if tc.name == "unknown plan" {
@@ -130,8 +144,27 @@ func TestReopenAdmissionAndCleanup(t *testing.T) {
 				}
 				return nil
 			}).Build().UnPatch()
+			count := func(outcome string) uint64 {
+				observer := metrics.QueryStageDuration.WithLabelValues("queryNode", "segment_load", "reserve", outcome)
+				var sample dto.Metric
+				require.NoError(t, observer.(prometheus.Metric).Write(&sample))
+				return sample.GetHistogram().GetSampleCount()
+			}
+			success, failures := count("success"), count("error")
 			read, err := loader.PrepareReopen(ctx, local, source, info, collection, tc.mode)
 			require.ErrorIs(t, err, tc.want)
+			switch tc.name {
+			case "metadata limit":
+				require.Equal(t, failures+1, count("error"))
+				require.Equal(t, success, count("success"))
+			case "delete replay limit", "cold PK limit", "equal size large replacement":
+				require.Equal(t, failures+1, count("error"))
+				require.Equal(t, success+1, count("success"))
+				require.Zero(t, deltas)
+			case "small replacement", "no-op":
+				require.Equal(t, success+2, count("success"))
+				require.Equal(t, failures, count("error"))
+			}
 			if err == nil {
 				require.NotNil(t, read)
 				read.ReleaseReadState()
@@ -166,4 +199,23 @@ func TestReopenFallbackPreservesFullEstimate(t *testing.T) {
 		require.Zero(t, usage.MemorySize)
 		require.Zero(t, usage.DiskSize)
 	}
+}
+
+func TestReopenEstimateCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	// The pool pre-handler fires after submission, before the worker closure.
+	pool := conc.NewPool[any](1, conc.WithPreHandler(cancel))
+	defer pool.Release()
+	defer mockey.Mock(GetDynamicPool).Return(pool).Build().UnPatch()
+	calls := 0
+	fn := func() error {
+		calls++
+		return merr.ErrServiceUnavailable
+	}
+	require.ErrorIs(t, runReopenEstimate(ctx, fn), context.Canceled)
+	require.ErrorIs(t, runReopenEstimate(ctx, fn), context.Canceled)
+	require.Zero(t, calls)
+	require.ErrorIs(t, runReopenEstimate(t.Context(), fn), merr.ErrServiceUnavailable)
+	require.Equal(t, 1, calls)
 }

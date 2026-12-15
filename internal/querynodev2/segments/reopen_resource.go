@@ -12,6 +12,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/stage"
 )
 
 // ReopenLoader is available only on the local physical loader. The caller
@@ -28,6 +29,16 @@ func reopenMetadataBytes(info *querypb.SegmentLoadInfo, schema *schemapb.Collect
 	return fixed + 8*uint64(proto.Size(info)+proto.Size(schema)) + 4096*uint64(len(schema.GetFields())+len(info.GetIndexInfos()))
 }
 
+// Use the same segment_load/reserve histogram as QueryView's full reservation.
+var reopenReserve = stage.New("queryNode", "segment_load", "reserve")
+
+func (loader *segmentLoader) reserveReopen(ctx context.Context, logger *mlog.Logger, usage *ResourceUsage) (LoadResource, error) {
+	started := time.Now()
+	reservation, err := loader.reserveEstimatedResource(ctx, logger, usage, usage.MemorySize)
+	reopenReserve.Observe(time.Since(started), stage.Outcome(err))
+	return reservation, err
+}
+
 func (loader *segmentLoader) PrepareReopen(ctx context.Context, local *LocalSegment, reuse ReadState, target *querypb.SegmentLoadInfo, collection *Collection, mode string) (ReadState, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -38,7 +49,7 @@ func (loader *segmentLoader) PrepareReopen(ctx context.Context, local *LocalSegm
 	// ResolveLegacyBinlogChildFields and ComputeDiff copy the source metadata.
 	// A small target can replace a much larger source.
 	metadata := reopenMetadataBytes(target, schema) + 2*reuse.(*sealedReadState).loadInfoBytes
-	plan, err := loader.reserveEstimatedResource(ctx, logger, &ResourceUsage{MemorySize: metadata}, metadata)
+	plan, err := loader.reserveReopen(ctx, logger, &ResourceUsage{MemorySize: metadata})
 	if err != nil {
 		return nil, err
 	}
@@ -56,6 +67,7 @@ func (loader *segmentLoader) PrepareReopen(ctx context.Context, local *LocalSegm
 	}()
 	return local.prepareReadState(ctx, reuse, info, collection, func(actions loadresource.ReopenActions) error {
 		elapsed := time.Since(started)
+		actions.ReplayBase = local.LoadInfo()
 		usage, err := loader.reopenUsage(ctx, schema, info, actions, mode, metadata, elapsed)
 		if err != nil {
 			return err
@@ -66,7 +78,7 @@ func (loader *segmentLoader) PrepareReopen(ctx context.Context, local *LocalSegm
 		if usage.MemorySize > math.MaxInt64 || usage.DiskSize > math.MaxInt64 {
 			return merr.WrapErrServiceInternalMsg("reopen resource peak overflow")
 		}
-		execution, err = loader.reserveEstimatedResource(ctx, logger, usage, usage.MemorySize)
+		execution, err = loader.reserveReopen(ctx, logger, usage)
 		if err != nil {
 			return err
 		}
@@ -76,12 +88,27 @@ func (loader *segmentLoader) PrepareReopen(ctx context.Context, local *LocalSegm
 	})
 }
 
+func runReopenEstimate(ctx context.Context, fn func() error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, err := GetDynamicPool().Submit(func() (any, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return nil, fn()
+	}).Await()
+	return err
+}
+
 func (loader *segmentLoader) reopenUsage(ctx context.Context, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, actions loadresource.ReopenActions, mode string, metadata uint64, elapsed time.Duration) (*ResourceUsage, error) {
 	options := loadresource.DefaultSegmentLoadingEstimateOptions()
 	estimate, reason, err := loadresource.EstimateReopenResource(ctx, schema, info, actions, options, func(fn func() error) error {
-		_, err := GetDynamicPool().Submit(func() (any, error) { return nil, fn() }).Await()
-		return err
+		return runReopenEstimate(ctx, fn)
 	})
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
 	if err != nil {
 		if mode != "compare" {
 			return nil, err

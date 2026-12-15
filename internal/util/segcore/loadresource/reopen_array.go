@@ -10,7 +10,7 @@ import (
 )
 
 // The packed writer counts Arrow Binary bytes, including serialized ScalarField
-// messages. Bound all arrays sharing a storage policy together so the same
+// messages. Bound all arrays in the physical group together so the same
 // encoded group is not expanded once per field.
 type reopenArrayLayout struct {
 	fields, nullable uint64
@@ -62,15 +62,7 @@ func (a *reopenArrayLayout) add(field *schemapb.FieldSchema) bool {
 	return true
 }
 
-// Saturate each independent upper bound before taking their minimum.
-func arrayProduct(x, y uint64) uint64 {
-	if y != 0 && x > math.MaxUint64/y {
-		return math.MaxUint64
-	}
-	return x * y
-}
-
-func (a *reopenArrayLayout) charge(usage *SegmentResourceUsage, log *datapb.Binlog, mapped bool) bool {
+func (a *reopenArrayLayout) charge(usage *SegmentResourceUsage, log *datapb.Binlog, placement reopenPlacement) bool {
 	if a.fields == 0 {
 		return true
 	}
@@ -78,10 +70,10 @@ func (a *reopenArrayLayout) charge(usage *SegmentResourceUsage, log *datapb.Binl
 		return false
 	}
 	rows := uint64(log.GetEntriesNum())
-	payload := arrayProduct(rows, a.bytesPerRow)
+	payload := reopenProduct(rows, a.bytesPerRow)
 	// The catalog may backfill MemorySize from the compressed log size.
 	if log.GetMemorySize() != log.GetLogSize() {
-		payload = min(payload, arrayProduct(uint64(log.GetMemorySize()), a.expansion))
+		payload = min(payload, reopenProduct(uint64(log.GetMemorySize()), a.expansion))
 	}
 
 	// ArrayChunkWriter keeps a milvus::Array per row and the interleaved
@@ -91,22 +83,14 @@ func (a *reopenArrayLayout) charge(usage *SegmentResourceUsage, log *datapb.Binl
 		return false
 	}
 	header := 8*rows + 4
-	if !addPeak(usage, arrayProduct(a.fields, cachedArrayBytes*rows), 0) ||
-		!addPeak(usage, arrayProduct(a.fields, header), 0) ||
+	if !addPeak(usage, reopenProduct(a.fields, cachedArrayBytes*rows), 0) ||
+		!addPeak(usage, reopenProduct(a.fields, header), 0) ||
 		!addPeak(usage, payload, 0) {
 		return false
 	}
 	// Only the target can be mapped. It includes the header, one padding
 	// byte per array chunk and a validity bitmap for each nullable field.
-	target := &usage.MemoryBytes
-	if mapped {
-		target = &usage.DiskBytes
-	}
-	for _, n := range []uint64{payload, arrayProduct(a.fields, header+1), arrayProduct(a.nullable, (rows+7)/8)} {
-		if n > math.MaxUint64-*target {
-			return false
-		}
-		*target += n
-	}
-	return true
+	return placement.charge(usage, payload) &&
+		placement.charge(usage, reopenProduct(a.fields, header+1)) &&
+		placement.charge(usage, reopenProduct(a.nullable, (rows+7)/8))
 }
