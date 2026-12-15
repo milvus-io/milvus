@@ -22,14 +22,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/metastore"
+	"github.com/milvus-io/milvus/internal/mocks/mock_metastore"
 	"github.com/milvus-io/milvus/internal/pkindex/dedup"
 	"github.com/milvus-io/milvus/internal/pkindex/engine"
+	"github.com/milvus-io/milvus/internal/storage"
+	snpkindex "github.com/milvus-io/milvus/internal/streamingnode/server/pkindex"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
@@ -41,13 +47,22 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/registry"
+	internaltypes "github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/internal/util/idalloc"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/rootcoordpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	msgadaptor "github.com/milvus-io/milvus/pkg/v3/streaming/util/message/adaptor"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/options"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
 
 type chainMemoryEngine struct {
@@ -97,11 +112,11 @@ func newChainPKIndexLookup(vchannel string, dt schemapb.DataType) *chainPKIndexL
 	}
 }
 
-func (l *chainPKIndexLookup) Lookup(vchannel string) (interceptors.PKIndexTarget, bool) {
+func (l *chainPKIndexLookup) Lookup(vchannel string) (interceptors.PKIndexTarget, bool, error) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	t, ok := l.targets[vchannel]
-	return t, ok
+	return t, ok, nil
 }
 
 func (l *chainPKIndexLookup) closeAll() {
@@ -464,4 +479,147 @@ func TestPKIndexChainConcurrentSamePKAndFlush(t *testing.T) {
 	}
 	assert.Equal(t, 1, insertCount)
 	assert.Equal(t, writers-1, upsertCount)
+}
+
+// TestPKIndexChainRecoveryOpenAndReopen exercises the production wiring
+// end-to-end: RecoveryStorage recovers and owns the pkindex, opener adapts
+// RecoverySnapshot.PKIndex into PKIndexLookup, CreateCollection opens the
+// index on the write path, live observe applies persisted writes into Pebble,
+// and reopening the WAL replays the WAL to recover the index state.
+func TestPKIndexChainRecoveryOpenAndReopen(t *testing.T) {
+	const (
+		pchannel = "pk-chain-recovery-p0"
+		vchannel = "pk-chain-recovery-p0_1v0"
+		colID    = int64(1)
+		partID   = int64(10)
+	)
+	walimplstest.Reset()
+	paramtable.Init()
+	params := paramtable.Get()
+	params.Save(params.StreamingCfg.WALWriteAheadBufferKeepalive.Key, "500ms")
+	params.Save(params.StreamingCfg.WALWriteAheadBufferCapacity.Key, "10k")
+
+	env := snpkindex.NewFakeEnv(t, t.TempDir())
+
+	rc := idalloc.NewMockRootCoordClient(t)
+	rc.EXPECT().GetPChannelInfo(mock.Anything, mock.Anything).Return(&rootcoordpb.GetPChannelInfoResponse{}, nil).Maybe()
+	rc.EXPECT().AllocSegment(mock.Anything, mock.Anything).Return(&datapb.AllocSegmentResponse{Status: merr.Success()}, nil).Maybe()
+	rc.EXPECT().SaveBinlogPaths(mock.Anything, mock.Anything).Return(merr.Success(), nil).Maybe()
+
+	var catalogMu sync.Mutex
+	var savedCheckpoint *streamingpb.WALCheckpoint
+	catalog := mock_metastore.NewMockStreamingNodeCataLog(t)
+	queryViewsPatch := mockey.Mock((*mock_metastore.MockStreamingNodeCataLog).ListQueryViews).Return(nil, nil).Build()
+	t.Cleanup(func() { queryViewsPatch.UnPatch() })
+	catalog.EXPECT().GetConsumeCheckpoint(mock.Anything, mock.Anything).RunAndReturn(func(context.Context, string) (*streamingpb.WALCheckpoint, error) {
+		catalogMu.Lock()
+		defer catalogMu.Unlock()
+		if savedCheckpoint == nil {
+			return nil, nil
+		}
+		return proto.Clone(savedCheckpoint).(*streamingpb.WALCheckpoint), nil
+	}).Maybe()
+	catalog.EXPECT().ListSegmentAssignment(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+	catalog.EXPECT().ListVChannel(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+	catalog.EXPECT().GetSalvageCheckpoint(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
+	catalog.EXPECT().SaveRecoverySnapshot(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(func(_ context.Context, _ string, snap *metastore.WALRecoverySnapshot) error {
+		catalogMu.Lock()
+		defer catalogMu.Unlock()
+		if snap != nil && snap.ConsumeCheckpoint != nil && savedCheckpoint == nil {
+			// Retain the initial checkpoint so Term 2 replays Term 1's WAL
+			// (CreateCollection + Inserts) from the beginning.
+			savedCheckpoint = proto.Clone(snap.ConsumeCheckpoint).(*streamingpb.WALCheckpoint)
+		}
+		return nil
+	}).Maybe()
+	fMixCoordClient := syncutil.NewFuture[internaltypes.MixCoordClient]()
+	fMixCoordClient.Set(rc)
+	resource.InitForTest(
+		t,
+		resource.OptMixCoordClient(fMixCoordClient),
+		resource.OptStreamingNodeCatalog(catalog),
+		resource.OptChunkManager(storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))),
+		resource.OptPKIndexManager(env.Manager),
+	)
+
+	prevWAL := message.GetDefaultWALName()
+	message.RegisterDefaultWALName(message.WALNameTest)
+	t.Cleanup(func() { message.RegisterDefaultWALName(prevWAL) })
+
+	openWAL := func(term int64) (wal.Opener, wal.WAL) {
+		opener, err := registry.MustGetBuilder(
+			message.WALNameTest,
+			idempotency.NewInterceptorBuilder(),
+			redo.NewInterceptorBuilder(),
+			lock.NewInterceptorBuilder(),
+			replicate.NewInterceptorBuilder(),
+			timetick.NewInterceptorBuilder(),
+			shard.NewInterceptorBuilder(),
+			partialupdate.NewInterceptorBuilder(),
+		).Build()
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		w, err := opener.Open(ctx, &wal.OpenOption{
+			Channel:        types.PChannelInfo{Name: pchannel, Term: term},
+			DisableFlusher: true,
+		})
+		require.NoError(t, err)
+		return opener, w
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// Term 1: create collection and insert pk=10 twice.
+	opener1, w1 := openWAL(1)
+	createMsg := message.NewCreateCollectionMessageBuilderV1().
+		WithVChannel(vchannel).
+		WithHeader(&messagespb.CreateCollectionMessageHeader{CollectionId: colID, PartitionIds: []int64{partID}}).
+		WithBody(&msgpb.CreateCollectionRequest{CollectionName: "pk_chain_col", CollectionSchema: pkChainSchema()}).
+		MustBuildMutable()
+	_, err := w1.Append(ctx, createMsg)
+	require.NoError(t, err)
+
+	_, err = w1.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{10}, []int64{100}))
+	require.NoError(t, err)
+	_, err = w1.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{10}, []int64{200}))
+	require.NoError(t, err)
+
+	// Wait for RecoveryStorage observe to apply pk=10 into Pebble.
+	require.Eventually(t, func() bool {
+		ch := env.Manager.GetForTest(pchannel)
+		if ch == nil {
+			return false
+		}
+		idx := ch.IndexForTest(vchannel)
+		if idx == nil {
+			return false
+		}
+		vals, err := idx.EngineForTest().MultiGet(ctx, [][]byte{dedup.Int64PK(10).Encode()})
+		return err == nil && len(vals) == 1 && vals[0] != nil
+	}, 10*time.Second, 20*time.Millisecond, "observe must apply pk=10 into the real Pebble engine")
+
+	w1.Close()
+	opener1.Close()
+	assert.Nil(t, env.Manager.GetForTest(pchannel), "closing WAL releases its PChannelIndexManager")
+
+	// Term 2: reopen WAL. RecoveryStorage replays the WAL from start and rebuilds the index.
+	opener2, w2 := openWAL(2)
+	defer opener2.Close()
+	defer w2.Close()
+
+	// After reopen, pk=10 must still be detected as duplicate (promoted to Upsert V2)
+	// while pk=99 stays Insert V2.
+	_, err = w2.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{10}, []int64{300}))
+	require.NoError(t, err)
+	_, err = w2.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{99}, []int64{999}))
+	require.NoError(t, err)
+
+	persisted := readWALMessages(t, ctx, w2, vchannel, 4)
+	require.Len(t, persisted, 4)
+	assert.Equal(t, message.MessageTypeInsert, persisted[0].MessageType(), "term 1 first pk=10")
+	assert.Equal(t, message.MessageTypeUpsert, persisted[1].MessageType(), "term 1 second pk=10 promoted")
+	assert.Equal(t, message.MessageTypeUpsert, persisted[2].MessageType(), "term 2 pk=10 promoted after recovery replay")
+	assert.Equal(t, message.MessageTypeInsert, persisted[3].MessageType(), "term 2 new pk=99 stays Insert V2")
 }

@@ -405,6 +405,15 @@ func (c *PChannelIndexManager) deleteMetrics() {
 	metrics.StreamingNodePKIndexCheckpointLagSeconds.DeleteLabelValues(nodeID, ch)
 }
 
+// observeVolatileTimeTick passes a non-persisted TimeTick to the Decider of
+// every vchannel so writes waiting on WaitUntil(T) can wake up, without moving
+// lastObserved, updating tail or waking the handover driver.
+func (c *PChannelIndexManager) observeVolatileTimeTick(tt uint64) {
+	for _, idx := range c.list() {
+		idx.Decider().Observe(tt, nil)
+	}
+}
+
 // trackStall starts the stall clock at tt when the index holds the WAL
 // checkpoint back, and clears it when it does not.
 func (c *PChannelIndexManager) trackStall(tt uint64, tail WALTailSnapshot) {

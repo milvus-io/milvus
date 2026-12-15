@@ -85,8 +85,15 @@ func (e *testMemoryEngine) Write(_ context.Context, muts []engine.Mutation) erro
 }
 
 type testPKIndexLookup struct {
-	mu      sync.RWMutex
-	targets map[string]interceptors.PKIndexTarget
+	mu                sync.RWMutex
+	targets           map[string]interceptors.PKIndexTarget
+	reportedCorrupted []string
+}
+
+func (l *testPKIndexLookup) ReportCorrupted(vchannel string, _ error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.reportedCorrupted = append(l.reportedCorrupted, vchannel)
 }
 
 func newTestPKIndexLookup() *testPKIndexLookup {
@@ -101,11 +108,11 @@ func (l *testPKIndexLookup) add(vchannel string, dt schemapb.DataType, cfg dedup
 	return dec
 }
 
-func (l *testPKIndexLookup) Lookup(vchannel string) (interceptors.PKIndexTarget, bool) {
+func (l *testPKIndexLookup) Lookup(vchannel string) (interceptors.PKIndexTarget, bool, error) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	t, ok := l.targets[vchannel]
-	return t, ok
+	return t, ok, nil
 }
 
 func (l *testPKIndexLookup) closeAll() {
@@ -526,14 +533,15 @@ func TestPKIndexDerivedMessageUntouchedOnErrors(t *testing.T) {
 	const vch = "p_derive_err_v0"
 	schema := pkTestSchema(schemapb.DataType_Int64)
 	impl, lookup, sm := newPKTestShardInterceptor(t, vch, schemapb.DataType_Int64)
-	target, ok := lookup.Lookup(vch)
+	target, ok, err := lookup.Lookup(vch)
+	require.NoError(t, err)
 	require.True(t, ok)
 	ctx := context.Background()
 
 	// Seed key 1 and observe it so inflight starts at 0.
 	mockSuccessfulShardAssign(sm, 1, schema, 700)
 	seed := newPKTestInsertV2(vch, 1, 10, []int64{1}, nil)
-	_, err := runPKWrite(ctx, impl, seed, 10, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+	_, err = runPKWrite(ctx, impl, seed, 10, func(context.Context, message.MutableMessage) (message.MessageID, error) {
 		return walimplstest.NewTestMessageID(1), nil
 	})
 	require.NoError(t, err)
@@ -749,6 +757,14 @@ func TestPKIndexAcquireErrorClassification(t *testing.T) {
 			assert.Equal(t, tc.wantCode, se.Code)
 			assert.Equal(t, tc.unrecoverable, se.IsUnrecoverable())
 			assert.False(t, se.IsOnShutdown())
+			lookup.mu.RLock()
+			reported := append([]string(nil), lookup.reportedCorrupted...)
+			lookup.mu.RUnlock()
+			if errors.Is(tc.probeErr, pkindex.ErrCorrupted) {
+				assert.Equal(t, []string{vch}, reported)
+			} else {
+				assert.Empty(t, reported)
+			}
 		})
 	}
 
@@ -775,4 +791,86 @@ func TestPKIndexAcquireErrorClassification(t *testing.T) {
 		assert.True(t, multiGetCalled.Load(), "Decide/MultiGet must run before ctx cancellation is observed")
 		assert.True(t, status.IsCanceled(err))
 	})
+}
+
+type errPKIndexLookup struct {
+	err error
+}
+
+func (l errPKIndexLookup) Lookup(string) (interceptors.PKIndexTarget, bool, error) {
+	return interceptors.PKIndexTarget{}, false, l.err
+}
+
+type openingPKIndexLookup struct {
+	*testPKIndexLookup
+	opened []struct {
+		vchannel     string
+		collectionID int64
+		pkDataType   schemapb.DataType
+	}
+}
+
+func (l *openingPKIndexLookup) OpenCollection(_ context.Context, vchannel string, collectionID int64, pkDataType schemapb.DataType) error {
+	l.opened = append(l.opened, struct {
+		vchannel     string
+		collectionID int64
+		pkDataType   schemapb.DataType
+	}{vchannel: vchannel, collectionID: collectionID, pkDataType: pkDataType})
+	l.add(vchannel, pkDataType, dedup.Config{})
+	return nil
+}
+
+func TestPKIndexLookupErrorMapsToStreamingStatus(t *testing.T) {
+	const vch = "ch1_1v0"
+	adapter := newPKIndexAdapter(&interceptors.InterceptorBuildParam{
+		PKIndexLookup: errPKIndexLookup{err: errors.Mark(errors.New("closed"), pkindex.ErrUnavailable)},
+	})
+	_, _, err := adapter.Acquire(context.Background(), newPKTestInsertV2(vch, 1, 10, []int64{1}, nil))
+	require.Error(t, err)
+	se := status.AsStreamingError(err)
+	require.NotNil(t, se)
+	assert.Equal(t, streamingpb.StreamingCode_STREAMING_CODE_INNER, se.Code)
+}
+
+func TestShardCreateCollectionOpensPKIndexOnlyAfterAppend(t *testing.T) {
+	const (
+		vch   = "ch1_1v0"
+		colID = int64(1)
+	)
+	lookup := &openingPKIndexLookup{testPKIndexLookup: newTestPKIndexLookup()}
+	t.Cleanup(lookup.closeAll)
+
+	sm := mock_shards.NewMockShardManager(t)
+	sm.EXPECT().CheckIfCollectionCanBeCreated(colID).Return(nil).Twice()
+	sm.EXPECT().CreateCollection(mock.Anything).Return().Once()
+	sm.EXPECT().GetCollectionSchemaSnapshot(colID).Return(pkTestSchema(schemapb.DataType_Int64)).Once()
+
+	param := &interceptors.InterceptorBuildParam{
+		ShardManager:  sm,
+		PKIndexLookup: lookup,
+	}
+	impl := NewInterceptorBuilder().Build(param).(*shardInterceptor)
+
+	createMsg := message.NewCreateCollectionMessageBuilderV1().
+		WithVChannel(vch).
+		WithHeader(&messagespb.CreateCollectionMessageHeader{CollectionId: colID, PartitionIds: []int64{10}}).
+		WithBody(&msgpb.CreateCollectionRequest{CollectionName: "col", CollectionSchema: pkTestSchema(schemapb.DataType_Int64)}).
+		MustBuildMutable()
+
+	// Failed append must not open the index.
+	_, err := impl.DoAppend(context.Background(), createMsg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		return nil, errors.New("append failed")
+	})
+	require.Error(t, err)
+	assert.Empty(t, lookup.opened)
+
+	// Successful append opens the index synchronously before returning.
+	_, err = impl.DoAppend(context.Background(), createMsg, func(_ context.Context, _ message.MutableMessage) (message.MessageID, error) {
+		return walimplstest.NewTestMessageID(1), nil
+	})
+	require.NoError(t, err)
+	require.Len(t, lookup.opened, 1)
+	assert.Equal(t, vch, lookup.opened[0].vchannel)
+	assert.Equal(t, colID, lookup.opened[0].collectionID)
+	assert.Equal(t, schemapb.DataType_Int64, lookup.opened[0].pkDataType)
 }
