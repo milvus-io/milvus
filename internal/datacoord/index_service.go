@@ -215,10 +215,10 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 	}
 
 	field := typeutil.GetField(schema, req.GetFieldID())
-	if field != nil && field.GetDataType() == schemapb.DataType_Array && field.GetElementNullable() {
+	if field != nil && field.GetDataType() == schemapb.DataType_Array && typeutil.IsNativeListArrayField(field) {
 		resolved := s.indexEngineVersionManager.ResolveScalarIndexVersion()
-		if err := index.CheckElementNullableScalarIndexEngineVersion(field, resolved); err != nil {
-			mlog.Warn(ctx, "scalar index engine version too low for element-nullable ARRAY field",
+		if err := index.CheckArrayIndexSupport(field, resolved); err != nil {
+			mlog.Warn(ctx, "unsupported ARRAY index",
 				mlog.String("fieldName", field.GetName()), mlog.Err(err))
 			return merr.Status(err), nil
 		}

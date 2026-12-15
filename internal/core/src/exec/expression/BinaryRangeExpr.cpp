@@ -356,7 +356,7 @@ PhyBinaryRangeFilterExpr::PreCheckOverflow(HighPrecisionType& val1,
         if (expr_->column_.element_level_) {
             // A null element stays UNKNOWN. Without input this consumes the
             // batch.
-            valid_res = ProcessElementValidity(input, batch_size);
+            valid_res = ProcessElementRangeValidity<T>(input, batch_size);
         } else if (input != nullptr) {
             valid_res =
                 ProcessChunksForValidByOffsets<T>(UseIndexCursor(), *input);

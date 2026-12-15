@@ -1982,6 +1982,32 @@ class SegmentExpr : public Expr {
         return static_cast<bool>(skip_func) && !is_element_nullable_;
     }
 
+    template <typename T>
+    TargetBitmap
+    ProcessElementRangeValidity(OffsetVector* input, int64_t elem_count) {
+        if (input != nullptr || !is_element_nullable_ || !UseIndexCursor()) {
+            return ProcessElementValidity(input, elem_count);
+        }
+        using Index = index::ScalarIndex<T>;
+        const auto* reader = dynamic_cast<const Index*>(pinned_index_[0].get());
+        AssertInfo(reader != nullptr, "element index type mismatch");
+        const auto& bitmap =
+            GetCachedIndexValidBitmap(const_cast<Index*>(reader));
+        // Index validity is in element coordinates, but the cursor counts rows.
+        const auto offsets = GetStructElementOffsets(field_id_);
+        const auto start =
+            offsets->ElementIDRangeOfRow(current_index_chunk_pos_).first;
+        AssertInfo(start + elem_count <= static_cast<int64_t>(bitmap.size()),
+                   "index validity covers {} elements, batch needs [{}, {})",
+                   bitmap.size(),
+                   start,
+                   start + elem_count);
+        TargetBitmap valid;
+        valid.append(bitmap, start, elem_count);
+        MoveCursorForIndex();
+        return valid;
+    }
+
     // Element validity (1 = the element is not null) of the next element
     // batch, or of the element ids in input. Without input it consumes the
     // batch like an evaluation. Fields without null elements are not read.

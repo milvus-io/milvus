@@ -1213,7 +1213,7 @@ func (sm *Manager) RestoreIndexes(
 			return merr.Wrapf(err, "failed to validate index %s", indexInfo.GetIndexName())
 		}
 		restoredField := typeutil.GetField(coll.GetSchema(), idx.FieldID)
-		if err := index.CheckElementNullableScalarIndexEngineVersion(restoredField, resolvedScalarVersion); err != nil {
+		if err := index.CheckArrayIndexSupport(restoredField, resolvedScalarVersion); err != nil {
 			return merr.Wrapf(err, "failed to validate index %s", indexInfo.GetIndexName())
 		}
 

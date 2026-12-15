@@ -141,7 +141,8 @@ const (
 	// - Scalar indexes (BITMAP, INVERTED, STL_SORT, HYBRID) on
 	//   element_nullable=true StructArray scalar sub-fields.
 	//   Creation, restore and build dispatch require a resolved scalar version
-	//   >= 6. Upgrade build workers before QueryNodes.
+	//   >= 6. An older build worker rejects element-nullable ARRAY input with
+	//   NotImplemented so the task is retried until an upgraded worker runs it.
 	MinimalScalarIndexEngineVersion = int32(0)
 	CurrentScalarIndexEngineVersion = int32(6)
 	MaximumScalarIndexEngineVersion = int32(6)

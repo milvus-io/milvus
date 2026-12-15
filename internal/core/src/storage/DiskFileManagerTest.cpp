@@ -957,6 +957,23 @@ TEST_F(DiskAnnFileManagerTest, GetRemoteIndexObjectPrefix_V1CollectionRooted) {
                 std::string::npos);
 }
 
+TEST_F(DiskAnnFileManagerTest, RejectTopLevelElementNullableScalarArray) {
+    FieldDataMeta field{1, 2, 3, 100};
+    field.field_schema.set_name("scores");
+    field.field_schema.set_data_type(proto::schema::DataType::Array);
+    field.field_schema.set_element_type(proto::schema::DataType::Int8);
+    field.field_schema.set_element_nullable(true);
+    IndexMeta index{3, 100, 1000, 1, "index"};
+    storage::FileManagerContext context(field, index, cm_, fs_);
+    storage::MemFileManagerImpl manager(context);
+    try {
+        manager.CacheRawDataToMemory({});
+        FAIL() << "expected unsupported ARRAY layout";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::Unsupported);
+    }
+}
+
 TEST_F(DiskAnnFileManagerTest, V3PackedIndexPathMismatch) {
     FieldDataMeta filed_data_meta = {1, 2, 3, 100};
     IndexMeta index_meta = {3, 100, 1000, 1, "index"};

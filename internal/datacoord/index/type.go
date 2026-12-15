@@ -94,11 +94,16 @@ func CheckFMIndexEngineVersion(indexParams []*commonpb.KeyValuePair, resolvedSca
 	return nil
 }
 
-// CheckElementNullableScalarIndexEngineVersion checks the resolved QueryNode
-// version at creation, restore and build dispatch. Build workers must be
-// upgraded before QueryNodes, as they do not participate in version resolution.
-func CheckElementNullableScalarIndexEngineVersion(field *schemapb.FieldSchema, resolvedScalarVersion int32) error {
-	if field == nil || field.GetDataType() != schemapb.DataType_Array || !field.GetElementNullable() {
+// CheckArrayIndexSupport validates the array layout and resolved QueryNode
+// version at creation, restore and build dispatch.
+func CheckArrayIndexSupport(field *schemapb.FieldSchema, resolvedScalarVersion int32) error {
+	if field.GetDataType() != schemapb.DataType_Array {
+		return nil
+	}
+	if err := indexparamcheck.ValidateArrayIndexField(field); err != nil {
+		return err
+	}
+	if !field.GetElementNullable() {
 		return nil
 	}
 	if resolvedScalarVersion < common.MinScalarIndexVersionForElementNullable {

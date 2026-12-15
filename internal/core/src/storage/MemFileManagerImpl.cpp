@@ -181,6 +181,11 @@ MemFileManagerImpl::CacheRawDataToMemory(const Config& config) {
     const auto& field = field_meta_.field_schema;
     if (field.data_type() == proto::schema::DataType::Array &&
         field.element_nullable()) {
+        if (!IsStructSubField(field.name())) {
+            ThrowInfo(Unsupported,
+                      "cannot index top-level element-nullable ARRAY field {}",
+                      field.name());
+        }
         array_type = FieldMeta::ParseFrom(field).get_array_type_schema();
     }
     auto storage_version =
