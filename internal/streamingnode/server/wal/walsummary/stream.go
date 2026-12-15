@@ -118,6 +118,11 @@ func (s *Stream) Close() error {
 	s.cancel(context.Canceled)
 	s.mu.Unlock()
 	s.wg.Wait()
+	// Query runtimes can retain the closed stream past writer demotion.
+	// Release the reader once all subscriptions have stopped using it.
+	s.mu.Lock()
+	s.reader = nil
+	s.mu.Unlock()
 	return nil
 }
 

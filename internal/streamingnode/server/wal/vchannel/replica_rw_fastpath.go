@@ -2,7 +2,6 @@ package vchannel
 
 import (
 	"context"
-	"sort"
 	"sync/atomic"
 
 	"google.golang.org/protobuf/proto"
@@ -108,12 +107,10 @@ func (q *ReplicaQueries) tryCaptureFromWriter(ctx context.Context, meta *viewpb.
 	}
 	var delta []message.ImmutableMessage
 	if q.through > snap.observed {
-		tail, err := cursor.Window(q.through)
+		delta, err = cursor.WindowAfter(snap.observed, q.through)
 		if err != nil {
 			return true, err
 		}
-		first := sort.Search(len(tail), func(i int) bool { return tail[i].TimeTick() > snap.observed })
-		delta = tail[first:]
 	}
 	// Use the same schema, partition, seal and per-assignment checkpoint rules
 	// as catalog replay. Txn inserts inherit the outer message's commit tick.

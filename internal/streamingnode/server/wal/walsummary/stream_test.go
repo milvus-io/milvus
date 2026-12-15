@@ -119,6 +119,7 @@ func TestQueryStreamResumesAfterGC(t *testing.T) {
 	require.Equal(t, uint64(30), nextTransformEvent(t, handler).Entry.GetTimeTick())
 	require.Equal(t, uint64(30), nextTransformEvent(t, handler).SyncUp.TimeTick)
 	require.NoError(t, stream.Close())
+	require.Nil(t, stream.reader)
 	require.ErrorIs(t, stream.Error(), context.Canceled)
 	require.Empty(t, handler.events)
 	_, err = stream.Subscribe(ctx, wal.TransformLogSubscriptionOption{VChannel: "v1", Handler: handler})

@@ -94,7 +94,7 @@ func (events writerReplayEvents) Close()                                   { clo
 
 func TestReplicaWriterSteadyCapture(t *testing.T) {
 	checkReads := mockReplicaCatalog(t, restoreSchemaTestMeta())
-	window := mockey.Mock((*replica.RecoveryCursor).Window).Return(nil, io.ErrUnexpectedEOF).Build()
+	window := mockey.Mock((*replica.RecoveryCursor).WindowAfter).Return(nil, io.ErrUnexpectedEOF).Build()
 	defer window.UnPatch()
 	q := NewReplicaQueries(t.Context(), "p", replica.NewBuffer(40), 40)
 	defer q.Close()
@@ -162,6 +162,11 @@ func TestReplicaWriterSteadyCapture(t *testing.T) {
 		require.EqualValues(t, 32, v.DeleteReplayStartAfterTimeTick)
 	}))
 	require.Zero(t, window.Times())
+	// Once the scanner advances, a failed delta read must stop installation.
+	q.buffer.Observe(nil, 41)
+	q.Observe(nil, 41)
+	require.ErrorIs(t, q.capture(t.Context(), meta, nil), io.ErrUnexpectedEOF)
+	require.Equal(t, 1, window.Times())
 	checkReads(0)
 }
 
