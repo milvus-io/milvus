@@ -68,6 +68,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/lock"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
@@ -5356,6 +5357,191 @@ func (cm *batchRemoveChunkManager) MultiRemoveWithPrefix(ctx context.Context, pr
 		results[i].Prefix = prefix
 	}
 	return results
+}
+
+// Expose the real provider's capabilities without contacting object storage.
+type gcRemoteChunkManager struct {
+	*batchRemoveChunkManager
+	backend   storage.ObjectStorage
+	removeOne func(context.Context, string) error
+}
+
+func (cm *gcRemoteChunkManager) UnderlyingObjectStorage() storage.ObjectStorage {
+	return cm.backend
+}
+
+func (cm *gcRemoteChunkManager) Remove(ctx context.Context, key string) error {
+	return cm.removeOne(ctx, key)
+}
+
+func TestGCRemoteRemoveThrottling(t *testing.T) {
+	cfg := &Params.DataCoordCfg
+	oldConcurrency := cfg.GCRemoveConcurrent.SwapTempValue("4")
+	defer cfg.GCRemoveConcurrent.SwapTempValue(oldConcurrency)
+	oldThreshold := cfg.GCSlowDownCPUUsageThreshold.SwapTempValue("0.6")
+	defer cfg.GCSlowDownCPUUsageThreshold.SwapTempValue(oldThreshold)
+
+	for _, backend := range []storage.ObjectStorage{&storage.AzureObjectStorage{}, &storage.GcpNativeObjectStorage{}} {
+		t.Run(fmt.Sprintf("%T", backend), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			var started atomic.Int32
+			release := make(chan struct{}, 4)
+			cm := &gcRemoteChunkManager{
+				batchRemoveChunkManager: &batchRemoveChunkManager{},
+				backend:                 backend,
+				removeOne: func(ctx context.Context, key string) error {
+					started.Inc()
+					select {
+					case <-release:
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				},
+			}
+			gc := NewGarbageCollector(nil, nil, GcOption{Cli: cm})
+			defer gc.Close()
+			var batches sync.WaitGroup
+			defer func() {
+				cancel()
+				batches.Wait()
+			}()
+			pool := gc.Option.RemoveObjectPool
+			listener := gc.systemMetricsListener
+			setUsage := func(used uint64) {
+				listener.Callback(hardware.SystemMetrics{UsedMemoryBytes: used, TotalMemoryBytes: 100}, listener)
+			}
+			run := func(keys ...string) {
+				results := gc.removeObjectFilesWithResult(ctx, keys)
+				if !assert.Len(t, results, len(keys)) {
+					return
+				}
+				for i, result := range results {
+					assert.Equal(t, keys[i], result.Path)
+					assert.NoError(t, result.Err)
+				}
+			}
+
+			// Warm all four workers before shrinking. Pool resizing alone can
+			// still hand the next batch to idle workers above the new limit.
+			batches.Go(func() { run("warm1", "warm2", "warm3", "warm4") })
+			require.Eventually(t, func() bool { return started.Load() == 4 }, 3*time.Second, time.Millisecond)
+			for range 4 {
+				release <- struct{}{}
+			}
+			batches.Wait()
+			started.Store(0)
+			setUsage(90)
+			require.Equal(t, 1, pool.Cap())
+			require.NotNil(t, gc.Option.individualRemoveLimit)
+
+			batches.Go(func() { run("a1", "a2", "a3", "a4", "a5") })
+			batches.Go(func() { run("b1", "b2", "b3", "b4", "b5") })
+			require.Eventually(t, func() bool { return pool.Waiting() == 2 && started.Load() > 0 }, 3*time.Second, time.Millisecond)
+			require.EqualValues(t, 1, started.Load())
+
+			// Recovery admits more requests in the same batches. Shrinking
+			// again must let the four in flight drain before admitting more.
+			setUsage(10)
+			require.Equal(t, 4, pool.Cap())
+			require.Eventually(t, func() bool { return started.Load() == 4 }, 3*time.Second, time.Millisecond)
+			setUsage(90)
+			for range 3 {
+				release <- struct{}{}
+			}
+			require.Eventually(t, func() bool { return gc.Option.individualRemoveLimit.Current() == 1 }, 3*time.Second, time.Millisecond)
+			require.EqualValues(t, 4, started.Load())
+			close(release)
+			batches.Wait()
+			require.EqualValues(t, 10, started.Load())
+			require.Empty(t, cm.calls)
+		})
+	}
+}
+
+func TestGCRemoteRemoveResults(t *testing.T) {
+	t.Run("native bulk bypasses the pool", func(t *testing.T) {
+		cm := &gcRemoteChunkManager{batchRemoveChunkManager: &batchRemoveChunkManager{}, backend: &storage.MinioObjectStorage{}}
+		gc := NewGarbageCollector(nil, nil, GcOption{Cli: cm})
+		defer gc.Close()
+		keys := []string{"one", "two"}
+		require.Equal(t, []storage.RemoveResult{{Path: "one"}, {Path: "two"}}, gc.removeObjectFilesWithResult(t.Context(), keys))
+		require.Equal(t, [][]string{keys}, cm.calls)
+	})
+
+	t.Run("cancellation stops pending calls", func(t *testing.T) {
+		old := Params.DataCoordCfg.GCRemoveConcurrent.SwapTempValue("1")
+		defer Params.DataCoordCfg.GCRemoveConcurrent.SwapTempValue(old)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var calls atomic.Int32
+		cm := &gcRemoteChunkManager{
+			batchRemoveChunkManager: &batchRemoveChunkManager{},
+			backend:                 &storage.GcpNativeObjectStorage{},
+			removeOne: func(ctx context.Context, key string) error {
+				calls.Inc()
+				cancel()
+				return ctx.Err()
+			},
+		}
+		gc := NewGarbageCollector(nil, nil, GcOption{Cli: cm})
+		defer gc.Close()
+		keys := []string{"one", "two", "three"}
+		results := gc.removeObjectFilesWithResult(ctx, keys)
+		require.EqualValues(t, 1, calls.Load())
+		require.Len(t, results, len(keys))
+		for i, result := range results {
+			require.Equal(t, keys[i], result.Path)
+			require.ErrorIs(t, result.Err, context.Canceled)
+		}
+	})
+
+	t.Run("submission failure retains every key", func(t *testing.T) {
+		cm := &gcRemoteChunkManager{batchRemoveChunkManager: &batchRemoveChunkManager{}, backend: &storage.AzureObjectStorage{}}
+		gc := NewGarbageCollector(nil, nil, GcOption{Cli: cm})
+		gc.Close()
+		keys := []string{"one", "two"}
+		results := gc.removeObjectFilesWithResult(t.Context(), keys)
+		require.Len(t, results, len(keys))
+		for i, result := range results {
+			require.Equal(t, keys[i], result.Path)
+			require.Error(t, result.Err)
+		}
+	})
+
+	t.Run("only failed owners are retried", func(t *testing.T) {
+		m, dm := setupDroppedSegmentBatchFixture(t, 2)
+		var missing, attempts atomic.Int32
+		cm := &gcRemoteChunkManager{
+			batchRemoveChunkManager: &batchRemoveChunkManager{rootPath: "root"},
+			backend:                 &storage.AzureObjectStorage{},
+			removeOne: func(_ context.Context, key string) error {
+				if strings.HasSuffix(key, "index-file-1") {
+					missing.Inc()
+					return merr.ErrIoKeyNotFound
+				}
+				if attempts.Inc() == 1 {
+					return merr.ErrIoTooManyRequests
+				}
+				return nil
+			},
+		}
+		gc := NewGarbageCollector(m, meta.NewMockHandler(), GcTestDomainOption(dm, GcOption{
+			Cli: cm, StreamingNodeCatalog: MockCheckpointCatalog(t, 1000),
+		}))
+		defer gc.Close()
+		gc.RecycleDroppedSegments(t.Context(), nil)
+		require.Nil(t, m.GetSegment(t.Context(), 1))
+		require.Empty(t, dm.IndexMeta.GetAllSegmentIndexSummaries(1))
+		require.NotNil(t, m.GetSegment(t.Context(), 2))
+		require.Len(t, dm.IndexMeta.GetAllSegmentIndexSummaries(2), 1)
+
+		gc.RecycleDroppedSegments(t.Context(), nil)
+		require.EqualValues(t, 1, missing.Load())
+		require.EqualValues(t, 2, attempts.Load())
+		require.Nil(t, m.GetSegment(t.Context(), 2))
+		require.Empty(t, dm.IndexMeta.GetAllSegmentIndexSummaries(2))
+	})
 }
 
 func setSegmentIndexFileBatchSize(t *testing.T, batchSize int) {

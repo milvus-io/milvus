@@ -56,6 +56,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -71,6 +72,10 @@ type GcOption struct {
 	StreamingNodeCatalog metastore.StreamingNodeCataLog
 	RemoveObjectPool     *conc.Pool[struct{}]
 	DataViewGC           DataViewGarbageCollector
+
+	// Only remote stores without native bulk deletion need this admission
+	// limit. A resized pool can still dispatch work to previously idle workers.
+	individualRemoveLimit *syncutil.Semaphore
 
 	// importJobAlive reports whether an ImportJob still exists for jobID. It is
 	// wired by the server from ImportMeta so the orphan scan never deletes an
@@ -243,8 +248,28 @@ func NewGCPauseRecords() *gcPauseRecords {
 	}
 }
 
-// newSystemMetricsListener creates a system metrics listener for garbage collector.
-// used to slow down the garbage collector when cpu usage is high.
+// RemoteChunkManager exposes batch results even for individual requests.
+// Leave native bulk deletes and other chunk managers on their existing paths.
+func newIndividualRemoveLimit(cli storage.ChunkManager, size int) *syncutil.Semaphore {
+	remote, ok := cli.(interface{ UnderlyingObjectStorage() storage.ObjectStorage })
+	if !ok {
+		return nil
+	}
+	if _, bulk := remote.UnderlyingObjectStorage().(storage.BulkObjectStorage); bulk {
+		return nil
+	}
+	return syncutil.NewSemaphore(max(1, size))
+}
+
+func (opt *GcOption) resizeRemovalPool(size int) {
+	if opt.individualRemoveLimit != nil {
+		size = max(1, size)
+		opt.individualRemoveLimit.SetCapacity(size)
+	}
+	_ = opt.RemoveObjectPool.Resize(size)
+}
+
+// The existing slowdown threshold is applied to the memory usage ratio.
 func newSystemMetricsListener(opt *GcOption) *hardware.SystemMetricsListener {
 	return &hardware.SystemMetricsListener{
 		Cooldown:  15 * time.Second,
@@ -255,14 +280,14 @@ func newSystemMetricsListener(opt *GcOption) *hardware.SystemMetricsListener {
 			if metrics.UsedRatio() > paramtable.Get().DataCoordCfg.GCSlowDownCPUUsageThreshold.GetAsFloat() {
 				if !isSlowDown {
 					mlog.Info(context.TODO(), "garbage collector slow down...", mlog.Float64("cpuUsage", metrics.UsedRatio()))
-					opt.RemoveObjectPool.Resize(1)
+					opt.resizeRemovalPool(1)
 					listener.Context = true
 				}
 				return
 			}
 			if isSlowDown {
 				mlog.Info(context.TODO(), "garbage collector slow down finished", mlog.Float64("cpuUsage", metrics.UsedRatio()))
-				opt.RemoveObjectPool.Resize(paramtable.Get().DataCoordCfg.GCRemoveConcurrent.GetAsInt())
+				opt.resizeRemovalPool(paramtable.Get().DataCoordCfg.GCRemoveConcurrent.GetAsInt())
 				listener.Context = false
 			}
 		},
@@ -277,7 +302,12 @@ func NewGarbageCollector(mt *meta.Meta, handler meta.Handler, opt GcOption) *Gar
 		mlog.Duration("scanInterval", opt.ScanInterval),
 		mlog.Duration("missingTolerance", opt.MissingTolerance),
 		mlog.Duration("dropTolerance", opt.DropTolerance))
-	opt.RemoveObjectPool = conc.NewPool[struct{}](Params.DataCoordCfg.GCRemoveConcurrent.GetAsInt(), conc.WithExpiryDuration(time.Minute))
+	concurrency := Params.DataCoordCfg.GCRemoveConcurrent.GetAsInt()
+	opt.individualRemoveLimit = newIndividualRemoveLimit(opt.Cli, concurrency)
+	if opt.individualRemoveLimit != nil {
+		concurrency = opt.individualRemoveLimit.Cap()
+	}
+	opt.RemoveObjectPool = conc.NewPool[struct{}](concurrency, conc.WithExpiryDuration(time.Minute))
 	ctx, cancel := context.WithCancel(context.Background()) // #nosec G118 -- close() invokes the retained cancel function.
 	metaSignal := make(chan gcCmd)
 	orphanSignal := make(chan gcCmd)
@@ -1687,29 +1717,51 @@ func batchRemoveError(filePaths []string, outcomes map[string]removeOutcome, bat
 }
 
 // removeObjectFilesWithResult removes files and reports one result per path.
-// Backends with per-path batch results use their native implementation; any
-// other ChunkManager removes the files one by one in the removal pool.
+// Use the shared removal pool for individual remote requests so a slowdown
+// also applies to batches that are already in progress.
 func (gc *GarbageCollector) removeObjectFilesWithResult(ctx context.Context, filePaths []string) []storage.RemoveResult {
 	if len(filePaths) == 0 {
 		return nil
 	}
-	if batchRemover, ok := gc.Option.Cli.(storage.BatchRemoveChunkManager); ok {
+	limit := gc.Option.individualRemoveLimit
+	if batchRemover, ok := gc.Option.Cli.(storage.BatchRemoveChunkManager); ok && limit == nil {
 		return batchRemover.MultiRemoveWithResult(ctx, filePaths)
 	}
 
-	results := make([]storage.RemoveResult, len(filePaths))
 	futures := make([]*conc.Future[struct{}], 0, len(filePaths))
-	for i, filePath := range filePaths {
+	for _, filePath := range filePaths {
+		if limit != nil && ctx.Err() != nil {
+			break
+		}
 		futures = append(futures, gc.Option.RemoveObjectPool.Submit(func() (struct{}, error) {
-			err := gc.Option.Cli.Remove(ctx, filePath)
-			if errors.Is(err, merr.ErrIoKeyNotFound) {
-				err = nil
+			if limit != nil {
+				if err := limit.Acquire(ctx); err != nil {
+					// Acquire returns the cancellation cause, which could itself
+					// be a storage error such as ErrIoKeyNotFound.
+					return struct{}{}, ctx.Err()
+				}
+				defer limit.Release()
+				if err := ctx.Err(); err != nil {
+					return struct{}{}, err
+				}
 			}
-			results[i] = storage.RemoveResult{Path: filePath, Err: err}
-			return struct{}{}, nil
+			return struct{}{}, gc.Option.Cli.Remove(ctx, filePath)
 		}))
 	}
-	_ = conc.BlockOnAll(futures...)
+
+	// Drain every submitted task, including failed submissions. Unscheduled
+	// keys must retain an explicit cancellation result for their owner.
+	results := make([]storage.RemoveResult, len(filePaths))
+	for i, filePath := range filePaths {
+		err := ctx.Err()
+		if i < len(futures) {
+			err = futures[i].Err()
+		}
+		if errors.Is(err, merr.ErrIoKeyNotFound) {
+			err = nil
+		}
+		results[i] = storage.RemoveResult{Path: filePath, Err: err}
+	}
 	return results
 }
 
