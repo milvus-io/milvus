@@ -9022,6 +9022,7 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupActions(
         for (const auto& [group, ids] : *groups) {
             for (const auto field : ids) {
                 if (!segment_load_info.HasFieldInSchema(field) &&
+                    !diff.field_data_to_drop.contains(field) &&
                     excluded.insert(field).second) {
                     diff.schema_fields_to_drop.push_back(field);
                 }

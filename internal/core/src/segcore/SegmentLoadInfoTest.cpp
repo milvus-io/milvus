@@ -5402,6 +5402,11 @@ TEST_F(SegmentLoadInfoTest, PlansInventoryOnlySchemaRemovals) {
     EXPECT_EQ(diff.schema_text_indexes_to_drop,
               (std::vector<IndexKey>{removed}));
     EXPECT_TRUE(diff.HasChanges());
+    current.SetFieldFilledWithDefault(FieldId(999));
+    const auto retired =
+        current.ComputeDiffFromState(current, fields, existing);
+    EXPECT_TRUE(retired.field_data_to_drop.contains(FieldId(999)));
+    EXPECT_TRUE(retired.schema_fields_to_drop.empty());
     existing.stored_fields.clear();
     existing.text_indexes.clear();
     EXPECT_EQ(diff.schema_text_indexes_to_drop,

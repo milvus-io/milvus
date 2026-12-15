@@ -78,11 +78,7 @@ LoadDiffInputState::Capture(const PublishedSegmentState* snapshot) {
         for (const auto& [field, column] : snapshot->runtime->fields) {
             input.stored_fields.insert(field);
         }
-        for (const auto& entry : snapshot->runtime->indexes.Entries()) {
-            if (entry.kind == IndexKind::Text) {
-                input.text_indexes.push_back(entry.key);
-            }
-        }
+        input.text_indexes = snapshot->runtime->indexes.Keys(IndexKind::Text);
         for (const auto& [field, config] :
              snapshot->runtime->vec_binlog_config) {
             input.interim_index_fields.insert(field);
@@ -1163,7 +1159,8 @@ SegmentLoadInfo::ComputeRetirements(LoadDiff& diff,
         retire(existing.interim_index_fields);
     }
     for (const auto field : existing.stored_fields) {
-        if (!HasFieldInSchema(field)) {
+        if (!HasFieldInSchema(field) &&
+            !diff.field_data_to_drop.contains(field)) {
             diff.schema_fields_to_drop.push_back(field);
         }
     }

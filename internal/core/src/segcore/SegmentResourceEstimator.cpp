@@ -1600,46 +1600,50 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
                              &projection_sources,
                              defaults);
     // The plan already decided which interim indexes need construction.
-    std::unordered_set<int64_t> interim_fields;
-    for (const auto& ids : diff.interim_indexes_to_build) {
-        for (const auto id : ids) {
-            interim_fields.insert(id.get());
+    if (!diff.interim_indexes_to_build.empty()) {
+        std::unordered_set<int64_t> interim_fields;
+        for (const auto& ids : diff.interim_indexes_to_build) {
+            for (const auto id : ids) {
+                interim_fields.insert(id.get());
+            }
         }
-    }
-    uint64_t interim_bytes = 0;
-    std::unordered_map<const proto::segcore::FieldBinlog*, DescriptorResidency>
-        interim_sources;
-    interim_sources.reserve(projection_sources.size());
-    for (const auto& group : input.fields()) {
-        const bool builds_interim =
-            group.child_fields().empty()
-                ? interim_fields.contains(group.fieldid())
-                : std::any_of(
-                      group.child_fields().begin(),
-                      group.child_fields().end(),
-                      [&](int64_t id) { return interim_fields.contains(id); });
-        if (builds_interim) {
-            if (const auto sources = projection_sources.find(&group);
-                sources != projection_sources.end()) {
-                for (const auto* source : sources->second) {
-                    auto [it, inserted] =
-                        interim_sources.try_emplace(source, *source);
+        uint64_t interim_bytes = 0;
+        std::unordered_map<const proto::segcore::FieldBinlog*,
+                           DescriptorResidency>
+            interim_sources;
+        interim_sources.reserve(projection_sources.size());
+        for (const auto& group : input.fields()) {
+            const bool builds_interim =
+                group.child_fields().empty()
+                    ? interim_fields.contains(group.fieldid())
+                    : std::any_of(group.child_fields().begin(),
+                                  group.child_fields().end(),
+                                  [&](int64_t id) {
+                                      return interim_fields.contains(id);
+                                  });
+            if (builds_interim) {
+                if (const auto sources = projection_sources.find(&group);
+                    sources != projection_sources.end()) {
+                    for (const auto* source : sources->second) {
+                        auto [it, inserted] =
+                            interim_sources.try_emplace(source, *source);
+                        interim_bytes = SaturatingAdd(
+                            interim_bytes,
+                            it->second.Charge(group, false, &interim_fields));
+                    }
+                    continue;
+                }
+                // Unshared binlogs and synthetic fallbacks pay their full size.
+                for (const auto& log : group.binlogs()) {
                     interim_bytes = SaturatingAdd(
                         interim_bytes,
-                        it->second.Charge(group, false, &interim_fields));
+                        Nonnegative(log.memory_size() != 0 ? log.memory_size()
+                                                           : log.log_size()));
                 }
-                continue;
-            }
-            // Unshared binlogs and synthetic fallbacks pay their full size.
-            for (const auto& log : group.binlogs()) {
-                interim_bytes = SaturatingAdd(
-                    interim_bytes,
-                    Nonnegative(log.memory_size() != 0 ? log.memory_size()
-                                                       : log.log_size()));
             }
         }
+        result.interim_index_bytes = interim_bytes;
     }
-    result.interim_index_bytes = interim_bytes;
     if (!unknown_group_fields.empty()) {
         const bool aggregated_mmap =
             unknown_has_mmap_setting
