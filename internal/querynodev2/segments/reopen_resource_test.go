@@ -31,31 +31,29 @@ func TestReopenAdmissionAndCleanup(t *testing.T) {
 	paramtable.Init()
 	const mib = uint64(1 << 20)
 	for _, tc := range []struct {
-		name, mode string
-		peak       uint64
-		want       error
+		name string
+		peak uint64
+		want error
 	}{
-		{"small replacement", "incremental", mib, nil},
-		{"selected raw fits", "incremental", 4 * mib, nil},
-		{"selected raw exceeds limit", "incremental", 10 * mib, merr.ErrSegmentRequestResourceFailed},
-		{"equal size large replacement", "incremental", 10 * mib, merr.ErrSegmentRequestResourceFailed},
-		{"no-op", "incremental", 0, nil},
-		{"delete replay fits", "incremental", 3200000, nil},
-		{"delete replay limit", "incremental", 10000000, merr.ErrSegmentRequestResourceFailed},
-		{"already applied deletes", "incremental", 0, nil},
-		{"short PK in large group", "incremental", 50000*(48+16+16) + 2*16, nil},
-		{"cold PK limit", "incremental", 0, merr.ErrSegmentRequestResourceFailed},
-		{"comparison reserves full", "compare", mib, merr.ErrSegmentRequestResourceFailed},
-		{"unknown plan", "incremental", mib, merr.ErrSegmentRequestResourceFailed},
-		{"legacy index size", "incremental", 0, merr.ErrSegmentRequestResourceFailed},
-		{"legacy index size compare", "compare", 0, merr.ErrSegmentRequestResourceFailed},
-		{"planning failure", "incremental", 0, merr.ErrServiceInternal},
-		{"execution failure", "incremental", mib, merr.ErrServiceNotReady},
-		{"delta failure", "incremental", mib, merr.ErrServiceUnavailable},
-		{"cancel before planning", "incremental", 0, context.Canceled},
-		{"cancel after planning", "incremental", mib, context.Canceled},
-		{"metadata limit", "incremental", 0, merr.ErrServiceMemoryLimitExceeded},
-		{"index estimation failure", "incremental", mib, merr.ErrServiceInternal},
+		{"small replacement", mib, nil},
+		{"selected raw fits", 4 * mib, nil},
+		{"selected raw exceeds limit", 10 * mib, merr.ErrSegmentRequestResourceFailed},
+		{"equal size large replacement", 10 * mib, merr.ErrSegmentRequestResourceFailed},
+		{"no-op", 0, nil},
+		{"delete replay fits", 3200000, nil},
+		{"delete replay limit", 10000000, merr.ErrSegmentRequestResourceFailed},
+		{"already applied deletes", 0, nil},
+		{"short PK in large group", 50000*(48+16+16) + 2*16, nil},
+		{"cold PK limit", 0, merr.ErrSegmentRequestResourceFailed},
+		{"unknown plan", mib, merr.ErrSegmentRequestResourceFailed},
+		{"legacy index size", 0, merr.ErrSegmentRequestResourceFailed},
+		{"planning failure", 0, merr.ErrServiceInternal},
+		{"execution failure", mib, merr.ErrServiceNotReady},
+		{"delta failure", mib, merr.ErrServiceUnavailable},
+		{"cancel before planning", 0, context.Canceled},
+		{"cancel after planning", mib, context.Canceled},
+		{"metadata limit", 0, merr.ErrServiceMemoryLimitExceeded},
+		{"index estimation failure", mib, merr.ErrServiceInternal},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := &paramtable.Get().QueryNodeCfg
@@ -184,7 +182,7 @@ func TestReopenAdmissionAndCleanup(t *testing.T) {
 				return sample.GetHistogram().GetSampleCount()
 			}
 			success, failures := count("success"), count("error")
-			read, err := loader.PrepareReopen(ctx, local, source, info, collection, tc.mode)
+			read, err := loader.PrepareReopen(ctx, local, source, info, collection)
 			require.ErrorIs(t, err, tc.want)
 			switch tc.name {
 			case "metadata limit":
@@ -234,13 +232,25 @@ func TestReopenFallbackPreservesFullEstimate(t *testing.T) {
 	paramtable.Init()
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}}}
 	loader := &segmentLoader{}
-	info := &querypb.SegmentLoadInfo{SegmentID: 1}
-	for _, mode := range []string{"compare", "incremental"} {
-		usage, err := loader.reopenUsage(t.Context(), schema, info, loadresource.ReopenActions{Fallback: "unsupported"}, mode, 1, 0)
-		require.NoError(t, err)
-		require.Zero(t, usage.MemorySize)
-		require.Zero(t, usage.DiskSize)
-	}
+	info := &querypb.SegmentLoadInfo{SegmentID: 1, Statslogs: []*datapb.FieldBinlog{
+		{FieldID: 100, Binlogs: []*datapb.Binlog{{MemorySize: 4096}}},
+	}}
+	usage, err := loader.reopenUsage(t.Context(), schema, info, loadresource.ReopenActions{Fallback: "unsupported"})
+	require.NoError(t, err)
+	require.Equal(t, uint64(4096), usage.MemorySize)
+	require.Zero(t, usage.DiskSize)
+
+	// An admitted no-op must never invoke the full estimator.
+	defer mockey.Mock((*segmentLoader).estimateSegmentLoadingResourceUsageWithSchema).Return(nil, uint64(0), merr.ErrServiceInternal).Build().UnPatch()
+	usage, err = loader.reopenUsage(t.Context(), schema, info, loadresource.ReopenActions{})
+	require.NoError(t, err)
+	require.Zero(t, usage.MemorySize)
+	_, err = loader.reopenUsage(t.Context(), schema, info, loadresource.ReopenActions{Fallback: "unsupported"})
+	require.ErrorIs(t, err, merr.ErrServiceInternal)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = loader.reopenUsage(ctx, schema, info, loadresource.ReopenActions{})
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 func TestReopenEstimateCancellation(t *testing.T) {

@@ -18,7 +18,7 @@ import (
 // ReopenLoader is available only on the local physical loader. The caller
 // retains the exact source read and target collection for this entire call.
 type ReopenLoader interface {
-	PrepareReopen(context.Context, *LocalSegment, ReadState, *querypb.SegmentLoadInfo, *Collection, string) (ReadState, error)
+	PrepareReopen(context.Context, *LocalSegment, ReadState, *querypb.SegmentLoadInfo, *Collection) (ReadState, error)
 }
 
 // Budget plan storage separately before pinning a private fork. This covers
@@ -39,11 +39,10 @@ func (loader *segmentLoader) reserveReopen(ctx context.Context, logger *mlog.Log
 	return reservation, err
 }
 
-func (loader *segmentLoader) PrepareReopen(ctx context.Context, local *LocalSegment, reuse ReadState, target *querypb.SegmentLoadInfo, collection *Collection, mode string) (ReadState, error) {
+func (loader *segmentLoader) PrepareReopen(ctx context.Context, local *LocalSegment, reuse ReadState, target *querypb.SegmentLoadInfo, collection *Collection) (ReadState, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	started := time.Now()
 	schema := collection.Schema()
 	logger := mlog.With(mlog.FieldSegmentID(target.GetSegmentID()))
 	// ResolveLegacyBinlogChildFields and ComputeDiff copy the source metadata.
@@ -66,12 +65,11 @@ func (loader *segmentLoader) PrepareReopen(ctx context.Context, local *LocalSegm
 		}
 	}()
 	return local.prepareReadState(ctx, reuse, info, collection, func(actions loadresource.ReopenActions) error {
-		elapsed := time.Since(started)
 		actions.ReplayBase = local.LoadInfo()
 		if len(info.GetDeltalogs()) != 0 {
 			actions.LastDeltaTimestamp = local.LastDeltaTimestamp()
 		}
-		usage, err := loader.reopenUsage(ctx, schema, info, actions, mode, metadata, elapsed)
+		usage, err := loader.reopenUsage(ctx, schema, info, actions)
 		if err != nil {
 			return err
 		}
@@ -104,7 +102,7 @@ func runReopenEstimate(ctx context.Context, fn func() error) error {
 	return err
 }
 
-func (loader *segmentLoader) reopenUsage(ctx context.Context, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, actions loadresource.ReopenActions, mode string, metadata uint64, elapsed time.Duration) (*ResourceUsage, error) {
+func (loader *segmentLoader) reopenUsage(ctx context.Context, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, actions loadresource.ReopenActions) (*ResourceUsage, error) {
 	options := loadresource.DefaultSegmentLoadingEstimateOptions()
 	estimate, reason, err := loadresource.EstimateReopenResource(ctx, schema, info, actions, options, func(fn func() error) error {
 		return runReopenEstimate(ctx, fn)
@@ -113,23 +111,17 @@ func (loader *segmentLoader) reopenUsage(ctx context.Context, schema *schemapb.C
 		return nil, ctxErr
 	}
 	if err != nil {
-		if mode != "compare" {
-			return nil, err
-		}
-		reason = "incremental estimate failed"
-	}
-	incremental := &ResourceUsage{MemorySize: estimate.MemoryBytes, DiskSize: estimate.DiskBytes, FieldGpuMemorySize: estimate.FieldGPUMemoryBytes}
-	if reason == "" && mode == "incremental" {
-		return incremental, nil
-	}
-	full, _, err := loader.estimateSegmentLoadingResourceUsageWithSchema(ctx, schema, info)
-	if err != nil {
 		return nil, err
 	}
-	mlog.RatedInfo(ctx, 1, "sealed reopen resource estimates", mlog.FieldSegmentID(info.GetSegmentID()),
-		mlog.String("mode", mode), mlog.String("fallback", reason), mlog.Duration("planning", elapsed),
-		mlog.Int("indexes", len(actions.Indexes)), mlog.Int("binlogs", len(actions.Binlogs)), mlog.Int("groups", len(actions.Groups)),
-		mlog.Uint64("fullMemory", full.MemorySize), mlog.Uint64("fullDisk", full.DiskSize),
-		mlog.Uint64("incrementalMemory", metadata+incremental.MemorySize), mlog.Uint64("incrementalDisk", incremental.DiskSize))
-	return full, nil
+	if reason != "" {
+		mlog.RatedInfo(ctx, 1, "sealed reopen falling back to full load estimate",
+			mlog.FieldSegmentID(info.GetSegmentID()), mlog.String("fallback", reason))
+		full, _, err := loader.estimateSegmentLoadingResourceUsageWithSchema(ctx, schema, info)
+		return full, err
+	}
+	return &ResourceUsage{
+		MemorySize:         estimate.MemoryBytes,
+		DiskSize:           estimate.DiskBytes,
+		FieldGpuMemorySize: estimate.FieldGPUMemoryBytes,
+	}, nil
 }

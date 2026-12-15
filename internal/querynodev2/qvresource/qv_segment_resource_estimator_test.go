@@ -32,7 +32,7 @@ func TestQueryViewSegmentResourceEstimator_DelegatesToLoader(t *testing.T) {
 
 type reopenTestLoader struct{ fakeQVResourceLoader }
 
-func (*reopenTestLoader) PrepareReopen(context.Context, *segments.LocalSegment, segments.ReadState, *querypb.SegmentLoadInfo, *segments.Collection, string) (segments.ReadState, error) {
+func (*reopenTestLoader) PrepareReopen(context.Context, *segments.LocalSegment, segments.ReadState, *querypb.SegmentLoadInfo, *segments.Collection) (segments.ReadState, error) {
 	panic("unpatched")
 }
 
@@ -48,21 +48,18 @@ func TestQueryViewReopenModes(t *testing.T) {
 	info := &querypb.SegmentLoadInfo{SegmentID: 10}
 	require.Equal(t, "incremental", cfg.ReopenResourceEstimateMode.DefaultValue)
 	require.Equal(t, "incremental", cfg.ReopenResourceEstimateMode.GetValue())
-	var selected string
-	defer mockey.Mock((*reopenTestLoader).PrepareReopen).To(func(_ *reopenTestLoader, _ context.Context, got *segments.LocalSegment, _ segments.ReadState, target *querypb.SegmentLoadInfo, collection *segments.Collection, mode string) (segments.ReadState, error) {
+	defer mockey.Mock((*reopenTestLoader).PrepareReopen).To(func(_ *reopenTestLoader, _ context.Context, got *segments.LocalSegment, _ segments.ReadState, target *querypb.SegmentLoadInfo, collection *segments.Collection) (segments.ReadState, error) {
 		require.Same(t, local, got)
 		require.Same(t, info, target)
 		require.Same(t, runtime.collection, collection)
-		require.Equal(t, selected, mode)
 		return nil, assert.AnError
 	}).Build().UnPatch()
 	for _, mode := range []string{"full", "invalid", "compare", "incremental"} {
 		t.Run(mode, func(t *testing.T) {
 			previous := cfg.ReopenResourceEstimateMode.SwapTempValue(mode)
 			defer cfg.ReopenResourceEstimateMode.SwapTempValue(previous)
-			selected = mode
 			reopen := estimator.ReopenPreparation(t.Context(), info, runtime)
-			if mode == "compare" || mode == "incremental" {
+			if mode == "incremental" {
 				require.NotNil(t, reopen)
 				// An in-flight operation keeps its original decision.
 				cfg.ReopenResourceEstimateMode.SwapTempValue("full")
@@ -72,6 +69,8 @@ func TestQueryViewReopenModes(t *testing.T) {
 				cfg.ReopenResourceEstimateMode.SwapTempValue(mode)
 			} else {
 				require.Nil(t, reopen)
+				// Full and unrecognized values bypass even the planning inputs.
+				require.Nil(t, estimator.ReopenPreparation(t.Context(), nil, nil))
 			}
 			cfg.TieredEvictionEnabled.SwapTempValue("true")
 			defer cfg.TieredEvictionEnabled.SwapTempValue("false")
@@ -93,28 +92,24 @@ func TestQueryViewReopenMissingManifestStats(t *testing.T) {
 	var paths []string
 	defer mockey.Mock((*packed.LoadManifest).DeltaPaths).To(func(*packed.LoadManifest) []string { return paths }).Build().UnPatch()
 	resource := &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{{FieldIds: []int64{100}, MemorySize: 25}}}
-	for _, mode := range []string{"compare", "incremental"} {
-		t.Run(mode, func(t *testing.T) {
-			previous := cfg.ReopenResourceEstimateMode.SwapTempValue(mode)
-			defer cfg.ReopenResourceEstimateMode.SwapTempValue(previous)
-			paths = []string{"delta"}
-			for _, stats := range []*datapb.Statistics{
-				nil,
-				{DeltaBinlogSize: 1},
-				{LoadResource: resource},
-				{DeltaBinlogSize: 1, LoadResource: &datapb.LoadResourceStatistics{}},
-				{DeltaBinlogSize: 16, LoadResource: resource},
-				{DeleteNumRows: 1, LoadResource: resource},
-			} {
-				info.Stats = stats
-				require.Nil(t, estimator.ReopenPreparation(t.Context(), info, runtime))
-			}
-			info.Stats = &datapb.Statistics{DeltaBinlogSize: 16, DeleteNumRows: 1, LoadResource: resource}
-			require.NotNil(t, estimator.ReopenPreparation(t.Context(), info, runtime))
-			paths = nil
-			require.Nil(t, estimator.ReopenPreparation(t.Context(), info, runtime))
-			info.Stats = &datapb.Statistics{LoadResource: resource}
-			require.NotNil(t, estimator.ReopenPreparation(t.Context(), info, runtime))
-		})
+	previous := cfg.ReopenResourceEstimateMode.SwapTempValue("incremental")
+	defer cfg.ReopenResourceEstimateMode.SwapTempValue(previous)
+	paths = []string{"delta"}
+	for _, stats := range []*datapb.Statistics{
+		nil,
+		{DeltaBinlogSize: 1},
+		{LoadResource: resource},
+		{DeltaBinlogSize: 1, LoadResource: &datapb.LoadResourceStatistics{}},
+		{DeltaBinlogSize: 16, LoadResource: resource},
+		{DeleteNumRows: 1, LoadResource: resource},
+	} {
+		info.Stats = stats
+		require.Nil(t, estimator.ReopenPreparation(t.Context(), info, runtime))
 	}
+	info.Stats = &datapb.Statistics{DeltaBinlogSize: 16, DeleteNumRows: 1, LoadResource: resource}
+	require.NotNil(t, estimator.ReopenPreparation(t.Context(), info, runtime))
+	paths = nil
+	require.Nil(t, estimator.ReopenPreparation(t.Context(), info, runtime))
+	info.Stats = &datapb.Statistics{LoadResource: resource}
+	require.NotNil(t, estimator.ReopenPreparation(t.Context(), info, runtime))
 }

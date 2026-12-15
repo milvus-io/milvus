@@ -30,8 +30,7 @@ func (e *queryViewSegmentResourceEstimator) Reserve(ctx context.Context, info *q
 
 func (e *queryViewSegmentResourceEstimator) ReopenPreparation(ctx context.Context, info *querypb.SegmentLoadInfo, collection qnview.CollectionRuntime) qnview.ReopenPreparation {
 	cfg := &paramtable.Get().QueryNodeCfg
-	mode := cfg.ReopenResourceEstimateMode.GetValue()
-	if mode != "incremental" && mode != "compare" {
+	if cfg.ReopenResourceEstimateMode.GetValue() != "incremental" {
 		return nil
 	}
 	loader, ok := e.loader.(segments.ReopenLoader)
@@ -42,7 +41,7 @@ func (e *queryViewSegmentResourceEstimator) ReopenPreparation(ctx context.Contex
 	}
 	if path := info.GetManifestPath(); path != "" {
 		// Older or copied manifests can permanently lack group or delete
-		// statistics. Admit them exactly as ordinary loads, even in compare mode.
+		// statistics. Admit them exactly as ordinary loads.
 		manifest := packed.LoadManifestFromContext(ctx, path)
 		stats := info.GetStats()
 		if manifest == nil || len(info.GetBinlogPaths()) != 0 || len(stats.GetLoadResource().GetColumnGroups()) == 0 {
@@ -63,7 +62,7 @@ func (e *queryViewSegmentResourceEstimator) ReopenPreparation(ctx context.Contex
 		if !ok {
 			return nil, false, nil
 		}
-		read, err := loader.PrepareReopen(ctx, local, reuse, info, collection.Collection(), mode)
+		read, err := loader.PrepareReopen(ctx, local, reuse, info, collection.Collection())
 		return read, true, err
 	}
 }
