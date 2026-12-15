@@ -25,7 +25,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 )
 
-func (e *Engine) RotateIncrement(ctx context.Context) (Generation, error) {
+func (e *Engine) RotateGeneration(ctx context.Context) (Generation, error) {
 	e.cycleMu.Lock()
 	defer e.cycleMu.Unlock()
 	if e.closed {
