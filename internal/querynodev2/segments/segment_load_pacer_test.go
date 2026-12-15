@@ -26,6 +26,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -258,4 +259,10 @@ func TestSegmentLoadPacerCacheRollback(t *testing.T) {
 			require.Zero(t, loader.pacer.reserved)
 		})
 	}
+}
+
+func TestSegmentLoadPacerRejectsMissingMemorySampleWithReservation(t *testing.T) {
+	p := &segmentLoadPacer{reserved: LoadResource{MemorySize: 10}}
+	err := p.checkLoadingResource(t.Context(), mlog.With(), profileUsage(10, 0), 1000, 0, 0, false, LoadResource{MemorySize: 20})
+	require.ErrorContains(t, err, "get memory failed")
 }

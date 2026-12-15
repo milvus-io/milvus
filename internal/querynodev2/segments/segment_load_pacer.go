@@ -261,13 +261,13 @@ func (p *segmentLoadPacer) checkLoadingResource(
 	tieredEvictionEnabled bool,
 	total LoadResource,
 ) error {
-	physicalMemoryUsage := memUsage
-	current := addLoadResources(p.reserved, LoadResource{MemorySize: memUsage, DiskSize: uint64(localDiskUsage)})
-	memUsage = current.MemorySize
 	if memUsage == 0 || totalMem == 0 {
 		return merr.WrapErrServiceInternalMsg("get memory failed when checkLoadingResource")
 	}
 
+	physicalMemoryUsage := memUsage
+	current := addLoadResources(p.reserved, LoadResource{MemorySize: memUsage, DiskSize: uint64(localDiskUsage)})
+	memUsage = current.MemorySize
 	diskUsage := current.DiskSize
 	predicted := addLoadResources(LoadResource{MemorySize: physicalMemoryUsage, DiskSize: uint64(localDiskUsage)}, total)
 	predictMemUsage, predictDiskUsage := predicted.MemorySize, predicted.DiskSize
