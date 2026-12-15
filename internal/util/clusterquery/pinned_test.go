@@ -240,3 +240,52 @@ func TestRoutePinnedViewReusesDecodedRequestAndCompactedTensorAcrossPartitions(t
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, 12*rawTensorBytes,
 		"multi-partition RoutePinnedView must not re-unmarshal PlaceholderGroup or re-copy compactTensor per partition")
 }
+
+func TestRoutePinnedViewSharesHintSlotsAcrossPartitions(t *testing.T) {
+	// The second partition fits on its own, but the first has already
+	// allocated one segment's worth of empty hints without spending any IDs.
+	const nq = 16384
+	topo, err := clusterutil.NewVectorTopology([]int64{10}, []int32{1}, nil)
+	require.NoError(t, err)
+	pinned := &PinnedClusterView{Partitions: map[int64]*Binding{}, Segments: map[int64]Segment{}}
+	node := &viewpb.QueryViewOfQueryNode{NodeId: 1}
+	view := &viewpb.QueryViewOfShard{
+		Meta:      &viewpb.QueryViewMeta{CollectionId: 1, Vchannel: "v1"},
+		QueryNode: []*viewpb.QueryViewOfQueryNode{node},
+	}
+	for i, n := range []int{1, maxHintSlots / nq} {
+		pid := int64(i + 1)
+		snap := buildVectorTestSnapshot("L2", 1, []*clusteringpb.GroupState{{GroupId: 10, TotalCentroids: 1}})
+		snap.Scope.PartitionId = pid
+		pinned.Partitions[pid] = &Binding{Snapshot: snap, Topology: topo, ViewMCCC: map[int64]map[int32]int64{}}
+		part := &viewpb.QueryViewOfPartition{PartitionId: pid}
+		for range n {
+			id := int64(len(pinned.Segments) + 1)
+			pinned.Segments[id] = Segment{ID: id, Partition: pid, Group: 10, Rows: 1}
+			part.SegmentIds = append(part.SegmentIds, id)
+		}
+		node.Partitions = append(node.Partitions, part)
+	}
+	vecs := make([][]byte, nq)
+	v := encodeFP32Vec(1, 0)
+	for q := range vecs {
+		vecs[q] = v
+	}
+	req := buildTestSearchRequest(t, "L2", `{"nprobe":1}`, 10, vecs...)
+	worker := &viewpb.QueryPlanWorkNode{Node: &viewpb.QueryPlanWorkNode_QueryNode{QueryNode: &viewpb.QueryWorkNode{NodeId: 1}}}
+	plan := &viewpb.QueryPlan{
+		WorkNodes: []*viewpb.QueryPlanWorkNode{worker},
+		Request:   &viewpb.QueryPlan_LegacySearchRequest{LegacySearchRequest: req},
+	}
+	routed, fallback, pruned := RoutePinnedView(t.Context(), plan, view, pinned)
+	require.Equal(t, 1, routed)
+	require.Equal(t, 1, fallback)
+	require.True(t, pruned)
+	require.Len(t, plan.WorkNodes, 1)
+	require.Empty(t, worker.GetVectorClusterHints())
+	selected := qviews.SegmentSelector(worker.GetSegmentSelection())
+	require.False(t, selected(1))
+	for _, id := range node.Partitions[1].SegmentIds {
+		require.True(t, selected(id), "unhinted segment %d must remain searchable", id)
+	}
+}

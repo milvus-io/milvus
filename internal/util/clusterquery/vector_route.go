@@ -453,6 +453,67 @@ func routeDecodedWithBudget(
 	return routeDecodedWithSlotsAndBudget(ctx, decoded, bindings, visible, remainingBudget, &slots)
 }
 
+// A probe can reach at most one group. With segment counts, each query
+// can also emit at most one ID per local key after deduplication. Either
+// bound can prove the batch fits. Neither bound can reject a batch.
+func needsHintPreflight(segments []Segment, counts map[int64]map[int32]int64, active, topK, available int) bool {
+	if active == 0 || topK == 0 {
+		return false
+	}
+	perQuery := available / active
+	maxFanout := perQuery / topK
+	if len(segments) <= maxFanout {
+		return false
+	}
+	if counts != nil {
+		// Subtract from the allowance to avoid overflowing a sum or product.
+		left := perQuery
+		for _, seg := range segments {
+			left -= min(topK, len(counts[seg.ID]))
+			if left < 0 {
+				break
+			}
+		}
+		if left >= 0 {
+			return false
+		}
+	}
+	fanout := make(map[int64]int)
+	for _, seg := range segments {
+		fanout[seg.Group]++
+		if fanout[seg.Group] > maxFanout {
+			return true
+		}
+	}
+	return false
+}
+
+// Hits are distinct and in distance order. Match the leading run without
+// copying, stopping once all local keys have matched. A missing table entry
+// contributes no hits. Only a gap requires scratch for the intersection.
+func filterSegmentHits(hits []int32, local map[int32]int64, scratch *[]int32) []int32 {
+	maxMatches := min(len(hits), len(local))
+	i := 0
+	for i < maxMatches && local[hits[i]] > 0 {
+		i++
+	}
+	if i == maxMatches {
+		return hits[:i]
+	}
+	ids := slices.Grow((*scratch)[:0], maxMatches)
+	ids = append(ids, hits[:i]...)
+	for _, cid := range hits[i+1:] {
+		if local[cid] > 0 {
+			ids = append(ids, cid)
+			if len(ids) == maxMatches {
+				break
+			}
+		}
+	}
+	*scratch = ids
+	return ids
+}
+
 func routeDecodedWithSlotsAndBudget(
 	ctx context.Context,
 	decoded *decodedRouteRequest,
@@ -474,8 +535,6 @@ func routeDecodedWithSlotsAndBudget(
 	result := make(map[int64]*clusteringpb.VectorSegmentSearchHints)
 	entries := 0
 	limit := *remainingBudget
-	usedSlots := 0
-	slotLimit := *remainingSlots
 	budgetFactor := math.Float64frombits(shape.budgetFactorBits)
 	budgetK := max(int64(1), int64(math.Ceil(budgetFactor*float64(shape.topk))))
 	minimalK := shape.segmentMinK
@@ -530,15 +589,15 @@ func routeDecodedWithSlotsAndBudget(
 			continue
 		}
 
-		// Charge every (query, segment) slot against the request-wide slot budget BEFORE allocating hint arrays.
-		if int64(nq) > int64(slotLimit-usedSlots)/int64(len(scopeSegs)) {
+		// Check the product before multiplying. Only charge scopes that allocate hints.
+		if int64(nq) > int64(*remainingSlots)/int64(len(scopeSegs)) {
 			return nil
 		}
 		scopeSlots := nq * len(scopeSegs)
 
 		// 1. Fast-path: partition has 0 non-zero normal clusters and 0 fallback groups.
 		if binding.ViewMCCC != nil && binding.NonZeroClusters == 0 && len(binding.FallbackGroups) == 0 {
-			usedSlots += scopeSlots
+			*remainingSlots -= scopeSlots
 			for _, seg := range scopeSegs {
 				uniform := prunedEmptyHint
 				if _, known := groups[seg.Group]; !known {
@@ -576,6 +635,9 @@ func routeDecodedWithSlotsAndBudget(
 			}
 		}
 
+		// Slots bound allocations, even when the probe fails or the expanded
+		// IDs overflow. Only emitted IDs consume the separate entry budget.
+		*remainingSlots -= scopeSlots
 		scopeHints := make(map[int64]*clusteringpb.VectorSegmentSearchHints, len(scopeSegs))
 		for _, seg := range scopeSegs {
 			uniform := unconstrainedFallbackHint
@@ -591,7 +653,6 @@ func routeDecodedWithSlotsAndBudget(
 		}
 
 		if !hasNormalProbeTarget || unmaskedSlots <= 0 || binding.Head == nil {
-			usedSlots += scopeSlots
 			for id, h := range scopeHints {
 				result[id] = h
 			}
@@ -622,7 +683,6 @@ func routeDecodedWithSlotsAndBudget(
 		if len(validOrigIndices) > 0 && !searchOK {
 			// HeadIndex search error: fail open for normal segments, still keep special-group PRUNED_EMPTY if present.
 			if hasSpecialSeg {
-				usedSlots += scopeSlots
 				for id, h := range scopeHints {
 					result[id] = h
 				}
@@ -638,7 +698,16 @@ func routeDecodedWithSlotsAndBudget(
 		// maxHintEntries counts ONLY actual cluster_ids elements inside HINT_MODE_CLUSTER_LIST;
 		// zero-element HINT_MODE_PRUNED_EMPTY and HINT_MODE_UNCONSTRAINED_FALLBACK consume 0 entries.
 		scopeEntries := 0
-		budgetExceeded := false
+		preflight := needsHintPreflight(scopeSegs, binding.SegmentMCCC, len(validOrigIndices), int(headTopK), limit-entries)
+		// One bit per reserved slot, independent of the number of probes.
+		var borrowed []uint64
+		if preflight {
+			borrowed = make([]uint64, (scopeSlots+63)/64)
+		}
+		seenKeys := make(map[groupClusterKey]struct{}, min(int(headTopK), len(probedOffsets)))
+		probedByGroup := make(map[int64][]int32)
+		var touched []int64
+		var filtered []int32
 		routedAnyQuery := len(validOrigIndices) == 0 && hasSpecialSeg
 
 		for origQ := 0; origQ < nq; origQ++ {
@@ -649,8 +718,17 @@ func routeDecodedWithSlotsAndBudget(
 				continue
 			}
 
-			probedByGroup := make(map[int64][]int32)
-			seenKeys := make(map[groupClusterKey]struct{}, int(headTopK))
+			// Only this binding owns scratch. Preflight rows may still refer
+			// to the previous query's slices until the entire scope fits.
+			clear(seenKeys)
+			for _, gid := range touched {
+				if preflight {
+					delete(probedByGroup, gid)
+				} else {
+					probedByGroup[gid] = probedByGroup[gid][:0]
+				}
+			}
+			touched = touched[:0]
 			var totalMCCC int64
 			hitFallbackGroup := false
 			rowInvalid := false
@@ -679,14 +757,17 @@ func routeDecodedWithSlotsAndBudget(
 				}
 				if binding.ViewMCCC != nil {
 					cnt := binding.ViewMCCC[gid][cid]
-					if cnt > 0 {
-						// Preserve exact distance-first ordering from Head.SearchMasked (NEVER sort by cid).
-						probedByGroup[gid] = append(probedByGroup[gid], cid)
-						totalMCCC += cnt
+					if cnt <= 0 {
+						continue
 					}
-				} else {
-					probedByGroup[gid] = append(probedByGroup[gid], cid)
+					totalMCCC += cnt
 				}
+				// Preserve the distance order returned by SearchMasked.
+				hits := probedByGroup[gid]
+				if len(hits) == 0 {
+					touched = append(touched, gid)
+				}
+				probedByGroup[gid] = append(hits, cid)
 			}
 
 			// Out-of-bounds offset or 0 valid hits on a non-empty view -> Fail-Open to UNCONSTRAINED_FALLBACK.
@@ -704,7 +785,7 @@ func routeDecodedWithSlotsAndBudget(
 			}
 
 			// 3. Per-segment 2nd-level MCCC pruning while preserving distance-first cluster_ids order.
-			for _, seg := range scopeSegs {
+			for segIdx, seg := range scopeSegs {
 				gid := seg.Group
 				if specialGroups[gid] {
 					scopeHints[seg.ID].Queries[origQ] = prunedEmptyHint
@@ -727,24 +808,22 @@ func routeDecodedWithSlotsAndBudget(
 					continue
 				}
 
-				var segHitCIDs []int32
+				segHitCIDs := groupHits
 				if binding.SegmentMCCC != nil {
-					if segCounts, hasSeg := binding.SegmentMCCC[seg.ID]; hasSeg && len(segCounts) > 0 {
-						for _, cid := range groupHits {
-							if segCounts[cid] > 0 {
-								segHitCIDs = append(segHitCIDs, cid)
-							}
-						}
-					}
-				} else {
-					segHitCIDs = slices.Clone(groupHits)
+					segHitCIDs = filterSegmentHits(groupHits, binding.SegmentMCCC[seg.ID], &filtered)
 				}
-
-				if len(segHitCIDs) > 0 {
-					scopeEntries += len(segHitCIDs)
-					if entries+scopeEntries > limit {
-						budgetExceeded = true
-						break
+				if charge := len(segHitCIDs); charge > 0 {
+					if charge > limit-entries-scopeEntries {
+						return nil
+					}
+					scopeEntries += charge
+					// Filtering only removes IDs. Full matches can borrow the
+					// immutable group row instead of replicating it on overflow.
+					if preflight && charge == len(groupHits) {
+						slot := segIdx*nq + origQ
+						borrowed[slot/64] |= uint64(1) << (slot % 64)
+					} else {
+						segHitCIDs = slices.Clone(segHitCIDs)
 					}
 					scopeHints[seg.ID].Queries[origQ] = &clusteringpb.VectorQueryClusterHint{
 						Mode:       clusteringpb.VectorQueryClusterHint_HINT_MODE_CLUSTER_LIST,
@@ -763,17 +842,18 @@ func routeDecodedWithSlotsAndBudget(
 					scopeHints[seg.ID].Queries[origQ] = prunedEmptyHint
 				}
 			}
-			if budgetExceeded {
-				break
-			}
 		}
 
-		if budgetExceeded {
-			return nil
+		// Only full matches need copying. Visit set bits, not every slot.
+		for word, mask := range borrowed {
+			for ; mask != 0; mask &= mask - 1 {
+				slot := word*64 + bits.TrailingZeros64(mask)
+				hint := scopeHints[scopeSegs[slot/nq].ID].Queries[slot%nq]
+				hint.ClusterIds = slices.Clone(hint.ClusterIds)
+			}
 		}
 		if routedAnyQuery || hasSpecialSeg {
 			entries += scopeEntries
-			usedSlots += scopeSlots
 			for id, h := range scopeHints {
 				result[id] = h
 			}
@@ -782,7 +862,6 @@ func routeDecodedWithSlotsAndBudget(
 
 	if len(result) > 0 {
 		*remainingBudget = max(0, limit-entries)
-		*remainingSlots = max(0, slotLimit-usedSlots)
 	}
 	return result
 }
