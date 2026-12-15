@@ -5302,6 +5302,84 @@ TEST(SealedSegmentLoad, RetainedIndexPreservesDefaultMarkerWithoutColumn) {
     EXPECT_TRUE(again->diff.default_fields_to_mark_only.empty());
 }
 
+TEST(SealedSegmentLoad, PreparedTextBuildChargesLazyScalarSource) {
+    LazyIndexSlotConfigGuard enabled(true);
+    auto& config = SegcoreConfig::default_config();
+    const auto prefer = config.get_prefer_field_data_when_index_has_raw_data();
+    auto restore = folly::makeGuard(
+        [&] { config.set_prefer_field_data_when_index_has_raw_data(prefer); });
+    auto schema = MakeLazyVectorSchema(128).first;
+    std::map<std::string, std::string> analyzer_params;
+    auto text = schema->AddDebugVarcharField(FieldName("body"),
+                                             DataType::VARCHAR,
+                                             1024,
+                                             false,
+                                             true,
+                                             true,
+                                             analyzer_params,
+                                             std::nullopt);
+    auto segment = CreateSealedSegment(schema, nullptr, kSegmentID, config);
+    auto* sealed = static_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    proto::segcore::SegmentLoadInfo target;
+    target.set_segmentid(kSegmentID);
+    target.set_storageversion(2);
+    target.set_num_of_rows(100);
+    auto* group = target.add_binlog_paths();
+    group->set_fieldid(text.get());
+    group->add_child_fields(text.get());
+    auto* log = group->add_binlogs();
+    log->set_log_path("/unused/raw");
+    log->set_entries_num(100);
+    log->set_memory_size(4096);
+    auto* index = target.add_index_infos();
+    index->set_fieldid(text.get());
+    index->set_indexid(8001);
+    index->set_index_size(8192);
+    index->set_buildid(8001);
+    index->set_current_scalar_index_version(3);
+    index->add_index_file_paths("/unused/index");
+    auto* param = index->add_index_params();
+    param->set_key("index_type");
+    param->set_value(milvus::index::MARISA_TRIE);
+    param = index->add_index_params();
+    param->set_key("warmup");
+    param->set_value("disable");
+    sealed->SetLoadInfo(target);
+    for (bool keep_raw : {false, true}) {
+        config.set_prefer_field_data_when_index_has_raw_data(keep_raw);
+        auto plan = sealed->PrepareLoadPlan(nullptr);
+        auto& diff = plan->diff;
+        ASSERT_EQ(diff.text_indexes_to_create.at(text).reads_scalar_index,
+                  !keep_raw);
+        auto& action = diff.indexes_to_load.at(text).front();
+        ASSERT_TRUE(action.use_lazy_slot);
+        for (bool mmap : {false, true}) {
+            action.enable_mmap = mmap;
+            const auto estimate = [&] {
+                return EstimateLoadDiffResources(
+                           plan->load_info, diff, plan->fields)
+                    .profile;
+            };
+            const auto lazy = estimate();
+            action.use_lazy_slot = false;
+            const auto eager = estimate();
+            action.use_lazy_slot = true;
+            auto disk = [](const auto& p) {
+                return p.added_usage.disk_bytes + p.private_overhead.disk_bytes;
+            };
+            if (keep_raw) {
+                EXPECT_LT(disk(lazy), disk(eager));
+            } else {
+                EXPECT_EQ(disk(lazy), disk(eager));
+                EXPECT_EQ(lazy.added_usage.memory_bytes,
+                          eager.added_usage.memory_bytes);
+                EXPECT_EQ(lazy.private_overhead.memory_bytes,
+                          eager.private_overhead.memory_bytes);
+            }
+        }
+    }
+}
+
 TEST(SealedSegmentLoad, PreparedRawGroupMatchesEstimate) {
     auto& config = SegcoreConfig::default_config();
     const auto prefer = config.get_prefer_field_data_when_index_has_raw_data();

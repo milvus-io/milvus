@@ -55,6 +55,7 @@ enum class VortexColumnGroupLocalFormat {
 struct TextIndexBuildInfo {
     bool enable_mmap{false};
     std::string mmap_dir_path;
+    bool reads_scalar_index{false};
 
     static TextIndexBuildInfo
     Prepare(const SealedFieldLayout& fields, FieldId field_id);

@@ -334,6 +334,8 @@ EstimateTextIndexActions(const google::protobuf::RepeatedPtrField<
         cost.max_memory_cost = cost.final_memory_cost;
         AddIndexCosts(estimate, cost);
 
+        // TODO(plan): Account for the decoded TEXT LOB batch alongside the
+        // writer once metadata provides a byte bound, not just a row count.
         // Writers run one field at a time. Null offsets can coexist with the
         // writer and bitmap during finalization, before the cache owns the cell.
         const bool nullable = field.uses_element_text_domain()
@@ -1117,7 +1119,11 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
         for (const auto& [id, entries] : indexes) {
             for (const auto& index : entries) {
                 if (index.use_lazy_slot) {
-                    continue;
+                    const auto build = diff.text_indexes_to_create.find(id);
+                    if (build == diff.text_indexes_to_create.end() ||
+                        !build->second.reads_scalar_index) {
+                        continue;
+                    }
                 }
                 auto* info = input.add_indexes();
                 *info->mutable_field() = index.schema;
@@ -1137,6 +1143,8 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
             }
         }
     };
+    // TODO(plan): Capture whether a retained scalar slot used for text
+    // construction still needs materialization. It has no load action here.
     add_indexes(diff.indexes_to_load);
     add_indexes(diff.indexes_to_replace);
     // A descriptor may serve several projections. Leave paths and other file

@@ -8836,6 +8836,23 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
     };
     prepare_binlogs(diff.binlogs_to_load, false);
     prepare_binlogs(diff.binlogs_to_replace, true);
+    // Text builds run before drops. A retained column or a surviving binlog
+    // projection takes precedence over the scalar index, even when mmap'd.
+    if (!segment_load_info.HasManifestPath() &&
+        !diff.text_indexes_to_create.empty()) {
+        for (auto& [id, build] : diff.text_indexes_to_create) {
+            build.reads_scalar_index = !existing.stored_fields.contains(id) &&
+                                       target_index(id).has_raw;
+        }
+        for (const auto& [ids, policy] : diff.binlog_policies) {
+            for (const auto id : ids) {
+                auto it = diff.text_indexes_to_create.find(id);
+                if (it != diff.text_indexes_to_create.end()) {
+                    it->second.reads_scalar_index = false;
+                }
+            }
+        }
+    }
     if (!ShouldBuildInterimIndexes()) {
         diff.interim_indexes_to_build.clear();
     }
