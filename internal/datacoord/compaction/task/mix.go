@@ -59,16 +59,16 @@ func (t *MixCompactionTask) GetTaskState() taskcommon.State {
 
 // GetTaskResource prices a sort compaction by the segment it sorts (it reads
 // and rewrites all of it) and a mix compaction by its writer, simultaneously
-// resident merge-sort readers, and delete maps (mixCompactionInputs).
+// resident merge-sort readers, and delta maps (mixCompactionInputs).
 func (t *MixCompactionTask) GetTaskResource() taskcommon.Resource {
 	return t.resource.Get(func() (taskcommon.Resource, bool) {
 		taskProto := t.GetTaskProto()
 		if taskProto.GetType() != datapb.CompactionType_SortCompaction {
-			inputSize, readerBytes, deleteMapBytes, ok := mixCompactionInputs(t.Meta, taskProto)
+			inputSize, readerBytes, deltaBytes, ok := mixCompactionInputs(t.Meta, taskProto)
 			if !ok {
 				return taskresource.Default(), false
 			}
-			return taskresource.MixCompaction(inputSize, readerBytes, deleteMapBytes), true
+			return taskresource.MixCompaction(inputSize, readerBytes, deltaBytes), true
 		}
 		inputs := taskProto.GetInputSegments()
 		segment := t.Meta.GetHealthySegment(context.TODO(), inputs[0])
@@ -578,7 +578,7 @@ func compactionInputSize(compactionMeta meta.CompactionMeta, taskProto *datapb.C
 }
 
 // mixCompactionInputs walks a mix compaction's inputs once and returns their
-// streamed size (as compactionInputSize), reader windows and delete-map memory the worker
+// streamed size (as compactionInputSize), reader windows and delta-map memory the worker
 // holds at once. mergeSplit reads one input at a time and drops its map before
 // the next, so the largest input's map is what it holds. storage.MergeSort
 // keeps the map of every input until the merge ends, so on that path they add
@@ -586,7 +586,7 @@ func compactionInputSize(compactionMeta meta.CompactionMeta, taskProto *datapb.C
 // flags, the input count and the compaction params, which DataCoord generates
 // for the plan using compaction.GenParams. Both use the shared predicate.
 // ok=false when an input is not in meta or the schema has no primary key.
-func mixCompactionInputs(compactionMeta meta.CompactionMeta, taskProto *datapb.CompactionTask) (inputSize, readerBytes, deleteMapBytes int64, ok bool) {
+func mixCompactionInputs(compactionMeta meta.CompactionMeta, taskProto *datapb.CompactionTask) (inputSize, readerBytes, deltaBytes int64, ok bool) {
 	schema := taskProto.GetSchema()
 	pk, err := typeutil.GetPrimaryFieldSchema(schema)
 	if err != nil {
@@ -605,7 +605,7 @@ func mixCompactionInputs(compactionMeta meta.CompactionMeta, taskProto *datapb.C
 		plan.SegmentBinlogs = append(plan.SegmentBinlogs, &datapb.CompactionSegmentBinlogs{
 			IsSorted: segment.GetIsSorted(),
 		})
-		bytes := taskresource.DeleteMapBytes(segment, pk.GetDataType())
+		bytes := taskresource.MixDeltaMapBytes(segment, pk.GetDataType())
 		sum += bytes
 		largest = max(largest, bytes)
 	}

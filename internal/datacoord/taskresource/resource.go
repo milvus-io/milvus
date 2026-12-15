@@ -144,12 +144,9 @@ func SortCompaction(segmentSize int64) taskcommon.Resource {
 // window for every input alive beside the writer; readerBytes sums those
 // windows and must not be capped at one output segment.
 //
-// The delete maps are not streamed and come on top: each input's deltalogs
-// are loaded into a pk -> ts map (compaction.ComposeDeleteFromDeltalogs) that
-// lives while that input is read, and on the merge-sort path the maps of all
-// inputs live until the merge ends. deleteMapBytes is what the caller worked
-// out the worker holds at once (DeleteMapBytes per input, summed or maxed).
-func MixCompaction(inputSize, readerBytes, deleteMapBytes int64) taskcommon.Resource {
+// deltaBytes covers the resident DELETE and UPDATE maps. MergeSort holds
+// all inputs simultaneously, while mergeSplit holds one at a time.
+func MixCompaction(inputSize, readerBytes, deltaBytes int64) taskcommon.Resource {
 	bound := paramtable.Get().DataCoordCfg.SegmentMaxSize.GetAsInt64() * 1024 * 1024
 	memory := bound
 	if inputSize > 0 {
@@ -157,7 +154,7 @@ func MixCompaction(inputSize, readerBytes, deleteMapBytes int64) taskcommon.Reso
 	}
 	return taskcommon.Resource{
 		CPU:    DefaultCPU(),
-		Memory: ClampMemory(memory + readerBytes + deleteMapBytes),
+		Memory: ClampMemory(memory + readerBytes + deltaBytes),
 	}
 }
 
@@ -200,6 +197,22 @@ func CompactionReaderMemory(segment *meta.SegmentInfo, schema *schemapb.Collecti
 		memory += window
 	}
 	return memory
+}
+
+// MixDeltaMapBytes prices each UPDATE PK occurrence as a separate lookup
+// entry with a small per-field map. Use the aggregate delta size to estimate
+// retained literals. DeleteMapBytes already charges it for VarChar keys.
+func MixDeltaMapBytes(segment *meta.SegmentInfo, pkType schemapb.DataType) int64 {
+	size := DeleteMapBytes(segment, pkType)
+	stats := segment.EnsureStats()
+	if stats.GetUpdateNumRows() > 0 {
+		const updateEntryBytes = 384 // boxed PK, outer entry and an eight-cell map
+		size += stats.GetUpdateNumRows() * updateEntryBytes
+		if pkType != schemapb.DataType_VarChar {
+			size += stats.GetDeltaBinlogSize()
+		}
+	}
+	return size
 }
 
 // deleteMapEntryBytes is the in-memory cost of one entry of a compaction's

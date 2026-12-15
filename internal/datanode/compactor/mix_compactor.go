@@ -23,7 +23,6 @@ import (
 	"math"
 	"time"
 
-	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/samber/lo"
 	"go.opentelemetry.io/otel"
 
@@ -34,7 +33,6 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
-	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -68,8 +66,6 @@ type mixCompactionTask struct {
 
 	compactionParams compaction.Params
 	sortByFieldIDs   []int64
-
-	ttlFieldID int64
 
 	// lobContext holds LOB compaction strategy decisions for TEXT columns
 	lobContext            *compaction.LOBCompactionContext
@@ -125,7 +121,6 @@ func (t *mixCompactionTask) preCompact() error {
 	t.partitionID = t.plan.GetSegmentBinlogs()[0].GetPartitionID()
 	t.targetSize = t.plan.GetMaxSize()
 	t.bm25FieldIDs = GetBM25FieldIDs(t.plan.GetSchema())
-	t.ttlFieldID = getTTLFieldID(t.plan.GetSchema())
 	currSize := int64(0)
 	for _, segmentBinlog := range t.plan.GetSegmentBinlogs() {
 		for i, fieldBinlog := range segmentBinlog.GetFieldBinlogs() {
@@ -295,14 +290,13 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 	mWriter *MultiSegmentWriter, pkField *schemapb.FieldSchema,
 	writerSchema *schemapb.CollectionSchema, lineage *textSizeLineage, source int,
 ) (deletedRowCount, expiredRowCount int64, err error) {
-	delta, err := compaction.ComposeDeleteFromDeltalogs(ctx, pkField.DataType, seg,
+	deltas, err := loadMixDeltas(ctx, t.plan, seg, pkField, t.plan.GetCollectionTtl(), t.currentTime,
 		storage.WithDownloader(t.binlogIO.Download),
 		storage.WithStorageConfig(t.compactionParams.StorageConfig))
 	if err != nil {
 		mlog.Warn(context.TODO(), "compact wrong, fail to merge deltalogs", mlog.Err(err))
 		return
 	}
-	entityFilter := compaction.NewEntityFilter(delta, t.plan.GetCollectionTtl(), t.currentTime, seg.GetCommitTimestamp())
 
 	textDecodeConfigs, err := t.lobContext.GetSourceTextColumnConfigs(seg.GetManifest())
 	if err != nil {
@@ -325,6 +319,7 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 		mlog.Warn(ctx, "compact wrong, failed to init record materializer", mlog.Err(err))
 		return
 	}
+	deltas.attach(materializer)
 	defer materializer.Close()
 
 	write := mWriter.Write
@@ -338,7 +333,6 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 			return nil
 		}
 	}
-	hasTTLField := t.ttlFieldID >= common.StartOfUserFieldID
 	var totalRowsRead int64
 
 	for {
@@ -363,38 +357,10 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 
 		totalRowsRead += int64(r.Len())
 
-		var (
-			pkArray = r.Column(pkField.FieldID)
-			tsArray = r.Column(common.TimeStampField).(*array.Int64)
-			ttlArr  *array.Int64
-
-			sliceStart = -1
-			rb         *storage.RecordBuilder
-		)
-
-		if hasTTLField {
-			ttlArr = r.Column(t.ttlFieldID).(*array.Int64)
-		}
-
+		sliceStart := -1
+		var rb *storage.RecordBuilder
 		for i := range r.Len() {
-			// Filtering deleted entities
-			var pk any
-			switch pkField.DataType {
-			case schemapb.DataType_Int64:
-				pk = pkArray.(*array.Int64).Value(i)
-			case schemapb.DataType_VarChar:
-				pk = pkArray.(*array.String).Value(i)
-			default:
-				panic("invalid data type")
-			}
-			ts := typeutil.Timestamp(tsArray.Value(i))
-			expireTs := int64(-1)
-			if hasTTLField {
-				if ttlArr.IsValid(i) {
-					expireTs = ttlArr.Value(i)
-				}
-			}
-			if entityFilter.Filtered(pk, ts, expireTs) {
+			if deltas.isFiltered(r, i) {
 				if rb == nil {
 					rb = storage.NewRecordBuilder(writerSchema)
 				}
@@ -458,9 +424,9 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 	if lineage != nil {
 		lineage.sources[source].read = totalRowsRead
 	}
-	deltalogDeleteEntriesCount := len(delta)
-	deletedRowCount = int64(entityFilter.GetDeletedCount())
-	expiredRowCount = int64(entityFilter.GetExpiredCount())
+	deltalogDeleteEntriesCount := deltas.GetDeltalogDeleteCount()
+	deletedRowCount = int64(deltas.GetDeletedCount())
+	expiredRowCount = int64(deltas.GetExpiredCount())
 
 	// track segment row statistics for LOB compaction in REUSE_ALL mode
 	// this is used to update LOB file valid_rows based on per-segment deletion ratio
@@ -470,7 +436,7 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 	}
 
 	metrics.DataNodeCompactionDeleteCount.WithLabelValues(fmt.Sprint(t.collectionID)).Add(float64(deltalogDeleteEntriesCount))
-	metrics.DataNodeCompactionMissingDeleteCount.WithLabelValues(fmt.Sprint(t.collectionID)).Add(float64(entityFilter.GetMissingDeleteCount()))
+	metrics.DataNodeCompactionMissingDeleteCount.WithLabelValues(fmt.Sprint(t.collectionID)).Add(float64(deltas.GetMissingDeleteCount()))
 
 	return
 }

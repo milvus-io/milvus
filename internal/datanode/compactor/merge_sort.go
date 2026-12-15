@@ -5,15 +5,12 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/apache/arrow/go/v17/arrow/array"
 	"go.opentelemetry.io/otel"
 
-	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/allocator"
 	"github.com/milvus-io/milvus/internal/compaction"
 	"github.com/milvus-io/milvus/internal/flushcommon/io"
 	"github.com/milvus-io/milvus/internal/storage"
-	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -59,9 +56,6 @@ func mergeSortMultipleSegments(ctx context.Context,
 		return nil, err
 	}
 
-	ttlFieldID := getTTLFieldID(plan.GetSchema())
-	hasTTLField := ttlFieldID >= common.StartOfUserFieldID
-
 	segmentReaders := make([]storage.RecordReader, len(binlogs))
 	defer func() {
 		for _, r := range segmentReaders {
@@ -72,8 +66,14 @@ func mergeSortMultipleSegments(ctx context.Context,
 	}()
 
 	lineage := newTextSizeLineage(writerSchema, lobContext, binlogs)
-	segmentFilters := make([]compaction.EntityFilter, len(binlogs))
+	segmentFilters := make([]*mixDeltas, len(binlogs))
 	for i, s := range binlogs {
+		segmentFilters[i], err = loadMixDeltas(ctx, plan, s, pkField, collectionTTL, currentTime,
+			storage.WithDownloader(binlogIO.Download),
+			storage.WithStorageConfig(compactionParams.StorageConfig))
+		if err != nil {
+			return nil, err
+		}
 		textDecodeConfigs, err := lobContext.GetSourceTextColumnConfigs(s.GetManifest())
 		if err != nil {
 			return nil, err
@@ -92,53 +92,18 @@ func mergeSortMultipleSegments(ctx context.Context,
 			reader.Close()
 			return nil, err
 		}
+		segmentFilters[i].attach(materializer)
 		reader = newMaterializedRecordReader(reader, materializer)
 		if lineage != nil {
 			lineage.sources[i].present = existingFields
 		}
 		segmentReaders[i] = wrapReaderWithTimestampOverwrite(reader, s.GetCommitTimestamp())
-		delta, err := compaction.ComposeDeleteFromDeltalogs(ctx, pkField.DataType, s,
-			storage.WithDownloader(binlogIO.Download),
-			storage.WithStorageConfig(compactionParams.StorageConfig))
-		if err != nil {
-			return nil, err
-		}
-		segmentFilters[i] = compaction.NewEntityFilter(delta, collectionTTL, currentTime, s.GetCommitTimestamp())
 	}
 
-	var predicate func(r storage.Record, ri, i int) bool
 	segmentTotalRows := make([]int64, len(binlogs))
-	switch pkField.DataType {
-	case schemapb.DataType_Int64:
-		predicate = func(r storage.Record, ri, i int) bool {
-			segmentTotalRows[ri]++
-			pk := r.Column(pkField.FieldID).(*array.Int64).Value(i)
-			ts := r.Column(common.TimeStampField).(*array.Int64).Value(i)
-			expireTs := int64(-1)
-			if hasTTLField {
-				col := r.Column(ttlFieldID).(*array.Int64)
-				if col.IsValid(i) {
-					expireTs = col.Value(i)
-				}
-			}
-			return !segmentFilters[ri].Filtered(pk, uint64(ts), expireTs)
-		}
-	case schemapb.DataType_VarChar:
-		predicate = func(r storage.Record, ri, i int) bool {
-			segmentTotalRows[ri]++
-			pk := r.Column(pkField.FieldID).(*array.String).Value(i)
-			ts := r.Column(common.TimeStampField).(*array.Int64).Value(i)
-			expireTs := int64(-1)
-			if hasTTLField {
-				col := r.Column(ttlFieldID).(*array.Int64)
-				if col.IsValid(i) {
-					expireTs = col.Value(i)
-				}
-			}
-			return !segmentFilters[ri].Filtered(pk, uint64(ts), expireTs)
-		}
-	default:
-		log.Warn(ctx, "compaction only support int64 and varchar pk field")
+	predicate := func(r storage.Record, ri, i int) bool {
+		segmentTotalRows[ri]++
+		return !segmentFilters[ri].isFiltered(r, i)
 	}
 
 	var output storage.RecordWriter = writer

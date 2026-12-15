@@ -27,6 +27,7 @@ import (
 	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/storage/deltacodec"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -410,6 +411,51 @@ func GenerateEmptyArrayFromSchema(schema *schemapb.FieldSchema, numRows int) (ar
 	}
 
 	return builder.NewArray(), nil
+}
+
+// ApplyMutationLiterals rebuilds one assigned column in its base storage type.
+// Copy untouched values as-is, including nulls in fields with defaults.
+func ApplyMutationLiterals(base arrow.Array, field *schemapb.FieldSchema, values map[int]*schemapb.UpdateLiteral) (arrow.Array, error) {
+	expected, err := ArrowTypeForField(field)
+	if err != nil {
+		return nil, err
+	}
+	if base == nil || !arrow.TypeEqual(base.DataType(), expected) {
+		return nil, merr.WrapErrDataIntegrityMsg("invalid base column for UPDATE field %d", field.GetFieldID())
+	}
+	b := array.NewBuilder(memory.DefaultAllocator, expected)
+	defer b.Release()
+	b.Reserve(base.Len())
+	f := deltacodec.Field{ID: field.GetFieldID(), Type: field.GetDataType(), Element: field.GetElementType(), ElementNullable: &field.ElementNullable}
+	for i := range base.Len() {
+		v, changed := values[i]
+		if !changed {
+			if _, err := appendValueAt(b, base, i, field, appendValueDefault{}); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if v.GetSetNull() && !field.GetNullable() {
+			return nil, merr.WrapErrDataIntegrityMsg("NULL assignment for required field %d", f.ID)
+		}
+		// UPDATE stores every ARRAY as a List. Base binlogs still use
+		// protobuf Binary for arrays with non-nullable elements.
+		if row := v.GetArrayValue(); row != nil && f.Type == schemapb.DataType_Array {
+			if typeutil.IsNativeListArrayField(field) {
+				err = SerializeNativeArrayRow(b, row, field)
+			} else {
+				err = serdeMap[f.Type].serialize(b, row, f.Element, 0, false)
+			}
+			if err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if err := deltacodec.AppendLiteral(b, f, v); err != nil {
+			return nil, err
+		}
+	}
+	return b.NewArray(), nil
 }
 
 // RecordBuilder is a helper to build arrow record.
