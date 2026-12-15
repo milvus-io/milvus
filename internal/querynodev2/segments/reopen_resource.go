@@ -170,7 +170,15 @@ func (item *plannedReopen) prepare(ctx context.Context, info *querypb.SegmentLoa
 // not force unrelated reads in the same request to pay the full load cost.
 func (item *plannedReopen) estimate(ctx context.Context, info *querypb.SegmentLoadInfo, options loadresource.SegmentLoadingEstimateOptions, mode string, elapsed time.Duration) (loadresource.SegmentResourceUsage, error) {
 	runner := func(fn func() error) error {
-		_, err := GetDynamicPool().Submit(func() (any, error) { return nil, fn() }).Await()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		_, err := GetDynamicPool().Submit(func() (any, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return nil, fn()
+		}).Await()
 		return err
 	}
 	if item.planner == nil {

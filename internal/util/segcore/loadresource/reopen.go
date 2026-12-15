@@ -96,13 +96,14 @@ func EstimateReopenResource(ctx context.Context, schema *schemapb.CollectionSche
 		if info.GetStorageVersion() == storage.StorageV2 && id < common.StartOfUserFieldID && len(match.GetChildFields()) == 0 {
 			return SegmentResourceUsage{}, "legacy packed group", nil
 		}
-		columnOptions := options
+		columnSchema, columnOptions := schema, options
 		if info.GetStorageVersion() < storage.StorageV2 && (id == common.TimeStampField || id == common.RowIDField) {
 			// The V1 reader owns the timestamp vector and drains row IDs.
 			// Neither system field creates an mmap file.
+			columnSchema = &schemapb.CollectionSchema{}
 			columnOptions.MmapScalarField = false
 		}
-		if info.GetManifestPath() != "" || !chargeReopenColumn(&usage, schema, match, columnOptions) {
+		if info.GetManifestPath() != "" || !chargeReopenColumn(&usage, columnSchema, match, columnOptions) {
 			return SegmentResourceUsage{}, "unknown binlog", nil
 		}
 		// V1 (including its persisted alias) loads one field per binlog.
@@ -110,14 +111,14 @@ func EstimateReopenResource(ctx context.Context, schema *schemapb.CollectionSche
 			continue
 		}
 		field := typeutil.GetFieldByID(schema, id)
-		if field.GetDataType() != schemapb.DataType_Bool && !field.GetIsPrimaryKey() {
+		if !field.GetIsPrimaryKey() {
 			continue
 		}
 		for _, b := range match.GetBinlogs() {
 			if b.GetEntriesNum() <= 0 {
 				return SegmentResourceUsage{}, "missing V1 row count", nil
 			}
-			if !chargeV1Extra(&usage, field, b, info.GetIsSorted(), options) {
+			if !chargeV1PK(&usage, field, b, info.GetIsSorted()) {
 				return SegmentResourceUsage{}, "", merr.WrapErrServiceInternalMsg("reopen V1 peak overflow")
 			}
 		}
@@ -181,92 +182,9 @@ func addPeak(usage *SegmentResourceUsage, memory, disk uint64) bool {
 	return true
 }
 
-func chargeReopenColumn(usage *SegmentResourceUsage, schema *schemapb.CollectionSchema, log *datapb.FieldBinlog, options SegmentLoadingEstimateOptions) bool {
-	if len(log.GetBinlogs()) == 0 {
-		return false
-	}
-	fields := log.GetChildFields()
-	if len(fields) == 0 {
-		fields = []int64{log.GetFieldID()}
-	}
-	var mmap, heap, timestamp, variable bool
-	var systemFields, userFields bool
-	var heapArrays, mappedArrays reopenArrayLayout
-	for _, id := range fields {
-		if id == common.TimeStampField || id == common.RowIDField {
-			timestamp = timestamp || id == common.TimeStampField
-			systemFields = true
-			continue
-		}
-		userFields = true
-		field := typeutil.GetFieldByID(schema, id)
-		if field == nil || field.GetDataType() == schemapb.DataType_Geometry {
-			return false
-		}
-		// 3.0 may implicitly build a temporary vector index during a raw load.
-		if options.EnableInterimSegmentIndex && !options.GrowingMmapEnabled && supportInterimIndexDataTypeForLoading(field.GetDataType()) {
-			return false
-		}
-		mapped := isLoadingDataMmapEnabled(field, options)
-		if field.GetDataType() == schemapb.DataType_Array {
-			layout := &heapArrays
-			if mapped {
-				layout = &mappedArrays
-			}
-			if !layout.add(field) {
-				return false
-			}
-			continue
-		}
-		mmap = mmap || mapped
-		heap = heap || !mapped
-		variable = variable || doubleMemoryDataType(field.GetDataType())
-	}
-	if systemFields {
-		// System columns follow scalar mmap. In a mixed group the native
-		// projections can have different policies, so retain the heap margin.
-		mmap = mmap || options.MmapScalarField
-		heap = heap || userFields || !options.MmapScalarField
-	}
-	for _, binlog := range log.GetBinlogs() {
-		if binlog.GetMemorySize() <= 0 || (timestamp && binlog.GetEntriesNum() <= 0) {
-			return false
-		}
-		size := uint64(binlog.GetMemorySize())
-		// Allow one full decode buffer in addition to the resident column.
-		// Mixed groups can allocate both mmap files and heap storage.
-		if !addPeak(usage, size, 0) || (heap && !addPeak(usage, size, 0)) ||
-			(mmap && !addPeak(usage, 0, size)) || (variable && !addPeak(usage, size, 0)) {
-			return false
-		}
-		if !heapArrays.charge(usage, binlog, false) || !mappedArrays.charge(usage, binlog, true) {
-			return false
-		}
-		if timestamp && (binlog.GetEntriesNum() > math.MaxUint64/8 || !addPeak(usage, uint64(binlog.GetEntriesNum())*8, 0)) {
-			return false
-		}
-	}
-	return true
-}
-
-// chargeV1Extra adds allocations beyond the decode and resident bytes already
-// charged for a V1 Boolean or primary-key column.
-func chargeV1Extra(usage *SegmentResourceUsage, field *schemapb.FieldSchema, b *datapb.Binlog, sorted bool, options SegmentLoadingEstimateOptions) bool {
+func chargeV1PK(usage *SegmentResourceUsage, field *schemapb.FieldSchema, b *datapb.Binlog, sorted bool) bool {
 	rows := uint64(b.GetEntriesNum())
 	size := uint64(b.GetMemorySize())
-	if field.GetDataType() == schemapb.DataType_Bool {
-		// Arrow bit-packs values, whereas ChunkWriter stores a bool per row.
-		resident := rows
-		if field.GetNullable() {
-			resident += (rows + 7) / 8
-		}
-		extra := max(resident, size) - size
-		if isLoadingDataMmapEnabled(field, options) {
-			return addPeak(usage, 0, extra)
-		}
-		return addPeak(usage, extra, 0)
-	}
-
 	// BuildPkIndexSlot eagerly pins the V1 index. PkIndexTranslator holds
 	// all_pks alongside offset2pk and an unsorted key/offset array.
 	var perRow uint64

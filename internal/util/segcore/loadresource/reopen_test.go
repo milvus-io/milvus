@@ -166,6 +166,7 @@ func TestReopenV1SystemFieldsStayInMemory(t *testing.T) {
 	}
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, DataType: schemapb.DataType_Int64}}}
 	opts := SegmentLoadingEstimateOptions{MmapScalarField: true}
+	schema.Properties = []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "true"}}
 	for _, version := range []int64{storage.StorageV1, 1} {
 		info := &querypb.SegmentLoadInfo{StorageVersion: version, BinlogPaths: logs}
 		actions := ReopenActions{Binlogs: []int64{common.TimeStampField, common.RowIDField, 100}}
@@ -204,11 +205,11 @@ func TestReopenV1Columns(t *testing.T) {
 	b.MemorySize = 2
 	check(2, 9)
 	b.MemorySize = 16
-	check(16, 16)
+	check(16, 9)
 	b.EntriesNum = 0
 	_, reason, err := run()
 	require.NoError(t, err)
-	require.Equal(t, "missing V1 row count", reason)
+	require.Equal(t, "unknown binlog", reason)
 
 	field.DataType, field.IsPrimaryKey = schemapb.DataType_Int64, true
 	b.EntriesNum, b.MemorySize = 10, 80
@@ -229,7 +230,11 @@ func TestReopenV1Columns(t *testing.T) {
 	field.IsPrimaryKey = false
 	check(270, 0)
 	field.IsPrimaryKey = true
-	require.False(t, chargeV1Extra(&SegmentResourceUsage{MemoryBytes: math.MaxUint64}, field, b, false, opts))
+	require.False(t, chargeV1PK(&SegmentResourceUsage{MemoryBytes: math.MaxUint64}, field, b, false))
+	b.EntriesNum = 0
+	_, reason, err = run()
+	require.NoError(t, err)
+	require.Equal(t, "missing V1 row count", reason)
 	b.EntriesNum = math.MaxInt64
 	_, _, err = run()
 	require.Error(t, err)

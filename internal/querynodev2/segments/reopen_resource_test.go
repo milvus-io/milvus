@@ -47,6 +47,7 @@ func TestReopenBatchAdmission(t *testing.T) {
 		{"estimate_error", "incremental", 0, false},
 		{"overflow", "incremental", 0, false},
 		{"cancel_planning", "incremental", 0, false},
+		{"cancel_estimate", "incremental", 0, false},
 		{"cancel_after_plan", "incremental", 0, false},
 		{"cancel_execution", "incremental", 0, false},
 		{"stale_collection", "incremental", 0, false},
@@ -90,8 +91,12 @@ func TestReopenBatchAdmission(t *testing.T) {
 			stats := mockey.Mock((*LocalSegment).syncFieldJSONStatsFromLoadInfo).Return().Build()
 			defer stats.UnPatch()
 			planned := tt.mode == "incremental" || tt.mode == "compare"
-			estimate := mockey.Mock(loadresource.EstimateReopenResource).To(func(_ context.Context, _ *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, _ loadresource.ReopenActions, _ loadresource.SegmentLoadingEstimateOptions, _ loadresource.Runner) (loadresource.SegmentResourceUsage, string, error) {
+			estimate := mockey.Mock(loadresource.EstimateReopenResource).To(func(_ context.Context, _ *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, _ loadresource.ReopenActions, _ loadresource.SegmentLoadingEstimateOptions, runner loadresource.Runner) (loadresource.SegmentResourceUsage, string, error) {
 				switch tt.name {
+				case "cancel_estimate":
+					cancel()
+					err := runner(func() error { return merr.ErrServiceNotReady })
+					return loadresource.SegmentResourceUsage{}, "", err
 				case "compare_error", "estimate_error":
 					return loadresource.SegmentResourceUsage{}, "", merr.ErrServiceNotReady
 				case "overflow":
@@ -100,7 +105,7 @@ func TestReopenBatchAdmission(t *testing.T) {
 				if tt.fallback && info.GetSegmentID() == 2 {
 					return loadresource.SegmentResourceUsage{}, "ambiguous", nil
 				}
-				return loadresource.SegmentResourceUsage{MemoryBytes: 41, DiskBytes: 15, FieldGPUMemoryBytes: []uint64{11}}, "", nil
+				return loadresource.SegmentResourceUsage{MemoryBytes: 41, DiskBytes: 15, FieldGPUMemoryBytes: []uint64{11}}, "", runner(func() error { return nil })
 			}).Build()
 			defer estimate.UnPatch()
 			full := mockey.Mock(loadresource.EstimateSegmentLoadingResource).Return(loadresource.SegmentResourceUsage{MemoryBytes: 500, DiskBytes: 250}, nil).Build()
@@ -187,7 +192,7 @@ func TestReopenBatchAdmission(t *testing.T) {
 			}
 			err := loader.ReopenSegments(ctx, infos)
 			switch tt.name {
-			case "cancel_planning", "cancel_execution":
+			case "cancel_planning", "cancel_estimate", "cancel_execution":
 				require.ErrorIs(t, err, context.Canceled)
 			case "overflow":
 				require.ErrorIs(t, err, merr.ErrServiceInternal)

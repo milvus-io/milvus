@@ -124,7 +124,9 @@ func TestReopenArrayMixedGroup(t *testing.T) {
 	second.TypeParams = append(second.TypeParams, &commonpb.KeyValuePair{Key: common.MmapEnabledKey, Value: "true"})
 	usage = SegmentResourceUsage{}
 	require.True(t, chargeReopenColumn(&usage, schema, group, SegmentLoadingEstimateOptions{}))
-	require.Equal(t, SegmentResourceUsage{MemoryBytes: 100 + 100 + 2*(56+12) + 800 + 400 + 813, DiskBytes: 413}, usage)
+	// The eager projection can map all targets. A lazy subset can still
+	// allocate on the heap. Both share a single decode and writer cache.
+	require.Equal(t, SegmentResourceUsage{MemoryBytes: 100 + 100 + 2*(56+12+13) + 2*800, DiskBytes: 100 + 2*13 + 800}, usage)
 }
 
 func TestReopenArrayFallback(t *testing.T) {
