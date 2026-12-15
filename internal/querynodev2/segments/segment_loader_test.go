@@ -662,6 +662,30 @@ func TestLoadSealedBloomFilterOnDemand(t *testing.T) {
 		[]storage.PrimaryKey{pk, storage.NewInt64PrimaryKey(43)})))
 }
 
+func TestLoaderSingleAdmissionUnknownBloomSize(t *testing.T) {
+	dir := t.TempDir()
+	config := &indexpb.StorageConfig{StorageType: "local", RootPath: dir}
+	key := "bloom_filter.100"
+	pointer, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(dir, packed.ManifestEarliest), config,
+		&packed.ManifestUpdates{Stats: []packed.StatEntry{{Key: key, Files: []string{filepath.Join(dir, "_stats", key, "100")}, Metadata: map[string]string{"memory_size": "unknown"}}}})
+	require.NoError(t, err)
+	manifest, err := packed.OpenLoadManifest(t.Context(), pointer, config)
+	require.NoError(t, err)
+	defer manifest.Close()
+	ctx := packed.WithLoadManifest(t.Context(), manifest)
+	info := &querypb.SegmentLoadInfo{StorageVersion: storage.StorageV3, ManifestPath: pointer, NumOfRows: 100}
+	peak, err := eagerBloomPeak(ctx, info, 100)
+	require.NoError(t, err)
+	require.EqualValues(t, 800, peak)
+	info.Stats = &datapb.Statistics{StatsBinlogSize: 700}
+	peak, err = eagerBloomPeak(ctx, info, 100)
+	require.NoError(t, err)
+	require.EqualValues(t, 1400, peak)
+	peak, err = eagerBloomPeak(ctx, info, 101)
+	require.NoError(t, err)
+	require.Zero(t, peak)
+}
+
 func TestLoaderSingleAdmissionManifestPK(t *testing.T) {
 	loader := newResourceTestLoader(t, true)
 	dir := t.TempDir()

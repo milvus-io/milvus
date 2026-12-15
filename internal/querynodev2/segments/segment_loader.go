@@ -1380,6 +1380,34 @@ func newBasePKMode(schema *schemapb.CollectionSchema) pkLoadMode {
 	return eagerPK
 }
 
+// eagerBloomPeak includes both the downloaded and decoded PK stats.
+func eagerBloomPeak(ctx context.Context, info *querypb.SegmentLoadInfo, pkID int64) (uint64, error) {
+	resolver := packed.NewStatsResolverFromLoadInfo(info).WithLoadManifest(ctx)
+	size, err := resolver.BloomFilterMemorySize(ctx, pkID)
+	if err != nil {
+		return 0, err
+	}
+	if size > 0 || info.GetManifestPath() == "" {
+		return uint64(max(size, 0)) * 2, nil
+	}
+	// The same resolver reuses the pinned or already decoded manifest.
+	paths, err := resolver.BloomFilterPaths(ctx, pkID)
+	if err != nil || len(paths) == 0 {
+		return 0, err
+	}
+	if aggregate := info.GetStats().GetStatsBinlogSize(); aggregate > 0 {
+		return uint64(aggregate) * 2, nil
+	}
+	// At the default 0.1% false-positive rate a Bloom filter needs about
+	// 14.4 bits/key. Allow 4 bytes/key per copy for blocking and encoding.
+	const peakBytesPerRow = 2 * 4
+	rows := uint64(max(info.GetNumOfRows(), 1))
+	if rows > math.MaxUint64/peakBytesPerRow {
+		return math.MaxUint64, nil
+	}
+	return rows * peakBytesPerRow, nil
+}
+
 // admitNativePlan admits the native plan and companion work as a single peak.
 func (loader *segmentLoader) admitNativePlan(ctx context.Context, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, plan *segcore.SegmentLoadPlan, pk pkLoadMode, watermark uint64) (LoadResourceReservation, error) {
 	if err := ctx.Err(); err != nil {
@@ -1395,12 +1423,10 @@ func (loader *segmentLoader) admitNativePlan(ctx context.Context, schema *schema
 	} else {
 		var pkPeak *uint64
 		if pk == eagerPK {
-			size, err := packed.NewStatsResolverFromLoadInfo(info).WithLoadManifest(ctx).BloomFilterMemorySize(ctx, GetPkField(schema).GetFieldID())
+			peak, err := eagerBloomPeak(ctx, info, GetPkField(schema).GetFieldID())
 			if err != nil {
 				return nil, err
 			}
-			// The encoded and decoded PK stats coexist during eager loading.
-			peak := uint64(max(size, 0)) * 2
 			pkPeak = &peak
 		}
 		extra = loadresource.EstimateAncillaryLoadingResource(schema, info, pkPeak, plan.DeltaDataExpansionFactor).MemoryBytes
