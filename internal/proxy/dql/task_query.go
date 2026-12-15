@@ -259,7 +259,7 @@ func validateGroupByFieldSchema(field *schemapb.FieldSchema) error {
 	if field == nil {
 		return merr.WrapErrParameterInvalidMsg("group by field schema is nil")
 	}
-	if !isSupportedGroupByFieldType(field.GetDataType()) {
+	if !isSupportedGroupByFieldType(agg.ProjectionType(field)) {
 		return merr.WrapErrParameterInvalidMsg(
 			"group by field %s has unsupported data type %s", field.GetName(), field.GetDataType().String(),
 		)
@@ -273,7 +273,7 @@ func translateGroupByFieldIds(groupByFieldNames []string, schema *schemapb.Colle
 	}
 
 	fieldNameToSchema := make(map[string]*schemapb.FieldSchema, len(schema.Fields))
-	for _, field := range schema.Fields {
+	for _, field := range typeutil.GetAllFieldSchemas(schema) {
 		fieldNameToSchema[field.Name] = field
 	}
 
@@ -702,6 +702,9 @@ func (t *QueryTask) createPlanArgs(ctx context.Context, visitorArgs *planparserv
 	}
 	t.plan.GetQuery().GroupByFieldIds = groupByFieldsIDs
 	t.GroupByFieldIds = groupByFieldsIDs
+	if err := agg.ValidateElementScope(t.schema.CollectionSchema, t.plan.GetQuery()); err != nil {
+		return err
+	}
 
 	// Validate ORDER BY fields compatibility with GROUP BY
 	// When GROUP BY is used, ORDER BY can only reference groupBy columns or aggregate results
@@ -1346,7 +1349,10 @@ func (t *QueryTask) PostExecute(ctx context.Context) error {
 		}
 	}
 	t.result.OutputFields = t.userOutputFields
-	if !t.reQuery {
+	if t.aggregationFieldMap != nil {
+		// Aggregation has already produced scalar columns in user order.
+		t.result.OutputFields = t.request.GetOutputFields()
+	} else if !t.reQuery {
 		reconstructStructFieldDataForQuery(t.result, t.schema.CollectionSchema)
 	}
 

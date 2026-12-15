@@ -213,6 +213,9 @@ func (reducer *GroupAggReducer) prepareLayout() (*aggregationLayout, error) {
 		if err != nil {
 			return nil, merr.Wrapf(err, "failed to get field schema for groupBy fieldID %d", fieldID)
 		}
+		if dt := ProjectionType(field); dt != field.GetDataType() {
+			field = &schemapb.FieldSchema{FieldID: field.GetFieldID(), Name: field.GetName(), DataType: dt, Nullable: field.GetElementNullable()}
+		}
 		layout.groupFields = append(layout.groupFields, field)
 		layout.columnTypes = append(layout.columnTypes, field.GetDataType())
 	}
@@ -240,7 +243,7 @@ func (reducer *GroupAggReducer) prepareLayout() (*aggregationLayout, error) {
 			if err != nil {
 				return nil, merr.Wrapf(err, "failed to get field schema for aggregate fieldID %d", agg.GetFieldId())
 			}
-			expectedType, err = getAggregateResultType(agg.GetOp(), field.GetDataType())
+			expectedType, err = getAggregateResultType(agg.GetOp(), ProjectionType(field))
 			if err != nil {
 				return nil, merr.Wrapf(err, "failed to get aggregate result type for aggregate fieldID %d", agg.GetFieldId())
 			}

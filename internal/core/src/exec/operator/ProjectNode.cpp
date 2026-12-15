@@ -117,6 +117,7 @@ PhyProjectNode::PhyProjectNode(
                operator_id,
                projectNode->id(),
                "Project"),
+      element_field_(projectNode->ElementField()),
       fields_to_project_(projectNode->FieldsToProject()),
       query_context_(nullptr),
       op_context_(nullptr) {
@@ -141,6 +142,10 @@ PhyProjectNode::GetOutput() {
     auto col_input = GetColumnVector(input_);
     // raw data view
     TargetBitmapView raw_data_view(col_input->GetRawData(), col_input->size());
+
+    if (element_field_.has_value()) {
+        return ProjectElements(raw_data_view);
+    }
 
     // When no fields need to be projected (e.g., count(*) only), count valid
     // logical rows directly from the bitmap.  For element-level bitmaps this is

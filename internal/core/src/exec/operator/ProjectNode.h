@@ -15,6 +15,9 @@
 // limitations under the License.
 
 #pragma once
+#include <optional>
+
+#include "ElementBatch.h"
 #include "Operator.h"
 #include "plan/PlanNode.h"
 
@@ -35,7 +38,7 @@ class PhyProjectNode : public Operator {
 
     bool
     NeedInput() const override {
-        return true;
+        return !input_;
     }
 
     void
@@ -44,18 +47,9 @@ class PhyProjectNode : public Operator {
     RowVectorPtr
     GetOutput() override;
 
-    // ProjectNode is a stateless pass-through operator: it transforms input
-    // rows on the fly and holds no accumulated state across batches.
-    // It is finished when either:
-    //   - is_finished_: it has processed its single input batch and produced
-    //     output (normal completion after GetOutput succeeds).
-    //   - no_more_input_: the upstream operator has no data at all (e.g.,
-    //     empty segment with active_count=0). In this case GetOutput is never
-    //     called with valid input, so is_finished_ is never set. But since
-    //     no future input can arrive, the operator is logically done.
     bool
     IsFinished() override {
-        return is_finished_ || no_more_input_;
+        return is_finished_ || (no_more_input_ && !input_);
     }
 
     BlockingReason
@@ -69,6 +63,11 @@ class PhyProjectNode : public Operator {
     }
 
  private:
+    RowVectorPtr
+    ProjectElements(const TargetBitmapView& mask);
+
+    std::optional<FieldId> element_field_;
+    ElementCursor cursor_;
     const segcore::SegmentInternalInterface* segment_;
     bool is_finished_{false};
     const std::vector<FieldId> fields_to_project_;
