@@ -101,14 +101,18 @@ func TestNativeArrayPackedParquetAndVortexRoundTrip(t *testing.T) {
 	}
 }
 
-func TestNativeArrayPackedParquetRejectsNonemptyNullList(t *testing.T) {
+func TestNativeArrayPackedParquetNonemptyNullList(t *testing.T) {
 	paramtable.Init()
 	pt := paramtable.Get()
 	pt.Save(pt.CommonCfg.StorageType.Key, "local")
 	pt.Save(pt.LocalStorageCfg.Path.Key, t.TempDir())
-	t.Cleanup(func() { pt.Reset(pt.CommonCfg.StorageType.Key); pt.Reset(pt.LocalStorageCfg.Path.Key) })
+	t.Cleanup(func() {
+		pt.Reset(pt.CommonCfg.StorageType.Key)
+		pt.Reset(pt.LocalStorageCfg.Path.Key)
+		pt.Reset(pt.CommonCfg.StorageParquetBackend.Key)
+	})
 	cfg := packed.CreateStorageConfig()
-	schema, _ := nativePackedSchema(t)
+	schema, field := nativePackedSchema(t)
 	b := array.NewRecordBuilder(memory.DefaultAllocator, schema)
 	defer b.Release()
 	b.Field(0).(*array.Int64Builder).Append(1)
@@ -126,20 +130,80 @@ func TestNativeArrayPackedParquetRejectsNonemptyNullList(t *testing.T) {
 	innerArray := rec.Column(1).(*array.List).ListValues().(*array.List)
 	start, end := innerArray.ValueOffsets(1)
 	require.Greater(t, end, start)
-	writer, err := packed.NewFFISegmentWriter(schema, &packed.SegmentWriterConfig{
-		SegmentPath: path.Join(cfg.GetRootPath(), "bad_native_array"), WriterFormat: "parquet",
-		ColumnGroups: []storagecommon.ColumnGroup{{GroupID: 0, Columns: []int{0, 1}}},
-	}, cfg, nil)
-	require.NoError(t, err)
-	err = writer.Write(rec)
-	if err == nil {
-		output, closeErr := writer.Close()
-		if output != nil {
-			output.Destroy()
+
+	// Arrow allows a null list slot to own a non-empty child range. Arrow C++'s
+	// Parquet writer rejects this (NotImplemented), whereas parquet-rs omits the
+	// hidden child elements when encoding the null list.
+	t.Run("cpp_rejects", func(t *testing.T) {
+		require.NoError(t, pt.Save(pt.CommonCfg.StorageParquetBackend.Key, "cpp"))
+		writer, err := packed.NewFFISegmentWriter(schema, &packed.SegmentWriterConfig{
+			SegmentPath: path.Join(cfg.GetRootPath(), "bad_native_array_cpp"), WriterFormat: "parquet",
+			ColumnGroups: []storagecommon.ColumnGroup{{GroupID: 0, Columns: []int{0, 1}}},
+		}, cfg, nil)
+		require.NoError(t, err)
+		err = writer.Write(rec)
+		if err == nil {
+			output, closeErr := writer.Close()
+			if output != nil {
+				output.Destroy()
+			}
+			err = closeErr
+		} else {
+			_, _ = writer.Close()
 		}
-		err = closeErr
-	} else {
-		_, _ = writer.Close()
-	}
-	require.Error(t, err)
+		require.Error(t, err)
+	})
+
+	t.Run("rust_drops_hidden_payload", func(t *testing.T) {
+		require.NoError(t, pt.Save(pt.CommonCfg.StorageParquetBackend.Key, "rust"))
+		basePath := path.Join(cfg.GetRootPath(), "bad_native_array_rust")
+		writer, err := packed.NewFFISegmentWriter(schema, &packed.SegmentWriterConfig{
+			SegmentPath: basePath, WriterFormat: "parquet",
+			ColumnGroups: []storagecommon.ColumnGroup{{GroupID: 0, Columns: []int{0, 1}}},
+		}, cfg, nil)
+		require.NoError(t, err)
+		require.NoError(t, writer.Write(rec))
+		output, err := writer.Close()
+		require.NoError(t, err)
+		defer output.Destroy()
+		manifest, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(basePath, packed.ManifestEarliest), cfg, &packed.ManifestUpdates{NewFiles: output})
+		require.NoError(t, err)
+
+		want := &schemapb.ScalarField{
+			ValidData: []bool{true, false, true},
+			Data: &schemapb.ScalarField_ArrayData{ArrayData: &schemapb.ArrayArray{
+				ElementType: schemapb.DataType_Int32,
+				Data: []*schemapb.ScalarField{
+					{ValidData: []bool{true}, Data: &schemapb.ScalarField_IntData{IntData: &schemapb.IntArray{Data: []int32{7}}}},
+					{Data: &schemapb.ScalarField_IntData{IntData: &schemapb.IntArray{}}},
+					{ValidData: []bool{true}, Data: &schemapb.ScalarField_IntData{IntData: &schemapb.IntArray{Data: []int32{9}}}},
+				},
+			}},
+		}
+		for _, readBackend := range []string{"rust", "cpp"} {
+			t.Run("read_"+readBackend, func(t *testing.T) {
+				require.NoError(t, pt.Save(pt.CommonCfg.StorageParquetBackend.Key, readBackend))
+				reader, err := packed.NewFFIPackedReader(manifest, schema, []string{"100", "101"}, 64<<20, cfg, nil, packed.ExternalReaderContext{})
+				require.NoError(t, err)
+				defer reader.Close()
+				gotRec, err := reader.ReadNext()
+				require.NoError(t, err)
+				defer gotRec.Release()
+				require.Equal(t, int64(1), gotRec.NumRows())
+				gotOuter := gotRec.Column(1).(*array.List)
+				outerStart, outerEnd := gotOuter.ValueOffsets(0)
+				require.Equal(t, int64(3), outerEnd-outerStart)
+				gotInner := gotOuter.ListValues().(*array.List)
+				nullIdx := int(outerStart) + 1
+				require.True(t, gotInner.IsNull(nullIdx))
+				gotStart, gotEnd := gotInner.ValueOffsets(nullIdx)
+				require.Equal(t, gotStart, gotEnd)
+				got, err := storage.DeserializeNativeArrayRow(gotRec.Column(1), 0, field)
+				require.NoError(t, err)
+				require.True(t, proto.Equal(want, got), "got %v, want %v", got, want)
+				_, err = reader.ReadNext()
+				require.ErrorIs(t, err, io.EOF)
+			})
+		}
+	})
 }
