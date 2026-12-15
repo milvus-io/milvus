@@ -459,3 +459,24 @@ func TestPKIndexCompleteIndexInfoUsesPersistedState(t *testing.T) {
 	assert.Equal(t, int64(0), info.PendingIndexRows)
 	assert.Equal(t, info.TotalRows, info.IndexedRows)
 }
+
+func TestPKIndexCreateResultSurvivesFastCompensationDelete(t *testing.T) {
+	ctx := context.Background()
+	s, rec := newPKIndexTestServer(t, pkTestSchema(false))
+	rec.outcomeOf = func(string) *anypb.Any { return pkAck(t, pkindexpb.CreateIndexAckResult_NOT_EMPTY) }
+
+	status, err := s.CreateIndex(ctx, pkCreateRequest(common.PrimaryKeyIndexType))
+	require.NoError(t, err)
+	require.ErrorIs(t, merr.Error(status), merr.ErrParameterInvalid)
+
+	failed := s.indexMeta.GetIndexesForCollection(pkTestCollectionID, "pk_idx")
+	require.Len(t, failed, 1)
+	indexID := failed[0].IndexID
+
+	// Even after compensating DropIndex marks the Failed index logically deleted,
+	// pkIndexCreateResult must still surface its Failed reason instead of nil.
+	require.NoError(t, s.indexMeta.MarkIndexAsDeleted(ctx, pkTestCollectionID, []int64{indexID}))
+	err = s.pkIndexCreateResult(pkTestCollectionID, indexID)
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	assert.Contains(t, err.Error(), failed[0].FailReason)
+}
