@@ -1458,7 +1458,11 @@ func (loader *segmentLoader) PrepareReadState(ctx context.Context, segment *Loca
 		// Ordinary manifests read all paths even when explicit stats are present.
 		// Only real-PK Milvus tables prefer explicit files over their manifest.
 		explicitWatermark := watermark
-		if watermark != 0 && prepared.GetManifestPath() != "" {
+		if len(prepared.GetChildManifestPaths()) > 0 {
+			// Child manifests carry paths without sizes. Preserve the previous
+			// allowance for mixed overlays until their costs can be separated.
+			explicitWatermark = 0
+		} else if watermark != 0 && prepared.GetManifestPath() != "" {
 			metadata := segment.sealedMetadata
 			if metadata == nil || !metadata.delta.milvusTableRealPK {
 				explicitWatermark = 0
