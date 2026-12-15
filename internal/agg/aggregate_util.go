@@ -484,6 +484,16 @@ type AggregationFieldMap struct {
 	userOriginalOutputFieldIdxes [][]int // Each user output field can map to multiple field indices (e.g., avg maps to sum and count)
 }
 
+// EmptyOutput resolves the projected names and types with the same finalizers
+// as a populated result. It also supplies typed columns for an empty page.
+func (aggMap *AggregationFieldMap) EmptyOutput(reducer *GroupAggReducer) ([]*schemapb.FieldData, error) {
+	fields, err := reducer.emptyFields()
+	if err != nil {
+		return nil, err
+	}
+	return aggMap.Finalize(fields)
+}
+
 func (aggMap *AggregationFieldMap) Count() int {
 	return len(aggMap.userOriginalOutputFields)
 }

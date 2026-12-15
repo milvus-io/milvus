@@ -106,13 +106,18 @@ func NewOrderByField(fieldID int64, fieldName string, dataType schemapb.DataType
 // Default direction is ASC if not specified.
 // Default null handling follows PostgreSQL: ASC -> NULLS LAST, DESC -> NULLS FIRST
 func ParseOrderByFields(orderByStrs []string, schema *schemapb.CollectionSchema) ([]*OrderByField, error) {
+	return ParseOrderByColumns(orderByStrs, schema.GetFields())
+}
+
+// ParseOrderByColumns accepts either collection fields or a projected result layout.
+func ParseOrderByColumns(orderByStrs []string, columns []*schemapb.FieldSchema) ([]*OrderByField, error) {
 	if len(orderByStrs) == 0 {
 		return nil, nil
 	}
 
 	// Build field name to schema map
 	fieldNameToSchema := make(map[string]*schemapb.FieldSchema)
-	for _, field := range schema.Fields {
+	for _, field := range columns {
 		fieldNameToSchema[field.Name] = field
 	}
 
