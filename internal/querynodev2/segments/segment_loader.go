@@ -1378,7 +1378,7 @@ func (loader *segmentLoader) admitNativePlan(ctx context.Context, schema *schema
 	}
 	var extra uint64
 	if pk == reusePK {
-		extra = loadresource.EstimateDeltaLoadingBytes(schema, info, loadresource.DefaultSegmentLoadingEstimateOptions())
+		extra = loadresource.EstimateDeltaLoadingBytes(schema, info, plan.DeltaDataExpansionFactor)
 	} else {
 		var pkPeak *uint64
 		if pk == eagerPK {
@@ -1390,7 +1390,7 @@ func (loader *segmentLoader) admitNativePlan(ctx context.Context, schema *schema
 			peak := uint64(max(size, 0)) * 2
 			pkPeak = &peak
 		}
-		extra = loadresource.EstimateAncillaryLoadingResource(schema, info, pkPeak).MemoryBytes
+		extra = loadresource.EstimateAncillaryLoadingResource(schema, info, pkPeak, plan.DeltaDataExpansionFactor).MemoryBytes
 	}
 	fixed := addLoadResources(
 		LoadResource{MemorySize: plan.NativeLoading.MemoryBytes, DiskSize: plan.NativeLoading.DiskBytes},

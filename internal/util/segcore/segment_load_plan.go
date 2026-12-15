@@ -48,6 +48,8 @@ type SegmentLoadPlan struct {
 	SharedOverhead loadresource.LoadResource
 	// NativeLoading contains private native costs after applying tiered policy.
 	NativeLoading loadresource.SegmentResourceUsage
+	// DeltaDataExpansionFactor is captured with the native estimate for the same admission.
+	DeltaDataExpansionFactor float64
 }
 
 // PrepareSegmentLoadPlan uses the layout captured by NewSegment for initial load.
@@ -108,6 +110,7 @@ func prepareSegmentLoadPlan(ctx context.Context, segment CSegment, scope *Reopen
 	}
 	plan := &SegmentLoadPlan{handle: C.CSegmentLoadPlan(ptr)}
 	options := loadresource.DefaultSegmentLoadingEstimateOptions()
+	plan.DeltaDataExpansionFactor = options.DeltaDataExpansionFactor
 	var estimate C.CSegmentLoadEstimate
 	status := C.EstimatePreparedSegmentLoad(plan.handle, C.CSegmentLoadEstimateOptions{
 		external_raw_data_factor:  C.double(options.ExternalRawDataFactor),

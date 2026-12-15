@@ -477,7 +477,7 @@ func TestAncillaryExcludesExternalSample(t *testing.T) {
 		},
 	}
 
-	usage := estimateAncillaryLoadingResource(schema, loadInfo, new(uint64), SegmentLoadingEstimateOptions{ExternalRawDataFactor: 2})
+	usage := EstimateAncillaryLoadingResource(schema, loadInfo, new(uint64), 2)
 	require.Zero(t, usage.MemoryBytes)
 	require.Zero(t, usage.DiskBytes)
 	require.EqualValues(t, 100, EstimateBytesPerRow(schema, loadInfo))
@@ -562,7 +562,7 @@ func TestPreparedLoadingResourceProfile(t *testing.T) {
 		require.NoError(t, params.Save(key, strconv.FormatBool(tiered)))
 		options := DefaultSegmentLoadingEstimateOptions()
 		native := PreparedNativeLoadingResource(added, overhead, 8, 0, LoadResource{MemorySize: 40, DiskSize: 60}, 3, options)
-		ancillary := EstimateAncillaryLoadingResource(schema, info, new(uint64))
+		ancillary := EstimateAncillaryLoadingResource(schema, info, new(uint64), 2)
 		expected := uint64(8 + 30 + 2*20)
 		if !tiered {
 			expected += 1100
@@ -592,7 +592,7 @@ func TestPreparedResourcesSplitNativeAndAncillary(t *testing.T) {
 	for _, tiered := range []bool{false, true} {
 		require.NoError(t, params.Save(key, strconv.FormatBool(tiered)))
 		native := PreparedNativeLoadingResource(added, LoadResource{}, 8, 40, LoadResource{}, 3, DefaultSegmentLoadingEstimateOptions())
-		ancillary := EstimateAncillaryLoadingResource(schema, info, new(uint64))
+		ancillary := EstimateAncillaryLoadingResource(schema, info, new(uint64), 2)
 		require.EqualValues(t, 70, ancillary.MemoryBytes)
 		require.Zero(t, ancillary.DiskBytes)
 		require.Equal(t, 3, native.MmapFieldCount)
@@ -618,7 +618,7 @@ func TestResourceEstimateValidatesSchemaLookup(t *testing.T) {
 func TestLoadingExtrasSaturate(t *testing.T) {
 	schema := &schemapb.CollectionSchema{}
 	info := &querypb.SegmentLoadInfo{Statslogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: math.MaxInt64}, {MemorySize: math.MaxInt64}, {MemorySize: 8}}}}}
-	usage := EstimateAncillaryLoadingResource(schema, info, new(uint64))
+	usage := EstimateAncillaryLoadingResource(schema, info, new(uint64), 2)
 	require.Equal(t, uint64(math.MaxUint64), usage.MemoryBytes)
 	require.Equal(t, uint64(math.MaxUint64), scaleLoadBytes(float64(math.MaxUint64), 2))
 	require.Equal(t, uint64(12), scaleLoadBytes(8, 1.5))
@@ -631,7 +631,7 @@ func TestLoadingExtrasSaturate(t *testing.T) {
 
 func TestAncillaryResourcesExcludeNativeStats(t *testing.T) {
 	info := &querypb.SegmentLoadInfo{JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{101: {MemorySize: 1000}}, TextStatsLogs: map[int64]*datapb.TextIndexStats{102: {MemorySize: 1000}}, NumOfRows: 10}
-	require.Zero(t, EstimateAncillaryLoadingResource(&schemapb.CollectionSchema{}, info, new(uint64)))
+	require.Zero(t, EstimateAncillaryLoadingResource(&schemapb.CollectionSchema{}, info, new(uint64), 2))
 }
 
 func TestPreparedInterimUsesCapturedNativeDecision(t *testing.T) {
@@ -646,6 +646,6 @@ func TestAncillaryPKStatsFallback(t *testing.T) {
 		{FieldID: 100, Binlogs: []*datapb.Binlog{{MemorySize: 7}}},
 		{FieldID: 101, Binlogs: []*datapb.Binlog{{MemorySize: 3}}},
 	}}
-	require.EqualValues(t, 3, EstimateAncillaryLoadingResource(schema, info, nil).MemoryBytes)
-	require.EqualValues(t, 10, EstimateAncillaryLoadingResource(schema, info, new(uint64)).MemoryBytes)
+	require.EqualValues(t, 3, EstimateAncillaryLoadingResource(schema, info, nil, 2).MemoryBytes)
+	require.EqualValues(t, 10, EstimateAncillaryLoadingResource(schema, info, new(uint64), 2).MemoryBytes)
 }

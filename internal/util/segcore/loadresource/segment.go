@@ -223,11 +223,7 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 // eviction and the interim index expansion factor. The loader adds GPU
 // requirements in admitNativePlan. The pacer checks GPU capacity and caps
 // shared overhead across concurrent admissions.
-func EstimateAncillaryLoadingResource(schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, pkPeak *uint64) SegmentResourceUsage {
-	return estimateAncillaryLoadingResource(schema, info, pkPeak, DefaultSegmentLoadingEstimateOptions())
-}
-
-func estimateAncillaryLoadingResource(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, pkPeak *uint64, options SegmentLoadingEstimateOptions) SegmentResourceUsage {
+func EstimateAncillaryLoadingResource(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, pkPeak *uint64, deltaFactor float64) SegmentResourceUsage {
 	var usage SegmentResourceUsage
 	// The resolver may report the same PK stats as the explicit logs, or
 	// supply their only estimate from the manifest.
@@ -244,21 +240,27 @@ func estimateAncillaryLoadingResource(schema *schemapb.CollectionSchema, loadInf
 	if pkPeak != nil {
 		usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, max(*pkPeak, pkBytes))
 	}
-	usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, EstimateDeltaLoadingBytes(schema, loadInfo, options))
+	usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, EstimateDeltaLoadingBytes(schema, loadInfo, deltaFactor))
 	return usage
 }
 
 // EstimateDeltaLoadingBytes excludes PK stats already held by a reusable base.
-func EstimateDeltaLoadingBytes(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, options SegmentLoadingEstimateOptions) uint64 {
-	deltalogs := ResolveSegmentEstimateDeltaLogs(schema, loadInfo)
+func EstimateDeltaLoadingBytes(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, deltaFactor float64) uint64 {
+	if deltaFactor <= 0 {
+		deltaFactor = 1
+	}
 	var total uint64
-	for _, fieldBinlog := range deltalogs {
-		expansionFactor := float64(2) // Go and C++ delete buffers coexist.
-		memSize := loadingFieldBinlogMemorySize(fieldBinlog)
-		if memSize == loadingFieldBinlogDiskSize(fieldBinlog) {
-			expansionFactor = options.DeltaDataExpansionFactor
+	for _, group := range ResolveSegmentEstimateDeltaLogs(schema, loadInfo) {
+		for _, log := range group.GetBinlogs() {
+			size := log.GetMemorySize()
+			factor := 2.0 // Go and C++ delete buffers coexist.
+			// Older files can omit the decoded size, even in a mixed group.
+			if size == 0 || size == log.GetLogSize() {
+				size = log.GetLogSize()
+				factor = deltaFactor
+			}
+			total = addPreparedLoadBytes(total, scaleLoadBytes(float64(size), factor))
 		}
-		total = addPreparedLoadBytes(total, scaleLoadBytes(float64(memSize), expansionFactor))
 	}
 	return total
 }
@@ -325,14 +327,6 @@ func fieldBinlogDiskSize(fieldBinlog *datapb.FieldBinlog) int64 {
 		fieldSize += binlog.GetLogSize()
 	}
 	return fieldSize
-}
-
-func loadingFieldBinlogDiskSize(fieldBinlog *datapb.FieldBinlog) uint64 {
-	var size uint64
-	for _, binlog := range fieldBinlog.GetBinlogs() {
-		size = addPreparedLoadBytes(size, uint64(binlog.GetLogSize()))
-	}
-	return size
 }
 
 func applyTieredRatio(value uint64, enabled bool, ratio float64) uint64 {

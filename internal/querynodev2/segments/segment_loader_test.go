@@ -2172,8 +2172,8 @@ func (suite *SegmentLoaderDetailSuite) TestAncillaryPartialLoadUsesFullMetadata(
 		}
 	}
 
-	fullUsage := loadresource.EstimateAncillaryLoadingResource(schema, newLoadInfo(suite.collectionID), new(uint64))
-	partialUsage := loadresource.EstimateAncillaryLoadingResource(suite.manager.Collection.Get(partialCollectionID).Schema(), newLoadInfo(partialCollectionID), new(uint64))
+	fullUsage := loadresource.EstimateAncillaryLoadingResource(schema, newLoadInfo(suite.collectionID), new(uint64), 2)
+	partialUsage := loadresource.EstimateAncillaryLoadingResource(suite.manager.Collection.Get(partialCollectionID).Schema(), newLoadInfo(partialCollectionID), new(uint64), 2)
 	suite.EqualValues(40, fullUsage.MemoryBytes)
 	suite.Equal(fullUsage, partialUsage)
 }
@@ -2249,7 +2249,7 @@ func TestResolveSegmentEstimateLogs(t *testing.T) {
 		TieredEvictableMemoryCacheRatio: 1,
 		TieredEvictableDiskCacheRatio:   1,
 	}
-	assert.Equal(t, loadresource.EstimateAncillaryLoadingResource(schema, manual, new(uint64)), loadresource.EstimateAncillaryLoadingResource(schema, newLoadInfo(), new(uint64)))
+	assert.Equal(t, loadresource.EstimateAncillaryLoadingResource(schema, manual, new(uint64), 2), loadresource.EstimateAncillaryLoadingResource(schema, newLoadInfo(), new(uint64), 2))
 	adaptedUsage, err := estimateLogicalResourceUsageOfSegment(schema, newLoadInfo(), factor)
 	assert.NoError(t, err)
 	manualUsage, err := estimateLogicalResourceUsageOfSegment(schema, manual, factor)
