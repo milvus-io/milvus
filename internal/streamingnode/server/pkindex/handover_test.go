@@ -125,7 +125,7 @@ func TestHandoverNormal(t *testing.T) {
 // handover.
 func TestFirstHandoverCreatesTheManifest(t *testing.T) {
 	idx := newTestIndex(t)
-	assert.Equal(t, "root/pk_index/100/v0/sst", idx.sstStore.sstBasePath)
+	assert.Equal(t, "root/pk_index/100/200/v0/sst", idx.sstStore.sstBasePath)
 
 	idx.insert(t, 10, 1)
 	idx.observed.Store(10)
@@ -484,7 +484,7 @@ func TestRetireCoveredDropsSeveralGenerationsInOneCall(t *testing.T) {
 	require.Len(t, gens, 2)
 
 	idx.sstStore.installedVersion = 5
-	require.NoError(t, idx.sstStore.installIfNewer(ctx, idx.eng, ManifestView{Version: 3}, nil, gens...))
+	require.NoError(t, idx.sstStore.installIfNewer(ctx, idx.eng, ManifestView{Version: 3}, nil, installGuard{}, gens...))
 	assert.Equal(t, 0, idx.eng.Stats().FrozenGenerations, "an older manifest retires the generations it covers")
 }
 

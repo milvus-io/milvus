@@ -366,28 +366,88 @@ func TestObserveAppliesReplicatedMessagesAndSkipsTheControlChannel(t *testing.T)
 	assert.Nil(t, m.get(control))
 }
 
-func TestObserveCreatesAndDropsCollections(t *testing.T) {
+func createIndexMsg(vchannel string, collectionID, indexID int64, indexType string, tt uint64) message.ImmutableMessage {
+	return at(message.NewCreateIndexMessageBuilderV2().
+		WithVChannel(vchannel).
+		WithHeader(&message.CreateIndexMessageHeader{
+			CollectionId: collectionID,
+			FieldId:      testPKFieldID,
+			IndexId:      indexID,
+			IndexType:    indexType,
+		}).
+		WithBody(&message.CreateIndexMessageBody{}).
+		MustBuildMutable(), tt)
+}
+
+func dropIndexMsg(vchannel string, collectionID int64, indexIDs []int64, indexType string, tt uint64) message.ImmutableMessage {
+	return at(message.NewDropIndexMessageBuilderV2().
+		WithVChannel(vchannel).
+		WithHeader(&message.DropIndexMessageHeader{
+			CollectionId: collectionID,
+			IndexIds:     indexIDs,
+			IndexType:    indexType,
+		}).
+		WithBody(&message.DropIndexMessageBody{}).
+		MustBuildMutable(), tt)
+}
+
+func truncateCollectionMsg(vchannel string, collectionID int64, tt uint64) message.ImmutableMessage {
+	return at(message.NewTruncateCollectionMessageBuilderV2().
+		WithVChannel(vchannel).
+		WithHeader(&message.TruncateCollectionMessageHeader{CollectionId: collectionID}).
+		WithBody(&message.TruncateCollectionMessageBody{}).
+		MustBuildMutable(), tt)
+}
+
+func TestObserveCreatesAndDropsIndexes(t *testing.T) {
 	ctx := context.Background()
 	env := NewFakeEnv(t, t.TempDir())
-	rec, err := Recover(ctx, env.Manager, RecoveryParam{PChannelConfig: PChannelConfig{PChannel: types.PChannelInfo{Name: "p", Term: 1}}})
+	states := map[string]VChannelState{}
+	rec, err := Recover(ctx, env.Manager, RecoveryParam{
+		PChannelConfig: PChannelConfig{
+			PChannel: types.PChannelInfo{Name: "p", Term: 1},
+			VChannelState: func(vch string) (VChannelState, bool) {
+				st, ok := states[vch]
+				return st, ok
+			},
+		},
+	})
 	require.NoError(t, err)
 	t.Cleanup(func() { rec.Close(ctx) })
 	m := env.Manager.GetForTest("p")
 
-	rec.ObserveMessage(ctx, createCollectionMsg("v2", 2, 11))
+	// CreateCollection alone does not open an Index.
+	rec.ObserveMessage(ctx, createCollectionMsg("v2", 2, 10))
+	assert.Nil(t, m.get("v2"))
+
+	// CreateIndex(PRIMARY_KEY) opens the Index when VChannelState enabled it at tt.
+	states["v2"] = VChannelState{
+		EverWritten: streamingpb.VChannelWriteHistory_VCHANNEL_WRITE_HISTORY_NEVER,
+		PKIndex: &streamingpb.PKIndexOfVChannel{
+			IndexId:            testIndexID,
+			FieldId:            testPKFieldID,
+			CheckpointTimeTick: 11,
+		},
+		Schema: testMeta("v2", 2, schemapb.DataType_Int64, false).GetCollectionInfo().GetSchemas()[0].GetSchema(),
+	}
+	rec.ObserveMessage(ctx, createIndexMsg("v2", 2, testIndexID, common.PrimaryKeyIndexType, 11))
 	idx := m.get("v2")
 	require.NotNil(t, idx)
-	assert.True(t, idx.Ready(), "a collection created in this term has no manifest")
+	assert.True(t, idx.Ready(), "an index enabled in this term has no manifest")
 	rec.ObserveMessage(ctx, insertMsg("v2", 12, 7, 1))
 	assert.Equal(t, []dedup.PK{dedup.Int64PK(1)}, present(t, idx, 1))
 
-	after := rec.ObserveMessage(ctx, dropCollectionMsg("v2", 2, 13))
+	// TruncateCollection resets the Index in place.
+	rec.ObserveMessage(ctx, truncateCollectionMsg("v2", 2, 13))
+	assert.Empty(t, present(t, idx, 1))
+
+	// DropIndex detaches immediately and returns close closure.
+	after := rec.ObserveMessage(ctx, dropIndexMsg("v2", 2, []int64{testIndexID}, common.PrimaryKeyIndexType, 14))
 	require.NotNil(t, after)
-	assert.NotNil(t, m.get("v2"), "the caller closes the index after the observe")
+	assert.Nil(t, m.get("v2"), "DetachIndex removes the index immediately so a new CreateIndex can open")
 	after(ctx)
-	assert.Nil(t, m.get("v2"))
-	assert.Nil(t, rec.ObserveMessage(ctx, dropCollectionMsg("v3", 3, 14)), "never seen: nothing happens")
-	assert.Nil(t, rec.ObserveMessage(ctx, insertMsg("v2", 15, 7, 1)), "dropped: nothing happens")
+	assert.Nil(t, rec.ObserveMessage(ctx, dropCollectionMsg("v3", 3, 15)), "never seen: nothing happens")
+	assert.Nil(t, rec.ObserveMessage(ctx, insertMsg("v2", 16, 7, 1)), "dropped: nothing happens")
 	require.NoError(t, rec.Run(ctx))
 }
 
@@ -421,8 +481,7 @@ func TestObserveClosesADroppedIndexAfterTheWritesBeforeTheDrop(t *testing.T) {
 	rec.ObserveMessage(ctx, insertMsg("v1", 13, 7, 2)) // after the drop: skipped
 	rec.ObserveMessage(ctx, timeTickMsg(14))
 	assert.Empty(t, fatals)
-	rec.ObserveMessage(ctx, createCollectionMsg("v2", 2, 15))
-	assert.NotNil(t, m.get("v2"), "the observe did not stop")
+	assert.Equal(t, uint64(14), m.LastObserved(), "the observe did not stop")
 }
 
 // TestObserveAppliesATransactionInOneBatch checks rule A and batching for a
@@ -565,8 +624,16 @@ func TestObserveWritesTheEngineBeforeItMovesTheObservedTimeTick(t *testing.T) {
 func TestObserveFlushRequestsACoveringHandover(t *testing.T) {
 	ctx := context.Background()
 	env := NewFakeEnv(t, t.TempDir())
-	rec := recoverV1(t, env, env.Manager.cfg.Sched)
-	rec.ObserveMessage(ctx, createCollectionMsg("v2", 2, 11))
+	rec, err := Recover(ctx, env.Manager, RecoveryParam{
+		PChannelConfig: PChannelConfig{PChannel: types.PChannelInfo{Name: "p", Term: 1}, Seed: 10},
+		Metas: map[string]*streamingpb.VChannelMeta{
+			"v1": testMeta("v1", 1, schemapb.DataType_Int64, false),
+			"v2": testMeta("v2", 2, schemapb.DataType_Int64, false),
+		},
+		Sched: env.Manager.cfg.Sched,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { rec.Close(ctx) })
 	require.NoError(t, rec.Run(ctx))
 	m := env.Manager.GetForTest("p")
 
@@ -581,8 +648,16 @@ func TestObserveFlushRequestsACoveringHandover(t *testing.T) {
 func TestObserveHandlesMVCCBarrierAndAlterWAL(t *testing.T) {
 	ctx := context.Background()
 	env := NewFakeEnv(t, t.TempDir())
-	rec := recoverV1(t, env, env.Manager.cfg.Sched)
-	rec.ObserveMessage(ctx, createCollectionMsg("v2", 2, 11))
+	rec, err := Recover(ctx, env.Manager, RecoveryParam{
+		PChannelConfig: PChannelConfig{PChannel: types.PChannelInfo{Name: "p", Term: 1}, Seed: 10},
+		Metas: map[string]*streamingpb.VChannelMeta{
+			"v1": testMeta("v1", 1, schemapb.DataType_Int64, false),
+			"v2": testMeta("v2", 2, schemapb.DataType_Int64, false),
+		},
+		Sched: env.Manager.cfg.Sched,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { rec.Close(ctx) })
 	require.NoError(t, rec.Run(ctx))
 	m := env.Manager.GetForTest("p")
 
@@ -637,7 +712,7 @@ func TestObserveDropCollectionCancelsInFlightInstall(t *testing.T) {
 	}
 
 	assert.Nil(t, env.Manager.GetForTest("p").get("v1"))
-	_, err = os.Stat(indexDir(root, "v1"))
+	_, err = os.Stat(vchannelDir(root, "v1"))
 	assert.True(t, os.IsNotExist(err), "dropped vchannel directory must stay removed after install stops: %v", err)
 }
 
@@ -792,7 +867,7 @@ func TestCloseWipesTheVChannelAfterACorruptedWrite(t *testing.T) {
 	rec := recoverV1WithFatal(t, env, func(err error) { fatals = append(fatals, err) })
 	require.NoError(t, rec.Run(ctx))
 	idx := env.Manager.GetForTest("p").get("v1")
-	dir := indexDir(env.Manager.cfg.Root, "v1")
+	dir := vchannelDir(env.Manager.cfg.Root, "v1")
 	_, err := os.Stat(dir)
 	require.NoError(t, err)
 

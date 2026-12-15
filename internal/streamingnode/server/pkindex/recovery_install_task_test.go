@@ -134,7 +134,7 @@ func TestMarkReadySignalsHandoverDriver(t *testing.T) {
 	env := NewFakeEnv(t, t.TempDir())
 	m := env.Manager.New(PChannelConfig{PChannel: types.PChannelInfo{Name: "p", Term: 1}})
 	t.Cleanup(m.Close)
-	idx, _, err := m.CreateCollection(ctx, "v1", 1, schemapb.DataType_Int64)
+	idx, _, err := m.OpenIndex(ctx, IndexSpec{VChannel: "v1", CollectionID: 1, IndexID: testIndexID, PKDataType: schemapb.DataType_Int64})
 	require.NoError(t, err)
 	require.False(t, idx.Ready())
 
@@ -176,7 +176,7 @@ func TestInstallRetriesAfterAFailedDownload(t *testing.T) {
 			}
 		}
 		if i == 0 {
-			require.NoError(t, idx.sstStore.installIfNewer(ctx, idx.eng, ManifestView{Version: 1, SSTBasePath: idx.sstStore.sstBasePath, CheckpointTimeTick: tt, SSTs: refs}, p.local, p.gens...))
+			require.NoError(t, idx.sstStore.installIfNewer(ctx, idx.eng, ManifestView{Version: 1, SSTBasePath: idx.sstStore.sstBasePath, CheckpointTimeTick: tt, SSTs: refs}, p.local, installGuard{}, p.gens...))
 			idx.pending.Store(nil)
 		}
 	}
@@ -220,7 +220,7 @@ func TestInstallRetriesAfterAFailedDownload(t *testing.T) {
 func committedTable(t *testing.T, env *FakeEnv, keepLocal bool) ManifestView {
 	ctx := context.Background()
 	m := env.Manager.New(PChannelConfig{PChannel: types.PChannelInfo{Name: "p", Term: 1}})
-	idx, _, err := m.CreateCollection(ctx, "v1", 1, schemapb.DataType_Int64)
+	idx, _, err := m.OpenIndex(ctx, IndexSpec{VChannel: "v1", CollectionID: 1, IndexID: testIndexID, PKDataType: schemapb.DataType_Int64})
 	require.NoError(t, err)
 	idx.MarkReady(ctx)
 	insert(t, m, idx, 1, 1, 2, 3)
@@ -346,7 +346,7 @@ func TestInstallTaskEndsWhenTheIndexCloses(t *testing.T) {
 	store.FailDownloads(1 << 30) // every download fails: the install retries until the Index closes
 	m := env.Manager.New(PChannelConfig{PChannel: types.PChannelInfo{Name: "p", Term: 2}})
 	t.Cleanup(m.Close)
-	idx, _, err := m.CreateCollection(ctx, "v1", 1, schemapb.DataType_Int64)
+	idx, _, err := m.OpenIndex(ctx, IndexSpec{VChannel: "v1", CollectionID: 1, IndexID: testIndexID, PKDataType: schemapb.DataType_Int64})
 	require.NoError(t, err)
 	idx.setCommitted(view)
 
@@ -532,7 +532,7 @@ func TestInstallTaskCorruptionMarksWipeAtClose(t *testing.T) {
 		Sched: sched,
 	})
 	require.NoError(t, err)
-	dir := indexDir(root, "v1")
+	dir := vchannelDir(root, "v1")
 	_, err = os.Stat(dir)
 	require.NoError(t, err)
 

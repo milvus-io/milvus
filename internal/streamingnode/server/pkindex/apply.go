@@ -57,7 +57,7 @@ type Write struct {
 // message at a time. The whole batch goes to one generation: engine.Write
 // holds the generation for the whole call, so a rotate cannot split it.
 func (idx *Index) Apply(ctx context.Context, w Write) (dirtied bool, err error) {
-	if w.TimeTick <= idx.LastCommittedTimeTick() {
+	if w.TimeTick <= idx.LastCommittedTimeTick() || w.TimeTick < idx.enableTimeTick {
 		return false, nil
 	}
 	muts := make([]engine.Mutation, 0, len(w.Deletes)+len(w.Puts))
