@@ -46,6 +46,8 @@
 #include "index/LoadResource.h"
 #include "index/Meta.h"
 #include "milvus-storage/column_groups.h"
+#include "milvus-storage/format/vortex/vortex_footer_reader.h"
+#include "milvus-storage/format/vortex/vortex_planner.h"
 #include "mmap/ChunkedColumnGroup.h"
 #include "mmap/VortexColumn.h"
 #include "mmap/VortexColumnGroup.h"
@@ -552,6 +554,68 @@ struct VortexFiles {
         return std::max(fallback, SaturatingAdd(bytes, missing));
     }
 };
+
+// Opening Vortex footers and constructing planners precede payload warmup.
+// External collections use the same metadata but size the payload by sampling.
+std::optional<VortexFiles>
+EstimateVortexFiles(const SegmentLoadInfo& target,
+                    const LoadDiff& diff,
+                    std::optional<int> group_id,
+                    size_t field_count,
+                    uint64_t& proxy_bytes) {
+    std::optional<VortexFiles> result;
+    if (group_id &&
+        static_cast<size_t>(*group_id) < diff.column_group_formats.size() &&
+        diff.column_group_formats[*group_id] ==
+            VortexColumnGroupLocalFormat::Vortex) {
+        proxy_bytes = SaturatingAdd(
+            proxy_bytes,
+            SaturatingAdd(
+                sizeof(VortexColumnGroup),
+                SaturatingMultiply(field_count, sizeof(VortexColumn))));
+        auto& physical = result.emplace();
+        const auto groups = target.GetCachedColumnGroups();
+        if (groups && static_cast<size_t>(*group_id) < groups->size()) {
+            const auto& files = groups->at(*group_id)->files;
+            // Each file owns a planner per distinct physical column. Variable
+            // cell metadata is approximated by the serialized footer size.
+            using Planner = milvus_storage::vortex::VortexPlanner;
+            using Entry = decltype(VortexColumnGroup::FileState::
+                                       field_planners)::value_type;
+            const auto columns = groups->at(*group_id)->columns.size();
+            const auto planners = SaturatingMultiply(
+                files.size(), columns ? columns : field_count);
+            proxy_bytes = SaturatingAdd(
+                proxy_bytes,
+                SaturatingMultiply(planners, sizeof(Planner) + sizeof(Entry)));
+            for (const auto& file : files) {
+                const auto size = file.Get<uint64_t>(
+                    milvus_storage::api::kPropertyFileSize, 0);
+                const auto rows =
+                    file.start_index >= 0 && file.end_index > file.start_index
+                        ? static_cast<uint64_t>(file.end_index -
+                                                file.start_index)
+                        : 0;
+                physical.rows = SaturatingAdd(physical.rows, rows);
+                if (!size) {
+                    physical.unsized_rows =
+                        SaturatingAdd(physical.unsized_rows, rows);
+                }
+                physical.bytes = SaturatingAdd(physical.bytes, size);
+                const auto footer = file.Get<uint64_t>(
+                    milvus_storage::api::kPropertyFooterSize, 0);
+                proxy_bytes = SaturatingAdd(
+                    proxy_bytes,
+                    SaturatingAdd(
+                        sizeof(VortexColumnGroup::FileState) +
+                            sizeof(milvus_storage::vortex::VortexFooterReader) +
+                            sizeof(milvus_storage::vortex::VortexPlanner),
+                        footer));
+            }
+        }
+    }
+    return result;
+}
 
 struct Projection {
     std::optional<VortexFiles> vortex_files;
@@ -1338,6 +1402,13 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
     // Building an index can read through a proxy without removing it.
     uint64_t proxy_bytes = 0;
     diff.ForEachColumnGroup([&](const auto& action) {
+        if (diff.load_external_manifest) {
+            EstimateVortexFiles(target,
+                                diff,
+                                action.group_id,
+                                action.field_ids.size(),
+                                proxy_bytes);
+        }
         if (action.policy.lazy_materialization) {
             // shortcut: refine the per-projection allowance with measured allocations.
             proxy_bytes = SaturatingAdd(
@@ -1437,43 +1508,8 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
             }
         }
         Projection projection;
-        if (group_id &&
-            static_cast<size_t>(*group_id) < diff.column_group_formats.size() &&
-            diff.column_group_formats[*group_id] ==
-                VortexColumnGroupLocalFormat::Vortex) {
-            proxy_bytes = SaturatingAdd(
-                proxy_bytes,
-                SaturatingAdd(
-                    sizeof(VortexColumnGroup),
-                    SaturatingMultiply(ids.size(), sizeof(VortexColumn))));
-            auto& physical = projection.vortex_files.emplace();
-            const auto groups = target.GetCachedColumnGroups();
-            if (groups && static_cast<size_t>(*group_id) < groups->size()) {
-                const auto& files = groups->at(*group_id)->files;
-                for (const auto& file : files) {
-                    const auto size = file.Get<uint64_t>(
-                        milvus_storage::api::kPropertyFileSize, 0);
-                    const auto rows =
-                        file.start_index >= 0 &&
-                                file.end_index > file.start_index
-                            ? static_cast<uint64_t>(file.end_index -
-                                                    file.start_index)
-                            : 0;
-                    physical.rows = SaturatingAdd(physical.rows, rows);
-                    if (!size) {
-                        physical.unsized_rows =
-                            SaturatingAdd(physical.unsized_rows, rows);
-                    }
-                    physical.bytes = SaturatingAdd(physical.bytes, size);
-                    const auto footer = file.Get<uint64_t>(
-                        milvus_storage::api::kPropertyFooterSize, 0);
-                    proxy_bytes = SaturatingAdd(
-                        proxy_bytes,
-                        SaturatingAdd(sizeof(VortexColumnGroup::FileState),
-                                      footer));
-                }
-            }
-        }
+        projection.vortex_files = EstimateVortexFiles(
+            target, diff, group_id, ids.size(), proxy_bytes);
         auto& descriptors = projection.descriptors;
         if (source) {
             source = &sized_descriptor(*source);

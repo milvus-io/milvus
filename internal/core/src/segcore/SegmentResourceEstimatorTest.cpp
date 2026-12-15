@@ -2312,6 +2312,45 @@ TEST_F(SegmentResourceEstimatorTest, StringJSONMemoryFactor) {
     EXPECT_EQ(EstimateSegmentResources(request, 1.5)[0].final_disk_bytes, 1000);
 }
 
+TEST_F(SegmentResourceEstimatorTest, ExternalVortexKeepsMetadataWithoutWarmup) {
+    auto schema = std::make_shared<Schema>();
+    schema->set_external_source("s3://bucket/data");
+    schema->set_external_spec(R"({"format":"vortex"})");
+    schema->set_primary_field_id(schema->AddDebugField("pk", DataType::INT64));
+    const auto id = schema->AddDebugField("value", DataType::INT64);
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    proto::segcore::SegmentLoadInfo info;
+    info.set_storageversion(3);
+    info.set_num_of_rows(10);
+    info.set_estimated_bytes_per_row(100);
+    auto groups = std::make_shared<milvus_storage::api::ColumnGroups>();
+    auto group = std::make_shared<milvus_storage::api::ColumnGroup>();
+    groups->push_back(group);
+    group->columns.push_back("value");
+    auto& file = group->files.emplace_back();
+    file.start_index = 0;
+    file.end_index = 10;
+    file.Set<uint64_t>(milvus_storage::api::kPropertyFooterSize, 8192);
+    SegmentLoadInfo target(std::move(info), layout);
+    target.SetCachedManifestMetadata({groups, {}});
+    LoadDiff diff;
+    diff.load_external_manifest = true;
+    diff.column_group_formats = {VortexColumnGroupLocalFormat::Vortex};
+    diff.column_groups_to_lazyload.push_back({0, {id}, {}, true});
+    const auto cold = EstimateLoadDiffResources(target, diff, layout);
+    EXPECT_GT(cold.non_evictable.memory_bytes, 8192);
+    EXPECT_EQ(cold.profile.added_usage.memory_bytes,
+              cold.non_evictable.memory_bytes);
+    EXPECT_EQ(cold.profile.shared_overhead.memory_bytes, 0);
+    diff.column_groups_to_lazyload.front().defer_payload = false;
+    const auto eager = EstimateLoadDiffResources(target, diff, layout);
+    EXPECT_EQ(eager.non_evictable.memory_bytes,
+              cold.non_evictable.memory_bytes);
+    EXPECT_EQ(eager.profile.added_usage.memory_bytes,
+              cold.profile.added_usage.memory_bytes + 1000);
+}
+
 TEST_F(SegmentResourceEstimatorTest, ExternalMarginRequiresRawRead) {
     auto schema = std::make_shared<Schema>();
     schema->set_external_source("s3://bucket/data");
