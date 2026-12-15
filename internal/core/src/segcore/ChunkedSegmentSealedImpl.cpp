@@ -7998,7 +7998,6 @@ ChunkedSegmentSealedImpl::BuildInterimIndexes(
                 AssertInfo(it != committer.runtime()->fields.end(),
                            "planned interim index field {} is not loaded",
                            field.get());
-                // TODO(plan): Plan nullable interim eligibility from the chosen column materialization mode.
                 // Nullable interim preparation scans valid rows and opens lazy columns.
                 if (!IsLazyColumn(it->second) ||
                     !(*layout)[field].is_nullable()) {
@@ -9037,13 +9036,9 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupPolicies(
     LoadDiff& diff,
     const SealedFieldLayoutPtr& schema_snapshot,
     const storage::MmapConfig& config) const {
-    // Classify deferred payloads only after disabled interim builds are removed.
-    std::unordered_set<FieldId> consumed_fields;
-    for (const auto& [field, build] : diff.text_indexes_to_create) {
-        consumed_fields.insert(field);
-    }
+    std::unordered_set<FieldId> interim_fields;
     for (const auto& ids : diff.interim_indexes_to_build) {
-        consumed_fields.insert(ids.begin(), ids.end());
+        interim_fields.insert(ids.begin(), ids.end());
     }
     auto prepare_policies = [&](const auto& groups, bool eager) {
         for (const auto& [group, ids] : groups) {
@@ -9069,12 +9064,21 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupPolicies(
                                                    schema_snapshot);
                 });
             const bool lazy = allow_proxy && can_defer;
+            // Nullable interim builds would force the proxy to scan valid rows.
+            if (lazy && !interim_fields.empty()) {
+                for (const auto id : ids) {
+                    if ((*schema_snapshot)[id].is_nullable()) {
+                        interim_fields.erase(id);
+                    }
+                }
+            }
             const bool deferred =
                 diff.load_external_manifest ? external_cold && can_defer : lazy;
             // Building indexes or struct offsets can read even a lazy column.
             if (deferred && std::none_of(ids.begin(), ids.end(), [&](auto id) {
                     const auto type = (*schema_snapshot)[id].get_data_type();
-                    return consumed_fields.contains(id) ||
+                    return diff.text_indexes_to_create.contains(id) ||
+                           interim_fields.contains(id) ||
                            type == DataType::ARRAY ||
                            type == DataType::VECTOR_ARRAY;
                 })) {
@@ -9089,6 +9093,12 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupPolicies(
     prepare_policies(diff.column_groups_to_replace, true);
     prepare_policies(diff.column_groups_to_lazyload, false);
     prepare_policies(diff.column_groups_to_lazyreplace, false);
+    for (auto& fields : diff.interim_indexes_to_build) {
+        std::erase_if(fields,
+                      [&](auto id) { return !interim_fields.contains(id); });
+    }
+    std::erase_if(diff.interim_indexes_to_build,
+                  [](const auto& fields) { return fields.empty(); });
 }
 
 void

@@ -1043,6 +1043,8 @@ TEST_F(SegmentResourceEstimatorTest,
                 const auto metadata = PrivatePeak(lazy.profile);
                 EXPECT_EQ(lazy.profile.shared_overhead.memory_bytes, 0);
                 EXPECT_GT(metadata.memory_bytes, 0);
+                EXPECT_EQ(lazy.non_evictable_memory_bytes,
+                          metadata.memory_bytes);
                 EXPECT_LT(metadata.memory_bytes, 1 << 20);
                 EXPECT_EQ(metadata.disk_bytes, 0);
                 EXPECT_GT(full.profile.shared_overhead.memory_bytes, 0);

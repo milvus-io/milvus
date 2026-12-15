@@ -1606,6 +1606,8 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
                           SaturatingMultiply(schema->ByteSizeLong(), 2u));
         profile.profile.added_usage.memory_bytes = SaturatingAdd(
             profile.profile.added_usage.memory_bytes, deferred_metadata_bytes);
+        profile.non_evictable_memory_bytes = SaturatingAdd(
+            profile.non_evictable_memory_bytes, deferred_metadata_bytes);
     }
     EstimateTextIndexActions(supplied,
                              input,

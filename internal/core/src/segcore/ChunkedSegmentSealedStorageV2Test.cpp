@@ -902,15 +902,25 @@ TEST_P(TestLazyManifest, LazyManifestPreparesInterimIndex) {
         milvus::test::V3SegmentTestData test_data(
             schema, 1, num_rows, 4, TestLocalPath, base_path);
 
-        for (bool enabled : {false, true}) {
+        for (auto [enabled, nullable] : {std::pair{false, false},
+                                         std::pair{true, false},
+                                         std::pair{true, true}}) {
+            auto target = schema_proto;
+            for (auto& field : *target.mutable_fields()) {
+                if (field.fieldid() == vec.get()) {
+                    field.set_nullable(nullable);
+                }
+            }
+            const bool build = enabled && !nullable;
             config.set_enable_interim_segment_index(enabled);
-            auto seg = CreateSealedSegment(schema, index_meta, 3190, config);
+            auto seg = CreateSealedSegment(
+                Schema::ParseFrom(target), index_meta, 3190, config);
             auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(seg.get());
             ASSERT_NE(sealed, nullptr);
             sealed->SetLoadInfo(MakeV3ManifestLoadInfo(test_data, 3190));
             milvus::OpContext ctx;
             auto plan = sealed->PrepareLoadPlan(&ctx);
-            EXPECT_EQ(!plan->diff.interim_indexes_to_build.empty(), enabled);
+            EXPECT_EQ(!plan->diff.interim_indexes_to_build.empty(), build);
             const auto& deferred = plan->diff.deferred_column_groups;
             EXPECT_EQ(std::any_of(deferred.begin(),
                                   deferred.end(),
@@ -920,7 +930,7 @@ TEST_P(TestLazyManifest, LazyManifestPreparesInterimIndex) {
                                                        vec) !=
                                              entry.second.end();
                                   }),
-                      !enabled);
+                      !build);
         }
 
         for (auto warmup : {CacheWarmupPolicy::CacheWarmupPolicy_Disable,
