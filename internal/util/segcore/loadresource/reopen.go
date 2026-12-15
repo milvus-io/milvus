@@ -181,6 +181,7 @@ func chargeReopenColumn(usage *SegmentResourceUsage, schema *schemapb.Collection
 	}
 	var mmap, heap, timestamp, variable bool
 	var systemFields, userFields bool
+	var heapArrays, mappedArrays reopenArrayLayout
 	for _, id := range fields {
 		if id == common.TimeStampField || id == common.RowIDField {
 			timestamp = timestamp || id == common.TimeStampField
@@ -193,6 +194,16 @@ func chargeReopenColumn(usage *SegmentResourceUsage, schema *schemapb.Collection
 			return false
 		}
 		mapped := isLoadingDataMmapEnabled(field, options)
+		if field.GetDataType() == schemapb.DataType_Array {
+			layout := &heapArrays
+			if mapped {
+				layout = &mappedArrays
+			}
+			if !layout.add(field) {
+				return false
+			}
+			continue
+		}
 		mmap = mmap || mapped
 		heap = heap || !mapped
 		variable = variable || doubleMemoryDataType(field.GetDataType())
@@ -212,6 +223,9 @@ func chargeReopenColumn(usage *SegmentResourceUsage, schema *schemapb.Collection
 		// Mixed groups can allocate both mmap files and heap storage.
 		if !addPeak(usage, size, 0) || (heap && !addPeak(usage, size, 0)) ||
 			(mmap && !addPeak(usage, 0, size)) || (variable && !addPeak(usage, size, 0)) {
+			return false
+		}
+		if !heapArrays.charge(usage, binlog, false) || !mappedArrays.charge(usage, binlog, true) {
 			return false
 		}
 		if timestamp && (binlog.GetEntriesNum() > math.MaxUint64/8 || !addPeak(usage, uint64(binlog.GetEntriesNum())*8, 0)) {

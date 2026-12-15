@@ -572,10 +572,12 @@ func TestSealedLoadAndReopenUsePreparedManifest(t *testing.T) {
 		{Name: "0", Type: arrow.PrimitiveTypes.Int64},
 		{Name: "1", Type: arrow.PrimitiveTypes.Int64},
 		{Name: "100", Type: arrow.PrimitiveTypes.Int64},
+		{Name: "101", Type: arrow.PrimitiveTypes.Int64},
+		{Name: "102", Type: arrow.PrimitiveTypes.Int64},
 	}
 	arrowSchema := arrow.NewSchema(fields, nil)
 	writer, err := packed.NewFFIPackedWriter(base, arrowSchema,
-		[]storagecommon.ColumnGroup{{Columns: []int{0, 1, 2}, GroupID: storagecommon.DefaultShortColumnGroupID}}, config, nil)
+		[]storagecommon.ColumnGroup{{Columns: []int{0, 1, 2, 3, 4}, GroupID: storagecommon.DefaultShortColumnGroupID}}, config, nil)
 	require.NoError(t, err)
 	builder := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
 	defer builder.Release()
@@ -623,6 +625,8 @@ func TestSealedLoadAndReopenUsePreparedManifest(t *testing.T) {
 		{FieldID: 0, Name: "RowID", DataType: schemapb.DataType_Int64},
 		{FieldID: 1, Name: "Timestamp", DataType: schemapb.DataType_Int64},
 		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "first", DataType: schemapb.DataType_Int64},
+		{FieldID: 102, Name: "second", DataType: schemapb.DataType_Int64},
 	}}
 	collection, err := segcore.CreateCCollection(&segcore.CreateCCollectionRequest{CollectionID: 1, Schema: schema})
 	require.NoError(t, err)
@@ -668,6 +672,22 @@ func TestSealedLoadAndReopenUsePreparedManifest(t *testing.T) {
 				require.Positive(t, sourceBytes)
 				require.Equal(t, before+tc.reads, readCount(t, "manifest_reopen"))
 				assertEqualCount(t, collection, read, 5)
+			})
+			t.Run("shared group", func(t *testing.T) {
+				// Add two lazy projections, then an eager and a lazy projection.
+				// Reject both plans so they share the same initial scope.
+				for _, hints := range [][]int64{nil, {101}} {
+					err := read.Reopen(tc.ctx, &segcore.ReopenRequest{
+						Collection: collection, LoadInfo: info, LoadFields: []int64{100, 101, 102}, FieldHints: hints,
+						Admit: func(actions loadresource.ReopenActions) error {
+							require.Empty(t, actions.Fallback)
+							require.Len(t, actions.Groups, 1)
+							require.ElementsMatch(t, []int64{0, 1, 100, 101, 102}, actions.Groups[0])
+							return merr.ErrSegmentRequestResourceFailed
+						},
+					})
+					require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+				}
 			})
 			t.Run("planning deadline", func(t *testing.T) {
 				req := &segcore.ReopenRequest{Collection: collection, LoadInfo: info, LoadFields: []int64{100}}

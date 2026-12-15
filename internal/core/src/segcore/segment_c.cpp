@@ -358,8 +358,8 @@ struct PlannedReopen {
     bool executed = false;
 };
 
-// Export physical reads from the very diff that will be applied. Repeated
-// actions are kept separate, including eager/lazy splits of the same group.
+// Export physical reads from the admitted diff. Eager and lazy projections of
+// one target group share its metadata, but remain separate execution actions.
 std::string
 DescribeReopen(const ReopenSegment::ReopenPlan& plan) {
     using Json = nlohmann::json;
@@ -396,11 +396,15 @@ DescribeReopen(const ReopenSegment::ReopenPlan& plan) {
             result["binlogs"].push_back(binlog.fieldid());
         }
     }
+    std::unordered_set<int> emitted_groups;
     for (const auto* batch : {&diff.column_groups_to_load,
                               &diff.column_groups_to_replace,
                               &diff.column_groups_to_lazyload,
                               &diff.column_groups_to_lazyreplace}) {
         for (const auto& [id, _] : *batch) {
+            if (!emitted_groups.insert(id).second) {
+                continue;
+            }
             const auto& group = plan.target.GetColumnGroups()->at(id);
             std::vector<int64_t> fields;
             for (const auto& column : group->columns) {
