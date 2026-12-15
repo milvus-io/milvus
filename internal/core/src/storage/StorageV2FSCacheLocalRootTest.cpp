@@ -200,7 +200,7 @@ TEST(StorageProperties, RemoteBoundaryPreservesOptionsAndOwnsStrings) {
             previous_reader_limits.hole_size_limit_bytes,
             previous_reader_limits.range_size_limit_bytes);
     });
-    singleton.SetS3CrtQueueSizes(250);
+    singleton.SetS3CrtQueueSizes(180);
     singleton.SetArrowReaderConfig(1024, 4096);
     config.address = "objects.example:9000";
     config.log_level = "warn";
@@ -287,7 +287,7 @@ TEST(StorageProperties, RemoteBoundaryPreservesOptionsAndOwnsStrings) {
         EXPECT_TRUE(*use_crt);
         EXPECT_EQ(
             std::get<uint32_t>(defaults->at(PROPERTY_FS_S3_CRT_QUEUE_SIZES)),
-            250);
+            180);
         EXPECT_EQ(std::get<int64_t>(defaults->at(
                       PROPERTY_READER_PARQUET_PREBUFFER_HOLE_SIZE_LIMIT)),
                   1024);

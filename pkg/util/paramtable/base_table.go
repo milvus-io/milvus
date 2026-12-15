@@ -60,7 +60,7 @@ const (
 	DefaultMinioRegion                                   = ""
 	DefaultMinioUseVirtualHost                           = "false"
 	DefaultMinioRequestTimeout                           = "10000"
-	DefaultMinioMaxConnections                           = "100"
+	DefaultMinioMaxConnections                           = "250"
 )
 
 // Const of Global Config List

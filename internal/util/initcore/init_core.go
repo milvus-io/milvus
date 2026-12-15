@@ -684,6 +684,22 @@ func externalVectorPartialNullAsRowNullEnabled() bool {
 	return bool(C.GetExternalVectorPartialNullAsRowNull())
 }
 
+func watchKnowhereFetchThreadPoolSize(pt *paramtable.ComponentParam, apply func(uint32)) {
+	cfg := &pt.QueryNodeCfg
+	var mu sync.Mutex
+	handler := config.NewHandler("querynode.knowhere.fetchThreadPoolSize", func(event *config.Event) {
+		if !event.HasUpdated {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		// Both keys affect the effective size, including when an override is removed.
+		apply(cfg.KnowhereFetchThreadPoolSize.GetAsUint32())
+	})
+	pt.Watch(cfg.KnowhereFetchThreadPoolSize.Key, handler)
+	pt.Watch(cfg.KnowhereFetchThreadPoolMaxSize.Key, handler)
+}
+
 var coreParamCallbackInitOnce sync.Once
 
 func SetupCoreConfigChangelCallback() {
@@ -715,20 +731,9 @@ func SetupCoreConfigChangelCallback() {
 			return nil
 		})
 
-		paramtable.Get().QueryNodeCfg.KnowhereFetchThreadPoolSize.RegisterCallback(func(ctx context.Context, key, oldValue, newValue string) error {
-			factor, err := strconv.ParseFloat(newValue, 64)
-			if err != nil {
-				return err
-			}
-			if factor <= 0 {
-				factor = 1
-			} else if factor > 32 {
-				factor = 32
-			}
-			knowhereFetchThreadPoolSize := uint32(float64(hardware.GetCPUNum()) * factor)
-			mlog.Info(context.TODO(), "UpdateKnowhereFetchThreadPoolSize", mlog.Uint32("knowhereFetchThreadPoolSize", knowhereFetchThreadPoolSize))
-			C.SegcoreSetKnowhereFetchThreadPoolNum(C.uint32_t(knowhereFetchThreadPoolSize))
-			return nil
+		watchKnowhereFetchThreadPoolSize(paramtable.Get(), func(size uint32) {
+			mlog.Info(context.TODO(), "UpdateKnowhereFetchThreadPoolSize", mlog.Uint32("knowhereFetchThreadPoolSize", size))
+			C.SegcoreSetKnowhereFetchThreadPoolNum(C.uint32_t(size))
 		})
 
 		paramtable.Get().CommonCfg.HighPriorityThreadCoreCoefficient.RegisterCallback(func(ctx context.Context, key, oldValue, newValue string) error {
