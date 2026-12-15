@@ -1,45 +1,45 @@
-# QueryNode 查询预取设计
+# Query prefetching in QueryNode
 
-通过 `common.enableDriverPrefetch`（默认关闭）启用。sealed segment 的 Search 和 Query 可以在计算当前批时预取下一批，前台单独 Pin 当前需要的 cell。
+Set `common.enableDriverPrefetch` to enable prefetching. It is off by default. On sealed segments, Search and Query can prefetch the next batch while processing the current one. The foreground pins each cell as it needs it.
 
-1. **按请求轮转。** 同一原生 Search 或 Query plan 的 segment 和算子共用一条预取队列。每个被线程池接受的回调只从轮到的请求取一批 cell，仍有待办就把该请求移到队尾。队列不会为已执行的批次继续积累空回调。
+1. **Round-robin scheduling by request.** All segments and operators in a native Search or Query plan share one prefetch queue. Each callback accepted by the thread pool takes one batch of cells from the next request in the rotation. If the request has more work, it moves to the back. This keeps empty callbacks from accumulating for batches that have already run.
 
-2. **算子双缓冲。** 有 I/O 的算子维护两个 buffer，`current` 供计算消费，`next` 准备下一批。buffer 记录 cell 范围和加载状态，数据由 `CacheSlot` 持有。一个预取任务对应一批 cell，reader 可合并同一文件内相邻的读取范围。
+2. **Double buffering in operators.** Operators that perform I/O use two buffers. The operator consumes `current` while `next` prepares the following batch. The buffers track cell ranges and load state. `CacheSlot` holds the data. Each prefetch task covers one batch of cells, and the reader can coalesce adjacent ranges in the same file.
 
-3. **前台 Pin 与节点准入。** 命中直接取 pin。同一 cell 的预取仍在调度队列时，前台直接 Pin。后台在节点锁内尝试领取冷 cell，遇到已驻留或正在加载的 cell 就跳过，避免持有一批 pin 等待另一请求申请额度。需要完整 accessor 的推测读取遇到其他加载方时放弃本次尝试。前台仍可按 `(CacheSlot, cid)` 复用已发出的读。对已开始的共享预取，请求取消不再中断其他消费者需要的 I/O。
+3. **Foreground pins and node-level admission.** A cache hit returns a pin immediately. If a prefetch for the same cell is still queued, the foreground pins the cell directly. Under the cache node lock, a background task tries to claim cold cells and skips cells that are resident or already loading. This avoids holding a batch of pins while another request waits for a reservation. A speculative read that needs a complete accessor abandons the attempt if another loader is active. The foreground can still share an in-flight read keyed by `(CacheSlot, cid)`. Once a shared prefetch starts, cancelling the originating request leaves the I/O running for other consumers.
 
-   Storage V2/V3 每个物理读窗口向 QueryNode 的统一控制器申请一个 slot 和临时字节额度。后台拿不到额度时，已派发的窗口收尾，其余由前台按需重试。前台与后台共享 `LoadAdmissionController` 的全部 load slot 和临时内存预算。底层容量已满时，需要发起新加载的前台 Pin 也要等资源释放。若接管加载的请求在等待额度时被取消，只有它收到取消错误，其他等待者可继续接管。前台实际读错仍传给等待者。
+   Each physical read window in Storage V2 and V3 requests one slot and a transient memory reservation from QueryNode's admission controller. If a background task cannot obtain a reservation, the windows already dispatched finish and the foreground retries the rest on demand. Foreground and background loads share the full pool of load slots and the transient memory budget in `LoadAdmissionController`. When capacity is exhausted, a foreground pin that needs a new load must also wait for resources. If a request takes over a load and is cancelled while waiting for admission, only that request receives the cancellation error. Another waiter can take over. Actual foreground read errors still propagate to waiters.
 
-4. **逐 cell 发布。** `Translator` 每构造好一个 cell 就交给 `CacheSlot` 发布。每次发布在准入锁内扣减该块的驻留预估并计入实际占用，剩余请求按相同倍率重新取整，临时开销和共享组额度保留至读任务收尾。切换 buffer 后，算子可以消费其中已就绪的所需 cell。显式的前台 `PinCells([A, B])` 仍等 A、B 都就绪。若预取未能发布，前台可以接管。批次同时收到延期和真实错误时，收齐结果后返回真实错误，不重读失败块。
+4. **Per-cell publication.** As soon as a `Translator` builds a cell, it hands the cell to `CacheSlot` for publication. Under the admission lock, each publication replaces the cell's estimated resident size with its actual usage and rounds the remaining reservation again using the same multiplier. The read task keeps its transient memory and shared group reservations until it finishes. After swapping buffers, the operator can consume the cells it needs as they become ready. An explicit foreground call to `PinCells([A, B])` still waits for both A and B. The foreground can take over if prefetch fails to publish a cell. If a batch encounters both a deferral and a read error, it collects all results and returns the error without rereading the failed cell.
 
-## 何时触发预取
+## When to prefetch
 
-读取路径已确定、有下一批有效候选、`next` 空闲且查询仍需数据时，提交一次预取。
+Submit a prefetch once the read path is known, the next batch has eligible candidates, `next` is free, and the query still needs data.
 
-| 事件 | 动作 |
+| Event | Action |
 |---|---|
-| 首次确定输入 | 若上游计算期间就知道首批 A，可提前预取 A。若首次取数才知道 A，前台直接 Pin A。开始处理 A 时就提交已知的 B，让读取 B 与计算 A 重叠。 |
-| 消费进入下一批 | 从 A 进入 B 时交换两个 buffer，用空出的 buffer 提交 C。同一批内反复取 cell 复用已有任务。I/O 完成只发布数据、归还额度。 |
-| 短路、Seek 或候选集变化 | 撤销过期范围，复用重叠的 cell。短路调用 `MoveCursor` 只推进位置。后续有效候选一旦明确，就按新位置补充预取，稀疏读取按已知 offsets 组批。 |
+| The first input becomes known | If the operator knows the first batch A while upstream computation is running, it can prefetch A. If it discovers A on the first read, the foreground pins A directly. As processing of A begins, submit B if known so that reading B overlaps with processing A. |
+| The consumer advances to the next batch | On the transition from A to B, swap the buffers and submit C using the free buffer. Repeated cell accesses within a batch reuse the same task. I/O completion only publishes data and releases reservations. |
+| Short-circuit, seek, or change in candidates | Cancel obsolete ranges and reuse overlapping cells. On a short-circuit, `MoveCursor` only advances the position. Resume prefetching from the new position as soon as the next eligible candidates are known. Group sparse reads into batches using the known offsets. |
 
-## 何时增大 buffer
+## When to grow the buffer
 
-按预计字节把完整 cell 组批。对有机会提前预取的批次，前台 Pin 所需 cell 时若确实等了加载，该批只记一次，**下一个尚未提交的 buffer** 增大一档，直到固定上限。没有等待就维持大小。首次取数才获知范围的冷读跳过这次调节。
+Group whole cells into batches by estimated size in bytes. If a batch could be prefetched and a foreground pin actually waits for a required cell to load, count the wait only once for that batch. Increase the target size of the **next unsubmitted buffer** by one level, up to a fixed limit. Keep the size unchanged if the foreground never waits. Skip this adjustment for a cold read whose range becomes known only on first access.
 
-初始目标复用 `queryNode.segcore.load.fieldData.cellTargetSizeBytes`（默认 4 MiB），档位为 1、2、4 倍。单个超大 cell 可以独占一批，每批最多检查 256 个候选位置。Take 连续消费同一 cell 时也按位置推进规划，下一批跳过当前 cell 的连续重复项，回访仍按原 offset 顺序读取。P99、读放大和峰值内存需用真实对象存储压测。
+The initial target comes from `queryNode.segcore.load.fieldData.cellTargetSizeBytes` (4 MiB by default). The three levels use 1x, 2x, and 4x that target. An oversized cell can occupy a batch by itself. The planner examines at most 256 candidate positions per batch. For Take, planning advances by position even when consecutive offsets refer to the same cell. The next batch skips the rest of that run. Later visits to the cell still follow the original offset order. Measuring p99 latency, read amplification, and peak memory requires load tests against real object storage.
 
-首版接入 Raw Scan、按 offsets 的 Take、ARRAY 元素过滤、JSON 投影扫描和普通裸向量搜索。单 cell 索引使用请求调度器。显式批量 Pin 及需要同时保留多个数据指针的向量迭代器等待所需的整批 cell。Vortex 使用自身的 reader。滚动窗口销毁前会等已开始的共享读取完成并归还查询 I/O 统计。
+The initial implementation covers raw scans, Take by offset, ARRAY element filtering, JSON projection scans, and regular searches over raw vectors. Single-cell indexes use the request scheduler. Explicit batch pins and vector iterators that must retain multiple data pointers at once wait for the entire set of required cells. Vortex uses its own reader. Before the rolling window is destroyed, it waits for in-flight shared reads to finish and merges their I/O statistics into the query.
 
-## 读取计量
+## Read accounting
 
-开启存储计量时，响应中的总读取量只统计成功消费的逻辑访问。同一请求的首次消费可以领取该 cell 本次加载对应的冷读字节，后续命中只增加总量。其他请求复用已就绪的块不会领取这笔冷读。驱逐后重新发布会替换归属。直接保留 pin 供求值的标量 reader 在保留成功时结算一次，独立的探路、索引构建中的原始列预读及短路后未消费的提示不增加该 reader 的逻辑用量。
+When storage usage tracking is enabled, the total bytes read in the response count only successful logical accesses. On first use, a request can claim the cold bytes for its own load of that cell. Subsequent hits increase only the total. Other requests that reuse the resident cell cannot claim those cold bytes. Publishing the cell again after eviction replaces the previous attribution. A scalar reader that retains a pin for evaluation accounts for it once, when it acquires the pin. Standalone probes, raw column prefetches during index construction, and hints left unused after a short-circuit do not increase that reader's logical usage.
 
-已完全预热且不可驱逐的 slot 仍走原有的直接访问路径，绕过 Pin 计量。原生合并搜索结果按 NQ 拆分时保留各段总量，因取整超出当前段总量的未命中字节分配到后续有余量的段。
+Fully warmed, non-evictable slots continue to use the direct access path, which bypasses pin accounting. When a merged native search result is split by query count (NQ), each slice keeps its total byte count. If rounding assigns more miss bytes to a slice than its total, the excess goes to later slices with room to spare.
 
-实际预取另计入 `internal_core_prefetch_cold_bytes_total`，包括成功发布但未消费的块。空结果无需等待向量预取，结果采样后才由向量任务归并的字节同时计入子集 `internal_core_prefetch_late_cold_bytes_total`，不回写已返回的结果。两项都使用 translator 的存储字节估算，不代表 SDK 网络流量。物理预取和逻辑未命中有交集，不能相加。
+The separate counter `internal_core_prefetch_cold_bytes_total` tracks physical prefetches, including cells published successfully but never consumed. An empty result can return without waiting for vector prefetch. Bytes that vector tasks report after the result is sampled also count toward the subset `internal_core_prefetch_late_cold_bytes_total`. They leave the returned result unchanged. Both counters use the translator's estimates of storage bytes. SDK network traffic can differ. Physical prefetch bytes and logical miss bytes overlap, so do not add them together.
 
-## 上游接入
+## Upstream integration
 
-调度层接在 [#56190](https://github.com/milvus-io/milvus/pull/56190) 的按需等待、取消和扫描计量 API 上。显式启用预取且没有 request group 的 Scan 仍执行同步批量预取。
+The scheduler builds on the APIs for on-demand waits, cancellation, and scan accounting in [#56190](https://github.com/milvus-io/milvus/pull/56190). A Scan with prefetch explicitly enabled and no request group still prefetches batches synchronously.
 
-构建时在固定版本的 milvus-common 的构建目录副本上应用补丁，使用 `FETCHCONTENT_SOURCE_DIR_MILVUS-COMMON` 指定的源码也走同一路径。修改涉及 OpContext 和缓存内部协议，依赖及消费者须使用同一份生成的头文件和库重新编译。已有 translator 继续通过原接口加载，支持逐 cell 发布的 translator 使用独立接口。
+The build applies patches to a copy of the pinned milvus-common source in the build directory. Sources supplied through `FETCHCONTENT_SOURCE_DIR_MILVUS-COMMON` follow the same process. Because the patches change OpContext and the internal cache protocol, rebuild dependencies and consumers against the same generated headers and libraries. Existing translators continue to load through the original interface. Translators that support per-cell publication use a separate interface.
