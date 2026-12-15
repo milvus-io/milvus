@@ -16,6 +16,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+const reopenMetadataFloor = 1 << 20
+
 type plannedReopen struct {
 	local    *LocalSegment
 	planner  segcore.ReopenPlanner
@@ -53,7 +55,7 @@ func (loader *segmentLoader) tryPlannedReopen(ctx context.Context, infos []*quer
 		}
 		batch[i] = plannedReopen{local: local, planner: planner, req: segcore.ReopenRequest{Schema: schema, SchemaVersion: version}}
 		// Both source and target metadata are copied by native diffing.
-		batch[i].metadata = 1<<20 + 8*uint64(proto.Size(info)+proto.Size(schema)) + 4096*uint64(len(schema.GetFields())+len(info.GetIndexInfos())) + 2*planner.ReopenSourceBytes()
+		batch[i].metadata = reopenMetadataFloor + 8*uint64(proto.Size(info)+proto.Size(schema)) + 4096*uint64(len(schema.GetFields())+len(info.GetIndexInfos())) + 2*planner.ReopenSourceBytes()
 		metadata += batch[i].metadata
 	}
 	if metadata == 0 {
@@ -81,6 +83,17 @@ func (loader *segmentLoader) applyPlannedReopen(ctx context.Context, logger *mlo
 			defer item.local.Unpin()
 			if err := item.prepare(ctx, infos[i]); err != nil {
 				return err
+			}
+			// The file list is known only after planning. Cover any excess
+			// over the initial allowance before retaining another manifest.
+			if retained := item.plan.Actions.ManifestBytes; retained > reopenMetadataFloor {
+				extra := retained - reopenMetadataFloor
+				reservation, err := loader.reserveEstimatedResource(ctx, logger, &ResourceUsage{MemorySize: extra}, extra, 1)
+				if err != nil {
+					item.plan.Release()
+					return err
+				}
+				defer loader.freeRequestResource(reservation)
 			}
 			defer item.plan.Release()
 		}

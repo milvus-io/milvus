@@ -40,6 +40,7 @@ func TestReopenBatchAdmission(t *testing.T) {
 	}{
 		{"incremental", "incremental", 0, false},
 		{"metadata_rejected", "incremental", 1, false},
+		{"manifest_rejected", "incremental", 3, false},
 		{"execution_rejected", "incremental", 2, false},
 		{"compare", "compare", 0, false},
 		{"compare_error", "compare", 0, false},
@@ -107,7 +108,13 @@ func TestReopenBatchAdmission(t *testing.T) {
 			var requests, refunds int
 			reservation := mockey.Mock((*segmentLoader).reserveEstimatedResource).To(func(_ *segmentLoader, _ context.Context, _ *mlog.Logger, usage *ResourceUsage, _ uint64, count int) (requestResourceResult, error) {
 				requests++
-				require.Equal(t, 2, count)
+				if tt.name == "manifest_rejected" && requests > 1 {
+					require.Equal(t, 1, count)
+					require.Equal(t, ResourceUsage{MemorySize: 4096}, *usage)
+					require.Zero(t, refunds)
+				} else {
+					require.Equal(t, 2, count)
+				}
 				for _, local := range locals {
 					require.Zero(t, local.LoadInfo().GetDataVersion())
 				}
@@ -119,6 +126,8 @@ func TestReopenBatchAdmission(t *testing.T) {
 					}
 					require.Greater(t, usage.MemorySize, plannedCount<<20)
 					require.Less(t, usage.MemorySize, (plannedCount+1)<<20)
+				case tt.name == "manifest_rejected":
+					require.Equal(t, requests-2, estimate.Times())
 				case tt.fallback:
 					require.Equal(t, ResourceUsage{MemorySize: 541, DiskSize: 265, FieldGpuMemorySize: []uint64{11}}, *usage)
 				case tt.mode == "incremental":
@@ -140,6 +149,20 @@ func TestReopenBatchAdmission(t *testing.T) {
 			defer reservation.UnPatch()
 			refund := mockey.Mock((*segmentLoader).freeRequestResource).To(func(*segmentLoader, requestResourceResult) { refunds++ }).Build()
 			defer refund.UnPatch()
+			if tt.name == "manifest_rejected" {
+				plan := mockey.Mock(mockey.GetMethod(locals[0].csegment, "PlanReopen")).To(func(context.Context, *segcore.ReopenRequest) (*segcore.ReopenPlan, error) {
+					return &segcore.ReopenPlan{Actions: loadresource.ReopenActions{ManifestBytes: reopenMetadataFloor + 4096}}, nil
+				}).Build()
+				defer plan.UnPatch()
+				release := mockey.Mock((*segcore.ReopenPlan).Release).Return().Build()
+				defer release.UnPatch()
+				require.ErrorIs(t, loader.ReopenSegments(ctx, infos), merr.ErrServiceNotReady)
+				require.Equal(t, 2, release.Times())
+				require.Equal(t, 3, requests)
+				require.Equal(t, 2, refunds)
+				require.Equal(t, 1, estimate.Times())
+				return
+			}
 			if tt.name == "cancel_after_plan" {
 				request, stop := context.WithTimeout(ctx, 2*time.Minute)
 				defer stop()

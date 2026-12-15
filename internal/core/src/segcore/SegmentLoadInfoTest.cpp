@@ -3465,6 +3465,27 @@ TEST_F(SegmentLoadInfoTest,
     EXPECT_TRUE(diff.binlogs_to_replace.empty());
 }
 
+TEST_F(SegmentLoadInfoTest, ReopenManifestBudgetTracksRetainedFiles) {
+    SegmentLoadInfo source(MakeManifestProto("/manifest/old"), schema_);
+    auto groups = MakeColumnGroups({{{100}, {"one.parquet"}}});
+    source.SetColumnGroupsForTesting(groups);
+    SegmentLoadInfo same(MakeManifestProto("/manifest/old"), schema_);
+    same.InheritCachedColumnGroupsFrom(source);
+    EXPECT_EQ(same.AdditionalManifestBytes(source), 0);
+
+    SegmentLoadInfo target(MakeManifestProto("/manifest/new"), schema_);
+    EXPECT_EQ(target.AdditionalManifestBytes(source), 0);
+    auto next = MakeColumnGroups({{{100}, {"one.parquet"}}});
+    target.SetColumnGroupsForTesting(next);
+    auto one = target.AdditionalManifestBytes(source);
+    EXPECT_GT(one, 0);
+    next->front()->files.emplace_back().path = std::string(512, 'a');
+    auto two = target.AdditionalManifestBytes(source);
+    EXPECT_GE(two, one + 512);
+    next->front()->files.back().properties["metadata"] = std::string(4096, 'b');
+    EXPECT_GE(target.AdditionalManifestBytes(source), two + 4096);
+}
+
 TEST_F(SegmentLoadInfoTest, ComputeDiffSkipsNewManifestColumnForDroppedField) {
     auto latest_schema = MakeSchemaWithFieldIds({100, 101});
     SegmentLoadInfo current_info(MakeManifestProto("/manifest/old"),

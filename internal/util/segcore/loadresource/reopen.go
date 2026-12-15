@@ -17,10 +17,11 @@ import (
 // ReopenActions describes new allocations only. The old read can outlive the
 // entire operation, so removing resources never earns an admission credit.
 type ReopenActions struct {
-	Indexes  []ReopenIndex
-	Binlogs  []int64
-	Groups   [][]int64
-	Fallback string
+	Indexes       []ReopenIndex
+	Binlogs       []int64
+	Groups        [][]int64
+	Fallback      string
+	ManifestBytes uint64
 }
 
 type ReopenIndex struct {
@@ -95,7 +96,13 @@ func EstimateReopenResource(ctx context.Context, schema *schemapb.CollectionSche
 		if info.GetStorageVersion() == storage.StorageV2 && id < common.StartOfUserFieldID && len(match.GetChildFields()) == 0 {
 			return SegmentResourceUsage{}, "legacy packed group", nil
 		}
-		if info.GetManifestPath() != "" || !chargeReopenColumn(&usage, schema, match, options) {
+		columnOptions := options
+		if info.GetStorageVersion() < storage.StorageV2 && (id == common.TimeStampField || id == common.RowIDField) {
+			// The V1 reader owns the timestamp vector and drains row IDs.
+			// Neither system field creates an mmap file.
+			columnOptions.MmapScalarField = false
+		}
+		if info.GetManifestPath() != "" || !chargeReopenColumn(&usage, schema, match, columnOptions) {
 			return SegmentResourceUsage{}, "unknown binlog", nil
 		}
 		// V1 (including its persisted alias) loads one field per binlog.
@@ -184,6 +191,7 @@ func chargeReopenColumn(usage *SegmentResourceUsage, schema *schemapb.Collection
 	}
 	var mmap, heap, timestamp, variable bool
 	var systemFields, userFields bool
+	var heapArrays, mappedArrays reopenArrayLayout
 	for _, id := range fields {
 		if id == common.TimeStampField || id == common.RowIDField {
 			timestamp = timestamp || id == common.TimeStampField
@@ -200,6 +208,16 @@ func chargeReopenColumn(usage *SegmentResourceUsage, schema *schemapb.Collection
 			return false
 		}
 		mapped := isLoadingDataMmapEnabled(field, options)
+		if field.GetDataType() == schemapb.DataType_Array {
+			layout := &heapArrays
+			if mapped {
+				layout = &mappedArrays
+			}
+			if !layout.add(field) {
+				return false
+			}
+			continue
+		}
 		mmap = mmap || mapped
 		heap = heap || !mapped
 		variable = variable || doubleMemoryDataType(field.GetDataType())
@@ -219,6 +237,9 @@ func chargeReopenColumn(usage *SegmentResourceUsage, schema *schemapb.Collection
 		// Mixed groups can allocate both mmap files and heap storage.
 		if !addPeak(usage, size, 0) || (heap && !addPeak(usage, size, 0)) ||
 			(mmap && !addPeak(usage, 0, size)) || (variable && !addPeak(usage, size, 0)) {
+			return false
+		}
+		if !heapArrays.charge(usage, binlog, false) || !mappedArrays.charge(usage, binlog, true) {
 			return false
 		}
 		if timestamp && (binlog.GetEntriesNum() > math.MaxUint64/8 || !addPeak(usage, uint64(binlog.GetEntriesNum())*8, 0)) {

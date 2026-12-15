@@ -911,6 +911,10 @@ class SegmentLoadInfo {
     [[nodiscard]] bool
     HasManifestColumn(const std::string& column_name) const;
 
+    // Only count the cache retained by a new plan. Never open a manifest here.
+    [[nodiscard]] size_t
+    AdditionalManifestBytes(const SegmentLoadInfo& source) const;
+
     // Reuses manifest column groups when another load info points at the same
     // manifest path.
     void

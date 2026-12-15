@@ -222,13 +222,14 @@ struct PlannedReopen {
     bool executed = false;
 };
 
-// Export physical reads from the very diff that will be applied. Repeated
-// actions are kept separate, including eager/lazy splits of the same group.
+// Export physical reads from the very diff that will be applied.
 std::string
 DescribeReopen(const ReopenSegment::ReopenPlan& plan) {
     using Json = nlohmann::json;
     const auto& diff = plan.diff;
     const auto current = plan.baseline.lock();
+    const auto manifest_bytes =
+        current ? plan.target.AdditionalManifestBytes(*current->load_info) : 0;
     if (!current ||
         current->schema->get_schema_version() !=
             plan.schema->get_schema_version() ||
@@ -238,9 +239,12 @@ DescribeReopen(const ReopenSegment::ReopenPlan& plan) {
         !diff.text_indexes_to_load.empty() ||
         !diff.json_stats_to_load.empty() ||
         !diff.json_stats_to_replace.empty()) {
-        return Json{{"fallback", "schema or derived resources"}}.dump();
+        return Json{{"fallback", "schema or derived resources"},
+                    {"manifestBytes", manifest_bytes}}
+            .dump();
     }
-    Json result{{"indexes", Json::array()},
+    Json result{{"manifestBytes", manifest_bytes},
+                {"indexes", Json::array()},
                 {"binlogs", Json::array()},
                 {"groups", Json::array()}};
     for (const auto* batch :
@@ -260,11 +264,16 @@ DescribeReopen(const ReopenSegment::ReopenPlan& plan) {
             result["binlogs"].push_back(binlog.fieldid());
         }
     }
+    // Lazy projections share a physical group within this target manifest.
+    std::unordered_set<int> emitted_groups;
     for (const auto* batch : {&diff.column_groups_to_load,
                               &diff.column_groups_to_replace,
                               &diff.column_groups_to_lazyload,
                               &diff.column_groups_to_lazyreplace}) {
         for (const auto& [id, _] : *batch) {
+            if (!emitted_groups.insert(id).second) {
+                continue;
+            }
             const auto& group = plan.target.GetColumnGroups()->at(id);
             std::vector<int64_t> fields;
             for (const auto& column : group->columns) {

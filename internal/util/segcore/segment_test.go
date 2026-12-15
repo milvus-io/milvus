@@ -14,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -583,4 +584,45 @@ func TestPlannedSealedReopen(t *testing.T) {
 	require.NoError(t, plan.Execute(ctx))
 	require.Error(t, plan.Execute(ctx))
 	require.Error(t, stale.Execute(ctx))
+}
+
+func TestPlannedReopenManifestMetadata(t *testing.T) {
+	paramtable.Init()
+	dir := t.TempDir()
+	require.NoError(t, initcore.InitLocalArrowFileSystem(dir))
+	params := paramtable.Get()
+	oldType := params.CommonCfg.StorageType.SwapTempValue("local")
+	defer params.CommonCfg.StorageType.SwapTempValue(oldType)
+	oldPath := params.LocalStorageCfg.Path.SwapTempValue(dir)
+	defer params.LocalStorageCfg.Path.SwapTempValue(oldPath)
+
+	schema := &schemapb.CollectionSchema{Name: "reopen_manifest", Fields: []*schemapb.FieldSchema{
+		{FieldID: 0, Name: "RowID", DataType: schemapb.DataType_Int64},
+		{FieldID: 1, Name: "Timestamp", DataType: schemapb.DataType_Int64},
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+	}}
+	collection, err := segcore.CreateCCollection(&segcore.CreateCCollectionRequest{CollectionID: 1, Schema: schema})
+	require.NoError(t, err)
+	defer collection.Release()
+	info := func(name string) *querypb.SegmentLoadInfo {
+		base := filepath.Join(dir, name)
+		// The plan reads the manifest but must not open the data file.
+		manifest, err := packed.CreateManifestForSegment(base, []string{"0", "1", "100"}, "parquet",
+			[]packed.Fragment{{FilePath: filepath.Join(base, "missing.parquet"), EndRow: 1, RowCount: 1}},
+			&indexpb.StorageConfig{StorageType: "local", RootPath: dir})
+		require.NoError(t, err)
+		return &querypb.SegmentLoadInfo{CollectionID: 1, SegmentID: 3, PartitionID: 2, NumOfRows: 1, ManifestPath: manifest, StorageVersion: storage.StorageV3}
+	}
+	segment, err := segcore.CreateCSegment(&segcore.CreateCSegmentRequest{
+		Collection: collection, SegmentID: 3, SegmentType: segcore.SegmentTypeSealed, LoadInfo: info("source"),
+	})
+	require.NoError(t, err)
+	defer segment.Release()
+	plan, err := segment.(segcore.ReopenPlanner).PlanReopen(t.Context(), &segcore.ReopenRequest{Schema: schema, LoadInfo: info("target")})
+	require.NoError(t, err)
+	defer plan.Release()
+	require.Positive(t, plan.Actions.ManifestBytes)
+	require.Empty(t, plan.Actions.Fallback)
+	require.Len(t, plan.Actions.Groups, 1)
+	require.ElementsMatch(t, []int64{0, 1, 100}, plan.Actions.Groups[0])
 }

@@ -158,6 +158,25 @@ func TestReopenSystemGroup(t *testing.T) {
 	check(SegmentLoadingEstimateOptions{MmapScalarField: true}, 160, 64)
 }
 
+func TestReopenV1SystemFieldsStayInMemory(t *testing.T) {
+	logs := []*datapb.FieldBinlog{
+		{FieldID: common.RowIDField, Binlogs: []*datapb.Binlog{{EntriesNum: 4, MemorySize: 32}}},
+		{FieldID: common.TimeStampField, Binlogs: []*datapb.Binlog{{EntriesNum: 4, MemorySize: 32}}},
+		{FieldID: 100, Binlogs: []*datapb.Binlog{{EntriesNum: 4, MemorySize: 32}}},
+	}
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, DataType: schemapb.DataType_Int64}}}
+	opts := SegmentLoadingEstimateOptions{MmapScalarField: true}
+	for _, version := range []int64{storage.StorageV1, 1} {
+		info := &querypb.SegmentLoadInfo{StorageVersion: version, BinlogPaths: logs}
+		actions := ReopenActions{Binlogs: []int64{common.TimeStampField, common.RowIDField, 100}}
+		usage, reason, err := EstimateReopenResource(t.Context(), schema, info, actions, opts, nil)
+		require.NoError(t, err)
+		require.Empty(t, reason)
+		// Two heap system fields, extra timestamps, and one mapped user column.
+		require.Equal(t, SegmentResourceUsage{MemoryBytes: 192, DiskBytes: 32}, usage)
+	}
+}
+
 func TestReopenV1Columns(t *testing.T) {
 	field := &schemapb.FieldSchema{FieldID: 100, DataType: schemapb.DataType_Bool, Nullable: true}
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{field}}
