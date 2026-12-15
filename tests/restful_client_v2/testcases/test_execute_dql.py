@@ -43,7 +43,9 @@ def run_batch(endpoint, token, searches, options=None, **headers):
 
 
 @pytest.fixture(scope="class")
-def search_targets(endpoint, token, request):
+def search_targets(request):
+    endpoint = request.config.getoption("--endpoint")
+    token = request.config.getoption("--token")
     db = gen_unique_str("execute_dql_db")
     shared = gen_unique_str("execute_dql_shared")
     other = gen_unique_str("execute_dql_other")

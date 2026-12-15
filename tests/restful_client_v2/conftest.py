@@ -39,12 +39,12 @@ def pytest_addoption(parser):
     )
 
 
-@pytest.fixture(scope="class")
+@pytest.fixture
 def endpoint(request):
     return request.config.getoption("--endpoint")
 
 
-@pytest.fixture(scope="class")
+@pytest.fixture
 def token(request):
     return request.config.getoption("--token")
 
