@@ -1076,6 +1076,7 @@ TEST_P(TestLazyManifest, StructOffsetsBuiltBeforePublicationAndDoNotReloadRaw) {
         schema->AddDebugArrayField("items[label]", DataType::INT32, true);
     auto score =
         schema->AddDebugArrayField("items[score]", DataType::INT64, true);
+    auto ordinary = schema->AddDebugArrayField("tags", DataType::INT32, true);
     constexpr int64_t rows = 64;
     auto path = UniqueManifestTestPath(std::string("lazy_struct_offsets_") +
                                        (GetParam() ? "varchar" : "int64"));
@@ -1100,10 +1101,14 @@ TEST_P(TestLazyManifest, StructOffsetsBuiltBeforePublicationAndDoNotReloadRaw) {
     sealed->SetLoadInfo(info);
     milvus::OpContext ctx;
     auto plan = sealed->PrepareLoadPlan(&ctx);
+    bool tags_deferred = false;
     for (const auto& [group, ids] : plan->diff.deferred_column_groups) {
+        tags_deferred |=
+            std::find(ids.begin(), ids.end(), ordinary) != ids.end();
         EXPECT_EQ(std::find(ids.begin(), ids.end(), label), ids.end());
         EXPECT_EQ(std::find(ids.begin(), ids.end(), score), ids.end());
     }
+    EXPECT_TRUE(tags_deferred);
     ASSERT_TRUE(sealed->ExecuteLoadPlan(&ctx, *plan));
     auto state = sealed->TestGetPublishedStateSnapshot();
     auto proxy = std::dynamic_pointer_cast<ProxyChunkColumn>(
@@ -1111,6 +1116,10 @@ TEST_P(TestLazyManifest, StructOffsetsBuiltBeforePublicationAndDoNotReloadRaw) {
     ASSERT_NE(proxy, nullptr);
     EXPECT_TRUE(proxy->IsLazy());
     EXPECT_TRUE(proxy->IsMaterialized());
+    auto tags = std::dynamic_pointer_cast<ProxyChunkColumn>(
+        state->runtime->fields.at(ordinary));
+    ASSERT_NE(tags, nullptr);
+    EXPECT_FALSE(tags->IsMaterialized());
     auto entry = state->runtime->struct_element_offsets_map.at(label);
     EXPECT_EQ(entry, state->runtime->struct_element_offsets_map.at(score));
     ASSERT_NE(entry, nullptr);

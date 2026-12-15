@@ -8856,7 +8856,7 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
         diff.interim_indexes_to_build.clear();
     }
     PrepareColumnGroupActions(
-        segment_load_info, diff, schema_snapshot, existing, config);
+        segment_load_info, diff, schema_snapshot, existing);
 
     // Default fills and mark-only fields both affect offsets, so plan before
     // partitioning them. Re-adding a same-name struct invalidates the old table.
@@ -8882,6 +8882,8 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
                    !stale.contains(name);
         });
 
+    PrepareColumnGroupPolicies(
+        segment_load_info, diff, schema_snapshot, config);
     if (diff.fields_to_fill_default.empty()) {
         return;
     }
@@ -8912,8 +8914,7 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupActions(
     const SegmentLoadInfo& segment_load_info,
     LoadDiff& diff,
     const SealedFieldLayoutPtr& schema_snapshot,
-    const LoadDiffInputState& existing,
-    const storage::MmapConfig& config) const {
+    const LoadDiffInputState& existing) const {
     if (diff.load_external_manifest) {
         PrepareExternalColumnGroups(
             segment_load_info, schema_snapshot, existing, diff);
@@ -9026,8 +9027,6 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupActions(
             }
         }
     }
-    PrepareColumnGroupPolicies(
-        segment_load_info, diff, schema_snapshot, config);
 }
 
 void
@@ -9076,11 +9075,12 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupPolicies(
                 diff.load_external_manifest ? external_cold && can_defer : lazy;
             // Building indexes or struct offsets can read even a lazy column.
             if (deferred && std::none_of(ids.begin(), ids.end(), [&](auto id) {
-                    const auto type = (*schema_snapshot)[id].get_data_type();
+                    const auto parent =
+                        GetStructNameForArrayField((*schema_snapshot)[id]);
                     return diff.text_indexes_to_create.contains(id) ||
                            interim_fields.contains(id) ||
-                           type == DataType::ARRAY ||
-                           type == DataType::VECTOR_ARRAY;
+                           (parent &&
+                            diff.struct_offsets_to_build.contains(*parent));
                 })) {
                 diff.deferred_column_groups.emplace(group, ids);
             }
@@ -9184,50 +9184,31 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
                 diff.column_groups_to_lazyreplace;
             const auto& local_formats = diff.column_group_formats;
 
-            // New fields are either eager or lazy, never both (the Vortex
-            // regrouping above keeps each Vortex group in exactly one list),
-            // so one batch opens all of them instead of a second serial round
-            // for lazy fields.
-            if (!column_groups_to_load.empty() ||
-                !column_groups_to_lazyload.empty()) {
-                LoadColumnGroups(column_groups,
-                                 properties,
-                                 column_groups_to_load,
-                                 column_groups_to_lazyload,
-                                 local_formats,
-                                 segment_load_info,
-                                 schema_snapshot,
-                                 op_ctx,
-                                 false,
-                                 committer,
-                                 diff.column_group_policies);
-            }
-            if (!column_groups_to_replace.empty()) {
-                LoadColumnGroups(column_groups,
-                                 properties,
-                                 column_groups_to_replace,
-                                 /*lazy_cg_field_ids=*/{},
-                                 local_formats,
-                                 segment_load_info,
-                                 schema_snapshot,
-                                 op_ctx,
-                                 true,
-                                 committer,
-                                 diff.column_group_policies);
-            }
-            if (!column_groups_to_lazyreplace.empty()) {
-                LoadColumnGroups(column_groups,
-                                 properties,
-                                 /*eager_cg_field_ids=*/{},
-                                 column_groups_to_lazyreplace,
-                                 local_formats,
-                                 segment_load_info,
-                                 schema_snapshot,
-                                 op_ctx,
-                                 true,
-                                 committer,
-                                 diff.column_group_policies);
-            }
+            // The external overload times its entire operation, including
+            // system-field synthesis. Internal loads time each batch here.
+            using Groups = decltype(diff.column_groups_to_load);
+            auto load_batch =
+                [&](const Groups& eager, const Groups& lazy, bool replace) {
+                    if (eager.empty() && lazy.empty()) {
+                        return;
+                    }
+                    milvus::monitor::QueryStageTimer batch_timer(
+                        milvus::monitor::QueryStage::LoadColumnGroupsBatch);
+                    LoadColumnGroups(column_groups,
+                                     properties,
+                                     eager,
+                                     lazy,
+                                     local_formats,
+                                     segment_load_info,
+                                     schema_snapshot,
+                                     op_ctx,
+                                     replace,
+                                     committer,
+                                     diff.column_group_policies);
+                };
+            load_batch(column_groups_to_load, column_groups_to_lazyload, false);
+            load_batch(column_groups_to_replace, {}, true);
+            load_batch({}, column_groups_to_lazyreplace, true);
         }
     }
 
@@ -10356,8 +10337,6 @@ ChunkedSegmentSealedImpl::LoadColumnGroups(
     bool is_replace,
     StagedStateCommitter& committer,
     const ColumnGroupLoadPolicies& policies) {
-    milvus::monitor::QueryStageTimer batch_timer(
-        milvus::monitor::QueryStage::LoadColumnGroupsBatch);
     const auto reader = committer.runtime()->reader;
     std::vector<ManifestLoadTask> tasks;
     const auto task_count =

@@ -2386,8 +2386,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     PrepareColumnGroupActions(const SegmentLoadInfo& info,
                               LoadDiff& diff,
                               const SealedFieldLayoutPtr& fields,
-                              const LoadDiffInputState& existing,
-                              const storage::MmapConfig& config) const;
+                              const LoadDiffInputState& existing) const;
 
     void
     PrepareColumnGroupPolicies(const SegmentLoadInfo& info,
