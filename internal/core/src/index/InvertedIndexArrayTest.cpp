@@ -778,10 +778,12 @@ TEST(InvertedIndexArrayTest, ElementNullableNestedRoundTripAndLegacyCompat) {
     auto fs = storage::InitArrowFileSystem(storage_config);
 
     int64_t build_id = 9300;
-    for (const bool all_null : {false, true}) {
+    enum class Input { Mixed, AllNull, NoElements };
+    for (auto input : {Input::Mixed, Input::AllNull, Input::NoElements}) {
+        const bool all_null = input == Input::AllNull;
         for (const bool enable_mmap : {false, true}) {
-            SCOPED_TRACE(
-                fmt::format("all_null={} mmap={}", all_null, enable_mmap));
+            SCOPED_TRACE(testing::PrintToString(input));
+            SCOPED_TRACE(enable_mmap);
             proto::schema::FieldSchema schema;
             schema.set_fieldid(101);
             schema.set_name("items[scores]");
@@ -799,7 +801,7 @@ TEST(InvertedIndexArrayTest, ElementNullableNestedRoundTripAndLegacyCompat) {
                 ASSERT_TRUE(child->AppendNull().ok());
                 ASSERT_TRUE(child->AppendNull().ok());
                 ASSERT_TRUE(child->AppendNull().ok());
-            } else {
+            } else if (input == Input::Mixed) {
                 ASSERT_TRUE(child->Append(10).ok());
                 ASSERT_TRUE(child->AppendNull().ok());
                 ASSERT_TRUE(child->Append(20).ok());
@@ -824,7 +826,20 @@ TEST(InvertedIndexArrayTest, ElementNullableNestedRoundTripAndLegacyCompat) {
                 false,
                 true,
                 true);
-            idx->BuildWithFieldData({fd});
+            if (input == Input::NoElements) {
+                // [] and a null parent both contribute zero elements.
+                try {
+                    idx->BuildWithFieldData({fd});
+                    FAIL() << "built an inverted index with no elements";
+                } catch (const SegcoreError& e) {
+                    EXPECT_EQ(e.get_error_code(), DataIsEmpty);
+                }
+                ++build_id;
+                continue;
+            }
+            // A null parent at the end of one batch consumes no slot.
+            // The next batch continues at element id 3.
+            idx->BuildWithFieldData({fd, fd});
             auto files = idx->UploadUnified({})->GetIndexFiles();
 
             ctx.set_for_loading_index(true);
@@ -844,15 +859,15 @@ TEST(InvertedIndexArrayTest, ElementNullableNestedRoundTripAndLegacyCompat) {
             loaded->LoadUnified(cfg);
 
             EXPECT_TRUE(loaded->IsNestedIndex());
-            EXPECT_EQ(loaded->Count(), 3);
+            ASSERT_EQ(loaded->Count(), 6);
             const auto is_null = loaded->IsNull();
             const int64_t k10 = 10;
             const auto eq = loaded->In(1, &k10);
             const auto neq = loaded->NotIn(1, &k10);
-            for (size_t i = 0; i < 3; ++i) {
-                EXPECT_EQ(bool(is_null[i]), all_null || i == 1) << i;
-                EXPECT_EQ(bool(eq[i]), !all_null && i == 0) << i;
-                EXPECT_EQ(bool(neq[i]), !all_null && i == 2) << i;
+            for (size_t i = 0; i < 6; ++i) {
+                EXPECT_EQ(bool(is_null[i]), all_null || i % 3 == 1) << i;
+                EXPECT_EQ(bool(eq[i]), !all_null && i % 3 == 0) << i;
+                EXPECT_EQ(bool(neq[i]), !all_null && i % 3 == 2) << i;
             }
             ++build_id;
         }

@@ -1827,6 +1827,36 @@ MakeStringArrayFieldData(const std::vector<ScalarFieldProto>& scalar_arrays) {
 
 }  // namespace
 
+TEST(BitmapIndexArrayNestedTest, HybridElementNullableCountsOnlyValidKeys) {
+    const auto root = fmt::format("{}/hybrid_nullable_keys", TestLocalPath);
+    auto cleanup =
+        folly::makeGuard([&] { boost::filesystem::remove_all(root); });
+    auto ctx =
+        MakeNestedCtx(root, proto::schema::DataType::VarChar, false, 3142);
+    ctx.fieldDataMeta.field_schema.set_element_nullable(true);
+
+    // A null with a distinct backing value must not cross the threshold.
+    for (bool last_valid : {false, true}) {
+        ScalarFieldProto row;
+        for (int i = 0; i < DEFAULT_HYBRID_INDEX_BITMAP_CARDINALITY_LIMIT;
+             ++i) {
+            row.mutable_string_data()->add_data(std::to_string(i));
+            row.add_valid_data(
+                last_valid ||
+                i + 1 < DEFAULT_HYBRID_INDEX_BITMAP_CARDINALITY_LIMIT);
+        }
+        milvus::Array array(row, true);
+        auto data =
+            storage::CreateFieldData(DataType::ARRAY, DataType::NONE, false);
+        data->FillFieldData(&array, 1);
+        TestHybridScalarIndexString hybrid(7, ctx, true);
+        hybrid.scalar_index_version_ = kNestedHybridStlSortMinVersion;
+        EXPECT_EQ(
+            hybrid.SelectIndexBuildTypePublic({data}),
+            last_valid ? ScalarIndexType::STLSORT : ScalarIndexType::BITMAP);
+    }
+}
+
 // Nested (struct sub-field) HYBRID indexes flatten scalar elements, so the
 // sort index can serve high-cardinality data: STL_SORT must replace INVERTED
 // once distinct values reach the bitmap cardinality limit (default 100) AND
@@ -2695,6 +2725,49 @@ TEST(BitmapIndexArrayNestedTest, ElementNullableNativeListRoundTripAndAllNull) {
             for (const bool enable_mmap : {false, true}) {
                 run_case(parent_nullable, all_null, enable_mmap, bid++);
             }
+        }
+    }
+}
+
+TEST(BitmapIndexArrayNestedTest, RejectEmptyPayloadWithNonzeroCardinality) {
+    storage::StorageConfig config;
+    config.storage_type = "local";
+    config.root_path = TestRemotePath;
+    auto cm = storage::CreateChunkManager(config);
+    auto fs = storage::InitArrowFileSystem(config);
+    proto::schema::FieldSchema schema;
+    schema.set_name("items[scores]");
+    schema.set_data_type(proto::schema::DataType::Array);
+    schema.set_element_type(proto::schema::DataType::Int64);
+    schema.set_element_nullable(true);
+    storage::FileManagerContext ctx(
+        storage::FieldDataMeta{1, 2, 3, 101, schema},
+        storage::IndexMeta{3, 101, 9580, 1},
+        cm,
+        fs);
+    storage::MemFileManagerImpl fm(ctx);
+    auto writer = fm.CreateIndexEntryWriterUnified("empty_bitmap.v3");
+    writer->PutMeta(BITMAP_INDEX_LENGTH,
+                    DEFAULT_BITMAP_INDEX_BUILD_MODE_BOUND + 1);
+    writer->PutMeta(BITMAP_INDEX_NUM_ROWS, 1000);
+    writer->PutMeta("is_nested", true);
+    writer->WriteEntry(BITMAP_INDEX_DATA, "", 0);
+    writer->Finish();
+    const auto path = fm.GetRemoteIndexObjectPrefix() + "/empty_bitmap.v3";
+    auto cleanup = folly::makeGuard([&] { cm->Remove(path); });
+    auto input = fm.OpenInputStream(path);
+    auto reader = storage::IndexEntryReader::Open(input, input->Size());
+    for (bool mmap : {false, true}) {
+        Config load;
+        if (mmap) {
+            load[MMAP_FILE_PATH] = fmt::format("{}/bad_bitmap", TestLocalPath);
+        }
+        index::BitmapIndex<int64_t> idx(ctx, true);
+        try {
+            idx.LoadEntries(*reader, load);
+            FAIL() << "accepted empty bitmap payload";
+        } catch (const SegcoreError& e) {
+            EXPECT_EQ(e.get_error_code(), DataFormatBroken);
         }
     }
 }

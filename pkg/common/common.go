@@ -140,10 +140,8 @@ const (
 	// Scalar index engine version 6:
 	// - Scalar indexes (BITMAP, INVERTED, STL_SORT, HYBRID) on
 	//   element_nullable=true StructArray scalar sub-fields.
-	//   An older QueryNode or IndexNode would ignore element-level validity or
-	//   fail to propagate ELEMENT_NULLABLE on ARRAY fields, so creation is
-	//   gated on the whole cluster reporting >= 6
-	//   (see MinScalarIndexVersionForElementNullable).
+	//   Creation, restore and build dispatch require a resolved scalar version
+	//   >= 6. Upgrade build workers before QueryNodes.
 	MinimalScalarIndexEngineVersion = int32(0)
 	CurrentScalarIndexEngineVersion = int32(6)
 	MaximumScalarIndexEngineVersion = int32(6)

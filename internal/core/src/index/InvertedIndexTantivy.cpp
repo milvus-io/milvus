@@ -33,13 +33,12 @@
 #include "boost/filesystem/path.hpp"
 #include "boost/iterator/iterator_facade.hpp"
 #include "common/Array.h"
-#include "common/ArrayValue.h"
-#include "common/FieldData.h"
 #include "common/FieldDataInterface.h"
 #include "common/Slice.h"
 #include "common/Tracer.h"
 #include "folly/SharedMutex.h"
 #include "glog/logging.h"
+#include "index/ArrayIndexElements.h"
 #include "index/InvertedIndexTantivy.h"
 #include "index/InvertedIndexUtil.h"
 #include "index/Utils.h"
@@ -827,7 +826,34 @@ InvertedIndexTantivy<T>::BuildWithFieldData(
         }
 
         case proto::schema::DataType::Array: {
-            if (is_nested_index_) {
+            if (is_nested_index_ && element_nullable_) {
+                if constexpr (std::is_same_v<T, uint64_t>) {
+                    ThrowInfo(Unsupported,
+                              "unsupported unsigned ARRAY element");
+                } else {
+                    if (CountNestedElements(field_datas) == 0) {
+                        ThrowInfo(DataIsEmpty,
+                                  "nested inverted index has no elements");
+                    }
+                    VisitArrayElements<T>(
+                        field_datas, [&](int64_t id, const T* value) {
+                            if (!value) {
+                                null_offset_.push_back(id);
+                            }
+                            // Empty documents keep Tantivy doc ids aligned with null slots.
+                            if (inverted_index_single_segment_) {
+                                wrapper_
+                                    ->add_array_data_by_single_segment_writer(
+                                        value, value ? 1 : 0);
+                            } else if (value) {
+                                wrapper_->add_data(value, 1, id);
+                            } else {
+                                wrapper_->add_array_data(value, 0, id);
+                            }
+                            return true;
+                        });
+                }
+            } else if (is_nested_index_) {
                 build_index_for_array_nested(field_datas);
             } else {
                 build_index_for_array(field_datas);
@@ -918,90 +944,33 @@ template <typename T>
 void
 InvertedIndexTantivy<T>::build_index_for_array_nested(
     const std::vector<std::shared_ptr<FieldDataBase>>& field_datas) {
-    if constexpr (std::is_same_v<T, uint64_t>) {
-        ThrowInfo(Unsupported,
-                  "uint64_t is not supported as ARRAY element type");
-    } else {
-        using ElementType =
-            std::conditional_t<std::is_same<T, int8_t>::value ||
-                                   std::is_same<T, int16_t>::value,
-                               int32_t,
-                               T>;
+    using ElementType = std::conditional_t<std::is_same<T, int8_t>::value ||
+                                               std::is_same<T, int16_t>::value,
+                                           int32_t,
+                                           T>;
 
-        auto add_elem_doc =
-            [&](const ElementType* val_ptr, size_t len, int64_t off) {
-                if (!inverted_index_single_segment_) {
-                    wrapper_->template add_array_data<ElementType>(
-                        val_ptr, len, off);
-                } else {
-                    wrapper_->template add_array_data_by_single_segment_writer<
-                        ElementType>(val_ptr, len);
+    int64_t offset = 0;
+    int64_t row_offset = 0;
+    for (const auto& data : field_datas) {
+        auto n = data->get_num_rows();
+        for (int64_t i = 0; i < n; i++, row_offset++) {
+            if (!data->is_valid(i)) {
+                if (schema_.nullable()) {
+                    null_offset_.push_back(row_offset);
                 }
-            };
-
-        int64_t offset = 0;
-        int64_t row_offset = 0;
-        for (const auto& data : field_datas) {
-            const bool native = dynamic_cast<const FieldData<ArrayValue>*>(
-                                    data.get()) != nullptr;
-            auto n = data->get_num_rows();
-            for (int64_t i = 0; i < n; i++, row_offset++) {
-                if (!data->is_valid(i)) {
-                    if (schema_.nullable() && !element_nullable_ && !native) {
-                        // Legacy non-element-nullable nested compatibility:
-                        // record null row offset, no elements to add.
-                        null_offset_.push_back(row_offset);
-                    }
-                    continue;
-                }
-                if (native) {
-                    const auto& value =
-                        *static_cast<const ArrayValue*>(data->RawValue(i));
-                    if (value.is_null()) {
-                        continue;
-                    }
-                    const auto view = value.View();
-                    const auto length = static_cast<int64_t>(view.size());
-                    CheckNestedIndexElementCount(offset + length,
-                                                 "InvertedIndexTantivy");
-                    for (size_t j = 0; j < view.size(); j++) {
-                        if (view.is_valid(j)) {
-                            auto val = static_cast<ElementType>(
-                                view.template get_data_unchecked<T>(j));
-                            add_elem_doc(&val, 1, offset++);
-                        } else {
-                            null_offset_.push_back(offset);
-                            add_elem_doc(nullptr, 0, offset++);
-                        }
-                    }
-                } else {
-                    // RawValue maps logical->physical so compact nullable array
-                    // FieldData is read correctly (Data()[i] would overrun).
-                    auto* array =
-                        reinterpret_cast<const Array*>(data->RawValue(i));
-                    auto length = array->length();
-                    CheckNestedIndexElementCount(offset + length,
-                                                 "InvertedIndexTantivy");
-                    if (element_nullable_) {
-                        for (int64_t j = 0; j < length; j++) {
-                            if (array->is_element_valid(j)) {
-                                auto val = static_cast<ElementType>(
-                                    array->get_data_unchecked<T>(j));
-                                add_elem_doc(&val, 1, offset++);
-                            } else {
-                                null_offset_.push_back(offset);
-                                add_elem_doc(nullptr, 0, offset++);
-                            }
-                        }
-                    } else {
-                        wrapper_->template add_data<ElementType>(
-                            reinterpret_cast<const ElementType*>(array->data()),
-                            length,
-                            offset);
-                        offset += length;
-                    }
-                }
+                continue;
             }
+            // RawValue maps logical->physical so compact nullable array
+            // FieldData is read correctly (Data()[i] would overrun).
+            auto* array = reinterpret_cast<const Array*>(data->RawValue(i));
+            auto length = array->length();
+            CheckNestedIndexElementCount(offset + length,
+                                         "InvertedIndexTantivy");
+            wrapper_->template add_data<ElementType>(
+                reinterpret_cast<const ElementType*>(array->data()),
+                length,
+                offset);
+            offset += length;
         }
     }
 }
@@ -1010,85 +979,34 @@ template <>
 void
 InvertedIndexTantivy<std::string>::build_index_for_array_nested(
     const std::vector<std::shared_ptr<FieldDataBase>>& field_datas) {
-    auto add_str_doc =
-        [&](const std::string* val_ptr, size_t len, int64_t off) {
-            if (!inverted_index_single_segment_) {
-                wrapper_->add_array_data(val_ptr, len, off);
-            } else {
-                wrapper_->add_array_data_by_single_segment_writer(val_ptr, len);
-            }
-        };
-
     int64_t offset = 0;
     int64_t row_offset = 0;
     std::vector<std::string> output;
     for (const auto& data : field_datas) {
-        const bool native =
-            dynamic_cast<const FieldData<ArrayValue>*>(data.get()) != nullptr;
         auto n = data->get_num_rows();
         for (int64_t i = 0; i < n; i++, row_offset++) {
             if (!data->is_valid(i)) {
-                if (schema_.nullable() && !element_nullable_ && !native) {
-                    // Legacy non-element-nullable nested compatibility:
-                    // record null row offset, no elements to add.
+                if (schema_.nullable()) {
                     null_offset_.push_back(row_offset);
                 }
                 continue;
             }
-            if (native) {
-                const auto& value =
-                    *static_cast<const ArrayValue*>(data->RawValue(i));
-                if (value.is_null()) {
-                    continue;
-                }
-                const auto view = value.View();
-                const auto length = static_cast<int64_t>(view.size());
-                CheckNestedIndexElementCount(offset + length,
-                                             "InvertedIndexTantivy");
-                for (size_t j = 0; j < view.size(); j++) {
-                    if (view.is_valid(j)) {
-                        std::string s(
-                            view.get_data_unchecked<std::string_view>(j));
-                        add_str_doc(&s, 1, offset++);
-                    } else {
-                        null_offset_.push_back(offset);
-                        const std::string* empty = nullptr;
-                        add_str_doc(empty, 0, offset++);
-                    }
-                }
-            } else {
-                // RawValue maps logical->physical so compact nullable array
-                // FieldData is read correctly (Data()[i] would overrun).
-                auto* array = reinterpret_cast<const Array*>(data->RawValue(i));
-                Assert(IsStringDataType(array->get_element_type()));
-                Assert(IsStringDataType(
-                    static_cast<DataType>(schema_.element_type())));
+            // RawValue maps logical->physical so compact nullable array
+            // FieldData is read correctly (Data()[i] would overrun).
+            auto* array = reinterpret_cast<const Array*>(data->RawValue(i));
+            Assert(IsStringDataType(array->get_element_type()));
+            Assert(IsStringDataType(
+                static_cast<DataType>(schema_.element_type())));
 
-                auto length = array->length();
-                CheckNestedIndexElementCount(offset + length,
-                                             "InvertedIndexTantivy");
-                if (element_nullable_) {
-                    for (int64_t j = 0; j < length; j++) {
-                        if (array->is_element_valid(j)) {
-                            std::string s =
-                                array->get_data_unchecked<std::string>(j);
-                            add_str_doc(&s, 1, offset++);
-                        } else {
-                            null_offset_.push_back(offset);
-                            const std::string* empty = nullptr;
-                            add_str_doc(empty, 0, offset++);
-                        }
-                    }
-                } else {
-                    output.clear();
-                    for (int64_t j = 0; j < length; j++) {
-                        output.push_back(
-                            array->get_data_unchecked<std::string>(j));
-                    }
-                    wrapper_->add_data(output.data(), length, offset);
-                    offset += length;
-                }
+            output.clear();
+            auto length = array->length();
+            CheckNestedIndexElementCount(offset + length,
+                                         "InvertedIndexTantivy");
+            for (int64_t j = 0; j < length; j++) {
+                output.push_back(array->get_data_unchecked<std::string>(j));
             }
+            wrapper_->add_data(output.data(), length, offset);
+            offset += length;
         }
     }
 }

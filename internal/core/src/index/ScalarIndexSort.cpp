@@ -31,10 +31,8 @@
 #include "Meta.h"
 #include "bitset/bitset.h"
 #include "common/Array.h"
-#include "common/ArrayValue.h"
 #include "common/EasyAssert.h"
 #include "common/FastMem.h"
-#include "common/FieldData.h"
 #include "common/FieldDataInterface.h"
 #include "common/File.h"
 #include "common/Slice.h"
@@ -42,6 +40,7 @@
 #include "common/Types.h"
 #include "fmt/core.h"
 #include "glog/logging.h"
+#include "index/ArrayIndexElements.h"
 #include "index/ScalarIndex.h"
 #include "index/ScalarIndexSort.h"
 #include "index/Utils.h"
@@ -203,77 +202,19 @@ template <typename T>
 void
 ScalarIndexSort<T>::BuildWithArrayDataNested(
     const std::vector<FieldDataPtr>& datas) {
-    // calculate total_num_rows_ (including NULL elements so element coordinates stay aligned)
-    for (const auto& data : datas) {
-        const bool native =
-            dynamic_cast<const FieldData<ArrayValue>*>(data.get()) != nullptr;
-        auto n = data->get_num_rows();
-        for (int64_t i = 0; i < n; i++) {
-            if (!data->is_valid(i)) {
-                continue;
-            }
-            if (native) {
-                const auto& value =
-                    *static_cast<const ArrayValue*>(data->RawValue(i));
-                if (value.is_null()) {
-                    continue;
-                }
-                total_num_rows_ += value.View().size();
-            } else {
-                // RawValue maps logical->physical so compact nullable array
-                // FieldData is read correctly (Data()[i] would overrun).
-                total_num_rows_ +=
-                    reinterpret_cast<const Array*>(data->RawValue(i))->length();
-            }
-        }
-    }
-
+    total_num_rows_ = CountNestedElements(datas);
     if (total_num_rows_ == 0) {
-        ThrowInfo(DataIsEmpty, "ScalarIndexSort cannot build null values!");
+        ThrowInfo(DataIsEmpty, "nested sort index has no elements");
     }
-    // IndexStructure::idx_ and idx_to_offsets_ hold element ids as int32.
-    CheckNestedIndexElementCount(total_num_rows_, "ScalarIndexSort");
-
     data_.reserve(total_num_rows_);
     valid_bitset_ = TargetBitmap(total_num_rows_, false);
-    int64_t offset = 0;
-    for (const auto& data : datas) {
-        const bool native =
-            dynamic_cast<const FieldData<ArrayValue>*>(data.get()) != nullptr;
-        auto n = data->get_num_rows();
-        for (int64_t i = 0; i < n; i++) {
-            if (!data->is_valid(i)) {
-                continue;
-            }
-            if (native) {
-                const auto& value =
-                    *static_cast<const ArrayValue*>(data->RawValue(i));
-                if (value.is_null()) {
-                    continue;
-                }
-                const auto view = value.View();
-                for (size_t j = 0; j < view.size(); j++) {
-                    if (view.is_valid(j)) {
-                        data_.emplace_back(IndexStructure(
-                            view.template get_data_unchecked<T>(j), offset));
-                        valid_bitset_.set(offset);
-                    }
-                    offset++;
-                }
-            } else {
-                auto* array = reinterpret_cast<const Array*>(data->RawValue(i));
-                auto length = array->length();
-                for (int64_t j = 0; j < length; j++) {
-                    if (array->is_element_valid(j)) {
-                        data_.emplace_back(IndexStructure(
-                            array->get_data_unchecked<T>(j), offset));
-                        valid_bitset_.set(offset);
-                    }
-                    offset++;
-                }
-            }
+    VisitArrayElements<T>(datas, [&](int64_t id, const T* value) {
+        if (value) {
+            data_.emplace_back(IndexStructure(*value, id));
+            valid_bitset_.set(id);
         }
-    }
+        return true;
+    });
     std::sort(data_.begin(), data_.end());
     idx_to_offsets_.assign(total_num_rows_, -1);
     for (size_t i = 0; i < data_.size(); ++i) {

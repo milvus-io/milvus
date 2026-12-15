@@ -34,6 +34,7 @@
 #include "common/Schema.h"
 #include "common/FieldDataInterface.h"
 #include "common/Types.h"
+#include "common/Utils.h"
 #include "glog/logging.h"
 #include "index/Utils.h"
 #include "knowhere/binaryset.h"
@@ -288,6 +289,18 @@ MemFileManagerImpl::CountMissingStructTextElements(const Config& config) {
     return total_elements;
 }
 
+static MissingFieldPolicy
+IndexMissingFieldPolicy(const proto::schema::FieldSchema& field,
+                        const Config& config) {
+    if (field.data_type() == proto::schema::DataType::Array &&
+        field.element_nullable() && IsStructSubField(field.name()) &&
+        !index::GetValueFromConfig<bool>(config, "is_text_match")
+             .value_or(false)) {
+        return MissingFieldPolicy::SkipIndex;
+    }
+    return MissingFieldPolicy::ReturnEmpty;
+}
+
 std::vector<FieldDataPtr>
 MemFileManagerImpl::cache_raw_data_to_memory_internal(
     const Config& config,
@@ -296,6 +309,11 @@ MemFileManagerImpl::cache_raw_data_to_memory_internal(
         config, INSERT_FILES_KEY);
     AssertInfo(insert_files.has_value(),
                "insert file paths is empty when build index");
+    const auto& field = field_meta_.field_schema;
+    if (insert_files->empty() && IndexMissingFieldPolicy(field, config) ==
+                                     MissingFieldPolicy::SkipIndex) {
+        ThrowInfo(DataIsEmpty, "field {} has no insert files", field.fieldid());
+    }
     auto& remote_files = insert_files.value();
     SortByPath(remote_files);
 
@@ -352,6 +370,11 @@ MemFileManagerImpl::cache_raw_data_to_memory_storage_v2(
     AssertInfo(segment_insert_files.has_value() || manifest.has_value(),
                "[StorageV2] insert file paths and manifest for storage v2 is "
                "empty when build index");
+    const auto& field = field_meta_.field_schema;
+    const bool is_text_match =
+        index::GetValueFromConfig<bool>(config, "is_text_match")
+            .value_or(false);
+    const auto missing_policy = IndexMissingFieldPolicy(field, config);
     // use manifest file for storage v2
     auto manifest_path_str = manifest.value_or("");
     if (manifest_path_str != "") {
@@ -360,9 +383,6 @@ MemFileManagerImpl::cache_raw_data_to_memory_storage_v2(
                    "with manifest");
         auto storage_column_mapping =
             GetStorageColumnMapping(field_meta_.field_id);
-        auto is_text_match =
-            index::GetValueFromConfig<bool>(config, "is_text_match")
-                .value_or(false);
         auto is_external_field =
             storage_column_mapping.has_value()
                 ? storage_column_mapping->is_external_column
@@ -379,7 +399,8 @@ MemFileManagerImpl::cache_raw_data_to_memory_storage_v2(
                                          dim,
                                          element_type,
                                          storage_column_mapping,
-                                         array_type);
+                                         array_type,
+                                         missing_policy);
     }
 
     auto& remote_files = segment_insert_files.value();
@@ -392,7 +413,8 @@ MemFileManagerImpl::cache_raw_data_to_memory_storage_v2(
                                                   element_type.value(),
                                                   dim,
                                                   fs_,
-                                                  array_type);
+                                                  array_type,
+                                                  missing_policy);
     // field data list could differ for storage v2 group list
     return field_datas;
 }

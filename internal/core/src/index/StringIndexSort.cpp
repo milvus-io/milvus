@@ -33,9 +33,7 @@
 #include "bitset/bitset.h"
 #include "bitset/detail/element_vectorized.h"
 #include "common/Array.h"
-#include "common/ArrayValue.h"
 #include "common/EasyAssert.h"
-#include "common/FieldData.h"
 #include "common/FieldDataInterface.h"
 #include "common/RegexQuery.h"
 #include "common/Slice.h"
@@ -44,6 +42,7 @@
 #include "fmt/core.h"
 #include "folly/small_vector.h"
 #include "glog/logging.h"
+#include "index/ArrayIndexElements.h"
 #include "index/Meta.h"
 #include "index/Utils.h"
 #include "knowhere/binaryset.h"
@@ -430,28 +429,7 @@ StringIndexSort::BuildWithFieldData(
     // Calculate total number of rows
     total_num_rows_ = 0;
     if (is_nested_index_) {
-        for (const auto& data : field_datas) {
-            const bool native = dynamic_cast<const FieldData<ArrayValue>*>(
-                                    data.get()) != nullptr;
-            auto n = data->get_num_rows();
-            for (int64_t i = 0; i < n; i++) {
-                if (data->is_valid(i)) {
-                    if (native) {
-                        const auto& value =
-                            *static_cast<const ArrayValue*>(data->RawValue(i));
-                        if (!value.is_null()) {
-                            total_num_rows_ += value.View().size();
-                        }
-                    } else {
-                        // RawValue maps logical->physical so compact nullable array
-                        // FieldData is read correctly (Data()[i] would overrun).
-                        total_num_rows_ +=
-                            reinterpret_cast<const Array*>(data->RawValue(i))
-                                ->length();
-                    }
-                }
-            }
-        }
+        total_num_rows_ = CountNestedElements(field_datas);
     } else {
         for (const auto& data : field_datas) {
             total_num_rows_ += data->get_num_rows();
@@ -460,9 +438,6 @@ StringIndexSort::BuildWithFieldData(
 
     if (total_num_rows_ == 0) {
         ThrowInfo(DataIsEmpty, "StringIndexSort cannot build null values!");
-    }
-    if (is_nested_index_) {
-        CheckNestedIndexElementCount(total_num_rows_, "StringIndexSort");
     }
     CheckRowCount(total_num_rows_);
 
@@ -1059,44 +1034,14 @@ StringIndexSortMemoryImpl::BuildFromArrayDataNested(
     // Use map to collect unique values and their posting lists
     // std::map is sorted
     std::map<std::string, PostingList> map;
-    size_t element_id = 0;
-    for (const auto& field_data : field_datas) {
-        const bool native = dynamic_cast<const FieldData<ArrayValue>*>(
-                                field_data.get()) != nullptr;
-        auto n = field_data->get_num_rows();
-        for (int64_t i = 0; i < n; i++) {
-            if (!field_data->is_valid(i)) {
-                continue;
+    VisitArrayElements<std::string>(
+        field_datas, [&](int64_t id, const std::string* value) {
+            if (value) {
+                map[*value].push_back(static_cast<int32_t>(id));
+                valid_bitset.set(id);
             }
-            if (native) {
-                const auto& value =
-                    *static_cast<const ArrayValue*>(field_data->RawValue(i));
-                if (value.is_null()) {
-                    continue;
-                }
-                const auto view = value.View();
-                for (size_t j = 0; j < view.size(); j++) {
-                    if (view.is_valid(j)) {
-                        map[view.get_data_unchecked<std::string>(j)].push_back(
-                            static_cast<int32_t>(element_id));
-                        valid_bitset.set(element_id);
-                    }
-                    element_id++;
-                }
-            } else {
-                auto* array =
-                    reinterpret_cast<const Array*>(field_data->RawValue(i));
-                for (int64_t j = 0; j < array->length(); j++) {
-                    if (array->is_element_valid(j)) {
-                        auto value = array->get_data_unchecked<std::string>(j);
-                        map[value].push_back(static_cast<int32_t>(element_id));
-                        valid_bitset.set(element_id);
-                    }
-                    element_id++;
-                }
-            }
-        }
-    }
+            return true;
+        });
     BuildFromMap(std::move(map), total_num_rows, idx_to_offsets);
 }
 
