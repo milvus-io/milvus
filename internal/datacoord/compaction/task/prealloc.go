@@ -22,6 +22,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -66,40 +67,70 @@ func PreAllocateBinlogIDs(allocator allocator.Allocator, segmentInfos []*meta.Se
 	return &datapb.IDRange{Begin: begin, End: end}, err
 }
 
-// PreAllocateL0BinlogIDs bounds streaming fan-out by one output per input
-// physical row per target. UPDATE EntriesNum counts shared-assignment records,
-// not affected PKs. Empty legacy metadata retains at least one ID per file.
-func PreAllocateL0BinlogIDs(alloc allocator.Allocator, sources []*meta.SegmentInfo, targets int) (*datapb.IDRange, error) {
-	var rows int64
+// PreAllocateL0BinlogIDs assumes every in-scope PK hits. Each target flushes
+// DELETE and UPDATE independently at the plan's uncompressed byte threshold.
+func PreAllocateL0BinlogIDs(alloc allocator.Allocator, sources, targets []*meta.SegmentInfo, limit uint64) (*datapb.IDRange, error) {
+	if limit == 0 {
+		return nil, merr.WrapErrServiceInternalMsg("invalid L0 binlog size threshold")
+	}
+	type deltaBytes struct {
+		deletes, updates uint64
+	}
+	byPartition := make(map[int64]deltaBytes)
+	var total uint64
 	for _, source := range sources {
-		var sourceRows int64
+		part := source.GetPartitionID()
+		size := byPartition[part]
+		add := func(bytes int64, update bool) error {
+			if bytes < 0 || uint64(bytes) > math.MaxInt64-total {
+				return merr.WrapErrDataIntegrityMsg("invalid L0 delta size for segment %d", source.GetID())
+			}
+			total += uint64(bytes)
+			if update {
+				size.updates += uint64(bytes)
+			} else {
+				size.deletes += uint64(bytes)
+			}
+			return nil
+		}
 		for _, field := range source.GetDeltalogs() {
-			for _, binlog := range field.GetBinlogs() {
-				n := max(int64(1), binlog.GetEntriesNum())
-				if n > math.MaxUint32-sourceRows {
-					return nil, merr.WrapErrServiceInternalMsg("L0 output ID reservation exceeds allocator capacity")
+			for _, file := range field.GetBinlogs() {
+				// The L0 writer records DeleteData.Size or the original UPDATE
+				// blocks' protobuf size. Older logs may only have a log size.
+				n := file.GetMemorySize()
+				if n == 0 {
+					n = max(file.GetLogSize(), 1)
 				}
-				sourceRows += n
+				if err := add(n, file.GetUpdateKeys() > 0); err != nil {
+					return nil, err
+				}
 			}
 		}
-		// Reopened V3 L0 segments carry their counts in Stats, not FieldBinlogs.
-		if len(source.GetDeltalogs()) == 0 {
-			stats := source.EnsureStats()
-			sourceRows = max(sourceRows, stats.GetDeleteNumRows())
-			if stats.GetUpdateNumRows() > math.MaxUint32-sourceRows {
-				return nil, merr.WrapErrServiceInternalMsg("L0 output ID reservation exceeds allocator capacity")
+		if len(source.GetDeltalogs()) == 0 && source.GetManifestPath() != "" {
+			// Legacy manifest-only L0s contain deletes.
+			if err := add(max(source.EnsureStats().GetDeltaBinlogSize(), 1), false); err != nil {
+				return nil, err
 			}
-			sourceRows += stats.GetUpdateNumRows()
 		}
-		if sourceRows > math.MaxUint32-rows {
+		byPartition[part] = size
+	}
+	files := func(bytes uint64) uint64 {
+		if bytes == 0 {
+			return 0
+		}
+		return 1 + (bytes-1)/limit
+	}
+	all := byPartition[common.AllPartitionsID]
+	var ids uint64
+	for _, target := range targets {
+		private := byPartition[target.GetPartitionID()]
+		n := files(all.deletes+private.deletes) + files(all.updates+private.updates)
+		// Allow headroom for differences between input and decoded sizes.
+		if n > (math.MaxUint32-ids)/2 {
 			return nil, merr.WrapErrServiceInternalMsg("L0 output ID reservation exceeds allocator capacity")
 		}
-		rows += sourceRows
+		ids += 2 * n
 	}
-	rows = max(int64(1), rows)
-	if targets <= 0 || int64(targets) > math.MaxUint32/rows {
-		return nil, merr.WrapErrServiceInternalMsg("invalid L0 output ID reservation for %d targets", targets)
-	}
-	begin, end, err := alloc.AllocN(rows * int64(targets))
+	begin, end, err := alloc.AllocN(int64(ids))
 	return &datapb.IDRange{Begin: begin, End: end}, err
 }

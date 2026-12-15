@@ -163,6 +163,8 @@ func Decode(l Layout, record arrow.Record) ([]Row, error) {
 				values[j-begin] = strings.Clone(data.Value(int(j)))
 			}
 			pk.IdField = &schemapb.IDs_StrId{StrId: &schemapb.StringArray{Data: values}}
+		default:
+			return nil, merr.WrapErrDataIntegrityMsg("unsupported UPDATE PK array %T", data)
 		}
 		row := Row{TimeTick: uint64(ts.Value(i)), Operation: Update, PrimaryKeys: pk}
 		for j, f := range l.Fields {
@@ -207,9 +209,10 @@ func readLiteral(values arrow.Array, i int, f Field) (*schemapb.UpdateLiteral, e
 		field := m.Descriptor().Fields().ByName(name)
 		arrayMessage := m.Mutable(field).Message()
 		out := arrayMessage.Mutable(arrayMessage.Descriptor().Fields().ByName("data")).List()
+		nullable := f.ElementNullable == nil || *f.ElementNullable
 		for j := start; j < end; j++ {
 			if data.IsNull(int(j)) {
-				if f.ElementNullable != nil && !*f.ElementNullable {
+				if !nullable {
 					return nil, merr.WrapErrDataIntegrityMsg("NULL in required UPDATE array field %d", f.ID)
 				}
 				out.Append(out.NewElement())
@@ -220,7 +223,7 @@ func readLiteral(values arrow.Array, i int, f Field) (*schemapb.UpdateLiteral, e
 				}
 				out.Append(v)
 			}
-			if data.NullN() > 0 {
+			if nullable {
 				scalar.ValidData = append(scalar.ValidData, !data.IsNull(int(j)))
 			}
 		}

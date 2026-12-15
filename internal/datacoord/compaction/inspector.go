@@ -294,7 +294,7 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 			}
 			scopes := l0Scopes[t.GetTaskProto().GetChannel()]
 			part := t.GetTaskProto().GetPartitionID()
-			if len(scopes) != 0 && (part == common.AllPartitionsID || part == 0 || scopes.Contain(part) || scopes.Contain(common.AllPartitionsID) || scopes.Contain(0)) {
+			if len(scopes) != 0 && (part == common.AllPartitionsID || scopes.Contain(part) || scopes.Contain(common.AllPartitionsID)) {
 				excluded = append(excluded, t)
 				continue
 			}
@@ -626,6 +626,9 @@ func (c *Inspector) newCompactionTask(t *datapb.CompactionTask) (ctask.Compactio
 	case datapb.CompactionType_MixCompaction, datapb.CompactionType_SortCompaction:
 		task = ctask.NewMixCompactionTask(t, c.allocator, c.meta, c.compactionTaskMeta, c.ievm)
 	case datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_RestoreLevel0DeleteCompaction:
+		if part := t.GetPartitionID(); part != common.AllPartitionsID && part <= 0 {
+			return nil, merr.WrapErrIllegalCompactionPlanMsg("invalid L0 partition ID %d in plan %d", part, t.GetPlanID())
+		}
 		l0 := ctask.NewL0CompactionTask(t, c.allocator, c.meta, c.compactionTaskMeta)
 		l0.LookupRestoreJob = c.LookupRestoreJob
 		task = l0

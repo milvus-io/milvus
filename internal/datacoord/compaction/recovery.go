@@ -36,17 +36,6 @@ func (c *Inspector) recoverCompactionTask(t *datapb.CompactionTask) (ctask.Compa
 	if err != nil {
 		return nil, err
 	}
-	if ctask.IsL0Compaction(t.GetType()) && t.GetL0Result() != nil {
-		// Output publication may already have retired some inputs. The saved
-		// result, rather than a new worker plan, owns the remaining publication.
-		restored := proto.Clone(t).(*datapb.CompactionTask)
-		if restored.GetState() == datapb.CompactionTaskState_executing {
-			restored.State = datapb.CompactionTaskState_pipelining
-		}
-		task.SetTask(restored)
-		c.meta.SetSegmentsCompacting(context.TODO(), t.GetInputSegments(), true)
-		return task, nil
-	}
 	group, err := c.meta.GetCompactionChangeGroup(t)
 	if err != nil {
 		return nil, err
