@@ -1825,22 +1825,22 @@ TEST_F(SegmentResourceEstimatorTest, NullVectorArrayDefaultsMatchChunkStorage) {
                           PrivatePeak(estimate.profile).memory_bytes);
                 EXPECT_EQ(estimate.non_evictable.disk_bytes, mmap ? bytes : 0);
 
-                // Struct sub-fields may fill existing elements, not empty rows.
+                // Struct child buffers are built only when accessed.
                 if (element_nullable) {
                     field->set_name("items[vectors]");
                     schema = Schema::ParseFrom(input->schema());
                     layout = std::make_shared<const SealedFieldLayout>(
                         schema, LoadScope::FromLegacySchema(*schema));
                     SegmentLoadInfo struct_target(info, layout);
-                    const auto conservative = EstimateFixtureDiff(
+                    const auto deferred = EstimateFixtureDiff(
                         request, struct_target, diff, layout);
-                    EXPECT_EQ(conservative.profile.shared_overhead.memory_bytes,
-                              0);
-                    EXPECT_EQ(conservative.non_evictable.memory_bytes, 0);
-                    EXPECT_EQ(conservative.non_evictable.disk_bytes, 0);
-                    EXPECT_EQ(mmap ? conservative.resources.final_disk_bytes
-                                   : conservative.resources.final_memory_bytes,
-                              rows * (*layout)[FieldId(101)].get_sizeof());
+                    EXPECT_EQ(deferred.profile.shared_overhead.memory_bytes, 0);
+                    EXPECT_EQ(PrivatePeak(deferred.profile).memory_bytes, 0);
+                    EXPECT_EQ(PrivatePeak(deferred.profile).disk_bytes, 0);
+                    EXPECT_EQ(deferred.non_evictable.memory_bytes, 0);
+                    EXPECT_EQ(deferred.non_evictable.disk_bytes, 0);
+                    EXPECT_EQ(deferred.resources.final_memory_bytes, 0);
+                    EXPECT_EQ(deferred.resources.final_disk_bytes, 0);
                 }
             }
         }

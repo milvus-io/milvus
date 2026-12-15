@@ -1749,8 +1749,6 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
                     sizeof(uint32_t)),
                 SaturatingAdd((rows + 7) / 8, MMAP_ARRAY_PADDING));
         }
-        // shortcut: struct sub-fields retain conservative sizing until planning
-        // captures the existing struct element counts.
         constexpr uint64_t cell_target =
             storagev1translator::DefaultValueChunkTranslator::kTargetCellBytes;
         // Vector defaults use a single cell. Scalar cells target 64 KiB.
@@ -1807,8 +1805,9 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
             retained = SaturatingAdd(primary, tail);
             cell_bytes = std::max(primary, tail);
         } else if (struct_child) {
-            // Struct children build per cell on demand from existing offsets.
-            retained = 0;
+            // With struct offsets the translator defers both primary and
+            // tail buffers until access. Offset construction is charged below.
+            cell_bytes = retained = 0;
         } else if (!IsVectorDataType(field.get_data_type())) {
             if (IsVariableDataType(field.get_data_type())) {
                 // shortcut: bound variable primary and tail until their exact
@@ -1825,12 +1824,9 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
         }
         // Text builds account for logical values separately. Repeated cells
         // here reference the same primary buffer in both admission modes.
-        if (!struct_child) {
-            bytes = retained;
-        }
         defaults.push_back({cell_bytes, retained});
         log->set_memory_size(
-            std::min<uint64_t>(bytes, std::numeric_limits<int64_t>::max()));
+            std::min<uint64_t>(retained, std::numeric_limits<int64_t>::max()));
     }
     LoadDiffResourceEstimate profile;
     auto& result = profile.resources;
