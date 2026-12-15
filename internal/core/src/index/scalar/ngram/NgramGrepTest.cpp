@@ -291,6 +291,46 @@ TEST(NgramGrepReaderTest, CandidatesContainActualGrepMatchesForTextAndVarchar) {
     }
 }
 
+TEST(NgramGrepReaderTest, RegexAndConditionTreeRespectCandidateMask) {
+    ScalarTestData<std::string_view> data({"error timeout",
+                                          "warn timeout",
+                                          "error only",
+                                          "timeout only",
+                                          "timeout error",
+                                          "warn timeout",
+                                          "error timeout"});
+    data.validity.reset(6);
+    const ScalarTestInput<std::string_view> input(data);
+    auto reader = ScalarReaderBackends()
+                      .Get<std::string_view>("NgramVarcharMin2Max4Heap")
+                      .Create(input.View());
+    const auto* ngram = dynamic_cast<const INgramReader*>(reader.get());
+    ASSERT_NE(ngram, nullptr);
+
+    constexpr auto pattern = "(error|warn).*timeout";
+    const auto plan = Compile(pattern);
+    const auto condition =
+        DecodeLiteralConditionTree(plan.ConditionPayload());
+    ASSERT_TRUE(ngram->CanHandle(pattern, PatternOp::RegexMatch));
+    ASSERT_TRUE(ngram->CanHandleConditionTree(condition));
+
+    TargetBitmap expected(data.values.size(), false);
+    expected.set(0);
+    expected.set(1);
+    expected.set(4);  // Both literals, wrong order: phase-one candidate only.
+    for (bool empty_mask : {false, true}) {
+        SCOPED_TRACE(empty_mask);
+        TargetBitmap regex_candidates(data.values.size(), !empty_mask);
+        regex_candidates.reset(5);  // Do not reintroduce a matching row.
+        auto tree_candidates = regex_candidates.clone();
+        ngram->Candidates(pattern, PatternOp::RegexMatch, regex_candidates);
+        ngram->ConditionTreeCandidates(condition, tree_candidates);
+        const TargetBitmap empty(data.values.size(), false);
+        ExpectBitmap(regex_candidates, empty_mask ? empty : expected);
+        ExpectBitmap(tree_candidates, regex_candidates);
+    }
+}
+
 TEST(NgramGrepReaderTest, IneligibilityAndMalformedInputsRemainDistinct) {
     for (bool empty_reader : {false, true}) {
         ScalarTestData<std::string_view> data(
