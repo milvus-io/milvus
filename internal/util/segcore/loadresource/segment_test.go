@@ -336,11 +336,20 @@ func TestEstimateDeltaUnsizedPendingLogs(t *testing.T) {
 		{TimestampTo: 20, LogSize: 10, EntriesNum: 100},
 		pending,
 	}}}}
-	require.EqualValues(t, 320_000_030, EstimateDeltaLoadingBytesSince(schema, info, 3, 20))
+	require.EqualValues(t, 320_003_200, EstimateDeltaLoadingBytesSince(schema, info, 3, 20))
 	pk.DataType = schemapb.DataType_VarChar
-	require.EqualValues(t, 480_000_030, EstimateDeltaLoadingBytesSince(schema, info, 3, 20))
+	require.EqualValues(t, 480_004_800, EstimateDeltaLoadingBytesSince(schema, info, 3, 20))
 	pending.EntriesNum = math.MaxInt64
 	require.Equal(t, uint64(math.MaxUint64), EstimateDeltaLoadingBytesSince(schema, info, 3, 20))
+}
+
+func TestEstimateDeltaMixedSizeFloor(t *testing.T) {
+	info := &querypb.SegmentLoadInfo{Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{
+		{LogSize: 8_000_000, EntriesNum: 1_000_000},
+		{LogSize: 10, MemorySize: 500, EntriesNum: 2},
+	}}}}
+	require.EqualValues(t, 32_001_000, EstimateDeltaLoadingBytes(nil, info, 1))
+	require.EqualValues(t, 16_000_500, estimateDeltaBytes(nil, info, 1, 1, 0))
 }
 
 func TestEstimateDeltaManifestRowFloor(t *testing.T) {

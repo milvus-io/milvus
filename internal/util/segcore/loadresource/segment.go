@@ -292,44 +292,40 @@ func estimateDeltaBytes(schema *schemapb.CollectionSchema, loadInfo *querypb.Seg
 	if deltaFactor <= 0 {
 		deltaFactor = 1
 	}
-	var total, unsizedRows uint64
+	// DeltaData preallocates a timestamp and PK slot per pending entry,
+	// even when the compressed file is smaller. String contents are extra.
+	var width float64
+	rowFloor := func(rows int64) uint64 {
+		if rows <= 0 {
+			return 0
+		}
+		if width == 0 {
+			width = 16 * decodedCopies
+			if pk, _ := typeutil.GetPrimaryFieldSchema(schema); pk.GetDataType() == schemapb.DataType_VarChar {
+				width = 24 * decodedCopies
+			}
+		}
+		return scaleLoadBytes(float64(rows), width)
+	}
+	var total uint64
 	for _, group := range loadInfo.GetDeltalogs() {
 		for _, log := range group.GetBinlogs() {
 			if !DeltaLogPending(log, watermark) {
 				continue
 			}
 			size := log.GetMemorySize()
-			if size == 0 && log.GetLogSize() == 0 && log.GetEntriesNum() > 0 {
-				unsizedRows = addPreparedLoadBytes(unsizedRows, uint64(log.GetEntriesNum()))
-				continue
-			}
 			factor := decodedCopies
 			// Older files can omit the decoded size, even in a mixed group.
 			if size == 0 || size == log.GetLogSize() {
 				size = log.GetLogSize()
 				factor = deltaFactor
 			}
-			total = addPreparedLoadBytes(total, scaleLoadBytes(float64(size), factor))
+			total = addPreparedLoadBytes(total, max(scaleLoadBytes(float64(size), factor), rowFloor(log.GetEntriesNum())))
 		}
 	}
 	stats := manifestEstimateStats(schema, loadInfo)
-	manifestRows := stats.GetDeleteNumRows()
-	if unsizedRows > 0 || manifestRows > 0 {
-		// DeltaData keeps a timestamp and a PK slot per entry. String
-		// contents are unknown until the log is decoded.
-		pk, _ := typeutil.GetPrimaryFieldSchema(schema)
-		bytesPerRow := 8 + 8
-		if pk.GetDataType() == schemapb.DataType_VarChar {
-			bytesPerRow = 8 + 16
-		}
-		width := float64(bytesPerRow) * decodedCopies
-		total = addPreparedLoadBytes(total, scaleLoadBytes(float64(unsizedRows), width))
-		// The manifest count covers the whole segment, including any
-		// explicit files above. It has no per-file replay watermark.
-		if manifestRows > 0 {
-			total = max(total, scaleLoadBytes(float64(manifestRows), width))
-		}
-	}
+	// The manifest count includes explicit files and has no per-file watermark.
+	total = max(total, rowFloor(stats.GetDeleteNumRows()))
 	// A manifest aggregate sums decoded sizes only. Legacy logs without
 	// MemorySize may be missing from it, so keep the larger estimate.
 	if size := stats.GetDeltaBinlogSize(); size > 0 {
