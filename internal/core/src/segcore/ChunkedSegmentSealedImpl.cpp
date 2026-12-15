@@ -8574,12 +8574,16 @@ ChunkedSegmentSealedImpl::BuildStructElementOffsets(
             std::shared_ptr<StructElementOffsetsSealed> offsets;
             auto source = build.source;
             if (!source) {
-                source = SelectStructElementOffsetsSource(runtime,
-                                                          *schema_snapshot,
-                                                          segment_load_info,
-                                                          name,
-                                                          newly_loaded_fields,
-                                                          excluded_fields);
+                source = ChooseStructOffsetSource(
+                    *schema_snapshot,
+                    segment_load_info,
+                    newly_loaded_fields,
+                    field_ids,
+                    [&](FieldId id) {
+                        const auto it = runtime.fields.find(id);
+                        return it != runtime.fields.end() && it->second &&
+                               !excluded_fields.contains(id);
+                    });
             }
             // Without a real source the offsets come from a backfilled
             // sub-field or are all zeros; both are only correct when the
