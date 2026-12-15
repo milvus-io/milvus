@@ -44,6 +44,9 @@ Preload selection does not override existing warmup policy. Selected fields
 retain their `sync`, `async` or `disable` behavior. Ready proves preparation of
 the selected field resources; it does not promise that every selected column is
 resident when asynchronous or disabled warmup is configured.
+Raw column groups backed by Device DAX always use synchronous warmup, even when
+they are excluded from the preload hints. These groups must finish loading before
+they are marked ready.
 
 Empty means no fields in both persisted sets and on the QueryView resource RPC.
 Workers never expand an empty set using Schema or another set. The two sets are

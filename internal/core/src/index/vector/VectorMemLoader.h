@@ -35,7 +35,8 @@ class KnowhereEngine;
  * @brief Loads in-memory Knowhere engines from legacy artifacts.
  *
  * Materialized loads populate a BinarySet; mmap loads stream ordered engine
- * entries to a local file. Embedding-list sidecars and validity remain
+ * entries to a local file, or one supported sealed entry into Device DAX.
+ * Embedding-list sidecars and validity remain
  * separate. Load transfers the source and fixed load options to the engine slot.
  */
 class VectorMemLoader final : public IndexLoader {
@@ -63,13 +64,14 @@ class VectorMemLoader final : public IndexLoader {
     std::optional<LegacyIndexSource> source_;
     // Retained options never keep the Create caller's op_ctx.
     storage::LoadOptions options_;
+    bool use_dax_{false};
 
     VectorMemLoader(LegacyIndexSource source, storage::LoadOptions options)
         : source_(std::move(source)), options_(std::move(options)) {
     }
 
     /**
-     * @brief Populate Knowhere from buffers or an mmap file and load its
+     * @brief Populate Knowhere from buffers, an mmap file, or DAX and load its
      * sidecars.
      * @note Runs inside RunLegacyLoad; the executor is borrowed until completion.
      */
@@ -77,7 +79,8 @@ class VectorMemLoader final : public IndexLoader {
     LoadEngine(storage::FileSource& source,
                const storage::LoadOptions& opts,
                bool use_async,
-               folly::Executor* executor);
+               folly::Executor* executor,
+               bool use_dax);
 };
 
 }  // namespace milvus::index

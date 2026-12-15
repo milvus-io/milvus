@@ -27,6 +27,7 @@
 #include "common/Array.h"
 #include "common/ColumnarArrayChunk.h"
 #include "common/Chunk.h"
+#include "common/DaxChunkTarget.h"
 #include "common/EasyAssert.h"
 #include "common/FieldMeta.h"
 #include "common/Types.h"
@@ -935,7 +936,10 @@ create_group_chunk(const std::vector<FieldId>& field_ids,
                    bool mmap_populate,
                    const std::string& file_path,
                    proto::common::LoadPriority load_priority,
-                   MmapChunkWritebackMode writeback_mode) {
+                   MmapChunkWritebackMode writeback_mode,
+                   const std::shared_ptr<storage::DaxArena>& dax_arena) {
+    AssertInfo(!dax_arena || file_path.empty(),
+               "DAX chunks must not own a file path");
     std::vector<std::shared_ptr<ChunkWriterBase>> cws;
     cws.reserve(field_ids.size());
     size_t total_aligned_size = 0, final_row_nums = 0;
@@ -949,10 +953,18 @@ create_group_chunk(const std::vector<FieldId>& field_ids,
     chunk_offsets.reserve(field_ids.size());
     for (size_t i = 0; i < field_ids.size(); i++) {
         auto [size, row_nums] = cws[i]->calculate_size(array_vec[i]);
+        if (dax_arena && size > std::numeric_limits<size_t>::max() -
+                                    (ChunkTarget::ALIGNED_SIZE - 1)) {
+            ThrowInfo(InsufficientResource, "DAX chunk size overflow");
+        }
         // Allocate and place each sub-chunk at an aligned boundary,
         // but keep the raw (unaligned) size for chunk construction.
         auto aligned_size = (size + ChunkTarget::ALIGNED_SIZE - 1) &
                             ~(ChunkTarget::ALIGNED_SIZE - 1);
+        if (dax_arena && aligned_size > std::numeric_limits<size_t>::max() -
+                                            total_aligned_size) {
+            ThrowInfo(InsufficientResource, "DAX column group size overflow");
+        }
         // store raw size for make_chunk()
         chunk_sizes.push_back(size);
         chunk_offsets.push_back(total_aligned_size);
@@ -970,7 +982,12 @@ create_group_chunk(const std::vector<FieldId>& field_ids,
     std::shared_ptr<ChunkTarget> target;
     std::shared_ptr<MemChunkTarget> mem_target;
     std::shared_ptr<MmapChunkTarget> mmap_target;
-    if (file_path.empty()) {
+    std::shared_ptr<DaxChunkTarget> dax_target;
+    if (dax_arena) {
+        dax_target =
+            std::make_shared<DaxChunkTarget>(dax_arena, total_aligned_size);
+        target = dax_target;
+    } else if (file_path.empty()) {
         mem_target =
             std::make_shared<MemChunkTarget>(total_aligned_size, mmap_populate);
         target = mem_target;
@@ -1015,7 +1032,10 @@ create_group_chunk(const std::vector<FieldId>& field_ids,
 
     // For mmap mode, create a shared mmap region manager
     std::shared_ptr<ChunkMmapGuard> chunk_mmap_guard = nullptr;
-    if (!file_path.empty()) {
+    if (dax_target) {
+        chunk_mmap_guard = std::make_shared<ChunkMmapGuard>(
+            data, total_aligned_size, dax_target->Allocation());
+    } else if (!file_path.empty()) {
         chunk_mmap_guard = std::make_shared<ChunkMmapGuard>(
             data, total_aligned_size, file_path);
         mmap_target->TransferOwnership();

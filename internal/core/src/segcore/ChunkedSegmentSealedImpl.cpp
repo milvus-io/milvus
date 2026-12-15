@@ -10275,6 +10275,9 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupPolicies(
         }
         return std::nullopt;
     };
+    const auto arena = segment_load_info.GetStorageVersion() == STORAGE_V3
+                           ? storage::MmapManager::GetInstance().GetDaxArena()
+                           : nullptr;
     auto prepare_policies = [&](auto& groups, bool eager, bool replace) {
         for (auto& action : groups) {
             const auto group = action.group_id;
@@ -10291,6 +10294,12 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupPolicies(
                                                        vortex);
             policy.timestamp_warmup_policy =
                 WarmupPolicyToString(getCacheWarmupPolicy("", false, false));
+            auto dax_arena = !vortex && policy.enable_mmap ? arena : nullptr;
+            if (dax_arena) {
+                // Decide before deferring payloads, including cold external
+                // fields. The prepared plan also drives load admission.
+                policy.warmup_policy = "sync";
+            }
             const bool allow_proxy =
                 !vortex && segcore_config_.get_lazy_column_group_enabled() &&
                 segment_load_info.GetStorageVersion() == STORAGE_V3 &&
@@ -10340,7 +10349,8 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupPolicies(
                            (!build->second.source ||
                             build->second.source->get() == id.get());
                 });
-            action.policy = {std::move(policy), lazy, reuse};
+            action.policy = {
+                std::move(policy), lazy, reuse, std::move(dax_arena)};
         }
     };
     const bool refresh = diff.load_external_manifest && diff.manifest_updated;
@@ -11892,7 +11902,8 @@ ChunkedSegmentSealedImpl::LoadColumnGroup(
             /*column_size_estimate=*/std::move(column_size_estimate),
             /*writeback_mode=*/writeback_mode,
             /*enable_async_load=*/enable_async_load,
-            std::move(struct_projections));
+            std::move(struct_projections),
+            task.action.policy.dax_arena);
     const auto chunked_column_group =
         std::make_shared<ChunkedColumnGroup>(std::move(translator), op_ctx);
     const auto num_rows = segment_load_info.GetNumOfRows();

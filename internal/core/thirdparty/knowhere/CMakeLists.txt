@@ -63,6 +63,26 @@ FetchContent_GetProperties( knowhere )
 if ( NOT knowhere_POPULATED )
     FetchContent_Populate( knowhere )
 
+    # Keep the small external-buffer load extension reproducible until its
+    # Knowhere change is merged and KNOWHERE_VERSION can be advanced.
+    find_package(Git REQUIRED)
+    set(_BORROWED_INDEX_PATCH "${CMAKE_CURRENT_SOURCE_DIR}/patches/borrowed-index-data.patch")
+    execute_process(COMMAND ${GIT_EXECUTABLE} apply --check ${_BORROWED_INDEX_PATCH}
+                    WORKING_DIRECTORY ${knowhere_SOURCE_DIR}
+                    RESULT_VARIABLE _BORROWED_INDEX_APPLY ERROR_QUIET)
+    if (_BORROWED_INDEX_APPLY EQUAL 0)
+        execute_process(COMMAND ${GIT_EXECUTABLE} apply ${_BORROWED_INDEX_PATCH}
+                        WORKING_DIRECTORY ${knowhere_SOURCE_DIR}
+                        COMMAND_ERROR_IS_FATAL ANY)
+    else()
+        execute_process(COMMAND ${GIT_EXECUTABLE} apply --reverse --check ${_BORROWED_INDEX_PATCH}
+                        WORKING_DIRECTORY ${knowhere_SOURCE_DIR}
+                        RESULT_VARIABLE _BORROWED_INDEX_APPLIED ERROR_QUIET)
+        if (NOT _BORROWED_INDEX_APPLIED EQUAL 0)
+            message(FATAL_ERROR "Knowhere borrowed-index patch does not match the dependency; review the revision and local changes")
+        endif()
+    endif()
+
     # Adding the following target:
     # knowhere
     add_subdirectory( ${knowhere_SOURCE_DIR}

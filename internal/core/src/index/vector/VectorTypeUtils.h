@@ -23,6 +23,19 @@
 
 namespace milvus::index {
 
+inline bool
+SupportsDaxVectorIndex(const IndexType& type,
+                       DataType data_type,
+                       IndexVersion version) {
+    const bool dense = data_type == DataType::VECTOR_FLOAT ||
+                       data_type == DataType::VECTOR_FLOAT16 ||
+                       data_type == DataType::VECTOR_BFLOAT16 ||
+                       data_type == DataType::VECTOR_INT8;
+    return dense &&
+           (type == "FLAT" || (type == "HNSW" && version >= 6) ||
+            type == "IVF_FLAT" || type == "IVF_SQ8" || type == "IVF_PQ");
+}
+
 template <typename Visitor, typename Unsupported>
 inline decltype(auto)
 DispatchPhysicalVectorDataType(DataType data_type,

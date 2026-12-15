@@ -38,6 +38,7 @@ namespace milvus::storage {
 struct FileManagerContext;
 class DiskEngineFileHandle;
 enum class DiskEngineFileMode;
+struct MemoryEntryTarget;
 
 // V1/V2 has two physical conventions. Memory-entry artifacts use SLICE_META to
 // identify slices. Directory artifacts name every
@@ -103,6 +104,19 @@ class FileSource {
     EntrySizeAsync(std::string_view name, bool use_async = true);
     virtual folly::coro::Task<std::vector<uint8_t>>
     ReadEntryAsync(std::string_view name, bool use_async = true);
+    // Read up to max_bytes from the decoded logical entry, in slice order.
+    // Remote implementations avoid materializing the complete logical entry.
+    virtual folly::coro::Task<std::vector<uint8_t>>
+    ReadEntryPrefixAsync(std::string_view name,
+                         size_t max_bytes,
+                         bool use_async = true);
+    // Decode directly into caller-owned storage. The target has the exact
+    // logical payload length and is retained until all writes have drained.
+    // Sources without streaming memory support reject this capability.
+    virtual folly::coro::Task<void>
+    ReadEntryToMemoryAsync(std::string_view name,
+                           MemoryEntryTarget target,
+                           bool use_async = true);
     virtual folly::coro::Task<void>
     ReadEntryToLocalFileAsync(std::string_view name,
                               const std::string& path,
@@ -150,6 +164,14 @@ class V1RemoteSource final : public FileSource {
     EntrySizeAsync(std::string_view name, bool use_async = true) override;
     folly::coro::Task<std::vector<uint8_t>>
     ReadEntryAsync(std::string_view name, bool use_async = true) override;
+    folly::coro::Task<std::vector<uint8_t>>
+    ReadEntryPrefixAsync(std::string_view name,
+                         size_t max_bytes,
+                         bool use_async = true) override;
+    folly::coro::Task<void>
+    ReadEntryToMemoryAsync(std::string_view name,
+                           MemoryEntryTarget target,
+                           bool use_async = true) override;
     folly::coro::Task<void>
     ReadEntryToLocalFileAsync(std::string_view name,
                               const std::string& path,
