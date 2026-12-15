@@ -40,6 +40,7 @@ type SegmentResourceUsage struct {
 type SegmentFinalEstimateOptions struct {
 	MmapVectorField                    bool
 	MmapScalarField                    bool
+	EnabledJSONKeyStats                bool
 	MmapJSONStats                      bool
 	DeltaDataExpansionFactor           float64
 	JSONKeyStatsExpansionFactor        float64
@@ -55,6 +56,7 @@ func DefaultSegmentFinalEstimateOptions() SegmentFinalEstimateOptions {
 	return SegmentFinalEstimateOptions{
 		MmapVectorField:                    queryNodeCfg.MmapVectorField.GetAsBool(),
 		MmapScalarField:                    queryNodeCfg.MmapScalarField.GetAsBool(),
+		EnabledJSONKeyStats:                paramtable.Get().CommonCfg.EnabledJSONKeyStats.GetAsBool(),
 		MmapJSONStats:                      queryNodeCfg.MmapJSONStats.GetAsBool(),
 		DeltaDataExpansionFactor:           queryNodeCfg.DeltaDataExpansionRate.GetAsFloat(),
 		JSONKeyStatsExpansionFactor:        queryNodeCfg.JSONKeyStatsExpansionFactor.GetAsFloat(),
@@ -188,6 +190,9 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 
 func addFinalArtifactCosts(usage *SegmentResourceUsage, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, options SegmentFinalEstimateOptions) {
 	jsonStats, textStats := info.GetJsonKeyStatsLogs(), info.GetTextStatsLogs()
+	if !options.EnabledJSONKeyStats {
+		jsonStats = nil
+	}
 	if len(jsonStats) == 0 && len(textStats) == 0 {
 		return
 	}
@@ -207,7 +212,7 @@ func addFinalArtifactCosts(usage *SegmentResourceUsage, schema *schemapb.Collect
 	// schema, including children of struct arrays.
 	for _, field := range typeutil.GetAllFieldSchemas(schema) {
 		id := field.GetFieldID()
-		if stats := jsonStats[id]; stats != nil {
+		if stats := jsonStats[id]; stats != nil && stats.GetJsonKeyStatsDataFormat() == common.JSONStatsDataFormatVersion {
 			add(artifactBytes(stats.GetMemorySize(), stats.GetLogSize(), options.JSONKeyStatsExpansionFactor, options.MmapJSONStats), options.MmapJSONStats)
 		}
 		if stats := textStats[id]; stats != nil {

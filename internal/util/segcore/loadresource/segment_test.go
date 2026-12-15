@@ -214,7 +214,7 @@ func TestEstimateSegmentFinalResourceUsesBinlogStatsAndTieredRatio(t *testing.T)
 			{FieldID: 103, Binlogs: []*datapb.Binlog{{MemorySize: 40, LogSize: 20}}},
 		},
 		JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{
-			102: {MemorySize: 100, LogSize: 90},
+			102: {JsonKeyStatsDataFormat: common.JSONStatsDataFormatVersion, MemorySize: 100, LogSize: 90},
 		},
 		TextStatsLogs: map[int64]*datapb.TextIndexStats{
 			102: {MemorySize: 50, LogSize: 40},
@@ -234,6 +234,7 @@ func TestEstimateSegmentFinalResourceUsesBinlogStatsAndTieredRatio(t *testing.T)
 			usage, err := EstimateSegmentFinalResource(context.Background(), schema, loadInfo, SegmentFinalEstimateOptions{
 				MmapVectorField:                    true,
 				MmapScalarField:                    false,
+				EnabledJSONKeyStats:                true,
 				MmapJSONStats:                      true,
 				TieredEvictionEnabled:              test.tieredEnabled,
 				TieredEvictableMemoryCacheRatio:    0.5,
@@ -304,12 +305,27 @@ func TestEstimateFinalArtifactsWithoutDecodedSize(t *testing.T) {
 	}}
 	info := &querypb.SegmentLoadInfo{
 		TextStatsLogs:    map[int64]*datapb.TextIndexStats{100: {LogSize: 80}, 102: {MemorySize: 700}},
-		JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{101: {LogSize: 100}, 103: {LogSize: 900}},
+		JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{101: {JsonKeyStatsDataFormat: common.JSONStatsDataFormatVersion, LogSize: 100}, 103: {JsonKeyStatsDataFormat: common.JSONStatsDataFormatVersion, LogSize: 900}},
 	}
-	usage, err := EstimateSegmentFinalResource(t.Context(), schema, info, SegmentFinalEstimateOptions{MmapJSONStats: true, JSONKeyStatsExpansionFactor: 0.5, TextIndexExpansionFactor: 2}, nil)
+	usage, err := EstimateSegmentFinalResource(t.Context(), schema, info, SegmentFinalEstimateOptions{EnabledJSONKeyStats: true, MmapJSONStats: true, JSONKeyStatsExpansionFactor: 0.5, TextIndexExpansionFactor: 2}, nil)
 	require.NoError(t, err)
 	require.EqualValues(t, 100, usage.DiskBytes)
 	require.EqualValues(t, 160, usage.MemoryBytes)
+}
+
+func TestEstimateFinalJSONStatsEligibility(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 101, Name: "json", DataType: schemapb.DataType_JSON}}}
+	stats := &datapb.JsonKeyStats{LogSize: 123, JsonKeyStatsDataFormat: common.JSONStatsDataFormatVersion}
+	info := &querypb.SegmentLoadInfo{JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{101: stats}}
+	options := SegmentFinalEstimateOptions{MmapJSONStats: true}
+	usage, err := EstimateSegmentFinalResource(t.Context(), schema, info, options, nil)
+	require.NoError(t, err)
+	require.Zero(t, usage)
+	options.EnabledJSONKeyStats = true
+	stats.JsonKeyStatsDataFormat++
+	usage, err = EstimateSegmentFinalResource(t.Context(), schema, info, options, nil)
+	require.NoError(t, err)
+	require.Zero(t, usage)
 }
 
 func TestEstimateFinalArtifactsDroppedFields(t *testing.T) {
