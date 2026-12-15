@@ -463,6 +463,22 @@ TEST_F(SegmentResourceEstimatorTest,
     EXPECT_EQ(PrivatePeak(estimate.profile).disk_bytes, payload);
     EXPECT_EQ(PrivatePeak(estimate.profile).memory_bytes,
               resident + payload + scratch + 2000);
+
+    // A charged scalar index supplies one batch, without a second raw column.
+    diff.text_indexes_to_create.at(FieldId(101)).reads_scalar_index = true;
+    auto& scalar = diff.indexes_to_load[FieldId(101)].emplace_back();
+    scalar.schema = input->schema().fields(1);
+    scalar.index_params = {{"index_type", index::MARISA_TRIE}};
+    scalar.index_size = 1024;
+    scalar.use_lazy_slot = true;
+    const auto small = EstimateFixtureDiff(request, target, diff, layout);
+    auto* source = input->mutable_fields(1)->mutable_binlogs(0);
+    source->set_memory_size(1LL << 30);
+    const auto gather = EstimateFixtureDiff(request, target, diff, layout);
+    EXPECT_GT(gather.non_evictable_memory_bytes, scratch);
+    EXPECT_LT(gather.non_evictable_memory_bytes, scratch + (1 << 20));
+    EXPECT_EQ(gather.profile.private_overhead.memory_bytes,
+              small.profile.private_overhead.memory_bytes);
 }
 
 TEST_F(SegmentResourceEstimatorTest, MmapTextBuildReservesHeapSourceOnce) {
@@ -1037,12 +1053,21 @@ TEST_F(SegmentResourceEstimatorTest,
                 groups.emplace_back(0, std::vector<FieldId>{FieldId(101)});
                 const auto full =
                     EstimateFixtureDiff(request, target, diff, layout);
+                diff.column_group_policies[{0, groups.front().second, eager}]
+                    .lazy_materialization = true;
+                const auto materialized =
+                    EstimateFixtureDiff(request, target, diff, layout);
                 diff.deferred_column_groups.insert(groups.front());
                 const auto lazy =
                     EstimateFixtureDiff(request, target, diff, layout);
                 const auto metadata = PrivatePeak(lazy.profile);
                 EXPECT_EQ(lazy.profile.shared_overhead.memory_bytes, 0);
                 EXPECT_GT(metadata.memory_bytes, 0);
+                EXPECT_EQ(materialized.non_evictable_memory_bytes,
+                          metadata.memory_bytes);
+                EXPECT_EQ(materialized.profile.added_usage.memory_bytes,
+                          full.profile.added_usage.memory_bytes +
+                              metadata.memory_bytes);
                 EXPECT_EQ(lazy.non_evictable_memory_bytes,
                           metadata.memory_bytes);
                 EXPECT_LT(metadata.memory_bytes, 1 << 20);

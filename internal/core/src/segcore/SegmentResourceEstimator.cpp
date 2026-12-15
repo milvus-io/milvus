@@ -43,6 +43,7 @@
 #include "index/LoadResource.h"
 #include "index/Meta.h"
 #include "mmap/ChunkedColumnGroup.h"
+#include "segcore/TextColumnCache.h"
 #include "segcore/memory_planner.h"
 #include "segcore/storagev1translator/DefaultValueChunkTranslator.h"
 #include "storage/AsyncLoadExecutor.h"
@@ -283,8 +284,11 @@ EstimateTextIndexActions(const google::protobuf::RepeatedPtrField<
         const bool file_backed = build.enable_mmap;
         // The retained column may predate current mmap settings. Reserve its
         // materialization independently of the destination index's mmap mode.
+        const bool gather =
+            build.reads_scalar_index && (diff.indexes_to_load.contains(id) ||
+                                         diff.indexes_to_replace.contains(id));
         const bool retained_source =
-            !defaulted && !loaded_heap_fields.contains(id);
+            !defaulted && !gather && !loaded_heap_fields.contains(id);
         uint64_t payload = 0;
         bool has_source = false;
         if (!defaulted) {
@@ -343,10 +347,22 @@ EstimateTextIndexActions(const google::protobuf::RepeatedPtrField<
                                   : field.is_nullable();
         const auto null_offsets =
             nullable ? SaturatingMultiply(docs, 2 * sizeof(size_t)) : 0;
+        // Scalar Gather reuses one batch of strings, even for a large binlog.
+        constexpr auto batch = kTextLobIndexBuildBatchSize;
+        uint64_t gather_bytes = 0;
+        if (gather) {
+            constexpr auto slot_bytes = sizeof(int64_t) + sizeof(std::string) +
+                                        sizeof(std::string_view) +
+                                        sizeof(bool) + sizeof(uint8_t);
+            gather_bytes = SaturatingAdd(
+                batch * slot_bytes,
+                SaturatingMultiply(std::min<uint64_t>(docs, batch),
+                                   field.get_sizeof()));
+        }
         writer_peak = std::max(
             writer_peak,
             SaturatingAdd(tantivy::DEFAULT_OVERALL_MEMORY_BUDGET_IN_BYTES,
-                          null_offsets));
+                          SaturatingAdd(null_offsets, gather_bytes)));
     }
 
     estimate.non_evictable_memory_bytes =
@@ -1220,7 +1236,19 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
     std::optional<std::unordered_map<int64_t, std::vector<int>>>
         groups_by_field;
     std::vector<int> matched_groups;
-    uint64_t deferred_metadata_bytes = 0;
+    // Building an index can read through a proxy without removing it.
+    uint64_t proxy_bytes = 0;
+    for (const auto& [key, policy] : diff.column_group_policies) {
+        if (policy.lazy_materialization) {
+            // shortcut: refine the per-projection allowance with measured allocations.
+            proxy_bytes = SaturatingAdd(
+                proxy_bytes,
+                SaturatingAdd(4096 + sizeof(ChunkedColumnGroup),
+                              SaturatingMultiply(std::get<1>(key).size(),
+                                                 sizeof(ProxyChunkColumn) +
+                                                     2 * sizeof(FieldMeta))));
+        }
+    }
     std::vector<FieldId> unknown_group_fields;
     bool unknown_heap = false;
     uint64_t unknown_mmap_count = 0;
@@ -1232,15 +1260,6 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
         for (const auto& entry : entries) {
             const auto& [group_id, ids] = entry;
             if (diff.deferred_column_groups.contains(entry)) {
-                // shortcut: allocator/context overhead is a per-projection
-                // allowance; refine with measured metadata allocations.
-                deferred_metadata_bytes = SaturatingAdd(
-                    deferred_metadata_bytes,
-                    SaturatingAdd(
-                        4096 + sizeof(ChunkedColumnGroup),
-                        SaturatingMultiply(
-                            ids.size(),
-                            sizeof(ProxyChunkColumn) + 2 * sizeof(FieldMeta))));
                 continue;
             }
             const auto found = groups_by_id.find(group_id);
@@ -1599,15 +1618,14 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
             }
         }
     }
-    if (deferred_metadata_bytes != 0) {
+    if (proxy_bytes != 0) {
         // Field names/type parameters are copied into lazy translator contexts.
-        deferred_metadata_bytes =
-            SaturatingAdd(deferred_metadata_bytes,
-                          SaturatingMultiply(schema->ByteSizeLong(), 2u));
+        proxy_bytes = SaturatingAdd(
+            proxy_bytes, SaturatingMultiply(schema->ByteSizeLong(), 2u));
         profile.profile.added_usage.memory_bytes = SaturatingAdd(
-            profile.profile.added_usage.memory_bytes, deferred_metadata_bytes);
-        profile.non_evictable_memory_bytes = SaturatingAdd(
-            profile.non_evictable_memory_bytes, deferred_metadata_bytes);
+            profile.profile.added_usage.memory_bytes, proxy_bytes);
+        profile.non_evictable_memory_bytes =
+            SaturatingAdd(profile.non_evictable_memory_bytes, proxy_bytes);
     }
     EstimateTextIndexActions(supplied,
                              input,
