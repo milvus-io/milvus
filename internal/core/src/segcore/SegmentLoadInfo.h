@@ -52,12 +52,21 @@ enum class VortexColumnGroupLocalFormat {
     Raw,
 };
 
+// Only metadata survives preparation. The first field seen in a group
+// identifies its shared physical files within this snapshot.
+struct RetainedVortexSource {
+    FieldId group_key;
+    uint64_t file_bytes;
+    bool mmap;
+};
+
 struct TextIndexBuildInfo {
     bool enable_mmap{false};
     std::string mmap_dir_path;
     bool reads_scalar_index{false};
     // A retained source may use a different backing than the new index.
     std::optional<bool> retained_source_mmap{};
+    std::optional<RetainedVortexSource> retained_vortex{};
     // Known when a new default child reuses published struct offsets.
     std::optional<int64_t> default_elements{};
 
@@ -91,6 +100,7 @@ struct LoadDiffInputState {
     std::unordered_set<FieldId> interim_index_fields;
     std::unordered_set<FieldId> stored_fields;
     std::unordered_map<FieldId, bool> proxy_mmap;
+    std::unordered_map<FieldId, RetainedVortexSource> vortex_sources;
     std::unordered_map<std::string, int64_t> struct_element_counts;
     std::vector<IndexKey> text_indexes;
 

@@ -21,6 +21,7 @@
 #include "index/Meta.h"
 #include "log/Log.h"
 #include "mmap/ChunkedColumnGroup.h"
+#include "mmap/VortexColumn.h"
 #include "common/resource_c.h"
 #include "milvus-storage/column_groups.h"
 #include "milvus-storage/manifest.h"
@@ -77,6 +78,7 @@ LoadDiffInputState::Capture(const PublishedSegmentState* snapshot) {
                     name, offsets->GetTotalElementCount());
             }
         }
+        std::unordered_map<const VortexColumnGroup*, FieldId> vortex_groups;
         for (const auto& [field, column] : snapshot->runtime->fields) {
             input.stored_fields.insert(field);
             if (input.fields && input.fields->has_field(field)) {
@@ -87,10 +89,20 @@ LoadDiffInputState::Capture(const PublishedSegmentState* snapshot) {
                     const auto* proxy =
                         dynamic_cast<const ProxyChunkColumn*>(column.get());
                     // A ready slot can still have cold or evicted cells.
+                    const bool mmap =
+                        snapshot->runtime->mmap_field_ids.contains(field);
                     if (proxy) {
-                        input.proxy_mmap.emplace(
+                        input.proxy_mmap.emplace(field, mmap);
+                    } else if (const auto* vortex =
+                                   dynamic_cast<const VortexColumn*>(
+                                       column.get())) {
+                        const auto& group = vortex->column_group();
+                        const auto key =
+                            vortex_groups.try_emplace(&group, field)
+                                .first->second;
+                        input.vortex_sources.emplace(
                             field,
-                            snapshot->runtime->mmap_field_ids.contains(field));
+                            RetainedVortexSource{key, group.file_size(), mmap});
                     }
                 }
             }

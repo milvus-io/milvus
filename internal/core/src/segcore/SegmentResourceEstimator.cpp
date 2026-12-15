@@ -267,6 +267,7 @@ EstimateTextIndexActions(
             charged_sources.insert(&group);
         }
     }
+    std::unordered_set<FieldId> charged_vortex_groups;
     uint64_t retained_source_memory = 0;
     uint64_t writer_peak = 0;
     std::unordered_set<const proto::segcore::FieldBinlog*> charged[2];
@@ -280,9 +281,18 @@ EstimateTextIndexActions(
         const bool gather =
             build.reads_scalar_index && (diff.indexes_to_load.contains(id) ||
                                          diff.indexes_to_replace.contains(id));
-        const bool retained_source = !defaulted && !gather &&
-                                     !build.retained_source_mmap &&
-                                     !planned_raw_heap.contains(id);
+        // Vortex scans populate the published sparse file. Sibling text
+        // indexes share that file even when their destinations differ.
+        if (const auto& source = build.retained_vortex;
+            source && !defaulted &&
+            charged_vortex_groups.insert(source->group_key).second) {
+            auto& added = estimate.profile.added_usage;
+            auto& bytes = source->mmap ? added.disk_bytes : added.memory_bytes;
+            bytes = SaturatingAdd(bytes, source->file_bytes);
+        }
+        const bool retained_source =
+            !defaulted && !gather && !build.retained_vortex &&
+            !build.retained_source_mmap && !planned_raw_heap.contains(id);
         uint64_t payload = 0;
         bool has_source = false;
         if (!defaulted) {

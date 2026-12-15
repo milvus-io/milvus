@@ -8880,6 +8880,9 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
             if (const auto it = existing.proxy_mmap.find(id);
                 it != existing.proxy_mmap.end()) {
                 build.retained_source_mmap = it->second;
+            } else if (const auto source = existing.vortex_sources.find(id);
+                       source != existing.vortex_sources.end()) {
+                build.retained_vortex = source->second;
             } else if (!segment_load_info.HasManifestPath()) {
                 build.reads_scalar_index =
                     !existing.stored_fields.contains(id) &&
@@ -8892,6 +8895,7 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
                 if (it != diff.text_indexes_to_create.end()) {
                     it->second.reads_scalar_index = false;
                     it->second.retained_source_mmap.reset();
+                    it->second.retained_vortex.reset();
                 }
             }
         }
@@ -8961,6 +8965,7 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
                 if (auto it = diff.text_indexes_to_create.find(id);
                     it != diff.text_indexes_to_create.end()) {
                     it->second.retained_source_mmap.reset();
+                    it->second.retained_vortex.reset();
                 }
             }
         }

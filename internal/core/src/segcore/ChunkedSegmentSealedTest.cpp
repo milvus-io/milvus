@@ -3818,6 +3818,13 @@ TEST(test_chunk_segment, VortexElementNullableArrayOutput) {
                                               final,
                                               [] {});
 
+    const auto captured = segcore::LoadDiffInputState::Capture(
+        sealed->TestGetPublishedStateSnapshot().get());
+    ASSERT_TRUE(captured.vortex_sources.contains(field));
+    EXPECT_EQ(captured.vortex_sources.at(field).file_bytes,
+              std::filesystem::file_size(dir / "first.vx") +
+                  std::filesystem::file_size(dir / "second.vx"));
+
     const std::vector<int64_t> offsets{5, 0, 2, 3, 1, 4, 0};
     auto result = segment->bulk_subscript(
         nullptr, field, offsets.data(), static_cast<int64_t>(offsets.size()));

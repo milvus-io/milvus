@@ -545,6 +545,21 @@ TEST_F(SegmentResourceEstimatorTest, TextBuildSharesGroupPayloadOnly) {
                       tantivy::DEFAULT_OVERALL_MEMORY_BUDGET_IN_BYTES);
         EXPECT_EQ(PrivatePeak(estimate.profile).disk_bytes,
                   mixed_mmap ? 1400 : 0);
+        // Two builds share one retained physical file, independent of the
+        // destination modes and the decoded descriptor size.
+        auto vortex = diff;
+        for (auto& [id, build] : vortex.text_indexes_to_create) {
+            build.retained_vortex =
+                RetainedVortexSource{FieldId(101), 749, true};
+        }
+        const auto scanned =
+            EstimateFixtureDiff(request, target, vortex, layout);
+        EXPECT_EQ(scanned.profile.added_usage.disk_bytes,
+                  estimate.profile.added_usage.disk_bytes + 749);
+        EXPECT_EQ(scanned.profile.added_usage.memory_bytes,
+                  estimate.profile.added_usage.memory_bytes);
+        EXPECT_EQ(scanned.profile.private_overhead.memory_bytes,
+                  tantivy::DEFAULT_OVERALL_MEMORY_BUDGET_IN_BYTES);
         diff.fields_to_fill_default.push_back(FieldId(102));
         LoadDiff defaults_only;
         defaults_only.fields_to_fill_default = diff.fields_to_fill_default;
