@@ -92,7 +92,7 @@ The handover owns the types that it exchanges with the manifest service:
 | Type | Fields |
 |---|---|
 | `ManifestView` | `Version`, `SSTBasePath`, `CheckpointTimeTick`, `SSTs []sst.Info` |
-| `FlushArgs` | `CollectionID`, `VChannel`, `PChannelTerm`, `AddSSTs []sst.Info`, `CheckpointTimeTick` |
+| `FlushArgs` | `CollectionID`, `IndexID`, `VChannel`, `PChannelTerm`, `AddSSTs []sst.Info`, `CheckpointTimeTick`, `ResetTimeTick` |
 
 ```go
 type Committer interface {
@@ -124,8 +124,8 @@ One more sentinel is not fatal but changes the retry:
   under new IDs (see [New IDs after a reclaim](#new-ids-after-a-reclaim)).
 
 Every other error is retryable. The handover code does not look at merr
-codes. The adapter over the manifest service client translates them, in a
-later change (see [Not done in this change](#not-done-in-this-change)):
+codes. `NewManifestServiceCommitter` (`internal/streamingnode/server/pkindex/manifest_service.go`)
+adapts `datacoord/pkindex/client.Client` and translates them:
 
 | Manifest service code | Handover error |
 |---|---|
@@ -134,9 +134,9 @@ later change (see [Not done in this change](#not-done-in-this-change)):
 | `ServiceInternal`, `ParameterInvalid`, `DataIntegrity`, `IoPermissionDenied`, `IoBucketNotFound`, `IoInvalidCredentials`, `IoEntityTooLarge` | `ErrRejected` |
 | `ServiceUnavailable`, `ServiceNotReady`, a timeout, a cancel | retryable, unchanged |
 
-The streaming node computes the SST base path of a vchannel itself, with
-`pkindex.SSTBasePath(rootPath, collectionID, vchannel)`:
-`<rootPath>/pk_index/<collectionID>/<vchannel>/sst`, where `rootPath` is
+The streaming node computes the SST base path of an index itself, with
+`pkindex.SSTBasePath(rootPath, collectionID, indexID, vchannel)`:
+`<rootPath>/pk_index/<collectionID>/<indexID>/<vchannel>/sst`, where `rootPath` is
 `ChunkManager.RootPath()`. The handover uploads under the computed path. The
 manifest records its own `SSTBasePath`, and the install downloads with it.
 When the two differ, the commit is `ErrRejected`.
@@ -150,9 +150,11 @@ master from the manifest service change (#54170).
 
 `NewManager` panics without a `Committer`. An `Index` that can not commit is
 never recovered: the WAL checkpoint would not wait for it, and a reopen of the
-WAL would lose the writes before the checkpoint. This change does not inject a
-`Committer` (see
-[Wiring into the streaming node](#wiring-into-the-streaming-node)).
+WAL would lose the writes before the checkpoint. `ServerBuilder.Build` wires
+`NewManifestServiceCommitter` when `streaming.pkindex.enabled` is true.
+A handover after a collection truncate also sends `ResetTimeTick` (even with
+zero new SSTs) so the manifest service replaces the manifest's SST list (see
+[lifecycle](lifecycle.md#truncate-reset-the-index-in-place)).
 
 ### Wiring into the WAL
 
