@@ -147,12 +147,17 @@ func TestManifestV3IgnoresUnrelatedMetadata(t *testing.T) {
 	expected, err := ParseParquetObjectsV3(encodeManifestV3(t, manifestV3TestSchema, manifestV3Fixture()), "root/11")
 	require.NoError(t, err)
 	record := manifestV3Fixture()
-	record["future_field"] = "future value"
-	record["column_groups"].([]any)[0].(map[string]any)["files"].([]any)[0].(map[string]any)["properties"] = map[string]string{"future_property": "value"}
+	// New keys in declared metadata containers are unrelated to the raw
+	// inventory. The same extension at record level must be classified.
+	record["delta_logs"] = []any{map[string]any{"path": "_delta/1"}}
+	record["indexes"] = []any{map[string]any{"path": "_index/1"}}
+	record["column_groups"].([]any)[0].(map[string]any)["files"].([]any)[0].(map[string]any)["properties"] = map[string]string{"file_size": "2048", "footer_size": "256"}
 	record["stats"] = map[string]any{"future_stats": map[string]any{"paths": []string{"_stats/1"}, "metadata": map[string]string{"future_property": "value"}}}
-	schema := strings.Replace(manifestV3TestSchema, `"fields":[`, `"fields":[{"name":"future_field","type":"string"},`, 1)
+	schema := strings.Replace(manifestV3TestSchema, `"fields":[`, `"fields":[
+		{"name":"delta_logs","type":{"type":"array","items":{"type":"record","name":"DeltaLog","fields":[{"name":"path","type":"string"}]}}},
+		{"name":"indexes","type":{"type":"array","items":{"type":"record","name":"Index","fields":[{"name":"path","type":"string"}]}}},`, 1)
 	var output bytes.Buffer
-	encoder, err := ocf.NewEncoder(schema, &output, ocf.WithMetadata(map[string][]byte{"future_metadata": []byte("value")}))
+	encoder, err := ocf.NewEncoder(schema, &output, ocf.WithMetadata(map[string][]byte{"future_metadata": []byte("value"), "future_field": []byte("future value")}))
 	require.NoError(t, err)
 	require.NoError(t, encoder.Encode(record))
 	require.NoError(t, encoder.Close())
@@ -166,6 +171,10 @@ func TestManifestV3RejectsUnknownData(t *testing.T) {
 		level, name, schema string
 		value               any
 	}{
+		{"Manifest", "future_field", `"string"`, "future value"},
+		{"File", "inline_value", `"string"`, "sensitive"},
+		{"Manifest", "external_blob_ref", `"string"`, "opaqueRef"},
+		{"ColumnGroup", "extension_id", `"long"`, int64(31)},
 		{"Manifest", "sidecars", `{"type":"array","items":"string"}`, []string{"other.parquet"}},
 		{"ColumnGroup", "auxiliary", `{"type":"map","values":"string"}`, map[string]string{"path": "other.bin"}},
 		{"File", "contents", `"bytes"`, []byte("inline data")},
@@ -194,6 +203,25 @@ func TestManifestV3RejectsUnknownData(t *testing.T) {
 			}
 			objects, err := ParseParquetObjectsV3(encodeManifestV3(t, schema, record), "root/11")
 			require.ErrorContains(t, err, tc.name)
+			require.Empty(t, objects)
+		})
+	}
+}
+
+func TestManifestV3RejectsUnclassifiedFileProperties(t *testing.T) {
+	for name, value := range map[string]string{
+		"overflow_path":                     "_data/other.parquet",
+		"milvus_table.source_manifest_path": "opaqueRef",
+		"future_property":                   "value",
+	} {
+		t.Run(name, func(t *testing.T) {
+			record := manifestV3Fixture()
+			group := record["column_groups"].([]any)[1].(map[string]any)
+			file := group["files"].([]any)[1].(map[string]any)
+			file["properties"].(map[string]string)[name] = value
+			raw := encodeManifestV3(t, manifestV3TestSchema, record)
+			objects, err := ParseParquetObjectsV3(raw, "root/11")
+			require.ErrorContains(t, err, name)
 			require.Empty(t, objects)
 		})
 	}
