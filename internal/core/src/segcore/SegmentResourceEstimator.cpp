@@ -1280,13 +1280,11 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
     };
     ProjectionSources projection_sources;
     const auto pk = fields->get_primary_field_id();
-    bool builds_pk = diff.pk_index_warmup == "sync";
+    const bool builds_pk =
+        !diff.pk_index_warmup.empty() &&
+        (input.storage_version() < 2 || diff.pk_index_warmup == "sync");
     auto add_binlog = [&](const auto& entry) {
         const auto& [ids, binlog] = entry;
-        if (input.storage_version() < 2 && pk &&
-            binlog.fieldid() == pk->get()) {
-            builds_pk = true;
-        }
         auto* group = input.add_fields();
         group->set_fieldid(binlog.fieldid());
         append_sizes(*group, binlog);
@@ -1803,7 +1801,7 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
         LoadResourceRequest cost{};
         cost.final_memory_cost =
             storagev2translator::PkIndexTranslator::EstimateBytes(
-                type, rows, target.IsSorted());
+                type, rows, diff.pk_index_sorted);
         cost.max_memory_cost = cost.final_memory_cost;
         if (type == DataType::INT64) {
             const auto scratch =

@@ -8832,6 +8832,7 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
     const auto pk = schema_snapshot->get_primary_field_id();
     const auto capture_pk = [&](const auto& ids) {
         if (pk && std::find(ids.begin(), ids.end(), *pk) != ids.end()) {
+            diff.pk_index_sorted = is_sorted_by_pk_;
             diff.pk_index_warmup =
                 WarmupPolicyToString(getCacheWarmupPolicy("", false, true));
         }

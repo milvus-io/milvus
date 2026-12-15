@@ -211,7 +211,8 @@ TEST_F(SegmentResourceEstimatorTest, EagerV1PrimaryIndex) {
     for (bool sorted : {false, true}) {
         proto::segcore::SegmentLoadInfo proto;
         proto.set_num_of_rows(1000);
-        proto.set_is_sorted(sorted);
+        diff.pk_index_warmup = "disable";
+        diff.pk_index_sorted = sorted;
         SegmentLoadInfo target(proto, layout);
         const auto estimate =
             EstimateFixtureDiff(request, target, diff, layout);

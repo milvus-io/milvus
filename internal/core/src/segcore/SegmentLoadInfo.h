@@ -127,6 +127,7 @@ using DefaultFieldLoadPolicies = std::unordered_map<FieldId, FieldLoadPolicy>;
 struct LoadDiff {
     // Empty unless a surviving raw projection installs a system PK slot.
     std::string pk_index_warmup;
+    bool pk_index_sorted{false};
 
     // Indexes that need to be loaded for fields without existing index
     std::unordered_map<FieldId, std::vector<LoadIndexInfo>> indexes_to_load;
