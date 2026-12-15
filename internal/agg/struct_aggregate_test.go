@@ -58,6 +58,8 @@ func TestValidateElementScope(t *testing.T) {
 		Fields:            []*schemapb.FieldSchema{{FieldID: 100, Name: "id"}, {FieldID: 101, Name: "duration"}},
 		StructArrayFields: []*schemapb.StructArrayFieldSchema{child("items", 102), child("other", 103)},
 	}
+	schema.StructArrayFields[0].Fields = append(schema.StructArrayFields[0].Fields,
+		&schemapb.FieldSchema{FieldID: 104, Name: "items[tags]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Array})
 	for _, tc := range []struct {
 		name    string
 		key     int64
@@ -72,6 +74,7 @@ func TestValidateElementScope(t *testing.T) {
 		{"ambiguous count", 100, []int64{102, 0}, "", true},
 		{"repeated parent measure", 102, []int64{101}, "", true},
 		{"sibling arrays", 102, []int64{103}, "", true},
+		{"nested array", 104, []int64{0}, "", true},
 		{"wrong filter", 100, []int64{102}, "other", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
