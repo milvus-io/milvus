@@ -646,16 +646,29 @@ func (s *MixCompactionTaskStorageV3Suite) checkMergeSortTextOutputs(batchSize ui
 	s.Empty(expected)
 }
 
+func (s *MixCompactionTaskStorageV3Suite) TestMergeSortDoesNotInheritSplitTextSource() {
+	// The merge emits [A1 A2 A3 B1] in one batch. Neither [A1 A2] nor
+	// [A3 B1] can inherit a whole-source total for the external TEXT field.
+	s.task.plan.MaxSegmentRows = 2
+	outputs := s.compactReusedText(true, 1<<20, textMixSource{1000, 1}, textMixSource{9, 3})
+	s.checkPartialTextOutputs(outputs, true, [][]any{{int64(900), int64(901)}, {int64(902), int64(100000)}})
+}
+
 func (s *MixCompactionTaskStorageV3Suite) TestMergeSplitDoesNotInheritSplitTextSource() {
 	// [A1], [B1 B2], [C1 C2] become [A1 B1], [B2 C1], [C2]. The middle
 	// output has as many rows as B, but cannot inherit B's byte total.
 	s.task.plan.MaxSegmentRows = 2
 	outputs := s.compactReusedText(false, 1<<20, textMixSource{1000, 1}, textMixSource{9, 2}, textMixSource{8888, 2})
 	want := [][]any{{int64(100000), int64(900)}, {int64(901), int64(888800)}, {int64(888801)}}
+	s.checkPartialTextOutputs(outputs, false, want)
+}
+
+func (s *MixCompactionTaskStorageV3Suite) checkPartialTextOutputs(outputs []*datapb.CompactionSegment, sorted bool, want [][]any) {
+	s.T().Helper()
 	s.Require().Len(outputs, len(want))
 	pkSchema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{typeutil.GetField(s.meta.Schema, Int64Field)}}
 	for i, out := range outputs {
-		s.False(out.GetIsSorted())
+		s.Equal(sorted, out.GetIsSorted())
 		cols, rows := readAllColumns(s.T(), s.task.compactionParams.StorageConfig, out.GetManifest(), pkSchema)
 		s.Equal(want[i], cols[Int64Field])
 		sizes := out.GetStats().GetFieldLogicalSizes()

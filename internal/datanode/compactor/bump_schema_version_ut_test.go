@@ -2348,6 +2348,7 @@ func TestBumpUTFullRewriteTextLOBRewritesAcrossPartitionNamespaces(t *testing.T)
 }
 
 func mustManifestLobFiles(t *testing.T, fix *bumpFixture, manifest string) []packed.LobFileInfo {
+	t.Helper()
 	lobFiles, err := packed.GetManifestLobFiles(manifest, fix.cfg)
 	require.NoError(t, err)
 	return lobFiles

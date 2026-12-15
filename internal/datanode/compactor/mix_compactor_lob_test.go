@@ -25,8 +25,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/apache/arrow/go/v17/arrow"
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/bytedance/mockey"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -84,21 +86,71 @@ func checkMixLOBValues(t *testing.T, fix *bumpFixture, out *datapb.CompactionSeg
 	require.EqualValues(t, out.GetNumOfRows(), n)
 }
 
+func TestReusedLOBs(t *testing.T) {
+	const fieldID = int64(105)
+	id := uuid.MustParse("12345678-1234-5678-9abc-def012345678")
+	file := packed.LobFileInfo{
+		FieldID: fieldID, Path: "lobs/105/" + id.String() + ".vx",
+		TotalRows: 4, ValidRows: 4, FileSizeBytes: 4096,
+	}
+	lob := compaction.NewLOBCompactionContext()
+	lob.AddSegmentLobFiles(1, []packed.LobFileInfo{file})
+	lob.ComputeStrategies([]int64{fieldID}, compaction.DefaultLOBHoleRatioThreshold)
+
+	count := func(refs reusedLOBs, col arrow.Array) error {
+		defer col.Release()
+		return refs.count(&materializerTestRecord{columns: map[storage.FieldID]arrow.Array{fieldID: col}, len: col.Len()})
+	}
+	ref := [24]byte{1}
+	copy(ref[4:20], id[:])
+	t.Run("per output across batches", func(t *testing.T) {
+		refs := newReusedLOBs(lob)
+		require.NoError(t, count(refs, newBinaryArray(t, [][]byte{{0, 'x'}, ref[:]})))
+		require.NoError(t, count(refs, newNullableStringArray(t, []string{""}, []bool{false})))
+		next := ref
+		next[20] = 1 // Same file, next row offset.
+		require.NoError(t, count(refs, newBinaryArray(t, [][]byte{next[:]})))
+		files, err := refs.takeFiles()
+		require.NoError(t, err)
+		want := file
+		want.ValidRows = 2
+		require.Equal(t, []packed.LobFileInfo{want}, files)
+		require.Equal(t, file, lob.AllLobFiles[1][0])
+		files, err = refs.takeFiles()
+		require.NoError(t, err)
+		require.Empty(t, files)
+	})
+
+	badTag := ref
+	badTag[0] = 2
+	for name, value := range map[string][]byte{"empty": {}, "truncated": ref[:23], "unknown tag": badTag[:]} {
+		t.Run(name, func(t *testing.T) {
+			err := count(newReusedLOBs(lob), newBinaryArray(t, [][]byte{value}))
+			require.ErrorIs(t, err, merr.ErrDataIntegrity)
+		})
+	}
+	t.Run("non-null UTF8", func(t *testing.T) {
+		err := count(newReusedLOBs(lob), newStringArray(t, []string{"text"}))
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+	})
+}
+
 func TestMixCompactionReusedLOBReferences(t *testing.T) {
 	const body = int64(105)
 	for _, tc := range []struct {
 		name                string
 		sorted              bool
 		plannedRows, rowCap int64
+		checkEstimate       require.ComparisonAssertionFunc
 		want                []int64
 	}{
-		{"mergeSplit", false, 100, 0, []int64{80}},
-		{"mergeSort", true, 100, 0, []int64{80}},
-		{"mergeSplit underestimated", false, 60, 60, []int64{60, 20}},
-		{"mergeSort underestimated", true, 60, 60, []int64{60, 20}},
-		{"mergeSplit planned", false, 100, 60, []int64{60, 20}},
-		{"mergeSort planned", true, 100, 60, []int64{60, 20}},
-		{"mergeSort overestimated after deletes", true, 100, 90, []int64{80}},
+		{"mergeSplit", false, 100, 0, require.LessOrEqual, []int64{80}},
+		{"mergeSort", true, 100, 0, require.LessOrEqual, []int64{80}},
+		{"mergeSplit underestimated", false, 60, 60, require.Less, []int64{60, 20}},
+		{"mergeSort underestimated", true, 60, 60, require.Less, []int64{60, 20}},
+		{"mergeSplit planned", false, 100, 60, require.Equal, []int64{60, 20}},
+		{"mergeSort planned", true, 100, 60, require.Equal, []int64{60, 20}},
+		{"mergeSort overestimated after deletes", true, 100, 90, require.Greater, []int64{80}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setupBumpUTEnv(t)
@@ -117,8 +169,7 @@ func TestMixCompactionReusedLOBReferences(t *testing.T) {
 						v[body] = fmt.Sprintf("%d-%s", i, strings.Repeat("x", 256))
 					}
 				}))
-			source, err := packed.GetManifestLobFiles(fix.sourceManifest, fix.cfg)
-			require.NoError(t, err)
+			source := mustManifestLobFiles(t, fix, fix.sourceManifest)
 			require.Len(t, source, 1)
 			require.EqualValues(t, 80, source[0].ValidRows)
 			// No byte estimate. A stale row count can also underestimate
@@ -133,13 +184,13 @@ func TestMixCompactionReusedLOBReferences(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, compaction.LOBStrategyReuseAll, task.lobContext.GetStrategy(body))
 			require.Len(t, result.GetSegments(), len(tc.want))
+			tc.checkEstimate(t, task.estimatedOutputSegmentCount, int64(len(result.GetSegments())))
 			var counts []int64
 			first := 20
 			for i, out := range result.GetSegments() {
 				require.Equal(t, tc.sorted, out.GetIsSorted())
 				require.Equal(t, tc.want[i], out.GetNumOfRows())
-				files, err := packed.GetManifestLobFiles(out.GetManifest(), fix.cfg)
-				require.NoError(t, err)
+				files := mustManifestLobFiles(t, fix, out.GetManifest())
 				require.Len(t, files, 1)
 				counts = append(counts, files[0].ValidRows)
 				files[0].ValidRows = source[0].ValidRows
@@ -176,10 +227,8 @@ func TestMixCompactionLOBFieldStrategies(t *testing.T) {
 				v[a] = nil
 			}
 		}))
-	files, err := packed.GetManifestLobFiles(fix.sourceManifest, fix.cfg)
-	require.NoError(t, err)
 	source := make(map[int64]packed.LobFileInfo)
-	for _, file := range files {
+	for _, file := range mustManifestLobFiles(t, fix, fix.sourceManifest) {
 		source[file.FieldID] = file
 	}
 	require.EqualValues(t, 4, source[a].ValidRows)
@@ -192,8 +241,7 @@ func TestMixCompactionLOBFieldStrategies(t *testing.T) {
 
 	var inputs []*datapb.CompactionSegmentBinlogs
 	for i, out := range result.GetSegments() {
-		files, err := packed.GetManifestLobFiles(out.GetManifest(), fix.cfg)
-		require.NoError(t, err)
+		files := mustManifestLobFiles(t, fix, out.GetManifest())
 		want := []packed.LobFileInfo{source[b]}
 		if i == 0 {
 			want = append(want, source[a])
@@ -225,8 +273,7 @@ func TestMixCompactionLOBFieldStrategies(t *testing.T) {
 	require.Len(t, result.GetSegments(), 1)
 	out := result.GetSegments()[0]
 	require.EqualValues(t, 6, out.GetNumOfRows())
-	files, err = packed.GetManifestLobFiles(out.GetManifest(), fix.cfg)
-	require.NoError(t, err)
+	files := mustManifestLobFiles(t, fix, out.GetManifest())
 	require.Len(t, files, 2)
 	require.ElementsMatch(t, []int64{a, b}, []int64{files[0].FieldID, files[1].FieldID})
 	wantB := source[b]
@@ -258,9 +305,7 @@ func TestMixCompactionNoSurvivingLOBs(t *testing.T) {
 						v[body] = bumpFxLobText(i)
 					}
 				}))
-			files, err := packed.GetManifestLobFiles(fix.sourceManifest, fix.cfg)
-			require.NoError(t, err)
-			require.Len(t, files, 1)
+			require.Len(t, mustManifestLobFiles(t, fix, fix.sourceManifest), 1)
 			result, err := newMixLOBTask(fix, false).Compact()
 			require.NoError(t, err)
 			require.Len(t, result.GetSegments(), 1)
@@ -271,36 +316,52 @@ func TestMixCompactionNoSurvivingLOBs(t *testing.T) {
 				return
 			}
 			require.EqualValues(t, 1, out.GetNumOfRows())
-			files, err = packed.GetManifestLobFiles(out.GetManifest(), fix.cfg)
-			require.NoError(t, err)
-			require.Empty(t, files)
+			require.Empty(t, mustManifestLobFiles(t, fix, out.GetManifest()))
 			checkMixLOBValues(t, fix, out, 1, body)
 		})
 	}
 }
 
 func TestMixCompactionLOBFailures(t *testing.T) {
-	for _, step := range []string{"write", "missing file metadata", "commit"} {
+	for _, step := range []string{"write", "write after successful batch", "missing file metadata", "commit"} {
 		t.Run(step, func(t *testing.T) {
 			setupBumpUTEnv(t)
 			const body = int64(105)
-			fix := buildBumpFixture(t, withoutSourceText(), withRows(1), withTextLOBSource(body),
+			fix := buildBumpFixture(t, withoutSourceText(), withRows(2), withTextLOBSource(body),
 				withSourceFields(&schemapb.FieldSchema{FieldID: body, Name: "body", DataType: schemapb.DataType_Text}),
 				withFillValue(func(i int, _ uint64, v map[int64]any) { v[body] = bumpFxLobText(i) }))
 			commit := mockey.Mock(compaction.WriteLobFilesToManifest).Return("", merr.ErrIoTooManyRequests).Build()
 			defer commit.UnPatch()
+			task := newMixLOBTask(fix, step != "write")
 			var want error = merr.ErrIoTooManyRequests
 			switch step {
 			case "write":
 				write := mockey.Mock((*storage.PackedManifestRecordWriter).Write).Return(merr.ErrIoTooManyRequests).Build()
+				defer write.UnPatch()
+			case "write after successful batch":
+				// Flush each sorted row separately into the same output. Let
+				// the first write through so the writer has a live LOB to discard.
+				task.compactionParams.BinLogMaxSize = 1
+				var first *storage.PackedManifestRecordWriter
+				failNext := func(w *storage.PackedManifestRecordWriter, _ storage.Record) bool {
+					if first == nil {
+						first = w
+						return false
+					}
+					require.Same(t, first, w)
+					return true
+				}
+				write := mockey.Mock((*storage.PackedManifestRecordWriter).Write).When(failNext).Return(merr.ErrIoTooManyRequests).Build()
 				defer write.UnPatch()
 			case "missing file metadata":
 				collect := mockey.Mock(compaction.CollectLobFilesFromManifests).Return(map[int64][]packed.LobFileInfo{}, nil).Build()
 				defer collect.UnPatch()
 				want = merr.ErrDataIntegrity
 			}
-			result, err := newMixLOBTask(fix, step != "write").Compact()
+			result, err := task.Compact()
 			require.ErrorIs(t, err, want)
+			require.Equal(t, merr.Code(want), merr.Code(err))
+			require.Equal(t, merr.IsRetryableErr(want), merr.IsRetryableErr(err))
 			require.Nil(t, result)
 			if step == "commit" {
 				require.EqualValues(t, 1, commit.Times())
