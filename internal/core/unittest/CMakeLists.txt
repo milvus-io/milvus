@@ -87,6 +87,7 @@ set(MILVUS_TEST_FILES
         test_storage_error_code.cpp
         test_loon_ffi_error_passthrough.cpp
         test_cabi_exception_containment.cpp
+        ${CMAKE_HOME_DIRECTORY}/src/query/ClusterQueryBatchTest.cpp
         )
 list(REMOVE_DUPLICATES MILVUS_TEST_FILES)
 

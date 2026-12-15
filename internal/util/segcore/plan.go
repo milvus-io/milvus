@@ -30,6 +30,7 @@ import (
 	"unsafe"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -111,6 +112,7 @@ type SearchRequest struct {
 	entityTTLPhysicalTime typeutil.Timestamp
 	filterOnly            bool // If true, only execute filter and return valid count (for two-stage search Stage 1)
 	enableExprCache       bool // If true, enable expression filter cache for two-stage search
+	clusterHints          map[int64]*clusteringpb.VectorSegmentSearchHints
 }
 
 func NewSearchRequest(collection *CCollection, req *querypb.SearchRequest, placeholderGrp []byte) (*SearchRequest, error) {
@@ -158,6 +160,7 @@ func NewSearchRequest(collection *CCollection, req *querypb.SearchRequest, place
 		entityTTLPhysicalTime: req.GetReq().GetEntityTtlPhysicalTime(),
 		filterOnly:            req.GetFilterOnly(),
 		enableExprCache:       req.GetEnableExprCache(),
+		clusterHints:          req.GetVectorClusterHints(),
 	}, nil
 }
 
@@ -184,6 +187,15 @@ func (req *SearchRequest) WithPlaceholderGroup(blob []byte, visit func(*SearchRe
 	scan := *req
 	scan.cPlaceholderGroup = group
 	return visit(&scan)
+}
+
+// WithPlaceholderGroupAndClusterHints borrows the immutable plan and attaches
+// concatenated placeholders and per-segment cluster search hints for one merged scan.
+func (req *SearchRequest) WithPlaceholderGroupAndClusterHints(blob []byte, clusterHints map[int64]*clusteringpb.VectorSegmentSearchHints, visit func(*SearchRequest) error) error {
+	return req.WithPlaceholderGroup(blob, func(scan *SearchRequest) error {
+		scan.clusterHints = clusterHints
+		return visit(scan)
+	})
 }
 
 func (req *SearchRequest) GetNumOfQuery() int64 {

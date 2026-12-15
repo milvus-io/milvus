@@ -10,6 +10,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/clusterquery"
 	"github.com/milvus-io/milvus/internal/util/function"
 	"github.com/milvus-io/milvus/internal/views/optimizer"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
@@ -32,6 +33,7 @@ type globalOptimizer struct {
 	readSchema        *readSchema
 	indexInfos        []*indexpb.IndexInfo
 	partitionStats    map[int64]*storage.PartitionStatsSnapshot
+	clusterView       *clusterquery.PinnedClusterView
 	idf               idfOracle
 	functionRunnerKey string
 }

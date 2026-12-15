@@ -40,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -264,10 +265,18 @@ func TestAdaptiveSearchHangingWorkerAndWinnerOwnership(t *testing.T) {
 			defer once.Do(func() { close(release) })
 			planner := &adaptiveTestPlanner{plan: func(_ context.Context, shard qviews.ShardID, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
 				require.Equal(t, []byte{1, 2}, req.GetLegacySearchRequest().GetSerializedExprPlan())
-				return adaptiveTestPlan(shard), nil
+				response := adaptiveTestPlan(shard)
+				response.Plan.WorkNodes[0].VectorClusterHints = map[int64]*clusteringpb.VectorSegmentSearchHints{
+					shard.ReplicaID * 1000: {SnapshotVersion: shard.ReplicaID},
+				}
+				return response, nil
 			}}
 			service := &adaptiveTestService{search: func(ctx context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
-				if req.GetShardId().GetReplicaId() == 1 {
+				replicaID := req.GetShardId().GetReplicaId()
+				if req.GetVectorClusterHints()[replicaID*1000].GetSnapshotVersion() != replicaID {
+					return nil, merr.WrapErrServiceInternalMsg("replica %d lost the hints of its pinned plan", replicaID)
+				}
+				if replicaID == 1 {
 					close(started)
 					select {
 					case <-release:

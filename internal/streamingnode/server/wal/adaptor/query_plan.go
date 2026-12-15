@@ -327,6 +327,17 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 			}
 		}
 	}
+	if response.GetClientOptimizeInfo() == nil {
+		if readRuntime.RouteClusterSearch(ctx, plan, lease.View) {
+			if response.ExecutionSummary == nil {
+				response.ExecutionSummary = &viewpb.ExecutionSummary{}
+			}
+			if response.ExecutionSummary.GlobalOptimizer == nil {
+				response.ExecutionSummary.GlobalOptimizer = &viewpb.GlobalOptimizerExecutionSummary{}
+			}
+			response.ExecutionSummary.GlobalOptimizer.Flags |= 1 << viewpb.GlobalOptimizerExecutionSummary_PrunedByVectorFiltering
+		}
+	}
 	mlog.Debug(ctx, "query view plan created",
 		mlog.FieldCollectionID(lease.Meta.GetCollectionId()),
 		mlog.FieldVChannel(shardID.VChannel),

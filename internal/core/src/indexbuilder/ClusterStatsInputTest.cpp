@@ -34,6 +34,23 @@
 
 namespace milvus::indexbuilder::test {
 namespace {
+double
+LeafCounter(const std::string& family_name, const std::string& outcome) {
+    for (const auto& family :
+         milvus::monitor::getPrometheusClient().GetRegistry().Collect()) {
+        if (family.name == family_name) {
+            for (const auto& metric : family.metric) {
+                for (const auto& label : metric.label) {
+                    if (label.name == "outcome" && label.value == outcome) {
+                        return metric.counter.value;
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 std::vector<uint8_t>
 EncodeStatsParquetWithRawMeta(const std::vector<int32_t>& ids,
                               const std::string& format_ver,
@@ -240,11 +257,43 @@ class GlobalClusterPipelineTest : public SourceBuildTest {
                                    3,
                                    {},
                                    ordinary);
+        auto hints = std::make_shared<ClusterSearchHints>();
+        hints->field_id = 100;
+        hints->expected_rows = rows;
+        hints->queries = {knowhere::SearchHint{{1, 2, 3, 4}},
+                          std::nullopt,
+                          knowhere::SearchHint{}};
+        search.cluster_search_hints = hints;
+        const auto batches = "internal_cluster_leaf_batches_total";
+        const auto decisions = "internal_cluster_leaf_queries_total";
+        const auto mixed = LeafCounter(batches, "mixed");
+        const auto partial_rows = LeafCounter(decisions, "mixed_fallback");
+        SearchResult result;
+        query::SearchOnSealedIndex(field_meta,
+                                   *reader,
+                                   search,
+                                   queries.data(),
+                                   nullptr,
+                                   3,
+                                   {},
+                                   result);
         ASSERT_EQ(ordinary.seg_offsets_.size(), 3);
         ASSERT_EQ(ordinary.distances_.size(), 3);
+        ASSERT_EQ(result.seg_offsets_.size(), 3);
+        ASSERT_EQ(result.distances_.size(), 3);
+        EXPECT_EQ(result.seg_offsets_[0], ordinary.seg_offsets_[0]);
+        EXPECT_FLOAT_EQ(result.distances_[0], ordinary.distances_[0]);
+        EXPECT_EQ(result.seg_offsets_[1], ordinary.seg_offsets_[1]);
         if (metric != "IP") {
-            EXPECT_EQ(ordinary.seg_offsets_[0], query_row);
+            EXPECT_EQ(result.seg_offsets_[0], query_row);
         }
+        EXPECT_EQ(LeafCounter(batches, "mixed"), mixed + 1);
+        EXPECT_EQ(LeafCounter(decisions, "mixed_fallback"), partial_rows + 1);
+        EXPECT_EQ(result.seg_offsets_[2], -1);
+        const float want_sentinel = PositivelyRelated(metric)
+                                        ? -std::numeric_limits<float>::max()
+                                        : std::numeric_limits<float>::max();
+        EXPECT_FLOAT_EQ(result.distances_[2], want_sentinel);
     }
 };
 

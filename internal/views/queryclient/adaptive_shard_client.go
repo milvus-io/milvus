@@ -68,11 +68,16 @@ func (s *shardViewQueryClient) searchWithReplicaSelection(ctx context.Context, r
 					return client.prepareTwoStageSearch(ctx, response, shard, req.TotalChannelNum, &stage)
 				},
 				dispatchNode: func(ctx context.Context, node qviews.WorkNode, plan *viewpb.QueryPlan, shard qviews.ShardID) error {
+					selection := qviews.WorkNodeSelection(plan, node)
 					response, err := client.queryServiceClient.SearchOnView(ctx, node, &viewpb.SearchOnViewRequest{
-						ExecutionOptions: stage.options, LegacyReq: legacySearchRequestForNode(plan, node),
-						SegmentSelection: qviews.WorkNodeSelection(plan, node).GetSegmentSelection(),
-						SubSelections:    qviews.WorkNodeSelection(plan, node).GetSubSelections(),
-						ShardId:          shard.IntoProto(), Version: plan.Version, Mvcc: plan.GetMvcc(),
+						ExecutionOptions:   stage.options,
+						LegacyReq:          legacySearchRequestForNode(plan, node),
+						SegmentSelection:   selection.GetSegmentSelection(),
+						SubSelections:      selection.GetSubSelections(),
+						VectorClusterHints: selection.GetVectorClusterHints(),
+						ShardId:            shard.IntoProto(),
+						Version:            plan.Version,
+						Mvcc:               plan.GetMvcc(),
 					})
 					if err != nil {
 						return err
