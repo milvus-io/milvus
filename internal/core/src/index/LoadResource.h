@@ -74,13 +74,10 @@ struct ScalarIndexLoadResources {
 // Borrow an opened legacy source so inspection can be reused by its first load.
 // The caller binds token/priority and keeps the source alive through the task.
 folly::coro::Task<LoadResourceRequest>
-LegacyScalarIndexLoadResourceAsync(
-    DataType field_type,
-    uint64_t index_size,
-    const std::map<std::string, std::string>& index_params,
-    bool mmap_enable,
-    int64_t num_rows,
-    storage::V1RemoteSource& source);
+LegacyScalarIndexLoadResourceAsync(DataType field_type,
+                                   int64_t num_rows,
+                                   storage::V1RemoteSource& source,
+                                   const storage::LoadOptions& options);
 
 // Inspect only eagerly loaded vector entries on the caller's bound source.
 folly::coro::Task<LoadResourceRequest>
@@ -106,17 +103,14 @@ ScalarIndexFileLoadResource(
 /**
  * @brief Estimate packed scalar loading resources from inspected metadata.
  * @param source Borrowed directory and metadata; this calculation performs no I/O.
+ * @param options Runtime settings shared with the index loader.
  * @param use_async_load Pinned loading mode used by the caller.
  */
 ScalarIndexLoadResources
-PackedScalarIndexLoadResource(
-    DataType field_type,
-    uint64_t index_size,
-    const std::map<std::string, std::string>& index_params,
-    bool mmap_enable,
-    int64_t num_rows,
-    const std::vector<std::string>& index_files,
-    const PackedIndexSource& source,
-    bool use_async_load);
+PackedScalarIndexLoadResource(DataType field_type,
+                              int64_t num_rows,
+                              const PackedIndexSource& source,
+                              const storage::LoadOptions& options,
+                              bool use_async_load);
 
 }  // namespace milvus::index

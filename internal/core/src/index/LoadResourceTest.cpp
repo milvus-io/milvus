@@ -26,12 +26,15 @@
 #include "index/Families.h"
 #include "index/Meta.h"
 #include "index/scalar/bitmap/BitmapIndexArtifact.h"
+#include "index/scalar/bitmap/BitmapIndexLoader.h"
+#include "index/test_utils/TestArtifactIO.h"
 #include "index/scalar/bsi/BitSlicedIndexArtifact.h"
 #include "monitor/Monitor.h"
 #include "index/scalar/spatial/RTreeIndexReader.h"
 #include "storage/EntryStreamUtils.h"
 #include "storage/LoadScheduling.h"
 #include "storage/AsyncLoadExecutor.h"
+#include "storage/FileWriter.h"
 #include "storage/IndexEntryReader.h"
 #include "storage/IndexEntryEncryptedLocalWriter.h"
 #include "storage/LoadOverheadController.h"
@@ -232,6 +235,8 @@ class IndexMetadataContextTest : public ::testing::Test {
             if (fixture.context.use_async_load.value_or(false) &&
                 info.index_params.at(SCALAR_INDEX_ENGINE_VERSION) == "1") {
                 storage::LoadOptions options;
+                options.estimated_bytes = info.index_size;
+                options.params = Config(info.index_params);
                 options.op_ctx = &ctx;
                 auto estimate =
                     [&]() -> folly::coro::Task<LoadResourceRequest> {
@@ -242,12 +247,7 @@ class IndexMetadataContextTest : public ::testing::Test {
                         storage::ArtifactStorageNamespace::Index,
                         storage::V1SourceLayout::DiskFiles);
                     co_return co_await LegacyScalarIndexLoadResourceAsync(
-                        info.field_type,
-                        info.index_size,
-                        info.index_params,
-                        false,
-                        info.num_rows,
-                        *source);
+                        info.field_type, info.num_rows, *source, options);
                 };
                 folly::coro::blockingWait(folly::coro::co_withExecutor(
                     storage::ResolveLoadExecutor(
@@ -468,6 +468,8 @@ TEST(LegacyLoadResourceTest, SegmentMetadataPreservesFileAwareEstimates) {
             auto expected = generic;
             if (async) {
                 storage::LoadOptions options;
+                options.enable_mmap = info.enable_mmap;
+                options.estimated_bytes = info.index_size;
                 options.params = Config(info.index_params);
                 auto estimate =
                     [&]() -> folly::coro::Task<LoadResourceRequest> {
@@ -478,12 +480,7 @@ TEST(LegacyLoadResourceTest, SegmentMetadataPreservesFileAwareEstimates) {
                             generic, false, options, *source);
                     }
                     co_return co_await LegacyScalarIndexLoadResourceAsync(
-                        info.field_type,
-                        info.index_size,
-                        info.index_params,
-                        info.enable_mmap,
-                        info.num_rows,
-                        *source);
+                        info.field_type, info.num_rows, *source, options);
                 };
                 expected =
                     folly::coro::blockingWait(folly::coro::co_withExecutor(
@@ -590,6 +587,12 @@ TEST(LegacyHybridResourceEstimate, ResolvesPersistedChildType) {
                     ScalarIndexLoadResources resources;
                     if (async) {
                         storage::LoadOptions options;
+                        options.enable_mmap = mmap;
+                        options.estimated_bytes = index_size;
+                        options.params = Config(child_params);
+                        options.params["field_type"] =
+                            static_cast<int32_t>(DataType::INT64);
+                        options.params["nested"] = false;
                         auto estimate = [&]() -> folly::coro::Task<void> {
                             auto source =
                                 co_await storage::V1RemoteSource::OpenAsync(
@@ -600,20 +603,11 @@ TEST(LegacyHybridResourceEstimate, ResolvesPersistedChildType) {
                                     storage::V1SourceLayout::DiskFiles);
                             expected =
                                 co_await LegacyScalarIndexLoadResourceAsync(
-                                    DataType::INT64,
-                                    index_size,
-                                    child_params,
-                                    mmap,
-                                    rows,
-                                    *source);
+                                    DataType::INT64, rows, *source, options);
+                            options.params[INDEX_TYPE] = HYBRID_INDEX_TYPE;
                             resources.request =
                                 co_await LegacyScalarIndexLoadResourceAsync(
-                                    DataType::INT64,
-                                    index_size,
-                                    params,
-                                    mmap,
-                                    rows,
-                                    *source);
+                                    DataType::INT64, rows, *source, options);
                         };
                         folly::coro::blockingWait(folly::coro::co_withExecutor(
                             storage::ResolveLoadExecutor(
@@ -1026,16 +1020,26 @@ TEST(ScalarIndexV3ResourceTest, BitmapFallbackReservesDenseState) {
     for (const bool async : {false, true}) {
         fixture.context.use_async_load = async;
         for (const bool mmap : {false, true}) {
-            const auto resources =
-                ScalarIndexFileLoadResource(DataType::INT32,
-                                            size,
-                                            V3Params(HYBRID_INDEX_TYPE),
-                                            mmap,
-                                            rows,
-                                            {path},
-                                            fixture.context);
+            auto estimate = [&](bool cache) {
+                auto params = V3Params(HYBRID_INDEX_TYPE);
+                params[ENABLE_OFFSET_CACHE] = cache ? "true" : "false";
+                return ScalarIndexFileLoadResource(DataType::INT32,
+                                                   size,
+                                                   params,
+                                                   mmap,
+                                                   rows,
+                                                   {path},
+                                                   fixture.context);
+            };
+            const auto resources = estimate(false);
             EXPECT_EQ(resources.request.final_memory_cost,
-                      size + dense_bytes + kScalarIndexFixedResidentBytes);
+                      cardinality * 128 + dense_bytes +
+                          kScalarIndexFixedResidentBytes);
+            const auto cached = estimate(true);
+            EXPECT_EQ(
+                cached.request.final_memory_cost,
+                resources.request.final_memory_cost + rows * sizeof(void*));
+            EXPECT_EQ(cached.shared_overhead, resources.shared_overhead);
             EXPECT_GE(resources.request.max_memory_cost,
                       resources.request.final_memory_cost + 128);
             EXPECT_EQ(resources.request.final_disk_cost, 0);
@@ -1050,8 +1054,105 @@ TEST(ScalarIndexV3ResourceTest, BitmapFallbackReservesDenseState) {
     }
 }
 
+TEST(ScalarIndexV3ResourceTest, HeapBitmapReservesRangeAndOffsetIndexes) {
+    constexpr size_t rows = 100003;
+    constexpr size_t cardinality = 512;
+    constexpr size_t range_bytes =
+        cardinality * sizeof(void*) + (cardinality + 1) * sizeof(uint64_t);
+    // Cover both sides of the serialized size versus key table estimate.
+    for (const size_t bytes : {16 * 1024, 128 * 1024}) {
+        SCOPED_TRACE(bytes);
+        ResourceFixture fixture;
+        const auto path = fixture.WritePacked(
+            {{BITMAP_INDEX_DATA, std::vector<uint8_t>(bytes)}},
+            {{BITMAP_INDEX_LENGTH, cardinality},
+             {BITMAP_INDEX_NUM_ROWS, rows}});
+        const auto size = fixture.Size(path);
+        const auto base = std::max<uint64_t>(size, cardinality * 128) +
+                          TargetBitmap(rows).size_in_bytes() +
+                          kScalarIndexFixedResidentBytes;
+        for (const bool async : {false, true}) {
+            SCOPED_TRACE(async);
+            fixture.context.use_async_load = async;
+            auto estimate =
+                [&](DataType type, bool cache, bool nested = false) {
+                    auto params = V3Params(BITMAP_INDEX_TYPE);
+                    params[ENABLE_OFFSET_CACHE] = cache ? "true" : "false";
+                    params["nested"] = nested ? "true" : "false";
+                    return ScalarIndexFileLoadResource(
+                        type, size, params, false, 0, {path}, fixture.context);
+                };
+            const auto plain = estimate(DataType::INT64, false);
+            const auto cached = estimate(DataType::INT64, true);
+            EXPECT_EQ(plain.request.final_memory_cost, base + range_bytes);
+            EXPECT_EQ(cached.request.final_memory_cost,
+                      base + range_bytes + rows * sizeof(void*));
+            EXPECT_EQ(cached.request.max_memory_cost,
+                      plain.request.max_memory_cost + rows * sizeof(void*));
+            EXPECT_EQ(cached.shared_overhead, plain.shared_overhead);
+            EXPECT_EQ(estimate(DataType::ARRAY, true).request.final_memory_cost,
+                      base);
+            EXPECT_EQ(
+                estimate(DataType::ARRAY, true, true).request.final_memory_cost,
+                base + rows * sizeof(void*));
+        }
+    }
+}
+
+TEST(ScalarIndexV3ResourceTest, BitmapResidentBytesMatchLegacyAsync) {
+    constexpr size_t rows = 100003;
+    constexpr size_t bound = DEFAULT_BITMAP_INDEX_BUILD_MODE_BOUND;
+    constexpr size_t payload = 128 * 1024;
+    for (const auto cardinality : {bound, bound + 1}) {
+        SCOPED_TRACE(cardinality);
+        ResourceFixture fixture;
+        const Config meta{{BITMAP_INDEX_LENGTH, cardinality},
+                          {BITMAP_INDEX_NUM_ROWS, rows}};
+        const auto path = fixture.WritePacked(
+            {{BITMAP_INDEX_DATA, std::vector<uint8_t>(payload)}}, meta);
+        const auto size = fixture.Size(path);
+        const auto encoded = meta.dump();
+        test::TestArtifactData artifact;
+        artifact.entries[BITMAP_INDEX_META].assign(encoded.begin(),
+                                                   encoded.end());
+        test::TestArtifactSource legacy(artifact, storage::Generation::V1V2);
+        for (const bool mmap : {false, true}) {
+            SCOPED_TRACE(mmap);
+            storage::LoadOptions options;
+            options.enable_mmap = mmap;
+            options.estimated_bytes = size;
+            options.params = {
+                {"field_type", static_cast<int32_t>(DataType::INT64)},
+                {"nested", false},
+                {ENABLE_OFFSET_CACHE, true}};
+            const auto expected = folly::coro::blockingWait(
+                BitmapIndexLoader::EstimateLegacyResource(
+                    legacy, options, payload, 0));
+            auto params = V3Params(BITMAP_INDEX_TYPE);
+            params[ENABLE_OFFSET_CACHE] = "true";
+            for (const bool async : {false, true}) {
+                SCOPED_TRACE(async);
+                fixture.context.use_async_load = async;
+                const auto packed =
+                    ScalarIndexFileLoadResource(DataType::INT64,
+                                                size,
+                                                params,
+                                                mmap,
+                                                0,
+                                                {path},
+                                                fixture.context);
+                EXPECT_EQ(packed.request.final_memory_cost,
+                          expected.final_memory_cost);
+            }
+        }
+    }
+}
+
 TEST(ScalarIndexV3ResourceTest, BitmapMmapConstructionRemainsPrivate) {
     ResourceFixture fixture;
+    const auto old_size = storage::FileWriter::GetBufferSize();
+    auto restore =
+        folly::makeGuard([&] { storage::FileWriter::SetBufferSize(old_size); });
     constexpr size_t rows = 100003;
     const auto path = fixture.WritePacked(
         {{BITMAP_INDEX_DATA, std::vector<uint8_t>(4096)}},
@@ -1060,24 +1161,111 @@ TEST(ScalarIndexV3ResourceTest, BitmapMmapConstructionRemainsPrivate) {
          {BITMAP_INDEX_NUM_ROWS, rows}});
     for (const bool async : {false, true}) {
         fixture.context.use_async_load = async;
-        const auto resources =
-            ScalarIndexFileLoadResource(DataType::INT32,
-                                        fixture.Size(path),
-                                        V3Params(HYBRID_INDEX_TYPE),
-                                        true,
-                                        rows,
-                                        {path},
-                                        fixture.context);
+        auto estimate = [&](size_t buffer_size) {
+            storage::FileWriter::SetBufferSize(buffer_size);
+            return ScalarIndexFileLoadResource(DataType::INT32,
+                                               fixture.Size(path),
+                                               V3Params(HYBRID_INDEX_TYPE),
+                                               true,
+                                               rows,
+                                               {path},
+                                               fixture.context);
+        };
+        const auto resources = estimate(4096);
+        const auto larger = estimate(8192);
         EXPECT_GT(resources.request.final_disk_cost, 0);
         EXPECT_EQ(resources.overhead.has_value(), async);
         EXPECT_EQ(resources.shared_overhead.memory_bytes > 0, async);
-        EXPECT_GE(
-            resources.request.max_memory_cost -
-                resources.request.final_memory_cost -
-                resources.shared_overhead.memory_bytes,
-            2 * kBitmapFrozenBatchBytes + storage::FileWriter::MAX_BUFFER_SIZE);
+        const auto private_bytes = resources.request.max_memory_cost -
+                                   resources.request.final_memory_cost -
+                                   resources.shared_overhead.memory_bytes;
+        EXPECT_GE(private_bytes, 2 * kBitmapFrozenBatchBytes + 4096);
+        EXPECT_LT(private_bytes, storage::FileWriter::MAX_BUFFER_SIZE);
+        EXPECT_EQ(larger.request.max_memory_cost,
+                  resources.request.max_memory_cost + 4096);
+        EXPECT_EQ(larger.shared_overhead, resources.shared_overhead);
         EXPECT_EQ(resources.shared_overhead.file_bytes, 0);
     }
+}
+
+TEST(ScalarIndexV3ResourceTest, BitmapMmapReservesKeysAndOptionalOffsetCache) {
+    ResourceFixture fixture;
+    constexpr size_t rows = 1 << 23;
+    constexpr size_t cardinality = 512;
+    const auto path = fixture.WritePacked(
+        {{BITMAP_INDEX_DATA, std::vector<uint8_t>(4096)}},
+        {{BITMAP_INDEX_LENGTH, cardinality}, {BITMAP_INDEX_NUM_ROWS, rows}});
+    segcore::LoadIndexInfo info{};
+    info.field_id = 101;
+    info.index_engine_version = 3;
+    info.index_files = {path};
+    info.index_size = fixture.Size(path);
+    info.enable_mmap = true;
+    info.warmup_policy = "disable";
+    // Leave num_rows unset so the estimate must use the packed metadata.
+    auto estimate = [&](DataType type, bool offset_cache) {
+        info.field_type = type;
+        info.element_type =
+            type == DataType::ARRAY ? DataType::INT64 : DataType::NONE;
+        info.index_params = V3Params(BITMAP_INDEX_TYPE);
+        info.index_params[ENABLE_OFFSET_CACHE] =
+            offset_cache ? "true" : "false";
+        segcore::SealedIndexLoader loader(&info,
+                                          tracer::TraceContext{},
+                                          fixture.context,
+                                          Config(info.index_params));
+        return loader.EstimatedResources();
+    };
+    for (const bool async : {false, true}) {
+        SCOPED_TRACE(async);
+        fixture.context.use_async_load = async;
+        const auto plain = estimate(DataType::INT64, false);
+        const auto cached = estimate(DataType::INT64, true);
+        EXPECT_EQ(
+            plain.resident.memory_bytes,
+            kScalarIndexFixedResidentBytes + rows / 8 + cardinality * 128);
+        EXPECT_EQ(cached.resident.memory_bytes,
+                  plain.resident.memory_bytes + rows * sizeof(void*));
+        EXPECT_EQ(cached.private_overhead, plain.private_overhead);
+        EXPECT_EQ(cached.shared_overhead, plain.shared_overhead);
+        // Ordinary arrays cannot look up a unique key for each row.
+        EXPECT_EQ(estimate(DataType::ARRAY, true).resident, plain.resident);
+    }
+}
+
+TEST(ScalarIndexV3ResourceTest, BitmapEstimateUsesJsonProjectionType) {
+    ResourceFixture fixture;
+    constexpr size_t rows = 10000;
+    constexpr size_t cardinality = DEFAULT_BITMAP_INDEX_BUILD_MODE_BOUND + 1;
+    constexpr size_t sidecar_bytes = 16;
+    const auto path = fixture.WritePacked(
+        {{BITMAP_INDEX_DATA, std::vector<uint8_t>(4096)},
+         {INDEX_NON_EXIST_OFFSET_FILE_NAME,
+          std::vector<uint8_t>(sidecar_bytes)}},
+        {{INDEX_TYPE, static_cast<uint8_t>(ScalarIndexType::BITMAP)},
+         {BITMAP_INDEX_LENGTH, cardinality},
+         {BITMAP_INDEX_NUM_ROWS, rows}});
+    // File-only estimates have no reader-specific JSON annotations.
+    auto params = V3Params(HYBRID_INDEX_TYPE);
+    params[JSON_PATH] = "/tags";
+    params[ENABLE_OFFSET_CACHE] = "true";
+    auto estimate = [&](const char* cast) {
+        params[JSON_CAST_TYPE] = cast;
+        return ScalarIndexFileLoadResource(DataType::JSON,
+                                           fixture.Size(path),
+                                           params,
+                                           true,
+                                           0,
+                                           {path},
+                                           fixture.context)
+            .request.final_memory_cost;
+    };
+    // The packed row count determines both bitmap validity and JSON existence.
+    const auto array = estimate("ARRAY_VARCHAR");
+    EXPECT_EQ(array,
+              kScalarIndexFixedResidentBytes + cardinality * 128 +
+                  2 * TargetBitmap(rows).size_in_bytes() + sidecar_bytes);
+    EXPECT_EQ(estimate("VARCHAR"), array + rows * sizeof(void*));
 }
 
 TEST(ScalarIndexV3ResourceTest, TantivyValidityCrossesWordBoundaryOnce) {

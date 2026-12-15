@@ -104,8 +104,11 @@ RoundUpToAlignment(size_t size) {
 
 }  // namespace
 
-FileWriter::FileWriter(std::string filename, io::Priority priority)
+FileWriter::FileWriter(std::string filename,
+                       io::Priority priority,
+                       size_t buffer_size)
     : filename_(std::move(filename)),
+      capacity_(buffer_size),
       priority_(priority),
       rate_limiter_(io::WriteRateLimiter::GetInstance()) {
     // high priority always use buffered mode, otherwise use the global mode
@@ -114,14 +117,12 @@ FileWriter::FileWriter(std::string filename, io::Priority priority)
 
     use_direct_io_ = mode == WriteMode::DIRECT;
     // allocate an internal aligned buffer for both modes to batch writes
-    size_t buf_size = GetBufferSize();
     AssertInfo(
-        buf_size != 0 && (buf_size % ALIGNMENT_BYTES) == 0,
+        capacity_ != 0 && (capacity_ % ALIGNMENT_BYTES) == 0,
         "Buffer size must be greater than 0 and aligned to the alignment "
         "size, buf_size: {}, alignment size: {}",
-        buf_size,
+        capacity_,
         ALIGNMENT_BYTES);
-    capacity_ = buf_size;
     aligned_buf_ = aligned_alloc(ALIGNMENT_BYTES, capacity_);
     if (aligned_buf_ == nullptr) {
         ThrowInfo(ErrorCode::MemAllocateFailed,
@@ -549,8 +550,8 @@ PositionedFileWriter::Finish() {
     return file_size_;
 }
 
-FileWriter::WriteMode FileWriter::mode_ = FileWriter::WriteMode::BUFFERED;
-size_t FileWriter::buffer_size_ = DEFAULT_BUFFER_SIZE;
+std::atomic<FileWriter::WriteMode> FileWriter::mode_{WriteMode::BUFFERED};
+std::atomic<size_t> FileWriter::buffer_size_{DEFAULT_BUFFER_SIZE};
 
 void
 FileWriter::SetMode(WriteMode mode) {
@@ -561,7 +562,7 @@ FileWriter::SetMode(WriteMode mode) {
             static_cast<int>(mode));
         mode = WriteMode::BUFFERED;
     }
-    mode_ = mode;
+    mode_.store(mode, std::memory_order_relaxed);
     LOG_INFO("Set write mode to {}", static_cast<uint8_t>(mode));
 }
 
@@ -582,18 +583,18 @@ FileWriter::SetBufferSize(size_t buffer_size) {
     } else {
         buffer_size = (buffer_size + ALIGNMENT_MASK) & ~ALIGNMENT_MASK;
     }
-    buffer_size_ = buffer_size;
+    buffer_size_.store(buffer_size, std::memory_order_relaxed);
     LOG_INFO("Set buffer size to {}", buffer_size);
 }
 
 FileWriter::WriteMode
 FileWriter::GetMode() {
-    return mode_;
+    return mode_.load(std::memory_order_relaxed);
 }
 
 size_t
 FileWriter::GetBufferSize() {
-    return buffer_size_;
+    return buffer_size_.load(std::memory_order_relaxed);
 }
 
 }  // namespace milvus::storage

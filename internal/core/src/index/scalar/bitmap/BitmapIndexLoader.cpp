@@ -44,10 +44,12 @@
 #include <yaml-cpp/yaml.h>
 
 #include "index/ParamUtils.h"
+#include "index/LoadResource.h"
 #include "index/IndexLoadUtils.h"
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
 #include "common/File.h"
+#include "common/Utils.h"
 #include "storage/ThreadPools.h"
 #include "storage/artifact/FileSourceUtils.h"
 #include "storage/FileWriter.h"
@@ -84,7 +86,58 @@ struct RuntimeParams {
     bool nested{false};
     bool value_lookup{true};
     bool offset_cache{false};
+
+    bool
+    UsesOffsetCache() const {
+        return value_lookup && offset_cache;
+    }
 };
+
+size_t
+FrozenWriterBufferSize(const storage::LoadOptions& options) {
+    return options.bitmap_writer_buffer_size.value_or(
+        storage::FileWriter::GetBufferSize());
+}
+
+BitmapLayout
+PostingLayout(size_t cardinality) {
+    return cardinality <= DEFAULT_BITMAP_INDEX_BUILD_MODE_BOUND
+               ? BitmapLayout::Bitset
+               : BitmapLayout::Roaring;
+}
+
+// Both file formats build the same BitmapPostingStorage. For heap
+// postings the serialized size already includes keys, so use the larger estimate.
+uint64_t
+ResidentBytes(uint64_t rows,
+              size_t cardinality,
+              uint64_t index_size,
+              bool mmap,
+              const RuntimeParams& params,
+              uint64_t sidecar_bytes) {
+    const auto keys = SaturatingMultiply(cardinality, uint64_t{128});
+    const auto validity =
+        TargetBitmap::policy_type::get_required_size_in_bytes(rows);
+    auto bytes = SaturatingAdd(kScalarIndexFixedResidentBytes, validity);
+    bytes = SaturatingAdd(bytes, mmap ? keys : std::max(keys, index_size));
+    if (params.UsesOffsetCache()) {
+        bytes = SaturatingAdd(bytes, SaturatingMultiply(rows, sizeof(void*)));
+    }
+    if (PostingLayout(cardinality) == BitmapLayout::Bitset) {
+        bytes = SaturatingAdd(bytes, SaturatingMultiply(validity, cardinality));
+    } else if (!mmap && params.value_lookup && !params.nested) {
+        // Heap Roaring stores a key pointer and prefix sum per posting,
+        // plus the initial zero in range_prefix.
+        const auto range_bytes = SaturatingAdd(
+            SaturatingMultiply(cardinality, sizeof(void*) + sizeof(uint64_t)),
+            sizeof(uint64_t));
+        bytes = SaturatingAdd(bytes, range_bytes);
+    }
+    if (params.field_type == DataType::JSON) {
+        bytes = SaturatingAdd(bytes, SaturatingAdd(sidecar_bytes, validity));
+    }
+    return bytes;
+}
 
 // Resolve the value type and row/element domain used by posting decoding.
 RuntimeParams
@@ -136,9 +189,18 @@ ParseLegacyMeta(const std::vector<uint8_t>& encoded) {
     const std::string text(encoded.begin(), encoded.end());
     try {
         const auto json = nlohmann::json::parse(text);
-        BitmapMeta result{
-            .index_length = json.at(BITMAP_INDEX_LENGTH).get<size_t>(),
-            .count = json.at(BITMAP_INDEX_NUM_ROWS).get<size_t>()};
+        const auto read_count = [&](const char* key) {
+            const auto& value = json.at(key);
+            if (!value.is_number_integer() || value < 0) {
+                ThrowInfo(
+                    DataFormatBroken,
+                    "bitmap V1/V2 metadata {} must be a non-negative integer",
+                    key);
+            }
+            return value.get<size_t>();
+        };
+        BitmapMeta result{.index_length = read_count(BITMAP_INDEX_LENGTH),
+                          .count = read_count(BITMAP_INDEX_NUM_ROWS)};
         if (json.contains(kLegacyNestedKey)) {
             result.nested = json.at(kLegacyNestedKey).get<bool>();
             result.has_nested = true;
@@ -517,6 +579,32 @@ AlignFrozenSize(size_t size) {
     return (size + kFrozenAlignment - 1) & ~(kFrozenAlignment - 1);
 }
 
+uint64_t
+FrozenBufferBytes(int64_t num_rows, uint64_t index_size_in_bytes) {
+    constexpr uint64_t kValuesPerContainer = uint64_t{1} << 16;
+    // CRoaring 3.0: array/bitset payloads need at most two bytes per row;
+    // even unoptimized run containers have at most ceil(rows / 2) four-byte
+    // runs. Use the full uint32 domain when the caller has no row count.
+    const auto rows = num_rows > 0 ? std::min(static_cast<uint64_t>(num_rows),
+                                              kMaxCoordinateCount)
+                                   : kMaxCoordinateCount;
+    const auto containers =
+        (rows + kValuesPerContainer - 1) / kValuesPerContainer;
+    const auto payload_bytes =
+        std::min(index_size_in_bytes, 2 * (rows + rows % 2));
+    // Per-container pointers, keys, typecodes, headers and small run-container
+    // capacity slack fit in 64 bytes; frozen metadata is smaller still.
+    constexpr uint64_t kContainerOverhead = 64;
+    const auto posting_bytes = AlignFrozenSize(SaturatingAdd(
+        payload_bytes,
+        sizeof(roaring::Roaring) + containers * kContainerOverhead));
+    // Decoded Roaring and frozen output coexist. Growing the reusable output
+    // can briefly retain its old allocation too; each output allocation holds
+    // at most one batch prefix plus the largest bitmap.
+    return SaturatingAdd(SaturatingMultiply(posting_bytes, uint64_t{3}),
+                         uint64_t{2 * kBitmapFrozenBatchBytes});
+}
+
 /** @brief Frozen posting views paired with the mapping that keeps them valid. */
 template <typename T>
 struct FrozenPostings {
@@ -593,7 +681,8 @@ DecodeFrozenPostings(const uint8_t* data,
             file->Close();
             writer = std::make_unique<storage::FileWriter>(
                 file->Path(),
-                storage::io::GetPriorityFromLoadPriority(priority));
+                storage::io::GetPriorityFromLoadPriority(priority),
+                FrozenWriterBufferSize(opts));
         };
         if (use_async) {
             co_await storage::RunLocalFileIOAsync(local_io, priority);
@@ -681,11 +770,16 @@ DecodeFrozenPostings(const uint8_t* data,
         } else {
             finish_file();
         }
-        for (const auto& [key, location] : locations) {
-            result.postings.emplace(
-                key,
-                roaring::Roaring::frozenView(
-                    result.owner->Data() + location.first, location.second));
+        // Drain in key order so long strings transfer their storage to the
+        // final map and each temporary node is released immediately.
+        while (!locations.empty()) {
+            auto node = locations.extract(locations.begin());
+            const auto [offset, frozen_size] = node.mapped();
+            result.postings.emplace_hint(
+                result.postings.end(),
+                std::move(node.key()),
+                roaring::Roaring::frozenView(result.owner->Data() + offset,
+                                             frozen_size));
         }
     } catch (...) {
         failure = std::current_exception();
@@ -998,11 +1092,7 @@ BitmapIndexLoader::PreparePackedState(
     meta.nested = ReadPackedNested(metadata);
     ValidateNested(meta.nested, params.nested);
     ValidateMeta(meta, params);
-    state.layout =
-        meta.index_length <=
-                static_cast<size_t>(DEFAULT_BITMAP_INDEX_BUILD_MODE_BOUND)
-            ? BitmapLayout::Bitset
-            : BitmapLayout::Roaring;
+    state.layout = PostingLayout(meta.index_length);
     const auto bytes = directory.At(BITMAP_INDEX_DATA).plaintext_size;
     if (directory.HasEntry(BITMAP_INDEX_VALID_BITSET) &&
         directory.At(BITMAP_INDEX_VALID_BITSET).plaintext_size !=
@@ -1041,11 +1131,7 @@ BitmapIndexLoader::Create(OpenedIndexSource source,
         meta = co_await ReadMeta(legacy.use_async, *legacy.source);
         ValidateNested(meta.nested, params.nested);
         ValidateMeta(meta, params);
-        state->layout =
-            meta.index_length <=
-                    static_cast<size_t>(DEFAULT_BITMAP_INDEX_BUILD_MODE_BOUND)
-                ? BitmapLayout::Bitset
-                : BitmapLayout::Roaring;
+        state->layout = PostingLayout(meta.index_length);
         if (!legacy.source->HasEntry(BITMAP_INDEX_DATA)) {
             ThrowInfo(DataFormatBroken, "bitmap artifact data is missing");
         }
@@ -1168,19 +1254,110 @@ BitmapIndexLoader::Load(milvus::OpContext* context,
         });
 }
 
+LoadResourceRequest
+BitmapIndexLoader::EstimateResource(uint64_t index_size,
+                                    bool mmap,
+                                    int64_t rows,
+                                    uint64_t stream_overhead) {
+    LoadResourceRequest request{};
+    const auto resident =
+        mmap ? PackedValidityBytes(std::max<int64_t>(0, rows)) : index_size;
+    request.final_memory_cost =
+        SaturatingAdd(resident, kScalarIndexFixedResidentBytes);
+    auto scratch = std::max(index_size, stream_overhead);
+    if (mmap) {
+        scratch =
+            SaturatingAdd(FrozenBufferBytes(rows, index_size), stream_overhead);
+        request.final_disk_cost = index_size;
+        // Both the downloaded input and the frozen file can coexist.
+        request.max_disk_cost = SaturatingMultiply(index_size, uint64_t{2});
+    }
+    request.max_memory_cost = SaturatingAdd(request.final_memory_cost, scratch);
+    return request;
+}
+
+folly::coro::Task<LoadResourceRequest>
+BitmapIndexLoader::EstimateLegacyResource(storage::FileSource& source,
+                                          const storage::LoadOptions& options,
+                                          uint64_t payload_bytes,
+                                          uint64_t sidecar_bytes) {
+    const auto meta = co_await ReadMeta(true, source);
+    if (meta.count > uint64_t{std::numeric_limits<int64_t>::max()}) {
+        ThrowInfo(DataFormatBroken, "legacy bitmap row count exceeds int64");
+    }
+    // Bitmap coordinates are rows for ordinary arrays and flattened elements
+    // for nested arrays. The loader uses this same count for both layouts.
+    const auto rows = static_cast<int64_t>(meta.count);
+    const auto params = ParseRuntimeParams(options.params);
+    const bool dense = PostingLayout(meta.index_length) == BitmapLayout::Bitset;
+    const bool mmap = options.enable_mmap && !dense;
+    const auto index_size = std::max<uint64_t>(
+        std::max<int64_t>(0, options.estimated_bytes), payload_bytes);
+    auto request = EstimateResource(index_size, mmap, rows, 0);
+    request.final_memory_cost = ResidentBytes(
+        rows, meta.index_length, index_size, mmap, params, sidecar_bytes);
+    // Heap loads retain the full payload while decoding. Frozen conversion
+    // retains the sidecars and writes postings through a sequential writer.
+    const auto staging =
+        mmap ? SaturatingAdd(sidecar_bytes, FrozenWriterBufferSize(options))
+             : payload_bytes;
+    request.max_memory_cost = SaturatingAdd(
+        std::max(request.max_memory_cost, request.final_memory_cost), staging);
+    request.max_disk_cost = std::max(request.max_disk_cost, index_size);
+    co_return request;
+}
+
+LoadResourceRequest
+BitmapIndexLoader::EstimatePackedResource(const PackedIndexSource& source,
+                                          const storage::LoadOptions& options,
+                                          bool use_async_load) {
+    const auto& metadata = source.Metadata();
+    const auto& directory = source.Directory();
+    const auto cardinality =
+        ReadRequiredIndexMeta<size_t>(metadata, BITMAP_INDEX_LENGTH);
+    const auto rows =
+        ReadRequiredIndexMeta<int64_t>(metadata, BITMAP_INDEX_NUM_ROWS);
+    const auto count = static_cast<uint64_t>(std::max<int64_t>(0, rows));
+    const auto params = ParseRuntimeParams(options.params);
+    const bool dense = PostingLayout(cardinality) == BitmapLayout::Bitset;
+    const bool mmap = options.enable_mmap && !dense;
+    const uint64_t index_size = std::max<int64_t>(0, options.estimated_bytes);
+    auto request = EstimateResource(index_size, mmap, rows, 0);
+    auto scratch = request.max_memory_cost - request.final_memory_cost;
+    const auto sidecar_bytes =
+        params.field_type == DataType::JSON &&
+                directory.HasEntry(INDEX_NON_EXIST_OFFSET_FILE_NAME)
+            ? directory.At(INDEX_NON_EXIST_OFFSET_FILE_NAME).plaintext_size
+            : uint64_t{0};
+    request.final_memory_cost = ResidentBytes(
+        count, cardinality, index_size, mmap, params, sidecar_bytes);
+    uint64_t staging = 0;
+    if (mmap) {
+        scratch = SaturatingAdd(scratch, FrozenWriterBufferSize(options));
+    } else {
+        staging = directory.At(BITMAP_INDEX_DATA).plaintext_size;
+    }
+    if (!use_async_load && directory.HasEntry(BITMAP_INDEX_VALID_BITSET)) {
+        staging = SaturatingAdd(
+            staging, directory.At(BITMAP_INDEX_VALID_BITSET).plaintext_size);
+    }
+    request.max_memory_cost =
+        SaturatingAdd(request.final_memory_cost, std::max(scratch, staging));
+    return request;
+}
+
 ReaderCaps
 BitmapIndexLoader::DeriveCaps(const Config& index_meta) {
     const auto params = ParseRuntimeParams(index_meta);
     return DeriveJsonProjectedCaps(
         families::kBitmap,
         index_meta,
-        ReaderCaps{
-            .predicate = true,
-            .pattern_match = IsStringType(params.value_type),
-            .nested = params.nested,
-            .value_lookup = params.value_lookup,
-            .cheap_value_lookup = params.value_lookup && params.offset_cache,
-            .exact = !params.nested});
+        ReaderCaps{.predicate = true,
+                   .pattern_match = IsStringType(params.value_type),
+                   .nested = params.nested,
+                   .value_lookup = params.value_lookup,
+                   .cheap_value_lookup = params.UsesOffsetCache(),
+                   .exact = !params.nested});
 }
 
 IndexLoadPlan

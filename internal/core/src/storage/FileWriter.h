@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -235,7 +236,8 @@ class FileWriter {
     static constexpr int64_t MAX_WAIT_US = 5000000;  // 5s
 
     explicit FileWriter(std::string filename,
-                        io::Priority priority = io::Priority::MIDDLE);
+                        io::Priority priority = io::Priority::MIDDLE,
+                        size_t buffer_size = GetBufferSize());
 
     ~FileWriter();
 
@@ -305,10 +307,9 @@ class FileWriter {
     // Used by FileWriterTestAccessor to block the sync point deterministically.
     std::function<void()> sync_file_data_hook_for_test_;
 
-    // for global configuration
-    static WriteMode
-        mode_;  // The write mode, which can be 'buffered' (default) or 'direct'.
-    static size_t buffer_size_;
+    // QueryNode can refresh the defaults concurrently with index loading.
+    static std::atomic<WriteMode> mode_;
+    static std::atomic<size_t> buffer_size_;
 
     // for rate limiter
     io::Priority priority_;
