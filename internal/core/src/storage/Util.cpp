@@ -2152,13 +2152,24 @@ ReadFieldDataFromManifestInto(const std::string& manifest_path,
         }
         uint64_t source_rows = 0;
         for (const auto& file : group->files) {
-            source_rows += file.end_index - file.start_index;
+            if (file.start_index < 0 || file.end_index <= file.start_index) {
+                ThrowInfo(DataFormatBroken,
+                          "Invalid manifest row range [{}, {})",
+                          file.start_index,
+                          file.end_index);
+            }
+            const auto rows =
+                static_cast<uint64_t>(file.end_index - file.start_index);
+            if (rows > std::numeric_limits<uint64_t>::max() - source_rows) {
+                ThrowInfo(DataFormatBroken, "Manifest row count overflow");
+            }
+            source_rows += rows;
         }
         if (source_rows != expected_rows) {
             return std::nullopt;
         }
         auto reader = CreateManifestFieldReader(
-            column_groups, nullptr, column, MakeInternalProperties(properties));
+            column_groups, nullptr, column, MakeScanProperties(properties));
         auto read = ReadVectorInput(
             *reader,
             expected_rows,
@@ -2344,7 +2355,7 @@ VisitFieldDataFromManifestPaged(
             arrow::Schema({arrow_schema->field(0)->WithName(column_name)}));
     }
 
-    auto scan_properties = MakeInternalProperties(loon_ffi_properties);
+    auto scan_properties = MakeScanProperties(loon_ffi_properties);
     // Index builds carry the task budget on their private properties.
     // Analyze supplies the same per-reader share directly.
     if (!scan_properties->contains(PROPERTY_READER_RECORD_BATCH_MAX_SIZE)) {

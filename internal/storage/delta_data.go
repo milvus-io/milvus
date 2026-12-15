@@ -184,7 +184,8 @@ func (dl *DeleteLog) parse(val string, key *Int64PrimaryKey) error {
 			if pkRes.Type != gjson.String {
 				return merr.WrapErrDataIntegrityMsg("invalid delete log: pkType is VarChar but pk is not a string in %s", val)
 			}
-			dl.Pk = &VarCharPrimaryKey{Value: pkRes.String()}
+			// gjson may return a substring of the current Arrow batch.
+			dl.Pk = NewVarCharPrimaryKey(pkRes.String())
 		default:
 			return merr.WrapErrDataIntegrityMsg("invalid delete log: unsupported pkType %d in %s", dl.PkType, val)
 		}
@@ -301,9 +302,17 @@ func (data *DeleteData) Size() int64 {
 
 // DeleteBatchSize returns the prefix fitting the write buffer and its size,
 // including timestamps. One oversized row still makes progress.
-func DeleteBatchSize(pks []PrimaryKey, limit int64) (rows int, bytes int64) {
-	for _, pk := range pks {
-		size := pk.Size() + 8
+func DeleteBatchSize(pks []PrimaryKey, selected []int, limit int64) (rows int, bytes int64) {
+	n := len(pks)
+	if selected != nil {
+		n = len(selected)
+	}
+	for i := range n {
+		row := i
+		if selected != nil {
+			row = selected[i]
+		}
+		size := pks[row].Size() + 8
 		if rows > 0 && size > limit-bytes {
 			break
 		}
@@ -403,4 +412,27 @@ func buildDeleteRecord(pks []PrimaryKey, tss []Timestamp, rows []int) (r Record,
 	}
 
 	return NewSimpleArrowRecord(record, field2Col), tsFrom, tsTo, nil
+}
+
+// SelectRecord copies only the matches. The source can be reused as soon
+// as the scanner advances, including when one PK matched several segments.
+func (b *DeleteBatch) SelectRecord(rows []int) (Record, error) {
+	record, _, _, err := buildDeleteRecord(b.Pks, b.Tss, rows)
+	return record, err
+}
+
+// WriteDeletes streams the pieces of one deltalog without rebuilding the
+// primary keys or combining the pieces in a second allocation.
+func (b *OutputBatch) WriteDeletes(writer RecordWriter) (uint64, uint64, error) {
+	from, to := uint64(math.MaxUint64), uint64(0)
+	for _, record := range b.Records {
+		for _, ts := range record.Column(1).(*array.Int64).Int64Values() {
+			from = min(from, uint64(ts))
+			to = max(to, uint64(ts))
+		}
+		if err := writer.Write(record); err != nil {
+			return 0, 0, err
+		}
+	}
+	return from, to, nil
 }

@@ -206,7 +206,6 @@ func (w *MultiSegmentWriter) sealWriter() error {
 		return nil
 	}
 	writer, id := w.writer, w.currentSegmentID
-	w.writer = nil
 	ctx, channel, size, version := w.ctx, w.channel, w.segmentSize, w.storageVersion
 	finish := func() (*datapb.CompactionSegment, error) {
 		result, err := finalizeCompactionWriter(ctx, writer, id, channel, size, version)
@@ -218,9 +217,14 @@ func (w *MultiSegmentWriter) sealWriter() error {
 	// Resident text columns belong to this output. Finish the writer and build
 	// its indexes before the next segment starts collecting rows.
 	if w.textIndexes == nil {
-		w.commits.Seal(finish)
+		if err := w.commits.Seal(finish); err != nil {
+			_ = w.Abort()
+			return err
+		}
+		w.writer = nil
 		return nil
 	}
+	w.writer = nil
 	if err := ctx.Err(); err != nil {
 		storage.AbortBinlogWriter(writer.BinlogRecordWriter)
 		return err
@@ -444,17 +448,20 @@ func (w *MultiSegmentWriter) Abort() error {
 	if w == nil {
 		return nil
 	}
-	if w.writer != nil {
-		if aborter, ok := w.writer.BinlogRecordWriter.(interface{ Abort() }); ok {
-			aborter.Abort()
-			w.writer = nil
-		} else {
-			// Legacy writers require Close for cleanup. Do not publish this output.
-			writer := w.writer
-			w.writer = nil
-			w.commits.Seal(func() (*datapb.CompactionSegment, error) { return nil, writer.Close() })
-		}
-	}
 	_, err := w.commits.Wait()
-	return err
+	if w.writer == nil {
+		return err
+	}
+	writer := w.writer
+	w.writer = nil
+	if aborter, ok := writer.BinlogRecordWriter.(interface{ Abort() }); ok {
+		aborter.Abort()
+		return err
+	}
+	// Legacy writers require Close for cleanup.
+	closeErr := writer.Close()
+	if err != nil {
+		return err
+	}
+	return closeErr
 }

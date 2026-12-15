@@ -57,7 +57,6 @@ type reshardPlanExecutor struct {
 	reshardPolicy
 	ctx      context.Context
 	writer   *fragmentWriter
-	buckets  []bucket
 	manifest *importv3pb.ReshardManifest
 	counters reshardRunCounters
 	// stageTimings is the prepare-stage phase breakdown, written by the stage
@@ -96,9 +95,7 @@ func newReshardPlanExecutor(
 	}, nil
 }
 
-// execute runs the reshard pipeline: read every source through the prepare
-// stage, route batches into buckets, cut full buckets as detached writes, then
-// publish the manifest once every write has landed.
+// Publish only after direct and replayed fragments have both been written.
 func (r *reshardPlanExecutor) execute(ctx context.Context) error {
 	ctx, span := otel.Tracer(typeutil.DataNodeRole).Start(ctx, "ImportV3-Reshard",
 		trace.WithAttributes(
@@ -109,24 +106,32 @@ func (r *reshardPlanExecutor) execute(ctx context.Context) error {
 	defer span.End()
 	r.ctx = ctx
 	runStart := time.Now()
-	workers := max(1, hardware.GetCPUNum())
-	r.routePool = importv2.NewHashWorkers(workers)
-	defer r.routePool.Close()
-	r.buckets = make([]bucket, len(r.plan.GetVchannels())*len(r.plan.GetPartitionIds()))
-	defer func() {
-		// A flushed bucket has transferred its readers to the writer.
-		for i := range r.buckets {
-			r.buckets[i].close()
-		}
-	}()
-	r.writer = newFragmentWriter(ctx, &r.write)
+	r.writer = newFragmentWriter(ctx, &r.write, len(r.plan.GetVchannels())*len(r.plan.GetPartitionIds()))
 	defer r.writer.close()
+	if err := r.routeSources(); err != nil {
+		return err
+	}
+	// No source prefetch, resident bucket or direct upload may overlap
+	// the single-output replay pass.
+	if err := r.writer.replay(r.replayBufferSize); err != nil {
+		return err
+	}
+	r.collectOutcomes()
+	r.counters.runWall = time.Since(runStart)
+	r.observeRunMetrics()
+	r.logSummary()
+	return publishReshardManifest(ctx, r.cm, r.req, r.manifest)
+}
+
+func (r *reshardPlanExecutor) routeSources() error {
+	r.routePool = importv2.NewHashWorkers(max(1, hardware.GetCPUNum()))
+	defer r.routePool.Close()
 	sourceCM, err := importutilv2.NewSourceChunkManager(r.ctx, r.plan.GetOptions(), r.cm)
 	if err != nil {
 		return err
 	}
 	r.source.cm = sourceCM
-	source := newReshardSourceStream(r.ctx, &r.source, r.plan.GetFiles(), r.writer, &r.stageTimings)
+	source := newReshardSourceStream(&r.source, r.plan.GetFiles(), r.writer, &r.stageTimings)
 	err = source.consume(func(batch *storage.InsertData, file *internalpb.ImportFile) error {
 		routeStart := time.Now()
 		err := r.route(batch)
@@ -142,26 +147,19 @@ func (r *reshardPlanExecutor) execute(ctx context.Context) error {
 	}
 	r.counters.readWait = source.readWait
 	partitions := len(r.plan.GetPartitionIds())
-	for i := range r.buckets {
-		if err := r.buckets[i].flush(r.writer, i/partitions, i%partitions); err != nil {
+	for i := range r.writer.buckets {
+		if err := r.writer.buckets[i].flush(r.writer, i/partitions, i%partitions); err != nil {
 			return err
 		}
 	}
-	if err := r.writer.wait(); err != nil {
-		return err
-	}
-	r.collectOutcomes()
-	r.counters.runWall = time.Since(runStart)
-	r.observeRunMetrics()
-	r.logSummary()
-	return publishReshardManifest(ctx, r.cm, r.req, r.manifest)
+	return r.writer.wait()
 }
 
 func (r *reshardPlanExecutor) route(batch *storage.InsertData) error {
 	src := importv2.NewRowBatch(r.write.fragmentSchema, batch)
 	partitions := r.plan.GetPartitionIds()
 	return importv2.RouteHashRows(r.write.fragmentSchema, r.plan.GetVchannels(), partitions, batch, r.routePool, func(channel, partition int, rows []int) error {
-		return r.buckets[channel*len(partitions)+partition].append(r.writer, channel, partition, src, rows)
+		return r.writer.buckets[channel*len(partitions)+partition].append(r.writer, channel, partition, src, rows)
 	})
 }
 

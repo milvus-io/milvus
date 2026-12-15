@@ -397,11 +397,16 @@ func MergeSort(batchSize uint64, schema *schemapb.CollectionSchema, rr []RecordR
 		return nil
 	}
 
+	// Start all inputs before waiting for the first merge head.
+	inputs := make([]*RecordIterator, len(rr))
+	for i, reader := range rr {
+		inputs[i] = NewRecordIterator(reader)
+		defer inputs[i].Release()
+	}
 	advanceRecord := func(ri int) error {
-		rec, err := rr[ri].Next()
-		recs[ri] = rec // assign nil if err
+		rec, err := inputs[ri].Next()
+		recs[ri] = rec
 		if err != nil {
-			// Next invalidates the previous record, including on EOF.
 			clear(outputColumns[ri])
 			clear(keys[ri])
 			return err
@@ -463,6 +468,7 @@ func MergeSort(batchSize uint64, schema *schemapb.CollectionSchema, rr []RecordR
 		return nil
 	}
 
+	// Seed in input order regardless of read completion order.
 	for i := range rr {
 		if err := advanceRecord(i); err != nil {
 			if err == io.EOF {

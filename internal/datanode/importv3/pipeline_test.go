@@ -779,6 +779,8 @@ func TestExecuteReshardPlanSplitsOversizedSourceBatch(t *testing.T) {
 				1: staticReshardReader(&scriptReader{batches: []*storage.InsertData{fix.wideBatch(0)}, size: 6 << 20}),
 			}, recorder)
 			require.NoError(t, executeReshardPlan(context.Background(), nil, req, plan, nil, nil, NewMetrics(1), nil, 2<<30))
+			// Neither case can combine more data in a replay pass.
+			require.NoDirExists(t, storage.OutputSpillRoot())
 			require.Equal(t, tc.split, len(recorder.rows) > 1)
 			var rows int64
 			for i, n := range recorder.rows {
@@ -919,6 +921,44 @@ func TestExecuteReshardPlanFlushErrorFailsRun(t *testing.T) {
 	// timeout. A global NumGoroutine check would instead catch unrelated
 	// background drift (for example paramtable's config refresher starting
 	// lazily).
+}
+
+func TestReshardWriteFailureCancelsFieldFunctions(t *testing.T) {
+	initReshardPipelineParams(t)
+	fix := newReshardPipelineFixture()
+	second := fix.batch(2)
+	reader := &scriptReader{batches: []*storage.InsertData{fix.batch(1), second}, size: 100}
+	plan := fix.plan([]*internalpb.ImportFile{fix.source(1)}, 1)
+	req := fix.request(plan, 3)
+	req.ReadBasisBytes = 1
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	started := make(chan struct{})
+	functions := mockey.Mock(runFieldFunctions).To(func(ctx context.Context, _ *schemapb.CollectionSchema, data *storage.InsertData) error {
+		if data != second {
+			return nil
+		}
+		close(started)
+		<-ctx.Done()
+		return ctx.Err()
+	}).Build()
+	defer functions.UnPatch()
+	recorder := &reshardCallRecorder{
+		onWrite: func(_ int, _ fragmentInput) error {
+			select {
+			case <-started:
+				return merr.WrapErrImportSysFailedMsg("injected flush failure")
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+	}
+	mockReshardBoundaries(t, map[int64]reshardReaderBuilder{1: staticReshardReader(reader)}, recorder)
+	err := executeReshardPlan(ctx, nil, req, plan, nil, nil, NewMetrics(1), nil, 0)
+	require.ErrorContains(t, err, "injected flush failure")
+	require.NoError(t, ctx.Err())
+	require.Zero(t, recorder.publishCalled.Load())
 }
 
 // TestStartReshardPrepareKeepsOrderAndSkipsEmpty pins the stage contract:
@@ -1100,17 +1140,17 @@ func TestExecuteReshardPlanRunsFunctionsInPrepareStage(t *testing.T) {
 	require.Equal(t, 3, totalRows)
 }
 
-// TestCleanImportV3PrefixesRemovesMergeIntermediatesOnly pins the startup contract: the
-// local merge root is garbage after a restart and must be removed, while the
+// TestCleanOutputSpillPreservesDurableFragments pins the startup contract: the
+// local scratch directory is garbage after a restart and must be removed, while the
 // import_v3 prefix holds durable reshard output under local storage and must
-// survive the cleanup (see importV3MergeRootDir).
-func TestCleanImportV3PrefixesRemovesMergeIntermediatesOnly(t *testing.T) {
+// survive the cleanup.
+func TestCleanOutputSpillPreservesDurableFragments(t *testing.T) {
 	paramtable.Init()
 	t.Cleanup(func() { paramtable.Get().Reset(paramtable.Get().LocalStorageCfg.Path.Key) })
 	root := t.TempDir()
 	paramtable.Get().Save(paramtable.Get().LocalStorageCfg.Path.Key, root)
 
-	spill := path.Join(root, importV3MergeRootDir, "1", "2", "3", "chunk.bin")
+	spill := path.Join(storage.OutputSpillRoot(), "1", "2", "3", "chunk.bin")
 	require.NoError(t, os.MkdirAll(path.Dir(spill), 0o755))
 	require.NoError(t, os.WriteFile(spill, []byte("leftover"), 0o600))
 
@@ -1118,9 +1158,9 @@ func TestCleanImportV3PrefixesRemovesMergeIntermediatesOnly(t *testing.T) {
 	require.NoError(t, os.MkdirAll(path.Dir(fragment), 0o755))
 	require.NoError(t, os.WriteFile(fragment, []byte("durable"), 0o600))
 
-	CleanImportV3Prefixes()
+	storage.CleanOutputSpill()
 
-	_, err := os.Stat(path.Join(root, importV3MergeRootDir))
+	_, err := os.Stat(storage.OutputSpillRoot())
 	require.True(t, os.IsNotExist(err), "local merge root must be removed, got: %v", err)
 	got, err := os.ReadFile(fragment)
 	require.NoError(t, err, "durable reshard output must survive the startup cleanup")

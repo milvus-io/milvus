@@ -399,9 +399,11 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 	hasTTLField := t.ttlFieldID >= common.StartOfUserFieldID
 	var totalRowsRead int64
 
+	records := storage.NewRecordIterator(input.reader)
+	defer records.Release()
 	for {
 		var r storage.Record
-		r, err = input.reader.Next()
+		r, err = records.Next()
 		if err != nil {
 			if err == sio.EOF {
 				err = nil

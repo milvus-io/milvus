@@ -19,12 +19,14 @@ package importv2
 import (
 	"context"
 	"io"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bytedance/mockey"
@@ -187,7 +189,7 @@ func TestSnapshotCMEKTargetOnlyNullableTextBothPhases(t *testing.T) {
 	}).Build()
 	defer openPatch.UnPatch()
 	imported := 0
-	syncPatch := mockey.Mock((*ImportTask).submitRows).To(func(_ *ImportTask, rows *storage.InsertData, _ int64, _ *[]importWrite) error {
+	syncPatch := mockey.Mock((*ImportTask).submitRows).To(func(_ *ImportTask, rows *storage.InsertData, _ *importOutputs) error {
 		imported += rows.GetRowNum()
 		assert.Equal(t, int64(42), rows.Data[100].GetRow(0))
 		assert.Equal(t, []bool{false}, rows.Data[101].GetValidData())
@@ -497,7 +499,7 @@ func TestSnapshotL0BothImportPhases(t *testing.T) {
 			deltaPatch := mockey.Mock(packed.GetDeltaLogPathsFromManifest).Return(manifestDeletes, nil).Build()
 			defer deltaPatch.UnPatch()
 			var imported []int64
-			syncPatch := mockey.Mock((*ImportTask).submitRows).To(func(task *ImportTask, rows *storage.InsertData, _ int64, _ *[]importWrite) error {
+			syncPatch := mockey.Mock((*ImportTask).submitRows).To(func(task *ImportTask, rows *storage.InsertData, _ *importOutputs) error {
 				assert.Same(t, targetCM, task.cm, "source resolution must not replace the target writer client")
 				assert.Same(t, targetCfg, task.req.StorageConfig)
 				for i := 0; i < rows.GetRowNum(); i++ {
@@ -1136,6 +1138,127 @@ func (s *SchedulerSuite) TestScheduler_ReadFileStat() {
 	s.NoError(err)
 }
 
+func TestImportOutputsReplayAcrossFiles(t *testing.T) {
+	paramtable.Init()
+	for _, tc := range []struct {
+		name    string
+		syncErr error
+	}{
+		{"success", nil},
+		{"sync failure", errors.New("sync failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key := paramtable.Get().LocalStorageCfg.Path.Key
+			paramtable.Get().Save(key, t.TempDir())
+			t.Cleanup(func() { paramtable.Get().Reset(key) })
+			req := &datapb.ImportRequest{
+				TaskID: 1, CollectionID: 2, PartitionIDs: []int64{3}, Vchannels: []string{"ch"},
+				ReadBasisBytes: 384, StorageVersion: storage.StorageV2,
+				Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+					{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+				}},
+			}
+			for id := range int64(4) {
+				req.RequestSegments = append(req.RequestSegments, &datapb.ImportRequestSegment{
+					SegmentID: id + 10, PartitionID: 3, Vchannel: "ch",
+				})
+			}
+			manager := NewTaskManager()
+			mgr := syncmgr.NewMockSyncManager(t)
+			task := NewImportTask(req, manager, mgr, nil, taskcommon.Resource{}).(*ImportTask)
+			defer task.Cancel()
+			manager.Add(task)
+			outputs := task.newOutputs()
+			require.EqualValues(t, 48, outputs.spill.Share)
+			require.EqualValues(t, 96, outputs.spill.ReplayBatch)
+			// Each file contributes two rows per segment. The first file
+			// fills every share exactly. The second starts local staging.
+			for file := range 2 {
+				data := &storage.InsertData{Data: map[int64]storage.FieldData{
+					common.RowIDField:     &storage.Int64FieldData{Data: make([]int64, 8)},
+					common.TimeStampField: &storage.Int64FieldData{Data: make([]int64, 8)},
+					100:                   &storage.Int64FieldData{Data: make([]int64, 8)},
+				}}
+				require.NoError(t, task.submitRows(data, outputs))
+				if file == 0 {
+					require.NoDirExists(t, storage.OutputSpillRoot())
+				}
+			}
+			require.DirExists(t, storage.OutputSpillRoot())
+			var rows []int64
+			build := outputs.build
+			outputs.build = func(segment *datapb.ImportRequestSegment, batch storage.OutputBatch) (*syncmgr.SyncTask, error) {
+				rows = append(rows, batch.Rows)
+				return build(segment, batch)
+			}
+			want := []int64{4, 4, 4, 4}
+			if tc.syncErr != nil {
+				want = want[:1]
+			}
+			mgr.EXPECT().SyncDataWithChunkManager(mock.Anything, mock.Anything, mock.Anything).
+				Return(conc.Go(func() (struct{}, error) { return struct{}{}, tc.syncErr }), nil).Times(len(want))
+			err := conc.BlockOnAll(outputs.finish(nil, manager, task.GetTaskID(), task.metaCaches)...)
+			require.ErrorIs(t, err, tc.syncErr)
+			require.Equal(t, want, rows)
+			entries, err := os.ReadDir(storage.OutputSpillRoot())
+			require.NoError(t, err)
+			require.Empty(t, entries)
+			if tc.syncErr != nil {
+				failed := manager.Get(task.GetTaskID()).(*ImportTask)
+				require.Equal(t, datapb.ImportTaskStateV2_Failed, failed.GetState())
+				require.Empty(t, failed.GetSegmentsInfo())
+			}
+		})
+	}
+}
+
+func TestImportWritesShareOnePendingSyncPerSegment(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mgr := syncmgr.NewMockSyncManager(t)
+		outputs := &importOutputs{
+			ctx: t.Context(), syncMgr: mgr,
+			build: func(*datapb.ImportRequestSegment, storage.OutputBatch) (*syncmgr.SyncTask, error) {
+				return syncmgr.NewSyncTask(), nil
+			},
+		}
+		var writers [2]segmentWriter
+		release := make(chan struct{})
+		first := conc.Go(func() (struct{}, error) {
+			<-release
+			return struct{}{}, nil
+		})
+		mgr.EXPECT().SyncDataWithChunkManager(mock.Anything, mock.Anything, mock.Anything).
+			Return(first, nil).Once()
+		completed := conc.Go(func() (struct{}, error) { return struct{}{}, nil })
+		mgr.EXPECT().SyncDataWithChunkManager(mock.Anything, mock.Anything, mock.Anything).
+			Return(completed, nil).Twice()
+		submit := func(i int) error {
+			return outputs.submit(&writers[i].commits, nil, storage.OutputBatch{}, 32)
+		}
+		require.NoError(t, submit(0))
+		synctest.Wait()
+		second := make(chan error, 1)
+		go func() { second <- submit(0) }()
+		synctest.Wait()
+		require.Empty(t, second)
+		require.NoError(t, submit(1))
+		close(release)
+		require.NoError(t, <-second)
+		for i := range writers {
+			_, err := writers[i].commits.Wait()
+			require.NoError(t, err)
+		}
+	})
+}
+
+func runImportFile(task *ImportTask, reader importutilv2.Reader) error {
+	outputs := task.newOutputs()
+	err := task.importFile(reader, nil, outputs)
+	return conc.BlockOnAll(outputs.finish([]*conc.Future[any]{conc.Go(func() (any, error) {
+		return nil, err
+	})}, task.manager, task.GetTaskID(), task.metaCaches)...)
+}
+
 func (s *SchedulerSuite) TestScheduler_ImportFile() {
 	s.syncMgr.EXPECT().SyncDataWithChunkManager(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, task syncmgr.Task, cm storage.ChunkManager, callbacks ...func(error) error) (*conc.Future[struct{}], error) {
 		future := conc.Go(func() (struct{}, error) {
@@ -1184,7 +1307,7 @@ func (s *SchedulerSuite) TestScheduler_ImportFile() {
 	}
 	importTask := NewImportTask(importReq, s.manager, s.syncMgr, s.cm, taskcommon.Resource{})
 	s.manager.Add(importTask)
-	err = importTask.(*ImportTask).importFile(s.reader, nil)
+	err = runImportFile(importTask.(*ImportTask), s.reader)
 	s.NoError(err)
 }
 
@@ -1216,7 +1339,7 @@ func (s *SchedulerSuite) TestImportSingleRowWithGeneratedIDs() {
 		func(context.Context, syncmgr.Task, storage.ChunkManager, ...func(error) error) (*conc.Future[struct{}], error) {
 			return conc.Go(func() (struct{}, error) { return struct{}{}, nil }), nil
 		}).Once()
-	s.Require().NoError(task.importFile(reader, nil))
+	s.Require().NoError(runImportFile(task, reader))
 	s.Greater(int64(data.GetRowSize(0)), req.GetReadBasisBytes())
 	s.Equal(req.GetReadBasisBytes(), task.bufferBasis())
 }
@@ -1330,7 +1453,7 @@ func (s *SchedulerSuite) TestScheduler_ImportFileWithFunction() {
 	}
 	importTask := NewImportTask(importReq, s.manager, s.syncMgr, s.cm, taskcommon.Resource{})
 	s.manager.Add(importTask)
-	err = importTask.(*ImportTask).importFile(s.reader, nil)
+	err = runImportFile(importTask.(*ImportTask), s.reader)
 	s.NoError(err)
 }
 
@@ -1764,7 +1887,7 @@ func TestImportWriteBufferUsesOutputSegments(t *testing.T) {
 			req.RequestSegments = append(req.RequestSegments, &datapb.ImportRequestSegment{SegmentID: int64(i + 1), Vchannel: "a", PartitionID: 1})
 		}
 		task := &ImportTask{req: req}
-		require.Equal(t, taskcost.NewBudget(req.ReadBasisBytes).WriteBufferBytes(tc.outputs), task.writeBufferSize())
+		require.Equal(t, taskcost.NewBudget(req.ReadBasisBytes).WriteBufferBytes(tc.outputs), task.newOutputs().spill.Share)
 	}
 }
 
@@ -1784,7 +1907,7 @@ func TestSnapshotWriteBufferIndependentOfReaderReservation(t *testing.T) {
 	require.NoError(t, err)
 	for _, admitted := range []int64{private, shared} {
 		require.EqualValues(t, 64<<20, admitted)
-		require.Equal(t, taskcost.NewBudget(req.ReadBasisBytes).WriteBufferBytes(2), task.writeBufferSize())
+		require.Equal(t, taskcost.NewBudget(req.ReadBasisBytes).WriteBufferBytes(2), task.newOutputs().spill.Share)
 	}
 }
 
@@ -1806,7 +1929,7 @@ func TestImportInitializesSharedSegmentBeforeSync(t *testing.T) {
 	require.Equal(t, packed.MarshalManifestPath(base, packed.ManifestEarliest), initial.ManifestPath())
 	next := packed.MarshalManifestPath(base, 7)
 	for i := range req.Files {
-		_, err := NewSyncTask(task.allocator, task.metaCaches, 0, 3, 2, 1, "ch", &storage.InsertData{}, nil, nil, req.StorageConfig, nil)
+		_, err := NewSyncTask(task.allocator, task.metaCaches, req.RequestSegments[0], 1, &syncmgr.SyncPack{}, req.StorageConfig, nil)
 		require.NoError(t, err)
 		if i == 0 {
 			cache.UpdateSegments(metacache.MergeSegmentAction(metacache.UpdateNumOfRows(10), metacache.UpdateManifestPath(next)), metacache.WithSegmentIDs(3))

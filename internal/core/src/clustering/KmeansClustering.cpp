@@ -117,8 +117,8 @@ KmeansClustering::ReadSegment(const Segment& segment,
             offset);
     } else {
         // V1 has no row-range API. Skip the sampled prefix across binlogs.
-        const auto batch =
-            std::max<size_t>(1, read_batch_bytes_ / FILE_SLICE_SIZE);
+        const auto slice_size = std::max<int64_t>(1, FILE_SLICE_SIZE.load());
+        const auto batch = std::max<size_t>(1, read_batch_bytes_ / slice_size);
         const auto& files = segment.files;
         for (size_t i = 0;
              i < files.size() && (read_to_end || delivered < rows);

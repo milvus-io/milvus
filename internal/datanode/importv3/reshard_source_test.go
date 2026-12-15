@@ -66,16 +66,17 @@ func TestReshardSourceEOFRetriesFragmentFailure(t *testing.T) {
 
 	s := newTestScheduler(1)
 	submitAdmit(t, s, newFakeTask(10, 1, 1, func(ctx context.Context) (any, error) {
-		w := newFragmentWriter(ctx, nil)
+		w := newFragmentWriter(ctx, nil, 1)
 		defer w.close()
 		// Finish the asynchronous write inside the last Read, so next observes
 		// a closed stage with the writer canceled and the task still live.
 		reader.EXPECT().Read().Run(func() {
-			w.dispatch(0, 0, fragmentInput{rows: 1})
+			w.buckets[0].Rows = 1
+			_ = w.buckets[0].flush(w, 0, 0)
 			_ = w.wait()
 		}).Return(nil, io.EOF).Once()
 		reader.EXPECT().Close().Return().Once()
-		stream := newReshardSourceStream(ctx, &sourceSpec{}, nil, w, &reshardStageTimings{})
+		stream := newReshardSourceStream(&sourceSpec{}, nil, w, &reshardStageTimings{})
 		return nil, stream.consumeFile(&internalpb.ImportFile{Id: 1}, nil)
 	}))
 	snapshot := waitSnapshot(t, s, 10, 1, datapb.ImportTaskStateV2_Retry)

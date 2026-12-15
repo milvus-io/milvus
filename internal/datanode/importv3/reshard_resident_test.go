@@ -30,7 +30,7 @@ import (
 )
 
 func TestFragmentFailureStopsRouting(t *testing.T) {
-	w := newFragmentWriter(t.Context(), nil)
+	w := newFragmentWriter(t.Context(), nil, 1)
 	defer w.close()
 	injected := merr.Wrapf(packed.ErrLoonTransient, "fragment write failed")
 	patch := mockey.Mock(writeFragment).To(
@@ -38,10 +38,11 @@ func TestFragmentFailureStopsRouting(t *testing.T) {
 			return nil, injected
 		}).Build()
 	defer patch.UnPatch()
-	b := bucket{fragmentInput: fragmentInput{rows: 1}}
+	b := &w.buckets[0]
+	b.Rows = 1
 	require.NoError(t, b.flush(w, 0, 0))
 	require.ErrorIs(t, w.wait(), injected)
-	b.rows = 1
+	b.Rows = 1
 	require.ErrorIs(t, b.flush(w, 0, 0), injected)
 	stream := &sourceStream{writer: w}
 	require.ErrorIs(t, stream.consumeFile(&internalpb.ImportFile{Id: 2}, nil), packed.ErrLoonTransient)
@@ -49,15 +50,15 @@ func TestFragmentFailureStopsRouting(t *testing.T) {
 
 func TestSourcePreservesExternalCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
-	w := newFragmentWriter(ctx, nil)
+	w := newFragmentWriter(ctx, nil, 1)
 	defer w.close()
 	cancel()
 	stream := &sourceStream{writer: w}
 	require.ErrorIs(t, stream.consumeFile(&internalpb.ImportFile{Id: 1}, nil), context.Canceled)
 }
 
-func TestSameBucketUploadsOverlapAndPublishInOrder(t *testing.T) {
-	w := newFragmentWriter(t.Context(), nil)
+func TestDifferentBucketsUploadConcurrentlyAndPublishInOrder(t *testing.T) {
+	w := newFragmentWriter(t.Context(), nil, 2)
 	defer w.close()
 	release := make(chan struct{})
 	patch := mockey.Mock(writeFragment).To(
@@ -76,10 +77,9 @@ func TestSameBucketUploadsOverlapAndPublishInOrder(t *testing.T) {
 			return &fragmentOutcome{descriptor: &importv3pb.FragmentDescriptor{Seq: seq}}, nil
 		}).Build()
 	defer patch.UnPatch()
-	var b bucket
-	for range 2 {
-		b.rows = 1
-		require.NoError(t, b.flush(w, 0, 0))
+	for i := range w.buckets {
+		w.buckets[i].Rows = 1
+		require.NoError(t, w.buckets[i].flush(w, 0, i))
 	}
 	require.NoError(t, w.wait())
 	require.Len(t, w.outcomes(), 2)

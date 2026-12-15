@@ -73,7 +73,14 @@ func TestTextIndexReaderArrowStream(t *testing.T) {
 				require.Equal(t, "beta", last.Value(0))
 			}
 			require.False(t, reader.Next())
-			require.NoError(t, reader.Err())
+			if tc.cancelAfterFirst {
+				require.ErrorIs(t, source.Err(), context.Canceled)
+				require.ErrorContains(t, reader.Err(), context.Canceled.Error())
+			} else {
+				cancel() // A completed stream stays at EOF.
+				require.NoError(t, source.Err())
+				require.NoError(t, reader.Err())
+			}
 		})
 	}
 }

@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/util/importutilv2/common"
+	"github.com/milvus-io/milvus/pkg/v3/util/retry"
 )
 
 type roundCountingReader struct {
@@ -46,8 +47,13 @@ func (c *roundCountingReader) ReadAt(p []byte, off int64) (int, error) {
 	return c.Reader.ReadAt(p, off)
 }
 
-func (c *roundCountingReader) Size() (int64, error) { return c.Reader.Size(), nil }
-func (c *roundCountingReader) Close() error         { return nil }
+func newTestRanges(t *testing.T, ctx context.Context, cm *mocks.ChunkManager, size int64) *roundRangeReaderAt {
+	t.Helper()
+	cm.EXPECT().Size(mock.Anything, "source.parquet").Return(size, nil).Once()
+	base, err := common.NewSizingReaderAt(ctx, cm, "source.parquet")
+	require.NoError(t, err)
+	return &roundRangeReaderAt{SizingReaderAt: base, ctx: ctx}
+}
 
 func newTestRoundReader(t *testing.T, base *roundCountingReader) *roundRangeReaderAt {
 	t.Helper()
@@ -58,11 +64,11 @@ func newTestRoundReader(t *testing.T, base *roundCountingReader) *roundRangeRead
 			n, err := base.ReadAt(b, off)
 			return b[:n], err
 		}).Maybe()
-	return newRoundRangeReaderAt(t.Context(), cm, "source.parquet", base)
+	return newTestRanges(t, t.Context(), cm, base.Size())
 }
 
 func TestCoalesceRoundSpans(t *testing.T) {
-	ranges := []rgByteRange{
+	ranges := []chunkRange{
 		{start: 0, end: 100},
 		{start: 100, end: 250},
 		{start: 250, end: 400},
@@ -71,9 +77,9 @@ func TestCoalesceRoundSpans(t *testing.T) {
 	}
 	spans := coalesceRoundSpans(ranges, 500)
 	require.Len(t, spans, 3)
-	assert.Equal(t, rgSpan{startOffset: 0, endOffset: 400, firstSlot: 0, lastSlot: 2}, spans[0])
-	assert.Equal(t, rgSpan{startOffset: 450, endOffset: 500, firstSlot: 3, lastSlot: 3}, spans[1])
-	assert.Equal(t, rgSpan{startOffset: 500, endOffset: 1200, firstSlot: 4, lastSlot: 4}, spans[2])
+	assert.Equal(t, readSpan{startOffset: 0, endOffset: 400, firstSlot: 0, lastSlot: 2}, spans[0])
+	assert.Equal(t, readSpan{startOffset: 450, endOffset: 500, firstSlot: 3, lastSlot: 3}, spans[1])
+	assert.Equal(t, readSpan{startOffset: 500, endOffset: 1200, firstSlot: 4, lastSlot: 4}, spans[2])
 }
 
 func TestRoundRangeReaderAt_CoalescedRead(t *testing.T) {
@@ -84,27 +90,26 @@ func TestRoundRangeReaderAt_CoalescedRead(t *testing.T) {
 	var reads atomic.Int64
 	base := &roundCountingReader{Reader: bytes.NewReader(payload), reads: &reads}
 	rr := newTestRoundReader(t, base)
-	rr.ranges = []rgByteRange{
+	rr.ranges = []chunkRange{
 		{start: 100, end: 1100},
 		{start: 1100, end: 2100},
 		{start: 2100, end: 3100},
 		{start: 3100, end: 4000},
 	}
-	rr.roundBounds = []rgRoundBounds{{start: 0, end: 4}}
-	rr.rgRound = []int{0, 0, 0, 0}
-	rr.effectiveBudget = 16 << 20
+	rr.rounds = []readRound{{start: 0, end: 4, bytes: 3900}}
+	rr.budget = 16 << 20
 
 	prevProcs := runtime.GOMAXPROCS(1)
 	defer runtime.GOMAXPROCS(prevProcs)
 
 	buf := make([]byte, 100)
-	for i, rg := range rr.ranges {
-		n, err := rr.ReadAt(buf, rg.start+50)
+	for i, chunk := range rr.ranges {
+		n, err := rr.ReadAt(buf, chunk.start+50)
 		require.NoError(t, err)
-		require.Equal(t, 100, n, "rg %d", i)
-		assert.Equal(t, payload[rg.start+50:rg.start+150], buf)
+		require.Equal(t, 100, n, "chunk %d", i)
+		assert.Equal(t, payload[chunk.start+50:chunk.start+150], buf)
 	}
-	// All 4 contiguous row groups within one round must be fetched in 1 coalesced ReadAt.
+	// All 4 contiguous column chunks within one round must be fetched in 1 coalesced ReadAt.
 	assert.Equal(t, int64(1), reads.Load())
 	assert.NoError(t, rr.Close())
 	assert.Equal(t, io.EOF, func() error {
@@ -113,31 +118,27 @@ func TestRoundRangeReaderAt_CoalescedRead(t *testing.T) {
 	}())
 }
 
-func TestRoundReaderCrossesBudgetAndBypassesOversizedGroup(t *testing.T) {
+func TestRoundReaderCrossesBudgetAndReadsOversizedGroup(t *testing.T) {
 	payload := []byte("abcdefghijklmnop")
 	var reads atomic.Int64
 	rr := newTestRoundReader(t, &roundCountingReader{Reader: bytes.NewReader(payload), reads: &reads})
 	defer rr.Close()
-	rr.ranges = []rgByteRange{{0, 4}, {4, 8}, {8, 16}}
-	rr.effectiveBudget = 4
-	rr.roundBounds, rr.rgRound = partitionRowGroupsByBudget(rr.ranges, rr.effectiveBudget)
+	rr.ranges = []chunkRange{{0, 4}, {4, 8}, {8, 16}}
+	rr.budget = 4
+	rr.rounds = []readRound{{0, 1, 4}, {1, 2, 4}, {2, 3, 8}}
 	buf := make([]byte, 10)
 	n, err := rr.ReadAt(buf, 2)
 	require.NoError(t, err)
 	require.Equal(t, len(buf), n)
 	require.Equal(t, payload[2:12], buf)
 	require.EqualValues(t, 3, reads.Load())
-	require.Empty(t, rr.roundBufs)
+	require.Empty(t, rr.windows[0].data)
 }
 
-func TestRoundReaderUsesSeekEndForFileSize(t *testing.T) {
+func TestRoundReaderUsesObjectSizeWithoutOpeningStream(t *testing.T) {
 	const path = "source.parquet"
 	data := writePlainParquetInt64(t, 32)
 	cm := cmServingBytes(t, path, data)
-	// Like Azure BlobReader before a sequential read, Size reports zero
-	// even though SeekEnd and ReadAt work.
-	base := common.CustomMockReader(bytes.NewReader(data))
-	cm.EXPECT().Reader(mock.Anything, path).Return(base, nil).Once()
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 		{FieldID: 100, Name: "v", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 	}}
@@ -152,8 +153,8 @@ func TestRoundReaderUsesSeekEndForFileSize(t *testing.T) {
 	size, err := r.Size()
 	require.NoError(t, err)
 	require.Equal(t, int64(len(data)), size)
-	cm.AssertNumberOfCalls(t, "ReadAt", 1)
-	cm.AssertNumberOfCalls(t, "Size", 0)
+	cm.AssertNumberOfCalls(t, "Reader", 0)
+	cm.AssertNumberOfCalls(t, "Size", 1)
 }
 
 func TestRoundReaderInvalidMetadataFallsBackToBase(t *testing.T) {
@@ -179,7 +180,7 @@ func TestRoundReaderInvalidMetadataFallsBackToBase(t *testing.T) {
 				column.TotalCompressedSize = int64(len(data))
 			}
 			reads.Store(0)
-			rr.setParquetReader(pr, int64(len(data)))
+			rr.setParquetReader(pr, int64(len(data)), map[int]bool{0: true})
 			require.Empty(t, rr.ranges)
 			buf := make([]byte, 4)
 			n, err := rr.ReadAt(buf, 0)
@@ -203,9 +204,9 @@ func TestLateColumnReadPreservesCurrentRound(t *testing.T) {
 	var reads atomic.Int64
 	rr := newTestRoundReader(t, &roundCountingReader{Reader: bytes.NewReader(payload), reads: &reads})
 	defer rr.Close()
-	rr.ranges = []rgByteRange{{0, 4}, {4, 8}}
-	rr.effectiveBudget = 4
-	rr.roundBounds, rr.rgRound = partitionRowGroupsByBudget(rr.ranges, rr.effectiveBudget)
+	rr.ranges = []chunkRange{{0, 4}, {4, 8}}
+	rr.budget = 4
+	rr.rounds = []readRound{{0, 1, 4}, {1, 2, 4}}
 	for _, offset := range []int64{0, 4, 1, 5} {
 		var buf [1]byte
 		_, err := rr.ReadAt(buf[:], offset)
@@ -236,10 +237,10 @@ func TestRoundReaderIndependentRangeRequests(t *testing.T) {
 				return data[off : off+length], nil
 			}
 		}).Twice()
-	rr := newRoundRangeReaderAt(ctx, cm, "source.parquet", nil)
-	rr.ranges = []rgByteRange{{0, 4}, {5, 9}}
-	rr.effectiveBudget = 8
-	rr.roundBounds, rr.rgRound = partitionRowGroupsByBudget(rr.ranges, rr.effectiveBudget)
+	rr := newTestRanges(t, ctx, cm, int64(len(data)))
+	rr.ranges = []chunkRange{{0, 4}, {5, 9}}
+	rr.budget = 8
+	rr.rounds = []readRound{{0, 2, 8}}
 	var buf [4]byte
 	for _, off := range []int64{0, 5} {
 		n, err := rr.ReadAt(buf[:], off)
@@ -257,17 +258,63 @@ func TestRoundReaderRangeFailure(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cm := mocks.NewChunkManager(t)
 			cm.EXPECT().ReadAt(mock.Anything, "source.parquet", int64(0), int64(4)).Return([]byte("a"), tc.err).Once()
-			rr := newRoundRangeReaderAt(t.Context(), cm, "source.parquet", nil)
-			rr.ranges = []rgByteRange{{0, 4}}
-			rr.effectiveBudget = 4
-			rr.roundBounds, rr.rgRound = partitionRowGroupsByBudget(rr.ranges, rr.effectiveBudget)
+			rr := newTestRanges(t, retry.WithMaxAttemptsContext(t.Context(), 1), cm, 4)
+			rr.ranges = []chunkRange{{0, 4}}
+			rr.budget = 4
+			rr.rounds = []readRound{{0, 1, 4}}
 			_, err := rr.ReadAt(make([]byte, 4), 0)
 			if tc.err == context.Canceled {
 				require.ErrorIs(t, err, context.Canceled)
 			} else {
 				require.True(t, common.IsTypedIOErr(err))
 			}
-			require.Empty(t, rr.roundBufs)
+			require.Empty(t, rr.windows)
 		})
 	}
+}
+
+func TestOversizedGroupKeepsOneWindowPerColumn(t *testing.T) {
+	data := []byte("abcdefgh----ijklmnop")
+	var reads atomic.Int64
+	rr := newTestRoundReader(t, &roundCountingReader{Reader: bytes.NewReader(data), reads: &reads})
+	rr.ranges = []chunkRange{{0, 8}, {12, 20}}
+	rr.rounds = []readRound{{0, 2, 16}}
+	rr.budget = 8
+	for i := int64(0); i < 8; i++ {
+		for _, off := range []int64{i, 12 + i} {
+			var b [1]byte
+			_, err := rr.ReadAt(b[:], off)
+			require.NoError(t, err)
+			require.Equal(t, data[off], b[0])
+		}
+	}
+	require.EqualValues(t, 4, reads.Load())
+}
+
+func TestRoundReaderRetriesOnlyTruncatedRange(t *testing.T) {
+	cm := mocks.NewChunkManager(t)
+	cm.EXPECT().ReadAt(mock.Anything, "source.parquet", int64(0), int64(4)).Return([]byte("abcd"), nil).Once()
+	cm.EXPECT().ReadAt(mock.Anything, "source.parquet", int64(5), int64(4)).Return([]byte("e"), io.EOF).Once()
+	cm.EXPECT().ReadAt(mock.Anything, "source.parquet", int64(5), int64(4)).Return([]byte("efgh"), nil).Once()
+	rr := newTestRanges(t, retry.WithMaxAttemptsContext(t.Context(), 2), cm, 9)
+	rr.ranges = []chunkRange{{0, 4}, {5, 9}}
+	rr.rounds = []readRound{{0, 2, 8}}
+	rr.budget = 8
+	buf := make([]byte, 4)
+	_, err := rr.ReadAt(buf, 5)
+	require.NoError(t, err)
+	require.Equal(t, "efgh", string(buf))
+}
+
+func TestRoundReaderIgnoresZeroDictionaryOffset(t *testing.T) {
+	data := writePlainParquetInt64(t, 32)
+	rr := newTestRoundReader(t, &roundCountingReader{Reader: bytes.NewReader(data), reads: &atomic.Int64{}})
+	pr, err := file.NewParquetReader(rr)
+	require.NoError(t, err)
+	defer pr.Close()
+	col := pr.MetaData().GetRowGroups()[0].GetColumns()[0].GetMetaData()
+	col.DictionaryPageOffset = new(int64)
+	rr.setParquetReader(pr, int64(len(data)), map[int]bool{0: true})
+	require.Len(t, rr.ranges, 1)
+	require.Equal(t, col.DataPageOffset, rr.ranges[0].start)
 }

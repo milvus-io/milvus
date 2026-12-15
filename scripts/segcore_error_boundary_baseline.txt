@@ -22,9 +22,7 @@ knowhere	internal/core/src/exec/operator/search-groupby/StrictGroupFilteredSearc
 knowhere	internal/core/src/exec/operator/Utils.h
 knowhere	internal/core/src/exec/QueryContext.h
 knowhere	internal/core/src/indexbuilder/VectorBuildMaterializer.cpp
-knowhere	internal/core/src/indexbuilder/VectorBuildMaterializer.h
 knowhere	internal/core/src/indexbuilder/VectorDiskBuildMaterializer.cpp
-knowhere	internal/core/src/indexbuilder/VectorDiskBuildMaterializer.h
 knowhere	internal/core/src/index/contracts/build/VectorBuildInput.h
 knowhere	internal/core/src/index/contracts/query/IVectorReader.h
 knowhere	internal/core/src/index/growing/GrowingVectorSource.h

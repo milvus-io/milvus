@@ -38,6 +38,78 @@
 
 namespace milvus::indexbuilder {
 
+void
+VectorBuildBuffer::Allocate(DataType field_type,
+                            int64_t dim,
+                            bool nullable,
+                            int64_t rows,
+                            int64_t field_size) {
+    if (IsSparseFloatVectorDataType(field_type)) {
+        return;
+    }
+    // An array parent can contain multiple vectors. Only dense input has
+    // a fixed upper bound derived from the number of logical rows.
+    size_t capacity = field_size > 0 ? size_t(field_size) : 0;
+    if (field_type != DataType::VECTOR_ARRAY) {
+        const auto count =
+            index::vector_builder::CheckedSize(rows, "expected row");
+        const auto row_bytes = vector_bytes_per_element(field_type, dim);
+        AssertInfo(row_bytes > 0 &&
+                       count <= std::numeric_limits<size_t>::max() / row_bytes,
+                   "vector input size overflows size_t");
+        const auto bytes = count * row_bytes;
+        capacity = nullable ? std::min(capacity, bytes) : bytes;
+    }
+    // Older requests without field sizes keep their existing staging paths.
+    if (capacity > 0) {
+        Reserve(capacity);
+    }
+}
+
+void
+VectorBuildBuffer::Append(const void* data, size_t bytes, size_t offset) {
+    AssertInfo(bytes <= std::numeric_limits<size_t>::max() - offset,
+               "vector input size overflows size_t");
+    auto* dest = Reserve(offset + bytes, offset);
+    if (bytes != 0) {
+        std::memcpy(dest + offset, data, bytes);
+    }
+}
+
+index::OwnedVectorTensor
+VectorBuildBuffer::Take(size_t used) {
+    AssertInfo(used <= capacity_, "vector buffer used bytes exceed capacity");
+    if (used == 0) {
+        data_.reset();
+    } else if (used != capacity_) {
+        auto data = knowhere::DataSet::AllocateTensor(used);
+        std::memcpy(data.get(), data_.get(), used);
+        data_ = std::move(data);
+    }
+    capacity_ = 0;
+    return std::move(data_);
+}
+
+uint8_t*
+VectorBuildBuffer::Reserve(size_t capacity, size_t used) {
+    AssertInfo(used <= capacity_ && used <= capacity,
+               "vector buffer used bytes exceed capacity");
+    if (!data_ || capacity > capacity_) {
+        // Historical size metadata can underestimate decoded bytes. Use normal
+        // amortized growth rather than copying the prefix for every new row.
+        if (capacity_ <= std::numeric_limits<size_t>::max() / 2) {
+            capacity = std::max(capacity, capacity_ * 2);
+        }
+        auto data = knowhere::DataSet::AllocateTensor(capacity);
+        if (used != 0) {
+            std::memcpy(data.get(), data_.get(), used);
+        }
+        data_ = std::move(data);
+        capacity_ = capacity;
+    }
+    return data_.get();
+}
+
 bool
 VectorPrimaryLayout::IsValid(size_t logical_row) const {
     AssertInfo(logical_row < logical_rows_,
@@ -354,7 +426,8 @@ VectorBuildMaterializer::VectorBuildMaterializer(
     int64_t expected_rows,
     const index::IndexFamily& family,
     const index::BuildParams& params,
-    milvus::OpContext* op_context)
+    milvus::OpContext* op_context,
+    int64_t field_size)
     : field_type_(field_type),
       value_type_(value_type),
       dim_(dim),
@@ -385,6 +458,12 @@ VectorBuildMaterializer::VectorBuildMaterializer(
                       "unsupported vector build value type {}",
                       value_type);
         });
+    input_.Allocate(
+        field_type,
+        dim,
+        index::GetValueFromConfigOrFallback<bool>(params, "nullable", false),
+        expected_rows,
+        field_size);
 }
 
 VectorBuildMaterializer::~VectorBuildMaterializer() = default;
@@ -557,28 +636,19 @@ VectorBuildMaterializer::TryReserveBuild() {
 }
 
 uint8_t*
-VectorBuildMaterializer::AllocateInput() {
-    AssertOpen("allocate input for");
+VectorBuildMaterializer::MutableInput() {
+    AssertOpen("access direct input for");
     AssertInfo(field_type_ != DataType::VECTOR_ARRAY &&
                    !IsSparseFloatVectorDataType(value_type_) &&
                    layout_.LogicalRows() == 0,
                "direct input requires an empty dense vector materializer");
-    const auto row_bytes = vector_bytes_per_element(value_type_, dim_);
-    const auto rows =
-        index::vector_builder::CheckedSize(expected_rows_, "expected row");
-    AssertInfo(
-        row_bytes > 0 && rows <= std::numeric_limits<size_t>::max() / row_bytes,
-        "vector input size overflows size_t");
-    if (!input_) {
-        input_ = knowhere::DataSet::AllocateTensor(rows * row_bytes);
-    }
-    return input_.get();
+    return input_.Data();
 }
 
 void
 VectorBuildMaterializer::FinishInput(size_t rows) {
     AssertOpen("finish input for");
-    AssertInfo(input_ && rows == static_cast<size_t>(expected_rows_) &&
+    AssertInfo(input_.Data() && rows == static_cast<size_t>(expected_rows_) &&
                    layout_.LogicalRows() == 0,
                "direct vector input has {} rows, expected {}",
                rows,
@@ -616,11 +686,24 @@ VectorBuildMaterializer::BuildTyped(
                        ? ValidityView::FromPacked(element_validity_.data())
                        : ValidityView{};
     }
+    index::OwnedVectorTensor tensor;
+    if constexpr (!std::is_same_v<T, sparse_u32_f32>) {
+        const auto bytes =
+            physical_rows * vector_bytes_per_element(value_type_, dim_);
+        if (input_.Data()) {
+            tensor = input_.Take(bytes);
+        } else if (!state.values.empty()) {
+            // Transfer the values accumulated for requests without a field size.
+            tensor = knowhere::DataSet::AllocateTensor(bytes);
+            std::memcpy(tensor.get(), state.values.data(), bytes);
+            std::vector<ValueType>().swap(state.values);
+        }
+    }
     index::VectorBuildInput<T> input{
         .physical_values =
-            input_ ? std::span<const ValueType>(
-                         reinterpret_cast<const ValueType*>(input_.get()),
-                         layout_.PhysicalRows() *
+            tensor ? std::span<const ValueType>(
+                         reinterpret_cast<const ValueType*>(tensor.get()),
+                         physical_rows *
                              vector_bytes_per_element(value_type_, dim_) /
                              sizeof(ValueType))
                    : std::span<const ValueType>(state.values),
@@ -631,7 +714,7 @@ VectorBuildMaterializer::BuildTyped(
         .embedding_offsets = offsets,
         .scalar_fields = field_views,
         .op_context = op_context_,
-        .owned_tensor = std::move(input_),
+        .owned_tensor = std::move(tensor),
     };
     auto builder = std::move(state.builder);
     try {
@@ -795,7 +878,11 @@ VectorBuildMaterializer::AppendBatch(TypedState<T>& state,
             AssertInfo(begin != nullptr || count == 0,
                        "VECTOR_ARRAY value {} has null data",
                        row);
-            if (count != 0) {
+            if (input_.Data()) {
+                const auto vectors = embedding_list_ ? embedding_offsets_.back()
+                                                     : physical_elements_;
+                input_.Append(begin, value.byte_size(), vectors * row_bytes);
+            } else if (count != 0) {
                 state.values.insert(state.values.end(), begin, begin + count);
             }
             if (embedding_list_) {
@@ -844,24 +931,19 @@ VectorBuildMaterializer::AppendBatch(TypedState<T>& state,
                    batch->get_dim(),
                    dim_);
         const auto elements = BatchElementCount<T>(*batch, valid_rows);
-        if (!input_) {
-            AllocateInput();
-        }
         const auto* begin = static_cast<const ValueType*>(batch->Data());
         AssertInfo(begin != nullptr || elements == 0,
                    "vector batch has null physical data");
-        if (elements != 0) {
-            const auto offset = layout_.PhysicalRows() *
-                                vector_bytes_per_element(value_type_, dim_);
-            std::memcpy(
-                input_.get() + offset, begin, elements * sizeof(ValueType));
+        if (input_.Data()) {
+            const auto row_bytes = vector_bytes_per_element(value_type_, dim_);
+            input_.Append(begin,
+                          elements * sizeof(ValueType),
+                          layout_.PhysicalRows() * row_bytes);
+        } else if (elements != 0) {
+            state.values.insert(state.values.end(), begin, begin + elements);
         }
     }
     layout_.Append(batch->Length(), validity);
-    if (layout_.LogicalRows() == static_cast<size_t>(expected_rows_) &&
-        layout_.PhysicalRows() == 0) {
-        input_.reset();
-    }
 }
 
 void

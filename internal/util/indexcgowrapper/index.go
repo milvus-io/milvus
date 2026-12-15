@@ -3,6 +3,7 @@ package indexcgowrapper
 /*
 #cgo pkg-config: milvus_core
 
+#include <stdlib.h>
 #include "indexbuilder/index_c.h"
 #include "common/type_c.h"
 #include "common/arrow_c_data_c.h"
@@ -105,11 +106,17 @@ func buildIndex(ctx context.Context, info *indexcgopb.BuildIndexInfo, reader arr
 type textIndexReader struct {
 	array.RecordReader
 	ctx     context.Context
+	err     error
 	buffers runtime.Pinner
 }
 
 func (r *textIndexReader) Next() bool {
-	if r.ctx.Err() != nil || !r.RecordReader.Next() {
+	if err := r.ctx.Err(); err != nil {
+		r.err = err
+		return false
+	}
+	if !r.RecordReader.Next() {
+		r.err = r.RecordReader.Err()
 		return false
 	}
 	// Arrow retains the array, but the C stream also needs stable pointers
@@ -120,6 +127,11 @@ func (r *textIndexReader) Next() bool {
 		}
 	}
 	return true
+}
+
+// Arrow treats a false Next with a nil Err as a complete stream.
+func (r *textIndexReader) Err() error {
+	return r.err
 }
 
 func (index *CgoIndex) loadTextData(ctx context.Context, reader array.RecordReader) error {
@@ -134,11 +146,15 @@ func (index *CgoIndex) loadTextData(ctx context.Context, reader array.RecordRead
 	// ImportRecordBatchReader moves the stream on success.
 	defer C.releaseTextIndexStream(input)
 	status := C.LoadTextIndexData(index.indexPtr, input)
-	err := HandleCStatus(&status, "failed to load sorted text index data")
-	if ctx.Err() != nil {
-		return ctx.Err()
+	// Preserve the Go error that stopped the stream. A later cancellation
+	// must not mask a native failure such as a genuine row count mismatch.
+	if err := source.Err(); err != nil {
+		if status.error_code != 0 {
+			C.free(unsafe.Pointer(status.error_msg))
+		}
+		return err
 	}
-	return err
+	return HandleCStatus(&status, "failed to load sorted text index data")
 }
 
 func CreateIndexBuilder(ctx context.Context, buildIndexInfo *indexcgopb.BuildIndexInfo) (PreparedIndex, error) {

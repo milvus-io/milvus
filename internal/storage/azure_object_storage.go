@@ -101,36 +101,51 @@ func azureServiceURL(host string, useSSL bool) (string, error) {
 // BlobReader is implemented because Azure's stream body does not have ReadAt and Seek interfaces.
 // BlobReader is not concurrency safe.
 type BlobReader struct {
-	ctx             context.Context
-	client          *blockblob.Client
-	position        int64
-	count           int64
-	body            io.ReadCloser
-	contentLength   int64
-	needResetStream bool
+	ctx           context.Context
+	client        *blockblob.Client
+	position      int64
+	start, end    int64 // Absolute bounds of a range request. A zero end reads to EOF.
+	body          io.ReadCloser
+	contentLength int64
 }
 
 func NewBlobReader(ctx context.Context, client *blockblob.Client, offset, size int64) (*BlobReader, error) {
-	return &BlobReader{ctx: ctx, client: client, position: offset, count: size, needResetStream: true}, nil
+	if offset < 0 || (size > 0 && offset+size < offset) {
+		return nil, merr.WrapErrIoFailedReason("invalid blob range")
+	}
+	r := &BlobReader{ctx: ctx, client: client, position: offset}
+	if size > 0 {
+		r.start, r.end = offset, offset+size
+	}
+	return r, nil
+}
+
+// Azure uses count zero for an open-ended range, including a whole-blob GET.
+func (b *BlobReader) download(offset, count int64) (blob.DownloadStreamResponse, error) {
+	if offset < b.start || (b.end != 0 && offset >= b.end) {
+		return blob.DownloadStreamResponse{}, io.EOF
+	}
+	if b.end != 0 && (count == 0 || count > b.end-offset) {
+		count = b.end - offset
+	}
+	return b.client.DownloadStream(b.ctx, &blob.DownloadStreamOptions{
+		Range: blob.HTTPRange{Offset: offset, Count: count},
+	})
 }
 
 func (b *BlobReader) Read(p []byte) (n int, err error) {
-	if b.needResetStream {
-		opts := &azblob.DownloadStreamOptions{
-			Range: blob.HTTPRange{
-				Offset: b.position,
-				Count:  b.count,
-			},
-		}
-		object, err := b.client.DownloadStream(b.ctx, opts)
+	if b.body == nil {
+		object, err := b.download(b.position, 0)
 		if err != nil {
 			return 0, err
 		}
 		b.body = object.Body
 		b.contentLength = *object.ContentLength
-		b.needResetStream = false
 	}
-
+	// RemoteChunkManager primes the response headers with Read(nil).
+	if len(p) == 0 {
+		return 0, nil
+	}
 	n, err = b.body.Read(p)
 	b.position += int64(n)
 	return n, err
@@ -144,13 +159,10 @@ func (b *BlobReader) Close() error {
 }
 
 func (b *BlobReader) ReadAt(p []byte, off int64) (n int, err error) {
-	httpRange := blob.HTTPRange{
-		Offset: off,
-		Count:  int64(len(p)),
+	if len(p) == 0 {
+		return 0, nil
 	}
-	object, err := b.client.DownloadStream(b.ctx, &blob.DownloadStreamOptions{
-		Range: httpRange,
-	})
+	object, err := b.download(off, int64(len(p)))
 	if err != nil {
 		return 0, err
 	}
@@ -159,26 +171,35 @@ func (b *BlobReader) ReadAt(p []byte, off int64) (n int, err error) {
 }
 
 func (b *BlobReader) Seek(offset int64, whence int) (int64, error) {
-	props, err := b.client.GetProperties(b.ctx, &blob.GetPropertiesOptions{})
-	if err != nil {
-		return 0, err
-	}
-	size := *props.ContentLength
-	var newOffset int64
+	var base int64
 	switch whence {
 	case io.SeekStart:
-		newOffset = offset
 	case io.SeekCurrent:
-		newOffset = b.position + offset
+		base = b.position
 	case io.SeekEnd:
-		newOffset = size + offset
+		props, err := b.client.GetProperties(b.ctx, nil)
+		if err != nil {
+			return 0, err
+		}
+		base = *props.ContentLength
+		if b.end != 0 {
+			base = min(base, b.end)
+		}
 	default:
 		return 0, merr.WrapErrIoFailedReason("invalid whence")
 	}
-
-	b.position = newOffset
-	b.needResetStream = true
-	return newOffset, nil
+	position := base + offset
+	if position < b.start {
+		return 0, merr.WrapErrIoFailedReason("seek before blob range")
+	}
+	if position != b.position {
+		if err := b.Close(); err != nil {
+			return 0, err
+		}
+		b.body = nil
+		b.position = position
+	}
+	return position, nil
 }
 
 func (b *BlobReader) Size() (int64, error) {

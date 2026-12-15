@@ -19,11 +19,14 @@ package parquet
 import (
 	"context"
 	"io"
+	"runtime"
+	"sync/atomic"
 
 	"github.com/apache/arrow/go/v17/arrow/memory"
 	"github.com/apache/arrow/go/v17/parquet"
 	"github.com/apache/arrow/go/v17/parquet/file"
 	"github.com/apache/arrow/go/v17/parquet/pqarrow"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -44,7 +47,8 @@ type reader struct {
 	rowsPerBuffer int
 	rowsRead      int64
 
-	frs map[int64]*FieldReader // fieldID -> FieldReader
+	frs          map[int64]*FieldReader // fieldID -> FieldReader
+	decodeGroups [][]int64
 
 	structFills []structFill
 }
@@ -98,23 +102,22 @@ func (r *reader) fillMissingStructSubFields(insertData *storage.InsertData) erro
 }
 
 func NewReader(ctx context.Context, cm storage.ChunkManager, schema *schemapb.CollectionSchema, path string, bufferSize int) (*reader, error) {
-	cmReader, err := cm.Reader(ctx, path)
+	base, err := common.NewSizingReaderAt(ctx, cm, path)
 	if err != nil {
 		return nil, err
 	}
-	retryableReader := newRoundRangeReaderAt(ctx, cm, path, common.NewRetryableReader(ctx, path, cmReader))
+	ranges := &roundRangeReaderAt{SizingReaderAt: base, ctx: ctx}
 
 	// The range reader owns remote prefetch. Parquet only needs its decoder scratch.
 	props := &parquet.ReaderProperties{
 		BufferSize:            parquet.DefaultBufSize,
 		BufferedStreamEnabled: true,
 	}
-	r, err := file.NewParquetReader(retryableReader, file.WithReadProps(props))
+	r, err := file.NewParquetReader(ranges, file.WithReadProps(props))
 	if err != nil {
-		retryableReader.Close()
+		ranges.Close()
 		return nil, common.WrapDecodeErr(err, "new parquet reader failed")
 	}
-	roundRows := retryableReader.setParquetReader(r, int64(bufferSize))
 	mlog.Info(ctx, "parquet file info", mlog.Int("row group num", r.NumRowGroups()),
 		mlog.Int64("num rows", r.NumRows()))
 
@@ -143,16 +146,33 @@ func NewReader(ctx context.Context, cm storage.ChunkManager, schema *schemapb.Co
 		r.Close()
 		return nil, err
 	}
+	// Sub-fields of one Parquet column can share a shape reader. Keep
+	// them on the same worker and decode independent columns in parallel.
+	groups := make([][]int64, min(len(crs), runtime.GOMAXPROCS(0)))
+	leaves := make(map[int]bool)
+	for id, cr := range crs {
+		i := cr.columnIndex % len(groups)
+		groups[i] = append(groups[i], id)
+		if cr.structReader != nil {
+			for leaf := range cr.structReader.includedLeaves {
+				leaves[leaf] = true
+			}
+		} else {
+			collectLeafColumnIndices(&fileReader.Manifest.Fields[cr.columnIndex], leaves)
+		}
+	}
+	roundRows := ranges.setParquetReader(r, int64(bufferSize), leaves)
 	return &reader{
 		ctx:           ctx,
 		schema:        schema,
-		fileSize:      retryableReader.fileSize,
+		fileSize:      base.FileSize(),
 		r:             r,
 		bufferSize:    bufferSize,
 		count:         count,
 		roundRows:     roundRows,
 		rowsPerBuffer: bufferSize / sizePerRecord,
 		frs:           crs,
+		decodeGroups:  groups,
 		structFills:   newStructFills(schema, crs),
 	}, nil
 }
@@ -181,17 +201,30 @@ func (r *reader) Read() (*storage.InsertData, error) {
 	if err != nil {
 		return nil, err
 	}
-OUTER:
 	for {
 		count := r.nextReadCount()
-		for fieldID, cr := range r.frs {
-			ok, err := cr.appendNext(insertData.Data[fieldID], count)
-			if err != nil {
-				return nil, err
-			}
-			if !ok {
-				break OUTER
-			}
+		var exhausted atomic.Bool
+		var decode errgroup.Group
+		for _, fields := range r.decodeGroups {
+			decode.Go(func() error {
+				for _, id := range fields {
+					ok, err := r.frs[id].appendNext(insertData.Data[id], count)
+					if err != nil {
+						return err
+					}
+					if !ok {
+						exhausted.Store(true)
+						return nil
+					}
+				}
+				return nil
+			})
+		}
+		if err := decode.Wait(); err != nil {
+			return nil, err
+		}
+		if exhausted.Load() {
+			break
 		}
 		// Fill the sub-fields the file omits chunk by chunk, before the
 		// memory check, so a batch stays within bufferSize plus one chunk
@@ -220,6 +253,7 @@ func (r *reader) Size() (int64, error) {
 func (r *reader) Close() {
 	releaseFieldReaders(r.frs)
 	r.frs = nil
+	r.decodeGroups = nil
 	err := r.r.Close()
 	if err != nil {
 		mlog.Warn(r.ctx, "close parquet reader failed", mlog.Err(err))

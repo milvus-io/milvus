@@ -856,7 +856,7 @@ func NewDeltalogWriter(
 		return NewPackedRecordWriterWithFieldIDNames(bucketName, []string{path}, schema,
 			rwOptions.bufferSize, rwOptions.multiPartUploadSize,
 			[]storagecommon.ColumnGroup{{GroupID: 0, Columns: []int{0, 1}, Fields: []int64{0, common.TimeStampField}}},
-			rwOptions.storageConfig, nil)
+			rwOptions.storageConfig, rwOptions.pluginContext)
 	default:
 		return nil, merr.WrapErrServiceInternalMsg("unsupported storage version %d", rwOptions.version)
 	}
@@ -983,7 +983,7 @@ func NewDeltalogReaderFromBinlogs(
 			schema,
 			rwOptions.bufferSize,
 			rwOptions.storageConfig,
-			nil,
+			rwOptions.pluginContext,
 			rwOptions.externalReader,
 		)
 	default:

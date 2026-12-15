@@ -39,6 +39,35 @@ namespace milvus::indexbuilder {
 using VectorScalarInfo =
     std::unordered_map<int64_t, std::vector<std::vector<uint32_t>>>;
 
+// Both builders append physical vectors and transfer only the used bytes.
+class VectorBuildBuffer {
+ public:
+    void
+    Allocate(DataType field_type,
+             int64_t dim,
+             bool nullable,
+             int64_t rows,
+             int64_t field_size);
+
+    void
+    Append(const void* data, size_t bytes, size_t offset);
+
+    uint8_t*
+    Data() const {
+        return data_.get();
+    }
+
+    index::OwnedVectorTensor
+    Take(size_t used);
+
+ private:
+    uint8_t*
+    Reserve(size_t capacity, size_t used = 0);
+
+    index::OwnedVectorTensor data_;
+    size_t capacity_{0};
+};
+
 class VectorPrimaryLayout {
  public:
     struct Row {
@@ -145,7 +174,8 @@ class VectorBuildMaterializer final : public BuildInputMaterializer {
                             int64_t expected_rows,
                             const index::IndexFamily& family,
                             const index::BuildParams& params,
-                            milvus::OpContext* op_context = nullptr);
+                            milvus::OpContext* op_context = nullptr,
+                            int64_t field_size = 0);
     ~VectorBuildMaterializer() override;
 
     VectorBuildMaterializer(VectorBuildMaterializer&&) noexcept;
@@ -173,7 +203,7 @@ class VectorBuildMaterializer final : public BuildInputMaterializer {
 
     // The caller fills the complete non-null dense tensor before FinishInput.
     uint8_t*
-    AllocateInput();
+    MutableInput();
 
     void
     FinishInput(size_t rows);
@@ -250,7 +280,7 @@ class VectorBuildMaterializer final : public BuildInputMaterializer {
     bool consumed_{false};
     State state_;
     milvus::OpContext* op_context_{nullptr};
-    knowhere::DataSet::TensorPtr input_;
+    VectorBuildBuffer input_;
 };
 
 }  // namespace milvus::indexbuilder

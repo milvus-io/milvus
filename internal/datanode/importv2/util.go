@@ -55,14 +55,11 @@ func WrapTaskNotFoundError(taskID int64) error {
 
 func NewSyncTask(allocator allocator.Interface,
 	metaCaches map[string]metacache.MetaCache,
-	ts uint64,
-	segmentID, partitionID, collectionID int64, vchannel string,
-	insertData *storage.InsertData,
-	deleteData *storage.DeleteData,
-	bm25Stats map[int64]*storage.BM25Stats,
+	segment *datapb.ImportRequestSegment, collectionID int64, syncPack *syncmgr.SyncPack,
 	storageConfig *indexpb.StorageConfig,
 	importTarget *indexcgopb.StoragePluginContext,
 ) (*syncmgr.SyncTask, error) {
+	segmentID, vchannel := segment.GetSegmentID(), segment.GetVchannel()
 	metaCache := metaCaches[vchannel]
 	if metaCache == nil {
 		return nil, merr.WrapErrServiceInternalMsg("missing import channel %s", vchannel)
@@ -71,24 +68,12 @@ func NewSyncTask(allocator allocator.Interface,
 		return nil, merr.WrapErrSegmentNotFound(segmentID, "import failed")
 	}
 
-	segmentLevel := datapb.SegmentLevel_L1
-	if insertData == nil && deleteData != nil {
-		segmentLevel = datapb.SegmentLevel_L0
-	}
-
-	syncPack := &syncmgr.SyncPack{}
-	syncPack.WithPluginContext(importTarget).WithInsertData([]*storage.InsertData{insertData}).
-		WithDeleteData(deleteData).
+	syncPack.WithPluginContext(importTarget).
 		WithCollectionID(collectionID).
-		WithPartitionID(partitionID).
+		WithPartitionID(segment.GetPartitionID()).
 		WithChannelName(vchannel).
 		WithSegmentID(segmentID).
-		WithLevel(segmentLevel).
-		WithDataSource(metrics.BulkinsertDataSourceLabel).
-		WithBatchRows(int64(insertData.GetRowNum()))
-	if bm25Stats != nil {
-		syncPack.WithBM25Stats(bm25Stats)
-	}
+		WithDataSource(metrics.BulkinsertDataSourceLabel)
 
 	task := syncmgr.NewSyncTask().
 		WithAllocator(allocator).

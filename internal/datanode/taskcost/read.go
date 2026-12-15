@@ -67,7 +67,7 @@ func NewBudget(basis int64) Budget {
 // ReadBatchCount is also used by native Analyze, which resolves its training
 // input size after sampling has been planned.
 func ReadBatchCount() int64 {
-	return max(int64(1), paramtable.Get().CommonCfg.ReadBatchCount.GetAsInt64())
+	return paramtable.Get().CommonCfg.ReadBatchCount.GetAsInt64()
 }
 
 // ReadBatchBytes divides one task's read basis across rounds and simultaneous
@@ -78,6 +78,13 @@ func ReadBatchCount() int64 {
 // Pass t for a 2*t task and keep the result positive since zero can mean unlimited.
 func (b Budget) ReadBatchBytes(readers int) int64 {
 	return max(int64(1), b.basis/ReadBatchCount()/int64(max(1, readers)))
+}
+
+// ImportReplayBatchBytes bounds how many spilled records can be combined
+// into one output. A destination that already holds a fragment can stream
+// directly. The fragment target never changes its write buffer.
+func (b Budget) ImportReplayBatchBytes(fragmentSize int64) int64 {
+	return min(b.ReadBatchBytes(1), fragmentSize)
 }
 
 // WriteBufferBytes divides the base task budget (2t) once across all

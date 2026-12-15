@@ -17,40 +17,61 @@
 package storage
 
 import (
-	"sync"
+	"context"
+	"runtime/debug"
 
+	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
-// OutputCommits finalizes sealed outputs asynchronously. Wait drains all
-// submissions and returns their results in order only if all succeeded.
+// OutputCommits belongs to one destination and has a single producer.
+// The producer fills the next buffer while the previous one is being
+// written. Seal waits at the handoff, before a third buffer can be filled.
 type OutputCommits[T any] struct {
-	mu      sync.Mutex
-	commits []*conc.Future[T]
+	pending *conc.Future[T]
+	results []T
 }
 
-func (o *OutputCommits[T]) Seal(closeOutput func() (T, error)) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	o.commits = append(o.commits, conc.Go(closeOutput))
-}
-
-func (o *OutputCommits[T]) Wait() ([]T, error) {
-	o.mu.Lock()
-	commits := o.commits
-	o.commits = nil
-	o.mu.Unlock()
-	var firstErr error
-	results := make([]T, len(commits))
-	for i, commit := range commits {
-		result, err := commit.Await()
-		if firstErr == nil && err != nil {
-			firstErr = err
-		}
-		results[i] = result
+// Seal transfers ownership only on success. If the previous write failed,
+// the caller still owns the current buffer.
+func (o *OutputCommits[T]) Seal(write func() (T, error)) error {
+	if err := o.collect(); err != nil {
+		return err
 	}
-	if firstErr != nil {
-		return nil, firstErr
+	o.pending = conc.Go(func() (result T, err error) {
+		defer func() {
+			if p := recover(); p != nil {
+				mlog.Error(context.Background(), "output write panicked",
+					mlog.Any("panic", p), mlog.ByteString("stack", debug.Stack()))
+				err = merr.WrapErrServiceInternalMsg("output write panicked: %v", p)
+			}
+		}()
+		return write()
+	})
+	return nil
+}
+
+func (o *OutputCommits[T]) collect() error {
+	if o.pending == nil {
+		return nil
+	}
+	result, err := o.pending.Await()
+	if err != nil {
+		return err
+	}
+	o.pending = nil
+	o.results = append(o.results, result)
+	return nil
+}
+
+// Wait drains the last write. Only a complete stream can publish results.
+func (o *OutputCommits[T]) Wait() ([]T, error) {
+	err := o.collect()
+	results := o.results
+	*o = OutputCommits[T]{}
+	if err != nil {
+		return nil, err
 	}
 	return results, nil
 }

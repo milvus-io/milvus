@@ -44,6 +44,22 @@ func TestReadBatchBytes(t *testing.T) {
 	}
 	require.NoError(t, pt.Save(key, "8"))
 	require.EqualValues(t, 32<<20, NewBudget(1<<30).ReadBatchBytes(4))
+	require.NoError(t, pt.Save(key, "1"))
+	require.EqualValues(t, 1<<30, NewBudget(1<<30).ReadBatchBytes(1))
+	for _, value := range []string{"0", "-1", "invalid"} {
+		require.NoError(t, pt.Save(key, value))
+		require.EqualValues(t, 256<<20, NewBudget(1<<30).ReadBatchBytes(1))
+	}
+}
+
+func TestImportReplayBatchBytes(t *testing.T) {
+	paramtable.Init()
+	budget := NewBudget(1 << 30)
+	target := budget.ImportReplayBatchBytes(128 << 20)
+	require.EqualValues(t, 128<<20, target)
+	require.Equal(t, target, budget.WriteBufferBytes(4))
+	require.Less(t, budget.WriteBufferBytes(1024), target)
+	require.EqualValues(t, 256<<20, budget.ImportReplayBatchBytes(512<<20))
 }
 
 func TestWriteBufferBytes(t *testing.T) {

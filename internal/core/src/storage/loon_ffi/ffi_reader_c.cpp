@@ -171,16 +171,8 @@ MakePackedReaderProperties(CStorageConfig c_storage_config,
                            const char* external_source,
                            const char* external_spec,
                            int64_t buffer_size) {
-    auto properties = MakeInternalPropertiesFromStorageConfig(c_storage_config);
-    // Apply data-plane reader defaults here rather than MakeInternalProperties
-    // so QueryNode segment loading via LoonFFIPropertiesSingleton stays unchanged.
-    if (!properties->contains(PROPERTY_READER_PARQUET_PREBUFFER_LAZY)) {
-        (*properties)[PROPERTY_READER_PARQUET_PREBUFFER_LAZY] = false;
-    }
-    if (!properties->contains(PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY)) {
-        (*properties)[PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY] =
-            std::string("bytes");
-    }
+    auto properties =
+        MakeScanProperties(MakeStorageProperties(c_storage_config));
     SetReadBatchBytes(*properties, buffer_size);
     if (external_source != nullptr && external_source[0] != '\0') {
         InjectExternalSpecProperties(*properties,

@@ -18,230 +18,191 @@ package parquet
 
 import (
 	"context"
-	"io"
 	"math"
 	"runtime"
+	"sort"
 	"sync"
 
 	"github.com/apache/arrow/go/v17/parquet/file"
-	"github.com/cockroachdb/errors"
 	"golang.org/x/sync/errgroup"
 
-	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/importutilv2/common"
 )
 
-type rgByteRange struct {
-	start int64
-	end   int64
+type chunkRange struct {
+	start, end int64
 }
 
-type rgRoundBounds struct {
-	start int
-	end   int
+type readRound struct {
+	start, end int // projected chunks in [start, end)
+	bytes      int64
 }
 
-// roundRangeReaderAt partitions a Parquet file's row groups into byte-bounded
-// rounds (each round <= roundBudget bytes, with at least one row group). Each
-// round fetches its row groups in parallel into memory, serves pqarrow's column
-// reads from memory for that round, and releases them before the next round.
+type chunkWindow struct {
+	offset int64
+	data   []byte
+}
+
+// All projected columns advance together at row-group boundaries. Only the
+// current round owns buffers, even when the decoder alternates between columns.
 type roundRangeReaderAt struct {
-	ctx  context.Context
-	base storage.FileReader
-	cm   storage.ChunkManager
-	path string
-
-	fileSize        int64
-	effectiveBudget int64
+	*common.SizingReaderAt
+	ctx    context.Context
+	budget int64
+	ranges []chunkRange
+	rounds []readRound
 
 	mu          sync.Mutex
-	pos         int64
-	ranges      []rgByteRange
-	roundBounds []rgRoundBounds
-	rgRound     []int
-	roundBufs   [][]byte
 	activeRound int
+	windows     []chunkWindow
 }
 
-func newRoundRangeReaderAt(ctx context.Context, cm storage.ChunkManager, path string, base storage.FileReader) *roundRangeReaderAt {
-	return &roundRangeReaderAt{ctx: ctx, cm: cm, path: path, base: base}
-}
-
-func (r *roundRangeReaderAt) setParquetReader(pr *file.Reader, budget int64) []int64 {
-	n := pr.NumRowGroups()
-	if n == 0 || budget <= 0 {
+func (r *roundRangeReaderAt) setParquetReader(pr *file.Reader, budget int64, leaves map[int]bool) []int64 {
+	if budget <= 0 || len(leaves) == 0 {
 		return nil
 	}
-	ranges := make([]rgByteRange, n)
-	for i := 0; i < n; i++ {
-		s, e, ok := rowGroupByteRange(pr, i, r.fileSize)
-		if !ok || (i > 0 && s < ranges[i-1].end) {
-			// Binary search requires ordered, non-overlapping groups. Fall back to ReadAt.
-			return nil
-		}
-		ranges[i] = rgByteRange{start: s, end: e}
-	}
-	roundBounds, rgRound := partitionRowGroupsByBudget(ranges, budget)
-	roundRows := make([]int64, len(roundBounds))
-	for i, round := range rgRound {
-		rows := pr.MetaData().RowGroup(i).NumRows()
-		if rows < 0 || rows > math.MaxInt64-roundRows[round] {
-			return nil
-		}
-		roundRows[round] += rows
-	}
-	r.mu.Lock()
-	r.effectiveBudget = budget
-	r.ranges = ranges
-	r.roundBounds = roundBounds
-	r.rgRound = rgRound
-	r.mu.Unlock()
-	return roundRows
-}
-
-// partitionRowGroupsByBudget groups consecutive row groups into rounds whose
-// byte size stays within budget, advancing at least one row group per round.
-func partitionRowGroupsByBudget(ranges []rgByteRange, budget int64) ([]rgRoundBounds, []int) {
-	rgRound := make([]int, len(ranges))
-	var bounds []rgRoundBounds
-	start := 0
-	for start < len(ranges) {
-		var roundBytes int64
-		end := start
-		for end < len(ranges) {
-			rgBytes := ranges[end].end - ranges[end].start
-			if end > start && rgBytes > budget-roundBytes {
-				break
+	var ranges []chunkRange
+	var rounds []readRound
+	var rows []int64
+	for i := 0; i < pr.NumRowGroups(); i++ {
+		group := pr.MetaData().RowGroup(i)
+		start := len(ranges)
+		for c := range leaves {
+			if c < 0 || c >= group.NumColumns() {
+				return nil
 			}
-			roundBytes += rgBytes
-			rgRound[end] = len(bounds)
-			end++
+			col, err := group.ColumnChunk(c)
+			if err != nil {
+				return nil
+			}
+			off := col.DataPageOffset()
+			if dict := col.DictionaryPageOffset(); col.HasDictionaryPage() && dict > 0 && dict < off {
+				off = dict
+			}
+			size := col.TotalCompressedSize()
+			if off < 0 || size <= 0 || size > r.FileSize()-off {
+				return nil
+			}
+			ranges = append(ranges, chunkRange{off, off + size})
 		}
-		bounds = append(bounds, rgRoundBounds{start: start, end: end})
-		start = end
-	}
-	return bounds, rgRound
-}
-
-func (r *roundRangeReaderAt) Read(p []byte) (int, error) {
-	n, err := r.ReadAt(p, r.pos)
-	r.pos += int64(n)
-	return n, err
-}
-
-func (r *roundRangeReaderAt) Seek(offset int64, whence int) (int64, error) {
-	var next int64
-	switch whence {
-	case io.SeekStart:
-		next = offset
-	case io.SeekCurrent:
-		next = r.pos + offset
-	case io.SeekEnd:
-		next, err := r.base.Seek(offset, io.SeekEnd)
-		if err != nil {
-			return 0, err
+		chunks := ranges[start:]
+		sort.Slice(chunks, func(a, b int) bool { return chunks[a].start < chunks[b].start })
+		var size int64
+		for j := start; j < len(ranges); j++ {
+			// Invalid or overlapping ranges cannot be served by offset lookup.
+			if j > 0 && ranges[j].start < ranges[j-1].end {
+				return nil
+			}
+			size += ranges[j].end - ranges[j].start
 		}
-		// Arrow seeks to the end before reading the footer via ReadAt. Some
-		// object readers only populate Size after a sequential read.
-		r.fileSize = next - offset
-		r.pos = next
-		return next, nil
-	default:
-		return 0, io.ErrUnexpectedEOF
+		if len(rounds) == 0 || size > budget-rounds[len(rounds)-1].bytes {
+			rounds = append(rounds, readRound{start: start})
+			rows = append(rows, 0)
+		}
+		last := len(rounds) - 1
+		if group.NumRows() < 0 || group.NumRows() > math.MaxInt64-rows[last] {
+			return nil
+		}
+		rows[last] += group.NumRows()
+		rounds[last].end = len(ranges)
+		rounds[last].bytes += size
 	}
-	if next < 0 {
-		return 0, io.ErrUnexpectedEOF
-	}
-	r.pos = next
-	return next, nil
+	r.budget, r.ranges, r.rounds = budget, ranges, rounds
+	return rows
 }
 
 func (r *roundRangeReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	var n int
 	for n < len(p) {
-		r.mu.Lock()
-		rgIdx := r.findRowGroup(off)
-		// A late column read must not evict and reload a newer round.
-		if rgIdx < 0 || r.rgRound[rgIdx] < r.activeRound {
-			r.mu.Unlock()
-			more, err := r.base.ReadAt(p[n:], off)
+		idx := sort.Search(len(r.ranges), func(i int) bool { return r.ranges[i].end > off })
+		if idx == len(r.ranges) || off < r.ranges[idx].start {
+			more, err := r.SizingReaderAt.ReadAt(p[n:], off)
 			return n + more, err
 		}
-		rg := r.ranges[rgIdx]
-		if rg.end-rg.start > r.effectiveBudget {
-			// Leave oversized groups to the column reader's bounded range reads.
-			r.roundBufs = nil
-			r.mu.Unlock()
-			more, err := r.base.ReadAt(p[n:], off)
-			return n + more, err
-		}
-		if err := r.ensureRoundLocked(rgIdx); err != nil {
-			r.mu.Unlock()
+		round := sort.Search(len(r.rounds), func(i int) bool { return r.rounds[i].end > idx })
+		buf, err := r.readChunk(round, idx, off, int64(len(p)-n))
+		if err != nil {
 			return n, err
 		}
-		buf := r.roundBufs[rgIdx-r.roundBounds[r.activeRound].start]
-		copied := copy(p[n:], buf[off-rg.start:])
-		r.mu.Unlock()
-		if copied == 0 {
-			return n, io.ErrUnexpectedEOF
-		}
+		copied := copy(p[n:], buf)
 		n += copied
 		off += int64(copied)
 	}
 	return n, nil
 }
 
-func (r *roundRangeReaderAt) findRowGroup(off int64) int {
-	ranges := r.ranges
-	if len(ranges) == 0 {
-		return -1
+// Serialize misses so concurrent reads share one download. Returned slices
+// remain valid when another caller advances the round.
+func (r *roundRangeReaderAt) readChunk(round, idx int, off, length int64) ([]byte, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	chunk := r.ranges[idx]
+	length = min(length, chunk.end-off)
+	if round < r.activeRound {
+		return r.ReadRange(r.ctx, off, length)
 	}
-	// Binary search since row groups are ordered by offset.
-	lo, hi := 0, len(ranges)-1
-	for lo <= hi {
-		mid := (lo + hi) / 2
-		if off < ranges[mid].start {
-			hi = mid - 1
-		} else if off >= ranges[mid].end {
-			lo = mid + 1
-		} else {
-			return mid
+	bounds := r.rounds[round]
+	if r.windows == nil || round != r.activeRound {
+		r.windows = nil
+		windows := make([]chunkWindow, bounds.end-bounds.start)
+		if bounds.bytes <= r.budget {
+			if err := r.prefetch(bounds, windows); err != nil {
+				return nil, err
+			}
 		}
+		r.activeRound, r.windows = round, windows
 	}
-	return -1
+	window := &r.windows[idx-bounds.start]
+	if delta := off - window.offset; delta >= 0 && delta < int64(len(window.data)) {
+		return window.data[delta:], nil
+	}
+	// A row group larger than the round has one sliding window per projected
+	// column. Large decoder requests can go straight to the requested range.
+	window.data = nil
+	share := r.budget / int64(len(r.windows))
+	if length >= share {
+		return r.ReadRange(r.ctx, off, length)
+	}
+	data, err := r.ReadRange(r.ctx, off, min(share, chunk.end-off))
+	if err != nil {
+		return nil, err
+	}
+	*window = chunkWindow{offset: off, data: data}
+	return data, nil
 }
 
-type rgSpan struct {
+type readSpan struct {
 	startOffset int64
 	endOffset   int64
 	firstSlot   int
 	lastSlot    int
 }
 
-// coalesceRoundSpans merges physically contiguous row groups within a round
-// up to maxSpanBytes per S3 Range-GET so small-row-group files avoid per-RG
+// coalesceRoundSpans merges physically contiguous column chunks within a round
+// up to maxSpanBytes per S3 Range-GET so narrow columns avoid per-column
 // request amplification while preserving parallel downloads on large rounds.
-func coalesceRoundSpans(ranges []rgByteRange, maxSpanBytes int64) []rgSpan {
+func coalesceRoundSpans(ranges []chunkRange, maxSpanBytes int64) []readSpan {
 	if len(ranges) == 0 {
 		return nil
 	}
-	spans := make([]rgSpan, 0, len(ranges))
-	cur := rgSpan{
+	spans := make([]readSpan, 0, len(ranges))
+	cur := readSpan{
 		startOffset: ranges[0].start,
 		endOffset:   ranges[0].end,
 		firstSlot:   0,
 		lastSlot:    0,
 	}
 	for i := 1; i < len(ranges); i++ {
-		rg := ranges[i]
-		if rg.start == cur.endOffset && (maxSpanBytes <= 0 || rg.end-cur.startOffset <= maxSpanBytes) {
-			cur.endOffset = rg.end
+		chunk := ranges[i]
+		if chunk.start == cur.endOffset && (maxSpanBytes <= 0 || chunk.end-cur.startOffset <= maxSpanBytes) {
+			cur.endOffset = chunk.end
 			cur.lastSlot = i
 			continue
 		}
 		spans = append(spans, cur)
-		cur = rgSpan{
-			startOffset: rg.start,
-			endOffset:   rg.end,
+		cur = readSpan{
+			startOffset: chunk.start,
+			endOffset:   chunk.end,
 			firstSlot:   i,
 			lastSlot:    i,
 		}
@@ -250,99 +211,34 @@ func coalesceRoundSpans(ranges []rgByteRange, maxSpanBytes int64) []rgSpan {
 	return spans
 }
 
-// Serialize cache misses so concurrent column reads share one download.
-func (r *roundRangeReaderAt) ensureRoundLocked(rgIdx int) error {
-	rnd := r.rgRound[rgIdx]
-	if r.roundBufs != nil && r.activeRound == rnd {
-		return nil
-	}
-	bounds := r.roundBounds[rnd]
-	startRG, endRG := bounds.start, bounds.end
-	ranges := r.ranges[startRG:endRG]
-	r.roundBufs = nil
-	loaded := make([][]byte, endRG-startRG)
-	var roundBytes int64
-	for _, rg := range ranges {
-		roundBytes += rg.end - rg.start
-	}
+func (r *roundRangeReaderAt) prefetch(bounds readRound, windows []chunkWindow) error {
+	ranges := r.ranges[bounds.start:bounds.end]
 	workers := max(1, runtime.GOMAXPROCS(0))
-	maxSpanBytes := max(int64(1), 1+(roundBytes-1)/int64(workers))
-	spans := coalesceRoundSpans(ranges, maxSpanBytes)
-	g, gctx := errgroup.WithContext(r.ctx)
+	maxSpanBytes := 1 + (bounds.bytes-1)/int64(workers)
+	g, ctx := errgroup.WithContext(r.ctx)
 	g.SetLimit(workers)
-	for _, span := range spans {
-		sp := span
+	for _, span := range coalesceRoundSpans(ranges, maxSpanBytes) {
 		g.Go(func() error {
-			if err := gctx.Err(); err != nil {
+			data, err := r.ReadRange(ctx, span.startOffset, span.endOffset-span.startOffset)
+			if err != nil {
 				return err
 			}
-			// A shared MinIO object serializes ReadAt. Each span needs its own
-			// bounded GET, without opening a full-object reader first.
-			expected := sp.endOffset - sp.startOffset
-			spanBuf, err := r.cm.ReadAt(gctx, r.path, sp.startOffset, expected)
-			if err != nil && !errors.Is(err, io.EOF) {
-				return storage.ToMilvusIoError(r.path, err)
-			}
-			if int64(len(spanBuf)) != expected {
-				return storage.ToMilvusIoError(r.path, io.ErrUnexpectedEOF)
-			}
-			for slot := sp.firstSlot; slot <= sp.lastSlot; slot++ {
-				rg := ranges[slot]
-				loaded[slot] = spanBuf[rg.start-sp.startOffset : rg.end-sp.startOffset]
+			for i := span.firstSlot; i <= span.lastSlot; i++ {
+				chunk := ranges[i]
+				windows[i] = chunkWindow{
+					offset: chunk.start,
+					data:   data[chunk.start-span.startOffset : chunk.end-span.startOffset],
+				}
 			}
 			return nil
 		})
 	}
-	if err := g.Wait(); err != nil {
-		return err
-	}
-
-	r.roundBufs = loaded
-	r.activeRound = rnd
-	return nil
+	return g.Wait()
 }
 
 func (r *roundRangeReaderAt) Close() error {
 	r.mu.Lock()
-	r.roundBufs = nil
+	r.windows = nil
 	r.mu.Unlock()
-	return r.base.Close()
-}
-
-func rowGroupByteRange(r *file.Reader, rgIdx int, size int64) (int64, int64, bool) {
-	rgMeta := r.MetaData().RowGroup(rgIdx)
-	if rgMeta.NumColumns() == 0 {
-		return 0, 0, false
-	}
-	var minOff, maxOff int64
-	for c := 0; c < rgMeta.NumColumns(); c++ {
-		col, err := rgMeta.ColumnChunk(c)
-		if err != nil {
-			return 0, 0, false
-		}
-		start := col.DataPageOffset()
-		if start < 0 || start >= size {
-			return 0, 0, false
-		}
-		if col.HasDictionaryPage() {
-			dict := col.DictionaryPageOffset()
-			if dict < 0 || dict > start {
-				return 0, 0, false
-			}
-			start = dict
-		}
-		length := col.TotalCompressedSize()
-		// Validate before addition to avoid overflow on malformed metadata.
-		if length <= 0 || length > size-start {
-			return 0, 0, false
-		}
-		end := start + length
-		if c == 0 || start < minOff {
-			minOff = start
-		}
-		if c == 0 || end > maxOff {
-			maxOff = end
-		}
-	}
-	return minOff, maxOff, maxOff > minOff
+	return nil
 }

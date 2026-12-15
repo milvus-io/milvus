@@ -19,6 +19,8 @@ package storage
 import (
 	"context"
 	"io"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/apache/arrow/go/v17/arrow"
@@ -141,6 +143,60 @@ func TestDeltalogReaderWriter(t *testing.T) {
 			err = reader.Close()
 			assert.NoError(t, err)
 		})
+	}
+}
+
+func TestJSONDeltalogSelectedRows(t *testing.T) {
+	// Span multiple Parquet pages and retain the decoded keys past Close.
+	key := func(i int) string {
+		return strconv.Itoa(i) + strings.Repeat("x", 1024)
+	}
+	src, finish, err := createDeltalogWriter(1, 2, 3, schemapb.DataType_VarChar, 256, "json")
+	require.NoError(t, err)
+	for i := range 2500 {
+		require.NoError(t, src.WriteValue(NewDeleteLog(NewVarCharPrimaryKey(key(i)), uint64(i+1))))
+	}
+	require.NoError(t, src.Close())
+	blob, err := finish()
+	require.NoError(t, err)
+	reader, err := newDeltalogOneFieldReader([]*Blob{blob})
+	require.NoError(t, err)
+
+	dst := newDeltalogStreamWriter(1, 2, 4)
+	writer, err := newDeltalogSerializeWriter(dst, 256)
+	require.NoError(t, err)
+	legacy := &LegacyDeltalogWriter{writer: writer, jsonWriter: dst, pkType: schemapb.DataType_VarChar}
+	require.NoError(t, writer.WriteValue(NewDeleteLog(NewVarCharPrimaryKey("first"), 1)))
+
+	input := &deleteLogToRecordReader{reader: reader, pkType: schemapb.DataType_VarChar}
+	err = VisitDeltalog(context.Background(), input, schemapb.DataType_VarChar, func(b *DeleteBatch) error {
+		var rows []int
+		for i, ts := range b.Tss {
+			if ts%2 == 1 {
+				rows = append(rows, i)
+			}
+		}
+		return b.WriteSelected(legacy, rows)
+	})
+	require.NoError(t, err)
+	require.NoError(t, input.Close())
+	require.NoError(t, writer.Close())
+	out, err := dst.Finalize()
+	require.NoError(t, err)
+	require.Equal(t, int64(1251), out.RowNum)
+	result, err := CreateDeltalogReader([]*Blob{out})
+	require.NoError(t, err)
+	var logs []*DeleteLog
+	for range out.RowNum {
+		entry, err := result.NextValue()
+		require.NoError(t, err)
+		logs = append(logs, *entry)
+	}
+	require.NoError(t, result.Close())
+	require.Equal(t, "first", logs[0].Pk.GetValue())
+	for i, entry := range logs[1:] {
+		require.Equal(t, key(2*i), entry.Pk.GetValue())
+		require.Equal(t, uint64(2*i+1), entry.Ts)
 	}
 }
 

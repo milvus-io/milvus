@@ -1142,7 +1142,7 @@ dataCoord:
     parquetFooterMaxSize: 67108864
     fileNumPerSlot: 4 # The files number per slot for pre-import/import task.
     memoryLimitPerSlot: 160 # Memory per legacy slot in MiB for snapshot and L0 pre-import/import tasks.
-    fragmentSizeInMB: 128 # Target logical size in MiB for one sorted ImportTaskV3 fragment.
+    fragmentSizeInMB: 128 # Target size in MiB for sorted Import V3 fragments and grouping spilled Import V2 records.
     fragmentMergeFanIn: 128 # Maximum direct merge fan-in used by ImportTaskV3. Values must be in [2,1024].
     maxSegmentsPerCopyTask: 100 # Maximum segments per snapshot export or restore copy task, including TEXT snapshots; must be positive.
   gracefulStopTimeout: 5 # seconds. force stop node without graceful stop

@@ -41,7 +41,6 @@ import (
 type sourceStream struct {
 	spec    *sourceSpec
 	files   []*internalpb.ImportFile
-	runCtx  context.Context // bounds function execution across source switches
 	writer  *fragmentWriter // the source ctx derives from its ctx; its error stops the read side
 	timings *reshardStageTimings
 
@@ -52,7 +51,6 @@ type sourceStream struct {
 }
 
 func newReshardSourceStream(
-	runCtx context.Context,
 	spec *sourceSpec,
 	files []*internalpb.ImportFile,
 	writer *fragmentWriter,
@@ -61,7 +59,6 @@ func newReshardSourceStream(
 	return &sourceStream{
 		spec:    spec,
 		files:   files,
-		runCtx:  runCtx,
 		writer:  writer,
 		timings: timings,
 	}
@@ -74,7 +71,7 @@ func (s *sourceStream) consume(visit func(*storage.InsertData, *internalpb.Impor
 		}
 		debug.FreeOSMemory()
 	}
-	return s.runCtx.Err()
+	return s.writer.cancelErr()
 }
 
 func (s *sourceStream) consumeFile(file *internalpb.ImportFile, visit func(*storage.InsertData, *internalpb.ImportFile) error) error {
@@ -94,7 +91,7 @@ func (s *sourceStream) consumeFile(file *internalpb.ImportFile, visit func(*stor
 		return err
 	}
 	defer reader.Close()
-	stage := newReshardPrepareStage(ctx, cancel, s.runCtx, reader, file, s.spec.backup, s.spec.collectionSchema, s.timings)
+	stage := newReshardPrepareStage(ctx, cancel, reader, file, s.spec.backup, s.spec.collectionSchema, s.timings)
 	defer stage.close()
 	for {
 		start := time.Now()
@@ -161,7 +158,7 @@ type reshardPrepareStage struct {
 	file         *internalpb.ImportFile
 	backup       bool
 	schema       *schemapb.CollectionSchema
-	runCtx       context.Context
+	ctx          context.Context
 	idOffset     int64
 	results      <-chan reshardPrepareResult
 	stop         func()
@@ -169,14 +166,10 @@ type reshardPrepareStage struct {
 	timings      *reshardStageTimings
 }
 
-// sourceCtx stops reads on a source switch or write failure. Field functions
-// run under runCtx for the lifetime of the task.
-//
-//nolint:revive // context-as-argument: the reader and functions have different cancellation scopes.
+// Closing a source or failing a fragment write cancels both reads and field functions.
 func newReshardPrepareStage(
 	sourceCtx context.Context,
 	cancelSource context.CancelFunc,
-	runCtx context.Context,
 	reader importutilv2.Reader,
 	file *internalpb.ImportFile,
 	backup bool,
@@ -187,7 +180,7 @@ func newReshardPrepareStage(
 		file:         file,
 		backup:       backup,
 		schema:       schema,
-		runCtx:       runCtx,
+		ctx:          sourceCtx,
 		cancelSource: cancelSource,
 		timings:      timings,
 	}
@@ -210,7 +203,7 @@ func (s *reshardPrepareStage) prepare(batch *storage.InsertData) (*storage.Inser
 	}
 	if !s.backup {
 		functionsStart := time.Now()
-		err := runFieldFunctions(s.runCtx, s.schema, batch)
+		err := runFieldFunctions(s.ctx, s.schema, batch)
 		s.timings.functions.Add(int64(time.Since(functionsStart)))
 		if err != nil {
 			return nil, err

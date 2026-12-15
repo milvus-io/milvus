@@ -166,6 +166,10 @@ func (suite *ReaderSuite) run(dataType schemapb.DataType, elemType schemapb.Data
 		expectInsertData := insertData
 		for fieldID, data := range actualInsertData.Data {
 			suite.Equal(expectRows, data.RowNum())
+			if text, ok := data.(*storage.StringFieldData); ok {
+				scanned := &storage.StringFieldData{Data: text.Data, ValidData: text.ValidData, Nullable: text.Nullable}
+				suite.Equal(scanned.GetMemorySize(), text.GetMemorySize())
+			}
 			for i := 0; i < expectRows; i++ {
 				expect := expectInsertData.Data[fieldID].GetRow(i + offsetBegin)
 				actual := data.GetRow(i)

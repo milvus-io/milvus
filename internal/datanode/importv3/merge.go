@@ -12,7 +12,10 @@ package importv3
 import (
 	"context"
 	"io"
+	"runtime"
 	"runtime/debug"
+
+	"golang.org/x/sync/errgroup"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
@@ -281,22 +284,28 @@ func validateSource(source Source) error {
 }
 
 func openSources(ctx context.Context, sources []Source) ([]storage.RecordReader, error) {
-	readers := make([]storage.RecordReader, 0, len(sources))
-	for _, source := range sources {
-		if err := ctx.Err(); err != nil {
-			closeReaders(readers)
-			return nil, err
-		}
-		reader, err := source.Open(ctx)
-		if err != nil {
-			closeReaders(readers)
-			return nil, merr.Wrapf(err, "open import merge source %q", source.ID)
-		}
-		if reader == nil {
-			closeReaders(readers)
-			return nil, merr.WrapErrDataIntegrityMsg("source %q returned nil reader", source.ID)
-		}
-		readers = append(readers, reader)
+	readers := make([]storage.RecordReader, len(sources))
+	var opens errgroup.Group
+	opens.SetLimit(runtime.GOMAXPROCS(0))
+	for i, source := range sources {
+		opens.Go(func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			reader, err := source.Open(ctx)
+			if err != nil {
+				return merr.Wrapf(err, "open import merge source %q", source.ID)
+			}
+			if reader == nil {
+				return merr.WrapErrDataIntegrityMsg("source %q returned nil reader", source.ID)
+			}
+			readers[i] = reader
+			return nil
+		})
+	}
+	if err := opens.Wait(); err != nil {
+		closeReaders(readers)
+		return nil, err
 	}
 	return readers, nil
 }

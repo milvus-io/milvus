@@ -621,6 +621,16 @@ MakeInternalProperties(
 }
 
 std::shared_ptr<milvus_storage::api::Properties>
+MakeScanProperties(
+    const std::shared_ptr<const milvus_storage::api::Properties>& properties) {
+    auto result = MakeInternalProperties(properties);
+    result->try_emplace(PROPERTY_READER_PARQUET_PREBUFFER_LAZY, false);
+    result->try_emplace(PROPERTY_READER_ASYNC_TASK_SPLIT_STRATEGY,
+                        std::string("bytes"));
+    return result;
+}
+
+std::shared_ptr<milvus_storage::api::Properties>
 MakeInternalPropertiesFromStorageConfig(CStorageConfig c_storage_config) {
     return MakeInternalProperties(MakeStorageProperties(c_storage_config));
 }

@@ -34,7 +34,8 @@ type fragmentOutcome struct {
 type fragmentWriter struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
-	commits storage.OutputCommits[*fragmentOutcome]
+	buckets []bucket
+	spill   storage.OutputSpill
 	// mu guards err and flushWall: the routing side reads Err while
 	// write goroutines store their results.
 	mu        sync.Mutex
@@ -46,33 +47,36 @@ type fragmentWriter struct {
 	sequence atomic.Int64
 }
 
-func newFragmentWriter(ctx context.Context, spec *writeSpec) *fragmentWriter {
+func newFragmentWriter(ctx context.Context, spec *writeSpec, bucketCount int) *fragmentWriter {
 	writeCtx, cancel := context.WithCancel(ctx)
-	return &fragmentWriter{
-		ctx:    writeCtx,
-		cancel: cancel,
-		spec:   spec,
+	w := &fragmentWriter{
+		ctx:     writeCtx,
+		cancel:  cancel,
+		spec:    spec,
+		buckets: make([]bucket, bucketCount),
 	}
+	if spec != nil {
+		w.spill.Share = spec.bufferSize
+		w.spill.ReplayBatch = spec.replayBatchSize
+	}
+	return w
 }
 
-func (w *fragmentWriter) dispatch(channel, partition int, input fragmentInput) {
-	seq := w.sequence.Add(1) - 1
-	w.commits.Seal(func() (*fragmentOutcome, error) {
-		defer input.close()
-		if err := w.ctx.Err(); err != nil {
-			return nil, err
-		}
-		start := time.Now()
-		outcome, err := writeFragment(w.spec, channel, partition, input, seq)
-		w.mu.Lock()
-		defer w.mu.Unlock()
-		w.flushWall += time.Since(start)
-		if err != nil && w.err == nil {
-			w.err = err
-			w.cancel()
-		}
-		return outcome, err
-	})
+func (w *fragmentWriter) write(spec *writeSpec, channel, partition int, input fragmentInput, seq int64) (*fragmentOutcome, error) {
+	defer input.close()
+	if err := w.ctx.Err(); err != nil {
+		return nil, err
+	}
+	start := time.Now()
+	outcome, err := writeFragment(spec, channel, partition, input, seq)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.flushWall += time.Since(start)
+	if err != nil && w.err == nil {
+		w.err = err
+		w.cancel()
+	}
+	return outcome, err
 }
 
 // A failed upload cancels the producer. Preserve the upload error so callers
@@ -93,29 +97,38 @@ func (w *fragmentWriter) Err() error {
 	return w.err
 }
 
-// wait joins every detached write and returns the first write error, if any.
+// Routing assigns sequence numbers across buckets. Reassemble the results
+// in that order only after the last handoff to each bucket.
 func (w *fragmentWriter) wait() error {
-	outcomes, err := w.commits.Wait()
-	if first := w.Err(); first != nil {
-		return first
-	}
-	if err != nil {
-		return err
-	}
-	if len(outcomes) > 0 {
-		w.flushed = make([]*fragmentOutcome, len(outcomes))
+	flushed := make([]*fragmentOutcome, w.sequence.Load())
+	var firstErr error
+	for i := range w.buckets {
+		outcomes, err := w.buckets[i].commits.Wait()
+		if firstErr == nil && err != nil {
+			firstErr = err
+		}
 		for _, outcome := range outcomes {
-			w.flushed[outcome.descriptor.GetSeq()] = outcome
+			flushed[outcome.descriptor.GetSeq()] = outcome
 		}
 	}
+	if err := w.Err(); err != nil {
+		return err
+	}
+	if firstErr != nil {
+		return firstErr
+	}
+	w.flushed = flushed
 	return nil
 }
 
-// close is the deferred cleanup: cancel the read/write side, then join every
-// write before returning from the task.
+// On an early return each bucket still owns its unsealed records.
 func (w *fragmentWriter) close() {
 	w.cancel()
-	_ = w.wait()
+	for i := range w.buckets {
+		w.buckets[i].Release()
+		_, _ = w.buckets[i].commits.Wait()
+	}
+	w.spill.Close()
 }
 
 // outcomes returns the seq-ordered fragment outcomes. It must only be called

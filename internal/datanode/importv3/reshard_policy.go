@@ -25,6 +25,9 @@ type writeSpec struct {
 	sortFields     []int64
 	bufferSize     int64
 	pluginContext  *indexcgopb.StoragePluginContext
+	// Sort retains all its inputs. Replay can combine bucket spills only
+	// within one read batch and one planned fragment.
+	replayBatchSize int64
 }
 
 // sourceSpec is the immutable configuration one source read and its prepare
@@ -44,11 +47,12 @@ type sourceSpec struct {
 }
 
 type reshardPolicy struct {
-	slot         int64
-	basis        int64
-	memoryBudget int64
-	source       sourceSpec
-	write        writeSpec
+	slot             int64
+	basis            int64
+	memoryBudget     int64
+	source           sourceSpec
+	write            writeSpec
+	replayBufferSize int64
 }
 
 func getReshardPolicy(req *datapb.ReshardTaskRequest, plan *importv3pb.ReshardTaskPlan, memoryBudget int64) (*reshardPolicy, error) {
@@ -62,25 +66,31 @@ func getReshardPolicy(req *datapb.ReshardTaskRequest, plan *importv3pb.ReshardTa
 	if buckets == 0 {
 		return nil, merr.WrapErrImportSysFailedMsg("reshard plan has no destinations")
 	}
+	if plan.GetFragmentSize() <= 0 {
+		return nil, merr.WrapErrImportSysFailedMsg("invalid ReshardTask fragment size %d", plan.GetFragmentSize())
+	}
 	basis := taskcost.ImportReadBasis(req.GetReadBasisBytes(), memoryBudget)
 	budget := taskcost.NewBudget(basis)
+	readBatch := budget.ReadBatchBytes(1)
 	return &reshardPolicy{
-		slot:         max(1, req.GetSlot()),
-		basis:        basis,
-		memoryBudget: memoryBudget,
+		slot:             max(1, req.GetSlot()),
+		basis:            basis,
+		memoryBudget:     memoryBudget,
+		replayBufferSize: budget.WriteBufferBytes(1),
 		source: sourceSpec{
 			collectionSchema: plan.GetCollectionSchema(),
 			options:          plan.GetOptions(),
 			storageConfig:    req.GetStorageConfig(),
-			bufferSize:       budget.ReadBatchBytes(1),
+			bufferSize:       readBatch,
 			backup:           backup,
 		},
 		write: writeSpec{
-			req:            req,
-			plan:           plan,
-			fragmentSchema: fragmentSchema,
-			sortFields:     sortFields,
-			bufferSize:     budget.WriteBufferBytes(buckets),
+			req:             req,
+			plan:            plan,
+			fragmentSchema:  fragmentSchema,
+			sortFields:      sortFields,
+			bufferSize:      budget.WriteBufferBytes(buckets),
+			replayBatchSize: budget.ImportReplayBatchBytes(plan.GetFragmentSize()),
 		},
 	}, nil
 }

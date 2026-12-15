@@ -218,7 +218,7 @@ order, with no hidden tie-breakers.
 source queue → single reader, sequential
  → prepare stage: parse / normalize / materialize RowID·AutoID / functions
  → route to BucketKey (vchannel, partition)
- → bounded per-bucket buffers
+ → bounded per-bucket buffers, with local replay for overflowing buckets
  → storage.Sort → one packed Parquet fragment (detached upload)
  → manifest-last
 ```
@@ -435,6 +435,7 @@ coverage, then advance the job state; it never guesses progress via OSS LIST.
 │   ├── fragments/{channel_ordinal}/{partition_id}/{run}_{seq}.parquet
 │   └── manifests/{run}.pb
 └── import/{task}/        (no object-store intermediates)
+{localStorage}/import_v3_spill/output-*.arrow         (temporary routing data)
 {localStorage}/import_v3_spill/{job}/{task}/{run}/...   (merge intermediates)
 ```
 

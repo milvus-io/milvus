@@ -16,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -88,6 +89,51 @@ type RecordReader interface {
 	// Next or Close. Callers retaining it longer must Retain and Release it.
 	Next() (Record, error)
 	Close() error
+}
+
+// RecordIterator overlaps processing a record with one call to Next.
+// The caller owns the reader and must release the iterator before closing it.
+type RecordIterator struct {
+	reader  RecordReader
+	current Record
+	pending *conc.Future[Record]
+}
+
+func NewRecordIterator(reader RecordReader) *RecordIterator {
+	return &RecordIterator{reader: reader, pending: conc.Go(reader.Next)}
+}
+
+// Next borrows the current record until the next advance or Release.
+// Only the consumer starts another read, even if the pending read finishes early.
+func (it *RecordIterator) Next() (Record, error) {
+	if it.pending == nil {
+		return nil, io.EOF
+	}
+	rec, err := it.advance()
+	if err != nil {
+		return nil, err
+	}
+	rec.Retain()
+	it.current = rec
+	it.pending = conc.Go(it.reader.Next)
+	return rec, nil
+}
+
+func (it *RecordIterator) advance() (Record, error) {
+	rec, err := it.pending.Await()
+	it.pending = nil
+	if it.current != nil {
+		it.current.Release()
+		it.current = nil
+	}
+	return rec, err
+}
+
+func (it *RecordIterator) Release() {
+	// An unconsumed result is still owned by the reader.
+	if it.pending != nil {
+		_, _ = it.advance()
+	}
 }
 
 // NewInsertDataRecordReader materializes one normalized InsertData batch as a

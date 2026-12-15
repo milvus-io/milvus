@@ -25,6 +25,7 @@
 #include "fmt/format.h"
 #include "log/Log.h"
 #include "milvus-storage/common/extend_status.h"
+#include "milvus-storage/filesystem/object_output_stream.h"
 #include "monitor/Monitor.h"
 #include "prometheus/counter.h"
 #include "prometheus/histogram.h"
@@ -285,16 +286,10 @@ ArrowFileSystemChunkManager::Write(const std::string& filepath,
         milvus::monitor::internal_storage_op_count_put_fail.Increment();
         ThrowArrowStorageError("Write", filepath, output.status());
     }
-    auto write_status = (*output)->Write(buf, size);
+    auto write_status = milvus_storage::WriteAndClose(**output, buf, size);
     if (!write_status.ok()) {
         milvus::monitor::internal_storage_op_count_put_fail.Increment();
         ThrowArrowStorageError("Write", filepath, write_status);
-    }
-    // Close() finalizes the (multipart) upload; errors surface here.
-    auto close_status = (*output)->Close();
-    if (!close_status.ok()) {
-        milvus::monitor::internal_storage_op_count_put_fail.Increment();
-        ThrowArrowStorageError("Write", filepath, close_status);
     }
     milvus::monitor::internal_storage_op_count_put_suc.Increment();
 }

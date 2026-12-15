@@ -77,6 +77,12 @@ std::shared_ptr<milvus_storage::api::Properties>
 MakeInternalProperties(
     const std::shared_ptr<const milvus_storage::api::Properties>& properties);
 
+// Packed scans use eager prebuffering and split work by bytes. Keep these
+// defaults off the shared QueryNode segment-loading properties.
+std::shared_ptr<milvus_storage::api::Properties>
+MakeScanProperties(
+    const std::shared_ptr<const milvus_storage::api::Properties>& properties);
+
 /**
  * @brief Create internal API Properties from CStorageConfig
  *

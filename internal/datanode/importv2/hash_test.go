@@ -38,8 +38,12 @@ func collectHashRows(schema *schemapb.CollectionSchema, channels []string, parti
 		if src == nil {
 			src = NewRowBatch(schema, data)
 		}
-		chunk, _, err := src.Take(rows, math.MaxInt64)
-		result[c][p] = chunk
+		record, err := src.Record(rows, true)
+		if err != nil {
+			return err
+		}
+		defer record.Release()
+		result[c][p], err = storage.RecordToInsertData(record, schema, nil)
 		return err
 	})
 	if err != nil {
@@ -87,23 +91,26 @@ func TestRouteHashRowsPreservesOrder(t *testing.T) {
 	}
 }
 
-func TestRowBatchTake(t *testing.T) {
+func TestRowBatchSelect(t *testing.T) {
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, DataType: schemapb.DataType_Int64}}}
 	src := NewRowBatch(schema, &storage.InsertData{Data: map[int64]storage.FieldData{
 		100: &storage.Int64FieldData{Data: []int64{1, 2, 3, 4}},
 	}})
-	data, size, err := src.Take([]int{3, 1, 2}, 17)
-	require.NoError(t, err)
-	require.EqualValues(t, 17, size)
-	require.Equal(t, []int64{4, 2}, data.Data[100].(*storage.Int64FieldData).Data)
-	data, _, err = src.Take([]int{3, 1, 2, 0}, 32)
-	require.NoError(t, err)
-	require.Equal(t, []int64{4, 2, 3}, data.Data[100].(*storage.Int64FieldData).Data)
-	_, _, err = src.Take(nil, 1)
-	require.Error(t, err)
-	data, _, err = src.Take([]int{2, 1}, 4)
-	require.NoError(t, err)
-	require.Equal(t, []int64{3}, data.Data[100].(*storage.Int64FieldData).Data)
+	for _, tc := range []struct {
+		limit int64
+		want  []int
+	}{
+		{17, []int{3, 1}},
+		{32, []int{3, 1, 2, 0}},
+		{4, []int{3}},
+	} {
+		selected, size := src.Select([]int{3, 1, 2, 0}, tc.limit)
+		require.Equal(t, tc.want, selected)
+		require.EqualValues(t, len(tc.want)*8, size)
+	}
+	rows, size := src.Select(nil, 1)
+	require.Empty(t, rows)
+	require.Zero(t, size)
 }
 
 func TestGetRowsStatsMissingPrimaryKey(t *testing.T) {
@@ -1048,7 +1055,7 @@ func BenchmarkRouteHashRows(b *testing.B) {
 			}
 			b.ReportAllocs()
 			b.SetBytes(int64(rows.GetMemorySize()))
-			var result []*storage.InsertData
+			var result []storage.Record
 			measureMemory := os.Getenv("MILVUS_HASH_BENCH_MEMORY") == "1"
 			var before runtime.MemStats
 			if measureMemory {
@@ -1058,9 +1065,15 @@ func BenchmarkRouteHashRows(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				src := NewRowBatch(schema, rows)
+				for _, rec := range result {
+					rec.Release()
+				}
 				result = nil
 				err = RouteHashRows(schema, channels, partitions, rows, nil, func(_, _ int, indices []int) error {
-					chunk, _, err := src.Take(indices, math.MaxInt64)
+					chunk, err := src.Record(indices, true)
+					if err != nil {
+						return err
+					}
 					result = append(result, chunk)
 					return err
 				})
@@ -1097,7 +1110,8 @@ func BenchmarkRouteHashRows(b *testing.B) {
 			b.ReportMetric(float64(rowCount)*float64(b.N)/b.Elapsed().Seconds(), "rows/s")
 			var totalRows int
 			for _, bucket := range result {
-				totalRows += bucket.GetRowNum()
+				totalRows += bucket.Len()
+				bucket.Release()
 			}
 			require.Equal(b, rowCount, totalRows)
 		})

@@ -118,6 +118,17 @@ func (columns SortedTextColumns) Take(id int64) *arrow.Chunked {
 	return data
 }
 
+// Limit temporary string views and check cancellation between slices of a
+// resident column. Arrow slices share the original offsets and values.
+const textIndexBatchRows = 65536
+
+func newResidentTextReader(field *schemapb.FieldSchema, data *arrow.Chunked) *array.TableReader {
+	schema := arrow.NewSchema([]arrow.Field{{Name: field.GetName(), Type: data.DataType(), Nullable: field.GetNullable()}}, nil)
+	table := array.NewTableFromSlice(schema, [][]arrow.Array{data.Chunks()})
+	defer table.Release()
+	return array.NewTableReader(table, textIndexBatchRows)
+}
+
 // buildAndUploadTextIndex consumes the supplied column even on cancellation.
 // The table reader owns its chunks only through the synchronous load.
 func buildAndUploadTextIndex(ctx context.Context, info *indexcgopb.BuildIndexInfo, data *arrow.Chunked) (*cgopb.IndexStats, error) {
@@ -138,11 +149,8 @@ func buildAndUploadTextIndex(ctx context.Context, info *indexcgopb.BuildIndexInf
 			data.Release()
 			return nil, merr.WrapErrDataIntegrityMsg("sorted field %d has %d rows, expected %d", field.GetFieldID(), rows, info.GetNumRows())
 		}
-		schema := arrow.NewSchema([]arrow.Field{{Name: field.GetName(), Type: data.DataType(), Nullable: field.GetNullable()}}, nil)
-		table := array.NewTableFromSlice(schema, [][]arrow.Array{data.Chunks()})
+		reader := newResidentTextReader(field, data)
 		data.Release()
-		reader := array.NewTableReader(table, 0)
-		table.Release()
 		index, err = indexcgowrapper.CreateTextIndexFromArrow(ctx, info, reader)
 	}
 	if err != nil {

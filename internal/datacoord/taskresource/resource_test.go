@@ -566,6 +566,9 @@ func TestEstimateUnknownTextFieldSize(t *testing.T) {
 			}}
 			schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 102, DataType: schemapb.DataType_Text}}}
 			assert.Equal(t, tc.want, EstimateFieldSize(segment, schema, 102))
+			fieldSize, basis := IndexFieldSizes(segment, schema, schema.Fields[0])
+			assert.Equal(t, segment.GetFieldBinlogSize(102), fieldSize)
+			assert.Equal(t, fieldSize, basis)
 		})
 	}
 }
@@ -585,6 +588,9 @@ func TestTextFieldSizeUsesLogicalStatsWhenAvailable(t *testing.T) {
 		Fields: map[int64]*datapb.FieldLogicalSize{102: {PayloadBytes: 500}},
 	}
 	assert.EqualValues(t, 500, EstimateFieldSize(segment, schema, 102), "a valid logical total replaces the fallback")
+	fieldSize, basis := IndexFieldSizes(segment, schema, schema.Fields[0])
+	assert.EqualValues(t, 256, fieldSize)
+	assert.EqualValues(t, 500, basis)
 }
 
 func TestEstimateFieldSizeLogicalSizes(t *testing.T) {

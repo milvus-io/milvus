@@ -866,7 +866,7 @@ func TestParquetReaderMissingNullableStructArray(t *testing.T) {
 func TestParquetReaderError(t *testing.T) {
 	ctx := context.Background()
 	cm := mocks.NewChunkManager(t)
-	cm.EXPECT().Reader(mock.Anything, mock.Anything).Return(nil, merr.WrapErrImportFailed("read error"))
+	cm.EXPECT().Size(mock.Anything, mock.Anything).Return(int64(0), merr.WrapErrImportFailed("read error"))
 
 	// io error
 	schema := &schemapb.CollectionSchema{

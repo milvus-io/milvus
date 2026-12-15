@@ -81,7 +81,7 @@ func (r *reshardPlanExecutor) logSummary() {
 		mlog.Int64("memoryBudget", r.memoryBudget),
 		mlog.Int64("readBasisBytes", r.basis),
 		mlog.Int64("writeBufferBytes", r.write.bufferSize),
-		mlog.Int("buckets", len(r.buckets)),
+		mlog.Int("buckets", len(r.writer.buckets)),
 		mlog.Int("sources", len(r.plan.GetFiles())),
 		mlog.Int("fragments", r.counters.fragments),
 		mlog.Int64("rows", r.counters.rows),

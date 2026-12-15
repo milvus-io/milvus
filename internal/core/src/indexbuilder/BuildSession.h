@@ -109,6 +109,8 @@ struct BuildRequest {
     int64_t expected_rows{0};
     // Positive only when DataCoord delegates the nullable vector row check.
     int64_t min_effective_rows{0};
+    // Initial payload capacity in bytes for nullable dense and vector-array input.
+    int64_t field_size{0};
     int64_t read_batch_bytes{0};
 
     // Borrowed parent for family-owned build staging. The session injects it

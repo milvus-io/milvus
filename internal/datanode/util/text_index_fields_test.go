@@ -81,6 +81,37 @@ func TestSortedTextColumnsOwnershipAndFallback(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 }
 
+func TestResidentTextIndexSlicesLargeChunk(t *testing.T) {
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer mem.AssertSize(t, 0)
+	builder := array.NewStringBuilder(mem)
+	builder.Append("first")
+	builder.AppendNulls(textIndexBatchRows - 1)
+	builder.Append("last")
+	values := builder.NewStringArray()
+	builder.Release()
+	data := arrow.NewChunked(arrow.BinaryTypes.String, []arrow.Array{values})
+	payload := values.Data().Buffers()[2]
+	values.Release()
+
+	reader := newResidentTextReader(&schemapb.FieldSchema{Name: "body", Nullable: true}, data)
+	data.Release()
+	defer reader.Release()
+	require.True(t, reader.Next())
+	first := reader.Record().Column(0).(*array.String)
+	require.Equal(t, textIndexBatchRows, first.Len())
+	require.Same(t, payload, first.Data().Buffers()[2])
+	require.Equal(t, "first", first.Value(0))
+	require.True(t, first.IsNull(first.Len()-1))
+	require.True(t, reader.Next())
+	last := reader.Record().Column(0).(*array.String)
+	require.Equal(t, 1, last.Len())
+	require.Same(t, payload, last.Data().Buffers()[2])
+	require.Equal(t, "last", last.Value(0))
+	require.False(t, reader.Next())
+	require.NoError(t, reader.Err())
+}
+
 func TestSortedTextColumnsAccumulateAndDiscardIncompleteFields(t *testing.T) {
 	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
 	defer mem.AssertSize(t, 0)

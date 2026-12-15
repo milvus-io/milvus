@@ -116,7 +116,6 @@ func (t *L0ImportTask) GetResource() taskcommon.Resource {
 	return t.resource
 }
 
-// L0 import task buffer size is fixed
 func (t *L0ImportTask) budget() taskcost.Budget {
 	return taskcost.NewBudget(taskcost.ImportReadBasis(t.req.GetReadBasisBytes(), t.resource.Memory))
 }
@@ -170,6 +169,7 @@ func (t *L0ImportTask) Execute() []*conc.Future[any] {
 	t.manager.Update(t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_InProgress))
 
 	req := t.req
+	outputs := t.newOutputs()
 
 	fn := func(file *internalpb.ImportFile) (err error) {
 		defer func() {
@@ -202,7 +202,7 @@ func (t *L0ImportTask) Execute() []*conc.Future[any] {
 			return err
 		}
 		start := time.Now()
-		err = t.importL0(reader)
+		err = t.importL0(reader, outputs)
 		if err != nil {
 			return err
 		}
@@ -221,12 +221,14 @@ func (t *L0ImportTask) Execute() []*conc.Future[any] {
 		})
 		futures = append(futures, f)
 	}
-	return futures
+	return outputs.finish(futures, t.manager, t.GetTaskID(), t.metaCaches)
 }
 
-func (t *L0ImportTask) importL0(reader binlog.L0Reader) (retErr error) {
-	var writes []importWrite
-	defer func() { retErr = finishImportWrites(writes, t.manager, t.GetTaskID(), t.metaCaches, retErr) }()
+func (t *L0ImportTask) newOutputs() *importOutputs {
+	return newImportOutputs(t.ctx, t.req, t.budget(), t.syncMgr, t.cm, t.deleteTask)
+}
+
+func (t *L0ImportTask) importL0(reader binlog.L0Reader, outputs *importOutputs) error {
 	for {
 		data, err := reader.Read()
 		if errors.Is(err, io.EOF) {
@@ -239,46 +241,39 @@ func (t *L0ImportTask) importL0(reader binlog.L0Reader) (retErr error) {
 		if err != nil {
 			return err
 		}
-		if err := t.syncDelete(delData, &writes); err != nil {
+		if err := t.syncDelete(delData, outputs); err != nil {
 			return err
 		}
 	}
 }
 
-func (t *L0ImportTask) syncDelete(delData []*storage.DeleteData, writes *[]importWrite) error {
-	outputs := len(t.req.GetRequestSegments())
-	if outputs == 0 {
-		outputs = len(t.GetVchannels())
-	}
-	share := t.budget().WriteBufferBytes(outputs)
+func (t *L0ImportTask) syncDelete(delData []*storage.DeleteData, outputs *importOutputs) error {
 	for channelIdx, bucket := range delData {
 		channel := t.GetVchannels()[channelIdx]
 		for start := 0; start < len(bucket.Pks); {
 			if err := t.ctx.Err(); err != nil {
 				return err
 			}
-			rows, _ := storage.DeleteBatchSize(bucket.Pks[start:], share)
+			rows, size := storage.DeleteBatchSize(bucket.Pks[start:], nil, outputs.spill.Share)
 			end := start + rows
-			data := storage.NewDeleteData(bucket.Pks[start:end], bucket.Tss[start:end])
-			start = end
 			partitionID := t.GetPartitionIDs()[0]
-			segmentID, err := t.picker.PickSegment(t.req.GetRequestSegments(), channel, partitionID, data.Size())
+			segmentID, err := t.picker.PickSegment(t.req.GetRequestSegments(), channel, partitionID, size)
 			if err != nil {
 				return err
 			}
-			syncTask, err := NewSyncTask(t.allocator, t.metaCaches, t.req.GetTs(),
-				segmentID, partitionID, t.GetCollectionID(), channel, nil, data,
-				nil, t.req.GetStorageConfig(), t.importCipher.Target)
-			if err != nil {
+			if err := outputs.append(segmentID, size, func() (storage.Record, error) {
+				record, _, _, err := storage.BuildDeleteRecord(bucket.Pks[start:end], bucket.Tss[start:end])
+				return record, err
+			}); err != nil {
 				return err
 			}
-			future, err := t.syncMgr.SyncDataWithChunkManager(t.ctx, syncTask, t.cm)
-			if err != nil {
-				mlog.Error(t.ctx, "failed to sync l0 delete data", WrapLogFields(t, mlog.Err(err))...)
-				return err
-			}
-			*writes = append(*writes, importWrite{future: future, task: syncTask})
+			start = end
 		}
 	}
 	return nil
+}
+
+func (t *L0ImportTask) deleteTask(segment *datapb.ImportRequestSegment, batch storage.OutputBatch) (*syncmgr.SyncTask, error) {
+	pack := new(syncmgr.SyncPack).WithLevel(datapb.SegmentLevel_L0).WithDeleteBatch(batch)
+	return NewSyncTask(t.allocator, t.metaCaches, segment, t.GetCollectionID(), pack, t.req.GetStorageConfig(), t.importCipher.Target)
 }

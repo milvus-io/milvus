@@ -27,13 +27,10 @@ import (
 	"github.com/apache/arrow/go/v17/arrow/memory"
 	"github.com/apache/arrow/go/v17/parquet"
 	"github.com/apache/arrow/go/v17/parquet/pqarrow"
-	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/storage"
-	importcommon "github.com/milvus-io/milvus/internal/util/importutilv2/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -94,12 +91,7 @@ func fillTestParquet(t *testing.T, rows int) []byte {
 
 func newFillTestReader(t *testing.T, data []byte, bufferSize int) *reader {
 	t.Helper()
-	cm := mocks.NewChunkManager(t)
-	cm.EXPECT().Reader(mock.Anything, "fill.parquet").Return(importcommon.NewMockReader(string(data)), nil)
-	cm.EXPECT().ReadAt(mock.Anything, "fill.parquet", mock.Anything, mock.Anything).RunAndReturn(
-		func(_ context.Context, _ string, off, length int64) ([]byte, error) {
-			return data[off : off+length], nil
-		}).Maybe()
+	cm := cmServingBytes(t, "fill.parquet", data)
 	r, err := NewReader(context.Background(), cm, fillTestSchema(), "fill.parquet", bufferSize)
 	require.NoError(t, err)
 	t.Cleanup(r.Close)

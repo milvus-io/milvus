@@ -56,15 +56,34 @@ available for decoding, buffer growth and in-flight uploads.
 While the consumer processes batch N, the reader can prepare N+1. The reader
 starts N+2 only after the consumer takes N+1. A queue with one free slot
 would let the producer enqueue N+1 and start N+2 while N is still in use.
-Reshard hands the prepared batch directly to the router. A manifest scan
-that already overlaps fetch and decode needs no additional prefetch queue.
+Reshard hands the prepared batch directly to the router. Merge keeps one
+record per input and starts one read when it takes that record. The merge
+retains the record because advancing a reader releases its previous result.
+It joins outstanding reads before closing readers, including on error. A
+manifest scan that already overlaps fetch and decode needs no additional
+prefetch queue.
+
+For Parquet import, independent columns decode the same row range in
+parallel. Sub-fields sharing a struct reader stay together. All columns
+finish before the reader advances the range or checks the batch size.
 
 A native reader receives its share as `read_batch_bytes`. Storage plans
 chunks across and within column groups in the same round, then validates
-the results before advancing the cursors. Column groups can end at different
-rows. The reader retains the unmatched rows for alignment while continuing
-to plan reads across groups. Refilling only the shortest group would turn
-parallel reads into a sequence of small requests.
+the results before advancing the cursors. For a partial projection, the
+reader sums the estimated in-memory sizes of the selected columns. Formats
+without a usable breakdown retain the group estimate. Compressed byte
+ranges describe what to fetch, separately from decoded memory.
+
+Column groups can end at different rows. The reader retains the unmatched
+rows for alignment while continuing to plan reads across groups. Refilling
+only the shortest group would turn parallel reads into small serial requests.
+
+A TEXT column can store references to large objects (LOBs). Before resolving
+them, the segment reader divides the same batch budget by the sum of the
+projected LOB fields' average widths. Each width uses the files' total
+uncompressed bytes and total rows. Reusing a file can reduce its live row
+count without changing either total. The reader keeps the configured row
+limit, and unusually long values can exceed the estimate.
 
 Thread pools determine how many requests can execute concurrently. With
 automatic pool sizing, a dedicated DataNode defaults to four reader threads
@@ -98,7 +117,12 @@ A schema append uses the larger of the projected input and the added columns,
 bounded by the target. A full rewrite also accounts for resident inputs.
 A metadata-only change pays the minimum. L0 compaction keeps target Bloom
 filters live while processing deletes, so its basis includes both the input
-deltas and the target filter statistics.
+deltas and the target filter statistics. A packed deltalog writer can span
+input batches. A legacy writer materializes a whole object on close, so
+high fan-out can produce many small logs. Only these legacy targets use the
+local staging described below. Staging stores the matches for each target,
+including a delete that matches several filters. Replay never probes the
+filters again.
 
 Scalar clustering counts distinct keys across the entire input to choose
 range boundaries. High cardinality can make that state grow with the full
@@ -117,7 +141,34 @@ Import V2 shares reads across files and writes across assigned segments.
 Snapshot delete maps and bitmaps are charged once after scaling the row
 estimate. Reshard reads one stream and routes rows by channel and partition.
 Each pair counts as one destination. `fragmentSizeInMB` guides source
-grouping and does not set a bucket's flush threshold.
+grouping and sets the target logical size of a sorted fragment. It does
+not change the write share.
+
+Reshard, Import V2, L0 import and legacy L0 compaction share the same
+output buffer. A destination that fits its share writes directly. Even an
+exact fit can be the last batch. When another row would overflow the
+buffer, staging is useful only if one replay batch can hold more than the
+share. The destination then appends its records, including its final tail,
+to one task-local Arrow IPC file. Each destination tracks its own ranges.
+The file is created on the first spill and removed when the task exits.
+
+All readers and direct writes drain before replay. A single writer
+(`k = 1`) handles all staged destinations in order. The reader can prepare
+one more batch while the previous write runs. Each batch groups consecutive
+pieces for one destination up to `ReadBatchBytes(1)`. An indivisible row
+can stand alone. Import uses the smaller of one read round and the target
+fragment size for replay. Reshard takes the target from its plan. Import V2
+and L0 import use the configured target. With a 1 GiB basis and four
+destinations, each 128 MiB share already fits a default fragment. These
+writers can upload independently while reading continues. With 1,024
+destinations, each 512 KiB share can spill on overflow so replay combines
+the pieces. The target never clips a direct write buffer.
+
+Import files share the buffers of their assigned segments. The segment
+picker runs once during routing. Each output batch becomes one sync task.
+Packed writers consume its records in order and close once, so V3 performs
+one manifest transaction for the batch. L0 import writes one deltalog per
+batch. A source file boundary does not force a sync.
 
 Import V3 merges one group of fragments at a time into a single output.
 Multi-pass merges use the same write buffer size for intermediate Arrow IPC
@@ -143,17 +194,35 @@ field.
 
 ## Ownership and publication
 
-Reshard converts routed rows to owned Arrow records so it can release the
-Go input before sorting. Sealing a bucket transfers its records to the
-writer. The same bucket can immediately accumulate new rows. The task joins
-all outstanding writes even on failure and publishes the ordered results
-only after every write succeeds. An upload can therefore outlive its input
-round. The scheduling estimate cannot bound process RSS.
+Each destination can have one buffer being filled and one being written.
+When the next buffer is ready, the producer waits for the previous write
+to finish before handing it off. Slow writes can therefore stall production
+and eventually prefetch. Other destinations can continue writing. There is
+no barrier between read rounds. Both buffers use the same write share.
+
+For Reshard the handoff covers sorting, encoding and uploading one bucket's
+fragment. Import V2 files that target the same segment share a single
+outstanding sync. L0 compaction tracks each target segment independently.
+A multi-segment writer can fill the next segment while closing its predecessor.
+Each clustering bucket has its own multi-segment writer.
+
+A complete object such as a manifest already has a known length. Passing it
+to the S3 CRT client lets the transport choose a single or multipart PUT
+without staging another copy. A Parquet writer streams bytes as it encodes
+them. It finishes encoding one column group at a time and can start the
+next group while the previous upload is being acknowledged. The writer
+waits for every started upload, including on error, before returning.
+
+A failed handoff leaves the current buffer with its producer. The task drains
+outstanding writes before releasing resources and publishes results only
+after all writes succeed. The scheduling estimate cannot bound process RSS.
 
 Sort and sorted merge retain compatible string slices in output row order
 to avoid reading the segment back for text indexing. Indexing starts after
-the segment writer finishes. The slices stay alive through the native load,
-with Go-backed addresses pinned. If a later chunk is incompatible, the
+the segment writer finishes. The native builder consumes at most 65,536
+rows per Arrow slice so it can release temporary string views and check
+for cancellation between slices. The original buffers stay pinned through
+the native load. If a later chunk is incompatible, the
 entire field falls back to persisted data. Combining a retained prefix with
 a fresh scan would duplicate rows.
 

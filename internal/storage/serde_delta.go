@@ -30,6 +30,9 @@ import (
 	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/apache/arrow/go/v17/arrow/memory/mallocator"
 	"github.com/apache/arrow/go/v17/parquet"
+	"github.com/apache/arrow/go/v17/parquet/file"
+	"github.com/apache/arrow/go/v17/parquet/pqarrow"
+	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -73,29 +76,91 @@ type DeltalogStreamWriter struct {
 	segmentID    UniqueID
 	fieldSchema  *schemapb.FieldSchema
 
-	buf bytes.Buffer
-	rw  *singleFieldRecordWriter
+	buf                 bytes.Buffer
+	fw                  *file.Writer
+	column              *file.ByteArrayColumnChunkWriter
+	values              []parquet.ByteArray
+	levels              []int16
+	numRows             int64
+	writtenUncompressed uint64
 }
 
 func (dsw *DeltalogStreamWriter) GetRecordWriter() (RecordWriter, error) {
-	if dsw.rw != nil {
-		return dsw.rw, nil
+	if dsw.fw != nil {
+		return dsw, nil
 	}
-	// Let Parquet release allocator-backed writer buffers without waiting for Go GC.
-	props := getFieldWriterProps(dsw.fieldSchema, parquet.WithAllocator(mallocator.NewMallocator()))
-	rw, err := newSingleFieldRecordWriter(dsw.fieldSchema, &dsw.buf, WithRecordWriterProps(props))
+	// JSON deletes are a single high-cardinality column. Neither dictionary
+	// encoding nor retaining borrowed strings for min/max helps a delete scan.
+	props := getFieldWriterProps(dsw.fieldSchema, parquet.WithAllocator(mallocator.NewMallocator()),
+		parquet.WithDictionaryDefault(false), parquet.WithStats(false))
+	schema := arrow.NewSchema([]arrow.Field{{
+		Name: strconv.FormatInt(dsw.fieldSchema.FieldID, 10), Type: arrow.BinaryTypes.String, Nullable: true,
+	}}, nil)
+	pqSchema, err := pqarrow.ToParquet(schema, props, pqarrow.DefaultWriterProps())
 	if err != nil {
 		return nil, err
 	}
-	dsw.rw = rw
-	return rw, nil
+	fw := file.NewParquetWriter(&dsw.buf, pqSchema.Root(), file.WithWriterProps(props))
+	column, err := fw.AppendRowGroup().NextColumn()
+	if err != nil {
+		fw.Close()
+		return nil, err
+	}
+	dsw.fw = fw
+	dsw.column = column.(*file.ByteArrayColumnChunkWriter)
+	return dsw, nil
+}
+
+func (dsw *DeltalogStreamWriter) Write(r Record) error {
+	return dsw.writeJSON(r.Column(common.RowIDField).(*array.String), nil)
+}
+
+// WriteBatch consumes the strings synchronously. Reuse only the descriptors
+// across batches, never the bytes owned by the input record.
+func (dsw *DeltalogStreamWriter) writeJSON(values *array.String, rows []int) error {
+	n := len(rows)
+	if rows == nil {
+		n = values.Len()
+	}
+	dsw.values = slices.Grow(dsw.values[:0], n)[:n]
+	defer clear(dsw.values)
+	dsw.levels = slices.Grow(dsw.levels[:0], n)[:n]
+	data := values.ValueBytes()
+	offsets := values.ValueOffsets()
+	size := (n+1)*4 + (n+7)/8
+	for i := range n {
+		row := i
+		if rows != nil {
+			row = rows[i]
+		}
+		v := data[offsets[row]-offsets[0] : offsets[row+1]-offsets[0]]
+		dsw.values[i] = v
+		dsw.levels[i] = 1
+		size += len(v)
+	}
+	if _, err := dsw.column.WriteBatch(dsw.values, dsw.levels, nil); err != nil {
+		return err
+	}
+	dsw.numRows += int64(n)
+	dsw.writtenUncompressed += uint64(size)
+	return nil
+}
+
+func (dsw *DeltalogStreamWriter) GetWrittenUncompressed() uint64 {
+	return dsw.writtenUncompressed
+}
+
+func (dsw *DeltalogStreamWriter) Close() error {
+	return errors.Join(dsw.column.Close(), dsw.fw.Close())
 }
 
 func (dsw *DeltalogStreamWriter) Finalize() (*Blob, error) {
-	if dsw.rw == nil {
+	if dsw.fw == nil {
 		return nil, io.ErrUnexpectedEOF
 	}
-	dsw.rw.Close()
+	if err := dsw.Close(); err != nil {
+		return nil, err
+	}
 
 	var b bytes.Buffer
 	if err := dsw.writeDeltalogHeaders(&b); err != nil {
@@ -106,8 +171,8 @@ func (dsw *DeltalogStreamWriter) Finalize() (*Blob, error) {
 	}
 	return &Blob{
 		Value:      b.Bytes(),
-		RowNum:     int64(dsw.rw.numRows),
-		MemorySize: int64(dsw.rw.writtenUncompressed),
+		RowNum:     dsw.numRows,
+		MemorySize: int64(dsw.writtenUncompressed),
 	}, nil
 }
 
@@ -119,7 +184,7 @@ func (dsw *DeltalogStreamWriter) writeDeltalogHeaders(w io.Writer) error {
 	// Write descriptor
 	de := NewBaseDescriptorEvent(dsw.collectionID, dsw.partitionID, dsw.segmentID)
 	de.PayloadDataType = dsw.fieldSchema.DataType
-	de.AddExtra(originalSizeKey, strconv.Itoa(int(dsw.rw.writtenUncompressed)))
+	de.AddExtra(originalSizeKey, strconv.Itoa(int(dsw.writtenUncompressed)))
 	if err := de.Write(w); err != nil {
 		return err
 	}
@@ -154,14 +219,11 @@ func newDeltalogStreamWriter(collectionID, partitionID, segmentID UniqueID) *Del
 }
 
 func newDeltalogSerializeWriter(eventWriter *DeltalogStreamWriter, batchSize int) (*SerializeWriterImpl[*DeleteLog], error) {
-	rws := make(map[FieldID]RecordWriter, 1)
 	rw, err := eventWriter.GetRecordWriter()
 	if err != nil {
 		return nil, err
 	}
-	rws[0] = rw
-	compositeRecordWriter := NewCompositeRecordWriter(rws)
-	return NewSerializeRecordWriter(compositeRecordWriter, func(v []*DeleteLog) (Record, error) {
+	return NewSerializeRecordWriter(rw, func(v []*DeleteLog) (Record, error) {
 		builder := array.NewStringBuilder(mallocator.NewMallocator())
 		defer builder.Release()
 		builder.Reserve(len(v))
@@ -535,7 +597,7 @@ func createDeltalogWriter(collectionID, partitionID, segmentID UniqueID, pkType 
 }
 
 type LegacyDeltalogWriter struct {
-	jsonFormat          bool
+	jsonWriter          *DeltalogStreamWriter
 	path                string
 	pkType              schemapb.DataType
 	writer              *SerializeWriterImpl[*DeleteLog]
@@ -556,8 +618,9 @@ func NewLegacyDeltalogWriter(
 		return nil, err
 	}
 
+	jsonWriter, _ := writer.rw.(*DeltalogStreamWriter)
 	return &LegacyDeltalogWriter{
-		jsonFormat: format == "json",
+		jsonWriter: jsonWriter,
 		path:       path,
 		pkType:     pkType,
 		writer:     writer,
@@ -721,19 +784,14 @@ func (b *DeleteBatch) AppendBatchTo(data *DeleteData) {
 // data can survive the next read. A mixed input may already have buffered
 // typed deletes, which must precede these raw JSON rows.
 func (b *DeleteBatch) WriteSelected(writer RecordWriter, rows []int) error {
-	if w, ok := writer.(*LegacyDeltalogWriter); ok && w.jsonFormat && b.raw != nil {
+	if len(rows) == 0 {
+		return nil
+	}
+	if w, ok := writer.(*LegacyDeltalogWriter); ok && w.jsonWriter != nil && b.raw != nil {
 		if err := w.writer.Flush(); err != nil {
 			return err
 		}
-		builder := array.NewStringBuilder(mallocator.NewMallocator())
-		defer builder.Release()
-		builder.Reserve(len(rows))
-		for _, row := range rows {
-			builder.Append(b.raw.Value(row))
-		}
-		record := jsonDeleteRecord(builder)
-		defer record.Release()
-		if err := w.writer.rw.Write(record); err != nil {
+		if err := w.jsonWriter.writeJSON(b.raw, rows); err != nil {
 			return err
 		}
 		w.writtenUncompressed += uint64(len(rows)) * 8

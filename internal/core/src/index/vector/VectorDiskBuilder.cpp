@@ -469,13 +469,24 @@ VectorDiskBuilder<T>::Build(const PreparedVectorBuildFiles<T>& input) && {
                 input_paths.push_back(*input.scalar_info_path);
             }
             file_manager_->SetInputFiles(std::move(input_paths));
-            auto dataset = input.dataset;
-            if (dataset) {
-                AssertInfo(dataset->GetRows() == raw.rows &&
-                               dataset->GetDim() == raw.dim &&
-                               dataset->GetTensor() != nullptr,
+            const bool has_resident_tensor = input.dataset != nullptr;
+            knowhere::DataSetPtr dataset;
+            if (has_resident_tensor) {
+                AssertInfo(input.dataset->GetRows() == raw.rows &&
+                               input.dataset->GetDim() == raw.dim &&
+                               input.dataset->GetTensor() != nullptr,
                            "resident tensor disagrees with raw header");
+                // Validity belongs to this Build call. Never attach its borrowed
+                // bitmap to a DataSet that the caller can retain or reuse.
+                auto tensor = input.dataset->TakeBuildTensor();
+                dataset =
+                    tensor ? knowhere::GenDataSet(
+                                 raw.rows, raw.dim, std::move(tensor))
+                           : GenDataset(
+                                 raw.rows, raw.dim, input.dataset->GetTensor());
             }
+            AssertInfo(input.raw_file_complete || has_resident_tensor,
+                       "incomplete raw file requires a resident tensor");
             if (validity.present) {
                 // Pass the original row/list validity to Knowhere, which builds
                 // its own ID mapping. Keep any resident vector tensor.
@@ -487,7 +498,7 @@ VectorDiskBuilder<T>::Build(const PreparedVectorBuildFiles<T>& input) && {
                     validity.total_count));
             }
             if constexpr (!std::is_same_v<T, sparse_u32_f32>) {
-                if (dataset && !input.raw_file_complete) {
+                if (has_resident_tensor && !input.raw_file_complete) {
                     // File-only engines request the payload through LoadFile.
                     // Tensor consumers leave the prepared header untouched.
                     file_manager_->SetFileLoader(

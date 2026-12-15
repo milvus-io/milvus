@@ -418,6 +418,7 @@ AdaptBuildIndexInfo(const proto::indexcgo::BuildIndexInfo& info,
         // rows it decodes.
         .expected_rows = info.num_rows(),
         .min_effective_rows = info.min_effective_rows(),
+        .field_size = info.field_size(),
         .read_batch_bytes = info.read_batch_bytes(),
         .staging_parent = staging_parent,
         .output = std::move(output),

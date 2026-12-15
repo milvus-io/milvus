@@ -68,32 +68,8 @@ func (b *RowBatch) Select(rows []int, limit int64) ([]int, int64) {
 }
 
 // Record gathers the selected rows into their final Arrow representation.
-func (b *RowBatch) Record(rows []int, schema *schemapb.CollectionSchema, fieldIDs bool) (storage.Record, error) {
-	return storage.NewSelectedRecord(b.data, schema, rows, fieldIDs)
-}
-
-// Take materializes Go fields for the legacy binlog codec.
-func (b *RowBatch) Take(rows []int, limit int64) (*storage.InsertData, int64, error) {
-	if len(rows) == 0 {
-		return nil, 0, merr.WrapErrImportSysFailedMsg("empty row selection")
-	}
-	rows, _ = b.Select(rows, limit)
-	for {
-		data, err := storage.NewInsertDataBuilder(b.schema).WithCapacity(len(rows)).WithFunctionOutputFields().Build()
-		if err != nil {
-			return nil, 0, err
-		}
-		if err := data.CopyFrom(b.data, rows); err != nil {
-			return nil, 0, err
-		}
-		size := int64(data.GetMemorySize())
-		if len(rows) == 1 || size <= limit {
-			return data, size, nil
-		}
-		// Account for field headers and mappings without halving a nearly full batch.
-		n := int(float64(len(rows)) * float64(limit) / float64(size))
-		rows = rows[:max(1, min(len(rows)-1, n))]
-	}
+func (b *RowBatch) Record(rows []int, fieldIDs bool) (storage.Record, error) {
+	return storage.NewSelectedRecord(b.data, b.schema, rows, fieldIDs)
 }
 
 // HashWorkers reuses workers across Reshard batches. Each bucket has one writer per batch.

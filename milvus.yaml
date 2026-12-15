@@ -1087,7 +1087,7 @@ dataCoord:
     # raise this for files written with small row groups, many columns, or untruncated string statistics.
     parquetFooterMaxSize: 67108864
     fileNumPerSlot: 4 # The files number per slot for pre-import/import task.
-    memoryLimitPerSlot: 160 # The memory limit (in MB) of buffer size per slot for pre-import/import task.
+    memoryLimitPerSlot: 160 # Memory per legacy slot in MiB for snapshot and L0 pre-import/import tasks.
     fragmentSizeInMB: 128 # Target logical size in MiB for one sorted ImportTaskV3 fragment.
     fragmentMergeFanIn: 128 # Maximum direct merge fan-in used by ImportTaskV3. Values must be in [2,1024].
     maxSegmentsPerCopyTask: 100 # Maximum number of segments that can be grouped into a single copy task during snapshot restore.
@@ -1101,6 +1101,29 @@ dataCoord:
     scalarIndexTaskSlotUsage: 16 # slot usage of scalar index task per 512mb
     statsTaskSlotUsage: 8 # slot usage of stats task per 512mb
     analyzeTaskSlotUsage: 65535 # slot usage of analyze task
+  taskResource:
+    indexMemoryFactor: 2 # Vector index field size memory multiplier for task admission.
+    scalarIndexMemoryFactor: 2 # Scalar index field size memory multiplier for task admission.
+    fmIndexMemoryFactor: 1 # FM index modeled peak memory multiplier for task admission.
+    statsMemoryFactor: 2 # BM25 statistics input memory multiplier for task admission.
+    textStatsMemoryFactor: 1 # Standalone text statistics reservation (512 MiB minimum) memory multiplier for task admission.
+    jsonKeyStatsMemoryFactor: 1 # Standalone JSON key statistics reservation (512 MiB minimum) memory multiplier for task admission.
+    sortMemoryFactor: 2 # Whole-segment sorting, including inline dictionaries memory multiplier for task admission.
+    mergeSortMemoryFactor: 2 # Sorted merge memory multiplier for task admission.
+    mergeSplitMemoryFactor: 2 # Merge split memory multiplier for task admission.
+    bumpSchemaVersionMemoryFactor: 2 # Schema append or rewrite memory multiplier for task admission.
+    l0CompactionMemoryFactor: 2 # L0 deltas and target filters memory multiplier for task admission.
+    scalarClusteringMemoryFactor: 2 # Scalar clustering over the full input memory multiplier for task admission.
+    vectorClusteringMemoryFactor: 2 # Vector clustering memory multiplier for task admission.
+    analyzeMemoryFactor: 2 # Analyze training input memory multiplier for task admission.
+    preImportV2MemoryFactor: 2 # PreImport V2 scan memory multiplier for task admission.
+    importV2MemoryFactor: 3 # Import V2 memory multiplier for task admission.
+    preImportV3MemoryFactor: 2 # PreImport V3 scan memory multiplier for task admission.
+    preImportV3MetadataMemoryFactor: 2 # PreImport V3 Parquet footer memory multiplier for task admission.
+    reshardMemoryFactor: 3 # Reshard memory multiplier for task admission.
+    importV3MemoryFactor: 2 # Import V3 fragment merge memory multiplier for task admission.
+    copySegmentMemoryFactor: 1 # Segment copy reservation memory multiplier for task admission.
+    externalRefreshMemoryFactor: 1 # External refresh reservation memory multiplier for task admission.
   jsonShreddingMaxColumns: 1024 # the max number of columns to shred
   jsonShreddingRatioThreshold: 0.3 # the ratio threshold to shred
   jsonShreddingWriteBatchSize: 81920 # the batch size to write; values must be positive, otherwise the default is used
@@ -1332,7 +1355,14 @@ common:
   parquetStatsSkipIndex:
     enabled: true # whether to force one row group per cache cell and build the sealed-segment chunk skip index from parquet footer statistics. When enabled, packing is 1:1 even without usable statistics; disabling allows target-size packing. Takes effect only at startup (not refreshable): the flag decides the segment cache cell layout, which must not change while queries are running. Storage v2 segments only; manifest-based (v3) segments do not build this index yet.
   storageType: remote # please adjust in embedded Milvus: local, available values are [local, remote], value minio is deprecated, use remote instead
+  arrow:
+    ioThreadPoolCoefficient: -1 # Coefficient for the process-wide Arrow IO pool and shared storage Tokio blocking-thread limit. -1 uses common.arrow.dataNodeIOThreadPoolCoefficient on a dedicated DataNode and 1 elsewhere. Threads = max(1, CPU cores x coefficient), truncated to an integer and capped by common.arrow.ioThreadPoolMaxCapacity when > 0. 0 uses 8 threads and ignores the cap. Explicit coefficients must be finite and nonnegative. Requires restart.
+    dataNodeIOThreadPoolCoefficient: 4 # IO threads per CPU on a dedicated DataNode when common.arrow.ioThreadPoolCoefficient is -1. The common IO thread cap still applies. Requires restart.
   storage:
+    readerThreadPoolSize: -1 # Process-wide storage reader threads. -1 uses common.storage.dataNodeReaderThreadPoolCoefficient on a dedicated DataNode and zero elsewhere. Positive values up to 1024 also affect co-located readers. Zero cannot destroy an existing pool without a restart.
+    dataNodeReaderThreadPoolCoefficient: 4 # Reader threads per CPU on a dedicated DataNode when common.storage.readerThreadPoolSize is -1. Capped at 1024 threads. Requires restart.
+    readBatchCount: 4 # Divisor of the task read basis for each round, shared across concurrent readers.
+    writeBufferCoefficient: 4 # Divide the task's base memory budget by this positive integer and the number of output buffers. The default of 4 assigns a quarter to writes.
     manifestTransactionRetryLimit: 10 # Maximum number of retry attempts for V3 storage manifest transaction commits on optimistic concurrency conflicts
     stv2:
       splitSystemColumn:

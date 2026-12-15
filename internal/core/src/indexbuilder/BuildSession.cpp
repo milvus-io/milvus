@@ -1084,7 +1084,8 @@ BuildSession::Materialize() {
                     req_.expected_rows,
                     req_.family,
                     req_.params,
-                    &build_context_);
+                    &build_context_,
+                    req_.field_size);
             };
             auto materializer = make_materializer();
             const auto spec = materializer->InputSpec();
@@ -1122,7 +1123,8 @@ BuildSession::Materialize() {
                     req_.expected_rows,
                     req_.family,
                     req_.params,
-                    &build_context_);
+                    &build_context_,
+                    req_.field_size);
             };
             auto materializer = make_materializer();
             const auto spec = materializer->InputSpec();
@@ -1176,7 +1178,7 @@ BuildSession::ReadDenseInput(Materializer& materializer) {
     }
     auto rows = storage::ReadFieldDataFromManifestInto(
         source->manifest_path, file_manager_context_, req_.expected_rows, [&] {
-            return materializer.AllocateInput();
+            return materializer.MutableInput();
         });
     if (!rows) {
         return false;

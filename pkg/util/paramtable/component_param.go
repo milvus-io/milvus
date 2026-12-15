@@ -1030,8 +1030,14 @@ This configuration is only used by querynode and indexnode, it selects CPU instr
 		Key:          "common.storage.readBatchCount",
 		Version:      "3.0.0",
 		DefaultValue: "4",
-		Doc:          "Divisor of the task read basis for each round, shared across concurrent readers.",
-		Export:       true,
+		Formatter: func(v string) string {
+			if getAsInt64(v) <= 0 {
+				return p.ReadBatchCount.DefaultValue
+			}
+			return v
+		},
+		Doc:    "Divisor of the task read basis for each round, shared across concurrent readers.",
+		Export: true,
 	}
 	p.ReadBatchCount.Init(base.mgr)
 
@@ -9041,7 +9047,7 @@ raise this for files written with small row groups, many columns, or untruncated
 	p.ImportFragmentSizeInMB = ParamItem{
 		Key:          "dataCoord.import.fragmentSizeInMB",
 		Version:      "3.0.0",
-		Doc:          "Target logical size in MiB for one sorted ImportTaskV3 fragment.",
+		Doc:          "Target size in MiB for sorted Import V3 fragments and grouping spilled Import V2 records.",
 		DefaultValue: "128",
 		PanicIfEmpty: false,
 		Export:       true,

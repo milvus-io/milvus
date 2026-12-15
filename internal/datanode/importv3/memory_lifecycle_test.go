@@ -60,13 +60,15 @@ func TestPreImportFailureKeepsGrantUntilSiblingReturns(t *testing.T) {
 func TestMemoryAdmissionFragmentCleanupDrainsAfterFutureError(t *testing.T) {
 	gate, release := memoryGate(t)
 	started := make(chan struct{})
-	writer := &fragmentWriter{cancel: func() {}}
-	writer.commits.Seal(func() (*fragmentOutcome, error) { return nil, merr.ErrIoTooManyRequests })
-	writer.commits.Seal(func() (*fragmentOutcome, error) {
+	writer := newFragmentWriter(t.Context(), nil, 2)
+	require.NoError(t, writer.buckets[0].commits.Seal(func() (*fragmentOutcome, error) {
+		return nil, merr.ErrIoTooManyRequests
+	}))
+	require.NoError(t, writer.buckets[1].commits.Seal(func() (*fragmentOutcome, error) {
 		close(started)
 		<-gate
 		return nil, nil
-	})
+	}))
 	finished := make(chan struct{})
 	go func() { writer.close(); close(finished) }()
 	<-started

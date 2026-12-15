@@ -16,9 +16,12 @@ type fragmentInput struct {
 	logicalBytes int64
 }
 
-// Each routing worker owns its buckets. A flush transfers the entire
-// fragment to the writer, so the next append can start immediately.
-type bucket struct{ fragmentInput }
+// A routing worker fills this bucket while its previous fragment is
+// sorted, encoded and uploaded. Other buckets have independent writers.
+type bucket struct {
+	storage.OutputBuffer
+	commits storage.OutputCommits[*fragmentOutcome]
+}
 
 func (in *fragmentInput) close() {
 	for _, reader := range in.readers {
@@ -27,25 +30,20 @@ func (in *fragmentInput) close() {
 }
 
 func (b *bucket) append(w *fragmentWriter, channel, partition int, src *importv2.RowBatch, rows []int) error {
-	target := w.spec.bufferSize
+	send := b.sender(w, channel, partition)
 	for len(rows) > 0 {
 		if w.ctx.Err() != nil {
 			return w.cancelErr()
 		}
-		remaining := target - b.logicalBytes
-		selected, size := src.Select(rows, remaining)
-		if size <= remaining || b.rows == 0 {
-			record, err := src.Record(selected, w.spec.fragmentSchema, false)
-			if err != nil {
-				return err
-			}
-			b.readers = append(b.readers, storage.NewSingleRecordReader(record))
-			b.logicalBytes += size
-			b.rows += int64(len(selected))
-			rows = rows[len(selected):]
+		selected, size := src.Select(rows, w.spill.Share-b.LogicalBytes)
+		if err := b.Append(&w.spill, size, func() (storage.Record, error) {
+			return src.Record(selected, false)
+		}, send); err != nil {
+			return err
 		}
-		if len(rows) > 0 || b.logicalBytes >= target {
-			if err := b.flush(w, channel, partition); err != nil {
+		rows = rows[len(selected):]
+		if b.LogicalBytes >= w.spec.plan.GetFragmentSize() {
+			if err := b.Flush(&w.spill, send); err != nil {
 				return err
 			}
 		}
@@ -54,13 +52,44 @@ func (b *bucket) append(w *fragmentWriter, channel, partition int, src *importv2
 }
 
 func (b *bucket) flush(w *fragmentWriter, channel, partition int) error {
-	if b.rows == 0 {
-		return nil
-	}
 	if w.ctx.Err() != nil {
 		return w.cancelErr()
 	}
-	w.dispatch(channel, partition, b.fragmentInput)
-	b.fragmentInput = fragmentInput{}
-	return nil
+	return b.Flush(&w.spill, b.sender(w, channel, partition))
+}
+
+func (b *bucket) sender(w *fragmentWriter, channel, partition int) func(storage.OutputBatch) error {
+	return func(batch storage.OutputBatch) error {
+		return w.upload(&b.commits, w.spec, channel, partition, batch)
+	}
+}
+
+func (w *fragmentWriter) upload(commits *storage.OutputCommits[*fragmentOutcome], spec *writeSpec, channel, partition int, batch storage.OutputBatch) error {
+	seq := w.sequence.Add(1) - 1
+	return commits.Seal(func() (*fragmentOutcome, error) {
+		input := fragmentInput{rows: batch.Rows, logicalBytes: batch.LogicalBytes}
+		for _, record := range batch.Records {
+			input.readers = append(input.readers, storage.NewSingleRecordReader(record))
+		}
+		return w.write(spec, channel, partition, input, seq)
+	})
+}
+
+func (w *fragmentWriter) replay(bufferSize int64) error {
+	spec := *w.spec
+	spec.bufferSize = bufferSize
+	partitions := len(spec.plan.GetPartitionIds())
+	outputs := make([]*storage.OutputBuffer, len(w.buckets))
+	for i := range w.buckets {
+		outputs[i] = &w.buckets[i].OutputBuffer
+	}
+	outcomes, err := storage.ReplayOutputs(w.ctx, &w.spill, outputs,
+		func(commits *storage.OutputCommits[*fragmentOutcome], i int, batch storage.OutputBatch) error {
+			return w.upload(commits, &spec, i/partitions, i%partitions, batch)
+		})
+	if err != nil {
+		return err
+	}
+	w.flushed = append(w.flushed, outcomes...)
+	return w.cancelErr()
 }

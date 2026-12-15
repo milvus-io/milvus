@@ -24,71 +24,61 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestOutputCommitsOverlapInOrder(t *testing.T) {
+func TestOutputCommitsWaitAtHandoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var commits OutputCommits[int]
-
-		first := make(chan struct{})
-		second := make(chan struct{})
-		started := make(chan int, 3)
-		commits.Seal(func() (int, error) {
-			started <- 1
-			<-first
-			return 1, nil
-		})
-		commits.Seal(func() (int, error) {
-			started <- 2
-			<-second
-			return 2, nil
-		})
-		commits.Seal(func() (int, error) {
-			started <- 3
-			return 3, nil
-		})
-		synctest.Wait()
-		require.Len(t, started, 3)
-		close(second)
-		close(first)
-		results, err := commits.Wait()
-		require.NoError(t, err)
-		require.Equal(t, []int{1, 2, 3}, results)
-	})
-}
-
-func TestOutputCommitsWaitDrainsAfterError(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		var commits OutputCommits[int]
-
-		failure := errors.New("close failed")
-		commits.Seal(func() (int, error) { return 1, failure })
 		release := make(chan struct{})
-
-		commits.Seal(func() (int, error) {
+		require.NoError(t, commits.Seal(func() (int, error) {
 			<-release
-			return 2, nil
-		})
+			return 1, nil
+		}))
 
-		done := make(chan struct{})
-		var results []int
-		var err error
+		// The producer can fill the second buffer but cannot hand it off yet.
+		handedOff := make(chan error, 1)
+		started := make(chan struct{})
 		go func() {
-			results, err = commits.Wait()
-			close(done)
+			handedOff <- commits.Seal(func() (int, error) {
+				close(started)
+				return 2, nil
+			})
 		}()
 		synctest.Wait()
+		require.Empty(t, handedOff)
 		select {
-		case <-done:
-			t.Fatal("Wait returned before the remaining output closed")
+		case <-started:
+			t.Fatal("two writes ran concurrently for one destination")
 		default:
 		}
 		close(release)
-		<-done
-		require.ErrorIs(t, err, failure)
-		require.Nil(t, results)
-
-		commits.Seal(func() (int, error) { return 3, nil })
-		results, err = commits.Wait()
+		require.NoError(t, <-handedOff)
+		results, err := commits.Wait()
 		require.NoError(t, err)
-		require.Equal(t, []int{3}, results)
+		require.Equal(t, []int{1, 2}, results)
 	})
+}
+
+func TestOutputCommitsRejectAfterFailure(t *testing.T) {
+	var commits OutputCommits[int]
+	failure := errors.New("close failed")
+	require.NoError(t, commits.Seal(func() (int, error) { return 1, failure }))
+	require.ErrorIs(t, commits.Seal(func() (int, error) {
+		t.Error("failed handoff transferred ownership")
+		return 2, nil
+	}), failure)
+	results, err := commits.Wait()
+	require.ErrorIs(t, err, failure)
+	require.Nil(t, results)
+
+	require.NoError(t, commits.Seal(func() (int, error) { return 3, nil }))
+	results, err = commits.Wait()
+	require.NoError(t, err)
+	require.Equal(t, []int{3}, results)
+}
+
+func TestOutputCommitsPanicFailsWrite(t *testing.T) {
+	var commits OutputCommits[int]
+	require.NoError(t, commits.Seal(func() (int, error) { panic("failed upload") }))
+	results, err := commits.Wait()
+	require.ErrorContains(t, err, "failed upload")
+	require.Nil(t, results)
 }

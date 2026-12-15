@@ -84,6 +84,30 @@ Loader, as described below.
 
 ## Input boundary
 
+Both memory and disk builders use `VectorBuildBuffer` for resident input. Non-nullable
+dense vectors need exactly `rows * row_bytes` bytes. For nullable dense vectors and
+vector arrays, DataCoord passes `GetFieldBinlogSize(fieldID)` as `field_size`. This
+includes the containing column group when fields share storage and falls back to the
+segment size if field statistics are missing. Dense input can never exceed
+`rows * row_bytes`. Vector arrays have no such bound because a parent can contain
+multiple vectors.
+
+The task sets `read_batch_bytes` independently of `field_size`. It controls how
+many bytes each reader can fetch in one round.
+
+The materializer allocates the tensor before reading the field. Each batch appends
+only its physical vectors. The buffer grows if the decoded payload exceeds the
+initial capacity. At transfer, an exact allocation moves directly to
+the builder. Otherwise the materializer copies the used prefix once and releases
+the larger allocation. Offsets and validity retain their logical row domains.
+Sparse rows keep their existing representation.
+
+Older requests can omit `field_size`. For nullable dense and vector-array input,
+memory builders then accumulate valid values and copy them into an owned tensor
+before Build. Disk builders retain file staging. Borrowed validity and offsets stay
+alive throughout the synchronous Build. A disk builder attaches temporary validity
+to its own DataSet and leaves the caller's borrowed metadata untouched.
+
 A materializer's per-batch `Add` only collects caller-held input and does not call the sealed
 Builder per batch. Once the complete data is ready, the materializer calls the typed
 `IArtifactBuilder<Input>::Build(input)` once. Hybrid may probe and re-traverse the same batches
@@ -110,15 +134,15 @@ so the primary field, optional scalar fields, and text/JSON stats readers use
 the same row order. Manifest inputs use the order recorded in their manifest
 and do not apply the binlog filename rule.
 
-The prefix must reach the materializer before any source row. V1 binlogs and disk-vector sources
-first stream the rows assuming no prefix and count the decoded rows; if the count is short after
-successful exhaustion, that materializer is discarded, a new materializer is filled with the prefix
-first, and the source is streamed again. If the two passes decode different row counts, the build
+The prefix must reach the materializer before any source row. V1 binlogs, disk vectors and
+ordinary text fields first stream and count the decoded rows. If the count is short after
+successful exhaustion, the session discards the materializer, fills a new one with the prefix
+and streams the source again. If the two passes decode different row counts, the build
 reports `DataFormatBroken`. Only sources that lack leading rows pay for a second read; a missing
 field has no rows to re-read. A listed file's read/decode failure propagates and cannot become a
 missing prefix. Other column-group and manifest builds first retain the decoded batches, then fill
-the prefix once the row count is known and deliver the batches. Disk-vector materialization streams
-each batch to disk without retaining the whole decoded column. `FinishPrimary` still
+the prefix once the row count is known and deliver the batches. Disk-vector materialization consumes
+each batch into a file or a resident tensor and releases the decoded batch. `FinishPrimary` still
 rejects incomplete direct input.
 
 - Plain scalars retain the original `FieldData` and its stable views; the transitive backing data
@@ -128,8 +152,8 @@ rejects incomplete direct input.
   empty array is not a null field. A nested ARRAY outputs element coordinates and is not aggregated
   into parent rows inside the index.
 - The in-memory vector materializer assembles source batches into a complete physical tensor.
-  Logical parent validity and physical vector row numbers are passed separately, and the Builder
-  borrows the materializer-held input during the synchronous build.
+  It transfers an owned dense tensor to the builder and passes logical parent validity and
+  physical vector row counts separately. Sparse rows and side inputs remain borrowed.
 - A disk vector's input generation is separate from the index output staging. Input borrows end
   before the synchronous Build finishes, and output files are retained by the actual backing owner
   of the Artifact/Reader.

@@ -28,9 +28,11 @@
 #include <gmock/gmock.h>
 #include <cstdint>
 #include <memory>
+#include <new>
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -283,7 +285,9 @@ ReadImportFFIFile(const std::string& path,
         status = GetFFIReaderStream(reader, &stream);
     }
     if (status.error_code != 0) {
-        auto error = arrow::Status::Invalid(status.error_msg);
+        auto error = milvus_storage::MakeSegcoreStatus(
+            static_cast<milvus::ErrorCode>(status.error_code),
+            status.error_msg);
         free(const_cast<char*>(status.error_msg));
         return error;
     }
@@ -383,6 +387,8 @@ TEST_F(CPackedImportTest, ImportWriterAndReadersUseTaskKeysets) {
     CPluginContext wrong_zone{29, 45, "b3RoZXI="};
     auto other_rows = ReadImportFFIFile(path, written_schema, &wrong_zone);
     ASSERT_FALSE(other_rows.ok());
+    EXPECT_EQ(milvus_storage::ToSegcoreErrorCode(other_rows.status()),
+              milvus::InvalidParameter);
     EXPECT_THAT(other_rows.status().ToString(),
                 testing::HasSubstr("file encryption zone 17 does not match "
                                    "bound keyset zone 29"));
@@ -495,8 +501,10 @@ TEST_F(CPackedImportTest, AsyncEncryptedOpenReportsPluginFailure) {
         .WillRepeatedly(testing::Throw(std::runtime_error("KMS failure")));
     auto result = ReadImportFFIFile(path, written_schema, &reader_context);
     ASSERT_FALSE(result.ok());
+    EXPECT_EQ(milvus_storage::ToSegcoreErrorCode(result.status()),
+              milvus::StorageError);
     EXPECT_THAT(result.status().ToString(),
-                testing::HasSubstr("cipher plugin failed to retrieve key"));
+                testing::Not(testing::HasSubstr("KMS failure")));
 }
 
 TEST_F(CPackedImportTest, BoundKeysetAllowsDifferentCollectionButRejectsZone) {
@@ -579,17 +587,54 @@ TEST_F(CPackedImportTest, ReportsReaderKeysetErrors) {
 
     CPluginContext bad_key{17, 0, "c291cmNl"};
     EXPECT_CALL(*cipher, GetDecryptorForKeyset(17, 23, bad_key.key, "wrapped"))
-        .WillOnce(::testing::Throw(std::runtime_error("invalid keyset")))
-        .WillOnce(testing::Return(nullptr));
+        .WillOnce(testing::Throw(std::runtime_error("private detail")))
+        .WillOnce(testing::Return(nullptr))
+        .WillOnce(testing::Throw(milvus::SegcoreError(
+            milvus::StorageTransientError, "private detail")))
+        .WillOnce(testing::Throw(std::system_error(
+            std::make_error_code(std::errc::timed_out), "private detail")))
+        .WillOnce(testing::Throw(std::bad_alloc()));
     auto retriever = milvus::storage::GetReaderProperties(&bad_key)
                          .file_decryption_properties()
                          ->key_retriever();
     auto meta = milvus::storage::EncodeKeyMetadata(17, 23, "wrapped");
-    try {
-        retriever->GetKey(meta);
-        FAIL() << "plugin failure did not reach Parquet";
-    } catch (const ::parquet::ParquetStatusException& error) {
-        EXPECT_TRUE(error.status().IsIOError());
+    for (auto code : {milvus::StorageError,
+                      milvus::Unsupported,
+                      milvus::StorageTransientError,
+                      milvus::StorageTransientError,
+                      milvus::MemAllocateFailed}) {
+        try {
+            retriever->GetKey(meta);
+            FAIL() << "plugin failure did not reach Parquet";
+        } catch (const ::parquet::ParquetStatusException& error) {
+            EXPECT_EQ(
+                milvus_storage::ToSegcoreError(error.status()).get_error_code(),
+                code);
+            EXPECT_THAT(error.what(),
+                        testing::Not(testing::HasSubstr("private detail")));
+        }
     }
-    EXPECT_THROW(retriever->GetKey(meta), ::parquet::ParquetStatusException);
+}
+
+TEST_F(CPackedImportTest, WriterPreservesPluginErrorCodeWithoutKeyMaterial) {
+    auto cipher = std::make_shared<testing::StrictMock<ImportCipher>>();
+    milvus::storage::PluginLoader::GetInstance().registerPluginForTest(cipher);
+    CPluginContext target{17, 23, "dGFyZ2V0"};
+    EXPECT_CALL(*cipher, GetEncryptorForKeyset(17, 23, target.key))
+        .WillOnce(testing::Throw(std::runtime_error("private detail")))
+        .WillOnce(testing::Throw(milvus::SegcoreError(
+            milvus::StorageTransientError, "private detail")))
+        .WillOnce(testing::Throw(std::bad_alloc()));
+    for (auto code : {milvus::StorageError,
+                      milvus::StorageTransientError,
+                      milvus::MemAllocateFailed}) {
+        try {
+            milvus::storage::GetWriterEncryptionParams(&target);
+            FAIL() << "plugin failure did not reach writer";
+        } catch (const milvus::SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), code);
+            EXPECT_THAT(error.what(),
+                        testing::Not(testing::HasSubstr("private detail")));
+        }
+    }
 }

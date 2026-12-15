@@ -643,6 +643,21 @@ func logicalSizeBytes(fields ...*datapb.FieldLogicalSize) int64 {
 	return meta.SaturatingAdd(size, meta.CeilDiv(remainingBits, 8))
 }
 
+// IndexFieldSizes returns the recorded field size and the worker's read basis.
+// Without logical TEXT statistics the reader scans the encoded column group.
+// The assumed LOB payload per row is only used for admission.
+func IndexFieldSizes(segment *meta.SegmentInfo, schema *schemapb.CollectionSchema, field *schemapb.FieldSchema) (fieldSize, readBasis int64) {
+	id := field.GetFieldID()
+	fieldSize = segment.GetFieldBinlogSize(id)
+	if field.GetDataType() == schemapb.DataType_Text {
+		if size, ok := meta.SegmentFieldLogicalSizes(segment.SegmentInfo).GetFields()[id]; ok {
+			return fieldSize, logicalSizeBytes(size)
+		}
+		return fieldSize, fieldSize
+	}
+	return fieldSize, EstimateFieldSize(segment, schema, id)
+}
+
 // unknownTextBytesPerRow is a conservative average-width assumption, not a
 // schema limit. Exact logical totals and larger recorded sizes take precedence.
 const unknownTextBytesPerRow = 64 * 1024

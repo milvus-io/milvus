@@ -122,6 +122,8 @@ message CreateJobRequest {
   int64 min_effective_rows = 37;
   // Decoded field bytes before the index build multiplier.
   int64 read_basis_bytes = 38;
+  // Uncompressed size of the indexed field or its column group in bytes.
+  int64 field_size = 39;
 }
 
 message QueryJobsRequest {

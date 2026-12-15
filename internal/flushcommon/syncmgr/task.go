@@ -316,12 +316,18 @@ func resolveColumnGroups(segmentInfo *metacache.SegmentInfo, schema *schemapb.Co
 
 func (t *SyncTask) calcColumnStats() map[int64]storagecommon.ColumnStats {
 	result := make(map[int64]storagecommon.ColumnStats)
+	if !t.pack.hasInserts() {
+		return result
+	}
 
-	if rec := t.pack.insertRecord; rec != nil {
+	if len(t.pack.insertRecords) > 0 {
 		for _, field := range typeutil.GetAllFieldSchemas(t.schema) {
 			id := field.GetFieldID()
-			size := storage.ActualSizeInBytes(rec.Column(id).Data())
-			result[id] = storagecommon.ColumnStats{AvgSize: int64(size) / int64(rec.Len())}
+			var size int64
+			for _, rec := range t.pack.insertRecords {
+				size += int64(storage.ActualSizeInBytes(rec.Column(id).Data()))
+			}
+			result[id] = storagecommon.ColumnStats{AvgSize: size / t.pack.batchRows}
 		}
 		return result
 	}
@@ -382,6 +388,8 @@ func (t *SyncTask) MarshalJSON() ([]byte, error) {
 	deltaRowCount := int64(0)
 	if t.pack != nil && t.pack.deltaData != nil {
 		deltaRowCount = t.pack.deltaData.RowCount
+	} else if t.pack != nil {
+		deltaRowCount = t.pack.deltaBatch.Rows
 	}
 	flushedSize, execTime := t.flushedSize, t.execTime
 	t.statsMu.Unlock()

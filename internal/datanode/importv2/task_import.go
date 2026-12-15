@@ -21,9 +21,9 @@ import (
 	"fmt"
 	"io"
 	"runtime/debug"
-	"sync"
 	"time"
 
+	"github.com/apache/arrow/go/v17/arrow/array"
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 
@@ -192,6 +192,7 @@ func (t *ImportTask) Execute() []*conc.Future[any] {
 	)...)
 	t.manager.Update(t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_InProgress))
 
+	outputs := t.newOutputs()
 	readers := importutilv2.NewReaderFactory(t.ctx, sourceCM, req.GetStorageConfig(), req.GetOptions(), t.importCipher.Source)
 
 	fn := func(ctx context.Context, file *internalpb.ImportFile, rowBuffer, deleteBudget int64, shared *binlog.SnapshotL0Deletes) error {
@@ -214,7 +215,7 @@ func (t *ImportTask) Execute() []*conc.Future[any] {
 				WrapLogFields(t, mlog.String("file", file.String()))...)
 		}
 		start := time.Now()
-		err = t.importFile(reader, cur)
+		err = t.importFile(reader, cur, outputs)
 		if err != nil {
 			mlog.Warn(t.ctx, "do import failed", WrapLogFields(t, mlog.String("file", file.String()), mlog.Err(err))...)
 			reason := fmt.Sprintf("error: %v, file: %s", err, file.String())
@@ -227,13 +228,14 @@ func (t *ImportTask) Execute() []*conc.Future[any] {
 	}
 
 	if source := req.GetSnapshotL0Source(); source != nil {
-		return executeSnapshotSharedRead(t.ctx, t, t.manager, len(req.GetFiles()),
+		futures := executeSnapshotSharedRead(t.ctx, t, t.manager, len(req.GetFiles()),
 			func(ctx context.Context, budget, bitmapBudget int64) (*binlog.SnapshotL0Deletes, error) {
 				return readers.PrepareSnapshotDeletes(ctx, t.GetSchema(), req.GetFiles(), source, budget, bitmapBudget)
 			},
 			func(ctx context.Context, i int, rowBuffer, budget int64, shared *binlog.SnapshotL0Deletes) error {
 				return fn(ctx, req.GetFiles()[i], rowBuffer, budget, shared)
 			})
+		return outputs.finish(futures, t.manager, t.GetTaskID(), t.metaCaches)
 	}
 
 	futures := make([]*conc.Future[any], 0, len(req.GetFiles()))
@@ -258,59 +260,14 @@ func (t *ImportTask) Execute() []*conc.Future[any] {
 		})
 		futures = append(futures, f)
 	}
-	return futures
+	return outputs.finish(futures, t.manager, t.GetTaskID(), t.metaCaches)
 }
 
-type importWrite struct {
-	future  *conc.Future[struct{}]
-	task    syncmgr.Task
-	release func()
+func (t *ImportTask) newOutputs() *importOutputs {
+	return newImportOutputs(t.ctx, t.req, taskcost.NewBudget(t.bufferBasis()), t.syncMgr, t.cm, t.insertTask)
 }
 
-// finishImportWrites drains every submission even when reading or submitting
-// failed. A file publishes its results only after every write succeeded.
-func finishImportWrites(writes []importWrite, manager TaskManager, taskID int64, caches map[string]metacache.MetaCache, err error) error {
-	for _, write := range writes {
-		if e := write.future.Err(); err == nil {
-			err = e
-		}
-		// A canceled submission may resolve without running its callbacks.
-		if write.release != nil {
-			write.release()
-		}
-	}
-	if err != nil {
-		return err
-	}
-	actions := make([]UpdateAction, 0, len(writes))
-	for _, write := range writes {
-		info, err := NewImportSegmentInfo(write.task, caches)
-		if err != nil {
-			return err
-		}
-		actions = append(actions, UpdateSegmentInfo(info))
-	}
-	if len(actions) > 0 {
-		manager.Update(taskID, actions...)
-	}
-	return nil
-}
-
-// SyncManager serializes writes by segment ID. Files can share a segment,
-// and one channel/partition pair can have multiple output segments.
-func (t *ImportTask) writeBufferSize() int64 {
-	outputs := len(t.req.GetRequestSegments())
-	if outputs == 0 {
-		outputs = len(t.GetVchannels()) * len(t.GetPartitionIDs())
-	}
-	return taskcost.NewBudget(t.bufferBasis()).WriteBufferBytes(outputs)
-}
-
-func (t *ImportTask) importFile(reader importutilv2.Reader, cur *importid.FileIDRange) (retErr error) {
-	share := t.writeBufferSize()
-	var writes []importWrite
-	defer func() { retErr = finishImportWrites(writes, t.manager, t.GetTaskID(), t.metaCaches, retErr) }()
-
+func (t *ImportTask) importFile(reader importutilv2.Reader, cur *importid.FileIDRange, outputs *importOutputs) error {
 	for {
 		data, err := reader.Read()
 		if err != nil {
@@ -349,14 +306,14 @@ func (t *ImportTask) importFile(reader importutilv2.Reader, cur *importid.FileID
 				return err
 			}
 		}
-		if err := t.submitRows(data, share, &writes); err != nil {
+		if err := t.submitRows(data, outputs); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (t *ImportTask) submitRows(data *storage.InsertData, share int64, writes *[]importWrite) error {
+func (t *ImportTask) submitRows(data *storage.InsertData, outputs *importOutputs) error {
 	schema := typeutil.AppendSystemFields(t.GetSchema())
 	src := NewRowBatch(schema, data)
 	return RouteHashRows(schema, t.GetVchannels(), t.GetPartitionIDs(), data, nil, func(c, p int, rows []int) error {
@@ -364,77 +321,39 @@ func (t *ImportTask) submitRows(data *storage.InsertData, share int64, writes *[
 			if err := t.ctx.Err(); err != nil {
 				return err
 			}
-			write, n, err := t.submitWrite(t.GetVchannels()[c], t.GetPartitionIDs()[p], src, rows, share)
+			selected, size := src.Select(rows, outputs.spill.Share)
+			id, err := t.picker.PickSegment(t.req.GetRequestSegments(), t.GetVchannels()[c], t.GetPartitionIDs()[p], size)
 			if err != nil {
 				return err
 			}
-			*writes = append(*writes, write)
-			rows = rows[n:]
+			if err := outputs.append(id, size, func() (storage.Record, error) {
+				return src.Record(selected, true)
+			}); err != nil {
+				return err
+			}
+			rows = rows[len(selected):]
 		}
 		return nil
 	})
 }
 
-func (t *ImportTask) submitWrite(channel string, partitionID int64, src *RowBatch, rows []int, share int64) (importWrite, int, error) {
-	var (
-		data *storage.InsertData
-		size int64
-		err  error
-	)
-	packed := t.req.GetStorageVersion() == storage.StorageV2 || t.req.GetStorageVersion() == storage.StorageV3
-	if packed {
-		rows, size = src.Select(rows, share)
-	} else {
-		data, size, err = src.Take(rows, share)
-		if err != nil {
-			return importWrite{}, 0, err
-		}
-		rows = rows[:data.GetRowNum()]
-	}
-	segmentID, err := t.picker.PickSegment(t.req.GetRequestSegments(), channel, partitionID, size)
-	if err != nil {
-		return importWrite{}, 0, err
-	}
+func (t *ImportTask) insertTask(segment *datapb.ImportRequestSegment, batch storage.OutputBatch) (*syncmgr.SyncTask, error) {
+	pack := new(syncmgr.SyncPack).WithLevel(datapb.SegmentLevel_L1).WithInsertRecords(batch.Records)
 	bm25Stats := make(map[int64]*storage.BM25Stats)
 	for _, fn := range t.req.GetSchema().GetFunctions() {
-		if fn.GetType() == schemapb.FunctionType_BM25 {
-			id := fn.GetOutputFieldIds()[0]
-			stats := storage.NewBM25Stats()
-			values := src.data.Data[id].(*storage.SparseFloatVectorFieldData).GetContents()
-			for _, row := range rows {
-				stats.AppendBytes(values[row])
+		if fn.GetType() != schemapb.FunctionType_BM25 {
+			continue
+		}
+		id := fn.GetOutputFieldIds()[0]
+		stats := storage.NewBM25Stats()
+		for _, record := range batch.Records {
+			values := record.Column(id).(*array.Binary)
+			for i := range values.Len() {
+				stats.AppendBytes(values.Value(i))
 			}
-			bm25Stats[id] = stats
 		}
+		bm25Stats[id] = stats
 	}
-	task, err := NewSyncTask(t.allocator, t.metaCaches, t.req.GetTs(),
-		segmentID, partitionID, t.GetCollectionID(), channel, data, nil,
-		bm25Stats, t.req.GetStorageConfig(), t.importCipher.Target)
-	if err != nil {
-		return importWrite{}, 0, err
-	}
-	task.WithWriteBufferSize(share)
-	write := importWrite{task: task}
-	var callbacks []func(error) error
-	if packed {
-		rec, err := src.Record(rows, src.schema, true)
-		if err != nil {
-			return importWrite{}, 0, err
-		}
-		task.WithInsertRecord(rec)
-		release := sync.OnceFunc(rec.Release)
-		write.release = release
-		callbacks = append(callbacks, func(err error) error {
-			release()
-			return err
-		})
-	}
-	write.future, err = t.syncMgr.SyncDataWithChunkManager(t.ctx, task, t.cm, callbacks...)
-	if err != nil {
-		if write.release != nil {
-			write.release()
-		}
-		return importWrite{}, 0, err
-	}
-	return write, len(rows), nil
+	pack.WithBM25Stats(bm25Stats)
+	return NewSyncTask(t.allocator, t.metaCaches, segment, t.GetCollectionID(), pack, t.req.GetStorageConfig(), t.importCipher.Target)
 }
