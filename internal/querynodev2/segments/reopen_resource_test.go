@@ -28,9 +28,58 @@ func TestReopenBatchAdmission(t *testing.T) {
 	require.NoError(t, initcore.InitMmapManager(paramtable.Get(), 1))
 	require.NoError(t, initcore.InitTieredStorage(paramtable.Get()))
 	schema := mock_segcore.GenTestCollectionSchema("batch", schemapb.DataType_Int64, false)
-	native, err := segcore.CreateCCollection(&segcore.CreateCCollectionRequest{CollectionID: 1000, Schema: schema, IndexMeta: mock_segcore.GenTestIndexMeta(1000, schema)})
+	collection, err := NewCollection(1000, schema, mock_segcore.GenTestIndexMeta(1000, schema),
+		&querypb.LoadMetaInfo{CollectionID: 1000, PartitionIDs: []int64{10}, SchemaBarrierTs: 100, LoadType: querypb.LoadType_LoadCollection})
 	require.NoError(t, err)
-	defer native.Release()
+	defer DeleteCollection(collection)
+	native := collection.GetCCollection()
+	t.Run("initial token belongs to one collection generation", func(t *testing.T) {
+		ctx := t.Context()
+		loader := &segmentLoader{manager: NewManager()}
+		info := &querypb.SegmentLoadInfo{CollectionID: 1000, SegmentID: 1, NumOfRows: 1}
+		expectOriginalPath := func() {
+			t.Helper()
+			handled, err := loader.tryPlannedReopen(ctx, []*querypb.SegmentLoadInfo{info}, "incremental")
+			require.NoError(t, err)
+			require.False(t, handled)
+		}
+		expectOriginalPath() // no collection
+		collections := loader.manager.Collection.(*collectionManager).collections
+		collections[1000] = collection
+		local := newReopenTestSegment(schema, info)
+		local.collection = collection
+		core, err := segcore.CreateCSegment(&segcore.CreateCSegmentRequest{Collection: native, SegmentID: 1, SegmentType: segcore.SegmentTypeSealed, LoadInfo: info})
+		require.NoError(t, err)
+		defer core.Release()
+		local.csegment = core
+		loader.manager.Segment.(*segmentManager).globalSegments.Put(ctx, SegmentTypeSealed, local)
+		info.ManifestPath = "missing-stats"
+		expectOriginalPath()
+		info.ManifestPath = ""
+
+		next := typeutil.Clone(schema)
+		// An invalid schema cannot establish a collection or a planning baseline.
+		next.Name = "\xff"
+		_, err = NewCollection(1000, next, nil, nil)
+		require.Error(t, err)
+		_, err = core.(segcore.ReopenPlanner).PlanReopen(ctx, &segcore.ReopenRequest{LoadInfo: info, Schema: next})
+		require.Error(t, err)
+		next.Name = schema.Name
+		next.Version = 100
+		meta := &querypb.LoadMetaInfo{CollectionID: 1000, LoadFields: []int64{100}, IndexInfoVersion: 1}
+		replacement, err := NewCollection(1000, next, mock_segcore.GenTestIndexMeta(1000, next), meta)
+		require.NoError(t, err)
+		defer DeleteCollection(replacement)
+		collections[1000] = replacement
+		require.Equal(t, collection.initialSegcoreVersion, replacement.initialSegcoreVersion)
+		expectOriginalPath() // same ID and token, different collection
+
+		update, applied, err := replacement.applySchemaUpdate(next, 100, 101)
+		require.NoError(t, err)
+		require.True(t, applied)
+		require.Greater(t, update.segcoreSchemaVersion, replacement.initialSegcoreVersion)
+		require.Equal(t, uint64(100), replacement.initialSegcoreVersion)
+	})
 	key := paramtable.Get().QueryNodeCfg.ReopenResourceEstimateMode.Key
 	defer paramtable.Get().Reset(key)
 	for _, tt := range []struct {
@@ -61,7 +110,6 @@ func TestReopenBatchAdmission(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			manager := NewManager()
-			collection := NewCollectionWithoutSegcoreForTest(1000, schema)
 			manager.Collection.(*collectionManager).collections[1000] = collection
 			loader := &segmentLoader{manager: manager, loadingSegments: typeutil.NewConcurrentMap[int64, *loadResult]()}
 			var infos []*querypb.SegmentLoadInfo
@@ -91,7 +139,8 @@ func TestReopenBatchAdmission(t *testing.T) {
 			stats := mockey.Mock((*LocalSegment).syncFieldJSONStatsFromLoadInfo).Return().Build()
 			defer stats.UnPatch()
 			planned := tt.mode == "incremental" || tt.mode == "compare"
-			estimate := mockey.Mock(loadresource.EstimateReopenResource).To(func(_ context.Context, _ *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, _ loadresource.ReopenActions, _ loadresource.SegmentLoadingEstimateOptions, runner loadresource.Runner) (loadresource.SegmentResourceUsage, string, error) {
+			estimate := mockey.Mock(loadresource.EstimateReopenResource).To(func(_ context.Context, _ *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, actions loadresource.ReopenActions, _ loadresource.SegmentLoadingEstimateOptions, runner loadresource.Runner) (loadresource.SegmentResourceUsage, string, error) {
+				require.Empty(t, actions.Fallback, "first reopen uses the collection creation version")
 				switch tt.name {
 				case "cancel_estimate":
 					cancel()

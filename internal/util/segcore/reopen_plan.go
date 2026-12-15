@@ -50,7 +50,7 @@ func (s *cSegmentImpl) PlanReopen(ctx context.Context, req *ReopenRequest) (*Reo
 		return (cgo.CFuturePtr)(C.AsyncPlanSealedSegmentReopen(
 			trace.ctx, s.ptr,
 			(*C.uint8_t)(unsafe.Pointer(&load[0])), C.int64_t(len(load)),
-			unsafe.Pointer(&schema[0]), C.int64_t(len(schema)), C.uint64_t(req.SchemaVersion)))
+			unsafe.Pointer(&schema[0]), C.int64_t(len(schema)), C.uint64_t(req.SchemaVersion), C.uint64_t(req.InitialSchemaVersion)))
 	}, cgo.WithName("segment-plan-reopen"))
 	defer future.Release()
 	raw, err := future.BlockAndLeakyGet()

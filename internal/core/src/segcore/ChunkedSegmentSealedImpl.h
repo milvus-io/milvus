@@ -404,6 +404,13 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         SchemaPtr schema;
         LoadDiff diff;
         bool update_schema;
+
+        std::string
+        Describe(uint64_t initial_schema_version) const;
+
+        bool
+        CanSkipRawField(const PublishedSegmentState& current,
+                        FieldId field) const;
     };
 
     ReopenPlan

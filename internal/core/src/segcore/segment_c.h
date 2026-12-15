@@ -151,7 +151,8 @@ AsyncPlanSealedSegmentReopen(CTraceContext c_trace,
                              const int64_t load_info_length,
                              const void* schema_blob,
                              const int64_t schema_length,
-                             const uint64_t schema_version);
+                             const uint64_t schema_version,
+                             const uint64_t initial_schema_version);
 
 const char*
 ReopenPlanActions(CReopenPlan plan);

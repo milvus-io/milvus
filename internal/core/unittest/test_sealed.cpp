@@ -12,6 +12,7 @@
 #include <fmt/core.h>
 #include <folly/CancellationToken.h>
 #include <folly/FBVector.h>
+#include <folly/ScopeGuard.h>
 #include <nlohmann/json.hpp>
 #include <stdlib.h>
 #include <time.h>
@@ -4162,6 +4163,78 @@ TEST(SealedSegmentReopen, PlannedReopenChecksInstanceAndPublishedState) {
     ASSERT_TRUE(sealed.ExecuteReopenPlan(&ctx, plan));
     EXPECT_FALSE(sealed.ExecuteReopenPlan(&ctx, plan));
     EXPECT_FALSE(sealed.ExecuteReopenPlan(&ctx, stale));
+}
+
+TEST(SealedSegmentReopen, PlannedRawReadsFollowIndexProjection) {
+    auto& config = SegcoreConfig::default_config();
+    auto prefer = config.get_prefer_field_data_when_index_has_raw_data();
+    auto restore = folly::makeGuard(
+        [&] { config.set_prefer_field_data_when_index_has_raw_data(prefer); });
+    config.set_prefer_field_data_when_index_has_raw_data(false);
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto scalar = schema->AddDebugField("scalar", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    schema->set_schema_version(100);
+    auto segment = CreateSealedSegment(schema);
+    auto& sealed = dynamic_cast<ChunkedSegmentSealedImpl&>(*segment);
+    proto::segcore::SegmentLoadInfo info;
+    info.set_num_of_rows(3);
+    info.set_storageversion(1);
+    for (auto field : {pk, scalar}) {
+        auto* binlog = info.add_binlog_paths();
+        binlog->set_fieldid(field.get());
+        binlog->add_binlogs()->set_log_path("/old");
+    }
+    sealed.SetLoadInfo(info);
+    info.mutable_binlog_paths(1)->mutable_binlogs(0)->set_log_path("/new");
+    auto* index = info.add_index_infos();
+    index->set_fieldid(scalar.get());
+    index->set_indexid(8001);
+    index->set_buildid(8001);
+    index->add_index_file_paths("/index");
+    auto* param = index->add_index_params();
+    param->set_key(milvus::index::INDEX_TYPE);
+    param->set_value(milvus::index::ASCENDING_SORT);
+    milvus::OpContext ctx;
+    auto describe = [](const auto& plan) {
+        return nlohmann::json::parse(plan.Describe(0));
+    };
+    auto plan = sealed.PlanReopen(&ctx, info, schema);
+    ASSERT_EQ(plan.diff.binlogs_to_replace.size(), 1);
+    auto actions = describe(plan);
+    EXPECT_TRUE(actions.at("binlogs").empty());
+    EXPECT_EQ(actions.at("indexes").at(0).at("build"), 8001);
+    config.set_prefer_field_data_when_index_has_raw_data(true);
+    auto preferred = sealed.PlanReopen(&ctx, info, schema);
+    EXPECT_EQ(describe(preferred).at("binlogs"),
+              nlohmann::json::array({scalar.get()}));
+    config.set_prefer_field_data_when_index_has_raw_data(false);
+
+    // Metadata alone is insufficient for an index that was never loaded.
+    sealed.SetLoadInfo(info);
+    info.mutable_binlog_paths(1)->mutable_binlogs(0)->set_log_path("/next");
+    auto retained = sealed.PlanReopen(&ctx, info, schema);
+    EXPECT_EQ(describe(retained).at("binlogs"),
+              nlohmann::json::array({scalar.get()}));
+
+    info.mutable_index_infos(0)->set_indexid(8002);
+    info.set_storageversion(STORAGE_V2);
+    info.clear_binlog_paths();
+    auto* group = info.add_binlog_paths();
+    group->set_fieldid(9);
+    group->add_child_fields(scalar.get());
+    group->add_child_fields(pk.get());
+    group->add_binlogs()->set_log_path("/packed");
+    auto mixed = sealed.PlanReopen(&ctx, info, schema);
+    ASSERT_EQ(mixed.diff.binlogs_to_replace.size(), 1);
+    auto& projection = mixed.diff.binlogs_to_replace.front().first;
+    ASSERT_EQ(projection.size(), 2);
+    EXPECT_EQ(describe(mixed).at("binlogs"), nlohmann::json::array({9}));
+    projection = {scalar};
+    EXPECT_TRUE(describe(mixed).at("binlogs").empty());
+    mixed.diff.indexes_to_replace.at(scalar).front().skipped = true;
+    EXPECT_EQ(describe(mixed).at("binlogs"), nlohmann::json::array({9}));
 }
 
 TEST(SealedSegmentReopen, ReplayedDeletesSurviveReopen) {

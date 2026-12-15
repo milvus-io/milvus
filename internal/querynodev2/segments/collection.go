@@ -262,12 +262,9 @@ func getLoadMetaSchemaVersion(schema *schemapb.CollectionSchema, loadMeta *query
 }
 
 func initialSegcoreSchemaVersion(logicalSchemaVersion uint64, schemaBarrierTs uint64) uint64 {
-	// Seed from both domains for rolling/legacy compatibility. C++ creates the
-	// initial CCollection schema from schema.Version, while older QueryNode code
-	// used the barrier timestamp as the value passed to segcore. Starting at the
-	// max keeps the first generated segcoreSchemaVersion above both possible
-	// create-time domains; later updates advance this collection-local token
-	// independently from both logical schema version and barrier timestamp.
+	// Native collection creation starts at revision zero. Go seeds the
+	// monotonic token above both historical version domains so subsequent
+	// schema updates are newer than either value.
 	if schemaBarrierTs > logicalSchemaVersion {
 		return schemaBarrierTs
 	}
@@ -340,8 +337,10 @@ type Collection struct {
 	// if resource group is not updated, the reference count of collection manager works failed.
 	metricType atomic.String // deprecated
 	schema     atomic.Pointer[collectionSchemaSnapshot]
-	isGpuIndex bool
-	loadFields typeutil.Set[int64]
+	// Immutable alias for the initial, unversioned native schema.
+	initialSegcoreVersion uint64
+	isGpuIndex            bool
+	loadFields            typeutil.Set[int64]
 	// indexInfoVersion is the version of the index list applied to ccollection,
 	// protected by mu. See LoadMetaInfo.index_info_version.
 	indexInfoVersion int64
@@ -700,7 +699,8 @@ func NewCollection(collectionID int64, schema *schemapb.CollectionSchema, indexM
 	}
 	logicalSchemaVersion := getLoadMetaSchemaVersion(schema, loadMetaInfo)
 	schemaBarrierTs := loadMetaInfo.GetSchemaBarrierTs()
-	coll.setSchema(schema, logicalSchemaVersion, schemaBarrierTs, initialSegcoreSchemaVersion(logicalSchemaVersion, schemaBarrierTs))
+	coll.initialSegcoreVersion = initialSegcoreSchemaVersion(logicalSchemaVersion, schemaBarrierTs)
+	coll.setSchema(schema, logicalSchemaVersion, schemaBarrierTs, coll.initialSegcoreVersion)
 
 	return coll, nil
 }

@@ -53,7 +53,9 @@ func (loader *segmentLoader) tryPlannedReopen(ctx context.Context, infos []*quer
 		if info.GetManifestPath() != "" && (len(info.GetBinlogPaths()) != 0 || len(info.GetStats().GetLoadResource().GetColumnGroups()) == 0) {
 			continue
 		}
-		batch[i] = plannedReopen{local: local, planner: planner, req: segcore.ReopenRequest{Schema: schema, SchemaVersion: version}}
+		batch[i] = plannedReopen{local: local, planner: planner, req: segcore.ReopenRequest{
+			Schema: schema, SchemaVersion: version, InitialSchemaVersion: collection.initialSegcoreVersion,
+		}}
 		// Both source and target metadata are copied by native diffing.
 		batch[i].metadata = reopenMetadataFloor + 8*uint64(proto.Size(info)+proto.Size(schema)) + 4096*uint64(len(schema.GetFields())+len(info.GetIndexInfos())) + 2*planner.ReopenSourceBytes()
 		metadata += batch[i].metadata

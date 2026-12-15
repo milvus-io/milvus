@@ -8530,6 +8530,45 @@ ChunkedSegmentSealedImpl::PlanReopen(
 }
 
 bool
+ChunkedSegmentSealedImpl::ReopenPlan::CanSkipRawField(
+    const PublishedSegmentState& current, FieldId field) const {
+    if (SystemProperty::Instance().IsSystem(field) ||
+        !schema->has_field(field) ||
+        !target.SingleIndexSkipsRawFieldData(field)) {
+        return false;
+    }
+
+    // PrepareLoadDiffForReopen stages both batches before deciding which
+    // raw projections to skip. A replacement supersedes the pending drop.
+    for (const auto* batch :
+         {&diff.indexes_to_load, &diff.indexes_to_replace}) {
+        auto it = batch->find(field);
+        if (it == batch->end()) {
+            continue;
+        }
+        if (it->second.size() != 1) {
+            return false;
+        }
+        const auto& index = it->second.front();
+        // Sorted PK and legacy nested scalar indexes can be skipped during
+        // staging. Other indexes use the target's cached request or the
+        // same field parameters when file context is required.
+        return !index.skipped && !index.index_files.empty() &&
+               !IsStructSubField(index.schema.name()) &&
+               !(schema->get_primary_field_id() == field &&
+                 owner->is_sorted_by_pk_);
+    }
+
+    // A retained index must actually be ready on the admitted baseline.
+    // Never rely on an interim index bound to the previous column.
+    return !diff.indexes_to_drop.contains(field) &&
+           get_bit_if_present(current.index_ready_bitset, field) &&
+           !get_bit_if_present(current.binlog_index_bitset, field) &&
+           (HasIndexRawDataFromState(current, field) ||
+            schema->IsBM25FunctionOutput(field));
+}
+
+bool
 ChunkedSegmentSealedImpl::ExecuteReopenPlan(milvus::OpContext* op_ctx,
                                             ReopenPlan& plan) {
     std::lock_guard<std::mutex> guard(reopen_mutex_);
