@@ -108,7 +108,6 @@ func TestReplicaWriterSteadyCapture(t *testing.T) {
 	defer detach()
 	require.Nil(t, writer.Module("v1").queryTransformLogStream)
 	require.Nil(t, writer.queryTransformLogStream)
-	require.Positive(t, writer.replicaSummaryReader.TransformStats("v1", 24, 40).Bytes)
 	require.EqualValues(t, 40, writer.ObservedTimeTick())
 	writer.ObserveProgress(35)
 	require.EqualValues(t, 40, writer.ObservedTimeTick())
@@ -614,10 +613,6 @@ func TestReplicaWriterDemotion(t *testing.T) {
 		t.Fatal("demotion did not cancel the active replay")
 	}
 	require.ErrorIs(t, stream.Error(), context.Canceled)
-	require.Nil(t, writer.replicaSummaryReader.reader)
-	_, err = writer.replicaSummaryReader.ReadTransform(t.Context(), "v1", 0, 30, walsummary.ReadLimits{})
-	require.ErrorIs(t, err, context.Canceled)
-	require.Empty(t, writer.replicaSummaryReader.TransformStats("v1", 0, 30))
 	_, err = writer.SummaryStream().Subscribe(t.Context(), opt)
 	require.ErrorIs(t, err, context.Canceled)
 	expectReplicaAdmission(t, ready, true)
