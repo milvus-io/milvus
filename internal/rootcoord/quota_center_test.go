@@ -83,6 +83,7 @@ func TestQuotaCenter(t *testing.T) {
 		meta := mockrootcoord.NewIMetaTable(t)
 
 		meta.EXPECT().GetCollectionByIDWithMaxTs(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
+		meta.EXPECT().GetCollectionProperties(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
 		quotaCenter := NewQuotaCenter(pcm, dc, core.tsoAllocator, meta)
 		quotaCenter.Start()
 		time.Sleep(10 * time.Millisecond)
@@ -130,6 +131,7 @@ func TestQuotaCenter(t *testing.T) {
 	t.Run("test collectMetrics", func(t *testing.T) {
 		meta := mockrootcoord.NewIMetaTable(t)
 		meta.EXPECT().GetCollectionByIDWithMaxTs(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
+		meta.EXPECT().GetCollectionProperties(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
 		meta.EXPECT().ListDatabases(mock.Anything, mock.Anything).Return([]*model.Database{
 			{
 				Name: "default",
@@ -238,6 +240,7 @@ func TestQuotaCenter(t *testing.T) {
 	t.Run("test force deny reading collection", func(t *testing.T) {
 		meta := mockrootcoord.NewIMetaTable(t)
 		meta.EXPECT().GetCollectionByIDWithMaxTs(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
+		meta.EXPECT().GetCollectionProperties(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
 		quotaCenter := NewQuotaCenter(pcm, dc, core.tsoAllocator, meta)
 
 		quotaCenter.readableCollections = map[int64]map[int64][]int64{
@@ -275,6 +278,7 @@ func TestQuotaCenter(t *testing.T) {
 			GetCollectionByIDWithMaxTs(mock.Anything, mock.Anything).
 			Return(nil, merr.ErrCollectionNotFound).
 			Maybe()
+		meta.EXPECT().GetCollectionProperties(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
 
 		quotaCenter := NewQuotaCenter(pcm, dc, core.tsoAllocator, meta)
 		quotaCenter.collectionIDToDBID = typeutil.NewConcurrentMap[int64, int64]()
@@ -340,6 +344,7 @@ func TestQuotaCenter(t *testing.T) {
 			GetCollectionByIDWithMaxTs(mock.Anything, mock.Anything).
 			Return(nil, merr.ErrCollectionNotFound).
 			Maybe()
+		meta.EXPECT().GetCollectionProperties(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
 
 		quotaCenter := NewQuotaCenter(pcm, dc, core.tsoAllocator, meta)
 		quotaCenter.collectionIDToDBID = typeutil.NewConcurrentMap[int64, int64]()
@@ -402,6 +407,7 @@ func TestQuotaCenter(t *testing.T) {
 
 		meta := mockrootcoord.NewIMetaTable(t)
 		meta.EXPECT().GetCollectionByIDWithMaxTs(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
+		meta.EXPECT().GetCollectionProperties(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
 		meta.EXPECT().ListDatabases(mock.Anything, mock.Anything).Return([]*model.Database{}, nil).Maybe()
 		quotaCenter := NewQuotaCenter(pcm, dc, core.tsoAllocator, meta)
 		meta.EXPECT().ListAllAvailPartitions(mock.Anything).Return(quotaCenter.writableCollections).Maybe()
@@ -421,6 +427,7 @@ func TestQuotaCenter(t *testing.T) {
 	t.Run("test getTimeTickDelayFactor factors", func(t *testing.T) {
 		meta := mockrootcoord.NewIMetaTable(t)
 		meta.EXPECT().GetCollectionByIDWithMaxTs(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
+		meta.EXPECT().GetCollectionProperties(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
 		quotaCenter := NewQuotaCenter(pcm, dc, core.tsoAllocator, meta)
 		type ttCase struct {
 			maxTtDelay     time.Duration
@@ -468,6 +475,7 @@ func TestQuotaCenter(t *testing.T) {
 	t.Run("test TimeTickDelayFactor factors", func(t *testing.T) {
 		meta := mockrootcoord.NewIMetaTable(t)
 		meta.EXPECT().GetCollectionByIDWithMaxTs(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
+		meta.EXPECT().GetCollectionProperties(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
 		meta.EXPECT().GetDatabaseByID(mock.Anything, mock.Anything, mock.Anything).Return(nil, merr.ErrDatabaseNotFound).Maybe()
 		quotaCenter := NewQuotaCenter(pcm, dc, core.tsoAllocator, meta)
 		type ttCase struct {
@@ -555,6 +563,7 @@ func TestQuotaCenter(t *testing.T) {
 	t.Run("test calculateReadRates", func(t *testing.T) {
 		meta := mockrootcoord.NewIMetaTable(t)
 		meta.EXPECT().GetCollectionByIDWithMaxTs(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
+		meta.EXPECT().GetCollectionProperties(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
 		meta.EXPECT().ListDatabases(mock.Anything, mock.Anything).Return([]*model.Database{
 			{
 				ID:   0,
@@ -618,6 +627,7 @@ func TestQuotaCenter(t *testing.T) {
 	t.Run("test calculateWriteRates", func(t *testing.T) {
 		meta := mockrootcoord.NewIMetaTable(t)
 		meta.EXPECT().GetCollectionByIDWithMaxTs(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
+		meta.EXPECT().GetCollectionProperties(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
 		quotaCenter := NewQuotaCenter(pcm, dc, core.tsoAllocator, meta)
 		err = quotaCenter.calculateWriteRates()
 		assert.NoError(t, err)
@@ -711,6 +721,7 @@ func TestQuotaCenter(t *testing.T) {
 	t.Run("test MemoryFactor factors", func(t *testing.T) {
 		meta := mockrootcoord.NewIMetaTable(t)
 		meta.EXPECT().GetCollectionByIDWithMaxTs(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
+		meta.EXPECT().GetCollectionProperties(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
 		quotaCenter := NewQuotaCenter(pcm, dc, core.tsoAllocator, meta)
 		type memCase struct {
 			lowWater       float64
@@ -768,6 +779,7 @@ func TestQuotaCenter(t *testing.T) {
 	t.Run("test QueryNode average MemoryFactor factors", func(t *testing.T) {
 		meta := mockrootcoord.NewIMetaTable(t)
 		meta.EXPECT().GetCollectionByIDWithMaxTs(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
+		meta.EXPECT().GetCollectionProperties(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
 		quotaCenter := NewQuotaCenter(pcm, dc, core.tsoAllocator, meta)
 
 		params := paramtable.Get()
@@ -864,6 +876,7 @@ func TestQuotaCenter(t *testing.T) {
 		newQuotaCenter := func(t *testing.T, queryNodeMetrics map[UniqueID]*metricsinfo.QueryNodeQuotaMetrics) *QuotaCenter {
 			meta := mockrootcoord.NewIMetaTable(t)
 			meta.EXPECT().GetCollectionByIDWithMaxTs(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
+			meta.EXPECT().GetCollectionProperties(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
 			meta.EXPECT().GetDatabaseByID(mock.Anything, mock.Anything, mock.Anything).Return(nil, merr.ErrDatabaseNotFound).Maybe()
 			quotaCenter := NewQuotaCenter(pcm, dc, core.tsoAllocator, meta)
 			quotaCenter.writableCollections = map[int64]map[int64][]int64{
@@ -947,6 +960,7 @@ func TestQuotaCenter(t *testing.T) {
 	t.Run("test GrowingSegmentsSize factors", func(t *testing.T) {
 		meta := mockrootcoord.NewIMetaTable(t)
 		meta.EXPECT().GetCollectionByIDWithMaxTs(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
+		meta.EXPECT().GetCollectionProperties(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
 		quotaCenter := NewQuotaCenter(pcm, dc, core.tsoAllocator, meta)
 		defaultRatio := Params.QuotaConfig.GrowingSegmentsSizeMinRateRatio.GetAsFloat()
 		tests := []struct {
@@ -1004,6 +1018,7 @@ func TestQuotaCenter(t *testing.T) {
 	t.Run("test checkDiskQuota", func(t *testing.T) {
 		meta := mockrootcoord.NewIMetaTable(t)
 		meta.EXPECT().GetCollectionByIDWithMaxTs(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
+		meta.EXPECT().GetCollectionProperties(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
 		meta.EXPECT().GetDatabaseByID(mock.Anything, mock.Anything, mock.Anything).Return(nil, merr.ErrDatabaseNotFound).Maybe()
 		quotaCenter := NewQuotaCenter(pcm, dc, core.tsoAllocator, meta)
 		quotaCenter.checkDiskQuota(nil)
@@ -1093,6 +1108,7 @@ func TestQuotaCenter(t *testing.T) {
 		pcm.EXPECT().SetRates(mock.Anything, mock.Anything).Return(nil)
 		meta := mockrootcoord.NewIMetaTable(t)
 		meta.EXPECT().GetCollectionByIDWithMaxTs(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
+		meta.EXPECT().GetCollectionProperties(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
 		quotaCenter := NewQuotaCenter(pcm, dc, core.tsoAllocator, meta)
 		quotaCenter.writableCollections = map[int64]map[int64][]int64{
 			0: collectionIDToPartitionIDs,
@@ -1114,6 +1130,7 @@ func TestQuotaCenter(t *testing.T) {
 	t.Run("test recordMetrics", func(t *testing.T) {
 		meta := mockrootcoord.NewIMetaTable(t)
 		meta.EXPECT().GetCollectionByIDWithMaxTs(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
+		meta.EXPECT().GetCollectionProperties(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
 		quotaCenter := NewQuotaCenter(pcm, dc, core.tsoAllocator, meta)
 		quotaCenter.writableCollections = map[int64]map[int64][]int64{
 			0: collectionIDToPartitionIDs,
@@ -1133,6 +1150,7 @@ func TestQuotaCenter(t *testing.T) {
 	t.Run("test guaranteeMinRate", func(t *testing.T) {
 		meta := mockrootcoord.NewIMetaTable(t)
 		meta.EXPECT().GetCollectionByIDWithMaxTs(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
+		meta.EXPECT().GetCollectionProperties(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
 		quotaCenter := NewQuotaCenter(pcm, dc, core.tsoAllocator, meta)
 		quotaCenter.readableCollections = map[int64]map[int64][]int64{
 			0: collectionIDToPartitionIDs,
@@ -1167,6 +1185,7 @@ func TestQuotaCenter(t *testing.T) {
 				collection := UniqueID(0)
 				meta := mockrootcoord.NewIMetaTable(t)
 				meta.EXPECT().GetCollectionByIDWithMaxTs(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
+				meta.EXPECT().GetCollectionProperties(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
 				meta.EXPECT().ListAllAvailPartitions(mock.Anything).Return(nil).Maybe()
 				quotaCenter := NewQuotaCenter(pcm, dc, core.tsoAllocator, meta)
 				quotaCenter.resetAllCurrentRates()
@@ -1190,6 +1209,7 @@ func TestQuotaCenter(t *testing.T) {
 	t.Run("test reset current rates", func(t *testing.T) {
 		meta := mockrootcoord.NewIMetaTable(t)
 		meta.EXPECT().GetCollectionByIDWithMaxTs(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
+		meta.EXPECT().GetCollectionProperties(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
 		quotaCenter := NewQuotaCenter(pcm, dc, core.tsoAllocator, meta)
 		quotaCenter.readableCollections = map[int64]map[int64][]int64{
 			0: {1: {}},
@@ -1216,32 +1236,30 @@ func TestQuotaCenter(t *testing.T) {
 
 		meta.ExpectedCalls = nil
 		meta.EXPECT().ListAllAvailPartitions(mock.Anything).Return(quotaCenter.writableCollections).Maybe()
-		meta.EXPECT().GetCollectionByIDWithMaxTs(mock.Anything, mock.Anything).Return(&model.Collection{
-			Properties: []*commonpb.KeyValuePair{
-				{
-					Key:   common.CollectionInsertRateMaxKey,
-					Value: "1",
-				},
+		meta.EXPECT().GetCollectionProperties(mock.Anything, mock.Anything).Return([]*commonpb.KeyValuePair{
+			{
+				Key:   common.CollectionInsertRateMaxKey,
+				Value: "1",
+			},
 
-				{
-					Key:   common.CollectionDeleteRateMaxKey,
-					Value: "2",
-				},
+			{
+				Key:   common.CollectionDeleteRateMaxKey,
+				Value: "2",
+			},
 
-				{
-					Key:   common.CollectionBulkLoadRateMaxKey,
-					Value: "3",
-				},
+			{
+				Key:   common.CollectionBulkLoadRateMaxKey,
+				Value: "3",
+			},
 
-				{
-					Key:   common.CollectionQueryRateMaxKey,
-					Value: "4",
-				},
+			{
+				Key:   common.CollectionQueryRateMaxKey,
+				Value: "4",
+			},
 
-				{
-					Key:   common.CollectionSearchRateMaxKey,
-					Value: "5",
-				},
+			{
+				Key:   common.CollectionSearchRateMaxKey,
+				Value: "5",
 			},
 		}, nil)
 		quotaCenter.resetAllCurrentRates()
@@ -1269,6 +1287,7 @@ func TestQuotaCenter(t *testing.T) {
 
 		meta := mockrootcoord.NewIMetaTable(t)
 		meta.EXPECT().GetCollectionByIDWithMaxTs(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
+		meta.EXPECT().GetCollectionProperties(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
 		meta.EXPECT().GetDatabaseByID(mock.Anything, mock.Anything, mock.Anything).Return(nil, merr.ErrDatabaseNotFound).Maybe()
 		meta.EXPECT().ListDatabases(mock.Anything, mock.Anything).Return(nil, nil).Maybe()
 		meta.EXPECT().ListAllAvailPartitions(mock.Anything).Return(map[int64]map[int64][]int64{0: {1: {}}}).Maybe()
@@ -1462,6 +1481,7 @@ func TestQuotaCenterDeniesWritingToWALLaggingCollectionWithoutMetrics(t *testing
 	})
 	meta.EXPECT().GetCollectionByIDWithMaxTs(mock.Anything, collectionID).
 		Return(&model.Collection{CollectionID: collectionID, DBID: dbID}, nil).Maybe()
+	meta.EXPECT().GetCollectionProperties(mock.Anything, collectionID).Return(nil, nil).Maybe()
 	meta.EXPECT().GetDatabaseByID(mock.Anything, mock.Anything, mock.Anything).Return(nil, merr.ErrDatabaseNotFound).Maybe()
 
 	alloc := newMockTsoAllocator()
@@ -1503,6 +1523,7 @@ func TestQuotaCenterRecordMetricsFallsBackToCollectionID(t *testing.T) {
 	})
 	meta.EXPECT().GetCollectionByIDWithMaxTs(mock.Anything, collectionID).
 		Return(&model.Collection{CollectionID: collectionID, DBID: dbID}, nil).Maybe()
+	meta.EXPECT().GetCollectionProperties(mock.Anything, collectionID).Return(nil, nil).Maybe()
 
 	quotaCenter := NewQuotaCenter(proxyutil.NewMockProxyClientManager(t), mocks.NewMixCoord(t), newMockTsoAllocator(), meta)
 	require.NoError(t, quotaCenter.resetAllCurrentRates())
@@ -1540,6 +1561,7 @@ func (s *QuotaCenterSuite) SetupTest() {
 	s.pcm = proxyutil.NewMockProxyClientManager(s.T())
 	s.qc = mocks.NewMixCoord(s.T())
 	s.meta = mockrootcoord.NewIMetaTable(s.T())
+	s.meta.EXPECT().GetCollectionProperties(mock.Anything, mock.Anything).Return(nil, merr.ErrCollectionNotFound).Maybe()
 }
 
 func (s *QuotaCenterSuite) getEmptyQCTopology() *metricsinfo.QueryCoordTopology {
@@ -1835,7 +1857,7 @@ func TestResetAllCurrentRates(t *testing.T) {
 	core, _ := NewCore(ctx)
 	core.tsoAllocator = newMockTsoAllocator()
 
-	meta.EXPECT().GetCollectionByIDWithMaxTs(mock.Anything, mock.Anything).Return(nil, errors.New("mock error"))
+	meta.EXPECT().GetCollectionProperties(mock.Anything, mock.Anything).Return(nil, errors.New("mock error"))
 
 	quotaCenter := NewQuotaCenter(pcm, qc, core.tsoAllocator, meta)
 	quotaCenter.readableCollections = map[int64]map[int64][]int64{
@@ -1971,7 +1993,7 @@ func TestCheckDiskQuota(t *testing.T) {
 		defer Params.Reset(Params.QuotaConfig.DMLMaxInsertRatePerPartition.Key)
 
 		meta := mockrootcoord.NewIMetaTable(t)
-		meta.EXPECT().GetCollectionByIDWithMaxTs(mock.Anything, mock.Anything).Return(nil, errors.New("mock error"))
+		meta.EXPECT().GetCollectionProperties(mock.Anything, mock.Anything).Return(nil, errors.New("mock error"))
 		meta.EXPECT().GetDatabaseByID(mock.Anything, mock.Anything, mock.Anything).
 			RunAndReturn(func(ctx context.Context, i int64, u uint64) (*model.Database, error) {
 				if i == 4 {

@@ -37,7 +37,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/proxypb"
 	"github.com/milvus-io/milvus/pkg/v3/util"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/ratelimitutil"
 )
@@ -218,18 +218,28 @@ func TestQuotaMetadataProjection(t *testing.T) {
 			require.Nil(t, projected[dbID][collectionID])
 		}
 	}
-	props, err := mt.GetQuotaCollectionProperties(ctx, 100)
-	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(ctx)
+	t.Cleanup(cancel)
+	q := &QuotaCenter{ctx: ctx, meta: mt, collectionProps: make(map[int64]map[string]string)}
+	props := q.getCollectionLimitProperties(100)
 	require.Equal(t, map[string]string{"key": "last"}, props)
 	props["key"] = "changed"
 	require.Equal(t, "last", mt.collID2Meta[100].Properties[1].Value)
-	empty, err := mt.GetQuotaCollectionProperties(ctx, 102)
-	require.NoError(t, err)
-	require.Nil(t, empty)
+	require.Equal(t, "changed", q.getCollectionLimitProperties(100)["key"])
+	require.Nil(t, q.getCollectionLimitProperties(102))
+	_, cached := q.collectionProps[102]
+	require.True(t, cached, "successful empty properties should be cached")
 	for _, id := range []int64{101, 999} {
-		_, err = mt.GetQuotaCollectionProperties(ctx, id)
-		require.ErrorIs(t, err, merr.ErrCollectionNotFound)
+		require.Nil(t, q.getCollectionLimitProperties(id))
+		_, cached := q.collectionProps[id]
+		require.False(t, cached, "unavailable metadata should not be cached")
 	}
+
+	cancel()
+	delete(q.collectionProps, 100)
+	require.Nil(t, q.getCollectionLimitProperties(100))
+	_, cached = q.collectionProps[100]
+	require.False(t, cached, "canceled lookup must not be cached")
 }
 
 func TestQuotaSnapshotDenialRecoveryAtProxy(t *testing.T) {
