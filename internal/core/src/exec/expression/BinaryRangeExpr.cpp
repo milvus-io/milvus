@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "BinaryRangeExpr.h"
+#include "exec/expression/GrowingJsonPathCache.h"
 
 #include <cstdint>
 #include <limits>
@@ -231,6 +232,15 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForJsonPreciseNumeric(
     const auto lower_inclusive = expr_->lower_inclusive_;
     const auto upper_inclusive = expr_->upper_inclusive_;
 
+    GrowingJsonPathCache::Batch json_cache(
+        lower_bound.has_int64_val() && upper_bound.has_int64_val() &&
+            segment_->type() == SegmentType::Growing,
+        segment_->segment_instance_uid(),
+        field_id_.get(),
+        pointer,
+        current_data_global_pos_,
+        has_offset_input_ ? input->data() : nullptr,
+        real_batch_size);
     size_t processed_cursor = 0;
     auto execute_sub_batch =
         [
@@ -240,6 +250,7 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForJsonPreciseNumeric(
             lower_inclusive,
             upper_inclusive,
             &bitmap_input,
+            &json_cache,
             &processed_cursor
         ]<FilterType filter_type = FilterType::sequential>(
             const milvus::Json* data,
@@ -266,7 +277,8 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForJsonPreciseNumeric(
                 continue;
             }
 
-            auto number = data[offset].at_numeric(pointer);
+            auto number =
+                json_cache.Read(processed_cursor + i, data[offset], pointer);
             if (number.error()) {
                 res[i] = valid_res[i] = false;
                 continue;
@@ -304,6 +316,7 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForJsonPreciseNumeric(
                "expect batch size {}",
                processed_size,
                real_batch_size);
+    json_cache.Flush();
     return res_vec;
 }
 
@@ -651,6 +664,19 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForJson(EvalCtx& context) {
     const ValueType& val2 = upper_arg_.GetValue<ValueType>();
     auto pointer = milvus::Json::pointer(expr_->column_.nested_path_);
 
+    GrowingJsonPathCache::Batch json_cache(
+        std::is_same_v<ValueType, int64_t> &&
+            segment_->type() == SegmentType::Growing,
+        segment_->segment_instance_uid(),
+        field_id_.get(),
+        pointer,
+        current_data_global_pos_,
+        has_offset_input_ ? input->data() : nullptr,
+        real_batch_size);
+    auto get_number =
+        [&](size_t position, const Json& json, const std::string& path) {
+            return json_cache.Read(position, json, path);
+        };
     size_t processed_cursor = 0;
     auto execute_sub_batch =
         [
@@ -658,6 +684,7 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForJson(EvalCtx& context) {
             upper_inclusive,
             pointer,
             &bitmap_input,
+            &get_number,
             &processed_cursor
         ]<FilterType filter_type = FilterType::sequential>(
             const milvus::Json* data,
@@ -687,7 +714,8 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForJson(EvalCtx& context) {
                  valid_res,
                  bitmap_input,
                  processed_cursor,
-                 offsets);
+                 offsets,
+                 get_number);
         } else if (lower_inclusive && !upper_inclusive) {
             BinaryRangeElementFuncForJson<ValueType, true, false, filter_type>
                 func;
@@ -701,7 +729,8 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForJson(EvalCtx& context) {
                  valid_res,
                  bitmap_input,
                  processed_cursor,
-                 offsets);
+                 offsets,
+                 get_number);
 
         } else if (!lower_inclusive && upper_inclusive) {
             BinaryRangeElementFuncForJson<ValueType, false, true, filter_type>
@@ -716,7 +745,8 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForJson(EvalCtx& context) {
                  valid_res,
                  bitmap_input,
                  processed_cursor,
-                 offsets);
+                 offsets,
+                 get_number);
         } else {
             BinaryRangeElementFuncForJson<ValueType, false, false, filter_type>
                 func;
@@ -730,7 +760,8 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForJson(EvalCtx& context) {
                  valid_res,
                  bitmap_input,
                  processed_cursor,
-                 offsets);
+                 offsets,
+                 get_number);
         }
         processed_cursor += size;
     };
@@ -752,6 +783,7 @@ PhyBinaryRangeFilterExpr::ExecRangeVisitorImplForJson(EvalCtx& context) {
                "expect batch size {}",
                processed_size,
                real_batch_size);
+    json_cache.Flush();
     return res_vec;
 }
 

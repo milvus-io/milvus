@@ -90,6 +90,12 @@ SetTrace(CTraceConfig* config);
 void
 LogOpenSSLFIPSStatus();
 
+// Optional foreground extraction cache for Growing JSON integer predicates.
+void
+SetGrowingJsonPathCacheConfig(bool enabled,
+                              int64_t max_bytes,
+                              int64_t idle_seconds);
+
 // Expr result cache
 void
 SetExprResCacheEnable(bool val);

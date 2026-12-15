@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "ExprTestBase.h"
+#include "exec/expression/GrowingJsonPathCache.h"
 #include "bitset/bitset.h"
 #include "common/Common.h"
 #include "common/Consts.h"
@@ -1260,4 +1261,171 @@ TEST_P(ExprTest, TestUnaryRangeJsonNullable) {
             }
         }
     }
+}
+
+TEST(GrowingJsonPathCacheExprTest, ColdWarmSparseAppendAndOldSnapshot) {
+    using namespace milvus::exec;
+    auto& cache = GrowingJsonPathCache::Instance();
+    cache.Configure(false, 8 << 20, std::chrono::seconds(300));
+    const auto previous_stats = GROWING_JSON_KEY_STATS_ENABLED.load();
+    GROWING_JSON_KEY_STATS_ENABLED = false;
+    auto restore = folly::makeGuard([&] {
+        cache.Configure(false, 8 << 20, std::chrono::seconds(300));
+        GROWING_JSON_KEY_STATS_ENABLED = previous_stats;
+    });
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("id", DataType::INT64);
+    auto field = schema->AddDebugField("json", DataType::JSON);
+    schema->set_primary_field_id(pk);
+    auto seg = CreateGrowingSegment(schema, empty_index_meta);
+    const std::vector<std::string> documents{R"({"k":15})",
+                                             R"({"k":15.0})",
+                                             R"({"k":15.5})",
+                                             R"({"k":null})",
+                                             R"({})",
+                                             R"({"k":"15"})",
+                                             R"({"k":9007199254740993})",
+                                             R"({"k":9223372036854775808})",
+                                             R"({"k":-15})",
+                                             R"({"k":true})"};
+    constexpr int rows = 8200;
+    auto append = [&](int start, int count) {
+        auto data = DataGen(schema, count, 42);
+        for (auto& f : *data.raw_->mutable_fields_data()) {
+            if (f.field_id() != field.get())
+                continue;
+            auto* json =
+                f.mutable_scalars()->mutable_json_data()->mutable_data();
+            json->Clear();
+            for (int i = 0; i < count; ++i)
+                json->Add(documents[(start + i) % documents.size()]);
+        }
+        for (int i = 0; i < count; ++i) data.timestamps_[i] = start + i + 1;
+        auto offset = seg->PreInsert(count);
+        seg->Insert(offset,
+                    count,
+                    data.row_ids_.data(),
+                    data.timestamps_.data(),
+                    std::make_shared<InsertRecordProto>(*data.raw_));
+    };
+    append(0, rows);
+    auto val = [](int64_t x) {
+        proto::plan::GenericValue v;
+        v.set_int64_val(x);
+        return v;
+    };
+    expr::ColumnInfo column(field, DataType::JSON, {"k"});
+    std::vector<expr::TypedExprPtr> filters{
+        std::make_shared<expr::UnaryRangeFilterExpr>(
+            column,
+            proto::plan::Equal,
+            val(15),
+            std::vector<proto::plan::GenericValue>{}),
+        std::make_shared<expr::UnaryRangeFilterExpr>(
+            column,
+            proto::plan::NotEqual,
+            val(15),
+            std::vector<proto::plan::GenericValue>{}),
+        std::make_shared<expr::UnaryRangeFilterExpr>(
+            column,
+            proto::plan::GreaterThan,
+            val(9007199254740992LL),
+            std::vector<proto::plan::GenericValue>{}),
+        std::make_shared<expr::BinaryRangeFilterExpr>(
+            column, val(15), val(16), true, false),
+        std::make_shared<expr::TermFilterExpr>(
+            column,
+            std::vector<proto::plan::GenericValue>{val(15), val(-15)},
+            false),
+        std::make_shared<expr::UnaryRangeFilterExpr>(
+            column,
+            proto::plan::Equal,
+            val(9007199254740993LL),
+            std::vector<proto::plan::GenericValue>{}),
+        std::make_shared<expr::BinaryRangeFilterExpr>(
+            column, val(9007199254740993LL), val(INT64_MAX), true, true)};
+    const std::vector<std::vector<bool>> expected{
+        {true, true, false, false, false, false, false, false, false, false},
+        {false, false, true, false, false, false, true, true, true, false},
+        {false, false, false, false, false, false, true, true, false, false},
+        {true, true, true, false, false, false, false, false, false, false},
+        {true, true, false, false, false, false, false, false, true, false},
+        {false, false, false, false, false, false, true, false, false, false},
+        {false, false, false, false, false, false, true, false, false, false}};
+    const std::vector<bool> expected_valid{
+        true, true, true, false, false, false, true, true, true, false};
+    std::vector<BitsetType> baseline;
+    for (const auto& filter : filters) {
+        auto plan =
+            std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, filter);
+        baseline.push_back(
+            ExecuteQueryExpr(plan, seg.get(), rows, MAX_TIMESTAMP));
+    }
+    EXPECT_EQ(cache.MemoryUsage(), 0);
+    // Each route must populate independently; other predicates cannot hide a
+    // cache bypass. Also check masking leaves uncached holes.
+    for (const auto& filter : filters) {
+        cache.Configure(true, 8 << 20, std::chrono::seconds(300));
+        QueryContext query_context(
+            "json_path_cache", seg.get(), rows, MAX_TIMESTAMP);
+        query_context.set_read_snapshot(seg->CaptureReadSnapshot());
+        ExecContext exec_context(&query_context);
+        ExprSet exprs({filter}, &exec_context);
+        OffsetVector candidates;
+        for (int row : {0, 1, 3, 6, 7, 8}) candidates.push_back(row);
+        EvalCtx context(&exec_context, &candidates);
+        TargetBitmap mask(candidates.size(), true);
+        mask[1] = false;
+        context.set_bitmap_input(std::move(mask));
+        std::vector<VectorPtr> result;
+        exprs.Eval(0, 1, true, context, result);
+        auto path =
+            cache.Acquire(seg->segment_instance_uid(), field.get(), "/k");
+        std::vector<CachedJsonNumber> stored(candidates.size());
+        GrowingJsonPathCache::GetBatch(path, 0, candidates.data(), stored);
+        EXPECT_EQ(stored[0].kind, CachedJsonNumber::Kind::Int64);
+        EXPECT_EQ(stored[1].kind, CachedJsonNumber::Kind::Unknown);
+        EXPECT_EQ(stored[2].kind, CachedJsonNumber::Kind::Invalid);
+        EXPECT_EQ(stored[3].get_int64(), 9007199254740993LL);
+        EXPECT_EQ(stored[4].kind, CachedJsonNumber::Kind::Uint64);
+    }
+    cache.Configure(true, 8 << 20, std::chrono::seconds(300));
+    // An initial sparse query leaves holes and includes non-monotonic duplicates.
+    OffsetVector offsets;
+    for (auto row : {8199, 4100, 0, 4100, 6, 7, 3, 1, 2, 8})
+        offsets.push_back(row);
+    for (int round = 0; round < 2; ++round) {
+        for (size_t f = 0; f < filters.size(); ++f) {
+            auto plan = std::make_shared<plan::FilterBitsNode>(
+                DEFAULT_PLANNODE_ID, filters[f]);
+            auto sparse = milvus::test::gen_filter_res(
+                plan.get(), seg.get(), rows, MAX_TIMESTAMP, &offsets);
+            TargetBitmapView bits(sparse->GetRawData(), sparse->size());
+            TargetBitmapView valid(sparse->GetValidRawData(), sparse->size());
+            for (size_t i = 0; i < offsets.size(); ++i) {
+                EXPECT_EQ(bits[i], expected[f][offsets[i] % 10]);
+                EXPECT_EQ(valid[i], expected_valid[offsets[i] % 10]);
+            }
+            auto actual =
+                ExecuteQueryExpr(plan, seg.get(), rows, MAX_TIMESTAMP);
+            ASSERT_EQ(actual.size(), rows);
+            for (int row = 0; row < rows; ++row) {
+                EXPECT_EQ(actual[row], baseline[f][row]);
+                EXPECT_EQ(actual[row], expected[f][row % 10]);
+            }
+        }
+    }
+    EXPECT_GT(cache.MemoryUsage(), 0);
+    append(rows, 20);
+    auto plan =
+        std::make_shared<plan::FilterBitsNode>(DEFAULT_PLANNODE_ID, filters[0]);
+    auto grown = ExecuteQueryExpr(plan, seg.get(), rows + 20, MAX_TIMESTAMP);
+    for (int row = 0; row < rows + 20; ++row)
+        EXPECT_EQ(grown[row], expected[0][row % 10]);
+    auto old = ExecuteQueryExpr(plan, seg.get(), 4097, 4097);
+    ASSERT_EQ(old.size(), 4097);
+    for (int row = 0; row < 4097; ++row)
+        EXPECT_EQ(old[row], expected[0][row % 10]);
+    seg.reset();
+    EXPECT_EQ(cache.MemoryUsage(), 0);
 }

@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "TermExpr.h"
+#include "exec/expression/GrowingJsonPathCache.h"
 
 #include <math.h>
 #include <simdjson.h>
@@ -789,9 +790,18 @@ PhyTermFilterExpr::ExecTermJsonFieldInVariable(EvalCtx& context) {
         return res_vec;
     }
 
+    GrowingJsonPathCache::Batch json_cache(
+        std::is_same_v<GetType, int64_t> &&
+            segment_->type() == SegmentType::Growing,
+        segment_->segment_instance_uid(),
+        field_id_.get(),
+        pointer,
+        current_data_global_pos_,
+        has_offset_input_ ? input->data() : nullptr,
+        real_batch_size);
     int processed_cursor = 0;
     auto execute_sub_batch =
-        [&processed_cursor, &
+        [&json_cache, &processed_cursor, &
          bitmap_input ]<FilterType filter_type = FilterType::sequential>(
             const Json* data,
             ValidityView valid_data,
@@ -807,9 +817,10 @@ PhyTermFilterExpr::ExecTermJsonFieldInVariable(EvalCtx& context) {
             processed_cursor += size;
             return;
         }
-        auto executor = [&](size_t i) {
+        auto executor = [&](size_t i, size_t position) {
             if constexpr (std::is_same_v<GetType, std::int64_t>) {
-                auto x_num = data[i].at_numeric(pointer);
+                auto x_num = json_cache.Read(
+                    processed_cursor + position, data[i], pointer);
                 if (x_num.error()) {
                     return std::make_pair(false, false);
                 }
@@ -853,7 +864,7 @@ PhyTermFilterExpr::ExecTermJsonFieldInVariable(EvalCtx& context) {
             if (has_bitmap_input && !bitmap_input[processed_cursor + i]) {
                 continue;
             }
-            auto [valid, matched] = executor(offset);
+            auto [valid, matched] = executor(offset, i);
             if (!valid) {
                 res[i] = valid_res[i] = false;
                 continue;
@@ -884,6 +895,7 @@ PhyTermFilterExpr::ExecTermJsonFieldInVariable(EvalCtx& context) {
                "expect batch size {}",
                processed_size,
                real_batch_size);
+    json_cache.Flush();
     return res_vec;
 }
 
