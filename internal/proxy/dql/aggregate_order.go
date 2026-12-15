@@ -65,10 +65,14 @@ func planAggregateOrder(schema *schemapb.CollectionSchema, query *planpb.QueryPl
 	for i, name := range names {
 		names[i] = strings.TrimSpace(name)
 	}
+	keys := make([]int64, 0, len(groups))
 	for _, key := range groups {
-		if !slices.Contains(names, key) {
+		pos := slices.Index(names, key)
+		if pos < 0 {
+			pos = len(names)
 			names = append(names, key)
 		}
+		keys = append(keys, int64(pos))
 	}
 	projection, err := agg.NewAggregationFieldMap(names, groups, aggregates)
 	if err != nil {
@@ -79,26 +83,30 @@ func planAggregateOrder(schema *schemapb.CollectionSchema, query *planpb.QueryPl
 	if err != nil {
 		return nil, err
 	}
-	columns := make([]*schemapb.FieldSchema, len(empty))
+	// Field IDs in this layout are positions in the finalized projection.
+	result := &schemapb.CollectionSchema{Fields: make([]*schemapb.FieldSchema, len(empty))}
 	for i, field := range empty {
-		columns[i] = &schemapb.FieldSchema{FieldID: int64(i), Name: names[i], DataType: field.GetType()}
+		result.Fields[i] = &schemapb.FieldSchema{FieldID: int64(i), Name: names[i], DataType: field.GetType()}
 	}
-	fields, err := orderby.ParseOrderByColumns(specs, columns)
+	fields, err := orderby.ParseOrderByFields(specs, result)
 	if err != nil {
 		return nil, err
 	}
-	for _, key := range groups {
-		if slices.ContainsFunc(fields, func(f *orderby.OrderByField) bool { return f.FieldName == key }) {
-			continue
-		}
-		pos := slices.Index(names, key)
-		fields = append(fields, orderby.NewOrderByField(int64(pos), key, columns[pos].GetDataType()))
+	if len(fields) == 0 {
+		return nil, merr.WrapErrParameterInvalidMsg("empty aggregate order")
+	}
+	fields, err = orderby.AppendGroupByTieBreakers(fields, keys, result)
+	if err != nil {
+		return nil, err
 	}
 	positions := make([]int, len(fields))
 	for i, field := range fields {
 		positions[i] = int(field.FieldID)
 	}
-	return &aggregateOrder{fields: fields, positions: positions, projection: projection, visible: len(outputs), empty: empty[:len(outputs)]}, nil
+	return &aggregateOrder{
+		fields: fields, positions: positions, projection: projection,
+		visible: len(outputs), empty: empty[:len(outputs)],
+	}, nil
 }
 
 func buildOrderedAggregatePipeline(schema *schemapb.CollectionSchema, limit, offset int64, groups []int64, aggregates []*planpb.Aggregate, order *aggregateOrder) *QueryPipeline {

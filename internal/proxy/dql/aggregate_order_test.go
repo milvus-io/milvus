@@ -53,6 +53,8 @@ func TestStructOrderAfterMerge(t *testing.T) {
 	order, err = plan("items[k]:desc")
 	require.NoError(t, err)
 	require.Equal(t, []int{1}, order.positions)
+	_, err = plan("  ")
+	require.Error(t, err)
 	_, err = plan("items[v]:asc")
 	require.Error(t, err)
 }
