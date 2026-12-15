@@ -62,7 +62,8 @@ class StaticScorer : public Scorer {
                 const proto::plan::FunctionMode& mode,
                 const FixedVector<int32_t>& offsets,
                 const TargetBitmapView& bitmap,
-                std::vector<std::optional<float>>& boost_scores) override {
+                std::vector<std::optional<float>>& boost_scores,
+                exec::QueryContext* query_context = nullptr) override {
         for (auto i = 0; i < offsets.size(); ++i) {
             if (bitmap[i] && scores_[i].has_value()) {
                 boost_scores[i] = scores_[i];
@@ -76,7 +77,8 @@ class StaticScorer : public Scorer {
                 const proto::plan::FunctionMode& mode,
                 const FixedVector<int32_t>& offsets,
                 const TargetBitmap& bitmap,
-                std::vector<std::optional<float>>& boost_scores) override {
+                std::vector<std::optional<float>>& boost_scores,
+                exec::QueryContext* query_context = nullptr) override {
         for (auto i = 0; i < offsets.size(); ++i) {
             auto offset = offsets[i];
             if (offset >= 0 && static_cast<size_t>(offset) < bitmap.size() &&
@@ -91,7 +93,8 @@ class StaticScorer : public Scorer {
                 const segcore::SegmentInternalInterface* segment,
                 const proto::plan::FunctionMode& mode,
                 const FixedVector<int32_t>& offsets,
-                std::vector<std::optional<float>>& boost_scores) override {
+                std::vector<std::optional<float>>& boost_scores,
+                exec::QueryContext* query_context = nullptr) override {
         for (auto i = 0; i < offsets.size(); ++i) {
             if (scores_[i].has_value()) {
                 boost_scores[i] = scores_[i];
