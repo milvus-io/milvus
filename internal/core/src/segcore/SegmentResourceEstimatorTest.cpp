@@ -2343,6 +2343,12 @@ TEST_F(SegmentResourceEstimatorTest, ExternalVortexKeepsMetadataWithoutWarmup) {
     EXPECT_EQ(cold.profile.added_usage.memory_bytes,
               cold.non_evictable.memory_bytes);
     EXPECT_EQ(cold.profile.shared_overhead.memory_bytes, 0);
+    file.Set<uint64_t>(milvus_storage::api::kPropertyFooterSize, 0);
+    file.Set<uint64_t>(milvus_storage::api::kPropertyFileSize, 32768);
+    EXPECT_EQ(EstimateLoadDiffResources(target, diff, layout)
+                  .non_evictable.memory_bytes,
+              cold.non_evictable.memory_bytes + 32768 - 8192);
+    file.Set<uint64_t>(milvus_storage::api::kPropertyFooterSize, 8192);
     diff.column_groups_to_lazyload.front().defer_payload = false;
     const auto eager = EstimateLoadDiffResources(target, diff, layout);
     EXPECT_EQ(eager.non_evictable.memory_bytes,

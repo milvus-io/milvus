@@ -602,8 +602,14 @@ EstimateVortexFiles(const SegmentLoadInfo& target,
                         SaturatingAdd(physical.unsized_rows, rows);
                 }
                 physical.bytes = SaturatingAdd(physical.bytes, size);
-                const auto footer = file.Get<uint64_t>(
+                auto footer = file.Get<uint64_t>(
                     milvus_storage::api::kPropertyFooterSize, 0);
+                if (!footer) {
+                    // Mirror VortexFooterReader's initial tail read. Retries
+                    // can grow it if the manifest omits a larger footer.
+                    constexpr uint64_t initial_tail = 256 * 1024;
+                    footer = size ? std::min(size, initial_tail) : initial_tail;
+                }
                 proxy_bytes = SaturatingAdd(
                     proxy_bytes,
                     SaturatingAdd(
