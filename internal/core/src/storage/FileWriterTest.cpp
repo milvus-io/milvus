@@ -1625,6 +1625,19 @@ TEST_F(FileWriterTest, ConcurrentAccessToFileWriterConfig) {
     writer.Write(test_data.data(), test_data.size());
     writer.Finish();
 }
+
+TEST_F(FileWriterTest, ReservedBufferSurvivesConfigRefresh) {
+    FileWriter::Configure(FileWriter::WriteMode::BUFFERED, 4097);
+    const auto reserved = FileWriter::GetBufferSize();
+    FileWriter::Configure(FileWriter::WriteMode::BUFFERED, 16384);
+
+    FileWriter pinned(
+        (test_dir_ / "pinned").string(), io::Priority::HIGH, reserved);
+    FileWriter current((test_dir_ / "current").string(), io::Priority::HIGH);
+    EXPECT_EQ(FileWriterTestAccessor::BufferSize(pinned), 8192);
+    EXPECT_EQ(FileWriterTestAccessor::BufferSize(current), 16384);
+}
+
 // Test that changing FileWriterConfig during FileWriter operations doesn't affect existing instances
 TEST_F(FileWriterTest, ConfigChangeDuringFileWriterOperations) {
     // Start with buffered mode

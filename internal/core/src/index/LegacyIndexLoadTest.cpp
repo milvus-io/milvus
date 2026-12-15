@@ -1818,7 +1818,12 @@ TEST_F(LegacyIndexLoadTest, VectorHeapAndMmapPreserveNullableAndAllNullRows) {
                 storage::V1RemoteSource::OpenAsync(context_, paths_, options));
             const auto estimate = Run(LegacyVectorFileLoadResourceAsync(
                 base, false, options, *source));
+            const auto bytes =
+                Run(source->InspectLoadBytesAsync(source->EntryNames()));
             EXPECT_EQ(estimate.final_memory_cost, base.final_memory_cost);
+            EXPECT_EQ(estimate.max_memory_cost,
+                      base.max_memory_cost + bytes.transient + bytes.directory +
+                          (mmap ? 0 : bytes.payload));
             EXPECT_GT(estimate.max_memory_cost,
                       base.max_memory_cost + values.size() * sizeof(float));
 
@@ -2323,13 +2328,17 @@ TEST_F(LegacyIndexLoadTest,
     data.validity.reset(3);
     const ScalarTestInput<std::string_view> input(data);
     Persist(*backend.Build(input.View(), {.row_count = 4}));
-    const std::map<std::string, std::string> params{
-        {INDEX_TYPE, BITMAP_INDEX_TYPE}, {SCALAR_INDEX_ENGINE_VERSION, "2"}};
-    auto source = Run(storage::V1RemoteSource::OpenAsync(context_, paths_, {}));
+    auto options = Options(backend.LoadParams({.row_count = 4}), false);
+    options.params[INDEX_TYPE] = BITMAP_INDEX_TYPE;
+    options.params[SCALAR_INDEX_ENGINE_VERSION] = "2";
+    options.estimated_bytes = PhysicalBytes();
+    auto source =
+        Run(storage::V1RemoteSource::OpenAsync(context_, paths_, options));
     const auto heap = Run(LegacyScalarIndexLoadResourceAsync(
-        DataType::VARCHAR, PhysicalBytes(), params, false, 4, *source));
+        DataType::VARCHAR, 4, *source, options));
+    options.enable_mmap = true;
     const auto mmap = Run(LegacyScalarIndexLoadResourceAsync(
-        DataType::VARCHAR, PhysicalBytes(), params, true, 4, *source));
+        DataType::VARCHAR, 4, *source, options));
     // Two resident value bitsets plus validity and per-value bookkeeping.
     EXPECT_GE(mmap.final_memory_cost,
               3 * sizeof(uint64_t) + 2 * 128 + kScalarIndexFixedResidentBytes);
@@ -2337,6 +2346,118 @@ TEST_F(LegacyIndexLoadTest,
     EXPECT_EQ(mmap.final_disk_cost, 0);
     EXPECT_EQ(mmap.max_memory_cost, heap.max_memory_cost);
     EXPECT_GT(mmap.max_memory_cost, mmap.final_memory_cost);
+}
+
+TEST_F(LegacyIndexLoadTest, ArrayBitmapEstimatesDenseBitsetsByRowCount) {
+    constexpr size_t rows = 65;
+    constexpr size_t cardinality = 32;
+    std::array<int64_t, cardinality> keys;
+    std::iota(keys.begin(), keys.end(), 0);
+    const auto row = OwnedArrayValue::FromFixed<int64_t>(DataType::INT64, keys);
+    ScalarTestData<ArrayView> data(std::vector<OwnedArrayValue>(rows, row));
+    const ScalarTestInput<ArrayView> input(data);
+    const auto& backend =
+        ScalarReaderBackends().Get<ArrayView>("BitmapInt64Array");
+    Persist(*backend.Build(input.View(), {.row_count = rows}));
+    auto options = Options(backend.LoadParams({.row_count = rows}), true);
+    options.params[INDEX_TYPE] = BITMAP_INDEX_TYPE;
+    options.estimated_bytes = PhysicalBytes();
+    auto source =
+        Run(storage::V1RemoteSource::OpenAsync(context_, paths_, options));
+    const auto bytes = Run(source->InspectLoadBytesAsync(source->EntryNames()));
+    ASSERT_GT(bytes.payload, rows);
+    const auto estimate = Run(LegacyScalarIndexLoadResourceAsync(
+        DataType::ARRAY, rows, *source, options));
+    // All keys in one array share a row coordinate, even with mmap requested.
+    EXPECT_EQ(estimate.final_memory_cost,
+              kScalarIndexFixedResidentBytes +
+                  std::max<uint64_t>(PhysicalBytes(), cardinality * 128) +
+                  (cardinality + 1) * TargetBitmap(rows).size_in_bytes());
+    EXPECT_EQ(estimate.final_disk_cost, 0);
+}
+
+TEST_F(LegacyIndexLoadTest, NestedBitmapEstimatesOffsetCacheByElementCount) {
+    constexpr size_t elements = DEFAULT_BITMAP_INDEX_BUILD_MODE_BOUND + 1;
+    std::vector<int64_t> values(elements);
+    std::iota(values.begin(), values.end(), 0);
+    ScalarTestData<int64_t> data(std::move(values));
+    data.domain = Domain::Element;
+    data.validity_present = false;
+    const ScalarTestInput<int64_t> input(data);
+    const auto& backend =
+        ScalarReaderBackends().Get<int64_t>("BitmapInt64Nested");
+    Persist(*backend.Build(input.View(), {.row_count = elements}));
+    auto options = Options(backend.LoadParams({.row_count = elements}), true);
+    options.params[INDEX_TYPE] = BITMAP_INDEX_TYPE;
+    options.params[ENABLE_OFFSET_CACHE] = true;
+    options.estimated_bytes = PhysicalBytes();
+    auto source =
+        Run(storage::V1RemoteSource::OpenAsync(context_, paths_, options));
+    // Empty arrays can make the parent row count larger than the element count.
+    const auto estimate = Run(LegacyScalarIndexLoadResourceAsync(
+        DataType::ARRAY, 10000, *source, options));
+    EXPECT_EQ(estimate.final_memory_cost,
+              kScalarIndexFixedResidentBytes +
+                  TargetBitmap(elements).size_in_bytes() +
+                  elements * (128 + sizeof(void*)));
+}
+
+TEST_F(LegacyIndexLoadTest, BitmapEstimateRejectsNegativeJsonCounts) {
+    const auto& backend = ScalarReaderBackends().Get<int64_t>("BitmapInt64");
+    const auto options = Options(backend.LoadParams({.row_count = 3}), true);
+    for (const auto* key : {BITMAP_INDEX_LENGTH, BITMAP_INDEX_NUM_ROWS}) {
+        SCOPED_TRACE(key);
+        Config meta{{BITMAP_INDEX_LENGTH, 2}, {BITMAP_INDEX_NUM_ROWS, 3}};
+        meta[key] = -1;
+        const auto encoded = meta.dump();
+        TestArtifactData artifact;
+        artifact.entries[BITMAP_INDEX_META].assign(encoded.begin(),
+                                                   encoded.end());
+        TestArtifactSource source(artifact, storage::Generation::V1V2);
+        ExpectError(DataFormatBroken, [&] {
+            Run(BitmapIndexLoader::EstimateLegacyResource(
+                source, options, 0, 0));
+        });
+    }
+}
+
+TEST_F(LegacyIndexLoadTest, OnlyFrozenBitmapReservesTheWriterBuffer) {
+    const auto mode = storage::FileWriter::GetMode();
+    const auto old_size = storage::FileWriter::GetBufferSize();
+    auto restore = folly::makeGuard(
+        [&] { storage::FileWriter::Configure(mode, old_size); });
+    storage::FileWriter::Configure(mode, 8192);
+    FILE_SLICE_SIZE.store(1024 * 1024);
+    const auto& backend = ScalarReaderBackends().Get<int64_t>("BitmapInt64");
+    constexpr size_t bound = DEFAULT_BITMAP_INDEX_BUILD_MODE_BOUND;
+    for (size_t rows : {bound, bound + 1}) {
+        SCOPED_TRACE(rows);
+        std::vector<int64_t> values(rows);
+        std::iota(values.begin(), values.end(), 0);
+        ScalarTestData<int64_t> data(std::move(values));
+        const ScalarTestInput<int64_t> input(data);
+        Persist(*backend.Build(input.View(), {.row_count = rows}));
+        auto options = Options(backend.LoadParams({.row_count = rows}), false);
+        options.params[INDEX_TYPE] = BITMAP_INDEX_TYPE;
+        options.params[SCALAR_INDEX_ENGINE_VERSION] = "2";
+        options.estimated_bytes = PhysicalBytes();
+        auto source =
+            Run(storage::V1RemoteSource::OpenAsync(context_, paths_, options));
+        for (bool mmap : {false, true}) {
+            SCOPED_TRACE(mmap);
+            options.enable_mmap = mmap;
+            auto estimate = [&] {
+                return Run(LegacyScalarIndexLoadResourceAsync(
+                               DataType::INT64, rows, *source, options))
+                    .max_memory_cost;
+            };
+            options.bitmap_writer_buffer_size = 4096;
+            const auto pinned = estimate();
+            options.bitmap_writer_buffer_size.reset();
+            EXPECT_LT(pinned, storage::FileWriter::MAX_BUFFER_SIZE);
+            EXPECT_EQ(estimate(), pinned + (mmap && rows > bound ? 4096 : 0));
+        }
+    }
 }
 
 TEST_F(LegacyIndexLoadTest, NullableTantivyMmapEstimateRetainsNullSidecar) {
@@ -2351,17 +2472,19 @@ TEST_F(LegacyIndexLoadTest, NullableTantivyMmapEstimateRetainsNullSidecar) {
         const ScalarTestInput<std::string_view> input(data);
         Persist(*backend.Build(input.View(), {.row_count = 4}));
         const bool ngram = backend.Family() == families::kNgram;
-        const std::map<std::string, std::string> params{
-            {INDEX_TYPE, ngram ? NGRAM_INDEX_TYPE : INVERTED_INDEX_TYPE},
-            {SCALAR_INDEX_ENGINE_VERSION, "2"}};
+        auto options = Options(backend.LoadParams({.row_count = 4}), true);
+        options.params[INDEX_TYPE] =
+            ngram ? NGRAM_INDEX_TYPE : INVERTED_INDEX_TYPE;
+        options.params[SCALAR_INDEX_ENGINE_VERSION] = "2";
+        options.estimated_bytes = PhysicalBytes();
         auto source = Run(storage::V1RemoteSource::OpenAsync(
             context_,
             paths_,
-            {},
+            options,
             storage::ArtifactStorageNamespace::Index,
             storage::V1SourceLayout::DiskFiles));
         const auto estimate = Run(LegacyScalarIndexLoadResourceAsync(
-            DataType::VARCHAR, PhysicalBytes(), params, true, 4, *source));
+            DataType::VARCHAR, 4, *source, options));
         // V1/V2 ngram uses its built-in average-row-size default; only V3
         // persists that POD. Both legacy families retain one validity word
         // and the single null row's native-size_t offset.
@@ -2371,7 +2494,11 @@ TEST_F(LegacyIndexLoadTest, NullableTantivyMmapEstimateRetainsNullSidecar) {
         EXPECT_EQ(
             estimate.final_memory_cost,
             sizeof(uint64_t) + sizeof(size_t) + kScalarIndexFixedResidentBytes);
-        EXPECT_GT(estimate.max_memory_cost, estimate.final_memory_cost);
+        const auto bytes =
+            Run(source->InspectLoadBytesAsync(source->EntryNames()));
+        EXPECT_EQ(estimate.max_memory_cost,
+                  estimate.final_memory_cost + bytes.transient +
+                      bytes.directory + sizeof(size_t));
     }
 }
 
@@ -2424,6 +2551,9 @@ TEST_F(LegacyIndexLoadTest,
             EXPECT_FALSE(file->DirectReadCalls().empty());
         }
     }
+    const auto bytes = Run(source->InspectLoadBytesAsync(eager));
+    EXPECT_EQ(estimate.max_memory_cost,
+              bytes.transient + bytes.directory + bytes.payload);
 }
 
 TEST_F(LegacyIndexLoadTest, DiskValidityEstimateDoesNotInspectNativeMetadata) {

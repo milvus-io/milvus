@@ -223,8 +223,9 @@ TextMatchIndexLoader::TextMatchIndexLoader(
                *file_manager_context_.use_async_load) {
         storage::LoadOptions options;
         options.op_ctx = &metadata_ctx.ctx;
-        const std::map<std::string, std::string> params{
-            {index::INDEX_TYPE, index::INVERTED_INDEX_TYPE}};
+        options.enable_mmap = load_info_.enable_mmap;
+        options.estimated_bytes = load_info_.index_size;
+        options.params[index::INDEX_TYPE] = index::INVERTED_INDEX_TYPE;
         auto inspect = [&]() -> folly::coro::Task<LoadResourceRequest> {
             prepared_source_ = co_await storage::V1RemoteSource::OpenAsync(
                 file_manager_context_,
@@ -238,11 +239,9 @@ TextMatchIndexLoader::TextMatchIndexLoader(
             });
             co_return co_await index::LegacyScalarIndexLoadResourceAsync(
                 DataType::VARCHAR,
-                load_info_.index_size,
-                params,
-                load_info_.enable_mmap,
                 estimated_document_count_,
-                *prepared_source_);
+                *prepared_source_,
+                options);
         };
         file_load_resource_request_ =
             folly::coro::blockingWait(folly::coro::co_withExecutor(
