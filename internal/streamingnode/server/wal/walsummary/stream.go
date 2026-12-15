@@ -17,6 +17,10 @@ type Stream struct {
 	mu     sync.Mutex
 	closed bool
 	wg     sync.WaitGroup
+
+	// A projected reader has physical coverage but only one channel's Deletes.
+	projectedVChannel string
+	projected         bool
 }
 
 func NewStream(reader TransformReader) *Stream {
@@ -25,6 +29,9 @@ func NewStream(reader TransformReader) *Stream {
 }
 
 func (s *Stream) Subscribe(ctx context.Context, opt wal.TransformLogSubscriptionOption) (wal.TransformLogSubscription, error) {
+	if s.projected && opt.VChannel != s.projectedVChannel {
+		return nil, wal.ErrTransformLogInvalidReadOption
+	}
 	if opt.VChannel == "" || opt.Handler == nil || (opt.EndTimeTick != 0 && opt.EndTimeTick < opt.StartAfterTimeTick) {
 		return nil, wal.ErrTransformLogInvalidReadOption
 	}
