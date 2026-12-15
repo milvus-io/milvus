@@ -157,6 +157,25 @@ TEST(RowHistogram, RejectLargeOrUnhelpfulSummaries) {
     EXPECT_FALSE(many.Add("over"));
 }
 
+TEST(RowHistogram, RepeatedKeysDoNotConsumeDictionaryBudget) {
+    Builder builder(2);
+    // Leave less than one additional key's worth of space.
+    std::string key(60000, 'x');
+    for (int i = 0; i < 34; ++i) {
+        key[0] = static_cast<char>(i);
+        ASSERT_TRUE(builder.Add(key));
+    }
+    for (int i = 0; i < 128; ++i) {
+        ASSERT_TRUE(builder.Add(key));
+    }
+    ASSERT_TRUE(builder.EndRow());
+    key[0] = 'z';
+    EXPECT_FALSE(builder.Add(key));
+    auto prefix = builder.TakeCompletedRows();
+    ASSERT_EQ(prefix->keys.size(), 34);
+    EXPECT_EQ(prefix->entries.back().count, 129);
+}
+
 TEST(RowHistogram, SamplesMultipleRegions) {
     auto probe = [](bool skew, int labels, int rows) {
         return WorthBuilding(rows, [&](int64_t begin, int64_t end, Builder& b) {

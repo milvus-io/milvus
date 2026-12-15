@@ -51,6 +51,11 @@ class Dictionary {
         return hit.code;
     }
 
+    bool
+    Contains(std::string_view value) const {
+        return codes_.contains(value);
+    }
+
     std::deque<std::string> keys;
     size_t bytes = 0;
 
@@ -152,7 +157,8 @@ class Builder {
 
     bool
     Add(std::string_view key) {
-        if (key.size() > kKeyBytes - dict_.bytes) {
+        // A repeated label needs no additional dictionary storage.
+        if (key.size() > kKeyBytes - dict_.bytes && !dict_.Contains(key)) {
             return false;
         }
         const auto code = dict_.Intern(key);
