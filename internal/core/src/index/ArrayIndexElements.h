@@ -25,22 +25,46 @@
 
 namespace milvus::index {
 
-// Null rows have no element coordinates. RawValue maps logical row ids
-// to the compact payload of a nullable column.
+// Null rows have no element coordinates. Both FieldData<ArrayValue> and
+// FieldData<Array> store rows densely by logical row offset.
 template <typename Visit>
 void
 VisitArrayRows(const std::vector<FieldDataPtr>& batches, Visit visit) {
     for (const auto& batch : batches) {
+        AssertInfo(
+            batch != nullptr && batch->get_data_type() == DataType::ARRAY,
+            "ARRAY index batch has incompatible field data");
+        const auto rows = batch->Length();
+        const uint8_t* valid_data =
+            batch->IsNullable()
+                ? static_cast<const uint8_t*>(batch->ValidData())
+                : nullptr;
+        AssertInfo(!batch->IsNullable() || rows == 0 || valid_data != nullptr,
+                   "nullable ARRAY batch has no validity bitmap");
         const bool native =
             dynamic_cast<const FieldData<ArrayValue>*>(batch.get()) != nullptr;
-        const auto rows = batch->get_num_rows();
-        for (int64_t row = 0; row < rows; ++row) {
-            if (!batch->is_valid(row)) {
+        const auto* native_rows =
+            native ? static_cast<const ArrayValue*>(batch->Data()) : nullptr;
+        const auto* legacy_rows =
+            native ? nullptr : static_cast<const Array*>(batch->Data());
+        if (!native) {
+            const bool is_legacy_array =
+                dynamic_cast<const FieldDataImpl<Array, true>*>(batch.get()) !=
+                nullptr;
+            AssertInfo(is_legacy_array,
+                       "ARRAY batch has unexpected FieldData storage");
+        }
+        AssertInfo((native ? native_rows != nullptr : legacy_rows != nullptr) ||
+                       rows == 0,
+                   "ARRAY batch has null data for {} rows",
+                   rows);
+        for (size_t row = 0; row < rows; ++row) {
+            if (valid_data != nullptr &&
+                ((valid_data[row >> 3] >> (row & 0x07)) & 1) == 0) {
                 continue;
             }
-            const auto* raw = batch->RawValue(row);
             if (native) {
-                const auto& value = *static_cast<const ArrayValue*>(raw);
+                const auto& value = native_rows[row];
                 if (!value.is_null()) {
                     const auto view = value.View();
                     if (!visit(view, view.size())) {
@@ -48,7 +72,7 @@ VisitArrayRows(const std::vector<FieldDataPtr>& batches, Visit visit) {
                     }
                 }
             } else {
-                const auto& array = *static_cast<const Array*>(raw);
+                const auto& array = legacy_rows[row];
                 if (!visit(array, array.length())) {
                     return;
                 }
