@@ -29,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datanode/util"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/internal/util/indexcgowrapper"
 	"github.com/milvus-io/milvus/internal/util/vecindexmgr"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -38,6 +39,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/workerpb"
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/externalspec"
 	"github.com/milvus-io/milvus/pkg/v3/util/indexparams"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -398,6 +400,9 @@ func (it *indexBuildTask) createBuilder(ctx context.Context) error {
 		buildIndexParams.ExternalSource = it.req.GetExternalSource()
 		buildIndexParams.ExternalSpec = it.req.GetExternalSpec()
 	}
+	if err := attachIndexClusterStats(it.req, buildIndexParams); err != nil {
+		return err
+	}
 	log.Info(ctx, "create index", mlog.Any("buildIndexParams", redactBuildIndexParamsForLog(buildIndexParams)))
 
 	// set plugin context after logging the indexParams to avoid logging sensitive data
@@ -410,6 +415,75 @@ func (it *indexBuildTask) createBuilder(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	return nil
+}
+
+const clusterStatsExpectedGroupIDParamKey = "__milvus_cluster_group_id"
+
+func stripReservedClusterIndexBuildParam(pairs []*commonpb.KeyValuePair) []*commonpb.KeyValuePair {
+	if len(pairs) == 0 {
+		return pairs
+	}
+	out := pairs[:0]
+	for _, kv := range pairs {
+		if kv.GetKey() == clusterStatsExpectedGroupIDParamKey {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
+func attachIndexClusterStats(req *workerpb.CreateJobRequest, info *indexcgopb.BuildIndexInfo) error {
+	info.IndexParams = stripReservedClusterIndexBuildParam(info.IndexParams)
+	info.TypeParams = stripReservedClusterIndexBuildParam(info.TypeParams)
+
+	field := req.GetField()
+	switch field.GetDataType() {
+	case schemapb.DataType_FloatVector, schemapb.DataType_Float16Vector, schemapb.DataType_BFloat16Vector:
+	default:
+		return nil
+	}
+	if req.GetClusterGroupId() == 0 && len(req.GetVectorClusterLogs()) == 0 {
+		return nil
+	}
+	if req.GetClusterGroupId() <= 0 {
+		return merr.WrapErrDataIntegrityMsg("incomplete cluster ownership on index build request")
+	}
+	if req.GetNumRows() == 0 {
+		return nil
+	}
+	root := req.GetStorageConfig().GetRootPath()
+	var manifestBase string
+	if manifest := req.GetManifest(); manifest != "" {
+		var err error
+		manifestBase, _, err = packed.UnmarshalManifestPath(manifest)
+		if err != nil {
+			return err
+		}
+	}
+	paths, rows, err := packed.NewStatsResolver(req.GetManifest(), req.GetStorageConfig()).
+		WithVectorClusterLogs(req.GetVectorClusterLogs()).
+		VectorClusterLogs(field.GetFieldID(), root, req.GetCollectionID(), req.GetPartitionID(), req.GetSegmentID())
+	if err != nil {
+		return err
+	}
+	if len(paths) == 0 {
+		// Segment has no MCLV stats for this vector field (e.g. non-clustering vector column
+		// on a clustered segment, or scalar clustering key).
+		return nil
+	}
+	if err := clusterutil.ValidateVectorRowStatsChunks(paths, rows, req.GetNumRows()); err != nil {
+		return merr.WrapErrDataIntegrityMsg("%v", err)
+	}
+	if !metautil.MatchesVectorClusterLogPaths(root, manifestBase, req.GetCollectionID(), req.GetPartitionID(), req.GetSegmentID(), field.GetFieldID(), paths) {
+		return merr.WrapErrDataIntegrityMsg("foreign cluster row statistics path on index build for segment %d", req.GetSegmentID())
+	}
+	info.VectorClusterLogFiles = append(info.VectorClusterLogFiles, paths...)
+	info.TypeParams = append(info.TypeParams, &commonpb.KeyValuePair{
+		Key:   clusterStatsExpectedGroupIDParamKey,
+		Value: strconv.FormatInt(req.GetClusterGroupId(), 10),
+	})
 	return nil
 }
 

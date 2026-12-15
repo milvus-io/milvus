@@ -23,9 +23,12 @@ import (
 	"sync"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
@@ -90,19 +93,21 @@ func (i *IndexTaskInfo) ToIndexTaskInfo(buildID int64) *workerpb.IndexTaskInfo {
 }
 
 type TaskManager struct {
-	ctx          context.Context
-	stateLock    sync.Mutex
-	indexTasks   map[Key]*IndexTaskInfo
-	analyzeTasks map[Key]*AnalyzeTaskInfo
-	statsTasks   map[Key]*StatsTaskInfo
+	ctx                 context.Context
+	stateLock           sync.Mutex
+	indexTasks          map[Key]*IndexTaskInfo
+	analyzeTasks        map[Key]*AnalyzeTaskInfo
+	clusterRefreshTasks map[Key]*ClusterRefreshTaskInfo
+	statsTasks          map[Key]*StatsTaskInfo
 }
 
 func NewTaskManager(ctx context.Context) *TaskManager {
 	return &TaskManager{
-		ctx:          ctx,
-		indexTasks:   make(map[Key]*IndexTaskInfo),
-		analyzeTasks: make(map[Key]*AnalyzeTaskInfo),
-		statsTasks:   make(map[Key]*StatsTaskInfo),
+		ctx:                 ctx,
+		indexTasks:          make(map[Key]*IndexTaskInfo),
+		analyzeTasks:        make(map[Key]*AnalyzeTaskInfo),
+		clusterRefreshTasks: make(map[Key]*ClusterRefreshTaskInfo),
+		statsTasks:          make(map[Key]*StatsTaskInfo),
 	}
 }
 
@@ -256,10 +261,21 @@ func (m *TaskManager) deleteAllIndexTasks() []*IndexTaskInfo {
 }
 
 type AnalyzeTaskInfo struct {
-	Cancel        context.CancelFunc
-	State         indexpb.JobState
-	FailReason    string
-	CentroidsFile string
+	Cancel            context.CancelFunc
+	State             indexpb.JobState
+	FailReason        string
+	CentroidsFile     string
+	PublishedSnapshot *clusteringpb.ClusterSnapshotRef
+	Version           int64
+}
+
+type ClusterRefreshTaskInfo struct {
+	Cancel            context.CancelFunc
+	State             indexpb.JobState
+	FailReason        string
+	Version           int64
+	PublishedSnapshot *clusteringpb.ClusterSnapshotRef
+	Operations        []string
 }
 
 func (m *TaskManager) LoadOrStoreAnalyzeTask(clusterID string, taskID typeutil.UniqueID, info *AnalyzeTaskInfo) *AnalyzeTaskInfo {
@@ -297,18 +313,14 @@ func (m *TaskManager) StoreAnalyzeTaskState(clusterID string, taskID typeutil.Un
 	}
 }
 
-func (m *TaskManager) StoreAnalyzeFilesAndStatistic(
-	ClusterID string,
-	taskID typeutil.UniqueID,
-	expected *AnalyzeTaskInfo,
-	centroidsFile string,
-) {
-	key := Key{ClusterID: ClusterID, TaskID: taskID}
+func (m *TaskManager) StoreAnalyzeFilesAndStatistic(clusterID string, taskID int64, expected *AnalyzeTaskInfo, centroidsFile string, published ...*clusteringpb.ClusterSnapshotRef) {
 	m.stateLock.Lock()
 	defer m.stateLock.Unlock()
-	if info, ok := m.analyzeTasks[key]; ok && info == expected {
+	if info := m.analyzeTasks[Key{ClusterID: clusterID, TaskID: taskID}]; info != nil && info == expected {
 		info.CentroidsFile = centroidsFile
-		return
+		if len(published) > 0 && published[0] != nil {
+			info.PublishedSnapshot = proto.Clone(published[0]).(*clusteringpb.ClusterSnapshotRef)
+		}
 	}
 }
 
@@ -317,14 +329,116 @@ func (m *TaskManager) GetAnalyzeTaskInfo(clusterID string, taskID typeutil.Uniqu
 	defer m.stateLock.Unlock()
 
 	if info, ok := m.analyzeTasks[Key{ClusterID: clusterID, TaskID: taskID}]; ok {
-		return &AnalyzeTaskInfo{
+		out := &AnalyzeTaskInfo{
 			Cancel:        info.Cancel,
 			State:         info.State,
 			FailReason:    info.FailReason,
+			Version:       info.Version,
 			CentroidsFile: info.CentroidsFile,
+		}
+		if info.PublishedSnapshot != nil {
+			out.PublishedSnapshot = proto.Clone(info.PublishedSnapshot).(*clusteringpb.ClusterSnapshotRef)
+		}
+		return out
+	}
+	return nil
+}
+
+func (m *TaskManager) LoadOrStoreClusterRefreshTask(clusterID string, taskID typeutil.UniqueID, info *ClusterRefreshTaskInfo) *ClusterRefreshTaskInfo {
+	m.stateLock.Lock()
+	defer m.stateLock.Unlock()
+	key := Key{ClusterID: clusterID, TaskID: taskID}
+	if oldInfo, ok := m.clusterRefreshTasks[key]; ok {
+		return oldInfo
+	}
+	m.clusterRefreshTasks[key] = info
+	return nil
+}
+
+func (m *TaskManager) LoadClusterRefreshTaskState(clusterID string, taskID typeutil.UniqueID) indexpb.JobState {
+	m.stateLock.Lock()
+	defer m.stateLock.Unlock()
+	if task, ok := m.clusterRefreshTasks[Key{ClusterID: clusterID, TaskID: taskID}]; ok {
+		return task.State
+	}
+	return indexpb.JobState_JobStateNone
+}
+
+func (m *TaskManager) StoreClusterRefreshTaskState(clusterID string, taskID typeutil.UniqueID, expected *ClusterRefreshTaskInfo, state indexpb.JobState, failReason string) {
+	m.stateLock.Lock()
+	defer m.stateLock.Unlock()
+	if task, ok := m.clusterRefreshTasks[Key{ClusterID: clusterID, TaskID: taskID}]; ok && task == expected {
+		mlog.Info(m.ctx, "store cluster refresh task state", mlog.String("clusterID", clusterID), mlog.Int64("TaskID", taskID),
+			mlog.String("state", state.String()), mlog.String("fail reason", failReason))
+		task.State = state
+		task.FailReason = failReason
+	}
+}
+
+func (m *TaskManager) StoreClusterRefreshResult(clusterID string, taskID int64, expected *ClusterRefreshTaskInfo, published *clusteringpb.ClusterSnapshotRef, operations ...string) {
+	m.stateLock.Lock()
+	defer m.stateLock.Unlock()
+	if info := m.clusterRefreshTasks[Key{ClusterID: clusterID, TaskID: taskID}]; info != nil && info == expected {
+		if published != nil {
+			info.PublishedSnapshot = proto.Clone(published).(*clusteringpb.ClusterSnapshotRef)
+		}
+		info.Operations = append([]string(nil), operations...)
+	}
+}
+
+func (m *TaskManager) GetClusterRefreshTaskInfo(clusterID string, taskID typeutil.UniqueID) *ClusterRefreshTaskInfo {
+	m.stateLock.Lock()
+	defer m.stateLock.Unlock()
+	if info, ok := m.clusterRefreshTasks[Key{ClusterID: clusterID, TaskID: taskID}]; ok {
+		var pub *clusteringpb.ClusterSnapshotRef
+		if info.PublishedSnapshot != nil {
+			pub = proto.Clone(info.PublishedSnapshot).(*clusteringpb.ClusterSnapshotRef)
+		}
+		return &ClusterRefreshTaskInfo{
+			Cancel:            info.Cancel,
+			State:             info.State,
+			FailReason:        info.FailReason,
+			Version:           info.Version,
+			PublishedSnapshot: pub,
+			Operations:        append([]string(nil), info.Operations...),
 		}
 	}
 	return nil
+}
+
+func (m *TaskManager) RemoveClusterRefreshTask(key Key, expected *ClusterRefreshTaskInfo) {
+	m.stateLock.Lock()
+	defer m.stateLock.Unlock()
+	if m.clusterRefreshTasks[key] == expected {
+		delete(m.clusterRefreshTasks, key)
+	}
+}
+
+func (m *TaskManager) DeleteClusterRefreshTaskInfos(ctx context.Context, keys []Key) []*ClusterRefreshTaskInfo {
+	m.stateLock.Lock()
+	defer m.stateLock.Unlock()
+	deleted := make([]*ClusterRefreshTaskInfo, 0, len(keys))
+	for _, key := range keys {
+		if info, ok := m.clusterRefreshTasks[key]; ok {
+			deleted = append(deleted, info)
+			delete(m.clusterRefreshTasks, key)
+			mlog.Info(ctx, "delete cluster refresh task info",
+				mlog.String("clusterID", key.ClusterID), mlog.Int64("TaskID", key.TaskID))
+		}
+	}
+	return deleted
+}
+
+func (m *TaskManager) deleteAllClusterRefreshTasks() []*ClusterRefreshTaskInfo {
+	m.stateLock.Lock()
+	deletedTasks := m.clusterRefreshTasks
+	m.clusterRefreshTasks = make(map[Key]*ClusterRefreshTaskInfo)
+	m.stateLock.Unlock()
+	deleted := make([]*ClusterRefreshTaskInfo, 0, len(deletedTasks))
+	for _, info := range deletedTasks {
+		deleted = append(deleted, info)
+	}
+	return deleted
 }
 
 // RemoveAnalyzeTask rolls back registration only if this attempt still owns it.
@@ -375,6 +489,11 @@ func (m *TaskManager) HasInProgressTask() bool {
 	}
 
 	for _, info := range m.analyzeTasks {
+		if info.State == indexpb.JobState_JobStateInProgress {
+			return true
+		}
+	}
+	for _, info := range m.clusterRefreshTasks {
 		if info.State == indexpb.JobState_JobStateInProgress {
 			return true
 		}
@@ -699,6 +818,11 @@ func (m *TaskManager) DeleteAllTasks() {
 	}
 	deletedAnalyzeTasks := m.deleteAllAnalyzeTasks()
 	for _, t := range deletedAnalyzeTasks {
+		if t.Cancel != nil {
+			t.Cancel()
+		}
+	}
+	for _, t := range m.deleteAllClusterRefreshTasks() {
 		if t.Cancel != nil {
 			t.Cancel()
 		}
