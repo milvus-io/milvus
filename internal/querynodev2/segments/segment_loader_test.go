@@ -2258,8 +2258,19 @@ func TestResolveSegmentEstimateLogs(t *testing.T) {
 	binlogs = loadresource.ResolveSegmentEstimateFields(schema, loadInfo)
 	assert.Len(t, binlogs, 1)
 
+	t.Run("manifest deltas independent of insert descriptors", func(t *testing.T) {
+		info := newLoadInfo()
+		info.Stats.LoadResource = nil
+		info.Deltalogs = nil
+		assert.EqualValues(t, 100, loadresource.EstimateDeltaLoadingBytes(schema, info, 3))
+		info.BinlogPaths = []*datapb.FieldBinlog{{FieldID: 99}}
+		assert.EqualValues(t, 100, loadresource.EstimateDeltaLoadingBytes(schema, info, 3))
+	})
+
 	for name, mutate := range map[string]func(*querypb.SegmentLoadInfo, *schemapb.CollectionSchema){
-		"existing binlogs": func(_ *querypb.SegmentLoadInfo, _ *schemapb.CollectionSchema) {},
+		"missing delta aggregate": func(info *querypb.SegmentLoadInfo, _ *schemapb.CollectionSchema) {
+			info.Stats.DeltaBinlogSize = 0
+		},
 		"nil stats": func(info *querypb.SegmentLoadInfo, _ *schemapb.CollectionSchema) {
 			info.Stats = nil
 		},

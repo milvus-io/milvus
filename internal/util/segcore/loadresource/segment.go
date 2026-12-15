@@ -109,8 +109,8 @@ func estimateTantivyValidityBitmapBytes(numRows int64) uint64 {
 }
 
 func manifestEstimateStats(schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) *datapb.Statistics {
-	if len(info.GetBinlogPaths()) > 0 || info.GetStorageVersion() != storage.StorageV3 ||
-		info.GetManifestPath() == "" || typeutil.IsExternalCollection(schema) || info.GetStats().GetLoadResource() == nil {
+	if info.GetStorageVersion() != storage.StorageV3 ||
+		info.GetManifestPath() == "" || typeutil.IsExternalCollection(schema) {
 		return nil
 	}
 	return info.GetStats()
@@ -119,7 +119,7 @@ func manifestEstimateStats(schema *schemapb.CollectionSchema, info *querypb.Segm
 // ResolveSegmentEstimateFields adapts internal V3 descriptors to pathless field binlogs.
 func ResolveSegmentEstimateFields(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo) []*datapb.FieldBinlog {
 	stats := manifestEstimateStats(schema, loadInfo)
-	if stats == nil {
+	if len(loadInfo.GetBinlogPaths()) > 0 || stats.GetLoadResource() == nil {
 		return loadInfo.GetBinlogPaths()
 	}
 	groups := stats.GetLoadResource().GetColumnGroups()
@@ -141,13 +141,10 @@ func ResolveSegmentEstimateFields(schema *schemapb.CollectionSchema, loadInfo *q
 // ResolveSegmentEstimateDeltaLogs avoids building column groups for delta-only estimates.
 func ResolveSegmentEstimateDeltaLogs(schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) []*datapb.FieldBinlog {
 	stats := manifestEstimateStats(schema, info)
-	if stats == nil {
-		return info.GetDeltalogs()
-	}
 	if size := stats.GetDeltaBinlogSize(); size > 0 {
 		return []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: size}}}}
 	}
-	return nil
+	return info.GetDeltalogs()
 }
 
 func hasIndexArtifact(info *querypb.FieldIndexInfo) bool {
