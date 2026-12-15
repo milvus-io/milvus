@@ -115,7 +115,8 @@ class ScalarBuildSessionTest : public ::testing::Test {
     }
 
     index::IIndexReaderBasePtr
-    BuildAndLoad(PreparedBuild prepared) const {
+    BuildAndLoad(PreparedBuild prepared,
+                 nlohmann::json* metadata = nullptr) const {
         const auto family = prepared.request.family;
         const auto params = prepared.request.params;
         const auto context = prepared.file_manager_context;
@@ -130,6 +131,9 @@ class ScalarBuildSessionTest : public ::testing::Test {
         }
         auto source = index::InspectPackedIndexFile(
             {stats.Files()[0].file_name}, context);
+        if (metadata) {
+            *metadata = source.Metadata();
+        }
         const auto resolved_family =
             index::ResolvePackedLoadFamily(family, source.Metadata(), params);
         // Match the sealed translator's typed JSON completeness annotation.
@@ -259,15 +263,25 @@ TEST_F(ScalarBuildSessionTest, SortedWireVersionSelectsPackedLayout) {
         SCOPED_TRACE(version);
         auto info = Info(DataType::INT64, index::ASCENDING_SORT);
         info.set_current_scalar_index_version(version);
+        auto* rows = info.add_index_params();
+        rows->set_key("sort_block_rows");
+        rows->set_value("4096");
         info.set_num_rows(values.size());
         auto prepared = AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex);
         auto data = storage::CreateFieldData(
             DataType::INT64, DataType::NONE, false, 1, values.size());
         data->FillFieldData(values.data(), values.size());
         info.add_insert_files(WriteBinlog(prepared.file_manager_context, data));
-        auto reader =
-            BuildAndLoad(AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex));
+        nlohmann::json metadata;
+        auto reader = BuildAndLoad(
+            AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex), &metadata);
         ASSERT_NE(reader, nullptr);
+        if (version == 6) {
+            EXPECT_EQ(metadata.at("sort_block_version"), 2);
+            EXPECT_EQ(metadata.at("sort_blocks").size(), 5);
+        } else {
+            EXPECT_FALSE(metadata.contains("sort_blocks"));
+        }
         const auto& predicate =
             dynamic_cast<const index::IScalarPredicateReader<int64_t>&>(
                 *reader);

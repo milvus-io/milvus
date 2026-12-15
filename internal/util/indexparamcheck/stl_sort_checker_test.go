@@ -81,3 +81,25 @@ func Test_STLSORTIndexChecker(t *testing.T) {
 		"json_cast_type": "JSON", "json_path": "/object",
 	}))
 }
+
+func TestSTLSortBlockParams(t *testing.T) {
+	checker := newSTLSORTChecker()
+	for _, params := range []map[string]string{
+		{}, {SortBlockStrategyKey: "size"}, {SortBlockStrategyKey: "rows"},
+		{SortBlockRowsKey: "3"}, {SortBlockBytesKey: "8388608"},
+		{SortBlockStrategyKey: "rows", SortBlockRowsKey: "123"},
+		{SortBlockStrategyKey: "size", SortBlockBytesKey: "1024"},
+	} {
+		assert.NoError(t, checker.CheckTrain(schemapb.DataType_Int64, schemapb.DataType_None, params), params)
+	}
+	for _, params := range []map[string]string{
+		{SortBlockStrategyKey: ""}, {SortBlockStrategyKey: "auto"},
+		{SortBlockStrategyKey: "size", SortBlockRowsKey: "2"},
+		{SortBlockStrategyKey: "rows", SortBlockBytesKey: "1024"},
+		{SortBlockRowsKey: "1", SortBlockBytesKey: "1"},
+		{SortBlockRowsKey: "0"}, {SortBlockBytesKey: "-1"},
+		{SortBlockRowsKey: "2147483648"}, {SortBlockBytesKey: "8MB"},
+	} {
+		assert.Error(t, checker.CheckTrain(schemapb.DataType_Int64, schemapb.DataType_None, params), params)
+	}
+}

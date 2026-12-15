@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include "index/scalar/sort/SortedIndexFormat.h"
 #include "index/scalar/sort/SortedIndexReader.h"
 
@@ -26,6 +27,9 @@ namespace milvus::index {
 template <typename T>
 struct SortedRowBlock {
     std::shared_ptr<SortedIndex<T>> index;
+    int64_t start;
+    size_t count;
+    size_t bytes;
     size_t valid_count;
     std::optional<std::pair<owned_t<T>, owned_t<T>>> bounds;
 };
@@ -110,12 +114,9 @@ class BlockedSortedReader final
     }
     TargetBitmap
     IsNotNull() const override {
-        TargetBitmap result;
-        result.reserve(Count());
-        for (const auto& block : *blocks_) {
-            AppendValidity(result, block);
-        }
-        return result;
+        return Scan([](const auto&) { return false; },
+                    [](const auto& reader) { return reader.IsNotNull(); },
+                    true);
     }
     TargetBitmap
     PatternMatchImpl(std::string_view value, PatternOp op) const {
@@ -129,7 +130,7 @@ class BlockedSortedReader final
         const auto id = BlockFor(row);
         auto reader = (*blocks_)[id].index->CreateReader(ctx_);
         return static_cast<const SortedIndexReader<T>&>(*reader).Lookup(
-            row % sort_format::kRowsPerBlock);
+            row - (*blocks_)[id].start);
     }
     void
     Gather(const int64_t* rows,
@@ -145,38 +146,79 @@ class BlockedSortedReader final
             return;
         }
         // Preserve callback order and the synchronous lifetime of string views.
+        // Batch whole runs in input order so callbacks retain their ordering
+        // and string views stay pinned for the entire callback.
+        struct Run {
+            size_t id;
+            int64_t begin;
+            int64_t end;
+        };
+        std::vector<Run> runs;
         std::vector<int64_t> local;
+        std::vector<cachinglayer::uid_t> ids;
         for (int64_t i = 0; i < count;) {
-            const auto id = BlockFor(rows[i]);
-            const int64_t start = id * sort_format::kRowsPerBlock;
-            const int64_t end = start + *(*blocks_)[id].index->Metadata().count;
-            const auto begin = i;
-            local.clear();
-            do {
-                local.push_back(rows[i++] - start);
-            } while (i < count && rows[i] >= start && rows[i] < end);
-            auto reader = (*blocks_)[id].index->CreateReader(ctx_);
-            static_cast<const SortedIndexReader<T>&>(*reader).Gather(
-                local.data(),
-                local.size(),
-                [&](int64_t j, const T* v, bool valid) {
-                    out(begin + j, v, valid);
-                });
+            size_t bytes = 0;
+            runs.clear();
+            ids.clear();
+            while (i < count) {
+                const auto id = BlockFor(rows[i]);
+                const auto& block = (*blocks_)[id];
+                if (!ids.empty() &&
+                    bytes + block.bytes > sort_format::kReadBatchBytes) {
+                    break;
+                }
+                bytes += block.bytes;
+                ids.push_back(id);
+                const auto begin = i;
+                const auto end =
+                    block.start + static_cast<int64_t>(block.count);
+                do {
+                    ++i;
+                } while (i < count && rows[i] >= block.start && rows[i] < end);
+                runs.push_back({id, begin, i});
+            }
+            auto pins = PinBatch(ids);
+            for (const auto& run : runs) {
+                local.clear();
+                for (auto j = run.begin; j < run.end; ++j) {
+                    local.push_back(rows[j] - (*blocks_)[run.id].start);
+                }
+                auto reader = ReaderFor(run.id, pins);
+                static_cast<const SortedIndexReader<T>&>(*reader).Gather(
+                    local.data(),
+                    local.size(),
+                    [&](int64_t j, const T* v, bool valid) {
+                        out(run.begin + j, v, valid);
+                    });
+            }
         }
     }
 
  private:
-    void
-    AppendValidity(TargetBitmap& result, const SortedRowBlock<T>& block) const {
-        const auto count = static_cast<size_t>(*block.index->Metadata().count);
-        if (block.valid_count == 0 || block.valid_count == count) {
-            result.resize(result.size() + count, block.valid_count != 0);
-        } else {
-            auto reader = block.index->CreateReader(ctx_);
-            result.append(
-                static_cast<const SortedIndexReader<T>&>(*reader).IsNotNull());
+    using Pins =
+        std::shared_ptr<cachinglayer::CellAccessor<SortedIndexStorage<T>>>;
+
+    Pins
+    PinBatch(const std::vector<cachinglayer::uid_t>& ids) const {
+        if (ids.size() < 2) {
+            return {};
         }
+        const auto& cached = std::get<typename SortedIndex<T>::CachedStorage>(
+            blocks_->front().index->storage_);
+        return cachinglayer::SemiInlineGet(cached.slot->PinCells(ctx_, ids));
     }
+
+    IIndexReaderBasePtr
+    ReaderFor(size_t id, const Pins& pins) const {
+        if (!pins) {
+            return (*blocks_)[id].index->CreateReader(ctx_);
+        }
+        std::shared_ptr<const SortedIndexStorage<T>> storage(
+            pins, pins->get_ith_cell(id));
+        return std::make_shared<SortedIndex<T>>(std::move(storage))
+            ->CreateReader(ctx_);
+    }
+
     TargetBitmap
     Membership(size_t n, const T* keys, bool negate) const {
         AssertInfo(!n || keys, "sorted membership needs keys");
@@ -203,26 +245,67 @@ class BlockedSortedReader final
                    "sorted row {} is outside [0, {})",
                    row,
                    Count());
-        return static_cast<size_t>(row) / sort_format::kRowsPerBlock;
+        const auto next =
+            std::upper_bound(blocks_->begin(),
+                             blocks_->end(),
+                             row,
+                             [](int64_t coordinate, const auto& block) {
+                                 return coordinate < block.start;
+                             });
+        return static_cast<size_t>(next - blocks_->begin() - 1);
     }
     template <typename Select, typename Query>
     TargetBitmap
     Filter(Select select, Query query, bool valid_on_skip = false) const {
+        return Scan(
+            [&](const auto& block) {
+                return block.valid_count &&
+                       (!block.bounds || select(*block.bounds));
+            },
+            query,
+            valid_on_skip);
+    }
+
+    template <typename Select, typename Query>
+    TargetBitmap
+    Scan(Select select, Query query, bool valid_on_skip) const {
         TargetBitmap result;
         result.reserve(Count());
-        for (const auto& block : *blocks_) {
-            if (block.valid_count == 0 ||
-                (block.bounds && !select(*block.bounds))) {
-                if (valid_on_skip) {
-                    AppendValidity(result, block);
-                } else {
-                    result.resize(
-                        result.size() + *block.index->Metadata().count, false);
+        std::vector<cachinglayer::uid_t> ids;
+        std::vector<bool> matches;
+        for (size_t first = 0; first < blocks_->size();) {
+            ids.clear();
+            matches.clear();
+            size_t bytes = 0;
+            for (size_t id = first; id < blocks_->size(); ++id) {
+                const auto& block = (*blocks_)[id];
+                const bool selected = select(block);
+                const bool mixed =
+                    block.valid_count && block.valid_count != block.count;
+                if (selected || (valid_on_skip && mixed)) {
+                    if (!ids.empty() &&
+                        bytes + block.bytes > sort_format::kReadBatchBytes) {
+                        break;
+                    }
+                    ids.push_back(id);
+                    bytes += block.bytes;
                 }
-            } else {
-                auto reader = block.index->CreateReader(ctx_);
-                result.append(
-                    query(static_cast<const SortedIndexReader<T>&>(*reader)));
+                matches.push_back(selected);
+            }
+            auto pins = PinBatch(ids);
+            for (bool selected : matches) {
+                const auto id = first++;
+                const auto& block = (*blocks_)[id];
+                if (!selected && (!valid_on_skip || !block.valid_count ||
+                                  block.valid_count == block.count)) {
+                    result.resize(result.size() + block.count,
+                                  valid_on_skip && block.valid_count);
+                    continue;
+                }
+                auto reader = ReaderFor(id, pins);
+                const auto& child =
+                    static_cast<const SortedIndexReader<T>&>(*reader);
+                result.append(selected ? query(child) : child.IsNotNull());
             }
         }
         return result;

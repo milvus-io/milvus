@@ -1,6 +1,8 @@
 package indexparamcheck
 
 import (
+	"strconv"
+
 	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -8,6 +10,34 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
+
+// The native sorted builder accepts the same keys from build metadata.
+const (
+	SortBlockStrategyKey = "sort_block_strategy"
+	SortBlockRowsKey     = "sort_block_rows"
+	SortBlockBytesKey    = "sort_block_bytes"
+)
+
+func checkSortBlocks(params map[string]string) error {
+	strategy, explicit := params[SortBlockStrategyKey]
+	_, rows := params[SortBlockRowsKey]
+	_, bytes := params[SortBlockBytesKey]
+	if explicit && strategy != "rows" && strategy != "size" {
+		return merr.WrapErrParameterInvalidMsg("sort_block_strategy must be rows or size")
+	}
+	if (rows && bytes) || (rows && strategy == "size") || (bytes && strategy == "rows") {
+		return merr.WrapErrParameterInvalidMsg("specify only the STL_SORT block limit matching the strategy")
+	}
+	for _, key := range []string{SortBlockRowsKey, SortBlockBytesKey} {
+		if text, ok := params[key]; ok {
+			limit, err := strconv.ParseUint(text, 10, 31)
+			if err != nil || limit == 0 {
+				return merr.WrapErrParameterInvalidMsg("%s must be an integer in [1, 2147483647]", key)
+			}
+		}
+	}
+	return nil
+}
 
 // STLSORTChecker checks if a STL_SORT index can be built.
 type STLSORTChecker struct {
@@ -17,6 +47,9 @@ type STLSORTChecker struct {
 var validSTLSORTJSONCastTypes = []string{"DOUBLE", "VARCHAR"}
 
 func (c *STLSORTChecker) CheckTrain(dataType schemapb.DataType, elementType schemapb.DataType, params map[string]string) error {
+	if err := checkSortBlocks(params); err != nil {
+		return err
+	}
 	if typeutil.IsJSONType(dataType) {
 		castType, exist := params[common.JSONCastTypeKey]
 		if !exist {

@@ -370,6 +370,8 @@ class SortedIndex final : public IIndex,
     CancelWarmup() const override;
 
  private:
+    template <typename>
+    friend class BlockedSortedReader;
     friend class SortedIndexReader<T>;
     friend class JsonPathIndex;
     friend class SortedIndexLoader;

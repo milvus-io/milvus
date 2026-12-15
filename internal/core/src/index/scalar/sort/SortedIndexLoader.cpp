@@ -100,7 +100,8 @@ UsesBlockedFormat(const nlohmann::json* metadata, const Config& params) {
                   "invalid sorted block version {}",
                   version.dump());
     }
-    if (version != sort_format::kBlockedFormatVersion) {
+    if (version != sort_format::kFixedRowsVersion &&
+        version != sort_format::kBlockedFormatVersion) {
         ThrowInfo(
             Unsupported, "unsupported sorted block version {}", version.dump());
     }
@@ -684,34 +685,6 @@ struct PackedSortedState {
     bool has_offsets{false};
 };
 
-// Select the typed numeric decoder; TIMESTAMPTZ shares the int64
-// representation.
-template <typename F>
-decltype(auto)
-DispatchPackedNumeric(DataType type, F&& function) {
-    switch (type) {
-        case DataType::BOOL:
-            return function.template operator()<bool>();
-        case DataType::INT8:
-            return function.template operator()<int8_t>();
-        case DataType::INT16:
-            return function.template operator()<int16_t>();
-        case DataType::INT32:
-            return function.template operator()<int32_t>();
-        case DataType::INT64:
-        case DataType::TIMESTAMPTZ:
-            return function.template operator()<int64_t>();
-        case DataType::FLOAT:
-            return function.template operator()<float>();
-        case DataType::DOUBLE:
-            return function.template operator()<double>();
-        default:
-            ThrowInfo(DataTypeInvalid,
-                      "unsupported sorted value type {}",
-                      static_cast<int>(type));
-    }
-}
-
 // Register a prepared mmap destination, transferring temporary-path cleanup
 // to the target.
 std::shared_ptr<storage::IndexFileTarget>
@@ -913,10 +886,8 @@ SortedIndexLoader::Create(OpenedIndexSource source,
             ResolveNested(state->meta, state->params.nested);
             const auto blocks = metadata.find(sort_format::kBlocks);
             if (!state->meta.count || blocks == metadata.end() ||
-                !blocks->is_array() ||
-                blocks->size() !=
-                    (state->meta.count + sort_format::kRowsPerBlock - 1) /
-                        sort_format::kRowsPerBlock) {
+                !blocks->is_array() || blocks->empty() ||
+                blocks->size() > state->meta.count) {
                 ThrowInfo(DataFormatBroken, "invalid sorted block directory");
             }
         } else {
@@ -1059,6 +1030,9 @@ SortedIndexLoader::LoadBlocks(OpContext* context,
     std::vector<typename SortedBlockTranslator<T>::Size> sizes;
     states.reserve(records.size());
     sizes.reserve(records.size());
+    const bool fixed = source.Metadata().at(sort_format::kBlockVersion) ==
+                       sort_format::kFixedRowsVersion;
+    size_t start = 0;
     for (size_t id = 0; id < records.size(); ++id) {
         const auto& record = records[id];
         if (!record.contains(sort_format::kNested) ||
@@ -1070,16 +1044,22 @@ SortedIndexLoader::LoadBlocks(OpContext* context,
             ReadBlockCount(record, sort_format::kIndexLength);
         }
         auto prepared = PreparePackedState(directory, record, options_);
-        const size_t count =
-            std::min(sort_format::kRowsPerBlock,
-                     state_->meta.count - id * sort_format::kRowsPerBlock);
-        if (prepared.meta.count != count ||
+        const size_t count = prepared.meta.count;
+        const size_t remaining = state_->meta.count - start;
+        if (count > remaining ||
+            (fixed &&
+             count != std::min(sort_format::kRowsPerBlock, remaining)) ||
+            (!fixed &&
+             ReadBlockCount(record, sort_format::kStartRow) != start) ||
             !record.contains(sort_format::kBounds)) {
             ThrowInfo(DataFormatBroken, "invalid sorted block {} metadata", id);
         }
         prepared.block = id;
         prepared.projection_rows = state_->meta.count;
         SortedRowBlock<T> block;
+        block.start = start;
+        block.count = count;
+        start += count;
         block.valid_count = ReadBlockCount(record, sort_format::kValidCount);
         if (block.valid_count > count) {
             ThrowInfo(DataFormatBroken,
@@ -1129,9 +1109,12 @@ SortedIndexLoader::LoadBlocks(OpContext* context,
         for (auto base : {sort_format::kIndexData,
                           sort_format::kIdxToOffsets,
                           sort_format::kValidBitset}) {
-            reads.AddEntry(directory.At(sort_format::BlockEntry(id, base)),
-                           use_async,
-                           !use_async || options_.enable_mmap);
+            const auto& entry = directory.At(sort_format::BlockEntry(id, base));
+            size.encrypted |=
+                std::holds_alternative<storage::EncryptedEntrySource>(
+                    entry.source);
+            reads.AddEntry(
+                entry, use_async, !use_async || options_.enable_mmap);
         }
         const auto payload = static_cast<int64_t>(data + offsets);
         size.resident =
@@ -1154,22 +1137,58 @@ SortedIndexLoader::LoadBlocks(OpContext* context,
         }
         size.bytes = std::min<uint64_t>(reads.storage_bytes, INT64_MAX);
         size.read_scratch = std::min<uint64_t>(reads.scratch_bytes, INT64_MAX);
+        block.bytes = size.bytes;
         sizes.emplace_back(size);
         states.emplace_back(std::move(prepared));
         blocks.emplace_back(std::move(block));
     }
+    if (start != state_->meta.count) {
+        ThrowInfo(DataFormatBroken, "incomplete sorted block coverage");
+    }
+    using Batch = typename SortedBlockTranslator<T>::Batch;
     auto load = [source = std::move(source),
                  options = options_,
-                 states = std::move(states)](size_t id,
-                                             OpContext* ctx) mutable {
-        return RunPackedIndexLoad<std::unique_ptr<SortedIndexStorage<T>>>(
+                 states = std::move(states)](
+                    size_t first, size_t end, OpContext* ctx) mutable {
+        return RunPackedIndexLoad<std::unique_ptr<Batch>>(
             source,
             options,
-            [&prepared = states.at(id)](
+            [&states, first, end](
                 const auto& dir, const auto& meta, const auto& opts) {
-                return PlanPacked(dir, meta, opts, &prepared);
+                IndexLoadPlan plan;
+                std::vector<std::any> contexts;
+                contexts.reserve(end - first);
+                plan.entries.reserve(3 * (end - first) + 1);
+                for (size_t id = first; id < end; ++id) {
+                    storage::ThrowIfCancelled(opts.op_ctx->cancellation_token,
+                                              "plan sorted block");
+                    auto child = PlanPacked(dir, meta, opts, &states.at(id));
+                    contexts.push_back(std::move(child.load_context));
+                    for (auto& entry : child.entries) {
+                        plan.entries.push_back(std::move(entry));
+                    }
+                    child.entries.clear();
+                }
+                plan.load_context = std::move(contexts);
+                plan.coalesce = true;
+                return plan;
             },
-            &FinishPackedStorage<T>,
+            +[](IndexLoadPlan& plan,
+                const storage::LoadOptions& opts,
+                bool async) -> folly::coro::Task<std::unique_ptr<Batch>> {
+                auto contexts = std::any_cast<std::vector<std::any>>(
+                    std::move(plan.load_context));
+                auto result = std::make_unique<Batch>();
+                result->reserve(contexts.size());
+                for (auto& context : contexts) {
+                    storage::ThrowIfCancelled(opts.op_ctx->cancellation_token,
+                                              "initialize sorted block");
+                    plan.load_context = std::move(context);
+                    result->push_back(
+                        co_await FinishPackedStorage<T>(plan, opts, async));
+                }
+                co_return result;
+            },
             ctx);
     };
     auto slot =
@@ -1180,9 +1199,7 @@ SortedIndexLoader::LoadBlocks(OpContext* context,
                 context);
     for (size_t id = 0; id < blocks.size(); ++id) {
         auto local = metadata;
-        local.count =
-            std::min(sort_format::kRowsPerBlock,
-                     state_->meta.count - id * sort_format::kRowsPerBlock);
+        local.count = blocks[id].count;
         blocks[id].index = std::make_shared<SortedIndex<T>>(slot, local, id);
     }
     auto first = blocks.front().index;
@@ -1261,9 +1278,9 @@ SortedIndexLoader::Load(milvus::OpContext* context,
     if (IsStringDataType(state_->params.value_type)) {
         return LoadTyped<std::string_view>(context, cache);
     }
-    return DispatchPackedNumeric(state_->params.value_type, [&]<typename T>() {
-        return LoadTyped<T>(context, cache);
-    });
+    return sort_format::DispatchPackedNumeric(
+        state_->params.value_type,
+        [&]<typename T>() { return LoadTyped<T>(context, cache); });
 }
 
 ReaderCaps
@@ -1316,8 +1333,8 @@ SortedIndexLoader::PlanPacked(const storage::IndexEntryDirectory& directory,
     }
     state->data_bytes = directory.At(data_name).plaintext_size;
     if (!string) {
-        const auto expected =
-            DispatchPackedNumeric(state->params.value_type, [&]<typename T>() {
+        const auto expected = sort_format::DispatchPackedNumeric(
+            state->params.value_type, [&]<typename T>() {
                 return CheckedMultiply(state->meta.index_length,
                                        sizeof(IndexStructure<T>),
                                        "numeric data");
@@ -1352,14 +1369,16 @@ SortedIndexLoader::PlanPacked(const storage::IndexEntryDirectory& directory,
             state->data_owner = state->string_data;
             state->data_heap_bytes = state->string_data->capacity();
         } else {
-            DispatchPackedNumeric(state->params.value_type, [&]<typename T>() {
-                auto owner = std::make_shared<std::vector<IndexStructure<T>>>(
-                    state->meta.index_length);
-                state->data = owner->data();
-                state->data_heap_bytes =
-                    owner->capacity() * sizeof(IndexStructure<T>);
-                state->data_owner = std::move(owner);
-            });
+            sort_format::DispatchPackedNumeric(
+                state->params.value_type, [&]<typename T>() {
+                    auto owner =
+                        std::make_shared<std::vector<IndexStructure<T>>>(
+                            state->meta.index_length);
+                    state->data = owner->data();
+                    state->data_heap_bytes =
+                        owner->capacity() * sizeof(IndexStructure<T>);
+                    state->data_owner = std::move(owner);
+                });
         }
         plan.entries.push_back(
             {std::string(data_name),

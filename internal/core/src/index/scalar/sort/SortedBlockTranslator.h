@@ -25,13 +25,14 @@
 #include "index/IndexCacheConfig.h"
 #include "index/IndexLoadContext.h"
 #include "index/scalar/sort/SortedIndexReader.h"
+#include "index/scalar/sort/SortedIndexFormat.h"
 #include "storage/LoadScheduling.h"
 #include "storage/ThreadPools.h"
 
 namespace milvus::index {
 
-// Each row block is one cache cell. A batch retains all requested resident
-// cells but streams them sequentially through the shared packed reader.
+// Keep a cache cell per block. Read bounded runs of adjacent misses through
+// the shared packed source, even when warmup requests every cell at once.
 template <typename T>
 class SortedBlockTranslator final
     : public cachinglayer::Translator<SortedIndexStorage<T>> {
@@ -45,9 +46,11 @@ class SortedBlockTranslator final
         cachinglayer::ResourceUsage resident;
         int64_t read_scratch{0};
         int64_t staging{0};
+        bool encrypted{false};
     };
-    using Load = std::function<folly::coro::Task<std::unique_ptr<Storage>>(
-        size_t, OpContext*)>;
+    using Batch = std::vector<std::unique_ptr<Storage>>;
+    using Load = std::function<folly::coro::Task<std::unique_ptr<Batch>>(
+        size_t, size_t, OpContext*)>;
 
     SortedBlockTranslator(IndexCacheConfig cache,
                           std::vector<Size> sizes,
@@ -90,12 +93,18 @@ class SortedBlockTranslator final
             return {};
         cachinglayer::ResourceUsage resident;
         int64_t read_peak = 0, staging_peak = 0, file_peak = 0;
-        for (auto id : ids) {
-            const auto& size = sizes_.at(id);
-            resident += size.resident;
-            read_peak = std::max(read_peak, size.read_scratch);
-            staging_peak = std::max(staging_peak, size.staging);
-            file_peak = std::max(file_peak, size.resident.file_bytes);
+        for (auto [first, end] : Batches(ids)) {
+            int64_t scratch = 0;
+            int64_t files = 0;
+            for (size_t id = first; id < end; ++id) {
+                const auto& size = sizes_[id];
+                resident += size.resident;
+                scratch += size.read_scratch;
+                files += size.resident.file_bytes;
+                staging_peak = std::max(staging_peak, size.staging);
+            }
+            read_peak = std::max(read_peak, scratch);
+            file_peak = std::max(file_peak, files);
         }
         if (!cache_.meta.loading_overhead_config) {
             // Explicit admission overrides do not identify shareable scratch.
@@ -121,24 +130,54 @@ class SortedBlockTranslator final
         result.reserve(ids.size());
         // Cache requests for disjoint cells may run concurrently. PackedIndexSource
         // requires exclusive access, including the sync reader's cancellation state.
-        for (auto id : ids) {
+        for (auto [first, end] : Batches(ids)) {
             auto lock = co_await mutex_.co_scoped_lock();
-            auto task = load_(id, &context.ctx);
-            std::unique_ptr<Storage> block;
+            auto task = load_(first, end, &context.ctx);
+            std::unique_ptr<Batch> batch;
             if (async_) {
-                block = co_await folly::coro::co_withExecutor(
+                batch = co_await folly::coro::co_withExecutor(
                     storage::ResolveLoadExecutor(
                         {}, &context.ctx, ResolveLoadPriority(&context.ctx)),
                     std::move(task));
             } else {
-                block = co_await std::move(task);
+                batch = co_await std::move(task);
             }
-            result.emplace_back(id, std::move(block));
+            AssertInfo(batch->size() == end - first, "incomplete sorted batch");
+            for (size_t id = first; id < end; ++id) {
+                result.emplace_back(id, std::move((*batch)[id - first]));
+            }
         }
         co_return result;
     }
 
  private:
+    // CacheSlot supplies an unordered set. Bound staging descriptors even
+    // when the caller selects very small row blocks. Encrypted entries keep
+    // their independently authenticated stream slices.
+    std::vector<std::pair<size_t, size_t>>
+    Batches(std::vector<cachinglayer::cid_t> ids) const {
+        constexpr size_t kMaxMappedBlocks = 64;
+        std::sort(ids.begin(), ids.end());
+        std::vector<std::pair<size_t, size_t>> batches;
+        for (size_t i = 0; i < ids.size();) {
+            const size_t first = ids[i++];
+            const auto& size = sizes_.at(first);
+            size_t end = first + 1;
+            size_t bytes = size.bytes;
+            while (
+                i < ids.size() && static_cast<size_t>(ids[i]) == end &&
+                !size.encrypted && !sizes_.at(end).encrypted &&
+                (!size.resident.file_bytes || end - first < kMaxMappedBlocks) &&
+                bytes + sizes_[end].bytes <= sort_format::kReadBatchBytes) {
+                bytes += sizes_[end].bytes;
+                ++end;
+                ++i;
+            }
+            batches.emplace_back(first, end);
+        }
+        return batches;
+    }
+
     IndexCacheConfig cache_;
     std::vector<Size> sizes_;
     bool async_;

@@ -22,6 +22,7 @@
 #include <optional>
 #include <type_traits>
 #include <utility>
+#include <unordered_set>
 
 #include "common/EasyAssert.h"
 #include "index/scalar/ScalarIndexUtils.h"
@@ -591,6 +592,7 @@ class BlockedSortedArtifact final : public storage::Artifact {
     void
     Serialize(storage::IndexEntryWriter& writer) const override {
         auto directory = nlohmann::json::array();
+        size_t start = 0;
         for (size_t i = 0; i < blocks_.size(); ++i) {
             BlockWriter block(writer, i);
             const auto& child =
@@ -599,7 +601,10 @@ class BlockedSortedArtifact final : public storage::Artifact {
             block.PutMeta(std::string(sort_format::kBounds), child.Bounds());
             block.PutMeta(std::string(sort_format::kValidCount),
                           child.ValidCount());
-            directory.push_back(block.TakeMetadata());
+            auto record = block.TakeMetadata();
+            record[sort_format::kStartRow] = start;
+            start += record.at(sort_format::kNumRows).get<size_t>();
+            directory.push_back(std::move(record));
         }
         writer.PutMeta(std::string(sort_format::kBlockVersion),
                        sort_format::kBlockedFormatVersion);
@@ -616,11 +621,117 @@ class BlockedSortedArtifact final : public storage::Artifact {
     std::vector<storage::ArtifactPtr> blocks_;
 };
 
+struct BlockPolicy {
+    bool by_rows;
+    size_t limit;
+};
+
+BlockPolicy
+ParseBlockPolicy(const BuildParams& config) {
+    constexpr auto rows = "sort_block_rows";
+    constexpr auto bytes = "sort_block_bytes";
+    const auto strategy = config.find("sort_block_strategy");
+    if (strategy != config.end() && *strategy != "rows" &&
+        *strategy != "size") {
+        ThrowInfo(InvalidParameter, "sort_block_strategy must be rows or size");
+    }
+    const bool by_rows =
+        strategy == config.end() ? config.contains(rows) : *strategy == "rows";
+    if (config.contains(by_rows ? bytes : rows)) {
+        ThrowInfo(InvalidParameter, "conflicting STL_SORT block limits");
+    }
+    const auto key = by_rows ? rows : bytes;
+    const auto it = config.find(key);
+    if (it == config.end()) {
+        return {by_rows,
+                by_rows ? sort_format::kRowsPerBlock
+                        : sort_format::kDefaultBlockBytes};
+    }
+    const auto text = it->is_string() ? it->get<std::string>() : it->dump();
+    uint32_t limit = 0;
+    const auto end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, limit);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || !limit ||
+        limit > INT32_MAX) {
+        ThrowInfo(
+            InvalidParameter, "{} must be an integer in [1, 2147483647]", key);
+    }
+    return {by_rows, limit};
+}
+
+// Count serialized payload bytes, including bitmap rounding and dictionary
+// deduplication. Views borrow the input until the current block is flushed.
+class BlockSizer {
+ public:
+    explicit BlockSizer(DataType type)
+        : type_(type),
+          strings_(IsStringDataType(type)),
+          pair_bytes_(strings_ ? 0
+                               : sort_format::DispatchPackedNumeric(
+                                     type, []<typename U>() {
+                                         return sizeof(IndexStructure<U>);
+                                     })) {
+    }
+
+    template <typename T>
+    size_t
+    Append(const T& value, bool valid, size_t rows) {
+        if (valid) {
+            if constexpr (std::is_same_v<T, ArrayView>) {
+                if (!ScalarValueTypesMatch(value.get_element_type(), type_)) {
+                    ThrowInfo(DataTypeInvalid,
+                              "sorted array element type mismatch");
+                }
+                if (strings_) {
+                    for (int i = 0; i < value.length(); ++i) {
+                        AddString(ArrayValue<std::string_view>(value, i));
+                    }
+                } else {
+                    data_bytes_ += pair_bytes_ * value.length();
+                }
+            } else if constexpr (std::is_same_v<T, std::string_view>) {
+                AddString(value);
+            } else {
+                data_bytes_ += sizeof(IndexStructure<T>);
+            }
+        }
+        const size_t aux = rows * sizeof(int32_t);
+        if (strings_) {
+            return data_bytes_ + sizeof(uint32_t) + sizeof(uint64_t) + aux +
+                   (rows + 7) / 8;
+        }
+        return data_bytes_ + aux + ((rows + 63) / 64) * sizeof(uint64_t);
+    }
+
+    void
+    Reset() {
+        data_bytes_ = 0;
+        dictionary_.clear();
+    }
+
+ private:
+    void
+    AddString(std::string_view value) {
+        // Two offsets and two lengths per distinct value, one posting per occurrence.
+        if (dictionary_.insert(value).second) {
+            data_bytes_ += 4 * sizeof(uint32_t) + value.size();
+        }
+        data_bytes_ += sizeof(uint32_t);
+    }
+
+    DataType type_;
+    bool strings_;
+    size_t pair_bytes_;
+    size_t data_bytes_{0};
+    std::unordered_set<std::string_view> dictionary_;
+};
+
 template <typename T, typename Builder>
 class BlockedSortedBuilder final
     : public IArtifactBuilder<ScalarBuildInput<T>> {
  public:
-    explicit BlockedSortedBuilder(SortedBuildParams params) : params_(params) {
+    BlockedSortedBuilder(SortedBuildParams params, BlockPolicy policy)
+        : params_(params), policy_(policy) {
     }
     storage::ArtifactPtr
         Build(const ScalarBuildInput<T>& input) &&
@@ -629,7 +740,9 @@ class BlockedSortedBuilder final
         std::vector<ScalarBuildBatch<T>> slices;
         size_t rows = 0;
         size_t buffered = 0;
+        BlockSizer sizer(params_.value_type);
         auto flush = [&] {
+            sizer.Reset();
             blocks.push_back(Builder(params_).Build({slices}));
             buffered = 0;
             slices.clear();
@@ -637,17 +750,32 @@ class BlockedSortedBuilder final
         for (const auto& batch : input.batches) {
             CheckAppend(rows, batch.values.size());
             rows += batch.values.size();
-            for (size_t pos = 0; pos < batch.values.size();) {
-                const auto n = std::min(sort_format::kRowsPerBlock - buffered,
-                                        batch.values.size() - pos);
-                slices.push_back({batch.values.subspan(pos, n),
-                                  batch.validity.Subview(pos)});
-                pos += n;
-                buffered += n;
-                if (buffered == sort_format::kRowsPerBlock) {
-                    flush();
+            size_t begin = 0;
+            auto add_slice = [&](size_t end) {
+                if (begin < end) {
+                    slices.push_back({batch.values.subspan(begin, end - begin),
+                                      batch.validity.Subview(begin)});
+                    begin = end;
                 }
+            };
+            for (size_t pos = 0; pos < batch.values.size(); ++pos) {
+                const bool valid =
+                    params_.nested || !batch.validity || batch.validity[pos];
+                const auto used =
+                    policy_.by_rows
+                        ? buffered + 1
+                        : sizer.Append(batch.values[pos], valid, buffered + 1);
+                if (buffered && used > policy_.limit) {
+                    // Never split one coordinate, even for an oversized array.
+                    add_slice(pos);
+                    flush();
+                    if (!policy_.by_rows) {
+                        sizer.Append(batch.values[pos], valid, 1);
+                    }
+                }
+                ++buffered;
             }
+            add_slice(batch.values.size());
         }
         if (buffered) {
             flush();
@@ -661,6 +789,7 @@ class BlockedSortedBuilder final
 
  private:
     SortedBuildParams params_;
+    BlockPolicy policy_;
 };
 
 template <typename T, typename Builder>
@@ -668,7 +797,8 @@ std::unique_ptr<IArtifactBuilder<ScalarBuildInput<T>>>
 MakeSortedBuilder(const BuildParams& config, SortedBuildParams params) {
     if (sort_format::EngineVersion(config) ==
         sort_format::kBlockedEngineVersion) {
-        return std::make_unique<BlockedSortedBuilder<T, Builder>>(params);
+        return std::make_unique<BlockedSortedBuilder<T, Builder>>(
+            params, ParseBlockPolicy(config));
     }
     return std::make_unique<Builder>(params);
 }

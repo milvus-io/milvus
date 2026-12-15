@@ -22,6 +22,7 @@
 #include <string_view>
 
 #include "common/EasyAssert.h"
+#include "common/Types.h"
 #include "index/Meta.h"
 #include "nlohmann/json.hpp"
 
@@ -29,13 +30,45 @@ namespace milvus::index::sort_format {
 
 // Engine 6 selects row-blocked STL_SORT within the existing V3 container.
 inline constexpr int32_t kBlockedEngineVersion = 6;
-inline constexpr uint32_t kBlockedFormatVersion = 1;
+inline constexpr uint32_t kFixedRowsVersion = 1;
+inline constexpr uint32_t kBlockedFormatVersion = 2;
+inline constexpr std::string_view kStartRow = "start_row";
+inline constexpr size_t kDefaultBlockBytes = 8ULL << 20;
+inline constexpr size_t kReadBatchBytes = 8ULL << 20;
 inline constexpr size_t kRowsPerBlock = 16384;
 inline constexpr std::string_view kBlockVersion = "sort_block_version";
 inline constexpr std::string_view kBlocks = "sort_blocks";
 inline constexpr std::string_view kValueType = "sort_value_type";
 inline constexpr std::string_view kValidCount = "valid_count";
 inline constexpr std::string_view kBounds = "bounds";
+
+// Select the typed numeric decoder; TIMESTAMPTZ shares the int64
+// representation.
+template <typename F>
+decltype(auto)
+DispatchPackedNumeric(DataType type, F&& function) {
+    switch (type) {
+        case DataType::BOOL:
+            return function.template operator()<bool>();
+        case DataType::INT8:
+            return function.template operator()<int8_t>();
+        case DataType::INT16:
+            return function.template operator()<int16_t>();
+        case DataType::INT32:
+            return function.template operator()<int32_t>();
+        case DataType::INT64:
+        case DataType::TIMESTAMPTZ:
+            return function.template operator()<int64_t>();
+        case DataType::FLOAT:
+            return function.template operator()<float>();
+        case DataType::DOUBLE:
+            return function.template operator()<double>();
+        default:
+            ThrowInfo(DataTypeInvalid,
+                      "unsupported sorted value type {}",
+                      static_cast<int>(type));
+    }
+}
 
 inline int32_t
 EngineVersion(const nlohmann::json& params) {

@@ -75,6 +75,9 @@ BuildProjectedIndex(const std::vector<std::string>& raw,
         {SCALAR_INDEX_ENGINE_VERSION, engine_version},
         {ENABLE_ARRAY_SORT_INDEX, true},
     };
+    if (engine_version == 6) {
+        params["sort_block_strategy"] = "rows";
+    }
     if (index_type == HYBRID_INDEX_TYPE) {
         params[BITMAP_INDEX_CARDINALITY_LIMIT] = cardinality_limit;
         params[HYBRID_LOW_CARDINALITY_INDEX_TYPE] = BITMAP_INDEX_TYPE;
