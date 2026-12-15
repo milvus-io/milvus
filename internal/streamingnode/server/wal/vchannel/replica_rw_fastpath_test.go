@@ -20,6 +20,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/l0materializer"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/queryresource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/segment"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
@@ -70,12 +71,12 @@ func newReplicaWriter(t *testing.T, q *ReplicaQueries, vc *streamingpb.VChannelM
 	return writer
 }
 
-func mockReplicaCatalog(t *testing.T, vc *streamingpb.VChannelMeta) func(int) {
+func mockReplicaCatalog(t *testing.T, vc *streamingpb.VChannelMeta, assignments ...*streamingpb.SegmentAssignmentMeta) func(int) {
 	t.Helper()
 	catalog := sncatalog.NewCataLog(nil)
 	resource.InitForTest(t, resource.OptStreamingNodeCatalog(catalog))
 	list := mockey.Mock(mockey.GetMethod(catalog, "ListVChannel")).Return([]*streamingpb.VChannelMeta{vc}, nil).Build()
-	segments := mockey.Mock(mockey.GetMethod(catalog, "ListSegmentAssignment")).Return([]*streamingpb.SegmentAssignmentMeta{}, nil).Build()
+	segments := mockey.Mock(mockey.GetMethod(catalog, "ListSegmentAssignment")).Return(assignments, nil).Build()
 	summary := mockey.Mock(walsummary.ReadSnapshot).Return(&walsummary.Snapshot{}, nil).Build()
 	t.Cleanup(func() { summary.UnPatch(); segments.UnPatch(); list.UnPatch() })
 	return func(n int) {
@@ -185,6 +186,82 @@ func replicaTxn(t *testing.T) message.ImmutableMessage {
 	msg, err := b.Build(message.MustAsImmutableCommitTxnMessageV2(commit))
 	require.NoError(t, err)
 	return msg
+}
+
+func observeReplicaInsert(ctx context.Context, writer *PChannelRecoveryManager, msg message.ImmutableMessage) error {
+	owner := message.NewOwnedImmutableMessage(msg, nil)
+	defer owner.Release()
+	retained := owner.Clone()
+	defer retained.Release()
+	return writer.ObserveMessage(ctx, retained)
+}
+
+func TestReplicaWriterUnrecoverableSegment(t *testing.T) {
+	checkReads := mockReplicaCatalog(t, restoreSchemaTestMeta(), replicaTestSegment(1, 10, 0))
+	q := NewReplicaQueries(t.Context(), "p", replica.NewBuffer(30), 30)
+	defer q.Close()
+	writer := newReplicaWriter(t, q, restoreSchemaTestMeta(), 30, walsummary.NewManager(walsummary.ManagerConfig{}),
+		replicaTestSegment(1, 10, 0), replicaTestSegment(2, 10, 2))
+	defer q.BindWriter(writer)()
+	module := writer.Module("v1")
+	growing, committed := module.segments[1], module.segments[2]
+	// Invoke the actual failure sweep, including release of retained inserts.
+	markUnrecoverable := mockey.GetMethod(growing, "markUnrecoverable").(func(*segment.SegmentView, context.Context, error))
+	markUnrecoverable(committed, t.Context(), merr.ErrServiceInternal)
+	var view walview.VChannelWALView
+	capture := func() error {
+		return q.capture(t.Context(), replicaTestMeta(2), func(v walview.VChannelWALView) { view = v })
+	}
+	require.NoError(t, capture())
+	require.Same(t, writer.SummaryStream(), view.TransformLogStream)
+	require.Len(t, view.SegmentSnapshot.FlushedSegments, 1)
+	require.EqualValues(t, 2, view.SegmentSnapshot.FlushedSegments[0].SegmentID)
+	checkReads(0)
+
+	batch := []message.ImmutableMessage{replicaInsert(31, 1), replicaInsert(32, 1)}
+	q.buffer.Observe(batch, 32)
+	q.Observe(batch, 32)
+	require.NoError(t, observeReplicaInsert(t.Context(), writer, batch[0]))
+	module.RequestPersistThrough(31)
+	require.NoError(t, observeReplicaInsert(t.Context(), writer, batch[1]))
+	require.EqualValues(t, 32, writer.ObservedTimeTick())
+	markUnrecoverable(growing, t.Context(), merr.ErrServiceInternal)
+	visible, ok := growing.VisibleSnapshot("v1", qviews.DataVersion{})
+	require.True(t, ok)
+	require.EqualValues(t, 30, visible.Assignment.CheckpointTimeTick)
+	require.Empty(t, visible.Data.InsertMessages)
+
+	require.NoError(t, capture())
+	require.Len(t, view.SegmentSnapshot.Segments, 1)
+	require.Equal(t, batch, view.SegmentSnapshot.Segments[0].Data.InsertMessages)
+	checkReads(1)
+	require.NoError(t, view.TransformLogStream.Close())
+}
+
+func TestReplicaWriterPendingAfterL0Failure(t *testing.T) {
+	checkReads := mockReplicaCatalog(t, restoreSchemaTestMeta())
+	q := NewReplicaQueries(t.Context(), "p", replica.NewBuffer(30), 30)
+	defer q.Close()
+	writer := newReplicaWriter(t, q, restoreSchemaTestMeta(), 30, walsummary.NewManager(walsummary.ManagerConfig{}), replicaTestSegment(1, 10, 0))
+	defer q.BindWriter(writer)()
+	batch := []message.ImmutableMessage{replicaInsert(31, 1), replicaInsert(32, 1), replicaInsert(33, 1)}
+	q.buffer.Observe(batch, 33)
+	q.Observe(batch, 33)
+	require.NoError(t, observeReplicaInsert(t.Context(), writer, batch[0]))
+	defer mockey.Mock((*l0materializer.WALMaterializer).ObserveMessage).Return(io.ErrUnexpectedEOF).Build().UnPatch()
+	require.ErrorIs(t, observeReplicaInsert(t.Context(), writer, batch[1]), io.ErrUnexpectedEOF)
+	module := writer.Module("v1")
+	require.EqualValues(t, 31, writer.ObservedTimeTick())
+	require.EqualValues(t, 31, module.queryObservedTimeTick)
+	visible, ok := module.segments[1].VisibleSnapshot("v1", qviews.DataVersion{})
+	require.True(t, ok)
+	require.Equal(t, batch[:2], visible.Data.InsertMessages)
+
+	var view walview.VChannelWALView
+	require.NoError(t, q.capture(t.Context(), replicaTestMeta(1), func(v walview.VChannelWALView) { view = v }))
+	require.Len(t, view.SegmentSnapshot.Segments, 1)
+	require.Equal(t, batch, view.SegmentSnapshot.Segments[0].Data.InsertMessages)
+	checkReads(0)
 }
 
 func TestReplicaWriterDelta(t *testing.T) {

@@ -83,10 +83,15 @@ func (info *SegmentView) SealedDataVersion(vchannel string) (qviews.DataVersion,
 // ReplicaSnapshot captures the durable base and its unpublished suffix at one
 // cut. The observed checkpoint can lead that base. Replica replay decides
 // visibility after applying any pending partition and schema changes.
-func (info *SegmentView) ReplicaSnapshot() (*streamingpb.SegmentAssignmentMeta, []message.ImmutableMessage, uint64) {
+func (info *SegmentView) ReplicaSnapshot() (*streamingpb.SegmentAssignmentMeta, []message.ImmutableMessage, uint64, bool) {
 	info.mu.Lock()
 	defer info.mu.Unlock()
-	return proto.CloneOf(info.durableMeta), info.pendingMessagesLocked(), info.meta.GetCheckpointTimeTick()
+	// Terminal failure releases pending inserts. Until final commit, only
+	// catalog recovery with WAL replay can reconstruct that missing suffix.
+	if !info.finalCommitDone.Load() && info.unrecoverableErr() != nil {
+		return nil, nil, 0, false
+	}
+	return proto.CloneOf(info.durableMeta), info.pendingMessagesLocked(), info.meta.GetCheckpointTimeTick(), true
 }
 
 func (info *SegmentView) pendingMessagesLocked() []message.ImmutableMessage {

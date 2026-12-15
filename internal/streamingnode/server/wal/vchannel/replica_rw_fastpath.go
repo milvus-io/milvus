@@ -57,9 +57,17 @@ func (m *VChannelRecoveryModule) snapshotForReplica(prefix, floor uint64, includ
 	snap.segments = make(map[int64]*streamingpb.SegmentAssignmentMeta, len(m.segments))
 	snap.pending = make(map[int64][]message.ImmutableMessage)
 	for id, seg := range m.segments {
-		base, pending, checkpoint := seg.ReplicaSnapshot()
+		base, pending, checkpoint, ok := seg.ReplicaSnapshot()
+		if !ok {
+			return nil
+		}
 		snap.frontier = max(snap.frontier, checkpoint, base.CheckpointTimeTick)
 		snap.segments[id] = base
+		// L0 admission can fail after buffering an insert. Leave the ordered
+		// suffix beyond the last successful observation to WAL replay.
+		for len(pending) > 0 && pending[len(pending)-1].TimeTick() > observed {
+			pending = pending[:len(pending)-1]
+		}
 		if len(pending) > 0 {
 			snap.pending[id] = pending
 		}
