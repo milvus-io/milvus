@@ -767,7 +767,7 @@ TEST_F(UpdatesRecordSortedTest, MultiplePartsLocalVersionsAndRawTail) {
     add({0}, 11, 40);
     add({0, 1, 2, 3}, 12, 5);
     add({1}, 13, std::nullopt);
-    auto check = [&] {
+    auto check = [&](bool has_late_version = false) {
         for (auto ts : {9, 10, 11, 12, 13}) {
             TargetBitmap hits(10001, false), valid(10001, true);
             ASSERT_TRUE(subject.TryCorrectInt64Range(
@@ -779,7 +779,14 @@ TEST_F(UpdatesRecordSortedTest, MultiplePartsLocalVersionsAndRawTail) {
             EXPECT_EQ(hits[3], ts >= 12);
             int64_t rows[] = {3, 1, 0, 1, 500, 10000};
             auto patches = subject.Gather(age, ts, rows, 6);
-            EXPECT_EQ(patches.size(), ts < 10 ? 0 : ts < 12 ? 2 : 5);
+            if (ts == 9 && has_late_version) {
+                // The value at TS 8 is visible even though the predicate misses.
+                ASSERT_EQ(patches.size(), 1);
+                EXPECT_EQ(patches[0].position, 2);
+                EXPECT_EQ(std::get<int64_t>(patches[0].value), 9);
+            } else {
+                EXPECT_EQ(patches.size(), ts < 10 ? 0 : ts < 12 ? 2 : 5);
+            }
         }
     };
     check();
@@ -795,7 +802,7 @@ TEST_F(UpdatesRecordSortedTest, MultiplePartsLocalVersionsAndRawTail) {
     add({0}, 10, 5);
     EXPECT_ANY_THROW(add({0}, 10, 99));
     add({0}, 8, 9);
-    check();
+    check(true);
 }
 
 TEST_F(UpdatesRecordSortedTest, LookupAlonePublishesMappedParts) {
