@@ -327,6 +327,20 @@ func TestEstimateFinalTextMmapOverrides(t *testing.T) {
 	}
 }
 
+func TestEstimateDeltaWatermark(t *testing.T) {
+	info := &querypb.SegmentLoadInfo{Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{
+		{TimestampTo: 19, MemorySize: 1000},
+		{TimestampTo: 20, MemorySize: 10},
+		{TimestampTo: 21, LogSize: 5},
+		{MemorySize: 7},
+	}}}}
+	require.EqualValues(t, 49, EstimateDeltaLoadingBytesSince(nil, info, 3, 20))
+	require.EqualValues(t, 2049, EstimateDeltaLoadingBytes(nil, info, 3))
+	info.StorageVersion, info.ManifestPath = 3, "manifest"
+	info.Stats = &datapb.Statistics{DeltaBinlogSize: 5000}
+	require.EqualValues(t, 10000, EstimateDeltaLoadingBytesSince(nil, info, 3, 20))
+}
+
 func TestEstimateFinalMixedManifestDeltas(t *testing.T) {
 	info := &querypb.SegmentLoadInfo{
 		StorageVersion: 3, ManifestPath: "manifest",

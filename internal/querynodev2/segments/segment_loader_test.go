@@ -249,7 +249,7 @@ func TestLoadDeltalogsExternalRealPKManifestReadsSourceDeltas(t *testing.T) {
 	).Build()
 	defer patchReader.UnPatch()
 
-	err = loader.loadDeltalogs(ctx, segment, &querypb.SegmentLoadInfo{
+	err = loader.LoadDeltaLogsWithoutResource(ctx, segment, &querypb.SegmentLoadInfo{
 		SegmentID:    segment.id,
 		CollectionID: collectionID,
 		ManifestPath: manifestPath,
@@ -305,7 +305,7 @@ func TestLoadDeltalogsExternalRealPKManifestRejectsTargetDeltas(t *testing.T) {
 	).Build()
 	defer patchReader.UnPatch()
 
-	err = loader.loadDeltalogs(ctx, segment, &querypb.SegmentLoadInfo{
+	err = loader.LoadDeltaLogsWithoutResource(ctx, segment, &querypb.SegmentLoadInfo{
 		SegmentID:    segment.id,
 		CollectionID: collectionID,
 		ManifestPath: manifestPath,
@@ -679,7 +679,7 @@ func TestLoaderSingleAdmissionManifestPK(t *testing.T) {
 	reserve := mockey.Mock(tryReserveLoadingResource).Return(true).Build()
 	defer reserve.UnPatch()
 	defer mockey.Mock(releaseLoadingResource).Return().Build().UnPatch()
-	a, err := loader.admitNativePlan(ctx, schema, info, &segcore.SegmentLoadPlan{}, eagerPK)
+	a, err := loader.admitNativePlan(ctx, schema, info, &segcore.SegmentLoadPlan{}, eagerPK, 0)
 	require.NoError(t, err)
 	require.NotNil(t, a)
 	defer a.Release()
@@ -955,7 +955,7 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsV3PlaceholderSkipsPathRead() {
 	}
 
 	loader := suite.loader.(*segmentLoader)
-	err = loader.loadDeltalogs(ctx, segment, v3LoadInfo)
+	err = loader.LoadDeltaLogsWithoutResource(ctx, segment, v3LoadInfo)
 	suite.NoError(err)
 	suite.EqualValues(1, manifestCalled.Load(),
 		"GetDeltaLogPathsFromManifest must be called for V3 segments")
@@ -1030,7 +1030,7 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsExternalRealPKManifestStorageV
 	).Build()
 	defer patchReader.UnPatch()
 
-	err = suite.loader.(*segmentLoader).loadDeltalogs(ctx, segment, &querypb.SegmentLoadInfo{
+	err = suite.loader.(*segmentLoader).LoadDeltaLogsWithoutResource(ctx, segment, &querypb.SegmentLoadInfo{
 		SegmentID:     suite.segmentID,
 		PartitionID:   suite.partitionID,
 		CollectionID:  suite.collectionID,
@@ -1100,7 +1100,7 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsExternalRealPKManifestLegacyL0
 		}).Build()
 	defer patchReader.UnPatch()
 
-	err = suite.loader.(*segmentLoader).loadDeltalogs(ctx, segment, &querypb.SegmentLoadInfo{
+	err = suite.loader.(*segmentLoader).LoadDeltaLogsWithoutResource(ctx, segment, &querypb.SegmentLoadInfo{
 		SegmentID:     suite.segmentID,
 		PartitionID:   suite.partitionID,
 		CollectionID:  suite.collectionID,
@@ -1295,7 +1295,7 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsV1StillUsesPathRead() {
 	}
 
 	loader := suite.loader.(*segmentLoader)
-	_ = loader.loadDeltalogs(ctx, segment, v1LoadInfo)
+	_ = loader.LoadDeltaLogsWithoutResource(ctx, segment, v1LoadInfo)
 	suite.Greater(readerCalled.Load(), int32(0),
 		"NewDeltalogReader must be invoked for V1 segments")
 	suite.EqualValues(0, manifestCalled.Load(),
@@ -1318,7 +1318,7 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsV3ParentLoadsChildManifestDelt
 	).Build()
 	defer patchManifest.UnPatch()
 
-	err := suite.loader.(*segmentLoader).loadDeltalogs(ctx, segment, &querypb.SegmentLoadInfo{
+	err := suite.loader.(*segmentLoader).LoadDeltaLogsWithoutResource(ctx, segment, &querypb.SegmentLoadInfo{
 		SegmentID:          suite.segmentID,
 		PartitionID:        suite.partitionID,
 		CollectionID:       suite.collectionID,
@@ -1358,7 +1358,7 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsLegacyParentLoadsChildManifest
 	).Build()
 	defer patchReader.UnPatch()
 
-	err := suite.loader.(*segmentLoader).loadDeltalogs(ctx, segment, &querypb.SegmentLoadInfo{
+	err := suite.loader.(*segmentLoader).LoadDeltaLogsWithoutResource(ctx, segment, &querypb.SegmentLoadInfo{
 		SegmentID:    suite.segmentID,
 		PartitionID:  suite.partitionID,
 		CollectionID: suite.collectionID,
@@ -1382,7 +1382,7 @@ func (suite *SegmentLoaderSuite) TestLoadDeltaLogsChildManifestReadError() {
 	patchManifest := mockey.Mock(packed.GetDeltaLogPathsFromManifest).Return(nil, errors.New("manifest read failed")).Build()
 	defer patchManifest.UnPatch()
 
-	err := suite.loader.(*segmentLoader).loadDeltalogs(ctx, segment, &querypb.SegmentLoadInfo{
+	err := suite.loader.(*segmentLoader).LoadDeltaLogsWithoutResource(ctx, segment, &querypb.SegmentLoadInfo{
 		SegmentID:          suite.segmentID,
 		PartitionID:        suite.partitionID,
 		CollectionID:       suite.collectionID,
@@ -1545,7 +1545,7 @@ func (suite *SegmentLoaderDetailSuite) TestAdmitPlanWithDeltaLogs() {
 	suite.Run("l0_segment_deltalog", func() {
 		plan := &segcore.SegmentLoadPlan{DeltaDataExpansionFactor: 50}
 
-		resource, err := suite.loader.admitNativePlan(context.Background(), nil, loadInfo, plan, skipPK)
+		resource, err := suite.loader.admitNativePlan(context.Background(), nil, loadInfo, plan, skipPK, 0)
 		suite.Require().NoError(err)
 		defer resource.Release()
 		suite.EqualValues(1100000, suite.loader.pacer.reserved.MemorySize)
@@ -1569,7 +1569,7 @@ func (suite *SegmentLoaderDetailSuite) TestAdmitPlanWithDeltaLogs() {
 			DiskSize:   20,
 		})
 
-		resource, err := suite.loader.admitNativePlan(context.Background(), nil, loadInfo, plan, skipPK)
+		resource, err := suite.loader.admitNativePlan(context.Background(), nil, loadInfo, plan, skipPK, 0)
 		suite.Require().NoError(err)
 		defer resource.Release()
 		suite.EqualValues(44010, suite.loader.pacer.reserved.MemorySize)

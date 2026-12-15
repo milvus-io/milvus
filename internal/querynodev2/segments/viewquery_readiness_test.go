@@ -101,10 +101,11 @@ func TestLoaderPrepareReadStateAdmissionAndCleanup(t *testing.T) {
 			collection.fieldHints = []int64{100}
 			native := &readinessNativeSegment{}
 			local := &LocalSegment{
-				baseSegment:  baseSegment{loadInfo: atomic.NewPointer(&querypb.SegmentLoadInfo{SegmentID: 10})},
-				fieldIndexes: typeutil.NewConcurrentMap[int64, *IndexedFieldInfo](),
-				ptrLock:      state.NewLoadStateLock(state.LoadStateDataLoaded),
-				csegment:     native,
+				lastDeltaTimestamp: atomic.NewUint64(20),
+				baseSegment:        baseSegment{loadInfo: atomic.NewPointer(&querypb.SegmentLoadInfo{SegmentID: 10})},
+				fieldIndexes:       typeutil.NewConcurrentMap[int64, *IndexedFieldInfo](),
+				ptrLock:            state.NewLoadStateLock(state.LoadStateDataLoaded),
+				csegment:           native,
 			}
 			plan := &segcore.SegmentLoadPlan{NativeLoading: loadresource.SegmentResourceUsage{MemoryBytes: 10}}
 			want := uint64(10)
@@ -122,7 +123,8 @@ func TestLoaderPrepareReadStateAdmissionAndCleanup(t *testing.T) {
 				require.Equal(t, []int64{100}, req.FieldHints)
 				return plan, nil
 			}).Build().UnPatch()
-			delta := mockey.Mock((*segmentLoader).LoadDeltaLogsWithoutResource).To(func(_ *segmentLoader, _ context.Context, s Segment, info *querypb.SegmentLoadInfo) error {
+			delta := mockey.Mock((*segmentLoader).loadDeltalogs).To(func(_ *segmentLoader, _ context.Context, s Segment, info *querypb.SegmentLoadInfo, watermark uint64) error {
+				require.EqualValues(t, 20, watermark)
 				require.Same(t, local, s)
 				require.Equal(t, want, loader.pacer.reserved.MemorySize)
 				if outcome == "delta_error" {
@@ -157,6 +159,7 @@ func TestLoaderPrepareReadStateAdmissionAndCleanup(t *testing.T) {
 			defer prepareParams.UnPatch()
 			info, err := PrepareSegmentLoadInfo(&querypb.SegmentLoadInfo{SegmentID: 10}, collection.Schema())
 			require.NoError(t, err)
+			info.Deltalogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{TimestampTo: 19, MemorySize: 10000}}}}
 			read, err := loader.PrepareReadState(t.Context(), local, nil, info, collection, nil)
 			require.Equal(t, 1, prepareParams.Times())
 			require.Equal(t, outcome != "rejected" && outcome != "delta_error", executed)
@@ -246,26 +249,26 @@ func TestLoaderSingleAdmission(t *testing.T) {
 	plan := &segcore.SegmentLoadPlan{NativeLoading: loadresource.SegmentResourceUsage{MemoryBytes: 10, DiskBytes: 1}}
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, IsPrimaryKey: true}}}
 	for _, mode := range []pkLoadMode{eagerPK, lazyPK, skipPK, reusePK} {
-		a, err := loader.admitNativePlan(t.Context(), schema, info, plan, mode)
+		a, err := loader.admitNativePlan(t.Context(), schema, info, plan, mode, 0)
 		require.NoError(t, err)
 		require.Equal(t, 1, loader.pacer.ledger.active)
 		a.Release()
 		require.Zero(t, loader.pacer.reserved)
 	}
 	zero := &segcore.SegmentLoadPlan{}
-	a, err := loader.admitNativePlan(t.Context(), nil, &querypb.SegmentLoadInfo{}, zero, reusePK)
+	a, err := loader.admitNativePlan(t.Context(), nil, &querypb.SegmentLoadInfo{}, zero, reusePK, 0)
 	require.NoError(t, err)
 	require.Nil(t, a)
 	require.Equal(t, []LoadResource{{MemorySize: 30, DiskSize: 1}, {MemorySize: 16, DiskSize: 1}, {MemorySize: 16, DiskSize: 1}, {MemorySize: 16, DiskSize: 1}}, reserved)
 	zero.DeltaDataExpansionFactor = 5
 	info.Deltalogs[0].Binlogs = []*datapb.Binlog{{LogSize: 4}}
-	a, err = loader.admitNativePlan(t.Context(), schema, info, zero, reusePK)
+	a, err = loader.admitNativePlan(t.Context(), schema, info, zero, reusePK, 0)
 	require.NoError(t, err)
 	require.NotNil(t, a)
 	require.EqualValues(t, 20, loader.pacer.reserved.MemorySize)
 	a.Release()
 	info.Deltalogs[0].Binlogs = append(info.Deltalogs[0].Binlogs, &datapb.Binlog{MemorySize: 3, LogSize: 1})
-	a, err = loader.admitNativePlan(t.Context(), schema, info, zero, skipPK)
+	a, err = loader.admitNativePlan(t.Context(), schema, info, zero, skipPK, 0)
 	require.NoError(t, err)
 	require.NotNil(t, a)
 	require.EqualValues(t, 26, loader.pacer.reserved.MemorySize)
@@ -273,6 +276,6 @@ func TestLoaderSingleAdmission(t *testing.T) {
 	require.Equal(t, reserved, released)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, err = loader.admitNativePlan(ctx, nil, info, zero, reusePK)
+	_, err = loader.admitNativePlan(ctx, nil, info, zero, reusePK, 0)
 	require.ErrorIs(t, err, context.Canceled)
 }

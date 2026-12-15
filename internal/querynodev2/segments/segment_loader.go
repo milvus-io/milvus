@@ -597,7 +597,7 @@ func (loader *segmentLoader) LoadSegment(ctx context.Context,
 	}
 	defer plan.Close()
 	pk := newBasePKMode(schema)
-	reservation, err = loader.admitNativePlan(ctx, schema, loadInfo, plan, pk)
+	reservation, err = loader.admitNativePlan(ctx, schema, loadInfo, plan, pk, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -776,26 +776,27 @@ func readBloomFilter(
 	return pkStats, nil
 }
 
+func deltaWatermark(segment Segment, info *querypb.SegmentLoadInfo) uint64 {
+	if len(info.GetDeltalogs()) == 0 {
+		return 0
+	}
+	return segment.LastDeltaTimestamp()
+}
+
 // loadDeltalogs applies historical deletes under the caller’s resource reservation.
-func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo) error {
+func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo, watermark uint64) error {
 	deltaLogs := loadInfo.GetDeltalogs()
 	ctx, sp := otel.Tracer(typeutil.QueryNodeRole).Start(ctx, fmt.Sprintf("LoadDeltalogs-%d", segment.ID()))
 	defer sp.End()
 	mlog.Debug(ctx, "loading delta...")
 
 	var rowNums int64
-	valid := func(binlog *datapb.Binlog, _ int) bool {
-		// the segment has applied the delta logs, skip it
-		if binlog.GetTimestampTo() > 0 && // this field may be missed in legacy versions
-			binlog.GetTimestampTo() < segment.LastDeltaTimestamp() {
-			return false
+	for _, group := range deltaLogs {
+		for _, log := range group.GetBinlogs() {
+			if loadresource.DeltaLogPending(log, watermark) {
+				rowNums += log.GetEntriesNum()
+			}
 		}
-		return true
-	}
-	for _, deltaLog := range deltaLogs {
-		rowNums += lo.SumBy(lo.Filter(deltaLog.GetBinlogs(), valid), func(binlog *datapb.Binlog) int64 {
-			return binlog.GetEntriesNum()
-		})
 	}
 
 	var metadata deltaStorageMetadata
@@ -885,8 +886,13 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 			if len(sourceDeltalogs) > 0 {
 				storageV3Paths := make([]string, 0)
 				legacyPaths := make([]string, 0)
+				// Manifest files are resolved separately, after admission.
+				sourceWatermark := segment.LastDeltaTimestamp()
 				for _, deltalog := range sourceDeltalogs {
-					for _, binlog := range lo.Filter(deltalog.GetBinlogs(), valid) {
+					for _, binlog := range deltalog.GetBinlogs() {
+						if !loadresource.DeltaLogPending(binlog, sourceWatermark) {
+							continue
+						}
 						if packed.IsMilvusTableStorageV3DeltalogPath(binlog.GetLogPath()) {
 							storageV3Paths = append(storageV3Paths, binlog.GetLogPath())
 						} else {
@@ -958,7 +964,10 @@ func (loader *segmentLoader) loadDeltalogs(ctx context.Context, segment Segment,
 		// V1: delta data referenced by Deltalogs entries
 		paths := make([]string, 0)
 		for _, deltalog := range deltaLogs {
-			for _, binlog := range lo.Filter(deltalog.Binlogs, valid) {
+			for _, binlog := range deltalog.GetBinlogs() {
+				if !loadresource.DeltaLogPending(binlog, watermark) {
+					continue
+				}
 				if p := binlog.GetLogPath(); p != "" {
 					paths = append(paths, p)
 				}
@@ -1049,7 +1058,7 @@ func readExternalFiles(
 }
 
 func (loader *segmentLoader) LoadDeltaLogsWithoutResource(ctx context.Context, segment Segment, loadInfo *querypb.SegmentLoadInfo) error {
-	return loader.loadDeltalogs(ctx, segment, loadInfo)
+	return loader.loadDeltalogs(ctx, segment, loadInfo, deltaWatermark(segment, loadInfo))
 }
 
 func createStorageConfig() *indexpb.StorageConfig {
@@ -1372,7 +1381,7 @@ func newBasePKMode(schema *schemapb.CollectionSchema) pkLoadMode {
 }
 
 // admitNativePlan admits the native plan and companion work as a single peak.
-func (loader *segmentLoader) admitNativePlan(ctx context.Context, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, plan *segcore.SegmentLoadPlan, pk pkLoadMode) (LoadResourceReservation, error) {
+func (loader *segmentLoader) admitNativePlan(ctx context.Context, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, plan *segcore.SegmentLoadPlan, pk pkLoadMode, watermark uint64) (LoadResourceReservation, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1382,7 +1391,7 @@ func (loader *segmentLoader) admitNativePlan(ctx context.Context, schema *schema
 	}
 	var extra uint64
 	if pk == reusePK {
-		extra = loadresource.EstimateDeltaLoadingBytes(schema, info, plan.DeltaDataExpansionFactor)
+		extra = loadresource.EstimateDeltaLoadingBytesSince(schema, info, plan.DeltaDataExpansionFactor, watermark)
 	} else {
 		var pkPeak *uint64
 		if pk == eagerPK {
@@ -1444,7 +1453,18 @@ func (loader *segmentLoader) PrepareReadState(ctx context.Context, segment *Loca
 		if loadPK != nil {
 			pk = newBasePKMode(collection.Schema())
 		}
-		reservation, err = loader.admitNativePlan(ctx, collection.Schema(), prepared, plan, pk)
+		// Reuse one watermark for admission, allocation and explicit downloads.
+		watermark := deltaWatermark(segment, prepared)
+		// Ordinary manifests read all paths even when explicit stats are present.
+		// Only real-PK Milvus tables prefer explicit files over their manifest.
+		explicitWatermark := watermark
+		if watermark != 0 && prepared.GetManifestPath() != "" {
+			metadata := segment.sealedMetadata
+			if metadata == nil || !metadata.delta.milvusTableRealPK {
+				explicitWatermark = 0
+			}
+		}
+		reservation, err = loader.admitNativePlan(ctx, collection.Schema(), prepared, plan, pk, explicitWatermark)
 		if err != nil {
 			return err
 		}
@@ -1453,7 +1473,7 @@ func (loader *segmentLoader) PrepareReadState(ctx context.Context, segment *Loca
 				return err
 			}
 		}
-		if err := loader.LoadDeltaLogsWithoutResource(ctx, segment, prepared); err != nil {
+		if err := loader.loadDeltalogs(ctx, segment, prepared, watermark); err != nil {
 			return err
 		}
 		return plan.Execute(ctx)

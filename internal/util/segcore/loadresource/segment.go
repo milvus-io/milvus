@@ -179,7 +179,7 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 	estimate := core.GetSegments()[0]
 	inevictable := SegmentResourceUsage{MemoryBytes: estimate.GetTimestampMemoryBytes()}
 	evictable := SegmentResourceUsage{MemoryBytes: estimate.GetFinalMemoryBytes(), DiskBytes: estimate.GetFinalDiskBytes()}
-	inevictable.MemoryBytes = addPreparedLoadBytes(inevictable.MemoryBytes, estimateDeltaBytes(schema, loadInfo, options.DeltaDataExpansionFactor, 1))
+	inevictable.MemoryBytes = addPreparedLoadBytes(inevictable.MemoryBytes, estimateDeltaBytes(schema, loadInfo, options.DeltaDataExpansionFactor, 1, 0))
 	for _, fieldBinlog := range loadInfo.GetStatslogs() {
 		inevictable.MemoryBytes = addPreparedLoadBytes(inevictable.MemoryBytes, uint64(fieldBinlogMemorySize(fieldBinlog)))
 	}
@@ -277,16 +277,30 @@ func EstimateAncillaryLoadingResource(schema *schemapb.CollectionSchema, loadInf
 // EstimateDeltaLoadingBytes excludes PK stats already held by a reusable base.
 func EstimateDeltaLoadingBytes(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, deltaFactor float64) uint64 {
 	// Go and C++ delete buffers coexist only during loading.
-	return estimateDeltaBytes(schema, loadInfo, deltaFactor, 2)
+	return EstimateDeltaLoadingBytesSince(schema, loadInfo, deltaFactor, 0)
 }
 
-func estimateDeltaBytes(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, deltaFactor, decodedCopies float64) uint64 {
+// DeltaLogPending matches the execution rule. Zero means the upper bound is unknown.
+func DeltaLogPending(log *datapb.Binlog, watermark uint64) bool {
+	return log.GetTimestampTo() == 0 || log.GetTimestampTo() >= watermark
+}
+
+// EstimateDeltaLoadingBytesSince filters explicit files only. A manifest
+// aggregate has no per-file timestamps and must still cover the full manifest.
+func EstimateDeltaLoadingBytesSince(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, deltaFactor float64, watermark uint64) uint64 {
+	return estimateDeltaBytes(schema, loadInfo, deltaFactor, 2, watermark)
+}
+
+func estimateDeltaBytes(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, deltaFactor, decodedCopies float64, watermark uint64) uint64 {
 	if deltaFactor <= 0 {
 		deltaFactor = 1
 	}
 	var total uint64
 	for _, group := range loadInfo.GetDeltalogs() {
 		for _, log := range group.GetBinlogs() {
+			if !DeltaLogPending(log, watermark) {
+				continue
+			}
 			size := log.GetMemorySize()
 			factor := decodedCopies
 			// Older files can omit the decoded size, even in a mixed group.
