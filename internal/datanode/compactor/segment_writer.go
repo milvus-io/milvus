@@ -305,11 +305,7 @@ func (w *MultiSegmentWriter) writeBatch(r storage.Record, onWritten func(segment
 		if room := w.segmentMaxRows - w.currentRows; w.segmentMaxRows > 0 && room > 0 && int64(end-start) > room {
 			end = start + int(room)
 		}
-		if start == 0 && end == r.Len() {
-			if err := w.writeRecord(r); err != nil {
-				return err
-			}
-		} else if err := w.writeSlice(r, start, end); err != nil {
+		if err := w.writeRange(r, start, end); err != nil {
 			return err
 		}
 		w.currentRows += int64(end - start)
@@ -323,19 +319,17 @@ func (w *MultiSegmentWriter) writeBatch(r storage.Record, onWritten func(segment
 	}
 }
 
-// writeSlice writes rows [start, end) of r to the current segment.
-func (w *MultiSegmentWriter) writeSlice(r storage.Record, start, end int) error {
-	rb := storage.NewRecordBuilder(w.schema)
-	defer rb.Release()
-	if err := rb.Append(r, start, end); err != nil {
-		return err
+// writeRange counts LOB references in the same record the writer accepts.
+func (w *MultiSegmentWriter) writeRange(r storage.Record, start, end int) error {
+	if start != 0 || end != r.Len() {
+		rb := storage.NewRecordBuilder(w.schema)
+		defer rb.Release()
+		if err := rb.Append(r, start, end); err != nil {
+			return err
+		}
+		r = rb.Build()
+		defer r.Release()
 	}
-	slice := rb.Build()
-	defer slice.Release()
-	return w.writeRecord(slice)
-}
-
-func (w *MultiSegmentWriter) writeRecord(r storage.Record) error {
 	if err := w.writer.Write(r); err != nil {
 		return err
 	}

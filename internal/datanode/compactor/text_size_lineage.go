@@ -91,6 +91,14 @@ func newTextSizeLineage(schema *schemapb.CollectionSchema, lob *compaction.LOBCo
 	return l
 }
 
+// recordRead includes deleted and expired rows so a partial source cannot
+// contribute its entire payload to an output.
+func (l *textSizeLineage) recordRead(source, rows int) {
+	if l != nil {
+		l.sources[source].read += int64(rows)
+	}
+}
+
 // recordRange accounts for rows from one source written to one output.
 func (l *textSizeLineage) recordRange(outputID int64, source int, r storage.Record, start, end int) {
 	if end == start {

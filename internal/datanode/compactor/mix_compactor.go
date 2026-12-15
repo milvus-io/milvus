@@ -338,7 +338,6 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 		}
 	}
 	hasTTLField := t.ttlFieldID >= common.StartOfUserFieldID
-	var totalRowsRead int64
 
 	for {
 		var r storage.Record
@@ -360,7 +359,7 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 			return
 		}
 
-		totalRowsRead += int64(r.Len())
+		lineage.recordRead(source, r.Len())
 
 		var (
 			pkArray = r.Column(pkField.FieldID)
@@ -454,9 +453,6 @@ func (t *mixCompactionTask) writeSegment(ctx context.Context,
 		cleanupMaterializedRecord(r)
 	}
 
-	if lineage != nil {
-		lineage.sources[source].read = totalRowsRead
-	}
 	deltalogDeleteEntriesCount := len(delta)
 	deletedRowCount = int64(entityFilter.GetDeletedCount())
 	expiredRowCount = int64(entityFilter.GetExpiredCount())

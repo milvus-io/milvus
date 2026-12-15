@@ -537,12 +537,8 @@ func CollectLobFilesFromManifests(
 	return result, nil
 }
 
-// WriteLobFilesToManifest writes merged LOB files to the output segment manifest.
-// this is called after compaction completes for REUSE_ALL TEXT fields.
-// manifestPath: the output segment's manifest path (JSON format with basePath and version)
-// lobFiles: the merged LOB files to write
-// storageConfig: storage configuration
-// returns the new manifestPath with updated version after commit
+// WriteLobFilesToManifest registers reused LOB files for one output segment
+// and returns its updated manifest path.
 func WriteLobFilesToManifest(
 	manifestPath string,
 	lobFiles []packed.LobFileInfo,
