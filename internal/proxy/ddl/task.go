@@ -3303,6 +3303,9 @@ func fieldIndexIDByField(infos []*indexpb.IndexInfo) map[int64]int64 {
 		if visible, _ := common.IsIndexVisible(index.GetIndexParams()...); !visible {
 			continue
 		}
+		if !indexparamcheck.IsBuiltPerSegment(common.GetIndexType(index.GetIndexParams())) {
+			continue
+		}
 		fid := index.GetFieldID()
 		if cur, ok := fieldIndexIDs[fid]; !ok || index.GetIndexID() < cur {
 			fieldIndexIDs[fid] = index.GetIndexID()
