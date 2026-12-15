@@ -19,6 +19,7 @@ package pkindex
 import (
 	"context"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 
@@ -30,18 +31,29 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+// IndexSpec describes one primary key index on a vchannel.
+type IndexSpec struct {
+	VChannel       string
+	CollectionID   int64
+	IndexID        int64
+	PKDataType     schemapb.DataType
+	EnableTimeTick uint64
+}
+
 // Index is the primary key index of one vchannel on a streaming node. It owns
 // the engine, the write path decider on top of it, the local SST store, and
 // the handover state of the vchannel.
 type Index struct {
-	ch           *PChannelIndexManager
-	vchannel     string
-	collectionID int64
-	pkDataType   schemapb.DataType
-	eng          *engine.Engine
-	decider      dedup.Decider
-	sstStore     *sstStore
-	logger       *mlog.Logger
+	ch             *PChannelIndexManager
+	vchannel       string
+	collectionID   int64
+	indexID        int64
+	pkDataType     schemapb.DataType
+	enableTimeTick uint64
+	eng            *engine.Engine
+	decider        dedup.Decider
+	sstStore       *sstStore
+	logger         *mlog.Logger
 
 	// ctx is canceled when the Index closes.
 	ctx      context.Context
@@ -54,6 +66,9 @@ type Index struct {
 	readyOnce sync.Once
 
 	lastCommitted atomic.Uint64
+	// resetTT is the time tick of the latest TruncateCollection reset applied
+	// to this Index, 0 when none.
+	resetTT atomic.Uint64
 	// dirtyFlag is set by every successful engine write and cleared right
 	// before a handover rotates.
 	dirtyFlag atomic.Bool
@@ -63,10 +78,10 @@ type Index struct {
 	// schedule holds the handover driver bookkeeping for this Index.
 	schedule handoverSchedule
 
-	// recoveredMu guards recovered, the manifest of the vchannel at the open,
-	// set by setCommitted and installed by install. Nil when the vchannel had none.
-	recoveredMu sync.Mutex
-	recovered   *ManifestView
+	// recovered is the manifest of the vchannel at the open, set by
+	// setCommitted, installed by install, and cleared by Reset. Guarded by
+	// sstStore.mu. Nil when the vchannel had none.
+	recovered *ManifestView
 
 	// failWrites, when set, makes every engine write of Apply fail with it.
 	// Only the tests set it.
@@ -86,10 +101,10 @@ type Index struct {
 // is kept: the install of the committed table set checks each file against the
 // manifest and downloads what is missing or differs, so a restart does not
 // download the tables it already has.
-func openIndex(ctx context.Context, ch *PChannelIndexManager, vchannel string, collectionID int64, pkDataType schemapb.DataType) (*Index, error) {
+func openIndex(ctx context.Context, ch *PChannelIndexManager, spec IndexSpec) (*Index, error) {
 	cfg := ch.m.cfg
 	params := cfg.Params()
-	dir := indexDir(cfg.Root, vchannel)
+	dir := indexDir(cfg.Root, spec.VChannel, spec.IndexID)
 	// engine.Destroy removes the engine dir, so the local SSTs live outside it.
 	engineDir := filepath.Join(dir, "engine")
 	sstDir := filepath.Join(dir, "sst")
@@ -99,11 +114,11 @@ func openIndex(ctx context.Context, ch *PChannelIndexManager, vchannel string, c
 	}
 	if wiped {
 		ch.logger.Info(ctx, "removed the local primary key index engine from before this open, the index starts empty",
-			mlog.FieldVChannel(vchannel))
+			mlog.FieldVChannel(spec.VChannel), mlog.FieldIndexID(spec.IndexID))
 	}
 	eng, err := engine.Open(ctx, engine.Config{
 		Dir:          engineDir,
-		VChannel:     vchannel,
+		VChannel:     spec.VChannel,
 		Shared:       cfg.Shared,
 		AllocID:      cfg.AllocID,
 		MemTableSize: params.MemTableSize,
@@ -112,32 +127,44 @@ func openIndex(ctx context.Context, ch *PChannelIndexManager, vchannel string, c
 		return nil, err
 	}
 	idxCtx, cancel := context.WithCancel(ch.ctx)
-	logger := ch.logger.With(mlog.FieldVChannel(vchannel), mlog.FieldCollectionID(collectionID))
-	sstBasePath := pkroot.SSTBasePath(cfg.StorageRootPath, collectionID, vchannel)
+	logger := ch.logger.With(
+		mlog.FieldVChannel(spec.VChannel),
+		mlog.FieldCollectionID(spec.CollectionID),
+		mlog.FieldIndexID(spec.IndexID),
+	)
+	sstBasePath := pkroot.SSTBasePath(cfg.StorageRootPath, spec.CollectionID, spec.IndexID, spec.VChannel)
 	idx := &Index{
-		ch:           ch,
-		vchannel:     vchannel,
-		collectionID: collectionID,
-		pkDataType:   pkDataType,
-		eng:          eng,
-		sstStore:     newSSTStore(sstDir, sstBasePath, cfg.Store, logger),
-		logger:       logger,
-		ctx:          idxCtx,
-		cancel:       cancel,
-		lifetime:     typeutil.NewLifetime(),
-		ready:        make(chan struct{}),
-		schedule:     handoverSchedule{backoff: ch.newBackoff()},
+		ch:             ch,
+		vchannel:       spec.VChannel,
+		collectionID:   spec.CollectionID,
+		indexID:        spec.IndexID,
+		pkDataType:     spec.PKDataType,
+		enableTimeTick: spec.EnableTimeTick,
+		eng:            eng,
+		sstStore:       newSSTStore(sstDir, sstBasePath, cfg.Store, logger),
+		logger:         logger,
+		ctx:            idxCtx,
+		cancel:         cancel,
+		lifetime:       typeutil.NewLifetime(),
+		ready:          make(chan struct{}),
+		schedule:       handoverSchedule{backoff: ch.newBackoff()},
 	}
 	// The decider only reads the engine; the observe of the WAL recovery writes
 	// it through Apply.
-	idx.decider = dedup.New(vchannel, eng, dedup.Config{Ready: idx.ready})
+	idx.decider = dedup.New(spec.VChannel, eng, dedup.Config{Ready: idx.ready})
 	return idx, nil
 }
 
-// indexDir is the local directory of the Index of a vchannel under root. It
-// holds the engine directory and the sst directory.
-func indexDir(root, vchannel string) string {
+// vchannelDir is the local directory holding all primary key indexes of a
+// vchannel under root.
+func vchannelDir(root, vchannel string) string {
 	return filepath.Join(root, vchannel)
+}
+
+// indexDir is the local directory of one Index of a vchannel under root. It
+// holds the engine directory and the sst directory.
+func indexDir(root, vchannel string, indexID int64) string {
+	return filepath.Join(vchannelDir(root, vchannel), strconv.FormatInt(indexID, 10))
 }
 
 // VChannel returns the vchannel of the Index.
@@ -145,6 +172,15 @@ func (idx *Index) VChannel() string { return idx.vchannel }
 
 // CollectionID returns the collection of the Index.
 func (idx *Index) CollectionID() int64 { return idx.collectionID }
+
+// IndexID returns the index ID of the Index.
+func (idx *Index) IndexID() int64 { return idx.indexID }
+
+// PKDataType returns the primary key data type of the Index.
+func (idx *Index) PKDataType() schemapb.DataType { return idx.pkDataType }
+
+// EnableTimeTick returns the time tick of the CreateIndex that enabled the Index.
+func (idx *Index) EnableTimeTick() uint64 { return idx.enableTimeTick }
 
 // Decider returns the write path decider of the vchannel. The WAL interceptor
 // decides every write through it.
@@ -218,10 +254,14 @@ func (idx *Index) markDirty() bool {
 	return idx.dirtyFlag.CompareAndSwap(false, true)
 }
 
-// dirty reports whether the Index has writes that are not committed: writes
-// since the last rotate, frozen generations, or a pending handover.
+// dirty reports whether the Index has writes or a truncate reset that are not
+// committed: writes since the last rotate, frozen generations, a pending
+// handover, or an uncommitted reset.
 func (idx *Index) dirty() bool {
-	return idx.dirtyFlag.Load() || idx.pending.Load() != nil || len(idx.eng.FrozenGenerations()) > 0
+	return idx.dirtyFlag.Load() ||
+		idx.pending.Load() != nil ||
+		len(idx.eng.FrozenGenerations()) > 0 ||
+		idx.resetTT.Load() > idx.LastCommittedTimeTick()
 }
 
 // hasPending reports whether a prepared handover waits for its commit.

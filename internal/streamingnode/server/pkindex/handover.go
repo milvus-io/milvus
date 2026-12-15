@@ -93,6 +93,9 @@ type pendingHandover struct {
 	// uploadedAt is when the last complete upload of the tables started. It
 	// is zero until the tables are uploaded once.
 	uploadedAt time.Time
+	// epoch is the reset epoch of the Index at the prepare. A Reset after it
+	// makes the commit drop its result.
+	epoch uint64
 }
 
 // Handover runs one handover step under the lifetime of the Index: it prepares
@@ -148,33 +151,52 @@ func (idx *Index) handover(ctx context.Context) (bool, error) {
 			return false, err
 		}
 	}
+	if p != nil && idx.resetSince(p.epoch) {
+		idx.pending.CompareAndSwap(p, nil)
+		return false, nil
+	}
 	if p.request == nil {
 		// Nothing to publish: the generations hold no write, so covered is
 		// committed as soon as they retire. One call for all generations,
 		// the engine retires only the oldest ones as a whole. A failed drop
 		// must not be retried, the next engine open cleans up.
 		dropErr := idx.eng.DropFrozen(ctx, p.gens...)
+		if idx.resetSince(p.epoch) {
+			idx.pending.CompareAndSwap(p, nil)
+			return false, nil
+		}
 		idx.lastCommitted.Store(p.covered)
-		idx.pending.Store(nil)
+		idx.pending.CompareAndSwap(p, nil)
 		if dropErr != nil {
 			idx.logger.Warn(ctx, "failed to drop empty frozen generations", mlog.Err(dropErr))
 		}
 		return true, nil
 	}
 	// Keep the pending request on every failure below: a retry must send
-	// the same request, except after ErrSSTReclaimed.
+	// the same request, except after ErrSSTReclaimed or a concurrent Reset.
 	for reallocated := false; ; reallocated = true {
+		if idx.resetSince(p.epoch) {
+			idx.pending.CompareAndSwap(p, nil)
+			return false, nil
+		}
 		next, err := idx.upload(ctx, p)
 		if err != nil {
 			return false, err
 		}
 		if next != p {
-			p = next
-			idx.pending.Store(p)
+			if idx.pending.CompareAndSwap(p, next) {
+				p = next
+			} else if idx.resetSince(p.epoch) {
+				return false, nil
+			}
 		}
 		err = idx.commit(ctx, p)
 		if err == nil {
 			break
+		}
+		if errors.Is(err, errResetDuringCommit) {
+			idx.pending.CompareAndSwap(p, nil)
+			return false, nil
 		}
 		if !errors.Is(err, ErrSSTReclaimed) {
 			return false, err
@@ -190,14 +212,17 @@ func (idx *Index) handover(ctx context.Context) (bool, error) {
 			return false, rerr
 		}
 		oldLocal := p.local
+		if !idx.pending.CompareAndSwap(p, next) && idx.resetSince(p.epoch) {
+			idx.sstStore.removeLinks(ctx, next.local)
+			return false, nil
+		}
 		p = next
-		idx.pending.Store(p)
 		idx.sstStore.removeLinks(ctx, oldLocal)
 		if reallocated {
 			return false, err
 		}
 	}
-	idx.pending.Store(nil)
+	idx.pending.CompareAndSwap(p, nil)
 	idx.logger.Debug(ctx, "primary key index handover committed",
 		mlog.Uint64("checkpointTimeTick", p.covered), mlog.Int("ssts", len(p.request.AddSSTs)))
 	return true, nil
@@ -217,7 +242,14 @@ func (idx *Index) handover(ctx context.Context) (bool, error) {
 // past the last commit.
 func (idx *Index) prepare(ctx context.Context) (*pendingHandover, error) {
 	p := idx.pending.Load()
+	if p != nil && idx.resetSince(p.epoch) {
+		idx.pending.CompareAndSwap(p, nil)
+		p = nil
+	}
 	var start time.Time
+	var epoch uint64
+	var resetTT uint64
+	var reset bool
 	if p == nil {
 		// Read lastObserved before the rotate: the frozen generations then hold
 		// every change with tt <= covered. The changes above covered that the
@@ -230,21 +262,36 @@ func (idx *Index) prepare(ctx context.Context) (*pendingHandover, error) {
 		if covered <= idx.LastCommittedTimeTick() {
 			return nil, nil
 		}
+		// A reset commits with a checkpoint at or above its time tick, so wait
+		// until the observe passes it.
+		epoch = idx.resetEpoch()
+		resetTT = idx.resetTT.Load()
+		reset = resetTT > idx.LastCommittedTimeTick()
+		if reset && covered < resetTT {
+			return nil, nil
+		}
 		start = time.Now()
 		defer func() { observeHandoverDuration(stagePrepare, start) }()
 		if _, err := idx.eng.RotateGeneration(ctx); err != nil {
 			return nil, wrapStageErr(stagePrepare, err)
 		}
+		if idx.resetSince(epoch) {
+			return nil, nil
+		}
 		// Newest first, with any generations left from earlier handovers.
 		p = &pendingHandover{
 			gens:    idx.eng.FrozenGenerations(),
 			covered: covered,
+			epoch:   epoch,
 		}
 		idx.pending.Store(p)
 	} else {
 		if p.staged {
 			return p, nil
 		}
+		epoch = p.epoch
+		resetTT = idx.resetTT.Load()
+		reset = resetTT > idx.LastCommittedTimeTick()
 		start = time.Now()
 		defer func() { observeHandoverDuration(stagePrepare, start) }()
 	}
@@ -254,6 +301,10 @@ func (idx *Index) prepare(ctx context.Context) (*pendingHandover, error) {
 	for _, g := range p.gens {
 		staged, err := idx.eng.StageFrozen(ctx, g)
 		if err != nil {
+			if errors.Is(err, engine.ErrNotFrozen) && idx.resetSince(epoch) {
+				idx.pending.CompareAndSwap(p, nil)
+				return nil, nil
+			}
 			return nil, wrapStageErr(stagePrepare, err)
 		}
 		for _, s := range staged {
@@ -271,17 +322,33 @@ func (idx *Index) prepare(ctx context.Context) (*pendingHandover, error) {
 		staged:  true,
 		local:   local,
 		covered: p.covered,
+		epoch:   epoch,
 	}
-	if len(refs) > 0 {
+	// A reset that is not committed needs a request even without tables, so
+	// that the manifest forgets the tables before it.
+	if len(refs) > 0 || reset {
 		next.request = &FlushArgs{
 			CollectionID:       idx.collectionID,
+			IndexID:            idx.indexID,
 			VChannel:           idx.vchannel,
 			PChannelTerm:       idx.ch.info.Term,
 			AddSSTs:            refs,
 			CheckpointTimeTick: p.covered,
 		}
+		if reset {
+			next.request.ResetTimeTick = resetTT
+		}
 	}
-	idx.pending.Store(next)
+	idx.sstStore.mu.Lock()
+	stale := idx.sstStore.resetEpoch != epoch
+	if !stale {
+		idx.pending.CompareAndSwap(p, next)
+	}
+	idx.sstStore.mu.Unlock()
+	if stale {
+		idx.pending.CompareAndSwap(p, nil)
+		return nil, nil
+	}
 	return next, nil
 }
 
@@ -358,6 +425,7 @@ func (idx *Index) reallocateSSTIDs(ctx context.Context, p *pendingHandover) (*pe
 		local:   local,
 		request: &request,
 		covered: p.covered,
+		epoch:   p.epoch,
 	}
 	ok = true
 	idx.logger.Info(ctx, "primary key index handover reallocated SST IDs after ErrSSTReclaimed",
@@ -381,12 +449,18 @@ func (idx *Index) reallocateSSTIDs(ctx context.Context, p *pendingHandover) (*pe
 // commit does not read lastObserved again and does not rotate. Only one
 // prepare, upload or commit of one Index runs at a time.
 func (idx *Index) commit(ctx context.Context, p *pendingHandover) error {
+	if idx.resetSince(p.epoch) {
+		return errResetDuringCommit
+	}
 	before := idx.sstStore.version()
 	commitStart := time.Now()
 	m, err := idx.ch.m.cfg.Committer.CommitFlush(ctx, *p.request)
 	observeHandoverDuration(stageCommit, commitStart)
 	if err != nil {
 		return wrapStageErr(stageCommit, err)
+	}
+	if idx.resetSince(p.epoch) {
+		return errResetDuringCommit
 	}
 	if m.Version <= 0 || m.Version < before || m.CheckpointTimeTick < p.covered {
 		return wrapStageErr(stageCommit, errors.Wrapf(ErrRejected, "vchannel %s: the manifest after the flush has version %d and checkpoint %d, want at least version %d and checkpoint %d",
@@ -397,9 +471,12 @@ func (idx *Index) commit(ctx context.Context, p *pendingHandover) error {
 			idx.vchannel, m.SSTBasePath, idx.sstStore.sstBasePath))
 	}
 	installStart := time.Now()
-	err = idx.sstStore.installIfNewer(ctx, idx.eng, m, p.local, p.gens...)
+	err = idx.sstStore.installIfNewer(ctx, idx.eng, m, p.local, installGuard{checkEpoch: true, epoch: p.epoch}, p.gens...)
 	observeHandoverDuration(stageInstall, installStart)
 	if err != nil {
+		if errors.Is(err, errResetDuringCommit) {
+			return errResetDuringCommit
+		}
 		return wrapStageErr(stageInstall, err)
 	}
 	idx.lastCommitted.Store(p.covered)
