@@ -822,12 +822,12 @@ queryNode:
   indexOffsetCacheEnabled: false # enable index offset cache for some scalar indexes, now is just for bitmap index, enable this param can improve performance for retrieving raw data from index
   scheduler:
     unsolvedQueueSize: 1024 # Maximum pending legacy requests or concurrent Phase 2 QueryView RPCs per worker. Nonpositive disables the limit.
-    # QueryView assigns this share of the remaining RPC time to initial queueing.
-    # Refuse new work if sustained wait exceeds half its budget. The first primary claim ends the budget.
-    # A nonpositive ratio disables both wait checks. RPC deadlines and capacity limits still apply.
+    # Share of the remaining RPC deadline allocated to initial QueryView queueing.
+    # A sustained wait above half this budget rejects new submissions. The first primary claim ends the budget.
+    # A nonpositive ratio disables both queue wait checks. RPC deadlines and capacity limits still apply.
     maxQueueWaitRatio: 0.15
     maxQueueWait: 1s # The longest a read task may wait in the queue when maxQueueWaitRatio is positive, whatever its deadline, and what a task without a deadline may wait. It supports duration strings such as 500ms and 1s. A bare number is interpreted as milliseconds.
-    queueWaitSustainWindow: 100ms # Minimum wait to first dispatch over this window and the current queue head, per resource class. Zero uses only the head. Bare numbers are milliseconds.
+    queueWaitSustainWindow: 100ms # Window for the minimum time to first dispatch per resource class. Zero checks only the current queue head. Bare numbers are milliseconds.
     maxReadConcurrentRatio: 1 # Deprecated as a separate QueryView concurrency limit. This ratio still sets the legacy read concurrency used to size the search execution pools.
     cpuRatio: 10 # ratio used to estimate read task cpu usage.
     maxTimestampLag: 86400
