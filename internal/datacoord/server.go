@@ -174,7 +174,7 @@ type Server struct {
 	notifyIndexChan     chan UniqueID
 	notifyStatsChan     chan UniqueID
 	pkIndexCompensateCh chan UniqueID
-	factory         dependency.Factory
+	factory             dependency.Factory
 
 	session          sessionutil.SessionInterface
 	icSession        sessionutil.SessionInterface
