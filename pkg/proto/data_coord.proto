@@ -895,6 +895,10 @@ message CompactionSegmentBinlogs {
   uint64 commit_timestamp = 14;
   // A full input-column total can follow the rows into one output on TEXT reuse.
   FieldLogicalSizes field_logical_sizes = 15;
+  // Whether a pk_indexed input requires a rebuild is carried by the
+  // plan-level directive CompactionPlan.pk_index_type (the input itself
+  // carries no index meta; DataCoord reads the strategy from segment index
+  // meta and issues one directive per plan).
 }
 
 message CompactionPlan {
@@ -923,6 +927,15 @@ message CompactionPlan {
   IDRange pre_allocated_logIDs = 21;
   string json_params = 22;
   int32 current_scalar_index_version = 23;
+  // build_pk_index is the DataCoord -> DataNode plan-level directive for this
+  // compaction's output segments: whether to build the segment-local PK lookup
+  // index for pk_indexed outputs. The implementation is fixed to the in-repo
+  // STL_SORT scalar index (ASCENDING_SORT); false (the zero value) means "do
+  // not build": the output is data_sorted or carries no lookup index. DataNode
+  // has no catalog access and cannot infer the collection's PK index type from
+  // segment index meta, so this is the only channel by which it learns the
+  // strategy for a pk_indexed output.
+  bool build_pk_index = 24;
   repeated common.KeyValuePair plugin_context = 29;
   repeated internal.FileResourceInfo file_resources = 30;
   repeated schema.FunctionSchema functions = 31;
