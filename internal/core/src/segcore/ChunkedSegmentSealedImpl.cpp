@@ -9055,38 +9055,41 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupActions(
         collect_vortex_groups(column_groups_to_lazyreplace, false, true);
     }
 
-    const auto struct_projections =
-        schema_snapshot->GetOrdinaryStructProjections(
-            schema_snapshot->get_field_ids());
-    for (const auto& [cg_index, task] : vortex_group_tasks) {
-        std::vector<FieldId> all_fields;
-        std::unordered_set<FieldId> seen_field_ids;
-        for (const auto& column : column_groups->at(cg_index)->columns) {
-            const auto projection = struct_projections.find(column);
-            if (projection == struct_projections.end() &&
-                schema_snapshot->IsOrdinaryExternalStruct(column)) {
-                continue;
-            }
-            const auto fields =
-                projection != struct_projections.end()
-                    ? projection->second.child_field_ids
-                    : schema_snapshot->ResolveColumnFieldIds(column);
-            for (const auto field_id : fields) {
-                if (schema_snapshot->has_field(field_id) &&
-                    seen_field_ids.emplace(field_id).second) {
-                    all_fields.emplace_back(field_id);
+    if (!vortex_group_tasks.empty()) {
+        const auto struct_projections =
+            schema_snapshot->GetOrdinaryStructProjections(
+                schema_snapshot->get_field_ids());
+        for (const auto& [cg_index, task] : vortex_group_tasks) {
+            std::vector<FieldId> all_fields;
+            std::unordered_set<FieldId> seen_field_ids;
+            for (const auto& column : column_groups->at(cg_index)->columns) {
+                const auto projection = struct_projections.find(column);
+                if (projection == struct_projections.end() &&
+                    schema_snapshot->IsOrdinaryExternalStruct(column)) {
+                    continue;
+                }
+                const auto fields =
+                    projection != struct_projections.end()
+                        ? projection->second.child_field_ids
+                        : schema_snapshot->ResolveColumnFieldIds(column);
+                for (const auto field_id : fields) {
+                    if (schema_snapshot->has_field(field_id) &&
+                        seen_field_ids.emplace(field_id).second) {
+                        all_fields.emplace_back(field_id);
+                    }
                 }
             }
+            if (all_fields.empty()) {
+                continue;
+            }
+            auto& target =
+                task.is_replace
+                    ? (task.eager_load ? column_groups_to_replace
+                                       : column_groups_to_lazyreplace)
+                    : (task.eager_load ? column_groups_to_load
+                                       : column_groups_to_lazyload);
+            target.emplace_back(cg_index, std::move(all_fields));
         }
-        if (all_fields.empty()) {
-            continue;
-        }
-        auto& target = task.is_replace
-                           ? (task.eager_load ? column_groups_to_replace
-                                              : column_groups_to_lazyreplace)
-                           : (task.eager_load ? column_groups_to_load
-                                              : column_groups_to_lazyload);
-        target.emplace_back(cg_index, std::move(all_fields));
     }
 
     diff.column_group_formats = std::move(local_formats);
