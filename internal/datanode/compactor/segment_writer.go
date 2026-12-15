@@ -285,6 +285,12 @@ func (w *MultiSegmentWriter) GetCompactionSegments() []*datapb.CompactionSegment
 }
 
 func (w *MultiSegmentWriter) Write(r storage.Record) error {
+	return w.writeBatch(r, nil)
+}
+
+// writeBatch reports each successfully written range [start, end) in the
+// original batch before the writer can rotate to another output segment.
+func (w *MultiSegmentWriter) writeBatch(r storage.Record, onWritten func(segmentID int64, start, end int)) error {
 	// A record is a whole batch, which for narrow rows is hundreds of
 	// thousands of rows. Under a row cap the batch that crosses the cap is
 	// split, so that a segment ends at segmentMaxRows rows and not one batch
@@ -307,6 +313,9 @@ func (w *MultiSegmentWriter) Write(r storage.Record) error {
 			return err
 		}
 		w.currentRows += int64(end - start)
+		if onWritten != nil {
+			onWritten(w.currentSegmentID, start, end)
+		}
 		if end >= r.Len() {
 			return nil
 		}

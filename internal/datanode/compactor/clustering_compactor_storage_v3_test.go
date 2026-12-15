@@ -560,35 +560,31 @@ func genTextLOBCompactionSchema() *schemapb.CollectionSchema {
 	}
 }
 
-// The merge seeds its readers in [1000, 9] order but emits [9, 1000]. Each
-// source is complete in one distinct output. Its own body total must follow
-// its emitted row even though both external references occupy the same bytes.
-func (s *MixCompactionTaskStorageV3Suite) TestMergeSortRoutesReusedTextToActualOutputs() {
-	paramtable.Get().Save(paramtable.Get().DataNodeCfg.TextInlineThreshold.Key, "1")
-	defer paramtable.Get().Reset(paramtable.Get().DataNodeCfg.TextInlineThreshold.Key)
-	schema := genTextLOBCompactionSchema()
-	s.meta.Schema = schema
+type textMixSource struct {
+	id   int64
+	rows int
+}
+
+func (s *MixCompactionTaskStorageV3Suite) compactReusedText(sorted bool, batchSize uint64, sources ...textMixSource) []*datapb.CompactionSegment {
+	s.T().Helper()
+	key := paramtable.Get().DataNodeCfg.TextInlineThreshold.Key
+	paramtable.Get().Save(key, "1")
+	defer paramtable.Get().Reset(key)
+	s.meta.Schema = genTextLOBCompactionSchema()
 	plan := s.task.plan
-	plan.Schema, plan.SegmentBinlogs, plan.TotalRows, plan.MaxSize = schema, nil, 2, 1
+	plan.Schema, plan.SegmentBinlogs = s.meta.Schema, nil
 	s.task.sortByFieldIDs = []int64{Int64Field}
 	s.task.compactionParams = compaction.GenParams()
-	s.task.compactionParams.UseMergeSort, s.task.compactionParams.BinLogMaxSize = true, 1
+	s.task.compactionParams.UseMergeSort, s.task.compactionParams.BinLogMaxSize = sorted, batchSize
 	alloc := allocator.NewLocalAllocator(7777777, math.MaxInt64)
-	expected := make(map[int64]uint64)
-	sourceFiles := make(map[int64][]packed.LobFileInfo)
-	for _, id := range []int64{1000, 9} {
-		_, _, _, _, manifest, _, stats, err := s.initTextLOBStorageV3Segment(1, id, alloc)
+	for _, source := range sources {
+		_, _, _, _, manifest, _, stats, err := s.initTextLOBStorageV3Segment(source.rows, source.id, alloc)
 		s.Require().NoError(err)
-		payload := uint64(len(fmt.Sprintf("segment-%d-row-0-", id)) + 256)
-		s.Require().EqualValues(payload, stats.GetFieldLogicalSizes().GetFields()[StringField].GetPayloadBytes())
-		expected[id*100] = payload
-		sourceFiles[id*100], err = packed.GetManifestLobFiles(manifest, s.task.compactionParams.StorageConfig)
-		s.Require().NoError(err)
-		s.Require().Len(sourceFiles[id*100], 1)
-		// No group-size estimates; actual bytes still force rotation.
+		s.Require().NotNil(stats.GetFieldLogicalSizes().GetFields()[StringField])
+		plan.TotalRows += int64(source.rows)
 		plan.SegmentBinlogs = append(plan.SegmentBinlogs, &datapb.CompactionSegmentBinlogs{
-			CollectionID: CollectionID, PartitionID: PartitionID, SegmentID: id,
-			StorageVersion: storage.StorageV3, Manifest: manifest, IsSorted: true,
+			CollectionID: CollectionID, PartitionID: PartitionID, SegmentID: source.id,
+			StorageVersion: storage.StorageV3, Manifest: manifest, IsSorted: sorted,
 			FieldLogicalSizes: stats.GetFieldLogicalSizes(),
 		})
 	}
@@ -596,10 +592,45 @@ func (s *MixCompactionTaskStorageV3Suite) TestMergeSortRoutesReusedTextToActualO
 	lobDir := path.Join(storage.SegmentPartitionBasePath(cfg.GetRootPath(), CollectionID, PartitionID), "lobs", fmt.Sprint(StringField))
 	s.Require().NoError(os.Rename(lobDir, lobDir+".unavailable"))
 	result, err := s.task.Compact()
+	s.Require().NoError(os.Rename(lobDir+".unavailable", lobDir))
 	s.Require().NoError(err)
-	s.Require().Len(result.GetSegments(), 2)
-	for _, out := range result.GetSegments() {
-		cols, rows := readAllColumns(s.T(), cfg, out.GetManifest(), &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{typeutil.GetField(schema, Int64Field)}})
+	return result.GetSegments()
+}
+
+func (s *MixCompactionTaskStorageV3Suite) TestMergeSortRoutesReusedTextToActualOutputs() {
+	// No group-size estimates. Actual bytes force rotation between writes.
+	s.task.plan.MaxSize = 1
+	s.checkMergeSortTextOutputs(1)
+}
+
+func (s *MixCompactionTaskStorageV3Suite) TestMergeSortRoutesReusedTextWithinBatch() {
+	// The two rows reach the writer together, then the row cap splits them.
+	s.task.plan.MaxSegmentRows = 1
+	s.checkMergeSortTextOutputs(1 << 20)
+}
+
+// The merge seeds its readers in [1000, 9] order but emits [9, 1000]. Each
+// source is complete in one distinct output. Its own body total must follow
+// its emitted row even though both external references occupy the same bytes.
+func (s *MixCompactionTaskStorageV3Suite) checkMergeSortTextOutputs(batchSize uint64) {
+	outputs := s.compactReusedText(true, batchSize, textMixSource{1000, 1}, textMixSource{9, 1})
+	s.Require().Len(outputs, 2)
+	cfg := s.task.compactionParams.StorageConfig
+	expected := make(map[int64]uint64)
+	sourceFiles := make(map[int64][]packed.LobFileInfo)
+	for _, input := range s.task.plan.GetSegmentBinlogs() {
+		id := input.GetSegmentID()
+		payload := uint64(len(fmt.Sprintf("segment-%d-row-0-", id)) + 256)
+		s.Require().EqualValues(payload, input.GetFieldLogicalSizes().GetFields()[StringField].GetPayloadBytes())
+		expected[id*100] = payload
+		files, err := packed.GetManifestLobFiles(input.GetManifest(), cfg)
+		s.Require().NoError(err)
+		s.Require().Len(files, 1)
+		sourceFiles[id*100] = files
+	}
+	for _, out := range outputs {
+		s.True(out.GetIsSorted())
+		cols, rows := readAllColumns(s.T(), cfg, out.GetManifest(), &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{typeutil.GetField(s.meta.Schema, Int64Field)}})
 		s.Require().Equal(1, rows)
 		pk := cols[Int64Field][0].(int64)
 		s.Require().Contains(expected, pk)
@@ -608,10 +639,30 @@ func (s *MixCompactionTaskStorageV3Suite) TestMergeSortRoutesReusedTextToActualO
 		s.Equal(sourceFiles[pk], files)
 		sizes := out.GetStats().GetFieldLogicalSizes()
 		s.EqualValues(1, sizes.GetRowCount())
+		s.NotNil(sizes.GetFields()[StringField], "missing TEXT size for pk %d", pk)
 		s.EqualValues(expected[pk], sizes.GetFields()[StringField].GetPayloadBytes())
 		delete(expected, pk)
 	}
 	s.Empty(expected)
+}
+
+func (s *MixCompactionTaskStorageV3Suite) TestMergeSplitDoesNotInheritSplitTextSource() {
+	// [A1], [B1 B2], [C1 C2] become [A1 B1], [B2 C1], [C2]. The middle
+	// output has as many rows as B, but cannot inherit B's byte total.
+	s.task.plan.MaxSegmentRows = 2
+	outputs := s.compactReusedText(false, 1<<20, textMixSource{1000, 1}, textMixSource{9, 2}, textMixSource{8888, 2})
+	want := [][]any{{int64(100000), int64(900)}, {int64(901), int64(888800)}, {int64(888801)}}
+	s.Require().Len(outputs, len(want))
+	pkSchema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{typeutil.GetField(s.meta.Schema, Int64Field)}}
+	for i, out := range outputs {
+		s.False(out.GetIsSorted())
+		cols, rows := readAllColumns(s.T(), s.task.compactionParams.StorageConfig, out.GetManifest(), pkSchema)
+		s.Equal(want[i], cols[Int64Field])
+		sizes := out.GetStats().GetFieldLogicalSizes()
+		s.EqualValues(rows, sizes.GetRowCount())
+		s.EqualValues(rows*8, sizes.GetFields()[Int64Field].GetPayloadBytes())
+		s.NotContains(sizes.GetFields(), int64(StringField), "output %d contains a partial external source", i)
+	}
 }
 
 func genTextLOBInsertData(rows int, seed int64, schema *schemapb.CollectionSchema) []*storage.InsertData {
