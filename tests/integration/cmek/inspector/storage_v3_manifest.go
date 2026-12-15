@@ -26,6 +26,7 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"github.com/hamba/avro/v2/ocf"
+	strictjson "sigs.k8s.io/json"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 )
@@ -145,13 +146,15 @@ func ParseParquetObjectsV3(raw []byte, basePath string) ([]ParquetObjectV3, erro
 	if err != nil {
 		return nil, err
 	}
-	// Inventory extensions must be classified explicitly. An opaque string
-	// can reference a data object just as easily as a path or a list can.
-	projection := json.NewDecoder(bytes.NewReader(encoded))
-	projection.DisallowUnknownFields()
+	// Avro field names are case-sensitive. A case-folding projection can
+	// silently replace an unknown Path reference with the known path.
 	var manifest manifestV3
-	if err := projection.Decode(&manifest); err != nil {
+	violations, err := strictjson.UnmarshalStrict(encoded, &manifest)
+	if err != nil {
 		return nil, err
+	}
+	if len(violations) != 0 {
+		return nil, violations[0]
 	}
 	return manifest.parquetObjects(basePath)
 }

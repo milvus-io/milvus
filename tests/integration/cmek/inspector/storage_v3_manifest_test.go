@@ -171,6 +171,10 @@ func TestManifestV3RejectsUnknownData(t *testing.T) {
 		level, name, schema string
 		value               any
 	}{
+		// Avro accepts these names alongside the canonical lower-case fields.
+		{"Manifest", "Stats", `"string"`, "uninspected"},
+		{"ColumnGroup", "Format", `"string"`, "uninspected"},
+		{"File", "Path", `"string"`, "other.parquet"},
 		{"Manifest", "future_field", `"string"`, "future value"},
 		{"File", "inline_value", `"string"`, "sensitive"},
 		{"Manifest", "external_blob_ref", `"string"`, "opaqueRef"},
@@ -212,6 +216,7 @@ func TestManifestV3RejectsUnclassifiedFileProperties(t *testing.T) {
 	for name, value := range map[string]string{
 		"overflow_path":                     "_data/other.parquet",
 		"milvus_table.source_manifest_path": "opaqueRef",
+		"File_Size":                         "17",
 		"future_property":                   "value",
 	} {
 		t.Run(name, func(t *testing.T) {
