@@ -4573,7 +4573,7 @@ ChunkedSegmentSealedImpl::get_vector_from_state(
 
     if (!get_bit(snapshot.index_ready_bitset, field_id) &&
         !get_bit(snapshot.binlog_index_bitset, field_id)) {
-        return fill_with_empty(field_id, count);
+        return fill_with_empty(field_meta, count);
     }
 
     auto index_reader = CreateIndexReader(op_ctx, snapshot.runtime, field_id);
@@ -4652,7 +4652,7 @@ ChunkedSegmentSealedImpl::get_emb_list_from_state(
 
     if (!get_bit(snapshot.index_ready_bitset, field_id) &&
         !get_bit(snapshot.binlog_index_bitset, field_id)) {
-        return fill_with_empty(field_id, count);
+        return fill_with_empty(field_meta, count);
     }
 
     auto index_reader = CreateIndexReader(op_ctx, snapshot.runtime, field_id);
@@ -6297,12 +6297,10 @@ ChunkedSegmentSealedImpl::ClearData() {
 }
 
 std::unique_ptr<DataArray>
-ChunkedSegmentSealedImpl::fill_with_empty(FieldId field_id,
+ChunkedSegmentSealedImpl::fill_with_empty(const FieldMeta& field_meta,
                                           int64_t count,
                                           int64_t valid_count,
-                                          const void* valid_data) const {
-    auto schema_snapshot = CaptureFieldLayout();
-    auto& field_meta = schema_snapshot->operator[](field_id);
+                                          const void* valid_data) {
     if (IsVectorDataType(field_meta.get_data_type())) {
         return CreateEmptyVectorDataArray(
             count, valid_count, valid_data, field_meta);
@@ -7149,7 +7147,7 @@ ChunkedSegmentSealedImpl::get_raw_data_from_state(
         valid_data = filter_result.valid_data.get();
         valid_offsets = filter_result.valid_offsets.data();
     }
-    auto ret = fill_with_empty(field_id, count, valid_count, valid_data);
+    auto ret = fill_with_empty(field_meta, count, valid_count, valid_data);
     if (field_meta.is_vector() && valid_count == 0) {
         return ret;
     }
@@ -7504,7 +7502,7 @@ ChunkedSegmentSealedImpl::bulk_subscript_from_state(
     auto& field_meta = snapshot->fields->operator[](field_id);
     // if count == 0, return empty data array
     if (count == 0) {
-        return fill_with_empty(field_id, count);
+        return fill_with_empty(field_meta, count);
     }
 
     // Fast path for int64 PK field: use compressed offset2pk index
@@ -7513,7 +7511,7 @@ ChunkedSegmentSealedImpl::bulk_subscript_from_state(
     if (pk_field_id.has_value() && pk_field_id.value() == field_id &&
         field_meta.get_data_type() == DataType::INT64 &&
         pk_index.get() != nullptr && pk_index.get()->has_int64_pk_index()) {
-        auto ret = fill_with_empty(field_id, count);
+        auto ret = fill_with_empty(field_meta, count);
         auto* output = ret->mutable_scalars()
                            ->mutable_long_data()
                            ->mutable_data()

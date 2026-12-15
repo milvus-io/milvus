@@ -5381,6 +5381,48 @@ TEST(SealedSegmentReopen, SchemaAwareReopenDiscardsOlderSchema) {
     EXPECT_TRUE(sealed->HasFieldData(new_field));
 }
 
+TEST(SealedSegmentReopen, PinnedOutputSurvivesFieldRemoval) {
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    auto value = schema->AddDebugField("value", DataType::INT64, true);
+    auto json = schema->AddDebugField("json", DataType::JSON);
+    schema->set_primary_field_id(pk);
+    schema->set_schema_version(100);
+    auto dataset = DataGen(schema, 4);
+    auto segment = CreateSealedWithFieldDataLoaded(schema, dataset);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+
+    auto pinned = sealed->ToPublishedState(sealed->CaptureReadSnapshot());
+    const int64_t offsets[] = {2, 1, 0};
+    const std::vector<std::string> keys = {"int"};
+    auto read_value = [&](int64_t count) {
+        return sealed->bulk_subscript_from_state(
+            pinned, nullptr, value, offsets, count);
+    };
+    auto read_json = [&](int64_t count) {
+        return sealed->bulk_subscript_from_state(
+            pinned, nullptr, json, offsets, count, keys);
+    };
+    auto expected_value = read_value(3);
+    auto expected_json = read_json(3);
+
+    auto next_schema = std::make_shared<Schema>();
+    auto next_pk = next_schema->AddDebugField("pk", DataType::INT64);
+    next_schema->set_primary_field_id(next_pk);
+    next_schema->set_schema_version(200);
+    sealed->Reopen(next_schema);
+    ASSERT_FALSE(sealed->TestGetSchemaSnapshot()->has_field(value));
+    ASSERT_FALSE(sealed->TestGetSchemaSnapshot()->has_field(json));
+
+    EXPECT_EQ(read_value(3)->SerializeAsString(),
+              expected_value->SerializeAsString());
+    EXPECT_EQ(read_json(3)->SerializeAsString(),
+              expected_json->SerializeAsString());
+    EXPECT_EQ(read_value(0)->type(), proto::schema::DataType::Int64);
+    EXPECT_EQ(read_json(0)->type(), proto::schema::DataType::JSON);
+}
+
 TEST(SealedSegmentReopen, DropFieldReopenPublishesSchemaAndLoadInfoTogether) {
     auto old_schema = std::make_shared<Schema>();
     auto pk_id = old_schema->AddDebugField("pk", DataType::INT64);
