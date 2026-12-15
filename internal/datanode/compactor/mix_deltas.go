@@ -18,9 +18,7 @@ package compactor
 
 import (
 	"context"
-	"io"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/apache/arrow/go/v17/arrow"
@@ -79,7 +77,6 @@ func loadMixDeltas(ctx context.Context, plan *datapb.CompactionPlan, seg *datapb
 		if err != nil {
 			return nil, err
 		}
-		deletes = make(map[any]uint64)
 	} else {
 		var deleteLogs []*datapb.FieldBinlog
 		for _, group := range seg.GetDeltalogs() {
@@ -109,14 +106,26 @@ func loadMixDeltas(ctx context.Context, plan *datapb.CompactionPlan, seg *datapb
 		if err != nil {
 			return nil, err
 		}
+		var deletePaths []string
 		for _, path := range paths {
 			if seg.GetManifest() != "" {
-				err = d.readManifestDelta(ctx, path, scope, cfg, plugin, deletes)
-			} else {
-				err = storage.ReadMutationDelta(ctx, path, scope, d.schema, cfg, plugin, d.addUpdates)
+				update, err := isUpdateDelta(ctx, path, cfg, plugin)
+				if err != nil {
+					return nil, merr.Wrapf(err, "identifying segment %d delta %s", seg.GetSegmentID(), path)
+				}
+				if !update {
+					deletePaths = append(deletePaths, path)
+					continue
+				}
 			}
-			if err != nil {
+			if err := storage.ReadMutationDelta(ctx, path, scope, d.schema, cfg, plugin, d.addUpdates); err != nil {
 				return nil, merr.Wrapf(err, "reading segment %d delta %s", seg.GetSegmentID(), path)
+			}
+		}
+		if len(deletePaths) > 0 {
+			deletes, err = compaction.ComposeDeleteFromDeltalogsV2(ctx, pk.GetDataType(), deletePaths, append(opts, storage.WithPluginContext(plugin))...)
+			if err != nil {
+				return nil, merr.Wrapf(err, "reading segment %d DELETE deltas", seg.GetSegmentID())
 			}
 		}
 	}
@@ -124,71 +133,24 @@ func loadMixDeltas(ctx context.Context, plan *datapb.CompactionPlan, seg *datapb
 	return d, nil
 }
 
-// Manifest entries lack Binlog.UpdateKeys. Inspect and consume each file on
-// the same reader. An unknown UPDATE version must never fall back to DELETE.
-func (d *mixDeltas) readManifestDelta(ctx context.Context, path string, scope deltacodec.Layout, cfg *indexpb.StorageConfig, plugin *indexcgopb.StoragePluginContext, deletes map[any]uint64) error {
+// Manifest entries lack Binlog.UpdateKeys. Leave version validation to the UPDATE reader.
+func isUpdateDelta(ctx context.Context, path string, cfg *indexpb.StorageConfig, plugin *indexcgopb.StoragePluginContext) (bool, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return false, err
 	}
 	r, err := packed.NewPackedReader([]string{path}, nil, packed.DefaultReadBufferSize, cfg, plugin)
 	if err != nil {
-		return err
+		return false, err
 	}
-	defer r.Close()
 	schema := r.Schema()
 	_, update := schema.Metadata().GetValue("delta_format_version")
-	if update {
-		if err := scope.ValidateIdentity(); err != nil {
-			return err
-		}
-		scope, err = deltacodec.ReadLayout(scope, schema, d.schema)
-		if err != nil {
-			return err
-		}
-	} else {
-		pkType, err := storage.ArrowTypeForField(d.pkField)
-		if err != nil {
-			return err
-		}
-		if schema.NumFields() != 2 || !arrow.TypeEqual(schema.Field(0).Type, pkType) || schema.Field(1).Type.ID() != arrow.INT64 {
-			return merr.WrapErrDataIntegrityMsg("invalid DELETE delta schema")
-		}
+	if err := r.Close(); err != nil {
+		return false, err
 	}
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		rec, err := r.ReadNext()
-		if err == io.EOF {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if update {
-			rows, err := deltacodec.Decode(scope, rec)
-			if err != nil {
-				return err
-			}
-			if err := d.addUpdates(storage.MutationDelta{Layout: scope, Rows: rows}); err != nil {
-				return err
-			}
-			continue
-		}
-		keys, ts := rec.Column(0), rec.Column(1).(*array.Int64)
-		if keys.NullN() != 0 || ts.NullN() != 0 {
-			return merr.WrapErrDataIntegrityMsg("NULL in DELETE delta")
-		}
-		for i := range keys.Len() {
-			var pk any
-			if scope.PKType == schemapb.DataType_Int64 {
-				pk = keys.(*array.Int64).Value(i)
-			} else {
-				pk = strings.Clone(keys.(*array.String).Value(i))
-			}
-			deletes[pk] = max(deletes[pk], uint64(ts.Value(i)))
-		}
+	if !update && schema.NumFields() > 0 && schema.Field(0).Type.ID() == arrow.LIST {
+		return false, merr.WrapErrDataIntegrityMsg("missing delta_format_version on UPDATE delta")
 	}
+	return update, nil
 }
 
 // File order is immaterial. Each field keeps its own latest assignment and
