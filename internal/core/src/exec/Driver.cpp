@@ -45,6 +45,7 @@
 #include "exec/operator/RandomSampleNode.h"
 #include "exec/operator/RescoresNode.h"
 #include "exec/operator/SearchGroupByNode.h"
+#include "exec/operator/StructCountNode.h"
 #include "exec/operator/VectorSearchNode.h"
 #include "exec/operator/QueryOrderByNode.h"
 #include "fmt/core.h"
@@ -115,6 +116,15 @@ DriverFactory::CreateDriver(
         } else if (auto projectNode =
                        std::dynamic_pointer_cast<const plan::ProjectNode>(
                            plannode)) {
+            if (i + 1 < plannodes_.size()) {
+                auto fused = TryFuseStructCount(
+                    id, ctx.get(), *projectNode, plannodes_[i + 1]);
+                if (fused) {
+                    operators.push_back(std::move(fused));
+                    ++i;
+                    continue;
+                }
+            }
             tracer::AddEvent("create_operator: ProjectNode");
             operators.push_back(
                 std::make_shared<PhyProjectNode>(id, ctx.get(), projectNode));
