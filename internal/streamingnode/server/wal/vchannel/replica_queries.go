@@ -35,7 +35,6 @@ type ReplicaQueries struct {
 	cancel   context.CancelFunc
 	channel  string
 	buffer   *replica.Buffer
-	captures captureQueue
 	dispatch *queryresource.Dispatcher
 	mu       sync.Mutex
 	// Cleanup only needs the resource manager. Its lookup must not take mu
@@ -48,6 +47,9 @@ type ReplicaQueries struct {
 	events  sync.Mutex
 	through uint64
 	changed chan struct{}
+
+	growingCaptures  captureQueue
+	metadataCaptures captureQueue
 }
 type queryChannel struct {
 	resources *queryresource.Manager
@@ -226,7 +228,8 @@ func (q *ReplicaQueries) notifySegmentCleanupLocked(vc string) {
 
 func (q *ReplicaQueries) Close() {
 	q.cancel()
-	q.captures.wait()
+	q.growingCaptures.wait()
+	q.metadataCaptures.wait()
 	q.mu.Lock()
 	var active []*queryChannel
 	q.active.Range(func(name string, ch *queryChannel) bool {
@@ -312,7 +315,7 @@ func (q *ReplicaQueries) captureView(ctx context.Context, meta *viewpb.QueryView
 		base.meta, err = q.readSchemaMeta(ctx, meta.Vchannel)
 		base.frontier = base.meta.GetCheckpointTimeTick()
 	} else {
-		base, err = q.captureBaseline(ctx, meta.Vchannel, scope == captureGrowing)
+		base, err = q.captureBaseline(ctx, meta.Vchannel, scope)
 	}
 	// A canceled waiter may have raced a result, including a shared read
 	// failure. Do not report that failure for a retired registration.

@@ -10,7 +10,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 )
 
-// captureQueue runs one reader per busy replica. Only pending is joinable.
+// Each replica runs at most one reader per scope so a slow Summary read
+// cannot stall later metadata captures. Only pending is joinable.
 // An arrival after a read starts may depend on a newly published assignment.
 type captureQueue struct {
 	mu      sync.Mutex
@@ -20,7 +21,6 @@ type captureQueue struct {
 
 type captureRequest struct {
 	vc     string
-	replay bool
 	result chan captureBaseline
 	batch  *captureBatch // guarded by captureQueue.mu
 }
@@ -70,12 +70,15 @@ func (q *ReplicaQueries) readSchemaMeta(ctx context.Context, vc string) (*stream
 	return nil, nil
 }
 
-func (q *ReplicaQueries) captureBaseline(ctx context.Context, vc string, replay bool) (captureBaseline, error) {
+func (q *ReplicaQueries) captureBaseline(ctx context.Context, vc string, scope captureScope) (captureBaseline, error) {
 	if err := ctx.Err(); err != nil {
 		return captureBaseline{}, err
 	}
-	req := &captureRequest{vc: vc, replay: replay, result: make(chan captureBaseline, 1)}
-	queue := &q.captures
+	req := &captureRequest{vc: vc, result: make(chan captureBaseline, 1)}
+	queue := &q.growingCaptures
+	if scope == captureMetadata {
+		queue = &q.metadataCaptures
+	}
 	queue.mu.Lock()
 	if err := q.ctx.Err(); err != nil {
 		queue.mu.Unlock()
@@ -87,7 +90,7 @@ func (q *ReplicaQueries) captureBaseline(ctx context.Context, vc string, replay 
 	queue.pending[req] = struct{}{}
 	if queue.running == nil {
 		queue.running = make(chan struct{})
-		go q.runCaptures()
+		go q.runCaptures(queue, scope)
 	}
 	queue.mu.Unlock()
 	defer queue.leave(req)
@@ -125,8 +128,7 @@ func (queue *captureQueue) wait() {
 	}
 }
 
-func (q *ReplicaQueries) runCaptures() {
-	queue := &q.captures
+func (q *ReplicaQueries) runCaptures(queue *captureQueue, scope captureScope) {
 	for {
 		queue.mu.Lock()
 		requests := queue.pending
@@ -144,51 +146,44 @@ func (q *ReplicaQueries) runCaptures() {
 		}
 		queue.mu.Unlock()
 
-		q.readCaptures(ctx, requests)
+		q.readCaptures(ctx, requests, scope)
 		cancel()
 	}
 }
 
-func (q *ReplicaQueries) readCaptures(ctx context.Context, requests map[*captureRequest]struct{}) {
+func (q *ReplicaQueries) readCaptures(ctx context.Context, requests map[*captureRequest]struct{}, scope captureScope) {
 	bases := make(map[string]*captureBaseline, len(requests))
 	var replay []string
 	for req := range requests {
-		if bases[req.vc] == nil {
-			bases[req.vc] = &captureBaseline{}
+		if bases[req.vc] != nil {
+			continue
 		}
-		if req.replay {
+		bases[req.vc] = &captureBaseline{}
+		if scope == captureGrowing {
 			replay = append(replay, req.vc)
 		}
 	}
 	err := q.readCaptureCatalog(ctx, bases)
+	var summaries map[string]*walsummary.QuerySnapshot
+	if err == nil && len(replay) > 0 && ctx.Err() == nil {
+		store := walsummary.NewStore(resource.Resource().ChunkManager(), q.channel, 0)
+		var snapshot *walsummary.Snapshot
+		snapshot, err = walsummary.ReadSnapshot(ctx, store, math.MaxInt64)
+		if ctx.Err() != nil {
+			return
+		}
+		if err == nil {
+			summaries = snapshot.QuerySnapshots(store, replay)
+		}
+	}
 	for req := range requests {
 		if err != nil {
 			req.result <- captureBaseline{err: err}
-		} else if !req.replay {
-			req.result <- *bases[req.vc]
+			continue
 		}
-	}
-	if err != nil || len(replay) == 0 || ctx.Err() != nil {
-		return
-	}
-
-	// IDF callers have already received their results. Only growing
-	// snapshots depend on Summary availability.
-	store := walsummary.NewStore(resource.Resource().ChunkManager(), q.channel, 0)
-	snapshot, err := walsummary.ReadSnapshot(ctx, store, math.MaxInt64)
-	if ctx.Err() != nil {
-		return
-	}
-	var summaries map[string]*walsummary.QuerySnapshot
-	if err == nil {
-		summaries = snapshot.QuerySnapshots(store, replay)
-	}
-	for req := range requests {
-		if req.replay {
-			base := *bases[req.vc]
-			base.summary, base.err = summaries[req.vc], err
-			req.result <- base
-		}
+		base := *bases[req.vc]
+		base.summary = summaries[req.vc]
+		req.result <- base
 	}
 }
 

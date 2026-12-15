@@ -5,8 +5,53 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 )
+
+func TestQuerySnapshotStreamRejectsOtherVChannels(t *testing.T) {
+	ctx := t.Context()
+	view := &QuerySnapshot{vchannel: "v1"}
+	stream := view.NewStream(ctx, nil, 30)
+	defer stream.Close()
+	handler := newRecordingTransformHandler()
+	opt := wal.TransformLogSubscriptionOption{VChannel: "v2", EndTimeTick: 30, Handler: handler}
+	sub, err := stream.Subscribe(ctx, opt)
+	require.ErrorIs(t, err, wal.ErrTransformLogInvalidReadOption)
+	require.Nil(t, sub)
+	require.Empty(t, handler.events)
+	select {
+	case <-handler.done:
+		t.Fatal("rejected subscription closed the handler")
+	default:
+	}
+
+	opt.VChannel = "v1"
+	sub, err = stream.Subscribe(ctx, opt)
+	require.NoError(t, err)
+	defer sub.Close()
+	event := nextTransformEvent(t, handler)
+	require.NotNil(t, event.SyncUp)
+	require.EqualValues(t, 30, event.SyncUp.TimeTick)
+}
+
+func TestUnprojectedStreamAcceptsMultipleVChannels(t *testing.T) {
+	manager := NewManager(ManagerConfig{})
+	manager.InitLastAcked(30)
+	stream := NewStream(manager)
+	defer stream.Close()
+	for _, vc := range []string{"v1", "v2"} {
+		handler := newRecordingTransformHandler()
+		sub, err := stream.Subscribe(t.Context(), wal.TransformLogSubscriptionOption{
+			VChannel: vc, EndTimeTick: 30, Handler: handler,
+		})
+		require.NoError(t, err)
+		event := nextTransformEvent(t, handler)
+		require.Equal(t, vc, event.VChannel)
+		require.NotNil(t, event.SyncUp)
+		require.NoError(t, sub.Close())
+	}
+}
 
 func TestQuerySnapshotReplaysOnlyTargetDeletes(t *testing.T) {
 	ctx := t.Context()

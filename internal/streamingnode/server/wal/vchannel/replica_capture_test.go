@@ -67,13 +67,101 @@ type replicaCaptureResult struct {
 }
 
 func startReplicaCapture(ctx context.Context, q *ReplicaQueries, vc string, version int64) <-chan replicaCaptureResult {
+	return startScopedCapture(ctx, q, vc, version, captureGrowing)
+}
+
+func startScopedCapture(ctx context.Context, q *ReplicaQueries, vc string, version int64, scope captureScope) <-chan replicaCaptureResult {
 	done := make(chan replicaCaptureResult, 1)
 	go func() {
 		var result replicaCaptureResult
-		result.err = q.capture(ctx, replicaCaptureMeta(vc, version), func(v walview.VChannelWALView) { result.view = v })
+		result.err = q.captureView(ctx, replicaCaptureMeta(vc, version), scope, func(v walview.VChannelWALView) { result.view = v })
 		done <- result
 	}()
 	return done
+}
+
+func TestReplicaMetadataCaptureBypassesBlockedSummary(t *testing.T) {
+	withReplicaCaptureBatch(t, func(t *testing.T, q *ReplicaQueries, s *replicaCaptureSource, release func()) {
+		s.segments = []*streamingpb.SegmentAssignmentMeta{{Vchannel: "v1", PartitionId: 10, SegmentId: 101}}
+		done := startScopedCapture(t.Context(), q, "v1", 1, captureMetadata)
+		synctest.Wait()
+		require.Len(t, done, 1, "metadata must finish before Summary is released")
+		got := <-done
+		require.NoError(t, got.err)
+		require.Nil(t, got.view.TransformLogStream)
+		require.Len(t, got.view.SegmentSnapshot.Segments, 1)
+		require.EqualValues(t, 101, got.view.SegmentSnapshot.Segments[0].SegmentID)
+		require.Equal(t, 1, s.summary.Times())
+		release()
+	})
+}
+
+func TestReplicaCloseDrainsBothCaptureQueues(t *testing.T) {
+	for _, first := range []string{"summary", "metadata"} {
+		t.Run(first+" exits first", func(t *testing.T) {
+			s := mockReplicaCaptureSource(t)
+			synctest.Test(t, func(t *testing.T) {
+				q := NewReplicaQueries(t.Context(), "p", replica.NewBuffer(30), 30)
+				defer q.Close()
+				block := func(stage string, readCtx *context.Context) func() {
+					finish := make(chan struct{})
+					s.read = func(ctx context.Context, current string) error {
+						if current == stage {
+							*readCtx = ctx
+							<-ctx.Done()
+							<-finish // Delay I/O cleanup independently of cancellation.
+						}
+						return ctx.Err()
+					}
+					return sync.OnceFunc(func() { close(finish) })
+				}
+				var summaryCtx, metadataCtx context.Context
+				finishSummary := block("summary", &summaryCtx)
+				defer finishSummary()
+				growing := startReplicaCapture(t.Context(), q, "v1", 1)
+				synctest.Wait()
+				require.Equal(t, 1, s.summary.Times())
+
+				finishMetadata := block("channels", &metadataCtx)
+				defer finishMetadata()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				metadata := startScopedCapture(ctx, q, "v2", 1, captureMetadata)
+				synctest.Wait()
+				require.Equal(t, 2, s.listVC.Times())
+				cancel()
+				synctest.Wait()
+				require.ErrorIs(t, (<-metadata).err, context.Canceled)
+				require.ErrorIs(t, metadataCtx.Err(), context.Canceled)
+				require.NoError(t, summaryCtx.Err())
+				require.Empty(t, growing)
+				q.buffer.Observe(nil, 40)
+				q.buffer.Truncate(40)
+				closed := make(chan struct{})
+				go func() {
+					q.Close()
+					close(closed)
+				}()
+				if first == "summary" {
+					finishSummary()
+				} else {
+					finishMetadata()
+				}
+				synctest.Wait()
+				select {
+				case <-closed:
+					t.Fatal("Close returned before both readers exited")
+				default:
+				}
+				finishSummary()
+				finishMetadata()
+				<-closed
+				require.ErrorIs(t, (<-growing).err, context.Canceled)
+				floor, _ := q.buffer.Floor()
+				require.EqualValues(t, 40, floor)
+			})
+		})
+	}
 }
 
 // Stop the first read after both catalog scans. Wait until every late caller

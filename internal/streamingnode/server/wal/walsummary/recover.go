@@ -167,7 +167,9 @@ func (s *QuerySnapshot) NewStream(ctx context.Context, suffix []message.Immutabl
 	reader.mu.Lock()
 	reader.advanceReadableLocked(through)
 	reader.mu.Unlock()
-	return NewStream(reader)
+	stream := NewStream(reader)
+	stream.projected, stream.projectedVChannel = true, s.vchannel
+	return stream
 }
 
 func (m *Manager) installSnapshot(snapshot *Snapshot) {
