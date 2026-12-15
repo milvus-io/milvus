@@ -15,6 +15,7 @@
 // limitations under the License.
 
 #include "indexbuilder/BuildSession.h"
+#include "indexbuilder/StructScalarBuild.h"
 
 #include <algorithm>
 #include <cctype>
@@ -877,6 +878,12 @@ BuildSession::Materialize() {
             const bool field_missing =
                 outcome == storage::VisitOutcome::FieldMissing ||
                 (v1 != nullptr && v1->files.empty());
+            if (is_element_nullable_struct_scalar) {
+                ValidateStructScalarRows(req_.field_id,
+                                         field_missing,
+                                         decoded_rows,
+                                         req_.expected_rows);
+            }
             if (is_struct_text && field_missing && decoded_rows == 0 &&
                 file_manager_context_.struct_text_source.has_value()) {
                 const auto& source = *file_manager_context_.struct_text_source;
@@ -1021,20 +1028,6 @@ BuildSession::Materialize() {
                 if (decoded_rows == req_.expected_rows) {
                     return;
                 }
-                if (is_element_nullable_struct_scalar) {
-                    if (decoded_rows == 0) {
-                        ThrowInfo(DataIsEmpty,
-                                  "element-nullable struct sub-field {} has no "
-                                  "rows in source; skipping index build",
-                                  req_.field_id.get());
-                    }
-                    ThrowInfo(DataFormatBroken,
-                              "element-nullable struct sub-field {} decoded "
-                              "{} of {} segment rows",
-                              req_.field_id.get(),
-                              decoded_rows,
-                              req_.expected_rows);
-                }
                 materializer = make_materializer();
                 add_missing_rows(*materializer,
                                  req_.expected_rows - decoded_rows);
@@ -1065,21 +1058,6 @@ BuildSession::Materialize() {
                     batches.push_back(std::move(batch));
                 },
                 noop_missing);
-            if (is_element_nullable_struct_scalar &&
-                decoded_rows < req_.expected_rows) {
-                if (decoded_rows == 0) {
-                    ThrowInfo(DataIsEmpty,
-                              "element-nullable struct sub-field {} has no "
-                              "rows in source; skipping index build",
-                              req_.field_id.get());
-                }
-                ThrowInfo(DataFormatBroken,
-                          "element-nullable struct sub-field {} decoded {} of "
-                          "{} segment rows",
-                          req_.field_id.get(),
-                          decoded_rows,
-                          req_.expected_rows);
-            }
             add_missing_rows(*materializer, req_.expected_rows - decoded_rows);
             for (auto& batch : batches) {
                 materializer->Add(batch);

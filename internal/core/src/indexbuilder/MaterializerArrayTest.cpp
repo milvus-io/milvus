@@ -33,6 +33,7 @@
 #include "index/contracts/query/IScalarPredicateReader.h"
 #include "index/test_utils/ArtifactTestUtils.h"
 #include "indexbuilder/BuildInputMaterializer.h"
+#include "indexbuilder/StructScalarBuild.h"
 #include "indexbuilder/VectorBuildMaterializer.h"
 #include "indexbuilder/VectorDiskBuildMaterializer.h"
 #include "index/contracts/build/ScalarBuildInput.h"
@@ -409,6 +410,28 @@ TEST(MaterializerArrayTest, DiskElementLevelWritesElementValidity) {
     EXPECT_TRUE(materializer.RequiresEngineBuild());
     std::move(materializer).Build();
     EXPECT_TRUE(inspected);
+}
+
+TEST(MaterializerArrayTest, StructElementLimitAcrossBatches) {
+    StructElementCount count;
+    count.Add(std::numeric_limits<int32_t>::max() - 3);
+    count.Add(2);
+    count.Add(0);
+    EXPECT_THROW(count.Add(1), SegcoreError);
+    EXPECT_THROW(count.Add(std::numeric_limits<size_t>::max()), SegcoreError);
+}
+
+TEST(MaterializerArrayTest, PresentStructColumnMustCoverSegment) {
+    ValidateStructScalarRows(FieldId(101), false, 5, 5);
+    ValidateStructScalarRows(FieldId(101), false, 0, 0);
+    for (auto rows : {0, 2, 6}) {
+        try {
+            ValidateStructScalarRows(FieldId(101), false, rows, 5);
+            FAIL() << "accepted " << rows << " rows";
+        } catch (const SegcoreError& e) {
+            EXPECT_EQ(e.get_error_code(), DataFormatBroken);
+        }
+    }
 }
 
 TEST(MaterializerArrayTest, NestedElementNullableNativeListArrayMaterializes) {

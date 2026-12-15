@@ -122,9 +122,9 @@ func CheckFMIndexEngineVersion(indexParams []*commonpb.KeyValuePair, resolvedSca
 	return nil
 }
 
-// CheckElementNullableScalarIndexEngineVersion rejects scalar index creation on
-// element_nullable StructArray sub-fields while any cluster node reports a
-// scalar index engine version older than MinScalarIndexVersionForElementNullable.
+// CheckElementNullableScalarIndexEngineVersion checks the resolved QueryNode
+// version at creation, restore and build dispatch. Build workers must be
+// upgraded before QueryNodes, as they do not participate in version resolution.
 func CheckElementNullableScalarIndexEngineVersion(field *schemapb.FieldSchema, resolvedScalarVersion int32) error {
 	if field == nil || field.GetDataType() != schemapb.DataType_Array || !field.GetElementNullable() {
 		return nil

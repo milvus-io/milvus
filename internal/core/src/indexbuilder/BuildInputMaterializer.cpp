@@ -36,6 +36,7 @@
 #include "index/scalar/ScalarIndexUtils.h"
 #include "index/scalar/text/TextIndexBuilder.h"
 #include "indexbuilder/JsonBuildMaterializer.h"
+#include "indexbuilder/StructScalarBuild.h"
 
 namespace milvus::indexbuilder {
 namespace {
@@ -458,6 +459,7 @@ class NestedArrayMaterializer final : public TypedMaterializerBase<T> {
                     row,
                     view.element_type(),
                     element_type_);
+                elements_.Add(view.size());
                 for (size_t i = 0; i < view.size(); ++i) {
                     const bool present = view.is_valid(i);
                     append_element(
@@ -467,6 +469,7 @@ class NestedArrayMaterializer final : public TypedMaterializerBase<T> {
                 const auto& array =
                     *static_cast<const Array*>(input->RawValue(row));
                 ValidateArrayRow(array, element_type_, row, true);
+                elements_.Add(array.length());
                 for (int i = 0; i < array.length(); ++i) {
                     const bool present = array.is_element_valid(i);
                     if (!present) {
@@ -503,6 +506,7 @@ class NestedArrayMaterializer final : public TypedMaterializerBase<T> {
 
  private:
     DataType element_type_{DataType::NONE};
+    StructElementCount elements_;
     std::vector<std::unique_ptr<Batch>> batches_;
 };
 
@@ -544,9 +548,7 @@ class NestedBoolMaterializer final : public TypedMaterializerBase<bool> {
                            "ARRAY row {} element type {} does not match BOOL",
                            row,
                            view.element_type());
-                AssertInfo(
-                    view.size() <= std::numeric_limits<size_t>::max() - size,
-                    "nested BOOL ARRAY element count overflows size_t");
+                elements_.Add(view.size());
                 if (!has_null) {
                     for (size_t i = 0; i < view.size(); ++i) {
                         if (!view.is_valid(i)) {
@@ -560,9 +562,7 @@ class NestedBoolMaterializer final : public TypedMaterializerBase<bool> {
                 const auto& array =
                     *static_cast<const Array*>(input->RawValue(row));
                 ValidateArrayRow(array, DataType::BOOL, row, false);
-                AssertInfo(static_cast<size_t>(array.length()) <=
-                               std::numeric_limits<size_t>::max() - size,
-                           "nested BOOL ARRAY element count overflows size_t");
+                elements_.Add(array.length());
                 if (!has_null && array.has_invalid_element()) {
                     has_null = true;
                 }
@@ -624,6 +624,7 @@ class NestedBoolMaterializer final : public TypedMaterializerBase<bool> {
     }
 
  private:
+    StructElementCount elements_;
     std::vector<std::unique_ptr<Batch>> batches_;
 };
 
@@ -662,11 +663,14 @@ class NestedStringMaterializer final
                     *static_cast<const ArrayValue*>(input->RawValue(row));
                 if (value.is_null())
                     continue;
-                batch->documents.Append(value.View());
+                const auto view = value.View();
+                elements_.Add(view.size());
+                batch->documents.Append(view);
             } else {
                 const auto& array =
                     *static_cast<const Array*>(input->RawValue(row));
                 ValidateArrayRow(array, element_type_, row, false);
+                elements_.Add(array.length());
                 batch->documents.Append(array);
             }
         }
@@ -689,6 +693,7 @@ class NestedStringMaterializer final
 
  private:
     DataType element_type_{DataType::NONE};
+    StructElementCount elements_;
     std::vector<std::unique_ptr<Batch>> batches_;
 };
 
