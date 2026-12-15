@@ -56,7 +56,7 @@ func encodeFP32Vec(vals ...float32) []byte {
 	return out
 }
 
-func buildTestSearchRequest(t *testing.T, metric, searchParams string, topk int64, vecs ...[]byte) *internalpb.SearchRequest {
+func buildTestSearchRequest(t testing.TB, metric, searchParams string, topk int64, vecs ...[]byte) *internalpb.SearchRequest {
 	t.Helper()
 	planBytes, err := proto.Marshal(&planpb.PlanNode{
 		Node: &planpb.PlanNode_VectorAnns{
