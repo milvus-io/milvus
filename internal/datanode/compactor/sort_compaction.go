@@ -38,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -237,6 +238,9 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context) (*datapb.Compactio
 		writerOpts = append(writerOpts, storage.WithTextRefsAsBinary())
 	}
 
+	if hasNormalVectorClusterOwnership(t.plan.GetSchema(), t.plan.GetSegmentBinlogs()[0], t.plan.GetSpecialClusterGroupId()) {
+		writerOpts = append(writerOpts, storage.WithVectorClusterRows())
+	}
 	srw, err := storage.NewBinlogRecordWriter(ctx,
 		t.collectionID,
 		t.partitionID,
@@ -264,9 +268,17 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context) (*datapb.Compactio
 		return nil, err
 	}
 	loadDeltaCost := time.Since(phaseStart)
+	collectionTTL := t.plan.GetCollectionTtl()
 	hasTTLField := t.ttlFieldID >= common.StartOfUserFieldID
 
-	entityFilter := compaction.NewEntityFilter(deletePKs, t.plan.GetCollectionTtl(), t.currentTime, t.plan.GetSegmentBinlogs()[0].GetCommitTimestamp())
+	deltaTracker, err := newCompactionL2DeleteDeltaTracker(t.plan, t.collectionID, t.partitionID)
+	if err != nil {
+		srw.Close()
+		return nil, err
+	}
+	var deltaErr error
+	srcSeg := t.plan.GetSegmentBinlogs()[0]
+	entityFilter := compaction.NewEntityFilter(deletePKs, collectionTTL, t.currentTime, srcSeg.GetCommitTimestamp())
 	var predicate func(r storage.Record, ri, i int) bool
 	switch pkField.DataType {
 	case schemapb.DataType_Int64:
@@ -280,7 +292,13 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context) (*datapb.Compactio
 					expireTs = col.Value(i)
 				}
 			}
-			return !entityFilter.Filtered(pk, uint64(ts), expireTs)
+			if entityFilter.Filtered(pk, uint64(ts), expireTs) {
+				if deltaTracker != nil && deltaErr == nil {
+					deltaErr = deltaTracker.RecordFilteredRow(srcSeg, r, i)
+				}
+				return false
+			}
+			return true
 		}
 	case schemapb.DataType_VarChar:
 		predicate = func(r storage.Record, ri, i int) bool {
@@ -293,7 +311,13 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context) (*datapb.Compactio
 					expireTs = col.Value(i)
 				}
 			}
-			return !entityFilter.Filtered(pk, uint64(ts), expireTs)
+			if entityFilter.Filtered(pk, uint64(ts), expireTs) {
+				if deltaTracker != nil && deltaErr == nil {
+					deltaErr = deltaTracker.RecordFilteredRow(srcSeg, r, i)
+				}
+				return false
+			}
+			return true
 		}
 	default:
 		log.Warn(ctx, "sort task only support int64 and varchar pk field")
@@ -312,7 +336,8 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context) (*datapb.Compactio
 	}
 	logIfParallelReadIgnored(ctx, log, t.segmentID, t.segmentStorageVersion, t.manifest, sortReadConcurrency,
 		paramtable.Get().DataNodeCfg.SortReadConcurrency.IsSetByUser())
-	rr, existingFields, err := newTextDecodedCompactionSegmentRecordReader(ctx, t.plan.GetSegmentBinlogs()[0], t.plan.Schema, t.compactionParams.StorageConfig, textDecodeConfigs,
+	readCtx := withSpecialClusterGroupID(ctx, t.plan.GetSpecialClusterGroupId())
+	rr, existingFields, err := newTextDecodedCompactionSegmentRecordReader(readCtx, t.plan.GetSegmentBinlogs()[0], t.plan.Schema, t.compactionParams.StorageConfig, textDecodeConfigs,
 		storage.WithVersion(t.segmentStorageVersion),
 		storage.WithDownloader(t.binlogIO.Download),
 		storage.WithStorageConfig(t.compactionParams.StorageConfig),
@@ -348,6 +373,10 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context) (*datapb.Compactio
 		log.Warn(ctx, "sort failed", mlog.Err(err))
 		srw.Close()
 		return nil, err
+	}
+	if deltaErr != nil {
+		srw.Close()
+		return nil, deltaErr
 	}
 	if sortTimings == nil {
 		sortTimings = &storage.SortTimings{}
@@ -442,19 +471,32 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context) (*datapb.Compactio
 	metrics.DataNodeCompactionStageLatency.WithLabelValues(nodeID, compType, "flush").Observe(float64(flushCost.Milliseconds()))
 	metrics.DataNodeCompactionStageLatency.WithLabelValues(nodeID, compType, "compress").Observe(float64(compressCost.Milliseconds()))
 
+	clusterStats := storage.GetWriterVectorClusterLogs(srw)
+	firstSeg := t.plan.GetSegmentBinlogs()[0]
+	clusterGroupID := clusterStats.GetGroupID()
+	var clusterSnapVer int64
+	if clusterStats != nil {
+		clusterSnapVer = firstSeg.GetClusterSnapshotVersion()
+	} else if clusterutil.HasClusterOwnership(firstSeg) {
+		clusterGroupID = firstSeg.GetClusterGroupId()
+		clusterSnapVer = firstSeg.GetClusterSnapshotVersion()
+	}
 	res := []*datapb.CompactionSegment{
 		{
-			PlanID:              t.GetPlanID(),
-			SegmentID:           targetSegmentID,
-			NumOfRows:           int64(numValidRows),
-			InsertLogs:          insertLogs,
-			Field2StatslogPaths: statsLogs,
-			Bm25Logs:            bm25StatsLogs,
-			Channel:             t.GetChannelName(),
-			IsSorted:            true,
-			StorageVersion:      t.storageVersion,
-			Manifest:            manifest,
-			ExpirQuantiles:      expirQuantiles,
+			PlanID:                 t.GetPlanID(),
+			SegmentID:              targetSegmentID,
+			ClusterGroupId:         clusterGroupID,
+			VectorClusterLogs:      clusterStats.GetStatsLogs(),
+			ClusterSnapshotVersion: clusterSnapVer,
+			NumOfRows:              int64(numValidRows),
+			InsertLogs:             insertLogs,
+			Field2StatslogPaths:    statsLogs,
+			Bm25Logs:               bm25StatsLogs,
+			Channel:                t.GetChannelName(),
+			IsSorted:               true,
+			StorageVersion:         t.storageVersion,
+			Manifest:               manifest,
+			ExpirQuantiles:         expirQuantiles,
 			// Stats: insert aggregates from the freshly emitted insert
 			// logs, stats footprint from the writer's tracked counter.
 			// The counter covers both V2 (statslog FieldBinlog memory)
@@ -474,6 +516,17 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context) (*datapb.Compactio
 		Channel:  t.GetChannelName(),
 		Segments: res,
 		Type:     t.plan.GetType(),
+	}
+	if deltaTracker != nil {
+		if err := deltaTracker.FinalizeWithBinlogIO(
+			ctx,
+			t.binlogIO,
+			alloc,
+			t.compactionParams.StorageConfig.GetRootPath(),
+			planResult,
+		); err != nil {
+			return nil, err
+		}
 	}
 	return planResult, nil
 }
