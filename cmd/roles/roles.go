@@ -258,6 +258,10 @@ func (mr *MilvusRoles) runQueryNode(ctx context.Context, localMsg bool) *conc.Fu
 }
 
 func (mr *MilvusRoles) runStreamingNode(ctx context.Context, localMsg bool) *conc.Future[component] {
+	// A co-located QueryNode already cleaned this root before startup.
+	if !mr.EnableQueryNode && !paramtable.Get().CommonCfg.EnablePosixMode.GetAsBool() {
+		cleanLocalDir(pathutil.GetPath(pathutil.RootCachePath, 0))
+	}
 	return runComponent(ctx, mr.closed, localMsg, components.NewStreamingNode, metrics.RegisterStreamingNode)
 }
 

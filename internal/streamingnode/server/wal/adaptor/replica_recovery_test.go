@@ -4,11 +4,14 @@ import (
 	"context"
 	"io"
 	"testing"
+	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
 	wplog "github.com/zilliztech/woodpecker/woodpecker/log"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/recovery"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
@@ -20,6 +23,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/autowalimpls"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/wp"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/registry"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 func TestReplicaRecoveryBarrier(t *testing.T) {
@@ -140,4 +145,96 @@ func TestReplicaCatchupReconnect(t *testing.T) {
 		delivered = append(delivered, msg.TimeTick())
 	}
 	require.Equal(t, []uint64{10, 20, 30, 40}, delivered)
+}
+
+func TestReplicaReadRangeRejectsIncompleteStream(t *testing.T) {
+	resource.InitForTest(t)
+	ro := adaptImplsToROWAL(newFirstTimeTickWALImpls(nil), func() {})
+	defer ro.Close()
+	defer ro.availableCancel()
+	for _, tc := range []struct {
+		name       string
+		stop, want error
+	}{
+		{"scanner failed", io.ErrUnexpectedEOF, io.ErrUnexpectedEOF},
+		{"closed before confirmation", nil, merr.ErrServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer mockey.Mock((*scannerAdaptorImpl).produceEventLoop).Return(tc.stop).Build().UnPatch()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			got, err := ro.ReadRange(ctx, walimplstest.NewTestMessageID(10), 10, 20, "")
+			require.ErrorIs(t, err, tc.want)
+			require.Nil(t, got)
+		})
+	}
+}
+
+func TestReplicaReadRangeTransactionAcrossCacheBoundary(t *testing.T) {
+	resource.InitForTest(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	raw := newRecoveryTestWAL(t)
+	anchor := appendRecoveryTestMessage(t, raw, message.MessageTypeTimeTick, 10)
+	appendRecoveryTestMessage(t, raw, message.MessageTypeBeginTxn, 11)
+	body := appendRecoveryTestMessage(t, raw, message.MessageTypeInsert, 12)
+	appendRecoveryTestMessage(t, raw, message.MessageTypeTimeTick, 13)
+	commit := appendRecoveryTestMessage(t, raw, message.MessageTypeCommitTxn, 14)
+	appendRecoveryTestMessage(t, raw, message.MessageTypeTimeTick, 15)
+	backend, err := registry.MustGetBuilder(message.WALNameTest).Build()
+	require.NoError(t, err)
+	defer backend.Close()
+	channel := raw.Channel()
+	channel.AccessMode, channel.Term = types.AccessModeRO, 0
+	read, err := backend.Open(ctx, &walimpls.OpenOption{Channel: channel})
+	require.NoError(t, err)
+	ro := adaptImplsToROWAL(read, func() {})
+	defer ro.Close()
+	defer ro.availableCancel()
+	all, err := ro.ReadRange(ctx, anchor.MessageID(), 10, 15, "")
+	require.NoError(t, err)
+	require.Len(t, all, 3)
+	require.Equal(t, commit.MessageID(), all[1].MessageID())
+	filtered, err := ro.ReadRange(ctx, anchor.MessageID(), 10, 15, "other")
+	require.NoError(t, err)
+	require.Len(t, filtered, 2)
+	require.EqualValues(t, 13, filtered[0].TimeTick())
+	require.EqualValues(t, 15, filtered[1].TimeTick())
+	filtered, err = ro.ReadRange(ctx, anchor.MessageID(), 13, 14, "v1")
+	require.NoError(t, err)
+	require.Len(t, filtered, 1)
+	require.Equal(t, commit.MessageID(), filtered[0].MessageID())
+	txn := all[1].(message.ImmutableTxnMessage)
+	require.Equal(t, 1, txn.Size())
+	require.NoError(t, txn.RangeOver(func(m message.ImmutableMessage) error {
+		require.True(t, body.MessageID().EQ(m.MessageID()))
+		return nil
+	}))
+	// Evict only the pre-commit confirmation. The durable prefix has seen
+	// BeginTxn and Insert, but only the cached suffix owns their commit.
+	b := replica.NewBuffer(10, replica.WithCheckpointID(anchor.MessageID()), replica.WithRangeReader(ro), replica.WithL1MaxBytes(int64(all[1].EstimateSize()+txn.Begin().EstimateSize()+txn.Commit().EstimateSize()+all[2].EstimateSize())))
+	defer b.Close()
+	b.Observe(all, 15)
+	c, _, err := b.Pin(true)
+	require.NoError(t, err)
+	defer c.Close()
+	got, err := c.TakeAvailable(ctx)
+	require.NoError(t, err)
+	require.Len(t, got, 3)
+	require.EqualValues(t, 13, got[0].TimeTick())
+	require.Same(t, txn, got[1])
+	require.EqualValues(t, 15, got[2].TimeTick())
+	empty, err := ro.ReadRange(ctx, anchor.MessageID(), 15, 15, "")
+	require.NoError(t, err)
+	require.Empty(t, empty)
+	canceled, stop := context.WithCancel(ctx)
+	stop()
+	_, err = ro.ReadRange(canceled, anchor.MessageID(), 15, 16, "")
+	require.ErrorIs(t, err, context.Canceled)
+	ro.availableCancel()
+	_, err = ro.ReadRange(ctx, anchor.MessageID(), 15, 16, "")
+	require.ErrorIs(t, err, context.Canceled)
+	ro.Close()
+	_, err = ro.ReadRange(ctx, anchor.MessageID(), 15, 16, "")
+	require.Error(t, err)
 }

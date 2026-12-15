@@ -23,12 +23,15 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/cmd/components"
 	"github.com/milvus-io/milvus/internal/storagev2"
 	"github.com/milvus-io/milvus/internal/util/fileresource"
+	"github.com/milvus-io/milvus/internal/util/pathutil"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
@@ -323,5 +326,32 @@ func TestShouldInitCipherAtStartup(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.want, tc.roles.shouldInitCipherAtStartup())
 		})
+	}
+}
+
+func TestStreamingNodeRootCacheCleanup(t *testing.T) {
+	paramtable.Init()
+	cfg := paramtable.Get()
+	old := cfg.LocalStorageCfg.Path.SwapTempValue(t.TempDir())
+	defer cfg.LocalStorageCfg.Path.SwapTempValue(old)
+	defer mockey.Mock(components.NewStreamingNode).Return(nil, context.Canceled).Build().UnPatch()
+	for _, tc := range []struct {
+		posix       string
+		query, keep bool
+	}{
+		{"false", false, false}, {"true", false, true}, {"false", true, true},
+	} {
+		oldMode := cfg.CommonCfg.EnablePosixMode.SwapTempValue(tc.posix)
+		dir := pathutil.GetPath(pathutil.WALReadAheadPath, 10)
+		require.NoError(t, os.MkdirAll(dir, 0o700))
+		roles := &MilvusRoles{EnableQueryNode: tc.query}
+		_, err := roles.runStreamingNode(t.Context(), true).Await()
+		cfg.CommonCfg.EnablePosixMode.SwapTempValue(oldMode)
+		require.ErrorIs(t, err, context.Canceled)
+		if tc.keep {
+			require.DirExists(t, dir)
+		} else {
+			require.NoDirExists(t, dir)
+		}
 	}
 }

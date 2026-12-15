@@ -173,7 +173,7 @@ func (s *FrozenSnapshot) Prepare(ctx context.Context, target types.PChannelInfo,
 	if err := r.initRecoveryModules(ctx, s.vchannels, s.segments, summary); err != nil {
 		return err
 	}
-	batch, err := cursor.TakeAvailable()
+	batch, err := cursor.TakeAvailable(ctx)
 	if err != nil {
 		return err
 	}

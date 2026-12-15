@@ -2,7 +2,10 @@ package adaptor
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
+	"path/filepath"
+	"strconv"
 	"sync"
 
 	"github.com/cockroachdb/errors"
@@ -19,6 +22,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel"
+	"github.com/milvus-io/milvus/internal/util/pathutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/util"
 	"github.com/milvus-io/milvus/internal/views/qviews"
@@ -86,6 +90,8 @@ func NewOpenerAdaptor(builders []interceptors.InterceptorBuilder) wal.Opener {
 // It supports opening different WALImpls dynamically at runtime.
 type openerAdaptorImpl struct {
 	mlog.Binder
+	diskOnce   sync.Once
+	diskBudget *replica.DiskBudget
 
 	lifetime            *typeutil.Lifetime
 	mu                  sync.Mutex                               // protects openerCache
@@ -257,7 +263,7 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 			}
 			// The scanner feeds bounded recovery. Its persisted views need the
 			// recovered writer and are registered at the startup barrier below.
-			readSide, err = o.startReadReplica(ctx, o.replicaReadBackend(raw), cp, false)
+			readSide, err = o.startReadReplica(ctx, o.replicaReadBackend(raw), cp, false, false)
 			if err != nil {
 				return nil, err
 			}
@@ -342,7 +348,7 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 		}),
 		recovery.WithPublishedCheckpoint(func(cp *utility.WALCheckpoint) {
 			if readSide != nil {
-				readSide.replicaBuffer.Truncate(cp.TimeTick)
+				readSide.replicaBuffer.TruncateWithID(cp.TimeTick, cp.MessageID)
 				roWAL.replicaPublisher.PublishCheckpoint(cp.IntoProto())
 			}
 		}),
@@ -408,6 +414,7 @@ func (o *openerAdaptorImpl) openWriter(ctx context.Context, l walimpls.WALImpls,
 	wal.viewResourceManager = rs.VChannelManager()
 	if readSide != nil {
 		readSide.stopFollowing()
+		readSide.replicaBuffer.SetCacheEnabled(false)
 		readSide.readQueries.SetWriter(true)
 		wal.queryViewHandler = readSide.readViews
 		wal.replicaViews = newWriterViewControl(roWAL.availableCtx, readSide, roWAL.replicaPublisher, persistedViews, catalog)
@@ -482,7 +489,7 @@ func (o *openerAdaptorImpl) openReadReplica(ctx context.Context, channel types.P
 	if err != nil {
 		return nil, err
 	}
-	r, err := o.startReadReplica(ctx, o.replicaReadBackend(l), cp, true)
+	r, err := o.startReadReplica(ctx, o.replicaReadBackend(l), cp, true, true)
 	if err != nil {
 		return nil, err
 	}
@@ -490,11 +497,19 @@ func (o *openerAdaptorImpl) openReadReplica(ctx context.Context, channel types.P
 	return r, nil
 }
 
-func (o *openerAdaptorImpl) startReadReplica(ctx context.Context, l walimpls.WALImpls, cp *utility.WALCheckpoint, recoverViews bool) (*roWALAdaptorImpl, error) {
+func (o *openerAdaptorImpl) startReadReplica(ctx context.Context, l walimpls.WALImpls, cp *utility.WALCheckpoint, recoverViews, cacheEnabled bool) (*roWALAdaptorImpl, error) {
 	id := o.idAllocator.Allocate()
 	r := adaptImplsToROWAL(l, func() { o.walInstances.Remove(id) })
 	r.replicaOpener = o
-	r.replicaBuffer = replica.NewBuffer(cp.TimeTick)
+	cfg := paramtable.Get()
+	stream := &cfg.StreamingCfg
+	channel := l.Channel()
+	o.diskOnce.Do(func() { o.diskBudget = replica.NewDiskBudget(stream.WALReplicaReadAheadBufferDiskCapacity.GetAsSize()) })
+	dir := filepath.Join(pathutil.GetPath(pathutil.WALReadAheadPath, paramtable.GetNodeID()), base64.RawURLEncoding.EncodeToString([]byte(channel.Name)), strconv.FormatInt(channel.WALReplicaID, 10))
+	r.replicaBuffer = replica.NewBuffer(cp.TimeTick,
+		replica.WithCheckpointID(cp.MessageID), replica.WithRangeReader(r), replica.WithCacheEnabled(cacheEnabled),
+		replica.WithL1MaxBytes(stream.WALReplicaReadAheadBufferMemoryCapacity.GetAsSize()),
+		replica.WithDiskBudget(dir, stream.WALReplicaReadAheadBufferDiskSegmentSize.GetAsSize(), o.diskBudget))
 	r.readQueries = vchannel.NewReplicaQueries(r.availableCtx, l.Channel().Name, r.replicaBuffer, cp.TimeTick)
 	if recoverViews {
 		persisted, err := resource.Resource().StreamingNodeCatalog().ListQueryViews(ctx, l.Channel().Name)

@@ -107,7 +107,7 @@ func (q *ReplicaQueries) tryCaptureFromWriter(ctx context.Context, meta *viewpb.
 	}
 	var delta []message.ImmutableMessage
 	if q.through > snap.observed {
-		delta, err = cursor.WindowAfter(snap.observed, q.through)
+		delta, err = cursor.WindowAfter(ctx, snap.observed, q.through, meta.Vchannel)
 		if err != nil {
 			return true, err
 		}

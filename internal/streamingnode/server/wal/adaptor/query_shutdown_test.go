@@ -14,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore/kv/streamingnode"
 	"github.com/milvus-io/milvus/internal/mocks/streamingnode/server/wal/interceptors/shard/mock_shards"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
@@ -126,6 +127,7 @@ func newQueryShutdownTestWAL(
 	owner := roWAL
 	if replicated {
 		w.readSide = adaptImplsToROWAL(newFirstTimeTickWALImpls(nil), func() {})
+		w.readSide.replicaBuffer = replica.NewBuffer(0, replica.WithCacheEnabled(false))
 		owner = w.readSide
 	}
 	w.queryViewHandler = snview.RecoverPChannelSNQueryViewHandler(

@@ -347,7 +347,7 @@ func (q *ReplicaQueries) captureView(ctx context.Context, meta *viewpb.QueryView
 	if err := q.waitForWALLocked(ctx, max(floor, base.frontier)); err != nil {
 		return err
 	}
-	tail, err := cursor.Window(q.through)
+	tail, err := cursor.Window(ctx, q.through, meta.Vchannel)
 	if err != nil {
 		return err
 	}
