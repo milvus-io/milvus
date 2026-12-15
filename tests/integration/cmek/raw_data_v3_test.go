@@ -36,8 +36,8 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/metricsinfo"
 	"github.com/milvus-io/milvus/pkg/v3/util/testutils"
 	"github.com/milvus-io/milvus/tests/integration/cmek/inspector"
 )
@@ -56,8 +56,11 @@ func (s *RawDataV3Suite) SetupSuite() {
 }
 
 func TestRawDataV3Suite(t *testing.T) {
-	t.Skip("IT introduced by #53450: QueryView adaptation and acceptance deferred to a separate PR")
 	suite.Run(t, new(RawDataV3Suite))
+}
+
+func (s *RawDataV3Suite) TestNullDefaultAndEmptyValues() {
+	s.runRawDataCampaign(newRawValuesCampaign(), "")
 }
 
 func (s *RawDataV3Suite) TestParquetRawScalar() {
@@ -127,27 +130,31 @@ func (s *rawDataSuite) inspectRawDataV3(ctx context.Context, segments []*datapb.
 	return expected, sample
 }
 
-type v3LoadedIdentity struct {
-	NodeID   int64
-	Version  int64
-	Manifest inspector.ManifestLocatorV3
+type v3Placement struct {
+	NodeID, ReplicaID int64
+}
+
+type v3Assignment struct {
+	v3Placement
+	ManifestVersion int64
 }
 
 type v3ReadSnapshot struct {
-	Loaded        map[int64][]v3LoadedIdentity
-	Serving       map[int64][]int64
-	Growing       bool
-	Unserviceable bool
+	Loaded   map[int64][]int64
+	Serving  map[int64][]v3Placement
+	Assigned map[int64][]v3Assignment
 }
 
 func (snapshot v3ReadSnapshot) matches(expected, current map[int64]inspector.ManifestLocatorV3) bool {
-	if snapshot.Growing || snapshot.Unserviceable || len(expected) == 0 || !maps.Equal(expected, current) || len(snapshot.Loaded) != len(expected) || len(snapshot.Serving) != len(expected) {
+	if len(expected) == 0 || !maps.Equal(expected, current) || len(snapshot.Loaded) != len(expected) ||
+		len(snapshot.Serving) != len(expected) || len(snapshot.Assigned) != len(expected) {
 		return false
 	}
-	for segmentID, manifest := range expected {
-		loaded, serving := snapshot.Loaded[segmentID], snapshot.Serving[segmentID]
-		if len(loaded) != 1 || len(serving) != 1 || loaded[0].NodeID <= 0 || loaded[0].Version <= 0 ||
-			loaded[0].Manifest != manifest || loaded[0].NodeID != serving[0] {
+	for id, manifest := range expected {
+		loaded, serving, assigned := snapshot.Loaded[id], snapshot.Serving[id], snapshot.Assigned[id]
+		if len(loaded) != 1 || len(serving) != 1 || len(assigned) != 1 || loaded[0] <= 0 ||
+			loaded[0] != serving[0].NodeID || assigned[0].v3Placement != serving[0] ||
+			manifest.Version <= 0 || assigned[0].ManifestVersion != manifest.Version {
 			return false
 		}
 	}
@@ -184,54 +191,70 @@ func (s *rawDataSuite) manifestIdentity(segments []*datapb.SegmentInfo) map[int6
 }
 
 func (s *rawDataSuite) parquetReadSnapshot(ctx context.Context, collectionID int64) v3ReadSnapshot {
-	snapshot := v3ReadSnapshot{Loaded: make(map[int64][]v3LoadedIdentity), Serving: make(map[int64][]int64)}
-	for _, client := range s.Cluster.GetAllStreamingAndQueryNodesClient() {
-		response, err := client.GetDataDistribution(ctx, &querypb.GetDataDistributionRequest{LastUpdateTs: 0, SupportDelta: false})
-		s.Require().NoError(merr.CheckRPCCall(response, err))
-		s.Require().False(response.GetIsDelta())
-		for _, segment := range response.GetSegments() {
-			if segment.GetCollection() != collectionID {
-				continue
-			}
-			locator, err := inspector.ParseManifestLocatorV3(segment.GetManifestPath())
-			s.Require().NoError(err)
-			snapshot.Loaded[segment.GetID()] = append(snapshot.Loaded[segment.GetID()], v3LoadedIdentity{response.GetNodeID(), segment.GetVersion(), locator})
+	snapshot := v3ReadSnapshot{
+		Loaded:   make(map[int64][]int64),
+		Serving:  make(map[int64][]v3Placement),
+		Assigned: make(map[int64][]v3Assignment),
+	}
+	segments, err := s.queryNodeSegments(ctx, collectionID)
+	s.Require().NoError(err)
+	for _, segment := range segments {
+		s.Require().Equal(collectionID, segment.CollectionID)
+		s.Require().Equal("Sealed", segment.State)
+		id := segment.SegmentID
+		snapshot.Loaded[id] = append(snapshot.Loaded[id], segment.NodeID)
+	}
+
+	// QueryCoord only returns Up placements in the latest serving QueryView.
+	response, err := s.Cluster.MixCoordClient.GetLoadSegmentInfo(ctx, &querypb.GetSegmentInfoRequest{CollectionID: collectionID})
+	s.Require().NoError(merr.CheckRPCCall(response, err))
+	for _, info := range response.GetInfos() {
+		s.Require().Equal(collectionID, info.GetCollectionID())
+		s.Require().Equal(commonpb.SegmentState_Sealed, info.GetSegmentState())
+		s.Require().Len(info.GetReplicaIds(), 1)
+		id := info.GetSegmentID()
+		for _, node := range info.GetNodeIds() {
+			snapshot.Serving[id] = append(snapshot.Serving[id], v3Placement{node, info.GetReplicaIds()[0]})
 		}
-		for _, view := range response.GetLeaderViews() {
-			if view.GetCollection() != collectionID {
-				continue
-			}
-			snapshot.Unserviceable = snapshot.Unserviceable || !view.GetStatus().GetServiceable()
-			snapshot.Growing = snapshot.Growing || len(view.GetGrowingSegmentIDs()) > 0 || len(view.GetGrowingSegments()) > 0
-			for id, distribution := range view.GetSegmentDist() {
-				snapshot.Serving[id] = append(snapshot.Serving[id], distribution.GetNodeID())
+	}
+
+	// QueryNode cannot serve an older manifest than its assigned minimum.
+	// A cold load and an unchanged DataCoord locator bound the other end.
+	for _, view := range s.parquetQueryViews(ctx, collectionID) {
+		meta := view.GetMeta()
+		s.Require().Equal(collectionID, meta.GetCollectionId())
+		if meta.GetState() != viewpb.QueryViewState_QueryViewStateUp {
+			continue
+		}
+		for _, node := range view.GetQueryNode() {
+			placement := v3Placement{node.GetNodeId(), meta.GetReplicaId()}
+			for _, partition := range node.GetPartitions() {
+				versions := partition.GetSegmentManifestVersions()
+				s.Require().Len(versions, len(partition.GetSegmentIds()))
+				for i, id := range partition.GetSegmentIds() {
+					snapshot.Assigned[id] = append(snapshot.Assigned[id], v3Assignment{placement, versions[i]})
+				}
 			}
 		}
 	}
 	return snapshot
 }
 
+func (s *rawDataSuite) parquetQueryViews(ctx context.Context, collectionID int64) []*viewpb.QueryViewOfShard {
+	prefix := path.Join("coord/qv", strconv.FormatInt(collectionID, 10))
+	return readPropagationRecords(ctx, s, prefix, func() *viewpb.QueryViewOfShard { return &viewpb.QueryViewOfShard{} })
+}
+
 func (s *rawDataSuite) waitParquetReleased(ctx context.Context, collectionID int64) {
+	// StreamingNodes no longer implement QueryNode metrics. Require physical
+	// QueryNode release and removal of every shard's persisted QueryView.
+	s.CheckCollectionCacheReleased(collectionID)
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
-	request, err := metricsinfo.ConstructRequestByMetricType(metricsinfo.SystemInfoMetrics)
-	s.Require().NoError(err)
 	for {
-		released := true
-		for _, client := range s.Cluster.GetAllStreamingAndQueryNodesClient() {
-			response, err := client.GetMetrics(ctx, request)
-			s.Require().NoError(merr.CheckRPCCall(response, err))
-			var info metricsinfo.QueryNodeInfos
-			s.Require().NoError(metricsinfo.UnmarshalComponentInfos(response.GetResponse(), &info))
-			s.Require().NotNil(info.QuotaMetrics)
-			for _, id := range info.QuotaMetrics.Effect.CollectionIDs {
-				if id == collectionID {
-					released = false
-				}
-			}
-		}
-		snapshot := s.parquetReadSnapshot(ctx, collectionID)
-		if released && len(snapshot.Loaded) == 0 && len(snapshot.Serving) == 0 && !snapshot.Growing {
+		segments, err := s.queryNodeSegments(ctx, collectionID)
+		s.Require().NoError(err)
+		if len(segments) == 0 && len(s.parquetQueryViews(ctx, collectionID)) == 0 {
 			return
 		}
 		select {
@@ -250,6 +273,7 @@ func (s *rawDataSuite) reloadRawDataV3(description *milvuspb.DescribeCollectionR
 	release, err := s.Cluster.MilvusClient.ReleaseCollection(ctx, &milvuspb.ReleaseCollectionRequest{DbName: s.dbName, CollectionName: collection})
 	s.Require().NoError(merr.CheckRPCCall(release, err))
 	s.waitParquetReleased(ctx, collectionID)
+	s.Require().Equal(expected, s.manifestIdentity(s.currentParquetSegments(ctx, collectionID)), "flush manifests changed before cold load")
 	load, err := s.Cluster.MilvusClient.LoadCollection(ctx, &milvuspb.LoadCollectionRequest{DbName: s.dbName, CollectionName: collection, ReplicaNumber: 1, LoadFields: c.loadFields})
 	s.Require().NoError(merr.CheckRPCCall(load, err))
 	s.WaitForLoadWithDB(ctx, s.dbName, collection)
@@ -270,7 +294,7 @@ func (s *rawDataSuite) reloadRawDataV3(description *milvuspb.DescribeCollectionR
 // in each key mode; never obtain the DEK from a production plugin or reader.
 func (s *RawDataV3Suite) assertParquetKeyModes(sample parquetKeySample, collectionID int64) {
 	raw, rows, objectPath := sample.raw, sample.object.Rows, sample.object.Path
-	key := fixtureParquetKey(s.T(), sample.edek, s.ezID, collectionID)
+	key := fixtureDataKey(s.T(), sample.edek, s.ezID, collectionID)
 	digest := sha256.Sum256(raw)
 	table, err := inspector.ReadEncryptedParquet(raw, key)
 	s.Require().NoError(err, "correct key must read the complete representative object")
