@@ -3396,7 +3396,7 @@ func (m *Meta) CompleteBumpSchemaVersionCompactionMutation(
 	//
 	// runSchemaVersionBumpOnly ships nil, which preserves oldSegment.Stats.
 	if resultManifest != currentManifest {
-		if delta := resultSegment.GetStats(); delta != nil {
+		if delta := materializationDelta(resultSegment); delta != nil {
 			cloned.Stats = addStatsDelta(m.Ctx, segmentID, cloned.GetStats(), delta)
 			mlog.Info(m.Ctx, "meta update: applied schema bump stats increment",
 				mlog.Int64("segmentID", segmentID),

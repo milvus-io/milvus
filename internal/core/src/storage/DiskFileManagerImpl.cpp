@@ -41,6 +41,7 @@
 #include "arrow/buffer.h"
 #include "arrow/filesystem/filesystem.h"
 #include "arrow/io/memory.h"
+#include "arrow/util/bitmap_ops.h"
 #include "arrow/util/thread_pool.h"
 #include "boost/filesystem/path.hpp"
 #include "common/Common.h"
@@ -80,6 +81,38 @@ namespace milvus::storage {
 
 namespace {
 std::atomic<uint64_t> g_file_path_generation{0};
+
+// A complete read may contain only the suffix written after a field was added.
+// Align valid vector IDs to their segment offsets before persisting the bitmap.
+bool
+AdmitNullableVectorRows(const Config& config,
+                        uint32_t valid_rows,
+                        uint64_t& decoded_rows,
+                        std::vector<uint8_t>& bitmap) {
+    if (!config.contains(MIN_EFFECTIVE_ROWS_KEY)) {
+        return true;
+    }
+    const auto expected_rows = config.at(INDEX_NUM_ROWS_KEY).get<int64_t>();
+    if (expected_rows < 0 ||
+        decoded_rows > static_cast<uint64_t>(expected_rows)) {
+        ThrowInfo(DataFormatBroken,
+                  "decoded more than {} vector rows",
+                  expected_rows);
+    }
+    if (valid_rows < config.at(MIN_EFFECTIVE_ROWS_KEY).get<int64_t>()) {
+        return false;
+    }
+    const auto prefix = expected_rows - decoded_rows;
+    if (prefix > 0) {
+        std::vector<uint8_t> aligned(
+            arrow::bit_util::BytesForBits(expected_rows), 0);
+        arrow::internal::CopyBitmap(
+            bitmap.data(), 0, decoded_rows, aligned.data(), prefix);
+        bitmap.swap(aligned);
+        decoded_rows = expected_rows;
+    }
+    return true;
+}
 
 // The index ID domain of an element-level VectorArray is its logical
 // elements, excluding null parent rows; the staged payload stays compact.
@@ -894,7 +927,7 @@ DiskFileManagerImpl::cache_raw_data_to_disk_internal(const Config& config) {
         config, index::VALID_DATA_PATH_KEY);
     std::vector<uint8_t> valid_bitmap;
     uint64_t total_num_rows = 0;
-    bool nullable = false;
+    bool nullable = config.contains(MIN_EFFECTIVE_ROWS_KEY);
 
     // get batch raw data from s3 and write batch data to disk file
     // TODO: load and write of different batches at the same time
@@ -920,7 +953,7 @@ DiskFileManagerImpl::cache_raw_data_to_disk_internal(const Config& config) {
                                                      valid_bitmap,
                                                      total_num_rows);
                 } else if (valid_data_path.has_value() &&
-                           field_data->IsNullable()) {
+                           (nullable || field_data->IsNullable())) {
                     nullable = true;
                     auto rows = field_data->get_num_rows();
                     if (rows > 0) {
@@ -930,7 +963,8 @@ DiskFileManagerImpl::cache_raw_data_to_disk_internal(const Config& config) {
                             valid_bitmap.resize(new_size, 0);
                         }
                         for (int64_t i = 0; i < rows; ++i) {
-                            if (field_data->is_valid(i)) {
+                            if (!field_data->IsNullable() ||
+                                field_data->is_valid(i)) {
                                 set_bit(valid_bitmap, total_num_rows + i);
                             }
                         }
@@ -962,6 +996,11 @@ DiskFileManagerImpl::cache_raw_data_to_disk_internal(const Config& config) {
 
     if (batch_files.size() > 0) {
         FetchRawData();
+    }
+
+    if (!AdmitNullableVectorRows(
+            config, num_rows, total_num_rows, valid_bitmap)) {
+        return {};
     }
 
     // For vector arrays, num_rows should be the total flattened vector count,
@@ -1203,7 +1242,7 @@ DiskFileManagerImpl::cache_raw_data_to_disk_storage_v2(const Config& config) {
     uint32_t var_dim = 0;
     int64_t write_offset = sizeof(num_rows) + sizeof(var_dim);
 
-    bool nullable = false;
+    bool nullable = config.contains(MIN_EFFECTIVE_ROWS_KEY);
     uint64_t total_num_rows = 0;
     std::vector<uint8_t> valid_bitmap;
 
@@ -1230,7 +1269,7 @@ DiskFileManagerImpl::cache_raw_data_to_disk_storage_v2(const Config& config) {
                     valid_bitmap.resize(new_size, 0);
                 }
                 for (int64_t i = 0; i < rows; ++i) {
-                    if (field_data->is_valid(i)) {
+                    if (!field_data->IsNullable() || field_data->is_valid(i)) {
                         set_bit(valid_bitmap, total_num_rows + i);
                     }
                 }
@@ -1279,6 +1318,11 @@ DiskFileManagerImpl::cache_raw_data_to_disk_storage_v2(const Config& config) {
         for (auto& field_data : field_datas) {
             consume_field_data(field_data);
         }
+    }
+
+    if (!AdmitNullableVectorRows(
+            config, num_rows, total_num_rows, valid_bitmap)) {
+        return {};
     }
 
     // For vector arrays, num_rows should be the total flattened vector count,
