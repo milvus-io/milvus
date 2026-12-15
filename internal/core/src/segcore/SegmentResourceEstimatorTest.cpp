@@ -2408,11 +2408,10 @@ TEST_F(SegmentResourceEstimatorTest, ExternalMarginRequiresRawRead) {
     EXPECT_EQ(estimate(2).added_usage.disk_bytes, 0);
 }
 
-TEST_F(SegmentResourceEstimatorTest, ExternalLazySkipsOnlyEagerFieldCost) {
+TEST_F(SegmentResourceEstimatorTest, ExternalStatelessIncludesResidency) {
     proto::cgo::BatchLoadResourceRequest request;
     auto* segment = AddFieldSegment(request, proto::schema::Int64, 1000);
     segment->set_external_collection(true);
-    segment->set_external_lazy_load(true);
     const auto usage = EstimateSegmentResources(request)[0];
     EXPECT_EQ(usage.final_memory_bytes, 1000);
 }

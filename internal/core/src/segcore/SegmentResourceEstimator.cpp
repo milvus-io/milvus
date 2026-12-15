@@ -705,6 +705,7 @@ struct EstimateOptions {
     double external_raw_data_factor{1};
     bool external_heap{false};
     bool external_mmap{false};
+    bool defer_external_payload{false};
     uint64_t projection_rows{0};
     std::unordered_map<FieldId, bool> retained_source_mmap{};
 };
@@ -977,7 +978,7 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
         }
         // Stateless estimates include eventual residency. A prepared diff
         // must not count deferred external payload as a new allocation.
-        const bool deferred = external && input.external_lazy_load();
+        const bool deferred = external && options.defer_external_payload;
         if (planned_raw_heap && !external && bytes && i < reader_count) {
             if (group.child_fields().empty()) {
                 planned_raw_heap->emplace(FieldId(group.fieldid()), heap);
@@ -987,7 +988,7 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                 }
             }
         }
-        if (!deferred || profile == nullptr) {
+        if (!deferred) {
             if (disk) {
                 usage.final_disk_bytes =
                     SaturatingAdd(usage.final_disk_bytes, persistent_bytes);
@@ -1284,7 +1285,7 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
             estimate_options.external_heap |= !action.policy.fields.enable_mmap;
             estimate_options.external_mmap |= action.policy.fields.enable_mmap;
         });
-        input.set_external_lazy_load(!reads);
+        estimate_options.defer_external_payload = !reads;
     }
     // Use the captured layout, not a later Go collection schema snapshot.
     auto* schema = input.mutable_schema();
@@ -1696,7 +1697,7 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
                 }
             });
         };
-        if (supplied.empty() && !input.external_lazy_load() &&
+        if (supplied.empty() && !estimate_options.defer_external_payload &&
             target.GetEstimatedBytesPerRow() > 0) {
             auto* group = input.add_fields();
             add_external_projection(group);
@@ -1913,7 +1914,7 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
             SaturatingAdd(result.mmap_field_count,
                           unknown_mmap_count - (aggregated_mmap ? 1u : 0u));
         if (unknown_heap && unknown_mmap_count != 0 &&
-            !input.external_lazy_load()) {
+            !estimate_options.defer_external_payload) {
             // The aggregated projection accounts for one storage mode; unknown
             // mixed projections need the same byte allowance in the other mode.
             if (aggregated_mmap) {

@@ -89,7 +89,7 @@ message SegmentLoadResources {
   repeated LoadIndexInfo indexes = 3;
   int64 storage_version = 4;
   bool external_collection = 5;
-  bool external_lazy_load = 6;
+  reserved 6;
   bool has_manifest = 7; // Manifest scalar columns remain resident with raw-capable indexes.
 }
 
