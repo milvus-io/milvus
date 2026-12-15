@@ -24,7 +24,10 @@
 #include <string>
 #include <utility>
 
+#include "common/Consts.h"
 #include "common/FieldData.h"
+#include "index/IndexTypeAdapter.h"
+#include "index/Meta.h"
 #include "indexbuilder/VectorBuildMaterializer.h"
 #include "indexbuilder/VectorDiskBuildMaterializer.h"
 
@@ -175,6 +178,26 @@ TEST_F(VectorDiskBuildMaterializerTest, DirectInputRemainsResident) {
     EXPECT_NO_THROW(std::move(materializer).Build());
 }
 
+TEST_F(VectorDiskBuildMaterializerTest, EmptyDirectInput) {
+    VectorDiskBuildMaterializer materializer(files_->Path(),
+                                             DataType::VECTOR_FLOAT,
+                                             DataType::VECTOR_FLOAT,
+                                             kDim,
+                                             false,
+                                             false,
+                                             0,
+                                             kFamily,
+                                             {{"use_memory", true}});
+    EXPECT_EQ(materializer.MutableInput(), nullptr);
+    materializer.FinishInput(0);
+    try {
+        materializer.FinishPrimary();
+        FAIL() << "an empty disk vector index must not be built";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), DataIsEmpty);
+    }
+}
+
 TEST_F(VectorDiskBuildMaterializerTest, NullableInputUsesFieldCapacity) {
     // Include absent legacy metadata and an underestimate requiring growth.
     for (const int64_t bytes : {0, 8, 32, 128}) {
@@ -279,6 +302,29 @@ class InspectingResidentBuilder
         return nullptr;
     }
 };
+
+TEST(VectorBuildMaterializerTest, EmptyDirectInput) {
+    auto adapted = index::AdaptIndexType({
+        .index_type = "FLAT",
+        .field_type = DataType::VECTOR_FLOAT,
+        .params = {{index::METRIC_TYPE, "L2"}, {DIM_KEY, kDim}},
+    });
+    VectorBuildMaterializer materializer(DataType::VECTOR_FLOAT,
+                                         adapted.value_type,
+                                         kDim,
+                                         false,
+                                         0,
+                                         adapted.family,
+                                         adapted.params);
+    EXPECT_EQ(materializer.MutableInput(), nullptr);
+    materializer.FinishInput(0);
+    try {
+        std::move(materializer).Build();
+        FAIL() << "an empty memory vector index must not be built";
+    } catch (const SegcoreError& error) {
+        EXPECT_EQ(error.get_error_code(), DataIsEmpty);
+    }
+}
 
 TEST(VectorBuildMaterializerTest, NullableInputUsesFieldCapacity) {
     constexpr const char* family = "test_nullable_resident_capacity";

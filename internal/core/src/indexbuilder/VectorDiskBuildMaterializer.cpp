@@ -498,7 +498,7 @@ VectorDiskBuildMaterializer::MutableInput() {
 void
 VectorDiskBuildMaterializer::FinishInput(size_t rows) {
     AssertState(State::Feeding, "finish resident input on");
-    AssertInfo(input_.Data() && rows == size_t(expected_rows_) &&
+    AssertInfo((input_.Data() || rows == 0) && rows == size_t(expected_rows_) &&
                    rows <= std::numeric_limits<uint32_t>::max(),
                "resident vector input has unexpected row count {}",
                rows);

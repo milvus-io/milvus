@@ -648,7 +648,8 @@ VectorBuildMaterializer::MutableInput() {
 void
 VectorBuildMaterializer::FinishInput(size_t rows) {
     AssertOpen("finish input for");
-    AssertInfo(input_.Data() && rows == static_cast<size_t>(expected_rows_) &&
+    AssertInfo((input_.Data() || rows == 0) &&
+                   rows == static_cast<size_t>(expected_rows_) &&
                    layout_.LogicalRows() == 0,
                "direct vector input has {} rows, expected {}",
                rows,
