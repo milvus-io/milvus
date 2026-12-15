@@ -9515,7 +9515,8 @@ ChunkedSegmentSealedImpl::ReopenSchemaLocked(milvus::OpContext* op_ctx,
     sch = new_local.BindManifestFields(sch);
     new_local.ReplaceSchemaForReopen(sch);
 
-    auto diff = current_mutable.ComputeDiff(new_local, sch, current);
+    const auto existing = LoadDiffInputState::Capture(current.get());
+    auto diff = current_mutable.ComputeDiffFromState(new_local, sch, existing);
     new_local.SetFieldsFilledWithDefault(
         current_mutable.GetDefaultFilledFieldsForNewInfo(new_local));
     // Populate manifest cache before publishing; readers do not take
@@ -9536,8 +9537,7 @@ ChunkedSegmentSealedImpl::ReopenSchemaLocked(milvus::OpContext* op_ctx,
     staged->commit_ts = current->commit_ts;
     NormalizePublishedState(*staged);
     StagedStateCommitter committer(*this, next_runtime.get(), staged.get());
-    PrepareLoadActions(
-        new_local, diff, sch, LoadDiffInputState::Capture(current.get()));
+    PrepareLoadActions(new_local, diff, sch, existing);
     StageLoadDiff(op_ctx, new_local, diff, sch, committer);
     FinalizeLoadDiff(op_ctx, new_local, diff, sch, committer);
     new_local.CompactRuntimeInfoForManifest();
@@ -9610,7 +9610,9 @@ ChunkedSegmentSealedImpl::Reopen(
         }
     }
 
-    auto diff = current_mutable.ComputeDiff(new_local, target_schema, current);
+    const auto existing = LoadDiffInputState::Capture(current.get());
+    auto diff = current_mutable.ComputeDiffFromState(
+        new_local, target_schema, existing);
     new_local.SetFieldsFilledWithDefault(
         current_mutable.GetDefaultFilledFieldsForNewInfo(new_local));
     // Populate manifest cache before publishing; readers do not take
@@ -9634,10 +9636,7 @@ ChunkedSegmentSealedImpl::Reopen(
     staged->commit_ts = current->commit_ts;
     NormalizePublishedState(*staged);
     StagedStateCommitter committer(*this, next_runtime.get(), staged.get());
-    PrepareLoadActions(new_local,
-                       diff,
-                       target_schema,
-                       LoadDiffInputState::Capture(current.get()));
+    PrepareLoadActions(new_local, diff, target_schema, existing);
     StageLoadDiff(op_ctx, new_local, diff, target_schema, committer);
     FinalizeLoadDiff(op_ctx, new_local, diff, target_schema, committer);
     new_local.CompactRuntimeInfoForManifest();
@@ -11125,13 +11124,11 @@ ChunkedSegmentSealedImpl::Load(milvus::tracer::TraceContext& trace_ctx,
         mutable_copy.SetTextIndexCreated(fid);
     }
     mutable_copy.ResolveLegacyBinlogChildFields(fields, nullptr);
-    auto diff = mutable_copy.GetLoadDiff(fields, snapshot);
+    const auto existing = LoadDiffInputState::Capture(snapshot.get());
+    auto diff = mutable_copy.GetLoadDiffFromState(fields, existing);
     LOG_DEBUG("Load segment {} with diff {}", id_, diff.ToString());
 
-    PrepareLoadActions(mutable_copy,
-                       diff,
-                       fields,
-                       LoadDiffInputState::Capture(snapshot.get()));
+    PrepareLoadActions(mutable_copy, diff, fields, existing);
     ApplyLoadDiff(op_ctx, mutable_copy, diff, fields, &timing);
 
     LOG_DEBUG("Successfully loaded segment {} with {} rows", id_, num_rows);
