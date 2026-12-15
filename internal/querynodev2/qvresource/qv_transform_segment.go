@@ -9,6 +9,7 @@ import (
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -66,14 +67,10 @@ func (s *queryViewTransformSegment) ApplyTransform(ctx context.Context, entry *s
 	if entry == nil {
 		return nil
 	}
-	deleteEntry := entry.GetDelete()
-	if deleteEntry == nil {
-		return nil
-	}
 	if ctx == nil {
 		ctx = context.TODO()
 	}
-	for _, block := range deleteEntry.GetBlocks() {
+	for _, block := range entry.GetDelete().GetBlocks() {
 		blockPartitionID := block.GetPartitionId()
 		if blockPartitionID != common.AllPartitionsID && blockPartitionID != s.PartitionID() {
 			mlog.Debug(ctx, "querynode transform segment skipped delete block by partition",
@@ -84,7 +81,7 @@ func (s *queryViewTransformSegment) ApplyTransform(ctx context.Context, entry *s
 			)
 			continue
 		}
-		pks, err := parseTransformDeletePrimaryKeys(block.GetPrimaryKeys())
+		pks, err := parseTransformPrimaryKeys(block.GetPrimaryKeys())
 		if err != nil {
 			return err
 		}
@@ -115,26 +112,53 @@ func (s *queryViewTransformSegment) ApplyTransform(ctx context.Context, entry *s
 			return err
 		}
 	}
+	for _, block := range entry.GetUpdate().GetBlocks() {
+		if block.GetPartitionId() != common.AllPartitionsID && block.GetPartitionId() != s.PartitionID() {
+			continue
+		}
+		body := block.GetUpdate()
+		if len(body.GetAssignments()) == 0 {
+			return merr.WrapErrDataIntegrityMsg("transform update has no assignments")
+		}
+		pks, err := parseTransformPrimaryKeys(body.GetPrimaryKeys())
+		if err != nil {
+			return err
+		}
+		candidates, _ := filterMaybeHitPrimaryKeys(s.segment, pks, nil)
+		if candidates.Len() == 0 {
+			continue
+		}
+		if candidates.Len() != pks.Len() {
+			ids, err := storage.ParsePrimaryKeysBatch2IDs(candidates)
+			if err != nil {
+				return err
+			}
+			body = &messagespb.UpdateMessageBody{PrimaryKeys: ids, Assignments: body.Assignments}
+		}
+		if err := s.segment.ApplyUpdates(ctx, entry.GetTimeTick(), body); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
-func parseTransformDeletePrimaryKeys(ids *schemapb.IDs) (pks storage.PrimaryKeys, err error) {
+func parseTransformPrimaryKeys(ids *schemapb.IDs) (pks storage.PrimaryKeys, err error) {
 	if ids == nil || ids.IdField == nil {
-		return nil, merr.WrapErrServiceInternalMsg("transform delete primary keys are empty")
+		return nil, merr.WrapErrServiceInternalMsg("transform primary keys are empty")
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			pks = nil
 			if cause, ok := recovered.(error); ok {
-				err = merr.Wrap(cause, "failed to parse transform delete primary keys")
+				err = merr.Wrap(cause, "failed to parse transform primary keys")
 			} else {
-				err = merr.WrapErrServiceInternalMsg("failed to parse transform delete primary keys: %v", recovered)
+				err = merr.WrapErrServiceInternalMsg("failed to parse transform primary keys: %v", recovered)
 			}
 		}
 	}()
 	pks = storage.ParseIDs2PrimaryKeysBatch(ids)
 	if pks == nil {
-		return nil, merr.WrapErrServiceInternalMsg("failed to parse transform delete primary keys")
+		return nil, merr.WrapErrServiceInternalMsg("failed to parse transform primary keys")
 	}
 	return pks, nil
 }
@@ -148,7 +172,7 @@ func (s *queryViewTransformSegment) Release(ctx context.Context) error {
 
 func filterMaybeHitPrimaryKeys(segment qvLoadedSegment, pks storage.PrimaryKeys, timestamps []typeutil.Timestamp) (storage.PrimaryKeys, []typeutil.Timestamp) {
 	candidate, ok := segment.(qvPKCandidateSegment)
-	if !ok || pks == nil || pks.Len() == 0 || len(timestamps) != pks.Len() || !candidate.PkCandidateExist() {
+	if !ok || pks == nil || pks.Len() == 0 || (timestamps != nil && len(timestamps) != pks.Len()) || !candidate.PkCandidateExist() {
 		return pks, timestamps
 	}
 
@@ -165,13 +189,18 @@ func filterMaybeHitPrimaryKeys(segment qvLoadedSegment, pks storage.PrimaryKeys,
 	if !ok {
 		return pks, timestamps
 	}
-	filteredTimestamps := make([]typeutil.Timestamp, 0, len(timestamps))
+	var filteredTimestamps []typeutil.Timestamp
+	if timestamps != nil {
+		filteredTimestamps = make([]typeutil.Timestamp, 0, len(timestamps))
+	}
 	for i, hit := range hits {
 		if !hit {
 			continue
 		}
 		filtered.MustAppend(raw[i])
-		filteredTimestamps = append(filteredTimestamps, timestamps[i])
+		if timestamps != nil {
+			filteredTimestamps = append(filteredTimestamps, timestamps[i])
+		}
 	}
 	return filtered, filteredTimestamps
 }
@@ -185,4 +214,8 @@ func newPrimaryKeysLike(pks storage.PrimaryKeys) (storage.PrimaryKeys, bool) {
 	default:
 		return nil, false
 	}
+}
+
+func (s *queryViewTransformSegment) GCUpdates(ctx context.Context, ts uint64) error {
+	return s.segment.GCUpdates(ctx, ts)
 }

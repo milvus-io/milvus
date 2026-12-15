@@ -543,7 +543,8 @@ TEST_P(RetrieveOutputFieldsPKTest, RetrieveByOffsetsUsesParallelFieldReads) {
                                               segment.get(),
                                               plan.get(),
                                               mutable_offsets.data(),
-                                              mutable_offsets.size());
+                                              mutable_offsets.size(),
+                                              MAX_TIMESTAMP);
         auto destroy_future = folly::makeGuard([&] { future_destroy(future); });
         void* raw_result = nullptr;
         auto pending = std::async(std::launch::async, [&] {
@@ -642,6 +643,7 @@ TEST_F(RetrieveOutputFieldsTest, OrderedArrowOutputUsesBothPoolsWithOneWorker) {
             return FillRetrieveFieldsOrdered(c_segments,
                                              2,
                                              plan.get(),
+                                             MAX_TIMESTAMP,
                                              indices,
                                              selected_offsets,
                                              3,
@@ -1295,6 +1297,7 @@ class SealedRetrieveOutputFieldsDeathTest : public ::testing::Test {
                 auto status = FillRetrieveFieldsOrdered(&c_segment,
                                                         1,
                                                         plan.get(),
+                                                        MAX_TIMESTAMP,
                                                         indices,
                                                         offsets.data(),
                                                         offsets.size(),
