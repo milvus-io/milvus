@@ -108,10 +108,10 @@ func TestObserveRecoveryAndAck(t *testing.T) {
 	require.NoError(t, bm.Observe(t.Context(), schemaTestAck(msg, "x_vcchan", 110)))
 	require.False(t, task.joinAckCallbackScheduled)
 	require.Empty(t, views.refreshed)
-	require.ErrorIs(t, bm.Ack(t.Context(), copyP), merr.ErrServiceUnavailable)
+	require.ErrorIs(t, bm.Ack(t.Context(), copyP, nil), merr.ErrServiceUnavailable)
 	// An observation racing an uncertain ACK must make the checkpoint durable before promotion.
 	require.NoError(t, bm.Observe(t.Context(), copyP))
-	require.NoError(t, bm.Ack(t.Context(), copyP))
+	require.NoError(t, bm.Ack(t.Context(), copyP, nil))
 	require.Equal(t, []int64{7}, views.refreshed)
 	require.NoError(t, bm.Observe(t.Context(), copyP))
 	require.Equal(t, 5, writes)
@@ -157,7 +157,7 @@ func TestForcePromoteWaitsForObservedConfig(t *testing.T) {
 	msg := createAlterReplicateConfigBroadcastMsg([]string{"p0_vcchan", "p1"}, false).WithBroadcastID(10)
 	first, second := schemaTestAck(msg, "p0_vcchan", 10), schemaTestAck(msg, "p1", 20)
 	bm := newBroadcastTaskManager(nil)
-	require.NoError(t, bm.Ack(t.Context(), first))
+	require.NoError(t, bm.Ack(t.Context(), first, nil))
 	require.NoError(t, bm.Observe(t.Context(), second))
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -198,7 +198,7 @@ func TestForcePromoteWaitsForObservedConfig(t *testing.T) {
 	defer cancel()
 	done = runRepair(bm)
 	require.Equal(t, 2, writes, "the dirty write retries once, recovery must not rewrite Ignore")
-	require.NoError(t, bm.Ack(ctx, second))
+	require.NoError(t, bm.Ack(ctx, second, nil))
 	require.NoError(t, <-done)
 	require.Equal(t, streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE, task.State())
 	require.NoError(t, bm.Observe(ctx, second))
@@ -211,13 +211,13 @@ func TestLegacyAckLeavesMissingCopiesRepairable(t *testing.T) {
 	msg := createNewBroadcastMsg([]string{"p0", "p1"}).WithBroadcastID(42)
 	task := &broadcastTask{msg: msg, task: &streamingpb.BroadcastTask{Message: msg.IntoMessageProto()}}
 	require.Zero(t, task.ControlChannelTimeTick(), "legacy task has no control channel")
-	task.copyAndSetAckedCheckpoints(schemaTestAck(msg, "p1", 10))
+	task.copyAndSetAckedCheckpoints(ackedMessage{msg: schemaTestAck(msg, "p1", 10)})
 	require.Equal(t, []*streamingpb.AckedCheckpoint{nil, nil}, task.task.ObservedCheckpoints)
 	pending := task.PendingBroadcastMessages()
 	require.Len(t, pending, 1)
 	require.Equal(t, "p0", pending[0].VChannel())
 	invalid := createNewBroadcastMsg([]string{"p2"}).WithBroadcastID(42)
-	require.Panics(t, func() { task.copyAndSetAckedCheckpoints(schemaTestAck(invalid, "p2", 11)) })
+	require.Panics(t, func() { task.copyAndSetAckedCheckpoints(ackedMessage{msg: schemaTestAck(invalid, "p2", 11)}) })
 }
 
 func TestForcePromoteCannotRepairBeforeDurableIgnore(t *testing.T) {
@@ -463,7 +463,7 @@ func TestForcePromoteDrainsFullyObservedAlias(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("promotion did not wait for the observed alias")
 	}
-	require.NoError(t, bm.Ack(ctx, copy))
+	require.NoError(t, bm.Ack(ctx, copy, nil))
 	require.NoError(t, <-done)
 	require.Equal(t, streamingpb.BroadcastTaskState_BROADCAST_TASK_STATE_TOMBSTONE, task.State())
 }

@@ -71,8 +71,8 @@ func TestShardAckAdvancesIndependentlyOfReplicatedAckAll(t *testing.T) {
 			early := []message.ImmutableMessage{schemaTestAck(drop, fast, 20), schemaTestAck(cut, fast, 30)}
 			bm := newBroadcastTaskManager(nil)
 			require.NoError(t, bm.AttachDataViews(ctx, (&testViewProvider{}).source()))
-			require.NoError(t, bm.Ack(ctx, schemaTestAck(creation, fast, 10)))
-			require.NoError(t, bm.Ack(ctx, early[0]))
+			require.NoError(t, bm.Ack(ctx, schemaTestAck(creation, fast, 10), nil))
+			require.NoError(t, bm.Ack(ctx, early[0], nil))
 			require.False(t, bm.HasPendingBroadcast(1, message.MessageTypeTruncateCollection))
 			bm.Close()
 
@@ -82,22 +82,22 @@ func TestShardAckAdvancesIndependentlyOfReplicatedAckAll(t *testing.T) {
 			require.NoError(t, next.AttachDataViews(ctx, (&testViewProvider{}).source()))
 			restored, ok := next.getBroadcastTaskByID(10)
 			require.True(t, ok)
-			require.NoError(t, next.Ack(ctx, early[1]))
-			require.NoError(t, next.Ack(ctx, schemaTestAck(creation, control, 12)))
-			require.NoError(t, next.Ack(ctx, schemaTestAck(creation, slow, 11)))
+			require.NoError(t, next.Ack(ctx, early[1], nil))
+			require.NoError(t, next.Ack(ctx, schemaTestAck(creation, control, 12), nil))
+			require.NoError(t, next.Ack(ctx, schemaTestAck(creation, slow, 11), nil))
 			select {
 			case <-entered:
 			case <-time.After(5 * time.Second):
 				t.Fatal("creation callback did not start")
 			}
-			require.NoError(t, next.Ack(ctx, early[1]))
+			require.NoError(t, next.Ack(ctx, early[1], nil))
 			close(publish)
 			select {
 			case <-saving:
 			case <-time.After(5 * time.Second):
 				t.Fatal("tombstone save did not start")
 			}
-			require.NoError(t, next.Ack(ctx, early[1]))
+			require.NoError(t, next.Ack(ctx, early[1], nil))
 			close(persist)
 			select {
 			case <-restored.done:
