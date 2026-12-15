@@ -53,7 +53,7 @@ class ColumnInterface {
 
     // Request-local random reads of scalar rows as offsets become known.
     // The Column and OpContext outlive this single-threaded getter. A missing
-    // value means NULL. Borrowed views remain valid until getter destruction.
+    // value means NULL.
     template <typename T>
     class Getter {
      public:
@@ -91,8 +91,8 @@ class ColumnInterface {
         Access access_;
     };
 
-    // Auto lets the column retain decoded data or copy individual scalars.
-    // Transient only allows GetOwn(). Cache retains sources across reads.
+    // Auto lets the column choose what to retain. Transient only allows GetOwn().
+    // Cache and Auto support Get(). Borrowed views live until getter destruction.
     enum class GetterPinPolicy { Cache, Transient, Auto };
     // Reject incompatible column/target pairs at open, even if no row is read.
     template <typename T>
