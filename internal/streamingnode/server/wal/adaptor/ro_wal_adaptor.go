@@ -173,9 +173,11 @@ func (w *roWALAdaptorImpl) closeReader() {
 	// begin to close the wal.
 	w.Logger().Info(context.TODO(), "wal begin to close...")
 	w.lifetime.SetState(typeutil.LifetimeStateStopped)
-	if w.readViews != nil {
+	if w.readViews != nil || w.readQueries != nil {
 		w.availableCancel()
-		w.readViews.StopQueryAcquisition()
+		if w.readViews != nil {
+			w.readViews.StopQueryAcquisition()
+		}
 	} else {
 		w.forceCancelAfterGracefulTimeout()
 	}
