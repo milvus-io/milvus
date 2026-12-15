@@ -50,6 +50,11 @@ func pkTestMeta(vchannel string, collectionID int64) *streamingpb.VChannelMeta {
 		State:    streamingpb.VChannelState_VCHANNEL_STATE_NORMAL,
 		CollectionInfo: &streamingpb.CollectionInfoOfVChannel{
 			CollectionId: collectionID,
+			PkIndex: &streamingpb.PKIndexOfVChannel{
+				IndexId:            200,
+				FieldId:            pkTestFieldID,
+				CheckpointTimeTick: 1,
+			},
 			Schemas: []*streamingpb.CollectionSchemaOfVChannel{{Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 				{FieldID: pkTestFieldID, Name: "pk", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
 			}}}},

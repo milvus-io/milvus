@@ -7,8 +7,8 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
@@ -567,7 +567,10 @@ func TestFrozenSnapshotStagedBroadcastAck(t *testing.T) {
 			var newModule func(moduleapi.Runtime) *broadcastAckModule
 			defer mockey.Mock(newBroadcastAckModule).Origin(&newModule).To(func(runtime moduleapi.Runtime) *broadcastAckModule {
 				m := newModule(runtime)
-				m.ack = func(_ context.Context, msg message.ImmutableMessage, _ *anypb.Any) error { events <- msg.TimeTick(); return nil }
+				m.ack = func(_ context.Context, msg message.ImmutableMessage, _ *anypb.Any) error {
+					events <- msg.TimeTick()
+					return nil
+				}
 				return m
 			}).Build().UnPatch()
 			defer mockey.Mock(commitLegacyImportVChannel).To(func(_ context.Context, req *datapb.HandleCommitVchannelRequest) error {
