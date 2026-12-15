@@ -258,6 +258,20 @@ ImportManifestFieldMetadata(const void* manifest) {
                 *static_cast<const LoonManifest*>(manifest))};
 }
 
+static milvus::segcore::ManifestFieldMetadata
+ReopenManifestMetadata(milvus::segcore::ChunkedSegmentSealedImpl& segment,
+                       const std::string& path,
+                       const void* manifest) {
+    if (manifest == nullptr) {
+        return {};
+    }
+    auto metadata = segment.GetCachedMetadataForManifest(path);
+    if (!metadata.groups) {
+        return ImportManifestFieldMetadata(manifest);
+    }
+    return metadata;
+}
+
 CStatus
 NewSealedSegmentWithCollection(CCollection collection,
                                int64_t segment_id,
@@ -341,11 +355,14 @@ AsyncPrepareSegmentLoadPlan(CSegmentInterface c_segment,
                             const int64_t* load_fields,
                             int64_t field_count) {
     using Plan = milvus::segcore::ChunkedSegmentSealedImpl::PreparedLoadPlan;
+    auto* segment = dynamic_cast<milvus::segcore::ChunkedSegmentSealedImpl*>(
+        static_cast<milvus::segcore::SegmentInterface*>(c_segment));
     std::exception_ptr error;
     std::optional<milvus::proto::segcore::SegmentLoadInfo> info;
     milvus::segcore::SealedFieldLayoutPtr fields;
     milvus::segcore::ManifestFieldMetadata metadata;
     try {
+        AssertInfo(segment != nullptr, "load plan requires sealed segment");
         if (load_blob != nullptr) {
             info.emplace();
             AssertInfo(info->ParseFromArray(load_blob, load_length),
@@ -360,7 +377,8 @@ AsyncPrepareSegmentLoadPlan(CSegmentInterface c_segment,
                 selected_fields,
                 std::vector<int64_t>(info->field_hints().begin(),
                                      info->field_hints().end())));
-            metadata = ImportManifestFieldMetadata(manifest);
+            metadata = ReopenManifestMetadata(
+                *segment, info->manifest_path(), manifest);
         }
     } catch (...) {
         error = std::current_exception();
@@ -368,7 +386,7 @@ AsyncPrepareSegmentLoadPlan(CSegmentInterface c_segment,
     auto future = milvus::futures::Future<Plan>::async(
         milvus::futures::getLoadCPUExecutor(),
         milvus::futures::ExecutePriority::HIGH,
-        [c_segment,
+        [segment,
          info = std::move(info),
          fields = std::move(fields),
          metadata = std::move(metadata),
@@ -376,10 +394,6 @@ AsyncPrepareSegmentLoadPlan(CSegmentInterface c_segment,
             if (error) {
                 std::rethrow_exception(error);
             }
-            auto* segment =
-                dynamic_cast<milvus::segcore::ChunkedSegmentSealedImpl*>(
-                    static_cast<milvus::segcore::SegmentInterface*>(c_segment));
-            AssertInfo(segment != nullptr, "load plan requires sealed segment");
             milvus::OpContext ctx(token);
             return segment
                 ->PrepareLoadPlan(
@@ -487,14 +501,8 @@ AsyncReopenSealedSegmentWithManifest(CTraceContext trace,
                 static_cast<milvus::segcore::SegmentInterface*>(c_segment));
         AssertInfo(segment != nullptr,
                    "borrowed schema reopen requires a sealed segment");
-        milvus::segcore::ManifestFieldMetadata metadata;
-        if (manifest != nullptr) {
-            metadata =
-                segment->GetCachedMetadataForManifest(info.manifest_path());
-            if (!metadata.groups) {
-                metadata = ImportManifestFieldMetadata(manifest);
-            }
-        }
+        auto metadata =
+            ReopenManifestMetadata(*segment, info.manifest_path(), manifest);
         auto layout =
             collection->GetSealedFieldLayout(milvus::segcore::LoadScope(
                 fields,
