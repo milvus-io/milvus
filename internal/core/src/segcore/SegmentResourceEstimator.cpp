@@ -175,16 +175,15 @@ FallbackFieldWidth(const FieldMeta& field) {
 }
 
 void
-EstimateTextIndexActions(const google::protobuf::RepeatedPtrField<
-                             proto::segcore::FieldBinlog>& sources_by_group,
-                         const proto::cgo::SegmentLoadResources& loading,
-                         bool scalar_mmap,
-                         bool vector_mmap,
-                         const SegmentLoadInfo& target,
-                         const LoadDiff& diff,
-                         const SealedFieldLayout& fields,
-                         double expansion,
-                         LoadDiffResourceEstimate& estimate) {
+EstimateTextIndexActions(
+    const google::protobuf::RepeatedPtrField<proto::segcore::FieldBinlog>&
+        sources_by_group,
+    const std::unordered_map<FieldId, bool>& planned_raw_heap,
+    const SegmentLoadInfo& target,
+    const LoadDiff& diff,
+    const SealedFieldLayout& fields,
+    double expansion,
+    LoadDiffResourceEstimate& estimate) {
     if (diff.text_indexes_to_load.empty() &&
         diff.text_indexes_to_create.empty()) {
         return;
@@ -249,58 +248,19 @@ EstimateTextIndexActions(const google::protobuf::RepeatedPtrField<
         }
     }
 
-    // Raw-load estimates already cover the complete source descriptor.
-    std::unordered_set<FieldId> loaded_heap_fields;
-    const auto add_loaded = [&](FieldId id) {
-        // Synthetic default payloads do not materialize an old descriptor.
-        if (!diff.default_field_policies.contains(id)) {
-            loaded_heap_fields.insert(id);
-        }
-    };
-    for (const auto& group : loading.fields()) {
-        if (loading.external_lazy_load()) {
-            continue;
-        }
-        bool has_setting = false;
-        bool enabled = false;
-        bool vector = false;
-        const auto inspect = [&](FieldId id) {
-            const auto [has, mmap] = fields.MmapEnabled(id);
-            has_setting |= has;
-            enabled |= mmap;
-            vector |= fields.has_field(id) &&
-                      IsVectorDataType(fields[id].get_data_type());
-        };
-        if (group.child_fields().empty()) {
-            inspect(FieldId(group.fieldid()));
-        } else {
-            for (const auto id : group.child_fields()) {
-                inspect(FieldId(id));
-            }
-        }
-        if (has_setting ? enabled : (vector ? vector_mmap : scalar_mmap)) {
-            continue;
-        }
-        if (group.child_fields().empty()) {
-            add_loaded(FieldId(group.fieldid()));
-        } else {
-            for (const auto id : group.child_fields()) {
-                add_loaded(FieldId(id));
-            }
-        }
-    }
+    // A new heap projection also pays for siblings sharing the descriptor.
+    // A mapped projection covers its own field, not a retained heap sibling.
     std::unordered_set<const proto::segcore::FieldBinlog*> charged_sources;
+    const auto on_heap = [&](int64_t id) {
+        const auto it = planned_raw_heap.find(FieldId(id));
+        return it != planned_raw_heap.end() && it->second;
+    };
     for (const auto& group : sources_by_group) {
-        const bool covered =
-            group.child_fields().empty()
-                ? loaded_heap_fields.contains(FieldId(group.fieldid()))
-                : std::any_of(
-                      group.child_fields().begin(),
-                      group.child_fields().end(),
-                      [&](int64_t id) {
-                          return loaded_heap_fields.contains(FieldId(id));
-                      });
-        if (covered) {
+        if (group.child_fields().empty()
+                ? on_heap(group.fieldid())
+                : std::any_of(group.child_fields().begin(),
+                              group.child_fields().end(),
+                              on_heap)) {
             charged_sources.insert(&group);
         }
     }
@@ -318,7 +278,7 @@ EstimateTextIndexActions(const google::protobuf::RepeatedPtrField<
             build.reads_scalar_index && (diff.indexes_to_load.contains(id) ||
                                          diff.indexes_to_replace.contains(id));
         const bool retained_source =
-            !defaulted && !gather && !loaded_heap_fields.contains(id);
+            !defaulted && !gather && !planned_raw_heap.contains(id);
         uint64_t payload = 0;
         bool has_source = false;
         if (!defaulted) {
@@ -690,7 +650,8 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                 const RuntimeLimits& limits = {},
                 LoadDiffResourceEstimate* estimate = nullptr,
                 const ProjectionSources* projection_sources = nullptr,
-                std::span<const DefaultBuffers> defaults = {}) {
+                std::span<const DefaultBuffers> defaults = {},
+                std::unordered_map<FieldId, bool>* planned_raw_heap = nullptr) {
     auto* profile = estimate ? &estimate->profile : nullptr;
     AssertInfo(input.has_schema(), "resource estimate schema is missing");
     const auto fields = FieldsById(input.schema());
@@ -947,6 +908,15 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
         // Stateless estimates include eventual residency. A prepared diff
         // must not count deferred external payload as a new allocation.
         const bool deferred = external && input.external_lazy_load();
+        if (planned_raw_heap && !external && i < reader_count) {
+            if (group.child_fields().empty()) {
+                planned_raw_heap->emplace(FieldId(group.fieldid()), heap);
+            } else {
+                for (auto id : group.child_fields()) {
+                    planned_raw_heap->emplace(FieldId(id), heap);
+                }
+            }
+        }
         if (!deferred || profile == nullptr) {
             if (disk) {
                 usage.final_disk_bytes =
@@ -1195,6 +1165,8 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
     if (!diff.HasChanges()) {
         return {};
     }
+    std::unordered_map<FieldId, bool> planned_raw_heap;
+    const bool builds_text = !diff.text_indexes_to_create.empty();
     const auto [scalar_mmap, vector_mmap] = diff.field_mmap_defaults;
     const auto& metadata = target.GetProto();
     const auto& supplied = metadata.binlog_paths().empty()
@@ -1229,6 +1201,12 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
                 return;
             }
             reads = true;
+            if (builds_text) {
+                for (auto id : action.field_ids) {
+                    planned_raw_heap.emplace(id,
+                                             !action.policy.fields.enable_mmap);
+                }
+            }
             estimate_options.external_heap |= !action.policy.fields.enable_mmap;
             estimate_options.external_mmap |= action.policy.fields.enable_mmap;
         });
@@ -1816,7 +1794,8 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
                              GetRuntimeLimits(input.storage_version()),
                              &profile,
                              &projection_sources,
-                             defaults);
+                             defaults,
+                             builds_text ? &planned_raw_heap : nullptr);
     if (builds_pk && pk) {
         // V1 pins explicitly. Grouped storage can build during synchronous warmup.
         const auto type = (*fields)[*pk].get_data_type();
@@ -1925,9 +1904,7 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
     profile.non_evictable.memory_bytes =
         SaturatingAdd(profile.non_evictable.memory_bytes, metadata_bytes);
     EstimateTextIndexActions(supplied,
-                             input,
-                             scalar_mmap,
-                             vector_mmap,
+                             planned_raw_heap,
                              target,
                              diff,
                              *fields,

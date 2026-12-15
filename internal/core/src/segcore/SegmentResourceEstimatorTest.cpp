@@ -622,6 +622,20 @@ TEST_F(SegmentResourceEstimatorTest, MmapTextBuildReservesHeapSourceOnce) {
                   PrivatePeak(raw.profile).memory_bytes,
               resident + scratch);
 
+    // Both text sources are new mmap projections. Neither needs a heap copy.
+    request.set_mmap_scalar_field(true);
+    diff.binlogs_to_load.front().first.push_back(FieldId(102));
+    auto mapped_raw = diff;
+    mapped_raw.text_indexes_to_create.clear();
+    const auto mapped_columns =
+        EstimateFixtureDiff(request, target, mapped_raw, layout);
+    const auto mapped_build =
+        EstimateFixtureDiff(request, target, diff, layout);
+    EXPECT_EQ(PrivatePeak(mapped_build.profile).memory_bytes -
+                  PrivatePeak(mapped_columns.profile).memory_bytes,
+              resident + scratch);
+    request.set_mmap_scalar_field(false);
+
     // Mmap vector projection does not cover the retained heap text source.
     diff.binlogs_to_load.clear();
     request.set_mmap_vector_field(true);
