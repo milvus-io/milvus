@@ -1313,6 +1313,16 @@ TEST_F(SegmentResourceEstimatorTest,
     pk->set_is_primary_key(true);
     auto* group = input->mutable_fields(0);
     group->set_fieldid(7);
+    group->clear_binlogs();
+    for (int i = 0; i < 1024; ++i) {
+        auto* log = group->add_binlogs();
+        log->set_entries_num(1);
+        if (i % 2 == 0) {
+            log->set_memory_size(4);
+        } else {
+            log->set_log_size(4);
+        }
+    }
     std::vector<FieldId> ids;
     ids.reserve(256);
     for (int64_t id = 100; id < 356; ++id) {
@@ -1346,6 +1356,8 @@ TEST_F(SegmentResourceEstimatorTest,
     estimate = EstimateFixtureDiff(request, target, diff, layout);
     EXPECT_EQ(PrivatePeak(estimate.profile).memory_bytes, 4096);
     EXPECT_EQ(estimate.profile.shared_overhead.memory_bytes, 256 * 4096);
+    group->mutable_binlogs(1)->set_memory_size(-1);
+    EXPECT_ANY_THROW(EstimateFixtureDiff(request, target, diff, layout));
 }
 
 TEST_F(SegmentResourceEstimatorTest,
