@@ -18,10 +18,12 @@ package index
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/task"
@@ -369,17 +371,34 @@ func (i *IndexInspector) CanCreateIndexForSegment(ctx context.Context, segment *
 			mlog.FieldSegmentID(segment.ID), mlog.FieldFieldID(index.FieldID), mlog.FieldIndexID(index.IndexID))
 		return nil, false
 	}
-	// Keep the schema-version gate for function outputs.
-	// Create/alter schema paths normalize FieldSchema.IsFunctionOutput.
-	// Ordinary fields retain the existing index-build path.
+	// On older schemas, defer function outputs unless StorageV2 insert
+	// binlogs show that the BM25 output is already materialized.
 	if typeutil.IsFunctionOutputField(collection.Schema, field) &&
-		segment.GetSchemaVersion() < collection.Schema.GetVersion() {
+		segment.GetSchemaVersion() < collection.Schema.GetVersion() &&
+		!hasStoredV2BM25Output(segment, collection.Schema, field.GetFieldID()) {
 		mlog.Debug(ctx, "segment schema behind collection, function outputs may be unmaterialized, defer index build",
 			mlog.FieldSegmentID(segment.ID), mlog.FieldFieldID(index.FieldID), mlog.FieldIndexID(index.IndexID),
 			mlog.Int32("segmentSchemaVersion", segment.GetSchemaVersion()), mlog.Int32("collectionSchemaVersion", collection.Schema.GetVersion()))
 		return nil, false
 	}
 	return collection, true
+}
+
+func hasStoredV2BM25Output(segment *meta.SegmentInfo, schema *schemapb.CollectionSchema, fieldID int64) bool {
+	if segment.GetStorageVersion() != storage.StorageV2 {
+		return false
+	}
+	for _, function := range schema.GetFunctions() {
+		if function.GetType() != schemapb.FunctionType_BM25 || !slices.Contains(function.GetOutputFieldIds(), fieldID) {
+			continue
+		}
+		for _, group := range segment.GetBinlogs() {
+			if len(group.GetBinlogs()) > 0 && fieldBinlogContainsField(group, fieldID) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (i *IndexInspector) createIndexForSegment(ctx context.Context, collection *meta.CollectionInfo, segment *meta.SegmentInfo, indexID UniqueID) error {
