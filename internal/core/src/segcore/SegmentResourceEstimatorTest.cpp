@@ -196,6 +196,30 @@ TEST_F(SegmentResourceEstimatorTest, SharedReadLimitUsesSlotsAndByteBudget) {
               std::numeric_limits<uint64_t>::max());
 }
 
+TEST_F(SegmentResourceEstimatorTest, EagerV1PrimaryIndex) {
+    proto::cgo::BatchLoadResourceRequest request;
+    auto* input = AddFieldSegment(request, proto::schema::Int64, 8000, 1000, 1);
+    auto* pk = input->mutable_schema()->mutable_fields(0);
+    pk->set_name("pk");
+    pk->set_is_primary_key(true);
+    auto schema = Schema::ParseFrom(input->schema());
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    LoadDiff diff;
+    diff.binlogs_to_load.emplace_back(std::vector<FieldId>{FieldId(100)},
+                                      input->fields(0));
+    for (bool sorted : {false, true}) {
+        proto::segcore::SegmentLoadInfo proto;
+        proto.set_num_of_rows(1000);
+        proto.set_is_sorted(sorted);
+        SegmentLoadInfo target(proto, layout);
+        const auto profile =
+            EstimateFixtureDiff(request, target, diff, layout).profile;
+        EXPECT_EQ(profile.added_usage.memory_bytes, sorted ? 16000 : 24000);
+        EXPECT_EQ(profile.private_overhead.memory_bytes, 16000);
+    }
+}
+
 TEST_F(SegmentResourceEstimatorTest, EmptyDiffHasNoLoadingCost) {
     proto::cgo::BatchLoadResourceRequest request;
     auto* input = AddFieldSegment(request, proto::schema::Int64, 1000);

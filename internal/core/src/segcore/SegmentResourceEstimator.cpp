@@ -47,6 +47,7 @@
 #include "segcore/TextColumnCache.h"
 #include "segcore/memory_planner.h"
 #include "segcore/storagev1translator/DefaultValueChunkTranslator.h"
+#include "segcore/storagev2translator/SystemIndexTranslator.h"
 #include "storage/AsyncLoadExecutor.h"
 #include "storage/EntryStreamUtils.h"
 #include "storage/FileWriter.h"
@@ -1192,8 +1193,14 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
         }
     };
     ProjectionSources projection_sources;
+    const auto pk = fields->get_primary_field_id();
+    bool builds_pk = false;
     auto add_binlog = [&](const auto& entry) {
         const auto& [ids, binlog] = entry;
+        if (input.storage_version() < 2 && pk &&
+            binlog.fieldid() == pk->get()) {
+            builds_pk = true;
+        }
         auto* group = input.add_fields();
         group->set_fieldid(binlog.fieldid());
         append_sizes(*group, binlog);
@@ -1599,6 +1606,22 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
                              &profile,
                              &projection_sources,
                              defaults);
+    if (builds_pk) {
+        // V1 pins the PK slot eagerly. INT64 construction also retains all_pks.
+        const auto type = (*fields)[*pk].get_data_type();
+        const auto rows = target.GetNumOfRows();
+        LoadResourceRequest cost{};
+        cost.final_memory_cost =
+            storagev2translator::PkIndexTranslator::EstimateBytes(
+                type, rows, target.IsSorted());
+        cost.max_memory_cost = cost.final_memory_cost;
+        if (type == DataType::INT64) {
+            cost.max_memory_cost = SaturatingAdd(
+                cost.max_memory_cost,
+                SaturatingMultiply(Nonnegative(rows), sizeof(int64_t)));
+        }
+        AddIndexCosts(profile, cost);
+    }
     // The plan already decided which interim indexes need construction.
     if (!diff.interim_indexes_to_build.empty()) {
         std::unordered_set<int64_t> interim_fields;

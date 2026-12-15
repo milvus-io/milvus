@@ -152,6 +152,9 @@ class PkIndexTranslator : public milvus::cachinglayer::Translator<PkIndexCell> {
                       DataType data_type,
                       bool is_sorted_by_pk);
 
+    static int64_t
+    EstimateBytes(DataType data_type, int64_t num_rows, bool is_sorted_by_pk);
+
     ~PkIndexTranslator() override = default;
 
     size_t

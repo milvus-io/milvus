@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <fmt/core.h>
+#include <limits>
 #include <numeric>
 #include <utility>
 
@@ -57,38 +58,31 @@ create_offset_map(DataType data_type) {
     return nullptr;
 }
 
+}  // namespace
+
 int64_t
-estimate_pk_index_bytes(DataType data_type,
-                        int64_t num_rows,
-                        bool is_sorted_by_pk) {
-    int64_t base = 0;
+PkIndexTranslator::EstimateBytes(DataType data_type,
+                                 int64_t num_rows,
+                                 bool is_sorted_by_pk) {
+    int64_t width = 0;
     switch (data_type) {
         case DataType::INT64:
-            if (is_sorted_by_pk) {
-                // sorted: only compressed offset->pk, no pk->offset
-                base = num_rows * static_cast<int64_t>(sizeof(int64_t));
-            } else {
-                // unsorted: both pk->offset and compressed offset->pk
-                base = num_rows * static_cast<int64_t>(sizeof(int64_t) * 2);
-            }
+            // Sorted keys only need compressed offset->pk.
+            width = is_sorted_by_pk ? sizeof(int64_t) : 2 * sizeof(int64_t);
             break;
         case DataType::VARCHAR:
-            if (is_sorted_by_pk) {
-                base = 0;  // sorted varchar: no index built
-            } else {
-                base =
-                    num_rows * static_cast<int64_t>(sizeof(std::string) + 16);
-            }
+            width = is_sorted_by_pk ? 0 : sizeof(std::string) + 16;
             break;
         default:
             ThrowInfo(DataTypeInvalid,
                       "unsupported primary key data type {}",
                       data_type);
     }
-    return std::max<int64_t>(base, 1024);
+    if (width && num_rows > std::numeric_limits<int64_t>::max() / width) {
+        return std::numeric_limits<int64_t>::max();
+    }
+    return std::max<int64_t>(std::max<int64_t>(num_rows, 0) * width, 1024);
 }
-
-}  // namespace
 
 TimestampIndexCell::TimestampIndexCell(TimestampIndex timestamp_index,
                                        int64_t num_rows)
@@ -257,10 +251,9 @@ PkIndexTranslator::estimated_loading_usage(
     if (cids.empty()) {
         return {};
     }
-    return {{estimate_pk_index_bytes(
-                 data_type_, column_->NumRows(), is_sorted_by_pk_),
-             0},
-            {0, 0}};
+    return {
+        {EstimateBytes(data_type_, column_->NumRows(), is_sorted_by_pk_), 0},
+        {0, 0}};
 }
 
 const std::string&
