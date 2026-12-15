@@ -1543,18 +1543,16 @@ func (suite *SegmentLoaderDetailSuite) TestAdmitPlanWithDeltaLogs() {
 	}
 
 	suite.Run("l0_segment_deltalog", func() {
-		paramtable.Get().Save(paramtable.Get().QueryNodeCfg.DeltaDataExpansionRate.Key, "50")
-		defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.DeltaDataExpansionRate.Key)
+		plan := &segcore.SegmentLoadPlan{DeltaDataExpansionFactor: 50}
 
-		resource, err := suite.loader.admitNativePlan(context.Background(), nil, loadInfo, &segcore.SegmentLoadPlan{}, skipPK)
+		resource, err := suite.loader.admitNativePlan(context.Background(), nil, loadInfo, plan, skipPK)
 		suite.Require().NoError(err)
 		defer resource.Release()
 		suite.EqualValues(1100000, suite.loader.pacer.reserved.MemorySize)
 	})
 
 	suite.Run("commits_estimated_resource", func() {
-		paramtable.Get().Save(paramtable.Get().QueryNodeCfg.DeltaDataExpansionRate.Key, "2")
-		defer paramtable.Get().Reset(paramtable.Get().QueryNodeCfg.DeltaDataExpansionRate.Key)
+		plan := &segcore.SegmentLoadPlan{DeltaDataExpansionFactor: 2}
 
 		patchUsedMemory := mockey.Mock(hardware.GetUsedMemoryCount).To(func() uint64 {
 			return 100
@@ -1571,7 +1569,7 @@ func (suite *SegmentLoaderDetailSuite) TestAdmitPlanWithDeltaLogs() {
 			DiskSize:   20,
 		})
 
-		resource, err := suite.loader.admitNativePlan(context.Background(), nil, loadInfo, &segcore.SegmentLoadPlan{}, skipPK)
+		resource, err := suite.loader.admitNativePlan(context.Background(), nil, loadInfo, plan, skipPK)
 		suite.Require().NoError(err)
 		defer resource.Release()
 		suite.EqualValues(44010, suite.loader.pacer.reserved.MemorySize)
