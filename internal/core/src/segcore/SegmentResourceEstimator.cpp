@@ -972,7 +972,7 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
         // Stateless estimates include eventual residency. A prepared diff
         // must not count deferred external payload as a new allocation.
         const bool deferred = external && input.external_lazy_load();
-        if (planned_raw_heap && !external && i < reader_count) {
+        if (planned_raw_heap && !external && bytes && i < reader_count) {
             if (group.child_fields().empty()) {
                 planned_raw_heap->emplace(FieldId(group.fieldid()), heap);
             } else {
@@ -1122,6 +1122,10 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
     profile->private_overhead = {
         private_memory - usage.final_memory_bytes,
         result.max_disk_bytes - usage.final_disk_bytes};
+    // Keep the text-source fallback when no external sample was charged.
+    if (planned_raw_heap && input.external_collection() && !external_bytes) {
+        planned_raw_heap->clear();
+    }
     // The sample is the unexpanded payload, even for mmap and string groups.
     if (external_bytes && options.external_raw_data_factor > 1 &&
         std::isfinite(options.external_raw_data_factor)) {
