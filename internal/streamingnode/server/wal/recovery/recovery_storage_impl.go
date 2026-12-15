@@ -778,7 +778,7 @@ func (r *recoveryStorageImpl) observeMessage(ctx context.Context, msg message.Im
 		return err
 	}
 	r.updatePChannelControl(msg)
-	r.broadcastAck.Accept(owner)
+	r.broadcastAck.Accept(owner, r.broadcastAckExtraLocked(msg))
 	completed := r.ackTracker.CompletedPoint()
 	r.metrics.ObServeInMemMetrics(completed.TimeTick)
 
