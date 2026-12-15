@@ -274,7 +274,7 @@ func TestSnapshotSharedTaskLifecycle(t *testing.T) {
 			}
 			done := make(chan error, 1)
 			go func() {
-				futures := executeSnapshotSharedRead(ctx, task, manager, 4,
+				futures := task.(*PreImportTask).executeSnapshotSharedRead(ctx, 4,
 					func(context.Context, int64, int64) (*binlog.SnapshotL0Deletes, error) {
 						loads.Add(1)
 						if mode == "load_error" {
@@ -1212,11 +1212,66 @@ func TestImportOutputsReplayAcrossFiles(t *testing.T) {
 	}
 }
 
+func TestImportFailureWaitsForSubmittedWrites(t *testing.T) {
+	paramtable.Init()
+	for _, first := range []string{"reader", "writer"} {
+		t.Run(first, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				manager := NewTaskManager()
+				mgr := syncmgr.NewMockSyncManager(t)
+				task := newFakeImportTask(1, manager, nil)
+				task.syncMgr = mgr
+				task.req.RequestSegments = []*datapb.ImportRequestSegment{{SegmentID: 10}}
+				manager.Add(task)
+				manager.Update(1, UpdateState(datapb.ImportTaskStateV2_InProgress))
+				outputs := task.newOutputs()
+				outputs.build = func(*datapb.ImportRequestSegment, storage.OutputBatch) (*syncmgr.SyncTask, error) {
+					return syncmgr.NewSyncTask(), nil
+				}
+				writeErr := errors.New("write failed")
+				release := make(chan struct{})
+				write := conc.Go(func() (struct{}, error) {
+					<-release
+					return struct{}{}, writeErr
+				})
+				mgr.EXPECT().SyncDataWithChunkManager(mock.Anything, mock.Anything, mock.Anything).Return(write, nil).Once()
+				require.NoError(t, outputs.sender(outputs.writers[10])(storage.OutputBatch{}))
+				synctest.Wait()
+
+				cause := writeErr
+				if first == "reader" {
+					cause = errors.New("read failed")
+					outputs.failFile(&internalpb.ImportFile{Paths: []string{"broken.json"}}, cause)
+				} else {
+					close(release)
+				}
+				synctest.Wait()
+				require.ErrorIs(t, context.Cause(outputs.ctx), cause)
+				peer := conc.Go(func() (any, error) { return nil, outputs.ctx.Err() })
+				done := outputs.finish([]*conc.Future[any]{peer}, manager, 1, nil)
+				if first == "reader" {
+					synctest.Wait()
+					require.False(t, done[0].Done())
+					require.Equal(t, datapb.ImportTaskStateV2_InProgress, manager.Get(1).GetState())
+					close(release)
+				}
+				require.ErrorIs(t, conc.BlockOnAll(done...), cause)
+				failed := manager.Get(1).(*ImportTask)
+				require.Equal(t, datapb.ImportTaskStateV2_Failed, failed.GetState())
+				require.Contains(t, failed.GetReason(), cause.Error())
+				require.Empty(t, failed.GetSegmentsInfo())
+			})
+		})
+	}
+}
+
 func TestImportWritesShareOnePendingSyncPerSegment(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		mgr := syncmgr.NewMockSyncManager(t)
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
 		outputs := &importOutputs{
-			ctx: t.Context(), syncMgr: mgr,
+			ctx: ctx, cancel: cancel, syncMgr: mgr,
 			build: func(*datapb.ImportRequestSegment, storage.OutputBatch) (*syncmgr.SyncTask, error) {
 				return syncmgr.NewSyncTask(), nil
 			},
@@ -1547,6 +1602,8 @@ func (s *SchedulerSuite) TestScheduler_ScheduleReturnsWhileExecuteBlocked() {
 		<-release
 		return nil
 	})
+	task.resource = taskcommon.Resource{CPU: 1, Memory: 256 << 20}
+	task.req.TaskSlot = 2
 	s.manager.Add(task)
 
 	// Release Execute even when an assertion fails, and let both calls exit.
@@ -1581,6 +1638,10 @@ func (s *SchedulerSuite) TestScheduler_ScheduleReturnsWhileExecuteBlocked() {
 	case <-time.After(5 * time.Second):
 		s.Fail("scheduleTasks must return while Execute is still blocked")
 	}
+	s.manager.Remove(5001)
+	s.scheduler.collectCompletedTasks()
+	s.Equal(task.resource, s.scheduler.Resource())
+	s.EqualValues(2, s.scheduler.Slots())
 }
 
 func (s *SchedulerSuite) TestScheduler_CollectCompletedTasksWhileExecuteBlocked() {
@@ -1656,56 +1717,55 @@ func (s *SchedulerSuite) TestScheduler_CollectCompletedTasks() {
 		<-release
 		return nil, nil
 	})
-	s.scheduler.futures[2001] = []*conc.Future[any]{doneFuture}
-	s.scheduler.futures[2002] = []*conc.Future[any]{blockedFuture}
+	s.scheduler.executions[2001] = &taskExecution{futures: []*conc.Future[any]{doneFuture}}
+	s.scheduler.executions[2002] = &taskExecution{futures: []*conc.Future[any]{blockedFuture}}
 
 	s.Eventually(func() bool { return doneFuture.Done() }, 5*time.Second, 10*time.Millisecond)
 
 	s.scheduler.collectCompletedTasks()
 
-	_, ok := s.scheduler.futures[2001]
+	_, ok := s.scheduler.executions[2001]
 	s.False(ok)
-	_, ok = s.scheduler.futures[2002]
+	_, ok = s.scheduler.executions[2002]
 	s.True(ok)
 	s.Equal(datapb.ImportTaskStateV2_Completed, s.manager.Get(2001).GetState())
 	s.Equal(datapb.ImportTaskStateV2_Pending, s.manager.Get(2002).GetState())
 }
 
-func (s *SchedulerSuite) TestScheduler_CollectDropsFailedAndRemovedTasks() {
-	failedTask := newFakeImportTask(3001, s.manager, nil)
-	removedTask := newFakeImportTask(3002, s.manager, nil)
-	s.manager.Add(failedTask)
-	s.manager.Add(removedTask)
-
-	// Both tasks still have an unfinished file future.
+func (s *SchedulerSuite) TestScheduler_KeepFailedAndRemovedTasksUntilCleanup() {
 	release := make(chan struct{})
-	blocked := func() *conc.Future[any] {
-		return conc.Go(func() (any, error) {
-			<-release
-			return nil, nil
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	booked := taskcommon.Resource{CPU: 1, Memory: 256 << 20}
+	for _, id := range []int64{3001, 3002} {
+		task := newFakeImportTask(id, s.manager, func() []*conc.Future[any] {
+			return []*conc.Future[any]{conc.Go(func() (any, error) {
+				<-release
+				return nil, context.Canceled
+			})}
 		})
+		task.resource = booked
+		task.req.TaskSlot = 2
+		s.manager.Add(task)
 	}
-	f1, f2 := blocked(), blocked()
-	s.scheduler.futures[3001] = []*conc.Future[any]{f1}
-	s.scheduler.futures[3002] = []*conc.Future[any]{f2}
-
-	// Mark one task Failed and remove the other.
+	s.scheduler.scheduleTasks()
+	s.scheduler.submitMu.Lock()
+	defer s.scheduler.submitMu.Unlock()
 	s.manager.Update(3001, UpdateState(datapb.ImportTaskStateV2_Failed), UpdateReason("mock failure"))
 	s.manager.Remove(3002)
-
-	// Failed and removed tasks are canceled and removed from the future registry.
 	s.scheduler.collectCompletedTasks()
-	s.NotContains(s.scheduler.futures, int64(3001))
-	s.NotContains(s.scheduler.futures, int64(3002))
-	s.Equal(datapb.ImportTaskStateV2_Failed, s.manager.Get(3001).GetState())
+	s.Equal(booked.Add(booked), s.scheduler.Resource())
+	s.EqualValues(4, s.scheduler.Slots())
+
+	unblock()
+	s.Eventually(func() bool {
+		s.scheduler.collectCompletedTasks()
+		return len(s.scheduler.executions) == 0
+	}, time.Second, time.Millisecond)
+	s.Equal(taskcommon.Resource{}, s.scheduler.Resource())
+	s.Zero(s.scheduler.Slots())
+	s.Equal("mock failure", s.manager.Get(3001).GetReason())
 	s.Nil(s.manager.Get(3002))
-
-	// Once their futures return, the next collection drops them.
-	close(release)
-	s.Eventually(func() bool { return f1.Done() && f2.Done() }, 5*time.Second, 10*time.Millisecond)
-	s.scheduler.collectCompletedTasks()
-	s.Empty(s.scheduler.futures)
-	s.Equal(datapb.ImportTaskStateV2_Failed, s.manager.Get(3001).GetState())
 }
 
 func (s *SchedulerSuite) TestScheduler_CanceledReadersRemainAccountedByAllocator() {
@@ -1749,12 +1809,12 @@ func (s *SchedulerSuite) TestScheduler_SubmitRegistersBooking() {
 
 	s.scheduler.scheduleTasks()
 	s.scheduler.submitMu.Lock()
-	s.Require().Contains(s.scheduler.futures, int64(3401))
+	s.Require().Contains(s.scheduler.executions, int64(3401))
 	s.scheduler.submitMu.Unlock()
 	s.Equal(booked, s.scheduler.Resource(), "in progress and submitted: counted once")
 
 	close(release)
-	s.Eventually(func() bool { return allDone(s.scheduler.futures[3401]) }, 5*time.Second, 10*time.Millisecond)
+	s.Eventually(func() bool { return allDone(s.scheduler.executions[3401].futures) }, 5*time.Second, 10*time.Millisecond)
 	s.scheduler.collectCompletedTasks()
 	s.Equal(datapb.ImportTaskStateV2_Completed, s.manager.Get(3401).GetState())
 	s.Equal(taskcommon.Resource{}, s.scheduler.Resource())
@@ -1768,11 +1828,11 @@ func (s *SchedulerSuite) TestScheduler_FailedTaskWithDoneFuturesBooksNothing() {
 	s.manager.Add(task)
 	done := conc.Go(func() (any, error) { return nil, errors.New("mock file failure") })
 	s.Eventually(done.Done, 5*time.Second, 10*time.Millisecond)
-	s.scheduler.futures[3102] = []*conc.Future[any]{done}
+	s.scheduler.executions[3102] = &taskExecution{futures: []*conc.Future[any]{done}}
 	s.manager.Update(3102, UpdateState(datapb.ImportTaskStateV2_Failed), UpdateReason("mock file failure"))
 
 	s.scheduler.collectCompletedTasks()
-	s.Empty(s.scheduler.futures)
+	s.Empty(s.scheduler.executions)
 	s.Equal(taskcommon.Resource{}, s.scheduler.Resource())
 }
 
@@ -1825,7 +1885,7 @@ func (s *SchedulerSuite) TestScheduler_FailedTaskWithNoFuturesStaysFailed() {
 	defer s.scheduler.submitMu.Unlock()
 	s.scheduler.collectCompletedTasks()
 
-	s.Empty(s.scheduler.futures)
+	s.Empty(s.scheduler.executions)
 	s.Equal(datapb.ImportTaskStateV2_Failed, s.manager.Get(3003).GetState())
 	s.Equal("validation failed", s.manager.Get(3003).GetReason())
 }
@@ -1837,38 +1897,106 @@ func TestScheduler(t *testing.T) {
 func (s *SchedulerSuite) TestScheduler_FailureCancelsSiblingsDuringSubmission() {
 	pool := conc.NewPool[any](2)
 	defer pool.Release()
-	allowFailure := make(chan struct{})
-	readerStarted := make(chan struct{})
-	var task *fakeTask
-	task = newFakeImportTask(3501, s.manager, func() []*conc.Future[any] {
-		fs := []*conc.Future[any]{pool.Submit(func() (any, error) {
-			<-allowFailure
-			s.manager.Update(3501, UpdateState(datapb.ImportTaskStateV2_Failed))
-			return nil, errors.New("reader failed")
-		})}
-		fs = append(fs, pool.Submit(func() (any, error) {
-			close(readerStarted)
-			<-task.ctx.Done()
-			return nil, task.ctx.Err()
-		}))
-		// Submit blocks until failure cancels the sibling occupying the pool.
-		fs = append(fs, pool.Submit(func() (any, error) {
-			<-task.ctx.Done()
-			return nil, task.ctx.Err()
-		}))
-		return fs
-	})
+	poolPatch := mockey.Mock(GetExecPool).Return(pool).Build()
+	defer poolPatch.UnPatch()
+
+	opened := make(chan struct{})
+	canceled := make(chan struct{})
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	cause := errors.New("reader failed")
+	reader := importutilv2.NewMockReader(s.T())
+	reader.EXPECT().Close().Run(func() {
+		close(canceled)
+		<-release
+	}).Once()
+	factory := mockey.Mock((*importutilv2.ReaderFactory).NewReader).To(func(_ *importutilv2.ReaderFactory, ctx context.Context,
+		_ *schemapb.CollectionSchema, file *internalpb.ImportFile, _ int, _ int64, _ *binlog.SnapshotL0Deletes,
+	) (importutilv2.Reader, error) {
+		if file.GetId() == 1 {
+			reader.EXPECT().Read().RunAndReturn(func() (*storage.InsertData, error) {
+				close(opened)
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}).Once()
+			return reader, nil
+		}
+		<-opened
+		return nil, cause
+	}).Build()
+	defer factory.UnPatch()
+
+	booked := taskcommon.Resource{CPU: 1, Memory: 256 << 20}
+	task := NewImportTask(&datapb.ImportRequest{
+		TaskID: 3501, Schema: s.schema, TaskSlot: 2,
+		Files: []*internalpb.ImportFile{
+			{Id: 1, Paths: []string{"slow.json"}},
+			{Id: 2, Paths: []string{"broken.json"}},
+			{Id: 3, Paths: []string{"queued.json"}},
+		},
+	}, s.manager, nil, nil, booked)
+	defer task.Cancel()
 	s.manager.Add(task)
 	s.scheduler.scheduleTasks()
-	<-readerStarted
-	close(allowFailure)
+	select {
+	case <-canceled:
+	case <-time.After(5 * time.Second):
+		s.FailNow("the first reader did not observe cancellation")
+	}
 	s.scheduler.submitMu.Lock()
 	defer s.scheduler.submitMu.Unlock()
-	s.Eventually(func() bool { return allDone(s.scheduler.futures[3501]) }, time.Second, time.Millisecond)
-	s.ErrorIs(task.ctx.Err(), context.Canceled)
 	s.scheduler.collectCompletedTasks()
-	s.Empty(s.scheduler.futures)
-	s.Equal(datapb.ImportTaskStateV2_Failed, s.manager.Get(3501).GetState())
+	s.Equal(datapb.ImportTaskStateV2_InProgress, s.manager.Get(3501).GetState())
+	s.Equal(booked, s.scheduler.Resource())
+	s.EqualValues(2, s.scheduler.Slots())
+
+	unblock()
+	s.ErrorIs(conc.BlockOnAll(s.scheduler.executions[3501].futures...), cause)
+	s.scheduler.collectCompletedTasks()
+	failed := s.manager.Get(3501)
+	s.Equal(datapb.ImportTaskStateV2_Failed, failed.GetState())
+	s.Contains(failed.GetReason(), "broken.json")
+	s.Contains(failed.GetReason(), cause.Error())
+	s.Equal(2, factory.Times(), "do not open queued files after cancellation")
+	s.Equal(taskcommon.Resource{}, s.scheduler.Resource())
+	s.Zero(s.scheduler.Slots())
+}
+
+func (s *SchedulerSuite) TestScheduler_L0ImportCancelsPrefixListing() {
+	pool := conc.NewPool[any](2)
+	defer pool.Release()
+	patch := mockey.Mock(GetExecPool).Return(pool).Build()
+	defer patch.UnPatch()
+
+	cm := mocks.NewChunkManager(s.T())
+	started := make(chan struct{})
+	cause := errors.New("listing failed")
+	cm.EXPECT().WalkWithPrefix(mock.Anything, mock.Anything, true, mock.Anything).RunAndReturn(
+		func(ctx context.Context, prefix string, _ bool, _ storage.ChunkObjectWalkFunc) error {
+			if prefix == "broken" {
+				<-started
+				return cause
+			}
+			close(started)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(5 * time.Second):
+				s.Fail("L0 listing did not observe cancellation")
+				return context.DeadlineExceeded
+			}
+		}).Twice()
+	task := NewL0ImportTask(&datapb.ImportRequest{
+		TaskID: 1, Schema: s.schema,
+		Files: []*internalpb.ImportFile{{Paths: []string{"slow"}}, {Paths: []string{"broken"}}},
+	}, s.manager, s.syncMgr, cm, taskcommon.Resource{})
+	defer task.Cancel()
+	s.manager.Add(task)
+	s.ErrorIs(conc.BlockOnAll(task.Execute()...), cause)
+	failed := s.manager.Get(1)
+	s.Equal(datapb.ImportTaskStateV2_Failed, failed.GetState())
+	s.Contains(failed.GetReason(), "broken")
 }
 
 func TestImportWriteBufferUsesOutputSegments(t *testing.T) {
@@ -1886,7 +2014,7 @@ func TestImportWriteBufferUsesOutputSegments(t *testing.T) {
 		for i := range tc.segments {
 			req.RequestSegments = append(req.RequestSegments, &datapb.ImportRequestSegment{SegmentID: int64(i + 1), Vchannel: "a", PartitionID: 1})
 		}
-		task := &ImportTask{req: req}
+		task := &ImportTask{ctx: t.Context(), req: req}
 		require.Equal(t, taskcost.NewBudget(req.ReadBasisBytes).WriteBufferBytes(tc.outputs), task.newOutputs().spill.Share)
 	}
 }
@@ -1899,7 +2027,7 @@ func TestSnapshotWriteBufferIndependentOfReaderReservation(t *testing.T) {
 		Files:           []*internalpb.ImportFile{{SnapshotSource: &internalpb.SnapshotImportSource{}}},
 		RequestSegments: []*datapb.ImportRequestSegment{{SegmentID: 1}, {SegmentID: 2}},
 	}
-	task := &ImportTask{req: req}
+	task := &ImportTask{ctx: t.Context(), req: req}
 	const preferred = int64(128) << 20
 	private, err := NewMemoryAllocator(preferred).Allocate(t.Context(), 1, preferred, 64<<20)
 	require.NoError(t, err)

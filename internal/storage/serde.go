@@ -406,7 +406,9 @@ func serializeDenseVectorFieldData(
 		if !ok || out.Type().(*arrow.FixedSizeBinaryType).ByteWidth != byteWidth {
 			return merr.WrapErrServiceInternalMsg("invalid vector builder for %s", dataType)
 		}
-		out.Reserve(len(rows))
+		// Selected records start with a fresh builder. Resize allocates the
+		// fixed-width payload once, while Reserve only grows the bitmap.
+		out.Resize(len(rows))
 		for _, row := range rows {
 			start := row * byteWidth
 			out.Append(rawData[start : start+byteWidth])
@@ -1955,8 +1957,20 @@ func NewSimpleArrowRecord(r arrow.Record, field2Col map[FieldID]int) *simpleArro
 func appendSelectedValues[T any](builder interface {
 	Append(T)
 	AppendNull()
-}, values []T, valid []bool, rows []int,
-) {
+}, src FieldData, valid []bool, rows []int,
+) error {
+	values, ok := src.GetDataRows().([]T)
+	if !ok {
+		return merr.WrapErrParameterInvalidMsg("cannot append %T to %T", src, builder)
+	}
+	if strings, ok := any(builder).(*array.StringBuilder); ok {
+		var size int
+		data := any(values).([]string)
+		for _, row := range rows {
+			size += len(data[row])
+		}
+		strings.ReserveData(size)
+	}
 	for _, row := range rows {
 		if len(valid) > 0 && !valid[row] {
 			builder.AppendNull()
@@ -1964,6 +1978,7 @@ func appendSelectedValues[T any](builder interface {
 			builder.Append(values[row])
 		}
 	}
+	return nil
 }
 
 // Gather directly for primitive and fixed-width columns. A compact nullable
@@ -1980,27 +1995,21 @@ func serializeSelectedBatch(builder array.Builder, src FieldData, field *schemap
 	builder.Reserve(len(rows))
 	switch b := builder.(type) {
 	case *array.BooleanBuilder:
-		appendSelectedValues(b, src.GetDataRows().([]bool), valid, rows)
+		return appendSelectedValues(b, src, valid, rows)
 	case *array.Int8Builder:
-		appendSelectedValues(b, src.GetDataRows().([]int8), valid, rows)
+		return appendSelectedValues(b, src, valid, rows)
 	case *array.Int16Builder:
-		appendSelectedValues(b, src.GetDataRows().([]int16), valid, rows)
+		return appendSelectedValues(b, src, valid, rows)
 	case *array.Int32Builder:
-		appendSelectedValues(b, src.GetDataRows().([]int32), valid, rows)
+		return appendSelectedValues(b, src, valid, rows)
 	case *array.Int64Builder:
-		appendSelectedValues(b, src.GetDataRows().([]int64), valid, rows)
+		return appendSelectedValues(b, src, valid, rows)
 	case *array.Float32Builder:
-		appendSelectedValues(b, src.GetDataRows().([]float32), valid, rows)
+		return appendSelectedValues(b, src, valid, rows)
 	case *array.Float64Builder:
-		appendSelectedValues(b, src.GetDataRows().([]float64), valid, rows)
+		return appendSelectedValues(b, src, valid, rows)
 	case *array.StringBuilder:
-		values := src.GetDataRows().([]string)
-		var size int
-		for _, row := range rows {
-			size += len(values[row])
-		}
-		b.ReserveData(size)
-		appendSelectedValues(b, values, valid, rows)
+		return appendSelectedValues(b, src, valid, rows)
 	default:
 		column, err := NewFieldDataBuilder(field.DataType, field).WithCapacity(len(rows)).Build()
 		if err != nil {
@@ -2011,7 +2020,6 @@ func serializeSelectedBatch(builder array.Builder, src FieldData, field *schemap
 		}
 		return serdeMap[field.DataType].serializeBatch(builder, column, field.GetNullable())
 	}
-	return nil
 }
 
 func BuildRecord(b *array.RecordBuilder, data *InsertData, schema *schemapb.CollectionSchema) error {

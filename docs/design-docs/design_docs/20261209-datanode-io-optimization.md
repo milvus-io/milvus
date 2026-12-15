@@ -67,23 +67,13 @@ For Parquet import, independent columns decode the same row range in
 parallel. Sub-fields sharing a struct reader stay together. All columns
 finish before the reader advances the range or checks the batch size.
 
-A native reader receives its share as `read_batch_bytes`. Storage plans
-chunks across and within column groups in the same round, then validates
-the results before advancing the cursors. For a partial projection, the
-reader sums the estimated in-memory sizes of the selected columns. Formats
-without a usable breakdown retain the group estimate. Compressed byte
-ranges describe what to fetch, separately from decoded memory.
+A native reader receives its share as `read_batch_bytes`. Storage uses
+the existing chunk size estimates to plan one round across and within
+column groups. It validates the results before advancing the cursors.
 
 Column groups can end at different rows. The reader retains the unmatched
 rows for alignment while continuing to plan reads across groups. Refilling
 only the shortest group would turn parallel reads into small serial requests.
-
-A TEXT column can store references to large objects (LOBs). Before resolving
-them, the segment reader divides the same batch budget by the sum of the
-projected LOB fields' average widths. Each width uses the files' total
-uncompressed bytes and total rows. Reusing a file can reduce its live row
-count without changing either total. The reader keeps the configured row
-limit, and unusually long values can exceed the estimate.
 
 Thread pools determine how many requests can execute concurrently. With
 automatic pool sizing, a dedicated DataNode defaults to four reader threads
@@ -206,12 +196,9 @@ outstanding sync. L0 compaction tracks each target segment independently.
 A multi-segment writer can fill the next segment while closing its predecessor.
 Each clustering bucket has its own multi-segment writer.
 
-A complete object such as a manifest already has a known length. Passing it
-to the S3 CRT client lets the transport choose a single or multipart PUT
-without staging another copy. A Parquet writer streams bytes as it encodes
-them. It finishes encoding one column group at a time and can start the
-next group while the previous upload is being acknowledged. The writer
-waits for every started upload, including on error, before returning.
+Storage can close independent column group writers in parallel. It waits
+for every submitted close, including on error, and returns file metadata
+in column group order only after all closes succeed.
 
 A failed handoff leaves the current buffer with its producer. The task drains
 outstanding writes before releasing resources and publishes results only

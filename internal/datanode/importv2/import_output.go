@@ -18,6 +18,7 @@ package importv2
 
 import (
 	"context"
+	"fmt"
 	"sync"
 
 	"github.com/milvus-io/milvus/internal/datanode/taskcost"
@@ -25,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus/internal/flushcommon/syncmgr"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
@@ -40,6 +42,7 @@ type segmentWriter struct {
 
 type importOutputs struct {
 	ctx          context.Context
+	cancel       context.CancelCauseFunc
 	spill        storage.OutputSpill
 	replayBuffer int64
 	writers      map[int64]*segmentWriter
@@ -64,8 +67,10 @@ func newImportOutputs(ctx context.Context, req *datapb.ImportRequest, budget tas
 		writers[segment.GetSegmentID()] = &segmentWriter{segment: segment}
 	}
 	fragmentSize := paramtable.Get().DataCoordCfg.ImportFragmentSizeInMB.GetAsInt64() << 20
+	ctx, cancel := context.WithCancelCause(ctx)
 	return &importOutputs{
 		ctx:          ctx,
+		cancel:       cancel,
 		writers:      writers,
 		segments:     req.GetRequestSegments(),
 		spill:        storage.OutputSpill{Share: budget.WriteBufferBytes(count), ReplayBatch: budget.ImportReplayBatchBytes(fragmentSize)},
@@ -74,6 +79,11 @@ func newImportOutputs(ctx context.Context, req *datapb.ImportRequest, budget tas
 		cm:           cm,
 		build:        build,
 	}
+}
+
+func (o *importOutputs) failFile(file *internalpb.ImportFile, err error) error {
+	o.cancel(fmt.Errorf("error: %w, file: %s", err, file.String()))
+	return err
 }
 
 func (o *importOutputs) append(id, size int64, gather func() (storage.Record, error)) error {
@@ -95,12 +105,17 @@ func (o *importOutputs) sender(w *segmentWriter) func(storage.OutputBatch) error
 func (o *importOutputs) submit(commits *storage.OutputCommits[*syncmgr.SyncTask], segment *datapb.ImportRequestSegment,
 	batch storage.OutputBatch, bufferSize int64,
 ) error {
-	return commits.Seal(func() (*syncmgr.SyncTask, error) {
+	return commits.Seal(func() (task *syncmgr.SyncTask, err error) {
 		defer batch.Release()
+		defer func() {
+			if err != nil {
+				o.cancel(err)
+			}
+		}()
 		if err := o.ctx.Err(); err != nil {
 			return nil, err
 		}
-		task, err := o.build(segment, batch)
+		task, err = o.build(segment, batch)
 		if err != nil {
 			return nil, err
 		}
@@ -117,16 +132,21 @@ func (o *importOutputs) submit(commits *storage.OutputCommits[*syncmgr.SyncTask]
 // need replay. Never publish a partial result on a read or sync failure.
 func (o *importOutputs) finish(readers []*conc.Future[any], manager TaskManager, taskID int64, caches map[string]metacache.MetaCache) []*conc.Future[any] {
 	return []*conc.Future[any]{conc.Go(func() (any, error) {
-		readErr := conc.BlockOnAll(readers...)
-		writes, err := o.drain(readErr)
-		if readErr != nil {
-			return nil, readErr
+		defer o.cancel(nil)
+		if err := conc.BlockOnAll(readers...); err != nil {
+			o.cancel(err)
+		}
+		// Futures are joined in submission order. A canceled sibling may
+		// return before the file or write that caused the cancellation.
+		writes, err := o.drain(context.Cause(o.ctx))
+		if cause := context.Cause(o.ctx); cause != nil {
+			err = cause
 		}
 		actions := make([]UpdateAction, 0, len(writes))
 		for _, task := range writes {
-			var info *datapb.ImportSegmentInfo
-			info, err = NewImportSegmentInfo(task, caches)
-			if err != nil {
+			info, infoErr := NewImportSegmentInfo(task, caches)
+			if infoErr != nil {
+				err = infoErr
 				break
 			}
 			actions = append(actions, UpdateSegmentInfo(info))

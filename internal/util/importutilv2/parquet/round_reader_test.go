@@ -273,6 +273,47 @@ func TestRoundReaderRangeFailure(t *testing.T) {
 	}
 }
 
+func TestOversizedGroupReadsColumnsConcurrently(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	cm := mocks.NewChunkManager(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	cm.EXPECT().ReadAt(mock.Anything, "source.parquet", int64(0), int64(4)).RunAndReturn(
+		func(ctx context.Context, _ string, _, _ int64) ([]byte, error) {
+			close(started)
+			select {
+			case <-release:
+				return []byte("abcd"), nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}).Once()
+	cm.EXPECT().ReadAt(mock.Anything, "source.parquet", int64(8), int64(4)).Return([]byte("ijkl"), nil).Once()
+	rr := newTestRanges(t, ctx, cm, 16)
+	rr.ranges = []chunkRange{{0, 8}, {8, 16}}
+	rr.rounds = []readRound{{0, 2, 16}}
+	rr.budget = 8
+
+	var first, second [1]byte
+	done := make(chan error, 1)
+	go func() {
+		_, err := rr.ReadAt(first[:], 0)
+		done <- err
+	}()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("first read finished before its range request: %v", err)
+	}
+	_, err := rr.ReadAt(second[:], 8)
+	close(release)
+	require.NoError(t, <-done)
+	require.NoError(t, err)
+	require.Equal(t, byte('a'), first[0])
+	require.Equal(t, byte('i'), second[0])
+}
+
 func TestOversizedGroupKeepsOneWindowPerColumn(t *testing.T) {
 	data := []byte("abcdefgh----ijklmnop")
 	var reads atomic.Int64

@@ -202,7 +202,7 @@ func (t *PreImportTask) Execute() []*conc.Future[any] {
 	}
 
 	if source := t.req.GetSnapshotL0Source(); source != nil {
-		return executeSnapshotSharedRead(t.ctx, t, t.manager, len(files),
+		return t.executeSnapshotSharedRead(t.ctx, len(files),
 			func(ctx context.Context, budget, bitmapBudget int64) (*binlog.SnapshotL0Deletes, error) {
 				return readers.PrepareSnapshotDeletes(ctx, t.GetSchema(), files, source, budget, bitmapBudget)
 			},

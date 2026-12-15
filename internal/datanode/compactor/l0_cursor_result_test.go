@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/datanode/taskcost"
 	"github.com/milvus-io/milvus/internal/flushcommon/io"
 	"github.com/milvus-io/milvus/internal/flushcommon/metacache/pkoracle"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -40,7 +41,7 @@ func TestL0ProcessReturnsCheckedNoMatchTargets(t *testing.T) {
 		return out, nil
 	}).Build()
 	defer bloom.UnPatch()
-	write := mockey.Mock((*LevelZeroCompactionTask).splitAndWrite).To(func(_ *LevelZeroCompactionTask, _ context.Context, _ deleteScan, targets map[int64]*pkoracle.BloomFilterSet, _ int64, _ []*datapb.CompactionSegmentBinlogs) ([]*datapb.CompactionSegment, error) {
+	write := mockey.Mock((*LevelZeroCompactionTask).splitAndWrite).To(func(_ *LevelZeroCompactionTask, _ context.Context, _ deleteScan, targets map[int64]*pkoracle.BloomFilterSet, _ taskcost.Budget, _ []*datapb.CompactionSegmentBinlogs) ([]*datapb.CompactionSegment, error) {
 		if _, exists := targets[20]; exists {
 			return []*datapb.CompactionSegment{{SegmentID: 20, Deltalogs: []*datapb.FieldBinlog{{FieldID: 100}}}}, nil
 		}

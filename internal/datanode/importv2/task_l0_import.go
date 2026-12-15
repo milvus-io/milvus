@@ -18,7 +18,6 @@ package importv2
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"time"
 
@@ -171,20 +170,11 @@ func (t *L0ImportTask) Execute() []*conc.Future[any] {
 	req := t.req
 	outputs := t.newOutputs()
 
-	fn := func(file *internalpb.ImportFile) (err error) {
-		defer func() {
-			if err != nil {
-				reason := err.Error()
-				if len(t.req.GetFiles()) == 1 {
-					reason = fmt.Sprintf("error: %v, file: %s", err, t.req.GetFiles()[0].String())
-				}
-				mlog.Warn(t.ctx, "l0 import task execute failed", WrapLogFields(t, mlog.Any("file", t.req.GetFiles()), mlog.String("err", reason))...)
-				t.manager.Update(t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Failed), UpdateReason(reason))
-			}
-		}()
-
-		var pkField *schemapb.FieldSchema
-		pkField, err = typeutil.GetPrimaryFieldSchema(t.GetSchema())
+	fn := func(file *internalpb.ImportFile) error {
+		if err := outputs.ctx.Err(); err != nil {
+			return err
+		}
+		pkField, err := typeutil.GetPrimaryFieldSchema(t.GetSchema())
 		if err != nil {
 			return err
 		}
@@ -195,8 +185,7 @@ func (t *L0ImportTask) Execute() []*conc.Future[any] {
 			return err
 		}
 
-		var reader binlog.L0Reader
-		reader, err = binlog.NewL0Reader(t.ctx, t.cm, t.req.GetStorageConfig(), pkField, file, bufferSize, tsStart, tsEnd,
+		reader, err := binlog.NewL0Reader(outputs.ctx, t.cm, t.req.GetStorageConfig(), pkField, file, bufferSize, tsStart, tsEnd,
 			storage.WithPluginContext(t.importCipher.Source))
 		if err != nil {
 			return err
@@ -216,8 +205,11 @@ func (t *L0ImportTask) Execute() []*conc.Future[any] {
 	for _, file := range req.GetFiles() {
 		file := file
 		f := GetExecPool().Submit(func() (any, error) {
-			err := fn(file)
-			return err, err
+			if err := fn(file); err != nil {
+				mlog.Warn(t.ctx, "l0 import task execute failed", WrapLogFields(t, mlog.Any("file", file), mlog.Err(err))...)
+				return nil, outputs.failFile(file, err)
+			}
+			return nil, nil
 		})
 		futures = append(futures, f)
 	}
@@ -230,6 +222,9 @@ func (t *L0ImportTask) newOutputs() *importOutputs {
 
 func (t *L0ImportTask) importL0(reader binlog.L0Reader, outputs *importOutputs) error {
 	for {
+		if err := outputs.ctx.Err(); err != nil {
+			return err
+		}
 		data, err := reader.Read()
 		if errors.Is(err, io.EOF) {
 			return nil
@@ -251,7 +246,7 @@ func (t *L0ImportTask) syncDelete(delData []*storage.DeleteData, outputs *import
 	for channelIdx, bucket := range delData {
 		channel := t.GetVchannels()[channelIdx]
 		for start := 0; start < len(bucket.Pks); {
-			if err := t.ctx.Err(); err != nil {
+			if err := outputs.ctx.Err(); err != nil {
 				return err
 			}
 			rows, size := storage.DeleteBatchSize(bucket.Pks[start:], nil, outputs.spill.Share)

@@ -18,7 +18,6 @@ package importv2
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"runtime/debug"
 	"time"
@@ -193,15 +192,13 @@ func (t *ImportTask) Execute() []*conc.Future[any] {
 	t.manager.Update(t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_InProgress))
 
 	outputs := t.newOutputs()
-	readers := importutilv2.NewReaderFactory(t.ctx, sourceCM, req.GetStorageConfig(), req.GetOptions(), t.importCipher.Source)
+	readers := importutilv2.NewReaderFactory(outputs.ctx, sourceCM, req.GetStorageConfig(), req.GetOptions(), t.importCipher.Source)
 
 	fn := func(ctx context.Context, file *internalpb.ImportFile, rowBuffer, deleteBudget int64, shared *binlog.SnapshotL0Deletes) error {
 		reader, err := readers.NewReader(ctx, t.GetSchema(), file, int(rowBuffer), deleteBudget, shared)
 		if err != nil {
 			mlog.Warn(t.ctx, "new reader failed", WrapLogFields(t, mlog.String("file", file.String()), mlog.Err(err))...)
-			reason := fmt.Sprintf("error: %v, file: %s", err, file.String())
-			t.manager.Update(t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Failed), UpdateReason(reason))
-			return err
+			return outputs.failFile(file, err)
 		}
 		defer reader.Close()
 		// Deterministic PK/RowID: a per-file range replicated from the primary, used for the
@@ -218,9 +215,7 @@ func (t *ImportTask) Execute() []*conc.Future[any] {
 		err = t.importFile(reader, cur, outputs)
 		if err != nil {
 			mlog.Warn(t.ctx, "do import failed", WrapLogFields(t, mlog.String("file", file.String()), mlog.Err(err))...)
-			reason := fmt.Sprintf("error: %v, file: %s", err, file.String())
-			t.manager.Update(t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Failed), UpdateReason(reason))
-			return err
+			return outputs.failFile(file, err)
 		}
 		mlog.Info(t.ctx, "import file done", WrapLogFields(t, mlog.Strings("files", file.GetPaths()),
 			mlog.Duration("dur", time.Since(start)))...)
@@ -228,7 +223,7 @@ func (t *ImportTask) Execute() []*conc.Future[any] {
 	}
 
 	if source := req.GetSnapshotL0Source(); source != nil {
-		futures := executeSnapshotSharedRead(t.ctx, t, t.manager, len(req.GetFiles()),
+		futures := submitSnapshotReaders(outputs.ctx, outputs.cancel, t, len(req.GetFiles()),
 			func(ctx context.Context, budget, bitmapBudget int64) (*binlog.SnapshotL0Deletes, error) {
 				return readers.PrepareSnapshotDeletes(ctx, t.GetSchema(), req.GetFiles(), source, budget, bitmapBudget)
 			},
@@ -242,20 +237,22 @@ func (t *ImportTask) Execute() []*conc.Future[any] {
 	for _, file := range req.GetFiles() {
 		file := file
 		f := GetExecPool().Submit(func() (any, error) {
+			if err := outputs.ctx.Err(); err != nil {
+				return nil, err
+			}
 			if file.GetSnapshotSource() != nil {
-				rowBuffer, budget, release, err := reserveSnapshotRead(t.ctx, t.GetTaskID(), bufferSize)
+				rowBuffer, budget, release, err := reserveSnapshotRead(outputs.ctx, t.GetTaskID(), bufferSize)
 				if err != nil {
-					t.manager.Update(t.GetTaskID(), UpdateState(datapb.ImportTaskStateV2_Failed), UpdateReason(err.Error()))
-					return nil, err
+					return nil, outputs.failFile(file, err)
 				}
 				defer func() {
 					release()
 					debug.FreeOSMemory()
 				}()
-				err = fn(t.ctx, file, rowBuffer, budget, nil)
+				err = fn(outputs.ctx, file, rowBuffer, budget, nil)
 				return err, err
 			}
-			err := fn(t.ctx, file, bufferSize, 0, nil)
+			err := fn(outputs.ctx, file, bufferSize, 0, nil)
 			return err, err
 		})
 		futures = append(futures, f)
@@ -269,6 +266,9 @@ func (t *ImportTask) newOutputs() *importOutputs {
 
 func (t *ImportTask) importFile(reader importutilv2.Reader, cur *importid.FileIDRange, outputs *importOutputs) error {
 	for {
+		if err := outputs.ctx.Err(); err != nil {
+			return err
+		}
 		data, err := reader.Read()
 		if err != nil {
 			if errors.Is(err, io.EOF) {
@@ -318,7 +318,7 @@ func (t *ImportTask) submitRows(data *storage.InsertData, outputs *importOutputs
 	src := NewRowBatch(schema, data)
 	return RouteHashRows(schema, t.GetVchannels(), t.GetPartitionIDs(), data, nil, func(c, p int, rows []int) error {
 		for len(rows) > 0 {
-			if err := t.ctx.Err(); err != nil {
+			if err := outputs.ctx.Err(); err != nil {
 				return err
 			}
 			selected, size := src.Select(rows, outputs.spill.Share)

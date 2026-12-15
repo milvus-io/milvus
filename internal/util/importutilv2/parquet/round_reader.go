@@ -39,6 +39,7 @@ type readRound struct {
 }
 
 type chunkWindow struct {
+	mu     sync.Mutex
 	offset int64
 	data   []byte
 }
@@ -131,18 +132,16 @@ func (r *roundRangeReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	return n, nil
 }
 
-// Serialize misses so concurrent reads share one download. Returned slices
-// remain valid when another caller advances the round.
-func (r *roundRangeReaderAt) readChunk(round, idx int, off, length int64) ([]byte, error) {
+// Publish one set of windows per round. A late read must not evict the
+// current round, and a refill only updates the window it started with.
+func (r *roundRangeReaderAt) roundWindows(round int) ([]chunkWindow, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	chunk := r.ranges[idx]
-	length = min(length, chunk.end-off)
 	if round < r.activeRound {
-		return r.ReadRange(r.ctx, off, length)
+		return nil, nil
 	}
-	bounds := r.rounds[round]
 	if r.windows == nil || round != r.activeRound {
+		bounds := r.rounds[round]
 		r.windows = nil
 		windows := make([]chunkWindow, bounds.end-bounds.start)
 		if bounds.bytes <= r.budget {
@@ -152,14 +151,31 @@ func (r *roundRangeReaderAt) readChunk(round, idx int, off, length int64) ([]byt
 		}
 		r.activeRound, r.windows = round, windows
 	}
-	window := &r.windows[idx-bounds.start]
+	return r.windows, nil
+}
+
+func (r *roundRangeReaderAt) readChunk(round, idx int, off, length int64) ([]byte, error) {
+	chunk := r.ranges[idx]
+	length = min(length, chunk.end-off)
+	windows, err := r.roundWindows(round)
+	if err != nil {
+		return nil, err
+	}
+	if windows == nil {
+		return r.ReadRange(r.ctx, off, length)
+	}
+
+	// Serialize refills of the same column without blocking other columns on I/O.
+	window := &windows[idx-r.rounds[round].start]
+	window.mu.Lock()
+	defer window.mu.Unlock()
 	if delta := off - window.offset; delta >= 0 && delta < int64(len(window.data)) {
 		return window.data[delta:], nil
 	}
 	// A row group larger than the round has one sliding window per projected
 	// column. Large decoder requests can go straight to the requested range.
 	window.data = nil
-	share := r.budget / int64(len(r.windows))
+	share := r.budget / int64(len(windows))
 	if length >= share {
 		return r.ReadRange(r.ctx, off, length)
 	}
@@ -167,7 +183,7 @@ func (r *roundRangeReaderAt) readChunk(round, idx int, off, length int64) ([]byt
 	if err != nil {
 		return nil, err
 	}
-	*window = chunkWindow{offset: off, data: data}
+	window.offset, window.data = off, data
 	return data, nil
 }
 

@@ -322,20 +322,18 @@ func TestHashData(t *testing.T) {
 	mockTask.On("GetTaskID").Return(int64(1)).Maybe()
 	mockTask.On("GetCollectionID").Return(int64(1)).Maybe()
 
-	rows, err := storage.NewInsertData(schema)
-	assert.NoError(t, err)
-
-	// Add 1000 rows of test data
+	rows, err := storage.NewInsertData(typeutil.AppendSystemFields(schema))
+	require.NoError(t, err)
 	for i := 0; i < 1000; i++ {
-		rows.Append(map[int64]interface{}{
-			100: int64(i),       // primary key
-			101: int64(i%2 + 1), // partition key, alternates between 1 and 2
-		})
+		require.NoError(t, rows.Append(map[int64]any{
+			common.RowIDField: int64(i), common.TimeStampField: int64(1),
+			100: int64(i), 101: int64(i%2 + 1),
+		}))
 	}
 
 	got, err := collectTaskRows(mockTask, rows)
-	assert.NoError(t, err)
-	assert.Equal(t, 2, len(got))
+	require.NoError(t, err)
+	require.Len(t, got, 2)
 
 	// Verify data distribution
 	totalRows := 0
@@ -400,21 +398,25 @@ func TestRouteHashRowsSparseBatchDoesNotOverAllocate(t *testing.T) {
 	}))
 	require.Equal(t, 1, visited)
 
-	// Dense: each bucket reserves exactly its routed row count, including
-	// zero capacity for empty buckets when the distribution is uneven.
-	rows, err = storage.NewInsertData(schema)
-	assert.NoError(t, err)
-	for i := 0; i < 64; i++ {
-		assert.NoError(t, rows.Append(newRow(i)))
+	// Check the routed Arrow buffers before the test helper converts them
+	// back to Go slices, whose capacities follow append growth.
+	for i := 1; i < 64; i++ {
+		require.NoError(t, rows.Append(newRow(i)))
 	}
-	hashed, err := collectHashRows(schema, vchannels, partitions, rows)
-	assert.NoError(t, err)
-	for i := range hashed {
-		for j := range hashed[i] {
-			vec := hashed[i][j].Data[102].(*storage.FloatVectorFieldData)
-			assert.Equal(t, vec.RowNum()*32, cap(vec.Data))
+	batch := NewRowBatch(schema, rows)
+	total := 0
+	require.NoError(t, RouteHashRows(schema, vchannels, partitions, rows, nil, func(_, _ int, indices []int) error {
+		require.NotEmpty(t, indices)
+		record, err := batch.Record(indices, true)
+		if err != nil {
+			return err
 		}
-	}
+		defer record.Release()
+		require.Equal(t, len(indices)*32*4, record.Column(102).Data().Buffers()[1].Cap())
+		total += record.Len()
+		return nil
+	}))
+	require.Equal(t, rows.GetRowNum(), total)
 }
 
 func TestHashDeleteData(t *testing.T) {
@@ -830,7 +832,12 @@ func assertHashRows(t *testing.T, schema *schemapb.CollectionSchema, channels []
 				require.Equal(t, len(rows), column.RowNum(), "field %d in bucket [%d][%d]", id, c, p)
 				var validity []bool
 				for i, row := range rows {
-					require.Equal(t, row[id], column.GetRow(i), "field %d, row %d in bucket [%d][%d]", id, i, c, p)
+					if expected, ok := row[id].(proto.Message); ok {
+						actual, ok := column.GetRow(i).(proto.Message)
+						require.True(t, ok && proto.Equal(expected, actual), "field %d, row %d in bucket [%d][%d]", id, i, c, p)
+					} else {
+						require.Equal(t, row[id], column.GetRow(i), "field %d, row %d in bucket [%d][%d]", id, i, c, p)
+					}
 					validity = append(validity, row[id] != nil)
 				}
 				if column.GetNullable() {
@@ -977,14 +984,14 @@ func TestRouteHashRowsGatherErrors(t *testing.T) {
 		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
 		{FieldID: 102, Name: "value", DataType: schemapb.DataType_Int64},
 	}}
-	t.Run("unknown_source_field", func(t *testing.T) {
+	t.Run("missing_schema_field", func(t *testing.T) {
 		rows := &storage.InsertData{Data: map[int64]storage.FieldData{
 			100: &storage.Int64FieldData{Data: []int64{1}},
 			999: &storage.Int64FieldData{Data: []int64{2}},
 		}}
 		got, err := collectHashRows(schema, []string{"v0"}, []int64{10}, rows)
 		require.Nil(t, got)
-		require.ErrorIs(t, err, merr.ErrServiceInternal)
+		require.ErrorIs(t, err, merr.ErrFieldNotFound)
 	})
 	t.Run("incompatible_source_column", func(t *testing.T) {
 		rows := &storage.InsertData{Data: map[int64]storage.FieldData{
