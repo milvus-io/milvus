@@ -2007,7 +2007,7 @@ func testDQLTimestampWithTTL(t *testing.T, canSkip func(Cache, commonpb.Consiste
 		useDefault          bool
 		ttl, guarantee      uint64
 		key, value          string
-		idErr, infoErr      error
+		infoErr             error
 		skip, noLookup      bool
 	}{
 		{name: "strong without TTL", level: strong, skip: true},
@@ -2022,7 +2022,6 @@ func testDQLTimestampWithTTL(t *testing.T, canSkip func(Cache, commonpb.Consiste
 		{name: "default strong with TTL and nonzero guarantee", useDefault: true, level: bounded, defaultLevel: strong, ttl: 1, guarantee: 1},
 		{name: "default bounded with TTL", useDefault: true, level: strong, defaultLevel: bounded, ttl: 1, skip: true},
 		{name: "default bounded with TTL and nonzero guarantee", useDefault: true, level: strong, defaultLevel: bounded, ttl: 1, guarantee: 1, skip: true},
-		{name: "missing collection ID", idErr: merr.ErrCollectionNotFound, ttl: 1},
 		{name: "missing collection info", infoErr: merr.ErrCollectionNotFound, ttl: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2031,11 +2030,9 @@ func testDQLTimestampWithTTL(t *testing.T, canSkip func(Cache, commonpb.Consiste
 				schema.Properties = []*commonpb.KeyValuePair{{Key: tc.key, Value: tc.value}}
 			}
 			info := &collectionInfo{Schema: schema, CollectionTTL: tc.ttl, ConsistencyLevel: tc.defaultLevel}
-			idLookup := mockTest(t, (*metacache.MetaCache).GetCollectionID, int64(100), tc.idErr)
 			infoLookup := mockTest(t, (*metacache.MetaCache).GetCollectionInfo, info, tc.infoErr)
 			require.Equal(t, tc.skip, canSkip(newTestCache(), tc.level, tc.useDefault, tc.guarantee))
 			if tc.noLookup {
-				require.Zero(t, idLookup.Times())
 				require.Zero(t, infoLookup.Times())
 			}
 		})
@@ -2043,15 +2040,14 @@ func testDQLTimestampWithTTL(t *testing.T, canSkip func(Cache, commonpb.Consiste
 }
 
 func TestQueryTaskRequerySkipsTimestampWithTTL(t *testing.T) {
-	idLookup := mockTest(t, (*metacache.MetaCache).GetCollectionID, int64(100), nil)
-	mockTest(t, (*metacache.MetaCache).GetCollectionInfo, &collectionInfo{CollectionTTL: 1}, nil)
+	infoLookup := mockTest(t, (*metacache.MetaCache).GetCollectionInfo, &collectionInfo{CollectionTTL: 1}, nil)
 	task := &QueryTask{
 		baseTask: baseTask{MetaCache: newTestCache()},
 		request:  &milvuspb.QueryRequest{ConsistencyLevel: commonpb.ConsistencyLevel_Strong},
 		reQuery:  true,
 	}
 	require.True(t, task.CanSkipAllocTimestamp())
-	require.Zero(t, idLookup.Times())
+	require.Zero(t, infoLookup.Times())
 }
 
 func TestQueryTask_CanSkipAllocTimestamp(t *testing.T) {

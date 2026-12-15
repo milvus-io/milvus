@@ -427,13 +427,7 @@ func canSkipTimestampForTTL(ctx context.Context, cache Cache, req dqlReadRequest
 	}
 	// Fall back to TSO if metadata lookup fails transiently at enqueue time.
 	db, collection := req.GetDbName(), req.GetCollectionName()
-	id, err := cache.GetCollectionID(ctx, db, collection)
-	if err != nil {
-		mlog.Warn(ctx, "dql task get collectionID failed, can't skip alloc timestamp",
-			mlog.String("collectionName", collection), mlog.Err(err))
-		return false
-	}
-	info, err := cache.GetCollectionInfo(ctx, db, collection, id)
+	info, err := cache.GetCollectionInfo(ctx, db, collection, 0)
 	if err != nil || info == nil {
 		mlog.Warn(ctx, "dql task get collection info failed, can't skip alloc timestamp",
 			mlog.String("collectionName", collection), mlog.Err(err))

@@ -229,18 +229,19 @@ func (s *CoordDownSearch) search(collectionName string, dim int, consistencyLeve
 	s.Require().NoError(merr.CheckRPCCall(searchResult, err))
 }
 
-func (s *CoordDownSearch) searchFailed(collectionName string, dim int, consistencyLevel commonpb.ConsistencyLevel) {
+func (s *CoordDownSearch) iteratorFailed(collectionName string, dim int, consistencyLevel commonpb.ConsistencyLevel) {
 	c := s.Cluster
 	var err error
 	ctx, cancel := context.WithTimeout(s.Cluster.GetContext(), 10*time.Second)
 	defer cancel()
-	// Query
+	// First-page QueryIterator still allocates a cluster TSO for its fixed BarrierMVCC.
 	queryReq := &milvuspb.QueryRequest{
 		Base:               nil,
 		CollectionName:     collectionName,
 		PartitionNames:     nil,
 		Expr:               "",
-		OutputFields:       []string{"count(*)"},
+		OutputFields:       []string{integration.Int64Field},
+		QueryParams:        []*commonpb.KeyValuePair{{Key: "iterator", Value: "true"}},
 		TravelTimestamp:    0,
 		GuaranteeTimestamp: 0,
 		ConsistencyLevel:   consistencyLevel,
@@ -248,12 +249,12 @@ func (s *CoordDownSearch) searchFailed(collectionName string, dim int, consisten
 	queryResp, err := c.MilvusClient.Query(ctx, queryReq)
 	s.Error(merr.CheckRPCCall(queryResp, err))
 
-	// Search
+	// First-page SearchIterator still allocates a cluster TSO for its fixed BarrierMVCC.
 	cancel()
 	ctx, cancel = context.WithTimeout(s.Cluster.GetContext(), 10*time.Second)
 	defer cancel()
 	expr := fmt.Sprintf("%s > 0", integration.Int64Field)
-	nq := 10
+	nq := 1
 	topk := 10
 	roundDecimal := -1
 	radius := 10
@@ -263,6 +264,7 @@ func (s *CoordDownSearch) searchFailed(collectionName string, dim int, consisten
 	searchReq := integration.ConstructSearchRequestWithConsistencyLevel("", collectionName, expr,
 		integration.FloatVecField, schemapb.DataType_FloatVector, nil, metric.IP, params, nq, dim, topk,
 		roundDecimal, false, consistencyLevel)
+	searchReq.SearchParams = append(searchReq.SearchParams, &commonpb.KeyValuePair{Key: "iterator", Value: "true"})
 
 	searchResult, err := c.MilvusClient.Search(ctx, searchReq)
 	s.Error(merr.CheckRPCCall(searchResult, err))
@@ -315,10 +317,11 @@ func (s *CoordDownSearch) searchAfterCoordDown() float64 {
 	c.DefaultMixCoord().Stop()
 	s.search(searchCollectionName, Dim, commonpb.ConsistencyLevel_Bounded)
 	s.search(searchCollectionName, Dim, commonpb.ConsistencyLevel_Eventually)
+	s.search(searchCollectionName, Dim, commonpb.ConsistencyLevel_Strong)
 	failedStart := time.Now()
-	s.searchFailed(searchCollectionName, Dim, commonpb.ConsistencyLevel_Strong)
+	s.iteratorFailed(searchCollectionName, Dim, commonpb.ConsistencyLevel_Strong)
 	mlog.Info(context.TODO(),
-		fmt.Sprintf("=========================Failed search cost: %fs=========================", time.Since(failedStart).Seconds()))
+		fmt.Sprintf("=========================Failed iterator search cost: %fs=========================", time.Since(failedStart).Seconds()))
 
 	mlog.Info(context.TODO(), "=========================restart Root Coordinators=========================")
 	c.AddMixCoord()
