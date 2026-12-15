@@ -15,6 +15,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/metric"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -26,7 +27,9 @@ const NoPruningFlags uint32 = 0
 // Exclude returns only exclusions from this View's actual candidates. Unknown
 // statistics/expressions retain candidates. Statistics are immutable and borrowed.
 // The returned flags describe actual exclusions using the already-resolved field.
-func Exclude(ctx context.Context, schema *schemapb.CollectionSchema, stats map[int64]*storage.PartitionStatsSnapshot, candidates map[int64][]int64, search *internalpb.SearchRequest, retrieve *internalpb.RetrieveRequest, ratio float64) (map[int64]struct{}, uint32) {
+// For vector clustering keys, heuristic centroid-distance pruning requires an
+// explicit verified approximate indexType (retaining all candidates for FLAT or omitted/unknown index types).
+func Exclude(ctx context.Context, schema *schemapb.CollectionSchema, stats map[int64]*storage.PartitionStatsSnapshot, candidates map[int64][]int64, search *internalpb.SearchRequest, retrieve *internalpb.RetrieveRequest, ratio float64, indexType ...string) (map[int64]struct{}, uint32) {
 	excluded := make(map[int64]struct{})
 	field := clustering.GetClusteringKeyField(schema)
 	if field == nil || len(stats) == 0 {
@@ -37,9 +40,13 @@ func Exclude(ctx context.Context, schema *schemapb.CollectionSchema, stats map[i
 	var vectors [][]byte
 	var dim int64
 	if vector {
-		// A retrieve or a search on a different vector field has no matching
-		// centroid-distance predicate. Never interpret another field's vectors.
-		if search == nil || search.GetFieldId() != field.GetFieldID() || field.GetDataType() != schemapb.DataType_FloatVector {
+		resolvedIndexType := ""
+		if len(indexType) > 0 {
+			resolvedIndexType = indexType[0]
+		}
+		// A retrieve, a search on a different vector field, or an exact/unknown
+		// vector index (e.g. FLAT or unindexed) must retain all segments.
+		if search == nil || search.GetFieldId() != field.GetFieldID() || field.GetDataType() != schemapb.DataType_FloatVector || !clusterutil.IsApproximateVectorIndexType(resolvedIndexType) {
 			return excluded, NoPruningFlags
 		}
 		if search.GetMetricType() != metric.L2 && search.GetMetricType() != metric.IP && search.GetMetricType() != metric.COSINE {

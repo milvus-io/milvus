@@ -135,6 +135,7 @@ message BuildIndexInfo {
   StructTextIndexSource struct_text_source = 35;
   // Minimum decoded non-null rows for an ordinary vector build. Zero disables the check.
   int64 min_effective_rows = 36;
+  repeated string vector_cluster_log_files = 37;
 }
 
 message StoragePluginContext {

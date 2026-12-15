@@ -46,6 +46,17 @@ func newListLikeArray(chunk arrow.Array, field *schemapb.FieldSchema) (*listLike
 			},
 			fixedSize: -1,
 		}, nil
+	case *array.LargeList:
+		return &listLikeArray{
+			rows:   list.Len(),
+			values: list.ListValues(),
+			isNull: list.IsNull,
+			rangeAt: func(i int) (int64, int64) {
+				start, end := list.ValueOffsets(i)
+				return start, end
+			},
+			fixedSize: -1,
+		}, nil
 	case *array.FixedSizeList:
 		fixedSize := list.DataType().(*arrow.FixedSizeListType).Len()
 		return &listLikeArray{

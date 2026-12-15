@@ -42,18 +42,29 @@ func TestVectorPruningUsesPartitionCandidatesAndMatchingField(t *testing.T) {
 	req := &internalpb.SearchRequest{FieldId: 101, MetricType: "L2", Topk: 1, PlaceholderGroup: placeholder(0)}
 	stats[2].SegmentStats[13] = storage.SegmentStats{NumRows: 100, FieldStats: []storage.FieldStats{{FieldID: 101, Type: schemapb.DataType_FloatVector}}}
 	candidates := map[int64][]int64{2: {10, 11, 12, 13}}
+
+	// Exact FLAT or omitted/unknown indexType must retain all segments without approximate pruning.
 	excluded, flags := Exclude(t.Context(), schema, stats, candidates, req, nil, 0.5)
+	require.Empty(t, excluded)
+	require.Equal(t, NoPruningFlags, flags)
+	for _, nonApprox := range []string{"", "FLAT", "GPU_BRUTE_FORCE", "AUTOINDEX"} {
+		excluded, flags = Exclude(t.Context(), schema, stats, candidates, req, nil, 0.5, nonApprox)
+		require.Empty(t, excluded, "indexType=%q", nonApprox)
+		require.Equal(t, NoPruningFlags, flags, "indexType=%q", nonApprox)
+	}
+
+	excluded, flags = Exclude(t.Context(), schema, stats, candidates, req, nil, 0.5, "HNSW")
 	require.Equal(t, map[int64]struct{}{11: {}}, excluded) // unknown 12 and centroid-less 13 retained; stale 99 not budgeted
 	require.Equal(t, uint32(1<<viewpb.GlobalOptimizerExecutionSummary_PrunedByVectorFiltering), flags)
 	req.PlaceholderGroup = placeholder(0, 100)
-	excluded, flags = Exclude(t.Context(), schema, stats, candidates, req, nil, 0.5)
+	excluded, flags = Exclude(t.Context(), schema, stats, candidates, req, nil, 0.5, "HNSW")
 	require.Empty(t, excluded)
 	require.Equal(t, NoPruningFlags, flags)
 	req.FieldId = 102
-	excluded, flags = Exclude(t.Context(), schema, stats, candidates, req, nil, 0.5)
+	excluded, flags = Exclude(t.Context(), schema, stats, candidates, req, nil, 0.5, "HNSW")
 	require.Empty(t, excluded)
 	require.Equal(t, NoPruningFlags, flags)
-	excluded, flags = Exclude(t.Context(), schema, stats, candidates, nil, &internalpb.RetrieveRequest{}, 0.5)
+	excluded, flags = Exclude(t.Context(), schema, stats, candidates, nil, &internalpb.RetrieveRequest{}, 0.5, "HNSW")
 	require.Empty(t, excluded)
 	require.Equal(t, NoPruningFlags, flags)
 }

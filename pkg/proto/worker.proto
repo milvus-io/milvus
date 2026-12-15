@@ -5,6 +5,7 @@ package milvus.proto.index;
 option go_package = "github.com/milvus-io/milvus/pkg/v3/proto/workerpb";
 
 import "common.proto";
+import "clustering.proto";
 import "schema.proto";
 import "data_coord.proto";
 import "index_coord.proto";
@@ -120,6 +121,10 @@ message CreateJobRequest {
   // Check decoded non-null rows when nullable vector statistics are unknown.
   // Zero disables the worker-side check.
   int64 min_effective_rows = 37;
+  // One physical cluster owner per segment. Group zero denotes an ordinary segment.
+  int64 cluster_group_id = 45;
+  // Vector-only per-segment MCLV row-to-cluster logs (empty for Scalar Cluster Index).
+  repeated data.FieldBinlog vector_cluster_logs = 46;
 }
 
 message QueryJobsRequest {
@@ -173,6 +178,53 @@ message AnalyzeRequest {
   int64 max_cluster_size = 17;
   int64 task_slot = 18;
   repeated common.KeyValuePair plugin_context = 19;
+  clustering.ClusterSnapshotRef candidate_snapshot = 20;
+  uint64 analyze_time = 21;
+  string metric_type = 22;
+  bool field_nullable = 23;
+  double train_sample_ratio = 24;
+  int64 cluster_group_id_begin = 25;
+  int64 prefer_segment_rows = 26;
+  int64 max_segment_rows = 27;
+  int32 max_active_groups = 28;
+  schema.CollectionSchema schema = 29;
+  repeated data.CompactionSegmentBinlogs segments = 30;
+}
+
+message GroupSegmentSampleRefs {
+  repeated data.CompactionSegmentBinlogs segments = 1;
+}
+
+message ClusterRefreshRequest {
+  string clusterID = 1;
+  int64 task_id = 2;
+  int64 version = 3;
+  int64 task_slot = 4;
+  index.StorageConfig storage_config = 5;
+  repeated common.KeyValuePair plugin_context = 6;
+  int64 collection_ttl_seconds = 7;
+  schema.CollectionSchema schema = 8;
+  int64 cluster_stats_version = 9;
+  int64 min_inflight_version = 10;
+  clustering.ClusterSnapshotRef expected_snapshot = 11;
+  clustering.ClusterSnapshotRef candidate_snapshot = 12;
+  repeated int64 sealed_delta_log_ids = 13 [packed = true];
+  map<int64, int64> sealed_group_deltas = 14;
+  map<int64, int64> sealed_null_deltas = 15;
+  int64 max_segment_rows = 16;
+  double group_split_size_multiplier = 17;
+  int32 max_active_groups = 18;
+  int64 split_group_id_begin = 19;
+  map<int64, GroupSegmentSampleRefs> group_segments = 20;
+}
+
+message ClusterRefreshResult {
+  int64 task_id = 1;
+  int64 version = 2;
+  index.JobState state = 3;
+  string fail_reason = 4;
+  clustering.ClusterSnapshotRef published_snapshot = 5;
+  repeated string operations = 6;
 }
 
 message CreateStatsRequest {
@@ -261,6 +313,8 @@ message AnalyzeResult {
   index.JobState state = 2;
   string fail_reason = 3;
   string centroids_file = 4;
+  int64 version = 5;
+  clustering.ClusterSnapshotRef published_snapshot = 6;
 }
 
 message AnalyzeResults {

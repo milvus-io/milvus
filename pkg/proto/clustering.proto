@@ -59,6 +59,17 @@ message AnalyzeInfo {
   // segmentID -> manifest path. A non-empty entry marks a StorageV3 segment
   // read through the manifest; V1 segments use insert_files instead.
   map<int64, string> manifest_paths = 17;
+  string metric_type = 18;
+  string cluster_type = 19;
+  map<string, string> cluster_params = 20;
+  // StorageV2 column group keys, in physical row order.
+  map<int64, InsertFiles> packed_insert_files = 21;
+  // Fraction of input rows sampled for K-Means training (default 0.10).
+  double train_sample_ratio = 22;
+  // Target max rows per group for BuildCompactionPlan.
+  int64 compaction_max_rows = 23;
+  // Maximum normal writable groups allowed during initial grouping (normalCap).
+  int32 max_normal_groups = 24;
 }
 
 message ClusteringCentroidsStats {
@@ -68,4 +79,113 @@ message ClusteringCentroidsStats {
 message ClusteringCentroidIdMappingStats {
   repeated uint32 centroid_id_mapping = 1;
   repeated int64 num_in_centroid = 2;
+}
+
+message ClusterScope {
+  int64 collection_id = 1;
+  int64 partition_id = 2;
+  string channel = 3;
+  int64 field_id = 4;
+}
+
+message ClusterSnapshotRef {
+  ClusterScope scope = 1;
+  int64 version = 2;
+  string path = 3;
+}
+
+// Ordered non-overlapping scalar range owned by one cluster_group_id.
+// Nil lower_bound means (-inf, ...); nil upper_bound means (..., +inf).
+message ScalarGroupRange {
+  int64 group_id = 1;
+  schema.ValueField lower_bound = 2;
+  schema.ValueField upper_bound = 3;
+  bool include_lower = 4;
+  bool include_upper = 5;
+}
+
+message ScalarClusterSpec {
+  repeated ScalarGroupRange ranges = 1;
+}
+
+// Per-group lifecycle, lineage protection, row counts, and migration ratios
+// (active writable <= 384, total groups <= 400).
+message GroupState {
+  int64 group_id = 1;
+  int32 disable_version = 2;
+  repeated int64 from_group_ids = 3;
+  int64 group_total_rows = 4;
+  int64 null_rows = 5;
+  double cross_group_ratio = 6;
+  double cross_cluster_ratio = 7;
+  bool contains_null = 8;
+  bool is_special_group = 9;
+  bool unsplittable_hotkey = 10;
+  int32 total_centroids = 11;
+  int32 disabled_centroids = 12;
+  ScalarGroupRange scalar_range = 13;
+}
+
+message VectorClusterSpec {
+  string metric_type = 1;
+  int64 dim = 2;
+  int32 num_centroids = 3;
+  string centroids_file = 4;
+  int64 centroids_file_size = 5;
+  repeated string head_index_files = 6;
+  int32 head_index_version = 7;
+  map<string, string> head_index_params = 8;
+}
+
+// Scope-level cluster snapshot descriptor. Strictly ZERO segment_id references.
+message ClusterStatsSnapshot {
+  uint32 format_version = 1;
+  ClusterScope scope = 2;
+  int64 version = 3;
+  schema.DataType data_type = 4;
+  uint64 analyze_time = 5;
+  int64 analyze_version = 6;
+  repeated GroupState groups = 7;
+  oneof spec {
+    VectorClusterSpec vector = 8;
+    ScalarClusterSpec scalar = 9;
+  }
+}
+
+message SealedDeltaBatchProto {
+  int64 cluster_stats_version = 1;
+  int64 min_inflight_version = 2;
+  repeated int64 delta_log_ids = 3 [packed = true];
+  map<int64, int64> sealed_group_deltas = 4;
+  map<int64, int64> sealed_null_deltas = 5;
+}
+
+message ClusterDeltaLedgerProto {
+  int64 cluster_stats_version = 1;
+  repeated int64 open_delta_log_ids = 2 [packed = true];
+  int64 open_changed_rows = 3;
+  map<int64, int64> open_group_deltas = 4;
+  map<int64, int64> open_null_deltas = 5;
+  SealedDeltaBatchProto sealed_batch = 6;
+}
+
+message VectorQueryClusterHint {
+  enum Mode {
+    HINT_MODE_UNCONSTRAINED_FALLBACK = 0;
+    HINT_MODE_PRUNED_EMPTY = 1;
+    HINT_MODE_CLUSTER_LIST = 2;
+  }
+  Mode mode = 1;
+  repeated int32 cluster_ids = 2 [packed = true];
+  int64 total_mccc = 3;
+  int64 budget_k = 4;
+  int32 minimal_k = 5;
+}
+
+message VectorSegmentSearchHints {
+  int64 snapshot_version = 1;
+  int64 cluster_group_id = 2;
+  int64 field_id = 3;
+  int64 num_rows = 4;
+  repeated VectorQueryClusterHint queries = 5;
 }

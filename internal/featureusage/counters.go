@@ -576,7 +576,7 @@ func CompactionTypeFeature(t datapb.CompactionType) Feature {
 		return FeatureCompactionMix
 	case datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_RestoreLevel0DeleteCompaction:
 		return FeatureCompactionL0Delete
-	case datapb.CompactionType_ClusteringCompaction:
+	case datapb.CompactionType_ClusteringCompaction, datapb.CompactionType_ClusterShuffleCompaction:
 		return FeatureCompactionClustering
 	case datapb.CompactionType_SortCompaction:
 		return FeatureCompactionSort
