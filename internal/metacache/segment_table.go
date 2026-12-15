@@ -337,12 +337,37 @@ func (t *segmentTable) all() map[int64]*datapb.SegmentInfo {
 	return result
 }
 
+// rangeAll visits every segment with the same per-collection atomicity as
+// all(), without allocating a cluster-wide segment map. fn must not mutate the
+// store.
+func (t *segmentTable) rangeAll(fn func(segment *datapb.SegmentInfo) bool) {
+	for _, collectionID := range t.shards.Keys() {
+		shard := t.rlockShard(collectionID)
+		if shard == nil {
+			continue
+		}
+		stop := false
+		for id := range shard.ids {
+			if segment, ok := t.segments.Get(id); ok {
+				if !fn(segment) {
+					stop = true
+					break
+				}
+			}
+		}
+		shard.mu.RUnlock()
+		if stop {
+			return
+		}
+	}
+}
+
 func (t *segmentTable) len() int {
 	return t.segments.Len()
 }
 
-// rangeAll visits every segment without a lock, for metrics.
-func (t *segmentTable) rangeAll(fn func(segment *datapb.SegmentInfo)) {
+// rangeAllUnlocked visits every segment without shard locks, for metrics.
+func (t *segmentTable) rangeAllUnlocked(fn func(segment *datapb.SegmentInfo)) {
 	t.segments.Range(func(_ int64, segment *datapb.SegmentInfo) bool {
 		fn(segment)
 		return true
