@@ -114,7 +114,7 @@ func TestGetFilesystemMetricsWithConfig_RemoteSDK(t *testing.T) {
 		CloudProvider:           "aws",
 		IAMEndpoint:             "http://127.0.0.1:1",
 		Region:                  "us-east-1",
-		SslCACert:               "test-ca-path",
+		SslCACert:               "",
 		GcpCredentialJSON:       `{}`,
 		UseSSL:                  true,
 		UseVirtualHost:          true,
