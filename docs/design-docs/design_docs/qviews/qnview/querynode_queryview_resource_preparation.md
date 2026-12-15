@@ -322,7 +322,11 @@ is reserved separately. Execution checks that the fork still has the same
 published state before applying the admitted diff. Removing an old resource
 gives no credit during preparation.
 
-Segcore selects the reads. Each selected physical group uses the ordinary
+Segcore selects the reads. For internal V3 manifests, incremental admission
+uses column group and delta statistics even when sort compaction leaves
+explicit binlogs in the descriptor before catalog recovery. The execution
+request retains those paths. Ordinary Load and full admission continue to
+prefer explicit binlogs. Each selected physical group uses the ordinary
 Load estimate once, including its timestamp and interim-index costs. Reused
 indexes still count when deciding whether an interim index is needed.
 Both paths share a placement limitation. The Go estimate uses the node mmap

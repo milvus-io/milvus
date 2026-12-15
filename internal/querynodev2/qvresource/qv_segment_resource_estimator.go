@@ -6,6 +6,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -44,7 +45,7 @@ func (e *queryViewSegmentResourceEstimator) ReopenPreparation(ctx context.Contex
 		// statistics. Admit them exactly as ordinary loads.
 		manifest := packed.LoadManifestFromContext(ctx, path)
 		stats := info.GetStats()
-		if manifest == nil || len(info.GetBinlogPaths()) != 0 || len(stats.GetLoadResource().GetColumnGroups()) == 0 {
+		if manifest == nil || info.GetStorageVersion() != storage.StorageV3 || len(stats.GetLoadResource().GetColumnGroups()) == 0 {
 			return nil
 		}
 		paths := manifest.DeltaPaths()

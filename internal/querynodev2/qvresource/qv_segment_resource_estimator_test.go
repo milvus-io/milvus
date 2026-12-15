@@ -12,6 +12,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -86,7 +87,7 @@ func TestQueryViewReopenMissingManifestStats(t *testing.T) {
 	defer cfg.TieredEvictionEnabled.SwapTempValue(old)
 	estimator := newQueryViewSegmentResourceEstimator(&reopenTestLoader{})
 	runtime := fakeQVCollectionRuntime{schema: &schemapb.CollectionSchema{}}
-	info := &querypb.SegmentLoadInfo{ManifestPath: "manifest", SegmentID: 1}
+	info := &querypb.SegmentLoadInfo{ManifestPath: "manifest", SegmentID: 1, StorageVersion: storage.StorageV3}
 	manifest := &packed.LoadManifest{}
 	defer mockey.Mock(packed.LoadManifestFromContext).Return(manifest).Build().UnPatch()
 	var paths []string
@@ -95,6 +96,9 @@ func TestQueryViewReopenMissingManifestStats(t *testing.T) {
 	previous := cfg.ReopenResourceEstimateMode.SwapTempValue("incremental")
 	defer cfg.ReopenResourceEstimateMode.SwapTempValue(previous)
 	paths = []string{"delta"}
+	// Sort compaction retains insert paths until catalog recovery. An L0
+	// merge advances the manifest but does not remove those paths.
+	info.BinlogPaths = []*datapb.FieldBinlog{{FieldID: 100}}
 	for _, stats := range []*datapb.Statistics{
 		nil,
 		{DeltaBinlogSize: 1},
@@ -107,6 +111,14 @@ func TestQueryViewReopenMissingManifestStats(t *testing.T) {
 		require.Nil(t, estimator.ReopenPreparation(t.Context(), info, runtime))
 	}
 	info.Stats = &datapb.Statistics{DeltaBinlogSize: 16, DeleteNumRows: 1, LoadResource: resource}
+	require.NotNil(t, estimator.ReopenPreparation(t.Context(), info, runtime))
+	cfg.ReopenResourceEstimateMode.SwapTempValue("full")
+	require.Nil(t, estimator.ReopenPreparation(t.Context(), info, runtime))
+	cfg.ReopenResourceEstimateMode.SwapTempValue("incremental")
+	info.StorageVersion = storage.StorageV2
+	require.Nil(t, estimator.ReopenPreparation(t.Context(), info, runtime))
+	info.StorageVersion = storage.StorageV3
+	info.BinlogPaths = nil
 	require.NotNil(t, estimator.ReopenPreparation(t.Context(), info, runtime))
 	paths = nil
 	require.Nil(t, estimator.ReopenPreparation(t.Context(), info, runtime))

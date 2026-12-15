@@ -14,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments/state"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -42,6 +43,8 @@ func TestReopenAdmissionAndCleanup(t *testing.T) {
 		{"no-op", 0, nil},
 		{"delete replay fits", 3200000, nil},
 		{"delete replay limit", 10000000, merr.ErrSegmentRequestResourceFailed},
+		{"L0 merge before recovery", 32, nil},
+		{"L0 merge after recovery", 32, nil},
 		{"already applied deletes", 0, nil},
 		{"short PK in large group", 50000*(48+16+16) + 2*16, nil},
 		{"cold PK limit", 0, merr.ErrSegmentRequestResourceFailed},
@@ -89,7 +92,17 @@ func TestReopenAdmissionAndCleanup(t *testing.T) {
 				info.IndexInfos = nil
 			}
 			replay := tc.name == "delete replay fits" || tc.name == "delete replay limit"
+			manifestReplay := tc.name == "L0 merge before recovery" || tc.name == "L0 merge after recovery"
 			switch tc.name {
+			case "L0 merge before recovery", "L0 merge after recovery":
+				info.StorageVersion, info.ManifestPath = storage.StorageV3, "manifest"
+				info.IsSorted, info.IndexInfos = true, nil
+				info.Stats = &datapb.Statistics{DeleteNumRows: 1, DeltaBinlogSize: 16, LoadResource: &datapb.LoadResourceStatistics{
+					ColumnGroups: []*datapb.ColumnGroupStatistics{{FieldIds: []int64{100}, MemorySize: 20 * int64(mib)}},
+				}}
+				if tc.name == "L0 merge after recovery" {
+					info.BinlogPaths = nil
+				}
 			case "delete replay fits", "delete replay limit":
 				// 100k INT64 deletes previously reserved 9.6 MB, over the
 				// threshold. The same Load and Reopen work needs 3.2 MB.
@@ -157,7 +170,13 @@ func TestReopenAdmissionAndCleanup(t *testing.T) {
 				if raw {
 					actions = loadresource.ReopenActions{Binlogs: []int64{100}}
 				}
-				if replay || tc.name == "no-op" || tc.name == "cold PK limit" || tc.name == "already applied deletes" || tc.name == "short PK in large group" {
+				if manifestReplay {
+					require.Len(t, req.LoadInfo.GetBinlogPaths(), len(info.GetBinlogPaths()))
+					for i, log := range info.GetBinlogPaths() {
+						require.True(t, proto.Equal(log, req.LoadInfo.GetBinlogPaths()[i]))
+					}
+				}
+				if replay || manifestReplay || tc.name == "no-op" || tc.name == "cold PK limit" || tc.name == "already applied deletes" || tc.name == "short PK in large group" {
 					actions = loadresource.ReopenActions{}
 				}
 				if tc.name == "unknown plan" {
@@ -192,7 +211,7 @@ func TestReopenAdmissionAndCleanup(t *testing.T) {
 				require.Equal(t, failures+1, count("error"))
 				require.Equal(t, success+1, count("success"))
 				require.Zero(t, deltas)
-			case "small replacement", "no-op", "selected raw fits", "delete replay fits", "short PK in large group":
+			case "small replacement", "no-op", "selected raw fits", "delete replay fits", "short PK in large group", "L0 merge before recovery", "L0 merge after recovery":
 				require.Equal(t, success+2, count("success"))
 				require.Equal(t, failures, count("error"))
 			}
@@ -214,7 +233,7 @@ func TestReopenAdmissionAndCleanup(t *testing.T) {
 				}
 				require.Equal(t, initial, loader.committedResource)
 			}
-			if tc.name == "small replacement" {
+			if tc.name == "small replacement" || manifestReplay {
 				_, err = loader.ReserveLoadResourceWithSchema(ctx, schema, info)
 				require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
 				require.Equal(t, initial, loader.committedResource)

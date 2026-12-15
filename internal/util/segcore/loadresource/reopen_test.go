@@ -84,6 +84,62 @@ func TestReopenPhysicalReads(t *testing.T) {
 	check(ReopenActions{Groups: [][]int64{{common.TimeStampField}}}, 0, 0, true)
 }
 
+func TestReopenManifestWithRetainedBinlogs(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+		{FieldID: 101, Name: "value", DataType: schemapb.DataType_Int64},
+	}}
+	group := &datapb.ColumnGroupStatistics{GroupId: 7, FieldIds: []int64{101, 100}, MemorySize: 64}
+	resource := &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{group}}
+	stats := &datapb.Statistics{LoadResource: resource, DeltaBinlogSize: 16, DeleteNumRows: 1}
+	info := &querypb.SegmentLoadInfo{
+		StorageVersion: storage.StorageV3, ManifestPath: "manifest", IsSorted: true, NumOfRows: 4, Stats: stats,
+	}
+	opts := SegmentLoadingEstimateOptions{}
+	actions := ReopenActions{Groups: [][]int64{{100, 101}, {101, 100}}}
+	check := func(a ReopenActions, want uint64, fallback bool) {
+		t.Helper()
+		usage, reason, err := EstimateReopenResource(t.Context(), schema, info, a, opts, nil)
+		require.NoError(t, err)
+		require.Equal(t, fallback, reason != "", reason)
+		require.Equal(t, SegmentResourceUsage{MemoryBytes: want}, usage)
+	}
+	check(actions, 64+32, false)
+	check(ReopenActions{}, 32, false) // L0 merge only.
+
+	// Deliberately use different sizes to detect mixing the two sources.
+	raw := &datapb.FieldBinlog{FieldID: 7, ChildFields: []int64{101, 100}, Binlogs: []*datapb.Binlog{{MemorySize: 4096}}}
+	delta := &datapb.FieldBinlog{Binlogs: []*datapb.Binlog{{MemorySize: 512, EntriesNum: 32}}}
+	info.BinlogPaths, info.Deltalogs = []*datapb.FieldBinlog{raw}, []*datapb.FieldBinlog{delta}
+	check(actions, 64+32, false)
+	check(ReopenActions{}, 32, false)
+	check(ReopenActions{Binlogs: []int64{7}}, 0, true)
+	require.Equal(t, []int64{101, 100}, raw.ChildFields)
+	require.Equal(t, []int64{101, 100}, group.FieldIds)
+	require.Equal(t, []int64{101, 100}, actions.Groups[1])
+	logs, deltas := ResolveSegmentEstimateLogs(schema, info)
+	require.Same(t, raw, logs[0])
+	require.Same(t, delta, deltas[0])
+	full, err := EstimateSegmentLoadingResource(t.Context(), schema, info, opts, nil)
+	require.NoError(t, err)
+	require.Equal(t, uint64(4096+2*512), full.MemoryBytes)
+
+	group.MemorySize = 0
+	check(actions, 0, true)
+	group.MemorySize = 64
+	resource.ColumnGroups = append(resource.ColumnGroups, &datapb.ColumnGroupStatistics{GroupId: 8, FieldIds: []int64{100, 101}, MemorySize: 32})
+	check(actions, 0, true)
+	resource.ColumnGroups = resource.ColumnGroups[:1]
+	info.StorageVersion = storage.StorageV2
+	check(actions, 0, true)
+	info.StorageVersion = storage.StorageV3
+	info.Stats = nil
+	check(actions, 0, true)
+	info.BinlogPaths = nil
+	_, deltas = ResolveSegmentEstimateLogs(schema, info)
+	require.Same(t, delta, deltas[0])
+}
+
 func TestReopenReplacementPeak(t *testing.T) {
 	mockey.PatchConvey("only new builds are charged, with complete target context", t, func() {
 		schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 101, Name: "vec", DataType: schemapb.DataType_FloatVector}}}

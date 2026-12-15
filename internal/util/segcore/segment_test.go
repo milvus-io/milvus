@@ -689,6 +689,31 @@ func TestSealedLoadAndReopenUsePreparedManifest(t *testing.T) {
 					require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
 				}
 			})
+			t.Run("retained binlogs", func(t *testing.T) {
+				target := &querypb.SegmentLoadInfo{
+					CollectionID: 1, PartitionID: 2, SegmentID: 3, NumOfRows: 5,
+					ManifestPath: pointer, StorageVersion: storage.StorageV3,
+					BinlogPaths: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{LogPath: "unused", MemorySize: 4096}}}},
+					Stats: &datapb.Statistics{LoadResource: &datapb.LoadResourceStatistics{
+						ColumnGroups: []*datapb.ColumnGroupStatistics{{FieldIds: []int64{102, 101, 100, 1, 0}, MemorySize: 200}},
+					}},
+				}
+				before := readCount(t, "manifest_reopen")
+				err := read.Reopen(tc.ctx, &segcore.ReopenRequest{
+					Collection: collection, LoadInfo: target, LoadFields: []int64{100, 101, 102},
+					Admit: func(actions loadresource.ReopenActions) error {
+						require.Empty(t, actions.Binlogs)
+						require.Len(t, actions.Groups, 1)
+						usage, reason, err := loadresource.EstimateReopenResource(tc.ctx, schema, target, actions, loadresource.SegmentLoadingEstimateOptions{}, nil)
+						require.NoError(t, err)
+						require.Empty(t, reason)
+						require.EqualValues(t, 200+5*8, usage.MemoryBytes)
+						return merr.ErrSegmentRequestResourceFailed
+					},
+				})
+				require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+				require.Equal(t, before+tc.reads, readCount(t, "manifest_reopen"))
+			})
 			t.Run("planning deadline", func(t *testing.T) {
 				req := &segcore.ReopenRequest{Collection: collection, LoadInfo: info, LoadFields: []int64{100}}
 				req.Admit = func(loadresource.ReopenActions) error {
