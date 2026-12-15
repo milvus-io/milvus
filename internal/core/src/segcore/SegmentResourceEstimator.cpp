@@ -1309,10 +1309,16 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
     // Keep a stable identity for each repaired descriptor across projections.
     std::unordered_map<const Binlog*, Binlog> repaired;
     auto sized_descriptor = [&](const Binlog& src) -> const Binlog& {
+        bool missing = src.binlogs().empty();
+        uint64_t known = 0;
         for (const auto& log : src.binlogs()) {
-            if (log.memory_size() > 0 || log.log_size() > 0) {
-                return src;
-            }
+            const auto size =
+                log.memory_size() > 0 ? log.memory_size() : log.log_size();
+            missing |= size <= 0;
+            known = SaturatingAdd(known, Nonnegative(size));
+        }
+        if (!missing) {
+            return src;
         }
         auto [it, inserted] = repaired.try_emplace(&src);
         if (inserted) {
@@ -1330,7 +1336,7 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
                     }
                 }
             }
-            set_projection_size(dst, bytes);
+            set_projection_size(dst, std::max(known, bytes));
         }
         return it->second;
     };
@@ -1489,13 +1495,14 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
         unknown_group_fields.erase(std::unique(unknown_group_fields.begin(),
                                                unknown_group_fields.end()),
                                    unknown_group_fields.end());
+        uint64_t projected = 0;
         for (const auto id : unknown_group_fields) {
             group->add_child_fields(id.get());
+            projected = SaturatingAdd(projected, field_bytes(id));
         }
-        if (!unknown_bytes) {
-            for (const auto id : unknown_group_fields) {
-                unknown_bytes = SaturatingAdd(unknown_bytes, field_bytes(id));
-            }
+        // The supplied descriptors may cover only unrelated fields.
+        if (projected > unknown_bytes) {
+            unknown_bytes = projected;
             group->clear_binlogs();
             set_projection_size(*group, unknown_bytes);
         }
