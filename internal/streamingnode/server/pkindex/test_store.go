@@ -14,6 +14,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build test
+
 package pkindex
 
 import (
@@ -28,26 +30,31 @@ import (
 	pkroot "github.com/milvus-io/milvus/internal/pkindex"
 )
 
-// errFakeInjected is the cause of an injected failure of a fakeStore.
+// errFakeInjected is the cause of an injected failure of a FakeStore.
 var errFakeInjected = errors.New("injected failure")
 
-// fakeStore is an in-memory pkindex.Store for tests. It is safe for concurrent use.
-type fakeStore struct {
+// fakeStore aliases FakeStore for in-package tests.
+type fakeStore = FakeStore
+
+var newFakeStore = NewFakeStore
+
+// FakeStore is an in-memory pkindex.Store for tests. It is safe for concurrent use.
+type FakeStore struct {
 	mu            sync.Mutex
 	objects       map[string][]byte
 	uploadFails   int
 	downloadFails int
 }
 
-var _ pkroot.Store = (*fakeStore)(nil)
+var _ pkroot.Store = (*FakeStore)(nil)
 
-// newFakeStore returns an empty fakeStore.
-func newFakeStore() *fakeStore {
-	return &fakeStore{objects: make(map[string][]byte)}
+// NewFakeStore returns an empty FakeStore.
+func NewFakeStore() *FakeStore {
+	return &FakeStore{objects: make(map[string][]byte)}
 }
 
 // UploadFile reads the local file at path and stores its bytes under key.
-func (s *fakeStore) UploadFile(ctx context.Context, key, path string) error {
+func (s *FakeStore) UploadFile(ctx context.Context, key, path string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.uploadFails > 0 {
@@ -64,7 +71,7 @@ func (s *fakeStore) UploadFile(ctx context.Context, key, path string) error {
 
 // DownloadFile writes the bytes under key to path through a temporary file
 // and a rename. A missing key returns an error marked pkroot.ErrCorrupted.
-func (s *fakeStore) DownloadFile(ctx context.Context, key, path string) error {
+func (s *FakeStore) DownloadFile(ctx context.Context, key, path string) error {
 	s.mu.Lock()
 	if s.downloadFails > 0 {
 		s.downloadFails--
@@ -97,7 +104,7 @@ func (s *fakeStore) DownloadFile(ctx context.Context, key, path string) error {
 
 // FailUploads makes the next n UploadFile calls return an error marked
 // pkroot.ErrIO.
-func (s *fakeStore) FailUploads(n int) {
+func (s *FakeStore) FailUploads(n int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.uploadFails = n
@@ -105,14 +112,14 @@ func (s *fakeStore) FailUploads(n int) {
 
 // FailDownloads makes the next n DownloadFile calls return an error marked
 // pkroot.ErrIO.
-func (s *fakeStore) FailDownloads(n int) {
+func (s *FakeStore) FailDownloads(n int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.downloadFails = n
 }
 
 // Keys returns the stored keys in sorted order.
-func (s *fakeStore) Keys() []string {
+func (s *FakeStore) Keys() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	keys := make([]string, 0, len(s.objects))
@@ -124,7 +131,7 @@ func (s *fakeStore) Keys() []string {
 }
 
 // Len returns the number of stored objects.
-func (s *fakeStore) Len() int {
+func (s *FakeStore) Len() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.objects)
