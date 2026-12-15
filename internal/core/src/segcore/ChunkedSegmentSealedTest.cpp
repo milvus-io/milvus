@@ -73,6 +73,7 @@
 #include "index/Meta.h"
 #include "knowhere/comp/index_param.h"
 #include "knowhere/config.h"
+#include "milvus-storage/common/config.h"
 #include "milvus-storage/ffi_c.h"
 #include "milvus-storage/format/vortex/vortex_writer.h"
 #include "milvus-storage/properties.h"
@@ -2260,6 +2261,64 @@ TEST(test_chunk_segment, ReopenSharesCachedColumnGroupsForSameManifest) {
     EXPECT_NE(next_groups, groups);
     EXPECT_EQ(first->TestGetLoadInfoSnapshot()->GetCachedColumnGroups(),
               groups);
+}
+
+TEST(test_chunk_segment, VortexReplacementRebuildsSiblingOffsets) {
+    auto schema = std::make_shared<Schema>();
+    const FieldId pk(100), scalar(101), child(102);
+    schema->AddField(
+        FieldMeta(FieldName("pk"), pk, DataType::INT64, false, std::nullopt));
+    schema->set_primary_field_id(pk);
+    schema->AddField(FieldMeta(FieldName("value"),
+                               scalar,
+                               DataType::INT64,
+                               false,
+                               std::nullopt,
+                               "",
+                               LOCAL_FORMAT_VORTEX));
+    schema->AddField(FieldMeta(FieldName("items[label]"),
+                               child,
+                               DataType::ARRAY,
+                               DataType::INT64,
+                               true,
+                               true,
+                               std::nullopt,
+                               "",
+                               LOCAL_FORMAT_VORTEX));
+    auto segment = segcore::CreateSealedSegment(schema);
+    auto* sealed =
+        dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    auto layout = sealed->TestGetPublishedStateSnapshot()->fields;
+    proto::segcore::SegmentLoadInfo info;
+    info.set_storageversion(3);
+    info.set_manifest_path("manifest");
+    info.set_num_of_rows(5);
+    segcore::SegmentLoadInfo target(info, layout);
+    auto groups = std::make_shared<milvus_storage::api::ColumnGroups>();
+    auto group = std::make_shared<milvus_storage::api::ColumnGroup>();
+    group->format = LOON_FORMAT_VORTEX;
+    group->columns = {"101", "102"};
+    groups->push_back(group);
+    target.SetCachedManifestMetadata({groups, {}});
+    segcore::LoadDiffInputState existing;
+    existing.fields = layout;
+    existing.struct_element_counts["items"] = {5, 12};
+    existing.stored_fields.insert(child);
+    for (bool lazy : {false, true}) {
+        segcore::LoadDiff diff;
+        auto& replacements = lazy ? diff.column_groups_to_lazyreplace
+                                  : diff.column_groups_to_replace;
+        replacements.push_back({0, {scalar}});
+        auto plan =
+            sealed->TestPrepareLoadActions(target, diff, schema, existing);
+        const auto& actions = lazy ? plan.column_groups_to_lazyreplace
+                                   : plan.column_groups_to_replace;
+        ASSERT_EQ(actions.size(), 1);
+        ASSERT_EQ(actions.front().field_ids.size(), 2);
+        ASSERT_TRUE(plan.struct_offsets_to_build.contains("items"));
+        EXPECT_EQ(plan.struct_offsets_to_build.at("items").source, child);
+    }
 }
 
 TEST(test_chunk_segment, PlanStructOffsetsOncePerChangedParent) {

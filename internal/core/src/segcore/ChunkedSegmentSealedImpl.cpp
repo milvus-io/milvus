@@ -9155,6 +9155,12 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupActions(
             if (all_fields.empty()) {
                 continue;
             }
+            // Replacing a Vortex group invalidates offsets for every physical
+            // sibling, even if only one field changed in the logical diff.
+            if (task.is_replace) {
+                diff.loaded_column_fields.insert(all_fields.begin(),
+                                                 all_fields.end());
+            }
             auto& target =
                 task.is_replace
                     ? (task.eager_load ? column_groups_to_replace
