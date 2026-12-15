@@ -749,6 +749,24 @@ func droppedColumnFieldIDs(columns []string) []int64 {
 	return out
 }
 
+// InvalidateReplacedFieldCounts removes counts from the old files when a
+// backfill replaces columns without measurements. A missing null count lets
+// the index worker check ordinary nullable vectors against the new files.
+func InvalidateReplacedFieldCounts(segmentID int64, columns []string) UpdateOperator {
+	ids := droppedColumnFieldIDs(columns)
+	return func(pack *UpdateSegmentPack) bool {
+		segment := pack.Get(segmentID)
+		if segment == nil || segment.Stats == nil {
+			return false
+		}
+		for _, id := range ids {
+			delete(segment.Stats.NullCounts, id)
+			delete(segment.Stats.ValidElementCounts, id)
+		}
+		return true
+	}
+}
+
 // clearedStatsForDroppedColumns returns text-index and json-key stats removals
 // (field ID -> nil, the SegmentCatalogMutation retire convention) for every
 // column the commit drops that currently has a stats entry in the segment.

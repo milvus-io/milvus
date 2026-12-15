@@ -5163,6 +5163,83 @@ func TestServer_CommitBackfillResult(t *testing.T) {
 		require.Contains(t, resp.GetSegmentStatuses()[0].GetReason(), "non-nullable backfill field 105 reports null rows")
 	})
 
+	t.Run("v3_replace_without_write_stats_invalidates_only_replaced_counts", func(t *testing.T) {
+		ctx := t.Context()
+		root := t.TempDir()
+		setSegmentChangeTestParam(t, &Params.CommonCfg.StorageType, "local")
+		setSegmentChangeTestParam(t, &Params.LocalStorageCfg.Path, root)
+		base := path.Join(root, "seg805")
+		data := path.Join(base, "_data")
+		seed := &packed.ManifestUpdates{}
+		for _, col := range []string{"103", "104", "105"} {
+			seed.ColumnGroups = append(seed.ColumnGroups, packed.ColumnGroupEntry{
+				Columns: []string{col}, Format: "parquet",
+				Files: []packed.ColumnGroupFileEntry{{Path: path.Join(data, col+".parquet"), EndIndex: 250000}},
+			})
+		}
+		manifest, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, packed.ManifestEarliest), meta.CreateStorageConfig(), seed)
+		require.NoError(t, err)
+		m, _, err := index.NewMemoryMetaWithIndex(t)
+		require.NoError(t, err)
+		schema := &schemapb.CollectionSchema{Version: 7, Fields: []*schemapb.FieldSchema{
+			{FieldID: 103, DataType: schemapb.DataType_FloatVector, Nullable: true},
+			{FieldID: 104, DataType: schemapb.DataType_ArrayOfVector, ElementNullable: true},
+			{FieldID: 105, DataType: schemapb.DataType_ArrayOfVector, ElementNullable: true},
+		}}
+		m.AddCollection(&meta.CollectionInfo{ID: 100, Schema: schema})
+		require.NoError(t, m.AddSegment(ctx, &meta.SegmentInfo{SegmentInfo: &datapb.SegmentInfo{
+			ID: 805, CollectionID: 100, State: commonpb.SegmentState_Flushed,
+			StorageVersion: storage.StorageV3, NumOfRows: 250000, ManifestPath: manifest,
+			Stats: &datapb.Statistics{
+				NullCounts:         map[int64]int64{103: 250000, 104: 0, 105: 0},
+				ValidElementCounts: map[int64]int64{104: 0, 105: 1234},
+				InsertBinlogCount:  3, InsertBinlogSize: 6000000,
+				LoadResource: &datapb.LoadResourceStatistics{ColumnGroups: []*datapb.ColumnGroupStatistics{
+					{GroupId: 103, FieldIds: []int64{103}, MemorySize: 1000000},
+					{GroupId: 104, FieldIds: []int64{104}, MemorySize: 2000000},
+					{GroupId: 105, FieldIds: []int64{105}, MemorySize: 3000000},
+				}},
+			},
+		}}))
+		commit := func(result string) *datapb.SegmentInfo {
+			t.Helper()
+			server := newServerForCommit(t, m, nil, []byte(result))
+			resp, err := server.CommitBackfillResult(ctx, &datapb.CommitBackfillResultRequest{ResultPath: "result.json"})
+			require.NoError(t, err)
+			require.EqualValues(t, 1, resp.GetCommittedSegments(), "%v", resp.GetSegmentStatuses())
+			seg := m.GetSegment(ctx, 805)
+			persisted, err := m.Catalog.ListSegments(ctx, 100)
+			require.NoError(t, err)
+			require.Len(t, persisted, 1)
+			require.Equal(t, seg.GetManifestPath(), persisted[0].GetManifestPath())
+			require.Equal(t, seg.EnsureStats().GetNullCounts(), persisted[0].GetStats().GetNullCounts())
+			require.Equal(t, seg.EnsureStats().GetValidElementCounts(), persisted[0].GetStats().GetValidElementCounts())
+			return persisted[0]
+		}
+
+		// Field 105 already has the requested file. Its counts must survive this partial replay.
+		before := m.GetSegment(ctx, 805)
+		result := fmt.Sprintf(`{"success":true,"collectionId":100,"schemaVersion":7,"segments":{"805":{"rowCount":250000,"ops":[
+			{"type":"replace","columns":["103"],"format":"parquet","files":[{"path":%q,"endIndex":250000}]},
+			{"type":"replace","columns":["104"],"format":"parquet","files":[{"path":%q,"endIndex":250000}]},
+			{"type":"replace","columns":["105"],"format":"parquet","files":[{"path":%q,"endIndex":250000}]}
+		]}}}`, path.Join(data, "new103.parquet"), path.Join(data, "new104.parquet"), path.Join(data, "105.parquet"))
+		updated := commit(result)
+		require.NotEqual(t, manifest, updated.GetManifestPath())
+		require.EqualValues(t, 250000, before.GetStats().GetNullCounts()[103])
+		require.Equal(t, map[int64]int64{105: 0}, updated.Stats.NullCounts)
+		require.Equal(t, map[int64]int64{105: 1234}, updated.Stats.ValidElementCounts)
+		require.Equal(t, updated.GetManifestPath(), commit(result).GetManifestPath())
+
+		// A measured replacement installs its explicit zero instead of invalidating it.
+		_, version, err := packed.UnmarshalManifestPath(updated.GetManifestPath())
+		require.NoError(t, err)
+		measured := fmt.Sprintf(`{"success":true,"collectionId":100,"schemaVersion":7,"statsContractVersion":1,"segments":{"805":{"rowCount":250000,
+			"ops":[{"type":"replace","columns":["103"],"format":"parquet","files":[{"path":%[1]q,"endIndex":250000}]}],
+			"writeStats":{"baseVersion":%[2]d,"groups":[{"fieldIds":[103],"format":"parquet","files":[{"path":%[1]q,"endIndex":250000,"memorySize":32000000,"fields":{"103":{"nullCount":0}}}]}]}}}}`, path.Join(data, "measured.parquet"), version)
+		require.Equal(t, map[int64]int64{103: 0, 105: 0}, commit(measured).GetStats().GetNullCounts())
+	})
+
 	t.Run("v3_measured_add_retires_fake_finished_nullable_index", func(t *testing.T) {
 		ctx := context.Background()
 		localRoot := t.TempDir()
