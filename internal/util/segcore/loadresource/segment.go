@@ -138,15 +138,6 @@ func ResolveSegmentEstimateFields(schema *schemapb.CollectionSchema, loadInfo *q
 	return binlogs
 }
 
-// ResolveSegmentEstimateDeltaLogs avoids building column groups for delta-only estimates.
-func ResolveSegmentEstimateDeltaLogs(schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) []*datapb.FieldBinlog {
-	stats := manifestEstimateStats(schema, info)
-	if size := stats.GetDeltaBinlogSize(); size > 0 {
-		return []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: size}}}}
-	}
-	return info.GetDeltalogs()
-}
-
 func hasIndexArtifact(info *querypb.FieldIndexInfo) bool {
 	if info != nil && info.HasArtifact != nil {
 		return info.GetHasArtifact()
@@ -176,17 +167,9 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 	estimate := core.GetSegments()[0]
 	inevictable := SegmentResourceUsage{MemoryBytes: estimate.GetTimestampMemoryBytes()}
 	evictable := SegmentResourceUsage{MemoryBytes: estimate.GetFinalMemoryBytes(), DiskBytes: estimate.GetFinalDiskBytes()}
-	deltalogs := ResolveSegmentEstimateDeltaLogs(schema, loadInfo)
+	inevictable.MemoryBytes = addPreparedLoadBytes(inevictable.MemoryBytes, estimateDeltaBytes(schema, loadInfo, options.DeltaDataExpansionFactor, 1))
 	for _, fieldBinlog := range loadInfo.GetStatslogs() {
 		inevictable.MemoryBytes += uint64(fieldBinlogMemorySize(fieldBinlog))
-	}
-	for _, fieldBinlog := range deltalogs {
-		expansionFactor := float64(1)
-		memSize := fieldBinlogMemorySize(fieldBinlog)
-		if memSize == fieldBinlogDiskSize(fieldBinlog) {
-			expansionFactor = options.DeltaDataExpansionFactor
-		}
-		inevictable.MemoryBytes += uint64(float64(memSize) * expansionFactor)
 	}
 	for _, stats := range loadInfo.GetJsonKeyStatsLogs() {
 		size := uint64(math.Ceil(float64(stats.GetMemorySize()) * options.JSONKeyStatsExpansionFactor))
@@ -243,6 +226,11 @@ func EstimateAncillaryLoadingResource(schema *schemapb.CollectionSchema, loadInf
 
 // EstimateDeltaLoadingBytes excludes PK stats already held by a reusable base.
 func EstimateDeltaLoadingBytes(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, deltaFactor float64) uint64 {
+	// Go and C++ delete buffers coexist only during loading.
+	return estimateDeltaBytes(schema, loadInfo, deltaFactor, 2)
+}
+
+func estimateDeltaBytes(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, deltaFactor, decodedCopies float64) uint64 {
 	if deltaFactor <= 0 {
 		deltaFactor = 1
 	}
@@ -250,7 +238,7 @@ func EstimateDeltaLoadingBytes(schema *schemapb.CollectionSchema, loadInfo *quer
 	for _, group := range loadInfo.GetDeltalogs() {
 		for _, log := range group.GetBinlogs() {
 			size := log.GetMemorySize()
-			factor := 2.0 // Go and C++ delete buffers coexist.
+			factor := decodedCopies
 			// Older files can omit the decoded size, even in a mixed group.
 			if size == 0 || size == log.GetLogSize() {
 				size = log.GetLogSize()
@@ -262,7 +250,7 @@ func EstimateDeltaLoadingBytes(schema *schemapb.CollectionSchema, loadInfo *quer
 	// A manifest aggregate sums decoded sizes only. Legacy logs without
 	// MemorySize may be missing from it, so keep the larger estimate.
 	if size := manifestEstimateStats(schema, loadInfo).GetDeltaBinlogSize(); size > 0 {
-		total = max(total, addPreparedLoadBytes(uint64(size), uint64(size)))
+		total = max(total, scaleLoadBytes(float64(size), decodedCopies))
 	}
 	return total
 }
@@ -321,14 +309,6 @@ func loadingFieldBinlogMemorySize(fieldBinlog *datapb.FieldBinlog) uint64 {
 		size = addPreparedLoadBytes(size, uint64(binlog.GetMemorySize()))
 	}
 	return size
-}
-
-func fieldBinlogDiskSize(fieldBinlog *datapb.FieldBinlog) int64 {
-	fieldSize := int64(0)
-	for _, binlog := range fieldBinlog.GetBinlogs() {
-		fieldSize += binlog.GetLogSize()
-	}
-	return fieldSize
 }
 
 func applyTieredRatio(value uint64, enabled bool, ratio float64) uint64 {

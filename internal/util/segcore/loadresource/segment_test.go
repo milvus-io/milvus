@@ -295,6 +295,20 @@ func TestEstimateSegmentFinalResourceAllowsZeroTieredRatio(t *testing.T) {
 	require.Zero(t, usage.DiskBytes)
 }
 
+func TestEstimateFinalMixedManifestDeltas(t *testing.T) {
+	info := &querypb.SegmentLoadInfo{
+		StorageVersion: 3, ManifestPath: "manifest",
+		Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: 10}, {LogSize: 20}}}},
+		Stats:     &datapb.Statistics{DeltaBinlogSize: 10},
+	}
+	for _, tc := range []struct{ aggregate, want int64 }{{10, 70}, {100, 100}} {
+		info.Stats.DeltaBinlogSize = tc.aggregate
+		usage, err := EstimateSegmentFinalResource(t.Context(), &schemapb.CollectionSchema{}, info, SegmentFinalEstimateOptions{DeltaDataExpansionFactor: 3}, nil)
+		require.NoError(t, err)
+		require.EqualValues(t, tc.want, usage.MemoryBytes)
+	}
+}
+
 func TestEstimateSegmentFinalResourceOnlyExpandsLegacyDelta(t *testing.T) {
 	schema := &schemapb.CollectionSchema{Name: "test_delta_estimate"}
 

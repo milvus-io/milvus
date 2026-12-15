@@ -2219,16 +2219,14 @@ func TestResolveSegmentEstimateLogs(t *testing.T) {
 	loadInfo := newLoadInfo()
 
 	binlogs := loadresource.ResolveSegmentEstimateFields(schema, loadInfo)
-	deltalogs := loadresource.ResolveSegmentEstimateDeltaLogs(schema, loadInfo)
+	deltaBytes := loadresource.EstimateDeltaLoadingBytes(schema, loadInfo, 1)
 	assert.Empty(t, loadInfo.GetBinlogPaths())
 	assert.Len(t, binlogs, 1)
 	assert.Equal(t, int64(0), binlogs[0].GetFieldID())
 	assert.Equal(t, []int64{100, 101}, binlogs[0].GetChildFields())
 	assert.Equal(t, int64(100), binlogs[0].GetBinlogs()[0].GetMemorySize())
 	assert.Len(t, loadInfo.GetDeltalogs(), 1)
-	assert.Len(t, deltalogs, 1)
-	assert.Equal(t, int64(50), deltalogs[0].GetBinlogs()[0].GetMemorySize())
-	assert.NotSame(t, loadInfo.GetDeltalogs()[0], deltalogs[0])
+	assert.EqualValues(t, 100, deltaBytes)
 	assert.Len(t, loadInfo.GetIndexInfos(), 1)
 	binlogs[0].ChildFields[0] = 999
 	assert.Equal(t, []int64{100, 101}, loadInfo.GetStats().GetLoadResource().GetColumnGroups()[0].GetFieldIds())
@@ -2294,9 +2292,9 @@ func TestResolveSegmentEstimateLogs(t *testing.T) {
 			testSchema := newSchema()
 			mutate(info, testSchema)
 			gotBinlogs := loadresource.ResolveSegmentEstimateFields(testSchema, info)
-			gotDeltalogs := loadresource.ResolveSegmentEstimateDeltaLogs(testSchema, info)
+			gotDeltaBytes := loadresource.EstimateDeltaLoadingBytes(testSchema, info, 1)
 			assert.Equal(t, info.GetBinlogPaths(), gotBinlogs)
-			assert.Equal(t, info.GetDeltalogs(), gotDeltalogs)
+			assert.EqualValues(t, 40, gotDeltaBytes)
 		})
 	}
 
@@ -2306,10 +2304,9 @@ func TestResolveSegmentEstimateLogs(t *testing.T) {
 		info.Stats.LoadResource.ColumnGroups = nil
 
 		gotBinlogs := loadresource.ResolveSegmentEstimateFields(schema, info)
-		gotDeltalogs := loadresource.ResolveSegmentEstimateDeltaLogs(schema, info)
+		gotDeltaBytes := loadresource.EstimateDeltaLoadingBytes(schema, info, 1)
 		assert.Empty(t, gotBinlogs)
-		assert.Len(t, gotDeltalogs, 1)
-		assert.EqualValues(t, 50, gotDeltalogs[0].GetBinlogs()[0].GetMemorySize())
+		assert.EqualValues(t, 100, gotDeltaBytes)
 	})
 }
 
