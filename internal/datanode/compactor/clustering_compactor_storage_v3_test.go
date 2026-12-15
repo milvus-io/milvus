@@ -575,13 +575,17 @@ func (s *MixCompactionTaskStorageV3Suite) TestMergeSortRoutesReusedTextToActualO
 	s.task.compactionParams.UseMergeSort, s.task.compactionParams.BinLogMaxSize = true, 1
 	alloc := allocator.NewLocalAllocator(7777777, math.MaxInt64)
 	expected := make(map[int64]uint64)
+	sourceFiles := make(map[int64][]packed.LobFileInfo)
 	for _, id := range []int64{1000, 9} {
 		_, _, _, _, manifest, _, stats, err := s.initTextLOBStorageV3Segment(1, id, alloc)
 		s.Require().NoError(err)
 		payload := uint64(len(fmt.Sprintf("segment-%d-row-0-", id)) + 256)
 		s.Require().EqualValues(payload, stats.GetFieldLogicalSizes().GetFields()[StringField].GetPayloadBytes())
 		expected[id*100] = payload
-		// Missing group-size estimates allow REUSE despite the real rotation.
+		sourceFiles[id*100], err = packed.GetManifestLobFiles(manifest, s.task.compactionParams.StorageConfig)
+		s.Require().NoError(err)
+		s.Require().Len(sourceFiles[id*100], 1)
+		// No group-size estimates; actual bytes still force rotation.
 		plan.SegmentBinlogs = append(plan.SegmentBinlogs, &datapb.CompactionSegmentBinlogs{
 			CollectionID: CollectionID, PartitionID: PartitionID, SegmentID: id,
 			StorageVersion: storage.StorageV3, Manifest: manifest, IsSorted: true,
@@ -599,6 +603,9 @@ func (s *MixCompactionTaskStorageV3Suite) TestMergeSortRoutesReusedTextToActualO
 		s.Require().Equal(1, rows)
 		pk := cols[Int64Field][0].(int64)
 		s.Require().Contains(expected, pk)
+		files, err := packed.GetManifestLobFiles(out.GetManifest(), cfg)
+		s.Require().NoError(err)
+		s.Equal(sourceFiles[pk], files)
 		sizes := out.GetStats().GetFieldLogicalSizes()
 		s.EqualValues(1, sizes.GetRowCount())
 		s.EqualValues(expected[pk], sizes.GetFields()[StringField].GetPayloadBytes())
@@ -644,7 +651,9 @@ func TestCompactionRewrittenTextSizesAfterDeleteTTLAndSplit(t *testing.T) {
 				TypeParams: []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "32"}},
 			}
 			body := &schemapb.FieldSchema{FieldID: bodyID, Name: "body", DataType: schemapb.DataType_Text}
-			fix := buildBumpFixture(t, withRows(4), withoutSourceText(), withSourceFields(name, body), withTextLOBSource(bodyID),
+			// A split alone no longer forces Mix to rewrite. Use a source
+			// partition base that requires decoding and re-encoding TEXT.
+			fix := buildBumpFixture(t, withRows(4), withoutSourceText(), withSourceFields(name, body), withTextLOBSource(bodyID), withLegacySourceNamespace(),
 				withCollectionTTL(time.Hour), withRowTs(rowTime), withDeletedPKs(map[any]uint64{int64(3): rowTime(2) + 1}),
 				withFillValue(func(i int, _ uint64, v map[int64]any) {
 					v[bumpFxPKField], v[nameID], v[bodyID] = int64(i+1), names[i], bodies[i]

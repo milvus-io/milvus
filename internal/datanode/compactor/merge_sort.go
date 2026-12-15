@@ -52,6 +52,7 @@ func mergeSortMultipleSegments(ctx context.Context,
 		return nil, err
 	}
 	writer.SetSegmentMaxRows(plan.GetMaxSegmentRows())
+	writer.reusedLOBs = newReusedLOBs(lobContext)
 
 	pkField, err := typeutil.GetPrimaryFieldSchema(plan.GetSchema())
 	if err != nil {
@@ -157,19 +158,15 @@ func mergeSortMultipleSegments(ctx context.Context,
 			mlog.Int64s("segmentIDsByReaderIndex", segmentIDs),
 			mlog.Int64s("sortByFields", sortByFields),
 			mlog.Err(err))
-		if closeErr := writer.Close(); closeErr != nil {
+		if closeErr := writer.discardWriter(); closeErr != nil {
 			log.Warn(ctx, "failed to close writer after merge sort error", mlog.Err(closeErr))
 		}
 		return nil, err
 	}
 
-	if lobContext != nil && lobContext.HasReuseAllFields() {
-		for i, segment := range binlogs {
-			totalDeleted := int64(segmentFilters[i].GetDeletedCount() + segmentFilters[i].GetExpiredCount())
-			lobContext.SetSegmentRowStats(segment.GetSegmentID(), segmentTotalRows[i], totalDeleted)
-			if lineage != nil {
-				lineage.sources[i].read = segmentTotalRows[i]
-			}
+	if lineage != nil {
+		for i, read := range segmentTotalRows {
+			lineage.sources[i].read = read
 		}
 	}
 

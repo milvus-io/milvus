@@ -791,10 +791,8 @@ func (s *MultiSegmentWriterSuite) TestLargeDataWrite() {
 	s.Equal(int64(numRows), totalRows)
 }
 
-// The number of outputs estimated before a mix compaction decides the LOB
-// strategy (one input splitting into several outputs forces a rewrite). A plan
-// with a row cap splits on rows while the bytes stay under the size target, so
-// the estimate has to count rows too.
+// Deferred Bloom filter sizing needs to account for row caps even when
+// the bytes stay under the size target.
 func TestMixPreCompactEstimatesOutputsOnRows(t *testing.T) {
 	paramtable.Init()
 	newTask := func(maxSegmentRows int64) *mixCompactionTask {

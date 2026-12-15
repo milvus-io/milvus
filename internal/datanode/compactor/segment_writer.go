@@ -48,6 +48,7 @@ type MultiSegmentWriter struct {
 
 	writer           *storage.BinlogValueWriter
 	currentSegmentID typeutil.UniqueID
+	reusedLOBs       reusedLOBs
 
 	maxRows     int64
 	segmentSize int64
@@ -149,6 +150,19 @@ func (w *MultiSegmentWriter) closeWriter() error {
 		}
 
 		fieldBinlogs, statsLog, bm25Logs, manifest, expirQuantiles := writer.GetLogs()
+		files, err := w.reusedLOBs.takeFiles()
+		if err != nil {
+			return err
+		}
+		if len(files) > 0 {
+			if manifest == "" {
+				return merr.WrapErrServiceInternalMsg("missing manifest for segment %d with reused TEXT LOBs", w.currentSegmentID)
+			}
+			manifest, err = compaction.WriteLobFilesToManifest(manifest, files, w.params.StorageConfig)
+			if err != nil {
+				return err
+			}
+		}
 		rowNum := writer.GetRowNum()
 		writtenUncompressed := writer.GetWrittenUncompressed()
 
@@ -286,7 +300,7 @@ func (w *MultiSegmentWriter) Write(r storage.Record) error {
 			end = start + int(room)
 		}
 		if start == 0 && end == r.Len() {
-			if err := w.writer.Write(r); err != nil {
+			if err := w.writeRecord(r); err != nil {
 				return err
 			}
 		} else if err := w.writeSlice(r, start, end); err != nil {
@@ -309,7 +323,25 @@ func (w *MultiSegmentWriter) writeSlice(r storage.Record, start, end int) error 
 	}
 	slice := rb.Build()
 	defer slice.Release()
-	return w.writer.Write(slice)
+	return w.writeRecord(slice)
+}
+
+func (w *MultiSegmentWriter) writeRecord(r storage.Record) error {
+	if err := w.writer.Write(r); err != nil {
+		return err
+	}
+	return w.reusedLOBs.count(r)
+}
+
+// Release the unfinished writer on a failed merge without publishing a
+// partial result or registering any reused files for it.
+func (w *MultiSegmentWriter) discardWriter() error {
+	if w.writer == nil {
+		return nil
+	}
+	writer := w.writer
+	w.writer = nil
+	return writer.Close()
 }
 
 func (w *MultiSegmentWriter) WriteValue(v *storage.Value) error {

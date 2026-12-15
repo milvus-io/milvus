@@ -339,7 +339,7 @@ func TestSortCompaction_createTextIndex_ForwardsPlan(t *testing.T) {
 // TestMixCompaction_Compact_InlineTextIndex drives the real mixCompactionTask.Compact()
 // and asserts the inline text-index loop's behavior end to end: sorted outputs get
 // TextStatsLogs, the V3-manifest segment gets its manifest rewritten, while empty and
-// unsorted outputs are skipped. mergeSplit/applyLOBCompaction/decompress, the per-task
+// unsorted outputs are skipped. mergeSplit/decompress, the per-task
 // createTextIndex wrapper, and the packed manifest helpers are mocked so the focus
 // stays on the loop in Compact().
 func TestMixCompaction_Compact_InlineTextIndex(t *testing.T) {
@@ -368,8 +368,6 @@ func TestMixCompaction_Compact_InlineTextIndex(t *testing.T) {
 
 	mergeMock := mockey.Mock((*mixCompactionTask).mergeSplit).Return(mergeOut, nil).Build()
 	defer mergeMock.UnPatch()
-	lobMock := mockey.Mock((*mixCompactionTask).applyLOBCompaction).Return(nil).Build()
-	defer lobMock.UnPatch()
 	decompressMock := mockey.Mock(binlog.DecompressCompactionBinlogsWithRootPath).Return(nil).Build()
 	defer decompressMock.UnPatch()
 
@@ -438,8 +436,6 @@ func TestMixCompaction_Compact_InlineTextIndex_BuildError(t *testing.T) {
 	defer wrapperMock.UnPatch()
 	mergeMock := mockey.Mock((*mixCompactionTask).mergeSplit).Return(mergeOut, nil).Build()
 	defer mergeMock.UnPatch()
-	lobMock := mockey.Mock((*mixCompactionTask).applyLOBCompaction).Return(nil).Build()
-	defer lobMock.UnPatch()
 	decompressMock := mockey.Mock(binlog.DecompressCompactionBinlogsWithRootPath).Return(nil).Build()
 	defer decompressMock.UnPatch()
 
@@ -488,8 +484,6 @@ func TestMixCompaction_Compact_InlineTextIndex_ManifestError(t *testing.T) {
 	defer wrapperMock.UnPatch()
 	mergeMock := mockey.Mock((*mixCompactionTask).mergeSplit).Return(mergeOut, nil).Build()
 	defer mergeMock.UnPatch()
-	lobMock := mockey.Mock((*mixCompactionTask).applyLOBCompaction).Return(nil).Build()
-	defer lobMock.UnPatch()
 	decompressMock := mockey.Mock(binlog.DecompressCompactionBinlogsWithRootPath).Return(nil).Build()
 	defer decompressMock.UnPatch()
 	entriesMock := mockey.Mock(packed.TextIndexStatEntries).
