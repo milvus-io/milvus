@@ -80,12 +80,14 @@ LoadDiffInputState::Capture(const PublishedSegmentState* snapshot) {
             input.stored_fields.insert(field);
             if (input.fields && input.fields->has_field(field)) {
                 const auto type = (*input.fields)[field].get_data_type();
-                if (type == DataType::ARRAY || type == DataType::VECTOR_ARRAY) {
+                if (type == DataType::ARRAY || type == DataType::VECTOR_ARRAY ||
+                    type == DataType::VARCHAR || type == DataType::STRING ||
+                    type == DataType::TEXT) {
                     const auto* proxy =
                         dynamic_cast<const ProxyChunkColumn*>(column.get());
                     // A ready slot can still have cold or evicted cells.
                     if (proxy) {
-                        input.array_proxy_mmap.emplace(
+                        input.proxy_mmap.emplace(
                             field,
                             snapshot->runtime->mmap_field_ids.contains(field));
                     }

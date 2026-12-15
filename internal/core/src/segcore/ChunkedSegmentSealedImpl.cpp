@@ -8875,17 +8875,23 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
     prepare_binlogs(diff.binlogs_to_replace, true);
     // Text builds run before drops. A retained column or a surviving binlog
     // projection takes precedence over the scalar index, even when mmap'd.
-    if (!segment_load_info.HasManifestPath() &&
-        !diff.text_indexes_to_create.empty()) {
+    if (!diff.text_indexes_to_create.empty()) {
         for (auto& [id, build] : diff.text_indexes_to_create) {
-            build.reads_scalar_index = !existing.stored_fields.contains(id) &&
-                                       target_index(id).has_raw;
+            if (const auto it = existing.proxy_mmap.find(id);
+                it != existing.proxy_mmap.end()) {
+                build.retained_source_mmap = it->second;
+            } else if (!segment_load_info.HasManifestPath()) {
+                build.reads_scalar_index =
+                    !existing.stored_fields.contains(id) &&
+                    target_index(id).has_raw;
+            }
         }
         for (const auto& [ids, policy] : diff.binlog_policies) {
             for (const auto id : ids) {
                 auto it = diff.text_indexes_to_create.find(id);
                 if (it != diff.text_indexes_to_create.end()) {
                     it->second.reads_scalar_index = false;
+                    it->second.retained_source_mmap.reset();
                 }
             }
         }
@@ -8939,8 +8945,8 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
                             existing.stored_fields.contains(id));
                 });
             if (build.source && !available.contains(*build.source)) {
-                const auto it = existing.array_proxy_mmap.find(*build.source);
-                if (it != existing.array_proxy_mmap.end()) {
+                const auto it = existing.proxy_mmap.find(*build.source);
+                if (it != existing.proxy_mmap.end()) {
                     build.retained_source_mmap = it->second;
                 }
             }
@@ -8950,6 +8956,14 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
     PrepareColumnGroupPolicies(
         segment_load_info, diff, schema_snapshot, config);
     diff.ForEachColumnGroup([&](const auto& action) {
+        if (!diff.text_indexes_to_create.empty()) {
+            for (const auto id : action.field_ids) {
+                if (auto it = diff.text_indexes_to_create.find(id);
+                    it != diff.text_indexes_to_create.end()) {
+                    it->second.retained_source_mmap.reset();
+                }
+            }
+        }
         if (!action.policy.lazy_materialization) {
             capture_pk(action.field_ids);
         }

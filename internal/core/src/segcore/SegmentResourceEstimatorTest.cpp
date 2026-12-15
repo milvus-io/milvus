@@ -553,6 +553,19 @@ TEST_F(SegmentResourceEstimatorTest,
     EXPECT_EQ(PrivatePeak(estimate.profile).memory_bytes,
               resident + payload + scratch + 2000);
 
+    // The retained column is mapped even though its new index is on heap.
+    auto cold = diff;
+    cold.text_indexes_to_create.erase(FieldId(101));
+    cold.text_indexes_to_create.at(FieldId(102)).retained_source_mmap = true;
+    const auto mapped = EstimateFixtureDiff(request, target, cold, layout);
+    EXPECT_EQ(mapped.profile.added_usage.disk_bytes, 1000);
+    EXPECT_GT(mapped.profile.shared_overhead.memory_bytes, 0);
+    auto unsized = request;
+    unsized.mutable_segments(0)->mutable_fields(2)->clear_binlogs();
+    const auto fallback = EstimateFixtureDiff(unsized, target, cold, layout);
+    EXPECT_EQ(fallback.profile.added_usage.disk_bytes, 100 * 200);
+    EXPECT_GT(fallback.profile.shared_overhead.memory_bytes, 0);
+
     // A charged scalar index supplies one batch, without a second raw column.
     diff.text_indexes_to_create.at(FieldId(101)).reads_scalar_index = true;
     auto& scalar = diff.indexes_to_load[FieldId(101)].emplace_back();

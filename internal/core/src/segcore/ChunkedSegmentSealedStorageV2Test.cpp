@@ -1117,7 +1117,7 @@ TEST_P(TestLazyManifest, StructOffsetsBuiltBeforePublicationAndDoNotReloadRaw) {
         const int64_t row = 0;
         EXPECT_FALSE(provider->CellsLoaded(&row, 1));
         const auto captured = LoadDiffInputState::Capture(published.get());
-        EXPECT_EQ(captured.array_proxy_mmap.at(score),
+        EXPECT_EQ(captured.proxy_mmap.at(score),
                   published->runtime->mmap_field_ids.contains(score));
     }
     auto segment = CreateSealedSegment(schema,
@@ -1159,8 +1159,8 @@ TEST_P(TestLazyManifest, StructOffsetsBuiltBeforePublicationAndDoNotReloadRaw) {
     ASSERT_NE(other, nullptr);
     EXPECT_FALSE(other->IsMaterialized());
     const auto captured = LoadDiffInputState::Capture(state.get());
-    EXPECT_TRUE(captured.array_proxy_mmap.contains(score));
-    EXPECT_TRUE(captured.array_proxy_mmap.contains(label));
+    EXPECT_TRUE(captured.proxy_mmap.contains(score));
+    EXPECT_TRUE(captured.proxy_mmap.contains(label));
     proxy->ManualEvictCache();
     EXPECT_FALSE(proxy->CellsLoaded(&first_row, 1));
     auto snapshot = segment->CaptureReadSnapshot();

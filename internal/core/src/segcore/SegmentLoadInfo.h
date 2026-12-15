@@ -56,6 +56,8 @@ struct TextIndexBuildInfo {
     bool enable_mmap{false};
     std::string mmap_dir_path;
     bool reads_scalar_index{false};
+    // A retained source may use a different backing than the new index.
+    std::optional<bool> retained_source_mmap{};
 
     static TextIndexBuildInfo
     Prepare(const SealedFieldLayout& fields, FieldId field_id);
@@ -86,7 +88,7 @@ struct LoadDiffInputState {
     std::unordered_set<FieldId> interim_raw_fields;
     std::unordered_set<FieldId> interim_index_fields;
     std::unordered_set<FieldId> stored_fields;
-    std::unordered_map<FieldId, bool> array_proxy_mmap;
+    std::unordered_map<FieldId, bool> proxy_mmap;
     std::unordered_set<std::string> ready_struct_offsets;
     std::vector<IndexKey> text_indexes;
 

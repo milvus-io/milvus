@@ -279,8 +279,9 @@ EstimateTextIndexActions(
         const bool gather =
             build.reads_scalar_index && (diff.indexes_to_load.contains(id) ||
                                          diff.indexes_to_replace.contains(id));
-        const bool retained_source =
-            !defaulted && !gather && !planned_raw_heap.contains(id);
+        const bool retained_source = !defaulted && !gather &&
+                                     !build.retained_source_mmap &&
+                                     !planned_raw_heap.contains(id);
         uint64_t payload = 0;
         bool has_source = false;
         if (!defaulted) {
@@ -1264,6 +1265,13 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
                 *build.source, *build.retained_source_mmap);
         }
     }
+    for (const auto& [id, build] : diff.text_indexes_to_create) {
+        if (build.retained_source_mmap &&
+            !diff.default_field_policies.contains(id)) {
+            estimate_options.retained_source_mmap.emplace(
+                id, *build.retained_source_mmap);
+        }
+    }
     if (diff.load_external_manifest) {
         bool reads = false;
         for (const auto& [id, mmap] : estimate_options.retained_source_mmap) {
@@ -1645,7 +1653,7 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
         // Only preparation can guarantee that payload reads are deferred.
         add_groups(diff.column_groups_to_lazyload);
         add_groups(diff.column_groups_to_lazyreplace);
-        // BuildFromColumn opens a retained cold proxy even without a load action.
+        // Offset and text builds can scan a cold proxy without a load action.
         for (const auto& [id, mmap] : estimate_options.retained_source_mmap) {
             add_projection(std::nullopt, std::span(&id, 1));
         }
