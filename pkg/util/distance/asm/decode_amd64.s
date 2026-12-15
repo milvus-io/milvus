@@ -4,14 +4,14 @@
 
 // func HasF16C() bool
 // CPUID leaf 1, ECX bit 20 (F16C).
-TEXT ·HasF16C(SB), NOSPLIT, $0-8
+TEXT ·HasF16C(SB), NOSPLIT, $0-1
 	MOVL $1, AX
 	XORL CX, CX
 	CPUID
 	BTQ  $20, CX
 	SBBQ AX, AX
 	ANDQ $1, AX
-	MOVQ AX, ret+0(FP)
+	MOVB AX, ret+0(FP)
 	RET
 
 // func DecodeFP16ToFloat32(dst []float32, src []byte)
