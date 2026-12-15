@@ -288,6 +288,7 @@ EstimateTextIndexActions(
             !defaulted && !gather && !build.retained_vortex &&
             !build.retained_source_mmap && !planned_raw_heap.contains(id);
         uint64_t payload = 0;
+        uint64_t shared_payload = 0;
         bool has_source = false;
         if (!defaulted) {
             if (const auto source = sources.find(id); source != sources.end()) {
@@ -301,6 +302,8 @@ EstimateTextIndexActions(
                     // A group size covers all its fields, once per storage mode.
                     if (charged[file_backed].insert(group).second) {
                         payload = SaturatingAdd(payload, bytes);
+                    } else {
+                        shared_payload = SaturatingAdd(shared_payload, bytes);
                     }
                 }
             }
@@ -324,21 +327,26 @@ EstimateTextIndexActions(
             }
         }
         // Keep document and reader overhead per index, even for shared sources.
-        const auto artifact_bytes = ExpandBytes(
-            SaturatingAdd(payload, SaturatingMultiply(docs, sizeof(uint32_t))),
-            expansion);
-        const auto bitmap_bytes = ((docs + 63) / 64) * sizeof(uint64_t);
-        LoadResourceRequest cost{};
-        cost.final_memory_cost =
-            SaturatingAdd(bitmap_bytes, index::kScalarIndexFixedResidentBytes);
-        if (file_backed) {
-            cost.final_disk_cost = artifact_bytes;
-        } else {
-            cost.final_memory_cost =
-                SaturatingAdd(cost.final_memory_cost, artifact_bytes);
-        }
-        cost.max_disk_cost = cost.final_disk_cost;
-        cost.max_memory_cost = cost.final_memory_cost;
+        const auto artifact_cost = [&](uint64_t bytes) {
+            const auto artifact_bytes = ExpandBytes(
+                SaturatingAdd(bytes,
+                              SaturatingMultiply(docs, sizeof(uint32_t))),
+                expansion);
+            const auto bitmap_bytes = ((docs + 63) / 64) * sizeof(uint64_t);
+            LoadResourceRequest cost{};
+            cost.final_memory_cost = SaturatingAdd(
+                bitmap_bytes, index::kScalarIndexFixedResidentBytes);
+            if (file_backed) {
+                cost.final_disk_cost = artifact_bytes;
+            } else {
+                cost.final_memory_cost =
+                    SaturatingAdd(cost.final_memory_cost, artifact_bytes);
+            }
+            cost.max_disk_cost = cost.final_disk_cost;
+            cost.max_memory_cost = cost.final_memory_cost;
+            return cost;
+        };
+        const auto cost = artifact_cost(payload);
         AddIndexCosts(estimate, cost);
 
         // TODO(plan): Account for the decoded TEXT LOB batch alongside the
@@ -368,11 +376,17 @@ EstimateTextIndexActions(
         writer_peak = std::max(writer_peak, scratch);
         // Local builds finish one at a time before their output is owned by
         // a cache slot. Tiered admission must cover the active build's output.
+        // Any one field may account for the whole shared group. Deduplicate
+        // only the aggregate, never the output paired with this writer.
+        const auto active =
+            shared_payload
+                ? artifact_cost(SaturatingAdd(payload, shared_payload))
+                : cost;
         build_peak.memory_bytes =
             std::max(build_peak.memory_bytes,
-                     SaturatingAdd(scratch, cost.final_memory_cost));
+                     SaturatingAdd(scratch, active.final_memory_cost));
         build_peak.disk_bytes =
-            std::max(build_peak.disk_bytes, cost.final_disk_cost);
+            std::max(build_peak.disk_bytes, active.final_disk_cost);
     }
 
     auto& fixed = estimate.non_evictable;

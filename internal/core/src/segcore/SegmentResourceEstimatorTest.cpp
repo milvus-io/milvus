@@ -539,6 +539,29 @@ TEST_F(SegmentResourceEstimatorTest, TextBuildSharesGroupPayloadOnly) {
             diff.text_indexes_to_create.emplace(
                 FieldId(id), TextIndexBuildInfo{mixed_mmap && id == 102, {}});
         }
+        // Pair the larger writer scratch with each field in turn, regardless
+        // of which one is visited first by the estimator.
+        for (int nullable : {1, 2}) {
+            auto* fields = input->mutable_schema()->mutable_fields();
+            fields->Mutable(1)->set_nullable(nullable == 1);
+            fields->Mutable(2)->set_nullable(nullable == 2);
+            auto schema = Schema::ParseFrom(input->schema());
+            auto layout = std::make_shared<const SealedFieldLayout>(
+                schema, LoadScope::FromLegacySchema(*schema));
+            proto::segcore::SegmentLoadInfo info;
+            info.set_num_of_rows(100);
+            SegmentLoadInfo target(info, layout);
+            const auto fixed =
+                EstimateFixtureDiff(request, target, diff, layout)
+                    .non_evictable;
+            EXPECT_EQ(fixed.memory_bytes,
+                      tantivy::DEFAULT_OVERALL_MEMORY_BUDGET_IN_BYTES +
+                          index::kScalarIndexFixedResidentBytes + 16u +
+                          200 * sizeof(size_t) +
+                          (mixed_mmap && nullable == 2 ? 0 : 1400));
+            EXPECT_EQ(fixed.disk_bytes, mixed_mmap ? 1400 : 0);
+            fields->Mutable(nullable)->set_nullable(false);
+        }
         auto schema = Schema::ParseFrom(input->schema());
         auto layout = std::make_shared<const SealedFieldLayout>(
             schema, LoadScope::FromLegacySchema(*schema));
