@@ -674,5 +674,12 @@ func TestAncillaryPKStatsFallback(t *testing.T) {
 		{FieldID: 101, Binlogs: []*datapb.Binlog{{MemorySize: 3}}},
 	}}
 	require.EqualValues(t, 3, EstimateAncillaryLoadingResource(schema, info, nil, 2).MemoryBytes)
-	require.EqualValues(t, 10, EstimateAncillaryLoadingResource(schema, info, new(uint64), 2).MemoryBytes)
+	require.EqualValues(t, 17, EstimateAncillaryLoadingResource(schema, info, new(uint64), 2).MemoryBytes)
+	info.Statslogs[0].Binlogs = append(info.Statslogs[0].Binlogs,
+		&datapb.Binlog{LogSize: 11}, &datapb.Binlog{LogSize: 5, MemorySize: 9})
+	peak := uint64(32)
+	require.EqualValues(t, 53, EstimateAncillaryLoadingResource(schema, info, &peak, 2).MemoryBytes)
+	peak = 80
+	require.EqualValues(t, 83, EstimateAncillaryLoadingResource(schema, info, &peak, 2).MemoryBytes)
+	require.EqualValues(t, 3, EstimateAncillaryLoadingResource(schema, info, nil, 2).MemoryBytes)
 }

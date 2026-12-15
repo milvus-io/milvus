@@ -221,11 +221,24 @@ func EstimateAncillaryLoadingResource(schema *schemapb.CollectionSchema, loadInf
 	var pkBytes uint64
 	pk, _ := typeutil.GetPrimaryFieldSchema(schema)
 	for _, fieldBinlog := range loadInfo.GetStatslogs() {
-		size := loadingFieldBinlogMemorySize(fieldBinlog)
-		if pk != nil && pk.GetFieldID() == fieldBinlog.GetFieldID() {
-			pkBytes = addPreparedLoadBytes(pkBytes, size)
-		} else {
-			usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, size)
+		if pk == nil || pk.GetFieldID() != fieldBinlog.GetFieldID() {
+			usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, loadingFieldBinlogMemorySize(fieldBinlog))
+			continue
+		}
+		if pkPeak == nil {
+			continue
+		}
+		// The download and decoded bloom filter coexist. Older files may
+		// report only one size, so use it for both buffers in that case.
+		for _, log := range fieldBinlog.GetBinlogs() {
+			encoded, decoded := uint64(log.GetLogSize()), uint64(log.GetMemorySize())
+			if encoded == 0 {
+				encoded = decoded
+			}
+			if decoded == 0 {
+				decoded = encoded
+			}
+			pkBytes = addPreparedLoadBytes(pkBytes, addPreparedLoadBytes(encoded, decoded))
 		}
 	}
 	if pkPeak != nil {
