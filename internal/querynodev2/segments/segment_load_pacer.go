@@ -46,15 +46,18 @@ var (
 // segmentLoadPacer owns admission and immutable in-flight resource snapshots.
 // It neither owns executable plans nor schedules or retries loads.
 type segmentLoadPacer struct {
-	mu       sync.Mutex
-	reserved LoadResource
-	ledger   loadLedger
+	mu     sync.Mutex
+	ledger loadLedger
 }
 
 type loadLedger struct {
 	active int
 	total  loadDemand
 	limits LoadResource
+}
+
+func (l *loadLedger) reserved() LoadResource {
+	return l.total.peak(l.limits)
 }
 
 // Keep demand uncapped so a release can undo the addition in any order.
@@ -136,7 +139,6 @@ func (p *segmentLoadPacer) release(r *loadAdmission) {
 	} else {
 		p.ledger.total.sub(record.demand)
 	}
-	p.reserved = p.ledger.total.peak(p.ledger.limits)
 	p.mu.Unlock()
 	if record.cacheReserved {
 		releaseLoadingResource(record.resource)
@@ -150,7 +152,6 @@ func (p *segmentLoadPacer) Admit(ctx context.Context, duf *diskUsageFetcher, seg
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	logger := mlog.With(mlog.FieldSegmentID(segmentID))
 	demand := loadDemand{
 		fixed:  LoadResource{MemorySize: loadingUsage.MemorySize, DiskSize: loadingUsage.DiskSize},
 		shared: loadingUsage.SharedOverhead,
@@ -197,7 +198,9 @@ func (p *segmentLoadPacer) Admit(ctx context.Context, duf *diskUsageFetcher, seg
 	}
 	diskCap := paramtable.Get().QueryNodeCfg.DiskCapacityLimit.GetAsUint64()
 
-	current := addLoadResources(p.reserved, LoadResource{MemorySize: physicalMemoryUsage, DiskSize: uint64(physicalDiskUsage)})
+	physical := LoadResource{MemorySize: physicalMemoryUsage, DiskSize: uint64(physicalDiskUsage)}
+	reserved := p.ledger.reserved()
+	current := addLoadResources(reserved, physical)
 	if current.MemorySize >= totalMemory {
 		return nil, merr.WrapErrServiceMemoryLimitExceeded(float32(current.MemorySize), float32(totalMemory))
 	} else if current.DiskSize >= diskCap {
@@ -226,8 +229,12 @@ func (p *segmentLoadPacer) Admit(ctx context.Context, duf *diskUsageFetcher, seg
 	next.limits.MemorySize = max(next.limits.MemorySize, limit.MemorySize)
 	next.limits.DiskSize = max(next.limits.DiskSize, limit.DiskSize)
 	next.active++
-	total := next.total.peak(next.limits)
-	if err := p.checkLoadingResource(ctx, logger, loadingUsage, totalMemory, physicalMemoryUsage, physicalDiskUsage, tieredEvictionEnabled, total); err != nil {
+	total := next.reserved()
+	logger := mlog.With(mlog.FieldSegmentID(segmentID),
+		mlog.Float64("committedMemSize(MB)", logutil.ToMB(float64(reserved.MemorySize))),
+		mlog.Float64("committedDiskSize(MB)", logutil.ToMB(float64(reserved.DiskSize))),
+	)
+	if err := checkLoadingResource(ctx, logger, loadingUsage, totalMemory, physical, current, tieredEvictionEnabled, total); err != nil {
 		return nil, err
 	}
 
@@ -244,40 +251,32 @@ func (p *segmentLoadPacer) Admit(ctx context.Context, duf *diskUsageFetcher, seg
 
 	reservation := &loadAdmission{pacer: p, record: record}
 	p.ledger = next
-	p.reserved = total
 	committed = true
 	return reservation, nil
 }
 
 // checkLoadingResource checks physical resource limits for an already-estimated loading usage.
-// Callers that race with load resource commits must hold p.mu.
-func (p *segmentLoadPacer) checkLoadingResource(
+func checkLoadingResource(
 	ctx context.Context,
 	logger *mlog.Logger,
 	loadingUsage *ResourceUsage,
 	totalMem uint64,
-	memUsage uint64,
-	localDiskUsage int64,
+	physical, current LoadResource,
 	tieredEvictionEnabled bool,
 	total LoadResource,
 ) error {
-	if memUsage == 0 || totalMem == 0 {
+	if physical.MemorySize == 0 || totalMem == 0 {
 		return merr.WrapErrServiceInternalMsg("get memory failed when checkLoadingResource")
 	}
 
-	physicalMemoryUsage := memUsage
-	current := addLoadResources(p.reserved, LoadResource{MemorySize: memUsage, DiskSize: uint64(localDiskUsage)})
-	memUsage = current.MemorySize
-	diskUsage := current.DiskSize
-	predicted := addLoadResources(LoadResource{MemorySize: physicalMemoryUsage, DiskSize: uint64(localDiskUsage)}, total)
+	memUsage, diskUsage := current.MemorySize, current.DiskSize
+	predicted := addLoadResources(physical, total)
 	predictMemUsage, predictDiskUsage := predicted.MemorySize, predicted.DiskSize
 
 	logger.Debug(ctx, "predict memory and disk usage while loading (in MiB)",
 		mlog.Float64("maxSegmentSize(MB)", logutil.ToMB(float64(loadingUsage.MemorySize))),
-		mlog.Float64("committedMemSize(MB)", logutil.ToMB(float64(p.reserved.MemorySize))),
 		mlog.Float64("memLimit(MB)", logutil.ToMB(float64(totalMem))),
 		mlog.Float64("memUsage(MB)", logutil.ToMB(float64(memUsage))),
-		mlog.Float64("committedDiskSize(MB)", logutil.ToMB(float64(p.reserved.DiskSize))),
 		mlog.Float64("diskUsage(MB)", logutil.ToMB(float64(diskUsage))),
 		mlog.Float64("predictMemUsage(MB)", logutil.ToMB(float64(predictMemUsage))),
 		mlog.Float64("predictDiskUsage(MB)", logutil.ToMB(float64(predictDiskUsage))),

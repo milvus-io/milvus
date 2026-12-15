@@ -60,17 +60,17 @@ func TestSegmentLoadPacerSharedAdmissionAndRelease(t *testing.T) {
 				// Admission owns a copy; changing/freeing a plan must not change accounting.
 				usage.SharedOverhead.MemorySize = 0
 			}
-			require.Equal(t, LoadResource{MemorySize: 720, DiskSize: 20}, loader.pacer.reserved)
+			require.Equal(t, LoadResource{MemorySize: 720, DiskSize: 20}, loader.pacer.ledger.reserved())
 			usage := profileUsage(210, 400)
 			_, err := loader.pacer.Admit(context.Background(), loader.duf, 3, usage)
 			require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
 			require.Equal(t, 2, loader.pacer.ledger.active)
-			require.Equal(t, LoadResource{MemorySize: 720, DiskSize: 20}, loader.pacer.reserved)
+			require.Equal(t, LoadResource{MemorySize: 720, DiskSize: 20}, loader.pacer.ledger.reserved())
 			admissions[first].Release()
 			admissions[first].Release()
-			require.Equal(t, LoadResource{MemorySize: 510, DiskSize: 10}, loader.pacer.reserved)
+			require.Equal(t, LoadResource{MemorySize: 510, DiskSize: 10}, loader.pacer.ledger.reserved())
 			admissions[1-first].Release()
-			require.Zero(t, loader.pacer.reserved)
+			require.Zero(t, loader.pacer.ledger.reserved())
 			require.Empty(t, loader.pacer.ledger.active)
 			require.Zero(t, loader.pacer.ledger.limits)
 		})
@@ -88,18 +88,18 @@ func TestSegmentLoadPacerLargestTaskReleaseAndLegacyCosts(t *testing.T) {
 	mockSharedLimit(t, 300)
 	a := admit(profileUsage(10, 200))
 	b := admit(profileUsage(10, 500))
-	require.EqualValues(t, 350, loader.pacer.reserved.MemorySize)
+	require.EqualValues(t, 350, loader.pacer.ledger.reserved().MemorySize)
 	b.Release()
-	require.EqualValues(t, 240, loader.pacer.reserved.MemorySize)
+	require.EqualValues(t, 240, loader.pacer.ledger.reserved().MemorySize)
 	legacy.Release()
-	require.Equal(t, LoadResource{MemorySize: 210}, loader.pacer.reserved)
+	require.Equal(t, LoadResource{MemorySize: 210}, loader.pacer.ledger.reserved())
 	var workers sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		workers.Add(1)
 		go func() { defer workers.Done(); a.Release() }()
 	}
 	workers.Wait()
-	require.Zero(t, loader.pacer.reserved)
+	require.Zero(t, loader.pacer.ledger.reserved())
 }
 
 func TestSegmentLoadPacerRetainsLargerLimitsUntilIdle(t *testing.T) {
@@ -111,11 +111,11 @@ func TestSegmentLoadPacerRetainsLargerLimitsUntilIdle(t *testing.T) {
 	limit.MemorySize = 400
 	b, err := loader.pacer.Admit(context.Background(), loader.duf, 2, usage)
 	require.NoError(t, err)
-	require.EqualValues(t, 420, loader.pacer.reserved.MemorySize)
+	require.EqualValues(t, 420, loader.pacer.ledger.reserved().MemorySize)
 	b.Release()
-	require.EqualValues(t, 410, loader.pacer.reserved.MemorySize)
+	require.EqualValues(t, 410, loader.pacer.ledger.reserved().MemorySize)
 	a.Release()
-	require.Zero(t, loader.pacer.reserved)
+	require.Zero(t, loader.pacer.ledger.reserved())
 	require.Zero(t, loader.pacer.ledger.limits)
 }
 
@@ -128,11 +128,11 @@ func TestSegmentLoadPacerCapsMemoryAndDisk(t *testing.T) {
 	usage.SharedOverhead.DiskSize = 40
 	result, err := loader.pacer.Admit(context.Background(), loader.duf, 1, usage)
 	require.NoError(t, err)
-	require.EqualValues(t, 700, loader.pacer.reserved.MemorySize)
-	require.EqualValues(t, 75, loader.pacer.reserved.DiskSize)
-	require.Equal(t, result.record.resource, loader.pacer.reserved)
+	require.EqualValues(t, 700, loader.pacer.ledger.reserved().MemorySize)
+	require.EqualValues(t, 75, loader.pacer.ledger.reserved().DiskSize)
+	require.Equal(t, result.record.resource, loader.pacer.ledger.reserved())
 	result.Release()
-	require.Zero(t, loader.pacer.reserved)
+	require.Zero(t, loader.pacer.ledger.reserved())
 	require.Empty(t, loader.pacer.ledger.active)
 }
 
@@ -147,12 +147,12 @@ func TestSegmentLoadPacerNativePlanIntegration(t *testing.T) {
 	require.NoError(t, err)
 	b, err := loader.admitNativePlan(context.Background(), nil, &querypb.SegmentLoadInfo{SegmentID: 2}, plan, skipPK, 0)
 	require.NoError(t, err)
-	require.EqualValues(t, 720, loader.pacer.reserved.MemorySize)
+	require.EqualValues(t, 720, loader.pacer.ledger.reserved().MemorySize)
 	plan.SharedOverhead = LoadResource{}
 	a.Release()
-	require.EqualValues(t, 510, loader.pacer.reserved.MemorySize)
+	require.EqualValues(t, 510, loader.pacer.ledger.reserved().MemorySize)
 	b.Release()
-	require.Zero(t, loader.pacer.reserved)
+	require.Zero(t, loader.pacer.ledger.reserved())
 }
 
 func TestSegmentLoadPacerConcurrentSharedAdmissions(t *testing.T) {
@@ -182,13 +182,13 @@ func TestSegmentLoadPacerConcurrentSharedAdmissions(t *testing.T) {
 	for err := range failures {
 		require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
 	}
-	require.EqualValues(t, 800, loader.pacer.reserved.MemorySize)
+	require.EqualValues(t, 800, loader.pacer.ledger.reserved().MemorySize)
 	for result := range results {
 		workers.Add(1)
 		go func(admission *loadAdmission) { defer workers.Done(); admission.Release() }(result)
 	}
 	workers.Wait()
-	require.Zero(t, loader.pacer.reserved)
+	require.Zero(t, loader.pacer.ledger.reserved())
 	require.Empty(t, loader.pacer.ledger.active)
 }
 
@@ -256,13 +256,13 @@ func TestSegmentLoadPacerCacheRollback(t *testing.T) {
 			}
 			require.Equal(t, reserves, releases)
 			require.Zero(t, loader.pacer.ledger)
-			require.Zero(t, loader.pacer.reserved)
+			require.Zero(t, loader.pacer.ledger.reserved())
 		})
 	}
 }
 
 func TestSegmentLoadPacerRejectsMissingMemorySampleWithReservation(t *testing.T) {
-	p := &segmentLoadPacer{reserved: LoadResource{MemorySize: 10}}
-	err := p.checkLoadingResource(t.Context(), mlog.With(), profileUsage(10, 0), 1000, 0, 0, false, LoadResource{MemorySize: 20})
+	reserved := LoadResource{MemorySize: 10}
+	err := checkLoadingResource(t.Context(), mlog.With(), profileUsage(10, 0), 1000, LoadResource{}, reserved, false, LoadResource{MemorySize: 20})
 	require.ErrorContains(t, err, "get memory failed")
 }

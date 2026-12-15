@@ -126,7 +126,7 @@ func TestLoaderPrepareReadStateAdmissionAndCleanup(t *testing.T) {
 			delta := mockey.Mock((*segmentLoader).loadDeltalogs).To(func(_ *segmentLoader, _ context.Context, s Segment, info *querypb.SegmentLoadInfo, watermark uint64) error {
 				require.EqualValues(t, 20, watermark)
 				require.Same(t, local, s)
-				require.Equal(t, want, loader.pacer.reserved.MemorySize)
+				require.Equal(t, want, loader.pacer.ledger.reserved().MemorySize)
 				if outcome == "delta_error" {
 					return context.Canceled
 				}
@@ -138,7 +138,7 @@ func TestLoaderPrepareReadStateAdmissionAndCleanup(t *testing.T) {
 				executed = true
 				require.Same(t, plan, actual)
 				require.Equal(t, 1, delta.Times())
-				require.Equal(t, want, loader.pacer.reserved.MemorySize)
+				require.Equal(t, want, loader.pacer.ledger.reserved().MemorySize)
 				switch outcome {
 				case "execute_error":
 					return merr.WrapErrServiceNotReadyMsg("test execution")
@@ -152,7 +152,7 @@ func TestLoaderPrepareReadStateAdmissionAndCleanup(t *testing.T) {
 			native.onRelease = func() {
 				released = true
 				if outcome == "execute_error" || outcome == "canceled" || outcome == "delta_error" {
-					require.EqualValues(t, 10, loader.pacer.reserved.MemorySize, "destroy private state before releasing admission")
+					require.EqualValues(t, 10, loader.pacer.ledger.reserved().MemorySize, "destroy private state before releasing admission")
 				}
 			}
 			prepareParams := mockey.Mock(prepareIndexLoadParams).Return(nil).Build()
@@ -163,7 +163,7 @@ func TestLoaderPrepareReadStateAdmissionAndCleanup(t *testing.T) {
 			read, err := loader.PrepareReadState(t.Context(), local, nil, info, collection, nil)
 			require.Equal(t, 1, prepareParams.Times())
 			require.Equal(t, outcome != "rejected" && outcome != "delta_error", executed)
-			require.Zero(t, loader.pacer.reserved.MemorySize)
+			require.Zero(t, loader.pacer.ledger.reserved().MemorySize)
 			if outcome == "success" || outcome == "zero" {
 				require.NoError(t, err)
 				require.False(t, released)
@@ -191,7 +191,7 @@ func TestLoaderInitialPlanFailureRetainsAdmissionForCleanup(t *testing.T) {
 	defer mockey.Mock((*segmentLoader).loadSealedSegment).To(func(_ *segmentLoader, _ context.Context, _ *querypb.SegmentLoadInfo, target *LocalSegment, actual *segcore.SegmentLoadPlan) error {
 		require.Same(t, local, target)
 		require.Same(t, plan, actual)
-		require.EqualValues(t, 10, loader.pacer.reserved.MemorySize)
+		require.EqualValues(t, 10, loader.pacer.ledger.reserved().MemorySize)
 		return context.Canceled
 	}).Build().UnPatch()
 	cleanup := mockey.Mock((*LocalSegment).ReleaseSegmentData).Return().Build()
@@ -200,9 +200,9 @@ func TestLoaderInitialPlanFailureRetainsAdmissionForCleanup(t *testing.T) {
 	require.Equal(t, 1, cleanup.Times())
 	require.ErrorIs(t, err, context.Canceled)
 	require.NotNil(t, admission)
-	require.EqualValues(t, 10, loader.pacer.reserved.MemorySize)
+	require.EqualValues(t, 10, loader.pacer.ledger.reserved().MemorySize)
 	admission.Release()
-	require.Zero(t, loader.pacer.reserved)
+	require.Zero(t, loader.pacer.ledger.reserved())
 }
 
 func TestLoaderInitialPlanClaimsLoadBeforePrepare(t *testing.T) {
@@ -253,7 +253,7 @@ func TestLoaderSingleAdmission(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, 1, loader.pacer.ledger.active)
 		a.Release()
-		require.Zero(t, loader.pacer.reserved)
+		require.Zero(t, loader.pacer.ledger.reserved())
 	}
 	zero := &segcore.SegmentLoadPlan{}
 	a, err := loader.admitNativePlan(t.Context(), nil, &querypb.SegmentLoadInfo{}, zero, reusePK, 0)
@@ -265,13 +265,13 @@ func TestLoaderSingleAdmission(t *testing.T) {
 	a, err = loader.admitNativePlan(t.Context(), schema, info, zero, reusePK, 0)
 	require.NoError(t, err)
 	require.NotNil(t, a)
-	require.EqualValues(t, 20, loader.pacer.reserved.MemorySize)
+	require.EqualValues(t, 20, loader.pacer.ledger.reserved().MemorySize)
 	a.Release()
 	info.Deltalogs[0].Binlogs = append(info.Deltalogs[0].Binlogs, &datapb.Binlog{MemorySize: 3, LogSize: 1})
 	a, err = loader.admitNativePlan(t.Context(), schema, info, zero, skipPK, 0)
 	require.NoError(t, err)
 	require.NotNil(t, a)
-	require.EqualValues(t, 26, loader.pacer.reserved.MemorySize)
+	require.EqualValues(t, 26, loader.pacer.ledger.reserved().MemorySize)
 	a.Release()
 	require.Equal(t, reserved, released)
 	ctx, cancel := context.WithCancel(t.Context())
