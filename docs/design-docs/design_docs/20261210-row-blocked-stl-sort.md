@@ -95,6 +95,12 @@ bound. DataNode clamps the negotiated version to its own maximum and reports
 the actual build version. On load, QueryNode uses the version persisted for
 the segment index.
 
+QueryNodes advertise Current 5 and Maximum 6. New builds default to v5,
+including the sorted child of HYBRID. To opt in to v6 for new indexes, set
+`dataCoord.targetScalarIndexVersion=6` after all QueryNodes support v6.
+The target selects the writer. The scalar index warmup policy independently
+selects synchronous loading or loading on demand.
+
 Versions 0–5 retain their existing writers and readers, including historical
 indexes without a reported engine version. Version 6 requires a packed V3
 source with `sort_block_version=1`. Existing segments can be rebuilt through
