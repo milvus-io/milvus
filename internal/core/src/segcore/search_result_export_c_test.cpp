@@ -5442,11 +5442,8 @@ TEST(SearchResultExport, FastReduceGlobalRefineAndStorageCost) {
     auto data = DataGen(schema, 4);
     auto base = segment.PreInsert(4);
     auto insert_record = *data.raw_;
-    segment.Insert(base,
-                   4,
-                   data.row_ids_.data(),
-                   data.timestamps_.data(),
-                   &insert_record);
+    segment.Insert(
+        base, 4, data.row_ids_.data(), data.timestamps_.data(), &insert_record);
     auto bytes = BuildSimpleVectorSearchPlan(vec, 2);
     auto plan = milvus::query::CreateSearchPlanByExpr(
         schema, bytes.data(), bytes.size());

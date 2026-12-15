@@ -174,10 +174,11 @@ TEST(StringIndexSortMembershipTest, LegacyAndPackedReloads) {
     storage_config.root_path = tmp.get().string();
     storage::FieldDataMeta field_meta{1, 2, 3, 101};
     field_meta.field_schema.set_data_type(proto::schema::DataType::String);
-    storage::FileManagerContext ctx(field_meta,
-                                    storage::IndexMeta{3, 101, 1000, 10000},
-                                    storage::CreateChunkManager(storage_config),
-                                    storage::InitArrowFileSystem(storage_config));
+    storage::FileManagerContext ctx(
+        field_meta,
+        storage::IndexMeta{3, 101, 1000, 10000},
+        storage::CreateChunkManager(storage_config),
+        storage::InitArrowFileSystem(storage_config));
     const auto rows = StringMembershipRows();
     auto valid = std::make_unique<bool[]>(rows.size());
     for (bool all_null : {false, true}) {
@@ -192,7 +193,8 @@ TEST(StringIndexSortMembershipTest, LegacyAndPackedReloads) {
             SCOPED_TRACE("mmap=" + std::to_string(mmap));
             Config config;
             if (mmap) {
-                config[MMAP_FILE_PATH] = tmp.get().string() + "/mmap/membership";
+                config[MMAP_FILE_PATH] =
+                    tmp.get().string() + "/mmap/membership";
             }
             config[milvus::LOAD_PRIORITY] = proto::common::LoadPriority::HIGH;
             config[INDEX_FILES] = stats->GetIndexFiles();
