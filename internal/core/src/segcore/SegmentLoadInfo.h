@@ -86,7 +86,7 @@ struct LoadDiffInputState {
     std::unordered_set<FieldId> interim_raw_fields;
     std::unordered_set<FieldId> interim_index_fields;
     std::unordered_set<FieldId> stored_fields;
-    std::unordered_set<FieldId> lazy_array_fields;
+    std::unordered_map<FieldId, bool> array_proxy_mmap;
     std::unordered_set<std::string> ready_struct_offsets;
     std::vector<IndexKey> text_indexes;
 
@@ -98,7 +98,8 @@ struct LoadDiffInputState {
 struct StructOffsetBuild {
     std::vector<FieldId> children;
     std::optional<FieldId> source;
-    bool materialize_retained_source{false};
+    // Present only for a retained proxy. Its backing predates the target layout.
+    std::optional<bool> retained_source_mmap;
 };
 using StructOffsetBuilds = std::unordered_map<std::string, StructOffsetBuild>;
 using BinlogLoadPolicies = std::map<std::vector<FieldId>, FieldLoadPolicy>;

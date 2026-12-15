@@ -2303,7 +2303,7 @@ TEST(test_chunk_segment, PlanStructOffsetsOncePerChangedParent) {
     diff.loaded_column_fields.clear();
     existing.ready_struct_offsets.clear();
     existing.stored_fields.insert(label);
-    existing.lazy_array_fields.insert(label);
+    existing.array_proxy_mmap.emplace(label, false);
     const auto prepared =
         sealed->TestPrepareLoadActions(retained, diff, schema, existing);
     const auto estimate =
@@ -2311,7 +2311,14 @@ TEST(test_chunk_segment, PlanStructOffsetsOncePerChangedParent) {
     EXPECT_EQ(estimate.profile.added_usage.memory_bytes, 4096 + 32);
     EXPECT_EQ(estimate.non_evictable.memory_bytes, 32);
     EXPECT_GT(estimate.profile.shared_overhead.memory_bytes, 0);
-    existing.lazy_array_fields.clear();
+    existing.array_proxy_mmap[label] = true;
+    const auto mapped =
+        sealed->TestPrepareLoadActions(retained, diff, schema, existing);
+    const auto mapped_estimate =
+        segcore::EstimateLoadDiffResources(retained, mapped, layout);
+    EXPECT_EQ(mapped_estimate.profile.added_usage.disk_bytes, 4096);
+    EXPECT_EQ(mapped_estimate.profile.added_usage.memory_bytes, 32);
+    existing.array_proxy_mmap.clear();
     const auto warm =
         sealed->TestPrepareLoadActions(retained, diff, schema, existing);
     EXPECT_EQ(segcore::EstimateLoadDiffResources(retained, warm, layout)

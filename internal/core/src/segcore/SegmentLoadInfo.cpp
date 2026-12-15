@@ -84,8 +84,10 @@ LoadDiffInputState::Capture(const PublishedSegmentState* snapshot) {
                     const auto* proxy =
                         dynamic_cast<const ProxyChunkColumn*>(column.get());
                     // A ready slot can still have cold or evicted cells.
-                    if (proxy && proxy->IsLazy()) {
-                        input.lazy_array_fields.insert(field);
+                    if (proxy) {
+                        input.array_proxy_mmap.emplace(
+                            field,
+                            snapshot->runtime->mmap_field_ids.contains(field));
                     }
                 }
             }

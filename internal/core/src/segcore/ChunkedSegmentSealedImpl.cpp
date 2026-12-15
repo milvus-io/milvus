@@ -8938,9 +8938,12 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
                            (available.contains(id) ||
                             existing.stored_fields.contains(id));
                 });
-            build.materialize_retained_source =
-                build.source && !available.contains(*build.source) &&
-                existing.lazy_array_fields.contains(*build.source);
+            if (build.source && !available.contains(*build.source)) {
+                const auto it = existing.array_proxy_mmap.find(*build.source);
+                if (it != existing.array_proxy_mmap.end()) {
+                    build.retained_source_mmap = it->second;
+                }
+            }
         }
     }
 

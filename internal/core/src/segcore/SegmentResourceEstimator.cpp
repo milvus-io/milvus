@@ -676,6 +676,7 @@ struct EstimateOptions {
     bool external_heap{false};
     bool external_mmap{false};
     uint64_t projection_rows{0};
+    std::unordered_map<FieldId, bool> retained_source_mmap{};
 };
 
 struct DefaultBuffers {
@@ -825,7 +826,11 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
             all_skipped = all_skipped && skip_fields.count(field_id) != 0;
             auto field_mmap =
                 GetBoolFromRepeatedKVs(field.type_params(), "mmap.enabled");
-            if (!field_mmap.first) {
+            if (const auto old =
+                    options.retained_source_mmap.find(FieldId(field_id));
+                old != options.retained_source_mmap.end()) {
+                field_mmap = {true, old->second};
+            } else if (!field_mmap.first) {
                 field_mmap = collection_mmap;
             }
             any_field_mmap =
@@ -1206,8 +1211,19 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
                                      /*prefer_field_data=*/true,
                                      options.string_json_memory_factor,
                                      options.external_raw_data_factor};
+    for (const auto& [name, build] : diff.struct_offsets_to_build) {
+        if (build.source && build.retained_source_mmap.has_value()) {
+            estimate_options.retained_source_mmap.emplace(
+                *build.source, *build.retained_source_mmap);
+        }
+    }
     if (diff.load_external_manifest) {
         bool reads = false;
+        for (const auto& [id, mmap] : estimate_options.retained_source_mmap) {
+            reads = true;
+            estimate_options.external_heap |= !mmap;
+            estimate_options.external_mmap |= mmap;
+        }
         diff.ForEachColumnGroup([&](const auto& action) {
             if (action.defer_payload) {
                 return;
@@ -1547,7 +1563,12 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
                 bool enabled = false;
                 bool vector = false;
                 for (const auto id : ids) {
-                    const auto [has_mmap, mmap] = fields->MmapEnabled(id);
+                    const auto old =
+                        estimate_options.retained_source_mmap.find(id);
+                    const auto [has_mmap, mmap] =
+                        old == estimate_options.retained_source_mmap.end()
+                            ? fields->MmapEnabled(id)
+                            : std::pair{true, old->second};
                     has_setting = has_setting || has_mmap;
                     enabled = enabled || mmap;
                     vector = vector ||
@@ -1600,10 +1621,8 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
         add_groups(diff.column_groups_to_lazyload);
         add_groups(diff.column_groups_to_lazyreplace);
         // BuildFromColumn opens a retained cold proxy even without a load action.
-        for (const auto& [name, build] : diff.struct_offsets_to_build) {
-            if (build.materialize_retained_source && build.source) {
-                add_projection(std::nullopt, std::span(&*build.source, 1));
-            }
+        for (const auto& [id, mmap] : estimate_options.retained_source_mmap) {
+            add_projection(std::nullopt, std::span(&id, 1));
         }
     }
     if (!unknown_group_fields.empty()) {
@@ -1641,6 +1660,10 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
         input.clear_fields();
         // Compacted external metadata can retain just the sampled row width.
         auto add_external_projection = [&](auto* group) {
+            for (const auto& [id, mmap] :
+                 estimate_options.retained_source_mmap) {
+                group->add_child_fields(id.get());
+            }
             diff.ForEachColumnGroup([&](const auto& action) {
                 if (!action.defer_payload) {
                     for (auto id : action.field_ids) {
