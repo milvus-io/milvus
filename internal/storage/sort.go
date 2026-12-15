@@ -201,6 +201,9 @@ func Sort(batchSize uint64, schema *schemapb.CollectionSchema, rr []RecordReader
 	}
 
 	for _, idx := range indices {
+		if err := rb.appendClusterRows(records[idx.ri], int(idx.i), int(idx.i)+1); err != nil {
+			return 0, nil, err
+		}
 		for fi, builder := range rb.builders {
 			size, err := appendValueAt(builder, srcByField[fi][idx.ri], int(idx.i), rb.fields[fi], rb.defaults[fi])
 			if err != nil {
@@ -588,6 +591,9 @@ func MergeSort(batchSize uint64, schema *schemapb.CollectionSchema, rr []RecordR
 		}
 		saveLast(idx)
 
+		if err := rb.appendClusterRows(recs[idx.ri], int(idx.i), int(idx.i)+1); err != nil {
+			return 0, err
+		}
 		if err := rb.appendColumns(outputColumns[idx.ri], int(idx.i), int(idx.i)+1); err != nil {
 			return 0, err
 		}
