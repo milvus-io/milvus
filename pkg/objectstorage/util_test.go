@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -765,6 +766,79 @@ func TestInitMinioClientWithBucketCheckRebuildFailureRecovers(t *testing.T) {
 	assert.EqualValues(t, 3, buildCalls.Load())
 	assert.EqualValues(t, 2, credentialCalls.Load())
 	assert.EqualValues(t, 2, s3Calls.Load())
+}
+
+func TestNewMinioClient_AliyunOIDC403RebuildRefreshesSingleton(t *testing.T) {
+	origMaxRetry := minio.MaxRetry
+	minio.MaxRetry = 1
+	t.Cleanup(func() { minio.MaxRetry = origMaxRetry })
+
+	origCheckAttempts := CheckBucketRetryAttempts
+	CheckBucketRetryAttempts = 3
+	t.Cleanup(func() { CheckBucketRetryAttempts = origCheckAttempts })
+
+	tokenFile := filepath.Join(t.TempDir(), "oidc-token")
+	require.NoError(t, os.WriteFile(tokenFile, []byte("mock-jwt"), 0o600))
+
+	var stsCalls atomic.Int32
+	stsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := stsCalls.Add(1)
+		exp := time.Now().UTC().Add(1 * time.Hour).Format(time.RFC3339)
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprintf(w, `{"Credentials":{"AccessKeyId":"STS.KEY%d","AccessKeySecret":"SK%d","SecurityToken":"TOK%d","Expiration":"%s"}}`, n, n, n, exp)
+	}))
+	defer stsServer.Close()
+
+	var ossCalls atomic.Int32
+	ossServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ossCalls.Add(1)
+		if !strings.Contains(r.Header.Get("Authorization"), "Credential=STS.KEY2/") {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ossServer.Close()
+
+	// CloudProviderAliyun forces DNS-style bucket addressing (bucket.<host>), so
+	// route the client's transport directly to the local mock OSS listener.
+	origTransport := minio.DefaultTransport
+	minio.DefaultTransport = func(secure bool) (*http.Transport, error) {
+		tr, err := origTransport(secure)
+		if err != nil {
+			return nil, err
+		}
+		var d net.Dialer
+		tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return d.DialContext(ctx, network, ossServer.Listener.Addr().String())
+		}
+		return tr, nil
+	}
+	t.Cleanup(func() { minio.DefaultTransport = origTransport })
+
+	t.Setenv("ALIBABA_CLOUD_ACCESS_KEY_ID", "")
+	t.Setenv("ALIBABACLOUD_ACCESS_KEY_ID", "")
+	t.Setenv("ALIBABA_CLOUD_ACCESS_KEY_SECRET", "")
+	t.Setenv("ALIBABA_CLOUD_ROLE_ARN", "acs:ram::123456:role/test-403-rebuild")
+	t.Setenv("ALIBABA_CLOUD_OIDC_PROVIDER_ARN", "acs:ram::123456:oidc-provider/ack")
+	t.Setenv("ALIBABA_CLOUD_OIDC_TOKEN_FILE", tokenFile)
+	t.Setenv("ALIBABA_CLOUD_STS_ENDPOINT", stsServer.URL)
+
+	cfg := &Config{
+		Address:       "oss-cn-hangzhou.aliyuncs.com",
+		BucketName:    "bucket",
+		Region:        "cn-hangzhou",
+		CloudProvider: CloudProviderAliyun,
+		UseIAM:        true,
+		UseSSL:        false,
+	}
+
+	client, err := NewMinioClient(context.Background(), cfg)
+	require.NoError(t, err)
+	require.NotNil(t, client)
+	assert.EqualValues(t, 2, stsCalls.Load(), "IAM 403 rebuild must invalidate cached Aliyun OIDC singleton")
+	assert.EqualValues(t, 2, ossCalls.Load())
 }
 
 func TestNewMinioClientDefaultCloudEndpointTLS(t *testing.T) {
