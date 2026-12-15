@@ -705,7 +705,20 @@ func TestApplyDelete_StopsRetryingOnConnectionClosing(t *testing.T) {
 			lifetime:     lifetime.NewLifetime(lifetime.Working),
 		}
 		failed := sd.applyDeleteBatch(context.Background(), 84, worker, []*DeleteData{&delData}, entries, querypb.DataScope_Historical)
-		assert.Empty(t, failed)
+		assert.Equal(t, []int64{1}, failed)
+	})
+
+	t.Run("applyDeleteBatch_server_id_mismatch_marks_segments_offline", func(t *testing.T) {
+		worker := cluster.NewMockWorker(t)
+		worker.EXPECT().DeleteBatch(mock.Anything, mock.Anything).Return(nil, merr.WrapErrNodeNotMatch(84, 99)).Once()
+
+		sd := &shardDelegator{
+			collectionID: 1000,
+			vchannelName: "ch-delete-batch-mismatch",
+			lifetime:     lifetime.NewLifetime(lifetime.Working),
+		}
+		failed := sd.applyDeleteBatch(context.Background(), 84, worker, []*DeleteData{&delData}, entries, querypb.DataScope_Historical)
+		assert.Equal(t, []int64{1}, failed)
 	})
 }
 
