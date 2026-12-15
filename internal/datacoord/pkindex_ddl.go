@@ -146,11 +146,13 @@ func (s *Server) notifyPKIndexFailed(ctx context.Context, collectionID, indexID 
 
 // pkIndexCreateResult returns the error of the create RPC of the primary key
 // index indexID, after the callback of its CreateIndex wrote its state.
+// It looks up by ID (including logically deleted definitions) so a fast
+// compensating DropIndex cannot hide the Failed state before the RPC returns.
 // A streaming node decided at the position of the CreateIndex, so a vchannel
 // that was not empty there is not a race: the rows were written by the user
 // before the create, and a retry fails the same way.
 func (s *Server) pkIndexCreateResult(collectionID, indexID int64) error {
-	for _, idx := range s.indexMeta.GetIndexesForCollection(collectionID, "") {
+	for _, idx := range s.indexMeta.GetIndexesByID(collectionID, []int64{indexID}) {
 		if idx.IndexID == indexID && idx.State == commonpb.IndexState_Failed {
 			return merr.WrapErrParameterInvalidMsg("%s", idx.FailReason)
 		}
