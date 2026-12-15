@@ -11,33 +11,40 @@ Go SegmentLoadPacer owns capacity admission and in-flight resource summaries. Th
 ## Flow
 
 ```text
-Go creates an unpublished segment / pins an existing segment
-  → C++ PrepareLoadPlan
-      Capture metadata and state identity
-      Read planning metadata
-      Build LoadDiff
-      Estimate added resources and loading overhead from the load operations
-  ← Plan handle + memory/disk estimates
-Go adds ancillary costs and GPU requirements
-  → SegmentLoadPacer aggregates immutable summaries and checks capacity
-  Rejected → Release the plan and any unpublished segment
-  Accepted → C++ ExecuteLoadPlan
-               Validate state → Execute the same LoadDiff → Finalize → Publish
-             Go completes the existing follow-up steps
-             Release the reservation after load subtasks finish and cleanup completes
+New sealed base (non-L0)              Reused base
+  NewSegment → StartLoadData            Pin a private ReadState
+  PrepareSegmentLoadPlan                PrepareReadStateLoadPlan
+                ↓                                ↓
+         C++ captures the source state and builds LoadDiff
+         Go requests an estimate for that exact plan
+         Go adds applicable stats, delta logs and GPU requirements
+         SegmentLoadPacer checks the combined request once
+           ├─ Rejected → Close the plan and discard unpublished state
+           └─ Accepted
+                ↓                                ↓
+  Start PK work alongside load          Apply snapshot delta logs
+  Execute plan → Apply delta logs       Execute plan on the private state
+  Join PK work → FinalizeLoad           Validate fields
+  PinInitialReadState
+                ↓                                ↓
+         Release the admission after synchronous work and cleanup
 ```
 
-After asynchronous preparation, Go calls `EstimatePreparedSegmentLoad(plan, options, &estimate)` with the text index and JSON stats expansion factors. C++ reads the captured layout, storage version, binlogs and LoadDiff directly from the plan. Only stateless estimates use `BatchLoadResourceRequest`.
+Go calls `EstimatePreparedSegmentLoad` after native preparation. The options
+carry the external read, string/JSON, text index and JSON stats factors.
+C++ reads the captured layout, storage version, binlogs and LoadDiff directly
+from the plan. Only stateless estimates use `BatchLoadResourceRequest`.
 
 For internal V3 segments without binlogs, Go includes column group sizes and field IDs in `SegmentLoadInfo.estimate_column_groups` at creation or reopen. These statistics never become file paths and are discarded when the manifest load metadata is compacted. External estimates omit the sampled payload only when every planned projection can stay cold, including during index and struct offset construction.
 
 ## Resource Semantics
 
 - `loading`: The additional peak resources that executing the plan may require beyond resources already present, including new resources and temporary buffers. When replacing an index, its old resources cannot be deducted before they are released.
-- Native estimation returns memory and disk bytes for added usage, private overhead and shared overhead. Private costs include replacement allocations and deferred-column metadata. Go applies admission policy and adds timestamp, interim and ancillary allowances separately.
+- Native estimation returns memory and disk bytes for added usage, private overhead and shared overhead. Added usage includes replacement allocations and deferred-column metadata. Private overhead includes temporary buffers used by one plan. Go applies admission policy and adds timestamp, interim and ancillary allowances separately.
 - Plans do not calculate the whole target segment's final footprint. Callers that need that estimate use the separate stateless estimation API.
 - These values are estimates derived from current metadata and runtime configuration, not measured RSS. They do not guarantee coverage of unknown allocations inside plugins.
-- Go may apply an admission ratio using existing policy; this phase adds no configuration. A ratio below 1 represents overcommit and cannot be described as a hard upper bound.
+- C++ applies the external read margin to private overhead when the plan reads external payloads. `queryNode.stringJSONMemoryFactor` controls the in-memory string/JSON allowance for ordinary collections. External readers keep their separate factor.
+- Struct array offsets add 44 bytes per row for each planned offset build, assuming ten elements per row. Reused offsets add nothing. These allocations stay in the tiered reservation.
 - C++ estimates field/index concurrency, mmap usage, and streaming scratch budgets within a segment. Pacer tracks running demand totals across active admissions, applying the shared read limit once while retaining additive private costs.
 - GPU memory checks remain in Go. A native `HasIndexLoads` flag skips this check when the plan neither loads nor replaces indexes. Otherwise the existing whole-target GPU estimate remains conservative, including retained indexes; restricting those estimates to changed indexes is follow-up work. The check reads per-device usage and simulates placement; it is not a GPU reservation shared across requests. This phase adds no `gpu` / `gpu_count` arrays to the C ABI.
 
@@ -51,7 +58,9 @@ planning.
 
 Prepared plans exclude persisted scalar, vector, and text index payloads when
 execution only registers a factory for first access. Disabling warmup alone
-does not exclude an index. The estimate still covers local text index builds.
+does not exclude an index. A local text build also pays for a new or replaced
+lazy scalar index when the build reads that index instead of a raw column.
+The decoded TEXT LOB batch has a row limit but no known byte bound.
 Persisted indexes use artifact metadata and the mmap policy
 captured by the diff. For StructArray fields the bitmap estimate uses parent
 rows multiplied by the configured maximum element count per row. Local builds
@@ -109,36 +118,39 @@ Under the lock, Pacer adds the summary to a candidate copy, applies the caps
 and checks RSS and disk usage plus the resulting reservation. Failure leaves
 the ledger unchanged. Release subtracts the original uncapped demand once
 and reapplies the caps. Both operations take constant work under the lock
-with respect to active admission count. The outer QueryView admission accounts for delta logs and PK work. StreamingNode restores growing segments independently of this QueryNode ledger.
+with respect to active admission count. StreamingNode restores growing segments independently of this QueryNode ledger.
 
 ## QueryView integration
 
-The existing synchronous resource reconciliation remains unchanged. Its outer
-reservation covers ancillary stats, delta logs and policy margins for the whole
-physical preparation, including parallel PK work. It no longer charges all
-native binlogs and indexes before a plan exists.
+Reconciliation stays synchronous. Each physical preparation combines its native
+plan and Go costs in one admission. A zero-demand plan with no companion costs
+or GPU requirements can proceed without acquiring a handle.
 
-For a new base, `NewSegment` creates the native segment synchronously on the
-calling goroutine. `LoadSegment` prepares an initial plan, admits its native
-estimate, and executes that same plan through the existing LoadPool path. The
-physical loader retains the admission until parallel work has joined; failure
-cleanup destroys the unpublished segment before releasing the admission.
+For a new non-L0 sealed base, `NewSegment` creates the native object synchronously.
+`LoadSegment` claims the load before planning. After admission, the loader
+starts PK work and executes the initial plan through LoadPool. Eager PK loading
+uses the larger of the resolver peak and explicit PK stats. Lazy and skipped
+PK loads exclude identified PK logs. The physical loader applies delta logs,
+joins PK work and finalizes the segment. `PinInitialReadState` derives the
+first read state from the loaded base without another plan or admission.
+Failure cleanup destroys the unpublished segment before releasing the handle.
 
-The QueryView physical loader applies snapshot delta logs before calling the
-segment loader. `PrepareReadState` pins a private successor and applies the target
-collection's exact load fields and hints. It prepares, admits and executes a
-plan against that successor, then validates the resulting fields. On failure,
-it releases the private read state before the admission. This PR preserves the
-two existing physical operations for a new base; it does not merge initial load
-and ReadState preparation or change their delta-log ordering. Both operations
-already compute a LoadDiff internally on master; this PR moves that computation
-before the corresponding Go admission and retains it for execution.
+For a compatible base that needs a new read state, `PrepareReadState` pins
+a private successor and prepares a plan with the target load fields and hints.
+The loader includes historical delta logs in admission and reuses the base's
+PK data. It applies the deletes after admission, executes the plan on that
+successor and validates the fields. Failure releases the private state before
+returning the reservation.
+
+The L0 branch skips sealed data loading. It runs PK work and delta application
+inside private read preparation and returns the admission before FinalizeLoad.
 
 No PhysicalLoadScheduler, asynchronous handoff, priority queue, or preparation
 window is introduced. The manifest remains owned by synchronous preparation.
 
 Tiered mode retains its existing non-evictable cache reservation policy.
 Go excludes cache-managed native costs and shared reads from this reservation.
+It retains timestamps, lazy column metadata, struct offsets and local text writer scratch.
 The handle's record remembers the actual cache reservation and
 acquisition-time policy; release does not consult the current tiered switch.
 Cache reservation/rollback/release occurs outside the accounting mutex.
@@ -202,8 +214,8 @@ Missing field sizes or encrypted-slice information retain conservative estimates
 | Planning, execution, and internal publication of sealed fields/indexes | Worker segcore |
 | Capacity admission and resource reservations | Worker Go SegmentLoadPacer |
 | GPU checks, scheduling, cancellation, and retries | Worker Go |
-| Downloading, parsing, and assembling delta logs, then calling native deletion APIs | Worker Go + segcore, preserving the existing order |
-| Sealed bloom / BM25Stats | Delegator Go PK/IDF oracle |
+| Downloading, parsing, and assembling delta logs, then calling native deletion APIs | Worker Go + segcore, in the order shown above |
+| QV PK candidate / delegator BM25Stats | Physical loader / delegator IDF oracle |
 | Manager registration and distribution visibility | Go |
 
 Workers and delegators may run on different nodes. Their bloom/BM25Stats costs must not all be folded into the worker's native resource estimate.
@@ -219,7 +231,7 @@ QueryCoord has no local segment instance. It continues to use the stateless esti
 3. V1/V2/V3, manifest metadata reads, and resolving legacy V2 field membership.
 4. mmap, mixed eager/lazy projections, enabled/disabled budgets, and unknown encryption status.
 5. Resource cleanup after admission rejection, cancellation, stale plans, and partial failures.
-6. Preservation of Go GPU checks, delta execution order, and delegator stats lifetimes.
+6. Go GPU checks, per-path delta ordering, single admission and cleanup after parallel PK work.
 7. Continued availability of stateless QueryCoord estimation.
 
 ## References
