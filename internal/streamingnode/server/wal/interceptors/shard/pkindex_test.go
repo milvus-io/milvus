@@ -40,6 +40,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/redo"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/shards"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
@@ -803,21 +804,66 @@ func (l errPKIndexLookup) Lookup(string) (interceptors.PKIndexTarget, bool, erro
 
 type openingPKIndexLookup struct {
 	*testPKIndexLookup
-	opened []struct {
+	everWritten streamingpb.VChannelWriteHistory
+	opened      []struct {
 		vchannel     string
 		collectionID int64
+		indexID      int64
 		pkDataType   schemapb.DataType
+		tt           uint64
+		everWritten  streamingpb.VChannelWriteHistory
+	}
+	pending []struct {
+		vchannel string
+		tt       uint64
+	}
+	dropped []struct {
+		vchannel string
+		indexIDs []int64
 	}
 }
 
-func (l *openingPKIndexLookup) OpenCollection(_ context.Context, vchannel string, collectionID int64, pkDataType schemapb.DataType) error {
+func (l *openingPKIndexLookup) BeforeCreateIndex(string) streamingpb.VChannelWriteHistory {
+	return l.everWritten
+}
+
+func (l *openingPKIndexLookup) OnCreateIndexAppended(_ context.Context, vchannel string, collectionID, indexID int64, pkDataType schemapb.DataType, tt uint64, everWritten streamingpb.VChannelWriteHistory) {
 	l.opened = append(l.opened, struct {
 		vchannel     string
 		collectionID int64
+		indexID      int64
 		pkDataType   schemapb.DataType
-	}{vchannel: vchannel, collectionID: collectionID, pkDataType: pkDataType})
-	l.add(vchannel, pkDataType, dedup.Config{})
-	return nil
+		tt           uint64
+		everWritten  streamingpb.VChannelWriteHistory
+	}{vchannel: vchannel, collectionID: collectionID, indexID: indexID, pkDataType: pkDataType, tt: tt, everWritten: everWritten})
+	if everWritten == streamingpb.VChannelWriteHistory_VCHANNEL_WRITE_HISTORY_NEVER {
+		l.add(vchannel, pkDataType, dedup.Config{})
+	}
+}
+
+func (l *openingPKIndexLookup) OnCreateIndexPending(vchannel string, tt uint64) {
+	l.pending = append(l.pending, struct {
+		vchannel string
+		tt       uint64
+	}{vchannel: vchannel, tt: tt})
+}
+
+func (l *openingPKIndexLookup) OnDropIndexAppended(vchannel string, indexIDs []int64) {
+	l.dropped = append(l.dropped, struct {
+		vchannel string
+		indexIDs []int64
+	}{vchannel: vchannel, indexIDs: indexIDs})
+}
+
+type fakePendingWaitErr struct {
+	waitCalled bool
+	waitErr    error
+}
+
+func (e *fakePendingWaitErr) Error() string { return "pending enable" }
+func (e *fakePendingWaitErr) Wait(context.Context) error {
+	e.waitCalled = true
+	return e.waitErr
 }
 
 func TestPKIndexLookupErrorMapsToStreamingStatus(t *testing.T) {
@@ -832,17 +878,42 @@ func TestPKIndexLookupErrorMapsToStreamingStatus(t *testing.T) {
 	assert.Equal(t, streamingpb.StreamingCode_STREAMING_CODE_INNER, se.Code)
 }
 
-func TestShardCreateCollectionOpensPKIndexOnlyAfterAppend(t *testing.T) {
+func TestPKIndexAcquireConvertsPendingWaitToWaitRequiredError(t *testing.T) {
+	const vch = "ch1_1v0"
+	waitErr := &fakePendingWaitErr{}
+	adapter := newPKIndexAdapter(&interceptors.InterceptorBuildParam{
+		PKIndexLookup: errPKIndexLookup{err: waitErr},
+	})
+	_, _, err := adapter.Acquire(context.Background(), newPKTestInsertV2(vch, 1, 10, []int64{1}, nil))
+	var reqWait *redo.WaitRequiredError
+	require.ErrorAs(t, err, &reqWait)
+	require.NoError(t, reqWait.Wait(context.Background()))
+	assert.True(t, waitErr.waitCalled)
+
+	// Closed engine during wait returns nil so redo re-enters safely.
+	waitErrClosed := &fakePendingWaitErr{waitErr: engine.ErrClosed}
+	adapter2 := newPKIndexAdapter(&interceptors.InterceptorBuildParam{
+		PKIndexLookup: errPKIndexLookup{err: waitErrClosed},
+	})
+	_, _, err = adapter2.Acquire(context.Background(), newPKTestInsertV2(vch, 1, 10, []int64{1}, nil))
+	require.ErrorAs(t, err, &reqWait)
+	require.NoError(t, reqWait.Wait(context.Background()))
+	assert.True(t, waitErrClosed.waitCalled)
+}
+
+func TestShardCreateIndexAndDropIndexNotifyPKIndex(t *testing.T) {
 	const (
-		vch   = "ch1_1v0"
-		colID = int64(1)
+		vch     = "ch1_1v0"
+		colID   = int64(1)
+		indexID = int64(42)
 	)
-	lookup := &openingPKIndexLookup{testPKIndexLookup: newTestPKIndexLookup()}
+	lookup := &openingPKIndexLookup{
+		testPKIndexLookup: newTestPKIndexLookup(),
+		everWritten:       streamingpb.VChannelWriteHistory_VCHANNEL_WRITE_HISTORY_NEVER,
+	}
 	t.Cleanup(lookup.closeAll)
 
 	sm := mock_shards.NewMockShardManager(t)
-	sm.EXPECT().CheckIfCollectionCanBeCreated(colID).Return(nil).Twice()
-	sm.EXPECT().CreateCollection(mock.Anything).Return().Once()
 	sm.EXPECT().GetCollectionSchemaSnapshot(colID).Return(pkTestSchema(schemapb.DataType_Int64)).Once()
 
 	param := &interceptors.InterceptorBuildParam{
@@ -851,26 +922,63 @@ func TestShardCreateCollectionOpensPKIndexOnlyAfterAppend(t *testing.T) {
 	}
 	impl := NewInterceptorBuilder().Build(param).(*shardInterceptor)
 
-	createMsg := message.NewCreateCollectionMessageBuilderV1().
-		WithVChannel(vch).
-		WithHeader(&messagespb.CreateCollectionMessageHeader{CollectionId: colID, PartitionIds: []int64{10}}).
-		WithBody(&msgpb.CreateCollectionRequest{CollectionName: "col", CollectionSchema: pkTestSchema(schemapb.DataType_Int64)}).
-		MustBuildMutable()
+	newCreateIdx := func() message.MutableMessage {
+		return message.NewCreateIndexMessageBuilderV2().
+			WithVChannel(vch).
+			WithHeader(&message.CreateIndexMessageHeader{
+				CollectionId: colID,
+				FieldId:      100,
+				IndexId:      indexID,
+				IndexType:    common.PrimaryKeyIndexType,
+			}).
+			WithBody(&message.CreateIndexMessageBody{}).
+			MustBuildMutable()
+	}
 
-	// Failed append must not open the index.
-	_, err := impl.DoAppend(context.Background(), createMsg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+	// Failed append before obtaining a timetick does not open or mark pending.
+	_, err := impl.DoAppend(context.Background(), newCreateIdx(), func(context.Context, message.MutableMessage) (message.MessageID, error) {
 		return nil, errors.New("append failed")
 	})
 	require.Error(t, err)
 	assert.Empty(t, lookup.opened)
+	assert.Empty(t, lookup.pending)
 
-	// Successful append opens the index synchronously before returning.
-	_, err = impl.DoAppend(context.Background(), createMsg, func(_ context.Context, _ message.MutableMessage) (message.MessageID, error) {
+	// Failed append after obtaining a timetick marks pending at that timetick.
+	_, err = impl.DoAppend(context.Background(), newCreateIdx(), func(_ context.Context, m message.MutableMessage) (message.MessageID, error) {
+		m.WithTimeTick(55)
+		return nil, errors.New("uncertain wal append")
+	})
+	require.Error(t, err)
+	require.Len(t, lookup.pending, 1)
+	assert.Equal(t, uint64(55), lookup.pending[0].tt)
+
+	// Successful append passes write history, index ID, and timetick.
+	_, err = impl.DoAppend(context.Background(), newCreateIdx(), func(_ context.Context, m message.MutableMessage) (message.MessageID, error) {
+		m.WithTimeTick(60)
 		return walimplstest.NewTestMessageID(1), nil
 	})
 	require.NoError(t, err)
 	require.Len(t, lookup.opened, 1)
 	assert.Equal(t, vch, lookup.opened[0].vchannel)
 	assert.Equal(t, colID, lookup.opened[0].collectionID)
+	assert.Equal(t, indexID, lookup.opened[0].indexID)
 	assert.Equal(t, schemapb.DataType_Int64, lookup.opened[0].pkDataType)
+	assert.Equal(t, uint64(60), lookup.opened[0].tt)
+
+	// DropIndex notifies OnDropIndexAppended after append succeeds.
+	dropMsg := message.NewDropIndexMessageBuilderV2().
+		WithVChannel(vch).
+		WithHeader(&message.DropIndexMessageHeader{
+			CollectionId: colID,
+			IndexIds:     []int64{indexID},
+			IndexType:    common.PrimaryKeyIndexType,
+		}).
+		WithBody(&message.DropIndexMessageBody{}).
+		MustBuildMutable()
+	_, err = impl.DoAppend(context.Background(), dropMsg, func(_ context.Context, _ message.MutableMessage) (message.MessageID, error) {
+		return walimplstest.NewTestMessageID(2), nil
+	})
+	require.NoError(t, err)
+	require.Len(t, lookup.dropped, 1)
+	assert.Equal(t, []int64{indexID}, lookup.dropped[0].indexIDs)
 }
