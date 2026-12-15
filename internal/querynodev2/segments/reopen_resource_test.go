@@ -227,24 +227,51 @@ func TestReopenBatchAdmission(t *testing.T) {
 	}
 }
 
-// At 85% usage (including outstanding reservations), a small replacement
-// fits under 90%. The large replacement and full target must still fail.
+// Compare execution reservations with the same 50 bytes of headroom.
+// A reopen's separate metadata reservation is outside the column estimate.
 func TestReopenHighWatermark(t *testing.T) {
 	ctx := t.Context()
 	loader := newResourceTestLoader(t, false, &ResourceUsage{MemorySize: 400})
 	initial := LoadResource{MemorySize: 750}
 	loader.committedResource = initial
 	logger := mlog.With(mlog.FieldSegmentID(1))
-	for _, size := range []uint64{0, 50, 51, 400} {
-		reservation, err := loader.reserveEstimatedResource(ctx, logger, &ResourceUsage{MemorySize: size}, size, 1)
-		if size <= 50 {
-			require.NoError(t, err)
-			require.Equal(t, initial.MemorySize+size, loader.committedResource.MemorySize)
-			loader.freeRequestResource(reservation)
-		} else {
-			require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+	field := &schemapb.FieldSchema{FieldID: 100, Name: "value"}
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{field}}
+	log := &datapb.Binlog{EntriesNum: 4}
+	info := &querypb.SegmentLoadInfo{BinlogPaths: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{log}}}}
+	for _, tc := range []struct {
+		kind       schemapb.DataType
+		size       int64
+		mmap, fits bool
+	}{
+		{schemapb.DataType_Int64, 50, false, true},
+		{schemapb.DataType_Int64, 51, false, false},
+		{schemapb.DataType_VarChar, 25, false, true},
+		{schemapb.DataType_VarChar, 26, false, false},
+		{schemapb.DataType_VarChar, 400, true, true},
+		{schemapb.DataType_FloatVector, 400, true, true},
+	} {
+		field.DataType, log.MemorySize = tc.kind, tc.size
+		options := loadresource.SegmentLoadingEstimateOptions{MmapScalarField: tc.mmap, MmapVectorField: tc.mmap}
+		full, err := loadresource.EstimateSegmentLoadingResource(ctx, schema, info, options, nil)
+		require.NoError(t, err)
+		incremental, reason, err := loadresource.EstimateReopenResource(ctx, schema, info, loadresource.ReopenActions{Binlogs: []int64{100}}, options, nil)
+		require.NoError(t, err)
+		require.Empty(t, reason)
+		require.Equal(t, full, incremental)
+		for _, cost := range []loadresource.SegmentResourceUsage{full, incremental} {
+			usage := &ResourceUsage{MemorySize: cost.MemoryBytes, DiskSize: cost.DiskBytes}
+			reservation, err := loader.reserveEstimatedResource(ctx, logger, usage, usage.MemorySize, 1)
+			if tc.fits {
+				require.NoError(t, err)
+				require.Equal(t, initial.MemorySize+cost.MemoryBytes, loader.committedResource.MemorySize)
+				require.Equal(t, cost.DiskBytes, loader.committedResource.DiskSize)
+				loader.freeRequestResource(reservation)
+			} else {
+				require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+			}
+			require.Equal(t, initial, loader.committedResource)
 		}
-		require.Equal(t, initial, loader.committedResource)
 	}
 	_, err := loader.requestResource(ctx, &querypb.SegmentLoadInfo{SegmentID: 1})
 	require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)

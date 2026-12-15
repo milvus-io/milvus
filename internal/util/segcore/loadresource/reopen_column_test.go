@@ -1,7 +1,6 @@
 package loadresource
 
 import (
-	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -14,84 +13,70 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 )
 
-func TestReopenGroupPlacement(t *testing.T) {
-	mmap := func(value string) []*commonpb.KeyValuePair {
-		if value == "" {
-			return nil
-		}
-		return []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: value}}
-	}
+// Load the selected physical group alone as the reference. Unchanged columns
+// and repeated projections of the same group must not change the charge.
+func TestReopenColumnLoadParity(t *testing.T) {
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "pk", IsPrimaryKey: true, DataType: schemapb.DataType_Int64},
+		{FieldID: 101, Name: "str", DataType: schemapb.DataType_VarChar},
+		{FieldID: 102, Name: "json", DataType: schemapb.DataType_JSON},
+		{FieldID: 103, Name: "vec", DataType: schemapb.DataType_FloatVector},
+		{FieldID: 104, Name: "array", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64},
+		{FieldID: 105, Name: "active", DataType: schemapb.DataType_Bool, Nullable: true},
+		{FieldID: 106, Name: "sparse", DataType: schemapb.DataType_SparseFloatVector},
+		{FieldID: 107, Name: "override", DataType: schemapb.DataType_Int32, TypeParams: []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "true"}}},
+		{FieldID: 108, Name: "reused", DataType: schemapb.DataType_Int64},
+		{FieldID: common.TimeStampField, Name: "timestamp", DataType: schemapb.DataType_Int64},
+	}, Properties: []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "true"}}}
+	reused := &datapb.FieldBinlog{FieldID: 21, ChildFields: []int64{108}, Binlogs: []*datapb.Binlog{{EntriesNum: 8, MemorySize: 4096}}}
 	for _, tc := range []struct {
-		name              string
-		collection, field string
-		ids               []int64
-		memory, disk      uint64
+		name       string
+		fields     []int64
+		heap, disk uint64
 	}{
-		{"collection scalar", "TrUe", "", []int64{100}, 100, 100},
-		{"collection system", "true", "", []int64{common.TimeStampField}, 180, 100},
-		{"collection vector", "false", "", []int64{101}, 200, 0},
-		{"field disabled", "true", "false", []int64{100}, 200, 0},
-		{"field enabled", "false", "true", []int64{100}, 100, 100},
-		{"native spelling", "true", "1", []int64{100}, 200, 0},
-		{"conflicting overrides", "true", "false", []int64{100, 101}, 200, 100},
-		{"subset with vector default", "", "false", []int64{101, 100}, 200, 100},
-		{"same collection policy", "true", "", []int64{100, 101}, 100, 100},
+		{"fixed", []int64{100}, 64, 0},
+		{"varchar", []int64{101}, 128, 0},
+		{"json", []int64{102}, 128, 0},
+		{"vector", []int64{103}, 64, 0},
+		{"array", []int64{104}, 64, 0},
+		{"bool", []int64{105}, 64, 0},
+		{"sparse", []int64{106}, 64, 0},
+		{"override", []int64{107}, 0, 64},
+		{"mixed", []int64{107, 104, 101}, 128, 0},
+		{"timestamp", []int64{common.TimeStampField, 100}, 128, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			schema := &schemapb.CollectionSchema{Properties: mmap(tc.collection), Fields: []*schemapb.FieldSchema{
-				{FieldID: 100, DataType: schemapb.DataType_Int64, TypeParams: mmap(tc.field)},
-				{FieldID: 101, DataType: schemapb.DataType_FloatVector},
-			}}
-			opts := SegmentLoadingEstimateOptions{MmapVectorField: true}
-			info := &querypb.SegmentLoadInfo{StorageVersion: storage.StorageV2, NumOfRows: 10, BinlogPaths: []*datapb.FieldBinlog{{
-				FieldID: 20, ChildFields: tc.ids, Binlogs: []*datapb.Binlog{{EntriesNum: 10, MemorySize: 100}},
-			}}}
-			check := func(actions ReopenActions) {
-				t.Helper()
-				usage, reason, err := EstimateReopenResource(t.Context(), schema, info, actions, opts, nil)
-				require.NoError(t, err)
-				require.Empty(t, reason)
-				require.Equal(t, SegmentResourceUsage{MemoryBytes: tc.memory, DiskBytes: tc.disk}, usage)
+			group := &datapb.FieldBinlog{FieldID: 20, ChildFields: tc.fields, Binlogs: []*datapb.Binlog{{EntriesNum: 8, MemorySize: 64}}}
+			info := func(manifest bool, logs ...*datapb.FieldBinlog) *querypb.SegmentLoadInfo {
+				if manifest {
+					return &querypb.SegmentLoadInfo{StorageVersion: storage.StorageV3, NumOfRows: 8, ManifestPath: "manifest", Stats: &datapb.Statistics{LoadResource: storage.BuildLoadResourceStatistics(logs)}}
+				}
+				return &querypb.SegmentLoadInfo{StorageVersion: storage.StorageV2, NumOfRows: 8, BinlogPaths: logs}
 			}
-			check(ReopenActions{Binlogs: []int64{20}})
-			info.Stats = &datapb.Statistics{LoadResource: storage.BuildLoadResourceStatistics(info.BinlogPaths)}
-			info.StorageVersion, info.ManifestPath, info.BinlogPaths = storage.StorageV3, "manifest", nil
-			check(ReopenActions{Groups: [][]int64{tc.ids, tc.ids}})
+			for _, manifest := range []bool{false, true} {
+				actions := ReopenActions{Binlogs: []int64{20}}
+				if manifest {
+					actions = ReopenActions{Groups: [][]int64{tc.fields, tc.fields}}
+				}
+				for _, mmap := range []bool{false, true} {
+					opts := SegmentLoadingEstimateOptions{MmapScalarField: mmap, MmapVectorField: mmap}
+					full, err := EstimateSegmentLoadingResource(t.Context(), schema, info(manifest, group), opts, nil)
+					require.NoError(t, err)
+					if !mmap {
+						require.Equal(t, SegmentResourceUsage{MemoryBytes: tc.heap, DiskBytes: tc.disk}, full)
+					} else {
+						want := SegmentResourceUsage{DiskBytes: 64}
+						if tc.name == "timestamp" {
+							want.MemoryBytes = 8 * 8
+						}
+						require.Equal(t, want, full)
+					}
+					incremental, reason, err := EstimateReopenResource(t.Context(), schema, info(manifest, group, reused), actions, opts, nil)
+					require.NoError(t, err)
+					require.Empty(t, reason)
+					require.Equal(t, full, incremental, "manifest=%t mmap=%t", manifest, mmap)
+				}
+			}
 		})
 	}
-}
-
-func TestReopenExpandedColumns(t *testing.T) {
-	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
-		{FieldID: 100, DataType: schemapb.DataType_Bool},
-		{FieldID: 101, DataType: schemapb.DataType_Bool, Nullable: true},
-		{FieldID: 102, DataType: schemapb.DataType_SparseFloatVector},
-		reopenArrayField(schemapb.DataType_Int64, 1),
-	}}
-	schema.Fields[3].FieldID = 103
-	opts := SegmentLoadingEstimateOptions{MmapVectorField: true}
-	log := &datapb.Binlog{EntriesNum: 9}
-	group := &datapb.FieldBinlog{Binlogs: []*datapb.Binlog{log}}
-	check := func(fields []int64, size int64, memory, disk uint64) {
-		t.Helper()
-		log.MemorySize, group.ChildFields = size, fields
-		var usage SegmentResourceUsage
-		require.True(t, chargeReopenColumn(&usage, schema, group, opts))
-		require.Equal(t, SegmentResourceUsage{MemoryBytes: memory, DiskBytes: disk}, usage)
-	}
-	check([]int64{100}, 2, 2+9, 0)
-	opts.MmapScalarField = true
-	check([]int64{100, 101}, 6, 6, 9+9+2)
-	const sparseScratch = 16*9 + 8*10
-	check([]int64{102}, 112, 112+sparseScratch, 112+4*10)
-	opts.MmapScalarField = false
-	check([]int64{101, 102}, 116, 116+sparseScratch+116+40+9+2, 116+40+9+2)
-	const cache, target = 56*9 + 76 + 72, 77 + 72
-	check([]int64{102, 103}, 200, 200+sparseScratch+cache+200+40+target, 200+40+target)
-	log.EntriesNum = 0
-	require.False(t, chargeReopenColumn(&SegmentResourceUsage{}, schema, group, opts))
-	log.EntriesNum = math.MaxInt64
-	require.False(t, chargeReopenColumn(&SegmentResourceUsage{}, schema, group, opts))
-	group.ChildFields = []int64{102}
-	require.False(t, chargeReopenColumn(&SegmentResourceUsage{}, schema, group, opts))
 }

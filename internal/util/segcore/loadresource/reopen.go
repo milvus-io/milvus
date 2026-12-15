@@ -76,6 +76,43 @@ func EstimateReopenResource(ctx context.Context, schema *schemapb.CollectionSche
 		}
 	}
 
+	if len(actions.Binlogs) == 0 && len(actions.Groups) == 0 {
+		return usage, "", nil
+	}
+	helper, err := typeutil.CreateSchemaHelper(schema)
+	if err != nil {
+		return SegmentResourceUsage{}, "unknown column schema", nil
+	}
+	// An existing index can suppress an interim build even if it is reused.
+	indexedFields := make(map[int64]struct{})
+	for _, index := range info.GetIndexInfos() {
+		if len(index.GetIndexFilePaths()) > 0 {
+			indexedFields[index.GetFieldID()] = struct{}{}
+		}
+	}
+	chargeColumn := func(log *datapb.FieldBinlog) bool {
+		if log == nil {
+			return false
+		}
+		fields := loadingColumnFields(log)
+		for _, id := range fields {
+			if id == common.TimeStampField || id == common.RowIDField {
+				continue
+			}
+			field, err := helper.GetFieldFromID(id)
+			if err != nil || field.GetDataType() == schemapb.DataType_None || field.GetDataType() == schemapb.DataType_Geometry {
+				return false
+			}
+		}
+		if slices.Contains(fields, common.TimeStampField) && slices.ContainsFunc(log.GetBinlogs(), func(b *datapb.Binlog) bool {
+			return b.GetEntriesNum() <= 0
+		}) {
+			return false
+		}
+		memory, disk := estimateLoadingColumn(ctx, helper, log, fields, indexedFields, options)
+		return addPeak(&usage, memory, disk)
+	}
+
 	// Resolve each action independently. Only a unique full field set proves
 	// the V3 size, even if the manifest was reordered or only one field changed.
 	for _, id := range actions.Binlogs {
@@ -96,31 +133,8 @@ func EstimateReopenResource(ctx context.Context, schema *schemapb.CollectionSche
 		if info.GetStorageVersion() == storage.StorageV2 && id < common.StartOfUserFieldID && len(match.GetChildFields()) == 0 {
 			return SegmentResourceUsage{}, "legacy packed group", nil
 		}
-		columnSchema, columnOptions := schema, options
-		if info.GetStorageVersion() < storage.StorageV2 && (id == common.TimeStampField || id == common.RowIDField) {
-			// The V1 reader owns the timestamp vector and drains row IDs.
-			// Neither system field creates an mmap file.
-			columnSchema = &schemapb.CollectionSchema{}
-			columnOptions.MmapScalarField = false
-		}
-		if info.GetManifestPath() != "" || !chargeReopenColumn(&usage, columnSchema, match, columnOptions) {
+		if info.GetManifestPath() != "" || !chargeColumn(match) {
 			return SegmentResourceUsage{}, "unknown binlog", nil
-		}
-		// V1 (including its persisted alias) loads one field per binlog.
-		if info.GetStorageVersion() >= storage.StorageV2 {
-			continue
-		}
-		field := typeutil.GetFieldByID(schema, id)
-		if !field.GetIsPrimaryKey() {
-			continue
-		}
-		for _, b := range match.GetBinlogs() {
-			if b.GetEntriesNum() <= 0 {
-				return SegmentResourceUsage{}, "missing V1 row count", nil
-			}
-			if !chargeV1PK(&usage, field, b, info.GetIsSorted()) {
-				return SegmentResourceUsage{}, "", merr.WrapErrServiceInternalMsg("reopen V1 peak overflow")
-			}
 		}
 	}
 	if len(actions.Groups) != 0 {
@@ -155,7 +169,7 @@ func EstimateReopenResource(ctx context.Context, schema *schemapb.CollectionSche
 		if _, charged := chargedGroups[match]; charged {
 			continue
 		}
-		if !chargeReopenColumn(&usage, schema, match, options) {
+		if !chargeColumn(match) {
 			return SegmentResourceUsage{}, "unknown column group size", nil
 		}
 		chargedGroups[match] = struct{}{}
@@ -180,26 +194,4 @@ func addPeak(usage *SegmentResourceUsage, memory, disk uint64) bool {
 	usage.MemoryBytes += memory
 	usage.DiskBytes += disk
 	return true
-}
-
-func chargeV1PK(usage *SegmentResourceUsage, field *schemapb.FieldSchema, b *datapb.Binlog, sorted bool) bool {
-	rows := uint64(b.GetEntriesNum())
-	size := uint64(b.GetMemorySize())
-	// BuildPkIndexSlot eagerly pins the V1 index. PkIndexTranslator holds
-	// all_pks alongside offset2pk and an unsorted key/offset array.
-	var perRow uint64
-	if field.GetDataType() == schemapb.DataType_Int64 {
-		perRow = 8 + 8
-		if !sorted {
-			perRow += 16 // aligned pair<int64_t, int32_t>
-		}
-	} else if !sorted {
-		// Unsorted VARCHAR owns the string payload in addition to the
-		// std::string and offset budget used by estimate_pk_index_bytes.
-		perRow = 32 + 16
-		if !addPeak(usage, size, 0) {
-			return false
-		}
-	}
-	return perRow == 0 || (rows <= math.MaxUint64/perRow && addPeak(usage, rows*perRow, 0))
 }

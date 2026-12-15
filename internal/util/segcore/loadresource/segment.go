@@ -403,100 +403,14 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 	}
 
 	// PART 2: calculate size of binlogs
-	for fieldID, fieldBinlog := range id2Binlogs {
-		fieldIDs := fieldBinlog.GetChildFields()
-		// legacy default split
-		if len(fieldIDs) == 0 {
-			fieldIDs = []int64{fieldID}
-		}
+	for _, fieldBinlog := range id2Binlogs {
+		fieldIDs := loadingColumnFields(fieldBinlog)
 		if skipRawFields.Contain(fieldIDs...) {
 			continue
 		}
-		binlogSize := uint64(loadingFieldBinlogMemorySize(fieldBinlog))
-
-		var supportInterimIndexDataType bool
-		var containsTimestampField bool
-		var doubleMomoryDataField bool
-		var legacyNilSchema bool
-		mmapEnabled := true
-		isVectorType := true
-		hasIndex := true
-
-		for _, fieldID := range fieldIDs {
-			// get field schema from fieldID
-			fieldSchema, err := schemaHelper.GetFieldFromID(fieldID)
-			if err != nil {
-				// field might have been dropped, skip it and continue processing
-				// other fields in the same column group
-				mlog.Info(ctx, "skip binlog for dropped field", mlog.Int64("fieldID", fieldID), mlog.String("name", schema.GetName()))
-				continue
-			}
-			if _, ok := indexedFields[fieldID]; !ok {
-				hasIndex = false
-			}
-
-			// missing mapping, shall be "0" group for storage v2
-			if fieldSchema == nil {
-				if !options.TieredEvictionEnabled {
-					segMemoryLoadingSize += binlogSize
-				}
-				legacyNilSchema = true
-				break
-			}
-
-			supportInterimIndexDataType = supportInterimIndexDataType || supportInterimIndexDataTypeForLoading(fieldSchema.GetDataType())
-			isVectorType = isVectorType && typeutil.IsVectorType(fieldSchema.GetDataType())
-			mmapEnabled = mmapEnabled && isLoadingDataMmapEnabled(fieldSchema, options)
-			containsTimestampField = containsTimestampField || fieldSchema.GetFieldID() == common.TimeStampField
-			doubleMomoryDataField = doubleMomoryDataField || doubleMemoryDataType(fieldSchema.GetDataType())
-		}
-		// legacy v2 segment without children
-		if legacyNilSchema {
-			continue
-		}
-
-		if !hasIndex {
-			if !options.TieredEvictionEnabled {
-				interimIndexEnable := options.EnableInterimSegmentIndex && !options.GrowingMmapEnabled && supportInterimIndexDataType
-				if interimIndexEnable {
-					segMemoryLoadingSize += uint64(float64(binlogSize) * options.TempSegmentIndexFactor)
-				}
-			}
-		}
-
-		if isVectorType {
-			if options.MmapVectorField {
-				if !options.TieredEvictionEnabled {
-					segDiskLoadingSize += binlogSize
-				}
-			} else {
-				if !options.TieredEvictionEnabled {
-					segMemoryLoadingSize += binlogSize
-				}
-			}
-			continue
-		}
-
-		// timestamp field double in InsertRecord & TimestampIndex
-		if containsTimestampField {
-			timestampSize := lo.SumBy(fieldBinlog.GetBinlogs(), func(binlog *datapb.Binlog) int64 {
-				return binlog.GetEntriesNum() * 4
-			})
-			segMemoryLoadingSize += 2 * uint64(timestampSize)
-		}
-
-		if !mmapEnabled {
-			if !options.TieredEvictionEnabled {
-				segMemoryLoadingSize += binlogSize
-				if doubleMomoryDataField {
-					segMemoryLoadingSize += binlogSize
-				}
-			}
-		} else {
-			if !options.TieredEvictionEnabled {
-				segDiskLoadingSize += uint64(loadingFieldBinlogMemorySize(fieldBinlog))
-			}
-		}
+		memory, disk := estimateLoadingColumn(ctx, schemaHelper, fieldBinlog, fieldIDs, indexedFields, options)
+		segMemoryLoadingSize += memory
+		segDiskLoadingSize += disk
 	}
 
 	// PART 2.5: external segment adjustments
@@ -612,6 +526,66 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 		DiskBytes:           segDiskLoadingSize,
 		FieldGPUMemoryBytes: fieldGPUMemorySize,
 	}, nil
+}
+
+func loadingColumnFields(log *datapb.FieldBinlog) []int64 {
+	if fields := log.GetChildFields(); len(fields) != 0 {
+		return fields
+	}
+	// Legacy split binlogs have no child field list.
+	return []int64{log.GetFieldID()}
+}
+
+// estimateLoadingColumn prices one physical read. Load decides whether to skip
+// it from index metadata, while Reopen uses the actions selected by Segcore.
+func estimateLoadingColumn(ctx context.Context, schema *typeutil.SchemaHelper, log *datapb.FieldBinlog, fields []int64, indexedFields map[int64]struct{}, options SegmentLoadingEstimateOptions) (memory, disk uint64) {
+	size := uint64(loadingFieldBinlogMemorySize(log))
+	var supportsInterim, hasTimestamp, doubleMemory bool
+	mmapEnabled, vectorsOnly, allIndexed := true, true, true
+	for _, id := range fields {
+		field, err := schema.GetFieldFromID(id)
+		if err != nil {
+			// Other fields in the same group can still be loaded.
+			mlog.Info(ctx, "skip binlog for dropped field", mlog.Int64("fieldID", id), mlog.String("name", schema.GetCollectionName()))
+			continue
+		}
+		if field == nil {
+			// Legacy storage V2 group without a schema mapping.
+			if options.TieredEvictionEnabled {
+				return 0, 0
+			}
+			return size, 0
+		}
+		if _, ok := indexedFields[id]; !ok {
+			allIndexed = false
+		}
+		supportsInterim = supportsInterim || supportInterimIndexDataTypeForLoading(field.GetDataType())
+		vectorsOnly = vectorsOnly && typeutil.IsVectorType(field.GetDataType())
+		mmapEnabled = mmapEnabled && isLoadingDataMmapEnabled(field, options)
+		hasTimestamp = hasTimestamp || field.GetFieldID() == common.TimeStampField
+		doubleMemory = doubleMemory || doubleMemoryDataType(field.GetDataType())
+	}
+	if vectorsOnly {
+		mmapEnabled = options.MmapVectorField
+	} else if hasTimestamp {
+		// InsertRecord and TimestampIndex each retain a timestamp copy.
+		for _, binlog := range log.GetBinlogs() {
+			memory += 2 * uint64(binlog.GetEntriesNum()*4)
+		}
+	}
+	if options.TieredEvictionEnabled {
+		return memory, 0
+	}
+	if !allIndexed && options.EnableInterimSegmentIndex && !options.GrowingMmapEnabled && supportsInterim {
+		memory += uint64(float64(size) * options.TempSegmentIndexFactor)
+	}
+	if mmapEnabled {
+		return memory, size
+	}
+	if doubleMemory {
+		memory += size
+	}
+	return memory + size, 0
 }
 
 func (options SegmentFinalEstimateOptions) normalized() SegmentFinalEstimateOptions {
