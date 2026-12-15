@@ -277,6 +277,20 @@ TEST_F(SegmentResourceEstimatorTest, JsonStatsDiffUsesCapturedMemoryMetadata) {
             EXPECT_EQ(estimate.profile.shared_overhead.memory_bytes, 0);
         }
     }
+    stats.set_memory_size(0);
+    SegmentLoadInfo encoded(info, layout);
+    auto action = encoded.ConvertJsonKeyStatsToLoadJsonKeyIndexInfo(
+        stats, FieldId(101), layout);
+    LoadDiff only_file;
+    only_file.json_stats_to_load.emplace(FieldId(101), action);
+    action->set_enable_mmap(false);
+    EXPECT_EQ(EstimateFixtureDiff(request, encoded, only_file, layout, 1, 1.5)
+                  .profile.added_usage.memory_bytes,
+              150);
+    action->set_enable_mmap(true);
+    EXPECT_EQ(EstimateFixtureDiff(request, encoded, only_file, layout, 1, 0.5)
+                  .profile.added_usage.disk_bytes,
+              100);
     LoadDiff unchanged;
     const auto retained =
         EstimateFixtureDiff(request, target, unchanged, layout);
@@ -340,6 +354,16 @@ TEST_F(SegmentResourceEstimatorTest, TextDiffChargesNewReaderAndElementBitmap) {
             EXPECT_EQ(estimate.non_evictable.memory_bytes, 0);
         }
     }
+    stats.set_memory_size(0);
+    stats.set_log_size(2048);
+    load->set_index_size(0);
+    load->set_enable_mmap(true);
+    diff.text_indexes_to_load[FieldId(102)] =
+        PreparedTextIndexLoad::Prepare(load);
+    SegmentLoadInfo encoded(proto, layout);
+    EXPECT_GE(EstimateFixtureDiff(request, encoded, diff, layout, 0.5)
+                  .profile.added_usage.disk_bytes,
+              2048);
 }
 
 TEST_F(SegmentResourceEstimatorTest, DiffSkipsOnlyLazyIndexSlots) {

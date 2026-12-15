@@ -158,6 +158,17 @@ func EstimateBytesPerRow(schema *schemapb.CollectionSchema, info *querypb.Segmen
 	return int64(min(bytes/uint64(info.GetNumOfRows()), uint64(math.MaxInt64)))
 }
 
+func artifactBytes(memory, encoded int64, expansion float64, mmap bool) uint64 {
+	if memory == 0 {
+		memory = encoded
+	}
+	size := uint64(math.Ceil(float64(memory) * expansion))
+	if mmap && encoded > 0 {
+		return max(size, uint64(encoded))
+	}
+	return size
+}
+
 func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, options SegmentFinalEstimateOptions, runner Runner) (SegmentResourceUsage, error) {
 	options = options.normalized()
 	core, err := estimateCoreResources(ctx, []*schemapb.CollectionSchema{schema}, []*querypb.SegmentLoadInfo{loadInfo}, options.MmapVectorField, options.MmapScalarField, options.PreferFieldDataWhenIndexHasRawData, runner)
@@ -169,29 +180,29 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 	evictable := SegmentResourceUsage{MemoryBytes: estimate.GetFinalMemoryBytes(), DiskBytes: estimate.GetFinalDiskBytes()}
 	inevictable.MemoryBytes = addPreparedLoadBytes(inevictable.MemoryBytes, estimateDeltaBytes(schema, loadInfo, options.DeltaDataExpansionFactor, 1))
 	for _, fieldBinlog := range loadInfo.GetStatslogs() {
-		inevictable.MemoryBytes += uint64(fieldBinlogMemorySize(fieldBinlog))
+		inevictable.MemoryBytes = addPreparedLoadBytes(inevictable.MemoryBytes, uint64(fieldBinlogMemorySize(fieldBinlog)))
 	}
 	for _, stats := range loadInfo.GetJsonKeyStatsLogs() {
-		size := uint64(math.Ceil(float64(stats.GetMemorySize()) * options.JSONKeyStatsExpansionFactor))
+		size := artifactBytes(stats.GetMemorySize(), stats.GetLogSize(), options.JSONKeyStatsExpansionFactor, options.MmapJSONStats)
 		if options.MmapJSONStats {
-			evictable.DiskBytes += size
+			evictable.DiskBytes = addPreparedLoadBytes(evictable.DiskBytes, size)
 		} else {
-			evictable.MemoryBytes += size
+			evictable.MemoryBytes = addPreparedLoadBytes(evictable.MemoryBytes, size)
 		}
 	}
 	validityBitmapBytes := estimateTantivyValidityBitmapBytes(loadInfo.GetNumOfRows())
 	for _, stats := range loadInfo.GetTextStatsLogs() {
-		indexFileBytes := uint64(math.Ceil(float64(stats.GetMemorySize()) * options.TextIndexExpansionFactor))
-		evictable.MemoryBytes += validityBitmapBytes
+		indexFileBytes := artifactBytes(stats.GetMemorySize(), stats.GetLogSize(), options.TextIndexExpansionFactor, options.MmapScalarField)
+		evictable.MemoryBytes = addPreparedLoadBytes(evictable.MemoryBytes, validityBitmapBytes)
 		if options.MmapScalarField {
-			evictable.DiskBytes += indexFileBytes
+			evictable.DiskBytes = addPreparedLoadBytes(evictable.DiskBytes, indexFileBytes)
 		} else {
-			evictable.MemoryBytes += indexFileBytes
+			evictable.MemoryBytes = addPreparedLoadBytes(evictable.MemoryBytes, indexFileBytes)
 		}
 	}
 	return SegmentResourceUsage{
-		MemoryBytes: inevictable.MemoryBytes + applyTieredRatio(evictable.MemoryBytes, options.TieredEvictionEnabled, options.TieredEvictableMemoryCacheRatio),
-		DiskBytes:   inevictable.DiskBytes + applyTieredRatio(evictable.DiskBytes, options.TieredEvictionEnabled, options.TieredEvictableDiskCacheRatio),
+		MemoryBytes: addPreparedLoadBytes(inevictable.MemoryBytes, applyTieredRatio(evictable.MemoryBytes, options.TieredEvictionEnabled, options.TieredEvictableMemoryCacheRatio)),
+		DiskBytes:   addPreparedLoadBytes(inevictable.DiskBytes, applyTieredRatio(evictable.DiskBytes, options.TieredEvictionEnabled, options.TieredEvictableDiskCacheRatio)),
 	}, nil
 }
 

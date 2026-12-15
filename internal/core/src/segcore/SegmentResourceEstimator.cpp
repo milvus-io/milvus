@@ -126,6 +126,14 @@ AddIndexCosts(LoadDiffResourceEstimate& estimate,
 }
 
 // Preserve the JSON expansion policy using metadata captured with the plan.
+uint64_t
+ArtifactBytes(int64_t memory, int64_t encoded, double expansion, bool mmap) {
+    const auto disk = Nonnegative(encoded);
+    const auto bytes =
+        ExpandBytes(memory ? Nonnegative(memory) : disk, expansion);
+    return mmap ? std::max(bytes, disk) : bytes;
+}
+
 void
 EstimateJsonStatsActions(const SegmentLoadInfo& target,
                          const LoadDiff& diff,
@@ -135,8 +143,10 @@ EstimateJsonStatsActions(const SegmentLoadInfo& target,
          {&diff.json_stats_to_load, &diff.json_stats_to_replace}) {
         for (const auto& [id, load] : *actions) {
             const auto& stats = target.GetJsonKeyStatsLogs().at(id.get());
-            const auto bytes =
-                ExpandBytes(Nonnegative(stats.memory_size()), expansion);
+            const auto bytes = ArtifactBytes(stats.memory_size(),
+                                             load->stats_size(),
+                                             expansion,
+                                             load->enable_mmap());
             LoadResourceRequest cost{};
             if (load->enable_mmap()) {
                 cost.final_disk_cost = cost.max_disk_cost = bytes;
@@ -154,7 +164,7 @@ EstimateTextIndexActions(const google::protobuf::RepeatedPtrField<
                          const proto::cgo::SegmentLoadResources& loading,
                          bool scalar_mmap,
                          bool vector_mmap,
-                         int64_t rows,
+                         const SegmentLoadInfo& target,
                          const LoadDiff& diff,
                          const SealedFieldLayout& fields,
                          double expansion,
@@ -163,6 +173,7 @@ EstimateTextIndexActions(const google::protobuf::RepeatedPtrField<
         diff.text_indexes_to_create.empty()) {
         return;
     }
+    const auto rows = target.GetNumOfRows();
     Nonnegative(rows);
     const std::map<std::string, std::string> legacy_params{
         {index::INDEX_TYPE, index::INVERTED_INDEX_TYPE}};
@@ -174,12 +185,16 @@ EstimateTextIndexActions(const google::protobuf::RepeatedPtrField<
             continue;
         }
         const auto& info = action.info;
+        const auto* stats = target.GetTextStatsLog(id.get());
         const bool packed =
             info->files_size() == 1 && info->files(0).ends_with(".v3");
         const auto cost = index::ScalarIndexLoadResource(
             DataType::VARCHAR,
             IndexVersion(0),
-            ExpandBytes(Nonnegative(info->index_size()), expansion),
+            ArtifactBytes(info->index_size(),
+                          stats ? stats->log_size() : 0,
+                          expansion,
+                          info->enable_mmap()),
             packed ? packed_params : legacy_params,
             info->enable_mmap(),
             TextDocumentCount(fields[id], rows));
@@ -1794,7 +1809,7 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
                              input,
                              scalar_mmap,
                              vector_mmap,
-                             target.GetNumOfRows(),
+                             target,
                              diff,
                              *fields,
                              options.text_index_expansion,

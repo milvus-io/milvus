@@ -295,6 +295,17 @@ func TestEstimateSegmentFinalResourceAllowsZeroTieredRatio(t *testing.T) {
 	require.Zero(t, usage.DiskBytes)
 }
 
+func TestEstimateFinalArtifactsWithoutDecodedSize(t *testing.T) {
+	info := &querypb.SegmentLoadInfo{
+		TextStatsLogs:    map[int64]*datapb.TextIndexStats{100: {LogSize: 80}},
+		JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{101: {LogSize: 100}},
+	}
+	usage, err := EstimateSegmentFinalResource(t.Context(), &schemapb.CollectionSchema{}, info, SegmentFinalEstimateOptions{MmapJSONStats: true, JSONKeyStatsExpansionFactor: 0.5, TextIndexExpansionFactor: 2}, nil)
+	require.NoError(t, err)
+	require.EqualValues(t, 100, usage.DiskBytes)
+	require.EqualValues(t, 160, usage.MemoryBytes)
+}
+
 func TestEstimateFinalMixedManifestDeltas(t *testing.T) {
 	info := &querypb.SegmentLoadInfo{
 		StorageVersion: 3, ManifestPath: "manifest",
