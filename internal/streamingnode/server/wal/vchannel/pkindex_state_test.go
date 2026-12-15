@@ -305,13 +305,11 @@ func TestPKIndexStateUpsertAndRestoreSnapshot(t *testing.T) {
 
 	t.Run("upsert marks vchannel written", func(t *testing.T) {
 		manager := newPKStateManager(t, nil)
-		upsert := message.NewUpsertMessageBuilderV2().
-			WithHeader(&message.UpsertMessageHeader{CollectionId: pkStateCollectionID}).
+		upsert := pkStateImmutable(message.NewUpsertMessageBuilderV2().
+			WithHeader(&message.UpsertMessageHeader{CollectionId: 1}).
 			WithBody(&message.UpsertMessageBody{}).
 			WithVChannel(pkStateVChannel).
-			MustBuildMutable().
-			WithTimeTick(3).
-			IntoImmutableMessage(walimplstest.NewTestMessageID(3))
+			MustBuildMutable(), 3)
 		observePKState(t, manager, pkStateCreateCollection(t, 1), upsert, pkStateCreateIndex(5, pk))
 		requirePKState(t, manager, written, nil)
 	})

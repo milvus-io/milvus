@@ -33,8 +33,8 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
-	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
+	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -126,6 +126,18 @@ func (a *pkIndexAdapter) Acquire(ctx context.Context, msg message.MutableMessage
 	}
 	target, ok, err := a.lookup.Lookup(msg.VChannel())
 	if err != nil {
+		var waitErr pkIndexWaitError
+		if errors.As(err, &waitErr) {
+			return ctx, nil, &redo.WaitRequiredError{
+				Wait: func(wctx context.Context) error {
+					werr := waitErr.Wait(wctx)
+					if errors.Is(werr, engine.ErrClosed) {
+						return nil
+					}
+					return werr
+				},
+			}
+		}
 		if errors.Is(err, pkindex.ErrUnavailable) {
 			return ctx, nil, status.NewInner("primary key index unavailable on vchannel %s: %v", msg.VChannel(), err)
 		}
@@ -223,11 +235,22 @@ func (a *pkIndexAdapter) Acquire(ctx context.Context, msg message.MutableMessage
 	return context.WithValue(ctx, pkIndexAttemptKey{}, attempt), release, nil
 }
 
-// pkIndexCollectionOpener is an optional extension of interceptors.PKIndexLookup
-// implemented by the WAL opener adapter to open a newly created collection's
-// index synchronously while holding the vchannel exclusive lock.
-type pkIndexCollectionOpener interface {
-	OpenCollection(ctx context.Context, vchannel string, collectionID int64, pkDataType schemapb.DataType) error
+// pkIndexWaitError is an optional error returned by interceptors.PKIndexLookup
+// when a PRIMARY_KEY CreateIndex is awaiting observe. Acquire converts it into
+// *redo.WaitRequiredError so the write waits outside the WAL lock.
+type pkIndexWaitError interface {
+	error
+	Wait(ctx context.Context) error
+}
+
+// pkIndexDDLHandler is an optional extension of interceptors.PKIndexLookup
+// implemented by the WAL opener adapter to handle PRIMARY_KEY index DDL
+// messages under the vchannel exclusive lock.
+type pkIndexDDLHandler interface {
+	BeforeCreateIndex(vchannel string) streamingpb.VChannelWriteHistory
+	OnCreateIndexAppended(ctx context.Context, vchannel string, collectionID, indexID int64, pkDataType schemapb.DataType, tt uint64, everWritten streamingpb.VChannelWriteHistory)
+	OnCreateIndexPending(vchannel string, tt uint64)
+	OnDropIndexAppended(vchannel string, indexIDs []int64)
 }
 
 // pkIndexCorruptionReporter is an optional extension of interceptors.PKIndexLookup
@@ -238,32 +261,61 @@ type pkIndexCorruptionReporter interface {
 	ReportCorrupted(vchannel string, err error)
 }
 
-// onCreateCollection opens the primary key index of a newly created collection
-// after CreateCollection append succeeds (still under the vchannel exclusive
-// lock), so subsequent writes see the index before RecoveryStorage observes the
-// CreateCollection message.
-//
-// TODO: switch enabling from CreateCollection to CreateIndex(PRIMARY_KEY) when
-// M1/M11 lands.
-func (a *pkIndexAdapter) onCreateCollection(ctx context.Context, vchannel string, collectionID int64, schema *schemapb.CollectionSchema) {
-	if a == nil || schema == nil {
+func (a *pkIndexAdapter) beforeCreateIndex(vchannel string) streamingpb.VChannelWriteHistory {
+	if a == nil {
+		return streamingpb.VChannelWriteHistory_VCHANNEL_WRITE_HISTORY_UNKNOWN
+	}
+	if h, ok := a.lookup.(pkIndexDDLHandler); ok {
+		return h.BeforeCreateIndex(vchannel)
+	}
+	return streamingpb.VChannelWriteHistory_VCHANNEL_WRITE_HISTORY_UNKNOWN
+}
+
+func (a *pkIndexAdapter) onCreateIndexAppended(
+	ctx context.Context,
+	vchannel string,
+	collectionID, indexID, fieldID int64,
+	schema *schemapb.CollectionSchema,
+	tt uint64,
+	everWritten streamingpb.VChannelWriteHistory,
+) {
+	if a == nil {
 		return
 	}
-	opener, ok := a.lookup.(pkIndexCollectionOpener)
+	h, ok := a.lookup.(pkIndexDDLHandler)
 	if !ok {
 		return
 	}
-	pkField, err := typeutil.GetPrimaryFieldSchema(schema)
-	if err != nil || pkField.GetAutoID() {
+	dt := schemapb.DataType_None
+	if schema != nil {
+		pkField := typeutil.GetField(schema, fieldID)
+		if pkField == nil {
+			pkField, _ = typeutil.GetPrimaryFieldSchema(schema)
+		}
+		if pkField != nil && !pkField.GetAutoID() {
+			if d := pkField.GetDataType(); d == schemapb.DataType_Int64 || d == schemapb.DataType_VarChar {
+				dt = d
+			}
+		}
+	}
+	h.OnCreateIndexAppended(ctx, vchannel, collectionID, indexID, dt, tt, everWritten)
+}
+
+func (a *pkIndexAdapter) onCreateIndexPending(vchannel string, tt uint64) {
+	if a == nil {
 		return
 	}
-	dt := pkField.GetDataType()
-	if dt != schemapb.DataType_Int64 && dt != schemapb.DataType_VarChar {
+	if h, ok := a.lookup.(pkIndexDDLHandler); ok {
+		h.OnCreateIndexPending(vchannel, tt)
+	}
+}
+
+func (a *pkIndexAdapter) onDropIndexAppended(vchannel string, indexIDs []int64) {
+	if a == nil {
 		return
 	}
-	if err := opener.OpenCollection(ctx, vchannel, collectionID, dt); err != nil {
-		mlog.Error(ctx, "failed to open primary key index on CreateCollection",
-			mlog.FieldVChannel(vchannel), mlog.FieldCollectionID(collectionID), mlog.Err(err))
+	if h, ok := a.lookup.(pkIndexDDLHandler); ok {
+		h.OnDropIndexAppended(vchannel, indexIDs)
 	}
 }
 
