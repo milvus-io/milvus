@@ -10,6 +10,7 @@ import (
 
 	"github.com/bytedance/mockey"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/types/known/anypb"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/messageack"
@@ -62,7 +63,7 @@ func TestBroadcastAckIndependentLanesDoNotOccupyNodeWorker(t *testing.T) {
 	m := newBroadcastAckModule(moduleapi.Runtime{Scheduler: scheduler})
 	release := make(chan struct{})
 	events := make(chan uint64, 4)
-	m.ack = func(ctx context.Context, msg message.ImmutableMessage) error {
+	m.ack = func(ctx context.Context, msg message.ImmutableMessage, _ *anypb.Any) error {
 		events <- msg.TimeTick()
 		if msg.TimeTick() == 10 {
 			select {
@@ -75,13 +76,13 @@ func TestBroadcastAckIndependentLanesDoNotOccupyNodeWorker(t *testing.T) {
 	}
 	t.Cleanup(m.Close)
 	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
-	m.Accept(tracker.Track(ackLaneMessage(t, "p_1v0", 10)))
+	m.Accept(tracker.Track(ackLaneMessage(t, "p_1v0", 10)), nil)
 	require.EqualValues(t, 10, awaitAckEvent(t, events))
 	// Same shard waits; the control copy and another shard can proceed even
 	// when the first shard's RPC is blocked. The physical WAL order is data first.
-	m.Accept(tracker.Track(ackLaneMessage(t, "p_1v0", 20)))
-	m.Accept(tracker.Track(ackLaneMessage(t, funcutil.GetControlChannel("p"), 30)))
-	m.Accept(tracker.Track(ackLaneMessage(t, "p_2v0", 40)))
+	m.Accept(tracker.Track(ackLaneMessage(t, "p_1v0", 20)), nil)
+	m.Accept(tracker.Track(ackLaneMessage(t, funcutil.GetControlChannel("p"), 30)), nil)
+	m.Accept(tracker.Track(ackLaneMessage(t, "p_2v0", 40)), nil)
 	got := []uint64{awaitAckEvent(t, events), awaitAckEvent(t, events)}
 	require.ElementsMatch(t, []uint64{30, 40}, got)
 	ran := make(chan struct{})
@@ -107,19 +108,19 @@ func TestBroadcastAckOwnerReadinessPoisonAndClose(t *testing.T) {
 			m := newBroadcastAckModule(moduleapi.Runtime{FlushBarrier: b})
 			t.Cleanup(m.Close)
 			events := make(chan uint64, 3)
-			m.ack = func(_ context.Context, msg message.ImmutableMessage) error { events <- msg.TimeTick(); return nil }
+			m.ack = func(_ context.Context, msg message.ImmutableMessage, _ *anypb.Any) error { events <- msg.TimeTick(); return nil }
 			tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
 			b.BlockAfter("v1", 10, 10)
 			owner := tracker.Track(ackLaneMessage(t, "v1", 10, message.OptBuildBroadcastAckBarrier()))
 			consumer := owner.Clone()
-			m.Accept(owner)
-			m.Accept(tracker.Track(ackLaneMessage(t, "v1", 20)))
-			m.Accept(tracker.Track(ackLaneMessage(t, "v2", 30)))
+			m.Accept(owner, nil)
+			m.Accept(tracker.Track(ackLaneMessage(t, "v1", 20)), nil)
+			m.Accept(tracker.Track(ackLaneMessage(t, "v2", 30)), nil)
 			require.EqualValues(t, 30, awaitAckEvent(t, events))
 			require.Zero(t, tracker.CompletedPoint().TimeTick)
 			if poison {
 				consumer.PoisonedRelease()
-				m.Accept(tracker.Track(ackLaneMessage(t, "v2", 40)))
+				m.Accept(tracker.Track(ackLaneMessage(t, "v2", 40)), nil)
 				require.EqualValues(t, 40, awaitAckEvent(t, events))
 				require.False(t, b.Allows("v1", 11))
 				require.True(t, b.Allows("v2", 40))
@@ -138,7 +139,7 @@ func TestBroadcastAckOwnerReadinessPoisonAndClose(t *testing.T) {
 	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
 	owner := tracker.Track(ackLaneMessage(t, "v1", 10))
 	consumer := owner.Clone()
-	m.Accept(owner)
+	m.Accept(owner, nil)
 	m.Close()
 	consumer.Release()
 	require.Zero(t, tracker.CompletedPoint().TimeTick)
@@ -151,7 +152,7 @@ func TestBroadcastAckRetryRetainsBarrierAndCancels(t *testing.T) {
 	events := make(chan uint64, 4)
 	release := make(chan struct{})
 	var attempts atomic.Int32
-	m.ack = func(ctx context.Context, msg message.ImmutableMessage) error {
+	m.ack = func(ctx context.Context, msg message.ImmutableMessage, _ *anypb.Any) error {
 		events <- msg.TimeTick()
 		if attempts.Add(1) == 1 {
 			return merr.ErrServiceNotReady
@@ -165,7 +166,7 @@ func TestBroadcastAckRetryRetainsBarrierAndCancels(t *testing.T) {
 	}
 	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
 	m.runtime.FlushBarrier.BlockAfter("v1", 10, 10)
-	m.Accept(tracker.Track(ackLaneMessage(t, "v1", 10, message.OptBuildBroadcastAckBarrier())))
+	m.Accept(tracker.Track(ackLaneMessage(t, "v1", 10, message.OptBuildBroadcastAckBarrier())), nil)
 	awaitAckEvent(t, events)
 	awaitAckEvent(t, events)
 	require.False(t, m.runtime.FlushBarrier.Allows("v1", 11))
@@ -177,13 +178,13 @@ func TestBroadcastAckRetryRetainsBarrierAndCancels(t *testing.T) {
 	// An unfinished call canceled at close must not acknowledge or release its fence.
 	m.Close()
 	m = newBroadcastAckModule(moduleapi.Runtime{FlushBarrier: &moduleapi.FlushBarrier{}})
-	m.ack = func(ctx context.Context, _ message.ImmutableMessage) error {
+	m.ack = func(ctx context.Context, _ message.ImmutableMessage, _ *anypb.Any) error {
 		events <- 20
 		<-ctx.Done()
 		return nil // A late success must leave the canceled task for replay.
 	}
 	m.runtime.FlushBarrier.BlockAfter("v1", 20, 20)
-	m.Accept(tracker.Track(ackLaneMessage(t, "v1", 20, message.OptBuildBroadcastAckBarrier())))
+	m.Accept(tracker.Track(ackLaneMessage(t, "v1", 20, message.OptBuildBroadcastAckBarrier())), nil)
 	awaitAckEvent(t, events)
 	m.Close()
 	require.False(t, m.runtime.FlushBarrier.Allows("v1", 21))
@@ -222,10 +223,10 @@ func TestBroadcastAckLegacyImport(t *testing.T) {
 	m := newBroadcastAckModule(moduleapi.Runtime{})
 	t.Cleanup(m.Close)
 	m.retryDelay = time.Millisecond
-	m.ack = func(context.Context, message.ImmutableMessage) error { return nil }
+	m.ack = func(context.Context, message.ImmutableMessage, *anypb.Any) error { return nil }
 	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
 	msg := newBroadcastAckMessageWith(t, message.NewCommitImportMessageBuilderV2().WithHeader(&message.CommitImportMessageHeader{JobId: 42}).WithBody(&message.CommitImportMessageBody{}).WithBroadcast([]string{"v1"}), 1, 100)
-	m.Accept(tracker.Track(msg))
+	m.Accept(tracker.Track(msg), nil)
 	require.Eventually(t, func() bool { return tracker.CompletedPoint().TimeTick == 100 }, time.Second, time.Millisecond)
 	require.EqualValues(t, 2, calls.Load())
 	for _, tc := range []struct {
@@ -243,7 +244,7 @@ func TestBroadcastAckNonBroadcast(t *testing.T) {
 	defer m.Close()
 	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
 	msg := message.CreateTestTimeTickSyncMessage(t, 1, 20, walimplstest.NewTestMessageID(10)).IntoImmutableMessage(walimplstest.NewTestMessageID(11))
-	m.Accept(tracker.Track(msg))
+	m.Accept(tracker.Track(msg), nil)
 	require.EqualValues(t, 20, tracker.CompletedPoint().TimeTick)
 }
 
@@ -251,7 +252,7 @@ func TestDropThenEmptyManualFlushPreservesShardOrderAcrossRename(t *testing.T) {
 	m := newBroadcastAckModule(moduleapi.Runtime{})
 	t.Cleanup(m.Close)
 	events := make(chan uint64, 3)
-	m.ack = func(_ context.Context, msg message.ImmutableMessage) error { events <- msg.TimeTick(); return nil }
+	m.ack = func(_ context.Context, msg message.ImmutableMessage, _ *anypb.Any) error { events <- msg.TimeTick(); return nil }
 	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
 	drop := newBroadcastAckMessageWith(t, message.NewDropCollectionMessageBuilderV1().
 		WithHeader(&message.DropCollectionMessageHeader{CollectionId: 1}).WithBody(&msgpb.DropCollectionRequest{}).
@@ -261,10 +262,10 @@ func TestDropThenEmptyManualFlushPreservesShardOrderAcrossRename(t *testing.T) {
 		WithBroadcast([]string{"v1"}, message.OptBuildBroadcastAckSyncUp()), 2, 20, message.NewExclusiveCollectionNameResourceKey("db", "new"))
 	owner := tracker.Track(drop)
 	consumer := owner.Clone()
-	m.Accept(owner)
-	m.Accept(tracker.Track(flush))
+	m.Accept(owner, nil)
+	m.Accept(tracker.Track(flush), nil)
 	// An independent ACK proves the dispatcher has examined the blocked flush.
-	m.Accept(tracker.Track(ackLaneMessage(t, "v2", 30)))
+	m.Accept(tracker.Track(ackLaneMessage(t, "v2", 30)), nil)
 	require.EqualValues(t, 30, awaitAckEvent(t, events))
 	consumer.Release()
 	require.EqualValues(t, 10, awaitAckEvent(t, events))
@@ -276,19 +277,19 @@ func TestPChannelAckOrdersControlAndBusinessLanes(t *testing.T) {
 	m := newBroadcastAckModule(moduleapi.Runtime{FlushBarrier: barrier})
 	t.Cleanup(m.Close)
 	events := make(chan uint64, 4)
-	m.ack = func(_ context.Context, msg message.ImmutableMessage) error { events <- msg.TimeTick(); return nil }
+	m.ack = func(_ context.Context, msg message.ImmutableMessage, _ *anypb.Any) error { events <- msg.TimeTick(); return nil }
 	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
 	control := funcutil.GetControlChannel("p")
 	first := tracker.Track(ackLaneMessage(t, control, 10))
 	predecessor := first.Clone()
-	m.Accept(first)
+	m.Accept(first, nil)
 	wide := newBroadcastAckMessageWith(t, message.NewFlushAllMessageBuilderV2().
 		WithHeader(&message.FlushAllMessageHeader{}).WithBody(&message.FlushAllMessageBody{}).
 		WithClusterLevelBroadcast(message.ClusterChannels{Channels: []string{"p"}, ControlChannel: control}, message.OptBuildBroadcastAckBarrier()), 2, 20)
 	barrier.BlockPChannelAfter(20, 20)
-	m.Accept(tracker.Track(wide))
-	m.Accept(tracker.Track(ackLaneMessage(t, "p_1v0", 30)))
-	m.Accept(tracker.Track(ackLaneMessage(t, control, 40)))
+	m.Accept(tracker.Track(wide), nil)
+	m.Accept(tracker.Track(ackLaneMessage(t, "p_1v0", 30)), nil)
+	m.Accept(tracker.Track(ackLaneMessage(t, control, 40)), nil)
 	m.dispatchReadyTasks()
 	require.Empty(t, events)
 	require.False(t, barrier.Allows("p_1v0", 30))
@@ -309,7 +310,7 @@ func TestForcePromoteWaitsForReplicatedDDLAndOrdersLaterAcks(t *testing.T) {
 		events := make(chan uint64, 3)
 		promoted := make(chan struct{})
 		var attempts atomic.Int32
-		m.ack = func(ctx context.Context, msg message.ImmutableMessage) error {
+		m.ack = func(ctx context.Context, msg message.ImmutableMessage, _ *anypb.Any) error {
 			if msg.TimeTick() == 10 && attempts.Add(1) == 1 {
 				return merr.ErrServiceNotReady
 			}
@@ -336,14 +337,14 @@ func TestForcePromoteWaitsForReplicatedDDLAndOrdersLaterAcks(t *testing.T) {
 			IntoImmutableMessage(walimplstest.NewTestMessageID(10))
 		owner := tracker.Track(ddl)
 		retained := owner.Clone()
-		m.Accept(owner)
+		m.Accept(owner, nil)
 
 		promote := newBroadcastAckMessageWith(t, message.NewAlterReplicateConfigMessageBuilderV2().
 			WithHeader(&message.AlterReplicateConfigMessageHeader{ForcePromote: true}).
 			WithBody(&message.AlterReplicateConfigMessageBody{}).
 			WithClusterLevelBroadcast(message.ClusterChannels{Channels: []string{"p"}, ControlChannel: funcutil.GetControlChannel("p")}, message.OptBuildBroadcastAckSyncUp()), 2, 20)
-		m.Accept(tracker.Track(promote))
-		m.Accept(tracker.Track(ackLaneMessage(t, "p_2v0", 30)))
+		m.Accept(tracker.Track(promote), nil)
+		m.Accept(tracker.Track(ackLaneMessage(t, "p_2v0", 30)), nil)
 		synctest.Wait()
 		require.Empty(t, events, "the standby has not seen the replicated DDL yet")
 		retained.Release()
@@ -374,7 +375,7 @@ func TestBroadcastAckStagedRetryOrder(t *testing.T) {
 		tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
 		calls := make(chan uint64, 8)
 		var attempts int
-		m.ack = func(_ context.Context, msg message.ImmutableMessage) error {
+		m.ack = func(_ context.Context, msg message.ImmutableMessage, _ *anypb.Any) error {
 			calls <- msg.TimeTick()
 			attempts++
 			switch attempts {
@@ -386,8 +387,8 @@ func TestBroadcastAckStagedRetryOrder(t *testing.T) {
 			return nil
 		}
 		barrier.BlockAfter("v1", 10, 10)
-		m.Accept(tracker.Track(ackLaneMessage(t, "v1", 10, message.OptBuildBroadcastAckBarrier())))
-		m.Accept(tracker.Track(ackLaneMessage(t, "v1", 20)))
+		m.Accept(tracker.Track(ackLaneMessage(t, "v1", 10, message.OptBuildBroadcastAckBarrier())), nil)
+		m.Accept(tracker.Track(ackLaneMessage(t, "v1", 20)), nil)
 		synctest.Wait()
 		require.Empty(t, calls)
 		require.False(t, barrier.Allows("v1", 20))
@@ -420,7 +421,7 @@ func TestBroadcastAckPersistenceDrain(t *testing.T) {
 				reply := make(chan struct{})
 				finish := sync.OnceFunc(func() { close(reply) })
 				defer finish()
-				m.ack = func(ctx context.Context, _ message.ImmutableMessage) error {
+				m.ack = func(ctx context.Context, _ message.ImmutableMessage, _ *anypb.Any) error {
 					calls <- ctx
 					<-reply
 					if outcome == "retry" {
@@ -429,7 +430,7 @@ func TestBroadcastAckPersistenceDrain(t *testing.T) {
 					return nil
 				}
 				barrier.BlockAfter("v1", 10, 10)
-				m.Accept(tracker.Track(ackLaneMessage(t, "v1", 10, message.OptBuildBroadcastAckBarrier())))
+				m.Accept(tracker.Track(ackLaneMessage(t, "v1", 10, message.OptBuildBroadcastAckBarrier())), nil)
 				synctest.Wait()
 				require.Len(t, calls, 1)
 				runCtx := <-calls
@@ -459,7 +460,7 @@ func TestBroadcastAckPersistenceDrain(t *testing.T) {
 				}
 
 				barrier.BlockAfter("v2", 20, 20)
-				m.Accept(tracker.Track(ackLaneMessage(t, "v2", 20, message.OptBuildBroadcastAckBarrier())))
+				m.Accept(tracker.Track(ackLaneMessage(t, "v2", 20, message.OptBuildBroadcastAckBarrier())), nil)
 				time.Sleep(time.Second)
 				synctest.Wait()
 				require.Empty(t, calls)

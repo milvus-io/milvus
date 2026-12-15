@@ -117,6 +117,7 @@ message AckedCheckpoint {
     common.MessageID message_id = 1;  // the message id that has been acked.
     common.MessageID last_confirmed_message_id = 2; // the last confirmed message id that has been acked.
     uint64 time_tick = 3; // the time tick of the message that has been acked.
+    google.protobuf.Any extra = 4; // the result that the consumer attached to the ack, unset if none.
     view.DataVersion ack_data_version = 5; // Local pinned version, committed with the ACK.
 }
 
@@ -158,6 +159,7 @@ message BroadcastAckRequest {
     uint64 broadcast_id = 1 [deprecated = true]; // broadcast id.
     string vchannel = 2 [deprecated = true];     // the vchannel that acked the message.
     common.ImmutableMessage message = 3;       // the message that to be acked.
+    google.protobuf.Any extra = 4;             // the result that the consumer attached to the ack, unset if none.
 }
 
 message BroadcastAckResponse {
@@ -873,11 +875,28 @@ message VChannelMeta {
     int64 recovery_version = 8;
 }
 
+// VChannelWriteHistory tells whether rows were ever written to a vchannel
+// since its collection was created or last truncated.
+enum VChannelWriteHistory {
+    VCHANNEL_WRITE_HISTORY_UNKNOWN = 0; // vchannel created before this field existed; treated as written.
+    VCHANNEL_WRITE_HISTORY_NEVER = 1;
+    VCHANNEL_WRITE_HISTORY_WRITTEN = 2; // stays WRITTEN even if all rows are deleted later.
+}
+
+// PKIndexOfVChannel is the primary key index that is enabled on a vchannel.
+message PKIndexOfVChannel {
+    int64 index_id = 1;
+    int64 field_id = 2;
+    uint64 checkpoint_time_tick = 3; // The timetick of the CreateIndex that enabled the index. The replay does not apply the messages at or before it to the index.
+}
+
 // CollectionInfoOfVChannel is the collection info in vchannel.
 message CollectionInfoOfVChannel {
     int64 collection_id = 1; // collection id.
     repeated PartitionInfoOfVChannel partitions  = 2; // partitions.
     repeated CollectionSchemaOfVChannel schemas = 3; // The schemas of the vchannel.
+    VChannelWriteHistory ever_written = 4; // whether rows were ever written since the collection was created or last truncated.
+    PKIndexOfVChannel pk_index = 5; // the enabled primary key index, unset means not enabled.
 }
 
 // CollectionSchemaOfVChannel is the collection schema in vchannel.

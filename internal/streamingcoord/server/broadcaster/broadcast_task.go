@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
@@ -187,6 +188,7 @@ func (b *broadcastTask) broadcastResult() (message.BroadcastMutableMessage, map[
 			LastConfirmedMessageID: message.MustUnmarshalMessageID(cp.LastConfirmedMessageId),
 			TimeTick:               cp.TimeTick,
 			AckDataVersion:         proto.CloneOf(cp.AckDataVersion),
+			Extra:                  cp.GetExtra(),
 		}
 	}
 	return b.msg, result, true
@@ -417,19 +419,20 @@ func (b *broadcastTask) getImmutableMessageFromVChannel(vchannel string, result 
 }
 
 // Ack acknowledges the message at the specified vchannel.
-func (b *broadcastTask) Ack(ctx context.Context, msgs message.ImmutableMessage) (err error) {
+func (b *broadcastTask) Ack(ctx context.Context, msg message.ImmutableMessage, extra *anypb.Any) (err error) {
 	callback, err := registry.ResolveMessageAckOnceCallback(ctx, b.messageTypeWithVersion)
 	if err != nil {
 		return err
 	}
 
-	return b.ack(ctx, callback, msgs)
+	return b.ack(ctx, callback, ackedMessage{msg: msg, extra: extra})
 }
 
 // prepareAckOnce serializes duplicate attempts per shard, without holding the
 // Task mutex during business IO. CChannel can establish order while a shard is
 // waiting for other work on the coordinator.
-func (b *broadcastTask) prepareAckOnce(ctx context.Context, callback registry.ResolvedMessageAckOnceCallback, msg message.ImmutableMessage) error {
+func (b *broadcastTask) prepareAckOnce(ctx context.Context, callback registry.ResolvedMessageAckOnceCallback, ack ackedMessage) error {
+	msg := ack.msg
 	channel := msg.VChannel()
 	for {
 		b.mu.Lock()
@@ -478,7 +481,7 @@ func (b *broadcastTask) prepareAckOnce(ctx context.Context, callback registry.Re
 				b.holdDataViewRef(channel, ref)
 			}
 			// Install this attempt's own position before waking duplicates.
-			b.copyAndSetAckedCheckpoints(msg)
+			b.copyAndSetAckedCheckpoints(ack)
 		}
 		delete(b.ackOnceInFlight, channel)
 		close(done)
@@ -487,14 +490,20 @@ func (b *broadcastTask) prepareAckOnce(ctx context.Context, callback registry.Re
 	}
 }
 
-func (b *broadcastTask) ack(ctx context.Context, callback registry.ResolvedMessageAckOnceCallback, msgs ...message.ImmutableMessage) (err error) {
+func (b *broadcastTask) ack(ctx context.Context, callback registry.ResolvedMessageAckOnceCallback, acks ...ackedMessage) (err error) {
 	b.mu.Lock()
 	if callback == nil && !b.hasDataViewBarrier() {
-		b.copyAndSetAckedCheckpoints(msgs...)
+		b.copyAndSetAckedCheckpoints(acks...)
 	} else {
 		b.mu.Unlock()
+		msgs := make([]message.ImmutableMessage, 0, len(acks))
+		ackByVChannel := make(map[string]ackedMessage, len(acks))
+		for _, a := range acks {
+			msgs = append(msgs, a.msg)
+			ackByVChannel[a.msg.VChannel()] = a
+		}
 		if err := registry.CallResolvedMessageAckOnceCallbacks(ctx, func(ctx context.Context, msg message.ImmutableMessage) error {
-			return b.prepareAckOnce(ctx, callback, msg)
+			return b.prepareAckOnce(ctx, callback, ackByVChannel[msg.VChannel()])
 		}, msgs...); err != nil {
 			return err
 		}
@@ -572,10 +581,18 @@ func (b *broadcastTask) BlockUntilAllAck(ctx context.Context) error {
 	}
 }
 
+// ackedMessage is one ack: the message on its vchannel and the result that
+// the consumer attached, nil when it attached none.
+type ackedMessage struct {
+	msg   message.ImmutableMessage
+	extra *anypb.Any
+}
+
 // copyAndSetAckedCheckpoints copies the task and set the acked checkpoints.
-func (b *broadcastTask) copyAndSetAckedCheckpoints(msgs ...message.ImmutableMessage) {
+func (b *broadcastTask) copyAndSetAckedCheckpoints(acks ...ackedMessage) {
 	task := proto.Clone(b.task).(*streamingpb.BroadcastTask)
-	for _, msg := range msgs {
+	for _, ack := range acks {
+		msg := ack.msg
 		vchannel := msg.VChannel()
 		idx := findIdxOfVChannel(vchannel, b.header().VChannels)
 		if idx < 0 {
@@ -598,6 +615,7 @@ func (b *broadcastTask) copyAndSetAckedCheckpoints(msgs ...message.ImmutableMess
 			MessageId:              msg.MessageID().IntoProto(),
 			LastConfirmedMessageId: msg.LastConfirmedMessageID().IntoProto(),
 			TimeTick:               msg.TimeTick(),
+			Extra:                  ack.extra,
 		}
 		if ref := b.dataViewRefs[vchannel]; ref != nil {
 			task.AckedCheckpoints[idx].AckDataVersion = ref.Version()
@@ -645,12 +663,12 @@ func (b *broadcastTask) FastAck(ctx context.Context, broadcastResult map[string]
 	// because we need to wait for the streamingnode to ack the message,
 	// however, if the message is already write into wal, the message is determined,
 	// so we can make a fast ack operation here to speed up the ack operation.
-	msgs := make([]message.ImmutableMessage, 0, len(broadcastResult))
+	acks := make([]ackedMessage, 0, len(broadcastResult))
 	for vchannel := range broadcastResult {
-		msgs = append(msgs, b.getImmutableMessageFromVChannel(vchannel, broadcastResult[vchannel]))
+		acks = append(acks, ackedMessage{msg: b.getImmutableMessageFromVChannel(vchannel, broadcastResult[vchannel])})
 	}
 	b.mu.Unlock()
-	return b.ack(ctx, callback, msgs...)
+	return b.ack(ctx, callback, acks...)
 }
 
 // canDropTombstone requires every local broadcast copy to be strictly behind

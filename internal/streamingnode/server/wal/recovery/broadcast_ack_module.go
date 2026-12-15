@@ -6,6 +6,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"google.golang.org/protobuf/types/known/anypb"
+
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/resource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
@@ -35,7 +37,7 @@ type broadcastAckModule struct {
 	ackTaskMu  sync.Mutex
 	ackTasks   []*broadcastAckTask
 	wakeup     chan struct{}
-	ack        func(context.Context, message.ImmutableMessage) error
+	ack        func(context.Context, message.ImmutableMessage, *anypb.Any) error
 }
 
 func newBroadcastAckModule(runtime moduleapi.Runtime) *broadcastAckModule {
@@ -46,8 +48,8 @@ func newBroadcastAckModule(runtime moduleapi.Runtime) *broadcastAckModule {
 		cancel:     cancel,
 		retryDelay: broadcastAckRetryInterval,
 		wakeup:     make(chan struct{}, 1),
-		ack: func(ctx context.Context, msg message.ImmutableMessage) error {
-			return streaming.WAL().Broadcast().Ack(ctx, msg)
+		ack: func(ctx context.Context, msg message.ImmutableMessage, extra *anypb.Any) error {
+			return streaming.WAL().Broadcast().Ack(ctx, msg, extra)
 		},
 	}
 	m.workerWG.Add(1)
@@ -57,6 +59,7 @@ func newBroadcastAckModule(runtime moduleapi.Runtime) *broadcastAckModule {
 
 func (m *broadcastAckModule) Accept(
 	owner message.OwnedImmutableMessage,
+	extra *anypb.Any,
 ) {
 	msg := owner.Message()
 	if msg.BroadcastHeader() == nil {
@@ -66,6 +69,7 @@ func (m *broadcastAckModule) Accept(
 	task := &broadcastAckTask{
 		module:       m,
 		owner:        owner,
+		extra:        extra,
 		vchannel:     msg.VChannel(),
 		pchannelWide: msg.IsPChannelLevel(),
 	}
@@ -189,6 +193,7 @@ func (m *broadcastAckModule) compactCompletedTasksLocked() {
 type broadcastAckTask struct {
 	module       *broadcastAckModule
 	owner        message.OwnedImmutableMessage
+	extra        *anypb.Any
 	vchannel     string
 	pchannelWide bool
 	exclusive    atomic.Bool
@@ -211,7 +216,7 @@ func (t *broadcastAckTask) execute(ctx context.Context) {
 		msg := t.owner.Message()
 		err := ackLegacyCommitImport(runCtx, msg)
 		if err == nil {
-			err = t.module.ack(runCtx, msg)
+			err = t.module.ack(runCtx, msg, t.extra)
 		}
 		if canceled := runCtx.Err(); canceled != nil {
 			return false, canceled

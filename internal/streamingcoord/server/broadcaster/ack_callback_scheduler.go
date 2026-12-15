@@ -14,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/registry"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -319,15 +320,7 @@ func (s *ackCallbackScheduler) executeAckCallback(bt *broadcastTask, g *lockGuar
 	logger.Debug(ctx, "all vchannels are acked")
 
 	msg, result := bt.BroadcastResult()
-	makeMap := make(map[string]*message.AppendResult, len(result))
-	for vchannel, result := range result {
-		makeMap[vchannel] = &message.AppendResult{
-			AckDataVersion:         result.AckDataVersion,
-			MessageID:              result.MessageID,
-			LastConfirmedMessageID: result.LastConfirmedMessageID,
-			TimeTick:               result.TimeTick,
-		}
-	}
+	makeMap := messageAppendResults(result)
 	// Lend only the reader to AckAll. DataView clones outside the task lock,
 	// and the RPC result never holds a reference to the view.
 	bt.mu.Lock()
@@ -413,4 +406,20 @@ func sortByControlChannelTimeTick(tasks []*broadcastTask) {
 		}
 		return tasks[i].Header().BroadcastID < tasks[j].Header().BroadcastID
 	})
+}
+
+// messageAppendResults converts the acked results of a broadcast task into
+// the results that the ack callback receives.
+func messageAppendResults(results map[string]*types.AppendResult) map[string]*message.AppendResult {
+	out := make(map[string]*message.AppendResult, len(results))
+	for vchannel, result := range results {
+		out[vchannel] = &message.AppendResult{
+			AckDataVersion:         result.AckDataVersion,
+			MessageID:              result.MessageID,
+			LastConfirmedMessageID: result.LastConfirmedMessageID,
+			TimeTick:               result.TimeTick,
+			Extra:                  result.Extra,
+		}
+	}
+	return out
 }
