@@ -17,7 +17,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -69,7 +68,7 @@ func (policy *L0CompactionPolicy) Trigger(ctx context.Context) (events map[Compa
 	policy.ActiveCollections.ClearMissCached(missCached...)
 
 	idleCollsSet := typeutil.NewUniqueSet(idleColls...)
-	activeL0Views, idleL0Views := []view.CompactionView{}, []view.CompactionView{}
+	candidates := make(map[int64][]*meta.SegmentInfo)
 	newTriggerID, err := policy.allocator.AllocID(ctx)
 	if err != nil {
 		mlog.Warn(ctx, "fail to allocate triggerID to trigger l0 compaction", mlog.Err(err))
@@ -93,23 +92,18 @@ func (policy *L0CompactionPolicy) Trigger(ctx context.Context) (events map[Compa
 		if len(segments) == 0 {
 			continue
 		}
-		labelViews, err := policy.groupL0Views(ctx, collID, segments, newTriggerID)
-		if err != nil {
-			return nil, err
-		}
-		if idleCollsSet.Contain(collID) {
-			idleL0Views = append(idleL0Views, labelViews...)
-		} else {
-			activeL0Views = append(activeL0Views, labelViews...)
-		}
+		candidates[collID] = segments
 	}
-
-	if len(activeL0Views) > 0 {
-		events[TriggerTypeLevelZeroViewChange] = activeL0Views
+	views, err := policy.groupL0Views(ctx, candidates, idleCollsSet, newTriggerID)
+	if err != nil {
+		return nil, err
 	}
-
-	if len(idleL0Views) > 0 {
-		events[TriggerTypeLevelZeroViewIDLE] = idleL0Views
+	for _, v := range views {
+		kind := TriggerTypeLevelZeroViewChange
+		if idleCollsSet.Contain(v.GetGroupLabel().CollectionID) {
+			kind = TriggerTypeLevelZeroViewIDLE
+		}
+		events[kind] = append(events[kind], v)
 	}
 	return events, err
 }
@@ -143,7 +137,7 @@ func (policy *L0CompactionPolicy) TriggerOneCollection(ctx context.Context, coll
 		log.Warn(ctx, "fail to allocate triggerID for l0 compaction", mlog.Err(err))
 		return nil, 0, err
 	}
-	views, err := policy.groupL0Views(ctx, collectionID, allL0Segments, newTriggerID)
+	views, err := policy.groupL0Views(ctx, map[int64][]*meta.SegmentInfo{collectionID: allL0Segments}, typeutil.NewUniqueSet(collectionID), newTriggerID)
 	return views, newTriggerID, err
 }
 
@@ -173,34 +167,57 @@ func (policy *L0CompactionPolicy) GroupL0ViewsByPartChan(collectionID UniqueID, 
 	})
 }
 
-// groupL0Views uses the initial candidates only to discover channels. Reading M
-// before re-reading all live L0s ensures reservations cannot hide prefix holes.
-func (policy *L0CompactionPolicy) groupL0Views(ctx context.Context, collectionID int64, candidates []*meta.SegmentInfo, triggerID int64) ([]view.CompactionView, error) {
-	if policy.Meta.StreamingNodeCatalog == nil {
-		return policy.GroupL0ViewsByPartChan(collectionID, view.GetViewsByInfo(candidates...), triggerID), nil
+// Only idle and manual triggers bypass the minimum size and file count.
+func shouldTriggerL0(segments []*meta.SegmentInfo) bool {
+	var size, count int64
+	for _, segment := range segments {
+		stats := segment.EnsureStats()
+		count += int64(stats.GetDeltaBinlogCount())
+		size += stats.GetDeltaBinlogSize()
 	}
-	channels := make(map[string][]*meta.SegmentInfo)
-	for _, s := range candidates {
-		channels[s.GetInsertChannel()] = append(channels[s.GetInsertChannel()], s)
-	}
+	return count >= Params.DataCoordCfg.LevelZeroCompactionTriggerDeltalogMinNum.GetAsInt64() ||
+		size >= Params.DataCoordCfg.LevelZeroCompactionTriggerMinSize.GetAsInt64()
+}
+
+func (policy *L0CompactionPolicy) groupL0Views(ctx context.Context, candidates map[int64][]*meta.SegmentInfo, forced typeutil.UniqueSet, triggerID int64) ([]view.CompactionView, error) {
 	var result []view.CompactionView
-	for channel, legacy := range channels {
-		base, err := policy.Meta.StreamingNodeCatalog.GetVChannelBase(ctx, funcutil.ToPhysicalChannel(channel), channel)
-		if err != nil {
+	enabled := Params.ProxyCfg.PKUpdateEnabled.GetAsBool()
+	pending := make(map[string]int64)
+	for collection, segments := range candidates {
+		for channel, group := range lo.GroupBy(segments, func(s *meta.SegmentInfo) string { return s.GetInsertChannel() }) {
+			if !enabled {
+				if meta.HasPendingL0Updates(ctx, policy.Meta, collection, channel) {
+					mlog.RatedWarn(ctx, 1, "deferring L0 compaction with pending updates while PK update is disabled", mlog.FieldVChannel(channel))
+					continue
+				}
+				result = append(result, policy.GroupL0ViewsByPartChan(collection, view.GetViewsByInfo(group...), triggerID)...)
+			} else if forced.Contain(collection) || shouldTriggerL0(group) {
+				pending[channel] = collection
+			}
+		}
+	}
+	if len(pending) == 0 || policy.Meta.StreamingNodeCatalog == nil {
+		return result, ctx.Err()
+	}
+
+	bases, err := policy.Meta.StreamingNodeCatalog.GetVChannelBases(ctx, lo.Keys(pending))
+	if err != nil {
+		return nil, err
+	}
+	for channel, collection := range pending {
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if base.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_DROPPED {
-			continue
-		}
-		if base.GetTransformMaterializedTimeTick() == 0 {
-			result = append(result, policy.GroupL0ViewsByPartChan(collectionID, view.GetViewsByInfo(legacy...), triggerID)...)
-			continue
-		}
+		base := bases[channel]
 		m0 := base.GetTransformMaterializedTimeTick()
-		live := policy.Meta.SelectSegments(ctx, meta.WithCollection(collectionID), meta.WithChannel(channel), meta.SegmentFilterFunc(func(s *meta.SegmentInfo) bool {
-			return meta.IsSegmentHealthy(s) && s.GetLevel() == datapb.SegmentLevel_L0
+		if m0 == 0 || base.GetState() == streamingpb.VChannelState_VCHANNEL_STATE_DROPPED {
+			continue
+		}
+		// Re-read live L0s after capturing M. Reserved inputs must not create a hole.
+		live := policy.Meta.SelectSegments(ctx, meta.WithChannel(channel), meta.SegmentFilterFunc(func(s *meta.SegmentInfo) bool {
+			return s.GetCollectionID() == collection && meta.IsSegmentHealthy(s) && s.GetLevel() == datapb.SegmentLevel_L0
 		}))
-		groups := make(map[int64][]*view.SegmentView)
+		groups := make(map[int64][]*meta.SegmentInfo)
 		blocked := make(map[int64]bool)
 		all := false
 		for _, s := range live {
@@ -209,40 +226,66 @@ func (policy *L0CompactionPolicy) groupL0Views(ctx context.Context, collectionID
 				continue
 			}
 			part := s.GetPartitionID()
-			if part == 0 {
+			if part != common.AllPartitionsID && part <= 0 {
 				blocked[common.AllPartitionsID] = true
-				continue
+				break
 			}
 			all = all || part == common.AllPartitionsID
 			if start == 0 || end < start || end > m0 || !meta.IsFlushed(s) || s.IsCompacting || s.GetIsImporting() {
 				blocked[part] = true
 				continue
 			}
-			groups[part] = append(groups[part], view.GetViewsByInfo(s)...)
+			groups[part] = append(groups[part], s)
 		}
 		if blocked[common.AllPartitionsID] || all && len(blocked) != 0 {
 			continue
 		}
 		if all {
-			var combined []*view.SegmentView
-			for _, segments := range groups {
-				combined = append(combined, segments...)
-			}
-			groups = map[int64][]*view.SegmentView{common.AllPartitionsID: combined}
+			groups = map[int64][]*meta.SegmentInfo{common.AllPartitionsID: lo.Flatten(lo.Values(groups))}
 		}
 		for part, segments := range groups {
-			if blocked[part] || len(segments) == 0 {
+			if blocked[part] || len(segments) == 0 || !forced.Contain(collection) && !shouldTriggerL0(segments) {
 				continue
 			}
-			sort.Slice(segments, func(i, j int) bool { return segments[i].ID < segments[j].ID })
+			selected, through := pickL0Prefix(segments, m0)
 			result = append(result, &view.LevelZeroCompactionView{
-				Label:      &view.CompactionGroupLabel{CollectionID: collectionID, PartitionID: part, Channel: channel},
-				L0Segments: segments, TriggerID: triggerID,
-				LatestDeletePos: &msgpb.MsgPosition{ChannelName: channel, Timestamp: m0}, MaterializedTimeTick: m0,
+				Label:      &view.CompactionGroupLabel{CollectionID: collection, PartitionID: part, Channel: channel},
+				L0Segments: view.GetViewsByInfo(selected...), TriggerID: triggerID,
+				LatestDeletePos: &msgpb.MsgPosition{ChannelName: channel, Timestamp: through}, DispatchThrough: through,
 			})
 		}
 	}
 	return result, nil
+}
+
+// pickL0Prefix cuts only between disjoint closed time ranges. Even the first
+// group may span multiple scopes or files and must be admitted as a whole.
+func pickL0Prefix(segments []*meta.SegmentInfo, m0 uint64) ([]*meta.SegmentInfo, uint64) {
+	sort.Slice(segments, func(i, j int) bool {
+		a, b := meta.SegmentEffectiveTs(segments[i].SegmentInfo), meta.SegmentEffectiveTs(segments[j].SegmentInfo)
+		if a == b {
+			return segments[i].GetID() < segments[j].GetID()
+		}
+		return a < b
+	})
+	maxSize := Params.DataCoordCfg.LevelZeroCompactionTriggerMaxSize.GetAsInt64()
+	maxCount := Params.DataCoordCfg.LevelZeroCompactionTriggerDeltalogMaxNum.GetAsInt64()
+	var size, count int64
+	var through, groupEnd uint64
+	cut := 0
+	for i, segment := range segments {
+		if meta.SegmentEffectiveTs(segment.SegmentInfo) > groupEnd {
+			cut, through = i, groupEnd
+		}
+		groupEnd = max(groupEnd, meta.SegmentEffectiveDmlTs(segment.SegmentInfo))
+		stats := segment.EnsureStats()
+		size += stats.GetDeltaBinlogSize()
+		count += int64(stats.GetDeltaBinlogCount())
+		if cut > 0 && (size > maxSize || count > maxCount) {
+			return segments[:cut], through
+		}
+	}
+	return segments, m0
 }
 
 type activeCollection struct {

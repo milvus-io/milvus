@@ -30,6 +30,23 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+// L0DeltaMemorySize estimates the resident input for scheduling and DN admission.
+// UPDATE MemorySize covers the encoded payload. Allow for the decoded row,
+// literal and PK backing storage as well. This is an estimate, not a heap cap.
+func L0DeltaMemorySize(deltalogs []*datapb.FieldBinlog) int64 {
+	const rowOverhead, keyOverhead = 384, 24
+	var size int64
+	for _, field := range deltalogs {
+		for _, file := range field.GetBinlogs() {
+			size += max(file.GetMemorySize(), file.GetLogSize())
+			if file.GetUpdateKeys() > 0 {
+				size += file.GetEntriesNum()*rowOverhead + file.GetUpdateKeys()*keyOverhead
+			}
+		}
+	}
+	return size
+}
+
 // readFromReader reads all records from a deltalog reader and extracts pk/ts pairs.
 func readFromReader(reader storage.RecordReader, pkType schemapb.DataType) ([]storage.PrimaryKey, []typeutil.Timestamp, error) {
 	var pks []storage.PrimaryKey

@@ -224,14 +224,19 @@ func (c *Inspector) schedule() []ctask.CompactionTask {
 	}
 
 	l0ChannelExcludes := typeutil.NewSet[string]()
+	prefixEnabled := paramtable.Get().ProxyCfg.PKUpdateEnabled.GetAsBool()
 	l0Scopes := make(map[string]typeutil.Set[int64])
 	reserveL0 := func(t *datapb.CompactionTask) {
 		channel := t.GetChannel()
+		l0ChannelExcludes.Insert(channel)
+		// A running prefix still owns its scope if admission is turned off.
+		if !prefixEnabled && t.GetL0DispatchThrough() == 0 {
+			return
+		}
 		if l0Scopes[channel] == nil {
 			l0Scopes[channel] = typeutil.NewSet[int64]()
 		}
 		l0Scopes[channel].Insert(t.GetPartitionID())
-		l0ChannelExcludes.Insert(channel)
 	}
 	mixChannelExcludes := typeutil.NewSet[string]()
 	clusterChannelExcludes := typeutil.NewSet[string]()

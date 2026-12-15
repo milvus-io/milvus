@@ -39,7 +39,7 @@ func (t *L0CompactionTask) transformCursorUpdates(ctx context.Context, outputs [
 	task := t.GetTaskProto()
 	channel := task.GetChannel()
 	inputs := make(map[int64]struct{}, len(task.GetInputSegments()))
-	through := task.GetL0MaterializedTimeTick()
+	through := task.GetL0DispatchThrough()
 	for _, id := range task.GetInputSegments() {
 		inputs[id] = struct{}{}
 	}

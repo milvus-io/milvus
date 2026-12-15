@@ -1959,11 +1959,8 @@ message CompactionTask{
   // Preserve the task outcome after state advances to cleaned. Older cleaned
   // tasks leave this as unknown and are treated as successfully completed.
   CompactionTaskState terminal_state = 31;
-  // Durable materialization boundary captured before selecting L0 inputs.
-  uint64 l0_materialized_time_tick = 32;
-  repeated int64 l0_target_segments = 33;
-  // An empty captured target set is different from one not yet selected.
-  bool l0_targets_frozen = 34;
+  // Inclusive end of the complete L0 prefix selected for this task. Zero for legacy plans.
+  uint64 l0_dispatch_through = 32;
 }
 
 message PartitionStatsInfo {

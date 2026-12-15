@@ -102,7 +102,7 @@ func (c *Inspector) LoadMeta() error {
 				failedTasks = append(failedTasks, task)
 				continue
 			}
-			if t.NeedReAssignNodeID() && !task.GetL0TargetsFrozen() {
+			if t.NeedReAssignNodeID() {
 				if err = c.submitTask(t); err != nil {
 					mlog.Info(context.TODO(), "compactionInspector loadMeta submit task failed, defer cleanup",
 						mlog.Int64("planID", task.GetPlanID()),
