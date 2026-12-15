@@ -179,54 +179,47 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 	for _, fieldBinlog := range loadInfo.GetStatslogs() {
 		inevictable.MemoryBytes = addPreparedLoadBytes(inevictable.MemoryBytes, uint64(fieldBinlogMemorySize(fieldBinlog)))
 	}
-	for _, stats := range loadInfo.GetJsonKeyStatsLogs() {
-		size := artifactBytes(stats.GetMemorySize(), stats.GetLogSize(), options.JSONKeyStatsExpansionFactor, options.MmapJSONStats)
-		if options.MmapJSONStats {
-			evictable.DiskBytes = addPreparedLoadBytes(evictable.DiskBytes, size)
-		} else {
-			evictable.MemoryBytes = addPreparedLoadBytes(evictable.MemoryBytes, size)
-		}
-	}
-	validityBitmapBytes := estimateTantivyValidityBitmapBytes(loadInfo.GetNumOfRows())
-	textStats := loadInfo.GetTextStatsLogs()
-	// Match SealedFieldLayout.MmapEnabled: field overrides collection, then
-	// fall back to the scalar-field default for text indexes.
-	var textMmap map[int64]bool
-	defaultMmap := options.MmapScalarField
-	if len(textStats) != 0 {
-		// Segcore accepts only case-insensitive "true", unlike strconv.ParseBool.
-		if value, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(common.MmapEnabledKey, schema.GetProperties()); ok {
-			defaultMmap = strings.EqualFold(value, "true")
-		}
-		for _, field := range typeutil.GetAllFieldSchemas(schema) {
-			if _, exists := textStats[field.GetFieldID()]; !exists {
-				continue
-			}
-			if value, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(common.MmapEnabledKey, field.GetTypeParams()); ok {
-				if textMmap == nil {
-					textMmap = make(map[int64]bool, len(textStats))
-				}
-				textMmap[field.GetFieldID()] = strings.EqualFold(value, "true")
-			}
-		}
-	}
-	for id, stats := range textStats {
-		mmap, ok := textMmap[id]
-		if !ok {
-			mmap = defaultMmap
-		}
-		indexFileBytes := artifactBytes(stats.GetMemorySize(), stats.GetLogSize(), options.TextIndexExpansionFactor, mmap)
-		evictable.MemoryBytes = addPreparedLoadBytes(evictable.MemoryBytes, validityBitmapBytes)
-		if mmap {
-			evictable.DiskBytes = addPreparedLoadBytes(evictable.DiskBytes, indexFileBytes)
-		} else {
-			evictable.MemoryBytes = addPreparedLoadBytes(evictable.MemoryBytes, indexFileBytes)
-		}
-	}
+	addFinalArtifactCosts(&evictable, schema, loadInfo, options)
 	return SegmentResourceUsage{
 		MemoryBytes: addPreparedLoadBytes(inevictable.MemoryBytes, applyTieredRatio(evictable.MemoryBytes, options.TieredEvictionEnabled, options.TieredEvictableMemoryCacheRatio)),
 		DiskBytes:   addPreparedLoadBytes(inevictable.DiskBytes, applyTieredRatio(evictable.DiskBytes, options.TieredEvictionEnabled, options.TieredEvictableDiskCacheRatio)),
 	}, nil
+}
+
+func addFinalArtifactCosts(usage *SegmentResourceUsage, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, options SegmentFinalEstimateOptions) {
+	jsonStats, textStats := info.GetJsonKeyStatsLogs(), info.GetTextStatsLogs()
+	if len(jsonStats) == 0 && len(textStats) == 0 {
+		return
+	}
+	defaultMmap := options.MmapScalarField
+	if value, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(common.MmapEnabledKey, schema.GetProperties()); ok {
+		defaultMmap = strings.EqualFold(value, "true")
+	}
+	add := func(size uint64, mmap bool) {
+		if mmap {
+			usage.DiskBytes = addPreparedLoadBytes(usage.DiskBytes, size)
+		} else {
+			usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, size)
+		}
+	}
+	validity := estimateTantivyValidityBitmapBytes(info.GetNumOfRows())
+	// Stats can outlive dropped fields. Only charge fields in the target
+	// schema, including children of struct arrays.
+	for _, field := range typeutil.GetAllFieldSchemas(schema) {
+		id := field.GetFieldID()
+		if stats := jsonStats[id]; stats != nil {
+			add(artifactBytes(stats.GetMemorySize(), stats.GetLogSize(), options.JSONKeyStatsExpansionFactor, options.MmapJSONStats), options.MmapJSONStats)
+		}
+		if stats := textStats[id]; stats != nil {
+			// Match SealedFieldLayout.MmapEnabled: field overrides collection.
+			mmap := defaultMmap
+			if value, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(common.MmapEnabledKey, field.GetTypeParams()); ok {
+				mmap = strings.EqualFold(value, "true")
+			}
+			usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, validity)
+			add(artifactBytes(stats.GetMemorySize(), stats.GetLogSize(), options.TextIndexExpansionFactor, mmap), mmap)
+		}
+	}
 }
 
 // EstimateAncillaryLoadingResource counts PK stats for a new base and delta logs for each prepare.

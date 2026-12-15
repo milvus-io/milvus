@@ -298,14 +298,29 @@ func TestEstimateSegmentFinalResourceAllowsZeroTieredRatio(t *testing.T) {
 func TestEstimateFinalArtifactsWithoutDecodedSize(t *testing.T) {
 	require.Equal(t, uint64(math.MaxUint64), artifactBytes(0, math.MaxInt64, 3, false))
 	require.Equal(t, uint64(math.MaxUint64), applyTieredRatio(math.MaxUint64, true, 1))
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "text", DataType: schemapb.DataType_VarChar},
+		{FieldID: 101, Name: "json", DataType: schemapb.DataType_JSON},
+	}}
 	info := &querypb.SegmentLoadInfo{
-		TextStatsLogs:    map[int64]*datapb.TextIndexStats{100: {LogSize: 80}},
-		JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{101: {LogSize: 100}},
+		TextStatsLogs:    map[int64]*datapb.TextIndexStats{100: {LogSize: 80}, 102: {MemorySize: 700}},
+		JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{101: {LogSize: 100}, 103: {LogSize: 900}},
 	}
-	usage, err := EstimateSegmentFinalResource(t.Context(), &schemapb.CollectionSchema{}, info, SegmentFinalEstimateOptions{MmapJSONStats: true, JSONKeyStatsExpansionFactor: 0.5, TextIndexExpansionFactor: 2}, nil)
+	usage, err := EstimateSegmentFinalResource(t.Context(), schema, info, SegmentFinalEstimateOptions{MmapJSONStats: true, JSONKeyStatsExpansionFactor: 0.5, TextIndexExpansionFactor: 2}, nil)
 	require.NoError(t, err)
 	require.EqualValues(t, 100, usage.DiskBytes)
 	require.EqualValues(t, 160, usage.MemoryBytes)
+}
+
+func TestEstimateFinalArtifactsDroppedFields(t *testing.T) {
+	info := &querypb.SegmentLoadInfo{
+		NumOfRows:        10000,
+		TextStatsLogs:    map[int64]*datapb.TextIndexStats{100: {LogSize: 123}},
+		JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{101: {MemorySize: 456}},
+	}
+	usage, err := EstimateSegmentFinalResource(t.Context(), &schemapb.CollectionSchema{}, info, SegmentFinalEstimateOptions{}, nil)
+	require.NoError(t, err)
+	require.Zero(t, usage)
 }
 
 func TestEstimateFinalTextMmapOverrides(t *testing.T) {
