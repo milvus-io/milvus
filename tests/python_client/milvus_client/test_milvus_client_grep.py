@@ -1231,19 +1231,41 @@ def grep_chain(args, *, text_field="content", match_field="matches"):
     ).grep(text_field, arguments=args, output=match_field)
 
 
-def visible_ids(client, name, *, expected_count, ignore_growing=False):
-    return {
-        row["id"]
-        for row in client.query(
+def read_fixture_rows(client, name, *, expected_count, output_fields, ignore_growing=False):
+    """Read the insert ledger without requiring a larger query window for a higher index threshold."""
+    if expected_count <= 2048:
+        return client.query(
             name,
             filter="",
-            output_fields=["id"],
+            output_fields=output_fields,
             limit=expected_count + 1,
             consistency_level="Strong",
             ignore_growing=ignore_growing,
             timeout=TIMEOUT,
         )
-    }
+    iterator = client.query_iterator(
+        collection_name=name,
+        batch_size=512,
+        filter="",
+        output_fields=output_fields,
+        consistency_level="Strong",
+        ignore_growing=ignore_growing,
+        timeout=TIMEOUT,
+    )
+    rows = []
+    try:
+        while batch := iterator.next():
+            rows.extend(batch)
+    finally:
+        iterator.close()
+    return rows
+
+
+def visible_ids(client, name, *, expected_count, ignore_growing=False):
+    rows = read_fixture_rows(
+        client, name, expected_count=expected_count, output_fields=["id"], ignore_growing=ignore_growing
+    )
+    return {row["id"] for row in rows}
 
 
 def confirm_state(client, name, rows, sealed_ids, *, wait=False):
@@ -3537,6 +3559,25 @@ class TestMilvusClientGrepLifecycleIndependent(GrepBase):
         ]
 
         v1_sealed_ids = set()
+
+        def sealed_layout():
+            loaded = {
+                seg.segment_id: seg.num_rows
+                for seg in client.list_loaded_segments(collection_name=name, timeout=60)
+                if seg.state == SegmentState.Sealed and seg.num_rows > 0
+            }
+            parents = {
+                seg.segment_id: tuple(seg.compaction_from or ())
+                for seg in client.list_persistent_segments(collection_name=name, timeout=60)
+            }
+            # A sort-compaction replacement of V1 is still V1, even if IDs change between samples.
+            while True:
+                successors = {sid for sid, sources in parents.items() if sources and set(sources) <= v1_sealed_ids}
+                if successors <= v1_sealed_ids:
+                    break
+                v1_sealed_ids.update(successors)
+            return loaded, parents
+
         missing_mixed_states = []
         for stage, visible_rows, expected_hits in stages:
             if stage == "V1":
@@ -3545,12 +3586,9 @@ class TestMilvusClientGrepLifecycleIndependent(GrepBase):
             elif stage == "V1 sealed":
                 client.flush(collection_name=name, timeout=60)
                 confirm_state(client, name, [v1, control], {101, 202}, wait=True)
-                v1_sealed_ids = {
-                    s.segment_id
-                    for s in client.list_loaded_segments(collection_name=name, timeout=60)
-                    if s.state == SegmentState.Sealed
-                }
-                assert v1_sealed_ids
+                original, _ = sealed_layout()
+                assert sum(original.values()) == 2, original
+                v1_sealed_ids.update(original)
             elif stage in ("V2", "V3"):
                 replacement = v2 if stage == "V2" else v3
                 updated = client.upsert(collection_name=name, data=[replacement], partial_update=False, timeout=60)
@@ -3583,44 +3621,43 @@ class TestMilvusClientGrepLifecycleIndependent(GrepBase):
             assert_results(hits, visible_rows, expected_hits, FIELDS)
 
             if stage in ("V2", "V3"):
-                sealed_rows = client.query(
-                    collection_name=name,
-                    filter="",
-                    output_fields=FIELDS,
-                    limit=100,
-                    ignore_growing=True,
-                    consistency_level="Strong",
-                    timeout=60,
-                )
-                loaded_sealed_rows = {
-                    s.segment_id: s.num_rows
-                    for s in client.list_loaded_segments(collection_name=name, timeout=60)
-                    if s.state == SegmentState.Sealed
-                }
-                replacements = {
-                    s.segment_id: s.compaction_from
-                    for s in client.list_persistent_segments(collection_name=name, timeout=60)
-                    if s.compaction_from and set(s.compaction_from) <= v1_sealed_ids
-                }
-                v1_sealed_ids.update(replacements)
-                # Sort compaction may replace the flushed segment before the upsert.
-                old_rows_loaded = sum(rows for sid, rows in loaded_sealed_rows.items() if sid in v1_sealed_ids)
-                sealed_pks = {row["id"] for row in sealed_rows}
-                log.info(
-                    f"Grep version evidence collection={name} stage={stage} sealed_pks={sorted(sealed_pks)} "
-                    f"v1_sealed_segments={sorted(v1_sealed_ids)} replacements={replacements} "
-                    f"loaded_sealed_rows={loaded_sealed_rows} old_rows_loaded={old_rows_loaded}"
-                )
-                expected_sealed_rows = visible_rows if 101 in sealed_pks else [control]
-                assert_results(
-                    sealed_rows,
-                    expected_sealed_rows,
-                    {row["id"]: [] for row in expected_sealed_rows},
-                    FIELDS,
-                    match_field=None,
-                )
-                if old_rows_loaded != 2 or 101 in sealed_pks:
-                    missing_mixed_states.append(stage)
+                deadline = time.monotonic() + 60
+                while True:
+                    before = sealed_layout()
+                    sealed_rows = client.query(
+                        collection_name=name,
+                        filter="",
+                        output_fields=FIELDS,
+                        limit=100,
+                        ignore_growing=True,
+                        consistency_level="Strong",
+                        timeout=60,
+                    )
+                    after = sealed_layout()
+                    loaded, persistent = after
+                    log.info(
+                        f"Grep version evidence collection={name} stage={stage} before={before} after={after} "
+                        f"v1_sealed_segments={sorted(v1_sealed_ids)} sealed_rows={sealed_rows!r}"
+                    )
+                    # A changed segment ID can still represent the same two V1 rows after a sort.
+                    if all(
+                        sum(sizes.values()) == 2 and sizes.keys() <= v1_sealed_ids and sizes.keys() <= parents.keys()
+                        for sizes, parents in (before, after)
+                    ):
+                        assert_results(sealed_rows, [control], {202: []}, FIELDS, match_field=None)
+                        break
+
+                    # Skip only with independent evidence of additional sealed data.
+                    if (
+                        before == after
+                        and loaded.keys() <= persistent.keys()
+                        and loaded.keys() - v1_sealed_ids
+                        and sum(loaded.values()) > 2
+                    ):
+                        missing_mixed_states.append(stage)
+                        break
+                    assert time.monotonic() < deadline, (stage, before, after, v1_sealed_ids)
+                    time.sleep(0.5)
 
         if missing_mixed_states:
             pytest.skip(
@@ -4065,18 +4102,25 @@ class TestMilvusClientGrepLifecycleIndependent(GrepBase):
             )
 
 
-class TestMilvusClientGrepNgramSealedOnly(GrepBase):
-    """Sealed collections with and without an explicit text NGRAM index."""
+class GrepNgramBase(GrepBase):
+    def _ngram_threshold(self, request):
+        threshold = int(self._config_value(request, "indexCoord.segment.minSegmentNumRowsToEnableIndex"))
+        assert threshold >= 0, threshold
+        return threshold
 
-    def _wait_for_content_ngram(self, client, raw_name, indexed_name, row_count, threshold, *, require_all_segments):
+    def _wait_for_content_ngram(
+        self, client, indexed_name, row_count, threshold, *, raw_name=None, require_all_segments=True
+    ):
         """Check index progress and the content index actually loaded on each Sealed segment."""
-        assert client.list_indexes(collection_name=raw_name, field_name="content", timeout=60) == []
+        if raw_name is not None:
+            assert client.list_indexes(collection_name=raw_name, field_name="content", timeout=60) == []
         assert client.list_indexes(collection_name=indexed_name, field_name="content", timeout=60) == ["content_ngram"]
         desc = client.describe_collection(collection_name=indexed_name, timeout=60)
         collection_id = int(desc["collection_id"])
         field_id = next(int(field["field_id"]) for field in desc["fields"] if field["name"] == "content")
 
         deadline = time.monotonic() + 120
+        warmup_sent = False
         while True:
             info = client.describe_index(collection_name=indexed_name, index_name="content_ngram", timeout=60)
             assert info is not None and info["field_name"] == "content" and info["index_type"] == "NGRAM", info
@@ -4103,7 +4147,11 @@ class TestMilvusClientGrepNgramSealedOnly(GrepBase):
                         continue
                     # An observed segment without a content index is different from a missing segment.
                     evidence[sid] = [
-                        (int(field.get("build_id", 0)), int(field.get("index_size", 0)))
+                        {
+                            "build_id": int(field.get("build_id", 0)),
+                            "index_size": int(field.get("index_size", 0)),
+                            "is_loaded": field.get("is_loaded", "<missing>"),
+                        }
                         for field in segment.get("index_fields", [])
                         if int(field["field_id"]) == field_id
                     ]
@@ -4111,28 +4159,53 @@ class TestMilvusClientGrepNgramSealedOnly(GrepBase):
                     eligible = {sid for sid, size in sealed_sizes.items() if size >= threshold}
                     if require_all_segments and len(eligible) != len(sealed_sizes):
                         pytest.skip(f"{indexed_name}: Sealed segments below threshold={threshold}: {sealed_sizes}")
-                    built = {
-                        sid
-                        for sid, indexes in evidence.items()
-                        if any(build > 0 and size > 0 for build, size in indexes)
-                    }
+                    built, loaded = set(), set()
+                    for sid, fields in evidence.items():
+                        for field in fields:
+                            if field["build_id"] <= 0 or field["index_size"] <= 0:
+                                continue
+                            built.add(sid)
+                            # QueryNode may omit false or encode the flag as a string.
+                            if str(field.get("is_loaded")).lower() == "true":
+                                loaded.add(sid)
                     fallback_empty = all(
-                        size == 0 for sid in sealed_sizes.keys() - eligible for _, size in evidence[sid]
+                        field["index_size"] == 0 for sid in sealed_sizes.keys() - eligible for field in evidence[sid]
                     )
                     if built == eligible and fallback_empty:
-                        break
-            assert time.monotonic() < deadline, (indexed_name, field_id, threshold, info, sealed_sizes, evidence)
+                        if loaded == eligible:
+                            break
+                        # A lazy index may need a read. Only the next segment snapshot can confirm readiness.
+                        if not warmup_sent:
+                            log.info(f"Grep NGRAM warm-up collection={indexed_name} content_indexes={evidence}")
+                            client.grep(
+                                collection_name=indexed_name,
+                                text_field="content",
+                                args="-F -e grep_ngram_warmup_probe",
+                                filter="",
+                                output_fields=["id"],
+                                limit=1,
+                                consistency_level="Strong",
+                                timeout=TIMEOUT,
+                            )
+                            warmup_sent = True
+            assert time.monotonic() < deadline, (
+                f"NGRAM not ready collection={indexed_name} field_id={field_id} threshold={threshold} "
+                f"sealed_sizes={sealed_sizes} content_indexes={evidence} warmup_sent={warmup_sent} index={info}"
+            )
             time.sleep(1)
         log.info(
             f"Grep NGRAM collection={indexed_name} field_id={field_id} threshold={threshold} "
-            f"sealed_sizes={sealed_sizes} content_build_ids_and_bytes={evidence} index={info}"
+            f"sealed_sizes={sealed_sizes} content_indexes={evidence} warmup_sent={warmup_sent} index={info}"
         )
         return info
 
+
+class TestMilvusClientGrepNgramSealedOnly(GrepNgramBase):
+    """Sealed collections with and without an explicit text NGRAM index."""
+
     def _prepare_varchar_ngram_pair(self, client, request, rows, *, prefix, nullable):
         """Build independent scan and NGRAM collections from this test's VARCHAR corpus."""
-        threshold = int(self._config_value(request, "indexCoord.segment.minSegmentNumRowsToEnableIndex"))
-        assert threshold >= 0, threshold
+        threshold = self._ngram_threshold(request)
         # Leave the original IDs, result pages, and per-repo byte counts intact.
         if threshold > len(rows):
             start = max(row["id"] for row in rows) + 1
@@ -4204,9 +4277,7 @@ class TestMilvusClientGrepNgramSealedOnly(GrepBase):
             collection_id = next(iter(sealed.values())).collection_id
             log.info(f"Grep VARCHAR ready collection={name} collection_id={collection_id} sealed_sizes={sealed_sizes}")
 
-        info = self._wait_for_content_ngram(
-            client, raw_name, indexed_name, row_count, threshold, require_all_segments=True
-        )
+        info = self._wait_for_content_ngram(client, indexed_name, row_count, threshold, raw_name=raw_name)
         assert info["min_gram"] == info["max_gram"] == "3", info
         return raw_name, indexed_name
 
@@ -4216,8 +4287,7 @@ class TestMilvusClientGrepNgramSealedOnly(GrepBase):
     def test_grep_results_with_and_without_ngram(self, grep_client, request, dtype, size_case):
         """TC-L1-14. Verify per-segment NGRAM artifacts before comparing Grep results with a scan."""
         client = grep_client
-        threshold = int(self._config_value(request, "indexCoord.segment.minSegmentNumRowsToEnableIndex"))
-        assert threshold >= 0, threshold
+        threshold = self._ngram_threshold(request)
         row_count = 1023 if size_case == "1023-rows" else max(2048, threshold)
         prefix = f"grep_l1_14_{dtype.name.lower()}_{uuid4().hex[:12]}"
         raw_name, indexed_name = f"{prefix}_raw", f"{prefix}_ngram"
@@ -4314,7 +4384,7 @@ class TestMilvusClientGrepNgramSealedOnly(GrepBase):
             assert actual_ids == sealed_ids, (name, len(actual_ids), row_count)
 
         self._wait_for_content_ngram(
-            client, raw_name, indexed_name, row_count, threshold, require_all_segments=size_case == "indexed"
+            client, indexed_name, row_count, threshold, raw_name=raw_name, require_all_segments=size_case == "indexed"
         )
 
         foo123bar = detail("foo123bar", 1, 0, [(0, 9)])
@@ -4428,6 +4498,8 @@ class TestMilvusClientGrepNgramSealedOnly(GrepBase):
     def test_grep_short_and_broad_patterns_with_ngram(self, grep_client, request, dtype):
         """TC-L1-15. Keep matches from short, optional, and empty branches with a built NGRAM index."""
         client = grep_client
+        threshold = self._ngram_threshold(request)
+        row_count = max(2048, threshold)
         prefix = f"grep_l1_15_{dtype.name.lower()}_{uuid4().hex[:12]}"
         raw_name, indexed_name = f"{prefix}_raw", f"{prefix}_ngram"
         names = (raw_name, indexed_name)
@@ -4453,7 +4525,7 @@ class TestMilvusClientGrepNgramSealedOnly(GrepBase):
             311: None,
             312: "\n",
         }
-        rows = [source_row(pk, texts.get(pk, "")) for pk in range(1, 2049)]
+        rows = [source_row(pk, texts.get(pk, "")) for pk in range(1, row_count + 1)]
         sealed_ids = {row["id"] for row in rows}
         schema = client.create_schema(auto_id=False, enable_dynamic_field=False)
         schema.add_field("id", DataType.INT64, is_primary=True)
@@ -4485,36 +4557,8 @@ class TestMilvusClientGrepNgramSealedOnly(GrepBase):
             client.load_collection(collection_name=name, replica_number=1, timeout=180)
             confirm_state(client, name, rows, sealed_ids, wait=True)
 
-        assert client.list_indexes(collection_name=raw_name, field_name="content", timeout=60) == []
-        assert client.list_indexes(collection_name=indexed_name, field_name="content", timeout=60) == ["content_ngram"]
-        segments = {
-            segment.segment_id: segment
-            for segment in client.list_loaded_segments(collection_name=indexed_name, timeout=60)
-            if segment.state == SegmentState.Sealed
-        }
-        sealed_sizes = {segment_id: segment.num_rows for segment_id, segment in segments.items()}
-        assert sum(sealed_sizes.values()) == len(rows), sealed_sizes
-        if min(sealed_sizes.values()) <= 1024:
-            pytest.skip(f"BLOCKED: expected loaded Sealed segments above 1024 rows: {sealed_sizes}")
-
-        deadline = time.monotonic() + 120
-        while True:
-            info = client.describe_index(collection_name=indexed_name, index_name="content_ngram", timeout=60)
-            assert info is not None and info["field_name"] == "content" and info["index_type"] == "NGRAM", info
-            assert info["min_gram"] == info["max_gram"] == "3", info
-            assert info["state"] != "Failed", info
-            if (
-                info["state"] == "Finished"
-                and info["total_rows"] == info["indexed_rows"] == len(rows)
-                and info["pending_index_rows"] == 0
-            ):
-                break
-            assert time.monotonic() < deadline, info
-            time.sleep(1)
-        collection_id = next(iter(segments.values())).collection_id
-        log.info(
-            f"Grep NGRAM collection={indexed_name} collection_id={collection_id} sealed_sizes={sealed_sizes} index={info}"
-        )
+        info = self._wait_for_content_ngram(client, indexed_name, row_count, threshold, raw_name=raw_name)
+        assert info["min_gram"] == info["max_gram"] == "3", info
 
         foo = {
             301: [detail("foo", 1, 0, [(0, 3)])],
@@ -4574,6 +4618,8 @@ class TestMilvusClientGrepNgramSealedOnly(GrepBase):
     def test_grep_case_unicode_and_boundaries_with_ngram(self, grep_client, request, dtype, gram_size):
         """TC-L1-16. Check original text and UTF-8 spans for case and boundary matches."""
         client = grep_client
+        threshold = self._ngram_threshold(request)
+        row_count = max(2048, threshold)
         prefix = f"grep_l1_16_{dtype.name.lower()}_g{gram_size}_{uuid4().hex[:12]}"
         raw_name, indexed_name = f"{prefix}_raw", f"{prefix}_ngram"
         names = (raw_name, indexed_name)
@@ -4614,7 +4660,7 @@ class TestMilvusClientGrepNgramSealedOnly(GrepBase):
             1961: "e\u0301",
             1962: "É é",
         }
-        rows = [source_row(pk, texts.get(pk, "ordinary filler")) for pk in range(1, 2049)]
+        rows = [source_row(pk, texts.get(pk, "ordinary filler")) for pk in range(1, row_count + 1)]
         sealed_ids = {row["id"] for row in rows}
         schema = client.create_schema(auto_id=False, enable_dynamic_field=False)
         schema.add_field("id", DataType.INT64, is_primary=True)
@@ -4646,36 +4692,8 @@ class TestMilvusClientGrepNgramSealedOnly(GrepBase):
             client.load_collection(collection_name=name, replica_number=1, timeout=180)
             confirm_state(client, name, rows, sealed_ids, wait=True)
 
-        assert client.list_indexes(collection_name=raw_name, field_name="content", timeout=60) == []
-        assert client.list_indexes(collection_name=indexed_name, field_name="content", timeout=60) == ["content_ngram"]
-        segments = {
-            segment.segment_id: segment
-            for segment in client.list_loaded_segments(collection_name=indexed_name, timeout=60)
-            if segment.state == SegmentState.Sealed
-        }
-        sealed_sizes = {segment_id: segment.num_rows for segment_id, segment in segments.items()}
-        assert sum(sealed_sizes.values()) == len(rows), sealed_sizes
-        if min(sealed_sizes.values()) <= 1024:
-            pytest.skip(f"BLOCKED: expected loaded Sealed segments above 1024 rows: {sealed_sizes}")
-
-        deadline = time.monotonic() + 120
-        while True:
-            info = client.describe_index(collection_name=indexed_name, index_name="content_ngram", timeout=60)
-            assert info is not None and info["field_name"] == "content" and info["index_type"] == "NGRAM", info
-            assert info["min_gram"] == info["max_gram"] == str(gram_size), info
-            assert info["state"] != "Failed", info
-            if (
-                info["state"] == "Finished"
-                and info["total_rows"] == info["indexed_rows"] == len(rows)
-                and info["pending_index_rows"] == 0
-            ):
-                break
-            assert time.monotonic() < deadline, info
-            time.sleep(1)
-        collection_id = next(iter(segments.values())).collection_id
-        log.info(
-            f"Grep NGRAM collection={indexed_name} collection_id={collection_id} sealed_sizes={sealed_sizes} index={info}"
-        )
+        info = self._wait_for_content_ngram(client, indexed_name, row_count, threshold, raw_name=raw_name)
+        assert info["min_gram"] == info["max_gram"] == str(gram_size), info
 
         accent = {
             1951: [detail("école", 1, 0, [(0, 2)])],
@@ -4764,6 +4782,8 @@ class TestMilvusClientGrepNgramSealedOnly(GrepBase):
     def test_grep_complex_regex_with_and_without_ngram(self, grep_client, request, dtype):
         """TC-L2-02. Compare complex regex details against fixed truth with and without NGRAM."""
         client = grep_client
+        threshold = self._ngram_threshold(request)
+        row_count = max(2048, threshold)
         prefix = f"grep_l2_02_{dtype.name.lower()}_{uuid4().hex[:12]}"
         raw_name, indexed_name = f"{prefix}_raw", f"{prefix}_ngram"
         names = (raw_name, indexed_name)
@@ -4801,7 +4821,6 @@ class TestMilvusClientGrepNgramSealedOnly(GrepBase):
             506: "cache-read-retries-transaction-status-timeout",
             507: "prefix auth-read-transaction-status-failed",
         }
-        row_count = 2048
         rows = [source_row(pk, texts.get(pk, "ordinary filler")) for pk in range(1, row_count + 1)]
         sealed_ids = {row["id"] for row in rows}
         schema = client.create_schema(auto_id=False, enable_dynamic_field=False)
@@ -4831,52 +4850,16 @@ class TestMilvusClientGrepNgramSealedOnly(GrepBase):
             index_name="content_ngram",
             params={"min_gram": 3, "max_gram": 3},
         )
-        client.create_index(collection_name=indexed_name, index_params=ngram, sync=False, timeout=60)
-        assert client.list_indexes(collection_name=raw_name, field_name="content", timeout=60) == []
-        assert client.list_indexes(collection_name=indexed_name, field_name="content", timeout=60) == ["content_ngram"]
-        deadline = time.monotonic() + 120
-        while True:
-            info = client.describe_index(collection_name=indexed_name, index_name="content_ngram", timeout=10)
-            assert info and info["field_name"] == "content" and info["index_type"] == "NGRAM", info
-            assert info["min_gram"] == info["max_gram"] == "3", info
-            assert info["state"] != "Failed", info
-            if (
-                info["state"] == "Finished"
-                and info["total_rows"] == info["indexed_rows"] == row_count
-                and info["pending_index_rows"] == 0
-            ):
-                break
-            assert time.monotonic() < deadline, info
-            time.sleep(1)
+        client.create_index(collection_name=indexed_name, index_params=ngram, sync=True, timeout=180)
 
         for name in names:
             client.load_collection(collection_name=name, replica_number=1, timeout=180)
             assert client.get_load_state(collection_name=name, timeout=60)["state"] == LoadState.Loaded
             confirm_state(client, name, rows, sealed_ids, wait=True)
-            ordinary = client.query(
-                collection_name=name,
-                filter="",
-                output_fields=FIELDS,
-                limit=row_count,
-                offset=0,
-                consistency_level="Strong",
-                timeout=60,
-            )
+            ordinary = read_fixture_rows(client, name, expected_count=row_count, output_fields=FIELDS)
             assert_results(ordinary, rows, {pk: [] for pk in sealed_ids}, FIELDS, match_field=None)
-        loaded = {
-            segment.segment_id: segment
-            for segment in client.list_loaded_segments(collection_name=indexed_name, timeout=60)
-            if segment.state == SegmentState.Sealed
-        }
-        sealed_sizes = {sid: segment.num_rows for sid, segment in loaded.items()}
-        assert sum(sealed_sizes.values()) == row_count, sealed_sizes
-        if min(sealed_sizes.values()) <= 1024:
-            pytest.skip(f"BLOCKED: expected loaded Sealed segments above 1024 rows: {sealed_sizes}")
-        collection_id = next(iter(loaded.values())).collection_id
-        log.info(
-            f"Complex Grep NGRAM collection={indexed_name} collection_id={collection_id} "
-            f"sealed_sizes={sealed_sizes} index={info}"
-        )
+        info = self._wait_for_content_ngram(client, indexed_name, row_count, threshold, raw_name=raw_name)
+        assert info["min_gram"] == info["max_gram"] == "3", info
 
         branch_args = '-e "(foo|bar).*(timeout|error)"'
         optional_args = '-e "prefix(foo|bar)?suffix"'
@@ -5152,12 +5135,14 @@ class TestMilvusClientGrepNgramSealedOnly(GrepBase):
             assert results[raw_name] == results[indexed_name], repo
 
 
-class TestMilvusClientGrepIndexStateIndependent(GrepBase):
+class TestMilvusClientGrepIndexStateIndependent(GrepNgramBase):
     @pytest.mark.tags(CaseLabel.L2)
     @pytest.mark.parametrize("dtype", [DataType.VARCHAR, DataType.TEXT], ids=["VARCHAR", "TEXT"])
     def test_grep_data_and_index_state_transitions(self, grep_client, request, dtype):
         """TC-L2-03. Check exact results through flush, index creation, another insert, and index drop."""
         client = grep_client
+        threshold = self._ngram_threshold(request)
+        row_count = max(2048, threshold)
         name = f"grep_l2_03_{dtype.name.lower()}_{uuid4().hex[:12]}"
         old_texts = {
             101: "header\nerror old",
@@ -5176,11 +5161,11 @@ class TestMilvusClientGrepIndexStateIndependent(GrepBase):
             206: "end begin",
         }
         base_rows = [source_row(pk, text, repo="initial") for pk, text in old_texts.items()]
-        base_rows.extend(source_row(pk, "ordinary filler") for pk in range(1000, 3042))
+        base_rows.extend(source_row(pk, "ordinary filler") for pk in range(1000, 1000 + row_count - len(old_texts)))
         extra_rows = [source_row(pk, text, repo="appended") for pk, text in new_texts.items()]
         all_rows = base_rows + extra_rows
         base_ids = {row["id"] for row in base_rows}
-        assert len(base_rows) == len(base_ids) == 2048
+        assert len(base_rows) == len(base_ids) == row_count
         cases = [
             (
                 "-F -e error",
@@ -5229,7 +5214,7 @@ class TestMilvusClientGrepIndexStateIndependent(GrepBase):
         client.create_index(collection_name=name, index_params=vector_index, timeout=180)
         client.load_collection(collection_name=name, replica_number=1, timeout=180)
         inserted = client.insert(collection_name=name, data=base_rows, timeout=60)
-        assert inserted["insert_count"] == 2048
+        assert inserted["insert_count"] == row_count
 
         stages = (
             ("growing_no_ngram", base_rows, set(), False),
@@ -5267,22 +5252,7 @@ class TestMilvusClientGrepIndexStateIndependent(GrepBase):
                         index_name="content_ngram",
                         params={"min_gram": 3, "max_gram": 3},
                     )
-                    client.create_index(collection_name=name, index_params=text_index, sync=False, timeout=60)
-                    deadline = time.monotonic() + 120
-                    while True:
-                        info = client.describe_index(collection_name=name, index_name="content_ngram", timeout=10)
-                        assert info and info["field_name"] == "content" and info["index_type"] == "NGRAM", info
-                        assert info["min_gram"] == info["max_gram"] == "3", info
-                        assert info["state"] != "Failed", info
-                        if (
-                            info["state"] == "Finished"
-                            and info["total_rows"] == info["indexed_rows"] == 2048
-                            and info["pending_index_rows"] == 0
-                        ):
-                            break
-                        assert time.monotonic() < deadline, info
-                        time.sleep(1)
-                    log.info(f"Grep state transition index built collection={name} stage={stage} index={info}")
+                    client.create_index(collection_name=name, index_params=text_index, sync=True, timeout=180)
                 else:
                     client.drop_index(collection_name=name, index_name="content_ngram", timeout=60)
                 client.load_collection(collection_name=name, replica_number=1, timeout=180)
@@ -5293,31 +5263,15 @@ class TestMilvusClientGrepIndexStateIndependent(GrepBase):
             assert content_indexes == (["content_ngram"] if has_ngram else []), content_indexes
             assert client.list_indexes(collection_name=name, field_name="vector", timeout=60) == ["vector"]
             current_ids = {row["id"] for row in current_rows}
-            all_visible = client.query(
-                collection_name=name,
-                filter="",
-                output_fields=["id"],
-                limit=2054,
-                offset=0,
-                ignore_growing=False,
-                consistency_level="Strong",
-                timeout=60,
-            )
+            all_visible = read_fixture_rows(client, name, expected_count=len(current_ids), output_fields=["id"])
             assert len(all_visible) == len(current_ids) and {row["id"] for row in all_visible} == current_ids
             # After reload the six appended rows may have sealed; the original batch must still be Sealed.
             required_sealed = base_ids if expected_sealed is None else expected_sealed
             previous_layout = None
             deadline = time.monotonic() + 60
             while True:
-                sealed_only = client.query(
-                    collection_name=name,
-                    filter="",
-                    output_fields=["id"],
-                    limit=2054,
-                    offset=0,
-                    ignore_growing=True,
-                    consistency_level="Strong",
-                    timeout=60,
+                sealed_only = read_fixture_rows(
+                    client, name, expected_count=len(current_ids), output_fields=["id"], ignore_growing=True
                 )
                 actual_sealed = {row["id"] for row in sealed_only}
                 loaded = {
@@ -5355,8 +5309,10 @@ class TestMilvusClientGrepIndexStateIndependent(GrepBase):
                     )
                 previous_layout = (loaded, flushed)
                 time.sleep(1)
-            if has_ngram and min(loaded.values()) <= 1024:
-                pytest.skip(f"BLOCKED: collection={name} stage={stage} loaded Sealed segments too small: {loaded}")
+            if has_ngram:
+                # The six newly appended Growing rows are visible but not part of the Sealed index.
+                info = self._wait_for_content_ngram(client, name, len(base_ids), threshold)
+                assert info["min_gram"] == info["max_gram"] == "3", info
             log.info(
                 f"Grep state transition collection={name} stage={stage} content_indexes={content_indexes} "
                 f"visible={len(current_ids)} sealed={len(actual_sealed)} growing={len(current_ids - actual_sealed)} "
@@ -5386,7 +5342,7 @@ class TestMilvusClientGrepIndexStateIndependent(GrepBase):
             by_stage[stage] = stage_results
 
 
-class TestMilvusClientGrepMaxCountSealedAndGrowing(GrepBase):
+class TestMilvusClientGrepMaxCountSealedAndGrowing(GrepNgramBase):
     """Match-line limits in growing, sealed, and indexed sealed collections."""
 
     @pytest.mark.tags(CaseLabel.L1)
@@ -5411,7 +5367,9 @@ class TestMilvusClientGrepMaxCountSealedAndGrowing(GrepBase):
         if state == "growing":
             rows = [source_row(pk, content) for pk, content in texts.items()]
         else:
-            rows = [source_row(pk, texts.get(pk, "ordinary filler")) for pk in range(1, 2049)]
+            threshold = self._ngram_threshold(request) if state == "sealed-ngram" else 0
+            row_count = max(2048, threshold)
+            rows = [source_row(pk, texts.get(pk, "ordinary filler")) for pk in range(1, row_count + 1)]
 
         schema = client.create_schema(auto_id=False, enable_dynamic_field=False)
         schema.add_field("id", DataType.INT64, is_primary=True)
@@ -5445,35 +5403,11 @@ class TestMilvusClientGrepMaxCountSealedAndGrowing(GrepBase):
             assert inserted["insert_count"] == len(rows)
         confirm_state(client, name, rows, sealed_ids, wait=True)
 
-        scalar_indexes = client.list_indexes(collection_name=name, field_name="content", timeout=60)
         if state == "sealed-ngram":
-            assert scalar_indexes == ["content_ngram"]
-            segments = {
-                segment.segment_id: segment.num_rows
-                for segment in client.list_loaded_segments(collection_name=name, timeout=60)
-                if segment.state == SegmentState.Sealed
-            }
-            assert sum(segments.values()) == len(rows), segments
-            if min(segments.values()) <= 1024:
-                pytest.skip(f"BLOCKED: expected loaded Sealed segments above 1024 rows: {segments}")
-
-            deadline = time.monotonic() + 120
-            while True:
-                info = client.describe_index(collection_name=name, index_name="content_ngram", timeout=60)
-                assert info is not None and info["field_name"] == "content" and info["index_type"] == "NGRAM", info
-                assert info["min_gram"] == info["max_gram"] == "3", info
-                assert info["state"] != "Failed", info
-                if (
-                    info["state"] == "Finished"
-                    and info["total_rows"] == info["indexed_rows"] == len(rows)
-                    and info["pending_index_rows"] == 0
-                ):
-                    break
-                assert time.monotonic() < deadline, info
-                time.sleep(1)
-            log.info(f"Grep max-count index ready collection={name} sealed_sizes={segments} index={info}")
+            info = self._wait_for_content_ngram(client, name, len(rows), threshold)
+            assert info["min_gram"] == info["max_gram"] == "3", info
         else:
-            assert scalar_indexes == []
+            assert client.list_indexes(collection_name=name, field_name="content", timeout=60) == []
 
         all_matches = {
             401: [
@@ -5950,17 +5884,18 @@ class TestMilvusClientGrepNgramAdmissionIndependent(GrepBase):
         assert client.list_indexes(collection_name=name, field_name="content", timeout=60) == ["content_auto"]
 
 
-class TestMilvusClientGrepTextNgramSealedOnly(GrepBase):
+class TestMilvusClientGrepTextNgramSealedOnly(GrepNgramBase):
     """TC-L1-20. Compare loaded and reloaded TEXT NGRAM against the source and raw scan."""
 
     @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.parametrize("create_before_flush", [True, False], ids=["create-then-flush", "flush-then-create"])
     def test_text_ngram_load_and_reload(self, grep_client, request, create_before_flush):
         client = grep_client
+        threshold = self._ngram_threshold(request)
+        row_count = max(2048, threshold)
         prefix = f"grep_l1_20_{uuid4().hex[:12]}"
         raw_name = f"{prefix}_raw"
         indexed_name = f"{prefix}_ngram"
-        row_count = 2048
         multiline = "header\n中文🙂 error error\ntrailer"
         long_text = "header\n" + "x" * (70 * 1024) + "\n尾🙂 error"
         samples = [
@@ -5972,7 +5907,9 @@ class TestMilvusClientGrepTextNgramSealedOnly(GrepBase):
             (306, "logs/empty.log", ""),
             (307, "logs/near.log", "erro rror"),
         ]
-        samples.extend((pk, "logs/filler.log", "ordinary filler") for pk in range(1000, 3041))
+        samples.extend(
+            (pk, "logs/filler.log", "ordinary filler") for pk in range(1000, 1000 + row_count - len(samples))
+        )
         rows = [
             {"id": pk, "path": path, "content": content, "vector": [0.25, 0.5, 0.75, 1.0]}
             for pk, path, content in samples
@@ -6012,15 +5949,7 @@ class TestMilvusClientGrepTextNgramSealedOnly(GrepBase):
             assert inserted["insert_count"] == row_count
 
             if name == indexed_name and create_before_flush:
-                visible = client.query(
-                    collection_name=name,
-                    filter="",
-                    output_fields=["id"],
-                    limit=2048,
-                    consistency_level="Strong",
-                    ignore_growing=False,
-                    timeout=60,
-                )
+                visible = read_fixture_rows(client, name, expected_count=row_count, output_fields=["id"])
                 assert len(visible) == row_count and {row["id"] for row in visible} == {row["id"] for row in rows}
                 confirm_state(client, name, rows, sealed_ids=set())
                 client.create_index(collection_name=name, index_params=text_indexes, sync=False, timeout=60)
@@ -6033,8 +5962,6 @@ class TestMilvusClientGrepTextNgramSealedOnly(GrepBase):
             )
             flushed_sizes = {segment.segment_id: segment.num_rows for segment in flushed}
             assert sum(flushed_sizes.values()) == row_count, flushed_sizes
-            if min(flushed_sizes.values()) <= 1024:
-                pytest.skip(f"BLOCKED: expected every flushed segment above 1024 rows on {name}: {flushed_sizes}")
             log.info(f"TEXT NGRAM after Flush collection={name} segments={flushed_sizes}")
             if name == indexed_name and not create_before_flush:
                 client.create_index(collection_name=name, index_params=text_indexes, sync=False, timeout=60)
@@ -6078,7 +6005,8 @@ class TestMilvusClientGrepTextNgramSealedOnly(GrepBase):
             sealed = {segment.segment_id: segment for segment in loaded if segment.state == SegmentState.Sealed}
             sealed_sizes = {segment_id: segment.num_rows for segment_id, segment in sealed.items()}
             assert sum(sealed_sizes.values()) == row_count, sealed_sizes
-            assert min(sealed_sizes.values()) > 1024, sealed_sizes
+            if name == indexed_name:
+                self._wait_for_content_ngram(client, indexed_name, row_count, threshold, raw_name=raw_name)
             collection_id = next(iter(sealed.values())).collection_id
             log.info(
                 f"TEXT NGRAM collection loaded stage={stage} collection={name} collection_id={collection_id} "
@@ -6650,7 +6578,7 @@ class TestMilvusClientGrepRepeatedIndependent(GrepBase):
         serial_check("after")
 
 
-class TestMilvusClientGrepDuplicatesSealedAndGrowing(GrepBase):
+class TestMilvusClientGrepDuplicatesSealedAndGrowing(GrepNgramBase):
     """Check duplicate source text under distinct primary keys across collection states."""
 
     @pytest.mark.tags(CaseLabel.L2)
@@ -6658,6 +6586,8 @@ class TestMilvusClientGrepDuplicatesSealedAndGrowing(GrepBase):
     def test_duplicate_text_and_sparse_filters(self, grep_client, request, dtype):
         """TC-L2-06. Compare Growing and two-partition Sealed results with unique row identities."""
         client = grep_client
+        threshold = self._ngram_threshold(request)
+        rows_per_partition = max(2048, threshold)
         prefix = f"grep_l2_06_{dtype.name.lower()}_{uuid4().hex[:12]}"
         samples = {
             "left": [
@@ -6714,9 +6644,9 @@ class TestMilvusClientGrepDuplicatesSealedAndGrowing(GrepBase):
                 client.load_collection(collection_name=name, replica_number=1, timeout=180)
 
             rows = []
-            for partition, filler_start in (("left", 10000), ("right", 20000)):
+            for partition, filler_start in (("left", 10000), ("right", 10000 + rows_per_partition)):
                 fixed_rows = samples[partition]
-                filler_count = 250 if state == "growing" else 2048 - len(fixed_rows)
+                filler_count = 250 if state == "growing" else rows_per_partition - len(fixed_rows)
                 batch = fixed_rows + [
                     source_row(pk, "ordinary text") for pk in range(filler_start, filler_start + filler_count)
                 ]
@@ -6724,7 +6654,7 @@ class TestMilvusClientGrepDuplicatesSealedAndGrowing(GrepBase):
                 inserted = client.insert(collection_name=name, partition_name=partition, data=batch, timeout=60)
                 assert inserted["insert_count"] == len(batch)
                 rows.extend(batch)
-            row_count = 507 if state == "growing" else 4096
+            row_count = 507 if state == "growing" else 2 * rows_per_partition
             assert len(rows) == len({row["id"] for row in rows}) == row_count
 
             info = None
@@ -6738,21 +6668,7 @@ class TestMilvusClientGrepDuplicatesSealedAndGrowing(GrepBase):
                         index_name="content_ngram",
                         params={"min_gram": 3, "max_gram": 3},
                     )
-                    client.create_index(collection_name=name, index_params=ngram, sync=False, timeout=60)
-                    deadline = time.monotonic() + 120
-                    while True:
-                        info = client.describe_index(collection_name=name, index_name="content_ngram", timeout=10)
-                        assert info and info["field_name"] == "content" and info["index_type"] == "NGRAM", info
-                        assert info["min_gram"] == info["max_gram"] == "3", info
-                        assert info["state"] != "Failed", info
-                        if (
-                            info["state"] == "Finished"
-                            and info["total_rows"] == info["indexed_rows"] == 4096
-                            and info["pending_index_rows"] == 0
-                        ):
-                            break
-                        assert time.monotonic() < deadline, info
-                        time.sleep(1)
+                    client.create_index(collection_name=name, index_params=ngram, sync=True, timeout=180)
                 client.load_collection(collection_name=name, replica_number=1, timeout=180)
 
             load_state = client.get_load_state(collection_name=name, timeout=60)
@@ -6808,17 +6724,21 @@ class TestMilvusClientGrepDuplicatesSealedAndGrowing(GrepBase):
                     partition_rows = {}
                     for partition_id, num_rows in layout.values():
                         partition_rows[partition_id] = partition_rows.get(partition_id, 0) + num_rows
-                    if set(sealed) <= flushed and sorted(partition_rows.values()) == [2048, 2048]:
+                    if set(sealed) <= flushed and sorted(partition_rows.values()) == [
+                        rows_per_partition,
+                        rows_per_partition,
+                    ]:
                         break
                     if time.monotonic() >= deadline:
                         pytest.fail(
-                            f"Timed out waiting for 2048 loaded Sealed rows in each of left and right "
+                            f"Timed out waiting for {rows_per_partition} loaded Sealed rows in each of left and right "
                             f"collection={name} state={state} partition_rows={partition_rows} "
                             f"sealed_segments={layout} flushed_segments={sorted(flushed)}"
                         )
                     time.sleep(1)
-                if state == "sealed_ngram" and min(segment.num_rows for segment in sealed.values()) <= 1024:
-                    pytest.skip(f"BLOCKED: loaded Sealed segments too small for NGRAM collection={name}: {sealed}")
+                if state == "sealed_ngram":
+                    info = self._wait_for_content_ngram(client, name, row_count, threshold)
+                    assert info["min_gram"] == info["max_gram"] == "3", info
                 collection_id = next(iter(sealed.values())).collection_id
                 log.info(
                     f"Grep duplicate text ready collection={name} state={state} collection_id={collection_id} "
