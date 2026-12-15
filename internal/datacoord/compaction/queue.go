@@ -42,7 +42,25 @@ var _ heap.Interface = (*PriorityQueue[any])(nil)
 func (pq PriorityQueue[T]) Len() int { return len(pq) }
 
 func (pq PriorityQueue[T]) Less(i, j int) bool {
-	return pq[i].priority < pq[j].priority
+	if pq[i].priority != pq[j].priority {
+		return pq[i].priority < pq[j].priority
+	}
+	ti, okI := any(pq[i].value).(ctask.CompactionTask)
+	tj, okJ := any(pq[j].value).(ctask.CompactionTask)
+	if okI && okJ && ti != nil && tj != nil {
+		pi := ti.GetTaskProto()
+		pj := tj.GetTaskProto()
+		if pi.GetType() == datapb.CompactionType_ClusterShuffleCompaction &&
+			pj.GetType() == datapb.CompactionType_ClusterShuffleCompaction {
+			l2I := len(pi.GetTargetClusterGroupIds()) > 0
+			l2J := len(pj.GetTargetClusterGroupIds()) > 0
+			if l2I != l2J {
+				return !l2I
+			}
+			return pi.GetPlanID() < pj.GetPlanID()
+		}
+	}
+	return false
 }
 
 func (pq PriorityQueue[T]) Swap(i, j int) {
@@ -114,9 +132,19 @@ func NewCompactionQueue(capacity int, prioritizer Prioritizer) *CompactionQueue 
 }
 
 func (q *CompactionQueue) Enqueue(t ctask.CompactionTask) error {
+	return q.enqueue(t, false)
+}
+
+// EnqueueRequired enqueues a task that must not be rejected by soft queue capacity
+// (e.g. recovered tasks and required private SortCompaction tasks of staged SegmentChangeGroups).
+func (q *CompactionQueue) EnqueueRequired(t ctask.CompactionTask) error {
+	return q.enqueue(t, true)
+}
+
+func (q *CompactionQueue) enqueue(t ctask.CompactionTask, bypassCapacity bool) error {
 	q.lock.Lock()
 	defer q.lock.Unlock()
-	if q.capacity > 0 && len(q.pq) >= q.capacity {
+	if !bypassCapacity && q.capacity > 0 && len(q.pq) >= q.capacity {
 		return errFull
 	}
 
@@ -191,19 +219,36 @@ func (q *CompactionQueue) Len() int {
 	return len(q.pq)
 }
 
+const (
+	clusterL1ShufflePriority = 50
+	clusterL2ShufflePriority = 51
+)
+
+func clusterShufflePriority(tp *datapb.CompactionTask) int {
+	if len(tp.GetTargetClusterGroupIds()) > 0 {
+		return clusterL2ShufflePriority
+	}
+	return clusterL1ShufflePriority
+}
+
 var (
 	DefaultPrioritizer Prioritizer = func(task ctask.CompactionTask) int {
 		return int(task.GetTaskProto().GetPlanID())
 	}
 
 	LevelPrioritizer Prioritizer = func(task ctask.CompactionTask) int {
-		switch task.GetTaskProto().GetType() {
+		tp := task.GetTaskProto()
+		switch tp.GetType() {
 		case datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_RestoreLevel0DeleteCompaction:
 			return 1
+		case datapb.CompactionType_SortCompaction:
+			return 5
 		case datapb.CompactionType_MixCompaction:
 			return 10
 		case datapb.CompactionType_BumpSchemaVersionCompaction:
 			return 10
+		case datapb.CompactionType_ClusterShuffleCompaction:
+			return clusterShufflePriority(tp)
 		case datapb.CompactionType_ClusteringCompaction:
 			return 100
 		default:
@@ -212,13 +257,18 @@ var (
 	}
 
 	MixFirstPrioritizer Prioritizer = func(task ctask.CompactionTask) int {
-		switch task.GetTaskProto().GetType() {
-		case datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_RestoreLevel0DeleteCompaction:
-			return 10
+		tp := task.GetTaskProto()
+		switch tp.GetType() {
 		case datapb.CompactionType_MixCompaction:
 			return 1
 		case datapb.CompactionType_BumpSchemaVersionCompaction:
 			return 1
+		case datapb.CompactionType_SortCompaction:
+			return 5
+		case datapb.CompactionType_Level0DeleteCompaction, datapb.CompactionType_RestoreLevel0DeleteCompaction:
+			return 10
+		case datapb.CompactionType_ClusterShuffleCompaction:
+			return clusterShufflePriority(tp)
 		case datapb.CompactionType_ClusteringCompaction:
 			return 100
 		default:

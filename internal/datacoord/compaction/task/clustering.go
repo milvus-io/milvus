@@ -29,7 +29,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus/internal/compaction"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
 	"github.com/milvus-io/milvus/internal/datacoord/analyze"
 	"github.com/milvus-io/milvus/internal/datacoord/index"
@@ -142,19 +141,15 @@ func (t *ClusteringCompactionTask) CreateTaskOnWorker(nodeID int64, cluster sess
 
 	// don't mark segment level to L2 before clustering compaction after v2.5.0
 
-	if typeutil.IsVectorType(t.GetTaskProto().GetClusteringKeyField().DataType) &&
-		t.GetTaskProto().GetAnalyzeVersion() == 0 { // analyze not finished
-		err = t.doAnalyze()
-		if err != nil {
-			mlog.Warn(context.TODO(), "fail to submit analyze task", mlog.Err(err))
-			err = merr.WrapErrClusteringCompactionSubmitTaskFail("analyze", err)
-		}
-	} else {
-		err = t.doCompact(nodeID, cluster, resource)
-		if err != nil {
-			mlog.Warn(context.TODO(), "fail to submit compaction task", mlog.Err(err))
-			err = merr.WrapErrClusteringCompactionSubmitTaskFail("compact", err)
-		}
+	tp := t.GetTaskProto()
+	if typeutil.IsVectorType(tp.GetClusteringKeyField().GetDataType()) {
+		err = merr.WrapErrDataIntegrityMsg("vector cluster index plan %d must use Analyze -> ClusterShuffleCompaction -> Refresh", t.GetTaskID())
+		return
+	}
+	err = t.doCompact(nodeID, cluster, resource)
+	if err != nil {
+		mlog.Warn(context.TODO(), "fail to submit compaction task", mlog.Err(err))
+		err = merr.WrapErrClusteringCompactionSubmitTaskFail("compact", err)
 	}
 }
 
@@ -416,62 +411,8 @@ func (t *ClusteringCompactionTask) Clean() bool {
 
 func (t *ClusteringCompactionTask) BuildCompactionRequest() (*datapb.CompactionPlan, error) {
 	taskProto := t.taskProto.Load().(*datapb.CompactionTask)
-	compactionParams, err := compaction.GenerateJSONParams(taskProto.GetSchema())
-	if err != nil {
-		return nil, err
-	}
-	plan := &datapb.CompactionPlan{
-		PlanID:                    taskProto.GetPlanID(),
-		StartTime:                 taskProto.GetStartTime(),
-		Type:                      taskProto.GetType(),
-		Channel:                   taskProto.GetChannel(),
-		CollectionTtl:             taskProto.GetCollectionTtl(),
-		TotalRows:                 taskProto.GetTotalRows(),
-		Schema:                    taskProto.GetSchema(),
-		ClusteringKeyField:        taskProto.GetClusteringKeyField().GetFieldID(),
-		MaxSegmentRows:            taskProto.GetMaxSegmentRows(),
-		PreferSegmentRows:         taskProto.GetPreferSegmentRows(),
-		AnalyzeResultPath:         path.Join(t.meta.CompactionStorageRoot(), common.AnalyzeStatsPath, metautil.JoinIDPath(taskProto.AnalyzeTaskID, taskProto.AnalyzeVersion)),
-		AnalyzeSegmentIds:         taskProto.GetInputSegments(),
-		PreAllocatedSegmentIDs:    taskProto.GetPreAllocatedSegmentIDs(),
-		SlotUsage:                 t.GetSlotUsage(),
-		MaxSize:                   taskProto.GetMaxSize(),
-		JsonParams:                compactionParams,
-		CurrentScalarIndexVersion: t.ievm.ResolveScalarIndexVersion(),
-	}
-
-	for _, segID := range taskProto.GetInputSegments() {
-		segInfo := t.meta.GetHealthySegment(context.TODO(), segID)
-		if segInfo == nil {
-			return nil, merr.WrapErrSegmentNotFound(segID)
-		}
-		plan.SegmentBinlogs = append(plan.SegmentBinlogs, &datapb.CompactionSegmentBinlogs{
-			SegmentID:           segID,
-			CollectionID:        segInfo.GetCollectionID(),
-			PartitionID:         segInfo.GetPartitionID(),
-			Level:               segInfo.GetLevel(),
-			InsertChannel:       segInfo.GetInsertChannel(),
-			FieldBinlogs:        segInfo.GetBinlogs(),
-			Field2StatslogPaths: segInfo.GetStatslogs(),
-			Deltalogs:           segInfo.GetDeltalogs(),
-			IsSorted:            segInfo.GetIsSorted(),
-			StorageVersion:      segInfo.GetStorageVersion(),
-			Manifest:            segInfo.GetManifestPath(),
-			FieldLogicalSizes:   meta.SegmentFieldLogicalSizes(segInfo.SegmentInfo),
-			CommitTimestamp:     segInfo.GetCommitTimestamp(),
-		})
-	}
-	if err := meta.WrapPluginContext(taskProto.GetCollectionID(), taskProto.GetSchema().GetProperties(), plan); err != nil {
-		return nil, err
-	}
-	logIDRange, err := PreAllocateBinlogIDs(t.allocator, t.meta.GetSegmentInfos(taskProto.GetInputSegments()), taskProto.GetSchema())
-	if err != nil {
-		return nil, err
-	}
-	plan.BeginLogID = logIDRange.Begin // BeginLogID is deprecated, but still assign it for compatibility.
-	plan.PreAllocatedLogIDs = logIDRange
-	mlog.Info(context.TODO(), "Compaction handler build clustering compaction plan", mlog.Any("PreAllocatedLogIDs", logIDRange))
-	return plan, nil
+	analyzeResultPath := path.Join(t.meta.CompactionStorageRoot(), common.AnalyzeStatsPath, metautil.JoinIDPath(taskProto.AnalyzeTaskID, taskProto.AnalyzeVersion))
+	return buildClusteringCompactionPlan(taskProto, t.allocator, t.meta, t.ievm, t.GetSlotUsage(), analyzeResultPath, false)
 }
 
 func (t *ClusteringCompactionTask) processMetaSaved() error {
@@ -897,64 +838,7 @@ func (t *ClusteringCompactionTask) doCompact(nodeID int64, cluster session.Clust
 		mlog.Warn(context.TODO(), "Failed to BuildCompactionRequest", mlog.Err(err))
 		return err
 	}
-	// A task requeued after a retryable worker failure still has its plan
-	// registered on the previous node (the DataNode only removes a failed entry
-	// on DropCompactionPlan). Drop it idempotently before resubmitting --
-	// RemoveTask is a no-op for an unknown planID and DropCompactionPlan always
-	// reports success -- so a resubmission to the same node is not rejected
-	// with ErrDuplicatedCompactionTask, and a resubmission to a different node
-	// does not leak the stale entry. A failure here is only logged: if the old
-	// node is gone its entry went with it, and if it is alive but unreachable
-	// the resubmission below either lands on another node or is rejected as a
-	// duplicate, and retryOnError brings the task back here for another go.
-	// Any task with a real previous node may have left a plan entry there
-	// (the DataNode only removes a failed entry on DropCompactionPlan), so the
-	// gate is NodeID alone. It must NOT also require RetryTimes > 0: the
-	// CreateCompaction failure below returns with the NodeID kept, and
-	// Process's state-change refresh resets RetryTimes to 0 when it interleaves
-	// with the scheduler-side requeue -- either would skip the drop and every
-	// same-node resubmission would then be rejected as a duplicate until the
-	// budget ran out. A fresh task has NodeID 0 (proto zero value) or
-	// NullNodeID(-1) and issues no drop; for anything else the drop is
-	// idempotent, so dropping when there was nothing to drop is a no-op.
-	if prev := t.GetTaskProto().GetNodeID(); prev > 0 {
-		if dropErr := cluster.DropCompaction(prev, t.GetTaskProto().GetPlanID()); dropErr != nil {
-			mlog.Warn(context.TODO(),
-				"failed to drop the previous plan before resubmitting clustering compaction",
-				mlog.Int64("planID", t.GetTaskProto().GetPlanID()),
-				mlog.Int64("previousNodeID", prev),
-				mlog.Err(dropErr))
-		}
-	}
-	err = cluster.CreateCompaction(nodeID, t.GetPlan(), t.GetTaskProto().GetCollectionID(), resource)
-	if err != nil {
-		originNodeID := t.GetTaskProto().GetNodeID()
-		mlog.Warn(context.TODO(), "Failed to notify compaction tasks to DataNode",
-			mlog.Int64("planID", t.GetTaskProto().GetPlanID()),
-			mlog.Int64("nodeID", originNodeID),
-			mlog.Err(err))
-		// Keep the NodeID: if the drop above failed and this create was to the
-		// same node (rejected as a duplicate), resetting to NullNodeID would
-		// erase the only record of where the stale plan lives -- the next
-		// attempt would skip the drop and be rejected again until the retry
-		// budget ran out, and the terminal cleanup would target NullNodeID and
-		// leave the entry on the worker until restart. Keeping it costs
-		// nothing: the scheduler picks the next node from the slot heap and
-		// never reads it.
-		if metaErr := t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_pipelining)); metaErr != nil {
-			mlog.Warn(context.TODO(), "updateAndSaveTaskMeta fail", mlog.Int64("planID", t.GetTaskProto().GetPlanID()), mlog.Err(metaErr))
-			return metaErr
-		}
-		metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprintf("%d", originNodeID), t.GetTaskProto().GetType().String(), metrics.Executing).Dec()
-		metrics.DataCoordCompactionTaskNum.WithLabelValues(fmt.Sprintf("%d", meta.NullNodeID), t.GetTaskProto().GetType().String(), metrics.Pending).Inc()
-		// Return the ORIGINAL submission error after rolling the metadata back
-		// to pipelining: falling through to executing would record the task as
-		// running on a node that rejected it, the next poll would synthesize a
-		// terminal failed for the never-created worker task, and retryOnError's
-		// budget/reschedule would be bypassed entirely.
-		return err
-	}
-	return t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_executing), SetNodeID(nodeID))
+	return submitCompactionPlanToWorker(t.GetTaskProto(), t.GetPlan(), nodeID, cluster, resource, t.UpdateAndSaveTaskMeta)
 }
 
 func (t *ClusteringCompactionTask) ShadowClone(opts ...compactionTaskOpt) *datapb.CompactionTask {

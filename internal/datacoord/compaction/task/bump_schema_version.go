@@ -142,24 +142,30 @@ func (t *BumpSchemaVersionTask) BuildCompactionRequest() (*datapb.CompactionPlan
 			return nil, merr.WrapErrSegmentNotFound(segID)
 		}
 		plan.SegmentBinlogs = append(plan.SegmentBinlogs, &datapb.CompactionSegmentBinlogs{
-			SegmentID:           segID,
-			CollectionID:        segInfo.GetCollectionID(),
-			PartitionID:         segInfo.GetPartitionID(),
-			Level:               segInfo.GetLevel(),
-			InsertChannel:       segInfo.GetInsertChannel(),
-			FieldBinlogs:        segInfo.GetBinlogs(),
-			Field2StatslogPaths: segInfo.GetStatslogs(),
-			Deltalogs:           segInfo.GetDeltalogs(),
-			IsSorted:            segInfo.GetIsSorted(),
-			StorageVersion:      segInfo.GetStorageVersion(),
-			Manifest:            segInfo.GetManifestPath(),
-			FieldLogicalSizes:   meta.SegmentFieldLogicalSizes(segInfo.SegmentInfo),
-			CommitTimestamp:     segInfo.GetCommitTimestamp(),
+			SegmentID:              segID,
+			CollectionID:           segInfo.GetCollectionID(),
+			PartitionID:            segInfo.GetPartitionID(),
+			Level:                  segInfo.GetLevel(),
+			ClusterGroupId:         segInfo.GetClusterGroupId(),
+			VectorClusterLogs:      segInfo.GetVectorClusterLogs(),
+			ClusterSnapshotVersion: segInfo.GetClusterSnapshotVersion(),
+			InsertChannel:          segInfo.GetInsertChannel(),
+			FieldBinlogs:           segInfo.GetBinlogs(),
+			Field2StatslogPaths:    segInfo.GetStatslogs(),
+			Deltalogs:              segInfo.GetDeltalogs(),
+			IsSorted:               segInfo.GetIsSorted(),
+			StorageVersion:         segInfo.GetStorageVersion(),
+			Manifest:               segInfo.GetManifestPath(),
+			FieldLogicalSizes:      meta.SegmentFieldLogicalSizes(segInfo.SegmentInfo),
+			CommitTimestamp:        segInfo.GetCommitTimestamp(),
 		})
 		segments = append(segments, segInfo)
 	}
 
 	if err := meta.WrapPluginContext(taskProto.GetCollectionID(), taskProto.GetSchema().GetProperties(), plan); err != nil {
+		return nil, err
+	}
+	if err := populateL2CompactionClusterPlanFields(t.meta, taskProto, segments, plan); err != nil {
 		return nil, err
 	}
 
@@ -222,6 +228,9 @@ func (t *BumpSchemaVersionTask) doClean() error {
 		if err := m.AbortProducerChange(m.CompactionContext(), g, "schema bump task cleaned before publication"); err != nil {
 			return err
 		}
+		if fullMeta, ok := m.(*meta.Meta); ok && fullMeta != nil {
+			fullMeta.DeltaLedger().UnregisterTaskEverywhere(t.GetTaskID())
+		}
 	}
 	log := mlog.With(mlog.Int64("triggerID", t.GetTaskProto().GetTriggerID()),
 		mlog.Int64("PlanID", t.GetTaskProto().GetPlanID()),
@@ -255,6 +264,16 @@ func (t *BumpSchemaVersionTask) CreateTaskOnWorker(nodeID int64, cluster session
 	plan, err := t.BuildCompactionRequest()
 	if err != nil {
 		log.Warn(context.TODO(), "bumpSchemaVersionTask failed to build compaction request", mlog.Err(err))
+		if isRetryableClusterSnapshotPlanErr(err) && t.GetTaskProto().GetRetryTimes() < 3 {
+			if saveErr := t.UpdateAndSaveTaskMeta(
+				SetState(datapb.CompactionTaskState_pipelining),
+				SetNodeID(meta.NullNodeID),
+				setRetryTimes(t.GetTaskProto().GetRetryTimes()+1),
+			); saveErr != nil {
+				log.Warn(context.TODO(), "bumpSchemaVersionTask failed to updateAndSaveTaskMeta for snapshot retry", mlog.Err(saveErr))
+			}
+			return
+		}
 		err = t.UpdateAndSaveTaskMeta(SetState(datapb.CompactionTaskState_failed), setFailReason(err.Error()))
 		if err != nil {
 			log.Warn(context.TODO(), "bumpSchemaVersionTask failed to updateAndSaveTaskMeta", mlog.Err(err))

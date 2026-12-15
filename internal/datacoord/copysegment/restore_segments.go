@@ -79,12 +79,18 @@ func RestoredSegmentInfo(source *datapb.SegmentDescription, collectionID, partit
 	if dmlPos != nil {
 		dmlPos.ChannelName = channel
 	}
+	level := source.GetSegmentLevel()
+	if level == datapb.SegmentLevel_L2 {
+		// Restored snapshots do not carry ClusterStatsSnapshot or VectorClusterLogs;
+		// downgrade L2 segments to L1 so Cluster Index rebuilds cleanly via Analyze -> Shuffle.
+		level = datapb.SegmentLevel_L1
+	}
 	return meta.NewSegmentInfo(&datapb.SegmentInfo{
 		ID: segmentID, CollectionID: collectionID, PartitionID: partitionID,
 		InsertChannel: channel, NumOfRows: source.GetNumOfRows(),
 		State: commonpb.SegmentState_Importing, IsImporting: true,
 		MaxRowNum: Params.DataCoordCfg.SegmentMaxSize.GetAsInt64(),
-		Level:     source.GetSegmentLevel(), LastExpireTime: math.MaxUint64,
+		Level:     level, LastExpireTime: math.MaxUint64,
 		StartPosition: startPos, DmlPosition: dmlPos,
 		StorageVersion: source.GetStorageVersion(), IsSorted: source.GetIsSorted(),
 		CommitTimestamp: source.GetCommitTimestamp(), TransformStartAfterTimetick: start,

@@ -26,13 +26,36 @@ import (
 
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 const (
 	forceMergeSizeTolerance       = 0.05
 	forceMergeKnapsackLossDivisor = int64(20)
+	directClusteredTxnReservedOps = 8
 )
+
+// DirectClusteredCompactionMaxInputSegments caps non-staged clustered L2 Mix/ForceMerge input
+// batches against MetaStoreCfg.MaxEtcdTxnNum so compactFrom + compactTo + ClusterDeltaLedger
+// CommitSave operations always fit within a single atomic Etcd transaction when SegmentChangeEnabled is false.
+func DirectClusteredCompactionMaxInputSegments(segments []*meta.SegmentInfo, defaultMax int64) int64 {
+	if len(segments) == 0 || !clusterutil.HasClusterOwnership(segments[0]) {
+		return defaultMax
+	}
+	if paramtable.Get().DataCoordCfg.SegmentChangeEnabled.GetAsBool() {
+		return defaultMax
+	}
+	maxTxnOps := paramtable.Get().MetaStoreCfg.MaxEtcdTxnNum.GetAsInt()
+	if maxTxnOps <= 0 {
+		maxTxnOps = 64
+	}
+	capSegs := int64(max(2, maxTxnOps-directClusteredTxnReservedOps))
+	if defaultMax > 0 && defaultMax < capSegs {
+		return defaultMax
+	}
+	return capSegs
+}
 
 // static segment view, only algothrims here, no IO
 type ForceMergeSegmentView struct {
@@ -238,13 +261,14 @@ func groupForceMergeSegments(segments []*meta.SegmentInfo, targetSize int64) [][
 		{capacity: threeTargetCapacity, maxLeftSize: math.MaxInt64},
 	}
 
+	maxSegs := DirectClusteredCompactionMaxInputSegments(segments, math.MaxInt64)
 	for _, packingRound := range rounds {
 		for {
 			packed, _ := packer.Pack(
 				packingRound.capacity,
 				packingRound.maxLeftSize,
 				0,
-				math.MaxInt64,
+				maxSegs,
 			)
 			if len(packed) == 0 {
 				break
