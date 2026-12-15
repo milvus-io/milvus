@@ -120,8 +120,45 @@ or earlier, rebuild v6 artifacts at a supported engine version.
   first use with synchronous and asynchronous readers in heap and mmap modes.
 - Exercise legacy reads, incompatible engine/layout combinations, malformed
   directories and DataCoord negotiation when a QueryNode omits Maximum.
-- Cluster-level follow-up covers a live rolling upgrade and measurements of
-  cold bytes and latency on clustered and shuffled keys.
+- Cluster-level follow-up covers a live rolling upgrade and cold reads on
+  clustered keys.
+
+### Performance on shuffled keys
+
+A Linux MiniCluster run using `milvus-dev-cli go-integration` loaded a
+collection with one sealed segment, 1,000,000 rows, a two-dimensional FLAT
+vector index, and an INT64 STL_SORT index. The keys were a permutation of
+0 through 999,999 (seed 56764). Each range counted 100 adjacent key values.
+The test checked the loaded segment's row count, its persisted scalar index
+version and files, and every query result.
+
+For each configuration, the test released the collection and waited for the
+QueryNode to release it between loads. The table gives the median of five
+reloads after one initial load. Load time runs from the LoadCollection RPC
+to 100% loading progress, polled every 10 ms. The first range runs immediately
+after checking segment metadata. The repeated range uses the same predicate.
+Eviction was disabled. Cold refers to the QueryNode index cache. OS and
+object store caches followed their normal policies.
+
+| Warmup | Engine | Collection reload (ms) | First range (ms) | Repeated range (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| sync | 5 | 96.66 | 2.47 | 1.87 |
+| sync | 6 | 226.05 | 2.57 | 1.95 |
+| disable | 5 | 76.84 | 24.18 | 2.49 |
+| disable | 6 | 67.51 | 116.22 | 3.16 |
+
+The initial synchronous loads took 4.14 s (v5) and 4.25 s (v6). Across the
+five reloads, v6 took 2.34× as long with synchronous warmup. With warmup
+disabled, the first range took 4.81× as long. These measurements cover one
+segment size, key distribution and deployment.
+
+A separate Linux C++ run counted reads at the packed input stream. The cold
+range requested 20,125,000 payload bytes in both versions. It issued three
+reads for v5 and 186 for v6 (three entries in each of 62 blocks). Synchronous warmup
+moved these reads into the load phase. Grouping adjacent requested entries
+into bounded ranges is a candidate for reducing this overhead before making
+v6 the default. Its effect on latency and on selective reads still needs
+measurement.
 
 ## Rejected Alternatives
 
