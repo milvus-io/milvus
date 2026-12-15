@@ -11,10 +11,12 @@ import (
 	"go.uber.org/atomic"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments/state"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
@@ -41,6 +43,7 @@ func TestReopenAdmissionAndCleanup(t *testing.T) {
 		{"delete replay fits", "incremental", 3200000, nil},
 		{"delete replay limit", "incremental", 10000000, merr.ErrSegmentRequestResourceFailed},
 		{"already applied deletes", "incremental", 0, nil},
+		{"short PK in large group", "incremental", 50000*(48+16+16) + 2*16, nil},
 		{"cold PK limit", "incremental", 0, merr.ErrSegmentRequestResourceFailed},
 		{"comparison reserves full", "compare", mib, merr.ErrSegmentRequestResourceFailed},
 		{"unknown plan", "incremental", mib, merr.ErrSegmentRequestResourceFailed},
@@ -70,6 +73,11 @@ func TestReopenAdmissionAndCleanup(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "pk", IsPrimaryKey: true, DataType: schemapb.DataType_Int64}}}
+			if tc.name == "short PK in large group" {
+				schema.Fields[0].DataType = schemapb.DataType_VarChar
+				schema.Fields[0].TypeParams = []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "16"}}
+				schema.Fields = append(schema.Fields, &schemapb.FieldSchema{FieldID: 101, Name: "sibling", DataType: schemapb.DataType_VarChar})
+			}
 			collection := NewCollectionWithoutSegcoreForTest(1, schema)
 			collection.loadFields = typeutil.NewSet[int64](100)
 			info := &querypb.SegmentLoadInfo{
@@ -90,6 +98,12 @@ func TestReopenAdmissionAndCleanup(t *testing.T) {
 				info.IsSorted = true
 				info.IndexInfos, info.BinlogPaths = nil, nil
 				info.Deltalogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{EntriesNum: int64(tc.peak / 32), MemorySize: int64(tc.peak / 2)}}}}
+			case "short PK in large group":
+				info.NumOfRows = 50000
+				info.IndexInfos = nil
+				info.BinlogPaths[0].FieldID = 9
+				info.BinlogPaths[0].ChildFields = []int64{100, 101}
+				info.Deltalogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{EntriesNum: 1, MemorySize: 16}}}}
 			case "cold PK limit", "already applied deletes":
 				info.NumOfRows = 1000000
 				info.Deltalogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{TimestampTo: 10, EntriesNum: 1, MemorySize: 16}}}}
@@ -145,7 +159,7 @@ func TestReopenAdmissionAndCleanup(t *testing.T) {
 				if raw {
 					actions = loadresource.ReopenActions{Binlogs: []int64{100}}
 				}
-				if replay || tc.name == "no-op" || tc.name == "cold PK limit" || tc.name == "already applied deletes" {
+				if replay || tc.name == "no-op" || tc.name == "cold PK limit" || tc.name == "already applied deletes" || tc.name == "short PK in large group" {
 					actions = loadresource.ReopenActions{}
 				}
 				if tc.name == "unknown plan" {
@@ -180,7 +194,7 @@ func TestReopenAdmissionAndCleanup(t *testing.T) {
 				require.Equal(t, failures+1, count("error"))
 				require.Equal(t, success+1, count("success"))
 				require.Zero(t, deltas)
-			case "small replacement", "no-op", "selected raw fits", "delete replay fits":
+			case "small replacement", "no-op", "selected raw fits", "delete replay fits", "short PK in large group":
 				require.Equal(t, success+2, count("success"))
 				require.Equal(t, failures, count("error"))
 			}

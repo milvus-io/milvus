@@ -102,6 +102,7 @@ func chargeReopenDeletes(usage *SegmentResourceUsage, schema *schemapb.Collectio
 }
 
 func reopenPKStringBytes(pk *schemapb.FieldSchema, rows uint64, logs []*datapb.FieldBinlog) (uint64, bool) {
+	length, err := parameterutil.GetMaxLength(pk)
 	// A complete packed group bounds its PK bytes even for shared groups.
 	for _, group := range logs {
 		if !slices.Contains(loadingColumnFields(group), pk.GetFieldID()) {
@@ -116,10 +117,14 @@ func reopenPKStringBytes(pk *schemapb.FieldSchema, rows uint64, logs []*datapb.F
 			size += uint64(log.GetMemorySize())
 		}
 		if size > 0 {
+			// A shared group includes unrelated columns. AutoID keys bypass
+			// the proxy's max_length check, so keep the group bound for them.
+			if len(group.GetChildFields()) > 1 && !pk.GetAutoID() && err == nil && length > 0 {
+				size = min(size, reopenProduct(rows, uint64(length)))
+			}
 			return size, true
 		}
 	}
-	length, err := parameterutil.GetMaxLength(pk)
 	if err != nil || length <= 0 {
 		return 0, false
 	}

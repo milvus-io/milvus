@@ -61,6 +61,14 @@ func TestReopenDeleteReplay(t *testing.T) {
 	base.IsSorted = false
 	stats.LoadResource.ColumnGroups = []*datapb.ColumnGroupStatistics{{FieldIds: []int64{100, 101}, MemorySize: 30000000}}
 	check(2*40120 + 64000000 + 30000000)
+	pk.TypeParams[0].Value = "16"
+	check(2*40120 + 64000000 + 16000000)
+	pk.AutoID = true
+	check(2*40120 + 64000000 + 30000000)
+	pk.AutoID = false
+	pk.TypeParams = nil
+	check(2*40120 + 64000000 + 30000000)
+	pk.TypeParams = []*commonpb.KeyValuePair{{Key: common.MaxLengthKey, Value: "4096"}}
 
 	// Backfilled deltas use the ordinary expansion factor. Cold PK strings still need a bound.
 	log := &datapb.Binlog{EntriesNum: 2, MemorySize: 12, LogSize: 12}

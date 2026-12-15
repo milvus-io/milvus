@@ -401,6 +401,13 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         SealedFieldLayoutPtr fields;
         LoadDiff diff;
         bool update_schema;
+
+        std::string
+        Describe() const;
+
+        bool
+        CanSkipRawField(const milvus::segcore::PublishedSegmentState& current,
+                        FieldId field) const;
     };
 
     ReopenPlan

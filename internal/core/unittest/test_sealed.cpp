@@ -5323,6 +5323,39 @@ TEST(SealedSegmentLoad, StagedIndexCapabilitySkipsUnavailableRawBinlog) {
     ASSERT_EQ(replacement.diff.indexes_to_replace.at(scalar).size(), 1);
     EXPECT_EQ(replacement.diff.indexes_to_replace.at(scalar)[0].index_build_id,
               8002);
+    auto described = [](const auto& plan) {
+        return nlohmann::json::parse(plan.Describe());
+    };
+    ASSERT_EQ(replacement.diff.binlogs_to_replace.size(), 1);
+    auto actions = described(replacement);
+    EXPECT_TRUE(actions.at("binlogs").empty());
+    EXPECT_EQ(actions.at("indexes").at(0).at("build"), 8002);
+    config.set_prefer_field_data_when_index_has_raw_data(true);
+    auto preferred = sealed->PlanReopen(&context, target, nullptr, {});
+    EXPECT_EQ(described(preferred).at("binlogs"),
+              nlohmann::json::array({scalar.get()}));
+    config.set_prefer_field_data_when_index_has_raw_data(false);
+
+    // The same packed file is required when its PK sibling is projected.
+    auto packed = target;
+    packed.set_storageversion(STORAGE_V2);
+    packed.clear_binlog_paths();
+    auto* group = packed.add_binlog_paths();
+    group->set_fieldid(9);
+    group->add_child_fields(scalar.get());
+    group->add_child_fields(schema->get_primary_field_id().value().get());
+    group->add_binlogs()->set_log_path("/packed-replacement");
+    auto mixed = sealed->PlanReopen(&context, packed, nullptr, {});
+    ASSERT_EQ(mixed.diff.binlogs_to_replace.size(), 1);
+    auto& projection = mixed.diff.binlogs_to_replace.front().first;
+    ASSERT_EQ(projection.size(), 2);
+    EXPECT_EQ(described(mixed).at("binlogs"), nlohmann::json::array({9}));
+    // A projected action can be narrower than the physical child list.
+    projection = {scalar};
+    EXPECT_TRUE(described(mixed).at("binlogs").empty());
+    mixed.diff.indexes_to_replace.at(scalar).front().skipped = true;
+    EXPECT_EQ(described(mixed).at("binlogs"), nlohmann::json::array({9}));
+
     auto stale = sealed->PlanReopen(&context, target, nullptr, {});
     auto fork = sealed->PinReadState();
     EXPECT_FALSE(fork->ExecuteReopenPlan(&context, replacement));
@@ -5342,6 +5375,9 @@ TEST(SealedSegmentLoad, StagedIndexCapabilitySkipsUnavailableRawBinlog) {
                 "/retained-index-raw-missing");
         }
     }
+    auto retained = sealed->PlanReopen(&context, target, nullptr, {});
+    ASSERT_EQ(retained.diff.binlogs_to_replace.size(), 1);
+    EXPECT_TRUE(described(retained).at("binlogs").empty());
     ASSERT_NO_THROW(sealed->Reopen(&context, target));
     EXPECT_TRUE(sealed->HasIndex(scalar));
     EXPECT_FALSE(sealed->HasFieldData(scalar));
@@ -5349,6 +5385,10 @@ TEST(SealedSegmentLoad, StagedIndexCapabilitySkipsUnavailableRawBinlog) {
     // Without the target index, the missing raw data must fail the reopen.
     const auto before = sealed->TestGetPublishedStateSnapshot();
     target.clear_index_infos();
+    auto dropped = sealed->PlanReopen(&context, target, nullptr, {});
+    ASSERT_TRUE(dropped.diff.indexes_to_drop.contains(scalar));
+    EXPECT_EQ(described(dropped).at("binlogs"),
+              nlohmann::json::array({scalar.get()}));
     EXPECT_THROW(sealed->Reopen(&context, target), std::exception);
     EXPECT_EQ(sealed->TestGetPublishedStateSnapshot(), before);
 }

@@ -690,6 +690,16 @@ class SegmentLoadInfo {
         return field_index_has_raw_data_.count(field_id) > 0;
     }
 
+    // A per-field capability cannot identify which of several staged
+    // indexes will supply the final published capability.
+    [[nodiscard]] bool
+    SingleIndexSkipsRawFieldData(FieldId field,
+                                 const SealedFieldLayoutPtr& fields) const {
+        auto it = field_index_id_cache_.find(field);
+        return it != field_index_id_cache_.end() && it->second.size() == 1 &&
+               IndexSkipsRawFieldData(field, fields);
+    }
+
     [[nodiscard]] bool
     HasFieldInSchema(FieldId field_id) const {
         return field_id.get() < START_USER_FIELDID ||

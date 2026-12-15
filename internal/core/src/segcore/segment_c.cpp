@@ -349,25 +349,14 @@ AsyncReopenSealedSegmentWithCollection(CTraceContext trace,
                                                 nullptr);
 }
 
-namespace {
-using ReopenSegment = milvus::segcore::ChunkedSegmentSealedImpl;
-
-struct PlannedReopen {
-    ReopenSegment::ReopenPlan plan;
-    std::string actions;
-    bool executed = false;
-};
-
 // Export physical reads from the admitted diff. Eager and lazy projections of
 // one target group share its metadata, but remain separate execution actions.
 std::string
-DescribeReopen(const ReopenSegment::ReopenPlan& plan) {
+milvus::segcore::ChunkedSegmentSealedImpl::ReopenPlan::Describe() const {
     using Json = nlohmann::json;
-    const auto& diff = plan.diff;
-    const auto current = plan.baseline.lock();
+    const auto current = baseline.lock();
     if (!current ||
-        current->fields->get_schema_version() !=
-            plan.fields->get_schema_version() ||
+        current->fields->get_schema_version() != fields->get_schema_version() ||
         diff.load_external_manifest || !diff.fields_to_fill_default.empty() ||
         !diff.interim_indexes_to_build.empty() ||
         !diff.text_indexes_to_create.empty() ||
@@ -390,9 +379,21 @@ DescribeReopen(const ReopenSegment::ReopenPlan& plan) {
             }
         }
     }
+    const bool prefer_field_data =
+        SegcoreConfig::default_config()
+            .get_prefer_field_data_when_index_has_raw_data();
     for (const auto* batch :
          {&diff.binlogs_to_load, &diff.binlogs_to_replace}) {
-        for (const auto& [_, binlog] : *batch) {
+        for (const auto& [projection, binlog] : *batch) {
+            // LoadBatchFieldData checks the projected fields, not every child
+            // stored in the packed file. One required sibling keeps the read.
+            if (!prefer_field_data && !projection.empty() &&
+                std::all_of(
+                    projection.begin(), projection.end(), [&](FieldId field) {
+                        return CanSkipRawField(*current, field);
+                    })) {
+                continue;
+            }
             result["binlogs"].push_back(binlog.fieldid());
         }
     }
@@ -405,16 +406,25 @@ DescribeReopen(const ReopenSegment::ReopenPlan& plan) {
             if (!emitted_groups.insert(id).second) {
                 continue;
             }
-            const auto& group = plan.target.GetColumnGroups()->at(id);
-            std::vector<int64_t> fields;
+            const auto& group = target.GetColumnGroups()->at(id);
+            std::vector<int64_t> group_fields;
             for (const auto& column : group->columns) {
-                fields.push_back(std::stoll(column));
+                group_fields.push_back(std::stoll(column));
             }
-            result["groups"].push_back(std::move(fields));
+            result["groups"].push_back(std::move(group_fields));
         }
     }
     return result.dump();
 }
+
+namespace {
+using ReopenSegment = milvus::segcore::ChunkedSegmentSealedImpl;
+
+struct PlannedReopen {
+    ReopenSegment::ReopenPlan plan;
+    std::string actions;
+    bool executed = false;
+};
 
 CFuture*
 StartSealedReopen(bool plan_only,
@@ -471,7 +481,7 @@ StartSealedReopen(bool plan_only,
                 if (plan_only) {
                     auto plan =
                         segment->PlanReopen(&ctx, info, layout, metadata);
-                    auto actions = DescribeReopen(plan);
+                    auto actions = plan.Describe();
                     return new PlannedReopen{std::move(plan),
                                              std::move(actions)};
                 }
