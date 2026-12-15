@@ -23,6 +23,7 @@
 #include "exec/QueryContext.h"
 #include "exec/expression/Utils.h"
 #include "fmt/core.h"
+#include "log/Log.h"
 #include "plan/PlanNode.h"
 #include "segcore/SegcoreConfig.h"
 #include "segcore/SegmentInterface.h"
@@ -75,6 +76,38 @@ PhyMvccNode::GetOutput() {
 
     tracer::AddEvent(fmt::format("input_rows: {}", active_count_));
     WaitPrefetch();
+
+    if (!is_source_node_) {
+        auto col_input = GetColumnVector(input_);
+        if (col_input->IsBitmap() &&
+            col_input->GetBitmap().is_enumerable_filtered()) {
+            AssertInfo(col_input->size() == active_count_,
+                       "Sparse filter visibility universe mismatch: {} vs {}",
+                       col_input->size(),
+                       active_count_);
+            const size_t before_candidates =
+                col_input->GetBitmap().size() - col_input->GetBitmap().count();
+            TargetBitmap excluded(active_count_);
+            TargetBitmapView mask(excluded);
+            segment_->mask_with_timestamps(
+                mask, query_timestamp_, collection_ttl_timestamp_);
+            segment_->mask_with_delete(mask, active_count_, query_timestamp_);
+            col_input->GetMutableBitmap().inplace_or(mask, active_count_);
+            const size_t after_candidates =
+                col_input->GetBitmap().size() - col_input->GetBitmap().count();
+            LOG_DEBUG(
+                "[SparseFilter] MvccNode applied visibility mask on sparse "
+                "bitset: segment_id={} rows={} candidates_before={} "
+                "candidates_after={}",
+                segment_->get_segment_id(),
+                active_count_,
+                before_candidates,
+                after_candidates);
+            is_finished_ = true;
+            return std::make_shared<RowVector>(
+                std::vector<VectorPtr>{col_input});
+        }
+    }
 
     // ── Sealed-segment fast path (skip timestamp mask) ──
     // On a sealed segment without TTL, when query_ts covers all inserts,

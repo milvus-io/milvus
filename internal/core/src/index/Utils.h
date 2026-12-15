@@ -227,10 +227,23 @@ void inline SetDocIdBits(TargetBitmap* bitmap,
         return masks;
     }();
 
-    auto* words = bitmap->data();
     const auto bitmap_size = bitmap->size();
-
     uintptr_t i = 0;
+    while (i < n && bitmap->is_sparse()) {
+        const uint32_t id = doc_id[i++];
+        if constexpr (AssumeInRange) {
+            assert(id < bitmap_size);
+        } else if (id >= bitmap_size) {
+            continue;
+        }
+        bitmap->set(id);
+    }
+    if (i >= n) {
+        return;
+    }
+
+    auto* words = bitmap->data();
+
     while (i < n) {
         const uintptr_t end = std::min(i + kBitsPerWord, n);
         const uint32_t first = doc_id[i];

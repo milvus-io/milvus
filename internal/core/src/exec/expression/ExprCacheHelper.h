@@ -202,8 +202,14 @@ class ExprCacheHelper {
         RunExprCacheBestEffort([&]() {
             auto key = MakeKey(segment, snapshot, expr_signature);
             ExprResCacheManager::Value v;
-            v.result = result;
-            v.valid_result = valid;
+            v.result =
+                result->is_sparse()
+                    ? std::make_shared<TargetBitmap>(result->clone_dense())
+                    : result;
+            v.valid_result =
+                valid->is_sparse()
+                    ? std::make_shared<TargetBitmap>(valid->clone_dense())
+                    : valid;
             v.active_count = active_count;
             v.eval_duration_us = eval_us;
             manager->Put(key, v);
@@ -331,6 +337,18 @@ class ExprCacheHelper {
                 .count();
         CheckFlightCancellation(options);
         auto owned = OwnResult(std::move(out));
+        std::shared_ptr<TargetBitmap> cache_result = owned.result;
+        std::shared_ptr<TargetBitmap> cache_valid = owned.valid;
+        auto ensure_dense_cache_copy = [&]() {
+            if (cache_result && cache_result->is_sparse()) {
+                cache_result =
+                    std::make_shared<TargetBitmap>(cache_result->clone_dense());
+            }
+            if (cache_valid && cache_valid->is_sparse()) {
+                cache_valid =
+                    std::make_shared<TargetBitmap>(cache_valid->clone_dense());
+            }
+        };
         if (handle) {
             RunExprCacheBestEffort([&] {
                 if (can_share && current() && coordinator.HasWaiters(handle) &&
@@ -341,12 +359,13 @@ class ExprCacheHelper {
                     auto lease =
                         manager.TryAcquireMaterialization(active_count);
                     if (lease) {
+                        ensure_dense_cache_copy();
                         coordinator.Complete(
                             handle,
                             std::make_shared<Coordinator::Bitmaps>(
                                 std::move(*lease),
-                                *owned.result,
-                                *owned.valid));
+                                *cache_result,
+                                *cache_valid));
                     }
                 }
             });
@@ -355,9 +374,10 @@ class ExprCacheHelper {
             ticket = coordinator.TakeAdmission(handle);
         }
         if (enable_cache_write && current()) {
+            ensure_dense_cache_copy();
             ExprResCacheManager::Value value;
-            value.result = owned.result;
-            value.valid_result = owned.valid;
+            value.result = cache_result;
+            value.valid_result = cache_valid;
             value.active_count = active_count;
             value.eval_duration_us = eval_us;
             manager.PutAdmitted(key, value, ticket);

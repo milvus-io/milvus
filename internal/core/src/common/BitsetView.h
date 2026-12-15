@@ -33,6 +33,10 @@ class BitsetView : public knowhere::BitsetView {
     BitsetView() = default;
     ~BitsetView() = default;
 
+    explicit BitsetView(knowhere::BitsetView view)
+        : knowhere::BitsetView(std::move(view)) {
+    }
+
     BitsetView(const std::nullptr_t value)  // NOLINT
         : knowhere::BitsetView(value) {     // NOLINT
     }
@@ -57,6 +61,9 @@ class BitsetView : public knowhere::BitsetView {
         if (empty()) {
             return true;
         }
+        if (enumerable()) {
+            return count() == size();
+        }
         if (has_out_ids()) {
             for (size_t i = 0; i < size(); ++i) {
                 if (!test(i)) {
@@ -74,6 +81,9 @@ class BitsetView : public knowhere::BitsetView {
     none() const {
         if (empty()) {
             return true;
+        }
+        if (enumerable()) {
+            return count() == 0;
         }
         if (has_out_ids()) {
             for (size_t i = 0; i < size(); ++i) {
@@ -100,7 +110,7 @@ class BitsetView : public knowhere::BitsetView {
                    offset,
                    size,
                    this->size());
-        return {data() + (offset >> 3), size};
+        return BitsetView(knowhere::BitsetView::DenseSubview(offset, size));
     }
 };
 

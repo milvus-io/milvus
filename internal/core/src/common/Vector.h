@@ -127,14 +127,22 @@ class ColumnVector final : public SimpleVector {
     //            std::make_shared<FieldData<bool>>(DataType::BOOL, std::move(data));
     //    }
 
+    struct AllValidTag {};
+
     // the size is the number of bits
     // TODO: separate the usage of bitmap from scalar field data
     ColumnVector(TargetBitmap&& bitmap, TargetBitmap&& valid_bitmap)
         : SimpleVector(DataType::INT8, bitmap.size()),
           is_bitmap_(true),
+          bitmap_values_(std::make_shared<TargetBitmap>(std::move(bitmap))),
           valid_values_(std::move(valid_bitmap)) {
-        values_ = std::make_shared<FieldBitsetImpl<uint8_t>>(DataType::INT8,
-                                                             std::move(bitmap));
+    }
+
+    ColumnVector(TargetBitmap&& bitmap, AllValidTag)
+        : SimpleVector(DataType::INT8, bitmap.size()),
+          is_bitmap_(true),
+          bitmap_values_(std::make_shared<TargetBitmap>(std::move(bitmap))),
+          valid_all_true_(true) {
     }
 
     ColumnVector(FieldDataPtr&& value,
@@ -160,7 +168,8 @@ class ColumnVector final : public SimpleVector {
 
     virtual ~ColumnVector() override {
         values_.reset();
-        valid_values_.reset();
+        bitmap_values_.reset();
+        valid_values_.clear();
     }
 
     void*
@@ -189,11 +198,12 @@ class ColumnVector final : public SimpleVector {
     void
     SetValueAt(size_t index, const T& value) {
         AssertInfo(index < length_, "SetValueAt index out of range");
-        *(reinterpret_cast<T*>(values_->Data()) + index) = value;
+        *(reinterpret_cast<T*>(GetRawData()) + index) = value;
     }
 
     void
     nullAt(size_t index) {
+        EnsureValidValuesMaterialized();
         // Update null_count_ when setting a value to null
         if (valid_values_[index]) {
             // Was valid, now null: increment count
@@ -204,6 +214,9 @@ class ColumnVector final : public SimpleVector {
 
     void
     clearNullAt(size_t index) {
+        if (valid_all_true_) {
+            return;
+        }
         // Update null_count_ when clearing a null value
         if (!valid_values_[index]) {
             // Was null, now valid: decrement count
@@ -217,28 +230,76 @@ class ColumnVector final : public SimpleVector {
 
     bool
     ValidAt(size_t index) override {
+        if (valid_all_true_) {
+            return true;
+        }
         return valid_values_[index];
     }
 
     void*
     GetRawData() const {
+        if (is_bitmap_) {
+            return bitmap_values_->data();
+        }
         return values_->Data();
     }
 
     void*
     GetValidRawData() {
+        EnsureValidValuesMaterialized();
         return valid_values_.data();
     }
 
     template <typename As>
     As*
     RawAsValues() const {
-        return reinterpret_cast<As*>(values_->Data());
+        return reinterpret_cast<As*>(GetRawData());
     }
 
     bool
     IsBitmap() const {
         return is_bitmap_;
+    }
+
+    const TargetBitmap&
+    GetBitmap() const {
+        AssertInfo(is_bitmap_ && bitmap_values_ != nullptr,
+                   "GetBitmap can only be called on bitmap ColumnVector");
+        return *bitmap_values_;
+    }
+
+    TargetBitmap&
+    GetMutableBitmap() {
+        AssertInfo(
+            is_bitmap_ && bitmap_values_ != nullptr,
+            "GetMutableBitmap can only be called on bitmap ColumnVector");
+        return *bitmap_values_;
+    }
+
+    std::shared_ptr<const TargetBitmap>
+    GetBitmapPtr() const {
+        AssertInfo(is_bitmap_ && bitmap_values_ != nullptr,
+                   "GetBitmapPtr can only be called on bitmap ColumnVector");
+        return bitmap_values_;
+    }
+
+    // Fold UNKNOWN/NULL rows into FALSE and flip in-place to filtered polarity
+    // (1 = excluded, 0 = definitely TRUE). Preserves Sparse representation when
+    // bitmap_values_ is Sparse.
+    bool
+    ConvertToFilteredBitset() {
+        AssertInfo(is_bitmap_ && bitmap_values_ != nullptr,
+                   "ConvertToFilteredBitset can only be called on bitmap "
+                   "ColumnVector");
+        if (valid_all_true_ || valid_values_.all()) {
+            bitmap_values_->flip();
+            valid_all_true_ = true;
+            return true;
+        }
+        bitmap_values_->inplace_and(valid_values_, length_);
+        bitmap_values_->flip();
+        valid_values_.set();
+        return false;
     }
 
     void
@@ -292,6 +353,8 @@ class ColumnVector final : public SimpleVector {
                    static_cast<int>(type()),
                    static_cast<int>(other.type()));
 
+        EnsureValidValuesMaterialized();
+        other.EnsureValidValuesMaterialized();
         auto old_size = length_;
         values_->FillFieldData(other.GetRawData(), other.size());
 
@@ -344,9 +407,17 @@ class ColumnVector final : public SimpleVector {
         if (len == 0) {
             return true;
         }
+        if (bitmap_values_->is_sparse()) {
+            if (!valid_all_true_ && !valid_values_.all()) {
+                return false;
+            }
+            return bitmap_values_->all();
+        }
+        if (valid_all_true_) {
+            return bitmap_values_->all();
+        }
 
-        const uint64_t* data =
-            reinterpret_cast<const uint64_t*>(values_->Data());
+        const uint64_t* data = reinterpret_cast<const uint64_t*>(GetRawData());
         const uint64_t* valid =
             reinterpret_cast<const uint64_t*>(valid_values_.data());
 
@@ -386,9 +457,17 @@ class ColumnVector final : public SimpleVector {
         if (len == 0) {
             return true;
         }
+        if (bitmap_values_->is_sparse()) {
+            if (!valid_all_true_ && !valid_values_.all()) {
+                return false;
+            }
+            return bitmap_values_->none();
+        }
+        if (valid_all_true_) {
+            return bitmap_values_->none();
+        }
 
-        const uint64_t* data =
-            reinterpret_cast<const uint64_t*>(values_->Data());
+        const uint64_t* data = reinterpret_cast<const uint64_t*>(GetRawData());
         const uint64_t* valid =
             reinterpret_cast<const uint64_t*>(valid_values_.data());
 
@@ -419,9 +498,20 @@ class ColumnVector final : public SimpleVector {
     }
 
  private:
+    void
+    EnsureValidValuesMaterialized() const {
+        if (valid_all_true_) {
+            bitset::ScopedSparseBitsetPolicySuppression suppress;
+            valid_values_ = TargetBitmap(length_, true);
+            valid_all_true_ = false;
+        }
+    }
+
     bool is_bitmap_;  // TODO: remove the field after implementing BitmapVector
     FieldDataPtr values_;
-    TargetBitmap valid_values_;  // false means the value is null
+    mutable std::shared_ptr<TargetBitmap> bitmap_values_;
+    mutable TargetBitmap valid_values_;  // false means the value is null
+    mutable bool valid_all_true_{false};
 };
 
 using ColumnVectorPtr = std::shared_ptr<ColumnVector>;
