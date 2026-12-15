@@ -1018,6 +1018,18 @@ BuildSession::Materialize() {
                               });
                 return;
             }
+            if (is_element_nullable_struct_scalar) {
+                // Element-nullable struct scalar sub-fields never prefix-pad
+                // partial columns (ValidateStructScalarRows enforces either an
+                // absent column or expected_rows), so stream batches directly
+                // into the materializer.
+                visit_primary(storage::kStreamingInflightBytes,
+                              label,
+                              req_.expected_rows,
+                              add,
+                              noop_missing);
+                return;
+            }
             if (std::holds_alternative<V1BinlogBuildSource>(req_.source) ||
                 req_.family == index::families::kVectorDisk) {
                 // Stream first so disk-vector input never retains the whole

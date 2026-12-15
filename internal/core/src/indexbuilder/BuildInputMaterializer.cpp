@@ -176,6 +176,35 @@ BatchValidity(const FieldDataPtr& batch) {
                                : ValidityView{};
 }
 
+struct ArrayBatchRows {
+    size_t rows{0};
+    const ArrayValue* native{nullptr};
+    const Array* legacy{nullptr};
+};
+
+ArrayBatchRows
+InspectArrayBatch(const FieldDataPtr& input) {
+    ArrayBatchRows result;
+    result.rows = input->Length();
+    if (dynamic_cast<const FieldData<ArrayValue>*>(input.get()) != nullptr) {
+        result.native = static_cast<const ArrayValue*>(input->Data());
+        AssertInfo(result.native != nullptr || result.rows == 0,
+                   "native ARRAY batch has null data for {} rows",
+                   result.rows);
+    } else {
+        const bool is_legacy_array =
+            dynamic_cast<const FieldDataImpl<Array, true>*>(input.get()) !=
+            nullptr;
+        AssertInfo(is_legacy_array,
+                   "ARRAY batch has unexpected FieldData storage");
+        result.legacy = static_cast<const Array*>(input->Data());
+        AssertInfo(result.legacy != nullptr || result.rows == 0,
+                   "ARRAY batch has null data for {} rows",
+                   result.rows);
+    }
+    return result;
+}
+
 template <typename T>
 class TypedMaterializerBase : public BuildInputMaterializer {
  public:
@@ -369,15 +398,14 @@ class ArrayViewMaterializer final : public TypedMaterializerBase<ArrayView> {
             ThrowInfo(Unsupported,
                       "ordinary ARRAY index cannot consume native list data");
         }
+        const auto batch_rows = InspectArrayBatch(input);
         auto batch = std::make_unique<Batch>();
         batch->owner = input;
         batch->validity = BatchValidity(input);
-        batch->views.reserve(input->Length());
-        for (size_t row = 0; row < input->Length(); ++row) {
+        batch->views.reserve(batch_rows.rows);
+        for (size_t row = 0; row < batch_rows.rows; ++row) {
             const bool valid = !batch->validity || batch->validity[row];
-            const auto* array =
-                valid ? static_cast<const Array*>(input->RawValue(row))
-                      : nullptr;
+            const auto* array = valid ? &batch_rows.legacy[row] : nullptr;
             if (valid)
                 ValidateArrayRow(*array, element_type_, row, true);
             const bool empty = !valid || array->length() == 0;
@@ -393,7 +421,7 @@ class ArrayViewMaterializer final : public TypedMaterializerBase<ArrayView> {
                 !empty && array->is_element_nullable(),
                 !empty && array->has_invalid_element());
         }
-        this->AddRows(input->Length());
+        this->AddRows(batch_rows.rows);
         batches_.push_back(std::move(batch));
     }
 
@@ -468,14 +496,12 @@ class NestedArrayMaterializer final : public TypedMaterializerBase<T> {
             batch->valid.Append(batch->values.size(), present);
             batch->values.push_back(val);
         };
-        const bool native =
-            dynamic_cast<const FieldData<ArrayValue>*>(input.get()) != nullptr;
-        for (size_t row = 0; row < input->Length(); ++row) {
+        const auto batch_rows = InspectArrayBatch(input);
+        for (size_t row = 0; row < batch_rows.rows; ++row) {
             if (validity && !validity[row])
                 continue;
-            if (native) {
-                const auto& value =
-                    *static_cast<const ArrayValue*>(input->RawValue(row));
+            if (batch_rows.native != nullptr) {
+                const auto& value = batch_rows.native[row];
                 if (value.is_null())
                     continue;
                 const auto view = value.View();
@@ -493,8 +519,7 @@ class NestedArrayMaterializer final : public TypedMaterializerBase<T> {
                         present, present ? view.get_data_unchecked<T>(i) : T{});
                 }
             } else {
-                const auto& array =
-                    *static_cast<const Array*>(input->RawValue(row));
+                const auto& array = batch_rows.legacy[row];
                 ValidateArrayRow(array, element_type_, row, true);
                 elements_.Add(array.length());
                 for (int i = 0; i < array.length(); ++i) {
@@ -513,7 +538,7 @@ class NestedArrayMaterializer final : public TypedMaterializerBase<T> {
                 }
             }
         }
-        this->AddRows(input->Length());
+        this->AddRows(batch_rows.rows);
         batches_.push_back(std::move(batch));
     }
 
@@ -554,15 +579,13 @@ class NestedBoolMaterializer final : public TypedMaterializerBase<bool> {
             input != nullptr && input->get_data_type() == DataType::ARRAY,
             "nested BOOL ARRAY source has incompatible field data");
         const auto validity = BatchValidity(input);
-        const bool native =
-            dynamic_cast<const FieldData<ArrayValue>*>(input.get()) != nullptr;
+        const auto batch_rows = InspectArrayBatch(input);
         size_t size = 0;
-        for (size_t row = 0; row < input->Length(); ++row) {
+        for (size_t row = 0; row < batch_rows.rows; ++row) {
             if (validity && !validity[row])
                 continue;
-            if (native) {
-                const auto& value =
-                    *static_cast<const ArrayValue*>(input->RawValue(row));
+            if (batch_rows.native != nullptr) {
+                const auto& value = batch_rows.native[row];
                 if (value.is_null())
                     continue;
                 const auto view = value.View();
@@ -574,8 +597,7 @@ class NestedBoolMaterializer final : public TypedMaterializerBase<bool> {
                 elements_.Add(view.size());
                 size += view.size();
             } else {
-                const auto& array =
-                    *static_cast<const Array*>(input->RawValue(row));
+                const auto& array = batch_rows.legacy[row];
                 ValidateArrayRow(array, DataType::BOOL, row, false);
                 elements_.Add(array.length());
                 size += array.length();
@@ -585,12 +607,11 @@ class NestedBoolMaterializer final : public TypedMaterializerBase<bool> {
         batch->values = size == 0 ? nullptr : std::make_unique<bool[]>(size);
         batch->size = size;
         size_t next = 0;
-        for (size_t row = 0; row < input->Length(); ++row) {
+        for (size_t row = 0; row < batch_rows.rows; ++row) {
             if (validity && !validity[row])
                 continue;
-            if (native) {
-                const auto& value =
-                    *static_cast<const ArrayValue*>(input->RawValue(row));
+            if (batch_rows.native != nullptr) {
+                const auto& value = batch_rows.native[row];
                 if (value.is_null())
                     continue;
                 const auto view = value.View();
@@ -601,8 +622,7 @@ class NestedBoolMaterializer final : public TypedMaterializerBase<bool> {
                         present ? view.get_data_unchecked<bool>(i) : false;
                 }
             } else {
-                const auto& array =
-                    *static_cast<const Array*>(input->RawValue(row));
+                const auto& array = batch_rows.legacy[row];
                 for (int i = 0; i < array.length(); ++i) {
                     const bool present = array.is_element_valid(i);
                     batch->valid.Append(next, present);
@@ -611,7 +631,7 @@ class NestedBoolMaterializer final : public TypedMaterializerBase<bool> {
                 }
             }
         }
-        this->AddRows(input->Length());
+        this->AddRows(batch_rows.rows);
         batches_.push_back(std::move(batch));
     }
 
@@ -654,31 +674,28 @@ class NestedStringMaterializer final
             input != nullptr && input->get_data_type() == DataType::ARRAY,
             "nested string ARRAY source has incompatible field data");
         const auto validity = BatchValidity(input);
+        const auto batch_rows = InspectArrayBatch(input);
         auto batch = std::make_unique<Batch>();
         batch->owner = input;
-        const bool native =
-            dynamic_cast<const FieldData<ArrayValue>*>(input.get()) != nullptr;
-        for (size_t row = 0; row < input->Length(); ++row) {
+        for (size_t row = 0; row < batch_rows.rows; ++row) {
             if (validity && !validity[row]) {
                 continue;
             }
-            if (native) {
-                const auto& value =
-                    *static_cast<const ArrayValue*>(input->RawValue(row));
+            if (batch_rows.native != nullptr) {
+                const auto& value = batch_rows.native[row];
                 if (value.is_null())
                     continue;
                 const auto view = value.View();
                 elements_.Add(view.size());
                 batch->documents.Append(view);
             } else {
-                const auto& array =
-                    *static_cast<const Array*>(input->RawValue(row));
+                const auto& array = batch_rows.legacy[row];
                 ValidateArrayRow(array, element_type_, row, false);
                 elements_.Add(array.length());
                 batch->documents.Append(array);
             }
         }
-        this->AddRows(input->Length());
+        this->AddRows(batch_rows.rows);
         batches_.push_back(std::move(batch));
     }
 
@@ -731,7 +748,8 @@ class StreamingNestedTextMaterializer final : public BuildInputMaterializer {
         AssertInfo(
             input != nullptr && input->get_data_type() == DataType::ARRAY,
             "nested string ARRAY source has incompatible field data");
-        const auto rows = input->Length();
+        const auto batch_rows = InspectArrayBatch(input);
+        const auto rows = batch_rows.rows;
         AssertInfo(
             rows <= static_cast<size_t>(std::numeric_limits<int64_t>::max()) &&
                 rows_seen_ <= expected_rows_ &&
@@ -741,19 +759,18 @@ class StreamingNestedTextMaterializer final : public BuildInputMaterializer {
 
         const auto validity = BatchValidity(input);
         documents_.Clear();
-        const bool native =
-            dynamic_cast<const FieldData<ArrayValue>*>(input.get()) != nullptr;
         for (size_t row = 0; row < rows; ++row) {
             if (validity && !validity[row]) {
                 continue;
             }
-            if (native) {
-                const auto& value =
-                    *static_cast<const ArrayValue*>(input->RawValue(row));
+            if (batch_rows.native != nullptr) {
+                const auto& value = batch_rows.native[row];
+                if (value.is_null()) {
+                    continue;
+                }
                 documents_.Append(value.View());
             } else {
-                const auto& array =
-                    *static_cast<const Array*>(input->RawValue(row));
+                const auto& array = batch_rows.legacy[row];
                 ValidateArrayRow(array, element_type_, row, false);
                 documents_.Append(array);
             }

@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <span>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -83,6 +84,37 @@ AddUsageBytes(size_t& total, size_t bytes) {
     total += bytes;
 }
 
+InvertedNullValidity
+BuildInvertedNullValidity(std::span<const size_t> null_offsets,
+                          size_t count,
+                          bool ignore_null_offsets) {
+    size_t previous = 0;
+    bool first = true;
+    for (const auto offset : null_offsets) {
+        if ((!first && offset <= previous) ||
+            (!ignore_null_offsets && offset >= count)) {
+            ThrowInfo(DataFormatBroken,
+                      "invalid inverted null offset {} for count {}",
+                      offset,
+                      count);
+        }
+        previous = offset;
+        first = false;
+    }
+
+    InvertedNullValidity result;
+    if (ignore_null_offsets || null_offsets.empty()) {
+        result.all_valid = true;
+        return result;
+    }
+    result.all_valid = false;
+    result.valid_bitmap = TargetBitmap(count, true);
+    for (const auto offset : null_offsets) {
+        result.valid_bitmap.reset(offset);
+    }
+    return result;
+}
+
 }  // namespace
 
 template <typename T>
@@ -96,47 +128,58 @@ InvertedIndexStorage<T>::InvertedIndexStorage(
     size_t engine_bytes,
     size_t engine_path_bytes,
     bool element_nullable)
+    : InvertedIndexStorage(
+          std::move(directory),
+          engine,
+          [&] {
+              AssertInfo(engine != nullptr,
+                         "inverted reader requires an engine");
+              AssertInfo(null_offsets != nullptr,
+                         "inverted reader requires immutable null offsets");
+              return BuildInvertedNullValidity(
+                  *null_offsets,
+                  static_cast<size_t>(engine->count()),
+                  nested && !element_nullable);
+          }(),
+          value_type,
+          nested,
+          mmap,
+          engine_bytes,
+          engine_path_bytes) {
+}
+
+template <typename T>
+InvertedIndexStorage<T>::InvertedIndexStorage(
+    std::shared_ptr<storage::LocalDirectory> directory,
+    std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine,
+    InvertedNullValidity validity,
+    DataType value_type,
+    bool nested,
+    bool mmap,
+    size_t engine_bytes,
+    size_t engine_path_bytes)
     : directory_(std::move(directory)),
       engine_(std::move(engine)),
+      all_valid_(validity.all_valid),
+      valid_bitmap_(std::move(validity.valid_bitmap)),
       value_type_(value_type),
       nested_(nested),
       mmap_(mmap),
       engine_bytes_(engine_bytes),
       engine_path_bytes_(engine_path_bytes) {
     AssertInfo(engine_ != nullptr, "inverted reader requires an engine");
-    AssertInfo(null_offsets != nullptr,
-               "inverted reader requires immutable null offsets");
     AssertInfo(CompatibleReaderType<T>(value_type_),
                "inverted reader type {} does not match its interface",
                static_cast<int>(value_type_));
     AssertInfo(!mmap_ || directory_ != nullptr,
                "mmap inverted reader requires a directory owner");
     count_ = engine_->count();
-    const bool ignore_null_offsets = nested_ && !element_nullable;
-    size_t previous = 0;
-    bool first = true;
-    for (const auto offset : *null_offsets) {
-        if ((!first && offset <= previous) ||
-            (!ignore_null_offsets && offset >= count_)) {
-            ThrowInfo(DataFormatBroken,
-                      "invalid inverted null offset {} for count {}",
-                      offset,
-                      count_);
-        }
-        previous = offset;
-        first = false;
-    }
-
-    // See the valid_bitmap_ declaration: materialize validity once here so no
-    // query replays the offsets, and keep the all-valid case allocation-free.
-    if (ignore_null_offsets || null_offsets->empty()) {
-        all_valid_ = true;
-    } else {
-        valid_bitmap_ = TargetBitmap(count_, true);
-        for (const auto offset : *null_offsets) {
-            valid_bitmap_.reset(offset);
-        }
-    }
+    AssertInfo(
+        all_valid_ ? valid_bitmap_.empty() : valid_bitmap_.size() == count_,
+        "inverted validity bitmap size {} disagrees with engine count "
+        "{}",
+        valid_bitmap_.size(),
+        count_);
 }
 
 template <typename T>

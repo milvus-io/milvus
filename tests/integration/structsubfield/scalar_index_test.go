@@ -60,10 +60,10 @@ const (
 	lastElementOnly
 	afterIndex
 )
-const (
-	nullSlot       int64 = -9999
-	firstBatchSize       = 1025
-)
+
+const nullSlot int64 = -9999
+
+const firstBatchSize = 1025
 
 func scalarPK(group, row int) int64 {
 	return int64(10000*(group+1) + row)
@@ -252,7 +252,7 @@ func (s *StructSubFieldSuite) checkScalarRows(ctx context.Context, name, phase s
 					if j < 0 || j >= 8 {
 						s.T().Fatalf("%s: invalid offset %d for row %d", expr, j, pk)
 					}
-					got = append(got, pk*10+int64(j))
+					got = append(got, pk*10+j)
 				}
 			} else {
 				got = append(got, pk)

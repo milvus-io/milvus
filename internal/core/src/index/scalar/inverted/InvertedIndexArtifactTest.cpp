@@ -551,5 +551,124 @@ TEST(InvertedIndexArtifactTest,
     });
 }
 
+TEST(InvertedIndexArtifactTest,
+     MultiBlockNullOffsetStreamingRoundTripAndValidation) {
+    constexpr size_t kTotal = 10000;
+    const auto& backend =
+        ScalarReaderBackends().Get<int64_t>("InvertedInt64Nested");
+    std::vector<int64_t> values(kTotal, 0);
+    ScalarTestData<int64_t> data(std::move(values));
+    data.domain = Domain::Element;
+    data.validity_present = true;
+    // Leave every 10th element valid so there are 9,000 null offsets, crossing
+    // the 8,192-offset (64 KiB) block boundary during decoding.
+    for (size_t i = 0; i < kTotal; ++i) {
+        if (i % 10 == 0) {
+            data.values[i] = static_cast<int64_t>(i % 20 == 0 ? 10 : 20);
+        } else {
+            data.validity.reset(i);
+        }
+    }
+    const ScalarTestInput<int64_t> input(data);
+    auto build_params = backend.BuildParams();
+    build_params[ELEMENT_NULLABLE] = true;
+    auto builder =
+        BuilderRegistry<ScalarBuildInput<int64_t>>::Instance().Create(
+            families::kInverted, build_params);
+    ASSERT_NE(builder, nullptr);
+    auto artifact = std::move(*builder).Build(input.View());
+
+    for (const bool packed : {false, true}) {
+        const auto persisted =
+            packed ? SerializeV3(*artifact) : SerializeV1V2(*artifact);
+        for (const bool async : {false, true}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "packed=" << packed << " async=" << async);
+            auto open_source = [&](const TestArtifactData& target) {
+                auto source = [&]() -> OpenedIndexSource {
+                    if (!packed) {
+                        return LegacyIndexSource{
+                            std::make_shared<TestArtifactSource>(
+                                target, storage::Generation::V1V2),
+                            async};
+                    }
+                    auto input_stream =
+                        std::make_shared<storage::RemoteInputStream>(
+                            std::make_shared<arrow::io::BufferReader>(
+                                MakePackedArtifactBuffer(target)));
+                    if (async) {
+                        return PackedIndexSource{std::shared_ptr<
+                            storage::AsyncIndexEntryReader>(
+                            folly::coro::blockingWait(
+                                folly::coro::co_withExecutor(
+                                    storage::ResolveLoadExecutor(
+                                        {}, proto::common::LoadPriority::HIGH),
+                                    storage::AsyncIndexEntryReader::Open(
+                                        input_stream,
+                                        0,
+                                        proto::common::LoadPriority::HIGH))))};
+                    }
+                    return PackedIndexSource{
+                        std::shared_ptr<storage::IndexEntryReader>(
+                            storage::IndexEntryReader::Open(
+                                input_stream, input_stream->Size()))};
+                }();
+                storage::LoadOptions options;
+                options.mmap_dir_path = "/tmp";
+                options.params = backend.LoadParams({.row_count = kTotal});
+                options.params[ELEMENT_NULLABLE] = true;
+                return LoaderRegistry::Instance()
+                    .Lookup(families::kInverted)
+                    .Load({std::move(source),
+                           std::move(options),
+                           TestIndexCacheConfig()});
+            };
+
+            auto index = open_source(persisted);
+            auto reader = index->CreateReader(nullptr);
+            ASSERT_NE(reader, nullptr);
+            ASSERT_EQ(reader->Count(), static_cast<int64_t>(kTotal));
+            const auto* null_reader =
+                dynamic_cast<const INullReader*>(reader.get());
+            const auto* pred_reader =
+                dynamic_cast<const IScalarPredicateReader<int64_t>*>(
+                    reader.get());
+            ASSERT_NE(null_reader, nullptr);
+            ASSERT_NE(pred_reader, nullptr);
+            const auto is_null = null_reader->IsNull();
+            const auto is_not_null = null_reader->IsNotNull();
+            const int64_t key = 10;
+            const auto eq = pred_reader->In(1, &key);
+            const auto neq = pred_reader->NotIn(1, &key);
+            EXPECT_EQ(is_null.count(), 9000);
+            EXPECT_EQ(is_not_null.count(), 1000);
+            EXPECT_EQ(eq.count(), 500);
+            EXPECT_EQ(neq.count(), 500);
+            for (size_t i = 0; i < kTotal; ++i) {
+                EXPECT_EQ(is_null[i], i % 10 != 0) << i;
+                EXPECT_EQ(is_not_null[i], i % 10 == 0) << i;
+                EXPECT_EQ(eq[i], i % 20 == 0) << i;
+                EXPECT_EQ(neq[i], i % 10 == 0 && i % 20 != 0) << i;
+            }
+
+            // Corrupt the block boundary (offset 8,192 <= offset 8,191) and
+            // verify streaming validation catches non-increasing offsets across
+            // blocks.
+            auto bad = persisted;
+            auto& bytes = bad.entries.at(INDEX_NULL_OFFSET);
+            ASSERT_GE(bytes.size(), 8193 * sizeof(size_t));
+            size_t prev_offset = 0;
+            std::memcpy(&prev_offset,
+                        bytes.data() + 8191 * sizeof(size_t),
+                        sizeof(size_t));
+            std::memcpy(bytes.data() + 8192 * sizeof(size_t),
+                        &prev_offset,
+                        sizeof(size_t));
+            ExpectSegcoreError(ErrorCode::DataFormatBroken,
+                               [&] { static_cast<void>(open_source(bad)); });
+        }
+    }
+}
+
 }  // namespace
 }  // namespace milvus::index::test

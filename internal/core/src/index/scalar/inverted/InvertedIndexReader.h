@@ -52,6 +52,11 @@ IsSupportedType(DataType type) {
 
 }  // namespace inverted_params
 
+struct InvertedNullValidity {
+    bool all_valid{true};
+    TargetBitmap valid_bitmap;
+};
+
 template <typename T>
 /** @brief Owns the Tantivy engine, validity and optional backing directory. */
 struct InvertedIndexStorage {
@@ -65,6 +70,15 @@ struct InvertedIndexStorage {
         size_t engine_bytes,
         size_t engine_path_bytes,
         bool element_nullable = false);
+    InvertedIndexStorage(
+        std::shared_ptr<storage::LocalDirectory> directory,
+        std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine,
+        InvertedNullValidity validity,
+        DataType value_type,
+        bool nested,
+        bool mmap,
+        size_t engine_bytes,
+        size_t engine_path_bytes);
     int64_t
     MemoryUsage() const;
     cachinglayer::ResourceUsage
