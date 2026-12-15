@@ -80,3 +80,21 @@ func TestReopenColumnLoadParity(t *testing.T) {
 		})
 	}
 }
+
+func TestReopenUnsupportedColumnFallback(t *testing.T) {
+	field := &schemapb.FieldSchema{FieldID: 100, Name: "items", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Int64, ElementNullable: true}
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{field}}
+	log := &datapb.FieldBinlog{FieldID: 20, ChildFields: []int64{100}, Binlogs: []*datapb.Binlog{{MemorySize: 64, EntriesNum: 8}}}
+	info := &querypb.SegmentLoadInfo{StorageVersion: storage.StorageV2, BinlogPaths: []*datapb.FieldBinlog{log}}
+	check := func() {
+		t.Helper()
+		got, reason, err := EstimateReopenResource(t.Context(), schema, info, ReopenActions{Binlogs: []int64{20}}, SegmentLoadingEstimateOptions{}, nil)
+		require.NoError(t, err)
+		require.NotEmpty(t, reason)
+		require.Zero(t, got)
+	}
+	check() // Native list arrays retain the existing full fallback.
+	log.ChildFields = []int64{common.TimeStampField}
+	log.Binlogs[0].EntriesNum = 0
+	check()
+}

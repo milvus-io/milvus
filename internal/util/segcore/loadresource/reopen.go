@@ -100,7 +100,7 @@ func EstimateReopenResource(ctx context.Context, schema *schemapb.CollectionSche
 				continue
 			}
 			field, err := helper.GetFieldFromID(id)
-			if err != nil || field.GetDataType() == schemapb.DataType_None || field.GetDataType() == schemapb.DataType_Geometry {
+			if err != nil || field.GetDataType() == schemapb.DataType_None || field.GetDataType() == schemapb.DataType_Geometry || typeutil.IsNativeListArrayField(field) {
 				return false
 			}
 		}
