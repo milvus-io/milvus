@@ -336,32 +336,6 @@ func TestValidateTextRequiresStorageV3(t *testing.T) {
 	assert.NoError(t, ValidateTextRequiresStorageV3(textSchema, true))
 }
 
-func TestAllowGrowingSourceFlush(t *testing.T) {
-	ordinarySchema := &schemapb.CollectionSchema{
-		Fields: []*schemapb.FieldSchema{
-			{FieldID: 100, DataType: schemapb.DataType_Int64},
-		},
-	}
-	textSchema := &schemapb.CollectionSchema{
-		Fields: []*schemapb.FieldSchema{
-			{FieldID: 100, DataType: schemapb.DataType_Int64},
-			{FieldID: 101, DataType: schemapb.DataType_Text},
-		},
-	}
-
-	assert.False(t, AllowGrowingSourceFlush(ordinarySchema, false, true))
-	assert.False(t, AllowGrowingSourceFlush(textSchema, false, true))
-	assert.False(t, AllowGrowingSourceFlush(ordinarySchema, true, false))
-	assert.True(t, AllowGrowingSourceFlush(ordinarySchema, true, true))
-	assert.False(t, AllowGrowingSourceFlush(textSchema, true, false))
-	assert.True(t, AllowGrowingSourceFlush(textSchema, true, true))
-	assert.False(t, AllowGrowingSourceFlush(nil, true, false))
-	assert.True(t, AllowGrowingSourceFlush(nil, true, true))
-	assert.Equal(t,
-		AllowGrowingSourceFlush(textSchema, true, false),
-		UseGrowingSourceFlush(textSchema, true, false))
-}
-
 func TestSchema_GetVectorFieldSchemas(t *testing.T) {
 	schemaNormal := &schemapb.CollectionSchema{
 		Name:        "testColl",
@@ -6545,7 +6519,6 @@ func TestValidateMilvusTableSchemaIdentity(t *testing.T) {
 	t.Run("unmapped source partition or clustering key rejected", func(t *testing.T) {
 		for _, field := range []*schemapb.FieldSchema{
 			{FieldID: 102, Name: "partition_key", DataType: schemapb.DataType_Int64, IsPartitionKey: true},
-			{FieldID: 102, Name: common.NamespaceFieldName, DataType: schemapb.DataType_VarChar, IsPartitionKey: true},
 			{FieldID: 102, Name: "clustering_key", DataType: schemapb.DataType_Int64, IsClusteringKey: true},
 		} {
 			sourceWithKey := proto.Clone(source).(*schemapb.CollectionSchema)
@@ -8124,6 +8097,7 @@ func TestMilvusTableStructOriginMarkerIdentity(t *testing.T) {
 				selected := target.StructArrayFields[0].Fields[0]
 				selected.ExternalField = selected.Name
 				original.TypeParams = append(original.TypeParams, &commonpb.KeyValuePair{Key: common.StructSubFieldAddedKey, Value: "true"})
+				original.TypeParams = append(original.TypeParams, &commonpb.KeyValuePair{Key: common.ArrayTextMatchKey, Value: "true"})
 				switch change {
 				case "type":
 					selected.ElementType = schemapb.DataType_Float16Vector

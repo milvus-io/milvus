@@ -25,7 +25,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
-	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/metastore/model"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -73,7 +72,7 @@ func newIndexLineageCaseServer(test indexLineageReadinessCase) (*Server, *model.
 func assertIndexLineageReadiness(t *testing.T, test indexLineageReadinessCase, realTime bool) *indexpb.IndexInfo {
 	t.Helper()
 	s, index := newIndexLineageCaseServer(test)
-	stats := s.selectSegmentIndexesStats(context.Background(), meta.WithCollection(1))
+	stats := s.selectSegmentIndexesStats(context.Background(), 1)
 	for segmentID, state := range test.otherIndexStates {
 		require.Equal(t, state, stats[segmentID].indexStates[20].GetState(), "another live index survives the collector boundary")
 	}

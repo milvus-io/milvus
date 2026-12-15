@@ -17,6 +17,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
+	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
@@ -100,4 +101,163 @@ func TestRedoInterceptorWaitUntilGrowingSegmentReadyReturnsUnrecoverableForDropp
 			require.True(t, status.AsStreamingError(err).IsUnrecoverable())
 		})
 	}
+}
+
+func TestRedoInterceptorWaitRequiredRetriesOutsideAppend(t *testing.T) {
+	interceptor := &redoAppendInterceptor{writerDone: make(chan struct{})}
+	defer interceptor.Close()
+
+	suspended := 0
+	waited := 0
+	attempts := 0
+	ctx := interceptors.WithAppendWait(context.Background(), func(wait func() error) error {
+		suspended++
+		return wait()
+	})
+	msg := message.NewDeleteMessageBuilderV1().
+		WithVChannel("test-vchannel").
+		WithHeader(&messagespb.DeleteMessageHeader{CollectionId: 1}).
+		WithBody(&msgpb.DeleteRequest{}).
+		MustBuildMutable()
+
+	msgID, err := interceptor.DoAppend(ctx, msg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+		attempts++
+		if attempts == 1 {
+			return nil, &WaitRequiredError{
+				Wait: func(context.Context) error {
+					waited++
+					return nil
+				},
+			}
+		}
+		return walimplstest.NewTestMessageID(7), nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, walimplstest.NewTestMessageID(7), msgID)
+	require.Equal(t, 2, attempts)
+	require.Equal(t, 1, waited)
+	require.Equal(t, 1, suspended)
+}
+
+func TestRedoInterceptorWaitRequiredRespectsCallerCancelAndGracefulClose(t *testing.T) {
+	msg := message.NewDeleteMessageBuilderV1().
+		WithVChannel("test-vchannel").
+		WithHeader(&messagespb.DeleteMessageHeader{CollectionId: 1}).
+		WithBody(&msgpb.DeleteRequest{}).
+		MustBuildMutable()
+
+	t.Run("caller canceled", func(t *testing.T) {
+		interceptor := &redoAppendInterceptor{writerDone: make(chan struct{})}
+		defer interceptor.Close()
+
+		callerCtx, cancel := context.WithCancel(context.Background())
+		ctx := WithCallerContext(callerCtx)
+		// Detach outer ctx from caller cancel, matching WAL append behavior.
+		walCtx := context.WithValue(context.Background(), callerContextKey{}, callerCtx)
+		_ = ctx
+
+		started := make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			_, err := interceptor.DoAppend(walCtx, msg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+				return nil, &WaitRequiredError{
+					Wait: func(wctx context.Context) error {
+						close(started)
+						<-wctx.Done()
+						return wctx.Err()
+					},
+				}
+			})
+			done <- err
+		}()
+		<-started
+		cancel()
+		require.ErrorIs(t, <-done, context.Canceled)
+	})
+
+	t.Run("writer stopped", func(t *testing.T) {
+		writerDone := make(chan struct{})
+		interceptor := &redoAppendInterceptor{writerDone: writerDone}
+		defer interceptor.Close()
+
+		started := make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			_, err := interceptor.DoAppend(context.Background(), msg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+				return nil, &WaitRequiredError{
+					Wait: func(wctx context.Context) error {
+						close(started)
+						<-wctx.Done()
+						return wctx.Err()
+					},
+				}
+			})
+			done <- err
+		}()
+		<-started
+		close(writerDone)
+		err := <-done
+		require.Error(t, err)
+		require.True(t, status.AsStreamingError(err).IsOnShutdown())
+	})
+
+	t.Run("caller canceled even when Wait returns nil", func(t *testing.T) {
+		interceptor := &redoAppendInterceptor{writerDone: make(chan struct{})}
+		defer interceptor.Close()
+
+		callerCtx, cancel := context.WithCancel(context.Background())
+		walCtx := context.WithValue(context.Background(), callerContextKey{}, callerCtx)
+		attempts := 0
+		_, err := interceptor.DoAppend(walCtx, msg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+			attempts++
+			return nil, &WaitRequiredError{
+				Wait: func(context.Context) error {
+					cancel()
+					return nil
+				},
+			}
+		})
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, 1, attempts)
+	})
+
+	t.Run("writer stopped even when Wait returns nil", func(t *testing.T) {
+		writerDone := make(chan struct{})
+		interceptor := &redoAppendInterceptor{writerDone: writerDone}
+		defer interceptor.Close()
+
+		attempts := 0
+		_, err := interceptor.DoAppend(context.Background(), msg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+			attempts++
+			return nil, &WaitRequiredError{
+				Wait: func(context.Context) error {
+					close(writerDone)
+					return nil
+				},
+			}
+		})
+		require.Error(t, err)
+		require.True(t, status.AsStreamingError(err).IsOnShutdown())
+		require.Equal(t, 1, attempts)
+	})
+
+	t.Run("writer already stopped before wait", func(t *testing.T) {
+		writerDone := make(chan struct{})
+		close(writerDone)
+		interceptor := &redoAppendInterceptor{writerDone: writerDone}
+		defer interceptor.Close()
+
+		waited := false
+		_, err := interceptor.DoAppend(context.Background(), msg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+			return nil, &WaitRequiredError{
+				Wait: func(context.Context) error {
+					waited = true
+					return nil
+				},
+			}
+		})
+		require.Error(t, err)
+		require.True(t, status.AsStreamingError(err).IsOnShutdown())
+		require.False(t, waited)
+	})
 }

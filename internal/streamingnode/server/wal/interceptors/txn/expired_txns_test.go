@@ -43,7 +43,7 @@ func TestRetiredTransactionPreservesDefiniteExpiration(t *testing.T) {
 				m.CleanupTxnUntil(1)
 			case "reject commit":
 				require.NoError(t, s.AddNewMessage(ctx, 1))
-				s.AddNewMessageDoneAndKeepalive(1, message.MessageTypeInsert)
+				s.AddNewMessageDoneAndKeepalive(newTxnBodyMessage(1, message.MessageTypeInsert, 0))
 				require.NoError(t, s.RequestCommitAndWait(ctx, 1, 1))
 				s.RejectCommit()
 				m.CleanupTxnUntil(1)
@@ -129,7 +129,7 @@ func TestExpiredTxnEvictionAndReplicaReuse(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, m.expired.contains(replica.TxnContext().TxnID))
 	require.NoError(t, replica.AddNewMessage(ctx, 1))
-	replica.AddNewMessageDoneAndKeepalive(1, message.MessageTypeInsert)
+	replica.AddNewMessageDoneAndKeepalive(newTxnBodyMessage(1, message.MessageTypeInsert, 0))
 	require.NoError(t, replica.RequestCommitAndWait(ctx, 1, 1))
 	replica.CommitDone()
 	m.CleanupTxnUntil(1)
@@ -145,7 +145,7 @@ func TestCleanupAndCommitAdmissionAgreeOnOutcome(t *testing.T) {
 		s, err := m.BeginNewTxn(ctx, newBeginTxnMessage(1, time.Millisecond))
 		require.NoError(t, err)
 		require.NoError(t, s.AddNewMessage(ctx, 1))
-		s.AddNewMessageDoneAndKeepalive(1, message.MessageTypeInsert)
+		s.AddNewMessageDoneAndKeepalive(newTxnBodyMessage(1, message.MessageTypeInsert, 0))
 		start := make(chan struct{})
 		var admitted error
 		var wg sync.WaitGroup
@@ -173,7 +173,7 @@ func TestScopeAbortDoesNotInventCommitFailure(t *testing.T) {
 		s, err := m.BeginNewTxn(ctx, newBeginTxnMessage(1, time.Millisecond))
 		require.NoError(t, err)
 		require.NoError(t, s.AddNewMessage(ctx, 1))
-		s.AddNewMessageDoneAndKeepalive(1, message.MessageTypeInsert)
+		s.AddNewMessageDoneAndKeepalive(newTxnBodyMessage(1, message.MessageTypeInsert, 0))
 		require.NoError(t, s.RequestCommitAndWait(ctx, 1, 1))
 		if committed {
 			s.CommitDone()

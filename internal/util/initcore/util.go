@@ -34,6 +34,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/milvus-io/milvus/internal/util/pathutil"
@@ -121,7 +122,6 @@ func UpdateExprResCacheConfig() {
 		C.int64_t(params.QueryNodeCfg.ExprResCacheMaterializationMaxBytes.GetAsInt64()),
 		C.int64_t(params.QueryNodeCfg.ExprResCacheMemMaxBytes.GetAsInt64()),
 		C.bool(params.QueryNodeCfg.ExprResCacheMemCompressionEnabled.GetAsBool()),
-		C.bool(params.QueryNodeCfg.ExprResCacheMemEnableGrowing.GetAsBool()),
 		C.int32_t(params.QueryNodeCfg.ExprResCacheAdmissionThreshold.GetAsInt32()),
 		C.int64_t(params.QueryNodeCfg.ExprResCacheMinEvalDurationUs.GetAsInt64()),
 		C.int64_t(params.QueryNodeCfg.ExprResCacheDiskMaxBytes.GetAsInt64()),
@@ -174,7 +174,13 @@ func resolveArrowIOThreadPoolCapacity(params *paramtable.ComponentParam) (int, e
 var (
 	initStorageRuntimeOnce sync.Once
 	initStorageRuntimeErr  error
+	s3CRTQueueSizes        atomic.Uint32
 )
+
+// S3CRTQueueSizes returns the startup value for Go FFI filesystem properties.
+func S3CRTQueueSizes() uint32 {
+	return s3CRTQueueSizes.Load()
+}
 
 // InitStorageRuntime configures Arrow and Tokio before any component uses storage.
 // Standalone components share the runtime, including the first initialization error:
@@ -193,6 +199,23 @@ func InitStorageRuntime() error {
 		}
 		status := C.InitStorageRuntime(C.int(cpuThreads), C.int(ioThreads))
 		initStorageRuntimeErr = HandleCStatus(&status, "configure storage runtime failed")
+		if initStorageRuntimeErr != nil {
+			return
+		}
+		// Publish node-local settings once, including on coordinators that open
+		// manifests without initializing the QueryNode filesystem.
+		cfg := &paramtable.Get().MinioCfg
+		if size := cfg.CRTQueueSizes.GetAsUint32(); size > 0 {
+			status = C.InitS3CrtQueueSizes(C.uint32_t(size))
+			initStorageRuntimeErr = HandleCStatus(&status, "InitS3CrtQueueSizes failed")
+			if initStorageRuntimeErr != nil {
+				return
+			}
+			s3CRTQueueSizes.Store(size)
+		}
+		forceFlat := cfg.AzureForceFlatNamespace.GetAsBool()
+		status = C.InitAzureForceFlatNamespace(C.bool(forceFlat))
+		initStorageRuntimeErr = HandleCStatus(&status, "configure Azure flat namespace failed")
 		if initStorageRuntimeErr == nil {
 			mlog.Info(context.TODO(), "storage runtime configured",
 				mlog.Int("cpuThreads", cpuThreads), mlog.Int("ioThreads", ioThreads))
@@ -434,6 +457,30 @@ func registerQueryNodeLoadConfig(ctx context.Context, pt *paramtable.ComponentPa
 		}))
 	}
 	return syncConfig()
+}
+
+func updateLoadSchedulingWeights(urgent, high, low int) {
+	C.SetLoadSchedulingWeights(C.int(urgent), C.int(high), C.int(low))
+}
+
+func registerQueryNodeLoadSchedulingWeights(pt *paramtable.ComponentParam, apply func(int, int, int)) {
+	item := &pt.QueryNodeCfg.LoadSchedulingWeights
+	registerConfigWatcherWithCatchUp(func(syncConfig func()) {
+		for _, key := range append([]string{item.Key}, item.FallbackKeys...) {
+			pt.Watch(key, config.NewHandler(key+".querynode", func(evt *config.Event) {
+				if evt.HasUpdated {
+					syncConfig()
+				}
+			}))
+		}
+	}, func() {
+		weights := item.GetAsStrings()
+		// ParamItem validates all three positive int32 values.
+		urgent, _ := strconv.Atoi(weights[0])
+		high, _ := strconv.Atoi(weights[1])
+		low, _ := strconv.Atoi(weights[2])
+		apply(urgent, high, low)
+	})
 }
 
 // registerLoadFieldDataReadWindowConfig keeps the native read-window

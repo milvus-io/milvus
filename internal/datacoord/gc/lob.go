@@ -184,7 +184,7 @@ func (gc *GarbageCollector) recycleUnusedLOBFiles(ctx context.Context) {
 }
 
 // collectUsedLOBFiles collects all LOB file paths that are referenced by active segments
-// and by dropped segments that are protected by snapshots.
+// and by dropped segments that are protected by DataViews or snapshots.
 // Returns a set of LOB file paths (relative paths within LOB directory).
 // Returns error if any segment's manifest cannot be read, to prevent
 // orphan deletion from removing files that are still in use.
@@ -194,37 +194,30 @@ func (lobCtx *lobGCContext) collectUsedLOBFiles(ctx context.Context) (typeutil.S
 	defer io.Close()
 	usedFiles := typeutil.NewSet[string]()
 
-	// Collect from active (non-dropped) segments
-	activeSegments := lobCtx.gc.Meta.SelectSegments(ctx, meta.SegmentFilterFunc(func(si *meta.SegmentInfo) bool {
-		return si.GetState() != commonpb.SegmentState_Dropped
-	}))
-	for _, segment := range activeSegments {
-		if err := lobCtx.collectLOBFilesFromSegment(ctx, io, segment, usedFiles); err != nil {
-			return nil, err
+	gc := lobCtx.gc
+	segments := gc.Meta.SelectSegments(ctx)
+	children := make(map[int64][]int64)
+	for _, segment := range segments {
+		for _, parent := range segment.GetCompactionFrom() {
+			children[parent] = append(children[parent], segment.GetID())
 		}
 	}
-
-	// Collect from dropped segments that are snapshot-protected.
-	// Use the same IsSegmentGCBlocked check as the standard segment GC to stay
-	// consistent: if a dropped segment is protected by a snapshot, its LOB files
-	// must also be kept alive.
-	snapshotMeta := lobCtx.gc.Option.SnapshotMeta
-	if snapshotMeta != nil {
-		droppedSegments := lobCtx.gc.Meta.SelectSegments(ctx, meta.SegmentFilterFunc(func(si *meta.SegmentInfo) bool {
-			return si.GetState() == commonpb.SegmentState_Dropped
-		}))
-		for _, segment := range droppedSegments {
-			if ctx.Err() != nil {
-				return usedFiles, nil
-			}
-			if segment.GetManifestPath() == "" {
+	protected := gc.dataViewCompactionProtection(children)
+	for _, segment := range segments {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if segment.GetManifestPath() == "" {
+			continue
+		}
+		if segment.GetState() == commonpb.SegmentState_Dropped && !gc.retainedByDataView(segment, protected) {
+			snapshots := gc.Option.SnapshotMeta
+			if snapshots == nil || !snapshots.IsSegmentGCBlocked(segment.GetCollectionID(), segment.GetID()) {
 				continue
 			}
-			if snapshotMeta.IsSegmentGCBlocked(segment.GetCollectionID(), segment.GetID()) {
-				if err := lobCtx.collectLOBFilesFromSegment(ctx, io, segment, usedFiles); err != nil {
-					return nil, err
-				}
-			}
+		}
+		if err := lobCtx.collectLOBFilesFromSegment(ctx, io, segment, usedFiles); err != nil {
+			return nil, err
 		}
 	}
 

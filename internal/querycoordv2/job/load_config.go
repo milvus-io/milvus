@@ -36,7 +36,7 @@ import (
 )
 
 type AlterLoadConfigRequest struct {
-	Meta           *meta.Meta
+	IDAllocator    func() (int64, error)
 	CollectionInfo *metacache.CollectionInfo
 	Expected       ExpectedLoadConfig
 	Current        CurrentLoadConfig
@@ -107,13 +107,6 @@ type CurrentLoadConfig struct {
 	Replicas   map[int64]*meta.Replica
 }
 
-func (c *CurrentLoadConfig) GetLoadPriority() commonpb.LoadPriority {
-	for _, replica := range c.Replicas {
-		return replica.LoadPriority()
-	}
-	return commonpb.LoadPriority_HIGH
-}
-
 func (c *CurrentLoadConfig) GetFieldIndexID() map[int64]int64 {
 	return c.Collection.FieldIndexID
 }
@@ -172,7 +165,7 @@ func (c *CurrentLoadConfig) IntoLoadConfigMessageHeader() *messagespb.AlterLoadC
 // the current one, i.e. there is nothing to broadcast and the operation is a no-op.
 func GenerateAlterLoadConfigMessage(ctx context.Context, req *AlterLoadConfigRequest) (message.BroadcastMutableMessage, error) {
 	loadFields := generateLoadFields(req.Expected.ExpectedLoadFields, req.Expected.ExpectedFieldIndexID)
-	loadReplicaConfigs, err := req.generateReplicas(ctx)
+	loadReplicaConfigs, err := req.generateReplicas()
 	if err != nil {
 		return nil, err
 	}
@@ -224,10 +217,8 @@ func generateLoadFields(loadedFields []int64, fieldIndexID map[int64]int64) []*m
 }
 
 // generateReplicas generates the replicas for the collection.
-func (req *AlterLoadConfigRequest) generateReplicas(ctx context.Context) ([]*messagespb.LoadReplicaConfig, error) {
-	replicas, err := loadmgr.ReconcileReplicas(req.Current.sortedReplicas(), req.Expected.ExpectedReplicaNumber, req.Expected.ExpectedPriority, func() (int64, error) {
-		return req.Meta.AllocateReplicaID(ctx)
-	})
+func (req *AlterLoadConfigRequest) generateReplicas() ([]*messagespb.LoadReplicaConfig, error) {
+	replicas, err := loadmgr.ReconcileReplicas(req.Current.sortedReplicas(), req.Expected.ExpectedReplicaNumber, req.Expected.ExpectedPriority, req.IDAllocator)
 	if err != nil {
 		return nil, err
 	}

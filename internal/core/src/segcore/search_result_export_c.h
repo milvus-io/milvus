@@ -111,6 +111,38 @@ PrepareSearchResultsForExport(CTraceContext c_trace,
                               int64_t* all_search_count,
                               void* cancellation_source);
 
+// Select candidates across this worker's segments, then finish each segment.
+typedef enum CSearchPreparePhase {
+    SearchPrepareAll,
+    SearchSelectRefineCandidates,
+    SearchFinishRefineSegment,
+} CSearchPreparePhase;
+
+CStatus
+PrepareSearchResultsPhase(CTraceContext c_trace,
+                          CSearchPlan c_plan,
+                          CPlaceholderGroup c_placeholder_group,
+                          CSearchResult* c_search_results,
+                          int64_t num_segments,
+                          int64_t* slice_nqs,
+                          int64_t num_slices,
+                          int64_t* slice_topKs,
+                          int64_t* all_search_count,
+                          void* cancellation_source,
+                          CSearchPreparePhase phase);
+
+// Split a raw segment search result before any member performs reduction or
+// refinement. On success the caller owns every output and still owns the input.
+CStatus
+SplitSearchResultByNQ(CSearchResult input,
+                      const int64_t* nqs,
+                      int64_t count,
+                      CSearchResult* outputs);
+
+// Execution features recorded during this physical scan.
+uint64_t
+GetSearchResultFeatureBits(CSearchResult result);
+
 // Read post-search metadata from a SearchResult in a single CGO call.
 // All four outputs are populated unconditionally:
 //   - has_group_by: true when the plan enabled group-by and the

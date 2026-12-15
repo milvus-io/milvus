@@ -144,10 +144,17 @@ class ThreadSafeValidData {
     // assert), matching the tolerant semantics of offset-driven read paths.
     void
     bulk_is_valid(const int64_t* offsets, int64_t count, bool* out) const {
+        bulk_is_valid(
+            count, [offsets](int64_t i) { return offsets[i]; }, out);
+    }
+
+    template <typename OffsetAt>
+    void
+    bulk_is_valid(int64_t count, const OffsetAt& offset_at, bool* out) const {
         std::shared_lock<std::shared_mutex> lck(mutex_);
         const size_t spc = static_cast<size_t>(size_per_chunk_);
         for (int64_t i = 0; i < count; ++i) {
-            auto offset = offsets[i];
+            const auto offset = offset_at(i);
             out[i] = offset >= 0 && static_cast<size_t>(offset) < length_ &&
                      chunks_[offset / spc][offset % spc];
         }

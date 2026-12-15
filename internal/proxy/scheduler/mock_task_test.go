@@ -142,36 +142,10 @@ func newDefaultMockDdlTask() *mockDdlTask {
 	return newMockDdlTask(context.Background())
 }
 
-type mockDmlTask struct {
-	*mockTask
-	vchans []taskmodel.VChan
-	pchans []taskmodel.PChan
-}
-
-func (m *mockDmlTask) SetChannels() error {
-	return nil
-}
-
-func (m *mockDmlTask) GetChannels() []taskmodel.PChan {
-	return m.pchans
-}
+type mockDmlTask struct{ *mockTask }
 
 func newMockDmlTask(ctx context.Context) *mockDmlTask {
-	shardNum := 2
-
-	vchans := make([]taskmodel.VChan, 0, shardNum)
-	pchans := make([]taskmodel.PChan, 0, shardNum)
-
-	for i := 0; i < shardNum; i++ {
-		vchans = append(vchans, funcutil.GenRandomStr())
-		pchans = append(pchans, funcutil.GenRandomStr())
-	}
-
-	return &mockDmlTask{
-		mockTask: newMockTask(ctx),
-		vchans:   vchans,
-		pchans:   pchans,
-	}
+	return &mockDmlTask{mockTask: newMockTask(ctx)}
 }
 
 func newDefaultMockDmlTask() *mockDmlTask {

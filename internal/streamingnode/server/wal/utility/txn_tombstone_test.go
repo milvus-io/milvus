@@ -46,11 +46,18 @@ func TestTxnTombstoneRetention(t *testing.T) {
 	require.NotNil(t, results.Get(2, "v1"))
 	results.Add(testTombstone(2, 1900)) // Must not renew the original result.
 	require.Equal(t, tsoutil.ComposeTS(1100, 0), results.Get(2, "v1").Result.TimeTick)
+	snapshot := results.Snapshot()
+	snapshot.Add(testTombstone(4, 1300)) // Only the writer evicts txn 2.
+	require.Nil(t, snapshot.Get(2, "v1"))
+	require.NotNil(t, results.Get(2, "v1"))
 	results.Advance(tsoutil.ComposeTS(2100, 0))
 	require.Nil(t, results.Get(2, "v1"))
 	require.NotNil(t, results.Get(3, "v1"))
 	results.Advance(tsoutil.ComposeTS(2200, 0))
 	require.Nil(t, results.Get(3, "v1"))
+	require.NotNil(t, snapshot.Get(3, "v1"))
+	snapshot.Advance(tsoutil.ComposeTS(2200, 0))
+	require.Nil(t, snapshot.Get(3, "v1"))
 	// Old replay must not reset a result's age, or move the watermark backwards.
 	results.Add(testTombstone(4, 1000))
 	require.Nil(t, results.Get(4, "v1"))

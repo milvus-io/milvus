@@ -83,7 +83,7 @@
 
 using namespace milvus::index;
 using namespace milvus;
-using namespace milvus::index;
+using milvus::cachinglayer::PinWrapper;
 
 class BuildKeyStatsAccessor {
  public:
@@ -2106,7 +2106,7 @@ TEST_F(JsonKeyStatsUploadLoadTest, PreparationCancellationDrainsIssuedOpens) {
             ASSERT_TRUE(footer->WaitForSizeCall());
         }
         const bool available =
-            admission.TryAcquire({0, 1}, storage::LoadAdmissionPriority::High);
+            admission.TryAcquire({0, 1}, storage::LoadSchedulingPriority::High);
         EXPECT_FALSE(available);
         if (available)
             admission.Release({0, 1});

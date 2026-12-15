@@ -17,6 +17,7 @@
 package initcore
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"strconv"
@@ -193,13 +194,19 @@ func TestInitStorageRuntime(t *testing.T) {
 		return
 	}
 
+	const queueSize = 375
+	require.NoError(t, pt.Save(pt.MinioCfg.CRTQueueSizes.Key, strconv.Itoa(queueSize)))
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() { assert.NoError(t, InitStorageRuntime()) })
 	}
 	wg.Wait()
+	require.EqualValues(t, queueSize, nativeS3CRTQueueSizes())
+	require.NoError(t, pt.Save(pt.MinioCfg.CRTQueueSizes.Key, "500"))
 	require.NoError(t, pt.Save(pt.CommonCfg.ArrowIOThreadPoolCoefficient.Key, "0"))
 	require.NoError(t, InitStorageRuntime())
+	require.EqualValues(t, queueSize, nativeS3CRTQueueSizes())
+	require.EqualValues(t, queueSize, S3CRTQueueSizes())
 	families, err := metrics.NewCRegistry().Gather()
 	require.NoError(t, err)
 	for _, mf := range families {
@@ -315,6 +322,19 @@ func TestSetupCoreConfigChangeCallback(t *testing.T) {
 	assert.EqualValues(t, paramtable.DefaultLoadFieldDataReadWindowSizeBytes, getLoadFieldDataReadWindowSizeBytes())
 	assert.NoError(t, pt.Save(pt.QueryNodeCfg.LoadFieldDataReadWindowSizeBytes.Key, "1048576"))
 	assert.EqualValues(t, 1048576, getLoadFieldDataReadWindowSizeBytes())
+
+	t.Cleanup(func() {
+		pt.Reset(pt.QueryNodeCfg.InterimIndexAsyncBuild.Key)
+		pt.Reset(pt.QueryNodeCfg.InterimIndexAsyncFinalizeBudgetMs.Key)
+		pt.Reset(pt.QueryNodeCfg.InterimIndexAsyncCatchupDeadlineMs.Key)
+	})
+	assert.NotPanics(t, func() { SyncAsyncGrowingIndexBuild(context.Background(), pt) })
+	assert.NoError(t, pt.Save(pt.QueryNodeCfg.InterimIndexAsyncBuild.Key, "true"))
+	assert.True(t, pt.QueryNodeCfg.InterimIndexAsyncBuild.GetAsBool())
+	assert.NoError(t, pt.Save(pt.QueryNodeCfg.InterimIndexAsyncFinalizeBudgetMs.Key, "35"))
+	assert.EqualValues(t, 35, pt.QueryNodeCfg.InterimIndexAsyncFinalizeBudgetMs.GetAsInt64())
+	assert.NoError(t, pt.Save(pt.QueryNodeCfg.InterimIndexAsyncCatchupDeadlineMs.Key, "45000"))
+	assert.EqualValues(t, 45000, pt.QueryNodeCfg.InterimIndexAsyncCatchupDeadlineMs.GetAsInt64())
 }
 
 func TestRegisterConfigWatcherWithCatchUpSerializesInitialSyncAndUpdates(t *testing.T) {

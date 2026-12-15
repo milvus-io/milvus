@@ -419,6 +419,18 @@ AssertSegmentFieldValidDataByOffsets(
             << "segment type " << segment->type() << ", offset index " << i
             << ", offset " << offsets[i];
     }
+    // Applying field validity must not resurrect an existing false bit.
+    for (size_t i = 0; i < offsets.size(); i += 2) {
+        valid_res[i] = false;
+    }
+    segment->ApplyFieldValidDataByOffsets(nullptr,
+                                          field_id,
+                                          offsets.data(),
+                                          offsets.size(),
+                                          TargetBitmapView(valid_res));
+    for (size_t i = 0; i < offsets.size(); ++i) {
+        EXPECT_EQ(valid_res[i], i % 2 != 0 && expected_valid_data[i]);
+    }
 }
 
 // Keep the real sealed loading and expression paths, but count the legacy
@@ -429,7 +441,7 @@ class ArrayEqualityCountingSegment : public ChunkedSegmentSealedImpl {
     mutable int64_t materialized_array_rows = 0;
     mutable int64_t data_resource_reads = 0;
 
-    std::pair<std::shared_ptr<ChunkedColumnInterface>, FieldSkipMetricsView>
+    std::pair<std::shared_ptr<ColumnInterface>, FieldSkipMetricsView>
     GetDataScanResources(FieldId field_id) const override {
         ++data_resource_reads;
         return ChunkedSegmentSealedImpl::GetDataScanResources(field_id);
@@ -5248,13 +5260,31 @@ RunElementNullableRowFilters(SegmentInternalInterface* segment,
         CheckElementNullExpr(segment, c.expr, c.expected, c.name);
     }
 
-    // Operators outside this scope stay rejected.
+    // "1 in b" requests the legacy ArrayView on both Scan and Take.
+    plan::FilterBitsNode legacy_view_plan(
+        DEFAULT_PLANNODE_ID,
+        std::make_shared<expr::TermFilterExpr>(
+            b,
+            std::vector<proto::plan::GenericValue>{ElementNullInt(1)},
+            true));
+    exec::OffsetVector offsets = {0};
+    for (bool use_offsets : {false, true}) {
+        SCOPED_TRACE(use_offsets ? "1 in b (Take)" : "1 in b (Scan)");
+        try {
+            milvus::test::gen_filter_res(&legacy_view_plan,
+                                         segment,
+                                         kElementNullRows,
+                                         MAX_TIMESTAMP,
+                                         use_offsets ? &offsets : nullptr);
+            ADD_FAILURE() << "expected element-nullable ArrayView rejection";
+        } catch (const SegcoreError& error) {
+            EXPECT_EQ(error.get_error_code(), ErrorCode::NotImplemented)
+                << error.what();
+        }
+    }
+
+    // Other operators outside this scope stay rejected.
     const std::vector<std::pair<std::string, expr::TypedExprPtr>> rejected = {
-        {"1 in b (is_in_field)",
-         std::make_shared<expr::TermFilterExpr>(
-             b,
-             std::vector<proto::plan::GenericValue>{ElementNullInt(1)},
-             true)},
         {"contains(tags, 1)",
          contains(column(data.tags, DataType::INT64),
                   kContains,

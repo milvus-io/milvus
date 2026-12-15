@@ -14,6 +14,7 @@ import requests
 from base.client_v2_base import TestMilvusClientV2Base
 from common import common_func as cf
 from common.common_type import CaseLabel, CheckTasks
+from common.text_lob_utils import new_minio_client
 from minio import Minio
 from minio.commonconfig import CopySource
 from pymilvus import DataType, Function, FunctionType
@@ -1274,7 +1275,7 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
 
     @pytest.fixture
     def copy_import_binlogs(self, minio_host, minio_bucket):
-        storage_client = Minio(f"{minio_host}:9000", access_key="minioadmin", secret_key="minioadmin", secure=False)
+        storage_client = new_minio_client(minio_host)
         root_path = os.getenv("MILVUS_MINIO_ROOT_PATH", "files").strip("/")
         backup_prefix = f"bulkinsert_data/{uuid4()}/binlog_backup"
         copied_objects = []
@@ -1320,19 +1321,14 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
         for object_name in copied_objects:
             storage_client.remove_object(minio_bucket, object_name)
 
-    def _wait_for_sorted_binlog_segments(self, client, collection_name, row_count, timeout=120):
-        deadline = time.monotonic() + timeout
-        segments = []
-        while time.monotonic() < deadline:
-            segments = self.list_persistent_segments(client, collection_name)[0]
-            if (
-                segments
-                and sum(segment.num_rows for segment in segments) == row_count
-                and all(segment.state_name == "Flushed" and segment.is_sorted for segment in segments)
-            ):
-                return segments
-            time.sleep(2)
-        raise AssertionError(f"Sorted binlogs for {row_count} rows are not ready: {segments}")
+    def _wait_for_sorted_segments(self, client, collection_name, row_count, timeout=120):
+        return self.wait_for_compaction_eligible_segments(
+            client,
+            collection_name,
+            minimum_segment_count=1,
+            expected_rows=row_count,
+            timeout=timeout,
+        )
 
     @pytest.mark.tags(CaseLabel.L1)
     @pytest.mark.parametrize(
@@ -1355,7 +1351,7 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
         old_rows = [{"id": i, "vector": [i / 8] * 8, "label": None if i % 3 == 0 else str(i)} for i in range(8)]
         self.insert(client, source, old_rows)
         self.flush(client, source)
-        old_segments = self._wait_for_sorted_binlog_segments(client, source, len(old_rows))
+        old_segments = self._wait_for_sorted_segments(client, source, len(old_rows))
         versions = {segment.storage_version for segment in old_segments}
         if versions == {3}:
             pytest.skip("Native StorageV3 backup requires snapshot export/restore coverage")
@@ -1384,7 +1380,7 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
         self.insert(client, source, new_rows)
         self.flush(client, source)
         old_ids = {segment.segment_id for segment in old_segments}
-        all_segments = self._wait_for_sorted_binlog_segments(client, source, len(old_rows) + len(new_rows))
+        all_segments = self._wait_for_sorted_segments(client, source, len(old_rows) + len(new_rows))
         assert old_ids.issubset({segment.segment_id for segment in all_segments}), all_segments
         new_segments = [segment for segment in all_segments if segment.segment_id not in old_ids]
         assert new_segments and sum(segment.num_rows for segment in new_segments) == len(new_rows), new_segments
@@ -1431,3 +1427,283 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
             search_params={"metric_type": "L2" if vector_type == DataType.FLOAT_VECTOR else "IP", "params": {}},
         )[0][0]
         assert {hit["id"] for hit in hits} == {row["id"] for row in new_rows if row["added_vector"] is not None}
+
+    @pytest.mark.tags(CaseLabel.L2)
+    @pytest.mark.parametrize("with_valid_group", [False, True], ids=["misnamed_group", "mixed_groups"])
+    def test_import_numpy_rejects_group_without_matching_fields(self, with_valid_group, upload_import_file, tmp_path):
+        """
+        target: reject a NumPy group with no filenames matching required fields
+        method: submit misnamed columns alone or alongside a correctly named group, then retry with correct names
+        expected: the bad job fails without publishing rows, and the corrected job imports every row
+        case: IV3-FN-21 SC-03/SC-12 (milvus-io/milvus#55150)
+        """
+        client = self._client()
+        collection_name = cf.gen_collection_name_by_testcase_name()
+        schema = self.create_schema(client, auto_id=False, enable_dynamic_field=False)[0]
+        schema.add_field("id", DataType.INT64, is_primary=True)
+        schema.add_field("vector", DataType.FLOAT_VECTOR, dim=8)
+        self._create_data_collection(client, collection_name, schema)
+        existing = [{"id": 100, "vector": [100.0] * 8}]
+        self.insert(client, collection_name, existing)
+
+        rows = [{"id": i, "vector": [float(i)] * 8} for i in range(1, 5)]
+        columns = (
+            ("id", "wrong_id", np.asarray([row["id"] for row in rows], dtype=np.int64)),
+            ("vector", "wrong_vector", np.asarray([row["vector"] for row in rows], dtype=np.float32)),
+        )
+        bad_group, corrected_group = [], []
+        for field, wrong_name, values in columns:
+            bad_path = tmp_path / f"{wrong_name}.npy"
+            corrected_path = tmp_path / f"{field}.npy"
+            np.save(bad_path, values[:2], allow_pickle=False)
+            np.save(corrected_path, values[:2], allow_pickle=False)
+            bad_group.append(upload_import_file(bad_path))
+            corrected_group.append(upload_import_file(corrected_path))
+
+        extra_groups = []
+        if with_valid_group:
+            valid_dir = tmp_path / "valid"
+            valid_dir.mkdir()
+            valid_group = []
+            for field, _, values in columns:
+                path = valid_dir / f"{field}.npy"
+                np.save(path, values[2:], allow_pickle=False)
+                valid_group.append(upload_import_file(path))
+            extra_groups.append(valid_group)
+
+        failed = self._import_and_wait(collection_name, [*extra_groups, bad_group], expected_state="Failed")
+        assert "no file for field:" in failed.get("reason", "").lower(), failed
+        self.refresh_load(client, collection_name)
+        self._assert_import_rows(client, collection_name, existing)
+
+        imported = self._import_and_wait(collection_name, [*extra_groups, corrected_group])
+        expected = rows if with_valid_group else rows[:2]
+        assert imported["importedRows"] == imported["totalRows"] == len(expected), imported
+        self.refresh_load(client, collection_name)
+        self._assert_import_rows(client, collection_name, existing + expected)
+
+    @pytest.mark.tags(CaseLabel.L2)
+    @pytest.mark.parametrize(
+        "invalid_input, expected_reason",
+        [
+            ("numpy_missing_vector", "no file for field: vector"),
+            ("numpy_scalar_arrays", "expected shape"),
+            ("numpy_wrong_dimension", "expected dim"),
+            ("numpy_wrong_dtype", "expected element type"),
+            ("parquet_missing_fields", "not in arrow schema"),
+            ("parquet_wrong_type", "type mis-match"),
+        ],
+    )
+    def test_import_validates_schema_before_zero_row_completion(
+        self, invalid_input, expected_reason, upload_import_file, tmp_path
+    ):
+        """
+        target: validate schema even if columnar metadata yields a zero row count
+        method: submit invalid NumPy or Parquet input, then import a schema-compatible empty file set
+        expected: invalid input fails for the schema error; valid empty input completes without adding rows
+        case: IV3-FN-21 SC-12 (zero-row validation)
+        """
+        client = self._client()
+        collection_name = cf.gen_collection_name_by_testcase_name()
+        schema = self.create_schema(client, auto_id=False, enable_dynamic_field=False)[0]
+        schema.add_field("id", DataType.INT64, is_primary=True)
+        schema.add_field("vector", DataType.FLOAT_VECTOR, dim=8)
+        self._create_data_collection(client, collection_name, schema)
+        existing = [{"id": 100, "vector": [100.0] * 8}]
+        self.insert(client, collection_name, existing)
+
+        if invalid_input.startswith("parquet"):
+            bad = tmp_path / "invalid.parquet"
+            good = tmp_path / "empty.parquet"
+            bad_schema = (
+                pa.schema([("wrong_id", pa.int64()), ("wrong_vector", pa.list_(pa.float32()))])
+                if invalid_input == "parquet_missing_fields"
+                else pa.schema([("id", pa.string()), ("vector", pa.list_(pa.float32()))])
+            )
+            self._write_rows(bad, [], bad_schema)
+            self._write_rows(good, [], pa.schema([("id", pa.int64()), ("vector", pa.list_(pa.float32()))]))
+            bad_group = [upload_import_file(bad)]
+            valid_group = [upload_import_file(good)]
+        else:
+            bad_dir = tmp_path / "bad"
+            bad_dir.mkdir()
+            ids = np.empty(0, dtype=np.int64)
+            vectors = np.empty((0, 8), dtype=np.float32)
+            if invalid_input == "numpy_scalar_arrays":
+                bad_ids = np.array(1, dtype=np.int64)
+            elif invalid_input == "numpy_wrong_dtype":
+                bad_ids = np.empty(0, dtype=np.float32)
+            else:
+                bad_ids = ids
+            np.save(bad_dir / "id.npy", bad_ids, allow_pickle=False)
+            bad_group = [upload_import_file(bad_dir / "id.npy")]
+            if invalid_input != "numpy_missing_vector":
+                if invalid_input == "numpy_scalar_arrays":
+                    bad_vectors = np.array(1, dtype=np.float32)
+                elif invalid_input == "numpy_wrong_dimension":
+                    bad_vectors = np.empty((0, 7), dtype=np.float32)
+                else:
+                    bad_vectors = vectors
+                np.save(bad_dir / "vector.npy", bad_vectors, allow_pickle=False)
+                bad_group.append(upload_import_file(bad_dir / "vector.npy"))
+            np.save(tmp_path / "id.npy", ids, allow_pickle=False)
+            np.save(tmp_path / "vector.npy", vectors, allow_pickle=False)
+            valid_group = [upload_import_file(tmp_path / "id.npy"), upload_import_file(tmp_path / "vector.npy")]
+
+        failed = self._import_and_wait(collection_name, [bad_group], expected_state="Failed")
+        assert expected_reason in failed.get("reason", "").lower(), failed
+        self.refresh_load(client, collection_name)
+        self._assert_import_rows(client, collection_name, existing)
+
+        imported = self._import_and_wait(collection_name, [valid_group])
+        assert imported["importedRows"] == imported["totalRows"] == 0, imported
+        self.refresh_load(client, collection_name)
+        self._assert_import_rows(client, collection_name, existing)
+
+    @pytest.mark.tags(CaseLabel.L1)
+    @pytest.mark.parametrize(
+        "source_type, storage_version",
+        [
+            pytest.param("binlog", 2, id="storage-v2-binlog"),
+            pytest.param("snapshot", 3, id="storage-v3-snapshot"),
+        ],
+    )
+    def test_import_preserves_evolved_struct_array(self, request, source_type, storage_version, copy_import_binlogs):
+        """
+        target: restore a StructArray after adding nullable scalar and vector children and dropping a sibling
+        method: import segments flushed on both sides of the add-field DDL from binlog or snapshot
+        expected: each old element gains NULL, explicit values stay aligned, and the dropped child is omitted
+        """
+        client = self._client()
+        source = cf.gen_collection_name_by_testcase_name()
+        target = f"{source}_restored"
+        schema = self.create_schema(client, auto_id=False, enable_dynamic_field=False)[0]
+        schema.add_field("id", DataType.INT64, is_primary=True)
+        schema.add_field("vector", DataType.FLOAT_VECTOR, dim=4)
+        children = self.create_struct_field_schema(client)[0]
+        children.add_field("value", DataType.INT64)
+        children.add_field("label", DataType.VARCHAR, max_length=16)
+        schema.add_field("clips", DataType.ARRAY, element_type=DataType.STRUCT, struct_schema=children, max_capacity=4)
+        indexes = self.prepare_index_params(client)[0]
+        indexes.add_index("vector", index_type="FLAT", metric_type="L2")
+        for collection in (source, target):
+            self.create_collection(
+                client,
+                collection,
+                schema=schema,
+                shards_num=1,
+                properties={"collection.autocompaction.enabled": "false"},
+            )
+            self.create_index(client, collection, indexes)
+
+        # Flush different element counts together, before either nullable column exists.
+        self.insert(
+            client,
+            source,
+            [
+                {
+                    "id": 1,
+                    "vector": [1.0, 0.0, 0.0, 0.0],
+                    "clips": [{"value": 10, "label": "A"}],
+                },
+                {
+                    "id": 2,
+                    "vector": [2.0, 0.0, 0.0, 0.0],
+                    "clips": [{"value": 20, "label": "B"}, {"value": 30, "label": "C"}, {"value": 40, "label": "D"}],
+                },
+            ],
+        )
+        self.flush(client, source)
+        # Sort compaction may replace the flushed segment even with collection auto-compaction off.
+        old_segments = self._wait_for_sorted_segments(client, source, 2)
+        assert len(old_segments) == 1, old_segments
+        actual_version = old_segments[0].storage_version
+        assert actual_version in (2, 3), old_segments
+        if actual_version != storage_version:
+            pytest.skip(f"{source_type} requires Storage V{storage_version}, got Storage V{actual_version}")
+        old_segment_id = old_segments[0].segment_id
+
+        # Replay the DDL on the target so both collections retain the same physical field IDs.
+        for collection in (source, target):
+            self.add_collection_field(client, collection, "clips[score]", DataType.INT64, nullable=True)
+            self.add_collection_field(
+                client, collection, "clips[embedding]", DataType.FLOAT_VECTOR, dim=4, nullable=True
+            )
+        child_index = self.prepare_index_params(client)[0]
+        child_index.add_index("clips[embedding]", index_type="FLAT", metric_type="L2")
+        self.create_index(client, target, child_index)
+        self.insert(
+            client,
+            source,
+            [
+                {
+                    "id": 3,
+                    "vector": [3.0, 0.0, 0.0, 0.0],
+                    "clips": [
+                        {"value": 50, "label": "E", "score": 7, "embedding": [1.0, 0.0, 0.0, 0.0]},
+                        {"value": 60, "label": "F", "score": 8, "embedding": None},
+                        {"value": 70, "label": "G", "score": None, "embedding": [0.0, 1.0, 0.0, 0.0]},
+                    ],
+                }
+            ],
+        )
+        self.flush(client, source)
+        before_drop = self._wait_for_sorted_segments(client, source, 3)
+        input_segment_ids = {segment.segment_id for segment in before_drop}
+        assert {old_segment_id} < input_segment_ids, before_drop
+
+        for collection in (source, target):
+            self.drop_collection_field(client, collection, "clips[label]")
+        segments = self._wait_for_sorted_segments(client, source, 3)
+        assert {segment.segment_id for segment in segments} == input_segment_ids, segments
+        assert {segment.storage_version for segment in segments} == {storage_version}, segments
+
+        options = {"backup": "true"}
+        if source_type == "binlog":
+            collection_id = self.describe_collection(client, source)[0]["collection_id"]
+            files, _ = copy_import_binlogs(collection_id, segments)
+            options["storage_version"] = str(storage_version)
+        else:
+            snapshot = f"{source}_snapshot"
+            self.create_snapshot(client, snapshot, source)
+            request.addfinalizer(lambda: self.drop_snapshot(client, snapshot, source))
+            info = self.describe_snapshot(client, snapshot, source)[0]
+            assert info.s3_location, info
+            # Local-storage standalone returns an absolute filesystem path.
+            if info.s3_location.startswith("/"):
+                pytest.skip("Snapshot-source import requires object storage")
+            files = [[info.s3_location]]
+            options["source_type"] = "snapshot"
+
+        progress = self._import_and_wait(target, files, options, partition_name="_default")
+        assert progress["importedRows"] == progress["totalRows"] == 3, progress
+        expected = [
+            {
+                "id": 1,
+                "vector": [1.0, 0.0, 0.0, 0.0],
+                "clips": [{"value": 10, "score": None, "embedding": None}],
+            },
+            {
+                "id": 2,
+                "vector": [2.0, 0.0, 0.0, 0.0],
+                "clips": [
+                    {"value": 20, "score": None, "embedding": None},
+                    {"value": 30, "score": None, "embedding": None},
+                    {"value": 40, "score": None, "embedding": None},
+                ],
+            },
+            {
+                "id": 3,
+                "vector": [3.0, 0.0, 0.0, 0.0],
+                "clips": [
+                    {"value": 50, "score": 7, "embedding": [1.0, 0.0, 0.0, 0.0]},
+                    {"value": 60, "score": 8, "embedding": None},
+                    {"value": 70, "score": None, "embedding": [0.0, 1.0, 0.0, 0.0]},
+                ],
+            },
+        ]
+        self.load_collection(client, target)
+        self._assert_import_rows(client, target, expected)
+        self.release_collection(client, target)
+        self.load_collection(client, target)
+        self._assert_import_rows(client, target, expected)

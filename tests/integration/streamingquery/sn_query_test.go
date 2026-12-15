@@ -3,6 +3,7 @@ package streamingquery
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"math"
 	"os"
@@ -22,11 +23,11 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/metastore/kv/queryview"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
+	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/planpb"
-	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
@@ -98,29 +99,33 @@ func TestStreamingQueryRPC(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
-	var assignment *streamingpb.PChannelMeta
+	pchannel := funcutil.ToPhysicalChannel(vc)
 	var sn *grpc.ClientConn
 	var rpcctx context.Context
 	// Process health can precede WAL reassignment after an SN restart. Wait for
 	// the assigned term and its MVCC service before driving the view protocol.
 	require.Eventually(t, func() bool {
-		kvs, err := etcd.Get(ctx, namespace+"/meta/streamingcoord-meta/pchannel/", clientv3.WithPrefix())
+		kvs, err := etcd.Get(ctx, namespace+"/meta/session/streamingnode-", clientv3.WithPrefix())
 		require.NoError(t, err)
 		for _, kv := range kvs.Kvs {
-			var candidate streamingpb.PChannelMeta
-			require.NoError(t, proto.Unmarshal(kv.Value, &candidate))
-			if candidate.GetChannel().GetName() != funcutil.ToPhysicalChannel(vc) || candidate.GetState() != streamingpb.PChannelMetaState_PCHANNEL_META_STATE_ASSIGNED {
+			var node sessionutil.SessionRaw
+			require.NoError(t, json.Unmarshal(kv.Value, &node))
+			if node.Stopping {
 				continue
 			}
-			if assignment == nil || assignment.GetNode().GetAddress() != candidate.GetNode().GetAddress() {
-				sn = dial(candidate.GetNode().GetAddress())
+			for _, ad := range node.WALReplicas {
+				if ad.GetPchannel() != pchannel || ad.GetWriterTerm() == 0 {
+					continue
+				}
+				if sn == nil || sn.Target() != node.Address {
+					sn = dial(node.Address)
+				}
+				rpcctx = handler.EncodeQueryViewPChannelToOutgoingContext(ctx, types.PChannelInfo{Name: pchannel, Term: ad.GetWriterTerm(), WALReplicaID: ad.GetWalReplicaId(), AccessMode: types.AccessModeRW})
+				probe, cancel := context.WithTimeout(rpcctx, time.Second)
+				defer cancel()
+				_, err = viewpb.NewQueryPlanServiceClient(sn).GetMVCCTimestamp(probe, &viewpb.GetMVCCTimestampRequest{Vchannel: vc})
+				return err == nil
 			}
-			assignment = &candidate
-			rpcctx = handler.EncodeQueryViewPChannelToOutgoingContext(ctx, types.PChannelInfo{Name: candidate.GetChannel().GetName(), Term: candidate.GetChannel().GetTerm(), AccessMode: types.AccessModeRW})
-			probe, cancel := context.WithTimeout(rpcctx, time.Second)
-			defer cancel()
-			_, err = viewpb.NewQueryPlanServiceClient(sn).GetMVCCTimestamp(probe, &viewpb.GetMVCCTimestampRequest{Vchannel: vc})
-			return err == nil
 		}
 		return false
 	}, 30*time.Second, 100*time.Millisecond, "assigned SN WAL must be query-ready")
@@ -153,7 +158,7 @@ func TestStreamingQueryRPC(t *testing.T) {
 	view.Meta.ReplicaId = 40451
 	view.Meta.State = viewpb.QueryViewState_QueryViewStatePreparing
 	if recovering {
-		saved, err := etcd.Get(ctx, namespace+"/meta/streamingnode-meta/wal/"+assignment.GetChannel().GetName()+"/qv/", clientv3.WithPrefix())
+		saved, err := etcd.Get(ctx, namespace+"/meta/streamingnode-meta/wal/"+pchannel+"/qv/", clientv3.WithPrefix())
 		require.NoError(t, err)
 		found := false
 		for _, kv := range saved.Kvs {
@@ -282,7 +287,7 @@ func TestStreamingQueryRPC(t *testing.T) {
 	}
 
 	require.NotEmpty(t, searchPlanRPC.GetWorkNodes(), "a nonempty BM25 corpus must not be optimized away after recovery")
-	search, err := queries.SearchOnView(rpcctx, &viewpb.SearchOnViewRequest{ShardId: searchPlanRPC.GetShardId(), Version: searchPlanRPC.GetVersion(), Mvcc: searchPlanRPC.GetMvcc(), LegacyReq: searchPlanRPC.GetLegacySearchRequest()})
+	search, err := queries.SearchOnView(rpcctx, growingSearchRequest(searchPlanRPC, searchPlanRPC.GetLegacySearchRequest()))
 	require.NoError(t, err, "SearchOnView details: %v", status.Convert(err).Details())
 	require.NoError(t, merr.Error(search.GetLegacyResults().GetStatus()))
 	var searchData schemapb.SearchResultData
@@ -317,7 +322,7 @@ func TestStreamingQueryRPC(t *testing.T) {
 		fallbackPlan.GetVectorAnns().GetQueryInfo().Bm25Avgdl = 1
 		fallback.SerializedExprPlan, err = proto.Marshal(&fallbackPlan)
 		require.NoError(t, err)
-		response, err := queries.SearchOnView(rpcctx, &viewpb.SearchOnViewRequest{ShardId: searchPlanRPC.ShardId, Version: searchPlanRPC.Version, Mvcc: searchPlanRPC.Mvcc, LegacyReq: fallback})
+		response, err := queries.SearchOnView(rpcctx, growingSearchRequest(searchPlanRPC, fallback))
 		require.NoError(t, err)
 		require.NoError(t, merr.Error(response.GetLegacyResults().GetStatus()))
 		var data schemapb.SearchResultData
@@ -379,7 +384,7 @@ func TestStreamingQueryRPC(t *testing.T) {
 					require.NoError(t, merr.Error(response.GetLegacyResults().GetStatus()))
 					require.Len(t, response.GetLegacyResults().GetIds().GetIntId().GetData(), 19)
 				case "SearchOnView":
-					search, err := queries.SearchOnView(rpcctx, &viewpb.SearchOnViewRequest{LegacyReq: searchPlanRPC.GetLegacySearchRequest(), ShardId: plan.ShardId, Version: plan.Version, Mvcc: plan.Mvcc})
+					search, err := queries.SearchOnView(rpcctx, growingSearchRequest(plan, searchPlanRPC.GetLegacySearchRequest()))
 					require.NoError(t, err)
 					require.NoError(t, merr.Error(search.GetLegacyResults().GetStatus()))
 				}
@@ -399,6 +404,15 @@ func TestStreamingQueryRPC(t *testing.T) {
 	require.NoError(t, syncer.CloseSend())
 	if finishRetention != nil {
 		finishRetention()
+	}
+}
+
+// Mirror Proxy dispatch when calling the growing worker directly.
+func growingSearchRequest(plan *viewpb.QueryPlan, payload *internalpb.SearchRequest) *viewpb.SearchOnViewRequest {
+	req := proto.CloneOf(payload)
+	req.MvccTimestamp = plan.GetMvcc().GetGrowingTimetick()
+	return &viewpb.SearchOnViewRequest{
+		ShardId: plan.GetShardId(), Version: plan.GetVersion(), Mvcc: plan.GetMvcc(), LegacyReq: req,
 	}
 }
 

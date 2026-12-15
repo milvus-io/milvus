@@ -27,9 +27,11 @@ getAggregationOutputType(
     const std::vector<AggregationNode::Aggregate>& aggregates) {
     std::vector<std::string> names;
     std::vector<milvus::DataType> types;
+    std::vector<milvus::DataType> elementTypes;
     for (auto& key : groupingKeys) {
         names.emplace_back(key->name());
         types.emplace_back(key->type());
+        elementTypes.emplace_back(DataType::NONE);
     }
 
     AssertInfo(aggregateNames.size() == aggregates.size(),
@@ -42,9 +44,11 @@ getAggregationOutputType(
     for (size_t i = 0; i < aggregateNames.size(); i++) {
         names.emplace_back(aggregateNames[i]);
         types.emplace_back(aggregates[i].resultType_);
+        elementTypes.emplace_back(aggregates[i].resultElementType_);
     }
 
-    return std::make_shared<RowType>(std::move(names), std::move(types));
+    return std::make_shared<RowType>(
+        std::move(names), std::move(types), std::move(elementTypes));
 }
 
 AggregationNode::AggregationNode(

@@ -580,8 +580,8 @@ func TestEmptyKey(t *testing.T) {
 }
 
 func TestScanSize(t *testing.T) {
-	scanSize := SnapshotScanSize
 	kv := NewTiKV(txnClient, "/")
+	scanSize := kv.snapshotScanSize
 	err := kv.RemoveWithPrefix(context.TODO(), "")
 	require.NoError(t, err)
 

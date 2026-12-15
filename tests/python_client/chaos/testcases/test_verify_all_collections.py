@@ -18,7 +18,7 @@ from chaos.checker import (
 from common.common_type import CaseLabel
 from delayed_assert import assert_expectations
 from pymilvus import connections
-from utils.util_common import get_collections
+from utils.util_common import get_collections, parse_duration_seconds
 from utils.util_log import test_log as log
 
 
@@ -103,17 +103,15 @@ class TestOperations(TestBase):
         # start the monitor threads to check the milvus ops
         log.info("*********************Test Start**********************")
         log.info(connections.get_connection_addr("default"))
+        request_duration_seconds = parse_duration_seconds(request_duration)
         c_name = collection_name
         self.init_health_checkers(collection_name=c_name)
         cc.start_monitor_threads(self.health_checkers)
         log.info("*********************Request Load Start**********************")
         # wait request_duration for the load request to be finished
-        request_duration = request_duration.replace("h", "*3600+").replace("m", "*60+").replace("s", "")
-        if request_duration[-1] == "+":
-            request_duration = request_duration[:-1]
-        request_duration = eval(request_duration)
+        step_seconds = int(request_duration_seconds) // 10
         for i in range(10):
-            sleep(request_duration // 10)
+            sleep(step_seconds)
             for k, v in self.health_checkers.items():
                 v.check_result()
         log.info("******assert after chaos deleted: ")

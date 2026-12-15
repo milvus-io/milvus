@@ -292,6 +292,7 @@ func (s *SearchIteratorSuite) TestNext() {
 				SearchIteratorV2Results: &schemapb.SearchIteratorV2Results{
 					Token:     token,
 					LastBound: 0.5,
+					Cursor:    "c1:testcursor",
 				},
 			},
 		}, nil
@@ -316,6 +317,7 @@ func (s *SearchIteratorSuite) TestNext() {
 		s.True(checkSearchParam(sr.GetSearchParams(), IteratorSearchV2Key, "true"))
 		s.True(checkSearchParam(sr.GetSearchParams(), IteratorSearchIDKey, token))
 		s.True(checkSearchParam(sr.GetSearchParams(), IteratorSearchLastBoundKey, "0.5"))
+		s.True(checkSearchParam(sr.GetSearchParams(), IteratorSearchCursorKey, "c1:testcursor"))
 
 		return &milvuspb.SearchResults{
 			Status: merr.Success(),
@@ -345,6 +347,82 @@ func (s *SearchIteratorSuite) TestNext() {
 
 	_, err = iter.Next(ctx)
 	s.Error(err)
+	s.ErrorIs(err, io.EOF)
+}
+
+func (s *SearchIteratorSuite) TestNextClearsStaleCursorOnEmptyCursorResponse() {
+	ctx := context.Background()
+	collectionName := fmt.Sprintf("coll_%s", s.randString(6))
+	token := fmt.Sprintf("iter_token_%s", s.randString(8))
+
+	makeResp := func(ids []int64, scores []float32, lastBound float32, cursor string) *milvuspb.SearchResults {
+		topK := int64(len(ids))
+		return &milvuspb.SearchResults{
+			Status: merr.Success(),
+			Results: &schemapb.SearchResultData{
+				NumQueries: 1,
+				TopK:       1,
+				FieldsData: []*schemapb.FieldData{s.getInt64FieldData("ID", ids)},
+				Ids:        &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: ids}}},
+				Scores:     scores,
+				Topks:      []int64{topK},
+				Recalls:    []float32{1.0},
+				SearchIteratorV2Results: &schemapb.SearchIteratorV2Results{
+					Token:     token,
+					LastBound: lastBound,
+					Cursor:    cursor,
+				},
+			},
+		}
+	}
+
+	s.mock.EXPECT().DescribeCollection(mock.Anything, mock.Anything).Return(&milvuspb.DescribeCollectionResponse{
+		CollectionID: 1,
+		Schema:       s.schema.ProtoMessage(),
+	}, nil).Once()
+
+	// Probe + page 1 (upgraded proxy returns cursor) + page 2 (legacy proxy returns empty cursor)
+	// + page 3 (upgraded proxy returns new cursor) + page 4 (EOF)
+	s.mock.EXPECT().Search(mock.Anything, mock.Anything).Return(makeResp([]int64{1}, []float32{0.1}, 0.1, ""), nil).Once()
+
+	iter, err := s.client.SearchIterator(ctx, NewSearchIteratorOption(collectionName, entity.FloatVector(lo.RepeatBy(128, func(_ int) float32 {
+		return rand.Float32()
+	}))))
+	s.Require().NoError(err)
+
+	s.mock.EXPECT().Search(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, sr *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+		s.NotContains(entity.KvPairsMap(sr.GetSearchParams()), IteratorSearchCursorKey)
+		return makeResp([]int64{1}, []float32{0.5}, 0.5, "c1:page1"), nil
+	}).Once()
+	rs, err := iter.Next(ctx)
+	s.Require().NoError(err)
+	s.EqualValues(1, rs.IDs.Len())
+
+	s.mock.EXPECT().Search(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, sr *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+		params := entity.KvPairsMap(sr.GetSearchParams())
+		s.Equal("c1:page1", params[IteratorSearchCursorKey])
+		return makeResp([]int64{2}, []float32{0.8}, 0.8, ""), nil
+	}).Once()
+	rs, err = iter.Next(ctx)
+	s.Require().NoError(err)
+	s.EqualValues(1, rs.IDs.Len())
+
+	s.mock.EXPECT().Search(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, sr *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+		params := entity.KvPairsMap(sr.GetSearchParams())
+		s.NotContains(params, IteratorSearchCursorKey)
+		s.Equal("0.8", params[IteratorSearchLastBoundKey])
+		return makeResp([]int64{3}, []float32{1.0}, 1.0, "c1:page3"), nil
+	}).Once()
+	rs, err = iter.Next(ctx)
+	s.Require().NoError(err)
+	s.EqualValues(1, rs.IDs.Len())
+
+	s.mock.EXPECT().Search(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, sr *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
+		params := entity.KvPairsMap(sr.GetSearchParams())
+		s.Equal("c1:page3", params[IteratorSearchCursorKey])
+		return makeResp([]int64{}, []float32{}, 1.0, ""), nil
+	}).Once()
+	_, err = iter.Next(ctx)
 	s.ErrorIs(err, io.EOF)
 }
 
@@ -521,6 +599,7 @@ func (s *SearchIteratorSuite) TestNextPinsSessionTs() {
 	// second page: request must pin the session ts as guarantee timestamp
 	s.mock.EXPECT().Search(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, sr *milvuspb.SearchRequest) (*milvuspb.SearchResults, error) {
 		s.EqualValues(sessionTs, sr.GetGuaranteeTimestamp())
+		s.NotContains(entity.KvPairsMap(sr.GetSearchParams()), IteratorSearchCursorKey)
 		return &milvuspb.SearchResults{
 			Status:    merr.Success(),
 			SessionTs: sessionTs,

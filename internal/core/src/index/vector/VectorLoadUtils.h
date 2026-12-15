@@ -375,10 +375,15 @@ ValidateLoadedShape(const NormalizedLoadMetadata& params,
                   "validity-only disk vector artifact contains valid rows");
     }
     if (state == ArtifactState::EmptyEmbeddingList) {
-        const auto& offsets = engine.EmptyEmbListOffsets();
+        const auto offset_count = engine.EmptyEmbListOffsets().size();
+        // A 3.0 element-level index without validity uses {0} for zero
+        // elements even when its segment has parent rows.
+        const bool empty_element_marker = element_level && offset_count == 1;
         if (valid.enabled) {
-            if (static_cast<uint64_t>(valid.valid_count) + 1 !=
-                offsets.size()) {
+            const auto expected = static_cast<size_t>(valid.valid_count) + 1;
+            // Some 3.0 builders only wrote the initial zero. The bitmap
+            // describes the parent rows, so keep that marker compact.
+            if (offset_count != 1 && offset_count != expected) {
                 if (backend == LoadBackend::Memory) {
                     ThrowInfo(
                         DataFormatBroken,
@@ -389,9 +394,9 @@ ValidateLoadedShape(const NormalizedLoadMetadata& params,
                           "empty embedding-list offsets disagree with valid "
                           "parent rows");
             }
-        } else if (params.num_rows.has_value() &&
+        } else if (params.num_rows.has_value() && !empty_element_marker &&
                    static_cast<uint64_t>(*params.num_rows) + 1 !=
-                       offsets.size()) {
+                       offset_count) {
             if (backend == LoadBackend::Memory) {
                 ThrowInfo(UnexpectedError,
                           "runtime vector row count disagrees with empty "
@@ -417,11 +422,13 @@ ValidateLoadedShape(const NormalizedLoadMetadata& params,
                   engine.native_index.Count(),
                   valid.valid_count);
     }
-    // Element validity is not row-addressed. Normal disk indexes may restore
-    // validity without retaining the complete logical row count.
+    // Empty-list artifacts retain parent validity even under historical
+    // element-level metrics. Other element validity is not row-addressed.
+    // Normal disk indexes may not retain the complete logical row count.
     const bool check_validity_rows =
         (backend == LoadBackend::Memory &&
          params.elem_type == DataType::NONE) ||
+        state == ArtifactState::EmptyEmbeddingList ||
         (state != ArtifactState::Normal && !element_level);
     if (params.num_rows.has_value()) {
         if (valid.enabled && check_validity_rows &&

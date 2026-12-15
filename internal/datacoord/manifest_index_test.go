@@ -45,11 +45,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
-// GetIndexInfos serves the load path from in-memory SegmentIndex metadata and
-// must never read a manifest: it is driven by QueryCoord's index checker every
-// checkIndexInterval, so a per-segment object read would be paid on every round
-// by exactly the segments that are legitimately unindexed.
-func TestServerGetIndexInfosReadsNoManifest(t *testing.T) {
+func TestServerGetIndexInfosResolvesPublishedFiles(t *testing.T) {
 	const (
 		collectionID = int64(1)
 		partitionID  = int64(2)
@@ -146,10 +142,7 @@ func TestServerGetIndexInfosReadsNoManifest(t *testing.T) {
 	manifestIndex2.IndexID = indexID2
 	manifestIndex2.BuildID = buildID2
 
-	// A segment with no SegmentIndex record has no index artifact: a manifest
-	// entry is never published without its record being installed in memory by
-	// the same commit, so there is nothing to recover by reading the manifest.
-	t.Run("absent segment index records yield nothing and read no manifest", func(t *testing.T) {
+	t.Run("unmarked segment without catalog records needs no manifest read", func(t *testing.T) {
 		server.indexMeta.SegmentIndexes.Remove(segmentID)
 		manifestReadCount := 0
 		patch := mockey.Mock(packed.GetManifestIndexInfosAsync).To(
@@ -219,6 +212,50 @@ func TestServerGetIndexInfosReadsNoManifest(t *testing.T) {
 				require.Equal(t, map[string]string{common.IndexTypeKey: "HNSW", "metric_type": "L2", common.DimKey: "8"}, common.KeyValuePairs(info.GetIndexParams()).ToMap())
 			}
 		}
+	})
+
+	t.Run("reads exactly the marked revision with both writers disabled", func(t *testing.T) {
+		meta.WithSegmentIndexManifestWrites(t, false)
+		params := paramtable.Get()
+		backfill := &params.DataCoordCfg.ManifestIndexBackfillEnabled
+		previous := backfill.SwapTempValue("false")
+		t.Cleanup(func() { backfill.SwapTempValue(previous) })
+		require.False(t, im.UsesSegmentSummaries())
+		root := t.TempDir()
+		cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: root}
+		defer mockey.Mock(meta.CreateStorageConfig).Return(cfg).Build().UnPatch()
+		server.meta.ChunkManager = storage.NewLocalChunkManager(objectstorage.RootPath(root))
+		base := path.Join(root, "insert_log/1/2/3")
+		entry := manifestIndex
+		entry.ColumnName = strconv.FormatInt(fieldID, 10)
+		entry.Path = "102/4"
+		entry.IndexStorePathVersion = indexpb.IndexStorePathVersion_INDEX_STORE_PATH_VERSION_SEGMENT_ROOTED
+		published, err := packed.CommitManifestUpdates(packed.MarshalManifestPath(base, packed.ManifestEarliest), cfg,
+			&packed.ManifestUpdates{Indexes: []packed.ManifestIndexInfo{entry}})
+		require.NoError(t, err)
+		_, err = packed.CommitManifestUpdates(published, cfg, &packed.ManifestUpdates{
+			DropIndexes: []packed.DropIndexEntry{{IndexID: indexID, ExpectedBuildID: buildID}},
+		})
+		require.NoError(t, err)
+		server.indexMeta.SegmentIndexes.Remove(segmentID)
+		pinned := server.meta.GetSegment(t.Context(), segmentID).Clone()
+		pinned.ManifestPath, pinned.ManifestHasIndex = published, true
+		segments.SetSegment(segmentID, pinned)
+
+		resp, err := server.GetIndexInfos(t.Context(), req)
+		require.NoError(t, err)
+		require.NoError(t, merr.Error(resp.GetStatus()))
+		infos := resp.GetSegmentInfo()[segmentID].GetIndexInfos()
+		require.Len(t, infos, 1)
+		require.Equal(t, []string{path.Join(base, "_index/102/4/0"), path.Join(base, "_index/102/4/1")}, infos[0].GetIndexFilePaths())
+
+		missing := pinned.Clone()
+		missing.ManifestPath = packed.MarshalManifestPath(base, 999)
+		segments.SetSegment(segmentID, missing)
+		resp, err = server.GetIndexInfos(t.Context(), req)
+		require.NoError(t, err)
+		require.Error(t, merr.Error(resp.GetStatus()))
+		require.Empty(t, resp.GetSegmentInfo())
 	})
 }
 

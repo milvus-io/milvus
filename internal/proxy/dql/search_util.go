@@ -2,7 +2,10 @@ package dql
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -434,6 +437,136 @@ func isSortableFieldType(dataType schemapb.DataType) bool {
 	}
 }
 
+// searchIteratorCursorVersion prefixes the opaque cursor token returned to the
+// SDK for SearchIterator v2. The token encodes the last returned (bound, pk[,
+// element_index]) so the next page resumes exactly after it; the SDK echoes it
+// verbatim.
+const (
+	searchIteratorCursorVersion = "c1"
+	cursorFlagHasPK             = 1 << 0
+	cursorFlagHasElemIdx        = 1 << 1
+)
+
+// encodeSearchIterCursor packs (last_bound, pk_type, pk_bytes, elem_idx) into
+// the opaque cursor token: 4-byte little-endian float bound, 1-byte flags
+// (hasPK / hasElemIdx), 1-byte pk type, optional 4-byte little-endian element
+// index, and optional pk bytes (INT64 -> 8-byte big-endian; VARCHAR/String ->
+// raw bytes).
+func encodeSearchIterCursor(bound float32, pkType schemapb.DataType, hasPK bool, pkBytes []byte, elemIdx *int32) string {
+	extra := len(pkBytes)
+	if elemIdx != nil {
+		extra += 4
+	}
+	buf := make([]byte, 6, 6+extra)
+	binary.LittleEndian.PutUint32(buf, math.Float32bits(bound))
+	var flags byte
+	if hasPK {
+		flags |= cursorFlagHasPK
+	}
+	if elemIdx != nil {
+		flags |= cursorFlagHasElemIdx
+	}
+	buf[4] = flags
+	buf[5] = byte(pkType)
+	if elemIdx != nil {
+		var elemBuf [4]byte
+		binary.LittleEndian.PutUint32(elemBuf[:], uint32(*elemIdx))
+		buf = append(buf, elemBuf[:]...)
+	}
+	if hasPK {
+		buf = append(buf, pkBytes...)
+	}
+	return searchIteratorCursorVersion + ":" + base64.RawStdEncoding.EncodeToString(buf)
+}
+
+// decodeSearchIterCursor parses an opaque cursor returned in
+// SearchIteratorV2Results.Cursor and echoed via SearchIterCursorKey.
+// Returns ok=false for malformed input.
+func decodeSearchIterCursor(cursor string) (bound float32, pkType schemapb.DataType, hasPK bool, pkBytes []byte, elemIdx *int32, ok bool) {
+	prefix := searchIteratorCursorVersion + ":"
+	if !strings.HasPrefix(cursor, prefix) {
+		return 0, 0, false, nil, nil, false
+	}
+	raw, err := base64.RawStdEncoding.DecodeString(strings.TrimPrefix(cursor, prefix))
+	if err != nil || len(raw) < 6 {
+		return 0, 0, false, nil, nil, false
+	}
+	bound = math.Float32frombits(binary.LittleEndian.Uint32(raw[:4]))
+	flags := raw[4]
+	if flags&^(cursorFlagHasPK|cursorFlagHasElemIdx) != 0 {
+		return 0, 0, false, nil, nil, false
+	}
+	pkType = schemapb.DataType(raw[5])
+	pos := 6
+	if flags&cursorFlagHasElemIdx != 0 {
+		if len(raw) < pos+4 {
+			return 0, 0, false, nil, nil, false
+		}
+		v := int32(binary.LittleEndian.Uint32(raw[pos : pos+4]))
+		elemIdx = &v
+		pos += 4
+	}
+	if flags&cursorFlagHasPK != 0 {
+		hasPK = true
+		pkBytes = raw[pos:]
+	} else if pos != len(raw) {
+		return 0, 0, false, nil, nil, false
+	}
+	return bound, pkType, hasPK, pkBytes, elemIdx, true
+}
+
+// isValidSearchIterToken checks whether token is a valid session UUID.
+func isValidSearchIterToken(token string) bool {
+	_, err := uuid.Parse(token)
+	return err == nil
+}
+
+// int64ToBigEndianBytes encodes an int64 as 8-byte big-endian, matching the
+// core-side continuation-pk encoding.
+func int64ToBigEndianBytes(v int64) []byte {
+	buf := make([]byte, 8)
+	binary.BigEndian.PutUint64(buf, uint64(v))
+	return buf
+}
+
+// lastPageCursorState returns the primary key (and optional element index for
+// element-level searches) of the last item of the page in the wire encoding
+// expected by the continuation cursor. Returns hasPK=false for an empty page.
+func lastPageCursorState(results *schemapb.SearchResultData) (hasPK bool, pkBytes []byte, elemIdx *int32) {
+	if results == nil || results.Ids == nil {
+		return false, nil, nil
+	}
+	idCount := 0
+	if intId := results.Ids.GetIntId(); intId != nil {
+		data := intId.GetData()
+		if len(data) == 0 {
+			return false, nil, nil
+		}
+		idCount = len(data)
+		pkBytes = int64ToBigEndianBytes(data[idCount-1])
+		hasPK = true
+	} else if strId := results.Ids.GetStrId(); strId != nil {
+		data := strId.GetData()
+		if len(data) == 0 {
+			return false, nil, nil
+		}
+		idCount = len(data)
+		pkBytes = []byte(data[idCount-1])
+		hasPK = true
+	}
+	if !hasPK {
+		return false, nil, nil
+	}
+	if results.ElementIndices != nil {
+		elems := results.ElementIndices.GetData()
+		if len(elems) == idCount {
+			v := int32(elems[idCount-1])
+			elemIdx = &v
+		}
+	}
+	return true, pkBytes, elemIdx
+}
+
 func parseSearchIteratorV2Info(searchParamsPair []*commonpb.KeyValuePair, groupByFieldId int64, isIterator bool, offset int64, queryTopK *int64, largeTopKEnabled bool) (*planpb.SearchIteratorV2Info, error) {
 	isIteratorV2Str, _ := funcutil.GetAttrByKeyFromRepeatedKV(SearchIterV2Key, searchParamsPair)
 	isIteratorV2, _ := strconv.ParseBool(isIteratorV2Str)
@@ -467,11 +600,8 @@ func parseSearchIteratorV2Info(searchParamsPair []*commonpb.KeyValuePair, groupB
 			return nil, err
 		}
 		token = generatedToken.String()
-	} else {
-		// Validate existing token is a valid UUID
-		if _, err := uuid.Parse(token); err != nil {
-			return nil, merr.WrapErrParameterInvalidMsg("invalid token format")
-		}
+	} else if !isValidSearchIterToken(token) {
+		return nil, merr.WrapErrParameterInvalidMsg("invalid token format")
 	}
 
 	// parse batch size, required non-zero value
@@ -504,6 +634,27 @@ func parseSearchIteratorV2Info(searchParamsPair []*commonpb.KeyValuePair, groupB
 		}
 		lastBoundFloat32 := float32(lastBound)
 		planIteratorV2Info.LastBound = &lastBoundFloat32 // escape pointer
+	}
+
+	// Decode the cursor returned by the previous page when the SDK forwards it.
+	// Unlike search_iter_id (which many SDKs cache once on page 1 and keep
+	// constant), search_iter_cursor is updated per page and carries exact
+	// (last_bound, last_primary_key[, last_element_index]) tie state.
+	cursor, _ := funcutil.GetAttrByKeyFromRepeatedKV(SearchIterCursorKey, searchParamsPair)
+	if cursor != "" {
+		bound, pkType, hasPK, pkBytes, elemIdx, ok := decodeSearchIterCursor(cursor)
+		if !ok {
+			return nil, merr.WrapErrParameterInvalidMsg("invalid cursor format")
+		}
+		planIteratorV2Info.LastBound = &bound
+		if hasPK {
+			planIteratorV2Info.LastPrimaryKey = pkBytes
+			pkTypeInt := int32(pkType)
+			planIteratorV2Info.PrimaryKeyType = &pkTypeInt
+		}
+		if elemIdx != nil {
+			planIteratorV2Info.LastElementIndex = elemIdx
+		}
 	}
 
 	return planIteratorV2Info, nil
@@ -735,6 +886,17 @@ func resolveNq(declared int64, placeholderGroup []byte, malformedMsg string) (in
 	if declared != 0 && len(placeholderGroup) == 0 {
 		return declared, nil
 	}
+	rows, err := countPlaceholderGroupNQ(placeholderGroup, malformedMsg)
+	if err != nil {
+		return 0, err
+	}
+	if err := validateDeclaredNq(declared, rows); err != nil {
+		return 0, err
+	}
+	return rows, nil
+}
+
+func countPlaceholderGroupNQ(placeholderGroup []byte, malformedMsg string) (int64, error) {
 	rows, err := funcutil.CountPlaceholderGroupValues(placeholderGroup)
 	if err != nil {
 		// Let the decoder name what is wrong with the bytes. Should it accept
@@ -748,11 +910,51 @@ func resolveNq(declared int64, placeholderGroup []byte, malformedMsg string) (in
 			rows += int64(len(placeholder.GetValues()))
 		}
 	}
+	return rows, nil
+}
+
+func validateDeclaredNq(declared, rows int64) error {
 	if declared != 0 && declared != rows {
-		return 0, merr.WrapErrParameterInvalidMsg(
+		return merr.WrapErrParameterInvalidMsg(
 			"nq %d does not match the %d query rows in the placeholder group", declared, rows)
 	}
-	return rows, nil
+	return nil
+}
+
+// NormalizeExecuteDQLNQ validates a plain Search and sets its quota cost
+// from the actual input before any attempt enters the Search path.
+func NormalizeExecuteDQLNQ(request *milvuspb.SearchRequest) error {
+	if len(request.GetSubReqs()) != 0 {
+		return merr.WrapErrParameterInvalidMsg("ExecuteDQL supports only ordinary Search requests")
+	}
+	declared := request.GetNq()
+	if declared < 0 {
+		return merr.WrapErrParameterInvalidMsg("nq must be nonnegative, got %d", declared)
+	}
+	if input, ok := request.GetSearchInput().(*milvuspb.SearchRequest_Ids); ok {
+		// Charge input IDs before Search resolves them into vectors.
+		nq := int64(typeutil.GetSizeOfIDs(input.Ids))
+		if nq == 0 {
+			return merr.WrapErrParameterInvalidMsg("search by primary key requires at least one ID")
+		}
+		if err := validateNQLimit(nq); err != nil {
+			return err
+		}
+		request.Nq = nq
+		return nil
+	}
+	nq, err := countPlaceholderGroupNQ(request.GetPlaceholderGroup(), "failed to unmarshal placeholder group")
+	if err != nil {
+		return err
+	}
+	if err := validateNQLimit(nq); err != nil {
+		return err
+	}
+	if err := validateDeclaredNq(declared, nq); err != nil {
+		return err
+	}
+	request.Nq = nq
+	return nil
 }
 
 func GetPartitionIDs(ctx context.Context, metaCache Cache, dbName string, collectionName string, partitionNames []string) (partitionIDs []UniqueID, err error) {
@@ -1194,7 +1396,24 @@ func getGroupScorerStr(params []*commonpb.KeyValuePair) string {
 	return groupScorerStr
 }
 
+// hybridSubSearch pairs a converted sub-search with the function_score of the
+// HybridSearch sub-request it was built from. milvuspb.SubSearchRequest has no
+// function_score field, so the score travels next to the sub-search it belongs
+// to instead of in a second index-aligned slice.
+type hybridSubSearch struct {
+	request       *milvuspb.SubSearchRequest
+	functionScore *schemapb.FunctionScore
+}
+
+// ConvertHybridSearchToSearch folds a HybridSearchRequest into the advanced
+// SearchRequest shape. It drops each sub-request's function_score, which
+// SubSearchRequest cannot carry; NewHybridSearchTask keeps it.
 func ConvertHybridSearchToSearch(req *milvuspb.HybridSearchRequest) *milvuspb.SearchRequest {
+	ret, _ := convertHybridSearch(req)
+	return ret
+}
+
+func convertHybridSearch(req *milvuspb.HybridSearchRequest) (*milvuspb.SearchRequest, []hybridSubSearch) {
 	ret := &milvuspb.SearchRequest{
 		Base:                  req.GetBase(),
 		DbName:                req.GetDbName(),
@@ -1215,6 +1434,7 @@ func ConvertHybridSearchToSearch(req *milvuspb.HybridSearchRequest) *milvuspb.Se
 		FunctionChains:        req.GetFunctionChains(),
 	}
 
+	subSearches := make([]hybridSubSearch, 0, len(req.GetRequests()))
 	for _, sub := range req.GetRequests() {
 		subReq := &milvuspb.SubSearchRequest{
 			Dsl:                sub.GetDsl(),
@@ -1223,11 +1443,16 @@ func ConvertHybridSearchToSearch(req *milvuspb.HybridSearchRequest) *milvuspb.Se
 			SearchParams:       sub.GetSearchParams(),
 			Nq:                 sub.GetNq(),
 			ExprTemplateValues: sub.GetExprTemplateValues(),
+			Namespace:          sub.Namespace,
 			FunctionChains:     sub.GetFunctionChains(),
 		}
 		ret.SubReqs = append(ret.SubReqs, subReq)
+		subSearches = append(subSearches, hybridSubSearch{
+			request:       subReq,
+			functionScore: sub.GetFunctionScore(),
+		})
 	}
-	return ret
+	return ret, subSearches
 }
 
 func getMetricType(toReduceResults []*internalpb.SearchResults) string {

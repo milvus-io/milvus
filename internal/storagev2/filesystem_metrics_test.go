@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 )
 
@@ -104,7 +105,7 @@ func TestNilConfig(t *testing.T) {
 	assert.Error(t, err)
 }
 
-func TestGetFilesystemMetricsWithConfig_RemoteSDK(t *testing.T) {
+func TestGetFilesystemMetricsWithConfig_RemoteCRT(t *testing.T) {
 	config := &indexpb.StorageConfig{
 		Address:                 "127.0.0.1:1",
 		BucketName:              "metrics-sdk-config",
@@ -115,13 +116,12 @@ func TestGetFilesystemMetricsWithConfig_RemoteSDK(t *testing.T) {
 		CloudProvider:           "aws",
 		IAMEndpoint:             "http://127.0.0.1:1",
 		Region:                  "us-east-1",
-		SslCACert:               "test-ca-path",
 		GcpCredentialJSON:       `{}`,
 		UseSSL:                  true,
 		UseVirtualHost:          true,
 		RequestTimeoutMs:        1000,
 		MaxConnections:          64,
-		SslTlsMinVersion:        "1.3",
+		SslTlsMinVersion:        "1.2",
 		UseCrc32CChecksum:       true,
 		TalonSmallReadThreshold: 1048576,
 		TalonBlockSize:          67108864,
@@ -129,7 +129,15 @@ func TestGetFilesystemMetricsWithConfig_RemoteSDK(t *testing.T) {
 		TalonCoordinator:        "unused:1234",
 	}
 	// Filesystem construction uses explicit credentials and region, with no I/O.
+	size := uint32(125)
+	defer mockey.Mock(initcore.S3CRTQueueSizes).To(func() uint32 { return size }).Build().UnPatch()
 	metrics, err := GetFilesystemMetricsWithConfig(config)
+	require.NoError(t, err)
+	require.Contains(t, metrics, "origin")
+
+	// Changing just the CRT queue size must select a different cached filesystem.
+	size = 250
+	metrics, err = GetFilesystemMetricsWithConfig(config)
 	require.NoError(t, err)
 	require.Contains(t, metrics, "origin")
 
@@ -142,12 +150,17 @@ func TestGetFilesystemMetricsWithConfig_RemoteSDK(t *testing.T) {
 	}
 	entries, err := ListFilesystemMetrics()
 	require.NoError(t, err)
+	originFilesystems := 0
 	talonFilesystems := 0
 	for _, entry := range entries {
+		if entry.Source == "origin" && strings.Contains(entry.DisplayKey, "/"+config.BucketName+"#") {
+			originFilesystems++
+		}
 		if entry.Source == "talon" && strings.Contains(entry.DisplayKey, "/"+config.BucketName+"?talon=") {
 			talonFilesystems++
 		}
 	}
+	require.Equal(t, 2, originFilesystems)
 	require.Equal(t, 2, talonFilesystems)
 
 	config.TalonMode = 0

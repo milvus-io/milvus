@@ -67,7 +67,7 @@ func parseSnapshotForeignURI(direction Direction, foreignURI string) (bucket, ro
 	}
 	parsedURI, err := url.Parse(foreignURI)
 	if err != nil {
-		return "", "", "", "", merr.WrapErrParameterInvalidMsg("invalid foreign_uri: %s", err.Error())
+		return "", "", "", "", merr.WrapErrParameterInvalidMsg("invalid foreign_uri")
 	}
 	if direction == DirectionRestore && (parsedURI.Scheme == "" || parsedURI.Host == "") {
 		return "", "", "", "", merr.WrapErrParameterInvalidMsg(
@@ -167,8 +167,7 @@ func applySnapshotExternalSpecToConfig(
 	if value := strings.TrimSpace(extfs[externalspec.ExtfsKeyIAMEndpoint]); value != "" {
 		cfg.IAMEndpoint = value
 	}
-	// Keep the instance CA because the MinIO client applies SslCACert through
-	// the process-wide SSL_CERT_FILE environment variable.
+	// Keep the instance CA; extfs does not expose a custom CA override.
 
 	if value, set := extfs[externalspec.ExtfsKeyUseIAM]; set {
 		cfg.UseIAM = value == "true"

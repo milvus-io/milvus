@@ -39,6 +39,7 @@
 #include "index/contracts/query/ITextMatchReader.h"
 #include "segcore/indexing/TextMatchIndexLoader.h"
 #include "storage/LoadConfig.h"
+#include "storage/LoadScheduling.h"
 #include "storage/AsyncLoadExecutor.h"
 #include "storage/LocalFileIOPool.h"
 #include "storage/test_utils/TextPublicationTestUtils.h"
@@ -121,7 +122,7 @@ class TextMatchIndexLoaderTest : public ::testing::Test {
     TearDown() override {
         auto& admission = storage::LoadAdmissionController::GetInstance();
         const bool available =
-            admission.TryAcquire({0, 1}, storage::LoadAdmissionPriority::High);
+            admission.TryAcquire({0, 1}, storage::LoadSchedulingPriority::High);
         EXPECT_TRUE(available);
         if (available)
             admission.Release({0, 1});
@@ -201,6 +202,40 @@ TEST_F(TextMatchIndexLoaderTest, LegacyResourceEstimateIncludesNullableBitmap) {
         auto cells = translator.CreateIndex(nullptr)->CreateReader(nullptr);
         ASSERT_NE(cells, nullptr);
         CheckTextReader(*cells);
+    }
+}
+
+TEST_F(TextMatchIndexLoaderTest, ElementValidityBudgetUsesArrayCapacity) {
+    storage::text_test::TextPublicationFixture fixture;
+    constexpr int64_t rows = 64;
+    constexpr int64_t capacity = 64;
+    const auto expected_extra = TargetBitmap(rows * capacity).size_in_bytes() -
+                                TargetBitmap(rows).size_in_bytes();
+    for (const bool packed : {false, true}) {
+        const auto stats = fixture.Publish(packed);
+        auto element_context = fixture.context;
+        auto& schema = element_context.fieldDataMeta.field_schema;
+        schema.set_name("reviews[body]");
+        schema.set_data_type(proto::schema::Array);
+        schema.set_element_type(proto::schema::VarChar);
+        auto* param = schema.add_type_params();
+        param->set_key("max_capacity");
+        param->set_value(std::to_string(capacity));
+        for (const bool async : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << packed << "/" << async);
+            storage::SetLoadAsyncReadEnabled(async);
+            const auto config = fixture.LoadConfig(stats, true);
+            const TextMatchIndexLoadInfo info{
+                true, 3, 101, "{}", stats.MemSize(), rows, "disable", ""};
+            const TextMatchIndexLoader row_loader(
+                info, fixture.context, config);
+            const TextMatchIndexLoader element_loader(
+                info, element_context, config);
+            EXPECT_EQ(
+                element_loader.EstimatedResources().resident.memory_bytes -
+                    row_loader.EstimatedResources().resident.memory_bytes,
+                static_cast<int64_t>(expected_extra));
+        }
     }
 }
 
@@ -514,13 +549,13 @@ TEST_F(TextMatchIndexLoaderTest,
         ASSERT_TRUE(first->WaitForCallCount(4));
         auto probe = std::make_shared<std::promise<void>>();
         auto ready = probe->get_future();
-        storage::ResolveAsyncLoadExecutor({}, proto::common::LoadPriority::LOW)
+        storage::ResolveLoadExecutor({}, proto::common::LoadPriority::LOW)
             ->add([probe] { probe->set_value(); });
         EXPECT_EQ(ready.wait_for(std::chrono::seconds(5)),
                   std::future_status::ready);
         auto& admission = storage::LoadAdmissionController::GetInstance();
         const bool available =
-            admission.TryAcquire({0, 1}, storage::LoadAdmissionPriority::High);
+            admission.TryAcquire({0, 1}, storage::LoadSchedulingPriority::High);
         EXPECT_FALSE(available);
         if (available)
             admission.Release({0, 1});

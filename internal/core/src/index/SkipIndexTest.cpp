@@ -150,7 +150,7 @@ class SkipMetricsChunkTranslator final
 
 // Build a ProxyChunkColumn whose skip metrics are owned by the group meta, and
 // whose single cell (chunk 0) carries the given FieldChunkMetrics.
-std::shared_ptr<ChunkedColumnInterface>
+std::shared_ptr<ChunkStorage>
 MakeColumnWithMetrics(FieldId field_id,
                       std::shared_ptr<index::FieldChunkMetrics> metrics) {
     segcore::storagev2translator::SkipMetricsByField metrics_by_field;

@@ -16,9 +16,8 @@
 
 #pragma once
 
-#include <atomic>
+#include <array>
 #include <cstddef>
-#include <condition_variable>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -40,54 +39,24 @@ RunLocalFileIOAsync(std::function<void()> operation,
 // Owns the dedicated executor used for blocking local-file finalization.
 // A CPUThreadPoolExecutor is used intentionally because these tasks perform
 // blocking syscalls instead of EventBase-driven asynchronous I/O. FileWriter
-// remains synchronous and uses WritePermit to preserve the configured global
-// disk-write concurrency limit across all callers.
+// remains synchronous; callers outside this pool use their own execution threads.
 class LocalFileIOPool {
  public:
-    // Move-only token that releases one disk-write slot on destruction.
-    class WritePermit {
-     public:
-        WritePermit() = default;
-
-        WritePermit(const WritePermit&) = delete;
-        WritePermit&
-        operator=(const WritePermit&) = delete;
-
-        WritePermit(WritePermit&& other) noexcept;
-        WritePermit&
-        operator=(WritePermit&& other) noexcept;
-
-        ~WritePermit();
-
-     private:
-        friend class LocalFileIOPool;
-
-        explicit WritePermit(LocalFileIOPool* owner) : owner_(owner) {
-        }
-
-        // Releases the owned slot early; repeated calls are no-ops.
-        void
-        Release() noexcept;
-
-        LocalFileIOPool* owner_{nullptr};
-    };
-
-    // Returns the process-wide local-file executor and write limiter.
+    // Returns the process-wide local-file executor.
     [[nodiscard]] static LocalFileIOPool&
     GetInstance();
 
-    // Sets worker and write concurrency. Zero disables the executor and limit.
+    // Sets worker concurrency. Zero disables the dedicated executor.
     void
     Configure(int worker_count);
+
+    // Updates scheduling weights only on an active executor, without creating it.
+    void
+    SetSchedulingWeights(std::array<size_t, 3> weights);
 
     // Returns an empty token when the dedicated executor is disabled.
     [[nodiscard]] folly::Executor::KeepAlive<>
     GetExecutor() const;
-
-    // Blocks until a configured disk-write slot is available. An empty permit
-    // represents the unlimited configuration and requires no release work.
-    [[nodiscard]] WritePermit
-    AcquireWritePermit();
 
     LocalFileIOPool(const LocalFileIOPool&) = delete;
     LocalFileIOPool&
@@ -98,20 +67,11 @@ class LocalFileIOPool {
  private:
     LocalFileIOPool() = default;
 
-    // Returns one configured disk-write slot and wakes a waiter.
-    void
-    ReleaseWritePermit() noexcept;
-
     using Executor = folly::CPUThreadPoolExecutor;
 
     std::mutex configure_mutex_;
     mutable std::mutex executor_mutex_;
     std::shared_ptr<Executor> executor_;
-
-    std::mutex permit_mutex_;
-    std::condition_variable permit_cv_;
-    std::atomic<size_t> write_concurrency_limit_{0};
-    size_t active_write_permits_{0};
 };
 
 }  // namespace milvus::storage

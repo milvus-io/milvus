@@ -90,6 +90,11 @@ class VectorDiskBuildMaterializer final : public BuildInputMaterializer {
     bool
     RequiresEngineBuild() const;
 
+    size_t
+    ValidParentRows() const {
+        return physical_valid_parents_;
+    }
+
     const VectorPrimaryLayout&
     PrimaryLayout() const;
 

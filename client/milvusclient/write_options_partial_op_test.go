@@ -22,10 +22,12 @@ import (
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/client/v3/column"
 	"github.com/milvus-io/milvus/client/v3/entity"
+	"github.com/milvus-io/milvus/client/v3/internal/merr"
 	"github.com/milvus-io/milvus/client/v3/row"
 )
 
@@ -108,6 +110,17 @@ func TestWithFieldPartialOpReplaceClearsPriorDirective(t *testing.T) {
 		o.WithFieldPartialOp("tags", schemapb.FieldPartialUpdateOp_REPLACE)
 	})
 	req, err := opt.UpsertRequest(buildPartialOpTestCollection())
+	require.NoError(t, err)
+	assert.False(t, req.GetPartialUpdate())
+	assert.Empty(t, req.GetFieldOps())
+}
+
+func TestRowBasedReplaceClearsPriorDirective(t *testing.T) {
+	coll := buildPartialOpTestCollection()
+	req, err := NewRowBasedInsertOption(coll.Name, map[string]any{"id": int64(1), "tags": []int64{2}}).
+		WithArrayAppend("tags").
+		WithFieldPartialOp("tags", schemapb.FieldPartialUpdateOp_REPLACE).
+		UpsertRequest(coll)
 	require.NoError(t, err)
 	assert.False(t, req.GetPartialUpdate())
 	assert.Empty(t, req.GetFieldOps())
@@ -228,6 +241,21 @@ func TestPartialOpForUnknownFieldStillEmitted(t *testing.T) {
 	assert.Equal(t, "does_not_exist", req.GetFieldOps()[0].GetFieldName())
 }
 
+func TestReplaceRejectsStructSubField(t *testing.T) {
+	coll, _ := buildStructPathReplaceCollection()
+	for _, opt := range []UpsertOption{
+		NewColumnBasedInsertOption(coll.Name).
+			WithFieldPartialOp("profile[city]", schemapb.FieldPartialUpdateOp_REPLACE).
+			WithFieldPartialOp("profile[age]", schemapb.FieldPartialUpdateOp_REPLACE),
+		NewRowBasedInsertOption(coll.Name, map[string]any{"id": int64(1)}).
+			WithFieldPartialOp("profile[city]", schemapb.FieldPartialUpdateOp_REPLACE).
+			WithFieldPartialOp("profile[age]", schemapb.FieldPartialUpdateOp_REPLACE),
+	} {
+		_, err := opt.UpsertRequest(coll)
+		require.ErrorContains(t, err, `partial struct update is not supported for struct sub-field "profile[age]"`)
+	}
+}
+
 func TestBuildFieldOpsReturnsNilWhenEmpty(t *testing.T) {
 	opt := &columnBasedDataOption{}
 	assert.Nil(t, opt.buildFieldOps())
@@ -278,12 +306,13 @@ func TestRowBasedPathReplaceRejectsInvalidOperands(t *testing.T) {
 		require.Nil(t, req)
 		require.ErrorContains(t, err, "has no child schema")
 	})
-	t.Run("deferred column construction error", func(t *testing.T) {
+	t.Run("mixed struct array column rejected", func(t *testing.T) {
 		opt := NewRowBasedInsertOption(coll.Name, map[string]any{"id": int64(1)})
 		opt.WithStructArrayColumn("profile", nil, []map[string]any{{"age": []int64{18}}})
 		req, err := opt.UpsertRequest(coll)
 		require.Nil(t, req)
-		require.ErrorContains(t, err, "struct schema is required")
+		require.ErrorIs(t, err, merr.ErrParameterInvalid)
+		require.ErrorContains(t, err, "column-based helpers cannot be combined with row-based write options")
 	})
 	t.Run("empty rows", func(t *testing.T) {
 		req, err := NewRowBasedInsertOption(coll.Name).UpsertRequest(coll)
@@ -343,11 +372,11 @@ func TestRowBasedPathReplaceUsesSharedFieldMapping(t *testing.T) {
 		}{},
 	} {
 		_, conversionErr := row.AnyToColumns([]any{input}, true, coll.Schema)
-		_, maskErr := pathReplaceStructFieldMask([]any{input}, "profile")
+		_, maskErr := NewRowBasedInsertOption(coll.Name, input).WithPathReplace("profile", "[0]").UpsertRequest(coll)
 		require.ErrorContains(t, conversionErr, "duplicated name")
 		require.EqualError(t, maskErr, conversionErr.Error())
 	}
-	_, err = pathReplaceStructFieldMask([]any{(*profileFields)(nil)}, "profile")
+	_, err = NewRowBasedInsertOption(coll.Name, (*profileFields)(nil)).WithPathReplace("profile", "[0]").UpsertRequest(coll)
 	require.Error(t, err)
 }
 
@@ -435,7 +464,6 @@ func buildStructPathReplaceCollection() (*entity.Collection, *entity.StructSchem
 	return &entity.Collection{Name: schema.CollectionName, Schema: schema}, profileSchema
 }
 
-// Column-based requests preserve operands for authoritative Proxy validation.
 func TestColumnBasedStructPathReplacePreservesOperandForServerValidation(t *testing.T) {
 	coll, _ := buildStructPathReplaceCollection()
 	operandSchema := entity.NewStructSchema().
@@ -460,39 +488,364 @@ func TestColumnBasedStructPathReplacePreservesOperandForServerValidation(t *test
 	assert.ElementsMatch(t, []string{"age", "city"}, []string{children[0].GetFieldName(), children[1].GetFieldName()})
 }
 
-func TestRowBasedStructPathReplaceRequiresWholeElement(t *testing.T) {
-	coll, _ := buildStructPathReplaceCollection()
-	rows := []any{
-		map[string]any{"id": int64(1), "profile": map[string]any{"age": []int64{18}, "city": []string{"Hangzhou"}}},
-		map[string]any{"id": int64(2), "profile": map[string]any{"age": []int64{21}, "city": []string{"Ningbo"}}},
+func TestColumnBasedStructPathReplaceChildSchema(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		declared *entity.Field
+		actual   *entity.Field
+		value    any
+		check    func(t *testing.T, child *schemapb.FieldData)
+	}{
+		{
+			"nullable child",
+			entity.NewField().WithDataType(entity.FieldTypeInt64),
+			entity.NewField().WithDataType(entity.FieldTypeInt64).WithNullable(true),
+			nil,
+			func(t *testing.T, child *schemapb.FieldData) {
+				rows := child.GetScalars().GetArrayData().GetData()
+				require.Len(t, rows, 1)
+				require.Equal(t, []bool{false}, rows[0].GetValidData())
+				require.Empty(t, rows[0].GetLongData().GetData())
+			},
+		},
+		{
+			"nested string alias",
+			entity.NewField().WithDataType(entity.FieldTypeArray).WithElementType(entity.FieldTypeString),
+			entity.NewField().WithDataType(entity.FieldTypeArray).WithElementType(entity.FieldTypeVarChar),
+			[][]string{{"value"}},
+			func(t *testing.T, child *schemapb.FieldData) {
+				rows := child.GetScalars().GetArrayData().GetData()
+				require.Len(t, rows, 1)
+				inner := rows[0].GetArrayData().GetData()
+				require.Len(t, inner, 1)
+				require.Equal(t, []string{"value"}, inner[0].GetStringData().GetData())
+			},
+		},
+		{
+			"nullable array leaves",
+			entity.NewField().WithDataType(entity.FieldTypeArray).WithElementType(entity.FieldTypeInt64),
+			entity.NewField().WithDataType(entity.FieldTypeArray).WithElementType(entity.FieldTypeInt64).WithElementNullable(true),
+			[][]*int64{{nil}},
+			func(t *testing.T, child *schemapb.FieldData) {
+				rows := child.GetScalars().GetArrayData().GetData()
+				require.Len(t, rows, 1)
+				inner := rows[0].GetArrayData().GetData()
+				require.Len(t, inner, 1)
+				require.Equal(t, []bool{false}, inner[0].GetValidData())
+				require.Empty(t, inner[0].GetLongData().GetData())
+			},
+		},
+		{
+			"equivalent dimensions",
+			entity.NewField().WithDataType(entity.FieldTypeFloatVector).WithTypeParams(entity.TypeParamDim, "02"),
+			entity.NewField().WithDataType(entity.FieldTypeFloatVector).WithDim(2),
+			[][]float32{{1, 2}},
+			func(t *testing.T, child *schemapb.FieldData) {
+				rows := child.GetVectors().GetVectorArray().GetData()
+				require.Len(t, rows, 1)
+				require.EqualValues(t, 2, rows[0].GetDim())
+				require.Equal(t, []float32{1, 2}, rows[0].GetFloatVector().GetData())
+			},
+		},
+		{
+			"declared type mismatch forwarded for server validation",
+			entity.NewField().WithDataType(entity.FieldTypeFloat),
+			entity.NewField().WithDataType(entity.FieldTypeInt64),
+			[]float32{1.5},
+			func(t *testing.T, child *schemapb.FieldData) {
+				rows := child.GetScalars().GetArrayData().GetData()
+				require.Len(t, rows, 1)
+				require.Equal(t, schemapb.DataType_Float, child.GetScalars().GetArrayData().GetElementType())
+				require.Equal(t, []float32{1.5}, rows[0].GetFloatData().GetData())
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			field := entity.NewField().WithName("s").WithDataType(entity.FieldTypeArray).WithElementType(entity.FieldTypeStruct).
+				WithStructSchema(entity.NewStructSchema().WithField(tc.actual.WithName("c")))
+			coll := &entity.Collection{Name: "collection", Schema: entity.NewSchema().WithField(field)}
+			declared := entity.NewStructSchema().WithField(tc.declared.WithName("c"))
+			req, err := NewColumnBasedInsertOption(coll.Name).WithStructArrayColumn("s", declared, []map[string]any{{"c": tc.value}}).
+				WithPathReplace("s", "[0][c]").UpsertRequest(coll)
+			require.NoError(t, err)
+			require.Len(t, req.GetFieldsData(), 1)
+			children := req.GetFieldsData()[0].GetStructArrays().GetFields()
+			require.Len(t, children, 1)
+			require.Equal(t, "c", children[0].GetFieldName())
+			tc.check(t, children[0])
+		})
 	}
-
-	req, err := NewRowBasedInsertOption(coll.Name, rows...).WithPathReplace("profile", "[1]").UpsertRequest(coll)
-	require.ErrorContains(t, err, "requires all struct children")
-	for _, row := range rows {
-		row.(map[string]any)["profile"].(map[string]any)["score"] = []float32{1}
-	}
-	req, err = NewRowBasedInsertOption(coll.Name, rows...).WithPathReplace("profile", "[1]").UpsertRequest(coll)
-	require.NoError(t, err)
-	profile := lo.FindOrElse(req.GetFieldsData(), nil, func(field *schemapb.FieldData) bool {
-		return field.GetFieldName() == "profile"
-	})
-	require.NotNil(t, profile)
-	children := profile.GetStructArrays().GetFields()
-	require.Len(t, children, 3)
-	assert.ElementsMatch(t, []string{"age", "city", "score"}, []string{children[0].GetFieldName(), children[1].GetFieldName(), children[2].GetFieldName()})
-	assert.Len(t, coll.Schema.Fields[1].StructSchema.Fields, 3)
 }
 
-func TestRowBasedStructPathReplaceRejectsChildScopeMismatch(t *testing.T) {
-	coll, _ := buildStructPathReplaceCollection()
-	for _, operand := range []map[string]any{
-		{"city": []string{"Hangzhou"}},
-		{"age": []int64{18}, "city": []string{"Hangzhou"}},
+func TestColumnBasedStructPathReplaceRetry(t *testing.T) {
+	coll, schema := buildStructPathReplaceCollection()
+	rows := []map[string]any{{"age": []int64{18}}, {"age": []int64{21}}}
+	for _, opt := range []*columnBasedDataOption{
+		NewColumnBasedInsertOption(coll.Name).WithPathReplace("profile", "[0][age]").WithStructArrayColumn("profile", schema, rows),
+		NewColumnBasedInsertOption(coll.Name).WithStructArrayColumn("profile", schema, rows).WithPathReplace("profile", "[0][age]"),
 	} {
-		_, err := NewRowBasedInsertOption(coll.Name, map[string]any{"id": int64(1), "profile": operand}).
+		opt.WithInt64Column("id", []int64{1, 2})
+		first, err := opt.UpsertRequest(coll)
+		require.NoError(t, err)
+		require.Len(t, first.GetFieldsData(), 2)
+		require.EqualValues(t, 2, first.GetNumRows())
+		profile := lo.FindOrElse(first.GetFieldsData(), nil, func(f *schemapb.FieldData) bool { return f.GetFieldName() == "profile" })
+		children := profile.GetStructArrays().GetFields()
+		require.Len(t, children, 1)
+		require.Equal(t, "age", children[0].GetFieldName())
+		require.Equal(t, []int64{21}, children[0].GetScalars().GetArrayData().GetData()[1].GetLongData().GetData())
+		retry, err := opt.UpsertRequest(coll)
+		require.NoError(t, err)
+		require.True(t, proto.Equal(first, retry))
+		_, err = opt.InsertRequest(coll)
+		require.ErrorContains(t, err, `missing sub-field "city"`)
+	}
+}
+
+func TestColumnBasedStructPathReplaceInvalidOperands(t *testing.T) {
+	coll, schema := buildStructPathReplaceCollection()
+	for _, tc := range []struct {
+		name   string
+		schema *entity.StructSchema
+		rows   []map[string]any
+		want   string
+	}{
+		{"nil schema", nil, []map[string]any{{"age": []int64{18}}}, "struct schema is required"},
+		{"duplicate declared child", entity.NewStructSchema().WithField(schema.Fields[0]).WithField(schema.Fields[0]), []map[string]any{{"age": []int64{18}}}, "duplicate child"},
+		{"nil child", entity.NewStructSchema().WithField(nil), []map[string]any{{"age": []int64{18}}}, "nil child"},
+		{"missing selected child in supplied schema", entity.NewStructSchema().WithField(schema.Fields[1]), []map[string]any{{"age": []int64{18}}}, "age"},
+		{"value type mismatch against declared schema", entity.NewStructSchema().WithField(entity.NewField().WithName("age").WithDataType(entity.FieldTypeFloat)), []map[string]any{{"age": []int64{18}}}, "unexpected append value type"},
+		{"empty batch", schema, nil, "child mask must not be empty"},
+		{"nil operand", schema, []map[string]any{nil}, "must not be null"},
+		{"empty mask", schema, []map[string]any{{}}, "child mask must not be empty"},
+		{"different non-nullable masks", schema, []map[string]any{{"age": []int64{18}}, {"city": []string{"Ningbo"}}}, `missing sub-field "city"`},
+		{"unknown children", schema, []map[string]any{{"z": nil, "x": nil}}, `has no child "x"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := NewColumnBasedInsertOption(coll.Name).WithStructArrayColumn("profile", tc.schema, tc.rows).
+				WithPathReplace("profile", "[0][age]").UpsertRequest(coll)
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+}
+
+func TestPrebuiltStructPathReplacePreservesQualifiedChild(t *testing.T) {
+	schema := entity.NewStructSchema().WithField(entity.NewField().WithName("a").WithDataType(entity.FieldTypeInt64).WithNullable(true))
+	coll := &entity.Collection{Schema: entity.NewSchema().WithField(entity.NewField().WithName("s").
+		WithDataType(entity.FieldTypeArray).WithElementType(entity.FieldTypeStruct).WithStructSchema(schema))}
+
+	col := column.NewColumnStructArray("s", []column.Column{column.NewColumnInt64Array("s[a]", [][]int64{{18}})})
+	qualifiedSchema := entity.NewStructSchema().WithField(entity.NewField().WithName("s[a]").WithDataType(entity.FieldTypeInt64))
+	for _, opt := range []UpsertOption{
+		NewColumnBasedInsertOption("c").WithColumns(col).WithPathReplace("s", "[0][a]"),
+		NewColumnBasedInsertOption("c").WithStructArrayColumn("s", qualifiedSchema, []map[string]any{{"s[a]": []int64{18}}}).WithPathReplace("s", "[0][a]"),
+	} {
+		req, err := opt.UpsertRequest(coll)
+		require.NoError(t, err)
+		children := req.GetFieldsData()[0].GetStructArrays().GetFields()
+		require.Len(t, children, 1)
+		require.Equal(t, "s[a]", children[0].GetFieldName())
+		require.Equal(t, []int64{18}, children[0].GetScalars().GetArrayData().GetData()[0].GetLongData().GetData())
+	}
+
+	req, err := NewColumnBasedInsertOption("c").
+		WithStructArrayColumn("s", qualifiedSchema, []map[string]any{{"s[a]": nil}}).
+		WithPathReplace("s", "[0][a]").
+		UpsertRequest(coll)
+	require.NoError(t, err)
+	children := req.GetFieldsData()[0].GetStructArrays().GetFields()
+	require.Len(t, children, 1)
+	require.Equal(t, "s[a]", children[0].GetFieldName())
+	require.Equal(t, []bool{false}, children[0].GetScalars().GetArrayData().GetData()[0].GetValidData())
+}
+
+func TestStructPathReplaceWholeElementBatch(t *testing.T) {
+	schema := entity.NewStructSchema().
+		WithField(entity.NewField().WithName("a").WithDataType(entity.FieldTypeInt64)).
+		WithField(entity.NewField().WithName("c").WithDataType(entity.FieldTypeVarChar).WithNullable(true)).
+		WithField(entity.NewField().WithName("tags").WithDataType(entity.FieldTypeArray).WithElementType(entity.FieldTypeInt64))
+	coll := &entity.Collection{Schema: entity.NewSchema().WithField(entity.NewField().WithName("s").
+		WithDataType(entity.FieldTypeArray).WithElementType(entity.FieldTypeStruct).WithStructSchema(schema))}
+	first := map[string]any{"a": []int64{1}, "tags": [][]int64{{1}}}
+	second := map[string]any{"a": []int64{2}, "c": []string{"x"}, "tags": [][]int64{{2}}}
+	for _, opt := range []UpsertOption{
+		NewRowBasedInsertOption("c", map[string]any{"s": first}, map[string]any{"s": second}).WithPathReplace("s", "[0]"),
+		NewColumnBasedInsertOption("c").WithStructArrayColumn("s", schema, []map[string]any{first, second}).WithPathReplace("s", "[0]"),
+	} {
+		req, err := opt.UpsertRequest(coll)
+		require.NoError(t, err)
+		require.EqualValues(t, 2, req.GetNumRows())
+		children := req.GetFieldsData()[0].GetStructArrays().GetFields()
+		require.Equal(t, []string{"a", "c", "tags"}, lo.Map(children, func(fd *schemapb.FieldData, _ int) string { return fd.GetFieldName() }))
+		data := children[1].GetScalars().GetArrayData().GetData()
+		require.Len(t, data, 2)
+		require.Equal(t, []bool{false}, data[0].GetValidData())
+		require.Empty(t, data[0].GetStringData().GetData())
+		require.Equal(t, []bool{true}, data[1].GetValidData())
+		require.Equal(t, []string{"x"}, data[1].GetStringData().GetData())
+	}
+	delete(second, "tags")
+	_, err := NewRowBasedInsertOption("c", map[string]any{"s": first}, map[string]any{"s": second}).WithPathReplace("s", "[0]").UpsertRequest(coll)
+	require.ErrorContains(t, err, `missing sub-field "tags"`)
+
+	allNullable := entity.NewStructSchema().
+		WithField(entity.NewField().WithName("c").WithDataType(entity.FieldTypeVarChar).WithNullable(true)).
+		WithField(entity.NewField().WithName("d").WithDataType(entity.FieldTypeInt64).WithNullable(true))
+	nullableColl := &entity.Collection{Schema: entity.NewSchema().WithField(entity.NewField().WithName("s").
+		WithDataType(entity.FieldTypeArray).WithElementType(entity.FieldTypeStruct).WithStructSchema(allNullable))}
+	for _, opt := range []UpsertOption{
+		NewRowBasedInsertOption("c", map[string]any{"s": map[string]any{}}, map[string]any{"s": map[string]any{"c": []string{"x"}}}).WithPathReplace("s", "[0]"),
+		NewColumnBasedInsertOption("c").WithStructArrayColumn("s", allNullable, []map[string]any{{}, {"c": []string{"x"}}}).WithPathReplace("s", "[0]"),
+	} {
+		req, err := opt.UpsertRequest(nullableColl)
+		require.NoError(t, err)
+		children := req.GetFieldsData()[0].GetStructArrays().GetFields()
+		require.Len(t, children, 1)
+		require.Equal(t, "c", children[0].GetFieldName())
+		data := children[0].GetScalars().GetArrayData().GetData()
+		require.Len(t, data, 2)
+		require.Equal(t, []bool{false}, data[0].GetValidData())
+		require.Equal(t, []bool{true}, data[1].GetValidData())
+		require.Equal(t, []string{"x"}, data[1].GetStringData().GetData())
+	}
+	_, err = NewRowBasedInsertOption("c", map[string]any{"s": map[string]any{}}, map[string]any{"s": map[string]any{}}).
+		WithPathReplace("s", "[0]").UpsertRequest(nullableColl)
+	require.ErrorContains(t, err, "child mask must not be empty")
+
+	// Explicit child paths reject an empty row map so omitted keys cannot silently overwrite with null,
+	// while an explicit nil still encodes a null element.
+	for _, opt := range []UpsertOption{
+		NewRowBasedInsertOption("c", map[string]any{"s": map[string]any{"c": []string{"new"}}}, map[string]any{"s": map[string]any{}}).WithPathReplace("s", "[0][c]"),
+		NewColumnBasedInsertOption("c").WithStructArrayColumn("s", allNullable, []map[string]any{{"c": []string{"new"}}, {}}).WithPathReplace("s", "[0][c]"),
+	} {
+		_, err := opt.UpsertRequest(nullableColl)
+		require.ErrorContains(t, err, "row 1")
+		require.ErrorContains(t, err, "child mask must not be empty")
+	}
+	for _, opt := range []UpsertOption{
+		NewRowBasedInsertOption("c", map[string]any{"s": map[string]any{"c": []string{"new"}}}, map[string]any{"s": map[string]any{"c": nil}}).WithPathReplace("s", "[0][c]"),
+		NewColumnBasedInsertOption("c").WithStructArrayColumn("s", allNullable, []map[string]any{{"c": []string{"new"}}, {"c": nil}}).WithPathReplace("s", "[0][c]"),
+	} {
+		req, err := opt.UpsertRequest(nullableColl)
+		require.NoError(t, err)
+		children := req.GetFieldsData()[0].GetStructArrays().GetFields()
+		require.Len(t, children, 1)
+		data := children[0].GetScalars().GetArrayData().GetData()
+		require.Len(t, data, 2)
+		require.Equal(t, []bool{true}, data[0].GetValidData())
+		require.Equal(t, []string{"new"}, data[0].GetStringData().GetData())
+		require.Equal(t, []bool{false}, data[1].GetValidData())
+		require.Empty(t, data[1].GetStringData().GetData())
+	}
+}
+
+func TestRowBasedStructPathReplacePreservesPresentChildrenForServerValidation(t *testing.T) {
+	coll, schema := buildStructPathReplaceCollection()
+	schema.WithField(entity.NewField().WithName("c").WithDataType(entity.FieldTypeInt64).WithNullable(true))
+	operand := map[string]any{"age": []int64{18}, "city": []string{"Hangzhou"}, "score": []float32{1}}
+	opt := NewRowBasedInsertOption(coll.Name, map[string]any{"id": int64(1), "profile": operand}).WithPathReplace("profile", "[0]")
+	req, err := opt.UpsertRequest(coll)
+	require.NoError(t, err)
+	profile := lo.FindOrElse(req.GetFieldsData(), nil, func(field *schemapb.FieldData) bool { return field.GetFieldName() == "profile" })
+	children := profile.GetStructArrays().GetFields()
+	require.Equal(t, []string{"age", "city", "score"}, lo.Map(children, func(fd *schemapb.FieldData, _ int) string { return fd.GetFieldName() }))
+	require.Len(t, schema.Fields, 4)
+
+	// Omitting a required child across all rows stays encoded for authoritative Proxy validation.
+	delete(operand, "score")
+	req, err = opt.UpsertRequest(coll)
+	require.NoError(t, err)
+	profile = lo.FindOrElse(req.GetFieldsData(), nil, func(field *schemapb.FieldData) bool { return field.GetFieldName() == "profile" })
+	children = profile.GetStructArrays().GetFields()
+	require.Equal(t, []string{"age", "city"}, lo.Map(children, func(fd *schemapb.FieldData, _ int) string { return fd.GetFieldName() }))
+	require.Equal(t, "[0]", req.GetFieldOps()[0].GetPath())
+}
+
+func TestStructPathReplaceNullElements(t *testing.T) {
+	coll, _ := buildStructPathReplaceCollection()
+	schema := entity.NewStructSchema().
+		WithField(entity.NewField().WithName("text").WithDataType(entity.FieldTypeVarChar).WithNullable(true)).
+		WithField(entity.NewField().WithName("vec").WithDataType(entity.FieldTypeFloatVector).WithDim(2).WithNullable(true)).
+		WithField(entity.NewField().WithName("tags").WithDataType(entity.FieldTypeArray).WithElementType(entity.FieldTypeInt64).WithNullable(true))
+	coll.Schema.Fields[1].WithStructSchema(schema)
+	for _, tc := range []struct {
+		path    string
+		operand map[string]any
+		names   []string
+	}{
+		{"[0][text]", map[string]any{"text": nil}, []string{"text"}},
+		{"[0][vec]", map[string]any{"vec": nil}, []string{"vec"}},
+		{"[0][tags]", map[string]any{"tags": nil}, []string{"tags"}},
+		{"[0]", map[string]any{"text": nil, "vec": nil, "tags": nil}, []string{"text", "vec", "tags"}},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			for _, opt := range []UpsertOption{
+				NewRowBasedInsertOption(coll.Name, map[string]any{"profile": tc.operand}).WithPathReplace("profile", tc.path),
+				NewColumnBasedInsertOption(coll.Name).WithStructArrayColumn("profile", schema, []map[string]any{tc.operand}).WithPathReplace("profile", tc.path),
+			} {
+				req, err := opt.UpsertRequest(coll)
+				require.NoError(t, err)
+				require.EqualValues(t, 1, req.GetNumRows())
+				children := req.GetFieldsData()[0].GetStructArrays().GetFields()
+				require.Len(t, children, len(tc.names))
+				for i, child := range children {
+					require.Equal(t, tc.names[i], child.GetFieldName())
+					if child.GetFieldName() == "vec" {
+						rows := child.GetVectors().GetVectorArray().GetData()
+						require.Len(t, rows, 1)
+						require.Equal(t, []bool{false}, rows[0].GetValidData())
+						require.NotNil(t, rows[0].GetFloatVector())
+						require.Empty(t, rows[0].GetFloatVector().GetData())
+						continue
+					}
+					rows := child.GetScalars().GetArrayData().GetData()
+					require.Len(t, rows, 1)
+					require.Equal(t, []bool{false}, rows[0].GetValidData())
+					if child.GetFieldName() == "text" {
+						require.NotNil(t, rows[0].GetStringData())
+						require.Empty(t, rows[0].GetStringData().GetData())
+					} else {
+						require.Equal(t, schemapb.DataType_Int64, rows[0].GetArrayData().GetElementType())
+						require.Empty(t, rows[0].GetArrayData().GetData())
+					}
+				}
+			}
+		})
+	}
+	operand := map[string]any{"text": nil, "vec": nil, "tags": nil}
+	rowOpt := NewRowBasedInsertOption(coll.Name, map[string]any{"id": int64(1), "profile": operand})
+	colOpt := NewColumnBasedInsertOption(coll.Name).WithStructArrayColumn("profile", schema, []map[string]any{operand})
+	for _, opt := range []interface {
+		InsertOption
+		UpsertOption
+	}{rowOpt, colOpt} {
+		_, err := opt.InsertRequest(coll)
+		require.ErrorContains(t, err, "cannot infer the element count")
+		_, err = opt.UpsertRequest(coll)
+		require.ErrorContains(t, err, "cannot infer the element count")
+	}
+	schema.Fields[0].WithNullable(false)
+	for _, opt := range []UpsertOption{rowOpt.WithPathReplace("profile", "[0]"), NewColumnBasedInsertOption(coll.Name).WithStructArrayColumn("profile", schema, []map[string]any{operand}).WithPathReplace("profile", "[0]")} {
+		_, err := opt.UpsertRequest(coll)
+		require.ErrorContains(t, err, `sub-field "text" is nil`)
+	}
+}
+
+func TestRowBasedStructPathReplacePreservesChildMismatchForServerValidation(t *testing.T) {
+	coll, _ := buildStructPathReplaceCollection()
+	for _, tc := range []struct {
+		operand map[string]any
+		want    []string
+	}{
+		{map[string]any{"city": []string{"Hangzhou"}}, []string{"city"}},
+		{map[string]any{"age": []int64{18}, "city": []string{"Hangzhou"}}, []string{"age", "city"}},
+	} {
+		req, err := NewRowBasedInsertOption(coll.Name, map[string]any{"id": int64(1), "profile": tc.operand}).
 			WithPathReplace("profile", "[1][age]").UpsertRequest(coll)
-		require.ErrorContains(t, err, "exactly the selected child")
+		require.NoError(t, err)
+		profile := lo.FindOrElse(req.GetFieldsData(), nil, func(field *schemapb.FieldData) bool { return field.GetFieldName() == "profile" })
+		require.Equal(t, tc.want, lo.Map(profile.GetStructArrays().GetFields(), func(fd *schemapb.FieldData, _ int) string { return fd.GetFieldName() }))
+		require.Equal(t, "[1][age]", req.GetFieldOps()[0].GetPath())
 	}
 }
 
@@ -519,16 +872,15 @@ func TestRowBasedStructPathReplaceUsesMilvusFieldTags(t *testing.T) {
 	assert.Equal(t, "age", children[0].GetFieldName())
 }
 
-func TestRowBasedStructPathReplaceRejectsDifferentChildMasks(t *testing.T) {
+func TestRowBasedStructPathReplaceRejectsMissingNonNullableChildAcrossRows(t *testing.T) {
 	coll, _ := buildStructPathReplaceCollection()
 	rows := []any{
 		map[string]any{"id": int64(1), "profile": map[string]any{"age": []int64{18}}},
 		map[string]any{"id": int64(2), "profile": map[string]any{"city": []string{"Ningbo"}}},
 	}
 
-	_, err := NewRowBasedInsertOption(coll.Name, rows...).WithPathReplace("profile", "[1]").UpsertRequest(coll)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "does not match request mask")
+	_, err := NewRowBasedInsertOption(coll.Name, rows...).WithPathReplace("profile", "[1][age]").UpsertRequest(coll)
+	require.ErrorContains(t, err, `missing sub-field "city"`)
 }
 
 func TestMultipleFieldOpsEmittedTogether(t *testing.T) {

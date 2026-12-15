@@ -76,6 +76,13 @@ message FieldIndex {
     int32 min_schema_version = 4;
 }
 
+// Describes the published artifact; missing historical metadata stays unknown.
+enum IndexEncryptionState {
+    INDEX_ENCRYPTION_UNKNOWN = 0;
+    INDEX_ENCRYPTION_PLAIN = 1;
+    INDEX_ENCRYPTION_ENCRYPTED = 2;
+}
+
 message SegmentIndex {
     int64 collectionID = 1;
     int64 partitionID = 2;
@@ -104,6 +111,7 @@ message SegmentIndex {
     // SEGMENT_ROOTED (2): <manifest base>/_index/{buildID}/{indexVersion}/{fileKey}
     IndexStorePathVersion index_store_path_version = 22;
     bool legacy_row_domain = 23;
+    IndexEncryptionState encryption_state = 24;
 }
 
 message RegisterNodeRequest {
@@ -195,6 +203,7 @@ message IndexFilePathInfo {
     string index_type = 15;
     // Set by the resource projection, which omits the physical file list.
     optional bool has_artifact = 16;
+    IndexEncryptionState encryption_state = 17;
 }
 
 message SegmentInfo {

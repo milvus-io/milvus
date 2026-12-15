@@ -56,7 +56,6 @@ type requestFeatureSource interface {
 	GetGuaranteeTimestamp() uint64
 	GetNotReturnAllMeta() bool
 	GetTravelTimestamp() uint64
-	GetNamespace() string
 }
 
 // collectCommonRequestFeatures marks the features present on every read
@@ -85,9 +84,6 @@ func collectCommonRequestFeatures(r requestFeatureSource, set *featureusage.Feat
 	// clients still send the removed field.
 	if r.GetTravelTimestamp() > 0 {
 		set.Set(featureusage.FeatureDeprecatedTravelTimestamp)
-	}
-	if r.GetNamespace() != "" {
-		set.Set(featureusage.FeatureNamespace)
 	}
 }
 
@@ -563,6 +559,10 @@ func collectQueryAggregationFeatures(aggs []agg.AggregateBase, set *featureusage
 		return
 	}
 	for _, a := range aggs {
+		if _, ok := a.(*agg.PercentileAggregate); ok {
+			set.Set(featureusage.FeatureQueryAggPercentile)
+			continue
+		}
 		if _, op, _ := agg.MatchAggregationExpression(a.OriginalName()); op != "" {
 			if f, ok := featureusage.QueryAggregationFeature(op); ok {
 				set.Set(f)

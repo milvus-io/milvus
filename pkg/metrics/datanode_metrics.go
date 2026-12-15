@@ -141,18 +141,6 @@ var (
 			segmentLevelLabelName,
 		})
 
-	DataNodeGrowingSourceSyncFailureCount = newCollectionVChannelGaugeVec(
-		prometheus.GaugeOpts{
-			Namespace: milvusNamespace,
-			Subsystem: typeutil.DataNodeRole,
-			Name:      "growing_source_sync_failure_count",
-			Help:      "consecutive failure count of growing-source source sync",
-		}, []string{
-			nodeIDLabelName,
-			collectionIDLabelName,
-			channelNameLabelName,
-		}, collectionGaugeAggregateDisabled)
-
 	DataNodeAutoFlushBufferCount = prometheus.NewCounterVec( // TODO: arguably
 		prometheus.CounterOpts{
 			Namespace: milvusNamespace,
@@ -316,7 +304,7 @@ var (
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.IndexNodeRole,
 			Name:      "encode_index_latency",
-			Help:      "latency of encoding the index file",
+			Help:      "Index serialization and upload duration in seconds",
 			Buckets:   indexBucket,
 		}, []string{nodeIDLabelName})
 
@@ -325,7 +313,7 @@ var (
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.IndexNodeRole,
 			Name:      "save_index_latency",
-			Help:      "latency of saving the index file",
+			Help:      "Post-upload index cleanup and file and task bookkeeping duration in seconds",
 			Buckets:   indexBucket,
 		}, []string{nodeIDLabelName})
 
@@ -334,7 +322,7 @@ var (
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.IndexNodeRole,
 			Name:      "index_task_latency_in_queue",
-			Help:      "latency of index task in queue",
+			Help:      "Index build task queue wait in milliseconds",
 			Buckets:   buckets,
 		}, []string{nodeIDLabelName, statusLabelName})
 
@@ -343,7 +331,7 @@ var (
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.IndexNodeRole,
 			Name:      "build_index_latency",
-			Help:      "latency of build index for segment",
+			Help:      "Elapsed seconds from index task construction to the end of the reported attempt, including queue time",
 			Buckets:   indexBucket,
 		}, []string{nodeIDLabelName, statusLabelName})
 
@@ -352,7 +340,7 @@ var (
 			Namespace: milvusNamespace,
 			Subsystem: typeutil.IndexNodeRole,
 			Name:      "task_build_json_stats_latency",
-			Help:      "latency of building the index by knowhere",
+			Help:      "JSON statistics build duration in seconds",
 			Buckets:   indexBucket,
 		}, []string{nodeIDLabelName})
 
@@ -442,6 +430,14 @@ var (
 			Help:      "latency of import v3 reshard phases",
 			Buckets:   indexBucket,
 		}, []string{nodeIDLabelName, "stage"})
+
+	DataNodePKIndexCompactionRunning = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: milvusNamespace,
+			Subsystem: typeutil.DataNodeRole,
+			Name:      "pkindex_compaction_running",
+			Help:      "number of primary key index compaction tasks running on the node",
+		}, []string{nodeIDLabelName})
 
 	DataNodeTaskResource = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
@@ -534,7 +530,6 @@ func registerDataNodeOnce(registry *prometheus.Registry) {
 	registry.MustRegister(DataNodeAutoFlushBufferCount)
 	registry.MustRegister(DataNodeSave2StorageLatency)
 	registry.MustRegister(DataNodeFlushBufferCount)
-	registry.MustRegister(DataNodeGrowingSourceSyncFailureCount)
 	registry.MustRegister(DataNodeFlushReqCounter)
 	registry.MustRegister(DataNodeFlushedSize)
 	registry.MustRegister(DataNodeFlushedRows)
@@ -567,6 +562,8 @@ func registerDataNodeOnce(registry *prometheus.Registry) {
 	registry.MustRegister(DataNodeImportV3ReshardBytes)
 	registry.MustRegister(DataNodeImportV3ReshardRows)
 	registry.MustRegister(DataNodeImportV3ReshardStageLatency)
+	registry.MustRegister(DataNodePKIndexCompactionRunning)
+
 	registry.MustRegister(DataNodeTaskResource)
 	registry.MustRegister(&dataNodePoolMetricsCollector{})
 	// DataNode runs the C++ core (index build / analyze via cgo), so it produces

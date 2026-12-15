@@ -8,6 +8,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/broadcaster/broadcast"
 	"github.com/milvus-io/milvus/internal/streamingcoord/server/resource"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
@@ -42,6 +43,13 @@ type broadcastServceImpl struct{}
 // to ensure proper validation and job creation.
 func (s *broadcastServceImpl) Broadcast(ctx context.Context, req *streamingpb.BroadcastRequest) (*streamingpb.BroadcastResponse, error) {
 	msg := message.NewBroadcastMutableMessageBeforeAppend(req.Message.Payload, req.Message.Properties)
+
+	if message.IsChunkedPayload(msg) {
+		return nil, status.NewInvalidArgument("unexpected physical WAL chunk")
+	}
+	if err := message.ValidateMessageFrame(msg); err != nil {
+		return nil, status.NewInvalidArgument("%s", err)
+	}
 
 	// Check if this is an import message from old proxy
 	// If so, forward to DataCoord.ImportV2 for proper handling
