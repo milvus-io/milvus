@@ -150,7 +150,8 @@ class PkIndexTranslator : public milvus::cachinglayer::Translator<PkIndexCell> {
     PkIndexTranslator(int64_t segment_id,
                       std::shared_ptr<ChunkStorage> column,
                       DataType data_type,
-                      bool is_sorted_by_pk);
+                      bool is_sorted_by_pk,
+                      const std::string& warmup_policy = "");
 
     static int64_t
     EstimateBytes(DataType data_type, int64_t num_rows, bool is_sorted_by_pk);

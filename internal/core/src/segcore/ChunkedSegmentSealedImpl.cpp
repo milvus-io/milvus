@@ -1027,10 +1027,11 @@ ChunkedSegmentSealedImpl::BuildPkIndexSlot(
     const std::shared_ptr<ChunkStorage>& column,
     DataType data_type,
     bool eager,
+    const std::string& warmup,
     milvus::OpContext* op_ctx) const {
     std::unique_ptr<cachinglayer::Translator<storagev2translator::PkIndexCell>>
         translator = std::make_unique<storagev2translator::PkIndexTranslator>(
-            id_, column, data_type, is_sorted_by_pk_);
+            id_, column, data_type, is_sorted_by_pk_, warmup);
     auto slot = Manager::GetInstance()
                     .CreateCacheSlot<storagev2translator::PkIndexCell>(
                         std::move(translator));
@@ -8287,6 +8288,7 @@ ChunkedSegmentSealedImpl::load_field_data_common(
             BuildPkIndexSlot(column,
                              data_type,
                              segment_load_info.GetStorageVersion() < STORAGE_V2,
+                             committer.pk_index_warmup(),
                              op_ctx);
     }
 
@@ -8823,6 +8825,13 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
     const bool prefer_field_data =
         SegcoreConfig::default_config()
             .get_prefer_field_data_when_index_has_raw_data();
+    const auto pk = schema_snapshot->get_primary_field_id();
+    const auto capture_pk = [&](const auto& ids) {
+        if (pk && std::find(ids.begin(), ids.end(), *pk) != ids.end()) {
+            diff.pk_index_warmup =
+                WarmupPolicyToString(getCacheWarmupPolicy("", false, true));
+        }
+    };
     auto prepare_binlogs = [&](auto& binlogs, bool replace) {
         std::erase_if(binlogs, [&](const auto& entry) {
             const auto& ids = entry.first;
@@ -8849,6 +8858,7 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
             const bool eager =
                 segment_load_info.GetStorageVersion() == STORAGE_V2 ||
                 schema_snapshot->ShouldLoadField(ids.front());
+            capture_pk(ids);
             diff.binlog_policies.emplace(
                 ids,
                 PrepareFieldLoadPolicy(
@@ -8931,6 +8941,11 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
 
     PrepareColumnGroupPolicies(
         segment_load_info, diff, schema_snapshot, config);
+    diff.ForEachColumnGroup([&](const auto& action) {
+        if (!action.policy.lazy_materialization) {
+            capture_pk(action.field_ids);
+        }
+    });
     if (diff.fields_to_fill_default.empty()) {
         return;
     }
@@ -9566,8 +9581,9 @@ ChunkedSegmentSealedImpl::ReopenSchemaLocked(milvus::OpContext* op_ctx,
     staged->runtime = ToConstRuntimeState(next_runtime);
     staged->commit_ts = current->commit_ts;
     NormalizePublishedState(*staged);
-    StagedStateCommitter committer(*this, next_runtime.get(), staged.get());
     PrepareLoadActions(new_local, diff, sch, existing);
+    StagedStateCommitter committer(
+        *this, next_runtime.get(), staged.get(), diff.pk_index_warmup);
     StageLoadDiff(op_ctx, new_local, diff, sch, committer);
     FinalizeLoadDiff(op_ctx, new_local, diff, sch, committer);
     new_local.CompactRuntimeInfoForManifest();
@@ -9665,8 +9681,9 @@ ChunkedSegmentSealedImpl::Reopen(
     staged->runtime = ToConstRuntimeState(next_runtime);
     staged->commit_ts = current->commit_ts;
     NormalizePublishedState(*staged);
-    StagedStateCommitter committer(*this, next_runtime.get(), staged.get());
     PrepareLoadActions(new_local, diff, target_schema, existing);
+    StagedStateCommitter committer(
+        *this, next_runtime.get(), staged.get(), diff.pk_index_warmup);
     StageLoadDiff(op_ctx, new_local, diff, target_schema, committer);
     FinalizeLoadDiff(op_ctx, new_local, diff, target_schema, committer);
     new_local.CompactRuntimeInfoForManifest();
@@ -9794,7 +9811,8 @@ ChunkedSegmentSealedImpl::ApplyLoadDiff(
     staged->runtime = ToConstRuntimeState(next_runtime);
     staged->commit_ts = current->commit_ts;
     NormalizePublishedState(*staged);
-    StagedStateCommitter committer(*this, next_runtime.get(), staged.get());
+    StagedStateCommitter committer(
+        *this, next_runtime.get(), staged.get(), diff.pk_index_warmup);
     StageLoadDiff(
         op_ctx, segment_load_info, diff, schema_snapshot, committer, timing);
     milvus::monitor::SegmentLoadTiming::SwitchTo(

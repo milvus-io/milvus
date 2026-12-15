@@ -1758,13 +1758,20 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
      public:
         StagedStateCommitter(ChunkedSegmentSealedImpl& segment,
                              RuntimeResourceState* runtime,
-                             PublishedSegmentState* staged_state)
+                             PublishedSegmentState* staged_state,
+                             std::string pk_index_warmup = {})
             : segment_(segment),
               runtime_(runtime),
-              staged_state_(staged_state) {
+              staged_state_(staged_state),
+              pk_index_warmup_(std::move(pk_index_warmup)) {
             AssertInfo(runtime_ != nullptr, "staged runtime must not be null");
             AssertInfo(staged_state_ != nullptr,
                        "staged published state must not be null");
+        }
+
+        const std::string&
+        pk_index_warmup() const {
+            return pk_index_warmup_;
         }
 
         RuntimeResourceState*
@@ -1892,6 +1899,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         ChunkedSegmentSealedImpl& segment_;
         RuntimeResourceState* runtime_;
         PublishedSegmentState* staged_state_;
+        const std::string pk_index_warmup_;
         std::vector<std::shared_ptr<IndexInventory::Entry>> retired_indexings_;
         int64_t memory_size_delta_ = 0;
         std::mutex mutex_;
@@ -2473,6 +2481,7 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     BuildPkIndexSlot(const std::shared_ptr<ChunkStorage>& column,
                      DataType data_type,
                      bool eager,
+                     const std::string& warmup,
                      milvus::OpContext* op_ctx) const;
 
  private:

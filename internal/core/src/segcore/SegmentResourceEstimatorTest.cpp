@@ -222,6 +222,41 @@ TEST_F(SegmentResourceEstimatorTest, EagerV1PrimaryIndex) {
     }
 }
 
+TEST_F(SegmentResourceEstimatorTest, GroupedPrimaryIndexUsesCapturedWarmup) {
+    proto::cgo::BatchLoadResourceRequest request;
+    auto* input = AddFieldSegment(request, proto::schema::Int64, 8000, 1000, 1);
+    auto* pk = input->mutable_schema()->mutable_fields(0);
+    pk->set_name("pk");
+    pk->set_is_primary_key(true);
+    request.set_mmap_scalar_field(true);
+    auto schema = Schema::ParseFrom(input->schema());
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    proto::segcore::SegmentLoadInfo info;
+    info.set_num_of_rows(1000);
+    SegmentLoadInfo target(info, layout);
+    for (int version : {2, 3}) {
+        input->set_storage_version(version);
+        LoadDiff diff;
+        if (version == 2) {
+            diff.binlogs_to_load.emplace_back(
+                std::vector<FieldId>{FieldId(100)}, input->fields(0));
+        } else {
+            diff.column_groups_to_replace.push_back({0, {FieldId(100)}});
+        }
+        diff.pk_index_warmup = "disable";
+        const auto cold = EstimateFixtureDiff(request, target, diff, layout);
+        diff.pk_index_warmup = "sync";
+        const auto sync = EstimateFixtureDiff(request, target, diff, layout);
+        EXPECT_EQ(sync.profile.added_usage.memory_bytes,
+                  cold.profile.added_usage.memory_bytes + 16000);
+        EXPECT_EQ(sync.non_evictable.memory_bytes,
+                  cold.non_evictable.memory_bytes + 8000);
+        EXPECT_EQ(sync.profile.added_usage.disk_bytes,
+                  cold.profile.added_usage.disk_bytes);
+    }
+}
+
 TEST_F(SegmentResourceEstimatorTest, EmptyDiffHasNoLoadingCost) {
     proto::cgo::BatchLoadResourceRequest request;
     auto* input = AddFieldSegment(request, proto::schema::Int64, 1000);

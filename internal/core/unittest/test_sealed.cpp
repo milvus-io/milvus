@@ -7198,10 +7198,16 @@ TEST(SealedSegmentCowState, ResolvesCompleteVortexGroupsPerSchemaSnapshot) {
     lazy_config.set_lazy_column_group_enabled(true);
     auto warmup = saved_warmup;
     warmup.scalarFieldCacheWarmupPolicy = CacheWarmupPolicy_Sync;
+    warmup.scalarIndexCacheWarmupPolicy = CacheWarmupPolicy_Sync;
     cache_config.SetWarmupPolicies(warmup);
     load_proto.set_storageversion(STORAGE_V3);
     SegmentLoadInfo lazy_info(load_proto, schema);
     lazy_info.SetColumnGroupsForTesting(groups);
+    LoadDiff pk_diff;
+    pk_diff.column_groups_to_replace = {{7, {FieldId(100)}}};
+    const auto pk_plan =
+        sealed->TestPrepareLoadActions(lazy_info, pk_diff, schema);
+    EXPECT_EQ(pk_plan.pk_index_warmup, "sync");
     LoadDiff lazy_diff;
     lazy_diff.column_groups_to_load = {{0, {FieldId(103)}}};
     const auto eager_plan =
