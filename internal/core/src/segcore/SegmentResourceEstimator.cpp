@@ -158,6 +158,19 @@ EstimateJsonStatsActions(const SegmentLoadInfo& target,
     }
 }
 
+uint64_t
+FallbackFieldWidth(const FieldMeta& field) {
+    const auto type = field.get_data_type();
+    if (IsSparseFloatVectorDataType(type)) {
+        return sizeof(std::string_view);
+    }
+    const auto width = field.get_sizeof();
+    // Inline TEXT can vary. Use the stored reference width when size is unknown.
+    return type == DataType::TEXT && !width
+               ? milvus_storage::lob_column::LOB_REFERENCE_SIZE
+               : width;
+}
+
 void
 EstimateTextIndexActions(const google::protobuf::RepeatedPtrField<
                              proto::segcore::FieldBinlog>& sources_by_group,
@@ -328,10 +341,15 @@ EstimateTextIndexActions(const google::protobuf::RepeatedPtrField<
                           docs, field.default_value()->string_data().size())
                     : 0;
         } else if (!has_source) {
-            payload = SaturatingMultiply(docs, field.get_sizeof());
+            payload = SaturatingMultiply(docs, FallbackFieldWidth(field));
             if (retained_source) {
-                retained_source_memory =
-                    SaturatingAdd(retained_source_memory, payload);
+                const auto offsets =
+                    field.get_data_type() == DataType::TEXT
+                        ? SaturatingMultiply(SaturatingAdd(docs, 1u),
+                                             sizeof(uint32_t))
+                        : 0;
+                retained_source_memory = SaturatingAdd(
+                    retained_source_memory, SaturatingAdd(payload, offsets));
             }
         }
         // Keep document and reader overhead per index, even for shared sources.
@@ -1305,16 +1323,7 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
             return 0;
         }
         const auto& field = (*fields)[id];
-        const auto type = field.get_data_type();
-        auto width = IsSparseFloatVectorDataType(type)
-                         ? sizeof(std::string_view)
-                         : field.get_sizeof();
-        if (type == DataType::TEXT && !width) {
-            // Inline TEXT can vary. Use the stored reference width when no
-            // size is available, with row offsets accounted for separately.
-            width = milvus_storage::lob_column::LOB_REFERENCE_SIZE;
-        }
-        return SaturatingMultiply(projection_rows, width);
+        return SaturatingMultiply(projection_rows, FallbackFieldWidth(field));
     };
     auto set_projection_size = [&](Binlog& group, uint64_t bytes) {
         auto* log = group.add_binlogs();

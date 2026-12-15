@@ -1408,6 +1408,15 @@ TEST_F(SegmentResourceEstimatorTest, ManifestProjectionSizesAndRows) {
     EXPECT_EQ(baseline.added_usage.memory_bytes, 48000);
     EXPECT_EQ(baseline.shared_overhead.memory_bytes, 48000);
     EXPECT_GT(baseline.private_overhead.memory_bytes, 0);
+    LoadDiff build;
+    build.text_indexes_to_create.emplace(FieldId(101),
+                                         TextIndexBuildInfo{true, {}});
+    const auto retained =
+        EstimateFixtureDiff(request, target, build, layout).profile;
+    EXPECT_EQ(retained.added_usage.disk_bytes, 1000 * (24 + 4));
+    EXPECT_EQ(
+        retained.private_overhead.memory_bytes,
+        tantivy::DEFAULT_OVERALL_MEMORY_BUDGET_IN_BYTES + 1000 * 24 + 1001 * 4);
     auto* unrelated = input->add_fields();
     unrelated->set_fieldid(100);
     unrelated->add_binlogs()->set_memory_size(8000);
