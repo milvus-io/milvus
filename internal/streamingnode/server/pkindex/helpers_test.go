@@ -39,6 +39,7 @@ import (
 const (
 	testVChannel     = "v0"
 	testCollectionID = int64(100)
+	testIndexID      = int64(200)
 	testTerm         = int64(3)
 	waitTimeout      = 10 * time.Second
 )
@@ -207,7 +208,12 @@ func (env *testEnv) channel(seed uint64) *PChannelIndexManager {
 func (env *testEnv) recoveredChannel(seed uint64, vchannels ...string) *PChannelIndexManager {
 	ch := env.openChannel(seed)
 	for _, v := range vchannels {
-		_, created, err := ch.CreateCollection(context.Background(), v, testCollectionID, schemapb.DataType_Int64)
+		_, created, err := ch.OpenIndex(context.Background(), IndexSpec{
+			VChannel:     v,
+			CollectionID: testCollectionID,
+			IndexID:      testIndexID,
+			PKDataType:   schemapb.DataType_Int64,
+		})
 		require.NoError(env.t, err)
 		require.True(env.t, created)
 	}
@@ -250,7 +256,12 @@ func (env *testEnv) waitFatal() error {
 
 // add opens the Index of vchannel and waits until it is ready.
 func (env *testEnv) add(ch *PChannelIndexManager, vchannel string) *Index {
-	idx, created, err := ch.CreateCollection(context.Background(), vchannel, testCollectionID, schemapb.DataType_Int64)
+	idx, created, err := ch.OpenIndex(context.Background(), IndexSpec{
+		VChannel:     vchannel,
+		CollectionID: testCollectionID,
+		IndexID:      testIndexID,
+		PKDataType:   schemapb.DataType_Int64,
+	})
 	require.NoError(env.t, err)
 	require.True(env.t, created)
 	require.NotNil(env.t, idx)
@@ -419,7 +430,12 @@ func openTestIndex(t *testing.T) *testIndex {
 
 // open opens the Index over the local files under root. The Index is not ready.
 func (ti *testIndex) open(t *testing.T) {
-	idx, err := openIndex(context.Background(), ti.ch, testVChannel, testCollectionID, schemapb.DataType_Int64)
+	idx, err := openIndex(context.Background(), ti.ch, IndexSpec{
+		VChannel:     testVChannel,
+		CollectionID: testCollectionID,
+		IndexID:      testIndexID,
+		PKDataType:   schemapb.DataType_Int64,
+	})
 	require.NoError(t, err)
 	t.Cleanup(func() { idx.Close(context.Background()) })
 	ti.Index = idx
