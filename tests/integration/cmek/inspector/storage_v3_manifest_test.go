@@ -161,6 +161,44 @@ func TestManifestV3IgnoresUnrelatedMetadata(t *testing.T) {
 	require.Equal(t, expected, objects)
 }
 
+func TestManifestV3RejectsUnknownData(t *testing.T) {
+	for _, tc := range []struct {
+		level, name, schema string
+		value               any
+	}{
+		{"Manifest", "sidecars", `{"type":"array","items":"string"}`, []string{"other.parquet"}},
+		{"ColumnGroup", "auxiliary", `{"type":"map","values":"string"}`, map[string]string{"path": "other.bin"}},
+		{"File", "contents", `"bytes"`, []byte("inline data")},
+		{"File", "overflow_path", `"string"`, "opaqueRef"},
+		{"ColumnGroup", "extension", `"string"`, "_data/other.parquet"},
+		{"Manifest", "inline_payload", `"string"`, "uninspected"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			record := manifestV3Fixture()
+			anchor := `"name":"` + tc.level + `","fields":[`
+			schema := strings.Replace(manifestV3TestSchema, anchor, anchor+`{"name":"`+tc.name+`","type":`+tc.schema+`},`, 1)
+			require.NotEqual(t, manifestV3TestSchema, schema)
+			nodes := []any{record}
+			if tc.level != "Manifest" {
+				nodes = record["column_groups"].([]any)
+			}
+			for _, node := range nodes {
+				group := node.(map[string]any)
+				if tc.level == "File" {
+					for _, file := range group["files"].([]any) {
+						file.(map[string]any)[tc.name] = tc.value
+					}
+				} else {
+					group[tc.name] = tc.value
+				}
+			}
+			objects, err := ParseParquetObjectsV3(encodeManifestV3(t, schema, record), "root/11")
+			require.ErrorContains(t, err, tc.name)
+			require.Empty(t, objects)
+		})
+	}
+}
+
 func TestManifestV3RejectsNonParquetColumnGroups(t *testing.T) {
 	for _, format := range []string{"", "vortex", "future-format"} {
 		t.Run(format, func(t *testing.T) {

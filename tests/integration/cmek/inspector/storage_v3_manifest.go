@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -28,6 +29,7 @@ import (
 	"github.com/hamba/avro/v2/ocf"
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 type ManifestLocatorV3 struct {
@@ -131,6 +133,9 @@ func ParseParquetObjectsV3(raw []byte, basePath string) ([]ParquetObjectV3, erro
 	if err := decoder.Error(); err != nil {
 		return nil, err
 	}
+	if err := checkManifestInventory(record); err != nil {
+		return nil, err
+	}
 	encoded, err := json.Marshal(record)
 	if err != nil {
 		return nil, err
@@ -140,6 +145,59 @@ func ParseParquetObjectsV3(raw []byte, basePath string) ([]ParquetObjectV3, erro
 		return nil, err
 	}
 	return manifest.parquetObjects(basePath)
+}
+
+// Check the generic Avro record before projecting it onto manifestV3. Projection
+// drops unknown fields and turns byte strings into ordinary JSON strings.
+func checkManifestInventory(record map[string]any) error {
+	if err := checkInventoryFields(record, "column_groups", "lob_files", "stats", "delta_logs", "indexes"); err != nil {
+		return err
+	}
+	groups, _ := record["column_groups"].([]any)
+	for _, item := range groups {
+		group, _ := item.(map[string]any)
+		if err := checkInventoryFields(group, "columns", "files", "format"); err != nil {
+			return err
+		}
+		files, _ := group["files"].([]any)
+		for _, item := range files {
+			file, _ := item.(map[string]any)
+			if err := checkInventoryFields(file, "path", "start_index", "end_index", "properties"); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func checkInventoryFields(record map[string]any, known ...string) error {
+	for name, value := range record {
+		if slices.Contains(known, name) {
+			continue
+		}
+		// Keep scalar annotations forward-compatible. An unrecognized container,
+		// byte payload or object reference could hide additional user data.
+		if !manifestAnnotation(name, value) {
+			return merr.WrapErrServiceInternalMsg("unrecognized manifest data field %q", name)
+		}
+	}
+	return nil
+}
+
+func manifestAnnotation(name string, value any) bool {
+	for _, part := range strings.Split(strings.ToLower(name), "_") {
+		switch part {
+		case "file", "files", "path", "paths", "object", "sidecar", "data", "payload", "values", "contents", "key", "dek", "secret":
+			return false
+		}
+	}
+	switch v := value.(type) {
+	case nil, bool, int, int32, int64, float32, float64:
+		return true
+	case string:
+		return !strings.ContainsAny(v, "/\\") && path.Ext(v) == ""
+	}
+	return false
 }
 
 func (manifest *manifestV3) parquetObjects(basePath string) ([]ParquetObjectV3, error) {
