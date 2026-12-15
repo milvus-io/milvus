@@ -436,11 +436,12 @@ CFuture*
 AsyncExecuteSegmentLoadPlan(CSegmentLoadPlan handle) {
     auto* plan = static_cast<
         milvus::segcore::ChunkedSegmentSealedImpl::PreparedLoadPlan*>(handle);
+    const auto sequence_id = milvus::OpContext{}.sequence_id;
     auto future = milvus::futures::Future<bool>::async(
         milvus::futures::getLoadCPUExecutor(),
         milvus::futures::ExecutePriority::NORMAL,
-        [plan](folly::CancellationToken token) -> bool* {
-            milvus::OpContext ctx(token);
+        [plan, sequence_id](folly::CancellationToken token) -> bool* {
+            milvus::OpContext ctx(token, sequence_id);
             auto result = std::make_unique<bool>(false);
             *result = plan->owner->ExecuteLoadPlan(&ctx, *plan);
             return result.release();
