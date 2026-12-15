@@ -83,8 +83,9 @@ LoadDiffInputState::Capture(const PublishedSegmentState* snapshot) {
                 if (type == DataType::ARRAY || type == DataType::VECTOR_ARRAY) {
                     const auto* proxy =
                         dynamic_cast<const ProxyChunkColumn*>(column.get());
-                    if (proxy && proxy->IsLazy() && !proxy->IsMaterialized()) {
-                        input.cold_array_fields.insert(field);
+                    // A ready slot can still have cold or evicted cells.
+                    if (proxy && proxy->IsLazy()) {
+                        input.lazy_array_fields.insert(field);
                     }
                 }
             }

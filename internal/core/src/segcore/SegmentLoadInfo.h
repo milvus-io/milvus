@@ -86,7 +86,7 @@ struct LoadDiffInputState {
     std::unordered_set<FieldId> interim_raw_fields;
     std::unordered_set<FieldId> interim_index_fields;
     std::unordered_set<FieldId> stored_fields;
-    std::unordered_set<FieldId> cold_array_fields;
+    std::unordered_set<FieldId> lazy_array_fields;
     std::unordered_set<std::string> ready_struct_offsets;
     std::vector<IndexKey> text_indexes;
 
