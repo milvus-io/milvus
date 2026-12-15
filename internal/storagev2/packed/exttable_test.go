@@ -40,6 +40,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
@@ -3124,6 +3125,8 @@ func TestMakePropertiesFromStorageConfig_LocalType(t *testing.T) {
 }
 
 func TestMakePropertiesFromStorageConfig_AllFields(t *testing.T) {
+	defer mockey.Mock(initcore.S3CRTQueueSizes).Return(uint32(250)).Build().UnPatch()
+
 	config := &indexpb.StorageConfig{
 		Address:           "localhost:9000",
 		BucketName:        "test-bucket",
@@ -3157,6 +3160,7 @@ func TestMakePropertiesFromStorageConfig_AllFields(t *testing.T) {
 		PropertyFSGCPCredentialJSON: `{"type":"service_account"}`,
 		PropertyFSUseSSL:            "true", PropertyFSUseIAM: "true", PropertyFSUseVirtualHost: "true",
 		PropertyFSRequestTimeoutMS: "5000", PropertyFSMaxConnections: "237",
+		"fs.s3.crt_queue_sizes": "250",
 		PropertyFSTLSMinVersion: "1.3", PropertyFSUseCRC32CChecksum: "true",
 		PropertyFSS3UseCRT:            "",
 		PropertyFSUseCustomPartUpload: "true", PropertyFSLogLevel: "warn",
@@ -3164,6 +3168,9 @@ func TestMakePropertiesFromStorageConfig_AllFields(t *testing.T) {
 	} {
 		assert.Equal(t, want, loonPropertyString(props, key), key)
 	}
+
+	require.NoError(t, injectExternalSpecProperties(props, 42, "s3://bucket/data/", ""))
+	assert.Equal(t, "250", loonPropertyString(props, "extfs.42.s3.crt_queue_sizes"))
 }
 
 func TestMakePropertiesFromStorageConfig_AzureForceFlatNamespace(t *testing.T) {
@@ -3191,6 +3198,8 @@ func TestMakePropertiesFromStorageConfig_AzureForceFlatNamespace(t *testing.T) {
 // It also feeds ArrowFileSystemConfig's cache key, so a "0" producer and a
 // "100" producer would resolve to two different cached filesystems.
 func TestMakePropertiesFromStorageConfig_MaxConnectionsUnsetOmitsKey(t *testing.T) {
+	defer mockey.Mock(initcore.S3CRTQueueSizes).Return(uint32(0)).Build().UnPatch()
+
 	config := &indexpb.StorageConfig{
 		Address:          "localhost:9000",
 		BucketName:       "test-bucket",
@@ -3205,6 +3214,7 @@ func TestMakePropertiesFromStorageConfig_MaxConnectionsUnsetOmitsKey(t *testing.
 
 	assert.Empty(t, loonPropertyString(props, PropertyFSMaxConnections),
 		"unset MaxConnections must not be emitted as \"0\"")
+	assert.Empty(t, loonPropertyString(props, "fs.s3.crt_queue_sizes"))
 	// The neighboring integer field is still emitted, so this is a targeted
 	// guard rather than the whole block going missing.
 	assert.Equal(t, "5000", loonPropertyString(props, PropertyFSRequestTimeoutMS))
