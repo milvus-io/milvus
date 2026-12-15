@@ -24,7 +24,8 @@ type ReopenActions struct {
 
 	// Delete replay runs on the physical segment before publishing the fork.
 	// This metadata is supplied locally, never by the native plan.
-	ReplayBase *querypb.SegmentLoadInfo `json:"-"`
+	ReplayBase         *querypb.SegmentLoadInfo `json:"-"`
+	LastDeltaTimestamp uint64                   `json:"-"`
 }
 
 type ReopenIndex struct {
@@ -79,6 +80,45 @@ func EstimateReopenResource(ctx context.Context, schema *schemapb.CollectionSche
 		}
 	}
 
+	var helper *typeutil.SchemaHelper
+	indexedFields := make(map[int64]struct{})
+	if len(actions.Binlogs) != 0 || len(actions.Groups) != 0 {
+		var err error
+		helper, err = typeutil.CreateSchemaHelper(schema)
+		if err != nil {
+			return SegmentResourceUsage{}, "unknown column schema", nil
+		}
+		// Reused indexes suppress interim builds too, but only new builds
+		// have an index peak. Never skip an explicit raw read from the plan.
+		for _, index := range info.GetIndexInfos() {
+			if hasIndexArtifact(index) {
+				indexedFields[index.GetFieldID()] = struct{}{}
+			}
+		}
+	}
+	chargeColumn := func(log *datapb.FieldBinlog) bool {
+		if log == nil {
+			return false
+		}
+		fields := loadingColumnFields(log)
+		for _, id := range fields {
+			if id == common.TimeStampField || id == common.RowIDField {
+				continue
+			}
+			field, err := helper.GetFieldFromID(id)
+			if err != nil || field.GetDataType() == schemapb.DataType_None || field.GetDataType() == schemapb.DataType_Geometry || typeutil.IsNativeListArrayField(field) {
+				return false
+			}
+		}
+		if slices.Contains(fields, common.TimeStampField) && slices.ContainsFunc(log.GetBinlogs(), func(b *datapb.Binlog) bool {
+			return b.GetEntriesNum() <= 0
+		}) {
+			return false
+		}
+		memory, disk := estimateLoadingColumn(ctx, helper, log, fields, indexedFields, options)
+		return addPeak(&usage, memory, disk)
+	}
+
 	// Resolve each action independently. Only a unique full field set proves
 	// the V3 size, even if the manifest was reordered or only one field changed.
 	for _, id := range actions.Binlogs {
@@ -99,7 +139,7 @@ func EstimateReopenResource(ctx context.Context, schema *schemapb.CollectionSche
 		if info.GetStorageVersion() == storage.StorageV2 && id < common.StartOfUserFieldID && len(match.GetChildFields()) == 0 {
 			return SegmentResourceUsage{}, "legacy packed group", nil
 		}
-		if info.GetManifestPath() != "" || !chargeReopenColumn(&usage, schema, match, options) {
+		if info.GetManifestPath() != "" || !chargeColumn(match) {
 			return SegmentResourceUsage{}, "unknown binlog", nil
 		}
 	}
@@ -135,12 +175,12 @@ func EstimateReopenResource(ctx context.Context, schema *schemapb.CollectionSche
 		if _, charged := chargedGroups[match]; charged {
 			continue
 		}
-		if !chargeReopenColumn(&usage, schema, match, options) {
+		if !chargeColumn(match) {
 			return SegmentResourceUsage{}, "unknown column group size", nil
 		}
 		chargedGroups[match] = struct{}{}
 	}
-	if reason, err := chargeReopenDeletes(&usage, schema, info, actions.ReplayBase, logs, deltas, options); reason != "" || err != nil {
+	if reason, err := chargeReopenDeletes(&usage, schema, info, actions, logs, deltas, options); reason != "" || err != nil {
 		return SegmentResourceUsage{}, reason, err
 	}
 	return usage, "", nil

@@ -34,9 +34,12 @@ func TestReopenAdmissionAndCleanup(t *testing.T) {
 		want       error
 	}{
 		{"small replacement", "incremental", mib, nil},
+		{"selected raw fits", "incremental", 4 * mib, nil},
+		{"selected raw exceeds limit", "incremental", 10 * mib, merr.ErrSegmentRequestResourceFailed},
 		{"equal size large replacement", "incremental", 10 * mib, merr.ErrSegmentRequestResourceFailed},
 		{"no-op", "incremental", 0, nil},
 		{"delete replay limit", "incremental", 0, merr.ErrSegmentRequestResourceFailed},
+		{"already applied deletes", "incremental", 0, nil},
 		{"cold PK limit", "incremental", 0, merr.ErrSegmentRequestResourceFailed},
 		{"comparison reserves full", "compare", mib, merr.ErrSegmentRequestResourceFailed},
 		{"unknown plan", "incremental", mib, merr.ErrSegmentRequestResourceFailed},
@@ -73,16 +76,24 @@ func TestReopenAdmissionAndCleanup(t *testing.T) {
 				BinlogPaths: []*datapb.FieldBinlog{{FieldID: 100, Binlogs: []*datapb.Binlog{{MemorySize: 20 * int64(mib)}}}},
 				IndexInfos:  []*querypb.FieldIndexInfo{{FieldID: 100, IndexID: 1, BuildID: 2, IndexVersion: 3, IndexSize: int64(tc.peak), IndexFilePaths: []string{"index"}}},
 			}
+			raw := tc.name == "selected raw fits" || tc.name == "selected raw exceeds limit"
+			if raw {
+				info.BinlogPaths[0].Binlogs[0].MemorySize = int64(tc.peak)
+				info.IndexInfos = nil
+			}
 			switch tc.name {
 			case "delete replay limit":
 				info.IsSorted = true
 				info.Deltalogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{EntriesNum: 100000, MemorySize: 1600000}}}}
-			case "cold PK limit":
+			case "cold PK limit", "already applied deletes":
 				info.NumOfRows = 1000000
-				info.Deltalogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{EntriesNum: 1, MemorySize: 16}}}}
+				info.Deltalogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{TimestampTo: 10, EntriesNum: 1, MemorySize: 16}}}}
 			}
 			original := proto.Clone(info)
-			local := &LocalSegment{baseSegment: baseSegment{loadInfo: atomic.NewPointer(info)}, ptrLock: state.NewLoadStateLock(state.LoadStateDataLoaded)}
+			local := &LocalSegment{lastDeltaTimestamp: atomic.NewUint64(10), baseSegment: baseSegment{loadInfo: atomic.NewPointer(info)}, ptrLock: state.NewLoadStateLock(state.LoadStateDataLoaded)}
+			if tc.name == "already applied deletes" {
+				local.lastDeltaTimestamp.Store(11)
+			}
 			source := &sealedReadState{parent: local, native: &reopenTestNative{}, loadInfoBytes: 1024}
 			fork := &reopenTestNative{}
 			initial := LoadResource{MemorySize: mib, DiskSize: 100}
@@ -126,7 +137,10 @@ func TestReopenAdmissionAndCleanup(t *testing.T) {
 					return tc.want
 				}
 				actions := loadresource.ReopenActions{Indexes: []loadresource.ReopenIndex{{Field: 100, Index: 1, Build: 2, Version: 3}}}
-				if tc.name == "no-op" || tc.name == "delete replay limit" || tc.name == "cold PK limit" {
+				if raw {
+					actions = loadresource.ReopenActions{Binlogs: []int64{100}}
+				}
+				if tc.name == "no-op" || tc.name == "delete replay limit" || tc.name == "cold PK limit" || tc.name == "already applied deletes" {
 					actions = loadresource.ReopenActions{}
 				}
 				if tc.name == "unknown plan" {
@@ -157,11 +171,11 @@ func TestReopenAdmissionAndCleanup(t *testing.T) {
 			case "metadata limit":
 				require.Equal(t, failures+1, count("error"))
 				require.Equal(t, success, count("success"))
-			case "delete replay limit", "cold PK limit", "equal size large replacement":
+			case "delete replay limit", "cold PK limit", "equal size large replacement", "selected raw exceeds limit":
 				require.Equal(t, failures+1, count("error"))
 				require.Equal(t, success+1, count("success"))
 				require.Zero(t, deltas)
-			case "small replacement", "no-op":
+			case "small replacement", "no-op", "selected raw fits":
 				require.Equal(t, success+2, count("success"))
 				require.Equal(t, failures, count("error"))
 			}
@@ -174,6 +188,15 @@ func TestReopenAdmissionAndCleanup(t *testing.T) {
 			require.Equal(t, pins, released)
 			require.Equal(t, initial, loader.committedResource)
 			require.True(t, proto.Equal(original, info))
+			if raw {
+				reservation, err := loader.ReserveLoadResourceWithSchema(ctx, schema, info)
+				require.ErrorIs(t, err, tc.want)
+				if err == nil {
+					require.Equal(t, initial.MemorySize+tc.peak, loader.committedResource.MemorySize)
+					reservation.Release()
+				}
+				require.Equal(t, initial, loader.committedResource)
+			}
 			if tc.name == "small replacement" {
 				_, err = loader.ReserveLoadResourceWithSchema(ctx, schema, info)
 				require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)

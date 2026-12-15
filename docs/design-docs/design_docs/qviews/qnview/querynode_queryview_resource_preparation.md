@@ -321,6 +321,18 @@ for its private fork. Planning metadata is reserved separately. Execution
 checks that the fork still has the same published state before applying the
 admitted diff. Removing an old resource gives no credit during preparation.
 
+Segcore selects the reads. Each selected physical group uses the ordinary
+Load estimate once, including its timestamp and interim-index costs. Reused
+indexes still count when deciding whether an interim index is needed.
+Both paths share a placement limitation. The Go estimate uses the node mmap
+setting for vector-only groups and requires every field to allow mmap for
+other groups. Native placement can differ with collection properties or
+partial projections. A future correction should cover both paths together.
+
+Delete replay is budgeted separately. Explicit logs older than the physical
+segment's delete watermark are skipped. An unsorted segment may have to
+build its PK lookup index once when deletes are replayed.
+
 `compare` logs the two estimates and uses full admission for execution.
 `full` reserves before selecting the base and uses the ordinary single-call
 Reopen without a planning reservation or an additional read reference. The

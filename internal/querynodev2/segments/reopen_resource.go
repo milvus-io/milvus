@@ -68,6 +68,9 @@ func (loader *segmentLoader) PrepareReopen(ctx context.Context, local *LocalSegm
 	return local.prepareReadState(ctx, reuse, info, collection, func(actions loadresource.ReopenActions) error {
 		elapsed := time.Since(started)
 		actions.ReplayBase = local.LoadInfo()
+		if len(info.GetDeltalogs()) != 0 {
+			actions.LastDeltaTimestamp = local.LastDeltaTimestamp()
+		}
 		usage, err := loader.reopenUsage(ctx, schema, info, actions, mode, metadata, elapsed)
 		if err != nil {
 			return err

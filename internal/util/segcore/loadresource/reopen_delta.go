@@ -15,7 +15,7 @@ import (
 // QueryView replays historical deletes even on metadata-only transitions.
 // ResolveSegmentEstimateLogs collapses the entire V3 manifest into one size
 // record. Its row count is an independent statistic, not the segment row count.
-func chargeReopenDeletes(usage *SegmentResourceUsage, schema *schemapb.CollectionSchema, info, base *querypb.SegmentLoadInfo, logs, deltas []*datapb.FieldBinlog, options SegmentLoadingEstimateOptions) (string, error) {
+func chargeReopenDeletes(usage *SegmentResourceUsage, schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, actions ReopenActions, logs, deltas []*datapb.FieldBinlog, options SegmentLoadingEstimateOptions) (string, error) {
 	stats := info.GetStats()
 	manifest := info.GetManifestPath() != ""
 	if manifest && (stats.GetLoadResource() == nil ||
@@ -29,11 +29,21 @@ func chargeReopenDeletes(usage *SegmentResourceUsage, schema *schemapb.Collectio
 	if err != nil || (pk.GetDataType() != schemapb.DataType_Int64 && pk.GetDataType() != schemapb.DataType_VarChar) {
 		return "unknown delete primary key", nil
 	}
+	replay := false
 	for _, delta := range deltas {
-		if !hasReopenSizes(delta) {
+		if len(delta.GetBinlogs()) == 0 {
 			return "missing delta size", nil
 		}
 		for _, log := range delta.GetBinlogs() {
+			// Match segmentLoader.loadDeltalogs. This watermark only advances,
+			// and manifest reads do not filter individual paths by timestamp.
+			if !manifest && log.GetTimestampTo() > 0 && log.GetTimestampTo() < actions.LastDeltaTimestamp {
+				continue
+			}
+			if log.GetMemorySize() <= 0 {
+				return "missing delta size", nil
+			}
+			replay = true
 			rows := log.GetEntriesNum()
 			if manifest {
 				rows = stats.GetDeleteNumRows()
@@ -49,6 +59,10 @@ func chargeReopenDeletes(usage *SegmentResourceUsage, schema *schemapb.Collectio
 
 	// Replay can synchronously pin a cold PK cell. Cache residency is not
 	// guaranteed across admission, so budget one build for the whole replay.
+	if !replay {
+		return "", nil
+	}
+	base := actions.ReplayBase
 	if base == nil {
 		base = info
 	}
@@ -121,11 +135,7 @@ func chargeDeleteBatch(usage *SegmentResourceUsage, pk *schemapb.FieldSchema, lo
 func reopenPKStringBytes(pk *schemapb.FieldSchema, rows uint64, logs []*datapb.FieldBinlog) (uint64, bool) {
 	// A complete packed group bounds its PK bytes even for shared groups.
 	for _, group := range logs {
-		fields := group.GetChildFields()
-		if len(fields) == 0 {
-			fields = []int64{group.GetFieldID()}
-		}
-		if !slices.Contains(fields, pk.GetFieldID()) {
+		if !slices.Contains(loadingColumnFields(group), pk.GetFieldID()) {
 			continue
 		}
 		var size uint64
@@ -145,4 +155,12 @@ func reopenPKStringBytes(pk *schemapb.FieldSchema, rows uint64, logs []*datapb.F
 		return 0, false
 	}
 	return reopenProduct(rows, uint64(length)), true
+}
+
+// Saturate intermediate upper bounds. The final peak must fit in the budget.
+func reopenProduct(x, y uint64) uint64 {
+	if y != 0 && x > math.MaxUint64/y {
+		return math.MaxUint64
+	}
+	return x * y
 }

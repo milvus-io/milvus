@@ -21,9 +21,10 @@ func TestReopenDeleteReplay(t *testing.T) {
 	base := &querypb.SegmentLoadInfo{NumOfRows: 1000000}
 	info := &querypb.SegmentLoadInfo{StorageVersion: storage.StorageV2, IsSorted: true}
 	opts := SegmentLoadingEstimateOptions{DeltaDataExpansionFactor: 4}
+	actions := ReopenActions{ReplayBase: base}
 	check := func(want uint64) {
 		t.Helper()
-		usage, reason, err := EstimateReopenResource(t.Context(), schema, info, ReopenActions{ReplayBase: base}, opts, nil)
+		usage, reason, err := EstimateReopenResource(t.Context(), schema, info, actions, opts, nil)
 		require.NoError(t, err)
 		require.Empty(t, reason)
 		require.Equal(t, SegmentResourceUsage{MemoryBytes: want}, usage)
@@ -33,8 +34,15 @@ func TestReopenDeleteReplay(t *testing.T) {
 		{EntriesNum: 2, MemorySize: 32}, {EntriesNum: 3, MemorySize: 48},
 	}}}
 	check(5*96 + 24000000) // One cold build on the unsorted physical base.
+	actions.LastDeltaTimestamp = 10
+	info.Deltalogs[0].Binlogs[0].TimestampTo = 9
+	check(3*96 + 24000000) // Legacy binlogs without timestamps are read.
+	info.Deltalogs[0].Binlogs[1].TimestampTo = 9
+	check(0) // Nothing to replay or pin.
+	info.Deltalogs[0].Binlogs[1].TimestampTo = 10
+	check(3*96 + 24000000)
 	base.IsSorted = true
-	check(5 * 96)
+	check(3 * 96)
 	stats := &datapb.Statistics{DeleteNumRows: 5000000, DeltaBinlogSize: 80000000, LoadResource: &datapb.LoadResourceStatistics{}}
 	info = &querypb.SegmentLoadInfo{StorageVersion: storage.StorageV3, ManifestPath: "manifest", Stats: stats}
 	check(480000000)
