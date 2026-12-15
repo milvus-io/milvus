@@ -576,7 +576,21 @@ EstimateIndexResourcesFromLoadInfo(const proto::cgo::LoadIndexInfo& info) {
 // one physical projection, whose reader scratch must still be charged in full.
 struct VortexFiles {
     uint64_t bytes = 0;
-    bool complete = false;
+    uint64_t rows = 0;
+    uint64_t unsized_rows = 0;
+
+    uint64_t
+    EstimateBytes(uint64_t fallback) const {
+        if (rows == 0) {
+            return std::max(bytes, fallback);
+        }
+        if (unsized_rows == 0) {
+            return bytes;
+        }
+        // Only extrapolate the part of the projection with missing file sizes.
+        const auto missing = ExpandBytes(fallback, double(unsized_rows) / rows);
+        return std::max(fallback, SaturatingAdd(bytes, missing));
+    }
 };
 
 struct Projection {
@@ -892,9 +906,8 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
             if (found != projection_sources->end() &&
                 found->second.vortex_files) {
                 vortex = true;
-                const auto& files = *found->second.vortex_files;
                 persistent_bytes = resident =
-                    files.complete ? files.bytes : std::max(files.bytes, bytes);
+                    found->second.vortex_files->EstimateBytes(bytes);
             } else if (found != projection_sources->end()) {
                 persistent_bytes = resident = 0;
                 for (const auto* source : found->second.descriptors) {
@@ -1446,11 +1459,20 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
             const auto groups = target.GetCachedColumnGroups();
             if (groups && static_cast<size_t>(*group_id) < groups->size()) {
                 const auto& files = groups->at(*group_id)->files;
-                physical.complete = !files.empty();
                 for (const auto& file : files) {
                     const auto size = file.Get<uint64_t>(
                         milvus_storage::api::kPropertyFileSize, 0);
-                    physical.complete &= size != 0;
+                    const auto rows =
+                        file.start_index >= 0 &&
+                                file.end_index > file.start_index
+                            ? static_cast<uint64_t>(file.end_index -
+                                                    file.start_index)
+                            : 0;
+                    physical.rows = SaturatingAdd(physical.rows, rows);
+                    if (!size) {
+                        physical.unsized_rows =
+                            SaturatingAdd(physical.unsized_rows, rows);
+                    }
                     physical.bytes = SaturatingAdd(physical.bytes, size);
                     const auto footer = file.Get<uint64_t>(
                         milvus_storage::api::kPropertyFooterSize, 0);

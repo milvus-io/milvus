@@ -1419,11 +1419,13 @@ TEST_F(SegmentResourceEstimatorTest, ManifestProjectionSizesAndRows) {
     EXPECT_EQ(physical.shared_overhead.memory_bytes, 0);
     EXPECT_EQ(physical.private_overhead.memory_bytes, 0);
     auto groups = std::make_shared<milvus_storage::api::ColumnGroups>(8);
-    auto group = std::make_shared<milvus_storage::api::ColumnGroup>();
-    auto& file = group->files.emplace_back();
+    auto vortex_group = std::make_shared<milvus_storage::api::ColumnGroup>();
+    auto& file = vortex_group->files.emplace_back();
+    file.start_index = 0;
+    file.end_index = 1000;
     file.Set<uint64_t>(milvus_storage::api::kPropertyFileSize, 12345);
     file.Set<uint64_t>(milvus_storage::api::kPropertyFooterSize, 256);
-    groups->at(7) = group;
+    groups->at(7) = vortex_group;
     SegmentLoadInfo cached(proto, layout);
     cached.SetCachedManifestMetadata({groups, {}});
     vortex.field_mmap_defaults = {true, false};
@@ -1434,6 +1436,14 @@ TEST_F(SegmentResourceEstimatorTest, ManifestProjectionSizesAndRows) {
               physical.added_usage.memory_bytes + 256);
     EXPECT_EQ(mapped.shared_overhead.memory_bytes, 0);
     EXPECT_EQ(mapped.private_overhead.memory_bytes, 0);
+    file.end_index = 500;
+    file.Set<uint64_t>(milvus_storage::api::kPropertyFileSize, 40000);
+    auto& unsized = vortex_group->files.emplace_back();
+    unsized.start_index = 500;
+    unsized.end_index = 1000;
+    EXPECT_EQ(EstimateLoadDiffResources(cached, vortex, layout)
+                  .profile.added_usage.disk_bytes,
+              40000 + 24000);
     request.set_mmap_scalar_field(false);
     EXPECT_GT(baseline.private_overhead.memory_bytes, 0);
     LoadDiff build;
