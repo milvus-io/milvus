@@ -553,6 +553,7 @@ FinishPackedState(IndexLoadPlan& plan,
     const auto priority = milvus::ResolveLoadPriority(opts.op_ctx);
     std::shared_ptr<milvus::tantivy::TantivyIndexWrapper> engine;
     size_t materialized_bytes = 0;
+    std::shared_ptr<const std::vector<size_t>> null_offsets;
     auto local_io = [&] {
         if (!tantivy_index_exist(directory->Path().c_str())) {
             ThrowInfo(DataFormatBroken,
@@ -563,22 +564,22 @@ FinishPackedState(IndexLoadPlan& plan,
 
         materialized_bytes =
             MaterializedBytes(state->targets.paths, !state->effective.mmap);
+        const bool ignore_null_offsets =
+            state->runtime.nested && !state->runtime.element_nullable;
+        null_offsets =
+            FinishPackedNullOffsets(state->targets,
+                                    static_cast<size_t>(engine->count()),
+                                    ignore_null_offsets);
     };
     if (use_async) {
         co_await storage::RunLocalFileIOAsync(local_io, priority);
     } else {
         local_io();
     }
-    const bool ignore_null_offsets =
-        state->runtime.nested && !state->runtime.element_nullable;
-    auto null_offsets =
-        FinishPackedNullOffsets(state->targets,
-                                static_cast<size_t>(engine->count()),
-                                ignore_null_offsets);
     InvertedLoadState loaded;
     loaded.directory = directory;
     loaded.engine = engine;
-    loaded.null_offsets = null_offsets;
+    loaded.null_offsets = std::move(null_offsets);
     loaded.params = state->runtime;
     loaded.mmap = state->effective.mmap;
     loaded.engine_bytes = materialized_bytes;

@@ -189,7 +189,7 @@ func Test_checkFMIndexEngineVersion(t *testing.T) {
 	})
 }
 
-func Test_checkElementNullableScalarIndexEngineVersion(t *testing.T) {
+func TestCheckArrayIndexSupport(t *testing.T) {
 	elementNullableStructField := &schemapb.FieldSchema{
 		FieldID:         102,
 		Name:            "items[scores]",
@@ -205,8 +205,17 @@ func Test_checkElementNullableScalarIndexEngineVersion(t *testing.T) {
 		ElementNullable: false,
 	}
 
+	t.Run("top-level element-nullable array rejected even at current version", func(t *testing.T) {
+		field := &schemapb.FieldSchema{
+			Name: "scores", DataType: schemapb.DataType_Array,
+			ElementType: schemapb.DataType_Int64, ElementNullable: true,
+		}
+		err := CheckArrayIndexSupport(field, common.MinScalarIndexVersionForElementNullable)
+		assert.ErrorIs(t, err, merr.ErrParameterInvalid)
+	})
+
 	t.Run("element-nullable array below min version rejected", func(t *testing.T) {
-		err := CheckElementNullableScalarIndexEngineVersion(
+		err := CheckArrayIndexSupport(
 			elementNullableStructField, common.MinScalarIndexVersionForElementNullable-1)
 		assert.Error(t, err)
 		assert.ErrorIs(t, err, merr.ErrServiceNotReady)
@@ -215,14 +224,14 @@ func Test_checkElementNullableScalarIndexEngineVersion(t *testing.T) {
 	})
 
 	t.Run("element-nullable array at or above min version accepted", func(t *testing.T) {
-		assert.NoError(t, CheckElementNullableScalarIndexEngineVersion(
+		assert.NoError(t, CheckArrayIndexSupport(
 			elementNullableStructField, common.MinScalarIndexVersionForElementNullable))
-		assert.NoError(t, CheckElementNullableScalarIndexEngineVersion(
+		assert.NoError(t, CheckArrayIndexSupport(
 			elementNullableStructField, common.MinScalarIndexVersionForElementNullable+1))
 	})
 
 	t.Run("non element-nullable field always accepted regardless of version", func(t *testing.T) {
-		assert.NoError(t, CheckElementNullableScalarIndexEngineVersion(nonElementNullableStructField, 0))
-		assert.NoError(t, CheckElementNullableScalarIndexEngineVersion(nil, 0))
+		assert.NoError(t, CheckArrayIndexSupport(nonElementNullableStructField, 0))
+		assert.NoError(t, CheckArrayIndexSupport(nil, 0))
 	})
 }

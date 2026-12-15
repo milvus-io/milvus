@@ -1948,6 +1948,23 @@ class SegmentExpr : public Expr {
     // batch like an evaluation. Fields without null elements are not read.
     TargetBitmap
     ProcessElementValidity(OffsetVector* input, int64_t elem_count) {
+        if (input == nullptr && is_element_nullable_ && UseIndexCursor()) {
+            const auto& bitmap = GetCachedIndexValidBitmap();
+            // Index validity is in element coordinates, but the cursor counts rows.
+            const auto offsets = GetStructElementOffsets(field_id_);
+            const auto start =
+                offsets->ElementIDRangeOfRow(current_index_chunk_pos_).first;
+            AssertInfo(
+                start + elem_count <= static_cast<int64_t>(bitmap.size()),
+                "index validity covers {} elements, batch needs [{}, {})",
+                bitmap.size(),
+                start,
+                start + elem_count);
+            TargetBitmap valid;
+            valid.append(bitmap, start, elem_count);
+            MoveCursorForIndex();
+            return valid;
+        }
         TargetBitmap valid(elem_count, true);
         if (!is_element_nullable_) {
             if (input == nullptr) {

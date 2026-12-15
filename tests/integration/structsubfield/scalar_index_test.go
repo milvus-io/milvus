@@ -594,23 +594,29 @@ func (s *StructSubFieldSuite) TestElementNullableScalarIndexRequiredParent() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	name := collectionName("scalar_required")
-	s.create(ctx, baseSchema(name, true, false, scalarSchema("flag", schemapb.DataType_Bool, true), scalarSchema("val", schemapb.DataType_Double, true)))
-	// The outer field has no validity bitmap. The two children have independent
+	s.create(ctx, baseSchema(name, true, false,
+		scalarSchema("flag", schemapb.DataType_Bool, true),
+		scalarSchema("val", schemapb.DataType_Double, true),
+		scalarSchema("score", schemapb.DataType_Int8, true)))
+	// The outer field has no validity bitmap. The children have different
 	// null positions. Empty arrays and null-only arrays have different lengths.
 	flag := scalarChild("flag", nil, true)
 	val := scalarChild("val", nil, true)
-	var flags, vals []*schemapb.ScalarField
+	score := scalarChild("score", nil, true)
+	var flags, vals, scores []*schemapb.ScalarField
 	var pks []int64
 	var embeddings []float32
-	appendRow := func(b []bool, bv []bool, d []float64, dv []bool) {
+	appendRow := func(b []bool, bv []bool, d []float64, dv []bool, ints ...int32) {
 		flags = append(flags, &schemapb.ScalarField{ValidData: bv, Data: &schemapb.ScalarField_BoolData{BoolData: &schemapb.BoolArray{Data: b}}})
 		vals = append(vals, &schemapb.ScalarField{ValidData: dv, Data: &schemapb.ScalarField_DoubleData{DoubleData: &schemapb.DoubleArray{Data: d}}})
+		scores = append(scores, &schemapb.ScalarField{ValidData: bv, Data: &schemapb.ScalarField_IntData{IntData: &schemapb.IntArray{Data: ints}}})
 	}
-	for i := 0; i < 257; i++ {
+	// Cross the default 8192-row window. The four-row tail has five elements.
+	for i := 0; i < 2049; i++ {
 		appendRow(nil, nil, nil, nil)
 		appendRow(nil, []bool{false}, nil, []bool{false})
-		appendRow([]bool{false, true}, []bool{true, false, true}, []float64{0, -1.5}, []bool{false, true, true})
-		appendRow([]bool{true}, []bool{true}, []float64{2.5}, []bool{true})
+		appendRow([]bool{false, true}, []bool{true, false, true}, []float64{0, -1.5}, []bool{false, true, true}, -3, 7)
+		appendRow([]bool{true}, []bool{true}, []float64{2.5}, []bool{true}, 7)
 	}
 	for i := range flags {
 		pks = append(pks, int64(i))
@@ -618,10 +624,12 @@ func (s *StructSubFieldSuite) TestElementNullableScalarIndexRequiredParent() {
 	}
 	flag.GetScalars().GetArrayData().Data = flags
 	val.GetScalars().GetArrayData().Data = vals
+	score.GetScalars().GetArrayData().Data = scores
+	typeutil.SetFieldDataValidData(score, nil)
 	typeutil.SetFieldDataValidData(flag, nil)
 	typeutil.SetFieldDataValidData(val, nil)
 	fields := scalarBaseFields(pks, embeddings)
-	fields = append(fields, scalarStructField(flag, val))
+	fields = append(fields, scalarStructField(flag, val, score))
 	result, err := s.Cluster.MilvusClient.Insert(ctx, &milvuspb.InsertRequest{CollectionName: name, FieldsData: fields, NumRows: uint32(len(pks)), HashKeys: integration.GenerateHashKeys(len(pks))})
 	s.Require().NoError(merr.CheckRPCCall(result, err))
 	s.flush(ctx, name)
@@ -631,6 +639,12 @@ func (s *StructSubFieldSuite) TestElementNullableScalarIndexRequiredParent() {
 			expr     string
 			residues []int64
 		}{
+			{"S[score] == [7] && MATCH_ANY(S, $[flag] == true)", []int64{3}},
+			{"S[score] != [7] && MATCH_ANY(S, $[flag] IS NULL)", []int64{1, 2}},
+			{"MATCH_ANY(S, $[score] < 200)", []int64{2, 3}},
+			{"ELEMENT_FILTER(S, $[score] < 200)", []int64{2, 3}},
+			{"MATCH_ANY(S, NOT (200 < $[score] < 300))", []int64{2, 3}},
+			{"MATCH_ANY(S, $[score] < 200 && $[val] IS NULL)", []int64{2}},
 			{"MATCH_ANY(S, $[flag] == false)", []int64{2}},
 			{"MATCH_ANY(S, NOT ($[flag] == false))", []int64{2, 3}},
 			{"MATCH_ANY(S, $[flag] IS NULL)", []int64{1, 2}},
@@ -646,16 +660,44 @@ func (s *StructSubFieldSuite) TestElementNullableScalarIndexRequiredParent() {
 				}
 			}
 			resp, err := s.Cluster.MilvusClient.Query(ctx, &milvuspb.QueryRequest{CollectionName: name, Expr: tc.expr, OutputFields: []string{"pk"}})
-			s.Require().NoError(merr.CheckRPCCall(resp, err))
+			s.Require().NoError(merr.CheckRPCCall(resp, err), tc.expr)
 			s.Require().NotEmpty(resp.GetFieldsData(), tc.expr)
 			got := resp.GetFieldsData()[0].GetScalars().GetLongData().GetData()
+			if strings.HasPrefix(tc.expr, "ELEMENT_FILTER") {
+				s.Require().Len(resp.GetElementIndices(), len(got))
+				for i, pk := range got {
+					offsets := []int64{0}
+					if pk%4 == 2 {
+						offsets = []int64{0, 2}
+					}
+					s.Require().Equal(offsets, resp.GetElementIndices()[i].GetIndices().GetData(), "pk %d", pk)
+				}
+			}
 			slices.Sort(got)
 			s.Equal(want, got, tc.expr)
+		}
+		// Sparse document selection across a null-only row, a row with an interior null slot, and the second-batch tail.
+		for _, pred := range []string{"$[score] < 200", "not (200 < $[score] < 300)", "$[score] > -200", "$[score] != 200"} {
+			req := &milvuspb.QueryRequest{
+				CollectionName: name,
+				Expr:           "pk in [0, 1, 2, 3, 8194, 8195] && ELEMENT_FILTER(S, " + pred + ")",
+				OutputFields:   []string{"pk"},
+			}
+			resp, err := s.Cluster.MilvusClient.Query(ctx, req)
+			s.Require().NoError(merr.CheckRPCCall(resp, err), pred)
+			var hits []int64
+			for i, pk := range resp.GetFieldsData()[0].GetScalars().GetLongData().GetData() {
+				for _, idx := range resp.GetElementIndices()[i].GetIndices().GetData() {
+					hits = append(hits, pk*10+idx)
+				}
+			}
+			slices.Sort(hits)
+			s.Equal([]int64{20, 22, 30, 81940, 81942, 81950}, hits, pred)
 		}
 	}
 	check()
 	s.release(ctx, name)
-	specs := []scalarIndexSpec{{"flag", "BITMAP"}, {"val", "INVERTED"}}
+	specs := []scalarIndexSpec{{"flag", "BITMAP"}, {"val", "INVERTED"}, {"score", "INVERTED"}}
 	s.createScalarIndexes(ctx, name, specs, true)
 	s.load(ctx, name)
 	s.checkScalarFiles(ctx, name, specs, 0)

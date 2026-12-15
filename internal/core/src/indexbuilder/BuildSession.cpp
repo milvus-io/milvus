@@ -737,6 +737,13 @@ BuildSession::NormalizeAndValidateRequest() {
                                "element_type",
                                static_cast<int64_t>(element_type));
         }
+        if (field_spec_.element_nullable &&
+            !IsStructSubField(
+                file_manager_context_.fieldDataMeta.field_schema.name())) {
+            ThrowInfo(Unsupported,
+                      "cannot index top-level element-nullable ARRAY field {}",
+                      req_.field_id.get());
+        }
         ValidateOrSetBool(
             req_.params, index::ELEMENT_NULLABLE, field_spec_.element_nullable);
     } else if (field_type == DataType::VECTOR_ARRAY) {

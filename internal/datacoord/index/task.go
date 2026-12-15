@@ -904,7 +904,7 @@ func (it *indexBuildTask) prepareJobRequest(ctx context.Context, segment *meta.S
 	currentVecIndexVersion := it.indexEngineVersionManager.ResolveVecIndexVersion()
 	currentScalarIndexVersion := it.indexEngineVersionManager.ResolveScalarIndexVersion()
 	// A new segment or retry may run after the version changed since CreateIndex.
-	if err := CheckElementNullableScalarIndexEngineVersion(field, currentScalarIndexVersion); err != nil {
+	if err := CheckArrayIndexSupport(field, currentScalarIndexVersion); err != nil {
 		return nil, err
 	}
 

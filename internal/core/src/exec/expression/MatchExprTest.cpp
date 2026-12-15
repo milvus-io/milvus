@@ -6072,10 +6072,13 @@ TEST(MatchExprElementNullableScalarIndex,
 
     const FieldId score_fid(220);
     const FieldId tag_fid(221);
+    const FieldId tiny_fid(222);
     add_elem_null_sub(
         "reviews[score]", score_fid, proto::schema::DataType::Int64, true);
     add_elem_null_sub(
         "reviews[tag]", tag_fid, proto::schema::DataType::VarChar, false);
+    add_elem_null_sub(
+        "reviews[tiny]", tiny_fid, proto::schema::DataType::Int8, true);
 
     // 5 rows exercising:
     //  row 0: [10, null, 20] / ["good", null, "bad"]
@@ -6118,6 +6121,24 @@ TEST(MatchExprElementNullableScalarIndex,
     ASSERT_TRUE(score_child->Append(30).ok());
     auto score_col = score_list.Finish().ValueOrDie();
 
+    auto tiny_child = std::make_shared<arrow::Int8Builder>();
+    arrow::ListBuilder tiny_list(arrow::default_memory_pool(),
+                                 tiny_child,
+                                 GetArrowDataType((*schema)[tiny_fid]));
+    ASSERT_TRUE(tiny_list.Append().ok());
+    ASSERT_TRUE(tiny_child->Append(10).ok());
+    ASSERT_TRUE(tiny_child->AppendNull().ok());
+    ASSERT_TRUE(tiny_child->Append(20).ok());
+    ASSERT_TRUE(tiny_list.Append().ok());
+    ASSERT_TRUE(tiny_child->AppendNull().ok());
+    ASSERT_TRUE(tiny_child->AppendNull().ok());
+    ASSERT_TRUE(tiny_list.Append().ok());
+    ASSERT_TRUE(tiny_list.AppendNull().ok());
+    ASSERT_TRUE(tiny_list.Append().ok());
+    ASSERT_TRUE(tiny_child->Append(20).ok());
+    ASSERT_TRUE(tiny_child->Append(30).ok());
+    auto tiny_col = tiny_list.Finish().ValueOrDie();
+
     auto tag_child = std::make_shared<arrow::StringBuilder>();
     arrow::ListBuilder tag_list(arrow::default_memory_pool(),
                                 tag_child,
@@ -6138,8 +6159,15 @@ TEST(MatchExprElementNullableScalarIndex,
 
     arrow::ArrayVector columns;
     for (const auto id : storage_schema->get_field_ids()) {
-        columns.push_back(
-            id == score_fid ? score_col : (id == tag_fid ? tag_col : ids_col));
+        if (id == score_fid) {
+            columns.push_back(score_col);
+        } else if (id == tiny_fid) {
+            columns.push_back(tiny_col);
+        } else if (id == tag_fid) {
+            columns.push_back(tag_col);
+        } else {
+            columns.push_back(ids_col);
+        }
     }
     auto batch = arrow::RecordBatch::Make(
         storage_schema->ConvertToLoonArrowSchema(), n, std::move(columns));
@@ -6214,6 +6242,62 @@ TEST(MatchExprElementNullableScalarIndex,
     auto baseline_seg = make_sealed();
     const auto baseline = eval_all(*baseline_seg);
 
+    const std::vector<std::string> batched_queries = {
+        "reviews[tiny] == [20, 30] && id >= 100",
+        "reviews[tiny] != [20, 30] && id >= 100",
+        "id >= 100 && match_any(reviews, $[tiny] < 200)",
+        "id >= 100 && match_any(reviews, 200 < $[tiny] < 300)",
+        "id >= 100 && match_any(reviews, not (200 < $[tiny] < 300))",
+        "element_filter(reviews, $[tiny] < 200)",
+        "id in [100, 101, 104] && element_filter(reviews, $[tiny] < 200)",
+    };
+    struct RetrieveExpected {
+        std::vector<int64_t> offsets;
+        bool element_level{false};
+        std::vector<std::vector<int32_t>> element_indices;
+    };
+    auto eval_batched_retrieve = [&](SegmentInternalInterface& seg) {
+        const auto saved_batch_size = EXEC_EVAL_EXPR_BATCH_SIZE.load();
+        EXEC_EVAL_EXPR_BATCH_SIZE.store(2);
+        auto batch_size_guard = folly::makeGuard([saved_batch_size] {
+            EXEC_EVAL_EXPR_BATCH_SIZE.store(saved_batch_size);
+        });
+        std::vector<RetrieveExpected> out;
+        out.reserve(batched_queries.size());
+        for (const auto& q : batched_queries) {
+            auto bytes = handle.Parse(q);
+            auto plan =
+                CreateRetrievePlanByExpr(schema, bytes.data(), bytes.size());
+            auto res = seg.Retrieve(nullptr,
+                                    plan.get(),
+                                    MAX_TIMESTAMP,
+                                    DEFAULT_MAX_OUTPUT_SIZE,
+                                    false);
+            RetrieveExpected item;
+            item.offsets.assign(res->offset().begin(), res->offset().end());
+            item.element_level = res->element_level();
+            for (int i = 0; i < res->element_indices_size(); ++i) {
+                const auto& idx = res->element_indices(i).indices();
+                item.element_indices.emplace_back(idx.begin(), idx.end());
+            }
+            out.push_back(std::move(item));
+        }
+        return out;
+    };
+
+    const auto baseline_batched = eval_batched_retrieve(*baseline_seg);
+    ASSERT_EQ(baseline_batched[0].offsets, (std::vector<int64_t>{4}));
+    ASSERT_EQ(baseline_batched[1].offsets, (std::vector<int64_t>{0, 1, 2}));
+    ASSERT_EQ(baseline_batched[2].offsets, (std::vector<int64_t>{0, 4}));
+    ASSERT_TRUE(baseline_batched[3].offsets.empty());
+    ASSERT_EQ(baseline_batched[4].offsets, (std::vector<int64_t>{0, 4}));
+    ASSERT_EQ(baseline_batched[5].offsets, (std::vector<int64_t>{0, 4}));
+    ASSERT_EQ(baseline_batched[5].element_indices,
+              (std::vector<std::vector<int32_t>>{{0, 2}, {0, 1}}));
+    ASSERT_EQ(baseline_batched[6].offsets, (std::vector<int64_t>{0, 4}));
+    ASSERT_EQ(baseline_batched[6].element_indices,
+              (std::vector<std::vector<int32_t>>{{0, 2}, {0, 1}}));
+
     auto score_fd =
         storage::CreateFieldData(DataType::ARRAY,
                                  DataType::NONE,
@@ -6222,6 +6306,14 @@ TEST(MatchExprElementNullableScalarIndex,
                                  0,
                                  (*schema)[score_fid].get_array_type_schema());
     score_fd->FillFieldData(score_col);
+    auto tiny_fd =
+        storage::CreateFieldData(DataType::ARRAY,
+                                 DataType::NONE,
+                                 true,
+                                 1,
+                                 0,
+                                 (*schema)[tiny_fid].get_array_type_schema());
+    tiny_fd->FillFieldData(tiny_col);
     auto tag_fd =
         storage::CreateFieldData(DataType::ARRAY,
                                  DataType::NONE,
@@ -6239,6 +6331,7 @@ TEST(MatchExprElementNullableScalarIndex,
         auto seg = make_sealed();
         for (const auto& [fid, fd, elem_type] :
              {std::tuple{score_fid, score_fd, DataType::INT64},
+              std::tuple{tiny_fid, tiny_fd, DataType::INT8},
               std::tuple{tag_fid, tag_fd, DataType::VARCHAR}}) {
             Config params;
             params[index::ELEMENT_NULLABLE] = true;
@@ -6267,6 +6360,16 @@ TEST(MatchExprElementNullableScalarIndex,
                           bool(baseline[qi].valid[r]))
                     << "row=" << r;
             }
+        }
+        const auto actual_batched = eval_batched_retrieve(*seg);
+        ASSERT_EQ(actual_batched.size(), baseline_batched.size());
+        for (size_t qi = 0; qi < batched_queries.size(); ++qi) {
+            SCOPED_TRACE(batched_queries[qi]);
+            EXPECT_EQ(actual_batched[qi].offsets, baseline_batched[qi].offsets);
+            EXPECT_EQ(actual_batched[qi].element_level,
+                      baseline_batched[qi].element_level);
+            EXPECT_EQ(actual_batched[qi].element_indices,
+                      baseline_batched[qi].element_indices);
         }
     }
 }

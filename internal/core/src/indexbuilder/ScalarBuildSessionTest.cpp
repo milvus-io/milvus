@@ -709,6 +709,23 @@ TEST_F(ScalarBuildSessionTest, JsonIndexBuildsWithEmptyValidDocument) {
     }
 }
 
+TEST_F(ScalarBuildSessionTest, RejectTopLevelElementNullableArray) {
+    auto info = Info(DataType::ARRAY, index::BITMAP_INDEX_TYPE);
+    info.set_current_scalar_index_version(6);
+    auto* field = info.mutable_field_schema();
+    field->set_name("scores");
+    field->set_element_type(proto::schema::DataType::Int64);
+    field->set_element_nullable(true);
+    auto prepared = AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex);
+    try {
+        BuildSession session(std::move(prepared.request),
+                             prepared.file_manager_context);
+        FAIL() << "expected unsupported ARRAY layout";
+    } catch (const SegcoreError& e) {
+        EXPECT_EQ(e.get_error_code(), ErrorCode::Unsupported);
+    }
+}
+
 TEST_F(ScalarBuildSessionTest,
        MissingHistoricalElementNullableStructSubFieldSkipsEmpty) {
     auto info = Info(DataType::ARRAY, index::BITMAP_INDEX_TYPE);

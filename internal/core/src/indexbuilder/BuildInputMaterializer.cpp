@@ -365,6 +365,10 @@ class ArrayViewMaterializer final : public TypedMaterializerBase<ArrayView> {
         AssertInfo(
             input != nullptr && input->get_data_type() == DataType::ARRAY,
             "ARRAY source has incompatible field data");
+        if (dynamic_cast<const FieldData<ArrayValue>*>(input.get())) {
+            ThrowInfo(Unsupported,
+                      "ordinary ARRAY index cannot consume native list data");
+        }
         auto batch = std::make_unique<Batch>();
         batch->owner = input;
         batch->validity = BatchValidity(input);
@@ -409,12 +413,40 @@ class ArrayViewMaterializer final : public TypedMaterializerBase<ArrayView> {
     std::vector<std::unique_ptr<Batch>> batches_;
 };
 
+// Allocate only on the first null. Earlier elements and each new byte
+// start valid, including a partial last byte.
+class PackedElementValidity {
+ public:
+    void
+    Append(size_t offset, bool present) {
+        if (present && bytes_.empty()) {
+            return;
+        }
+        const size_t byte = offset / 8;
+        if (byte >= bytes_.size()) {
+            bytes_.resize(byte + 1, 0xff);
+        }
+        if (!present) {
+            bytes_[byte] &= ~(1u << (offset % 8));
+        }
+    }
+
+    ValidityView
+    View() const {
+        return bytes_.empty() ? ValidityView{}
+                              : ValidityView::FromPacked(bytes_.data());
+    }
+
+ private:
+    std::vector<uint8_t> bytes_;
+};
+
 template <typename T>
 class NestedArrayMaterializer final : public TypedMaterializerBase<T> {
  public:
     struct Batch {
         std::vector<T> values;
-        FixedVector<bool> valid;
+        PackedElementValidity valid;
     };
 
     NestedArrayMaterializer(DataType element_type,
@@ -433,12 +465,7 @@ class NestedArrayMaterializer final : public TypedMaterializerBase<T> {
         const auto validity = BatchValidity(input);
         auto batch = std::make_unique<Batch>();
         const auto append_element = [&](bool present, const T& val) {
-            if (!present && batch->valid.empty()) {
-                batch->valid.resize(batch->values.size(), true);
-            }
-            if (!present || !batch->valid.empty()) {
-                batch->valid.push_back(present);
-            }
+            batch->valid.Append(batch->values.size(), present);
             batch->values.push_back(val);
         };
         const bool native =
@@ -496,10 +523,7 @@ class NestedArrayMaterializer final : public TypedMaterializerBase<T> {
         std::vector<index::ScalarBuildBatch<T>> views;
         views.reserve(batches_.size());
         for (const auto& batch : batches_) {
-            views.push_back({batch->values,
-                             batch->valid.empty() ? ValidityView{}
-                                                  : ValidityView::FromExpanded(
-                                                        batch->valid.data())});
+            views.push_back({batch->values, batch->valid.View()});
         }
         return this->BuildBatches(views);
     }
@@ -514,7 +538,7 @@ class NestedBoolMaterializer final : public TypedMaterializerBase<bool> {
  public:
     struct Batch {
         std::unique_ptr<bool[]> values;
-        std::unique_ptr<bool[]> valid;
+        PackedElementValidity valid;
         size_t size{0};
     };
 
@@ -533,7 +557,6 @@ class NestedBoolMaterializer final : public TypedMaterializerBase<bool> {
         const bool native =
             dynamic_cast<const FieldData<ArrayValue>*>(input.get()) != nullptr;
         size_t size = 0;
-        bool has_null = false;
         for (size_t row = 0; row < input->Length(); ++row) {
             if (validity && !validity[row])
                 continue;
@@ -549,30 +572,17 @@ class NestedBoolMaterializer final : public TypedMaterializerBase<bool> {
                            row,
                            view.element_type());
                 elements_.Add(view.size());
-                if (!has_null) {
-                    for (size_t i = 0; i < view.size(); ++i) {
-                        if (!view.is_valid(i)) {
-                            has_null = true;
-                            break;
-                        }
-                    }
-                }
                 size += view.size();
             } else {
                 const auto& array =
                     *static_cast<const Array*>(input->RawValue(row));
                 ValidateArrayRow(array, DataType::BOOL, row, false);
                 elements_.Add(array.length());
-                if (!has_null && array.has_invalid_element()) {
-                    has_null = true;
-                }
                 size += array.length();
             }
         }
         auto batch = std::make_unique<Batch>();
         batch->values = size == 0 ? nullptr : std::make_unique<bool[]>(size);
-        batch->valid =
-            (size == 0 || !has_null) ? nullptr : std::make_unique<bool[]>(size);
         batch->size = size;
         size_t next = 0;
         for (size_t row = 0; row < input->Length(); ++row) {
@@ -586,9 +596,7 @@ class NestedBoolMaterializer final : public TypedMaterializerBase<bool> {
                 const auto view = value.View();
                 for (size_t i = 0; i < view.size(); ++i) {
                     const bool present = view.is_valid(i);
-                    if (batch->valid) {
-                        batch->valid[next] = present;
-                    }
+                    batch->valid.Append(next, present);
                     batch->values[next++] =
                         present ? view.get_data_unchecked<bool>(i) : false;
                 }
@@ -597,9 +605,7 @@ class NestedBoolMaterializer final : public TypedMaterializerBase<bool> {
                     *static_cast<const Array*>(input->RawValue(row));
                 for (int i = 0; i < array.length(); ++i) {
                     const bool present = array.is_element_valid(i);
-                    if (batch->valid) {
-                        batch->valid[next] = present;
-                    }
+                    batch->valid.Append(next, present);
                     batch->values[next++] =
                         present ? array.get_data_unchecked<bool>(i) : false;
                 }
@@ -616,9 +622,7 @@ class NestedBoolMaterializer final : public TypedMaterializerBase<bool> {
         views.reserve(batches_.size());
         for (const auto& batch : batches_) {
             views.push_back(
-                {{batch->values.get(), batch->size},
-                 batch->valid ? ValidityView::FromExpanded(batch->valid.get())
-                              : ValidityView{}});
+                {{batch->values.get(), batch->size}, batch->valid.View()});
         }
         return BuildBatches(views);
     }

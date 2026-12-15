@@ -408,73 +408,91 @@ TEST(InvertedIndexArtifactTest,
 TEST(InvertedIndexArtifactTest, NestedElementNullableRoundTripAndAllNull) {
     for (const bool all_null : {false, true}) {
         for (const bool mmap : {false, true}) {
-            SCOPED_TRACE(::testing::Message()
-                         << "all_null=" << all_null << " mmap=" << mmap);
-            const auto& backend =
-                ScalarReaderBackends().Get<int64_t>("InvertedInt64Nested");
-            auto build_params = backend.BuildParams();
-            build_params[ELEMENT_NULLABLE] = true;
+            for (const bool async : {false, true}) {
+                SCOPED_TRACE(::testing::Message()
+                             << "all_null=" << all_null << " mmap=" << mmap
+                             << " async=" << async);
+                const auto& backend =
+                    ScalarReaderBackends().Get<int64_t>("InvertedInt64Nested");
+                auto build_params = backend.BuildParams();
+                build_params[ELEMENT_NULLABLE] = true;
 
-            ScalarTestData<int64_t> data =
-                all_null ? ScalarTestData<int64_t>({0, 0, 0})
-                         : ScalarTestData<int64_t>({10, 0, 20});
-            data.domain = Domain::Element;
-            data.validity_present = true;
-            if (all_null) {
-                data.validity.reset();
-            } else {
-                data.validity.reset(1);
-            }
+                ScalarTestData<int64_t> data =
+                    all_null ? ScalarTestData<int64_t>({0, 0, 0})
+                             : ScalarTestData<int64_t>({10, 0, 20});
+                data.domain = Domain::Element;
+                data.validity_present = true;
+                if (all_null) {
+                    data.validity.reset();
+                } else {
+                    data.validity.reset(1);
+                }
 
-            const ScalarTestInput<int64_t> input(data);
-            auto builder =
-                BuilderRegistry<ScalarBuildInput<int64_t>>::Instance().Create(
-                    families::kInverted, build_params);
-            ASSERT_NE(builder, nullptr);
-            auto artifact = std::move(*builder).Build(input.View());
-            const auto persisted = SerializeV3(*artifact);
-            EXPECT_EQ(persisted.metadata.at("is_nested"), true);
-            EXPECT_EQ(persisted.metadata.at(HAS_NULL), true);
-            EXPECT_TRUE(persisted.entries.contains(INDEX_NULL_OFFSET));
+                const ScalarTestInput<int64_t> input(data);
+                auto builder =
+                    BuilderRegistry<ScalarBuildInput<int64_t>>::Instance()
+                        .Create(families::kInverted, build_params);
+                ASSERT_NE(builder, nullptr);
+                auto artifact = std::move(*builder).Build(input.View());
+                const auto persisted = SerializeV3(*artifact);
+                EXPECT_EQ(persisted.metadata.at("is_nested"), true);
+                EXPECT_EQ(persisted.metadata.at(HAS_NULL), true);
+                EXPECT_TRUE(persisted.entries.contains(INDEX_NULL_OFFSET));
 
-            auto input_stream = std::make_shared<storage::RemoteInputStream>(
-                std::make_shared<arrow::io::BufferReader>(
-                    MakePackedArtifactBuffer(persisted)));
-            auto source = storage::IndexEntryReader::Open(input_stream,
-                                                          input_stream->Size());
-            storage::LoadOptions options;
-            options.enable_mmap = mmap;
-            options.mmap_dir_path = "/tmp";
-            options.params = backend.LoadParams({.row_count = 3});
-            options.params[ELEMENT_NULLABLE] = true;
+                auto input_stream =
+                    std::make_shared<storage::RemoteInputStream>(
+                        std::make_shared<arrow::io::BufferReader>(
+                            MakePackedArtifactBuffer(persisted)));
+                auto packed_source = [&]() -> PackedIndexSource {
+                    if (async) {
+                        return PackedIndexSource{std::shared_ptr<
+                            storage::AsyncIndexEntryReader>(
+                            folly::coro::blockingWait(
+                                folly::coro::co_withExecutor(
+                                    storage::ResolveLoadExecutor(
+                                        {}, proto::common::LoadPriority::HIGH),
+                                    storage::AsyncIndexEntryReader::Open(
+                                        input_stream,
+                                        0,
+                                        proto::common::LoadPriority::HIGH))))};
+                    }
+                    return PackedIndexSource{
+                        std::shared_ptr<storage::IndexEntryReader>(
+                            storage::IndexEntryReader::Open(
+                                input_stream, input_stream->Size()))};
+                }();
+                storage::LoadOptions options;
+                options.enable_mmap = mmap;
+                options.mmap_dir_path = "/tmp";
+                options.params = backend.LoadParams({.row_count = 3});
+                options.params[ELEMENT_NULLABLE] = true;
 
-            auto index =
-                LoaderRegistry::Instance()
-                    .Lookup(families::kInverted)
-                    .Load({OpenedIndexSource{PackedIndexSource{
-                               std::shared_ptr<storage::IndexEntryReader>(
-                                   std::move(source))}},
-                           options,
-                           TestIndexCacheConfig()});
-            auto reader = index->CreateReader(nullptr);
-            ASSERT_NE(reader, nullptr);
-            EXPECT_EQ(reader->Count(), 3);
-            const auto* null_reader =
-                dynamic_cast<const INullReader*>(reader.get());
-            const auto* pred_reader =
-                dynamic_cast<const IScalarPredicateReader<int64_t>*>(
-                    reader.get());
-            ASSERT_NE(null_reader, nullptr);
-            ASSERT_NE(pred_reader, nullptr);
+                auto index =
+                    LoaderRegistry::Instance()
+                        .Lookup(families::kInverted)
+                        .Load({OpenedIndexSource{std::move(packed_source)},
+                               options,
+                               TestIndexCacheConfig()});
+                auto reader = index->CreateReader(nullptr);
+                ASSERT_NE(reader, nullptr);
+                EXPECT_EQ(reader->Count(), 3);
+                const auto* null_reader =
+                    dynamic_cast<const INullReader*>(reader.get());
+                const auto* pred_reader =
+                    dynamic_cast<const IScalarPredicateReader<int64_t>*>(
+                        reader.get());
+                ASSERT_NE(null_reader, nullptr);
+                ASSERT_NE(pred_reader, nullptr);
 
-            const auto is_null = null_reader->IsNull();
-            const int64_t key = 10;
-            const auto eq = pred_reader->In(1, &key);
-            const auto neq = pred_reader->NotIn(1, &key);
-            for (size_t i = 0; i < 3; ++i) {
-                EXPECT_EQ(is_null[i], all_null || i == 1) << i;
-                EXPECT_EQ(eq[i], !all_null && i == 0) << i;
-                EXPECT_EQ(neq[i], !all_null && i == 2) << i;
+                const auto is_null = null_reader->IsNull();
+                const int64_t key = 10;
+                const auto eq = pred_reader->In(1, &key);
+                const auto neq = pred_reader->NotIn(1, &key);
+                for (size_t i = 0; i < 3; ++i) {
+                    EXPECT_EQ(is_null[i], all_null || i == 1) << i;
+                    EXPECT_EQ(eq[i], !all_null && i == 0) << i;
+                    EXPECT_EQ(neq[i], !all_null && i == 2) << i;
+                }
             }
         }
     }

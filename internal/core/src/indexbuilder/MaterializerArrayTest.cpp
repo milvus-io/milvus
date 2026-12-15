@@ -462,6 +462,16 @@ TEST(MaterializerArrayTest, NestedElementNullableNativeListArrayMaterializes) {
             DataType::ARRAY, DataType::NONE, true, 1, 0, schema);
         field_data->FillFieldData(arr);
 
+        RegisterInspector<index::ScalarBuildInput<ArrayView>>(
+            "test_reject_native_array", [](const auto&) { FAIL(); });
+        auto ordinary = MakeScalarBuildInputMaterializer(
+            DataType::ARRAY,
+            DataType::INT64,
+            4,
+            "test_reject_native_array",
+            {{"array_element_type", static_cast<int>(DataType::INT64)}});
+        EXPECT_THROW(ordinary->Add(field_data), SegcoreError);
+
         using Input = index::ScalarBuildInput<int64_t>;
         bool inspected = false;
         RegisterInspector<Input>(
@@ -470,7 +480,7 @@ TEST(MaterializerArrayTest, NestedElementNullableNativeListArrayMaterializes) {
                 ASSERT_EQ(input.batches.size(), 1);
                 const auto& batch = input.batches[0];
                 ASSERT_EQ(batch.values.size(), 5);
-                ASSERT_TRUE(static_cast<bool>(batch.validity));
+                ASSERT_TRUE(batch.validity.is_packed());
                 EXPECT_EQ(batch.values[0], 10);
                 EXPECT_EQ(batch.values[2], 20);
                 EXPECT_EQ(batch.values[4], 30);
@@ -504,9 +514,13 @@ TEST(MaterializerArrayTest, NestedElementNullableNativeListArrayMaterializes) {
         auto child = std::make_shared<arrow::BooleanBuilder>();
         arrow::ListBuilder list(arrow::default_memory_pool(), child);
         ASSERT_TRUE(list.Append().ok());
-        ASSERT_TRUE(child->Append(true).ok());
-        ASSERT_TRUE(child->AppendNull().ok());
-        ASSERT_TRUE(child->Append(false).ok());
+        for (int i = 0; i < 18; ++i) {
+            if (i == 9 || i == 16) {
+                ASSERT_TRUE(child->AppendNull().ok());
+            } else {
+                ASSERT_TRUE(child->Append(i % 2 == 0).ok());
+            }
+        }
         std::shared_ptr<arrow::Array> arr;
         ASSERT_TRUE(list.Finish(&arr).ok());
 
@@ -521,13 +535,13 @@ TEST(MaterializerArrayTest, NestedElementNullableNativeListArrayMaterializes) {
                 inspected = true;
                 ASSERT_EQ(input.batches.size(), 1);
                 const auto& batch = input.batches[0];
-                ASSERT_EQ(batch.values.size(), 3);
-                ASSERT_TRUE(static_cast<bool>(batch.validity));
-                EXPECT_TRUE(batch.validity[0]);
-                EXPECT_TRUE(batch.values[0]);
-                EXPECT_FALSE(batch.validity[1]);
-                EXPECT_TRUE(batch.validity[2]);
-                EXPECT_FALSE(batch.values[2]);
+                ASSERT_EQ(batch.values.size(), 18);
+                ASSERT_TRUE(batch.validity.is_packed());
+                for (int i = 0; i < 18; ++i) {
+                    const bool valid = i != 9 && i != 16;
+                    EXPECT_EQ(batch.validity[i], valid) << i;
+                    EXPECT_EQ(batch.values[i], valid && i % 2 == 0) << i;
+                }
             });
         auto materializer = MakeScalarBuildInputMaterializer(
             DataType::ARRAY,
