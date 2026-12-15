@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
@@ -365,8 +366,8 @@ EstimateTextIndexActions(const google::protobuf::RepeatedPtrField<
                           SaturatingAdd(null_offsets, gather_bytes)));
     }
 
-    estimate.non_evictable_memory_bytes =
-        SaturatingAdd(estimate.non_evictable_memory_bytes, writer_peak);
+    estimate.non_evictable.memory_bytes =
+        SaturatingAdd(estimate.non_evictable.memory_bytes, writer_peak);
     const auto scratch = SaturatingAdd(writer_peak, retained_source_memory);
     estimate.profile.private_overhead.memory_bytes =
         SaturatingAdd(estimate.profile.private_overhead.memory_bytes, scratch);
@@ -609,13 +610,19 @@ struct EstimateOptions {
     bool external_mmap{false};
 };
 
+struct DefaultBuffers {
+    uint64_t cell;
+    uint64_t retained;
+};
+
 Usage
 EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                 const EstimateOptions& options,
                 const RuntimeLimits& limits = {},
-                CLoadResourceProfile* profile = nullptr,
+                LoadDiffResourceEstimate* estimate = nullptr,
                 const ProjectionSources* projection_sources = nullptr,
-                std::span<const uint64_t> default_cell_bytes = {}) {
+                std::span<const DefaultBuffers> defaults = {}) {
+    auto* profile = estimate ? &estimate->profile : nullptr;
     AssertInfo(input.has_schema(), "resource estimate schema is missing");
     const auto fields = FieldsById(input.schema());
     const auto collection_mmap =
@@ -696,8 +703,9 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
     }
     // Prepared estimates append locally generated defaults after real readers.
     const int reader_count =
-        input.fields_size() - static_cast<int>(default_cell_bytes.size());
+        input.fields_size() - static_cast<int>(defaults.size());
     uint64_t default_scratch = 0;
+    uint64_t eager_scratch = 0;
     uint64_t external_bytes = 0;
     for (int i = 0; i < input.fields_size(); ++i) {
         const auto& group = input.fields(i);
@@ -880,11 +888,17 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
         if (i >= reader_count) {
             // DefaultValueChunkTranslator builds one local Arrow cell at a
             // time. There is no binlog reader or parallel writer fan-out.
-            const auto cell = default_cell_bytes[i - reader_count];
-            default_scratch = std::max(
-                default_scratch,
-                SaturatingAdd(cell,
-                              mmap && cell != 0 ? limits.writer_buffer : 0));
+            const auto [cell, retained] = defaults[i - reader_count];
+            const auto scratch = SaturatingAdd(
+                cell, mmap && cell != 0 ? limits.writer_buffer : 0);
+            default_scratch = std::max(default_scratch, scratch);
+            if (retained != 0) {
+                auto& fixed = estimate->non_evictable;
+                auto& retained_bytes =
+                    mmap ? fixed.disk_bytes : fixed.memory_bytes;
+                retained_bytes = SaturatingAdd(retained_bytes, retained);
+                eager_scratch = std::max(eager_scratch, scratch);
+            }
             continue;
         }
         if (external) {
@@ -977,6 +991,8 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
     if (!profile) {
         return usage;
     }
+    estimate->non_evictable.memory_bytes =
+        SaturatingAdd(estimate->non_evictable.memory_bytes, eager_scratch);
     const auto private_memory =
         SaturatingAdd(result.PrivateMemory(limits), default_scratch);
     // Only streamed reads share an allowance across admissions.
@@ -1079,7 +1095,7 @@ EstimateSegmentResources(const proto::cgo::BatchLoadResourceRequest& request,
 //   and JSON stats), and struct offsets. Replaced resources may still be live.
 // - private_overhead covers per-plan scratch, including external reads and
 //   local index builds. shared_overhead records uncapped streaming demand.
-// - non_evictable_memory_bytes identifies the subset of these costs that
+// - non_evictable identifies the subset of these costs that
 //   survives tiered filtering. Never add it again to the full estimate.
 // - Timestamps and interim index inputs are separate so Go can apply the
 //   admission policy. Go also reserves stats and delta logs outside the plan.
@@ -1464,8 +1480,9 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
             append_sizes(*group, source);
         }
     }
-    std::vector<uint64_t> default_cell_bytes;
-    default_cell_bytes.reserve(diff.fields_to_fill_default.size());
+    uint64_t default_metadata = 0;
+    std::vector<DefaultBuffers> defaults;
+    defaults.reserve(diff.fields_to_fill_default.size());
     for (const auto id : diff.fields_to_fill_default) {
         const auto& field = (*fields)[id];
         auto* group = input.add_fields();
@@ -1478,10 +1495,11 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
                                : field.get_sizeof();
         const auto rows = Nonnegative(target.GetNumOfRows());
         auto bytes = SaturatingMultiply(rows, width);
+        const bool struct_child =
+            field.is_element_nullable() && GetStructNameForArrayField(field);
         if (field.get_data_type() == DataType::VECTOR_ARRAY &&
             field.is_nullable() && !field.has_default_value() &&
-            !(field.is_element_nullable() &&
-              GetStructNameForArrayField(field))) {
+            !struct_child) {
             // Null arrays use one cell with row offsets/lengths and no vectors.
             // Match VectorArrayChunkWriter, including its terminal offset.
             const uint64_t words_per_row = field.is_element_nullable() ? 3 : 2;
@@ -1499,41 +1517,69 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
         uint64_t cell_bytes = IsVectorDataType(field.get_data_type())
                                   ? bytes
                                   : std::min(bytes, cell_target);
-        if (IsStringDataType(field.get_data_type())) {
-            const uint64_t value_bytes =
-                field.has_default_value()
-                    ? field.default_value()->string_data().size()
-                    : 0;
+        // The translator reuses its primary buffer across cells. Only a
+        // different-sized tail with its own layout needs another buffer.
+        uint64_t retained = cell_bytes;
+        const bool geometry = field.get_data_type() == DataType::GEOMETRY;
+        if (field.is_string() || geometry) {
+            uint64_t value_bytes = 0;
+            if (field.has_default_value()) {
+                const auto& value = *field.default_value();
+                value_bytes = geometry ? value.bytes_data().size()
+                                       : value.string_data().size();
+            }
+            const auto padding =
+                geometry ? MMAP_GEOMETRY_PADDING : MMAP_STRING_PADDING;
             const auto rows_per_cell = std::max<uint64_t>(
                 1, cell_target / SaturatingAdd(value_bytes, 1u));
-            const auto cell_rows = std::min(rows, rows_per_cell);
-            cell_bytes =
-                cell_rows == 0
-                    ? 0
-                    : SaturatingAdd(
-                          SaturatingMultiply(cell_rows, value_bytes),
-                          SaturatingAdd(
-                              (cell_rows + 1) * sizeof(uint32_t),
-                              field.is_nullable() ? (cell_rows + 7) / 8 : 0));
+            const auto buffer_bytes = [&](uint64_t n) -> uint64_t {
+                if (!n) {
+                    return 0;
+                }
+                return SaturatingAdd(
+                    SaturatingMultiply(n, value_bytes),
+                    (n + 1) * sizeof(uint32_t) + padding +
+                        (field.is_nullable() ? (n + 7) / 8 : 0));
+            };
             const auto full_cells = rows / rows_per_cell;
-            const auto tail_rows = rows % rows_per_cell;
-            const auto cells = full_cells + (tail_rows != 0);
-            // shortcut: charge each logical cell despite shared default buffers;
-            // refine when accounting for buffer ownership across cached cells.
-            bytes = SaturatingAdd(
-                SaturatingMultiply(rows, value_bytes),
-                SaturatingAdd(SaturatingMultiply(SaturatingAdd(rows, cells),
-                                                 sizeof(uint32_t)),
-                              SaturatingMultiply(cells, MMAP_STRING_PADDING)));
-            if (field.is_nullable()) {
-                bytes = SaturatingAdd(
-                    bytes,
-                    SaturatingAdd(
-                        SaturatingMultiply(full_cells, (rows_per_cell + 7) / 8),
-                        (tail_rows + 7) / 8));
+            const auto tail = buffer_bytes(rows % rows_per_cell);
+            const auto primary = full_cells ? buffer_bytes(rows_per_cell) : 0;
+            // Long defaults can create one cell per row. The translator keeps
+            // row boundaries and a virtual-to-physical map even with mmap.
+            if (rows > rows_per_cell) {
+                const auto cells = full_cells + (tail != 0);
+                const auto virtual_rows = std::bit_floor(rows / cells);
+                const auto virtual_cells = 1 + (rows - 1) / virtual_rows;
+                default_metadata = SaturatingAdd(
+                    default_metadata,
+                    SaturatingMultiply(
+                        SaturatingAdd(full_cells + 2, virtual_cells),
+                        sizeof(int64_t)));
+            }
+            retained = SaturatingAdd(primary, tail);
+            cell_bytes = std::max(primary, tail);
+            const auto logical =
+                SaturatingAdd(SaturatingMultiply(full_cells, primary), tail);
+            bytes = geometry ? std::max(bytes, logical) : logical;
+        } else if (struct_child) {
+            // Struct children build per cell on demand from existing offsets.
+            retained = 0;
+        } else if (!IsVectorDataType(field.get_data_type())) {
+            if (IsVariableDataType(field.get_data_type())) {
+                // shortcut: bound variable primary and tail until their exact
+                // encoded layouts are available during preparation.
+                retained = std::min(bytes, 2 * cell_target);
+            } else if (field.is_nullable() && width > 0) {
+                const auto per_cell =
+                    std::max<uint64_t>(1, cell_target / width);
+                const auto primary_rows = std::min(rows, per_cell);
+                const auto tail_rows = rows > per_cell ? rows % per_cell : 0;
+                cell_bytes = primary_rows * width + (primary_rows + 7) / 8;
+                retained = cell_bytes + tail_rows * width + (tail_rows + 7) / 8;
+                bytes = SaturatingAdd(bytes, (rows + 7) / 8);
             }
         }
-        default_cell_bytes.push_back(cell_bytes);
+        defaults.push_back({cell_bytes, retained});
         log->set_memory_size(
             std::min<uint64_t>(bytes, std::numeric_limits<int64_t>::max()));
     }
@@ -1543,9 +1589,9 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
     result = EstimateSegment(input,
                              estimate_options,
                              GetRuntimeLimits(input.storage_version()),
-                             &profile.profile,
+                             &profile,
                              &projection_sources,
-                             default_cell_bytes);
+                             defaults);
     // The plan already decided which interim indexes need construction.
     std::unordered_set<int64_t> interim_fields;
     for (const auto& ids : diff.interim_indexes_to_build) {
@@ -1622,11 +1668,12 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
         // Field names/type parameters are copied into lazy translator contexts.
         proxy_bytes = SaturatingAdd(
             proxy_bytes, SaturatingMultiply(schema->ByteSizeLong(), 2u));
-        profile.profile.added_usage.memory_bytes = SaturatingAdd(
-            profile.profile.added_usage.memory_bytes, proxy_bytes);
-        profile.non_evictable_memory_bytes =
-            SaturatingAdd(profile.non_evictable_memory_bytes, proxy_bytes);
     }
+    const auto metadata_bytes = SaturatingAdd(proxy_bytes, default_metadata);
+    profile.profile.added_usage.memory_bytes =
+        SaturatingAdd(profile.profile.added_usage.memory_bytes, metadata_bytes);
+    profile.non_evictable.memory_bytes =
+        SaturatingAdd(profile.non_evictable.memory_bytes, metadata_bytes);
     EstimateTextIndexActions(supplied,
                              input,
                              scalar_mmap,
@@ -1648,8 +1695,8 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
             diff.struct_offsets_to_build.size());
         auto& added = profile.profile.added_usage.memory_bytes;
         added = SaturatingAdd(added, bytes);
-        profile.non_evictable_memory_bytes =
-            SaturatingAdd(profile.non_evictable_memory_bytes, bytes);
+        profile.non_evictable.memory_bytes =
+            SaturatingAdd(profile.non_evictable.memory_bytes, bytes);
     }
     return profile;
 }

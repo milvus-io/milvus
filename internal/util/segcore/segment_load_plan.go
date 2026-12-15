@@ -127,7 +127,7 @@ func prepareSegmentLoadPlan(ctx context.Context, segment CSegment, scope *Reopen
 	plan.NativeLoading = loadresource.PreparedNativeLoadingResource(
 		plan.AddedUsage, nativeLoadResource(estimate.profile.private_overhead),
 		uint64(estimate.timestamp_memory_bytes), uint64(estimate.interim_index_bytes),
-		uint64(estimate.non_evictable_memory_bytes), int(estimate.mmap_field_count), options)
+		nativeLoadResource(estimate.non_evictable), int(estimate.mmap_field_count), options)
 	return plan, nil
 }
 

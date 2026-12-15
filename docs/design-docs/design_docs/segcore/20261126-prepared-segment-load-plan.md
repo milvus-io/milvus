@@ -151,6 +151,10 @@ window is introduced. The manifest remains owned by synchronous preparation.
 Tiered mode retains its existing non-evictable cache reservation policy.
 Go excludes cache-managed native costs and shared reads from this reservation.
 It retains timestamps, lazy column metadata, struct offsets and local text writer scratch.
+Default translators allocate their primary and any distinct tail buffer even
+with warmup disabled. Tiered admission charges these buffers once per field
+in memory or on disk for mmap, plus the largest construction scratch in memory.
+Struct children with existing offsets build cells on demand.
 The handle's record remembers the actual cache reservation and
 acquisition-time policy; release does not consult the current tiered switch.
 Cache reservation/rollback/release occurs outside the accounting mutex.

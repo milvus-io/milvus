@@ -308,7 +308,7 @@ TEST_F(SegmentResourceEstimatorTest, TextDiffChargesNewReaderAndElementBitmap) {
             EXPECT_GE(PrivatePeak(estimate.profile).memory_bytes,
                       resident + (mmap ? 0 : 1500));
             EXPECT_EQ(PrivatePeak(estimate.profile).disk_bytes, 1500);
-            EXPECT_EQ(estimate.non_evictable_memory_bytes, 0);
+            EXPECT_EQ(estimate.non_evictable.memory_bytes, 0);
         }
     }
 }
@@ -457,7 +457,7 @@ TEST_F(SegmentResourceEstimatorTest,
     constexpr auto scratch = tantivy::DEFAULT_OVERALL_MEMORY_BUDGET_IN_BYTES;
     constexpr auto payload = 1000u + 100u * sizeof(uint32_t);
     constexpr auto resident = 2 * (index::kScalarIndexFixedResidentBytes + 16u);
-    EXPECT_EQ(estimate.non_evictable_memory_bytes, scratch);
+    EXPECT_EQ(estimate.non_evictable.memory_bytes, scratch);
     EXPECT_EQ(estimate.profile.added_usage.memory_bytes, resident + payload);
     EXPECT_EQ(estimate.profile.private_overhead.memory_bytes, scratch + 2000);
     EXPECT_EQ(PrivatePeak(estimate.profile).disk_bytes, payload);
@@ -475,8 +475,8 @@ TEST_F(SegmentResourceEstimatorTest,
     auto* source = input->mutable_fields(1)->mutable_binlogs(0);
     source->set_memory_size(1LL << 30);
     const auto gather = EstimateFixtureDiff(request, target, diff, layout);
-    EXPECT_GT(gather.non_evictable_memory_bytes, scratch);
-    EXPECT_LT(gather.non_evictable_memory_bytes, scratch + (1 << 20));
+    EXPECT_GT(gather.non_evictable.memory_bytes, scratch);
+    EXPECT_LT(gather.non_evictable.memory_bytes, scratch + (1 << 20));
     EXPECT_EQ(gather.profile.private_overhead.memory_bytes,
               small.profile.private_overhead.memory_bytes);
 }
@@ -1063,12 +1063,12 @@ TEST_F(SegmentResourceEstimatorTest,
                 const auto metadata = PrivatePeak(lazy.profile);
                 EXPECT_EQ(lazy.profile.shared_overhead.memory_bytes, 0);
                 EXPECT_GT(metadata.memory_bytes, 0);
-                EXPECT_EQ(materialized.non_evictable_memory_bytes,
+                EXPECT_EQ(materialized.non_evictable.memory_bytes,
                           metadata.memory_bytes);
                 EXPECT_EQ(materialized.profile.added_usage.memory_bytes,
                           full.profile.added_usage.memory_bytes +
                               metadata.memory_bytes);
-                EXPECT_EQ(lazy.non_evictable_memory_bytes,
+                EXPECT_EQ(lazy.non_evictable.memory_bytes,
                           metadata.memory_bytes);
                 EXPECT_LT(metadata.memory_bytes, 1 << 20);
                 EXPECT_EQ(metadata.disk_bytes, 0);
@@ -1478,12 +1478,19 @@ TEST_F(SegmentResourceEstimatorTest, BulkDefaultsIgnoreSuppliedFieldSizes) {
             request.set_mmap_scalar_field(mmap);
             const auto estimate =
                 EstimateFixtureDiff(request, target, diff, layout);
+            constexpr uint64_t cell =
+                10 * sizeof(int64_t) + 2;  // validity bitmap
+            const auto scratch =
+                cell + (mmap ? storage::FileWriter::GetBufferSize() : 0);
             EXPECT_EQ(estimate.profile.added_usage.memory_bytes,
-                      mmap ? 0 : count * 80);
+                      mmap ? 0 : count * cell);
             EXPECT_EQ(estimate.profile.added_usage.disk_bytes,
-                      mmap ? count * 80 : 0);
-            EXPECT_EQ(estimate.profile.private_overhead.memory_bytes,
-                      80 + (mmap ? storage::FileWriter::GetBufferSize() : 0));
+                      mmap ? count * cell : 0);
+            EXPECT_EQ(estimate.profile.private_overhead.memory_bytes, scratch);
+            EXPECT_EQ(estimate.non_evictable.memory_bytes,
+                      scratch + (mmap ? 0 : count * cell));
+            EXPECT_EQ(estimate.non_evictable.disk_bytes,
+                      mmap ? count * cell : 0);
             EXPECT_EQ(estimate.profile.shared_overhead.memory_bytes, 0);
         }
     }
@@ -1558,6 +1565,10 @@ TEST_F(SegmentResourceEstimatorTest, NullVectorArrayDefaultsMatchChunkStorage) {
                 EXPECT_EQ(estimate.resources.final_memory_bytes,
                           mmap ? 0 : bytes);
 
+                EXPECT_EQ(estimate.non_evictable.memory_bytes,
+                          PrivatePeak(estimate.profile).memory_bytes);
+                EXPECT_EQ(estimate.non_evictable.disk_bytes, mmap ? bytes : 0);
+
                 // Struct sub-fields may fill existing elements, not empty rows.
                 if (element_nullable) {
                     field->set_name("items[vectors]");
@@ -1569,6 +1580,8 @@ TEST_F(SegmentResourceEstimatorTest, NullVectorArrayDefaultsMatchChunkStorage) {
                         request, struct_target, diff, layout);
                     EXPECT_EQ(conservative.profile.shared_overhead.memory_bytes,
                               0);
+                    EXPECT_EQ(conservative.non_evictable.memory_bytes, 0);
+                    EXPECT_EQ(conservative.non_evictable.disk_bytes, 0);
                     EXPECT_EQ(mmap ? conservative.resources.final_disk_bytes
                                    : conservative.resources.final_memory_bytes,
                               rows * (*layout)[FieldId(101)].get_sizeof());
@@ -1637,6 +1650,27 @@ TEST_F(SegmentResourceEstimatorTest, DefaultStringsUseValueBytesNotMaxLength) {
                             EXPECT_GT(
                                 estimate.profile.private_overhead.memory_bytes,
                                 0);
+                            const auto retained =
+                                mmap ? estimate.non_evictable.disk_bytes
+                                     : estimate.non_evictable.memory_bytes -
+                                           estimate.profile.private_overhead
+                                               .memory_bytes;
+                            const auto logical =
+                                mmap ? estimate.resources.final_disk_bytes
+                                     : estimate.resources.final_memory_bytes;
+                            if (rows == 10) {
+                                EXPECT_EQ(retained, logical);
+                            } else {
+                                EXPECT_GT(retained, 0);
+                                EXPECT_LT(retained, logical);
+                                if (mmap) {
+                                    // Cell boundaries and the virtual map stay in memory.
+                                    EXPECT_GT(
+                                        estimate.non_evictable.memory_bytes,
+                                        estimate.profile.private_overhead
+                                            .memory_bytes);
+                                }
+                            }
                             return estimate.resources;
                         };
                         const auto small = estimate("16");

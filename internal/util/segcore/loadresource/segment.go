@@ -264,12 +264,13 @@ func EstimateDeltaLoadingBytes(schema *schemapb.CollectionSchema, loadInfo *quer
 }
 
 // PreparedNativeLoadingResource always includes timestamps. With tiered
-// eviction, only lazy column metadata, struct offsets and text writer scratch are added.
+// eviction, retain only costs outside the cache, including eager default buffers.
 // Otherwise added and privateOverhead already include these costs.
-func PreparedNativeLoadingResource(added, privateOverhead LoadResource, timestamp, interim, nonEvictableMemory uint64, mmapCount int, options SegmentLoadingEstimateOptions) SegmentResourceUsage {
+func PreparedNativeLoadingResource(added, privateOverhead LoadResource, timestamp, interim uint64, nonEvictable LoadResource, mmapCount int, options SegmentLoadingEstimateOptions) SegmentResourceUsage {
 	usage := SegmentResourceUsage{MemoryBytes: timestamp, MmapFieldCount: mmapCount}
 	if options.TieredEvictionEnabled {
-		usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, nonEvictableMemory)
+		usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, nonEvictable.MemorySize)
+		usage.DiskBytes = nonEvictable.DiskSize
 		return usage
 	}
 	usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, addPreparedLoadBytes(added.MemorySize, privateOverhead.MemorySize))

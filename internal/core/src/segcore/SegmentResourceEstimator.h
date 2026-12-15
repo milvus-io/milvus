@@ -52,8 +52,7 @@ struct LoadDiffResourceEstimate {
     SegmentResourceUsage resources;
     CLoadResourceProfile profile{};
     // Subset of added usage and private scratch retained by tiered admission.
-    // Includes shared struct offsets and the local text writer.
-    uint64_t non_evictable_memory_bytes{0};
+    CLoadResourceUsage non_evictable{};
 };
 
 // Estimates only actions in diff, without estimating whole-target occupancy.

@@ -2286,7 +2286,7 @@ TEST(test_chunk_segment, PlanStructOffsetsOncePerChangedParent) {
         const auto estimate =
             segcore::EstimateLoadDiffResources(target, prepared, layout);
         EXPECT_EQ(estimate.profile.added_usage.memory_bytes, bytes);
-        EXPECT_EQ(estimate.non_evictable_memory_bytes, bytes);
+        EXPECT_EQ(estimate.non_evictable.memory_bytes, bytes);
         EXPECT_EQ(estimate.profile.private_overhead.memory_bytes, 0);
     };
     check(5 * 44);

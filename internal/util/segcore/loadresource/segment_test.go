@@ -561,7 +561,7 @@ func TestPreparedLoadingResourceProfile(t *testing.T) {
 	for _, tiered := range []bool{false, true} {
 		require.NoError(t, params.Save(key, strconv.FormatBool(tiered)))
 		options := DefaultSegmentLoadingEstimateOptions()
-		native := PreparedNativeLoadingResource(added, overhead, 8, 0, 40, 3, options)
+		native := PreparedNativeLoadingResource(added, overhead, 8, 0, LoadResource{MemorySize: 40, DiskSize: 60}, 3, options)
 		ancillary := EstimateAncillaryLoadingResource(schema, info, new(uint64))
 		expected := uint64(8 + 30 + 2*20)
 		if !tiered {
@@ -569,7 +569,7 @@ func TestPreparedLoadingResourceProfile(t *testing.T) {
 			require.EqualValues(t, 2200, native.DiskBytes)
 		} else {
 			expected += 40
-			require.Zero(t, native.DiskBytes)
+			require.EqualValues(t, 60, native.DiskBytes)
 		}
 		require.Equal(t, expected, native.MemoryBytes+ancillary.MemoryBytes)
 		require.Equal(t, 3, native.MmapFieldCount)
@@ -591,7 +591,7 @@ func TestPreparedResourcesSplitNativeAndAncillary(t *testing.T) {
 	added := LoadResource{MemorySize: 110, DiskSize: 220}
 	for _, tiered := range []bool{false, true} {
 		require.NoError(t, params.Save(key, strconv.FormatBool(tiered)))
-		native := PreparedNativeLoadingResource(added, LoadResource{}, 8, 40, 0, 3, DefaultSegmentLoadingEstimateOptions())
+		native := PreparedNativeLoadingResource(added, LoadResource{}, 8, 40, LoadResource{}, 3, DefaultSegmentLoadingEstimateOptions())
 		ancillary := EstimateAncillaryLoadingResource(schema, info, new(uint64))
 		require.EqualValues(t, 70, ancillary.MemoryBytes)
 		require.Zero(t, ancillary.DiskBytes)
@@ -624,7 +624,7 @@ func TestLoadingExtrasSaturate(t *testing.T) {
 	require.Equal(t, uint64(12), scaleLoadBytes(8, 1.5))
 	native := PreparedNativeLoadingResource(
 		LoadResource{MemorySize: math.MaxUint64 - 1, DiskSize: math.MaxUint64},
-		LoadResource{MemorySize: 2, DiskSize: 1}, 8, 0, 0, 0, SegmentLoadingEstimateOptions{})
+		LoadResource{MemorySize: 2, DiskSize: 1}, 8, 0, LoadResource{}, 0, SegmentLoadingEstimateOptions{})
 	require.Equal(t, uint64(math.MaxUint64), native.MemoryBytes)
 	require.Equal(t, uint64(math.MaxUint64), native.DiskBytes)
 }
@@ -636,7 +636,7 @@ func TestAncillaryResourcesExcludeNativeStats(t *testing.T) {
 
 func TestPreparedInterimUsesCapturedNativeDecision(t *testing.T) {
 	options := SegmentLoadingEstimateOptions{TempSegmentIndexFactor: 2}
-	usage := PreparedNativeLoadingResource(LoadResource{}, LoadResource{}, 0, 40, 0, 0, options)
+	usage := PreparedNativeLoadingResource(LoadResource{}, LoadResource{}, 0, 40, LoadResource{}, 0, options)
 	require.EqualValues(t, 80, usage.MemoryBytes)
 }
 

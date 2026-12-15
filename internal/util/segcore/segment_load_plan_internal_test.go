@@ -157,6 +157,24 @@ func TestPreparedPlanNativeResourceProfile(t *testing.T) {
 		}
 		plan.Close()
 	}
+	t.Run("tiered read state retains default buffers without new binlogs", func(t *testing.T) {
+		require.NoError(t, params.Save(key, "true"))
+		next := proto.Clone(schema).(*schemapb.CollectionSchema)
+		next.Fields = append(next.Fields, &schemapb.FieldSchema{
+			FieldID: 101, Name: "new_field", DataType: schemapb.DataType_Int64, Nullable: true,
+		})
+		target, err := CreateCCollection(&CreateCCollectionRequest{CollectionID: 100, Schema: next})
+		require.NoError(t, err)
+		defer target.Release()
+		plan, err := PrepareReadStateLoadPlan(t.Context(), segment, &ReopenRequest{
+			Collection: target, LoadInfo: info, LoadFields: []int64{100, 101}, FieldHints: []int64{100, 101},
+		})
+		require.NoError(t, err)
+		defer plan.Close()
+		const cell = 10*8 + 2 // nullable int64 values and validity bitmap
+		require.EqualValues(t, cell, plan.AddedUsage.MemorySize)
+		require.EqualValues(t, 2*cell, plan.NativeLoading.MemoryBytes)
+	})
 	t.Run("V2 separates streamed reads from private memory", func(t *testing.T) {
 		v2 := proto.Clone(info).(*querypb.SegmentLoadInfo)
 		v2.StorageVersion = 2
