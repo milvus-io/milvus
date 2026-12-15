@@ -194,13 +194,19 @@ func TestInitStorageRuntime(t *testing.T) {
 		return
 	}
 
+	const queueSize = 375
+	require.NoError(t, pt.Save(pt.MinioCfg.CRTQueueSizes.Key, strconv.Itoa(queueSize)))
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() { assert.NoError(t, InitStorageRuntime()) })
 	}
 	wg.Wait()
+	require.EqualValues(t, queueSize, nativeS3CRTQueueSizes())
+	require.NoError(t, pt.Save(pt.MinioCfg.CRTQueueSizes.Key, "500"))
 	require.NoError(t, pt.Save(pt.CommonCfg.ArrowIOThreadPoolCoefficient.Key, "0"))
 	require.NoError(t, InitStorageRuntime())
+	require.EqualValues(t, queueSize, nativeS3CRTQueueSizes())
+	require.EqualValues(t, queueSize, S3CRTQueueSizes())
 	families, err := metrics.NewCRegistry().Gather()
 	require.NoError(t, err)
 	for _, mf := range families {

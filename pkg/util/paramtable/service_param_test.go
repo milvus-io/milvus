@@ -645,6 +645,9 @@ func TestServiceParam(t *testing.T) {
 
 		assert.False(t, Params.AzureForceFlatNamespace.GetAsBool())
 
+		assert.Equal(t, Params.CRTQueueSizes.DefaultValue, Params.CRTQueueSizes.GetValue())
+		assert.True(t, Params.CRTQueueSizes.Forbidden)
+
 		t.Logf("Minio BucketName = %s", Params.BucketName.GetValue())
 
 		t.Logf("Minio rootpath = %s", Params.RootPath.GetValue())

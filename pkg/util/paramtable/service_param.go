@@ -2372,6 +2372,7 @@ Leave it empty if you want to use AWS default endpoint`,
 		Version:      "3.0.0",
 		DefaultValue: "125",
 		Doc:          "S3 CRT queue sizes, converted to the SDK throughput target as value * 0.4 Gbps. Requires restart.",
+		Forbidden:    true, // Keep Go filesystem cache keys aligned with the C++ startup value.
 		Export:       true,
 	}
 	p.CRTQueueSizes.Init(base.mgr)
