@@ -550,6 +550,50 @@ func TestUnOrderedReduceStreamMergesGroupedChunks(t *testing.T) {
 	require.Equal(t, 1, childB.closeCount())
 }
 
+func TestUnOrderedReduceStreamStringCounts(t *testing.T) {
+	chunk := func(key string, value int64) queryTestRecv {
+		r := newGroupQueryTestChunk(nil, []int64{value})
+		r.FieldsData[0] = &schemapb.FieldData{
+			FieldId: 100, Type: schemapb.DataType_VarChar,
+			Field: &schemapb.FieldData_Scalars{Scalars: &schemapb.ScalarField{
+				Data: &schemapb.ScalarField_StringData{StringData: &schemapb.StringArray{Data: []string{key}}},
+			}},
+		}
+		r.AllRetrieveCount = value
+		return queryTestRecv{chunk: r}
+	}
+	// The eventual winner is second in each child. The request limit must
+	// not discard any of its partials.
+	a := &queryTestStream{recv: []queryTestRecv{chunk("a", 9), chunk("shared", 6)}}
+	b := &queryTestStream{recv: []queryTestRecv{chunk("b", 10), chunk("shared", 6)}}
+	req := &internalpb.RetrieveRequest{
+		Limit: 1, GroupByFieldIds: []int64{100},
+		Aggregates: []*planpb.Aggregate{{Op: planpb.AggregateOp_count, FieldId: 101}},
+	}
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
+		{FieldID: 100, Name: "group", DataType: schemapb.DataType_VarChar},
+		{FieldID: 101, Name: "value", DataType: schemapb.DataType_Int64},
+	}}
+	stream, err := NewReduceStream(req, schema, []ReduceStream{a, b}, 1<<20)
+	require.NoError(t, err)
+	result, err := stream.Recv()
+	require.NoError(t, err)
+	require.Equal(t, int64(31), result.GetAllRetrieveCount())
+	fields := result.GetFieldsData()
+	require.Len(t, fields, 2)
+	keys := fields[0].GetScalars().GetStringData().GetData()
+	values := fields[1].GetScalars().GetLongData().GetData()
+	require.Len(t, keys, 3)
+	require.Len(t, values, 3)
+	got := map[string]int64{}
+	for i, key := range keys {
+		got[key] = values[i]
+	}
+	require.Equal(t, map[string]int64{"a": 9, "b": 10, "shared": 12}, got)
+	_, err = stream.Recv()
+	require.ErrorIs(t, err, io.EOF)
+}
+
 func TestUnOrderedReduceStreamEmptyChildren(t *testing.T) {
 	for _, test := range []struct {
 		name        string

@@ -13,6 +13,11 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+func groupLimitError(groups, limit int64) error {
+	return merr.WrapErrParameterInvalidMsg("GROUP BY produced too many groups (%d). "+
+		"Add filters or increase common.groupBy.maxGroups (current: %d)", groups, limit)
+}
+
 type GroupAggReducer struct {
 	groupByFieldIds []int64
 	aggregates      []*planpb.Aggregate
@@ -358,6 +363,7 @@ func (reducer *GroupAggReducer) mergeValues(ctx context.Context, results []*Part
 
 // GroupAggBuffer retains one grouped accumulation independently of the reducer.
 type GroupAggBuffer struct {
+	stringCounts     *stringCounts
 	reducer          *GroupAggReducer      // Aggregation definitions and group limit for this buffer.
 	hashValsMap      map[uint64]*Bucket    // Accumulated group values and aggregate state by hash.
 	firstFieldData   []*schemapb.FieldData // Empty output column templates from the first partial.
@@ -394,6 +400,19 @@ func (buffer *GroupAggBuffer) Merge(results []*PartialAggregationResult) error {
 	}
 	results = values
 
+	firstFieldData := results[0].GetFieldDatas() //nolint:gosec // empty partials were filtered above
+	outputColumnCount := len(firstFieldData)
+	if buffer.firstFieldData == nil {
+		buffer.firstFieldData = typeutil.PrepareResultFieldData(firstFieldData, 0)
+		if buffer.reducer.useStringCounts(firstFieldData) {
+			buffer.stringCounts = &stringCounts{}
+		}
+	}
+	maxGroupByGroups := paramtable.Get().CommonCfg.GroupByMaxGroups.GetAsInt64()
+	if buffer.stringCounts != nil {
+		return buffer.stringCounts.merge(results, maxGroupByGroups)
+	}
+
 	aggs := make([]AggregateBase, len(buffer.reducer.aggregates))
 	for idx, aggPb := range buffer.reducer.aggregates {
 		agg, err := FromPB(aggPb)
@@ -404,11 +423,6 @@ func (buffer *GroupAggBuffer) Merge(results []*PartialAggregationResult) error {
 	}
 
 	numGroupingKeys := len(buffer.reducer.groupByFieldIds)
-	firstFieldData := results[0].GetFieldDatas() //nolint:gosec // empty partials were filtered above
-	outputColumnCount := len(firstFieldData)
-	if buffer.firstFieldData == nil {
-		buffer.firstFieldData = typeutil.PrepareResultFieldData(firstFieldData, 0)
-	}
 	hashers := make([]FieldAccessor, numGroupingKeys)
 	accumulators := make([]FieldAccessor, len(buffer.reducer.aggregates))
 	for idx, fieldData := range firstFieldData {
@@ -423,7 +437,6 @@ func (buffer *GroupAggBuffer) Merge(results []*PartialAggregationResult) error {
 		}
 	}
 
-	maxGroupByGroups := paramtable.Get().CommonCfg.GroupByMaxGroups.GetAsInt64()
 	for _, result := range results {
 		fieldDatas := result.GetFieldDatas()
 		if outputColumnCount != len(fieldDatas) {
@@ -497,9 +510,7 @@ func (buffer *GroupAggBuffer) Merge(results []*PartialAggregationResult) error {
 				return err
 			}
 			if buffer.totalGroupCount > maxGroupByGroups {
-				return merr.WrapErrParameterInvalidMsg("GROUP BY produced too many groups (%d). "+
-					"Add filters or increase common.groupBy.maxGroups (current: %d)",
-					buffer.totalGroupCount, maxGroupByGroups)
+				return groupLimitError(buffer.totalGroupCount, maxGroupByGroups)
 			}
 		}
 	}
@@ -510,6 +521,9 @@ func (buffer *GroupAggBuffer) Merge(results []*PartialAggregationResult) error {
 func (buffer *GroupAggBuffer) Result() (*PartialAggregationResult, error) {
 	if buffer.firstFieldData == nil {
 		return newPartialAggregationResult(nil, buffer.allRetrieveCount), nil
+	}
+	if buffer.stringCounts != nil {
+		return newPartialAggregationResult(buffer.stringCounts.result(buffer.firstFieldData), buffer.allRetrieveCount), nil
 	}
 	reducedResult := newPartialAggregationResult(nil, buffer.allRetrieveCount)
 	reducedResult.fieldDatas = typeutil.PrepareResultFieldData(buffer.firstFieldData, buffer.totalGroupCount)
