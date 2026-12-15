@@ -1560,6 +1560,7 @@ class TestMilvusClientImportIndependent(TestMilvusClientV2Base):
         self.refresh_load(client, collection_name)
         self._assert_import_rows(client, collection_name, existing)
 
+    @pytest.mark.skip(reason="Re-enable after replacing the --struct-storage-mode option removed in #55109")
     @pytest.mark.parametrize(
         "source_type, storage_version",
         [
