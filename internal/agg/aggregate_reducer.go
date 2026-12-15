@@ -374,7 +374,7 @@ type GroupAggBuffer struct {
 
 // NewBuffer creates a grouped output Buffer for one merge or ReduceStream.
 func (reducer *GroupAggReducer) NewBuffer() *GroupAggBuffer {
-	return &GroupAggBuffer{reducer: reducer, hashValsMap: make(map[uint64]*Bucket)}
+	return &GroupAggBuffer{reducer: reducer}
 }
 
 // Merge accumulates grouped partial results without assembling the output.
@@ -406,6 +406,8 @@ func (buffer *GroupAggBuffer) Merge(results []*PartialAggregationResult) error {
 		buffer.firstFieldData = typeutil.PrepareResultFieldData(firstFieldData, 0)
 		if buffer.reducer.useStringCounts(firstFieldData) {
 			buffer.stringCounts = &stringCounts{}
+		} else {
+			buffer.hashValsMap = make(map[uint64]*Bucket)
 		}
 	}
 	maxGroupByGroups := paramtable.Get().CommonCfg.GroupByMaxGroups.GetAsInt64()

@@ -130,7 +130,7 @@ func (counts *stringCounts) merge(results []*PartialAggregationResult, maxGroups
 // The map in each shard still compares the full key.
 func (counts *stringCounts) partition(inputs []countColumns) {
 	var routes sync.WaitGroup
-	for id := range counts.shards {
+	for id := range min(len(counts.shards), len(inputs)) {
 		routes.Go(func() {
 			for i := id; i < len(inputs); i += len(counts.shards) {
 				cols := &inputs[i]
