@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "folly/coro/BlockingWait.h"
+#include "folly/coro/Collect.h"
 #include "folly/coro/Mutex.h"
 #include "index/IndexCacheConfig.h"
 #include "index/IndexLoadContext.h"
@@ -93,16 +94,20 @@ class SortedBlockTranslator final
             return {};
         cachinglayer::ResourceUsage resident;
         int64_t read_peak = 0, staging_peak = 0, file_peak = 0;
-        for (auto [first, end] : Batches(ids)) {
+        for (const auto& wave : Waves(ids)) {
             int64_t scratch = 0;
             int64_t files = 0;
-            for (size_t id = first; id < end; ++id) {
-                const auto& size = sizes_[id];
-                resident += size.resident;
-                scratch += size.read_scratch;
-                files += size.resident.file_bytes;
-                staging_peak = std::max(staging_peak, size.staging);
+            int64_t staging = 0;
+            for (auto [first, end] : wave) {
+                for (size_t id = first; id < end; ++id) {
+                    const auto& size = sizes_[id];
+                    resident += size.resident;
+                    scratch += size.read_scratch;
+                    files += size.resident.file_bytes;
+                    staging += size.staging;
+                }
             }
+            staging_peak = std::max(staging_peak, staging);
             read_peak = std::max(read_peak, scratch);
             file_peak = std::max(file_peak, files);
         }
@@ -128,23 +133,35 @@ class SortedBlockTranslator final
             co_await folly::coro::co_current_cancellation_token);
         Results result;
         result.reserve(ids.size());
-        // Cache requests for disjoint cells may run concurrently. PackedIndexSource
-        // requires exclusive access, including the sync reader's cancellation state.
-        for (auto [first, end] : Batches(ids)) {
-            auto lock = co_await mutex_.co_scoped_lock();
-            auto task = load_(first, end, &context.ctx);
-            std::unique_ptr<Batch> batch;
-            if (async_) {
-                batch = co_await folly::coro::co_withExecutor(
-                    storage::ResolveLoadExecutor(
-                        {}, &context.ctx, ResolveLoadPriority(&context.ctx)),
-                    std::move(task));
-            } else {
-                batch = co_await std::move(task);
-            }
+        auto append = [&](size_t first,
+                          size_t end,
+                          std::unique_ptr<Batch> batch) {
             AssertInfo(batch->size() == end - first, "incomplete sorted batch");
             for (size_t id = first; id < end; ++id) {
                 result.emplace_back(id, std::move((*batch)[id - first]));
+            }
+        };
+        for (const auto& wave : Waves(ids)) {
+            if (!async_) {
+                // The sync reader temporarily installs its load context.
+                auto lock = co_await mutex_.co_scoped_lock();
+                const auto [first, end] = wave.front();
+                append(first, end, co_await load_(first, end, &context.ctx));
+                continue;
+            }
+            // Async reads use disjoint destinations and share the caller token.
+            // Drain a whole wave before releasing its staging memory or throwing.
+            std::vector<folly::coro::Task<std::unique_ptr<Batch>>> tasks;
+            tasks.reserve(wave.size());
+            for (auto [first, end] : wave) {
+                tasks.emplace_back(load_(first, end, &context.ctx));
+            }
+            auto batches = co_await folly::coro::co_withExecutor(
+                storage::ResolveLoadExecutor(
+                    {}, &context.ctx, ResolveLoadPriority(&context.ctx)),
+                folly::coro::collectAllRange(std::move(tasks)));
+            for (size_t i = 0; i < wave.size(); ++i) {
+                append(wave[i].first, wave[i].second, std::move(batches[i]));
             }
         }
         co_return result;
@@ -154,11 +171,13 @@ class SortedBlockTranslator final
     // CacheSlot supplies an unordered set. Bound staging descriptors even
     // when the caller selects very small row blocks. Encrypted entries keep
     // their independently authenticated stream slices.
-    std::vector<std::pair<size_t, size_t>>
-    Batches(std::vector<cachinglayer::cid_t> ids) const {
+    using Wave = std::vector<std::pair<size_t, size_t>>;
+    std::vector<Wave>
+    Waves(std::vector<cachinglayer::cid_t> ids) const {
         constexpr size_t kMaxMappedBlocks = 64;
         std::sort(ids.begin(), ids.end());
-        std::vector<std::pair<size_t, size_t>> batches;
+        const size_t width = async_ ? sort_format::kMaxConcurrentBatches : 1;
+        std::vector<Wave> waves;
         for (size_t i = 0; i < ids.size();) {
             const size_t first = ids[i++];
             const auto& size = sizes_.at(first);
@@ -173,9 +192,12 @@ class SortedBlockTranslator final
                 ++end;
                 ++i;
             }
-            batches.emplace_back(first, end);
+            if (waves.empty() || waves.back().size() == width) {
+                waves.emplace_back().reserve(width);
+            }
+            waves.back().emplace_back(first, end);
         }
-        return batches;
+        return waves;
     }
 
     IndexCacheConfig cache_;

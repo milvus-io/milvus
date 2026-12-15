@@ -277,7 +277,7 @@ TEST_F(ScalarBuildSessionTest, SortedWireVersionSelectsPackedLayout) {
             AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex), &metadata);
         ASSERT_NE(reader, nullptr);
         if (version == 6) {
-            EXPECT_EQ(metadata.at("sort_block_version"), 2);
+            EXPECT_EQ(metadata.at("sort_block_version"), 1);
             EXPECT_EQ(metadata.at("sort_blocks").size(), 5);
         } else {
             EXPECT_FALSE(metadata.contains("sort_blocks"));

@@ -45,8 +45,12 @@ class BlockedSortedReader final
     using Blocks = std::vector<SortedRowBlock<T>>;
     BlockedSortedReader(std::shared_ptr<const Blocks> blocks,
                         IndexMetadata metadata,
-                        OpContext* ctx)
-        : blocks_(std::move(blocks)), metadata_(metadata), ctx_(ctx) {
+                        OpContext* ctx,
+                        size_t pin_budget)
+        : blocks_(std::move(blocks)),
+          metadata_(metadata),
+          ctx_(ctx),
+          pin_budget_(pin_budget) {
     }
 
     ReaderCaps
@@ -163,8 +167,7 @@ class BlockedSortedReader final
             while (i < count) {
                 const auto id = BlockFor(rows[i]);
                 const auto& block = (*blocks_)[id];
-                if (!ids.empty() &&
-                    bytes + block.bytes > sort_format::kReadBatchBytes) {
+                if (!ids.empty() && bytes + block.bytes > pin_budget_) {
                     break;
                 }
                 bytes += block.bytes;
@@ -283,8 +286,7 @@ class BlockedSortedReader final
                 const bool mixed =
                     block.valid_count && block.valid_count != block.count;
                 if (selected || (valid_on_skip && mixed)) {
-                    if (!ids.empty() &&
-                        bytes + block.bytes > sort_format::kReadBatchBytes) {
+                    if (!ids.empty() && bytes + block.bytes > pin_budget_) {
                         break;
                     }
                     ids.push_back(id);
@@ -319,15 +321,18 @@ class BlockedSortedReader final
     std::shared_ptr<const Blocks> blocks_;
     IndexMetadata metadata_;
     OpContext* ctx_;
+    size_t pin_budget_;
 };
 
 template <typename T>
 class BlockedSortedIndex final : public IIndex {
  public:
     using Blocks = typename BlockedSortedReader<T>::Blocks;
-    BlockedSortedIndex(Blocks blocks, IndexMetadata metadata)
+    BlockedSortedIndex(Blocks blocks, IndexMetadata metadata, bool async)
         : blocks_(std::make_shared<const Blocks>(std::move(blocks))),
-          metadata_(metadata) {
+          metadata_(metadata),
+          pin_budget_(sort_format::kReadBatchBytes *
+                      (async ? sort_format::kMaxConcurrentBatches : 1)) {
     }
     IndexMetadata
     Metadata() const override {
@@ -336,7 +341,7 @@ class BlockedSortedIndex final : public IIndex {
     IIndexReaderBasePtr
     CreateReader(OpContext* ctx) const override {
         return std::make_unique<BlockedSortedReader<T>>(
-            blocks_, metadata_, ctx);
+            blocks_, metadata_, ctx, pin_budget_);
     }
     void
     CancelWarmup() const override {
@@ -346,6 +351,7 @@ class BlockedSortedIndex final : public IIndex {
  private:
     std::shared_ptr<const Blocks> blocks_;
     IndexMetadata metadata_;
+    size_t pin_budget_;
 };
 
 }  // namespace milvus::index

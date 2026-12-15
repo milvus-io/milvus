@@ -28,13 +28,13 @@
 
 namespace milvus::index::sort_format {
 
-// Engine 6 selects row-blocked STL_SORT within the existing V3 container.
-inline constexpr int32_t kBlockedEngineVersion = 6;
-inline constexpr uint32_t kFixedRowsVersion = 1;
-inline constexpr uint32_t kBlockedFormatVersion = 2;
+// Engine 6 and later select row-blocked STL_SORT within the existing V3 container.
+inline constexpr int32_t kMinBlockedEngineVersion = 6;
+inline constexpr uint32_t kBlockedFormatVersion = 1;
 inline constexpr std::string_view kStartRow = "start_row";
 inline constexpr size_t kDefaultBlockBytes = 8ULL << 20;
 inline constexpr size_t kReadBatchBytes = 8ULL << 20;
+inline constexpr size_t kMaxConcurrentBatches = 4;
 inline constexpr size_t kRowsPerBlock = 16384;
 inline constexpr std::string_view kBlockVersion = "sort_block_version";
 inline constexpr std::string_view kBlocks = "sort_blocks";
@@ -96,7 +96,7 @@ EngineVersion(const nlohmann::json& params) {
         ThrowInfo(
             DataFormatBroken, "invalid sorted engine version {}", it->dump());
     }
-    if (version > kBlockedEngineVersion) {
+    if (version > INT32_MAX) {
         ThrowInfo(Unsupported, "unsupported sorted engine version {}", version);
     }
     return static_cast<int32_t>(version);

@@ -651,10 +651,13 @@ ParseBlockPolicy(const BuildParams& config) {
     uint32_t limit = 0;
     const auto end = text.data() + text.size();
     const auto parsed = std::from_chars(text.data(), end, limit);
-    if (parsed.ec != std::errc{} || parsed.ptr != end || !limit ||
+    const uint32_t minimum = by_rows ? 1024 : 64 * 1024;
+    if (parsed.ec != std::errc{} || parsed.ptr != end || limit < minimum ||
         limit > INT32_MAX) {
-        ThrowInfo(
-            InvalidParameter, "{} must be an integer in [1, 2147483647]", key);
+        ThrowInfo(InvalidParameter,
+                  "{} must be an integer in [{}, 2147483647]",
+                  key,
+                  minimum);
     }
     return {by_rows, limit};
 }
@@ -795,8 +798,8 @@ class BlockedSortedBuilder final
 template <typename T, typename Builder>
 std::unique_ptr<IArtifactBuilder<ScalarBuildInput<T>>>
 MakeSortedBuilder(const BuildParams& config, SortedBuildParams params) {
-    if (sort_format::EngineVersion(config) ==
-        sort_format::kBlockedEngineVersion) {
+    if (sort_format::EngineVersion(config) >=
+        sort_format::kMinBlockedEngineVersion) {
         return std::make_unique<BlockedSortedBuilder<T, Builder>>(
             params, ParseBlockPolicy(config));
     }

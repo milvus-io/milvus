@@ -8,7 +8,7 @@
 
 ## Summary
 
-Scalar engine version 6 writes STL_SORT as a sequence of independently
+Starting with scalar engine version 6, Milvus writes STL_SORT as a sequence of independently
 loadable blocks inside one packed V3 artifact. A reverse lookup can address a
 single block by row offset. An equality or range predicate can skip blocks
 whose key bounds exclude every match.
@@ -38,10 +38,11 @@ chooses its sorted child. Existing index definitions use the size policy.
 | Parameter | Values | Default |
 | --- | --- | --- |
 | `sort_block_strategy` | `size` or `rows` | `size`, or `rows` if only a row limit is supplied |
-| `sort_block_bytes` | Positive integer target in bytes for `size` | 8,388,608 (8 MiB) |
-| `sort_block_rows` | Positive integer coordinate limit for `rows` | 16,384 |
+| `sort_block_bytes` | 65,536 to 2,147,483,647 bytes for `size` | 8,388,608 (8 MiB) |
+| `sort_block_rows` | 1,024 to 2,147,483,647 coordinates for `rows` | 16,384 |
 
-Limits must fit in a signed 32-bit integer. Specify at most one limit and
+The lower bounds limit directory and cache overhead from tiny blocks.
+Specify at most one integer limit and
 match it to the selected strategy. For example, the following index definitions
 select 2 MiB blocks and 32,768-row blocks respectively.
 
@@ -79,7 +80,7 @@ its local coordinates at zero.
 | `sort_<id>_valid_bitset` | Coordinate validity, including the distinction between an empty array and NULL. |
 | `__meta__` | Layout version, value type, coordinate count, nested flag and ordered `sort_blocks` directory. |
 
-Each layout-v2 directory record stores `start_row` and `num_rows` in the
+Each directory record stores `start_row` and `num_rows` in the
 coordinate domain, child metadata, valid coordinate count and optional key
 bounds. The loader verifies consecutive coverage from zero through the total
 count. Lookup uses binary search on the validated starts. String bounds use byte arrays. Bounds are
@@ -103,12 +104,19 @@ An existing cell serves both forward and reverse access.
 | String patterns | Visit each block with valid coordinates. Prefix narrowing operates on the dictionary inside the block. |
 | JSON path existence | Block zero owns the projection-wide existence bitmap and reads the missing-path sidecar when present. Other blocks evaluate ordinary value predicates independently. |
 
-The reader selects candidate cells before pinning them in batches targeting
-8 MiB. The translator orders the missing cell IDs and groups consecutive
-misses, including during warmup. A batch always admits at least one cell.
-For mmap, each batch stages at most 64 blocks to bound open file descriptors.
-Pins are released after each batch. Requests sharing the packed source take
-turns because the synchronous load context is mutable.
+The reader pins candidate cells in windows targeting 8 MiB for sync reads
+and 32 MiB for async reads. It releases each window after processing it.
+The translator sorts missing cell IDs and combines consecutive misses
+into batches targeting 8 MiB, including during warmup. A batch always
+admits at least one cell. Each mmap batch stages at most 64 blocks.
+
+A sync reader serializes batches while its load context is installed.
+Each async cache request runs up to four batches concurrently, subject
+to storage admission. They share the immutable directory and use disjoint
+destinations. The translator waits for all issued batches in the group
+before starting the next group or reporting an error. Resource estimates
+sum the scratch and staging needs within a group and reserve the peak
+across groups.
 
 The packed reader sorts selected entries by physical offset. It reads each
 contiguous byte range once and verifies each entry's CRC before publishing
@@ -142,13 +150,15 @@ The target selects the writer. The scalar index warmup policy independently
 selects synchronous loading or loading on demand.
 
 Versions 0–5 retain their existing writers and readers, including historical
-indexes without a reported engine version. Version 6 requires a packed V3
-source. Writers emit `sort_block_version=2`. Readers also accept layout 1
-with implicit 16,384-coordinate starts and validate its fixed block counts.
-Earlier experimental v6 readers only understand layout 1. Upgrade those
-readers before enabling layout 2 builds. Existing segments can be rebuilt through
-the usual index rebuild workflow. Before downgrading all readers to version 5
-or earlier, rebuild v6 artifacts at a supported engine version.
+indexes without a reported engine version. The STL_SORT family selects
+the blocked format for engine versions starting at 6. It requires a packed
+V3 source, `sort_block_version=1` and explicit starts. A later global
+engine version can retain this layout. Unknown layouts fail at open.
+This change leaves the cluster's advertised maximum at 6.
+
+Rebuild artifacts made by earlier development revisions of this PR that
+used implicit starts or layout 2. Before downgrading all readers to version
+5 or earlier, rebuild v6 artifacts at a supported engine version.
 
 ## Test Plan
 
@@ -163,64 +173,69 @@ or earlier, rebuild v6 artifacts at a supported engine version.
   first use with synchronous and asynchronous readers in heap and mmap modes.
 - Exercise legacy reads, incompatible engine/layout combinations, malformed
   directories and DataCoord negotiation when a QueryNode omits Maximum.
-- Cluster-level follow-up covers a live rolling upgrade and cold reads on
-  clustered keys.
+- Hold the first async payload completion until a second request starts.
+  Check peak reservations across five batches and retry after a CRC failure
+  in one of two concurrent batches.
+- Cluster-level follow-up covers a live rolling upgrade.
 
-### Performance on shuffled keys
+### MinIO measurements
 
-These baseline measurements used the original fixed-row layout and
-per-entry reads at commit `848388dc17`. The workload predates layout 2 and
-range coalescing.
+A native macOS arm64 benchmark wrote one packed artifact per configuration
+through the V3 direct writer to a local Docker MinIO server. It reopened
+the object through the Milvus storage filesystem and async packed reader
+in heap mode for each operation. The input was a shuffled permutation of
+10 million non-null INT64 values (seed 56764). Gather used the same list
+of random row offsets in callback order for both versions. Each trial
+checked the values or match count.
 
-A Linux MiniCluster run using `milvus-dev-cli go-integration` loaded a
-collection with one sealed segment, 1,000,000 rows, a two-dimensional FLAT
-vector index, and an INT64 STL_SORT index. The keys were a permutation of
-0 through 999,999 (seed 56764). Each range counted 100 adjacent key values.
-The test checked the loaded segment's row count, its persisted scalar index
-version and files, and every query result.
+The table gives medians of five trials. Cold queries start after opening
+the directory with warmup disabled and a fresh index cache. Sync warmup
+measures opening and populating the index after opening the file handle.
+That row includes metadata reads. Other rows count only query payload.
+Reads are positional stream calls. HTTP retries and server-side cache
+behavior were not instrumented.
 
-For each configuration, the test released the collection and waited for the
-QueryNode to release it between loads. The table gives the median of five
-reloads after one initial load. Load time runs from the LoadCollection RPC
-to 100% loading progress, polled every 10 ms. The first range runs immediately
-after checking segment metadata. The repeated range uses the same predicate.
-Eviction was disabled. Cold refers to the QueryNode index cache. OS and
-object store caches followed their normal policies.
+| Operation | v5 ms | v6 ms | v5 reads | v6 reads | v5 bytes | v6 bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Gather 1 | 728.54 | 25.86 | 14 | 1 | 201,250,000 | 8,312,132 |
+| Gather 10 | 754.72 | 280.74 | 14 | 9 | 201,250,000 | 75,420,964 |
+| Gather 100 | 777.03 | 744.15 | 14 | 24 | 201,250,000 | 201,250,024 |
+| Full range | 796.52 | 764.68 | 14 | 24 | 201,250,000 | 201,250,024 |
+| Equality | 739.69 | 858.68 | 14 | 24 | 201,250,000 | 201,250,024 |
+| IN (3 keys) | 773.77 | 783.65 | 14 | 24 | 201,250,000 | 201,250,024 |
+| IS NULL | 749.25 | 0.10 | 14 | 0 | 201,250,000 | 0 |
+| Sync warmup | 760.56 | 805.69 | 17 | 27 | 201,315,607 | 201,318,602 |
 
-| Warmup | Engine | Collection reload (ms) | First range (ms) | Repeated range (ms) |
-| --- | ---: | ---: | ---: | ---: |
-| sync | 5 | 96.66 | 2.47 | 1.87 |
-| sync | 6 | 226.05 | 2.57 | 1.95 |
-| disable | 5 | 76.84 | 24.18 | 2.49 |
-| disable | 6 | 67.51 | 116.22 | 3.16 |
+One selected row landed in the shorter final block. At 100 offsets the
+sample touched every block. Shuffling also made all 24 bounds overlap
+the equality and IN queries. Sorted input reduced the same predicates
+to one and three v6 reads respectively in two additional trials.
+Synchronous warmup left zero payload reads for the first full range in
+both versions. The higher read counts and slower equality and warmup
+times on shuffled keys remain costs of the default policy.
 
-The initial synchronous loads took 4.14 s (v5) and 4.25 s (v6). Across the
-five reloads, v6 took 2.34× as long with synchronous warmup. With warmup
-disabled, the first range took 4.81× as long. These measurements cover one
-segment size, key distribution and deployment.
+With 50 million shuffled values, the v5 reader fetched 1,006,250,000
+bytes in 61 calls for each query. Across three trials the v6 reader
+requested 8,388,604 bytes for one offset, 75,497,436 bytes for ten and
+570,042,704 bytes for 100, in 1, 9 and 68 calls respectively. A full
+range required 120 calls and 1,006,250,112 bytes. The larger run
+overlapped local compilation, so only I/O counts are compared here.
 
-A separate Linux C++ run counted reads at the packed input stream. The cold
-range requested 20,125,000 payload bytes in both versions. It issued three
-reads for v5 and 186 for v6 (three entries in each of 62 blocks). Synchronous warmup
-moved these reads into the load phase. The updated reader combines adjacent requested entries.
+The block target also affects sparse access. With one million shuffled
+values and the same seed, these were the cold payloads for five trials
+per target. Consecutive blocks can share a read during a full scan.
 
-A separate local macOS run used the direct V3 writer and a counting
-`RemoteInputStream` over a local file with one million shuffled INT64 values.
-For each policy, both sync and async readers ran eight times with each warmup
-setting. With warmup off, the cold range returned 100 matches and requested
-the following payloads. With synchronous warmup the same reads occurred at
-load time and the query made zero additional reads.
-
-| Layout | Blocks | Payload reads | Payload bytes |
+| v6 target | Gather 10 reads | Gather 10 bytes | Full range reads |
 | --- | ---: | ---: | ---: |
-| v5 | 1 | 3 | 20,125,000 |
-| v6 layout 2, 16,384 rows | 62 | 3 | 20,125,000 |
-| v6 layout 2, 8 MiB | 3 | 3 | 20,125,008 |
+| 1 MiB | 4 | 6,291,360 | 3 |
+| 4 MiB | 3 | 15,930,728 | 3 |
+| 8 MiB | 3 | 20,125,008 | 3 |
+| 16 MiB | 2 | 20,125,008 | 2 |
 
-The size policy placed 416,825, 416,825 and 166,350 coordinates in the three
-blocks. Rounding each validity bitmap up to a whole word accounts for the
-extra eight bytes. These are packed stream counts. S3 HTTP request counts
-and updated cluster latency still require separate measurements.
+These results describe the native reader on a loopback connection.
+A production S3 deployment and collection-level reloads need separate
+measurements. The earlier MiniCluster results for the experimental
+fixed-row writer predate coalescing and concurrent batches.
 
 ## Rejected Alternatives
 

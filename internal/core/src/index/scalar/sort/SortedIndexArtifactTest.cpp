@@ -17,11 +17,13 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <future>
 #include <initializer_list>
 #include <numeric>
+#include <optional>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -29,6 +31,7 @@
 #include "index/contracts/query/INullReader.h"
 #include "index/contracts/query/IScalarPredicateReader.h"
 #include "index/Meta.h"
+#include "index/scalar/sort/SortedBlockTranslator.h"
 #include "index/scalar/sort/SortedIndexArtifact.h"
 #include "index/scalar/sort/SortedIndexFormat.h"
 #include "index/test_utils/ArtifactTestUtils.h"
@@ -44,6 +47,7 @@
 #include "index/scalar/sort/SortedIndexLoader.h"
 #include "index/test_utils/LoaderTestAccess.h"
 #include "folly/coro/BlockingWait.h"
+#include "folly/futures/SharedPromise.h"
 #include "storage/artifact/LocalDirectory.h"
 
 namespace milvus::index::test {
@@ -186,6 +190,8 @@ class CountingSortedStream final : public storage::RemoteInputStream {
     using RemoteInputStream::RemoteInputStream;
     std::atomic<size_t> calls{0};
     std::atomic<size_t> bytes{0};
+    // Optional gate for the first pair of payload reads after open.
+    std::optional<folly::SharedPromise<folly::Unit>> pending;
 
     size_t
     ReadAt(void* dest, size_t off, size_t n) override {
@@ -195,8 +201,17 @@ class CountingSortedStream final : public storage::RemoteInputStream {
     }
     folly::SemiFuture<size_t>
     ReadAtAsync(void* dest, size_t off, size_t n) override {
-        ++calls;
         bytes += n;
+        const auto call = ++calls;
+        if (pending && call == 1) {
+            const auto first_bytes = RemoteInputStream::ReadAt(dest, off, n);
+            return pending->getSemiFuture()
+                .within(std::chrono::seconds(5))
+                .deferValue([first_bytes](folly::Unit) { return first_bytes; });
+        }
+        if (pending && call == 2) {
+            pending->setValue(folly::unit);
+        }
         return RemoteInputStream::ReadAtAsync(dest, off, n);
     }
 };
@@ -245,6 +260,25 @@ OpenSortedRows(std::shared_ptr<arrow::Buffer> buffer,
     return OpenSortedStream(input, std::move(params), async, mmap);
 }
 
+TEST(SortedIndexArtifactTest, BlockedEstimatesConcurrentBatches) {
+    using Translator = SortedBlockTranslator<int64_t>;
+    auto cache = TestIndexCacheConfig();
+    cache.meta.loading_overhead_config.emplace();
+    // Five full batches. The last one is alone in the second async wave.
+    std::vector<Translator::Size> sizes(
+        5, {sort_format::kReadBatchBytes, {11, 20}, 100});
+    sizes.front().staging = 13;
+    for (bool async : {false, true}) {
+        Translator translator(cache, sizes, async, {});
+        const auto usage = translator.estimated_loading_usage({4, 1, 3, 2, 0});
+        EXPECT_EQ(usage.resident, (cachinglayer::ResourceUsage{55, 100}));
+        EXPECT_EQ(usage.private_overhead,
+                  (cachinglayer::ResourceUsage{13, async ? 80 : 20}));
+        EXPECT_EQ(usage.shared_overhead,
+                  (cachinglayer::ResourceUsage{async ? 400 : 100, 0}));
+    }
+}
+
 TEST(SortedIndexArtifactTest, BlockedDefaultBudgetAndVariableCoordinates) {
     constexpr size_t rows = 420000;
     auto params = ScalarReaderBackends()
@@ -267,7 +301,7 @@ TEST(SortedIndexArtifactTest, BlockedDefaultBudgetAndVariableCoordinates) {
     }
     EXPECT_LE(bytes, 8ULL << 20);
     EXPECT_GT(bytes + 20, 8ULL << 20);
-    params["sort_block_rows"] = "2";  // Read using persisted boundaries.
+    params["sort_block_rows"] = "1024";  // Read using persisted boundaries.
     auto reader = OpenSortedRows(MakePackedArtifactBuffer(artifact), params)
                       ->CreateReader(nullptr);
     const auto& lookup = dynamic_cast<IScalarValueReader<int64_t>&>(*reader);
@@ -279,18 +313,64 @@ TEST(SortedIndexArtifactTest, BlockedDefaultBudgetAndVariableCoordinates) {
     });
 }
 
+TEST(SortedIndexArtifactTest, BlockedParallelReadsDrainAndRetry) {
+    constexpr size_t rows = 420000;
+    auto params = ScalarReaderBackends()
+                      .Get<int64_t>("SortedInt64")
+                      .LoadParams({.row_count = rows});
+    params[SCALAR_INDEX_ENGINE_VERSION] = 6;
+    std::vector<int64_t> values(rows);
+    std::iota(values.begin(), values.end(), 0);
+    ScalarTestData<int64_t> data(std::move(values));
+    data.batch_sizes = {120003, 299997};
+    auto artifact = BuildRows(data, 6, params);
+    // Neither read may depend on completion of the other. A serial reader
+    // times out instead of hanging the suite.
+    auto input = std::make_shared<CountingSortedStream>(
+        std::make_shared<arrow::io::BufferReader>(
+            MakePackedArtifactBuffer(artifact)));
+    auto parallel =
+        OpenSortedStream(input, params, true, false)->CreateReader(nullptr);
+    input->calls = 0;
+    input->pending.emplace();
+    auto& predicate = dynamic_cast<IScalarPredicateReader<int64_t>&>(*parallel);
+    EXPECT_EQ(predicate.Range(0, true, rows - 1, true).count(), rows);
+    EXPECT_EQ(input->calls.load(), 2);
+
+    // A failed read in a multi-batch request must leave the slot retryable.
+    auto packed = MakePackedArtifactBuffer(artifact);
+    auto stream = std::make_shared<storage::RemoteInputStream>(
+        std::make_shared<arrow::io::BufferReader>(packed));
+    auto directory = storage::IndexEntryReader::Open(stream, stream->Size());
+    const auto& entry = directory->Directory().At(
+        sort_format::BlockEntry(1, sort_format::kIndexData));
+    auto& byte =
+        packed->mutable_data()[std::get<storage::PlainEntrySource>(entry.source)
+                                   .remote_offset];
+    auto retry =
+        OpenSortedRows(packed, params, true, true)->CreateReader(nullptr);
+    const auto& broad = dynamic_cast<IScalarPredicateReader<int64_t>&>(*retry);
+    byte ^= 1;
+    ExpectSegcoreError(DataFormatBroken,
+                       [&] { (void)broad.Range(0, true, rows - 1, true); });
+    byte ^= 1;
+    EXPECT_EQ(broad.Range(0, true, rows - 1, true).count(), rows);
+}
+
 TEST(SortedIndexArtifactTest, BlockedSizesCountDictionaryAndKeepOversizeRows) {
     auto params = ScalarReaderBackends()
                       .Get<std::string_view>("SortedVarchar")
                       .LoadParams({.row_count = 5});
     params[SCALAR_INDEX_ENGINE_VERSION] = 6;
-    params["sort_block_bytes"] = "46";
-    ScalarTestData<std::string_view> data(
-        std::vector<std::string>{"x", "x", std::string(120, 'a'), "b", "c"});
+    params["sort_block_bytes"] = "65536";
+    // The dictionary header, offsets, postings and bitmap add 45 bytes.
+    const std::string repeated(65536 - 45, 'x');
+    ScalarTestData<std::string_view> data(std::vector<std::string>{
+        repeated, repeated, std::string(66000, 'a'), "b", "c"});
     data.batch_sizes = {1, 2, 2};
     auto artifact = BuildRows(data, 6, params);
     const auto& blocks = artifact.metadata.at("sort_blocks");
-    ASSERT_EQ(blocks.size(), 4);
+    ASSERT_EQ(blocks.size(), 3);
     EXPECT_EQ(blocks[0]["num_rows"], 2);
     EXPECT_EQ(blocks[1]["num_rows"], 1);
     EXPECT_EQ(blocks[2]["start_row"], 3);
@@ -298,12 +378,12 @@ TEST(SortedIndexArtifactTest, BlockedSizesCountDictionaryAndKeepOversizeRows) {
                       ->CreateReader(nullptr);
     const auto& lookup =
         dynamic_cast<IScalarValueReader<std::string_view>&>(*reader);
-    EXPECT_EQ(lookup.Lookup(2), std::string(120, 'a'));
+    EXPECT_EQ(lookup.Lookup(2), std::string(66000, 'a'));
     EXPECT_EQ(lookup.Lookup(4), "c");
 }
 
 TEST(SortedIndexArtifactTest, BlockedSizePreservesWholeArrayAndEmptyRows) {
-    const std::vector<int64_t> values{1, 2, 2, 3};
+    const std::vector<int64_t> values(4096, 2);
     const auto row =
         OwnedArrayValue::FromFixed<int64_t>(DataType::INT64, values);
     const auto empty = OwnedArrayValue::FromFixed<int64_t>(DataType::INT64, {});
@@ -314,7 +394,7 @@ TEST(SortedIndexArtifactTest, BlockedSizePreservesWholeArrayAndEmptyRows) {
                       .Get<ArrayView>("SortedInt64Array")
                       .LoadParams({.row_count = 4});
     params[SCALAR_INDEX_ENGINE_VERSION] = 6;
-    params["sort_block_bytes"] = "32";
+    params["sort_block_bytes"] = "65536";
     const auto artifact = BuildRows(data, 6, params);
     const auto& blocks = artifact.metadata.at("sort_blocks");
     ASSERT_EQ(blocks.size(), 3);
@@ -336,11 +416,14 @@ TEST(SortedIndexArtifactTest, BlockedRejectsInvalidBuildConfig) {
     for (const Config& bad : std::vector<Config>{
              {{"sort_block_strategy", "unknown"}},
              {{"sort_block_rows", 0}},
+             {{"sort_block_rows", 1023}},
+             {{"sort_block_bytes", "65535"}},
              {{"sort_block_rows", "2x"}},
              {{"sort_block_bytes", -1}},
              {{"sort_block_bytes", "2147483648"}},
-             {{"sort_block_rows", "2"}, {"sort_block_bytes", "10"}},
-             {{"sort_block_strategy", "rows"}, {"sort_block_bytes", "10"}}}) {
+             {{"sort_block_rows", "1024"}, {"sort_block_bytes", "65536"}},
+             {{"sort_block_strategy", "rows"},
+              {"sort_block_bytes", "65536"}}}) {
         ExpectSegcoreError(InvalidParameter, [&] { BuildRows(data, 6, bad); });
     }
 }
@@ -348,15 +431,17 @@ TEST(SortedIndexArtifactTest, BlockedRejectsInvalidBuildConfig) {
 TEST(SortedIndexArtifactTest, BlockedReadCombinesOnlyAdjacentMisses) {
     auto params = ScalarReaderBackends()
                       .Get<int64_t>("SortedInt64")
-                      .LoadParams({.row_count = 12});
+                      .LoadParams({.row_count = 4096});
     params[SCALAR_INDEX_ENGINE_VERSION] = 6;
     params["sort_block_strategy"] = "rows";
-    params["sort_block_rows"] = "3";
-    ScalarTestData<int64_t> data({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11});
+    params["sort_block_rows"] = "1024";
+    std::vector<int64_t> values(4096);
+    std::iota(values.begin(), values.end(), 0);
+    ScalarTestData<int64_t> data(std::move(values));
     auto artifact = BuildRows(data, 6, params);
     ASSERT_EQ(artifact.metadata.at("sort_blocks").size(), 4);
     auto packed = MakePackedArtifactBuffer(artifact);
-    constexpr size_t block_bytes = 3 * 20 + 8;
+    constexpr size_t block_bytes = 1024 * 20 + 128;
     for (bool async : {false, true}) {
         for (bool mmap : {false, true}) {
             for (bool warmup : {false, true}) {
@@ -372,15 +457,15 @@ TEST(SortedIndexArtifactTest, BlockedReadCombinesOnlyAdjacentMisses) {
                     dynamic_cast<IScalarPredicateReader<int64_t>&>(*reader);
                 input->calls = 0;
                 input->bytes = 0;
-                EXPECT_EQ(lookup.Lookup(4), 4);
+                EXPECT_EQ(lookup.Lookup(1025), 1025);
                 EXPECT_EQ(input->calls.load(), warmup ? 0 : 1);
                 EXPECT_EQ(input->bytes.load(), warmup ? 0 : block_bytes);
                 input->calls = 0;
                 input->bytes = 0;
-                EXPECT_EQ(predicate.Range(0, true, 11, true).count(), 12);
+                EXPECT_EQ(predicate.Range(0, true, 4095, true).count(), 4096);
                 EXPECT_EQ(input->calls.load(), warmup ? 0 : 2);
                 EXPECT_EQ(input->bytes.load(), warmup ? 0 : 3 * block_bytes);
-                EXPECT_EQ(lookup.Lookup(10), 10);
+                EXPECT_EQ(lookup.Lookup(3073), 3073);
                 EXPECT_EQ(input->calls.load(), warmup ? 0 : 2);
             }
             auto input = std::make_shared<CountingSortedStream>(
@@ -389,7 +474,7 @@ TEST(SortedIndexArtifactTest, BlockedReadCombinesOnlyAdjacentMisses) {
                               ->CreateReader(nullptr);
             auto& lookup = dynamic_cast<IScalarValueReader<int64_t>&>(*reader);
             input->calls = 0;
-            const int64_t rows[] = {9, 1, 4, 7, 4};
+            const int64_t rows[] = {3072, 1, 1025, 2049, 1025};
             lookup.Gather(
                 rows, 5, [&](int64_t i, const int64_t* v, bool valid) {
                     ASSERT_TRUE(valid);
@@ -408,7 +493,7 @@ TEST(SortedIndexArtifactTest, BlockedVersionIsNegotiatedAndValidatedAtOpen) {
     auto current = BuildRows(data, 6, params);
     EXPECT_FALSE(
         old.metadata.contains(std::string(sort_format::kBlockVersion)));
-    ASSERT_EQ(current.metadata.at(std::string(sort_format::kBlockVersion)), 2);
+    ASSERT_EQ(current.metadata.at(std::string(sort_format::kBlockVersion)), 1);
     params[SCALAR_INDEX_ENGINE_VERSION] = "5";
     EXPECT_TRUE(OpenSortedRows(MakePackedArtifactBuffer(old), params));
     ExpectSegcoreError(DataFormatBroken, [&] {
@@ -430,18 +515,26 @@ TEST(SortedIndexArtifactTest, BlockedVersionIsNegotiatedAndValidatedAtOpen) {
     ExpectSegcoreError(DataFormatBroken, [&] {
         OpenSortedRows(MakePackedArtifactBuffer(incompatible), params);
     });
-    auto legacy = current;
-    legacy.metadata["sort_block_version"] = 1;
-    legacy.metadata["sort_blocks"][0].erase("start_row");
-    EXPECT_TRUE(OpenSortedRows(MakePackedArtifactBuffer(legacy), params));
-    current.metadata[std::string(sort_format::kBlockVersion)] = 3;
+    incompatible = current;
+    incompatible.metadata["sort_blocks"][0].erase("start_row");
+    ExpectSegcoreError(DataFormatBroken, [&] {
+        OpenSortedRows(MakePackedArtifactBuffer(incompatible), params);
+    });
+    // A later global engine can keep this family's layout unchanged.
+    params[SCALAR_INDEX_ENGINE_VERSION] = "7";
+    auto future = BuildRows(data, 7, params);
+    ASSERT_EQ(future.metadata.at("sort_block_version"), 1);
+    EXPECT_TRUE(OpenSortedRows(MakePackedArtifactBuffer(future), params));
+    ExpectSegcoreError(DataFormatBroken, [&] {
+        OpenSortedRows(MakePackedArtifactBuffer(old), params);
+    });
+    future.metadata["sort_block_version"] = 2;
+    ExpectSegcoreError(Unsupported, [&] {
+        OpenSortedRows(MakePackedArtifactBuffer(future), params);
+    });
+    params[SCALAR_INDEX_ENGINE_VERSION] = "2147483648";
     ExpectSegcoreError(Unsupported, [&] {
         OpenSortedRows(MakePackedArtifactBuffer(current), params);
-    });
-    params[SCALAR_INDEX_ENGINE_VERSION] = "7";
-    ExpectSegcoreError(Unsupported, [&] { BuildRows(data, 7, params); });
-    ExpectSegcoreError(Unsupported, [&] {
-        OpenSortedRows(MakePackedArtifactBuffer(old), params);
     });
     params[SCALAR_INDEX_ENGINE_VERSION] = "6x";
     ExpectSegcoreError(DataFormatBroken, [&] {
@@ -462,11 +555,6 @@ TEST(SortedIndexArtifactTest, BlockedPredicatesAndLookupSkipUnrelatedPayload) {
     data.batch_sizes = {
         10, sort_format::kRowsPerBlock, rows - sort_format::kRowsPerBlock - 10};
     auto persisted = BuildRows(data, 6, params);
-    // Exercise a real multi-block v1 directory with implicit starts.
-    persisted.metadata["sort_block_version"] = 1;
-    for (auto& block : persisted.metadata["sort_blocks"]) {
-        block.erase("start_row");
-    }
     auto buffer = MakePackedArtifactBuffer(persisted);
     auto input = std::make_shared<storage::RemoteInputStream>(
         std::make_shared<arrow::io::BufferReader>(buffer));

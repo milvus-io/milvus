@@ -28,13 +28,16 @@ func checkSortBlocks(params map[string]string) error {
 	if (rows && bytes) || (rows && strategy == "size") || (bytes && strategy == "rows") {
 		return merr.WrapErrParameterInvalidMsg("specify only the STL_SORT block limit matching the strategy")
 	}
-	for _, key := range []string{SortBlockRowsKey, SortBlockBytesKey} {
-		if text, ok := params[key]; ok {
-			limit, err := strconv.ParseUint(text, 10, 31)
-			if err != nil || limit == 0 {
-				return merr.WrapErrParameterInvalidMsg("%s must be an integer in [1, 2147483647]", key)
-			}
-		}
+	if !rows && !bytes {
+		return nil
+	}
+	key, minimum := SortBlockBytesKey, uint64(64<<10)
+	if rows {
+		key, minimum = SortBlockRowsKey, 1024
+	}
+	limit, err := strconv.ParseUint(params[key], 10, 31)
+	if err != nil || limit < minimum {
+		return merr.WrapErrParameterInvalidMsg("%s must be an integer in [%d, 2147483647]", key, minimum)
 	}
 	return nil
 }

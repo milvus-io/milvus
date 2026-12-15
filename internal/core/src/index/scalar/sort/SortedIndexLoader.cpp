@@ -89,7 +89,7 @@ bool
 UsesBlockedFormat(const nlohmann::json* metadata, const Config& params) {
     const auto engine = sort_format::EngineVersion(params);
     if (!metadata || !metadata->contains(sort_format::kBlockVersion)) {
-        if (engine == sort_format::kBlockedEngineVersion) {
+        if (engine >= sort_format::kMinBlockedEngineVersion) {
             ThrowInfo(DataFormatBroken, "missing sorted block format version");
         }
         return false;
@@ -100,12 +100,11 @@ UsesBlockedFormat(const nlohmann::json* metadata, const Config& params) {
                   "invalid sorted block version {}",
                   version.dump());
     }
-    if (version != sort_format::kFixedRowsVersion &&
-        version != sort_format::kBlockedFormatVersion) {
+    if (version != sort_format::kBlockedFormatVersion) {
         ThrowInfo(
             Unsupported, "unsupported sorted block version {}", version.dump());
     }
-    if (engine != sort_format::kBlockedEngineVersion) {
+    if (engine < sort_format::kMinBlockedEngineVersion) {
         ThrowInfo(DataFormatBroken,
                   "sorted block layout disagrees with engine version {}",
                   engine);
@@ -1030,8 +1029,6 @@ SortedIndexLoader::LoadBlocks(OpContext* context,
     std::vector<typename SortedBlockTranslator<T>::Size> sizes;
     states.reserve(records.size());
     sizes.reserve(records.size());
-    const bool fixed = source.Metadata().at(sort_format::kBlockVersion) ==
-                       sort_format::kFixedRowsVersion;
     size_t start = 0;
     for (size_t id = 0; id < records.size(); ++id) {
         const auto& record = records[id];
@@ -1047,10 +1044,7 @@ SortedIndexLoader::LoadBlocks(OpContext* context,
         const size_t count = prepared.meta.count;
         const size_t remaining = state_->meta.count - start;
         if (count > remaining ||
-            (fixed &&
-             count != std::min(sort_format::kRowsPerBlock, remaining)) ||
-            (!fixed &&
-             ReadBlockCount(record, sort_format::kStartRow) != start) ||
+            ReadBlockCount(record, sort_format::kStartRow) != start ||
             !record.contains(sort_format::kBounds)) {
             ThrowInfo(DataFormatBroken, "invalid sorted block {} metadata", id);
         }
@@ -1203,8 +1197,8 @@ SortedIndexLoader::LoadBlocks(OpContext* context,
         blocks[id].index = std::make_shared<SortedIndex<T>>(slot, local, id);
     }
     auto first = blocks.front().index;
-    auto index =
-        std::make_shared<BlockedSortedIndex<T>>(std::move(blocks), metadata);
+    auto index = std::make_shared<BlockedSortedIndex<T>>(
+        std::move(blocks), metadata, use_async);
     if (projection) {
         return std::make_shared<JsonPathIndex>(
             std::move(index), *projection, [first](OpContext* ctx) {
