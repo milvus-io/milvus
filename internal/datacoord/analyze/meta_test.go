@@ -149,11 +149,14 @@ func (s *AnalyzeMetaSuite) Test_AnalyzeMeta() {
 
 	s.Run("FinishTask", func() {
 		err := am.FinishTask(1, &workerpb.AnalyzeResult{
-			TaskID: 1,
-			State:  indexpb.JobState_JobStateFinished,
+			TaskID:        1,
+			Version:       am.GetTask(1).GetVersion(),
+			CentroidsFile: "centroids",
+			State:         indexpb.JobState_JobStateFinished,
 		})
 		s.NoError(err)
 		s.Equal(indexpb.JobState_JobStateFinished, am.GetTask(1).State)
+		s.Equal("centroids", am.GetTask(1).CentroidsFile)
 	})
 }
 

@@ -18,12 +18,17 @@ package meta
 
 import (
 	"context"
+	"slices"
 	"time"
+
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
+	"github.com/milvus-io/milvus/pkg/v3/util/clusterutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -54,11 +59,138 @@ func (m *Meta) SegmentChangeL0Channels(copyCollectionIDs []int64) typeutil.Set[s
 	return channels
 }
 
+// ClusterCompactionOwner holds the scheduler exclusion while its publication
+// is waiting for materialization, a private Sort, indexing, or commit.
+type ClusterCompactionOwner struct {
+	Scope       *clusteringpb.ClusterScope
+	PlanID      int64
+	PartitionID int64
+	Channel     string
+	Target      int64 // TargetGroupID (0 for L1, >0 for L2)
+}
+
+func (m *Meta) activeClusterOwners(kind model.ClusterChangeKind) []ClusterCompactionOwner {
+	m.groupMu.RLock()
+	defer m.groupMu.RUnlock()
+	var owners []ClusterCompactionOwner
+	for _, g := range m.segmentChangeGroups {
+		if g.HasCluster() && !g.IsTerminal() && g.Cluster.EffectiveKind() == kind {
+			var target int64
+			if len(g.Cluster.RepairGroupIDs) > 0 {
+				target = g.Cluster.RepairGroupIDs[0]
+			}
+			var scope *clusteringpb.ClusterScope
+			if s := g.Cluster.Scope(); s != nil {
+				scope = proto.Clone(s).(*clusteringpb.ClusterScope)
+			}
+			owners = append(owners, ClusterCompactionOwner{
+				Scope:       scope,
+				PlanID:      g.SourceJobID,
+				PartitionID: g.PartitionID,
+				Channel:     g.VChannel,
+				Target:      target,
+			})
+		}
+	}
+	return owners
+}
+
+// ActiveClusterCompactionOwners returns exclusive TopologyReplace owners.
+func (m *Meta) ActiveClusterCompactionOwners() []ClusterCompactionOwner {
+	return m.activeClusterOwners(model.ClusterChangeKindTopologyReplace)
+}
+
+// ActiveClusterShuffleOwners returns active concurrent ClusterShuffleCompaction owners.
+func (m *Meta) ActiveClusterShuffleOwners() []ClusterCompactionOwner {
+	return m.activeClusterOwners(model.ClusterChangeKindShuffle)
+}
+
+// ActiveClusterShuffleCount returns active concurrent ClusterShuffleCompaction count on scope.
+func (m *Meta) ActiveClusterShuffleCount(scope *clusteringpb.ClusterScope) int {
+	m.groupMu.RLock()
+	defer m.groupMu.RUnlock()
+	count := 0
+	for _, g := range m.segmentChangeGroups {
+		if g.HasCluster() && !g.IsTerminal() && g.Cluster.EffectiveKind() == model.ClusterChangeKindShuffle &&
+			proto.Equal(g.Cluster.Scope(), scope) {
+			count++
+		}
+	}
+	return count
+}
+
+// ActiveL1ClusterShufflePlanIDs returns source plan IDs of non-terminal L1 ClusterShuffle SegmentChangeGroups on scope.
+func (m *Meta) ActiveL1ClusterShufflePlanIDs(scope *clusteringpb.ClusterScope) map[int64]struct{} {
+	m.groupMu.RLock()
+	defer m.groupMu.RUnlock()
+	plans := make(map[int64]struct{})
+	for _, g := range m.segmentChangeGroups {
+		if g.HasCluster() && !g.IsTerminal() && g.Cluster.EffectiveKind() == model.ClusterChangeKindShuffle &&
+			proto.Equal(g.Cluster.Scope(), scope) && len(g.Cluster.RepairGroupIDs) == 0 {
+			plans[g.SourceJobID] = struct{}{}
+		}
+	}
+	return plans
+}
+
+// ActiveClusterRepairGroupPlans maps L2 group IDs -> owning planID for non-terminal L2 ClusterShuffle groups on scope.
+func (m *Meta) ActiveClusterRepairGroupPlans(scope *clusteringpb.ClusterScope) map[int64]int64 {
+	m.groupMu.RLock()
+	defer m.groupMu.RUnlock()
+	groups := make(map[int64]int64)
+	for _, g := range m.segmentChangeGroups {
+		if g.HasCluster() && !g.IsTerminal() && g.Cluster.EffectiveKind() == model.ClusterChangeKindShuffle &&
+			proto.Equal(g.Cluster.Scope(), scope) {
+			for _, gid := range g.Cluster.RepairGroupIDs {
+				groups[gid] = g.SourceJobID
+			}
+		}
+	}
+	return groups
+}
+
+// ActiveClusterRepairGroups returns L2 group IDs currently owned by an active ClusterShuffle repair on scope.
+func (m *Meta) ActiveClusterRepairGroups(scope *clusteringpb.ClusterScope) map[int64]bool {
+	m.groupMu.RLock()
+	defer m.groupMu.RUnlock()
+	groups := make(map[int64]bool)
+	for _, g := range m.segmentChangeGroups {
+		if g.HasCluster() && !g.IsTerminal() && g.Cluster.EffectiveKind() == model.ClusterChangeKindShuffle &&
+			proto.Equal(g.Cluster.Scope(), scope) {
+			for _, gid := range g.Cluster.RepairGroupIDs {
+				groups[gid] = true
+			}
+		}
+	}
+	return groups
+}
+
+// ActiveClusterRepairSupersededSegments returns input L2 segment IDs superseded by non-terminal
+// L2 ClusterShuffle SegmentChangeGroups on scope (awaiting sort, index build, or QueryNode handoff).
+func (m *Meta) ActiveClusterRepairSupersededSegments(scope *clusteringpb.ClusterScope) map[int64]struct{} {
+	m.groupMu.RLock()
+	defer m.groupMu.RUnlock()
+	segs := make(map[int64]struct{})
+	for _, g := range m.segmentChangeGroups {
+		if g.HasCluster() && !g.IsTerminal() && g.Cluster.EffectiveKind() == model.ClusterChangeKindShuffle &&
+			len(g.Cluster.RepairGroupIDs) > 0 && proto.Equal(g.Cluster.Scope(), scope) {
+			for _, segID := range g.SupersededSegmentIDs {
+				if segID > 0 {
+					segs[segID] = struct{}{}
+				}
+			}
+		}
+	}
+	return segs
+}
+
 // Compaction plan IDs come from the global allocator, so reusing the plan ID
 // as group ID gives retries a durable identity, including empty-output tasks.
 // Inspect this identity before consulting the opt-in flag or parent health.
 func (m *Meta) compactionChangeGroupLocked(task *datapb.CompactionTask) (*model.SegmentChangeGroup, error) {
-	if task.GetType() != datapb.CompactionType_MixCompaction && task.GetType() != datapb.CompactionType_SortCompaction && task.GetType() != datapb.CompactionType_ClusteringCompaction && task.GetType() != datapb.CompactionType_BumpSchemaVersionCompaction {
+	if task.GetType() != datapb.CompactionType_MixCompaction && task.GetType() != datapb.CompactionType_SortCompaction &&
+		task.GetType() != datapb.CompactionType_ClusteringCompaction && task.GetType() != datapb.CompactionType_ClusterShuffleCompaction &&
+		task.GetType() != datapb.CompactionType_BumpSchemaVersionCompaction {
 		return nil, nil
 	}
 	g := m.segmentChangeGroups[task.GetPlanID()]
@@ -76,15 +208,18 @@ func (m *Meta) compactionChangeGroupLocked(task *datapb.CompactionTask) (*model.
 		return nil, nil
 	}
 	source := model.SegmentChangeSourceMixCompaction
-	if task.GetType() == datapb.CompactionType_SortCompaction {
+	switch task.GetType() {
+	case datapb.CompactionType_SortCompaction:
 		source = model.SegmentChangeSourceSortCompaction
-	}
-	if task.GetType() == datapb.CompactionType_BumpSchemaVersionCompaction {
+	case datapb.CompactionType_BumpSchemaVersionCompaction:
 		source = model.SegmentChangeSourceBumpSchema
+	case datapb.CompactionType_ClusteringCompaction:
+		source = model.SegmentChangeSourceClustering
+	case datapb.CompactionType_ClusterShuffleCompaction:
+		source = model.SegmentChangeSourceClusterShuffle
 	}
 	parents := task.GetInputSegments()
-	if task.GetType() == datapb.CompactionType_ClusteringCompaction {
-		source = model.SegmentChangeSourceClustering
+	if task.GetType() == datapb.CompactionType_ClusteringCompaction && !g.HasCluster() {
 		parents = ClusteringPublicationGroup(task).SupersededSegmentIDs
 	}
 	if g.Source != source || g.SourceJobID != task.GetPlanID() || g.CollectionID != task.GetCollectionID() ||
@@ -156,14 +291,57 @@ func (m *Meta) canStageCompactionOutputs(task *datapb.CompactionTask, outputs []
 	return Params.DataCoordCfg.SegmentChangeEnabled.GetAsBool() && task.GetType() == datapb.CompactionType_MixCompaction
 }
 
-func (m *Meta) stageCompactionOutputsLocked(ctx context.Context, task *datapb.CompactionTask, outputs []*SegmentInfo) error {
+func buildClusterDeltaCommit(scope *clusteringpb.ClusterScope, baseSnapshotVer int64, result *datapb.CompactionPlanResult) *model.ClusterDeltaCommit {
+	if scope == nil || result == nil {
+		return nil
+	}
+	if result.GetClusterDeltaLogId() <= 0 && len(result.GetGroupRowDeltas()) == 0 && len(result.GetNullRowDeltas()) == 0 && result.GetChangedRows() <= 0 {
+		return nil
+	}
+	out := &model.ClusterDeltaCommit{
+		Scope:               proto.Clone(scope).(*clusteringpb.ClusterScope),
+		BaseSnapshotVersion: baseSnapshotVer,
+		DeltaLogID:          result.GetClusterDeltaLogId(),
+		ChangedRows:         result.GetChangedRows(),
+	}
+	if len(result.GetGroupRowDeltas()) > 0 {
+		out.GroupRowDeltas = make(map[int64]int64, len(result.GetGroupRowDeltas()))
+		for k, v := range result.GetGroupRowDeltas() {
+			if k > 0 && v != 0 {
+				out.GroupRowDeltas[k] = v
+			}
+		}
+	}
+	if len(result.GetNullRowDeltas()) > 0 {
+		out.NullRowDeltas = make(map[int64]int64, len(result.GetNullRowDeltas()))
+		for k, v := range result.GetNullRowDeltas() {
+			if k > 0 && v != 0 {
+				out.NullRowDeltas[k] = v
+			}
+		}
+	}
+	return out
+}
+
+func (m *Meta) stageCompactionOutputsLocked(ctx context.Context, task *datapb.CompactionTask, outputs []*SegmentInfo, deltaCommit *model.ClusterDeltaCommit) error {
 	m.groupMu.Lock()
 	defer m.groupMu.Unlock()
+	partID := task.GetPartitionID()
+	vchannel := task.GetChannel()
+	if len(outputs) > 0 && outputs[0] != nil {
+		if partID <= 0 {
+			partID = outputs[0].GetPartitionID()
+		}
+		if vchannel == "" {
+			vchannel = outputs[0].GetInsertChannel()
+		}
+	}
 	g := &model.SegmentChangeGroup{
 		GroupID: task.GetPlanID(), SourceJobID: task.GetPlanID(), Source: model.SegmentChangeSourceMixCompaction,
-		CollectionID: task.GetCollectionID(), PartitionID: task.GetPartitionID(),
+		CollectionID: task.GetCollectionID(), PartitionID: partID, VChannel: vchannel,
 		State: model.SegmentChangeStateStaged, SupersededSegmentIDs: append([]int64(nil), task.GetInputSegments()...),
-		CreateTS: time.Now().Unix(),
+		ClusterDelta: deltaCommit.Clone(),
+		CreateTS:     time.Now().Unix(),
 	}
 	if task.GetType() == datapb.CompactionType_SortCompaction {
 		g.Source = model.SegmentChangeSourceSortCompaction
@@ -217,9 +395,10 @@ func (m *Meta) ReserveGroupSort(task *datapb.CompactionTask) bool {
 		return false
 	}
 	id := task.GetInputSegments()[0]
-	defer m.LockSegments(id)()
-	m.groupMu.RLock()
-	defer m.groupMu.RUnlock()
+	dest := task.GetPreAllocatedSegmentIDs().GetBegin()
+	defer m.LockSegments(id, dest)()
+	m.groupMu.Lock()
+	defer m.groupMu.Unlock()
 	seg := m.Segments.GetSegment(id)
 	if !m.canSortGroupMemberLocked(id) || seg.IsCompacting || seg.GetCollectionID() != task.GetCollectionID() {
 		return false
@@ -228,7 +407,134 @@ func (m *Meta) ReserveGroupSort(task *datapb.CompactionTask) bool {
 	return true
 }
 
-func (m *Meta) completeGroupSortLocked(task *datapb.CompactionTask, output *SegmentInfo) (bool, error) {
+func foldGroupSortClusterDelta(
+	dst *model.ClusterDeltaCommit,
+	src *model.ClusterDeltaCommit,
+	isL1Shuffle bool,
+) *model.ClusterDeltaCommit {
+	if src == nil {
+		return dst
+	}
+	if dst == nil {
+		return src.Clone()
+	}
+	out := dst.Clone()
+	for _, logID := range src.AllDeltaLogIDs() {
+		if logID <= 0 {
+			continue
+		}
+		if out.DeltaLogID <= 0 {
+			out.DeltaLogID = logID
+		} else if out.DeltaLogID != logID && !slices.Contains(out.ExtraDeltaLogIDs, logID) {
+			out.ExtraDeltaLogIDs = append(out.ExtraDeltaLogIDs, logID)
+		}
+	}
+	if len(src.GroupRowDeltas) > 0 {
+		if out.GroupRowDeltas == nil {
+			out.GroupRowDeltas = make(map[int64]int64, len(src.GroupRowDeltas))
+		}
+		foldSignedDeltaMap(out.GroupRowDeltas, src.GroupRowDeltas)
+	}
+	if len(src.NullRowDeltas) > 0 {
+		if out.NullRowDeltas == nil {
+			out.NullRowDeltas = make(map[int64]int64, len(src.NullRowDeltas))
+		}
+		foldSignedDeltaMap(out.NullRowDeltas, src.NullRowDeltas)
+	}
+	if src.ChangedRows > 0 {
+		if isL1Shuffle {
+			out.ChangedRows = max(int64(0), out.ChangedRows-src.ChangedRows)
+		} else {
+			out.ChangedRows += src.ChangedRows
+		}
+	}
+	return out
+}
+
+func (m *Meta) extractPrivateSortClusterDelta(
+	task *datapb.CompactionTask,
+	current *model.SegmentChangeGroup,
+	oldSegment *SegmentInfo,
+	output *SegmentInfo,
+	fullResult *datapb.CompactionPlanResult,
+) *model.ClusterDeltaCommit {
+	if current == nil || oldSegment == nil || oldSegment.GetClusterGroupId() <= 0 {
+		return nil
+	}
+	var scope *clusteringpb.ClusterScope
+	var baseVer int64
+	var analyzeVer int64
+	if current.HasCluster() {
+		scope = current.Cluster.Scope()
+		baseVer = current.Cluster.BaseSnapshotVersion
+		if current.ClusterDelta != nil && current.ClusterDelta.AnalyzeVersion > 0 {
+			analyzeVer = current.ClusterDelta.AnalyzeVersion
+		}
+	} else if current.ClusterDelta != nil && current.ClusterDelta.Scope != nil {
+		scope = current.ClusterDelta.Scope
+		baseVer = current.ClusterDelta.BaseSnapshotVersion
+		analyzeVer = current.ClusterDelta.AnalyzeVersion
+	} else {
+		f := m.ResolveScopeClusteringKeyField(oldSegment.GetCollectionID(), oldSegment.GetPartitionID(), oldSegment.GetInsertChannel(), task.GetSchema(), oldSegment)
+		if f != nil {
+			scope = &clusteringpb.ClusterScope{
+				CollectionId: oldSegment.GetCollectionID(),
+				PartitionId:  oldSegment.GetPartitionID(),
+				Channel:      oldSegment.GetInsertChannel(),
+				FieldId:      f.GetFieldID(),
+			}
+			baseVer = oldSegment.GetClusterSnapshotVersion()
+		}
+	}
+	if scope == nil || baseVer <= 0 {
+		return nil
+	}
+	delta := buildClusterDeltaCommit(scope, baseVer, fullResult)
+	if delta != nil {
+		delta.AnalyzeVersion = analyzeVer
+		return delta
+	}
+	// Fallback when rows were dropped during private Sort on a non-MCLV group (G_special or non-nullable scalar)
+	// without explicit CompactionPlanResult delta maps (e.g. unit tests or synthetic sort outputs).
+	droppedRows := oldSegment.GetNumOfRows() - output.GetNumOfRows()
+	if droppedRows <= 0 {
+		return nil
+	}
+	gid := oldSegment.GetClusterGroupId()
+	specialGID := m.GetClusterSpecialGroupID(scope)
+	if current.HasCluster() && current.Cluster.SpecialGroupID > 0 {
+		specialGID = current.Cluster.SpecialGroupID
+	}
+	if specialGID > 0 && gid == specialGID {
+		return &model.ClusterDeltaCommit{
+			Scope:               proto.Clone(scope).(*clusteringpb.ClusterScope),
+			BaseSnapshotVersion: baseVer,
+			AnalyzeVersion:      analyzeVer,
+			GroupRowDeltas:      map[int64]int64{gid: -droppedRows},
+			NullRowDeltas:       map[int64]int64{gid: -droppedRows},
+			ChangedRows:         droppedRows,
+		}
+	}
+	if f := typeutil.GetFieldByID(task.GetSchema(), scope.GetFieldId()); f != nil &&
+		clusterutil.IsScalarClusterDataType(f.GetDataType()) && !f.GetNullable() {
+		return &model.ClusterDeltaCommit{
+			Scope:               proto.Clone(scope).(*clusteringpb.ClusterScope),
+			BaseSnapshotVersion: baseVer,
+			AnalyzeVersion:      analyzeVer,
+			GroupRowDeltas:      map[int64]int64{gid: -droppedRows},
+			ChangedRows:         droppedRows,
+		}
+	}
+	return nil
+}
+
+func (m *Meta) completeGroupSortLocked(
+	task *datapb.CompactionTask,
+	oldSegment *SegmentInfo,
+	output *SegmentInfo,
+	result *datapb.CompactionSegment,
+	fullResult *datapb.CompactionPlanResult,
+) (bool, error) {
 	m.groupMu.Lock()
 	defer m.groupMu.Unlock()
 	id := task.GetInputSegments()[0]
@@ -240,7 +546,19 @@ func (m *Meta) completeGroupSortLocked(task *datapb.CompactionTask, output *Segm
 		m.Segments.GetSegment(output.GetID()) != nil || m.stagedSegmentToGroup[output.GetID()] != 0 || m.supersededSegmentToGroup[output.GetID()] != 0 {
 		return true, merr.WrapErrDataIntegrityMsg("sort plan %d cannot replace group member %d", task.GetPlanID(), id)
 	}
+	if current.HasCluster() {
+		if !isEmptySegmentChangeOutput(output) && !output.GetIsSorted() && !output.GetIsSortedByNamespace() {
+			return true, merr.WrapErrDataIntegrityMsg("private Sort %d returned an unsorted segment", task.GetPlanID())
+		}
+		output.ClusterGroupId = result.GetClusterGroupId()
+		output.VectorClusterLogs = compactResultClusterStatsLogs(result)
+		output.ClusterSnapshotVersion = result.GetClusterSnapshotVersion()
+	}
 	next := current.Clone()
+	if sortDelta := m.extractPrivateSortClusterDelta(task, current, oldSegment, output, fullResult); sortDelta != nil {
+		isL1Shuffle := current.HasCluster() && len(current.Cluster.RepairGroupIDs) == 0
+		next.ClusterDelta = foldGroupSortClusterDelta(next.ClusterDelta, sortDelta, isL1Shuffle)
+	}
 	if next.InitialSegmentIDs == nil {
 		next.InitialSegmentIDs = append([]int64(nil), current.NewSegmentIDs...)
 	}

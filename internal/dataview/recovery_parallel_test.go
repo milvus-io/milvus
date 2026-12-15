@@ -30,6 +30,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
@@ -546,7 +547,7 @@ func TestDataViewMembershipEqualMatchesCanonicalClones(t *testing.T) {
 			"vchannel", "partitions", "growing_transform_start_after_timetick", "compacted_transform_start_after_timetick", "required_streaming_version",
 		},
 		&viewpb.DataViewOfPartition{}: {
-			"partition_id", "segment_ids", "segment_manifest_versions", "segment_transform_start_after_timeticks", "partition_stats_version",
+			"partition_id", "segment_ids", "segment_manifest_versions", "segment_transform_start_after_timeticks", "partition_stats_version", "cluster_stats",
 		},
 	} {
 		fields := message.ProtoReflect().Descriptor().Fields()
@@ -576,7 +577,19 @@ func TestDataViewMembershipEqualMatchesCanonicalClones(t *testing.T) {
 		"growing":         func(v *viewpb.DataViewOfCollection) { v.Shards[0].GrowingTransformStartAfterTimetick++ },
 		"compacted":       func(v *viewpb.DataViewOfCollection) { v.Shards[0].CompactedTransformStartAfterTimetick++ },
 		"stats":           func(v *viewpb.DataViewOfCollection) { partition(v).PartitionStatsVersion++ },
-		"manifest":        func(v *viewpb.DataViewOfCollection) { partition(v).SegmentManifestVersions[1]++ },
+		"cluster-stats": func(v *viewpb.DataViewOfCollection) {
+			partition(v).ClusterStats = []*clusteringpb.ClusterSnapshotRef{
+				{Scope: &clusteringpb.ClusterScope{FieldId: 100}, Version: 1},
+				{Scope: &clusteringpb.ClusterScope{FieldId: 101}, Version: 2},
+			}
+		},
+		"unsorted-cluster-stats": func(v *viewpb.DataViewOfCollection) {
+			partition(v).ClusterStats = []*clusteringpb.ClusterSnapshotRef{
+				{Scope: &clusteringpb.ClusterScope{FieldId: 101}, Version: 2},
+				{Scope: &clusteringpb.ClusterScope{FieldId: 100}, Version: 1},
+			}
+		},
+		"manifest": func(v *viewpb.DataViewOfCollection) { partition(v).SegmentManifestVersions[1]++ },
 		"required-streaming-version": func(v *viewpb.DataViewOfCollection) {
 			v.Shards[0].RequiredStreamingVersion++
 		},

@@ -25,6 +25,7 @@ import (
 	"github.com/milvus-io/milvus/internal/metastore"
 	"github.com/milvus-io/milvus/internal/metastore/kv/txn"
 	"github.com/milvus-io/milvus/internal/metastore/model"
+	"github.com/milvus-io/milvus/pkg/v3/kv/predicates"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -49,6 +50,7 @@ import (
 // predicates.ErrNotMet.
 func (kc *Catalog) Update(ctx context.Context, actions ...metastore.UpdateAction) error {
 	_, revisioned := kc.MetaKv.(revisionLoader)
+	directLedgerCommit := containsDirectClusterDeltaLedgerCommit(actions)
 	b := txn.New()
 	for _, action := range actions {
 		// Values of registered model types and subtrees are generic
@@ -64,7 +66,7 @@ func (kc *Catalog) Update(ctx context.Context, actions ...metastore.UpdateAction
 		}
 		switch e := action.Entry.(type) {
 		case metastore.SegmentEntry:
-			if err := kc.applySegmentEntry(ctx, b, action.Type, e, publishesSegmentVersion(e.Segment, actions)); err != nil {
+			if err := kc.applySegmentEntry(ctx, b, action.Type, e, directLedgerCommit || publishesSegmentVersion(e.Segment, actions)); err != nil {
 				return err
 			}
 		case metastore.SegmentIndexEntry:
@@ -166,6 +168,74 @@ func (kc *Catalog) Update(ctx context.Context, actions ...metastore.UpdateAction
 			// final txn, so a visible DataView implies its SegmentMeta
 			// is committed.
 			b.CommitSave(key, string(value))
+		case metastore.ClusterDeltaLedgerEntry:
+			switch action.Type {
+			case metastore.ActionUpdate:
+				if e.Ledger == nil || e.PrefixOnly {
+					return merr.WrapErrServiceInternalMsg("datacoord catalog: nil cluster delta ledger in UpdateAction")
+				}
+				key, err := buildClusterDeltaLedgerKey(e.Scope)
+				if err != nil {
+					return err
+				}
+				value, err := proto.MarshalOptions{Deterministic: true}.Marshal(e.Ledger)
+				if err != nil {
+					return err
+				}
+				if e.ConditionalCAS {
+					if e.ExpectedLedger != nil {
+						expectedValue, err := proto.MarshalOptions{Deterministic: true}.Marshal(e.ExpectedLedger)
+						if err != nil {
+							return err
+						}
+						b.Require(predicates.ValueEqual(key, string(expectedValue)))
+					} else {
+						b.Require(predicates.KeyNotExist(key))
+					}
+				}
+				// CommitSave ensures the ledger update lands in the exact same final
+				// atomic Etcd transaction as DataViewEntry (and when ConditionalCAS is
+				// true, b.Require forces txn.Commit into single-txn CommitWithoutFallback).
+				b.CommitSave(key, string(value))
+			case metastore.ActionDelete:
+				if e.PrefixOnly {
+					if e.ConditionalCAS {
+						return merr.WrapErrServiceInternalMsg("datacoord catalog: prefix cluster delta ledger delete cannot carry ConditionalCAS")
+					}
+					var (
+						prefix string
+						err    error
+					)
+					if e.PartitionID > 0 {
+						prefix, err = buildClusterDeltaLedgerPartitionPrefix(e.CollectionID, e.PartitionID)
+					} else {
+						prefix, err = buildClusterDeltaLedgerCollectionPrefix(e.CollectionID)
+					}
+					if err != nil {
+						return err
+					}
+					b.RemovePrefix(prefix)
+				} else {
+					key, err := buildClusterDeltaLedgerKey(e.Scope)
+					if err != nil {
+						return err
+					}
+					if e.ConditionalCAS {
+						if e.ExpectedLedger != nil {
+							expectedValue, err := proto.MarshalOptions{Deterministic: true}.Marshal(e.ExpectedLedger)
+							if err != nil {
+								return err
+							}
+							b.Require(predicates.ValueEqual(key, string(expectedValue)))
+						} else {
+							b.Require(predicates.KeyNotExist(key))
+						}
+					}
+					b.CommitRemove(key)
+				}
+			default:
+				return unsupportedAction(action)
+			}
 		case metastore.PartitionStatsVersionEntry:
 			if action.Type != metastore.ActionUpdate {
 				return unsupportedAction(action)
@@ -218,6 +288,24 @@ func containsSegmentIndexUpdate(actions []metastore.UpdateAction) bool {
 		}
 	}
 	return false
+}
+
+// containsDirectClusterDeltaLedgerCommit detects a non-staged compaction commit
+// that updates segment records alongside a ClusterDeltaLedgerEntry without a
+// DataViewEntry. Keeping the new/retired segment records in the final commit set
+// alongside the ledger CommitSave guarantees segment replacement and delta
+// accounting never split across chunked transactions above MaxTxnOps.
+func containsDirectClusterDeltaLedgerCommit(actions []metastore.UpdateAction) bool {
+	hasLedger := false
+	for _, action := range actions {
+		if _, ok := action.Entry.(metastore.DataViewEntry); ok {
+			return false
+		}
+		if e, ok := action.Entry.(metastore.ClusterDeltaLedgerEntry); ok && action.Type == metastore.ActionUpdate && !e.PrefixOnly {
+			hasLedger = true
+		}
+	}
+	return hasLedger
 }
 
 // publishesSegmentVersion identifies a first Flush publication. Later compaction

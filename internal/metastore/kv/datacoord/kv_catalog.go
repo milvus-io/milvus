@@ -38,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/kv"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
@@ -256,6 +257,9 @@ func (kc *Catalog) applyBinlogInfo(segments []*datapb.SegmentInfo, insertLogs, d
 			segmentInfo.Bm25Statslogs = bm25Logs[segmentInfo.ID]
 		}
 		if err = binlog.CompressFieldBinlogs(segmentInfo.Bm25Statslogs); err != nil {
+			return err
+		}
+		if err = binlog.CompressFieldBinlogs(segmentInfo.VectorClusterLogs); err != nil {
 			return err
 		}
 	}
@@ -561,18 +565,27 @@ func (kc *Catalog) SaveDataView(ctx context.Context, dataView *viewpb.DataViewOf
 }
 
 func (kc *Catalog) ListDataViews(ctx context.Context, collectionID int64) ([]*viewpb.DataViewOfCollection, error) {
-	return kc.listDataViewsWithPrefix(ctx, buildDataViewVersionPrefix(collectionID))
+	return kc.listDataViewsWithPrefix(ctx, buildDataViewVersionPrefix(collectionID), false)
 }
 
 func (kc *Catalog) ListAllDataViews(ctx context.Context) ([]*viewpb.DataViewOfCollection, error) {
-	return kc.listDataViewsWithPrefix(ctx, DataViewPrefix+"/")
+	return kc.listDataViewsWithPrefix(ctx, DataViewPrefix+"/", false)
 }
 
-func (kc *Catalog) listDataViewsWithPrefix(ctx context.Context, prefix string) ([]*viewpb.DataViewOfCollection, error) {
+// ListClusterRecoveryDataViews must never select an older snapshot by
+// silently skipping a corrupt record during an interrupted publication.
+func (kc *Catalog) ListClusterRecoveryDataViews(ctx context.Context, collectionID int64) ([]*viewpb.DataViewOfCollection, error) {
+	return kc.listDataViewsWithPrefix(ctx, buildDataViewVersionPrefix(collectionID), true)
+}
+
+func (kc *Catalog) listDataViewsWithPrefix(ctx context.Context, prefix string, strict bool) ([]*viewpb.DataViewOfCollection, error) {
 	dataViews := make([]*viewpb.DataViewOfCollection, 0)
 	applyFn := func(key []byte, value []byte) error {
 		dataView := &viewpb.DataViewOfCollection{}
 		if err := proto.Unmarshal(value, dataView); err != nil {
+			if strict {
+				return merr.WrapErrDataIntegrity(err, "corrupt DataView in cluster publication recovery")
+			}
 			// Skip one corrupt value instead of aborting the whole walk: a
 			// single unmarshalable key would otherwise fail ListAllDataViews
 			// on every attempt and block Coordinator startup (the manager's
@@ -1494,4 +1507,52 @@ func (kc *Catalog) ListExportSnapshotTasks(ctx context.Context, jobID int64) ([]
 
 func (kc *Catalog) DropExportSnapshotTasks(ctx context.Context, jobID int64) error {
 	return kc.MetaKv.RemoveWithPrefix(ctx, exportSnapshotTaskPrefix(jobID))
+}
+
+// PersistedClusterDeltaLedger pairs a decoded ClusterDeltaLedgerProto with its ClusterScope key.
+type PersistedClusterDeltaLedger struct {
+	Scope  *clusteringpb.ClusterScope
+	Ledger *clusteringpb.ClusterDeltaLedgerProto
+}
+
+// GetClusterDeltaLedger loads one ClusterScope's persisted ClusterDeltaLedgerProto from Etcd.
+// Returns (nil, false, nil) when no ledger key exists for scope.
+func (kc *Catalog) GetClusterDeltaLedger(ctx context.Context, scope *clusteringpb.ClusterScope) (*clusteringpb.ClusterDeltaLedgerProto, bool, error) {
+	key, err := buildClusterDeltaLedgerKey(scope)
+	if err != nil {
+		return nil, false, err
+	}
+	val, err := kc.MetaKv.Load(ctx, key)
+	if err != nil {
+		if errors.Is(err, merr.ErrIoKeyNotFound) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	ledger := &clusteringpb.ClusterDeltaLedgerProto{}
+	if err := proto.Unmarshal([]byte(val), ledger); err != nil {
+		return nil, false, merr.WrapErrDataIntegrity(err, "corrupt cluster delta ledger at key %s", key)
+	}
+	return ledger, true, nil
+}
+
+// ListClusterDeltaLedgers loads all persisted ClusterDeltaLedgerProto records from Etcd on DataCoord startup.
+func (kc *Catalog) ListClusterDeltaLedgers(ctx context.Context) ([]PersistedClusterDeltaLedger, error) {
+	var out []PersistedClusterDeltaLedger
+	err := kc.MetaKv.WalkWithPrefix(ctx, ClusterDeltaLedgerPrefix+"/", kc.paginationSize, func(key, value []byte) error {
+		scope, err := parseClusterDeltaLedgerKey(kc.metaRootpath, string(key))
+		if err != nil {
+			return err
+		}
+		ledger := &clusteringpb.ClusterDeltaLedgerProto{}
+		if err := proto.Unmarshal(value, ledger); err != nil {
+			return merr.WrapErrDataIntegrity(err, "corrupt cluster delta ledger at key %s", string(key))
+		}
+		out = append(out, PersistedClusterDeltaLedger{Scope: scope, Ledger: ledger})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }

@@ -43,6 +43,7 @@ const (
 	SnapshotPrefix                      = MetaPrefix + "/snapshot"
 	ExportSnapshotJobPrefix             = MetaPrefix + "/export-snapshot-job"
 	DataViewPrefix                      = "coord/dv"
+	ClusterDeltaLedgerPrefix            = "cluster_delta_ledger"
 
 	NonRemoveFlagTomestone = "non-removed"
 	RemoveFlagTomestone    = "removed"
