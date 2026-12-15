@@ -506,6 +506,42 @@ func (r *retentionProbe) OldestDataVersion(vc string) (qviews.DataVersion, bool)
 	return qviews.DataVersion{}, true
 }
 
+func TestFrozenSnapshotPrepareRejectsUnsafeReplay(t *testing.T) {
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir()))
+	resource.InitForTest(t, resource.OptChunkManager(cm))
+	t.Cleanup(resource.Resource().TimeTickInspector().Close)
+	channel := types.PChannelInfo{Name: t.Name(), Term: 2}
+	cp := &utility.WALCheckpoint{MessageID: walimplstest.NewTestMessageID(1), TimeTick: 10, Magic: utility.RecoveryMagicRecoveryStorageV2}
+	for _, stage := range []string{"summary", "modules", "missing replay anchor"} {
+		t.Run(stage, func(t *testing.T) {
+			summary, err := walsummary.ReadSnapshot(t.Context(), walsummary.NewStore(cm, channel.Name, channel.Term), channel.Term)
+			require.NoError(t, err)
+			snapshot := &FrozenSnapshot{Checkpoint: cp.IntoProto(), summary: summary}
+			defer snapshot.Close()
+			buffer := replica.NewBuffer(10, replica.WithL1MaxBytes(0))
+			defer buffer.Close()
+			cursor, _, err := buffer.Pin(true)
+			require.NoError(t, err)
+			defer cursor.Close()
+			buffer.Observe([]message.ImmutableMessage{message.NewTimeTickMessageBuilderV1().
+				WithAllVChannel().WithHeader(&message.TimeTickMessageHeader{}).WithBody(&msgpb.TimeTickMsg{}).
+				MustBuildMutable().WithTimeTick(11).WithLastConfirmed(cp.MessageID).
+				IntoImmutableMessage(walimplstest.NewTestMessageID(2))}, 11)
+			want := context.DeadlineExceeded
+			switch stage {
+			case "summary":
+				defer mockey.Mock((*recoveryStorageImpl).newSummaryManager).Return(nil, want).Build().UnPatch()
+			case "modules":
+				defer mockey.Mock((*recoveryStorageImpl).initRecoveryModules).Return(want).Build().UnPatch()
+			default:
+				want = merr.ErrServiceUnavailable
+			}
+			require.ErrorIs(t, snapshot.Prepare(t.Context(), channel, cursor, nil), want)
+			require.True(t, snapshot.staged.taskScheduler.staging.Load())
+		})
+	}
+}
+
 func TestFrozenSnapshotStagedBroadcastAck(t *testing.T) {
 	for _, activate := range []bool{false, true} {
 		t.Run(map[bool]string{false: "discard", true: "activate"}[activate], func(t *testing.T) {

@@ -21,12 +21,12 @@ func TestPinnedRecoveryAndQueryCapture(t *testing.T) {
 	require.NoError(t, err)
 	b.Observe(observed(11, 12, 13), 13)
 	b.Truncate(20)
-	batch, err := query.Window(12)
+	batch, err := query.Window(t.Context(), 12, "")
 	require.NoError(t, err)
 	require.Len(t, batch, 2)
-	_, err = query.Window(14)
+	_, err = query.Window(t.Context(), 14, "")
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
-	peek, err := writer.TakeAvailable()
+	peek, err := writer.TakeAvailable(t.Context())
 	require.NoError(t, err)
 	require.EqualValues(t, 13, writer.through)
 	require.Len(t, peek, 3)
@@ -59,7 +59,7 @@ func TestPinnedRecoveryAndQueryCapture(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []message.ImmutableMessage{barrier}, batch)
 	b.Close()
-	_, err = writer.TakeAvailable()
+	_, err = writer.TakeAvailable(t.Context())
 	require.ErrorIs(t, err, io.EOF)
 	_, err = writer.Next(t.Context())
 	require.ErrorIs(t, err, io.EOF)
@@ -78,34 +78,34 @@ func TestRecoveryCursorWindowAfter(t *testing.T) {
 	b.Observe(batch, 17)
 	b.Truncate(17)
 
-	delta, err := c.WindowAfter(12, 15)
+	delta, err := c.WindowAfter(t.Context(), 12, 15, "")
 	require.NoError(t, err)
 	require.Equal(t, batch[3:6], delta)
 	// Mutating the result must not change the pinned window or advance it.
 	delta[0] = nil
-	full, err := c.Window(17)
+	full, err := c.Window(t.Context(), 17, "")
 	require.NoError(t, err)
 	require.Equal(t, batch, full)
-	all, err := c.WindowAfter(floor, 17)
+	all, err := c.WindowAfter(t.Context(), floor, 17, "")
 	require.NoError(t, err)
 	require.Equal(t, full, all)
 
 	for _, bounds := range [][2]uint64{{12, 12}, {12, 13}, {17, 17}} {
-		empty, err := c.WindowAfter(bounds[0], bounds[1])
+		empty, err := c.WindowAfter(t.Context(), bounds[0], bounds[1], "")
 		require.NoError(t, err)
 		require.Empty(t, empty)
 	}
 	for _, bounds := range [][2]uint64{{9, 17}, {15, 14}, {12, 18}} {
-		_, err := c.WindowAfter(bounds[0], bounds[1])
+		_, err := c.WindowAfter(t.Context(), bounds[0], bounds[1], "")
 		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	}
 
-	_, err = c.TakeAvailable()
+	_, err = c.TakeAvailable(t.Context())
 	require.NoError(t, err)
-	_, err = c.WindowAfter(16, 17)
+	_, err = c.WindowAfter(t.Context(), 16, 17, "")
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	c.Close()
-	_, err = c.WindowAfter(17, 17)
+	_, err = c.WindowAfter(t.Context(), 17, 17, "")
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 }
 
