@@ -27,6 +27,7 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/compaction/view"
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/views/coord/resource"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -40,14 +41,13 @@ func (r *CompactionTargetReconciler) selectableSchemaUpdates(ctx context.Context
 		mlog.RatedWarn(ctx, 1, "could not synchronize Standing Schema Version compaction target", mlog.Err(err))
 		return nil
 	}
-	if !record.GetEnabled() {
-		return nil
-	}
 
 	var updates []schemaUpdate
 	var matches, awaitingV3 int
 	collections := make(map[int64]collectionPlanningFacts)
-	err = visitSchemaVersionMatches(ctx, r.meta, segments, func(segment *meta.SegmentInfo, collection *meta.CollectionInfo) error {
+	// A pending DDL may need stored function outputs before it can publish,
+	// even when optional schema-version cleanup is disabled.
+	err = visitSchemaVersionMatches(ctx, r.meta, segments, !record.GetEnabled(), func(segment *meta.SegmentInfo, collection *meta.CollectionInfo) error {
 		matches++
 		if segment.GetStorageVersion() != storage.StorageV3 || segment.GetManifestPath() == "" {
 			awaitingV3++
@@ -128,7 +128,7 @@ func allocateSchemaViews(updates []schemaUpdate, allocated map[int64]struct{}, r
 // blocked from execution. An unknown effective schema makes the count unknown.
 func ObserveSchemaVersion(ctx context.Context, mt *meta.Meta) (int64, error) {
 	var rows int64
-	err := visitSchemaVersionMatches(ctx, mt, standingSegments(ctx, mt), func(segment *meta.SegmentInfo, _ *meta.CollectionInfo) error {
+	err := visitSchemaVersionMatches(ctx, mt, standingSegments(ctx, mt), false, func(segment *meta.SegmentInfo, _ *meta.CollectionInfo) error {
 		count := segment.GetNumOfRows()
 		if count < 0 || count > math.MaxInt64-rows {
 			return merr.WrapErrDataIntegrityMsg("invalid Schema Version Match row count at segment %d", segment.GetID())
@@ -143,6 +143,7 @@ func visitSchemaVersionMatches(
 	ctx context.Context,
 	mt *meta.Meta,
 	segments []*meta.SegmentInfo,
+	requiredOnly bool,
 	visit func(*meta.SegmentInfo, *meta.CollectionInfo) error,
 ) error {
 	collections := make(map[int64]*meta.CollectionInfo)
@@ -155,7 +156,7 @@ func visitSchemaVersionMatches(
 		collection, checked := collections[id]
 		if !checked {
 			var err error
-			collection, err = schemaVersionCollection(ctx, mt, id)
+			collection, err = schemaVersionCollection(ctx, mt, id, requiredOnly)
 			if err != nil && firstErr == nil {
 				firstErr = merr.Wrapf(err, "observe Schema Version for collection %d", id)
 			}
@@ -173,7 +174,7 @@ func visitSchemaVersionMatches(
 	return firstErr
 }
 
-func schemaVersionCollection(ctx context.Context, mt *meta.Meta, id int64) (*meta.CollectionInfo, error) {
+func schemaVersionCollection(ctx context.Context, mt *meta.Meta, id int64, requiredOnly bool) (*meta.CollectionInfo, error) {
 	published, err := mt.GetCollectionOrNotFound(id)
 	if err != nil {
 		return nil, err
@@ -189,6 +190,10 @@ func schemaVersionCollection(ctx context.Context, mt *meta.Meta, id int64) (*met
 		return nil, merr.WrapErrDataIntegrityMsg("missing effective schema for collection %d", id)
 	}
 	if effective.IsExternal() {
+		return nil, nil
+	}
+	if requiredOnly && (effective.Schema.GetVersion() <= published.Schema.GetVersion() ||
+		!resource.SchemaRequiresMaterialization(published.Schema, effective.Schema)) {
 		return nil, nil
 	}
 	return effective, nil

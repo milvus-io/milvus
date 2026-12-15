@@ -495,10 +495,10 @@ func (s *CompactionTriggerManagerSuite) TestRequiredSchemaTargetBypassesDisabled
 	s.inspector.EXPECT().isFull().Return(true).Once()
 	s.triggerManager.handleTicker(s.T().Context(), BumpSchemaVersionTicker)
 	s.inspector.EXPECT().isFull().Return(false).Twice()
-	s.inspector.EXPECT().EnqueueCompaction(mock.MatchedBy(func(task *datapb.CompactionTask) bool {
+	s.inspector.EXPECT().EnqueueCompaction(mock.Anything, mock.MatchedBy(func(task *datapb.CompactionTask) bool {
 		return task.GetType() == datapb.CompactionType_BumpSchemaVersionCompaction &&
 			len(task.GetInputSegments()) == 1 && task.GetInputSegments()[0] == 901 && task.GetSchema().GetVersion() == 2
-	})).Return(nil).Once()
+	}), AdmissionOptions{Producer: ProducerTriggerManager}).Return(nil).Once()
 	s.triggerManager.handleTicker(s.T().Context(), BumpSchemaVersionTicker)
 }
 

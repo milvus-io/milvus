@@ -238,6 +238,28 @@ func TestStandingSchemaVersionPlansEffectiveSchema(t *testing.T) {
 		}
 	}
 	require.ElementsMatch(t, []int64{101, 102, 201, 301}, inputs)
+
+	// Disabling optional cleanup still permits the pending DDL to materialize
+	// new function outputs. Unrelated collections remain idle.
+	require.NoError(t, Params.Save(cfg.BumpSchemaVersionCompactionEnabled.Key, "false"))
+	events, err = reconciler.Reconcile(ctx)
+	require.NoError(t, err)
+	require.Empty(t, events[policy.TriggerTypeBumpSchemaVersion])
+	pending.Functions = []*schemapb.FunctionSchema{{OutputFieldIds: []int64{103}}}
+	events, err = reconciler.Reconcile(ctx)
+	require.NoError(t, err)
+	views = events[policy.TriggerTypeBumpSchemaVersion]
+	require.Len(t, views, 1)
+	plans, err := views[0].Plan()
+	require.NoError(t, err)
+	var requiredInputs []int64
+	for _, plan := range plans {
+		require.EqualValues(t, 1, plan.GetCollectionID())
+		require.EqualValues(t, 3, plan.GetSchema().GetVersion())
+		requiredInputs = append(requiredInputs, plan.GetInputSegments()...)
+	}
+	require.ElementsMatch(t, []int64{101, 102}, requiredInputs)
+	require.False(t, describe().GetEnabled())
 }
 
 func TestStandingSchemaVersionWaitsForConfirmedCondition(t *testing.T) {
