@@ -64,10 +64,10 @@ func TestReopenPhysicalReads(t *testing.T) {
 			{GroupId: 0, FieldIds: []int64{102}, MemorySize: 4096}, group,
 		}},
 	}}
-	check(ReopenActions{Groups: [][]int64{{100, 101}}}, 196, 0, false)
+	check(ReopenActions{Groups: [][]int64{{100, 101}}}, 132, 0, false)
 	// An eager read and multiple lazy projections share one group charge.
-	check(ReopenActions{Groups: [][]int64{{100, 101}, {101, 100}, {100, 101}}}, 196, 0, false)
-	check(ReopenActions{Groups: [][]int64{{102}, {100, 101}, {102}, {101, 100}}}, 196, 4096, false)
+	check(ReopenActions{Groups: [][]int64{{100, 101}, {101, 100}, {100, 101}}}, 132, 0, false)
+	check(ReopenActions{Groups: [][]int64{{102}, {100, 101}, {102}, {101, 100}}}, 132, 4096, false)
 	require.Equal(t, []int64{101, 100}, group.FieldIds)
 	check(ReopenActions{Groups: [][]int64{{100, 101}, {999}}}, 0, 0, true)
 	check(ReopenActions{Groups: [][]int64{{100}}}, 0, 0, true)
@@ -115,8 +115,8 @@ func TestReopenReplacementPeak(t *testing.T) {
 		usage, reason, err = run()
 		require.NoError(t, err)
 		require.Empty(t, reason)
-		// The group contributes 50 bytes, the index 500, and delete replay 96.
-		require.Equal(t, SegmentResourceUsage{MemoryBytes: 646, DiskBytes: 120, FieldGPUMemoryBytes: []uint64{500}}, usage)
+		// The group contributes 50 bytes, the index 500, and delete replay 32.
+		require.Equal(t, SegmentResourceUsage{MemoryBytes: 582, DiskBytes: 120, FieldGPUMemoryBytes: []uint64{500}}, usage)
 		failure = merr.ErrServiceNotReady
 		_, _, err = run()
 		require.ErrorIs(t, err, failure)
@@ -176,7 +176,7 @@ func TestReopenColumnFallbackAndLoadExtras(t *testing.T) {
 	}
 	check(0, true)
 	group.ChildFields = []int64{100, common.TimeStampField}
-	check(64+32+96, false) // One replay, no second ordinary delta or reused stats.
+	check(64+32+64, false) // One replay, no second ordinary delta or reused stats.
 	schema.Fields = append(schema.Fields, pk)
 	check(0, true)
 	_, err := EstimateSegmentLoadingResource(t.Context(), schema, info, opts, nil)

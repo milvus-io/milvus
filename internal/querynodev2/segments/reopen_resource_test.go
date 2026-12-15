@@ -38,7 +38,8 @@ func TestReopenAdmissionAndCleanup(t *testing.T) {
 		{"selected raw exceeds limit", "incremental", 10 * mib, merr.ErrSegmentRequestResourceFailed},
 		{"equal size large replacement", "incremental", 10 * mib, merr.ErrSegmentRequestResourceFailed},
 		{"no-op", "incremental", 0, nil},
-		{"delete replay limit", "incremental", 0, merr.ErrSegmentRequestResourceFailed},
+		{"delete replay fits", "incremental", 3200000, nil},
+		{"delete replay limit", "incremental", 10000000, merr.ErrSegmentRequestResourceFailed},
 		{"already applied deletes", "incremental", 0, nil},
 		{"cold PK limit", "incremental", 0, merr.ErrSegmentRequestResourceFailed},
 		{"comparison reserves full", "compare", mib, merr.ErrSegmentRequestResourceFailed},
@@ -81,10 +82,14 @@ func TestReopenAdmissionAndCleanup(t *testing.T) {
 				info.BinlogPaths[0].Binlogs[0].MemorySize = int64(tc.peak)
 				info.IndexInfos = nil
 			}
+			replay := tc.name == "delete replay fits" || tc.name == "delete replay limit"
 			switch tc.name {
-			case "delete replay limit":
+			case "delete replay fits", "delete replay limit":
+				// 100k INT64 deletes previously reserved 9.6 MB, over the
+				// threshold. The same Load and Reopen work needs 3.2 MB.
 				info.IsSorted = true
-				info.Deltalogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{EntriesNum: 100000, MemorySize: 1600000}}}}
+				info.IndexInfos, info.BinlogPaths = nil, nil
+				info.Deltalogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{EntriesNum: int64(tc.peak / 32), MemorySize: int64(tc.peak / 2)}}}}
 			case "cold PK limit", "already applied deletes":
 				info.NumOfRows = 1000000
 				info.Deltalogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{TimestampTo: 10, EntriesNum: 1, MemorySize: 16}}}}
@@ -140,7 +145,7 @@ func TestReopenAdmissionAndCleanup(t *testing.T) {
 				if raw {
 					actions = loadresource.ReopenActions{Binlogs: []int64{100}}
 				}
-				if tc.name == "no-op" || tc.name == "delete replay limit" || tc.name == "cold PK limit" || tc.name == "already applied deletes" {
+				if replay || tc.name == "no-op" || tc.name == "cold PK limit" || tc.name == "already applied deletes" {
 					actions = loadresource.ReopenActions{}
 				}
 				if tc.name == "unknown plan" {
@@ -175,7 +180,7 @@ func TestReopenAdmissionAndCleanup(t *testing.T) {
 				require.Equal(t, failures+1, count("error"))
 				require.Equal(t, success+1, count("success"))
 				require.Zero(t, deltas)
-			case "small replacement", "no-op", "selected raw fits":
+			case "small replacement", "no-op", "selected raw fits", "delete replay fits":
 				require.Equal(t, success+2, count("success"))
 				require.Equal(t, failures, count("error"))
 			}
@@ -188,7 +193,7 @@ func TestReopenAdmissionAndCleanup(t *testing.T) {
 			require.Equal(t, pins, released)
 			require.Equal(t, initial, loader.committedResource)
 			require.True(t, proto.Equal(original, info))
-			if raw {
+			if raw || replay {
 				reservation, err := loader.ReserveLoadResourceWithSchema(ctx, schema, info)
 				require.ErrorIs(t, err, tc.want)
 				if err == nil {

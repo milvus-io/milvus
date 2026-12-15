@@ -469,18 +469,7 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 	// delete data isn't managed by the caching layer, so its size should always be included,
 	// regardless of the tiered eviction value
 	for _, fieldBinlog := range deltalogs {
-		// MemorySize of filedBinlog is the actual size in memory, but we should also consider
-		// the memcpy from golang to cpp side, so the expansionFactor is set to 2.
-		expansionFactor := float64(2)
-		memSize := loadingFieldBinlogMemorySize(fieldBinlog)
-
-		// Note: If MemorySize == DiskSize, it means the segment comes from Milvus 2.3,
-		//   MemorySize is actually compressed DiskSize of deltalog, so we'll fallback to use
-		//   deltaExpansionFactor to compromise the compression ratio.
-		if memSize == loadingFieldBinlogDiskSize(fieldBinlog) {
-			expansionFactor = options.DeltaDataExpansionFactor
-		}
-		segMemoryLoadingSize += uint64(float64(memSize) * expansionFactor)
+		segMemoryLoadingSize += uint64(estimateLoadingDelta(fieldBinlog, options.DeltaDataExpansionFactor))
 	}
 
 	// PART 5: calculate size of json key stats data
@@ -533,6 +522,18 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 		DiskBytes:           segDiskLoadingSize,
 		FieldGPUMemoryBytes: fieldGPUMemorySize,
 	}, nil
+}
+
+// estimateLoadingDelta applies the Go-to-C++ copy allowance to one field.
+// Older segments backfilled MemorySize with compressed LogSize. Compare the
+// field totals and truncate only after applying the corresponding factor.
+func estimateLoadingDelta(delta *datapb.FieldBinlog, backfillFactor float64) float64 {
+	size := loadingFieldBinlogMemorySize(delta)
+	factor := float64(2)
+	if size == loadingFieldBinlogDiskSize(delta) {
+		factor = backfillFactor
+	}
+	return float64(size) * factor
 }
 
 func loadingColumnFields(log *datapb.FieldBinlog) []int64 {
