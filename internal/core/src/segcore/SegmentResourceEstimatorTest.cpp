@@ -1405,6 +1405,11 @@ TEST_F(SegmentResourceEstimatorTest, ManifestProjectionSizesAndRows) {
               baseline.added_usage.memory_bytes);
     EXPECT_EQ(mixed.private_overhead.memory_bytes,
               baseline.private_overhead.memory_bytes);
+    input->mutable_fields()->RemoveLast();
+    input->mutable_fields(0)->mutable_binlogs(0)->set_memory_size(100000);
+    EXPECT_EQ(EstimateFixtureDiff(request, target, diff, layout)
+                  .profile.added_usage.memory_bytes,
+              124000);
     input->clear_fields();
     auto* group = input->add_fields();
     group->set_fieldid(7);

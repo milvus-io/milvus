@@ -1308,6 +1308,7 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
     };
     // Keep a stable identity for each repaired descriptor across projections.
     std::unordered_map<const Binlog*, Binlog> repaired;
+    std::unordered_map<FieldId, Binlog> missing_fields;
     auto sized_descriptor = [&](const Binlog& src) -> const Binlog& {
         bool missing = src.binlogs().empty();
         uint64_t known = 0;
@@ -1423,7 +1424,21 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
                     descriptors.push_back(&sized_descriptor(supplied.Get(i)));
                     append_sizes(fallback, *descriptors.back());
                 }
-                if (covered.size() != ids.size() && !supplied.empty()) {
+                if (!covered.empty() && covered.size() != ids.size()) {
+                    // Preserve known sizes and fill only gaps in this projection.
+                    for (const auto id : ids) {
+                        if (covered.contains(id)) {
+                            continue;
+                        }
+                        auto [it, inserted] = missing_fields.try_emplace(id);
+                        if (inserted) {
+                            it->second.set_fieldid(id.get());
+                            set_projection_size(it->second, field_bytes(id));
+                        }
+                        descriptors.push_back(&it->second);
+                        append_sizes(fallback, it->second);
+                    }
+                } else if (covered.empty() && !supplied.empty()) {
                     unknown_group_fields.insert(
                         unknown_group_fields.end(), ids.begin(), ids.end());
                     bool has_setting = false;
