@@ -1306,8 +1306,8 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
         const auto& [source, loaded] = it->second;
         if (google::protobuf::util::MessageDifferencer::Equals(*source,
                                                                entry.second)) {
-            projection_sources[loaded].descriptors.push_back(source);
-            projection_sources[group].descriptors.push_back(source);
+            projection_sources[loaded].descriptors = {source};
+            projection_sources[group].descriptors = {source};
         }
     }
 

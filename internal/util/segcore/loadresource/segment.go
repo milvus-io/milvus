@@ -162,7 +162,7 @@ func artifactBytes(memory, encoded int64, expansion float64, mmap bool) uint64 {
 	if memory == 0 {
 		memory = encoded
 	}
-	size := uint64(math.Ceil(float64(memory) * expansion))
+	size := clampLoadBytes(math.Ceil(float64(memory) * expansion))
 	if mmap && encoded > 0 {
 		return max(size, uint64(encoded))
 	}
@@ -326,7 +326,7 @@ func applyTieredRatio(value uint64, enabled bool, ratio float64) uint64 {
 	if !enabled {
 		return value
 	}
-	return uint64(math.Ceil(float64(value) * ratio))
+	return clampLoadBytes(math.Ceil(float64(value) * ratio))
 }
 
 func addPreparedLoadBytes(a, b uint64) uint64 {
@@ -336,9 +336,12 @@ func addPreparedLoadBytes(a, b uint64) uint64 {
 	return a + b
 }
 
-// Saturate before converting: an out-of-range float-to-uint conversion can wrap.
 func scaleLoadBytes(bytes, factor float64) uint64 {
-	size := bytes * factor
+	return clampLoadBytes(bytes * factor)
+}
+
+// Saturate before converting: an out-of-range float-to-uint conversion can wrap.
+func clampLoadBytes(size float64) uint64 {
 	if math.IsNaN(size) || size < 0 || size >= float64(math.MaxUint64) {
 		return math.MaxUint64
 	}

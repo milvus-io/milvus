@@ -296,6 +296,8 @@ func TestEstimateSegmentFinalResourceAllowsZeroTieredRatio(t *testing.T) {
 }
 
 func TestEstimateFinalArtifactsWithoutDecodedSize(t *testing.T) {
+	require.Equal(t, uint64(math.MaxUint64), artifactBytes(0, math.MaxInt64, 3, false))
+	require.Equal(t, uint64(math.MaxUint64), applyTieredRatio(math.MaxUint64, true, 1))
 	info := &querypb.SegmentLoadInfo{
 		TextStatsLogs:    map[int64]*datapb.TextIndexStats{100: {LogSize: 80}},
 		JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{101: {LogSize: 100}},
