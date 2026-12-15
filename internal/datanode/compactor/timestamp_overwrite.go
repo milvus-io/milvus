@@ -61,10 +61,10 @@ func overwriteRecordTimestamps(rec storage.Record, commitTs uint64) storage.Reco
 }
 
 // timestampOverwriteReader wraps a RecordReader and overwrites the timestamp
-// column of each record with commitTs. Used in merge-sort and sort compaction
+// column of each record with commitTs. Used in merge-sort and clustering compaction
 // paths where we cannot intercept individual records before writing.
 //
-// Downstream consumers (storage.MergeSort, storage.Sort) treat records returned
+// Downstream consumers treat records returned
 // from Next() as reader-owned and do not call Release on them. Each wrapper
 // produced by overwriteRecordTimestamps holds a Retain'd reference on the inner
 // record plus an allocated tsArray, so the reader must Release the previous

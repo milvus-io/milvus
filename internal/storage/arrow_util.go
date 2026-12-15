@@ -25,8 +25,10 @@ import (
 	"github.com/apache/arrow/go/v17/arrow/memory"
 	"github.com/apache/arrow/go/v17/arrow/memory/mallocator"
 	"github.com/samber/lo"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/storage/deltacodec"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -410,6 +412,91 @@ func GenerateEmptyArrayFromSchema(schema *schemapb.FieldSchema, numRows int) (ar
 	}
 
 	return builder.NewArray(), nil
+}
+
+// MutationLiteralSize estimates the variable payload in the destination
+// column. The caller accounts for the fixed-width slots and offsets.
+func MutationLiteralSize(v *schemapb.UpdateLiteral, field *schemapb.FieldSchema) uint64 {
+	row := v.GetArrayValue()
+	if row == nil {
+		return uint64(len(v.GetScalarValue().GetStringData()))
+	}
+	if !typeutil.IsNativeListArrayField(field) {
+		return uint64(proto.Size(row))
+	}
+	// The scalar size charges at least one byte per element. Reserve a
+	// validity bitmap for nullable list elements as well.
+	n := uint64(getArrayScalarFieldMemorySize(row, field.GetElementType()))
+	return n + (n+7)/8
+}
+
+// ApplyMutationLiterals rebuilds one assigned column in its base storage type.
+// Each pair holds a slice-relative row index and its literal, in strictly increasing row order.
+// Copy untouched values as-is, including nulls in fields with defaults.
+func ApplyMutationLiterals(base arrow.Array, field *schemapb.FieldSchema, values []typeutil.Pair[int, *schemapb.UpdateLiteral]) (arrow.Array, error) {
+	expected, err := ArrowTypeForField(field)
+	if err != nil {
+		return nil, err
+	}
+	if base == nil || !arrow.TypeEqual(base.DataType(), expected) {
+		return nil, merr.WrapErrDataIntegrityMsg("invalid base column for UPDATE field %d", field.GetFieldID())
+	}
+	b := array.NewBuilder(memory.DefaultAllocator, expected)
+	defer b.Release()
+	b.Reserve(base.Len())
+	f := deltacodec.Field{ID: field.GetFieldID(), Type: field.GetDataType(), Element: field.GetElementType(), ElementNullable: &field.ElementNullable}
+	// Reuse the first Arrow value for shared ARRAY literals without retaining a second copy.
+	var encodedAt map[*schemapb.ScalarField]int
+	for i := range base.Len() {
+		if len(values) == 0 || values[0].A != i {
+			if _, err := appendValueAt(b, base, i, field, appendValueDefault{}); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		v := values[0].B
+		values = values[1:]
+		if v.GetSetNull() && !field.GetNullable() {
+			return nil, merr.WrapErrDataIntegrityMsg("NULL assignment for required field %d", f.ID)
+		}
+		// UPDATE stores every ARRAY as a List. Base binlogs still use
+		// protobuf Binary for arrays with non-nullable elements.
+		if row := v.GetArrayValue(); row != nil && f.Type == schemapb.DataType_Array {
+			if typeutil.IsNativeListArrayField(field) {
+				err = SerializeNativeArrayRow(b, row, field)
+			} else {
+				bd := b.(*array.BinaryBuilder)
+				if first, ok := encodedAt[row]; ok {
+					// Grow before borrowing bytes that a reallocation could invalidate.
+					if n := len(bd.Value(first)); n > bd.DataCap()-bd.DataLen() {
+						bd.ReserveData(max(n, bd.DataCap()))
+					}
+					bd.Append(bd.Value(first))
+					continue
+				}
+				data, err := proto.Marshal(row)
+				if err != nil {
+					return nil, merr.WrapErrSerializationFailed(err, "failed to marshal ScalarField")
+				}
+				if encodedAt == nil {
+					encodedAt = make(map[*schemapb.ScalarField]int)
+				}
+				encodedAt[row] = i
+				bd.Append(data)
+			}
+			if err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if err := deltacodec.AppendLiteral(b, f, v); err != nil {
+			return nil, err
+		}
+	}
+	if len(values) != 0 {
+		return nil, merr.WrapErrServiceInternalMsg("invalid UPDATE row index %d for field %d", values[0].A, f.ID)
+	}
+	return b.NewArray(), nil
 }
 
 // RecordBuilder gathers rows into owned Arrow columns for one output batch.

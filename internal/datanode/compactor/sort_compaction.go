@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/internal/flushcommon/io"
 	"github.com/milvus-io/milvus/internal/metastore/kv/binlog"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storage/deltacodec"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/metrics"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -276,18 +277,18 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context, columns util.Sorte
 
 	phaseStart = time.Now()
 	readBytes := budget.ReadBatchBytes(1)
-	deletePKs, err := compaction.ComposeDeleteFromDeltalogs(ctx, pkField.DataType, t.plan.SegmentBinlogs[0],
-		storage.WithBufferSize(readBytes),
+	deltas, err := loadMixDeltas(ctx, t.plan, segment, pkField, t.currentTime,
+		deltacodec.NewFieldProjection(t.plan.GetSchema()), readBytes,
 		storage.WithDownloader(t.binlogIO.Download),
 		storage.WithStorageConfig(t.compactionParams.StorageConfig))
 	if err != nil {
-		log.Warn(ctx, "load deletePKs failed", mlog.Err(err))
+		log.Warn(ctx, "load segment deltas failed", mlog.Err(err))
 		return nil, err
 	}
 	loadDeltaCost := time.Since(phaseStart)
 	hasTTLField := t.ttlFieldID >= common.StartOfUserFieldID
 
-	entityFilter := compaction.NewEntityFilter(deletePKs, t.plan.GetCollectionTtl(), t.currentTime, t.plan.GetSegmentBinlogs()[0].GetCommitTimestamp())
+	entityFilter := deltas.EntityFilter
 	var predicate func(r storage.Record, ri, i int) bool
 	switch pkField.DataType {
 	case schemapb.DataType_Int64:
@@ -349,10 +350,11 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context, columns util.Sorte
 	rr = newMaterializedRecordReader(rr, materializer)
 	initReaderCost := time.Since(phaseStart)
 
-	rr = wrapReaderWithTimestampOverwrite(rr, t.plan.GetSegmentBinlogs()[0].GetCommitTimestamp())
+	// Normalize commit timestamps after sorting and replaying any UPDATEs.
+	output := &updateRecordWriter{RecordWriter: srw, deltas: deltas, limit: uint64(writeBytes)}
 	defer rr.Close()
 	rrs := []storage.RecordReader{rr}
-	numValidRows, sortTimings, err := storage.Sort(uint64(writeBytes), writerSchema, rrs, srw, predicate, t.sortByFieldIDs, columns.Capture(t.plan.GetSchema()))
+	numValidRows, sortTimings, err := storage.Sort(uint64(writeBytes), writerSchema, rrs, output, predicate, t.sortByFieldIDs, columns.Capture(t.plan.GetSchema()))
 	if err != nil {
 		log.Warn(ctx, "sort failed", mlog.Err(err))
 		return nil, err
@@ -431,7 +433,7 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context, columns util.Sorte
 		mlog.Int("deleted rows", entityFilter.GetDeletedCount()),
 		mlog.Int("expired rows", entityFilter.GetExpiredCount()),
 		mlog.Int("deltaLogCount", len(t.plan.SegmentBinlogs[0].GetDeltalogs())),
-		mlog.Int("deletePKCount", len(deletePKs)),
+		mlog.Int("deletePKCount", entityFilter.GetDeltalogDeleteCount()),
 		mlog.Bool("useManifest", t.manifest != ""),
 		mlog.Duration("initWriterCost", initWriterCost),
 		mlog.Duration("loadDeltaCost", loadDeltaCost),
