@@ -7828,7 +7828,8 @@ ChunkedSegmentSealedImpl::resolve_field_data_warmup_policy(
     FieldId field_id,
     const SegmentLoadInfo& segment_load_info,
     const SealedFieldLayoutPtr& schema_snapshot,
-    const std::string& explicit_warmup_policy) const {
+    const std::string& explicit_warmup_policy,
+    const BitsetType* interim_ready) const {
     // System fields do not carry user-field warmup settings and are not
     // represented in user-field bitsets. They should not affect group warmup
     // aggregation.
@@ -7847,15 +7848,19 @@ ChunkedSegmentSealedImpl::resolve_field_data_warmup_policy(
     // Do not predict whether an interim index may be generated later. Before an
     // index exists, raw vector data is the search-critical representation and
     // follows vector-index warmup.
-    bool has_index = segment_load_info.HasIndexInfo(field_id);
-    if (!has_index) {
-        auto snapshot = CapturePublishedState();
-        has_index = snapshot != nullptr &&
-                    get_bit_if_present(snapshot->binlog_index_bitset, field_id);
+    const auto& field_meta = (*schema_snapshot)[field_id];
+    const bool is_vector = IsVectorDataType(field_meta.get_data_type());
+    bool has_index = is_vector && segment_load_info.HasIndexInfo(field_id);
+    if (is_vector && !has_index) {
+        if (interim_ready) {
+            has_index = get_bit_if_present(*interim_ready, field_id);
+        } else {
+            auto snapshot = CapturePublishedState();
+            has_index =
+                snapshot &&
+                get_bit_if_present(snapshot->binlog_index_bitset, field_id);
+        }
     }
-
-    const auto& field_meta = schema_snapshot->operator[](field_id);
-    auto is_vector = IsVectorDataType(field_meta.get_data_type());
 
     // explicit_warmup_policy is the field-data override carried by the current
     // load request. It is normally authoritative. The only exception is vector
@@ -8633,7 +8638,7 @@ ChunkedSegmentSealedImpl::BuildStructElementOffsets(
     }
 }
 
-void
+ChunkedSegmentSealedImpl::FieldWarmups
 ChunkedSegmentSealedImpl::PrepareExternalColumnGroups(
     const SegmentLoadInfo& segment_load_info,
     const SealedFieldLayoutPtr& schema_snapshot,
@@ -8698,6 +8703,9 @@ ChunkedSegmentSealedImpl::PrepareExternalColumnGroups(
         ResolveVortexColumnGroupLocalFormats(column_groups, schema_snapshot);
     diff.column_groups_to_load.reserve(column_groups->size());
     diff.column_groups_to_lazyload.reserve(column_groups->size());
+    FieldWarmups warmups;
+    warmups.reserve(schema_snapshot->get_field_ids().size());
+    const auto snapshot = CapturePublishedState();
     for (auto& [cg_index, all_fields] : cg_field_ids) {
         std::vector<FieldId> eager_fields;
         std::vector<FieldId> lazy_fields;
@@ -8706,6 +8714,15 @@ ChunkedSegmentSealedImpl::PrepareExternalColumnGroups(
             const auto& field_meta = (*schema_snapshot)[field_id];
             const bool field_is_vector =
                 IsVectorDataType(field_meta.get_data_type());
+            auto [it, inserted] = warmups.try_emplace(field_id);
+            if (inserted) {
+                it->second = resolve_field_data_warmup_policy(
+                    field_id,
+                    segment_load_info,
+                    schema_snapshot,
+                    {},
+                    snapshot ? &snapshot->binlog_index_bitset : nullptr);
+            }
             const auto pk_field_id = schema_snapshot->get_primary_field_id();
             if (pk_field_id.has_value() &&
                 pk_field_id.value().get() == field_id.get() &&
@@ -8713,9 +8730,7 @@ ChunkedSegmentSealedImpl::PrepareExternalColumnGroups(
                 eager_fields.push_back(field_id);
                 continue;
             }
-            const auto warmup_str = resolve_field_data_warmup_policy(
-                field_id, segment_load_info, schema_snapshot);
-            const auto resolved = getCacheWarmupPolicy(warmup_str,
+            const auto resolved = getCacheWarmupPolicy(it->second,
                                                        field_is_vector,
                                                        /*is_index=*/false,
                                                        /*in_load_list=*/true);
@@ -8759,6 +8774,7 @@ ChunkedSegmentSealedImpl::PrepareExternalColumnGroups(
             }
         }
     }
+    return warmups;
 }
 
 FieldLoadPolicy
@@ -8769,7 +8785,8 @@ ChunkedSegmentSealedImpl::PrepareFieldLoadPolicy(
     const storage::MmapConfig& config,
     bool eager,
     bool vortex,
-    const std::string& warmup_override) const {
+    const std::string& warmup_override,
+    const FieldWarmups* warmups) const {
     bool vector = false;
     bool has_setting = false;
     bool enabled = false;
@@ -8780,9 +8797,14 @@ ChunkedSegmentSealedImpl::PrepareFieldLoadPolicy(
         const auto [has, mmap] = fields->MmapEnabled(id);
         has_setting = has_setting || has;
         enabled = enabled || mmap;
-        AccumulateWarmupPolicyForGroup(
-            resolve_field_data_warmup_policy(id, info, fields, warmup_override),
-            warmup);
+        if (warmups) {
+            AccumulateWarmupPolicyForGroup(warmups->at(id), warmup);
+        } else {
+            AccumulateWarmupPolicyForGroup(
+                resolve_field_data_warmup_policy(
+                    id, info, fields, warmup_override),
+                warmup);
+        }
     }
     return {has_setting ? enabled
                         : (vector ? config.GetVectorFieldEnableMmap()
@@ -8903,8 +8925,13 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
     if (!ShouldBuildInterimIndexes()) {
         diff.interim_indexes_to_build.clear();
     }
-    PrepareColumnGroupActions(
-        segment_load_info, diff, schema_snapshot, existing);
+    // Keep raw field policies only until their group policies are finalized.
+    FieldWarmups external_warmups;
+    if (diff.load_external_manifest) {
+        external_warmups = PrepareExternalColumnGroups(
+            segment_load_info, schema_snapshot, existing, diff);
+    }
+    PrepareColumnGroupActions(segment_load_info, diff, schema_snapshot);
 
     // Default fills and mark-only fields both affect offsets, so plan before
     // partitioning them. Re-adding a same-name struct invalidates the old table.
@@ -8966,7 +8993,11 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
     }
 
     PrepareColumnGroupPolicies(
-        segment_load_info, diff, schema_snapshot, config);
+        segment_load_info,
+        diff,
+        schema_snapshot,
+        config,
+        diff.load_external_manifest ? &external_warmups : nullptr);
     diff.ForEachColumnGroup([&](const auto& action) {
         if (!diff.text_indexes_to_create.empty()) {
             for (const auto id : action.field_ids) {
@@ -9043,12 +9074,7 @@ void
 ChunkedSegmentSealedImpl::PrepareColumnGroupActions(
     const SegmentLoadInfo& segment_load_info,
     LoadDiff& diff,
-    const SealedFieldLayoutPtr& schema_snapshot,
-    const LoadDiffInputState& existing) const {
-    if (diff.load_external_manifest) {
-        PrepareExternalColumnGroups(
-            segment_load_info, schema_snapshot, existing, diff);
-    }
+    const SealedFieldLayoutPtr& schema_snapshot) const {
     if (diff.column_groups_to_load.empty() &&
         diff.column_groups_to_lazyload.empty() &&
         diff.column_groups_to_replace.empty() &&
@@ -9164,7 +9190,8 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupPolicies(
     const SegmentLoadInfo& segment_load_info,
     LoadDiff& diff,
     const SealedFieldLayoutPtr& schema_snapshot,
-    const storage::MmapConfig& config) const {
+    const storage::MmapConfig& config,
+    const FieldWarmups* warmups) const {
     std::unordered_set<FieldId> interim_fields;
     for (const auto& ids : diff.interim_indexes_to_build) {
         interim_fields.insert(ids.begin(), ids.end());
@@ -9175,8 +9202,14 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupPolicies(
             const auto& ids = action.field_ids;
             const bool vortex = diff.column_group_formats.at(group) ==
                                 VortexColumnGroupLocalFormat::Vortex;
-            auto policy = PrepareFieldLoadPolicy(
-                ids, segment_load_info, schema_snapshot, config, eager, vortex);
+            auto policy = PrepareFieldLoadPolicy(ids,
+                                                 segment_load_info,
+                                                 schema_snapshot,
+                                                 config,
+                                                 eager,
+                                                 vortex,
+                                                 {},
+                                                 warmups);
             policy.timestamp_warmup_policy =
                 WarmupPolicyToString(getCacheWarmupPolicy("", false, false));
             const bool allow_proxy =

@@ -3273,20 +3273,24 @@ TEST(LazyManifest, ExternalMappedColumnsStayColdUntilRead) {
         auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
         ASSERT_NE(sealed, nullptr);
         auto plan = sealed->PrepareLoadPlan(nullptr);
-        auto estimate = [](const auto& prepared) {
-            return EstimateLoadDiffResources(
-                       prepared.load_info, prepared.diff, prepared.fields)
-                .profile.added_usage;
-        };
         {
             policies.scalarFieldCacheWarmupPolicy =
                 CacheWarmupPolicy::CacheWarmupPolicy_Sync;
             CacheWarmupPolicyGuard enabled(policies);
             auto eager = sealed->PrepareLoadPlan(nullptr);
-            const auto hot = estimate(*eager);
-            EXPECT_GE(hot.memory_bytes + hot.disk_bytes, 4096);
-            const auto cold = estimate(*plan);
-            EXPECT_EQ(cold.memory_bytes + cold.disk_bytes, 0);
+            const auto hot = EstimateLoadDiffResources(
+                eager->load_info, eager->diff, eager->fields);
+            EXPECT_GE(hot.profile.added_usage.memory_bytes +
+                          hot.profile.added_usage.disk_bytes,
+                      hot.non_evictable.memory_bytes + 4096);
+            // A cold plan still owns proxy and schema metadata, but changing
+            // the live policy must not make it reserve the sampled payload.
+            const auto cold = EstimateLoadDiffResources(
+                plan->load_info, plan->diff, plan->fields);
+            EXPECT_GT(cold.non_evictable.memory_bytes, 0);
+            EXPECT_EQ(cold.profile.added_usage.memory_bytes,
+                      cold.non_evictable.memory_bytes);
+            EXPECT_EQ(cold.profile.added_usage.disk_bytes, 0);
         }
         milvus::tracer::TraceContext trace_ctx;
         ASSERT_NO_THROW(segment->Load(trace_ctx, nullptr));

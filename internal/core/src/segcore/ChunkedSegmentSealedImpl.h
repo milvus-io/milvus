@@ -1685,7 +1685,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         FieldId field_id,
         const SegmentLoadInfo& segment_load_info,
         const SealedFieldLayoutPtr& schema_snapshot,
-        const std::string& explicit_warmup_policy = "") const;
+        const std::string& explicit_warmup_policy = "",
+        const BitsetType* interim_ready = nullptr) const;
 
     SealedFieldLayoutPtr
     CaptureFieldLayout() const;
@@ -2367,7 +2368,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                   const SealedFieldLayoutPtr& schema_snapshot,
                   milvus::monitor::SegmentLoadTiming* timing = nullptr);
 
-    void
+    using FieldWarmups = std::unordered_map<FieldId, std::string>;
+    FieldWarmups
     PrepareExternalColumnGroups(const SegmentLoadInfo& info,
                                 const SealedFieldLayoutPtr& fields,
                                 const LoadDiffInputState& existing,
@@ -2381,7 +2383,8 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                            const storage::MmapConfig& config,
                            bool eager,
                            bool vortex = false,
-                           const std::string& warmup_override = {}) const;
+                           const std::string& warmup_override = {},
+                           const FieldWarmups* warmups = nullptr) const;
 
     void
     PrepareLoadActions(const SegmentLoadInfo& info,
@@ -2392,14 +2395,14 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
     void
     PrepareColumnGroupActions(const SegmentLoadInfo& info,
                               LoadDiff& diff,
-                              const SealedFieldLayoutPtr& fields,
-                              const LoadDiffInputState& existing) const;
+                              const SealedFieldLayoutPtr& fields) const;
 
     void
     PrepareColumnGroupPolicies(const SegmentLoadInfo& info,
                                LoadDiff& diff,
                                const SealedFieldLayoutPtr& fields,
-                               const storage::MmapConfig& config) const;
+                               const storage::MmapConfig& config,
+                               const FieldWarmups* warmups = nullptr) const;
 
     void
     Reopen(milvus::OpContext* op_ctx, SealedFieldLayoutPtr sch);
