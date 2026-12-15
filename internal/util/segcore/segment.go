@@ -633,7 +633,7 @@ func setEstimateColumnGroups(dst *segcorepb.SegmentLoadInfo, schema *schemapb.Co
 	if len(info.GetBinlogPaths()) != 0 || info.GetStats().GetLoadResource() == nil {
 		return
 	}
-	groups, _ := loadresource.ResolveSegmentEstimateLogs(schema, info)
+	groups := loadresource.ResolveSegmentEstimateFields(schema, info)
 	dst.EstimateColumnGroups = convertFieldBinlogs(groups)
 }
 

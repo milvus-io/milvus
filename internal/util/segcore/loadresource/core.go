@@ -98,7 +98,7 @@ func MarshalResourceEstimateRequest(ctx context.Context, schemas []*schemapb.Col
 		if loadInfo == nil {
 			return nil, merr.WrapErrServiceInternalMsg("segment load info is nil")
 		}
-		fields, _ := ResolveSegmentEstimateLogs(schema, loadInfo)
+		fields := ResolveSegmentEstimateFields(schema, loadInfo)
 		segment := &cgopb.SegmentLoadResources{
 			Schema:             schema,
 			Fields:             make([]*segcorepb.FieldBinlog, 0, len(fields)),

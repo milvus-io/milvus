@@ -245,7 +245,7 @@ func TestLoaderSingleAdmission(t *testing.T) {
 	}
 	plan := &segcore.SegmentLoadPlan{NativeLoading: loadresource.SegmentResourceUsage{MemoryBytes: 10, DiskBytes: 1}}
 	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{{FieldID: 100, IsPrimaryKey: true}}}
-	for _, mode := range []pkLoadMode{eagerPK, lazyPK, reusePK} {
+	for _, mode := range []pkLoadMode{eagerPK, lazyPK, skipPK, reusePK} {
 		a, err := loader.admitNativePlan(t.Context(), schema, info, plan, mode)
 		require.NoError(t, err)
 		require.Equal(t, 1, loader.pacer.ledger.active)
@@ -256,7 +256,7 @@ func TestLoaderSingleAdmission(t *testing.T) {
 	a, err := loader.admitNativePlan(t.Context(), nil, &querypb.SegmentLoadInfo{}, zero, reusePK)
 	require.NoError(t, err)
 	require.Nil(t, a)
-	require.Equal(t, []LoadResource{{MemorySize: 30, DiskSize: 1}, {MemorySize: 23, DiskSize: 1}, {MemorySize: 16, DiskSize: 1}}, reserved)
+	require.Equal(t, []LoadResource{{MemorySize: 30, DiskSize: 1}, {MemorySize: 16, DiskSize: 1}, {MemorySize: 16, DiskSize: 1}, {MemorySize: 16, DiskSize: 1}}, reserved)
 	require.Equal(t, reserved, released)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()

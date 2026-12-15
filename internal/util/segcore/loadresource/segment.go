@@ -108,27 +108,22 @@ func estimateTantivyValidityBitmapBytes(numRows int64) uint64 {
 	return words * bytesPerWord
 }
 
-// ResolveSegmentEstimateLogs returns the raw and delta metadata consumed by
-// the estimators. Internal Storage V3 descriptors are adapted to pathless
-// FieldBinlogs; all other SegmentLoadInfo metadata remains unchanged.
-func ResolveSegmentEstimateLogs(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo) ([]*datapb.FieldBinlog, []*datapb.FieldBinlog) {
-	binlogs := loadInfo.GetBinlogPaths()
-	deltalogs := loadInfo.GetDeltalogs()
-	if len(binlogs) > 0 {
-		return binlogs, deltalogs
+func manifestEstimateStats(schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) *datapb.Statistics {
+	if len(info.GetBinlogPaths()) > 0 || info.GetStorageVersion() != storage.StorageV3 ||
+		info.GetManifestPath() == "" || typeutil.IsExternalCollection(schema) || info.GetStats().GetLoadResource() == nil {
+		return nil
 	}
-	if loadInfo.GetStorageVersion() != storage.StorageV3 || loadInfo.GetManifestPath() == "" || typeutil.IsExternalCollection(schema) {
-		return binlogs, deltalogs
-	}
+	return info.GetStats()
+}
 
-	stats := loadInfo.GetStats()
-	resource := stats.GetLoadResource()
-	if resource == nil {
-		return binlogs, deltalogs
+// ResolveSegmentEstimateFields adapts internal V3 descriptors to pathless field binlogs.
+func ResolveSegmentEstimateFields(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo) []*datapb.FieldBinlog {
+	stats := manifestEstimateStats(schema, loadInfo)
+	if stats == nil {
+		return loadInfo.GetBinlogPaths()
 	}
-
-	groups := resource.GetColumnGroups()
-	binlogs = make([]*datapb.FieldBinlog, 0, len(groups))
+	groups := stats.GetLoadResource().GetColumnGroups()
+	binlogs := make([]*datapb.FieldBinlog, 0, len(groups))
 	for _, group := range groups {
 		binlogs = append(binlogs, &datapb.FieldBinlog{
 			FieldID:     group.GetGroupId(),
@@ -140,14 +135,19 @@ func ResolveSegmentEstimateLogs(schema *schemapb.CollectionSchema, loadInfo *que
 		})
 	}
 
-	deltalogs = nil
-	if deltaSize := stats.GetDeltaBinlogSize(); deltaSize > 0 {
-		deltalogs = []*datapb.FieldBinlog{{
-			Binlogs: []*datapb.Binlog{{MemorySize: deltaSize}},
-		}}
-	}
+	return binlogs
+}
 
-	return binlogs, deltalogs
+// ResolveSegmentEstimateDeltaLogs avoids building column groups for delta-only estimates.
+func ResolveSegmentEstimateDeltaLogs(schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo) []*datapb.FieldBinlog {
+	stats := manifestEstimateStats(schema, info)
+	if stats == nil {
+		return info.GetDeltalogs()
+	}
+	if size := stats.GetDeltaBinlogSize(); size > 0 {
+		return []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{MemorySize: size}}}}
+	}
+	return nil
 }
 
 func hasIndexArtifact(info *querypb.FieldIndexInfo) bool {
@@ -179,7 +179,7 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 	estimate := core.GetSegments()[0]
 	inevictable := SegmentResourceUsage{MemoryBytes: estimate.GetTimestampMemoryBytes()}
 	evictable := SegmentResourceUsage{MemoryBytes: estimate.GetFinalMemoryBytes(), DiskBytes: estimate.GetFinalDiskBytes()}
-	_, deltalogs := ResolveSegmentEstimateLogs(schema, loadInfo)
+	deltalogs := ResolveSegmentEstimateDeltaLogs(schema, loadInfo)
 	for _, fieldBinlog := range loadInfo.GetStatslogs() {
 		inevictable.MemoryBytes += uint64(fieldBinlogMemorySize(fieldBinlog))
 	}
@@ -217,24 +217,22 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 
 // EstimateAncillaryLoadingResource counts PK stats for a new base and delta logs for each prepare.
 //
+// A nil pkPeak skips PK loading. An eager load with an unknown peak uses explicit PK logs.
 // For each plan, EstimateLoadDiffResources in SegmentResourceEstimator.cpp
 // estimates the native actions. PreparedNativeLoadingResource applies tiered
 // eviction and the interim index expansion factor. The loader adds GPU
 // requirements in admitNativePlan. The pacer checks GPU capacity and caps
 // shared overhead across concurrent admissions.
-func EstimateAncillaryLoadingResource(schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, pkPeak uint64) SegmentResourceUsage {
+func EstimateAncillaryLoadingResource(schema *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, pkPeak *uint64) SegmentResourceUsage {
 	return estimateAncillaryLoadingResource(schema, info, pkPeak, DefaultSegmentLoadingEstimateOptions())
 }
 
-func estimateAncillaryLoadingResource(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, pkPeak uint64, options SegmentLoadingEstimateOptions) SegmentResourceUsage {
+func estimateAncillaryLoadingResource(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, pkPeak *uint64, options SegmentLoadingEstimateOptions) SegmentResourceUsage {
 	var usage SegmentResourceUsage
 	// The resolver may report the same PK stats as the explicit logs, or
 	// supply their only estimate from the manifest.
 	var pkBytes uint64
-	var pk *schemapb.FieldSchema
-	if pkPeak > 0 {
-		pk, _ = typeutil.GetPrimaryFieldSchema(schema)
-	}
+	pk, _ := typeutil.GetPrimaryFieldSchema(schema)
 	for _, fieldBinlog := range loadInfo.GetStatslogs() {
 		size := loadingFieldBinlogMemorySize(fieldBinlog)
 		if pk != nil && pk.GetFieldID() == fieldBinlog.GetFieldID() {
@@ -243,14 +241,16 @@ func estimateAncillaryLoadingResource(schema *schemapb.CollectionSchema, loadInf
 			usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, size)
 		}
 	}
-	usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, max(pkPeak, pkBytes))
+	if pkPeak != nil {
+		usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, max(*pkPeak, pkBytes))
+	}
 	usage.MemoryBytes = addPreparedLoadBytes(usage.MemoryBytes, EstimateDeltaLoadingBytes(schema, loadInfo, options))
 	return usage
 }
 
 // EstimateDeltaLoadingBytes excludes PK stats already held by a reusable base.
 func EstimateDeltaLoadingBytes(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, options SegmentLoadingEstimateOptions) uint64 {
-	_, deltalogs := ResolveSegmentEstimateLogs(schema, loadInfo)
+	deltalogs := ResolveSegmentEstimateDeltaLogs(schema, loadInfo)
 	var total uint64
 	for _, fieldBinlog := range deltalogs {
 		expansionFactor := float64(2) // Go and C++ delete buffers coexist.

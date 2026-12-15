@@ -2172,8 +2172,8 @@ func (suite *SegmentLoaderDetailSuite) TestAncillaryPartialLoadUsesFullMetadata(
 		}
 	}
 
-	fullUsage := loadresource.EstimateAncillaryLoadingResource(schema, newLoadInfo(suite.collectionID), 0)
-	partialUsage := loadresource.EstimateAncillaryLoadingResource(suite.manager.Collection.Get(partialCollectionID).Schema(), newLoadInfo(partialCollectionID), 0)
+	fullUsage := loadresource.EstimateAncillaryLoadingResource(schema, newLoadInfo(suite.collectionID), new(uint64))
+	partialUsage := loadresource.EstimateAncillaryLoadingResource(suite.manager.Collection.Get(partialCollectionID).Schema(), newLoadInfo(partialCollectionID), new(uint64))
 	suite.EqualValues(40, fullUsage.MemoryBytes)
 	suite.Equal(fullUsage, partialUsage)
 }
@@ -2220,7 +2220,8 @@ func TestResolveSegmentEstimateLogs(t *testing.T) {
 	}
 	loadInfo := newLoadInfo()
 
-	binlogs, deltalogs := loadresource.ResolveSegmentEstimateLogs(schema, loadInfo)
+	binlogs := loadresource.ResolveSegmentEstimateFields(schema, loadInfo)
+	deltalogs := loadresource.ResolveSegmentEstimateDeltaLogs(schema, loadInfo)
 	assert.Empty(t, loadInfo.GetBinlogPaths())
 	assert.Len(t, binlogs, 1)
 	assert.Equal(t, int64(0), binlogs[0].GetFieldID())
@@ -2248,7 +2249,7 @@ func TestResolveSegmentEstimateLogs(t *testing.T) {
 		TieredEvictableMemoryCacheRatio: 1,
 		TieredEvictableDiskCacheRatio:   1,
 	}
-	assert.Equal(t, loadresource.EstimateAncillaryLoadingResource(schema, manual, 0), loadresource.EstimateAncillaryLoadingResource(schema, newLoadInfo(), 0))
+	assert.Equal(t, loadresource.EstimateAncillaryLoadingResource(schema, manual, new(uint64)), loadresource.EstimateAncillaryLoadingResource(schema, newLoadInfo(), new(uint64)))
 	adaptedUsage, err := estimateLogicalResourceUsageOfSegment(schema, newLoadInfo(), factor)
 	assert.NoError(t, err)
 	manualUsage, err := estimateLogicalResourceUsageOfSegment(schema, manual, factor)
@@ -2256,7 +2257,7 @@ func TestResolveSegmentEstimateLogs(t *testing.T) {
 	assert.Equal(t, manualUsage, adaptedUsage)
 
 	loadInfo.GetStats().InsertBinlogSize = 99
-	binlogs, _ = loadresource.ResolveSegmentEstimateLogs(schema, loadInfo)
+	binlogs = loadresource.ResolveSegmentEstimateFields(schema, loadInfo)
 	assert.Len(t, binlogs, 1)
 
 	for name, mutate := range map[string]func(*querypb.SegmentLoadInfo, *schemapb.CollectionSchema){
@@ -2279,7 +2280,8 @@ func TestResolveSegmentEstimateLogs(t *testing.T) {
 			info.BinlogPaths = []*datapb.FieldBinlog{{FieldID: 99}}
 			testSchema := newSchema()
 			mutate(info, testSchema)
-			gotBinlogs, gotDeltalogs := loadresource.ResolveSegmentEstimateLogs(testSchema, info)
+			gotBinlogs := loadresource.ResolveSegmentEstimateFields(testSchema, info)
+			gotDeltalogs := loadresource.ResolveSegmentEstimateDeltaLogs(testSchema, info)
 			assert.Equal(t, info.GetBinlogPaths(), gotBinlogs)
 			assert.Equal(t, info.GetDeltalogs(), gotDeltalogs)
 		})
@@ -2290,7 +2292,8 @@ func TestResolveSegmentEstimateLogs(t *testing.T) {
 		info.Stats.InsertBinlogSize = 0
 		info.Stats.LoadResource.ColumnGroups = nil
 
-		gotBinlogs, gotDeltalogs := loadresource.ResolveSegmentEstimateLogs(schema, info)
+		gotBinlogs := loadresource.ResolveSegmentEstimateFields(schema, info)
+		gotDeltalogs := loadresource.ResolveSegmentEstimateDeltaLogs(schema, info)
 		assert.Empty(t, gotBinlogs)
 		assert.Len(t, gotDeltalogs, 1)
 		assert.EqualValues(t, 50, gotDeltalogs[0].GetBinlogs()[0].GetMemorySize())

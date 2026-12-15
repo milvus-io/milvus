@@ -1380,16 +1380,15 @@ func (loader *segmentLoader) admitNativePlan(ctx context.Context, schema *schema
 	if pk == reusePK {
 		extra = loadresource.EstimateDeltaLoadingBytes(schema, info, loadresource.DefaultSegmentLoadingEstimateOptions())
 	} else {
-		var pkPeak uint64
+		var pkPeak *uint64
 		if pk == eagerPK {
 			size, err := packed.NewStatsResolverFromLoadInfo(info).WithLoadManifest(ctx).BloomFilterMemorySize(ctx, GetPkField(schema).GetFieldID())
 			if err != nil {
 				return nil, err
 			}
 			// The encoded and decoded PK stats coexist during eager loading.
-			if size > 0 {
-				pkPeak = uint64(size) * 2
-			}
+			peak := uint64(max(size, 0)) * 2
+			pkPeak = &peak
 		}
 		extra = loadresource.EstimateAncillaryLoadingResource(schema, info, pkPeak).MemoryBytes
 	}
