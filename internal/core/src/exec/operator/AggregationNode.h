@@ -25,6 +25,7 @@
 #include "common/protobuf_utils.h"
 #include "exec/Driver.h"
 #include "exec/operator/Operator.h"
+#include "exec/operator/query-agg/ExtremaTopK.h"
 #include "exec/operator/query-agg/GroupingSet.h"
 #include "plan/PlanNode.h"
 
@@ -80,6 +81,7 @@ class PhyAggregationNode : public Operator {
  private:
     RowVectorPtr output_;
     std::unique_ptr<GroupingSet> grouping_set_;
+    std::unique_ptr<ExtremaTopK> extrema_;
     std::shared_ptr<const plan::AggregationNode> aggregationNode_;
     const bool isGlobal_;
 

@@ -49,6 +49,7 @@
 #include "nlohmann/json.hpp"
 #include "nlohmann/json_fwd.hpp"
 #include "pb/plan.pb.h"
+#include "segcore/SegcoreConfig.h"
 #include "pb/schema.pb.h"
 #include "plan/PlanNode.h"
 #include "plan/PlanNodeIdGenerator.h"
@@ -440,6 +441,32 @@ ProcessGroupByFields(const proto::plan::QueryPlanNode& query,
     }
 }
 
+// Only the planner may request this order. Recheck the physical layout here
+// because a worker may see a different schema version or group quota.
+static int64_t
+ExtremaBudget(const proto::plan::QueryPlanNode& query,
+              const SchemaPtr& schema,
+              const proto::plan::Aggregate& aggregate) {
+    const auto k = aggregate.extrema_topk();
+    if (k <= 0 || query.group_by_field_ids_size() != 1 ||
+        query.aggregates_size() != 1 || query.order_by_fields_size() != 0 ||
+        (aggregate.op() != planpb::max && aggregate.op() != planpb::min) ||
+        k > segcore::SegcoreConfig::default_config()
+                .get_max_group_by_groups()) {
+        return 0;
+    }
+    const auto key = FieldId(query.group_by_field_ids(0));
+    const auto value = FieldId(aggregate.field_id());
+    const auto& field = (*schema)[value];
+    if (schema->get_primary_field_id() != key ||
+        schema->GetFieldType(key) != DataType::INT64 || field.is_nullable() ||
+        field.is_element_nullable()) {
+        return 0;
+    }
+    const auto type = AggregationInputType(schema, value);
+    return type == DataType::FLOAT || type == DataType::DOUBLE ? k : 0;
+}
+
 // Helper function to process aggregates
 void
 ProcessAggregates(const proto::plan::QueryPlanNode& query,
@@ -507,6 +534,8 @@ ProcessAggregates(const proto::plan::QueryPlanNode& query,
                 agg_name, std::move(inputs), nullptr);
             aggregates.emplace_back(plan::AggregationNode::Aggregate(call));
             aggregates.back().rawInputTypes_.emplace_back(field_type);
+            aggregates.back().extrema_topk_ =
+                ExtremaBudget(query, schema, aggregate);
             if (aggregate.op() == planpb::percentile) {
                 if (aggregate.input_type() !=
                     static_cast<proto::schema::DataType>(field_type)) {

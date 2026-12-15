@@ -126,6 +126,7 @@ func (t *QueryTask) bindQueryOrder() error {
 			return err
 		}
 		// A partial group cannot be paged before all its contributions arrive.
+		order.hintExtrema(t.plan.GetQuery(), t.Limit)
 		t.Limit = typeutil.Unlimited
 		t.resultOrder = order
 		return nil
@@ -148,4 +149,21 @@ func (t *QueryTask) bindQueryOrder() error {
 	// without re-parsing serialized_expr_plan.
 	t.OrderByFields = orderByFields
 	return nil
+}
+
+// hintExtrema encodes only a total ordering of the form MAX DESC / MIN ASC,
+// key ASC. Workers independently check their physical layout and group quota.
+// The ordinary limit stays unlimited so ignoring the hint is always safe.
+func (order *aggregateOrder) hintExtrema(q *planpb.QueryPlanNode, k int64) {
+	if k <= 0 || len(q.GetGroupByFieldIds()) != 1 || len(q.GetAggregates()) != 1 || len(order.fields) != 2 {
+		return
+	}
+	if order.projection.IndexAt(order.positions[0]) != 1 || order.projection.IndexAt(order.positions[1]) != 0 || !order.fields[1].Ascending {
+		return
+	}
+	op := q.GetAggregates()[0]
+	asc := order.fields[0].Ascending
+	if (op.GetOp() == planpb.AggregateOp_max && !asc) || (op.GetOp() == planpb.AggregateOp_min && asc) {
+		op.ExtremaTopk = k
+	}
 }

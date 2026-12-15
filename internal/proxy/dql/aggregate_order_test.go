@@ -166,3 +166,41 @@ func TestAggregateOrderWorkerLimitAndNulls(t *testing.T) {
 	require.Equal(t, []int64{1}, page.GetFieldsData()[0].GetScalars().GetLongData().GetData())
 	require.Equal(t, []bool{false}, typeutil.GetFieldDataValidData(page.GetFieldsData()[1]))
 }
+
+func TestAggregateOrderExtremaBudget(t *testing.T) {
+	schema := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}},
+		StructArrayFields: []*schemapb.StructArrayFieldSchema{{Name: "items", Fields: []*schemapb.FieldSchema{
+			{FieldID: 102, Name: "items[v]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Float},
+		}}},
+	}
+	for _, tc := range []struct {
+		op, dir, key string
+		want         int64
+	}{
+		{"max", "desc", "", 2520},
+		{"min", "asc", "id:asc", 2520},
+		{"max", "desc", "id:desc", 0},
+		{"max", "asc", "", 0},
+		{"min", "desc", "", 0},
+		{"avg", "desc", "", 0},
+		{"sum", "desc", "", 0},
+		{"count", "desc", "", 0},
+	} {
+		expression := tc.op + "(items[v])"
+		aggs, err := agg.NewAggregate(tc.op, 102, expression, schemapb.DataType_Float)
+		require.NoError(t, err)
+		q := &planpb.QueryPlanNode{GroupByFieldIds: []int64{100}, Aggregates: agg.AggregatesToPB(aggs)}
+		specs := []string{expression + ":" + tc.dir}
+		if tc.key != "" {
+			specs = append(specs, tc.key)
+		}
+		order, err := planAggregateOrder(schema, q, []string{expression}, []string{"id"}, specs, aggs)
+		require.NoError(t, err)
+		order.hintExtrema(q, -1)
+		require.Zero(t, q.Aggregates[0].GetExtremaTopk())
+		order.hintExtrema(q, 2520)
+		require.Equal(t, tc.want, q.Aggregates[0].GetExtremaTopk(), specs)
+		require.Empty(t, q.GetOrderByFields())
+	}
+}

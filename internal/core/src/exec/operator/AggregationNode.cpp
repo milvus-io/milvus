@@ -39,6 +39,13 @@ PhyAggregationNode::PhyAggregationNode(
 void
 PhyAggregationNode::initialize() {
     Operator::initialize();
+    const auto& aggs = aggregationNode_->aggregates();
+    if (aggs.size() == 1 && aggs.front().extrema_topk_ > 0) {
+        extrema_ = std::make_unique<ExtremaTopK>(
+            aggs.front().extrema_topk_, aggs.front().call_->fun_name() == KMax);
+        aggregationNode_.reset();
+        return;
+    }
     // aggregation operator will always have single one source
     const auto& input_type = aggregationNode_->sources()[0]->output_type();
     auto hashers =
@@ -53,7 +60,26 @@ PhyAggregationNode::initialize() {
 
 void
 PhyAggregationNode::AddInput(RowVectorPtr& input) {
-    grouping_set_->addInput(input);
+    if (extrema_) {
+        // ProjectNode emits [primary key, measure] for this layout.
+        const auto keys =
+            std::static_pointer_cast<ColumnVector>(input->child(0));
+        const auto values =
+            std::static_pointer_cast<ColumnVector>(input->child(1));
+        AssertInfo(keys->nullCount() == 0 && values->nullCount() == 0,
+                   "unexpected null in a non-nullable extrema projection");
+        auto add = [&]<typename T>() {
+            return extrema_->AddBatch(keys->RawAsValues<int64_t>(),
+                                      values->RawAsValues<T>(),
+                                      input->size());
+        };
+        const bool valid = values->type() == DataType::FLOAT
+                               ? add.template operator()<float>()
+                               : add.template operator()<double>();
+        AssertInfo(valid, "NaN in ordered aggregate input");
+    } else {
+        grouping_set_->addInput(input);
+    }
     numInputRows_ += input->size();
 }
 
@@ -64,6 +90,28 @@ PhyAggregationNode::GetOutput() {
         return nullptr;
     }
     DeferLambda([&]() { finished_ = true; });
+    if (extrema_) {
+        if (extrema_->Size() == 0) {
+            return nullptr;
+        }
+        output_ = std::make_shared<RowVector>(output_type_, extrema_->Size());
+        const auto keys =
+            std::static_pointer_cast<ColumnVector>(output_->child(0));
+        const auto values =
+            std::static_pointer_cast<ColumnVector>(output_->child(1));
+        size_t index = 0;
+        extrema_->ForEach([&](int64_t id, double score) {
+            keys->SetValueAt<int64_t>(index, id);
+            if (values->type() == DataType::FLOAT) {
+                values->SetValueAt<float>(index, static_cast<float>(score));
+            } else {
+                values->SetValueAt<double>(index, score);
+            }
+            ++index;
+        });
+        numOutputRows_ += index;
+        return output_;
+    }
     const auto outputRowCount = isGlobal_ ? 1 : grouping_set_->outputRowCount();
     output_ = std::make_shared<RowVector>(output_type_, outputRowCount);
     const bool hasData = grouping_set_->getOutput(output_);
