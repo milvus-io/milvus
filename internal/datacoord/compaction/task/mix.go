@@ -81,7 +81,7 @@ func (t *MixCompactionTask) GetTaskResource() taskcommon.Resource {
 		if !measured {
 			size = taskresource.BoundedSegmentBasis(0, taskProto.GetMaxSize())
 		}
-		return taskresource.SortCompaction(size, taskProto.GetSchema(), false), measured
+		return taskresource.SortCompactionWithUpdates(size, taskProto.GetSchema(), false, segment.EnsureStats().GetUpdateNumRows()), measured
 	})
 }
 
@@ -586,7 +586,7 @@ func (t *MixCompactionTask) GetSlotUsage() int64 {
 	return t.GetTaskSlot()
 }
 
-// Merge sort retains all delete maps and V1 reader windows. Merge split
+// Merge sort retains all delta maps and V1 reader windows. Merge split
 // handles one input at a time.
 func mergeResource(compactionMeta meta.CompactionMeta, taskProto *datapb.CompactionTask, params compaction.Params) (taskcommon.Resource, bool) {
 	schema := taskProto.GetSchema()

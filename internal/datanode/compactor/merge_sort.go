@@ -69,8 +69,16 @@ func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, index
 
 	lineage := newTextSizeLineage(writerSchema, lobContext, binlogs)
 	mergeBudget := budget.ReadBatchBytes(len(binlogs))
+	projection := newUpdateProjection(plan.GetSchema())
 	segmentFilters := make([]compaction.EntityFilter, len(binlogs))
 	loadSegment := func(i int, s *datapb.CompactionSegmentBinlogs) error {
+		deltas, err := loadMixDeltas(ctx, plan, s, pkField, t.currentTime, projection, mergeBudget,
+			storage.WithDownloader(t.binlogIO.Download),
+			storage.WithStorageConfig(compactionParams.StorageConfig))
+		if err != nil {
+			return err
+		}
+		segmentFilters[i] = deltas.EntityFilter
 		textDecodeConfigs, err := lobContext.GetSourceTextColumnConfigs(s.GetManifest())
 		if err != nil {
 			return err
@@ -90,20 +98,12 @@ func (t *mixCompactionTask) mergeSortMultipleSegments(ctx context.Context, index
 			reader.Close()
 			return err
 		}
-		reader = newMaterializedRecordReader(reader, materializer)
+		reader = deltas.wrapReader(ctx, reader, uint64(mergeBudget), ttlFieldID, materializer)
 		if lineage != nil {
 			lineage.sources[i].present = existingFields
 		}
 		reader = wrapReaderWithTimestampOverwrite(reader, s.GetCommitTimestamp())
 		segmentReaders[i] = reader
-		delta, err := compaction.ComposeDeleteFromDeltalogs(ctx, pkField.DataType, s,
-			storage.WithBufferSize(mergeBudget),
-			storage.WithDownloader(t.binlogIO.Download),
-			storage.WithStorageConfig(compactionParams.StorageConfig))
-		if err != nil {
-			return err
-		}
-		segmentFilters[i] = compaction.NewEntityFilter(delta, plan.GetCollectionTtl(), t.currentTime, s.GetCommitTimestamp())
 		return nil
 	}
 	var loads errgroup.Group

@@ -22,6 +22,7 @@ import (
 	"fmt"
 	sio "io"
 	"path"
+	"slices"
 	"time"
 
 	"github.com/apache/arrow/go/v17/arrow"
@@ -159,6 +160,20 @@ func (t *bumpSchemaVersionCompactionTask) preCompact() error {
 
 func (t *bumpSchemaVersionCompactionTask) missingFunctionInputSchema(missingFunctions []*schemapb.FunctionSchema) (*schemapb.CollectionSchema, []int64, error) {
 	schema := t.plan.GetSchema()
+	fields, fieldIDs, err := functionInputFields(schema, missingFunctions)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &schemapb.CollectionSchema{
+		Name:               schema.GetName(),
+		Description:        schema.GetDescription(),
+		Fields:             fields,
+		EnableDynamicField: schema.GetEnableDynamicField(),
+		Properties:         schema.GetProperties(),
+	}, fieldIDs, nil
+}
+
+func functionInputFields(schema *schemapb.CollectionSchema, functions []*schemapb.FunctionSchema) ([]*schemapb.FieldSchema, []int64, error) {
 	seen := make(map[int64]struct{})
 	var fields []*schemapb.FieldSchema
 	var fieldIDs []int64
@@ -171,9 +186,7 @@ func (t *bumpSchemaVersionCompactionTask) missingFunctionInputSchema(missingFunc
 		fields = append(fields, field)
 		fieldIDs = append(fieldIDs, fieldID)
 	}
-	// Inputs were validated by schemaBumpDecision (missingFunctionMaterializations);
-	// this only assembles the read schema.
-	for _, functionSchema := range missingFunctions {
+	for _, functionSchema := range functions {
 		for _, inputFieldID := range functionSchema.GetInputFieldIds() {
 			inputField := typeutil.GetField(schema, inputFieldID)
 			if inputField == nil {
@@ -188,13 +201,7 @@ func (t *bumpSchemaVersionCompactionTask) missingFunctionInputSchema(missingFunc
 			}
 		}
 	}
-	return &schemapb.CollectionSchema{
-		Name:               schema.GetName(),
-		Description:        schema.GetDescription(),
-		Fields:             fields,
-		EnableDynamicField: schema.GetEnableDynamicField(),
-		Properties:         schema.GetProperties(),
-	}, fieldIDs, nil
+	return fields, fieldIDs, nil
 }
 
 // addBM25MultiAnalyzerInputFields adds the by_field analyzer-selector column of
@@ -502,11 +509,6 @@ func (t *bumpSchemaVersionCompactionTask) additiveReadSchema(diff *schemaBumpPhy
 	for _, field := range inputSchema.GetFields() {
 		addReadField(field)
 	}
-	for _, structField := range inputSchema.GetStructArrayFields() {
-		for _, field := range structField.GetFields() {
-			addReadField(field)
-		}
-	}
 
 	// Absent ordinary fields (including absent function inputs) enter the read
 	// schema so the reader fills them per its contract; the writer then takes
@@ -535,14 +537,9 @@ func (t *bumpSchemaVersionCompactionTask) additiveReadSchema(diff *schemaBumpPhy
 		})
 		readStructs = append(readStructs, readStruct)
 	}
-	return &schemapb.CollectionSchema{
-		Name:               schema.GetName(),
-		Description:        schema.GetDescription(),
-		Fields:             readFields,
-		StructArrayFields:  readStructs,
-		EnableDynamicField: schema.GetEnableDynamicField(),
-		Properties:         schema.GetProperties(),
-	}, logicalInputFieldIDs, nil
+	inputSchema.Fields = readFields
+	inputSchema.StructArrayFields = readStructs
+	return inputSchema, logicalInputFieldIDs, nil
 }
 
 func (t *bumpSchemaVersionCompactionTask) fullRewriteSegmentID() (int64, error) {
@@ -661,18 +658,17 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 	basis := compactionReadBasis(t.plan)
 	budget := taskcost.NewBudget(basis)
 	readBytes := budget.ReadBatchBytes(1)
-	delta, err := compaction.ComposeDeleteFromDeltalogs(t.ctx, pkField.GetDataType(), segment,
-		storage.WithBufferSize(readBytes),
+	entityFilter, err := loadMixDeltas(t.ctx, t.plan, segment, pkField, t.currentTime,
+		newUpdateProjection(t.plan.GetSchema()), readBytes,
 		storage.WithDownloader(t.chunkManager.MultiRead),
 		storage.WithStorageConfig(t.compactionParams.StorageConfig))
 	if err != nil {
 		return nil, err
 	}
-	entityFilter := compaction.NewEntityFilter(delta, t.plan.GetCollectionTtl(), t.currentTime, segment.GetCommitTimestamp())
 	ttlFieldID := getTTLFieldID(t.plan.GetSchema())
 	_, ttlFieldPhysicallyPresent := existingFields[ttlFieldID]
 	sourceHasTTLField := ttlFieldID >= common.StartOfUserFieldID && ttlFieldPhysicallyPresent
-	preMaterializeFilter := len(delta) > 0 || t.plan.GetCollectionTtl() > 0 || sourceHasTTLField
+	preMaterializeFilter := entityFilter.GetDeltalogDeleteCount() > 0 || t.plan.GetCollectionTtl() > 0 || sourceHasTTLField
 
 	// Prepare LOB (TEXT) handling before opening the source reader: a legacy
 	// partition namespace needs a TEXT-decoding reader rooted at the source.
@@ -768,6 +764,7 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 		}
 	}()
 
+	output := &updateRecordWriter{RecordWriter: writer, ctx: t.ctx, deltas: entityFilter, limit: uint64(writeBytes), materializer: materializer}
 	var readRows int64
 	var writtenRows int64
 	for {
@@ -793,22 +790,17 @@ func (t *bumpSchemaVersionCompactionTask) runFullSchemaRewrite(existingFields ma
 
 		// record stays owned by the reader (released on its next Next/Close);
 		// only the derived arrays of the wrapped record are cleaned up here.
-		wrapped, err := materializer.WrapWithSelection(record, selection)
-		if err != nil {
-			return nil, err
-		}
-		out := overwriteRecordTimestamps(wrapped, segment.GetCommitTimestamp())
-		if err := writer.Write(out); err != nil {
-			if out != wrapped {
-				out.Release()
+		wrapped := record
+		if selection != nil {
+			wrapped, err = newSelectedRecord(record, materializer.schema, materializer.pendingOutputs, selection)
+			if err != nil {
+				return nil, err
 			}
+		}
+		if err := output.Write(wrapped); err != nil {
 			cleanupMaterializedRecord(wrapped)
 			return nil, err
 		}
-		if out != wrapped {
-			out.Release()
-		}
-
 		writtenRows += int64(wrapped.Len())
 		cleanupMaterializedRecord(wrapped)
 	}
@@ -1212,6 +1204,46 @@ func (t *bumpSchemaVersionCompactionTask) buildNewInsertLogsV3(writerResult *bum
 	return storage.SortFieldBinlogs(newInsertLogs), nil
 }
 
+// Load only the assignments that can affect a missing Function. The decoder
+// must still validate every UPDATE against the full task schema.
+func (t *bumpSchemaVersionCompactionTask) additiveUpdates(ctx context.Context, diff *schemaBumpPhysicalDiff, inputSchema *schemapb.CollectionSchema, inputIDs []int64, readBytes int64) (*mixDeltas, error) {
+	if len(inputIDs) == 0 {
+		return nil, nil
+	}
+	schema := t.plan.GetSchema()
+	pk, err := typeutil.GetPrimaryFieldSchema(schema)
+	if err != nil {
+		return nil, err
+	}
+	projection := newUpdateProjection(schema)
+	projection.additiveInputs = typeutil.NewSet(inputIDs...)
+	deltas, err := loadMixDeltas(ctx, t.plan, t.plan.GetSegmentBinlogs()[0], pk, t.currentTime, projection, readBytes,
+		storage.WithStorageConfig(t.compactionParams.StorageConfig))
+	if err != nil {
+		return nil, err
+	}
+	if len(deltas.updates) == 0 {
+		return nil, nil
+	}
+	// Replay needs the timestamp, which also anchors the batch cardinality.
+	inputSchema.Fields = slices.DeleteFunc(inputSchema.Fields, func(f *schemapb.FieldSchema) bool {
+		return f.GetFieldID() == common.RowIDField
+	})
+	// Slice only projected columns. PK and timestamp are needed for matching
+	// and visibility but never become part of the appended column groups.
+	for _, id := range []int64{pk.GetFieldID(), common.TimeStampField} {
+		field := typeutil.GetField(schema, id)
+		if _, ok := diff.existingFields[id]; !ok || field == nil {
+			return nil, merr.WrapErrDataIntegrityMsg("missing physical field %d for additive UPDATE replay", id)
+		}
+		if typeutil.GetField(inputSchema, id) == nil {
+			inputSchema.Fields = append(inputSchema.Fields, field)
+		}
+	}
+	deltas.schema = inputSchema
+	return deltas, nil
+}
+
 func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx context.Context, diff *schemaBumpPhysicalDiff) (*datapb.CompactionPlanResult, error) {
 	// Additive reconciliation reports a Statistics INCREMENT, which is only
 	// valid because this path appends columns and never removes them. Dropped
@@ -1251,6 +1283,12 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 
 	var readDuration, computeDuration, writeDuration, updateStatsDuration time.Duration
 
+	budget := taskcost.NewBudget(compactionReadBasis(t.plan))
+	deltas, err := t.additiveUpdates(ctx, diff, inputSchema, inputFieldIDs, budget.ReadBatchBytes(1))
+	if err != nil {
+		return nil, err
+	}
+	writeBytes := uint64(budget.WriteBufferBytes(1))
 	reader, _, err := t.openRecordReader(segment, inputSchema)
 	if err != nil {
 		return nil, err
@@ -1290,23 +1328,30 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 	defer materializer.Close()
 
 	var totalRows int64
+	var batch updateBatch
 	for {
-		readStart := time.Now()
-		record, err := reader.Next()
-		if err != nil {
-			if err == sio.EOF {
-				readDuration += time.Since(readStart)
-				break
-			}
+		if err := ctx.Err(); err != nil {
 			span.End()
 			return nil, err
 		}
-		readDuration += time.Since(readStart)
+		if batch.base == nil {
+			readStart := time.Now()
+			record, err := reader.Next()
+			readDuration += time.Since(readStart)
+			if err != nil {
+				if err == sio.EOF {
+					break
+				}
+				span.End()
+				return nil, err
+			}
+			batch = updateBatch{base: record, materializer: materializer}
+		}
 
 		computeStart := time.Now()
-		// record stays owned by the reader (released on its next Next/Close);
-		// only the derived arrays of the wrapped record are cleaned up here.
-		wrapped, err := materializer.Wrap(record)
+		// Keep the original row order and cardinality. DELETE and TTL are
+		// applied by a later rewrite, never by an additive column append.
+		wrapped, err := batch.next(deltas, writeBytes, false)
 		computeDuration += time.Since(computeStart)
 		if err != nil {
 			span.End()

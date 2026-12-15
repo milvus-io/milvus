@@ -276,18 +276,18 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context, columns util.Sorte
 
 	phaseStart = time.Now()
 	readBytes := budget.ReadBatchBytes(1)
-	deletePKs, err := compaction.ComposeDeleteFromDeltalogs(ctx, pkField.DataType, t.plan.SegmentBinlogs[0],
-		storage.WithBufferSize(readBytes),
+	deltas, err := loadMixDeltas(ctx, t.plan, segment, pkField, t.currentTime,
+		newUpdateProjection(t.plan.GetSchema()), readBytes,
 		storage.WithDownloader(t.binlogIO.Download),
 		storage.WithStorageConfig(t.compactionParams.StorageConfig))
 	if err != nil {
-		log.Warn(ctx, "load deletePKs failed", mlog.Err(err))
+		log.Warn(ctx, "load segment deltas failed", mlog.Err(err))
 		return nil, err
 	}
 	loadDeltaCost := time.Since(phaseStart)
 	hasTTLField := t.ttlFieldID >= common.StartOfUserFieldID
 
-	entityFilter := compaction.NewEntityFilter(deletePKs, t.plan.GetCollectionTtl(), t.currentTime, t.plan.GetSegmentBinlogs()[0].GetCommitTimestamp())
+	entityFilter := deltas.EntityFilter
 	var predicate func(r storage.Record, ri, i int) bool
 	switch pkField.DataType {
 	case schemapb.DataType_Int64:
@@ -346,13 +346,20 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context, columns util.Sorte
 		rr.Close()
 		return nil, err
 	}
-	rr = newMaterializedRecordReader(rr, materializer)
+	defer materializer.Close()
 	initReaderCost := time.Since(phaseStart)
 
-	rr = wrapReaderWithTimestampOverwrite(rr, t.plan.GetSegmentBinlogs()[0].GetCommitTimestamp())
+	// Normalize commit timestamps after sorting and replaying any UPDATEs.
+	output := &updateRecordWriter{RecordWriter: srw, ctx: ctx, deltas: deltas, limit: uint64(writeBytes), materializer: materializer}
 	defer rr.Close()
 	rrs := []storage.RecordReader{rr}
-	numValidRows, sortTimings, err := storage.Sort(uint64(writeBytes), writerSchema, rrs, srw, predicate, t.sortByFieldIDs, columns.Capture(t.plan.GetSchema()))
+	// Sort only reader-supplied columns. Missing outputs depend on the
+	// effective values that the writer computes after sorting.
+	sortSchema := writerSchema
+	if materializer.hasMaterialization() {
+		sortSchema = compactionReadSchema(writerSchema, existingFields)
+	}
+	numValidRows, sortTimings, err := storage.Sort(uint64(writeBytes), sortSchema, rrs, output, predicate, t.sortByFieldIDs, columns.Capture(t.plan.GetSchema()))
 	if err != nil {
 		log.Warn(ctx, "sort failed", mlog.Err(err))
 		return nil, err
@@ -431,7 +438,7 @@ func (t *sortCompactionTask) sortSegment(ctx context.Context, columns util.Sorte
 		mlog.Int("deleted rows", entityFilter.GetDeletedCount()),
 		mlog.Int("expired rows", entityFilter.GetExpiredCount()),
 		mlog.Int("deltaLogCount", len(t.plan.SegmentBinlogs[0].GetDeltalogs())),
-		mlog.Int("deletePKCount", len(deletePKs)),
+		mlog.Int("deletePKCount", entityFilter.GetDeltalogDeleteCount()),
 		mlog.Bool("useManifest", t.manifest != ""),
 		mlog.Duration("initWriterCost", initWriterCost),
 		mlog.Duration("loadDeltaCost", loadDeltaCost),

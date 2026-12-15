@@ -25,8 +25,10 @@ import (
 	"github.com/apache/arrow/go/v17/arrow/memory"
 	"github.com/apache/arrow/go/v17/arrow/memory/mallocator"
 	"github.com/samber/lo"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/storage/deltacodec"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -410,6 +412,177 @@ func GenerateEmptyArrayFromSchema(schema *schemapb.FieldSchema, numRows int) (ar
 	}
 
 	return builder.NewArray(), nil
+}
+
+// MutationLiteralSize estimates the variable payload in the destination
+// column. The caller accounts for the fixed-width slots and offsets.
+func MutationLiteralSize(v *schemapb.UpdateLiteral, field *schemapb.FieldSchema) uint64 {
+	row := v.GetArrayValue()
+	if row == nil {
+		return uint64(len(v.GetScalarValue().GetStringData()))
+	}
+	if !typeutil.IsNativeListArrayField(field) {
+		return uint64(proto.Size(row))
+	}
+	valid := typeutil.GetArrayElementValidData(row)
+	if field.GetElementType() == schemapb.DataType_VarChar {
+		return uint64(mutationStringArrayOverhead(len(valid)) + mutationStringPayloadBytes(row, valid))
+	}
+	validity := uint64(bitutil.BytesForBits(int64(len(valid))))
+	if field.GetElementType() == schemapb.DataType_Bool {
+		// Arrow bit-packs both the values and their validity.
+		return 2 * validity
+	}
+	// NULL elements still occupy fixed-width child slots.
+	width := logicalScalarType(field.GetElementType(), true, field).width
+	return uint64(len(valid))*width + validity
+}
+
+func mutationStringArrayOverhead(elements int) int {
+	return elements*arrow.Int32SizeBytes + int(bitutil.BytesForBits(int64(elements)))
+}
+
+func mutationStringPayloadBytes(row *schemapb.ScalarField, valid []bool) int {
+	var size int
+	for i, s := range row.GetStringData().GetData() {
+		if i < len(valid) && valid[i] {
+			size += len(s)
+		}
+	}
+	return size
+}
+
+// copiedPayloadBytes counts only the original values that appendValueAt will copy.
+func copiedPayloadBytes(base array.BinaryLike, values []typeutil.Pair[int, *schemapb.UpdateLiteral]) int {
+	if len(values) == base.Len() || base.NullN() == base.Len() {
+		return 0
+	}
+	n := int(logicalByteSpan(base, 0, base.Len()))
+	for _, change := range values {
+		if i := change.A; i >= 0 && i < base.Len() && base.IsValid(i) {
+			n -= base.ValueLen(i)
+		}
+	}
+	return n
+}
+
+// ListBuilder.Reserve only covers the parent. Count child slots including
+// NULLs, but reserve string data only for values that will be appended.
+func reserveMutationListChild(child array.Builder, base *array.List, values []typeutil.Pair[int, *schemapb.UpdateLiteral], replacementBytes int) {
+	strings, _ := base.ListValues().(*array.String)
+	var elements int
+	payload := replacementBytes
+	for i := range base.Len() {
+		if len(values) == 0 || values[0].A != i {
+			if base.IsValid(i) {
+				start, end := base.ValueOffsets(i)
+				elements += int(end - start)
+				if strings != nil {
+					payload += int(logicalByteSpan(strings, int(start), int(end)))
+				}
+			}
+			continue
+		}
+		row := values[0].B.GetArrayValue()
+		values = values[1:]
+		// Native single-level ARRAYs carry one validity bit per element,
+		// even for compact all-NULL literals with no typed values.
+		n := len(typeutil.GetArrayElementValidData(row))
+		elements += n
+		if strings != nil {
+			// The replay budget includes offsets and validity. ReserveData only needs text.
+			payload -= mutationStringArrayOverhead(n)
+		}
+	}
+	// The child is empty and its final length is known. Reserve rounds
+	// even an exact power of two up to the next one in Arrow Go v17.
+	if elements > 0 {
+		child.Resize(elements)
+	}
+	if b, ok := child.(*array.StringBuilder); ok {
+		b.ReserveData(payload)
+	}
+}
+
+// ApplyMutationLiterals rebuilds one assigned column in its base storage type.
+// Each pair holds a slice-relative row index and its literal, in strictly increasing row order.
+// replacementBytes includes every occurrence of a shared literal in this slice.
+// Copy untouched values as-is, including nulls in fields with defaults.
+func ApplyMutationLiterals(base arrow.Array, field *schemapb.FieldSchema, values []typeutil.Pair[int, *schemapb.UpdateLiteral], replacementBytes int) (arrow.Array, error) {
+	expected, err := ArrowTypeForField(field)
+	if err != nil {
+		return nil, err
+	}
+	if base == nil || !arrow.TypeEqual(base.DataType(), expected) {
+		return nil, merr.WrapErrDataIntegrityMsg("invalid base column for UPDATE field %d", field.GetFieldID())
+	}
+	b := array.NewBuilder(memory.DefaultAllocator, expected)
+	defer b.Release()
+	slots := base.Len()
+	if _, ok := base.(*array.List); ok {
+		// Arrow v17 ListBuilder.Resize also sets offset capacity. N rows need N+1 offsets.
+		slots++
+	}
+	b.Resize(slots)
+	switch src := base.(type) {
+	case array.BinaryLike:
+		b.(interface{ ReserveData(int) }).ReserveData(replacementBytes + copiedPayloadBytes(src, values))
+	case *array.List:
+		reserveMutationListChild(b.(*array.ListBuilder).ValueBuilder(), src, values, replacementBytes)
+	}
+	f := deltacodec.Field{ID: field.GetFieldID(), Type: field.GetDataType(), Element: field.GetElementType(), ElementNullable: &field.ElementNullable}
+	// Reuse the first Arrow value for shared ARRAY literals without retaining a second copy.
+	var encodedAt map[*schemapb.ScalarField]int
+	for i := range base.Len() {
+		if len(values) == 0 || values[0].A != i {
+			if _, err := appendValueAt(b, base, i, field, appendValueDefault{}); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		v := values[0].B
+		values = values[1:]
+		if v.GetSetNull() && !field.GetNullable() {
+			return nil, merr.WrapErrDataIntegrityMsg("NULL assignment for required field %d", f.ID)
+		}
+		// UPDATE stores every ARRAY as a List. Base binlogs still use
+		// protobuf Binary for arrays with non-nullable elements.
+		if row := v.GetArrayValue(); row != nil && f.Type == schemapb.DataType_Array {
+			if typeutil.IsNativeListArrayField(field) {
+				err = SerializeNativeArrayRow(b, row, field)
+			} else {
+				bd := b.(*array.BinaryBuilder)
+				if first, ok := encodedAt[row]; ok {
+					// Grow before borrowing bytes that a reallocation could invalidate.
+					if n := len(bd.Value(first)); n > bd.DataCap()-bd.DataLen() {
+						bd.ReserveData(max(n, bd.DataCap()))
+					}
+					bd.Append(bd.Value(first))
+					continue
+				}
+				data, err := proto.Marshal(row)
+				if err != nil {
+					return nil, merr.WrapErrSerializationFailed(err, "failed to marshal ScalarField")
+				}
+				if encodedAt == nil {
+					encodedAt = make(map[*schemapb.ScalarField]int)
+				}
+				encodedAt[row] = i
+				bd.Append(data)
+			}
+			if err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if err := deltacodec.AppendLiteral(b, f, v); err != nil {
+			return nil, err
+		}
+	}
+	if len(values) != 0 {
+		return nil, merr.WrapErrServiceInternalMsg("invalid UPDATE row index %d for field %d", values[0].A, f.ID)
+	}
+	return b.NewArray(), nil
 }
 
 // RecordBuilder gathers rows into owned Arrow columns for one output batch.
