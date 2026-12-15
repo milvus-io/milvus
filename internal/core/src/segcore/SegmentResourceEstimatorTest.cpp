@@ -911,7 +911,7 @@ TEST_F(SegmentResourceEstimatorTest, InterimFallbackExcludesUnrelatedSources) {
               1024);
     // Without descriptor metadata retain the synthesized vector-size allowance.
     input->clear_fields();
-    diff.column_groups_to_load.front().second = {FieldId(100)};
+    diff.column_groups_to_load.front().field_ids = {FieldId(100)};
     auto info = proto::segcore::SegmentLoadInfo{};
     info.set_num_of_rows(10);
     SegmentLoadInfo synthetic(info, layout);
@@ -1106,11 +1106,10 @@ TEST_F(SegmentResourceEstimatorTest,
                 groups.emplace_back(0, std::vector<FieldId>{FieldId(101)});
                 const auto full =
                     EstimateFixtureDiff(request, target, diff, layout);
-                diff.column_group_policies[{0, groups.front().second, eager}]
-                    .lazy_materialization = true;
+                groups.front().policy.lazy_materialization = true;
                 const auto materialized =
                     EstimateFixtureDiff(request, target, diff, layout);
-                diff.deferred_column_groups.insert(groups.front());
+                groups.front().defer_payload = true;
                 const auto lazy =
                     EstimateFixtureDiff(request, target, diff, layout);
                 const auto metadata = PrivatePeak(lazy.profile);
@@ -1167,7 +1166,7 @@ TEST_F(SegmentResourceEstimatorTest,
         EXPECT_EQ(result.profile.shared_overhead.memory_bytes, 4096);
         if (!field_keyed) {
             // A partial match must not bypass the membership fallback either.
-            diff.column_groups_to_load[0].second.push_back(FieldId(101));
+            diff.column_groups_to_load[0].field_ids.push_back(FieldId(101));
             result = EstimateFixtureDiff(request, target, diff, layout);
             EXPECT_EQ(PrivatePeak(result.profile).memory_bytes, 4104);
         }
@@ -1487,7 +1486,7 @@ TEST_F(SegmentResourceEstimatorTest, ManifestProjectionSizesAndRows) {
     group->add_child_fields(101);
     group->add_child_fields(102);
     group->add_binlogs()->set_entries_num(1000);
-    diff.column_groups_to_load.front().second.pop_back();
+    diff.column_groups_to_load.front().field_ids.pop_back();
     diff.column_groups_to_replace.emplace_back(
         7, std::vector<FieldId>{FieldId(102)});
     const auto split =
@@ -2287,7 +2286,7 @@ TEST_F(SegmentResourceEstimatorTest, ExternalMarginRequiresRawRead) {
     };
     EXPECT_EQ(estimate(2).private_overhead.memory_bytes, 0);
     diff.column_groups_to_lazyload.emplace_back(0, std::vector<FieldId>{pk});
-    auto& policy = diff.column_group_policies[{0, {pk}, false}];
+    auto& policy = diff.column_groups_to_lazyload.front().policy;
     EXPECT_EQ(estimate(1.5).private_overhead.memory_bytes, 500);
     auto compact = target.GetProto();
     compact.clear_estimate_column_groups();
@@ -2304,12 +2303,12 @@ TEST_F(SegmentResourceEstimatorTest, ExternalMarginRequiresRawRead) {
     policy.fields.enable_mmap = true;
     EXPECT_EQ(estimate(2).added_usage.disk_bytes, 1000);
     EXPECT_EQ(estimate(2).added_usage.memory_bytes, 0);
-    diff.column_group_policies[{1, {pk}, true}] = {};
+    diff.column_groups_to_load.push_back({1, {pk}});
     EXPECT_EQ(estimate(2).added_usage.memory_bytes, 1000);
     EXPECT_EQ(estimate(2).added_usage.disk_bytes, 1000);
-    diff.column_group_policies.erase({1, {pk}, true});
+    diff.column_groups_to_load.clear();
     EXPECT_EQ(estimate(2).private_overhead.memory_bytes, 1000);
-    diff.deferred_column_groups.insert(diff.column_groups_to_lazyload.front());
+    diff.column_groups_to_lazyload.front().defer_payload = true;
     EXPECT_EQ(estimate(2).private_overhead.memory_bytes, 0);
     EXPECT_EQ(estimate(2).added_usage.disk_bytes, 0);
 }

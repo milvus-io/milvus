@@ -1208,15 +1208,14 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
                                      options.external_raw_data_factor};
     if (diff.load_external_manifest) {
         bool reads = false;
-        for (const auto& [key, policy] : diff.column_group_policies) {
-            const auto& [group, ids, eager] = key;
-            if (!eager && diff.deferred_column_groups.contains({group, ids})) {
-                continue;
+        diff.ForEachColumnGroup([&](const auto& action) {
+            if (action.defer_payload) {
+                return;
             }
             reads = true;
-            estimate_options.external_heap |= !policy.fields.enable_mmap;
-            estimate_options.external_mmap |= policy.fields.enable_mmap;
-        }
+            estimate_options.external_heap |= !action.policy.fields.enable_mmap;
+            estimate_options.external_mmap |= action.policy.fields.enable_mmap;
+        });
         input.set_external_lazy_load(!reads);
     }
     // Use the captured layout, not a later Go collection schema snapshot.
@@ -1346,17 +1345,17 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
     std::vector<int> matched_groups;
     // Building an index can read through a proxy without removing it.
     uint64_t proxy_bytes = 0;
-    for (const auto& [key, policy] : diff.column_group_policies) {
-        if (policy.lazy_materialization) {
+    diff.ForEachColumnGroup([&](const auto& action) {
+        if (action.policy.lazy_materialization) {
             // shortcut: refine the per-projection allowance with measured allocations.
             proxy_bytes = SaturatingAdd(
                 proxy_bytes,
                 SaturatingAdd(4096 + sizeof(ChunkedColumnGroup),
-                              SaturatingMultiply(std::get<1>(key).size(),
+                              SaturatingMultiply(action.field_ids.size(),
                                                  sizeof(ProxyChunkColumn) +
                                                      2 * sizeof(FieldMeta))));
         }
-    }
+    });
     std::vector<FieldId> unknown_group_fields;
     bool unknown_heap = false;
     uint64_t unknown_mmap_count = 0;
@@ -1591,8 +1590,8 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
     };
     auto add_groups = [&](const auto& entries) {
         for (const auto& entry : entries) {
-            if (!diff.deferred_column_groups.contains(entry)) {
-                add_projection(entry.first, entry.second);
+            if (!entry.defer_payload) {
+                add_projection(entry.group_id, entry.field_ids);
             }
         }
     };
@@ -1644,18 +1643,13 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
         input.clear_fields();
         // Compacted external metadata can retain just the sampled row width.
         auto add_external_projection = [&](auto* group) {
-            for (const auto* groups : {&diff.column_groups_to_load,
-                                       &diff.column_groups_to_lazyload,
-                                       &diff.column_groups_to_replace,
-                                       &diff.column_groups_to_lazyreplace}) {
-                for (const auto& entry : *groups) {
-                    if (!diff.deferred_column_groups.contains(entry)) {
-                        for (auto id : entry.second) {
-                            group->add_child_fields(id.get());
-                        }
+            diff.ForEachColumnGroup([&](const auto& action) {
+                if (!action.defer_payload) {
+                    for (auto id : action.field_ids) {
+                        group->add_child_fields(id.get());
                     }
                 }
-            }
+            });
         };
         if (supplied.empty() && !input.external_lazy_load() &&
             target.GetEstimatedBytesPerRow() > 0) {

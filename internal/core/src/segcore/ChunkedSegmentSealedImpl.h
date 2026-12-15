@@ -2221,17 +2221,14 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
         const std::shared_ptr<const milvus_storage::api::Properties>&
             properties,
-        const std::vector<std::pair<int, std::vector<FieldId>>>&
-            eager_cg_field_ids,
-        const std::vector<std::pair<int, std::vector<FieldId>>>&
-            lazy_cg_field_ids,
+        const std::vector<ColumnGroupLoadAction>& eager_cg_field_ids,
+        const std::vector<ColumnGroupLoadAction>& lazy_cg_field_ids,
         const std::vector<VortexColumnGroupLocalFormat>& local_formats,
         const SegmentLoadInfo& segment_load_info,
         const SealedFieldLayoutPtr& schema_snapshot,
         milvus::OpContext* op_ctx,
         bool is_replace,
-        StagedStateCommitter& committer,
-        const ColumnGroupLoadPolicies& policies);
+        StagedStateCommitter& committer);
 
     // Load external collection column groups from staged segment load info.
     void
@@ -2697,16 +2694,17 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
         const std::shared_ptr<const milvus_storage::api::Properties>&
             properties,
-        std::vector<std::pair<int, std::vector<FieldId>>> eager_cg_field_ids,
-        std::vector<std::pair<int, std::vector<FieldId>>> lazy_cg_field_ids,
+        std::vector<ColumnGroupLoadAction> eager_cg_field_ids,
+        std::vector<ColumnGroupLoadAction> lazy_cg_field_ids,
         const SegmentLoadInfo& segment_load_info,
         const TestFieldLayout& schema_snapshot,
         std::shared_ptr<milvus_storage::api::Reader> reader) {
         auto current = CapturePublishedState();
         std::unordered_set<FieldId> loaded_fields;
         for (const auto* groups : {&eager_cg_field_ids, &lazy_cg_field_ids}) {
-            for (const auto& [index, fields] : *groups) {
-                loaded_fields.insert(fields.begin(), fields.end());
+            for (const auto& action : *groups) {
+                loaded_fields.insert(action.field_ids.begin(),
+                                     action.field_ids.end());
             }
         }
         const auto interim_indexes =
@@ -2742,17 +2740,15 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
                          schema_snapshot,
                          nullptr,
                          false,
-                         committer,
-                         diff.column_group_policies);
+                         committer);
 
         BuildInterimIndexes(
             interim_indexes, schema_snapshot, nullptr, committer);
         std::vector<std::shared_ptr<ChunkStorage>> columns;
         for (const auto* cg_field_ids :
              {&diff.column_groups_to_load, &diff.column_groups_to_lazyload}) {
-            for (const auto& [cg_index, field_ids] : *cg_field_ids) {
-                (void)cg_index;
-                for (const auto& field_id : field_ids) {
+            for (const auto& action : *cg_field_ids) {
+                for (const auto& field_id : action.field_ids) {
                     auto it = runtime->fields.find(field_id);
                     AssertInfo(it != runtime->fields.end(),
                                "test field {} was not loaded",

@@ -6829,7 +6829,7 @@ TEST(SealedSegmentCowState, StagedManifestTasksShareColumnGroupSizeEstimate) {
                                                      nullptr,
                                                      chunk_reader_calls,
                                                      estimate_calls);
-    std::vector<std::pair<int, std::vector<FieldId>>> tasks = {
+    std::vector<ColumnGroupLoadAction> tasks = {
         {0, {first}},
         {0, {second}},
     };
@@ -7077,37 +7077,42 @@ TEST(SealedSegmentCowState, ResolvesCompleteVortexGroupsPerSchemaSnapshot) {
     EXPECT_EQ(physical.column_group_formats, expected);
     EXPECT_TRUE(physical.column_groups_to_lazyload.empty());
     ASSERT_EQ(physical.column_groups_to_load.size(), 2);
-    EXPECT_EQ(physical.column_groups_to_load[0], diff.column_groups_to_load[1]);
-    EXPECT_EQ(physical.column_groups_to_load[1].first, 2);
-    EXPECT_EQ(physical.column_groups_to_load[1].second,
+    auto expect_projection = [](const auto& actual, const auto& expected) {
+        EXPECT_EQ(actual.group_id, expected.group_id);
+        EXPECT_EQ(actual.field_ids, expected.field_ids);
+    };
+    expect_projection(physical.column_groups_to_load[0],
+                      diff.column_groups_to_load[1]);
+    EXPECT_EQ(physical.column_groups_to_load[1].group_id, 2);
+    EXPECT_EQ(physical.column_groups_to_load[1].field_ids,
               (std::vector<FieldId>{FieldId(101), FieldId(102)}));
-    EXPECT_EQ(physical.column_groups_to_lazyreplace,
-              diff.column_groups_to_lazyreplace);
+    ASSERT_EQ(physical.column_groups_to_lazyreplace.size(), 1);
+    expect_projection(physical.column_groups_to_lazyreplace.front(),
+                      diff.column_groups_to_lazyreplace.front());
     // Logical actions retain their original projections for offsets/retirement.
-    EXPECT_EQ(diff.column_groups_to_load[0].second,
+    EXPECT_EQ(diff.column_groups_to_load[0].field_ids,
               (std::vector<FieldId>{FieldId(101)}));
-    EXPECT_EQ(diff.column_groups_to_lazyload[0].second,
+    EXPECT_EQ(diff.column_groups_to_lazyload[0].field_ids,
               (std::vector<FieldId>{FieldId(102)}));
 
     diff.column_groups_to_replace = {{2, {FieldId(102)}}};
     const auto replacement =
         sealed->TestPrepareLoadActions(load_info, diff, schema);
     ASSERT_EQ(replacement.column_groups_to_replace.size(), 1);
-    EXPECT_EQ(replacement.column_groups_to_replace[0],
-              physical.column_groups_to_load[1]);
+    expect_projection(replacement.column_groups_to_replace[0],
+                      physical.column_groups_to_load[1]);
     ASSERT_EQ(replacement.column_groups_to_load.size(), 1);
-    EXPECT_EQ(replacement.column_groups_to_load[0],
-              physical.column_groups_to_load[0]);
+    expect_projection(replacement.column_groups_to_load[0],
+                      physical.column_groups_to_load[0]);
 
     // Vortex materializes the whole group even for a lazy projection.
     ASSERT_EQ(replacement.column_groups_to_lazyreplace.size(), 1);
-    EXPECT_TRUE(replacement.deferred_column_groups.empty());
-    const auto& [group, fields] =
-        replacement.column_groups_to_lazyreplace.front();
-    EXPECT_EQ(replacement.column_group_formats.at(group), Format::Vortex);
-    EXPECT_FALSE(replacement.column_group_policies
-                     .at(std::make_tuple(group, fields, false))
-                     .lazy_materialization);
+    replacement.ForEachColumnGroup(
+        [](const auto& action) { EXPECT_FALSE(action.defer_payload); });
+    const auto& action = replacement.column_groups_to_lazyreplace.front();
+    EXPECT_EQ(replacement.column_group_formats.at(action.group_id),
+              Format::Vortex);
+    EXPECT_FALSE(action.policy.lazy_materialization);
 
     SegmentLoadInfo scoped_info(load_proto, schema, LoadScope({101}));
     scoped_info.SetColumnGroupsForTesting(groups);
@@ -7119,7 +7124,7 @@ TEST(SealedSegmentCowState, ResolvesCompleteVortexGroupsPerSchemaSnapshot) {
               (std::vector<FieldId>{FieldId(102)}));
     EXPECT_EQ(scoped.loaded_column_fields,
               (std::unordered_set<FieldId>{FieldId(101)}));
-    EXPECT_EQ(scoped.column_groups_to_load[0].second,
+    EXPECT_EQ(scoped.column_groups_to_load[0].field_ids,
               (std::vector<FieldId>{FieldId(101), FieldId(102)}));
 
     auto& mmap_config = storage::MmapManager::GetInstance().GetMmapConfig();
@@ -7161,11 +7166,11 @@ TEST(SealedSegmentCowState, ResolvesCompleteVortexGroupsPerSchemaSnapshot) {
     EXPECT_EQ(captured.default_fields_to_mark_only,
               std::vector<FieldId>{FieldId(102)});
     EXPECT_FALSE(captured.default_field_policies.contains(FieldId(102)));
-    const auto& group_policy =
-        captured.column_group_policies
-            .at(std::make_tuple(
-                2, std::vector<FieldId>{FieldId(101), FieldId(102)}, true))
-            .fields;
+    const auto& loaded_group = captured.column_groups_to_load.at(0);
+    EXPECT_EQ(loaded_group.group_id, 2);
+    EXPECT_EQ(loaded_group.field_ids,
+              (std::vector<FieldId>{FieldId(101), FieldId(102)}));
+    const auto& group_policy = loaded_group.policy.fields;
     for (const auto* policy :
          {&group_policy,
           &captured.binlog_policies.at({FieldId(101)}),
@@ -7203,15 +7208,16 @@ TEST(SealedSegmentCowState, ResolvesCompleteVortexGroupsPerSchemaSnapshot) {
         sealed->TestPrepareLoadActions(lazy_info, lazy_diff, schema);
     warmup.scalarFieldCacheWarmupPolicy = CacheWarmupPolicy_Disable;
     cache_config.SetWarmupPolicies(warmup);
-    const auto key =
-        std::make_tuple(0, std::vector<FieldId>{FieldId(103)}, true);
-    EXPECT_FALSE(eager_plan.column_group_policies.at(key).lazy_materialization);
-    EXPECT_EQ(eager_plan.column_group_policies.at(key).fields.warmup_policy,
-              "sync");
+    EXPECT_FALSE(
+        eager_plan.column_groups_to_load.at(0).policy.lazy_materialization);
+    EXPECT_EQ(
+        eager_plan.column_groups_to_load.at(0).policy.fields.warmup_policy,
+        "sync");
     const auto lazy_plan =
         sealed->TestPrepareLoadActions(lazy_info, lazy_diff, schema);
-    EXPECT_TRUE(lazy_plan.column_group_policies.at(key).lazy_materialization);
-    EXPECT_EQ(lazy_plan.column_group_policies.at(key).fields.warmup_policy,
+    EXPECT_TRUE(
+        lazy_plan.column_groups_to_load.at(0).policy.lazy_materialization);
+    EXPECT_EQ(lazy_plan.column_groups_to_load.at(0).policy.fields.warmup_policy,
               "disable");
 
     // A Raw alias excludes its entire group, including a Vortex-only projection.

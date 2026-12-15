@@ -4119,11 +4119,11 @@ TEST_F(SegmentLoadInfoTest,
     // User fields (105, 106) at the unchanged index 1 must be replaced
     // since the underlying parquet file changed.
     bool saw_user_group = false;
-    for (const auto& [idx, fields] : diff.column_groups_to_replace) {
-        if (idx == 1) {
+    for (const auto& action : diff.column_groups_to_replace) {
+        if (action.group_id == 1) {
             saw_user_group = true;
             std::set<int64_t> ids;
-            for (auto f : fields) {
+            for (auto f : action.field_ids) {
                 ids.insert(f.get());
             }
             EXPECT_EQ(ids, (std::set<int64_t>{105, 106}));
@@ -4131,8 +4131,8 @@ TEST_F(SegmentLoadInfoTest,
     }
     EXPECT_TRUE(saw_user_group);
     // PK group (index 0) had identical files; no replace entry for it.
-    for (const auto& [idx, fields] : diff.column_groups_to_replace) {
-        EXPECT_NE(idx, 0);
+    for (const auto& action : diff.column_groups_to_replace) {
+        EXPECT_NE(action.group_id, 0);
     }
     EXPECT_TRUE(diff.column_groups_to_load.empty());
 }
@@ -4172,11 +4172,11 @@ TEST_F(SegmentLoadInfoTest,
     auto diff = current_info.ComputeDiff(new_info, LoadFieldsFor(schema_));
 
     bool saw_user_group = false;
-    for (const auto& [idx, fields] : diff.column_groups_to_replace) {
-        if (idx == 1) {
+    for (const auto& action : diff.column_groups_to_replace) {
+        if (action.group_id == 1) {
             saw_user_group = true;
             std::set<int64_t> ids;
-            for (auto f : fields) {
+            for (auto f : action.field_ids) {
                 ids.insert(f.get());
             }
             EXPECT_EQ(ids, (std::set<int64_t>{105, 106}));
@@ -4206,22 +4206,22 @@ TEST_F(SegmentLoadInfoTest,
     auto diff = current_info.ComputeDiff(new_info, LoadFieldsFor(schema_));
 
     int emissions_for_106 = 0;
-    for (const auto& [idx, fields] : diff.column_groups_to_replace) {
-        for (auto f : fields) {
+    for (const auto& action : diff.column_groups_to_replace) {
+        for (auto f : action.field_ids) {
             if (f.get() == 106) {
                 emissions_for_106++;
             }
         }
     }
-    for (const auto& [idx, fields] : diff.column_groups_to_lazyreplace) {
-        for (auto f : fields) {
+    for (const auto& action : diff.column_groups_to_lazyreplace) {
+        for (auto f : action.field_ids) {
             if (f.get() == 106) {
                 emissions_for_106++;
             }
         }
     }
-    for (const auto& [idx, fields] : diff.column_groups_to_load) {
-        for (auto f : fields) {
+    for (const auto& action : diff.column_groups_to_load) {
+        for (auto f : action.field_ids) {
             if (f.get() == 106) {
                 emissions_for_106++;
             }
@@ -4271,9 +4271,9 @@ TEST_F(SegmentLoadInfoTest,
     auto diff = current_info.ComputeDiff(new_info, LoadFieldsFor(schema_));
 
     bool saw_user_group = false;
-    for (const auto& [idx, fields] : diff.column_groups_to_replace) {
+    for (const auto& action : diff.column_groups_to_replace) {
         std::set<int64_t> ids;
-        for (auto f : fields) {
+        for (auto f : action.field_ids) {
             ids.insert(f.get());
         }
         if (ids == std::set<int64_t>{105, 106}) {
@@ -4463,11 +4463,10 @@ namespace {
 
 // True if `field_id` appears in any (group_index, fields) entry.
 bool
-ColumnGroupFieldPresent(
-    const std::vector<std::pair<int, std::vector<FieldId>>>& groups,
-    int64_t field_id) {
-    for (const auto& [group_index, fields] : groups) {
-        for (const auto& f : fields) {
+ColumnGroupFieldPresent(const std::vector<ColumnGroupLoadAction>& groups,
+                        int64_t field_id) {
+    for (const auto& action : groups) {
+        for (const auto& f : action.field_ids) {
             if (f.get() == field_id) {
                 return true;
             }
@@ -5189,13 +5188,13 @@ TEST_F(SegmentLoadInfoTest, ManifestRestoreUsesOneTargetActionAndLoadPolicy) {
             MakeExternalColumnGroups({{{"101", "105"}, {path}}}));
         const auto diff = current.ComputeDiff(target, fields);
         ASSERT_EQ(diff.column_groups_to_lazyreplace.size(), 1);
-        EXPECT_EQ(diff.column_groups_to_lazyreplace.front().second,
+        EXPECT_EQ(diff.column_groups_to_lazyreplace.front().field_ids,
                   (std::vector<FieldId>{vec}));
         EXPECT_TRUE(diff.column_groups_to_load.empty());
         EXPECT_TRUE(diff.column_groups_to_lazyload.empty());
         if (std::string_view(path) == "new.parquet") {
             ASSERT_EQ(diff.column_groups_to_replace.size(), 1);
-            EXPECT_EQ(diff.column_groups_to_replace.front().second,
+            EXPECT_EQ(diff.column_groups_to_replace.front().field_ids,
                       (std::vector<FieldId>{scalar}));
         } else {
             EXPECT_TRUE(diff.column_groups_to_replace.empty());

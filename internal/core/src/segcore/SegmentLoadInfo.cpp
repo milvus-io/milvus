@@ -1163,8 +1163,8 @@ SegmentLoadInfo::ComputeRetirements(LoadDiff& diff,
     }
     for (const auto* groups :
          {&diff.column_groups_to_replace, &diff.column_groups_to_lazyreplace}) {
-        for (const auto& [group, ids] : *groups) {
-            retire(ids);
+        for (const auto& action : *groups) {
+            retire(action.field_ids);
         }
     }
     if (diff.load_external_manifest && diff.manifest_updated) {
@@ -1226,14 +1226,14 @@ SegmentLoadInfo::ComputeInterimIndexes(
     };
     for (const auto* groups :
          {&diff.column_groups_to_load, &diff.column_groups_to_lazyload}) {
-        for (const auto& [group_id, field_ids] : *groups) {
-            add_group(field_ids, false);
+        for (const auto& action : *groups) {
+            add_group(action.field_ids, false);
         }
     }
     for (const auto* groups :
          {&diff.column_groups_to_replace, &diff.column_groups_to_lazyreplace}) {
-        for (const auto& [group_id, field_ids] : *groups) {
-            add_group(field_ids, true);
+        for (const auto& action : *groups) {
+            add_group(action.field_ids, true);
         }
     }
     for (const auto& [field_ids, binlog] : diff.binlogs_to_load) {

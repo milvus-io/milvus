@@ -822,6 +822,17 @@ INSTANTIATE_TEST_SUITE_P(TestChunkSegmentStorageV2,
                          TestChunkSegmentStorageV2,
                          testing::Bool());
 
+static std::unordered_set<FieldId>
+DeferredFields(const LoadDiff& diff) {
+    std::unordered_set<FieldId> fields;
+    diff.ForEachColumnGroup([&](const auto& action) {
+        if (action.defer_payload) {
+            fields.insert(action.field_ids.begin(), action.field_ids.end());
+        }
+    });
+    return fields;
+}
+
 class TestLazyManifest : public TestChunkSegmentStorageV2 {
  protected:
     void
@@ -921,16 +932,7 @@ TEST_P(TestLazyManifest, LazyManifestPreparesInterimIndex) {
             milvus::OpContext ctx;
             auto plan = sealed->PrepareLoadPlan(&ctx);
             EXPECT_EQ(!plan->diff.interim_indexes_to_build.empty(), build);
-            const auto& deferred = plan->diff.deferred_column_groups;
-            EXPECT_EQ(std::any_of(deferred.begin(),
-                                  deferred.end(),
-                                  [&](const auto& entry) {
-                                      return std::find(entry.second.begin(),
-                                                       entry.second.end(),
-                                                       vec) !=
-                                             entry.second.end();
-                                  }),
-                      !build);
+            EXPECT_EQ(DeferredFields(plan->diff).contains(vec), !build);
         }
 
         for (auto warmup : {CacheWarmupPolicy::CacheWarmupPolicy_Disable,
@@ -1103,16 +1105,10 @@ TEST_P(TestLazyManifest, StructOffsetsBuiltBeforePublicationAndDoNotReloadRaw) {
     auto plan = sealed->PrepareLoadPlan(&ctx);
     ASSERT_EQ(plan->diff.struct_offsets_to_build.size(), 1);
     EXPECT_EQ(plan->diff.struct_offsets_to_build.begin()->second.source, label);
-    bool score_deferred = false;
-    bool tags_deferred = false;
-    for (const auto& [group, ids] : plan->diff.deferred_column_groups) {
-        tags_deferred |=
-            std::find(ids.begin(), ids.end(), ordinary) != ids.end();
-        EXPECT_EQ(std::find(ids.begin(), ids.end(), label), ids.end());
-        score_deferred |= std::find(ids.begin(), ids.end(), score) != ids.end();
-    }
-    EXPECT_TRUE(tags_deferred);
-    EXPECT_TRUE(score_deferred);
+    const auto deferred = DeferredFields(plan->diff);
+    EXPECT_TRUE(deferred.contains(ordinary));
+    EXPECT_FALSE(deferred.contains(label));
+    EXPECT_TRUE(deferred.contains(score));
     ASSERT_TRUE(sealed->ExecuteLoadPlan(&ctx, *plan));
     auto state = sealed->TestGetPublishedStateSnapshot();
     auto proxy = std::dynamic_pointer_cast<ProxyChunkColumn>(
@@ -1740,29 +1736,25 @@ TEST_P(TestLazyManifest, PreparedPlanKeepsDisabledWarmupBeforeExecution) {
     sealed->SetLoadInfo(info);
     milvus::OpContext ctx;
     auto plan = sealed->PrepareLoadPlan(&ctx);
-    ASSERT_FALSE(plan->diff.deferred_column_groups.empty());
-    for (const auto& [group, ids] : plan->diff.deferred_column_groups) {
-        for (const auto id : ids) {
-            EXPECT_NE(id, schema_->get_primary_field_id().value());
-            EXPECT_FALSE(SystemProperty::Instance().IsSystem(id));
-        }
+    const auto deferred = DeferredFields(plan->diff);
+    ASSERT_FALSE(deferred.empty());
+    for (const auto id : deferred) {
+        EXPECT_NE(id, schema_->get_primary_field_id().value());
+        EXPECT_FALSE(SystemProperty::Instance().IsSystem(id));
     }
     for (const auto policy :
          {CacheWarmupPolicy_Sync, CacheWarmupPolicy_Async}) {
         policies.scalarFieldCacheWarmupPolicy = policy;
         CacheWarmupPolicyGuard enabled_guard(policies);
         auto enabled_plan = sealed->PrepareLoadPlan(&ctx);
-        for (const auto& [group, ids] :
-             enabled_plan->diff.deferred_column_groups) {
-            EXPECT_EQ(std::find(ids.begin(), ids.end(), fields.at("int64")),
-                      ids.end());
-        }
+        EXPECT_FALSE(
+            DeferredFields(enabled_plan->diff).contains(fields.at("int64")));
     }
     policies.scalarFieldCacheWarmupPolicy = CacheWarmupPolicy_Sync;
     CacheWarmupPolicyGuard sync_guard(policies);
     LazyColumnGroupGuard disable_lazy_guard(false);
     auto new_plan = sealed->PrepareLoadPlan(&ctx);
-    EXPECT_TRUE(new_plan->diff.deferred_column_groups.empty());
+    EXPECT_TRUE(DeferredFields(new_plan->diff).empty());
     ASSERT_TRUE(sealed->ExecuteLoadPlan(&ctx, *plan));
     auto column = sealed->TestGetPublishedStateSnapshot()->runtime->fields.at(
         fields.at("int64"));
@@ -1798,7 +1790,7 @@ TEST_P(TestLazyManifest, PreparedPlanKeepsDisabledWarmupBeforeExecution) {
         LazyColumnGroupGuard enabled_lazy_guard(true);
         return sealed->PrepareLoadPlan(&ctx, &replacement);
     }();
-    ASSERT_FALSE(replacement_plan->diff.deferred_column_groups.empty());
+    ASSERT_FALSE(DeferredFields(replacement_plan->diff).empty());
     ASSERT_FALSE(replacement_plan->diff.column_groups_to_replace.empty());
     ASSERT_TRUE(sealed->ExecuteLoadPlan(&ctx, *replacement_plan));
     auto replaced = std::dynamic_pointer_cast<ProxyChunkColumn>(

@@ -2914,8 +2914,7 @@ ChunkedSegmentSealedImpl::LoadColumnGroups(
                      schema_snapshot,
                      op_ctx,
                      is_replace,
-                     committer,
-                     diff.column_group_policies);
+                     committer);
     if (schema_snapshot->is_external_collection()) {
         committer.Commit(
             [&](RuntimeResourceState& runtime, PublishedSegmentState&) {
@@ -8910,14 +8909,9 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
         !diff.struct_offsets_to_build.empty()) {
         // Offsets are built after Vortex expansion and before defaults and drops.
         std::unordered_set<FieldId> available;
-        for (const auto* groups : {&diff.column_groups_to_load,
-                                   &diff.column_groups_to_lazyload,
-                                   &diff.column_groups_to_replace,
-                                   &diff.column_groups_to_lazyreplace}) {
-            for (const auto& [group, ids] : *groups) {
-                available.insert(ids.begin(), ids.end());
-            }
-        }
+        diff.ForEachColumnGroup([&](const auto& action) {
+            available.insert(action.field_ids.begin(), action.field_ids.end());
+        });
         for (auto& [name, build] : diff.struct_offsets_to_build) {
             build.source = ChooseStructOffsetSource(
                 *schema_snapshot,
@@ -8943,10 +8937,9 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
     // Whole-group expansion may supply more fields than the logical projection.
     // Binlog members are already excluded by ComputeDiffDefaultFields.
     std::unordered_set<FieldId> projected;
-    for (const auto& [key, policy] : diff.column_group_policies) {
-        const auto& ids = std::get<1>(key);
-        projected.insert(ids.begin(), ids.end());
-    }
+    diff.ForEachColumnGroup([&](const auto& action) {
+        projected.insert(action.field_ids.begin(), action.field_ids.end());
+    });
     std::erase_if(diff.fields_to_fill_default, [&](FieldId field) {
         if (existing.raw_ready_fields.contains(field) ||
             projected.contains(field) || target_index(field).has_raw ||
@@ -8978,15 +8971,11 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupActions(
         diff.column_groups_to_lazyreplace.empty()) {
         return;
     }
-    for (const auto* groups : {&diff.column_groups_to_load,
-                               &diff.column_groups_to_lazyload,
-                               &diff.column_groups_to_replace,
-                               &diff.column_groups_to_lazyreplace}) {
-        for (const auto& [group, ids] : *groups) {
-            if (!diff.load_external_manifest) {
-                diff.loaded_column_fields.insert(ids.begin(), ids.end());
-            }
-        }
+    if (!diff.load_external_manifest) {
+        diff.ForEachColumnGroup([&](const auto& action) {
+            diff.loaded_column_fields.insert(action.field_ids.begin(),
+                                             action.field_ids.end());
+        });
     }
     const auto column_groups = segment_load_info.GetColumnGroups();
     auto& column_groups_to_load = diff.column_groups_to_load;
@@ -9003,11 +8992,11 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupActions(
     };
     std::map<int, VortexGroupLoadTask> vortex_group_tasks;
     auto collect_vortex_groups =
-        [&](std::vector<std::pair<int, std::vector<FieldId>>>& entries,
+        [&](std::vector<ColumnGroupLoadAction>& entries,
             bool eager_load,
             bool is_replace) {
             std::erase_if(entries, [&](const auto& entry) {
-                const auto cg_index = entry.first;
+                const auto cg_index = entry.group_id;
                 AssertInfo(cg_index >= 0 && cg_index < column_groups->size(),
                            "vortex column group index {} out of range {}",
                            cg_index,
@@ -9071,8 +9060,8 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupActions(
                                &column_groups_to_lazyload,
                                &column_groups_to_replace,
                                &column_groups_to_lazyreplace}) {
-        for (const auto& [group, ids] : *groups) {
-            for (const auto field : ids) {
+        for (const auto& action : *groups) {
+            for (const auto field : action.field_ids) {
                 if (!segment_load_info.HasFieldInSchema(field) &&
                     !diff.field_data_to_drop.contains(field) &&
                     excluded.insert(field).second) {
@@ -9093,8 +9082,10 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupPolicies(
     for (const auto& ids : diff.interim_indexes_to_build) {
         interim_fields.insert(ids.begin(), ids.end());
     }
-    auto prepare_policies = [&](const auto& groups, bool eager) {
-        for (const auto& [group, ids] : groups) {
+    auto prepare_policies = [&](auto& groups, bool eager) {
+        for (auto& action : groups) {
+            const auto group = action.group_id;
+            const auto& ids = action.field_ids;
             const bool vortex = diff.column_group_formats.at(group) ==
                                 VortexColumnGroupLocalFormat::Vortex;
             auto policy = PrepareFieldLoadPolicy(
@@ -9128,7 +9119,8 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupPolicies(
             const bool deferred =
                 diff.load_external_manifest ? external_cold && can_defer : lazy;
             // Building indexes or struct offsets can read even a lazy column.
-            if (deferred && std::none_of(ids.begin(), ids.end(), [&](auto id) {
+            action.defer_payload =
+                deferred && std::none_of(ids.begin(), ids.end(), [&](auto id) {
                     if (diff.text_indexes_to_create.contains(id) ||
                         interim_fields.contains(id)) {
                         return true;
@@ -9143,12 +9135,8 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupPolicies(
                     return build != diff.struct_offsets_to_build.end() &&
                            (!build->second.source ||
                             build->second.source == id);
-                })) {
-                diff.deferred_column_groups.emplace(group, ids);
-            }
-            diff.column_group_policies.emplace(
-                std::make_tuple(group, ids, eager),
-                ColumnGroupLoadPolicy{std::move(policy), lazy});
+                });
+            action.policy = {std::move(policy), lazy};
         }
     };
     prepare_policies(diff.column_groups_to_load, true);
@@ -9265,8 +9253,7 @@ ChunkedSegmentSealedImpl::StageLoadDiff(
                                      schema_snapshot,
                                      op_ctx,
                                      replace,
-                                     committer,
-                                     diff.column_group_policies);
+                                     committer);
                 };
             load_batch(column_groups_to_load, column_groups_to_lazyload, false);
             load_batch(column_groups_to_replace, {}, true);
@@ -10390,15 +10377,14 @@ void
 ChunkedSegmentSealedImpl::LoadColumnGroups(
     const std::shared_ptr<milvus_storage::api::ColumnGroups>& column_groups,
     const std::shared_ptr<const milvus_storage::api::Properties>& properties,
-    const std::vector<std::pair<int, std::vector<FieldId>>>& eager_cg_field_ids,
-    const std::vector<std::pair<int, std::vector<FieldId>>>& lazy_cg_field_ids,
+    const std::vector<ColumnGroupLoadAction>& eager_cg_field_ids,
+    const std::vector<ColumnGroupLoadAction>& lazy_cg_field_ids,
     const std::vector<VortexColumnGroupLocalFormat>& local_formats,
     const SegmentLoadInfo& segment_load_info,
     const SealedFieldLayoutPtr& schema_snapshot,
     milvus::OpContext* op_ctx,
     bool is_replace,
-    StagedStateCommitter& committer,
-    const ColumnGroupLoadPolicies& policies) {
+    StagedStateCommitter& committer) {
     const auto reader = committer.runtime()->reader;
     std::vector<ManifestLoadTask> tasks;
     const auto task_count =
@@ -10406,30 +10392,28 @@ ChunkedSegmentSealedImpl::LoadColumnGroups(
     tasks.reserve(task_count);
     std::vector<ManifestLoadTask> vortex_tasks;
     vortex_tasks.reserve(task_count);
-    auto add_task = [&](int cg_index,
-                        const std::vector<FieldId>& field_ids,
-                        bool eager_load) {
+    auto add_task = [&](const ColumnGroupLoadAction& action, bool eager_load) {
+        const auto cg_index = action.group_id;
         const bool use_vortex =
             local_formats.at(cg_index) == VortexColumnGroupLocalFormat::Vortex;
-        auto task = ManifestLoadTask{
-            cg_index,
-            field_ids,
-            eager_load,
-            use_vortex,
-            {},
-            {},
-            policies.at(std::make_tuple(cg_index, field_ids, eager_load))};
+        auto task = ManifestLoadTask{cg_index,
+                                     action.field_ids,
+                                     eager_load,
+                                     use_vortex,
+                                     {},
+                                     {},
+                                     action.policy};
         if (use_vortex) {
             vortex_tasks.emplace_back(std::move(task));
         } else {
             tasks.emplace_back(std::move(task));
         }
     };
-    for (const auto& [cg_index, field_ids] : eager_cg_field_ids) {
-        add_task(cg_index, field_ids, /*eager_load=*/true);
+    for (const auto& action : eager_cg_field_ids) {
+        add_task(action, /*eager_load=*/true);
     }
-    for (const auto& [cg_index, field_ids] : lazy_cg_field_ids) {
-        add_task(cg_index, field_ids, /*eager_load=*/false);
+    for (const auto& action : lazy_cg_field_ids) {
+        add_task(action, /*eager_load=*/false);
     }
     const bool enable_async_load = milvus::storage::LoadAsyncReadEnabled();
     tasks = StageManifestLoadTasks(reader,

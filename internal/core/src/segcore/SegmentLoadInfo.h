@@ -106,13 +106,14 @@ struct ColumnGroupLoadPolicy {
     FieldLoadPolicy fields;
     bool lazy_materialization{false};
 };
-using ColumnGroupLoadPolicies =
-    std::map<std::tuple<int, std::vector<FieldId>, bool>,
-             ColumnGroupLoadPolicy>;
+struct ColumnGroupLoadAction {
+    int group_id;
+    std::vector<FieldId> field_ids;
+    ColumnGroupLoadPolicy policy{};
+    // A lazy proxy still reads its payload when another action needs it.
+    bool defer_payload{false};
+};
 using DefaultFieldLoadPolicies = std::unordered_map<FieldId, FieldLoadPolicy>;
-
-// Exact manifest projections whose payload reads are deferred by preparation.
-using DeferredColumnGroups = std::set<std::pair<int, std::vector<FieldId>>>;
 
 /**
  * @brief Structure representing the difference between two SegmentLoadInfos,
@@ -141,22 +142,20 @@ struct LoadDiff {
 
     // list of column group indices and related field ids to load (new fields)
     // same index could appear multiple times if same group using different setups
-    std::vector<std::pair<int, std::vector<FieldId>>> column_groups_to_load;
+    std::vector<ColumnGroupLoadAction> column_groups_to_load;
 
     // list of column group indices and related field ids to replace
     // (field moved between column groups or column group data changed)
-    std::vector<std::pair<int, std::vector<FieldId>>> column_groups_to_replace;
+    std::vector<ColumnGroupLoadAction> column_groups_to_replace;
 
     // list of column group indices and related field ids to lazy load (new fields)
     // used for lazy load fields or fields with index has raw data
-    std::vector<std::pair<int, std::vector<FieldId>>> column_groups_to_lazyload;
+    std::vector<ColumnGroupLoadAction> column_groups_to_lazyload;
 
     // list of column group indices and related field ids to lazy replace
-    std::vector<std::pair<int, std::vector<FieldId>>>
-        column_groups_to_lazyreplace;
+    std::vector<ColumnGroupLoadAction> column_groups_to_lazyreplace;
 
     BinlogLoadPolicies binlog_policies;
-    ColumnGroupLoadPolicies column_group_policies;
     DefaultFieldLoadPolicies default_field_policies;
     // Used by the metadata estimator with the same per-field overrides.
     std::pair<bool, bool> field_mmap_defaults{};
@@ -166,8 +165,18 @@ struct LoadDiff {
     std::unordered_set<FieldId> loaded_column_fields;
     StructOffsetBuilds struct_offsets_to_build;
 
-    // Lazy projections whose payload is not consumed by another load action.
-    DeferredColumnGroups deferred_column_groups;
+    template <typename Fn>
+    void
+    ForEachColumnGroup(Fn&& visit) const {
+        for (const auto* actions : {&column_groups_to_load,
+                                    &column_groups_to_lazyload,
+                                    &column_groups_to_replace,
+                                    &column_groups_to_lazyreplace}) {
+            for (const auto& action : *actions) {
+                visit(action);
+            }
+        }
+    }
 
     // Attempt interim construction after these raw fields are prepared. Target
     // persisted indexes and interim indexes retained from the input snapshot
@@ -313,74 +322,28 @@ struct LoadDiff {
         }
         oss << "], ";
 
-        // column_groups_to_load
-        oss << "column_groups_to_load=[";
-        first = true;
-        for (const auto& [group_idx, field_ids] : column_groups_to_load) {
-            if (!first)
-                oss << ", ";
-            first = false;
-            oss << "group" << group_idx << ":[";
-            for (size_t i = 0; i < field_ids.size(); ++i) {
-                if (i > 0)
-                    oss << ",";
-                oss << field_ids[i].get();
+        auto print_groups = [&](const char* name, const auto& actions) {
+            oss << name << "=[";
+            bool first_group = true;
+            for (const auto& action : actions) {
+                if (!first_group)
+                    oss << ", ";
+                first_group = false;
+                oss << "group" << action.group_id << ":[";
+                for (size_t i = 0; i < action.field_ids.size(); ++i) {
+                    if (i > 0)
+                        oss << ",";
+                    oss << action.field_ids[i].get();
+                }
+                oss << "]";
             }
-            oss << "]";
-        }
-        oss << "], ";
-
-        // column_groups_to_replace
-        oss << "column_groups_to_replace=[";
-        first = true;
-        for (const auto& [group_idx, field_ids] : column_groups_to_replace) {
-            if (!first)
-                oss << ", ";
-            first = false;
-            oss << "group" << group_idx << ":[";
-            for (size_t i = 0; i < field_ids.size(); ++i) {
-                if (i > 0)
-                    oss << ",";
-                oss << field_ids[i].get();
-            }
-            oss << "]";
-        }
-        oss << "], ";
-
-        // column_groups_to_lazyload
-        oss << "column_groups_to_lazyload=[";
-        first = true;
-        for (const auto& [group_idx, field_ids] : column_groups_to_lazyload) {
-            if (!first)
-                oss << ", ";
-            first = false;
-            oss << "group" << group_idx << ":[";
-            for (size_t i = 0; i < field_ids.size(); ++i) {
-                if (i > 0)
-                    oss << ",";
-                oss << field_ids[i].get();
-            }
-            oss << "]";
-        }
-        oss << "], ";
-
-        // column_groups_to_lazyreplace
-        oss << "column_groups_to_lazyreplace=[";
-        first = true;
-        for (const auto& [group_idx, field_ids] :
-             column_groups_to_lazyreplace) {
-            if (!first)
-                oss << ", ";
-            first = false;
-            oss << "group" << group_idx << ":[";
-            for (size_t i = 0; i < field_ids.size(); ++i) {
-                if (i > 0)
-                    oss << ",";
-                oss << field_ids[i].get();
-            }
-            oss << "]";
-        }
-        oss << "], ";
+            oss << "], ";
+        };
+        print_groups("column_groups_to_load", column_groups_to_load);
+        print_groups("column_groups_to_replace", column_groups_to_replace);
+        print_groups("column_groups_to_lazyload", column_groups_to_lazyload);
+        print_groups("column_groups_to_lazyreplace",
+                     column_groups_to_lazyreplace);
 
         // indexes_to_drop
         oss << "indexes_to_drop=[";
