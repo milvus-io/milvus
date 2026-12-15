@@ -19,6 +19,7 @@ package index
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -303,6 +304,13 @@ func (m *IndexMeta) PlanCreateIndex(
 		if idx.IsDeleted {
 			continue
 		}
+		if (targetName == idx.IndexName || req.GetFieldID() == idx.FieldID) &&
+			IsPKIndex(idx) && idx.State == commonpb.IndexState_Failed {
+			// The index inspector drops a failed primary key index without
+			// user action, so the create can succeed once the drop is done.
+			return 0, "", merr.WrapErrServiceNotReadyMsg("the failed %s index %s of collection %d is being dropped, retry later",
+				common.PrimaryKeyIndexType, idx.IndexName, req.GetCollectionID())
+		}
 		if idx.FieldID == req.GetFieldID() {
 			idxPath, _ := GetIndexParam(idx.IndexParams, common.JSONPathKey)
 			if isVector || !isJSON || idxPath == reqPath {
@@ -367,8 +375,16 @@ func (m *IndexMeta) PlanCreateIndex(
 		return matchedIdx.IndexID, matchedIdx.IndexName, ErrIndexOperationIgnored
 	}
 
-	// 2. Permanent InputError validations (single vector index, scalar dedup, per-field cap,
+	// 2. Permanent InputError validations (single vector index, primary key index exclusivity, scalar dedup, per-field cap,
 	// and explicit collection-wide index name collision).
+	reqIsPKIndex := common.GetIndexType(req.GetIndexParams()) == common.PrimaryKeyIndexType
+	if reqIsPKIndex || slices.ContainsFunc(candidates, IsPKIndex) {
+		if len(candidates) > 0 {
+			return 0, "", merr.WrapErrParameterInvalidMsg(
+				"creating multiple indexes alongside a %s index on field %d is not supported",
+				common.PrimaryKeyIndexType, req.GetFieldID())
+		}
+	}
 	if isVector {
 		if len(candidates) > 0 {
 			return 0, "", merr.WrapErrParameterInvalidMsg(
