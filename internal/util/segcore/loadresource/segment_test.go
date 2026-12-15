@@ -343,6 +343,27 @@ func TestEstimateDeltaUnsizedPendingLogs(t *testing.T) {
 	require.Equal(t, uint64(math.MaxUint64), EstimateDeltaLoadingBytesSince(schema, info, 3, 20))
 }
 
+func TestEstimateDeltaManifestRowFloor(t *testing.T) {
+	pk := &schemapb.FieldSchema{IsPrimaryKey: true, DataType: schemapb.DataType_Int64}
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{pk}}
+	info := &querypb.SegmentLoadInfo{
+		StorageVersion: 3, ManifestPath: "manifest",
+		Stats: &datapb.Statistics{DeleteNumRows: 10_000_000},
+	}
+	require.EqualValues(t, 320_000_000, EstimateDeltaLoadingBytesSince(schema, info, 3, 20))
+	require.EqualValues(t, 160_000_000, estimateDeltaBytes(schema, info, 3, 1, 0))
+	pk.DataType = schemapb.DataType_VarChar
+	info.Deltalogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{{EntriesNum: 100}}}}
+	info.Stats.DeltaBinlogSize = 50
+	require.EqualValues(t, 480_000_000, EstimateDeltaLoadingBytes(schema, info, 3))
+	info.Stats.DeltaBinlogSize = 250_000_000
+	require.EqualValues(t, 500_000_000, EstimateDeltaLoadingBytes(schema, info, 3))
+	info.Stats.DeleteNumRows = math.MaxInt64
+	require.Equal(t, uint64(math.MaxUint64), EstimateDeltaLoadingBytes(schema, info, 3))
+	info.ManifestPath = ""
+	require.EqualValues(t, 4800, EstimateDeltaLoadingBytes(schema, info, 3))
+}
+
 func TestEstimateDeltaWatermark(t *testing.T) {
 	info := &querypb.SegmentLoadInfo{Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{
 		{TimestampTo: 19, MemorySize: 1000},
