@@ -17,6 +17,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -26,6 +27,7 @@
 #include "common/OpContext.h"
 #include "common/ValidityView.h"
 #include "knowhere/sparse_utils.h"
+#include "knowhere/comp/cluster_data.h"
 
 namespace milvus::index {
 
@@ -84,6 +86,9 @@ struct VectorBuildInput {
     std::optional<std::span<const size_t>> embedding_offsets;
     std::span<const VectorScalarFieldGroups> scalar_fields;
     milvus::OpContext* op_context{nullptr};
+    // Stable cluster IDs and FP32 distances in the original physical row order.
+    // Knowhere owns any permutation needed by its index implementation.
+    std::shared_ptr<const knowhere::ClusterData> cluster_data;
 };
 
 // Input for a disk vector builder. T tags the physical vector type. The raw
@@ -109,6 +114,7 @@ struct PreparedVectorBuildFiles {
     // the raw header keep the same row, dimension and optional-field contract.
     const void* tensor{nullptr};
     bool raw_file_complete{true};
+    std::shared_ptr<const knowhere::ClusterData> cluster_data;
 };
 
 }  // namespace milvus::index
