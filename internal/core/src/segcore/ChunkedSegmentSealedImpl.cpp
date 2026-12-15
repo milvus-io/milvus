@@ -8447,11 +8447,12 @@ PlanStructOffsets(const SealedFieldLayoutPtr& schema,
     StructOffsetBuilds builds;
     for (auto id : schema->get_field_ids()) {
         if (auto name = GetStructNameForArrayField((*schema)[id])) {
-            builds[*name].push_back(id);
+            builds[*name].children.push_back(id);
         }
     }
     std::erase_if(builds, [&](const auto& entry) {
-        const auto& [name, children] = entry;
+        const auto& [name, build] = entry;
+        const auto& children = build.children;
         return reusable(name) &&
                std::none_of(children.begin(), children.end(), affected);
     });
@@ -8491,14 +8492,13 @@ ChunkedSegmentSealedImpl::InvalidateStaleStructElementOffsets(
     }
 }
 
+namespace {
 std::optional<FieldId>
-ChunkedSegmentSealedImpl::SelectStructElementOffsetsSource(
-    const RuntimeResourceState& runtime,
-    const SealedFieldLayout& schema,
-    const SegmentLoadInfo& load_info,
-    const std::string& struct_name,
-    const std::unordered_set<FieldId>& newly_loaded_fields,
-    const std::unordered_set<FieldId>& excluded_fields) {
+ChooseStructOffsetSource(const SealedFieldLayout& schema,
+                         const SegmentLoadInfo& load_info,
+                         const std::unordered_set<FieldId>& newly_loaded_fields,
+                         const auto& children,
+                         const auto& available) {
     // Children with real data come first. Among them a scalar ARRAY beats a
     // VECTOR_ARRAY, whose raw read is expensive, then the lowest field ID, so
     // loading or commit order never picks a cold vector column. A child filled
@@ -8521,10 +8521,8 @@ ChunkedSegmentSealedImpl::SelectStructElementOffsetsSource(
         }
         return candidate.get() < current->get();
     };
-    for (const auto& [field_id, column] : runtime.fields) {
-        if (!column || excluded_fields.count(field_id) > 0 ||
-            !schema.has_field(field_id) ||
-            GetStructNameForArrayField(schema[field_id]) != struct_name) {
+    for (const auto field_id : children) {
+        if (!available(field_id)) {
             continue;
         }
         auto& source = load_info.IsFieldFilledWithDefault(field_id) &&
@@ -8537,6 +8535,28 @@ ChunkedSegmentSealedImpl::SelectStructElementOffsetsSource(
     }
     return real_source.has_value() ? real_source : filled_source;
 }
+}  // namespace
+
+std::optional<FieldId>
+ChunkedSegmentSealedImpl::SelectStructElementOffsetsSource(
+    const RuntimeResourceState& runtime,
+    const SealedFieldLayout& schema,
+    const SegmentLoadInfo& load_info,
+    const std::string& struct_name,
+    const std::unordered_set<FieldId>& newly_loaded_fields,
+    const std::unordered_set<FieldId>& excluded_fields) {
+    return ChooseStructOffsetSource(
+        schema,
+        load_info,
+        newly_loaded_fields,
+        schema.get_field_ids(),
+        [&](FieldId id) {
+            const auto it = runtime.fields.find(id);
+            return it != runtime.fields.end() && it->second &&
+                   !excluded_fields.contains(id) &&
+                   GetStructNameForArrayField(schema[id]) == struct_name;
+        });
+}
 
 void
 ChunkedSegmentSealedImpl::BuildStructElementOffsets(
@@ -8548,15 +8568,18 @@ ChunkedSegmentSealedImpl::BuildStructElementOffsets(
     const std::unordered_set<FieldId>& newly_loaded_fields,
     const std::unordered_set<FieldId>& excluded_fields) {
     try {
-        for (const auto& [name, field_ids] : builds) {
-            // TODO(plan): Select the source child from the post-load column inventory.
+        for (const auto& [name, build] : builds) {
+            const auto& field_ids = build.children;
             std::shared_ptr<StructElementOffsetsSealed> offsets;
-            auto source = SelectStructElementOffsetsSource(runtime,
-                                                           *schema_snapshot,
-                                                           segment_load_info,
-                                                           name,
-                                                           newly_loaded_fields,
-                                                           excluded_fields);
+            auto source = build.source;
+            if (!source) {
+                source = SelectStructElementOffsetsSource(runtime,
+                                                          *schema_snapshot,
+                                                          segment_load_info,
+                                                          name,
+                                                          newly_loaded_fields,
+                                                          excluded_fields);
+            }
             // Without a real source the offsets come from a backfilled
             // sub-field or are all zeros; both are only correct when the
             // segment predates the struct.
@@ -8883,6 +8906,32 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
                    !stale.contains(name);
         });
 
+    if (segment_load_info.HasManifestPath() &&
+        !diff.struct_offsets_to_build.empty()) {
+        // Offsets are built after Vortex expansion and before defaults and drops.
+        std::unordered_set<FieldId> available;
+        for (const auto* groups : {&diff.column_groups_to_load,
+                                   &diff.column_groups_to_lazyload,
+                                   &diff.column_groups_to_replace,
+                                   &diff.column_groups_to_lazyreplace}) {
+            for (const auto& [group, ids] : *groups) {
+                available.insert(ids.begin(), ids.end());
+            }
+        }
+        for (auto& [name, build] : diff.struct_offsets_to_build) {
+            build.source = ChooseStructOffsetSource(
+                *schema_snapshot,
+                segment_load_info,
+                diff.loaded_column_fields,
+                build.children,
+                [&](FieldId id) {
+                    return !defaults.contains(id) &&
+                           (available.contains(id) ||
+                            existing.stored_fields.contains(id));
+                });
+        }
+    }
+
     PrepareColumnGroupPolicies(
         segment_load_info, diff, schema_snapshot, config);
     if (diff.fields_to_fill_default.empty()) {
@@ -9077,12 +9126,20 @@ ChunkedSegmentSealedImpl::PrepareColumnGroupPolicies(
                 diff.load_external_manifest ? external_cold && can_defer : lazy;
             // Building indexes or struct offsets can read even a lazy column.
             if (deferred && std::none_of(ids.begin(), ids.end(), [&](auto id) {
+                    if (diff.text_indexes_to_create.contains(id) ||
+                        interim_fields.contains(id)) {
+                        return true;
+                    }
                     const auto parent =
                         GetStructNameForArrayField((*schema_snapshot)[id]);
-                    return diff.text_indexes_to_create.contains(id) ||
-                           interim_fields.contains(id) ||
-                           (parent &&
-                            diff.struct_offsets_to_build.contains(*parent));
+                    if (!parent) {
+                        return false;
+                    }
+                    const auto build =
+                        diff.struct_offsets_to_build.find(*parent);
+                    return build != diff.struct_offsets_to_build.end() &&
+                           (!build->second.source ||
+                            build->second.source == id);
                 })) {
                 diff.deferred_column_groups.emplace(group, ids);
             }

@@ -1101,14 +1101,18 @@ TEST_P(TestLazyManifest, StructOffsetsBuiltBeforePublicationAndDoNotReloadRaw) {
     sealed->SetLoadInfo(info);
     milvus::OpContext ctx;
     auto plan = sealed->PrepareLoadPlan(&ctx);
+    ASSERT_EQ(plan->diff.struct_offsets_to_build.size(), 1);
+    EXPECT_EQ(plan->diff.struct_offsets_to_build.begin()->second.source, label);
+    bool score_deferred = false;
     bool tags_deferred = false;
     for (const auto& [group, ids] : plan->diff.deferred_column_groups) {
         tags_deferred |=
             std::find(ids.begin(), ids.end(), ordinary) != ids.end();
         EXPECT_EQ(std::find(ids.begin(), ids.end(), label), ids.end());
-        EXPECT_EQ(std::find(ids.begin(), ids.end(), score), ids.end());
+        score_deferred |= std::find(ids.begin(), ids.end(), score) != ids.end();
     }
     EXPECT_TRUE(tags_deferred);
+    EXPECT_TRUE(score_deferred);
     ASSERT_TRUE(sealed->ExecuteLoadPlan(&ctx, *plan));
     auto state = sealed->TestGetPublishedStateSnapshot();
     auto proxy = std::dynamic_pointer_cast<ProxyChunkColumn>(

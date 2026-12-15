@@ -94,8 +94,11 @@ struct LoadDiffInputState {
 };
 
 // Each parent shares one offset table across all its children.
-using StructOffsetBuilds =
-    std::unordered_map<std::string, std::vector<FieldId>>;
+struct StructOffsetBuild {
+    std::vector<FieldId> children;
+    std::optional<FieldId> source;
+};
+using StructOffsetBuilds = std::unordered_map<std::string, StructOffsetBuild>;
 using BinlogLoadPolicies = std::map<std::vector<FieldId>, FieldLoadPolicy>;
 struct ColumnGroupLoadPolicy {
     FieldLoadPolicy fields;
