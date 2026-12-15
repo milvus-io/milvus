@@ -109,6 +109,9 @@ class SegmentResourceEstimatorTest : public ::testing::Test {
         } else {
             *info.mutable_binlog_paths() = input.fields();
         }
+        for (auto id : diff.fields_to_fill_default) {
+            diff.default_field_policies.try_emplace(id);
+        }
         diff.field_mmap_defaults = {request.mmap_scalar_field(),
                                     request.mmap_vector_field()};
         return EstimateLoadDiffResources(
@@ -1517,6 +1520,43 @@ TEST_F(SegmentResourceEstimatorTest,
     EXPECT_EQ(original, EstimateSegmentResources(request));
 }
 
+TEST_F(SegmentResourceEstimatorTest, AllNullDenseDefaultHasNoVectorPayload) {
+    constexpr int64_t rows = 1000000;
+    proto::cgo::BatchLoadResourceRequest request;
+    auto* input = AddFieldSegment(request, proto::schema::Int64, 0, rows);
+    input->mutable_schema()->mutable_fields(0)->set_is_primary_key(true);
+    auto* field = input->mutable_schema()->add_fields();
+    field->set_fieldid(101);
+    field->set_name("vec");
+    field->set_data_type(proto::schema::FloatVector);
+    field->set_nullable(true);
+    auto* dim = field->add_type_params();
+    dim->set_key("dim");
+    dim->set_value("768");
+    auto schema = Schema::ParseFrom(input->schema());
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    proto::segcore::SegmentLoadInfo info;
+    info.set_num_of_rows(rows);
+    SegmentLoadInfo target(info, layout);
+    LoadDiff diff;
+    diff.fields_to_fill_default.push_back(FieldId(101));
+    for (bool mmap : {false, true}) {
+        request.set_mmap_vector_field(mmap);
+        const auto estimate =
+            EstimateFixtureDiff(request, target, diff, layout);
+        constexpr auto bitmap = (rows + 7) / 8;
+        const auto scratch = bitmap + (rows + 1) * sizeof(int32_t) +
+                             (mmap ? storage::FileWriter::GetBufferSize() : 0);
+        EXPECT_EQ(estimate.profile.added_usage.memory_bytes, mmap ? 0 : bitmap);
+        EXPECT_EQ(estimate.profile.added_usage.disk_bytes, mmap ? bitmap : 0);
+        EXPECT_EQ(estimate.non_evictable.memory_bytes,
+                  scratch + (mmap ? 0 : bitmap));
+        EXPECT_EQ(estimate.non_evictable.disk_bytes, mmap ? bitmap : 0);
+        EXPECT_EQ(estimate.profile.private_overhead.memory_bytes, scratch);
+    }
+}
+
 TEST_F(SegmentResourceEstimatorTest, NullVectorArrayDefaultsMatchChunkStorage) {
     for (const bool mmap : {false, true}) {
         for (const bool element_nullable : {false, true}) {
@@ -1650,27 +1690,11 @@ TEST_F(SegmentResourceEstimatorTest, DefaultStringsUseValueBytesNotMaxLength) {
                             EXPECT_GT(
                                 estimate.profile.private_overhead.memory_bytes,
                                 0);
-                            const auto retained =
-                                mmap ? estimate.non_evictable.disk_bytes
-                                     : estimate.non_evictable.memory_bytes -
-                                           estimate.profile.private_overhead
-                                               .memory_bytes;
-                            const auto logical =
-                                mmap ? estimate.resources.final_disk_bytes
-                                     : estimate.resources.final_memory_bytes;
-                            if (rows == 10) {
-                                EXPECT_EQ(retained, logical);
-                            } else {
-                                EXPECT_GT(retained, 0);
-                                EXPECT_LT(retained, logical);
-                                if (mmap) {
-                                    // Cell boundaries and the virtual map stay in memory.
-                                    EXPECT_GT(
-                                        estimate.non_evictable.memory_bytes,
-                                        estimate.profile.private_overhead
-                                            .memory_bytes);
-                                }
-                            }
+                            EXPECT_EQ(
+                                estimate.non_evictable.memory_bytes,
+                                PrivatePeak(estimate.profile).memory_bytes);
+                            EXPECT_EQ(estimate.non_evictable.disk_bytes,
+                                      PrivatePeak(estimate.profile).disk_bytes);
                             return estimate.resources;
                         };
                         const auto small = estimate("16");
@@ -1685,8 +1709,8 @@ TEST_F(SegmentResourceEstimatorTest, DefaultStringsUseValueBytesNotMaxLength) {
                             EXPECT_EQ(resident,
                                       payload + 44 + 1 + (nullable ? 2 : 0));
                         } else {
-                            EXPECT_GT(resident, payload + rows * 4);
-                            EXPECT_LT(resident, payload + rows * 5);
+                            EXPECT_GT(resident, 0);
+                            EXPECT_LT(resident, 600 * 1024);
                         }
                         EXPECT_EQ(mmap ? large.final_memory_bytes
                                        : large.final_disk_bytes,

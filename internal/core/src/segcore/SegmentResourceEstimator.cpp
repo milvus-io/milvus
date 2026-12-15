@@ -219,9 +219,7 @@ EstimateTextIndexActions(const google::protobuf::RepeatedPtrField<
     std::unordered_set<FieldId> loaded_heap_fields;
     const auto add_loaded = [&](FieldId id) {
         // Synthetic default payloads do not materialize an old descriptor.
-        if (std::find(diff.fields_to_fill_default.begin(),
-                      diff.fields_to_fill_default.end(),
-                      id) == diff.fields_to_fill_default.end()) {
+        if (!diff.default_field_policies.contains(id)) {
             loaded_heap_fields.insert(id);
         }
     };
@@ -278,10 +276,7 @@ EstimateTextIndexActions(const google::protobuf::RepeatedPtrField<
     for (const auto& [id, build] : diff.text_indexes_to_create) {
         const auto& field = fields[id];
         const auto docs = static_cast<uint64_t>(TextDocumentCount(field, rows));
-        const bool defaulted =
-            std::find(diff.fields_to_fill_default.begin(),
-                      diff.fields_to_fill_default.end(),
-                      id) != diff.fields_to_fill_default.end();
+        const bool defaulted = diff.default_field_policies.contains(id);
         const bool file_backed = build.enable_mmap;
         // The retained column may predate current mmap settings. Reserve its
         // materialization independently of the destination index's mmap mode.
@@ -824,8 +819,8 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                                                   : options.mmap_scalar));
         const bool external = input.external_collection() && i < reader_count;
         const auto factor = external ? 2.0 : options.string_json_memory_factor;
-        const bool expand =
-            has_string_or_json && factor > 1 && std::isfinite(factor);
+        const bool expand = i < reader_count && has_string_or_json &&
+                            factor > 1 && std::isfinite(factor);
         uint64_t persistent_bytes = bytes;
         uint64_t resident = expand ? ExpandBytes(bytes, factor) : bytes;
         if (projection_sources && !external && !unknown_group_fields) {
@@ -1104,6 +1099,9 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
                           const LoadDiff& diff,
                           const SealedFieldLayoutPtr& fields,
                           CSegmentLoadEstimateOptions options) {
+    if (!diff.HasChanges()) {
+        return {};
+    }
     const auto [scalar_mmap, vector_mmap] = diff.field_mmap_defaults;
     const auto& metadata = target.GetProto();
     const auto& supplied = metadata.binlog_paths().empty()
@@ -1521,7 +1519,15 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
         // different-sized tail with its own layout needs another buffer.
         uint64_t retained = cell_bytes;
         const bool geometry = field.get_data_type() == DataType::GEOMETRY;
-        if (field.is_string() || geometry) {
+        if (IsOrdinaryVectorDataType(field.get_data_type()) &&
+            !IsSparseFloatVectorDataType(field.get_data_type()) &&
+            field.is_nullable() && !field.has_default_value()) {
+            // NullableVectorChunkWriter keeps only valid payloads. Arrow's
+            // temporary BinaryArray still needs offsets and a validity bitmap.
+            retained = (rows + 7) / 8;
+            cell_bytes = SaturatingAdd(
+                retained, SaturatingMultiply(rows + 1, sizeof(int32_t)));
+        } else if (field.is_string() || geometry) {
             uint64_t value_bytes = 0;
             if (field.has_default_value()) {
                 const auto& value = *field.default_value();
@@ -1558,9 +1564,6 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
             }
             retained = SaturatingAdd(primary, tail);
             cell_bytes = std::max(primary, tail);
-            const auto logical =
-                SaturatingAdd(SaturatingMultiply(full_cells, primary), tail);
-            bytes = geometry ? std::max(bytes, logical) : logical;
         } else if (struct_child) {
             // Struct children build per cell on demand from existing offsets.
             retained = 0;
@@ -1576,8 +1579,12 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
                 const auto tail_rows = rows > per_cell ? rows % per_cell : 0;
                 cell_bytes = primary_rows * width + (primary_rows + 7) / 8;
                 retained = cell_bytes + tail_rows * width + (tail_rows + 7) / 8;
-                bytes = SaturatingAdd(bytes, (rows + 7) / 8);
             }
+        }
+        // Text builds account for logical values separately. Repeated cells
+        // here reference the same primary buffer in both admission modes.
+        if (!struct_child) {
+            bytes = retained;
         }
         defaults.push_back({cell_bytes, retained});
         log->set_memory_size(
