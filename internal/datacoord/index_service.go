@@ -395,15 +395,6 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 	return createIndexSuccessStatus(idx.IndexName, isJSON, req.GetIndexParams()), nil
 }
 
-func validateEvictableIndexParams(params []*commonpb.KeyValuePair) error {
-	for _, param := range params {
-		if param.GetKey() == common.EvictableKey {
-			return common.ValidateEvictableEnabled(param.GetValue())
-		}
-	}
-	return nil
-}
-
 // sortParamsByKey sorts each of lists by key in place. AlterIndex rebuilds
 // param lists from maps, in random order; sorted, equal param sets become
 // equal lists, which IndexMeta then shares as one canonical list. Each list
@@ -474,7 +465,7 @@ func (s *Server) AlterIndex(ctx context.Context, req *indexpb.AlterIndexRequest)
 	}
 
 	reqIndexParamMap := funcutil.KeyValuePair2Map(req.GetParams())
-	if err := validateEvictableIndexParams(req.GetParams()); err != nil {
+	if err := indexparamcheck.ValidateEvictableIndexParams(req.GetParams()); err != nil {
 		return merr.Status(merr.Wrap(err, "invalid evictable index params")), nil
 	}
 
