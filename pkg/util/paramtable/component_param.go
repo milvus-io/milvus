@@ -5442,7 +5442,7 @@ Hot-updatable; a change only affects growing segments created afterwards.`,
 		Key:          "queryNode.reopenResourceEstimateMode",
 		Version:      "3.0.0",
 		DefaultValue: "incremental",
-		Doc:          "Sealed segment reopen admission. Incremental reserves new resources, compare logs both estimates and reserves full, full uses ordinary load admission. Unknown modes and unsupported inputs use full.",
+		Doc:          "Sealed segment reopen admission. Incremental reserves new resources. Full uses ordinary load admission. Unknown modes and unsupported inputs use full.",
 		Export:       true,
 	}
 	p.ReopenResourceEstimateMode.Init(base.mgr)

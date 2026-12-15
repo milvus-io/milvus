@@ -3,7 +3,6 @@ package segments
 import (
 	"context"
 	"math"
-	"time"
 
 	"google.golang.org/protobuf/proto"
 
@@ -19,16 +18,15 @@ import (
 const reopenMetadataFloor = 1 << 20
 
 type plannedReopen struct {
-	local    *LocalSegment
-	planner  segcore.ReopenPlanner
-	req      segcore.ReopenRequest
-	plan     *segcore.ReopenPlan
-	metadata uint64
+	local   *LocalSegment
+	planner segcore.ReopenPlanner
+	req     segcore.ReopenRequest
+	plan    *segcore.ReopenPlan
 }
 
 // Keep the batch admission boundary. No segment may publish until all plans
 // fit. Returning false delegates the entire batch to the original path.
-func (loader *segmentLoader) tryPlannedReopen(ctx context.Context, infos []*querypb.SegmentLoadInfo, mode string) (bool, error) {
+func (loader *segmentLoader) tryPlannedReopen(ctx context.Context, infos []*querypb.SegmentLoadInfo) (bool, error) {
 	options := loadresource.DefaultSegmentLoadingEstimateOptions()
 	if options.TieredEvictionEnabled {
 		return false, nil
@@ -57,8 +55,7 @@ func (loader *segmentLoader) tryPlannedReopen(ctx context.Context, infos []*quer
 			Schema: schema, SchemaVersion: version, InitialSchemaVersion: collection.initialSegcoreVersion,
 		}}
 		// Both source and target metadata are copied by native diffing.
-		batch[i].metadata = reopenMetadataFloor + 8*uint64(proto.Size(info)+proto.Size(schema)) + 4096*uint64(len(schema.GetFields())+len(info.GetIndexInfos())) + 2*planner.ReopenSourceBytes()
-		metadata += batch[i].metadata
+		metadata += reopenMetadataFloor + 8*uint64(proto.Size(info)+proto.Size(schema)) + 4096*uint64(len(schema.GetFields())+len(info.GetIndexInfos())) + 2*planner.ReopenSourceBytes()
 	}
 	if metadata == 0 {
 		return false, nil
@@ -69,15 +66,14 @@ func (loader *segmentLoader) tryPlannedReopen(ctx context.Context, infos []*quer
 		return true, err
 	}
 	defer loader.freeRequestResource(reservation)
-	return true, loader.applyPlannedReopen(ctx, logger, batch, infos, options, mode)
+	return true, loader.applyPlannedReopen(ctx, logger, batch, infos, options)
 }
 
-func (loader *segmentLoader) applyPlannedReopen(ctx context.Context, logger *mlog.Logger, batch []plannedReopen, infos []*querypb.SegmentLoadInfo, options loadresource.SegmentLoadingEstimateOptions, mode string) error {
+func (loader *segmentLoader) applyPlannedReopen(ctx context.Context, logger *mlog.Logger, batch []plannedReopen, infos []*querypb.SegmentLoadInfo, options loadresource.SegmentLoadingEstimateOptions) error {
 	usage := &ResourceUsage{}
 	var largest uint64
 	for i := range batch {
 		item := &batch[i]
-		started := time.Now()
 		if item.planner != nil {
 			if err := item.local.PinIfNotReleased(); err != nil {
 				return err
@@ -99,7 +95,7 @@ func (loader *segmentLoader) applyPlannedReopen(ctx context.Context, logger *mlo
 			}
 			defer item.plan.Release()
 		}
-		peak, err := item.estimate(ctx, infos[i], options, mode, time.Since(started))
+		peak, err := item.estimate(ctx, infos[i], options)
 		if err != nil {
 			return err
 		}
@@ -170,7 +166,7 @@ func (item *plannedReopen) prepare(ctx context.Context, info *querypb.SegmentLoa
 
 // Decide fallback per segment, then sum the peaks. One uncertain diff must
 // not force unrelated reads in the same request to pay the full load cost.
-func (item *plannedReopen) estimate(ctx context.Context, info *querypb.SegmentLoadInfo, options loadresource.SegmentLoadingEstimateOptions, mode string, elapsed time.Duration) (loadresource.SegmentResourceUsage, error) {
+func (item *plannedReopen) estimate(ctx context.Context, info *querypb.SegmentLoadInfo, options loadresource.SegmentLoadingEstimateOptions) (loadresource.SegmentResourceUsage, error) {
 	runner := func(fn func() error) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -186,25 +182,10 @@ func (item *plannedReopen) estimate(ctx context.Context, info *querypb.SegmentLo
 	if item.planner == nil {
 		return loadresource.EstimateSegmentLoadingResource(ctx, item.req.Schema, info, options, runner)
 	}
-	actions := item.plan.Actions
-	estimate, reason, err := loadresource.EstimateReopenResource(ctx, item.req.Schema, item.req.LoadInfo, actions, options, runner)
-	if err != nil {
-		if mode != "compare" {
-			return loadresource.SegmentResourceUsage{}, err
-		}
-		reason = "incremental estimate failed"
+	estimate, reason, err := loadresource.EstimateReopenResource(ctx, item.req.Schema, item.req.LoadInfo, item.plan.Actions, options, runner)
+	if err != nil || reason == "" {
+		return estimate, err
 	}
-	if mode == "incremental" && reason == "" {
-		return estimate, nil
-	}
-	full, err := loadresource.EstimateSegmentLoadingResource(ctx, item.req.Schema, item.req.LoadInfo, options, runner)
-	if err != nil {
-		return loadresource.SegmentResourceUsage{}, err
-	}
-	mlog.RatedInfo(ctx, 1, "sealed reopen resource estimates", mlog.FieldSegmentID(info.GetSegmentID()),
-		mlog.String("mode", mode), mlog.String("fallback", reason), mlog.Duration("planning", elapsed),
-		mlog.Int("indexes", len(actions.Indexes)), mlog.Int("binlogs", len(actions.Binlogs)), mlog.Int("groups", len(actions.Groups)),
-		mlog.Uint64("fullMemory", full.MemoryBytes), mlog.Uint64("fullDisk", full.DiskBytes),
-		mlog.Uint64("incrementalMemory", item.metadata+estimate.MemoryBytes), mlog.Uint64("incrementalDisk", estimate.DiskBytes))
-	return full, nil
+	mlog.RatedInfo(ctx, 1, "falling back to full reopen admission", mlog.FieldSegmentID(info.GetSegmentID()), mlog.String("reason", reason))
+	return loadresource.EstimateSegmentLoadingResource(ctx, item.req.Schema, item.req.LoadInfo, options, runner)
 }

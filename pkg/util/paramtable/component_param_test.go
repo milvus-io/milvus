@@ -1926,7 +1926,7 @@ func TestQueryNodeReopenResourceEstimateMode(t *testing.T) {
 	mode := &params.QueryNodeCfg.ReopenResourceEstimateMode
 	require.Equal(t, "incremental", mode.DefaultValue)
 	require.Equal(t, "incremental", mode.GetValue())
-	for _, value := range []string{"full", "compare", "incremental"} {
+	for _, value := range []string{"full", "incremental"} {
 		require.NoError(t, params.Save(mode.Key, value))
 		require.Equal(t, value, mode.GetValue())
 	}

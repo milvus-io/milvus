@@ -39,7 +39,7 @@ func TestReopenBatchAdmission(t *testing.T) {
 		info := &querypb.SegmentLoadInfo{CollectionID: 1000, SegmentID: 1, NumOfRows: 1}
 		expectOriginalPath := func() {
 			t.Helper()
-			handled, err := loader.tryPlannedReopen(ctx, []*querypb.SegmentLoadInfo{info}, "incremental")
+			handled, err := loader.tryPlannedReopen(ctx, []*querypb.SegmentLoadInfo{info})
 			require.NoError(t, err)
 			require.False(t, handled)
 		}
@@ -91,8 +91,6 @@ func TestReopenBatchAdmission(t *testing.T) {
 		{"metadata_rejected", "incremental", 1, false},
 		{"manifest_rejected", "incremental", 3, false},
 		{"execution_rejected", "incremental", 2, false},
-		{"compare", "compare", 0, false},
-		{"compare_error", "compare", 0, false},
 		{"estimate_error", "incremental", 0, false},
 		{"overflow", "incremental", 0, false},
 		{"cancel_planning", "incremental", 0, false},
@@ -103,6 +101,7 @@ func TestReopenBatchAdmission(t *testing.T) {
 		{"unsupported", "incremental", 0, true},
 		{"fallback", "incremental", 0, true},
 		{"full", "full", 0, false},
+		{"removed_mode_uses_full", "compare", 0, false},
 		{"invalid", "unknown", 0, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -138,7 +137,7 @@ func TestReopenBatchAdmission(t *testing.T) {
 			}
 			stats := mockey.Mock((*LocalSegment).syncFieldJSONStatsFromLoadInfo).Return().Build()
 			defer stats.UnPatch()
-			planned := tt.mode == "incremental" || tt.mode == "compare"
+			planned := tt.mode == "incremental"
 			estimate := mockey.Mock(loadresource.EstimateReopenResource).To(func(_ context.Context, _ *schemapb.CollectionSchema, info *querypb.SegmentLoadInfo, actions loadresource.ReopenActions, _ loadresource.SegmentLoadingEstimateOptions, runner loadresource.Runner) (loadresource.SegmentResourceUsage, string, error) {
 				require.Empty(t, actions.Fallback, "first reopen uses the collection creation version")
 				switch tt.name {
@@ -146,7 +145,7 @@ func TestReopenBatchAdmission(t *testing.T) {
 					cancel()
 					err := runner(func() error { return merr.ErrServiceNotReady })
 					return loadresource.SegmentResourceUsage{}, "", err
-				case "compare_error", "estimate_error":
+				case "estimate_error":
 					return loadresource.SegmentResourceUsage{}, "", merr.ErrServiceNotReady
 				case "overflow":
 					return loadresource.SegmentResourceUsage{MemoryBytes: 1<<63 - 1}, "", nil
@@ -265,8 +264,14 @@ func TestReopenBatchAdmission(t *testing.T) {
 			require.Equal(t, requests, refunds)
 			if planned {
 				require.Equal(t, 2, requests)
+				if tt.fallback {
+					require.Equal(t, 1, full.Times())
+				} else {
+					require.Zero(t, full.Times())
+				}
 			} else {
 				require.Equal(t, 1, requests)
+				require.Equal(t, len(infos), full.Times())
 				require.Zero(t, estimate.Times())
 			}
 			for _, local := range locals {

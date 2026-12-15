@@ -1940,8 +1940,8 @@ func (loader *segmentLoader) ReopenSegments(ctx context.Context,
 	defer loader.unregister(infos...)
 
 	mode := paramtable.Get().QueryNodeCfg.ReopenResourceEstimateMode.GetValue()
-	if (mode == "incremental" || mode == "compare") && len(infos) != 0 {
-		if handled, err := loader.tryPlannedReopen(ctx, infos, mode); handled {
+	if mode == "incremental" && len(infos) != 0 {
+		if handled, err := loader.tryPlannedReopen(ctx, infos); handled {
 			return err
 		}
 	}
