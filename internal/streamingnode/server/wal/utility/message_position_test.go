@@ -19,7 +19,9 @@ func TestMessagePositionUsesSafeSeekAndConsumerChannel(t *testing.T) {
 	require.Equal(t, "p1_1v0", pos.GetChannelName())
 	require.Equal(t, uint64(100), pos.GetTimestamp())
 	require.Equal(t, commonpb.WALName_RocksMQ, pos.GetWALName())
-	id := adaptor.MustGetMessageIDFromMQWrapperIDBytesWithWALName(message.WALName(pos.GetWALName()), pos.GetMsgID())
+	mqID, err := adaptor.DeserializeToMQWrapperID(pos.GetMsgID(), pos.GetWALName().String())
+	require.NoError(t, err)
+	id := adaptor.MustGetMessageIDFromMQWrapperID(mqID)
 	require.True(t, id.EQ(msg.LastConfirmedMessageID()))
 	require.False(t, id.EQ(msg.MessageID()))
 }

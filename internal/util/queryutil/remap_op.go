@@ -23,49 +23,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
-
-// RemapOperator reorders FieldsData by pre-computed positional indices.
-// Used by GROUP BY + ORDER BY path (newAggRemapOperator) where the field
-// layout is known at pipeline construction time.
-//
-// outputIndices maps each desired output position to the input FieldsData index.
-type RemapOperator struct {
-	outputIndices []int
-}
-
-// NewRemapOperator creates a remap operator with pre-computed index mapping.
-func NewRemapOperator(outputIndices []int) *RemapOperator {
-	return &RemapOperator{outputIndices: outputIndices}
-}
-
-func (op *RemapOperator) Name() string {
-	return OpRemap
-}
-
-// Run remaps FieldsData by positional indices.
-// Input[0]: *internalpb.RetrieveResults
-// Output[0]: *internalpb.RetrieveResults (with reordered FieldsData)
-func (op *RemapOperator) Run(_ context.Context, _ trace.Span, inputs ...any) ([]any, error) {
-	result := inputs[0].(*internalpb.RetrieveResults)
-
-	if result == nil || len(result.GetFieldsData()) == 0 || len(op.outputIndices) == 0 {
-		return []any{result}, nil
-	}
-
-	fieldsData := result.GetFieldsData()
-	newFieldsData := make([]*schemapb.FieldData, 0, len(op.outputIndices))
-	for _, pos := range op.outputIndices {
-		if pos < 0 || pos >= len(fieldsData) {
-			return nil, merr.WrapErrParameterInvalidMsg("RemapOperator: output index %d out of range [0, %d)", pos, len(fieldsData))
-		}
-		newFieldsData = append(newFieldsData, fieldsData[pos])
-	}
-
-	result.FieldsData = newFieldsData
-	return []any{result}, nil
-}
 
 // FieldIDRemapOperator reorders FieldsData by matching FieldID at runtime.
 // Used by ORDER BY (non-aggregation) path where the user's desired output

@@ -42,6 +42,17 @@ func TestClassifyStorageV3Err(t *testing.T) {
 		require.ErrorIs(t, out, merr.ErrIoTooManyRequests)
 		assert.True(t, retry.IsRecoverable(out))
 	})
+	t.Run("wrapped STS throttling and unavailability from MultiRead stay retryable", func(t *testing.T) {
+		throttled := merr.Wrapf(merr.WrapErrIoTooManyRequests("aliyun-sts", errors.New("Throttling.User")), "failed to read _stats/bloom_filter.100/1")
+		out := classifyStorageV3Err(throttled)
+		require.ErrorIs(t, out, merr.ErrIoTooManyRequests)
+		assert.True(t, retry.IsRecoverable(out))
+
+		unavail := merr.Wrapf(merr.WrapErrServiceUnavailableMsg("aliyun STS temporarily unavailable"), "failed to read _stats/bloom_filter.100/2")
+		out = classifyStorageV3Err(unavail)
+		require.ErrorIs(t, out, merr.ErrServiceUnavailable)
+		assert.True(t, retry.IsRecoverable(out))
+	})
 	t.Run("post-commit marker survives classification", func(t *testing.T) {
 		out := classifyStorageV3Err(retry.Unrecoverable(packed.ErrLoonTransient))
 		require.ErrorIs(t, out, packed.ErrLoonTransient)

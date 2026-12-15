@@ -122,8 +122,4 @@ func TestShouldUseArrowTransport_Materialize(t *testing.T) {
 	req := &querypb.QueryRequest{Req: &internalpb.RetrieveRequest{}}
 	require.True(t, shouldUseArrowTransport(req, plan, true), "Materialize forces Arrow regardless of zeroCopy")
 	require.False(t, shouldUseArrowTransport(req, plan, false))
-
-	var o retrieveOptions
-	WithArrowTransport()(&o)
-	require.True(t, o.forceArrow)
 }

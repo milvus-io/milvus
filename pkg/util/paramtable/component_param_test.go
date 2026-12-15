@@ -1840,6 +1840,12 @@ func TestComponentParam(t *testing.T) {
 
 		params.Save("datacoord.statsTask.enable", "true")
 		assert.True(t, Params.EnableSortCompaction.GetAsBool())
+		params.Save("datacoord.statsTask.enable", "false")
+		assert.False(t, Params.EnableSortCompaction.GetAsBool())
+		params.Save("datacoord.statsTask.enable", "true")
+		assert.Equal(t, "auto", Params.SegmentPKReadyPolicy.GetValue())
+		params.Save("datacoord.segmentPKReadyPolicy", "either")
+		assert.Equal(t, "either", Params.SegmentPKReadyPolicy.GetValue())
 		params.Save("datacoord.taskCheckInterval", "500")
 		assert.Equal(t, 500*time.Second, Params.TaskCheckInterval.GetAsDuration(time.Second))
 		params.Save("datacoord.statsTaskTriggerCount", "3")
@@ -2503,6 +2509,32 @@ func TestPartialUpdateRecoveryDecodeTimeoutConfig(t *testing.T) {
 	assert.Equal(t, time.Duration(0), item.GetAsDurationByParse())
 	assert.NoError(t, params.Reset(item.Key))
 	assert.Equal(t, 5*time.Second, item.GetAsDurationByParse())
+}
+
+func TestPKIndexEnabledConfig(t *testing.T) {
+	params := &ComponentParam{}
+	params.Init(NewBaseTable(SkipRemote(true)))
+	item := &params.StreamingCfg.PKIndexEnabled
+	assert.Equal(t, "streaming.pkindex.enabled", item.Key)
+	assert.False(t, item.Export)
+	assert.False(t, item.GetAsBool())
+	assert.Equal(t, int64(512*1024*1024), params.StreamingCfg.PKIndexBlockCacheSize.GetAsSize())
+	assert.Equal(t, 4096, params.StreamingCfg.PKIndexMaxOpenFiles.GetAsInt())
+	assert.Equal(t, int64(4*1024*1024), params.StreamingCfg.PKIndexMemTableSize.GetAsSize())
+	assert.Equal(t, int64(64*1024*1024), params.StreamingCfg.PKIndexHandoverActiveBytes.GetAsSize())
+	assert.Equal(t, int64(2*1024*1024*1024), params.StreamingCfg.PKIndexHandoverTailBytes.GetAsSize())
+	assert.Equal(t, 60*time.Second, params.StreamingCfg.PKIndexHandoverMaxBackoff.GetAsDurationByParse())
+	assert.NoError(t, params.Save(item.Key, "true"))
+	assert.True(t, item.GetAsBool())
+	assert.NoError(t, params.Reset(item.Key))
+	assert.False(t, item.GetAsBool())
+	for _, startupItem := range []*ParamItem{
+		&params.StreamingCfg.PKIndexEnabled,
+		&params.StreamingCfg.PKIndexBlockCacheSize,
+		&params.StreamingCfg.PKIndexMaxOpenFiles,
+	} {
+		assert.True(t, startupItem.Forbidden, startupItem.Key)
+	}
 }
 
 func TestSnapshotDescriptionLengthConfig(t *testing.T) {
