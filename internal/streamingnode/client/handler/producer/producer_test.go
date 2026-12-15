@@ -3,6 +3,8 @@ package producer
 import (
 	"context"
 	"io"
+	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
+	"go.uber.org/atomic"
 
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
 	"github.com/milvus-io/milvus/pkg/v3/mocks/proto/mock_streamingpb"
@@ -22,6 +25,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/ratelimit"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
+	"github.com/milvus-io/milvus/pkg/v3/util/lifetime"
+	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 func TestProducer(t *testing.T) {
@@ -251,4 +256,204 @@ func TestProducerAppendOverwritesTraceContextDuringSerialization(t *testing.T) {
 	<-appendDone
 	distSpan.End()
 	producer.Close()
+}
+
+func TestProducerAppendCancelAfterHandoffDoesNotRaceProperties(t *testing.T) {
+	exporter := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(
+		sdktrace.WithSyncer(exporter),
+		sdktrace.WithSampler(sdktrace.AlwaysSample()),
+	)
+	prev := otel.GetTracerProvider()
+	otel.SetTracerProvider(tp)
+	defer otel.SetTracerProvider(prev)
+
+	c := mock_streamingpb.NewMockStreamingNodeHandlerServiceClient(t)
+	cc := mock_streamingpb.NewMockStreamingNodeHandlerService_ProduceClient(t)
+	recvCh := make(chan *streamingpb.ProduceResponse, 10)
+	cc.EXPECT().Recv().RunAndReturn(func() (*streamingpb.ProduceResponse, error) {
+		msg, ok := <-recvCh
+		if !ok {
+			return nil, io.EOF
+		}
+		return msg, nil
+	})
+	sendEntered := make(chan struct{})
+	releaseSend := make(chan struct{})
+	sentSCCh := make(chan trace.SpanContext, 1)
+	sentCollectionIDCh := make(chan int64, 1)
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(releaseSend) })
+	}
+	cc.EXPECT().Send(mock.Anything).RunAndReturn(func(pr *streamingpb.ProduceRequest) error {
+		if pr.GetProduce() == nil {
+			return nil
+		}
+		close(sendEntered)
+		// Concurrently read the serialized properties map and framed payload
+		// bytes while the caller mutates its own msg after cancellation, then
+		// report the transmitted trace context and header.
+		for {
+			for k, v := range pr.GetProduce().GetMessage().GetProperties() {
+				_ = k + v
+			}
+			for _, b := range pr.GetProduce().GetMessage().GetPayload() {
+				_ = b
+			}
+			select {
+			case <-releaseSend:
+				serializedMsg := pr.GetProduce().GetMessage()
+				serializedImmutable := message.NewImmutableMesasge(
+					walimplstest.NewTestMessageID(1),
+					serializedMsg.GetPayload(),
+					serializedMsg.GetProperties(),
+				)
+				sentSCCh <- trace.SpanContextFromContext(message.ExtractTraceContext(context.Background(), serializedImmutable))
+				sentCollectionIDCh <- message.MustAsImmutableUpsertMessageV2(serializedImmutable).Header().GetCollectionId()
+				return nil
+			default:
+				runtime.Gosched()
+			}
+		}
+	})
+	c.EXPECT().Produce(mock.Anything, mock.Anything).Return(cc, nil)
+	cc.EXPECT().CloseSend().RunAndReturn(func() error {
+		recvCh <- &streamingpb.ProduceResponse{Response: &streamingpb.ProduceResponse_Close{}}
+		close(recvCh)
+		return nil
+	})
+
+	opts := &ProducerOptions{
+		Assignment: &types.PChannelInfoAssigned{
+			Channel: types.PChannelInfo{Name: "test", Term: 1},
+			Node:    types.StreamingNodeInfo{ServerID: 1, Address: "localhost"},
+		},
+	}
+	recvCh <- &streamingpb.ProduceResponse{
+		Response: &streamingpb.ProduceResponse_Create{
+			Create: &streamingpb.CreateProducerResponse{},
+		},
+	}
+	p, err := CreateProducer(context.Background(), opts, c)
+	require.NoError(t, err)
+	defer p.Close()
+	// Registered after defer p.Close() so LIFO unblocks sendLoop before Close waits.
+	defer release()
+
+	baseCtx, cancel := context.WithCancel(context.Background())
+	distCtx, distSpan := otel.Tracer("test").Start(baseCtx, message.SpanNameWALDistAppend)
+	defer distSpan.End()
+	distSC := trace.SpanContextFromContext(distCtx)
+
+	msg := message.NewUpsertMessageBuilderV2().
+		WithVChannel("test-v").
+		WithHeader(&message.UpsertMessageHeader{CollectionId: 1}).
+		WithBody(&message.UpsertMessageBody{}).
+		MustBuildMutable()
+	// Pre-materialize wirePayload on the caller's message so an unshared
+	// IntoMessageProto snapshot would race with an in-place OverwriteHeader.
+	_ = msg.IntoMessageProto()
+
+	appendErrCh := make(chan error, 1)
+	go func() {
+		_, err := p.Append(distCtx, msg)
+		appendErrCh <- err
+	}()
+
+	<-sendEntered
+	cancel()
+	appendErr := <-appendErrCh
+	require.ErrorIs(t, appendErr, context.Canceled)
+	require.False(t, status.IsAppendNotSubmitted(appendErr))
+
+	// Concurrently read and mutate caller's msg properties and framed header
+	// (as Proxy response handling or retry does) while sendLoop is still
+	// marshaling its own copy.
+	require.Equal(t, "test-v", msg.VChannel())
+	require.Equal(t, message.MessageTypeUpsert, msg.MessageType())
+	otherCtx, otherSpan := otel.Tracer("test").Start(context.Background(), "caller-after-cancel")
+	otherSC := trace.SpanContextFromContext(otherCtx)
+	message.OverwriteTraceContext(otherCtx, msg)
+	message.MustAsMutableUpsertMessageV2(msg).OverwriteHeader(&message.UpsertMessageHeader{CollectionId: 99})
+	otherSpan.End()
+
+	release()
+	sentSC := <-sentSCCh
+	require.Equal(t, distSC.TraceID(), sentSC.TraceID())
+	require.Equal(t, distSC.SpanID(), sentSC.SpanID())
+	require.NotEqual(t, otherSC.TraceID(), sentSC.TraceID())
+	require.EqualValues(t, 1, <-sentCollectionIDCh)
+}
+
+func TestProducerAppendMarksPreSubmissionFailures(t *testing.T) {
+	newBareProducer := func() *producerImpl {
+		return &producerImpl{
+			assignment: types.PChannelInfoAssigned{
+				Channel: types.PChannelInfo{Name: "test", Term: 1},
+			},
+			lifetime:   typeutil.NewLifetime(),
+			isFenced:   atomic.NewBool(false),
+			available:  lifetime.NewSafeChan(),
+			requestCh:  make(chan *produceRequest),
+			sendExitCh: make(chan struct{}),
+			recvExitCh: make(chan struct{}),
+		}
+	}
+	msg := message.CreateTestEmptyInsertMesage(1, nil)
+
+	t.Run("shutdown", func(t *testing.T) {
+		p := newBareProducer()
+		p.lifetime.SetState(typeutil.LifetimeStateStopped)
+		_, err := p.Append(context.Background(), msg)
+		require.True(t, status.IsAppendNotSubmitted(err))
+		require.True(t, status.AsStreamingError(err).IsOnShutdown())
+	})
+
+	t.Run("fenced", func(t *testing.T) {
+		p := newBareProducer()
+		p.isFenced.Store(true)
+		_, err := p.Append(context.Background(), msg)
+		require.True(t, status.IsAppendNotSubmitted(err))
+		require.True(t, status.AsStreamingError(err).IsFenced())
+	})
+
+	t.Run("already canceled", func(t *testing.T) {
+		p := newBareProducer()
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err := p.Append(ctx, msg)
+		require.True(t, status.IsAppendNotSubmitted(err))
+		require.ErrorIs(t, err, context.Canceled)
+	})
+
+	t.Run("canceled before enqueue", func(t *testing.T) {
+		p := newBareProducer()
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := p.Append(ctx, msg)
+			errCh <- err
+		}()
+		cancel()
+		err := <-errCh
+		require.True(t, status.IsAppendNotSubmitted(err))
+		require.ErrorIs(t, err, context.Canceled)
+	})
+
+	t.Run("send arm closed", func(t *testing.T) {
+		p := newBareProducer()
+		close(p.sendExitCh)
+		_, err := p.Append(context.Background(), msg)
+		require.True(t, status.IsAppendNotSubmitted(err))
+		require.Equal(t, streamingpb.StreamingCode_STREAMING_CODE_INNER, status.AsStreamingError(err).Code)
+	})
+
+	t.Run("recv arm closed", func(t *testing.T) {
+		p := newBareProducer()
+		close(p.recvExitCh)
+		_, err := p.Append(context.Background(), msg)
+		require.True(t, status.IsAppendNotSubmitted(err))
+		require.Equal(t, streamingpb.StreamingCode_STREAMING_CODE_INNER, status.AsStreamingError(err).Code)
+	})
 }

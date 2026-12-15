@@ -5,20 +5,21 @@ import (
 
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // newBroadcastHeaderFromProto creates a BroadcastHeader from proto.
-func newBroadcastHeaderFromProto(proto *messagespb.BroadcastHeader) *BroadcastHeader {
-	rks := make(typeutil.Set[ResourceKey], len(proto.GetResourceKeys()))
-	for _, key := range proto.GetResourceKeys() {
+func newBroadcastHeaderFromProto(pb *messagespb.BroadcastHeader) *BroadcastHeader {
+	rks := make(typeutil.Set[ResourceKey], len(pb.GetResourceKeys()))
+	for _, key := range pb.GetResourceKeys() {
 		rks.Insert(NewResourceKeyFromProto(key))
 	}
 	return &BroadcastHeader{
-		BroadcastID:  proto.GetBroadcastId(),
-		VChannels:    proto.GetVchannels(),
+		BroadcastID:  pb.GetBroadcastId(),
+		VChannels:    pb.GetVchannels(),
 		ResourceKeys: rks,
-		AckSyncUp:    proto.GetAckSyncUp(),
+		AckMode:      decodeBroadcastAckMode(pb),
 	}
 }
 
@@ -26,7 +27,36 @@ type BroadcastHeader struct {
 	BroadcastID  uint64
 	VChannels    []string
 	ResourceKeys typeutil.Set[ResourceKey]
-	AckSyncUp    bool
+	AckMode      BroadcastAckMode
+}
+
+// BroadcastAckMode is the ordering strength carried by every broadcast copy.
+type BroadcastAckMode = messagespb.BroadcastAckMode
+
+const (
+	BroadcastAckModeNone    = messagespb.BroadcastAckMode_BROADCAST_ACK_MODE_NONE
+	BroadcastAckModeSyncUp  = messagespb.BroadcastAckMode_BROADCAST_ACK_MODE_SYNC_UP
+	BroadcastAckModeBarrier = messagespb.BroadcastAckMode_BROADCAST_ACK_MODE_BARRIER
+)
+
+func decodeBroadcastAckMode(pb *messagespb.BroadcastHeader) BroadcastAckMode {
+	switch mode := pb.GetAckMode(); mode {
+	case messagespb.BroadcastAckMode_BROADCAST_ACK_MODE_UNSPECIFIED:
+		if pb.GetAckSyncUp() { //nolint:staticcheck // Historical WAL headers only carry ack_sync_up.
+			return BroadcastAckModeSyncUp
+		}
+		return BroadcastAckModeNone
+	case BroadcastAckModeNone, BroadcastAckModeSyncUp, BroadcastAckModeBarrier:
+		return mode
+	default:
+		panic(merr.Wrapf(merr.ErrServiceUnimplemented, "unsupported broadcast ACK mode %d", mode))
+	}
+}
+
+// IsAckBarrier identifies the common bidirectional Flush/ACK protocol.
+func IsAckBarrier(msg BasicMessage) bool {
+	header := msg.BroadcastHeader()
+	return header != nil && header.AckMode == BroadcastAckModeBarrier
 }
 
 // BroadcastResult is the result of broadcast operation.

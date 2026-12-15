@@ -86,7 +86,11 @@ func executeViewQueryRPC[T any](
 		changed = qvc.owner.sessionChanges.Changed()
 	}
 	resp, err := call(contextutil.WithFailFastPick(contextutil.WithPickServerID(ctx, nodeID)), client)
-	if picker.IsErrSubConnNoExist(err) {
+	// A replacement process can reuse the old session's address before the
+	// resolver observes its removal. Retrying that NodeID cannot reach the old
+	// incarnation; replan as for a missing session and retain the revision
+	// captured before dispatch so a racing resolver update is not lost.
+	if err != nil && (picker.IsErrSubConnNoExist(err) || viewerror.AsViewError(err).IsNotPrimary()) {
 		err = &viewerror.NodeSessionUnavailable{Cause: err, Changed: changed}
 	}
 	return resp, err

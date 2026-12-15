@@ -11,6 +11,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments/state"
 	"github.com/milvus-io/milvus/internal/util/segcore"
+	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -54,7 +55,7 @@ func TestQueryViewRequiresMaterializedFunctionOutputs(t *testing.T) {
 
 			// Legacy catalog-backed empty completions still enter the Go index map.
 			index := &querypb.FieldIndexInfo{IndexID: 5, BuildID: 30, FieldID: 101, EnableIndex: true}
-			physical.syncFieldIndexes([]*querypb.FieldIndexInfo{index})
+			physical.fieldIndexes.Insert(index.IndexID, &IndexedFieldInfo{IndexInfo: index, IsLoaded: true, FieldBinlog: &datapb.FieldBinlog{FieldID: index.FieldID}})
 			check(merr.ErrServiceNotReady)
 			index.IndexFilePaths = []string{"index.bin"}
 			check(nil)

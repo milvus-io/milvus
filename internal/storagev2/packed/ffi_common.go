@@ -70,6 +70,8 @@ var (
 	PropertyFSTLSMinVersion       = C.GoString(C.loon_properties_fs_tls_min_version)
 	PropertyFSUseCRC32CChecksum   = C.GoString(C.loon_properties_fs_use_crc32c_checksum)
 
+	PropertyFSAzureForceFlatNamespace = C.GoString(C.loon_properties_fs_azure_force_flat_namespace)
+
 	PropertyWriterPolicy             = C.GoString(C.loon_properties_writer_policy)
 	PropertyWriterFormat             = C.GoString(C.loon_properties_writer_format)
 	PropertyWriterSchemaBasedPattern = C.GoString(C.loon_properties_writer_schema_base_patterns)
@@ -220,9 +222,6 @@ func MakePropertiesFromStorageConfig(storageConfig *indexpb.StorageConfig, extra
 
 	keys = append(keys, PropertyFSUseCustomPartUpload)
 	values = append(values, "true") // hardcoded to true as in the original code
-	// Preserve SDK I/O and its TLS minimum enforcement across the SDK upgrade.
-	keys = append(keys, PropertyFSS3UseCRT)
-	values = append(values, "false")
 
 	// Add integer fields
 	keys = append(keys, PropertyFSRequestTimeoutMS)
@@ -245,6 +244,9 @@ func MakePropertiesFromStorageConfig(storageConfig *indexpb.StorageConfig, extra
 	} else {
 		values = append(values, "false")
 	}
+
+	keys = append(keys, PropertyFSAzureForceFlatNamespace)
+	values = append(values, strconv.FormatBool(paramtable.Get().MinioCfg.AzureForceFlatNamespace.GetAsBool()))
 
 	keys = append(keys, PropertyWriterFormat)
 	values = append(values, paramtable.Get().DataNodeCfg.StorageFormat.GetValue())
@@ -395,6 +397,7 @@ type ExternalSpecContext struct {
 	// value keeps the legacy real-PK behavior for direct storage helpers; callers
 	// with a collection schema should set this explicitly.
 	MilvusTablePKMode MilvusTablePrimaryKeyMode
+	StructBindings    map[string]string
 }
 
 // injectExternalSpecProperties appends External Table filesystem and

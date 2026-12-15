@@ -51,3 +51,15 @@ The existence lookup counts the entire primary-key column in every selected segm
 ## Insert
 
 Proxy measures the logical bytes of the client-supplied field values, including vectors and dynamic fields, before materializing the write. Generated IDs, field defaults, and function results add no write bytes. A successful Insert submits `write_bytes` to the same usage reporter and metric as queries. The legacy reporter still receives its existing request-size and row-count inputs.
+
+## Prometheus usage counters
+
+Proxy publishes byte counters for successful metered requests. Both metrics carry `node_id`, `db_name`, and `msg_type`.
+
+| Metric | Breakdown | Bytes |
+| --- | --- | --- |
+| `milvus_proxy_read_usage_bytes_total` | `read_type="query"` | Planned reads for Query, Search, and HybridSearch, including their internal query stages. Metered Delete and Upsert lookups also contribute here under their mutation's `msg_type`. |
+| `milvus_proxy_read_usage_bytes_total` | `read_type="return"` | Logical values in the final Query, Search, or HybridSearch response, including returned element offsets. |
+| `milvus_proxy_write_usage_bytes_total` | `msg_type="insert"`, `"upsert"`, or `"delete"` | The mutation's `write_bytes`. |
+
+Collectors can aggregate counter increases over each billing interval. The reporter receives the combined read `bytes` and, for mutations, `write_bytes`. Its return value is recorded by `milvus_proxy_report_value`.

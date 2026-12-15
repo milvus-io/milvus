@@ -6,7 +6,7 @@ require (
 	github.com/apache/arrow/go/v17 v17.0.0
 	github.com/cockroachdb/errors v1.11.3
 	github.com/milvus-io/milvus v0.0.0
-	github.com/milvus-io/milvus-proto/go-api/v3 v3.0.0-20261125034201-a752bd706b7b
+	github.com/milvus-io/milvus-proto/go-api/v3 v3.0.0-20261208062403-73d37649a258
 	github.com/milvus-io/milvus/client/v3 v3.0.0
 	github.com/milvus-io/milvus/pkg/v3 v3.0.0-beta
 	github.com/minio/minio-go/v7 v7.0.73
@@ -109,4 +109,4 @@ replace github.com/milvus-io/milvus/pkg/v3 => ../../pkg
 
 replace github.com/apache/pulsar-client-go => github.com/xiaofan-luan/pulsar-client-go v0.19.1-0.20261208021619-f6258e071910
 
-replace github.com/milvus-io/milvus-proto/go-api/v3 => github.com/XuanYang-cn/milvus-proto/go-api/v3 v3.0.0-20261201025137-46b9166f2abe
+replace github.com/milvus-io/milvus-proto/go-api/v3 => github.com/XuanYang-cn/milvus-proto/go-api/v3 v3.0.0-20261215102035-e8148affcd9d

@@ -348,6 +348,7 @@ func (s *Server) initMeta() error {
 	// QueryView load intent is recovered by initQViewsRuntime's versioned catalog.
 	// Legacy load metadata is independent and is not used by this runtime.
 	// TODO: integrate legacy migration and crash recovery in a separate change.
+	// TODO(3.0->3.1 upgrade): clean up legacy etcd keys under prefix "queryCoord-Collection-Target".
 	metrics.QueryCoordNumCollections.WithLabelValues().Set(0)
 	metrics.QueryCoordNumPartitions.WithLabelValues().Set(0)
 
@@ -565,6 +566,7 @@ func (s *Server) handleSessionEvent(event *sessionutil.SessionEvent) {
 					log.Warn(s.ctx, "ignore stale node add event sharing same address with newer node",
 						mlog.Int64("existingNodeID", existing.ID()),
 					)
+					s.publishQueryNodeDown(nodeID)
 					return
 				}
 				if existing.ID() < nodeID {
@@ -604,6 +606,7 @@ func (s *Server) handleSessionEvent(event *sessionutil.SessionEvent) {
 
 	case sessionutil.SessionDelEvent:
 		if s.nodeMgr.Get(nodeID) == nil {
+			s.publishQueryNodeDown(nodeID)
 			log.Info(s.ctx, "node already removed, skip duplicate SessionDelEvent")
 			return
 		}
@@ -660,6 +663,14 @@ func (s *Server) rewatchNodes(sessions map[string]*sessionutil.Session) error {
 
 	sessionMap := s.dedupSessionsByAddress(sessions)
 
+	// Discovery can already know about a superseded session on startup even
+	// though it was never added to NodeManager.
+	for _, nodeSession := range sessions {
+		if _, keep := sessionMap[nodeSession.ServerID]; !keep {
+			s.publishQueryNodeDown(nodeSession.ServerID)
+		}
+	}
+
 	// first remove all offline nodes
 	for _, node := range s.nodeMgr.GetAll() {
 		nodeSession, ok := sessionMap[node.ID()]
@@ -705,7 +716,7 @@ func (s *Server) rewatchNodes(sessions map[string]*sessionutil.Session) error {
 	// Note: Node manager doesn't persist node list, so after query coord restart, we cannot
 	// update all node statuses in resource manager based on session and node manager's node list.
 	// Therefore, manual status checking of all nodes in resource manager is needed.
-	s.meta.CheckNodesInResourceGroup(s.ctx)
+	s.meta.CheckNodesInResourceGroup(s.ctx, s.publishQueryNodeDown)
 
 	return nil
 }
@@ -722,9 +733,16 @@ func (s *Server) handleNodeUp(node int64) {
 }
 
 func (s *Server) handleNodeDown(node int64) {
+	s.publishQueryNodeDown(node)
 	s.meta.HandleNodeDown(context.Background(), node)
 	metrics.QueryCoordLastHeartbeatTimeStamp.DeleteLabelValues(fmt.Sprint(node))
 	s.metricsCacheManager.InvalidateSystemInfoMetrics()
+}
+
+func (s *Server) publishQueryNodeDown(node int64) {
+	if runtime := s.qviewsRuntime; runtime != nil && runtime.nodePublisher != nil {
+		runtime.nodePublisher.PublishNodeDown(node)
+	}
 }
 
 func (s *Server) handleNodeStopping(node int64) {

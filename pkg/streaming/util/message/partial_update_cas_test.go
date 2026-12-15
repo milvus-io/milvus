@@ -18,20 +18,20 @@ import (
 
 func TestPartialUpdateCASPropertyRoundTrip(t *testing.T) {
 	meta := validPartialUpdateCAS()
-	msg := newPartialUpdateCASTestMessageWithMeta(t, meta)
+	msg := newPartialUpdateCASTestUpsertWithMeta(t, meta)
 
-	got, err := partialUpdateCASOf(msg)
+	got, err := partialUpdateCASOfUpsert(t.Context(), msg)
 	require.NoError(t, err)
 	require.True(t, proto.Equal(meta, got))
 	require.True(t, HasPartialUpdateCAS(msg))
 }
 
-func TestPartialUpdateCASMetadataStoredInBody(t *testing.T) {
+func TestPartialUpdateCASMetadataStoredInUpsertBody(t *testing.T) {
 	meta := validPartialUpdateCAS()
-	builder := NewInsertMessageBuilderV1().
+	builder := NewUpsertMessageBuilderV2().
 		WithVChannel("v1").
-		WithHeader(&InsertMessageHeader{CollectionId: 10}).
-		WithBody(&msgpb.InsertRequest{Base: &commonpb.MsgBase{}})
+		WithHeader(&UpsertMessageHeader{CollectionId: 10}).
+		WithBody(&UpsertMessageBody{})
 	require.NoError(t, builder.AddPartialUpdateCAS(meta))
 	msg := builder.MustBuildMutable()
 
@@ -39,15 +39,11 @@ func TestPartialUpdateCASMetadataStoredInBody(t *testing.T) {
 	require.True(t, ok)
 	require.Empty(t, marker)
 
-	insertMsg, err := AsMutableInsertMessageV1(msg)
+	upsertMsg, err := AsMutableUpsertMessageV2(msg)
 	require.NoError(t, err)
-	body, err := insertMsg.Body(context.Background())
+	body, err := upsertMsg.Body(context.Background())
 	require.NoError(t, err)
-	encoded := body.GetBase().GetProperties()[messagePartialUpdateCAS]
-	require.NotEmpty(t, encoded)
-	decoded := &messagespb.PartialUpdateCAS{}
-	require.NoError(t, DecodeProto(encoded, decoded))
-	require.True(t, proto.Equal(meta, decoded))
+	require.True(t, proto.Equal(meta, body.GetPartialUpdateCas()))
 }
 
 func TestPartialUpdateCASBuilderEncryptsMetadataWithBody(t *testing.T) {
@@ -55,15 +51,15 @@ func TestPartialUpdateCASBuilderEncryptsMetadataWithBody(t *testing.T) {
 	RegisterCipher(partialUpdateCASTestCipher{})
 
 	meta := validPartialUpdateCAS()
-	body := &msgpb.InsertRequest{Base: &commonpb.MsgBase{}}
-	builder := NewInsertMessageBuilderV1().
+	body := &UpsertMessageBody{}
+	builder := NewUpsertMessageBuilderV2().
 		WithVChannel("v1").
-		WithHeader(&InsertMessageHeader{CollectionId: 10}).
+		WithHeader(&UpsertMessageHeader{CollectionId: 10}).
 		WithBody(body)
 	require.NoError(t, builder.AddPartialUpdateCAS(meta))
 	plainBody, err := proto.Marshal(body)
 	require.NoError(t, err)
-	encodedMeta, err := EncodeProto(meta)
+	plainMeta, err := proto.Marshal(meta)
 	require.NoError(t, err)
 
 	msg, err := builder.
@@ -72,47 +68,9 @@ func TestPartialUpdateCASBuilderEncryptsMetadataWithBody(t *testing.T) {
 	require.NoError(t, err)
 	rawPayload := msg.IntoMessageProto().GetPayload()
 	require.NotEqual(t, plainBody, rawPayload)
-	require.False(t, bytes.Contains(rawPayload, []byte(encodedMeta)))
+	require.False(t, bytes.Contains(rawPayload, plainMeta))
 
-	got, err := partialUpdateCASOf(msg)
-	require.NoError(t, err)
-	require.True(t, proto.Equal(meta, got))
-}
-
-func TestPartialUpdateCASBodyEncoderEncryptsMetadataWithBody(t *testing.T) {
-	resetCipher(t)
-	RegisterCipher(partialUpdateCASTestCipher{})
-
-	meta := validPartialUpdateCAS()
-	template := &msgpb.InsertRequest{Base: &commonpb.MsgBase{}}
-	// CAS must be part of the template before the encoder plans its exact size.
-	require.NoError(t, EncodePartialUpdateCASIntoInsertTemplate(meta, template))
-	encodedBody, err := proto.Marshal(template)
-	require.NoError(t, err)
-	encoder := &partialUpdateCASTestBodyEncoder{payload: encodedBody}
-
-	builder := NewInsertMessageBuilderV1().
-		WithVChannel("v1").
-		WithHeader(&InsertMessageHeader{CollectionId: 10}).
-		WithBodyEncoder(encoder)
-	require.NoError(t, builder.MarkPartialUpdateCASForBodyEncoder())
-	msg, err := builder.
-		WithCipher(&CipherConfig{EzID: 1, CollectionID: 10}).
-		BuildMutable()
-	require.NoError(t, err)
-	require.Equal(t, 1, encoder.encodedSizeCalls)
-	require.Equal(t, 1, encoder.marshalToCalls)
-
-	marker, ok := msg.Properties().Get(messagePartialUpdateCAS)
-	require.True(t, ok)
-	require.Empty(t, marker)
-	rawPayload := msg.IntoMessageProto().GetPayload()
-	require.NotEqual(t, encodedBody, rawPayload)
-	encodedMeta := template.GetBase().GetProperties()[messagePartialUpdateCAS]
-	require.NotEmpty(t, encodedMeta)
-	require.False(t, bytes.Contains(rawPayload, []byte(encodedMeta)))
-
-	got, err := partialUpdateCASOf(msg)
+	got, err := partialUpdateCASOfUpsert(t.Context(), msg)
 	require.NoError(t, err)
 	require.True(t, proto.Equal(meta, got))
 }
@@ -130,20 +88,28 @@ func TestMarkPartialUpdateCASCommit(t *testing.T) {
 	require.True(t, ok)
 	require.Empty(t, marker)
 
-	require.Error(t, MarkPartialUpdateCASCommit(newPartialUpdateCASTestMessage()))
+	require.Error(t, MarkPartialUpdateCASCommit(newPartialUpdateCASTestUpsert()))
 	require.Error(t, MarkPartialUpdateCASCommit(nil))
 }
 
 func TestPartialUpdateCASDefensiveErrors(t *testing.T) {
 	t.Run("invalid builder metadata", func(t *testing.T) {
+		builder := NewUpsertMessageBuilderV2().
+			WithVChannel("v1").
+			WithHeader(&UpsertMessageHeader{CollectionId: 10}).
+			WithBody(&UpsertMessageBody{})
+		require.Error(t, builder.AddPartialUpdateCAS(&messagespb.PartialUpdateCAS{ReadTs: 100}))
+	})
+
+	t.Run("insert v1 builder rejected", func(t *testing.T) {
 		builder := NewInsertMessageBuilderV1().
 			WithVChannel("v1").
 			WithHeader(&InsertMessageHeader{CollectionId: 10}).
 			WithBody(&msgpb.InsertRequest{Base: &commonpb.MsgBase{}})
-		require.Error(t, builder.AddPartialUpdateCAS(&messagespb.PartialUpdateCAS{ReadTs: 100}))
+		require.Error(t, builder.AddPartialUpdateCAS(validPartialUpdateCAS()))
 	})
 
-	t.Run("non insert builder", func(t *testing.T) {
+	t.Run("non upsert builder", func(t *testing.T) {
 		builder := NewCommitTxnMessageBuilderV2().
 			WithVChannel("v1").
 			WithHeader(&CommitTxnMessageHeader{}).
@@ -151,23 +117,11 @@ func TestPartialUpdateCASDefensiveErrors(t *testing.T) {
 		require.Error(t, builder.AddPartialUpdateCAS(validPartialUpdateCAS()))
 	})
 
-	t.Run("nil body encoder template", func(t *testing.T) {
-		require.Error(t, EncodePartialUpdateCASIntoInsertTemplate(validPartialUpdateCAS(), nil))
-	})
-
-	t.Run("body encoder marker without encoder", func(t *testing.T) {
-		builder := NewInsertMessageBuilderV1().
+	t.Run("nil upsert body", func(t *testing.T) {
+		builder := NewUpsertMessageBuilderV2().
 			WithVChannel("v1").
-			WithHeader(&InsertMessageHeader{CollectionId: 10})
-		require.Error(t, builder.MarkPartialUpdateCASForBodyEncoder())
-	})
-
-	t.Run("body encoder marker on non insert", func(t *testing.T) {
-		builder := NewDeleteMessageBuilderV1().
-			WithVChannel("v1").
-			WithHeader(&DeleteMessageHeader{}).
-			WithBodyEncoder(partialUpdateCASTestDeleteBodyEncoder{})
-		require.Error(t, builder.MarkPartialUpdateCASForBodyEncoder())
+			WithHeader(&UpsertMessageHeader{CollectionId: 10})
+		require.Error(t, builder.AddPartialUpdateCAS(validPartialUpdateCAS()))
 	})
 
 	t.Run("commit without property setter", func(t *testing.T) {
@@ -182,28 +136,19 @@ func TestPartialUpdateCASDefensiveErrors(t *testing.T) {
 }
 
 func TestPartialUpdateCASPropertyMissing(t *testing.T) {
-	msg := newPartialUpdateCASTestMessage()
+	msg := newPartialUpdateCASTestUpsert()
 
-	got, err := partialUpdateCASOf(msg)
+	got, err := partialUpdateCASOfUpsert(t.Context(), msg)
 	require.NoError(t, err)
 	require.Nil(t, got)
 	require.False(t, HasPartialUpdateCAS(msg))
 }
 
-func TestPartialUpdateCASPropertyMalformed(t *testing.T) {
-	msg := newPartialUpdateCASTestMessage("not-base64")
-
-	got, err := partialUpdateCASOf(msg)
-	require.Error(t, err)
-	require.ErrorIs(t, err, merr.ErrServiceInternal)
-	require.Nil(t, got)
-}
-
 func TestPartialUpdateCASPropertyIncomplete(t *testing.T) {
-	builder := NewInsertMessageBuilderV1().
+	builder := NewUpsertMessageBuilderV2().
 		WithVChannel("v1").
-		WithHeader(&InsertMessageHeader{CollectionId: 10}).
-		WithBody(&msgpb.InsertRequest{Base: &commonpb.MsgBase{}})
+		WithHeader(&UpsertMessageHeader{CollectionId: 10}).
+		WithBody(&UpsertMessageBody{})
 	err := builder.AddPartialUpdateCAS(&messagespb.PartialUpdateCAS{ReadTs: 100})
 	require.Error(t, err)
 
@@ -214,10 +159,10 @@ func TestPartialUpdateCASPropertyIncomplete(t *testing.T) {
 }
 
 func TestPartialUpdateCASPropertyNilMeta(t *testing.T) {
-	builder := NewInsertMessageBuilderV1().
+	builder := NewUpsertMessageBuilderV2().
 		WithVChannel("v1").
-		WithHeader(&InsertMessageHeader{CollectionId: 10}).
-		WithBody(&msgpb.InsertRequest{Base: &commonpb.MsgBase{}})
+		WithHeader(&UpsertMessageHeader{CollectionId: 10}).
+		WithBody(&UpsertMessageBody{})
 	err := builder.AddPartialUpdateCAS(nil)
 	require.Error(t, err)
 	require.ErrorIs(t, err, merr.ErrServiceInternal)
@@ -255,10 +200,10 @@ func TestPartialUpdateCASPropertyValidation(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			builder := NewInsertMessageBuilderV1().
+			builder := NewUpsertMessageBuilderV2().
 				WithVChannel("v1").
-				WithHeader(&InsertMessageHeader{CollectionId: 10}).
-				WithBody(&msgpb.InsertRequest{Base: &commonpb.MsgBase{}})
+				WithHeader(&UpsertMessageHeader{CollectionId: 10}).
+				WithBody(&UpsertMessageBody{})
 			err := builder.AddPartialUpdateCAS(test.meta())
 			if test.wantErr {
 				require.Error(t, err)
@@ -271,65 +216,70 @@ func TestPartialUpdateCASPropertyValidation(t *testing.T) {
 
 func TestPartialUpdateCASPropertyImmutableExtraction(t *testing.T) {
 	meta := validPartialUpdateCAS()
-	msg := newPartialUpdateCASTestMessageWithMeta(t, meta)
+	msg := newPartialUpdateCASTestUpsertWithMeta(t, meta)
 	immutable := msg.IntoImmutableMessage(nil)
 
-	got, err := partialUpdateCASOf(immutable)
+	got, err := partialUpdateCASOfUpsert(t.Context(), immutable)
 	require.NoError(t, err)
 	require.True(t, proto.Equal(meta, got))
 	require.True(t, HasPartialUpdateCAS(immutable))
 }
 
-func TestPartialUpdateCASPropertyInvalidProtoWire(t *testing.T) {
-	msg := newPartialUpdateCASTestMessage(base64.StdEncoding.EncodeToString([]byte{0xff, 0xff, 0xff}))
-
-	got, err := partialUpdateCASOf(msg)
-	require.Error(t, err)
-	require.Nil(t, got)
-}
-
-func TestPartialUpdateCASPropertyExtractSemanticallyInvalid(t *testing.T) {
-	encoded, err := EncodeProto(&messagespb.PartialUpdateCAS{ReadTs: 100})
+func TestDecodeLegacyPartialUpdateCASMetadata(t *testing.T) {
+	meta := validPartialUpdateCAS()
+	encoded, err := EncodeProto(meta)
 	require.NoError(t, err)
-	msg := newPartialUpdateCASTestMessage(encoded)
+	got, err := DecodePartialUpdateCASMetadata(encoded)
+	require.NoError(t, err)
+	require.True(t, proto.Equal(meta, got))
 
-	got, err := partialUpdateCASOf(msg)
-	require.Error(t, err)
-	require.Nil(t, got)
+	t.Run("malformed base64", func(t *testing.T) {
+		got, err := DecodePartialUpdateCASMetadata("not-base64")
+		require.Error(t, err)
+		require.ErrorIs(t, err, merr.ErrServiceInternal)
+		require.Nil(t, got)
+	})
+
+	t.Run("invalid proto wire", func(t *testing.T) {
+		got, err := DecodePartialUpdateCASMetadata(base64.StdEncoding.EncodeToString([]byte{0xff, 0xff, 0xff}))
+		require.Error(t, err)
+		require.Nil(t, got)
+	})
+
+	t.Run("semantically invalid", func(t *testing.T) {
+		bad, err := EncodeProto(&messagespb.PartialUpdateCAS{ReadTs: 100})
+		require.NoError(t, err)
+		got, err := DecodePartialUpdateCASMetadata(bad)
+		require.Error(t, err)
+		require.Nil(t, got)
+	})
 }
 
-// partialUpdateCASOf reads the CAS metadata from the body of a marked insert
-// message. It returns nil when the message is not marked.
-func partialUpdateCASOf(msg BasicMessage) (*messagespb.PartialUpdateCAS, error) {
+func partialUpdateCASOfUpsert(ctx context.Context, msg BasicMessage) (*messagespb.PartialUpdateCAS, error) {
 	if !HasPartialUpdateCAS(msg) {
 		return nil, nil
 	}
-	body, err := unmarshalProtoB[*msgpb.InsertRequest](msg.Payload())
+	projection, err := ReadInsertOrUpsertProjection(ctx, msg)
 	if err != nil {
 		return nil, err
 	}
-	return DecodePartialUpdateCASMetadata(body.GetBase().GetProperties()[messagePartialUpdateCAS])
+	return projection.GetPartialUpdateCas(), ValidatePartialUpdateCAS(projection.GetPartialUpdateCas())
 }
 
-func newPartialUpdateCASTestMessage(propertyValue ...string) MutableMessage {
-	body := &msgpb.InsertRequest{Base: &commonpb.MsgBase{}}
-	builder := NewInsertMessageBuilderV1().
+func newPartialUpdateCASTestUpsert() MutableMessage {
+	return NewUpsertMessageBuilderV2().
 		WithVChannel("v1").
-		WithHeader(&InsertMessageHeader{CollectionId: 10}).
-		WithBody(body)
-	if len(propertyValue) > 0 {
-		body.Base.Properties = map[string]string{messagePartialUpdateCAS: propertyValue[0]}
-		builder.WithBody(body).WithProperty(messagePartialUpdateCAS, "")
-	}
-	return builder.MustBuildMutable()
+		WithHeader(&UpsertMessageHeader{CollectionId: 10}).
+		WithBody(&UpsertMessageBody{}).
+		MustBuildMutable()
 }
 
-func newPartialUpdateCASTestMessageWithMeta(t *testing.T, meta *messagespb.PartialUpdateCAS) MutableMessage {
+func newPartialUpdateCASTestUpsertWithMeta(t *testing.T, meta *messagespb.PartialUpdateCAS) MutableMessage {
 	t.Helper()
-	builder := NewInsertMessageBuilderV1().
+	builder := NewUpsertMessageBuilderV2().
 		WithVChannel("v1").
-		WithHeader(&InsertMessageHeader{CollectionId: 10}).
-		WithBody(&msgpb.InsertRequest{Base: &commonpb.MsgBase{}})
+		WithHeader(&UpsertMessageHeader{CollectionId: 10}).
+		WithBody(&UpsertMessageBody{})
 	require.NoError(t, builder.AddPartialUpdateCAS(meta))
 	return builder.MustBuildMutable()
 }
@@ -375,38 +325,4 @@ func partialUpdateCASTestXOR(input []byte) []byte {
 		output[i] = value ^ 0xff
 	}
 	return output
-}
-
-type partialUpdateCASTestBodyEncoder struct {
-	payload          []byte
-	encodedSizeCalls int
-	marshalToCalls   int
-}
-
-func (e *partialUpdateCASTestBodyEncoder) EncodedSize() (int, error) {
-	e.encodedSizeCalls++
-	return len(e.payload), nil
-}
-
-func (e *partialUpdateCASTestBodyEncoder) MarshalTo(dst []byte) (int, error) {
-	e.marshalToCalls++
-	return copy(dst, e.payload), nil
-}
-
-func (e *partialUpdateCASTestBodyEncoder) BodyType() *msgpb.InsertRequest {
-	return nil
-}
-
-type partialUpdateCASTestDeleteBodyEncoder struct{}
-
-func (partialUpdateCASTestDeleteBodyEncoder) EncodedSize() (int, error) {
-	return 0, nil
-}
-
-func (partialUpdateCASTestDeleteBodyEncoder) MarshalTo([]byte) (int, error) {
-	return 0, nil
-}
-
-func (partialUpdateCASTestDeleteBodyEncoder) BodyType() *msgpb.DeleteRequest {
-	return nil
 }

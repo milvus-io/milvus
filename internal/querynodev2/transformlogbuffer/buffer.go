@@ -18,6 +18,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 )
 
 type Buffer struct {
@@ -360,30 +361,31 @@ type vchannelBuffer struct {
 
 	subscribeAttempt *subscribeAttempt
 
-	mu               sync.Mutex
-	retentionStart   uint64
-	visibleTimeTick  uint64
-	visibilityNotify chan struct{}
-	guards           map[uint64]int
-	entries          []*streamingpb.TransformLogEntry
-	live             map[*registration]*registration
-	pending          map[*registration]*registration
-	syncUp           bool
-	err              error
+	mu              sync.Mutex
+	retentionStart  atomic.Uint64
+	visibleTimeTick atomic.Uint64
+	visibility      syncutil.WatermarkNotifier
+	guards          map[uint64]int
+	entries         []*streamingpb.TransformLogEntry
+	live            map[*registration]*registration
+	pending         map[*registration]*registration
+	syncUp          atomic.Bool
+	err             error
 }
 
 func newVChannelBuffer(owner *Buffer, pchannel string, vchannel string, startFrom uint64) *vchannelBuffer {
-	return &vchannelBuffer{
-		owner:            owner,
-		pchannel:         pchannel,
-		vchannel:         vchannel,
-		retentionStart:   startFrom,
-		visibleTimeTick:  startFrom,
-		visibilityNotify: make(chan struct{}),
-		guards:           make(map[uint64]int),
-		live:             make(map[*registration]*registration),
-		pending:          make(map[*registration]*registration),
+	b := &vchannelBuffer{
+		owner:    owner,
+		pchannel: pchannel,
+		vchannel: vchannel,
+		guards:   make(map[uint64]int),
+		live:     make(map[*registration]*registration),
+		pending:  make(map[*registration]*registration),
 	}
+	b.retentionStart.Store(startFrom)
+	b.visibleTimeTick.Store(startFrom)
+	b.visibility.Advance(startFrom)
+	return b
 }
 
 type subscribeAttempt struct {
@@ -413,7 +415,7 @@ func (b *vchannelBuffer) ensureSubscribed(ctx context.Context, stream wal.Transf
 	subscribeCtx, cancel := context.WithCancel(context.WithoutCancel(ctx)) //nolint:gosec // canceled on attempt completion or final guard release
 	attempt := &subscribeAttempt{done: make(chan struct{}), cancel: cancel}
 	b.subscribeAttempt = attempt
-	startAfter := b.retentionStart
+	startAfter := b.retentionStart.Load()
 	b.mu.Unlock()
 	go b.subscribe(subscribeCtx, stream, attempt, startAfter) //nolint:gosec // shared work must outlive individual request contexts
 	return b.waitSubscribe(ctx, attempt)
@@ -498,8 +500,8 @@ func (b *vchannelBuffer) acquireLocked(startFrom uint64) error {
 	if b.err != nil {
 		return b.err
 	}
-	if startFrom < b.retentionStart {
-		return merr.WrapErrServiceInternalMsg("transform log buffer range starts from %d, cannot serve %d", b.retentionStart, startFrom)
+	if startFrom < b.retentionStart.Load() {
+		return merr.WrapErrServiceInternalMsg("transform log buffer range starts from %d, cannot serve %d", b.retentionStart.Load(), startFrom)
 	}
 	b.guards[startFrom]++
 	return nil
@@ -512,9 +514,9 @@ func (b *vchannelBuffer) registerSegment(ctx context.Context, segment qnview.Tra
 		return nil, b.err
 	}
 	startFrom := segment.TransformStartAfterTimeTick()
-	if startFrom < b.retentionStart {
+	if startFrom < b.retentionStart.Load() {
 		b.mu.Unlock()
-		return nil, merr.WrapErrServiceInternalMsg("transform log buffer range starts from %d, cannot serve segment %d from %d", b.retentionStart, segment.ID(), startFrom)
+		return nil, merr.WrapErrServiceInternalMsg("transform log buffer range starts from %d, cannot serve segment %d from %d", b.retentionStart.Load(), segment.ID(), startFrom)
 	}
 	if err := ctx.Err(); err != nil {
 		b.mu.Unlock()
@@ -549,20 +551,20 @@ func (b *vchannelBuffer) drainRegistration(ctx context.Context, reg *registratio
 		b.mu.Unlock()
 		return false, false, err
 	}
-	if b.syncUp {
-		reg.setCatchupFrontier(b.visibleTimeTick)
+	if b.syncUp.Load() {
+		reg.setCatchupFrontier(b.visibleTimeTick.Load())
 	}
 	first := sort.Search(len(b.entries), func(i int) bool {
 		return b.entries[i].GetTimeTick() > reg.drainedTo.Load()
 	})
 	end := min(first+256, len(b.entries))
 	batch := append([]*streamingpb.TransformLogEntry(nil), b.entries[first:end]...)
-	frontier := b.visibleTimeTick
+	frontier := b.visibleTimeTick.Load()
 	if end < len(b.entries) {
 		frontier = batch[len(batch)-1].GetTimeTick()
 	}
 	if len(batch) == 0 {
-		if !b.syncUp {
+		if !b.syncUp.Load() {
 			// Clear before dropping the producer lock. An arrival now either
 			// schedules a successor or was included in this pass's observation.
 			reg.scheduled = false
@@ -587,58 +589,36 @@ func (b *vchannelBuffer) drainRegistration(ctx context.Context, reg *registratio
 }
 
 func (b *vchannelBuffer) waitTransformVisible(ctx context.Context, timetick uint64) error {
-	if timetick == 0 {
+	if timetick == 0 || b.visibility.Current() >= timetick {
 		return nil
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	waitLogged := false
-	for {
-		if timetick <= b.retentionStart || b.visibleTimeTick >= timetick {
-			if waitLogged {
-				mlog.Debug(ctx, "querynode transform log buffer wait visible done",
-					mlog.FieldPChannel(b.pchannel),
-					mlog.FieldVChannel(b.vchannel),
-					mlog.Uint64("targetTimeTick", timetick),
-					mlog.Uint64("visibleTimeTick", b.visibleTimeTick),
-					mlog.Uint64("retentionStart", b.retentionStart),
-				)
-			}
+	if err := b.visibility.Err(); err != nil {
+		if b.visibility.Current() >= timetick {
 			return nil
 		}
-		if b.err != nil {
-			return b.err
-		}
-		if !waitLogged {
-			waitLogged = true
-			mlog.Debug(ctx, "querynode transform log buffer wait visible",
-				mlog.FieldPChannel(b.pchannel),
-				mlog.FieldVChannel(b.vchannel),
-				mlog.Uint64("targetTimeTick", timetick),
-				mlog.Uint64("visibleTimeTick", b.visibleTimeTick),
-				mlog.Uint64("retentionStart", b.retentionStart),
-				mlog.Bool("syncUp", b.syncUp),
-			)
-		}
-		notify := b.visibilityNotify
-		b.mu.Unlock()
-		select {
-		case <-notify:
-		case <-ctx.Done():
-			b.mu.Lock()
-			mlog.Debug(ctx, "querynode transform log buffer wait visible canceled",
-				mlog.FieldPChannel(b.pchannel),
-				mlog.FieldVChannel(b.vchannel),
-				mlog.Uint64("targetTimeTick", timetick),
-				mlog.Uint64("visibleTimeTick", b.visibleTimeTick),
-				mlog.Uint64("retentionStart", b.retentionStart),
-				mlog.Bool("syncUp", b.syncUp),
-				mlog.Err(ctx.Err()),
-			)
-			return ctx.Err()
-		}
-		b.mu.Lock()
+		return err
 	}
+	mlog.Debug(ctx, "querynode transform log buffer wait visible",
+		mlog.FieldPChannel(b.pchannel),
+		mlog.FieldVChannel(b.vchannel),
+		mlog.Uint64("targetTimeTick", timetick),
+		mlog.Uint64("visibleTimeTick", b.visibleTimeTick.Load()),
+		mlog.Uint64("retentionStart", b.retentionStart.Load()),
+		mlog.Bool("syncUp", b.syncUp.Load()),
+	)
+	_, err := b.visibility.Wait(ctx, timetick)
+	if err == nil {
+		mlog.Debug(ctx, "querynode transform log buffer wait visible done",
+			mlog.FieldPChannel(b.pchannel), mlog.FieldVChannel(b.vchannel),
+			mlog.Uint64("targetTimeTick", timetick), mlog.Uint64("visibleTimeTick", b.visibleTimeTick.Load()),
+			mlog.Uint64("retentionStart", b.retentionStart.Load()))
+	} else if ctx.Err() != nil {
+		mlog.Debug(ctx, "querynode transform log buffer wait visible canceled",
+			mlog.FieldPChannel(b.pchannel), mlog.FieldVChannel(b.vchannel),
+			mlog.Uint64("targetTimeTick", timetick), mlog.Uint64("visibleTimeTick", b.visibleTimeTick.Load()),
+			mlog.Uint64("retentionStart", b.retentionStart.Load()), mlog.Bool("syncUp", b.syncUp.Load()), mlog.Err(err))
+	}
+	return err
 }
 
 func (b *vchannelBuffer) unregister(reg *registration) {
@@ -703,7 +683,7 @@ func (b *vchannelBuffer) trimLocked() {
 			first = false
 		}
 	}
-	if first || minStart <= b.retentionStart {
+	if first || minStart <= b.retentionStart.Load() {
 		return
 	}
 	kept := b.entries[:0]
@@ -716,12 +696,13 @@ func (b *vchannelBuffer) trimLocked() {
 	// above remains determined by retained Views and pending replay pins.
 	clear(b.entries[len(kept):])
 	b.entries = kept
-	b.retentionStart = minStart
+	b.retentionStart.Store(minStart)
+	b.visibility.Advance(minStart)
 }
 
 func (b *vchannelBuffer) onEntry(entry *streamingpb.TransformLogEntry) {
 	b.mu.Lock()
-	if entry.GetTimeTick() > b.retentionStart {
+	if entry.GetTimeTick() > b.retentionStart.Load() {
 		b.entries = append(b.entries, entry)
 	}
 	applies := make([]*registration, 0, len(b.live))
@@ -745,14 +726,14 @@ func (b *vchannelBuffer) onEntry(entry *streamingpb.TransformLogEntry) {
 	}
 
 	b.mu.Lock()
-	if entry.GetTimeTick() > b.visibleTimeTick {
-		b.visibleTimeTick = entry.GetTimeTick()
+	if entry.GetTimeTick() > b.visibleTimeTick.Load() {
+		b.visibleTimeTick.Store(entry.GetTimeTick())
 		mlog.Debug(context.TODO(), "querynode transform log buffer advanced visible timetick",
 			mlog.FieldPChannel(b.pchannel),
 			mlog.FieldVChannel(b.vchannel),
-			mlog.Uint64("visibleTimeTick", b.visibleTimeTick),
+			mlog.Uint64("visibleTimeTick", b.visibleTimeTick.Load()),
 		)
-		b.notifyVisibilityLocked()
+		b.visibility.Advance(entry.GetTimeTick())
 	}
 	for _, reg := range b.pending {
 		b.scheduleDrainLocked(reg)
@@ -762,16 +743,14 @@ func (b *vchannelBuffer) onEntry(entry *streamingpb.TransformLogEntry) {
 
 func (b *vchannelBuffer) onSyncUp(timeTick uint64) {
 	b.mu.Lock()
-	if timeTick > b.visibleTimeTick {
-		b.visibleTimeTick = timeTick
+	if timeTick > b.visibleTimeTick.Load() {
+		b.visibleTimeTick.Store(timeTick)
 	}
-	if !b.syncUp {
-		b.syncUp = true
-	}
+	b.syncUp.Store(true)
 	mlog.Debug(context.TODO(), "querynode transform log buffer marked sync-up",
 		mlog.FieldPChannel(b.pchannel),
 		mlog.FieldVChannel(b.vchannel),
-		mlog.Uint64("visibleTimeTick", b.visibleTimeTick),
+		mlog.Uint64("visibleTimeTick", b.visibleTimeTick.Load()),
 	)
 	for _, reg := range b.live {
 		reg.publishProgress(timeTick)
@@ -779,7 +758,7 @@ func (b *vchannelBuffer) onSyncUp(timeTick uint64) {
 	for _, reg := range b.pending {
 		b.scheduleDrainLocked(reg)
 	}
-	b.notifyVisibilityLocked()
+	b.visibility.Advance(timeTick)
 	b.mu.Unlock()
 }
 
@@ -790,7 +769,7 @@ func (b *vchannelBuffer) fail(err error) {
 		return
 	}
 	b.err = err
-	b.notifyVisibilityLocked()
+	b.visibility.Close(err)
 	regs := make([]*registration, 0, len(b.live)+len(b.pending))
 	for _, reg := range b.live {
 		regs = append(regs, reg)
@@ -803,11 +782,6 @@ func (b *vchannelBuffer) fail(err error) {
 	for _, reg := range regs {
 		reg.finish(err)
 	}
-}
-
-func (b *vchannelBuffer) notifyVisibilityLocked() {
-	close(b.visibilityNotify)
-	b.visibilityNotify = make(chan struct{})
 }
 
 type registration struct {
@@ -827,21 +801,22 @@ type registration struct {
 	finishOnce      sync.Once
 	catchupFrontier uint64
 	hasFrontier     bool
-	progressNotify  chan struct{}
+	progress        syncutil.WatermarkNotifier
+	errAtomic       atomic.Pointer[error]
 }
 
 func newRegistration(buffer *vchannelBuffer, segment qnview.TransformSegment) *registration {
 	ctx, cancel := context.WithCancel(context.Background()) //nolint:gosec // cancel ownership transfers to registration.Unregister.
 	reg := &registration{
-		buffer:         buffer,
-		segment:        segment,
-		startFrom:      segment.TransformStartAfterTimeTick(),
-		ctx:            ctx,
-		cancel:         cancel,
-		done:           make(chan struct{}),
-		progressNotify: make(chan struct{}),
+		buffer:    buffer,
+		segment:   segment,
+		startFrom: segment.TransformStartAfterTimeTick(),
+		ctx:       ctx,
+		cancel:    cancel,
+		done:      make(chan struct{}),
 	}
-	reg.drainedTo.Store(segment.TransformStartAfterTimeTick())
+	reg.drainedTo.Store(reg.startFrom)
+	reg.progress.Advance(reg.startFrom)
 	return reg
 }
 
@@ -877,6 +852,7 @@ func (r *registration) WaitCatchup(ctx context.Context) error {
 func (r *registration) Unregister() {
 	r.once.Do(func() {
 		r.cancel()
+		r.progress.Close(context.Canceled)
 		r.buffer.unregister(r)
 		// Drain/application may already hold a reference copied from the live set.
 		r.applyMu.Lock()
@@ -891,8 +867,8 @@ func (r *registration) finish(err error) {
 	if err != nil && r.err == nil {
 		r.err = err
 		callback = r.onFailure
-		close(r.progressNotify)
-		r.progressNotify = make(chan struct{})
+		r.errAtomic.Store(&err)
+		r.progress.Close(err)
 	}
 	r.finishOnce.Do(func() { close(r.done) })
 	r.errMu.Unlock()
@@ -930,8 +906,7 @@ func (r *registration) publishProgress(tick uint64) {
 	}
 	if tick > r.drainedTo.Load() {
 		r.drainedTo.Store(tick)
-		close(r.progressNotify)
-		r.progressNotify = make(chan struct{})
+		r.progress.Advance(tick)
 	}
 	if r.hasFrontier && r.drainedTo.Load() >= r.catchupFrontier {
 		r.finishOnce.Do(func() { close(r.done) })
@@ -939,25 +914,24 @@ func (r *registration) publishProgress(tick uint64) {
 	r.errMu.Unlock()
 }
 
+func (r *registration) loadErr() error {
+	if p := r.errAtomic.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
 func (r *registration) WaitTransformVisible(ctx context.Context, tick uint64) error {
-	for {
-		r.errMu.Lock()
-		err, applied, notify := r.err, r.drainedTo.Load(), r.progressNotify
-		r.errMu.Unlock()
-		if err != nil {
-			return err
-		}
-		if applied >= tick {
-			return nil
-		}
-		select {
-		case <-notify:
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-r.ctx.Done():
-			return r.ctx.Err()
+	if err := r.loadErr(); err != nil {
+		return err
+	}
+	_, err := r.progress.Wait(ctx, tick)
+	if err != nil {
+		if failure := r.loadErr(); failure != nil {
+			return failure
 		}
 	}
+	return err
 }
 
 func (r *registration) apply(ctx context.Context, entry *streamingpb.TransformLogEntry) error {

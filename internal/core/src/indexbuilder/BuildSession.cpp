@@ -1051,6 +1051,11 @@ BuildSession::Materialize() {
             }
         };
 
+        const auto below_min_effective_rows = [&](size_t valid_rows) {
+            return req_.min_effective_rows > 0 && field_spec_.nullable &&
+                   field_spec_.field_type != DataType::VECTOR_ARRAY &&
+                   valid_rows < static_cast<uint64_t>(req_.min_effective_rows);
+        };
         if (req_.family == index::families::kVectorDisk) {
             const auto make_materializer = [&] {
                 return std::make_unique<VectorDiskBuildMaterializer>(
@@ -1076,6 +1081,9 @@ BuildSession::Materialize() {
                     materializer, make_materializer, "disk vector");
             }
             materializer->FinishPrimary();
+            if (below_min_effective_rows(materializer->ValidParentRows())) {
+                return nullptr;
+            }
             if (materializer->RequiresEngineBuild() &&
                 vector_side_input.has_value()) {
                 auto scalar_info =
@@ -1108,6 +1116,10 @@ BuildSession::Materialize() {
             if (!ReadDenseInput(*materializer)) {
                 materialize_primary(
                     materializer, make_materializer, "resident vector");
+            }
+            if (below_min_effective_rows(
+                    materializer->PrimaryLayout().PhysicalRows())) {
+                return nullptr;
             }
             if (vector_side_input.has_value()) {
                 auto scalar_info =

@@ -276,7 +276,7 @@ func AssignSegments(job ImportJob, task ImportTask, alloc allocator.Allocator, m
 		for size > 0 {
 			segmentInfo, err := AllocImportSegment(ctx, alloc, mt,
 				task.GetJobID(), task.GetTaskID(), task.GetCollectionID(),
-				partitionID, vchannel, job.GetDataTs(), segmentLevel, storageVersion, 0)
+				partitionID, vchannel, job.GetDataTs(), segmentLevel, storageVersion, job.GetSchema().GetVersion())
 			if err != nil {
 				return err
 			}
@@ -609,51 +609,14 @@ func CheckDiskQuota(ctx context.Context, job ImportJob, mt *meta.Meta, importMet
 		return 0, nil
 	}
 
-	var (
-		requestedTotal       int64
-		requestedCollections = make(map[int64]int64)
-	)
-	for _, j := range importMeta.GetJobBy(ctx) {
-		requested := j.GetRequestedDiskSize()
-		requestedTotal += requested
-		requestedCollections[j.GetCollectionID()] += requested
-	}
-
-	err := merr.WrapErrServiceQuotaExceeded("disk quota exceeded, please allocate more resources")
-	quotaInfo := mt.GetQuotaInfo()
-	totalUsage, collectionsUsage := quotaInfo.TotalBinlogSize, quotaInfo.CollectionBinlogSize
-
 	tasks := importMeta.GetTaskByJob(ctx, job.GetJobID(), WithType(PreImportTaskType))
-	files := make([]*datapb.ImportFileStats, 0)
+	var requestSize int64
 	for _, task := range tasks {
-		files = append(files, task.GetFileStats()...)
+		for _, file := range task.GetFileStats() {
+			requestSize += file.GetTotalMemorySize()
+		}
 	}
-	requestSize := lo.SumBy(files, func(file *datapb.ImportFileStats) int64 {
-		return file.GetTotalMemorySize()
-	})
-
-	totalDiskQuota := Params.QuotaConfig.DiskQuota.GetAsFloat()
-	if float64(totalUsage+requestedTotal+requestSize) > totalDiskQuota {
-		mlog.Warn(ctx, "global disk quota exceeded", mlog.FieldJobID(job.GetJobID()),
-			mlog.Bool("enabled", Params.QuotaConfig.DiskProtectionEnabled.GetAsBool()),
-			mlog.Int64("totalUsage", totalUsage),
-			mlog.Int64("requestedTotal", requestedTotal),
-			mlog.Int64("requestSize", requestSize),
-			mlog.Float64("totalDiskQuota", totalDiskQuota))
-		return 0, err
-	}
-	collectionDiskQuota := Params.QuotaConfig.DiskQuotaPerCollection.GetAsFloat()
-	colID := job.GetCollectionID()
-	if float64(collectionsUsage[colID]+requestedCollections[colID]+requestSize) > collectionDiskQuota {
-		mlog.Warn(ctx, "collection disk quota exceeded", mlog.FieldJobID(job.GetJobID()),
-			mlog.Bool("enabled", Params.QuotaConfig.DiskProtectionEnabled.GetAsBool()),
-			mlog.Int64("collectionsUsage", collectionsUsage[colID]),
-			mlog.Int64("requestedCollection", requestedCollections[colID]),
-			mlog.Int64("requestSize", requestSize),
-			mlog.Float64("collectionDiskQuota", collectionDiskQuota))
-		return 0, err
-	}
-	return requestSize, nil
+	return checkImportDiskQuota(ctx, job, mt, importMeta, requestSize)
 }
 
 // CheckImportV3DiskQuota is the V3 counterpart of CheckDiskQuota. V3 has no
@@ -672,39 +635,53 @@ func CheckImportV3DiskQuota(ctx context.Context, job ImportJob, mt *meta.Meta, i
 		mlog.Info(ctx, "skip disk quota check for import", mlog.FieldJobID(job.GetJobID()))
 		return 0, nil
 	}
+	return checkImportDiskQuota(ctx, job, mt, importMeta, fragmentBytes)
+}
 
+func checkImportDiskQuota(ctx context.Context, job ImportJob, mt *meta.Meta, importMeta ImportMeta, requestSize int64) (int64, error) {
+	totalDiskQuota := Params.QuotaConfig.DiskQuota.GetAsFloat()
+	collectionDiskQuota := Params.QuotaConfig.DiskQuotaPerCollection.GetAsFloat()
+	needTotal := totalDiskQuota < math.MaxFloat64
+	needCollection := collectionDiskQuota < math.MaxFloat64
+	if !needTotal && !needCollection {
+		return requestSize, nil
+	}
+
+	colID := job.GetCollectionID()
 	var (
-		requestedTotal       int64
-		requestedCollections = make(map[int64]int64)
+		requestedTotal      int64
+		requestedCollection int64
 	)
 	for _, j := range importMeta.GetJobBy(ctx) {
 		requested := j.GetRequestedDiskSize()
 		requestedTotal += requested
-		requestedCollections[j.GetCollectionID()] += requested
+		if j.GetCollectionID() == colID {
+			requestedCollection += requested
+		}
 	}
 
 	err := merr.WrapErrServiceQuotaExceeded("disk quota exceeded, please allocate more resources")
-	quotaInfo := mt.GetQuotaInfo()
-	totalUsage, collectionsUsage := quotaInfo.TotalBinlogSize, quotaInfo.CollectionBinlogSize
-	requestSize := fragmentBytes
+	var usage meta.DiskQuotaUsage
+	if needTotal {
+		usage = mt.GetDiskQuotaUsage(colID)
+	} else {
+		usage.CollectionBytes = mt.GetCollectionDiskQuotaUsage(colID)
+	}
 
-	totalDiskQuota := Params.QuotaConfig.DiskQuota.GetAsFloat()
-	if float64(totalUsage+requestedTotal+requestSize) > totalDiskQuota {
+	if needTotal && float64(usage.TotalBytes+requestedTotal+requestSize) > totalDiskQuota {
 		mlog.Warn(ctx, "global disk quota exceeded", mlog.FieldJobID(job.GetJobID()),
 			mlog.Bool("enabled", Params.QuotaConfig.DiskProtectionEnabled.GetAsBool()),
-			mlog.Int64("totalUsage", totalUsage),
+			mlog.Int64("totalUsage", usage.TotalBytes),
 			mlog.Int64("requestedTotal", requestedTotal),
 			mlog.Int64("requestSize", requestSize),
 			mlog.Float64("totalDiskQuota", totalDiskQuota))
 		return 0, err
 	}
-	collectionDiskQuota := Params.QuotaConfig.DiskQuotaPerCollection.GetAsFloat()
-	colID := job.GetCollectionID()
-	if float64(collectionsUsage[colID]+requestedCollections[colID]+requestSize) > collectionDiskQuota {
+	if needCollection && float64(usage.CollectionBytes+requestedCollection+requestSize) > collectionDiskQuota {
 		mlog.Warn(ctx, "collection disk quota exceeded", mlog.FieldJobID(job.GetJobID()),
 			mlog.Bool("enabled", Params.QuotaConfig.DiskProtectionEnabled.GetAsBool()),
-			mlog.Int64("collectionsUsage", collectionsUsage[colID]),
-			mlog.Int64("requestedCollection", requestedCollections[colID]),
+			mlog.Int64("collectionsUsage", usage.CollectionBytes),
+			mlog.Int64("requestedCollection", requestedCollection),
 			mlog.Int64("requestSize", requestSize),
 			mlog.Float64("collectionDiskQuota", collectionDiskQuota))
 		return 0, err

@@ -23,7 +23,6 @@ import (
 	"github.com/milvus-io/milvus/internal/proxy/channelmgr"
 	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/proxy/privilege"
-	"github.com/milvus-io/milvus/internal/proxy/shardclient"
 	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/pkg/v3/util"
@@ -40,13 +39,10 @@ type mockTaskNode struct {
 	metaCache metacache.Cache
 	chMgr     channelmgr.ChannelsMgr
 	mixCoord  types.MixCoordClient
-	lbPolicy  shardclient.LBPolicy
 }
 
 func (n *mockTaskNode) GetMetaCache() metacache.Cache        { return n.metaCache }
 func (n *mockTaskNode) MixCoord() types.MixCoordClient       { return n.mixCoord }
-func (n *mockTaskNode) LBPolicy() shardclient.LBPolicy       { return n.lbPolicy }
-func (n *mockTaskNode) ShardMgr() shardclient.ShardClientMgr { return nil }
 func (n *mockTaskNode) ChMgr() channelmgr.ChannelsMgr        { return n.chMgr }
 func (n *mockTaskNode) TsoAllocator() taskmodel.TsoAllocator { return nil }
 

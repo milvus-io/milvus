@@ -396,7 +396,8 @@ AdaptBuildIndexInfo(const proto::indexcgo::BuildIndexInfo& info,
     BuildOutputSpec output;
     output.generation =
         !vector_field && (info.current_scalar_index_version() >= 3 ||
-                          adapted.family == index::families::kFmIndex)
+                          adapted.family == index::families::kFmIndex ||
+                          adapted.family == index::families::kBsi)
             ? storage::Generation::V3
             : storage::Generation::V1V2;
     output.storage_namespace = adapted.family == index::families::kText
@@ -418,6 +419,7 @@ AdaptBuildIndexInfo(const proto::indexcgo::BuildIndexInfo& info,
         // job does not set it. The session derives the missing prefix from the
         // rows it decodes.
         .expected_rows = info.num_rows(),
+        .min_effective_rows = info.min_effective_rows(),
         .staging_parent = staging_parent,
         .output = std::move(output),
         .json_path = json_path,

@@ -33,6 +33,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 // FilesystemMetrics holds a filesystem metrics snapshot.
@@ -125,9 +126,10 @@ var (
 	propUseCustomPartUpload = C.GoString(C.loon_properties_fs_use_custom_part_upload)
 	propRequestTimeoutMS    = C.GoString(C.loon_properties_fs_request_timeout_ms)
 	propMaxConnections      = C.GoString(C.loon_properties_fs_max_connections)
-	propS3UseCRT            = C.GoString(C.loon_properties_fs_s3_use_crt)
 	propTLSMinVersion       = C.GoString(C.loon_properties_fs_tls_min_version)
 	propUseCRC32CChecksum   = C.GoString(C.loon_properties_fs_use_crc32c_checksum)
+
+	propAzureForceFlatNamespace = C.GoString(C.loon_properties_fs_azure_force_flat_namespace)
 )
 
 // makePropertiesFromConfig builds C.LoonProperties from a StorageConfig.
@@ -193,9 +195,6 @@ func makePropertiesFromConfig(storageConfig *indexpb.StorageConfig) (C.LoonPrope
 	values = append(values, strconv.FormatBool(storageConfig.GetUseVirtualHost()))
 	keys = append(keys, propUseCustomPartUpload)
 	values = append(values, "true")
-	// Match the SDK backend selected by the data I/O property producers.
-	keys = append(keys, propS3UseCRT)
-	values = append(values, "false")
 
 	keys = append(keys, propRequestTimeoutMS)
 	values = append(values, strconv.FormatInt(storageConfig.GetRequestTimeoutMs(), 10))
@@ -213,6 +212,8 @@ func makePropertiesFromConfig(storageConfig *indexpb.StorageConfig) (C.LoonPrope
 	}
 	keys = append(keys, propUseCRC32CChecksum)
 	values = append(values, strconv.FormatBool(storageConfig.GetUseCrc32CChecksum()))
+	keys = append(keys, propAzureForceFlatNamespace)
+	values = append(values, strconv.FormatBool(paramtable.Get().MinioCfg.AzureForceFlatNamespace.GetAsBool()))
 
 	if storageConfig.GetStorageType() != "local" {
 		// Match the shared filesystem, which cannot assume a caller's read stage.

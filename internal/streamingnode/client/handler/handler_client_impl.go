@@ -26,7 +26,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/types"
-	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -46,31 +45,6 @@ type handlerClientImpl struct {
 	rebalanceTrigger           types.AssignmentRebalanceTrigger
 	newProducer                func(ctx context.Context, opts *producer.ProducerOptions, handler streamingpb.StreamingNodeHandlerServiceClient) (Producer, error)
 	newConsumer                func(ctx context.Context, opts *consumer.ConsumerOptions, handlerClient streamingpb.StreamingNodeHandlerServiceClient) (Consumer, error)
-}
-
-// GetLatestMVCCTimestampIfLocal gets the latest mvcc timestamp of the vchannel.
-func (hc *handlerClientImpl) GetLatestMVCCTimestampIfLocal(ctx context.Context, vchannel string) (uint64, error) {
-	if !hc.lifetime.Add(typeutil.LifetimeStateWorking) {
-		return 0, ErrClientClosed
-	}
-	defer hc.lifetime.Done()
-
-	pchannel := funcutil.ToPhysicalChannel(vchannel)
-	// Get current assignment of pchannel.
-	assign := hc.watcher.Get(ctx, pchannel)
-	if assign == nil {
-		return 0, ErrClientAssignmentNotReady
-	}
-
-	// Get the wal at local registry.
-	w, err := registry.GetLocalAvailableWAL(assign.Channel)
-	if err != nil {
-		return 0, err
-	}
-	if w.Channel().AccessMode != types.AccessModeRW {
-		return 0, ErrReadOnlyWAL
-	}
-	return w.GetLatestMVCCTimestamp(ctx, vchannel)
 }
 
 // GetReplicateCheckpoint gets the replicate checkpoint of the wal.
