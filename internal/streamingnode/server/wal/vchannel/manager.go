@@ -5,6 +5,7 @@ import (
 	"maps"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/milvus-io/milvus/internal/storage"
@@ -40,7 +41,8 @@ type PChannelManagerConfig struct {
 	QueryRuntimeModuleBuilders []queryresource.QueryRuntimeModuleBuilder
 	QueryViewLoadInfoProvider  queryresource.LoadInfoProvider
 
-	PChannel string
+	PChannel                string
+	InitialObservedTimeTick uint64
 
 	VChannelMetas map[string]*streamingpb.VChannelMeta
 	Segments      map[int64]*streamingpb.SegmentAssignmentMeta
@@ -59,6 +61,7 @@ type PChannelManagerConfig struct {
 
 // PChannelRecoveryManager owns all vchannel recovery modules on one pchannel.
 type PChannelRecoveryManager struct {
+	observedTimeTick        atomic.Uint64
 	queryDispatcher         *queryresource.Dispatcher
 	queryTransformLogStream *walsummary.Stream
 
@@ -89,8 +92,11 @@ func NewPChannelRecoveryManager(config PChannelManagerConfig) (*PChannelRecovery
 		config:             config,
 		closeCh:            make(chan struct{}),
 	}
+	manager.observedTimeTick.Store(config.InitialObservedTimeTick)
 	if config.QueryRetention == nil {
 		manager.queryDispatcher = queryresource.NewConfiguredDispatcher()
+	}
+	if config.SummaryManager != nil || config.QueryRetention == nil {
 		manager.queryTransformLogStream = walsummary.NewStream(config.SummaryManager)
 	}
 	for _, vchannel := range manager.initialVChannels(config) {
@@ -145,6 +151,27 @@ func (m *PChannelRecoveryManager) releaseInitialState() {
 	m.segmentsByVChannel = nil
 }
 
+// SummaryStream is borrowed by replica captures until the writer detaches.
+func (m *PChannelRecoveryManager) SummaryStream() wal.TransformLogStream {
+	if m.queryTransformLogStream == nil || m.config.SummaryManager == nil {
+		return nil
+	}
+	return m.queryTransformLogStream
+}
+
+func (m *PChannelRecoveryManager) ObservedTimeTick() uint64 {
+	return m.observedTimeTick.Load()
+}
+
+// ObserveProgress publishes a complete prefix after ordered recovery dispatch.
+func (m *PChannelRecoveryManager) ObserveProgress(tt uint64) {
+	for prev := m.observedTimeTick.Load(); tt > prev; prev = m.observedTimeTick.Load() {
+		if m.observedTimeTick.CompareAndSwap(prev, tt) {
+			return
+		}
+	}
+}
+
 func (m *PChannelRecoveryManager) ObserveMessage(
 	ctx context.Context,
 	retained message.RetainedImmutableMessage,
@@ -152,6 +179,14 @@ func (m *PChannelRecoveryManager) ObserveMessage(
 	if m == nil {
 		return nil
 	}
+	if err := m.dispatchMessage(ctx, retained); err != nil {
+		return err
+	}
+	m.ObserveProgress(retained.Message().TimeTick())
+	return nil
+}
+
+func (m *PChannelRecoveryManager) dispatchMessage(ctx context.Context, retained message.RetainedImmutableMessage) error {
 	msg := retained.Message()
 	if funcutil.IsControlChannel(msg.VChannel()) && !msg.IsPChannelLevel() {
 		return nil
@@ -293,8 +328,10 @@ func (m *PChannelRecoveryManager) Close() {
 	m.closeOnce.Do(func() {
 		if m.queryDispatcher != nil {
 			m.modules.Range(func(_ string, module *VChannelRecoveryModule) bool { module.CloseQueryResources(); return true })
-			_ = m.queryTransformLogStream.Close()
 			m.queryDispatcher.Close()
+		}
+		if m.queryTransformLogStream != nil {
+			_ = m.queryTransformLogStream.Close()
 		}
 		close(m.closeCh)
 	})

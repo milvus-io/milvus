@@ -17,11 +17,7 @@ func (info *SegmentView) VisibleSnapshot(vchannel string, dataVersion qviews.Dat
 		return walview.VisibleSegment{}, false
 	}
 	meta := proto.Clone(info.durableMeta).(*streamingpb.SegmentAssignmentMeta)
-	var insertMessages []message.ImmutableMessage
-	for _, chunk := range info.pendingFlushChunks {
-		insertMessages = append(insertMessages, chunk.Messages()...)
-	}
-	insertMessages = append(insertMessages, info.pending.Messages()...)
+	insertMessages := info.pendingMessagesLocked()
 	// Messages returns ordinary immutable references, independent of the
 	// persistence handles. Keep them alive without copying their payloads.
 	var schema *schemapb.CollectionSchema
@@ -82,4 +78,36 @@ func (info *SegmentView) SealedDataVersion(vchannel string) (qviews.DataVersion,
 		return qviews.DataVersion{}, false
 	}
 	return qviews.FromProtoDataVersion(info.meta.GetSealedAtDataVersion()), true
+}
+
+// ReplicaSnapshot captures the durable base and its unpublished suffix at one
+// cut. The observed checkpoint can lead that base. Replica replay decides
+// visibility after applying any pending partition and schema changes.
+func (info *SegmentView) ReplicaSnapshot() (*streamingpb.SegmentAssignmentMeta, []message.ImmutableMessage, uint64) {
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	return proto.CloneOf(info.durableMeta), info.pendingMessagesLocked(), info.meta.GetCheckpointTimeTick()
+}
+
+func (info *SegmentView) pendingMessagesLocked() []message.ImmutableMessage {
+	var insertMessages []message.ImmutableMessage
+	for _, chunk := range info.pendingFlushChunks {
+		insertMessages = append(insertMessages, chunk.Messages()...)
+	}
+	insertMessages = append(insertMessages, info.pending.Messages()...)
+	return insertMessages
+}
+
+// ReplicaSeal reads just the publication fields without copying L1 binlogs.
+func (info *SegmentView) ReplicaSeal(required int64) (walview.FlushedSegment, bool) {
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	version := info.meta.GetSealedAtDataVersion()
+	if version == nil || version.StreamingVersion > required {
+		return walview.FlushedSegment{}, false
+	}
+	return walview.FlushedSegment{
+		SegmentID: info.meta.SegmentId, PartitionID: info.meta.PartitionId,
+		FlushTimeTick: info.meta.CheckpointTimeTick, SealedAtDataVersion: qviews.FromProtoDataVersion(version),
+	}, true
 }
