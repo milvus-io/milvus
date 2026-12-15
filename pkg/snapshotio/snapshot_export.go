@@ -188,6 +188,9 @@ func copySnapshotExportSegment(
 		return err
 	}
 	// Encode under the same task permit; do not reread source Avro or mutate it.
+	// Legacy pre-Stats V3 snapshots are exported with Stats unset rather than
+	// guessing from potentially stale protobuf Binlogs; restore recomputes exact
+	// statistics directly from the copied manifest data.
 	if err := CopyFiles(ctx, []FileCopy{manifest}, permits, func(writeCtx context.Context, file FileCopy) error {
 		data, err := marshalSnapshotExportManifest(segment, sourceRoot, targetRoot)
 		if err != nil {
@@ -361,6 +364,12 @@ func snapshotExportSourceRoot(snapshot *snapshotData, sourceRoot string) (string
 // unchanged; native manifests retain their relative references and copied bytes.
 func marshalSnapshotExportManifest(source *datapb.SegmentDescription, sourceRoot, targetRoot string) ([]byte, error) {
 	segment := proto.Clone(source).(*datapb.SegmentDescription)
+	if segment.Stats != nil {
+		segment.Stats.FieldLogicalSizes = nil
+		if !format.HasNonEmptySegmentStats(segment.Stats) {
+			segment.Stats = nil
+		}
+	}
 	includeManifestOwned := segment.GetStorageVersion() < storageV3
 	if !includeManifestOwned {
 		segment.Binlogs = nil // V3 insert paths are legacy placeholders, not files.

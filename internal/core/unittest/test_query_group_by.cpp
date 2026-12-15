@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <map>
 #include <optional>
+#include <numeric>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -144,6 +145,42 @@ SetInt64FieldData(GeneratedData& raw_data,
         return;
     }
     ThrowInfo(FieldIDInvalid, "field id not found");
+}
+
+void
+SetInt32FieldData(GeneratedData& raw_data,
+                  FieldId field_id,
+                  const std::vector<int32_t>& values,
+                  const std::vector<bool>& valid) {
+    AssertInfo(raw_data.raw_->num_rows() == values.size() &&
+                   (valid.empty() || values.size() == valid.size()),
+               "values and validity must match row count");
+    for (auto& field : *raw_data.raw_->mutable_fields_data()) {
+        if (field.field_id() != field_id.get()) {
+            continue;
+        }
+        auto* data =
+            field.mutable_scalars()->mutable_int_data()->mutable_data();
+        data->Clear();
+        data->Add(values.data(), values.data() + values.size());
+        auto* validity = field.mutable_scalars()->mutable_valid_data();
+        validity->Clear();
+        for (bool is_valid : valid) {
+            validity->Add(is_valid);
+        }
+        return;
+    }
+    ThrowInfo(FieldIDInvalid, "field id not found");
+}
+
+std::string
+PercentileInt64GroupKey(int64_t value) {
+    std::string key(1, '\x01');
+    for (unsigned byte = 0; byte < sizeof(value); ++byte) {
+        key.push_back(
+            static_cast<char>(static_cast<uint64_t>(value) >> (byte * 8)));
+    }
+    return key;
 }
 
 void
@@ -876,6 +913,287 @@ TEST_P(QueryAggTest, CountStarOnlyGlobalWithProjectNode) {
     std::cout << "CountStarOnlyGlobalWithProjectNode: count=" << actual_count
               << std::endl;
     EXPECT_EQ(num_rows_, actual_count);
+}
+
+TEST_P(QueryAggTest, PercentileGlobalReturnsArrayColumn) {
+    auto field_id = field_map_[int64_field];
+    auto raw_data =
+        DataGen(schema_, num_rows_, 42, 0, 2, 10, false, false, false);
+    std::vector<int64_t> input_values(num_rows_);
+    std::iota(input_values.begin(), input_values.end(), 0);
+    SetInt64FieldData(raw_data, field_id, input_values);
+    for (auto& field : *raw_data.raw_->mutable_fields_data()) {
+        if (field.field_id() != field_id.get()) {
+            continue;
+        }
+        field.clear_valid_data();
+        auto* validity = field.mutable_scalars()->mutable_valid_data();
+        validity->Clear();
+        for (int row = 0; row < num_rows_; ++row) {
+            validity->Add(!GetParam() || row != num_rows_ - 1);
+        }
+    }
+    auto segment = CreateSealedWithFieldDataLoaded(schema_, raw_data);
+    auto mvcc = std::make_shared<plan::MvccNode>(
+        plan::GetNextPlanNodeId(), std::vector<plan::PlanNodePtr>{});
+    auto project = std::make_shared<plan::ProjectNode>(
+        plan::GetNextPlanNodeId(),
+        std::vector<FieldId>{field_id},
+        std::vector<std::string>{int64_field},
+        std::vector<DataType>{DataType::INT64},
+        std::vector<plan::PlanNodePtr>{mvcc});
+    auto input = std::make_shared<const expr::FieldAccessTypeExpr>(
+        DataType::INT64, int64_field, field_id);
+    auto call = std::make_shared<const expr::CallExpr>(
+        "percentile", std::vector<expr::TypedExprPtr>{input}, nullptr);
+    plan::AggregationNode::Aggregate aggregate(call);
+    aggregate.rawInputTypes_ = {DataType::INT64};
+    aggregate.resultType_ = DataType::ARRAY;
+    aggregate.resultElementType_ = DataType::INT64;
+    auto node = std::make_shared<plan::AggregationNode>(
+        plan::GetNextPlanNodeId(),
+        std::vector<expr::FieldAccessTypeExprPtr>{},
+        std::vector<std::string>{"percentile"},
+        std::vector<plan::AggregationNode::Aggregate>{aggregate},
+        std::vector<plan::PlanNodePtr>{project});
+    auto plan = createRetrievePlan(schema_, node, num_rows_);
+    auto result = segment->Retrieve(
+        nullptr, plan.get(), MAX_TIMESTAMP, DEFAULT_MAX_OUTPUT_SIZE, false);
+    ASSERT_EQ(result->fields_data_size(), 1);
+    const auto& samples = result->fields_data(0);
+    EXPECT_EQ(samples.type(), proto::schema::Array);
+    EXPECT_EQ(samples.scalars().array_data().element_type(),
+              proto::schema::Int64);
+    ASSERT_EQ(samples.scalars().array_data().data_size(), 1);
+    const auto& values = samples.scalars().array_data().data(0).long_data();
+    int expected_count = GetParam() ? num_rows_ - 1 : num_rows_;
+    ASSERT_EQ(values.data_size(), 3 + 2 * expected_count);
+    EXPECT_EQ(values.data(0), expected_count);
+    for (int index = 0; index < expected_count; ++index) {
+        EXPECT_EQ(values.data(3 + 2 * index), index);
+        EXPECT_EQ(values.data(4 + 2 * index), 1);
+    }
+}
+
+TEST_P(QueryAggTest, PercentilePlanMarksPayloadQuotaScope) {
+    auto field_id = field_map_[int64_field];
+    proto::plan::PlanNode percentile_plan_node;
+    auto* percentile_query = percentile_plan_node.mutable_query();
+    percentile_query->set_limit(num_rows_);
+    auto* percentile = percentile_query->add_aggregates();
+    percentile->set_op(proto::plan::percentile);
+    percentile->set_field_id(field_id.get());
+    percentile->set_input_type(proto::schema::Int64);
+    auto percentile_plan =
+        milvus::query::ProtoParser(schema_).CreateRetrievePlan(
+            percentile_plan_node);
+    EXPECT_TRUE(percentile_plan->plan_node_->has_percentile_);
+
+    proto::plan::PlanNode sum_plan_node;
+    auto* sum_query = sum_plan_node.mutable_query();
+    sum_query->set_limit(num_rows_);
+    auto* sum = sum_query->add_aggregates();
+    sum->set_op(proto::plan::sum);
+    sum->set_field_id(field_id.get());
+    auto sum_plan =
+        milvus::query::ProtoParser(schema_).CreateRetrievePlan(sum_plan_node);
+    EXPECT_FALSE(sum_plan->plan_node_->has_percentile_);
+}
+
+TEST_P(QueryAggTest, PercentileCandidateScanDropsEmptyGroups) {
+    const bool nullable = GetParam();
+    auto group_id = field_map_[int64_field];
+    auto value_id = field_map_[int32_field];
+    auto raw_data =
+        DataGen(schema_, num_rows_, 42, 0, 2, 10, false, false, false);
+    SetInt64FieldData(raw_data, group_id, {1, 2, 3, 4, 1, 2, 3, 4, 5, 6});
+    for (auto& field : *raw_data.raw_->mutable_fields_data()) {
+        if (nullable && field.field_id() == group_id.get()) {
+            auto* validity = field.mutable_scalars()->mutable_valid_data();
+            validity->Clear();
+            for (int row = 0; row < num_rows_; ++row) {
+                validity->Add(true);
+            }
+        }
+    }
+    std::vector<bool> validity;
+    if (nullable) {
+        validity = {
+            true, true, false, true, true, true, false, true, true, true};
+    }
+    SetInt32FieldData(
+        raw_data, value_id, {10, 20, 30, 40, 10, 20, 30, 40, 50, 60}, validity);
+    auto segment = CreateSealedWithFieldDataLoaded(schema_, raw_data);
+    auto mvcc = std::make_shared<plan::MvccNode>(
+        plan::GetNextPlanNodeId(), std::vector<plan::PlanNodePtr>{});
+    auto project = std::make_shared<plan::ProjectNode>(
+        plan::GetNextPlanNodeId(),
+        std::vector<FieldId>{value_id, group_id},
+        std::vector<std::string>{int32_field, int64_field},
+        std::vector<DataType>{DataType::INT32, DataType::INT64},
+        std::vector<plan::PlanNodePtr>{mvcc});
+    auto value = std::make_shared<const expr::FieldAccessTypeExpr>(
+        DataType::INT32, int32_field, value_id);
+    auto group = std::make_shared<const expr::FieldAccessTypeExpr>(
+        DataType::INT64, int64_field, group_id);
+
+    auto candidate_aggregate = [&](int64_t target_group, int32_t target_value) {
+        auto scan = std::make_shared<proto::plan::PercentileScan>();
+        auto* target = scan->add_targets();
+        target->set_group_key(PercentileInt64GroupKey(target_group));
+        target->add_edges(target_value);
+        auto call = std::make_shared<const expr::CallExpr>(
+            "percentile",
+            std::vector<expr::TypedExprPtr>{value, group},
+            nullptr);
+        plan::AggregationNode::Aggregate aggregate(call);
+        aggregate.rawInputTypes_ = {DataType::INT32};
+        aggregate.resultType_ = DataType::ARRAY;
+        aggregate.resultElementType_ = DataType::INT64;
+        aggregate.percentile_ = std::move(scan);
+        return aggregate;
+    };
+
+    std::vector<plan::AggregationNode::Aggregate> aggregates;
+    // Group 1 has only endpoint counts in the first slot. Group 2 has them
+    // in the second slot. Group 3 contributes only in the non-nullable case.
+    aggregates.emplace_back(candidate_aggregate(1, 10));
+    aggregates.emplace_back(candidate_aggregate(2, 20));
+    aggregates.emplace_back(candidate_aggregate(3, 30));
+    auto aggregation = std::make_shared<plan::AggregationNode>(
+        plan::GetNextPlanNodeId(),
+        std::vector<expr::FieldAccessTypeExprPtr>{group},
+        std::vector<std::string>{"first", "second", "third"},
+        std::move(aggregates),
+        std::vector<plan::PlanNodePtr>{project});
+    auto plan = createRetrievePlan(schema_, aggregation, num_rows_);
+    auto result = segment->Retrieve(
+        nullptr, plan.get(), MAX_TIMESTAMP, DEFAULT_MAX_OUTPUT_SIZE, false);
+
+    ASSERT_EQ(result->fields_data_size(), 4);
+    const auto& groups = result->fields_data(0).scalars().long_data().data();
+    ASSERT_EQ(groups.size(), nullable ? 2 : 3);
+    std::map<int64_t, int> group_rows;
+    for (int row = 0; row < groups.size(); ++row) {
+        group_rows[groups.Get(row)] = row;
+    }
+    ASSERT_TRUE(group_rows.contains(1));
+    ASSERT_TRUE(group_rows.contains(2));
+    const auto& first = result->fields_data(1).scalars().array_data();
+    const auto& second = result->fields_data(2).scalars().array_data();
+    const auto& third = result->fields_data(3).scalars().array_data();
+    EXPECT_FALSE(first.data(group_rows.at(1)).long_data().data().empty());
+    EXPECT_TRUE(second.data(group_rows.at(1)).long_data().data().empty());
+    EXPECT_FALSE(second.data(group_rows.at(2)).long_data().data().empty());
+    EXPECT_TRUE(first.data(group_rows.at(2)).long_data().data().empty());
+    EXPECT_TRUE(third.data(group_rows.at(1)).long_data().data().empty());
+    EXPECT_TRUE(third.data(group_rows.at(2)).long_data().data().empty());
+    if (!nullable) {
+        ASSERT_TRUE(group_rows.contains(3));
+        const auto& record = third.data(group_rows.at(3)).long_data().data();
+        EXPECT_EQ(std::vector<int64_t>(record.begin(), record.end()),
+                  (std::vector<int64_t>{1, 0, 2, 0}));
+    }
+
+    // A shard without any targeted group must still return a typed zero-row
+    // result. The distributed reducer can then merge it with another shard
+    // that did produce the selected group.
+    std::vector<plan::AggregationNode::Aggregate> no_match_aggregates;
+    no_match_aggregates.emplace_back(candidate_aggregate(99, 99));
+    auto no_match_aggregation = std::make_shared<plan::AggregationNode>(
+        plan::GetNextPlanNodeId(),
+        std::vector<expr::FieldAccessTypeExprPtr>{group},
+        std::vector<std::string>{"no_match"},
+        std::move(no_match_aggregates),
+        std::vector<plan::PlanNodePtr>{project});
+    auto no_match_plan =
+        createRetrievePlan(schema_, no_match_aggregation, num_rows_);
+    auto no_match_result = segment->Retrieve(nullptr,
+                                             no_match_plan.get(),
+                                             MAX_TIMESTAMP,
+                                             DEFAULT_MAX_OUTPUT_SIZE,
+                                             false);
+    ASSERT_EQ(no_match_result->fields_data_size(), 2);
+    EXPECT_TRUE(
+        no_match_result->fields_data(0).scalars().long_data().data().empty());
+    EXPECT_TRUE(
+        no_match_result->fields_data(1).scalars().array_data().data().empty());
+}
+
+TEST_P(QueryAggTest, PercentileGroupedTopKKeepsWholeArrayCell) {
+    auto field_id = field_map_[int64_field];
+    auto raw_data =
+        DataGen(schema_, num_rows_, 42, 0, 2, 10, false, false, false);
+    SetInt64FieldData(raw_data, field_id, {3, 1, 3, 2, 1, 2, 4, 4, 5, 5});
+    if (GetParam()) {
+        for (auto& field : *raw_data.raw_->mutable_fields_data()) {
+            if (field.field_id() != field_id.get()) {
+                continue;
+            }
+            auto* validity = field.mutable_scalars()->mutable_valid_data();
+            validity->Clear();
+            for (int row = 0; row < num_rows_; ++row) {
+                validity->Add(true);
+            }
+        }
+    }
+    auto segment = CreateSealedWithFieldDataLoaded(schema_, raw_data);
+    auto mvcc = std::make_shared<plan::MvccNode>(
+        plan::GetNextPlanNodeId(), std::vector<plan::PlanNodePtr>{});
+    auto project = std::make_shared<plan::ProjectNode>(
+        plan::GetNextPlanNodeId(),
+        std::vector<FieldId>{field_id},
+        std::vector<std::string>{int64_field},
+        std::vector<DataType>{DataType::INT64},
+        std::vector<plan::PlanNodePtr>{mvcc});
+    auto input = std::make_shared<const expr::FieldAccessTypeExpr>(
+        DataType::INT64, int64_field, field_id);
+    std::vector<plan::AggregationNode::Aggregate> aggregates;
+    auto add_aggregate = [&](const std::string& name,
+                             DataType result_type,
+                             DataType element_type) {
+        auto call = std::make_shared<const expr::CallExpr>(
+            name, std::vector<expr::TypedExprPtr>{input}, nullptr);
+        aggregates.emplace_back(call);
+        aggregates.back().rawInputTypes_ = {DataType::INT64};
+        aggregates.back().resultType_ = result_type;
+        aggregates.back().resultElementType_ = element_type;
+    };
+    add_aggregate("sum", DataType::INT64, DataType::NONE);
+    add_aggregate("percentile", DataType::ARRAY, DataType::INT64);
+    auto aggregation = std::make_shared<plan::AggregationNode>(
+        plan::GetNextPlanNodeId(),
+        std::vector<expr::FieldAccessTypeExprPtr>{input},
+        std::vector<std::string>{"sum", "percentile"},
+        std::move(aggregates),
+        std::vector<plan::PlanNodePtr>{project});
+    auto order = std::make_shared<plan::OrderByNode>(
+        plan::GetNextPlanNodeId(),
+        std::vector<expr::FieldAccessTypeExprPtr>{input},
+        std::vector<plan::SortOrder>{plan::SortOrder(true, true)},
+        2,
+        std::vector<plan::PlanNodePtr>{aggregation});
+    auto plan = createRetrievePlan(schema_, order, num_rows_);
+    auto result = segment->Retrieve(
+        nullptr, plan.get(), MAX_TIMESTAMP, DEFAULT_MAX_OUTPUT_SIZE, false);
+
+    ASSERT_EQ(result->fields_data_size(), 3);
+    const auto& groups = result->fields_data(0).scalars().long_data().data();
+    const auto& sums = result->fields_data(1).scalars().long_data().data();
+    const auto& samples = result->fields_data(2).scalars().array_data();
+    ASSERT_EQ(groups.size(), 2);
+    ASSERT_EQ(sums.size(), 2);
+    ASSERT_EQ(samples.data_size(), 2);
+    EXPECT_EQ(samples.element_type(), proto::schema::Int64);
+    for (int row = 0; row < 2; ++row) {
+        EXPECT_EQ(groups.Get(row), row + 1);
+        EXPECT_EQ(sums.Get(row), 2 * (row + 1));
+        const auto& values = samples.data(row).long_data().data();
+        ASSERT_EQ(values.size(), 7);
+        EXPECT_EQ(values.Get(0), 2);
+        EXPECT_EQ(values.Get(3), row + 1);
+        EXPECT_EQ(values.Get(5), row + 1);
+    }
 }
 
 TEST(QueryAggElementLevel, CountStarUsesMatchingElements) {

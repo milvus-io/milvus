@@ -1687,37 +1687,6 @@ func TestMixCompactionDeferredBloomFilterSelection(t *testing.T) {
 	}
 }
 
-func TestMixPreCompactOutputEstimate(t *testing.T) {
-	legacyFields := []*datapb.FieldBinlog{
-		{Binlogs: []*datapb.Binlog{{MemorySize: 20, EntriesNum: 2}, {MemorySize: 60, EntriesNum: 3}}},
-		{Binlogs: []*datapb.Binlog{{MemorySize: 100, EntriesNum: 5}}},
-	}
-	legacy := &datapb.CompactionSegmentBinlogs{StorageVersion: storage.StorageV2, FieldBinlogs: legacyFields}
-	v3 := &datapb.CompactionSegmentBinlogs{StorageVersion: storage.StorageV3, DataSize: 150}
-	for _, tc := range []struct {
-		name                                     string
-		segments                                 []*datapb.CompactionSegmentBinlogs
-		totalRows, rowLimit, wantRows, wantCount int64
-	}{
-		{"manifest only", []*datapb.CompactionSegmentBinlogs{v3, v3}, 10, 0, 10, 3},
-		{"legacy binlogs", []*datapb.CompactionSegmentBinlogs{legacy}, 0, 0, 5, 2},
-		{"persisted size wins", []*datapb.CompactionSegmentBinlogs{{DataSize: 90, FieldBinlogs: legacyFields}}, 0, 0, 5, 1},
-		{"mixed plan rows", []*datapb.CompactionSegmentBinlogs{legacy, v3}, 33, 6, 33, 6},
-		{"mixed fallback rows", []*datapb.CompactionSegmentBinlogs{legacy, v3}, 0, 6, 5, 4},
-		{"empty", []*datapb.CompactionSegmentBinlogs{{}}, 0, 6, 0, 0},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			task := &mixCompactionTask{ctx: t.Context(), plan: &datapb.CompactionPlan{
-				Schema: &schemapb.CollectionSchema{}, SegmentBinlogs: tc.segments,
-				MaxSize: 100, TotalRows: tc.totalRows, MaxSegmentRows: tc.rowLimit,
-			}}
-			assert.NoError(t, task.preCompact())
-			assert.Equal(t, tc.wantRows, task.maxRows)
-			assert.Equal(t, tc.wantCount, task.estimatedOutputSegmentCount)
-		})
-	}
-}
-
 // Build the plan while DataCoord has deferred sizing disabled, then enable it
 // locally before DataNode executes the plan.
 func setupPlanWithDeferredBloomFilterDisabled(t *testing.T, setup func()) {

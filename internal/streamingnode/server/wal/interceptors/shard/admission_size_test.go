@@ -27,6 +27,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/redo"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/shard/shards"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/status"
@@ -293,4 +294,96 @@ func TestRowWriteAdmissionErrorClassification(t *testing.T) {
 			})
 		}
 	}
+}
+
+type preShardWriteTrackingManager struct {
+	admissionBenchmarkManager
+	checkErr     error
+	assignCalls  int
+	deleteCalls  int
+	schemaLookup int
+}
+
+func (m *preShardWriteTrackingManager) CheckIfCollectionSchemaVersionMatch(*message.InsertMessageHeader) (int32, error) {
+	return 1, m.checkErr
+}
+
+func (m *preShardWriteTrackingManager) GetCollectionSchemaSnapshot(int64) *schemapb.CollectionSchema {
+	m.schemaLookup++
+	return m.schema
+}
+
+func (m *preShardWriteTrackingManager) AssignSegments(requests []*shards.AssignSegmentRequest) ([]*shards.AssignSegmentResult, error) {
+	m.assignCalls++
+	return m.admissionBenchmarkManager.AssignSegments(requests)
+}
+
+func (m *preShardWriteTrackingManager) RecordDelete(string, uint64, uint64, uint64) {
+	m.deleteCalls++
+}
+
+func TestHandleInsertOrUpsertPreShardWriteValidatorOrder(t *testing.T) {
+	paramtable.Init()
+	gate := &paramtable.Get().FunctionCfg.EnableWriteBeforeMaterialization
+	old := gate.SwapTempValue("false")
+	defer gate.SwapTempValue(old)
+
+	newUpsert := func() message.MutableMessage {
+		rows := &message.InsertRows{
+			PrimaryKeys:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{7}}}},
+			RowIdsEncoding: &message.InsertRows_RowIds{RowIds: &schemapb.LongArray{Data: []int64{8}}},
+		}
+		return message.NewUpsertMessageBuilderV2().
+			WithVChannel("p_1v0").
+			WithHeader(&message.UpsertMessageHeader{
+				CollectionId:  1,
+				SchemaVersion: proto.Int32(1),
+				Partitions:    []*message.PartitionSegmentAssignment{{PartitionId: 2, Rows: 1}},
+				DeleteRows:    1,
+			}).
+			WithBody(&message.UpsertMessageBody{Rows: rows}).
+			MustBuildMutable().
+			WithTimeTick(10)
+	}
+	schema := &schemapb.CollectionSchema{
+		Fields: []*schemapb.FieldSchema{{FieldID: 100, DataType: schemapb.DataType_Int64, IsPrimaryKey: true}},
+	}
+
+	t.Run("conflict skips materialization, segment assignment, and delete accounting", func(t *testing.T) {
+		manager := &preShardWriteTrackingManager{admissionBenchmarkManager: admissionBenchmarkManager{schema: schema}}
+		impl := &shardInterceptor{shardManager: manager}
+		validated := false
+		ctx := interceptors.WithPreShardWriteValidator(t.Context(), func(message.MutableMessage) error {
+			validated = true
+			return status.NewPartialUpdateRetryable("cas conflict")
+		})
+		_, err := impl.handleInsertOrUpsert(ctx, newUpsert(), func(context.Context, message.MutableMessage) (message.MessageID, error) {
+			t.Fatal("pre-shard conflict must not append")
+			return nil, nil
+		})
+		require.True(t, validated)
+		require.True(t, status.AsStreamingError(err).IsPartialUpdateRetryableCAS())
+		require.Zero(t, manager.schemaLookup)
+		require.Zero(t, manager.assignCalls)
+		require.Zero(t, manager.deleteCalls)
+	})
+
+	t.Run("schema version mismatch takes precedence over pre-shard validator", func(t *testing.T) {
+		manager := &preShardWriteTrackingManager{
+			admissionBenchmarkManager: admissionBenchmarkManager{schema: schema},
+			checkErr:                  shards.ErrCollectionSchemaVersionNotMatch,
+		}
+		impl := &shardInterceptor{shardManager: manager}
+		ctx := interceptors.WithPreShardWriteValidator(t.Context(), func(message.MutableMessage) error {
+			t.Fatal("schema version check must run before pre-shard validator")
+			return nil
+		})
+		_, err := impl.handleInsertOrUpsert(ctx, newUpsert(), func(context.Context, message.MutableMessage) (message.MessageID, error) {
+			t.Fatal("schema mismatch must not append")
+			return nil, nil
+		})
+		require.True(t, status.AsStreamingError(err).IsSchemaVersionMismatch())
+		require.Zero(t, manager.assignCalls)
+		require.Zero(t, manager.deleteCalls)
+	})
 }

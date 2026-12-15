@@ -113,12 +113,26 @@ class ColumnVector final : public SimpleVector {
  public:
     ColumnVector(DataType data_type,
                  size_t length,
-                 std::optional<size_t> null_count = std::nullopt)
+                 std::optional<size_t> null_count = std::nullopt,
+                 DataType element_type = DataType::NONE)
         : SimpleVector(data_type, length, null_count),
           is_bitmap_(false),
+          element_type_(element_type),
           valid_values_(length,
                         !null_count.has_value() || null_count.value() == 0) {
-        values_ = InitScalarFieldData(data_type, false, length);
+        if (data_type == DataType::ARRAY) {
+            AssertInfo(element_type_ != DataType::NONE,
+                       "ARRAY ColumnVector must specify an element type");
+            values_ = std::make_shared<FieldData<Array>>(length, element_type_);
+        } else {
+            AssertInfo(
+                element_type_ == DataType::NONE,
+                "non-ARRAY ColumnVector type {} must not specify element "
+                "type {}",
+                data_type,
+                element_type_);
+            values_ = InitScalarFieldData(data_type, false, length);
+        }
     }
 
     //    ColumnVector(FixedVector<bool>&& data)
@@ -139,10 +153,12 @@ class ColumnVector final : public SimpleVector {
 
     ColumnVector(FieldDataPtr&& value,
                  TargetBitmap&& valid_bitmap,
-                 size_t null_count)
+                 size_t null_count,
+                 DataType element_type = DataType::NONE)
         : SimpleVector(value ? value->get_data_type() : DataType::NONE,
                        value ? value->Length() : 0),
           is_bitmap_(false),
+          element_type_(element_type),
           valid_values_(std::move(valid_bitmap)) {
         AssertInfo(value, "ColumnVector value cannot be null");
         AssertInfo(valid_values_.size() == length_,
@@ -153,6 +169,29 @@ class ColumnVector final : public SimpleVector {
                    "ColumnVector null count {} must not exceed length {}",
                    null_count,
                    length_);
+        if (type() == DataType::ARRAY) {
+            auto array_data =
+                std::dynamic_pointer_cast<FieldData<Array>>(value);
+            AssertInfo(array_data != nullptr,
+                       "ARRAY ColumnVector requires FieldData<Array> backing");
+            if (element_type_ == DataType::NONE) {
+                element_type_ = array_data->get_element_type();
+            }
+            AssertInfo(element_type_ != DataType::NONE,
+                       "ARRAY ColumnVector must specify an element type");
+            AssertInfo(array_data->get_element_type() == element_type_,
+                       "ARRAY FieldData element type {} does not match "
+                       "ColumnVector element type {}",
+                       array_data->get_element_type(),
+                       element_type_);
+        } else {
+            AssertInfo(
+                element_type_ == DataType::NONE,
+                "non-ARRAY ColumnVector type {} must not specify element "
+                "type {}",
+                type(),
+                element_type_);
+        }
         values_ = std::move(value);
         null_count_ =
             null_count > 0 ? std::optional<size_t>(null_count) : std::nullopt;
@@ -184,6 +223,15 @@ class ColumnVector final : public SimpleVector {
     void
     SetValueAt(size_t index, const T& value) {
         AssertInfo(index < length_, "SetValueAt index out of range");
+        if constexpr (std::is_same_v<T, Array>) {
+            AssertInfo(type() == DataType::ARRAY,
+                       "Array value requires ARRAY ColumnVector");
+            AssertInfo(value.get_element_type() == element_type_,
+                       "ARRAY value element type {} does not match column "
+                       "element type {}",
+                       value.get_element_type(),
+                       element_type_);
+        }
         *(reinterpret_cast<T*>(values_->Data()) + index) = value;
     }
 
@@ -236,12 +284,25 @@ class ColumnVector final : public SimpleVector {
         return is_bitmap_;
     }
 
+    DataType
+    element_type() const {
+        return element_type_;
+    }
+
     void
     resize(vector_size_t new_size, bool setNotNull = true) override {
         AssertInfo(!is_bitmap_, "Cannot resize bitmap column vector");
         auto old_size = length_;
         BaseVector::resize(new_size, setNotNull);
-        ResizeScalarFieldData(type(), new_size, values_);
+        if (type() == DataType::ARRAY) {
+            auto array_data =
+                std::dynamic_pointer_cast<FieldData<Array>>(values_);
+            AssertInfo(array_data != nullptr,
+                       "ARRAY ColumnVector requires FieldData<Array> backing");
+            array_data->resize_array_data(new_size);
+        } else {
+            ResizeScalarFieldData(type(), new_size, values_);
+        }
 
         if (new_size > old_size) {
             // Growing: new bits are added
@@ -286,6 +347,11 @@ class ColumnVector final : public SimpleVector {
                    "Cannot append ColumnVector with different type: {} != {}",
                    static_cast<int>(type()),
                    static_cast<int>(other.type()));
+        AssertInfo(element_type_ == other.element_type_,
+                   "Cannot append ColumnVector with different element type: {} "
+                   "!= {}",
+                   element_type_,
+                   other.element_type_);
 
         auto old_size = length_;
         values_->FillFieldData(other.GetRawData(), other.size());
@@ -326,7 +392,8 @@ class ColumnVector final : public SimpleVector {
 
     VectorPtr
     cloneEmpty(vector_size_t size) const override {
-        return std::make_shared<ColumnVector>(type(), size, std::nullopt);
+        return std::make_shared<ColumnVector>(
+            type(), size, std::nullopt, element_type_);
     }
 
     // Check if all rows are definitely TRUE (valid=1, data=1)
@@ -415,6 +482,7 @@ class ColumnVector final : public SimpleVector {
 
  private:
     bool is_bitmap_;  // TODO: remove the field after implementing BitmapVector
+    DataType element_type_{DataType::NONE};
     FieldDataPtr values_;
     TargetBitmap valid_values_;  // false means the value is null
 };
@@ -506,8 +574,11 @@ class RowVector : public BaseVector {
         auto column_count = rowType->column_count();
         for (auto i = 0; i < column_count; i++) {
             auto column_type = rowType->column_type(i);
-            children_values_.emplace_back(
-                std::make_shared<ColumnVector>(column_type, size));
+            children_values_.emplace_back(std::make_shared<ColumnVector>(
+                column_type,
+                size,
+                std::nullopt,
+                rowType->column_element_type(i)));
         }
     }
 
@@ -527,12 +598,14 @@ class RowVector : public BaseVector {
 
     VectorPtr
     cloneEmpty(vector_size_t size) const override {
-        // Extract data types from existing children to preserve structure
-        std::vector<DataType> data_types;
+        std::vector<VectorPtr> children;
+        children.reserve(children_values_.size());
         for (const auto& child : children_values_) {
-            data_types.push_back(child->type());
+            children.emplace_back(child->cloneEmpty(size));
         }
-        return std::make_shared<RowVector>(data_types, size, std::nullopt);
+        auto result = std::make_shared<RowVector>(std::move(children));
+        result->resize(size);
+        return result;
     }
 
  private:

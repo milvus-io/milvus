@@ -2,6 +2,7 @@ package qnview
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -177,6 +178,66 @@ func TestSegmentResourceCatchupWakeWithoutPolling(t *testing.T) {
 		require.True(t, f.r.bindings[0].reported)
 		require.Equal(t, 1, f.prepares)
 		require.Empty(t, f.queue)
+	})
+}
+
+func TestSegmentResourceCatchupWaitsForEachBaseFailureCallback(t *testing.T) {
+	runResourceSchedulingTest(t, "only bases with an installed failure callback can report Ready", func(t *testing.T, f *resourceSchedulingFixture) {
+		first := f.r.bindings[0]
+		second := f.addBinding(2)
+		firstReady, secondReady, firstFailed := make(chan struct{}, 1), make(chan struct{}, 1), make(chan struct{}, 1)
+		first.view.req.OnReady = func(map[int64][]int64) { firstReady <- struct{}{} }
+		second.view.req.OnReady = func(map[int64][]int64) { secondReady <- struct{}{} }
+		first.view.req.OnUnrecoverable = func() { firstFailed <- struct{}{} }
+
+		f.caughtUp = false
+		f.wake()
+		f.runNext()
+		f.runNext()
+		require.Len(t, f.r.reads, 2)
+		firstBase, secondBase := f.r.reads[0].base, f.r.reads[1].base
+		require.NotSame(t, firstBase, secondBase)
+		f.r.bases = []*segmentBase{firstBase, secondBase}
+		for _, base := range f.r.bases {
+			ctx, cancel := context.WithCancel(f.r.ctx)
+			t.Cleanup(cancel)
+			base.ctx, base.cancel = ctx, cancel
+			base.catchupRunning = true
+		}
+
+		firstRegistration := newFakeTransformRegistration()
+		close(firstRegistration.waitCh)
+		installing, installed := make(chan struct{}), make(chan struct{})
+		finishInstallation := sync.OnceFunc(func() { close(installed) })
+		defer finishInstallation()
+		mockey.Mock((*fakeTransformRegistration).OnFailure).To(func(_ *fakeTransformRegistration, callback func(error)) {
+			close(installing)
+			<-installed
+			callback(merr.ErrServiceInternal)
+		}).Build()
+		mockey.Mock((*fakeTransformLogBuffer).RegisterSegment).To(func(_ *fakeTransformLogBuffer, _ context.Context, segment TransformSegment) (TransformRegistration, error) {
+			if segment == firstBase.segment {
+				return firstRegistration, nil
+			}
+			return instantTransformRegistration{}, nil
+		}).Build()
+		f.r.manager.buffer = &fakeTransformLogBuffer{}
+		f.r.operations.Add(2)
+
+		go f.r.catchup(firstBase)
+		<-installing
+		f.r.catchup(secondBase)
+		synctest.Wait()
+		require.Len(t, secondReady, 1, "the second base should report Ready")
+		require.Empty(t, firstReady, "another base must not publish Ready while the failure callback is being installed")
+
+		finishInstallation()
+		synctest.Wait()
+		f.runNext()
+		synctest.Wait()
+		require.ErrorIs(t, firstBase.catchupErr, merr.ErrServiceInternal)
+		require.Len(t, firstFailed, 1)
+		require.Empty(t, firstReady)
 	})
 }
 

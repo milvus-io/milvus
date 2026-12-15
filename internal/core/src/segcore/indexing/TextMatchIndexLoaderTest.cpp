@@ -205,6 +205,40 @@ TEST_F(TextMatchIndexLoaderTest, LegacyResourceEstimateIncludesNullableBitmap) {
     }
 }
 
+TEST_F(TextMatchIndexLoaderTest, ElementValidityBudgetUsesArrayCapacity) {
+    storage::text_test::TextPublicationFixture fixture;
+    constexpr int64_t rows = 64;
+    constexpr int64_t capacity = 64;
+    const auto expected_extra = TargetBitmap(rows * capacity).size_in_bytes() -
+                                TargetBitmap(rows).size_in_bytes();
+    for (const bool packed : {false, true}) {
+        const auto stats = fixture.Publish(packed);
+        auto element_context = fixture.context;
+        auto& schema = element_context.fieldDataMeta.field_schema;
+        schema.set_name("reviews[body]");
+        schema.set_data_type(proto::schema::Array);
+        schema.set_element_type(proto::schema::VarChar);
+        auto* param = schema.add_type_params();
+        param->set_key("max_capacity");
+        param->set_value(std::to_string(capacity));
+        for (const bool async : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << packed << "/" << async);
+            storage::SetLoadAsyncReadEnabled(async);
+            const auto config = fixture.LoadConfig(stats, true);
+            const TextMatchIndexLoadInfo info{
+                true, 3, 101, "{}", stats.MemSize(), rows, "disable", ""};
+            const TextMatchIndexLoader row_loader(
+                info, fixture.context, config);
+            const TextMatchIndexLoader element_loader(
+                info, element_context, config);
+            EXPECT_EQ(
+                element_loader.EstimatedResources().resident.memory_bytes -
+                    row_loader.EstimatedResources().resident.memory_bytes,
+                static_cast<int64_t>(expected_extra));
+        }
+    }
+}
+
 TEST_F(TextMatchIndexLoaderTest, LegacyReloadPinsModeAndRebindsCancellation) {
     storage::text_test::TextPublicationFixture fixture;
     const auto stats = fixture.Publish(false);

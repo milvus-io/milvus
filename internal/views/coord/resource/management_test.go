@@ -10,6 +10,7 @@ import (
 
 	catalogkv "github.com/milvus-io/milvus/internal/metastore/kv/querycoord"
 	"github.com/milvus-io/milvus/internal/views/coord/balancer"
+	"github.com/milvus-io/milvus/internal/views/coord/balancer/api"
 	"github.com/milvus-io/milvus/internal/views/coord/balancer/cache"
 	"github.com/milvus-io/milvus/internal/views/coord/coordview"
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
@@ -48,17 +49,25 @@ func managementResources(t *testing.T) *Resources {
 		}
 	})
 	t.Cleanup(r.Readiness.Close)
-	require.NoError(t, store.Put(t.Context(), &loadmgr.LoadConfig{CollectionID: 1, Replicas: []*loadmgr.ReplicaAssignment{{ReplicaID: 10}, {ReplicaID: 11}}}))
+	require.NoError(t, store.Put(t.Context(), &loadmgr.LoadConfig{
+		CollectionID: 1,
+		Replicas: []*loadmgr.ReplicaAssignment{
+			{ReplicaID: 10, ResourceGroup: "rg1"},
+			{ReplicaID: 11, ResourceGroup: "rg1"},
+		},
+	}))
 	return r
 }
 
 func TestQueryViewReplicas(t *testing.T) {
 	r := managementResources(t)
+	r.BalanceCache.PublishNode(2, &api.NodeInfo{NodeID: 2, Alive: true})
+	r.BalanceCache.PublishNode(4, &api.NodeInfo{NodeID: 4, Alive: true, ResourceGroup: "rg2"})
 	cfg, version := r.LoadConfigs.GetConfigWithVersion(1)
 	pl := &balancer.CollectionPlacement{
 		Config: cfg, ConfigVersion: version, Nodes: map[int64][]int64{10: {1, 2}, 11: {3}},
 		Shards: map[qviews.ShardID]*coordview.ShardStats{
-			{ReplicaID: 10, VChannel: "v0"}: {UpVersion: &qviews.QueryViewVersion{}, UpNodes: []int64{2}},
+			{ReplicaID: 10, VChannel: "v0"}: {UpVersion: &qviews.QueryViewVersion{}, UpNodes: []int64{2, 4}},
 			{ReplicaID: 11, VChannel: "v0"}: {PreparingVersion: &qviews.QueryViewVersion{}, PreparingNodes: []int64{3}},
 		},
 	}
@@ -67,9 +76,10 @@ func TestQueryViewReplicas(t *testing.T) {
 	replicas, err := r.Replicas(t.Context(), 1, true)
 	require.NoError(t, err)
 	require.Len(t, replicas, 2)
-	require.Equal(t, []int64{1, 2}, replicas[0].NodeIds)
+	require.Equal(t, []int64{1, 2, 4}, replicas[0].NodeIds)
+	require.Equal(t, map[string]int32{"rg2": 1}, replicas[0].NumOutboundNode)
 	require.Len(t, replicas[0].ShardReplicas, 1)
-	require.Equal(t, []int64{2}, replicas[0].ShardReplicas[0].NodeIds)
+	require.Equal(t, []int64{2, 4}, replicas[0].ShardReplicas[0].NodeIds)
 	require.Empty(t, replicas[1].ShardReplicas, "desired replica must not fabricate serving shards")
 	replicas, err = r.Replicas(t.Context(), 1, false)
 	require.NoError(t, err)

@@ -1412,15 +1412,31 @@ func (sm *Manager) restoreData(
 	}
 	actualSnapshotFingerprint := ""
 	if external {
-		actualSnapshotFingerprint, err = snapshotstorage.SnapshotFingerprint(snapshotData)
-		if err != nil {
-			return handleExternalError("failed to fingerprint external snapshot", err)
+		if expectedSnapshotFingerprint != "" {
+			matched, verifyErr := snapshotstorage.VerifySnapshotFingerprint(snapshotData, expectedSnapshotFingerprint)
+			if verifyErr != nil {
+				return handleExternalError("failed to fingerprint external snapshot", verifyErr)
+			}
+			if !matched {
+				fingerprintErr := merr.WrapErrDataIntegrityMsg(
+					"external snapshot changed after preflight validation",
+				)
+				return handleExternalError("snapshot fingerprint mismatch", fingerprintErr)
+			}
+			if snapshotstorage.IsLegacySnapshotFingerprint(expectedSnapshotFingerprint) {
+				snapshotData = snapshotstorage.StripSegmentStats(snapshotData)
+			}
+			// Keep the verified fingerprint verbatim (including legacy v1) so
+			// subsequent loadCopySnapshot reloads of the unmodified object verify
+			// and strip Stats under the same rule instead of hashing Stats != nil
+			// against a stripped-Stats v2 digest.
+			actualSnapshotFingerprint = expectedSnapshotFingerprint
 		}
-		if expectedSnapshotFingerprint != "" && actualSnapshotFingerprint != expectedSnapshotFingerprint {
-			fingerprintErr := merr.WrapErrDataIntegrityMsg(
-				"external snapshot changed after preflight validation",
-			)
-			return handleExternalError("snapshot fingerprint mismatch", fingerprintErr)
+		if actualSnapshotFingerprint == "" {
+			actualSnapshotFingerprint, err = snapshotstorage.SnapshotFingerprint(snapshotData)
+			if err != nil {
+				return handleExternalError("failed to fingerprint external snapshot", err)
+			}
 		}
 	}
 
@@ -1664,8 +1680,7 @@ func (sm *Manager) createRestoreJob(
 	for _, segDesc := range snapshotData.Segments {
 		sourceSegmentID := segDesc.GetSegmentId()
 		if !external && !createsCollection {
-			segInfo := sm.meta.GetSegment(ctx, sourceSegmentID)
-			if segInfo == nil {
+			if sm.meta.GetSegment(ctx, sourceSegmentID) == nil {
 				mlog.Warn(ctx, "source segment not found in meta, skipping",
 					mlog.Int64("sourceSegmentID", sourceSegmentID))
 				continue
@@ -1726,7 +1741,16 @@ func (sm *Manager) createRestoreJob(
 		}
 
 		if !createsCollection {
-			targetSegments[targetSegmentID] = copysegment.RestoredSegmentInfo(segDesc, targetCollection, targetPartitionID, targetSegmentID, targetChannelName, starts[targetChannelName])
+			resolvedStats := copysegment.ResolveRestoreSegmentStats(segDesc)
+			targetSegments[targetSegmentID] = copysegment.RestoredSegmentInfo(
+				segDesc,
+				targetCollection,
+				targetPartitionID,
+				targetSegmentID,
+				targetChannelName,
+				starts[targetChannelName],
+				resolvedStats,
+			)
 		}
 	}
 

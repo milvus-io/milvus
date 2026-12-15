@@ -1400,16 +1400,20 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 	// can rebase a delta onto the current manifest under its segment lock.
 	var manifestPath string
 	var manifestDelta *datapb.SegmentManifestDelta
-	if t.plan.GetEnableManifestDelta() {
-		describer, ok := writerOutput.(interface {
-			ColumnGroupEntries() ([]packed.ColumnGroupEntry, error)
-		})
-		if !ok {
-			return nil, merr.WrapErrServiceInternalMsg("schema bump materialization writer output does not expose column group entries")
-		}
-		columnGroupEntries, err := describer.ColumnGroupEntries()
+	var columnGroupEntries []packed.ColumnGroupEntry
+	describer, hasDescriptors := writerOutput.(interface {
+		ColumnGroupEntries() ([]packed.ColumnGroupEntry, error)
+	})
+	if hasDescriptors {
+		columnGroupEntries, err = describer.ColumnGroupEntries()
 		if err != nil {
-			return nil, merr.Wrap(err, "failed to read schema bump column group descriptors")
+			return nil, merr.Wrap(err, "read schema bump column group descriptors")
+		}
+	}
+
+	if t.plan.GetEnableManifestDelta() {
+		if !hasDescriptors {
+			return nil, merr.WrapErrServiceInternalMsg("schema bump materialization writer output does not expose column group entries")
 		}
 		if len(columnGroupEntries) == 0 {
 			return nil, merr.WrapErrServiceInternalMsg("schema bump materialization produced no column groups, planID = %d, segmentID = %d", t.GetPlanID(), segmentID)
@@ -1426,6 +1430,23 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 		)
 		if err != nil {
 			return nil, merr.Wrap(err, "failed to commit schema bump V3 manifest")
+		}
+	}
+
+	stats := buildMaterializationStatsDelta(
+		writerResult.columnGroups,
+		fieldMemorySizeByField,
+		fieldNullCountByField,
+		fieldValidElementsByField,
+		writerResult.statsBlobSize,
+		writerFieldLogicalSizes(writerResult.writer, totalRows),
+	)
+	// InsertLogs uses a single synthetic binlog per group. The closed writer
+	// also describes each physical file, including files created by rollover.
+	if len(columnGroupEntries) != 0 {
+		stats.InsertBinlogCount = 0
+		for _, group := range columnGroupEntries {
+			stats.InsertBinlogCount += int64(len(group.Files))
 		}
 	}
 
@@ -1449,14 +1470,7 @@ func (t *bumpSchemaVersionCompactionTask) runAdditivePhysicalReconciliation(ctx 
 				// absent — they were echoes of the plan that the in-place
 				// receiver never reads, and the plan's arrays are empty for a
 				// recovered StorageV3 segment anyway.
-				Stats: buildMaterializationStatsDelta(
-					writerResult.columnGroups,
-					fieldMemorySizeByField,
-					fieldNullCountByField,
-					fieldValidElementsByField,
-					writerResult.statsBlobSize,
-					writerFieldLogicalSizes(writerResult.writer, totalRows),
-				),
+				Stats: stats,
 			},
 		},
 		Type: t.plan.GetType(),

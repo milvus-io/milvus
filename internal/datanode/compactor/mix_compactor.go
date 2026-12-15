@@ -127,23 +127,18 @@ func (t *mixCompactionTask) preCompact() error {
 	t.bm25FieldIDs = GetBM25FieldIDs(t.plan.GetSchema())
 	t.ttlFieldID = getTTLFieldID(t.plan.GetSchema())
 	currSize := int64(0)
-	t.maxRows = max(t.plan.GetTotalRows(), 0)
-	for _, segment := range t.plan.GetSegmentBinlogs() {
-		fields := segment.GetFieldBinlogs()
-		if t.plan.GetTotalRows() <= 0 && len(fields) > 0 {
-			for _, binlog := range fields[0].GetBinlogs() {
-				t.maxRows += binlog.GetEntriesNum()
-			}
-		}
-		if size := segment.GetDataSize(); size > 0 {
-			currSize += size
-			continue
-		}
-		for _, field := range fields {
-			for _, binlog := range field.GetBinlogs() {
+	for _, segmentBinlog := range t.plan.GetSegmentBinlogs() {
+		for i, fieldBinlog := range segmentBinlog.GetFieldBinlogs() {
+			for _, binlog := range fieldBinlog.GetBinlogs() {
+				if i == 0 {
+					t.maxRows += binlog.GetEntriesNum()
+				}
 				currSize += binlog.GetMemorySize()
 			}
 		}
+	}
+	if t.maxRows == 0 {
+		t.maxRows = t.plan.GetTotalRows()
 	}
 
 	t.estimatedOutputSegmentCount = int64(math.Ceil(float64(currSize) / float64(t.targetSize)))

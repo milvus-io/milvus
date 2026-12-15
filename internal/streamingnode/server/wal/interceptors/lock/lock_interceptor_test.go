@@ -2,9 +2,11 @@ package lock
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
+	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -574,4 +576,42 @@ func TestPKIndexGuardSkipsReplicatedMessages(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.True(t, appended)
+}
+
+// ACK synchronization must not change append locking or transaction boundaries.
+func TestAckModePreservesMessageLockAndTransactionSemantics(t *testing.T) {
+	for _, mode := range []message.BroadcastAckMode{message.BroadcastAckModeNone, message.BroadcastAckModeSyncUp, message.BroadcastAckModeBarrier} {
+		for _, exclusive := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/exclusive=%v", mode, exclusive), func(t *testing.T) {
+				interceptor := newTestInterceptor()
+				var broadcast message.BroadcastMutableMessage
+				if exclusive {
+					broadcast = message.NewCreateSnapshotMessageBuilderV2().WithHeader(&message.CreateSnapshotMessageHeader{}).WithBody(&message.CreateSnapshotMessageBody{}).WithBroadcast([]string{testVChannel}, message.OptBuildBroadcastAckMode(mode)).MustBuildBroadcast()
+				} else {
+					broadcast = message.NewCreateIndexMessageBuilderV2().WithHeader(&message.CreateIndexMessageHeader{}).WithBody(&message.CreateIndexMessageBody{}).WithBroadcast([]string{testVChannel}, message.OptBuildBroadcastAckMode(mode)).MustBuildBroadcast()
+				}
+				msg := broadcast.WithBroadcastID(42).SplitIntoMutableMessage()[0].WithTimeTick(100)
+				var aborted []string
+				patch := mockey.Mock((*txn.TxnManager).FailTxnAtVChannel).To(func(_ *txn.TxnManager, channel string, _ uint64) { aborted = append(aborted, channel) }).Build()
+				defer patch.UnPatch()
+				for _, failure := range []error{context.Canceled, nil} {
+					_, err := interceptor.DoAppend(t.Context(), msg, func(context.Context, message.MutableMessage) (message.MessageID, error) {
+						shared := interceptor.vchannelLocker.TryRLock(testVChannel)
+						if shared {
+							interceptor.vchannelLocker.RUnlock(testVChannel)
+						}
+						require.Equal(t, !exclusive, shared)
+						require.Empty(t, aborted, "transaction cleanup must follow durable append")
+						return walimplstest.NewTestMessageID(1), failure
+					})
+					require.ErrorIs(t, err, failure)
+					if exclusive && failure == nil {
+						require.Equal(t, []string{testVChannel}, aborted)
+					} else {
+						require.Empty(t, aborted)
+					}
+				}
+			})
+		}
+	}
 }

@@ -156,9 +156,11 @@ required View-level buffer dependencies before reporting an empty ready set.
 
 ## 5. Reconciliation and scheduling
 
-`Reconcile` is the single decision point for advancing a Segment resource. It
-compares every live binding against resolved dependencies and actual prepared
+`Reconcile` compares live bindings against resolved dependencies and prepared
 capabilities, then selects executable work or publishes completed bindings.
+Successful Transform catch-up can also publish an already prepared read under
+the resource lock after registering its failure callback. The Ready callback
+runs asynchronously.
 
 ### 5.1 Inputs and wakeups
 

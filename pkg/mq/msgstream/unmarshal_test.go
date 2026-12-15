@@ -27,7 +27,6 @@ import (
 )
 
 func Test_ProtoUnmarshalDispatcher(t *testing.T) {
-	msgPack := MsgPack{}
 	insertMsg := &InsertMsg{
 		BaseMsg: BaseMsg{
 			BeginTimestamp: 0,
@@ -50,21 +49,18 @@ func Test_ProtoUnmarshalDispatcher(t *testing.T) {
 			RowData:        []*commonpb.Blob{{}},
 		},
 	}
-	msgPack.Msgs = append(msgPack.Msgs, insertMsg)
 
 	factory := &ProtoUDFactory{}
 	unmarshalDispatcher := factory.NewUnmarshalDispatcher()
 
-	for _, v := range msgPack.Msgs {
-		headerMsg := commonpb.MsgHeader{}
-		payload, err := v.Marshal(v)
-		assert.NoError(t, err)
-		p, err := convertToByteArray(payload)
-		assert.NoError(t, err)
-		err = proto.Unmarshal(p, &headerMsg)
-		assert.NoError(t, err)
-		msg, err := unmarshalDispatcher.Unmarshal(p, headerMsg.Base.MsgType)
-		assert.NoError(t, err)
-		t.Log("msg type: ", msg.Type(), ", msg value: ", msg, "msg tag: ")
-	}
+	headerMsg := commonpb.MsgHeader{}
+	payload, err := insertMsg.Marshal(insertMsg)
+	assert.NoError(t, err)
+	p, err := convertToByteArray(payload)
+	assert.NoError(t, err)
+	err = proto.Unmarshal(p, &headerMsg)
+	assert.NoError(t, err)
+	msg, err := unmarshalDispatcher.Unmarshal(p, headerMsg.Base.MsgType)
+	assert.NoError(t, err)
+	t.Log("msg type: ", msg.Type(), ", msg value: ", msg, "msg tag: ")
 }
