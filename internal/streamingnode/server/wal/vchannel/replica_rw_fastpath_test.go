@@ -20,6 +20,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/moduleapi"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/replica"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/growingruntime"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/l0materializer"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/queryresource"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/vchannel/segment"
@@ -106,6 +107,8 @@ func TestReplicaWriterSteadyCapture(t *testing.T) {
 	detach := q.BindWriter(writer)
 	defer detach()
 	require.Nil(t, writer.Module("v1").queryTransformLogStream)
+	require.Nil(t, writer.queryTransformLogStream)
+	require.Positive(t, writer.replicaSummaryReader.TransformStats("v1", 24, 40).Bytes)
 	require.EqualValues(t, 40, writer.ObservedTimeTick())
 	writer.ObserveProgress(35)
 	require.EqualValues(t, 40, writer.ObservedTimeTick())
@@ -116,7 +119,7 @@ func TestReplicaWriterSteadyCapture(t *testing.T) {
 	require.EqualValues(t, 40, view.BaseGrowingTimeTick)
 	require.EqualValues(t, 40, view.BaseTransformTimeTick)
 	require.EqualValues(t, 24, view.DeleteReplayStartAfterTimeTick)
-	require.Same(t, writer.SummaryStream(), view.TransformLogStream)
+	require.IsType(t, &walsummary.Stream{}, view.TransformLogStream)
 	require.NotNil(t, view.CaptureQueryMetadata)
 	require.NotNil(t, view.CaptureReadSchema)
 	require.Len(t, view.SegmentSnapshot.Segments, 2)
@@ -157,6 +160,7 @@ func TestReplicaWriterSteadyCapture(t *testing.T) {
 	next := replicaTestMeta(3)
 	next.TransformStartAfterTimetick = 32
 	require.True(t, view.Capture(t.Context(), next, func(v walview.VChannelWALView) {
+		require.NotSame(t, view.TransformLogStream, v.TransformLogStream)
 		require.Len(t, v.SegmentSnapshot.Segments, 1)
 		require.Len(t, v.SegmentSnapshot.FlushedSegments, 2)
 		require.EqualValues(t, 32, v.DeleteReplayStartAfterTimeTick)
@@ -218,7 +222,7 @@ func TestReplicaWriterUnrecoverableSegment(t *testing.T) {
 		return q.capture(t.Context(), replicaTestMeta(2), func(v walview.VChannelWALView) { view = v })
 	}
 	require.NoError(t, capture())
-	require.Same(t, writer.SummaryStream(), view.TransformLogStream)
+	require.IsType(t, &walsummary.Stream{}, view.TransformLogStream)
 	require.Len(t, view.SegmentSnapshot.FlushedSegments, 1)
 	require.EqualValues(t, 2, view.SegmentSnapshot.FlushedSegments[0].SegmentID)
 	checkReads(0)
@@ -468,11 +472,101 @@ func TestReplicaWriterClosingAndVersionFloor(t *testing.T) {
 	checkReads(0)
 }
 
-func TestReplicaWriterDemotion(t *testing.T) {
+func replicaGrowingMeta(channel string) *streamingpb.VChannelMeta {
 	vc := restoreSchemaTestMeta()
+	vc.Vchannel = channel
 	schema := mock_segcore.GenTestCollectionSchema("rw-query", schemapb.DataType_Int64, false)
 	schema.Version = 1
 	vc.CollectionInfo.Schemas[1].Schema = schema
+	return vc
+}
+
+func registerReplicaGrowingManager(q *ReplicaQueries, channel string) *queryresource.Manager {
+	mgr := queryresource.NewManager(queryresource.Config{
+		Dispatcher: q.dispatch, Scheduler: nodescheduler.Get(), CaptureView: q.capture,
+		NewAssignmentCheck: q.newAssignmentCheck, RetryFailedPreparation: q.RetryFailedPreparation,
+		Builders: []queryresource.QueryRuntimeModuleBuilder{queryresource.NewGrowingRuntimeModuleBuilder(nil)},
+	})
+	q.active.Insert(channel, &queryChannel{resources: mgr, refs: make(map[qviews.QueryViewKey]*snview.AcquireResource)})
+	return mgr
+}
+
+func TestReplicaWriterSummaryIsolation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	q := NewReplicaQueries(ctx, "p", replica.NewBuffer(40), 40)
+	summary := newTestSummaryManager(t, &recordingVChannelScheduler{})
+	var finalized bool
+	observeSummaryDelete(t, summary, "v2", 39, &finalized)
+	segB := replicaTestSegment(2, 10, 0)
+	segB.Vchannel = "v2"
+	writer, err := NewPChannelRecoveryManager(PChannelManagerConfig{
+		PChannel: q.channel, QueryRetention: q, InitialObservedTimeTick: 40, SummaryManager: summary,
+		Runtime:       moduleapi.Runtime{Scheduler: &recordingVChannelScheduler{}},
+		VChannelMetas: map[string]*streamingpb.VChannelMeta{"v1": replicaGrowingMeta("v1"), "v2": replicaGrowingMeta("v2")},
+		Segments:      map[int64]*streamingpb.SegmentAssignmentMeta{1: replicaTestSegment(1, 10, 0), 2: segB},
+	})
+	require.NoError(t, err)
+	defer writer.Close()
+	defer q.BindWriter(writer)()
+	q.SetWriter(true)
+
+	// B has read its Delete but needs coverage through 40. Fail A while
+	// B's subscription is still waiting for the same writer to advance.
+	readingB := make(chan struct{})
+	var failA, replayedA atomic.Bool
+	failA.Store(true)
+	var read func(*walsummary.Manager, context.Context, string, uint64, uint64, walsummary.ReadLimits) (walsummary.TransformBatch, error)
+	patch := mockey.Mock((*walsummary.Manager).ReadTransform).Origin(&read).To(func(m *walsummary.Manager, ctx context.Context, vc string, after, through uint64, limits walsummary.ReadLimits) (walsummary.TransformBatch, error) {
+		if m == summary && vc == "v1" && failA.Load() {
+			return walsummary.TransformBatch{}, merr.ErrIoPermissionDenied
+		}
+		batch, err := read(m, ctx, vc, after, through, limits)
+		if m == summary && len(batch.Entries) > 0 {
+			switch vc {
+			case "v1":
+				replayedA.Store(batch.Entries[0].GetTimeTick() == 40)
+			case "v2":
+				close(readingB)
+			}
+		}
+		return batch, err
+	}).Build()
+	defer patch.UnPatch()
+	defer q.Close()
+	acquire := func(vc string) <-chan bool {
+		registerReplicaGrowingManager(q, vc)
+		meta := replicaTestMeta(1)
+		meta.Vchannel = vc
+		key := qviews.QueryViewKey{ShardID: qviews.NewShardIDFromQVMeta(meta), QueryViewVersion: qviews.FromProtoQueryViewVersion(meta.Version)}
+		ready := make(chan bool, 1)
+		q.Acquire(snview.AcquireResource{Key: key, Meta: meta, OnReady: func() { ready <- true }, OnUnrecoverable: func() { ready <- false }})
+		return ready
+	}
+	readyB := acquire("v2")
+	select {
+	case <-readingB:
+	case <-ctx.Done():
+		t.Fatal("v2 did not read its Delete")
+	}
+	var view walview.VChannelWALView
+	require.NoError(t, q.capture(ctx, replicaTestMeta(1), func(v walview.VChannelWALView) { view = v }))
+	runtime, err := growingruntime.SnapshotBuilder{}.NewRuntime()
+	require.NoError(t, err)
+	defer runtime.Close()
+	require.ErrorIs(t, runtime.Prepare(ctx, view), merr.ErrIoPermissionDenied)
+	require.ErrorIs(t, view.TransformLogStream.Error(), merr.ErrIoPermissionDenied)
+
+	observeSummaryDelete(t, summary, "v1", 40, &finalized)
+	expectReplicaAdmission(t, readyB, true)
+	failA.Store(false)
+	expectReplicaAdmission(t, acquire("v1"), true)
+	require.True(t, replayedA.Load(), "the rebuilt shard must read its Delete")
+	require.ErrorIs(t, view.TransformLogStream.Error(), merr.ErrIoPermissionDenied)
+}
+
+func TestReplicaWriterDemotion(t *testing.T) {
+	vc := replicaGrowingMeta("v1")
 	checkReads := mockReplicaCatalog(t, vc)
 	q := NewReplicaQueries(t.Context(), "p", replica.NewBuffer(30), 30)
 	defer q.Close()
@@ -480,12 +574,7 @@ func TestReplicaWriterDemotion(t *testing.T) {
 	writer := newReplicaWriter(t, q, vc, 30, summary, replicaTestSegment(1, 10, 0))
 	detach := q.BindWriter(writer)
 	q.SetWriter(true)
-	mgr := queryresource.NewManager(queryresource.Config{
-		Dispatcher: q.dispatch, Scheduler: nodescheduler.Get(), CaptureView: q.capture,
-		NewAssignmentCheck: q.newAssignmentCheck, RetryFailedPreparation: q.RetryFailedPreparation,
-		Builders: []queryresource.QueryRuntimeModuleBuilder{queryresource.NewGrowingRuntimeModuleBuilder(nil)},
-	})
-	q.active.Insert("v1", &queryChannel{resources: mgr, refs: make(map[qviews.QueryViewKey]*snview.AcquireResource)})
+	mgr := registerReplicaGrowingManager(q, "v1")
 	reading := make(chan struct{}, 1)
 	var read func(*walsummary.Manager, context.Context, string, uint64, uint64, walsummary.ReadLimits) (walsummary.TransformBatch, error)
 	patch := mockey.Mock((*walsummary.Manager).ReadTransform).Origin(&read).To(func(m *walsummary.Manager, ctx context.Context, vc string, after, through uint64, limits walsummary.ReadLimits) (walsummary.TransformBatch, error) {
@@ -508,11 +597,29 @@ func TestReplicaWriterDemotion(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("writer did not start bounded replay")
 	}
+	stream := writer.SummaryStream()
+	events := make(writerReplayEvents, 1)
+	opt := wal.TransformLogSubscriptionOption{VChannel: "v1", EndTimeTick: 30, Handler: events}
+	sub, err := stream.Subscribe(t.Context(), opt)
+	require.NoError(t, err)
+	defer sub.Close()
 	checkReads(0)
 	detach()
 	writer.Close()
 	q.SetWriter(false)
-	require.ErrorIs(t, writer.SummaryStream().Error(), context.Canceled)
+	select {
+	case _, open := <-events:
+		require.False(t, open)
+	case <-time.After(5 * time.Second):
+		t.Fatal("demotion did not cancel the active replay")
+	}
+	require.ErrorIs(t, stream.Error(), context.Canceled)
+	require.Nil(t, writer.replicaSummaryReader.reader)
+	_, err = writer.replicaSummaryReader.ReadTransform(t.Context(), "v1", 0, 30, walsummary.ReadLimits{})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, writer.replicaSummaryReader.TransformStats("v1", 0, 30))
+	_, err = writer.SummaryStream().Subscribe(t.Context(), opt)
+	require.ErrorIs(t, err, context.Canceled)
 	expectReplicaAdmission(t, ready, true)
 	checkReads(1)
 	runtime, ok := mgr.QueryRuntime(key)
@@ -520,7 +627,10 @@ func TestReplicaWriterDemotion(t *testing.T) {
 	next := newReplicaWriter(t, q, vc, 30, walsummary.NewManager(walsummary.ManagerConfig{}))
 	detach = q.BindWriter(next)
 	q.SetWriter(true)
-	require.NoError(t, q.capture(t.Context(), meta, func(v walview.VChannelWALView) { require.Same(t, next.SummaryStream(), v.TransformLogStream) }))
+	require.NoError(t, q.capture(t.Context(), meta, func(v walview.VChannelWALView) {
+		require.IsType(t, &walsummary.Stream{}, v.TransformLogStream)
+		require.NoError(t, v.TransformLogStream.Error())
+	}))
 	checkReads(1)
 	detach()
 	next.Close()

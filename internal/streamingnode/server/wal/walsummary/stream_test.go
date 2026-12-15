@@ -3,8 +3,10 @@ package walsummary
 import (
 	"context"
 	"fmt"
+	"io"
 	"math"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -59,6 +61,38 @@ func TestQueryStreamWaitsForBoundedCoverage(t *testing.T) {
 		t.Fatal("subscription closed shared stream")
 	default:
 	}
+}
+
+func TestQueryStreamParentLifetime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		parent, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		manager := NewManager(ManagerConfig{})
+		manager.InitLastAcked(10)
+		completed := NewStreamWithContext(parent, manager)
+		handler := newRecordingTransformHandler()
+		_, err := completed.Subscribe(t.Context(), wal.TransformLogSubscriptionOption{VChannel: "v1", StartAfterTimeTick: 11, EndTimeTick: 10, Handler: handler})
+		require.ErrorIs(t, err, wal.ErrTransformLogInvalidReadOption)
+		sub, err := completed.Subscribe(t.Context(), wal.TransformLogSubscriptionOption{VChannel: "v1", EndTimeTick: 10, Handler: handler})
+		require.NoError(t, err)
+		<-handler.done
+		require.NoError(t, sub.Close())
+
+		active := NewStreamWithContext(parent, manager)
+		waiting := newRecordingTransformHandler()
+		sub, err = active.Subscribe(t.Context(), wal.TransformLogSubscriptionOption{VChannel: "v2", EndTimeTick: 20, Handler: waiting})
+		require.NoError(t, err)
+		synctest.Wait()
+		cancel(io.ErrUnexpectedEOF)
+		synctest.Wait()
+		require.ErrorIs(t, active.Error(), io.ErrUnexpectedEOF)
+		require.NoError(t, sub.Close())
+
+		// The completed capture detached its callback without Stream.Close.
+		require.NoError(t, completed.Error())
+		_, err = completed.Subscribe(t.Context(), wal.TransformLogSubscriptionOption{VChannel: "v1", Handler: newRecordingTransformHandler()})
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	})
 }
 
 func TestQueryStreamStartsAtRetainedBoundary(t *testing.T) {

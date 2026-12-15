@@ -59,11 +59,59 @@ type PChannelManagerConfig struct {
 	L0MaterializeBytes uint64
 }
 
+// closeableSummaryReader lets captures outlive the writer without retaining
+// the writer's summary cache and recovery state after demotion.
+type closeableSummaryReader struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	mu     sync.RWMutex
+	reader walsummary.TransformReader
+}
+
+func newCloseableSummaryReader(reader walsummary.TransformReader) *closeableSummaryReader {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &closeableSummaryReader{ctx: ctx, cancel: cancel, reader: reader}
+}
+
+// Never hold the lock across storage I/O. Close must be able to cancel reads.
+func (c *closeableSummaryReader) currentReader() walsummary.TransformReader {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.ctx.Err() != nil {
+		return nil
+	}
+	return c.reader
+}
+
+func (c *closeableSummaryReader) ReadTransform(ctx context.Context, vc string, after, through uint64, limits walsummary.ReadLimits) (walsummary.TransformBatch, error) {
+	reader := c.currentReader()
+	if reader == nil {
+		return walsummary.TransformBatch{}, context.Canceled
+	}
+	return reader.ReadTransform(ctx, vc, after, through, limits)
+}
+
+func (c *closeableSummaryReader) TransformStats(vc string, after, through uint64) walsummary.TransformStats {
+	reader := c.currentReader()
+	if reader == nil {
+		return walsummary.TransformStats{}
+	}
+	return reader.TransformStats(vc, after, through)
+}
+
+func (c *closeableSummaryReader) Close() {
+	c.cancel()
+	c.mu.Lock()
+	c.reader = nil
+	c.mu.Unlock()
+}
+
 // PChannelRecoveryManager owns all vchannel recovery modules on one pchannel.
 type PChannelRecoveryManager struct {
 	observedTimeTick        atomic.Uint64
 	queryDispatcher         *queryresource.Dispatcher
 	queryTransformLogStream *walsummary.Stream
+	replicaSummaryReader    *closeableSummaryReader
 
 	pchannel string
 	modules  *typeutil.ConcurrentMap[string, *VChannelRecoveryModule]
@@ -95,9 +143,10 @@ func NewPChannelRecoveryManager(config PChannelManagerConfig) (*PChannelRecovery
 	manager.observedTimeTick.Store(config.InitialObservedTimeTick)
 	if config.QueryRetention == nil {
 		manager.queryDispatcher = queryresource.NewConfiguredDispatcher()
-	}
-	if config.SummaryManager != nil || config.QueryRetention == nil {
 		manager.queryTransformLogStream = walsummary.NewStream(config.SummaryManager)
+	}
+	if config.SummaryManager != nil {
+		manager.replicaSummaryReader = newCloseableSummaryReader(config.SummaryManager)
 	}
 	for _, vchannel := range manager.initialVChannels(config) {
 		module, err := manager.newModule(vchannel)
@@ -151,12 +200,14 @@ func (m *PChannelRecoveryManager) releaseInitialState() {
 	m.segmentsByVChannel = nil
 }
 
-// SummaryStream is borrowed by replica captures until the writer detaches.
+// SummaryStream isolates replay errors per capture while sharing the writer's
+// reader and cancellation signal across all shards.
 func (m *PChannelRecoveryManager) SummaryStream() wal.TransformLogStream {
-	if m.queryTransformLogStream == nil || m.config.SummaryManager == nil {
+	r := m.replicaSummaryReader
+	if r == nil {
 		return nil
 	}
-	return m.queryTransformLogStream
+	return walsummary.NewStreamWithContext(r.ctx, r)
 }
 
 func (m *PChannelRecoveryManager) ObservedTimeTick() uint64 {
@@ -326,6 +377,9 @@ func (m *PChannelRecoveryManager) Start() {
 
 func (m *PChannelRecoveryManager) Close() {
 	m.closeOnce.Do(func() {
+		if m.replicaSummaryReader != nil {
+			m.replicaSummaryReader.Close()
+		}
 		if m.queryDispatcher != nil {
 			m.modules.Range(func(_ string, module *VChannelRecoveryModule) bool { module.CloseQueryResources(); return true })
 			m.queryDispatcher.Close()

@@ -13,8 +13,8 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 )
 
-// Writer recovery can be bound before write admission opens. The reader and
-// its event queue survive detachment, but the borrowed Summary stream closes.
+// Writer recovery can be bound before write admission opens. Query resources
+// survive detachment, but writer shutdown cancels active summary replays.
 func (q *ReplicaQueries) writerRecovery() *PChannelRecoveryManager {
 	q.mu.Lock()
 	defer q.mu.Unlock()
