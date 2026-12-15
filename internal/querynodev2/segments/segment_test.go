@@ -287,7 +287,7 @@ func TestCompactLoadInfoForRuntimeCachesResourceUsage(t *testing.T) {
 			},
 		},
 		JsonKeyStatsLogs: map[int64]*datapb.JsonKeyStats{
-			101: {FieldID: 101, MemorySize: 100},
+			101: {FieldID: 101, JsonKeyStatsDataFormat: common.JSONStatsDataFormatVersion, MemorySize: 100},
 		},
 		TextStatsLogs: map[int64]*datapb.TextIndexStats{
 			101: {FieldID: 101, MemorySize: 200},
