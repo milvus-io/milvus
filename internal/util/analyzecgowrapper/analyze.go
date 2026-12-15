@@ -32,17 +32,26 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	_ "github.com/milvus-io/milvus/internal/util/cgo"
+	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/indexcgopb"
+	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
 
 type CodecAnalyze interface {
 	Delete() error
 	GetResult(size int) (string, int64, []string, []int64, error)
+	// GetClusterInitResult returns (centroidsFP32 [numCentroids*dim], groupOffsets [numCentroids], dim, error)
+	// produced by a single-CGO ClusterStatsInit run (AnalyzeInfo.max_normal_groups > 0).
+	// When no valid non-null/non-zero vectors exist in the input sample, returns (nil, nil, dim, nil).
+	GetClusterInitResult() ([]float32, []int32, int64, error)
 }
 
 func Analyze(ctx context.Context, analyzeInfo *clusteringpb.AnalyzeInfo, pluginContext *indexcgopb.StoragePluginContext) (CodecAnalyze, error) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	analyzeInfoBlob, err := proto.Marshal(analyzeInfo)
 	if err != nil {
 		mlog.Warn(ctx, "marshal analyzeInfo failed",
@@ -53,8 +62,6 @@ func Analyze(ctx context.Context, analyzeInfo *clusteringpb.AnalyzeInfo, pluginC
 
 	var pluginContextPtr *C.CPluginContext
 	if pluginContext != nil {
-		// Analyze is synchronous; C++ copies the key before this function
-		// returns and retains only the encryption-zone and collection IDs.
 		key := C.CString(pluginContext.GetEncryptionKey())
 		defer C.free(unsafe.Pointer(key))
 		cPluginContext := C.CPluginContext{
@@ -66,8 +73,22 @@ func Analyze(ctx context.Context, analyzeInfo *clusteringpb.AnalyzeInfo, pluginC
 	}
 
 	var analyzePtr C.CAnalyze
-	status := C.Analyze(&analyzePtr, (*C.uint8_t)(unsafe.Pointer(&analyzeInfoBlob[0])), (C.uint64_t)(len(analyzeInfoBlob)), pluginContextPtr)
-	if err := HandleCStatus(&status, "failed to analyze task"); err != nil {
+	data := (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(analyzeInfoBlob)))
+	size := C.uint64_t(len(analyzeInfoBlob))
+	guard := segcore.NewCancellationGuard(ctx)
+	defer guard.Close()
+	status := C.AnalyzeWithCancellation(&analyzePtr, data, size, pluginContextPtr, guard.Source())
+	err = HandleCStatus(&status, "failed to analyze task")
+	if ctx.Err() != nil {
+		if analyzePtr != nil {
+			handle := &CgoAnalyze{analyzePtr: analyzePtr}
+			if closeErr := handle.Delete(); closeErr != nil {
+				mlog.Warn(ctx, "failed to release canceled Analyze result", mlog.Err(closeErr))
+			}
+		}
+		return nil, ctx.Err()
+	}
+	if err != nil {
 		return nil, err
 	}
 
@@ -99,31 +120,30 @@ func (ca *CgoAnalyze) Delete() error {
 		status = C.DeleteAnalyze(ca.analyzePtr)
 	}
 	ca.close = true
+	runtime.SetFinalizer(ca, nil)
 	return HandleCStatus(&status, "failed to delete analyze")
 }
 
 func (ca *CgoAnalyze) GetResult(size int) (string, int64, []string, []int64, error) {
 	cOffsetMappingFilesPath := make([]unsafe.Pointer, size)
 	cOffsetMappingFilesSize := make([]C.int64_t, size)
-	// Out-parameters only: GetAnalyzeResultMeta overwrites this with a pointer
-	// into C++-owned memory (the KmeansClustering object's result meta, valid
-	// until DeleteAnalyze), which Go must not free. Starting from nil rather
-	// than C.CString("") avoids allocating a value that is never read, and
-	// removes the trap in the previous `defer C.free(cCentroidsFilePath)`:
-	// deferred arguments are evaluated at the defer statement, so it freed the
-	// initial empty-string allocation rather than whatever C++ wrote back —
-	// correct only by accident, and it would become a free of C++ memory the
-	// moment someone "fixed" it to evaluate late.
 	var cCentroidsFilePath *C.char
 	cCentroidsFileSize := C.int64_t(0)
+
+	var pathsPtr unsafe.Pointer
+	var sizesPtr *C.int64_t
+	if size > 0 {
+		pathsPtr = unsafe.Pointer(&cOffsetMappingFilesPath[0])
+		sizesPtr = &cOffsetMappingFilesSize[0]
+	}
 
 	status := C.GetAnalyzeResultMeta(ca.analyzePtr,
 		&cCentroidsFilePath,
 		&cCentroidsFileSize,
-		unsafe.Pointer(&cOffsetMappingFilesPath[0]),
-		&cOffsetMappingFilesSize[0],
+		pathsPtr,
+		sizesPtr,
 	)
-	if err := HandleCStatus(&status, "failed to delete analyze"); err != nil {
+	if err := HandleCStatus(&status, "failed to get analyze result meta"); err != nil {
 		return "", 0, nil, nil, err
 	}
 	offsetMappingFilesPath := make([]string, size)
@@ -137,4 +157,32 @@ func (ca *CgoAnalyze) GetResult(size int) (string, int64, []string, []int64, err
 	}
 
 	return centroidsFilePath, centroidsFileSize, offsetMappingFilesPath, offsetMappingFilesSize, nil
+}
+
+func (ca *CgoAnalyze) GetClusterInitResult() ([]float32, []int32, int64, error) {
+	if ca == nil || ca.close || ca.analyzePtr == nil {
+		return nil, nil, 0, merr.WrapErrServiceInternalMsg("Analyze handle is closed")
+	}
+	var cNumCentroids C.int64_t
+	var cDim C.int64_t
+	var cCentroids *C.float
+	var cGroupOffsets *C.int32_t
+	status := C.GetAnalyzeClusterInitResult(ca.analyzePtr, &cNumCentroids, &cDim, &cCentroids, &cGroupOffsets)
+	if err := HandleCStatus(&status, "read Analyze cluster init result"); err != nil {
+		return nil, nil, 0, err
+	}
+	numK := int64(cNumCentroids)
+	dim := int64(cDim)
+	if numK <= 0 {
+		return nil, nil, dim, nil
+	}
+	if dim <= 0 || cCentroids == nil || cGroupOffsets == nil {
+		return nil, nil, 0, merr.WrapErrDataIntegrityMsg("invalid native Analyze cluster init buffers")
+	}
+	totalFloats := int(numK * dim)
+	centroids := make([]float32, totalFloats)
+	copy(centroids, unsafe.Slice((*float32)(unsafe.Pointer(cCentroids)), totalFloats))
+	groupOffsets := make([]int32, int(numK))
+	copy(groupOffsets, unsafe.Slice((*int32)(unsafe.Pointer(cGroupOffsets)), int(numK)))
+	return centroids, groupOffsets, dim, nil
 }
