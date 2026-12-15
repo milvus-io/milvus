@@ -256,11 +256,12 @@ func (it *indexBuildTask) dropAndResetTaskOnWorker(cluster session.Cluster, reas
 
 // indexBuildPreparation captures a live target and the inputs for a physical build.
 type indexBuildPreparation struct {
-	segment     *meta.SegmentInfo
-	segIndex    *model.SegmentIndex
-	indexParams []*commonpb.KeyValuePair
-	indexType   string
-	jsonFlat    bool
+	segment          *meta.SegmentInfo
+	segIndex         *model.SegmentIndex
+	indexParams      []*commonpb.KeyValuePair
+	indexType        string
+	jsonFlat         bool
+	minEffectiveRows int64
 }
 
 // CanCompleteOnCoordinator uses cached metadata only. Schema lookup, request
@@ -297,7 +298,7 @@ func (it *indexBuildTask) CanCompleteOnCoordinator() bool {
 		if typeutil.IsVectorArrayType(field.GetDataType()) {
 			return false
 		}
-		rows := effectiveIndexRows(segment, segIndex.NumRows, field, collection.Schema)
+		rows, _ := effectiveIndexRows(segment, segIndex.NumRows, field, collection.Schema)
 		return rows < Params.DataCoordCfg.MinSegmentNumRowsToEnableIndex.GetAsInt64()
 	}
 	return false
@@ -318,20 +319,21 @@ func (it *indexBuildTask) CompleteOnCoordinator(ctx context.Context, cluster ses
 	}
 }
 
-// effectiveIndexRows applies the same nullable-vector rule during cached
-// classification and worker preparation. A missing NullCounts entry on an
-// internally flushed segment means the field was added after this segment was
-// flushed, so every row reads as null. External segments have no flush-time
-// null counts.
-func effectiveIndexRows(segment *meta.SegmentInfo, rows int64, field *schemapb.FieldSchema, schema *schemapb.CollectionSchema) int64 {
+// effectiveIndexRows returns the row count used for local admission. When an
+// ordinary nullable vector lacks statistics, the segment rows are an upper
+// bound. The worker must count the decoded vectors if the bound passes.
+func effectiveIndexRows(segment *meta.SegmentInfo, rows int64, field *schemapb.FieldSchema, schema *schemapb.CollectionSchema) (rowCount int64, checkOnWorker bool) {
 	if !field.GetNullable() || !typeutil.IsVectorType(field.GetDataType()) || typeutil.IsExternalCollection(schema) {
-		return rows
+		return rows, false
 	}
 	nullCount, exists := segment.EnsureStats().GetNullCounts()[field.GetFieldID()]
 	if !exists {
-		return 0
+		if typeutil.IsVectorArrayType(field.GetDataType()) {
+			return 0, false
+		}
+		return rows, true
 	}
-	return rows - nullCount
+	return rows - nullCount, false
 }
 
 // prepareForWorker is shared with dispatch so target liveness and nullable /
@@ -368,6 +370,7 @@ func (it *indexBuildTask) prepareForWorker(ctx context.Context) *indexBuildPrepa
 	indexParams := it.indexMeta.GetIndexParams(segIndex.CollectionID, segIndex.IndexID)
 	indexType := meta.GetIndexType(indexParams)
 	effectiveRows := segIndex.NumRows
+	var checkRowsOnWorker bool
 	estimatedVectorArrayVectors := int64(0)
 	isVectorArrayIndex := false
 	isEmbeddingListIndex := false
@@ -380,7 +383,7 @@ func (it *indexBuildTask) prepareForWorker(ctx context.Context) *indexBuildPrepa
 		}
 		for _, f := range typeutil.GetAllFieldSchemas(collectionInfo.Schema) {
 			if f.FieldID == fieldID {
-				effectiveRows = effectiveIndexRows(segment, segIndex.NumRows, f, collectionInfo.Schema)
+				effectiveRows, checkRowsOnWorker = effectiveIndexRows(segment, segIndex.NumRows, f, collectionInfo.Schema)
 				isVectorArrayIndex = typeutil.IsVectorArrayType(f.GetDataType())
 				isEmbeddingListIndex = isVectorArrayIndex && isEmbeddingListMetric(indexParams)
 				validElements, exact := exactVectorArrayValidElementCount(segment, f)
@@ -463,7 +466,11 @@ func (it *indexBuildTask) prepareForWorker(ctx context.Context) *indexBuildPrepa
 		return nil
 	}
 
-	return &indexBuildPreparation{segment: segment, segIndex: segIndex, indexParams: indexParams, indexType: indexType}
+	prepared := &indexBuildPreparation{segment: segment, segIndex: segIndex, indexParams: indexParams, indexType: indexType}
+	if checkRowsOnWorker && minRowsToBuildIndex > 0 {
+		prepared.minEffectiveRows = minRowsToBuildIndex
+	}
+	return prepared
 }
 
 func (it *indexBuildTask) CreateTaskOnWorker(nodeID int64, cluster session.Cluster, resource taskcommon.Resource) {
@@ -486,6 +493,8 @@ func (it *indexBuildTask) CreateTaskOnWorker(nodeID int64, cluster session.Clust
 		log.Warn(ctx, "failed to prepare job request", mlog.Err(err))
 		return
 	}
+
+	req.MinEffectiveRows = prepared.minEffectiveRows
 
 	// Update task version
 	if err := it.UpdateTaskVersion(nodeID); err != nil {

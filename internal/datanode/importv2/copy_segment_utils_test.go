@@ -27,14 +27,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apache/arrow/go/v17/arrow/array"
+	"github.com/apache/arrow/go/v17/arrow/memory"
 	"github.com/bytedance/mockey"
 	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	snapshotstorage "github.com/milvus-io/milvus/internal/snapshotio/storage"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/storagecommon"
 	"github.com/milvus-io/milvus/internal/storagev2/packed"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/objectstorage"
 	objectstore "github.com/milvus-io/milvus/pkg/v3/objectstorage/store"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -43,6 +49,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/taskcommon"
 	"github.com/milvus-io/milvus/pkg/v3/util/conc"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/metautil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
@@ -57,6 +64,19 @@ func newCopySegmentStoreMock(
 	copyFn func(context.Context, string, string, string, string) error,
 ) objectstore.ObjectStore {
 	t.Helper()
+	return newCopySegmentSizedStoreMock(t, func(ctx context.Context, srcBucket, srcObject, dstBucket, dstObject string) (int64, error) {
+		if copyFn == nil {
+			return 0, nil
+		}
+		return 0, copyFn(ctx, srcBucket, srcObject, dstBucket, dstObject)
+	})
+}
+
+func newCopySegmentSizedStoreMock(
+	t *testing.T,
+	copyFn func(context.Context, string, string, string, string) (int64, error),
+) objectstore.ObjectStore {
+	t.Helper()
 	target := &copySegmentStoreTarget{}
 	mockCopy := mockey.Mock((*copySegmentStoreTarget).Copy).To(
 		func(ctx context.Context, req objectstore.CopyRequest) (int64, error) {
@@ -67,7 +87,7 @@ func newCopySegmentStoreMock(
 			if copyFn == nil {
 				return 0, nil
 			}
-			return 0, copyFn(ctx, srcBucket, srcObject, dstBucket, dstObject)
+			return copyFn(ctx, srcBucket, srcObject, dstBucket, dstObject)
 		},
 	).Build()
 	t.Cleanup(func() { mockCopy.UnPatch() })
@@ -105,7 +125,7 @@ func TestCopyObjectWithTimeout(t *testing.T) {
 				}
 				return 0, merr.Wrap(&objectstore.CopySizeError{Err: merr.ErrIoPermissionDenied}, "target stat")
 			}).Build().UnPatch()
-			files, err := copySegmentFiles(ctx, make(chan struct{}, 1),
+			files, _, err := copySegmentFilesWithSizes(ctx, make(chan struct{}, 1),
 				[]snapshotstorage.FileCopy{{SourcePath: "src", DestinationPath: "dst"}},
 				target, "source", "target", nil)
 			if canceled {
@@ -3431,4 +3451,392 @@ func TestCopySegmentExternalPinnedManifest(t *testing.T) {
 	content, err := cm.Read(ctx, targetStat)
 	require.NoError(t, err)
 	require.Equal(t, "owned-stats", string(content))
+	assert.Nil(t, result.GetStats(), "external collection copies must not synthesize native V3 stats")
+}
+
+func TestBuildCopiedV3SegmentStats(t *testing.T) {
+	t.Run("nil or empty manifest returns nil", func(t *testing.T) {
+		assert.Nil(t, buildCopiedV3SegmentStats(nil, nil))
+		assert.Nil(t, buildCopiedV3SegmentStats(&snapshotformat.NativeManifestFiles{}, nil))
+	})
+
+	t.Run("builds complete physical stats from manifest and copied sizes", func(t *testing.T) {
+		manifest := &snapshotformat.NativeManifestFiles{
+			ColumnFiles: []string{"base/_data/0", "base/_data/1", "base/_data/2"},
+			DeltaFiles:  []string{"base/_delta/d1", "base/_delta/d2"},
+			ColumnGroups: []snapshotformat.NativeColumnGroupInfo{
+				{FieldIDs: []int64{0, 1, 100}, Format: "parquet", Files: []string{"base/_data/0"}},
+				{FieldIDs: []int64{101}, Format: "vortex", Files: []string{"base/_data/1", "base/_data/2"}},
+			},
+			DeltaNumRows:  1020,
+			StatsBlobSize: 5120,
+		}
+		sizes := map[string]int64{
+			"base/_data/0":   1000,
+			"base/_data/1":   2000,
+			"base/_data/2":   3000,
+			"base/_delta/d1": 400,
+			"base/_delta/d2": 600,
+		}
+		got := buildCopiedV3SegmentStats(manifest, sizes)
+		require.NotNil(t, got)
+		assert.Equal(t, int64(3), got.GetInsertBinlogCount())
+		assert.Equal(t, int64(6000), got.GetInsertBinlogSize())
+		assert.Equal(t, int64(5120), got.GetStatsBinlogSize())
+		assert.Equal(t, int64(2), got.GetDeltaBinlogCount())
+		assert.Equal(t, int64(1020), got.GetDeleteNumRows())
+		assert.Equal(t, int64(1000), got.GetDeltaBinlogSize())
+		assert.Equal(t, []string{"parquet", "vortex"}, got.GetFormats())
+		require.Len(t, got.GetLoadResource().GetColumnGroups(), 2)
+		assert.Equal(t, []int64{0, 1, 100}, got.GetLoadResource().GetColumnGroups()[0].GetFieldIds())
+		assert.Equal(t, int64(1000), got.GetLoadResource().GetColumnGroups()[0].GetMemorySize())
+		assert.Equal(t, []int64{101}, got.GetLoadResource().GetColumnGroups()[1].GetFieldIds())
+		assert.Equal(t, int64(5000), got.GetLoadResource().GetColumnGroups()[1].GetMemorySize())
+	})
+
+	t.Run("missing copied byte size omits InsertBinlogSize and LoadResource while preserving counts and deletes", func(t *testing.T) {
+		manifest := &snapshotformat.NativeManifestFiles{
+			ColumnFiles: []string{"base/_data/0", "base/_data/1"},
+			DeltaFiles:  []string{"base/_delta/d1"},
+			ColumnGroups: []snapshotformat.NativeColumnGroupInfo{
+				{FieldIDs: []int64{100}, Format: "parquet", Files: []string{"base/_data/0"}},
+				{FieldIDs: []int64{101}, Format: "parquet", Files: []string{"base/_data/1"}},
+			},
+			DeltaNumRows:  42,
+			StatsBlobSize: 256,
+		}
+		got := buildCopiedV3SegmentStats(manifest, map[string]int64{"base/_data/0": 1000})
+		require.NotNil(t, got)
+		assert.Equal(t, int64(2), got.GetInsertBinlogCount())
+		assert.Zero(t, got.GetInsertBinlogSize())
+		assert.Nil(t, got.GetLoadResource())
+		assert.Equal(t, int64(42), got.GetDeleteNumRows())
+		assert.Equal(t, int64(256), got.GetStatsBinlogSize())
+		assert.Equal(t, []string{"parquet"}, got.GetFormats())
+	})
+}
+
+func TestCopySegmentAndIndexFiles_V3ManifestStats(t *testing.T) {
+	paramtable.Init()
+	ctx := context.Background()
+	root := t.TempDir()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: root}
+	base := path.Join(root, "insert_log/100/10/1")
+
+	data0 := path.Join(base, "_data/0.parquet")
+	data1 := path.Join(base, "_data/1.parquet")
+	delta0 := path.Join(base, "_delta/0.parquet")
+	delta1 := path.Join(base, "_delta/1.parquet")
+	bloom := path.Join(base, "_stats/bloom_filter.100/bf")
+	bm25 := path.Join(base, "_stats/bm25.102/bm25")
+	textIdx := path.Join(base, "_stats/text_index.102/txt")
+
+	payloads := map[string][]byte{
+		data0:   make([]byte, 1200),
+		data1:   make([]byte, 3800),
+		delta0:  make([]byte, 700),
+		delta1:  make([]byte, 300),
+		bloom:   []byte("bloom-bytes"),
+		bm25:    []byte("bm25-bytes"),
+		textIdx: []byte("text-index-bytes"),
+	}
+	for p, b := range payloads {
+		require.NoError(t, cm.Write(ctx, p, b))
+	}
+
+	manifest, err := packed.CommitManifestUpdates(base, 0, cfg, &packed.ManifestUpdates{
+		ColumnGroups: []packed.ColumnGroupEntry{
+			{Columns: []string{"100", "0"}, Format: "parquet", Files: []packed.ColumnGroupFileEntry{{Path: data0, EndIndex: 500}}},
+			{Columns: []string{"101"}, Format: "parquet", Files: []packed.ColumnGroupFileEntry{{Path: data1, EndIndex: 500}}},
+		},
+		DeltaLogs: []packed.DeltaLogEntry{
+			{Path: delta0, NumEntries: 1000},
+			{Path: delta1, NumEntries: 20},
+		},
+		Stats: []packed.StatEntry{
+			{Key: "bloom_filter.100", Files: []string{bloom}, Metadata: map[string]string{"memory_size": "4096"}},
+			{Key: "bm25.102", Files: []string{bm25}, Metadata: map[string]string{"memory_size": "1024"}},
+			{Key: "text_index.102", Files: []string{textIdx}, Metadata: map[string]string{"memory_size": "99999"}},
+		},
+	})
+	require.NoError(t, err)
+
+	targetStore := newCopySegmentSizedStoreMock(t, func(ctx context.Context, _, src, _, dst string) (int64, error) {
+		data, err := cm.Read(ctx, src)
+		if err != nil {
+			return 0, err
+		}
+		if err := cm.Write(ctx, dst, data); err != nil {
+			return 0, err
+		}
+		return int64(len(data)), nil
+	})
+
+	source := &datapb.CopySegmentSource{
+		CollectionId:   100,
+		PartitionId:    10,
+		SegmentId:      1,
+		StorageVersion: storage.StorageV3,
+		ManifestPath:   manifest,
+		SourceRootPath: root,
+		NumOfRows:      500,
+	}
+	target := &datapb.CopySegmentTarget{
+		CollectionId:   200,
+		PartitionId:    20,
+		SegmentId:      2,
+		TargetRootPath: root,
+	}
+
+	result, _, err := CopySegmentAndIndexFiles(ctx, make(chan struct{}, 2), cm, cfg, targetStore, "", "", source, target, nil)
+	require.NoError(t, err)
+	require.NotNil(t, result.GetStats())
+	assert.Equal(t, int64(2), result.GetStats().GetInsertBinlogCount())
+	assert.Equal(t, int64(1200+3800), result.GetStats().GetInsertBinlogSize())
+	assert.Equal(t, int64(4096+1024), result.GetStats().GetStatsBinlogSize(), "text_index metadata must be excluded from StatsBinlogSize")
+	assert.Equal(t, int64(1020), result.GetStats().GetDeleteNumRows())
+	assert.Equal(t, int64(2), result.GetStats().GetDeltaBinlogCount())
+	assert.Equal(t, int64(700+300), result.GetStats().GetDeltaBinlogSize())
+	assert.Equal(t, []string{"parquet"}, result.GetStats().GetFormats())
+	require.Len(t, result.GetStats().GetLoadResource().GetColumnGroups(), 2)
+	assert.Equal(t, []int64{0, 100}, result.GetStats().GetLoadResource().GetColumnGroups()[0].GetFieldIds())
+	assert.Equal(t, int64(1200), result.GetStats().GetLoadResource().GetColumnGroups()[0].GetMemorySize())
+	assert.Equal(t, []int64{101}, result.GetStats().GetLoadResource().GetColumnGroups()[1].GetFieldIds())
+	assert.Equal(t, int64(3800), result.GetStats().GetLoadResource().GetColumnGroups()[1].GetMemorySize())
+}
+
+func TestCompleteSegmentCopy_V3RecomputeStatsFromCopiedData(t *testing.T) {
+	paramtable.Init()
+	ctx := context.Background()
+	root := t.TempDir()
+	cm := storage.NewLocalChunkManager(objectstorage.RootPath(root))
+	cfg := &indexpb.StorageConfig{StorageType: "local", RootPath: root}
+
+	const (
+		srcCollID = int64(100)
+		srcPartID = int64(10)
+		srcSegID  = int64(1)
+		dstCollID = int64(200)
+		dstPartID = int64(20)
+		dstSegID  = int64(2)
+		rows      = 60
+	)
+
+	evolvedSchema := &schemapb.CollectionSchema{
+		Name: "v3_copy_recompute",
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: common.RowIDField, Name: common.RowIDFieldName, DataType: schemapb.DataType_Int64},
+			{FieldID: common.TimeStampField, Name: common.TimeStampFieldName, DataType: schemapb.DataType_Int64},
+			{FieldID: 100, Name: "pk", DataType: schemapb.DataType_Int64, IsPrimaryKey: true},
+			{
+				FieldID: 101, Name: "vec8", DataType: schemapb.DataType_FloatVector,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "8"}},
+			},
+			{
+				FieldID: 102, Name: "opt_vec128", DataType: schemapb.DataType_FloatVector, Nullable: true,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "128"}},
+			},
+			{
+				FieldID: 103, Name: "unmaterialized_opt", DataType: schemapb.DataType_FloatVector, Nullable: true,
+				TypeParams: []*commonpb.KeyValuePair{{Key: common.DimKey, Value: "64"}},
+			},
+		},
+	}
+
+	materializedSchema := &schemapb.CollectionSchema{
+		Name:   evolvedSchema.Name,
+		Fields: evolvedSchema.Fields[:5],
+	}
+	arrowSchema, err := storage.ConvertToArrowSchema(materializedSchema, true)
+	require.NoError(t, err)
+	rb := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
+	defer rb.Release()
+	vec8Buf := make([]byte, 8*4)
+	vec128Buf := make([]byte, 128*4)
+	for i := 0; i < rows; i++ {
+		rb.Field(0).(*array.Int64Builder).Append(int64(1000 + i))
+		rb.Field(1).(*array.Int64Builder).Append(int64(500 + i*10))
+		rb.Field(2).(*array.Int64Builder).Append(int64(i + 1))
+		rb.Field(3).(*array.FixedSizeBinaryBuilder).Append(vec8Buf)
+		if i%3 == 0 { // 20 nulls out of 60 rows
+			rb.Field(4).(*array.BinaryBuilder).AppendNull()
+		} else {
+			rb.Field(4).(*array.BinaryBuilder).Append(vec128Buf)
+		}
+	}
+	arrowRec := rb.NewRecord()
+	defer arrowRec.Release()
+
+	srcBase := path.Join(root, "insert_log/100/10/1")
+	writer, err := packed.NewFFIPackedWriter(
+		srcBase,
+		arrowSchema,
+		[]storagecommon.ColumnGroup{
+			{GroupID: 0, Columns: []int{0, 1, 2}, Fields: []int64{common.RowIDField, common.TimeStampField, 100}},
+			{GroupID: 101, Columns: []int{3}, Fields: []int64{101}},
+			{GroupID: 102, Columns: []int{4}, Fields: []int64{102}},
+		},
+		cfg,
+		nil,
+	)
+	require.NoError(t, err)
+	require.NoError(t, writer.WriteRecordBatch(arrowRec))
+	cgs, err := writer.Close()
+	require.NoError(t, err)
+	defer cgs.Destroy()
+
+	deltaPath := metautil.BuildDeltaLogPathV3(srcBase, 7001)
+	deltaWriter, err := storage.NewDeltalogWriter(
+		ctx, srcCollID, srcPartID, srcSegID, 7001, schemapb.DataType_Int64, deltaPath,
+		storage.WithVersion(storage.StorageV2),
+		storage.WithStorageConfig(cfg),
+	)
+	require.NoError(t, err)
+	deltaRec, _, _, err := storage.BuildDeleteRecord(
+		[]storage.PrimaryKey{storage.NewInt64PrimaryKey(1), storage.NewInt64PrimaryKey(2)},
+		[]uint64{900, 1200},
+	)
+	require.NoError(t, err)
+	require.NoError(t, deltaWriter.Write(deltaRec))
+	deltaRec.Release()
+	require.NoError(t, deltaWriter.Close())
+	expectedDeltaUncompressed := int64(deltaWriter.GetWrittenUncompressed())
+
+	bloomPath := path.Join(srcBase, "_stats/bloom_filter.100/bf")
+	require.NoError(t, cm.Write(ctx, bloomPath, []byte("bf")))
+
+	srcManifest, err := packed.CommitManifestUpdates(srcBase, packed.ManifestEarliest, cfg, &packed.ManifestUpdates{
+		NewFiles:  cgs,
+		DeltaLogs: []packed.DeltaLogEntry{{Path: deltaPath, NumEntries: 2}},
+		Stats: []packed.StatEntry{
+			{Key: "bloom_filter.100", Files: []string{bloomPath}, Metadata: map[string]string{"memory_size": "2048"}},
+		},
+	})
+	require.NoError(t, err)
+
+	targetStore := newCopySegmentSizedStoreMock(t, func(ctx context.Context, _, src, _, dst string) (int64, error) {
+		data, err := cm.Read(ctx, src)
+		if err != nil {
+			return 0, err
+		}
+		if err := cm.Write(ctx, dst, data); err != nil {
+			return 0, err
+		}
+		return int64(len(data)), nil
+	})
+
+	source := &datapb.CopySegmentSource{
+		CollectionId:   srcCollID,
+		PartitionId:    srcPartID,
+		SegmentId:      srcSegID,
+		StorageVersion: storage.StorageV3,
+		ManifestPath:   srcManifest,
+		SourceRootPath: root,
+		NumOfRows:      rows,
+		RecomputeStats: true,
+	}
+	target := &datapb.CopySegmentTarget{
+		CollectionId:   dstCollID,
+		PartitionId:    dstPartID,
+		SegmentId:      dstSegID,
+		TargetRootPath: root,
+	}
+
+	plan, err := prepareSegmentCopy(ctx, cm, cfg, source, target)
+	require.NoError(t, err)
+	items, err := segmentCopyFiles(plan)
+	require.NoError(t, err)
+	_, copiedSizes, err := copySegmentFilesWithSizes(ctx, make(chan struct{}, 2), items, targetStore, "", "", nil)
+	require.NoError(t, err)
+	plan.copiedSizes = copiedSizes
+	plan.schema = evolvedSchema
+	plan.targetStorageConfig = cfg
+
+	result, err := completeSegmentCopy(ctx, source, target, plan)
+	require.NoError(t, err)
+	require.NotNil(t, result.GetStats())
+
+	assert.Greater(t, result.GetStats().GetInsertBinlogSize(), int64(rows*(8*3+8*4)+40*128*4-1))
+	assert.Equal(t, int64(3), result.GetStats().GetInsertBinlogCount())
+	assert.Equal(t, int64(2048), result.GetStats().GetStatsBinlogSize())
+	assert.Equal(t, uint64(500), result.GetStats().GetTimestampFrom())
+	assert.Equal(t, uint64(500+(rows-1)*10), result.GetStats().GetTimestampTo())
+	require.Len(t, result.GetStats().GetTimestampQuantiles(), 5)
+	assert.Equal(t, int64(20), result.GetStats().GetNullCounts()[102], "exact null count for Spark-backfilled nullable 128D vector")
+	_, hasUnmaterialized103 := result.GetStats().GetNullCounts()[103]
+	assert.False(t, hasUnmaterialized103, "unmaterialized nullable field must stay absent from NullCounts")
+	assert.Equal(t, int64(2), result.GetStats().GetDeleteNumRows())
+	assert.Equal(t, int64(1), result.GetStats().GetDeltaBinlogCount())
+	assert.InDelta(t, expectedDeltaUncompressed, result.GetStats().GetDeltaBinlogSize(), 16)
+	assert.Equal(t, int64(2*(8+8)), result.GetStats().GetDeltaBinlogSize())
+	assert.Equal(t, uint64(900), result.GetStats().GetDeltaTimestampFrom())
+	assert.Equal(t, uint64(1200), result.GetStats().GetDeltaTimestampTo())
+	require.Len(t, result.GetStats().GetLoadResource().GetColumnGroups(), 3)
+	assert.Equal(t, []string{"parquet"}, result.GetStats().GetFormats())
+}
+
+func TestResolveCopiedV3SegmentStats_FoldsDisjointCompactToPBDeltaLogs(t *testing.T) {
+	ctx := context.Background()
+	srcManifestDelta := "files/delta_log/1/10/100/1"
+	dstManifestDelta := "files/delta_log/2/20/200/1"
+	srcCompactToDelta := "files/delta_log/1/10/99/2"
+	dstCompactToDelta := "files/delta_log/2/20/200/2"
+
+	defer mockey.Mock(storage.ComputeManifestSegmentStats).To(func(context.Context, storage.ManifestStatsInput) (*datapb.Statistics, error) {
+		return &datapb.Statistics{
+			InsertBinlogSize:   4096,
+			InsertBinlogCount:  1,
+			DeleteNumRows:      100,
+			DeltaBinlogCount:   1,
+			DeltaBinlogSize:    1024,
+			DeltaTimestampFrom: 500,
+			DeltaTimestampTo:   600,
+		}, nil
+	}).Build().UnPatch()
+
+	source := &datapb.CopySegmentSource{
+		CollectionId:   1,
+		PartitionId:    10,
+		SegmentId:      100,
+		StorageVersion: storage.StorageV3,
+		RecomputeStats: true,
+		DeltaBinlogs: []*datapb.FieldBinlog{{
+			FieldID: 0,
+			Binlogs: []*datapb.Binlog{
+				// Duplicate of the manifest-owned delta file (must not double count).
+				{LogID: 1, LogPath: srcManifestDelta, EntriesNum: 100, MemorySize: 1024, TimestampFrom: 500, TimestampTo: 600},
+				// Disjoint compactTo delta file (must be summed).
+				{LogID: 2, LogPath: srcCompactToDelta, EntriesNum: 20, MemorySize: 512, TimestampFrom: 300, TimestampTo: 900},
+				// Pathless placeholder (cannot be proven disjoint, must not double count).
+				{LogID: 3, LogPath: "", EntriesNum: 50, MemorySize: 256, TimestampFrom: 100, TimestampTo: 1000},
+			},
+		}},
+	}
+	target := &datapb.CopySegmentTarget{CollectionId: 2, PartitionId: 20, SegmentId: 200}
+	plan := &segmentCopyPlan{
+		schema: &schemapb.CollectionSchema{Name: "test"},
+		manifest: &snapshotformat.NativeManifestFiles{
+			ColumnFiles:  []string{"files/insert_log/1/10/100/_data/0.parquet"},
+			DeltaFiles:   []string{srcManifestDelta},
+			DeltaNumRows: 100,
+		},
+		mappings: map[string]string{
+			srcManifestDelta:  dstManifestDelta,
+			srcCompactToDelta: dstCompactToDelta,
+		},
+		copiedSizes: map[string]int64{
+			srcManifestDelta:  1024,
+			srcCompactToDelta: 512,
+		},
+	}
+
+	got, err := resolveCopiedV3SegmentStats(ctx, nil, source, target, "manifest", plan)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, int64(120), got.GetDeleteNumRows())
+	assert.Equal(t, int64(2), got.GetDeltaBinlogCount())
+	assert.Equal(t, int64(1536), got.GetDeltaBinlogSize())
+	assert.Equal(t, uint64(300), got.GetDeltaTimestampFrom())
+	assert.Equal(t, uint64(900), got.GetDeltaTimestampTo())
 }

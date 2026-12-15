@@ -4133,3 +4133,26 @@ func TestGarbageCollector_PendingSnapshotTrailingSlashPreservesNeighbor(t *testi
 	assert.FileExists(t, neighborManifestPath, "neighboring snapshot directory with shared prefix must survive pending cleanup")
 	assert.FileExists(t, neighborMetadataPath)
 }
+
+func TestRecycleDroppedSegmentsDuringRestore(t *testing.T) {
+	ctx := t.Context()
+	mt, dm, err := newMemoryMetaWithSnapshot(t)
+	require.NoError(t, err)
+	for _, id := range []int64{1, 2} {
+		require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+			ID: id, CollectionID: id, PartitionID: 10, InsertChannel: "ch1",
+			State: commonpb.SegmentState_Dropped, StorageVersion: storage.StorageV3,
+			DroppedAt: uint64(time.Now().Add(-time.Hour).UnixNano()),
+		})))
+	}
+	mt.HasActiveCopySegmentJob = func(id int64) bool { return id == 1 }
+	gc := NewTestGarbageCollector(mt, meta.NewMockHandler(), GcTestDomainOption(dm, GcOption{
+		Cli: storage.NewLocalChunkManager(objectstorage.RootPath(t.TempDir())),
+	}))
+	gc.RecycleDroppedSegments(ctx, nil)
+	require.NotNil(t, mt.GetSegment(ctx, 1))
+	require.Nil(t, mt.GetSegment(ctx, 2))
+	mt.HasActiveCopySegmentJob = nil
+	gc.RecycleDroppedSegments(ctx, nil)
+	require.Nil(t, mt.GetSegment(ctx, 1))
+}

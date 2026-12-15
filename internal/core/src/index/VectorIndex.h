@@ -281,6 +281,8 @@ class VectorIndex : public IndexBase {
     }
 
  protected:
+    bool below_min_effective_rows_ = false;
+
     virtual const knowhere::Index<knowhere::IndexNode>&
     GetNativeIndex() const = 0;
 

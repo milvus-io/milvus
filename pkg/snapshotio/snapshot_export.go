@@ -361,6 +361,9 @@ func snapshotExportSourceRoot(snapshot *snapshotData, sourceRoot string) (string
 // unchanged; native manifests retain their relative references and copied bytes.
 func marshalSnapshotExportManifest(source *datapb.SegmentDescription, sourceRoot, targetRoot string) ([]byte, error) {
 	segment := proto.Clone(source).(*datapb.SegmentDescription)
+	if segment.Stats != nil && !format.HasNonEmptySegmentStats(segment.Stats) {
+		segment.Stats = nil
+	}
 	includeManifestOwned := segment.GetStorageVersion() < storageV3
 	if !includeManifestOwned {
 		segment.Binlogs = nil // V3 insert paths are legacy placeholders, not files.

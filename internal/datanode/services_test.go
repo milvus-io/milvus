@@ -1824,23 +1824,31 @@ func (s *DataNodeServicesSuite) TestCreateTaskCopySegment() {
 		taskID       int64
 		taskType     taskcommon.Type
 		expectedCode int32
+		contextValue string
 	}{
 		{
 			name:         "local copy segment",
 			taskID:       501,
+			contextValue: "17:a2V5",
 			taskType:     taskcommon.CopySegment,
 			expectedCode: merr.Success().GetCode(),
 		},
 		{
 			name:         "external copy segment without source root",
 			taskID:       502,
+			contextValue: "17:a2V5",
 			taskType:     taskcommon.ExternalCopySegment,
 			expectedCode: merr.Code(merr.ErrServiceInternal),
 		},
+		{name: "local invalid key context", taskID: 503, taskType: taskcommon.CopySegment, contextValue: "invalid", expectedCode: merr.Code(merr.ErrParameterInvalid)},
+		{name: "external invalid key context", taskID: 504, taskType: taskcommon.ExternalCopySegment, contextValue: "invalid", expectedCode: merr.Code(merr.ErrParameterInvalid)},
 	}
 	for _, test := range tests {
 		s.Run(test.name, func() {
+			cipher := &importContextReceiver{}
+			s.T().Cleanup(hookutil.SetTestCipher(cipher))
 			copyReq := &datapb.CopySegmentRequest{
+				PluginContext: []*commonpb.KeyValuePair{{Key: hookutil.CipherConfigUnsafeEZK, Value: test.contextValue}},
 				JobID:         500,
 				TaskID:        test.taskID,
 				TaskSlot:      1,
@@ -1875,6 +1883,9 @@ func (s *DataNodeServicesSuite) TestCreateTaskCopySegment() {
 			status, err := s.node.CreateTask(s.ctx, req)
 			s.NoError(err)
 			s.Equal(test.expectedCode, status.GetCode())
+			if test.expectedCode != merr.Code(merr.ErrParameterInvalid) {
+				s.Equal([]map[string]string{{hookutil.CipherConfigCreateEZ: "17", hookutil.CipherConfigUnsafeEZK: "a2V5"}}, cipher.calls)
+			}
 			if test.expectedCode == merr.Success().GetCode() {
 				s.NotNil(s.node.importTaskMgr.Get(test.taskID))
 			} else {
