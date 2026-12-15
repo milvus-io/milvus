@@ -335,31 +335,19 @@ func (t *SearchTask) IsRecallEvaluation() bool {
 }
 
 func (t *SearchTask) CanSkipAllocTimestamp() bool {
-	var consistencyLevel commonpb.ConsistencyLevel
-	useDefaultConsistency := t.request.GetUseDefaultConsistency()
-	if !useDefaultConsistency {
-		// legacy SDK & restful behavior
-		if t.request.GetConsistencyLevel() == commonpb.ConsistencyLevel_Strong && t.request.GetGuaranteeTimestamp() > 0 {
-			return true
-		}
-		consistencyLevel = t.request.GetConsistencyLevel()
-	} else {
-		collID, err := t.GetMetaCache().GetCollectionID(context.Background(), t.request.GetDbName(), t.request.GetCollectionName())
-		if err != nil { // err is not nil if collection not exists
-			mlog.Warn(t.ctx, "search task get collectionID failed, can't skip alloc timestamp",
-				mlog.String("collectionName", t.request.GetCollectionName()), mlog.Err(err))
-			return false
-		}
+	// Only the first iterator page needs BeginTs as a cluster-wide BarrierMVCC.
+	// Ordinary Strong reads get their snapshot from the WAL during planning.
+	return t.request.GetGuaranteeTimestamp() != 0 || !isSearchIteratorRequest(t.request)
+}
 
-		collectionInfo, err2 := t.GetMetaCache().GetCollectionInfo(context.Background(), t.request.GetDbName(), t.request.GetCollectionName(), collID)
-		if err2 != nil {
-			mlog.Warn(t.ctx, "search task get collection info failed, can't skip alloc timestamp",
-				mlog.String("collectionName", t.request.GetCollectionName()), mlog.Err(err))
-			return false
-		}
-		consistencyLevel = collectionInfo.ConsistencyLevel
+func isSearchIteratorRequest(req *milvuspb.SearchRequest) bool {
+	// Hybrid searches use the top-level parameters for ranking.
+	if len(req.GetSubReqs()) > 0 {
+		return false
 	}
-	return consistencyLevel != commonpb.ConsistencyLevel_Strong
+	value, _ := funcutil.TryGetAttrByKeyFromRepeatedKV(IteratorField, req.GetSearchParams())
+	// Match parseSearchInfo's accepted iterator values.
+	return value == "True" || value == "true"
 }
 
 func (t *SearchTask) PreExecute(ctx context.Context) (retErr error) {

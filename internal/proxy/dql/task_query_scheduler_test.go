@@ -22,8 +22,11 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
+	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	"github.com/milvus-io/milvus/internal/proxy/scheduler"
+	"github.com/milvus-io/milvus/internal/proxy/taskmodel"
 	"github.com/milvus-io/milvus/pkg/v3/extension"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -46,8 +49,62 @@ func TestQueryTaskReportsSchedulerPhases(t *testing.T) {
 	defer sched.Close()
 
 	// An empty collection name stops the task after dispatch, before it needs a backend.
-	task := NewQueryTask(ctx, &namespaceRequeryMockNode{}, &milvuspb.QueryRequest{}, nil, &internalpb.RetrieveRequest{}, nil, false)
+	mockTest(t, (*metacache.MetaCache).AllocID, int64(1), nil)
+	task := NewQueryTask(ctx, &namespaceRequeryMockNode{}, &milvuspb.QueryRequest{}, nil, &internalpb.RetrieveRequest{}, newTestCache(), false)
 	require.NoError(t, sched.DqQueue.Enqueue(task))
 	require.ErrorContains(t, task.WaitToFinish(), "collection name should not be empty")
 	require.Equal(t, []string{"queue", "execute"}, observer.phases)
+}
+
+func TestDQLSchedulerTimestampAllocation(t *testing.T) {
+	paramtable.Init()
+	ctx := context.Background()
+	node := &namespaceRequeryMockNode{}
+	iterator := []*commonpb.KeyValuePair{{Key: IteratorField, Value: "true"}}
+	for _, tc := range []struct {
+		name      string
+		params    []*commonpb.KeyValuePair
+		guarantee uint64
+		wantTSO   bool
+	}{
+		{name: "strong"},
+		{name: "first iterator page", params: iterator, wantTSO: true},
+		{name: "iterator continuation", params: iterator, guarantee: 123},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sched, err := scheduler.NewTaskScheduler(ctx, &mockTsoAllocator{})
+			require.NoError(t, err)
+			defer sched.Close()
+
+			query := NewQueryTask(ctx, node, &milvuspb.QueryRequest{
+				ConsistencyLevel:   commonpb.ConsistencyLevel_Strong,
+				QueryParams:        tc.params,
+				GuaranteeTimestamp: tc.guarantee,
+			}, nil, &internalpb.RetrieveRequest{}, node.GetMetaCache(), false)
+			search := NewSearchTask(ctx, node, sched, &milvuspb.SearchRequest{
+				ConsistencyLevel:   commonpb.ConsistencyLevel_Strong,
+				SearchParams:       tc.params,
+				GuaranteeTimestamp: tc.guarantee,
+			}, false, false, nil)
+			for _, task := range []taskmodel.Task{query, search} {
+				t.Run(task.Name(), func(t *testing.T) {
+					const clusterTS, localID = uint64(456), int64(789)
+					allocTS := mockTest(t, (*mockTsoAllocator).AllocOne, clusterTS, nil)
+					allocID := mockTest(t, (*metacache.MetaCache).AllocID, localID, nil)
+					require.NoError(t, sched.DqQueue.BaseTaskQueue.Enqueue(task))
+					if tc.wantTSO {
+						require.Equal(t, 1, allocTS.Times())
+						require.Zero(t, allocID.Times())
+						require.Equal(t, clusterTS, task.BeginTs())
+						require.EqualValues(t, clusterTS, task.ID())
+					} else {
+						require.Zero(t, allocTS.Times())
+						require.Equal(t, 1, allocID.Times())
+						require.NotZero(t, task.BeginTs())
+						require.Equal(t, localID, task.ID())
+					}
+				})
+			}
+		})
+	}
 }

@@ -802,31 +802,19 @@ func (t *QueryTask) hasCountStar() bool {
 }
 
 func (t *QueryTask) CanSkipAllocTimestamp() bool {
-	var consistencyLevel commonpb.ConsistencyLevel
-	useDefaultConsistency := t.request.GetUseDefaultConsistency()
-	if !useDefaultConsistency {
-		// legacy SDK & resultful behavior
-		if t.request.GetConsistencyLevel() == commonpb.ConsistencyLevel_Strong && t.request.GetGuaranteeTimestamp() > 0 {
-			return true
-		}
-		consistencyLevel = t.request.GetConsistencyLevel()
-	} else {
-		collID, err := t.GetMetaCache().GetCollectionID(context.Background(), t.request.GetDbName(), t.request.GetCollectionName())
-		if err != nil { // err is not nil if collection not exists
-			mlog.Warn(t.ctx, "query task get collectionID failed, can't skip alloc timestamp",
-				mlog.String("collectionName", t.request.GetCollectionName()), mlog.Err(err))
-			return false
-		}
+	// Only the first iterator page needs BeginTs as a cluster-wide BarrierMVCC.
+	// Ordinary Strong reads get their snapshot from the WAL during planning.
+	return t.request.GetGuaranteeTimestamp() != 0 || !isQueryIteratorRequest(t.request)
+}
 
-		collectionInfo, err2 := t.GetMetaCache().GetCollectionInfo(context.Background(), t.request.GetDbName(), t.request.GetCollectionName(), collID)
-		if err2 != nil {
-			mlog.Warn(t.ctx, "query task get collection info failed, can't skip alloc timestamp",
-				mlog.String("collectionName", t.request.GetCollectionName()), mlog.Err(err))
-			return false
-		}
-		consistencyLevel = collectionInfo.ConsistencyLevel
+func isQueryIteratorRequest(req *milvuspb.QueryRequest) bool {
+	value, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(IteratorField, req.GetQueryParams())
+	if !ok {
+		return false
 	}
-	return consistencyLevel != commonpb.ConsistencyLevel_Strong
+	// parseQueryParams validates malformed values during PreExecute.
+	iterator, _ := strconv.ParseBool(value)
+	return iterator
 }
 
 // featureSink is where this task's feature hooks mark, or nil when the task
