@@ -1093,6 +1093,33 @@ TEST_P(TestLazyManifest, StructOffsetsBuiltBeforePublicationAndDoNotReloadRaw) {
         path,
         PerFieldManifestTestGroupPattern(schema));
     auto info = MakeV3ManifestLoadInfo(data, 3192 + (GetParam() ? 100 : 0));
+    // An eagerly created slot can still have cold cells with warmup disabled.
+    {
+        LazyColumnGroupGuard disable_lazy(false);
+        auto regular_info =
+            MakeV3ManifestLoadInfo(data, info.segmentid() + 1000);
+        auto regular = CreateSealedSegment(schema,
+                                           nullptr,
+                                           regular_info.segmentid(),
+                                           SegcoreConfig::default_config(),
+                                           false);
+        auto* impl = dynamic_cast<ChunkedSegmentSealedImpl*>(regular.get());
+        ASSERT_NE(impl, nullptr);
+        impl->SetLoadInfo(regular_info);
+        milvus::OpContext context;
+        auto initial = impl->PrepareLoadPlan(&context);
+        ASSERT_TRUE(impl->ExecuteLoadPlan(&context, *initial));
+        auto published = impl->TestGetPublishedStateSnapshot();
+        const auto provider = std::dynamic_pointer_cast<ProxyChunkColumn>(
+            published->runtime->fields.at(score));
+        ASSERT_NE(provider, nullptr);
+        EXPECT_FALSE(provider->IsLazy());
+        const int64_t row = 0;
+        EXPECT_FALSE(provider->CellsLoaded(&row, 1));
+        const auto captured = LoadDiffInputState::Capture(published.get());
+        EXPECT_EQ(captured.array_proxy_mmap.at(score),
+                  published->runtime->mmap_field_ids.contains(score));
+    }
     auto segment = CreateSealedSegment(schema,
                                        nullptr,
                                        info.segmentid(),
