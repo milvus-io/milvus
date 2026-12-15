@@ -41,7 +41,7 @@ var Comparer = pebble.DefaultComparer
 // block instead of its data blocks.
 var FilterPolicy pebble.FilterPolicy = bloom.FilterPolicy(10)
 
-// PebbleOptions returns the options template shared by the engine's increment
+// PebbleOptions returns the options template shared by the engine's generation
 // DBs, Writer and Reader, so that none of them can drift from the others.
 // Callers add their own settings on top of the returned value, which is why
 // each call builds a fresh one.

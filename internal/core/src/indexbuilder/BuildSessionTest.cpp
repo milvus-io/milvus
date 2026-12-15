@@ -35,6 +35,7 @@
 #include "index/contracts/query/ITextMatchReader.h"
 #include "indexbuilder/BuildSession.h"
 #include "indexbuilder/IndexBuildCapiAdapter.h"
+#include "knowhere/index/index_factory.h"
 #include "knowhere/version.h"
 #include "segcore/indexing/TextMatchIndexLoader.h"
 #include "storage/InsertData.h"
@@ -293,6 +294,86 @@ TEST_F(BuildSessionTest, EmptyVectorSourceSkipsPersistence) {
         ASSERT_NO_FATAL_FAILURE(ExpectSkippedPublication(session));
     }
 }
+
+class NullableVectorMinimumTest
+    : public BuildSessionTest,
+      public ::testing::WithParamInterface<const char*> {};
+
+TEST_P(NullableVectorMinimumTest, UsesDecodedNonNullRows) {
+    constexpr int64_t rows = 8;
+    constexpr int64_t dim = 4;
+    const auto* type = GetParam();
+    if (!knowhere::IndexFactory::GetIndexFeatures().count(type)) {
+        GTEST_SKIP() << type << " is unavailable in this build";
+    }
+    auto info = BuildInfo(schemapb::DataType::FloatVector, type, rows, 3);
+    info.set_dim(dim);
+    info.set_current_index_version(
+        knowhere::Version::GetCurrentVersion().VersionNumber());
+    info.mutable_field_schema()->set_nullable(true);
+    auto* metric = info.add_index_params();
+    metric->set_key(index::METRIC_TYPE);
+    metric->set_value("L2");
+    info.set_min_effective_rows(3);
+    auto make_session = [&] {
+        auto prepared = AdaptBuildIndexInfo(info, BuildPurpose::VectorIndex);
+        prepared.request.staging_parent = remote_->Path();
+        return BuildSession(prepared.request, prepared.file_manager_context);
+    };
+
+    // A newly added nullable field with no source files has no valid rows.
+    auto missing = make_session();
+    ASSERT_NO_FATAL_FAILURE(ExpectSkippedPublication(missing));
+
+    info.add_insert_files(remote_->Path() + "/insert/999");
+    auto unreadable = make_session();
+    EXPECT_THROW(unreadable.LoadData(), SegcoreError);
+
+    // A backfilled manifest can contain the field even when DataCoord has
+    // no null count. Two stored vectors are valid; the missing prefix is NULL.
+    const auto schema = std::make_shared<Schema>();
+    schema->AddField(FieldMeta(FieldName("values"),
+                               FieldId(info.field_schema().fieldid()),
+                               DataType::VECTOR_FLOAT,
+                               dim,
+                               knowhere::metric::L2,
+                               true,
+                               std::nullopt));
+    arrow::BinaryBuilder vectors;
+    const std::vector<float> value(dim, 1.0F);
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_TRUE(vectors.AppendNull().ok());
+        ASSERT_TRUE(vectors
+                        .Append(reinterpret_cast<const uint8_t*>(value.data()),
+                                dim * sizeof(float))
+                        .ok());
+    }
+    auto batch = arrow::RecordBatch::Make(
+        schema->ConvertToLoonArrowSchema(), 4, {vectors.Finish().ValueOrDie()});
+    const auto path = remote_->Path() + "/source";
+    const auto version = test::WriteRecordBatchesToV3(
+        schema, path, {batch}, test::GenerateColumnGroupPattern(schema));
+    info.clear_insert_files();
+    info.set_storage_version(STORAGE_V3);
+    info.set_manifest(
+        nlohmann::json{{"base_path", path}, {"ver", version}}.dump());
+    auto below = make_session();
+    ASSERT_NO_FATAL_FAILURE(ExpectSkippedPublication(below));
+    if (std::string_view(type) == knowhere::IndexEnum::INDEX_HNSW) {
+        info.set_min_effective_rows(2);
+        auto at_threshold = make_session();
+        ASSERT_NO_THROW(at_threshold.BuildFromSource());
+        EXPECT_FALSE(at_threshold.Publish().Files().empty());
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(IndexTypes,
+                         NullableVectorMinimumTest,
+                         ::testing::Values(knowhere::IndexEnum::INDEX_HNSW,
+                                           knowhere::IndexEnum::INDEX_DISKANN),
+                         [](const ::testing::TestParamInfo<const char*>& info) {
+                             return std::string(info.param);
+                         });
 
 TEST_F(BuildSessionTest, TextFieldUsesTextFamilyAndSchemaAnalyzer) {
     const std::vector<std::string> texts = {

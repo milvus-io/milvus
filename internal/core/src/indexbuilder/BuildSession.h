@@ -103,6 +103,8 @@ struct BuildRequest {
     // is an error, and a listed source file that cannot be read or decoded
     // fails the build instead of becoming missing rows.
     int64_t expected_rows{0};
+    // Positive only when DataCoord delegates the nullable vector row check.
+    int64_t min_effective_rows{0};
 
     // Borrowed parent for family-owned build staging. The session injects it
     // into normalized builder parameters but never removes it.

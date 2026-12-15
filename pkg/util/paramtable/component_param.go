@@ -7215,7 +7215,8 @@ type dataCoordConfig struct {
 	TaskResourceCopySegmentMemory        ParamItem `refreshable:"true"`
 	TaskResourceExternalRefreshMemory    ParamItem `refreshable:"true"`
 
-	EnableSortCompaction       ParamItem `refreshable:"true"`
+	EnableSortCompaction       ParamItem `refreshable:"true"` // deprecated: PK-lookup readiness is governed by SegmentPKReadyPolicy
+	SegmentPKReadyPolicy       ParamItem `refreshable:"true"`
 	TaskCheckInterval          ParamItem `refreshable:"true"`
 	SortCompactionTriggerCount ParamItem `refreshable:"true"`
 	StatsTaskPendingLimit      ParamItem `refreshable:"true"`
@@ -9424,7 +9425,7 @@ re-ingesting. A job that timed out before applying carries 0 and left the collec
 	p.EnableSortCompaction = ParamItem{
 		Key:          "dataCoord.sortCompaction.enable",
 		Version:      "2.5.0",
-		Doc:          "enable sort compaction",
+		Doc:          "enable sort compaction (deprecated: PK-lookup readiness is governed by dataCoord.segmentPKReadyPolicy; this switch now only feeds the auto fallback and sort-compaction scheduling)",
 		FallbackKeys: []string{"dataCoord.statsTask.enable"},
 		DefaultValue: "true",
 		PanicIfEmpty: false,
@@ -9432,6 +9433,23 @@ re-ingesting. A job that timed out before applying carries 0 and left the collec
 		Forbidden:    true,
 	}
 	p.EnableSortCompaction.Init(base.mgr)
+
+	p.SegmentPKReadyPolicy = ParamItem{
+		Key:     "dataCoord.segmentPKReadyPolicy",
+		Version: "3.1.0",
+		Doc: `Explicit PK-lookup readiness policy for segments (design: segment-local PK lookup index).
+Valid values: [auto, sorted, pk_indexed, either, none].
+auto (default): pk_indexed-preferred (decision 2026-12-03) — sortCompaction.enable=true -> either (a persisted pk_indexed artifact is accepted; legacy sorted segments still tolerated through the migration window), false -> none.
+sorted: a segment is PK-ready only when physically PK-ordered (data_sorted); a pk_indexed artifact does not exempt.
+pk_indexed: a segment is PK-ready only when a PK lookup index artifact is persisted; data_sorted alone does not exempt.
+either: a segment is PK-ready when physically PK-ordered OR a persisted PK lookup index exists (accepts segments upgraded from the legacy sorted layout).
+none: no PK-lookup readiness gate — every segment is ready.
+Only the PK-lookup readiness gate (segmentReadiness.PKLookupReady) is governed by this policy; sort-compaction scheduling keeps following dataCoord.sortCompaction.enable.`,
+		DefaultValue: "auto",
+		PanicIfEmpty: false,
+		Export:       true,
+	}
+	p.SegmentPKReadyPolicy.Init(base.mgr)
 
 	p.TaskCheckInterval = ParamItem{
 		Key:          "dataCoord.taskCheckInterval",
@@ -10390,6 +10408,15 @@ type streamingConfig struct {
 	PartialUpdateVersionIndexMaxBytes  ParamItem `refreshable:"false"`
 	PartialUpdateRecoveryDecodeTimeout ParamItem `refreshable:"true"`
 
+	// primary key index
+	PKIndexEnabled             ParamItem `refreshable:"false"`
+	PKIndexBlockCacheSize      ParamItem `refreshable:"false"`
+	PKIndexMaxOpenFiles        ParamItem `refreshable:"false"`
+	PKIndexMemTableSize        ParamItem `refreshable:"false"`
+	PKIndexHandoverActiveBytes ParamItem `refreshable:"true"`
+	PKIndexHandoverTailBytes   ParamItem `refreshable:"true"`
+	PKIndexHandoverMaxBackoff  ParamItem `refreshable:"true"`
+
 	// memory usage control
 	FlushMemoryThreshold                 ParamItem `refreshable:"true"`
 	FlushGrowingSegmentBytesHwmThreshold ParamItem `refreshable:"true"`
@@ -10815,6 +10842,73 @@ If the wal implementation is woodpecker, the minimum threshold is 3s`,
 		Doc:          "Total time budget, per WAL open, for rebuilding the write sets of pending transactions. A transaction whose bodies are not decoded within the budget is marked incomplete, and its commit is rejected and replayed. The budget is checked before each body decode, so 0 or a negative value marks every pending transaction with an insert or delete body incomplete. Larger values can delay WAL open when decoding stalls. Applies to WALs opened afterwards.",
 	}
 	p.PartialUpdateRecoveryDecodeTimeout.Init(base.mgr)
+
+	p.PKIndexEnabled = ParamItem{
+		Key:       "streaming.pkindex.enabled",
+		Version:   "3.0.0",
+		Forbidden: true,
+		Doc: `Experimental. Whether the streaming node maintains a primary key index on the write path,
+so that a row write of an existing primary key carries an all-partitions delete effect for the old row. Off by default.`,
+		DefaultValue: "false",
+		Export:       false,
+	}
+	p.PKIndexEnabled.Init(base.mgr)
+
+	p.PKIndexBlockCacheSize = ParamItem{
+		Key:          "streaming.pkindex.blockCacheSize",
+		Version:      "3.0.0",
+		Forbidden:    true,
+		Doc:          "The size of the block cache that all primary key indexes on one streaming node share.",
+		DefaultValue: "512m",
+		Export:       true,
+	}
+	p.PKIndexBlockCacheSize.Init(base.mgr)
+
+	p.PKIndexMaxOpenFiles = ParamItem{
+		Key:          "streaming.pkindex.maxOpenFiles",
+		Version:      "3.0.0",
+		Forbidden:    true,
+		Doc:          "The maximum number of open files in the table cache that all primary key indexes on one streaming node share.",
+		DefaultValue: "4096",
+		Export:       true,
+	}
+	p.PKIndexMaxOpenFiles.Init(base.mgr)
+
+	p.PKIndexMemTableSize = ParamItem{
+		Key:          "streaming.pkindex.memTableSize",
+		Version:      "3.0.0",
+		Doc:          "The memtable size of the primary key index of one vchannel.",
+		DefaultValue: "4m",
+		Export:       true,
+	}
+	p.PKIndexMemTableSize.Init(base.mgr)
+
+	p.PKIndexHandoverActiveBytes = ParamItem{
+		Key:          "streaming.pkindex.handover.activeBytes",
+		Version:      "3.0.0",
+		Doc:          "A vchannel hands over its primary key index writes to object storage after this many bytes of writes.",
+		DefaultValue: "64m",
+		Export:       true,
+	}
+	p.PKIndexHandoverActiveBytes.Init(base.mgr)
+
+	p.PKIndexHandoverTailBytes = ParamItem{
+		Key:          "streaming.pkindex.handover.tailBytes",
+		Version:      "3.0.0",
+		Doc:          "When the unpublished WAL tail reaches this size, the vchannel with the oldest committed primary key index hands over. Keep it below streaming.walRecovery.tail.lowWatermark.",
+		DefaultValue: "2g",
+		Export:       true,
+	}
+	p.PKIndexHandoverTailBytes.Init(base.mgr)
+
+	p.PKIndexHandoverMaxBackoff = ParamItem{
+		Key:          "streaming.pkindex.handover.maxBackoff",
+		Version:      "3.0.0",
+		Doc:          "The maximum wait between two attempts of a failed primary key index handover.",
+		DefaultValue: "60s",
+		Export:       true,
+	}
+	p.PKIndexHandoverMaxBackoff.Init(base.mgr)
 
 	p.FlushMemoryThreshold = ParamItem{
 		Key:     "streaming.flush.memoryThreshold",
