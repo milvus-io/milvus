@@ -273,8 +273,8 @@ EstimateTextIndexActions(
     for (const auto& [id, build] : diff.text_indexes_to_create) {
         const auto& field = fields[id];
         const auto docs =
-            build.default_elements
-                ? Nonnegative(*build.default_elements)
+            build.element_count
+                ? Nonnegative(*build.element_count)
                 : static_cast<uint64_t>(TextDocumentCount(field, rows));
         const bool defaulted = diff.default_field_policies.contains(id);
         const bool file_backed = build.enable_mmap;
@@ -1907,7 +1907,7 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
             cell_bytes = retained = 0;
             if (const auto it = diff.text_indexes_to_create.find(id);
                 it != diff.text_indexes_to_create.end()) {
-                const auto& count = it->second.default_elements;
+                const auto& count = it->second.element_count;
                 const auto elements =
                     count ? *count : TextDocumentCount(field, rows);
                 const auto buffers =

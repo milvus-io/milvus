@@ -67,8 +67,8 @@ struct TextIndexBuildInfo {
     // A retained source may use a different backing than the new index.
     std::optional<bool> retained_source_mmap{};
     std::optional<RetainedVortexSource> retained_vortex{};
-    // Zero for a new struct, or the published count for a retained source.
-    std::optional<int64_t> default_elements{};
+    // Known struct text document count, including zero for a new struct.
+    std::optional<int64_t> element_count{};
 
     static TextIndexBuildInfo
     Prepare(const SealedFieldLayout& fields, FieldId field_id);
@@ -184,7 +184,7 @@ struct LoadDiff {
     // Used by the metadata estimator with the same per-field overrides.
     std::pair<bool, bool> field_mmap_defaults{};
 
-    // Final physical formats and logical fields used by struct-offset updates.
+    // Physical formats and loaded fields used by struct-offset updates.
     std::vector<VortexColumnGroupLocalFormat> column_group_formats;
     std::unordered_set<FieldId> loaded_column_fields;
     StructOffsetBuilds struct_offsets_to_build;

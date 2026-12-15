@@ -9012,6 +9012,23 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
             capture_pk(action.field_ids);
         }
     });
+    // A text-only reopen can reuse a published element domain even when
+    // there is no default fill. Rebuilt parents are handled separately below.
+    for (auto& [id, build] : diff.text_indexes_to_create) {
+        const auto& field = (*schema_snapshot)[id];
+        if (!field.uses_element_text_domain()) {
+            continue;
+        }
+        const auto name = GetStructNameForArrayField(field);
+        if (!name || diff.struct_offsets_to_build.contains(*name)) {
+            continue;
+        }
+        const auto counts = existing.struct_element_counts.find(*name);
+        if (counts != existing.struct_element_counts.end() &&
+            counts->second.rows == segment_load_info.GetNumOfRows()) {
+            build.element_count = counts->second.elements;
+        }
+    }
     if (diff.fields_to_fill_default.empty()) {
         return;
     }
@@ -9064,7 +9081,7 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
             if (auto it = diff.text_indexes_to_create.find(id);
                 it != diff.text_indexes_to_create.end() &&
                 diff.default_field_policies.contains(id)) {
-                it->second.default_elements = elements;
+                it->second.element_count = elements;
             }
         }
     }

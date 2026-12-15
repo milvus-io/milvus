@@ -2327,8 +2327,8 @@ TEST(test_chunk_segment, PlanStructOffsetsOncePerChangedParent) {
     schema->set_primary_field_id(pk);
     auto label =
         schema->AddDebugArrayField("items[label]", DataType::INT64, true);
-    auto score =
-        schema->AddDebugArrayField("items[score]", DataType::INT32, true);
+    auto score = schema->AddDebugArrayField(
+        "items[score]", DataType::VARCHAR, true, true);
     auto segment = segcore::CreateSealedSegment(schema);
     auto* sealed =
         dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
@@ -2392,13 +2392,23 @@ TEST(test_chunk_segment, PlanStructOffsetsOncePerChangedParent) {
                   .profile.added_usage.disk_bytes,
               987);
 
-    diff.fields_to_fill_default.push_back(score);
+    existing.struct_element_counts["items"] = {5, 12};
     diff.text_indexes_to_create[score] = {};
+    const auto text_only =
+        sealed->TestPrepareLoadActions(retained, diff, schema, existing);
+    EXPECT_TRUE(text_only.struct_offsets_to_build.empty());
+    EXPECT_EQ(text_only.text_indexes_to_create.at(score).element_count, 12);
+    existing.struct_element_counts["items"].rows = 4;
+    EXPECT_FALSE(
+        sealed->TestPrepareLoadActions(retained, diff, schema, existing)
+            .text_indexes_to_create.at(score)
+            .element_count.has_value());
+    diff.fields_to_fill_default.push_back(score);
     existing.struct_element_counts["items"] = {5, 12};
     auto count = [&]() {
         auto actions =
             sealed->TestPrepareLoadActions(retained, diff, schema, existing);
-        return actions.text_indexes_to_create.at(score).default_elements;
+        return actions.text_indexes_to_create.at(score).element_count;
     };
     EXPECT_EQ(count(), 12);
     existing.struct_element_counts["items"].rows = 4;
