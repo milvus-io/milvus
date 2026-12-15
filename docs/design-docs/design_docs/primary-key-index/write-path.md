@@ -39,8 +39,8 @@ The primary key index integrates at three existing boundaries without adding a n
      - Release runs in LIFO order (`RowLock` first, then `PKIndexGuard`, then vchannel unlock), so `PKIndexGuard`'s release callback observes the final append error and assigned `TimeTick`.
 
 2. **`redo` interceptor (`WaitRequiredError`)**:
-   - When the primary key index is not yet ready (initial table installation) or must wait for recovery observe to catch up to a barrier `TimeTick`, `Decide` returns `*dedup.WaitError` without registering any keys in the in-flight set.
-   - `PKIndexGuard.Acquire` translates it into `*redo.WaitRequiredError`. If a single vchannel's decider closes during `Wait` (for example after `DropCollection`), `Wait` returns `nil` so `redo` re-enters `waitUntilGrowingSegmentReady` and surfaces a vchannel-scoped `UnrecoverableError` instead of fencing the whole PChannel.
+   - When the primary key index is not yet ready (initial table installation) or must wait for recovery observe to catch up to a barrier `TimeTick`, `Decide` returns `*dedup.WaitError` without registering any keys in the in-flight set. Likewise, when a `PRIMARY_KEY` `CreateIndex` is pending observe on the vchannel (write history was not `NEVER`, append outcome was uncertain, or an earlier dropped index has not been detached by observe yet), `pkIndexWALAdapter.Lookup` returns a pending-enable wait error calling `PChannelIndexManager.WaitObserved(ctx, vchannel, tt)` (see [DDL](ddl.md)).
+   - `PKIndexGuard.Acquire` translates both into `*redo.WaitRequiredError`. If a single vchannel's decider closes during `Wait` (for example after `DropCollection` or `DropIndex`), `Wait` returns `nil` so `redo` re-enters safely without fencing the whole PChannel.
    - `lock` releases the vchannel and global locks on return; `redo` catches `*redo.WaitRequiredError`, suspends any outer admission lock via `interceptors.WaitOutsideAppend`, waits (respecting caller cancellation and `GracefulClose`), and retries the append loop.
 
 3. **`shard` interceptor (derived promotion and delete-effect merge) & `timetick` handoff**:

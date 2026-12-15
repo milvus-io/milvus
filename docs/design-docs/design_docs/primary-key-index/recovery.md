@@ -126,9 +126,11 @@ All pchannel-level recovery code lives directly in `internal/streamingnode/serve
 
 1. **Open indexes (`Recover`)**: creates `PChannelIndexManager` with
    `Seed = checkpoint.TimeTick` (driver not started yet) and sequentially
-   opens an `Index` for each `NORMAL` vchannel in `VChannelMeta` with a
-   non-autoID `Int64` or `VarChar` primary key. `openIndex` wipes only the
-   `engine/` directory and keeps `sst/` for warm start.
+   opens an `Index` for each `NORMAL` vchannel in `VChannelMeta` whose
+   `CollectionInfo.PkIndex` is set (matching its `IndexId`, `FieldId`, and
+   `CheckpointTimeTick`). `openIndex` stores local files under
+   `<root>/<vchannel>/<indexID>/{engine,sst}`, wipes only `engine/`, and keeps
+   `sst/` for warm start.
 2. **Manifest lookup (`lookupManifests`)**: synchronously batches
    `Committer.GetRecoveryManifests` (up to `MaxRecoveryManifests = 1000`
    refs per call) without claiming the pchannel (fencing happens on
@@ -170,12 +172,21 @@ All pchannel-level recovery code lives directly in `internal/streamingnode/serve
      `Recovery.WaitUntilAll(promotionTT)` so native writes wait for live
      observe to apply all previously replicated writes before deciding.
    - **ManualFlush & FlushAll**: call `RequestFlush` / `RequestFlushAll`.
-   - **CreateCollection / DropCollection**: live `CreateCollection` opens
-     the index synchronously in `shardInterceptor.handleCreateCollection`
-     after append succeeds (under the vchannel exclusive lock) and observe
-     performs get-or-create. `DropCollection` removes the target in observe
-     and returns an `after` closure to close the index and remove its local
-     directory outside `r.mu`.
+   - **CreateIndex / DropIndex / TruncateCollection / DropCollection**:
+     `CreateIndex(PRIMARY_KEY)` on a data vchannel opens the index on the
+     append path (`pkIndexWALAdapter.OnCreateIndexAppended`) when `ever_written == NEVER`
+     and no earlier dropped index is still attached, or marks the vchannel
+     pending so concurrent writes wait outside the WAL lock via
+     `*redo.WaitRequiredError` (`WaitObserved`). In observe, `vchannel` decides
+     whether `ever_written == NEVER` and sets `pk_index`, after which
+     `observeCreateIndex` opens/adopts the index or drops a speculatively opened
+     index. `DropIndex(PRIMARY_KEY)` hides the index on append and detaches it
+     in observe (`observeDropIndex`), returning an `after` closure to close the
+     index and remove `<root>/<vchannel>/<indexID>` outside `r.mu`.
+     `TruncateCollection` resets the open index in place via `ResetIndex` (see
+     [ddl.md](ddl.md) and [lifecycle.md](lifecycle.md)). `DropCollection`
+     detaches any index on the vchannel and removes `<root>/<vchannel>` in the
+     `after` closure.
 4. **Background install (`Run` + `installTask`)**: at the recovery barrier,
    `Run` submits one `installTask` per surviving index with a manifest to
    `nodeScheduler` (configured with `nodescheduler.WithBackoff`) and starts
