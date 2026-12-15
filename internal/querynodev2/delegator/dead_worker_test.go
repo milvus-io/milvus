@@ -911,4 +911,48 @@ func TestUpdateSchema_HandlesErrConnectAgainstDeadAndLiveWorkers(t *testing.T) {
 		assert.False(t, dist.sealedSegments[1].Offline)
 		assert.False(t, dist.sealedSegments[2].Offline)
 	})
+
+	t.Run("retired_connection_service_unavailable_retries_and_succeeds", func(t *testing.T) {
+		var attempts atomic.Int32
+		retryingWorker := cluster.NewMockWorker(t)
+		retryingWorker.EXPECT().IsHealthy().Return(true)
+		retryingWorker.EXPECT().UpdateSchema(mock.Anything, mock.AnythingOfType("*querypb.UpdateSchemaRequest")).RunAndReturn(func(_ context.Context, _ *querypb.UpdateSchemaRequest) (*commonpb.Status, error) {
+			if attempts.Add(1) == 1 {
+				return nil, merr.WrapErrServiceUnavailableMsg("gRPC connection retired before acquisition")
+			}
+			return merr.Success(), nil
+		}).Twice()
+
+		liveWorker := cluster.NewMockWorker(t)
+		liveWorker.EXPECT().IsHealthy().Return(true)
+		liveWorker.EXPECT().UpdateSchema(mock.Anything, mock.AnythingOfType("*querypb.UpdateSchemaRequest")).Return(merr.Success(), nil).Once()
+
+		localWorker := cluster.NewMockWorker(t)
+		localWorker.EXPECT().IsHealthy().Return(true)
+		localWorker.EXPECT().UpdateSchema(mock.Anything, mock.AnythingOfType("*querypb.UpdateSchemaRequest")).Return(merr.Success(), nil).Once()
+
+		mgr := cluster.NewWorkerManager(
+			func(_ context.Context, nodeID int64) (cluster.Worker, error) {
+				switch nodeID {
+				case 75:
+					return localWorker, nil
+				case 84:
+					return retryingWorker, nil
+				case 85:
+					return liveWorker, nil
+				default:
+					return nil, merr.WrapErrNodeNotFound(nodeID)
+				}
+			},
+			cluster.WithLocalNodeID(75),
+		)
+
+		sd, dist, newSchema := newTestDelegator(t, mgr)
+		err := sd.UpdateSchema(context.Background(), newSchema, 100)
+		require.NoError(t, err)
+		assert.Equal(t, int32(2), attempts.Load())
+		assert.True(t, dist.Serviceable())
+		assert.False(t, dist.sealedSegments[1].Offline)
+		assert.False(t, dist.sealedSegments[2].Offline)
+	})
 }

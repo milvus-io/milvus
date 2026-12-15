@@ -1322,16 +1322,16 @@ func (sd *shardDelegator) UpdateSchema(ctx context.Context, schema *schemapb.Col
 		targetID := req.GetBase().GetTargetID()
 		var status *commonpb.Status
 		refreshWorker := false
-		err := retry.Handle(ctx, func() (bool, error) {
+		err := retry.Do(ctx, func() error {
 			if refreshWorker && targetID != paramtable.GetNodeID() {
 				freshWorker, getErr := sd.workerManager.GetWorker(ctx, targetID)
 				if getErr != nil {
 					if errors.Is(getErr, merr.ErrNodeNotFound) {
 						sd.markNodeOffline(targetID)
 						status = merr.Success()
-						return false, nil
+						return nil
 					}
-					return true, getErr
+					return getErr
 				}
 				worker = freshWorker
 				refreshWorker = false
@@ -1341,13 +1341,13 @@ func (sd *shardDelegator) UpdateSchema(ctx context.Context, schema *schemapb.Col
 			status, err = worker.UpdateSchema(rpcCtx, req)
 			err = merr.CheckRPCCall(status, err)
 			if err == nil || targetID == paramtable.GetNodeID() {
-				return false, err
+				return err
 			}
 			if grpcclient.IsConnectionClosingErr(err) && ctx.Err() == nil {
 				freshWorker, getErr := sd.workerManager.GetWorker(ctx, targetID)
 				if getErr == nil {
 					worker = freshWorker
-					return true, err
+					return err
 				}
 				err = getErr
 			}
@@ -1365,12 +1365,11 @@ func (sd *shardDelegator) UpdateSchema(ctx context.Context, schema *schemapb.Col
 					// retrying per existing contract.
 					sd.handleWorkerReadError(ctx, querypb.DataScope_Historical, targetID, err)
 					refreshWorker = true
-					return true, err
 				}
-				return false, err
+				return err
 			}
 			status = merr.Success()
-			return false, nil
+			return nil
 		},
 			retry.Attempts(updateSchemaWorkerRetryCount+1),
 			retry.Sleep(updateSchemaWorkerRetryInitialBackoff),
