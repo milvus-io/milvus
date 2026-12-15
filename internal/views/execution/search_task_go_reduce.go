@@ -20,11 +20,9 @@ package execution
 
 import (
 	"context"
-	"fmt"
 	"time"
 
 	"github.com/apache/arrow/go/v17/arrow"
-	"github.com/apache/arrow/go/v17/arrow/array"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
@@ -40,109 +38,6 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 )
 
-type reduceRange struct {
-	NQOffset   int
-	NQCount    int
-	ReduceTopK int64
-	OutputTopK int64
-}
-
-type reduceLayout struct {
-	NQ               int
-	GroupSize        int64
-	PerRequestReduce bool
-	Ranges           []reduceRange
-}
-
-func hasMixedTopK(topks []int64) bool {
-	if len(topks) <= 1 {
-		return false
-	}
-	first := topks[0]
-	for _, topk := range topks[1:] {
-		if topk != first {
-			return true
-		}
-	}
-	return false
-}
-
-func requiresPerRequestReduce(groupByOpts *groupByOptions, topks []int64, hasL1 bool) bool {
-	if !hasMixedTopK(topks) {
-		return false
-	}
-	if hasL1 {
-		return true
-	}
-	return groupByOpts != nil && groupByOpts.GroupSize > 1
-}
-
-// buildReduceLayout describes the request-level NQ ranges in a merged task.
-// Group-by reduction with group_size > 1 cannot share a max-TopK reduce when
-// the merged requests have different TopKs: group acceptance depends on the
-// request's own TopK, so those ranges must be reduced independently. L1 also
-// requires independent ranges for mixed TopKs so each request sees its own
-// candidate window before reranking.
-func (t *Search) buildReduceLayout(groupByOpts *groupByOptions, hasL1 bool) (*reduceLayout, error) {
-	if len(t.originNqs) != len(t.originTopks) {
-		return nil, merr.WrapErrServiceInternalMsg(
-			"reduce layout: origin NQ count %d does not match origin TopK count %d",
-			len(t.originNqs), len(t.originTopks))
-	}
-
-	layout := &reduceLayout{
-		NQ:               int(t.nq),
-		GroupSize:        1,
-		PerRequestReduce: requiresPerRequestReduce(groupByOpts, t.originTopks, hasL1),
-		Ranges:           make([]reduceRange, len(t.originNqs)),
-	}
-	if int64(layout.NQ) != t.nq || t.nq < 0 {
-		return nil, merr.WrapErrServiceInternalMsg("reduce layout: invalid merged NQ %d", t.nq)
-	}
-	if groupByOpts != nil && groupByOpts.GroupSize > 1 {
-		layout.GroupSize = groupByOpts.GroupSize
-	}
-
-	nqOffset := 0
-	for i, originNQ := range t.originNqs {
-		nqCount := int(originNQ)
-		if originNQ < 0 || int64(nqCount) != originNQ {
-			return nil, merr.WrapErrServiceInternalMsg("reduce layout: invalid origin NQ %d at index %d", originNQ, i)
-		}
-		if t.originTopks[i] < 0 {
-			return nil, merr.WrapErrServiceInternalMsg("reduce layout: invalid origin TopK %d at index %d", t.originTopks[i], i)
-		}
-		reduceTopK := t.topk
-		if layout.PerRequestReduce {
-			reduceTopK = t.originTopks[i]
-		}
-		if reduceTopK < 0 {
-			return nil, merr.WrapErrServiceInternalMsg("reduce layout: invalid reduce TopK %d at index %d", reduceTopK, i)
-		}
-		layout.Ranges[i] = reduceRange{
-			NQOffset:   nqOffset,
-			NQCount:    nqCount,
-			ReduceTopK: reduceTopK,
-			OutputTopK: t.originTopks[i],
-		}
-		nqOffset += nqCount
-	}
-	if nqOffset != layout.NQ {
-		return nil, merr.WrapErrServiceInternalMsg(
-			"reduce layout: origin NQ sum %d does not match merged NQ %d",
-			nqOffset, layout.NQ)
-	}
-	return layout, nil
-}
-
-// exportSearchResultsAsArrow exports per-segment SearchResults as Arrow DataFrames
-// via the Arrow C Data Interface (one RecordBatch per segment).
-// Each DataFrame contains $id, $score, $seg_offset columns, optional $group_by
-// and $element_indices columns, plus any extra fields, with one chunk per NQ
-// query. Arrow field metadata is preserved so group-by and extra fields keep
-// their Milvus field id, logical type, and nullability.
-// inputPlan specifies logical scalar/JSON-path inputs needed by L0 rerank.
-// The caller is responsible for releasing the returned DataFrames.
 func (t *Search) exportSearchResultsAsArrow(
 	results []*segments.SearchResult,
 	plan *segcore.SearchPlan,
@@ -260,63 +155,6 @@ func (t *Search) executeGoReduce(
 	return result, nil
 }
 
-func (t *Search) applyL1RerankResult(
-	reduced *mergeResult,
-	results []*segments.SearchResult,
-	plan *segcore.SearchPlan,
-	prepared *preparedL1FunctionChain,
-) (*mergeResult, error) {
-	if prepared == nil {
-		return reduced, nil
-	}
-
-	reranked, err := t.applyL1Rerank(reduced, results, plan, prepared)
-	if err != nil {
-		return reduced, err
-	}
-	if reranked != reduced && reduced.DF != nil {
-		reduced.DF.Release()
-	}
-	return reranked, nil
-}
-
-func (t *Search) processReducedSlice(
-	i int,
-	reduced *mergeResult,
-	results []*segments.SearchResult,
-	plan *segcore.SearchPlan,
-	prepared *preparedL1FunctionChain,
-	metricType string,
-	tr *timerecord.TimeRecorder,
-	relatedDataSize int64,
-	allSearchCount int64,
-) error {
-	if reduced == nil {
-		return merr.WrapErrServiceInternalMsg("process reduced slice %d: result is nil", i)
-	}
-	defer func() {
-		if reduced.DF != nil {
-			reduced.DF.Release()
-		}
-	}()
-
-	var err error
-	reduced, err = t.applyL1RerankResult(reduced, results, plan, prepared)
-	if err != nil {
-		return err
-	}
-	return t.materializeAndAssignResult(
-		i,
-		reduced,
-		results,
-		plan,
-		metricType,
-		tr,
-		relatedDataSize,
-		allSearchCount,
-	)
-}
-
 func resolveGroupSizeFromSearchResults(results []*segments.SearchResult) int64 {
 	metadata := make([]segcore.SearchResultMetadata, 0, len(results))
 	for _, result := range results {
@@ -390,26 +228,6 @@ func (t *Search) marshalReducedResult(
 	searchResultData.TopK = t.originTopks[i]
 	searchResultData.AllSearchCount = allSearchCount
 	return searchResultData, nil
-}
-
-func (t *Search) materializeAndAssignResult(
-	i int,
-	reduced *mergeResult,
-	results []*segments.SearchResult,
-	plan *segcore.SearchPlan,
-	metricType string,
-	tr *timerecord.TimeRecorder,
-	relatedDataSize int64,
-	allSearchCount int64,
-) error {
-	searchResultData, err := t.marshalReducedResult(i, reduced, allSearchCount)
-	if err != nil {
-		return err
-	}
-	if err := lateMaterializeOutputFields(t.ctx, results, plan, reduced.Sources, searchResultData); err != nil {
-		return err
-	}
-	return t.encodeAndAssignReducedResult(i, searchResultData, metricType, tr, relatedDataSize)
 }
 
 func (t *Search) encodeAndAssignReducedResult(
@@ -501,102 +319,6 @@ func lateMaterializeOutputFields(
 	}
 	searchResultData.FieldsData = fieldResult.FieldsData
 	return nil
-}
-
-// extractSlice extracts a sub-range of NQ chunks from a mergeResult and
-// enforces the per-slice row limit: each NQ chunk is truncated to at most
-// maxRowsPerNQ rows. It is valid for standard topK and for group-by with
-// groupSize == 1; mixed-topK group-by with groupSize > 1 must use per-slice
-// reduce because a max-topK group reduce cannot be row-truncated safely.
-func extractSlice(result *mergeResult, nqOffset, nqCount int, maxRowsPerNQ int64) (*mergeResult, error) {
-	if nqCount == 0 {
-		return &mergeResult{
-			DF:      emptyDF(),
-			Sources: nil,
-		}, nil
-	}
-
-	totalChunks := result.DF.NumChunks()
-	if nqOffset+nqCount > totalChunks {
-		return nil, merr.WrapErrServiceInternal(
-			fmt.Sprintf("extractSlice: nqOffset(%d)+nqCount(%d) > totalChunks(%d)",
-				nqOffset, nqCount, totalChunks))
-	}
-
-	allChunkSizes := result.DF.ChunkSizes()
-	needTruncate := false
-	for j := 0; j < nqCount; j++ {
-		if allChunkSizes[nqOffset+j] > maxRowsPerNQ {
-			needTruncate = true
-			break
-		}
-	}
-
-	if !needTruncate && nqOffset == 0 && nqCount == totalChunks {
-		return result, nil
-	}
-
-	sliceChunkSizes := make([]int64, nqCount)
-	for j := 0; j < nqCount; j++ {
-		sliceChunkSizes[j] = min(allChunkSizes[nqOffset+j], maxRowsPerNQ)
-	}
-
-	builder := chain.NewDataFrameBuilder()
-	defer builder.Release()
-	builder.SetChunkSizes(sliceChunkSizes)
-
-	for _, colName := range result.DF.ColumnNames() {
-		col := result.DF.Column(colName)
-		chunks := col.Chunks()
-
-		if needTruncate {
-			newChunks := make([]arrow.Array, nqCount)
-			for j := 0; j < nqCount; j++ {
-				src := chunks[nqOffset+j]
-				want := sliceChunkSizes[j]
-				if int64(src.Len()) > want {
-					newChunks[j] = array.NewSlice(src, 0, want)
-				} else {
-					src.Retain()
-					newChunks[j] = src
-				}
-			}
-			if err := builder.AddColumnFromChunks(colName, newChunks); err != nil {
-				return nil, err
-			}
-		} else {
-			sliceChunks := chunks[nqOffset : nqOffset+nqCount]
-			for _, chunk := range sliceChunks {
-				chunk.Retain()
-			}
-			if err := builder.AddColumnFromChunks(colName, sliceChunks); err != nil {
-				return nil, err
-			}
-		}
-		builder.CopyFieldMetadata(result.DF, colName)
-	}
-	builder.CopyAllMetadata(result.DF)
-
-	var sliceSources [][]segmentSource
-	if needTruncate {
-		sliceSources = make([][]segmentSource, nqCount)
-		for j := 0; j < nqCount; j++ {
-			src := result.Sources[nqOffset+j]
-			want := int(sliceChunkSizes[j])
-			if len(src) > want {
-				sliceSources[j] = src[:want]
-			} else {
-				sliceSources[j] = src
-			}
-		}
-	} else {
-		sliceSources = result.Sources[nqOffset : nqOffset+nqCount]
-	}
-
-	return &mergeResult{
-		DF:      builder.Build(),
-		Sources: sliceSources,
-	}, nil
 }
 
 // emptyDF creates an empty DataFrame for empty slices.

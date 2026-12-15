@@ -25,11 +25,9 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/featureusage"
-	"github.com/milvus-io/milvus/internal/querynodev2/tasks"
 	"github.com/milvus-io/milvus/internal/util/analyzer"
 	"github.com/milvus-io/milvus/internal/util/fileresource"
 	"github.com/milvus-io/milvus/internal/util/materialize"
-	"github.com/milvus-io/milvus/internal/util/searchutil/scheduler"
 	"github.com/milvus-io/milvus/internal/util/textmatch"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -310,60 +308,7 @@ func (node *QueryNode) SyncFileResource(ctx context.Context, req *internalpb.Syn
 }
 
 func (node *QueryNode) ClearReadTaskQueue(ctx context.Context, req *internalpb.ClearReadTaskQueueRequest) (*internalpb.ClearReadTaskQueueResponse, error) {
-	resp := &internalpb.ClearReadTaskQueueResponse{Status: merr.Success()}
-	if err := node.lifetime.Add(merr.IsHealthy); err != nil {
-		resp.Status = merr.Status(err)
-		return resp, nil
-	}
-	defer node.lifetime.Done()
-
-	filter, err := queryNodeReadTaskFilter(req.GetTaskType())
-	if err != nil {
-		resp.Status = merr.Status(err)
-		return resp, nil
-	}
-	result, err := node.scheduler.ClearQueued(ctx, filter, req.GetReason())
-	if err != nil {
-		resp.Status = merr.Status(err)
-		return resp, nil
-	}
-
-	resp.QuerynodeQueuedCleared = result.QueuedCleared
-	resp.QueuedNqCleared = result.QueuedNQCleared
-	resp.Results = append(resp.Results, &internalpb.ClearReadTaskQueueComponentResult{
-		Status:          merr.Success(),
-		Role:            typeutil.QueryNodeRole,
-		NodeID:          node.GetNodeID(),
-		QueuedCleared:   result.QueuedCleared,
-		QueuedNqCleared: result.QueuedNQCleared,
-	})
-	mlog.Info(ctx, "cleared querynode read task queue",
-		mlog.String("taskType", req.GetTaskType()),
-		mlog.String("reason", req.GetReason()),
-		mlog.Int64("queuedCleared", result.QueuedCleared),
-		mlog.Int64("queuedNQCleared", result.QueuedNQCleared))
-	return resp, nil
-}
-
-func queryNodeReadTaskFilter(taskType string) (scheduler.TaskFilter, error) {
-	switch taskType {
-	case "", "all":
-		return nil, nil
-	case "search":
-		return func(task scheduler.Task) bool {
-			_, ok := task.(*tasks.SearchTask)
-			return ok
-		}, nil
-	case "query":
-		return func(task scheduler.Task) bool {
-			_, ok := task.(*tasks.QueryTask)
-			return ok
-		}, nil
-	case "query_stream":
-		return func(scheduler.Task) bool { return false }, nil
-	default:
-		return nil, merr.WrapErrParameterInvalidMsg("unsupported task_type %q", taskType)
-	}
+	return &internalpb.ClearReadTaskQueueResponse{Status: merr.Status(merr.Wrap(merr.ErrServiceUnimplemented, "ClearReadTaskQueue"))}, nil
 }
 
 func (node *QueryNode) ComputePhraseMatchSlop(ctx context.Context, req *querypb.ComputePhraseMatchSlopRequest) (*querypb.ComputePhraseMatchSlopResponse, error) {

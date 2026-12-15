@@ -57,7 +57,7 @@ deepdiff==8.6.2
 
 # for test result analyzer
 prettytable==3.8.0
-pyarrow==23.0.1
+pyarrow==26.0.1
 fastparquet==2024.11.0
 
 # for bf16 datatype
