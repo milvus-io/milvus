@@ -164,20 +164,9 @@ func (cit *CreateIndexTask) parseIndexParams(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	runtimeIndexParams := make(map[string]string)
-	for key, value := range indexParamsMap {
-		if indexparams.IsConfigableIndexParam(key) {
-			runtimeIndexParams[key] = value
-		}
-	}
+	runtimeIndexParams := indexparamcheck.RuntimeIndexParams(indexParamsMap)
 	setAutoIndexUserParams := func(metricType string) {
-		cit.newExtraParams = indexparamcheck.WrapUserIndexParams(metricType)
-		for key, value := range runtimeIndexParams {
-			cit.newExtraParams = append(cit.newExtraParams, &commonpb.KeyValuePair{
-				Key:   key,
-				Value: value,
-			})
-		}
+		cit.newExtraParams = append(indexparamcheck.WrapUserIndexParams(metricType), runtimeIndexParams...)
 	}
 	// Whether the metric came from the USER (before any autoindex config merge)
 	// — a config-injected metric is not a user choice.
@@ -441,6 +430,10 @@ func (cit *CreateIndexTask) parseIndexParams(ctx context.Context) error {
 					}
 				}
 			}
+		}
+
+		for _, kv := range runtimeIndexParams {
+			indexParamsMap[kv.Key] = kv.Value
 		}
 
 		// fill index param for Functions

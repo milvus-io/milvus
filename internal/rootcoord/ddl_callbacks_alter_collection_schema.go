@@ -306,7 +306,7 @@ func (c *Core) prepareBoundFieldIndex(ctx context.Context, coll *model.Collectio
 	// the caller's raw extra params.
 	userIndexParams := plan.IndexExtraParams
 	if autoResolved && !Params.AutoIndexConfig.Enable.GetAsBool() {
-		userIndexParams = indexparamcheck.WrapUserIndexParams(indexParamsMap[common.MetricTypeKey])
+		userIndexParams = append(indexparamcheck.WrapUserIndexParams(indexParamsMap[common.MetricTypeKey]), indexparamcheck.RuntimeIndexParams(indexParamsMap)...)
 	}
 	index := &model.Index{
 		CollectionID:    coll.CollectionID,

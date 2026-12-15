@@ -23,7 +23,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
-	"github.com/milvus-io/milvus/internal/util/schemautil"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
@@ -75,9 +74,12 @@ func EstimateSegmentsLoadResource(ctx context.Context, schema *schemapb.Collecti
 		return ResourceUsage{}, merr.WrapErrServiceInternalMsg("collection schema is nil")
 	}
 
-	// Resolve inherited settings once for the entire batch of segment estimates.
-	if options.TieredEvictionEnabled {
-		schema = schemautil.MaterializeFieldCachePolicy(schema)
+	if len(segments) == 0 {
+		return ResourceUsage{}, ctx.Err()
+	}
+	estimator, err := loadresource.NewSegmentFinalEstimator(schema, options.segmentFinalEstimateOptions())
+	if err != nil {
+		return ResourceUsage{}, err
 	}
 	usage := ResourceUsage{}
 	for _, segment := range segments {
@@ -85,13 +87,7 @@ func EstimateSegmentsLoadResource(ctx context.Context, schema *schemapb.Collecti
 			return ResourceUsage{}, err
 		}
 		segmentIndexes := indexes[segment.GetID()]
-		finalUsage, err := loadresource.EstimateSegmentFinalResource(
-			ctx,
-			schema,
-			segmentLoadInfo(segment, segmentIndexes),
-			options.segmentFinalEstimateOptions(),
-			nil,
-		)
+		finalUsage, err := estimator.Estimate(ctx, segmentLoadInfo(segment, segmentIndexes), nil)
 		if err != nil {
 			return ResourceUsage{}, merr.Wrapf(err, "failed to estimate load resource for segment %d", segment.GetID())
 		}

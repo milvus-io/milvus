@@ -223,6 +223,8 @@ namespace {
 struct FieldDataPolicyDefaults {
     CacheWarmupPolicy scalar_warmup;
     CacheWarmupPolicy vector_warmup;
+    CacheWarmupPolicy vector_index_warmup;
+    bool eviction_enabled;
     bool scalar_support_eviction;
     bool vector_support_eviction;
 };
@@ -235,6 +237,8 @@ CaptureFieldDataPolicyDefaults() {
     return {
         policies.scalarFieldCacheWarmupPolicy,
         policies.vectorFieldCacheWarmupPolicy,
+        policies.vectorIndexCacheWarmupPolicy,
+        cachinglayer::Manager::GetInstance().isEvictionEnabled(),
         config.get_evictable_default(/*is_vector=*/false, /*is_index=*/false),
         config.get_evictable_default(/*is_vector=*/true, /*is_index=*/false),
     };
@@ -247,8 +251,6 @@ ResolveFieldDataCachePolicy(const SealedFieldLayoutPtr& schema,
                             bool in_load_list,
                             const FieldDataPolicyDefaults& defaults) {
     const bool is_vector = IsVectorDataType((*schema)[id].get_data_type());
-    const auto [has_setting, evictable] =
-        schema->EvictableEnabled(id, is_vector, /*is_index=*/false);
     auto warmup = CacheWarmupPolicy::CacheWarmupPolicy_Disable;
     if (in_load_list) {
         warmup =
@@ -259,6 +261,13 @@ ResolveFieldDataCachePolicy(const SealedFieldLayoutPtr& schema,
                                        /*is_index=*/false,
                                        /*in_load_list=*/true);
     }
+    // Keep one projection for equally warmed fields when eviction is off.
+    // The schema retains the overrides for subsequent planning passes.
+    if (!defaults.eviction_enabled) {
+        return {warmup, false};
+    }
+    const auto [has_setting, evictable] =
+        schema->EvictableEnabled(id, is_vector, /*is_index=*/false);
     return {warmup,
             has_setting ? evictable
                         : (is_vector ? defaults.vector_support_eviction
@@ -8691,8 +8700,11 @@ ChunkedSegmentSealedImpl::resolve_field_data_warmup_policy(
             return index_warmup_policy;
         }
 
-        switch (milvus::cachinglayer::Manager::GetInstance()
-                    .getVectorIndexCacheWarmupPolicy()) {
+        if (!vector_index_warmup) {
+            vector_index_warmup = cachinglayer::Manager::GetInstance()
+                                      .getVectorIndexCacheWarmupPolicy();
+        }
+        switch (*vector_index_warmup) {
             case CacheWarmupPolicy::CacheWarmupPolicy_Sync:
                 return "sync";
             case CacheWarmupPolicy::CacheWarmupPolicy_Async:

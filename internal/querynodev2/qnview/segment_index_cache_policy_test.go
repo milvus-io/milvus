@@ -24,15 +24,19 @@ func TestQueryViewIndexCachePolicyUsesSelectedDefinition(t *testing.T) {
 	}
 	legacy := []*commonpb.KeyValuePair{{Key: common.EvictableKey, Value: "true"}}
 	explicit := &indexpb.IndexInfo{
-		IndexID:         5,
+		IndexID: 5, FieldID: field.FieldID,
 		UserIndexParams: []*commonpb.KeyValuePair{{Key: common.ParamsKey, Value: `{"evictable":false}`}},
 	}
-	inherited := &indexpb.IndexInfo{IndexID: 6}
+	inherited := &indexpb.IndexInfo{IndexID: 6, FieldID: field.FieldID}
 	indexes := []*querypb.FieldIndexInfo{
 		{IndexID: 5, FieldID: field.FieldID, IndexParams: common.CloneKeyValuePairs(legacy)},
 		{IndexID: 6, FieldID: field.FieldID},
 	}
-	applyQueryViewIndexCachePolicy(indexes, map[int64]*indexpb.IndexInfo{5: explicit, 6: inherited}, schema)
+	policies := queryViewIndexCachePolicies([]*indexpb.IndexInfo{explicit, inherited}, schema)
+	applyQueryViewIndexCachePolicy(indexes, policies)
+	local := &querypb.FieldIndexInfo{IndexID: 6, FieldID: field.FieldID, IndexParams: []*commonpb.KeyValuePair{{Key: common.EvictableKey, Value: "false"}, {Key: common.WarmupKey, Value: "disable"}}}
+	applyQueryViewIndexCachePolicy([]*querypb.FieldIndexInfo{local}, policies)
+	require.Equal(t, map[string]string{common.EvictableKey: "false", common.WarmupKey: "disable"}, funcutil.KeyValuePair2Map(local.IndexParams))
 	require.Equal(t, map[string]string{common.EvictableKey: "false", common.WarmupKey: "sync"}, funcutil.KeyValuePair2Map(indexes[0].GetIndexParams()))
 	require.Equal(t, map[string]string{common.EvictableKey: "true", common.WarmupKey: "sync"}, funcutil.KeyValuePair2Map(indexes[1].GetIndexParams()))
 	require.Equal(t, "true", legacy[0].GetValue())

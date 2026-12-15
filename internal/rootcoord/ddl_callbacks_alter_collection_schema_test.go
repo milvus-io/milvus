@@ -1546,6 +1546,16 @@ func withOkTso(t *testing.T) tso.Allocator {
 }
 
 func TestPrepareBoundFieldIndex(t *testing.T) {
+	t.Run("bound AutoIndex preserves runtime eviction policy", func(t *testing.T) {
+		coll, plan := newBoundIndexTestPlan()
+		plan.IndexExtraParams = []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: common.AutoIndexName}, {Key: common.ParamsKey, Value: `{"evictable":false}`}}
+		c := newTestCore(withMixCoord(withNoIndexMixCoord(t)), withValidIDAllocator(), withTsoAllocator(withOkTso(t)))
+		idx, err := c.prepareBoundFieldIndex(context.Background(), coll, plan)
+		require.NoError(t, err)
+		info := idx.GetIndexInfo()
+		require.Equal(t, "false", funcutil.KeyValuePair2Map(info.GetIndexParams())[common.EvictableKey])
+		require.Equal(t, "false", funcutil.KeyValuePair2Map(info.GetUserIndexParams())[common.EvictableKey])
+	})
 	t.Run("happy path materializes replay-deterministic index", func(t *testing.T) {
 		coll, plan := newBoundIndexTestPlan()
 		fieldCacheParams := []*commonpb.KeyValuePair{

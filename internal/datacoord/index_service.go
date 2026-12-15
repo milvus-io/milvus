@@ -342,15 +342,6 @@ func (s *Server) CreateIndex(ctx context.Context, req *indexpb.CreateIndexReques
 	return status, nil
 }
 
-func validateEvictableIndexParams(params []*commonpb.KeyValuePair) error {
-	for _, param := range params {
-		if param.GetKey() == common.EvictableKey {
-			return common.ValidateEvictableEnabled(param.GetValue())
-		}
-	}
-	return nil
-}
-
 func UpdateParams(idx *model.Index, from []*commonpb.KeyValuePair, updates []*commonpb.KeyValuePair) []*commonpb.KeyValuePair {
 	updateKeys := make([]string, 0, len(updates))
 	for _, param := range updates {
@@ -429,7 +420,7 @@ func (s *Server) AlterIndex(ctx context.Context, req *indexpb.AlterIndexRequest)
 	}
 
 	reqIndexParamMap := funcutil.KeyValuePair2Map(req.GetParams())
-	if err := validateEvictableIndexParams(req.GetParams()); err != nil {
+	if err := indexparamcheck.ValidateEvictableIndexParams(req.GetParams()); err != nil {
 		return merr.Status(merr.Wrap(err, "invalid evictable index params")), nil
 	}
 

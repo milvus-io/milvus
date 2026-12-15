@@ -125,7 +125,9 @@ policy-based eviction occurs.
 
 The four QueryNode defaults are refreshable. Storage V3 field-data loading
 captures the warmup and evictable defaults once when a load/reopen planning pass
-creates its cache-slot tasks. Every task carries its resolved policy through
+creates its cache-slot tasks. This snapshot includes the vector-index warmup
+default used for raw vectors without a usable index.
+Every task carries its resolved policy through
 size estimation and translator construction. Existing cache slots and tasks
 that are already planned or in flight keep that snapshot; a later planning pass
 observes refreshed defaults. Field/index and collection metadata continue to
@@ -141,9 +143,14 @@ Proxy validates collection and field properties:
 - Loaded collections reject in-place changes to evictable field or collection
   properties, matching existing reload-style semantics.
 
+Index creation rejects conflicting values of `evictable` at the top level
+and inside the JSON `params` object. This prevents a later parameter reorder
+from changing the effective policy.
+
 DataCoord validates index properties:
 
-- Index create and alter accept `evictable`.
+- Index create and alter accept `evictable`. Both standalone and bound
+  AutoIndex requests preserve explicit runtime settings.
 - Non-boolean values are rejected.
 - Runtime configurable index parameters are filtered out of index build
   parameter comparison and snapshot restore paths.
@@ -180,8 +187,10 @@ evictable only when every child field in that group is evictable.
 
 Storage V3 keeps the existing load/reopen planner boundaries, then partitions
 each planned entry by the fields' effective `(warmup, evictable)` values.
-Fields with the same pair share one projected reader and cache slot; fields
-with different pairs use independent projections and cache keys. For each
+When global eviction is disabled, the planner uses `false` for every field's
+effective evictability without changing the stored settings. Fields with the
+same pair share one projected reader and cache slot. Fields with different
+pairs use independent projections and cache keys. For each
 physical column group, the planner fetches one complete physical-column size
 matrix and shares that immutable estimate across all projected tasks; each
 translator selects the columns in its own projection. `mmap` does not

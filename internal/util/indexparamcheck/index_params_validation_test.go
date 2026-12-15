@@ -179,6 +179,17 @@ func TestValidateIndexParams(t *testing.T) {
 }
 
 func TestExpandIndexParams(t *testing.T) {
+	t.Run("conflicting eviction policies are rejected in either order", func(t *testing.T) {
+		nested := &commonpb.KeyValuePair{Key: common.ParamsKey, Value: `{"evictable":false}`}
+		outer := &commonpb.KeyValuePair{Key: common.EvictableKey, Value: "true"}
+		for _, params := range [][]*commonpb.KeyValuePair{{nested, outer}, {outer, nested}} {
+			_, err := ExpandIndexParams(params)
+			assert.ErrorContains(t, err, "conflicting evictable")
+		}
+		outer.Value = "False"
+		_, err := ExpandIndexParams([]*commonpb.KeyValuePair{nested, outer})
+		assert.NoError(t, err)
+	})
 	t.Run("flat_and_json_params", func(t *testing.T) {
 		params, err := ExpandIndexParams([]*commonpb.KeyValuePair{
 			{Key: common.IndexTypeKey, Value: "SPARSE_INVERTED_INDEX"},

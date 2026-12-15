@@ -53,6 +53,7 @@ type SegmentResourceManager struct {
 }
 
 type viewResources struct {
+	indexPolicies    map[int64]indexCachePolicy
 	req              AcquireSegments
 	ctx              context.Context
 	cancel           context.CancelFunc
@@ -222,12 +223,14 @@ func (m *SegmentResourceManager) prepareView(v *viewResources) {
 			}
 			continue
 		}
+		policies := queryViewIndexCachePolicies(collection.IndexInfos(), collection.Schema())
 		m.mu.Lock()
 		if v.released {
 			m.mu.Unlock()
 			collection.Release()
 			return
 		}
+		v.indexPolicies = policies
 		v.collection = collection
 		for _, b := range v.bindings {
 			b.resource.wakeLocked()
