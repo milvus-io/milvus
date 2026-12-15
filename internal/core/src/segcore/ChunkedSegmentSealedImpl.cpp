@@ -8930,13 +8930,17 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
                    !stale.contains(name);
         });
 
-    if (segment_load_info.HasManifestPath() &&
-        !diff.struct_offsets_to_build.empty()) {
-        // Offsets are built after Vortex expansion and before defaults and drops.
-        std::unordered_set<FieldId> available;
+    // Whole-group expansion may supply fields outside the logical projection.
+    // Both offset source selection and default planning use that same set.
+    const bool select_sources = segment_load_info.HasManifestPath() &&
+                                !diff.struct_offsets_to_build.empty();
+    std::unordered_set<FieldId> projected;
+    if (select_sources || !defaults.empty()) {
         diff.ForEachColumnGroup([&](const auto& action) {
-            available.insert(action.field_ids.begin(), action.field_ids.end());
+            projected.insert(action.field_ids.begin(), action.field_ids.end());
         });
+    }
+    if (select_sources) {
         for (auto& [name, build] : diff.struct_offsets_to_build) {
             build.source = ChooseStructOffsetSource(
                 *schema_snapshot,
@@ -8945,10 +8949,10 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
                 build.children,
                 [&](FieldId id) {
                     return !defaults.contains(id) &&
-                           (available.contains(id) ||
+                           (projected.contains(id) ||
                             existing.stored_fields.contains(id));
                 });
-            if (build.source && !available.contains(*build.source)) {
+            if (build.source && !projected.contains(*build.source)) {
                 const auto it = existing.proxy_mmap.find(*build.source);
                 if (it != existing.proxy_mmap.end()) {
                     build.retained_source_mmap = it->second;
@@ -8980,12 +8984,6 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
     if (diff.fields_to_fill_default.empty()) {
         return;
     }
-    // Whole-group expansion may supply more fields than the logical projection.
-    // Binlog members are already excluded by ComputeDiffDefaultFields.
-    std::unordered_set<FieldId> projected;
-    diff.ForEachColumnGroup([&](const auto& action) {
-        projected.insert(action.field_ids.begin(), action.field_ids.end());
-    });
     std::erase_if(diff.fields_to_fill_default, [&](FieldId field) {
         if (existing.raw_ready_fields.contains(field) ||
             projected.contains(field) || target_index(field).has_raw ||
@@ -8993,36 +8991,52 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
             diff.default_fields_to_mark_only.push_back(field);
             return true;
         }
-        if (auto build = diff.text_indexes_to_create.find(field);
-            build != diff.text_indexes_to_create.end()) {
-            const auto name =
-                GetStructNameForArrayField((*schema_snapshot)[field]);
-            // Adding a child rebuilds the table, but a retained sibling
-            // still describes the same element domain for these rows.
-            if (name && !rebuild_all && existing.fields) {
-                const auto counts = existing.struct_element_counts.find(*name);
-                const auto offsets = diff.struct_offsets_to_build.find(*name);
-                if (counts != existing.struct_element_counts.end() &&
-                    counts->second.rows == segment_load_info.GetNumOfRows() &&
-                    offsets != diff.struct_offsets_to_build.end() &&
-                    offsets->second.source) {
-                    const auto source = *offsets->second.source;
-                    if (!projected.contains(source) &&
-                        existing.fields->has_field(source) &&
-                        GetStructNameForArrayField(
-                            (*existing.fields)[source]) == name) {
-                        build->second.default_elements =
-                            counts->second.elements;
-                    }
-                }
-            }
-        }
         diff.default_field_policies.emplace(
             field,
             PrepareFieldLoadPolicy(
                 {field}, segment_load_info, schema_snapshot, config, false));
         return false;
     });
+    if (diff.text_indexes_to_create.empty() ||
+        diff.default_field_policies.empty()) {
+        return;
+    }
+    // Decide once per parent. BuildStructElementOffsets excludes all
+    // backfilled children, including mark-only fields, from source selection.
+    for (const auto& [name, offsets] : diff.struct_offsets_to_build) {
+        int64_t elements = 0;
+        if (!offsets.source) {
+            if (!std::all_of(
+                    offsets.children.begin(),
+                    offsets.children.end(),
+                    [&](FieldId id) { return defaults.contains(id); })) {
+                continue;
+            }
+            // The entire struct is new. BuildAllZeros produces no elements.
+        } else {
+            // Adding a child rebuilds the table, but a retained sibling
+            // still describes the same element domain for these rows.
+            const auto source = *offsets.source;
+            const auto counts = existing.struct_element_counts.find(name);
+            if (rebuild_all || !existing.fields ||
+                counts == existing.struct_element_counts.end() ||
+                counts->second.rows != segment_load_info.GetNumOfRows() ||
+                projected.contains(source) ||
+                !existing.fields->has_field(source) ||
+                GetStructNameForArrayField((*existing.fields)[source]) !=
+                    name) {
+                continue;
+            }
+            elements = counts->second.elements;
+        }
+        for (const auto id : offsets.children) {
+            if (auto it = diff.text_indexes_to_create.find(id);
+                it != diff.text_indexes_to_create.end() &&
+                diff.default_field_policies.contains(id)) {
+                it->second.default_elements = elements;
+            }
+        }
+    }
 }
 
 void

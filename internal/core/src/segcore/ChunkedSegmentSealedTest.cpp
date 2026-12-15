@@ -2347,6 +2347,8 @@ TEST(test_chunk_segment, PlanStructOffsetsOncePerChangedParent) {
     existing.struct_element_counts["items"].rows = 5;
     existing.stored_fields.clear();
     EXPECT_FALSE(count().has_value());
+    diff.fields_to_fill_default.push_back(label);
+    EXPECT_EQ(count(), 0);
 }
 
 TEST(test_chunk_segment, ReadStateLoadScopeReleasesStructOffsets) {

@@ -67,7 +67,7 @@ struct TextIndexBuildInfo {
     // A retained source may use a different backing than the new index.
     std::optional<bool> retained_source_mmap{};
     std::optional<RetainedVortexSource> retained_vortex{};
-    // Known when a new default child reuses published struct offsets.
+    // Zero for a new struct, or the published count for a retained source.
     std::optional<int64_t> default_elements{};
 
     static TextIndexBuildInfo

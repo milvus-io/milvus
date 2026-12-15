@@ -438,6 +438,13 @@ TEST_F(SegmentResourceEstimatorTest, DefaultStructTextSourceOnlyWhenScanned) {
     const auto fallback = EstimateFixtureDiff(request, target, diff, layout);
     EXPECT_GE(fallback.profile.added_usage.disk_bytes,
               64000 * sizeof(uint32_t));
+    build.default_elements = 0;
+    const auto empty = EstimateFixtureDiff(request, target, diff, layout);
+    EXPECT_GE(empty.profile.added_usage.disk_bytes, 1000 * sizeof(uint64_t));
+    EXPECT_LT(empty.profile.added_usage.disk_bytes,
+              1000 * sizeof(uint64_t) + 1024);
+    EXPECT_GE(empty.profile.private_overhead.memory_bytes,
+              tantivy::DEFAULT_OVERALL_MEMORY_BUDGET_IN_BYTES);
     build.default_elements = 3000;
     const auto mapped = EstimateFixtureDiff(request, target, diff, layout);
     const auto bytes = mapped.profile.added_usage.disk_bytes;
