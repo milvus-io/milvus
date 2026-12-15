@@ -2877,6 +2877,7 @@ type proxyConfig struct {
 	RoleNameValidationAllowedChars    ParamItem `refreshable:"true"`
 	MaxTaskNum                        ParamItem `refreshable:"false"`
 	EnableAutoLoad                    ParamItem `refreshable:"true"`
+	EnableByteUsageMetrics            ParamItem `refreshable:"true"`
 	DDLConcurrency                    ParamItem `refreshable:"true"`
 	DCLConcurrency                    ParamItem `refreshable:"true"`
 	ExecuteDQLMaxTaskNum              ParamItem `refreshable:"false"`
@@ -3204,6 +3205,15 @@ func (p *proxyConfig) init(base *BaseTable) {
 		Export:       true,
 	}
 	p.EnableAutoLoad.Init(base.mgr)
+
+	p.EnableByteUsageMetrics = ParamItem{
+		Key:          "proxy.enableByteUsageMetrics",
+		Version:      "3.1.0",
+		DefaultValue: "false",
+		Doc:          "Publish logical read and write byte counters without a request usage reporter. Metered reads use batch reduction and require column size statistics.",
+		Export:       true,
+	}
+	p.EnableByteUsageMetrics.Init(base.mgr)
 
 	p.DDLConcurrency = ParamItem{
 		Key:          "proxy.ddlConcurrency",

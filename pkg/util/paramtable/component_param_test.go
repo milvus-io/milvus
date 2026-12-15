@@ -502,6 +502,22 @@ func TestProxyEnableAutoLoad(t *testing.T) {
 	assert.False(t, item.GetAsBool())
 }
 
+func TestProxyEnableByteUsageMetrics(t *testing.T) {
+	base := NewBaseTable(SkipRemote(true), SkipEnv(true))
+	params := proxyConfig{}
+	params.init(base)
+	item := &params.EnableByteUsageMetrics
+
+	assert.Equal(t, "proxy.enableByteUsageMetrics", item.Key)
+	assert.True(t, item.Export)
+	assert.Equal(t, "false", item.DefaultValue)
+	assert.False(t, item.GetAsBool())
+	assert.NoError(t, base.Save(item.Key, "true"))
+	assert.True(t, item.GetAsBool())
+	assert.NoError(t, base.Save(item.Key, "false"))
+	assert.False(t, item.GetAsBool())
+}
+
 func TestQueryCoordAutoRelease(t *testing.T) {
 	base := NewBaseTable(SkipRemote(true), SkipEnv(true))
 	params := queryCoordConfig{}
