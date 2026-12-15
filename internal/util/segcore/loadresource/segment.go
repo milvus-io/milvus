@@ -67,31 +67,25 @@ func DefaultSegmentFinalEstimateOptions() SegmentFinalEstimateOptions {
 }
 
 type SegmentLoadingEstimateOptions struct {
-	MmapVectorField                    bool
-	MmapScalarField                    bool
-	DeltaDataExpansionFactor           float64
-	JSONKeyStatsExpansionFactor        float64
-	TextIndexExpansionFactor           float64
-	TieredEvictionEnabled              bool
-	PreferFieldDataWhenIndexHasRawData bool
-	TempSegmentIndexFactor             float64
-	StringJSONMemoryFactor             float64
-	ExternalRawDataFactor              float64
+	DeltaDataExpansionFactor    float64
+	JSONKeyStatsExpansionFactor float64
+	TextIndexExpansionFactor    float64
+	TieredEvictionEnabled       bool
+	TempSegmentIndexFactor      float64
+	StringJSONMemoryFactor      float64
+	ExternalRawDataFactor       float64
 }
 
 func DefaultSegmentLoadingEstimateOptions() SegmentLoadingEstimateOptions {
 	queryNodeCfg := &paramtable.Get().QueryNodeCfg
 	return SegmentLoadingEstimateOptions{
-		MmapVectorField:                    queryNodeCfg.MmapVectorField.GetAsBool(),
-		MmapScalarField:                    queryNodeCfg.MmapScalarField.GetAsBool(),
-		DeltaDataExpansionFactor:           queryNodeCfg.DeltaDataExpansionRate.GetAsFloat(),
-		JSONKeyStatsExpansionFactor:        queryNodeCfg.JSONKeyStatsExpansionFactor.GetAsFloat(),
-		TextIndexExpansionFactor:           queryNodeCfg.TextIndexExpansionFactor.GetAsFloat(),
-		TieredEvictionEnabled:              queryNodeCfg.TieredEvictionEnabled.GetAsBool(),
-		PreferFieldDataWhenIndexHasRawData: queryNodeCfg.PreferFieldDataWhenIndexHasRawData.GetAsBool(),
-		TempSegmentIndexFactor:             queryNodeCfg.InterimIndexMemExpandRate.GetAsFloat(),
-		StringJSONMemoryFactor:             queryNodeCfg.StringJSONMemoryFactor.GetAsFloat(),
-		ExternalRawDataFactor:              queryNodeCfg.ExternalCollectionRawDataFactor.GetAsFloat(),
+		DeltaDataExpansionFactor:    queryNodeCfg.DeltaDataExpansionRate.GetAsFloat(),
+		JSONKeyStatsExpansionFactor: queryNodeCfg.JSONKeyStatsExpansionFactor.GetAsFloat(),
+		TextIndexExpansionFactor:    queryNodeCfg.TextIndexExpansionFactor.GetAsFloat(),
+		TieredEvictionEnabled:       queryNodeCfg.TieredEvictionEnabled.GetAsBool(),
+		TempSegmentIndexFactor:      queryNodeCfg.InterimIndexMemExpandRate.GetAsFloat(),
+		StringJSONMemoryFactor:      queryNodeCfg.StringJSONMemoryFactor.GetAsFloat(),
+		ExternalRawDataFactor:       queryNodeCfg.ExternalCollectionRawDataFactor.GetAsFloat(),
 	}
 }
 
