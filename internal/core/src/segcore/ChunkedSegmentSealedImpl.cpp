@@ -9785,12 +9785,11 @@ ChunkedSegmentSealedImpl::PrepareLoadPlan(
     next.LoadPlanningMetadata();
     PrepareLoadActions(next, diff, layout, existing);
     CheckCancellation(op_ctx, id_, "PrepareLoadPlan");
-    return std::make_unique<PreparedLoadPlan>(
-        PreparedLoadPlan{this,
-                         std::move(base),
-                         std::move(next),
-                         std::move(layout),
-                         std::move(diff)});
+    return std::make_unique<PreparedLoadPlan>(this,
+                                              std::move(base),
+                                              std::move(next),
+                                              std::move(layout),
+                                              std::move(diff));
 }
 
 bool
@@ -9801,8 +9800,11 @@ ChunkedSegmentSealedImpl::ExecuteLoadPlan(milvus::OpContext* op_ctx,
     milvus::monitor::SegmentLoadTiming::SwitchTo(
         &timing, milvus::monitor::SegmentLoadPhase::Prepare);
     AssertInfo(plan.owner == this, "load plan belongs to another segment");
-    AssertInfo(!plan.consumed, "load plan has already been consumed");
-    plan.consumed = true;
+    {
+        std::lock_guard lock(plan.action_mutex);
+        AssertInfo(!plan.consumed, "load plan has already been consumed");
+        plan.consumed = true;
+    }
     CheckCancellation(op_ctx, id_, "ExecuteLoadPlan");
     const auto current = CapturePublishedState();
     if (plan.base.lock() != current) {

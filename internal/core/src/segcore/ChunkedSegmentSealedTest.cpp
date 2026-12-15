@@ -4134,11 +4134,17 @@ TEST(PreparedSegmentLoadPlanTest, StalePlanDoesNotReadPayload) {
     sealed->SetLoadInfo(info);
     auto plan = sealed->PrepareLoadPlan(nullptr);
     ASSERT_FALSE(plan->diff.binlogs_to_load.empty());
+    CSegmentLoadEstimate estimate{};
+    auto status = EstimatePreparedSegmentLoad(plan.get(), {}, &estimate);
+    ASSERT_EQ(status.error_code, 0) << status.error_msg;
     // A metadata publication retires the base. The plan must not keep its
     // runtime alive, and a stale Execute must not try the inaccessible file.
     sealed->SetLoadInfo(info);
     EXPECT_TRUE(plan->base.expired());
     EXPECT_FALSE(sealed->ExecuteLoadPlan(nullptr, *plan));
+    status = EstimatePreparedSegmentLoad(plan.get(), {}, &estimate);
+    ASSERT_NE(status.error_code, 0);
+    free(const_cast<char*>(status.error_msg));
     EXPECT_THROW(sealed->ExecuteLoadPlan(nullptr, *plan), SegcoreError);
 }
 

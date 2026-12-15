@@ -425,7 +425,9 @@ class ChunkedSegmentSealedImpl : public SegmentSealed {
         SegmentLoadInfo load_info;
         SealedFieldLayoutPtr fields;
         LoadDiff diff;
-        bool consumed{false};  // Protected by the owner's reopen_mutex_.
+        // Estimates borrow the actions until execution takes ownership.
+        std::mutex action_mutex{};
+        bool consumed{false};
     };
 
     /**

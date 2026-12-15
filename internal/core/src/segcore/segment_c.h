@@ -136,7 +136,9 @@ AsyncPrepareSegmentLoadPlan(CSegmentInterface segment,
                             const int64_t* load_fields,
                             int64_t field_count);
 
-// Reads only the prepared plan and returns values with no borrowed buffers.
+// Finish estimates before executing the plan once. Execution consumes the
+// actions even on failure or a stale result. Release only after all estimates
+// and the execution future have completed. The estimate owns no plan buffers.
 CStatus
 EstimatePreparedSegmentLoad(CSegmentLoadPlan plan,
                             CSegmentLoadEstimateOptions options,

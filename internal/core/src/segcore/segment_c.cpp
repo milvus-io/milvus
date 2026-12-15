@@ -412,9 +412,11 @@ EstimatePreparedSegmentLoad(CSegmentLoadPlan handle,
     try {
         AssertInfo(handle && output, "load plan or estimate output is null");
         *output = {};
-        const auto& plan = *static_cast<
+        auto& plan = *static_cast<
             milvus::segcore::ChunkedSegmentSealedImpl::PreparedLoadPlan*>(
             handle);
+        std::lock_guard lock(plan.action_mutex);
+        AssertInfo(!plan.consumed, "load plan has already been consumed");
         const auto profile = milvus::segcore::EstimateLoadDiffResources(
             plan.load_info, plan.diff, plan.fields, options);
         const auto& result = profile.resources;
