@@ -12,9 +12,9 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/msgpb"
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/walsummary"
-	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/walimpls/impls/walimplstest"
 )
@@ -67,9 +67,9 @@ func TestDispatchPipelinePreservesDeletesAcrossBothHandoffs(t *testing.T) {
 		entered, resume := make(chan struct{}), make(chan struct{})
 		var release sync.Once
 		defer release.Do(func() { close(resume) })
-		var applyOriginal func(*fakeSegment, context.Context, *streamingpb.TransformLogEntry) error
-		mockey.Mock((*fakeSegment).ApplyTransform).Origin(&applyOriginal).To(func(s *fakeSegment, ctx context.Context, entry *streamingpb.TransformLogEntry) error {
-			if entry.TimeTick == 1 {
+		var applyOriginal func(*fakeSegment, context.Context, *qnview.PreparedTransformEntry) error
+		mockey.Mock((*fakeSegment).ApplyTransform).Origin(&applyOriginal).To(func(s *fakeSegment, ctx context.Context, entry *qnview.PreparedTransformEntry) error {
+			if entry.TimeTick() == 1 {
 				close(entered)
 				select {
 				case <-resume:

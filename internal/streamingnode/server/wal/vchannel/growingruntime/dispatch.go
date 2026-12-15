@@ -69,14 +69,23 @@ func (r *Runtime) getOrCreateSegment(segmentID int64, partitionID int64) *growin
 	return segment
 }
 
-func (r *Runtime) segmentsSnapshot() []*growingSegment {
+func (r *Runtime) segmentsSnapshotForPartition(partitionID int64) []*growingSegment {
 	if r == nil {
 		return nil
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	segments := make([]*growingSegment, 0, len(r.segments))
+	if len(r.segments) == 0 {
+		return nil
+	}
+	var segments []*growingSegment
 	for _, segment := range r.segments {
+		if partitionID != common.AllPartitionsID && segment.partitionID != partitionID {
+			continue
+		}
+		if segments == nil {
+			segments = make([]*growingSegment, 0, len(r.segments))
+		}
 		segments = append(segments, segment)
 	}
 	return segments
@@ -201,10 +210,14 @@ func (r *Runtime) applyLiveDeleteMessage(ctx context.Context, msg message.Immuta
 			return err
 		}
 		for _, effect := range effects {
+			segments := r.segmentsSnapshotForPartition(effect.partitionID)
+			if len(segments) == 0 {
+				continue
+			}
 			keys := storage.ParseIDs2PrimaryKeysBatch(effect.keys)
 			// Transaction bodies share the outer Commit visibility timestamp.
 			timestamps := repeatedTimeTicks(msg.TimeTick(), keys.Len())
-			if err := r.deleteFromSegments(ctx, effect.partitionID, keys, timestamps); err != nil {
+			if err := deleteFromSegments(ctx, segments, keys, timestamps); err != nil {
 				return err
 			}
 		}
@@ -225,21 +238,24 @@ func (r *Runtime) applyTransformLogEntry(ctx context.Context, entry *streamingpb
 		return nil
 	}
 	for _, block := range entry.GetDelete().GetBlocks() {
-		if err := r.deleteFromSegments(ctx, block.GetPartitionId(), storage.ParseIDs2PrimaryKeysBatch(block.GetPrimaryKeys()), deleteTimestampsFromTransformLogBlock(entry.GetTimeTick(), block)); err != nil {
+		segments := r.segmentsSnapshotForPartition(block.GetPartitionId())
+		if len(segments) == 0 {
+			continue
+		}
+		keys := storage.ParseIDs2PrimaryKeysBatch(block.GetPrimaryKeys())
+		timestamps := deleteTimestampsFromTransformLogBlock(entry.GetTimeTick(), block)
+		if err := deleteFromSegments(ctx, segments, keys, timestamps); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (r *Runtime) deleteFromSegments(ctx context.Context, partitionID int64, primaryKeys storage.PrimaryKeys, timestamps []typeutil.Timestamp) error {
+func deleteFromSegments(ctx context.Context, segments []*growingSegment, primaryKeys storage.PrimaryKeys, timestamps []typeutil.Timestamp) error {
 	if primaryKeys.Len() == 0 {
 		return nil
 	}
-	for _, segment := range r.segmentsSnapshot() {
-		if partitionID != common.AllPartitionsID && segment.partitionID != partitionID {
-			continue
-		}
+	for _, segment := range segments {
 		if err := segment.applyDelete(ctx, primaryKeys, timestamps); err != nil {
 			return err
 		}

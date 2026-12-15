@@ -231,7 +231,7 @@ func (s *fakeSegment) TransformStartAfterTimeTick() uint64 {
 	return s.startAfter
 }
 
-func (s *fakeSegment) ApplyTransform(_ context.Context, entry *streamingpb.TransformLogEntry) error {
+func (s *fakeSegment) ApplyTransform(_ context.Context, entry *qnview.PreparedTransformEntry) error {
 	if s.err != nil {
 		return s.err
 	}
@@ -246,7 +246,7 @@ func (s *fakeSegment) ApplyTransform(_ context.Context, entry *streamingpb.Trans
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.applied = append(s.applied, entry.GetTimeTick())
+	s.applied = append(s.applied, entry.TimeTick())
 	return nil
 }
 
@@ -853,7 +853,7 @@ func TestTrimReleasesPayloadsButRetainsViewRange(t *testing.T) {
 	b.guards[2] = 1
 	b.guards[6] = 1
 	for tick := uint64(1); tick <= 8; tick++ {
-		b.entries = append(b.entries, &streamingpb.TransformLogEntry{TimeTick: tick})
+		b.entries = append(b.entries, qnview.NewPreparedTransformEntry(&streamingpb.TransformLogEntry{TimeTick: tick}))
 	}
 	backing := b.entries[:cap(b.entries)]
 	b.trimLocked()
@@ -873,8 +873,64 @@ func TestTrimReleasesPayloadsButRetainsViewRange(t *testing.T) {
 	b.trimLocked()
 	require.Equal(t, uint64(6), b.retentionStart.Load())
 	require.Len(t, b.entries, 2)
-	require.Equal(t, uint64(7), b.entries[0].GetTimeTick())
+	require.Equal(t, uint64(7), b.entries[0].TimeTick())
 	for _, entry := range backing[len(b.entries):] {
 		require.Nil(t, entry)
+	}
+}
+
+type preparedRecordingSegment struct {
+	*fakeSegment
+	received []*qnview.PreparedTransformEntry
+}
+
+func (s *preparedRecordingSegment) ApplyTransform(_ context.Context, entry *qnview.PreparedTransformEntry) error {
+	s.received = append(s.received, entry)
+	return nil
+}
+
+type wrappedRecordingSegment struct {
+	qnview.TransformSegment
+}
+
+func (s wrappedRecordingSegment) UnwrapTransformSegment() qnview.TransformSegment {
+	return s.TransformSegment
+}
+
+func TestPreparedEntrySharedByLiveAndReplaySegments(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	streams := newFakeStreamManager()
+	buffer := New(streams, 2)
+	defer buffer.Close()
+	guard, err := buffer.Acquire(ctx, newTestQueryView("v1", 50))
+	require.NoError(t, err)
+	defer guard.Release()
+	stream := streams.stream("v1")
+	stream.emit(wal.TransformLogStreamEvent{VChannel: "v1", SyncUp: &wal.TransformLogSyncUp{TimeTick: 50}})
+
+	entry := &streamingpb.TransformLogEntry{TimeTick: 60}
+	var segments []*preparedRecordingSegment
+	for i := range 4 {
+		if i == 2 {
+			// The first pair is live. The second pair must replay the same entry.
+			stream.emit(wal.TransformLogStreamEvent{VChannel: "v1", Entry: entry})
+		}
+		s := &preparedRecordingSegment{fakeSegment: &fakeSegment{id: int64(i + 1), vchannel: "v1", startAfter: 50}}
+		segments = append(segments, s)
+		var target qnview.TransformSegment = s
+		if i%2 == 1 {
+			target = wrappedRecordingSegment{wrappedRecordingSegment{s}}
+		}
+		reg, err := buffer.RegisterSegment(ctx, target)
+		require.NoError(t, err)
+		defer reg.Unregister()
+		require.NoError(t, reg.WaitCatchup(ctx))
+	}
+
+	for _, s := range segments {
+		require.Len(t, s.received, 1)
+		require.Equal(t, entry.GetTimeTick(), s.received[0].TimeTick())
+		require.Same(t, segments[0].received[0], s.received[0])
 	}
 }

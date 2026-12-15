@@ -37,8 +37,8 @@ func TestDispatchDynamicConcurrency(t *testing.T) {
 	stream.emit(wal.TransformLogStreamEvent{VChannel: "v", SyncUp: &wal.TransformLogSyncUp{TimeTick: 600}})
 	entered, release := make(chan struct{}, 4), make(chan struct{})
 	var once sync.Once
-	patch := mockey.Mock((*fakeSegment).ApplyTransform).When(func(_ *fakeSegment, ctx context.Context, entry *streamingpb.TransformLogEntry) bool {
-		if entry.GetTimeTick() == 1 {
+	patch := mockey.Mock((*fakeSegment).ApplyTransform).When(func(_ *fakeSegment, ctx context.Context, entry *qnview.PreparedTransformEntry) bool {
+		if entry.TimeTick() == 1 {
 			entered <- struct{}{}
 			select {
 			case <-release:

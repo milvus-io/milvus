@@ -5,12 +5,11 @@ import (
 	"sync"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/querynodev2/qnview"
 	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
-	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
-	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -62,43 +61,32 @@ func (s *queryViewTransformSegment) TransformStartAfterTimeTick() uint64 {
 	return s.startAfter
 }
 
-func (s *queryViewTransformSegment) ApplyTransform(ctx context.Context, entry *streamingpb.TransformLogEntry) error {
-	if entry == nil {
-		return nil
-	}
-	deleteEntry := entry.GetDelete()
-	if deleteEntry == nil {
-		return nil
-	}
+func (s *queryViewTransformSegment) ApplyTransform(ctx context.Context, entry *qnview.PreparedTransformEntry) error {
 	if ctx == nil {
 		ctx = context.TODO()
 	}
-	for _, block := range deleteEntry.GetBlocks() {
-		blockPartitionID := block.GetPartitionId()
+	for _, block := range entry.DeleteBlocks() {
+		blockPartitionID := block.PartitionID()
 		if blockPartitionID != common.AllPartitionsID && blockPartitionID != s.PartitionID() {
 			mlog.Debug(ctx, "querynode transform segment skipped delete block by partition",
 				mlog.FieldSegmentID(s.ID()),
 				mlog.FieldPartitionID(s.PartitionID()),
 				mlog.Int64("blockPartitionID", blockPartitionID),
-				mlog.Uint64("timeTick", entry.GetTimeTick()),
+				mlog.Uint64("timeTick", entry.TimeTick()),
 			)
 			continue
 		}
-		pks, err := parseTransformDeletePrimaryKeys(block.GetPrimaryKeys())
+		pks, err := block.PrimaryKeys()
 		if err != nil {
 			return err
 		}
 		originalPKCount := pks.Len()
-		timestamps := make([]typeutil.Timestamp, pks.Len())
-		for i := range timestamps {
-			timestamps[i] = entry.GetTimeTick()
-		}
-		pks, timestamps = filterMaybeHitPrimaryKeys(s.segment, pks, timestamps)
+		pks, timestamps := filterMaybeHitPrimaryKeys(s.segment, block, pks)
 		if pks == nil || pks.Len() == 0 {
 			mlog.Debug(ctx, "querynode transform segment delete block filtered out",
 				mlog.FieldSegmentID(s.ID()),
 				mlog.FieldPartitionID(s.PartitionID()),
-				mlog.Uint64("timeTick", entry.GetTimeTick()),
+				mlog.Uint64("timeTick", entry.TimeTick()),
 				mlog.Int("originalPKCount", originalPKCount),
 				mlog.Int("filteredPKCount", 0),
 			)
@@ -107,7 +95,7 @@ func (s *queryViewTransformSegment) ApplyTransform(ctx context.Context, entry *s
 		mlog.Debug(ctx, "querynode transform segment applies delete block",
 			mlog.FieldSegmentID(s.ID()),
 			mlog.FieldPartitionID(s.PartitionID()),
-			mlog.Uint64("timeTick", entry.GetTimeTick()),
+			mlog.Uint64("timeTick", entry.TimeTick()),
 			mlog.Int("originalPKCount", originalPKCount),
 			mlog.Int("filteredPKCount", pks.Len()),
 		)
@@ -118,27 +106,6 @@ func (s *queryViewTransformSegment) ApplyTransform(ctx context.Context, entry *s
 	return nil
 }
 
-func parseTransformDeletePrimaryKeys(ids *schemapb.IDs) (pks storage.PrimaryKeys, err error) {
-	if ids == nil || ids.IdField == nil {
-		return nil, merr.WrapErrServiceInternalMsg("transform delete primary keys are empty")
-	}
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			pks = nil
-			if cause, ok := recovered.(error); ok {
-				err = merr.Wrap(cause, "failed to parse transform delete primary keys")
-			} else {
-				err = merr.WrapErrServiceInternalMsg("failed to parse transform delete primary keys: %v", recovered)
-			}
-		}
-	}()
-	pks = storage.ParseIDs2PrimaryKeysBatch(ids)
-	if pks == nil {
-		return nil, merr.WrapErrServiceInternalMsg("failed to parse transform delete primary keys")
-	}
-	return pks, nil
-}
-
 func (s *queryViewTransformSegment) Release(ctx context.Context) error {
 	s.releaseOnce.Do(func() {
 		s.releaseErr = s.segment.Release(ctx)
@@ -146,42 +113,55 @@ func (s *queryViewTransformSegment) Release(ctx context.Context) error {
 	return s.releaseErr
 }
 
-func filterMaybeHitPrimaryKeys(segment qvLoadedSegment, pks storage.PrimaryKeys, timestamps []typeutil.Timestamp) (storage.PrimaryKeys, []typeutil.Timestamp) {
+func filterMaybeHitPrimaryKeys(segment qvLoadedSegment, block *qnview.PreparedTransformDeleteBlock, pks storage.PrimaryKeys) (storage.PrimaryKeys, []typeutil.Timestamp) {
 	candidate, ok := segment.(qvPKCandidateSegment)
-	if !ok || pks == nil || pks.Len() == 0 || len(timestamps) != pks.Len() || !candidate.PkCandidateExist() {
-		return pks, timestamps
+	if !ok || pks == nil || pks.Len() == 0 || !candidate.PkCandidateExist() {
+		return pks, block.Timestamps()
 	}
 
-	raw := make([]storage.PrimaryKey, 0, pks.Len())
-	for i := 0; i < pks.Len(); i++ {
-		raw = append(raw, pks.Get(i))
+	lc, err := block.LocationsCache()
+	if err != nil || lc == nil {
+		return pks, block.Timestamps()
 	}
-	hits := candidate.BatchPkExist(storage.NewBatchLocationsCache(raw))
-	if len(hits) != len(raw) {
-		return pks, timestamps
+	hits := candidate.BatchPkExist(lc)
+	if len(hits) != lc.Size() {
+		return pks, block.Timestamps()
+	}
+	hitCount := 0
+	for _, hit := range hits {
+		if hit {
+			hitCount++
+		}
+	}
+	if hitCount == 0 {
+		return nil, nil
+	}
+	if hitCount == len(hits) {
+		return pks, block.Timestamps()
 	}
 
-	filtered, ok := newPrimaryKeysLike(pks)
+	filtered, ok := newPrimaryKeysLike(pks, hitCount)
 	if !ok {
-		return pks, timestamps
+		return pks, block.Timestamps()
 	}
-	filteredTimestamps := make([]typeutil.Timestamp, 0, len(timestamps))
+	raw := lc.PKs()
+	filteredTimestamps := make([]typeutil.Timestamp, 0, hitCount)
 	for i, hit := range hits {
 		if !hit {
 			continue
 		}
 		filtered.MustAppend(raw[i])
-		filteredTimestamps = append(filteredTimestamps, timestamps[i])
+		filteredTimestamps = append(filteredTimestamps, block.TimeTick())
 	}
 	return filtered, filteredTimestamps
 }
 
-func newPrimaryKeysLike(pks storage.PrimaryKeys) (storage.PrimaryKeys, bool) {
+func newPrimaryKeysLike(pks storage.PrimaryKeys, capacity int) (storage.PrimaryKeys, bool) {
 	switch pks.Type() {
 	case schemapb.DataType_Int64:
-		return storage.NewInt64PrimaryKeys(int64(pks.Len())), true
+		return storage.NewInt64PrimaryKeys(int64(capacity)), true
 	case schemapb.DataType_VarChar:
-		return storage.NewVarcharPrimaryKeys(int64(pks.Len())), true
+		return storage.NewVarcharPrimaryKeys(int64(capacity)), true
 	default:
 		return nil, false
 	}

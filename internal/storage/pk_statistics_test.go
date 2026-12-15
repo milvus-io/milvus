@@ -17,12 +17,41 @@
 package storage
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 
 	"github.com/milvus-io/milvus/internal/util/bloomfilter"
 )
+
+func TestBatchLocationsCacheConcurrent(t *testing.T) {
+	pks := []PrimaryKey{NewInt64PrimaryKey(42), NewVarCharPrimaryKey("abc")}
+	cache := NewBatchLocationsCache(pks)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for worker := range 16 {
+		wg.Go(func() {
+			<-start
+			for i := range 32 {
+				k := uint((worker+i)%12 + 1)
+				kind := bloomfilter.BasicBF
+				if worker%2 == 0 {
+					kind = bloomfilter.BlockedBF
+				}
+				got := cache.Locations(k, kind)
+				assert.Equal(t, [][]uint64{Locations(pks[0], k, kind), Locations(pks[1], k, kind)}, got)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	for _, kind := range []bloomfilter.BFType{bloomfilter.BasicBF, bloomfilter.BlockedBF} {
+		first := cache.Locations(12, kind)
+		assert.Same(t, &first[0], &cache.Locations(12, kind)[0])
+	}
+}
 
 func TestPkStatisticsPartialBounds(t *testing.T) {
 	empty := NewVarCharPrimaryKey("")

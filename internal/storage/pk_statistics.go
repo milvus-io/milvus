@@ -17,6 +17,7 @@
 package storage
 
 import (
+	"sync"
 	"unsafe"
 
 	"github.com/samber/lo"
@@ -194,8 +195,11 @@ func NewLocationsCache(pk PrimaryKey) *LocationsCache {
 	}
 }
 
+// BatchLocationsCache shares immutable keys and hash locations across concurrent
+// Bloom filter checks. Callers must treat the returned slices as read-only.
 type BatchLocationsCache struct {
 	pks []PrimaryKey
+	mu  sync.RWMutex
 	k   uint
 
 	// for block bf
@@ -216,23 +220,41 @@ func (lc *BatchLocationsCache) Size() int {
 func (lc *BatchLocationsCache) Locations(k uint, bfType bloomfilter.BFType) [][]uint64 {
 	switch bfType {
 	case bloomfilter.BasicBF:
-		if k > lc.k {
-			lc.k = k
-			lc.basicLocations = lo.Map(lc.pks, func(pk PrimaryKey, _ int) []uint64 {
-				return Locations(pk, lc.k, bfType)
-			})
+		lc.mu.RLock()
+		basicLocations, cachedK := lc.basicLocations, lc.k
+		lc.mu.RUnlock()
+		if k > cachedK {
+			lc.mu.Lock()
+			if k > lc.k {
+				// Replace the entire snapshot so readers can keep using the old one.
+				lc.basicLocations = lo.Map(lc.pks, func(pk PrimaryKey, _ int) []uint64 {
+					return Locations(pk, k, bfType)
+				})
+				lc.k = k
+			}
+			basicLocations, cachedK = lc.basicLocations, lc.k
+			lc.mu.Unlock()
 		}
-
-		return lo.Map(lc.basicLocations, func(locations []uint64, _ int) []uint64 { return locations[:k] })
+		if k == cachedK {
+			return basicLocations
+		}
+		return lo.Map(basicLocations, func(locations []uint64, _ int) []uint64 { return locations[:k] })
 	case bloomfilter.BlockedBF:
-		// for block bf, we only need cache the hash result, which is a uint and only compute once for any k value
+		lc.mu.RLock()
+		blockLocations := lc.blockLocations
+		lc.mu.RUnlock()
+		if len(blockLocations) == len(lc.pks) {
+			return blockLocations
+		}
+		lc.mu.Lock()
 		if len(lc.blockLocations) != len(lc.pks) {
 			lc.blockLocations = lo.Map(lc.pks, func(pk PrimaryKey, _ int) []uint64 {
-				return Locations(pk, lc.k, bfType)
+				return Locations(pk, 1, bfType)
 			})
 		}
-
-		return lc.blockLocations
+		blockLocations = lc.blockLocations
+		lc.mu.Unlock()
+		return blockLocations
 	default:
 		return nil
 	}
