@@ -20,6 +20,7 @@ package index
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -766,6 +767,13 @@ func (m *IndexMeta) PlanCreateIndex(
 		if idx.IsDeleted {
 			continue
 		}
+		if (targetName == idx.IndexName || req.GetFieldID() == idx.FieldID) &&
+			IsPKIndex(idx) && idx.State == commonpb.IndexState_Failed {
+			// The index inspector drops a failed primary key index without
+			// user action, so the create can succeed once the drop is done.
+			return 0, "", merr.WrapErrServiceNotReadyMsg("the failed %s index %s of collection %d is being dropped, retry later",
+				common.PrimaryKeyIndexType, idx.IndexName, req.GetCollectionID())
+		}
 		if idx.FieldID == req.GetFieldID() {
 			idxPath, _ := GetIndexParam(idx.IndexParams, common.JSONPathKey)
 			if isVector || !isJSON || idxPath == reqPath {
@@ -830,7 +838,15 @@ func (m *IndexMeta) PlanCreateIndex(
 		return matchedIdx.IndexID, matchedIdx.IndexName, ErrIndexOperationIgnored
 	}
 
-	// 2. Permanent InputError validations (single vector index, scalar dedup & per-field cap).
+	// 2. Permanent InputError validations (single vector index, primary key index exclusivity, scalar dedup & per-field cap).
+	reqIsPKIndex := common.GetIndexType(req.GetIndexParams()) == common.PrimaryKeyIndexType
+	if reqIsPKIndex || slices.ContainsFunc(candidates, IsPKIndex) {
+		if len(candidates) > 0 {
+			return 0, "", merr.WrapErrParameterInvalidMsg(
+				"creating multiple indexes alongside a %s index on field %d is not supported",
+				common.PrimaryKeyIndexType, req.GetFieldID())
+		}
+	}
 	if isVector {
 		if len(candidates) > 0 {
 			return 0, "", merr.WrapErrParameterInvalidMsg(
@@ -1089,6 +1105,11 @@ func (m *IndexMeta) GetSegmentIndexState(collID, segmentID UniqueID, indexID Uni
 
 	if index != nil && !index.IsDeleted {
 		switch classify(index) {
+		case indexNotBuiltPerSegment:
+			state.IndexName = index.IndexName
+			state.State = index.State
+			state.FailReason = index.FailReason
+			return state
 		case indexLogicalOnlyJSONFlat:
 			state.IndexName = index.IndexName
 			state.State = commonpb.IndexState_Finished
@@ -1145,7 +1166,7 @@ func (m *IndexMeta) GetIndexedSegments(collectionID int64, segmentIDs, fieldIDs 
 	logicalOnly := len(fieldIndexes) > 0
 	for _, index := range fieldIndexes {
 		kind := classify(index)
-		logicalOnly = logicalOnly && kind == indexLogicalOnlyJSONFlat
+		logicalOnly = logicalOnly && (kind == indexLogicalOnlyJSONFlat || kind == indexNotBuiltPerSegment)
 		// The caller may have derived its targets from the physical view, which
 		// deliberately omits unknowns. Do not infer readiness from that omission.
 		if kind == indexUnknown {
@@ -1224,12 +1245,16 @@ const (
 	indexUnknown indexKind = iota
 	indexPhysical
 	indexLogicalOnlyJSONFlat
+	indexNotBuiltPerSegment
 	indexAbsent
 )
 
 func classifyIndex(schema *schemapb.CollectionSchema, index *model.Index) indexKind {
 	if index == nil {
 		return indexAbsent
+	}
+	if !BuiltPerSegment(index) {
+		return indexNotBuiltPerSegment
 	}
 	if !indexparams.IsJSONFlatIndex(schemapb.DataType_JSON, index.IndexParams) {
 		return indexPhysical
@@ -1298,6 +1323,14 @@ func (m *IndexMeta) indexMigrationClassifier() func(UniqueID, UniqueID) indexKin
 		}
 		return classify(index)
 	}
+}
+
+// GetBuiltPerSegmentIndexes returns the indexes of a collection that are not
+// deleted and that segments build, see BuiltPerSegment.
+func (m *IndexMeta) GetBuiltPerSegmentIndexes(collID UniqueID) []*model.Index {
+	return lo.Filter(m.GetIndexesForCollection(collID, ""), func(index *model.Index, _ int) bool {
+		return BuiltPerSegment(index)
+	})
 }
 
 // GetPhysicalIndexesForCollection returns only confirmed physical definitions.
@@ -1437,7 +1470,7 @@ func (m *IndexMeta) GetUnIndexedSegmentIDsForIndexTask(collectionID UniqueID, se
 	}
 	activeIndexIDs := make([]UniqueID, 0, len(fieldIndexesMap))
 	for _, index := range fieldIndexesMap {
-		if !index.IsDeleted && !isFlat(index) {
+		if !index.IsDeleted && BuiltPerSegment(index) && !isFlat(index) {
 			activeIndexIDs = append(activeIndexIDs, index.IndexID)
 		}
 	}
@@ -2259,7 +2292,7 @@ func (m *IndexMeta) HasIndex(collectionID int64) bool {
 	indexes, ok := m.Indexes[collectionID]
 	if ok {
 		for _, index := range indexes {
-			if !index.IsDeleted && !isFlat(index) {
+			if !index.IsDeleted && BuiltPerSegment(index) && !isFlat(index) {
 				return true
 			}
 		}
