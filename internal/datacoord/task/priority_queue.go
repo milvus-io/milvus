@@ -42,12 +42,25 @@ type priorityQueuePolicy struct {
 	heap  *taskHeap
 }
 
-// taskHeap implements a min-heap for Task objects, sorted by taskID
+// taskHeap implements a min-heap for Task objects, sorted by TaskPriority() ASC then TaskID ASC.
 type taskHeap []Task
 
-func (h taskHeap) Len() int           { return len(h) }
-func (h taskHeap) Less(i, j int) bool { return h[i].GetTaskID() < h[j].GetTaskID() }
-func (h taskHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func taskPriority(t Task) int {
+	if pt, ok := unwrapScheduledTask(t).(PrioritizedTask); ok {
+		return pt.TaskPriority()
+	}
+	return 0
+}
+
+func (h taskHeap) Len() int { return len(h) }
+func (h taskHeap) Less(i, j int) bool {
+	pi, pj := taskPriority(h[i]), taskPriority(h[j])
+	if pi != pj {
+		return pi < pj
+	}
+	return h[i].GetTaskID() < h[j].GetTaskID()
+}
+func (h taskHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
 
 func (h *taskHeap) Push(x interface{}) {
 	*h = append(*h, x.(Task))

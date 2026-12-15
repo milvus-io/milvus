@@ -293,9 +293,13 @@ func GetCompactionMergeInfo(task *datapb.CompactionTask) *milvuspb.CompactionMer
 		target = task.GetResultSegments()[0]
 	}
 	// Restore is a Coordinator execution mode; workers and public APIs use the ordinary L0 type.
+	// ClusterShuffleCompaction is an internal two-channel cluster shuffle mode exposed publicly as Clustering.
 	typ := task.GetType()
-	if typ == datapb.CompactionType_RestoreLevel0DeleteCompaction {
+	switch typ {
+	case datapb.CompactionType_RestoreLevel0DeleteCompaction:
 		typ = datapb.CompactionType_Level0DeleteCompaction
+	case datapb.CompactionType_ClusterShuffleCompaction:
+		typ = datapb.CompactionType_ClusteringCompaction
 	}
 	return &milvuspb.CompactionMergeInfo{
 		Sources:       task.GetInputSegments(),
@@ -317,11 +321,12 @@ func IsNormalManualCompactionSegment(segment *meta.SegmentInfo) bool {
 		meta.IsFlushed(segment) &&
 		!segment.GetIsImporting() &&
 		segment.GetLevel() != datapb.SegmentLevel_L0 &&
-		segment.GetLevel() != datapb.SegmentLevel_L2
+		(segment.GetLevel() != datapb.SegmentLevel_L2 || segment.GetClusterGroupId() > 0)
 }
 
 func IsSharedCompactionSelectable(mt *meta.Meta, segment *meta.SegmentInfo) bool {
-	return !segment.IsCompacting && !mt.IsSegmentCompactionProtected(segment.GetID())
+	return !segment.IsCompacting && !mt.IsSegmentCompactionProtected(segment.GetID()) &&
+		(mt == nil || !mt.IsSegmentChangeCompactionExcluded(segment.GetCollectionID(), segment.GetID()))
 }
 
 func IsMixCompactionSelectable(segment *meta.SegmentInfo) bool {

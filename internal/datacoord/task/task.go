@@ -46,6 +46,13 @@ type Task interface {
 	DropTaskOnWorker(cluster session.Cluster)
 }
 
+// PrioritizedTask may be implemented by a Task to order pending worker dispatch
+// ahead of or behind sibling tasks before tie-breaking by TaskID ASC.
+// Smaller values have higher priority; tasks not implementing PrioritizedTask default to 0.
+type PrioritizedTask interface {
+	TaskPriority() int
+}
+
 // CoordinatorResult determines how the scheduler handles a local completion attempt.
 type CoordinatorResult int
 

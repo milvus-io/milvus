@@ -20,14 +20,17 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"reflect"
 	"sync"
 	"time"
 
 	"github.com/samber/lo"
 	"golang.org/x/time/rate"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/milvuspb"
 	"github.com/milvus-io/milvus/internal/datacoord/allocator"
+	"github.com/milvus-io/milvus/internal/datacoord/analyze"
 	"github.com/milvus-io/milvus/internal/datacoord/compaction/policy"
 	"github.com/milvus-io/milvus/internal/datacoord/compaction/targets"
 	ctask "github.com/milvus-io/milvus/internal/datacoord/compaction/task"
@@ -36,10 +39,12 @@ import (
 	"github.com/milvus-io/milvus/internal/datacoord/meta"
 	"github.com/milvus-io/milvus/internal/datacoord/partitionstats"
 	"github.com/milvus-io/milvus/internal/datacoord/session"
+	globalTask "github.com/milvus-io/milvus/internal/datacoord/task"
 	"github.com/milvus-io/milvus/internal/types"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
+	"github.com/milvus-io/milvus/pkg/v3/proto/clusteringpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/util/contextutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/logutil"
@@ -78,11 +83,14 @@ type CompactionTriggerManager struct {
 
 	meta                 *meta.Meta
 	indexMeta            *index.IndexMeta
+	compactionTaskMeta   *ctask.CompactionTaskMeta
 	compactionTargetMeta *targets.CompactionTargetMeta
 	policies             map[TickerType]policy.CompactionPolicy
 
 	l0Policy                    *policy.L0CompactionPolicy
 	clusteringPolicy            *policy.ClusteringCompactionPolicy
+	clusterIndexPolicy          *policy.ClusterIndexPolicy
+	clusterMaintenance          *clusterMaintenanceController
 	singlePolicy                *policy.SingleCompactionPolicy
 	forceMergePolicy            *policy.ForceMergeCompactionPolicy
 	upgradeStorageVersionPolicy *policy.StorageVersionUpgradePolicy
@@ -105,6 +113,7 @@ func NewCompactionTriggerManager(alloc allocator.Allocator, handler meta.Handler
 		inspector:            inspector,
 		meta:                 mt,
 		indexMeta:            indexMeta,
+		compactionTaskMeta:   compactionTaskMeta,
 		compactionTargetMeta: compactionTargetMeta,
 		policies:             make(map[TickerType]policy.CompactionPolicy),
 	}
@@ -112,6 +121,7 @@ func NewCompactionTriggerManager(alloc allocator.Allocator, handler meta.Handler
 
 	m.l0Policy = policy.NewL0CompactionPolicy(mt, alloc)
 	m.clusteringPolicy = policy.NewClusteringCompactionPolicy(mt, compactionTaskMeta, partitionStatsMeta, m.allocator, m.handler)
+	m.clusterIndexPolicy = policy.NewClusterIndexPolicy(mt, indexMeta, compactionTaskMeta, m.allocator, m.handler)
 	m.singlePolicy = policy.NewSingleCompactionPolicy(mt, indexMeta, m.allocator, m.handler)
 
 	m.forceMergePolicy = policy.NewForceMergeCompactionPolicy(mt, indexMeta, m.allocator, m.handler)
@@ -121,9 +131,9 @@ func NewCompactionTriggerManager(alloc allocator.Allocator, handler meta.Handler
 		m.targetReconciler = targets.NewCompactionTargetReconciler(mt, indexMeta, compactionTargetMeta, handler)
 	}
 
-	// Initialize policies map for ticker handling
+	// Initialize policies map for ticker handling (ClusterIndexPolicy permanently replaces legacy ClusteringPolicy).
 	m.policies[L0Ticker] = m.l0Policy
-	m.policies[ClusteringTicker] = m.clusteringPolicy
+	m.policies[ClusteringTicker] = m.clusterIndexPolicy
 	m.policies[SingleTicker] = m.singlePolicy
 	m.policies[BumpSchemaVersionTicker] = m.bumpSchemaVersionPolicy
 	m.policies[StorageVersionTicker] = m.upgradeStorageVersionPolicy
@@ -131,6 +141,99 @@ func NewCompactionTriggerManager(alloc allocator.Allocator, handler meta.Handler
 		m.policies[TargetTicker] = m.targetReconciler
 	}
 	return m
+}
+
+// InitClusterMaintenance wires the ClusterStatsInit / ClusterStatsRefresh maintenance controller
+// onto GlobalScheduler and AnalyzeInspector completion wakeups.
+func (m *CompactionTriggerManager) InitClusterMaintenance(
+	analyzeMeta *analyze.AnalyzeMeta,
+	analyzeScheduler globalTask.GlobalScheduler,
+	analyzeInspector interface{ SetOnStatsTaskComplete(func()) },
+) {
+	if m == nil {
+		return
+	}
+	m.clusterMaintenance = newClusterMaintenanceController(
+		m.meta,
+		m.allocator,
+		analyzeMeta,
+		analyzeScheduler,
+		func(ctx context.Context, collectionID int64) bool {
+			if m.clusterIndexPolicy == nil || m.inspector == nil || m.inspector.isFull() {
+				return false
+			}
+			views, _, err := m.clusterIndexPolicy.TriggerOneCollection(ctx, collectionID, false)
+			if err != nil || len(views) == 0 {
+				return false
+			}
+			return m.notify(ctx, policy.TriggerTypeClusterShuffle, views, true)
+		},
+	)
+	m.clusterMaintenance.setCatalogs(m.indexMeta, m.compactionTaskMeta)
+	if !isNilAnalyzeInspector(analyzeInspector) {
+		analyzeInspector.SetOnStatsTaskComplete(m.clusterMaintenance.signalWake)
+	}
+}
+
+func isNilAnalyzeInspector(v interface{ SetOnStatsTaskComplete(func()) }) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
+// ActiveClusterRefreshSnapshots returns in-flight standalone clusterRefreshTask expected and candidate snapshot refs for GC pinning.
+func (m *CompactionTriggerManager) ActiveClusterRefreshSnapshots() (expected, candidates []*clusteringpb.ClusterSnapshotRef) {
+	if m == nil || m.clusterMaintenance == nil {
+		return nil, nil
+	}
+	return m.clusterMaintenance.activeRefreshSnapshots()
+}
+
+// AbortClusterCollectionTasks aborts in-flight ClusterStatsInit and standalone ClusterStatsRefresh tasks for collectionID.
+func (m *CompactionTriggerManager) AbortClusterCollectionTasks(ctx context.Context, collectionID int64) {
+	if m == nil || m.clusterMaintenance == nil {
+		return
+	}
+	m.clusterMaintenance.abortCollectionTasks(ctx, collectionID)
+}
+
+// AbortClusterPartitionTasks aborts in-flight ClusterStatsInit and standalone ClusterStatsRefresh tasks for dropped partitions.
+func (m *CompactionTriggerManager) AbortClusterPartitionTasks(ctx context.Context, collectionID int64, partitionIDs ...int64) {
+	if m == nil || m.clusterMaintenance == nil {
+		return
+	}
+	m.clusterMaintenance.abortPartitionTasks(ctx, collectionID, partitionIDs...)
+}
+
+// ClearClusterCollectionMaintenance clears in-memory per-scope maintenance backoff state on collection drop.
+func (m *CompactionTriggerManager) ClearClusterCollectionMaintenance(collectionID int64) {
+	if m == nil || m.clusterMaintenance == nil {
+		return
+	}
+	m.clusterMaintenance.clearCollectionState(collectionID)
+}
+
+// PatrolClusterMaintenance executes one synchronous ClusterStatsInit / ClusterStatsRefresh patrol cycle.
+func (m *CompactionTriggerManager) PatrolClusterMaintenance(ctx context.Context) {
+	if m == nil || m.clusterMaintenance == nil {
+		return
+	}
+	m.clusterMaintenance.runOnce(ctx, maintenancePatrol)
+}
+
+// SignalClusterMaintenance wakes the maintenance controller when a ClusterStatsInit task finishes.
+func (m *CompactionTriggerManager) SignalClusterMaintenance() {
+	if m == nil || m.clusterMaintenance == nil {
+		return
+	}
+	m.clusterMaintenance.signalWake()
 }
 
 // InitForceMergeMemoryQuerier initializes the topology querier for force merge auto calculation
@@ -177,8 +280,10 @@ func (m *CompactionTriggerManager) loop(ctx context.Context) {
 	log := mlog.With()
 	l0Ticker := time.NewTicker(Params.DataCoordCfg.L0CompactionTriggerInterval.GetAsDuration(time.Second))
 	defer l0Ticker.Stop()
-	clusteringTicker := time.NewTicker(Params.DataCoordCfg.ClusteringCompactionTriggerInterval.GetAsDuration(time.Second))
+	patrolInterval := max(100*time.Millisecond, Params.DataCoordCfg.ClusterIndexRefreshPatrolInterval.GetAsDuration(time.Second))
+	clusteringTicker := time.NewTicker(patrolInterval)
 	defer clusteringTicker.Stop()
+	wakeCh := m.clusterMaintenance.wakeChan()
 	singleTicker := time.NewTicker(Params.DataCoordCfg.MixCompactionTriggerInterval.GetAsDuration(time.Second))
 	defer singleTicker.Stop()
 	storageVersionTicker := time.NewTicker(Params.DataCoordCfg.MixCompactionTriggerInterval.GetAsDuration(time.Second))
@@ -196,7 +301,15 @@ func (m *CompactionTriggerManager) loop(ctx context.Context) {
 		case <-l0Ticker.C:
 			m.handleTicker(ctx, L0Ticker)
 		case <-clusteringTicker.C:
-			m.handleTicker(ctx, ClusteringTicker)
+			if m.clusterMaintenance != nil {
+				m.clusterMaintenance.runOnce(ctx, maintenancePatrol)
+			} else {
+				m.handleTicker(ctx, ClusteringTicker)
+			}
+		case <-wakeCh:
+			if m.clusterMaintenance != nil {
+				m.clusterMaintenance.runOnce(ctx, maintenanceWake)
+			}
 		case <-singleTicker.C:
 			m.handleTicker(ctx, SingleTicker)
 		case <-storageVersionTicker.C:
@@ -247,6 +360,9 @@ func (m *CompactionTriggerManager) handleTicker(ctx context.Context, tickerType 
 		}
 	}
 	pol, exists := m.policies[tickerType]
+	if tickerType == ClusteringTicker && !Params.DataCoordCfg.ClusterIndexEnable.GetAsBool() && m.clusteringPolicy != nil {
+		pol, exists = m.clusteringPolicy, true
+	}
 	if !exists {
 		mlog.Warn(ctx, "Policy not found for ticker type", mlog.Any("tickerType", tickerType))
 		return
@@ -293,24 +409,33 @@ func (m *CompactionTriggerManager) handleTicker(ctx context.Context, tickerType 
 // required sort independently of the automatic-compaction switch and task cap;
 // repeating the sweep also restores the dependency after coordinator restart.
 func (m *CompactionTriggerManager) scheduleRequiredGroupSort(ctx context.Context) {
+	const maxRequiredGroupSortBatch = 16
 	candidates := m.meta.GroupSortCandidates(0)
 	if len(candidates) == 0 {
 		return
 	}
-	if m.inspector.getCompactionTasksNum(func(task ctask.CompactionTask) bool {
+	running := m.inspector.getCompactionTasksNum(func(task ctask.CompactionTask) bool {
 		return task.GetTaskProto().GetType() == datapb.CompactionType_SortCompaction
-	}) > 0 {
+	})
+	if running >= maxRequiredGroupSortBatch {
 		return
 	}
+	budget := maxRequiredGroupSortBatch - running
+	var views []view.CompactionView
 	for id := range candidates {
 		if ctx.Err() != nil {
 			return
 		}
 		cv := m.singlePolicy.TriggerSegmentSortCompaction(ctx, id)
 		if cv != nil {
-			m.notify(ctx, policy.TriggerTypeSort, []view.CompactionView{cv}, false)
-			return
+			views = append(views, cv)
+			if len(views) >= budget {
+				break
+			}
 		}
+	}
+	if len(views) > 0 {
+		m.notify(ctx, policy.TriggerTypeSort, views, false)
 	}
 }
 
@@ -368,8 +493,25 @@ func (m *CompactionTriggerManager) ManualTrigger(ctx context.Context, req *milvu
 		views, triggerID, err = m.l0Policy.TriggerOneCollection(ctx, collectionID)
 		events[policy.TriggerTypeLevelZeroViewManual] = views
 	} else if isClustering {
-		views, triggerID, err = m.clusteringPolicy.TriggerOneCollection(ctx, collectionID, true)
-		events[policy.TriggerTypeClustering] = views
+		if Params.DataCoordCfg.ClusterIndexEnable.GetAsBool() {
+			if !Params.DataCoordCfg.EnableCompaction.GetAsBool() {
+				return 0, nil
+			}
+			views, triggerID, err = m.clusterIndexPolicy.TriggerOneCollection(ctx, collectionID, true)
+			if err == nil && len(views) == 0 && m.clusterMaintenance != nil {
+				var scheduled bool
+				triggerID, scheduled, err = m.clusterMaintenance.triggerInitialAnalyzeForCollection(ctx, collection)
+				if err == nil && scheduled {
+					return triggerID, nil
+				}
+			}
+			if len(views) > 0 {
+				events[policy.TriggerTypeClusterShuffle] = views
+			}
+		} else if m.clusteringPolicy != nil {
+			views, triggerID, err = m.clusteringPolicy.TriggerOneCollection(ctx, collectionID, true)
+			events[policy.TriggerTypeClustering] = views
+		}
 	}
 	if err != nil {
 		if lifecycleCtx.Err() != nil {
@@ -491,6 +633,10 @@ func (m *CompactionTriggerManager) notify(ctx context.Context, eventType policy.
 					}
 				case policy.TriggerTypeClustering:
 					if m.SubmitClusteringViewToScheduler(ctx, outView) {
+						enqueued = true
+					}
+				case policy.TriggerTypeClusterShuffle:
+					if m.SubmitClusterShuffleViewToScheduler(ctx, outView) {
 						enqueued = true
 					}
 				case policy.TriggerTypeSingle, policy.TriggerTypeSort, policy.TriggerTypeStorageVersionUpgrade:
@@ -651,6 +797,95 @@ func (m *CompactionTriggerManager) SubmitClusteringViewToScheduler(ctx context.C
 		mlog.Int64("PreferSegmentRows", task.PreferSegmentRows),
 	)
 	return enqueued
+}
+
+func (m *CompactionTriggerManager) SubmitClusterShuffleViewToScheduler(ctx context.Context, cv view.CompactionView) (enqueued bool) {
+	log := mlog.With(mlog.String("view", cv.String()))
+	shuffleView, ok := cv.(*policy.ClusterShuffleSegmentsView)
+	if !ok || shuffleView == nil {
+		log.Warn(ctx, "unexpected view type for cluster shuffle trigger", mlog.String("actualType", fmt.Sprintf("%T", cv)))
+		return false
+	}
+	collection, err := m.handler.GetCollection(ctx, cv.GetGroupLabel().CollectionID)
+	if err != nil {
+		log.Warn(ctx, "Failed to submit cluster shuffle view because get collection fail", mlog.Err(err))
+		return false
+	}
+	if collection == nil || collection.IsExternal() {
+		return false
+	}
+
+	expectedSegmentSize := policy.GetExpectedSegmentSize(m.indexMeta, collection.ID, collection.Schema)
+	maxRows := policy.GetSegmentMaxRows()
+	totalRows, maxSegmentRows, preferSegmentRows, err := policy.CalculateClusterIndexCompactionConfig(collection, cv, expectedSegmentSize, maxRows)
+	if err != nil {
+		log.Warn(ctx, "Failed to calculate cluster shuffle compaction config", mlog.Err(err))
+		return false
+	}
+
+	preferRatio := paramtable.Get().DataCoordCfg.ClusterIndexPreferSegmentSizeRatio.GetAsFloat()
+	if preferRatio <= 0 || preferRatio > 1 || math.IsNaN(preferRatio) {
+		preferRatio = 0.8
+	}
+	totalSize := policy.RowCappedSize(cv.GetTotalSize(), totalRows, expectedSegmentSize, maxRows)
+	preferSegmentSize := max(1.0, float64(expectedSegmentSize)*preferRatio)
+
+	segmentIDCount := max(estimateResultSegmentCount(totalSize, preferSegmentSize), int64(max(1, shuffleView.ActiveWritableGroups)))
+	block, err := createCompactionIDBlock(ctx, m.allocator, segmentIDCount, 1)
+	if err != nil {
+		log.Warn(ctx, "failed to pre-allocate cluster shuffle segment IDs", mlog.Err(err))
+		return false
+	}
+	planID, err := block.take()
+	if err != nil {
+		log.Warn(ctx, "failed to take cluster shuffle plan ID", mlog.Err(err))
+		return false
+	}
+
+	var routeSnap *clusteringpb.ClusterSnapshotRef
+	if shuffleView.RouteSnapshot != nil {
+		routeSnap = proto.Clone(shuffleView.RouteSnapshot).(*clusteringpb.ClusterSnapshotRef)
+	}
+	now := time.Now().Unix()
+	task := &datapb.CompactionTask{
+		PlanID:                  planID,
+		TriggerID:               shuffleView.TriggerID,
+		State:                   datapb.CompactionTaskState_pipelining,
+		StartTime:               now,
+		CollectionTtl:           cv.GetCollectionTTL().Nanoseconds(),
+		Type:                    datapb.CompactionType_ClusterShuffleCompaction,
+		CollectionID:            cv.GetGroupLabel().CollectionID,
+		PartitionID:             cv.GetGroupLabel().PartitionID,
+		Channel:                 cv.GetGroupLabel().Channel,
+		Schema:                  collection.Schema,
+		ClusteringKeyField:      shuffleView.ClusteringKeyField,
+		InputSegments:           lo.Map(cv.GetSegmentsView(), func(segmentView *view.SegmentView, _ int) int64 { return segmentView.ID }),
+		ResultSegments:          []int64{},
+		MaxSegmentRows:          maxSegmentRows,
+		PreferSegmentRows:       preferSegmentRows,
+		TotalRows:               totalRows,
+		LastStateStartTime:      now,
+		PreAllocatedSegmentIDs:  block.segmentIDRange(),
+		MaxSize:                 expectedSegmentSize,
+		RouteSnapshot:           routeSnap,
+		TargetClusterGroupIds:   append([]int64(nil), shuffleView.TargetClusterGroupIDs...),
+		VectorClusterMetricType: shuffleView.VectorClusterMetricType,
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	if err = enqueueCompaction(ctx, m.inspector, task); err != nil {
+		log.Warn(ctx, "Failed to enqueue cluster shuffle compaction task",
+			mlog.Int64("planID", task.GetPlanID()),
+			mlog.Err(err))
+		return false
+	}
+	log.Info(ctx, "Submitted ClusterShuffleCompaction task",
+		mlog.Int64("triggerID", task.GetTriggerID()),
+		mlog.Int64("planID", task.GetPlanID()),
+		mlog.Int64s("targetGroupIDs", task.GetTargetClusterGroupIds()),
+		mlog.Float64("score", shuffleView.Score))
+	return true
 }
 
 func (m *CompactionTriggerManager) SubmitSingleViewToScheduler(ctx context.Context, cv view.CompactionView, triggerType policy.CompactionTriggerType) (enqueued bool) {
