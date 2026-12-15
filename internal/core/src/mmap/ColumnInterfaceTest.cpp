@@ -693,30 +693,30 @@ TYPED_TEST(ColumnInterfaceTest, BuildValidRowIdsBuildsFullMapping) {
     EXPECT_EQ(m.GetPhysicalOffset(11), 6);
 }
 
-TYPED_TEST(ColumnInterfaceTest, GetterPinPolicyPreservesScalarLifetime) {
-    using Policy = ColumnInterface::GetterPinPolicy;
-    for (const auto policy : {Policy::Cache, Policy::Transient, Policy::Auto}) {
-        auto fx = TypeParam::Create({{2, 2}, {}, false, DataType::INT32});
-        const int64_t row = 3;
-        {
-            auto getter =
-                fx.column->template OpenGetter<int32_t>(nullptr, policy);
-            EXPECT_TRUE(fx.fetched->empty());
-            if (policy == Policy::Transient) {
-                EXPECT_THROW(getter.Get(row), SegcoreError);
-            } else {
-                EXPECT_EQ(getter.Get(row), 3);
-            }
-            EXPECT_EQ(getter.GetOwn(row), 3);
-            if (fx.group) {
-                fx.group->ManualEvictCache();
-            } else {
-                fx.column->ManualEvictCache();
-            }
-            EXPECT_EQ(fx.column->CellsLoaded(&row, 1), policy == Policy::Cache);
-            EXPECT_EQ(fx.fetched->size(), 1u);
+TYPED_TEST(ColumnInterfaceTest, IndependentTakesReleaseTheSameCellSeparately) {
+    auto fx = TypeParam::Create({{2, 2}, {}, false, DataType::INT32});
+    const int64_t row = 3;
+    const TakeOptions options{OffsetView::From(&row, 1),
+                              TargetType::Int32,
+                              nullptr,
+                              TakePinPolicy::Batch};
+    auto first = fx.column->Take(nullptr, options);
+    auto second = fx.column->Take(nullptr, options);
+    ASSERT_EQ(first->template Get<int32_t>(0).value, 3);
+    auto evict = [&] {
+        if (fx.group) {
+            fx.group->ManualEvictCache();
+        } else {
+            fx.column->ManualEvictCache();
         }
-    }
+    };
+    first.reset();
+    evict();
+    EXPECT_TRUE(fx.column->CellsLoaded(&row, 1));
+    EXPECT_EQ(second->template Get<int32_t>(0).value, 3);
+    second.reset();
+    evict();
+    EXPECT_FALSE(fx.column->CellsLoaded(&row, 1));
 }
 
 TYPED_TEST(ColumnInterfaceTest, CellsLoadedDoesNotFetchCells) {
@@ -3139,6 +3139,7 @@ TEST(ColumnInterfaceTest, TakeViewBatchesPreserveOrderAndPinPolicy) {
         std::vector<int64_t> sizes;
         while (take->NextBatch(&batch)) {
             sizes.push_back(batch.size);
+            EXPECT_FALSE(batch.owner);
             EXPECT_FALSE(batch.validity);
             EXPECT_FALSE(batch.data_skipped);
             const auto* views = batch.values.data_as<std::string_view>();
@@ -3223,15 +3224,23 @@ TEST(ColumnInterfaceTest, TakeViewBatchesPreserveMaskSkipAndValidity) {
             const auto mask_view = mask.view();
             auto filter = std::make_shared<const detail::ColumnFilter>(
                 source, [](int64_t cell) { return cell == 1; });
-            auto take = fx.column->Take(nullptr,
-                                        {OffsetView::From(offsets, 7),
-                                         TargetType::ArrayView,
-                                         filter,
-                                         policy,
-                                         &mask_view});
+            auto take =
+                fx.column->Take(nullptr,
+                                {.offsets = OffsetView::From(offsets, 7),
+                                 .target_type = TargetType::ArrayView,
+                                 .filter = filter,
+                                 .pin_policy = policy,
+                                 .candidate_mask = &mask_view,
+                                 .own_buffer = true});
             TakeBatch batch;
-            int64_t begin = 0;
+            std::vector<TakeBatch> retained;
             while (take->NextBatch(&batch)) {
+                ASSERT_TRUE(batch.owner);
+                retained.emplace_back(std::move(batch));
+            }
+            take.reset();
+            int64_t begin = 0;
+            for (const auto& batch : retained) {
                 ASSERT_GT(batch.size, 0);
                 const auto* views = batch.values.data_as<ArrayView>();
                 for (int64_t i = 0; i < batch.size; ++i) {
@@ -3249,7 +3258,6 @@ TEST(ColumnInterfaceTest, TakeViewBatchesPreserveMaskSkipAndValidity) {
             EXPECT_EQ(begin, 7);
             EXPECT_EQ(*fx.fetched, (std::set<cachinglayer::cid_t>{0, 1}));
 
-            take.reset();
             mask.reset();
             auto excluded = fx.column->Take(nullptr,
                                             {OffsetView::From(offsets, 7),

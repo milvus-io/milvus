@@ -293,14 +293,17 @@ TEST(JsonStatsPrefetchTest, RepeatedStringPathSharesPhysicalReads) {
     EXPECT_EQ(kind.trace->loaded_cells.load(), 2);
     EXPECT_EQ(operation.trace->loaded_cells.load(), 0);
 
-    auto reader = stats->CreateShreddingReader("/kind", JSONType::STRING, 3);
-    ASSERT_NE(reader, nullptr);
+    auto column = stats->GetShreddingColumn("/kind", JSONType::STRING, 3);
+    ASSERT_NE(column, nullptr);
     // A demand read of the same projected cells reuses the warmed slot.
+    const int64_t rows[]{0, 1, 2};
+    auto take = column->Take(
+        nullptr, {OffsetView::From(rows, 3), TargetType::StringView});
+    ASSERT_TRUE(take);
+    const auto items = take->Access<std::string_view>();
     const std::vector<std::string> expected{"commit", "issue", "commit"};
-    for (int64_t i = 0; i < expected.size(); ++i) {
-        auto value = reader->Get(i);
-        ASSERT_TRUE(value.has_value());
-        EXPECT_EQ(std::get<std::string>(*value), expected[i]);
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_EQ(items[i].value, expected[i]);
     }
     EXPECT_EQ(kind.trace->loaded_cells.load(), 2);
     stats->PrefetchTypedColumns(
@@ -632,6 +635,34 @@ TEST(JsonKeyStatsScanTest, FixedWidthKeepsTypesAndDenseRowPositions) {
         DataType::INT64, {9007199254740993LL, 0, -9007199254740993LL, 7, -3});
     CheckFixedWidth<double>(DataType::DOUBLE, {0.5, 0, -1.25, 1e100, -1e100});
     CheckFixedWidth<bool>(DataType::BOOL, {true, false, false, true, false});
+}
+
+TEST(JsonKeyStatsScanTest, TakeReadsUnalignedInt64Projection) {
+    // A one-byte validity bitmap leaves the INT64 payload unaligned.
+    constexpr int64_t value = 9007199254740993LL;
+    auto ints =
+        MakeColumn<int64_t>({3}, {value, 0, -value}, DataType::INT64, true);
+    auto stats = MakeStats(ints.column);
+    JsonStatsScanTestAccessor::AddProjection(
+        *stats, "/n", JSONType::INT64, "n_i", ints.column);
+    const auto column = stats->GetShreddingColumn("/n", JSONType::INT64, 3);
+    ASSERT_NE(column, nullptr);
+    const int64_t rows[]{2, 1, 0};
+    auto take = column->Take(nullptr,
+                             {OffsetView::From(rows, 3),
+                              TargetType::Int64,
+                              nullptr,
+                              TakePinPolicy::Batch});
+    ASSERT_TRUE(take);
+    const auto items = take->Access<int64_t>();
+    EXPECT_EQ(items[0].value, -value);
+    EXPECT_FALSE(items[1].value);
+    EXPECT_EQ(items[2].value, value);
+
+    const auto owned = take->GetOwn();
+    EXPECT_EQ(owned.values.data_as<int64_t>()[0], -value);
+    EXPECT_FALSE(owned.validity[1]);
+    EXPECT_EQ(owned.values.data_as<int64_t>()[2], value);
 }
 
 TEST(JsonKeyStatsScanTest, LargeFixedWidthChunksPinOncePerChunk) {

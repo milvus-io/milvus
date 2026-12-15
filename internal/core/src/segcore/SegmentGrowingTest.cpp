@@ -195,9 +195,20 @@ TEST(Growing, ColumnReadsOnlyPublishedRowsAcrossBlocks) {
     EXPECT_TRUE(owned.data_skipped[1]);
     EXPECT_FALSE(owned.validity[3]);
 
-    auto getter = column->OpenGetter<int64_t>(nullptr);
-    EXPECT_EQ(getter.Get(5), 15);
-    EXPECT_FALSE(getter.Get(1).has_value());
+    auto taken = column->Take(
+        nullptr,
+        {.offsets = OffsetView::From(offsets.data(), offsets.size()),
+         .target_type = TargetType::Int64,
+         .pin_policy = TakePinPolicy::Batch,
+         .candidate_mask = &mask,
+         .own_buffer = true});
+    TakeBatch batch_values;
+    ASSERT_TRUE(taken->NextBatch(&batch_values));
+    ASSERT_TRUE(batch_values.owner);
+    taken.reset();
+    EXPECT_EQ(batch_values.values.data_as<int64_t>()[0], 15);
+    EXPECT_FALSE(batch_values.validity[3]);
+    EXPECT_TRUE(batch_values.data_skipped[1]);
 }
 
 TEST(Growing, TextColumnOnlyExposesValidity) {

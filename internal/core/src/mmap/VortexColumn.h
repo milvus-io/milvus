@@ -224,11 +224,6 @@ class VortexColumn final : public ChunkStorage {
     const PlannerState&
     Planner() const;
 
-    std::optional<DataType>
-    GetDefaultScanDataType() const override {
-        return data_type_;
-    }
-
     // Same contract as ChunkedArrayColumn: the legacy ArrayView of a field
     // with null elements is not served.
     void

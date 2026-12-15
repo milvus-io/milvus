@@ -68,6 +68,16 @@ struct GroupByMap {
         return group_map_.size() == static_cast<size_t>(group_capacity_);
     }
 
+    // Do not read past the phase boundary. A candidate can discover or
+    // complete at most one group. The next phase continues on this iterator.
+    size_t
+    NextBatchSize() const {
+        const size_t done =
+            IsGroupCapacityReached() ? enough_group_count_ : group_map_.size();
+        return std::min(kGroupByBatchSize,
+                        static_cast<size_t>(group_capacity_) - done);
+    }
+
     size_t
     GetGroupCount() const {
         return group_map_.size();
@@ -341,28 +351,40 @@ template <typename T, typename StopPredicate>
 size_t
 ConsumeGroupByIteratorUntil(
     const std::shared_ptr<VectorIterator>& iterator,
-    const std::shared_ptr<DataGetter<T>>& data_getter,
+    const GroupByFieldReader<T>& reader,
     GroupByMap<T>& group_map,
     GroupByResultCollector<T>& collector,
     StopPredicate&& should_stop,
     size_t max_candidates = std::numeric_limits<size_t>::max()) {
     size_t candidates = 0;
+    std::vector<int64_t> offsets;
+    std::vector<float> distances;
     while (candidates < max_candidates && !should_stop() &&
            iterator->HasNext()) {
-        auto offset_dis_pair = iterator->Next();
-        ++candidates;
-        AssertInfo(
-            offset_dis_pair.has_value(),
-            "Wrong state! iterator cannot return valid result whereas it "
-            "still tells hasNext, terminate groupBy operation");
-        auto offset = offset_dis_pair->first;
-        auto distance = offset_dis_pair->second;
-        if (collector.IsAcceptedOffset(offset)) {
+        const auto limit =
+            std::min(max_candidates - candidates, group_map.NextBatchSize());
+        offsets.clear();
+        distances.clear();
+        for (size_t i = 0; i < limit && iterator->HasNext(); ++i) {
+            const auto candidate = iterator->Next();
+            ++candidates;
+            AssertInfo(candidate.has_value(),
+                       "group-by iterator returned no candidate after HasNext");
+            if (!collector.IsAcceptedOffset(candidate->first)) {
+                offsets.push_back(candidate->first);
+                distances.push_back(candidate->second);
+            }
+        }
+        if (offsets.empty()) {
             continue;
         }
-        auto group = data_getter->Get(offset);
-        if (group_map.Push(group)) {
-            collector.Add(offset, distance, std::move(group));
+        auto groups = reader.Read(offsets);
+        for (size_t i = 0; i < offsets.size(); ++i) {
+            // A preceding candidate in this batch may have filled this offset.
+            if (!collector.IsAcceptedOffset(offsets[i]) &&
+                group_map.Push(groups[i])) {
+                collector.Add(offsets[i], distances[i], std::move(groups[i]));
+            }
         }
     }
     return candidates;
@@ -371,7 +393,7 @@ ConsumeGroupByIteratorUntil(
 template <typename T>
 bool
 TryStrictGroupFiltered(const std::shared_ptr<VectorIterator>& iterator,
-                       const std::shared_ptr<DataGetter<T>>& data_getter,
+                       const GroupByFieldReader<T>& reader,
                        GroupByMap<T>& group_map,
                        GroupByResultCollector<T>& collector,
                        const StrictGroupPhase2Context* context) {
@@ -472,7 +494,7 @@ TryStrictGroupFiltered(const std::shared_ptr<VectorIterator>& iterator,
         // Even the original-iterator fallback must honor the frozen group set.
         stats.phase1_candidates = ConsumeGroupByIteratorUntil(
             iterator,
-            data_getter,
+            reader,
             group_map,
             collector,
             [&] { return group_map.IsGroupCapacityReached(); },
@@ -510,7 +532,7 @@ TryStrictGroupFiltered(const std::shared_ptr<VectorIterator>& iterator,
     }
 
     stats.phase1_candidates += ConsumeGroupByIteratorUntil(
-        iterator, data_getter, group_map, collector, [&] {
+        iterator, reader, group_map, collector, [&] {
             return group_map.IsGroupCapacityReached();
         });
     diagnostic("groups_locked");
@@ -531,7 +553,7 @@ TryStrictGroupFiltered(const std::shared_ptr<VectorIterator>& iterator,
     auto continue_original = [&] {
         diagnostic("original_begin");
         stats.original_remaining_candidates = ConsumeGroupByIteratorUntil(
-            iterator, data_getter, group_map, collector, [&] {
+            iterator, reader, group_map, collector, [&] {
                 return group_map.IsGroupResEnough();
             });
         diagnostic("original_end");
@@ -696,13 +718,13 @@ TrySingleFieldStrictGroup(
     std::vector<float>& distances,
     std::vector<size_t>& prefix,
     const segcore::SegmentReadSnapshot* snapshot) {
-    auto getter = GetDataGetter<T>(op_ctx,
-                                   segment,
-                                   info.group_by_field_ids_.front(),
-                                   std::nullopt,
-                                   std::nullopt,
-                                   false,
-                                   snapshot);
+    const GroupByFieldReader<T> reader(op_ctx,
+                                       segment,
+                                       info.group_by_field_ids_.front(),
+                                       std::nullopt,
+                                       std::nullopt,
+                                       false,
+                                       snapshot);
     StrictGroupPhase2Context context{
         op_ctx,
         segment,
@@ -719,8 +741,8 @@ TrySingleFieldStrictGroup(
             info.topk_, info.group_size_, true, info.KeptGroupSize());
         GroupByResultCollector<T> collector;
         if (!TryStrictGroupFiltered(
-                iterator, getter, map, collector, &context)) {
-            ConsumeGroupByIteratorUntil(iterator, getter, map, collector, [&] {
+                iterator, reader, map, collector, &context)) {
+            ConsumeGroupByIteratorUntil(iterator, reader, map, collector, [&] {
                 return map.IsGroupResEnough();
             });
         }

@@ -292,11 +292,6 @@ class VirtualPKChunkedColumn : public ChunkStorage {
     }
 
  private:
-    void
-    InitGetter(OpContext* ctx,
-               GetterPinPolicy policy,
-               AnyGetter getter) const override;
-
     bool
     ShouldSkipData(const detail::ColumnFilterPtr& filter) const;
 

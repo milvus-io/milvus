@@ -2071,8 +2071,8 @@ class ShreddedOnlyGroupByColumn : public ChunkedVariableColumn<Json> {
  public:
     using ChunkedVariableColumn<Json>::ChunkedVariableColumn;
 
-    PinWrapper<Chunk*>
-    GetChunk(milvus::OpContext*, int64_t) const override {
+    TakeResultPtr
+    Take(milvus::OpContext*, TakeOptions) const override {
         ThrowInfo(ErrorCode::UnexpectedError,
                   "valid shredded group-by must not access raw JSON");
     }
@@ -2155,37 +2155,35 @@ TEST(JsonContainsByStatsTest, GroupByScalarReadersSurviveBuildUploadLoad) {
                                                               (*schema)[field]);
     ShreddedOnlyGroupBySegment segment(
         schema, std::move(stats), field, std::move(column));
-    auto strings = exec::GetDataGetter<std::string, Json>(
-        nullptr, segment, field, "/s", DataType::VARCHAR);
-    auto integers = exec::GetDataGetter<int64_t, Json>(
-        nullptr, segment, field, "/n", DataType::INT64);
-    auto booleans = exec::GetDataGetter<bool, Json>(
-        nullptr, segment, field, "/b", DataType::BOOL);
-    auto nested = exec::GetDataGetter<std::string, Json>(
-        nullptr, segment, field, "//a~1b/~0key", DataType::VARCHAR);
+    const std::vector<int64_t> rows{2, 0, 1, 0};
+    const auto read = [&]<typename T>(const std::string& path, DataType type) {
+        return exec::GroupByFieldReader<T, Json>(
+                   nullptr, segment, field, path, type)
+            .Read(rows);
+    };
+    const auto strings =
+        read.template operator()<std::string>("/s", DataType::VARCHAR);
+    const auto integers =
+        read.template operator()<int64_t>("/n", DataType::INT64);
+    const auto booleans = read.template operator()<bool>("/b", DataType::BOOL);
+    const auto nested = read.template operator()<std::string>(
+        "//a~1b/~0key", DataType::VARCHAR);
     std::map<std::string, int> groups;
-    for (auto row : {2, 0, 1, 0}) {
-        Json raw{simdjson::padded_string(documents[row])};
-        EXPECT_EQ(strings->Get(row), raw.at<std::string_view>("/s").value());
-        EXPECT_EQ(integers->Get(row), raw.at<int64_t>("/n").value());
-        EXPECT_EQ(booleans->Get(row), raw.at<bool>("/b").value());
-        EXPECT_EQ(nested->Get(row),
-                  raw.at<std::string_view>("//a~1b/~0key").value());
-        ++groups[strings->Get(row).value()];
+    for (size_t i = 0; i < rows.size(); ++i) {
+        Json raw{simdjson::padded_string(documents[rows[i]])};
+        EXPECT_EQ(strings[i], raw.at<std::string_view>("/s").value());
+        EXPECT_EQ(integers[i], raw.at<int64_t>("/n").value());
+        EXPECT_EQ(booleans[i], raw.at<bool>("/b").value());
+        EXPECT_EQ(nested[i], raw.at<std::string_view>("//a~1b/~0key").value());
+        ++groups[strings[i].value()];
     }
     EXPECT_EQ(groups["one"], 3);
     EXPECT_EQ(groups["two\n中"], 1);
-    EXPECT_EQ((exec::GetDataGetter<int8_t, Json>(
-                   nullptr, segment, field, "/n", DataType::INT8)
-                   ->Get(2)),
+    EXPECT_EQ(read.template operator()<int8_t>("/n", DataType::INT8).front(),
               -17);
-    EXPECT_EQ((exec::GetDataGetter<int16_t, Json>(
-                   nullptr, segment, field, "/n", DataType::INT16)
-                   ->Get(2)),
+    EXPECT_EQ(read.template operator()<int16_t>("/n", DataType::INT16).front(),
               -17);
-    EXPECT_EQ((exec::GetDataGetter<int32_t, Json>(
-                   nullptr, segment, field, "/n", DataType::INT32)
-                   ->Get(2)),
+    EXPECT_EQ(read.template operator()<int32_t>("/n", DataType::INT32).front(),
               -17);
 }
 
@@ -2203,14 +2201,17 @@ TEST(JsonContainsByStatsTest, GroupByReaderPreservesEmptyStrings) {
                                           field.get(),
                                           5267,
                                           1);
-    auto reader = stats->CreateShreddingReader("/s", JSONType::STRING, 4);
-    ASSERT_NE(reader, nullptr);
-    ASSERT_TRUE(reader->Get(0).has_value());
-    EXPECT_EQ(std::get<std::string>(*reader->Get(0)), "");
-    ASSERT_TRUE(reader->Get(1).has_value());
-    EXPECT_EQ(std::get<std::string>(*reader->Get(1)), "value");
-    EXPECT_FALSE(reader->Get(2).has_value());
-    EXPECT_FALSE(reader->Get(3).has_value());
+    auto column = stats->GetShreddingColumn("/s", JSONType::STRING, 4);
+    ASSERT_NE(column, nullptr);
+    const int64_t rows[]{0, 1, 2, 3};
+    auto take = column->Take(
+        nullptr, {OffsetView::From(rows, 4), TargetType::StringView});
+    ASSERT_NE(take, nullptr);
+    const auto items = take->Access<std::string_view>();
+    EXPECT_EQ(items[0].value, "");
+    EXPECT_EQ(items[1].value, "value");
+    EXPECT_FALSE(items[2].value);
+    EXPECT_FALSE(items[3].value);
     Json raw{simdjson::padded_string(documents[0])};
     EXPECT_EQ(raw.at<std::string_view>("/s").value(), "");
 }

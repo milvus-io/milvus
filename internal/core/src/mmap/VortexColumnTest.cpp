@@ -1460,20 +1460,17 @@ TEST(VortexColumnTest, MmapScanTakeReloadAndCleanup) {
         const ColumnInterface& logical = column;
         logical.PrefetchFrom(nullptr, 0, nullptr);
         EXPECT_FALSE(column.CellsLoaded(offsets.data(), 1));
-        auto getter = logical.OpenGetter<int32_t>(
-            nullptr, ColumnInterface::GetterPinPolicy::Auto);
-        EXPECT_EQ(getter.GetOwn(15), 150);
-        group->ManualEvictCache();
-        // Another row from the same file reuses the getter's decoded values.
-        EXPECT_EQ(getter.Get(0), 0);
-        EXPECT_FALSE(column.CellsLoaded(offsets.data(), offsets.size()));
-        auto take = column.Take(
-            nullptr,
-            ColumnInterface::TakeOptions{ColumnInterface::OffsetView::From(
-                                             offsets.data(), offsets.size()),
-                                         ColumnInterface::TargetType::Int32});
+        auto take =
+            column.Take(nullptr,
+                        {.offsets = ColumnInterface::OffsetView::From(
+                             offsets.data(), offsets.size()),
+                         .target_type = ColumnInterface::TargetType::Int32,
+                         .own_buffer = true});
         ASSERT_NE(take, nullptr);
         ASSERT_EQ(take->Size(), offsets.size());
+        TakeBatch retained;
+        ASSERT_TRUE(take->NextBatch(&retained));
+        ASSERT_TRUE(retained.owner);
         group->ManualEvictCache();
         EXPECT_FALSE(column.CellsLoaded(offsets.data(), offsets.size()));
         for (size_t i = 0; i < offsets.size(); ++i) {
@@ -1482,6 +1479,8 @@ TEST(VortexColumnTest, MmapScanTakeReloadAndCleanup) {
             ASSERT_TRUE(item.value.has_value());
             EXPECT_EQ(*item.value, offsets[i] * 10);
         }
+        take.reset();
+        EXPECT_EQ(retained.values.data_as<int32_t>()[0], 150);
     }
     EXPECT_TRUE(std::filesystem::is_empty(cache_dir / "vortex"));
     std::filesystem::remove_all(dir);
@@ -1790,24 +1789,11 @@ TEST(VortexColumnTest, MultiFileTakeAndScan) {
 
     std::vector<int64_t> offsets{0, 15, 16, 17, 31, 16};
 
-    {
-        using Policy = ColumnInterface::GetterPinPolicy;
-        for (const auto policy : {Policy::Cache, Policy::Transient}) {
-            EXPECT_THROW(int_column.OpenGetter<double>(nullptr, policy),
-                         SegcoreError);
-        }
-        auto cached = int_column.OpenGetter<int32_t>(nullptr);
-        EXPECT_EQ(cached.Get(17), 170);
-        EXPECT_FALSE(int_column.CellsLoaded(first_file_offset, 1));
-        int_column.ManualEvictCache();
-        EXPECT_EQ(cached.GetOwn(16), 160);
-        EXPECT_FALSE(int_column.CellsLoaded(second_file_offset, 1));
-        EXPECT_EQ(cached.Get(1), 10);
-        auto transient =
-            int_column.OpenGetter<int32_t>(nullptr, Policy::Transient);
-        EXPECT_THROW(transient.Get(31), SegcoreError);
-        EXPECT_EQ(transient.GetOwn(31), 310);
-    }
+    EXPECT_THROW(
+        int_column.Take(nullptr,
+                        {OffsetView::From(offsets.data(), offsets.size()),
+                         TargetType::Double}),
+        SegcoreError);
 
     auto take_result = int_column.Take(
         nullptr,

@@ -736,9 +736,10 @@ TEST_P(SegmentChunkReaderStringTest, StringAccessorsUseBoundSnapshot) {
     }
     Evaluate(*expression, 8192);
     Evaluate(*expression, 8194);
-    auto getter =
-        snapshot.GetColumn(field_)->OpenGetter<std::string_view>(nullptr);
-    Check(getter.Get(8192), 8192);
+    const int64_t row = 8192;
+    auto take = snapshot.GetColumn(field_)->Take(
+        nullptr, {OffsetView::From(&row, 1), TargetType::StringView});
+    Check(take->Get<std::string_view>(0).value, row);
     exec::OffsetVector offsets{8198, 0, 8198};
     Evaluate(*expression, 0, &offsets);
     EXPECT_EQ(snapshot.column_reads, 2);
@@ -881,16 +882,35 @@ TEST_P(SegmentChunkReaderStringTest,
     EXPECT_EQ(stats_->pins, 3);
 }
 
-TEST_P(SegmentChunkReaderStringTest, RandomGetterKeepsBorrowedDataPinned) {
-    {
-        auto getter = column_->OpenGetter<std::string_view>(nullptr);
-        auto value = getter.Get(8192);
+TEST_P(SegmentChunkReaderStringTest, RetainedTakeKeepsViewsAndValidityPinned) {
+    const int64_t rows[]{8192, 8198, 0};
+    TakeBatch saved;
+    for (const auto policy :
+         {TakePinPolicy::Batch, TakePinPolicy::CurrentCell}) {
+        auto take = column_->Take(nullptr,
+                                  {.offsets = OffsetView::From(rows, 3),
+                                   .target_type = TargetType::StringView,
+                                   .pin_policy = policy,
+                                   .own_buffer = true});
+        ASSERT_TRUE(take->NextBatch(&saved));
+        ASSERT_TRUE(saved.owner);
+        TakeBatch next;
+        EXPECT_EQ(take->NextBatch(&next), policy == TakePinPolicy::CurrentCell);
+        EXPECT_EQ(next.owner != nullptr, policy == TakePinPolicy::CurrentCell);
+        take.reset();
         column_->ManualEvictCache();
         EXPECT_FALSE(lifetimes_[1].expired());
-        Check(value, 8192);
-        Check(getter.Get(8198), 8198);
+        const auto* values = saved.values.data_as<std::string_view>();
+        for (int64_t i = 0; i < saved.size; ++i) {
+            const bool valid = !saved.validity || saved.validity[i];
+            EXPECT_EQ(valid, expected_[rows[i]].has_value());
+            if (valid) {
+                Check(values[i], rows[i]);
+            }
+        }
         EXPECT_EQ(stats_->legacy_view_rows, 0);
     }
+    saved = {};
     column_->ManualEvictCache();
     EXPECT_TRUE(lifetimes_[1].expired());
 }

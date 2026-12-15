@@ -254,18 +254,6 @@ class VirtualPKTakeResult final : public TakeResult {
 
 }  // namespace
 
-void
-VirtualPKChunkedColumn::InitGetter(OpContext*,
-                                   GetterPinPolicy policy,
-                                   AnyGetter getter) const {
-    auto* typed = std::get_if<Getter<int64_t>*>(&getter);
-    AssertInfo(typed != nullptr, "virtual PK getter requires Int64");
-    const auto read = [this](int64_t row) { return GetVirtualPKAt(row); };
-    **typed = policy == GetterPinPolicy::Transient
-                  ? Getter<int64_t>(std::in_place_index<1>, read)
-                  : Getter<int64_t>(std::in_place_index<0>, read);
-}
-
 ColumnInterface::ScanResult
 VirtualPKChunkedColumn::Scan(milvus::OpContext*,
                              const ScanOptions& options) const {

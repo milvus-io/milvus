@@ -676,18 +676,18 @@ class VortexTakeResult final : public ColumnInterface::TakeResult {
                      ValidityView validity,
                      ValidityView data_skipped,
                      std::shared_ptr<void> owner,
-                     int64_t size,
+                     const TakeOptions& options,
                      DataType data_type,
-                     const TargetBitmapView* candidate_mask,
                      std::vector<int64_t> value_indices)
         : values_(values),
           validity_(validity),
           data_skipped_(data_skipped),
           owner_(std::move(owner)),
-          size_(size),
-          data_type_(data_type) {
+          size_(options.offsets.size),
+          data_type_(data_type),
+          own_buffer_(options.own_buffer) {
         if constexpr (HasCandidateMask) {
-            selection_.mask = candidate_mask;
+            selection_.mask = options.candidate_mask;
             selection_.value_indices = std::move(value_indices);
             AssertInfo(selection_.value_indices.size() == size_,
                        "vortex take mapping size does not match input {}",
@@ -701,7 +701,7 @@ class VortexTakeResult final : public ColumnInterface::TakeResult {
                    static_cast<int>(values_.target_type));
         AssertInfo(values_.target_type == TargetType::None || size_ == 0 ||
                        values_.data != nullptr ||
-                       (HasCandidateMask && candidate_mask->none()),
+                       (HasCandidateMask && options.candidate_mask->none()),
                    "non-empty vortex take result has no values");
         AssertInfo(values_.offset >= 0,
                    "vortex take result has invalid value offset {}",
@@ -833,9 +833,17 @@ class VortexTakeResult final : public ColumnInterface::TakeResult {
                 }
             }
             const auto& data = *selection_.borrowed;
-            *batch = {data.values, data.validity, data.data_skipped, size_};
+            *batch = {data.values,
+                      data.validity,
+                      data.data_skipped,
+                      size_,
+                      own_buffer_ ? data.owner : nullptr};
         } else {
-            *batch = {values_, validity_, data_skipped_, size_};
+            *batch = {values_,
+                      validity_,
+                      data_skipped_,
+                      size_,
+                      own_buffer_ ? owner_ : nullptr};
         }
         batch_returned_ = true;
         return true;
@@ -1024,6 +1032,7 @@ class VortexTakeResult final : public ColumnInterface::TakeResult {
     std::shared_ptr<void> owner_;
     int64_t size_;
     DataType data_type_;
+    const bool own_buffer_;
     bool batch_returned_ = false;
     [[no_unique_address]] std::
         conditional_t<HasCandidateMask, Selection, std::monostate>
@@ -4012,9 +4021,8 @@ VortexColumn::Take(milvus::OpContext* op_ctx, TakeOptions options) const {
             validity,
             data_skipped,
             std::move(owner),
-            offsets.size,
+            options,
             data_type_,
-            options.candidate_mask,
             std::move(value_indices));
     };
     return options.candidate_mask == nullptr

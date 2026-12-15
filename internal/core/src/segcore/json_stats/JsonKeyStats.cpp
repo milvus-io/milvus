@@ -98,35 +98,9 @@
 
 namespace milvus::index {
 
-JsonKeyStats::ShreddingReader::ShreddingReader(
-    std::shared_ptr<ColumnInterface> column, JSONType type, OpContext* ctx)
-    : column_(std::move(column)), reader_([&]() -> Readers {
-          switch (type) {
-              case JSONType::STRING:
-                  return column_->OpenGetter<std::string_view>(ctx);
-              case JSONType::BOOL:
-                  return column_->OpenGetter<bool>(ctx);
-              case JSONType::INT64:
-                  return column_->OpenGetter<int64_t>(ctx);
-              default:
-                  ThrowInfo(ErrorCode::UnexpectedError,
-                            "unsupported JSON stats scalar reader type");
-          }
-      }()) {
-}
-
-std::optional<JsonKeyStats::ShreddingReader::Value>
-JsonKeyStats::ShreddingReader::Get(int64_t row_id) {
-    return std::visit(
-        [&](auto& reader) -> std::optional<Value> {
-            return reader.GetOwn(row_id);
-        },
-        reader_);
-}
-
 bool
-JsonKeyStats::IsShreddingReaderSupported(const std::string& pointer,
-                                         JSONType type) {
+JsonKeyStats::IsShreddingPathSupported(const std::string& pointer,
+                                       JSONType type) {
     if (pointer.empty() || pointer.front() != '/' ||
         (type != JSONType::STRING && type != JSONType::BOOL &&
          type != JSONType::INT64)) {
@@ -145,12 +119,11 @@ JsonKeyStats::IsShreddingReaderSupported(const std::string& pointer,
     return true;
 }
 
-std::unique_ptr<JsonKeyStats::ShreddingReader>
-JsonKeyStats::CreateShreddingReader(const std::string& pointer,
-                                    JSONType type,
-                                    int64_t segment_rows,
-                                    OpContext* ctx) const {
-    if (!IsShreddingReaderSupported(pointer, type)) {
+std::shared_ptr<const ColumnInterface>
+JsonKeyStats::GetShreddingColumn(const std::string& pointer,
+                                 JSONType type,
+                                 int64_t segment_rows) const {
+    if (!IsShreddingPathSupported(pointer, type)) {
         return nullptr;
     }
     auto fields = key_field_map_.find(pointer);
@@ -171,8 +144,7 @@ JsonKeyStats::CreateShreddingReader(const std::string& pointer,
                        column->second->NumRows() == segment_rows,
                    "JSON stats rows do not match segment rows {}",
                    segment_rows);
-        return std::unique_ptr<ShreddingReader>(
-            new ShreddingReader(column->second, type, ctx));
+        return column->second;
     }
     return nullptr;
 }

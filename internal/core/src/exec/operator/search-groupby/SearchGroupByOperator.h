@@ -18,6 +18,7 @@
 
 #include <simdjson.h>
 #include <stdint.h>
+#include <algorithm>
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -44,9 +45,7 @@
 #include "index/contracts/query/IScalarValueReader.h"
 #include "knowhere/comp/index_param.h"
 #include "mmap/ColumnInterface.h"
-#include "segcore/SegmentGrowingImpl.h"
 #include "segcore/SegmentInterface.h"
-#include "segcore/SegmentSealed.h"
 #include "segcore/json_stats/JsonKeyStats.h"
 #include "simdjson/error.h"
 
@@ -108,64 +107,11 @@ namespace exec {
     JSON_TYPE_CASE(                                                           \
         OutputType, int64_t, int64_t, static_cast<int64_t>(result.value()))
 
-template <typename T>
-class DataGetter {
- public:
-    virtual ~DataGetter() = default;
-
-    virtual std::optional<T>
-    Get(int64_t idx) const = 0;
-
- protected:
-    std::optional<std::string> json_path_;
-    bool specific_json_type_ = false;
-    bool strict_cast_ = false;
-};
+// Limit simultaneous source pins and decoded values for sparse candidates.
+inline constexpr size_t kGroupByBatchSize = 128;
 
 template <typename OutputType, typename InnerRawType = OutputType>
-class GrowingDataGetter : public DataGetter<OutputType> {
- public:
-    GrowingDataGetter(milvus::OpContext* op_ctx,
-                      const segcore::SegmentGrowingImpl& segment,
-                      FieldId fieldId,
-                      std::optional<std::string> json_path,
-                      std::optional<DataType> json_type,
-                      bool strict_cast) {
-        column_ = segment.GetColumn(fieldId);
-        AssertInfo(
-            column_, "growing group-by field {} has no data", fieldId.get());
-        getter_.emplace(column_->OpenGetter<ReadType>(op_ctx));
-        this->json_path_ = json_path;
-        this->specific_json_type_ = json_type.has_value();
-        this->strict_cast_ = strict_cast;
-    }
-
-    std::optional<OutputType>
-    Get(int64_t idx) const {
-        if constexpr (std::is_same_v<InnerRawType, milvus::Json>) {
-            auto row = getter_->Get(idx);
-            if (!row)
-                return std::nullopt;
-            const auto& json_val = *row;
-            JSON_TYPE_CASES(OutputType)
-            JSON_STRING_CASE(OutputType)
-            return std::nullopt;
-        } else {
-            return getter_->GetOwn(idx);
-        }
-    }
-
- private:
-    using ReadType =
-        std::conditional_t<std::is_same_v<InnerRawType, std::string>,
-                           std::string_view,
-                           InnerRawType>;
-    std::shared_ptr<ColumnInterface> column_;
-    mutable std::optional<ColumnInterface::Getter<ReadType>> getter_;
-};
-
-template <typename OutputType, typename InnerRawType = OutputType>
-class SealedDataGetter : public DataGetter<OutputType> {
+class GroupByFieldReader {
  private:
     using IndexValueType =
         std::conditional_t<std::is_same_v<OutputType, std::string>,
@@ -173,60 +119,59 @@ class SealedDataGetter : public DataGetter<OutputType> {
                            OutputType>;
 
     milvus::OpContext* op_ctx_;
-    const segcore::SegmentSealed& segment_;
-    const segcore::SegmentReadSnapshot* snapshot_{nullptr};
+    const segcore::SegmentInternalInterface& segment_;
     const FieldId field_id_;
-    using ReadType =
-        std::conditional_t<std::is_same_v<InnerRawType, std::string>,
-                           std::string_view,
-                           InnerRawType>;
-    std::shared_ptr<ColumnInterface> column_owner_;
-    mutable std::optional<ColumnInterface::Getter<ReadType>> getter_;
+    std::optional<std::string> json_path_;
+    bool specific_json_type_;
+    bool strict_cast_;
+    std::shared_ptr<const ColumnInterface> column_owner_;
+    const ColumnInterface* column_{nullptr};
+    std::shared_ptr<const ColumnInterface> shredded_;
 
     // Keep the request reader alive longer than its resolved JSON view.
     // The typed value interface borrows from the reader or that view.
     index::IIndexReaderBasePtr index_reader_;
     index::JsonResolvedReader json_view_;
     const index::IScalarValueReader<IndexValueType>* value_reader_{nullptr};
-    std::unique_ptr<index::JsonKeyStats::ShreddingReader> shredding_reader_;
 
  public:
-    SealedDataGetter(milvus::OpContext* op_ctx,
-                     const segcore::SegmentSealed& segment,
-                     FieldId field_id,
-                     std::optional<std::string> json_path,
-                     std::optional<DataType> json_type,
-                     bool strict_cast,
-                     const segcore::SegmentReadSnapshot* snapshot = nullptr,
-                     bool use_json_stats = true)
+    GroupByFieldReader(milvus::OpContext* op_ctx,
+                       const segcore::SegmentInternalInterface& segment,
+                       FieldId field_id,
+                       std::optional<std::string> json_path = std::nullopt,
+                       std::optional<DataType> json_type = std::nullopt,
+                       bool strict_cast = false,
+                       const segcore::SegmentReadSnapshot* snapshot = nullptr,
+                       bool use_json_stats = true)
         : op_ctx_(op_ctx),
           segment_(segment),
-          snapshot_(snapshot),
-          field_id_(field_id) {
-        if (segment_.HasFieldData(field_id_)) {
-            if (!snapshot_) {
-                column_owner_ = segment_.GetColumn(field_id_);
-            }
-            const auto* column = snapshot_ ? snapshot_->GetColumn(field_id_)
-                                           : column_owner_.get();
-            AssertInfo(column,
-                       "group-by field {} has no loaded column",
-                       field_id_.get());
-            getter_.emplace(column->OpenGetter<ReadType>(
-                op_ctx_, ColumnInterface::GetterPinPolicy::Auto));
-        } else {
-            if (!InitValueReader(json_path, json_type, strict_cast)) {
-                ThrowInfo(
-                    UnexpectedError,
-                    "The segment:{} used to init data getter has no effective "
-                    "data source, neither"
-                    "index or data",
-                    segment_.get_segment_id());
-            }
+          field_id_(field_id),
+          json_path_(std::move(json_path)),
+          specific_json_type_(json_type.has_value()),
+          strict_cast_(strict_cast) {
+        if (json_path_) {
+            auto tokens = milvus::parse_json_pointer(*json_path_);
+            json_path_ = milvus::Json::pointer(tokens);
         }
-        this->json_path_ = json_path;
-        this->specific_json_type_ = json_type.has_value();
-        this->strict_cast_ = strict_cast;
+        const bool growing = segment_.type() == SegmentType::Growing;
+        if (!growing && !segment_.HasFieldData(field_id_)) {
+            if (!InitValueReader(json_path_, json_type, strict_cast_)) {
+                ThrowInfo(UnexpectedError,
+                          "group-by field {} has no value reader or column in "
+                          "segment {}",
+                          field_id_.get(),
+                          segment_.get_segment_id());
+            }
+            return;
+        }
+        if (snapshot && !growing) {
+            column_ = snapshot->GetColumn(field_id_);
+        } else {
+            column_owner_ = segment_.GetColumn(field_id_);
+            column_ = column_owner_.get();
+        }
+        AssertInfo(
+            column_, "group-by field {} has no loaded column", field_id_.get());
         if constexpr (std::is_same_v<InnerRawType, milvus::Json>) {
             constexpr auto type = std::is_same_v<OutputType, std::string>
                                       ? index::JSONType::STRING
@@ -240,66 +185,112 @@ class SealedDataGetter : public DataGetter<OutputType> {
                                       : index::JSONType::UNKNOWN;
             // Honor the query switch and reject unsupported paths/types before
             // fetching stats, which could trigger deferred initialization.
-            if (use_json_stats && getter_ && json_path.has_value() &&
+            if (!growing && use_json_stats && json_path_.has_value() &&
                 json_type.has_value() &&
-                index::JsonKeyStats::IsShreddingReaderSupported(
-                    json_path.value(), type)) {
+                index::JsonKeyStats::IsShreddingPathSupported(*json_path_,
+                                                              type)) {
                 auto stats = segment_.GetJsonStats(op_ctx_, field_id_);
                 if (stats != nullptr) {
-                    shredding_reader_ = stats->CreateShreddingReader(
-                        json_path.value(),
+                    shredded_ = stats->GetShreddingColumn(
+                        *json_path_,
                         type,
-                        snapshot_ ? snapshot_->get_row_count()
-                                  : segment_.get_row_count(),
-                        op_ctx_);
+                        snapshot ? snapshot->get_row_count()
+                                 : segment_.get_row_count());
                 }
             }
         }
     }
 
-    std::optional<OutputType>
-    Get(int64_t idx) const {
+    // CurrentCell may release the previous pin on the next access. Copy
+    // strings and parse JSON before moving to the next candidate.
+    std::vector<std::optional<OutputType>>
+    Read(const std::vector<int64_t>& offsets) const {
+        std::vector<std::optional<OutputType>> keys(offsets.size());
+        if (value_reader_) {
+            value_reader_->Gather(
+                offsets.data(),
+                offsets.size(),
+                [&](int64_t i, const IndexValueType* value, bool valid) {
+                    if (valid) {
+                        keys[i].emplace(*value);
+                    }
+                });
+            return keys;
+        }
+        const auto take = [&](const ColumnInterface& column,
+                              const std::vector<int64_t>& rows,
+                              TargetType type) {
+            auto result =
+                column.Take(op_ctx_,
+                            {OffsetView::From(rows.data(), rows.size()),
+                             type,
+                             nullptr,
+                             TakePinPolicy::CurrentCell});
+            AssertInfo(
+                result && result->Size() == static_cast<int64_t>(rows.size()),
+                "incomplete group-by Take for field {}",
+                field_id_.get());
+            return result;
+        };
         if constexpr (std::is_same_v<InnerRawType, milvus::Json>) {
-            if (shredding_reader_) {
-                auto value = shredding_reader_->Get(idx);
-                if (value.has_value()) {
-                    if constexpr (std::is_same_v<OutputType, std::string> ||
-                                  std::is_same_v<OutputType, bool>) {
-                        return std::get<OutputType>(std::move(value.value()));
+            std::vector<int64_t> missing;
+            if (shredded_) {
+                using Projected = std::conditional_t<
+                    std::is_same_v<OutputType, std::string> ||
+                        std::is_same_v<OutputType, bool>,
+                    IndexValueType,
+                    int64_t>;
+                auto result =
+                    take(*shredded_, offsets, TargetTypeOf<Projected>());
+                const auto items = result->template Access<Projected>();
+                for (size_t i = 0; i < offsets.size(); ++i) {
+                    const auto item = items[i];
+                    if (item.value) {
+                        keys[i].emplace(static_cast<OutputType>(*item.value));
                     } else {
-                        return static_cast<OutputType>(
-                            std::get<int64_t>(value.value()));
+                        // Missing paths, type mismatches and legacy empty strings
+                        // need raw JSON to preserve strict casts and null semantics.
+                        missing.push_back(offsets[i]);
                     }
                 }
-                // Invalid typed rows include missing paths, other JSON types
-                // and legacy empty strings. Raw parsing preserves strict_cast
-                // and null semantics; real read failures are never swallowed.
-            }
-        }
-        if (getter_) {
-            if constexpr (std::is_same_v<InnerRawType, milvus::Json>) {
-                auto row = getter_->Get(idx);
-                if (!row) {
-                    return std::nullopt;
+                if (missing.empty()) {
+                    return keys;
                 }
-                const auto& json_val = *row;
-                JSON_TYPE_CASES(OutputType)
-                JSON_STRING_CASE(OutputType)
-                return std::nullopt;
-            } else {
-                return getter_->GetOwn(idx);
+            }
+            auto result =
+                take(*column_, shredded_ ? missing : offsets, TargetType::Json);
+            const auto items = result->template Access<Json>();
+            int64_t next = 0;
+            for (auto& key : keys) {
+                if (!key) {
+                    const auto item = items[next++];
+                    if (item.value) {
+                        key = ParseJson(*item.value);
+                    }
+                }
             }
         } else {
-            AssertInfo(value_reader_ != nullptr,
-                       "indexed field {} has no typed value reader",
-                       field_id_.get());
-            // Lookup owns string bytes and returns nullopt for NULL rows, so
-            // indexed and raw sources produce the same nullable group key.
-            return value_reader_->Lookup(idx);
+            auto result =
+                take(*column_, offsets, TargetTypeOf<IndexValueType>());
+            const auto items = result->template Access<IndexValueType>();
+            for (size_t i = 0; i < offsets.size(); ++i) {
+                const auto item = items[i];
+                if (item.value) {
+                    keys[i].emplace(*item.value);
+                }
+            }
         }
+        return keys;
     }
 
  private:
+    std::optional<OutputType>
+    ParseJson(const Json& json_val) const {
+        JSON_TYPE_CASES(OutputType)
+        JSON_STRING_CASE(OutputType)
+        return std::nullopt;
+    }
+
     bool
     InitValueReader(const std::optional<std::string>& json_path,
                     const std::optional<DataType>& json_type,
@@ -377,47 +368,6 @@ class SealedDataGetter : public DataGetter<OutputType> {
     }
 };
 
-template <typename OutputType, typename InnerRawType = OutputType>
-static const std::shared_ptr<DataGetter<OutputType>>
-GetDataGetter(milvus::OpContext* op_ctx,
-              const segcore::SegmentInternalInterface& segment,
-              FieldId fieldId,
-              std::optional<std::string> json_path = std::nullopt,
-              std::optional<DataType> json_type = std::nullopt,
-              bool strict_cast = false,
-              const segcore::SegmentReadSnapshot* snapshot = nullptr,
-              bool use_json_stats = true) {
-    if (json_path.has_value()) {
-        auto json_path_tokens = milvus::parse_json_pointer(json_path.value());
-        json_path = milvus::Json::pointer(json_path_tokens);
-    }
-    if (const auto* growing_segment =
-            dynamic_cast<const segcore::SegmentGrowingImpl*>(&segment)) {
-        return std::make_shared<GrowingDataGetter<OutputType, InnerRawType>>(
-            op_ctx,
-            *growing_segment,
-            fieldId,
-            json_path,
-            json_type,
-            strict_cast);
-    } else if (const auto* sealed_segment =
-                   dynamic_cast<const segcore::SegmentSealed*>(&segment)) {
-        return std::make_shared<SealedDataGetter<OutputType, InnerRawType>>(
-            op_ctx,
-            *sealed_segment,
-            fieldId,
-            json_path,
-            json_type,
-            strict_cast,
-            snapshot,
-            use_json_stats);
-    } else {
-        ThrowInfo(UnexpectedError,
-                  "The segment used to init data getter is neither growing or "
-                  "sealed, wrong state");
-    }
-}
-
 // GroupByMap for CompositeGroupKey
 struct CompositeGroupByMap {
  private:
@@ -445,16 +395,14 @@ struct CompositeGroupByMap {
         }
     }
 
-    bool
-    IsGroupResEnough() {
-        bool enough = false;
-        if (strict_group_size_) {
-            enough = static_cast<int>(group_map_.size()) == group_capacity_ &&
-                     enough_group_count_ == group_capacity_;
-        } else {
-            enough = static_cast<int>(group_map_.size()) == group_capacity_;
-        }
-        return enough;
+    // A candidate can add at most one group or complete one strict group.
+    // This bound keeps batch reads from advancing beyond the stopping point.
+    size_t
+    NextBatchSize() const {
+        const size_t done =
+            strict_group_size_ ? enough_group_count_ : group_map_.size();
+        return std::min(kGroupByBatchSize,
+                        static_cast<size_t>(group_capacity_) - done);
     }
 
     bool
@@ -477,10 +425,10 @@ struct CompositeGroupByMap {
     }
 };
 
-// Multi-field DataGetter that reads multiple fields and builds CompositeGroupKey
-class MultiFieldDataGetter {
+// Read one field at a time so that only one column's Take pins are live.
+class MultiFieldGroupReader {
  public:
-    MultiFieldDataGetter(
+    MultiFieldGroupReader(
         milvus::OpContext* op_ctx,
         const segcore::SegmentInternalInterface& segment,
         const std::vector<FieldId>& field_ids,
@@ -491,11 +439,13 @@ class MultiFieldDataGetter {
         bool use_json_stats = true);
 
     void
-    GetInto(int64_t idx, CompositeGroupKey& out) const;
+    Read(const std::vector<int64_t>& offsets,
+         std::vector<CompositeGroupKey>& keys) const;
 
  private:
-    std::vector<std::function<GroupByValueType(int64_t)>> getters_;
-    size_t field_count_;
+    using ReadField = std::function<void(const std::vector<int64_t>&,
+                                         std::vector<CompositeGroupKey>&)>;
+    std::vector<ReadField> fields_;
 };
 
 // Unified group by interface - always emits CompositeGroupKey

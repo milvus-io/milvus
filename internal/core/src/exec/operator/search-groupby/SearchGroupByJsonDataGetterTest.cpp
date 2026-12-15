@@ -24,6 +24,7 @@
 #include <tuple>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "common/Chunk.h"
@@ -57,6 +58,7 @@ namespace {
 
 struct JsonAccessStats {
     int full_views = 0;
+    std::vector<std::vector<int64_t>> requests;
     std::vector<int64_t> pinned_chunks;
     bool fail_pin = false;
 };
@@ -78,13 +80,34 @@ class CountingJsonColumn : public Base {
         return Base::StringViews(ctx, chunk_id, range);
     }
 
-    PinWrapper<Chunk*>
-    GetChunk(milvus::OpContext* ctx, int64_t chunk_id) const override {
-        if (stats_->fail_pin) {
-            ThrowInfo(ErrorCode::FileReadFailed, "injected JSON chunk failure");
+    TakeResultPtr
+    Take(OpContext* ctx, TakeOptions options) const override {
+        auto& request = stats_->requests.emplace_back();
+        for (int64_t i = 0; i < options.offsets.size; ++i) {
+            request.push_back(options.offsets[i]);
         }
-        stats_->pinned_chunks.push_back(chunk_id);
-        return Base::GetChunk(ctx, chunk_id);
+        return Base::Take(ctx, std::move(options));
+    }
+
+    typename Base::TakeCellAccess
+    MakeTakeCellAccess(OpContext* ctx,
+                       const std::vector<int64_t>* cells) const override {
+        auto access = Base::MakeTakeCellAccess(ctx, cells);
+        if (cells) {
+            stats_->pinned_chunks.insert(
+                stats_->pinned_chunks.end(), cells->begin(), cells->end());
+            return access;
+        }
+        using Pin = typename Base::TakeCellPin;
+        return Pin([pin = std::get<Pin>(std::move(access)),
+                    stats = stats_](int64_t cell) {
+            if (stats->fail_pin) {
+                ThrowInfo(ErrorCode::FileReadFailed,
+                          "injected JSON chunk failure");
+            }
+            stats->pinned_chunks.push_back(cell);
+            return pin(cell);
+        });
     }
 
  private:
@@ -92,7 +115,7 @@ class CountingJsonColumn : public Base {
 };
 
 // Use real chunked columns/cache pins, without requiring binlog loading or ANN
-// construction to exercise the group-by getter's random-access contract.
+// construction to exercise the group-by reader's batch access.
 class JsonColumnSegment : public segcore::ChunkedSegmentSealedImpl {
  public:
     JsonColumnSegment(SchemaPtr schema,
@@ -238,19 +261,19 @@ class GroupByJsonGetterTest
     }
 
     template <typename T>
-    std::shared_ptr<DataGetter<T>>
-    MakeGetter(std::optional<DataType> type,
+    std::shared_ptr<GroupByFieldReader<T, Json>>
+    MakeReader(std::optional<DataType> type,
                bool strict_cast = false,
                const std::string& path = "/value",
                bool use_json_stats = true) {
-        return GetDataGetter<T, Json>(nullptr,
-                                      *segment_,
-                                      field_id_,
-                                      path,
-                                      type,
-                                      strict_cast,
-                                      nullptr,
-                                      use_json_stats);
+        return std::make_shared<GroupByFieldReader<T, Json>>(nullptr,
+                                                             *segment_,
+                                                             field_id_,
+                                                             path,
+                                                             type,
+                                                             strict_cast,
+                                                             nullptr,
+                                                             use_json_stats);
     }
 
     std::optional<std::string>
@@ -287,7 +310,7 @@ class GroupByJsonGetterTest
             for (int64_t i = 0; i < rows; ++i, ++row) {
                 const auto& value = expected_[row];
                 // Reproduce the existing stats writer's empty-string/null
-                // representation. The getter must recover the raw empty key.
+                // representation. The reader must recover the raw empty key.
                 auto status = value && !value->empty() ? builder.Append(*value)
                                                        : builder.AppendNull();
                 EXPECT_TRUE(status.ok());
@@ -348,96 +371,104 @@ class GroupByJsonGetterTest
 };
 
 TEST_P(GroupByJsonGetterTest, SparseReadsDoNotMaterializeWholeChunks) {
-    auto getter = MakeGetter<std::string>(DataType::VARCHAR);
-    for (auto offset : {96, 0, 31, 4199, 96, 1}) {
-        EXPECT_EQ(getter->Get(offset), expected_[offset]);
+    auto reader = MakeReader<std::string>(DataType::VARCHAR);
+    const std::vector<int64_t> rows{96, 0, 31, 4199, 96, 1};
+    const auto keys = reader->Read(rows);
+    ASSERT_EQ(keys.size(), rows.size());
+    for (size_t i = 0; i < rows.size(); ++i) {
+        EXPECT_EQ(keys[i], expected_[rows[i]]);
     }
     EXPECT_EQ(stats_->full_views, 0);
-    // Chunk 1 is never touched; repeated reads reuse the two existing pins.
-    EXPECT_EQ(stats_->pinned_chunks, (std::vector<int64_t>{2, 0}));
+    // Consecutive rows reuse the pin. Revisiting a cell pins it again.
+    EXPECT_EQ(stats_->pinned_chunks, (std::vector<int64_t>{2, 0, 2, 0}));
 }
 
 TEST_P(GroupByJsonGetterTest, TypedValuesAndNulls) {
-    auto strings = MakeGetter<std::string>(DataType::VARCHAR);
-    auto integers = MakeGetter<int64_t>(DataType::INT64);
-    auto booleans = MakeGetter<bool>(DataType::BOOL);
+    auto strings = MakeReader<std::string>(DataType::VARCHAR);
+    auto integers = MakeReader<int64_t>(DataType::INT64);
+    auto booleans = MakeReader<bool>(DataType::BOOL);
     for (int64_t row = 0; row < 12; ++row) {
-        EXPECT_EQ(strings->Get(row), StringValue(row));
-        EXPECT_EQ(integers->Get(row),
+        EXPECT_EQ(strings->Read({row}).front(), StringValue(row));
+        EXPECT_EQ(integers->Read({row}).front(),
                   row == 2   ? std::optional<int64_t>(42)
                   : row == 8 ? std::optional<int64_t>(-17)
                              : std::nullopt);
-        EXPECT_EQ(booleans->Get(row),
+        EXPECT_EQ(booleans->Read({row}).front(),
                   row == 3   ? std::optional<bool>(true)
                   : row == 9 ? std::optional<bool>(false)
                              : std::nullopt);
     }
-    EXPECT_EQ(MakeGetter<int8_t>(DataType::INT8)->Get(8), -17);
-    EXPECT_EQ(MakeGetter<int16_t>(DataType::INT16)->Get(8), -17);
-    EXPECT_EQ(MakeGetter<int32_t>(DataType::INT32)->Get(8), -17);
+    EXPECT_EQ(MakeReader<int8_t>(DataType::INT8)->Read({8}).front(), -17);
+    EXPECT_EQ(MakeReader<int16_t>(DataType::INT16)->Read({8}).front(), -17);
+    EXPECT_EQ(MakeReader<int32_t>(DataType::INT32)->Read({8}).front(), -17);
 }
 
 TEST_P(GroupByJsonGetterTest, UntypedValuesPreserveJsonRepresentation) {
-    auto getter = MakeGetter<std::string>(std::nullopt);
-    EXPECT_EQ(getter->Get(0), R"("")");
-    EXPECT_EQ(getter->Get(2), "42");
-    EXPECT_EQ(getter->Get(3), "true");
-    EXPECT_EQ(getter->Get(4), "null");
-    EXPECT_EQ(getter->Get(5), std::nullopt);
-    EXPECT_EQ(getter->Get(6), R"([1,"x",false])");
-    EXPECT_EQ(getter->Get(7), R"({"k":"v"})");
-    EXPECT_EQ(getter->Get(10), "2.5");
-    EXPECT_EQ(MakeGetter<std::string>(std::nullopt, false, "")->Get(2),
-              documents_[2]);
+    auto reader = MakeReader<std::string>(std::nullopt);
+    EXPECT_EQ(reader->Read({0}).front(), R"("")");
+    EXPECT_EQ(reader->Read({2}).front(), "42");
+    EXPECT_EQ(reader->Read({3}).front(), "true");
+    EXPECT_EQ(reader->Read({4}).front(), "null");
+    EXPECT_EQ(reader->Read({5}).front(), std::nullopt);
+    EXPECT_EQ(reader->Read({6}).front(), R"([1,"x",false])");
+    EXPECT_EQ(reader->Read({7}).front(), R"({"k":"v"})");
+    EXPECT_EQ(reader->Read({10}).front(), "2.5");
+    EXPECT_EQ(
+        MakeReader<std::string>(std::nullopt, false, "")->Read({2}).front(),
+        documents_[2]);
 }
 
 TEST_P(GroupByJsonGetterTest, EscapedNestedPathAndStrictCast) {
     EXPECT_EQ(
-        MakeGetter<std::string>(DataType::VARCHAR, false, "/nested/a~1b/~0key")
-            ->Get(11),
+        MakeReader<std::string>(DataType::VARCHAR, false, "/nested/a~1b/~0key")
+            ->Read({11})
+            .front(),
         "nested");
-    auto strings = MakeGetter<std::string>(DataType::VARCHAR, true);
-    EXPECT_EQ(strings->Get(0), "");
+    auto strings = MakeReader<std::string>(DataType::VARCHAR, true);
+    EXPECT_EQ(strings->Read({0}).front(), "");
     for (auto row : {2, 4, 5, 6, 7}) {
         try {
-            strings->Get(row);
+            strings->Read({row});
             FAIL() << "expected strict cast failure for row " << row;
         } catch (const SegcoreError& error) {
             EXPECT_EQ(error.get_error_code(), ErrorCode::UnexpectedError);
         }
     }
-    EXPECT_THROW(MakeGetter<int64_t>(DataType::INT64, true)->Get(1),
+    EXPECT_THROW(MakeReader<int64_t>(DataType::INT64, true)->Read({1}).front(),
                  SegcoreError);
-    EXPECT_THROW(MakeGetter<bool>(DataType::BOOL, true)->Get(2), SegcoreError);
-    EXPECT_THROW(MakeGetter<std::string>(std::nullopt, true)->Get(5),
+    EXPECT_THROW(MakeReader<bool>(DataType::BOOL, true)->Read({2}).front(),
+                 SegcoreError);
+    EXPECT_THROW(MakeReader<std::string>(std::nullopt, true)->Read({5}).front(),
                  SegcoreError);
     if (std::get<1>(GetParam())) {
-        EXPECT_EQ(strings->Get(31), std::nullopt);
-        EXPECT_EQ(MakeGetter<std::string>(std::nullopt, true)->Get(31),
-                  std::nullopt);
+        EXPECT_EQ(strings->Read({31}).front(), std::nullopt);
+        EXPECT_EQ(
+            MakeReader<std::string>(std::nullopt, true)->Read({31}).front(),
+            std::nullopt);
     }
 }
 
 TEST_P(GroupByJsonGetterTest, LastRowRetainsSimdjsonPadding) {
     // The last JSON in the final chunk has only the writer's tail padding.
     // Its nested string must parse successfully without copying the document.
-    auto getter =
-        MakeGetter<std::string>(DataType::VARCHAR, true, "/nested/a~1b/~0key");
-    EXPECT_EQ(getter->Get(4199), "nested");
+    auto reader =
+        MakeReader<std::string>(DataType::VARCHAR, true, "/nested/a~1b/~0key");
+    EXPECT_EQ(reader->Read({4199}).front(), "nested");
 }
 
 TEST_P(GroupByJsonGetterTest, ReturnedStringsOwnTheirData) {
     std::optional<std::string> saved;
     {
-        auto getter = MakeGetter<std::string>(DataType::VARCHAR);
-        saved = getter->Get(1);
+        auto reader = MakeReader<std::string>(DataType::VARCHAR);
+        saved = reader->Read({1}).front();
         EXPECT_EQ(saved, expected_[1]);
         // Another parse may overwrite simdjson's decoded string buffer.
-        EXPECT_EQ(MakeGetter<std::string>(
+        EXPECT_EQ(MakeReader<std::string>(
                       DataType::VARCHAR, false, "/nested/a~1b/~0key")
-                      ->Get(107),
+                      ->Read({107})
+                      .front(),
                   "nested");
-        EXPECT_EQ(getter->Get(96), expected_[96]);
+        EXPECT_EQ(reader->Read({96}).front(), expected_[96]);
     }
     segment_.reset();
     column_.reset();
@@ -445,104 +476,95 @@ TEST_P(GroupByJsonGetterTest, ReturnedStringsOwnTheirData) {
     EXPECT_EQ(saved, expected_[1]);
 }
 
-TEST_P(GroupByJsonGetterTest, TransientOwnedJsonSurvivesEviction) {
-    auto getter = column_->OpenGetter<Json>(
-        nullptr, ColumnInterface::GetterPinPolicy::Transient);
-    auto saved = getter.GetOwn(2);
-    ASSERT_TRUE(saved);
-    column_->ManualEvictCache();
-    EXPECT_TRUE(chunk_lifetimes_[0].expired());
-    EXPECT_EQ(saved->at<int64_t>("/value").value(), 42);
-}
-
-TEST_P(GroupByJsonGetterTest, CachedPinsProtectChunksFromEviction) {
-    auto getter = MakeGetter<std::string>(DataType::VARCHAR);
-    EXPECT_EQ(getter->Get(37), expected_[37]);
-    column_->ManualEvictCache();
-    EXPECT_FALSE(chunk_lifetimes_[1].expired());
-    EXPECT_EQ(getter->Get(37), expected_[37]);
-    EXPECT_EQ(stats_->pinned_chunks, (std::vector<int64_t>{1}));
-
-    getter.reset();
+TEST_P(GroupByJsonGetterTest, BatchKeysSurviveEviction) {
+    const auto reader = MakeReader<std::string>(DataType::VARCHAR);
+    const auto keys = reader->Read({37, 37});
     column_->ManualEvictCache();
     EXPECT_TRUE(chunk_lifetimes_[1].expired());
+    EXPECT_EQ(stats_->pinned_chunks, (std::vector<int64_t>{1}));
+    EXPECT_EQ(keys,
+              (std::vector<std::optional<std::string>>{expected_[37],
+                                                       expected_[37]}));
 }
 
 TEST_P(GroupByJsonGetterTest, ChunkReadFailureKeepsItsCode) {
-    auto getter = MakeGetter<std::string>(DataType::VARCHAR);
+    auto reader = MakeReader<std::string>(DataType::VARCHAR);
     stats_->fail_pin = true;
     try {
-        getter->Get(37);
+        reader->Read({37});
         FAIL() << "expected injected chunk read failure";
     } catch (const SegcoreError& error) {
         EXPECT_EQ(error.get_error_code(), ErrorCode::FileReadFailed);
     }
-    // A failed pin must not leave an unusable entry in the getter cache.
     stats_->fail_pin = false;
-    EXPECT_EQ(getter->Get(37), expected_[37]);
+    EXPECT_EQ(reader->Read({37}).front(), expected_[37]);
     EXPECT_EQ(stats_->pinned_chunks, (std::vector<int64_t>{1}));
 }
 
 TEST_P(GroupByJsonGetterTest, MissingColumnFailsGetterConstruction) {
     segment_->hide_column = true;
     try {
-        MakeGetter<std::string>(DataType::VARCHAR);
+        MakeReader<std::string>(DataType::VARCHAR);
         FAIL() << "expected missing JSON column failure";
     } catch (const SegcoreError& error) {
         EXPECT_EQ(error.get_error_code(), ErrorCode::UnexpectedError);
     }
     EXPECT_TRUE(stats_->pinned_chunks.empty());
     segment_->hide_column = false;
-    auto getter = MakeGetter<std::string>(DataType::VARCHAR);
-    EXPECT_EQ(getter->Get(37), expected_[37]);
+    auto reader = MakeReader<std::string>(DataType::VARCHAR);
+    EXPECT_EQ(reader->Read({37}).front(), expected_[37]);
     EXPECT_EQ(stats_->pinned_chunks, (std::vector<int64_t>{1}));
 }
 
 TEST_P(GroupByJsonGetterTest, CapturedColumnSurvivesHiddenLiveLookup) {
-    auto getter = MakeGetter<std::string>(DataType::VARCHAR);
+    auto reader = MakeReader<std::string>(DataType::VARCHAR);
     segment_->hide_column = true;
-    EXPECT_EQ(getter->Get(37), expected_[37]);
+    EXPECT_EQ(reader->Read({37}).front(), expected_[37]);
     segment_->hide_column = false;
-    EXPECT_EQ(getter->Get(37), expected_[37]);
-    EXPECT_EQ(stats_->pinned_chunks, (std::vector<int64_t>{1}));
+    EXPECT_EQ(reader->Read({37}).front(), expected_[37]);
+    EXPECT_EQ(stats_->pinned_chunks, (std::vector<int64_t>{1, 1}));
 }
 
 TEST_P(GroupByJsonGetterTest, ShreddedCandidatesAvoidRawAndReusePins) {
     auto typed = InstallShreddedStrings();
-    auto getter = MakeGetter<std::string>(DataType::VARCHAR);
-    for (auto row : {1, 73, 61, 4093, 1}) {
-        ASSERT_TRUE(expected_[row].has_value());
-        EXPECT_EQ(getter->Get(row), expected_[row]);
+    auto reader = MakeReader<std::string>(DataType::VARCHAR);
+    const std::vector<int64_t> rows{1, 73, 73, 61, 4093, 1};
+    const auto keys = reader->Read(rows);
+    ASSERT_EQ(keys.size(), rows.size());
+    for (size_t i = 0; i < rows.size(); ++i) {
+        EXPECT_EQ(keys[i], expected_[rows[i]]);
     }
-    EXPECT_TRUE(stats_->pinned_chunks.empty());
-    EXPECT_EQ(typed->pinned_chunks, (std::vector<int64_t>{0, 2}));
+    EXPECT_TRUE(stats_->requests.empty());
+    EXPECT_EQ(typed->pinned_chunks, (std::vector<int64_t>{0, 2, 0, 2, 0}));
     EXPECT_EQ(typed->full_views, 0);
-    // Reader owns the column and touched pins even when stats are replaced.
-    auto saved = getter->Get(1);
+    // The reader retains the captured projection, but no source pins.
     segment_->json_stats.reset();
-    EXPECT_EQ(getter->Get(4093), expected_[4093]);
-    getter.reset();
-    EXPECT_EQ(saved, expected_[1]);
+    EXPECT_EQ(reader->Read({4093}).front(), expected_[4093]);
+    EXPECT_EQ(typed->pinned_chunks, (std::vector<int64_t>{0, 2, 0, 2, 0, 2}));
 }
 
 TEST_P(GroupByJsonGetterTest, ShreddingFallbackPreservesRawSemantics) {
-    auto raw = MakeGetter<std::string>(DataType::VARCHAR);
+    auto raw = MakeReader<std::string>(DataType::VARCHAR);
     auto typed = InstallShreddedStrings();
-    auto getter = MakeGetter<std::string>(DataType::VARCHAR);
-    for (auto row : {0, 2, 3, 4, 5, 6, 7, 31, 64, 72, 4199}) {
-        EXPECT_EQ(getter->Get(row), raw->Get(row));
-    }
-    EXPECT_EQ(getter->Get(0), "");
-    auto strict = MakeGetter<std::string>(DataType::VARCHAR, true);
-    EXPECT_EQ(strict->Get(0), "");
+    auto reader = MakeReader<std::string>(DataType::VARCHAR);
+    const std::vector<int64_t> rows{
+        1, 0, 73, 2, 3, 4, 5, 6, 7, 31, 64, 72, 4199, 1, 0};
+    const auto keys = reader->Read(rows);
+    ASSERT_EQ(stats_->requests.size(), 1);
+    EXPECT_EQ(stats_->requests[0],
+              (std::vector<int64_t>{0, 2, 3, 4, 5, 6, 7, 31, 64, 72, 4199, 0}));
+    EXPECT_EQ(keys, raw->Read(rows));
+    EXPECT_EQ(reader->Read({0}).front(), "");
+    auto strict = MakeReader<std::string>(DataType::VARCHAR, true);
+    EXPECT_EQ(strict->Read({0}).front(), "");
     for (auto row : {2, 3, 4, 5, 6, 7}) {
-        EXPECT_THROW(strict->Get(row), SegcoreError);
+        EXPECT_THROW(strict->Read({row}).front(), SegcoreError);
     }
     auto before = typed->pinned_chunks;
-    auto untyped = MakeGetter<std::string>(std::nullopt);
-    EXPECT_EQ(untyped->Get(0), R"("")");
-    EXPECT_EQ(untyped->Get(2), "42");
-    EXPECT_EQ(untyped->Get(6), R"([1,"x",false])");
+    auto untyped = MakeReader<std::string>(std::nullopt);
+    EXPECT_EQ(untyped->Read({0}).front(), R"("")");
+    EXPECT_EQ(untyped->Read({2}).front(), "42");
+    EXPECT_EQ(untyped->Read({6}).front(), R"([1,"x",false])");
     EXPECT_EQ(typed->pinned_chunks, before);
 }
 
@@ -551,20 +573,25 @@ TEST_P(GroupByJsonGetterTest, UnsupportedPathsStayRaw) {
     auto stats = segment_->json_stats;
     for (const auto& path : {"", "/value/0", "/0/value", "/unknown"}) {
         EXPECT_EQ(
-            stats->CreateShreddingReader(path, index::JSONType::STRING, 4200),
+            stats->GetShreddingColumn(path, index::JSONType::STRING, 4200),
             nullptr);
     }
-    EXPECT_EQ(
-        stats->CreateShreddingReader("/value", index::JSONType::ARRAY, 4200),
-        nullptr);
+    EXPECT_EQ(stats->GetShreddingColumn("/value", index::JSONType::ARRAY, 4200),
+              nullptr);
     EXPECT_THROW(
-        stats->CreateShreddingReader("/value", index::JSONType::STRING, 4199),
+        stats->GetShreddingColumn("/value", index::JSONType::STRING, 4199),
         SegcoreError);
     auto reader =
-        stats->CreateShreddingReader("/value", index::JSONType::STRING, 4200);
+        stats->GetShreddingColumn("/value", index::JSONType::STRING, 4200);
     ASSERT_NE(reader, nullptr);
-    EXPECT_THROW(reader->Get(-1), SegcoreError);
-    EXPECT_THROW(reader->Get(4200), SegcoreError);
+    for (const int64_t invalid : {-1, 4200}) {
+        EXPECT_THROW(reader->Take(nullptr,
+                                  {OffsetView::From(&invalid, 1),
+                                   TargetType::StringView,
+                                   nullptr,
+                                   TakePinPolicy::Batch}),
+                     SegcoreError);
+    }
 }
 
 TEST_P(GroupByJsonGetterTest, UnsupportedPathsDoNotFetchJsonStats) {
@@ -573,17 +600,22 @@ TEST_P(GroupByJsonGetterTest, UnsupportedPathsDoNotFetchJsonStats) {
 
     // The array's scalar elements are readable from raw JSON even when stats
     // initialization would fail. Numeric components must bypass that load.
-    EXPECT_EQ(MakeGetter<int64_t>(DataType::INT64, false, "/value/0")->Get(6),
+    EXPECT_EQ(MakeReader<int64_t>(DataType::INT64, false, "/value/0")
+                  ->Read({6})
+                  .front(),
               1);
+    EXPECT_EQ(MakeReader<std::string>(DataType::VARCHAR, false, "/value/1")
+                  ->Read({6})
+                  .front(),
+              "x");
     EXPECT_EQ(
-        MakeGetter<std::string>(DataType::VARCHAR, false, "/value/1")->Get(6),
-        "x");
-    EXPECT_EQ(MakeGetter<bool>(DataType::BOOL, false, "/value/2")->Get(6),
-              false);
+        MakeReader<bool>(DataType::BOOL, false, "/value/2")->Read({6}).front(),
+        false);
     for (const auto& path : {"", "/0/value", "/items/0/category"}) {
-        EXPECT_EQ(
-            MakeGetter<std::string>(DataType::VARCHAR, false, path)->Get(6),
-            std::nullopt);
+        EXPECT_EQ(MakeReader<std::string>(DataType::VARCHAR, false, path)
+                      ->Read({6})
+                      .front(),
+                  std::nullopt);
     }
     EXPECT_EQ(segment_->json_stats_requests, 0);
     EXPECT_TRUE(typed->pinned_chunks.empty());
@@ -594,7 +626,7 @@ TEST_P(GroupByJsonGetterTest, SupportedPathStatsLoadErrorsPropagate) {
     auto typed = InstallShreddedStrings();
     segment_->fail_json_stats_load = true;
     try {
-        MakeGetter<std::string>(DataType::VARCHAR);
+        MakeReader<std::string>(DataType::VARCHAR);
         FAIL() << "expected injected JSON stats initialization failure";
     } catch (const SegcoreError& error) {
         EXPECT_EQ(error.get_error_code(), ErrorCode::FileReadFailed);
@@ -604,8 +636,8 @@ TEST_P(GroupByJsonGetterTest, SupportedPathStatsLoadErrorsPropagate) {
     EXPECT_TRUE(typed->pinned_chunks.empty());
 
     segment_->fail_json_stats_load = false;
-    auto getter = MakeGetter<std::string>(DataType::VARCHAR);
-    EXPECT_EQ(getter->Get(1), expected_[1]);
+    auto reader = MakeReader<std::string>(DataType::VARCHAR);
+    EXPECT_EQ(reader->Read({1}).front(), expected_[1]);
     EXPECT_EQ(segment_->json_stats_requests, 2);
     EXPECT_TRUE(stats_->pinned_chunks.empty());
     EXPECT_EQ(typed->pinned_chunks, (std::vector<int64_t>{0}));
@@ -613,9 +645,9 @@ TEST_P(GroupByJsonGetterTest, SupportedPathStatsLoadErrorsPropagate) {
 
 TEST_P(GroupByJsonGetterTest, EligiblePathWithoutTypedColumnFallsBackToRaw) {
     auto typed = InstallShreddedStrings();
-    auto getter =
-        MakeGetter<std::string>(DataType::VARCHAR, false, "/nested/a~1b/~0key");
-    EXPECT_EQ(getter->Get(11), "nested");
+    auto reader =
+        MakeReader<std::string>(DataType::VARCHAR, false, "/nested/a~1b/~0key");
+    EXPECT_EQ(reader->Read({11}).front(), "nested");
     EXPECT_EQ(segment_->json_stats_requests, 1);
     EXPECT_TRUE(typed->pinned_chunks.empty());
     EXPECT_FALSE(stats_->pinned_chunks.empty());
@@ -623,34 +655,34 @@ TEST_P(GroupByJsonGetterTest, EligiblePathWithoutTypedColumnFallsBackToRaw) {
 
 TEST_P(GroupByJsonGetterTest, DisabledJsonStatsKeepRawReads) {
     auto typed = InstallShreddedStrings();
-    auto getter =
-        MakeGetter<std::string>(DataType::VARCHAR, false, "/value", false);
+    auto reader =
+        MakeReader<std::string>(DataType::VARCHAR, false, "/value", false);
     for (auto row : {1, 73, 61, 4093}) {
-        EXPECT_EQ(getter->Get(row), expected_[row]);
+        EXPECT_EQ(reader->Read({row}).front(), expected_[row]);
     }
     // The switch also prevents fetching stats, which could initialize them.
     EXPECT_EQ(segment_->json_stats_requests, 0);
     EXPECT_TRUE(typed->pinned_chunks.empty());
     EXPECT_FALSE(stats_->pinned_chunks.empty());
 
-    MakeGetter<std::string>(DataType::VARCHAR)->Get(1);
+    MakeReader<std::string>(DataType::VARCHAR)->Read({1});
     EXPECT_EQ(segment_->json_stats_requests, 1);
     EXPECT_EQ(typed->pinned_chunks, (std::vector<int64_t>{0}));
 }
 
 TEST_P(GroupByJsonGetterTest, ShreddingReadErrorsNeverFallBackToRaw) {
     auto typed = InstallShreddedStrings();
-    auto getter = MakeGetter<std::string>(DataType::VARCHAR);
+    auto reader = MakeReader<std::string>(DataType::VARCHAR);
     typed->fail_pin = true;
     try {
-        getter->Get(1);
+        reader->Read({1});
         FAIL() << "expected injected typed-column I/O error";
     } catch (const SegcoreError& error) {
         EXPECT_EQ(error.get_error_code(), ErrorCode::FileReadFailed);
     }
     EXPECT_TRUE(stats_->pinned_chunks.empty());
     typed->fail_pin = false;
-    EXPECT_EQ(getter->Get(1), expected_[1]);
+    EXPECT_EQ(reader->Read({1}).front(), expected_[1]);
     EXPECT_EQ(typed->pinned_chunks, (std::vector<int64_t>{0}));
 }
 

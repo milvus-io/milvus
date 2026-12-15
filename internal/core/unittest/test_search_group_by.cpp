@@ -899,11 +899,8 @@ TEST(GroupBY, IGrowingIndex) {
     }
 }
 
-// Group-by on an INDEX-ONLY nullable scalar field: the field's raw data is
-// excluded from the load and only a scalar index is loaded, so
-// SealedDataGetter takes the from_data_ == false (Reverse_Lookup) branch --
-// the exact branch this PR fixes. A NULL group value previously threw
-// AssertInfo("field data not found"); it must now form a distinct null group.
+// GroupBy must preserve NULL as a distinct group when it gathers values from
+// a scalar index without a raw column.
 TEST(GroupBY, SealedIndexOnlyNullableGroupBy) {
     using namespace milvus;
     using namespace milvus::query;
@@ -922,7 +919,7 @@ TEST(GroupBY, SealedIndexOnlyNullableGroupBy) {
     auto raw_data = DataGen(schema, N, 42, 0, 8, 10, 1, false, false);
     // Exclude the group-by field's raw data so that, once its scalar index is
     // loaded below, the field is index-only (HasFieldData() == false) and the
-    // getter must resolve group values via Reverse_Lookup().
+    // field reader must gather group values from the index.
     auto segment = CreateSealedWithFieldDataLoaded(
         schema, raw_data, false, {i64_null_fid.get()});
 

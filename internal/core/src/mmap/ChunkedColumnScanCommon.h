@@ -16,6 +16,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -259,13 +260,15 @@ struct OwnedTakeData {
 };
 
 // A consecutive slice of the input positions, not a dense segment row range.
-// Storage and source pins belong to TakeResult; consume before accessing that
-// result again. Masked positions retain their slots but must not be read.
+// By default the result lends this slice until the next access. A retained
+// batch owns its descriptors and backing data (including any required pins).
+// Masked positions retain their slots but must not be read.
 struct TakeBatch {
     ValueView values;
     ValidityView validity;
     ValidityView data_skipped;
     int64_t size = 0;
+    std::shared_ptr<void> owner;
 };
 
 template <typename T>
@@ -280,25 +283,19 @@ struct TakeItemState {
     bool data_skipped = false;
 };
 
-// Ordered positional access over one finite offset set. For CurrentCell or when
-// a candidate_mask is supplied, the input offsets must outlive the result; for
-// TakePinPolicy::Batch without a candidate_mask, Take() resolves all offsets
-// and pins all cells upfront, so the returned TakeResult no longer borrows
-// offsets or OpContext after Take() returns. Callers do not manage backend
-// Cell lifetimes.
+// Ordered positional access over one finite offset set. Keep the input offsets
+// alive while using a lazy result. Retained batches and GetOwn results can
+// outlive the input offsets, the OpContext and the TakeResult.
 // A candidate mask selects which input positions belong to the request. Size()
 // preserves input indexing, but only selected positions may be read, including
 // in GetOwn() output. The immutable mask view and its backing storage must also outlive the result.
 // Reader-backed results may already contain one dense owned value array. Raw
 // CurrentCell results pin only the Cell used by the current borrowed access;
 // a view remains valid until switching Cells, GetOwn(), or result destruction.
-// Batch results retain all requested pins until result destruction, including
+// Raw Batch results retain all requested pins until result destruction, including
 // across GetOwn(). Raw CurrentCell borrowed access and GetOwn() must complete
 // while the OpContext passed to Take() remains alive. TakeResult is not
 // thread-safe.
-// TODO(local-format): Phase 2 will guarantee borrowed values until result
-// destruction on every backend. Reconcile CurrentCell invalidation before
-// promising that lifetime; escaping values require GetOwn and its retained owner.
 class TakeResult {
  public:
     virtual ~TakeResult() = default;
@@ -310,8 +307,10 @@ class TakeResult {
     // Borrowed Raw views cover one Cell run (CurrentCell) or the full request
     // (Batch). Dense results may return the remainder at once. EOF clears the
     // batch and returns false.
+    // Set TakeOptions::own_buffer when batches must outlive the next access
+    // or the result itself. Keep each batch's owner alive while using its views.
     // Do not interleave Get/IsValid/GetOwn while consuming a borrowed batch.
-    // GetOwn always covers the entire request, independent of this traversal.
+    // GetOwn always covers the entire request and is independent of source pins.
     virtual bool
     NextBatch(TakeBatch* batch) {
         ThrowInfo(ErrorCode::NotImplemented,
@@ -415,7 +414,10 @@ class TakeResult {
             if (state.is_valid && !state.data_skipped) {
                 if constexpr (std::is_pointer_v<
                                   std::remove_reference_t<decltype(value)>>) {
-                    item.value.emplace(*static_cast<const T*>(value));
+                    // A packed validity bitmap can leave the payload unaligned.
+                    std::remove_cv_t<T> scalar;
+                    std::memcpy(&scalar, value, sizeof(scalar));
+                    item.value.emplace(scalar);
                 } else {
                     item.value.emplace(std::forward<decltype(value)>(value));
                 }
@@ -504,6 +506,9 @@ struct TakeOptions {
     // Borrow the executor's candidate selection; excluded positions require
     // neither data nor validity. This is independent of the Cell data filter.
     const TargetBitmapView* candidate_mask = nullptr;
+    // Give each NextBatch result an owner for its views. This can share
+    // existing pins or decoded buffers. Get, Access and GetOwn are unaffected.
+    bool own_buffer = false;
 };
 
 enum class ScanReadMode {
