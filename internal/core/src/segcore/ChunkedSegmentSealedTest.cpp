@@ -2289,11 +2289,11 @@ TEST(test_chunk_segment, PlanStructOffsetsOncePerChangedParent) {
         EXPECT_EQ(estimate.non_evictable.memory_bytes, bytes);
         EXPECT_EQ(estimate.profile.private_overhead.memory_bytes, 0);
     };
-    check(5 * 44);
+    check(6 * sizeof(int32_t) + sizeof(uint64_t));
     existing.ready_struct_offsets.insert("items");
     check(0);
     diff.loaded_column_fields.insert(label);
-    check(5 * 44);
+    check(6 * sizeof(int32_t) + sizeof(uint64_t));
 }
 
 TEST(test_chunk_segment, ReadStateLoadScopeReleasesStructOffsets) {

@@ -39,6 +39,7 @@
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
 #include "common/FieldMeta.h"
+#include "common/StructElementOffsets.h"
 #include "common/Types.h"
 #include "common/Utils.h"
 #include "common/protobuf_utils.h"
@@ -1801,13 +1802,10 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
     EstimateJsonStatsActions(
         target, diff, options.json_stats_expansion, profile);
     if (!diff.struct_offsets_to_build.empty()) {
-        // One uint32 per row and per element. Without element counts, assume
-        // ten elements per row, matching the previous Go admission estimate.
-        constexpr uint64_t bytes_per_row = sizeof(uint32_t) * (1 + 10);
-        const auto bytes = SaturatingMultiply(
-            SaturatingMultiply(Nonnegative(target.GetNumOfRows()),
-                               bytes_per_row),
-            diff.struct_offsets_to_build.size());
+        const auto bytes =
+            SaturatingMultiply(StructElementOffsetsSealed::EstimateBytes(
+                                   Nonnegative(target.GetNumOfRows())),
+                               diff.struct_offsets_to_build.size());
         auto& added = profile.profile.added_usage.memory_bytes;
         added = SaturatingAdd(added, bytes);
         profile.non_evictable.memory_bytes =

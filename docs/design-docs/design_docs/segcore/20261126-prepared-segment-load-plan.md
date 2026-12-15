@@ -44,7 +44,7 @@ For internal V3 segments without binlogs, Go includes column group sizes and fie
 - Plans do not calculate the whole target segment's final footprint. Callers that need that estimate use the separate stateless estimation API.
 - These values are estimates derived from current metadata and runtime configuration, not measured RSS. They do not guarantee coverage of unknown allocations inside plugins.
 - C++ applies the external read margin to private overhead when the plan reads external payloads. `queryNode.stringJSONMemoryFactor` controls the in-memory string/JSON allowance for ordinary collections. External readers keep their separate factor.
-- Struct array offsets add 44 bytes per row for each planned offset build, assuming ten elements per row. Reused offsets add nothing. These allocations stay in the tiered reservation.
+- Each planned sealed struct offset table stores one 32-bit start per row, a final sentinel and a validity bitmap rounded up to 64-bit words. Reused offsets add nothing. These allocations stay in the tiered reservation.
 - C++ estimates field/index concurrency, mmap usage, and streaming scratch budgets within a segment. Pacer tracks running demand totals across active admissions, applying the shared read limit once while retaining additive private costs.
 - GPU memory checks remain in Go. A native `HasIndexLoads` flag skips this check when the plan neither loads nor replaces indexes. Otherwise the existing whole-target GPU estimate remains conservative, including retained indexes; restricting those estimates to changed indexes is follow-up work. The check reads per-device usage and simulates placement; it is not a GPU reservation shared across requests. This phase adds no `gpu` / `gpu_count` arrays to the C ABI.
 
