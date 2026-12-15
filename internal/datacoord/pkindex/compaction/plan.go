@@ -52,7 +52,7 @@ func makePlan(m *pkindexpb.Manifest, cfg Config) (plan, bool) {
 		bytes += s.GetSize()
 	}
 	return plan{
-		target:         manifest.Target{CollectionID: m.GetCollectionId(), VChannel: m.GetVchannel()},
+		target:         manifest.Target{CollectionID: m.GetCollectionId(), IndexID: m.GetIndexId(), VChannel: m.GetVchannel()},
 		sstBasePath:    m.GetSstBasePath(),
 		baseVersion:    m.GetVersion(),
 		rule:           c.rule,
