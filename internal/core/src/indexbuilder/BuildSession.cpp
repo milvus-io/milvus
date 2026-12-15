@@ -744,8 +744,9 @@ BuildSession::NormalizeAndValidateRequest() {
                       "cannot index top-level element-nullable ARRAY field {}",
                       req_.field_id.get());
         }
-        ValidateOrSetBool(
-            req_.params, index::ELEMENT_NULLABLE, field_spec_.element_nullable);
+        // Match the sealed loader: element nullability is owned by the field
+        // schema and must not be overridden by user index_params.
+        req_.params[index::ELEMENT_NULLABLE] = field_spec_.element_nullable;
     } else if (field_type == DataType::VECTOR_ARRAY) {
         ValidateOrSetInt64(
             req_.params, "element_type", static_cast<int64_t>(element_type));

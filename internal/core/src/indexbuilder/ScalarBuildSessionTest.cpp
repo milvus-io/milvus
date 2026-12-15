@@ -928,5 +928,90 @@ TEST_F(ScalarBuildSessionTest,
     }
 }
 
+TEST_F(ScalarBuildSessionTest,
+       UserElementNullableIndexParamDoesNotOverrideFieldSchema) {
+    auto value_builder = std::make_shared<arrow::Int64Builder>();
+    arrow::ListBuilder list_builder(arrow::default_memory_pool(),
+                                    value_builder);
+    ASSERT_TRUE(list_builder.Append().ok());
+    ASSERT_TRUE(value_builder->Append(10).ok());
+    ASSERT_TRUE(value_builder->AppendNull().ok());
+    ASSERT_TRUE(value_builder->Append(20).ok());
+    std::shared_ptr<arrow::Array> list_array;
+    ASSERT_TRUE(list_builder.Finish(&list_array).ok());
+
+    const auto base = root_->Path() + "/manifest-elem-nullable-param";
+    auto schema = arrow::schema(
+        {arrow::field("101",
+                      list_array->type(),
+                      true,
+                      arrow::key_value_metadata(
+                          {milvus_storage::ARROW_FIELD_ID_KEY}, {"101"}))});
+    milvus_storage::api::Properties properties;
+    milvus_storage::api::SetValue(
+        properties, PROPERTY_FS_STORAGE_TYPE, LOON_FS_TYPE_LOCAL);
+    milvus_storage::api::SetValue(
+        properties, PROPERTY_FS_ROOT_PATH, kLoonLocalFSRootPath);
+    milvus_storage::api::SetValue(properties,
+                                  PROPERTY_WRITER_POLICY,
+                                  LOON_COLUMN_GROUP_POLICY_SCHEMA_BASED);
+    milvus_storage::api::SetValue(
+        properties, PROPERTY_WRITER_SCHEMA_BASE_PATTERNS, "101");
+    auto writer_props =
+        std::make_shared<const milvus_storage::api::Properties>(properties);
+    auto policy =
+        milvus_storage::api::ColumnGroupPolicy::create_column_group_policy(
+            writer_props, schema);
+    ASSERT_TRUE(policy.ok()) << policy.status();
+    auto writer = milvus_storage::api::Writer::create(
+        base, schema, std::move(policy).ValueOrDie(), writer_props);
+    ASSERT_TRUE(writer
+                    ->write(arrow::RecordBatch::Make(
+                        schema, list_array->length(), {list_array}))
+                    .ok());
+    auto groups = writer->close();
+    ASSERT_TRUE(groups.ok()) << groups.status();
+
+    auto info = Info(DataType::ARRAY, index::INVERTED_INDEX_TYPE);
+    info.set_num_rows(1);
+    info.set_current_scalar_index_version(6);
+    auto* field = info.mutable_field_schema();
+    field->set_name("items[scores]");
+    field->set_nullable(true);
+    field->set_element_type(proto::schema::DataType::Int64);
+    field->set_element_nullable(true);
+    auto* conflicting = info.add_index_params();
+    conflicting->set_key(index::ELEMENT_NULLABLE);
+    conflicting->set_value("false");
+
+    auto prepared = AdaptBuildIndexInfo(info, BuildPurpose::ScalarIndex);
+    EXPECT_EQ(prepared.request.params.at(index::ELEMENT_NULLABLE), true);
+    prepared.file_manager_context.loon_ffi_properties =
+        std::make_shared<milvus_storage::api::Properties>(properties);
+    auto txn_res = milvus_storage::api::transaction::Transaction::Open(
+        prepared.file_manager_context.fs, base);
+    ASSERT_TRUE(txn_res.ok()) << txn_res.status();
+    auto txn = std::move(txn_res).ValueOrDie();
+    txn->AppendFiles(*groups.ValueOrDie());
+    auto ver = txn->Commit();
+    ASSERT_TRUE(ver.ok()) << ver.status();
+    const auto manifest_path =
+        Config{{"base_path", base}, {"ver", ver.ValueOrDie()}}.dump();
+
+    // Also verify BuildSession directly ignores a conflicting request param.
+    prepared.request.params[index::ELEMENT_NULLABLE] = false;
+    prepared.request.source = ManifestBuildSource{manifest_path};
+    auto reader = BuildAndLoad(std::move(prepared));
+    ASSERT_NE(reader, nullptr);
+    ASSERT_EQ(reader->Count(), 3);
+    const auto* nulls = dynamic_cast<const index::INullReader*>(reader.get());
+    ASSERT_NE(nulls, nullptr);
+    const auto is_null = nulls->IsNull();
+    ASSERT_EQ(is_null.size(), 3);
+    EXPECT_FALSE(is_null[0]);
+    EXPECT_TRUE(is_null[1]);
+    EXPECT_FALSE(is_null[2]);
+}
+
 }  // namespace
 }  // namespace milvus::indexbuilder

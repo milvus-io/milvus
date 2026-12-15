@@ -326,33 +326,9 @@ FinishPackedInvertedValidity(const PackedDirectoryTargets& targets,
                              size_t count,
                              bool ignore_null_offsets) {
     if (targets.null_offsets) {
-        const auto& offsets = *targets.null_offsets;
-        if (!ignore_null_offsets && offsets.size() > count) {
-            ThrowInfo(DataFormatBroken,
-                      "packed null-offset count exceeds row count");
-        }
-        size_t previous = 0;
-        bool first = true;
-        InvertedNullValidity result;
-        if (!ignore_null_offsets && !offsets.empty()) {
-            result.all_valid = false;
-            result.valid_bitmap = TargetBitmap(count, true);
-        }
-        for (const auto offset : offsets) {
-            if ((!first && offset <= previous) ||
-                (!ignore_null_offsets && offset >= count)) {
-                ThrowInfo(DataFormatBroken,
-                          "invalid inverted null offset {} for count {}",
-                          offset,
-                          count);
-            }
-            previous = offset;
-            first = false;
-            if (!ignore_null_offsets) {
-                result.valid_bitmap.reset(offset);
-            }
-        }
-        return result;
+        AssertInfo(targets.null_offsets->empty(),
+                   "inverted packed plan must stage non-empty null offsets");
+        return InvertedNullValidity{};
     }
     AssertInfo(targets.null_file != nullptr,
                "missing packed null-offset target");
