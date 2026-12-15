@@ -22,6 +22,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
@@ -191,10 +192,35 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 		}
 	}
 	validityBitmapBytes := estimateTantivyValidityBitmapBytes(loadInfo.GetNumOfRows())
-	for _, stats := range loadInfo.GetTextStatsLogs() {
-		indexFileBytes := artifactBytes(stats.GetMemorySize(), stats.GetLogSize(), options.TextIndexExpansionFactor, options.MmapScalarField)
+	textStats := loadInfo.GetTextStatsLogs()
+	// Match SealedFieldLayout.MmapEnabled: field overrides collection, then
+	// fall back to the scalar-field default for text indexes.
+	var textMmap map[int64]bool
+	defaultMmap := options.MmapScalarField
+	if len(textStats) != 0 {
+		if enabled, ok := common.IsMmapDataEnabled(schema.GetProperties()...); ok {
+			defaultMmap = enabled
+		}
+		for _, field := range typeutil.GetAllFieldSchemas(schema) {
+			if _, exists := textStats[field.GetFieldID()]; !exists {
+				continue
+			}
+			if enabled, ok := common.IsMmapDataEnabled(field.GetTypeParams()...); ok {
+				if textMmap == nil {
+					textMmap = make(map[int64]bool, len(textStats))
+				}
+				textMmap[field.GetFieldID()] = enabled
+			}
+		}
+	}
+	for id, stats := range textStats {
+		mmap, ok := textMmap[id]
+		if !ok {
+			mmap = defaultMmap
+		}
+		indexFileBytes := artifactBytes(stats.GetMemorySize(), stats.GetLogSize(), options.TextIndexExpansionFactor, mmap)
 		evictable.MemoryBytes = addPreparedLoadBytes(evictable.MemoryBytes, validityBitmapBytes)
-		if options.MmapScalarField {
+		if mmap {
 			evictable.DiskBytes = addPreparedLoadBytes(evictable.DiskBytes, indexFileBytes)
 		} else {
 			evictable.MemoryBytes = addPreparedLoadBytes(evictable.MemoryBytes, indexFileBytes)

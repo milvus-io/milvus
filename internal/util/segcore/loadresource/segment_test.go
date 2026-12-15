@@ -308,6 +308,25 @@ func TestEstimateFinalArtifactsWithoutDecodedSize(t *testing.T) {
 	require.EqualValues(t, 160, usage.MemoryBytes)
 }
 
+func TestEstimateFinalTextMmapOverrides(t *testing.T) {
+	schema := &schemapb.CollectionSchema{
+		Properties: []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "true"}},
+		Fields: []*schemapb.FieldSchema{
+			{FieldID: 100, DataType: schemapb.DataType_VarChar},
+			{FieldID: 101, DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "false"}}},
+		},
+	}
+	info := &querypb.SegmentLoadInfo{TextStatsLogs: map[int64]*datapb.TextIndexStats{
+		100: {LogSize: 100}, 101: {LogSize: 80},
+	}}
+	for _, global := range []bool{false, true} {
+		usage, err := EstimateSegmentFinalResource(t.Context(), schema, info, SegmentFinalEstimateOptions{MmapScalarField: global, TextIndexExpansionFactor: 0.5}, nil)
+		require.NoError(t, err)
+		require.EqualValues(t, 100, usage.DiskBytes)
+		require.EqualValues(t, 40, usage.MemoryBytes)
+	}
+}
+
 func TestEstimateFinalMixedManifestDeltas(t *testing.T) {
 	info := &querypb.SegmentLoadInfo{
 		StorageVersion: 3, ManifestPath: "manifest",
