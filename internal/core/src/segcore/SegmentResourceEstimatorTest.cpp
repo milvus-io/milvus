@@ -1356,6 +1356,64 @@ TEST_F(SegmentResourceEstimatorTest,
     EXPECT_EQ(estimate.profile.shared_overhead.memory_bytes, 2 * 4096 + 2048);
 }
 
+TEST_F(SegmentResourceEstimatorTest, ManifestProjectionSizesAndRows) {
+    proto::cgo::BatchLoadResourceRequest request;
+    auto* input = AddFieldSegment(request, proto::schema::Int64, 0);
+    auto* pk = input->mutable_schema()->mutable_fields(0);
+    pk->set_name("pk");
+    pk->set_is_primary_key(true);
+    input->clear_fields();
+    for (int id : {101, 102}) {
+        auto* field = input->mutable_schema()->add_fields();
+        field->set_fieldid(id);
+        field->set_name(std::to_string(id));
+        field->set_data_type(
+            static_cast<proto::schema::DataType>(DataType::TEXT));
+    }
+    auto schema = Schema::ParseFrom(input->schema());
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    proto::segcore::SegmentLoadInfo proto;
+    proto.set_num_of_rows(1000);
+    SegmentLoadInfo target(proto, layout);
+    LoadDiff diff;
+    diff.column_groups_to_load.emplace_back(
+        7, std::vector<FieldId>{FieldId(101), FieldId(102)});
+    const auto baseline =
+        EstimateFixtureDiff(request, target, diff, layout).profile;
+    EXPECT_EQ(baseline.added_usage.memory_bytes, 48000);
+    EXPECT_EQ(baseline.shared_overhead.memory_bytes, 48000);
+    EXPECT_GT(baseline.private_overhead.memory_bytes, 0);
+    for (int id : {101, 102}) {
+        auto* group = input->add_fields();
+        group->set_fieldid(id);
+        auto* log = group->add_binlogs();
+        log->set_entries_num(1000);
+        if (id == 101)
+            log->set_memory_size(24000);
+    }
+    const auto mixed =
+        EstimateFixtureDiff(request, target, diff, layout).profile;
+    EXPECT_EQ(mixed.added_usage.memory_bytes,
+              baseline.added_usage.memory_bytes);
+    EXPECT_EQ(mixed.private_overhead.memory_bytes,
+              baseline.private_overhead.memory_bytes);
+    input->clear_fields();
+    auto* group = input->add_fields();
+    group->set_fieldid(7);
+    group->add_child_fields(101);
+    group->add_child_fields(102);
+    group->add_binlogs()->set_entries_num(1000);
+    diff.column_groups_to_load.front().second.pop_back();
+    diff.column_groups_to_replace.emplace_back(
+        7, std::vector<FieldId>{FieldId(102)});
+    const auto split =
+        EstimateFixtureDiff(request, target, diff, layout).profile;
+    EXPECT_EQ(split.added_usage.memory_bytes,
+              baseline.added_usage.memory_bytes);
+    EXPECT_GT(split.shared_overhead.memory_bytes, 0);
+}
+
 TEST_F(SegmentResourceEstimatorTest, MissingGroupsShareWholeInputFallback) {
     proto::cgo::BatchLoadResourceRequest request;
     auto* input = AddFieldSegment(request, proto::schema::Int64, 4096);

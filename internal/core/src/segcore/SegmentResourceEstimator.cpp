@@ -33,6 +33,7 @@
 #include <utility>
 
 #include <google/protobuf/util/message_differencer.h>
+#include <milvus-storage/lob_column/lob_reference.h>
 
 #include "common/Chunk.h"
 #include "common/Consts.h"
@@ -604,6 +605,7 @@ struct EstimateOptions {
     double external_raw_data_factor{1};
     bool external_heap{false};
     bool external_mmap{false};
+    uint64_t projection_rows{0};
 };
 
 struct DefaultBuffers {
@@ -720,6 +722,10 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                 max_file_bytes = std::max(max_file_bytes, size);
                 max_file_rows = std::max(max_file_rows, file_rows);
             }
+        }
+        // V3 descriptors can describe different columns of the same rows.
+        if (options.projection_rows && i < reader_count) {
+            rows = options.projection_rows;
         }
         const bool unknown_group_fields = input.storage_version() == 2 &&
                                           group.child_fields().empty() &&
@@ -1277,6 +1283,60 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
     bool unknown_has_mmap_setting = false;
     bool unknown_explicit_mmap = false;
     bool unknown_vector = false;
+    const auto projection_rows = Nonnegative(target.GetNumOfRows());
+    auto field_bytes = [&](FieldId id) -> uint64_t {
+        if (!fields->has_field(id)) {
+            return 0;
+        }
+        const auto& field = (*fields)[id];
+        const auto type = field.get_data_type();
+        auto width = IsSparseFloatVectorDataType(type)
+                         ? sizeof(std::string_view)
+                         : field.get_sizeof();
+        if (type == DataType::TEXT && !width) {
+            // Inline TEXT can vary. Use the stored reference width when no
+            // size is available, with row offsets accounted for separately.
+            width = milvus_storage::lob_column::LOB_REFERENCE_SIZE;
+        }
+        return SaturatingMultiply(projection_rows, width);
+    };
+    auto set_projection_size = [&](Binlog& group, uint64_t bytes) {
+        auto* log = group.add_binlogs();
+        log->set_entries_num(projection_rows);
+        log->set_memory_size(
+            std::min<uint64_t>(bytes, std::numeric_limits<int64_t>::max()));
+    };
+    // Keep a stable identity for each repaired descriptor across projections.
+    std::unordered_map<const Binlog*, Binlog> repaired;
+    auto sized_descriptor = [&](const Binlog& src) -> const Binlog& {
+        for (const auto& log : src.binlogs()) {
+            if (log.memory_size() > 0 || log.log_size() > 0) {
+                return src;
+            }
+        }
+        auto [it, inserted] = repaired.try_emplace(&src);
+        if (inserted) {
+            auto& dst = it->second;
+            dst.set_fieldid(src.fieldid());
+            uint64_t bytes = 0;
+            if (src.child_fields().empty()) {
+                bytes = field_bytes(FieldId(src.fieldid()));
+            } else {
+                std::unordered_set<int64_t> seen;
+                for (auto id : src.child_fields()) {
+                    if (seen.insert(id).second) {
+                        dst.add_child_fields(id);
+                        bytes = SaturatingAdd(bytes, field_bytes(FieldId(id)));
+                    }
+                }
+            }
+            set_projection_size(dst, bytes);
+        }
+        return it->second;
+    };
+    if (input.storage_version() == 3 && !diff.load_external_manifest) {
+        estimate_options.projection_rows = projection_rows;
+    }
     auto add_groups = [&](const auto& entries) {
         for (const auto& entry : entries) {
             const auto& [group_id, ids] = entry;
@@ -1313,6 +1373,7 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
             }
             std::vector<const proto::segcore::FieldBinlog*> descriptors;
             if (source) {
+                source = &sized_descriptor(*source);
                 descriptors.push_back(source);
             }
             proto::segcore::FieldBinlog fallback;
@@ -1353,8 +1414,8 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
                     matched_groups.end());
                 descriptors.reserve(matched_groups.size());
                 for (const auto i : matched_groups) {
-                    descriptors.push_back(&supplied.Get(i));
-                    append_sizes(fallback, supplied.Get(i));
+                    descriptors.push_back(&sized_descriptor(supplied.Get(i)));
+                    append_sizes(fallback, *descriptors.back());
                 }
                 if (covered.size() != ids.size() && !supplied.empty()) {
                     unknown_group_fields.insert(
@@ -1381,23 +1442,11 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
                     continue;
                 }
                 if (fallback.binlogs().empty()) {
-                    descriptors.clear();
                     uint64_t bytes = 0;
                     for (const auto id : ids) {
-                        const auto& field = (*fields)[id];
-                        const auto width =
-                            IsSparseFloatVectorDataType(field.get_data_type())
-                                ? sizeof(std::string_view)
-                                : field.get_sizeof();
-                        bytes = SaturatingAdd(
-                            bytes,
-                            SaturatingMultiply(
-                                Nonnegative(target.GetNumOfRows()), width));
+                        bytes = SaturatingAdd(bytes, field_bytes(id));
                     }
-                    auto* log = fallback.add_binlogs();
-                    log->set_entries_num(target.GetNumOfRows());
-                    log->set_memory_size(std::min<uint64_t>(
-                        bytes, std::numeric_limits<int64_t>::max()));
+                    set_projection_size(fallback, bytes);
                 }
             }
             auto* group = input.add_fields();
@@ -1426,7 +1475,8 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
         // Unknown group membership shares one conservative whole-input fallback,
         // rather than charging every supplied binlog for every missing group.
         auto* group = input.add_fields();
-        for (const auto& candidate : supplied) {
+        for (const auto& descriptor : supplied) {
+            const auto& candidate = sized_descriptor(descriptor);
             append_sizes(*group, candidate);
             for (const auto& log : candidate.binlogs()) {
                 unknown_bytes = SaturatingAdd(
@@ -1441,6 +1491,13 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
                                    unknown_group_fields.end());
         for (const auto id : unknown_group_fields) {
             group->add_child_fields(id.get());
+        }
+        if (!unknown_bytes) {
+            for (const auto id : unknown_group_fields) {
+                unknown_bytes = SaturatingAdd(unknown_bytes, field_bytes(id));
+            }
+            group->clear_binlogs();
+            set_projection_size(*group, unknown_bytes);
         }
     }
     if (diff.load_external_manifest) {
