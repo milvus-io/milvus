@@ -123,9 +123,8 @@ func estimateTantivyValidityBitmapBytes(numRows int64) uint64 {
 	return words * bytesPerWord
 }
 
-// ResolveSegmentEstimateLogs returns the raw and delta metadata consumed by
-// the estimators. Internal Storage V3 descriptors are adapted to pathless
-// FieldBinlogs; all other SegmentLoadInfo metadata remains unchanged.
+// ResolveSegmentEstimateLogs preserves explicit binlogs for ordinary Load.
+// Internal V3 descriptors without paths use the manifest statistics instead.
 func ResolveSegmentEstimateLogs(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo) ([]*datapb.FieldBinlog, []*datapb.FieldBinlog) {
 	binlogs := loadInfo.GetBinlogPaths()
 	deltalogs := loadInfo.GetDeltalogs()
@@ -136,26 +135,29 @@ func ResolveSegmentEstimateLogs(schema *schemapb.CollectionSchema, loadInfo *que
 		return binlogs, deltalogs
 	}
 
-	stats := loadInfo.GetStats()
-	resource := stats.GetLoadResource()
-	if resource == nil {
+	if loadInfo.GetStats().GetLoadResource() == nil {
 		return binlogs, deltalogs
 	}
+	return manifestEstimateLogs(loadInfo.GetStats(), loadInfo.GetNumOfRows())
+}
 
-	groups := resource.GetColumnGroups()
-	binlogs = make([]*datapb.FieldBinlog, 0, len(groups))
+// manifestEstimateLogs creates private, pathless estimates for the physical
+// column groups and the aggregate delta size without opening the manifest.
+func manifestEstimateLogs(stats *datapb.Statistics, rows int64) ([]*datapb.FieldBinlog, []*datapb.FieldBinlog) {
+	groups := stats.GetLoadResource().GetColumnGroups()
+	binlogs := make([]*datapb.FieldBinlog, 0, len(groups))
 	for _, group := range groups {
 		binlogs = append(binlogs, &datapb.FieldBinlog{
 			FieldID:     group.GetGroupId(),
 			ChildFields: append([]int64(nil), group.GetFieldIds()...),
 			Binlogs: []*datapb.Binlog{{
-				EntriesNum: loadInfo.GetNumOfRows(),
+				EntriesNum: rows,
 				MemorySize: group.GetMemorySize(),
 			}},
 		})
 	}
 
-	deltalogs = nil
+	var deltalogs []*datapb.FieldBinlog
 	if deltaSize := stats.GetDeltaBinlogSize(); deltaSize > 0 {
 		deltalogs = []*datapb.FieldBinlog{{
 			Binlogs: []*datapb.Binlog{{MemorySize: deltaSize}},

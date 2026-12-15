@@ -613,16 +613,36 @@ func TestPlannedReopenManifestMetadata(t *testing.T) {
 		require.NoError(t, err)
 		return &querypb.SegmentLoadInfo{CollectionID: 1, SegmentID: 3, PartitionID: 2, NumOfRows: 1, ManifestPath: manifest, StorageVersion: storage.StorageV3}
 	}
+	source := info("source")
 	segment, err := segcore.CreateCSegment(&segcore.CreateCSegmentRequest{
-		Collection: collection, SegmentID: 3, SegmentType: segcore.SegmentTypeSealed, LoadInfo: info("source"),
+		Collection: collection, SegmentID: 3, SegmentType: segcore.SegmentTypeSealed, LoadInfo: source,
 	})
 	require.NoError(t, err)
 	defer segment.Release()
-	plan, err := segment.(segcore.ReopenPlanner).PlanReopen(t.Context(), &segcore.ReopenRequest{Schema: schema, LoadInfo: info("target")})
+	planner := segment.(segcore.ReopenPlanner)
+	plan, err := planner.PlanReopen(t.Context(), &segcore.ReopenRequest{Schema: schema, LoadInfo: info("target")})
 	require.NoError(t, err)
 	defer plan.Release()
 	require.Positive(t, plan.Actions.ManifestBytes)
 	require.Empty(t, plan.Actions.Fallback)
 	require.Len(t, plan.Actions.Groups, 1)
 	require.ElementsMatch(t, []int64{0, 1, 100}, plan.Actions.Groups[0])
+
+	// A sorted segment can retain insert logs until catalog recovery. Only
+	// the delta changed, so neither representation should plan a raw read.
+	target := typeutil.Clone(source)
+	target.ManifestPath, err = packed.AddDeltaLogsToManifest(source.ManifestPath,
+		&indexpb.StorageConfig{StorageType: "local", RootPath: dir},
+		[]packed.DeltaLogEntry{{Path: filepath.Join(dir, "source", "_delta", "1"), NumEntries: 1}})
+	require.NoError(t, err)
+	target.BinlogPaths = []*datapb.FieldBinlog{{FieldID: 0, ChildFields: []int64{0, 1, 100}, Binlogs: []*datapb.Binlog{{LogPath: "unused", EntriesNum: 1, MemorySize: 24}}}}
+	for range 2 {
+		update, err := planner.PlanReopen(t.Context(), &segcore.ReopenRequest{Schema: schema, LoadInfo: target})
+		require.NoError(t, err)
+		defer update.Release()
+		require.Empty(t, update.Actions.Fallback)
+		require.Empty(t, update.Actions.Groups)
+		require.Empty(t, update.Actions.Binlogs)
+		target.BinlogPaths = nil
+	}
 }

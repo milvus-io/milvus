@@ -10,14 +10,17 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/initcore"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/hardware"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/syncutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
@@ -79,6 +82,52 @@ func TestReopenBatchAdmission(t *testing.T) {
 		require.True(t, applied)
 		require.Greater(t, update.segcoreSchemaVersion, replacement.initialSegcoreVersion)
 		require.Equal(t, uint64(100), replacement.initialSegcoreVersion)
+	})
+	t.Run("sorted V3 delete update fits before and after catalog recovery", func(t *testing.T) {
+		ctx := t.Context()
+		loader := &segmentLoader{
+			manager: NewManager(), duf: NewDiskUsageFetcher(ctx),
+			committedResourceNotifier: syncutil.NewVersionedNotifier(),
+		}
+		loader.manager.Collection.(*collectionManager).collections[1000] = collection
+		before := &querypb.SegmentLoadInfo{CollectionID: 1000, SegmentID: 1, NumOfRows: 50000, IsSorted: true, StorageVersion: storage.StorageV3}
+		local := newReopenTestSegment(schema, before)
+		local.collection = collection
+		core, err := segcore.CreateCSegment(&segcore.CreateCSegmentRequest{Collection: native, SegmentID: 1, SegmentType: segcore.SegmentTypeSealed, LoadInfo: before})
+		require.NoError(t, err)
+		defer core.Release()
+		local.csegment = core
+		loader.manager.Segment.(*segmentManager).globalSegments.Put(ctx, SegmentTypeSealed, local)
+
+		// Only the manifest version changes. The native diff needs no column reads.
+		plan := mockey.Mock(mockey.GetMethod(core, "PlanReopen")).To(func(_ context.Context, req *segcore.ReopenRequest) (*segcore.ReopenPlan, error) {
+			require.Equal(t, "updated", req.LoadInfo.GetManifestPath())
+			return &segcore.ReopenPlan{}, nil
+		}).Build()
+		defer plan.UnPatch()
+		execute := mockey.Mock((*segcore.ReopenPlan).Execute).Return(nil).Build()
+		defer execute.UnPatch()
+		defer mockey.Mock((*segcore.ReopenPlan).Release).Return().Build().UnPatch()
+		defer mockey.Mock((*LocalSegment).syncFieldJSONStatsFromLoadInfo).Return().Build().UnPatch()
+		const total = 100 << 20
+		limit := uint64(total * paramtable.Get().QueryNodeCfg.OverloadedMemoryThresholdPercentage.GetAsFloat())
+		defer mockey.Mock(hardware.GetMemoryCount).Return(uint64(total)).Build().UnPatch()
+		defer mockey.Mock(hardware.GetUsedMemoryCount).Return(limit - (2 << 20)).Build().UnPatch()
+
+		info := typeutil.Clone(before)
+		info.ManifestPath = "updated"
+		info.BinlogPaths = []*datapb.FieldBinlog{{FieldID: 10, ChildFields: []int64{100}, Binlogs: []*datapb.Binlog{{EntriesNum: 50000, MemorySize: 31 << 19}}}}
+		info.Stats = &datapb.Statistics{LoadResource: storage.BuildLoadResourceStatistics(info.BinlogPaths), DeltaBinlogSize: 16, DeleteNumRows: 1, DeltaBinlogCount: 1}
+		for range 2 {
+			_, err := loader.requestResource(ctx, info)
+			require.ErrorIs(t, err, merr.ErrSegmentRequestResourceFailed)
+			handled, err := loader.tryPlannedReopen(ctx, []*querypb.SegmentLoadInfo{info})
+			require.NoError(t, err)
+			require.True(t, handled)
+			require.Zero(t, loader.committedResource)
+			info.BinlogPaths = nil
+		}
+		require.Equal(t, 2, execute.Times())
 	})
 	key := paramtable.Get().QueryNodeCfg.ReopenResourceEstimateMode.Key
 	defer paramtable.Get().Reset(key)

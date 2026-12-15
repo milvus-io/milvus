@@ -75,6 +75,28 @@ func TestReopenPhysicalReads(t *testing.T) {
 	}
 	check(ReopenActions{Groups: projections}, 100, 0, false)
 	check(ReopenActions{Groups: append(projections, []int64{102})}, 100, 4096, false)
+	// Sort compaction retains insert logs until catalog recovery. Their
+	// presence must not override manifest sizes or mutate either field list.
+	cached := &datapb.FieldBinlog{FieldID: 73, ChildFields: []int64{101, 100}, Binlogs: []*datapb.Binlog{{MemorySize: 500}}}
+	info.BinlogPaths = []*datapb.FieldBinlog{cached}
+	check(ReopenActions{Groups: projections}, 100, 0, false)
+	check(ReopenActions{}, 0, 0, false)
+	explicit, deltas := ResolveSegmentEstimateLogs(schema, info)
+	require.Same(t, cached, explicit[0])
+	require.Empty(t, deltas)
+	require.Equal(t, []int64{101, 100}, cached.GetChildFields())
+	info.StorageVersion = storage.StorageV2
+	check(ReopenActions{Groups: projections}, 0, 0, true)
+	info.StorageVersion = storage.StorageV3
+	resource := info.Stats.LoadResource
+	info.Stats.LoadResource = nil
+	check(ReopenActions{Groups: projections}, 0, 0, true)
+	// Older pathless targets without resource stats retain their explicit
+	// deltas in the ordinary Load fallback.
+	legacy := &querypb.SegmentLoadInfo{StorageVersion: storage.StorageV3, ManifestPath: "manifest", Deltalogs: []*datapb.FieldBinlog{log}}
+	_, deltas = ResolveSegmentEstimateLogs(schema, legacy)
+	require.Same(t, log, deltas[0])
+	info.Stats.LoadResource = resource
 	require.Equal(t, []int64{101, 100}, group.GetFieldIds())
 	check(ReopenActions{Groups: [][]int64{{100}}}, 0, 0, true)
 	check(ReopenActions{Groups: [][]int64{{}}}, 0, 0, true)

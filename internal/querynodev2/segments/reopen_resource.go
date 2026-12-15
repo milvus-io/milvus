@@ -6,6 +6,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/segcore/loadresource"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -48,7 +49,7 @@ func (loader *segmentLoader) tryPlannedReopen(ctx context.Context, infos []*quer
 		if !ok || typeutil.IsExternalCollection(schema) || len(schema.GetStructArrayFields()) != 0 || len(info.GetChildManifestPaths()) != 0 {
 			continue
 		}
-		if info.GetManifestPath() != "" && (len(info.GetBinlogPaths()) != 0 || len(info.GetStats().GetLoadResource().GetColumnGroups()) == 0) {
+		if info.GetManifestPath() != "" && (info.GetStorageVersion() != storage.StorageV3 || len(info.GetStats().GetLoadResource().GetColumnGroups()) == 0) {
 			continue
 		}
 		batch[i] = plannedReopen{local: local, planner: planner, req: segcore.ReopenRequest{

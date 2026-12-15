@@ -43,7 +43,15 @@ func EstimateReopenResource(ctx context.Context, schema *schemapb.CollectionSche
 	if options.TieredEvictionEnabled || typeutil.IsExternalCollection(schema) || len(schema.GetStructArrayFields()) != 0 || len(info.GetChildManifestPaths()) != 0 {
 		return usage, "unsupported load scope", nil
 	}
-	logs, _ := ResolveSegmentEstimateLogs(schema, info)
+	logs := info.GetBinlogPaths()
+	if info.GetManifestPath() != "" {
+		// Segcore plans manifest groups even when sort compaction retained
+		// explicit binlogs. Use the same statistics before and after recovery.
+		if info.GetStorageVersion() != storage.StorageV3 || info.GetStats().GetLoadResource() == nil {
+			return usage, "unsupported manifest statistics", nil
+		}
+		logs, _ = manifestEstimateLogs(info.GetStats(), info.GetNumOfRows())
+	}
 	for _, action := range actions.Indexes {
 		var match *querypb.FieldIndexInfo
 		for _, idx := range info.GetIndexInfos() {
@@ -138,10 +146,10 @@ func EstimateReopenResource(ctx context.Context, schema *schemapb.CollectionSche
 		}
 	}
 	if len(actions.Groups) != 0 {
-		// ResolveSegmentEstimateLogs owns these copies for V3 manifests.
-		if info.GetManifestPath() == "" || len(info.GetBinlogPaths()) != 0 {
+		if info.GetManifestPath() == "" {
 			return SegmentResourceUsage{}, "unknown column group", nil
 		}
+		// Only sort the private field lists from manifestEstimateLogs.
 		for _, log := range logs {
 			slices.Sort(log.GetChildFields())
 		}
