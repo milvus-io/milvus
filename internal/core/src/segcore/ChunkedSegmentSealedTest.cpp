@@ -2290,7 +2290,7 @@ TEST(test_chunk_segment, PlanStructOffsetsOncePerChangedParent) {
         EXPECT_EQ(estimate.profile.private_overhead.memory_bytes, 0);
     };
     check(6 * sizeof(int32_t) + sizeof(uint64_t));
-    existing.ready_struct_offsets.insert("items");
+    existing.struct_element_counts.emplace("items", 5);
     check(0);
     diff.loaded_column_fields.insert(label);
     check(6 * sizeof(int32_t) + sizeof(uint64_t));
@@ -2301,7 +2301,7 @@ TEST(test_chunk_segment, PlanStructOffsetsOncePerChangedParent) {
     descriptor->add_binlogs()->set_memory_size(4096);
     segcore::SegmentLoadInfo retained(info, layout);
     diff.loaded_column_fields.clear();
-    existing.ready_struct_offsets.clear();
+    existing.struct_element_counts.clear();
     existing.stored_fields.insert(label);
     existing.proxy_mmap.emplace(label, false);
     const auto prepared =

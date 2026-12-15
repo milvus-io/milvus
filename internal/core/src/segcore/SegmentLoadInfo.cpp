@@ -73,7 +73,8 @@ LoadDiffInputState::Capture(const PublishedSegmentState* snapshot) {
         for (const auto& [name, offsets] :
              snapshot->runtime->struct_to_element_offsets) {
             if (offsets) {
-                input.ready_struct_offsets.insert(name);
+                input.struct_element_counts.emplace(
+                    name, offsets->GetTotalElementCount());
             }
         }
         for (const auto& [field, column] : snapshot->runtime->fields) {

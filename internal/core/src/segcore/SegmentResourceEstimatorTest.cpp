@@ -402,6 +402,58 @@ TEST_F(SegmentResourceEstimatorTest, TextDiffChargesNewReaderAndElementBitmap) {
               2048);
 }
 
+TEST_F(SegmentResourceEstimatorTest, DefaultStructTextSourceOnlyWhenScanned) {
+    proto::cgo::BatchLoadResourceRequest request;
+    auto* input = AddFieldSegment(request, proto::schema::Int64, 0);
+    auto* pk = input->mutable_schema()->mutable_fields(0);
+    pk->set_name("pk");
+    pk->set_is_primary_key(true);
+    auto* parent = input->mutable_schema()->add_struct_array_fields();
+    parent->set_fieldid(101);
+    parent->set_name("items");
+    auto* field = parent->add_fields();
+    field->set_fieldid(102);
+    field->set_name("items[description]");
+    field->set_data_type(proto::schema::Array);
+    field->set_element_type(proto::schema::VarChar);
+    field->set_element_nullable(true);
+    auto* capacity = field->add_type_params();
+    capacity->set_key("max_capacity");
+    capacity->set_value("64");
+    auto schema = Schema::ParseFrom(input->schema());
+    auto layout = std::make_shared<const SealedFieldLayout>(
+        schema, LoadScope::FromLegacySchema(*schema));
+    proto::segcore::SegmentLoadInfo info;
+    info.set_num_of_rows(1000);
+    SegmentLoadInfo target(info, layout);
+    const FieldId id(102);
+    LoadDiff diff;
+    diff.fields_to_fill_default.push_back(id);
+    request.set_mmap_scalar_field(true);
+    const auto deferred = EstimateFixtureDiff(request, target, diff, layout);
+    EXPECT_EQ(PrivatePeak(deferred.profile).disk_bytes, 0);
+    EXPECT_EQ(PrivatePeak(deferred.profile).memory_bytes, 0);
+
+    auto& build = diff.text_indexes_to_create[id];
+    const auto fallback = EstimateFixtureDiff(request, target, diff, layout);
+    EXPECT_GE(fallback.profile.added_usage.disk_bytes,
+              64000 * sizeof(uint32_t));
+    build.default_elements = 3000;
+    const auto mapped = EstimateFixtureDiff(request, target, diff, layout);
+    const auto bytes = mapped.profile.added_usage.disk_bytes;
+    EXPECT_GE(bytes, 1000 * sizeof(uint64_t) + 3000 * sizeof(uint32_t));
+    EXPECT_LT(bytes, fallback.profile.added_usage.disk_bytes);
+    EXPECT_EQ(mapped.non_evictable.disk_bytes, bytes);
+    EXPECT_GT(mapped.profile.private_overhead.memory_bytes,
+              tantivy::DEFAULT_OVERALL_MEMORY_BUDGET_IN_BYTES);
+
+    request.set_mmap_scalar_field(false);
+    const auto heap = EstimateFixtureDiff(request, target, diff, layout);
+    EXPECT_EQ(heap.profile.added_usage.disk_bytes, 0);
+    EXPECT_EQ(heap.profile.added_usage.memory_bytes,
+              mapped.profile.added_usage.memory_bytes + bytes);
+}
+
 TEST_F(SegmentResourceEstimatorTest, DiffSkipsOnlyLazyIndexSlots) {
     proto::cgo::BatchLoadResourceRequest request;
     auto* input = AddFieldSegment(request, proto::schema::FloatVector, 1024);

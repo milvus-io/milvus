@@ -36,6 +36,7 @@
 #include <milvus-storage/lob_column/lob_reference.h>
 
 #include "common/Chunk.h"
+#include "common/ColumnarArrayChunk.h"
 #include "common/Consts.h"
 #include "common/EasyAssert.h"
 #include "common/FieldMeta.h"
@@ -715,6 +716,38 @@ struct DefaultBuffers {
     uint64_t cell;
     uint64_t retained;
 };
+
+// Each default string element is null. ColumnarArrayChunk stores parent and
+// string offsets plus aligned validity bitmaps, with one sentinel per cell.
+DefaultBuffers
+StructTextDefaultBuffers(const FieldMeta& field,
+                         uint64_t rows,
+                         uint64_t elements) {
+    constexpr auto per_cell =
+        storagev1translator::DefaultValueChunkTranslator::kTargetCellBytes /
+        sizeof(Array);
+    const auto cells = rows / per_cell + (rows % per_cell != 0);
+    const auto buffers =
+        [&](uint64_t parents, uint64_t strings, uint64_t count) {
+            const auto offsets = SaturatingAdd(
+                SaturatingMultiply(parents + count, sizeof(ArrayOffset)),
+                SaturatingMultiply(strings + count, sizeof(uint32_t)));
+            const auto validity = [&](uint64_t n) {
+                // Rounding each bitmap separately can cost another word per cell.
+                return SaturatingMultiply(n / 64 + count, sizeof(uint64_t));
+            };
+            const auto bits = SaturatingAdd(
+                field.is_nullable() ? validity(parents) : 0, validity(strings));
+            return SaturatingAdd(SaturatingAdd(offsets, bits),
+                                 SaturatingMultiply(count, MMAP_ARRAY_PADDING));
+        };
+    const auto cell_rows = std::min<uint64_t>(rows, per_cell);
+    const auto cell_elements =
+        std::min<uint64_t>(elements, TextDocumentCount(field, cell_rows));
+    // The Arrow list and its encoded representation coexist during conversion.
+    return {SaturatingMultiply(buffers(cell_rows, cell_elements, 1), 2u),
+            buffers(rows, elements, cells)};
+}
 
 Usage
 EstimateSegment(const proto::cgo::SegmentLoadResources& input,
@@ -1829,9 +1862,18 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
             retained = SaturatingAdd(primary, tail);
             cell_bytes = std::max(primary, tail);
         } else if (struct_child) {
-            // With struct offsets the translator defers both primary and
-            // tail buffers until access. Offset construction is charged below.
+            // Only a local text build scans the deferred child during load.
             cell_bytes = retained = 0;
+            if (const auto it = diff.text_indexes_to_create.find(id);
+                it != diff.text_indexes_to_create.end()) {
+                const auto& count = it->second.default_elements;
+                const auto elements =
+                    count ? *count : TextDocumentCount(field, rows);
+                const auto buffers =
+                    StructTextDefaultBuffers(field, rows, elements);
+                cell_bytes = buffers.cell;
+                retained = buffers.retained;
+            }
         } else if (!IsVectorDataType(field.get_data_type())) {
             if (IsVariableDataType(field.get_data_type())) {
                 // shortcut: bound variable primary and tail until their exact

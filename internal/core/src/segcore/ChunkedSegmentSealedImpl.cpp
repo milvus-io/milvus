@@ -8907,7 +8907,7 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
     const bool rebuild_all =
         diff.load_external_manifest && diff.manifest_updated;
     std::unordered_set<std::string> stale;
-    if (!rebuild_all && !existing.ready_struct_offsets.empty() &&
+    if (!rebuild_all && !existing.struct_element_counts.empty() &&
         existing.fields && existing.fields != schema_snapshot) {
         stale = StaleStructOffsets(existing.fields, schema_snapshot);
     }
@@ -8922,7 +8922,7 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
         },
         [&](const std::string& name) {
             return !rebuild_all &&
-                   existing.ready_struct_offsets.contains(name) &&
+                   existing.struct_element_counts.contains(name) &&
                    !stale.contains(name);
         });
 
@@ -8983,6 +8983,17 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
             schema_snapshot->is_function_output(field)) {
             diff.default_fields_to_mark_only.push_back(field);
             return true;
+        }
+        if (auto build = diff.text_indexes_to_create.find(field);
+            build != diff.text_indexes_to_create.end()) {
+            const auto name =
+                GetStructNameForArrayField((*schema_snapshot)[field]);
+            if (name && !diff.struct_offsets_to_build.contains(*name)) {
+                if (auto it = existing.struct_element_counts.find(*name);
+                    it != existing.struct_element_counts.end()) {
+                    build->second.default_elements = it->second;
+                }
+            }
         }
         diff.default_field_policies.emplace(
             field,

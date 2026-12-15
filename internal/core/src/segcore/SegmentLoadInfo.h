@@ -58,6 +58,8 @@ struct TextIndexBuildInfo {
     bool reads_scalar_index{false};
     // A retained source may use a different backing than the new index.
     std::optional<bool> retained_source_mmap{};
+    // Known when a new default child reuses published struct offsets.
+    std::optional<int64_t> default_elements{};
 
     static TextIndexBuildInfo
     Prepare(const SealedFieldLayout& fields, FieldId field_id);
@@ -89,7 +91,7 @@ struct LoadDiffInputState {
     std::unordered_set<FieldId> interim_index_fields;
     std::unordered_set<FieldId> stored_fields;
     std::unordered_map<FieldId, bool> proxy_mmap;
-    std::unordered_set<std::string> ready_struct_offsets;
+    std::unordered_map<std::string, int64_t> struct_element_counts;
     std::vector<IndexKey> text_indexes;
 
     static LoadDiffInputState
