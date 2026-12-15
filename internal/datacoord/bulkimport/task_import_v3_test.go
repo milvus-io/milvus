@@ -426,10 +426,27 @@ func TestReconcileOrphanImportSegments(t *testing.T) {
 	_, err = addImportSegment(ctx, mt, 103, 998, 998, 2, 3, "v0", datapb.SegmentLevel_L1, 1, 4)
 	require.NoError(t, err)
 	require.NoError(t, mt.UpdateSegmentsInfo(ctx, meta.UpdateStatusOperator(103, commonpb.SegmentState_Dropped)))
+	droppedAt := mt.GetSegment(ctx, 103).GetDroppedAt()
+	require.NotZero(t, droppedAt)
+	// A flushed segment can still be importing. Keep both orphan IDs (102 and
+	// 104) across visits, but leave the committed segment (105) alone.
+	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 104, CollectionID: 2, PartitionID: 3, InsertChannel: "v0",
+		State: commonpb.SegmentState_Flushed, IsImporting: true,
+	})))
+	require.NoError(t, mt.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID: 105, CollectionID: 2, PartitionID: 3, InsertChannel: "v0",
+		State: commonpb.SegmentState_Flushed,
+	})))
+	// Only the V2 task's sorted segment list references this segment.
+	_, err = addImportSegment(ctx, mt, 106, 1, 11, 2, 3, "v0", datapb.SegmentLevel_L1, 1, 4)
+	require.NoError(t, err)
 
 	v3task := NewImportTaskV3(&datapb.ImportTaskV3{JobId: 1, TaskId: 10, CollectionId: 2, SegmentId: 100}, importMeta, mt, nil)
 	require.NoError(t, importMeta.AddTask(ctx, v3task))
-	v2taskProto := &datapb.ImportTaskV2{JobID: 1, TaskID: 11, CollectionID: 2, SegmentIDs: []int64{101}}
+	v2taskProto := &datapb.ImportTaskV2{
+		JobID: 1, TaskID: 11, CollectionID: 2, SegmentIDs: []int64{101}, SortedSegmentIDs: []int64{106},
+	}
 	v2task := &Task{meta: mt, ImportMeta: importMeta}
 	v2task.Task.Store(v2taskProto)
 	require.NoError(t, importMeta.AddTask(ctx, v2task))
@@ -439,8 +456,15 @@ func TestReconcileOrphanImportSegments(t *testing.T) {
 
 	require.Equal(t, commonpb.SegmentState_Importing, mt.GetSegment(ctx, 100).GetState())
 	require.Equal(t, commonpb.SegmentState_Importing, mt.GetSegment(ctx, 101).GetState())
-	require.Equal(t, commonpb.SegmentState_Dropped, mt.GetSegment(ctx, 102).GetState())
+	for _, id := range []int64{102, 104} {
+		segment := mt.GetSegment(ctx, id)
+		require.Equal(t, commonpb.SegmentState_Dropped, segment.GetState(), "orphan %d", id)
+		require.NotZero(t, segment.GetDroppedAt(), "orphan %d", id)
+	}
 	require.Equal(t, commonpb.SegmentState_Dropped, mt.GetSegment(ctx, 103).GetState())
+	require.Equal(t, droppedAt, mt.GetSegment(ctx, 103).GetDroppedAt())
+	require.Equal(t, commonpb.SegmentState_Flushed, mt.GetSegment(ctx, 105).GetState())
+	require.Equal(t, commonpb.SegmentState_Importing, mt.GetSegment(ctx, 106).GetState())
 }
 
 // TestImportTaskV3QueryRetryPreparesFreshRun pins the Retry branch of the query
