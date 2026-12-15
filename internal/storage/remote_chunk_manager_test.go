@@ -1065,6 +1065,35 @@ func TestToMilvusIoError(t *testing.T) {
 		err := ToMilvusIoError(fileName, googleErr)
 		assert.ErrorIs(t, err, merr.ErrIoPermissionDenied)
 	})
+
+	t.Run("transient HTTP 429/5xx/408, network syscall, and STS throttling errors", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			input     error
+			wantErr   error
+			retryable bool
+		}{
+			{"minio 429", minio.ErrorResponse{StatusCode: http.StatusTooManyRequests, Code: "RequestLimitExceeded"}, merr.ErrIoTooManyRequests, true},
+			{"minio 503", minio.ErrorResponse{StatusCode: http.StatusServiceUnavailable, Code: "ServiceUnavailable"}, merr.ErrServiceUnavailable, true},
+			{"minio 408", minio.ErrorResponse{StatusCode: http.StatusRequestTimeout, Code: "RequestTimeout"}, merr.ErrServiceUnavailable, true},
+			{"azure 429", &azcore.ResponseError{StatusCode: http.StatusTooManyRequests, ErrorCode: "TooManyRequests"}, merr.ErrIoTooManyRequests, true},
+			{"azure 503", &azcore.ResponseError{StatusCode: http.StatusServiceUnavailable, ErrorCode: "InternalError"}, merr.ErrServiceUnavailable, true},
+			{"gcs 503", &googleapi.Error{Code: http.StatusServiceUnavailable}, merr.ErrServiceUnavailable, true},
+			{"ECONNREFUSED", syscall.ECONNREFUSED, merr.ErrServiceUnavailable, true},
+			{"EPIPE", syscall.EPIPE, merr.ErrServiceUnavailable, true},
+			{"ETIMEDOUT", syscall.ETIMEDOUT, merr.ErrServiceUnavailable, true},
+			{"raw STS Throttling.User", errors.New("refresh RoleArn sts token err: httpStatus: 400, Code: Throttling.User"), merr.ErrIoTooManyRequests, true},
+			{"preserves ErrIoTooManyRequests", merr.WrapErrIoTooManyRequests("aliyun-sts", errors.New("throttled")), merr.ErrIoTooManyRequests, true},
+			{"preserves ErrServiceUnavailable", merr.WrapErrServiceUnavailableMsg("sts unavailable"), merr.ErrServiceUnavailable, true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := ToMilvusIoError(fileName, tc.input)
+				assert.ErrorIs(t, got, tc.wantErr)
+				assert.Equal(t, tc.retryable, merr.IsRetryableErr(got))
+			})
+		}
+	})
 }
 
 func tlsVersionName(v uint16) string {
