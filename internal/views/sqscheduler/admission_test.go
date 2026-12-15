@@ -99,7 +99,8 @@ func TestSQAdmissionRejectsBeforePublishing(t *testing.T) {
 func TestSQCleanupQueuedOnlyBeforeFirstClaim(t *testing.T) {
 	setExecutionSlots(t, "1")
 	cfg := &paramtable.Get().QueryNodeCfg
-	temporaryConfig(t, &cfg.MaxQueueWaitRatio, "0")
+	temporaryConfig(t, &cfg.MaxQueueWaitRatio, "1")
+	temporaryConfig(t, &cfg.MaxQueueWait, "1m")
 	temporaryConfig(t, &cfg.SchedulePolicyTaskDeadlineAdvance, "1m")
 	temporaryConfig(t, &cfg.SchedulePolicyTaskCleanupInterval, "1m")
 	s := NewSQScheduler(748, metrics.QueryNodeSQScheduler)
@@ -113,16 +114,23 @@ func TestSQCleanupQueuedOnlyBeforeFirstClaim(t *testing.T) {
 		return h.Payload
 	}
 	active, soon, later, gpu := begin(30*time.Second), begin(30*time.Second), begin(5*time.Minute), begin(30*time.Second)
+	expired := begin(30 * time.Second)
 	gate, entered := make(chan struct{}), make(chan int, 2)
 	defer close(gate)
 	require.NoError(t, active.submit([]*stageRequest{blockingRead(active.ctx, "search", 2, entered, gate)}))
 	receive(t, entered)
-	for _, h := range []*SQHandle{soon, later, gpu} {
+	for _, h := range []*SQHandle{expired, soon, later, gpu} {
 		r := blockingRead(h.ctx, "search", 1, make(chan int, 1), closedGate())
 		r.gpu = h == gpu
 		require.NoError(t, h.submit([]*stageRequest{r}))
 	}
+	// Cleanup wins the lock before the timer callback, with both limits due.
+	s.mu.Lock()
+	expired.queueExpires = time.Now()
+	s.mu.Unlock()
 	s.CleanupQueued()
+	receive(t, expired.run.done)
+	require.ErrorIs(t, expired.run.err, merr.ErrServiceTooManyRequests)
 	for _, h := range []*SQHandle{soon, gpu} {
 		receive(t, h.run.done)
 		require.ErrorIs(t, h.run.err, context.DeadlineExceeded)
@@ -130,7 +138,17 @@ func TestSQCleanupQueuedOnlyBeforeFirstClaim(t *testing.T) {
 	}
 	awaitDepth(t, s, 2)
 	temporaryConfig(t, &cfg.SchedulePolicyTaskDeadlineAdvance, "10m")
-	s.CleanupQueued()
+	// A throttled cleanup must return even while dispatch holds the lock.
+	func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		done := make(chan struct{})
+		go func() {
+			s.CleanupQueued()
+			close(done)
+		}()
+		receive(t, done)
+	}()
 	require.NoError(t, later.ctx.Err())
 	temporaryConfig(t, &cfg.SchedulePolicyTaskCleanupInterval, "0")
 	s.CleanupQueued()

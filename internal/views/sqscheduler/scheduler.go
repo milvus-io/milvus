@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/milvus-io/milvus/internal/views/viewerror"
@@ -26,7 +27,7 @@ type SQScheduler struct {
 	slots         executionSlots
 	cpuAdmission  admissionQueue
 	gpuAdmission  admissionQueue
-	lastCleanup   time.Time
+	lastCleanup   atomic.Pointer[time.Time]
 	canceled      chan *SQHandle
 	stop          chan struct{}
 	closed        bool

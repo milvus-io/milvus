@@ -80,23 +80,36 @@ func (q *admissionQueue) admit(h *SQHandle, now, expires time.Time) error {
 // CleanupQueued is called when Framework RPC admission is full. Only the
 // returning RPC releases its admission slot, even after early termination.
 func (s *SQScheduler) CleanupQueued() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	cfg := &paramtable.Get().QueryNodeCfg
-	now := time.Now()
-	if now.Sub(s.lastCleanup) < cfg.SchedulePolicyTaskCleanupInterval.GetAsDurationByParse() {
+	interval := cfg.SchedulePolicyTaskCleanupInterval.GetAsDurationByParse()
+	// Keep throttled RPCs off the dispatch lock. Recheck under the lock
+	// because another caller may have completed a scan in the meantime.
+	recent := func(now time.Time) bool {
+		last := s.lastCleanup.Load()
+		return interval > 0 && last != nil && now.Sub(*last) < interval
+	}
+	if recent(time.Now()) {
 		return
 	}
-	s.lastCleanup = now
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	if recent(now) {
+		return
+	}
+	s.lastCleanup.Store(&now)
 	cutoff := now.Add(max(0, cfg.SchedulePolicyTaskDeadlineAdvance.GetAsDurationByParse()))
 	for _, q := range []*admissionQueue{&s.cpuAdmission, &s.gpuAdmission} {
 		for e := q.waiting.Front(); e != nil; {
 			h := e.Value.(*SQHandle)
 			e = e.Next()
+			// Preserve the actual cause if a queue timer is already due.
+			h.checkExpiredLocked(now)
+			if h.admission == nil {
+				continue
+			}
 			if deadline, ok := h.ctx.Deadline(); ok && !deadline.After(cutoff) {
 				h.terminateLocked(context.DeadlineExceeded)
-			} else {
-				h.checkExpiredLocked(now)
 			}
 		}
 	}
