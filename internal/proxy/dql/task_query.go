@@ -802,12 +802,16 @@ func (t *QueryTask) hasCountStar() bool {
 }
 
 func (t *QueryTask) CanSkipAllocTimestamp() bool {
-	if t.reQuery || t.request.GetGuaranteeTimestamp() != 0 {
+	if t.reQuery {
 		return true
 	}
-	// The first iterator page uses BeginTs as its fixed BarrierMVCC.
+	guarantee := t.request.GetGuaranteeTimestamp()
 	if isQueryIteratorRequest(t.request) {
-		return false
+		// Only the first iterator page uses BeginTs as its fixed BarrierMVCC.
+		return guarantee != 0
+	}
+	if guarantee != 0 && !t.request.GetUseDefaultConsistency() {
+		return true
 	}
 	return canSkipTimestampForTTL(t.ctx, t.GetMetaCache(), t.request)
 }

@@ -2019,9 +2019,11 @@ func testDQLTimestampWithTTL(t *testing.T, canSkip func(Cache, commonpb.Consiste
 		{name: "bounded with TTL", level: bounded, ttl: 1, skip: true, noLookup: true},
 		{name: "eventually with TTL", level: commonpb.ConsistencyLevel_Eventually, ttl: 1, skip: true, noLookup: true},
 		{name: "default strong with TTL", useDefault: true, level: bounded, defaultLevel: strong, ttl: 1},
+		{name: "default strong with TTL and nonzero guarantee", useDefault: true, level: bounded, defaultLevel: strong, ttl: 1, guarantee: 1},
 		{name: "default bounded with TTL", useDefault: true, level: strong, defaultLevel: bounded, ttl: 1, skip: true},
-		{name: "missing collection ID", idErr: merr.ErrCollectionNotFound, ttl: 1, skip: true},
-		{name: "missing collection info", infoErr: merr.ErrCollectionNotFound, ttl: 1, skip: true},
+		{name: "default bounded with TTL and nonzero guarantee", useDefault: true, level: strong, defaultLevel: bounded, ttl: 1, guarantee: 1, skip: true},
+		{name: "missing collection ID", idErr: merr.ErrCollectionNotFound, ttl: 1},
+		{name: "missing collection info", infoErr: merr.ErrCollectionNotFound, ttl: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			schema := createTestSchema()

@@ -335,12 +335,13 @@ func (t *SearchTask) IsRecallEvaluation() bool {
 }
 
 func (t *SearchTask) CanSkipAllocTimestamp() bool {
-	if t.request.GetGuaranteeTimestamp() != 0 {
-		return true
-	}
-	// The first iterator page uses BeginTs as its fixed BarrierMVCC.
+	guarantee := t.request.GetGuaranteeTimestamp()
 	if isSearchIteratorRequest(t.request) {
-		return false
+		// Only the first iterator page uses BeginTs as its fixed BarrierMVCC.
+		return guarantee != 0
+	}
+	if guarantee != 0 && !t.request.GetUseDefaultConsistency() {
+		return true
 	}
 	return canSkipTimestampForTTL(t.ctx, t.GetMetaCache(), t.request)
 }
