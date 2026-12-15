@@ -247,7 +247,7 @@ func EstimateDeltaLoadingBytes(schema *schemapb.CollectionSchema, loadInfo *quer
 		deltaFactor = 1
 	}
 	var total uint64
-	for _, group := range ResolveSegmentEstimateDeltaLogs(schema, loadInfo) {
+	for _, group := range loadInfo.GetDeltalogs() {
 		for _, log := range group.GetBinlogs() {
 			size := log.GetMemorySize()
 			factor := 2.0 // Go and C++ delete buffers coexist.
@@ -258,6 +258,11 @@ func EstimateDeltaLoadingBytes(schema *schemapb.CollectionSchema, loadInfo *quer
 			}
 			total = addPreparedLoadBytes(total, scaleLoadBytes(float64(size), factor))
 		}
+	}
+	// A manifest aggregate sums decoded sizes only. Legacy logs without
+	// MemorySize may be missing from it, so keep the larger estimate.
+	if size := manifestEstimateStats(schema, loadInfo).GetDeltaBinlogSize(); size > 0 {
+		total = max(total, addPreparedLoadBytes(uint64(size), uint64(size)))
 	}
 	return total
 }

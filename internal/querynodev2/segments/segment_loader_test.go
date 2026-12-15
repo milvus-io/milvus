@@ -2265,6 +2265,10 @@ func TestResolveSegmentEstimateLogs(t *testing.T) {
 		assert.EqualValues(t, 100, loadresource.EstimateDeltaLoadingBytes(schema, info, 3))
 		info.BinlogPaths = []*datapb.FieldBinlog{{FieldID: 99}}
 		assert.EqualValues(t, 100, loadresource.EstimateDeltaLoadingBytes(schema, info, 3))
+		info.Deltalogs = []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{
+			{MemorySize: 50}, {LogSize: 10},
+		}}}
+		assert.EqualValues(t, 130, loadresource.EstimateDeltaLoadingBytes(schema, info, 3))
 	})
 
 	for name, mutate := range map[string]func(*querypb.SegmentLoadInfo, *schemapb.CollectionSchema){
