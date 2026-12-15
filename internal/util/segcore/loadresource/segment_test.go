@@ -310,10 +310,10 @@ func TestEstimateFinalArtifactsWithoutDecodedSize(t *testing.T) {
 
 func TestEstimateFinalTextMmapOverrides(t *testing.T) {
 	schema := &schemapb.CollectionSchema{
-		Properties: []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "true"}},
+		Properties: []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "TRUE"}},
 		Fields: []*schemapb.FieldSchema{
 			{FieldID: 100, DataType: schemapb.DataType_VarChar},
-			{FieldID: 101, DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "false"}}},
+			{FieldID: 101, DataType: schemapb.DataType_VarChar, TypeParams: []*commonpb.KeyValuePair{{Key: common.MmapEnabledKey, Value: "1"}}},
 		},
 	}
 	info := &querypb.SegmentLoadInfo{TextStatsLogs: map[int64]*datapb.TextIndexStats{

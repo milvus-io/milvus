@@ -19,12 +19,14 @@ package loadresource
 import (
 	"context"
 	"math"
+	"strings"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/proto/datapb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
@@ -198,18 +200,19 @@ func EstimateSegmentFinalResource(ctx context.Context, schema *schemapb.Collecti
 	var textMmap map[int64]bool
 	defaultMmap := options.MmapScalarField
 	if len(textStats) != 0 {
-		if enabled, ok := common.IsMmapDataEnabled(schema.GetProperties()...); ok {
-			defaultMmap = enabled
+		// Segcore accepts only case-insensitive "true", unlike strconv.ParseBool.
+		if value, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(common.MmapEnabledKey, schema.GetProperties()); ok {
+			defaultMmap = strings.EqualFold(value, "true")
 		}
 		for _, field := range typeutil.GetAllFieldSchemas(schema) {
 			if _, exists := textStats[field.GetFieldID()]; !exists {
 				continue
 			}
-			if enabled, ok := common.IsMmapDataEnabled(field.GetTypeParams()...); ok {
+			if value, ok := funcutil.TryGetAttrByKeyFromRepeatedKV(common.MmapEnabledKey, field.GetTypeParams()); ok {
 				if textMmap == nil {
 					textMmap = make(map[int64]bool, len(textStats))
 				}
-				textMmap[field.GetFieldID()] = enabled
+				textMmap[field.GetFieldID()] = strings.EqualFold(value, "true")
 			}
 		}
 	}
