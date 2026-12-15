@@ -327,6 +327,22 @@ func TestEstimateFinalTextMmapOverrides(t *testing.T) {
 	}
 }
 
+func TestEstimateDeltaUnsizedPendingLogs(t *testing.T) {
+	pk := &schemapb.FieldSchema{IsPrimaryKey: true, DataType: schemapb.DataType_Int64}
+	schema := &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{pk}}
+	pending := &datapb.Binlog{EntriesNum: 10_000_000}
+	info := &querypb.SegmentLoadInfo{Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{
+		{TimestampTo: 19, EntriesNum: 500},
+		{TimestampTo: 20, LogSize: 10, EntriesNum: 100},
+		pending,
+	}}}}
+	require.EqualValues(t, 320_000_030, EstimateDeltaLoadingBytesSince(schema, info, 3, 20))
+	pk.DataType = schemapb.DataType_VarChar
+	require.EqualValues(t, 480_000_030, EstimateDeltaLoadingBytesSince(schema, info, 3, 20))
+	pending.EntriesNum = math.MaxInt64
+	require.Equal(t, uint64(math.MaxUint64), EstimateDeltaLoadingBytesSince(schema, info, 3, 20))
+}
+
 func TestEstimateDeltaWatermark(t *testing.T) {
 	info := &querypb.SegmentLoadInfo{Deltalogs: []*datapb.FieldBinlog{{Binlogs: []*datapb.Binlog{
 		{TimestampTo: 19, MemorySize: 1000},

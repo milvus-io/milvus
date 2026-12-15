@@ -298,13 +298,17 @@ func estimateDeltaBytes(schema *schemapb.CollectionSchema, loadInfo *querypb.Seg
 	if deltaFactor <= 0 {
 		deltaFactor = 1
 	}
-	var total uint64
+	var total, unsizedRows uint64
 	for _, group := range loadInfo.GetDeltalogs() {
 		for _, log := range group.GetBinlogs() {
 			if !DeltaLogPending(log, watermark) {
 				continue
 			}
 			size := log.GetMemorySize()
+			if size == 0 && log.GetLogSize() == 0 && log.GetEntriesNum() > 0 {
+				unsizedRows = addPreparedLoadBytes(unsizedRows, uint64(log.GetEntriesNum()))
+				continue
+			}
 			factor := decodedCopies
 			// Older files can omit the decoded size, even in a mixed group.
 			if size == 0 || size == log.GetLogSize() {
@@ -313,6 +317,16 @@ func estimateDeltaBytes(schema *schemapb.CollectionSchema, loadInfo *querypb.Seg
 			}
 			total = addPreparedLoadBytes(total, scaleLoadBytes(float64(size), factor))
 		}
+	}
+	if unsizedRows > 0 {
+		// NewDeltaDataWithPkType preallocates a timestamp and a PK slot
+		// per entry. String contents are unknown until the log is decoded.
+		pk, _ := typeutil.GetPrimaryFieldSchema(schema)
+		bytesPerRow := 8 + 8
+		if pk.GetDataType() == schemapb.DataType_VarChar {
+			bytesPerRow = 8 + 16
+		}
+		total = addPreparedLoadBytes(total, scaleLoadBytes(float64(unsizedRows), float64(bytesPerRow)*decodedCopies))
 	}
 	// A manifest aggregate sums decoded sizes only. Legacy logs without
 	// MemorySize may be missing from it, so keep the larger estimate.
