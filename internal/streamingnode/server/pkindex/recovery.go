@@ -138,12 +138,16 @@ func Recover(ctx context.Context, mgr *Manager, p RecoveryParam) (*Recovery, err
 		if meta.GetState() != streamingpb.VChannelState_VCHANNEL_STATE_NORMAL || meta.GetCollectionInfo() == nil {
 			continue
 		}
+		pk := meta.GetCollectionInfo().GetPkIndex()
+		if pk == nil {
+			continue
+		}
 		schemas := meta.GetCollectionInfo().GetSchemas()
 		if len(schemas) == 0 {
 			continue
 		}
 		// The last schema of the vchannel names the primary key field.
-		if err := r.addCollection(ctx, vchannel, meta.GetCollectionInfo().GetCollectionId(), schemas[len(schemas)-1].GetSchema()); err != nil {
+		if err := r.openIndex(ctx, vchannel, meta.GetCollectionInfo().GetCollectionId(), pk, schemas[len(schemas)-1].GetSchema()); err != nil {
 			r.Close(ctx)
 			return nil, err
 		}
@@ -155,23 +159,29 @@ func Recover(ctx context.Context, mgr *Manager, p RecoveryParam) (*Recovery, err
 	return r, nil
 }
 
-// addCollection opens the index of a collection, when its primary key gets
-// one. An unsupported primary key type is an error.
-func (r *Recovery) addCollection(ctx context.Context, vchannel string, collectionID int64, schema *schemapb.CollectionSchema) error {
-	pkField, err := typeutil.GetPrimaryFieldSchema(schema)
-	if err != nil {
-		return err
-	}
-	if pkField.GetAutoID() {
-		return nil
+// openIndex opens the primary key index described by pk on vchannel.
+func (r *Recovery) openIndex(ctx context.Context, vchannel string, collectionID int64, pk *streamingpb.PKIndexOfVChannel, schema *schemapb.CollectionSchema) error {
+	pkField := typeutil.GetField(schema, pk.GetFieldId())
+	if pkField == nil {
+		var err error
+		pkField, err = typeutil.GetPrimaryFieldSchema(schema)
+		if err != nil {
+			return err
+		}
 	}
 	dt := pkField.GetDataType()
 	if dt != schemapb.DataType_Int64 && dt != schemapb.DataType_VarChar {
 		return merr.WrapErrServiceInternalMsg("primary key of collection %d has the unsupported data type %s", collectionID, dt)
 	}
-	idx, _, err := r.m.CreateCollection(ctx, vchannel, collectionID, dt)
+	idx, _, err := r.m.OpenIndex(ctx, IndexSpec{
+		VChannel:       vchannel,
+		CollectionID:   collectionID,
+		IndexID:        pk.GetIndexId(),
+		PKDataType:     dt,
+		EnableTimeTick: pk.GetCheckpointTimeTick(),
+	})
 	if err != nil {
-		return errors.Wrapf(err, "open the primary key index of vchannel %s", vchannel)
+		return errors.Wrapf(err, "open the primary key index %d of vchannel %s", pk.GetIndexId(), vchannel)
 	}
 	r.targets[vchannel] = &target{idx: idx, pkFieldID: pkField.GetFieldID(), pkDataType: dt}
 	return nil
@@ -191,7 +201,7 @@ func (r *Recovery) lookupManifests(ctx context.Context, committer Committer, con
 
 	refs := make([]VChannelRef, 0, len(r.targets))
 	for vchannel, t := range r.targets {
-		refs = append(refs, VChannelRef{CollectionID: t.idx.CollectionID(), VChannel: vchannel})
+		refs = append(refs, VChannelRef{CollectionID: t.idx.CollectionID(), IndexID: t.idx.IndexID(), VChannel: vchannel})
 	}
 	found := make(map[string]RecoveryManifest)
 	for start := 0; start < len(refs); start += manifestLookupBatch {
@@ -398,7 +408,7 @@ func (r *Recovery) Close(ctx context.Context) {
 	r.wipe = nil
 	r.mu.Unlock()
 	for vchannel := range wipe {
-		dir := indexDir(r.mgr.cfg.Root, vchannel)
+		dir := vchannelDir(r.mgr.cfg.Root, vchannel)
 		if err := os.RemoveAll(dir); err != nil {
 			r.logger.Warn(ctx, "failed to remove the local primary key index after a corruption error", mlog.FieldVChannel(vchannel), mlog.String("dir", dir), mlog.Err(err))
 			continue

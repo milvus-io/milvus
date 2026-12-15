@@ -49,7 +49,7 @@ func TestIndexCreatedBeforeStartWaitsForTheRecovery(t *testing.T) {
 
 	ch.start(false)
 	assert.False(t, v0.Ready(), "Start does not mark an existing Index, the recovery does")
-	v1, created, err := ch.CreateCollection(context.Background(), "v1", testCollectionID, schemapb.DataType_Int64)
+	v1, created, err := ch.OpenIndex(context.Background(), IndexSpec{VChannel: "v1", CollectionID: testCollectionID, IndexID: testIndexID, PKDataType: schemapb.DataType_Int64})
 	require.NoError(t, err)
 	require.True(t, created)
 	assert.True(t, v1.Ready(), "a collection created after Start is ready at once")
@@ -66,11 +66,15 @@ func TestAddOfAnExistingIndexReportsNotCreated(t *testing.T) {
 	idx := env.add(ch, "v0")
 	insert(t, ch, idx, 10, 1)
 
-	_, created, err := ch.CreateCollection(context.Background(), "v0", testCollectionID, schemapb.DataType_Int64)
+	_, created, err := ch.OpenIndex(context.Background(), IndexSpec{VChannel: "v0", CollectionID: testCollectionID, IndexID: testIndexID, PKDataType: schemapb.DataType_Int64})
 	require.NoError(t, err)
 	assert.False(t, created, "a caller that rolls back must not remove the Index in use")
 	assert.Same(t, idx, ch.get("v0"))
 	assert.EqualValues(t, 10, segmentOf(t, idx, 1))
+
+	// Opening a different index ID while one is still attached fails.
+	_, _, err = ch.OpenIndex(context.Background(), IndexSpec{VChannel: "v0", CollectionID: testCollectionID, IndexID: testIndexID + 1, PKDataType: schemapb.DataType_Int64})
+	require.Error(t, err)
 }
 
 func TestDropRemovesTheLocalFiles(t *testing.T) {
@@ -82,10 +86,10 @@ func TestDropRemovesTheLocalFiles(t *testing.T) {
 	ch.step(farFuture)
 	require.DirExists(t, idx.sstStore.dir)
 
-	require.NoError(t, ch.DropCollection(context.Background(), "v0"))
+	require.NoError(t, ch.DropIndex(context.Background(), "v0", 0))
 	assert.Nil(t, ch.get("v0"))
 	assert.NoDirExists(t, filepath.Join(env.root, "v0"))
-	require.NoError(t, ch.DropCollection(context.Background(), "v0"), "a drop of a vchannel with no Index is a no-op")
+	require.NoError(t, ch.DropIndex(context.Background(), "v0", 0), "a drop of a vchannel with no Index is a no-op")
 
 	idx = env.add(ch, "v0")
 	assert.Zero(t, segmentOf(t, idx, 1), "the old key is gone")
@@ -98,7 +102,7 @@ func TestDropOfAClosedChannelFails(t *testing.T) {
 	env.add(ch, "v0")
 	ch.Close()
 
-	err := ch.DropCollection(context.Background(), "v0")
+	err := ch.DropIndex(context.Background(), "v0", 0)
 	require.ErrorIs(t, err, engine.ErrClosed)
 	assert.DirExists(t, filepath.Join(env.root, "v0"))
 }
@@ -157,7 +161,7 @@ func TestClosedChannelAndIndex(t *testing.T) {
 
 	_, _, err = ch.Lookup("v0")
 	assert.True(t, errors.Is(err, engine.ErrClosed))
-	_, _, err = ch.CreateCollection(context.Background(), "v1", testCollectionID, schemapb.DataType_Int64)
+	_, _, err = ch.OpenIndex(context.Background(), IndexSpec{VChannel: "v1", CollectionID: testCollectionID, IndexID: testIndexID, PKDataType: schemapb.DataType_Int64})
 	assert.True(t, errors.Is(err, engine.ErrClosed))
 	_, err = idx.Decider().Decide(context.Background(), insertRequest(1))
 	assert.True(t, errors.Is(err, engine.ErrClosed))
@@ -172,7 +176,7 @@ func TestManagerCloseClosesChannels(t *testing.T) {
 	env.mgr.Close()
 	assert.Nil(t, ch.get("v0"))
 	closed := env.channel(0)
-	_, _, err := closed.CreateCollection(context.Background(), "v0", testCollectionID, schemapb.DataType_Int64)
+	_, _, err := closed.OpenIndex(context.Background(), IndexSpec{VChannel: "v0", CollectionID: testCollectionID, IndexID: testIndexID, PKDataType: schemapb.DataType_Int64})
 	assert.True(t, errors.Is(err, engine.ErrClosed))
 }
 
@@ -296,7 +300,7 @@ func TestManagerApplyIgnoresADroppedIndex(t *testing.T) {
 	env := newTestEnv(t, syncScheduler{})
 	ch := env.channel(0)
 	dropped := env.add(ch, "v0")
-	require.NoError(t, ch.DropCollection(ctx, "v0"))
+	require.NoError(t, ch.DropIndex(ctx, "v0", 0))
 	require.NoError(t, ch.apply(ctx, dropped, Write{Puts: puts(1, 1), TimeTick: 5}))
 
 	closed := env.add(ch, "v1")

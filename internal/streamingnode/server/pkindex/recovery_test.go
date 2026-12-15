@@ -42,13 +42,22 @@ import (
 )
 
 // testMeta returns the vchannel meta of a collection with one primary key
-// field of type pk.
+// field of type pk. When autoID is false, it includes an enabled PKIndexOfVChannel.
 func testMeta(vchannel string, collectionID int64, pk schemapb.DataType, autoID bool) *streamingpb.VChannelMeta {
+	var pkIdx *streamingpb.PKIndexOfVChannel
+	if !autoID {
+		pkIdx = &streamingpb.PKIndexOfVChannel{
+			IndexId:            testIndexID,
+			FieldId:            100,
+			CheckpointTimeTick: 1,
+		}
+	}
 	return &streamingpb.VChannelMeta{
 		Vchannel: vchannel,
 		State:    streamingpb.VChannelState_VCHANNEL_STATE_NORMAL,
 		CollectionInfo: &streamingpb.CollectionInfoOfVChannel{
 			CollectionId: collectionID,
+			PkIndex:      pkIdx,
 			Schemas: []*streamingpb.CollectionSchemaOfVChannel{{Schema: &schemapb.CollectionSchema{Fields: []*schemapb.FieldSchema{
 				{FieldID: 100, Name: "pk", IsPrimaryKey: true, DataType: pk, AutoID: autoID},
 			}}}},
@@ -145,7 +154,7 @@ func TestRunStartsTheDriverAndCloseForgetsThePChannel(t *testing.T) {
 	require.NotNil(t, m)
 	require.NoError(t, rec.Run(ctx))
 
-	idx, created, err := m.CreateCollection(ctx, "v2", 2, schemapb.DataType_Int64)
+	idx, created, err := m.OpenIndex(ctx, IndexSpec{VChannel: "v2", CollectionID: 2, IndexID: testIndexID, PKDataType: schemapb.DataType_Int64})
 	require.NoError(t, err)
 	require.True(t, created)
 	assert.True(t, idx.Ready(), "after Run a new collection is ready at once")
@@ -361,7 +370,7 @@ func TestRecoverReconcilesSSTDirWhenNoManifest(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
 	env := NewFakeEnv(t, root)
-	sstDir := filepath.Join(indexDir(root, "v1"), "sst")
+	sstDir := filepath.Join(indexDir(root, "v1", testIndexID), "sst")
 	require.NoError(t, os.MkdirAll(sstDir, 0o755))
 	stale := filepath.Join(sstDir, "42.sst")
 	partial := filepath.Join(sstDir, "7.sst.download-tmp")
@@ -403,7 +412,7 @@ func TestReportCorruptedMarksWipeAndNotifiesFatal(t *testing.T) {
 		Sched: env.Manager.cfg.Sched,
 	})
 	require.NoError(t, err)
-	dir := indexDir(root, "v1")
+	dir := vchannelDir(root, "v1")
 	_, err = os.Stat(dir)
 	require.NoError(t, err)
 
@@ -474,7 +483,7 @@ func TestCloseRetainsCorruptionWipeReportedWhileStopping(t *testing.T) {
 		Sched:          env.Manager.cfg.Sched,
 	})
 	require.NoError(t, err)
-	dir := indexDir(root, "v1")
+	dir := vchannelDir(root, "v1")
 	_, err = os.Stat(dir)
 	require.NoError(t, err)
 

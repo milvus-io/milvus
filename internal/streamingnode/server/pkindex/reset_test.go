@@ -1,0 +1,183 @@
+// Licensed to the LF AI & Data foundation under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package pkindex
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
+	"github.com/milvus-io/milvus/internal/pkindex/engine"
+)
+
+func TestResetEmptiesIndexAndHandoverCommitsResetTimeTick(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, syncScheduler{})
+	ch := env.channel(0)
+	idx, created, err := ch.OpenIndex(ctx, IndexSpec{
+		VChannel:       "v0",
+		CollectionID:   testCollectionID,
+		IndexID:        testIndexID,
+		PKDataType:     schemapb.DataType_Int64,
+		EnableTimeTick: 5,
+	})
+	require.NoError(t, err)
+	require.True(t, created)
+
+	// Truncate before EnableTimeTick is ignored.
+	require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1), TimeTick: 6}))
+	require.NoError(t, ch.ResetIndex(ctx, "v0", 4))
+	assert.EqualValues(t, 10, segmentOf(t, idx, 1))
+
+	// Commit key 1 at checkpoint 10.
+	ch.ObserveTimeTick(10, WALTailSnapshot{})
+	ch.step(farFuture)
+	require.EqualValues(t, 10, idx.LastCommittedTimeTick())
+	require.NotEmpty(t, env.client.manifest("v0").SSTs)
+
+	// Truncate at <= LastCommittedTimeTick is ignored.
+	require.NoError(t, ch.ResetIndex(ctx, "v0", 10))
+	assert.EqualValues(t, 10, segmentOf(t, idx, 1))
+
+	// Truncate at 15 empties the engine in place and schedules a reset flush.
+	require.NoError(t, ch.ResetIndex(ctx, "v0", 15))
+	assert.Zero(t, segmentOf(t, idx, 1))
+	assert.True(t, idx.dirty())
+	assert.True(t, inHeap(ch, idx))
+
+	// Before lastObserved reaches 15, handover waits (does not commit early).
+	ch.ObserveTimeTick(14, WALTailSnapshot{})
+	committed, err := idx.Handover(ctx)
+	require.NoError(t, err)
+	assert.False(t, committed)
+
+	// Once lastObserved reaches 15, handover commits ResetTimeTick=15 even with 0 SSTs.
+	ch.ObserveTimeTick(15, WALTailSnapshot{})
+	ch.step(farFuture)
+	assert.EqualValues(t, 15, idx.LastCommittedTimeTick())
+	m := env.client.manifest("v0")
+	assert.EqualValues(t, 15, m.CheckpointTimeTick)
+	assert.Empty(t, m.SSTs)
+	reqs := env.client.requestList()
+	require.NotEmpty(t, reqs)
+	assert.EqualValues(t, 15, reqs[len(reqs)-1].ResetTimeTick)
+	assert.False(t, idx.dirty())
+}
+
+func TestResetDuringInFlightHandoverDiscardsStaleCommit(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, asyncScheduler{})
+	ch := env.channel(0)
+	idx := env.add(ch, "v0")
+
+	entered := make(chan struct{}, 1)
+	block := make(chan struct{})
+	env.client.set(func(c *fakeCommitter) {
+		c.commitEntered = entered
+		c.commitBlock = block
+	})
+
+	require.NoError(t, ch.Apply(ctx, "v0", Write{Puts: puts(10, 1), TimeTick: 10}))
+	ch.ObserveTimeTick(10, WALTailSnapshot{})
+	ch.step(farFuture)
+	<-entered
+
+	// Truncate runs while CommitFlush for tt=10 is in flight.
+	require.NoError(t, ch.ResetIndex(ctx, "v0", 20))
+	assert.Zero(t, segmentOf(t, idx, 1))
+
+	// Release the in-flight CommitFlush; it must NOT install key 1 back or advance LastCommittedTimeTick.
+	close(block)
+	require.Eventually(t, func() bool { return !idx.schedule.running.Load() }, waitTimeout, time.Millisecond)
+	assert.Zero(t, segmentOf(t, idx, 1), "stale handover must not resurrect truncated keys")
+	assert.EqualValues(t, 0, idx.LastCommittedTimeTick())
+	assert.True(t, idx.dirty())
+
+	// Next handover commits the reset cleanly.
+	env.client.set(func(c *fakeCommitter) {
+		c.commitEntered = nil
+		c.commitBlock = nil
+	})
+	ch.ObserveTimeTick(20, WALTailSnapshot{})
+	committed, err := idx.Handover(ctx)
+	require.NoError(t, err)
+	assert.True(t, committed)
+	assert.EqualValues(t, 20, idx.LastCommittedTimeTick())
+	assert.Empty(t, env.client.manifest("v0").SSTs)
+}
+
+func TestWaitObservedWakesOnTimeTickOpenOrClose(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, syncScheduler{})
+	ch := env.channel(10)
+
+	t.Run("wakes when lastObserved passes tt", func(t *testing.T) {
+		done := make(chan error, 1)
+		go func() { done <- ch.WaitObserved(ctx, "v0", 20) }()
+		ch.ObserveTimeTick(20, WALTailSnapshot{})
+		select {
+		case err := <-done:
+			t.Fatalf("woke too early at tt == 20: %v", err)
+		case <-time.After(20 * time.Millisecond):
+		}
+		ch.ObserveTimeTick(21, WALTailSnapshot{})
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(waitTimeout):
+			t.Fatal("WaitObserved did not wake after ObserveTimeTick(21)")
+		}
+	})
+
+	t.Run("wakes when matching Index opens", func(t *testing.T) {
+		done := make(chan error, 1)
+		go func() { done <- ch.WaitObserved(ctx, "v1", 30) }()
+		time.Sleep(20 * time.Millisecond)
+		_, _, err := ch.OpenIndex(ctx, IndexSpec{
+			VChannel:       "v1",
+			CollectionID:   testCollectionID,
+			IndexID:        testIndexID,
+			PKDataType:     schemapb.DataType_Int64,
+			EnableTimeTick: 30,
+		})
+		require.NoError(t, err)
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(waitTimeout):
+			t.Fatal("WaitObserved did not wake after OpenIndex")
+		}
+	})
+
+	t.Run("wakes with ErrClosed on Close", func(t *testing.T) {
+		ch2 := env.openChannel(10)
+		done := make(chan error, 1)
+		go func() { done <- ch2.WaitObserved(ctx, "v2", 50) }()
+		time.Sleep(20 * time.Millisecond)
+		ch2.Close()
+		select {
+		case err := <-done:
+			assert.ErrorIs(t, err, engine.ErrClosed)
+		case <-time.After(waitTimeout):
+			t.Fatal("WaitObserved did not wake after Close")
+		}
+	})
+}
