@@ -2698,6 +2698,13 @@ func TestPlanGPUCheckSkipsEmptyIndexDiff(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, sizes)
 	require.Zero(t, estimate.Times())
+	cpuOnly := &querypb.SegmentLoadInfo{IndexInfos: []*querypb.FieldIndexInfo{{
+		FieldID: 100, IndexFilePaths: []string{"index"}, IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}},
+	}}}
+	sizes, err = estimatePlanGPUResources(t.Context(), nil, cpuOnly, true)
+	require.NoError(t, err)
+	require.Empty(t, sizes)
+	require.Zero(t, estimate.Times())
 	sizes, err = estimatePlanGPUResources(context.Background(), schema, info, true)
 	require.NoError(t, err)
 	require.Equal(t, []uint64{80}, sizes)

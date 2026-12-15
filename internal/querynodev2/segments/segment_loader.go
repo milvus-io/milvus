@@ -1321,14 +1321,18 @@ func estimatePlanGPUResources(ctx context.Context, schema *schemapb.CollectionSc
 	if !hasIndexLoads {
 		return nil, nil
 	}
-	helper, err := typeutil.CreateSchemaHelper(schema)
-	if err != nil {
-		return nil, err
-	}
+	var helper *typeutil.SchemaHelper
 	var sizes []uint64
 	for _, index := range info.GetIndexInfos() {
 		if len(index.GetIndexFilePaths()) == 0 || !gpuIndexRequiresGpu(index.GetIndexParams()) {
 			continue
+		}
+		if helper == nil {
+			var err error
+			helper, err = typeutil.CreateSchemaHelper(schema)
+			if err != nil {
+				return nil, err
+			}
 		}
 		field, err := helper.GetFieldFromID(index.GetFieldID())
 		if err != nil {
