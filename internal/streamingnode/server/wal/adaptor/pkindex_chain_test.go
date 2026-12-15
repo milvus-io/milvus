@@ -579,7 +579,7 @@ func TestPKIndexChainRecoveryOpenAndReopen(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	// Term 1: create collection and insert pk=10 twice.
+	// Term 1: create collection, enable PRIMARY_KEY index, and insert pk=10 twice.
 	opener1, w1 := openWAL(1)
 	createMsg := message.NewCreateCollectionMessageBuilderV1().
 		WithVChannel(vchannel).
@@ -587,6 +587,19 @@ func TestPKIndexChainRecoveryOpenAndReopen(t *testing.T) {
 		WithBody(&msgpb.CreateCollectionRequest{CollectionName: "pk_chain_col", CollectionSchema: pkChainSchema()}).
 		MustBuildMutable()
 	_, err := w1.Append(ctx, createMsg)
+	require.NoError(t, err)
+
+	createIdxMsg := message.NewCreateIndexMessageBuilderV2().
+		WithVChannel(vchannel).
+		WithHeader(&message.CreateIndexMessageHeader{
+			CollectionId: colID,
+			FieldId:      100,
+			IndexId:      200,
+			IndexType:    common.PrimaryKeyIndexType,
+		}).
+		WithBody(&message.CreateIndexMessageBody{}).
+		MustBuildMutable()
+	_, err = w1.Append(ctx, createIdxMsg)
 	require.NoError(t, err)
 
 	_, err = w1.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{10}, []int64{100}))
@@ -624,12 +637,56 @@ func TestPKIndexChainRecoveryOpenAndReopen(t *testing.T) {
 	_, err = w2.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{99}, []int64{999}))
 	require.NoError(t, err)
 
-	persisted := readWALMessages(t, ctx, w2, vchannel, 4)
-	require.Len(t, persisted, 4)
+	// TruncateCollection resets the index in place; after observe applies it,
+	// re-inserting pk=10 stays Insert V2.
+	truncMsg := message.NewTruncateCollectionMessageBuilderV2().
+		WithVChannel(vchannel).
+		WithHeader(&message.TruncateCollectionMessageHeader{CollectionId: colID}).
+		WithBody(&message.TruncateCollectionMessageBody{}).
+		MustBuildMutable()
+	_, err = w2.Append(ctx, truncMsg)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		ch := env.Manager.GetForTest(pchannel)
+		if ch == nil {
+			return false
+		}
+		idx := ch.IndexForTest(vchannel)
+		if idx == nil {
+			return false
+		}
+		vals, err := idx.EngineForTest().MultiGet(ctx, [][]byte{dedup.Int64PK(10).Encode()})
+		return err == nil && len(vals) == 1 && vals[0] == nil
+	}, 10*time.Second, 20*time.Millisecond, "observe must reset pkindex on TruncateCollection")
+
+	_, err = w2.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{10}, []int64{400}))
+	require.NoError(t, err)
+
+	// DropIndex disables deduplication immediately on append.
+	dropIdxMsg := message.NewDropIndexMessageBuilderV2().
+		WithVChannel(vchannel).
+		WithHeader(&message.DropIndexMessageHeader{
+			CollectionId: colID,
+			IndexIds:     []int64{200},
+			IndexType:    common.PrimaryKeyIndexType,
+		}).
+		WithBody(&message.DropIndexMessageBody{}).
+		MustBuildMutable()
+	_, err = w2.Append(ctx, dropIdxMsg)
+	require.NoError(t, err)
+
+	// Duplicate pk=10 after DropIndex must pass through as Insert V2.
+	_, err = w2.Append(ctx, pkChainInsertV2(vchannel, colID, partID, []int64{10}, []int64{500}))
+	require.NoError(t, err)
+
+	persisted := readWALMessages(t, ctx, w2, vchannel, 6)
+	require.Len(t, persisted, 6)
 	assert.Equal(t, message.MessageTypeInsert, persisted[0].MessageType(), "term 1 first pk=10")
 	assert.Equal(t, message.MessageTypeUpsert, persisted[1].MessageType(), "term 1 second pk=10 promoted")
 	assert.Equal(t, message.MessageTypeUpsert, persisted[2].MessageType(), "term 2 pk=10 promoted after recovery replay")
 	assert.Equal(t, message.MessageTypeInsert, persisted[3].MessageType(), "term 2 new pk=99 stays Insert V2")
+	assert.Equal(t, message.MessageTypeInsert, persisted[4].MessageType(), "after truncate pk=10 stays Insert V2")
+	assert.Equal(t, message.MessageTypeInsert, persisted[5].MessageType(), "after DropIndex duplicate pk=10 stays Insert V2")
 }
 
 // TestPKIndexChainRecoveryWithManifestCheckpointAndWALDelta verifies the joint

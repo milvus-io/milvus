@@ -439,6 +439,17 @@ func (r *recoveryStorageImpl) initRecoveryModules(
 				PChannel: r.channel,
 				Seed:     r.checkpoint.TimeTick,
 				OnFatal:  r.fatalHandler("primary key index stopped"),
+				VChannelState: func(vch string) (snpkindex.VChannelState, bool) {
+					st, ok := r.vchannelManager.PKIndexState(vch)
+					if !ok {
+						return snpkindex.VChannelState{}, false
+					}
+					return snpkindex.VChannelState{
+						EverWritten: st.EverWritten,
+						PKIndex:     st.PKIndex,
+						Schema:      st.Schema,
+					}, true
+				},
 			},
 			Metas: vchannels,
 			Sched: r.nodeScheduler,

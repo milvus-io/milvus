@@ -108,7 +108,10 @@ func TestBroadcastAckOwnerReadinessPoisonAndClose(t *testing.T) {
 			m := newBroadcastAckModule(moduleapi.Runtime{FlushBarrier: b})
 			t.Cleanup(m.Close)
 			events := make(chan uint64, 3)
-			m.ack = func(_ context.Context, msg message.ImmutableMessage, _ *anypb.Any) error { events <- msg.TimeTick(); return nil }
+			m.ack = func(_ context.Context, msg message.ImmutableMessage, _ *anypb.Any) error {
+				events <- msg.TimeTick()
+				return nil
+			}
 			tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
 			b.BlockAfter("v1", 10, 10)
 			owner := tracker.Track(ackLaneMessage(t, "v1", 10, message.OptBuildBroadcastAckBarrier()))
@@ -252,7 +255,10 @@ func TestDropThenEmptyManualFlushPreservesShardOrderAcrossRename(t *testing.T) {
 	m := newBroadcastAckModule(moduleapi.Runtime{})
 	t.Cleanup(m.Close)
 	events := make(chan uint64, 3)
-	m.ack = func(_ context.Context, msg message.ImmutableMessage, _ *anypb.Any) error { events <- msg.TimeTick(); return nil }
+	m.ack = func(_ context.Context, msg message.ImmutableMessage, _ *anypb.Any) error {
+		events <- msg.TimeTick()
+		return nil
+	}
 	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
 	drop := newBroadcastAckMessageWith(t, message.NewDropCollectionMessageBuilderV1().
 		WithHeader(&message.DropCollectionMessageHeader{CollectionId: 1}).WithBody(&msgpb.DropCollectionRequest{}).
@@ -277,7 +283,10 @@ func TestPChannelAckOrdersControlAndBusinessLanes(t *testing.T) {
 	m := newBroadcastAckModule(moduleapi.Runtime{FlushBarrier: barrier})
 	t.Cleanup(m.Close)
 	events := make(chan uint64, 4)
-	m.ack = func(_ context.Context, msg message.ImmutableMessage, _ *anypb.Any) error { events <- msg.TimeTick(); return nil }
+	m.ack = func(_ context.Context, msg message.ImmutableMessage, _ *anypb.Any) error {
+		events <- msg.TimeTick()
+		return nil
+	}
 	tracker := messageack.NewTracker(utility.WALCheckpoint{}, nil, nil)
 	control := funcutil.GetControlChannel("p")
 	first := tracker.Track(ackLaneMessage(t, control, 10))
