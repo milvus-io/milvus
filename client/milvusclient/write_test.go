@@ -319,6 +319,85 @@ func (s *WriteSuite) TestInsert() {
 	})
 }
 
+func (s *WriteSuite) TestInsertRowBasedAutoID() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	schema := entity.NewSchema().
+		WithField(entity.NewField().WithName("id").WithDataType(entity.FieldTypeInt64).WithIsPrimaryKey(true).WithIsAutoID(true)).
+		WithField(entity.NewField().WithName("vector").WithDataType(entity.FieldTypeFloatVector).WithDim(4))
+
+	newRows := func() []any {
+		return []any{
+			&autoIDRow{Vector: []float32{1, 2, 3, 4}},
+			&autoIDRow{Vector: []float32{5, 6, 7, 8}},
+			&autoIDRow{Vector: []float32{9, 10, 11, 12}},
+		}
+	}
+
+	s.Run("write_back_success", func() {
+		collName := fmt.Sprintf("coll_%s", s.randString(6))
+		s.setupCache(collName, schema)
+
+		s.mock.EXPECT().Insert(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, ir *milvuspb.InsertRequest) (*milvuspb.MutationResult, error) {
+			return &milvuspb.MutationResult{
+				Status:    merr.Success(),
+				InsertCnt: 3,
+				IDs: &schemapb.IDs{
+					IdField: &schemapb.IDs_IntId{
+						IntId: &schemapb.LongArray{Data: []int64{100, 101, 102}},
+					},
+				},
+			}, nil
+		}).Once()
+
+		rows := newRows()
+		result, err := s.client.Insert(ctx, NewRowBasedInsertOption(collName, rows...))
+		s.NoError(err)
+		s.EqualValues(3, result.InsertCount)
+		// auto-ID pks are written back into the receiver rows
+		s.EqualValues(100, rows[0].(*autoIDRow).ID)
+		s.EqualValues(102, rows[2].(*autoIDRow).ID)
+	})
+
+	s.Run("write_back_failure_is_not_reported_as_insert_failure", func() {
+		// The Insert RPC succeeds and the rows are committed server-side, but
+		// the response carries fewer PKs than the number of rows. Reporting an
+		// error would make callers retry a committed insert and create
+		// duplicates, so post-commit response processing must not fail the call.
+		collName := fmt.Sprintf("coll_%s", s.randString(6))
+		s.setupCache(collName, schema)
+
+		s.mock.EXPECT().Insert(mock.Anything, mock.Anything).RunAndReturn(func(ctx context.Context, ir *milvuspb.InsertRequest) (*milvuspb.MutationResult, error) {
+			return &milvuspb.MutationResult{
+				Status:    merr.Success(),
+				InsertCnt: 3,
+				IDs: &schemapb.IDs{
+					IdField: &schemapb.IDs_IntId{
+						IntId: &schemapb.LongArray{Data: []int64{100, 101}},
+					},
+				},
+			}, nil
+		}).Once()
+
+		rows := newRows()
+		result, err := s.client.Insert(ctx, NewRowBasedInsertOption(collName, rows...))
+		s.NoError(err)
+		// server-acknowledged count is authoritative
+		s.EqualValues(3, result.InsertCount)
+		// IDs are best-effort: the two returned PKs are surfaced, the anomaly
+		// is observable as len(result.IDs) < result.InsertCount
+		s.EqualValues(2, result.IDs.Len())
+		// rows are left without the auto-ID pk filled
+		s.EqualValues(0, rows[0].(*autoIDRow).ID)
+	})
+}
+
+type autoIDRow struct {
+	ID     int64     `milvus:"name:id"`
+	Vector []float32 `milvus:"name:vector"`
+}
+
 func (s *WriteSuite) TestUpsert() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
