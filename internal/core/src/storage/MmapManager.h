@@ -21,6 +21,7 @@
 #include <mutex>
 
 #include "log/Log.h"
+#include "storage/DaxArena.h"
 #include "storage/MmapChunkManager.h"
 #include "storage/Types.h"
 
@@ -32,6 +33,8 @@ namespace milvus::storage {
  * no thread safe, only one thread init in segcore.
  */
 class MmapManager {
+    friend class DaxArenaTestPeer;
+
  private:
     MmapManager() = default;
 
@@ -77,6 +80,21 @@ class MmapManager {
         return mcm_;
     }
 
+    // Invoked only by QueryNode startup (including standalone), after shared
+    // segcore initialization and before accepting loads. Never changed at runtime.
+    void
+    InitDax(const std::string& device_path) {
+        std::lock_guard<std::mutex> lock(init_mutex_);
+        AssertInfo(dax_arena_ == nullptr, "DAX arena already initialized");
+        dax_arena_ = DaxArena::Open(device_path);
+    }
+
+    std::shared_ptr<DaxArena>
+    GetDaxArena() const {
+        std::lock_guard<std::mutex> lock(init_mutex_);
+        return dax_arena_;
+    }
+
     MmapConfig&
     GetMmapConfig() {
         AssertInfo(init_flag_ == true, "Mmap manager has not been init.");
@@ -87,6 +105,7 @@ class MmapManager {
     mutable std::mutex init_mutex_;
     MmapConfig mmap_config_;
     MmapChunkManagerPtr mcm_ = nullptr;
+    std::shared_ptr<DaxArena> dax_arena_;
     std::atomic<bool> init_flag_ = false;
 };
 

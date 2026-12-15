@@ -808,6 +808,16 @@ queryNode:
     memoryLimit: 2147483648 # Deprecated: 2 GB, 2 * 1024 *1024 *1024
     readAheadPolicy: willneed # The read ahead policy of chunk cache, options: `normal, random, sequential, willneed, dontneed`
   mmap:
+    dax:
+      # Milvus requires write access to /run/milvus/dax for device ownership locks.
+      # Containers using the same DAX device must bind-mount the same host directory at this path.
+      # QueryNode or standalone startup fails if the device lock cannot be acquired.
+      # DAX-backed raw column groups and vector indexes always load synchronously, without lazy loading.
+      # Persisted vector indexes: sealed Faiss HNSW, IVF_FLAT, IVF_SQ8 and IVF_PQ; no nullable, refine or embedding-list indexes.
+      # Ordinary FLAT queries use raw vectors; configure vectorField mmap for them.
+      # Requires queryNode.segcore.tieredStorage.evictionEnabled=false.
+      enabled: false # Enable Device DAX for mmap-enabled Storage V3 sealed raw ordinary column groups and supported sealed vector indexes.
+      devicePath: "" # Device DAX path, e.g. /dev/dax0.0. The device must be dedicated to a single Milvus process. Uses the full device capacity. The load attempt fails if there is not enough DAX space. Data is not reused after restart.
     vectorField: true # Enable mmap for loading vector data
     vectorIndex: false # Enable mmap for loading vector index
     scalarField: false # Enable mmap for loading scalar data

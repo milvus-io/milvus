@@ -600,6 +600,56 @@ InspectLegacyIndexFileAsync(milvus::InputStream& input,
     return InspectLegacyIndexFileImpl(input, priority, std::move(token), true);
 }
 
+folly::coro::Task<std::vector<uint8_t>>
+ReadLegacyIndexPrefixAsync(milvus::InputStream& input,
+                           const LegacyIndexFileInfo& info,
+                           size_t max_bytes,
+                           proto::common::LoadPriority priority,
+                           folly::CancellationToken token,
+                           bool use_async) {
+    token = folly::cancellation_token_merge(
+        token, co_await folly::coro::co_current_cancellation_token);
+    ThrowIfCancelled(token, "LegacyIndexFileIO::Prefix");
+    const auto bytes = std::min(max_bytes, info.payload_bytes);
+    std::vector<uint8_t> prefix(bytes);
+    if (bytes == 0) {
+        co_return prefix;
+    }
+    if (info.raw_payload) {
+        CheckFormat(
+            info.payload_offset <= info.file_bytes &&
+                info.payload_bytes == info.file_bytes - info.payload_offset,
+            "invalid raw payload range");
+        auto lease = co_await Admit(bytes, priority, token);
+        co_await ReadRange(input,
+                           info.payload_offset,
+                           prefix.data(),
+                           bytes,
+                           priority,
+                           token,
+                           use_async);
+    } else {
+        auto lease = co_await Admit(info.max_transient_bytes, priority, token);
+        auto buffer = std::shared_ptr<uint8_t[]>(new uint8_t[info.file_bytes]);
+        co_await ReadRange(input,
+                           0,
+                           buffer.get(),
+                           info.file_bytes,
+                           priority,
+                           token,
+                           use_async);
+        auto codec = DeserializeFileData(
+            buffer, info.file_bytes, true, std::nullopt, info.payload_bytes);
+        ThrowIfCancelled(token, "LegacyIndexFileIO::Prefix decode");
+        CheckFormat(codec->PayloadSize() == info.payload_bytes &&
+                        codec->PayloadData() != nullptr,
+                    "decoded prefix payload size mismatch");
+        std::memcpy(prefix.data(), codec->PayloadData(), bytes);
+    }
+    ThrowIfCancelled(token, "LegacyIndexFileIO::Prefix");
+    co_return prefix;
+}
+
 folly::coro::Task<void>
 StreamLegacyIndexFileAsync(milvus::InputStream& input,
                            const LegacyIndexFileInfo& info,

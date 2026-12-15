@@ -121,7 +121,8 @@ class ManifestGroupTranslator
         MmapChunkWritebackMode writeback_mode =
             MmapChunkWritebackMode::Disabled,
         bool enable_async_load = false,
-        OrdinaryStructProjections struct_projections = {});
+        OrdinaryStructProjections struct_projections = {},
+        std::shared_ptr<storage::DaxArena> dax_arena = nullptr);
     ~ManifestGroupTranslator() = default;
 
     /**
@@ -273,6 +274,7 @@ class ManifestGroupTranslator
     milvus::proto::common::LoadPriority load_priority_{
         milvus::proto::common::LoadPriority::HIGH};
     bool enable_async_load_{false};
+    std::shared_ptr<storage::DaxArena> dax_arena_;
     // Estimation and every reload use the same async window size.
     const int64_t async_read_window_bytes_;
 };

@@ -366,6 +366,10 @@ func (node *QueryNode) Init() error {
 			initError = err
 			return
 		}
+		if err = initcore.InitDaxMmap(paramtable.Get()); err != nil {
+			initError = err
+			return
+		}
 		node.RegisterSegcoreConfigWatcher()
 
 		cleanupOrphanedSpilloverFiles(node.GetNodeID())

@@ -32,8 +32,22 @@
 
 #include "common/EasyAssert.h"
 #include "storage/artifact/ArtifactStats.h"
+#include "storage/IndexEntryTarget.h"
 
 namespace milvus::index::test {
+folly::coro::Task<void>
+TestArtifactSource::ReadEntryToMemoryAsync(std::string_view name,
+                                           storage::MemoryEntryTarget target,
+                                           bool use_async) {
+    const auto& bytes = Entry(name);
+    AssertInfo(bytes.size() == target.bytes,
+               "test memory target size mismatch");
+    if (!bytes.empty()) {
+        std::memcpy(target.data, bytes.data(), bytes.size());
+    }
+    co_return;
+}
+
 namespace {
 
 std::vector<uint8_t>

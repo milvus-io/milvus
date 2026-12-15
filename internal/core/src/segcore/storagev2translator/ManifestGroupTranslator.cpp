@@ -103,7 +103,8 @@ ManifestGroupTranslator::ManifestGroupTranslator(
     std::optional<ColumnSizeEstimateResult> column_size_estimate,
     const MmapChunkWritebackMode writeback_mode,
     const bool enable_async_load,
-    OrdinaryStructProjections struct_projections)
+    OrdinaryStructProjections struct_projections,
+    std::shared_ptr<storage::DaxArena> dax_arena)
     : segment_id_(segment_id),
       group_chunk_type_(group_chunk_type),
       column_group_index_(column_group_index),
@@ -147,7 +148,7 @@ ManifestGroupTranslator::ManifestGroupTranslator(
                 }(),
                 /* is_index */ false,
                 /* in_load_list*/ eager_load),
-            /* support_eviction */ true,
+            /* support_eviction */ dax_arena == nullptr,
             std::move(shard)),
       use_mmap_(use_mmap),
       mmap_populate_(mmap_populate),
@@ -160,8 +161,19 @@ ManifestGroupTranslator::ManifestGroupTranslator(
       writeback_mode_(writeback_mode),
       load_priority_(load_priority),
       enable_async_load_(enable_async_load),
+      dax_arena_(std::move(dax_arena)),
       async_read_window_bytes_(
           milvus::storage::LoadFieldDataReadWindowSizeBytes()) {
+    if (dax_arena_ &&
+        (!use_mmap_ || group_chunk_type_ != GroupChunkType::DEFAULT)) {
+        ThrowInfo(Unsupported, "DAX requires ordinary mmap raw column groups");
+    }
+    if (dax_arena_) {
+        // DAX raw groups currently support sync warmup only. Override global,
+        // collection and field warmup settings (including async/disable) and
+        // load hints so materialization finishes before the group is ready.
+        meta_.cache_warmup_policy = CacheWarmupPolicy::CacheWarmupPolicy_Sync;
+    }
     std::unordered_set<FieldId> projected_ids;
     for (const auto& [parent, projection] : struct_projections_) {
         AssertInfo(
@@ -899,7 +911,16 @@ ManifestGroupTranslator::load_group_chunk(
     }
 
     std::unordered_map<FieldId, std::shared_ptr<Chunk>> chunks;
-    if (!use_mmap_) {
+    if (dax_arena_) {
+        chunks = create_group_chunk(field_ids,
+                                    field_metas,
+                                    array_vecs,
+                                    mmap_populate_,
+                                    "",
+                                    priority,
+                                    MmapChunkWritebackMode::Disabled,
+                                    dax_arena_);
+    } else if (!use_mmap_) {
         // Memory mode
         chunks = create_group_chunk(
             field_ids, field_metas, array_vecs, mmap_populate_);

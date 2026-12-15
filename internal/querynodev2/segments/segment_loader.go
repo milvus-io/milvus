@@ -138,6 +138,7 @@ type resourceEstimateFactor struct {
 	// raw-data memory twice. Defaults to 2.0 via paramtable
 	// queryNode.externalCollection.rawDataFactor.
 	externalRawDataFactor float64
+	daxRawFieldIDs        map[int64]struct{}
 }
 
 func NewLoader(
@@ -1367,7 +1368,13 @@ func (loader *segmentLoader) estimateSegmentLoadingResourceUsageWithSchema(ctx c
 		if loadSchema == nil {
 			loadSchema = loader.manager.Collection.Get(loadInfo.GetCollectionID()).Schema()
 		}
-		loadingUsage, err := estimateLoadingResourceUsageOfSegment(loadSchema, loadInfo, maxFactor)
+		segmentFactor := maxFactor
+		daxFields, err := daxRawFieldIDs(ctx, loadSchema, loadInfo)
+		if err != nil {
+			return nil, 0, err
+		}
+		segmentFactor.daxRawFieldIDs = daxFields
+		loadingUsage, err := estimateLoadingResourceUsageOfSegment(loadSchema, loadInfo, segmentFactor)
 		if err != nil {
 			logger.Warn(ctx, "failed to estimate max resource usage of segment",
 				mlog.Int64("collectionID", loadInfo.GetCollectionID()),
@@ -1501,6 +1508,7 @@ func estimateLogicalResourceUsageOfSegment(schema *schemapb.CollectionSchema, lo
 //   - when tiered eviction is disabled, the result is the max resource usage of both the segment evictable and inevictable part
 func estimateLoadingResourceUsageOfSegment(schema *schemapb.CollectionSchema, loadInfo *querypb.SegmentLoadInfo, multiplyFactor resourceEstimateFactor) (usage *ResourceUsage, err error) {
 	options := loadresource.DefaultSegmentLoadingEstimateOptions()
+	options.DaxRawFieldIDs = multiplyFactor.daxRawFieldIDs
 	options.DeltaDataExpansionFactor = multiplyFactor.deltaDataExpansionFactor
 	options.JSONKeyStatsExpansionFactor = multiplyFactor.jsonKeyStatsExpansionFactor
 	options.TextIndexExpansionFactor = multiplyFactor.textIndexExpansionFactor

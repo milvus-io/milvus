@@ -20,6 +20,7 @@ import (
 	"context"
 	"math"
 	"strconv"
+	"strings"
 
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
@@ -75,6 +76,11 @@ func DefaultSegmentFinalEstimateOptions() SegmentFinalEstimateOptions {
 }
 
 type SegmentLoadingEstimateOptions struct {
+	// DaxRawFieldIDs contains fields confirmed by the loading QueryNode to use
+	// Device DAX. It only excludes raw mmap bytes from disk admission; indexes,
+	// stats, memory estimates and final-resource accounting are unchanged.
+	DaxRawFieldIDs                     map[int64]struct{}
+	MmapDaxEnabled                     bool
 	MmapVectorField                    bool
 	MmapScalarField                    bool
 	MmapJSONStats                      bool
@@ -92,6 +98,7 @@ type SegmentLoadingEstimateOptions struct {
 func DefaultSegmentLoadingEstimateOptions() SegmentLoadingEstimateOptions {
 	queryNodeCfg := &paramtable.Get().QueryNodeCfg
 	return SegmentLoadingEstimateOptions{
+		MmapDaxEnabled:                     queryNodeCfg.MmapDaxEnabled.GetAsBool(),
 		MmapVectorField:                    queryNodeCfg.MmapVectorField.GetAsBool(),
 		MmapScalarField:                    queryNodeCfg.MmapScalarField.GetAsBool(),
 		MmapJSONStats:                      queryNodeCfg.MmapJSONStats.GetAsBool(),
@@ -420,6 +427,12 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 			continue
 		}
 		binlogSize := uint64(loadingFieldBinlogMemorySize(fieldBinlog))
+		daxBacked := len(options.DaxRawFieldIDs) > 0 && loadInfo.GetStorageVersion() == storage.StorageV3 &&
+			!typeutil.IsExternalCollection(schema) &&
+			lo.EveryBy(fieldIDs, func(id int64) bool {
+				_, ok := options.DaxRawFieldIDs[id]
+				return ok
+			})
 
 		var supportInterimIndexDataType bool
 		var containsTimestampField bool
@@ -473,7 +486,7 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 
 		if isVectorType {
 			if options.MmapVectorField {
-				if !options.TieredEvictionEnabled {
+				if !options.TieredEvictionEnabled && !daxBacked {
 					segDiskLoadingSize += binlogSize
 				}
 			} else {
@@ -500,7 +513,7 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 				}
 			}
 		} else {
-			if !options.TieredEvictionEnabled {
+			if !options.TieredEvictionEnabled && !daxBacked {
 				segDiskLoadingSize += uint64(loadingFieldBinlogMemorySize(fieldBinlog))
 			}
 		}
@@ -528,7 +541,7 @@ func EstimateSegmentLoadingResource(ctx context.Context, schema *schemapb.Collec
 		}
 		loadInfo.EstimatedBytesPerRow = fakeBinlogMemSize / loadInfo.GetNumOfRows()
 
-		if canSkipExternalRawDataLoading(schema, indexedFields, loadInfo.GetTextStatsLogs(), options) {
+		if canSkipExternalRawDataLoading(schema, indexedFields, loadInfo, options) {
 			// No raw-data loading is budgeted. Undo PART 2's rawSize addition.
 			// Safety factor does not apply: no peak to cover.
 			if segMemoryLoadingSize >= uint64(fakeBinlogMemSize) {
@@ -661,6 +674,25 @@ func isLoadingDataMmapEnabled(field *schemapb.FieldSchema, options SegmentLoadin
 	return options.MmapScalarField
 }
 
+// resolveFieldMmapEnabled follows native Schema::MmapEnabled: field override,
+// collection override, then the scalar/vector default. It resolves a field's
+// setting, not the backing selected for an entire native load task.
+func resolveFieldMmapEnabled(schema *schemapb.CollectionSchema, field *schemapb.FieldSchema, options SegmentLoadingEstimateOptions) bool {
+	for _, kvs := range [][]*commonpb.KeyValuePair{field.GetTypeParams(), schema.GetProperties()} {
+		for _, kv := range kvs {
+			if kv.GetKey() == common.MmapEnabledKey {
+				// Match native GetBoolFromRepeatedKVs, including its treatment
+				// of values such as "1" and "t" as false.
+				return strings.EqualFold(kv.GetValue(), "true")
+			}
+		}
+	}
+	if typeutil.IsVectorType(field.GetDataType()) {
+		return options.MmapVectorField
+	}
+	return options.MmapScalarField
+}
+
 func doubleMemoryDataType(dataType schemapb.DataType) bool {
 	return dataType == schemapb.DataType_String ||
 		dataType == schemapb.DataType_VarChar ||
@@ -675,24 +707,33 @@ func supportInterimIndexDataTypeForLoading(dataType schemapb.DataType) bool {
 }
 
 // canSkipExternalRawDataLoading reports whether the loading estimate can omit
-// source raw-data memory. It accounts for warmup and mandatory load-time reads.
+// raw-data memory. It accounts for warmup and mandatory load-time reads.
 // Keep this conservative check aligned with ChunkedSegmentSealedImpl's
-// resolve_field_data_warmup_policy, CanUseLazyManifestField, Struct offset loading,
-// and generate_interim_index. Unlike segcore, this estimate does not have the full
-// runtime index state: it retains the budget when interim preparation is possible,
-// even if segcore's additional index metadata checks ultimately skip that work.
-func canSkipExternalRawDataLoading(schema *schemapb.CollectionSchema, indexedFields map[int64]struct{}, textStats map[int64]*datapb.TextIndexStats, options SegmentLoadingEstimateOptions) bool {
+// resolve_field_data_warmup_policy, DAX warmup, CanUseLazyManifestField, Struct
+// offset loading, and generate_interim_index. Unlike segcore, this estimate does
+// not have the full runtime index state: it retains the budget when interim
+// preparation is possible, even if segcore's additional index metadata checks
+// ultimately skip that work.
+func canSkipExternalRawDataLoading(schema *schemapb.CollectionSchema, indexedFields map[int64]struct{}, loadInfo *querypb.SegmentLoadInfo, options SegmentLoadingEstimateOptions) bool {
 	// Struct offsets read a child column before segment publication, even with warmup disabled.
 	if len(schema.GetStructArrayFields()) > 0 {
 		return false
 	}
+	daxEnabled := options.MmapDaxEnabled && loadInfo.GetStorageVersion() == storage.StorageV3
 	resolver := typeutil.NewStorageColumnResolver(schema)
 	for _, field := range schema.GetFields() {
+		// DAX forces sync warmup for mmap raw, including function outputs.
+		// Without native task/format information, retain the aggregate budget
+		// when any non-virtual field could use DAX.
+		if daxEnabled && !typeutil.IsExternalSystemOrVirtualField(field.GetName()) &&
+			resolveFieldMmapEnabled(schema, field, options) {
+			return false
+		}
 		if !resolver.IsSourceDataField(field) {
 			continue
 		}
 		// Local text-index creation reads the source column regardless of warmup.
-		if _, hasTextIndex := textStats[field.GetFieldID()]; !hasTextIndex && typeutil.IsTextMatchEnabled(field) {
+		if _, hasTextIndex := loadInfo.GetTextStatsLogs()[field.GetFieldID()]; !hasTextIndex && typeutil.IsTextMatchEnabled(field) {
 			return false
 		}
 		// Geometry cache construction reads the source column regardless of warmup.

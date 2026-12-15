@@ -1,0 +1,634 @@
+diff --git a/include/knowhere/config.h b/include/knowhere/config.h
+index ae27f1d9..4e1dc8d1 100644
+--- a/include/knowhere/config.h
++++ b/include/knowhere/config.h
+@@ -605,6 +605,8 @@ class BaseConfig : public Config {
+     CFG_BOOL retain_iterator_order;
+     CFG_BOOL trace_visit;
+     CFG_BOOL enable_mmap;
++    // Internal load option, deliberately not a JSON configuration parameter.
++    bool borrow_index_data = false;
+     CFG_BOOL enable_mmap_pop;
+     CFG_BOOL shuffle_build;
+     CFG_STRING trace_id;
+diff --git a/include/knowhere/index/index.h b/include/knowhere/index/index.h
+index 6b52071a..5d8b5159 100644
+--- a/include/knowhere/index/index.h
++++ b/include/knowhere/index/index.h
+@@ -59,6 +59,10 @@ struct LoadOptions {
+     // The source field is an embedding list. Ordinary metrics index its
+     // flattened vectors, while persisted validity may still describe lists.
+     bool embedding_list = false;
++    // Deserialize a sealed dense index as read-only views of BinarySet data.
++    // The caller must keep the buffers immutable and alive until the index and
++    // all its readers/iterators are destroyed. Does not apply to file loading.
++    bool borrow_index_data = false;
+ };
+ 
+ struct ValidityData {
+diff --git a/src/index/flat/flat.cc b/src/index/flat/flat.cc
+index 5e502ee0..65c86427 100644
+--- a/src/index/flat/flat.cc
++++ b/src/index/flat/flat.cc
+@@ -9,6 +9,8 @@
+ // is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
+ // or implied. See the License for the specific language governing permissions and limitations under the License.
+ 
++#include <faiss/impl/zerocopy_io.h>
++
+ #include "common/metric.h"
+ #include "faiss/cppcontrib/knowhere/IndexBinaryFlat.h"
+ #include "faiss/cppcontrib/knowhere/IndexCosine.h"
+@@ -348,7 +350,7 @@ class FlatIndexNode : public IndexNode {
+     }
+ 
+     Status
+-    Deserialize(const BinarySet& binset, std::shared_ptr<Config>) override {
++    Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg) override {
+         std::vector<std::string> names = {"IVF",        // compatible with knowhere-1.x
+                                           "BinaryIVF",  // compatible with knowhere-1.x
+                                           Type()};
+@@ -358,13 +360,16 @@ class FlatIndexNode : public IndexNode {
+             return Status::invalid_binary_set;
+         }
+ 
+-        MemoryIOReader reader(binary->data.get(), binary->size);
++        const bool borrow = static_cast<const BaseConfig&>(*cfg).borrow_index_data;
++        MemoryIOReader copied_reader(binary->data.get(), binary->size);
++        faiss::ZeroCopyIOReader borrowed_reader(binary->data.get(), binary->size);
++        faiss::IOReader* reader = borrow ? static_cast<faiss::IOReader*>(&borrowed_reader) : &copied_reader;
+         if constexpr (std::is_same_v<IndexType, faiss::cppcontrib::knowhere::IndexFlat>) {
+-            faiss::Index* index = faiss::cppcontrib::knowhere::read_index(&reader);
++            faiss::Index* index = faiss::cppcontrib::knowhere::read_index(reader);
+             index_.reset(static_cast<IndexType*>(index));
+         }
+         if constexpr (std::is_same_v<IndexType, faiss::cppcontrib::knowhere::IndexBinaryFlat>) {
+-            faiss::cppcontrib::knowhere::IndexBinary* index = faiss::cppcontrib::knowhere::read_index_binary(&reader);
++            faiss::cppcontrib::knowhere::IndexBinary* index = faiss::cppcontrib::knowhere::read_index_binary(reader);
+             index_.reset(static_cast<IndexType*>(index));
+         }
+         return Status::success;
+diff --git a/src/index/hnsw/faiss_hnsw.cc b/src/index/hnsw/faiss_hnsw.cc
+index 81adcc9b..6b3a56ce 100644
+--- a/src/index/hnsw/faiss_hnsw.cc
++++ b/src/index/hnsw/faiss_hnsw.cc
+@@ -23,6 +23,7 @@
+ #include <faiss/cppcontrib/knowhere/impl/RaBitQBuildUtils.h>
+ #include <faiss/cppcontrib/knowhere/impl/additional_io.h>
+ #include <faiss/cppcontrib/knowhere/utils/Bitset.h>
++#include <faiss/impl/zerocopy_io.h>
+ #include <faiss/utils/Heap.h>
+ 
+ #include <cstddef>
+@@ -229,25 +230,34 @@ class BaseFaissRegularIndexNode : public BaseFaissIndexNode {
+             return Status::invalid_binary_set;
+         }
+ 
+-        MemoryIOReader reader(binary->data.get(), binary->size);
++        const bool borrow = static_cast<const BaseConfig&>(*config).borrow_index_data;
++        MemoryIOReader copied_reader(binary->data.get(), binary->size);
++        faiss::ZeroCopyIOReader borrowed_reader(binary->data.get(), binary->size);
++        faiss::IOReader* reader = borrow ? static_cast<faiss::IOReader*>(&borrowed_reader) : &copied_reader;
+         try {
+             // this is a hack for compatibility, faiss index has 4-byte header to indicate index category
+             // create a new one to distinguish MV faiss hnsw from faiss hnsw
+-            bool is_mv = faiss::cppcontrib::knowhere::read_is_mv(&reader);
++            bool is_mv = faiss::cppcontrib::knowhere::read_is_mv(reader);
++            if (is_mv && borrow) {
++                return Status::not_implemented;
++            }
+             if (is_mv) {
+                 LOG_KNOWHERE_INFO_ << "start to load index by mv";
+-                uint32_t v = readHeader(&reader);
++                uint32_t v = readHeader(reader);
+                 indexes.resize(v);
+                 LOG_KNOWHERE_INFO_ << "read " << v << " mvs";
+                 for (uint32_t i = 0; i < v; ++i) {
+-                    auto read_index = std::unique_ptr<faiss::Index>(faiss::cppcontrib::knowhere::read_index(&reader));
++                    auto read_index = std::unique_ptr<faiss::Index>(faiss::cppcontrib::knowhere::read_index(reader));
+                     indexes[i].reset(read_index.release());
+                 }
+             } else {
+-                reader.reset();
+-                auto read_index = std::unique_ptr<faiss::Index>(faiss::cppcontrib::knowhere::read_index(&reader));
++                copied_reader.reset();
++                borrowed_reader.reset();
++                auto read_index = std::unique_ptr<faiss::Index>(faiss::cppcontrib::knowhere::read_index(reader));
+                 indexes[0].reset(read_index.release());
+             }
++        } catch (const std::bad_alloc&) {
++            return Status::malloc_error;
+         } catch (const std::exception& e) {
+             if (is_faiss_fourcc_error(e.what())) {
+                 LOG_KNOWHERE_WARNING_ << "faiss does not recognize the input index: " << e.what();
+@@ -2372,6 +2382,9 @@ class HNSWIndexNodeWithFallback : public IndexNode {
+         if (use_base_index) {
+             return base_index->Deserialize(binset, config);
+         } else {
++            if (static_cast<const BaseConfig&>(*config).borrow_index_data) {
++                return Status::not_implemented;
++            }
+             return fallback_search_index->Deserialize(binset, config);
+         }
+     }
+diff --git a/src/index/index.cc b/src/index/index.cc
+index 95d97de3..ff742488 100644
+--- a/src/index/index.cc
++++ b/src/index/index.cc
+@@ -770,7 +770,35 @@ Index<T>::Deserialize(const BinarySet& binset, const Json& json, const LoadOptio
+             return res;
+         }
+ 
+-        const auto metric_type = static_cast<const BaseConfig&>(*cfg).metric_type.value();
++        auto& base_cfg = static_cast<BaseConfig&>(*cfg);
++        const auto metric_type = base_cfg.metric_type.value();
++        if (options.borrow_index_data) {
++            const auto type = node->Type();
++            if ((type != "FLAT" && type != "HNSW" && type != "IVF_FLAT" && type != "IVF_SQ8" && type != "IVF_PQ") ||
++                options.validity.has_value() || options.embedding_list ||
++                (metric_type != "L2" && metric_type != "IP" && metric_type != "COSINE")) {
++                return Status::not_implemented;
++            }
++            auto binary = binset.GetByNames({type, "IVF", "BinaryIVF"});
++            if (!binary || !binary->data || binary->size < 4) {
++                return Status::invalid_binary_set;
++            }
++            // Restrict the borrowed path to the ordinary current formats;
++            // reject refine, multi-vector and unrelated serialized engines.
++            const std::string header(reinterpret_cast<const char*>(binary->data.get()), 4);
++            if (header == "IxRF" || header == "IHMV") {
++                return Status::not_implemented;
++            }
++            const bool supported =
++                (type == "FLAT" && (header == "IxFl" || header == "IxFI" || header == "IxF2" || header == "IxF9")) ||
++                (type == "HNSW" && (header == "IHNf" || header == "IHNs" || header == "IHN9" || header == "IHN8")) ||
++                (type == "IVF_FLAT" && header == "IwFl") || (type == "IVF_SQ8" && header == "IwSq") ||
++                (type == "IVF_PQ" && header == "IwPQ");
++            if (!supported) {
++                return Status::invalid_serialized_index_type;
++            }
++            base_cfg.borrow_index_data = true;
++        }
+         if (!NeedsElementValidity(options, metric_type)) {
+             RETURN_IF_ERROR(PrepareNullableLoad(node, options));
+         }
+@@ -798,6 +826,9 @@ template <typename T>
+ inline Status
+ Index<T>::DeserializeFromFile(const std::string& filename, const Json& json, const LoadOptions& options) noexcept {
+     return GuardedCall([&]() -> Status {
++        if (options.borrow_index_data) {
++            return Status::not_implemented;
++        }
+         RETURN_IF_ERROR(ValidateValidityInput(options));
+         RETURN_IF_ERROR(ValidateMappingMmapOptions(options.mmap));
+         Json json_(json);
+diff --git a/src/index/ivf/ivf.cc b/src/index/ivf/ivf.cc
+index 93abf833..80055f56 100644
+--- a/src/index/ivf/ivf.cc
++++ b/src/index/ivf/ivf.cc
+@@ -13,6 +13,7 @@
+ #include <faiss/cppcontrib/knowhere/IVFIteratorWorkspace.h>
+ #include <faiss/cppcontrib/knowhere/IndexIVFScalarQuantizerCC.h>
+ #include <faiss/cppcontrib/knowhere/IndexScaNN.h>
++#include <faiss/impl/zerocopy_io.h>
+ 
+ #include "common/metric.h"
+ #include "faiss/IndexIVFPQFastScan.h"
+@@ -1780,13 +1781,18 @@ IvfIndexNode<DataType, IndexType>::Deserialize(const BinarySet& binset, std::sha
+         return Status::invalid_binary_set;
+     }
+ 
+-    MemoryIOReader reader(binary->data.get(), binary->size);
++    const bool borrow = static_cast<const BaseConfig&>(*cfg).borrow_index_data;
++    MemoryIOReader copied_reader(binary->data.get(), binary->size);
++    faiss::ZeroCopyIOReader borrowed_reader(binary->data.get(), binary->size);
++    faiss::IOReader* reader = borrow ? static_cast<faiss::IOReader*>(&borrowed_reader) : &copied_reader;
++    borrowed_reader.copy_vectors = true;
++    const int io_flags = borrow ? faiss::cppcontrib::knowhere::IO_FLAG_MMAP : 0;
+     try {
+         if constexpr (std::is_same_v<IndexType, IndexIVFRaBitQWrapper>) {
+             // a special case for IVFRaBitQ, bcz a wrapper is involved.
+ 
+             // deserialize
+-            auto index_raw = std::unique_ptr<faiss::Index>(faiss::cppcontrib::knowhere::read_index(&reader));
++            auto index_raw = std::unique_ptr<faiss::Index>(faiss::cppcontrib::knowhere::read_index(reader, io_flags));
+             auto index_wr = IndexIVFRaBitQWrapper::from_deserialized(std::move(index_raw));
+             if (index_wr == nullptr) {
+                 LOG_KNOWHERE_ERROR_ << "The deserialized index does not look like an IVFRaBitQ";
+@@ -1797,7 +1803,7 @@ IvfIndexNode<DataType, IndexType>::Deserialize(const BinarySet& binset, std::sha
+             index_ = std::move(index_wr);
+         } else if constexpr (std::is_same_v<IndexType, IndexIVFRaBitQFastScanWrapper>) {
+             // FastScan stays on the core Faiss IO path end-to-end.
+-            auto index_raw = std::unique_ptr<faiss::Index>(faiss::read_index(&reader));
++            auto index_raw = std::unique_ptr<faiss::Index>(faiss::read_index(reader, io_flags));
+             auto index_wr = IndexIVFRaBitQFastScanWrapper::from_deserialized(std::move(index_raw));
+             if (index_wr == nullptr) {
+                 LOG_KNOWHERE_ERROR_ << "The deserialized index does not look like an IVF_RABITQ_FASTSCAN";
+@@ -1806,7 +1812,7 @@ IvfIndexNode<DataType, IndexType>::Deserialize(const BinarySet& binset, std::sha
+             index_ = std::move(index_wr);
+         } else if constexpr (std::is_same_v<IndexType, IndexIVFPQWrapper>) {
+             // deserialize
+-            auto index_raw = std::unique_ptr<faiss::Index>(faiss::cppcontrib::knowhere::read_index(&reader));
++            auto index_raw = std::unique_ptr<faiss::Index>(faiss::cppcontrib::knowhere::read_index(reader, io_flags));
+             auto index_wr = IndexIVFPQWrapper::from_deserialized(std::move(index_raw));
+             if (index_wr == nullptr) {
+                 LOG_KNOWHERE_ERROR_ << "The deserialized index does not look like an IVFPQ";
+@@ -1817,7 +1823,7 @@ IvfIndexNode<DataType, IndexType>::Deserialize(const BinarySet& binset, std::sha
+             index_ = std::move(index_wr);
+         } else if constexpr (std::is_same_v<IndexType, IndexIVFSQWrapper>) {
+             // deserialize
+-            auto index_raw = std::unique_ptr<faiss::Index>(faiss::cppcontrib::knowhere::read_index(&reader));
++            auto index_raw = std::unique_ptr<faiss::Index>(faiss::cppcontrib::knowhere::read_index(reader, io_flags));
+             auto index_wr = IndexIVFSQWrapper::from_deserialized(std::move(index_raw));
+             if (index_wr == nullptr) {
+                 LOG_KNOWHERE_ERROR_ << "The deserialized index does not look like an IVFScalarQuantizer";
+@@ -1829,9 +1835,9 @@ IvfIndexNode<DataType, IndexType>::Deserialize(const BinarySet& binset, std::sha
+         } else {
+             // the default case for a regular index
+             if constexpr (std::is_same_v<IndexType, faiss::cppcontrib::knowhere::IndexBinaryIVF>) {
+-                index_.reset(static_cast<IndexType*>(faiss::cppcontrib::knowhere::read_index_binary(&reader)));
++                index_.reset(static_cast<IndexType*>(faiss::cppcontrib::knowhere::read_index_binary(reader)));
+             } else {
+-                index_.reset(static_cast<IndexType*>(faiss::cppcontrib::knowhere::read_index(&reader)));
++                index_.reset(static_cast<IndexType*>(faiss::cppcontrib::knowhere::read_index(reader, io_flags)));
+             }
+ 
+             if constexpr (ShouldMakeDirectMapAfterDeserialize()) {
+@@ -1849,6 +1855,8 @@ IvfIndexNode<DataType, IndexType>::Deserialize(const BinarySet& binset, std::sha
+                 }
+             }
+         }
++    } catch (const std::bad_alloc&) {
++        return Status::malloc_error;
+     } catch (const std::exception& e) {
+         LOG_KNOWHERE_WARNING_ << "faiss inner error: " << e.what();
+         return Status::faiss_inner_error;
+diff --git a/thirdparty/faiss/faiss/cppcontrib/knowhere/impl/index_read.cpp b/thirdparty/faiss/faiss/cppcontrib/knowhere/impl/index_read.cpp
+index f194583f..7804c5e4 100644
+--- a/thirdparty/faiss/faiss/cppcontrib/knowhere/impl/index_read.cpp
++++ b/thirdparty/faiss/faiss/cppcontrib/knowhere/impl/index_read.cpp
+@@ -139,7 +139,7 @@ bool read_vector_base(
+ 
+         // is it a zero-copy reader?
+         ZeroCopyIOReader* zr = dynamic_cast<ZeroCopyIOReader*>(f);
+-        if (zr != nullptr) {
++        if (zr != nullptr && !zr->copy_vectors) {
+             // read the size or use a known one
+             size_t size = 0;
+             if (beforeknown_size.has_value()) {
+@@ -149,7 +149,10 @@ bool read_vector_base(
+             }
+ 
+             // perform the size multiplication
+-            size *= size_multiplier.value_or(1);
++            const size_t multiplier = size_multiplier.value_or(1);
++            FAISS_THROW_IF_NOT(
++                    multiplier == 0 || size <= SIZE_MAX / multiplier);
++            size *= multiplier;
+ 
+             // create a view
+             char* address = nullptr;
+@@ -342,6 +345,7 @@ static void read_ArrayInvertedLists_sizes(
+     } else if (list_type == fourcc("sprs")) {
+         std::vector<size_t> idsizes;
+         READVECTOR(idsizes);
++        FAISS_THROW_IF_NOT(idsizes.size() % 2 == 0);
+         for (size_t j = 0; j < idsizes.size(); j += 2) {
+             FAISS_THROW_IF_NOT(idsizes[j] < sizes.size());
+             sizes[idsizes[j]] = idsizes[j + 1];
+@@ -462,7 +466,8 @@ static void read_ArrayInvertedLists_sizes(
+ }
+ 
+ static void read_InvertedLists(IndexIVF* ivf, IOReader* f, int io_flags) {
+-    ::faiss::InvertedLists* ils = read_InvertedLists(f, io_flags);
++    std::unique_ptr<::faiss::InvertedLists> ils(
++            read_InvertedLists(f, io_flags));
+     if (ils) {
+         FAISS_THROW_IF_NOT(ils->nlist == ivf->nlist);
+         FAISS_THROW_IF_NOT(
+@@ -472,7 +477,7 @@ static void read_InvertedLists(IndexIVF* ivf, IOReader* f, int io_flags) {
+     // Route through replace_invlists so both the fork-typed shadow and
+     // baseline's inherited `invlists` + `own_invlists` fields land in
+     // sync (Path-D step 8b).
+-    ivf->replace_invlists(ils, /*own=*/true);
++    ivf->replace_invlists(ils.release(), /*own=*/true);
+ }
+ 
+ static void read_ProductQuantizer(ProductQuantizer* pq, IOReader* f) {
+@@ -778,7 +783,8 @@ static ArrayInvertedLists* set_array_invlist(
+ static IndexIVFPQ* read_ivfpq(IOReader* f, uint32_t h, int io_flags) {
+     bool legacy = h == fourcc("IvQR") || h == fourcc("IvPQ");
+ 
+-    IndexIVFPQ* ivpq = new IndexIVFPQ();
++    auto owner = std::make_unique<IndexIVFPQ>();
++    auto* ivpq = owner.get();
+ 
+     std::vector<std::vector<idx_t>> ids;
+     read_ivf_header(ivpq, f, legacy ? &ids : nullptr);
+@@ -804,7 +810,7 @@ static IndexIVFPQ* read_ivfpq(IOReader* f, uint32_t h, int io_flags) {
+             }
+         }
+     }
+-    return ivpq;
++    return owner.release();
+ }
+ 
+ int read_old_fmt_hack = 0;
+@@ -817,7 +823,8 @@ Index* read_index(IOReader* f, int io_flags) {
+         // denotes a missing index, useful for some cases
+         return nullptr;
+     } else if (h == fourcc("IxF9")) {
+-        IndexFlatCosine* idxf = new IndexFlatCosine();
++        auto owner = std::make_unique<IndexFlatCosine>();
++        auto* idxf = owner.get();
+         read_index_header(idxf, f);
+         idxf->code_size = idxf->d * sizeof(float);
+         // READXBVECTOR(idxf->codes);
+@@ -830,8 +837,7 @@ Index* read_index(IOReader* f, int io_flags) {
+ 
+         FAISS_THROW_IF_NOT(
+                 idxf->codes.size() == idxf->ntotal * idxf->code_size);
+-        // leak!
+-        idx = idxf;
++        idx = owner.release();
+     } else if (
+             h == fourcc("IxFI") || h == fourcc("IxF2") || h == fourcc("IxFl")) {
+         // IxFI / IxF2 are plain baseline flat indexes; IxFl may carry
+@@ -845,6 +851,7 @@ Index* read_index(IOReader* f, int io_flags) {
+         } else {
+             idxf = new IndexFlat();
+         }
++        std::unique_ptr<::faiss::IndexFlat> owner(idxf);
+         bool flat_is_cosine = false;
+         read_index_header(idxf, f, &flat_is_cosine);
+         idxf->code_size = idxf->d * sizeof(float);
+@@ -853,7 +860,8 @@ Index* read_index(IOReader* f, int io_flags) {
+             std::vector<float> wire_code_norms;
+             READVECTOR(wire_code_norms);
+             // Factory: promote to IndexFlatCosine
+-            IndexFlatCosine* idxfc = new IndexFlatCosine();
++            auto promoted = std::make_unique<IndexFlatCosine>();
++            auto* idxfc = promoted.get();
+             // transfer base state
+             idxfc->d = idxf->d;
+             idxfc->ntotal = idxf->ntotal;
+@@ -864,13 +872,12 @@ Index* read_index(IOReader* f, int io_flags) {
+             idxfc->codes = std::move(idxf->codes);
+             // reconstruct inverse norms from wire L2 norms
+             idxfc->inverse_norms_storage = L2NormsStorage::from_l2_norms(wire_code_norms);
+-            delete idxf;
++            owner = std::move(promoted);
+             idxf = idxfc;
+         }
+         FAISS_THROW_IF_NOT(
+                 idxf->codes.size() == idxf->ntotal * idxf->code_size);
+-        // leak!
+-        idx = idxf;
++        idx = owner.release();
+     } else if (h == fourcc("IxP7")) {
+         IndexPQCosine* idxp = new IndexPQCosine();
+         read_index_header(idxp, f);
+@@ -1036,7 +1043,8 @@ Index* read_index(IOReader* f, int io_flags) {
+         tmp_fl->code_size = tmp_fl->d * sizeof(float);
+         if (fl_is_cosine) {
+             // Factory: promote to IndexIVFFlatCosine
+-            auto cosine_fl = new IndexIVFFlatCosine();
++            auto promoted = std::make_unique<IndexIVFFlatCosine>();
++            auto* cosine_fl = promoted.get();
+             // Transfer IVF header state
+             cosine_fl->d = tmp_fl->d;
+             cosine_fl->ntotal = tmp_fl->ntotal;
+@@ -1052,14 +1060,16 @@ Index* read_index(IOReader* f, int io_flags) {
+             cosine_fl->code_size = tmp_fl->code_size;
+             cosine_fl->direct_map = std::move(tmp_fl->direct_map);
+             io_flags |= IO_FLAG_WITH_NORM;
+-            ivfl = cosine_fl;
++            ivfl = promoted.release();
+         } else {
+             ivfl = tmp_fl.release();
+         }
++        std::unique_ptr<IndexIVFFlat> owner(ivfl);
+         read_InvertedLists(ivfl, f, io_flags);
+-        idx = ivfl;
++        idx = owner.release();
+     } else if (h == fourcc("IxS8")) {
+-        IndexScalarQuantizerCosine* idxs = new IndexScalarQuantizerCosine();
++        auto owner = std::make_unique<IndexScalarQuantizerCosine>();
++        auto* idxs = owner.get();
+         read_index_header(idxs, f);
+         read_ScalarQuantizer(&idxs->sq, f);
+         // READVECTOR(idxs->codes);
+@@ -1069,7 +1079,7 @@ Index* read_index(IOReader* f, int io_flags) {
+         // reconstruct inverse norms
+         READVECTOR(idxs->inverse_norms_storage.inverse_l2_norms);
+ 
+-        idx = idxs;
++        idx = owner.release();
+     } else if (h == fourcc("IxSI")) {
+         // IndexScalarQuantizer4bitUniformIP: SQ4Uniform + IP
+         IndexScalarQuantizer4bitUniformIP* idxs =
+@@ -1095,6 +1105,7 @@ Index* read_index(IOReader* f, int io_flags) {
+     } else if (h == fourcc("IxSQ")) {
+         ::faiss::IndexScalarQuantizer* idxs =
+                 new ::faiss::IndexScalarQuantizer();
++        std::unique_ptr<::faiss::IndexScalarQuantizer> owner(idxs);
+         read_index_header(idxs, f);
+         read_ScalarQuantizer(&idxs->sq, f);
+         read_vector(idxs->codes, f);
+@@ -1112,10 +1123,10 @@ Index* read_index(IOReader* f, int io_flags) {
+             bsq->ntotal = idxs->ntotal;
+             bsq->is_trained = idxs->is_trained;
+             bsq->codes = std::move(idxs->codes);
+-            delete idxs;
++            owner.reset();
+             idx = bsq;
+         } else {
+-            idx = idxs;
++            idx = owner.release();
+         }
+     } else if (
+             h == fourcc("Ixrq") || h == fourcc("Ixrr")) {
+@@ -1140,6 +1151,7 @@ Index* read_index(IOReader* f, int io_flags) {
+         idx = ivsc;
+     } else if (h == fourcc("IwSQ") || h == fourcc("IwSq")) {
+         IndexIVFScalarQuantizer* ivsc = new IndexIVFScalarQuantizer();
++        std::unique_ptr<IndexIVFScalarQuantizer> owner(ivsc);
+         read_ivf_header(ivsc, f);
+         read_ScalarQuantizer(&ivsc->sq, f);
+         READ1(ivsc->code_size);
+@@ -1149,7 +1161,7 @@ Index* read_index(IOReader* f, int io_flags) {
+             READ1(ivsc->by_residual);
+         }
+         read_InvertedLists(ivsc, f, io_flags);
+-        idx = ivsc;
++        idx = owner.release();
+     } else if (
+             h == fourcc("IvPQ") || h == fourcc("IvQR") || h == fourcc("IwPQ") ||
+             h == fourcc("IwQR")) {
+@@ -1262,6 +1274,9 @@ Index* read_index(IOReader* f, int io_flags) {
+             idxhnsw = new IndexHNSWProductResidualQuantizer();
+         if (h == fourcc("IHN5"))
+             idxhnsw = new IndexHNSWProductResidualQuantizerCosine();
++        if (!idxhnsw_rabitq_owner) {
++            idxhnsw_rabitq_owner.reset(idxhnsw);
++        }
+         read_index_header(idxhnsw, f);
+         if (h == fourcc("IHNc")) {
+             READ1(idxhnsw->keep_max_size_level0);
+@@ -1300,7 +1315,7 @@ Index* read_index(IOReader* f, int io_flags) {
+             newh->own_fields = idxhnsw->own_fields;
+             idxhnsw->storage = nullptr;
+             idxhnsw->own_fields = false;
+-            delete idxhnsw;
++            idxhnsw_rabitq_owner.reset(newh);
+             idxhnsw = newh;
+         }
+         idx = idxhnsw_rabitq_owner ? idxhnsw_rabitq_owner.release() : idxhnsw;
+diff --git a/thirdparty/faiss/faiss/cppcontrib/knowhere/invlists/OnDiskInvertedLists.cpp b/thirdparty/faiss/faiss/cppcontrib/knowhere/invlists/OnDiskInvertedLists.cpp
+index 28b343e5..c075e237 100644
+--- a/thirdparty/faiss/faiss/cppcontrib/knowhere/invlists/OnDiskInvertedLists.cpp
++++ b/thirdparty/faiss/faiss/cppcontrib/knowhere/invlists/OnDiskInvertedLists.cpp
+@@ -24,8 +24,7 @@
+ 
+ #include <faiss/impl/io.h>
+ #include <faiss/impl/io_macros.h>
+-
+-
++#include <faiss/impl/zerocopy_io.h>
+ 
+ namespace faiss::cppcontrib::knowhere {
+ 
+@@ -293,6 +292,7 @@ void OnDiskInvertedLists::do_mmap() {
+ }
+ 
+ void OnDiskInvertedLists::update_totsize(size_t new_size) {
++    FAISS_THROW_IF_NOT(!borrowed);
+     // unmap file
+     if (ptr != nullptr) {
+         int err = munmap(ptr, totsize);
+@@ -372,7 +372,7 @@ OnDiskInvertedLists::~OnDiskInvertedLists() {
+     delete pf;
+ 
+     // unmap all lists
+-    if (ptr != nullptr) {
++    if (ptr != nullptr && !borrowed) {
+         int err = munmap(ptr, totsize);
+         if (err != 0) {
+             fprintf(stderr, "mumap error: %s", strerror(errno));
+@@ -806,6 +806,32 @@ void OnDiskInvertedListsIOHook::write(const ::faiss::InvertedLists* ils, IOWrite
+         size_t nlist,
+         size_t code_size,
+         const std::vector<size_t>& sizes) const {
++    if (auto* reader = dynamic_cast<ZeroCopyIOReader*>(f)) {
++        auto lists = std::make_unique<OnDiskInvertedLists>();
++        lists->borrowed = true;
++        lists->read_only = true;
++        lists->with_norm = io_flags & IO_FLAG_WITH_NORM;
++        lists->nlist = nlist;
++        lists->code_size = code_size;
++        lists->totsize = reader->total_;
++        lists->ptr = const_cast<uint8_t*>(reader->data_);
++        FAISS_THROW_IF_NOT(sizes.size() == nlist);
++        lists->lists.resize(nlist);
++        const size_t extra =
++                sizeof(idx_t) + (lists->with_norm ? sizeof(float) : 0);
++        FAISS_THROW_IF_NOT(code_size <= SIZE_MAX - extra);
++        const size_t stride = code_size + extra;
++        for (size_t i = 0; i < nlist; ++i) {
++            FAISS_THROW_IF_NOT(reader->rp_ <= reader->total_);
++            FAISS_THROW_IF_NOT(
++                    sizes[i] <= (reader->total_ - reader->rp_) / stride);
++            auto& list = lists->lists[i];
++            list.size = list.capacity = sizes[i];
++            list.offset = reader->rp_;
++            reader->rp_ += sizes[i] * stride;
++        }
++        return lists.release();
++    }
+     auto ails = new OnDiskInvertedLists();
+     ails->nlist = nlist;
+     ails->code_size = code_size;
+diff --git a/thirdparty/faiss/faiss/cppcontrib/knowhere/invlists/OnDiskInvertedLists.h b/thirdparty/faiss/faiss/cppcontrib/knowhere/invlists/OnDiskInvertedLists.h
+index d08361ae..8ee11446 100644
+--- a/thirdparty/faiss/faiss/cppcontrib/knowhere/invlists/OnDiskInvertedLists.h
++++ b/thirdparty/faiss/faiss/cppcontrib/knowhere/invlists/OnDiskInvertedLists.h
+@@ -87,6 +87,8 @@ struct OnDiskInvertedLists : ::faiss::InvertedLists, NormInvertedLists {
+     uint8_t* ptr;   // mmap base pointer
+     bool read_only; /// are inverted lists mapped read-only
+     bool with_norm = false;
++    // A borrowed serialized image is owned by the caller, not by munmap.
++    bool borrowed = false;
+ 
+     OnDiskInvertedLists(size_t nlist, size_t code_size, const char* filename);
+ 
+diff --git a/thirdparty/faiss/faiss/impl/zerocopy_io.cpp b/thirdparty/faiss/faiss/impl/zerocopy_io.cpp
+index a14e2d20..c747ca08 100644
+--- a/thirdparty/faiss/faiss/impl/zerocopy_io.cpp
++++ b/thirdparty/faiss/faiss/impl/zerocopy_io.cpp
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include <faiss/impl/zerocopy_io.h>
++#include <algorithm>
+ #include <cstring>
+ 
+ namespace faiss {
+@@ -16,27 +17,20 @@ ZeroCopyIOReader::ZeroCopyIOReader(const uint8_t* data, size_t size)
+ ZeroCopyIOReader::~ZeroCopyIOReader() {}
+ 
+ size_t ZeroCopyIOReader::get_data_view(void** ptr, size_t size, size_t nitems) {
++    *ptr = nullptr;
+     if (size == 0) {
+         return nitems;
+     }
+-
+-    size_t actual_size = size * nitems;
+-    if (rp_ + size * nitems > total_) {
+-        actual_size = total_ - rp_;
+-    }
+-
+-    size_t actual_nitems = (actual_size + size - 1) / size;
+-    if (actual_nitems == 0) {
++    if (rp_ > total_) {
+         return 0;
+     }
+-
+-    // get an address
+-    *ptr = (void*)(reinterpret_cast<const char*>(data_ + rp_));
+-
+-    // alter pos
+-    rp_ += size * actual_nitems;
+-
+-    return actual_nitems;
++    // Divide before multiplying, and never expose an incomplete element.
++    const size_t count = std::min(nitems, (total_ - rp_) / size);
++    if (data_ != nullptr) {
++        *ptr = const_cast<uint8_t*>(data_ + rp_);
++    }
++    rp_ += size * count;
++    return count;
+ }
+ 
+ void ZeroCopyIOReader::reset() {
+@@ -44,7 +38,7 @@ void ZeroCopyIOReader::reset() {
+ }
+ 
+ size_t ZeroCopyIOReader::operator()(void* ptr, size_t size, size_t nitems) {
+-    if (size * nitems == 0) {
++    if (size == 0 || nitems == 0) {
+         return 0;
+     }
+ 
+diff --git a/thirdparty/faiss/faiss/impl/zerocopy_io.h b/thirdparty/faiss/faiss/impl/zerocopy_io.h
+index 0d7fe356..2dbca988 100644
+--- a/thirdparty/faiss/faiss/impl/zerocopy_io.h
++++ b/thirdparty/faiss/faiss/impl/zerocopy_io.h
+@@ -18,6 +18,8 @@ struct ZeroCopyIOReader : public faiss::IOReader {
+     const uint8_t* data_;
+     size_t rp_ = 0;
+     size_t total_ = 0;
++    // IVF keeps its metadata in RAM and borrows only its inverted-list payload.
++    bool copy_vectors = false;
+ 
+     ZeroCopyIOReader(const uint8_t* data, size_t size);
+     ~ZeroCopyIOReader() override;
