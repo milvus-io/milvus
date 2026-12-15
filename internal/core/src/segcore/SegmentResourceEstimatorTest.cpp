@@ -560,6 +560,11 @@ TEST_F(SegmentResourceEstimatorTest, TextBuildSharesGroupPayloadOnly) {
                   estimate.profile.added_usage.memory_bytes);
         EXPECT_EQ(scanned.profile.private_overhead.memory_bytes,
                   tantivy::DEFAULT_OVERALL_MEMORY_BUDGET_IN_BYTES);
+        vortex.struct_offsets_to_build["items"].retained_vortex =
+            RetainedVortexSource{FieldId(101), 749, true};
+        EXPECT_EQ(EstimateFixtureDiff(request, target, vortex, layout)
+                      .profile.added_usage.disk_bytes,
+                  scanned.profile.added_usage.disk_bytes);
         diff.fields_to_fill_default.push_back(FieldId(102));
         LoadDiff defaults_only;
         defaults_only.fields_to_fill_default = diff.fields_to_fill_default;

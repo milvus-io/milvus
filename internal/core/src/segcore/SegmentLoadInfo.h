@@ -101,7 +101,11 @@ struct LoadDiffInputState {
     std::unordered_set<FieldId> stored_fields;
     std::unordered_map<FieldId, bool> proxy_mmap;
     std::unordered_map<FieldId, RetainedVortexSource> vortex_sources;
-    std::unordered_map<std::string, int64_t> struct_element_counts;
+    struct StructCounts {
+        int64_t rows;
+        int64_t elements;
+    };
+    std::unordered_map<std::string, StructCounts> struct_element_counts;
     std::vector<IndexKey> text_indexes;
 
     static LoadDiffInputState
@@ -114,6 +118,7 @@ struct StructOffsetBuild {
     std::optional<FieldId> source;
     // Present only for a retained proxy. Its backing predates the target layout.
     std::optional<bool> retained_source_mmap;
+    std::optional<RetainedVortexSource> retained_vortex{};
 };
 using StructOffsetBuilds = std::unordered_map<std::string, StructOffsetBuild>;
 using BinlogLoadPolicies = std::map<std::vector<FieldId>, FieldLoadPolicy>;

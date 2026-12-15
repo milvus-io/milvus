@@ -75,7 +75,9 @@ LoadDiffInputState::Capture(const PublishedSegmentState* snapshot) {
              snapshot->runtime->struct_to_element_offsets) {
             if (offsets) {
                 input.struct_element_counts.emplace(
-                    name, offsets->GetTotalElementCount());
+                    name,
+                    StructCounts{offsets->GetRowCount(),
+                                 offsets->GetTotalElementCount()});
             }
         }
         std::unordered_map<const VortexColumnGroup*, FieldId> vortex_groups;

@@ -2268,7 +2268,8 @@ TEST(test_chunk_segment, PlanStructOffsetsOncePerChangedParent) {
     schema->set_primary_field_id(pk);
     auto label =
         schema->AddDebugArrayField("items[label]", DataType::INT64, true);
-    schema->AddDebugArrayField("items[score]", DataType::INT32, true);
+    auto score =
+        schema->AddDebugArrayField("items[score]", DataType::INT32, true);
     auto segment = segcore::CreateSealedSegment(schema);
     auto* sealed =
         dynamic_cast<segcore::ChunkedSegmentSealedImpl*>(segment.get());
@@ -2290,7 +2291,7 @@ TEST(test_chunk_segment, PlanStructOffsetsOncePerChangedParent) {
         EXPECT_EQ(estimate.profile.private_overhead.memory_bytes, 0);
     };
     check(6 * sizeof(int32_t) + sizeof(uint64_t));
-    existing.struct_element_counts.emplace("items", 5);
+    existing.struct_element_counts["items"] = {5, 5};
     check(0);
     diff.loaded_column_fields.insert(label);
     check(6 * sizeof(int32_t) + sizeof(uint64_t));
@@ -2324,6 +2325,28 @@ TEST(test_chunk_segment, PlanStructOffsetsOncePerChangedParent) {
     EXPECT_EQ(segcore::EstimateLoadDiffResources(retained, warm, layout)
                   .profile.added_usage.memory_bytes,
               32);
+    existing.vortex_sources.emplace(
+        label, segcore::RetainedVortexSource{label, 987, true});
+    auto vortex =
+        sealed->TestPrepareLoadActions(retained, diff, schema, existing);
+    EXPECT_EQ(segcore::EstimateLoadDiffResources(retained, vortex, layout)
+                  .profile.added_usage.disk_bytes,
+              987);
+
+    diff.fields_to_fill_default.push_back(score);
+    diff.text_indexes_to_create[score] = {};
+    existing.struct_element_counts["items"] = {5, 12};
+    auto count = [&]() {
+        auto actions =
+            sealed->TestPrepareLoadActions(retained, diff, schema, existing);
+        return actions.text_indexes_to_create.at(score).default_elements;
+    };
+    EXPECT_EQ(count(), 12);
+    existing.struct_element_counts["items"].rows = 4;
+    EXPECT_FALSE(count().has_value());
+    existing.struct_element_counts["items"].rows = 5;
+    existing.stored_fields.clear();
+    EXPECT_FALSE(count().has_value());
 }
 
 TEST(test_chunk_segment, ReadStateLoadScopeReleasesStructOffsets) {

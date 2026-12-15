@@ -267,13 +267,15 @@ EstimateTextIndexActions(
             charged_sources.insert(&group);
         }
     }
-    std::unordered_set<FieldId> charged_vortex_groups;
     uint64_t retained_source_memory = 0;
     uint64_t writer_peak = 0;
     std::unordered_set<const proto::segcore::FieldBinlog*> charged[2];
     for (const auto& [id, build] : diff.text_indexes_to_create) {
         const auto& field = fields[id];
-        const auto docs = static_cast<uint64_t>(TextDocumentCount(field, rows));
+        const auto docs =
+            build.default_elements
+                ? Nonnegative(*build.default_elements)
+                : static_cast<uint64_t>(TextDocumentCount(field, rows));
         const bool defaulted = diff.default_field_policies.contains(id);
         const bool file_backed = build.enable_mmap;
         // The retained column may predate current mmap settings. Reserve its
@@ -281,15 +283,6 @@ EstimateTextIndexActions(
         const bool gather =
             build.reads_scalar_index && (diff.indexes_to_load.contains(id) ||
                                          diff.indexes_to_replace.contains(id));
-        // Vortex scans populate the published sparse file. Sibling text
-        // indexes share that file even when their destinations differ.
-        if (const auto& source = build.retained_vortex;
-            source && !defaulted &&
-            charged_vortex_groups.insert(source->group_key).second) {
-            auto& added = estimate.profile.added_usage;
-            auto& bytes = source->mmap ? added.disk_bytes : added.memory_bytes;
-            bytes = SaturatingAdd(bytes, source->file_bytes);
-        }
         const bool retained_source =
             !defaulted && !gather && !build.retained_vortex &&
             !build.retained_source_mmap && !planned_raw_heap.contains(id);
@@ -1914,6 +1907,26 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
                              &projection_sources,
                              defaults,
                              builds_text ? &planned_raw_heap : nullptr);
+    // Offset and text builds may scan siblings in the same sparse file.
+    std::unordered_set<FieldId> charged_vortex_groups;
+    auto charge_vortex = [&](const RetainedVortexSource& source) {
+        if (charged_vortex_groups.insert(source.group_key).second) {
+            auto& added = profile.profile.added_usage;
+            auto& bytes = source.mmap ? added.disk_bytes : added.memory_bytes;
+            bytes = SaturatingAdd(bytes, source.file_bytes);
+        }
+    };
+    for (const auto& [name, build] : diff.struct_offsets_to_build) {
+        if (build.retained_vortex) {
+            charge_vortex(*build.retained_vortex);
+        }
+    }
+    for (const auto& [id, build] : diff.text_indexes_to_create) {
+        if (build.retained_vortex &&
+            !diff.default_field_policies.contains(id)) {
+            charge_vortex(*build.retained_vortex);
+        }
+    }
     if (builds_pk && pk) {
         // V1 pins explicitly. Grouped storage can build during synchronous warmup.
         const auto type = (*fields)[*pk].get_data_type();

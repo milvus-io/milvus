@@ -8952,6 +8952,10 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
                 const auto it = existing.proxy_mmap.find(*build.source);
                 if (it != existing.proxy_mmap.end()) {
                     build.retained_source_mmap = it->second;
+                } else if (const auto vortex =
+                               existing.vortex_sources.find(*build.source);
+                           vortex != existing.vortex_sources.end()) {
+                    build.retained_vortex = vortex->second;
                 }
             }
         }
@@ -8993,10 +8997,23 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
             build != diff.text_indexes_to_create.end()) {
             const auto name =
                 GetStructNameForArrayField((*schema_snapshot)[field]);
-            if (name && !diff.struct_offsets_to_build.contains(*name)) {
-                if (auto it = existing.struct_element_counts.find(*name);
-                    it != existing.struct_element_counts.end()) {
-                    build->second.default_elements = it->second;
+            // Adding a child rebuilds the table, but a retained sibling
+            // still describes the same element domain for these rows.
+            if (name && !rebuild_all && existing.fields) {
+                const auto counts = existing.struct_element_counts.find(*name);
+                const auto offsets = diff.struct_offsets_to_build.find(*name);
+                if (counts != existing.struct_element_counts.end() &&
+                    counts->second.rows == segment_load_info.GetNumOfRows() &&
+                    offsets != diff.struct_offsets_to_build.end() &&
+                    offsets->second.source) {
+                    const auto source = *offsets->second.source;
+                    if (!projected.contains(source) &&
+                        existing.fields->has_field(source) &&
+                        GetStructNameForArrayField(
+                            (*existing.fields)[source]) == name) {
+                        build->second.default_elements =
+                            counts->second.elements;
+                    }
                 }
             }
         }
