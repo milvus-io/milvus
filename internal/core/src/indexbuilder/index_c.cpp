@@ -287,6 +287,13 @@ get_config(std::unique_ptr<milvus::proto::indexcgo::BuildIndexInfo>& info) {
     if (info->partition_key_isolation()) {
         config[PARTITION_KEY_ISOLATION_KEY] = info->partition_key_isolation();
     }
+    // Only the worker request can enable the gate.
+    config.erase(MIN_EFFECTIVE_ROWS_KEY);
+    const auto type = static_cast<DataType>(info->field_schema().data_type());
+    if (info->min_effective_rows() > 0 && info->field_schema().nullable() &&
+        IsOrdinaryVectorDataType(type)) {
+        config[MIN_EFFECTIVE_ROWS_KEY] = info->min_effective_rows();
+    }
     config[INDEX_NUM_ROWS_KEY] = info->num_rows();
     config[STORAGE_VERSION_KEY] = info->storage_version();
     if (info->storage_version() == STORAGE_V2 ||
