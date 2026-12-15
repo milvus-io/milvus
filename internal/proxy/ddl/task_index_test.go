@@ -38,6 +38,7 @@ import (
 	"github.com/milvus-io/milvus/internal/mocks"
 	"github.com/milvus-io/milvus/internal/util/indexparamcheck"
 	"github.com/milvus-io/milvus/pkg/v3/common"
+	"github.com/milvus-io/milvus/pkg/v3/proto/indexpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v3/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
@@ -2764,4 +2765,20 @@ func TestCreateIndexTask_PrimaryKeyIndex(t *testing.T) {
 		cit := newPrimaryKeyIndexTask(t, pk, &commonpb.KeyValuePair{Key: "foo", Value: "bar"})
 		assert.ErrorIs(t, cit.PreExecute(context.Background()), merr.ErrParameterInvalid)
 	})
+}
+
+func TestFieldIndexIDByFieldSkipsPKIndex(t *testing.T) {
+	infos := []*indexpb.IndexInfo{
+		{
+			FieldID:     100,
+			IndexID:     10,
+			IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: common.PrimaryKeyIndexType}},
+		},
+		{
+			FieldID:     101,
+			IndexID:     20,
+			IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: "HNSW"}},
+		},
+	}
+	assert.Equal(t, map[int64]int64{101: 20}, fieldIndexIDByField(infos))
 }

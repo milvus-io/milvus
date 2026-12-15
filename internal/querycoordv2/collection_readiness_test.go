@@ -730,6 +730,25 @@ func TestPrepareAutoLoadRequestWithoutVectorField(t *testing.T) {
 		require.Equal(t, map[int64]int64{101: 1000}, req.GetFieldIndexID())
 	})
 
+	t.Run("primary key index skipped", func(t *testing.T) {
+		coll := testDescribeCollection(100, nil)
+		coll.Schema.Fields = scalar
+		resp := &indexpb.DescribeIndexResponse{
+			Status: merr.Success(),
+			IndexInfos: []*indexpb.IndexInfo{
+				{
+					FieldID:     100,
+					IndexID:     999,
+					IndexParams: []*commonpb.KeyValuePair{{Key: common.IndexTypeKey, Value: common.PrimaryKeyIndexType}},
+				},
+				{FieldID: 101, IndexID: 1000},
+			},
+		}
+		req, err := newServer(resp).prepareAutoLoadRequest(context.Background(), coll)
+		require.NoError(t, err)
+		require.Equal(t, map[int64]int64{101: 1000}, req.GetFieldIndexID())
+	})
+
 	t.Run("vector field and no index", func(t *testing.T) {
 		coll := testDescribeCollection(100, nil)
 		coll.Schema.Fields = append(append([]*schemapb.FieldSchema{}, scalar...),
