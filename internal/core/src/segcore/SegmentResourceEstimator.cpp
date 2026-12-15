@@ -269,6 +269,7 @@ EstimateTextIndexActions(
     }
     uint64_t retained_source_memory = 0;
     uint64_t writer_peak = 0;
+    CLoadResourceUsage build_peak{};
     std::unordered_set<const proto::segcore::FieldBinlog*> charged[2];
     for (const auto& [id, build] : diff.text_indexes_to_create) {
         const auto& field = fields[id];
@@ -361,14 +362,23 @@ EstimateTextIndexActions(
                 SaturatingMultiply(std::min<uint64_t>(docs, batch),
                                    field.get_sizeof()));
         }
-        writer_peak = std::max(
-            writer_peak,
+        const auto scratch =
             SaturatingAdd(tantivy::DEFAULT_OVERALL_MEMORY_BUDGET_IN_BYTES,
-                          SaturatingAdd(null_offsets, gather_bytes)));
+                          SaturatingAdd(null_offsets, gather_bytes));
+        writer_peak = std::max(writer_peak, scratch);
+        // Local builds finish one at a time before their output is owned by
+        // a cache slot. Tiered admission must cover the active build's output.
+        build_peak.memory_bytes =
+            std::max(build_peak.memory_bytes,
+                     SaturatingAdd(scratch, cost.final_memory_cost));
+        build_peak.disk_bytes =
+            std::max(build_peak.disk_bytes, cost.final_disk_cost);
     }
 
-    estimate.non_evictable.memory_bytes =
-        SaturatingAdd(estimate.non_evictable.memory_bytes, writer_peak);
+    auto& fixed = estimate.non_evictable;
+    fixed.memory_bytes =
+        SaturatingAdd(fixed.memory_bytes, build_peak.memory_bytes);
+    fixed.disk_bytes = SaturatingAdd(fixed.disk_bytes, build_peak.disk_bytes);
     const auto scratch = SaturatingAdd(writer_peak, retained_source_memory);
     estimate.profile.private_overhead.memory_bytes =
         SaturatingAdd(estimate.profile.private_overhead.memory_bytes, scratch);

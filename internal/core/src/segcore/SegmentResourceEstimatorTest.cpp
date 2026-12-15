@@ -625,7 +625,16 @@ TEST_F(SegmentResourceEstimatorTest,
     constexpr auto scratch = tantivy::DEFAULT_OVERALL_MEMORY_BUDGET_IN_BYTES;
     constexpr auto payload = 1000u + 100u * sizeof(uint32_t);
     constexpr auto resident = 2 * (index::kScalarIndexFixedResidentBytes + 16u);
-    EXPECT_EQ(estimate.non_evictable.memory_bytes, scratch);
+    EXPECT_EQ(estimate.non_evictable.memory_bytes,
+              scratch + resident / 2 + payload);
+    EXPECT_EQ(estimate.non_evictable.disk_bytes, payload);
+    auto both_mapped = diff;
+    both_mapped.text_indexes_to_create.at(FieldId(102)).enable_mmap = true;
+    const auto sequential =
+        EstimateFixtureDiff(request, target, both_mapped, layout);
+    EXPECT_EQ(sequential.non_evictable.disk_bytes, payload);
+    EXPECT_EQ(sequential.profile.added_usage.disk_bytes, 2 * payload);
+    EXPECT_EQ(sequential.non_evictable.memory_bytes, scratch + resident / 2);
     EXPECT_EQ(estimate.profile.added_usage.memory_bytes, resident + payload);
     EXPECT_EQ(estimate.profile.private_overhead.memory_bytes, scratch + 2000);
     EXPECT_EQ(PrivatePeak(estimate.profile).disk_bytes, payload);
