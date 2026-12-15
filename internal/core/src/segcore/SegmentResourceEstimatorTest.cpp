@@ -2453,11 +2453,25 @@ TEST_F(SegmentResourceEstimatorTest, ExternalVortexKeepsMetadataWithoutWarmup) {
                   .non_evictable.memory_bytes,
               cold.non_evictable.memory_bytes + 32768 - 8192);
     file.Set<uint64_t>(milvus_storage::api::kPropertyFooterSize, 8192);
-    diff.column_groups_to_lazyload.front().defer_payload = false;
+    auto& action = diff.column_groups_to_lazyload.front();
+    action.policy.fields.enable_mmap = true;
+    EXPECT_EQ(EstimateLoadDiffResources(target, diff, layout)
+                  .profile.added_usage.disk_bytes,
+              0);
+    action.defer_payload = false;
+    const auto mapped = EstimateLoadDiffResources(target, diff, layout);
+    EXPECT_EQ(mapped.profile.added_usage.disk_bytes, 32768);
+    EXPECT_EQ(mapped.profile.added_usage.memory_bytes,
+              cold.profile.added_usage.memory_bytes);
+    action.policy.fields.enable_mmap = false;
     const auto eager = EstimateLoadDiffResources(target, diff, layout);
     EXPECT_EQ(eager.non_evictable.memory_bytes,
               cold.non_evictable.memory_bytes);
     EXPECT_EQ(eager.profile.added_usage.memory_bytes,
+              cold.profile.added_usage.memory_bytes + 32768);
+    file.Set<uint64_t>(milvus_storage::api::kPropertyFileSize, 512);
+    EXPECT_EQ(EstimateLoadDiffResources(target, diff, layout)
+                  .profile.added_usage.memory_bytes,
               cold.profile.added_usage.memory_bytes + 1000);
 }
 

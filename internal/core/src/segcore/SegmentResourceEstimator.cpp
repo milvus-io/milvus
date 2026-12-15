@@ -561,7 +561,7 @@ struct VortexFiles {
 };
 
 // Opening Vortex footers and constructing planners precede payload warmup.
-// External collections use the same metadata but size the payload by sampling.
+// External samples may understate the physical backing of warmed files.
 std::optional<VortexFiles>
 EstimateVortexFiles(const SegmentLoadInfo& target,
                     const LoadDiff& diff,
@@ -711,6 +711,7 @@ struct EstimateOptions {
     bool external_heap{false};
     bool external_mmap{false};
     bool defer_external_payload{false};
+    CLoadResourceUsage external_vortex_floor{};
     uint64_t projection_rows{0};
     std::unordered_map<FieldId, bool> retained_source_mmap{};
 };
@@ -845,6 +846,7 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
     uint64_t default_scratch = 0;
     uint64_t eager_scratch = 0;
     uint64_t external_bytes = 0;
+    CLoadResourceUsage external_resident{};
     for (int i = 0; i < input.fields_size(); ++i) {
         const auto& group = input.fields(i);
         uint64_t bytes = 0;
@@ -1069,6 +1071,14 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
         }
         if (external) {
             external_bytes = SaturatingAdd(external_bytes, bytes);
+            if (heap) {
+                external_resident.memory_bytes =
+                    SaturatingAdd(external_resident.memory_bytes, resident);
+            }
+            if (disk) {
+                external_resident.disk_bytes = SaturatingAdd(
+                    external_resident.disk_bytes, persistent_bytes);
+            }
             continue;
         }
         if (bytes == 0) {
@@ -1157,6 +1167,24 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
     if (!profile) {
         return usage;
     }
+    // The sample covers the entire external payload. Only add the gap
+    // for each backing, without offsetting it against indexes or defaults.
+    const auto& floor = options.external_vortex_floor;
+    auto apply_floor =
+        [](uint64_t known, uint64_t sampled, uint64_t& added, uint64_t& peak) {
+            if (known > sampled) {
+                added = SaturatingAdd(added, known - sampled);
+                peak = SaturatingAdd(peak, known - sampled);
+            }
+        };
+    apply_floor(floor.memory_bytes,
+                external_resident.memory_bytes,
+                usage.final_memory_bytes,
+                result.max_memory_bytes);
+    apply_floor(floor.disk_bytes,
+                external_resident.disk_bytes,
+                usage.final_disk_bytes,
+                result.max_disk_bytes);
     estimate->non_evictable.memory_bytes =
         SaturatingAdd(estimate->non_evictable.memory_bytes, eager_scratch);
     const auto private_memory =
@@ -1167,7 +1195,8 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
         private_memory - usage.final_memory_bytes,
         result.max_disk_bytes - usage.final_disk_bytes};
     // Keep the text-source fallback when no external sample was charged.
-    if (planned_raw_heap && input.external_collection() && !external_bytes) {
+    if (planned_raw_heap && input.external_collection() && !external_bytes &&
+        !floor.memory_bytes && !floor.disk_bytes) {
         planned_raw_heap->clear();
     }
     // The sample is the unexpanded payload, even for mmap and string groups.
@@ -1458,11 +1487,20 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
     uint64_t proxy_bytes = 0;
     diff.ForEachColumnGroup([&](const auto& action) {
         if (diff.load_external_manifest) {
-            EstimateVortexFiles(target,
-                                diff,
-                                action.group_id,
-                                action.field_ids.size(),
-                                proxy_bytes);
+            // PrepareExternalColumnGroups emits one action per physical
+            // Vortex group, even for mixed warmup policies.
+            const auto files = EstimateVortexFiles(target,
+                                                   diff,
+                                                   action.group_id,
+                                                   action.field_ids.size(),
+                                                   proxy_bytes);
+            if (files && !action.defer_payload) {
+                auto& floor = estimate_options.external_vortex_floor;
+                auto& bytes = action.policy.fields.enable_mmap
+                                  ? floor.disk_bytes
+                                  : floor.memory_bytes;
+                bytes = SaturatingAdd(bytes, files->bytes);
+            }
         }
         if (action.policy.lazy_materialization) {
             // shortcut: refine the per-projection allowance with measured allocations.
