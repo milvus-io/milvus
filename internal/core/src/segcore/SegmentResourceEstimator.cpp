@@ -45,7 +45,10 @@
 #include "common/protobuf_utils.h"
 #include "index/LoadResource.h"
 #include "index/Meta.h"
+#include "milvus-storage/column_groups.h"
 #include "mmap/ChunkedColumnGroup.h"
+#include "mmap/VortexColumn.h"
+#include "mmap/VortexColumnGroup.h"
 #include "segcore/TextColumnCache.h"
 #include "segcore/memory_planner.h"
 #include "segcore/storagev1translator/DefaultValueChunkTranslator.h"
@@ -571,7 +574,13 @@ EstimateIndexResourcesFromLoadInfo(const proto::cgo::LoadIndexInfo& info) {
 
 // Borrow descriptor identities for this estimate only; each entry describes
 // one physical projection, whose reader scratch must still be charged in full.
+struct VortexFiles {
+    uint64_t bytes = 0;
+    bool complete = false;
+};
+
 struct Projection {
+    std::optional<VortexFiles> vortex_files;
     std::vector<const proto::segcore::FieldBinlog*> descriptors;
     // Reuse membership collected during field-keyed fallback for both charges.
     std::unordered_set<int64_t> fields;
@@ -877,9 +886,16 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
                             factor > 1 && std::isfinite(factor);
         uint64_t persistent_bytes = bytes;
         uint64_t resident = expand ? ExpandBytes(bytes, factor) : bytes;
+        bool vortex = false;
         if (projection_sources && !external && !unknown_group_fields) {
             const auto found = projection_sources->find(&group);
-            if (found != projection_sources->end()) {
+            if (found != projection_sources->end() &&
+                found->second.vortex_files) {
+                vortex = true;
+                const auto& files = *found->second.vortex_files;
+                persistent_bytes = resident =
+                    files.complete ? files.bytes : std::max(files.bytes, bytes);
+            } else if (found != projection_sources->end()) {
                 persistent_bytes = resident = 0;
                 for (const auto* source : found->second.descriptors) {
                     auto& descriptor =
@@ -934,6 +950,10 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
         if (heap) {
             result.max_memory_bytes =
                 SaturatingAdd(result.max_memory_bytes, resident);
+        }
+        if (vortex) {
+            // LoadVortexColumnGroup bypasses Arrow decoding and chunk writers.
+            continue;
         }
         if (i >= reader_count) {
             // DefaultValueChunkTranslator builds one local Arrow cell at a
@@ -1413,6 +1433,34 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
             }
         }
         Projection projection;
+        if (group_id &&
+            static_cast<size_t>(*group_id) < diff.column_group_formats.size() &&
+            diff.column_group_formats[*group_id] ==
+                VortexColumnGroupLocalFormat::Vortex) {
+            proxy_bytes = SaturatingAdd(
+                proxy_bytes,
+                SaturatingAdd(
+                    sizeof(VortexColumnGroup),
+                    SaturatingMultiply(ids.size(), sizeof(VortexColumn))));
+            auto& physical = projection.vortex_files.emplace();
+            const auto groups = target.GetCachedColumnGroups();
+            if (groups && static_cast<size_t>(*group_id) < groups->size()) {
+                const auto& files = groups->at(*group_id)->files;
+                physical.complete = !files.empty();
+                for (const auto& file : files) {
+                    const auto size = file.Get<uint64_t>(
+                        milvus_storage::api::kPropertyFileSize, 0);
+                    physical.complete &= size != 0;
+                    physical.bytes = SaturatingAdd(physical.bytes, size);
+                    const auto footer = file.Get<uint64_t>(
+                        milvus_storage::api::kPropertyFooterSize, 0);
+                    proxy_bytes = SaturatingAdd(
+                        proxy_bytes,
+                        SaturatingAdd(sizeof(VortexColumnGroup::FileState),
+                                      footer));
+                }
+            }
+        }
         auto& descriptors = projection.descriptors;
         if (source) {
             source = &sized_descriptor(*source);
@@ -1472,7 +1520,8 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
                     descriptors.push_back(&it->second);
                     append_sizes(fallback, it->second);
                 }
-            } else if (covered.empty() && !supplied.empty()) {
+            } else if (covered.empty() && !supplied.empty() &&
+                       !projection.vortex_files) {
                 unknown_group_fields.insert(
                     unknown_group_fields.end(), ids.begin(), ids.end());
                 bool has_setting = false;
@@ -1510,7 +1559,7 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
         } else {
             group->Swap(&fallback);
         }
-        if (!descriptors.empty()) {
+        if (!descriptors.empty() || projection.vortex_files) {
             projection_sources.emplace(group, std::move(projection));
         }
         group->set_fieldid(group_id ? *group_id : ids.front().get());
