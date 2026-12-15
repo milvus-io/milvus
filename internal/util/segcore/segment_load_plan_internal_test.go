@@ -143,17 +143,20 @@ func TestPreparedPlanNativeResourceProfile(t *testing.T) {
 	segment, err := CreateCSegment(&CreateCSegmentRequest{Collection: collection, SegmentID: 100, SegmentType: SegmentTypeSealed, LoadInfo: info})
 	require.NoError(t, err)
 	defer segment.Release()
+	const pkIndex = 1024                         // PkIndexTranslator minimum per slot.
+	const pkScratch = 10 * 8                     // all_pks during INT64 construction.
+	const v1Peak = 80 + pkIndex + 80 + pkScratch // column, slot and both temporary buffers.
 	for _, tiered := range []string{"false", "true"} {
 		require.NoError(t, params.Save(key, tiered))
 		plan, err := PrepareSegmentLoadPlan(context.Background(), segment)
 		require.NoError(t, err)
 		require.False(t, plan.HasIndexLoads)
-		require.Equal(t, loadresource.LoadResource{MemorySize: 80}, plan.AddedUsage, "V1 read buffers are private overhead even when tiered eviction is enabled")
+		require.Equal(t, loadresource.LoadResource{MemorySize: 80 + pkIndex}, plan.AddedUsage)
 		require.Zero(t, plan.SharedOverhead)
 		if tiered == "false" {
-			require.EqualValues(t, 160, plan.NativeLoading.MemoryBytes)
+			require.EqualValues(t, v1Peak, plan.NativeLoading.MemoryBytes)
 		} else {
-			require.Zero(t, plan.NativeLoading.MemoryBytes)
+			require.EqualValues(t, pkScratch, plan.NativeLoading.MemoryBytes)
 		}
 		plan.Close()
 	}
@@ -212,7 +215,7 @@ func TestPreparedPlanNativeResourceProfile(t *testing.T) {
 		require.NoError(t, err)
 		defer plan.Close()
 		require.NoError(t, params.Save(key, "true"))
-		require.EqualValues(t, 160, plan.NativeLoading.MemoryBytes)
+		require.EqualValues(t, v1Peak, plan.NativeLoading.MemoryBytes)
 	})
 	info.IndexInfos = []*querypb.FieldIndexInfo{{
 		FieldID: 100, IndexID: 1, BuildID: 1, NumRows: 10, IndexSize: 80,
@@ -291,8 +294,8 @@ func TestPreparedReadStatePlanUsesCollectionScope(t *testing.T) {
 	plan, err := PrepareReadStateLoadPlan(context.Background(), segment, &ReopenRequest{Collection: collection, LoadInfo: info, LoadFields: []int64{100, 101}, FieldHints: []int64{100, 101}})
 	require.NoError(t, err)
 	defer plan.Close()
-	require.EqualValues(t, 160, plan.AddedUsage.MemorySize)
-	require.EqualValues(t, 320, plan.NativeLoading.MemoryBytes, "the plan must exclude field 102 even though its binlogs are supplied")
+	require.EqualValues(t, 160+1024, plan.AddedUsage.MemorySize)
+	require.EqualValues(t, 320+1024+10*8, plan.NativeLoading.MemoryBytes, "the plan must exclude field 102 even though its binlogs are supplied")
 }
 
 func TestPreparedIndexEncryptionConversion(t *testing.T) {
