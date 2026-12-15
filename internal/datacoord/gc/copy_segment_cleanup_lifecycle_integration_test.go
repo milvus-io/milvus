@@ -84,8 +84,8 @@ func TestRejectedCopyCleanupWaitsForOrdinaryGC(t *testing.T) {
 			patch.UnPatch()
 			require.Equal(t, datapb.CopySegmentTaskState_CopySegmentTaskFailed, task.GetState())
 			require.Equal(t, commonpb.SegmentState_Flushed, m.GetSegment(ctx, 2001).GetState())
-			require.False(t, m.GetSegment(ctx, 2001).GetIsImporting())
-			// This is the same visible-segment shape selected by GenSnapshot.
+			require.True(t, m.GetSegment(ctx, 2001).GetIsImporting())
+			// CreatesCollection=true restore keeps the target importing until job-level publication.
 			handler := &copyCleanupLoadedHandler{MockHandler: meta.NewMockHandler()}
 			gc := NewGarbageCollector(m, handler, GcOption{StreamingNodeCatalog: checkpointCatalog, Cli: m.ChunkManager, IndexMeta: dm.IndexMeta, AnalyzeMeta: dm.AnalyzeMeta, SnapshotMeta: dm.SnapshotMeta})
 			defer gc.Option.RemoveObjectPool.Release()

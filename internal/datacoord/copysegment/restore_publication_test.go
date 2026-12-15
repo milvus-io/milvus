@@ -197,7 +197,7 @@ func TestSnapshotRestoreLatencyMetrics_AfterReload(t *testing.T) {
 	require.NoError(t, err)
 	before := &dto.Metric{}
 	require.NoError(t, metrics.CopySegmentJobLatency.Write(before))
-	checker := &Checker{Ctx: ctx, CopyMeta: recovered, Meta: mt}
+	checker := &Checker{Ctx: ctx, CopyMeta: recovered, Meta: mt, CollectionRestorer: noopCollectionRestorer{}}
 	checker.publishRestoredCollection(recovered.GetJob(ctx, 100), 10)
 	completed := recovered.GetJob(ctx, 100)
 	require.Equal(t, datapb.CopySegmentJobState_CopySegmentJobCompleted, completed.GetState())
@@ -225,7 +225,7 @@ func TestSnapshotRestoreLatencyMetrics_InvalidStartTime(t *testing.T) {
 			require.NoError(t, copies.AddJob(ctx, job))
 			before := &dto.Metric{}
 			require.NoError(t, metrics.CopySegmentJobLatency.Write(before))
-			checker := &Checker{Ctx: ctx, CopyMeta: copies, Meta: mt}
+			checker := &Checker{Ctx: ctx, CopyMeta: copies, Meta: mt, CollectionRestorer: noopCollectionRestorer{}}
 			checker.publishRestoredCollection(job, 10)
 			after := &dto.Metric{}
 			require.NoError(t, metrics.CopySegmentJobLatency.Write(after))

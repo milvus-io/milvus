@@ -91,6 +91,7 @@ func (s *CopySegmentInspectorSuite) SetupTest() {
 		s.meta,
 		s.copyMeta,
 		s.scheduler,
+		nil,
 	).(*Inspector)
 }
 
@@ -109,9 +110,10 @@ func (s *CopySegmentInspectorSuite) TestReloadFromMeta_NoPendingTasks() {
 	// Create a job
 	job := &Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
-			JobId:        s.jobID,
-			CollectionId: s.collectionID,
-			State:        datapb.CopySegmentJobState_CopySegmentJobExecuting,
+			JobId:             s.jobID,
+			CollectionId:      s.collectionID,
+			State:             datapb.CopySegmentJobState_CopySegmentJobExecuting,
+			CreatesCollection: true,
 		},
 		Tr: timerecord.NewTimeRecorder("test job"),
 	}
@@ -144,9 +146,10 @@ func (s *CopySegmentInspectorSuite) TestReloadFromMeta_WithInProgressTasks() {
 	// Create a job
 	job := &Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
-			JobId:        s.jobID,
-			CollectionId: s.collectionID,
-			State:        datapb.CopySegmentJobState_CopySegmentJobExecuting,
+			JobId:             s.jobID,
+			CollectionId:      s.collectionID,
+			State:             datapb.CopySegmentJobState_CopySegmentJobExecuting,
+			CreatesCollection: true,
 		},
 		Tr: timerecord.NewTimeRecorder("test job"),
 	}
@@ -199,9 +202,10 @@ func (s *CopySegmentInspectorSuite) TestProcessPending() {
 	// Create a job
 	job := &Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
-			JobId:        s.jobID,
-			CollectionId: s.collectionID,
-			State:        datapb.CopySegmentJobState_CopySegmentJobExecuting,
+			JobId:             s.jobID,
+			CollectionId:      s.collectionID,
+			State:             datapb.CopySegmentJobState_CopySegmentJobExecuting,
+			CreatesCollection: true,
 		},
 		Tr: timerecord.NewTimeRecorder("test job"),
 	}
@@ -263,9 +267,10 @@ func (s *CopySegmentInspectorSuite) TestProcessFailed_DropTargetSegments() {
 	// Create a job
 	job := &Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
-			JobId:        s.jobID,
-			CollectionId: s.collectionID,
-			State:        datapb.CopySegmentJobState_CopySegmentJobFailed,
+			JobId:             s.jobID,
+			CollectionId:      s.collectionID,
+			State:             datapb.CopySegmentJobState_CopySegmentJobFailed,
+			CreatesCollection: true,
 		},
 		Tr: timerecord.NewTimeRecorder("test job"),
 	}
@@ -312,9 +317,10 @@ func (s *CopySegmentInspectorSuite) TestProcessFailed_NoTargetSegment() {
 	// Create a job
 	job := &Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
-			JobId:        s.jobID,
-			CollectionId: s.collectionID,
-			State:        datapb.CopySegmentJobState_CopySegmentJobFailed,
+			JobId:             s.jobID,
+			CollectionId:      s.collectionID,
+			State:             datapb.CopySegmentJobState_CopySegmentJobFailed,
+			CreatesCollection: true,
 		},
 		Tr: timerecord.NewTimeRecorder("test job"),
 	}
@@ -369,9 +375,10 @@ func (s *CopySegmentInspectorSuite) TestInspect_ProcessPendingAndFailedTasks() {
 	// Create a job
 	job := &Job{
 		CopySegmentJob: &datapb.CopySegmentJob{
-			JobId:        s.jobID,
-			CollectionId: s.collectionID,
-			State:        datapb.CopySegmentJobState_CopySegmentJobExecuting,
+			JobId:             s.jobID,
+			CollectionId:      s.collectionID,
+			State:             datapb.CopySegmentJobState_CopySegmentJobExecuting,
+			CreatesCollection: true,
 		},
 		Tr: timerecord.NewTimeRecorder("test job"),
 	}

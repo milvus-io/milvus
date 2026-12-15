@@ -182,6 +182,21 @@ func (j *Job) Clone() CopySegmentJob {
 	}
 }
 
+const legacyUpgradeCopyJobFailReason = "legacy copy segment job from pre-master upgrade is unsupported; drop the incomplete target collection or retry restore snapshot with a new collection name"
+
+// isLegacyUpgradeCopyJob reports whether job was persisted by a pre-master
+// release (CreatesCollection=false), which lacks TransformStartAfterTimetick
+// and atomic collection publication semantics.
+func isLegacyUpgradeCopyJob(job CopySegmentJob) bool {
+	if job == nil {
+		return false
+	}
+	if j, ok := job.(*Job); ok {
+		return !j.GetCreatesCollection()
+	}
+	return false
+}
+
 // allRestoreSegmentsCopied proves coverage from durable task records, including
 // empty snapshots. Counting only existing tasks could accept a partial dispatch.
 func allRestoreSegmentsCopied(job CopySegmentJob, tasks []CopySegmentTask) bool {

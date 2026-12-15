@@ -150,3 +150,40 @@ func TestRestoreL0DerivesEmptyTargetSet(t *testing.T) {
 	require.Equal(t, commonpb.SegmentState_Dropped, m.GetSegment(ctx, 1).GetState())
 	require.True(t, m.GetSegment(ctx, 1).GetCompacted())
 }
+
+type staticActiveCopyCollections struct {
+	collectionIDs []int64
+}
+
+func (s staticActiveCopyCollections) ActiveCopyCollectionIDs() []int64 {
+	return s.collectionIDs
+}
+
+func TestActiveCopyJobExcludesL0WhenSegmentChangeDisabled(t *testing.T) {
+	paramtable.Init()
+	orig := paramtable.Get().DataCoordCfg.SegmentChangeEnabled.GetValue()
+	paramtable.Get().Save(paramtable.Get().DataCoordCfg.SegmentChangeEnabled.Key, "false")
+	defer paramtable.Get().Save(paramtable.Get().DataCoordCfg.SegmentChangeEnabled.Key, orig)
+
+	ctx := t.Context()
+	m, err := meta.NewMemoryMeta(t)
+	require.NoError(t, err)
+	m.AddCollection(&meta.CollectionInfo{
+		ID:            200,
+		VChannelNames: []string{"ch-legacy-copy"},
+	})
+	require.NoError(t, m.AddSegment(ctx, meta.NewSegmentInfo(&datapb.SegmentInfo{
+		ID:            10,
+		CollectionID:  200,
+		PartitionID:   1,
+		InsertChannel: "ch-legacy-copy",
+		Level:         datapb.SegmentLevel_L0,
+		State:         commonpb.SegmentState_Flushed,
+	})))
+
+	inspector := NewCompactionInspector(m, nil, nil, nil, nil, nil, nil, nil, nil, dctask.NewGlobalTaskScheduler(ctx, nil), nil, nil)
+	inspector.SetCopySegmentMeta(staticActiveCopyCollections{collectionIDs: []int64{200}})
+
+	excluded := inspector.L0ExclusionsForTest()
+	require.True(t, excluded.Contain("ch-legacy-copy"), "active copy job must exclude its channels from L0 compaction even when SegmentChangeEnabled=false")
+}
