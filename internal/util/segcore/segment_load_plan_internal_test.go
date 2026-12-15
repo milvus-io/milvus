@@ -190,9 +190,9 @@ func TestPreparedPlanNativeResourceProfile(t *testing.T) {
 			plan, err := PrepareSegmentLoadPlan(t.Context(), v2Segment)
 			require.NoError(t, err)
 			plan.Close()
-			require.Equal(t, loadresource.LoadResource{MemorySize: 80}, plan.AddedUsage)
+			require.Equal(t, loadresource.LoadResource{MemorySize: 80 + pkIndex}, plan.AddedUsage)
 			if tiered == "false" {
-				require.EqualValues(t, 80, plan.NativeLoading.MemoryBytes)
+				require.EqualValues(t, 80+pkIndex+pkScratch, plan.NativeLoading.MemoryBytes)
 				require.Equal(t, loadresource.LoadResource{MemorySize: 80}, plan.SharedOverhead)
 				limit, err := loadresource.GetSharedLoadOverheadLimit()
 				require.NoError(t, err)
@@ -200,7 +200,7 @@ func TestPreparedPlanNativeResourceProfile(t *testing.T) {
 				require.Zero(t, limit.DiskSize)
 			} else {
 				require.Zero(t, plan.SharedOverhead)
-				require.Zero(t, plan.NativeLoading.MemoryBytes)
+				require.EqualValues(t, pkScratch, plan.NativeLoading.MemoryBytes)
 			}
 		}
 	})
