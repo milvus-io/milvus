@@ -86,8 +86,11 @@ func TestSTLSortBlockParams(t *testing.T) {
 	checker := newSTLSORTChecker()
 	hybrid := newHYBRIDChecker()
 	for _, params := range []map[string]string{
-		{}, {SortBlockStrategyKey: "size"}, {SortBlockStrategyKey: "rows"},
-		{SortBlockRowsKey: "1024"}, {SortBlockBytesKey: "8388608"},
+		{},
+		{SortBlockStrategyKey: "size"},
+		{SortBlockStrategyKey: "rows"},
+		{SortBlockRowsKey: "1024"},
+		{SortBlockBytesKey: "8388608"},
 		{SortBlockStrategyKey: "rows", SortBlockRowsKey: "4096"},
 		{SortBlockStrategyKey: "size", SortBlockBytesKey: "65536"},
 	} {
@@ -96,13 +99,17 @@ func TestSTLSortBlockParams(t *testing.T) {
 		assert.NoError(t, hybrid.CheckTrain(schemapb.DataType_Int64, schemapb.DataType_None, params), params)
 	}
 	for _, params := range []map[string]string{
-		{SortBlockStrategyKey: ""}, {SortBlockStrategyKey: "auto"},
+		{SortBlockStrategyKey: ""},
+		{SortBlockStrategyKey: "auto"},
 		{SortBlockStrategyKey: "size", SortBlockRowsKey: "1024"},
 		{SortBlockStrategyKey: "rows", SortBlockBytesKey: "65536"},
 		{SortBlockRowsKey: "1024", SortBlockBytesKey: "65536"},
-		{SortBlockRowsKey: "1023"}, {SortBlockBytesKey: "65535"},
-		{SortBlockRowsKey: "0"}, {SortBlockBytesKey: "-1"},
-		{SortBlockRowsKey: "2147483648"}, {SortBlockBytesKey: "8MB"},
+		{SortBlockRowsKey: "1023"},
+		{SortBlockBytesKey: "65535"},
+		{SortBlockRowsKey: "0"},
+		{SortBlockBytesKey: "-1"},
+		{SortBlockRowsKey: "2147483648"},
+		{SortBlockBytesKey: "8MB"},
 	} {
 		assert.Error(t, checker.CheckTrain(schemapb.DataType_Int64, schemapb.DataType_None, params), params)
 		params["bitmap_cardinality_limit"] = "100"
