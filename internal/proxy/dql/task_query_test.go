@@ -160,13 +160,13 @@ func TestQueryTaskPreExecuteUsesStrongVisibility(t *testing.T) {
 				},
 			}
 			require.NoError(t, task.OnEnqueue())
-			require.True(t, task.CanSkipAllocTimestamp())
+			require.False(t, task.CanSkipAllocTimestamp())
 			task.SetTs(schedulerTS)
 
 			require.NoError(t, task.PreExecute(ctx))
 			require.Equal(t, commonpb.ConsistencyLevel_Strong, task.GetConsistencyLevel())
 			require.Equal(t, tsoutil.ComposeTSByTime(tc.guaranteeTime), task.GetGuaranteeTimestamp())
-			// StreamingNode selects Strong MVCC. TTL uses the scheduler clock
+			// StreamingNode selects Strong MVCC. TTL uses the cluster clock
 			// and the schema fence during preprocessing.
 			require.Zero(t, task.GetMvccTimestamp())
 			require.Equal(t, uint64(tc.guaranteeTime.UnixMilli()*1000), task.GetEntityTtlPhysicalTime())
@@ -1995,7 +1995,78 @@ func TestQueryTask_IDs2Expr(t *testing.T) {
 	assert.Equal(t, expectStrExpr, strExpr)
 }
 
+func testDQLTimestampWithTTL(t *testing.T, canSkip func(Cache, commonpb.ConsistencyLevel, bool, uint64) bool) {
+	t.Helper()
+	const (
+		strong  = commonpb.ConsistencyLevel_Strong
+		bounded = commonpb.ConsistencyLevel_Bounded
+	)
+	for _, tc := range []struct {
+		name                string
+		level, defaultLevel commonpb.ConsistencyLevel
+		useDefault          bool
+		ttl, guarantee      uint64
+		key, value          string
+		idErr, infoErr      error
+		skip, noLookup      bool
+	}{
+		{name: "strong without TTL", level: strong, skip: true},
+		{name: "strong collection TTL", level: strong, ttl: 1},
+		{name: "strong schema TTL", level: strong, key: common.CollectionTTLConfigKey, value: "3600"},
+		{name: "strong entity TTL", level: strong, key: common.CollectionTTLFieldKey, value: "expires_at"},
+		{name: "empty entity TTL", level: strong, key: common.CollectionTTLFieldKey, skip: true},
+		{name: "explicit timestamp", level: strong, ttl: 1, guarantee: 123, skip: true, noLookup: true},
+		{name: "bounded with TTL", level: bounded, ttl: 1, skip: true, noLookup: true},
+		{name: "eventually with TTL", level: commonpb.ConsistencyLevel_Eventually, ttl: 1, skip: true, noLookup: true},
+		{name: "default strong with TTL", useDefault: true, level: bounded, defaultLevel: strong, ttl: 1},
+		{name: "default bounded with TTL", useDefault: true, level: strong, defaultLevel: bounded, ttl: 1, skip: true},
+		{name: "missing collection ID", idErr: merr.ErrCollectionNotFound, ttl: 1, skip: true},
+		{name: "missing collection info", infoErr: merr.ErrCollectionNotFound, ttl: 1, skip: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			schema := createTestSchema()
+			if tc.key != "" {
+				schema.Properties = []*commonpb.KeyValuePair{{Key: tc.key, Value: tc.value}}
+			}
+			info := &collectionInfo{Schema: schema, CollectionTTL: tc.ttl, ConsistencyLevel: tc.defaultLevel}
+			idLookup := mockTest(t, (*metacache.MetaCache).GetCollectionID, int64(100), tc.idErr)
+			infoLookup := mockTest(t, (*metacache.MetaCache).GetCollectionInfo, info, tc.infoErr)
+			require.Equal(t, tc.skip, canSkip(newTestCache(), tc.level, tc.useDefault, tc.guarantee))
+			if tc.noLookup {
+				require.Zero(t, idLookup.Times())
+				require.Zero(t, infoLookup.Times())
+			}
+		})
+	}
+}
+
+func TestQueryTaskRequerySkipsTimestampWithTTL(t *testing.T) {
+	idLookup := mockTest(t, (*metacache.MetaCache).GetCollectionID, int64(100), nil)
+	mockTest(t, (*metacache.MetaCache).GetCollectionInfo, &collectionInfo{CollectionTTL: 1}, nil)
+	task := &QueryTask{
+		baseTask: baseTask{MetaCache: newTestCache()},
+		request:  &milvuspb.QueryRequest{ConsistencyLevel: commonpb.ConsistencyLevel_Strong},
+		reQuery:  true,
+	}
+	require.True(t, task.CanSkipAllocTimestamp())
+	require.Zero(t, idLookup.Times())
+}
+
 func TestQueryTask_CanSkipAllocTimestamp(t *testing.T) {
+	testDQLTimestampWithTTL(t, func(cache Cache, level commonpb.ConsistencyLevel, useDefault bool, guarantee uint64) bool {
+		task := &QueryTask{
+			baseTask: baseTask{MetaCache: cache},
+			request: &milvuspb.QueryRequest{
+				DbName:                "db",
+				CollectionName:        "collection",
+				ConsistencyLevel:      level,
+				UseDefaultConsistency: useDefault,
+				GuaranteeTimestamp:    guarantee,
+			},
+		}
+		return task.CanSkipAllocTimestamp()
+	})
+
 	task := &QueryTask{}
 	require.True(t, task.CanSkipAllocTimestamp(), "nil request")
 
@@ -2021,7 +2092,7 @@ func TestQueryTask_CanSkipAllocTimestamp(t *testing.T) {
 		})
 	}
 
-	// Resolving the collection default should not require a cache lookup at enqueue.
+	// A missing cache cannot establish that the collection needs a TTL cutoff.
 	req := &milvuspb.QueryRequest{UseDefaultConsistency: true}
 	task.request = req
 	require.True(t, task.CanSkipAllocTimestamp())

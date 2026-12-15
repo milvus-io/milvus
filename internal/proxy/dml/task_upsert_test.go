@@ -1573,6 +1573,8 @@ func TestPartialUpdateAppendPacksMessagesAndAttachesCASMetadata(t *testing.T) {
 }
 
 func TestPartialUpdateRetriesAfterCASConflict(t *testing.T) {
+	mockTest(t, (*metacache.MetaCache).GetCollectionID, int64(1001), nil)
+	mockTest(t, (*metacache.MetaCache).GetCollectionInfo, &collectionInfo{Schema: createTestSchema()}, nil)
 	readSchema := mockey.Mock((*UpsertTask).upsertReadSchema).To(func(task *UpsertTask, _ context.Context, _ []string) (*metacache.SchemaInfo, error) {
 		return task.schema, nil
 	}).Build()
@@ -2253,6 +2255,8 @@ func TestRetrieveByPKs_Success(t *testing.T) {
 }
 
 func TestRetrieveByPKsUsesStrongQueryForFullAutoID(t *testing.T) {
+	mockTest(t, (*metacache.MetaCache).GetCollectionID, int64(1001), nil)
+	mockTest(t, (*metacache.MetaCache).GetCollectionInfo, &collectionInfo{Schema: createTestSchema()}, nil)
 	readSchema := mockey.Mock((*UpsertTask).upsertReadSchema).To(func(task *UpsertTask, _ context.Context, _ []string) (*metacache.SchemaInfo, error) {
 		return task.schema, nil
 	}).Build()
@@ -3059,6 +3063,8 @@ func TestPrepareUpsertFullAutoIDRejectsAllocatedIDCollision(t *testing.T) {
 }
 
 func TestRetrieveByPKsStrongReadBindsActualSnapshots(t *testing.T) {
+	mockTest(t, (*metacache.MetaCache).GetCollectionID, int64(1001), nil)
+	mockTest(t, (*metacache.MetaCache).GetCollectionInfo, &collectionInfo{Schema: createTestSchema()}, nil)
 	readSchema := mockey.Mock((*UpsertTask).upsertReadSchema).To(func(task *UpsertTask, _ context.Context, _ []string) (*metacache.SchemaInfo, error) {
 		return task.schema, nil
 	}).Build()

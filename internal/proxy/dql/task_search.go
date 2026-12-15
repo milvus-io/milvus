@@ -335,9 +335,14 @@ func (t *SearchTask) IsRecallEvaluation() bool {
 }
 
 func (t *SearchTask) CanSkipAllocTimestamp() bool {
-	// Only the first iterator page needs BeginTs as a cluster-wide BarrierMVCC.
-	// Ordinary Strong reads get their snapshot from the WAL during planning.
-	return t.request.GetGuaranteeTimestamp() != 0 || !isSearchIteratorRequest(t.request)
+	if t.request.GetGuaranteeTimestamp() != 0 {
+		return true
+	}
+	// The first iterator page uses BeginTs as its fixed BarrierMVCC.
+	if isSearchIteratorRequest(t.request) {
+		return false
+	}
+	return canSkipTimestampForTTL(t.ctx, t.GetMetaCache(), t.request)
 }
 
 func isSearchIteratorRequest(req *milvuspb.SearchRequest) bool {

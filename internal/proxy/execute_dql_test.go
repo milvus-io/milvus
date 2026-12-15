@@ -894,8 +894,12 @@ func TestExecuteDQLRetriesSearchByPKWhenMainDQLQueueIsFull(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := NewExecuteDQLTestProxy(t, 1, 1)
 		cache := NewMockCache(t)
-		cache.EXPECT().GetCollectionInfo(mock.Anything, "default", "test_collection", int64(0)).
-			Return(&collectionInfo{CollID: 100, Schema: mustNewSchemaInfo(searchByPKTestSchema(true))}, nil)
+		info := &collectionInfo{CollID: 100, Schema: mustNewSchemaInfo(searchByPKTestSchema(true))}
+		defer mockey.Mock((*MockCache).GetCollectionID).Return(info.CollID, nil).Build().UnPatch()
+		// Search-by-PK resolves the schema by name. Query enqueue checks TTL by ID.
+		defer mockey.Mock((*MockCache).GetCollectionInfo).When(func(_ *MockCache, _ context.Context, db, name string, id int64) bool {
+			return db == "default" && name == "test_collection" && (id == 0 || id == info.CollID)
+		}).Return(info, nil).Build().UnPatch()
 		p.setMetaCache(&executeDQLTestCache{Cache: cache})
 		p.sched.DqQueue.SetMaxTaskNum(0)
 

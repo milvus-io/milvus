@@ -802,9 +802,14 @@ func (t *QueryTask) hasCountStar() bool {
 }
 
 func (t *QueryTask) CanSkipAllocTimestamp() bool {
-	// Only the first iterator page needs BeginTs as a cluster-wide BarrierMVCC.
-	// Ordinary Strong reads get their snapshot from the WAL during planning.
-	return t.request.GetGuaranteeTimestamp() != 0 || !isQueryIteratorRequest(t.request)
+	if t.reQuery || t.request.GetGuaranteeTimestamp() != 0 {
+		return true
+	}
+	// The first iterator page uses BeginTs as its fixed BarrierMVCC.
+	if isQueryIteratorRequest(t.request) {
+		return false
+	}
+	return canSkipTimestampForTTL(t.ctx, t.GetMetaCache(), t.request)
 }
 
 func isQueryIteratorRequest(req *milvuspb.QueryRequest) bool {

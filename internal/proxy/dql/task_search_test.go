@@ -4676,6 +4676,20 @@ func TestGetPartitionIDs(t *testing.T) {
 }
 
 func TestSearchTask_CanSkipAllocTimestamp(t *testing.T) {
+	testDQLTimestampWithTTL(t, func(cache Cache, level commonpb.ConsistencyLevel, useDefault bool, guarantee uint64) bool {
+		task := &SearchTask{
+			baseTask: baseTask{MetaCache: cache},
+			request: &milvuspb.SearchRequest{
+				DbName:                "db",
+				CollectionName:        "collection",
+				ConsistencyLevel:      level,
+				UseDefaultConsistency: useDefault,
+				GuaranteeTimestamp:    guarantee,
+			},
+		}
+		return task.CanSkipAllocTimestamp()
+	})
+
 	task := &SearchTask{}
 	require.True(t, task.CanSkipAllocTimestamp(), "nil request")
 
@@ -4701,7 +4715,7 @@ func TestSearchTask_CanSkipAllocTimestamp(t *testing.T) {
 		})
 	}
 
-	// Resolving the collection default should not require a cache lookup at enqueue.
+	// A missing cache cannot establish that the collection needs a TTL cutoff.
 	req := &milvuspb.SearchRequest{UseDefaultConsistency: true}
 	task.request = req
 	require.True(t, task.CanSkipAllocTimestamp())

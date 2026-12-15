@@ -29,6 +29,7 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/agg"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
+	"github.com/milvus-io/milvus/internal/proxy/metacache"
 	typeutil2 "github.com/milvus-io/milvus/internal/util/typeutil"
 	"github.com/milvus-io/milvus/pkg/v3/common"
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
@@ -401,6 +402,54 @@ func AssignPartitionKeys(ctx context.Context, metaCache Cache, dbName string, co
 
 func GetCurUserFromContext(ctx context.Context) (string, error) {
 	return contextutil.GetCurUserFromContext(ctx)
+}
+
+type dqlReadRequest interface {
+	GetDbName() string
+	GetCollectionName() string
+	GetConsistencyLevel() commonpb.ConsistencyLevel
+	GetUseDefaultConsistency() bool
+}
+
+// The WAL selects the Strong snapshot, but TTL cutoffs still use the physical
+// time of BeginTs. Use the cluster clock for Strong reads with either TTL mode.
+func canSkipTimestampForTTL(ctx context.Context, cache Cache, req dqlReadRequest) bool {
+	level := req.GetConsistencyLevel()
+	useDefault := req.GetUseDefaultConsistency()
+	if !useDefault && level != commonpb.ConsistencyLevel_Strong {
+		return true
+	}
+	if cache == nil {
+		return true
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// PreExecute handles metadata errors before the read can run.
+	db, collection := req.GetDbName(), req.GetCollectionName()
+	id, err := cache.GetCollectionID(ctx, db, collection)
+	if err != nil {
+		return true
+	}
+	info, err := cache.GetCollectionInfo(ctx, db, collection, id)
+	if err != nil || info == nil {
+		return true
+	}
+	if useDefault {
+		level = info.ConsistencyLevel
+	}
+	if level != commonpb.ConsistencyLevel_Strong {
+		return true
+	}
+	if info.CollectionTTL != 0 {
+		return false
+	}
+	if info.Schema == nil {
+		return true
+	}
+	props := info.Schema.GetProperties()
+	field, _ := funcutil.TryGetAttrByKeyFromRepeatedKV(common.CollectionTTLFieldKey, props)
+	return field == "" && metacache.GetCollectionTTL(props) == 0
 }
 
 func ParseGuaranteeTsFromConsistency(ts, tMax typeutil.Timestamp, consistency commonpb.ConsistencyLevel) typeutil.Timestamp {

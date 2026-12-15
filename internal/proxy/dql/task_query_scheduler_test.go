@@ -49,6 +49,7 @@ func TestQueryTaskReportsSchedulerPhases(t *testing.T) {
 	defer sched.Close()
 
 	// An empty collection name stops the task after dispatch, before it needs a backend.
+	mockTest(t, (*metacache.MetaCache).GetCollectionID, int64(0), context.Canceled)
 	mockTest(t, (*metacache.MetaCache).AllocID, int64(1), nil)
 	task := NewQueryTask(ctx, &namespaceRequeryMockNode{}, &milvuspb.QueryRequest{}, nil, &internalpb.RetrieveRequest{}, newTestCache(), false)
 	require.NoError(t, sched.DqQueue.Enqueue(task))
@@ -65,9 +66,11 @@ func TestDQLSchedulerTimestampAllocation(t *testing.T) {
 		name      string
 		params    []*commonpb.KeyValuePair
 		guarantee uint64
+		ttl       uint64
 		wantTSO   bool
 	}{
 		{name: "strong"},
+		{name: "strong with TTL", ttl: 1, wantTSO: true},
 		{name: "first iterator page", params: iterator, wantTSO: true},
 		{name: "iterator continuation", params: iterator, guarantee: 123},
 	} {
@@ -76,6 +79,8 @@ func TestDQLSchedulerTimestampAllocation(t *testing.T) {
 			require.NoError(t, err)
 			defer sched.Close()
 
+			mockTest(t, (*metacache.MetaCache).GetCollectionID, int64(100), nil)
+			mockTest(t, (*metacache.MetaCache).GetCollectionInfo, &collectionInfo{Schema: createTestSchema(), CollectionTTL: tc.ttl}, nil)
 			query := NewQueryTask(ctx, node, &milvuspb.QueryRequest{
 				ConsistencyLevel:   commonpb.ConsistencyLevel_Strong,
 				QueryParams:        tc.params,
