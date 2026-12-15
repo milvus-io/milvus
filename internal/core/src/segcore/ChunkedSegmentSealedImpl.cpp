@@ -8929,6 +8929,9 @@ ChunkedSegmentSealedImpl::PrepareLoadActions(
                            (available.contains(id) ||
                             existing.stored_fields.contains(id));
                 });
+            build.materialize_retained_source =
+                build.source && !available.contains(*build.source) &&
+                existing.cold_array_fields.contains(*build.source);
         }
     }
 

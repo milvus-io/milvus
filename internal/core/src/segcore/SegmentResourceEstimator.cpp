@@ -1383,145 +1383,145 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
     if (input.storage_version() == 3 && !diff.load_external_manifest) {
         estimate_options.projection_rows = projection_rows;
     }
+    auto add_projection = [&](std::optional<int> group_id,
+                              std::span<const FieldId> ids) {
+        const auto found =
+            group_id ? groups_by_id.find(*group_id) : groups_by_id.end();
+        const proto::segcore::FieldBinlog* source =
+            found == groups_by_id.end() ? nullptr : found->second;
+        // Diff keys are manifest positions, whereas descriptor IDs may be
+        // persistent group or field IDs. Numeric equality is insufficient.
+        if (source) {
+            const auto& members = source->child_fields();
+            const std::unordered_set<int64_t>* indexed_members = nullptr;
+            if (!members.empty()) {
+                if (members_by_group.empty()) {
+                    members_by_group.reserve(groups_by_id.size());
+                }
+                auto [it, inserted] = members_by_group.try_emplace(*group_id);
+                if (inserted) {
+                    it->second.reserve(members.size());
+                    it->second.insert(members.begin(), members.end());
+                }
+                indexed_members = &it->second;
+            }
+            if (!std::all_of(ids.begin(), ids.end(), [&](FieldId id) {
+                    return indexed_members ? indexed_members->contains(id.get())
+                                           : source->fieldid() == id.get();
+                })) {
+                source = nullptr;
+            }
+        }
+        Projection projection;
+        auto& descriptors = projection.descriptors;
+        if (source) {
+            source = &sized_descriptor(*source);
+            descriptors.push_back(source);
+        }
+        proto::segcore::FieldBinlog fallback;
+        if (!source) {
+            // Legacy metadata can be keyed by field rather than group.
+            if (!groups_by_field) {
+                groups_by_field.emplace();
+                groups_by_field->reserve(fields->get_field_ids().size());
+                for (int i = 0; i < supplied.size(); ++i) {
+                    const auto& candidate = supplied.Get(i);
+                    if (candidate.child_fields().empty()) {
+                        (*groups_by_field)[candidate.fieldid()].push_back(i);
+                    } else {
+                        for (const auto id : candidate.child_fields()) {
+                            (*groups_by_field)[id].push_back(i);
+                        }
+                    }
+                }
+            }
+            auto& covered = projection.fields;
+            covered.reserve(ids.size());
+            matched_groups.clear();
+            for (const auto id : ids) {
+                const auto found = groups_by_field->find(id.get());
+                if (found != groups_by_field->end()) {
+                    covered.insert(id.get());
+                    matched_groups.insert(matched_groups.end(),
+                                          found->second.begin(),
+                                          found->second.end());
+                }
+            }
+            // Preserve descriptor order and count each descriptor once,
+            // even if several projected fields belong to it.
+            std::sort(matched_groups.begin(), matched_groups.end());
+            matched_groups.erase(
+                std::unique(matched_groups.begin(), matched_groups.end()),
+                matched_groups.end());
+            descriptors.reserve(matched_groups.size());
+            for (const auto i : matched_groups) {
+                descriptors.push_back(&sized_descriptor(supplied.Get(i)));
+                append_sizes(fallback, *descriptors.back());
+            }
+            if (!covered.empty() && covered.size() != ids.size()) {
+                // Preserve known sizes and fill only gaps in this projection.
+                for (const auto id : ids) {
+                    if (!covered.insert(id.get()).second) {
+                        continue;
+                    }
+                    auto [it, inserted] = missing_fields.try_emplace(id);
+                    if (inserted) {
+                        it->second.set_fieldid(id.get());
+                        set_projection_size(it->second, field_bytes(id));
+                    }
+                    descriptors.push_back(&it->second);
+                    append_sizes(fallback, it->second);
+                }
+            } else if (covered.empty() && !supplied.empty()) {
+                unknown_group_fields.insert(
+                    unknown_group_fields.end(), ids.begin(), ids.end());
+                bool has_setting = false;
+                bool enabled = false;
+                bool vector = false;
+                for (const auto id : ids) {
+                    const auto [has_mmap, mmap] = fields->MmapEnabled(id);
+                    has_setting = has_setting || has_mmap;
+                    enabled = enabled || mmap;
+                    vector = vector ||
+                             IsVectorDataType((*fields)[id].get_data_type());
+                }
+                const bool mmap = has_setting
+                                      ? enabled
+                                      : (vector ? vector_mmap : scalar_mmap);
+                unknown_mmap_count += mmap;
+                unknown_heap = unknown_heap || !mmap;
+                unknown_has_mmap_setting =
+                    unknown_has_mmap_setting || has_setting;
+                unknown_explicit_mmap = unknown_explicit_mmap || enabled;
+                unknown_vector = unknown_vector || vector;
+                return;
+            }
+            if (fallback.binlogs().empty()) {
+                uint64_t bytes = 0;
+                for (const auto id : ids) {
+                    bytes = SaturatingAdd(bytes, field_bytes(id));
+                }
+                set_projection_size(fallback, bytes);
+            }
+        }
+        auto* group = input.add_fields();
+        if (source) {
+            append_sizes(*group, *source);
+        } else {
+            group->Swap(&fallback);
+        }
+        if (!descriptors.empty()) {
+            projection_sources.emplace(group, std::move(projection));
+        }
+        group->set_fieldid(group_id ? *group_id : ids.front().get());
+        for (const auto id : ids) {
+            group->add_child_fields(id.get());
+        }
+    };
     auto add_groups = [&](const auto& entries) {
         for (const auto& entry : entries) {
-            const auto& [group_id, ids] = entry;
-            if (diff.deferred_column_groups.contains(entry)) {
-                continue;
-            }
-            const auto found = groups_by_id.find(group_id);
-            const proto::segcore::FieldBinlog* source =
-                found == groups_by_id.end() ? nullptr : found->second;
-            // Diff keys are manifest positions, whereas descriptor IDs may be
-            // persistent group or field IDs. Numeric equality is insufficient.
-            if (source) {
-                const auto& members = source->child_fields();
-                const std::unordered_set<int64_t>* indexed_members = nullptr;
-                if (!members.empty()) {
-                    if (members_by_group.empty()) {
-                        members_by_group.reserve(groups_by_id.size());
-                    }
-                    auto [it, inserted] =
-                        members_by_group.try_emplace(group_id);
-                    if (inserted) {
-                        it->second.reserve(members.size());
-                        it->second.insert(members.begin(), members.end());
-                    }
-                    indexed_members = &it->second;
-                }
-                if (!std::all_of(ids.begin(), ids.end(), [&](FieldId id) {
-                        return indexed_members
-                                   ? indexed_members->contains(id.get())
-                                   : source->fieldid() == id.get();
-                    })) {
-                    source = nullptr;
-                }
-            }
-            Projection projection;
-            auto& descriptors = projection.descriptors;
-            if (source) {
-                source = &sized_descriptor(*source);
-                descriptors.push_back(source);
-            }
-            proto::segcore::FieldBinlog fallback;
-            if (!source) {
-                // Legacy metadata can be keyed by field rather than group.
-                if (!groups_by_field) {
-                    groups_by_field.emplace();
-                    groups_by_field->reserve(fields->get_field_ids().size());
-                    for (int i = 0; i < supplied.size(); ++i) {
-                        const auto& candidate = supplied.Get(i);
-                        if (candidate.child_fields().empty()) {
-                            (*groups_by_field)[candidate.fieldid()].push_back(
-                                i);
-                        } else {
-                            for (const auto id : candidate.child_fields()) {
-                                (*groups_by_field)[id].push_back(i);
-                            }
-                        }
-                    }
-                }
-                auto& covered = projection.fields;
-                covered.reserve(ids.size());
-                matched_groups.clear();
-                for (const auto id : ids) {
-                    const auto found = groups_by_field->find(id.get());
-                    if (found != groups_by_field->end()) {
-                        covered.insert(id.get());
-                        matched_groups.insert(matched_groups.end(),
-                                              found->second.begin(),
-                                              found->second.end());
-                    }
-                }
-                // Preserve descriptor order and count each descriptor once,
-                // even if several projected fields belong to it.
-                std::sort(matched_groups.begin(), matched_groups.end());
-                matched_groups.erase(
-                    std::unique(matched_groups.begin(), matched_groups.end()),
-                    matched_groups.end());
-                descriptors.reserve(matched_groups.size());
-                for (const auto i : matched_groups) {
-                    descriptors.push_back(&sized_descriptor(supplied.Get(i)));
-                    append_sizes(fallback, *descriptors.back());
-                }
-                if (!covered.empty() && covered.size() != ids.size()) {
-                    // Preserve known sizes and fill only gaps in this projection.
-                    for (const auto id : ids) {
-                        if (!covered.insert(id.get()).second) {
-                            continue;
-                        }
-                        auto [it, inserted] = missing_fields.try_emplace(id);
-                        if (inserted) {
-                            it->second.set_fieldid(id.get());
-                            set_projection_size(it->second, field_bytes(id));
-                        }
-                        descriptors.push_back(&it->second);
-                        append_sizes(fallback, it->second);
-                    }
-                } else if (covered.empty() && !supplied.empty()) {
-                    unknown_group_fields.insert(
-                        unknown_group_fields.end(), ids.begin(), ids.end());
-                    bool has_setting = false;
-                    bool enabled = false;
-                    bool vector = false;
-                    for (const auto id : ids) {
-                        const auto [has_mmap, mmap] = fields->MmapEnabled(id);
-                        has_setting = has_setting || has_mmap;
-                        enabled = enabled || mmap;
-                        vector = vector || IsVectorDataType(
-                                               (*fields)[id].get_data_type());
-                    }
-                    const bool mmap =
-                        has_setting ? enabled
-                                    : (vector ? vector_mmap : scalar_mmap);
-                    unknown_mmap_count += mmap;
-                    unknown_heap = unknown_heap || !mmap;
-                    unknown_has_mmap_setting =
-                        unknown_has_mmap_setting || has_setting;
-                    unknown_explicit_mmap = unknown_explicit_mmap || enabled;
-                    unknown_vector = unknown_vector || vector;
-                    continue;
-                }
-                if (fallback.binlogs().empty()) {
-                    uint64_t bytes = 0;
-                    for (const auto id : ids) {
-                        bytes = SaturatingAdd(bytes, field_bytes(id));
-                    }
-                    set_projection_size(fallback, bytes);
-                }
-            }
-            auto* group = input.add_fields();
-            if (source) {
-                append_sizes(*group, *source);
-            } else {
-                group->Swap(&fallback);
-            }
-            if (!descriptors.empty()) {
-                projection_sources.emplace(group, std::move(projection));
-            }
-            group->set_fieldid(group_id);
-            for (const auto id : ids) {
-                group->add_child_fields(id.get());
+            if (!diff.deferred_column_groups.contains(entry)) {
+                add_projection(entry.first, entry.second);
             }
         }
     };
@@ -1531,6 +1531,12 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
         // Only preparation can guarantee that payload reads are deferred.
         add_groups(diff.column_groups_to_lazyload);
         add_groups(diff.column_groups_to_lazyreplace);
+        // BuildFromColumn opens a retained cold proxy even without a load action.
+        for (const auto& [name, build] : diff.struct_offsets_to_build) {
+            if (build.materialize_retained_source && build.source) {
+                add_projection(std::nullopt, std::span(&*build.source, 1));
+            }
+        }
     }
     if (!unknown_group_fields.empty()) {
         // Unknown group membership shares one conservative whole-input fallback,
@@ -1566,7 +1572,7 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
         projection_sources.clear();
         input.clear_fields();
         // Compacted external metadata can retain just the sampled row width.
-        auto add_projection = [&](auto* group) {
+        auto add_external_projection = [&](auto* group) {
             for (const auto* groups : {&diff.column_groups_to_load,
                                        &diff.column_groups_to_lazyload,
                                        &diff.column_groups_to_replace,
@@ -1583,7 +1589,7 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
         if (supplied.empty() && !input.external_lazy_load() &&
             target.GetEstimatedBytesPerRow() > 0) {
             auto* group = input.add_fields();
-            add_projection(group);
+            add_external_projection(group);
             auto* log = group->add_binlogs();
             log->set_entries_num(target.GetNumOfRows());
             const auto bytes = SaturatingMultiply(
@@ -1599,7 +1605,7 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
             *group->mutable_child_fields() = source.child_fields();
             if (source.child_fields().empty() &&
                 !fields->has_field(FieldId(source.fieldid()))) {
-                add_projection(group);
+                add_external_projection(group);
             }
             append_sizes(*group, source);
         }

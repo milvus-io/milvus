@@ -2294,6 +2294,29 @@ TEST(test_chunk_segment, PlanStructOffsetsOncePerChangedParent) {
     check(0);
     diff.loaded_column_fields.insert(label);
     check(6 * sizeof(int32_t) + sizeof(uint64_t));
+    info.set_storageversion(3);
+    info.set_manifest_path("manifest");
+    auto* descriptor = info.add_estimate_column_groups();
+    descriptor->add_child_fields(label.get());
+    descriptor->add_binlogs()->set_memory_size(4096);
+    segcore::SegmentLoadInfo retained(info, layout);
+    diff.loaded_column_fields.clear();
+    existing.ready_struct_offsets.clear();
+    existing.stored_fields.insert(label);
+    existing.cold_array_fields.insert(label);
+    const auto prepared =
+        sealed->TestPrepareLoadActions(retained, diff, schema, existing);
+    const auto estimate =
+        segcore::EstimateLoadDiffResources(retained, prepared, layout);
+    EXPECT_EQ(estimate.profile.added_usage.memory_bytes, 4096 + 32);
+    EXPECT_EQ(estimate.non_evictable.memory_bytes, 32);
+    EXPECT_GT(estimate.profile.shared_overhead.memory_bytes, 0);
+    existing.cold_array_fields.clear();
+    const auto warm =
+        sealed->TestPrepareLoadActions(retained, diff, schema, existing);
+    EXPECT_EQ(segcore::EstimateLoadDiffResources(retained, warm, layout)
+                  .profile.added_usage.memory_bytes,
+              32);
 }
 
 TEST(test_chunk_segment, ReadStateLoadScopeReleasesStructOffsets) {

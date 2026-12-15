@@ -20,6 +20,7 @@
 #include "common/FieldMeta.h"
 #include "index/Meta.h"
 #include "log/Log.h"
+#include "mmap/ChunkedColumnGroup.h"
 #include "common/resource_c.h"
 #include "milvus-storage/column_groups.h"
 #include "milvus-storage/manifest.h"
@@ -77,6 +78,16 @@ LoadDiffInputState::Capture(const PublishedSegmentState* snapshot) {
         }
         for (const auto& [field, column] : snapshot->runtime->fields) {
             input.stored_fields.insert(field);
+            if (input.fields && input.fields->has_field(field)) {
+                const auto type = (*input.fields)[field].get_data_type();
+                if (type == DataType::ARRAY || type == DataType::VECTOR_ARRAY) {
+                    const auto* proxy =
+                        dynamic_cast<const ProxyChunkColumn*>(column.get());
+                    if (proxy && proxy->IsLazy() && !proxy->IsMaterialized()) {
+                        input.cold_array_fields.insert(field);
+                    }
+                }
+            }
         }
         input.text_indexes = snapshot->runtime->indexes.Keys(IndexKind::Text);
         for (const auto& [field, config] :

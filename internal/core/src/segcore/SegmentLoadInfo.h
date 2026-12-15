@@ -86,6 +86,7 @@ struct LoadDiffInputState {
     std::unordered_set<FieldId> interim_raw_fields;
     std::unordered_set<FieldId> interim_index_fields;
     std::unordered_set<FieldId> stored_fields;
+    std::unordered_set<FieldId> cold_array_fields;
     std::unordered_set<std::string> ready_struct_offsets;
     std::vector<IndexKey> text_indexes;
 
@@ -97,6 +98,7 @@ struct LoadDiffInputState {
 struct StructOffsetBuild {
     std::vector<FieldId> children;
     std::optional<FieldId> source;
+    bool materialize_retained_source{false};
 };
 using StructOffsetBuilds = std::unordered_map<std::string, StructOffsetBuild>;
 using BinlogLoadPolicies = std::map<std::vector<FieldId>, FieldLoadPolicy>;

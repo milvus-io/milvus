@@ -1135,6 +1135,9 @@ TEST_P(TestLazyManifest, StructOffsetsBuiltBeforePublicationAndDoNotReloadRaw) {
         state->runtime->fields.at(score));
     ASSERT_NE(other, nullptr);
     EXPECT_FALSE(other->IsMaterialized());
+    const auto captured = LoadDiffInputState::Capture(state.get());
+    EXPECT_TRUE(captured.cold_array_fields.contains(score));
+    EXPECT_FALSE(captured.cold_array_fields.contains(label));
     proxy->ManualEvictCache();
     EXPECT_FALSE(proxy->CellsLoaded(&first_row, 1));
     auto snapshot = segment->CaptureReadSnapshot();
