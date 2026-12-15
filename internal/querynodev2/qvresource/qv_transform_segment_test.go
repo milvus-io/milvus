@@ -389,7 +389,8 @@ func TestQueryViewTransformSegment_SharedLiveAndReplayDelete(t *testing.T) {
 	require.Nil(t, none.deletedTS)
 	require.Equal(t, []uint64{99, 99, 99}, all.deletedTS)
 	require.Same(t, all.deletedPKs, unavailable.deletedPKs)
-	require.Same(t, &all.deletedTS[0], &unavailable.deletedTS[0])
+	require.Equal(t, all.deletedTS, unavailable.deletedTS)
+	require.NotSame(t, &all.deletedTS[0], &unavailable.deletedTS[0])
 	require.Equal(t, []uint64{99, 99}, partial.deletedTS)
 	require.Equal(t, 2, cap(partial.deletedTS))
 	require.Equal(t, storage.NewVarCharPrimaryKey("a"), partial.deletedPKs.Get(0))
@@ -423,10 +424,10 @@ func TestQueryViewTransformSegment_FilterFallback(t *testing.T) {
 	require.ErrorIs(t, wrapped.ApplyTransform(ctx, entry), context.Canceled)
 	block := entry.DeleteBlocks()[0]
 	keys, err := block.PrimaryKeys()
-	ticks := block.Timestamps()
 	require.NoError(t, err)
+	ticks := []uint64{99, 99}
 	require.Same(t, keys, segment.deletedPKs)
-	require.Same(t, &ticks[0], &segment.deletedTS[0])
+	require.Equal(t, ticks, segment.deletedTS)
 
 	// An unusable cache or an unknown PK representation must preserve all deletes.
 	segment.hits = []bool{true, false}
@@ -434,12 +435,12 @@ func TestQueryViewTransformSegment_FilterFallback(t *testing.T) {
 	got, gotTicks := filterMaybeHitPrimaryKeys(segment, block, keys)
 	unavailable.UnPatch()
 	require.Same(t, keys, got)
-	require.Same(t, &ticks[0], &gotTicks[0])
+	require.Equal(t, ticks, gotTicks)
 	unknown := mockey.Mock((*storage.Int64PrimaryKeys).Type).Return(schemapb.DataType_None).Build()
 	defer unknown.UnPatch()
 	got, gotTicks = filterMaybeHitPrimaryKeys(segment, block, keys)
 	require.Same(t, keys, got)
-	require.Same(t, &ticks[0], &gotTicks[0])
+	require.Equal(t, ticks, gotTicks)
 }
 
 func TestQueryViewTransformSegment_LazyTimestamps(t *testing.T) {
@@ -452,7 +453,9 @@ func TestQueryViewTransformSegment_LazyTimestamps(t *testing.T) {
 			}},
 		}},
 	})
-	timestamps := mockey.Mock((*qnview.PreparedTransformDeleteBlock).Timestamps).Build()
+	boxed := mockey.Mock((*storage.BatchLocationsCache).PKs).Build()
+	defer boxed.UnPatch()
+	timestamps := mockey.Mock(repeatedTimeTicks).Build()
 	defer timestamps.UnPatch()
 	apply := func(hits ...bool) *fakeQVSegment {
 		t.Helper()
@@ -471,6 +474,33 @@ func TestQueryViewTransformSegment_LazyTimestamps(t *testing.T) {
 	all := apply(true, true, true)
 	require.Equal(t, []uint64{99, 99, 99}, all.deletedTS)
 	noCandidate := apply()
-	require.Same(t, &all.deletedTS[0], &noCandidate.deletedTS[0])
-	require.Same(t, &all.deletedTS[0], &entry.DeleteBlocks()[0].Timestamps()[0])
+	require.Equal(t, all.deletedTS, noCandidate.deletedTS)
+	require.NotSame(t, &all.deletedTS[0], &noCandidate.deletedTS[0])
+	require.Equal(t, 2, timestamps.Times())
+	require.Zero(t, boxed.Times())
+}
+
+func TestQueryViewTransformSegment_ZeroHitAllocations(t *testing.T) {
+	entry := qnview.NewPreparedTransformEntry(&streamingpb.TransformLogEntry{
+		TimeTick: 99,
+		Entry: &streamingpb.TransformLogEntry_Delete{Delete: &streamingpb.TransformDeleteEntry{
+			Blocks: []*streamingpb.TransformDeleteBlock{{
+				PrimaryKeys: &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{1, 2}}}},
+			}},
+		}},
+	})
+	block := entry.DeleteBlocks()[0]
+	keys, err := block.PrimaryKeys()
+	require.NoError(t, err)
+	segment := &recordingPKSegment{fakeQVSegment: &fakeQVSegment{id: 1, candidateOK: true, hits: []bool{false, false}}}
+	empty, ticks := filterMaybeHitPrimaryKeys(segment, block, storage.NewInt64PrimaryKeys(0))
+	require.Nil(t, empty)
+	require.Nil(t, ticks)
+	require.Nil(t, segment.cache)
+
+	// Keep the cache and the candidate's hit mask live to isolate the filter's own allocations.
+	allocs := testing.AllocsPerRun(100, func() {
+		filterMaybeHitPrimaryKeys(segment, block, keys)
+	})
+	require.Zero(t, allocs)
 }

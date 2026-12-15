@@ -251,7 +251,7 @@ func TestDispatchReplaysTransformPayload(t *testing.T) {
 	require.Equal(t, 2, keys.Len())
 	require.EqualValues(t, 7, keys.Get(0).GetValue())
 	require.EqualValues(t, 9, keys.Get(1).GetValue())
-	require.Equal(t, []uint64{20, 20}, block.Timestamps())
+	require.EqualValues(t, 20, block.TimeTick())
 }
 
 func TestTransformTargetWaitsIndependentOfOwnerLocks(t *testing.T) {

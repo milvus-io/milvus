@@ -2,12 +2,12 @@ package qnview
 
 import (
 	"sync"
+	"weak"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
-	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 // PreparedTransformEntry shares parsed deletes across live and replay consumers.
@@ -54,18 +54,16 @@ func (e *PreparedTransformEntry) DeleteBlocks() []*PreparedTransformDeleteBlock 
 	return e.deleteBlocks
 }
 
-// PreparedTransformDeleteBlock builds full timestamps and Bloom filter
-// locations independently, only when requested by a segment.
+// PreparedTransformDeleteBlock retains parsed keys for replay. Its weak cache
+// lets concurrent consumers share hashes without pinning them for the full retention window.
 type PreparedTransformDeleteBlock struct {
 	partitionID int64
 	timeTick    uint64
 	pks         storage.PrimaryKeys
 	parseErr    error
 
-	timestampsOnce sync.Once
-	timestamps     []typeutil.Timestamp
-	cacheOnce      sync.Once
-	cache          *storage.BatchLocationsCache
+	cacheMu sync.Mutex
+	cache   weak.Pointer[storage.BatchLocationsCache]
 }
 
 func (b *PreparedTransformDeleteBlock) PartitionID() int64 {
@@ -89,32 +87,19 @@ func (b *PreparedTransformDeleteBlock) PrimaryKeys() (storage.PrimaryKeys, error
 	return b.pks, b.parseErr
 }
 
-func (b *PreparedTransformDeleteBlock) Timestamps() []typeutil.Timestamp {
-	if b == nil || b.pks == nil {
-		return nil
-	}
-	b.timestampsOnce.Do(func() {
-		b.timestamps = make([]typeutil.Timestamp, b.pks.Len())
-		for i := range b.timestamps {
-			b.timestamps[i] = b.timeTick
-		}
-	})
-	return b.timestamps
-}
-
 func (b *PreparedTransformDeleteBlock) LocationsCache() (*storage.BatchLocationsCache, error) {
 	pks, err := b.PrimaryKeys()
 	if err != nil || pks == nil || pks.Len() == 0 {
 		return nil, err
 	}
-	b.cacheOnce.Do(func() {
-		raw := make([]storage.PrimaryKey, pks.Len())
-		for i := range raw {
-			raw[i] = pks.Get(i)
-		}
-		b.cache = storage.NewBatchLocationsCache(raw)
-	})
-	return b.cache, nil
+	b.cacheMu.Lock()
+	defer b.cacheMu.Unlock()
+	if lc := b.cache.Value(); lc != nil {
+		return lc, nil
+	}
+	lc := storage.NewBatchLocationsCacheFromPrimaryKeys(pks)
+	b.cache = weak.Make(lc)
+	return lc, nil
 }
 
 func parseTransformDeletePrimaryKeys(ids *schemapb.IDs) (pks storage.PrimaryKeys, err error) {

@@ -11,6 +11,7 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/storage"
+	"github.com/milvus-io/milvus/internal/util/bloomfilter"
 	"github.com/milvus-io/milvus/pkg/v3/proto/streamingpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 )
@@ -25,7 +26,6 @@ func TestPreparedTransformEntry(t *testing.T) {
 	var nilBlock *PreparedTransformDeleteBlock
 	require.Zero(t, nilBlock.PartitionID())
 	require.Zero(t, nilBlock.TimeTick())
-	require.Nil(t, nilBlock.Timestamps())
 	nilKeys, err := nilBlock.PrimaryKeys()
 	require.NoError(t, err)
 	require.Nil(t, nilKeys)
@@ -55,17 +55,12 @@ func TestPreparedTransformEntry(t *testing.T) {
 	require.NotNil(t, block.pks)
 	keys, err := block.PrimaryKeys()
 	require.NoError(t, err)
-	require.Nil(t, block.timestamps)
-	require.Nil(t, block.cache)
+	require.Nil(t, block.cache.Value())
 	cache, err := block.LocationsCache()
 	require.NoError(t, err)
 	require.Equal(t, []storage.PrimaryKey{keys.Get(0), keys.Get(1)}, cache.PKs())
 
-	require.Nil(t, block.timestamps)
-	require.Equal(t, []uint64{42, 42}, block.Timestamps())
-
 	require.Error(t, blocks[1].parseErr)
-	require.Nil(t, blocks[1].Timestamps())
 	bad, err := blocks[1].LocationsCache()
 	require.Nil(t, bad)
 	require.ErrorIs(t, err, merr.ErrServiceInternal)
@@ -109,7 +104,7 @@ func TestPreparedTransformEntryReleasesProtobuf(t *testing.T) {
 	keys, err := got.PrimaryKeys()
 	require.NoError(t, err)
 	require.Equal(t, storage.NewInt64PrimaryKey(10), keys.Get(0))
-	require.Equal(t, []uint64{99, 99}, got.Timestamps())
+	require.EqualValues(t, 99, got.TimeTick())
 }
 
 func TestPreparedTransformDeleteBlockConcurrent(t *testing.T) {
@@ -119,7 +114,6 @@ func TestPreparedTransformDeleteBlockConcurrent(t *testing.T) {
 	block := NewPreparedTransformEntry(entry).DeleteBlocks()[0]
 	type result struct {
 		keys  storage.PrimaryKeys
-		ticks []uint64
 		cache *storage.BatchLocationsCache
 		err   error
 	}
@@ -131,7 +125,6 @@ func TestPreparedTransformDeleteBlockConcurrent(t *testing.T) {
 			<-start
 			r := &results[i]
 			r.keys, r.err = block.PrimaryKeys()
-			r.ticks = block.Timestamps()
 			if r.err == nil {
 				r.cache, r.err = block.LocationsCache()
 			}
@@ -142,8 +135,6 @@ func TestPreparedTransformDeleteBlockConcurrent(t *testing.T) {
 	for _, r := range results {
 		require.NoError(t, r.err)
 		require.Same(t, results[0].keys, r.keys)
-		require.Equal(t, []uint64{99, 99}, r.ticks)
-		require.Same(t, &results[0].ticks[0], &r.ticks[0])
 		require.Same(t, results[0].cache, r.cache)
 	}
 	require.Equal(t, storage.NewVarCharPrimaryKey("b"), results[0].cache.PKs()[1])
@@ -172,7 +163,6 @@ func TestPreparedTransformDeleteBlockParseFailure(t *testing.T) {
 			keys, err := block.PrimaryKeys()
 			require.ErrorContains(t, err, "failed to parse transform delete primary keys")
 			require.Nil(t, keys)
-			require.Nil(t, block.Timestamps())
 			if cause, ok := tc.failure.(error); ok {
 				require.ErrorIs(t, err, cause)
 			} else {
@@ -184,4 +174,30 @@ func TestPreparedTransformDeleteBlockParseFailure(t *testing.T) {
 			require.Equal(t, 1, parse.Times())
 		})
 	}
+}
+
+func TestPreparedTransformEntryReleasesLocationsCache(t *testing.T) {
+	entry := NewPreparedTransformEntry(preparedTestEntry(&schemapb.IDs{IdField: &schemapb.IDs_IntId{
+		IntId: &schemapb.LongArray{Data: []int64{7, 9}},
+	}}))
+	block := entry.DeleteBlocks()[0]
+	// End both users' strong references before collecting the retained entry's cache.
+	first, want := func() (weak.Pointer[storage.BatchLocationsCache], uint64) {
+		cache, err := block.LocationsCache()
+		require.NoError(t, err)
+		shared, err := block.LocationsCache()
+		require.NoError(t, err)
+		require.Same(t, cache, shared)
+		return weak.Make(cache), cache.Locations(1, bloomfilter.BlockedBF)[0][0]
+	}()
+	runtime.GC()
+	require.Nil(t, first.Value())
+	require.Nil(t, block.cache.Value())
+
+	rebuilt, err := block.LocationsCache()
+	require.NoError(t, err)
+	require.NotEqual(t, first, weak.Make(rebuilt))
+	require.Equal(t, 2, rebuilt.Size())
+	require.Equal(t, want, rebuilt.Locations(1, bloomfilter.BlockedBF)[0][0])
+	runtime.KeepAlive(entry)
 }

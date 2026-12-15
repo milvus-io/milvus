@@ -114,18 +114,21 @@ func (s *queryViewTransformSegment) Release(ctx context.Context) error {
 }
 
 func filterMaybeHitPrimaryKeys(segment qvLoadedSegment, block *qnview.PreparedTransformDeleteBlock, pks storage.PrimaryKeys) (storage.PrimaryKeys, []typeutil.Timestamp) {
+	if pks == nil || pks.Len() == 0 {
+		return nil, nil
+	}
 	candidate, ok := segment.(qvPKCandidateSegment)
-	if !ok || pks == nil || pks.Len() == 0 || !candidate.PkCandidateExist() {
-		return pks, block.Timestamps()
+	if !ok || !candidate.PkCandidateExist() {
+		return pks, repeatedTimeTicks(block.TimeTick(), pks.Len())
 	}
 
 	lc, err := block.LocationsCache()
 	if err != nil || lc == nil {
-		return pks, block.Timestamps()
+		return pks, repeatedTimeTicks(block.TimeTick(), pks.Len())
 	}
 	hits := candidate.BatchPkExist(lc)
 	if len(hits) != lc.Size() {
-		return pks, block.Timestamps()
+		return pks, repeatedTimeTicks(block.TimeTick(), pks.Len())
 	}
 	hitCount := 0
 	for _, hit := range hits {
@@ -137,23 +140,30 @@ func filterMaybeHitPrimaryKeys(segment qvLoadedSegment, block *qnview.PreparedTr
 		return nil, nil
 	}
 	if hitCount == len(hits) {
-		return pks, block.Timestamps()
+		return pks, repeatedTimeTicks(block.TimeTick(), pks.Len())
 	}
 
 	filtered, ok := newPrimaryKeysLike(pks, hitCount)
 	if !ok {
-		return pks, block.Timestamps()
+		return pks, repeatedTimeTicks(block.TimeTick(), pks.Len())
 	}
-	raw := lc.PKs()
 	filteredTimestamps := make([]typeutil.Timestamp, 0, hitCount)
 	for i, hit := range hits {
 		if !hit {
 			continue
 		}
-		filtered.MustAppend(raw[i])
+		storage.AppendPrimaryKeyAt(filtered, pks, i)
 		filteredTimestamps = append(filteredTimestamps, block.TimeTick())
 	}
 	return filtered, filteredTimestamps
+}
+
+func repeatedTimeTicks(tick uint64, count int) []typeutil.Timestamp {
+	timestamps := make([]typeutil.Timestamp, count)
+	for i := range timestamps {
+		timestamps[i] = tick
+	}
+	return timestamps
 }
 
 func newPrimaryKeysLike(pks storage.PrimaryKeys, capacity int) (storage.PrimaryKeys, bool) {

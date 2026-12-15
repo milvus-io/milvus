@@ -21,6 +21,7 @@ import (
 	"unsafe"
 
 	"github.com/samber/lo"
+	"github.com/zeebo/xxh3"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/bloomfilter"
@@ -145,18 +146,42 @@ func (st *PkStatistics) BatchPkExist(lc *BatchLocationsCache, hits []bool) []boo
 		return hits
 	}
 
-	// check bf first, TestLocation just do some bitset compute, cost is cheaper
-	locations := lc.Locations(st.PkFilter.K(), st.PkFilter.Type())
-	pks := lc.PKs()
-	for i := range hits {
-		var pkLocations []uint64
-		if locations != nil { // AlwaysTrueBF has no hash locations.
-			pkLocations = locations[i]
-		}
-		hits[i] = hits[i] || st.PkFilter.TestLocations(pkLocations) && st.pkInRange(pks[i])
+	var hashes []uint64
+	var locations [][]uint64
+	if kind := st.PkFilter.Type(); kind == bloomfilter.BlockedBF {
+		hashes = lc.blockedHashes()
+	} else {
+		locations = lc.Locations(st.PkFilter.K(), kind)
 	}
-
+	for i := range hits {
+		var loc []uint64
+		if hashes != nil {
+			loc = hashes[i : i+1]
+		} else if locations != nil { // AlwaysTrueBF has no hash locations.
+			loc = locations[i]
+		}
+		hits[i] = hits[i] || st.PkFilter.TestLocations(loc) && st.pkInRangeAt(lc, i)
+	}
 	return hits
+}
+
+func (st *PkStatistics) pkInRangeAt(lc *BatchLocationsCache, i int) bool {
+	switch pks := lc.compactPKs.(type) {
+	case *Int64PrimaryKeys:
+		value := pks.values[i]
+		minPK, _ := st.MinPK.(*Int64PrimaryKey)
+		maxPK, _ := st.MaxPK.(*Int64PrimaryKey)
+		return (st.MinPK == nil || minPK != nil && minPK.Value <= value) &&
+			(st.MaxPK == nil || maxPK != nil && maxPK.Value >= value)
+	case *VarcharPrimaryKeys:
+		value := pks.values[i]
+		minPK, _ := st.MinPK.(*VarCharPrimaryKey)
+		maxPK, _ := st.MaxPK.(*VarCharPrimaryKey)
+		return (st.MinPK == nil || minPK != nil && minPK.Value <= value) &&
+			(st.MaxPK == nil || maxPK != nil && maxPK.Value >= value)
+	default:
+		return st.pkInRange(lc.pkAt(i))
+	}
 }
 
 // LocationsCache is a helper struct caching pk bloom filter locations.
@@ -198,23 +223,78 @@ func NewLocationsCache(pk PrimaryKey) *LocationsCache {
 // BatchLocationsCache shares immutable keys and hash locations across concurrent
 // Bloom filter checks. Callers must treat the returned slices as read-only.
 type BatchLocationsCache struct {
-	pks []PrimaryKey
-	mu  sync.RWMutex
-	k   uint
+	compactPKs PrimaryKeys
+	pksOnce    sync.Once
+	pks        []PrimaryKey
 
-	// for block bf
-	blockLocations [][]uint64
+	hashesOnce         sync.Once
+	blockHashes        []uint64
+	blockLocationsOnce sync.Once
+	blockLocations     [][]uint64
 
-	// for basic bf
+	mu             sync.RWMutex
+	k              uint
 	basicLocations [][]uint64
 }
 
+// PKs materializes boxed keys only for callers requiring the legacy representation.
 func (lc *BatchLocationsCache) PKs() []PrimaryKey {
+	if lc.compactPKs != nil {
+		lc.pksOnce.Do(func() {
+			lc.pks = make([]PrimaryKey, lc.compactPKs.Len())
+			for i := range lc.pks {
+				lc.pks[i] = lc.compactPKs.Get(i)
+			}
+		})
+	}
 	return lc.pks
 }
 
 func (lc *BatchLocationsCache) Size() int {
+	if lc.compactPKs != nil {
+		return lc.compactPKs.Len()
+	}
 	return len(lc.pks)
+}
+
+func (lc *BatchLocationsCache) pkAt(i int) PrimaryKey {
+	if lc.compactPKs != nil {
+		return lc.compactPKs.Get(i)
+	}
+	return lc.pks[i]
+}
+
+// keyBytes borrows string bytes or the caller's scratch buffer for one hash.
+func (lc *BatchLocationsCache) keyBytes(i int, buf *[8]byte) []byte {
+	var str string
+	switch pks := lc.compactPKs.(type) {
+	case *Int64PrimaryKeys:
+		common.Endian.PutUint64(buf[:], uint64(pks.values[i]))
+		return buf[:]
+	case *VarcharPrimaryKeys:
+		str = pks.values[i]
+	default:
+		switch pk := lc.pkAt(i).(type) {
+		case *Int64PrimaryKey:
+			common.Endian.PutUint64(buf[:], uint64(pk.Value))
+			return buf[:]
+		case *VarCharPrimaryKey:
+			str = pk.Value
+		}
+	}
+	return unsafe.Slice(unsafe.StringData(str), len(str))
+}
+
+// BlockedBF uses one xxh3 hash per key, independent of the filter's k.
+func (lc *BatchLocationsCache) blockedHashes() []uint64 {
+	lc.hashesOnce.Do(func() {
+		lc.blockHashes = make([]uint64, lc.Size())
+		var buf [8]byte
+		for i := range lc.blockHashes {
+			lc.blockHashes[i] = xxh3.Hash(lc.keyBytes(i, &buf))
+		}
+	})
+	return lc.blockHashes
 }
 
 func (lc *BatchLocationsCache) Locations(k uint, bfType bloomfilter.BFType) [][]uint64 {
@@ -227,9 +307,11 @@ func (lc *BatchLocationsCache) Locations(k uint, bfType bloomfilter.BFType) [][]
 			lc.mu.Lock()
 			if k > lc.k {
 				// Replace the entire snapshot so readers can keep using the old one.
-				lc.basicLocations = lo.Map(lc.pks, func(pk PrimaryKey, _ int) []uint64 {
-					return Locations(pk, k, bfType)
-				})
+				lc.basicLocations = make([][]uint64, lc.Size())
+				var buf [8]byte
+				for i := range lc.basicLocations {
+					lc.basicLocations[i] = bloomfilter.Locations(lc.keyBytes(i, &buf), k, bfType)
+				}
 				lc.k = k
 			}
 			basicLocations, cachedK = lc.basicLocations, lc.k
@@ -240,21 +322,17 @@ func (lc *BatchLocationsCache) Locations(k uint, bfType bloomfilter.BFType) [][]
 		}
 		return lo.Map(basicLocations, func(locations []uint64, _ int) []uint64 { return locations[:k] })
 	case bloomfilter.BlockedBF:
-		lc.mu.RLock()
-		blockLocations := lc.blockLocations
-		lc.mu.RUnlock()
-		if len(blockLocations) == len(lc.pks) {
-			return blockLocations
-		}
-		lc.mu.Lock()
-		if len(lc.blockLocations) != len(lc.pks) {
-			lc.blockLocations = lo.Map(lc.pks, func(pk PrimaryKey, _ int) []uint64 {
-				return Locations(pk, 1, bfType)
-			})
-		}
-		blockLocations = lc.blockLocations
-		lc.mu.Unlock()
-		return blockLocations
+		// Only the legacy Locations API needs a slice header per key.
+		lc.blockLocationsOnce.Do(func() {
+			hashes := lc.blockedHashes()
+			if len(hashes) > 0 {
+				lc.blockLocations = make([][]uint64, len(hashes))
+				for i := range hashes {
+					lc.blockLocations[i] = hashes[i : i+1 : i+1]
+				}
+			}
+		})
+		return lc.blockLocations
 	default:
 		return nil
 	}
@@ -264,4 +342,9 @@ func NewBatchLocationsCache(pks []PrimaryKey) *BatchLocationsCache {
 	return &BatchLocationsCache{
 		pks: pks,
 	}
+}
+
+// NewBatchLocationsCacheFromPrimaryKeys borrows an immutable batch without boxing its keys.
+func NewBatchLocationsCacheFromPrimaryKeys(pks PrimaryKeys) *BatchLocationsCache {
+	return &BatchLocationsCache{compactPKs: pks}
 }
