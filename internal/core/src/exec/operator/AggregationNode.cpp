@@ -66,8 +66,11 @@ PhyAggregationNode::AddInput(RowVectorPtr& input) {
             std::static_pointer_cast<ColumnVector>(input->child(0));
         const auto values =
             std::static_pointer_cast<ColumnVector>(input->child(1));
-        AssertInfo(keys->nullCount() == 0 && values->nullCount() == 0,
-                   "unexpected null in a non-nullable extrema projection");
+        AssertInfo(keys->type() == DataType::INT64 &&
+                       (values->type() == DataType::FLOAT ||
+                        values->type() == DataType::DOUBLE) &&
+                       keys->nullCount() == 0 && values->nullCount() == 0,
+                   "invalid ordered extrema projection");
         auto add = [&]<typename T>() {
             return extrema_->AddBatch(keys->RawAsValues<int64_t>(),
                                       values->RawAsValues<T>(),

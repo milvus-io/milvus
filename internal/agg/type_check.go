@@ -72,12 +72,16 @@ func ValidateElementScope(schema *schemapb.CollectionSchema, query *planpb.Query
 	if len(schema.GetStructArrayFields()) == 0 || (len(query.GetGroupByFieldIds()) == 0 && len(query.GetAggregates()) == 0) {
 		return nil
 	}
-	// Record the referenced children in one schema walk. Avoid interpreting
-	// a bracketed expression as proof of membership in the collection.
-	owners := make(map[int64]*schemapb.StructArrayFieldSchema)
+	// Retain the schema entry as well as its owner. A projection can
+	// reference the same child in several aggregates.
+	type childField struct {
+		parent string
+		field  *schemapb.FieldSchema
+	}
+	children := make(map[int64]childField)
 	for _, parent := range schema.GetStructArrayFields() {
 		for _, field := range parent.GetFields() {
-			owners[field.GetFieldID()] = parent
+			children[field.GetFieldID()] = childField{parent.GetName(), field}
 		}
 	}
 	filter := query.GetPredicates().GetElementFilterExpr().GetStructName()
@@ -85,18 +89,18 @@ func ValidateElementScope(schema *schemapb.CollectionSchema, query *planpb.Query
 	hasChild, star := false, false
 	var parentMeasure int64
 	bind := func(id int64) error {
-		parent := owners[id]
-		if parent == nil {
+		child, ok := children[id]
+		if !ok {
 			return nil
 		}
-		if scope != "" && scope != parent.GetName() {
-			return merr.WrapErrParameterInvalidMsg("cannot aggregate elements from both %s and %s", scope, parent.GetName())
+		if scope != "" && scope != child.parent {
+			return merr.WrapErrParameterInvalidMsg("cannot aggregate elements from both %s and %s", scope, child.parent)
 		}
-		field := typeutil.GetFieldByID(schema, id)
-		if field.GetDataType() != schemapb.DataType_Array || ProjectionType(field) == schemapb.DataType_Array {
+		field := child.field
+		if field.GetDataType() != schemapb.DataType_Array || ProjectionType(field) == schemapb.DataType_Array || field.GetElementType() == schemapb.DataType_None {
 			return merr.WrapErrParameterInvalidMsg("aggregation requires a scalar child, got %s", field.GetName())
 		}
-		scope = parent.GetName()
+		scope = child.parent
 		hasChild = true
 		return nil
 	}
@@ -111,7 +115,7 @@ func ValidateElementScope(schema *schemapb.CollectionSchema, query *planpb.Query
 		switch {
 		case id == 0:
 			star = true
-		case owners[id] == nil:
+		case children[id].field == nil:
 			parentMeasure = id
 		default:
 			if err := bind(id); err != nil {

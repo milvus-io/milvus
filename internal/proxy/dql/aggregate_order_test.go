@@ -53,6 +53,8 @@ func TestStructOrderAfterMerge(t *testing.T) {
 	order, err = plan("items[k]:desc")
 	require.NoError(t, err)
 	require.Equal(t, []int{1}, order.positions)
+	_, err = plan("  ")
+	require.Error(t, err)
 	_, err = plan("items[v]:asc")
 	require.Error(t, err)
 }
@@ -168,12 +170,9 @@ func TestAggregateOrderWorkerLimitAndNulls(t *testing.T) {
 }
 
 func TestAggregateOrderExtremaBudget(t *testing.T) {
-	schema := &schemapb.CollectionSchema{
-		Fields: []*schemapb.FieldSchema{{FieldID: 100, Name: "id", DataType: schemapb.DataType_Int64, IsPrimaryKey: true}},
-		StructArrayFields: []*schemapb.StructArrayFieldSchema{{Name: "items", Fields: []*schemapb.FieldSchema{
-			{FieldID: 102, Name: "items[v]", DataType: schemapb.DataType_Array, ElementType: schemapb.DataType_Float},
-		}}},
-	}
+	schema := orderedElementSchema()
+	value := schema.StructArrayFields[0].Fields[0]
+	value.ElementType, value.ElementNullable = schemapb.DataType_Float, false
 	for _, tc := range []struct {
 		op, dir, key string
 		want         int64
@@ -188,7 +187,7 @@ func TestAggregateOrderExtremaBudget(t *testing.T) {
 		{"count", "desc", "", 0},
 	} {
 		expression := tc.op + "(items[v])"
-		aggs, err := agg.NewAggregate(tc.op, 102, expression, schemapb.DataType_Float)
+		aggs, err := agg.NewAggregate(tc.op, value.FieldID, expression, value.ElementType)
 		require.NoError(t, err)
 		q := &planpb.QueryPlanNode{GroupByFieldIds: []int64{100}, Aggregates: agg.AggregatesToPB(aggs)}
 		specs := []string{expression + ":" + tc.dir}

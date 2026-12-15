@@ -44,7 +44,8 @@ AppendElements(const Rows& row,
             return row.size();
         }
     }();
-    AssertInfo(run.start + run.count <= length,
+    AssertInfo(static_cast<size_t>(run.start) + run.count <=
+                   static_cast<size_t>(length),
                "inconsistent sibling array length");
     auto append = [&]<typename T>() {
         for (int32_t j = run.start; j < run.start + run.count; ++j, ++dst) {
@@ -118,6 +119,9 @@ ReadElements(QueryContext* ctx,
             options.offsets = OffsetView::From(parents.data(), parents.size());
             options.target_type = target;
             auto take = col->Take(op, options);
+            AssertInfo(
+                take && take->Size() == static_cast<int64_t>(runs.size()),
+                "incomplete StructArray projection");
             const auto items = take->Access<T>();
             for (size_t i = 0; i < runs.size(); ++i) {
                 const auto item = items[i];
@@ -188,6 +192,11 @@ PhyProjectNode::ProjectElements(const TargetBitmapView& mask) {
         parent && (!filtered || query_context_->get_struct_name() == *parent),
         "aggregate and filter must use the same StructArray");
     const auto rows = query_context_->get_active_count();
+    const auto bits =
+        filtered ? query_context_->get_active_element_count() : rows;
+    AssertInfo(rows >= 0 && rows <= offsets->GetRowCount() && bits >= 0 &&
+                   mask.size() == static_cast<size_t>(bits),
+               "invalid selection for StructArray projection");
     std::vector<ElementRun> runs;
     const auto count =
         cursor_.Next(*offsets, mask, filtered, rows, kBatchElements, runs, [&] {
