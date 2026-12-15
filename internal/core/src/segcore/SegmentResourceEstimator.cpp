@@ -571,9 +571,14 @@ EstimateIndexResourcesFromLoadInfo(const proto::cgo::LoadIndexInfo& info) {
 
 // Borrow descriptor identities for this estimate only; each entry describes
 // one physical projection, whose reader scratch must still be charged in full.
+struct Projection {
+    std::vector<const proto::segcore::FieldBinlog*> descriptors;
+    // Reuse membership collected during field-keyed fallback for both charges.
+    std::unordered_set<int64_t> fields;
+};
+
 using ProjectionSources =
-    std::unordered_map<const proto::segcore::FieldBinlog*,
-                       std::vector<const proto::segcore::FieldBinlog*>>;
+    std::unordered_map<const proto::segcore::FieldBinlog*, Projection>;
 
 struct DescriptorResidency {
     uint64_t bytes = 0;
@@ -598,7 +603,8 @@ struct DescriptorResidency {
     }
 
     uint64_t
-    Charge(const proto::segcore::FieldBinlog& projection,
+    Charge(const proto::segcore::FieldBinlog& group,
+           const Projection& projection,
            bool mmap,
            const std::unordered_set<int64_t>* selected_fields = nullptr) {
         auto& charged = charged_fields[mmap ? 1 : 0];
@@ -608,12 +614,19 @@ struct DescriptorResidency {
         }
         bool overlaps = false;
         bool matched = false;
-        for (const auto id : projection.child_fields()) {
-            if (members.contains(id) &&
-                (!selected_fields || selected_fields->contains(id))) {
-                matched = true;
-                overlaps |= !charged.insert(id).second;
+        const auto intersect = [&](const auto& ids, const auto& lookup) {
+            for (auto id : ids) {
+                if (lookup.contains(id) &&
+                    (!selected_fields || selected_fields->contains(id))) {
+                    matched = true;
+                    overlaps |= !charged.insert(id).second;
+                }
             }
+        };
+        if (members.size() < projection.fields.size()) {
+            intersect(members, projection.fields);
+        } else {
+            intersect(group.child_fields(), members);
         }
         // A source used only by non-interim fields contributes no interim cost.
         if (selected_fields && !matched) {
@@ -868,10 +881,11 @@ EstimateSegment(const proto::cgo::SegmentLoadResources& input,
             const auto found = projection_sources->find(&group);
             if (found != projection_sources->end()) {
                 persistent_bytes = resident = 0;
-                for (const auto* source : found->second) {
+                for (const auto* source : found->second.descriptors) {
                     auto& descriptor =
                         residency.try_emplace(source, *source).first->second;
-                    const auto charge = descriptor.Charge(group, mmap);
+                    const auto charge =
+                        descriptor.Charge(group, found->second, mmap);
                     persistent_bytes = SaturatingAdd(persistent_bytes, charge);
                     // The first string projection can follow an integer projection
                     // that already paid the shared descriptor's base cost.
@@ -1272,8 +1286,8 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
         const auto& [source, loaded] = it->second;
         if (google::protobuf::util::MessageDifferencer::Equals(*source,
                                                                entry.second)) {
-            projection_sources[loaded] = {source};
-            projection_sources[group] = {source};
+            projection_sources[loaded].descriptors.push_back(source);
+            projection_sources[group].descriptors.push_back(source);
         }
     }
 
@@ -1403,7 +1417,8 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
                     source = nullptr;
                 }
             }
-            std::vector<const proto::segcore::FieldBinlog*> descriptors;
+            Projection projection;
+            auto& descriptors = projection.descriptors;
             if (source) {
                 source = &sized_descriptor(*source);
                 descriptors.push_back(source);
@@ -1426,13 +1441,13 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
                         }
                     }
                 }
-                std::unordered_set<FieldId> covered;
+                auto& covered = projection.fields;
                 covered.reserve(ids.size());
                 matched_groups.clear();
                 for (const auto id : ids) {
                     const auto found = groups_by_field->find(id.get());
                     if (found != groups_by_field->end()) {
-                        covered.insert(id);
+                        covered.insert(id.get());
                         matched_groups.insert(matched_groups.end(),
                                               found->second.begin(),
                                               found->second.end());
@@ -1452,7 +1467,7 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
                 if (!covered.empty() && covered.size() != ids.size()) {
                     // Preserve known sizes and fill only gaps in this projection.
                     for (const auto id : ids) {
-                        if (covered.contains(id)) {
+                        if (!covered.insert(id.get()).second) {
                             continue;
                         }
                         auto [it, inserted] = missing_fields.try_emplace(id);
@@ -1502,7 +1517,7 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
                 group->Swap(&fallback);
             }
             if (!descriptors.empty()) {
-                projection_sources.emplace(group, std::move(descriptors));
+                projection_sources.emplace(group, std::move(projection));
             }
             group->set_fieldid(group_id);
             for (const auto id : ids) {
@@ -1753,12 +1768,15 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
             if (builds_interim) {
                 if (const auto sources = projection_sources.find(&group);
                     sources != projection_sources.end()) {
-                    for (const auto* source : sources->second) {
+                    for (const auto* source : sources->second.descriptors) {
                         auto [it, inserted] =
                             interim_sources.try_emplace(source, *source);
-                        interim_bytes = SaturatingAdd(
-                            interim_bytes,
-                            it->second.Charge(group, false, &interim_fields));
+                        interim_bytes =
+                            SaturatingAdd(interim_bytes,
+                                          it->second.Charge(group,
+                                                            sources->second,
+                                                            false,
+                                                            &interim_fields));
                     }
                     continue;
                 }
