@@ -423,6 +423,10 @@ func (sd *shardDelegator) applyDeleteBatch(ctx context.Context,
 					// cancel other request
 					cancel()
 					return false, err
+				} else if grpcclient.IsServerIDMismatchErr(err) {
+					log.Warn("try to delete data on mismatched node, node has been replaced", zap.Error(err))
+					cancel()
+					return false, err
 				}
 				// grpc/network error
 				if err != nil {
@@ -438,6 +442,15 @@ func (sd *shardDelegator) applyDeleteBatch(ctx context.Context,
 				}
 				return false, nil
 			}, retry.Attempts(10))
+			if err != nil {
+				log.Warn("failed to apply delete batch to segments",
+					zap.Int64("nodeID", nodeID),
+					zap.Stringer("scope", scope),
+					zap.Int64s("segmentIDs", segmentIDs),
+					zap.Error(err),
+				)
+				offlineSegments.Upsert(segmentIDs...)
+			}
 
 			return struct{}{}, err
 		})

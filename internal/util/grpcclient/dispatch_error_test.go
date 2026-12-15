@@ -20,6 +20,7 @@ import (
 	"context"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bytedance/mockey"
@@ -62,21 +63,27 @@ func TestClientBaseMarksOnlyLocalContextFailures(t *testing.T) {
 }
 
 func TestClientBaseLocalDeadlineAfterConnectionAcquisition(t *testing.T) {
-	base := &ClientBase[rootcoordpb.RootCoordClient]{MaxAttempts: 1}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	acquired := false
-	patch := mockey.Mock((*ClientBase[rootcoordpb.RootCoordClient]).GetGrpcClient).To(func(_ *ClientBase[rootcoordpb.RootCoordClient], ctx context.Context) (*clientConnWrapper[rootcoordpb.RootCoordClient], error) {
-		acquired = true
-		<-ctx.Done()
-		return &clientConnWrapper[rootcoordpb.RootCoordClient]{}, nil
-	}).Build()
-	defer patch.UnPatch()
-	_, err := base.Call(ctx, func(rootcoordpb.RootCoordClient) (any, error) {
-		t.Fatal("expired request reached the RPC callback")
-		return nil, nil
+	synctest.Test(t, func(t *testing.T) {
+		type baseType = ClientBase[rootcoordpb.RootCoordClient]
+		type wrapperType = clientConnWrapper[rootcoordpb.RootCoordClient]
+		base := &baseType{MaxAttempts: 1, grpcClient: &wrapperType{}}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		acquired := false
+		var acquire func(*baseType, context.Context, bool) (*wrapperType, error)
+		patch := mockey.Mock((*baseType).getGrpcClient).Origin(&acquire).To(func(c *baseType, ctx context.Context, pin bool) (*wrapperType, error) {
+			wrapper, err := acquire(c, ctx, pin)
+			acquired = err == nil
+			<-ctx.Done()
+			return wrapper, err
+		}).Build()
+		defer patch.UnPatch()
+		_, err := base.Call(ctx, func(rootcoordpb.RootCoordClient) (any, error) {
+			t.Fatal("expired request reached the RPC callback")
+			return nil, nil
+		})
+		require.True(t, acquired)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.True(t, IsRequestNotDispatched(err))
 	})
-	require.True(t, acquired)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.True(t, IsRequestNotDispatched(err))
 }
