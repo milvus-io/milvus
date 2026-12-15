@@ -8295,7 +8295,8 @@ ChunkedSegmentSealedImpl::load_field_data_common(
     // column), then stage it in the same immutable runtime snapshot as the
     // column. Publishing the snapshot makes both visible with one atomic state
     // swap; a cancelled/failed reopen simply discards the staged pair.
-    // TODO(plan): Record geometry-cache creation and its materialization cost in the plan.
+    // TODO(plan): Budget decoded GEOS heap even for mmap columns. WKB bytes
+    // alone do not predict the per-geometry allocations.
     std::shared_ptr<milvus::exec::SimpleGeometryCache> staged_geometry_cache;
     if (!SystemProperty::Instance().IsSystem(field_id) &&
         data_type == DataType::GEOMETRY &&
