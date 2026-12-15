@@ -213,8 +213,10 @@ TEST_F(SegmentResourceEstimatorTest, EagerV1PrimaryIndex) {
         proto.set_num_of_rows(1000);
         proto.set_is_sorted(sorted);
         SegmentLoadInfo target(proto, layout);
-        const auto profile =
-            EstimateFixtureDiff(request, target, diff, layout).profile;
+        const auto estimate =
+            EstimateFixtureDiff(request, target, diff, layout);
+        EXPECT_EQ(estimate.non_evictable.memory_bytes, 8000);
+        const auto& profile = estimate.profile;
         EXPECT_EQ(profile.added_usage.memory_bytes, sorted ? 16000 : 24000);
         EXPECT_EQ(profile.private_overhead.memory_bytes, 16000);
     }

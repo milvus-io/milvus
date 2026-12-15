@@ -1616,9 +1616,11 @@ EstimateLoadDiffResources(const SegmentLoadInfo& target,
                 type, rows, target.IsSorted());
         cost.max_memory_cost = cost.final_memory_cost;
         if (type == DataType::INT64) {
-            cost.max_memory_cost = SaturatingAdd(
-                cost.max_memory_cost,
-                SaturatingMultiply(Nonnegative(rows), sizeof(int64_t)));
+            const auto scratch =
+                SaturatingMultiply(Nonnegative(rows), sizeof(int64_t));
+            cost.max_memory_cost = SaturatingAdd(cost.max_memory_cost, scratch);
+            auto& fixed = profile.non_evictable.memory_bytes;
+            fixed = SaturatingAdd(fixed, scratch);
         }
         AddIndexCosts(profile, cost);
     }
