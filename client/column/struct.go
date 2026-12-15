@@ -17,6 +17,9 @@
 package column
 
 import (
+	"slices"
+	"strings"
+
 	"github.com/cockroachdb/errors"
 	"github.com/samber/lo"
 
@@ -35,9 +38,10 @@ type StructArrayColumn interface {
 // "array-of-X" column (e.g. ColumnInt32Array, ColumnFloatVectorArray) so that one entry
 // in the column corresponds to one row's variable-length list of struct elements.
 type columnStructArray struct {
-	fields   []Column
-	name     string
-	nullable bool
+	fallbackElementCount int
+	fields               []Column
+	name                 string
+	nullable             bool
 }
 
 func NewColumnStructArray(name string, fields []Column) Column {
@@ -58,6 +62,16 @@ func NewColumnStructArray(name string, fields []Column) Column {
 // NewColumnStructArrayFromSchema creates an empty StructArray column whose
 // child columns match schema. Values can then be appended as map[string]any.
 func NewColumnStructArrayFromSchema(name string, schema *entity.StructSchema) (Column, error) {
+	return NewColumnStructArrayWithFallbackElementCount(name, schema, 0)
+}
+
+// NewColumnStructArrayWithFallbackElementCount creates an empty StructArray
+// column whose AppendValue falls back to fallbackElementCount when every
+// sub-field in a row is omitted or nil.
+func NewColumnStructArrayWithFallbackElementCount(name string, schema *entity.StructSchema, fallbackElementCount int) (Column, error) {
+	if fallbackElementCount < 0 {
+		return nil, errors.Newf("fallback element count must be non-negative, got %d", fallbackElementCount)
+	}
 	if schema == nil {
 		return nil, errors.New("struct schema is required")
 	}
@@ -72,7 +86,7 @@ func NewColumnStructArrayFromSchema(name string, schema *entity.StructSchema) (C
 		}
 		fields = append(fields, child)
 	}
-	return NewColumnStructArray(name, fields), nil
+	return &columnStructArray{name: name, fields: fields, fallbackElementCount: fallbackElementCount}, nil
 }
 
 // newStructArrayChildColumn creates the empty column of a sub-field. The sub-field describes one
@@ -201,9 +215,10 @@ func (c *columnStructArray) Slice(start, end int) Column {
 		fields[idx] = subField.Slice(start, end)
 	}
 	return &columnStructArray{
-		name:     c.name,
-		fields:   fields,
-		nullable: c.nullable,
+		name:                 c.name,
+		fields:               fields,
+		nullable:             c.nullable,
+		fallbackElementCount: c.fallbackElementCount,
 	}
 }
 
@@ -240,7 +255,20 @@ func (c *columnStructArray) AppendValue(value any) error {
 	if row == nil {
 		return c.AppendNull()
 	}
-	// pre-check all keys exist before mutating any sub-column.
+	known := make(map[string]struct{}, len(c.fields))
+	for _, sub := range c.fields {
+		known[sub.Name()] = struct{}{}
+	}
+	var unknown []string
+	for name := range row {
+		if _, ok := known[name]; !ok {
+			unknown = append(unknown, name)
+		}
+	}
+	if len(unknown) > 0 {
+		return errors.Newf("struct array AppendValue: sub-field %q does not exist in struct field %q", slices.Min(unknown), c.name)
+	}
+
 	omitted := make([]bool, len(c.fields))
 	for i, sub := range c.fields {
 		value, present := row[sub.Name()]
@@ -289,6 +317,9 @@ func (c *columnStructArray) AppendValue(value any) error {
 			return errors.Newf("struct array AppendValue: sub-field %q has %d elements but sub-field %q has %d",
 				sub.Name(), n, countFrom, elementCount)
 		}
+	}
+	if elementCount < 0 && c.fallbackElementCount > 0 {
+		elementCount = c.fallbackElementCount
 	}
 	for i, sub := range c.fields {
 		if !omitted[i] {
@@ -508,6 +539,11 @@ func ApplyStructSchema(col Column, schema *entity.StructSchema) error {
 	for i, sub := range structCol.fields {
 		field := fields[sub.Name()]
 		if field == nil {
+			if rest, ok := strings.CutPrefix(sub.Name(), structCol.name+"["); ok && len(rest) > 1 && strings.HasSuffix(rest, "]") && !strings.ContainsAny(rest[:len(rest)-1], "[]") {
+				field = fields[rest[:len(rest)-1]]
+			}
+		}
+		if field == nil {
 			continue
 		}
 		if untyped, ok := sub.(*columnUntypedArrayArray); ok && field.DataType == entity.FieldTypeArray {
@@ -531,7 +567,9 @@ func ApplyStructSchema(col Column, schema *entity.StructSchema) error {
 // retypeUntypedArrayArray rebuilds an untyped Array<T> sub-column with the leaf type of its
 // schema. None of its rows holds an inner array.
 func retypeUntypedArrayArray(untyped *columnUntypedArrayArray, field *entity.Field) (Column, error) {
-	typed, err := newStructArrayChildColumn(field)
+	target := *field
+	target.Name = untyped.Name()
+	typed, err := newStructArrayChildColumn(&target)
 	if err != nil {
 		return nil, err
 	}

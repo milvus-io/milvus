@@ -24,7 +24,6 @@ import (
 	"time"
 
 	"github.com/cockroachdb/errors"
-	"github.com/samber/lo"
 
 	"github.com/milvus-io/milvus/client/v3/column"
 	"github.com/milvus-io/milvus/client/v3/entity"
@@ -63,96 +62,158 @@ const (
 	DimMax = 65535
 )
 
+// ConvertOptions configures how row values are encoded as columns.
+type ConvertOptions struct {
+	// KeepAutoIDPk keeps AutoID primary keys when present instead of dropping them.
+	KeepAutoIDPk bool
+	// PartialUpdate requires every row to include or omit the same non-dropped
+	// schema fields. Omitted fields remain absent for server validation
+	// (KeepAutoIDPk=false still strips AutoID primary keys).
+	PartialUpdate bool
+	Schema        *entity.Schema
+	// StructFallbackElementCounts configures per-field fallback element counts
+	// for struct array columns when every sub-field in a row is omitted or nil.
+	StructFallbackElementCounts map[string]int
+}
+
+type fieldPresencePolicy uint8
+
+const (
+	fieldDrop fieldPresencePolicy = iota
+	fieldFillNull
+	fieldConsistent
+)
+
+func resolveFieldPolicy(field *entity.Field, opts ConvertOptions, functionOutput bool) fieldPresencePolicy {
+	if field.PrimaryKey && field.AutoID {
+		if !opts.KeepAutoIDPk {
+			return fieldDrop
+		}
+		return fieldConsistent
+	}
+	if opts.PartialUpdate || functionOutput {
+		return fieldConsistent
+	}
+	if field.Nullable || field.DefaultValue != nil {
+		return fieldFillNull
+	}
+	return fieldConsistent
+}
+
 // AnyToColumns converts input rows into column-based data.
 // when schemas are provided, this method will use 0-th element
 // otherwise, it shall try to parse schema from row[0]
 func AnyToColumns(rows []interface{}, keepPkField bool, schemas ...*entity.Schema) ([]column.Column, error) {
+	opts := ConvertOptions{KeepAutoIDPk: keepPkField}
+	if len(schemas) > 0 {
+		opts.Schema = schemas[0]
+	}
+	return AnyToColumnsWithOptions(rows, opts)
+}
+
+// AnyToColumnsWithOptions converts rows using the supplied schema or infers it from the first row.
+func AnyToColumnsWithOptions(rows []interface{}, opts ConvertOptions) ([]column.Column, error) {
 	rowsLen := len(rows)
 	if rowsLen == 0 {
 		return []column.Column{}, errors.New("0 length column")
 	}
 
-	var sch *entity.Schema
-	var err error
-	// if schema not provided, try to parse from row
-	if len(schemas) == 0 {
+	sch := opts.Schema
+	if sch == nil {
+		var err error
 		//nolint rows number checked before
 		sch, err = ParseSchema(rows[0])
 		if err != nil {
 			return []column.Column{}, err
 		}
-	} else {
-		// use first schema provided
-		sch = schemas[0]
 	}
 
 	isDynamic := sch.EnableDynamicField
 	var dynamicCol *column.ColumnJSONBytes
 
 	nameColumns := make(map[string]column.Column)
-	nameSchemas := lo.SliceToMap(sch.Fields, func(fieldSchema *entity.Field) (string, entity.Field) {
-		return fieldSchema.Name, *fieldSchema
-	})
-	columnCreators := getColumnCreators(sch)
+	functionOutputFields := make(map[string]bool)
+	for _, fn := range sch.Functions {
+		for _, name := range fn.OutputFieldNames {
+			functionOutputFields[name] = true
+		}
+	}
+	policies := make([]fieldPresencePolicy, len(sch.Fields))
+	for i, field := range sch.Fields {
+		policies[i] = resolveFieldPolicy(field, opts, functionOutputFields[field.Name])
+	}
+	columnCreators := getColumnCreators(sch, opts.StructFallbackElementCounts)
 
 	if isDynamic {
 		dynamicCol = column.NewColumnJSONBytes("", make([][]byte, 0, rowsLen)).WithIsDynamic(true)
 	}
 
-	// getColumn is a closure to wrap fetch column related to field name
-	getColumn := func(fieldName string) (column.Column, error) {
-		// existing one
-		column, ok := nameColumns[fieldName]
-		if ok {
-			return column, nil
-		}
-
-		fn, ok := columnCreators[fieldName]
-		if ok {
-			return fn(rowsLen)
-		}
-
-		return nil, errors.New("column not found")
-	}
-
-	for _, row := range rows {
-		// collection schema name need not to be same, since receiver could has other names
-		v := reflect.ValueOf(row)
-		set, err := rowutil.ParseFields(v)
+	for rowIdx, r := range rows {
+		set, err := rowutil.ParseFields(reflect.ValueOf(r))
 		if err != nil {
 			return nil, err
 		}
 
-		for fieldName, candi := range set {
-			fieldSch, ok := nameSchemas[fieldName]
-			if ok && fieldSch.PrimaryKey && fieldSch.AutoID && !keepPkField {
-				// remove pk field from candidates set, avoid adding it into dynamic column
-				delete(set, fieldName)
+		for fieldIdx, field := range sch.Fields {
+			if field.IsDynamic {
+				continue
+			}
+			policy := policies[fieldIdx]
+			if policy == fieldDrop {
+				delete(set, field.Name)
 				continue
 			}
 
-			column, err := getColumn(fieldName)
-			if err != nil {
-				// ignore candidate not exist in schema for now
-				// if dynamic schema enabled, left candidates will be processed
-				// TODO @congqixia, add strict mode if needed
-				continue
-			}
-			nameColumns[fieldName] = column
-
-			if candi.IsPtr {
-				if candi.Value.IsNil() {
-					err = column.AppendNull()
-				} else {
-					err = column.AppendValue(candi.Value.Elem().Interface())
+			col, exists := nameColumns[field.Name]
+			candidate, present := set[field.Name]
+			switch policy {
+			case fieldConsistent:
+				if rowIdx > 0 && present != exists {
+					return nil, errors.Newf("row %d and row 0 must both include or both omit field %q", rowIdx, field.Name)
 				}
+				if !present {
+					continue
+				}
+			case fieldFillNull:
+				if !present && !exists {
+					continue
+				}
+			}
+
+			if !exists {
+				col, err = columnCreators[field.Name](rowsLen)
+				if err != nil {
+					return nil, err
+				}
+				if rowIdx > 0 {
+					if !field.Nullable {
+						col.SetNullable(true)
+					}
+					for range rowIdx {
+						if err := col.AppendNull(); err != nil {
+							return nil, err
+						}
+					}
+				}
+				nameColumns[field.Name] = col
+			}
+
+			value := candidate.Value
+			if candidate.IsPtr || value.Kind() == reflect.Interface {
+				value = value.Elem()
+			}
+			if value.IsValid() {
+				err = col.AppendValue(value.Interface())
 			} else {
-				err = column.AppendValue(candi.Value.Interface())
+				if !field.Nullable && field.DefaultValue != nil {
+					col.SetNullable(true)
+				}
+				err = col.AppendNull()
 			}
 			if err != nil {
 				return nil, err
 			}
-			delete(set, fieldName)
+			delete(set, field.Name)
 		}
 
 		if isDynamic {
@@ -178,9 +239,11 @@ func AnyToColumns(rows []interface{}, keepPkField bool, schemas ...*entity.Schem
 			}
 		}
 	}
-	columns := make([]column.Column, 0, len(nameColumns))
-	for _, column := range nameColumns {
-		columns = append(columns, column)
+	columns := make([]column.Column, 0, len(nameColumns)+1)
+	for _, field := range sch.Fields {
+		if col, ok := nameColumns[field.Name]; ok {
+			columns = append(columns, col)
+		}
 	}
 	if isDynamic {
 		columns = append(columns, dynamicCol)
@@ -190,7 +253,7 @@ func AnyToColumns(rows []interface{}, keepPkField bool, schemas ...*entity.Schem
 
 type columnCreator func(int) (column.Column, error)
 
-func getColumnCreators(sch *entity.Schema) map[string]columnCreator {
+func getColumnCreators(sch *entity.Schema, structFallbackElementCounts map[string]int) map[string]columnCreator {
 	result := make(map[string]columnCreator)
 	for _, field := range sch.Fields {
 		// skip auto id pk field
@@ -238,7 +301,9 @@ func getColumnCreators(sch *entity.Schema) map[string]columnCreator {
 				col = column.NewColumnGeometryWKT(field.Name, data)
 			case entity.FieldTypeArray:
 				if field.ElementType == entity.FieldTypeStruct {
-					structColumn, err := column.NewColumnStructArrayFromSchema(field.Name, field.StructSchema)
+					structColumn, err := column.NewColumnStructArrayWithFallbackElementCount(
+						field.Name, field.StructSchema, structFallbackElementCounts[field.Name],
+					)
 					if err != nil {
 						return nil, err
 					}
