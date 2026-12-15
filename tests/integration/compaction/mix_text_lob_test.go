@@ -171,8 +171,10 @@ func (s *MixTextLOBSuite) TestSplitAndReload() {
 	status, err = c.ReleaseCollection(ctx, &milvuspb.ReleaseCollectionRequest{CollectionName: name})
 	s.Require().NoError(merr.CheckRPCCall(status, err))
 	load()
-	result, err := c.Query(ctx, &milvuspb.QueryRequest{CollectionName: name, Expr: integration.Int64Field + " >= 0",
-		OutputFields: []string{integration.Int64Field, "body"}, ConsistencyLevel: commonpb.ConsistencyLevel_Strong})
+	result, err := c.Query(ctx, &milvuspb.QueryRequest{
+		CollectionName: name, Expr: integration.Int64Field + " >= 0",
+		OutputFields: []string{integration.Int64Field, "body"}, ConsistencyLevel: commonpb.ConsistencyLevel_Strong,
+	})
 	s.Require().NoError(merr.CheckRPCCall(result, err))
 	var ids []int64
 	var bodies []string

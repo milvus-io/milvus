@@ -98,6 +98,7 @@ func TestMixCompactionReusedLOBReferences(t *testing.T) {
 		{"mergeSort underestimated", true, 60, 60, []int64{60, 20}},
 		{"mergeSplit planned", false, 100, 60, []int64{60, 20}},
 		{"mergeSort planned", true, 100, 60, []int64{60, 20}},
+		{"mergeSort overestimated after deletes", true, 100, 90, []int64{80}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setupBumpUTEnv(t)
@@ -227,6 +228,7 @@ func TestMixCompactionLOBFieldStrategies(t *testing.T) {
 	files, err = packed.GetManifestLobFiles(out.GetManifest(), fix.cfg)
 	require.NoError(t, err)
 	require.Len(t, files, 2)
+	require.ElementsMatch(t, []int64{a, b}, []int64{files[0].FieldID, files[1].FieldID})
 	wantB := source[b]
 	wantB.ValidRows = 6
 	require.Contains(t, files, wantB)
